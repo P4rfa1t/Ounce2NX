@@ -1,116 +1,117 @@
-# Ounce2NX 开发交接
+# Ounce2NX development handoff
 
-## 1. 仓库快照
+## 1. Repository snapshot
 
-| 项目 | 交接状态 |
+| Item | Status at handoff |
 | --- | --- |
-| 本地工作区 | 从仓库根目录运行构建和验证命令 |
-| 分支与版本 | `main` 的基线为 `9054027`，源码版本 `0.1.2`。Windows 构建、发布及国际化改动在本地工作树中 |
-| 远程 | `origin` 指向 `https://github.com/P4rfa1t/Ounce2NX.git`，fetch 与 push 相同 |
-| GitHub 状态 | 2026-12-07 查询结果为空，0 个 tag、Release、Open Issue 和 Open PR |
+| Local checkout | Run build and verification commands from the repository root |
+| Branch and version | `main` includes Windows build, release and internationalization changes from `bb9c6c2`. The source version is `0.1.2` |
+| Remote | `origin` uses `https://github.com/P4rfa1t/Ounce2NX.git` for both fetch and push |
+| GitHub status | The 2026-12-07 check found zero tags, releases, open issues and open pull requests |
+| Upstream release | [Author's GBAtemp release thread](https://gbatemp.net/threads/release-ounce2nx-play-your-switch-2-game-dumps-natively-on-a-switch-1.687303/) |
 
-远程状态可在 GitHub 复核。[仓库](https://github.com/P4rfa1t/Ounce2NX) · [Tags](https://github.com/P4rfa1t/Ounce2NX/tags) · [Releases](https://github.com/P4rfa1t/Ounce2NX/releases) · [Open Issues](https://github.com/P4rfa1t/Ounce2NX/issues?q=is%3Aissue+is%3Aopen) · [Open PRs](https://github.com/P4rfa1t/Ounce2NX/pulls?q=is%3Apr+is%3Aopen)
+Check the remote status on GitHub. [Repository](https://github.com/P4rfa1t/Ounce2NX) · [Tags](https://github.com/P4rfa1t/Ounce2NX/tags) · [Releases](https://github.com/P4rfa1t/Ounce2NX/releases) · [Open issues](https://github.com/P4rfa1t/Ounce2NX/issues?q=is%3Aissue+is%3Aopen) · [Open pull requests](https://github.com/P4rfa1t/Ounce2NX/pulls?q=is%3Apr+is%3Aopen)
 
-| 提交 | 脉络 |
+| Commit | Change |
 | --- | --- |
-| `0c37579` | 初始代码库 |
-| `9ff2870` | README 将游戏支持列表标为开发中 |
-| `e78d1a6` | 修复深度纹理导致的 GPU 崩溃，版本升至 `0.1.1` |
-| `9054027` | 修复着色器编译器的 `dFdy`，支持仅重编译受变更影响的着色器，版本升至 `0.1.2` |
+| `0c37579` | Initial codebase |
+| `9ff2870` | Marked the game support list as a work in progress in the README |
+| `e78d1a6` | Fixed a GPU crash caused by depth textures and bumped the version to `0.1.1` |
+| `9054027` | Fixed `dFdy` in the shader compiler, added support for recompiling only affected shaders and bumped the version to `0.1.2` |
 
-## 2. 三条主链路
+## 2. Main workflows
 
-1. **PC 离线构建、着色器与视频。** 使用自有游戏的 ExeFS/RomFS，或用 `o2n_nup.py` 从 `.nup` 恢复转储目录。`pack-game.py` 读取 Game Profile，生成每个标题的 NPDM/NACP，并把共用的 `o2n-game.nso` 打成 NSP。配置了 `exefs` 时，打包器还会校验转储的模块构建 ID。游戏 ExeFS、RomFS 和资源包通过 SD 卡单独部署。着色器由 `o2n_shextract.py` 提取 NVN2 程序，经 `o2n_xlate` 和 vendored Ryujinx 把 Ampere 指令转换为 GLSL，再用补丁版 `o2n-uam` 编译为 Maxwell DKSH。`o2n_shbuild.py` 管理缓存、并行编译和自定义着色器，`o2n_shpack.py` 汇总 DKSH 和绑定元数据。可选的 `o2n_movies.py` 用 FFmpeg/libvpx VP9 重编码较大的 WebM，输出与原文件长度匹配的 RomFS 覆盖包。
-2. **Switch 1 游戏运行时。** 已安装标题的 `src/game/main.c` 读取当前 Program ID，在 SD 卡上定位对应的 `game.ini`，加载 `settings.ini` 后进入 `o2n_boot`。运行时验证 NPDM/NSO 和模块构建 ID，加载、重写并映射模块，配置 SVC/IPC 适配、RomFS 和内存，再启动游戏线程。游戏 AArch64 代码原生执行。游戏线程进入 NVN 兼容层记录命令，图形服务线程用 deko3d 处理资源、提交和显示，从离线包取用 Maxwell 着色器。监督循环处理退出、崩溃、卡顿和诊断。
-3. **Settings NRO 与桌面管理。** `Ounce2NX.nro` 用于编辑每个游戏的 `settings.ini`、查看运行状态、结束仍在运行的标题、清理 HOME 图标缓存。桌面 GUI 通过 `engine.cpp`/`proc.cpp` 启动 `tools/engine/o2n_engine.py`，消费 JSON lines 协议中的进度、日志、结果和错误。Python 后端复用 CLI 实现，负责选择转储、构建 NSP、启动或跟踪着色器任务、准备视频包和传输文件。随 GUI 分发的 `o2n_fetch.py` 解析 GitHub ref、安装匹配提交的工具包，并验证 AppImage 和 Windows 便携 ZIP 的内置载荷。
+1. **Offline PC builds, shaders and video.** Use the ExeFS and RomFS from your own game dump, or use `o2n_nup.py` to restore the dump directory from a `.nup`. `pack-game.py` reads the game profile, generates a per-title NPDM and NACP, and packages the shared `o2n-game.nso` into an NSP. When `exefs` is configured, the packer also verifies the dump's module build ID. Deploy the game's ExeFS, RomFS and resource packs separately on the SD card. `o2n_shextract.py` extracts NVN2 programs, `o2n_xlate` uses the vendored Ryujinx code to translate Ampere instructions to GLSL, and patched `o2n-uam` compiles the GLSL to Maxwell DKSH. `o2n_shbuild.py` manages caching, parallel compilation and custom shaders. `o2n_shpack.py` collects DKSH and binding metadata. The optional `o2n_movies.py` uses FFmpeg and libvpx VP9 to re-encode larger WebM files and produces a RomFS overlay pack with entries that match the original file lengths.
+2. **Switch 1 game runtime.** The installed title's `src/game/main.c` reads the current Program ID, locates the matching `game.ini` on the SD card, loads `settings.ini` and calls `o2n_boot`. The runtime verifies the NPDM, NSO and module build ID, loads, rewrites and maps modules, sets up SVC and IPC adapters, RomFS and memory, then starts the game thread. The game's AArch64 code runs natively. The game thread records commands through the NVN compatibility layer. The graphics service thread uses deko3d to manage resources, submit work and present frames. It loads Maxwell shaders from the offline pack. The supervisor loop handles exits, crashes, stalls and diagnostics.
+3. **Settings NRO and desktop management.** Use `Ounce2NX.nro` to edit each game's `settings.ini`, check runtime status, stop titles that are still running and clear the HOME icon cache. The desktop GUI launches `tools/engine/o2n_engine.py` through `engine.cpp`/`proc.cpp` and reads progress, logs, results and errors over the JSON Lines protocol. The Python backend reuses the CLI implementation to select dumps, build NSPs, start or track shader jobs, prepare video packs and transfer files. `o2n_fetch.py` ships with the GUI, resolves GitHub refs, installs a toolkit for the matching commit and verifies the payloads bundled in the AppImage and Windows portable ZIP.
 
-## 3. 代码与构建入口
+## 3. Code and build entry points
 
-### 原生模块
+### Native modules
 
-| 位置 | 关键文件与边界 |
+| Location | Key files and responsibilities |
 | --- | --- |
-| `src/game/` | `main.c` 是安装标题的入口。配置缺失或启动提前停止时显示原因 |
-| `src/runtime/` | `boot.c` 管理启动和清理。`layout.c`、`loader.c`、`rewrite.c`、`ro.c` 负责模块布局、映射、Cortex-A57 适配和动态模块。`gate.c`/`gate_asm.s`、`ipc.c`、`iface.c`、`hook.c`/`hook_asm.s` 和 `s2only.c` 处理系统调用与 SDK 服务。`commit_boot.c`/`commit_asm.s`、`reclaim.c`、`zerofill.c` 处理延迟内存。`romfs_boot.c`/`romfs_io.c` 服务 RomFS。`gfx_service.c`、`nvn.c`、`nvn_dk.c`、`nvn_vpool.c`、`nvn_upscale.c` 处理图形。`movie*`、`vdec*` 处理媒体。`crash.c`、`stall.c` 和 `logfile.c` 提供诊断。`shaders/` 包含内置 GLSL |
-| `src/common/` | `config.c`、`settings_model.c` 是配置和设置项逻辑。`dump.c`、`nso.c`、`nro.c`、`npdm.c`、`codec.c`、`patch.c`、`romfs.c` 负责格式与校验。`commit.c`、`slab.c`、`spanset.c` 管理内存。`nvn_cmd.c`、`nvn_fmt.c`、`nvn_state.c`、`nvn_vmap.c` 提供可移植图形逻辑。`movie_core.c`、`vdec_core.c` 和 `yuv.c` 提供视频核心逻辑 |
-| `src/settings/` | `main.cpp`、`game_tab.cpp`、`console_tab.cpp`、`kit.*`、`games.*` 负责 UI。`platform_switch.c` 使用 Switch 服务，`platform_desktop.c` 提供环境驱动的测试数据。`script.cpp` 支持桌面脚本操作和截图 |
-| `src/gui/` | `main.cpp`、`app.cpp`、`*_tab.cpp` 组织页面，`engine.*`、`proc.*`、`json.*`、`tasks.*` 负责进程和协议。`desk.*`、`widgets.*`、`pick.*`、`icon.*` 提供通用 UI、文件选择与图标转换 |
-| `src/borealis_notify/` | `notification_manager.cpp`、对应头文件和 `notification_manager.cmake`。CMake 为两个 UI 替换上游通知管理器 |
-| `include/o2n/` | `boot.h`、`gate.h`、`loader.h`、`rewrite.h` 是运行时接口。`config.h`、`settings_model.h`、`patch.h` 管理配置。`nvn_abi.h`、`nvn_pack.h`、`nvn_cmd.h`、`romfs.h`、`movie_core.h` 等定义 ABI 和数据格式 |
-| `app/Makefile` | devkitA64/libnx 构建，使用 `-std=gnu11`、`-march=armv8-a -mtune=cortex-a57 -mtp=soft -fPIE`、`-O2 -g` 和分段标志。生成运行时 NSO、模板 NPDM 和链接 map。deko3d 替换对象以 `-std=gnu++17 -fno-rtti -fno-exceptions` 单独编译 |
-| `src/settings/CMakeLists.txt`、`src/gui/CMakeLists.txt` | CMake 3.20 起。Settings 采用 C11/C++17，Switch 用 deko3d，桌面测试构建用 SDL2，Windows 默认关闭 ASan。GUI 用 C++17 和 SDL2，默认 Release，Windows 便携包使用内置 SDL2 |
-| `src/settings/i18n.*`、两套 UI 的 `res/i18n/` | 两套 UI 共用 `en-US`、`zh-Hans` 的语言解析和 CJK 字体回退。CMake 复制 Borealis 的内置资源，再加入各自的翻译 JSON |
-| `config/` | `game.npdm.json` 为 64 位应用元数据模板，定义线程、服务访问、内存和 kernel capabilities，由打包器填充每个标题的 Program ID。`settings.ini.example` 是版本 3 的用户设置示例，涵盖诊断、渲染、上采样、动态分辨率、帧率等 |
+| `src/game/` | `main.c` is the entry point for installed titles. It displays the reason if the configuration is missing or startup stops early |
+| `src/runtime/` | `boot.c` manages startup and cleanup. `layout.c`, `loader.c`, `rewrite.c` and `ro.c` handle module layout, mapping, Cortex-A57 adaptation and dynamic modules. `gate.c`/`gate_asm.s`, `ipc.c`, `iface.c`, `hook.c`/`hook_asm.s` and `s2only.c` handle system calls and SDK services. `commit_boot.c`/`commit_asm.s`, `reclaim.c` and `zerofill.c` handle lazy memory. `romfs_boot.c`/`romfs_io.c` handle RomFS. `gfx_service.c`, `nvn.c`, `nvn_dk.c`, `nvn_vpool.c` and `nvn_upscale.c` handle graphics. `movie*` and `vdec*` handle media. `crash.c`, `stall.c` and `logfile.c` provide diagnostics. `shaders/` contains built-in GLSL |
+| `src/common/` | `config.c` and `settings_model.c` handle configuration and settings. `dump.c`, `nso.c`, `nro.c`, `npdm.c`, `codec.c`, `patch.c` and `romfs.c` handle file formats and validation. `commit.c`, `slab.c` and `spanset.c` manage memory. `nvn_cmd.c`, `nvn_fmt.c`, `nvn_state.c` and `nvn_vmap.c` provide portable graphics logic. `movie_core.c`, `vdec_core.c` and `yuv.c` provide core video logic |
+| `src/settings/` | `main.cpp`, `game_tab.cpp`, `console_tab.cpp`, `kit.*` and `games.*` implement the UI. `platform_switch.c` uses Switch services, and `platform_desktop.c` provides test data driven by environment variables. `script.cpp` supports scripted desktop UI actions and screenshots |
+| `src/gui/` | `main.cpp`, `app.cpp` and `*_tab.cpp` organize the screens. `engine.*`, `proc.*`, `json.*` and `tasks.*` handle subprocesses and the protocol. `desk.*`, `widgets.*`, `pick.*` and `icon.*` provide shared UI, file selection and icon conversion |
+| `src/borealis_notify/` | Contains `notification_manager.cpp`, its header and `notification_manager.cmake`. CMake replaces the upstream notification manager for both UIs |
+| `include/o2n/` | `boot.h`, `gate.h`, `loader.h` and `rewrite.h` define runtime interfaces. `config.h`, `settings_model.h` and `patch.h` handle configuration. `nvn_abi.h`, `nvn_pack.h`, `nvn_cmd.h`, `romfs.h` and `movie_core.h` are among the headers that define the ABI and data formats |
+| `app/Makefile` | Builds with devkitA64/libnx using `-std=gnu11`, `-march=armv8-a -mtune=cortex-a57 -mtp=soft -fPIE`, `-O2 -g` and section flags. Produces the runtime NSO, template NPDM and linker map. Builds the deko3d replacement objects separately with `-std=gnu++17 -fno-rtti -fno-exceptions` |
+| `src/settings/CMakeLists.txt` and `src/gui/CMakeLists.txt` | Require CMake 3.20 or later. Settings uses C11/C++17, with deko3d on Switch and SDL2 for desktop tests. ASan is off by default on Windows. The GUI uses C++17 and SDL2, defaults to Release and uses bundled SDL2 for the Windows portable ZIP |
+| `src/settings/i18n.*` and both UIs' `res/i18n/` | The UIs share language resolution for `en-US` and `zh-Hans` and CJK font fallback. CMake copies the built-in Borealis resources, then adds each UI's translation JSON |
+| `config/` | `game.npdm.json` is the 64-bit application metadata template. It defines threads, service access, memory and kernel capabilities. The packer fills in each title's Program ID. `settings.ini.example` shows version 3 of the user settings, including diagnostics, rendering, upscaling, dynamic resolution and frame rate |
 
-### 游戏 Profile
+### Game profiles
 
-| 目录 | `profile.ini` | `asm/` | `patches/` | `custom_shaders/` | `versions/` |
+| Directory | `profile.ini` | `asm/` | `patches/` | `custom_shaders/` | `versions/` |
 | --- | --- | --- | --- | --- | --- |
-| `games/fast-fusion/`（Fast Fusion） | 有 | 8 个 `.s` | 14 个 `.ini` | 无 | 无 |
-| `games/mariotennis/`（Mario Tennis Fever） | 有 | 无 | 8 个 `.ini` | 无 | 无 |
-| `games/pokopia/`（Pokopia） | 有 | 1 个 `.s` | 12 个 `.ini` | 9 个 `.glsl` | 无 |
+| `games/fast-fusion/` (Fast Fusion) | Yes | 8 `.s` files | 14 `.ini` files | None | None |
+| `games/mariotennis/` (Mario Tennis Fever) | Yes | None | 8 `.ini` files | None | None |
+| `games/pokopia/` (Pokopia) | Yes | 1 `.s` file | 12 `.ini` files | 9 `.glsl` files | None |
 
-`games/local.ini.template` 记录本地 ExeFS、图标、着色器包和视频包路径，以及时钟和视频偏好。将它复制为对应 Profile 下被忽略的 `local.ini`。公共 `patches/*.ini` 按文件名顺序读取。多版本 Profile 支持 `versions/<version>/version.ini`、`patches/`、`asm/` 和 `custom_shaders/`，当前三个 Profile 均为单版本。模块构建 ID 与补丁预期旧值共同约束目标代码。详见 [Profile 文档](docs/profile.md)。
+`games/local.ini.template` lists paths for the local ExeFS, game icon, shader pack and video pack, along with clock and video preferences. Copy it into the matching profile directory as the ignored `local.ini`. The public `patches/*.ini` files load in filename order. Multi-version profiles support `versions/<version>/version.ini` and per-version `patches/`, `asm/` and `custom_shaders/` directories. All three current profiles target a single version each. Module build IDs and the expected original patch values constrain the target code. See the [profile guide](docs/profile.md).
 
-### PC 工具与脚本
+### PC tools and scripts
 
-| 位置 | 内容与职责 |
+| Location | Contents and responsibilities |
 | --- | --- |
-| `tools/shaders/` | `o2n_cra.py` 读 CRA，`o2n_shextract.py` 提取 NVN2，`o2n_shbuild.py` 转换、编译和打包，`o2n_uamcheck.py` 验证增量规则。`requirements.txt` 固定 `lz4` 和 Python 3.14 以下的 `backports.zstd`，`LICENSE-nxnative.txt` 记录来源。`uam/` 包含 `o2n-uam.patch` 和 `changes.json` |
-| `tools/shaders/xlate/` | `Program.cs` 支持 GLSL 或 SPIR-V 输出及绑定 JSON。`o2n_xlate.csproj` 为 `net10.0` 可执行项目，启用 unsafe、关闭 nullable，引用 vendored Ryujinx。`HalfLaneTest.cs` 和 `PredLutTest.cs` 汇入 `selftest` |
-| `tools/host/` | `o2n_nup.py` 验证并解包 NUP，`o2n_movies.py` 重编码视频并生成覆盖包，`o2n_shpack.py` 写 DKSH 主包、分卷、补丁包及存储缓冲区修正表 |
-| `tools/engine/` | `o2n_engine.py` 串联本地 CLI 与 GUI，`o2n_fetch.py` 获取匹配提交的源代码与工具包，或安装桌面发布包的内置载荷 |
-| `scripts/bootstrap.sh`、`env.sh`、`build.sh` | 首次初始化与工具检查、加载环境、转发到 `make` |
-| `scripts/build-settings.sh`、`build-gui.sh`、`build-shader-tools.sh`、`build-hacbrewpack.sh` | 分别构建 settings、桌面 GUI、离线 shader 工具和独立 NSP 打包工具 |
-| `scripts/build-switch-tools.sh`、`build-windows-bundle.py`、`test-windows-bundle.py`、`o2n_pe.py` | 用 UCRT64 构建 Windows 宿主工具、组装便携 ZIP、验证隔离安装和 PE 依赖 |
-| `scripts/fetch-borealis.sh`、`fetch-fonts.sh`、`fetch-pfd.sh` | 分别获取固定版本的 Borealis、IBM Plex 和 portable-file-dialogs |
-| `scripts/build-toolkit.py`、`build-appimage.sh`、`test-appimage.sh` | 组装预构建工具及对应源代码、打包 AppImage、运行隔离环境冒烟测试 |
-| `scripts/pack-game.py`、`o2n_profile.py`、`o2n_cave.py` | 创建 Profile 与打包 NSP、解析 Profile、从 Cave 汇编生成并校验补丁 INI |
-| `scripts/o2n_card.py`、`sdftp.py` | 封装 FTP、GIO/MTP 和挂载目录，提供配置生成、SD 卡同步与日志下载等命令 |
-| `scripts/collect-licenses.py`、`check-public-tree.sh` | 生成许可证清单和核对链接 map，扫描公开树内隐私与分发违规内容 |
+| `tools/shaders/` | `o2n_cra.py` reads CRA, `o2n_shextract.py` extracts NVN2, `o2n_shbuild.py` translates, compiles and packs shaders, and `o2n_uamcheck.py` verifies incremental rules. `requirements.txt` pins `lz4` and, for Python versions earlier than 3.14, `backports.zstd`. `LICENSE-nxnative.txt` records the source. `uam/` contains `o2n-uam.patch` and `changes.json` |
+| `tools/shaders/xlate/` | `Program.cs` supports GLSL or SPIR-V output and binding JSON. `o2n_xlate.csproj` defines a `net10.0` executable, enables unsafe code, disables nullable analysis and references the vendored Ryujinx code. `selftest` includes `HalfLaneTest.cs` and `PredLutTest.cs` |
+| `tools/host/` | `o2n_nup.py` validates and unpacks NUP files. `o2n_movies.py` re-encodes video and builds overlay packs. `o2n_shpack.py` writes the main DKSH pack, split volumes, patch packs and storage-buffer correction tables |
+| `tools/engine/` | `o2n_engine.py` connects the local CLI to the GUI. `o2n_fetch.py` fetches source and a toolkit for the matching commit or installs the payload bundled in a desktop release |
+| `scripts/bootstrap.sh`, `env.sh` and `build.sh` | Set up a new checkout and check tools, load the environment, and forward to `make`, respectively |
+| `scripts/build-settings.sh`, `build-gui.sh`, `build-shader-tools.sh` and `build-hacbrewpack.sh` | Build Settings, the desktop GUI, the offline shader tools and the standalone NSP packer, respectively |
+| `scripts/build-switch-tools.sh`, `build-windows-bundle.py`, `test-windows-bundle.py` and `o2n_pe.py` | Build Windows host tools in UCRT64, assemble the portable ZIP and verify isolated installation and PE dependencies |
+| `scripts/fetch-borealis.sh`, `fetch-fonts.sh` and `fetch-pfd.sh` | Fetch pinned versions of Borealis, IBM Plex and portable-file-dialogs, respectively |
+| `scripts/build-toolkit.py`, `build-appimage.sh` and `test-appimage.sh` | Assemble prebuilt tools with matching source, package the AppImage and run isolated smoke tests, respectively |
+| `scripts/pack-game.py`, `o2n_profile.py` and `o2n_cave.py` | Create profiles and package NSPs, parse profiles, and generate and validate patch INI files from cave assembly, respectively |
+| `scripts/o2n_card.py` and `sdftp.py` | Wrap FTP, GIO/MTP and mounted directories. Provide commands for generating configuration, syncing to the SD card and downloading logs |
+| `scripts/collect-licenses.py` and `check-public-tree.sh` | Generate the license inventory and check the linker map, and scan the public tree for privacy and distribution violations, respectively |
 
-`third_party/` 保存 deko3d 0.5.0 的源码子集和两份补丁、libvpx 1.17.0 的 VP8/VP9 解码子集、Ryujinx 1.3.2 的 Shader/Common/Spv.Generator 项目及 nxnative 和 Ounce2NX 修改、stb 图像头文件和许可证文本。忽略的 `external/` 保存获取或构建的 Borealis、portable-file-dialogs、IBM Plex、hacBrewPack、Mbed TLS、uam、翻译器输出和 shader venv。运行时的其余 deko3d 对象、libnx、stock uam 及 switch-tools 来自 devkitPro。主要文档包括 [构建](docs/building.md)、[命令行](docs/usage.md)、[桌面 GUI](docs/gui.md)、[Profile](docs/profile.md)、[FAQ](docs/faq.md) 和 [许可证](docs/licences.md)。
+`third_party/` contains a subset of the deko3d 0.5.0 source and two patches, the VP8/VP9 decoding subset of libvpx 1.17.0, the Ryujinx 1.3.2 Shader/Common/Spv.Generator projects with nxnative and Ounce2NX changes, stb image headers and license texts. The ignored `external/` holds downloaded or built copies of Borealis, portable-file-dialogs, IBM Plex, hacBrewPack, Mbed TLS and uam, along with translator output and the shader Python virtual environment. devkitPro supplies the remaining runtime deko3d objects, libnx, stock uam and switch-tools. See the [build guide](docs/building.md), [command-line guide](docs/usage.md), [desktop GUI guide](docs/gui.md), [profile guide](docs/profile.md), [FAQ](docs/faq.md) and [licenses](docs/licences.md).
 
-## 4. Windows 构建与国际化
+## 4. Windows builds and internationalization
 
-- MSYS2 UCRT64 可构建原生 `build/gui/ounce2nx-gui.exe`、`build/settings-desktop/Ounce2NX.exe`、`npdmtool.exe`、`nacptool.exe`、hacBrewPack、补丁版 uam 和自包含翻译器。便携 ZIP 使用内置 SDL2 和 Python，首次启动将载荷安装到 `%LOCALAPPDATA%\Ounce2NX`，GUI 设置写入 `%APPDATA%\Ounce2NX\desktop.ini`。
-- 两套 UI 支持 `en-US` 和 `zh-Hans`，默认按系统语言选择。桌面 GUI 的 **Settings** 与 Settings NRO 的 **System** 可手动选择，重启后生效。桌面测试可在 **Auto** 下用 `O2N_LANG` 覆盖系统语言。Settings NRO 从 SD 卡的 Ounce2NX 目录读取 `ui.ini`，桌面测试版可用 `O2N_SD_ROOT` 指定隔离目录。
-- WSL2 Ubuntu 用于 Linux 构建和公开树检查。本机仍需安装 devkitPro、devkitA64、libnx、deko3d、stock uam 和 switch-tools，才能在本地构建真实 Switch 运行时与 NRO，并验证 Cave 和运行时链接 map。
+- MSYS2 UCRT64 builds the native `build/gui/ounce2nx-gui.exe`, `build/settings-desktop/Ounce2NX.exe`, `npdmtool.exe` and `nacptool.exe`, as well as hacBrewPack, patched uam and the self-contained translator. The portable ZIP bundles SDL2 and Python and installs the payload to `%LOCALAPPDATA%\Ounce2NX` on first launch. The GUI writes its settings to `%APPDATA%\Ounce2NX\desktop.ini`.
+- Both UIs support `en-US` and `zh-Hans` and use the system language by default. Choose a language manually under **Settings** in the desktop GUI or **System** in the Settings NRO, then restart the app. For desktop tests, `O2N_LANG` can override the system language in **Auto** mode. The Settings NRO reads `ui.ini` from the Ounce2NX directory on the SD card. Set `O2N_SD_ROOT` to use an isolated directory in the desktop test build.
+- Use WSL2 Ubuntu for Linux builds and public-tree checks. Local builds of the real Switch runtime and NRO, cave verification and runtime linker map checks still require devkitPro, devkitA64, libnx, deko3d, stock uam and switch-tools.
 
-## 5. 开发准备 Runbook
+## 5. Development setup runbook
 
-1. 在 WSL2 Ubuntu 进入仓库根目录，运行 `git config core.hooksPath .githooks`。用 `git config --get core.hooksPath` 和 `git ls-files --eol` 复核，新增文件另查实际字节。运行 `make check-public`。
-2. 按目标配齐依赖。Switch 运行时需 devkitPro、devkitA64、libnx、deko3d、stock uam 和 switch-tools。shader 工具需 Meson、Bison、Flex、Mako 和 .NET 10 SDK。桌面 GUI 需 SDL2 开发文件与可用的 WSLg/Mesa OpenGL，视频重编码需 FFmpeg。AppImage 的额外依赖见 `.github/workflows/release.yml`。
-3. 运行 `./scripts/bootstrap.sh`。脚本会检查工具、获取 Borealis、在缺失时由 `.env.example` 创建 `.env`、尝试构建 hacBrewPack 和补丁版 uam，并构建 `make app`。按需编辑忽略的 `.env`，设置 `O2N_KEYS`、传输方式 `O2N_VIA` 与相应 FTP 参数、包输出 `O2N_OUTPUT`。每次新 shell 在根目录运行 `source scripts/env.sh`。确认 `./scripts/build-shader-tools.sh --uam-only` 或 `make shader-tools` 成功后，再运行 `make app` 以启用画面上采样器。
-4. 根据任务构建 `make gui` 或 `make game PROFILE=games/<folder>`。使用自有转储和密钥，把大文件、输出包和着色器工作目录放在仓库外，优先选 WSL2 的 Linux 文件系统。可用 `O2N_OUTPUT` 和 `O2N_WORK` 分别指定输出和 shader 工作位置。
-5. Ubuntu 26.04.1 适合本地开发。正式 Linux x86-64 发布使用 Ubuntu 22.04 基线和 GitHub Actions。较新发行版仅做本地打包测试时，可向 `scripts/build-toolkit.py` 与 `scripts/build-appimage.sh` 传 `--allow-libs`。该选项跳过发布兼容检查，产物只用于本地验证。
-6. Windows 从 UCRT64 shell 按 [构建文档](docs/building.md#windows-msys2-ucrt64) 编译桌面程序和宿主工具。打包时使用同一提交的 Switch 产物，先生成 toolkit，再生成并验证便携 ZIP。
+1. In WSL2 Ubuntu, go to the repository root and run `git config core.hooksPath .githooks`. Verify the setup with `git config --get core.hooksPath` and `git ls-files --eol`, and check new files' bytes separately. Run `make check-public`.
+2. Install dependencies for the target. The Switch runtime needs devkitPro, devkitA64, libnx, deko3d, stock uam and switch-tools. The shader tools need Meson, Bison, Flex, Mako and the .NET 10 SDK. The desktop GUI needs SDL2 development files and working OpenGL through WSLg/Mesa. Video re-encoding needs FFmpeg. See `.github/workflows/release.yml` for additional AppImage dependencies.
+3. Run `./scripts/bootstrap.sh`. It checks tools, fetches Borealis, creates `.env` from `.env.example` if needed, attempts to build hacBrewPack and patched uam, and runs `make app`. Edit the ignored `.env` as needed to set `O2N_KEYS`, the transfer method `O2N_VIA` and any corresponding FTP parameters, and the package output directory `O2N_OUTPUT`. In each new shell, run `source scripts/env.sh` from the repository root. To enable the upscaler, make sure `./scripts/build-shader-tools.sh --uam-only` or `make shader-tools` succeeds before running `make app`.
+4. Run `make gui` or `make game PROFILE=games/<folder>` as needed. Use your own dumps and keys. Keep large files, output packages and shader work directories outside the repository, preferably on the WSL2 Linux file system. Set `O2N_OUTPUT` for package output and `O2N_WORK` for shader work.
+5. Ubuntu 26.04.1 is suitable for local development. Official Linux x86-64 releases target Ubuntu 22.04 and use GitHub Actions. For local packaging tests on newer distributions, you can pass `--allow-libs` to `scripts/build-toolkit.py` and `scripts/build-appimage.sh`. This option skips release compatibility checks. Use the resulting artifacts only for local verification.
+6. On Windows, build the desktop apps and host tools from a UCRT64 shell. Package with Switch artifacts from the same commit. Build the toolkit first, then build and verify the portable ZIP. See the [Windows build guide](docs/building.md#windows-msys2-ucrt64).
 
-## 6. 验证与 CI
+## 6. Verification and CI
 
-| 检查 | 内容 | 本次交接状态 |
+| Check | Coverage | Status at handoff |
 | --- | --- | --- |
-| `make check-public`、`scripts/check-public-tree.sh` | 扫描公开树。hook 使用同一脚本 | WSL2 Ubuntu 检查 |
-| `py -3 -I -B scripts/check-i18n.py` / `make check-i18n` | 检查翻译键、占位符及字面量查找 | 两套 UI 的双语资源通过。构建目录内的 Borealis 资源和项目 JSON 均与源文件一致 |
-| `make check-cave` | 用 devkitA64 汇编并比对生成的补丁 INI | 找到 9 个 `.s`，因缺 `aarch64-none-elf-as` 受阻 |
-| `external/xlate/o2n_xlate selftest` 或 `external/xlate/o2n_xlate.exe selftest` | 半精度 lane 折叠、全部 256 个 PLOP3 真值表及操作数约束 | Windows 翻译器在便携 ZIP 冒烟测试中通过 |
-| `python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map` | 检查静态链接库是否全在许可证清单 | 待生成运行时链接 map |
-| `scripts/test-appimage.sh <AppImage>` | 在隔离的临时 HOME/PATH 中解包和安装，检查工具、许可证、Python 依赖、selftest、DKSH 样例、uam ID 和动态库 | 待 AppImage 产物。窗口行为单独验证 |
-| `python3 -I scripts/test-windows-bundle.py <Windows ZIP>` | 在隔离目录检查安装、PE 导入、许可证、doctor 和工具 | 本地 ZIP 使用 Switch 占位产物通过，待用真实 NSO 和 NRO 验证 |
-| `python3 -I tools/shaders/o2n_uamcheck.py <old-uam> <new-uam> <work-dir>` | 对比两版 uam 输出，找出被 `changes.json` 规则漏掉的着色器 | 待两版编译器及 GLSL 工作目录 |
-| `python3 -I tools/engine/o2n_engine.py --repo . doctor` | 汇报当前 checkout 的工具、载荷和各步骤前置依赖 | Windows 便携 ZIP 的隔离安装检查通过 |
-| `py -3 -I -B`、`bash -n`、`git diff --check` | 核对改动文件的字节格式、Python/JSON/YAML、Bash 语法及差异空白 | 最终工作树检查 |
-| `boot_stop=selftest` / `boot_stop=map` | 在 Switch 1 上分别停在 CPU 合成自测之后或映射阶段结束，便于定位启动问题 | 待运行时、合规转储和实机 |
-| `src/runtime/selftest.c`、`commit_boot.c`、`nvn_selftest.c`、`nvn_cstest.c` | 实机验证重写、映射与 SVC gate，lazy memory 故障恢复，NVN 及计算着色器。另有上采样与 YUV 自测 | 待实机 |
-| `O2N_LANG`、`O2N_UI_SCRIPT`、`O2N_UI_SHOTS` | 启动桌面 UI、确认语言并截图退出 | 两个 Windows 程序在 `en-US` 和 `zh-Hans` 下均正常退出。在隔离目录通过界面保存 `zh-Hans`，重启时从 `desktop.ini` 和 `ui.ini` 恢复 |
+| `make check-public`, `scripts/check-public-tree.sh` | Scan the public tree. The hook uses the same script | Checked in WSL2 Ubuntu |
+| `py -3 -I -B scripts/check-i18n.py` / `make check-i18n` | Check translation keys, placeholders and literal lookup calls | Both UIs passed with both languages. The Borealis resources and project JSON in the build directories matched their sources |
+| `make check-cave` | Assemble with devkitA64 and compare the generated patch INI files | Found 9 `.s` files. Blocked by missing `aarch64-none-elf-as` |
+| `external/xlate/o2n_xlate selftest` or `external/xlate/o2n_xlate.exe selftest` | Half-precision lane folding, all 256 PLOP3 truth tables and operand constraints | The Windows translator passed in the portable ZIP smoke test |
+| `python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map` | Check that the license inventory covers every statically linked library | Passed in the GitHub Actions `switch` job |
+| `scripts/test-appimage.sh <AppImage>` | Unpack and install with an isolated temporary HOME and PATH, then check tools, licenses, Python dependencies, selftest, a DKSH sample, the uam ID and shared libraries | Passed in the GitHub Actions `appimage` job. Verify window behavior separately |
+| `python3 -I scripts/test-windows-bundle.py <Windows ZIP>` | Check installation, PE imports, licenses, doctor and tools in an isolated directory | Passed with the built Switch NSO and NRO in the GitHub Actions `windows` job |
+| `python3 -I tools/shaders/o2n_uamcheck.py <old-uam> <new-uam> <work-dir>` | Compare output from two uam versions to find shaders missed by the `changes.json` rules | Pending both compiler versions and a GLSL work directory |
+| `python3 -I tools/engine/o2n_engine.py --repo . doctor` | Report the current checkout's tools, payload and prerequisites for each step | Passed in the isolated installation of the Windows portable ZIP |
+| `py -3 -I -B`, `bash -n` and `git diff --check` | Check changed files' byte format, Python/JSON/YAML and Bash syntax, and whitespace in the diff | Final working-tree checks |
+| `boot_stop=selftest` / `boot_stop=map` | On Switch 1, stop after the synthetic CPU self-test or at the end of mapping, respectively, to isolate startup problems | Pending the runtime, a compliant dump and hardware |
+| `src/runtime/selftest.c`, `commit_boot.c`, `nvn_selftest.c` and `nvn_cstest.c` | Verify rewriting, mapping and the SVC gate, lazy memory fault recovery, NVN and compute shaders on hardware. Additional self-tests cover upscaling and YUV | Pending hardware |
+| `O2N_LANG`, `O2N_UI_SCRIPT` and `O2N_UI_SHOTS` | Start the desktop UIs, verify the language, take screenshots and exit | Both Windows apps exited normally in `en-US` and `zh-Hans`. In isolated directories, both apps saved `zh-Hans` through the UI and restored it on restart from `desktop.ini` and `ui.ini` |
 
-发布工作流为 `.github/workflows/release.yml`，支持手动触发或推送 `v*` tag。`switch` job 在 devkitA64 容器内构建运行时与 NRO，并检查补丁版 uam 和许可证 map。`linux` job 生成 Linux x86-64 toolkit，`appimage` job 在 Ubuntu 22.04 构建并测试 AppImage，并在 Debian 12、Fedora 41 和 Arch 上补充冒烟测试。`windows` job 复用 `switch` 产物，在 Windows 的 UCRT64 环境中构建原生工具和 GUI，生成 toolkit 与便携 ZIP 后运行冒烟测试。tag 流程汇总两平台产物并创建草稿 Release。仍需在 GitHub Actions 上用真实 Switch 产物跑完整流程，并在实机验证运行时及 NRO。
+The release workflow, `.github/workflows/release.yml`, runs manually or when a `v*` tag is pushed. The `switch` job builds the runtime and NRO in a devkitA64 container and checks patched uam and linker map license coverage. The `linux` job builds the Linux x86-64 toolkit. The `appimage` job builds and tests the AppImage on Ubuntu 22.04, with additional smoke tests on Debian 12, Fedora 41 and Arch. The `windows` job reuses the `switch` artifacts, builds the native tools and GUI in UCRT64 on Windows, produces the toolkit and portable ZIP, and runs smoke tests. A tag run collects the artifacts from both platforms and creates a draft release. Manual run 47878644765 for `bb9c6c2` passed `switch`, `linux`, `appimage` and `windows` with the built Switch NSO and NRO. The `release` job was skipped as expected for `workflow_dispatch`. The runtime and NRO still need hardware verification. [GitHub Actions run 47878644765](https://github.com/P4rfa1t/Ounce2NX/actions/runs/47878644765)
 
-## 7. 维护陷阱
+## 7. Maintenance pitfalls
 
-- **补丁版 uam 与缓存。** 游戏 shader pack 和运行时画面上采样依赖项目补丁版 `o2n-uam`。`app/Makefile` 记录 `uam-kind`，stock 与补丁版切换时重编相应 shader 和 `nvn_upscale.o`。变更补丁后更新 `changes.json` 的末尾条目。该文件按源码 ID 和匹配规则判断缓存是否可复用。规则可匹配 GLSL 或旧模块的 constant data。空规则列表表示无着色器受影响，缺规则或未知编译器 ID 会触发全量重编。
-- **游戏线程与内存。** `GAME_THREAD_OBJS` 使用 `-mgeneral-regs-only -fno-tree-loop-distribute-patterns`，NVN、movie、vdec 按各自目标文件规则处理 FP/NEON。游戏线程避免 newlib/libnx 线程状态及阻塞锁，未实现操作返回对应类型错误并只记录一次。默认 `memory = lazy` 保留较大虚拟堆、按需提交内存并在符合条件时回收全零页。初始化或自测失败时回退 real heap，`memory = real` 则直接使用可用的真实堆。
-- **FAT32 分卷和覆盖优先级。** 大 RomFS 文件放到 `<name>.o2n-parts/`，分片名为 `0`、`1` 等，每片 4,294,901,760 字节，末片可更短。shader pack 用 `shaders.pack` 和 `shaders.<n>.pack`，默认 3,584 MiB 分卷阈值。`shaders.fix.pack` 优先于主包，换包后遗留的旧补丁包可能覆盖新模块。
-- **许可证和公开树。** 两个 UI 使用 MIT 的 `src/borealis_notify/` 替换 GPL-3.0 通知管理器。独立的 GPL-2.0 `hacBrewPack` 链接 Mbed TLS 2.16.12 并分发对应源码。发布基线为 glibc 2.35、`GLIBCXX_3.4.30`，`o2n-uam` 禁止链接 `jemalloc`。公开树拦截密钥、游戏数据/图标/日志、特定私有或生成目录、超过 4 MiB 的文件、本机用户路径及越界的游戏 `title_id`。规则见 `scripts/check-public-tree.sh` 和 [许可证文档](docs/licences.md)。
-- **文档偏差。** `third_party/deko3d/README.md` 提及当前不存在的 `make check`/`check-build`。`fetch-pfd.sh` 头部把 bootstrap 写成调用者，实际由 GUI 构建和打包路径调用。以根 `Makefile`、实际脚本和发布工作流判断可执行入口。
-- **WSL2 内存与跨盘性能。** 大型 shader 构建会同时占用内存和磁盘带宽。转储和工作目录优先放 WSL2 Linux 文件系统。遇到 OOM 时检查 WSL2 内存配额与并行度，可用 `O2N_SHADER_JOBS` 和 `O2N_SHADER_MEM_GIB` 调整，修改 WSL 设置后按需重启 WSL。
+- **Patched uam and caching.** Game shader packs and runtime upscaling depend on the project's patched `o2n-uam`. `app/Makefile` records `uam-kind` and rebuilds the relevant shaders and `nvn_upscale.o` when switching between stock and patched uam. After changing the patch, update the last entry in `changes.json`. It uses source IDs and matching rules to decide whether to reuse cached output. Rules can match GLSL or constant data in an old module. An empty rule list means zero shaders are affected. Missing rules or an unknown compiler ID trigger a full rebuild.
+- **Game threads and memory.** `GAME_THREAD_OBJS` uses `-mgeneral-regs-only -fno-tree-loop-distribute-patterns`. NVN, movie and vdec use per-object rules for FP/NEON. Game threads avoid newlib and libnx thread state and blocking locks. Return the appropriate error type for unimplemented operations and log each kind only once. The default `memory = lazy` reserves a larger virtual heap, commits memory on demand and reclaims zero-filled pages when eligible. Initialization or self-test failures fall back to the real heap. `memory = real` uses the available real heap directly.
+- **FAT32 splitting and overlay precedence.** Large RomFS files go in `<name>.o2n-parts/` with parts named `0`, `1` and so on. Each part is 4,294,901,760 bytes, and the final part may be shorter. Shader packs use `shaders.pack` and `shaders.<n>.pack`, with a default split threshold of 3,584 MiB. `shaders.fix.pack` takes precedence over the main pack. A stale patch pack can override newer modules after a pack update.
+- **Licenses and the public tree.** Both UIs use the MIT-licensed `src/borealis_notify/` to replace the GPL-3.0 notification manager. The standalone GPL-2.0 `hacBrewPack` links against Mbed TLS 2.16.12 and ships with the corresponding source. Release symbol ceilings are glibc 2.35 and `GLIBCXX_3.4.30`. `o2n-uam` must never link against `jemalloc`. The public-tree check rejects keys, game data, game icons, logs, specific private or generated directories, files larger than 4 MiB, machine-specific user paths and game `title_id` values outside allowed locations. See `scripts/check-public-tree.sh` and the [licenses guide](docs/licences.md).
+- **Outdated documentation.** `third_party/deko3d/README.md` still mentions the removed `make check`/`check-build` targets. The header of `fetch-pfd.sh` incorrectly names bootstrap as the caller. The GUI build and packaging scripts call it. Use the root `Makefile`, the scripts and the release workflow to determine the current entry points.
+- **WSL2 memory and cross-drive performance.** Large shader builds use both memory and disk bandwidth. Keep dumps and work directories on the WSL2 Linux file system when possible. If a build runs out of memory, check the WSL2 memory limit and build parallelism. Adjust `O2N_SHADER_JOBS` and `O2N_SHADER_MEM_GIB` as needed, and restart WSL if required after changing its settings.
