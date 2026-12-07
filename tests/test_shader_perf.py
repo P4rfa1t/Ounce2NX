@@ -1,0 +1,823 @@
+import concurrent.futures as cf
+import contextlib
+import gzip
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+import zlib
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+sb = load("o2n_shbuild", "tools/shaders/o2n_shbuild.py")
+sp = load("o2n_shpack", "tools/host/o2n_shpack.py")
+engine = load("o2n_engine", "tools/engine/o2n_engine.py")
+sx = load("o2n_shextract", "tools/shaders/o2n_shextract.py")
+
+
+def shader_key(number):
+    return f"{number:016x}"
+
+
+def module(stage, payload=b"code!", scratch=0):
+    return (struct.pack("<6I", sp.DKSH_MAGIC, 24, 48, len(payload), 24, 1)
+            + struct.pack("<6I", sb.DKSH_PROGRAM_TYPE[stage], 0, 8, 0, 0, scratch) + payload)
+
+
+class ShaderBuildTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.work, self.extract = self.root / "work", self.root / "extract"
+        for sub in ("glsl", "dksh", "comp"):
+            (self.work / sub).mkdir(parents=True)
+        (self.extract / "parts").mkdir(parents=True)
+        self.opts = SimpleNamespace(work=self.work, extract=self.extract, j=2, mem=1 << 30,
+                                    timeout=3600, uam="uam", xlate="xlate", host=None,
+                                    host_answers={}, second=False, maxregs={}, gs_masks={},
+                                    rows={}, tools={"uam": "original", "xlate": "mock"}, image_lines=[])
+        output = contextlib.redirect_stdout(io.StringIO())
+        output.__enter__()
+        self.addCleanup(output.__exit__, None, None, None)
+
+    def extraction_jobs(self, specs):
+        part = self.extract / "parts" / "0.bin"
+        with part.open("wb") as f:
+            for i, (stage, code, c1, *padding) in enumerate(specs, 1):
+                ctl = bytearray(0xc0)
+                ncode = len(code) + len(c1) + (len(padding[0]) if padding else 0)
+                struct.pack_into("<III", ctl, 0x38, len(code), 0, len(code))
+                struct.pack_into("<I", ctl, 0x44, len(code) + len(c1))
+                self.opts.rows[shader_key(i)] = (stage, part.name, f.tell(), len(ctl), ncode)
+                f.write(ctl + code + c1)
+                if padding:
+                    f.write(padding[0])
+        return sb.make_jobs(self.opts, self.opts.rows, list(self.opts.rows))
+
+    def translator(self, emit, bad_keys=()):
+        called = []
+
+        def run(argv, **_kwargs):
+            _, job_arg, out_arg, *host_args = argv[argv.index("glsl"):]
+            job_file, output = Path(job_arg), Path(out_arg)
+            host = json.loads(Path(host_args[0]).read_text()) if host_args else {}
+            errors = []
+            for job in json.loads(job_file.read_text()):
+                key = job["key"]
+                code = Path(job["code"]).read_bytes()
+                c1 = Path(job["c1"]).read_bytes() if "c1" in job else None
+                called.append((job, code, c1, host))
+                if key in bad_keys:
+                    errors.append(f"FAIL\t{key}\t{job['stage']}\tbad shader\tRyujinx")
+                    continue
+                (output / (key + ".glsl")).write_bytes(emit(job, code, c1, host))
+                # A second occurrence of the key must be left alone by fan-out.
+                meta = {"key": key, "stage": job["stage"], "notes": [key, "line\nbreak"],
+                        "gs_attributes": job.get("gs_attributes")}
+                (output / (key + ".json")).write_bytes(json.dumps(meta, indent=2).encode())
+            return SimpleNamespace(returncode=bool(errors), stderr="\n".join(errors))
+
+        @contextlib.contextmanager
+        def legacy():
+            with mock.patch.object(sb.subprocess, "run", side_effect=run), \
+                    mock.patch.object(sb, "worker_supported", return_value=False):
+                yield
+
+        return called, legacy()
+
+    def compiler(self, build=None):
+        called = []
+
+        def run(_self, stage, dst, src, cap, *, admitted):
+            self.assertTrue(admitted)
+            with open(src, "rb") as f:
+                data = f.read()
+            called.append((stage, data, cap))
+            if build is not None:
+                return build(stage, dst, data, cap)
+            with open(dst, "wb") as f:
+                f.write(module(stage, data))
+            return 0, ""
+
+        return called, mock.patch.object(sb.Compiler, "run", run)
+
+    def glsl(self, key, data):
+        sb.source_manifest(self.opts).record(key, sb.write_glsl(self.opts, key, data))
+
+    def test_translation_deduplicates_across_batches_and_preserves_bindings(self):
+        jobs = self.extraction_jobs([
+            ("vs", b"code", b"CONST", b"x"), ("vs", b"code", b"CONST", b"y"),
+            ("ps", b"code", b"CONST"), ("vs", b"code", b"other"), ("vs", b"code", b""),
+            ("vs", b"code", b"CONST"), ("vs", b"other", b"CONST"), ("vs", b"code", b"CONST"),
+        ])
+        jobs[2]["stage_bank"] = jobs[0]["stage_bank"]  # Vary only stage.
+        jobs[5]["sampler_types"] = {"72": "Texture3D"}
+        plain = self.work / "glsl" / (shader_key(8) + ".glsl")
+        plain.write_bytes(b"stale legacy plain GLSL")
+        called, mock_run = self.translator(lambda *_: b"real GLSL")
+        with mock_run, mock.patch.object(sb, "BATCH", 1):
+            sb.translate(self.opts, jobs, {})
+        translated = {job["key"] for job, *_ in called}
+        self.assertEqual(translated, {j["key"] for j in jobs} - {shader_key(2), shader_key(8)})
+        self.assertEqual(len(called), 6)
+        self.assertEqual(list((self.work / "in").iterdir()), [])
+        self.assertFalse(plain.exists())
+        binding = lambda k: (self.work / "glsl" / (k + ".json")).read_bytes()
+        old, alias = shader_key(1).encode(), shader_key(2).encode()
+        self.assertEqual(binding(shader_key(2)), binding(shader_key(1)).replace(old, alias, 1))
+        for job in jobs:
+            self.assertEqual(sb.read_glsl(self.opts, job["key"]), b"real GLSL")
+            self.assertEqual(json.loads(binding(job["key"]))["key"], job["key"])
+
+    def test_failed_translation_is_cached_for_aliases_and_can_be_retried(self):
+        jobs = self.extraction_jobs([("vs", b"x", b"")] * 2)
+        a, b = (j["key"] for j in jobs)
+        fails = {}
+        called, run = self.translator(lambda *_: b"GLSL", bad_keys=[a])
+        with run:
+            sb.translate(self.opts, jobs, fails)
+        self.assertEqual(len(called), 1)
+        self.assertEqual(fails, {a: ("bad shader", "Ryujinx"), b: ("bad shader", "Ryujinx")})
+        self.assertEqual(sb.load_fails(self.opts), fails)
+        for job in jobs:
+            job["image_formats"] = {"72": "R32Float"}
+        called, run = self.translator(lambda *_: b"retried GLSL")
+        with run, mock.patch.object(sb.os, "link", side_effect=OSError("no hardlinks")):
+            sb.translate(self.opts, jobs, fails)
+        self.assertEqual(len(called), 1)
+        self.assertEqual(sb.load_fails(self.opts), {})
+        self.assertEqual(sb.read_glsl(self.opts, b), b"retried GLSL")
+
+    def test_main_resume_respects_cached_failures_and_rebuilds_missing_glsl(self):
+        self.extraction_jobs([("vs", b"good", b"")] * 2 + [("vs", b"bad", b"")] * 2)
+        index = self.extract / "shaders.tsv"
+        index.write_text("".join("\t".join(map(str, (key, *row))) + "\n"
+                                 for key, row in self.opts.rows.items()))
+        argv = ["o2n_shbuild.py", "--no-profile", "-j", "2", str(self.extract), str(self.work)]
+        called, translate = self.translator(lambda *_: b"GLSL", bad_keys=[shader_key(3)])
+        compiled, uam = self.compiler()
+        with translate, uam, mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(sb, "tool_hashes", return_value={"uam": "uam", "xlate": "xlate"}), \
+                mock.patch.object(sb.os, "sync", create=True):
+            self.assertEqual(sb.main(), 1)
+            self.assertEqual(sb.main(), 1)
+            self.assertCountEqual([job["key"] for job, *_ in called],
+                                  [shader_key(1), shader_key(3)])
+            Path(sb.glsl_gz(self.opts, shader_key(2))).unlink()
+            self.assertEqual(sb.main(), 1)
+        self.assertEqual(called[-1][0]["key"], shader_key(2))
+        self.assertEqual(len(called), 3)
+        self.assertEqual(len(compiled), 1)
+        self.assertEqual(set(sb.load_fails(self.opts)), {shader_key(3), shader_key(4)})
+
+    def test_translation_version_change_invalidates_keys_outside_current_selection(self):
+        self.extraction_jobs([("vs", b"first", b""), ("vs", b"second", b"")])
+        index = self.extract / "shaders.tsv"
+        index.write_text("".join("\t".join(map(str, (key, *row))) + "\n"
+                                 for key, row in self.opts.rows.items()))
+        argv = ["o2n_shbuild.py", "--no-profile", "-j", "2", str(self.extract), str(self.work)]
+        keys = self.root / "keys.txt"
+        keys.write_text(shader_key(1) + "\n")
+        called, translate = self.translator(lambda job, *_: job["key"].encode())
+        _, uam = self.compiler()
+        tools = {"uam": "uam", "xlate_output": "version-1"}
+        with translate, uam, mock.patch.object(sb, "tool_hashes", return_value=tools), \
+                mock.patch.object(sb.os, "sync", create=True):
+            with mock.patch.object(sys, "argv", argv):
+                self.assertEqual(sb.main(), 0)
+            tools["xlate_output"] = "version-2"
+            with mock.patch.object(sys, "argv", argv[:1] + ["--keys", str(keys)] + argv[1:]):
+                self.assertEqual(sb.main(), 0)
+            with mock.patch.object(sys, "argv", argv):
+                self.assertEqual(sb.main(), 0)
+        ordered = [job["key"] for job, *_ in called]
+        self.assertCountEqual(ordered[:2], [shader_key(1), shader_key(2)])
+        self.assertEqual(ordered[2:], [shader_key(1), shader_key(2)])
+
+    def test_geometry_image_and_texture_retries_keep_distinct_options(self):
+        jobs = self.extraction_jobs([("gs", b"same", b"")] * 2)
+        a, b = (j["key"] for j in jobs)
+        image = (b"layout (binding = 0, rgba8) uniform image2D gs_i_tcb_48_r;\n"
+                 b"imageLoad(gs_i_tcb_48_r);\ntextureSize(gs_t_tcb_48, 0).b;\n")
+
+        def emit(job, *_):
+            if job.get("sampler_types"):
+                return b"texture retry"
+            return image
+
+        called, run = self.translator(emit)
+        fails = {}
+        with run:
+            sb.translate(self.opts, jobs, fails)
+            self.assertEqual(len(called), 1)
+            jobs[0]["gs_attributes"] = [3]
+            stale = sb.gs_stale(self.opts, jobs)
+            self.assertEqual(stale, jobs[:1])
+            sb.translate(self.opts, stale, fails)
+            self.opts.image_lines = [f"{a} 0 0x0a", f"{b} 0 0x0a"]
+            retry, _notes = sb.image_formats(self.opts, jobs)
+            self.assertEqual(retry, jobs)
+            sb.translate(self.opts, retry, fails)
+            comp = {key: (1, "0:3(1): error: invalid swizzle", 0, "") for key in (a, b)}
+            compiled, uam = self.compiler()
+            with uam:
+                retried = sb.txq_retry(self.opts, jobs, comp, fails)
+        self.assertEqual(retried, {a, b})
+        self.assertEqual(len(called), 6)
+        self.assertEqual(len(compiled), 1)
+        self.assertTrue(all(j["image_formats"] == {"72": "R32Float"} and
+                            j["sampler_types"] == {"72": "Texture3D"} for j in jobs))
+
+    def test_best_of_two_deduplicates_per_variant_and_resumes(self):
+        jobs = self.extraction_jobs([("vs", b"same", b"")] * 2)
+        self.opts.second = True
+
+        def emit(_job, _code, _c1, host):
+            return b"second" if host.get(sb.HOIST_OFF) is False else b"first source"
+
+        called, translate = self.translator(emit)
+        compiled, uam = self.compiler()
+        comp, fails = {}, {}
+        with translate, uam, mock.patch.object(sb, "tool_hashes", return_value=self.opts.tools):
+            sb.translate(self.opts, jobs, fails)
+            sb.compile_all(self.opts, comp, jobs)
+            picked = sb.second_version(self.opts, jobs, comp, fails, {j["key"] for j in jobs})
+            self.assertEqual(set(picked.values()), {"fewer instructions"})
+            self.assertEqual(set(picked), {j["key"] for j in jobs})
+            self.assertEqual(sb.second_version(self.opts, jobs, comp, fails, set()), picked)
+        self.assertEqual([host for *_, host in called], [{}, {sb.HOIST_OFF: False}])
+        self.assertEqual(len(compiled), 2)
+        for key in picked:
+            path = self.work / "b" / "pick" / (key + ".dksh")
+            self.assertEqual(path.read_bytes(), module("vs", b"second"))
+            meta = self.work / "b" / "glsl" / (key + ".json")
+            self.assertEqual(json.loads(meta.read_text())["key"], key)
+
+    def test_source_manifest_level_warm_stale_and_legacy(self):
+        key = shader_key(1)
+        data = b"abcdefgh" * 200
+        with mock.patch.object(sb.gzip, "compress", wraps=gzip.compress) as compress:
+            self.glsl(key, data)
+        compress.assert_called_once_with(data, compresslevel=3, mtime=0)
+        sb.source_manifest(self.opts).save()
+        path = self.work / "glsl-manifest.json"
+        gz = Path(sb.glsl_gz(self.opts, key))
+        digest = hashlib.sha1(data).hexdigest()
+        self.assertEqual(json.loads(path.read_text()),
+                         {"version": 1, "sources": {
+                             key: [digest, len(data), gz.stat().st_size, gz.stat().st_mtime_ns]}})
+        self.assertFalse(path.with_suffix(".json.tmp").exists())
+        sources = sb.SourceManifest(self.opts)
+        metadata = sb.scan_metadata(gz.parent, ".glsl.gz")
+        self.assertEqual((metadata[gz.name].st_size, metadata[gz.name].st_mtime_ns),
+                         (gz.stat().st_size, gz.stat().st_mtime_ns))
+        with mock.patch.object(sb.gzip, "decompress", side_effect=AssertionError("inflated")), \
+                mock.patch.object(sb.os, "stat", side_effect=AssertionError("per-path stat")):
+            self.assertEqual(sources.info(self.opts, key, metadata), (digest, len(data)))
+        stat = gz.stat()
+        os.utime(gz, ns=(stat.st_atime_ns, stat.st_mtime_ns - 2_000_000_000))
+        with mock.patch.object(sb.gzip, "decompress", wraps=gzip.decompress) as decompress:
+            metadata = sb.scan_metadata(gz.parent, ".glsl.gz")
+            self.assertEqual(sources.info(self.opts, key, metadata), (digest, len(data)))
+            sb.write_json(path, {"version": 0, "sources": sources.entries})
+            self.assertEqual(sb.SourceManifest(self.opts).info(self.opts, key),
+                             (digest, len(data)))
+            self.assertEqual(decompress.call_count, 2)
+        plain = self.work / "glsl" / (shader_key(2) + ".glsl")
+        plain.write_bytes(data)
+        sb.pack_all_glsl(self.opts, [shader_key(2)])
+        self.assertFalse(plain.exists())
+        self.assertEqual(sb.SourceManifest(self.opts).info(self.opts, shader_key(2)),
+                         (digest, len(data)))
+
+    def test_compile_groups_by_stage_cap_and_options_and_skips_warm_aliases(self):
+        a, b, c, d, e = keys = [shader_key(n) for n in range(1, 6)]
+        for key in keys:
+            self.glsl(key, b"same source")
+        jobs = [{"key": key, "stage": "ps" if key == c else "vs"} for key in keys]
+        self.opts.maxregs[d] = 32
+        called, run = self.compiler()
+        with run, mock.patch.dict(os.environ, {"UAM_RA_RETRIES": "16"}):
+            sb.compile_all(self.opts, {}, jobs[:4])
+            self.assertCountEqual(called, [("vs", b"same source", 0),
+                                          ("ps", b"same source", 0),
+                                          ("vs", b"same source", 32)])
+            alias = self.work / "dksh" / (b + ".dksh")
+            original = alias.stat()
+            comp = {}
+            with mock.patch.object(sb.gzip, "decompress", side_effect=AssertionError("inflated")), \
+                    mock.patch.object(sb, "link_or_copy", side_effect=AssertionError("overwrote")):
+                sb.compile_all(self.opts, comp, [jobs[1], jobs[0], jobs[2], jobs[3]])
+            self.assertEqual(comp.keys(), {a, b, c, d})
+            self.assertEqual(alias.stat().st_mtime_ns, original.st_mtime_ns)
+            # An unrelated key with the same source can reuse it without the old keys.
+            sb.compile_all(self.opts, {}, [jobs[-1]])
+            self.assertEqual(len(called), 3)
+            self.assertEqual((self.work / "dksh" / (e + ".dksh")).read_bytes(),
+                             module("vs", b"same source"))
+            with mock.patch.dict(os.environ, {"O2N_UAM_FLAT_SPILL": "1"}):
+                sb.compile_all(self.opts, {}, [jobs[-1]])
+        self.assertEqual(len(called), 4)
+        self.assertEqual((self.work / "dksh" / (c + ".dksh")).read_bytes(),
+                         module("ps", b"same source"))
+
+    def test_warm_alias_compares_content_when_the_inode_differs(self):
+        a, b = shader_key(1), shader_key(2)
+        for k in (a, b):
+            self.glsl(k, b"code")
+        jobs = [{"key": k, "stage": "vs"} for k in (a, b)]
+        called, run = self.compiler()
+        with run, mock.patch.object(sb.os, "link", side_effect=OSError("no hardlinks")):
+            sb.compile_all(self.opts, {}, jobs)
+        dst = self.work / "dksh" / (b + ".dksh")
+        with run, mock.patch.object(sb, "link_or_copy", wraps=sb.link_or_copy) as publish:
+            sb.compile_all(self.opts, {}, jobs)
+            publish.assert_not_called()
+            dst.write_bytes(module("vs", b"bad!"))
+            sb.compile_all(self.opts, {}, jobs)
+            self.assertEqual(publish.call_count, 1)
+        self.assertEqual(len(called), 1)
+        self.assertEqual(dst.read_bytes(), module("vs", b"code"))
+
+    def test_legacy_memo_and_uam_reach_rules_survive_representative_change(self):
+        a, b = shader_key(1), shader_key(2)
+        for key in (a, b):
+            self.glsl(key, b"source")
+        jobs = [{"key": key, "stage": "vs"} for key in (a, b)]
+        old_hash = hashlib.sha1(b"source").hexdigest()
+        (self.work / "dksh" / (b + ".dksh")).write_bytes(module("vs", b"kept"))
+        sb.write_json(str(self.work / "comp" / (b + ".json")),
+                      {"glsl": old_hash, "uam": "old exe", "uam_id": "old", "rc": 0})
+        changes = self.root / "changes.json"
+        changes.write_text(json.dumps({"changes": [{"id": "old"}, {"id": "unaffected", "rule": []},
+                                                   {"id": "reaches", "rule": [{"glsl": "source"}]}]}))
+        self.opts.tools = {"uam": "new exe", "uam_id": "unaffected"}
+        called, run = self.compiler()
+        with run, mock.patch.object(sb, "UAM_CHANGES", changes), \
+                mock.patch.dict(os.environ, {"UAM_RA_RETRIES": "16"}):
+            with mock.patch.object(sb.gzip, "decompress", side_effect=AssertionError("inflated")):
+                sb.compile_all(self.opts, {}, jobs)
+                self.assertEqual((self.work / "dksh" / (a + ".dksh")).read_bytes(),
+                                 module("vs", b"kept"))
+                memo, = (self.work / "comp" / "by-source").glob("*.json")
+                self.assertEqual(json.loads(memo.read_text())["uam_id"], "old")
+            self.opts.tools = {"uam": "later exe", "uam_id": "reaches"}
+            sb.compile_all(self.opts, {}, jobs[::-1])
+        self.assertEqual(called, [("vs", b"source", 0)])
+
+    def test_windows_crash_retries_without_precise_and_memoizes(self):
+        key = shader_key(1)
+        self.glsl(key, b"precise float x;")
+
+        def build(stage, dst, data, _cap):
+            if b"precise" in data:
+                return 0xC0000005, "access violation"
+            with open(dst, "wb") as f:
+                f.write(module(stage, data))
+            return 0, ""
+
+        called, run = self.compiler(build)
+        jobs = [{"key": key, "stage": "ps"}]
+        comp = {}
+        with run, mock.patch.object(sb.os, "name", "nt"):
+            sb.compile_all(self.opts, comp, jobs)
+            sb.compile_all(self.opts, comp, jobs)
+        self.assertEqual(called, [("ps", b"precise float x;", 0), ("ps", b"float x;", 0)])
+        self.assertEqual(comp[key][3], "compiled without 'precise' (access violation)")
+
+    def test_scheduler_backfills_and_reserves_memory_for_waiting_job(self):
+        started = {name: threading.Event() for name in ("first", "waiting", "small")}
+        release = {name: threading.Event() for name in started}
+
+        def compile_job(name):
+            started[name].set()
+            self.assertTrue(release[name].wait(5), name)
+            return name
+
+        queue = [(7, ("first",)), (6, ("waiting",)), (3, ("small",))]
+        with cf.ThreadPoolExecutor(4) as ex:
+            result = ex.submit(lambda: list(sb.admitted_compiles(ex, 3, 10, queue, compile_job)))
+            try:
+                self.assertTrue(started["first"].wait(5))
+                self.assertTrue(started["small"].wait(5))
+                self.assertFalse(started["waiting"].is_set())
+                release["first"].set()
+                self.assertTrue(started["waiting"].wait(5))
+                self.assertFalse(release["small"].is_set())
+            finally:
+                for event in release.values():
+                    event.set()
+            self.assertCountEqual(result.result(5), started)
+
+
+    def test_translator_worker_restarts_and_records_manifest_without_reading_glsl(self):
+        jobs = self.extraction_jobs([("cs", b"first", b"c1"), ("cs", b"first", b"c1"),
+                                     ("cs", b"fail", b""), ("vs", b"third", b"")])
+        self.opts.j = 1
+        script = self.root / "worker.py"
+        script.write_text(
+            """
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+started = Path(__file__).with_suffix(".starts")
+with started.open("ab") as f:
+    f.write(b"x")
+print('{"ready":1}', flush=True)
+for line in sys.stdin:
+    j = json.loads(line)
+    part = Path(j["code_part"]).read_bytes()
+    off = j["code_off"]
+    data = part[off:off + j["code_len"]]
+    if data == b"first":
+        marker = started.with_suffix(".crashed")
+        if not marker.exists():
+            marker.touch()
+            os._exit(9)
+        off = j["c1_off"]
+        data += Path(j["c1_part"]).read_bytes()[off:off + j["c1_len"]]
+    if data == b"fail":
+        print(json.dumps({"error": "bad shader", "where": "fixture"}), flush=True)
+        continue
+    Path(j["glsl_gz"]).write_bytes(gzip.compress(data))
+    Path(j["bindings"]).write_text(json.dumps({"key": j["key"]}), encoding="utf-8")
+    print(json.dumps({"sha1": hashlib.sha1(data).hexdigest(), "raw_len": len(data)}), flush=True)
+""", encoding="utf-8")
+        fails = {}
+        with mock.patch.object(sb, "xlate_argv", return_value=[sys.executable, "-I", str(script)]), \
+                mock.patch.object(sb, "read_glsl", side_effect=AssertionError("inflated GLSL")):
+            sb.translate(self.opts, jobs, fails)
+        self.assertEqual(fails, {shader_key(3): ("bad shader", "fixture")})
+        self.assertEqual(script.with_suffix(".starts").read_bytes(), b"xxxx")
+        self.assertFalse((self.work / "in").exists())
+        for i, data in ((1, b"firstc1"), (2, b"firstc1"), (4, b"third")):
+            self.assertEqual(sb.read_glsl(self.opts, shader_key(i)), data)
+            self.assertEqual(sb.SourceManifest(self.opts).info(self.opts, shader_key(i)),
+                             (hashlib.sha1(data).hexdigest(), len(data)))
+
+    def test_uam_worker_recovers_after_exit_and_blocked_pipe_write(self):
+        script = self.root / "batch.py"
+        script.write_text(
+            """
+import os
+from pathlib import Path
+import sys
+import time
+
+print("O2N UAM BATCH 1", flush=True)
+while line := sys.stdin.buffer.readline():
+    stage, cap, retries, flat, reuse, npath, ndata = line.split()
+    if cap == b"17":
+        time.sleep(60)
+    path = sys.stdin.buffer.read(int(npath)).decode("utf-8")
+    data = sys.stdin.buffer.read(int(ndata))
+    if data == b"crash":
+        os._exit(7)
+    Path(path).write_bytes(data)
+    print("OK", len(data), flush=True)
+""", encoding="utf-8")
+        c = sb.Compiler(self.opts)
+        c.batch_argv = [sys.executable, "-I", str(script)]
+        src, dst = self.work / "no-staging.glsl", self.work / "module.dksh"
+        self.opts.timeout = 1
+        with contextlib.closing(c), mock.patch.object(sb, "UAM_RECYCLE", 2):
+            self.assertLess(c.run_source("ps", dst, src, b"crash", 0)[0], 0)
+            rc, err = c.run_source("cs", dst, src, b"x" * (512 << 10), 17)
+            self.assertLess(rc, 0)
+            self.assertIn("timeout", err)
+            worker = next(iter(c.workers.values()))
+            self.assertIsNone(worker.proc)
+            for _ in range(2):
+                self.assertEqual(c.run_source("vs", dst, src, b"ok", 0), (0, ""))
+                self.assertEqual(dst.read_bytes(), b"ok")
+            self.assertIsNone(worker.proc)
+            self.assertEqual(c.run_source("ps", dst, src, b"x" * (sb.UAM_LARGE + 1), 0), (0, ""))
+            self.assertIsNone(worker.proc)
+        self.assertFalse(src.exists())
+
+    def test_uam_auto_probe_falls_back_to_single_shot(self):
+        script = self.root / "old.py"
+        script.write_text('print("Usage: uam [options] file")\n', encoding="utf-8")
+        c = sb.Compiler(self.opts)
+        c.batch_argv = [sys.executable, "-I", str(script)]
+        src, dst = self.work / "staged.glsl", self.work / "out.dksh"
+        called, run = self.compiler()
+        with contextlib.closing(c), run:
+            self.assertEqual(c.run_source("ps", dst, src, b"GLSL", 32), (0, ""))
+            self.assertFalse(c.batch_supported)
+        self.assertEqual(called, [("ps", b"GLSL", 32)])
+
+
+EXE = ".exe" if os.name == "nt" else ""
+UAM = ROOT / "external" / "bin" / ("o2n-uam" + EXE)
+XLATE = ROOT / "external" / "xlate" / "o2n_xlate.dll"
+
+
+class ShaderCacheTests(unittest.TestCase):
+    def test_extraction_stamp_migrates_only_known_compatible_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for name in ("summary.txt", "shaders.tsv"):
+                (out / name).touch()
+            dump = {"main": "a", "npdm": "b", "modules": []}
+            want = {"dump": dump, **engine.extractor_identity(sx.__file__)}
+            self.assertEqual(want["extract_format"], sx.EXTRACT_FORMAT)
+            for sha in ("5f11bfe26809a86400c81adc720487f6b9fb6372",
+                        "3b46e9a8b8ce62abfbe302a8540d5338ff1a99dd"):
+                old = {"dump": dump, "extractor": sha}
+                self.assertTrue(engine.extraction_reusable(old, want, out, {}))
+                self.assertFalse(engine.extraction_reusable(
+                    old, dict(want, extract_format=sx.EXTRACT_FORMAT + 1), out, {}))
+            self.assertTrue(engine.extraction_reusable(want, want, out, {}))
+            self.assertTrue(engine.extraction_reusable({
+                "dump": dump,
+                "extract": "233e99c241ac061eac5354fef5ac8d69174091a7acd587d4af9c326c3a84b287",
+            }, want, out, {}))
+            self.assertFalse(engine.extraction_reusable(dict(want, dump={}), want, out, {}))
+            self.assertFalse(engine.extraction_reusable(
+                {"dump": dump, "extractor": "unknown"}, want, out, {}))
+            self.assertFalse(engine.extraction_reusable(
+                dict(old, extract_format=sx.EXTRACT_FORMAT + 1), want, out, {}))
+            (out / "shaders.tsv").unlink()
+            self.assertFalse(engine.extraction_reusable(want, want, out, {}))
+        with mock.patch.dict(os.environ, {"O2N_SHADER_JOBS": " 12 "}):
+            self.assertEqual(engine.shader_job_options(), ["-j", "12"])
+            self.assertEqual(engine.build_options()[:2], ["-j", "12"])
+
+    def test_translation_stamp_migrates_and_checks_semantic_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            opts = SimpleNamespace(xlate=root / "o2n_xlate.dll", host=None)
+            opts.xlate.write_bytes(b"legacy wrapper")
+            runtime = root / "coreclr.dll"
+            runtime.write_bytes(b"runtime")
+            for name in sb.XLATE_LIBRARIES:
+                (root / name).write_bytes(name.encode())
+            libraries = sb.file_hash([root / name for name in sb.XLATE_LIBRARIES], 64)
+            with mock.patch.object(sb, "XLATE_LEGACY_LIBRARIES", libraries), \
+                    mock.patch.object(sb, "xlate_output_version", return_value=1) as version:
+                legacy = {"xlate": "3ac72dbc4a5d293b"}
+                current = sb.translator_identity(opts)
+                self.assertTrue(sb.same_translator(legacy, current))
+                self.assertFalse(sb.same_translator({"xlate": "unknown"}, current))
+                opts.xlate.write_bytes(b"worker wrapper")
+                runtime.write_bytes(b"updated runtime")
+                self.assertEqual(current, sb.translator_identity(opts))
+                version.return_value = 2
+                self.assertFalse(sb.same_translator(legacy, sb.translator_identity(opts)))
+                self.assertFalse(sb.same_translator(current, sb.translator_identity(opts)))
+                version.return_value = 1
+                opts.host = root / "host.json"
+                opts.host.write_bytes(b'{"answer": true}')
+                with_host = sb.translator_identity(opts)
+                self.assertFalse(sb.same_translator(legacy, with_host))
+                renamed = root / "renamed.json"
+                opts.host.rename(renamed)
+                opts.host = renamed
+                self.assertEqual(with_host, sb.translator_identity(opts))
+                opts.host.write_bytes(b'{"answer": false}')
+                self.assertFalse(sb.same_translator(with_host, sb.translator_identity(opts)))
+                opts.host = None
+                for name in sb.XLATE_LIBRARIES:
+                    lib = root / name
+                    lib.write_bytes(b"changed")
+                    self.assertFalse(sb.same_translator(legacy, sb.translator_identity(opts)))
+                    self.assertFalse(sb.same_translator(current, sb.translator_identity(opts)))
+                    lib.write_bytes(name.encode())
+                self.assertFalse(sb.same_translator(current, dict(current, xlate_debug=True)))
+
+
+class ShaderExtractionTests(unittest.TestCase):
+    @staticmethod
+    def entry(number, copy=0, *, compressed=False):
+        # Distinct copies of the same key can have different trailing control bytes.
+        ctl = bytearray(0x50)
+        ctl[:8] = sx.CTL_MAGIC + b"\xc9\0\0\0"
+        code = struct.pack("<II", 1, number)
+        struct.pack_into("<I", ctl, 0x44, len(code))
+        ctl[-1] = copy
+        data = bytearray(0x140)
+        data[:4] = sx.GLSLC_MAGIC
+        struct.pack_into("<I", data, 0x30, 0xc9)
+        struct.pack_into("<I", data, 0x5c, len(data) + len(ctl) + len(code))
+        struct.pack_into("<I", data, 0x64, 1)
+        struct.pack_into("<3I", data, 0xa8, len(ctl) + len(code), len(data), 0)
+        struct.pack_into("<4I", data, 0xd8, 0, len(ctl), len(code), len(ctl))
+        payload = b"_S2G" + data + ctl + code
+        if compressed:
+            payload = zlib.compress(payload)
+            payload = struct.pack("<I", len(payload)) + payload
+        header = bytearray(0x30)
+        struct.pack_into("<8sQQ", header, 0, sx.IDRK, len(header) + len(payload), len(payload))
+        struct.pack_into("<I", header, 0x2c, 0x100000 if compressed else 0)
+        return header + payload, sx.shader_key(ctl, code)
+
+    def test_large_idrk_and_pdrk_keep_original_index_and_part_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exefs, romfs = root / "exefs", root / "romfs"
+            exefs.mkdir()
+            romfs.mkdir()
+            (exefs / "main").write_bytes(b"NSO0" + bytes(0xfc))
+            for i, prefix in enumerate((b"", sx.PDRK + struct.pack("<Q", 0x10))):
+                a, akey = self.entry(i * 10)
+                b, bkey = self.entry(i * 10 + 1, compressed=True)
+                c, ckey = self.entry(i * 10 + 2)
+                duplicate, _ = self.entry(i * 10, 1)
+                (romfs / f"{i}.fdata").write_bytes(prefix + a + b + duplicate + c)
+            runner = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
+                      "import o2n_shextract as s; s.IDRK_SPLIT_MIN_BYTES = 1; s.main()")
+            for workers in (1, 3):
+                out = root / str(workers)
+                run = subprocess.run([sys.executable, "-I", "-B", "-c", runner,
+                                      str(ROOT / "tools/shaders"), "-j", str(workers),
+                                      str(exefs), str(romfs), str(out)],
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                if workers == 3:
+                    for i in range(2):
+                        self.assertIn(f"{i}.fdata (range 2/", run.stdout)
+            rows = sb.load_extract(root / "3")
+            self.assertEqual(len(rows), 6)
+            self.assertEqual({row[1] for row in rows.values()}, {"1.bin", "2.bin"})
+            for key in (akey, bkey, ckey):
+                _, part, offset, size, _ = rows[key]
+                self.assertEqual((root / "3" / "parts" / part).read_bytes()[offset + size - 1], 0)
+            for name in ("shaders.tsv", "programs.tsv", "summary.txt",
+                         "parts/1.bin", "parts/2.bin"):
+                self.assertEqual((root / "1" / name).read_bytes(), (root / "3" / name).read_bytes())
+
+
+class ShaderWorkerIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(XLATE.is_file(), "build the translator to test the worker")
+    def test_real_translator_slices_and_gzip_match_legacy_output(self):
+        argv = sb.xlate_argv(XLATE)
+        # One unpredicated Ampere EXIT instruction, with a separate c1 slice.
+        code = struct.pack("<QQ", 0x794d, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            part = folder / "shader.part"
+            part.write_bytes(b"prefix" + code + b"separator" + b"constant")
+            code_file, c1_file = folder / "code", folder / "c1"
+            code_file.write_bytes(code)
+            c1_file.write_bytes(b"constant")
+            base = {"key": "test", "stage": "cs", "local": [4, 2, 1]}
+            legacy = folder / "legacy.json"
+            legacy.write_text(json.dumps([dict(base, code=str(code_file), c1=str(c1_file))]),
+                              encoding="utf-8")
+            subprocess.run(argv + ["glsl", str(legacy), tmp], capture_output=True, check=True)
+            gz, meta = folder / "worker.gz", folder / "worker.json"
+            direct = dict(code_part=str(part), code_off=6, code_len=16,
+                          c1_part=str(part), c1_off=31, c1_len=8)
+            fallback = dict(code_file=str(code_file), c1_file=str(c1_file))
+            with sb.FramedWorker(argv + ["worker"], sb.XLATE_READY, limit=10) as worker:
+                for fields in (dict(direct, c1_len=9), direct, fallback):
+                    request = dict(base, **fields, glsl_gz=str(gz), bindings=str(meta))
+                    line, _ = worker.exchange((json.dumps(request).encode() + b"\n",), 15)
+                    response = json.loads(line)
+                    if fields.get("c1_len") == 9:
+                        self.assertIn("EndOfStreamException", response["error"])
+                        continue
+                    raw = (folder / "test.glsl").read_bytes()
+                    self.assertEqual(gzip.decompress(gz.read_bytes()), raw)
+                    self.assertEqual(response, {"sha1": hashlib.sha1(raw).hexdigest(), "raw_len": len(raw)})
+                    self.assertEqual(meta.read_bytes(), (folder / "test.json").read_bytes())
+
+    @unittest.skipUnless(UAM.is_file(), "build uam to test batch compilation")
+    def test_real_uam_batch_matches_single_shot_across_options_and_error(self):
+        shaders = ROOT / "src" / "runtime" / "shaders"
+        vs = (shaders / "benchfat8_vsh.glsl").read_bytes()
+        ps = (shaders / "selftest_fsh.glsl").read_bytes()
+        cs = (shaders / "benchfetchbuf_csh.glsl").read_bytes()
+        prefix = sb.setarch_prefix() + [str(UAM)]
+        with tempfile.TemporaryDirectory() as tmp, \
+                sb.FramedWorker(prefix + ["--batch"], sb.UAM_READY, limit=10) as worker:
+            src = Path(tmp) / "input.glsl"
+            single, batch = Path(tmp) / "single.dksh", Path(tmp) / "batch.dksh"
+            for stage, data, cap, retries, flat, reuse in (
+                    ("vert", vs, 32, 3, 0, 0), ("frag", b"invalid\x1a GLSL", 48, 1, 0, 0),
+                    ("comp", cs + b"\n//" + b"x" * (260 << 10), 48, 7, 1, 1),
+                    ("frag", ps, 64, 16, 0, 0), ("vert", vs, 0, 3, 0, 0)):
+                with self.subTest(stage=stage, cap=cap):
+                    src.write_bytes(data)
+                    env = dict(os.environ, O2N_UAM_MAXREG=str(cap), UAM_RA_RETRIES=str(retries))
+                    for option, enabled in (("O2N_UAM_FLAT_SPILL", flat), ("UAM_SPILL_SLOT_REUSE", reuse)):
+                        if enabled:
+                            env[option] = "1"
+                        else:
+                            env.pop(option, None)
+                    result = subprocess.run(prefix + ["-s", stage, "-o", str(single), str(src)],
+                                            env=env, capture_output=True, timeout=30)
+                    path = os.fsencode(batch)
+                    header = f"{stage} {cap} {retries} {flat} {reuse} {len(path)} {len(data)}\n".encode()
+                    line, _ = worker.exchange((header, path, data), 30)
+                    if data.startswith(b"invalid"):
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertTrue(line.startswith(b"ERR 1 "), line)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(line, f"OK {single.stat().st_size}".encode())
+                        self.assertEqual(single.read_bytes(), batch.read_bytes())
+                self.assertIsNotNone(worker.proc)
+
+    @unittest.skipUnless(UAM.is_file(), "build uam to check its source ID")
+    def test_uam_source_id_matches_changes(self):
+        newest = json.loads(Path(sb.UAM_CHANGES).read_bytes())["changes"][-1]
+        self.assertEqual(sb.uam_source_id(str(UAM)), newest["id"])
+        self.assertEqual(newest.get("rules", newest.get("rule")), [])
+
+
+def reference_pack(entries, scratch):
+    """Reference O2SHPK header, index and 8-byte-aligned entry payloads."""
+    encoded = [(int(k, 16), struct.pack("<7Bx", sp.DK_STAGE[stage], 1, 0, 0, 0, 0, 0)
+                + b"\x02\x03" + b"\0" * 6 + dksh) for k, stage, dksh in entries]
+    start = 16 + 16 * len(encoded)
+    index, data = bytearray(), bytearray()
+    for key, blob in encoded:
+        data += b"\0" * (-(start + len(data)) % 8)
+        index += struct.pack("<QII", key, start + len(data), len(blob))
+        data += blob
+    return sp.MAGIC + struct.pack("<II", len(encoded), sp.PACK_SCRATCH_SET | scratch) + index + data
+
+
+class ShaderPackTests(unittest.TestCase):
+    def test_pack_and_fix_pack_match_reference_bytes_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dk, meta = root / "dk", root / "meta"
+            dk.mkdir()
+            meta.mkdir()
+            out, fix = root / "shaders.pack", root / sp.FIX_NAME
+            scratch = 0x2000
+
+            def write_shader(number, payload):
+                key = shader_key(number)
+                stage = "cs" if number == 2 else "vs"
+                dksh = module(stage, payload, 2 * scratch if stage == "cs" else scratch)
+                (dk / (key + ".dksh")).write_bytes(dksh)
+                (meta / (key + ".json")).write_text(json.dumps(
+                    {"stage": stage, "cbufs": [{"binding": 2, "slot": 3}]}))
+                return key, stage, dksh
+
+            def pack(*options):
+                with mock.patch.object(sys, "argv", ["o2n_shpack.py", *options,
+                                                     str(out), f"{dk}:{meta}"]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    sp.main()
+
+            original = sorted(write_shader(i, b"one!!") for i in (4, 2, 3, 1))
+            pack()
+            expected = reference_pack(original, scratch)
+            self.assertEqual(out.read_bytes(), expected)
+            changed = write_shader(2, b"two!!")
+            pack("--fix-pack")
+            self.assertEqual(out.read_bytes(), expected)
+            self.assertEqual(fix.read_bytes(), reference_pack([changed], 0))
+            write_shader(2, b"one!!")
+            pack("--fix-pack")
+            self.assertFalse(fix.exists())
+            self.assertEqual(out.read_bytes(), expected)
+            write_shader(2, b"two!!")
+            pack("--fix-pack")
+            changed2 = write_shader(3, b"three")
+            pack("--fix-pack")
+            self.assertFalse(fix.exists())
+            self.assertEqual(out.read_bytes(),
+                             reference_pack([original[0], changed, changed2, original[3]], scratch))
+
+            large = sorted(write_shader(i, b"x" * (310 << 10)) for i in (4, 2, 3, 1))
+            pack("--part-mib", "1")
+            part = Path(sp.part_name(str(out), 1))
+            self.assertEqual(out.read_bytes(), reference_pack(large[:3], scratch))
+            self.assertEqual(part.read_bytes(), reference_pack(large[3:], scratch))
+            pack("--part-mib", "8")
+            self.assertFalse(part.exists())
+            self.assertEqual(out.read_bytes(), reference_pack(large, scratch))
+
+
+if __name__ == "__main__":
+    unittest.main()

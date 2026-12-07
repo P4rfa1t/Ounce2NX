@@ -123,6 +123,8 @@ std::string backendLine(std::string_view line)
         {"the compiler is not built yet", [] { return tr("gui/checks/compiler_missing"); }},
         {"bundled", [] { return tr("gui/checks/bundled"); }},
         {"not available on this system", [] { return tr("gui/checks/usb_unsupported"); }},
+        {"Windows Portable Devices (WPD)", [] { return tr("gui/checks/usb_wpd"); }},
+        {"o2n-mtp.exe not found", [] { return tr("gui/checks/usb_helper_missing"); }},
         {"set", [] { return tr("gui/checks/set"); }},
         {"not set", [] { return tr("gui/checks/not_set"); }},
         {"set in the checkout's .env", [] { return tr("gui/checks/set_env"); }},
@@ -177,7 +179,9 @@ std::string backendLine(std::string_view line)
          [] { return tr("gui/checks/fix_ffmpeg_mac"); }},
         {"Install glib2 and gvfs-mtp (gio) for copies over USB; FTP needs nothing",
          [] { return tr("gui/checks/fix_usb_linux"); }},
-        {"USB copies work only on Linux so far; use FTP or a card reader",
+        {"Install the Windows toolkit or run ./scripts/build-mtp.sh in MSYS2 UCRT64",
+         [] { return tr("gui/checks/fix_usb_windows"); }},
+        {"Use FTP or a card reader on this system",
          [] { return tr("gui/checks/fix_usb"); }},
     };
     for (const auto& [text, translate] : fixed) {

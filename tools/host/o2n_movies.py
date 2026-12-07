@@ -37,6 +37,7 @@ it (the profile's movie_pack).
 """
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import shlex
@@ -241,7 +242,9 @@ def find_movies(romfs, nros):
 
 
 def run(cmd, **kw):
-    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace",
+                       creationflags=flags, **kw)
     if r.returncode:
         raise Error("%s failed (%d): %s" % (cmd[0], r.returncode, r.stderr.strip()[-600:]))
     return r.stdout
@@ -292,16 +295,26 @@ def packets(path):
 # --- extract, encode, check -------------------------------------------------------------
 
 
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
 def extract(romfs, m, src):
-    """The movie's plain bytes to src (kept between runs)."""
-    if os.path.isfile(src) and os.path.getsize(src) == m.size:
-        return
+    """Keep the extracted movie while it matches the current dump's bytes."""
     with open(os.path.join(romfs, m.romfs_file), "rb") as f:
         if m.entry:
             d = o2n_cra.read(f, m.entry)  # checks the archive's checksum
         else:
             f.seek(m.offset)
             d = f.read(m.size)
+    if len(d) != m.size:
+        raise Error("%s: movie is cut short" % m.path)
+    if os.path.isfile(src) and file_sha256(src) == hashlib.sha256(d).hexdigest():
+        return
     with open(src + ".tmp", "wb") as f:
         f.write(d)
     os.replace(src + ".tmp", src)
@@ -387,20 +400,29 @@ def ffmpeg_args(a, info, keys, src, dst):
 def encode(a, m, src, dst):
     """src re-encoded to dst, here or on --remote; an earlier encode is kept
     when it was made from this src with the same options (dst + .json)."""
+    digest = file_sha256(src)
     opts = {"max": list(a.max), "crf": a.crf, "speed": a.speed, "fps": a.fps,
-            "max_rate": cap_kbps(a, m.info["video"]) / 1000, "src": os.path.getsize(src)}
+            "max_rate": cap_kbps(a, m.info["video"]) / 1000, "src_sha256": digest}
+    stamp = dst + ".json"
     try:
-        with open(dst + ".json") as f:
+        with open(stamp, encoding="utf-8") as f:
             if json.load(f) == opts and os.path.isfile(dst):
                 return
     except (OSError, ValueError):
         pass
-    encode_now(a, m, src, dst)
-    with open(dst + ".json", "w") as f:
+    # Invalidate the old stamp before replacing the video, so an interrupted
+    # run cannot leave a different video marked as valid for the old source.
+    try:
+        os.remove(stamp)
+    except FileNotFoundError:
+        pass
+    encode_now(a, m, src, dst, digest)
+    with open(stamp + ".tmp", "w", encoding="utf-8") as f:
         json.dump(opts, f)
+    os.replace(stamp + ".tmp", stamp)
 
 
-def encode_now(a, m, src, dst):
+def encode_now(a, m, src, dst, digest):
     _counts, keys, info = packets(src)
     if not a.remote:
         cmd, _ = ffmpeg_args(a, info, keys, src, dst + ".part")
@@ -411,9 +433,12 @@ def encode_now(a, m, src, dst):
     rsrc, rdst = "%s/src/%s" % (rdir, m.id), "%s/enc/%s" % (rdir, m.id)
     run(["ssh", "-o", "BatchMode=yes", a.remote, "mkdir -p %s %s" % (
         shlex.quote(rdir + "/src"), shlex.quote(rdir + "/enc"))])
-    have = subprocess.run(["ssh", "-o", "BatchMode=yes", a.remote,
-                           "stat -c %%s %s" % shlex.quote(rsrc)], capture_output=True, text=True)
-    if have.returncode or have.stdout.strip() != str(os.path.getsize(src)):
+    try:
+        have = run(["ssh", "-o", "BatchMode=yes", a.remote,
+                    "sha256sum < %s" % shlex.quote(rsrc)])
+    except Error:
+        have = ""
+    if have.partition(" ")[0] != digest:
         run(["scp", "-q", src, "%s:%s" % (a.remote, rsrc)])
     cmd, _ = ffmpeg_args(a, info, keys, rsrc, rdst + ".part")
     run(["ssh", "-o", "BatchMode=yes", a.remote,

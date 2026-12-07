@@ -3,9 +3,17 @@
 #include "o2n/upscale.h"
 #include "o2n/bisect.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#elif defined(__SWITCH__)
+#include <sys/stat.h>
+#endif
 
 #include "o2n/log.h"
 #include "o2n/util.h"
@@ -510,10 +518,35 @@ bool o2n_config_set_option(O2nConfig *cfg, const char *name, bool on)
     return true;
 }
 
+#ifdef __SWITCH__
+static char *config_backup_path(const char *path)
+{
+    size_t len = strlen(path);
+    char *backup = malloc(len + sizeof(".bak"));
+    if (backup) {
+        memcpy(backup, path, len);
+        memcpy(backup + len, ".bak", sizeof(".bak"));
+    }
+    return backup;
+}
+#endif
+
 bool o2n_config_load(O2nConfig *cfg, const char *path)
 {
     o2n_config_defaults(cfg);
     FILE *f = fopen(path, "r");
+#ifdef __SWITCH__
+    if (!f && errno == ENOENT) {
+        char *backup = config_backup_path(path);
+        if (backup) {
+            f = fopen(backup, "r");
+            if (!f && errno == ENOENT) {
+                f = fopen(path, "r");
+            }
+            free(backup);
+        }
+    }
+#endif
     if (!f) {
         return true;
     }
@@ -611,51 +644,114 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
     return true;
 }
 
-bool o2n_config_save(const O2nConfig *cfg, const char *path)
+static bool config_write(FILE *f, const O2nConfig *cfg)
 {
-    FILE *f = fopen(path, "w");
-    if (!f) {
-        return false;
-    }
-    fprintf(f, "# Ounce2NX game settings. Written by the settings app.\n");
-    fprintf(f, "version = %d\n", O2N_CONFIG_VERSION);
-    fprintf(f, "log_level = %s\n", o2n_level_name(cfg->log_level));
-    fprintf(f, "svc_trace = %s\n", o2n_trace_name(cfg->svc_trace));
-    fprintf(f, "ipc_trace = %s\n", o2n_trace_name(cfg->ipc_trace));
-    fprintf(f, "boot_stop = %s\n", o2n_stop_name(cfg->boot_stop));
+    bool ok = true;
+    ok &= fprintf(f, "# Ounce2NX game settings. Written by the settings app.\n") >= 0;
+    ok &= fprintf(f, "version = %d\n", O2N_CONFIG_VERSION) >= 0;
+    ok &= fprintf(f, "log_level = %s\n", o2n_level_name(cfg->log_level)) >= 0;
+    ok &= fprintf(f, "svc_trace = %s\n", o2n_trace_name(cfg->svc_trace)) >= 0;
+    ok &= fprintf(f, "ipc_trace = %s\n", o2n_trace_name(cfg->ipc_trace)) >= 0;
+    ok &= fprintf(f, "boot_stop = %s\n", o2n_stop_name(cfg->boot_stop)) >= 0;
     if (cfg->retry_stop) {
-        fprintf(f, "retry_stop = %u\n", cfg->retry_stop);
+        ok &= fprintf(f, "retry_stop = %u\n", cfg->retry_stop) >= 0;
     } else {
-        fprintf(f, "retry_stop = off\n");
+        ok &= fprintf(f, "retry_stop = off\n") >= 0;
     }
-    fprintf(f, "overlay = %s\n", k_onoff[cfg->overlay ? 1 : 0]);
-    fprintf(f, "video_capture = %s\n", k_onoff[cfg->video_capture ? 1 : 0]);
-    fprintf(f, "render = %ux%u\n", cfg->render_w, cfg->render_h);
-    fprintf(f, "upscaling = %s\n", cfg->upscaling[0] ? cfg->upscaling : "none");
-    fprintf(f, "dynamic = %s\n", k_onoff[cfg->dynamic ? 1 : 0]);
-    fprintf(f, "dynamic_floor = %ux%u\n", cfg->floor_w, cfg->floor_h);
+    ok &= fprintf(f, "overlay = %s\n", k_onoff[cfg->overlay ? 1 : 0]) >= 0;
+    ok &= fprintf(f, "video_capture = %s\n", k_onoff[cfg->video_capture ? 1 : 0]) >= 0;
+    ok &= fprintf(f, "render = %ux%u\n", cfg->render_w, cfg->render_h) >= 0;
+    ok &= fprintf(f, "upscaling = %s\n", cfg->upscaling[0] ? cfg->upscaling : "none") >= 0;
+    ok &= fprintf(f, "dynamic = %s\n", k_onoff[cfg->dynamic ? 1 : 0]) >= 0;
+    ok &= fprintf(f, "dynamic_floor = %ux%u\n", cfg->floor_w, cfg->floor_h) >= 0;
     if (cfg->texture_size) {
-        fprintf(f, "texture_size = %u\n", cfg->texture_size);
+        ok &= fprintf(f, "texture_size = %u\n", cfg->texture_size) >= 0;
     } else {
-        fprintf(f, "texture_size = full\n");
+        ok &= fprintf(f, "texture_size = full\n") >= 0;
     }
     if (cfg->docked_output == 1080) {
         /* Not in the settings app: written only when set by hand. */
-        fprintf(f, "docked_output = 1080\n");
+        ok &= fprintf(f, "docked_output = 1080\n") >= 0;
     }
     if (cfg->fps_limit) {
-        fprintf(f, "fps_limit = %u\n", cfg->fps_limit);
+        ok &= fprintf(f, "fps_limit = %u\n", cfg->fps_limit) >= 0;
     } else {
-        fprintf(f, "fps_limit = off\n");
+        ok &= fprintf(f, "fps_limit = off\n") >= 0;
     }
-    fprintf(f, "diagnostics = %s\n", k_onoff[cfg->diagnostics ? 1 : 0]);
-    fprintf(f, "draw_timing = %s\n", k_onoff[cfg->draw_timing ? 1 : 0]);
-    fprintf(f, "draw_dump_sticks = %s\n", k_onoff[cfg->draw_dump_sticks ? 1 : 0]);
+    ok &= fprintf(f, "diagnostics = %s\n", k_onoff[cfg->diagnostics ? 1 : 0]) >= 0;
+    ok &= fprintf(f, "draw_timing = %s\n", k_onoff[cfg->draw_timing ? 1 : 0]) >= 0;
+    ok &= fprintf(f, "draw_dump_sticks = %s\n", k_onoff[cfg->draw_dump_sticks ? 1 : 0]) >= 0;
     for (uint32_t k = 0; k < cfg->option_count; k++) {
-        fprintf(f, "option = %s %s\n", cfg->option_name[k], k_onoff[cfg->option_on[k] ? 1 : 0]);
+        ok &= fprintf(f, "option = %s %s\n", cfg->option_name[k], k_onoff[cfg->option_on[k] ? 1 : 0]) >= 0;
     }
-    bool ok = fflush(f) == 0;
-    return fclose(f) == 0 && ok;
+    return ok;
+}
+
+static bool config_replace(const char *tmp, const char *path)
+{
+#ifdef _WIN32
+    return MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+#elif defined(__SWITCH__)
+    /* libnx can reject a rename onto an existing file. Keep the previous
+       settings readable through the backup until the new file is in place. */
+    char *backup = config_backup_path(path);
+    if (!backup) {
+        return false;
+    }
+    bool ok = rename(tmp, path) == 0;
+    struct stat st;
+    if (!ok && errno == EEXIST && stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+        (remove(backup) == 0 || errno == ENOENT) &&
+        rename(path, backup) == 0) {
+        ok = rename(tmp, path) == 0;
+        if (!ok) {
+            rename(backup, path);
+        }
+    }
+    if (ok) {
+        remove(backup);
+    }
+    free(backup);
+    return ok;
+#else
+    return rename(tmp, path) == 0;
+#endif
+}
+
+bool o2n_config_save(const O2nConfig *cfg, const char *path)
+{
+    size_t len = strlen(path);
+    const size_t suffix_size = sizeof(".tmp.") + sizeof(unsigned) * CHAR_BIT;
+    char *tmp = malloc(len + suffix_size);
+    if (!tmp) {
+        return false;
+    }
+    memcpy(tmp, path, len);
+    /* A stale temp file never blocks a retry. Exclusive creation keeps
+       simultaneous writers from truncating each other's staging files. */
+    FILE *f;
+    for (unsigned attempt = 0; ; attempt++) {
+        snprintf(tmp + len, suffix_size, ".tmp.%u", attempt);
+        f = fopen(tmp, "wbx");
+        if (f || errno != EEXIST || attempt == UINT_MAX) {
+            break;
+        }
+    }
+    if (!f) {
+        free(tmp);
+        return false;
+    }
+    bool ok = config_write(f, cfg);
+    ok &= fflush(f) == 0;
+    ok &= fclose(f) == 0;
+    if (ok) {
+        ok = config_replace(tmp, path);
+    }
+    if (!ok) {
+        remove(tmp);
+    }
+    free(tmp);
+    return ok;
 }
 
 /* A language code as the system writes them ("en-US", "ja", "zh-Hans"):

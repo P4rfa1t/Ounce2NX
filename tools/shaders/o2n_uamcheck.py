@@ -6,7 +6,7 @@ rules keep it (o2n_shbuild.py would pack the older module) is a miss; a
 miss means the rule of the new change is too narrow. Sources the rules pick
 whose module stays the same only cost compile time.
 
-usage: python3 -I tools/shaders/o2n_uamcheck.py [-j N] [--limit N] <older uam> <newer uam>
+usage: python3 -I tools/shaders/o2n_uamcheck.py [-j N] [--limit N] [--candidate] <older uam> <newer uam>
                                                 <work dir> [...]
 
 The older uam's version comes from its --o2n-id, else from the binaries of
@@ -14,8 +14,9 @@ changes.json and <newer uam>.history. The uam runs as o2n_shbuild.py runs it
 (UAM_RA_RETRIES, setarch -R), without register caps. Each work dir is one
 o2n_shbuild.py made (glsl/<key>.glsl.gz with glsl/<key>.json); the second
 version's sources (<work dir>/b) are checked too. --limit checks at most N
-sources per work dir (the largest last), for a quick look. Nothing in the
-work dirs is changed. Exit status 1 when there is a miss."""
+sources per work dir (the largest last), for a quick look. --candidate checks
+an unlisted newer build as a proposed empty rule after the latest listed ID.
+Nothing in the work dirs is changed. Exit status 1 when there is a miss."""
 import collections
 import concurrent.futures as cf
 import gzip
@@ -62,13 +63,19 @@ def compiler(uam, tmp):
 
 def main():
     args = sys.argv[1:]
-    jobs, limit = sb.default_jobs(), 0
-    while args[:1] in (["-j"], ["--limit"]) and len(args) > 1:
-        if args[0] == "-j":
-            jobs = int(args[1])
+    jobs, limit, candidate = sb.default_jobs(), 0, False
+    while args:
+        if args[0] == "--candidate":
+            candidate = True
+            args = args[1:]
+        elif args[0] in ("-j", "--limit") and len(args) > 1:
+            if args[0] == "-j":
+                jobs = int(args[1])
+            else:
+                limit = int(args[1])
+            args = args[2:]
         else:
-            limit = int(args[1])
-        args = args[2:]
+            break
     if len(args) < 3:
         sys.exit(__doc__)
     old_uam, new_uam, works = args[0], args[1], args[2:]
@@ -82,6 +89,9 @@ def main():
     if not old_id:
         sys.exit("%s (binary %s): its version is not known (changes.json binaries, %s.history)"
                  % (old_uam, old_hash, new_uam))
+    if candidate and new.uam_id not in ch.order:
+        ch.order[new.uam_id] = len(ch.rules)
+        ch.rules.append([])
     steps = ch.steps(old_id)
     if steps is None:
         sys.exit("from %s to %s a change has no rule (or a version is not listed): every "

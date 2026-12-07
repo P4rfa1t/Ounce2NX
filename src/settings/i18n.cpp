@@ -38,16 +38,16 @@ int systemLanguage()
         return language == SetLanguage_ZHCN || language == SetLanguage_ZHHANS ? 2 : 1;
     }
 #elif defined(_WIN32)
-    wchar_t name[LOCALE_NAME_MAX_LENGTH];
-    if (GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH)) {
-        std::wstring_view locale(name);
-        return std::max(1, languageIndex(std::string(locale.begin(), locale.end())));
-    }
     LANGID language = GetUserDefaultUILanguage();
     if (PRIMARYLANGID(language) == LANG_CHINESE &&
         (SUBLANGID(language) == SUBLANG_CHINESE_SIMPLIFIED ||
          SUBLANGID(language) == SUBLANG_CHINESE_SINGAPORE)) {
         return 2;
+    }
+    wchar_t name[LOCALE_NAME_MAX_LENGTH];
+    if (GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH)) {
+        std::wstring_view locale(name);
+        return std::max(1, languageIndex(std::string(locale.begin(), locale.end())));
     }
 #else
     for (const char* name : {"LC_ALL", "LC_MESSAGES", "LANG"}) {

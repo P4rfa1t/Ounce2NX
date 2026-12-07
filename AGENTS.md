@@ -11,6 +11,7 @@ Ounce2NX runs AArch64 code from your own Switch 2 game dumps natively on a Switc
 | `src/common/` | Portable C for configuration, the settings model, file formats, patches and memory management |
 | `src/settings/` | Borealis Settings NRO, desktop test build and Switch service adapters |
 | `src/gui/` | Borealis/SDL2 desktop app that runs the Python backend as a subprocess |
+| `src/mtp/` | Windows Portable Devices helper for USB MTP transfers |
 | `src/borealis_notify/` | MIT-licensed replacement notification manager shared by both UIs |
 | `include/o2n/` | C interfaces, ABI, data structures, file formats, configuration and version information |
 | `app/` | devkitA64/libnx runtime Makefile |
@@ -20,6 +21,7 @@ Ounce2NX runs AArch64 code from your own Switch 2 game dumps natively on a Switc
 | `tools/shaders/` | NVN2 extraction, the C# translator, patched uam and incremental compilation |
 | `tools/host/` | NUP unpacking, shader packs and video overlay packs |
 | `tools/engine/` | Desktop workflow backend and download and payload installation helpers |
+| `tests/` | `tests/test_win_mtp.py` covers the MTP protocol and `tests/test_windows_compat.py` covers Windows host workflows |
 | `third_party/` | Tracked third-party source, patches and licenses |
 | `docs/` | Build, usage, profile, GUI, FAQ and license documentation |
 
@@ -50,12 +52,13 @@ On Windows, run these commands in a UCRT64 shell. See the [build guide](docs/bui
 | `O2N_GUI_SYSTEM_SDL2=OFF ./scripts/build-gui.sh` | Build `build/gui/ounce2nx-gui.exe` with bundled SDL2 |
 | `./scripts/build-settings.sh desktop` | Build `build/settings-desktop/Ounce2NX.exe` |
 | `./scripts/build-switch-tools.sh` | Build Windows versions of `npdmtool.exe` and `nacptool.exe` |
+| `./scripts/build-mtp.sh` | Build the Windows USB transfer helper at `external/bin/o2n-mtp.exe` |
 | `./scripts/build-hacbrewpack.sh` | Build the Windows version of `hacbrewpack.exe` |
 | `O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh` | Build the Windows shader tools and bundle .NET with the translator |
 | `python3 -I scripts/build-toolkit.py --out dist` | Package the host tools with the Switch NSO and NRO from the same version |
 | `python3 -I scripts/build-windows-bundle.py --toolkit dist --out out` | Assemble the portable ZIP with Python and the toolkit |
 | `python3 -I scripts/test-windows-bundle.py out/Ounce2NX-windows-x86_64.zip` | Check installation, dependencies and tools in an isolated directory |
-| `python3 -I scripts/build-toolkit.py --check build/gui build/settings-desktop` | Check Windows PE imports and DLL dependencies using `scripts/o2n_pe.py` |
+| `python3 -I scripts/build-toolkit.py --check build/gui build/settings-desktop external/bin/o2n-mtp.exe` | Check Windows PE imports and DLL dependencies using `scripts/o2n_pe.py` |
 
 Run `./scripts/build-shader-tools.sh --uam-only` or `make shader-tools` before `make app`. Building the runtime with stock uam disables the upscaler. `uam-kind` records which compiler was used and triggers rebuilds of the affected objects.
 
@@ -67,6 +70,7 @@ Run `./scripts/build-shader-tools.sh --uam-only` or `make shader-tools` before `
 | Translator or its dependencies | `external/xlate/o2n_xlate selftest` or `dotnet external/xlate/o2n_xlate.dll selftest` |
 | Runtime link inputs or static libraries | After building, run `python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map` |
 | Python or Bash | Check changed Python files with `python3 -I -B` and `ast.parse`. Run `bash -n` on each changed Bash script |
+| Windows host workflows and MTP | `py -3 -I -B -m unittest discover -s tests` |
 | Desktop release, payload or packaging workflow | After building, run `scripts/test-appimage.sh <AppImage>` or `python3 -I scripts/test-windows-bundle.py <Windows ZIP>` on the corresponding platform |
 
 If the toolchain or hardware is unavailable, report the blocked commands, the reasons and the checks you ran when you deliver the change.

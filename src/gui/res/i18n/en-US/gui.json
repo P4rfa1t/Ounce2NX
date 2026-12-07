@@ -46,6 +46,7 @@
     "ftp_help": "Start an FTP app on the console (for example ftpd) and enter the address it shows.",
     "usb_cable": "USB cable",
     "usb_help": "Start a USB file transfer app (MTP) on the console and plug the cable in. Needs gio (glib2 and gvfs-mtp).",
+    "usb_help_windows": "Start a USB file transfer app (MTP) on the console and plug the cable in. Uses built-in Windows Portable Devices (WPD) support.",
     "card_folder": "SD card folder",
     "folder_help": "The SD card in a card reader, or any folder that stands in for it.",
     "stopped": "Stopped.",
@@ -154,6 +155,10 @@
     "build_app": "Build Ounce2NX",
     "stop": "Stop",
     "bundled_setup": "Setting up this app's version…",
+    "use_bundled": "Use bundled tools",
+    "repair_bundled": "Repair bundled tools",
+    "runtime_checkout": "Runtime missing from the active checkout: {0}",
+    "runtime_fix_windows": "Use bundled or release prebuilt tools, copy o2n-game.nso and Ounce2NX.nro into this checkout's build/ folder, or build the Switch runtime in WSL2 with devkitPro.",
     "bundled_commit": "This app's version: commit {0}.",
     "choose_checkout_help": "Choose the folder of an Ounce2NX checkout (a git clone).",
     "runtime": "Runtime {0}",
@@ -348,7 +353,8 @@
     "work": "Room for shader work",
     "output": "Output folder",
     "ffmpeg": "ffmpeg with VP9",
-    "usb": "USB copies (gio)",
+    "usb": "USB transfer (MTP)",
+    "usb_windows": "Windows USB transfer (MTP)",
     "console": "Console address",
     "not_found": "not found",
     "found": "found",
@@ -360,6 +366,8 @@
     "compiler_missing": "the compiler is not built yet",
     "bundled": "bundled",
     "usb_unsupported": "not available on this system",
+    "usb_wpd": "Windows Portable Devices (WPD)",
+    "usb_helper_missing": "o2n-mtp.exe not found",
     "set": "set",
     "not_set": "not set",
     "set_env": "set in the checkout's .env",
@@ -396,6 +404,7 @@
     "fix_ffmpeg_win": "ffmpeg with libvpx (VP9) from ffmpeg.org, on the PATH",
     "fix_ffmpeg_mac": "ffmpeg with libvpx (VP9): 'brew install ffmpeg'",
     "fix_usb_linux": "Install glib2 and gvfs-mtp (gio) for copies over USB; FTP needs nothing",
-    "fix_usb": "USB copies work only on Linux so far; use FTP or a card reader"
+    "fix_usb_windows": "Install the Windows toolkit or run ./scripts/build-mtp.sh in MSYS2 UCRT64",
+    "fix_usb": "Use FTP or a card reader on this system"
   }
 }

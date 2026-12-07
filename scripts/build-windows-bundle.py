@@ -101,6 +101,11 @@ def build(toolkit_dir, out):
     with zipfile.ZipFile(tk) as archive:
         o2n_pe.validate((entry.filename, zipfile.Path(archive, entry.filename))
                         for entry in archive.infolist() if not entry.is_dir())
+        mtp = "external/bin/o2n-mtp.exe"
+        helper = zipfile.Path(archive, mtp)
+        if mtp not in manifest["files"] or not helper.is_file():
+            raise ValueError(f"the Windows toolkit is missing {mtp}")
+        o2n_pe.validate([(mtp, helper)])
 
     gui = ROOT / "build/gui"
     out.mkdir(parents=True, exist_ok=True)
@@ -121,7 +126,7 @@ def build(toolkit_dir, out):
         python = bundle_python(payload)
         subprocess.run([sys.executable, "-I", ROOT / "scripts/collect-licenses.py",
                         "gui", "tools", "windows-mingw", "bundled-sdl2", "windows-switch-tools",
-                        "windows-bundle", "--python-dir", python,
+                        "windows-mtp", "windows-bundle", "--python-dir", python,
                         "--out", app / "resources/licenses"], check=True)
         o2n_pe.validate(o2n_pe.tree_files(root), (python.relative_to(root).as_posix(),))
 
@@ -139,7 +144,11 @@ def build(toolkit_dir, out):
                                               encoding="utf-8", newline="\n")
         (root / "README.txt").write_text(
             "Extract this ZIP and open bin\\ounce2nx-gui.exe.\n"
-            "First launch installs the included tools and Python into your user data folder.\n"
+            "First launch installs the included tools and Python into your user data folder "
+            "if no usable checkout is configured.\n"
+            "To switch from an existing checkout, open Setup and select Use bundled tools.\n"
+            "For portable mode, create portable.txt next to Ounce2NX.exe to keep settings "
+            "and data in the data folder beside the executable. O2N_DATA_DIR can set another location.\n"
             "Licences are in bin\\resources\\licenses.\n",
             encoding="utf-8", newline="\n")
         dest = out / BUNDLE

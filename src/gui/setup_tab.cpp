@@ -177,7 +177,7 @@ class SetupTab : public brls::Box
     SetupTab()
         : Box(brls::Axis::COLUMN)
         , listener([this](const std::string& key) {
-            if (key.empty() || key == "doctor" || key == "setup-python") {
+            if (key.empty() || key == "doctor" || key == "setup-python" || key == "bundled") {
                 fillChecks();
             }
             if (key == "build-app" || key.rfind("nsp:", 0) == 0) {
@@ -353,7 +353,8 @@ class SetupTab : public brls::Box
     {
         std::string commit = payloadCommit();
         const Task& b      = task("bundled");
-        bool show          = !commit.empty() && (b.running || (b.ran && !b.ok) || !usingBundled());
+        bool show          = !commit.empty() &&
+                             (b.running || (b.ran && !b.ok) || !usingBundled() || !bundledToolsReady());
         appBox->setVisibility(show ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
         if (!show) {
             return;
@@ -410,6 +411,12 @@ class SetupTab : public brls::Box
         if (id == "output") {
             return folderActions(&settings().output, tr("gui/setup/output_folder"));
         }
+        if (id == "runtime" && st != "ok" && !payloadDir().empty()) {
+            auto b = button(tr(usingBundled() ? "gui/setup/repair_bundled" : "gui/setup/use_bundled"),
+                            Kind::Primary, [] { useBundled(); });
+            enable(b, !task("bundled").running);
+            return b;
+        }
         if ((id == "runtime" || id == "settings_app") && st != "ok" && canBuildApp()) {
             auto b = button(tr("gui/setup/build_it"), Kind::Secondary, [] { startBuildApp(); });
             enable(b, !running("build-app") && !anyRunning("nsp:"));
@@ -451,6 +458,14 @@ class SetupTab : public brls::Box
         if (id == "console" && st != "ok") {
             fix = tr("gui/setup/enter_console");
         }
+        if (id == "runtime" && st != "ok") {
+            detail = trf("gui/setup/runtime_checkout", settings().repo);
+        }
+#ifdef _WIN32
+        if ((id == "runtime" || id == "settings_app") && st != "ok") {
+            fix = tr("gui/setup/runtime_fix_windows");
+        }
+#endif
         const Task& sp = task("setup-python");
         bool busy      = id == "shader_python" && sp.running;
         if (id == "shader_python" && !busy && sp.ran && !sp.ok) {
@@ -474,7 +489,13 @@ class SetupTab : public brls::Box
         texts->setMinWidth(0);
         texts->setMarginLeft(gap::m);
         auto top = hbox();
-        top->addView(text(checkTitle(id, c["title"].str(id)), size::body, color::text(), Face::SemiBold));
+        std::string title = checkTitle(id, c["title"].str(id));
+#ifdef _WIN32
+        if (id == "usb") {
+            title = tr("gui/checks/usb_windows");
+        }
+#endif
+        top->addView(text(title, size::body, color::text(), Face::SemiBold));
         top->addView(spacer());
         top->addView(text(busy ? tr("gui/setup/setting_up") : checkWord(st), 13,
                           busy ? color::accent() : checkColor(st)));

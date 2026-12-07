@@ -37,7 +37,7 @@ int main(int argc, char* argv[])
     if (const char* r = std::getenv("O2N_GUI_REPO")) {
 #endif
         settings().repo = std::filesystem::path(r).u8string();
-    } else if (enginePath(settings().repo).empty()) {
+    } else if (enginePath(settings().repo).empty() && payloadDir().empty()) {
         std::string found = findRepo();
         if (!found.empty()) {
             settings().repo = found;

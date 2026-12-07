@@ -20,6 +20,8 @@ It holds what a user would otherwise build with devkitPro, meson and the
                                               switch-tools)
   external/bin/o2n-uam                        the shader compiler (make
                                               shader-tools)
+  external/bin/o2n-mtp.exe                    Windows USB transfer helper
+                                              (scripts/build-mtp.sh)
   external/xlate/                             the shader translator with the .NET
                                               runtime beside it (O2N_XLATE_SELF_
                                               CONTAINED=1 make shader-tools): it
@@ -301,6 +303,9 @@ def collect(switch_build):
                  "scripts/build-switch-tools.sh")
         else:
             need("external/bin/" + t, devkitpro_tool(t), "devkitPro's switch-tools")
+    if EXE:
+        rel = "external/bin/o2n-mtp.exe"
+        need(rel, os.path.join(ROOT, rel), "scripts/build-mtp.sh")
     need("external/bin/o2n-uam" + EXE, os.path.join(ROOT, "external", "bin", "o2n-uam" + EXE),
          "make shader-tools")
     xlate = os.path.join(ROOT, "external", "xlate")
@@ -377,7 +382,7 @@ def licences(files):
     shutil.rmtree(tmp, ignore_errors=True)
     parts = ["settings", "runtime", "tools"]
     if EXE:
-        parts += ["windows-mingw", "windows-switch-tools"]
+        parts += ["windows-mingw", "windows-switch-tools", "windows-mtp"]
     r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "scripts", "collect-licenses.py"),
                         *parts, "--out", tmp])
     if r.returncode:
@@ -439,7 +444,9 @@ def main():
         check_libs(files)
     if osn == "windows" and not a.allow_libs:
         try:
-            windows_pe().validate(files)
+            pe = windows_pe()
+            pe.validate(files)
+            pe.validate([(rel, src) for rel, src in files if rel == "external/bin/o2n-mtp.exe"])
         except ValueError as e:
             die("Windows PE imports:\n  %s" % e)
     licences(files)

@@ -70,13 +70,15 @@ source scripts/env.sh
 O2N_GUI_SYSTEM_SDL2=OFF ./scripts/build-gui.sh
 ./scripts/build-settings.sh desktop
 ./scripts/build-switch-tools.sh
+./scripts/build-mtp.sh
 ./scripts/build-hacbrewpack.sh
 O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh
 ```
 
 Run `build/gui/ounce2nx-gui.exe` or `build/settings-desktop/Ounce2NX.exe`.
 The host tools build Windows versions of `npdmtool`, `nacptool`,
-hacBrewPack, uam and the shader translator.
+hacBrewPack, uam and the shader translator. The Windows toolkit also
+includes `external/bin/o2n-mtp.exe` for USB transfers.
 
 For release packaging, place `o2n-game.nso` and `Ounce2NX.nro` from the
 same revision in `build/`. Build them with devkitPro on Linux or WSL2, or

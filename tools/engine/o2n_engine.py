@@ -125,6 +125,7 @@ import tempfile
 import time
 
 PROTOCOL = "1.11"
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HERE = os.path.dirname(os.path.abspath(__file__))
 OWN_REPO = os.path.dirname(os.path.dirname(HERE))
 SCRIPTS = os.path.join(OWN_REPO, "scripts")
@@ -271,7 +272,8 @@ def git_commit(path):
         return (src.get("commit") or "")[:12] or None if src else None
     try:
         r = subprocess.run([git, "-C", path, "rev-parse", "--short=12", "HEAD"],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=10,
+                           creationflags=CREATE_NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout.strip() or None
@@ -329,8 +331,7 @@ def dkp_tool(name):
 
 
 def keys_path():
-    return os.environ.get("O2N_KEYS") or os.path.expanduser(os.path.join("~", ".switch",
-                                                                         "prod.keys"))
+    return os.path.expanduser(os.environ.get("O2N_KEYS") or "~/.switch/prod.keys")
 
 
 def keys_names(path):
@@ -365,7 +366,8 @@ def total_memory():
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
                 return m.total
         elif sys.platform == "darwin":
-            r = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True)
+            r = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True,
+                               encoding="utf-8", errors="replace")
             return int(r.stdout.strip())
     except (OSError, ValueError, AttributeError):
         pass
@@ -446,7 +448,8 @@ FIX = {
     },
     "usb": {
         "linux": "Install glib2 and gvfs-mtp (gio) for copies over USB; FTP needs nothing",
-        "any": "USB copies work only on Linux so far; use FTP or a card reader",
+        "windows": "Install the Windows toolkit or run ./scripts/build-mtp.sh in MSYS2 UCRT64",
+        "any": "Use FTP or a card reader on this system",
     },
     "console": {
         "any": "Start an FTP app on the console (for example ftpd) and enter the address "
@@ -559,8 +562,9 @@ def doctor_checks():
         dotnet = None  # the translator brings its own
     if dotnet:
         try:
-            r = subprocess.run([dotnet, "--list-runtimes"], capture_output=True, text=True,
-                               timeout=20)
+            r = subprocess.run([dotnet, "--list-runtimes"], capture_output=True,
+                               encoding="utf-8", errors="replace", timeout=20,
+                               creationflags=CREATE_NO_WINDOW)
             vers = re.findall(r"Microsoft\.NETCore\.App (\d+)\.", r.stdout)
             dver = max(vers, key=int) if vers else ""
         except (OSError, subprocess.SubprocessError):
@@ -579,8 +583,9 @@ def doctor_checks():
     else:
         # What the extractor imports (o2n_shextract.py): lz4, and zstd.
         try:
-            r = subprocess.run([py, "-I", "-c", SHADER_PYTHON_PROBE], capture_output=True,
-                               text=True, timeout=60)
+            r = subprocess.run([py, "-I", "-X", "utf8", "-c", SHADER_PYTHON_PROBE],
+                               capture_output=True, encoding="utf-8", errors="replace",
+                               timeout=60, creationflags=CREATE_NO_WINDOW)
             if r.returncode != 0:
                 py_ok = False
                 last = (r.stderr.strip().splitlines() or ["no output"])[-1]
@@ -608,10 +613,18 @@ def doctor_checks():
     ffmpeg, ffmpeg_why = ffmpeg_check()
     out.append(check("ffmpeg", "ffmpeg with VP9", ["movies"], not ffmpeg_why,
                      ffmpeg_why or ffmpeg, optional=True))
-    gio = which_any("gio") if platform_name() == "linux" else None
-    out.append(check("usb", "USB copies (gio)", ["usb"], bool(gio),
-                     gio or ("not found" if platform_name() == "linux" else
-                             "not available on this system"), optional=True))
+    platform = platform_name()
+    if platform == "windows":
+        helper = script("o2n_card", "o2n_card.py").win_mtp_helper(REPO)
+        ready = os.path.isfile(helper)
+        out.append(check("usb", "USB transfer (MTP)", ["usb"], ready,
+                         "Windows Portable Devices (WPD)" if ready else "o2n-mtp.exe not found",
+                         optional=True))
+    else:
+        gio = which_any("gio") if platform == "linux" else None
+        out.append(check("usb", "USB transfer (MTP)", ["usb"], bool(gio),
+                         gio or ("not found" if platform == "linux" else
+                                 "not available on this system"), optional=True))
     via = (os.environ.get("O2N_VIA") or "ftp").strip()
     if via == "ftp":
         host = os.environ.get("O2N_FTP_HOST") or os.environ.get("O2N_DEVICE_IP")
@@ -849,7 +862,7 @@ def scan_dump(info, path):
     {"version", "exefs", "ok", "detail"}, and the version the folder picked
     names (base, updates/<n> or their exefs; else None). A hand-made exefs
     elsewhere is its own one candidate (version None)."""
-    p = os.path.abspath(os.path.expanduser(path)).rstrip("/\\") or path
+    p = os.path.abspath(os.path.expanduser(path))
     if os.path.isfile(os.path.join(p, "main.npdm")) and not dump_root(p):
         ok, detail = exefs_check(info, p)
         return p, [{"version": None, "exefs": p, "ok": ok, "detail": detail}], None
@@ -886,13 +899,20 @@ def scan_dump(info, path):
         if not own and not (os.path.isfile(os.path.join(exefs, "main.npdm")) and
                             os.path.isdir(os.path.join(d, "romfs"))):
             continue
-        if sup and v not in sup:
-            ok, detail = False, "%s; the profile is made for %s." % (
-                version_name(v)[0].upper() + version_name(v)[1:], made_for(info))
-        else:
+        if not sup or v in sup:
             ok, detail = exefs_check(info, exefs,
                                      v if info and info["several_versions"] else None)
-        out.append({"version": v, "exefs": exefs, "ok": ok, "detail": detail})
+            out.append({"version": v, "exefs": exefs, "ok": ok, "detail": detail})
+            continue
+        if v == 0:
+            # Some dumpers put a merged update in base/. Check its modules.
+            ok, detail = exefs_check(info, exefs)
+            if ok:
+                out.append({"version": None, "exefs": exefs, "ok": True, "detail": detail})
+                continue
+        label = version_name(v)
+        detail = "%s; the profile is made for %s." % (label[0].upper() + label[1:], made_for(info))
+        out.append({"version": v, "exefs": exefs, "ok": False, "detail": detail})
     return root, out, named
 
 
@@ -944,8 +964,12 @@ def cmd_dump_root(args):
         now = os.path.abspath(os.path.expanduser(info["local"].get("exefs") or ""))
         pick = next((c for c in good if os.path.abspath(c["exefs"]) == now), None) or \
             max(good, key=lambda c: -1 if c["version"] is None else c["version"])
-    elif len(good) == 1:
-        pick = good[0]
+    elif good:
+        # A named update takes precedence when the same release is also
+        # available as a merged base dump.
+        numbered = [c for c in good if c["version"] is not None]
+        if len(numbered) == 1 or len(good) == 1:
+            pick = (numbered or good)[0]
     if pick:
         cmd_set_local([args[0], "exefs=" + pick["exefs"]])
         return {"root": root, "exefs": pick["exefs"], "version": pick["version"],
@@ -1094,9 +1118,11 @@ def make_new_game(exefs, name):
         raise Failure("exists", "%s in the list is this game." % game_info(same)["name"])
     folder = folder_for(name)
     pdir = os.path.join(games_dir(), folder)
-    r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "pack-game.py"), "new",
+    r = subprocess.run([sys.executable, "-I", "-X", "utf8",
+                        os.path.join(SCRIPTS, "pack-game.py"), "new",
                         exefs, name, folder, pdir],
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                       stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                       errors="replace", creationflags=CREATE_NO_WINDOW)
     if r.returncode != 0:
         if os.path.isdir(pdir) and not os.path.exists(os.path.join(pdir, "profile.ini")):
             shutil.rmtree(pdir, ignore_errors=True)
@@ -1320,8 +1346,8 @@ def stream(argv, env, step):
     first = None  # the first compiler or build tool error: the cause
     last = 0.0
     p = subprocess.Popen(argv, cwd=REPO, env=env, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         errors="replace")
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+                         errors="replace", creationflags=CREATE_NO_WINDOW)
     for line in p.stdout:
         line = redact(line.rstrip())
         if not line:
@@ -1376,8 +1402,9 @@ def ffmpeg_check():
     if not ffmpeg or not ffprobe:
         return None, "not found" if not ffmpeg else "ffprobe not found"
     try:
-        r = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True,
-                           timeout=20)
+        r = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True,
+                           encoding="utf-8", errors="replace", timeout=20,
+                           creationflags=CREATE_NO_WINDOW)
     except (OSError, subprocess.SubprocessError) as e:
         return None, "%s does not run (%s)" % (ffmpeg, e)
     if "libvpx-vp9" not in r.stdout:
@@ -1431,13 +1458,14 @@ def cmd_movies(args):
     tool = os.environ.get("O2N_MOVIES") or os.path.join(REPO, "tools", "host", "o2n_movies.py")
     jobs = max(1, min(2, (os.cpu_count() or 2) // 4))
     # -u: its lines as they come (the progress), not when it ends.
-    argv = [sys.executable, "-I", "-u", tool, "--jobs", str(jobs),
+    argv = [sys.executable, "-I", "-X", "utf8", "-u", tool, "--jobs", str(jobs),
             "--threads", str(max(1, min(8, (os.cpu_count() or 2) // jobs)))] + opts + \
         ["--pack", out, romfs, work]
     total, done, first, found = 0, 0, None, None
     emit("progress", task="movies", done=0, total=0, unit="movies", text="Looking for movies")
     p = subprocess.Popen(argv, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace")
+                         stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                         creationflags=CREATE_NO_WINDOW)
     for line in p.stdout:
         line = redact(line.rstrip())
         if not line:
@@ -1531,8 +1559,9 @@ def nup_python(need_zstd=True):
     py = shader_python()
     if py != sys.executable and os.path.isfile(py):
         try:
-            if subprocess.run([py, "-I", "-c", ZSTD_PROBE], capture_output=True,
-                              stdin=subprocess.DEVNULL, timeout=60).returncode == 0:
+            if subprocess.run([py, "-I", "-X", "utf8", "-c", ZSTD_PROBE], capture_output=True,
+                              stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace", timeout=60,
+                              creationflags=CREATE_NO_WINDOW).returncode == 0:
                 return py
         except (OSError, subprocess.SubprocessError):
             pass
@@ -1547,9 +1576,10 @@ def nup_tool(argv, progress=None, need_zstd=True):
                       "Set up the shader extractor's Python under Setup (it has zstd), or "
                       "use Python 3.14.")
     tool = os.environ.get("O2N_NUP") or os.path.join(OWN_REPO, "tools", "host", "o2n_nup.py")
-    p = subprocess.Popen([py, "-I", "-u", tool] + argv + ["--json"], cwd=REPO,
+    p = subprocess.Popen([py, "-I", "-X", "utf8", "-u", tool] + argv + ["--json"], cwd=REPO,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace")
+                         stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                         creationflags=CREATE_NO_WINDOW)
     result, error = None, None
     for line in p.stdout:
         line = line.rstrip()
@@ -1759,7 +1789,8 @@ def cmd_setup_python(args):
         emit("log", level="info", text="%s: %s" % (name, " ".join(
             os.path.basename(a) if os.path.isabs(a) else a for a in argv)))
         r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
-                           encoding="utf-8", errors="replace", cwd=REPO)
+                           encoding="utf-8", errors="replace", cwd=REPO,
+                           creationflags=CREATE_NO_WINDOW)
         out = (r.stdout + r.stderr).splitlines()
         for line in out:
             if line.strip():
@@ -2213,6 +2244,44 @@ def file_hash(path):
     return h.hexdigest()
 
 
+# v0.1.2 (9054027), bb9c6c2 and 538f425 have the same extractor blob.
+# The legacy job stamp used SHA-1. Accept the known bytes with LF or CRLF.
+EXTRACT_FORMAT_1 = (
+    "5f11bfe26809a86400c81adc720487f6b9fb6372",
+    "3b46e9a8b8ce62abfbe302a8540d5338ff1a99dd",
+    "233e99c241ac061eac5354fef5ac8d69174091a7acd587d4af9c326c3a84b287",
+    "846ce5b36b62e31fb58e29b87f9e6e6342e11b191232d9d8cf96afcfd4b58bb2",
+)
+
+
+def extractor_identity(extract):
+    bundled = os.path.join(REPO, "tools", "shaders", "o2n_shextract.py")
+    if os.path.normcase(os.path.abspath(extract)) != os.path.normcase(bundled):
+        return {"extractor": file_hash(extract)}
+    spec = importlib.util.spec_from_file_location("o2n_shextract", bundled)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if not hasattr(mod, "EXTRACT_FORMAT"):  # an older bundled extractor
+        return {"extractor": file_hash(extract)}
+    return {"extract_format": mod.EXTRACT_FORMAT}
+
+
+def extraction_reusable(had, want, extract_dir, info):
+    if not isinstance(had, dict):
+        return False
+    if "extract_format" in want:
+        version = want["extract_format"]
+        compatible = (had.get("extract_format") == version or
+                      ("extract_format" not in had and version == 1 and
+                       had.get("extractor", had.get("extract")) in EXTRACT_FORMAT_1))
+    else:
+        compatible = "extract_format" not in had and had.get("extractor") == want["extractor"]
+    dump = had.get("dump")
+    return (compatible and dump == (place_stamp(info) if old_stamp(dump) else want["dump"])
+            and all(os.path.isfile(os.path.join(extract_dir, n))
+                    for n in ("summary.txt", "shaders.tsv")))
+
+
 def have_modules(info):
     _, _, mdir = dump_paths(info)
     return os.path.isdir(mdir) and any(n.endswith(".nro") for n in os.listdir(mdir))
@@ -2240,7 +2309,7 @@ def read_tools_stamp(build_dir):
     """(uam hash, uam source id) of the work dir's last build, by its
     tools.json (o2n_shbuild.py); (None, None) without one."""
     try:
-        with open(os.path.join(build_dir, "tools.json")) as f:
+        with open(os.path.join(build_dir, "tools.json"), encoding="utf-8") as f:
             tools = json.load(f)
         return tools.get("uam") or None, tools.get("uam_id") or None
     except (OSError, ValueError, AttributeError):
@@ -2506,25 +2575,24 @@ def cmd_shaders(args):
     run_id = "%x-%x" % (int(time.time() * 1000), os.getpid())
     argv = [sys.executable, "-I", "-X", "utf8", os.path.abspath(__file__), "--repo", REPO, "job-run",
             "shaders", folder, run_id]
-    out = open(log, "ab")
-    kw = {"stdin": subprocess.DEVNULL, "stdout": out, "stderr": subprocess.STDOUT,
-          "cwd": REPO}
-    if os.name == "nt":
-        # Its own group, outside the front end's job object: it keeps
-        # running when the app closes.
-        kw["creationflags"] = 0x00000008 | 0x00000200 | 0x01000000
-    else:
-        kw["start_new_session"] = True
-    try:
-        p = subprocess.Popen(argv, **kw)
-    except OSError:
-        if os.name != "nt":
-            raise
-        # A job object that allows no breakaway: the build then ends with
-        # the app.
-        kw["creationflags"] &= ~0x01000000
-        p = subprocess.Popen(argv, **kw)
-    out.close()
+    with open(log, "ab") as out:
+        kw = {"stdin": subprocess.DEVNULL, "stdout": out, "stderr": subprocess.STDOUT,
+              "cwd": REPO}
+        if os.name == "nt":
+            # DETACHED_PROCESS already suppresses the console and takes precedence
+            # over CREATE_NO_WINDOW. Break away so the job can outlive the GUI.
+            kw["creationflags"] = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP |
+                                   subprocess.CREATE_BREAKAWAY_FROM_JOB)
+        else:
+            kw["start_new_session"] = True
+        try:
+            p = subprocess.Popen(argv, **kw)
+        except OSError:
+            if os.name != "nt":
+                raise
+            # A job object that allows no breakaway: the build then ends with the app.
+            kw["creationflags"] &= ~subprocess.CREATE_BREAKAWAY_FROM_JOB
+            p = subprocess.Popen(argv, **kw)
     # Back only once the job runs: a watch started right after must not
     # find the last build's state.
     deadline = time.time() + 30
@@ -2561,7 +2629,8 @@ def run_tool(folder, step, argv):
     emit("log", level="info", text=redact("%s: %s" % (step, " ".join(
         os.path.basename(a) if os.path.isabs(a) and a.endswith(".py") else a for a in argv))))
     p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", cwd=REPO)
+                         stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", cwd=REPO,
+                         creationflags=CREATE_NO_WINDOW)
     last = ""
     for line in p.stdout:
         line = line.rstrip()
@@ -2601,13 +2670,15 @@ def summary_skipped(path):
     return out
 
 
+def shader_job_options():
+    jobs = os.environ.get("O2N_SHADER_JOBS", "").strip()
+    return ["-j", str(int(jobs))] if jobs.isascii() and jobs.isdigit() and int(jobs) > 0 else []
+
+
 def build_options():
     """The front end's shader build settings as o2n_shbuild.py options: a
     value that is unset or not a positive number leaves its default."""
-    out = []
-    jobs = os.environ.get("O2N_SHADER_JOBS", "").strip()
-    if jobs.isdigit() and int(jobs) > 0:
-        out += ["-j", str(int(jobs))]
+    out = shader_job_options()
     mem = os.environ.get("O2N_SHADER_MEM_GIB", "").strip()
     try:
         if mem and float(mem) > 0:
@@ -2655,30 +2726,22 @@ def cmd_job_run(args):
         extract, build, vpy = tool_paths()
         if not os.path.isfile(vpy):
             vpy = sys.executable
-        # The extraction is kept while the dump, its modules and the
-        # extractor are the same.
-        want = {"dump": stamp, "extractor": file_hash(extract)}
+        want = {"dump": stamp, **extractor_identity(extract)}
         stamp_file = os.path.join(extract_dir, "stamp.json")
         try:
             with open(stamp_file) as f:
                 had = json.load(f)
-            kept = (isinstance(had, dict) and had.get("extractor") == want["extractor"] and
-                    same_dump(had.get("dump"), info) and
-                    os.path.isfile(os.path.join(extract_dir, "summary.txt")))
+            kept = extraction_reusable(had, want, extract_dir, info)
         except (OSError, ValueError):
             had, kept = None, False
-        if kept and had != want:
-            # A record of the dump's place: by content from now on.
-            with open(stamp_file + ".tmp", "w") as f:
-                json.dump(want, f)
-            os.replace(stamp_file + ".tmp", stamp_file)
         if kept:
-            emit("log", level="info", text="extract: kept (the dump and the extractor are the "
-                 "same as last time)")
+            emit("log", level="info", text="extract: kept (matching dump and extractor output)")
         else:
             if os.path.isfile(stamp_file):
                 os.unlink(stamp_file)
-            run_tool(folder, "extract", [vpy, "-I", "-X", "utf8", extract, exefs, romfs, extract_dir])
+            run_tool(folder, "extract", [vpy, "-I", "-X", "utf8", extract] + shader_job_options() +
+                     [exefs, romfs, extract_dir])
+        if not kept or had != want:
             with open(stamp_file + ".tmp", "w") as f:
                 json.dump(want, f)
             os.replace(stamp_file + ".tmp", stamp_file)
@@ -2798,7 +2861,8 @@ def cmd_job_stop(args):
     if os.name == "nt":
         try:
             r = subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
-                               capture_output=True, text=True, errors="replace", timeout=10)
+                               capture_output=True, encoding="utf-8", errors="replace", timeout=10,
+                               creationflags=CREATE_NO_WINDOW)
             if r.returncode != 0:
                 stop_error = (r.stderr.strip() or r.stdout.strip() or
                               "taskkill exited with status %d" % r.returncode)
@@ -2861,13 +2925,13 @@ def open_card(via):
     oc.Progress = CardProgress
     via = via or os.environ.get("O2N_VIA")
     try:
-        return sd, oc.open_card(via)
+        return sd, oc.open_card(via, repo=REPO)
     except oc.CardError as e:
         # What helps depends on the way: FTP, USB or a card folder.
         way = (via or "ftp").strip()
         raise Failure("no_card", redact(str(e)),
                       fix_for("console" if way == "ftp" else
-                              "console_usb" if way == "usb" else "console_folder"))
+                              "console_usb" if way in ("usb", "mtp") else "console_folder"))
 
 
 def with_card(via, fn):

@@ -254,7 +254,7 @@ def part_name(out, n):
 
 def gfx_scratch(blobs):
     """The most scratch per warp any graphics module among the entries needs."""
-    return max([scratch_of(entry_dksh(b)) for b in blobs if b[0] != DK_STAGE["cs"]] or [0])
+    return max((scratch_of(entry_dksh(b)) for b in blobs if b[0] != DK_STAGE["cs"]), default=0)
 
 
 def queue_scratch(gfx):
@@ -293,13 +293,8 @@ def same_file(path, chunks, size):
     compares sizes and dates (tools/engine/o2n_engine.py) does not see a
     change."""
     try:
-        if os.path.getsize(path) != size:
-            return False
         with open(path, "rb") as f:
-            for c in chunks:
-                if f.read(len(c)) != c:
-                    return False
-        return True
+            return os.fstat(f.fileno()).st_size == size and all(f.read(len(c)) == c for c in chunks)
     except OSError:
         return False
 
@@ -402,14 +397,16 @@ def fix_plan(out, keys, blobs):
     hold (see --fix-pack), or why the parts are written whole instead. The
     pack is compared entry by entry as it is read: a large pack is not held
     in memory a second time."""
-    at = {k: i for i, k in enumerate(keys)}
+    at = {int(k, 16): i for i, k in enumerate(keys) if k == "%016x" % int(k, 16)}
     same, words = set(), []
     try:
         for n in range(MAX_PARTS):
             p = out if n == 0 else part_name(out, n)
-            if not os.path.exists(p):
+            try:
+                f = open(p, "rb")
+            except FileNotFoundError:
                 break
-            with open(p, "rb") as f:
+            with f:
                 head = f.read(16)
                 if len(head) != 16 or head[:8] != MAGIC:
                     return "%s is not a shader pack" % p
@@ -417,16 +414,22 @@ def fix_plan(out, keys, blobs):
                 if not word & PACK_SCRATCH_SET:
                     return "the pack there was written before its scratch was recorded"
                 words.append(word)
-                index = [struct.unpack_from("<QII", f.read(16)) for _ in range(count)]
-                for key, off, size in index:
-                    k = "%016x" % key
-                    i = at.get(k)
+                if 16 + 16 * count > os.fstat(f.fileno()).st_size:
+                    return "%s: cut short" % p
+                index = f.read(16 * count)
+                if len(index) != 16 * count:
+                    return "%s: cut short" % p
+                pos = 16 + len(index)
+                for key, off, size in struct.iter_unpack("<QII", index):
+                    i = at.get(key)
                     if i is None:
-                        return "a shader in the pack is no longer built (%s)" % k
+                        return "a shader in the pack is no longer built (%016x)" % key
                     if len(blobs[i]) == size:
-                        f.seek(off)
+                        if pos != off:
+                            f.seek(off)
                         if f.read(size) == blobs[i]:
                             same.add(i)
+                        pos = off + size
     except (OSError, struct.error) as e:
         return "the pack there cannot be read (%s)" % e
     if not words:
@@ -455,7 +458,7 @@ def remove_fix(out, why):
 def entry_dksh(blob):
     """The DKSH module inside a pack entry."""
     ncb, ntx, nim, nsb, _flags, nc2 = struct.unpack_from("<6B", blob, 1)
-    return blob[(8 + 2 * (ncb + ntx + nim + nsb) + 6 * nc2 + 7) & ~7:]
+    return memoryview(blob)[(8 + 2 * (ncb + ntx + nim + nsb) + 6 * nc2 + 7) & ~7:]
 
 
 def main():
@@ -484,12 +487,13 @@ def main():
     out, pairs = args[0], args[1:]
     main_pack = os.path.basename(out) != FIX_NAME
     chosen = {}
+    skipped = dropped = 0
     for p in pairs:
         drive, dirs = os.path.splitdrive(p)
         # A single-letter relative folder can also look like a drive prefix.
         if not dirs.startswith(("/", "\\")) or ":" not in dirs:
             drive, dirs = "", p
-        dk, meta = dirs.split(":", 1)
+        dk, meta_dir = dirs.split(":", 1)
         dk = drive + dk
         for name in sorted(os.listdir(dk)):
             if not name.endswith(".dksh"):
@@ -497,13 +501,21 @@ def main():
             key = name[:-5]
             if key in chosen or len(key) != 16:
                 continue
-            mp = os.path.join(meta, key + ".json")
-            if not os.path.exists(mp):
+            mp = os.path.join(meta_dir, key + ".json")
+            try:
+                mf = open(mp, encoding="utf-8")
+            except FileNotFoundError:
                 continue
-            d = open(os.path.join(dk, name), "rb").read()
-            if not valid_dksh(d):
-                continue
-            chosen[key] = (json.load(open(mp)), d)
+            with mf:
+                with open(os.path.join(dk, name), "rb") as f:
+                    d = f.read()
+                if not valid_dksh(d):
+                    continue
+                meta = json.load(mf)
+            blob, s, drops = entry(meta, d)
+            skipped += s
+            dropped += drops
+            chosen[key] = (blob, meta["stage"], scratch_of(d))
     kept = {}
     if base:
         kept = {k: b for k, b in base_entries(base).items() if k not in chosen}
@@ -512,19 +524,15 @@ def main():
         sys.exit("no shaders")
     stage_name = {v: k for k, v in DK_STAGE.items()}
     stages = {}
-    blobs, skipped, dropped, worst, big, refused = [], 0, 0, (-1, ""), [], []
+    blobs, worst, big, refused = [], (-1, ""), [], []
     scratch = {}
     for k in keys:
         if k in kept:
             b = kept[k]
-            dk, stages[k] = entry_dksh(b), stage_name.get(b[0], "?")
+            stages[k], scratch[k] = stage_name.get(b[0], "?"), scratch_of(entry_dksh(b))
         else:
-            b, s, d = entry(*chosen[k])
-            skipped += s
-            dropped += d
-            dk, stages[k] = chosen[k][1], chosen[k][0]["stage"]
+            b, stages[k], scratch[k] = chosen[k]
         blobs.append(b)
-        scratch[k] = scratch_of(dk)
         worst = max(worst, (scratch[k], k))
     queue = queue_scratch(gfx_scratch(blobs))
     for k in keys:

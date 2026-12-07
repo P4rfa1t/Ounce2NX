@@ -100,7 +100,7 @@ def test(archive):
         checks = {c["id"]: c for c in result(
             run(python, "-I", "-B", "-X", "utf8", doctor, "--repo", checkout, "doctor")[0])["checks"]}
         for name in ("python", "runtime", "settings_app", "hacbrewpack", "switch_tools",
-                     "shader_tools", "shader_python", "dotnet"):
+                     "shader_tools", "shader_python", "dotnet", "usb"):
             if checks.get(name, {}).get("status") != "ok":
                 raise ValueError(f"doctor: {name}: {checks.get(name, {})}")
         if checks["dotnet"]["detail"] != "bundled":
@@ -108,6 +108,10 @@ def test(archive):
 
         run(checkout / "external/xlate/o2n_xlate.exe", "selftest")
         bin_dir = checkout / "external/bin"
+        check_files(bin_dir, ["o2n-mtp.exe"])
+        o2n_pe.validate([("external/bin/o2n-mtp.exe", bin_dir / "o2n-mtp.exe")])
+        run(bin_dir / "o2n-mtp.exe", "storages")
+        print("test-windows-bundle: Windows USB helper initialized WPD")
         uam = bin_dir / "o2n-uam.exe"
         changes = json.loads((checkout / "tools/shaders/uam/changes.json").read_text(encoding="utf-8"))
         if run(uam, "--o2n-id")[0].strip() != changes["changes"][-1]["id"]:

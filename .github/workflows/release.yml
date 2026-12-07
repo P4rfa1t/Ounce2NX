@@ -167,6 +167,7 @@ jobs:
             git make curl tar patch bison flex
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-meson
             mingw-w64-ucrt-x86_64-python-mako
             mingw-w64-ucrt-x86_64-python-pip
@@ -179,8 +180,9 @@ jobs:
           set -euo pipefail
           source scripts/env.sh
           rm -f external/bin/npdmtool external/bin/nacptool
-          chmod +x scripts/build-switch-tools.sh
+          chmod +x scripts/build-switch-tools.sh scripts/build-mtp.sh
           ./scripts/build-switch-tools.sh
+          ./scripts/build-mtp.sh
           ./scripts/build-hacbrewpack.sh
           O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh
           external/xlate/o2n_xlate.exe selftest
@@ -189,6 +191,7 @@ jobs:
         run: |
           set -euo pipefail
           source scripts/env.sh
+          python3 -I -B -m unittest discover -s tests -p test_win_mtp.py
           python3 -I scripts/build-toolkit.py --out dist
           python3 -I scripts/build-windows-bundle.py --toolkit dist --out out
           python3 -I scripts/test-windows-bundle.py out/Ounce2NX-windows-x86_64.zip

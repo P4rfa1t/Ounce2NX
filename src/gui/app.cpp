@@ -260,9 +260,12 @@ brls::Activity* mainActivity()
     std::string commit;
     bool olderApp = !cur.empty() && !checkoutSource(cur, &commit).empty() &&
                     checkoutOrigin(cur) == "app" && commit != payloadCommit();
-    if (!payloadCommit().empty() && (enginePath(cur).empty() || olderApp)) {
+    if (!payloadCommit().empty() &&
+        (enginePath(cur).empty() || olderApp || (usingBundled() && !bundledToolsReady()))) {
         g_shell->open(Screen::Setup);
         useBundled();
+    } else if (!cur.empty() && !checkoutHasRuntime(cur)) {
+        g_shell->open(Screen::Setup);
     } else {
         g_shell->open(Screen::Games);
     }
@@ -277,7 +280,7 @@ bool usingBundled()
 
 void useBundled()
 {
-    if (payloadDir().empty()) {
+    if (payloadDir().empty() || task("bundled").running) {
         return;
     }
     startFetchTask("bundled", { "bundled", payloadDir(), dataDir() }, [](const Task& t) {
@@ -293,7 +296,10 @@ void useBundled()
         saveSettings();
         trustCheckout(dir);
         std::string why;
-        useRepo(dir, why);
+        useRepo(dir, why, [] {
+            refreshDoctor();
+            refreshGames();
+        });
     });
 }
 

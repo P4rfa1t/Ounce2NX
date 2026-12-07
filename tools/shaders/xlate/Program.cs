@@ -2,6 +2,8 @@
 // through the Ryujinx shader translation library (third_party/ryujinx-shader), so that uam
 // can compile it for Maxwell. tools/shaders/o2n_shbuild.py writes the jobs and runs it.
 // Usage: o2n_xlate <glsl|spirv> <jobs.json> <out dir> [host.json]
+//        o2n_xlate worker [host.json] (UTF-8 JSON lines, ready: 1 on startup)
+//        o2n_xlate --o2n-output-version
 //   jobs: [{ "key", "stage": "vs|ps|cs|gs|hs|ds", "code": file (0x80-byte SPH + 128-bit
 //            instructions for graphics; instructions for compute), "c1": file (the c1
 //            constant segment), "stage_bank": n, "nvn2_cs": [..], "local": [x, y, z], "lmem": n,
@@ -14,8 +16,10 @@ using Ryujinx.Graphics.Shader.Translation;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -32,10 +36,10 @@ sealed class Accessor : IGpuAccessor
 
     readonly byte[] _c1;
     readonly JsonObject _host;
-    public Accessor(byte[] code, JsonObject job, JsonObject host)
+    public Accessor(byte[] code, byte[] c1, JsonObject job, JsonObject host)
     {
         _code = code; _job = job; _host = host;
-        _c1 = job["c1"] is JsonNode c ? File.ReadAllBytes((string)c) : Array.Empty<byte>();
+        _c1 = c1;
     }
     bool H(string name, bool dflt) => _host != null && _host[name] is JsonNode n ? (bool)n : dflt;
     // The GLSL goes to uam, whose nvc0 backend flushes denormal inputs of graphics-stage float comparisons.
@@ -177,11 +181,25 @@ static class Program
         "ds" => ShaderStage.TessellationEvaluation, _ => throw new ArgumentException(s),
     };
 
+    // Bump when the front end changes generated code or binding metadata.
+    const int XLATE_FORMAT_VERSION = 1;
+
     static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--o2n-output-version")
+        {
+            Console.WriteLine(XLATE_FORMAT_VERSION);
+            return 0;
+        }
+
         if (args.Length == 1 && args[0] == "selftest")
         {
             return HalfLaneTest.Run() | PredLutTest.Run();
+        }
+
+        if (args.Length is 1 or 2 && args[0] == "worker")
+        {
+            return Worker(args.Length == 2 ? JsonNode.Parse(File.ReadAllText(args[1])).AsObject() : null);
         }
 
         bool glsl = args[0] == "glsl";
@@ -196,44 +214,138 @@ static class Program
             try
             {
                 byte[] code = File.ReadAllBytes((string)job["code"]);
-                var acc = new Accessor(code, job, host) { Glsl = glsl };
-                var flags = TranslationFlags.Ampere | (stage == "cs" ? TranslationFlags.Compute : 0) |
-                            (Environment.GetEnvironmentVariable("O2N_DEBUGMODE") == "1" ? TranslationFlags.DebugMode : 0);
-                var opts = new TranslationOptions(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv,
-                                                  glsl ? TargetApi.OpenGL : TargetApi.Vulkan, flags);
-                ShaderProgram p = Translator.CreateContext(0, acc, opts).Translate();
-                if (glsl) File.WriteAllText(Path.Combine(outDir, key + ".glsl"), p.Code);
-                else File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), p.BinaryCode);
-                var res = new JsonObject
-                {
-                    ["key"] = key, ["stage"] = stage, ["program_stage"] = p.Info.Stage.ToString(),
-                    ["notes"] = new JsonArray(acc.Notes.ConvertAll(n => (JsonNode)n).ToArray()),
-                };
-                var cb = new JsonArray(); foreach (var b in p.Info.CBuffers) cb.Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot });
-                var sb = new JsonArray(); foreach (var b in p.Info.SBuffers) sb.Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot, ["cb_slot"] = b.SbCbSlot, ["cb_offset"] = b.SbCbOffset });
-                var tx = new JsonArray(); foreach (var t in p.Info.Textures) tx.Add((JsonNode)new JsonObject { ["binding"] = t.Binding, ["type"] = t.Type.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex, ["array"] = t.ArrayLength });
-                var im = new JsonArray(); foreach (var t in p.Info.Images) im.Add((JsonNode)new JsonObject { ["binding"] = t.Binding, ["type"] = t.Type.ToString(), ["format"] = t.Format.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex });
-                res["cbufs"] = cb; res["sbufs"] = sb; res["textures"] = tx; res["images"] = im;
-                if (stage == "gs")
-                {
-                    res["gs_input"] = Accessor.GsInputNames[(int)acc.GsInput()];
-                    res["gs_passthrough"] = acc.GsPassthrough;
-                    res["gs_viewport_relative"] = acc.QueryGeometryLayerViewportRelative();
-                    int gm = acc.QueryGeometryPassthroughMask();
-                    res["gs_attributes"] = gm == -1 ? null : new JsonArray(Enumerable.Range(0, 32).Where(i => (gm >> i & 1) != 0).Select(i => (JsonNode)i).ToArray());
-                }
-                File.WriteAllText(Path.Combine(outDir, key + ".json"), res.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+                byte[] c1 = job["c1"] is JsonNode c ? File.ReadAllBytes((string)c) : Array.Empty<byte>();
+                var (program, bindings) = Translate(code, c1, job, host, glsl);
+                if (glsl) File.WriteAllText(Path.Combine(outDir, key + ".glsl"), program.Code);
+                else File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), program.BinaryCode);
+                File.WriteAllText(Path.Combine(outDir, key + ".json"), bindings);
                 ok++;
             }
             catch (Exception e)
             {
                 bad++;
-                if (Environment.GetEnvironmentVariable("O2N_STACK") == "1") Console.Error.WriteLine(e.ToString());
-                string where = (e.StackTrace ?? "").Split('\n').FirstOrDefault(l => l.Contains("Ryujinx"))?.Trim() ?? "";
-                Console.Error.WriteLine($"FAIL\t{key}\t{stage}\t{e.GetType().Name}: {e.Message.Split('\n')[0]}\t{where}");
+                var (message, where) = Failure(e);
+                Console.Error.WriteLine($"FAIL\t{key}\t{stage}\t{message}\t{where}");
             }
         }
         Console.WriteLine($"translated: {ok} ok, {bad} failed");
         return bad == 0 ? 0 : 1;
+    }
+
+    static (ShaderProgram, string) Translate(byte[] code, byte[] c1, JsonObject job, JsonObject host, bool glsl)
+    {
+        string key = (string)job["key"], stage = (string)job["stage"];
+        var acc = new Accessor(code, c1, job, host) { Glsl = glsl };
+        var flags = TranslationFlags.Ampere | (stage == "cs" ? TranslationFlags.Compute : 0) |
+                    (Environment.GetEnvironmentVariable("O2N_DEBUGMODE") == "1" ? TranslationFlags.DebugMode : 0);
+        var opts = new TranslationOptions(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv,
+                                          glsl ? TargetApi.OpenGL : TargetApi.Vulkan, flags);
+        ShaderProgram p = Translator.CreateContext(0, acc, opts).Translate();
+        var res = new JsonObject
+        {
+            ["key"] = key, ["stage"] = stage, ["program_stage"] = p.Info.Stage.ToString(),
+            ["notes"] = new JsonArray(acc.Notes.ConvertAll(n => (JsonNode)n).ToArray()),
+        };
+        var cb = new JsonArray(); foreach (var b in p.Info.CBuffers) cb.Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot });
+        var sb = new JsonArray(); foreach (var b in p.Info.SBuffers) sb.Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot, ["cb_slot"] = b.SbCbSlot, ["cb_offset"] = b.SbCbOffset });
+        var tx = new JsonArray(); foreach (var t in p.Info.Textures) tx.Add((JsonNode)new JsonObject { ["binding"] = t.Binding, ["type"] = t.Type.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex, ["array"] = t.ArrayLength });
+        var im = new JsonArray(); foreach (var t in p.Info.Images) im.Add((JsonNode)new JsonObject { ["binding"] = t.Binding, ["type"] = t.Type.ToString(), ["format"] = t.Format.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex });
+        res["cbufs"] = cb; res["sbufs"] = sb; res["textures"] = tx; res["images"] = im;
+        if (stage == "gs")
+        {
+            res["gs_input"] = Accessor.GsInputNames[(int)acc.GsInput()];
+            res["gs_passthrough"] = acc.GsPassthrough;
+            res["gs_viewport_relative"] = acc.QueryGeometryLayerViewportRelative();
+            int gm = acc.QueryGeometryPassthroughMask();
+            res["gs_attributes"] = gm == -1 ? null : new JsonArray(Enumerable.Range(0, 32).Where(i => (gm >> i & 1) != 0).Select(i => (JsonNode)i).ToArray());
+        }
+        return (p, res.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    static (string, string) Failure(Exception error)
+    {
+        if (Environment.GetEnvironmentVariable("O2N_STACK") == "1") Console.Error.WriteLine(error);
+        string where = (error.StackTrace ?? "").Split('\n').FirstOrDefault(l => l.Contains("Ryujinx"))?.Trim() ?? "";
+        return ($"{error.GetType().Name}: {error.Message.Split('\n')[0]}", where);
+    }
+
+    static byte[] ReadInput(JsonObject job, string name, Dictionary<string, FileStream> parts)
+    {
+        if (job[name + "_part"] is not JsonNode part)
+        {
+            var file = job[name + "_file"] ?? job[name];
+            return file == null ? Array.Empty<byte>() : File.ReadAllBytes((string)file);
+        }
+
+        string path = (string)part;
+        if (!parts.TryGetValue(path, out FileStream stream))
+        {
+            if (parts.Count >= 64)
+            {
+                foreach (FileStream old in parts.Values) old.Dispose();
+                parts.Clear();
+            }
+            parts.Add(path, stream = File.OpenRead(path));
+        }
+        byte[] data = new byte[(int)job[name + "_len"]];
+        stream.Position = (long)job[name + "_off"];
+        stream.ReadExactly(data);
+        return data;
+    }
+
+    static int Worker(JsonObject host)
+    {
+        var utf8 = new UTF8Encoding(false);
+        using var input = new StreamReader(Console.OpenStandardInput(), utf8);
+        using var output = new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true, NewLine = "\n" };
+        Console.SetOut(Console.Error);
+        var parts = new Dictionary<string, FileStream>();
+        try
+        {
+            output.WriteLine("{\"ready\":1}");
+            while (input.ReadLine() is string line)
+            {
+                JsonObject result;
+                try
+                {
+                    var job = JsonNode.Parse(line).AsObject();
+                    string gzPath = (string)job["glsl_gz"], jsonPath = (string)job["bindings"];
+                    byte[] code = ReadInput(job, "code", parts), c1 = ReadInput(job, "c1", parts);
+                    var (program, bindings) = Translate(code, c1, job, host, true);
+                    byte[] glsl = utf8.GetBytes(program.Code);
+                    try
+                    {
+                        using (var file = File.Create(gzPath + ".tmp"))
+                        using (var gzip = new GZipStream(file, CompressionLevel.Fastest))
+                        {
+                            gzip.Write(glsl);
+                        }
+                        File.WriteAllText(jsonPath + ".tmp", bindings);
+                        File.Move(gzPath + ".tmp", gzPath, true);
+                        File.Move(jsonPath + ".tmp", jsonPath, true);
+                    }
+                    finally
+                    {
+                        File.Delete(gzPath + ".tmp");
+                        File.Delete(jsonPath + ".tmp");
+                    }
+                    result = new JsonObject
+                    {
+                        ["sha1"] = Convert.ToHexStringLower(SHA1.HashData(glsl)), ["raw_len"] = glsl.Length,
+                    };
+                }
+                catch (Exception error)
+                {
+                    var (message, where) = Failure(error);
+                    result = new JsonObject { ["error"] = message, ["where"] = where };
+                }
+                output.WriteLine(result.ToJsonString());
+            }
+            return 0;
+        }
+        finally
+        {
+            foreach (FileStream stream in parts.Values) stream.Dispose();
+        }
     }
 }

@@ -14,6 +14,7 @@ usage: scripts/collect-licenses.py PART... --out DIR [--gui-build DIR] [--python
   windows-mingw  the statically linked MinGW-w64 and GCC runtimes
   bundled-sdl2   SDL2 built into the Windows desktop app
   windows-switch-tools   the pinned Windows npdmtool and nacptool
+  windows-mtp    the Windows USB transfer helper
   windows-bundle   the portable bundle's Python (--python-dir DIR)
   appimage   what the AppImage adds: SDL2 built into the app (--gui-build:
              the app's build folder, for SDL2's Wayland code), Python and
@@ -126,6 +127,10 @@ PARTS = [
      ("runtime", "tools"), {"nxnative.txt": RYU + "LICENSE-nxnative.txt"}, ""),
 
     # --- the prebuilt tools
+    ("o2n-mtp", "git:.", "MIT", "", ("windows-mtp",),
+     {"Ounce2NX.txt": "LICENSE"},
+     "Windows USB transfer helper (src/mtp). Uses Windows Portable Devices and links "
+     "the runtimes listed under windows-mingw."),
     ("hacBrewPack", "git:external/hacBrewPack-src", "GPL-2.0", "https://github.com/gayhearts/hacBrewPack",
      ("tools",),
      {"hacBrewPack.txt": HBP + "LICENSE", "hacBrewPack-hactool.txt": HBP + "LICENSES/hactool.LICENSE",
@@ -225,7 +230,7 @@ PARTS = [
 ]
 
 BUILDS = ("settings", "runtime", "tools", "gui", "appimage", "windows-mingw", "bundled-sdl2",
-          "windows-switch-tools", "windows-bundle")
+          "windows-switch-tools", "windows-mtp", "windows-bundle")
 
 # The libraries the runtime links (app/build/game/o2n-game.map): each one a
 # part above.
@@ -423,6 +428,8 @@ def check_runtime_map(path):
     except OSError as e:
         die("%s cannot be read (%s)" % (path, e))
     libs = {os.path.basename(m) for m in re.findall(r"(\S+\.a)\(", text)}
+    if not libs:
+        die("no archive entries were found in the runtime map %s" % path)
     unknown = sorted(libs - set(RUNTIME_LIBS))
     if unknown:
         die("the runtime links %s, which scripts/collect-licenses.py does not list" % ", ".join(unknown))

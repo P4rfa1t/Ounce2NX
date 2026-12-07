@@ -46,6 +46,7 @@
     "ftp_help": "在主机上启动 FTP 应用（如 ftpd），然后输入它显示的地址。",
     "usb_cable": "USB 数据线",
     "usb_help": "在主机上启动 USB 文件传输应用（MTP），然后连接数据线。需要 gio（glib2 和 gvfs-mtp）。",
+    "usb_help_windows": "在主机上启动 USB 文件传输应用（MTP），然后连接数据线。通过 Windows 内置的便携设备（WPD）功能传输。",
     "card_folder": "SD 卡目录",
     "folder_help": "选择读卡器中的 SD 卡，或选一个目录代替 SD 卡。",
     "stopped": "已停止。",
@@ -154,6 +155,10 @@
     "build_app": "构建 Ounce2NX",
     "stop": "停止",
     "bundled_setup": "正在配置应用自带版本…",
+    "use_bundled": "使用内置工具",
+    "repair_bundled": "修复内置工具",
+    "runtime_checkout": "当前检出目录缺少运行时：{0}",
+    "runtime_fix_windows": "请使用内置工具或发行版的预构建工具，将 o2n-game.nso 和 Ounce2NX.nro 复制到当前检出目录的 build/ 文件夹，或在 WSL2 中使用 devkitPro 构建 Switch 运行时。",
     "bundled_commit": "应用自带版本：提交 {0}。",
     "choose_checkout_help": "请选择通过 git clone 获取的 Ounce2NX 项目目录。",
     "runtime": "运行时 {0}",
@@ -348,7 +353,8 @@
     "work": "着色器工作空间",
     "output": "输出目录",
     "ffmpeg": "支持 VP9 的 ffmpeg",
-    "usb": "USB 传输（gio）",
+    "usb": "USB 传输（MTP）",
+    "usb_windows": "Windows USB 传输（MTP）",
     "console": "主机地址",
     "not_found": "未找到",
     "found": "已找到",
@@ -360,6 +366,8 @@
     "compiler_missing": "尚未构建编译器",
     "bundled": "随应用提供",
     "usb_unsupported": "此系统不支持",
+    "usb_wpd": "Windows 便携设备（WPD）",
+    "usb_helper_missing": "未找到 o2n-mtp.exe",
     "set": "已设置",
     "not_set": "未设置",
     "set_env": "已在项目的 .env 中设置",
@@ -396,6 +404,7 @@
     "fix_ffmpeg_win": "请从 ffmpeg.org 下载带有 libvpx（VP9）的 ffmpeg，并将其加入 PATH。",
     "fix_ffmpeg_mac": "运行 brew install ffmpeg，安装带有 libvpx（VP9）的 ffmpeg。",
     "fix_usb_linux": "通过 USB 传输需要安装 glib2 和 gvfs-mtp（gio）。FTP 无需这些组件。",
-    "fix_usb": "USB 传输目前仅支持 Linux。请改用 FTP 或读卡器。"
+    "fix_usb_windows": "请安装 Windows 工具包，或在 MSYS2 UCRT64 中运行 ./scripts/build-mtp.sh",
+    "fix_usb": "请在此系统上使用 FTP 或读卡器"
   }
 }

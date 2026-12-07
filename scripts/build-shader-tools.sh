@@ -197,12 +197,22 @@ venv_python() {
     return 1
 }
 
+REQ="$ROOT/tools/shaders/requirements.txt"
+REQ_STAMP="$VENV/.o2n-requirements"
+REQ_HASH="$(sha256sum "$REQ" | cut -d' ' -f1)"
 if [ "$FORCE" = 1 ] || ! venv_python >/dev/null; then
+    rm -f "$REQ_STAMP"
     python3 -m venv "$VENV"
-    py="$(venv_python)" || fail "no Python executable in $VENV"
+fi
+py="$(venv_python)" || fail "no Python executable in $VENV"
+if [ ! -f "$REQ_STAMP" ] || [ "$(cat "$REQ_STAMP")" != "$REQ_HASH" ]; then
+    rm -f "$REQ_STAMP"
     # lz4, and backports.zstd before Python 3.14, at pinned versions.
-    "$py" -m pip install --quiet -r "$ROOT/tools/shaders/requirements.txt" ||
+    if "$py" -m pip install --quiet -r "$REQ"; then
+        printf '%s\n' "$REQ_HASH" > "$REQ_STAMP"
+    else
         echo "shader-tools: warning: tools/shaders/requirements.txt was not installed; the extractor falls back to a slow pure-Python LZ4 and skips zstd-compressed files (and lists them)" >&2
+    fi
     echo "shader-tools: Python for the extractor in $VENV"
 else
     echo "shader-tools: extractor Python already in $VENV"

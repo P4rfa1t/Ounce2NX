@@ -30,7 +30,10 @@ const std::vector<Way>& ways()
     static const std::vector<Way> w = {
         { "ftp", tr("gui/console/wifi_ftp"),
           tr("gui/console/ftp_help") },
-#ifdef __linux__
+#if defined(_WIN32)
+        { "usb", tr("gui/console/usb_cable"),
+          tr("gui/console/usb_help_windows") },
+#elif defined(__linux__)
         { "usb", tr("gui/console/usb_cable"),
           tr("gui/console/usb_help") },
 #endif

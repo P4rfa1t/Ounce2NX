@@ -65,14 +65,14 @@ options:
 
 A work dir remembers which uam and translator built it (tools.json, by
 their files' hashes and the --host file's): after a rebuild of the translator every shader is
-translated again. Each compile's record (comp/<key>.json) names the uam that
+translated again. Each source's compile record in comp/by-source/ names the uam that
 made it, by its binary's hash and its source id (o2n-uam --o2n-id). A newer
 uam compiles again only the sources its changes reach (UamChanges,
 tools/shaders/uam/changes.json), and every failed one or one built without
 'precise'; a change without a rule or a uam of no listed version compiles
 everything again (docs/usage.md, "Shader pack").
 
-Steps, in batches: the code and constant segment of each shader go to in/;
+Steps, in batches: the code and constant segment of each distinct translation go to in/;
 the translator (tools/shaders/xlate) writes glsl/<key>.glsl and
 glsl/<key>.json; the GLSL is then kept gzip-compressed (glsl/<key>.glsl.gz,
 about a seventh of the size; read it with zcat) and the batch's in/ files
@@ -114,23 +114,28 @@ it took 0 of Fast Fusion's shaders, 13 of tennis's and 561 of Pokopia's
 import collections
 import concurrent.futures as cf
 import contextlib
+import functools
 import gzip
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SHPACK = os.path.join(ROOT, "tools", "host", "o2n_shpack.py")
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 UAM_CHANGES = os.path.join(ROOT, "tools", "shaders", "uam", "changes.json")
 UAM_STAGE = {"vs": "vert", "ps": "frag", "cs": "comp", "gs": "geom", "hs": "tess_ctrl",
              "ds": "tess_eval"}
+DKSH_PROGRAM_TYPE = {"vs": 0, "ps": 1, "gs": 2, "hs": 3, "ds": 4, "cs": 5}
 NVN2_STAGE_INDEX = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4}
 NVN2_STAGE_BANK = 25
 PRECISE = re.compile(r"\bprecise\s+")
@@ -192,14 +197,14 @@ def xlate_argv(dll):
     return ["dotnet", dll]
 
 
-def file_hash(paths):
+def file_hash(paths, length=16):
     h = hashlib.sha256()
     for p in sorted(paths):
         h.update(os.path.basename(p).encode() + b"\0")
         with open(p, "rb") as f:
             for block in iter(lambda: f.read(1 << 20), b""):
                 h.update(block)
-    return h.hexdigest()[:16]
+    return h.hexdigest()[:length]
 
 
 def uam_source_id(uam):
@@ -207,20 +212,75 @@ def uam_source_id(uam):
     scripts/build-shader-tools.sh built it from); "" for a uam built before
     it printed one."""
     try:
-        r = subprocess.run([uam, "--o2n-id"], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([uam, "--o2n-id"], capture_output=True, encoding="utf-8",
+                           errors="replace", timeout=60, creationflags=CREATE_NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
         return ""
     v = r.stdout.strip()
     return v if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{16}", v) else ""
 
 
-def tool_hashes(opts):
-    """The uam binary and the source it was built from, and every assembly
-    next to the translator's."""
+XLATE_LIBRARIES = ("Ryujinx.Common.dll", "Ryujinx.Graphics.Shader.dll", "Spv.Generator.dll")
+# The v0.1.2 Windows build and its output-compatible worker build, before
+# --o2n-output-version. Their old stamps hashed all DLLs, with no --host.
+XLATE_LEGACY = ("3ac72dbc4a5d293b", "1a7b2da3d2a3529e")
+XLATE_LEGACY_LIBRARIES = "f285a5631a7bf3d0a5e14096bda6d96dc93c245b761bf2686563ea9bb0894805"
+
+
+def xlate_output_version(xlate):
+    try:
+        r = subprocess.run(xlate_argv(xlate) + ["--o2n-output-version"],
+                           capture_output=True, text=True, timeout=15,
+                           creationflags=CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    version = r.stdout.strip()
+    return int(version) if r.returncode == 0 and re.fullmatch(r"[1-9][0-9]{0,8}", version) else None
+
+
+def xlate_output_hash(version, libraries, host):
+    return hashlib.sha256(json.dumps([version, libraries, host]).encode("ascii")).hexdigest()
+
+
+def translator_identity(opts):
+    """Fingerprint code generation and host inputs independently of transport."""
     xd = os.path.dirname(os.path.abspath(opts.xlate))
+    libs = [os.path.join(xd, name) for name in XLATE_LIBRARIES]
+    if all(os.path.isfile(p) for p in libs):
+        version = xlate_output_version(opts.xlate)
+        if version is not None:
+            host = None
+            if opts.host:
+                with open(opts.host, "rb") as f:
+                    host = hashlib.sha256(f.read()).hexdigest()
+            return {"xlate_output": xlate_output_hash(version, file_hash(libs, 64), host)}
+    # Older or custom translators can still resume with an exact binary match.
     dlls = [os.path.join(xd, f) for f in os.listdir(xd) if f.endswith(".dll")]
+    legacy = file_hash(dlls + ([opts.host] if opts.host else []))
+    if legacy in XLATE_LEGACY and not opts.host:
+        return {"xlate_output": xlate_output_hash(1, XLATE_LEGACY_LIBRARIES, None)}
+    return {"xlate": legacy}
+
+
+def tool_hashes(opts):
     return {"uam": file_hash([opts.uam]), "uam_id": uam_source_id(opts.uam),
-            "xlate": file_hash(dlls + ([opts.host] if opts.host else []))}
+            **translator_identity(opts), "xlate_debug": os.environ.get("O2N_DEBUGMODE") == "1"}
+
+
+def same_translator(before, after):
+    if before.get("xlate_debug", False) != after.get("xlate_debug", False):
+        return False
+
+    def identity(stamp):
+        if "xlate_output" in stamp:
+            return stamp["xlate_output"]
+        legacy = stamp.get("xlate")
+        if legacy in XLATE_LEGACY:
+            return xlate_output_hash(1, XLATE_LEGACY_LIBRARIES, None)
+        return legacy
+
+    current = identity(after)
+    return current is not None and identity(before) == current
 
 
 def uam_reaches(uam, old_hash, old_id=None):
@@ -259,17 +319,17 @@ class UamChanges:
         self.new_id = new_id
         self.order, self.rules, self.binaries = {}, [], {}
         try:
-            with open(path or UAM_CHANGES) as f:
+            with open(path or UAM_CHANGES, encoding="utf-8") as f:
                 doc = json.load(f)
             for n, c in enumerate(doc["changes"]):
                 self.order[c["id"]] = n
-                self.rules.append(self.rule(c.get("rule")))
+                self.rules.append(self.rule(c.get("rules", c.get("rule"))))
             self.binaries = {str(k): str(v) for k, v in doc.get("binaries", {}).items()}
         except (OSError, ValueError, KeyError, TypeError, AttributeError, re.error):
             self.order, self.rules = {}, []  # nothing is kept
         # The binaries this computer built (scripts/build-shader-tools.sh).
         try:
-            with open(uam + ".history") as f:
+            with open(uam + ".history", encoding="utf-8") as f:
                 for line in f:
                     w = line.split()
                     if len(w) == 2:
@@ -319,7 +379,7 @@ class UamChanges:
             for kind, rx in rule:
                 if kind == "glsl":
                     if text is None:
-                        text = glsl.decode(errors="replace")
+                        text = (glsl() if callable(glsl) else glsl).decode(errors="replace")
                     if rx.search(text):
                         return False
                 elif constant_data(dksh):
@@ -345,8 +405,10 @@ def read_maxregs(path):
 def uam_path(root, path=None):
     """Resolve the host compiler, including a Windows path without its .exe suffix."""
     if path is None:
-        name = "o2n-uam.exe" if os.name == "nt" else "o2n-uam"
-        return os.path.join(root, "external", "bin", name)
+        default = os.path.join(root, "external", "bin", "o2n-uam")
+        if os.name == "nt" and (os.path.isfile(default + ".exe") or not os.path.isfile(default)):
+            return default + ".exe"
+        return default
     if os.name == "nt" and not path.lower().endswith(".exe") and os.path.isfile(path + ".exe"):
         return path + ".exe"
     return path
@@ -508,9 +570,8 @@ def build_swaps(opts, jobs, comp, fails):
         os.replace(os.path.join(gd, to + ".json.tmp"), os.path.join(gd, to + ".json"))
         with open(src, "rb") as f:
             data = f.read()
-        with open(glsl_gz(opts, to) + ".tmp", "wb") as f:
-            f.write(gzip.compress(data, 6, mtime=0))
-        os.replace(glsl_gz(opts, to) + ".tmp", glsl_gz(opts, to))
+        sources = source_manifest(opts)
+        sources.record(to, write_glsl(opts, to, data))
         ok.append(job)
     if skipped:
         print("o2n_shbuild: %d shader_swap replacement(s) left out: the shaders they replace "
@@ -599,13 +660,11 @@ def make_jobs(opts, rows, keys):
                 gs_fields(j, control(k))
             jobs.append(j)
             continue
-        st, part, off, nctl, ncode = rows[k]
+        st, _part, _off, _nctl, ncode = rows[k]
         ctl = control(k)
-        f = files[part]
-        code = f.read(ncode)
         a, e = struct.unpack_from("<II", ctl, 0x40)
         job = {"key": k, "stage": st, "code": os.path.join(ind, k + ".code")}
-        if a <= e <= len(code) and e > a:
+        if a < e <= ncode:
             job["c1"] = os.path.join(ind, k + ".c1")
         if st == "cs":
             x, y, z = struct.unpack_from("<3I", ctl, 0x58)
@@ -625,29 +684,28 @@ def make_jobs(opts, rows, keys):
     return jobs
 
 
-def write_inputs(opts, jobs):
-    """in/<key>.code and in/<key>.c1 of each job, from the extraction."""
-    os.makedirs(os.path.join(opts.work, "in"), exist_ok=True)
-    files = {}
-    try:
-        for j in jobs:
-            _st, part, off, nctl, ncode = opts.rows[j["key"]]
-            f = files.get(part)
-            if f is None:
-                f = files[part] = open(os.path.join(opts.extract, "parts", part), "rb")
-            f.seek(off)
-            ctl = f.read(nctl)
-            code = f.read(ncode)
-            ilen = struct.unpack_from("<I", ctl, 0x38)[0]
-            a, e = struct.unpack_from("<II", ctl, 0x40)
-            with open(j["code"], "wb") as g:
-                g.write(code[:ilen])
-            if "c1" in j:
-                with open(j["c1"], "wb") as g:
-                    g.write(code[a:e])
-    finally:
-        for f in files.values():
-            f.close()
+def input_slices(f, off, nctl, ncode, has_c1):
+    """Exactly the instruction and optional constant bytes the translator reads."""
+    f.seek(off)
+    ctl = f.read(nctl)
+    ilen = struct.unpack_from("<I", ctl, 0x38)[0]
+    code = f.read(min(ilen, ncode))
+    if not has_c1:
+        return code, None
+    a, e = struct.unpack_from("<II", ctl, 0x40)
+    e = min(e, ncode)
+    if e <= len(code) or a >= e:
+        return code, code[a:e]
+    f.seek(off + nctl + a)
+    return code, f.read(e - a)
+
+
+def write_inputs(job, code, c1):
+    with open(job["code"], "wb") as f:
+        f.write(code)
+    if c1 is not None:
+        with open(job["c1"], "wb") as f:
+            f.write(c1)
 
 
 def drop_inputs(jobs):
@@ -663,36 +721,138 @@ def glsl_gz(opts, key):
     return os.path.join(opts.work, "glsl", key + ".glsl.gz")
 
 
+def write_glsl(opts, key, data):
+    path = glsl_gz(opts, key)
+    with open(path + ".tmp", "wb") as f:
+        f.write(gzip.compress(data, compresslevel=3, mtime=0))
+    os.replace(path + ".tmp", path)
+    return hashlib.sha1(data).hexdigest(), len(data), os.stat(path)
+
+
 def pack_glsl(opts, key):
     """glsl/<key>.glsl -> glsl/<key>.glsl.gz, if the plain file is there."""
     plain = os.path.join(opts.work, "glsl", key + ".glsl")
-    if not os.path.exists(plain):
+    try:
+        with open(plain, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
         return
-    with open(plain, "rb") as f:
-        data = f.read()
-    tmp = glsl_gz(opts, key) + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(gzip.compress(data, 6, mtime=0))
-    os.replace(tmp, glsl_gz(opts, key))
+    entry = write_glsl(opts, key, data)
     os.unlink(plain)
+    return entry
 
 
 def read_glsl(opts, key):
     """The GLSL of key as bytes, or None."""
-    p = glsl_gz(opts, key)
-    if os.path.exists(p):
-        with open(p, "rb") as f:
+    try:
+        with open(glsl_gz(opts, key), "rb") as f:
             return gzip.decompress(f.read())
+    except FileNotFoundError:
+        pass
     plain = os.path.join(opts.work, "glsl", key + ".glsl")
-    if os.path.exists(plain):
+    try:
         with open(plain, "rb") as f:
             return f.read()
-    return None
+    except FileNotFoundError:
+        return None
+
+
+def scan_metadata(path, suffix):
+    """Snapshot directory metadata for a read-only phase of the build."""
+    stats = {}
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.name.endswith(suffix):
+                    with contextlib.suppress(FileNotFoundError):
+                        stats[entry.name] = entry.stat()
+    except FileNotFoundError:
+        pass
+    return stats
 
 
 def pack_all_glsl(opts, keys):
+    names = set(os.listdir(os.path.join(opts.work, "glsl")))
+    pack_glsl_batch(opts, [key for key in keys if key + ".glsl" in names])
+    source_manifest(opts).save()
+
+
+def pack_glsl_batch(opts, keys):
+    if not keys:
+        return
     with cf.ThreadPoolExecutor(opts.j) as ex:
-        list(ex.map(lambda k: pack_glsl(opts, k), keys))
+        for key, entry in zip(keys, ex.map(lambda k: pack_glsl(opts, k), keys)):
+            if entry is not None:
+                source_manifest(opts).record(key, entry)
+
+
+class SourceManifest:
+    VERSION = 1
+
+    def __init__(self, opts):
+        self.path = os.path.join(opts.work, "glsl-manifest.json")
+        doc = read_json(self.path)
+        self.entries = {}
+        if isinstance(doc, dict) and doc.get("version") == self.VERSION:
+            if isinstance(doc.get("sources"), dict):
+                self.entries = doc["sources"]
+        self.dirty = False
+
+    def record(self, key, entry):
+        digest, size, stat = entry
+        self.entries[key] = [digest, size, stat.st_size, stat.st_mtime_ns]
+        self.dirty = True
+
+    def forget(self, key):
+        if key in self.entries:
+            del self.entries[key]
+            self.dirty = True
+
+    def info(self, opts, key, metadata=None):
+        if metadata is None:
+            try:
+                stat = os.stat(glsl_gz(opts, key))
+            except FileNotFoundError:
+                stat = None
+        else:
+            stat = metadata.get(key + ".glsl.gz")
+        entry = self.entries.get(key)
+        if stat is not None and isinstance(entry, list) and len(entry) == 4:
+            digest, size, gz_size, mtime = entry
+            if (gz_size, mtime) == (stat.st_size, stat.st_mtime_ns) and \
+                    isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{40}", digest) and \
+                    isinstance(size, int) and size >= 0:
+                return digest, size
+        data = read_glsl(opts, key)
+        if data is None:
+            raise FileNotFoundError(glsl_gz(opts, key))
+        digest, size = hashlib.sha1(data).hexdigest(), len(data)
+        if stat is not None:
+            self.record(key, (digest, size, stat))
+        return digest, size
+
+    def save(self):
+        if self.dirty:
+            write_json(self.path, {"version": self.VERSION, "sources": self.entries})
+            self.dirty = False
+
+
+def source_manifest(opts):
+    if not hasattr(opts, "sources"):
+        opts.sources = SourceManifest(opts)
+    return opts.sources
+
+
+def link_or_copy(src, dst):
+    """Publish a shared file without changing any old links to the destination."""
+    tmp = dst + ".tmp"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tmp)
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
 
 
 def save_jobs(opts, jobs, old=None):
@@ -706,31 +866,358 @@ def save_jobs(opts, jobs, old=None):
 
 # --- translation ------------------------------------------------------------------
 
-BATCH = 300  # jobs per translator process and batch
+BATCH = 300  # jobs per legacy translator process and batch
+XLATE_RECYCLE = 2000
+UAM_RECYCLE = 250
+UAM_LARGE = 256 << 10
+XLATE_READY = b'{"ready":1}'
+UAM_READY = b"O2N UAM BATCH 1"
+
+
+class WorkerError(RuntimeError):
+    def __init__(self, message, rc=-1):
+        super().__init__(message)
+        self.rc = rc
+
+
+class FramedWorker:
+    """One request at a time. The I/O thread allows a deadline on pipe writes
+    as well as reads, including on Windows and for a child that stops reading."""
+
+    def __init__(self, argv, ready, env=None, limit=0):
+        self.argv, self.ready, self.env, self.limit = argv, ready, env, limit
+        self.proc = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _io(self, proc, requests, replies):
+        try:
+            while True:
+                line = proc.stdout.readline(65536)
+                if not line.endswith(b"\n"):
+                    raise EOFError("worker closed its protocol pipe or sent an incomplete line")
+                replies.put(line.rstrip(b"\r\n"))
+                chunks = requests.get()
+                if chunks is None:
+                    return
+                for chunk in chunks:
+                    proc.stdin.write(chunk)
+                proc.stdin.flush()
+        except (OSError, EOFError) as e:
+            replies.put(e)
+
+    def _diagnostics(self):
+        # The child has flushed and is awaiting its next request (or exited).
+        self.stderr.seek(0)
+        err = self.stderr.read(8000).decode("utf-8", errors="replace").strip()
+        self.stderr.seek(0)
+        self.stderr.truncate()
+        return err
+
+    def _receive(self, timeout):
+        try:
+            line = self.replies.get(timeout=timeout)
+        except queue.Empty:
+            self.close(kill=True)
+            raise WorkerError("worker timeout after %g s" % timeout) from None
+        if isinstance(line, Exception):
+            try:
+                rc = self.proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                rc = self.proc.wait()
+            err = self._diagnostics()
+            self.close(kill=True)
+            raise WorkerError(err or str(line), rc if rc < 0 or rc >= 0x80000000 else -1)
+        return line, self._diagnostics()
+
+    def start(self):
+        self.stderr = tempfile.TemporaryFile(buffering=0)
+        try:
+            self.proc = subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=self.stderr, env=self.env, creationflags=CREATE_NO_WINDOW)
+        except OSError as e:
+            self.stderr.close()
+            raise WorkerError(str(e)) from e
+        self.requests, self.replies = queue.SimpleQueue(), queue.SimpleQueue()
+        self.thread = threading.Thread(target=self._io, args=(self.proc, self.requests, self.replies),
+                                       daemon=True)
+        self.thread.start()
+        self.jobs = 0
+        if self._receive(15)[0] != self.ready:
+            self.close(kill=True)
+            raise WorkerError("unsupported worker protocol")
+
+    def close(self, *, kill=False):
+        proc = self.proc
+        if proc is None:
+            return
+        self.proc = None
+        self.requests.put(None)
+        if kill:
+            proc.kill()
+        else:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        self.thread.join()
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+        proc.stdout.close()
+        self.stderr.close()
+
+    def exchange(self, chunks, timeout, *, last=False):
+        if self.proc is None:
+            self.start()
+        self.requests.put(chunks)
+        reply = self._receive(timeout)
+        self.jobs += 1
+        if last or (self.limit and self.jobs >= self.limit):
+            self.close()
+        return reply
+
+
+def worker_supported(argv, ready, env=None):
+    with FramedWorker(argv, ready, env) as worker:
+        try:
+            worker.start()
+        except WorkerError:
+            return False
+    return True
+
+
+def share_translation(opts, rep, key, fails, output):
+    if rep in fails:
+        fails[key] = fails[rep]
+        return
+    directory = os.path.join(opts.work, "glsl")
+    sources = source_manifest(opts)
+    digest, size, meta = output(rep)
+    gz = glsl_gz(opts, key)
+    link_or_copy(glsl_gz(opts, rep), gz)
+    sources.record(key, (digest, size, os.stat(gz)))
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(os.path.join(directory, key + ".glsl"))
+    # The translator emits "key" first. Preserve its formatting, escaping and all
+    # remaining fields byte for byte, even if another field contains the same key.
+    pattern = rb'^(\s*\{\s*"key"\s*:\s*")' + rep.encode("ascii") + rb'(")'
+    meta, count = re.subn(pattern, lambda m: m[1] + key.encode("ascii") + m[2], meta, count=1)
+    if count != 1:
+        raise ValueError("invalid translator bindings for " + rep)
+    path = os.path.join(directory, key + ".json")
+    with open(path + ".tmp", "wb") as f:
+        f.write(meta)
+    os.replace(path + ".tmp", path)
+    fails.pop(key, None)
+
+
+def translation_inputs(opts, jobs, stack):
+    """Read each extraction slice for its semantic hash only once."""
+    if not hasattr(opts, "input_hashes"):
+        opts.input_hashes = {}
+    files = {}
+    context = (json.dumps(opts.host_answers, sort_keys=True), opts.second,
+               os.environ.get("O2N_DEBUGMODE") == "1")
+    for job in jobs:
+        _st, part, off, nctl, ncode = opts.rows[job["key"]]
+        has_c1 = "c1" in job
+        loc = (part, off, nctl, ncode, has_c1)
+        if part not in files:
+            files[part] = stack.enter_context(open(os.path.abspath(os.path.join(
+                opts.extract, "parts", part)), "rb"))
+        f = files[part]
+
+        def read_slices():
+            return input_slices(f, off, nctl, ncode, has_c1)
+
+        hashes = opts.input_hashes.get(loc)
+        slices = None
+        if hashes is None:
+            slices = read_slices()
+            code, c1 = slices
+            hashes = (hashlib.sha256(code).digest(),
+                      hashlib.sha256(c1).digest() if c1 is not None else None)
+            opts.input_hashes[loc] = hashes
+        options = {k: v for k, v in job.items() if k not in ("key", "stage", "code", "c1")}
+        signature = (job["stage"], *hashes, (context, json.dumps(options, sort_keys=True)))
+        yield job, signature, slices, f, (off, nctl, ncode, has_c1)
+
+
+def translation_request(job, gd, slices, f, loc):
+    off, nctl, ncode, has_c1 = loc
+    f.seek(off)
+    ctl = f.read(nctl)
+    start = off + nctl
+    ilen = min(struct.unpack_from("<I", ctl, 0x38)[0], ncode)
+    available = max(0, os.fstat(f.fileno()).st_size - start)
+    code_len = len(slices[0]) if slices is not None else min(ilen, available)
+    key = job["key"]
+    request = dict(job, code_part=f.name, code_off=start, code_len=code_len,
+                   bindings=os.path.join(gd, key + ".json"),
+                   glsl_gz=os.path.join(gd, key + ".glsl.gz"))
+    if has_c1:
+        a, e = struct.unpack_from("<II", ctl, 0x40)
+        c1_len = len(slices[1]) if slices is not None else max(0, min(e, ncode, available) - a)
+        request.update(c1_part=f.name, c1_off=start + a, c1_len=c1_len)
+    return request
+
+
+def translate_work(opts, jobs, fails, argv, output):
+    """Keep a bounded queue shared by workers and publish aliases on completion."""
+    gd = os.path.abspath(os.path.join(opts.work, "glsl"))
+    os.makedirs(gd, exist_ok=True)
+    sources = source_manifest(opts)
+    available = queue.SimpleQueue()
+    seen, pending, aliases = {}, {}, {}
+    done, shown = 0, time.monotonic()
+
+    def run(request):
+        worker = available.get()
+        try:
+            payload = json.dumps(request).encode("utf-8") + b"\n"
+            for attempt in range(2):
+                try:
+                    line, _ = worker.exchange((payload,), opts.timeout)
+                    result = json.loads(line)
+                    if "error" in result:
+                        worker.close()
+                        return None, (result["error"], result["where"])
+                    digest, size = result["sha1"], result["raw_len"]
+                    if not re.fullmatch(r"[0-9a-f]{40}", digest) or not isinstance(size, int) or size < 0:
+                        raise ValueError("invalid translator source metadata")
+                    stat = os.stat(request["glsl_gz"])
+                    if not nonempty(request["bindings"]):
+                        raise ValueError("missing translator bindings")
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(request["glsl_gz"][:-3])
+                    return (digest, size, stat), None
+                except (WorkerError, ValueError, TypeError, KeyError, OSError) as e:
+                    worker.close(kill=True)
+                    if attempt:
+                        for name in ("glsl_gz", "bindings"):
+                            with contextlib.suppress(FileNotFoundError):
+                                os.unlink(request[name] + ".tmp")
+                        return None, ("translator worker: %s" % e, "")
+        finally:
+            available.put(worker)
+
+    def finish(block):
+        nonlocal done, shown
+        ready, _ = cf.wait(pending, timeout=None if block else 0, return_when=cf.FIRST_COMPLETED)
+        for future in ready:
+            key = pending.pop(future)
+            entry, failure = future.result()
+            if failure is None:
+                sources.record(key, entry)
+                fails.pop(key, None)
+            else:
+                fails[key] = failure
+            keys = aliases.pop(key)
+            for alias in keys:
+                share_translation(opts, key, alias, fails, output)
+            done += 1 + len(keys)
+        now = time.monotonic()
+        if ready and now - shown >= 2:
+            print("o2n_shbuild: %stranslated %d of %d" % (
+                getattr(opts, "label", ""), done, len(jobs)), flush=True)
+            save_fails(opts, fails)
+            shown = now
+
+    with contextlib.ExitStack() as stack:
+        n = min(opts.j, len(jobs))
+        for _ in range(n):
+            available.put(stack.enter_context(FramedWorker(argv, XLATE_READY, limit=XLATE_RECYCLE)))
+        ex = stack.enter_context(cf.ThreadPoolExecutor(n))
+        for job, signature, slices, f, loc in translation_inputs(opts, jobs, stack):
+            key = job["key"]
+            rep = seen.setdefault(signature, key)
+            if rep == key:
+                if len(pending) >= 2 * n:
+                    finish(True)
+                aliases[key] = []
+                pending[ex.submit(run, translation_request(job, gd, slices, f, loc))] = key
+            elif rep in aliases:
+                aliases[rep].append(key)
+            else:
+                share_translation(opts, rep, key, fails, output)
+                done += 1
+        while pending:
+            finish(True)
 
 
 def translate(opts, jobs, fails):
-    """Runs the translator on jobs, in batches of J processes: their inputs
-    are written first, their GLSL compressed and their inputs deleted after.
-    Fills fails with {key: (message, where)} and removes the keys it
-    translated."""
+    """Translate one representative per semantic input and share its outputs."""
     if not jobs:
         return
+    sources = source_manifest(opts)
+
+    @functools.lru_cache(maxsize=128)
+    def output(key):
+        digest, size = sources.info(opts, key)
+        with open(os.path.join(opts.work, "glsl", key + ".json"), "rb") as f:
+            return digest, size, f.read()
+
+    argv = xlate_argv(opts.xlate) + ["worker"] + ([opts.host] if opts.host else [])
+    if not hasattr(opts, "xlate_worker"):
+        opts.xlate_worker = worker_supported(argv, XLATE_READY)
+    if opts.xlate_worker:
+        translate_work(opts, jobs, fails, argv, output)
+    else:
+        translate_legacy(opts, jobs, fails, output)
+    save_fails(opts, fails)
+    sources.save()
+
+
+def translate_legacy(opts, jobs, fails, output):
     step = BATCH * opts.j
-    for b in range(0, len(jobs), step):
-        batch = jobs[b:b + step]
-        write_inputs(opts, batch)
+    os.makedirs(os.path.join(opts.work, "in"), exist_ok=True)
+    seen, batch, aliases = {}, {}, collections.defaultdict(list)
+
+    def finish():
+        if not batch:
+            return
         try:
-            translate_batch(opts, batch, fails)
+            new = translate_batch(opts, list(batch.values()))
         finally:
-            drop_inputs(batch)
-        pack_all_glsl(opts, [j["key"] for j in batch])
-        if len(jobs) > step:
-            print("o2n_shbuild: %stranslated %d of %d" % (
-                getattr(opts, "label", ""), min(b + step, len(jobs)), len(jobs)), flush=True)
+            drop_inputs(batch.values())
+        for key in batch:
+            fails.pop(key, None)
+        fails.update(new)
+        pack_glsl_batch(opts, [k for k in batch if k not in fails])
+        for rep, keys in aliases.items():
+            for key in keys:
+                share_translation(opts, rep, key, fails, output)
+        aliases.clear()
+        batch.clear()
+        save_fails(opts, fails)
+
+    with contextlib.ExitStack() as stack:
+        for i, (job, signature, slices, f, loc) in enumerate(translation_inputs(opts, jobs, stack), 1):
+            key = job["key"]
+            rep = seen.setdefault(signature, key)
+            if rep == key:
+                write_inputs(job, *(slices if slices is not None else input_slices(f, *loc)))
+                batch[key] = job
+            elif rep in batch:
+                aliases[rep].append(key)
+            else:
+                share_translation(opts, rep, key, fails, output)
+            if len(batch) == step:
+                finish()
+                if i != len(jobs):
+                    print("o2n_shbuild: %stranslated %d of %d" % (
+                        getattr(opts, "label", ""), i, len(jobs)), flush=True)
+        finish()
 
 
-def translate_batch(opts, jobs, fails):
+def translate_batch(opts, jobs):
     gd = os.path.join(opts.work, "glsl")
     os.makedirs(gd, exist_ok=True)
     n = min(opts.j, len(jobs))
@@ -741,7 +1228,8 @@ def translate_batch(opts, jobs, fails):
         with open(jp, "w") as f:
             json.dump(chunk, f)
         r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
-                           ([opts.host] if opts.host else []), capture_output=True, text=True)
+                           ([opts.host] if opts.host else []), capture_output=True,
+                           encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
         os.unlink(jp)
         out = {}
         for line in r.stderr.splitlines():
@@ -756,12 +1244,15 @@ def translate_batch(opts, jobs, fails):
         new = {}
         for out in ex.map(lambda a: run(*a), enumerate(chunks)):
             new.update(out)
-    for j in jobs:
-        fails.pop(j["key"], None)
-    fails.update(new)
-    with open(os.path.join(opts.work, "xlate_fails.tsv"), "w") as f:
+    return new
+
+
+def save_fails(opts, fails):
+    path = os.path.join(opts.work, "xlate_fails.tsv")
+    with open(path + ".tmp", "w") as f:
         for key, (msg, where) in sorted(fails.items()):
             f.write("%s\t%s\t%s\n" % (key, msg.replace("\t", " "), where.replace("\t", " ")))
+    os.replace(path + ".tmp", path)
 
 
 def load_fails(opts):
@@ -773,6 +1264,26 @@ def load_fails(opts):
                 key, msg, where = (line.rstrip("\n").split("\t") + ["", ""])[:3]
                 fails[key] = (msg, where)
     return fails
+
+
+def pending_translations(opts, jobs, fails):
+    files = set(os.listdir(os.path.join(opts.work, "glsl")))
+    return [j for j in jobs if j["key"] not in fails and
+            (j["key"] + ".json" not in files or
+             (j["key"] + ".glsl.gz" not in files and j["key"] + ".glsl" not in files))]
+
+
+def reset_translations(opts):
+    """Remove incompatible outputs, including keys outside the current selection."""
+    directory = os.path.join(opts.work, "glsl")
+    for name in os.listdir(directory):
+        key, _, ext = name.partition(".")
+        if KEY.fullmatch(key) and ext in ("json", "glsl", "glsl.gz"):
+            os.unlink(os.path.join(directory, name))
+    for name in ("xlate_fails.tsv", "glsl-manifest.json"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(opts.work, name))
+    opts.sources = SourceManifest(opts)
 
 
 def image_lines(path):
@@ -936,6 +1447,13 @@ def read_json(path):
         return None
 
 
+def write_json(path, data):
+    tmp = os.fspath(path) + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
 def nonempty(path):
     try:
         return os.path.getsize(path) > 0
@@ -983,8 +1501,7 @@ def free_memory():
 
 
 class MemBudget:
-    """Compiles run while the memory they are counted as fits in `total` bytes; one that
-    needs more than all of it runs alone. total <= 0: no limit."""
+    """Admission for direct Compiler.run callers such as o2n_uamcheck."""
 
     def __init__(self, total):
         self.total, self.used, self.cond = total, 0, threading.Condition()
@@ -1005,6 +1522,81 @@ class MemBudget:
             self.cond.notify_all()
 
 
+def admitted_compiles(ex, workers, budget, queue, compile_group):
+    """Submit largest first, with idle slots backfilled by the smallest jobs.
+
+    Backfill shares only the memory the waiting head will leave unused.
+    Once earlier compiles drain, the head can run even if backfill is still
+    running. An oversized head gets the whole budget and runs alone.
+    """
+    pending = collections.deque(queue)
+    running, backfill = {}, set()
+    used = borrowed = 0
+    while pending or running:
+        while pending and len(running) < workers:
+            need, group = pending[0]
+            if budget <= 0 or not running or used + need <= budget:
+                pending.popleft()
+                backfill.clear()
+                borrowed = 0
+                future = ex.submit(compile_group, *group)
+            else:
+                small, group = pending[-1]
+                if used + small > budget or borrowed + small > budget - need:
+                    break
+                pending.pop()
+                need = small
+                future = ex.submit(compile_group, *group)
+                backfill.add(future)
+                borrowed += need
+            running[future] = need
+            used += need
+        done, _ = cf.wait(running, return_when=cf.FIRST_COMPLETED)
+        for future in done:
+            need = running.pop(future)
+            used -= need
+            if future in backfill:
+                backfill.remove(future)
+                borrowed -= need
+            yield future.result()
+
+
+def same_module(src, stat, dst, target):
+    if target is None or stat.st_size != target.st_size:
+        return False
+    if stat.st_ino and os.path.samestat(stat, target):
+        return True
+    try:
+        with open(src, "rb") as a, open(dst, "rb") as b:
+            return all(block == b.read(len(block)) for block in iter(lambda: a.read(65536), b""))
+    except OSError:
+        return False
+
+
+def module_stage(path):
+    """DKSH program type of a legacy success, or None if it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            header = f.read(24)
+            if header[:4] != b"DKSH":
+                return None
+            f.seek(struct.unpack_from("<I", header, 16)[0])
+            return struct.unpack("<I", f.read(4))[0]
+    except (OSError, struct.error):
+        return None
+
+
+@functools.cache
+def setarch_prefix():
+    if not sys.platform.startswith("linux") or not shutil.which("setarch"):
+        return []
+    try:
+        r = subprocess.run(["setarch", "-R", "true"], capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return ["setarch", "-R"] if r.returncode == 0 else []
+
+
 class Compiler:
     def __init__(self, opts):
         self.opts = opts
@@ -1015,7 +1607,14 @@ class Compiler:
         self.kept_lock = threading.Lock()
         self.env = dict(os.environ)
         self.env.setdefault("UAM_RA_RETRIES", "16")
-        self.prefix = ["setarch", "-R"] if shutil.which("setarch") else []
+        self.prefix = setarch_prefix()
+        self.batch_argv = self.prefix + [self.opts.uam, "--batch"]
+        self.batch_supported = None
+        self.workers_lock = threading.Lock()
+        self.workers = {}
+        self.env_options = tuple(sorted((k, v) for k, v in self.env.items() if k.startswith(
+            ("O2N_UAM_", "UAM_", "NV50_PROG_", "GLSL_TO_TGSI_", "GALLIUM_"))))
+        self.legacy_options = (3600, tuple(self.prefix), (("UAM_RA_RETRIES", "16"),))
         budget = opts.mem
         if not budget:
             free = free_memory()
@@ -1033,128 +1632,233 @@ class Compiler:
         finally:
             self.budget.give(need)
 
-    def run(self, st, dst, src, cap=0):
+    def run(self, st, dst, src, cap=0, *, admitted=False):
         """(rc, text): rc < 0 for a signal (crash) or a timeout. cap: the
         register limit (0: uam's own)."""
         env = self.env
         if cap:
             env = dict(env, O2N_UAM_MAXREG=str(cap))
         try:
-            with self.slot(src):
+            with contextlib.nullcontext() if admitted else self.slot(src):
                 r = subprocess.run(self.prefix + [self.opts.uam, "-s", UAM_STAGE[st], "-o", dst,
-                                                  src], capture_output=True, text=True,
+                                                  src], capture_output=True, encoding="utf-8",
+                                   errors="replace", creationflags=CREATE_NO_WINDOW,
                                    timeout=self.opts.timeout, env=env)
             return r.returncode, (r.stderr + r.stdout).strip()
         except subprocess.TimeoutExpired:
             return -1, "error: uam timeout after %d s" % self.opts.timeout
 
-    def compile(self, job):
-        """(key, rc, error, seconds, note) for one job; the result is kept in
-        comp/<key>.json with the GLSL's hash, and reused while that matches
-        and uam is the same, or the changes of a newer uam do not reach it
-        (UamChanges). uam reads the source unpacked to tmp/, deleted after."""
-        key, st = job["key"], job["stage"]
-        w = self.opts.work
-        data = read_glsl(self.opts, key)
-        dst = os.path.join(w, "dksh", key + ".dksh")
-        memo = os.path.join(w, "comp", key + ".json")
-        h = hashlib.sha1(data).hexdigest()
-        cap = self.opts.maxregs.get(key, 0)
-        m = read_json(memo)
-        # A result that cannot be read, or a shader file left empty, is
-        # compiled again: a machine that stopped before they reached the
-        # disk (WSL shutting down) leaves such files.
-        if isinstance(m, dict) and m.get("glsl") == h and m.get("maxreg", 0) == cap and \
-                "rc" in m and (m["rc"] != 0 or nonempty(dst)):
-            same = m.get("uam") == self.uam_hash
-            if same or self.changes.keeps(m, data, dst):
-                if not same:
-                    with self.kept_lock:
-                        self.kept += 1
-                return key, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
-        src = os.path.join(w, "tmp", key + ".glsl")
-        with open(src, "wb") as f:
-            f.write(data)
-        try:
-            return self._compile(key, st, src, dst, memo, h, data, cap)
-        finally:
-            os.unlink(src)
+    def close(self):
+        for worker in self.workers.values():
+            worker.close()
+        self.workers.clear()
 
-    def _compile(self, key, st, src, dst, memo, h, data, cap):
-        t0 = time.time()
-        rc, err = self.run(st, dst, src, cap)
-        note = ""
-        if rc < 0:
-            npsrc = os.path.join(self.opts.work, "tmp", key + ".np.glsl")
-            with open(npsrc, "w") as g:
-                g.write(PRECISE.sub("", data.decode(errors="replace")))
-            try:
-                rc2, err2 = self.run(st, dst, npsrc, cap)
-            finally:
-                os.unlink(npsrc)
-            if rc2 == 0:
-                last = err.splitlines()[-1] if err.strip() else "no message"
-                rc, note = 0, "compiled without 'precise' (%s)" % last[:120]
-            else:
-                err = err + "; without precise: " + err2[:300]
-        if rc != 0 and os.path.exists(dst):
+    def run_source(self, st, dst, src, data, cap):
+        with self.workers_lock:
+            if self.batch_supported is None:
+                self.batch_supported = worker_supported(self.batch_argv, UAM_READY, self.env)
+            worker = None
+            if self.batch_supported:
+                tid = threading.get_ident()
+                if tid not in self.workers:
+                    self.workers[tid] = FramedWorker(self.batch_argv, UAM_READY, self.env, UAM_RECYCLE)
+                worker = self.workers[tid]
+        if worker is None:
+            with open(src, "wb") as f:
+                f.write(data)
+            return self.run(st, dst, src, cap, admitted=True)
+
+        path = os.fsencode(os.path.abspath(dst))
+        header = "%s %d -1 -1 -1 %d %d\n" % (UAM_STAGE[st], cap or -1, len(path), len(data))
+        with contextlib.suppress(FileNotFoundError):
             os.unlink(dst)
-        out = {"glsl": h, "uam": self.uam_hash, "rc": rc, "err": err[:2000],
-               "secs": round(time.time() - t0, 2), "note": note}
-        if self.uam_id:
-            out["uam_id"] = self.uam_id
-        if cap:
-            out["maxreg"] = cap
-        with open(memo + ".tmp", "w") as f:
-            json.dump(out, f)
-        os.replace(memo + ".tmp", memo)
-        return key, rc, out["err"], out["secs"], note
+        try:
+            line, diagnostics = worker.exchange((header.encode("ascii"), path, data),
+                                                self.opts.timeout, last=len(data) > UAM_LARGE)
+            if re.fullmatch(rb"OK [0-9]+", line) and int(line[3:]) == os.path.getsize(dst) > 0:
+                return 0, diagnostics
+            error = re.fullmatch(rb"ERR ([1-9][0-9]*) (.*)", line)
+            if error:
+                return int(error[1]), diagnostics or error[2].decode("utf-8", errors="replace")
+            raise WorkerError("invalid uam batch response")
+        except (WorkerError, OSError) as e:
+            worker.close(kill=True)
+            return getattr(e, "rc", -1), "error: uam batch: %s" % e
+
+    def signature(self, job, digest):
+        cap = self.opts.maxregs.get(job["key"], 0)
+        env = tuple((k, v) for k, v in self.env_options if not cap or k != "O2N_UAM_MAXREG")
+        return digest, job["stage"], cap, (self.opts.timeout, tuple(self.prefix), env)
+
+    def reusable(self, memo, data, dst, modules=None):
+        if not isinstance(memo, dict) or "rc" not in memo:
+            return False
+        if memo["rc"] == 0:
+            if modules is None:
+                if not nonempty(dst):
+                    return False
+            else:
+                stat = modules.get(os.path.basename(dst))
+                if stat is None or not stat.st_size:
+                    return False
+        if memo.get("uam") == self.uam_hash:
+            return True
+        if not self.changes.keeps(memo, data, dst):
+            return False
+        with self.kept_lock:
+            self.kept += 1
+        return True
+
+    def compile(self, signature, group):
+        """Compile or reuse one source, then publish its module under each key."""
+        h, st, cap, options = signature
+        key = group[0]["key"]
+        w = self.opts.work
+        cache_key = hashlib.sha256(json.dumps(signature).encode("utf-8")).hexdigest()
+        cache = os.path.join(w, "comp", "by-source", cache_key)
+        dst, memo = cache + ".dksh", cache + ".json"
+        dk = os.path.join(w, "dksh")
+        legacy = os.path.join(w, "comp")
+
+        @functools.cache
+        def data():
+            return read_glsl(self.opts, key)
+
+        m = read_json(memo) if cache_key + ".json" in self.cached else None
+        stat = self.cached.get(cache_key + ".dksh")
+        if not self.reusable(m, data, dst, self.cached):
+            # Old records have only a key, source and cap. A successful DKSH
+            # also carries its stage. An unsigned Windows crash was not retried
+            # by the old builder, so give it the new fallback.
+            m = None
+            if options == self.legacy_options:
+                for job in group:
+                    k = job["key"]
+                    if k + ".json" not in self.legacy:
+                        continue
+                    old = read_json(os.path.join(legacy, k + ".json"))
+                    mod = os.path.join(dk, k + ".dksh")
+                    if not isinstance(old, dict) or old.get("glsl") != h or \
+                            old.get("maxreg", 0) != cap or "rc" not in old:
+                        continue
+                    rc = old["rc"]
+                    if rc == 0 and module_stage(mod) != DKSH_PROGRAM_TYPE[st]:
+                        continue
+                    if os.name == "nt" and rc >= 0x80000000:
+                        continue
+                    if self.reusable(old, data, mod, self.aliases):
+                        m = old
+                        self.store(dst, memo, m, mod)
+                        break
+            if m is None:
+                m = self._compile(key, st, dst, memo, h, data(), cap)
+                if m["rc"] != 0:
+                    for path in (os.path.join(legacy, key + ".json"),
+                                 os.path.join(dk, key + ".dksh")):
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(path)
+            stat = os.stat(dst) if m["rc"] == 0 else None
+        if m["rc"] == 0:
+            for job in group:
+                k = job["key"]
+                target = os.path.join(dk, k + ".dksh")
+                if not same_module(dst, stat, target, self.aliases.get(k + ".dksh")):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(os.path.join(legacy, k + ".json"))
+                    link_or_copy(dst, target)
+        return group, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
+
+    @staticmethod
+    def store(dst, memo, result, module, *, move=False):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(memo)
+        if result["rc"] == 0:
+            if move:
+                os.replace(module, dst)
+            else:
+                link_or_copy(module, dst)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(dst)
+        write_json(memo, result)
+
+    def _compile(self, key, st, dst, memo, h, data, cap):
+        t0 = time.time()
+        base = os.path.join(self.opts.work, "tmp", key)
+        src, npsrc, module = base + ".glsl", base + ".np.glsl", base + ".dksh"
+        paths = (src, npsrc, module)
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(module)
+            rc, err = self.run_source(st, module, src, data, cap)
+            note = ""
+            if rc < 0 or (os.name == "nt" and rc >= 0x80000000):
+                no_precise = PRECISE.sub("", data.decode(errors="replace")).encode("utf-8")
+                rc2, err2 = self.run_source(st, module, npsrc, no_precise, cap)
+                if rc2 == 0:
+                    last = err.splitlines()[-1] if err.strip() else "no message"
+                    rc, note = 0, "compiled without 'precise' (%s)" % last[:120]
+                else:
+                    err = err + "; without precise: " + err2[:300]
+            out = {"glsl": h, "stage": st, "uam": self.uam_hash, "rc": rc,
+                   "err": err[:2000], "secs": round(time.time() - t0, 2), "note": note}
+            if self.uam_id:
+                out["uam_id"] = self.uam_id
+            if cap:
+                out["maxreg"] = cap
+            self.store(dst, memo, out, module, move=True)
+            return out
+        finally:
+            for path in paths:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
 
 
 def compile_all(opts, comp, todo):
-    """Each distinct GLSL source (and register cap) once, largest first,
-    copied to the keys that share it. comp: key -> (rc, err, secs, note)."""
+    """Each distinct compiler input once, largest first."""
     c = Compiler(opts)
     os.makedirs(os.path.join(opts.work, "tmp"), exist_ok=True)
+    os.makedirs(os.path.join(opts.work, "comp", "by-source"), exist_ok=True)
+    c.cached = scan_metadata(os.path.join(opts.work, "comp", "by-source"), (".json", ".dksh"))
+    c.legacy = scan_metadata(os.path.join(opts.work, "comp"), ".json")
+    c.aliases = scan_metadata(os.path.join(opts.work, "dksh"), ".dksh")
+    sources = source_manifest(opts)
+    metadata = scan_metadata(os.path.join(opts.work, "glsl"), ".glsl.gz")
     groups = collections.defaultdict(list)
-    size = {}
+    sizes = {}
     for j in todo:
-        data = read_glsl(opts, j["key"])
-        size[j["key"]] = len(data)
-        groups[(hashlib.sha1(data).hexdigest(), opts.maxregs.get(j["key"], 0))].append(j)
-    reps = sorted((g[0] for g in groups.values()), key=lambda j: -size[j["key"]])
+        digest, size = sources.info(opts, j["key"], metadata)
+        signature = c.signature(j, digest)
+        groups[signature].append(j)
+        sizes[signature] = size
+    sources.save()
+    queue = [(compile_memory(sizes[sig]), (sig, groups[sig]))
+             for sig in sorted(groups, key=sizes.get, reverse=True)]
+    count = len(queue)
     lab = getattr(opts, "label", "")
-    print("o2n_shbuild: %s%d shaders, %d distinct GLSL sources (compiled once each; earlier "
-          "results with the same source and uam are reused)" % (lab, len(todo), len(reps)),
+    print("o2n_shbuild: %s%d shaders, %d distinct compiler inputs (compiled once each; earlier "
+          "results with the same inputs and uam are reused)" % (lab, len(todo), count),
           flush=True)
     # Progress: each source counted when it is done, at most a line every 2
     # s. The largest go first and take minutes each, so counting in the
     # order handed out (and a line per 1000) showed nothing for an hour or
     # more (12-03).
     done, shown = 0, time.monotonic()
-    print("o2n_shbuild: %scompiled 0 of %d" % (lab, len(reps)), flush=True)
-    with cf.ThreadPoolExecutor(opts.j) as ex:
-        for fu in cf.as_completed([ex.submit(c.compile, j) for j in reps]):
-            key, rc, err, secs, note = fu.result()
-            comp[key] = (rc, err, secs, note)
+    print("o2n_shbuild: %scompiled 0 of %d" % (lab, count), flush=True)
+    with contextlib.closing(c), cf.ThreadPoolExecutor(opts.j) as ex:
+        for group, rc, err, secs, note in admitted_compiles(
+                ex, opts.j, c.budget.total, queue, c.compile):
+            for i, job in enumerate(group):
+                comp[job["key"]] = (rc, err, 0.0 if i else secs, note)
             done += 1
             now = time.monotonic()
-            if done == len(reps) or now - shown >= 2:
+            if done == count or now - shown >= 2:
                 shown = now
-                print("o2n_shbuild: %scompiled %d of %d" % (lab, done, len(reps)), flush=True)
+                print("o2n_shbuild: %scompiled %d of %d" % (lab, done, count), flush=True)
     if c.kept:
         print("o2n_shbuild: %s%d of %d sources kept from an earlier uam: its changes do not "
-              "reach them (tools/shaders/uam/changes.json)" % (lab, c.kept, len(reps)),
+              "reach them (tools/shaders/uam/changes.json)" % (lab, c.kept, count),
               flush=True)
-    dk = os.path.join(opts.work, "dksh")
-    for g in groups.values():
-        rep = g[0]["key"]
-        rc, err, _secs, note = comp[rep]
-        for j in g[1:]:
-            k = j["key"]
-            if rc == 0:
-                shutil.copyfile(os.path.join(dk, rep + ".dksh"), os.path.join(dk, k + ".dksh"))
-            comp[k] = (rc, err, 0.0, note)
 
 
 def txq_retry(opts, jobs, comp, fails, rounds=4):
@@ -1241,6 +1945,8 @@ def second_version(opts, jobs, comp, fails, redo):
     host = dict(opts.host_answers)
     host[HOIST_OFF] = False
     bo.host = os.path.join(bo.work, "host.json")
+    bo.host_answers = host
+    bo.sources = SourceManifest(bo)
     if read_json(bo.host) != host:
         with open(bo.host + ".tmp", "w") as f:
             json.dump(host, f, sort_keys=True)
@@ -1258,30 +1964,42 @@ def second_version(opts, jobs, comp, fails, redo):
     before = read_json(stamp)
     bfails = load_fails(bo)
     gd = os.path.join(bo.work, "glsl")
-    if not isinstance(before, dict) or before.get("xlate") != bo.tools["xlate"]:
+    if not isinstance(before, dict) or not same_translator(before, bo.tools):
+        reset_translations(bo)
         bfails = {}
         new = bjobs
     else:
+        outputs = set(os.listdir(gd))
         new = [j for j in bjobs if j["key"] in redo or
-               (not os.path.exists(os.path.join(gd, j["key"] + ".json")) and j["key"] not in bfails)]
+               (j["key"] + ".json" not in outputs and j["key"] not in bfails)]
     print("o2n_shbuild: second version (without the predicated block step): %d to translate" %
           len(new), flush=True)
+    write_json(stamp, bo.tools)
     translate(bo, new, bfails)
-    with open(stamp, "w") as f:
-        json.dump(bo.tools, f)
 
-    def same(j):  # a GLSL equal to the first version's is not kept
-        k = j["key"]
-        b = read_glsl(bo, k)
-        if b is not None and k not in fails and b == read_glsl(opts, k):
-            for p in (glsl_gz(bo, k), os.path.join(bo.work, "dksh", k + ".dksh"),
-                      os.path.join(bo.work, "comp", k + ".json")):
-                with contextlib.suppress(OSError):
-                    os.unlink(p)
-    with cf.ThreadPoolExecutor(opts.j) as ex:  # all of them: the first version may have changed too
-        list(ex.map(same, [j for j in bjobs if j["key"] not in bfails and
-                           os.path.exists(glsl_gz(bo, j["key"]))]))
-    todo = [j for j in bjobs if j["key"] not in bfails and os.path.exists(glsl_gz(bo, j["key"]))]
+    def same(k):  # a GLSL equal to the first version's is not kept
+        return read_glsl(bo, k) == read_glsl(opts, k)
+
+    # Look up source fingerprints once in the coordinator, then compare the
+    # bytes only when the fingerprints match.
+    outputs = scan_metadata(gd, ".glsl.gz")
+    candidates = [j for j in bjobs if j["key"] not in bfails and
+                  j["key"] + ".glsl.gz" in outputs]
+    sources = source_manifest(opts)
+    first_outputs = scan_metadata(os.path.join(opts.work, "glsl"), ".glsl.gz")
+    checks = [j["key"] for j in candidates if j["key"] not in fails and
+              bo.sources.info(bo, j["key"], outputs) == sources.info(opts, j["key"], first_outputs)]
+    with cf.ThreadPoolExecutor(opts.j) as ex:
+        equal = {k for k, match in zip(checks, ex.map(same, checks)) if match}
+    for k in equal:
+        bo.sources.forget(k)
+        for p in (glsl_gz(bo, k), os.path.join(bo.work, "dksh", k + ".dksh"),
+                  os.path.join(bo.work, "comp", k + ".json")):
+            with contextlib.suppress(OSError):
+                os.unlink(p)
+    sources.save()
+    remaining = set(os.listdir(gd)) if equal else outputs
+    todo = [j for j in candidates if j["key"] + ".glsl.gz" in remaining]
     bcomp = {}
     compile_all(bo, bcomp, todo)
     pick_dir = os.path.join(bo.work, "pick")
@@ -1355,15 +2073,15 @@ def main():
         before = {}
     fails = load_fails(opts)
     gd = os.path.join(opts.work, "glsl")
-    if before.get("xlate") != opts.tools["xlate"]:
+    if not same_translator(before, opts.tools):
         if before:
             print("o2n_shbuild: the translator changed since this work dir was built: every "
                   "shader is translated again", flush=True)
+        reset_translations(opts)
         fails = {}
         new = list(jobs)
     else:
-        new = [j for j in jobs if not os.path.exists(os.path.join(gd, j["key"] + ".json"))
-               and j["key"] not in fails]
+        new = pending_translations(opts, jobs, fails)
     if before and before.get("uam") != opts.tools["uam"]:
         ch = UamChanges(opts.uam, opts.tools["uam_id"])
         if ch.steps(ch.id_of(before.get("uam"), before.get("uam_id"))) is None:
@@ -1374,10 +2092,9 @@ def main():
                   "compiled again where its changes reach it (tools/shaders/uam/changes.json)",
                   flush=True)
     print("o2n_shbuild: %d shaders, %d to translate" % (len(jobs), len(new)), flush=True)
+    write_json(stamp, opts.tools)
     translate(opts, new, fails)
     redo = {j["key"] for j in new}
-    with open(stamp, "w") as f:
-        json.dump(opts.tools, f)
     pack_all_glsl(opts, [j["key"] for j in jobs])  # plain GLSL of older runs
     stale = gs_stale(opts, [j for j in jobs if j["key"] not in fails])
     if stale:
@@ -1485,9 +2202,10 @@ def main():
             cmd.append("%s:%s" % (os.path.join(opts.work, "b", "pick"),
                                   os.path.join(opts.work, "b", "glsl")))
         cmd.append("%s:%s" % (os.path.join(opts.work, "dksh"), gd))
-        r = subprocess.call(cmd)
-        if r:
-            die("o2n_shpack.py failed (%d)" % r)
+        r = subprocess.run(cmd, encoding="utf-8", errors="replace",
+                           creationflags=CREATE_NO_WINDOW)
+        if r.returncode:
+            die("o2n_shpack.py failed (%d)" % r.returncode)
     # Everything written to the disk now: a machine that stops soon after
     # (WSL shutting down when its last program ends) would otherwise lose
     # the newest files and leave them empty.
