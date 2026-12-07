@@ -20,20 +20,18 @@ Other games are untested.
 - Your own dump of the game: its `exefs` and `romfs` folders, or a `.nup`
   file
 - Your console's keys (`prod.keys`)
-- A PC with Linux, or Windows with WSL2
+- A PC with x86-64 Linux or native Windows x64
 - A way to copy files to the SD card: an FTP app on the Switch, USB, or a
   card reader
 - ffmpeg, if you want to re-encode a game's movies
 
 ## Getting started
 
-1. Download `Ounce2NX-x86_64.AppImage` from [Releases](../../releases) and
-   start it:
-
-   ```bash
-   chmod +x Ounce2NX-x86_64.AppImage
-   ./Ounce2NX-x86_64.AppImage
-   ```
+1. Download the package for your PC from [Releases](../../releases).
+   On Linux, make `Ounce2NX-x86_64.AppImage` executable with
+   `chmod +x Ounce2NX-x86_64.AppImage` and run it with
+   `./Ounce2NX-x86_64.AppImage`. On Windows, extract
+   `Ounce2NX-windows-x86_64.zip` and open `bin\ounce2nx-gui.exe`.
 
 2. In **Setup**, choose your keys file.
 3. In **Console**, choose how to reach the SD card and test the connection.
@@ -46,12 +44,17 @@ Other games are untested.
 You can change each game's settings in the **Ounce2NX** app in the homebrew
 menu.
 
+Both apps detect the system language and support English and Simplified
+Chinese. To choose a language yourself, use **Settings** on the desktop or
+**System** in the homebrew app, then restart the app.
+
 To copy the files yourself, see
 [docs/usage.md](docs/usage.md#copying-by-hand).
 
 ## Windows (WSL2)
 
-Run the AppImage in WSL2 with Ubuntu.
+Use WSL2 with Ubuntu to build the Switch runtime and homebrew app from
+source on Windows. You can also run the Linux AppImage there.
 
 - The window needs the OpenGL drivers:
   `sudo apt install libgl1-mesa-dri`
@@ -65,7 +68,8 @@ Run the AppImage in WSL2 with Ubuntu.
 
 ## Building from source
 
-With devkitPro installed:
+For the Switch runtime and Linux desktop builds, use Linux or WSL2 Ubuntu
+with devkitPro installed.
 
 ```bash
 ./scripts/bootstrap.sh
@@ -74,8 +78,9 @@ make shader-tools
 make gui
 ```
 
-Details in [docs/building.md](docs/building.md). The command line tools are
-in [docs/usage.md](docs/usage.md).
+For native Windows desktop and host-tool builds, use MSYS2 UCRT64.
+See [docs/building.md](docs/building.md) for both build environments and
+[docs/usage.md](docs/usage.md) for the command line tools.
 
 ## Documentation
 

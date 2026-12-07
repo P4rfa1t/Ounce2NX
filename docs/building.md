@@ -1,8 +1,8 @@
 # Building
 
-## Prerequisites
+## Linux and WSL2 prerequisites
 
-- Linux x86-64.
+- Linux x86-64 or WSL2 Ubuntu.
 - [devkitPro](https://devkitpro.org/) at `/opt/devkitpro` with devkitA64,
   libnx, deko3d, uam and switch-tools.
 - `make`, `git`, `patch`, `curl`, `sha256sum`, `python3` (with `venv`), a C
@@ -41,6 +41,7 @@ without it they stay off. Then edit `.env`:
 | `make gui` | the desktop app, `build/gui/ounce2nx-gui` |
 | `make game PROFILE=games/<folder>` | one game's title, `build/games/<Name>.nsp` |
 | `make check-cave` | checks that a profile's cave code (`games/*/asm`) matches its patch files |
+| `make check-i18n` | checks translation keys, format placeholders and UI string lookups |
 | `make check-public` | checks the tree for keys, game files and local paths |
 | `make clean` | removes build output |
 
@@ -50,7 +51,52 @@ against their hashes), the uam source, the translator's NuGet packages, and
 the Python packages in `tools/shaders/requirements.txt`. No game data, keys
 or firmware.
 
+## Windows (MSYS2 UCRT64)
+
+Open an MSYS2 UCRT64 shell and install the host build tools. Install the
+Windows .NET 10 SDK and make sure `dotnet` is on the shell's PATH.
+
+```bash
+pacman -S --needed git make curl tar patch bison flex \
+  mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,meson,pkgconf,SDL2,python,python-mako,python-pip}
+```
+
+From the checkout root, build the GUI, desktop Settings test app and host
+tools. The GUI normally uses system SDL2 when available. Use the bundled
+SDL2 build for the portable ZIP.
+
+```bash
+source scripts/env.sh
+O2N_GUI_SYSTEM_SDL2=OFF ./scripts/build-gui.sh
+./scripts/build-settings.sh desktop
+./scripts/build-switch-tools.sh
+./scripts/build-hacbrewpack.sh
+O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh
+```
+
+Run `build/gui/ounce2nx-gui.exe` or `build/settings-desktop/Ounce2NX.exe`.
+The host tools build Windows versions of `npdmtool`, `nacptool`,
+hacBrewPack, uam and the shader translator.
+
+For release packaging, place `o2n-game.nso` and `Ounce2NX.nro` from the
+same revision in `build/`. Build them with devkitPro on Linux or WSL2, or
+use the workflow's `switch` artifact. Package from a Git checkout. The
+portable ZIP embeds the source at `HEAD` and uses the GitHub `origin` to
+identify it. Set `O2N_WINDOWS_REPO=<owner>/<repo>` to specify the source
+repository explicitly.
+
+```bash
+python3 -I scripts/build-toolkit.py --out dist
+python3 -I scripts/build-windows-bundle.py --toolkit dist --out out
+python3 -I scripts/test-windows-bundle.py out/Ounce2NX-windows-x86_64.zip
+```
+
+The smoke test installs the bundled payload in a temporary directory
+with only System32 on PATH and checks the Python environment and tools.
+
 ## Release builds
+
+For the Linux toolkit and AppImage:
 
 ```bash
 make
@@ -66,9 +112,10 @@ AppImage, and `test-appimage.sh` checks it with no tools on the PATH.
 needs for X11, Wayland and OpenGL (its header lists them).
 
 A release must be built on a system as old as Ubuntu 22.04: newer glibc
-versions are refused. The release workflow does this on GitHub Actions
-([gui.md](gui.md#prebuilt-tools)). For a local test on a newer system, add
-`--allow-libs` to `build-toolkit.py` and `build-appimage.sh`.
+versions are refused. The GitHub Actions workflow
+(`.github/workflows/release.yml`) builds the Linux toolkit and AppImage
+and the Windows toolkit and portable ZIP. For a local test on a newer
+Linux system, add `--allow-libs` to `build-toolkit.py` and `build-appimage.sh`.
 
 Release builds need a git checkout (a clone, not a downloaded archive):
 the toolkit and the AppImage are made for the commit checked out. Without

@@ -1,8 +1,15 @@
 #include "games.hpp"
+#include "i18n.hpp"
 
+#ifdef _WIN32
+#include <direct.h>
+#else
 #include <sys/stat.h>
+#endif
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 
 extern "C" {
 #include "o2n/dump.h"
@@ -42,11 +49,83 @@ std::string logDir()
     return root() + "/logs";
 }
 
+std::string loadUiLanguage()
+{
+    auto path = std::filesystem::u8path(root() + "/ui.ini");
+    std::ifstream file(path);
+#ifdef __SWITCH__
+    if (!file) {
+        path += ".bak";
+        file.open(path);
+    }
+#endif
+    std::string language = "auto";
+    for (std::string line; std::getline(file, line);) {
+        auto equal = line.find('=');
+        if (equal == std::string::npos) {
+            continue;
+        }
+        std::string_view key(line.data(), equal);
+        auto first = key.find_first_not_of(" \t");
+        if (first != std::string_view::npos &&
+            key.substr(first, key.find_last_not_of(" \t") - first + 1) == "language") {
+            std::string_view value = std::string_view(line).substr(equal + 1);
+            language = normalizeLanguage(value.substr(0, value.find_first_of("#;")));
+        }
+    }
+    return language;
+}
+
+bool saveUiLanguage(const std::string& language)
+{
+    auto path = std::filesystem::u8path(root() + "/ui.ini");
+    auto temp = path;
+    temp += ".tmp";
+    std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+    file << "language = " << normalizeLanguage(language) << '\n';
+    file.close();
+    std::error_code error;
+    if (file) {
+#ifdef __SWITCH__
+        // libnx delegates rename to FS, where the target must be absent.
+        auto backup = path;
+        backup += ".bak";
+        if (std::filesystem::exists(path, error) && !error) {
+            std::filesystem::remove(backup, error);
+            if (!error) {
+                std::filesystem::rename(path, backup, error);
+            }
+        }
+        if (!error) {
+            std::filesystem::rename(temp, path, error);
+            if (error) {
+                std::error_code ignored;
+                std::filesystem::rename(backup, path, ignored);
+            } else {
+                std::filesystem::remove(backup, error);
+                return true;
+            }
+        }
+#else
+        std::filesystem::rename(temp, path, error);
+        if (!error) {
+            return true;
+        }
+#endif
+    }
+    std::filesystem::remove(temp, error);
+    return false;
+}
 void loadGames()
 {
-    mkdir(root().c_str(), 0777);
     std::string games = root() + "/games";
+#ifdef _WIN32
+    _mkdir(root().c_str());
+    _mkdir(games.c_str());
+#else
+    mkdir(root().c_str(), 0777);
     mkdir(games.c_str(), 0777);
+#endif
     static char names[32][O2N_NAME_MAX];
     int n = o2n_dump_list(games.c_str(), names, 32);
     g_games.clear();

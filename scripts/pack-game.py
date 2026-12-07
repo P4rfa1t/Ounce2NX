@@ -222,7 +222,7 @@ def check_dump(path, prof):
 
 def runtime_version():
     m = re.search(r'O2N_VERSION\s+"([^"]+)"',
-                  open(os.path.join(REPO, "include", "o2n", "version.h")).read())
+                  open(os.path.join(REPO, "include", "o2n", "version.h"), encoding="utf-8").read())
     return m.group(1) if m else "0.0.0"
 
 
@@ -248,7 +248,7 @@ def cmd_new(args):
     m = re.search(r"/updates/(\d+)/exefs/?$", exefs)
     version = int(m.group(1)) if m else 0
     os.makedirs(os.path.join(pdir, o2n_profile.PATCH_DIR), exist_ok=True)
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write("# Ounce2NX game profile (docs/profile.md). Patches go in patches/*.ini,\n"
                 "# the paths on this machine in local.ini (git-ignored).\n")
         f.write("name = %s\nfolder = %s\n" % (name, folder))
@@ -262,7 +262,7 @@ def cmd_new(args):
             text = o2n_profile.local_from_template(exefs)
         except (OSError, o2n_profile.ProfileError) as e:
             die("cannot write %s from the template (%s)" % (local, e))
-        with open(local, "w") as f:
+        with open(local, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
     print("pack-game: wrote %s and %s (title_id %016x)" % (path, local, tid))
 
@@ -285,7 +285,8 @@ def host_tool(name, devkitpro=True):
     found = shutil.which(name)
     if found or not devkitpro:
         return found or own
-    return os.path.join(os.environ.get("DEVKITPRO", "/opt/devkitpro"), "tools", "bin", exe)
+    dkp = os.environ.get("DEVKITPRO") or (r"C:\devkitPro" if os.name == "nt" else "/opt/devkitpro")
+    return os.path.join(dkp, "tools", "bin", exe)
 
 
 def sha256_of(path):
@@ -315,6 +316,8 @@ def cmd_pack(args):
     npdmtool = host_tool("npdmtool")
     nacptool = host_tool("nacptool")
     hac = os.environ.get("O2N_HACBREWPACK") or host_tool("hacbrewpack", devkitpro=False)
+    if os.name == "nt" and not os.path.isfile(hac) and os.path.isfile(hac + ".exe"):
+        hac += ".exe"
     if not os.access(hac, os.X_OK):
         hac = shutil.which("hacbrewpack") or ""
     if not hac:
@@ -331,12 +334,12 @@ def cmd_pack(args):
     for d in ("exefs", "control", "nsp", "tmp", "nca", "backup"):
         os.makedirs(os.path.join(work, d))
 
-    with open(os.path.join(REPO, "config", "game.npdm.json")) as f:
+    with open(os.path.join(REPO, "config", "game.npdm.json"), encoding="utf-8") as f:
         npdm = json.load(f)
     npdm["name"] = re.sub(r"[^A-Za-z0-9._\-]", "", prof["folder"])[:15] or "o2n-game"
     for k in ("program_id", "program_id_range_min", "program_id_range_max"):
         npdm[k] = "0x%016X" % tid
-    with open(os.path.join(work, "npdm.json"), "w") as f:
+    with open(os.path.join(work, "npdm.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(npdm, f, indent=2)
     run([npdmtool, os.path.join(work, "npdm.json"), os.path.join(work, "exefs", "main.npdm")])
     shutil.copyfile(nso, os.path.join(work, "exefs", "main"))
@@ -376,7 +379,7 @@ def cmd_pack(args):
     shutil.copyfile(os.path.join(work, "nsp", made[0]), dest)
     # The icon and runtime it holds, so that a changed one shows as needing a
     # rebuild.
-    with open(dest + ".json", "w") as f:
+    with open(dest + ".json", "w", encoding="utf-8", newline="\n") as f:
         json.dump({"icon": icon_stamp(icon), "runtime": runtime}, f)
     shutil.rmtree(work, ignore_errors=True)
     print("pack-game: %s" % dest)

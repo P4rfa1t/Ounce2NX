@@ -36,6 +36,7 @@ struct Settings
     std::string memory;
     std::string bestOfTwo;
     std::string fixPack;
+    std::string language;
     // Downloaded checkouts whose code was confirmed: "<path>|<commit>".
     std::vector<std::string> trusted;
 };

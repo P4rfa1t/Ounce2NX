@@ -1,3 +1,5 @@
+#include "i18n.hpp"
+
 #include "tasks.hpp"
 
 #include <map>
@@ -8,6 +10,8 @@
 
 namespace o2n::gui
 {
+using ui::tr;
+using ui::trf;
 namespace
 {
 std::map<std::string, Task> g_tasks;
@@ -63,19 +67,19 @@ bool cardBusy()
 std::vector<std::string> runningWork()
 {
     // Key prefixes and what they do; a shader pack job runs on its own.
-    static const std::pair<const char*, const char*> names[] = {
-        { "push:", "A copy to the console" },
-        { "pull:", "Fetching the modules" },
-        { "nsp:", "A title build" },
-        { "movies:", "Re-encoding movies" },
-        { "nup:", "Extracting a NUP" },
-        { "build-app", "The build of Ounce2NX" },
-        { "pull-logs", "Fetching the logs" },
-        { "push-settings", "Copying the settings app" },
-        { "card", "The connection test" },
-        { "setup-python", "Setting up the extractor's Python" },
-        { "bundled", "Setting up this app's version" },
-        { "adopt-local", "Taking over the games' paths" },
+    static const std::pair<const char*, std::string> names[] = {
+        { "push:", tr("gui/work/copy") },
+        { "pull:", tr("gui/work/fetch_modules") },
+        { "nsp:", tr("gui/work/build_title") },
+        { "movies:", tr("gui/work/movies") },
+        { "nup:", tr("gui/work/nup") },
+        { "build-app", tr("gui/work/build_app") },
+        { "pull-logs", tr("gui/work/logs") },
+        { "push-settings", tr("gui/work/copy_settings") },
+        { "card", tr("gui/work/test_connection") },
+        { "setup-python", tr("gui/work/python") },
+        { "bundled", tr("gui/work/bundled") },
+        { "adopt-local", tr("gui/work/adopt") },
     };
     std::vector<std::string> out;
     for (const auto& n : names) {
@@ -160,7 +164,7 @@ void startWith(const std::string& key, const std::vector<std::string>& args,
         if (t.stopAsked) {
             // However the engine ended, the user stopped it.
             t.code  = "stopped";
-            t.error = "Stopped.";
+            t.error = tr("gui/console/stopped");
             t.fix.clear();
             return;
         }

@@ -1,6 +1,8 @@
 // Setup: the checkout whose tools run, and what this computer has for each
 // part of the work (the engine's doctor), with how to get what is missing.
 // Ready items fold into one line per group.
+#include "i18n.hpp"
+
 #include <map>
 #include <memory>
 #include <set>
@@ -14,30 +16,32 @@
 
 namespace o2n::gui
 {
+using ui::tr;
+using ui::trf;
 namespace
 {
 using namespace o2n::desk;
 
 struct Group
 {
-    const char* title;
-    const char* about;
+    std::string title;
+    std::string about;
     std::vector<std::string> ids;
 };
 
 const std::vector<Group>& groups()
 {
     static const std::vector<Group> g = {
-        { "Build a game's title", "What makes the NSP you install on the console.",
+        { tr("gui/setup/build_title_group"), tr("gui/setup/build_title_description"),
           { "keys", "runtime", "hacbrewpack", "switch_tools" } },
-        { "Copy to the console", "", { "console", "settings_app", "usb" } },
-        { "Build shader packs", "The game's shaders, translated for the Switch 1 GPU.",
+        { tr("gui/setup/copy_group"), "", { "console", "settings_app", "usb" } },
+        { tr("gui/setup/shader_group"), tr("gui/setup/shader_description"),
           { "shader_tools", "dotnet", "shader_python", "memory" } },
-        { "Re-encode movies", "", { "ffmpeg" } },
-        { "Where files go", "Titles and shader packs, and the room to build packs in.",
+        { tr("gui/setup/movies_group"), "", { "ffmpeg" } },
+        { tr("gui/setup/folders_group"), tr("gui/setup/folders_description"),
           { "output", "work" } },
-        { "Build Ounce2NX itself",
-          "The runtime and the settings app from source, instead of the prebuilt tools.",
+        { tr("gui/setup/build_app_group"),
+          tr("gui/setup/build_app_description"),
           { "devkitpro", "make", "cmake", "ninja" } },
     };
     return g;
@@ -46,15 +50,15 @@ const std::vector<Group>& groups()
 std::string checkWord(const std::string& s)
 {
     if (s == "ok") {
-        return "Ready";
+        return tr("gui/setup/ready");
     }
     if (s == "missing") {
-        return "Missing";
+        return tr("gui/setup/missing");
     }
     if (s == "warn") {
-        return "Low";
+        return tr("gui/setup/low");
     }
-    return "Not installed";
+    return tr("gui/setup/not_installed");
 }
 
 NVGcolor checkColor(const std::string& s)
@@ -124,7 +128,7 @@ void startBuildApp()
 brls::View* folderActions(std::string* value, const std::string& title)
 {
     auto row = hbox();
-    row->addView(button("Choose folder…", Kind::Secondary, [value, title] {
+    row->addView(button(tr("gui/setup/choose_folder"), Kind::Secondary, [value, title] {
         pickFolder(title, *value, [value](const std::string& p) {
             if (!p.empty()) {
                 *value = p;
@@ -134,7 +138,7 @@ brls::View* folderActions(std::string* value, const std::string& title)
         });
     }));
     if (!value->empty()) {
-        auto d = button("Use the default", Kind::Secondary, [value] {
+        auto d = button(tr("gui/setup/use_default"), Kind::Secondary, [value] {
             value->clear();
             saveSettings();
             afterTools();
@@ -188,19 +192,19 @@ class SetupTab : public brls::Box
         p.root->setGrow(1);
         addView(p.root);
         brls::Box* col = p.column;
-        PageHead h = pageHead(p.header, "Setup");
-        again      = button("Refresh", Kind::Secondary, [] { refreshDoctor(); });
+        PageHead h = pageHead(p.header, tr("gui/app/setup"));
+        again      = button(tr("gui/setup/refresh"), Kind::Secondary, [] { refreshDoctor(); });
         h.actions->addView(again);
 
         // --- the checkout ---
-        auto t1 = sectionTitle("Checkout");
+        auto t1 = sectionTitle(tr("gui/setup/checkout"));
         t1->setMarginTop(0);
         col->addView(t1);
         auto c = panel();
         repo = pathField(
-            "The folder of an Ounce2NX clone",
+            tr("gui/setup/checkout_placeholder"),
             [](std::function<void(const std::string&)> done) {
-                pickFolder("The Ounce2NX folder", settings().repo, done);
+                pickFolder(tr("gui/setup/checkout_picker"), settings().repo, done);
             },
             [this, a = alive](const std::string& path) {
                 if (*a) {
@@ -225,7 +229,7 @@ class SetupTab : public brls::Box
         appNote = new StatusLine();
         appNote->setGrow(1);
         appLine->addView(appNote);
-        appUse = button("Use it", Kind::Secondary, [] { useBundled(); });
+        appUse = button(tr("gui/app/use_it"), Kind::Secondary, [] { useBundled(); });
         appUse->setMarginLeft(gap::m);
         appLine->addView(appUse);
         appBox->addView(appLine);
@@ -240,7 +244,7 @@ class SetupTab : public brls::Box
         head->setHeight(LINE_HEIGHT + 2);
         head->setMarginTop(gap::xxl);
         head->setMarginBottom(gap::m);
-        head->addView(heading("This computer"));
+        head->addView(heading(tr("gui/setup/computer")));
         status = caption("");
         status->setMarginLeft(gap::m);
         head->addView(status);
@@ -296,12 +300,12 @@ class SetupTab : public brls::Box
             buildProblem->set(t.ran && !t.ok && !stopped ? &t : nullptr);
         }
         if (t.running) {
-            buildLine->setProgress(progressFraction(t), t.text.empty() ? "Starting…" : t.text);
+            buildLine->setProgress(progressFraction(t), t.text.empty() ? tr("gui/setup/starting") : t.text);
         } else {
-            std::string note = titles             ? "Waits for the title build."
+            std::string note = titles             ? tr("gui/setup/build_wait")
                                : !t.ran          ? ""
-                               : stopped         ? "Stopped."
-                               : t.ok            ? "Built."
+                               : stopped         ? tr("gui/console/stopped")
+                               : t.ok            ? tr("gui/setup/built")
                                                  : "";
             buildLine->setText(note, t.ok && !titles ? color::ok() : color::text2());
         }
@@ -314,10 +318,10 @@ class SetupTab : public brls::Box
         b->setMarginBottom(gap::l);
         auto row = hbox();
         row->setHeight(CONTROL_HEIGHT);
-        buildButton = button("Build Ounce2NX", Kind::Secondary,
+        buildButton = button(tr("gui/setup/build_app"), Kind::Secondary,
                              [] { startBuildApp(); });
         row->addView(buildButton);
-        buildStop = button("Stop", Kind::Danger, [] { stopTask("build-app"); });
+        buildStop = button(tr("gui/setup/stop"), Kind::Danger, [] { stopTask("build-app"); });
         row->addView(buildStop);
         b->addView(row);
         buildLine = new StatusLine();
@@ -360,10 +364,10 @@ class SetupTab : public brls::Box
         }
         if (b.running) {
             appNote->setProgress(progressFraction(b),
-                                 b.text.empty() && b.total <= 0 ? "Setting up this app's version…"
+                                 b.text.empty() && b.total <= 0 ? tr("gui/setup/bundled_setup")
                                                                 : progressText(b));
         } else {
-            appNote->setText("This app's version: commit " + commit.substr(0, 12) + ".",
+            appNote->setText(trf("gui/setup/bundled_commit", commit.substr(0, 12)),
                              color::text2());
         }
     }
@@ -376,7 +380,7 @@ class SetupTab : public brls::Box
         repoNote->setTextColor(color::text2());
         repo.browse->setKind(r.empty() ? Kind::Primary : Kind::Secondary);
         if (r.empty()) {
-            repoNote->setText("Choose the folder of an Ounce2NX checkout (a git clone).");
+            repoNote->setText(tr("gui/setup/choose_checkout_help"));
             return;
         }
         const json::Value& h = hello();
@@ -384,20 +388,19 @@ class SetupTab : public brls::Box
             repoNote->setText("");
             return;
         }
-        std::string s       = "Runtime " + h["version"].str("?");
+        std::string s       = trf("gui/setup/runtime", h["version"].str("?"));
         const json::Value& src = h["source"];
         if (!src.isNull() && src["origin"].str() == "app") {
             std::string c = src["commit"].str();
-            s += (c == payloadCommit() ? ", this app's version (commit "
-                                       : ", from another version of the app (commit ") +
-                 c.substr(0, 12) + ")";
+            s = c == payloadCommit() ? trf("gui/setup/runtime_bundled", s, c.substr(0, 12))
+                                     : trf("gui/setup/runtime_other", s, c.substr(0, 12));
         } else if (!src.isNull()) {
-            s += ", downloaded from " + src["owner"].str("?") + "/" + src["repo"].str("?") + " (" +
-                 src["ref"].str("?") + ", commit " + src["commit"].str().substr(0, 12) + ")";
+            s = trf("gui/setup/runtime_download", s, src["owner"].str("?"), src["repo"].str("?"),
+                    src["ref"].str("?"), src["commit"].str().substr(0, 12));
         } else if (!h["commit"].str().empty()) {
-            s += ", commit " + h["commit"].str();
+            s = trf("gui/setup/runtime_commit", s, h["commit"].str());
         }
-        repoNote->setText(s + ".");
+        repoNote->setText(s);
     }
 
     // --- the checks ---------------------------------------------------
@@ -405,17 +408,17 @@ class SetupTab : public brls::Box
     brls::View* actionFor(const std::string& id, const std::string& st)
     {
         if (id == "output") {
-            return folderActions(&settings().output, "Where titles and shader packs go");
+            return folderActions(&settings().output, tr("gui/setup/output_folder"));
         }
         if ((id == "runtime" || id == "settings_app") && st != "ok" && canBuildApp()) {
-            auto b = button("Build it", Kind::Secondary, [] { startBuildApp(); });
+            auto b = button(tr("gui/setup/build_it"), Kind::Secondary, [] { startBuildApp(); });
             enable(b, !running("build-app") && !anyRunning("nsp:"));
             buildIts.push_back(b);
             return b;
         }
         if (id == "keys") {
-            return button("Choose keyset…", Kind::Secondary, [] {
-                pickFile("Your console's keyset (prod.keys)", settings().keys, { "Keyset", "*.keys" },
+            return button(tr("gui/setup/choose_keys"), Kind::Secondary, [] {
+                pickFile(tr("gui/setup/keyset_picker"), settings().keys, { tr("gui/setup/keyset"), "*.keys" },
                          [](const std::string& p) {
                              if (!p.empty()) {
                                  settings().keys = p;
@@ -426,15 +429,15 @@ class SetupTab : public brls::Box
             });
         }
         if (id == "work") {
-            return folderActions(&settings().work, "Where shader packs are built");
+            return folderActions(&settings().work, tr("gui/setup/work_folder"));
         }
         if (id == "shader_python" && st != "ok") {
-            return button("Set it up", Kind::Secondary, [] {
+            return button(tr("gui/setup/set_up"), Kind::Secondary, [] {
                 startTask("setup-python", { "setup-python" }, [](const Task&) { afterTools(); });
             });
         }
         if (id == "console" && st != "ok") {
-            return button("Open Console", Kind::Secondary, [] { goTo(Screen::Console); });
+            return button(tr("gui/setup/open_console"), Kind::Secondary, [] { goTo(Screen::Console); });
         }
         return nullptr;
     }
@@ -443,10 +446,10 @@ class SetupTab : public brls::Box
     {
         std::string id = c["id"].str();
         std::string st = c["status"].str();
-        std::string detail = tidy(capital(c["detail"].str()));
-        std::string fix    = tidy(sentence(c["fix"].str()));
+        std::string detail = tidy(capital(backendDetail(c["detail"].str())));
+        std::string fix    = tidy(sentence(backendDetail(c["fix"].str())));
         if (id == "console" && st != "ok") {
-            fix = "Enter it under Console.";
+            fix = tr("gui/setup/enter_console");
         }
         const Task& sp = task("setup-python");
         bool busy      = id == "shader_python" && sp.running;
@@ -471,13 +474,13 @@ class SetupTab : public brls::Box
         texts->setMinWidth(0);
         texts->setMarginLeft(gap::m);
         auto top = hbox();
-        top->addView(text(c["title"].str(id), size::body, color::text(), Face::SemiBold));
+        top->addView(text(checkTitle(id, c["title"].str(id)), size::body, color::text(), Face::SemiBold));
         top->addView(spacer());
-        top->addView(text(busy ? "Setting up" : checkWord(st), 13,
+        top->addView(text(busy ? tr("gui/setup/setting_up") : checkWord(st), 13,
                           busy ? color::accent() : checkColor(st)));
         texts->addView(top);
         std::string shownDetail =
-            busy ? "Making the extractor's Python and fetching its packages." : detail;
+            busy ? tr("gui/setup/python_progress") : detail;
         if (!shownDetail.empty()) {
             auto d = body(shownDetail);
             d->setFontSize(13);
@@ -508,14 +511,14 @@ class SetupTab : public brls::Box
     void failureCard(const Task& t)
     {
         auto c = panel();
-        c->addView(text("The check could not run", size::lead, color::bad(), Face::SemiBold));
+        c->addView(text(tr("gui/setup/check_failed"), size::lead, color::bad(), Face::SemiBold));
         auto e = new Problem();
         e->set(&t);
         e->setMarginTop(gap::s);
         c->addView(e);
         if (t.code == "no_python") {
             auto f = pathField(
-                "Python 3.10 or newer",
+                tr("gui/setup/python_required"),
                 [](std::function<void(const std::string&)> done) {
                     pickFile("Python 3", "", { "Python", "python*" }, done);
                 },
@@ -526,7 +529,7 @@ class SetupTab : public brls::Box
             c->addView(f.box);
         }
         if (t.code == "untrusted") {
-            auto ok = button("Confirm…", Kind::Primary,
+            auto ok = button(tr("gui/setup/confirm"), Kind::Primary,
                              [] { askTrust(settings().repo, [] { afterTools(); }); });
             ok->setAlignSelf(brls::AlignSelf::FLEX_START);
             ok->setMarginTop(gap::m);
@@ -543,11 +546,10 @@ class SetupTab : public brls::Box
         for (size_t i = 0; i < list.size(); i++) {
             missing += list[i]["status"].str() == "missing";
         }
-        status->setText(t.running              ? "Checking…"
+        status->setText(t.running              ? tr("gui/setup/checking")
                         : !t.ok                ? ""
-                        : missing == 1         ? "1 missing"
-                        : missing              ? std::to_string(missing) + " missing"
-                                               : "Everything needed is here");
+                        : missing              ? trf("gui/setup/missing_count", missing)
+                                               : tr("gui/setup/all_ready"));
         status->setTextColor(missing ? color::warn() : color::text3());
         // An empty label breaks the row's layout (borealis): hidden instead.
         status->setVisibility(status->getFullText().empty() ? brls::Visibility::GONE
@@ -574,7 +576,7 @@ class SetupTab : public brls::Box
         if (t.ran && !t.ok && t.code == "no_repo") {
             // Nothing is wrong yet: the checkout comes first.
             auto c = panel();
-            auto n = body("Choose a checkout first.");
+            auto n = body(tr("gui/setup/need_checkout"));
             n->setTextColor(color::text2());
             c->addView(n);
             checks->addView(c);
@@ -592,7 +594,7 @@ class SetupTab : public brls::Box
             byId[list[i]["id"].str()] = &list[i];
         }
         std::vector<Group> all = groups();
-        Group other{ "Other", "", {} };
+        Group other{ tr("gui/setup/other"), "", {} };
         for (size_t i = 0; i < list.size(); i++) {
             std::string id = list[i]["id"].str();
             bool known     = id == "python";
@@ -640,7 +642,6 @@ class SetupTab : public brls::Box
             if (rowsOf.empty()) {
                 continue;
             }
-            std::string title = g.title;
             auto p            = panel();
             p->setMarginBottom(gap::m);
             p->setPadding(gap::l, gap::xl, gap::xs, gap::xl);
@@ -648,11 +649,11 @@ class SetupTab : public brls::Box
             head->addView(heading(g.title));
             head->addView(spacer());
             if (allOk) {
-                auto okText = text("Ready", 13, color::ok());
+                auto okText = text(tr("gui/setup/ready"), 13, color::ok());
                 head->addView(okText);
             }
             p->addView(head);
-            if (*g.about) {
+            if (!g.about.empty()) {
                 auto a = caption(g.about);
                 a->setTextColor(color::text2());
                 a->setMarginTop(2);
@@ -666,7 +667,7 @@ class SetupTab : public brls::Box
                 first = false;
             }
             p->addView(rows);
-            if (title == "Build Ounce2NX itself" && protocolMinor() >= 3) {
+            if (!g.ids.empty() && g.ids.front() == "devkitpro" && protocolMinor() >= 3) {
                 p->addView(buildBox());
             }
             (placed++ < (shown + 1) / 2 ? cols->main : cols->side)->addView(p);

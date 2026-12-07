@@ -1,6 +1,8 @@
 // The window: a sidebar with the pages (Games, Setup, Console, Activity,
 // Settings) and the page shown beside it. The sidebar stays; a page exists
 // only while it is shown and draws from the tasks.
+#include "i18n.hpp"
+
 #include "desk.hpp"
 #include "engine.hpp"
 #include "screens.hpp"
@@ -8,6 +10,8 @@
 
 namespace o2n::gui
 {
+using ui::tr;
+using ui::trf;
 namespace
 {
 using namespace o2n::desk;
@@ -102,7 +106,7 @@ class Shell : public brls::Box
         logo->setHeight(28);
         logo->setCornerRadius(6);
         brand->addView(logo);
-        auto name = text("Ounce2NX", 15, color::text(), Face::SemiBold);
+        auto name = text(tr("gui/common/brand"), 15, color::text(), Face::SemiBold);
         name->setMarginLeft(gap::m - 2);
         brand->addView(name);
         side->addView(brand);
@@ -110,14 +114,14 @@ class Shell : public brls::Box
         struct Item
         {
             uint32_t glyph;
-            const char* label;
+            std::string label;
         };
         const Item items[] = {
-            { glyph::GAMES, "Games" },
-            { glyph::SETUP, "Setup" },
-            { glyph::CONSOLE, "Console" },
-            { glyph::ACTIVITY, "Activity" },
-            { glyph::SETTINGS, "Settings" },
+            { glyph::GAMES, tr("gui/app/games") },
+            { glyph::SETUP, tr("gui/app/setup") },
+            { glyph::CONSOLE, tr("gui/app/console") },
+            { glyph::ACTIVITY, tr("gui/app/activity") },
+            { glyph::SETTINGS, tr("gui/app/settings") },
         };
         for (int i = 0; i < (int)(sizeof(items) / sizeof(items[0])); i++) {
             auto n   = new NavItem(items[i].glyph, items[i].label, [i] { goTo((Screen)i); });
@@ -211,9 +215,9 @@ class Shell : public brls::Box
         repoPath->setPath(repo);
         const json::Value& h = hello();
         if (repo.empty()) {
-            repoNote->setText("No checkout chosen");
+            repoNote->setText(tr("gui/app/no_checkout"));
         } else if (!h["commit"].str().empty()) {
-            repoNote->setText("Commit " + h["commit"].str().substr(0, 12));
+            repoNote->setText(trf("gui/app/commit", h["commit"].str().substr(0, 12)));
         } else {
             repoNote->setText("");
         }
@@ -303,10 +307,9 @@ void goTo(Screen s)
 void askTrust(const std::string& path, std::function<void()> then)
 {
     std::string from = checkoutSource(path);
-    desk::confirm("Use this download?",
-                  from + "\n\nIts scripts run on this computer, with your keyset's path and "
-                         "your console's login. Use it only if you trust where it came from.",
-                  "Use it",
+    desk::confirm(tr("gui/app/use_download"),
+                  trf("gui/app/download_info", from),
+                  tr("gui/app/use_it"),
                   [path, then] {
                       trustCheckout(path);
                       if (then) {
@@ -327,7 +330,13 @@ std::string joinAnd(const std::vector<std::string>& items)
             !(item[1] >= 'A' && item[1] <= 'Z')) {
             item[0] = (char)(item[0] - 'A' + 'a');
         }
-        s += (i == 0 ? "" : i + 1 == items.size() ? " and " : ", ") + item;
+        if (i == 0) {
+            s = item;
+        } else if (i + 1 == items.size()) {
+            s = trf("gui/app/join_last", s, item);
+        } else {
+            s = trf("gui/app/join_items", s, item);
+        }
     }
     return s;
 }
@@ -335,7 +344,7 @@ std::string joinAnd(const std::vector<std::string>& items)
 bool useRepo(const std::string& path, std::string& why, std::function<void()> after)
 {
     if (enginePath(path).empty()) {
-        why = path + " is not an Ounce2NX checkout (it has no tools/engine/o2n_engine.py).";
+        why = trf("gui/app/not_checkout", path);
         return false;
     }
     // The checkout in use already: nothing to switch, nothing to stop.
@@ -367,9 +376,9 @@ bool useRepo(const std::string& path, std::string& why, std::function<void()> af
     // Switching stops what runs for the checkout now: ask first.
     std::vector<std::string> work = runningWork();
     if (!work.empty()) {
-        desk::confirm("Switch the checkout?",
-                      joinAnd(work) + " would stop.",
-                      "Stop and switch", go, true);
+        desk::confirm(tr("gui/app/switch_checkout"),
+                      trf("gui/common/stop_work", joinAnd(work)),
+                      tr("gui/app/stop_switch"), go, true);
         return true;
     }
     go();

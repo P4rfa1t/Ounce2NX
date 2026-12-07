@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "i18n.hpp"
 
 #include <borealis.hpp>
 
@@ -29,6 +30,9 @@ namespace fs = std::filesystem;
 
 namespace o2n::gui
 {
+using ui::tr;
+using ui::trf;
+
 namespace
 {
 Settings g_settings;
@@ -71,8 +75,13 @@ std::string str(const fs::path& p)
 
 std::string env(const char* name)
 {
+#ifdef _WIN32
+    const wchar_t* v = _wgetenv(u8(name).c_str());
+    return v ? str(fs::path(v)) : "";
+#else
     const char* v = std::getenv(name);
     return v ? v : "";
+#endif
 }
 
 std::string trim(const std::string& s)
@@ -162,8 +171,8 @@ void reader(std::shared_ptr<Job> job, std::vector<std::string> argv, EnvList env
                 return;
             }
             if (call.error) {
-                call.error("no_python", "Python could not be started (" + why + ").",
-                           "Install Python 3.10 or newer, or set its path under Setup.");
+                call.error("no_python", trf("gui/engine/python_failed", why),
+                           tr("gui/engine/python_fix"));
             }
             if (call.done) {
                 call.done(false);
@@ -193,14 +202,13 @@ void reader(std::shared_ptr<Job> job, std::vector<std::string> argv, EnvList env
                 refused = true;
                 job->proc.stop();
                 post([gen, call, proto] {
-                    std::string text = "This checkout's engine speaks protocol " +
-                                       (proto.empty() ? std::string("(none)") : proto) +
-                                       "; this app understands " +
-                                       std::to_string(PROTOCOL_MAJOR) + ".x.";
+                    std::string text = trf("gui/engine/protocol",
+                                           proto.empty() ? tr("gui/engine/no_protocol") : proto,
+                                           PROTOCOL_MAJOR);
                     logFor(call, LogLevel::Error, text);
                     if (gen == g_generation.load() && call.error) {
                         call.error("protocol", text,
-                                   "Use the app release that matches this checkout.");
+                                   tr("gui/engine/protocol_fix"));
                     }
                 });
                 break;
@@ -217,13 +225,12 @@ void reader(std::shared_ptr<Job> job, std::vector<std::string> argv, EnvList env
     post([gen, call, ended, ok, refused, code, asked] {
         if (!ended && !refused && asked) {
             // A stop asked for is no failure (the task says it stopped).
-            logFor(call, LogLevel::Info, "Stopped.");
+            logFor(call, LogLevel::Info, tr("gui/console/stopped"));
         } else if (!ended && !refused) {
-            std::string text = "The engine stopped without an answer (exit " +
-                               std::to_string(code) + ").";
+            std::string text = trf("gui/engine/stopped", code);
             logFor(call, LogLevel::Error, text);
             if (gen == g_generation.load() && call.error) {
-                call.error("engine_stopped", text, "The Activity page shows what it printed.");
+                call.error("engine_stopped", text, tr("gui/engine/activity_hint"));
             }
         }
         if (gen == g_generation.load() && call.done) {
@@ -298,12 +305,13 @@ std::string checkoutSource(const std::string& repo, std::string* commit)
         if (commit) {
             *commit = "?";
         }
-        return "an unknown source";
+        return tr("gui/engine/unknown_source");
     }
     if (commit) {
         *commit = v["commit"].str();
     }
-    return v["owner"].str("?") + "/" + v["repo"].str("?") + " at " + v["commit"].str().substr(0, 12);
+    return trf("gui/engine/checkout_source", v["owner"].str("?"), v["repo"].str("?"),
+               v["commit"].str().substr(0, 12));
 }
 
 std::string checkoutOrigin(const std::string& repo)
@@ -386,6 +394,8 @@ void loadSettings()
             g_settings.bestOfTwo = v;
         } else if (k == "fix_pack") {
             g_settings.fixPack = v;
+        } else if (k == "language") {
+            g_settings.language = ui::normalizeLanguage(v);
         } else if (k == "trusted" && !v.empty()) {
             g_settings.trusted.push_back(v);
         }
@@ -403,7 +413,7 @@ bool saveSettings(std::string* error)
         std::ofstream f(tmp, std::ios::trunc);
         if (!f) {
             if (error) {
-                *error = "cannot write " + str(tmp);
+                *error = trf("gui/engine/write_failed", str(tmp));
             }
             return false;
         }
@@ -422,14 +432,23 @@ bool saveSettings(std::string* error)
         f << "memory = " << g_settings.memory << "\n";
         f << "best_of_two = " << g_settings.bestOfTwo << "\n";
         f << "fix_pack = " << g_settings.fixPack << "\n";
+        f << "language = " << ui::normalizeLanguage(g_settings.language) << "\n";
         for (const auto& t : g_settings.trusted) {
             f << "trusted = " << t << "\n";
+        }
+        f.close();
+        if (!f) {
+            if (error) {
+                *error = trf("gui/engine/write_failed", str(tmp));
+            }
+            fs::remove(tmp, ec);
+            return false;
         }
     }
     fs::rename(tmp, p, ec);
     if (ec) {
         if (error) {
-            *error = "cannot write " + str(p) + ": " + ec.message();
+            *error = trf("gui/engine/write_reason", str(p), ec.message());
         }
         return false;
     }
@@ -543,18 +562,16 @@ int run(const std::vector<std::string>& args, Call call)
         };
         if (call.error) {
             if (engine.empty() && g_settings.repo.empty()) {
-                call.error("no_repo", "No Ounce2NX checkout is chosen.",
-                           "Choose its folder under Setup.");
+                call.error("no_repo", tr("gui/engine/no_checkout"),
+                           tr("gui/engine/choose_checkout"));
             } else if (engine.empty()) {
                 call.error("repo_gone",
-                           g_settings.repo + " is no longer an Ounce2NX checkout (it has no "
-                                             "tools/engine/o2n_engine.py).",
-                           "Choose its folder again under Setup, or another one.");
+                           trf("gui/engine/repo_gone", g_settings.repo),
+                           tr("gui/engine/choose_again"));
             } else {
                 call.error("untrusted",
-                           "This checkout was downloaded from " +
-                               checkoutSource(g_settings.repo) + " and is not confirmed yet.",
-                           "Confirm it under Setup before its code runs.");
+                           trf("gui/engine/untrusted", checkoutSource(g_settings.repo)),
+                           tr("gui/engine/confirm_checkout"));
             }
         }
         if (call.done) {
@@ -669,9 +686,7 @@ int runFetch(const std::vector<std::string>& args, Call call)
     std::string script = fetcherPath();
     if (script.empty()) {
         if (call.error) {
-            call.error("no_fetcher", "The download helper is missing (engine/o2n_fetch.py next "
-                                     "to the app).",
-                       "Install the app again.");
+            call.error("no_fetcher", tr("gui/engine/no_fetcher"), tr("gui/engine/reinstall_app"));
         }
         if (call.done) {
             call.done(false);

@@ -1,7 +1,8 @@
 # The desktop app
 
 The desktop app takes a game from your dump to a title on the console and
-copies everything to the SD card. It runs on Linux, and on Windows in WSL2.
+copies everything to the SD card. It runs on Linux x86-64 and native
+Windows x64.
 
 ## AppImage
 
@@ -16,11 +17,19 @@ and later) and FUSE. Without FUSE, start it with
 gvfs-mtp (USB copies), and zenity or kdialog for file dialogs (without one,
 paths are typed).
 
-On Windows it runs in WSL2 with Ubuntu. See the
+The AppImage also runs in WSL2 with Ubuntu. See the
 [README](../README.md#windows-wsl2) for the packages and memory settings.
 
-To run a build from source instead: `make gui`, then
-`build/gui/ounce2nx-gui` ([building.md](building.md)).
+## Windows portable ZIP
+
+Extract `Ounce2NX-windows-x86_64.zip` and open `bin\ounce2nx-gui.exe`.
+The ZIP includes its own Python, source checkout and prebuilt toolkit. On
+first launch the app installs them into `%LOCALAPPDATA%\Ounce2NX\`.
+It saves its settings in `%APPDATA%\Ounce2NX\desktop.ini`. The app needs a
+graphics driver with OpenGL.
+
+For the desktop build commands on either platform, see
+[building.md](building.md).
 
 ## The pages
 
@@ -53,7 +62,10 @@ To run a build from source instead: `make gui`, then
   app. To copy the files yourself: [usage.md](usage.md#copying-by-hand).
 - **Activity**: what the tools printed. IP addresses, console serials and
   title IDs are hidden, so it can be shared.
-- **Settings**: shader pack builds. **Threads**: processes at once (default:
+- **Settings**: **Language** offers **Auto**, **English** and **简体中文**.
+  Restart the app after changing it. **Auto** uses the system locale and
+  accepts an `O2N_LANG=en-US` or `O2N_LANG=zh-Hans` environment override.
+  **Threads**: processes at once (default:
   every CPU thread but two). **Memory**: GiB the compiles may use (default:
   the free memory minus 2 GiB). **Best of two**: also builds each shader a
   second way and keeps the better one; much slower, for a very small gain,
@@ -67,14 +79,17 @@ After copying, install `sdmc:/switch/ounce2nx/install/<Name>.nsp` with an
 NSP installer. A title with a new icon or name may keep the old one on the
 home screen until the icon cache is emptied (the settings app, **System**).
 
-The app's settings are kept in `~/.config/ounce2nx/desktop.ini`.
+On Linux, the app's settings are kept in `~/.config/ounce2nx/desktop.ini`
+by default.
 
 ## Prebuilt tools
 
-A release carries the AppImage and the prebuilt tools it contains: the
-runtime, the settings app, hacBrewPack, npdmtool, nacptool, uam and the
-shader translator with its own .NET runtime. The release workflow
-(`.github/workflows/release.yml`) builds them on Ubuntu 22.04 and tests the
-AppImage there and on Debian, Fedora and Arch Linux. It runs for a pushed
-`v*` tag (a draft release) and by hand. See
-[building.md](building.md#release-builds).
+A release carries the AppImage, the Windows portable ZIP and prebuilt
+toolkits for both. The toolkits include the Switch runtime and Settings NRO,
+hacBrewPack, npdmtool, nacptool, uam and the shader translator with its own
+.NET runtime. The release workflow (`.github/workflows/release.yml`) builds
+the Linux packages on Ubuntu 22.04 and tests the AppImage there and on
+Debian, Fedora and Arch Linux. The `windows` job builds the native tools
+and smoke-tests the portable ZIP on Windows. The workflow runs by hand
+and for a pushed `v*` tag, which creates a draft release. See
+[building.md](building.md).

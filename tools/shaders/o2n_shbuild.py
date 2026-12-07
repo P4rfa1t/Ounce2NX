@@ -48,7 +48,7 @@ options:
                   waits while the sum would pass it; one larger than all of
                   it runs alone. Two builds at once each count only their
                   own compiles: give each a share
-  --uam PATH      default external/bin/o2n-uam (scripts/build-shader-tools.sh)
+  --uam PATH      default external/bin/o2n-uam (.exe on Windows)
   --xlate PATH    default external/xlate/o2n_xlate.dll
   --maxregs FILE  lines '<key> <n>': uam allocates at most n registers for
                   that shader (O2N_UAM_MAXREG; what does not fit is spilled
@@ -342,6 +342,16 @@ def read_maxregs(path):
     return caps
 
 
+def uam_path(root, path=None):
+    """Resolve the host compiler, including a Windows path without its .exe suffix."""
+    if path is None:
+        name = "o2n-uam.exe" if os.name == "nt" else "o2n-uam"
+        return os.path.join(root, "external", "bin", name)
+    if os.name == "nt" and not path.lower().endswith(".exe") and os.path.isfile(path + ".exe"):
+        return path + ".exe"
+    return path
+
+
 def default_jobs():
     """Every CPU thread but two (for the rest of the machine), at least one."""
     return max(1, (os.cpu_count() or 1) - 2)
@@ -358,7 +368,7 @@ class Opts:
         self.maxregs = {}
         self.j = default_jobs()
         self.timeout, self.mem = 3600, None
-        self.uam = os.path.join(ROOT, "external", "bin", "o2n-uam")
+        self.uam = uam_path(ROOT)
         self.xlate = os.path.join(ROOT, "external", "xlate", "o2n_xlate.dll")
         pos = []
         it = iter(argv)
@@ -391,7 +401,7 @@ class Opts:
                 elif a == "--mem-gib":
                     self.mem = int(float(v) * (1 << 30))
                 elif a == "--uam":
-                    self.uam = v
+                    self.uam = uam_path(ROOT, v)
                 elif a == "--host":
                     self.host = os.path.abspath(v)
                 elif a == "--maxregs":
@@ -426,7 +436,7 @@ class Opts:
         if self.host_answers.get(HOIST_OFF, True) is False:
             self.second = False  # the first version is already built without the step
         for path, what in ((self.uam, "uam"), (self.xlate, "the translator")):
-            if not os.path.exists(path):
+            if not os.path.isfile(path):
                 die("%s not found at %s (scripts/build-shader-tools.sh builds it)" % (what, path))
 
 
@@ -941,7 +951,7 @@ def compile_memory(size):
 
 
 def free_memory():
-    """MemAvailable in bytes, or 0 when unknown."""
+    """Available physical memory in bytes, or 0 when unknown."""
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -949,6 +959,26 @@ def free_memory():
                     return int(line.split()[1]) * 1024
     except OSError:
         pass
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", wintypes.DWORD),
+                ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = MemoryStatus(dwLength=ctypes.sizeof(MemoryStatus))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.ullAvailPhys
     return 0
 
 
@@ -986,7 +1016,12 @@ class Compiler:
         self.env = dict(os.environ)
         self.env.setdefault("UAM_RA_RETRIES", "16")
         self.prefix = ["setarch", "-R"] if shutil.which("setarch") else []
-        self.budget = MemBudget(opts.mem if opts.mem else free_memory() - (2 << 30))
+        budget = opts.mem
+        if not budget:
+            free = free_memory()
+            # When the reserve uses all available memory, run one compile at a time.
+            budget = max(1, free - (2 << 30)) if free else 0
+        self.budget = MemBudget(budget)
 
     @contextlib.contextmanager
     def slot(self, src):
@@ -1440,7 +1475,7 @@ def main():
 
     if opts.pack:
         os.makedirs(os.path.dirname(os.path.abspath(opts.pack)), exist_ok=True)
-        cmd = [sys.executable, "-I", SHPACK]
+        cmd = [sys.executable, "-I", "-X", "utf8", SHPACK]
         if opts.part_mib:
             cmd += ["--part-mib", opts.part_mib]
         if opts.fix_pack:
@@ -1456,7 +1491,8 @@ def main():
     # Everything written to the disk now: a machine that stops soon after
     # (WSL shutting down when its last program ends) would otherwise lose
     # the newest files and leave them empty.
-    os.sync()
+    if hasattr(os, "sync"):
+        os.sync()
     return 0 if tot["ok"] == sum(tot.values()) else 1
 
 

@@ -81,17 +81,23 @@ else()
     set(O2N_RES "${CMAKE_BINARY_DIR}/resources")
 endif()
 set(O2N_RES_STAMP "${CMAKE_BINARY_DIR}/resources.stamp")
+set(O2N_I18N_FILE o2n.json)
+include(i18n.cmake)
+set(O2N_LICENSE_PARTS settings)
+if(PLATFORM_DESKTOP AND MINGW)
+    list(APPEND O2N_LICENSE_PARTS windows-mingw)
+endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 file(GLOB O2N_LICENSE_TEXTS CONFIGURE_DEPENDS "${O2N_ROOT}/third_party/licenses/*.txt")
 list(APPEND O2N_LICENSE_TEXTS "${O2N_ROOT}/scripts/collect-licenses.py")
 set(O2N_RES_COMMANDS
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${BOREALIS_DIR}/resources/i18n/en-US" "${O2N_RES}/i18n/en-US"
+    ${O2N_I18N_COMMANDS}
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${BOREALIS_DIR}/resources/material" "${O2N_RES}/material"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${BOREALIS_DIR}/resources/img/sys" "${O2N_RES}/img/sys"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/res" "${O2N_RES}"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/res/img" "${O2N_RES}/img"
     # The licences of what the NRO contains, with their index
     # (scripts/collect-licenses.py, docs/licences.md).
-    COMMAND "${Python3_EXECUTABLE}" -I "${O2N_ROOT}/scripts/collect-licenses.py" settings
+    COMMAND "${Python3_EXECUTABLE}" -I "${O2N_ROOT}/scripts/collect-licenses.py" ${O2N_LICENSE_PARTS}
             --out "${O2N_RES}/licenses")
 file(GLOB_RECURSE O2N_OWN_RES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/*")
 if(PLATFORM_DESKTOP)
@@ -103,7 +109,7 @@ endif()
 add_custom_command(OUTPUT "${O2N_RES_STAMP}"
     ${O2N_RES_COMMANDS}
     COMMAND ${CMAKE_COMMAND} -E touch "${O2N_RES_STAMP}"
-    DEPENDS ${O2N_OWN_RES} ${O2N_LICENSE_TEXTS}
+    DEPENDS ${O2N_OWN_RES} ${O2N_LICENSE_TEXTS} ${O2N_TRANSLATIONS}
     COMMENT "Assembling the settings app's resources")
 add_custom_target(o2n_settings_resources DEPENDS "${O2N_RES_STAMP}")
 if(PLATFORM_SWITCH)
@@ -113,6 +119,7 @@ endif()
 # --- the app ----------------------------------------------------------------
 set(O2N_UI_SOURCES
     main.cpp
+    i18n.cpp
     kit.cpp
     games.cpp
     game_tab.cpp
@@ -132,6 +139,11 @@ target_compile_options(o2n-settings PRIVATE -ffunction-sections -fdata-sections 
 target_link_libraries(o2n-settings PRIVATE borealis o2n_common)
 if(PLATFORM_DESKTOP)
     target_compile_definitions(o2n-settings PRIVATE O2N_UI_DESKTOP=1)
+    if(WIN32)
+        set_target_properties(o2n-settings PROPERTIES OUTPUT_NAME Ounce2NX)
+        include("${O2N_ROOT}/src/desktop-windows.cmake")
+        o2n_desktop_windows(o2n-settings ON)
+    endif()
 else()
     set(O2N_ICON "${CMAKE_CURRENT_SOURCE_DIR}/icon.jpg")
     add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/Ounce2NX.nro"

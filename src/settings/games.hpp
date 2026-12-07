@@ -27,6 +27,8 @@ struct Game
 
 std::string root();
 std::string logDir();
+std::string loadUiLanguage();
+bool saveUiLanguage(const std::string& language);
 
 // Reads the game list again from the SD card.
 void loadGames();

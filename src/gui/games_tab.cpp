@@ -1,6 +1,8 @@
 // Games: the game profiles of the checkout, and for one game the steps from
 // its dump to a title on the console. Every step stays open; the one to do
 // now has the page's one primary button.
+#include "i18n.hpp"
+
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -22,6 +24,8 @@
 
 namespace o2n::gui
 {
+using ui::tr;
+using ui::trf;
 namespace
 {
 using namespace o2n::desk;
@@ -148,7 +152,7 @@ void pickedIcon(const std::string& folder, const std::string& path)
         return;
     }
     std::string key        = "set:" + folder + ":icon";
-    unsigned long long run = beginLocalTask(key, "Converting the picture…");
+    unsigned long long run = beginLocalTask(key, tr("gui/games/convert_icon"));
     if (!run) {
         return;
     }
@@ -158,7 +162,8 @@ void pickedIcon(const std::string& folder, const std::string& path)
         std::string why;
         std::string file = icon::fileFor(path, dir, folder, keep, why);
         brls::sync([folder, key, run, file, why] {
-            if (endLocalTask(key, run, file.empty() ? "bad_icon" : "", why) && !file.empty()) {
+            std::string error = file.empty() ? trf("gui/games/icon_failed", why) : "";
+            if (endLocalTask(key, run, file.empty() ? "bad_icon" : "", error) && !file.empty()) {
                 setLocal(folder, "icon", file);
             }
         });
@@ -236,19 +241,19 @@ std::string latest(const std::vector<std::string>& keys)
 std::string stepName(const std::string& id, const std::string& fallback)
 {
     if (id == "dump") {
-        return "Game dump";
+        return tr("gui/games/dump");
     }
     if (id == "nsp") {
-        return "Title (NSP)";
+        return tr("gui/games/title");
     }
     if (id == "modules") {
-        return "Game modules";
+        return tr("gui/games/modules");
     }
     if (id == "shaders") {
-        return "Shader pack";
+        return tr("gui/games/shaders");
     }
     if (id == "copy") {
-        return "Copy to the console";
+        return tr("gui/games/copy");
     }
     return fallback;
 }
@@ -283,7 +288,7 @@ std::string version(const json::Value& game)
         return "";
     }
     long long v = (long long)game["version"].num();
-    return v == 0 ? "Base game" : "Update " + std::to_string(v);
+    return v == 0 ? tr("gui/games/base") : trf("gui/games/update", v);
 }
 
 const json::Value* findStep(const json::Value& st, const std::string& id)
@@ -311,23 +316,52 @@ std::string whenText(double t)
     std::time_t now = std::time(nullptr);
     double d        = std::difftime(now, (std::time_t)t);
     if (d < 90) {
-        return "just now";
+        return tr("gui/games/just_now");
     }
     if (d < 3600) {
-        return std::to_string((int)(d / 60)) + " min ago";
+        return trf("gui/games/minutes_ago", (int)(d / 60));
     }
     if (d < 86400) {
         int h = (int)(d / 3600);
-        return std::to_string(h) + (h == 1 ? " hour ago" : " hours ago");
+        return h == 1 ? trf("gui/games/hour_ago", h) : trf("gui/games/hours_ago", h);
     }
     std::time_t tt = (std::time_t)t;
     char b[32];
     std::strftime(b, sizeof(b), "%Y-%m-%d", std::localtime(&tt));
-    return std::string("on ") + b;
+    return trf("gui/games/copy_date", b);
 }
 
 // The engine's copy record for the game: each part copied, changed since,
 // never copied, or missing (nothing to copy yet).
+void appendSentence(std::string& line, const std::string& next)
+{
+    line = line.empty() ? next : trf("gui/games/line_sentence", line, next);
+}
+
+std::string copyPartName(const json::Value& part)
+{
+    std::string id = part["id"].str();
+    if (id == "code") {
+        return tr("gui/games/part_code");
+    }
+    if (id == "title") {
+        return tr("gui/games/title");
+    }
+    if (id == "ini") {
+        return tr("gui/games/part_ini");
+    }
+    if (id == "romfs") {
+        return tr("gui/games/part_romfs");
+    }
+    if (id == "pack") {
+        return tr("gui/games/part_shaders");
+    }
+    if (id == "movies") {
+        return tr("gui/games/movies");
+    }
+    return part["title"].str();
+}
+
 struct CopyState
 {
     bool known = false; // the engine records copies (protocol 1.2)
@@ -358,7 +392,7 @@ CopyState copyState(const json::Value& st)
             }
         }
         if (s == "changed" || s == "removed") {
-            c.stale.push_back(parts[i]["title"].str());
+            c.stale.push_back(copyPartName(parts[i]));
         }
         if ((s == "never" || s == "changed" || s == "removed") && id != "title") {
             c.sendable++;
@@ -609,9 +643,14 @@ void loadIcon(brls::Image* img, const std::string& path, std::string& stamp)
 {
     std::string now;
     std::error_code ec;
+#ifdef _WIN32
+    const auto iconPath = std::filesystem::u8path(path);
+#else
+    const auto& iconPath = path;
+#endif
     if (!path.empty()) {
-        auto sz = std::filesystem::file_size(path, ec);
-        auto mt = std::filesystem::last_write_time(path, ec);
+        auto sz = std::filesystem::file_size(iconPath, ec);
+        auto mt = std::filesystem::last_write_time(iconPath, ec);
         if (!ec) {
             now = path + ":" + std::to_string(sz) + ":" +
                   std::to_string((long long)mt.time_since_epoch().count());
@@ -620,7 +659,7 @@ void loadIcon(brls::Image* img, const std::string& path, std::string& stamp)
     if (now != stamp) {
         stamp = now;
         if (!now.empty()) {
-            std::ifstream f(path, std::ios::binary);
+            std::ifstream f(iconPath, std::ios::binary);
             std::vector<unsigned char> data((std::istreambuf_iterator<char>(f)),
                                             std::istreambuf_iterator<char>());
             img->setImageFromMem(data.data(), (int)data.size());
@@ -815,7 +854,7 @@ class GamesTab : public brls::Box
             scroller->setContentOffsetY(0, false);
         }
         // The name from the list until the game's state is read.
-        std::string name = folder.empty() ? "Games" : folder;
+        std::string name = folder.empty() ? tr("gui/app/games") : folder;
         const json::Value& games = task("games").result["games"];
         for (size_t i = 0; i < games.size(); i++) {
             if (games[i]["folder"].str() == folder) {
@@ -826,11 +865,11 @@ class GamesTab : public brls::Box
         if (!folder.empty()) {
             goBack = [this] { showGame(""); };
         }
-        PageHead h = pageHead(header, name, !folder.empty(), goBack, "Games");
+        PageHead h = pageHead(header, name, !folder.empty(), goBack, tr("gui/app/games"));
         title      = h.title;
         meta       = h.meta;
         brls::View* back = h.back;
-        refresh = button("Refresh", Kind::Secondary, [this] {
+        refresh = button(tr("gui/setup/refresh"), Kind::Secondary, [this] {
             // The tools too: a page waits on Setup's checks (ffmpeg for
             // the movies, the keyset for the title).
             refreshDoctor();
@@ -844,7 +883,7 @@ class GamesTab : public brls::Box
         // before its first answer.
         addGame = nullptr;
         if (folder.empty()) {
-            addGame = button("New game…", Kind::Secondary, [] { startNewGame(); });
+            addGame = button(tr("gui/games/new_game_button"), Kind::Secondary, [] { startNewGame(); });
             addGame->setMarginRight(gap::s); // as the Activity page's buttons
             showIf(addGame, canAddGames());
             h.actions->addView(addGame);
@@ -861,7 +900,7 @@ class GamesTab : public brls::Box
                 refreshGame(folder);
             }
         }
-        // With the keyboard, focus stays in the page: on "Games" after
+        // With the keyboard, focus stays in the page: on tr("gui/app/games") after
         // opening a game, on the game's row after coming back.
         if (focusVisible()) {
             brls::View* to = back;
@@ -991,34 +1030,34 @@ class GamesTab : public brls::Box
                 r.status->setTextColor(tc);
             };
             if (s.running && !s.ran) {
-                status(false, color::text3(), "Checking…", color::text3());
+                status(false, color::text3(), tr("gui/setup/checking"), color::text3());
             } else if (copying) {
-                status(true, color::accent(), "Copying", color::text());
+                status(true, color::accent(), tr("gui/games/copying"), color::text());
             } else if (watch.running) {
-                status(true, color::accent(), "Building shaders", color::text());
-                line += (line.empty() ? "" : ". ") + progressText(watch);
+                status(true, color::accent(), tr("gui/games/building_shaders"), color::text());
+                appendSentence(line, progressText(watch));
             } else if (s.ran && !s.ok) {
-                status(true, color::bad(), "Problem", color::text());
+                status(true, color::bad(), tr("gui/games/problem"), color::text());
                 line = tidy(sentence(s.error));
             } else if (total && done == total && copy.all) {
-                status(true, color::ok(), "Copied", color::text());
+                status(true, color::ok(), tr("gui/games/copied"), color::text());
             } else if (total && done == total && copy.any) {
-                status(true, color::warn(), "Copy again", color::text());
+                status(true, color::warn(), tr("gui/games/copy_again"), color::text());
                 std::string what;
                 for (const auto& p : copy.stale) {
-                    what += (what.empty() ? "" : ", ") + p;
+                    what = what.empty() ? p : trf("gui/app/join_items", what, p);
                 }
-                line += what.empty() ? ""
-                                     : (line.empty() ? "" : ". ") + std::string("Changed since the copy: ") +
-                                           what + ".";
+                if (!what.empty()) {
+                    appendSentence(line, trf("gui/games/changed_list", what));
+                }
             } else if (total && done == total) {
-                status(true, color::accent(), "Ready to copy", color::text());
+                status(true, color::accent(), tr("gui/games/ready_to_copy"), color::text());
             } else if (total) {
                 // The copy is the last step of each game.
                 status(false, color::text3(),
-                       std::to_string(done) + " of " + std::to_string(total + 1) + " done",
+                       trf("gui/games/steps_done", done, total + 1),
                        color::text2());
-                line += (line.empty() ? "Next: " : ". Next: ") + next;
+                appendSentence(line, trf("gui/games/next", next));
             }
             if (s.ran || watch.running) {
                 // A space keeps the line's height (and the row's).
@@ -1033,21 +1072,21 @@ class GamesTab : public brls::Box
         clear(body);
         if (t.ran && !t.ok && t.code == "no_repo") {
             // The first start: not an error.
-            notice("No checkout yet",
-                   "Choose the folder of an Ounce2NX clone under Setup.",
-                   color::text(), button("Open Setup", Kind::Primary, [] { goTo(Screen::Setup); }));
+            notice(tr("gui/games/no_checkout"),
+                   tr("gui/games/choose_checkout"),
+                   color::text(), button(tr("gui/console/open_setup"), Kind::Primary, [] { goTo(Screen::Setup); }));
             return;
         }
         if (t.ran && !t.ok) {
-            notice("The games could not be read", errorText(t), color::bad(),
-                   button("Open Setup", Kind::Secondary, [] { goTo(Screen::Setup); }));
+            notice(tr("gui/games/list_failed"), errorText(t), color::bad(),
+                   button(tr("gui/console/open_setup"), Kind::Secondary, [] { goTo(Screen::Setup); }));
             return;
         }
         if (games.size() == 0) {
             if (t.running || !t.ran) {
-                notice("Reading the games…", "", color::text2());
+                notice(tr("gui/games/reading_games"), "", color::text2());
             } else {
-                notice("No games", "This checkout has no game profiles in games/ (docs/profile.md).",
+                notice(tr("gui/games/no_games"), tr("gui/games/no_profiles"),
                        color::text());
             }
             return;
@@ -1175,7 +1214,7 @@ class GamesTab : public brls::Box
         if (st.has("game")) {
             title->setText(st["game"]["name"].str(open));
             std::string ver = version(st["game"]);
-            meta->setText((ver.empty() ? "" : ver + "      ") + "Profile games/" + open);
+            meta->setText((ver.empty() ? "" : ver + "      ") + trf("gui/games/profile", open));
         }
         std::string now = currentStep(st);
         for (auto& s : steps) {
@@ -1219,11 +1258,11 @@ class GamesTab : public brls::Box
             }
         }
         // Why the button waits, if it does.
-        std::string why = !stepDone(st, "dump")                     ? "Needs the dump."
-                          : mods && (*mods)["status"].str() != "done" ? "Needs the game's modules."
-                          : !ffmpeg.empty() && ffmpeg != "ok"         ? "Needs ffmpeg with VP9 (Setup)."
+        std::string why = !stepDone(st, "dump")                     ? tr("gui/games/needs_dump")
+                          : mods && (*mods)["status"].str() != "done" ? tr("gui/games/needs_modules")
+                          : !ffmpeg.empty() && ffmpeg != "ok"         ? tr("gui/games/needs_ffmpeg")
                                                                       : "";
-        s.buttons[0]->setLabel(pack.empty() ? "Re-encode movies" : "Re-encode again");
+        s.buttons[0]->setLabel(pack.empty() ? tr("gui/setup/movies_group") : tr("gui/games/encode_again"));
         enable(s.buttons[0], !busy && why.empty());
         if (!pack.empty()) {
             showPath = dirName(pack);
@@ -1233,13 +1272,14 @@ class GamesTab : public brls::Box
             packLine = homeShort(pack);
             const json::Value& made = st["game"]["movie_pack_made"];
             if (made.has("size")) {
-                packLine += " (" + made["size"].str() + ", " +
-                            (made["fps"].str() == "original" ? "original fps" : made["fps"].str() + " fps") +
-                            ")";
+                std::string rate = made["fps"].str();
+                packLine = trf("gui/games/movie_pack_info", packLine, made["size"].str(),
+                               rate == "original" ? tr("gui/games/original_fps")
+                                                  : trf("gui/games/fps", rate));
             }
         }
         // The status line: progress, then the result. A failure says it
-        // under it; a stop without a pack says "Stopped.".
+        // under it; a stop without a pack says tr("gui/console/stopped").
         noteColor = color::text2();
         bool own  = &t == &task(s.task); // the re-encode's result, not a saved choice's
         if (busy || failed) {
@@ -1249,12 +1289,12 @@ class GamesTab : public brls::Box
             note = packLine; // with a pack, its line says what stays
         } else if (own && t.ran && t.ok && t.result["count"].num() == 0 &&
                    t.result.has("movies") && t.result["movies"].num() == 0) {
-            note = "This game has no movies.";
+            note = tr("gui/games/no_movies");
         } else if (own && t.ran && t.ok && t.result["count"].num() == 0) {
             std::string rs = t.result.has("size") ? t.result["size"].str() : size;
             std::string rf = t.result.has("fps") ? t.result["fps"].str() : fps;
-            note = "No movie larger than " + rs +
-                   (rf == "original" ? std::string(".") : " or faster than " + rf + " fps.");
+            note = rf == "original" ? trf("gui/games/no_big_movie", rs)
+                                    : trf("gui/games/no_movie_to_encode", rs, rf);
         } else {
             note = packLine;
         }
@@ -1293,7 +1333,7 @@ class GamesTab : public brls::Box
         std::string key;
         for (size_t i = 0; i < ch.size(); i++) {
             long long v = (long long)ch[i]["version"].num();
-            labels.push_back(v == 0 ? "Base game" : "Update " + std::to_string(v));
+            labels.push_back(v == 0 ? tr("gui/games/base") : trf("gui/games/update", v));
             paths.push_back(ch[i]["exefs"].str());
             key += paths.back() + "\n";
         }
@@ -1329,11 +1369,11 @@ class GamesTab : public brls::Box
         forgetSections();
         clear(body);
         if (t.ran && !t.ok) {
-            notice("This game's state could not be read", errorText(t), color::bad());
+            notice(tr("gui/games/state_failed"), errorText(t), color::bad());
             return;
         }
         if (!st["steps"].size()) {
-            notice("Reading the game…", "", color::text2());
+            notice(tr("gui/games/reading_game"), "", color::text2());
             return;
         }
         // The steps on one line: the engine's, the handheld clocks before
@@ -1355,20 +1395,20 @@ class GamesTab : public brls::Box
         for (size_t i = 0; i < st["steps"].size(); i++) {
             std::string id = st["steps"][i]["id"].str();
             if (id == "nsp" && clocksStep) {
-                order.push_back({ "clocks", "Handheld clocks" });
+                order.push_back({ "clocks", tr("gui/games/clocks") });
                 clocksStep = false;
             }
             order.push_back({ id, stepName(id, st["steps"][i]["title"].str()) });
             if (id == "shaders" && moviesStep) {
-                order.push_back({ "movies", "Movie pack" });
+                order.push_back({ "movies", tr("gui/games/movies") });
                 moviesStep = false;
             }
         }
         if (clocksStep) {
-            order.push_back({ "clocks", "Handheld clocks" });
+            order.push_back({ "clocks", tr("gui/games/clocks") });
         }
         if (moviesStep) {
-            order.push_back({ "movies", "Movie pack" });
+            order.push_back({ "movies", tr("gui/games/movies") });
         }
         order.push_back({ "copy", stepName("copy", "") });
         int n = 0;
@@ -1462,7 +1502,7 @@ class GamesTab : public brls::Box
                 s.lines.push_back(listLine(" "));
                 s.content->addView(s.lines.back().box);
             }
-            s.lines[0].button = button("Copy to the console", Kind::Secondary, [this, folder] {
+            s.lines[0].button = button(tr("gui/games/copy"), Kind::Secondary, [this, folder] {
                 const json::Value& st = task("state:" + folder).result;
                 if (needsConnection(st)) {
                     goTo(Screen::Console);
@@ -1475,14 +1515,14 @@ class GamesTab : public brls::Box
                     copyAll(folder); // an engine from before the copy record
                 }
             });
-            s.lines[2].button = button("Fetch the modules", Kind::Secondary, [folder] {
+            s.lines[2].button = button(tr("gui/games/fetch_modules"), Kind::Secondary, [folder] {
                 startTask("pull:" + folder + ":modules", { "pull", folder, "modules" },
                           thenRefresh(folder));
             });
             for (int i : { 0, 2 }) {
                 s.lines[i].button->setMarginLeft(gap::l);
                 s.lines[i].box->addView(s.lines[i].button);
-                s.lines[i].stop = button("Stop", Kind::Danger, stopFor(s.stopKey, folder));
+                s.lines[i].stop = button(tr("gui/setup/stop"), Kind::Danger, stopFor(s.stopKey, folder));
                 s.lines[i].stop->setMarginLeft(gap::l);
                 s.lines[i].stop->setVisibility(brls::Visibility::GONE);
                 s.lines[i].box->addView(s.lines[i].stop);
@@ -1502,13 +1542,13 @@ class GamesTab : public brls::Box
         }
         if (id == "dump") {
             s.field = pathField(
-                dumpFolders() ? "Your dump's folder" : "The exefs folder of your dump",
+                dumpFolders() ? tr("gui/games/dump_folder") : tr("gui/games/dump_exefs_field"),
                 [this](std::function<void(const std::string&)> done) {
                     // Opens where the dump chosen now is.
                     const json::Value& game = task("state:" + open).result["game"];
                     std::string root        = game["dump_root"].str();
                     std::string at          = root.empty() ? game["local"]["exefs"].str() : root;
-                    pickFolder(dumpFolders() ? "Your dump's folder" : "Your dump's exefs folder", at,
+                    pickFolder(dumpFolders() ? tr("gui/games/dump_folder") : tr("gui/games/dump_exefs_picker"), at,
                                done);
                 },
                 [folder](const std::string& p) { pickedDump(folder, p); });
@@ -1520,12 +1560,12 @@ class GamesTab : public brls::Box
             versionBox->setVisibility(brls::Visibility::GONE);
             s.content->addView(versionBox);
             s.task     = "set:" + folder + ":exefs";
-            s.busyText = "Checking the dump…";
+            s.busyText = tr("gui/games/checking_dump");
         }
         if (id == "clocks") {
             // One choice per game, in local.ini; the copy takes it to the
             // console in the game's settings file.
-            clocks = new Segmented({ "Retail Performance", "Performance RAM 1600", "System Default" },
+            clocks = new Segmented({ tr("gui/games/retail_performance"), tr("gui/games/ram_1600"), tr("gui/games/system_default") },
                                    0, [folder](int i) {
                                        setLocal(folder, "handheld_clocks",
                                                 i == 0 ? "retail" : clockIds()[i]);
@@ -1542,7 +1582,7 @@ class GamesTab : public brls::Box
             movieSize->setAlignSelf(brls::AlignSelf::FLEX_START);
             movieSize->setMarginTop(gap::xs);
             s.content->addView(movieSize);
-            movieFps = new Segmented({ "30 fps", "Original fps" }, 0, [folder](int i) {
+            movieFps = new Segmented({ trf("gui/games/fps", 30), tr("gui/games/original_rate") }, 0, [folder](int i) {
                 setLocal(folder, "movie_fps", i == 0 ? "30" : "original");
             });
             movieFps->setAlignSelf(brls::AlignSelf::FLEX_START);
@@ -1561,18 +1601,18 @@ class GamesTab : public brls::Box
                                                      : 2;
         s.buttonRow = new ButtonRow(cells);
         s.buttonRow->setMarginTop(gap::m);
-        s.stop = button("Stop", Kind::Danger, stopFor(s.stopKey, folder));
+        s.stop = button(tr("gui/setup/stop"), Kind::Danger, stopFor(s.stopKey, folder));
         s.stop->setVisibility(brls::Visibility::GONE);
         s.buttonRow->add(s.stop);
         bool console = id == "copy";
-        s.setup = button(console ? "Open Console" : "Open Setup", Kind::Secondary,
+        s.setup = button(console ? tr("gui/setup/open_console") : tr("gui/console/open_setup"), Kind::Secondary,
                          [console] { goTo(console ? Screen::Console : Screen::Setup); });
         s.buttonRow->add(s.setup);
         if (id == "nsp") {
-            addButton(s, "Build the title", Kind::Primary, [folder] {
+            addButton(s, tr("gui/games/build_title"), Kind::Primary, [folder] {
                 startTask("nsp:" + folder, { "build-nsp", folder }, thenRefresh(folder));
             });
-            addButton(s, "Choose an icon…", Kind::Secondary, [this, folder] {
+            addButton(s, tr("gui/games/choose_icon"), Kind::Secondary, [this, folder] {
                 // Opens where the icon chosen now is; for one the app made,
                 // at the dump's folder (where a dump's own icon often is).
                 const json::Value& game = task("state:" + open).result["game"];
@@ -1583,24 +1623,24 @@ class GamesTab : public brls::Box
                         at = game["local"]["exefs"].str();
                     }
                 }
-                pickFile("The home-screen icon", at,
-                         { "Picture", "*.jpg *.jpeg *.png *.bmp *.gif *.psd *.JPG *.JPEG *.PNG *.BMP "
+                pickFile(tr("gui/games/icon_picker"), at,
+                         { tr("gui/games/picture"), "*.jpg *.jpeg *.png *.bmp *.gif *.psd *.JPG *.JPEG *.PNG *.BMP "
                                       "*.GIF *.PSD" },
                          [folder](const std::string& p) { pickedIcon(folder, p); });
             });
-            s.remove = button("Remove the icon", Kind::Secondary,
+            s.remove = button(tr("gui/games/remove_icon"), Kind::Secondary,
                               [folder] { setLocal(folder, "icon", ""); });
             s.buttonRow->add(s.remove);
             s.task     = "nsp:" + folder;
-            s.busyText = "Building the title…";
+            s.busyText = tr("gui/games/building_title");
         } else if (nups) {
-            addButton(s, "Extract a NUP…", Kind::Secondary, [this, folder] {
+            addButton(s, tr("gui/games/extract_nup"), Kind::Secondary, [this, folder] {
                 // Where the last NUP was, else next to the dump.
                 const std::string& last = lastNups()[folder].nup;
                 std::string at = dirName(last.empty()
                                              ? task("state:" + open).result["game"]["local"]["exefs"].str()
                                              : last);
-                pickFile("Your dump's NUP file", at, { "NUP file", "*.nup" },
+                pickFile(tr("gui/games/nup_picker"), at, { tr("gui/games/nup_file"), "*.nup" },
                          [folder](const std::string& p) {
                              if (!p.empty()) {
                                  extractNup(folder, p, "");
@@ -1609,7 +1649,7 @@ class GamesTab : public brls::Box
             });
             // After a stop it goes on; after a failure another folder may
             // help (no room, one there, or one that cannot be written).
-            addButton(s, "Extract to…", Kind::Secondary, [folder] {
+            addButton(s, tr("gui/games/extract_to"), Kind::Secondary, [folder] {
                 NupRun last = lastNups()[folder];
                 if (last.nup.empty()) {
                     return;
@@ -1618,34 +1658,34 @@ class GamesTab : public brls::Box
                     extractNup(folder, last.nup, last.parent);
                     return;
                 }
-                pickFolder("Where to extract the NUP", dirName(last.nup), [folder, last](const std::string& p) {
+                pickFolder(tr("gui/games/extract_folder"), dirName(last.nup), [folder, last](const std::string& p) {
                     if (!p.empty()) {
                         extractNup(folder, last.nup, p);
                     }
                 });
             });
         } else if (id == "modules") {
-            addButton(s, "Fetch again", Kind::Secondary, [folder] {
+            addButton(s, tr("gui/games/fetch_again"), Kind::Secondary, [folder] {
                 startTask("pull:" + folder + ":modules", { "pull", folder, "modules" },
                           thenRefresh(folder));
             });
             s.task     = "pull:" + folder + ":modules";
-            s.busyText = "Fetching the modules…";
+            s.busyText = tr("gui/games/fetching_modules");
         } else if (id == "shaders") {
-            addButton(s, "Build the pack", Kind::Primary, [folder] { buildShaders(folder); });
-            addButton(s, "Choose a pack…", Kind::Secondary, [this, folder] {
+            addButton(s, tr("gui/games/build_pack"), Kind::Primary, [folder] { buildShaders(folder); });
+            addButton(s, tr("gui/games/choose_pack"), Kind::Secondary, [this, folder] {
                 const json::Value& st = task("state:" + open).result;
                 std::string at        = st["game"]["local"]["shader_pack"].str();
-                pickFile("The game's shader pack", at.empty() ? st["work"].str() : at,
-                         { "Shader pack", "*.pack" },
+                pickFile(tr("gui/games/pack_picker"), at.empty() ? st["work"].str() : at,
+                         { tr("gui/games/shaders"), "*.pack" },
                          [folder](const std::string& p) { pickedLocal(folder, "shader_pack", p); });
             });
             // Where the pack is built (about 25 GB): a roomy drive.
-            s.work = button("Change the work folder…", Kind::Secondary, [folder] {
+            s.work = button(tr("gui/games/work_folder"), Kind::Secondary, [folder] {
                 std::string at = settings().work.empty()
                                      ? dirName(task("state:" + folder).result["work"].str())
                                      : settings().work;
-                pickFolder("Where shader packs are built", at, [folder](const std::string& p) {
+                pickFolder(tr("gui/setup/work_folder"), at, [folder](const std::string& p) {
                     if (!p.empty()) {
                         settings().work = p;
                         saveSettings();
@@ -1656,26 +1696,26 @@ class GamesTab : public brls::Box
             });
             s.buttonRow->add(s.work);
             s.task     = "watch:" + folder;
-            s.busyText = "Building…";
+            s.busyText = tr("gui/games/building");
         } else if (id == "movies") {
-            addButton(s, "Re-encode movies", Kind::Secondary, [folder] {
+            addButton(s, tr("gui/setup/movies_group"), Kind::Secondary, [folder] {
                 startTask("movies:" + folder, { "movies", folder }, thenRefresh(folder));
             });
             s.task = "movies:" + folder;
         } else if (id == "copy") {
-            addButton(s, "Copy what changed", Kind::Primary, [this, folder] {
+            addButton(s, tr("gui/games/copy_changes"), Kind::Primary, [this, folder] {
                 copyFroms()[folder] = "copy";
                 copyChanged(folder);
             });
-            addButton(s, "Copy everything again", Kind::Secondary, [this, folder] {
+            addButton(s, tr("gui/games/copy_all"), Kind::Secondary, [this, folder] {
                 copyFroms()[folder] = "copy";
                 copyAll(folder);
             });
             s.task     = "push:" + folder;
-            s.busyText = "Copying…";
+            s.busyText = tr("gui/games/copying_now");
         }
         auto showPath = s.showPath;
-        s.show = button(id == "shaders" ? "Show the work folder" : "Show in folder", Kind::Secondary,
+        s.show = button(id == "shaders" ? tr("gui/games/show_work") : tr("gui/console/show_folder"), Kind::Secondary,
                         [showPath] { openFolder(*showPath); });
         s.buttonRow->add(s.show);
         if (cells == 0) {
@@ -1762,21 +1802,20 @@ class GamesTab : public brls::Box
     {
         const json::Value& r = task(key).result;
         if (r.has("pushed") && r["pushed"].size() == 0) {
-            return "Nothing to copy.";
+            return tr("gui/games/nothing_to_copy");
         }
         // Copy everything ends with the game data; the title went with the
         // game just before.
         const json::Value& g = task(copyKeys(open)[1]).result;
         bool chain = key == copyKeys(open)[2];
-        std::string s = "Copied.";
+        std::string s = tr("gui/console/copied");
         if (r["reinstall"].truthy() || (chain && g["reinstall"].truthy())) {
             bool first = r["first_title"].truthy() || (chain && g["first_title"].truthy());
-            s += " Install " + nsp + (first ? "" : " again") +
-                 " on the console (from /switch/ounce2nx/install).";
+            s += ' ' + (first ? trf("gui/games/install", nsp)
+                              : trf("gui/games/reinstall", nsp));
         }
         if (r["icon_changed"].truthy() || (chain && g["icon_changed"].truthy())) {
-            s += " Icon changed: empty the icon cache (settings app, System), then restart the "
-                 "console.";
+            s += ' ' + tr("gui/games/icon_changed");
         }
         return s;
     }
@@ -1802,7 +1841,7 @@ class GamesTab : public brls::Box
         bool card = cardBusy(); // one card task at a time
         std::string detail, note, showPath;
         NVGcolor noteColor = color::ok();
-        std::string waits;   // a passing wait, in the status line ("SD card busy.")
+        std::string waits;   // a passing wait, in the status line (tr("gui/console/busy"))
         std::string warning; // after the progress ("Little free space.")
         const json::Value& local = st["game"]["local"];
         std::string nsp = st["game"]["name"].str(open) + ".nsp";
@@ -1825,22 +1864,22 @@ class GamesTab : public brls::Box
             blocked = noConsole;
             primary = isNow && !done && !blocked ? 0 : -1;
             if (!copy.known) {
-                detail = "This checkout does not record copies.";
+                detail = tr("gui/games/no_copy_history");
             } else if (!canCopy && !copy.any && !copy.sendable) {
-                detail = "After the title.";
+                detail = tr("gui/games/after_title");
             } else if (!canCopy && copy.any) {
                 // What changed can go; all of it waits (the dim button).
-                detail = "Copying everything needs the title.";
+                detail = tr("gui/games/copy_all_needs_title");
             } else if (canCopy && !stepDone(st, "dump")) {
-                detail = "Code and data need the dump.";
+                detail = tr("gui/games/needs_dump_for_data");
             }
             if (noConsole) {
-                detail += std::string(detail.empty() ? "" : "\n") + "Needs the console connection.";
+                detail += std::string(detail.empty() ? "" : "\n") + tr("gui/games/needs_connection");
             } else if (card && !busy) {
-                waits = "SD card busy.";
+                waits = tr("gui/console/busy");
             }
             fillParts(s, st);
-            s.buttons[0]->setLabel(copy.any ? "Copy what changed" : "Copy to the console");
+            s.buttons[0]->setLabel(copy.any ? tr("gui/games/copy_changes") : tr("gui/games/copy"));
             // A new pack or settings file can go without a title. With
             // everything copied it stays on: another SD card gets it all
             // (the engine finds out), the same one hears "Nothing to copy."
@@ -1850,7 +1889,7 @@ class GamesTab : public brls::Box
             want[0] = copy.known;
             want[1] = copy.any || !copy.known;
             if (!copy.known) {
-                s.buttons[1]->setLabel("Copy to the console");
+                s.buttons[1]->setLabel(tr("gui/games/copy"));
                 primary = isNow && !blocked ? 1 : -1;
             }
             if (t.ran && t.ok && !busy && !hidden) {
@@ -1866,7 +1905,7 @@ class GamesTab : public brls::Box
             done  = !local["movie_pack"].str().empty();
             ready = fillMovies(s, st, t, busy, failed, stopped, note, noteColor, showPath);
         } else if (step) {
-            detail = tidy((*step)["detail"].str());
+            detail = tidy(backendDetail((*step)["detail"].str()));
             if (s.id == "dump") {
                 std::string exefs = local["exefs"].str();
                 std::string root  = dumpFolders() ? st["game"]["dump_root"].str() : "";
@@ -1890,13 +1929,13 @@ class GamesTab : public brls::Box
                 }
                 fillVersions(st, exefs, wait);
                 if (done && root.empty()) {
-                    detail   = "The exefs folder of your dump; its romfs folder is next to it.";
+                    detail   = tr("gui/games/dump_exefs_help");
                     showPath = dirName(exefs);
                 } else if (done) {
                     // base/exefs or updates/<version>/exefs of the dump folder.
                     std::string ver = baseName(dirName(exefs));
-                    detail   = (ver == "base" ? std::string("The base game") : "Update " + ver) +
-                             " from your dump's folder.";
+                    detail = ver == "base" ? tr("gui/games/dump_base")
+                                           : trf("gui/games/dump_update", ver);
                     showPath = root;
                 }
                 // Browse is the step's primary action; a NUP is the other way.
@@ -1908,12 +1947,12 @@ class GamesTab : public brls::Box
                     const std::string& code = t.code;
                     bool known  = !lastNups()[open].nup.empty();
                     bool goOn   = nup && stopped && known;
-                    s.buttons[1]->setLabel(goOn ? "Continue" : "Extract to…");
+                    s.buttons[1]->setLabel(goOn ? tr("gui/games/continue") : tr("gui/games/extract_to"));
                     want[1] = goOn || (nup && failed && known &&
                                        (code == "no_room" || code == "exists" ||
                                         code == "no_write" || code == "io"));
                     if (nup && t.ran && t.ok && !busy) {
-                        note = "Extracted.";
+                        note = tr("gui/games/extracted");
                     }
                 }
             } else if (s.id == "nsp") {
@@ -1922,11 +1961,11 @@ class GamesTab : public brls::Box
                 bool building = task("build-app").running;
                 enable(s.buttons[0], !busy && !blocked && !rebuildBlocked && !building); // no dump needed
                 if (building) {
-                    waits = "Waits while Ounce2NX itself is being built under Setup.";
+                    waits = tr("gui/games/wait_build_app");
                 }
                 enable(s.buttons[1], !busy); // an icon needs no tools
-                s.buttons[0]->setLabel(done ? "Build again" : "Build the title");
-                s.buttons[1]->setLabel(icon.empty() ? "Choose an icon…" : "Change the icon…");
+                s.buttons[0]->setLabel(done ? tr("gui/games/build_again") : tr("gui/games/build_title"));
+                s.buttons[1]->setLabel(icon.empty() ? tr("gui/games/choose_icon") : tr("gui/games/change_icon"));
                 showIf(s.remove, !icon.empty());
                 enable(s.remove, !busy);
                 if (done) {
@@ -1944,11 +1983,11 @@ class GamesTab : public brls::Box
                 want[0] = done;
                 enable(s.buttons[0], !card && !noConsole);
                 if (done && noConsole) {
-                    detail += "\nNeeds the console connection.";
+                    detail += '\n' + tr("gui/games/needs_connection");
                 }
                 if (t.ran && t.ok && !busy && key == s.task) {
                     long long n = (long long)t.result["count"].num();
-                    note = "Fetched " + std::to_string(n) + (n == 1 ? " module." : " modules.");
+                    note = n == 1 ? trf("gui/games/fetched_one", n) : trf("gui/games/fetched_many", n);
                 } else if (t.ran && t.ok && !busy) {
                     note = copiedText(key, nsp);
                 }
@@ -1962,10 +2001,11 @@ class GamesTab : public brls::Box
             if (blocked || rebuildBlocked) {
                 std::string needs;
                 for (size_t i = 0; i < (*step)["needs"].size(); i++) {
-                    needs += (needs.empty() ? "" : ", ") + (*step)["needs"][i].str();
+                    auto name = checkName((*step)["needs"][i].str());
+                    needs = needs.empty() ? name : trf("gui/app/join_items", needs, name);
                 }
-                detail += (rebuildBlocked ? "\nNeeds " + needs + " (Setup)."
-                                          : "\nNeeds from Setup first: " + needs + ".");
+                detail += '\n' + (rebuildBlocked ? trf("gui/games/rebuild_needs", needs)
+                                                 : trf("gui/games/setup_needs", needs));
             }
         }
 
@@ -1983,7 +2023,7 @@ class GamesTab : public brls::Box
             s.error->set(failed ? &t : nullptr);
         }
         if (stopped && note.empty()) {
-            note      = "Stopped.";
+            note      = tr("gui/console/stopped");
             noteColor = color::text2();
         }
         if (s.id == "shaders" && busy) {
@@ -2094,7 +2134,7 @@ class GamesTab : public brls::Box
         }
         bool stopping = s.id == "shaders" && running("stop:" + open);
         enable(s.stop, !stopping);
-        s.stop->setLabel(stopping ? "Stopping…" : "Stop");
+        s.stop->setLabel(stopping ? tr("gui/games/stopping") : tr("gui/setup/stop"));
         // The row keeps its room (ButtonRow); not the modules step's while
         // its lines, with their own buttons, take the place.
         s.buttonRow->setVisibility(s.id == "clocks" || onLines ? brls::Visibility::GONE
@@ -2127,20 +2167,19 @@ class GamesTab : public brls::Box
         ListLine& r = s.lines[1];
         ListLine& f = s.lines[2];
         bool copied = copy.known && copy.game;
-        c.label->setText("Copy the game to the console.");
-        r.label->setText("On the console: install " + nsp +
-                         " (/switch/ounce2nx/install), start the game, wait a minute.");
-        f.label->setText("Fetch the modules the game saved.");
+        c.label->setText(tr("gui/games/copy_game"));
+        r.label->setText(trf("gui/games/run_game", nsp));
+        f.label->setText(tr("gui/games/get_saved_modules"));
         markLine(c, copied, isNow && !copied);
         markLine(r, false, isNow && copied);
         markLine(f, false, false);
-        std::string cs = copied              ? "Copied"
-                         : !canCopy          ? "After the dump and the title"
-                         : noConsole         ? "Set up the connection first"
-                         : copy.stale.size() ? "Changed since the copy"
+        std::string cs = copied              ? tr("gui/games/copied")
+                         : !canCopy          ? tr("gui/games/after_dump_title")
+                         : noConsole         ? tr("gui/games/connect_first")
+                         : copy.stale.size() ? tr("gui/games/changed")
                                              : "";
         lineState(c, cs, copied ? color::ok() : color::text3());
-        c.button->setLabel(noConsole ? "Open Console" : copied ? "Copy again" : "Copy to the console");
+        c.button->setLabel(noConsole ? tr("gui/setup/open_console") : copied ? tr("gui/games/copy_again") : tr("gui/games/copy"));
         c.button->setKind(isNow && !copied && canCopy ? Kind::Primary : Kind::Secondary);
         enable(c.button, canCopy && (noConsole || (!card && !busy)));
         c.button->setVisibility(copying ? brls::Visibility::GONE
@@ -2162,9 +2201,9 @@ class GamesTab : public brls::Box
         const Task& watch      = task(s.task);
         std::string work       = tidy(st["work"].str());
         bool waits             = step["waits"].size() > 0;
-        s.buttons[0]->setLabel(js == "stopped" || js == "failed" ? "Continue"
-                               : done                           ? "Build again"
-                                                                : "Build the pack");
+        s.buttons[0]->setLabel(js == "stopped" || js == "failed" ? tr("gui/games/continue")
+                               : done                           ? tr("gui/games/build_again")
+                                                                : tr("gui/games/build_pack"));
         enable(s.buttons[0], !busy && !blocked && !waits);
         enable(s.buttons[1], !busy); // a ready pack needs no tools
         if (!js.empty()) {
@@ -2173,41 +2212,40 @@ class GamesTab : public brls::Box
         // The lines here stay while a build runs (it would move the steps
         // below); what is only true for a while goes to the status line.
         if (waits && !done) {
-            detail += "\nNeeds the game's modules.";
+            detail += '\n' + tr("gui/games/needs_modules");
         }
         if (!busy && js == "stopped") {
-            passing = "Stopped.";
+            passing = tr("gui/console/stopped");
         } else if (!busy && js == "failed" && !watch.ran) {
-            detail += "\nThe last build stopped: " + tidy(job["error"].str());
+            detail += '\n' + trf("gui/games/last_build_failed", tidy(job["error"].str()));
         }
         if (job["skipped"].num() > 0) {
-            detail += "\n" + std::to_string((long long)job["skipped"].num()) +
-                      " skipped while finding shaders (" + work + "/extract/summary.txt).";
+            detail += '\n' + trf("gui/games/skipped_shaders", (long long)job["skipped"].num(), work);
         }
         if (!done) {
-            detail += "\nTakes hours and about 25 GB.";
+            detail += '\n' + tr("gui/games/shader_cost");
         }
         // The work folder: the extraction and the build; the pack goes
         // there too, or into the output folder (Setup).
         std::string target = st["pack_target"].str();
-        detail += "\nWork folder: " + work;
+        detail += '\n' + trf("gui/games/shader_work", work);
         std::string current = st["game"]["local"]["shader_pack"].str();
         if (!target.empty() && tidy(dirName(target)) != work && tidy(target) != tidy(current)) {
-            detail += "\nA new pack is written to " + tidy(target) + ".";
+            detail += '\n' + trf("gui/games/shader_target", tidy(target));
         }
         enable(s.work, !busy);
         if (done && failedShaders > 0 && !busy) {
             bool one = failedShaders == 1;
-            detail += "\n" + std::to_string(failedShaders) + (one ? " shader" : " shaders") +
-                      " failed (" + work + "/build/failed.txt).";
+            detail += '\n' + (one ? trf("gui/games/shader_failed_one", failedShaders, work)
+                                      : trf("gui/games/shader_failed_many", failedShaders, work));
         }
         // Found when the build starts: said after its progress.
         const Task& start = task("shaders:" + open);
         if (start.ok && start.result["low_space"].truthy() && busy) {
-            warning += " Little free space.";
+            warning += ' ' + tr("gui/games/low_space");
         }
         if (start.ok && start.result["low_memory"].truthy() && busy) {
-            warning += " Less than 16 GB of memory.";
+            warning += ' ' + tr("gui/games/low_memory");
         }
     }
 
@@ -2224,7 +2262,7 @@ class GamesTab : public brls::Box
             clear(s.parts);
             s.partLines.clear();
             for (size_t i = 0; i < parts.size(); i++) {
-                s.partLines.push_back(listLine(parts[i]["title"].str()));
+                s.partLines.push_back(listLine(copyPartName(parts[i])));
                 s.parts->addView(s.partLines.back().box);
             }
             if (!s.partLines.empty()) {
@@ -2238,20 +2276,20 @@ class GamesTab : public brls::Box
             std::string say;
             NVGcolor c = color::text3();
             if (stat == "copied") {
-                say = "Copied " + whenText(parts[i]["time"].num());
+                say = trf("gui/games/copied_when", whenText(parts[i]["time"].num()));
                 c    = color::ok();
                 l.mark->setIcon(glyph::CHECK, color::ok());
             } else if (stat == "changed" || stat == "removed") {
-                say = stat == "changed" ? "Changed since the copy" : "Removed since the copy";
+                say = stat == "changed" ? tr("gui/games/changed") : tr("gui/games/removed");
                 c    = color::warn();
                 l.mark->setIcon(glyph::WARN, color::warn());
             } else {
                 bool dumpSet = !st["game"]["local"]["exefs"].str().empty();
-                say = stat == "never"   ? "Not copied yet"
-                       : id == "title"   ? "Not built yet"
-                       : id == "ini"     ? "The profile cannot be read"
-                       : dumpSet         ? "Dump not found"
-                                         : "No dump chosen";
+                say = stat == "never"   ? tr("gui/games/not_copied")
+                       : id == "title"   ? tr("gui/games/not_built")
+                       : id == "ini"     ? tr("gui/games/bad_profile")
+                       : dumpSet         ? tr("gui/games/dump_missing")
+                                         : tr("gui/games/dump_not_chosen");
                 l.mark->setIcon(glyph::TODO, color::text3());
             }
             l.label->setTextColor(stat == "missing" ? color::text2() : color::text());
@@ -2287,10 +2325,10 @@ std::string nameForNup(const std::string& path)
 // opens; a NUP is extracted there, on its dump step.
 void addGame(const std::string& path, const std::string& guess, bool nup)
 {
-    ask("New game", "Its name on the home screen.", guess, "Add", [path, nup](const std::string& name) {
+    ask(tr("gui/games/new_game"), tr("gui/games/game_name_prompt"), guess, tr("gui/games/add"), [path, nup](const std::string& name) {
         startTask("new-game", { "new-game", path, name }, [path, nup](const Task& t) {
             if (!t.ok) {
-                alert("The game could not be added", errorText(t));
+                alert(tr("gui/games/add_failed"), errorText(t));
                 return;
             }
             std::string folder = t.result["folder"].str();
@@ -2317,7 +2355,7 @@ void startNewGame()
         at               = root.empty() ? "" : dirName(root);
     }
     auto folder = [at] {
-        pickFolder("The new game's dump folder", at, [](const std::string& path) {
+        pickFolder(tr("gui/games/new_dump_picker"), at, [](const std::string& path) {
             if (!path.empty()) {
                 addGame(path, nameFor(path), false);
             }
@@ -2328,16 +2366,16 @@ void startNewGame()
         return;
     }
     choose(
-        "New game", "Where is the game's dump?", "A NUP file…",
+        tr("gui/games/new_game"), tr("gui/games/dump_location_prompt"), tr("gui/games/nup_choice"),
         [at] {
-            pickFile("The new game's NUP file", at, { "NUP file", "*.nup" }, [](const std::string& path) {
+            pickFile(tr("gui/games/new_nup_picker"), at, { tr("gui/games/nup_file"), "*.nup" }, [](const std::string& path) {
                 if (path.empty()) {
                     return;
                 }
                 // The name the NUP gives, else the file's.
                 startTask("nup-info:new", { "nup-info", path }, [path](const Task& t) {
                     if (!t.ok) {
-                        alert("The game could not be added", errorText(t));
+                        alert(tr("gui/games/add_failed"), errorText(t));
                         return;
                     }
                     std::string name = t.result["name"].str();
@@ -2345,7 +2383,7 @@ void startNewGame()
                 });
             });
         },
-        "A folder…", folder);
+        tr("gui/games/folder_choice"), folder);
 }
 } // namespace
 

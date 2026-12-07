@@ -1,3 +1,5 @@
+#include "i18n.hpp"
+
 #include "pick.hpp"
 
 #include <borealis.hpp>
@@ -22,6 +24,8 @@ extern char** environ;
 
 namespace o2n::gui
 {
+using ui::tr;
+using ui::trf;
 namespace
 {
 std::atomic<bool> g_open{false};
@@ -32,7 +36,7 @@ void runPicker(const std::string& title, const std::string& start,
     // Without a system file dialog (no zenity, kdialog, ...): the path is
     // typed instead.
     if (!pickersAvailable()) {
-        desk::ask(title, "", start, "Choose", done);
+        desk::ask(title, "", start, tr("gui/picker/choose"), done);
         return;
     }
     // One picker at a time: a second click while one is open does nothing.
@@ -66,9 +70,9 @@ void pickFile(const std::string& title, const std::string& start,
 {
     runPicker(
         title, start,
-        [title, start, filters] {
+        [title, start, filters, all = tr("gui/picker/all_files")] {
             std::vector<std::string> f = filters;
-            f.push_back("All files");
+            f.push_back(all);
             f.push_back("*");
             auto r = pfd::open_file(title, start, f, pfd::opt::none).result();
             return r.empty() ? std::string() : r[0];

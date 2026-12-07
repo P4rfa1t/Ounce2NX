@@ -3,10 +3,15 @@
 // start games: every game is its own installed title on the home screen.
 #include <borealis.hpp>
 
+#ifdef _WIN32
+#include <SDL_main.h>
+#endif
+
 #include <cstdlib>
 #include <cstring>
 
 #include "games.hpp"
+#include "i18n.hpp"
 #include "kit.hpp"
 #include "screens.hpp"
 #include "script.hpp"
@@ -18,36 +23,41 @@
 
 namespace
 {
-// borealis draws labels in its default font, which on the console is the
-// Simplified Chinese system font; its punctuation and accented letters are
-// the wide CJK forms. The default name is given the Standard system font
-// instead, with the other system fonts as fallbacks. Before the first label:
-// borealis keeps the default font from its first use.
+// Borealis uses the Simplified Chinese face as its default text font.
 void useStandardFont()
 {
-    PlFontData standard;
-    if (R_FAILED(plGetSharedFontByType(&standard, PlSharedFontType_Standard))) {
+    using namespace o2n::ui;
+    int chinese = brls::Application::getFont(brls::FONT_CHINESE_SIMPLIFIED);
+    if (chinese == brls::FONT_INVALID) {
         return;
     }
+    int font = chinese;
     std::vector<int> fallbacks;
-    for (const std::string& name :
-         {brls::FONT_CHINESE_SIMPLIFIED, brls::FONT_CHINESE_SIMPLIFIED_EXT,
-          brls::FONT_CHINESE_TRADITIONAL, brls::FONT_KOREAN_REGULAR, brls::FONT_SWITCH_ICONS,
-          brls::FONT_MATERIAL_ICONS}) {
-        int handle = brls::Application::getFont(name);
-        if (handle != brls::FONT_INVALID) {
-            fallbacks.push_back(handle);
+    int extra = brls::Application::getFont(brls::FONT_CHINESE_SIMPLIFIED_EXT);
+    if (simplifiedChinese()) {
+        fallbacks = {extra, brls::Application::getFont(brls::FONT_REGULAR)};
+    } else {
+        PlFontData standard;
+        // The system owns the shared font memory and keeps it mapped.
+        if (R_FAILED(plGetSharedFontByType(&standard, PlSharedFontType_Standard)) ||
+            !brls::Application::loadFontFromMemory(brls::FONT_CHINESE_SIMPLIFIED, standard.address,
+                                                   standard.size, false)) {
+            return;
         }
+        font = brls::Application::getFont(brls::FONT_CHINESE_SIMPLIFIED);
+        fallbacks = {chinese, extra};
     }
-    // The shared font memory is the system's and stays mapped.
-    if (!brls::Application::loadFontFromMemory(brls::FONT_CHINESE_SIMPLIFIED, standard.address,
-                                               standard.size, false)) {
-        return;
+    for (const auto& name : {brls::FONT_CHINESE_TRADITIONAL, brls::FONT_KOREAN_REGULAR,
+                             brls::FONT_SWITCH_ICONS, brls::FONT_MATERIAL_ICONS,
+                             std::string("emoji")}) {
+        fallbacks.push_back(brls::Application::getFont(name));
     }
     NVGcontext* vg = brls::Application::getNVGContext();
-    int font = brls::Application::getFont(brls::FONT_CHINESE_SIMPLIFIED);
+    nvgResetFallbackFontsId(vg, font);
     for (int handle : fallbacks) {
-        nvgAddFallbackFontId(vg, font, handle);
+        if (handle >= 0 && handle != font) {
+            nvgAddFallbackFontId(vg, font, handle);
+        }
     }
 }
 }
@@ -55,6 +65,7 @@ void useStandardFont()
 
 int main(int argc, char* argv[])
 {
+    using o2n::ui::tr;
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "-d") == 0) {
             brls::Logger::setLogLevel(brls::LogLevel::LOG_DEBUG);
@@ -62,14 +73,16 @@ int main(int argc, char* argv[])
     }
     o2n::ui::loadGames();
 
-    brls::Platform::APP_LOCALE_DEFAULT = brls::LOCALE_EN_US;
+    o2n::ui::initLocale(o2n::ui::loadUiLanguage());
     if (!brls::Application::init()) {
         brls::Logger::error("borealis did not start");
         return EXIT_FAILURE;
     }
-    brls::Application::createWindow("Ounce2NX settings");
+    brls::Application::createWindow(tr("o2n/common/title"));
 #ifdef __SWITCH__
     useStandardFont();
+#else
+    o2n::ui::addDesktopFontFallbacks(brls::Application::getFont(brls::FONT_REGULAR));
 #endif
     o2n::ui::applyStyle();
     brls::Application::getPlatform()->setThemeVariant(brls::ThemeVariant::DARK);

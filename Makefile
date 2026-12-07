@@ -8,7 +8,7 @@ export DEVKITARM
 export DEVKITA64
 export PATH := $(DEVKITPRO)/tools/bin:$(DEVKITPRO)/devkitA64/bin:$(PATH)
 
-.PHONY: all app game gui shader-tools check-cave check-public clean
+.PHONY: all app game gui shader-tools check-cave check-i18n check-public clean
 
 all: app
 
@@ -40,6 +40,9 @@ shader-tools:
 CAVE_SRC := $(wildcard games/*/asm/*.s games/*/versions/*/asm/*.s)
 check-cave:
 	python3 -I scripts/o2n_cave.py --check $(CAVE_SRC) && echo "check-cave: $(words $(CAVE_SRC)) source(s) match"
+
+check-i18n:
+	python3 -I scripts/check-i18n.py
 
 # No private data, local paths or game files in the tree.
 check-public:

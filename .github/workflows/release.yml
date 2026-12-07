@@ -1,12 +1,10 @@
-# The prebuilt tools and the AppImage for a release (docs/gui.md, "Prebuilt
-# tools" and "AppImage").
+# The prebuilt tools, Linux AppImage and Windows portable bundle.
 #
 # Runs for a pushed tag v*, and by hand (Actions > release > Run workflow).
 # Pushes to branches start nothing. The results go up as workflow
 # artifacts; only a tag's run makes a release, and that one is a DRAFT:
 # nothing is public until someone publishes it.
 #
-# Linux only (Windows runs the AppImage in WSL2: docs/gui.md, "AppImage").
 # The Linux tools are built on Ubuntu 22.04, the oldest system they are for
 # (scripts/build-toolkit.py checks it).
 name: release
@@ -148,10 +146,67 @@ jobs:
           path: out/Ounce2NX-x86_64.AppImage
           if-no-files-found: error
 
+  windows:
+    needs: switch
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          update: true
+          install: >-
+            git make curl tar patch bison flex
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-python-mako
+            mingw-w64-ucrt-x86_64-python-pip
+      - uses: actions/download-artifact@v4
+        with:
+          name: switch
+          path: .
+      - name: Build Windows tools and GUI
+        run: |
+          set -euo pipefail
+          source scripts/env.sh
+          rm -f external/bin/npdmtool external/bin/nacptool
+          chmod +x scripts/build-switch-tools.sh
+          ./scripts/build-switch-tools.sh
+          ./scripts/build-hacbrewpack.sh
+          O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh
+          external/xlate/o2n_xlate.exe selftest
+          O2N_GUI_SYSTEM_SDL2=OFF ./scripts/build-gui.sh
+      - name: Package and test
+        run: |
+          set -euo pipefail
+          source scripts/env.sh
+          python3 -I scripts/build-toolkit.py --out dist
+          python3 -I scripts/build-windows-bundle.py --toolkit dist --out out
+          python3 -I scripts/test-windows-bundle.py out/Ounce2NX-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolkit-windows-x86_64
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-windows-x86_64
+          path: out/Ounce2NX-windows-x86_64.zip
+          if-no-files-found: error
+
   release:
     # Only for a tag, and only as a draft.
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [linux, appimage]
+    needs: [linux, appimage, windows]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
@@ -165,16 +220,31 @@ jobs:
         with:
           name: appimage-linux-x86_64
           path: appimage
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundle-windows-x86_64
+          path: windows
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir dist
-          for d in parts/*/; do cp "$d"*.zip dist/; done
+          for zip in parts/*/*.zip; do
+            dest="dist/${zip##*/}"
+            if [ -f "$dest" ]; then
+              if ! cmp -s "$zip" "$dest"; then
+                echo "Different release assets have the same filename: ${dest##*/}" >&2
+                exit 1
+              fi
+            else
+              cp "$zip" "$dest"
+            fi
+          done
           cp appimage/*.AppImage dist/
+          cp windows/Ounce2NX-windows-x86_64.zip dist/
           # The sums of exactly these files (each system's job wrote its own).
           (cd dist && sha256sum *.zip *.AppImage > SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
             --verify-tag --title "$GITHUB_REF_NAME" \
-            --notes "Ounce2NX $GITHUB_REF_NAME: the desktop app for Linux (AppImage) and the prebuilt tools. hacBrewPack (GPL-2.0) is built from the source in hacbrewpack-source-*.zip." \
+            --notes "Ounce2NX $GITHUB_REF_NAME includes the Linux AppImage, the portable Windows ZIP, and prebuilt toolkits for both platforms. The hacbrewpack-source ZIP contains the corresponding source for hacBrewPack (GPL-2.0)." \
             dist/*

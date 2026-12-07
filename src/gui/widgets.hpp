@@ -2,6 +2,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 #include "desk.hpp"
 #include "tasks.hpp"
@@ -13,6 +14,9 @@ std::string progressText(const Task& t);
 // 0..1; below 0 when the length is unknown.
 float progressFraction(const Task& t);
 // The home folder as ~ wherever a path in `text` starts with it.
+std::string checkTitle(const std::string& id, const std::string& fallback);
+std::string checkName(const std::string& title);
+std::string backendDetail(std::string_view text);
 std::string tidy(const std::string& text);
 // A task's error and how to fix it, on two lines.
 std::string errorText(const Task& t);

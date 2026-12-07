@@ -1,7 +1,13 @@
 // Activity: what the engine commands printed, newest last. Addresses,
 // serials and title IDs are already replaced, so it can be shared as it is.
+#include "i18n.hpp"
+
 #include <fstream>
 #include <memory>
+
+#ifdef _WIN32
+#include <filesystem>
+#endif
 
 #include "desk.hpp"
 #include "engine.hpp"
@@ -10,6 +16,8 @@
 
 namespace o2n::gui
 {
+using ui::tr;
+using ui::trf;
 namespace
 {
 using namespace o2n::desk;
@@ -22,11 +30,11 @@ std::string prefix(LogLevel l)
     case LogLevel::Command:
         return "> ";
     case LogLevel::Error:
-        return "error: ";
+        return tr("gui/activity/error");
     case LogLevel::Warn:
-        return "warning: ";
+        return tr("gui/activity/warning");
     case LogLevel::Fix:
-        return "fix: ";
+        return tr("gui/activity/fix");
     default:
         return "";
     }
@@ -41,7 +49,7 @@ class LogTab : public brls::Box
         Page p = page(true);
         p.root->setGrow(1);
         addView(p.root);
-        PageHead h = pageHead(p.header, "Activity");
+        PageHead h = pageHead(p.header, tr("gui/app/activity"));
         // Where the log went, beside the buttons (nothing moves).
         saved = new StatusLine();
         saved->setWidth(320);
@@ -52,28 +60,33 @@ class LogTab : public brls::Box
         h.actions->setMinWidth(0);
         h.title->setShrink(0);
         h.actions->addView(saved);
-        auto save = button("Save…", Kind::Secondary, [this] {
-            pickSaveFile("Save the activity", "ounce2nx-activity.txt", [this, a = alive](const std::string& f) {
+        auto save = button(tr("gui/activity/save"), Kind::Secondary, [this] {
+            pickSaveFile(tr("gui/activity/save_title"), "ounce2nx-activity.txt", [this, a = alive](const std::string& f) {
                 if (f.empty()) {
                     return;
                 }
+#ifdef _WIN32
+                std::ofstream out(std::filesystem::u8path(f));
+#else
                 std::ofstream out(f);
+#endif
                 for (const auto& l : logLines()) {
                     out << (l.level == LogLevel::Command ? l.when + " " : "") << prefix(l.level)
                         << l.text << "\n";
                 }
                 if (*a) { // the page may be gone (a tab change while the dialog was open)
-                    saved->setText(out ? "Saved to " + homeShort(f) : "Could not write " + homeShort(f),
+                    saved->setText(out ? trf("gui/activity/saved_to", homeShort(f))
+                                       : trf("gui/activity/write_failed", homeShort(f)),
                                    out ? color::text3() : color::bad());
                 }
             });
         });
         h.actions->addView(save);
-        auto clr = button("Clear", Kind::Secondary, [] { clearLog(); });
+        auto clr = button(tr("gui/activity/clear"), Kind::Secondary, [] { clearLog(); });
         clr->setMarginLeft(gap::s);
         h.actions->addView(clr);
         auto box = panel();
-        empty = text("Nothing yet.", size::body, color::text3());
+        empty = text(tr("gui/activity/empty"), size::body, color::text3());
         box->addView(empty);
         lines = vbox();
         box->addView(lines);

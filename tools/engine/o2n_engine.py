@@ -132,7 +132,7 @@ REPO = OWN_REPO
 
 # UTF-8 lines whatever the system's code page (Windows pipes default to it).
 try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
 except (AttributeError, ValueError):
     pass
 _OUT = sys.stdout
@@ -543,14 +543,13 @@ def doctor_checks():
         out.append(check(tool, tool, ["source"], bool(p), p or "not found",
                          fix_key="devkitpro", optional=True))
 
-    uam = os.path.join(REPO, "external", "bin", "o2n-uam")
+    uam = shbuild_mod().uam_path(REPO)
     xlate = os.path.join(REPO, "external", "xlate", "o2n_xlate.dll")
-    has_uam, has_xlate = os.path.isfile(uam) or os.path.isfile(uam + ".exe"), os.path.isfile(xlate)
-    have = [p for p in (uam, uam + ".exe", xlate) if os.path.isfile(p)]
+    has_uam, has_xlate = os.path.isfile(uam), os.path.isfile(xlate)
     # The one that is missing is named: a found compiler alone reads as done.
     out.append(check("shader_tools", "Shader translator and compiler", ["shaders"],
                      has_xlate and has_uam,
-                     ", ".join(have) if has_xlate and has_uam
+                     ", ".join((uam, xlate)) if has_xlate and has_uam
                      else "the translator is not built yet" if has_uam
                      else "the compiler is not built yet" if has_xlate
                      else "not built yet"))
@@ -1245,7 +1244,7 @@ def cmd_set_local(args):
     was = game_info(args[0])["local"].get("exefs") if want.get("exefs") else ""
     try:
         # A new local.ini starts as the template (games/local.ini.template).
-        with open(path if os.path.isfile(path) else pm.TEMPLATE) as f:
+        with open(path if os.path.isfile(path) else pm.TEMPLATE, encoding="utf-8") as f:
             lines = f.read().splitlines()
     except OSError as e:
         raise Failure("no_template", "cannot read %s (%s)" % (e.filename, e.strerror))
@@ -1267,7 +1266,7 @@ def cmd_set_local(args):
             lines.append(line)
     text = "\n".join(l for l in lines if l is not None) + "\n"
     tmp = "%s.%d.tmp" % (path, os.getpid())
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     os.replace(tmp, path)
     if swap:
@@ -1293,7 +1292,8 @@ def cmd_build_nsp(args):
     with scripts_output():
         pg.cmd_pack([d])
     nsp = nsp_path(game_info(args[0]))
-    os.sync()  # on the disk before a push: WSL can stop right after the app closes
+    if hasattr(os, "sync"):
+        os.sync()  # WSL can stop right after the app closes
     emit("progress", task="nsp", done=1, total=1, unit="steps", text="Packed")
     return {"nsp": nsp, "size": os.path.getsize(nsp)}
 
@@ -1733,6 +1733,14 @@ def cmd_adopt_local(args):
     return {"copied": copied, "profiles": profiles}
 
 
+def venv_python(venv):
+    if os.name == "nt":
+        paths = [os.path.join(venv, folder, name) for folder, name in
+                 (("Scripts", "python.exe"), ("bin", "python.exe"), ("bin", "python3.exe"))]
+        return next((path for path in paths if os.path.isfile(path)), paths[0])
+    return os.path.join(venv, "bin", "python3")
+
+
 def cmd_setup_python(args):
     """Makes external/shader-venv for the shader extractor: a venv of this
     Python with tools/shaders/requirements.txt. A venv records its own path,
@@ -1741,30 +1749,32 @@ def cmd_setup_python(args):
     req = os.path.join(REPO, "tools", "shaders", "requirements.txt")
     if not os.path.isfile(req):
         raise Failure("no_requirements", "%s is missing." % req)
-    py = os.path.join(venv, "Scripts", "python.exe") if os.name == "nt" else \
-        os.path.join(venv, "bin", "python3")
     old = venv + ".old"
     if os.path.isdir(old):
         shutil.rmtree(old)
     if os.path.isdir(venv):
         os.replace(venv, old)
-    steps = [("venv", [sys.executable, "-m", "venv", venv],
-              "Install your system's venv package (python3-venv on Debian and Ubuntu)."),
-             ("pip", [py, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
-                      "-r", req], "Check the network: pip downloads the packages.")]
+
+    def setup_step(name, argv, fix):
+        emit("log", level="info", text="%s: %s" % (name, " ".join(
+            os.path.basename(a) if os.path.isabs(a) else a for a in argv)))
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                           encoding="utf-8", errors="replace", cwd=REPO)
+        out = (r.stdout + r.stderr).splitlines()
+        for line in out:
+            if line.strip():
+                emit("log", level="info", text=redact(line))
+        if r.returncode != 0:
+            last = next((l for l in reversed(out) if l.strip()), "exit %d" % r.returncode)
+            raise Failure("setup_failed", redact("%s failed: %s" % (name, last)), fix)
+
     try:
-        for name, argv, fix in steps:
-            emit("log", level="info", text="%s: %s" % (name, " ".join(
-                os.path.basename(a) if os.path.isabs(a) else a for a in argv)))
-            r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                               errors="replace", cwd=REPO)
-            out = (r.stdout + r.stderr).splitlines()
-            for line in out:
-                if line.strip():
-                    emit("log", level="info", text=redact(line))
-            if r.returncode != 0:
-                last = next((l for l in reversed(out) if l.strip()), "exit %d" % r.returncode)
-                raise Failure("setup_failed", redact("%s failed: %s" % (name, last)), fix)
+        setup_step("venv", [sys.executable, "-X", "utf8", "-m", "venv", venv],
+                   "Install your system's venv package (python3-venv on Debian and Ubuntu).")
+        py = venv_python(venv)
+        setup_step("pip", [py, "-X", "utf8", "-m", "pip", "install",
+                           "--disable-pip-version-check", "--no-input", "-r", req],
+                   "Check the network: pip downloads the packages.")
     except BaseException:
         shutil.rmtree(venv, ignore_errors=True)
         if os.path.isdir(old):
@@ -2021,8 +2031,7 @@ def shader_python():
     if os.environ.get("O2N_SHADER_PYTHON"):
         return os.environ["O2N_SHADER_PYTHON"]
     venv = os.path.join(REPO, "external", "shader-venv")
-    vpy = os.path.join(venv, "Scripts", "python.exe") if os.name == "nt" else \
-        os.path.join(venv, "bin", "python3")
+    vpy = venv_python(venv)
     if os.path.isfile(vpy):
         return vpy
     try:
@@ -2214,14 +2223,15 @@ def uam_changed(folder, built):
     built differently (o2n_shbuild.py uam_reaches). A record from before
     the uam was recorded goes by the work dir's tools.json, which names the
     uam of its last build."""
-    uam = os.path.join(REPO, "external", "bin", "o2n-uam")
     old, old_id = built.get("uam"), built.get("uam_id")
     if not old:
         old, old_id = read_tools_stamp(os.path.join(job_dir(folder), "build"))
-    if not old or not os.path.isfile(uam):
+    if not old:
         return False
     try:
-        return bool(shbuild_mod().uam_reaches(uam, old, old_id))
+        shbuild = shbuild_mod()
+        uam = shbuild.uam_path(REPO)
+        return os.path.isfile(uam) and bool(shbuild.uam_reaches(uam, old, old_id))
     except Exception:  # a broken checkout: no advice rather than no state
         return False
 
@@ -2551,7 +2561,7 @@ def run_tool(folder, step, argv):
     emit("log", level="info", text=redact("%s: %s" % (step, " ".join(
         os.path.basename(a) if os.path.isabs(a) and a.endswith(".py") else a for a in argv))))
     p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace", cwd=REPO)
+                         stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", cwd=REPO)
     last = ""
     for line in p.stdout:
         line = line.rstrip()
@@ -2668,7 +2678,7 @@ def cmd_job_run(args):
         else:
             if os.path.isfile(stamp_file):
                 os.unlink(stamp_file)
-            run_tool(folder, "extract", [vpy, "-I", extract, exefs, romfs, extract_dir])
+            run_tool(folder, "extract", [vpy, "-I", "-X", "utf8", extract, exefs, romfs, extract_dir])
             with open(stamp_file + ".tmp", "w") as f:
                 json.dump(want, f)
             os.replace(stamp_file + ".tmp", stamp_file)
@@ -2684,7 +2694,7 @@ def cmd_job_run(args):
         if found <= 0:
             raise Failure("no_shaders", "The extractor found no shaders in the dump.",
                           "It does not read this game's shader files yet.")
-        run_tool(folder, "build", [sys.executable, "-I", build, "--profile",
+        run_tool(folder, "build", [sys.executable, "-I", "-X", "utf8", build, "--profile",
                                    profile_dir(folder), "--pack", pack] + build_options() +
                  [extract_dir, build_dir])
         failed = 0
@@ -2784,8 +2794,16 @@ def cmd_job_stop(args):
     pid = int(job.get("pid") or 0)
     if not pid or not job_running(folder):
         return {"stopped": False}
+    stop_error = ""
     if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        try:
+            r = subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
+                               capture_output=True, text=True, errors="replace", timeout=10)
+            if r.returncode != 0:
+                stop_error = (r.stderr.strip() or r.stdout.strip() or
+                              "taskkill exited with status %d" % r.returncode)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            stop_error = "taskkill: %s" % e
     else:
         import signal
         try:
@@ -2804,7 +2822,10 @@ def cmd_job_stop(args):
     while job_running(folder) and time.time() < deadline:
         time.sleep(0.2)
     if job_running(folder):
-        raise Failure("stop_failed", "The build did not stop.")
+        text = "The build did not stop."
+        if stop_error:
+            text += " " + stop_error
+        raise Failure("stop_failed", redact(text))
     write_job(folder, state="stopped", ended=time.time())
     return {"stopped": True}
 
@@ -3047,7 +3068,7 @@ def load_env_file(repo):
     """The checkout's .env (scripts/env.sh reads it too): its keys where the
     environment has none, so the front end's own settings win."""
     try:
-        with open(os.path.join(repo, ".env")) as f:
+        with open(os.path.join(repo, ".env"), encoding="utf-8") as f:
             text = f.read()
     except OSError:
         return

@@ -3,6 +3,8 @@
 // goes to the engine as it starts a build (O2N_SHADER_JOBS,
 // O2N_SHADER_MEM_GIB, O2N_SHADER_BEST_OF_TWO, O2N_SHADER_FIX_PACK); empty
 // means the builder's default.
+#include "i18n.hpp"
+
 #include <algorithm>
 #include <string>
 #include <thread>
@@ -14,11 +16,13 @@
 
 namespace o2n::gui
 {
+using ui::tr;
+using ui::trf;
 namespace
 {
 using namespace o2n::desk;
 
-const float LABEL_W = 112;
+const float LABEL_W = 152;
 
 brls::Box* formRow(const std::string& label, brls::View* v)
 {
@@ -63,37 +67,61 @@ class SettingsTab : public brls::Box
         Page p = page();
         p.root->setGrow(1);
         addView(p.root);
-        pageHead(p.header, "Settings");
+        pageHead(p.header, tr("gui/app/settings"));
 
-        auto t = heading("Shader packs");
+        auto languagePanel = panel();
+        auto languageNote = body(tr("gui/settings/language_restart"));
+        languageNote->setMarginTop(gap::s);
+        language = new Segmented(
+            {tr("gui/settings/auto"), tr("gui/settings/english"), tr("gui/settings/chinese")},
+            ui::languageIndex(settings().language), [this, languageNote](int i) {
+                auto previous = settings().language;
+                settings().language = ui::LANGUAGES[i];
+                if (saveSettings()) {
+                    languageNote->setText(tr("gui/settings/language_restart"));
+                } else {
+                    settings().language = previous;
+                    language->setChosen(ui::languageIndex(previous));
+                    languageNote->setText(tr("gui/settings/save_failed"));
+                }
+            });
+        auto languageRow = formRow(tr("gui/settings/language"), language);
+        languageRow->setMarginTop(0);
+        languagePanel->addView(languageRow);
+        languagePanel->addView(languageNote);
+        p.column->addView(languagePanel);
+
+        auto t = heading(tr("gui/settings/shader_packs"));
+        t->setMarginTop(gap::xxl);
         t->setMarginBottom(gap::m);
         p.column->addView(t);
         auto c = panel();
 
         int most = cpuThreads();
-        threads  = numberRow(c, "Threads", std::to_string(defaultThreads()), "", &settings().threads,
-                             1, most, "1 to " + std::to_string(most));
-        memory   = numberRow(c, "Memory", "Auto", "GiB", &settings().memory, 1, 4096, "Whole GiB");
+        threads  = numberRow(c, tr("gui/settings/threads"), std::to_string(defaultThreads()), "", &settings().threads,
+                             1, most, trf("gui/settings/threads_range", most));
+        memory   = numberRow(c, tr("gui/settings/memory"), tr("gui/settings/auto"), "GiB", &settings().memory, 1, 4096, tr("gui/settings/whole_gib"));
 
-        bestOfTwo = new Segmented({ "On", "Off" }, settings().bestOfTwo == "on" ? 0 : 1, [](int i) {
+        bestOfTwo = new Segmented({ tr("gui/settings/on"), tr("gui/settings/off") }, settings().bestOfTwo == "on" ? 0 : 1, [](int i) {
             settings().bestOfTwo = i == 0 ? "on" : "";
             saveSettings();
         });
-        c->addView(formRow("Best of two", bestOfTwo));
+        c->addView(formRow(tr("gui/settings/best_of_two"), bestOfTwo));
 
         // Full pack: a rebuild writes the whole pack again (less room on the
         // card, a longer copy). Fix pack: only the changed shaders, in a
         // file beside the pack that alone is copied.
-        rebuilds = new Segmented({ "Full pack", "Fix pack" }, settings().fixPack == "on" ? 1 : 0,
+        rebuilds = new Segmented({ tr("gui/settings/full_pack"), tr("gui/settings/fix_pack") }, settings().fixPack == "on" ? 1 : 0,
                                  [](int i) {
                                      settings().fixPack = i == 1 ? "on" : "";
                                      saveSettings();
                                  });
-        c->addView(formRow("Rebuilds", rebuilds));
+        c->addView(formRow(tr("gui/settings/rebuilds"), rebuilds));
         p.column->addView(c);
     }
 
   private:
+    Segmented* language;
     TextField* threads;
     TextField* memory;
     Segmented* bestOfTwo;

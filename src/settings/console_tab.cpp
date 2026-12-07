@@ -1,5 +1,7 @@
 // The System tab: the last run, what is running (and ending it), and the
 // HOME menu's icon cache. Also the About tab and the tab shown without games.
+#include "i18n.hpp"
+
 #include <cstdio>
 
 #include "games.hpp"
@@ -22,26 +24,48 @@ class ConsoleTab : public Page
   public:
     ConsoleTab()
     {
-        content->addView(section("Last run"));
+        content->addView(section(tr("o2n/common/language")));
+        content->addView(languageCard());
+        content->addView(section(tr("o2n/system/last_run")));
         content->addView(lastRun());
-        content->addView(section("Running now"));
+        content->addView(section(tr("o2n/system/running_now")));
         appCard = card();
         content->addView(appCard);
         buildApp();
         fillApp();
-        content->addView(section("HOME menu icons"));
+        content->addView(section(tr("o2n/system/home_icons")));
         content->addView(icons());
     }
 
   private:
     brls::Box* appCard;
 
+    brls::View* languageCard()
+    {
+        auto c = card();
+        auto cell = new brls::SelectorCell();
+        cell->init(tr("o2n/common/language"),
+                   {tr("o2n/common/auto"), tr("o2n/common/english"), tr("o2n/common/chinese")},
+                   languageIndex(loadUiLanguage()), [cell](int choice) {
+            if (saveUiLanguage(LANGUAGES[choice])) {
+                toast(tr("o2n/system/language_restart"));
+            } else {
+                cell->setSelection(languageIndex(loadUiLanguage()), true);
+                alert(tr("o2n/system/language_failed"),
+                      trf("o2n/system/write_failed", root() + "/ui.ini"));
+            }
+        });
+        c->addView(cell);
+        c->addView(note(tr("o2n/system/language_restart")));
+        return c;
+    }
+
     brls::View* lastRun()
     {
         auto c = card();
         std::string s = readText(logDir() + "/last-summary.txt", 600);
-        c->addView(text(s.empty() ? "No game has run yet." : s, 19));
-        auto n = note("Log: " + logDir() + "/last.log", 16);
+        c->addView(text(s.empty() ? tr("o2n/system/never_run") : s, 19));
+        auto n = note(trf("o2n/system/log", logDir()), 16);
         n->setMarginTop(4);
         c->addView(n);
         return c;
@@ -63,11 +87,11 @@ class ConsoleTab : public Page
         appCard->addView(appSub);
         auto buttons = row();
         buttons->setMarginTop(16);
-        appEnd = button("End game", ButtonKind::Danger, [this] { endGame(); });
+        appEnd = button(tr("o2n/system/end_game"), ButtonKind::Danger, [this] { endGame(); });
         appEnd->setWidth(240);
         appEnd->setMarginRight(16);
         buttons->addView(appEnd);
-        appRefresh = button("Refresh", ButtonKind::Plain, [this] {
+        appRefresh = button(tr("o2n/system/refresh"), ButtonKind::Plain, [this] {
             refreshApp();
             fillApp();
         });
@@ -81,17 +105,17 @@ class ConsoleTab : public Page
         const O2nUiApp& a = runningApp();
         int g = runningGame();
         if (!a.pid) {
-            appLine->setText("Nothing");
-            appSub->setText("No game or app is open.");
+            appLine->setText(tr("o2n/system/nothing"));
+            appSub->setText(tr("o2n/system/no_app"));
         } else if (a.self) {
-            appLine->setText("This app");
-            appSub->setText("It runs in place of a game (title ID " + hex16(a.tid) + ").");
+            appLine->setText(tr("o2n/system/this_app"));
+            appSub->setText(trf("o2n/system/self_title", hex16(a.tid)));
         } else if (g >= 0) {
             appLine->setText(games()[g].displayName());
-            appSub->setText("Changes to its settings apply after a restart.");
+            appSub->setText(tr("o2n/system/restart_game"));
         } else {
-            appLine->setText("Another game or app");
-            appSub->setText("Title ID " + hex16(a.tid) + ". Not an Ounce2NX game.");
+            appLine->setText(tr("o2n/system/other_app"));
+            appSub->setText(trf("o2n/system/other_title", hex16(a.tid)));
         }
         bool canEnd = g >= 0;
         if (!canEnd && brls::Application::getCurrentFocus() == appEnd) {
@@ -106,14 +130,14 @@ class ConsoleTab : public Page
         if (g < 0) {
             return;
         }
-        confirm("End " + games()[g].displayName() + "?\n\nUnsaved progress is lost.", "End game",
+        confirm(trf("o2n/system/end_confirm", games()[g].displayName()), tr("o2n/system/end_game"),
                 [this] {
                     uint32_t rc = o2n_ui_end_app(runningApp().pid);
                     refreshApp();
                     if (rc) {
-                        alert("Couldn't end the game", "pm:shell answered " + code(rc) + ".");
+                        alert(tr("o2n/system/end_failed"), trf("o2n/system/shell_error", code(rc)));
                     } else {
-                        toast("Game ended");
+                        toast(tr("o2n/system/ended"));
                     }
                     fillApp();
                 },
@@ -123,11 +147,11 @@ class ConsoleTab : public Page
     brls::View* icons()
     {
         auto c = card();
-        c->addView(note("Old icon or name after a reinstall? Empty the icon cache, then restart",
+        c->addView(note(tr("o2n/system/icon_help"),
                         17));
         auto buttons = row();
         buttons->setMarginTop(14);
-        auto b = button("Check icons", ButtonKind::Plain, [] { checkIcons(); });
+        auto b = button(tr("o2n/system/check_icons"), ButtonKind::Plain, [] { checkIcons(); });
         b->setWidth(240);
         buttons->addView(b);
         c->addView(buttons);
@@ -143,26 +167,26 @@ class ConsoleTab : public Page
             }
             O2nUiIcon ic;
             uint32_t rc = o2n_ui_icon_compare(g.info->title_id, &ic);
-            report += g.displayName() + ": ";
+            std::string status;
             if (rc) {
-                report += "can't check (ns " + code(rc) + ")";
+                status = trf("o2n/system/icon_check_failed", code(rc));
             } else if (!ic.cache_bytes || !ic.storage_bytes) {
-                report += "an icon is missing";
+                status = tr("o2n/system/missing_icon");
             } else {
-                report += ic.same ? "up to date" : "OLD ICON";
+                status = ic.same ? tr("o2n/system/current_icon") : tr("o2n/system/old_icon");
             }
-            report += "\n";
+            report += trf("o2n/system/icon_entry", g.displayName(), status) + '\n';
         }
         if (report.empty()) {
-            report = "No installed games to check.\n";
+            report = tr("o2n/system/no_installed_games");
         }
-        confirm(report + "\nEmpty the icon cache? Icons reload after a restart",
-                "Empty cache", [] {
+        confirm(report + '\n' + tr("o2n/system/clear_confirm"),
+                tr("o2n/system/clear_cache"), [] {
                     uint32_t rc = o2n_ui_icon_cache_clear();
                     if (rc) {
-                        alert("Couldn't empty the cache", "ns answered " + code(rc) + ".");
+                        alert(tr("o2n/system/clear_failed"), trf("o2n/system/ns_error", code(rc)));
                     } else {
-                        alert("Cache emptied", "Restart the console to see the new icons.");
+                        alert(tr("o2n/system/cache_cleared"), tr("o2n/system/restart_console"));
                     }
                 });
     }
@@ -174,25 +198,20 @@ class AboutTab : public Page
     AboutTab()
     {
         auto c = card();
-        c->addView(text("Ounce2NX " O2N_UI_VERSION, 28));
-        auto n = note("Runs Switch 2 games on a Switch 1. Start games from the HOME menu; this "
-                      "app only changes settings",
+        c->addView(text(trf("o2n/system/about_version", O2N_UI_VERSION), 28));
+        auto n = note(tr("o2n/system/about_app"),
                       18);
         n->setMarginTop(4);
         c->addView(n);
         content->addView(c);
-        content->addView(section("Files"));
+        content->addView(section(tr("o2n/system/files")));
         auto f = card();
-        f->addView(note("Games: " + root() + "/games\nSettings: settings.ini in each game "
-                        "folder\nLogs: " + logDir(),
+        f->addView(note(trf("o2n/system/file_locations", root(), logDir()),
                         17));
         content->addView(f);
-        content->addView(section("Open source"));
+        content->addView(section(tr("o2n/system/open_source")));
         auto l = card();
-        l->addView(note("Ounce2NX: MIT\nborealis: Apache 2.0, with nanovg (zlib), yoga (MIT), "
-                        "fmt (MIT), tinyxml2 (zlib), tweeny (MIT) and libpulsar (MIT)\n"
-                        "Material icons: Apache 2.0\nlibnx: ISC\ndeko3d: zlib\nThe full "
-                        "licence texts are in this app's romfs, in the folder licenses.",
+        l->addView(note(tr("o2n/system/licenses"),
                         17));
         content->addView(l);
     }
@@ -204,9 +223,8 @@ class NoGamesTab : public Page
     NoGamesTab()
     {
         auto c = card();
-        c->addView(text("No games yet", 26));
-        auto n = note("Upload a game with sdftp.py push-game, install its NSP, then reopen this "
-                      "app. Games folder: " + root() + "/games",
+        c->addView(text(tr("o2n/system/no_games"), 26));
+        auto n = note(trf("o2n/system/add_games", root()),
                       18);
         n->setMarginTop(4);
         c->addView(n);
@@ -234,14 +252,14 @@ brls::Activity* mainActivity()
 {
     auto tabs = new brls::TabFrame();
     if (games().empty()) {
-        tabs->addTab("Games", [] { return makeNoGamesTab(); });
+        tabs->addTab(tr("o2n/system/games"), [] { return makeNoGamesTab(); });
     }
     for (size_t k = 0; k < games().size(); k++) {
         tabs->addTab(games()[k].displayName(), [k] { return makeGameTab((int)k); });
     }
     tabs->addSeparator();
-    tabs->addTab("System", [] { return makeConsoleTab(); });
-    tabs->addTab("About", [] { return makeAboutTab(); });
+    tabs->addTab(tr("o2n/system/system"), [] { return makeConsoleTab(); });
+    tabs->addTab(tr("o2n/system/about"), [] { return makeAboutTab(); });
     tabs->getAppletFrameItem()->title = "Ounce2NX";
     tabs->getAppletFrameItem()->setIconFromRes("img/o2n_icon.png");
     auto frame = new brls::AppletFrame(tabs);

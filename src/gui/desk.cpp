@@ -1,19 +1,23 @@
 // The desktop app's look and desktop behaviour (desk.hpp).
+#include "i18n.hpp"
+
 #include "desk.hpp"
 
-#include <SDL2/SDL.h>
+#include <SDL.h>
+#ifdef _WIN32
+#undef main // SDL's entry-point macro is only needed in main.cpp.
+#endif
 #include <yoga/Yoga.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <set>
 
 namespace o2n::desk
 {
+using ui::tr;
 using brls::Application;
 
 namespace color
@@ -329,61 +333,6 @@ int eventFilter(void*, SDL_Event* e)
     return 1;
 }
 
-// Chinese, Japanese and Korean text: Plex has none of it, and borealis
-// looks for a system font only on Windows and macOS (and there for
-// Chinese or Korean alone). The first common CJK font found is a fallback.
-std::string systemCjkFont()
-{
-    std::vector<std::string> paths;
-#if defined(_WIN32)
-    const char* root = std::getenv("SystemRoot");
-    std::string fonts = std::string(root ? root : "C:\\Windows") + "\\Fonts\\";
-    for (const char* f : { "YuGothR.ttc", "meiryo.ttc", "msgothic.ttc", "msyh.ttc", "malgun.ttf" }) {
-        paths.push_back(fonts + f);
-    }
-#elif defined(__APPLE__)
-    paths = { "/System/Library/Fonts/Hiragino Sans GB.ttc",
-              "/System/Library/Fonts/\u30d2\u30e9\u30ae\u30ce\u89d2\u30b4\u30b7\u30c3\u30af W3.ttc",
-              "/Library/Fonts/Arial Unicode.ttf" };
-#else
-    for (const char* dir : { "/usr/share/fonts/noto-cjk/", "/usr/share/fonts/opentype/noto/",
-                             "/usr/share/fonts/google-noto-cjk/",
-                             "/usr/share/fonts/google-noto-sans-cjk-fonts/" }) {
-        for (const char* f : { "NotoSansCJK-Regular.ttc", "NotoSansCJKjp-Regular.otf" }) {
-            paths.push_back(std::string(dir) + f);
-        }
-    }
-    for (const char* f : { "/usr/share/fonts/droid/DroidSansFallbackFull.ttf",
-                           "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-                           "/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf",
-                           "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
-                           "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc" }) {
-        paths.push_back(f);
-    }
-#endif
-    for (const auto& p : paths) {
-        if (std::ifstream(p, std::ios::binary).good()) {
-            return p;
-        }
-    }
-#if !defined(_WIN32) && !defined(__APPLE__)
-    // Elsewhere: whatever fontconfig names for Japanese.
-    if (FILE* f = popen("fc-match -f '%{file}' ':lang=ja' 2>/dev/null", "r")) {
-        char buf[1024];
-        std::string out;
-        size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-            out.append(buf, n);
-        }
-        pclose(f);
-        if (!out.empty() && std::ifstream(out, std::ios::binary).good()) {
-            return out;
-        }
-    }
-#endif
-    return "";
-}
-
 void everyFrame()
 {
     if (g_editing || g_tipFor) {
@@ -410,34 +359,7 @@ void install()
     if (g_mono < 0) {
         g_mono = g_regular;
     }
-    NVGcontext* vg = Application::getNVGContext();
-    if (Application::getFont(brls::FONT_CHINESE_SIMPLIFIED) < 0 &&
-        Application::getFont(brls::FONT_KOREAN_REGULAR) < 0) {
-        std::string cjk = systemCjkFont();
-        if (!cjk.empty() && Application::loadFontFromFile("o2n-cjk", cjk)) {
-            nvgAddFallbackFontId(vg, g_regular, Application::getFont("o2n-cjk"));
-            brls::Logger::info("desk: CJK text from {}", cjk);
-        } else {
-            brls::Logger::warning("desk: no CJK font found; such text shows as boxes");
-        }
-    }
-    // The other faces fall back like the regular one (nanovg looks one
-    // level deep): accents and scripts Plex lacks, icons.
-    for (int f : { g_semi, g_mono }) {
-        if (f == g_regular) {
-            continue;
-        }
-        nvgAddFallbackFontId(vg, f, g_regular);
-        for (const std::string& name :
-             { brls::FONT_CHINESE_SIMPLIFIED, brls::FONT_CHINESE_TRADITIONAL,
-               brls::FONT_KOREAN_REGULAR, std::string("o2n-cjk"), brls::FONT_EMOJI,
-               brls::FONT_MATERIAL_ICONS }) {
-            int id = Application::getFont(name);
-            if (id >= 0) {
-                nvgAddFallbackFontId(vg, f, id);
-            }
-        }
-    }
+    ui::addDesktopFontFallbacks(g_regular, {g_semi, g_mono});
     g_cursors[0] = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
     g_cursors[1] = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_HAND);
     g_cursors[2] = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM);
@@ -1388,7 +1310,7 @@ PathField pathField(const std::string& placeholder,
     p.field = new TextField(placeholder);
     p.field->onCommit(commit);
     p.box->addView(p.field);
-    p.browse = button("Browse…", Kind::Secondary, [pick, commit] {
+    p.browse = button(tr("gui/controls/browse"), Kind::Secondary, [pick, commit] {
         pick([commit](const std::string& path) {
             if (!path.empty()) {
                 commit(path);
@@ -2032,7 +1954,7 @@ void confirm(const std::string& title, const std::string& message, const std::st
     Dialog d;
     d.yes      = std::move(onYes);
     d.enterYes = enterYes && !danger;
-    openDialog(title, message, nullptr, yes, danger ? Kind::Danger : Kind::Primary, "Cancel", d);
+    openDialog(title, message, nullptr, yes, danger ? Kind::Danger : Kind::Primary, tr("gui/controls/cancel"), d);
 }
 
 void choose(const std::string& title, const std::string& message, const std::string& other,
@@ -2041,12 +1963,12 @@ void choose(const std::string& title, const std::string& message, const std::str
     Dialog d;
     d.yes   = std::move(onYes);
     d.other = std::move(onOther);
-    openDialog(title, message, nullptr, yes, Kind::Primary, "Cancel", d, other);
+    openDialog(title, message, nullptr, yes, Kind::Primary, tr("gui/controls/cancel"), d, other);
 }
 
 void alert(const std::string& title, const std::string& message)
 {
-    openDialog(title, message, nullptr, "OK", Kind::Primary, "", Dialog{});
+    openDialog(title, message, nullptr, tr("gui/controls/ok"), Kind::Primary, "", Dialog{});
 }
 
 void ask(const std::string& title, const std::string& message, const std::string& current,
@@ -2060,6 +1982,6 @@ void ask(const std::string& title, const std::string& message, const std::string
     Dialog d;
     d.collect = [field, text] { *text = field->getText(); };
     d.yes     = [text, done] { done(*text); };
-    openDialog(title, message, field, ok, Kind::Primary, "Cancel", d);
+    openDialog(title, message, field, ok, Kind::Primary, tr("gui/controls/cancel"), d);
 }
 } // namespace o2n::desk
