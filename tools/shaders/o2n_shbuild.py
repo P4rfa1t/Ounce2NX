@@ -41,13 +41,11 @@ options:
   -j N            translator and uam processes at once (default: every CPU
                   thread but two, at least one)
   --timeout S     seconds per uam compile (default 3600)
-  --mem-gib N     memory the uam compiles may use at once (default: the
-                  memory free when the build starts, less 2 GiB). Each
-                  compile counts 128 MiB plus 800 MiB per MiB of GLSL (the
-                  largest shaders of two games peaked at 0.2 to 1.4 GB) and
-                  waits while the sum would pass it; one larger than all of
-                  it runs alone. Two builds at once each count only their
-                  own compiles: give each a share
+  --mem-gib N     fixed memory budget for concurrent uam compiles. With 0
+                  or by default, check available RAM throughout the build
+                  and leave 2 GiB free. Each compile counts 128 MiB plus
+                  800 MiB per MiB of GLSL (the largest shaders of two games
+                  peaked at 0.2 to 1.4 GB). A compile can always run alone
   --uam PATH      default external/bin/o2n-uam (.exe on Windows)
   --xlate PATH    default external/xlate/o2n_xlate.dll
   --maxregs FILE  lines '<key> <n>': uam allocates at most n registers for
@@ -492,7 +490,8 @@ class Opts:
                 elif a == "--timeout":
                     self.timeout = int(v)
                 elif a == "--mem-gib":
-                    self.mem = int(float(v) * (1 << 30))
+                    gib = float(v)
+                    self.mem = max(1, int(gib * (1 << 30))) if gib > 0 else 0
                 elif a == "--uam":
                     self.uam = uam_path(ROOT, v)
                 elif a == "--host":
@@ -1049,11 +1048,11 @@ def share_translation(opts, rep, key, fails, output):
     fails.pop(key, None)
 
 
-def translation_inputs(opts, jobs, stack):
-    """Read each extraction slice for its semantic hash only once."""
+def translation_groups(opts, jobs, stack):
+    """Group semantic inputs up front so aliases never enter the ETA."""
     if not hasattr(opts, "input_hashes"):
         opts.input_hashes = {}
-    files = {}
+    files, groups = {}, {}
     context = (json.dumps(opts.host_answers, sort_keys=True), opts.second,
                os.environ.get("O2N_DEBUGMODE") == "1")
     for job in jobs:
@@ -1065,49 +1064,71 @@ def translation_inputs(opts, jobs, stack):
                 opts.extract, "parts", part)), "rb"))
         f = files[part]
 
-        def read_slices():
-            return input_slices(f, off, nctl, ncode, has_c1)
-
         hashes = opts.input_hashes.get(loc)
-        slices = None
         if hashes is None:
-            slices = read_slices()
-            code, c1 = slices
+            code, c1 = input_slices(f, off, nctl, ncode, has_c1)
             hashes = (hashlib.sha256(code).digest(),
                       hashlib.sha256(c1).digest() if c1 is not None else None)
             opts.input_hashes[loc] = hashes
         options = {k: v for k, v in job.items() if k not in ("key", "stage", "code", "c1")}
         signature = (job["stage"], *hashes, (context, json.dumps(options, sort_keys=True)))
-        yield job, signature, slices, f, (off, nctl, ncode, has_c1)
+        if signature in groups:
+            groups[signature][3].append(job["key"])
+        else:
+            groups[signature] = (job, f, (off, nctl, ncode, has_c1), [])
+    return list(groups.values())
 
 
-def translation_request(job, gd, slices, f, loc):
+def translation_request(job, gd, f, loc):
     off, nctl, ncode, has_c1 = loc
     f.seek(off)
     ctl = f.read(nctl)
     start = off + nctl
     ilen = min(struct.unpack_from("<I", ctl, 0x38)[0], ncode)
     available = max(0, os.fstat(f.fileno()).st_size - start)
-    code_len = len(slices[0]) if slices is not None else min(ilen, available)
+    code_len = min(ilen, available)
     key = job["key"]
     request = dict(job, code_part=f.name, code_off=start, code_len=code_len,
                    bindings=os.path.join(gd, key + ".json"),
                    glsl_gz=os.path.join(gd, key + ".glsl.gz"))
     if has_c1:
         a, e = struct.unpack_from("<II", ctl, 0x40)
-        c1_len = len(slices[1]) if slices is not None else max(0, min(e, ncode, available) - a)
+        c1_len = max(0, min(e, ncode, available) - a)
         request.update(c1_part=f.name, c1_off=start + a, c1_len=c1_len)
     return request
 
 
-def translate_work(opts, jobs, fails, argv, output, checkpoint):
+def shader_progress(opts, action, done, total, eta=None):
+    suffix = ""
+    if eta is not None:
+        minutes, seconds = divmod(eta, 60)
+        hours, minutes = divmod(minutes, 60)
+        if hours:
+            suffix = ", ~%dh %02dm %02ds left" % (hours, minutes, seconds)
+        elif minutes:
+            suffix = ", ~%dm %02ds left" % (minutes, seconds)
+        else:
+            suffix = ", ~%ds left" % seconds
+    print("o2n_shbuild: %s%s %d of %d%s" %
+          (getattr(opts, "label", ""), action, done, total, suffix), flush=True)
+
+
+def translation_progress(opts, done, total, fresh_done, remaining_fresh, elapsed):
+    eta = None
+    if elapsed >= 15 and fresh_done >= 10 and remaining_fresh:
+        eta = max(1, round(remaining_fresh * elapsed / fresh_done))
+    shader_progress(opts, "translated", done, total, eta)
+
+
+def translate_work(opts, groups, total, fails, argv, output, checkpoint):
     """Keep a bounded queue shared by workers and publish aliases on completion."""
     gd = os.path.abspath(os.path.join(opts.work, "glsl"))
     os.makedirs(gd, exist_ok=True)
     sources = source_manifest(opts)
     available = queue.SimpleQueue()
-    seen, pending, aliases = {}, {}, {}
-    done, shown = 0, time.monotonic()
+    pending = {}
+    done = fresh_done = 0
+    started = shown = time.monotonic()
 
     def run(request):
         worker = available.get()
@@ -1139,50 +1160,41 @@ def translate_work(opts, jobs, fails, argv, output, checkpoint):
         finally:
             available.put(worker)
 
-    def finish(block):
-        nonlocal done, shown
-        ready, _ = cf.wait(pending, timeout=None if block else 0, return_when=cf.FIRST_COMPLETED)
+    def finish():
+        nonlocal done, fresh_done, shown
+        ready, _ = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
         for future in ready:
-            key = pending.pop(future)
+            key, keys = pending.pop(future)
             entry, failure = future.result()
             if failure is None:
                 sources.record(key, entry)
                 fails.pop(key, None)
             else:
                 fails[key] = failure
-            keys = aliases.pop(key)
             for alias in keys:
                 share_translation(opts, key, alias, fails, output)
             checkpoint([key, *keys])
             done += 1 + len(keys)
+        fresh_done += len(ready)
         now = time.monotonic()
-        if ready and now - shown >= 2:
-            print("o2n_shbuild: %stranslated %d of %d" % (
-                getattr(opts, "label", ""), done, len(jobs)), flush=True)
+        if ready and done < total and now - shown >= 2:
+            translation_progress(opts, done, total, fresh_done, len(groups) - fresh_done,
+                                 now - started)
             save_fails(opts, fails)
             shown = now
 
     with contextlib.ExitStack() as stack:
-        n = min(opts.j, len(jobs))
+        n = min(opts.j, len(groups))
         for _ in range(n):
             available.put(stack.enter_context(FramedWorker(argv, XLATE_READY, limit=XLATE_RECYCLE)))
         ex = stack.enter_context(cf.ThreadPoolExecutor(n))
-        for job, signature, slices, f, loc in translation_inputs(opts, jobs, stack):
-            key = job["key"]
-            rep = seen.setdefault(signature, key)
-            if rep == key:
-                if len(pending) >= 2 * n:
-                    finish(True)
-                aliases[key] = []
-                pending[ex.submit(run, translation_request(job, gd, slices, f, loc))] = key
-            elif rep in aliases:
-                aliases[rep].append(key)
-            else:
-                share_translation(opts, rep, key, fails, output)
-                checkpoint([key])
-                done += 1
+        for job, f, loc, keys in groups:
+            if len(pending) >= 2 * n:
+                finish()
+            future = ex.submit(run, translation_request(job, gd, f, loc))
+            pending[future] = job["key"], keys
         while pending:
-            finish(True)
+            finish()
 
 
 DONE_NAME = "xlate_done.txt"  # a translator's pass over every shader, so far
@@ -1267,57 +1279,50 @@ def translate(opts, jobs, fails, journal=None):
     argv = xlate_argv(opts.xlate) + ["worker"] + ([opts.host] if opts.host else [])
     if not hasattr(opts, "xlate_worker"):
         opts.xlate_worker = worker_supported(argv, XLATE_READY)
-    if opts.xlate_worker:
-        translate_work(opts, jobs, fails, argv, output, checkpoint)
-    else:
-        translate_legacy(opts, jobs, fails, output, checkpoint)
+    total = len(jobs)
+    shader_progress(opts, "translated", 0, total)
+    with contextlib.ExitStack() as stack:
+        groups = translation_groups(opts, jobs, stack)
+        if opts.xlate_worker:
+            translate_work(opts, groups, total, fails, argv, output, checkpoint)
+        else:
+            translate_legacy(opts, groups, total, fails, output, checkpoint)
     checkpoint((), flush=True)
     save_fails(opts, fails)
     sources.save()
+    shader_progress(opts, "translated", total, total)
 
 
-def translate_legacy(opts, jobs, fails, output, checkpoint):
+def translate_legacy(opts, groups, total, fails, output, checkpoint):
     step = BATCH * opts.j
     os.makedirs(os.path.join(opts.work, "in"), exist_ok=True)
-    seen, batch, aliases = {}, {}, collections.defaultdict(list)
-
-    def finish():
-        if not batch:
-            return
+    done = 0
+    started = time.monotonic()
+    for offset in range(0, len(groups), step):
+        chunk = groups[offset:offset + step]
+        batch = [job for job, _, _, _ in chunk]
+        for job, f, loc, _ in chunk:
+            write_inputs(job, *input_slices(f, *loc))
         try:
-            new = translate_batch(opts, list(batch.values()))
+            new = translate_batch(opts, batch)
         finally:
-            drop_inputs(batch.values())
-        for key in batch:
-            fails.pop(key, None)
+            drop_inputs(batch)
+        for job in batch:
+            fails.pop(job["key"], None)
         fails.update(new)
-        pack_glsl_batch(opts, [k for k in batch if k not in fails])
-        for rep, keys in aliases.items():
+        keys_done = [job["key"] for job in batch]
+        pack_glsl_batch(opts, [key for key in keys_done if key not in fails])
+        for job, _, _, keys in chunk:
             for key in keys:
-                share_translation(opts, rep, key, fails, output)
-        checkpoint([*batch, *(key for keys in aliases.values() for key in keys)])
-        aliases.clear()
-        batch.clear()
+                share_translation(opts, job["key"], key, fails, output)
+            keys_done.extend(keys)
+        checkpoint(keys_done)
         save_fails(opts, fails)
-
-    with contextlib.ExitStack() as stack:
-        for i, (job, signature, slices, f, loc) in enumerate(translation_inputs(opts, jobs, stack), 1):
-            key = job["key"]
-            rep = seen.setdefault(signature, key)
-            if rep == key:
-                write_inputs(job, *(slices if slices is not None else input_slices(f, *loc)))
-                batch[key] = job
-            elif rep in batch:
-                aliases[rep].append(key)
-            else:
-                share_translation(opts, rep, key, fails, output)
-                checkpoint([key])
-            if len(batch) == step:
-                finish()
-                if i != len(jobs):
-                    print("o2n_shbuild: %stranslated %d of %d" % (
-                        getattr(opts, "label", ""), i, len(jobs)), flush=True)
-        finish()
+        done += len(keys_done)
+        fresh_done = offset + len(batch)
+        if done < total:
+            translation_progress(opts, done, total, fresh_done, len(groups) - fresh_done,
+                                 time.monotonic() - started)
 
 
 def translate_batch(opts, jobs):
@@ -1573,6 +1578,10 @@ def compile_memory(size):
     return (128 << 20) + size * 800
 
 
+MEMORY_HEADROOM = 2 << 30
+MEMORY_SAMPLE_SECONDS = 2.0
+
+
 def free_memory():
     """Available physical memory in bytes, or 0 when unknown."""
     try:
@@ -1609,12 +1618,15 @@ class MemBudget:
     """Admission for direct Compiler.run callers such as o2n_uamcheck."""
 
     def __init__(self, total):
-        self.total, self.used, self.cond = total, 0, threading.Condition()
+        self.total, self.used, self.cond = total or None, 0, threading.Condition()
 
     def take(self, need):
-        if self.total <= 0:
-            return
         with self.cond:
+            if self.total is None:
+                free = free_memory()
+                self.total = max(1, free - MEMORY_HEADROOM) if free else 0
+            if self.total <= 0:
+                return
             while self.used and self.used + need > self.total:
                 self.cond.wait()
             self.used += need
@@ -1627,20 +1639,37 @@ class MemBudget:
             self.cond.notify_all()
 
 
-def admitted_compiles(ex, workers, budget, queue, compile_group):
+def admitted_compiles(ex, workers, budget, queue, compile_group, *,
+                      sample_memory=None, clock=None):
     """Submit largest first, with idle slots backfilled by the smallest jobs.
 
+    A zero or unset budget samples available physical RAM while jobs run.
     Backfill shares only the memory the waiting head will leave unused.
     Once earlier compiles drain, the head can run even if backfill is still
     running. An oversized head gets the whole budget and runs alone.
     """
+    automatic = not budget
+    if sample_memory is None:
+        sample_memory = free_memory
+    if clock is None:
+        clock = time.monotonic
+    next_sample = None
+    headroom = 0
     pending = collections.deque(queue)
     running, backfill = {}, set()
     used = borrowed = 0
     while pending or running:
         while pending and len(running) < workers:
+            if automatic:
+                now = clock()
+                if next_sample is None or now >= next_sample:
+                    headroom = max(0, sample_memory() - MEMORY_HEADROOM)
+                    next_sample = clock() + MEMORY_SAMPLE_SECONDS
+                # Already-running workers' RSS is reflected in the sample.
+                # Charge each new admission against it until the next sample.
+                budget = used + headroom
             need, group = pending[0]
-            if budget <= 0 or not running or used + need <= budget:
+            if not running or used + need <= budget:
                 pending.popleft()
                 backfill.clear()
                 borrowed = 0
@@ -1656,7 +1685,12 @@ def admitted_compiles(ex, workers, budget, queue, compile_group):
                 borrowed += need
             running[future] = need
             used += need
-        done, _ = cf.wait(running, return_when=cf.FIRST_COMPLETED)
+            if automatic:
+                headroom = max(0, headroom - need)
+        timeout = None
+        if automatic and pending and len(running) < workers:
+            timeout = max(0, next_sample - clock())
+        done, _ = cf.wait(running, timeout=timeout, return_when=cf.FIRST_COMPLETED)
         for future in done:
             need = running.pop(future)
             used -= need
@@ -1720,12 +1754,7 @@ class Compiler:
         self.env_options = tuple(sorted((k, v) for k, v in self.env.items() if k.startswith(
             ("O2N_UAM_", "UAM_", "NV50_PROG_", "GLSL_TO_TGSI_", "GALLIUM_"))))
         self.legacy_options = (3600, tuple(self.prefix), (("UAM_RA_RETRIES", "16"),))
-        budget = opts.mem
-        if not budget:
-            free = free_memory()
-            # When the reserve uses all available memory, run one compile at a time.
-            budget = max(1, free - (2 << 30)) if free else 0
-        self.budget = MemBudget(budget)
+        self.budget = MemBudget(opts.mem)
 
     @contextlib.contextmanager
     def slot(self, src):
@@ -1850,6 +1879,7 @@ class Compiler:
         def data():
             return read_glsl(self.opts, key)
 
+        fresh = False
         m = read_json(memo) if cache_key + ".json" in self.cached else None
         stat = self.cached.get(cache_key + ".dksh")
         if not self.reusable(m, data, dst, self.cached):
@@ -1877,6 +1907,7 @@ class Compiler:
                         self.store(dst, memo, m, mod)
                         break
             if m is None:
+                fresh = True
                 m = self._compile(key, st, dst, memo, h, data(), cap)
                 if m["rc"] != 0:
                     for path in (os.path.join(legacy, key + ".json"),
@@ -1892,7 +1923,7 @@ class Compiler:
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(os.path.join(legacy, k + ".json"))
                     link_or_copy(dst, target)
-        return group, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
+        return signature, group, fresh, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
 
     @staticmethod
     def store(dst, memo, result, module, *, move=False):
@@ -1981,18 +2012,30 @@ def compile_all(opts, comp, todo, *, resume_retry=None):
     # s. The largest go first and take minutes each, so counting in the
     # order handed out (and a line per 1000) showed nothing for an hour or
     # more (12-03).
-    done, shown = 0, time.monotonic()
-    print("o2n_shbuild: %scompiled 0 of %d" % (lab, count), flush=True)
+    done = fresh_done = done_fresh_bytes = 0
+    remaining_bytes = sum(sizes[sig] for _, (sig, _) in queue)
+    started = shown = time.monotonic()
+    shader_progress(opts, "compiled", 0, count)
     with contextlib.closing(c), cf.ThreadPoolExecutor(opts.j) as ex:
-        for group, rc, err, secs, note in admitted_compiles(
-                ex, opts.j, c.budget.total, queue, c.compile):
+        for sig, group, fresh, rc, err, secs, note in admitted_compiles(
+                ex, opts.j, opts.mem, queue, c.compile):
             for i, job in enumerate(group):
                 comp[job["key"]] = (rc, err, 0.0 if i else secs, note)
             done += 1
+            size = sizes[sig]
+            remaining_bytes -= size
+            if fresh:
+                fresh_done += 1
+                done_fresh_bytes += size
             now = time.monotonic()
             if done == count or now - shown >= 2:
                 shown = now
-                print("o2n_shbuild: %scompiled %d of %d" % (lab, done, count), flush=True)
+                elapsed = now - started
+                eta = None
+                if remaining_bytes and done_fresh_bytes and (
+                        elapsed >= 30 or (elapsed >= 15 and fresh_done >= 3)):
+                    eta = max(1, round(remaining_bytes * elapsed / done_fresh_bytes))
+                shader_progress(opts, "compiled", done, count, eta)
     if c.kept:
         print("o2n_shbuild: %s%d of %d sources kept from an earlier uam: its changes do not "
               "reach them (tools/shaders/uam/changes.json)" % (lab, c.kept, count),

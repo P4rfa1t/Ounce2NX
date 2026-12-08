@@ -487,6 +487,107 @@ class ShaderBuildTests(unittest.TestCase):
         self.assertEqual(called, [("ps", b"precise float x;", 0), ("ps", b"float x;", 0)])
         self.assertEqual(comp[key][3], "compiled without 'precise' (access violation)")
 
+    def test_compile_eta_is_weighted_by_distinct_fresh_source_bytes(self):
+        jobs = []
+        for number, raw in enumerate((b"a" * 1000, b"b" * 300, b"c" * 200,
+                                      b"d" * 100, b"e" * 50, b"f" * 10, b"b" * 300), 1):
+            key = shader_key(number)
+            self.glsl(key, raw)
+            jobs.append({"key": key, "stage": "vs"})
+        self.opts.j = 1
+        called, run = self.compiler()
+        with run, mock.patch.object(sb, "worker_supported", return_value=False):
+            sb.compile_all(self.opts, {}, jobs[:1])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), \
+                    mock.patch.object(sb.time, "monotonic", side_effect=[0, 9, 15, 20, 22, 34, 36]):
+                sb.compile_all(self.opts, {}, jobs)
+        self.assertEqual([len(data) for _, data, _ in called], [1000, 300, 200, 100, 50, 10])
+        lines = [line for line in output.getvalue().splitlines()
+                 if line.startswith("o2n_shbuild: compiled ")]
+        self.assertEqual(lines, [
+            "o2n_shbuild: compiled 0 of 6",
+            "o2n_shbuild: compiled 1 of 6",
+            "o2n_shbuild: compiled 2 of 6",
+            "o2n_shbuild: compiled 3 of 6",
+            "o2n_shbuild: compiled 4 of 6, ~2s left",  # 60 remaining bytes at 600 bytes / 22 s.
+            "o2n_shbuild: compiled 5 of 6, ~1s left",
+            "o2n_shbuild: compiled 6 of 6",
+        ])
+
+    def test_compile_eta_after_thirty_seconds_with_one_fresh_result(self):
+        jobs = []
+        for number, size in enumerate((300, 100), 1):
+            key = shader_key(number)
+            self.glsl(key, b"x" * size)
+            jobs.append({"key": key, "stage": "vs"})
+        self.opts.j = 1
+        _, run = self.compiler()
+        output = io.StringIO()
+        with run, mock.patch.object(sb, "worker_supported", return_value=False), \
+                mock.patch.object(sb.time, "monotonic", side_effect=[0, 30, 40]), \
+                contextlib.redirect_stdout(output):
+            sb.compile_all(self.opts, {}, jobs)
+        self.assertIn("o2n_shbuild: compiled 1 of 2, ~10s left", output.getvalue().splitlines())
+
+    def test_legacy_translation_eta_counts_only_distinct_pending_jobs(self):
+        specs = [("vs", bytes([i]), b"") for i in range(22)]
+        jobs = self.extraction_jobs(specs + [specs[2], specs[12]])
+        for job in jobs[:2]:
+            key = job["key"]
+            self.glsl(key, b"cached")
+            (self.work / "glsl" / (key + ".json")).write_text("{}")
+        pending = sb.pending_translations(self.opts, jobs, {})
+        self.opts.j = 1
+        called, run = self.translator(lambda *_: b"GLSL")
+        output = io.StringIO()
+        with run, mock.patch.object(sb, "BATCH", 5), \
+                mock.patch.object(sb.time, "monotonic", side_effect=[0, 16, 20, 25]), \
+                contextlib.redirect_stdout(output):
+            sb.translate(self.opts, pending, {})
+        self.assertEqual(len(called), 20)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "o2n_shbuild: translated 0 of 22",
+            "o2n_shbuild: translated 6 of 22",
+            "o2n_shbuild: translated 11 of 22, ~20s left",
+            "o2n_shbuild: translated 17 of 22, ~8s left",
+            "o2n_shbuild: translated 22 of 22",
+        ])
+
+    def test_worker_translation_eta_waits_for_time_and_counts_representatives(self):
+        specs = [("vs", bytes([i]), b"") for i in range(12)]
+        jobs = self.extraction_jobs(specs + [specs[0]] * 4 + [specs[-1]])
+        self.opts.j = 1
+        self.opts.xlate_worker = True
+        translated = []
+
+        def exchange(chunks, _timeout):
+            request = json.loads(chunks[0])
+            data = request["key"].encode()
+            translated.append(request["key"])
+            Path(request["glsl_gz"]).write_bytes(gzip.compress(data))
+            Path(request["bindings"]).write_text(json.dumps({"key": request["key"]}))
+            return json.dumps({"sha1": hashlib.sha1(data).hexdigest(), "raw_len": len(data)}), ""
+
+        def wait_first(pending, **_kwargs):
+            future = next(iter(pending))
+            future.result(timeout=5)
+            return [future], []
+
+        worker = contextlib.nullcontext(SimpleNamespace(exchange=exchange))
+        output = io.StringIO()
+        with mock.patch.object(sb, "FramedWorker", return_value=worker), \
+                mock.patch.object(sb.cf, "wait", side_effect=wait_first), \
+                mock.patch.object(sb.time, "monotonic", side_effect=[0, *range(1, 11), 16, 18]), \
+                contextlib.redirect_stdout(output):
+            sb.translate(self.opts, jobs, {})
+        self.assertEqual(len(translated), 12)
+        lines = output.getvalue().splitlines()
+        self.assertIn("o2n_shbuild: translated 14 of 17", lines)
+        self.assertEqual([line for line in lines if " left" in line],
+                         ["o2n_shbuild: translated 15 of 17, ~1s left"])
+        self.assertEqual(lines[-1], "o2n_shbuild: translated 17 of 17")
+
     def test_scheduler_backfills_and_reserves_memory_for_waiting_job(self):
         started = {name: threading.Event() for name in ("first", "waiting", "small")}
         release = {name: threading.Event() for name in started}
@@ -511,6 +612,108 @@ class ShaderBuildTests(unittest.TestCase):
                     event.set()
             self.assertCountEqual(result.result(5), started)
 
+    def test_automatic_scheduler_wakes_while_a_slow_compile_is_running(self):
+        first = threading.Event()
+        more_memory = threading.Event()
+        release = threading.Event()
+        started = {name: threading.Event() for name in ("second", "third")}
+
+        def compile_job(name):
+            (first if name == "first" else started[name]).set()
+            self.assertTrue(release.wait(5), name)
+            return name
+
+        def sample():
+            return sb.MEMORY_HEADROOM + (11 if more_memory.is_set() else 8)
+
+        queue = [(8, ("first",)), (6, ("second",)), (5, ("third",))]
+        with mock.patch.object(sb, "MEMORY_SAMPLE_SECONDS", 0.02), cf.ThreadPoolExecutor(4) as ex:
+            result = ex.submit(lambda: list(sb.admitted_compiles(
+                ex, 3, 0, queue, compile_job, sample_memory=sample)))
+            try:
+                self.assertTrue(first.wait(5))
+                self.assertFalse(any(event.is_set() for event in started.values()))
+                more_memory.set()
+                for event in started.values():
+                    self.assertTrue(event.wait(5))
+                self.assertFalse(result.done())
+            finally:
+                release.set()
+            self.assertCountEqual(result.result(5), ["first", "second", "third"])
+
+    def test_automatic_scheduler_throttles_samples_and_drains_under_headroom(self):
+        now = 0
+        available = sb.MEMORY_HEADROOM + 10
+        sampled_at = []
+        names = {}
+        expected = [
+            ({"first", "tiny"}, None),  # The sample can only fund one backfill.
+            ({"first", "tiny"}, "first"),
+            ({"tiny"}, "tiny"),  # RAM fell below the reserve. Wait for even the tiny job.
+            ({"waiting"}, "waiting"),  # Still run one job with no available headroom.
+            ({"small"}, "small"),
+        ]
+
+        def sample():
+            sampled_at.append(now)
+            return available
+
+        def submit(_compile, name):
+            future = cf.Future()
+            names[future] = name
+            return future
+
+        def wait(running, *, timeout, return_when):
+            nonlocal now, available
+            want, complete = expected.pop(0)
+            self.assertEqual({names[future] for future in running}, want)
+            self.assertEqual(return_when, cf.FIRST_COMPLETED)
+            if complete is None:
+                self.assertEqual(timeout, sb.MEMORY_SAMPLE_SECONDS)
+                now += timeout
+                available = sb.MEMORY_HEADROOM - 1
+                return set(), set(running)
+            future = next(future for future in running if names[future] == complete)
+            future.set_result(complete)
+            return {future}, set(running) - {future}
+
+        queue = [(7, ("first",)), (6, ("waiting",)), (3, ("small",)), (2, ("tiny",))]
+        ex = SimpleNamespace(submit=submit)
+        with mock.patch.object(sb.cf, "wait", side_effect=wait):
+            result = list(sb.admitted_compiles(ex, 4, None, queue, None, sample_memory=sample,
+                                               clock=lambda: now))
+        self.assertEqual(result, ["first", "tiny", "waiting", "small"])
+        self.assertEqual(sampled_at, [0, sb.MEMORY_SAMPLE_SECONDS])
+        self.assertFalse(expected)
+
+    def test_explicit_memory_budget_ignores_available_ram(self):
+        started = []
+
+        def submit(_compile, name):
+            started.append(name)
+            future = cf.Future()
+            future.set_result(name)
+            return future
+
+        def wait(running, *, timeout, return_when):
+            self.assertEqual(len(running), 1)
+            self.assertIsNone(timeout)
+            return original_wait(running, return_when=return_when)
+
+        # Check both the lone oversized exception and the cap on concurrent jobs.
+        tool = self.root / "tool.exe"
+        tool.touch()
+        opts = sb.Opts(["--no-profile", "--uam", str(tool), "--xlate", str(tool),
+                        "--mem-gib", "0.125", str(self.extract), str(self.work)])
+        queue = [(opts.mem + 1, ("oversized",)), (opts.mem, ("full",)), (1, ("small",))]
+        ex = SimpleNamespace(submit=submit)
+        original_wait = cf.wait
+        with mock.patch.object(sb.cf, "wait", side_effect=wait):
+            sample = mock.Mock(side_effect=AssertionError("fixed budget sampled RAM"))
+            result = list(sb.admitted_compiles(ex, 3, opts.mem, queue, None, sample_memory=sample))
+        self.assertEqual(result, ["oversized", "full", "small"])
+        self.assertEqual(result, started)
+        sample.assert_not_called()
 
     def test_translator_worker_restarts_and_records_manifest_without_reading_glsl(self):
         jobs = self.extraction_jobs([("cs", b"first", b"c1"), ("cs", b"first", b"c1"),
@@ -691,6 +894,40 @@ class ShaderCacheTests(unittest.TestCase):
                     self.assertFalse(sb.same_translator(current, sb.translator_identity(opts)))
                     lib.write_bytes(name.encode())
                 self.assertFalse(sb.same_translator(current, dict(current, xlate_debug=True)))
+
+
+class ShaderProgressProtocolTests(unittest.TestCase):
+    def test_engine_preserves_exact_eta_and_accepts_progress_without_it(self):
+        main = SimpleNamespace(label="")
+        second = SimpleNamespace(label="second version: ")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            print("o2n_shbuild: translated 1 of 12")
+            sb.shader_progress(main, "translated", 10, 12, 47)
+            sb.shader_progress(main, "compiled", 3, 20, 721)
+            sb.shader_progress(second, "translated", 10, 12, 65)
+            sb.shader_progress(second, "compiled", 4, 20, 3785)
+            sb.shader_progress(second, "compiled", 20, 20)
+        output.seek(0)
+        proc = SimpleNamespace(stdout=output, wait=lambda: 0)
+        with mock.patch.object(engine, "write_job"), \
+                mock.patch.object(engine.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(engine, "emit") as emit:
+            engine.run_tool("profile", "build", ["build"])
+        self.assertEqual([c for c in emit.call_args_list if c.args == ("progress",)], [
+            mock.call("progress", task="translate", done=1, total=12, unit="shaders",
+                      text="Part 2 of 3, translating"),
+            mock.call("progress", task="translate", done=10, total=12, unit="shaders",
+                      text="Part 2 of 3, translating", eta_sec=47),
+            mock.call("progress", task="compile", done=3, total=20, unit="sources",
+                      text="Part 3 of 3, compiling", eta_sec=721),
+            mock.call("progress", task="translate", done=10, total=12, unit="shaders",
+                      text="Part 3 of 3, second version: translating", eta_sec=65),
+            mock.call("progress", task="compile", done=4, total=20, unit="sources",
+                      text="Part 3 of 3, second version: compiling", eta_sec=3785),
+            mock.call("progress", task="compile", done=20, total=20, unit="sources",
+                      text="Part 3 of 3, second version: compiling"),
+        ])
 
 
 class ShaderExtractionTests(unittest.TestCase):

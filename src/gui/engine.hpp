@@ -5,6 +5,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -82,9 +83,18 @@ std::string payloadCheckout();
 bool checkoutHasRuntime(const std::string& repo);
 bool bundledToolsReady();
 
+struct Progress
+{
+    double done = 0;
+    double total = 0;
+    std::string unit;
+    std::string text;
+    std::optional<long long> etaSec;
+};
+
 struct Call
 {
-    std::function<void(const json::Value& line)> progress;
+    std::function<void(const Progress& progress)> progress;
     std::function<void(const json::Value& data)> result;
     std::function<void(const std::string& code, const std::string& text, const std::string& fix)>
         error;

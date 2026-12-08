@@ -127,6 +127,10 @@
     "number": "{0:.0f} of {1:.0f}",
     "unit": "{0} {1}",
     "text": "{0}: {1}",
+    "with_eta": "{0}, {1}",
+    "eta_under_minute": "less than 1 min left",
+    "eta_minutes": "about {0} min left",
+    "eta_hours": "about {0} h {1} min left",
     "working": "Working…"
   },
   "setup": {

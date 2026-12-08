@@ -127,6 +127,10 @@
     "number": "{0:.0f} / {1:.0f}",
     "unit": "{0} {1}",
     "text": "{0}：{1}",
+    "with_eta": "{0}，{1}",
+    "eta_under_minute": "剩余不到 1 分钟",
+    "eta_minutes": "剩余约 {0} 分钟",
+    "eta_hours": "剩余约 {0} 小时 {1} 分钟",
     "working": "正在处理…"
   },
   "setup": {

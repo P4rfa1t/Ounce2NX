@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <regex>
@@ -137,7 +139,13 @@ void dispatch(int gen, const Call& call, const json::Value& v)
         return;
     }
     if (t == "progress" && call.progress) {
-        call.progress(v);
+        Progress progress{v["done"].num(), v["total"].num(), v["unit"].str(), v["text"].str(), {}};
+        double eta = v["eta_sec"].num();
+        if (eta >= 1 && eta < static_cast<double>(std::numeric_limits<long long>::max()) &&
+            std::floor(eta) == eta) {
+            progress.etaSec = static_cast<long long>(eta);
+        }
+        call.progress(progress);
     } else if (t == "result" && call.result) {
         call.result(v["data"]);
     } else if (t == "error" && call.error) {

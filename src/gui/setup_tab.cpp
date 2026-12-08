@@ -300,7 +300,8 @@ class SetupTab : public brls::Box
             buildProblem->set(t.ran && !t.ok && !stopped ? &t : nullptr);
         }
         if (t.running) {
-            buildLine->setProgress(progressFraction(t), t.text.empty() ? tr("gui/setup/starting") : t.text);
+            const auto& text = t.progress.text;
+            buildLine->setProgress(progressFraction(t), text.empty() ? tr("gui/setup/starting") : text);
         } else {
             std::string note = titles             ? tr("gui/setup/build_wait")
                                : !t.ran          ? ""
@@ -364,9 +365,10 @@ class SetupTab : public brls::Box
             appProblem->set(b.ran && !b.ok ? &b : nullptr);
         }
         if (b.running) {
-            appNote->setProgress(progressFraction(b),
-                                 b.text.empty() && b.total <= 0 ? tr("gui/setup/bundled_setup")
-                                                                : progressText(b));
+            const Progress& progress = b.progress;
+            std::string text = progress.text.empty() && progress.total <= 0
+                                   ? tr("gui/setup/bundled_setup") : progressText(b);
+            appNote->setProgress(progressFraction(b), text);
         } else {
             appNote->setText(trf("gui/setup/bundled_commit", commit.substr(0, 12)),
                              color::text2());

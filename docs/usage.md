@@ -83,7 +83,8 @@ this takes depend on the game. Keep the outputs outside the checkout.
 
    A rerun continues where it stopped. Options: `-j N` processes at once
    (default: every CPU thread but two), `--mem-gib N` memory for compiles
-   (default: the free memory minus 2 GiB), `--best-of-two` builds each shader a second way
+   (default or `0`: check available RAM throughout the build and leave 2 GiB free),
+   `--best-of-two` builds each shader a second way
    and keeps the better one (much slower, very small gain). Shaders that
    failed are listed in `<work dir>/failed.txt`.
 

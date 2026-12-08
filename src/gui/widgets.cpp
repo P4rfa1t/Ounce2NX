@@ -28,25 +28,43 @@ std::string mb(double bytes)
 
 std::string progressText(const Task& t)
 {
-    std::string s = t.text;
-    if (t.total > 0) {
+    const Progress& p = t.progress;
+    std::string s = p.text;
+    if (p.total > 0) {
         std::string n;
-        if (t.unit == "bytes") {
-            n = trf("gui/progress/amount", mb(t.done), mb(t.total));
+        if (p.unit == "bytes") {
+            n = trf("gui/progress/amount", mb(p.done), mb(p.total));
         } else {
-            n = trf("gui/progress/number", t.done, t.total);
-            if (!t.unit.empty()) {
-                n = trf("gui/progress/unit", n, t.unit);
+            n = trf("gui/progress/number", p.done, p.total);
+            if (!p.unit.empty()) {
+                n = trf("gui/progress/unit", n, p.unit);
             }
         }
         s = s.empty() ? n : trf("gui/progress/text", s, n);
     }
-    return s.empty() ? tr("gui/progress/working") : s;
+    if (s.empty()) {
+        s = tr("gui/progress/working");
+    }
+    if (p.etaSec) {
+        long long seconds = *p.etaSec;
+        long long minutes = seconds / 60 + (seconds % 60 >= 30);
+        std::string eta;
+        if (seconds < 60) {
+            eta = tr("gui/progress/eta_under_minute");
+        } else if (minutes >= 60) {
+            eta = trf("gui/progress/eta_hours", minutes / 60, minutes % 60);
+        } else {
+            eta = trf("gui/progress/eta_minutes", minutes);
+        }
+        s = trf("gui/progress/with_eta", s, eta);
+    }
+    return s;
 }
 
 float progressFraction(const Task& t)
 {
-    return t.total > 0 ? (float)(t.done / t.total) : -1.f;
+    const Progress& p = t.progress;
+    return p.total > 0 ? (float)(p.done / p.total) : -1.f;
 }
 
 std::string checkTitle(const std::string& id, const std::string& fallback)

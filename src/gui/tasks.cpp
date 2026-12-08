@@ -6,8 +6,6 @@
 #include <memory>
 #include <set>
 
-#include "engine.hpp"
-
 namespace o2n::gui
 {
 using ui::tr;
@@ -120,9 +118,7 @@ void begin(Task& t)
 {
     t.running = true;
     t.stopAsked = false;
-    t.done = t.total = 0;
-    t.unit.clear();
-    t.text.clear();
+    t.progress = {};
     t.code.clear();
     t.error.clear();
     t.fix.clear();
@@ -141,15 +137,11 @@ void startWith(const std::string& key, const std::vector<std::string>& args,
     begin(t);
     int epoch = g_epoch;
     Call call;
-    call.progress = [key, epoch](const json::Value& v) {
+    call.progress = [key, epoch](const Progress& progress) {
         if (epoch != g_epoch) {
             return;
         }
-        Task& t = g_tasks[key];
-        t.done = v["done"].num();
-        t.total = v["total"].num();
-        t.unit = v["unit"].str();
-        t.text = v["text"].str();
+        g_tasks[key].progress = progress;
         changed(key);
     };
     call.result = [key, epoch](const json::Value& data) {
@@ -216,7 +208,7 @@ unsigned long long beginLocalTask(const std::string& key, const std::string& tex
         return 0;
     }
     begin(t);
-    t.text = text;
+    t.progress.text = text;
     unsigned long long run = g_nextLocal++;
     g_local[key] = run;
     changed(key);

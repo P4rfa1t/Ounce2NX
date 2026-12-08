@@ -2698,6 +2698,8 @@ PROGRESS = [
     (re.compile(r"o2n_shbuild: second version: compiled (\d+) of (\d+)"), "compile", "sources",
      "Part 3 of 3, second version: compiling"),
 ]
+# The progress suffix from o2n_shbuild.shader_progress preserves whole seconds.
+SHADER_ETA = re.compile(r", ~(?:(\d+)h )?(?:(\d+)m )?(\d+)s left$")
 
 
 def run_tool(folder, step, argv):
@@ -2716,8 +2718,14 @@ def run_tool(folder, step, argv):
         for pat, task, unit, text in PROGRESS:
             m = pat.search(line)
             if m:
+                extra = {}
+                if task in ("translate", "compile"):
+                    eta = SHADER_ETA.fullmatch(line, m.end())
+                    if eta:
+                        hours, minutes, seconds = (int(part or 0) for part in eta.groups())
+                        extra["eta_sec"] = hours * 3600 + minutes * 60 + seconds
                 emit("progress", task=task, done=int(m.group(1)), total=int(m.group(2)),
-                     unit=unit, text=text)
+                     unit=unit, text=text, **extra)
                 if task == "extract":
                     emit("log", level="info", text=redact(line))
                 break
