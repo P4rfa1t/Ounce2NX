@@ -7,7 +7,7 @@ scripts/sdftp.py pull-modules puts the modules the runtime saved on the
 console) is read as if given with --nro.
 
 Writes into <out dir>:
-  parts/<n>.bin  the shaders found in one file (one part per file with any):
+  parts/<n>.bin  the shaders found in one file or batch (omitted if empty):
                  each a control section followed by its code area
   shaders.tsv    key, stage, part, offset in it, control length, code length,
                  where the shader was first found
@@ -53,6 +53,7 @@ shader-tools): without the lz4 module, LZ4 data is decoded in Python, slowly.
 """
 import collections
 import concurrent.futures as cf
+import functools
 import hashlib
 import mmap
 import os
@@ -61,6 +62,8 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
+from typing import NamedTuple
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -71,6 +74,14 @@ import o2n_zbic  # noqa: E402
 # Bump when extraction changes its output format, keys or bytes.
 EXTRACT_FORMAT = 1
 IDRK_SPLIT_MIN_BYTES = 64 << 20
+CRA_SPLIT_MIN_BYTES = 2 << 20
+LOOSE_BATCH_MAX_FILES = 512
+LOOSE_BATCH_MAX_BYTES = 16 << 20
+LOOSE_BATCH_FILE_BYTES = 2 << 20
+LOOSE_READ_BYTES = 256 << 10
+LARGE_LOOSE_BYTES = 64 << 20
+LARGE_LOOSE_IN_FLIGHT = 2
+CRA_NO_MODULE = "CRA archive with no module that holds its file table"
 
 CTL_MAGIC = bytes.fromhex("34127698")
 GLSLC_MAGIC = b"\x91\x68\x86\x19"
@@ -146,7 +157,7 @@ except ImportError:
 
 
 def zstd_decompress(d):
-    return None if _zstd is None else _zstd.decompress(bytes(d))
+    return None if _zstd is None else _zstd.decompress(d)
 
 
 # --- control sections and keys ------------------------------------------------
@@ -186,8 +197,8 @@ def nvn2_ok(ctl, code):
 
 
 class Found:
-    """The shaders found in one file, written to its part file as they are
-    found (each key once), and what was passed over."""
+    """Write shaders to a part as they are found (each key once per source),
+    and keep the programs and skip counts."""
 
     def __init__(self, part_path):
         self.part_path = part_path
@@ -316,6 +327,10 @@ def scan_blob(d, label, found):
     """GLSLC outputs and BNSH files anywhere in d."""
     if GLSLC_MAGIC in d:
         glslc_shaders(d, label, found)
+    scan_bnsh(d, label, found)
+
+
+def scan_bnsh(d, label, found):
     at = d.find(BNSH_MAGIC)
     while at >= 0:
         bnsh_shaders(d, at, label, found)
@@ -506,25 +521,72 @@ def nso_image(path):
     return bytes(img)
 
 
-def scan_file(job):
-    """Scan one file or a CRA/IDRK range into its own part."""
-    path, label, cra, entries, part = job
-    found = Found(part)
+class ScanJob(NamedTuple):
+    path: str
+    label: str
+    size: int
+    file_order: int
+    cra_range: int = 0
+    cra: tuple | None = None
+    idrk_ranges: tuple = ()
+    batch: bool = False
+
+
+class ScanTask(NamedTuple):
+    jobs: tuple
+    part: str
+    size: int
+    idrk_entries: list | None = None
+    idrk_range: int = 0
+
+    def large_loose(self):
+        job = self.jobs[0]
+        return (self.size >= LARGE_LOOSE_BYTES and job.label.startswith("/") and
+                job.cra is None and self.idrk_entries is None)
+
+
+def job_order(job):
+    # Main first, then descending size. Ties keep module input order,
+    # RomFS path order and CRA member range order.
+    return (-job.size if job.file_order else float("-inf"), job.file_order, job.cra_range)
+
+
+def scan_task(task, nros):
+    """Write one part, keeping each file or CRA range's own index and skips."""
+    found = Found(task.part)
+    records = []
+    missing_cra = 0
+
+    def recorded(job):
+        if found.index or found.skipped:
+            records.append((job_order(job), job.label, found.index, found.skipped))
+            found.index = {}
+            found.skipped = collections.Counter()
+
     try:
-        if entries is not None:
-            idrk_shaders(path, label, found, entries)
-        elif cra is not None:
-            cra_shaders(path, label.split("[", 1)[0], cra, found)
-        else:
-            scan_one(path, label, found)
+        for job in task.jobs:
+            if task.idrk_entries is not None:
+                idrk_shaders(job.path, job.label, found, task.idrk_entries)
+            elif job.cra is not None:
+                cra_shaders(job.path, job.label.split("[", 1)[0], job.cra, found)
+            elif scan_one(job.path, job.label, job.size, found):
+                # Small CRA files are classified here. Keep the original
+                # ranges and their size order even though one worker scans all.
+                ranges = cra_jobs(job.path, job.label, nros, job.file_order)
+                if ranges is None:
+                    missing_cra += 1
+                    warn_cra_no_module(job.label)
+                else:
+                    for chunk in ranges:
+                        cra_shaders(chunk.path, chunk.label.split("[", 1)[0], chunk.cra, found)
+                        recorded(chunk)
+            recorded(job)
     except Exception as e:
-        # The pool hands a worker's exception back pickled. Some cannot be
-        # (lz4's LZ4BlockError: its module "_block" does not import), and a
-        # PicklingError took the real error's place (a WSL2 run, 12-03).
-        raise RuntimeError("%s: %s" % (label, e)) from None
+        # Some decoder exceptions cannot be pickled by the worker pool.
+        raise RuntimeError("%s: %s" % (job.label, e)) from None
     finally:
         found.close()
-    return found.index, found.skipped, found.programs
+    return records, found.programs, missing_cra
 
 
 def merge_idrk_parts(path, ranges):
@@ -551,50 +613,127 @@ def merge_idrk_parts(path, ranges):
     return found
 
 
-def scan_jobs(jobs, parts, scratch, workers, skipped, programs):
-    """Schedule by range weight, then merge in the original file and entry order."""
-    tasks = []
-    for i, (path, label, cra, size, ranges) in enumerate(jobs):
-        if ranges:
-            for j, (entries, weight) in enumerate(ranges):
+def scan_tasks(jobs, parts, scratch):
+    """Schedule individual jobs first, then batches of smaller loose files."""
+    singles, batches, batch = [], [], []
+    batch_size = 0
+    idrk_parts = {}
+    for i, job in enumerate(jobs):
+        if job.batch:
+            if batch and (len(batch) == LOOSE_BATCH_MAX_FILES or
+                          batch_size + job.size > LOOSE_BATCH_MAX_BYTES):
+                batches.append(ScanTask(tuple(batch), batch_part, batch_size))
+                batch, batch_size = [], 0
+            if not batch:
+                batch_part = os.path.join(parts, "%d.bin" % i)
+            batch.append(job)
+            batch_size += job.size
+        elif job.idrk_ranges:
+            idrk_parts[job.file_order] = os.path.join(parts, "%d.bin" % i)
+            for j, (entries, size) in enumerate(job.idrk_ranges):
                 tmp = os.path.join(scratch, "%d-%d.bin" % (i, j))
-                tasks.append((i, j, weight, (path, label, None, entries, tmp)))
+                singles.append(ScanTask((job,), tmp, size, entries, j))
         else:
             part = os.path.join(parts, "%d.bin" % i)
-            tasks.append((i, 0, size, (path, label, cra, None, part)))
-    # Main goes first. A large range starts early without changing the original
-    # job numbers that identify parts and determine first-copy precedence.
-    tasks[1:] = sorted(tasks[1:], key=lambda t: -t[2])
-    results = {}
+            singles.append(ScanTask((job,), part, job.size))
+    if batch:
+        batches.append(ScanTask(tuple(batch), batch_part, batch_size))
+    singles[1:] = sorted(singles[1:], key=lambda task: -task.size)
+    return singles + batches, idrk_parts
+
+
+def scan_jobs(jobs, parts, scratch, workers, nros, skipped, programs):
+    """Cap submitted work and merge by source precedence after the scan."""
+    tasks, idrk_parts = scan_tasks(jobs, parts, scratch)
+    remaining = collections.Counter(
+        task.jobs[0].file_order for task in tasks
+        if task.idrk_entries is not None or task.jobs[0].cra is not None)
+    total = sum(len(t.jobs) for t in tasks) - sum(n - 1 for n in remaining.values())
+    results, idrk_results = [], collections.defaultdict(dict)
+    done = shaders = missing_cra = 0
+
+    def progress(detail=""):
+        print("o2n_shextract: %d/%d files, %d shader copies found%s" %
+              (done, total, shaders, detail), flush=True)
+        return time.monotonic()
+
+    last = progress(" (starting %d tasks)" % len(tasks))
+    first = True
+    window = max(workers * 4, 8)
+    main_task = tasks[0]
+    queue, large = collections.deque(), collections.deque()
+    for task in tasks[1:]:
+        (large if task.large_loose() else queue).append(task)
     with cf.ProcessPoolExecutor(workers) as ex:
-        futures = {ex.submit(scan_file, task): (i, j, task[1], task[4])
-                   for i, j, _, task in tasks}
-        for done, fu in enumerate(cf.as_completed(futures), 1):
-            i, j, label, path = futures[fu]
-            try:
-                index, sk, progs = fu.result()
-            except RuntimeError as e:
-                ex.shutdown(wait=False, cancel_futures=True)
-                sys.exit("o2n_shextract: %s" % e)
-            results[i, j] = path, index, sk
-            programs.update(progs)
-            if jobs[i][4]:
-                label = "%s (range %d/%d)" % (label, j + 1, len(jobs[i][4]))
-            print("o2n_shextract: %d/%d files, %s: %d shader(s)" % (
-                done, len(tasks), label, len(index)), flush=True)
-    for i, (_, label, _, _, ranges) in enumerate(jobs):
-        part = "%d.bin" % i
-        if ranges:
-            pieces = []
-            for j in range(len(ranges)):
-                path, index, sk = results[i, j]
-                skipped.update(sk)
-                pieces.append((path, index))
-            index = merge_idrk_parts(os.path.join(parts, part), pieces)
-        else:
-            _, index, sk = results[i, 0]
-            skipped.update(sk)
-        yield label, part, index
+        pending = {ex.submit(scan_task, main_task, nros): main_task}
+        large_pending = 0
+        while pending or queue or large:
+            while len(pending) < window:
+                # Whole-file maps and decompressors can touch hundreds of MiB
+                # apiece. Leave room for the rest of the pool to keep scanning.
+                if large and large_pending < LARGE_LOOSE_IN_FLIGHT:
+                    task = large.popleft()
+                    large_pending += 1
+                elif queue:
+                    task = queue.popleft()
+                else:
+                    break
+                pending[ex.submit(scan_task, task, nros)] = task
+            ready, _ = cf.wait(pending, timeout=2, return_when=cf.FIRST_COMPLETED)
+            for future in ready:
+                task = pending.pop(future)
+                large_pending -= task.large_loose()
+                try:
+                    records, progs, missing = future.result()
+                except RuntimeError as e:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    sys.exit("o2n_shextract: %s" % e)
+                programs.update(progs)
+                missing_cra += missing
+                shaders += sum(len(index) for _, _, index, _ in records)
+                job = task.jobs[0]
+                if job.file_order in remaining:
+                    remaining[job.file_order] -= 1
+                    done += remaining[job.file_order] == 0
+                else:
+                    done += len(task.jobs)
+                if task.idrk_entries is not None:
+                    idrk_results[job.file_order][task.idrk_range] = task.part, records
+                    last = progress(", %s (range %d/%d)" %
+                                    (job.label, task.idrk_range + 1, len(job.idrk_ranges)))
+                    first = False
+                else:
+                    results.extend((order, label, task.part, index, sk)
+                                   for order, label, index, sk in records)
+                if first:
+                    last = progress()
+                    first = False
+            if time.monotonic() - last >= 2:
+                last = progress()
+    progress(" (scan complete)")
+
+    if missing_cra:
+        # Missing CRA tables used to be counted during discovery, before any
+        # scan skips. Keep that ordering for equal counts in the summary.
+        skipped[CRA_NO_MODULE] += missing_cra
+    for job in jobs:
+        if not job.idrk_ranges:
+            continue
+        part = idrk_parts[job.file_order]
+        chunks = idrk_results[job.file_order]
+        pieces, sk = [], collections.Counter()
+        for j in range(len(job.idrk_ranges)):
+            tmp, records = chunks[j]
+            if records:
+                _, _, index, chunk_skipped = records[0]
+                sk.update(chunk_skipped)
+                pieces.append((tmp, index))
+        index = merge_idrk_parts(part, pieces)
+        results.append((job_order(job), job.label, part, index, sk))
+    results.sort(key=lambda result: result[0])
+    for _, label, part, index, sk in results:
+        skipped.update(sk)
+        yield label, os.path.basename(part), index
 
 
 # --- Shin'en's SHN! shader files ---------------------------------------------------
@@ -690,34 +829,64 @@ def cra_shaders(path, label, entries, found):
             cra_blob(d, where, found)
 
 
-def cra_jobs(path, label, nros, parts=64):
-    """A CRA archive's files in ranges of about equal length, with the file
-    table from the first NRO that holds one; None when none does."""
-    idx = None
+@functools.lru_cache(maxsize=1)
+def cra_entries(nros):
+    """The file table from the first NRO that holds one."""
     for n in nros:
         try:
             with open(n, "rb") as f:
                 idx = o2n_cra.Index(f.read())
-            break
         except o2n_cra.Error:
             continue
-    if idx is None:
+        return idx.files()
+    return None
+
+
+def cra_jobs(path, label, nros, file_order, parts=64):
+    """A CRA archive's files in ranges of about equal length."""
+    es = cra_entries(nros)
+    if es is None:
         return None
-    es = idx.files()
     step = sum(e[2] for e in es) / parts
     jobs, cur, size = [], [], 0
     for e in es:
         cur.append(e)
         size += e[2]
         if size >= step:
-            jobs.append((path, "%s[%d-%d]" % (label, cur[0][0], cur[-1][0]), tuple(cur), size))
+            jobs.append(ScanJob(path, "%s[%d-%d]" % (label, cur[0][0], cur[-1][0]),
+                                size, file_order, len(jobs), tuple(cur)))
             cur, size = [], 0
     if cur:
-        jobs.append((path, "%s[%d-%d]" % (label, cur[0][0], cur[-1][0]), tuple(cur), size))
+        jobs.append(ScanJob(path, "%s[%d-%d]" % (label, cur[0][0], cur[-1][0]),
+                            size, file_order, len(jobs), tuple(cur)))
     return jobs
 
 
-def scan_one(path, label, found):
+def warn_cra_no_module(label):
+    print("o2n_shextract: %s: a CRA archive, and no module holds its file table: "
+          "start the game once on the console, then copy the modules it saved "
+          "with scripts/sdftp.py pull-modules <profile>" % label, file=sys.stderr)
+
+
+def scan_loose(d, label, found):
+    if d[:4] == ZSTD_MAGIC:
+        z = zstd_decompress(d)
+        if z is None:
+            found.skipped["zstd file (no zstd module)"] += 1
+        else:
+            scan_blob(z, label, found)
+    else:
+        z = kt_gz(d)
+        if z is None:
+            # The original raw mmap scan found BNSH only. Its GLSLC
+            # containment check iterated one byte at a time and never matched.
+            scan_bnsh(d, label, found)
+        else:
+            scan_blob(z, label, found)
+
+
+def scan_one(path, label, size, found):
+    """Scan a file, or return True if it needs the CRA file table."""
     if label == "main":
         scan_blob(nso_image(path), "main", found)
         return
@@ -727,24 +896,21 @@ def scan_one(path, label, found):
         return
     with open(path, "rb") as f:
         head = f.read(16)
-    if head[:8] in (IDRK, PDRK):
-        idrk_shaders(path, label, found)
-    elif head[:4] == SHN_MAGIC:
-        with open(path, "rb") as f:
+        if head[:4] == o2n_cra.MAGIC:
+            return True
+        if head[:8] in (IDRK, PDRK):
+            idrk_shaders(path, label, found)
+        elif head[:4] == SHN_MAGIC:
+            f.seek(0)
             shn_shaders(f.read(), label, found)
-    elif linkdata_index(path):
-        linkdata_shaders(path, label, found)
-    elif os.path.getsize(path):
-        with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-            if head[:4] == ZSTD_MAGIC:
-                z = zstd_decompress(d)
-                if z is None:
-                    found.skipped["zstd file (no zstd module)"] += 1
-                else:
-                    scan_blob(z, label, found)
+        elif linkdata_index(path):
+            linkdata_shaders(path, label, found)
+        elif head:
+            if size <= LOOSE_READ_BYTES:
+                scan_loose(head + f.read(), label, found)
             else:
-                z = kt_gz(d)
-                scan_blob(z if z is not None else d, label, found)
+                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+                    scan_loose(d, label, found)
 
 
 MODULE_DIR = "modules"  # include/o2n/config.h O2N_MODULE_DIR
@@ -763,6 +929,56 @@ def saved_modules(beside, given):
     if found:
         print("o2n_shextract: %d module(s) from %s" % (len(found), d), flush=True)
     return found
+
+
+def romfs_files(root, report_progress=False):
+    """Collect paths, original relative labels and sizes from directory entries."""
+    files = []
+    dirs = [(root, "")]
+    last = time.monotonic()
+    while dirs:
+        path, prefix = dirs.pop()
+        try:
+            entries = os.scandir(path)
+        except OSError:
+            continue  # As with os.walk, ignore directories that cannot be read.
+        with entries:
+            for entry in entries:
+                rel = prefix + entry.name
+                if entry.is_dir():
+                    if not entry.is_symlink():
+                        dirs.append((entry.path, rel + os.sep))
+                else:
+                    files.append((entry.path, "/" + rel, entry.stat().st_size))
+                    if report_progress and len(files) % 4096 == 0 and time.monotonic() - last >= 2:
+                        print("o2n_shextract: listing RomFS, %d files found" % len(files), flush=True)
+                        last = time.monotonic()
+    files.sort()
+    return files
+
+
+def romfs_jobs(files, nros, workers, skipped):
+    links = {path: idx for path, _, _ in files if (idx := linkdata_index(path))}
+    indexes = set(links.values())
+    for order, (path, label, size) in enumerate(files, len(nros) + 1):
+        if path in indexes:
+            continue  # LINKDATA reads its own index.
+        head = b""
+        if size >= min(CRA_SPLIT_MIN_BYTES, IDRK_SPLIT_MIN_BYTES):
+            with open(path, "rb") as f:
+                head = f.read(8)
+        if head[:4] == o2n_cra.MAGIC:
+            chunks = cra_jobs(path, label, nros, order)
+            if chunks is None:
+                skipped[CRA_NO_MODULE] += 1
+                warn_cra_no_module(label)
+            else:
+                yield from chunks
+            continue
+        idrk = size >= IDRK_SPLIT_MIN_BYTES and head in (IDRK, PDRK)
+        ranges = idrk_ranges(path, size, workers) if idrk else ()
+        batch = size < LOOSE_BATCH_FILE_BYTES and path not in links and not idrk
+        yield ScanJob(path, label, size, order, idrk_ranges=ranges, batch=batch)
 
 
 def main():
@@ -788,34 +1004,20 @@ def main():
     main_nso = os.path.join(exefs, "main")
     if not os.path.isfile(main_nso):
         sys.exit("o2n_shextract: no main in %s" % exefs)
-    nros += saved_modules(exefs, nros)
-    files = sorted((os.path.join(dp, f), "/" + os.path.relpath(os.path.join(dp, f), romfs))
-                   for dp, _, fs in os.walk(romfs) for f in fs)
-    # The indexes of LINKDATA archives are read with their archive.
-    indexes = {linkdata_index(p) for p, _ in files} - {None}
-    jobs = [(main_nso, "main", None, 0, ())]
-    jobs += [(n, "nro:" + os.path.basename(n), None, os.path.getsize(n), ()) for n in nros]
+    nros = tuple(nros + saved_modules(exefs, nros))
+    cra_entries.cache_clear()
+    print("o2n_shextract: listing RomFS files", flush=True)
+    start = time.monotonic()
+    files = romfs_files(romfs, report_progress=True)
+    print("o2n_shextract: listed %d RomFS files in %.2f s" %
+          (len(files), time.monotonic() - start), flush=True)
+    jobs = [ScanJob(main_nso, "main", 0, 0)]
+    jobs.extend(ScanJob(n, "nro:" + os.path.basename(n), os.path.getsize(n), order)
+                for order, n in enumerate(nros, 1))
     skipped = collections.Counter()
-    for p, r in files:
-        if p in indexes:
-            continue
-        with open(p, "rb") as f:
-            head = f.read(8)
-        if head[:4] == o2n_cra.MAGIC:
-            cj = cra_jobs(p, r, nros)
-            if cj is None:
-                skipped["CRA archive with no module that holds its file table"] += 1
-                print("o2n_shextract: %s: a CRA archive, and no module holds its file table: "
-                      "start the game once on the console, then copy the modules it saved "
-                      "with scripts/sdftp.py pull-modules <profile>" % r, file=sys.stderr)
-            else:
-                jobs += [(*job, ()) for job in cj]
-            continue
-        size = os.path.getsize(p)
-        ranges = idrk_ranges(p, size, jobs_n) if head in (IDRK, PDRK) else ()
-        jobs.append((p, r, None, size, ranges))
-    # Largest first, so one long file does not run alone at the end.
-    jobs[1:] = sorted(jobs[1:], key=lambda j: -j[3])
+    jobs.extend(romfs_jobs(files, nros, jobs_n, skipped))
+    del files
+    jobs.sort(key=job_order)
     parts = os.path.join(out, "parts")
     os.makedirs(parts, exist_ok=True)
     for old in os.listdir(parts):
@@ -824,9 +1026,9 @@ def main():
     per_src = collections.Counter()
     conflicts = []
     programs = set()
-    # Keys in job order (main, then the RomFS by size), the first copy kept.
+    # Keep the first copy in the original job order.
     with tempfile.TemporaryDirectory(prefix=".idrk-", dir=out) as scratch:
-        for label, part, index in scan_jobs(jobs, parts, scratch, jobs_n, skipped, programs):
+        for label, part, index in scan_jobs(jobs, parts, scratch, jobs_n, nros, skipped, programs):
             for k, (st, off, nctl, ncode, where) in index.items():
                 if k in keys:
                     if keys[k][1] != st:

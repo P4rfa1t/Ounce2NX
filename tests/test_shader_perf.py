@@ -718,6 +718,266 @@ class ShaderExtractionTests(unittest.TestCase):
         struct.pack_into("<I", header, 0x2c, 0x100000 if compressed else 0)
         return header + payload, sx.shader_key(ctl, code)
 
+    def test_engine_logs_shader_counts_alongside_progress(self):
+        line = "o2n_shextract: 512/1024 files, 10 shader copies found"
+        proc = SimpleNamespace(stdout=io.StringIO(line + "\n"), wait=lambda: 0)
+        with mock.patch.object(engine, "write_job"), \
+                mock.patch.object(engine.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(engine, "emit") as emit:
+            engine.run_tool("profile", "extract", ["extract"])
+        self.assertIn(mock.call("progress", task="extract", done=512, total=1024,
+                               unit="files", text="Part 1 of 3, finding the shaders"),
+                      emit.call_args_list)
+        emit.assert_any_call("log", level="info", text=line)
+
+    def test_large_loose_file_set_batches_with_bounded_submission(self):
+        # Defer all execution until wait(), and finish the latest submitted
+        # job first so an earlier source's duplicate arrives last.
+        class DeferredPool:
+            def __init__(self):
+                self.pending = {}
+                self.high_water = self.submitted = 0
+                self.large_high_water = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                pass
+
+            def submit(self, fn, *args):
+                future = cf.Future()
+                self.pending[future] = fn, args
+                self.high_water = max(self.high_water, len(self.pending))
+                self.large_high_water = max(self.large_high_water, sum(
+                    task.large_loose() for _, (task, _) in self.pending.values()))
+                self.submitted += 1
+                return future
+
+            def wait(self, pending, *, timeout, return_when):
+                self_test.assertEqual(pending.keys(), self.pending.keys())
+                self_test.assertEqual(return_when, cf.FIRST_COMPLETED)
+                future = next(reversed(self.pending))
+                fn, args = self.pending.pop(future)
+                future.set_result(fn(*args))
+                return {future}, self.pending.keys()
+
+        count = 200_000
+        workers = 3
+        self_test = self
+        pool = DeferredPool()
+        earlier, later = "/000000.bin", "/199999.bin"
+        blobs = {label: self.entry(1, copy)[0][0x34:]
+                 for label, copy in ((earlier, 1), (later, 2))}
+
+        def scan(path, label, size, found):
+            if label in blobs:
+                sx.scan_blob(blobs[label], label, found)
+
+        def extract(jobs, out):
+            out.mkdir()
+            log = io.StringIO()
+            rows = {}
+            with contextlib.redirect_stdout(log):
+                results = sx.scan_jobs(jobs, out, out, workers, (), sx.collections.Counter(), set())
+                for label, part, index in results:
+                    for key, (stage, offset, ctl, code, where) in index.items():
+                        with (out / part).open("rb") as f:
+                            f.seek(offset)
+                            rows.setdefault(key, (stage, label, where, f.read(ctl + code)))
+            return rows, log.getvalue()
+
+        files = [(f"{i:06}.bin", f"/{i:06}.bin", 128) for i in range(count)]
+        main = sx.ScanJob("main", "main", 0, 0)
+        with mock.patch("builtins.open", side_effect=AssertionError("unexpected header read")):
+            loose = list(sx.romfs_jobs(files, (), workers, sx.collections.Counter()))
+        large = [sx.ScanJob(f"large{i}", f"/large{i}", sx.LARGE_LOOSE_BYTES, count + i + 1)
+                 for i in range(4)]
+        jobs = [main, *large, *loose]
+        unbatched = [main, loose[0]._replace(batch=False), loose[-1]._replace(batch=False)]
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sx, "scan_one", scan), \
+                mock.patch.object(sx.cf, "ProcessPoolExecutor", return_value=pool), \
+                mock.patch.object(sx.cf, "wait", side_effect=pool.wait):
+            root = Path(tmp)
+            rows, log = extract(jobs, root / "batched")
+            self.assertEqual(pool.submitted, 1 + len(large)
+                             + (count + sx.LOOSE_BATCH_MAX_FILES - 1) // sx.LOOSE_BATCH_MAX_FILES)
+            self.assertEqual(pool.high_water, workers * 4)
+            self.assertEqual(pool.large_high_water, sx.LARGE_LOOSE_IN_FLIGHT)
+            self.assertEqual(len(list((root / "batched").iterdir())), 2)
+            expected, _ = extract(unbatched, root / "unbatched")
+            self.assertEqual(rows, expected)
+            _, label, where, data = next(iter(rows.values()))
+            self.assertEqual(label, earlier)
+            self.assertEqual(where, earlier + "#GLSLC@0x0")
+            self.assertEqual(data[0x4f], 1)
+            total = count + len(large) + 1
+            self.assertIn(f"0/{total} files", log)
+            self.assertIn(f"{total}/{total} files, 2 shader copies found", log)
+
+    def test_empty_loose_files_leave_no_part(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty, plain = root / "empty", root / "plain"
+            empty.touch()
+            plain.write_bytes(b"no shaders here")
+            main = root / "main"
+            main.write_bytes(b"NSO0" + bytes(0xfc))
+            jobs = [sx.ScanJob(str(main), "main", 0, 0),
+                    sx.ScanJob(str(plain), "/plain", plain.stat().st_size, 1, batch=True),
+                    sx.ScanJob(str(empty), "/empty", 0, 2, batch=True)]
+            tasks, _ = sx.scan_tasks(jobs, root, root)
+            self.assertEqual(len(tasks), 2)
+            self.assertEqual(len(tasks[1].jobs), 2)
+            for task in tasks:
+                self.assertEqual(sx.scan_task(task, ()), ([], set(), 0))
+                self.assertFalse(Path(task.part).exists())
+
+    def test_loose_read_and_mmap_find_the_same_program(self):
+        bnsh = bytearray(0x160)
+        bnsh[:8] = sx.BNSH_MAGIC
+        bnsh[0x60:0x64] = b"grsc"
+        struct.pack_into("<IQ", bnsh, 0x7c, 1, 0x90)
+        struct.pack_into("<Q", bnsh, 0xa0, 0xd0)
+        keys = []
+        for slot, record, shader_type in ((0, 0x110, 1), (4, 0x130, 5)):
+            ctl = self.entry(slot)[0][-0x58:-8]
+            code = struct.pack("<II", shader_type << 10, slot)
+            offset = len(bnsh)
+            struct.pack_into("<Q", bnsh, 0xd8 + slot * 8, record)
+            struct.pack_into("<QQII", bnsh, record + 8, offset, offset + len(ctl),
+                             len(code), len(ctl))
+            bnsh.extend(ctl + code)
+            keys.append(sx.shader_key(ctl, code))
+        raw = bnsh + self.entry(10)[0][0x34:]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "program"
+            path.write_bytes(raw)
+            job = sx.ScanJob(str(path), "/program", len(raw), 1)
+            parts = [root / name for name in ("read.bin", "mmap.bin")]
+            results = []
+            for limit, part in zip((len(raw), 0), parts):
+                with mock.patch.object(sx, "LOOSE_READ_BYTES", limit):
+                    results.append(sx.scan_task(sx.ScanTask((job,), part, len(raw)), ()))
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(parts[0].read_bytes(), parts[1].read_bytes())
+            records, programs, _ = results[0]
+            self.assertEqual(set(records[0][2]), set(keys))
+            self.assertEqual(programs, {(keys[0], "-", "-", "-", keys[1])})
+
+    def test_small_cra_and_linkdata_match_individual_archive_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exefs, romfs = root / "exefs", root / "romfs"
+            exefs.mkdir()
+            romfs.mkdir()
+            (exefs / "main").write_bytes(b"NSO0" + bytes(0xfc))
+            competing, shared = self.entry(1, 1)
+            (romfs / "loose").write_bytes(competing)
+            link, linked = self.entry(2)
+            link = link[0x34:]
+            (romfs / "DATA1.bin").write_bytes(link)
+            (romfs / "DATA0.bin").write_bytes(struct.pack("<4Q", 0, len(link), len(link), 0))
+
+            nro = bytearray(0x200)
+            nro[0x10:0x14] = b"NRO0"
+            struct.pack_into("<I", nro, 0x24, 0x100)
+            # The two adrp/add pairs read the CRA file table and checksums.
+            struct.pack_into("<6I", nro, 0x40, 0x90000000, 0x91040000, 0x52800240,
+                             0x78e0d800, 0x1b000000, 0x52800080)
+            struct.pack_into("<4I", nro, 0x60, 0x90000000, 0x91060000, 0xd28e6aa0, 0xf2aaaca0)
+            archive = bytearray(b"CRA." + bytes(12))
+            for i, name in enumerate(("a", "b")):
+                entry, key = self.entry(1 if i == 0 else 3, 2)
+                raw = entry[0x34:]
+                plain = raw + bytes(-len(raw) % 16)
+                offset = len(archive)
+                archive.extend(sx.o2n_cra.scramble(name, plain))
+                word = sx.o2n_cra.sum_word(name)
+                total = sum(struct.unpack_from("<Q", plain, pos + word * 8)[0]
+                            for pos in range(0, len(plain), 16)) & ((1 << 64) - 1)
+                record = 0x104 + i * 18
+                struct.pack_into("<HBBI", nro, record, 0, 0, 0xff, len(raw) ^ 0xff00ff00)
+                nro[record + 8:record + 13] = (offset ^ 0xff00ff00ff).to_bytes(5, "little")
+                nro[record + 13] = (i - ord(name)) & 0x7f
+                struct.pack_into("<I", nro, 0x180 + i * 4, (total ^ (total >> 32)) & 0xffffffff)
+            mod = root / "test.nro"
+            mod.write_bytes(nro)
+            (romfs / "archive").write_bytes(archive)
+
+            def run(name, cutoff, options=()):
+                output = root / name
+                cli = ["extract", "-j", "2", *options, str(exefs), str(romfs), str(output)]
+                with mock.patch.object(sys, "argv", cli), \
+                        mock.patch.object(sx, "CRA_SPLIT_MIN_BYTES", cutoff), \
+                        mock.patch.object(sx.cf, "ProcessPoolExecutor", cf.ThreadPoolExecutor), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    sx.main()
+                return output, stderr.getvalue()
+
+            missing, warning = run("missing", sx.CRA_SPLIT_MIN_BYTES)
+            self.assertIn("no module holds its file table", warning)
+            self.assertIn(sx.CRA_NO_MODULE, (missing / "summary.txt").read_text())
+            self.assertEqual(set(sb.load_extract(missing)), {shared, linked})
+            jobs = list(sx.romfs_jobs(sx.romfs_files(romfs), (), 2, sx.collections.Counter()))
+            self.assertEqual({job.label for job in jobs}, {"/archive", "/loose", "/DATA1.bin"})
+            self.assertFalse(next(job.batch for job in jobs if job.label == "/DATA1.bin"))
+            self.assertTrue(next(job.batch for job in jobs if job.label == "/archive"))
+
+            def payloads(out):
+                lines = (out / "shaders.tsv").read_text().splitlines()[1:]
+                rows = {}
+                for line in lines:
+                    k, st, part, offset, ctl, code, where = line.split("\t")
+                    start = int(offset)
+                    data = (out / "parts" / part).read_bytes()
+                    rows[k] = st, where, data[start:start + int(ctl) + int(code)]
+                return rows
+
+            batched, _ = run("batched", sx.CRA_SPLIT_MIN_BYTES, ("--nro", str(mod)))
+            split, _ = run("split", 1, ("--nro", str(mod)))
+            rows = payloads(batched)
+            self.assertEqual(rows, payloads(split))
+            self.assertEqual(set(rows), {shared, linked, key})
+            self.assertEqual(rows[shared][1].split("#")[0], "/loose")
+            self.assertEqual(rows[shared][2][0x4f], 1)
+            self.assertEqual(rows[key][1], "/archive#b#GLSLC@0x0")
+            for name in ("summary.txt", "programs.tsv"):
+                self.assertEqual((batched / name).read_bytes(), (split / name).read_bytes())
+
+    def test_zbic_main_takes_precedence_over_batched_loose_shader(self):
+        if not sx.o2n_zbic._decoder_path().is_file():
+            self.skipTest("build o2n-zbic to test extraction")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exefs, romfs, output = root / "exefs", root / "romfs", root / "out"
+            exefs.mkdir()
+            romfs.mkdir()
+            entry, key = self.entry(1, 1)
+            plain = entry[0x34:]
+            raw = (b"ZBIC\x60" + struct.pack("<H", len(plain) - 256)
+                   + ((len(plain) << 3) | 1).to_bytes(3, "little") + plain)
+            nso = bytearray(0x100)
+            nso[:4] = b"NSO0"
+            struct.pack_into("<I", nso, 12, 0x89)
+            struct.pack_into("<III", nso, 0x10, len(nso), 0, len(plain))
+            for i in (1, 2):
+                struct.pack_into("<III", nso, 0x10 + i * 16, len(nso) + len(raw), i * 0x1000, 0)
+            struct.pack_into("<I", nso, 0x60, len(raw))
+            nso[0xa0:0xc0] = hashlib.sha256(plain).digest()
+            (exefs / "main").write_bytes(nso + raw)
+            (romfs / "loose").write_bytes(self.entry(1, 2)[0])
+            result = subprocess.run([sys.executable, "-I", "-B", sx.__file__, "-j", "2",
+                                     str(exefs), str(romfs), str(output)],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(set(sb.load_extract(output)), {key})
+            self.assertIn("main#GLSLC@0x0", (output / "shaders.tsv").read_text())
+            self.assertEqual((output / "parts" / "0.bin").read_bytes()[0x4f], 1)
+
     def test_large_idrk_and_pdrk_keep_original_index_and_part_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
