@@ -1055,22 +1055,22 @@ def is_nup(path):
         return False
 
 
+def nup_version(package):
+    """The profile version for a NUP package."""
+    return 0 if package["kind"] == "base" else package["version"]
+
+
 def new_game_nup(nup):
     """(version, exefs in a temporary folder, that folder) for a new game
-    from a NUP: the newest version it holds, only its code written out (the
-    game's page then extracts it all, as nup)."""
-    held = nup_tool(["info", nup], need_zstd=False)["packages"]
-    have = sorted({0 if p["kind"] == "base" else p["version"] for p in held
-                   if p["kind"] in ("base", "update") and not p["empty"]})
-    if not have:
-        raise Failure("no_package", "This NUP holds no game.", NUP_FIX["no_code"])
+    from a NUP: the selected program's newest version, with only its code
+    written out (the game's page then extracts it all, as nup)."""
     tmp = tempfile.mkdtemp(prefix="o2n-new-game-")
     try:
-        r = nup_tool(["extract", nup, tmp, "--only", "exefs", "--version", str(have[-1])])
-    except Failure:
+        r = nup_tool(["extract", nup, tmp, "--only", "exefs"])
+        return nup_version(r), r["exefs"], tmp
+    except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
-    return have[-1], r["exefs"], tmp
 
 
 def cmd_new_game(args):
@@ -1091,7 +1091,7 @@ def cmd_new_game(args):
     if os.path.isfile(path) and is_nup(path):
         version, exefs, tmp = new_game_nup(os.path.abspath(path))
         try:
-            res = make_new_game(exefs, name)
+            res = make_new_game(exefs, name, version=version)
             cmd_set_local([res["folder"], "exefs="])  # the extraction chooses it
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -1123,7 +1123,7 @@ def cmd_new_game(args):
     return res
 
 
-def make_new_game(exefs, name):
+def make_new_game(exefs, name, version=None):
     """The profile for the game at `exefs`, named `name`, unless a profile
     here is made for it: {"folder", "name"}."""
     same = profile_of_dump(exefs)
@@ -1131,10 +1131,11 @@ def make_new_game(exefs, name):
         raise Failure("exists", "%s in the list is this game." % game_info(same)["name"])
     folder = folder_for(name)
     pdir = os.path.join(games_dir(), folder)
-    r = subprocess.run([sys.executable, "-I", "-X", "utf8",
-                        os.path.join(SCRIPTS, "pack-game.py"), "new",
-                        exefs, name, folder, pdir],
-                       stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+    cmd = [sys.executable, "-I", "-X", "utf8", os.path.join(SCRIPTS, "pack-game.py"), "new"]
+    if version is not None:
+        cmd += ["--version", str(version)]
+    cmd += ["--", exefs, name, folder, pdir]
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                        errors="replace", creationflags=CREATE_NO_WINDOW)
     if r.returncode != 0:
         if os.path.isdir(pdir) and not os.path.exists(os.path.join(pdir, "profile.ini")):
@@ -1592,31 +1593,31 @@ def nup_tool(argv, progress=None, need_zstd=True):
                       "Set up the shader extractor's Python under Setup (it has zstd), or "
                       "use Python 3.14.")
     tool = os.environ.get("O2N_NUP") or os.path.join(OWN_REPO, "tools", "host", "o2n_nup.py")
-    p = subprocess.Popen([py, "-I", "-X", "utf8", "-u", tool] + argv + ["--json"], cwd=REPO,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-                         creationflags=CREATE_NO_WINDOW)
     result, error = None, None
-    for line in p.stdout:
-        line = line.rstrip()
-        m = re.match(r"o2n_nup: progress (\d+) (\d+)$", line)
-        if m:
-            if progress:
-                progress(int(m.group(1)), int(m.group(2)))
-            continue
-        if line.startswith("{"):
-            try:
-                result = json.loads(line)
-                continue
-            except ValueError:
-                pass
-        if line:
-            m = re.match(r"o2n_nup: error: (\w+): (.*)", line)
+    with subprocess.Popen([py, "-I", "-X", "utf8", "-u", tool] + argv + ["--json"], cwd=REPO,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                          creationflags=CREATE_NO_WINDOW) as p:
+        for line in p.stdout:
+            line = line.rstrip()
+            m = re.match(r"o2n_nup: progress (\d+) (\d+)$", line)
             if m:
-                error = (m.group(1), m.group(2))  # the failure says it (once)
+                if progress:
+                    progress(int(m.group(1)), int(m.group(2)))
                 continue
-            emit("log", level="info", text=redact(line))
-    rc = p.wait()
+            if line.startswith("{"):
+                try:
+                    result = json.loads(line)
+                    continue
+                except ValueError:
+                    pass
+            if line:
+                m = re.match(r"o2n_nup: error: (\w+): (.*)", line)
+                if m:
+                    error = (m.group(1), m.group(2))  # the failure says it (once)
+                    continue
+                emit("log", level="info", text=redact(line))
+        rc = p.wait()
     if rc or result is None:
         code, text = error or ("nup_failed", "o2n_nup.py ended with exit %d" % rc)
         raise Failure(code, text[:1].upper() + text[1:] + ".",
@@ -1665,16 +1666,15 @@ def cmd_nup(args):
     if info["several_versions"]:
         # Each version the profile is made for that the NUP holds (none: the
         # newest, and the tool says what the NUP holds).
-        held = nup_tool(["info", nup], need_zstd=False)["packages"]
+        held = [p for p in nup_tool(["info", nup], need_zstd=False)["packages"]
+                if p["kind"] in ("base", "update") and not p["empty"]]
         for p in held:
-            if p["kind"] in ("base", "update") and not p["empty"]:
-                v = 0 if p["kind"] == "base" else p["version"]
-                if v in info["versions"]:
-                    weight[v] = weight.get(v, 0) + max(1, p["bytes"])
+            v = nup_version(p)
+            if v in info["versions"]:
+                weight[v] = weight.get(v, 0) + max(1, p["bytes"])
         vers = sorted(weight)
         if not vers:
-            have = sorted({0 if p["kind"] == "base" else p["version"] for p in held
-                           if p["kind"] in ("base", "update") and not p["empty"]})
+            have = sorted({nup_version(p) for p in held})
             names = [version_name(v) for v in have]
             names = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else \
                 "".join(names) or "no game"
@@ -1736,7 +1736,7 @@ def cmd_nup(args):
     return {"exefs": r["exefs"], "root": dump_root(r["exefs"]), "folder": r["folder"],
             "bytes": sum(x["bytes"] for x in results),
             "written": sum(x["written"] for x in results),
-            "versions": [x["version"] for x in results]}
+            "versions": [nup_version(x) for x in results]}
 
 
 def cmd_adopt_local(args):

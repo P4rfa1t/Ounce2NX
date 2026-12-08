@@ -12,7 +12,7 @@ local.ini, which holds the paths on this machine (scripts/o2n_profile.py;
 games/local.ini.template shows what it holds).
 
 Commands:
-  new <exefs dir> <name> <folder> [profile folder]
+  new <exefs dir> <name> <folder> [profile folder] [--version N]
         write a new profile with a freshly generated title ID
         (default folder: games/<folder>)
   pack <profile folder or .ini>
@@ -39,6 +39,7 @@ Profile keys:
                    write (default: nacptool's, 0x180000)
 """
 
+import argparse
 import hashlib
 import json
 import os
@@ -178,7 +179,8 @@ def fix_nacp(path, tid, prof):
 def game_program_id(exefs):
     """Program ID in the dump's main.npdm (ACI0), or None."""
     try:
-        data = open(os.path.join(exefs, "main.npdm"), "rb").read()
+        with open(os.path.join(exefs, "main.npdm"), "rb") as f:
+            data = f.read()
     except OSError:
         return None
     if data[:4] != b"META" or len(data) < 0x80:
@@ -232,14 +234,19 @@ def version_from_exefs(exefs):
 
 
 def cmd_new(args):
-    if len(args) < 3:
-        die("usage: new <exefs dir> <name> <folder> [profile folder]")
-    exefs, name, folder = os.path.abspath(args[0]), args[1], args[2]
+    parser = argparse.ArgumentParser(prog="pack-game.py new")
+    parser.add_argument("exefs", metavar="exefs-dir")
+    parser.add_argument("name")
+    parser.add_argument("folder")
+    parser.add_argument("profile_folder", nargs="?")
+    parser.add_argument("--version", type=int, help="the dump's update version (0 for base)")
+    opts = parser.parse_args(args)
+    exefs, name, folder = os.path.abspath(opts.exefs), opts.name, opts.folder
     if not FOLDER_RE.fullmatch(folder):
         die("folder may only use letters, digits and ._-")
     if not os.path.isfile(os.path.join(exefs, "main.npdm")):
         die("%s has no main.npdm; is it an ExeFS directory?" % exefs)
-    pdir = args[3] if len(args) > 3 else os.path.join(REPO, "games", folder)
+    pdir = opts.profile_folder if opts.profile_folder is not None else os.path.join(REPO, "games", folder)
     path = os.path.join(pdir, o2n_profile.PROFILE_NAME)
     local = os.path.join(pdir, o2n_profile.LOCAL_NAME)
     if os.path.exists(path):
@@ -250,7 +257,7 @@ def cmd_new(args):
         tid = 0x0100000000000000 | (secrets.randbits(35) << 13)
         if tid >= APP_MIN and tid != gid:
             break
-    version = version_from_exefs(exefs)
+    version = opts.version if opts.version is not None else version_from_exefs(exefs)
     os.makedirs(os.path.join(pdir, o2n_profile.PATCH_DIR), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write("# Ounce2NX game profile (docs/profile.md). Patches go in patches/*.ini,\n"

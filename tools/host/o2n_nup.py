@@ -387,10 +387,9 @@ class Nup:
     # ---- what it holds ----
 
     def real(self):
-        """The packages that hold a game version: base games with files and
-        updates (a base record with no files means no base game)."""
+        """The base and update packages that contain game files."""
         return [k for k in self.packages
-                if (k.kind == BASE and not k.empty()) or k.kind == UPDATE]
+                if k.kind in (BASE, UPDATE) and not k.empty()]
 
     def label(self):
         """(name, display version) from the metadata: the base game's, else
@@ -449,7 +448,7 @@ def pick(nup, version=None, title_id=None):
         return updates[-1], base
     if base:
         return base, None
-    raise Error("no_package", "%s holds no game, only DLC" % this)
+    raise Error("no_package", "%s holds no game files" % this)
 
 
 def held(updates, base=None):
