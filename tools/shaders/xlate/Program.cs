@@ -194,7 +194,7 @@ static class Program
 
         if (args.Length == 1 && args[0] == "selftest")
         {
-            return HalfLaneTest.Run() | PredLutTest.Run();
+            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run();
         }
 
         if (args.Length is 1 or 2 && args[0] == "worker")
