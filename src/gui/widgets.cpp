@@ -24,26 +24,60 @@ std::string mb(double bytes)
     }
     return t;
 }
+
+std::string progressPhase(const Progress& p)
+{
+    if (p.phase == "scanning") {
+        return tr("gui/progress/movie_scanning");
+    }
+    if (p.phase == "probing") {
+        return tr("gui/progress/movie_probing");
+    }
+    if (p.phase == "extracting") {
+        return tr("gui/progress/movie_extracting");
+    }
+    if (p.phase == "encoding") {
+        return tr("gui/progress/movie_encoding");
+    }
+    if (p.phase == "packing") {
+        return tr("gui/progress/movie_packing");
+    }
+    return p.text;
 }
 
-std::string progressText(const Task& t)
+std::string progressUnit(const Progress& p, double count)
+{
+    if (p.unitKey == "files") {
+        return count == 1 ? tr("gui/progress/file") : tr("gui/progress/files");
+    }
+    if (p.unitKey == "movies") {
+        return count == 1 ? tr("gui/progress/movie") : tr("gui/progress/movies");
+    }
+    return p.unit;
+}
+}
+
+std::string progressText(const Task& t, const std::string& fallback)
 {
     const Progress& p = t.progress;
-    std::string s = p.text;
-    if (p.total > 0) {
+    std::string s = progressPhase(p);
+    bool scanning = p.phase == "scanning" && p.done > 0;
+    if (p.total > 0 || scanning) {
         std::string n;
         if (p.unit == "bytes") {
             n = trf("gui/progress/amount", mb(p.done), mb(p.total));
         } else {
-            n = trf("gui/progress/number", p.done, p.total);
-            if (!p.unit.empty()) {
-                n = trf("gui/progress/unit", n, p.unit);
+            n = scanning ? trf("gui/progress/count", p.done)
+                         : trf("gui/progress/number", p.done, p.total);
+            std::string unit = progressUnit(p, scanning ? p.done : p.total);
+            if (!unit.empty()) {
+                n = trf("gui/progress/unit", n, unit);
             }
         }
         s = s.empty() ? n : trf("gui/progress/text", s, n);
     }
     if (s.empty()) {
-        s = tr("gui/progress/working");
+        s = fallback.empty() ? tr("gui/progress/working") : fallback;
     }
     if (p.etaSec) {
         long long seconds = *p.etaSec;
@@ -64,6 +98,9 @@ std::string progressText(const Task& t)
 float progressFraction(const Task& t)
 {
     const Progress& p = t.progress;
+    if (p.fraction) {
+        return static_cast<float>(*p.fraction);
+    }
     return p.total > 0 ? (float)(p.done / p.total) : -1.f;
 }
 

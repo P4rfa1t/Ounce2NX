@@ -2227,10 +2227,7 @@ class GamesTab : public brls::Box
             }
         }
         if (busy && note.empty()) {
-            const Progress& progress = t.progress;
-            std::string p = progress.text.empty() && progress.total <= 0
-                                ? s.busyText : progressText(t);
-            s.status->setProgress(progressFraction(t), (p.empty() ? progressText(t) : p) + warning);
+            s.status->setProgress(progressFraction(t), progressText(t, s.busyText) + warning);
         } else if (note.empty() && !waits.empty()) {
             s.status->setText(waits, color::text2());
         } else {

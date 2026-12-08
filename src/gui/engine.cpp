@@ -139,7 +139,28 @@ void dispatch(int gen, const Call& call, const json::Value& v)
         return;
     }
     if (t == "progress" && call.progress) {
-        Progress progress{v["done"].num(), v["total"].num(), v["unit"].str(), v["text"].str(), {}};
+        Progress progress;
+        progress.done = v["done"].num();
+        progress.total = v["total"].num();
+        progress.unit = v["unit"].str();
+        progress.text = v["text"].str();
+        progress.phase = v["phase"].str();
+        progress.unitKey = v["unit_key"].str();
+        double fraction = v["fraction"].num(-1);
+        if (fraction >= 0 && fraction <= 1) {
+            progress.fraction = fraction;
+        }
+        // An older backend sends the English movie phase as text only.
+        if (v["task"].str() == "movies" && progress.phase.empty()) {
+            if (progress.text == "Looking for movies") {
+                progress.phase = "scanning";
+            } else if (progress.text == "Re-encoding") {
+                progress.phase = "encoding";
+            }
+            if (progress.unit == "movies") {
+                progress.unitKey = "movies";
+            }
+        }
         double eta = v["eta_sec"].num();
         if (eta >= 1 && eta < static_cast<double>(std::numeric_limits<long long>::max()) &&
             std::floor(eta) == eta) {
@@ -425,6 +446,8 @@ void loadSettings()
             g_settings.bestOfTwo = v;
         } else if (k == "fix_pack") {
             g_settings.fixPack = v;
+        } else if (k == "movie_speed") {
+            g_settings.movieSpeed = (v == "2" || v == "3" || v == "4") ? std::stoi(v) : 2;
         } else if (k == "language") {
             g_settings.language = ui::normalizeLanguage(v);
         } else if (k == "trusted" && !v.empty()) {
@@ -463,6 +486,7 @@ bool saveSettings(std::string* error)
         f << "memory = " << g_settings.memory << "\n";
         f << "best_of_two = " << g_settings.bestOfTwo << "\n";
         f << "fix_pack = " << g_settings.fixPack << "\n";
+        f << "movie_speed = " << g_settings.movieSpeed << "\n";
         f << "language = " << ui::normalizeLanguage(g_settings.language) << "\n";
         for (const auto& t : g_settings.trusted) {
             f << "trusted = " << t << "\n";
@@ -646,6 +670,7 @@ int run(const std::vector<std::string>& args, Call call)
     if (g_settings.fixPack == "on") {
         envs.emplace_back("O2N_SHADER_FIX_PACK", "1");
     }
+    envs.emplace_back("O2N_MOVIE_SPEED", std::to_string(g_settings.movieSpeed));
     for (const auto& kv : {std::make_pair("O2N_FTP_HOST", &g_settings.host),
                            std::make_pair("O2N_FTP_PORT", &g_settings.port),
                            std::make_pair("O2N_FTP_USER", &g_settings.user),

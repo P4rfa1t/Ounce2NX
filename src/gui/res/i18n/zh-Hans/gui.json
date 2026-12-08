@@ -39,7 +39,14 @@
     "best_of_two": "两次编译择优",
     "full_pack": "完整包",
     "fix_pack": "修补包",
-    "rebuilds": "重建方式"
+    "rebuilds": "重建方式",
+    "movie_pack": "视频包",
+    "movie_speed": "编码速度",
+    "movie_speed_quality": "高画质 (2)",
+    "movie_speed_balanced": "均衡 (3)",
+    "movie_speed_fast": "快速 (4)",
+    "movie_speed_note": "更高的档位转码更快，文件体积可能略有增加。默认档位为 2。",
+    "movie_speed_save_failed": "无法保存编码速度"
   },
   "console": {
     "wifi_ftp": "Wi-Fi（FTP）",
@@ -125,7 +132,17 @@
   "progress": {
     "amount": "{0} / {1}",
     "number": "{0:.0f} / {1:.0f}",
+    "count": "{0:.0f}",
     "unit": "{0} {1}",
+    "file": "个文件",
+    "files": "个文件",
+    "movie": "段影片",
+    "movies": "段影片",
+    "movie_scanning": "正在查找影片",
+    "movie_probing": "正在读取影片头信息",
+    "movie_extracting": "正在提取原始影片",
+    "movie_encoding": "正在重新编码",
+    "movie_packing": "正在验证并打包",
     "text": "{0}：{1}",
     "with_eta": "{0}，{1}",
     "eta_under_minute": "剩余不到 1 分钟",

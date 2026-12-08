@@ -37,13 +37,22 @@ it (the profile's movie_pack).
 """
 import argparse
 import concurrent.futures
+from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass, field
 import hashlib
+from itertools import islice
 import json
+import math
 import os
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
+import time
+import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shaders"))
 import o2n_cra  # noqa: E402
@@ -59,10 +68,80 @@ ENTRY = 0x140
 PATH_MAX = 0x100
 CHECK = 4096
 M64 = (1 << 64) - 1
+MAX_OVERLAYS = 256  # O2N_ROMFS_MAX_OVERLAYS in include/o2n/romfs.h
+SCAN_SCHEMA = 1
+ENCODE_SCHEMA = 1  # Bump when the encoded WebM settings or muxing change.
+VALIDATION_SCHEMA = 1
+SCAN_WORKERS = 8
+PROBE_WORKERS = 4
+VALIDATE_WORKERS = 2  # CRA ranges can need several copies of an encoded clip.
+UPDATE_INTERVAL = 0.5
+PHASES = {
+    "scanning": ("Looking for movies", "files"),
+    "probing": ("Probing movie headers", "movies"),
+    "extracting": ("Extracting originals", "movies"),
+    "encoding": ("Re-encoding", "movies"),
+    "packing": ("Validating and packing", "movies"),
+}
 
 
 class Error(Exception):
     pass
+
+
+def progress(phase, done=0, total=0, **extra):
+    title, unit = PHASES[phase]
+    event = dict(phase=phase, done=done, total=total, text=title, unit=unit, unit_key=unit, **extra)
+    sys.stdout.write("o2n_movies: progress " + json.dumps(event) + "\n")
+    sys.stdout.flush()
+
+
+class PhaseProgress:
+    def __init__(self, phase, done=0, total=0):
+        self.phase = phase
+        self.done = done
+        self.total = total
+        self.last = time.monotonic()
+        progress(phase, done, total)
+
+    def advance(self, amount=1, force=False):
+        self.done += amount
+        now = time.monotonic()
+        if force or now - self.last >= UPDATE_INTERVAL:
+            progress(self.phase, self.done, self.total)
+            self.last = now
+
+
+@contextmanager
+def temp_path(directory, suffix=".tmp"):
+    fd, path = tempfile.mkstemp(prefix=".o2n-", suffix=suffix, dir=directory)
+    os.close(fd)
+    try:
+        yield path
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def load_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_json(path, data):
+    with temp_path(os.path.dirname(path)) as tmp:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, separators=(",", ":"))
+            f.write("\n")
+        os.replace(tmp, path)
+
+
+def json_key(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def fnv64(d):
@@ -132,21 +211,24 @@ def block_sum(plain, word):
     return sum(q[word::2]) & M64
 
 
-def cra_range(path, new, old_plain):
+def cra_range(path, new, source, size):
     """The stored bytes for the start of a CRA file whose plain bytes were
-    old_plain and become new (a whole WebM): fill_to, one more block in the
+    in source and become new (a whole WebM): fill_to, one more block in the
     Void whose summed word keeps the checksum, scrambled. Returns (stored,
     plain)."""
-    plain = bytearray(fill_to(new, len(old_plain), 16) + bytes(16))
-    if len(plain) > len(old_plain) & ~15:
+    plain = bytearray(fill_to(new, size, 16) + bytes(16))
+    if len(plain) > size & ~15:
         raise Error("the new movie does not fit in whole blocks of the old one")
+    with open(source, "rb") as f:
+        old_plain = f.read(len(plain))
     w = o2n_cra.sum_word(path)
-    fix = (block_sum(old_plain[:len(plain)], w) - block_sum(bytes(plain), w)) & M64
+    old_sum = block_sum(old_plain, w)
+    fix = (old_sum - block_sum(plain, w)) & M64
     struct.pack_into("<Q", plain, len(plain) - 16 + 8 * w, fix)
     plain = bytes(plain)
     stored = o2n_cra.scramble(path, plain)
     back, _ = o2n_cra.unscramble(path, stored)
-    if back != plain or block_sum(plain, w) != block_sum(old_plain[:len(plain)], w):
+    if back != plain or block_sum(plain, w) != old_sum:
         raise Error("%s: the scrambled range does not read back" % path)
     return stored, plain
 
@@ -154,12 +236,19 @@ def cra_range(path, new, old_plain):
 # --- the pack ---------------------------------------------------------------------------
 
 
+def check_range_count(count):
+    if count > MAX_OVERLAYS:
+        raise Error("%d overlay ranges exceed the Switch runtime limit of %d; "
+                    "select fewer movies (for example with --only or a higher size/FPS limit)"
+                    % (count, MAX_OVERLAYS))
+
+
 def write_pack(out, ranges):
-    """ranges: dicts with path, file_size, offset, data (stored bytes),
-    check. Sorted by path, then offset, as the runtime wants."""
+    """Stream spooled ranges in path/offset order, as the runtime expects."""
+    check_range_count(len(ranges))
     ranges = sorted(ranges, key=lambda r: (r["path"], r["offset"]))
     for a, b in zip(ranges, ranges[1:]):
-        if a["path"] == b["path"] and a["offset"] + len(a["data"]) > b["offset"]:
+        if a["path"] == b["path"] and a["offset"] + a["size"] > b["offset"]:
             raise Error("ranges overlap in %s" % a["path"])
     at = HEADER + ENTRY * len(ranges)
     at += -at % 16
@@ -170,75 +259,155 @@ def write_pack(out, ranges):
             raise Error("bad path %r" % r["path"])
         e = bytearray(ENTRY)
         e[:len(p)] = p
-        struct.pack_into("<QQQQQ", e, 0x100, r["file_size"], r["offset"], len(r["data"]), at,
+        struct.pack_into("<QQQQQ", e, 0x100, r["file_size"], r["offset"], r["size"], at,
                          r["check"])
         head += e
         r["at"] = at
-        at += len(r["data"])
+        at += r["size"]
         at += -at % 16
-    tmp = out + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(head)
-        for r in ranges:
-            f.seek(r["at"])
-            f.write(r["data"])
-    os.replace(tmp, out)
+    with temp_path(os.path.dirname(out)) as tmp:
+        with open(tmp, "wb") as f:
+            f.write(head)
+            for r in ranges:
+                f.seek(r["at"])
+                with open(r["spool"], "rb") as src:
+                    shutil.copyfileobj(src, f, 1 << 20)
+        os.replace(tmp, out)
 
 
 # --- finding the movies -----------------------------------------------------------------
 
 
+@dataclass
 class Movie:
-    def __init__(self, path, romfs_file, file_size, offset, size, entry=None):
-        self.path = path              # what to call it: the RomFS path, or archive#path
-        self.romfs_file = romfs_file  # the RomFS file that holds it
-        self.file_size = file_size
-        self.offset = offset          # of its bytes in that file
-        self.size = size
-        self.entry = entry            # its o2n_cra entry inside an archive, or None
-        self.id = path.replace("/", "__").replace("#", "@")
-        self.info = {}
+    path: str  # RomFS path, or archive#path
+    romfs_file: str
+    file_size: int
+    offset: int
+    size: int
+    entry: tuple = None  # o2n_cra entry inside an archive
+    info: dict = field(default_factory=dict)
 
 
-def find_movies(romfs, nros):
-    out = []
+def file_stamp(path):
+    st = os.stat(path)
+    return [st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size]
+
+
+def cra_indexes(nros):
     indexes = []
     for n in nros:
         # A game saves several modules; one holds the archive's file table.
         try:
             with open(n, "rb") as f:
-                indexes.append(o2n_cra.Index(f.read()))
+                entries = o2n_cra.Index(f.read()).files()
         except o2n_cra.Error:
             continue
-    for top, dirs, files in os.walk(romfs):
-        dirs.sort()
-        for name in sorted(files):
-            full = os.path.join(top, name)
-            rel = os.path.relpath(full, romfs).replace(os.sep, "/")
-            size = os.path.getsize(full)
-            with open(full, "rb") as f:
-                head = f.read(4)
-                if head == EBML:
-                    out.append(Movie(rel, rel, size, 0, size))
-                elif head == o2n_cra.MAGIC:
-                    entries = None
-                    for ix in indexes:
-                        try:
-                            entries = ix.files()
-                        except o2n_cra.Error:
-                            continue
-                        if entries and max(e[3] + e[2] for e in entries) <= size:
-                            break
-                        entries = None
-                    if entries is None:
-                        print("o2n_movies: %s: a CRA archive and no module holds its file table "
-                              "(sdftp.py pull-modules)"
-                              % rel, file=sys.stderr)
-                        continue
-                    for e in entries:
-                        if o2n_cra.head(f, e)[:4] == EBML:
-                            out.append(Movie("%s#%s" % (rel, e[1]), rel, size, e[3], e[2], e))
-    return out
+        if entries:
+            indexes.append((max(e[3] + e[2] for e in entries), entries))
+    return indexes
+
+
+def archive_movies(full, rel, size, indexes):
+    entries = next((entries for end, entries in indexes if end <= size), None)
+    if entries is None:
+        print("o2n_movies: %s: a CRA archive and no module holds its file table "
+              "(sdftp.py pull-modules)" % rel, file=sys.stderr, flush=True)
+        return []
+    with open(full, "rb") as f:
+        return [Movie("%s#%s" % (rel, e[1]), rel, size, e[3], e[2], e)
+                for e in entries if o2n_cra.head(f, e)[:4] == EBML]
+
+
+def sniff_batch(paths):
+    matches = []
+    for path in paths:
+        with open(path, "rb", buffering=0) as f:
+            magic = f.read(4)
+            if magic in (EBML, o2n_cra.MAGIC):
+                matches.append((path, magic, os.fstat(f.fileno()).st_size))
+    return len(paths), matches
+
+
+def sniff_files(pool, paths):
+    """Submit at most two batches per worker at a time, even in flat RomFS trees."""
+    paths = iter(paths)
+    while True:
+        batches = [list(islice(paths, 32)) for _ in range(2 * SCAN_WORKERS)]
+        if not batches[0]:
+            return
+        yield from pool.map(sniff_batch, filter(None, batches))
+
+
+def directory_entries(directory):
+    """Fingerprint names and file times without opening files. On Windows,
+    scandir supplies timestamps from the directory enumeration itself."""
+    st = os.stat(directory)
+    fingerprint = hashlib.sha256()
+    dirs, files = [], []
+    with os.scandir(directory) as entries:
+        ordered = sorted(entries, key=lambda entry: entry.name)
+    for entry in ordered:
+        if entry.is_dir(follow_symlinks=False):
+            if not (hasattr(entry, "is_junction") and entry.is_junction()):
+                dirs.append(entry.path)
+        elif entry.is_file():
+            stat = entry.stat()
+            fingerprint.update(os.fsencode(entry.name) + b"\0" +
+                               struct.pack("<qq", stat.st_mtime_ns, stat.st_ctime_ns))
+            files.append(entry.path)
+    return dirs, files, [st.st_dev, st.st_ino, st.st_mtime_ns, len(ordered), fingerprint.hexdigest()]
+
+
+def scan_movies(romfs, nros, work):
+    """Reuse discovery and headers for unchanged directories of the RomFS."""
+    root = os.path.realpath(romfs)
+    identity = {"schema": SCAN_SCHEMA, "root": root,
+                "nros": [[os.path.realpath(n), file_stamp(n)] for n in nros]}
+    old = load_json(os.path.join(work, "scan_cache.json"))
+    previous = old.get("dirs", {}) if old.get("identity") == identity else {}
+    if not isinstance(previous, dict):
+        previous = {}
+    current, movies, indexes = {}, [], None
+    report = PhaseProgress("scanning")
+    pending = [root]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
+        while pending:
+            directory = pending.pop()
+            rel_dir = os.path.relpath(directory, root).replace(os.sep, "/")
+            dirs, files, stamp = directory_entries(directory)
+            pending.extend(reversed(dirs))
+            cached = previous.get(rel_dir, {})
+            found = None
+            if isinstance(cached, dict) and cached.get("stamp") == stamp:
+                try:
+                    found = [Movie(**data) for data in cached["movies"]]
+                except (KeyError, TypeError):
+                    pass
+            if found is None:
+                found = []
+                for count, matches in sniff_files(pool, files):
+                    report.advance(count)
+                    for full, magic, size in matches:
+                        rel = os.path.relpath(full, root).replace(os.sep, "/")
+                        if magic == EBML:
+                            found.append(Movie(rel, rel, size, 0, size))
+                        else:
+                            if indexes is None:
+                                indexes = cra_indexes(nros)
+                            found.extend(archive_movies(full, rel, size, indexes))
+            else:
+                report.advance(len(files))
+            current[rel_dir] = {"stamp": stamp, "movies": found}
+            movies.extend(found)
+    report.advance(0, force=True)
+    return movies, {"identity": identity, "dirs": current}
+
+
+def save_scan(work, cache):
+    directories = {path: dict(directory, movies=[vars(m) for m in directory["movies"]])
+                   for path, directory in cache["dirs"].items()}
+    save_json(os.path.join(work, "scan_cache.json"), dict(cache, dirs=directories))
 
 
 def run(cmd, **kw):
@@ -250,46 +419,82 @@ def run(cmd, **kw):
     return r.stdout
 
 
-def probe(path):
-    j = json.loads(run(["ffprobe", "-v", "error", "-show_entries",
-                        "stream=index,codec_type,codec_name,width,height,r_frame_rate,pix_fmt,"
-                        "color_range,color_space,color_primaries,color_transfer:"
-                        "format=duration", "-of", "json", path]))
-    v = [s for s in j.get("streams", []) if s.get("codec_type") == "video"]
+STREAM_ENTRIES = ("stream=index,codec_type,codec_name,width,height,r_frame_rate,pix_fmt,"
+                  "color_range,color_space,color_primaries,color_transfer:format=duration")
+
+
+def media_info(streams, duration):
+    v = [s for s in streams if s.get("codec_type") == "video"]
+    seconds = float(duration) if duration and duration != "N/A" else 0.0
     return {"video": v[0] if v else None,
-            "audio": [s for s in j.get("streams", []) if s.get("codec_type") == "audio"],
-            "duration": float(j.get("format", {}).get("duration") or 0)}
+            "audio": [s for s in streams if s.get("codec_type") == "audio"],
+            "duration": seconds if seconds > 0 and math.isfinite(seconds) else 0.0}
+
+
+def probe(path):
+    j = json.loads(run(["ffprobe", "-v", "error", "-show_entries", STREAM_ENTRIES,
+                        "-of", "json", path]))
+    return media_info(j.get("streams", []), j.get("format", {}).get("duration"))
 
 
 def head_info(romfs, m, scratch):
     """The movie's video size from its first 64 KiB."""
     with open(os.path.join(romfs, m.romfs_file), "rb") as f:
         f.seek(m.offset)
-        d = f.read(min(m.size, 1 << 16) & ~15)
+        size = min(m.size, 1 << 16)
+        d = f.read(size & ~15 if m.entry else size)
     if m.entry:
         d, _ = o2n_cra.unscramble(m.entry[1], d)
-    tmp = os.path.join(scratch, "head.webm")
-    with open(tmp, "wb") as f:
-        f.write(d)
-    return probe(tmp)
+    with temp_path(scratch, ".webm") as tmp:
+        with open(tmp, "wb") as f:
+            f.write(d)
+        return probe(tmp)
+
+
+def probe_candidates(romfs, work, movies, only):
+    only = set(only)
+    candidates = [m for m in movies if not only or m.path in only or m.path.split("#")[-1] in only]
+    missing = [m for m in candidates if not m.info]
+    report = PhaseProgress("probing", len(candidates) - len(missing), len(candidates))
+    if not missing:
+        return candidates
+    with concurrent.futures.ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
+        tasks = {pool.submit(head_info, romfs, m, work): m for m in missing}
+        for task in concurrent.futures.as_completed(tasks):
+            m = tasks[task]
+            try:
+                m.info = task.result()
+            except Error as e:
+                raise Error("%s: %s" % (m.path, e)) from e
+            report.advance()
+    report.advance(0, force=True)
+    return candidates
 
 
 def packets(path):
-    """Video and audio packet counts, and key frame times of the video."""
-    out = run(["ffprobe", "-v", "error", "-show_entries", "packet=stream_index,pts_time,flags",
-               "-of", "csv=p=0", path])
-    info = probe(path)
-    vi = info["video"]["index"]
-    counts, keys = {}, []
+    """Packet counts, video keyframe times, streams and duration in one pass."""
+    out = run(["ffprobe", "-v", "error", "-show_entries",
+               "packet=stream_index,pts_time,flags:" + STREAM_ENTRIES, "-of", "compact", path])
+    counts, keys, streams, duration = {}, {}, [], None
     for line in out.splitlines():
-        f = line.split(",")
-        if len(f) < 3:
-            continue
-        si = int(f[0])
-        counts[si] = counts.get(si, 0) + 1
-        if si == vi and "K" in f[2]:
-            keys.append(f[1])
-    return counts, keys, info
+        section, *fields = line.split("|")
+        values = dict(field.split("=", 1) for field in fields if "=" in field)
+        if section == "packet":
+            si = int(values["stream_index"])
+            counts[si] = counts.get(si, 0) + 1
+            if "K" in values.get("flags", "") and values.get("pts_time", "N/A") != "N/A":
+                keys.setdefault(si, []).append(values["pts_time"])
+        elif section == "stream":
+            for key in ("index", "width", "height"):
+                if key in values and values[key] != "N/A":
+                    values[key] = int(values[key])
+            streams.append(values)
+        elif section == "format":
+            duration = values.get("duration")
+    info = media_info(streams, duration)
+    if not info["video"]:
+        raise Error("ffprobe found no video in %s" % path)
+    return counts, keys.get(info["video"]["index"], []), info
 
 
 # --- extract, encode, check -------------------------------------------------------------
@@ -303,21 +508,31 @@ def file_sha256(path):
     return h.hexdigest()
 
 
-def extract(romfs, m, src):
-    """Keep the extracted movie while it matches the current dump's bytes."""
-    with open(os.path.join(romfs, m.romfs_file), "rb") as f:
-        if m.entry:
-            d = o2n_cra.read(f, m.entry)  # checks the archive's checksum
-        else:
-            f.seek(m.offset)
-            d = f.read(m.size)
-    if len(d) != m.size:
+def extract(romfs, m, folder):
+    """Use loose movies directly and keep a checked extraction for each CRA entry."""
+    path = os.path.realpath(os.path.join(romfs, m.romfs_file))
+    stamp = file_stamp(path)
+    if stamp[-1] != m.file_size:
+        raise Error("%s: the RomFS file size changed during the scan" % m.path)
+    if not m.entry:
+        return path, file_sha256(path)
+    src = os.path.join(folder, json_key([SCAN_SCHEMA, path, stamp, m.entry]) + ".webm")
+    meta = load_json(src + ".json")
+    if meta.get("sha256") and os.path.isfile(src):
+        digest = file_sha256(src)
+        if digest == meta["sha256"]:
+            return src, digest
+    with open(path, "rb") as f:
+        data = o2n_cra.read(f, m.entry)
+    if len(data) != m.size:
         raise Error("%s: movie is cut short" % m.path)
-    if os.path.isfile(src) and file_sha256(src) == hashlib.sha256(d).hexdigest():
-        return
-    with open(src + ".tmp", "wb") as f:
-        f.write(d)
-    os.replace(src + ".tmp", src)
+    digest = hashlib.sha256(data).hexdigest()
+    with temp_path(folder) as tmp:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, src)
+    save_json(src + ".json", {"sha256": digest})
+    return src, digest
 
 
 # The bitrate cap without --max-rate: 4 Mbit/s for a 1280x720 video at 30 fps
@@ -375,7 +590,8 @@ def ffmpeg_args(a, info, keys, src, dst):
     if a.fps and rate(v.get("r_frame_rate")) > a.fps + 0.01:
         vf = "fps=%d," % a.fps + vf
     kbps = cap_kbps(a, v)
-    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
+    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+           "-nostats", "-stats_period", str(UPDATE_INTERVAL), "-progress", "pipe:1"]
     if a.hwdec == "vaapi":
         cmd += ["-hwaccel", "vaapi", "-hwaccel_device", a.vaapi_device]
     cmd += ["-i", src, "-map", "0", "-c:a", "copy", "-fps_mode", "passthrough",
@@ -397,76 +613,181 @@ def ffmpeg_args(a, info, keys, src, dst):
     return cmd, (w, h)
 
 
-def encode(a, m, src, dst):
-    """src re-encoded to dst, here or on --remote; an earlier encode is kept
-    when it was made from this src with the same options (dst + .json)."""
-    digest = file_sha256(src)
-    opts = {"max": list(a.max), "crf": a.crf, "speed": a.speed, "fps": a.fps,
-            "max_rate": cap_kbps(a, m.info["video"]) / 1000, "src_sha256": digest}
-    stamp = dst + ".json"
-    try:
-        with open(stamp, encoding="utf-8") as f:
-            if json.load(f) == opts and os.path.isfile(dst):
-                return
-    except (OSError, ValueError):
-        pass
-    # Invalidate the old stamp before replacing the video, so an interrupted
-    # run cannot leave a different video marked as valid for the old source.
-    try:
-        os.remove(stamp)
-    except FileNotFoundError:
-        pass
-    encode_now(a, m, src, dst, digest)
-    with open(stamp + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(opts, f)
-    os.replace(stamp + ".tmp", stamp)
+@dataclass
+class EncodeJob:
+    src: str
+    digest: str
+    dst: str
+    seconds: float
+    movies: list = field(default_factory=list)
+    metadata: tuple = None
 
 
-def encode_now(a, m, src, dst, digest):
-    _counts, keys, info = packets(src)
-    if not a.remote:
-        cmd, _ = ffmpeg_args(a, info, keys, src, dst + ".part")
-        run(cmd)
-        os.replace(dst + ".part", dst)
-        return
+def encode_path(a, m, digest):
+    key = json_key({"schema": ENCODE_SCHEMA, "encoder": "libvpx-vp9", "src_sha256": digest,
+                    "max": a.max, "fps": a.fps, "crf": a.crf, "speed": a.speed,
+                    "kbps": cap_kbps(a, m.info["video"]), "hwdec": a.hwdec})
+    return os.path.join(a.work, "enc", key + ".webm")
+
+
+def movie_schedule(movies):
+    """Longest first, estimating missing durations from source size."""
+    known = [m for m in movies if m.info.get("duration", 0) > 0]
+    bytes_per_sec = (sum(m.size for m in known) / sum(m.info["duration"] for m in known)
+                     if known else 1 << 20)
+    weighted = [(m, m.info.get("duration") or max(0.1, m.size / bytes_per_sec)) for m in movies]
+    return sorted(weighted, key=lambda pair: (pair[1], pair[0].size), reverse=True)
+
+
+def prepare_encodes(a, movies):
+    jobs = {}
+    report = PhaseProgress("extracting", total=len(movies))
+    for m, seconds in movie_schedule(movies):
+        src, digest = extract(a.romfs, m, os.path.join(a.work, "src"))
+        dst = encode_path(a, m, digest)
+        if dst not in jobs:
+            jobs[dst] = EncodeJob(src, digest, dst, seconds)
+        jobs[dst].movies.append(m)
+        report.advance()
+    report.advance(0, force=True)
+    return list(jobs.values())
+
+
+def ffmpeg_progress(lines):
+    """FFmpeg reports microseconds under both out_time_us and legacy out_time_ms."""
+    values = {}
+    for line in lines:
+        key, sep, value = line.strip().partition("=")
+        if not sep:
+            continue
+        if key in ("out_time_us", "out_time_ms"):
+            try:
+                values[key] = max(0, int(value))
+            except ValueError:
+                pass
+        elif key == "progress":
+            micros = values.get("out_time_us", values.get("out_time_ms"))
+            if micros is not None:
+                yield micros / 1_000_000
+            values.clear()
+
+
+def run_progress(cmd, update):
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    with tempfile.TemporaryFile() as err:
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                              encoding="utf-8", errors="replace", creationflags=flags) as p:
+            try:
+                for seconds in ffmpeg_progress(p.stdout):
+                    update(seconds)
+            except BaseException:
+                p.kill()
+                raise
+            rc = p.wait()
+        if rc:
+            err.seek(max(0, err.seek(0, os.SEEK_END) - 600))
+            raise Error("%s failed (%d): %s" % (cmd[0], rc, err.read().decode("utf-8", "replace").strip()))
+
+
+def remote_encode(a, job, info, keys, dst, update):
     rdir = a.remote_dir.rstrip("/")
-    rsrc, rdst = "%s/src/%s" % (rdir, m.id), "%s/enc/%s" % (rdir, m.id)
-    run(["ssh", "-o", "BatchMode=yes", a.remote, "mkdir -p %s %s" % (
-        shlex.quote(rdir + "/src"), shlex.quote(rdir + "/enc"))])
+    token = uuid.uuid4().hex
+    rsrc, rdst = "%s/src/%s.webm" % (rdir, job.digest), "%s/enc/%s.webm" % (rdir, token)
+    ssh = ["ssh", "-o", "BatchMode=yes", a.remote]
+    run(ssh + ["mkdir -p %s %s" % (shlex.quote(rdir + "/src"), shlex.quote(rdir + "/enc"))])
     try:
-        have = run(["ssh", "-o", "BatchMode=yes", a.remote,
-                    "sha256sum < %s" % shlex.quote(rsrc)])
+        have = run(ssh + ["sha256sum < %s" % shlex.quote(rsrc)])
     except Error:
         have = ""
-    if have.partition(" ")[0] != digest:
-        run(["scp", "-q", src, "%s:%s" % (a.remote, rsrc)])
-    cmd, _ = ffmpeg_args(a, info, keys, rsrc, rdst + ".part")
-    run(["ssh", "-o", "BatchMode=yes", a.remote,
-         " ".join(shlex.quote(c) for c in cmd) + " && mv %s %s" % (
-             shlex.quote(rdst + ".part"), shlex.quote(rdst))])
-    run(["scp", "-q", "%s:%s" % (a.remote, rdst), dst + ".part"])
-    os.replace(dst + ".part", dst)
-
-
-def build_range(romfs, m, src, dst, work, fps):
-    """The pack range for movie m: checked as the game will read it."""
-    old = open(src, "rb").read()
-    new = open(dst, "rb").read()
-    if m.entry:
-        stored, plain = cra_range(m.entry[1], new, old)
-    else:
-        plain = fill_to(new, len(old), 16)
-        stored = plain
-    # The file as the game reads it: the range, then the old bytes.
-    check = os.path.join(work, "check.webm")
-    with open(check, "wb") as f:
-        f.write(plain)
-        f.write(old[len(plain):])
+    upload = rsrc + "." + token
     try:
-        got, _k, ginfo = packets(check)
-        want, _k, winfo = packets(src)
+        if have.partition(" ")[0] != job.digest:
+            run(["scp", "-q", job.src, "%s:%s" % (a.remote, upload)])
+            run(ssh + ["mv %s %s" % (shlex.quote(upload), shlex.quote(rsrc))])
+        cmd, _ = ffmpeg_args(a, info, keys, rsrc, rdst)
+        run_progress(ssh + [" ".join(shlex.quote(c) for c in cmd)], update)
+        run(["scp", "-q", "%s:%s" % (a.remote, rdst), dst])
     finally:
-        os.remove(check)
+        try:
+            run(ssh + ["rm -f %s %s" % (shlex.quote(rdst), shlex.quote(upload))])
+        except Error:
+            pass
+
+
+def encode(a, job, update):
+    job.metadata = packets(job.src)
+    _counts, keys, info = job.metadata
+    duration = info["duration"] or job.seconds
+
+    def elapsed(seconds):
+        update(min(seconds / duration, 1.0))
+
+    with temp_path(os.path.dirname(job.dst), ".part") as tmp:
+        if a.remote:
+            remote_encode(a, job, info, keys, tmp, elapsed)
+        else:
+            cmd, _ = ffmpeg_args(a, info, keys, job.src, tmp)
+            run_progress(cmd, elapsed)
+        if not os.path.getsize(tmp):
+            raise Error("FFmpeg produced an empty encode")
+        os.replace(tmp, job.dst)
+
+
+class EncodeProgress:
+    def __init__(self, jobs, pending, clock=time.monotonic):
+        self.clock = clock
+        self.start = self.last = clock()
+        self.lock = threading.Lock()
+        self.total = sum(len(job.movies) for job in jobs)
+        self.done = self.total - sum(len(job.movies) for job in pending)
+        self.total_weight = sum(job.seconds for job in jobs)
+        self.work_weight = sum(job.seconds for job in pending)
+        self.work = {job.dst: 0.0 for job in pending}
+        self.report()
+
+    def report(self):
+        now = self.last = self.clock()
+        advanced = sum(self.work.values())
+        remaining = max(0.0, self.work_weight - advanced)
+        fraction = min(1.0, 1 - remaining / self.total_weight)
+        extra = {"fraction": fraction}
+        if advanced > 0 and remaining > 0 and now > self.start:
+            extra["eta_sec"] = math.ceil(remaining * (now - self.start) / advanced)
+        progress("encoding", self.done, self.total, **extra)
+
+    def update(self, job, fraction, finished=False):
+        with self.lock:
+            self.work[job.dst] = max(self.work[job.dst], job.seconds * fraction)
+            if finished:
+                self.done += len(job.movies)
+            if finished or self.clock() - self.last >= UPDATE_INTERVAL:
+                self.report()
+
+
+def run_encodes(a, jobs):
+    pending = [job for job in jobs if not os.path.isfile(job.dst)]
+    report = EncodeProgress(jobs, pending)
+
+    def work(job):
+        encode(a, job, lambda fraction: report.update(job, fraction))
+        report.update(job, 1.0, finished=True)
+
+    failed = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
+        tasks = {pool.submit(work, job): job for job in pending}
+        for task in concurrent.futures.as_completed(tasks):
+            try:
+                task.result()
+            except (Error, OSError) as e:
+                failed += len(tasks[task].movies)
+                print("o2n_movies: %s: %s" % (tasks[task].movies[0].path, e), file=sys.stderr)
+    if failed:
+        raise Error("%d encode(s) failed; no pack written" % failed)
+
+
+def validate(m, source, replacement, fps):
+    got, _keys, ginfo = replacement
+    want, _keys, winfo = source
     # Audio packets as in the original; video frames as many, or for a lower
     # --fps as many as the duration at that rate holds.
     gv, wv = ginfo["video"]["index"], winfo["video"]["index"]
@@ -482,11 +803,47 @@ def build_range(romfs, m, src, dst, work, fps):
     if abs(ginfo["duration"] - winfo["duration"]) > 0.1:
         raise Error("%s: %.3f s, the original %.3f s" % (m.path, ginfo["duration"],
                                                         winfo["duration"]))
-    with open(os.path.join(romfs, m.romfs_file), "rb") as f:
-        f.seek(m.offset)
-        orig = f.read(min(len(stored), CHECK))
-    return {"path": m.romfs_file, "file_size": m.file_size, "offset": m.offset,
-            "data": stored, "check": fnv64(orig), "new": len(new), "info": ginfo}
+
+
+def build_ranges(a, job, spools):
+    """Verify the game's view of each encode once, spooling each stored range."""
+    with open(job.dst, "rb") as f:
+        new = f.read()
+    key = json_key([job.digest, hashlib.sha256(new).hexdigest(), VALIDATION_SCHEMA])
+    cache = os.path.join(a.work, "verified", key + ".json")
+    verified = load_json(cache)
+    fps_key = str(a.fps)
+    info = verified.get(fps_key)
+    ranges = []
+    for m, spool in zip(job.movies, spools):
+        if m.entry:
+            stored, plain = cra_range(m.entry[1], new, job.src, m.size)
+        else:
+            stored = plain = fill_to(new, m.size, 16)
+        if not info:
+            with temp_path(a.work, ".webm") as check:
+                with open(check, "wb") as f, open(job.src, "rb") as old:
+                    f.write(plain)
+                    old.seek(len(plain))
+                    shutil.copyfileobj(old, f, 1 << 20)
+                if job.metadata is None:
+                    job.metadata = packets(job.src)
+                replacement = packets(check)
+                validate(m, job.metadata, replacement, a.fps)
+            info = verified[fps_key] = replacement[2]
+            save_json(cache, verified)
+        with open(os.path.join(a.romfs, m.romfs_file), "rb") as f:
+            f.seek(m.offset)
+            orig = f.read(min(len(stored), CHECK))
+        with open(spool, "wb") as f:
+            f.write(stored)
+        ranges.append({"path": m.romfs_file, "file_size": m.file_size, "offset": m.offset,
+                       "spool": spool, "size": len(stored), "check": fnv64(orig)})
+        v = info["video"]
+        sys.stdout.write("  %-60s -> %dx%d %s, %.1f MiB (was %.1f), checked\n" % (
+            m.path, v["width"], v["height"], v.get("r_frame_rate"), len(new) / 2**20,
+            m.size / 2**20))
+    return ranges
 
 
 
@@ -528,20 +885,13 @@ def main():
         ap.error("--max takes at most %dx%d" % MAX_SIZE)
     if a.max_rate is not None and not 0 <= a.max_rate <= 100:
         ap.error("--max-rate takes 0..100 (Mbit/s)")
-    for sub in ("src", "enc"):
+    for sub in ("src", "enc", "verified"):
         os.makedirs(os.path.join(a.work, sub), exist_ok=True)
     a.nro += saved_modules(a.romfs, a.nro)
-    movies = find_movies(a.romfs, a.nro)
-    big = []
-    for m in movies:
-        m.info = head_info(a.romfs, m, a.work)
-        v = m.info["video"]
-        if not v:
-            continue
-        if a.only and m.path not in a.only and m.path.split("#")[-1] not in a.only:
-            continue
-        if wanted(a, v):
-            big.append(m)
+    movies, cache = scan_movies(a.romfs, a.nro, a.work)
+    candidates = probe_candidates(a.romfs, a.work, movies, a.only)
+    save_scan(a.work, cache)
+    big = [m for m in candidates if m.info["video"] and wanted(a, m.info["video"])]
     print("o2n_movies: %d WebM movies, %d larger than %dx%d%s (%.1f MiB)" % (
         len(movies), len(big), a.max[0], a.max[1],
         " or faster than %d fps" % a.fps if a.fps else "", sum(m.size for m in big) / 2**20))
@@ -551,33 +901,22 @@ def main():
                                                 v["r_frame_rate"], m.size / 2**20))
     if a.list or not big:
         return 0
-    paths = {m.id: (os.path.join(a.work, "src", m.id), os.path.join(a.work, "enc", m.id))
-             for m in big}
-    for m in big:
-        extract(a.romfs, m, paths[m.id][0])
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
-        jobs = {ex.submit(encode, a, m, *paths[m.id]): m for m in big}
-        failed = 0
-        for j in concurrent.futures.as_completed(jobs):
-            try:
-                j.result()
-                print("  encoded %s" % jobs[j].path)
-            except Error as e:
-                failed += 1
-                print("o2n_movies: %s: %s" % (jobs[j].path, e), file=sys.stderr)
-    if failed:
-        print("o2n_movies: %d encode(s) failed; no pack written" % failed, file=sys.stderr)
-        return 1
-    ranges = []
-    for m in big:
-        r = build_range(a.romfs, m, *paths[m.id], a.work, a.fps)
-        v = r["info"]["video"]
-        print("  %-60s -> %dx%d %s, %.1f MiB (was %.1f), checked" % (
-            m.path, v["width"], v["height"], v.get("r_frame_rate"), r["new"] / 2**20,
-            m.size / 2**20))
-        ranges.append(r)
-    out = a.pack or os.path.join(a.work, "movies.pack")
-    write_pack(out, ranges)
+    check_range_count(len(big))
+    jobs = prepare_encodes(a, big)
+    run_encodes(a, jobs)
+    report = PhaseProgress("packing", total=len(big))
+    out = os.path.abspath(a.pack or os.path.join(a.work, "movies.pack"))
+    with ExitStack() as scratch:
+        ranges = []
+        spools = [[scratch.enter_context(temp_path(a.work)) for _ in job.movies] for job in jobs]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=VALIDATE_WORKERS) as pool:
+            tasks = [pool.submit(build_ranges, a, job, paths) for job, paths in zip(jobs, spools)]
+            for task in concurrent.futures.as_completed(tasks):
+                built = task.result()
+                ranges.extend(built)
+                report.advance(len(built))
+        write_pack(out, ranges)
+    report.advance(0, force=True)
     print("o2n_movies: %s: %d range(s), %.1f MiB" % (out, len(ranges),
                                                      os.path.getsize(out) / 2**20))
     return 0
@@ -586,6 +925,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (Error, o2n_cra.Error) as e:
+    except (Error, OSError, o2n_cra.Error) as e:
         print("o2n_movies: %s" % e, file=sys.stderr)
         sys.exit(1)

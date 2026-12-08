@@ -80,6 +80,11 @@ Commands:
                               profiles made here (new-game) it lacks
   setup-python                make external/shader-venv (the extractor's
                               Python) from tools/shaders/requirements.txt
+  movies <folder>             build the game's movie pack with FFmpeg.
+                              O2N_MOVIE_THREADS sets the total CPU thread
+                              budget for the parallel VP9 encodes.
+                              O2N_MOVIE_SPEED selects encoding speed (2, 3,
+                              or 4; default 2).
   shaders <folder>            build the game's shader pack in the background
                               (extract, translate, compile, pack) in
                               O2N_WORK/<folder> (default: a per-user data
@@ -117,7 +122,8 @@ Every line is an object with "t", its type:
              "platform"}: always the first line. A front end refuses a
              protocol whose major number it does not know.
   log       {"level": "info" | "warn", "text"}: what the scripts print
-  progress  {"task", "done", "total", "unit", "text"}: a long step
+  progress  {"task", "done", "total", "unit", "text"}: a long step, with
+            optional phase, unit_key, fraction and eta_sec
   result    {"data": {...}}: the command's answer
   error     {"code", "text", "fix"}: why the command failed
   end       {"ok": true | false}: always the last line
@@ -1438,6 +1444,37 @@ def movie_target(folder):
     return os.path.join(job_dir(folder), "movies", "movies.pack")
 
 
+def movie_parallelism():
+    available = getattr(os, "process_cpu_count", os.cpu_count)() or 2
+    try:
+        budget = int(os.environ.get("O2N_MOVIE_THREADS", ""))
+    except ValueError:
+        budget = available
+    budget = min(available, budget) if budget > 0 else available
+    threads = budget if budget < 8 else 4
+    return min(4, budget // threads), threads
+
+
+def movie_speed():
+    speed = os.environ.get("O2N_MOVIE_SPEED", "").strip()
+    return int(speed) if speed in ("2", "3", "4") else 2
+
+
+def movie_progress_line(line):
+    prefix = "o2n_movies: progress "
+    if not line.startswith(prefix):
+        return False
+    try:
+        data = json.loads(line[len(prefix):])
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or not {"phase", "done", "total"} <= data.keys():
+        return False
+    fields = ("phase", "done", "total", "unit", "unit_key", "text", "fraction", "eta_sec")
+    emit("progress", task="movies", **{key: data[key] for key in fields if key in data})
+    return True
+
+
 def cmd_movies(args):
     """Re-encodes the game's movies larger than movie_size (local.ini,
     default 1280x720) or faster than movie_fps (default 30) with
@@ -1469,23 +1506,28 @@ def cmd_movies(args):
     # bitrate cap follows the size and frame rate (o2n_movies.py AUTO_KBPS).
     keys = read_keys(profile_dir(folder))[0]
     made = movie_options(keys)
-    opts = ["--max", made["size"]]
+    opts = ["--max", made["size"], "--speed", str(movie_speed())]
     if made["fps"] != "original":
         opts += ["--fps", made["fps"]]
     tool = os.environ.get("O2N_MOVIES") or os.path.join(REPO, "tools", "host", "o2n_movies.py")
-    jobs = max(1, min(2, (os.cpu_count() or 2) // 4))
+    jobs, threads = movie_parallelism()
     # -u: its lines as they come (the progress), not when it ends.
     argv = [sys.executable, "-I", "-X", "utf8", "-u", tool, "--jobs", str(jobs),
-            "--threads", str(max(1, min(8, (os.cpu_count() or 2) // jobs)))] + opts + \
+            "--threads", str(threads)] + opts + \
         ["--pack", out, romfs, work]
     total, done, first, found = 0, 0, None, None
-    emit("progress", task="movies", done=0, total=0, unit="movies", text="Looking for movies")
+    structured = False
+    emit("progress", task="movies", phase="scanning", done=0, total=0,
+         unit="files", unit_key="files", text="Looking for movies")
     p = subprocess.Popen(argv, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
                          creationflags=CREATE_NO_WINDOW)
     for line in p.stdout:
         line = redact(line.rstrip())
         if not line:
+            continue
+        if movie_progress_line(line):
+            structured = True
             continue
         emit("log", level="info", text=line)
         m = re.match(r"o2n_movies: (\d+) WebM movies, (\d+) larger", line)
@@ -1496,8 +1538,10 @@ def cmd_movies(args):
         if first is None and line.startswith("o2n_movies: ") and not m and \
                 " range(s), " not in line:
             first = line[len("o2n_movies: "):]
-        emit("progress", task="movies", done=done, total=total, unit="movies",
-             text="Re-encoding" if total else "Looking for movies")
+        if not structured:
+            emit("progress", task="movies", done=done, total=total, unit="movies", unit_key="movies",
+                 phase="encoding" if total else "scanning",
+                 text="Re-encoding" if total else "Looking for movies")
     rc = p.wait()
     if rc:
         raise Failure("movies_failed", "Re-encoding stopped: %s" % (first or "exit %d" % rc),

@@ -37,6 +37,7 @@ struct Settings
     std::string memory;
     std::string bestOfTwo;
     std::string fixPack;
+    int movieSpeed = 2;
     std::string language;
     // Downloaded checkouts whose code was confirmed: "<path>|<commit>".
     std::vector<std::string> trusted;
@@ -90,6 +91,9 @@ struct Progress
     std::string unit;
     std::string text;
     std::optional<long long> etaSec;
+    std::string phase;
+    std::string unitKey;
+    std::optional<double> fraction;
 };
 
 struct Call

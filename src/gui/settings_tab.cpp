@@ -1,8 +1,4 @@
-// Settings: how shader packs are built (threads, memory for compiles, the
-// better of two versions of each shader, what a rebuild writes). Each value
-// goes to the engine as it starts a build (O2N_SHADER_JOBS,
-// O2N_SHADER_MEM_GIB, O2N_SHADER_BEST_OF_TWO, O2N_SHADER_FIX_PACK); empty
-// means the builder's default.
+// Settings for the app language, shader pack builds and movie encodes.
 #include "i18n.hpp"
 
 #include <algorithm>
@@ -118,6 +114,34 @@ class SettingsTab : public brls::Box
                                  });
         c->addView(formRow(tr("gui/settings/rebuilds"), rebuilds));
         p.column->addView(c);
+
+        auto movieTitle = heading(tr("gui/settings/movie_pack"));
+        movieTitle->setMarginTop(gap::xxl);
+        movieTitle->setMarginBottom(gap::m);
+        p.column->addView(movieTitle);
+
+        auto moviePanel = panel();
+        auto speedNote = body(tr("gui/settings/movie_speed_note"));
+        speedNote->setMarginTop(gap::s);
+        movieSpeed = new Segmented(
+            {tr("gui/settings/movie_speed_quality"), tr("gui/settings/movie_speed_balanced"),
+             tr("gui/settings/movie_speed_fast")},
+            settings().movieSpeed - 2, [this, speedNote](int i) {
+                int previous = settings().movieSpeed;
+                settings().movieSpeed = i + 2;
+                if (saveSettings()) {
+                    speedNote->setText(tr("gui/settings/movie_speed_note"));
+                } else {
+                    settings().movieSpeed = previous;
+                    movieSpeed->setChosen(previous - 2);
+                    speedNote->setText(tr("gui/settings/movie_speed_save_failed"));
+                }
+            });
+        auto speedRow = formRow(tr("gui/settings/movie_speed"), movieSpeed);
+        speedRow->setMarginTop(0);
+        moviePanel->addView(speedRow);
+        moviePanel->addView(speedNote);
+        p.column->addView(moviePanel);
     }
 
   private:
@@ -126,6 +150,7 @@ class SettingsTab : public brls::Box
     TextField* memory;
     Segmented* bestOfTwo;
     Segmented* rebuilds;
+    Segmented* movieSpeed;
 
     // A row with a number field (empty: the default the placeholder shows),
     // an optional unit, and beside them what a refused value should be.

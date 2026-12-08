@@ -39,7 +39,14 @@
     "best_of_two": "Best of two",
     "full_pack": "Full pack",
     "fix_pack": "Fix pack",
-    "rebuilds": "Rebuilds"
+    "rebuilds": "Rebuilds",
+    "movie_pack": "Movie pack",
+    "movie_speed": "Encoding speed",
+    "movie_speed_quality": "Quality (2)",
+    "movie_speed_balanced": "Balanced (3)",
+    "movie_speed_fast": "Fast (4)",
+    "movie_speed_note": "Higher settings encode faster and may produce slightly larger files. Default is 2.",
+    "movie_speed_save_failed": "Couldn't save the encoding speed"
   },
   "console": {
     "wifi_ftp": "Wi-Fi (FTP)",
@@ -125,7 +132,17 @@
   "progress": {
     "amount": "{0} of {1}",
     "number": "{0:.0f} of {1:.0f}",
+    "count": "{0:.0f}",
     "unit": "{0} {1}",
+    "file": "file",
+    "files": "files",
+    "movie": "movie",
+    "movies": "movies",
+    "movie_scanning": "Looking for movies",
+    "movie_probing": "Probing movie headers",
+    "movie_extracting": "Extracting originals",
+    "movie_encoding": "Re-encoding",
+    "movie_packing": "Validating and packing",
     "text": "{0}: {1}",
     "with_eta": "{0}, {1}",
     "eta_under_minute": "less than 1 min left",

@@ -10,7 +10,7 @@
 namespace o2n::gui
 {
 // "120 of 900 MB", "Extracting: 1 of 3".
-std::string progressText(const Task& t);
+std::string progressText(const Task& t, const std::string& fallback = {});
 // 0..1; below 0 when the length is unknown.
 float progressFraction(const Task& t);
 // The home folder as ~ wherever a path in `text` starts with it.
