@@ -140,7 +140,15 @@ class Card:
         raise NotImplementedError
 
     def remove(self, path):
-        """True if a file was removed."""
+        """True if a file was removed (a folder is not)."""
+        raise NotImplementedError
+
+    def is_dir(self, path):
+        """True for a folder (a link to one is not)."""
+        raise NotImplementedError
+
+    def rmdir(self, path):
+        """True if an empty folder was removed."""
         raise NotImplementedError
 
     def mkdirs(self, path):
@@ -223,6 +231,27 @@ class Card:
         """Where put writes path before it is checked and renamed into place."""
         return path + ".part"
 
+    def remove_tree(self, path, done=None):
+        """Deletes a file, or a folder and everything in it; a link is
+        deleted, never followed. Gone already: nothing to do. done(path) after
+        each file or folder; CardError for one that does not go."""
+        path = owned(path)
+        if not self.is_dir(path):
+            if self.remove(path):
+                if done:
+                    done(path)
+            elif self.exists(path):
+                raise CardError("cannot delete %s" % path)
+            return
+        for name in self.list(path):
+            if name not in (".", "..") and "/" not in name:
+                self.remove_tree(path + "/" + name, done)
+        if self.rmdir(path):
+            if done:
+                done(path)
+        elif self.exists(path):
+            raise CardError("cannot delete the folder %s" % path)
+
     def put_bytes(self, data, path):
         """Small data to path, checked in full."""
         d = tempfile.mkdtemp(prefix="o2n-card-")
@@ -288,6 +317,22 @@ class FtpCard(Card):
             return True
         except error_perm:
             return False
+
+    def is_dir(self, path):
+        try:
+            self.ftp.cwd(path)
+        except (error_perm, error_temp):
+            return False
+        self.ftp.cwd("/")
+        return True
+
+    def rmdir(self, path):
+        try:
+            self.ftp.rmd(owned(path))
+        except error_perm:
+            return False
+        self.made = moved_away(self.made, path)
+        return True
 
     def mkdirs(self, path):
         cur = ""
@@ -422,7 +467,19 @@ class LocalCard(Card):
         try:
             os.remove(self.at(owned(path)))
             return True
-        except FileNotFoundError:
+        except (FileNotFoundError, IsADirectoryError, PermissionError):
+            # A folder: PermissionError on some systems (macOS unlink).
+            return False
+
+    def is_dir(self, path):
+        p = self.at(path)
+        return os.path.isdir(p) and not os.path.islink(p)
+
+    def rmdir(self, path):
+        try:
+            os.rmdir(self.at(owned(path)))
+            return True
+        except OSError:
             return False
 
     def mkdirs(self, path):
@@ -555,7 +612,21 @@ class GioCard(MtpCard):
             raise CardError("reading %s failed: %s" % (path, (p.stderr or p.stdout).strip()))
 
     def remove(self, path):
+        if self.is_dir(path):
+            return False
         return gio("remove", self.at(owned(path)), check=False).returncode == 0
+
+    def is_dir(self, path):
+        p = gio("info", "-a", "standard::type", self.at(path), check=False)
+        return p.returncode == 0 and "standard::type: 2" in p.stdout  # 2: a folder
+
+    def rmdir(self, path):
+        if not self.is_dir(path) or self.list(path):
+            return False
+        if gio("remove", self.at(owned(path)), check=False).returncode != 0:
+            return False
+        self.made = moved_away(self.made, self.at(path))
+        return True
 
     def mkdirs(self, path):
         uri = self.at(owned(path))
@@ -672,6 +743,10 @@ class WinMtpCard(MtpCard):
     def exists(self, path):
         return self._stat(path)["exists"]
 
+    def is_dir(self, path):
+        stat = self._stat(path)
+        return stat["exists"] and stat["is_dir"]
+
     def size(self, path):
         stat = self._stat(path)
         return stat["size"] if stat["exists"] and not stat["is_dir"] else None
@@ -683,8 +758,14 @@ class WinMtpCard(MtpCard):
             self.made.add(path)
 
     def remove(self, path):
+        return self._delete("rm", path)
+
+    def rmdir(self, path):
+        return self._delete("rmdir", path)
+
+    def _delete(self, operation, path):
         path = owned(path)
-        removed = self._at("rm", path, missing_ok=True) is not None
+        removed = self._at(operation, path, missing_ok=True) is not None
         self.made = moved_away(self.made, path)
         return removed
 

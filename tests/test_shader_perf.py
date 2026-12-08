@@ -248,6 +248,88 @@ class ShaderBuildTests(unittest.TestCase):
         self.assertTrue(all(j["image_formats"] == {"72": "R32Float"} and
                             j["sampler_types"] == {"72": "Texture3D"} for j in jobs))
 
+    def test_upstream_translation_journal_keeps_only_checkpoints_with_current_output(self):
+        jobs = self.extraction_jobs([("vs", bytes([k]), b"") for k in range(5)])
+        good, bad, lost, stale, fresh = [job["key"] for job in jobs]
+        for key in (good, stale):
+            self.glsl(key, b"existing")
+            (self.work / "glsl" / (key + ".json")).write_text("{}")
+        journal = self.work / sb.DONE_NAME
+        journal.write_text(f"upstream-hash\n{good}\n{bad}\n{lost}\n")
+        self.opts.tools = {"uam": "original", "xlate_output": "new-output"}
+        with mock.patch.object(sb, "legacy_xlate_hash", return_value="upstream-hash"):
+            todo, fails, path, resumed = sb.translation_plan(
+                self.opts, jobs, {"xlate": "older"}, {bad: ("bad", ""), stale: ("old", "")})
+        self.assertEqual([job["key"] for job in todo], [lost, stale, fresh])
+        self.assertEqual((fails, Path(path), resumed), ({bad: ("bad", "")}, journal, 2))
+        self.assertFalse((self.work / "glsl" / (stale + ".json")).exists())
+        self.assertTrue(journal.read_text().startswith("o2n:0:new-output\n"))
+        sb.finish_translation(self.opts)
+        self.assertFalse(journal.exists())
+        self.assertEqual(sb.read_json(self.work / "tools.json"), self.opts.tools)
+
+    def test_translation_journal_checkpoints_shared_successes_and_failures(self):
+        jobs = self.extraction_jobs([("vs", b"same", b"")] * 2 + [("vs", b"bad", b"")])
+        good, alias, bad = [job["key"] for job in jobs]
+        todo, fails, journal, _ = sb.translation_plan(self.opts, jobs, {}, {})
+        translated, translate = self.translator(lambda *_: b"result", bad_keys=[bad])
+        with translate:
+            sb.translate(self.opts, todo, fails, journal)
+        self.assertCountEqual([job["key"] for job, *_ in translated], [good, bad])
+        self.assertEqual(sb.read_done(self.work)[1], {good, alias, bad})
+        self.assertEqual(set(sb.load_fails(self.opts)), {bad})
+        todo, fails, _, resumed = sb.translation_plan(
+            self.opts, jobs, {}, sb.load_fails(self.opts))
+        self.assertEqual((todo, set(fails), resumed), ([], {bad}, 3))
+
+    def test_pack_compiler_record_is_invalidated_when_pack_is_rewritten(self):
+        pack = self.root / "shaders.pack"
+        key = shader_key(1)
+        (self.work / "dksh" / (key + ".dksh")).write_bytes(module("vs"))
+        (self.work / "glsl" / (key + ".json")).write_text('{"stage":"vs"}')
+        args = [str(pack), f"{self.work / 'dksh'}:{self.work / 'glsl'}"]
+        with mock.patch.object(sys, "argv", ["o2n_shpack.py", *args]):
+            sp.main()
+        sb.write_uam_record(pack, {"uam": "hash", "uam_id": "source"})
+        self.assertEqual(sb.read_uam_record(pack), ("hash", "source"))
+        with mock.patch.object(sys, "argv", ["o2n_shpack.py", "--fix-pack", *args]):
+            sp.main()
+        self.assertEqual(sb.read_uam_record(pack), (None, None))
+
+    def test_resume_repairs_cached_texture_size_failure_before_new_compiles(self):
+        jobs = self.extraction_jobs([("vs", b"shared", b"")] * 2 +
+                                    [("vs", b"warm", b""), ("vs", b"new", b"")])
+        a, b, warm, new = [job["key"] for job in jobs]
+        bad = b"textureSize(vs_t_tcb_48, 0).b;\n"
+        for key, data in ((a, bad), (b, bad), (warm, b"warm"), (new, b"new")):
+            self.glsl(key, data)
+
+        def build(stage, dst, data, _cap):
+            if data == bad:
+                return 1, "0:1(1): error: invalid swizzle"
+            Path(dst).write_bytes(module(stage, data))
+            return 0, ""
+
+        compiled, uam = self.compiler(build)
+        translated, translate = self.translator(lambda job, *_: b"corrected")
+        fails = {}
+        repair = mock.Mock(side_effect=lambda cached: sb.txq_retry(self.opts, jobs, cached, fails))
+        with uam, translate:
+            sb.compile_all(self.opts, {}, jobs[:3])  # The first run stops before its retry pass.
+            compiled.clear()
+            comp = {}
+            self.assertEqual(sb.compile_all(self.opts, comp, jobs, resume_retry=repair), {a, b})
+            repair.assert_called_once()
+            self.assertEqual([data for _, data, _ in compiled], [b"corrected", b"new"])
+            self.assertEqual([job["key"] for job, *_ in translated], [a])
+            self.assertEqual({key: result[0] for key, result in comp.items()},
+                             {a: 0, b: 0, warm: 0, new: 0})
+            repair.reset_mock()
+            compiled.clear()
+            self.assertFalse(sb.compile_all(self.opts, {}, jobs, resume_retry=repair))
+            repair.assert_not_called()
+            self.assertEqual(compiled, [])
+
     def test_best_of_two_deduplicates_per_variant_and_resumes(self):
         jobs = self.extraction_jobs([("vs", b"same", b"")] * 2)
         self.opts.second = True

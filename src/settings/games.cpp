@@ -1,15 +1,17 @@
 #include "games.hpp"
 #include "i18n.hpp"
 
+#include <dirent.h>
+#include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>
-#else
-#include <sys/stat.h>
 #endif
 
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <utility>
 
 extern "C" {
 #include "o2n/dump.h"
@@ -42,6 +44,11 @@ std::string Game::settingsPath() const
 std::string root()
 {
     return o2n_ui_root();
+}
+
+std::string Game::logDir() const
+{
+    return dir() + "/" + O2N_GAME_LOG_DIR;
 }
 
 std::string logDir()
@@ -116,6 +123,61 @@ bool saveUiLanguage(const std::string& language)
     std::filesystem::remove(temp, error);
     return false;
 }
+
+bool lastRun(std::string& summary, std::string& dir, std::string& game)
+{
+    std::vector<std::pair<std::string, std::string>> dirs = { { logDir(), "" } };
+    for (const Game& g : g_games) {
+        dirs.push_back({ g.logDir(), g.displayName() });
+    }
+    // A card without file times gives 0 for each: then the last game found.
+    time_t newest = 0;
+    bool found = false;
+    for (auto& [d, name] : dirs) {
+        struct stat st;
+        if (stat((d + "/last-summary.txt").c_str(), &st) == 0 &&
+            (!found || st.st_mtime >= newest)) {
+            newest = st.st_mtime;
+            dir = d;
+            game = name;
+            found = true;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    summary = readText(dir + "/last-summary.txt", 600);
+    return true;
+}
+
+int deleteLogs()
+{
+    std::vector<std::string> dirs = { logDir() };
+    for (const Game& g : g_games) {
+        dirs.push_back(g.logDir());
+    }
+    int left = 0;
+    for (const std::string& d : dirs) {
+        DIR* dp = opendir(d.c_str());
+        if (!dp) {
+            continue;
+        }
+        std::vector<std::string> files;
+        while (struct dirent* e = readdir(dp)) {
+            std::string p = d + "/" + e->d_name;
+            struct stat st;
+            if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                files.push_back(p);
+            }
+        }
+        closedir(dp);
+        for (const std::string& p : files) {
+            left += std::remove(p.c_str()) != 0;
+        }
+    }
+    return left;
+}
+
 void loadGames()
 {
     std::string games = root() + "/games";

@@ -118,7 +118,9 @@
     "test_connection": "测试连接",
     "python": "配置提取器的 Python",
     "bundled": "配置应用自带版本",
-    "adopt": "迁移游戏路径"
+    "adopt": "迁移游戏路径",
+    "remove_card": "正在删除主机上的文件",
+    "remove_local": "正在删除此电脑上的文件"
   },
   "progress": {
     "amount": "{0} / {1}",
@@ -293,7 +295,6 @@
     "changed": "上次复制后有变更",
     "last_build_failed": "上次构建已停止：{0}",
     "skipped_shaders": "查找着色器时跳过了 {0} 项（{1}/extract/summary.txt）。",
-    "shader_cost": "需要数小时和约 25 GB 磁盘空间。",
     "shader_work": "工作目录：{0}",
     "shader_target": "新着色器包将写入 {0}。",
     "shader_failed_one": "有 {0} 个着色器编译失败（{1}/build/failed.txt）。",
@@ -406,5 +407,34 @@
     "fix_usb_linux": "通过 USB 传输需要安装 glib2 和 gvfs-mtp（gio）。FTP 无需这些组件。",
     "fix_usb_windows": "请安装 Windows 工具包，或在 MSYS2 UCRT64 中运行 ./scripts/build-mtp.sh",
     "fix_usb": "请在此系统上使用 FTP 或读卡器"
+  },
+  "remove": {
+    "action": "删除",
+    "list_separator": "、",
+    "part_fix": "着色器补丁包",
+    "part_logs": "日志",
+    "part_settings": "设置",
+    "part_work": "着色器工作文件",
+    "console": "主机上的文件",
+    "uninstall_game": "卸载游戏",
+    "needs_connection": "请先连接主机。",
+    "card_busy": "SD 卡正忙。",
+    "computer": "此电脑上的文件",
+    "nothing": "没有由 Ounce2NX 创建的文件。",
+    "wait_build": "请等待此游戏的构建或复制完成。",
+    "all_files": "此游戏的全部文件",
+    "console_summary": "主机上的文件：{0}",
+    "computer_summary": "此电脑上的文件：{0}",
+    "uninstall_confirm": "卸载《{0}》？",
+    "confirm": "删除《{0}》的文件？",
+    "title": "删除《{0}》的文件",
+    "uninstall": "卸载",
+    "partial": "未能删除全部文件",
+    "uninstalled": "游戏文件已删除",
+    "delete_title": "请在「系统设置」>「数据管理」中删除该游戏。",
+    "open": "删除…",
+    "already_absent": "所选文件已不在主机上。",
+    "card_uninstalled": "已从主机删除游戏文件。",
+    "card_removed": "已从主机删除所选文件。"
   }
 }

@@ -35,6 +35,8 @@ class ConsoleTab : public Page
         fillApp();
         content->addView(section(tr("o2n/system/home_icons")));
         content->addView(icons());
+        content->addView(section(tr("o2n/system/logs_heading")));
+        content->addView(logs());
     }
 
   private:
@@ -60,14 +62,56 @@ class ConsoleTab : public Page
         return c;
     }
 
+    brls::Label* lastLine;
+    brls::Label* lastLog;
+
     brls::View* lastRun()
     {
         auto c = card();
-        std::string s = readText(logDir() + "/last-summary.txt", 600);
-        c->addView(text(s.empty() ? tr("o2n/system/never_run") : s, 19));
-        auto n = note(trf("o2n/system/log", logDir()), 16);
-        n->setMarginTop(4);
-        c->addView(n);
+        lastLine = text("", 19);
+        c->addView(lastLine);
+        lastLog = note("", 16);
+        lastLog->setMarginTop(4);
+        c->addView(lastLog);
+        showLastRun();
+        return c;
+    }
+
+    // Read again after Delete logs.
+    void showLastRun()
+    {
+        std::string s, dir, game;
+        if (!o2n::ui::lastRun(s, dir, game) || s.empty()) {
+            lastLine->setText(tr("o2n/system/never_run"));
+            lastLog->setVisibility(brls::Visibility::GONE);
+            return;
+        }
+        lastLine->setText(game.empty() ? s : trf("o2n/system/last_game", game, s));
+        lastLog->setText(trf("o2n/system/log", dir));
+        lastLog->setVisibility(brls::Visibility::VISIBLE);
+    }
+
+    brls::View* logs()
+    {
+        auto c = card();
+        c->addView(note(tr("o2n/system/logs_location"), 17));
+        auto buttons = row();
+        buttons->setMarginTop(14);
+        auto b = button(tr("o2n/system/delete_logs"), ButtonKind::Danger, [this] {
+            confirm(tr("o2n/system/delete_logs_confirm"), tr("o2n/system/delete"), [this] {
+                int left = deleteLogs();
+                showLastRun();
+                if (left) {
+                    alert(tr("o2n/system/delete_logs_failed"),
+                          trf("o2n/system/logs_delete_count", left));
+                } else {
+                    toast(tr("o2n/system/logs_deleted"));
+                }
+            }, true);
+        });
+        b->setWidth(240);
+        buttons->addView(b);
+        c->addView(buttons);
         return c;
     }
 
@@ -206,7 +250,7 @@ class AboutTab : public Page
         content->addView(c);
         content->addView(section(tr("o2n/system/files")));
         auto f = card();
-        f->addView(note(trf("o2n/system/file_locations", root(), logDir()),
+        f->addView(note(trf("o2n/system/file_locations", root()),
                         17));
         content->addView(f);
         content->addView(section(tr("o2n/system/open_source")));
@@ -248,9 +292,12 @@ brls::View* makeNoGamesTab()
     return new NoGamesTab();
 }
 
-brls::Activity* mainActivity()
+namespace
 {
-    auto tabs = new brls::TabFrame();
+brls::TabFrame* g_tabs = nullptr;
+
+void fillTabs(brls::TabFrame* tabs)
+{
     if (games().empty()) {
         tabs->addTab(tr("o2n/system/games"), [] { return makeNoGamesTab(); });
     }
@@ -260,6 +307,24 @@ brls::Activity* mainActivity()
     tabs->addSeparator();
     tabs->addTab(tr("o2n/system/system"), [] { return makeConsoleTab(); });
     tabs->addTab(tr("o2n/system/about"), [] { return makeAboutTab(); });
+}
+}
+
+void reloadTabs(int focus)
+{
+    loadGames();
+    refreshApp();
+    g_tabs->clearTabs();
+    fillTabs(g_tabs);
+    int last = games().empty() ? 0 : (int)games().size() - 1;
+    g_tabs->focusTab(focus < 0 ? 0 : focus > last ? last : focus);
+}
+
+brls::Activity* mainActivity()
+{
+    auto tabs = new brls::TabFrame();
+    g_tabs = tabs;
+    fillTabs(tabs);
     tabs->getAppletFrameItem()->title = "Ounce2NX";
     tabs->getAppletFrameItem()->setIconFromRes("img/o2n_icon.png");
     auto frame = new brls::AppletFrame(tabs);

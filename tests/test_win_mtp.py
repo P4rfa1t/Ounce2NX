@@ -116,6 +116,38 @@ class WinMtpTests(unittest.TestCase):
             self.remote("stat", PART), self.remote("list", ROOT + "/absent"),
         ])
 
+    def test_remove_tree_uses_typed_nonrecursive_helper_operations(self):
+        game = ROOT + "/games/a"
+        child = game + "/save"
+        missing = response(code=3, error="not found")
+        card = self.card(stat(is_dir=True), response({"name": "save"}), stat(),
+                         response(), response(), stat(exists=False, size=None),
+                         missing, stat(exists=False, size=None))
+        card.made.update([ROOT, game, child + "/cached"])
+        removed = []
+        card.remove_tree(game, removed.append)
+        self.assertEqual(removed, [child, game])
+        self.assertEqual(card.made, {ROOT})
+        card.remove_tree(game, removed.append)
+        self.assertEqual(removed, [child, game])
+        self.assertEqual(self.run.call_args_list, [
+            self.command("storages"), self.remote("stat", game), self.remote("list", game),
+            self.remote("stat", child), self.remote("rm", child), self.remote("rmdir", game),
+            self.remote("stat", game), self.remote("rm", game), self.remote("stat", game),
+        ])
+
+    def test_remove_checks_type_empty_and_owned_paths(self):
+        folder = ROOT + "/games/a"
+        card = self.card(response(code=3, error="wrong type"),
+                         response(code=3, error="folder is not empty"),
+                         response(code=4, error="access denied"))
+        self.assertFalse(card.remove(folder))
+        self.assertFalse(card.rmdir(folder))
+        with self.assertRaisesRegex(o2n_card.CardError, "access denied"):
+            card.rmdir(folder)
+        with self.assertRaisesRegex(o2n_card.CardError, "outside"):
+            card.rmdir("/outside")
+
     def test_get_read_and_full_verification(self):
         card = self.card()
 

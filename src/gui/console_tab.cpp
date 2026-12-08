@@ -260,7 +260,13 @@ class ConsoleTab : public brls::Box
         actions->setMarginLeft(LABEL_W);
         test = button(tr("gui/console/test"), Kind::Primary, [] {
             g_testedFor = connection();
-            startTask("card", { "card" });
+            startTask("card", { "card" }, [](const Task& t) {
+                // Games with parts removed on the console since the copy.
+                const json::Value& dropped = t.result["dropped"];
+                for (size_t i = 0; i < dropped.o.size(); i++) {
+                    refreshGame(dropped.o[i].first);
+                }
+            });
         });
         actions->addView(test);
         c->addView(actions);

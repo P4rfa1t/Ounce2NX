@@ -51,7 +51,7 @@ bool running(const std::string& key)
 bool isCardTask(const std::string& k)
 {
     return k == "card" || k == "pull-logs" || k == "push-settings" || k.rfind("push:", 0) == 0 ||
-           k.rfind("pull:", 0) == 0;
+           k.rfind("pull:", 0) == 0 || k.rfind("remove:", 0) == 0;
 }
 
 bool cardBusy()
@@ -70,6 +70,8 @@ std::vector<std::string> runningWork()
     static const std::pair<const char*, std::string> names[] = {
         { "push:", tr("gui/work/copy") },
         { "pull:", tr("gui/work/fetch_modules") },
+        { "remove:", tr("gui/work/remove_card") },
+        { "remove-local:", tr("gui/work/remove_local") },
         { "nsp:", tr("gui/work/build_title") },
         { "movies:", tr("gui/work/movies") },
         { "nup:", tr("gui/work/nup") },

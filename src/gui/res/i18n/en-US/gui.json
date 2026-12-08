@@ -118,7 +118,9 @@
     "test_connection": "The connection test",
     "python": "Setting up the extractor's Python",
     "bundled": "Setting up this app's version",
-    "adopt": "Taking over the games' paths"
+    "adopt": "Taking over the games' paths",
+    "remove_card": "Removing files from the console",
+    "remove_local": "Removing files from this computer"
   },
   "progress": {
     "amount": "{0} of {1}",
@@ -293,7 +295,6 @@
     "changed": "Changed since the copy",
     "last_build_failed": "The last build stopped: {0}",
     "skipped_shaders": "{0} skipped while finding shaders ({1}/extract/summary.txt).",
-    "shader_cost": "Takes hours and about 25 GB.",
     "shader_work": "Work folder: {0}",
     "shader_target": "A new pack is written to {0}.",
     "shader_failed_one": "{0} shader failed ({1}/build/failed.txt).",
@@ -406,5 +407,34 @@
     "fix_usb_linux": "Install glib2 and gvfs-mtp (gio) for copies over USB; FTP needs nothing",
     "fix_usb_windows": "Install the Windows toolkit or run ./scripts/build-mtp.sh in MSYS2 UCRT64",
     "fix_usb": "Use FTP or a card reader on this system"
+  },
+  "remove": {
+    "action": "Remove",
+    "list_separator": ", ",
+    "part_fix": "Shader fix pack",
+    "part_logs": "Logs",
+    "part_settings": "Settings",
+    "part_work": "Shader work files",
+    "console": "On the console",
+    "uninstall_game": "Uninstall game",
+    "needs_connection": "Connect the console first.",
+    "card_busy": "SD card busy.",
+    "computer": "On this computer",
+    "nothing": "No files created by Ounce2NX.",
+    "wait_build": "Wait for the game's build or copy to finish.",
+    "all_files": "all game files",
+    "console_summary": "On the console: {0}",
+    "computer_summary": "On this computer: {0}",
+    "uninstall_confirm": "Uninstall {0}?",
+    "confirm": "Remove files for {0}?",
+    "title": "Remove files for {0}",
+    "uninstall": "Uninstall",
+    "partial": "Couldn't remove all files",
+    "uninstalled": "Game files removed",
+    "delete_title": "Delete the title in System Settings > Data Management.",
+    "open": "Remove…",
+    "already_absent": "The selected files were already absent from the console.",
+    "card_uninstalled": "Game files removed from the console.",
+    "card_removed": "Selected files removed from the console."
   }
 }

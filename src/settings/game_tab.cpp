@@ -188,8 +188,17 @@ class GameTab : public Page
         addBootStop();
         addRetryStop();
 
+        content->addView(section(tr("o2n/game/reset")));
+        content->addView(resetCard(g));
+
         content->addView(section(tr("o2n/game/details")));
         content->addView(details(g));
+
+        // Not while the game runs: its files are open.
+        if (runningGame() != index) {
+            content->addView(section(tr("o2n/remove/action")));
+            content->addView(removeCard(index));
+        }
     }
 
     brls::View* hero(Game& g)
@@ -216,6 +225,11 @@ class GameTab : public Page
         return c;
     }
 
+    bool antiAliasing(const O2nOptionRow* row) const
+    {
+        return row->group && std::string_view(gi->option[row->member[0]].name).rfind("aa:", 0) == 0;
+    }
+
     void addOptionRow(uint32_t r)
     {
         settings.emplace_back();
@@ -240,7 +254,7 @@ class GameTab : public Page
             };
         } else {
             auto cell = new brls::SelectorCell();
-            cell->init(title, choices(row), o2n_option_row_choice(gi, &cfg, row), [this, row](int c) {
+            cell->init(antiAliasing(row) ? tr("o2n/game/anti_aliasing") : title, choices(row), o2n_option_row_choice(gi, &cfg, row), [this, row](int c) {
                 if (!o2n_option_row_set(gi, &cfg, row, c)) {
                     noRoom();
                 }
@@ -264,7 +278,17 @@ class GameTab : public Page
         for (uint32_t c = 0; c < o2n_option_row_choices(row); c++) {
             char t[64];
             o2n_option_row_value(gi, &cfg, row, (int)c, t, sizeof(t));
-            v.push_back(c == 0 && row->none_member < 0 ? tr("o2n/game/default") : t);
+            if (c == 0 && row->none_member < 0) {
+                v.push_back(tr("o2n/game/default"));
+            } else if (antiAliasing(row) && std::strcmp(t, "Forced FXAA") == 0) {
+                v.push_back(tr("o2n/game/forced_fxaa"));
+            } else if (antiAliasing(row) && std::strcmp(t, "Game's choice") == 0) {
+                v.push_back(tr("o2n/game/game_antialiasing"));
+            } else if (antiAliasing(row) && std::strcmp(t, "Off") == 0) {
+                v.push_back(tr("o2n/game/off"));
+            } else {
+                v.push_back(t);
+            }
         }
         return v;
     }
@@ -520,6 +544,33 @@ class GameTab : public Page
             }
         }
         c->addView(note(lines, 17));
+        return c;
+    }
+
+    // Every setting of the game back to its default: its settings.ini is
+    // deleted, so it starts as after a fresh install (o2n_config_reset).
+    brls::View* resetCard(Game& g)
+    {
+        auto c = card();
+        c->addView(note(tr("o2n/game/reset_help"), 17));
+        auto buttons = row();
+        buttons->setMarginTop(14);
+        auto b = button(tr("o2n/game/reset_defaults"), ButtonKind::Plain, [this, name = g.displayName()] {
+            confirm(
+                trf("o2n/game/reset_confirm", name), tr("o2n/game/reset"),
+                [this] {
+                    if (!o2n_config_reset(&cfg, giLoaded, path.c_str())) {
+                        alert(tr("o2n/game/reset_failed"), trf("o2n/game/reset_delete_failed", path));
+                        return;
+                    }
+                    refreshAll();
+                    toast(tr("o2n/game/reset_done"));
+                },
+                true);
+        });
+        b->setWidth(240);
+        buttons->addView(b);
+        c->addView(buttons);
         return c;
     }
 

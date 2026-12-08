@@ -677,17 +677,18 @@ void run(int argc, wchar_t** argv)
             }
         }
     } else if (!((argc == 5 && (cmd == L"list" || cmd == L"stat" || cmd == L"mkdirs" ||
-                                cmd == L"rm")) ||
+                                cmd == L"rm" || cmd == L"rmdir")) ||
                  (argc == 6 && (cmd == L"get" || cmd == L"rename")))) {
         throw Error("usage: o2n-mtp --version | storages | "
-                    "{list,stat,mkdirs,rm,get,put,rename} DEVICE STORAGE PATH [ARGS]");
+                    "{list,stat,mkdirs,rm,rmdir,get,put,rename} DEVICE STORAGE PATH [ARGS]");
     }
     auto path = components(argv[4]);
-    if (path.empty() && (cmd == L"rm" || cmd == L"put" || cmd == L"rename")) {
+    const bool deleting = cmd == L"rm" || cmd == L"rmdir";
+    if (path.empty() && (deleting || cmd == L"put" || cmd == L"rename")) {
         throw Error("cannot modify the MTP storage root");
     }
     Apartment com;
-    Device device(argv[2], cmd == L"mkdirs" || cmd == L"put" || cmd == L"rm" || cmd == L"rename");
+    Device device(argv[2], deleting || cmd == L"mkdirs" || cmd == L"put" || cmd == L"rename");
     auto storage = device.storage(argv[3]);
     if (cmd == L"mkdirs") {
         device.mkdirs(storage, path);
@@ -727,7 +728,20 @@ void run(int argc, wchar_t** argv)
         }
     } else if (!object) {
         throw Error("MTP object not found: " + utf8(argv[4]), not_found);
-    } else if (cmd == L"rm") {
+    } else if (deleting) {
+        if (object->dir != (cmd == L"rmdir")) {
+            throw Error("MTP object is not the requested type", not_found);
+        }
+        if (object->dir) {
+            bool empty = true;
+            device.children(*object, [&empty](const Object&) {
+                empty = false;
+                return false;
+            });
+            if (!empty) {
+                throw Error("MTP folder is not empty", not_found);
+            }
+        }
         device.remove(*object);
     } else {
         device.get(*object, argv[5]);
