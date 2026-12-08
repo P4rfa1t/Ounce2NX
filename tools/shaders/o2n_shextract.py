@@ -64,8 +64,9 @@ import tempfile
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "host")]
 import o2n_cra  # noqa: E402
+import o2n_zbic  # noqa: E402
 
 # Bump when extraction changes its output format, keys or bytes.
 EXTRACT_FORMAT = 1
@@ -464,7 +465,8 @@ def linkdata_shaders(path, label, found):
 
 def nso_image(path):
     """An NSO's memory image: text, rodata and data at their memory offsets,
-    each LZ4-compressed when its flag (bits 0..2 of +0x0c) is set, and
+    each compressed when its flag (bits 0..2 of +0x0c) is set (LZ4 or
+    ZBIC, selected by bit 7), and
     checked against the SHA-256 in the header when bits 3..5 say so. A file
     cut short or damaged is a ValueError that says so."""
     with open(path, "rb") as f:
@@ -472,19 +474,24 @@ def nso_image(path):
     if len(d) < 0x100 or d[:4] != b"NSO0":
         raise ValueError("%s is not an NSO" % path)
     flags = struct.unpack_from("<I", d, 0x0C)[0]
+    zbic = o2n_zbic.zbic_flags(d)
     heads = [struct.unpack_from("<III", d, 0x10 + 0x10 * i) +
              struct.unpack_from("<I", d, 0x60 + 4 * i) for i in range(3)]
     need = max(foff + csize for foff, _, _, csize in heads)
     if len(d) < need:
         raise ValueError("%s is cut short: %d of %d bytes. Copy the dump again." %
                          (path, len(d), need))
+    if zbic:
+        o2n_zbic.nso_layout(d, zbic)
     segs = []
     for i, (name, (foff, moff, size, csize)) in enumerate(zip(("text", "rodata", "data"), heads)):
         raw = d[foff:foff + csize]
         if flags & (1 << i):
             try:
-                seg = lz4_block(raw, size)
+                seg = o2n_zbic.decompress(raw, size) if zbic else lz4_block(raw, size)
             except Exception as e:
+                if zbic:
+                    raise ValueError("%s: cannot decode ZBIC %s (%s)" % (path, name, e)) from None
                 raise ValueError("%s is damaged: its %s does not decompress (%s). Copy the dump "
                                  "again." % (path, name, e)) from None
         else:

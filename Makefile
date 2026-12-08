@@ -8,7 +8,7 @@ export DEVKITARM
 export DEVKITA64
 export PATH := $(DEVKITPRO)/tools/bin:$(DEVKITPRO)/devkitA64/bin:$(PATH)
 
-.PHONY: all app game gui shader-tools check-cave check-i18n check-public clean
+.PHONY: all app game gui shader-tools zbic check-cave check-i18n check-public clean
 
 all: app
 
@@ -34,6 +34,10 @@ gui:
 # .NET 10 SDK. See docs/building.md.
 shader-tools:
 	./scripts/build-shader-tools.sh
+
+# Standalone host decoder for newer ExeFS modules.
+zbic:
+	bash scripts/build-zbic.sh
 
 # The profiles' cave code (games/*/asm) against the .ini files
 # scripts/o2n_cave.py made from it. Needs devkitA64.

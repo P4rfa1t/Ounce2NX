@@ -145,15 +145,17 @@ import sys
 import time
 from ftplib import Error as FtpError, error_temp
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(SCRIPTS)
+sys.path[:0] = [SCRIPTS, os.path.join(REPO, "tools", "host")]
 import o2n_card  # noqa: E402 (scripts/o2n_card.py)
 import o2n_profile  # noqa: E402 (scripts/o2n_profile.py)
+import o2n_zbic  # noqa: E402
 
 ROOT = "/switch/ounce2nx"
 DRAWDUMP_NAME = "drawdump.txt"  # in a game's folder (include/o2n/config.h O2N_DRAWDUMP_NAME)
 REPORT_DIRS = ["/atmosphere/crash_reports", "/atmosphere/fatal_reports"]
 MODULES = ["main.npdm", "rtld", "main"] + ["subsdk%d" % i for i in range(10)] + ["sdk"]
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def die(msg):
@@ -1044,17 +1046,26 @@ def park_updates(card, profile, prof):
         print("  restored %s" % want)
 
 
-def push_exefs(card, exefs, game, version):
+def push_exefs(card, exefs, game, version, *, before_send=None):
     if not re.fullmatch(r"[A-Za-z0-9 ._()\-]+", game) or game in (".", ".."):
         die("game name may only use letters, digits, space and ._()-")
     sub = "updates/%d/exefs" % version if version else "base/exefs"
     files = [m for m in MODULES if os.path.isfile(os.path.join(exefs, m))]
     if "main" not in files or "main.npdm" not in files:
         die("%s does not look like an ExeFS (main and main.npdm required)" % exefs)
+    prepared = []
+    for m in files:
+        source = os.path.join(exefs, m)
+        try:
+            prepared.append((m, o2n_zbic.prepared_path(source)))
+        except (OSError, RuntimeError, ValueError) as e:
+            die("cannot prepare %s: %s" % (source, e))
+    if before_send is not None:
+        before_send()
     dest = "%s/games/%s/%s" % (ROOT, game, sub)
     print("ExeFS -> %s" % dest)
-    for m in files:
-        card.put(os.path.join(exefs, m), dest + "/" + m, full=True)
+    for m, source in prepared:
+        card.put(source, dest + "/" + m, full=True)
 
 
 def cmd_push_exefs(card, args):
@@ -1424,8 +1435,8 @@ def cmd_push_game(card, args):
     nsp, safe = nsp_of(args[0])
     check_swap_targets(args[0])
     check_dump(args[0], prof)
-    park_updates(card, args[0], prof)
-    push_exefs(card, local_path(prof, "exefs"), prof["folder"], prof["version"])
+    push_exefs(card, local_path(prof, "exefs"), prof["folder"], prof["version"],
+               before_send=lambda: park_updates(card, args[0], prof))
     push_ini(card, args[0])
     if prof.get("shader_pack"):
         push_pack(card, prof)
@@ -1467,8 +1478,8 @@ def cmd_push_code(card, args):
     prof = read_profile(args[0])
     check_swap_targets(args[0])
     check_dump(args[0], prof)
-    park_updates(card, args[0], prof)
-    push_exefs(card, local_path(prof, "exefs"), prof["folder"], prof["version"])
+    push_exefs(card, local_path(prof, "exefs"), prof["folder"], prof["version"],
+               before_send=lambda: park_updates(card, args[0], prof))
 
 
 def nsp_of(profile):

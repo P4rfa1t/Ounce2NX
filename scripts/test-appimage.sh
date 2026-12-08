@@ -64,7 +64,7 @@ for l in open(sys.argv[1]):
 case "$PY$CO" in *squashfs-root*) fail "the install points into the AppImage" ;; esac
 # The toolkit's licence texts (scripts/build-toolkit.py).
 for f in README.txt libnx.txt newlib.txt libvpx-PATENTS.txt hacBrewPack.txt mbedtls.txt \
-         uam.txt switch-tools.txt Ryujinx.txt MsgPack-Cli.txt dotnet.txt; do
+         zbic.txt uam.txt switch-tools.txt Ryujinx.txt MsgPack-Cli.txt dotnet.txt; do
     [ -f "$CO/build/licenses/$f" ] || fail "the toolkit lacks build/licenses/$f"
 done
 
@@ -97,6 +97,13 @@ try:
 except ImportError:
     from backports import zstd' || fail "the extractor's packages do not import"
 "$CO/external/xlate/o2n_xlate" selftest >/dev/null || fail "the translator's self-test"
+[ -x "$CO/external/bin/o2n-zbic" ] || fail "the toolkit lacks o2n-zbic"
+"$PY" -I -B - "$CO/tools/host" <<'EOF' || fail "the installed ZBIC decoder"
+import sys
+sys.path.insert(0, sys.argv[1])
+import o2n_zbic
+assert o2n_zbic.decompress(bytes.fromhex("5a424943200109000078"), 1) == b"x"
+EOF
 cat > "$T/t.comp" <<'EOF'
 #version 460
 layout(local_size_x = 64) in;

@@ -90,10 +90,14 @@ TK="$TOOLKIT_DIR/ounce2nx-toolkit-linux-x86_64.zip"
 [ -f "$TK" ] || fail "$TK is missing (scripts/build-toolkit.py)"
 HBP="$(ls "$TOOLKIT_DIR"/hacbrewpack-source-*.zip 2>/dev/null | head -n 1)"
 [ -n "$HBP" ] || fail "no hacbrewpack-source-*.zip in $TOOLKIT_DIR (scripts/build-toolkit.py)"
-python3 -I - "$TK" "$COMMIT" <<'EOF' || fail "the toolkit is not of commit ${COMMIT:0:12}"
+python3 -I - "$TK" "$COMMIT" <<'EOF' || fail "the toolkit must be Linux, of commit ${COMMIT:0:12}, and include o2n-zbic"
 import json, sys, zipfile
-m = json.loads(zipfile.ZipFile(sys.argv[1]).read("manifest.json"))
-sys.exit(0 if m.get("commit") == sys.argv[2] and m.get("os") == "linux" else 1)
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    m = json.loads(archive.read("manifest.json"))
+    decoder = "external/bin/o2n-zbic"
+    if (m.get("commit"), m.get("os")) != (sys.argv[2], "linux") or (
+            decoder not in m["files"] or decoder not in archive.namelist()):
+        sys.exit(1)
 EOF
 
 WORK="$ROOT/build/appimage"
@@ -169,7 +173,7 @@ done
 grep -Fq "$PY_NAME-" third_party/licenses/README.md ||
     fail "third_party/licenses/python is not from $PY_NAME"
 # The licences of what the AppImage carries besides the app's own.
-python3 -I scripts/collect-licenses.py gui appimage --gui-build "$GUI" \
+python3 -I scripts/collect-licenses.py gui appimage zbic --gui-build "$GUI" \
     --out "$APPDIR/usr/bin/resources/licenses"
 
 # The AppImage runtime's source and libfuse's.

@@ -101,11 +101,11 @@ def build(toolkit_dir, out):
     with zipfile.ZipFile(tk) as archive:
         o2n_pe.validate((entry.filename, zipfile.Path(archive, entry.filename))
                         for entry in archive.infolist() if not entry.is_dir())
-        mtp = "external/bin/o2n-mtp.exe"
-        helper = zipfile.Path(archive, mtp)
-        if mtp not in manifest["files"] or not helper.is_file():
-            raise ValueError(f"the Windows toolkit is missing {mtp}")
-        o2n_pe.validate([(mtp, helper)])
+        for rel in ("external/bin/o2n-mtp.exe", "external/bin/o2n-zbic.exe"):
+            helper = zipfile.Path(archive, rel)
+            if rel not in manifest["files"] or not helper.is_file():
+                raise ValueError(f"the Windows toolkit is missing {rel}")
+            o2n_pe.validate([(rel, helper)])
 
     gui = ROOT / "build/gui"
     out.mkdir(parents=True, exist_ok=True)

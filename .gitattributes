@@ -16,3 +16,6 @@
 
 # Unified-diff context adds a space before upstream tab indentation.
 tools/shaders/uam/o2n-uam.patch whitespace=-space-before-tab
+
+# Keep the vendored amalgamation byte-for-byte identical to its source.
+third_party/zbic/zstd.c whitespace=-blank-at-eol

@@ -22,6 +22,8 @@ It holds what a user would otherwise build with devkitPro, meson and the
                                               shader-tools)
   external/bin/o2n-mtp.exe                    Windows USB transfer helper
                                               (scripts/build-mtp.sh)
+  external/bin/o2n-zbic[.exe]                 ExeFS ZBIC decoder (make zbic)
+  build/zbic-source/                         corresponding decoder source
   external/xlate/                             the shader translator with the .NET
                                               runtime beside it (O2N_XLATE_SELF_
                                               CONTAINED=1 make shader-tools): it
@@ -297,6 +299,13 @@ def collect(switch_build):
     need("build/Ounce2NX.nro", os.path.join(switch_build, "Ounce2NX.nro"), "make app")
     need("external/bin/hacbrewpack" + EXE,
          os.path.join(ROOT, "external", "bin", "hacbrewpack" + EXE), "scripts/build-hacbrewpack.sh")
+    rel = "external/bin/o2n-zbic" + EXE
+    need(rel, os.path.join(ROOT, rel), "make zbic")
+    for path in ("scripts/build-zbic.sh", "tools/host/o2n_zbic.c", "tools/host/o2n_zbic.py",
+                 "third_party/zbic/LICENSE", "third_party/zbic/PROVENANCE.md",
+                 "third_party/zbic/zstd.c", "third_party/zbic/zstd.h",
+                 "third_party/zbic/zstd_errors.h"):
+        need("build/zbic-source/" + path, os.path.join(ROOT, path), "restore the ZBIC build sources")
     for t in ("npdmtool", "nacptool"):
         if EXE:
             need("external/bin/" + t + EXE, os.path.join(ROOT, "external", "bin", t + EXE),
@@ -446,7 +455,8 @@ def main():
         try:
             pe = windows_pe()
             pe.validate(files)
-            pe.validate([(rel, src) for rel, src in files if rel == "external/bin/o2n-mtp.exe"])
+            for helper in ("external/bin/o2n-mtp.exe", "external/bin/o2n-zbic.exe"):
+                pe.validate([(rel, src) for rel, src in files if rel == helper])
         except ValueError as e:
             die("Windows PE imports:\n  %s" % e)
     licences(files)

@@ -11,6 +11,7 @@ usage: scripts/collect-licenses.py PART... --out DIR [--gui-build DIR] [--python
   tools      the prebuilt tools: hacBrewPack, npdmtool, nacptool, uam and
              the shader translator
   gui        the desktop app
+  zbic           the standalone ZBIC decoder
   windows-mingw  the statically linked MinGW-w64 and GCC runtimes
   bundled-sdl2   SDL2 built into the Windows desktop app
   windows-switch-tools   the pinned Windows npdmtool and nacptool
@@ -143,6 +144,11 @@ PARTS = [
       "mbedtls-gpl-2.0.txt": MBED + "gpl-2.0.txt"},
      "hacBrewPack is built against this release, not against the Apache-2.0-only Mbed TLS 2.6.1 "
      "in its own checkout (scripts/build-hacbrewpack.sh); it is in the same source zip."),
+    ("ZBIC host decoder", "third_party/zbic/PROVENANCE.md", "GPL-2.0",
+     "https://github.com/kinnay/zbic", ("tools", "zbic"),
+     {"zbic.txt": "third_party/zbic/LICENSE"},
+     "Standalone o2n-zbic executable. Its complete source accompanies the binary in "
+     "the toolkit's build/zbic-source/ directory."),
     ("switch-tools (npdmtool, nacptool)", "pacman:switch-tools", "ISC",
      "https://github.com/switchbrew/switch-tools", ("tools",),
      {"switch-tools.txt": LIC + "switch-tools.txt"}, ""),
@@ -229,7 +235,7 @@ PARTS = [
      {"zlib.txt": LIC + "zlib.txt"}, ""),
 ]
 
-BUILDS = ("settings", "runtime", "tools", "gui", "appimage", "windows-mingw", "bundled-sdl2",
+BUILDS = ("settings", "runtime", "tools", "gui", "appimage", "zbic", "windows-mingw", "bundled-sdl2",
           "windows-switch-tools", "windows-mtp", "windows-bundle")
 
 # The libraries the runtime links (app/build/game/o2n-game.map): each one a

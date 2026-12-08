@@ -89,7 +89,7 @@ def test(archive):
             raise ValueError("the first-run installer did not create an independent checkout")
         check_files(checkout / "build/licenses", [
             "README.txt", "libnx.txt", "newlib.txt", "libvpx-PATENTS.txt", "hacBrewPack.txt",
-            "mbedtls.txt", "switch-tools.txt", "cJSON.txt", "uam.txt", "Ryujinx.txt",
+            "mbedtls.txt", "zbic.txt", "switch-tools.txt", "cJSON.txt", "uam.txt", "Ryujinx.txt",
             "dotnet.txt", "dotnet-ThirdPartyNotices.txt", "MinGW-w64-runtime.txt"])
         count = o2n_pe.validate(o2n_pe.tree_files(checkout))
         print(f"test-windows-bundle: PE imports verified for {count} installed toolkit files")
@@ -112,6 +112,12 @@ def test(archive):
         o2n_pe.validate([("external/bin/o2n-mtp.exe", bin_dir / "o2n-mtp.exe")])
         run(bin_dir / "o2n-mtp.exe", "storages")
         print("test-windows-bundle: Windows USB helper initialized WPD")
+        check_files(bin_dir, ["o2n-zbic.exe"])
+        o2n_pe.validate([("external/bin/o2n-zbic.exe", bin_dir / "o2n-zbic.exe")])
+        run(python, "-I", "-B", "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import o2n_zbic; "
+            "assert o2n_zbic.decompress(bytes.fromhex('5a424943200109000078'), 1) == b'x'",
+            checkout / "tools/host")
         uam = bin_dir / "o2n-uam.exe"
         changes = json.loads((checkout / "tools/shaders/uam/changes.json").read_text(encoding="utf-8"))
         if run(uam, "--o2n-id")[0].strip() != changes["changes"][-1]["id"]:

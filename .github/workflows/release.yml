@@ -93,6 +93,7 @@ jobs:
         run: |
           chmod +x external/bin/npdmtool external/bin/nacptool
           ./scripts/build-hacbrewpack.sh
+          make zbic
           # The translator with the .NET runtime beside it: users need no .NET.
           O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh
           # The settings app's licence texts come from borealis's checkout.
@@ -184,6 +185,7 @@ jobs:
           ./scripts/build-switch-tools.sh
           ./scripts/build-mtp.sh
           ./scripts/build-hacbrewpack.sh
+          make zbic
           O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh
           external/xlate/o2n_xlate.exe selftest
           O2N_GUI_SYSTEM_SDL2=OFF ./scripts/build-gui.sh
@@ -192,6 +194,7 @@ jobs:
           set -euo pipefail
           source scripts/env.sh
           python3 -I -B -m unittest discover -s tests -p test_win_mtp.py
+          python3 -I -B -m unittest discover -s tests -p test_zbic_preparation.py
           python3 -I scripts/build-toolkit.py --out dist
           python3 -I scripts/build-windows-bundle.py --toolkit dist --out out
           python3 -I scripts/test-windows-bundle.py out/Ounce2NX-windows-x86_64.zip
