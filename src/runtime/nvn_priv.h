@@ -320,6 +320,7 @@ typedef struct NvnRange {
     DkMemBlock mb;
     uint64_t gpu;
     bool image; /* has deko3d's image mappings (textures can use it) */
+    bool disp_only; /* dedicated partial block for a slim display image */
     bool keep_data; /* packaged, display, video or buffer image storage */
     O2nNvnRangeUsers users;
     struct NvnXImg *ximg; /* else image mappings of the runtime's own, at the first texture */
@@ -480,7 +481,7 @@ static inline NvnCensus *nvn_census(const NvnPool *p)
     return &g_nvn_census[s < NVN_CENSUS_POOLS ? s : 0];
 }
 
-typedef struct {
+typedef struct NvnTexHost {
     uint32_t used;
     uint32_t ok;      /* img is initialized */
     uint32_t format;  /* NVN */
@@ -505,7 +506,14 @@ typedef struct {
     uint8_t fini;
     DkImage img;
     uint64_t gpu, bytes; /* the storage's GPU address and size (GPU fault reports) */
-    uint64_t ibytes;     /* img's size: bytes less the levels left out (cut) */
+    uint64_t ibytes;     /* size of the actual image */
+    uint32_t disp_slim;  /* atomic: game threads request promotion before descriptor creation */
+    uint32_t disp_w, disp_h, disp_full_align, disp_slot;
+    uint64_t disp_full_bytes;
+    NvnRange *disp_range;
+    struct NvnDispClear *disp_clears, **disp_clear_end;
+    struct NvnTexHost *disp_next;
+    DkImageLayout *disp_full;
     int64_t poff;        /* the storage's offset in its pool */
     uint16_t top_kind;   /* its kind in the largest-textures list, + 1 (0: none) */
     uint16_t top_gen;    /* that kind's generation when it was counted */
@@ -629,6 +637,9 @@ typedef struct {
     uint64_t tex_pool[2];    /* last texture/sampler descriptor sets: addr, count (for */
     uint64_t samp_pool[2];   /* a dispatch on the big-scratch queue) */
     DkViewport vp[16];
+    DkScissor scissors[16];
+    uint16_t vp_set, sc_set, disp_scissors;
+    bool disp_rebind, disp_conservative;
     DkRasterizerState rast;
     uint32_t rast_discard;
     uint8_t stencil_mask[2], stencil_ref[2], stencil_vmask[2];
@@ -888,6 +899,7 @@ enum {
     NC_PROG_BLOCK,      /* a[0] block of the program table to make */
     NC_DEVICE_RESET,    /* close the device if no queue, window or pool block is left */
     NC_GUARD_TEST,      /* self-test: provoke a deko3d error; result 0 if the guard caught it */
+    NC_TEX_PROMOTE,      /* a[0] texture slot before descriptor registration */
     NC_TEXELS,          /* a[1] texture slot, a[2] 1 read; p[0] view or NULL, p[1] region,
                            p[2] rows to write, out[0] rows read (packed); a read with
                            a[3] a CPU address, a[4] a length: those bytes copied to

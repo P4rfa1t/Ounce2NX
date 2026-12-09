@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "benchconst_fsh_dksh.h"
+#include "upscale_vsh_dksh.h"
 #include "nvn_priv.h"
 #include "o2n/commit_boot.h"
 #include "o2n/gate.h"
@@ -1775,6 +1777,255 @@ static bool slice_read(SliceReadFn rd, SliceFinishFn fin, void *queue, const voi
     return false;
 }
 
+typedef struct {
+    NvnProg prog;
+    DkMemBlock code;
+} DispTestProgram;
+
+static uint32_t disp_test_setup(void *ctx)
+{
+    DispTestProgram *test = ctx;
+    NvnCall block = {.op = NC_PROG_BLOCK};
+    if (!g_nvn.prog[0] && (o2n_nvn_service(&block) || block.result)) {
+        return 1;
+    }
+    NvnProgHost *slots = g_nvn.prog[0];
+    if (!slots) {
+        return 1;
+    }
+    uint32_t i = 0;
+    while (i < NVN_PROG_BLOCK && slots[i].used) {
+        i++;
+    }
+    if (i == NVN_PROG_BLOCK) {
+        return 1;
+    }
+    uint32_t slot = i + 1;
+    NvnProgHost *p = &slots[i];
+    memset(p, 0, sizeof(*p));
+    p->used = 1;
+    test->prog = (NvnProg){.magic = NVN_PROG_MAGIC, .slot = slot};
+    static const uint8_t *const data[] = {upscale_vsh_dksh, benchconst_fsh_dksh};
+    const uint32_t lengths[] = {upscale_vsh_dksh_size, benchconst_fsh_dksh_size};
+    uint32_t header[2][4], offsets[2], size = 0;
+    for (uint32_t i = 0; i < 2; i++) {
+        if (lengths[i] < sizeof(header[i])) {
+            return 1;
+        }
+        memcpy(header[i], data[i], sizeof(header[i]));
+        if (header[i][0] != 0x48534B44u ||
+            (uint64_t)header[i][2] + header[i][3] > lengths[i] || !header[i][3]) {
+            return 1;
+        }
+        offsets[i] = size;
+        size += (header[i][3] + DK_SHADER_CODE_ALIGNMENT - 1) & ~(DK_SHADER_CODE_ALIGNMENT - 1);
+    }
+    size += DK_SHADER_CODE_UNUSABLE_SIZE;
+    size = (size + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1);
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, size);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
+    test->code = o2n_nvn_memblock(&mm);
+    if (!test->code) {
+        return 1;
+    }
+    uint8_t *code = dkMemBlockGetCpuAddr(test->code);
+    for (uint32_t i = 0; i < 2; i++) {
+        NvnShader *shader = calloc(1, sizeof(*shader));
+        if (!shader) {
+            return 1;
+        }
+        p->sh[p->n++] = shader;
+        shader->dk_stage = i == 0 ? DkStage_Vertex : DkStage_Fragment;
+        memcpy(code + offsets[i], data[i] + header[i][2], header[i][3]);
+        DkShaderMaker sm;
+        dkShaderMakerDefaults(&sm, test->code, offsets[i]);
+        sm.control = data[i];
+        dkShaderInitialize(&shader->shader, &sm);
+        if (!dkShaderIsValid(&shader->shader)) {
+            return 1;
+        }
+    }
+    p->dk_mask = DkStageFlag_Vertex | DkStageFlag_Fragment;
+    p->state = 1;
+    return 0;
+}
+
+static uint32_t disp_test_free(void *ctx)
+{
+    DispTestProgram *test = ctx;
+    dkMemBlockDestroy(test->code);
+    return 0;
+}
+
+/* RGBA8 conversion can round fractional shader output either way.
+   Promotion itself must preserve the exact bytes the draw produced. */
+static bool disp_test_draw_color(uint32_t pixel)
+{
+    const uint32_t expected = 0xFFBF8040;
+    if ((pixel >> 24) != 0xFF) {
+        return false;
+    }
+    for (uint32_t shift = 0; shift < 24; shift += 8) {
+        int delta = (int)((pixel >> shift) & 0xFF) - (int)((expected >> shift) & 0xFF);
+        if (delta < -1 || delta > 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool disp_slim_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem,
+                           const char **step, uint32_t *got)
+{
+    FN(nvnMemoryPoolBuilderSetDefaults, void, void *);
+    FN(nvnMemoryPoolBuilderSetDevice, void, void *, void *);
+    FN(nvnMemoryPoolBuilderSetFlags, void, void *, int);
+    FN(nvnMemoryPoolBuilderSetStorage, void, void *, void *, size_t);
+    FN(nvnMemoryPoolInitialize, bool, void *, const void *);
+    FN(nvnMemoryPoolFinalize, void, void *);
+    FN(nvnMemoryPoolGetBufferAddress, uint64_t, const void *);
+    FN(nvnMemoryPoolInvalidateMappedRange, void, void *, int64_t, size_t);
+    FN(nvnTextureBuilderSetDefaults, void, void *);
+    FN(nvnTextureBuilderSetDevice, void, void *, void *);
+    FN(nvnTextureBuilderSetFlags, void, void *, int);
+    FN(nvnTextureBuilderSetFormat, void, void *, int);
+    FN(nvnTextureBuilderSetSize2D, void, void *, int, int);
+    FN(nvnTextureBuilderSetStorage, void, void *, const void *, int64_t);
+    FN(nvnTextureInitialize, bool, void *, const void *);
+    FN(nvnTextureFinalize, void, void *);
+    FN(nvnQueueSubmitCommands, void, void *, int, const uint64_t *);
+    FN(nvnQueueFenceSync, void, void *, void *, int, int);
+    FN(nvnQueueFlush, void, void *);
+    FN(nvnQueueFinish, void, void *);
+    FN(nvnSyncWait, int, const void *, uint64_t);
+    FN(nvnCommandBufferInitialize, bool, void *, void *);
+    FN(nvnCommandBufferFinalize, void, void *);
+    FN(nvnCommandBufferAddCommandMemory, void, void *, const void *, int64_t, size_t);
+    FN(nvnCommandBufferAddControlMemory, void, void *, void *, size_t);
+    FN(nvnCommandBufferBeginRecording, void, void *);
+    FN(nvnCommandBufferEndRecording, uint64_t, void *);
+    FN(nvnCommandBufferSetRenderTargets, void, void *, int, const void *const *,
+       const void *const *, const void *, const void *);
+    FN(nvnCommandBufferSetViewport, void, void *, int, int, int, int);
+    FN(nvnCommandBufferSetScissor, void, void *, int, int, int, int);
+    FN(nvnCommandBufferClearColor, void, void *, int, const float *, int);
+    FN(nvnCommandBufferBindProgram, void, void *, const NvnProg *, int);
+    FN(nvnCommandBufferDrawArrays, void, void *, int, int, int);
+    FN(nvnCommandBufferBarrier, void, void *, int);
+    FN(nvnCommandBufferCopyTextureToBuffer, void, void *, const void *, const void *,
+       const NvnCopyRegion *, uint64_t, int);
+    FN(nvnProgramFinalize, void, NvnProg *);
+
+    enum { WIDTH = 3840, HEIGHT = 2160, STORAGE = 34u << 20 };
+    static Blob poolb, texb, cmd;
+    NvnPool gpu_pool = {0};
+    NvnTex tex = {0};
+    DispTestProgram program = {0};
+    bool have_pool = false, have_tex = false, have_cmd = false, ok = false;
+    *step = "storage";
+    void *storage = memalign(0x10000, STORAGE), *ctl = malloc(CTL_SIZE);
+    uint32_t errors = o2n_nvn_dk_errors();
+    if (!storage || !ctl) {
+        goto out;
+    }
+    nvnMemoryPoolBuilderSetDefaults(&poolb);
+    nvnMemoryPoolBuilderSetDevice(&poolb, dev);
+    nvnMemoryPoolBuilderSetFlags(&poolb, NVN_POOL_CPU_NO_ACCESS | NVN_POOL_GPU_CACHED);
+    nvnMemoryPoolBuilderSetStorage(&poolb, storage, STORAGE);
+    if (!(have_pool = nvnMemoryPoolInitialize(&gpu_pool, &poolb))) {
+        goto out;
+    }
+    nvnTextureBuilderSetDefaults(&texb);
+    nvnTextureBuilderSetDevice(&texb, dev);
+    nvnTextureBuilderSetFlags(&texb, NVN_TEX_DISPLAY);
+    nvnTextureBuilderSetFormat(&texb, NVN_FORMAT_RGBA8);
+    nvnTextureBuilderSetSize2D(&texb, WIDTH, HEIGHT);
+    nvnTextureBuilderSetStorage(&texb, &gpu_pool, 0);
+    uint32_t output = g_o2n_gfx.docked_output;
+    g_o2n_gfx.docked_output = 720;
+    have_tex = nvnTextureInitialize(&tex, &texb);
+    g_o2n_gfx.docked_output = output;
+    NvnTexHost *h = have_tex ? nvn_tex_host(tex.slot) : NULL;
+    const NvnPoolHost *ph = &g_nvn.pools[gpu_pool.slot - 1];
+    *step = "slim allocation";
+    *got = (uint32_t)ph->range_bytes;
+    if (!h || !h->ok || !h->disp_slim || h->disp_w != 1280 || h->disp_h != 720 ||
+        h->width != WIDTH || h->height != HEIGHT || h->bytes < (31u << 20) ||
+        !ph->range_bytes || ph->range_bytes >= (8u << 20)) {
+        goto out;
+    }
+    *step = "draw program";
+    if (o2n_gfx_run(disp_test_setup, &program, NVN_RPC_MS) ||
+        !(have_cmd = nvnCommandBufferInitialize(&cmd, dev))) {
+        goto out;
+    }
+    nvnCommandBufferAddControlMemory(&cmd, ctl, CTL_SIZE);
+    VpRec rec = {queue, sync, pool, &cmd, mem, 0, nvnCommandBufferAddCommandMemory,
+                 nvnCommandBufferBeginRecording, nvnCommandBufferEndRecording,
+                 nvnQueueSubmitCommands, nvnQueueFenceSync, nvnQueueFlush, nvnSyncWait,
+                 nvnMemoryPoolInvalidateMappedRange};
+    uint64_t rb = nvnMemoryPoolGetBufferAddress(pool) + VP_RB_OFF;
+    const void *targets[] = {&tex};
+    const float red[] = {1, 0, 0, 1};
+    const NvnCopyRegion inside = {1279, 719, 0, 1, 1, 1}, outside = {2000, 1100, 0, 1, 1, 1};
+    const uint32_t cleared = 0xFF0000FF;
+
+    *step = "full clear, slim draw and copy";
+    vp_begin(&rec);
+    nvnCommandBufferSetRenderTargets(&cmd, 1, targets, NULL, NULL, NULL);
+    nvnCommandBufferSetScissor(&cmd, 0, 0, WIDTH, HEIGHT);
+    nvnCommandBufferClearColor(&cmd, 0, red, 0xF);
+    nvnCommandBufferSetViewport(&cmd, 0, 0, 1280, 720);
+    nvnCommandBufferBindProgram(&cmd, &program.prog, (1u << NVN_STAGE_VERTEX) |
+                                                     (1u << NVN_STAGE_FRAGMENT));
+    nvnCommandBufferDrawArrays(&cmd, DkPrimitive_Triangles, 0, 3);
+    nvnCommandBufferBarrier(&cmd, NVN_BARRIER_ORDER_INDIRECT_DATA | NVN_BARRIER_INVALIDATE_L2_CACHE);
+    nvnCommandBufferCopyTextureToBuffer(&cmd, &tex, NULL, &inside, rb, 0);
+    if (!vp_run(&rec, 0, 0, 0, 0, 0, got) || !disp_test_draw_color(*got) ||
+        !h->disp_slim || errors != o2n_nvn_dk_errors()) {
+        goto out;
+    }
+    uint32_t drawn = *got;
+
+    *step = "deferred clear after promotion";
+    vp_begin(&rec);
+    nvnCommandBufferCopyTextureToBuffer(&cmd, &tex, NULL, &outside, rb, 0);
+    nvnCommandBufferCopyTextureToBuffer(&cmd, &tex, NULL, &inside, rb + 0x100, 0);
+    if (!vp_run(&rec, 0, 4, cleared, 0, UINT32_MAX, got)) {
+        goto out;
+    }
+    *step = "draw preservation after promotion";
+    memcpy(got, mem + VP_RB_OFF + 0x100, sizeof(*got));
+    if (*got != drawn) {
+        goto out;
+    }
+    *step = "full allocation after promotion";
+    *got = ph->nranges;
+    ok = !h->disp_slim && h->ok && h->ibytes == h->bytes && ph->nranges == 1 &&
+         ph->range_bytes >= h->ibytes && errors == o2n_nvn_dk_errors();
+out:
+    if (have_cmd) {
+        nvnQueueFinish(queue);
+        nvnCommandBufferFinalize(&cmd);
+    }
+    if (program.prog.slot) {
+        nvnProgramFinalize(&program.prog);
+    }
+    if (program.code) {
+        (void)o2n_gfx_run(disp_test_free, &program, NVN_RPC_MS);
+    }
+    if (have_tex) {
+        nvnTextureFinalize(&tex);
+    }
+    if (have_pool) {
+        nvnMemoryPoolFinalize(&gpu_pool);
+    }
+    free(ctl);
+    free(storage);
+    return ok;
+}
+
 static bool slice_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem,
                        const char **step, uint32_t *got)
 {
@@ -2764,6 +3015,14 @@ static bool run(uint32_t *pixel)
         }
     }
     if (g_o2n_gfx.diagnostics) {
+        const char *step = "start";
+        uint32_t got = 0;
+        if (disp_slim_test(&dev, &queue, &sync, &pool, mem, &step, &got)) {
+            O2N_INFO("NVN self-test: display slimming PASSED: under 8 MiB, 4K clear, 720p "
+                     "draw and readback, 4K promotion and readback, zero GPU errors");
+        } else {
+            O2N_ERR("NVN self-test: display slimming FAILED at %s (0x%08x)", step, got);
+        }
         /* Compute shader tests on the card, if there are any (nvn_cstest.c).
            Their result is their own log lines: it does not fail the self-test. */
         NvnCall tc = {.op = NC_CS_TEST};

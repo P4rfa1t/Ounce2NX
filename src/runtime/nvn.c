@@ -738,7 +738,7 @@ static bool gpu_given(uint64_t a)
             break;
         }
         for (const NvnRange *e = h->ranges; e && !found; e = e->next) {
-            found = a >= e->gpu && a - e->gpu < e->hi - e->lo;
+            found = !e->disp_only && a >= e->gpu && a - e->gpu < e->hi - e->lo;
         }
     }
     o2n_spin_unlock(&g_nvn.lock);
@@ -3839,8 +3839,14 @@ static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const N
              id);
         return;
     }
+    const NvnTexHost *h = nvn_tex_host(t->slot);
+    bool ready = true;
+    if (h && __atomic_load_n(&h->disp_slim, __ATOMIC_ACQUIRE)) {
+        NvnCall c = {.op = NC_TEX_PROMOTE, .a = {t->slot}};
+        ready = rpc(&c) == 0;
+    }
     DkImageView view;
-    if (!o2n_nvn_view(t->slot, v, &view)) {
+    if (!ready || !o2n_nvn_view(t->slot, v, &view)) {
         ONCE("NVN: texture %u has no image (format 0x%x); it is registered as a 1x1 white "
              "placeholder",
              t->slot, t->format);

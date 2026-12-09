@@ -28,6 +28,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "nvn_disp.h"
 #include "nvn_fault.h"
 #include "nvn_kickoff.h"
 #include "nvn_priv.h"
@@ -3347,9 +3348,23 @@ static bool range_pins(const NvnPoolHost *h, uint64_t lo, uint64_t hi)
     return false;
 }
 
+static void range_publish(NvnPoolHost *h, uint32_t slot, NvnRange *e)
+{
+    o2n_nvn_gpu_span_add(slot, e->gpu, e->hi - e->lo);
+    for (uint64_t w = e->lo >> NVN_RANGE_SHIFT; w <= (e->hi - 1) >> NVN_RANGE_SHIFT; w++) {
+        NvnRange *old = h->win[w];
+        if (!old || old->hi - old->lo < e->hi - e->lo) {
+            __atomic_store_n(&h->win[w], e, __ATOMIC_RELEASE);
+        }
+    }
+}
+
 /* The partial block of pool `slot` that covers [off, off + size), made if no
    block covers it yet. Service thread. */
-static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size, bool cut, uint32_t align)
+static bool disp_alias(NvnPoolHost *p, uint64_t off, uint64_t size, bool promote);
+
+static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size, bool cut, uint32_t align,
+                           bool display)
 {
     NvnPoolHost *h = &g_nvn.pools[slot - 1];
     if (!size) {
@@ -3369,13 +3384,16 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size, bool cut,
         __atomic_store_n(&h->win, w, __ATOMIC_RELEASE);
     }
     uint64_t w0 = off >> NVN_RANGE_SHIFT;
-    NvnRange *e = h->win[w0];
-    if (range_covers(e, off, size, align)) {
-        return e;
-    }
-    for (e = h->ranges; e; e = e->next) {
+    NvnRange *e;
+    if (!display) {
+        e = h->win[w0];
         if (range_covers(e, off, size, align)) {
             return e;
+        }
+        for (e = h->ranges; e; e = e->next) {
+            if (!e->disp_only && range_covers(e, off, size, align)) {
+                return e;
+            }
         }
     }
     if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
@@ -3386,7 +3404,8 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size, bool cut,
        The 2 MiB lookup slot only caches one block; the list covers the rest. */
     uint64_t window = o2n_nvn_range_window(h->flags, h->range_gb != NULL, o2n_nvn_texture_size());
     O2nNvnRangeBounds r = o2n_nvn_range_bounds(0, h->size, off, size, window);
-    if (cut || h->cut_hi || h->dropped || h->range_gb) {
+    bool alias = !display && !disp_alias(h, r.lo, r.hi - r.lo, false);
+    if (display || cut || alias || h->cut_hi || h->dropped || h->range_gb) {
         const O2nCommit *c = &g_o2n_commit;
         uint64_t chunk = o2n_commit_inside(c, base + off) ? 1ull << c->shift : O2N_GB_CHUNK;
         if (chunk < O2N_GB_CHUNK) {
@@ -3397,11 +3416,14 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size, bool cut,
         O2nNvnRangeBounds tight = o2n_nvn_range_bounds(align == O2N_VMAP_PAGE ? 0 : base,
                                                        h->size, off, size, chunk);
         O2nNvnRangeBounds cuts = {h->cut_lo, h->cut_hi};
-        if (cut || o2n_nvn_range_prefer_tight(base, r, tight, cuts, o2n_nvn_uncommitted)) {
+        if (display || cut || alias || o2n_nvn_range_prefer_tight(base, r, tight, cuts, o2n_nvn_uncommitted)) {
             r = tight;
         }
     }
     uint64_t lo = r.lo, hi = r.hi;
+    if (alias && !disp_alias(h, lo, hi - lo, true)) {
+        return NULL;
+    }
     if (hi - lo > 0xFFFFF000ull) {
         ONCE("NVN: a texture or buffer over 4 GiB cannot be a deko3d memory block");
         return NULL;
@@ -3462,23 +3484,19 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size, bool cut,
     e->mb = mb;
     e->gpu = dkMemBlockGetGpuAddr(mb);
     e->image = image;
+    e->disp_only = display;
+    e->keep_data = display;
     if (h->range_gb) {
         range_init_refs(slot, h, e);
         g_range_pending = true;
     }
-    /* In the index before any window names it. */
-    o2n_nvn_gpu_span_add(slot, e->gpu, hi - lo);
+    if (!display) {
+        range_publish(h, slot, e);
+    }
     o2n_spin_lock(&g_nvn.lock);
     e->next = h->ranges;
     h->ranges = e;
     o2n_spin_unlock(&g_nvn.lock);
-    uint64_t wlast = (hi - 1) >> NVN_RANGE_SHIFT;
-    for (uint64_t w = lo >> NVN_RANGE_SHIFT; w <= wlast; w++) {
-        NvnRange *old = h->win[w];
-        if (!old || old->hi - old->lo < hi - lo) {
-            __atomic_store_n(&h->win[w], e, __ATOMIC_RELEASE);
-        }
-    }
     h->nranges++;
     g_nvn_blocks_made++;
     g_blk_ticks += armGetSystemTick() - t0;
@@ -4134,6 +4152,76 @@ static uint32_t g_native_tex_ver;
 static DkQueue g_texel_q;
 
 static bool range_queues_idle(void);
+static bool queues_idle(int64_t timeout);
+static bool tex_disp_promote(NvnTexHost *h, const char *why);
+static NvnTexHost *g_disp_textures;
+
+typedef struct NvnDispClear {
+    struct NvnDispClear *next;
+    DkScissor sc;
+    DkImageFormat format;
+    uint32_t mask, rgba[4];
+} NvnDispClear;
+
+static void disp_forget_clears(NvnTexHost *h)
+{
+    while (h->disp_clears) {
+        NvnDispClear *c = h->disp_clears;
+        h->disp_clears = c->next;
+        free(c);
+    }
+    h->disp_clear_end = &h->disp_clears;
+}
+
+static void disp_unlink(NvnTexHost *h)
+{
+    for (NvnTexHost **p = &g_disp_textures; *p; p = &(*p)->disp_next) {
+        if (*p == h) {
+            *p = h->disp_next;
+            break;
+        }
+    }
+    disp_forget_clears(h);
+    free(h->disp_full);
+    h->disp_full = NULL;
+    __atomic_store_n(&h->disp_slim, 0, __ATOMIC_RELEASE);
+}
+
+static void disp_range_destroy(NvnPoolHost *p, NvnRange *r)
+{
+    NvnRange **link = &p->ranges;
+    o2n_spin_lock(&g_nvn.lock);
+    while (*link && *link != r) {
+        link = &(*link)->next;
+    }
+    if (*link) {
+        *link = r->next;
+    }
+    o2n_spin_unlock(&g_nvn.lock);
+    p->range_failed |= !range_destroy(p, r);
+}
+
+/* Textures or buffer addresses created over the same storage must see
+   the full layout. Partial blocks may pad across another allocation, but
+   any actual access there goes through this check before publishing it. */
+static bool disp_alias(NvnPoolHost *p, uint64_t off, uint64_t size, bool promote)
+{
+    uint64_t start = (uintptr_t)p->cpu + off;
+    O2nNvnRangeBounds requested = {start, start + size};
+    for (NvnTexHost *h = g_disp_textures, *next; h; h = next) {
+        next = h->disp_next;
+        NvnPoolHost *owner = &g_nvn.pools[h->pool - 1];
+        uint64_t base = (uintptr_t)owner->cpu + h->poff;
+        O2nNvnRangeBounds bytes = {base, base + h->disp_full_bytes};
+        if (o2n_nvn_range_overlaps(requested, bytes)) {
+            if (!promote || !tex_disp_promote(h, "aliased storage")) {
+                return false;
+            }
+
+        }
+    }
+    return true;
+}
 
 typedef enum {
     RANGE_IDLE_UNCHECKED,
@@ -4283,6 +4371,18 @@ static void tex_free(uint32_t slot)
             }
             range_texture_ref(h, false);
             h->range_ref = false;
+        }
+        if (h->disp_slim) {
+            NvnPoolHost *p = &g_nvn.pools[h->pool - 1];
+            NvnRange *r = h->disp_range;
+            disp_unlink(h);
+            if (p->serial == h->pool_serial && !range_bound(r) && range_queues_idle()) {
+                disp_range_destroy(p, r);
+            } else {
+                /* Pool teardown owns the block if a queue still has it bound. */
+                r->keep_data = false;
+                g_range_pending = true;
+            }
         }
         if (h->native_mb) {
             /* Commands already submitted to any game queue may sample it. */
@@ -4482,6 +4582,9 @@ static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data)
         return 0;
     }
     NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    if (off < h->size && size <= h->size - off && !disp_alias(h, off, size ? size : 1, true)) {
+        return 0;
+    }
     if ((h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_VIRTUAL)) && h->state == 0) {
         pool_block(slot, false); /* a virtual pool's range */
     }
@@ -4493,7 +4596,7 @@ static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data)
         }
         return off < h->size ? h->gpu + off : 0;
     }
-    NvnRange *e = range_get(slot, off, size, false, 1);
+    NvnRange *e = range_get(slot, off, size, false, 1, false);
     if (e) {
         e->users.has_buf = true;
     }
@@ -4748,6 +4851,13 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
     if (destroy) {
         o2n_nvn_gpu_span_drop(slot); /* before its blocks go: their GPU ranges can be reused */
         (void)o2n_tex_keep_drop(&g_tex_keep, tex_kept_in_pool, &slot);
+        for (NvnTexHost *t = g_disp_textures, *next; t; t = next) {
+            next = t->disp_next;
+            if (t->pool == slot && t->pool_serial == h->serial) {
+                disp_unlink(t);
+                t->ok = false;
+            }
+        }
         o2n_nvn_vpool_destroy(slot);
         ranges_destroy(h);
         free(h->seen);
@@ -4790,6 +4900,9 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
         return o2n_nvn_vpool_reserve(slot);
     }
     uint64_t addr = (uint64_t)(uintptr_t)h->cpu;
+    if (addr && !disp_alias(h, 0, h->size, true)) {
+        return k_fail;
+    }
     if (!h->cpu || (addr & 0xFFF) || (h->size & 0xFFF) ||
         h->size == 0 || h->size > 0xFFFFF000ull) {
         O2N_ERR("NVN: memory pool %u (0x%lx bytes at 0x%lx, flags 0x%x) cannot be a deko3d "
@@ -5224,6 +5337,99 @@ static uint32_t tex_alloc(void)
     return slot;
 }
 
+static bool disp_range_image(NvnTexHost *h, NvnRange *e, const DkImageLayout *layout, DkImage *img)
+{
+    if (!e) {
+        return false;
+    }
+    NvnPoolHost *p = &g_nvn.pools[h->pool - 1];
+    uint64_t off = h->poff - e->lo;
+    uint32_t errors = g_dk_errors;
+    if (e->image) {
+        dkImageInitialize(img, layout, e->mb, (uint32_t)off);
+        return errors == g_dk_errors;
+    }
+    if (!e->ximg) {
+        e->ximg = o2n_nvn_ximg_create(h->pool, e->mb, p->cpu + e->lo, e->hi - e->lo, p->flags);
+    }
+    return e->ximg && o2n_nvn_ximg_tex(img, layout, h->pool, e->ximg, e->gpu, off) &&
+           errors == g_dk_errors;
+}
+
+static bool disp_try_slim(NvnTexHost *h, const NvnTex *t, const DkImageLayout *full, uint64_t bytes)
+{
+    NvnPoolHost *p = &g_nvn.pools[h->pool - 1];
+    O2nNvnDispSize cap = o2n_nvn_disp_cap(g_o2n_gfx.docked_output);
+    const O2nNvnFormat *f = o2n_nvn_format(t->format);
+    uint32_t bw = 1, bh = 1;
+    bool color = f && !(f->flags & O2N_FMT_DEPTH) && o2n_dk_format_block(f->image, &bw, &bh) &&
+                 bw == 1 && bh == 1;
+    if (!(p->flags & NVN_POOL_CPU_NO_ACCESS) || p->alias || t->has_layout || t->cut ||
+        !o2n_nvn_disp_slim_ok(t->flags, t->target, t->levels, t->samples, color, p->flags,
+                              p->state == 1 && p->mb, (O2nNvnDispSize){h->width, h->height}, cap)) {
+        return false;
+    }
+    O2nNvnRangeBounds storage = {(uint64_t)t->off, (uint64_t)t->off + bytes};
+    for (const NvnRange *r = p->ranges; r; r = r->next) {
+        if (o2n_nvn_range_overlaps(storage, range_bounds(r))) {
+            return false;
+        }
+    }
+    uint64_t start = (uintptr_t)p->cpu + storage.lo;
+    for (uint32_t i = 0, n = nvn_pools_top(); i < n; i++) {
+        NvnPoolHost *other = &g_nvn.pools[i];
+        uint64_t base = (uintptr_t)other->cpu;
+        if (other != p && other->used && base && o2n_nvn_range_overlaps(
+                (O2nNvnRangeBounds){start, start + bytes},
+                (O2nNvnRangeBounds){base, base + other->size})) {
+            return false;
+        }
+    }
+
+    NvnTex slim = *t;
+    slim.width = h->width < cap.w ? h->width : cap.w;
+    slim.height = h->height < cap.h ? h->height : cap.h;
+    DkImageLayout l;
+    if (!o2n_nvn_layout(&slim, &l) || dkImageLayoutGetSize(&l) >= bytes) {
+        return false;
+    }
+    DkImageLayout *saved = malloc(sizeof(*saved));
+    if (!saved) {
+        return false;
+    }
+    uint64_t size = dkImageLayoutGetSize(&l);
+    NvnRange *range = range_get(h->pool, t->off, size, false, dkImageLayoutGetAlignment(&l), true);
+    if (!disp_range_image(h, range, &l, &h->img)) {
+        if (range) {
+            disp_range_destroy(p, range);
+        }
+        free(saved);
+        return false;
+    }
+    *saved = *full;
+    h->disp_full = saved;
+    h->disp_range = range;
+    h->disp_w = slim.width;
+    h->disp_h = slim.height;
+    h->disp_full_bytes = bytes;
+    h->disp_full_align = dkImageLayoutGetAlignment(full);
+    h->disp_clear_end = &h->disp_clears;
+    h->disp_next = g_disp_textures;
+    g_disp_textures = h;
+    h->ok = true;
+    h->gpu = range->gpu + t->off - range->lo;
+    h->bytes = bytes;
+    h->ibytes = size;
+    __atomic_store_n(&h->disp_slim, 1, __ATOMIC_RELEASE);
+    static bool noted;
+    if (!noted) {
+        noted = true;
+        O2N_INFO("NVN: slim display storage %ux%u -> %ux%u, saved %lu MiB of image storage",
+                 h->width, h->height, h->disp_w, h->disp_h, (unsigned long)((bytes - size) >> 20));
+    }
+    return true;
+}
+
 static uint32_t tex_init(NvnCall *c)
 {
     const NvnTex *t = c->p[0];
@@ -5373,6 +5579,14 @@ static uint32_t tex_init(NvnCall *c)
                                      : "the boot self-test did not test such depth textures");
         return 0;
     }
+    if (!disp_alias(ph, t->off, c->a[1], true)) {
+        return 0;
+    }
+    if (disp_try_slim(h, t, &l, c->a[1])) {
+        h->disp_slot = slot;
+        c->a[2] = h->gpu;
+        return 0;
+    }
     /* The pool's whole block if it has one, else a block covering this
        texture's storage from the cut on. */
     DkMemBlock mb = NULL;
@@ -5427,7 +5641,7 @@ static uint32_t tex_init(NvnCall *c)
     } else {
         /* Partial blocks, also in a shader code pool (its whole-pool
            address only names shaders). */
-        NvnRange *e = range_get(h->pool, ioff, isize, t->cut && lead, align);
+        NvnRange *e = range_get(h->pool, ioff, isize, t->cut && lead, align, false);
         if (e) {
             e->keep_data |= h->buffer || t->has_layout ||
                             !(t->flags & (NVN_TEX_COMPRESSIBLE | NVN_TEX_LINEAR_RENDER_TARGET)) ||
@@ -7300,7 +7514,7 @@ typedef struct {
 
 static BigQueue g_big[2] = {{.limit = BIG_SCRATCH_MID}, {.limit = BIG_SCRATCH_MAX}};
 
-static bool range_queues_idle(void)
+static bool queues_idle(int64_t timeout)
 {
     DkQueue queues[NVN_MAX_QUEUES + 3];
     DkFence fences[NVN_MAX_QUEUES + 3];
@@ -7329,16 +7543,18 @@ static bool range_queues_idle(void)
         dkQueueSignalFence(queues[i], &fences[i], true);
         dkQueueFlush(queues[i]);
     }
-    if (!o2n_up_range_idle()) {
-        return false;
-    }
     for (uint32_t i = 0; i < n; i++) {
-        if (dkFenceWait(&fences[i], NVN_RANGE_FENCE_NS) != DkResult_Success ||
+        if (dkFenceWait(&fences[i], timeout) != DkResult_Success ||
             dkQueueIsInErrorState(queues[i])) {
             return false;
         }
     }
-    return true;
+    return o2n_up_range_idle();
+}
+
+static bool range_queues_idle(void)
+{
+    return queues_idle(NVN_RANGE_FENCE_NS);
 }
 
 static BigQueue *big_tier(const NvnShader *cs)
@@ -7661,7 +7877,11 @@ static void gs_check(const NvnReplayState *rs)
     }
 }
 
-static bool draw_ready(NvnQueueHost *q)
+static bool disp_draw(NvnQueueHost *q, uint32_t prim);
+static void disp_draw_end(NvnQueueHost *q);
+static void list_split(NvnQueueHost *q);
+
+static bool draw_ready(NvnQueueHost *q, uint32_t prim)
 {
     /* A vertex shader, and every bound graphics stage's program loaded. */
     bool over = false;
@@ -7695,6 +7915,10 @@ static bool draw_ready(NvnQueueHost *q)
     }
     if (g_bisect_phase && bisect_leaves_out(&q->rs)) {
         g_bisect_left_out++;
+        return false;
+    }
+    if ((g_disp_textures || q->rs.disp_rebind) && !disp_draw(q, prim)) {
+        q->skipped_draws++;
         return false;
     }
     if (q->rs.dirty & NVN_DIRTY_GFX) {
@@ -11051,6 +11275,170 @@ static bool clear_slices(NvnQueueHost *q, const DkImageView *v, uint32_t fmt, ui
     return true;
 }
 
+static O2nNvnDispSize disp_size(const NvnTexHost *t)
+{
+    return t->disp_slim ? (O2nNvnDispSize){t->disp_w, t->disp_h}
+                        : (O2nNvnDispSize){t->width, t->height};
+}
+
+static DkScissor disp_scissor(const NvnReplayState *rs, uint32_t i)
+{
+    return rs->sc_set & (1u << i) ? rs->scissors[i] : (DkScissor){0, 0, 0xFFFF, 0xFFFF};
+}
+
+static NvnTexHost *disp_bound(const NvnReplayState *rs, uint32_t i)
+{
+    if (!rs->have_rt || i >= rs->last_rt.ncolor || i >= 8) {
+        return NULL;
+    }
+    NvnTexHost *h = nvn_tex_host(rs->last_rt.color[i].tex);
+    return h && h->gen == rs->last_rt_gen[i + 1] ? h : NULL;
+}
+
+static void disp_rebind(NvnQueueHost *q)
+{
+    NvnReplayState *rs = &q->rs;
+    if (!rs->disp_rebind) {
+        return;
+    }
+    rs->disp_rebind = false;
+    RecRenderTargets back = rs->last_rt;
+    for (uint32_t i = 0; i < 9; i++) {
+        RecTarget *bt = i ? &back.color[i - 1] : &back.depth;
+        const NvnTexHost *h = nvn_tex_host(bt->tex);
+        if (!h || h->gen != rs->last_rt_gen[i]) {
+            bt->tex = 0;
+            h = NULL;
+        }
+        rs->last_rt_gpu[i] = h && h->ok ? h->gpu : 0;
+    }
+    DkImageView cv[8], dv;
+    const DkImageView *pc[8];
+    bool has_depth;
+    uint32_t n = rt_views(&back, cv, pc, &dv, &has_depth);
+    tc_flush(q->cb, rs);
+    dkCmdBufBindRenderTargets(q->cb, pc, n, has_depth ? &dv : NULL);
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_Image);
+}
+
+static bool disp_promote_replay(NvnQueueHost *q, NvnTexHost *t, const char *why)
+{
+    if (q) {
+        tc_flush(q->cb, &q->rs);
+        list_split(q);
+    }
+    return tex_disp_promote(t, why);
+}
+
+static bool disp_copy(NvnQueueHost *q, uint32_t slot, const NvnCopyRegion *r)
+{
+    NvnTexHost *t = nvn_tex_host(slot);
+    if (!t || !t->disp_full_bytes) {
+        return true;
+    }
+    if (!t->ok || r->z != 0 || r->width <= 0 || r->height <= 0 || r->depth != 1 ||
+        !o2n_nvn_disp_rect_fits((O2nNvnDispSize){t->width, t->height},
+                               r->x, r->y, r->width, r->height)) {
+        return false;
+    }
+    return !t->disp_slim || !o2n_nvn_disp_copy_promotes(disp_size(t), r) ||
+           disp_promote_replay(q, t, "copy outside the slim image");
+}
+
+static bool disp_draw(NvnQueueHost *q, uint32_t prim)
+{
+    NvnReplayState *rs = &q->rs;
+    bool geometry = rs->gprog[DkStage_Geometry] != 0;
+    uint32_t indices = geometry ? 0xFFFF : 1u | rs->vp_set | rs->sc_set;
+    /* Wide lines, points and conservative raster can cover pixels beyond
+       the viewport. In those modes only the scissor limits the decision. */
+    bool use_vp = !geometry && prim >= DkPrimitive_Triangles && prim <= DkPrimitive_Polygon &&
+                  rs->rast.polygonModeFront == DkPolygonMode_Fill &&
+                  rs->rast.polygonModeBack == DkPolygonMode_Fill && !rs->disp_conservative;
+    O2nNvnDispSize limit = {UINT32_MAX, UINT32_MAX};
+    for (uint32_t i = 0; i < rs->last_rt.ncolor && i < 8; i++) {
+        NvnTexHost *t = disp_bound(rs, i);
+        if (!t || !t->disp_slim) {
+            continue;
+        }
+        O2nNvnDispSize slim = disp_size(t);
+        O2nNvnDispSize logical = {t->width, t->height};
+        for (uint32_t j = 0; j < 16; j++) {
+            if (!(indices & (1u << j))) {
+                continue;
+            }
+            DkViewport v = use_vp && (rs->vp_set & (1u << j)) ? rs->vp[j]
+                           : (DkViewport){0, 0, (float)logical.w, (float)logical.h, 0, 1};
+            DkScissor sc = disp_scissor(rs, j);
+            if (o2n_nvn_disp_draw_promotes(slim, logical, v.x, v.y, v.width, v.height,
+                                           sc.x, sc.y, sc.width, sc.height)) {
+                if (!t->ok || !disp_promote_replay(q, t, "draw outside the slim image")) {
+                    return false;
+                }
+                break;
+            }
+        }
+        if (t->disp_slim) {
+            limit.w = slim.w < limit.w ? slim.w : limit.w;
+            limit.h = slim.h < limit.h ? slim.h : limit.h;
+        }
+    }
+    disp_rebind(q);
+    for (uint32_t i = 0; limit.w != UINT32_MAX && i < 16; i++) {
+        if (indices & (1u << i)) {
+            DkScissor sc = disp_scissor(rs, i);
+            if (!o2n_nvn_disp_rect_fits(limit, sc.x, sc.y, sc.width, sc.height)) {
+                o2n_nvn_disp_clip(limit, &sc.x, &sc.y, &sc.width, &sc.height);
+                dkCmdBufSetScissors(q->cb, i, &sc, 1);
+                rs->disp_scissors |= 1u << i;
+            }
+        }
+    }
+    return true;
+}
+
+static void disp_draw_end(NvnQueueHost *q)
+{
+    NvnReplayState *rs = &q->rs;
+    for (uint32_t i = 0; rs->disp_scissors && i < 16; i++) {
+        if (rs->disp_scissors & (1u << i)) {
+            DkScissor sc = disp_scissor(rs, i);
+            dkCmdBufSetScissors(q->cb, i, &sc, 1);
+            rs->disp_scissors &= ~(1u << i);
+        }
+    }
+}
+
+/* A clear may reach the unallocated part. Record it for promotion and
+   clip the immediate GPU clear to the physical image. */
+static bool disp_clear(NvnQueueHost *q, NvnTexHost *t, DkScissor *sc, DkImageFormat format,
+                       uint32_t mask, const uint32_t rgba[4])
+{
+    if (!t || !t->disp_slim) {
+        return true;
+    }
+    if (!t->ok) {
+        return false;
+    }
+    O2nNvnDispSize slim = disp_size(t), full = {t->width, t->height};
+    o2n_nvn_disp_clip(full, &sc->x, &sc->y, &sc->width, &sc->height);
+    if (o2n_nvn_disp_clear_defers(slim, sc->x, sc->y, sc->width, sc->height, mask)) {
+        NvnDispClear *c = malloc(sizeof(*c));
+        if (!c) {
+            return disp_promote_replay(q, t, "clear history allocation failed");
+        }
+        if (mask == 0xF && sc->width == full.w && sc->height == full.h) {
+            disp_forget_clears(t);
+        }
+        *c = (NvnDispClear){.sc = *sc, .format = format, .mask = mask};
+        memcpy(c->rgba, rgba, sizeof(c->rgba));
+        *t->disp_clear_end = c;
+        t->disp_clear_end = &c->next;
+    }
+    o2n_nvn_disp_clip(slim, &sc->x, &sc->y, &sc->width, &sc->height);
+    return sc->width && sc->height;
+}
+
 static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
 {
     NvnReplayState *rs = &q->rs;
@@ -11147,12 +11535,15 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
         clear_slices(q, &v, f->image, r->mask, r->rgba, (uint32_t)r->r.x, (uint32_t)r->r.y, cw,
                      ch, first, nsl);
     } else {
+        DkScissor sc = {(uint32_t)r->r.x, (uint32_t)r->r.y, (uint32_t)r->r.width,
+                        (uint32_t)r->r.height};
+        if (!disp_clear(q, th, &sc, v.format, r->mask & 0xF, r->rgba)) {
+            return;
+        }
         const DkImageView *pv = &v;
         dkCmdBufBindRenderTargets(cb, &pv, 1, NULL);
         memset(rs->last_rt_gpu, 0, sizeof(rs->last_rt_gpu));
         rs->last_rt_gpu[1] = th->gpu;
-        DkScissor sc = {(uint32_t)r->r.x, (uint32_t)r->r.y, (uint32_t)r->r.width,
-                        (uint32_t)r->r.height};
         dkCmdBufSetScissors(cb, 0, &sc, 1);
         dkCmdBufClearColor(cb, 0, r->mask & 0xF, r->rgba);
     }
@@ -11243,7 +11634,7 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r, uint32_t si
     bool idx = r->type != ~0u;
     uint32_t stride = r->stride ? r->stride : (idx ? 20u : 16u);
     for (uint32_t i = 0; i < n; i++) {
-        if (!draw_ready(q)) {
+        if (!draw_ready(q, r->prim)) {
             break;
         }
         uint64_t a = r->indirect + (uint64_t)i * stride;
@@ -11328,6 +11719,7 @@ static void state_op(NvnQueueHost *q, const RecWords *r)
         dkCmdBufSetSampleMask(cb, w1 & 0xffffu);
         break;
     case ST_CONSERVATIVE:
+        rs->disp_conservative = w1 != 0;
         dkCmdBufSetConservativeRasterEnable(cb, w1 != 0);
         break;
     case ST_DILATE:
@@ -11391,11 +11783,13 @@ static void state_op(NvnQueueHost *q, const RecWords *r)
         rs->copy_off = w1 == 0;
         break;
     case ST_DISCARD_COLOR:
+        disp_rebind(q);
         if (w1 < 8) {
             dkCmdBufDiscardColor(cb, w1);
         }
         break;
     case ST_DISCARD_DS:
+        disp_rebind(q);
         dkCmdBufDiscardDepthStencil(cb);
         break;
     case ST_RESOLVE_DEPTH:
@@ -12097,7 +12491,7 @@ static bool scene_stretch_begin(NvnQueueHost *q, uint32_t count, uint32_t instan
     NvnReplayState *rs = &q->rs;
     uint32_t mode = g_o2n_gfx.scene_upscale;
     bool fxaa = g_o2n_gfx.scene_fxaa;
-    if (!scene_stretch_find(rs, count, instances, ss)) {
+    if (!scene_stretch_find(rs, count, instances, ss) || ss->t->disp_slim) {
         return false;
     }
     ss->mode = mode;
@@ -12220,8 +12614,9 @@ static __attribute__((noinline)) bool dlss_ready(uint32_t mode, bool fxaa, const
         g_o2n_gfx.scene_fxaa = false;
         return false;
     }
-    bool ok = o2n_up_dlss_ready(mode, fxaa, in->format, out->format, out->width, out->height,
-                                same ? 0 : in->width, same ? 0 : in->height);
+    O2nNvnDispSize src = disp_size(in), dst = disp_size(out);
+    bool ok = o2n_up_dlss_ready(mode, fxaa, in->format, out->format, dst.w, dst.h,
+                                same ? 0 : src.w, same ? 0 : src.h);
     GUARD_END(&g);
     return ok;
 }
@@ -12240,8 +12635,9 @@ static __attribute__((noinline)) bool dlss_run(uint32_t mode, bool fxaa, const D
         g_o2n_gfx.scene_fxaa = false;
         return false;
     }
-    bool ran = o2n_up_dlss(mode, fxaa, before, &in->img, in->format, in->width, in->height, *crop,
-                           &out->img, out->format, out->width, out->height, *dst, done);
+    O2nNvnDispSize a = disp_size(in), b = disp_size(out);
+    bool ran = o2n_up_dlss(mode, fxaa, before, &in->img, in->format, a.w, a.h, *crop,
+                           &out->img, out->format, b.w, b.h, *dst, done);
     GUARD_END(&g);
     return ran;
 }
@@ -12456,6 +12852,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         rs->last_rt = *r; /* put back after a texture clear */
         rs->have_rt = 1;
+        rs->disp_rebind = false;
         for (uint32_t i = 0; i < 9; i++) {
             const RecTarget *bt =
                 i ? (i <= r->ncolor && i <= 8 ? &r->color[i - 1] : NULL) : &r->depth;
@@ -12498,6 +12895,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecFloats *r = pl;
         for (uint32_t i = 0; i < r->n && r->first + i < 16; i++) {
             DkViewport *v = &rs->vp[r->first + i];
+            rs->vp_set |= 1u << (r->first + i);
             v->x = r->v[4 * i];
             v->y = r->v[4 * i + 1];
             v->width = r->v[4 * i + 2];
@@ -12529,11 +12927,13 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_SCISSORS: {
         const RecInts *r = pl;
         DkScissor s[16];
-        for (uint32_t i = 0; i < r->n && i < 16; i++) {
+        for (uint32_t i = 0; i < r->n && r->first + i < 16; i++) {
             int32_t x = r->v[4 * i], y = r->v[4 * i + 1], w = r->v[4 * i + 2], h = r->v[4 * i + 3];
             o2n_saltynx_scissor(x, y, w, h);
             s[i] = (DkScissor){x < 0 ? 0 : (uint32_t)x, y < 0 ? 0 : (uint32_t)y,
                                w < 0 ? 0 : (uint32_t)w, h < 0 ? 0 : (uint32_t)h};
+            rs->scissors[r->first + i] = s[i];
+            rs->sc_set |= 1u << (r->first + i);
         }
         dkCmdBufSetScissors(cb, r->first, s, r->n);
         if (r->first == 0 && r->n) {
@@ -12551,7 +12951,25 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (cs_repeat(rs, v, 7)) {
             break;
         }
+        NvnTexHost *h = disp_bound(rs, r->index);
+        DkScissor sc = disp_scissor(rs, 0);
+        bool slim = h && h->disp_slim;
+        if (slim) {
+            DkImageView view;
+            if (!target_view(&rs->last_rt.color[r->index], &view) ||
+                !disp_clear(q, h, &sc, view.format, r->mask & 0xF, r->rgba)) {
+                break;
+            }
+        }
+        disp_rebind(q);
+        if (slim) {
+            dkCmdBufSetScissors(cb, 0, &sc, 1);
+        }
         dkCmdBufClearColor(cb, r->index, r->mask & 0xF, r->rgba);
+        if (slim) {
+            sc = disp_scissor(rs, 0);
+            dkCmdBufSetScissors(cb, 0, &sc, 1);
+        }
         break;
     }
     case OP_CLEAR_DS: {
@@ -12563,6 +12981,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (cs_repeat(rs, v, 5)) {
             break;
         }
+        disp_rebind(q);
         dkCmdBufClearDepthStencil(cb, r->depth_mask != 0, r->depth, (uint8_t)r->stencil_mask,
                                   (uint8_t)r->stencil);
         break;
@@ -12743,7 +13162,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_DRAW: {
         const RecDraw *r = pl;
-        if (draw_ready(q)) {
+        if (draw_ready(q, r->prim)) {
             SceneStretch ss;
             bool up = (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
                       scene_stretch_begin(q, r->count, r->instances, &ss);
@@ -12764,7 +13183,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_DRAW_IDX: {
         const RecDrawIdx *r = pl;
-        if (draw_ready(q)) {
+        if (draw_ready(q, r->prim)) {
             SceneStretch ss;
             bool up = (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
                       scene_stretch_begin(q, r->count, r->instances, &ss);
@@ -12786,7 +13205,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_DRAW_INDIRECT: {
         const RecDrawIndirect *r = pl;
-        if (draw_ready(q)) {
+        if (draw_ready(q, r->prim)) {
             fault_mark(q, trace, O2N_NVN_FAULT_CROP);
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, r->indirect);
             fault_mark_end(q, trace);
@@ -12795,7 +13214,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_DRAW_IDX_INDIRECT: {
         const RecDrawIndirect *r = pl;
-        if (draw_ready(q)) {
+        if (draw_ready(q, r->prim)) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             fault_mark(q, trace, O2N_NVN_FAULT_CROP);
             dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, r->indirect);
@@ -12902,6 +13321,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_COPY_B2T: {
         const RecCopyB2T *r = pl;
+        if (!disp_copy(q, r->dst.tex, &r->r)) {
+            break;
+        }
         fp_note(q, true);
         DkImageView v;
         const NvnTexHost *dh = r->dst.tex ? nvn_tex_host(r->dst.tex) : NULL;
@@ -12938,6 +13360,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         /* The reverse of OP_COPY_B2T: the game reads a texture region back
            into a buffer (seen with both copy strides 0, packed). */
         const RecCopyT2B *r = pl;
+        if (!disp_copy(q, r->src.tex, &r->r)) {
+            break;
+        }
         fp_note(q, true);
         const NvnTexHost *sh = r->src.tex ? nvn_tex_host(r->src.tex) : NULL;
         if (sh && sh->ok && sh->buffer && sh->tbuf_bpp) {
@@ -12974,6 +13399,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_COPY_T2T: {
         const RecCopyT2T *r = pl;
+        if (!disp_copy(q, r->src.tex, &r->sr) || !disp_copy(q, r->dst.tex, &r->dr)) {
+            break;
+        }
         fp_note(q, true);
         DkImageView sv, dv;
         if (!target_view(&r->src, &sv) || !target_view(&r->dst, &dv)) {
@@ -13252,6 +13680,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         uint32_t sw, sh, dw, dh;
         target_size(&r->src, &sw, &sh);
         target_size(&r->dst, &dw, &dh);
+        const NvnCopyRegion area = {0, 0, 0, (int32_t)sw, (int32_t)sh, 1};
+        if (!disp_copy(q, r->dst.tex, &area)) {
+            break;
+        }
         bool layered = s && (s->target == NVN_TARGET_2D_MULTISAMPLE_ARRAY ||
                              (d && (d->target == NVN_TARGET_2D_ARRAY ||
                                     d->target == NVN_TARGET_1D_ARRAY)));
@@ -13291,6 +13723,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     default:
         ONCE("NVN: unknown record %u in a command buffer", op);
         break;
+    }
+    if (rs->disp_scissors) {
+        disp_draw_end(q);
     }
 }
 
@@ -13750,7 +14185,8 @@ static void probe_record(NvnQueueHost *q, const DkImageView *screen, uint32_t w,
     if (t && t->ok && t->width && t->height) {
         DkImageView tv;
         dkImageViewDefaults(&tv, &t->img);
-        DkImageRect r = {t->width / 2, t->height / 2, 0, 1, 1, 1};
+        O2nNvnDispSize size = disp_size(t);
+        DkImageRect r = {size.w / 2, size.h / 2, 0, 1, 1, 1};
         DkCopyBuf d = {gpu + (DkGpuAddr)PROBE_TEX * PROBE_STRIDE, 0, 0};
         dkCmdBufCopyImageToBuffer(q->cb, &tv, &r, &d, 0);
         if (!g_probe_grid) {
@@ -13763,8 +14199,8 @@ static void probe_record(NvnQueueHost *q, const DkImageView *screen, uint32_t w,
             DkGpuAddr gg = dkMemBlockGetGpuAddr(g_probe_grid);
             for (uint32_t y = 0; y < GRID_H; y++) {
                 for (uint32_t x = 0; x < GRID_W; x++) {
-                    DkImageRect gr = {(2 * x + 1) * t->width / (2 * GRID_W),
-                                      (2 * y + 1) * t->height / (2 * GRID_H), 0, 1, 1, 1};
+                    DkImageRect gr = {(2 * x + 1) * size.w / (2 * GRID_W),
+                                      (2 * y + 1) * size.h / (2 * GRID_H), 0, 1, 1, 1};
                     DkCopyBuf gd = {gg + (DkGpuAddr)(y * GRID_W + x) * GRID_STRIDE, 0, 0};
                     dkCmdBufCopyImageToBuffer(q->cb, &tv, &gr, &gd, 0);
                 }
@@ -13956,11 +14392,12 @@ static void shot_record(NvnQueueHost *q, const NvnWinHost *w, const NvnTexHost *
     dkImageViewDefaults(&sv, &t->img);
     sv.format = nvn_window_raw_format(t->format); /* as the present copies it */
     dkImageViewDefaults(&dv, &g_shot.img);
-    uint32_t cw = t->width < SHOT_W ? t->width : SHOT_W;
-    uint32_t ch = t->height < SHOT_PANE ? t->height : SHOT_PANE;
-    uint32_t cx = t->width / 5 + cw <= t->width ? t->width / 5 : t->width - cw;
-    uint32_t cy = t->height / 4 + ch <= t->height ? t->height / 4 : t->height - ch;
-    g_shot.pane[0] = (DkImageRect){0, 0, 0, t->width, t->height, 1};
+    O2nNvnDispSize size = disp_size(t);
+    uint32_t cw = size.w < SHOT_W ? size.w : SHOT_W;
+    uint32_t ch = size.h < SHOT_PANE ? size.h : SHOT_PANE;
+    uint32_t cx = size.w / 5 + cw <= size.w ? size.w / 5 : size.w - cw;
+    uint32_t cy = size.h / 4 + ch <= size.h ? size.h / 4 : size.h - ch;
+    g_shot.pane[0] = (DkImageRect){0, 0, 0, size.w, size.h, 1};
     g_shot.pane[1] = (DkImageRect){cx, cy, 0, cw, ch, 1};
     g_shot.pane[2] = (DkImageRect){0, 0, 0, cw, ch, 1};
     dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
@@ -13974,8 +14411,8 @@ static void shot_record(NvnQueueHost *q, const NvnWinHost *w, const NvnTexHost *
     g_shot.present = n;
     g_shot.file = (uint32_t)k;
     g_shot.tslot = tslot;
-    g_shot.tw = t->width;
-    g_shot.th = t->height;
+    g_shot.tw = size.w;
+    g_shot.th = size.h;
     memcpy(g_shot.crop, w->crop, sizeof(g_shot.crop));
 }
 
@@ -14342,7 +14779,8 @@ static bool present_upscale(NvnQueueHost *q, NvnWinHost *w, const NvnTexHost *t,
         O2N_ERR("NVN: upscale: off after that error; the present keeps the 2D engine's stretch");
         o2n_up_failed();
     } else {
-        ok = o2n_up_present(mode, &before, &t->img, t->format, t->width, t->height, src,
+        O2nNvnDispSize size = disp_size(t);
+        ok = o2n_up_present(mode, &before, &t->img, t->format, size.w, size.h, src,
                             &w->images[img], w->img_w, w->img_h, dst, &done);
         GUARD_END(&g);
     }
@@ -14380,16 +14818,20 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
         dkSwapchainSetSwapInterval(w->sc, (uint32_t)want);
     }
     output_follow(w, false);
+    uint32_t tslot = idx < NVN_WINDOW_TEXTURES ? w->tex[idx] : 0;
+    NvnTexHost *t = nvn_tex_host(tslot);
+    bool ready = t && t->ok;
+    if (ready && t->disp_slim && o2n_nvn_disp_crop_promotes(disp_size(t), w->crop)) {
+        ready = tex_disp_promote(t, "window crop outside the slim image");
+    }
     uint64_t t0 = armGetSystemTick();
     int img = dkQueueAcquireImage(q->q, w->sc);
     g_acquire_ticks += armGetSystemTick() - t0;
     const uint64_t ring0 = g_ringwait_ticks;
     ring_begin(q);
-    uint32_t tslot = idx < NVN_WINDOW_TEXTURES ? w->tex[idx] : 0;
-    NvnTexHost *t = nvn_tex_host(tslot);
     DkImageView dv;
     dkImageViewDefaults(&dv, &w->images[img]);
-    if (t && t->ok) {
+    if (ready) {
         /* The bytes the game wrote, as the console's display shows them: an
            sRGB window texture is read through its plain format, or the 2D
            engine would decode it on the way (a texel 2e 25 1c was shown as
@@ -14405,6 +14847,10 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
         }
         DkImageRect sr = {(uint32_t)(w->crop[0] > 0 ? w->crop[0] : 0),
                           (uint32_t)(w->crop[1] > 0 ? w->crop[1] : 0), 0, sw, sh, 1};
+        o2n_nvn_disp_clip(disp_size(t), &sr.x, &sr.y, &sr.width, &sr.height);
+        if (!sr.width || !sr.height) {
+            sr = (DkImageRect){0, 0, 0, t->width, t->height, 1};
+        }
         DkImageRect dr = {0, 0, 0, w->width, w->height, 1};
         /* No flip: with the lower-left origin the hardware flips Y while
            rasterizing (deko3d's OriginLowerLeft), so memory is already top
@@ -14445,7 +14891,7 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
     dkQueuePresentImage(q->q, w->sc, img);
     g_qpresent_ticks += armGetSystemTick() - t0;
     *tslot_out = tslot;
-    *copied = t && t->ok;
+    *copied = ready;
 }
 
 static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx)
@@ -14717,6 +15163,7 @@ static const char *const k_nc_names[NC_OPS] = {
     [NC_PRESENT] = "present",         [NC_PROG_FREE] = "program free",
     [NC_PROG_BLOCK] = "program block", [NC_DEVICE_RESET] = "device reset",
     [NC_GUARD_TEST] = "guard test",   [NC_TEXELS] = "texels",
+    [NC_TEX_PROMOTE] = "display texture promotion",
     [NC_SHADER_SEEN] = "shader seen", [NC_CS_TEST] = "compute test",
     [NC_GPU_BENCH] = "GPU bench",     [NC_SYNC_FINI] = "sync finalize",
 };
@@ -18148,10 +18595,9 @@ static DkCmdBuf g_texel_cb;
 static DkMemBlock g_texel_cmd;
 static bool g_texel_q_tried, g_texel_q_bad;
 
-/* The texel copy queue, made at the first use: copies only (no graphics or
-   compute, so no scratch or zcull memory), high priority so the GPU switches
-   to it soon while the game queues are busy. Reads can fall back to the
-   first live queue. A write must not wait on a game queue. */
+/* The high-priority texel queue handles copies and deferred display clears
+   without shader scratch or zcull memory. Reads can fall back to the first
+   live game queue. Writes use the texel queue. */
 static bool texel_queue(void)
 {
     if (g_texel_q || g_texel_q_tried) {
@@ -18170,7 +18616,7 @@ static bool texel_queue(void)
         dkCmdBufAddMemory(g_texel_cb, g_texel_cmd, 0, TEXEL_CMDMEM);
         DkQueueMaker qm;
         dkQueueMakerDefaults(&qm, g_nvn.dev);
-        qm.flags = DkQueueFlags_HighPrio | DkQueueFlags_DisableZcull;
+        qm.flags = DkQueueFlags_Graphics | DkQueueFlags_HighPrio | DkQueueFlags_DisableZcull;
         qm.perWarpScratchMemorySize = 0;
         /* deko3d reports a failed queue through diagAbortWithResult. */
         NvnGuard g;
@@ -18187,7 +18633,7 @@ static bool texel_queue(void)
                 "block-linear writes fail");
         return false;
     }
-    O2N_INFO("NVN: texel copy queue made (copies only, high priority)");
+    O2N_INFO("NVN: texel copy and display promotion queue made (high priority)");
     return true;
 }
 
@@ -18260,6 +18706,115 @@ static bool texel_copy(uint32_t slot, bool read, const DkImageView *view, const 
         O2N_ERR("NVN: the texel copy queue failed (a GPU fault) on texture %u's %s",
                 slot, read ? "read" : "write");
         return false;
+    }
+    return true;
+}
+
+/* Both layouts name the game's storage. Stage the visible pixels before
+   changing layout, replay the logical clears, then restore the pixels over
+   them. range_get makes a second GPU mapping over the same backing pages;
+   the old private mapping stays live until its last user has finished. */
+static bool tex_disp_promote(NvnTexHost *h, const char *why)
+{
+    if (!h->ok || !h->disp_slim) {
+        return h->ok;
+    }
+    NvnPoolHost *p = &g_nvn.pools[h->pool - 1];
+    uint32_t slot = h->disp_slot;
+    const O2nNvnFormat *f = o2n_nvn_format(h->format);
+    uint32_t bw, bh;
+    uint32_t bpp = o2n_dk_format_block(f->image, &bw, &bh);
+    uint64_t bytes = (uint64_t)h->disp_w * h->disp_h * bpp;
+    bool temporary_staging = bytes > g_texel_size;
+    if (!queues_idle(1000000000ll) || !texel_queue() || !texel_staging_ensure(bytes)) {
+        ONCE("NVN: could not synchronize or stage a display promotion (%s)", why);
+        return false;
+    }
+    DkImageView slim;
+    dkImageViewDefaults(&slim, &h->img);
+    DkImageRect rect = {0, 0, 0, h->disp_w, h->disp_h, 1};
+    DkCopyBuf scratch = {dkMemBlockGetGpuAddr(g_texel_mb), 0, 0};
+    if (!texel_copy(slot, true, &slim, &rect, &scratch)) {
+        return false;
+    }
+
+    NvnRange *full = range_get(h->pool, h->poff, h->disp_full_bytes, false, h->disp_full_align,
+                               true);
+    DkImage image;
+    if (!disp_range_image(h, full, h->disp_full, &image)) {
+        if (full) {
+            disp_range_destroy(p, full);
+        }
+        ONCE("NVN: could not map a full display image (%s)", why);
+        return false;
+    }
+    uint32_t errors = g_dk_errors;
+    for (NvnDispClear *c = h->disp_clears; c;) {
+        dkCmdBufClear(g_texel_cb);
+        for (uint32_t n = 0; c && n < 16; c = c->next, n++) {
+            DkImageView v;
+            dkImageViewDefaults(&v, &image);
+            v.format = c->format;
+            const DkImageView *target = &v;
+            dkCmdBufBindRenderTargets(g_texel_cb, &target, 1, NULL);
+            dkCmdBufSetScissors(g_texel_cb, 0, &c->sc, 1);
+            dkCmdBufClearColor(g_texel_cb, 0, c->mask, c->rgba);
+        }
+        dkCmdBufBarrier(g_texel_cb, DkBarrier_Full, DkInvalidateFlags_Image);
+        dkQueueSubmitCommands(g_texel_q, dkCmdBufFinishList(g_texel_cb));
+        dkQueueWaitIdle(g_texel_q);
+        if (dkQueueIsInErrorState(g_texel_q)) {
+            g_texel_q_bad = true;
+            break;
+        }
+    }
+
+    DkImageView v;
+    dkImageViewDefaults(&v, &image);
+    if (g_texel_q_bad || errors != g_dk_errors || !texel_copy(slot, false, &v, &rect, &scratch) ||
+        errors != g_dk_errors) {
+        /* A clear or write may have changed the shared backing. Refuse
+           further use instead of drawing from a partially converted image. */
+        h->ok = false;
+        return false;
+    }
+    if (h->range_ref) {
+        range_texture_ref(h, false);
+    }
+    uint64_t old_gpu = h->gpu;
+    NvnRange *old = h->disp_range;
+    h->img = image;
+    h->gpu = full->gpu + h->poff - full->lo;
+    h->ibytes = h->disp_full_bytes;
+    h->disp_range = NULL;
+    range_texture_ref(h, true);
+    g_native_tex_ver++;
+    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+        NvnReplayState *rs = &g_nvn.queues[i].rs;
+        for (uint32_t j = 0; j < 9; j++) {
+            if (rs->last_rt_gpu[j] == old_gpu) {
+                rs->last_rt_gpu[j] = 0;
+                rs->disp_rebind = true;
+            }
+        }
+    }
+    disp_unlink(h);
+    disp_range_destroy(p, old);
+    if (temporary_staging) {
+        dkMemBlockDestroy(g_texel_mb);
+        g_texel_mb = NULL;
+        g_texel_size = 0;
+    }
+    if (disp_alias(p, full->lo, full->hi - full->lo, false)) {
+        o2n_spin_lock(&g_nvn.lock);
+        full->disp_only = false;
+        o2n_spin_unlock(&g_nvn.lock);
+        range_publish(p, h->pool, full);
+    }
+    static bool noted;
+    if (!noted) {
+        noted = true;
+        O2N_INFO("NVN: promoted display texture to %ux%u (%s)", h->width, h->height, why);
     }
     return true;
 }
@@ -18400,7 +18955,7 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
     }
     DkImageView v;
     if (!h || !h->ok || !rg || !(read ? dst : src) || rg->width <= 0 || rg->height <= 0 ||
-        rg->depth <= 0 || !target_view(&t, &v)) {
+        rg->depth <= 0 || !disp_copy(NULL, slot, rg) || !target_view(&t, &v)) {
         ONCE("NVN: texel %s on texture %u: no image or an empty region; skipped",
              read ? "read" : "write", slot);
         return k_fail;
@@ -18487,7 +19042,23 @@ static uint32_t service_call(NvnCall *c)
             break;
         }
         (void)pool_block(vs, false); /* the range (none when page mapping failed its test) */
-        r = o2n_nvn_vmap(vs, c->p[0], (uint32_t)c->a[1]);
+        const NvnVmapReq *req = c->p[0];
+        uint32_t count = (uint32_t)c->a[1];
+        for (uint32_t i = 0; g_disp_textures && i < count; i++) {
+            if (!req[i].pslot || req[i].pslot > NVN_MAX_POOLS || req[i].poff < 0) {
+                continue;
+            }
+            NvnPoolHost *p = &g_nvn.pools[req[i].pslot - 1];
+            uint64_t off = (uint64_t)req[i].poff;
+            if (off < p->size && req[i].size <= p->size - off &&
+                !disp_alias(p, off, req[i].size, true)) {
+                r = k_fail;
+                break;
+            }
+        }
+        if (!r) {
+            r = o2n_nvn_vmap(vs, req, count);
+        }
         break;
     }
     case NC_RANGE:
@@ -18622,6 +19193,11 @@ static uint32_t service_call(NvnCall *c)
     case NC_WIN_FINI:
         r = c->a[0] && c->a[0] <= NVN_MAX_WINDOWS ? win_fini((uint32_t)c->a[0]) : k_fail;
         break;
+    case NC_TEX_PROMOTE: {
+        NvnTexHost *h = nvn_tex_host((uint32_t)c->a[0]);
+        r = h && h->ok && tex_disp_promote(h, "texture or image registration") ? 0 : k_fail;
+        break;
+    }
     case NC_TEXELS:
         r = texels((uint32_t)c->a[1], c->a[2] != 0, c->p[0], c->p[1], c->p[2], c->out[0], c->a[3],
                    c->a[4], c->out[1]);
