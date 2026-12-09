@@ -302,6 +302,44 @@ index 7ac4268..34e2e3b 100644
     case TGSI_FILE_BUFFER:
     case TGSI_FILE_MEMORY:
        for (c = 0; c < 4; ++c) {
+diff --git a/mesa-imported/codegen/nv50_ir_graph.cpp b/mesa-imported/codegen/nv50_ir_graph.cpp
+index e9a9981..33c9790 100644
+--- a/mesa-imported/codegen/nv50_ir_graph.cpp
++++ b/mesa-imported/codegen/nv50_ir_graph.cpp
+@@ -23,2 +23,3 @@
+ #include "codegen/nv50_ir_graph.h"
++#include <cstdlib>
+ #include <limits>
+@@ -299,2 +300,9 @@ private:
+          for (Graph::EdgeIterator ei = node->outgoing(); !ei.end(); ei.next()) {
++            Graph::Node *target = ei.getNode();
++            if (target->getSequence() == sequence)
++               continue;
++            // Ounce2NX change: the magnitude counts incoming edges seen;
++            // a negative tag means the first edge already queued this block
++            // on cross. Keep that position if more CROSS edges arrive.
++            int &tag = target->tag;
+             switch (ei.getType()) {
+@@ -302,4 +310,5 @@ private:
+             case Graph::Edge::FORWARD:
+-               if (++(ei.getNode()->tag) == ei.getNode()->incidentCountFwd())
+-                  bb.push(ei.getNode());
++               tag += tag < 0 ? -1 : 1;
++               if (std::abs(tag) == target->incidentCountFwd())
++                  bb.push(target);
+                break;
+@@ -308,4 +317,9 @@ private:
+             case Graph::Edge::CROSS:
+-               if (++(ei.getNode()->tag) == 1)
+-                  cross.push(ei.getNode());
++               if (tag <= 0) {
++                  if (--tag == -1)
++                     cross.push(target);
++               } else if (++tag == target->incidentCountFwd()) {
++                  // The last edge can make a TREE/FORWARD-first block ready.
++                  cross.push(target);
++               }
+                break;
 diff --git a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp b/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
 index a3ff9a6..b655e50 100644
 --- a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp

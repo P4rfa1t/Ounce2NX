@@ -42,6 +42,13 @@
       "id": "9e21c614a274679b",
       "what": "Add persistent batch compilation and speed up interpolation grouping and loop spill-weight analysis without changing DKSH output",
       "rules": []
+    },
+    {
+      "id": "77016ace85149b0c",
+      "what": "Emit shader epilogues when an early return reaches the exit block after the normal path",
+      "rules": [
+        {"glsl": "\\b(return|break|continue)\\b|##|\\\\[\\r\\n]"}
+      ]
     }
   ]
 }

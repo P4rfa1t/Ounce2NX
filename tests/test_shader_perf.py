@@ -1323,11 +1323,49 @@ class ShaderWorkerIntegrationTests(unittest.TestCase):
                         self.assertEqual(single.read_bytes(), batch.read_bytes())
                 self.assertIsNotNone(worker.proc)
 
+    @unittest.skipUnless(UAM.is_file(), "build uam to test fragment shader epilogues")
+    def test_real_uam_emits_epilogue_with_early_return(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, raw = Path(tmp) / "early_return.glsl", Path(tmp) / "early_return.bin"
+            # The normal path reaches the epilogue before the else branch's RET.
+            src.write_bytes(b"#version 450\nlayout(location = 0) out vec4 color;\n"
+                            b"void main() {\n"
+                            b"    if (gl_FragCoord.x > 1.0) { color = vec4(1.0); }\n"
+                            b"    else { color = vec4(0.0); return; }\n"
+                            b"}\n")
+            result = subprocess.run([str(UAM), "-s", "frag", "-r", str(raw), str(src)],
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            code = raw.read_bytes()
+        opcodes = set()
+        # Each 32-byte Maxwell bundle starts with an 8-byte scheduling word.
+        for offset, (insn,) in enumerate(struct.iter_unpack("<Q", code)):
+            if offset % 4 == 0:
+                continue
+            opcode = (insn >> 32) & 0xfff00000
+            opcodes.add(opcode)
+            if opcode in (0xe2700000, 0xe2400000):  # PRET, BRA
+                displacement = (insn >> 20) & 0xffffff
+                displacement = (displacement ^ 0x800000) - 0x800000
+                target = (offset + 1) * 8 + displacement
+                self.assertNotEqual(target, 0 if opcode == 0xe2700000 else 8)
+        self.assertIn(0xe3000000, opcodes)  # EXIT
+
     @unittest.skipUnless(UAM.is_file(), "build uam to check its source ID")
     def test_uam_source_id_matches_changes(self):
-        newest = json.loads(Path(sb.UAM_CHANGES).read_bytes())["changes"][-1]
+        entries = json.loads(Path(sb.UAM_CHANGES).read_bytes())["changes"]
+        newest = entries[-1]
         self.assertEqual(sb.uam_source_id(str(UAM)), newest["id"])
-        self.assertEqual(newest.get("rules", newest.get("rule")), [])
+        rules = newest.get("rules", newest.get("rule"))
+        self.assertIsInstance(rules, list)
+        self.assertIsNotNone(sb.UamChanges.rule(rules))
+        batch_perf = next(entry for entry in entries if entry["id"] == "9e21c614a274679b")
+        self.assertEqual(batch_perf["rules"], [])
+        steps = sb.UamChanges(str(UAM), newest["id"]).steps(batch_perf["id"])
+        self.assertIsNotNone(steps)
+        early_return = "void main() { if (gl_FrontFacing) return; }"
+        self.assertTrue(any(kind == "glsl" and pattern.search(early_return)
+                            for step in steps for kind, pattern in step))
 
 
 def reference_pack(entries, scratch):
