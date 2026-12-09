@@ -472,7 +472,7 @@ STEP_RE = re.compile(r"([0-9]{1,3})x([0-9]{1,3})")
 SCENE_RE = re.compile(r"[A-Za-z0-9]{1,15}\+0x([0-9a-fA-F]{1,8}) 0x[0-9a-fA-F]{1,8} "
                       r"(0x[0-9a-fA-F]{1,8}|bl?:[A-Za-z0-9]{1,15}\+0x[0-9a-fA-F]{0,7}[048cC]) "
                       r"(fixed|dyn|fpsf?|floor\.lo|floor\.hi|live\.lo|live\.hi|"
-                      r"(?:handheld|docked)\.[wh]f?)"
+                      r"(?:handheld|docked|display)\.[wh]f?)"
                       r"(?:-([0-9]{1,2})/([0-9]{1,2}))?( [ -~]{1,63})?")
 SCENE_SITE_MAX = 128  # O2N_SCENE_SITE_MAX
 SCENE_RANK_MAX = 32  # O2N_SCENE_RANK_MAX
@@ -1066,11 +1066,11 @@ def read_scene(path, opts):
                 flt = m.group(3).endswith("f")
                 movk = (w & 0x7f800000) == 0x72800000 and (w >> 31 or hw < 2)
                 ok = ((w & 0x7f800000) == 0x52800000 and hw == (1 if flt else 0)) or \
-                    (movk and not flt and m.group(3).startswith(("handheld", "docked")))
+                    (movk and not flt and m.group(3).startswith(("handheld", "docked", "display")))
             if not ok:
                 die("%s: scene_size must be '<module>+0x<offset> 0x<old> 0x<new> "
                     "fixed|dyn|fps[f]|floor.lo|floor.hi|live.lo|live.hi|handheld.w|"
-                    "handheld.h|docked.w|docked.h[f][-<rank>/<ranks>] [note]' (4-aligned; "
+                    "handheld.h|docked.w|docked.h|display.w|display.h[f][-<rank>/<ranks>] [note]' (4-aligned; "
                     "the new word a movz shifted by 0, or by 16 with f, a movk for a size, "
                     "or 0 for a data word; for floor.lo/hi a movz or movk shifted by 0/16; "
                     "for live.lo/hi 0 (a data word); or "

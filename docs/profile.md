@@ -102,6 +102,10 @@ that the two match.
 python3 -I scripts/o2n_cave.py games/<folder>/asm/<name>.s
 ```
 
+For a scene-size patch, `display.w` and `display.h` select the maximum output set by
+`docked_output`. They give 1280×720 at `720` and 1920×1080 at `1080`. Use them for
+allocation ceilings that must stay large enough for the display across render choices.
+
 ## Options
 
 An option is a row in the settings app that turns patches on or off:

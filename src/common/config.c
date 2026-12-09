@@ -435,6 +435,8 @@ static bool parse_scene_site(const char *val, O2nSceneSite *out)
         {"handheld.h", O2N_SCENE_HANDHELD, 1},
         {"docked.w", O2N_SCENE_DOCKED, 0},
         {"docked.h", O2N_SCENE_DOCKED, 1},
+        {"display.w", O2N_SCENE_DISPLAY, 0},
+        {"display.h", O2N_SCENE_DISPLAY, 1},
         {"fps", O2N_SCENE_FPS, 0},
     };
     bool found = n == 5 && strncmp(value, "fixed", 5) == 0;
@@ -492,7 +494,8 @@ static bool parse_scene_site(const char *val, O2nSceneSite *out)
         uint32_t hw = (w >> 21) & 3;
         bool movz = (w & 0x7f800000) == 0x52800000;
         bool movk = (w & 0x7f800000) == 0x72800000 && ((w >> 31) || hw < 2);
-        if (out->as_float ? !(movz && hw == 1) : !((movz && hw == 0) || (movk && sized))) {
+        bool dimension = sized || out->mode == O2N_SCENE_DISPLAY;
+        if (out->as_float ? !(movz && hw == 1) : !((movz && hw == 0) || (movk && dimension))) {
             return false;
         }
     }
@@ -1695,6 +1698,10 @@ int o2n_scene_patches(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoic
             uint32_t v, steps = choice->steps, cap = choice->cap;
             if (st->mode == O2N_SCENE_FPS) {
                 v = choice->fps;
+            } else if (st->mode == O2N_SCENE_DISPLAY) {
+                bool hd = cfg && cfg->docked_output == 1080;
+                v = st->height ? (hd ? O2N_OUTPUT_DOCKED_HEIGHT : O2N_OUTPUT_HEIGHT)
+                               : (hd ? O2N_OUTPUT_DOCKED_WIDTH : O2N_OUTPUT_WIDTH);
             } else {
                 /* Handheld and docked sites both take the picture. */
                 v = st->height ? choice->ph : choice->pw;

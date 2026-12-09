@@ -261,6 +261,7 @@ enum {
                             low 16 bits, 1 its high), only with dynamic resolution */
     O2N_SCENE_LIVE = 6,  /* the address of the live scene size (half: 0 its low 32
                             bits, 1 its high), a data word, always */
+    O2N_SCENE_DISPLAY = 7, /* the largest configured display output */
 };
 typedef struct {
     O2nPatch site;    /* new_word: the word, the movz to fill in, or 0: a data word */

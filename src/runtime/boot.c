@@ -1205,8 +1205,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: size_step must be '<width>x<height>' (1..512, once), scene_aim "
              "a percent (50..100, once) and scene_size "
              "'<module>+0x<offset> 0x<old word> 0x<new word> fixed|dyn|fps[f]|handheld.w|"
-             "handheld.h|docked.w|docked.h[f][-<rank>/<ranks>] [note]' (a movz shifted by 0, "
-             "or by 16 with f, or 0 for a data word; at most %u)",
+             "handheld.h|docked.w|docked.h|display.w|display.h[f][-<rank>/<ranks>] [note]' "
+             "(a movz shifted by 0, or by 16 with f, or 0 for a data word; at most %u)",
              O2N_GAME_INFO_NAME, gi->scene_bad_line, O2N_SCENE_SITE_MAX);
     }
     for (uint32_t k = 0; k < gi->option_count; k++) {
