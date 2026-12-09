@@ -9,6 +9,7 @@
  * src/common/vdec_core.c): the decoder and pool types, the sync handles,
  * and the sync point events.
  */
+#include <stddef.h>
 #include <string.h>
 #include <switch.h>
 
@@ -68,6 +69,8 @@ enum {
     ONCE_PREF = 1u << 10,
     ONCE_FIFO = 1u << 11,
     ONCE_NO_WORKER = 1u << 12,
+    ONCE_WORKER_WAIT = 1u << 13,
+    ONCE_NATIVE_OK = 1u << 14,
 };
 
 static bool once(uint32_t bit)
@@ -327,6 +330,17 @@ bool vd_apply(VdDec *d, const O2nVdFilled *f, const O2nVdDropped *drop, int ev, 
     }
     bool left = false;
     for (uint32_t k = 0; f && k < f->n; k++) {
+        const O2nVdBuf *x = &d->c.buf[f->idx[k]];
+        if (x->reg && x->filled && x->pic < VD_MAX_FRAMES && x->pool >= 1 &&
+            x->pool <= VD_MAX_POOL && x->pidx < O2N_VD_POOL_MAX_SLOTS) {
+            VdPool *p = &g_vd.pool[x->pool - 1];
+            if (p->magic == VD_MAGIC && x->pidx < p->count) {
+                if (++g_vd.native_seq == 0) {
+                    ++g_vd.native_seq;
+                }
+                __atomic_store_n(&p->slot_gen[x->pidx], g_vd.native_seq, __ATOMIC_RELEASE);
+            }
+        }
         left |= spt_fire(d, f->idx[k], sdk);
     }
     left |= dec_event(d, ev, sdk);
@@ -366,6 +380,10 @@ static bool request(VdDec *d, uint32_t req, uint32_t slot, uint64_t size)
 
 static uint32_t hk_video_init(void)
 {
+    /* Ask for a deferred worker now; the first decoder then finds it up. */
+    uint32_t want = VD_WORKER_DEFERRED;
+    __atomic_compare_exchange_n(&g_vd.worker_want, &want, VD_WORKER_REQUESTED, false,
+                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     return 0;
 }
 
@@ -389,6 +407,21 @@ static uint32_t dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t in
 {
     if (!t) {
         return O2N_VD_RC_BAD_ARG;
+    }
+    /* A deferred worker: the supervisor starts it (libnx's threadCreate and
+       malloc cannot run on a game thread). It polls every few hundred ms. */
+    uint32_t want = VD_WORKER_DEFERRED;
+    if (__atomic_compare_exchange_n(&g_vd.worker_want, &want, VD_WORKER_REQUESTED, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
+        want == VD_WORKER_REQUESTED) {
+        if (once(ONCE_WORKER_WAIT)) {
+            O2N_INFO("vdec: waiting for deferred decoder worker");
+        }
+        for (int i = 0; i < 300 &&
+                        __atomic_load_n(&g_vd.worker_want, __ATOMIC_ACQUIRE) == VD_WORKER_REQUESTED;
+             i++) {
+            svcSleepThread(10000000LL);
+        }
     }
     if (!__atomic_load_n(&g_vd.worker_up, __ATOMIC_ACQUIRE)) {
         if (once(ONCE_NO_WORKER)) {
@@ -482,6 +515,42 @@ static uint32_t hk_init_vp8(void *t, uint64_t bs, uint16_t w, uint16_t h, uint32
     (void)bs;
     (void)refs;
     return dec_init(t, VD_VP8, w, h, in, out);
+}
+
+/* The codec API of later Switch 2 SDKs (Zelda: Ocarina of Time): the
+   decoder's memory is named in the initializer (ByTransferMemory: the
+   client's work buffer; ByRemoteMemory: a size), with one more argument,
+   the output mode; the submission-ready event is returned; the image
+   preference takes a tiling mode, and the image pool no codec mode. The
+   runtime's decoder needs none of the new arguments. */
+static uint32_t hk_init_vp9_tm(void *t, void *work, uint64_t wsize, uint64_t bs, uint16_t w,
+                               uint16_t h, uint32_t refs, uint32_t in, uint32_t out,
+                               uint32_t omode)
+{
+    (void)omode;
+    return hk_init_vp9_work(t, work, wsize, bs, w, h, refs, in, out);
+}
+
+static uint32_t hk_init_vp9_rm(void *t, uint64_t bs, uint16_t w, uint16_t h, uint32_t refs,
+                               uint32_t in, uint32_t out, uint32_t omode)
+{
+    (void)omode;
+    return hk_init_vp9(t, bs, w, h, refs, in, out);
+}
+
+static uint32_t hk_init_vp8_tm(void *t, void *work, uint64_t wsize, uint64_t bs, uint16_t w,
+                               uint16_t h, uint32_t refs, uint32_t in, uint32_t out,
+                               uint32_t omode)
+{
+    (void)omode;
+    return hk_init_vp8_work(t, work, wsize, bs, w, h, refs, in, out);
+}
+
+static uint32_t hk_init_vp8_rm(void *t, uint64_t bs, uint16_t w, uint16_t h, uint32_t refs,
+                               uint32_t in, uint32_t out, uint32_t omode)
+{
+    (void)omode;
+    return hk_init_vp8(t, bs, w, h, refs, in, out);
 }
 
 /* H.264 and AV1: the runtime has no decoder for them. */
@@ -609,6 +678,14 @@ static uint32_t hk_event(void **out, void *t)
     *out = d ? d->event : NULL;
     o2n_spin_unlock(&g_vd.lk);
     return d ? 0 : O2N_VD_RC_BAD_ARG;
+}
+
+/* The later SDKs' form: the event is the return value. */
+static void *hk_event_ret(void *t)
+{
+    void *ev = NULL;
+    hk_event(&ev, t);
+    return ev;
 }
 
 /* One packet: copied into the decoder's queue, and the call returns, as the
@@ -770,6 +847,13 @@ static uint32_t hk_pool_size(uint64_t *size, uint64_t *align, const VdPref *p, u
     return 0;
 }
 
+static void pool_native_clear(VdPool *p)
+{
+    for (uint32_t i = 0; i < O2N_VD_POOL_MAX_SLOTS; i++) {
+        __atomic_store_n(&p->slot_gen[i], 0, __ATOMIC_RELEASE);
+    }
+}
+
 static uint32_t hk_pool_init(void *t, void *mem, uint64_t size, const VdPref *p, uint32_t n,
                              uint32_t mode)
 {
@@ -789,6 +873,7 @@ static uint32_t hk_pool_init(void *t, void *mem, uint64_t size, const VdPref *p,
     }
     if (k < VD_MAX_POOL) {
         VdPool *o = &g_vd.pool[k];
+        pool_native_clear(o);
         o->magic = VD_MAGIC;
         o->w = p->w;
         o->h = p->h;
@@ -807,6 +892,13 @@ static uint32_t hk_pool_init(void *t, void *mem, uint64_t size, const VdPref *p,
     return 0;
 }
 
+/* The later SDKs' form, without the codec mode. */
+static uint32_t hk_pool_init_nomode(void *t, void *mem, uint64_t size, const VdPref *p,
+                                    uint32_t n)
+{
+    return hk_pool_init(t, mem, size, p, n, 0);
+}
+
 static void hk_pool_fin(void *t)
 {
     o2n_spin_lock(&g_vd.lk);
@@ -814,7 +906,17 @@ static void hk_pool_fin(void *t)
     if (n) {
         /* A buffer of a decoder still registered with it keeps its picture
            until released, with no pool to read it through. */
-        memset(&g_vd.pool[n - 1], 0, sizeof(g_vd.pool[0]));
+        for (uint32_t k = 0; k < VD_MAX_DEC; k++) {
+            for (uint32_t b = 0; b < O2N_VD_BUFS; b++) {
+                O2nVdBuf *x = &g_vd.dec[k].c.buf[b];
+                if (x->pool == n) {
+                    x->pool = 0;
+                }
+            }
+        }
+        VdPool *p = &g_vd.pool[n - 1];
+        memset(p, 0, offsetof(VdPool, slot_gen));
+        pool_native_clear(p);
         ((VdTypeHead *)t)->magic = 0;
     }
     o2n_spin_unlock(&g_vd.lk);
@@ -855,6 +957,91 @@ static void frame_drop(int f)
         g_vd.frm[f].refs--;
     }
     o2n_spin_unlock(&g_vd.lk);
+}
+
+/* A live native image slot, with g_vd.lk held. */
+static const VdPool *pool_native_slot(uint32_t pool_id, uint32_t slot)
+{
+    if (!pool_id || pool_id > VD_MAX_POOL || slot >= O2N_VD_POOL_MAX_SLOTS) {
+        return NULL;
+    }
+    const VdPool *p = &g_vd.pool[pool_id - 1];
+    return p->magic == VD_MAGIC && slot < p->count ? p : NULL;
+}
+
+bool o2n_vdec_native_info(uint32_t handle, uint32_t *pool_id, uint32_t *slot, uint16_t *w,
+                          uint16_t *h)
+{
+    uint32_t n, i;
+    if (!o2n_vd_native_decode(handle, &n, &i)) {
+        return false;
+    }
+    o2n_spin_lock(&g_vd.lk);
+    const VdPool *p = pool_native_slot(n, i);
+    if (p) {
+        *w = p->w;
+        *h = p->h;
+        *pool_id = n;
+        *slot = i;
+    }
+    o2n_spin_unlock(&g_vd.lk);
+    return p != NULL;
+}
+
+uint32_t o2n_vdec_native_gen(uint32_t pool_id, uint32_t slot)
+{
+    if (!pool_id || pool_id > VD_MAX_POOL || slot >= O2N_VD_POOL_MAX_SLOTS) {
+        return 0;
+    }
+    return __atomic_load_n(&g_vd.pool[pool_id - 1].slot_gen[slot], __ATOMIC_ACQUIRE);
+}
+
+static void native_black(uint8_t *dst, size_t pixels)
+{
+    const uint8_t black[4] = {0, 0, 0, 255};
+    for (size_t i = 0; i < pixels; i++) {
+        memcpy(dst + i * 4, black, sizeof(black));
+    }
+}
+
+bool o2n_vdec_native_read_rgba(uint32_t pool_id, uint32_t slot, uint32_t *out_gen, uint8_t *dst,
+                               uint32_t w, uint32_t h, bool bgr)
+{
+    VdFrame fr;
+    o2n_spin_lock(&g_vd.lk);
+    const VdPool *p = pool_native_slot(pool_id, slot);
+    uint32_t gen = p ? __atomic_load_n(&p->slot_gen[slot], __ATOMIC_RELAXED) : 0;
+    int f = p ? frame_take(pool_id, slot, &fr) : -1;
+    o2n_spin_unlock(&g_vd.lk);
+
+    *out_gen = gen;
+    if (f < 0 || fr.w < 2 || fr.h < 2) {
+        native_black(dst, (size_t)w * h);
+        frame_drop(f);
+        return false;
+    }
+    uint32_t cw = w < fr.w ? w : fr.w;
+    uint32_t ch = h < fr.h ? h : fr.h;
+    o2n_nv12_to_rgba(fr.mem, fr.w, fr.h, dst, (int)cw, (int)ch,
+                     fr.bt709 ? O2N_YUV_BT709 : O2N_YUV_BT601, fr.full, bgr);
+    frame_drop(f);
+
+    if (cw < w) {
+        /* Expand the packed rows in place from the bottom right. */
+        for (uint32_t y = ch; y > 0; y--) {
+            uint8_t *row = dst + (size_t)(y - 1) * w * 4;
+            const uint8_t *packed = dst + (size_t)(y - 1) * cw * 4;
+            if (y > 1) {
+                for (uint32_t x = cw; x > 0; x--) {
+                    memcpy(row + (x - 1) * 4, packed + (x - 1) * 4, 4);
+                }
+            }
+            native_black(row + cw * 4, w - cw);
+        }
+    }
+    native_black(dst + (size_t)ch * w * 4, (size_t)(h - ch) * w);
+    __atomic_fetch_add(&g_vd.reads, 1, __ATOMIC_RELAXED);
+    return true;
 }
 
 static void rows_set(uint8_t *dst, uint64_t stride, uint32_t w, uint32_t rows, uint8_t v)
@@ -1036,11 +1223,20 @@ static uint32_t hk_pool_alias(void)
 
 static uint32_t hk_pool_native(const void *t, uint32_t i)
 {
-    (void)t;
-    (void)i;
+    o2n_spin_lock(&g_vd.lk);
+    uint32_t n = pool_of(t);
+    const VdPool *p = pool_native_slot(n, i);
+    uint32_t w = p ? p->w : 0, h = p ? p->h : 0, count = p ? p->count : 0;
+    o2n_spin_unlock(&g_vd.lk);
+    if (p) {
+        if (once(ONCE_NATIVE_OK)) {
+            O2N_INFO("vdec: native images in pool %u: %ux%u, %u slots", n, w, h, count);
+        }
+        return o2n_vd_native_encode(n, i);
+    }
     if (once(ONCE_NATIVE)) {
-        O2N_ERR("vdec: GetDecoderImagePoolNativeImageHandle: the GPU route to a picture is not "
-                "served (no handle)");
+        O2N_ERR("vdec: GetDecoderImagePoolNativeImageHandle: invalid pool %u or slot %u",
+                n, i);
     }
     return 0;
 }
@@ -1186,17 +1382,17 @@ static void hk_spt_destroy(void *e)
     X("_ZN2nn5codec15StartVp9DecoderEPNS0_14Vp9DecoderTypeE", hk_start, false) \
     X("_ZN2nn5codec18FinalizeVp9DecoderEPNS0_14Vp9DecoderTypeE", hk_fin, false) \
     X("_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEPvmmttjNS0_23VideoDecod" \
-      "erInputFormatENS0_24VideoDecoderOutputFormatE", hk_init_vp9_work, false) \
+      "erInputFormatENS0_24VideoDecoderOutputFormatE", hk_init_vp9_work, true) \
     X("_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEmttjNS0_23VideoDecoderI" \
-      "nputFormatENS0_24VideoDecoderOutputFormatE", hk_init_vp9, false) \
+      "nputFormatENS0_24VideoDecoderOutputFormatE", hk_init_vp9, true) \
     X("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTyp" \
       "eE", hk_pool_fin, false) \
     X("_ZN2nn5codec24RegisterVp9DecoderBufferEPNS0_14Vp9DecoderTypeEjPNS0_25VideoDecode" \
       "rImagePoolTypeEj", hk_reg, false) \
     X("_ZN2nn5codec25MakeDecodeImagePreferenceEttNS0_24VideoDecoderOutputFormatENS0_9Co" \
-      "decModeE", hk_pref, false) \
+      "decModeE", hk_pref, true) \
     X("_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPvmRKN" \
-      "S0_27VideoDecoderImagePreferenceEjNS0_9CodecModeE", hk_pool_init, false) \
+      "S0_27VideoDecoderImagePreferenceEjNS0_9CodecModeE", hk_pool_init, true) \
     X("_ZN2nn5codec26ReadDecoderOutputImageNv12EPKNS0_25VideoDecoderImagePoolTypeEjtttt" \
       "PvmmS4_mm", hk_read_nv12, false) \
     X("_ZN2nn5codec26UnregisterVp9DecoderBufferEPNS0_14Vp9DecoderTypeEj", hk_unreg, false) \
@@ -1204,13 +1400,13 @@ static void hk_spt_destroy(void *e)
       "anEb", hk_submit, false) \
     X("_ZN2nn5codec29AcquireVp9DecoderOutputBufferEPjPNS_2gs16NativeSyncHandleEPNS0_14V" \
       "p9DecoderTypeE", hk_acquire, false) \
-    X("_ZN2nn5codec29CalculateVp9DecoderWorkBufferEPmS1_mtt", hk_work, false) \
+    X("_ZN2nn5codec29CalculateVp9DecoderWorkBufferEPmS1_mtt", hk_work, true) \
     X("_ZN2nn5codec29ReleaseVp9DecoderOutputBufferEPNS0_14Vp9DecoderTypeEjNS_2gs16Nativ" \
       "eSyncHandleE", hk_release, false) \
     X("_ZN2nn5codec31CalculateDecoderImagePoolBufferEPmS1_RKNS0_27VideoDecoderImagePref" \
       "erenceEj", hk_pool_size, false) \
     X("_ZN2nn5codec33GetVp9DecoderSubmissionReadyEventEPPNS_2os15SystemEventTypeEPNS0_1" \
-      "4Vp9DecoderTypeE", hk_event, false) \
+      "4Vp9DecoderTypeE", hk_event, true) \
     X("_ZN2nn5codec35GetVp9DecoderOutputBufferPropertiesEPtS1_S1_S1_PNS_8TimeSpanEPbPNS" \
       "0_14Vp9DecoderTypeEj", hk_props, false) \
     X("_ZN2nn5codec5video10InitializeEv", hk_video_init, false) \
@@ -1317,6 +1513,42 @@ static void hk_spt_destroy(void *e)
       "S0_18EncryptionPropertyEPKvmNS_8TimeSpanEb", hk_submit_encrypted, true) \
     X("_ZN2nn6syncpt3sdk21TryWaitSyncPointEventEPKNS1_18SyncPointEventTypeE" \
       "", hk_spt_trywait, true) \
+    X("_ZN2nn5codec36InitializeVp9DecoderByTransferMemoryEPNS0_14Vp9DecoderTypeEPvmmttjNS0_23Vi" \
+      "deoDecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE", \
+      hk_init_vp9_tm, true) \
+    X("_ZN2nn5codec34InitializeVp9DecoderByRemoteMemoryEPNS0_14Vp9DecoderTypeEmttjNS0_23Video" \
+      "DecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE", \
+      hk_init_vp9_rm, true) \
+    X("_ZN2nn5codec36InitializeVp8DecoderByTransferMemoryEPNS0_14Vp8DecoderTypeEPvmmttjNS0_23Vi" \
+      "deoDecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE", \
+      hk_init_vp8_tm, true) \
+    X("_ZN2nn5codec34InitializeVp8DecoderByRemoteMemoryEPNS0_14Vp8DecoderTypeEmttjNS0_23Video" \
+      "DecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE", \
+      hk_init_vp8_rm, true) \
+    X("_ZN2nn5codec36InitializeAv1DecoderByTransferMemoryEPNS0_14Av1DecoderTypeEPvmmttjNS0_23Vi" \
+      "deoDecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE", \
+      hk_init_unsupported, true) \
+    X("_ZN2nn5codec34InitializeAv1DecoderByRemoteMemoryEPNS0_14Av1DecoderTypeEmttjNS0_23Video" \
+      "DecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE", \
+      hk_init_unsupported, true) \
+    X("_ZN2nn5codec37InitializeH264DecoderByTransferMemoryEPNS0_15H264DecoderTypeEPvmmttjNS0_23" \
+      "VideoDecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeEPKvm", \
+      hk_init_unsupported, true) \
+    X("_ZN2nn5codec35InitializeH264DecoderByRemoteMemoryEPNS0_15H264DecoderTypeEmttjNS0_23Video" \
+      "DecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeEPKvm", \
+      hk_init_unsupported, true) \
+    X("_ZN2nn5codec33GetVp9DecoderSubmissionReadyEventEPNS0_14Vp9DecoderTypeE", hk_event_ret, \
+      true) \
+    X("_ZN2nn5codec33GetVp8DecoderSubmissionReadyEventEPNS0_14Vp8DecoderTypeE", hk_event_ret, \
+      true) \
+    X("_ZN2nn5codec33GetAv1DecoderSubmissionReadyEventEPNS0_14Av1DecoderTypeE", hk_event_ret, \
+      true) \
+    X("_ZN2nn5codec34GetH264DecoderSubmissionReadyEventEPNS0_15H264DecoderTypeE", \
+      hk_event_ret, true) \
+    X("_ZN2nn5codec25MakeDecodeImagePreferenceEttNS0_24VideoDecoderOutputFormatENS0_15ImageTi" \
+      "lingModeE", hk_pref, true) \
+    X("_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPvmRKNS0_27Vi" \
+      "deoDecoderImagePreferenceEj", hk_pool_init_nomode, true) \
 
 
 #define X_DEF(n, f, o) {n, FN(f)},
@@ -1325,6 +1557,36 @@ static void hk_spt_destroy(void *e)
 const O2nHookDef g_o2n_vdec_hooks[] = {VD_HOOKS(X_DEF)};
 const bool g_o2n_vdec_hook_optional[] = {VD_HOOKS(X_OPT)};
 const uint32_t g_o2n_vdec_hook_count = O2N_ARRAY_SIZE(g_o2n_vdec_hooks);
+
+/* At least one variant of each of these entry points must be defined. */
+const O2nVdecAbiGroup g_o2n_vdec_abi_groups[] = {
+    {"VP9 init",
+     {{"_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEmttjNS0_23VideoDecoderInputFormat"
+       "ENS0_24VideoDecoderOutputFormatE", "legacy"},
+      {"_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEPvmmttjNS0_23VideoDecoderInput"
+       "FormatENS0_24VideoDecoderOutputFormatE", "legacy work buffer"},
+      {"_ZN2nn5codec36InitializeVp9DecoderByTransferMemoryEPNS0_14Vp9DecoderTypeEPvmmttjNS0_23Vi"
+       "deoDecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE",
+       "transfer memory"},
+      {"_ZN2nn5codec34InitializeVp9DecoderByRemoteMemoryEPNS0_14Vp9DecoderTypeEmttjNS0_23Video"
+       "DecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE",
+       "remote memory"}}},
+    {"image preference",
+     {{"_ZN2nn5codec25MakeDecodeImagePreferenceEttNS0_24VideoDecoderOutputFormatENS0_9CodecModeE",
+       "CodecMode"},
+      {"_ZN2nn5codec25MakeDecodeImagePreferenceEttNS0_24VideoDecoderOutputFormatENS0_15ImageTi"
+       "lingModeE", "ImageTilingMode"}}},
+    {"image pool",
+     {{"_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPvmRKNS0_27Vi"
+       "deoDecoderImagePreferenceEjNS0_9CodecModeE", "CodecMode"},
+      {"_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPvmRKNS0_27Vi"
+       "deoDecoderImagePreferenceEj", "no CodecMode"}}},
+    {"submission-ready event",
+     {{"_ZN2nn5codec33GetVp9DecoderSubmissionReadyEventEPPNS_2os15SystemEventTypeEPNS0_14Vp9Dec"
+       "oderTypeE", "output argument"},
+      {"_ZN2nn5codec33GetVp9DecoderSubmissionReadyEventEPNS0_14Vp9DecoderTypeE", "return value"}}},
+};
+const uint32_t g_o2n_vdec_abi_group_count = O2N_ARRAY_SIZE(g_o2n_vdec_abi_groups);
 _Static_assert(O2N_ARRAY_SIZE(g_o2n_vdec_hooks) == O2N_ARRAY_SIZE(g_o2n_vdec_hook_optional),
                "one flag per hook");
 

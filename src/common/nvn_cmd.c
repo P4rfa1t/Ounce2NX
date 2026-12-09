@@ -37,6 +37,14 @@ void o2n_nvn_cmd_set_callback_data(O2nNvnCmd *c, void *data)
     c->cb_data = data;
 }
 
+uint32_t g_o2n_nvn_cb_skipped;
+
+void o2n_nvn_cmd_set_callback_enabled(O2nNvnCmd *c, int event, bool on)
+{
+    uint32_t bit = 1u << (event & 1);
+    c->cb_off = on ? c->cb_off & ~bit : c->cb_off | bit;
+}
+
 static bool ctl_room(const O2nNvnCmd *c, size_t n)
 {
     return c->ctl && (size_t)(c->ctl_end - c->ctl) >= n;
@@ -45,6 +53,14 @@ static bool ctl_room(const O2nNvnCmd *c, size_t n)
 static void call_cb(O2nNvnCmd *c, int event, size_t min)
 {
     if (!c->cb) {
+        return;
+    }
+    /* Turned off by the game: a callback at a moment the game does not
+       expect (EVT63: every run that reached the scene where the game turns
+       it off crashed in its draw-list code soon after). */
+    if (c->cb_off & (1u << (event & 1))) {
+        c->cb_skipped++;
+        __atomic_fetch_add(&g_o2n_nvn_cb_skipped, 1, __ATOMIC_RELAXED);
         return;
     }
     c->cb_depth++;

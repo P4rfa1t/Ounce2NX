@@ -265,6 +265,7 @@ static const Info g_info[] = {
     {0x5F, 32},                              /* SEPARATE_SAMPLER_BINDINGS_PER_STAGE */
     {0x6F, 256},                             /* (NVN2 item, unnamed here) */
     {0x7C, 64},                              /* (NVN2 item, unnamed here) */
+    {0x85, 32},                              /* DLSS builder texture ID count */
 };
 
 uint32_t o2n_nvn_dk_depth(uint32_t target, int32_t depth, bool *partial)

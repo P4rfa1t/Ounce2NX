@@ -15,7 +15,8 @@
  * The trace reads messages, with three exceptions, all for Switch 2 requests
  * that Switch 1 services do not take as they are:
  *   o2n_ipc_translate renumbers a command that has a Switch 1 equivalent
- *   under another ID, in place, before the message is sent;
+ *   under another ID, in place, before the message is sent, adapting the
+ *   request payload where required;
  *   o2n_ipc_local answers a Switch 2-only command itself, so it is never
  *   sent (see o2n/iface.h);
  *   the Switch 2 keyboard's configuration gets the Switch 1 layout in the
@@ -85,6 +86,7 @@ typedef uint32_t (*O2nIpcSendFn)(void *ctx, uint32_t handle, void *msg, size_t c
 typedef struct {
     uint32_t handle;
     char name[O2N_IPC_NAME_MAX];
+    uint8_t session_kind; /* session identity read with the name at begin */
     bool parsed;
     O2nIpcMsg req; /* payload pointer is not valid after the call */
     bool sm_get;   /* sm GetServiceHandle */
@@ -122,9 +124,9 @@ void o2n_ipc_forget(uint32_t handle);
 uint32_t o2n_ipc_take_all(uint32_t *out, uint32_t max);
 
 /* Call after o2n_ipc_begin, before the message is sent. If the request is a
-   Switch 2 command with a known Switch 1 equivalent (on the session's root
-   object), rewrites its command ID in msg and sets c->sent_as. Logs the first
-   use of each mapping. Returns the table index, or -1. */
+   Switch 2 command with a known Switch 1 equivalent, rewrites its command ID
+   in msg and sets c->sent_as. Logs the first use of each mapping. Returns
+   the table index, or -1 for mappings outside the table or no mapping. */
 int o2n_ipc_translate(O2nIpcCall *c, void *msg, size_t cap);
 /* Call after o2n_ipc_translate. If the request must not reach the service
    (a Switch 2-only command, any command on a local object, or a request that

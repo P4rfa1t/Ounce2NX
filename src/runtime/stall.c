@@ -81,9 +81,9 @@ typedef struct Dump {
     uint64_t d[10][DUMP_WORDS]; /* the first word behind w[r][i] */
 } Dump;
 
-static bool g_armed;
+static bool g_armed, g_startup_reported;
 static uint32_t g_base_frames, g_last_frames;
-static u64 g_last_change;
+static u64 g_last_change, g_armed_tick;
 static uint32_t g_reports_this_stall, g_reports, g_samples;
 static u64 g_first_frame;
 static uint64_t g_prev_svc[0x100];
@@ -333,8 +333,9 @@ static void snap_svc(void)
 
 void o2n_stall_arm(void)
 {
-    g_base_frames = g_last_frames = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
-    g_last_change = armGetSystemTick();
+    g_base_frames = g_last_frames = __atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED);
+    g_last_change = g_armed_tick = armGetSystemTick();
+    g_startup_reported = false;
     snap_svc();
     g_armed = true;
 }
@@ -1413,7 +1414,7 @@ void o2n_stall_final(void)
 {
     if (g_prof_open) {
         if (g_prof_on) {
-            prof_stop(__atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED));
+            prof_stop(__atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED));
         }
         O2N_INFO("stall: the freeze profile below was still open at the stop");
         prof_report(g_prof_end - g_base_frames);
@@ -1432,7 +1433,7 @@ void o2n_stall_gap_tick(void)
     if (!g_armed) {
         return;
     }
-    uint32_t f = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
+    uint32_t f = __atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED);
     u64 now = armGetSystemTick();
     if (g_prof_on && f != g_gap_frames) {
         prof_stop(f);
@@ -1491,7 +1492,7 @@ void o2n_stall_tick(void)
         return;
     }
     snap_svc();
-    uint32_t f = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
+    uint32_t f = __atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED);
     u64 now = armGetSystemTick();
     if (f != g_last_frames) {
         uint32_t recent = f - g_last_frames;
@@ -1518,7 +1519,20 @@ void o2n_stall_tick(void)
         }
         return;
     }
-    if (f == g_base_frames || g_reports >= STALL_MAX_REPORTS || g_reports_this_stall >= 2) {
+    if (f == g_base_frames) {
+        if (!g_startup_reported && g_reports < STALL_MAX_REPORTS &&
+            armTicksToNs(now - g_armed_tick) >= STALL_FIRST_NS) {
+            O2N_INFO("stall: startup stall, no game frame presented for %lu s since game entry; "
+                     "report %u",
+                     (unsigned long)(armTicksToNs(now - g_armed_tick) / 1000000000ull),
+                     g_reports + 1);
+            report();
+            g_startup_reported = true;
+            g_reports++;
+        }
+        return;
+    }
+    if (g_reports >= STALL_MAX_REPORTS || g_reports_this_stall >= 2) {
         return;
     }
     uint64_t idle = armTicksToNs(now - g_last_change);

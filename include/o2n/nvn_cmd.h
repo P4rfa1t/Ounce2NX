@@ -64,7 +64,13 @@ typedef struct {
     int64_t copy_image;  /* 0x88 SetCopyImageStride */
     uint32_t drops;      /* 0x90 records dropped for lack of memory */
     uint32_t cb_depth;   /* 0x94 inside the game's memory callback */
+    uint32_t cb_off;     /* 0x98 bit (1 << event): the game turned that callback off */
+    uint32_t cb_skipped; /* 0x9C callbacks not called because they were off */
 } O2nNvnCmd;
+
+/* Memory callbacks not called, in all command buffers, because the game had
+   turned them off (nvnCommandBufferSet{Command,Control}MemoryCallbackEnabled). */
+extern uint32_t g_o2n_nvn_cb_skipped;
 
 _Static_assert(offsetof(O2nNvnCmd, game10) == 0x10, "game-owned bytes");
 /* The game's NVNcommandBuffer: 0xA0 bytes in the NVN headers; a 160-byte
@@ -74,6 +80,10 @@ _Static_assert(sizeof(O2nNvnCmd) <= 0xA0, "NVNcommandBuffer");
 void o2n_nvn_cmd_init(O2nNvnCmd *c, void *dev);
 void o2n_nvn_cmd_set_callback(O2nNvnCmd *c, O2nNvnMemCb cb);
 void o2n_nvn_cmd_set_callback_data(O2nNvnCmd *c, void *data);
+/* The game turns the callback for event (O2N_NVN_OUT_OF_*_MEMORY) on or off.
+   Off, the recorder never calls it for that event: as in NVN, the game keeps
+   the memory topped up itself, and a record that does not fit is dropped. */
+void o2n_nvn_cmd_set_callback_enabled(O2nNvnCmd *c, int event, bool on);
 /* mem is the CPU address of the command memory (pool storage + offset). */
 void o2n_nvn_cmd_add_command(O2nNvnCmd *c, void *mem, size_t size);
 void o2n_nvn_cmd_add_control(O2nNvnCmd *c, void *mem, size_t size);

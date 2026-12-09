@@ -179,23 +179,21 @@ size_t o2n_log_recent(char *out, size_t cols, size_t n)
     return got;
 }
 
-size_t o2n_log_drain(O2nLogSink sink, void *ctx)
+size_t o2n_log_drain(O2nLogSink sink, void *ctx, size_t max_lines)
 {
+    if (!max_lines) {
+        return 0;
+    }
+    uint64_t head = __atomic_load_n(&g_head, __ATOMIC_ACQUIRE);
+    if (head - g_tail > RING_SLOTS) {
+        uint64_t skip = head - g_tail - RING_SLOTS;
+        __atomic_fetch_add(&g_dropped, skip, __ATOMIC_RELAXED);
+        g_tail += skip;
+    }
     size_t lines = 0;
     char buf[sizeof(((Slot *)0)->text)];
-    for (;;) {
+    for (size_t scanned = 0; scanned < max_lines && g_tail != head; scanned++) {
         uint64_t tail = g_tail;
-        uint64_t head = __atomic_load_n(&g_head, __ATOMIC_ACQUIRE);
-        if (tail == head) {
-            break;
-        }
-        if (head - tail > RING_SLOTS) {
-            /* Writers lapped us: skip to the oldest slot that can still be intact. */
-            uint64_t skip = head - tail - RING_SLOTS;
-            __atomic_fetch_add(&g_dropped, skip, __ATOMIC_RELAXED);
-            g_tail = tail + skip;
-            continue;
-        }
         Slot *s = &g_ring[tail & RING_MASK];
         uint64_t seq = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
         if (seq != tail + 1) {

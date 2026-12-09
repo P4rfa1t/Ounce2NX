@@ -214,15 +214,28 @@ typedef struct {
        "ldr:ro" session (and clones). The runtime answers their CMIF
        commands (the aud:u bridge and ldr:ro, below). SESS_PL: its "pl:u"
        session (and clones), whose Switch 2 commands are answered here.
-       SESS_FS: its "fsp-srv" session, whose clones it shares (fs_clone). */
+       SESS_FS and SESS_BSD: the game's fsp-srv and bsd:s/bsd:u sessions,
+       respectively, whose clones it shares. SESS_HID identifies a hid session.
+       SESS_AUD_RENDERER_MANAGER and SESS_AUD_DEVICE distinguish audren:u
+       from the audio device sessions its getters return. */
     uint8_t kind;
-    /* SESS_FS: game references to this session beyond the first, one per
+    /* SESS_FS and SESS_BSD: game references beyond the first, one per
        clone the runtime answered with the same handle. Closing one of them
        drops a reference; only the last close reaches the kernel. */
     uint16_t aliases;
 } Sess;
 
-enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS };
+enum {
+    SESS_PLAIN = 0,
+    SESS_AUD,
+    SESS_RO,
+    SESS_PL,
+    SESS_FS,
+    SESS_AUD_RENDERER_MANAGER,
+    SESS_AUD_DEVICE,
+    SESS_BSD,
+    SESS_HID,
+};
 
 /* Domain objects whose interface is known: roots of known services, the
    objects known getters returned, and the runtime's local objects. Keyed by
@@ -335,7 +348,7 @@ static Sess *find_locked(uint32_t handle)
     return NULL;
 }
 
-void o2n_ipc_name_handle(uint32_t handle, const char *name)
+static void name_handle(uint32_t handle, const char *name, uint8_t kind)
 {
     if (!handle) {
         return;
@@ -348,30 +361,16 @@ void o2n_ipc_name_handle(uint32_t handle, const char *name)
     if (s) {
         s->handle = handle;
         s->domain = 0;
-        s->kind = SESS_PLAIN;
+        s->kind = kind;
         s->aliases = 0;
         o2n_strlcpy(s->name, name, sizeof(s->name));
     }
     o2n_spin_unlock(&g_lock);
 }
 
-static void sess_set_kind(uint32_t handle, uint8_t kind)
+void o2n_ipc_name_handle(uint32_t handle, const char *name)
 {
-    o2n_spin_lock(&g_lock);
-    Sess *s = handle ? find_locked(handle) : NULL;
-    if (s) {
-        s->kind = kind;
-    }
-    o2n_spin_unlock(&g_lock);
-}
-
-static uint8_t sess_kind(uint32_t handle)
-{
-    o2n_spin_lock(&g_lock);
-    const Sess *s = handle ? find_locked(handle) : NULL;
-    uint8_t kind = s ? s->kind : SESS_PLAIN;
-    o2n_spin_unlock(&g_lock);
-    return kind;
+    name_handle(handle, name, SESS_PLAIN);
 }
 
 /* Adds a game reference to the session; false if it is not known or the
@@ -661,6 +660,60 @@ static uint32_t g_xarg_logged; /* bit per k_xarg entry */
 static const char *const k_aud_children[] = {"audin:u", "audout:u", "audren:u"};
 static uint32_t g_aud_logged; /* bit per command */
 
+enum {
+    AUD_GET_DEVICE = 2,
+    AUD_GET_DEVICE_WITH_REVISION = 4,
+    AUD_DEVICE_QUERY_OUTPUT_EVENT = 12,
+    AUD_DEVICE_ACQUIRE_OUTPUT = 17,
+    AUD_DEVICE_RELEASE_OUTPUT = 18,
+};
+
+/* A plain CMIF request with no descriptors or special header. HIPC counts
+   the 16-byte CMIF header, 16 bytes of alignment padding and the arguments. */
+static bool plain_cmif_request(const void *msg, size_t cap, uint32_t words)
+{
+    const uint8_t *b = msg;
+    if (words < 8 || cap < 8 + words * 4) {
+        return false;
+    }
+    uint32_t type = o2n_rd32(b);
+    return (type == 4 || type == 6) && o2n_rd32(b + 4) == words;
+}
+
+static uint32_t g_aud_device_logged;
+
+static bool aud_device_cookie_request(const O2nIpcCall *c, const void *msg, size_t cap)
+{
+    if (!c->req.domain && plain_cmif_request(msg, cap, 10)) {
+        return true;
+    }
+    if (!(__atomic_fetch_or(&g_aud_device_logged, 1u, __ATOMIC_RELAXED) & 1u)) {
+        O2N_INFO("ipc IAudioDevice command %u: unexpected notification request layout; sending it",
+                 c->req.cmd);
+    }
+    return false;
+}
+
+/* NX implements the legacy output event query, while the newer acquire
+   command returns an error. Both replies carry one copy handle and no
+   output data. The new request adds an eight-byte opaque cookie. */
+static void aud_device_acquire(O2nIpcCall *c, void *msg, size_t cap)
+{
+    if (!aud_device_cookie_request(c, msg, cap)) {
+        return;
+    }
+    uint8_t *b = msg;
+    o2n_wr32(b + 4, 8);
+    o2n_wr32(b + 24, AUD_DEVICE_QUERY_OUTPUT_EVENT);
+    o2n_memcpy(b + 32, b + 40, 8); /* keep the trailing alignment padding */
+    c->sent_as = AUD_DEVICE_QUERY_OUTPUT_EVENT;
+    c->arg_changed = true;
+    if (!(__atomic_fetch_or(&g_aud_device_logged, 2u, __ATOMIC_RELAXED) & 2u)) {
+        O2N_INFO("ipc IAudioDevice 17 AcquireAudioOutputDeviceNotification: sent as Switch 1 "
+                 "command 12 QueryAudioDeviceOutputEvent");
+    }
+}
+
 static void sm_rename(O2nIpcCall *c, void *msg, size_t cap)
 {
     O2nIpcMsg m;
@@ -744,6 +797,11 @@ int o2n_ipc_translate(O2nIpcCall *c, void *msg, size_t cap)
 {
     if (c->sm_get && o2n_strcmp(c->sm_name, "aud:u") == 0) {
         sm_rename(c, msg, cap);
+        return -1;
+    }
+    if (c->session_kind == SESS_AUD_DEVICE && c->parsed && c->req.cmif && !c->req.control &&
+        c->req.cmd == AUD_DEVICE_ACQUIRE_OUTPUT) {
+        aud_device_acquire(c, msg, cap);
         return -1;
     }
     aud_revision(c, msg, cap);
@@ -839,16 +897,23 @@ uint32_t o2n_ipc_take_all(uint32_t *out, uint32_t max)
     return n;
 }
 
-void o2n_ipc_handle_name(uint32_t handle, char *out, size_t outsz)
+static uint8_t handle_info(uint32_t handle, char *out, size_t outsz)
 {
     o2n_spin_lock(&g_lock);
     Sess *s = handle ? find_locked(handle) : NULL;
+    uint8_t kind = s ? s->kind : SESS_PLAIN;
     if (s) {
         o2n_strlcpy(out, s->name, outsz);
     } else {
         o2n_snprintf(out, outsz, "h%x", handle);
     }
     o2n_spin_unlock(&g_lock);
+    return kind;
+}
+
+void o2n_ipc_handle_name(uint32_t handle, char *out, size_t outsz)
+{
+    handle_info(handle, out, outsz);
 }
 
 static uint64_t key_of(const char *name, const O2nIpcMsg *req)
@@ -984,10 +1049,13 @@ void o2n_ipc_set_writable(bool (*fn)(uint64_t addr, uint64_t size))
    GetWorkBufferSize with "REv?" returned 0xc0299 (audio, description 1537)
    and the SDK aborted on it. The revision goes out in four words, each
    rewritten here from "REv" to "REV" (only that form, the digit kept):
-   - IAudioRendererManager (the audren:u root) commands 0, 1 and 3
+   - IAudioRendererManager commands 0, 1 and 3
      (OpenAudioRenderer, GetWorkBufferSize, OpenAudioRendererForManual-
      Execution) start with the 0x34-byte renderer parameter, its revision at
      +0x30 (the SDK's GetAudioRendererWorkBufferSize copies it there);
+   - GetAudioDeviceServiceWithRevisionInfo (4) takes a u32 revision, four
+     bytes of padding and the u64 applet resource user ID. The older
+     GetAudioDeviceService (2) takes only the user ID;
    - IAudioRenderer (audren:u:0 and audren:u:3, the objects those open)
      commands 4 and 10, RequestUpdate and RequestUpdateAuto (the same
      request, its buffers passed either way): the update the game sends,
@@ -1002,7 +1070,8 @@ void o2n_ipc_set_writable(bool (*fn)(uint64_t addr, uint64_t size))
 #define AUD_PARAM_REV 0x30u
 #define AUD_UPDATE_HEADER 0x40u
 
-static uint32_t g_aud_rev_logged; /* 1: parameter, 2: update, 4: update not writable */
+/* 1: parameter, 2: update, 4: update not writable, 8: audio device getter */
+static uint32_t g_aud_rev_logged;
 
 static bool aud_rev_fix(uint8_t *p)
 {
@@ -1115,17 +1184,22 @@ static void aud_revision(O2nIpcCall *c, void *msg, size_t cap)
         return;
     }
     uint32_t cmd = c->req.cmd;
-    if (o2n_strcmp(c->name, "audren:u") == 0 && (cmd == 0 || cmd == 1 || cmd == 3)) {
+    if (c->session_kind == SESS_AUD_RENDERER_MANAGER &&
+        (cmd == 0 || cmd == 1 || cmd == 3 || cmd == AUD_GET_DEVICE_WITH_REVISION)) {
+        bool device = cmd == AUD_GET_DEVICE_WITH_REVISION;
+        size_t rev_off = device ? 0 : AUD_PARAM_REV;
         O2nIpcMsg m;
-        if (o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &m) != 0 || !m.payload ||
-            m.payload_size < AUD_PARAM_REV + 4) {
+        if ((device && !plain_cmif_request(msg, cap, 12)) ||
+            o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &m) != 0 || !m.payload ||
+            m.payload_size < rev_off + 4) {
             return;
         }
-        uint8_t *rev = (uint8_t *)msg + (m.payload - (const uint8_t *)msg) + AUD_PARAM_REV;
+        uint8_t *rev = (uint8_t *)msg + (m.payload - (const uint8_t *)msg) + rev_off;
         uint32_t was = o2n_rd32(rev);
         if (aud_rev_fix(rev)) {
             c->arg_changed = true;
-            aud_rev_log(c, 1, "the renderer parameter", was);
+            aud_rev_log(c, device ? 8 : 1,
+                        device ? "the audio device request" : "the renderer parameter", was);
         }
     } else if ((o2n_strcmp(c->name, "audren:u:0") == 0 || o2n_strcmp(c->name, "audren:u:3") == 0) &&
                (cmd == 4 || cmd == 10)) {
@@ -1673,7 +1747,7 @@ void o2n_ipc_begin(O2nIpcCall *c, uint32_t handle, const void *msg, size_t cap)
     o2n_memset(c, 0, sizeof(*c));
     c->handle = handle;
     c->sent_as = -1;
-    o2n_ipc_handle_name(handle, c->name, sizeof(c->name));
+    c->session_kind = handle_info(handle, c->name, sizeof(c->name));
     c->parsed = o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &c->req) == 0;
     if (c->parsed && o2n_strcmp(c->name, "sm:") == 0 && c->req.cmd == 1 &&
         (c->req.tipc || (c->req.cmif && !c->req.control)) && c->req.payload_size >= 8) {
@@ -1829,7 +1903,7 @@ static bool aud_command(O2nIpcCall *c, void *msg, size_t cap)
     if (h) {
         char nm[O2N_IPC_NAME_MAX];
         o2n_snprintf(nm, sizeof(nm), "%s", child);
-        o2n_ipc_name_handle(h, nm);
+        name_handle(h, nm, cmd == 2 ? SESS_AUD_RENDERER_MANAGER : SESS_PLAIN);
     }
     uint32_t bit = 1u << (cmd < 31 ? cmd : 31);
     if (!(__atomic_fetch_or(&g_aud_logged, bit, __ATOMIC_RELAXED) & bit) || result) {
@@ -2311,7 +2385,7 @@ static bool local_command(const O2nIpcCall *c, uint32_t cmd, const void *msg, si
    go through these sessions (the runtime serves fsp-srv 200). A close of a
    shared session, the close request and the CloseHandle that follows,
    drops one reference; the last one closes it for real. */
-static bool fs_clone(O2nIpcCall *c, void *msg, size_t cap)
+static bool shared_clone(O2nIpcCall *c, void *msg, size_t cap, bool bsd)
 {
     uint32_t h = c->handle, refs = 0;
     if (cap < 64 || !sess_alias_add(h, &refs)) {
@@ -2322,10 +2396,9 @@ static bool fs_clone(O2nIpcCall *c, void *msg, size_t cap)
         return false;
     }
     c->local = true;
-    if (first_seen(O2N_IF_NONE, c->req.cmd, 8)) {
-        O2N_INFO("ipc %s: clone (control %u) answered with the same session, so the game holds "
-                 "one fsp-srv session in ams.mitm, not one per clone (%u extra references now)",
-                 c->name, c->req.cmd, refs);
+    if (first_seen(O2N_IF_NONE, c->req.cmd + (bsd ? 16u : 0u), 8)) {
+        O2N_INFO("ipc %s: clone (control %u) shares one %s session (%u extra references now)",
+                 c->name, c->req.cmd, bsd ? "bsdsocket" : "fsp-srv (ams.mitm)", refs);
     }
     return true;
 }
@@ -2424,26 +2497,60 @@ void o2n_ipc_fs_stats(uint64_t *sent, uint64_t *waited, uint32_t *longest_us)
     *longest_us = __atomic_exchange_n(&g_fs_wait_max_us, 0, __ATOMIC_RELAXED);
 }
 
+/* Switch 1 hid closes the session on command 220. The observed request is
+   plain CMIF and expects only a result. Check the wire shape before replying. */
+static bool hid_command(O2nIpcCall *c, void *msg, size_t cap)
+{
+    if (c->req.cmd != 220 || c->req.control || c->req.domain || cap < 8 ||
+        !plain_cmif_request(msg, cap, o2n_rd32((uint8_t *)msg + 4) & 0x3ffu) ||
+        !write_plain_reply(msg, cap, 0, NULL, 0, NULL, 0)) {
+        return false;
+    }
+    c->local = true;
+    if (first_seen(O2N_IF_NONE, 220, 9)) {
+        O2N_INFO("ipc hid command 220: answered locally to keep the session open");
+    }
+    return true;
+}
+
 bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, uint32_t *n_close)
 {
     *n_close = 0;
-    /* The close request of a shared fsp-srv session: the session stays open
-       for the game's other references (fs_clone). */
+    /* Leave a shared FSP or BSD session open for the other game references. */
     if (c->parsed && c->req.type == 2 && sess_aliases(c->handle)) {
         c->local = true;
         c->local_kernel_rc = O2N_IPC_KERNEL_SESSION_CLOSED; /* as a real close ends */
         return true;
     }
-    uint8_t kind = c->parsed && c->req.cmif && !c->req.tipc ? sess_kind(c->handle) : SESS_PLAIN;
+    uint8_t kind = c->parsed && c->req.cmif && !c->req.tipc ? c->session_kind : SESS_PLAIN;
     c->fs = kind == SESS_FS;
-    if (kind == SESS_FS && c->req.control && (c->req.cmd == 2 || c->req.cmd == 4)) {
-        return fs_clone(c, msg, cap);
+    if ((kind == SESS_FS || kind == SESS_BSD) && c->req.control &&
+        (c->req.cmd == 2 || c->req.cmd == 4)) {
+        /* A blocking BSD request can hold up other requests on this session. */
+        return shared_clone(c, msg, cap, kind == SESS_BSD);
+    }
+    if (kind == SESS_HID) {
+        return hid_command(c, msg, cap);
     }
     if (kind == SESS_RO && !c->req.control && !c->req.domain) {
         return ro_command(c, msg, cap);
     }
     if (kind == SESS_PL && !c->req.control && !c->req.domain && c->req.cmd >= 2000) {
         return pl_command(c, msg, cap);
+    }
+    if (kind == SESS_AUD_DEVICE && !c->req.control) {
+        if (c->req.cmd != AUD_DEVICE_RELEASE_OUTPUT || !aud_device_cookie_request(c, msg, cap) ||
+            !write_plain_reply(msg, cap, 0, NULL, 0, NULL, 0)) {
+            return false;
+        }
+        /* The legacy query registers no cookie. The SDK destroys the event
+           and closes its own readable handle after this reply. */
+        c->local = true;
+        if (!(__atomic_fetch_or(&g_aud_device_logged, 4u, __ATOMIC_RELAXED) & 4u)) {
+            O2N_INFO("ipc IAudioDevice 18 ReleaseAudioOutputDeviceNotification: legacy event "
+                     "needs no unregister");
+        }
+        return true;
     }
     if (kind == SESS_AUD) {
         if (c->req.control) {
@@ -2660,26 +2767,41 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
     if (have_resp && result == 0 && resp.num_move > 0 && !c->local) {
         uint32_t h = resp.handles[resp.num_copy < O2N_IPC_MAX_HANDLES ? resp.num_copy : 0];
         if (c->sm_get) {
-            o2n_ipc_name_handle(h, c->sm_name);
+            uint8_t kind = SESS_PLAIN;
             if (c->aud_open) {
-                sess_set_kind(h, SESS_AUD);
+                kind = SESS_AUD;
+            } else if (o2n_strcmp(c->sm_name, "audren:u") == 0) {
+                kind = SESS_AUD_RENDERER_MANAGER;
             } else if (o2n_strcmp(c->sm_name, "ldr:ro") == 0) {
-                sess_set_kind(h, SESS_RO);
+                kind = SESS_RO;
             } else if (o2n_strcmp(c->sm_name, "pl:u") == 0) {
-                sess_set_kind(h, SESS_PL);
+                kind = SESS_PL;
             } else if (o2n_strcmp(c->sm_name, "fsp-srv") == 0) {
-                sess_set_kind(h, SESS_FS);
+                kind = SESS_FS;
+            } else if (o2n_strcmp(c->sm_name, "bsd:s") == 0 ||
+                       o2n_strcmp(c->sm_name, "bsd:u") == 0) {
+                kind = SESS_BSD;
+            } else if (o2n_strcmp(c->sm_name, "hid") == 0) {
+                kind = SESS_HID;
             }
+            name_handle(h, c->sm_name, kind);
         } else if (!resp.domain) {
             char sub[O2N_IPC_NAME_MAX];
             o2n_snprintf(sub, sizeof(sub), "%s:%u", c->name, c->req.cmd);
-            o2n_ipc_name_handle(h, sub);
             /* CloneCurrentObject (2) and CloneCurrentObjectEx (4). */
-            if (c->req.control && (c->req.cmd == 2 || c->req.cmd == 4)) {
+            bool clone = c->req.control && (c->req.cmd == 2 || c->req.cmd == 4);
+            uint8_t kind = SESS_PLAIN;
+            if (clone) {
+                kind = c->session_kind;
+            } else if (c->session_kind == SESS_AUD_RENDERER_MANAGER && c->req.cmif &&
+                       !c->req.control && !c->req.domain && resp.num_copy == 0 &&
+                       resp.num_move == 1 &&
+                       (c->req.cmd == AUD_GET_DEVICE || c->req.cmd == AUD_GET_DEVICE_WITH_REVISION)) {
+                kind = SESS_AUD_DEVICE;
+            }
+            name_handle(h, sub, kind);
+            if (clone) {
                 domain_share(c->handle, h);
-                if (sess_kind(c->handle) != SESS_PLAIN) {
-                    sess_set_kind(h, sess_kind(c->handle));
-                }
             }
         }
     }

@@ -15,8 +15,8 @@
  * does the work of the hooks in gfx.c that needs libnx (nvdrv, vi, binder).
  *
  * Two layers, because of a hardware measurement (run 10): libnx's default
- * window (the managed layer libnx creates through the runtime's own am
- * session at startup) refused its first buffer after the runtime closed that
+ * window (a managed layer created on demand through the runtime's own am
+ * session) refused its first buffer after the runtime closed that
  * am session at game entry (libnx BadInput from the buffer queue).
  *  - Boot: the default window, used only before the runtime's am session
  *    closes.
@@ -45,11 +45,57 @@
 
 static Framebuffer g_boot_fb;
 static Framebuffer g_game_fb;
+static bool g_boot_fb_up;
+static bool g_game_fb_up;
+static Mutex g_boot_win_lock;
+static bool g_boot_win_up;
+static bool g_win_vi_init;
 static NWindow g_game_win;
 static ViLayer g_game_layer;
+static bool g_game_win_taken; /* the active or parked swapchain owns the producer */
+static bool g_display_closed;
 static Framebuffer *g_cur; /* where SHOW presents */
 static u64 g_aruid;
 static Thread g_thread;
+
+void __real___nx_win_init(void);
+void __real___nx_win_exit(void);
+
+void __wrap___nx_win_init(void)
+{
+    Result rc = viInitialize(ViServiceType_Application);
+    if (R_FAILED(rc)) {
+        diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_BadGfxInit));
+    }
+    g_win_vi_init = true;
+}
+
+bool o2n_gfx_ensure_boot_window(void)
+{
+    mutexLock(&g_boot_win_lock);
+    bool ready = g_win_vi_init && serviceIsActive(appletGetServiceSession_SelfController());
+    if (ready && !g_boot_win_up) {
+        /* libnx opens the window and takes a second reference to VI. */
+        __real___nx_win_init();
+        g_boot_win_up = true;
+    }
+    mutexUnlock(&g_boot_win_lock);
+    return ready;
+}
+
+void __wrap___nx_win_exit(void)
+{
+    mutexLock(&g_boot_win_lock);
+    if (g_boot_win_up) {
+        __real___nx_win_exit();
+        g_boot_win_up = false;
+    }
+    if (g_win_vi_init) {
+        viExit();
+        g_win_vi_init = false;
+    }
+    mutexUnlock(&g_boot_win_lock);
+}
 
 /* One solid frame. Every pixel has the same value, so the buffer's
    block-linear layout does not matter. */
@@ -72,9 +118,30 @@ static Result present_solid(Framebuffer *fb, uint32_t rgba)
    milliseconds: a moving picture shows that every frame reaches the screen. */
 static Result show(uint32_t rgb, uint32_t ms)
 {
-    if (!g_cur) {
+    if (g_display_closed || g_game_win_taken) {
         return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
     }
+    bool game = g_game_layer.initialized && nwindowIsValid(&g_game_win);
+    if (!game && !o2n_gfx_ensure_boot_window()) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
+    Framebuffer *fb = game ? &g_game_fb : &g_boot_fb;
+    bool *up = game ? &g_game_fb_up : &g_boot_fb_up;
+    const char *layer = game ? "game" : "boot";
+    if (!*up) {
+        NWindow *win = game ? &g_game_win : nwindowGetDefault();
+        if (!nwindowIsValid(win)) {
+            return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+        }
+        Result rc = framebufferCreate(fb, win, FB_WIDTH, FB_HEIGHT, PIXEL_FORMAT_RGBA_8888,
+                                      FB_COUNT);
+        if (R_FAILED(rc)) {
+            O2N_ERR("gfx: framebuffer on the %s layer: 0x%x", layer, rc);
+            return rc;
+        }
+        *up = true;
+    }
+    g_cur = fb;
     u64 start = armGetSystemTick();
     u32 frames = 0;
     Result rc = 0;
@@ -94,8 +161,7 @@ static Result show(uint32_t rgb, uint32_t ms)
             break;
         }
     }
-    O2N_INFO("gfx: colour %06x on the %s layer: %u frames in %lu ms, result 0x%x", rgb,
-             g_cur == &g_boot_fb ? "boot" : "game", frames,
+    O2N_INFO("gfx: colour %06x on the %s layer: %u frames in %lu ms, result 0x%x", rgb, layer, frames,
              (unsigned long)(armTicksToNs(armGetSystemTick() - start) / 1000000ULL), rc);
     return rc;
 }
@@ -167,8 +233,13 @@ static void record_start(void)
    runtime's window. */
 static Result open_game_layer(void)
 {
-    if (g_cur == &g_game_fb) {
-        return 0;
+    if (g_display_closed) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
+    if (g_game_layer.initialized) {
+        return g_game_layer.igbp_binder_obj_id != UINT32_MAX
+                   ? 0
+                   : MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
     record_start();
     uint32_t handle, object;
@@ -203,55 +274,147 @@ static Result open_game_layer(void)
     if (R_FAILED(rc)) {
         return rc;
     }
+    g_game_layer.layer_id = layer_id;
+    g_game_layer.initialized = true;
+    g_game_layer.igbp_binder_obj_id = UINT32_MAX;
     const ParcelHeader *hdr = (const ParcelHeader *)parcel;
-    if (parcel_size > sizeof(parcel) || hdr->payload_off > parcel_size ||
-        hdr->payload_off + hdr->payload_size > parcel_size || hdr->payload_size < 12) {
+    if (parcel_size < sizeof(*hdr) || parcel_size > sizeof(parcel) ||
+        hdr->payload_off > parcel_size || hdr->payload_size > parcel_size - hdr->payload_off ||
+        hdr->payload_size < 12 || (hdr->payload_off & 3)) {
         O2N_ERR("gfx: OpenLayer returned a bad parcel");
+        viCloseLayer(&g_game_layer);
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
     const u32 *payload = (const u32 *)(parcel + hdr->payload_off);
-    memset(&g_game_layer, 0, sizeof(g_game_layer));
-    g_game_layer.layer_id = layer_id;
     g_game_layer.igbp_binder_obj_id = payload[2];
-    g_game_layer.initialized = true;
 
     rc = viSetLayerScalingMode(&g_game_layer, ViScalingMode_FitToLayer);
     if (R_FAILED(rc)) {
         O2N_INFO("gfx: SetLayerScalingMode: 0x%x (continuing)", rc);
     }
+    O2N_INFO("gfx: game layer %lu open (binder %u), uptime %lu ms",
+             (unsigned long)layer_id, payload[2], uptime_ms());
     rc = nwindowCreateFromLayer(&g_game_win, &g_game_layer);
     if (R_FAILED(rc)) {
         O2N_ERR("gfx: window on the game layer (binder %u): 0x%x", payload[2], rc);
+        viCloseLayer(&g_game_layer);
         return rc;
     }
-    rc = framebufferCreate(&g_game_fb, &g_game_win, FB_WIDTH, FB_HEIGHT, PIXEL_FORMAT_RGBA_8888,
-                           FB_COUNT);
-    if (R_FAILED(rc)) {
-        O2N_ERR("gfx: framebuffer on the game layer: 0x%x", rc);
-        nwindowClose(&g_game_win);
-        return rc;
-    }
-    g_cur = &g_game_fb;
-    g_o2n_gfx.window = &g_game_win;
-    O2N_INFO("gfx: game layer %lu open (binder %u), %ux%u framebuffer x%u, uptime %lu ms",
-             (unsigned long)layer_id, payload[2], FB_WIDTH, FB_HEIGHT, FB_COUNT, uptime_ms());
+    /* The guest gets this address as an opaque handle, even between swapchains. */
+    __atomic_store_n(&g_o2n_gfx.window, &g_game_win, __ATOMIC_RELEASE);
     return 0;
+}
+
+static void reset_game_window_state(void)
+{
+    if (!nwindowIsValid(&g_game_win)) {
+        return;
+    }
+    Result rc = nwindowReleaseBuffers(&g_game_win);
+    if (R_FAILED(rc)) {
+        O2N_INFO("gfx: releasing game window buffers: 0x%x", rc);
+    }
+    /* libnx 4.12.0's nwindowReleaseBuffers clears format to 0 instead of the
+       ~0U sentinel nwindowCreate uses to adopt the next buffer's format.
+       Never call nwindowClose between swapchains: nwindowClose closes the
+       VI layer's binder and makes a later nwindowCreateFromLayer fail with
+       LibnxError_BadInput (0x1759). */
+    if (!g_game_win.is_connected && g_game_win.slots_configured == 0) {
+        g_game_win.format = ~0u;
+    }
+    nwindowSetTransform(&g_game_win, 0);
+    nwindowSetCrop(&g_game_win, 0, 0, 0, 0);
 }
 
 void *o2n_gfx_take_window(void)
 {
-    if (g_cur != &g_game_fb && R_FAILED(open_game_layer())) {
+    if (g_game_win_taken || R_FAILED(open_game_layer())) {
         return NULL;
     }
-    if (g_cur == &g_game_fb) {
+    if (g_game_fb_up) {
         framebufferClose(&g_game_fb);
+        g_game_fb_up = false;
         g_cur = NULL;
-        g_o2n_gfx.nvn_window = true;
-        O2N_INFO("gfx: the game layer's framebuffer is closed; NVN presents on it from now on "
-                 "(uptime %lu ms)",
-                 uptime_ms());
     }
+    if (!nwindowIsValid(&g_game_win)) {
+        Result rc = nwindowCreateFromLayer(&g_game_win, &g_game_layer);
+        if (R_FAILED(rc)) {
+            O2N_INFO("gfx: opening the game layer's native window: 0x%x", rc);
+            return NULL;
+        }
+    }
+    reset_game_window_state();
+    static bool took_window, told_reopen;
+    if (!took_window) {
+        O2N_INFO("gfx: NVN took over game layer %lu, uptime %lu ms",
+                 (unsigned long)g_game_layer.layer_id, uptime_ms());
+        took_window = true;
+    } else if (!told_reopen) {
+        O2N_INFO("gfx: reused the native window on cached game layer %lu",
+                 (unsigned long)g_game_layer.layer_id);
+        told_reopen = true;
+    }
+    g_game_win_taken = true;
     return &g_game_win;
+}
+
+uint64_t o2n_gfx_game_layer_id(const void *window)
+{
+    if (g_display_closed || !g_game_win_taken || !g_game_layer.initialized ||
+        window != &g_game_win || !nwindowIsValid(&g_game_win) || !g_game_win.is_connected) {
+        return 0;
+    }
+    return g_game_layer.layer_id;
+}
+
+void o2n_gfx_set_window_active(bool active)
+{
+    __atomic_store_n(&g_o2n_gfx.nvn_window, active, __ATOMIC_RELAXED);
+}
+
+void o2n_gfx_release_window(void)
+{
+    /* The service thread has destroyed the swapchain; keep g_game_win's
+       binder alive so a subsequent swapchain can reuse the same NWindow. */
+    reset_game_window_state();
+    g_game_win_taken = false;
+    o2n_gfx_set_window_active(false);
+}
+
+static uint32_t close_display(void *arg)
+{
+    (void)arg;
+    g_display_closed = true;
+    if (!o2n_nvn_close_windows()) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    if (g_game_fb_up) {
+        framebufferClose(&g_game_fb);
+        g_game_fb_up = false;
+    }
+    if (g_boot_fb_up) {
+        framebufferClose(&g_boot_fb);
+        g_boot_fb_up = false;
+    }
+    g_cur = NULL;
+    if (g_game_win_taken) {
+        o2n_gfx_release_window();
+    }
+    if (nwindowIsValid(&g_game_win)) {
+        nwindowClose(&g_game_win);
+    }
+    __atomic_store_n(&g_o2n_gfx.window, NULL, __ATOMIC_RELEASE);
+    return g_game_layer.initialized ? viCloseLayer(&g_game_layer) : 0;
+}
+
+void o2n_gfx_close_display(void)
+{
+    if (o2n_gfx_service_handle() && !o2n_gfx_stuck()) {
+        uint32_t rc = o2n_gfx_run(close_display, NULL, 2000);
+        if (rc) {
+            O2N_INFO("gfx: display cleanup returned 0x%x", rc);
+        }
+    }
 }
 
 static Result serve(uint32_t op, const uint64_t a[2])
@@ -279,7 +442,8 @@ static void service_main(void *arg)
 {
     (void)arg;
     for (;;) {
-        bool overlay = g_o2n_gfx.nvn_window && g_o2n_gfx.overlay;
+        bool overlay = __atomic_load_n(&g_o2n_gfx.nvn_window, __ATOMIC_RELAXED) &&
+                       g_o2n_gfx.overlay;
         uint32_t bell = o2n_gfx_bell();
         uint64_t a[2];
         uint32_t seq;
@@ -410,17 +574,6 @@ bool o2n_gfx_service_start(void)
         O2N_ERR("gfx: nv services: 0x%x; no graphics", rc);
         return false;
     }
-    NWindow *win = nwindowGetDefault();
-    if (!nwindowIsValid(win)) {
-        O2N_ERR("gfx: libnx has no default window; no graphics");
-        return false;
-    }
-    rc = framebufferCreate(&g_boot_fb, win, FB_WIDTH, FB_HEIGHT, PIXEL_FORMAT_RGBA_8888,
-                           FB_COUNT);
-    if (R_FAILED(rc)) {
-        O2N_ERR("gfx: framebuffer on the default window: 0x%x; no graphics", rc);
-        return false;
-    }
     rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, SERVICE_PRIORITY,
                       SERVICE_CORE);
     if (R_SUCCEEDED(rc)) {
@@ -437,14 +590,10 @@ bool o2n_gfx_service_start(void)
     }
     if (R_FAILED(rc)) {
         O2N_ERR("gfx: service thread: 0x%x; no graphics", rc);
-        framebufferClose(&g_boot_fb);
         return false;
     }
-    g_cur = &g_boot_fb;
     __atomic_store_n(&g_o2n_gfx.ready, true, __ATOMIC_RELEASE);
-    O2N_INFO("gfx: aruid 0x%lx; %ux%u framebuffer x%u on the boot layer (%u bytes each), "
-             "service thread up (priority %d, cores 0x%x)",
-             (unsigned long)g_aruid, FB_WIDTH, FB_HEIGHT, FB_COUNT, g_boot_fb.fb_size,
-             SERVICE_PRIORITY, SERVICE_CORE_MASK);
+    O2N_INFO("gfx: service thread up (aruid 0x%lx, priority %d, cores 0x%x)",
+             (unsigned long)g_aruid, SERVICE_PRIORITY, SERVICE_CORE_MASK);
     return true;
 }

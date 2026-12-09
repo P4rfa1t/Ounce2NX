@@ -42,6 +42,7 @@ typedef struct {
     bool ready;      /* service thread up and the framebuffer configured */
     void *window;    /* NWindow of the game's layer, once open */
     uint32_t frames; /* frames presented so far (service thread) */
+    uint32_t game_frames; /* guest NVN frames presented (service thread) */
     bool overlay;        /* overlay setting: status strip over the game's picture */
     uint32_t fps_limit;  /* fps_limit setting: presents a second at most, 0 = off */
     uint32_t docked_output; /* docked_output setting: 1080 or 720 */
@@ -68,7 +69,7 @@ typedef struct {
        time holds k steps and one draw; this is one step and its draw. */
     uint64_t present_show_cpu;
     uint64_t present_tid; /* the thread ID of the game thread that presents */
-    bool nvn_window;     /* NVN presents on the game layer (service thread) */
+    bool nvn_window;     /* an active guest window presents on the game layer */
 } O2nGfxRuntime;
 
 extern O2nGfxRuntime g_o2n_gfx;
@@ -123,10 +124,24 @@ bool o2n_gfx_service_start(void);
 /* Service thread: the game layer's NWindow for an NVN swapchain. Opens the
    layer if needed and closes the runtime's framebuffer on it (solid colour
    frames stop working on that layer). NULL if there is no game layer. */
-void *o2n_gfx_take_window(void);
+bool o2n_gfx_ensure_boot_window(void); /* launcher or service thread, before appletExit */
+void *o2n_gfx_take_window(void); /* service thread: reserve the game window for a swapchain */
+uint64_t o2n_gfx_game_layer_id(const void *window); /* service thread: live swapchain layer */
+void o2n_gfx_set_window_active(bool active); /* service thread: retains the reservation */
+void o2n_gfx_release_window(void); /* service thread, after swapchain destruction */
+void o2n_gfx_close_display(void); /* supervisor, before leaving */
+bool o2n_nvn_close_windows(void); /* service thread, during display cleanup */
 /* The runtime's function for an NVN name (nvn.c), or NULL. */
 void *o2n_nvn_lookup(const char *name);
 unsigned o2n_nvn_implemented(void);
+struct NvnNativeImage;
+struct NvnNativeImageBuilder;
+struct NvnTex;
+bool o2n_nvn_native_image_initialize(struct NvnNativeImage *image,
+                                     const struct NvnNativeImageBuilder *builder);
+void o2n_nvn_native_image_finalize(struct NvnNativeImage *image);
+bool o2n_nvn_texture_initialize_from_native_image(struct NvnTex *tex,
+                                                  struct NvnNativeImage *image);
 /* The game's folder on the card (for the shader pack); boot, before entry. */
 void o2n_nvn_set_game_dir(const char *dir);
 /* That folder ("" before boot set it). */
@@ -158,6 +173,7 @@ void o2n_nvn_pkg_status(bool final);
    made there (textures by size, buffers); then the rest of lazy memory.
    Supervisor thread: at each status tick and once at the stop. */
 void o2n_nvn_mem_status(bool final);
+void o2n_nvn_s2_report(void); /* runtime threads */
 /* For a memory reclaim: fn(ctx, addr, size) for the CPU memory of every NVN
    memory pool. Any thread; reads the pool table without the service (pool
    set-up and teardown are rare, and a reclaim checks every page with the

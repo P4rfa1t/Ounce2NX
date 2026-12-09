@@ -266,10 +266,33 @@ typedef struct {
 } NvnTexBuilder;
 _Static_assert(sizeof(NvnTexBuilder) <= 96, "NVNtextureBuilder");
 
+/* NVNnativeImageBuilder's fields occupy exactly 20 bytes in the SDK. */
+#pragma pack(push, 4)
+typedef struct NvnNativeImageBuilder {
+    void *dev;
+    uint32_t handle;
+    uint32_t perm;
+    uint32_t format;
+} NvnNativeImageBuilder;
+#pragma pack(pop)
+_Static_assert(offsetof(NvnNativeImageBuilder, dev) == 0x00, "NVNnativeImageBuilder device");
+_Static_assert(offsetof(NvnNativeImageBuilder, handle) == 0x08, "NVNnativeImageBuilder handle");
+_Static_assert(offsetof(NvnNativeImageBuilder, perm) == 0x0C, "NVNnativeImageBuilder permission");
+_Static_assert(offsetof(NvnNativeImageBuilder, format) == 0x10, "NVNnativeImageBuilder format");
+_Static_assert(sizeof(NvnNativeImageBuilder) == 0x14, "NVNnativeImageBuilder size");
+
+#define NVN_NIMG_MAGIC NVN_MAGIC('O', 'N', 'I', 'M')
+typedef struct NvnNativeImage {
+    uint32_t magic;
+    uint32_t handle;
+    uint32_t format;
+} NvnNativeImage;
+_Static_assert(sizeof(NvnNativeImage) <= 0x1A0, "NVNnativeImage");
+
 /* NVNtexture: 0x80 bytes in newer SDKs. The DkImage (also 0x80) is in the
    texture table. */
 #define NVN_TEX_MAGIC NVN_MAGIC('O', 'T', 'E', 'X')
-typedef struct {
+typedef struct NvnTex {
     uint32_t magic;
     uint32_t slot; /* 1-based index into the texture table */
     uint32_t flags, target, format;

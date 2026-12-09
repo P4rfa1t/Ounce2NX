@@ -649,6 +649,103 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
     return more;
 }
 
+typedef struct {
+    uint32_t handles[O2N_GATE_MAX_THREADS];
+    bool paused[O2N_GATE_MAX_THREADS];
+    uint32_t count;
+} PausedGame;
+
+/* With o2n_pause_lock held. Even on failure the caller resumes the threads
+   this pause acquired. */
+static Result pause_game(PausedGame *game)
+{
+    game->count = o2n_gate_threads(game->handles, O2N_GATE_MAX_THREADS);
+    Result failure = 0;
+    u64 self = 0;
+    svcGetThreadId(&self, CUR_THREAD_HANDLE);
+    for (uint32_t i = 0; i < game->count; i++) {
+        Handle handle = game->handles[i];
+        u64 tid = 0;
+        game->paused[i] = false;
+        if (R_SUCCEEDED(svcGetThreadId(&tid, handle)) && tid == self) {
+            failure = UINT32_MAX; /* a game thread cannot pause the game */
+            continue;
+        }
+        Result rc = svcSetThreadActivity(handle, ThreadActivity_Paused);
+        game->paused[i] = R_SUCCEEDED(rc);
+        if (game->paused[i] || rc == KERNELRESULT(InvalidHandle)) {
+            continue; /* a closed handle: the thread exited */
+        }
+        /* A thread that has exited (its handle is signalled) cannot be
+           paused, and does not run; anything else (a thread not started yet,
+           or paused by someone else) stops the pass. */
+        s32 idx = -1;
+        if (R_FAILED(svcWaitSynchronization(&idx, &handle, 1, 0))) {
+            failure = rc;
+        }
+    }
+    return failure;
+}
+
+static void resume_game(const PausedGame *game)
+{
+    for (uint32_t i = 0; i < game->count; i++) {
+        if (game->paused[i]) {
+            svcSetThreadActivity(game->handles[i], ThreadActivity_Runnable);
+        }
+    }
+}
+
+static void check_pool_hold(void *ctx, uint64_t addr, uint64_t size)
+{
+    Run *range = ctx;
+    if (size && addr < range->addr + range->size &&
+        (addr >= range->addr || size > range->addr - addr)) {
+        range->size = 0;
+    }
+}
+
+uint64_t o2n_reclaim_pool_zeros(uint64_t addr, uint64_t size)
+{
+    O2nCommit *c = &g_o2n_commit;
+    if (!g_ready || !size || size > UINT64_MAX - addr || !o2n_commit_inside(c, addr) ||
+        !o2n_commit_inside(c, addr + size - 1)) {
+        return 0;
+    }
+    uint64_t chunk = UINT64_C(1) << c->shift;
+    uint64_t end = (addr + size) & ~(chunk - 1);
+    uint64_t at = (addr + chunk - 1) & ~(chunk - 1);
+    uint64_t got = 0;
+    while (at < end && resource_left() > RECLAIM_RESOURCE_SPARE) {
+        o2n_pause_lock();
+        u64 t0 = armGetSystemTick();
+        PausedGame game;
+        bool ok = R_SUCCEEDED(pause_game(&game));
+        uint32_t handles[O2N_GATE_MAX_THREADS];
+        uint32_t count = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
+        /* A thread created while the earlier handles were being paused
+           would be free to write into the pool. */
+        Run range = {at, end - at};
+        ok = ok && count == game.count &&
+             !memcmp(handles, game.handles, count * sizeof(handles[0])) &&
+             o2n_gate_inflight(check_pool_hold, &range) && range.size;
+        if (ok) {
+            do {
+                if (o2n_commit_reclaim(c, at, chunk, &k_ops) == O2N_RECLAIM_DONE) {
+                    got += chunk;
+                }
+                at += chunk;
+            } while (at < end && armTicksToNs(armGetSystemTick() - t0) < RECLAIM_BG_PAUSE_NS);
+        }
+        resume_game(&game);
+        o2n_pause_unlock();
+        if (!ok) {
+            break;
+        }
+    }
+    return got;
+}
+
 /* One pause: the game's threads stopped, the runs from *next on reclaimed
    until the time is up or want is met (kept: the data finalized pools left
    instead, 1 without the reused runs and 2 with them, *more as kept_batch
@@ -657,35 +754,13 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
 static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_ns, int kept,
                   int *more)
 {
-    uint32_t handles[O2N_GATE_MAX_THREADS];
-    bool paused[O2N_GATE_MAX_THREADS];
-    uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
-    bool ok = true;
-    u64 self = 0;
-    svcGetThreadId(&self, CUR_THREAD_HANDLE);
     o2n_pause_lock();
     u64 t0 = armGetSystemTick();
-    for (uint32_t i = 0; i < n; i++) {
-        u64 tid = 0;
-        paused[i] = false;
-        if (R_SUCCEEDED(svcGetThreadId(&tid, handles[i])) && tid == self) {
-            g_stat.last_rc = 0xffffffff; /* a game thread cannot pause the game */
-            ok = false;
-            continue;
-        }
-        Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
-        paused[i] = R_SUCCEEDED(rc);
-        if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
-            continue; /* a closed handle: the thread exited */
-        }
-        /* A thread that has exited (its handle is signalled) cannot be
-           paused, and does not run; anything else (a thread not started yet,
-           or paused by someone else) stops the pass. */
-        s32 idx = -1;
-        if (R_FAILED(svcWaitSynchronization(&idx, &handles[i], 1, 0))) {
-            g_stat.last_rc = rc;
-            ok = false;
-        }
+    PausedGame game;
+    Result rc = pause_game(&game);
+    bool ok = R_SUCCEEDED(rc);
+    if (!ok) {
+        g_stat.last_rc = rc;
     }
     bool own_ok = false;
     if (ok) {
@@ -767,11 +842,7 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
             }
         }
     }
-    for (uint32_t i = 0; i < n; i++) {
-        if (paused[i]) {
-            svcSetThreadActivity(handles[i], ThreadActivity_Runnable);
-        }
-    }
+    resume_game(&game);
     uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
     o2n_pause_unlock();
     __atomic_add_fetch(&g_stat.pause_ns_total, ns, __ATOMIC_RELAXED);

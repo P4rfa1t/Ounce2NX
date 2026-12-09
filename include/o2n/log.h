@@ -5,7 +5,7 @@
  *
  * Any thread may log, including game threads inside the SVC gate: the writer
  * reserves a slot with one atomic add and never blocks or allocates. A single
- * consumer (the launcher's main thread) drains the ring to a file. If writers
+ * consumer drains the ring to a file. If writers
  * lap the consumer, the oldest lines are dropped and counted.
  */
 
@@ -37,8 +37,9 @@ void o2n_log_raw(const char *text, size_t len);
 
 typedef void (*O2nLogSink)(void *ctx, const char *line, size_t len);
 
-/* Single consumer. Returns the number of lines passed to the sink. */
-size_t o2n_log_drain(O2nLogSink sink, void *ctx);
+/* Single consumer. Examine at most max_lines from the entry snapshot, after
+   skipping any already overwritten records. Return the lines passed to sink. */
+size_t o2n_log_drain(O2nLogSink sink, void *ctx, size_t max_lines);
 
 /* Copies up to n of the newest committed lines, oldest first, into out
    (n strings of cols bytes each, cut to cols - 1 and NUL-terminated),

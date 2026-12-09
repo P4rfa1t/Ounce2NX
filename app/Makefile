@@ -32,8 +32,9 @@ APP_TITLE   := Ounce2NX game runtime
 # a refused submission (src/runtime/nvn_dk.c), which deko3d does not report.
 # deko3d's memory block destroy is wrapped to note the GPU range that goes,
 # for the GPU fault report (nvn_dk.c).
+# Keep libnx's VI session from startup and open its window only on demand.
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
-                 -Wl,--wrap=dkMemBlockDestroy
+                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=__nx_win_init -Wl,--wrap=__nx_win_exit
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
 # graphics self-test's own shaders.

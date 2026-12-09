@@ -7,6 +7,7 @@
 
 #include "o2n/boot.h"
 #include "o2n/config.h"
+#include "o2n/gfx.h"
 #include "o2n/loader.h"
 #include "o2n/log.h"
 #include "o2n/util.h"
@@ -45,6 +46,9 @@ static void release_display(void)
 static void message_screen(const char *title, const char *text)
 {
     if (!g_console_up) {
+        if (!o2n_gfx_ensure_boot_window()) {
+            return;
+        }
         consoleInit(NULL);
         g_console_up = true;
     }

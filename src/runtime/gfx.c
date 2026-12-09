@@ -314,13 +314,24 @@ enum {
     H_NV_INIT_CHECK,
     H_VI_BUFFER_MAX,
     H_VI_SWAP_EXT,
+    H_VI_SWAP_EXT_CLEAR,
+    H_VI_HDR_GAMUT,
+    H_VI_HDR_TONEMAP,
+    H_VI_HDR_STATUS,
+    H_VI_HDR_PAPER_WHITE,
+    H_VI_VRR_SUPPORTED,
     H_IMPLEMENTED,
 };
+
+_Static_assert(H_IMPLEMENTED <= 64, "implemented hooks must fit in the first-call mask");
 
 static uint64_t g_called;
 
 static bool first_call(uint32_t idx)
 {
+    if (idx >= H_IMPLEMENTED) {
+        return false;
+    }
     uint64_t bit = 1ULL << idx;
     return !(__atomic_fetch_or(&g_called, bit, __ATOMIC_RELAXED) & bit);
 }
@@ -348,27 +359,6 @@ static uint32_t open_layer(const char *from)
         O2N_ERR("gfx: opening the game layer (for %s): 0x%x", from, rc);
     }
     return rc;
-}
-
-/* The game's layer gets its first frame once, from the first hook that
-   reaches the service thread: one black frame, so the layer has shown a
-   buffer before NVN takes its window, as on every hardware run so far. */
-static bool g_hook_colour_shown;
-
-static void show_hook_colour(const char *from)
-{
-    bool expected = false;
-    if (!__atomic_compare_exchange_n(&g_hook_colour_shown, &expected, true, false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        return;
-    }
-    if (open_layer(from) != 0) {
-        return;
-    }
-    uint32_t rc = o2n_gfx_call(O2N_GFX_OP_SHOW, 0x000000u, 0, O2N_GFX_SHOW_TIMEOUT_MS);
-    if (rc) {
-        O2N_ERR("gfx: first frame on the game layer (from %s): 0x%x", from, rc);
-    }
 }
 
 /* --- nv -------------------------------------------------------------------- */
@@ -501,7 +491,9 @@ static void *hk_nvn_bootstrap_loader(const char *name)
 {
     FIRST_CALL(H_NVN_BOOTSTRAP);
     O2N_INFO("nvnBootstrapLoader(\"%.63s\")", name ? name : "(null)");
-    show_hook_colour("nvnBootstrapLoader");
+    if (!__atomic_load_n(&g_o2n_gfx.window, __ATOMIC_ACQUIRE)) {
+        open_layer("nvnBootstrapLoader");
+    }
     if (!name) {
         return NULL;
     }
@@ -646,7 +638,6 @@ static uint32_t hk_vi_create_layer(void **out, void *display)
         return rc;
     }
     O2N_INFO("nn::vi::CreateLayer: the application's Switch 1 layer");
-    show_hook_colour("nn::vi::CreateLayer");
     *out = &g_layer;
     return 0;
 }
@@ -658,6 +649,8 @@ static void hk_vi_destroy_layer(void *layer)
         O2N_ERR("nn::vi::DestroyLayer(0x%lx): not a layer", (unsigned long)(uintptr_t)layer);
         return;
     }
+    /* Release the guest's layer token. NVN may still own the producer, and
+       AM reuses this managed layer across guest CreateLayer/DestroyLayer. */
     __atomic_store_n(&g_layer_taken, false, __ATOMIC_RELEASE);
     O2N_INFO("nn::vi::DestroyLayer");
 }
@@ -670,8 +663,11 @@ static uint32_t hk_vi_get_native_window(void **out, void *layer)
     if (!out || layer != &g_layer || !g_layer_taken) {
         return RC_BAD_INPUT;
     }
-    *out = g_o2n_gfx.window;
-    O2N_INFO("nn::vi::GetNativeWindow: 0x%lx", (unsigned long)(uintptr_t)g_o2n_gfx.window);
+    *out = __atomic_load_n(&g_o2n_gfx.window, __ATOMIC_ACQUIRE);
+    if (!*out) {
+        return RC_NOT_INITIALIZED;
+    }
+    O2N_INFO("nn::vi::GetNativeWindow: 0x%lx", (unsigned long)(uintptr_t)*out);
     return 0;
 }
 
@@ -727,6 +723,73 @@ static void hk_vi_hdr_standard(void *layer, uint16_t a, uint16_t b)
     }
 }
 
+/* The runtime paces presents and uses its own layer and display handles.
+   Answer these calls locally with the Switch 1's SDR and fixed refresh. */
+static uint32_t hk_vi_swap_ext_clear(void *layer)
+{
+    if (first_call(H_VI_SWAP_EXT_CLEAR)) {
+        O2N_INFO("nn::vi::ClearLayerExtendedSwapInterval(%s): runtime pacing stays active",
+                 layer == &g_layer ? "the game's layer" : "another layer");
+    }
+    return 0;
+}
+
+static void hk_vi_hdr_gamut(void *layer, uint8_t gamut)
+{
+    if (first_call(H_VI_HDR_GAMUT)) {
+        O2N_INFO("nn::vi::SetLayerNextHdrContentGamutMetadata(%u): ignored for SDR output",
+                 (unsigned)gamut);
+    }
+}
+
+static void hk_vi_hdr_tonemap(void *layer, uint8_t mapping)
+{
+    if (first_call(H_VI_HDR_TONEMAP)) {
+        O2N_INFO("nn::vi::SetLayerNextHdrToSdrToneMappingMetadata(%u): ignored for SDR output",
+                 (unsigned)mapping);
+    }
+}
+
+static uint32_t hk_vi_hdr_status(bool *hdr, int32_t *format, uint16_t *luminance,
+                                const void *display)
+{
+    if (hdr) {
+        *hdr = false;
+    }
+    if (format) {
+        *format = 0;
+    }
+    if (luminance) {
+        *luminance = 0;
+    }
+    if (first_call(H_VI_HDR_STATUS)) {
+        O2N_INFO("nn::vi::QueryDisplayHdrStatus: SDR output");
+    }
+    return 0;
+}
+
+static uint32_t hk_vi_hdr_paper_white(uint16_t *nits, const void *display)
+{
+    if (nits) {
+        *nits = 203; /* SDR reference white (ITU-R BT.2408). */
+    }
+    if (first_call(H_VI_HDR_PAPER_WHITE)) {
+        O2N_INFO("nn::vi::QueryDisplayHdrPaperWhite: 203 nits");
+    }
+    return 0;
+}
+
+static uint32_t hk_vi_vrr_supported(bool *supported, const void *display)
+{
+    if (supported) {
+        *supported = false;
+    }
+    if (first_call(H_VI_VRR_SUPPORTED)) {
+        O2N_INFO("nn::vi::QueryDisplayVrrSupported: fixed refresh");
+    }
+    return 0;
+}
+
 /* --- not implemented ------------------------------------------------------- */
 
 void o2n_hook_missing(uint32_t idx, uint64_t lr, uint64_t fp) __attribute__((noreturn));
@@ -776,6 +839,21 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
                          FN(hk_vi_buffer_max)},
     [H_VI_SWAP_EXT] = {"_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii",
                        FN(hk_vi_swap_ext)},
+    [H_VI_SWAP_EXT_CLEAR] = {"_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE",
+                             FN(hk_vi_swap_ext_clear)},
+    [H_VI_HDR_GAMUT] = {"_ZN2nn2vi35SetLayerNextHdrContentGamutMetadataEPNS0_5LayerENS0_"
+                        "15HdrContentGamutE",
+                       FN(hk_vi_hdr_gamut)},
+    [H_VI_HDR_TONEMAP] = {"_ZN2nn2vi39SetLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerENS0_"
+                          "14HdrToneMappingE",
+                         FN(hk_vi_hdr_tonemap)},
+    [H_VI_HDR_STATUS] = {"_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_"
+                         "7DisplayE",
+                        FN(hk_vi_hdr_status)},
+    [H_VI_HDR_PAPER_WHITE] = {"_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE",
+                             FN(hk_vi_hdr_paper_white)},
+    [H_VI_VRR_SUPPORTED] = {"_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE",
+                            FN(hk_vi_vrr_supported)},
 
     /* Switch 2 SDK features with no Switch 1 service (s2only.c): no GameShare
        guest, no Joy-Con 2 mouse sensor. Unhooked, their SDK code waits forever
@@ -856,6 +934,8 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
      MISSING},
     {"_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeE", MISSING},
     {"_ZN2nn5codec24FinalizeEncoderImagePoolEPNS0_25VideoEncoderImagePoolTypeE", MISSING},
+    /* Legacy initializer only. boot.c skips this fallback when vdec matches
+       either pool ABI, including SDKs that only export the no-mode form. */
     {"_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPvmRKNS0_"
      "27VideoDecoderImagePreferenceEjNS0_9CodecModeE",
      MISSING},
@@ -868,11 +948,14 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
      MISSING},
     {"_ZN2nn5codec26WriteEncoderInputImageNv12EPKNS0_25VideoEncoderImagePoolTypeEjPKvmmS5_mmtttt",
      MISSING},
-    {"_Z24nvnNativeImageInitializeP14NVNnativeImagePK21NVNnativeImageBuilder", MISSING},
-    {"_Z22nvnNativeImageFinalizeP14NVNnativeImage", MISSING},
-    {"_Z35nvnTextureInitializeFromNativeImageP10NVNtextureP14NVNnativeImage", MISSING},
+    {"_Z24nvnNativeImageInitializeP14NVNnativeImagePK21NVNnativeImageBuilder",
+     FN(o2n_nvn_native_image_initialize)},
+    {"_Z22nvnNativeImageFinalizeP14NVNnativeImage", FN(o2n_nvn_native_image_finalize)},
+    {"_Z35nvnTextureInitializeFromNativeImageP10NVNtextureP14NVNnativeImage",
+     FN(o2n_nvn_texture_initialize_from_native_image)},
 };
 
 const uint32_t g_o2n_gfx_hook_count = O2N_ARRAY_SIZE(g_o2n_gfx_hooks);
 
-_Static_assert(O2N_ARRAY_SIZE(g_o2n_gfx_hooks) <= 64, "first-call bits are a uint64_t");
+_Static_assert(O2N_ARRAY_SIZE(g_o2n_gfx_hooks) <= O2N_MAX_MODULE_HOOKS,
+               "graphics hooks must fit in the module installation table");

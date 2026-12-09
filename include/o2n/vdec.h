@@ -21,8 +21,8 @@
  * runtime's too, and so is nn::gs::TryWaitNativeSync.
  *
  * Not served, each with a typed error logged once: H.264 and AV1 decoders,
- * encrypted input, alias image pools, HDR readback and native image handles
- * of a pool (the GPU route to a picture).
+ * encrypted input, alias image pools and HDR readback. NVN can use the
+ * runtime's native image handles to sample a decoder pool's pictures.
  *
  * The hooks are installed only when every required function below is
  * found, so the game never mixes the SDK's decoder with the runtime's; the
@@ -53,9 +53,30 @@ extern const O2nHookDef g_o2n_vdec_hooks[];
 /* true: hooked when the game defines it, and not needed for the set. */
 extern const bool g_o2n_vdec_hook_optional[];
 extern const uint32_t g_o2n_vdec_hook_count;
+typedef struct {
+    const char *name;
+    struct {
+        const char *symbol;
+        const char *name;
+    } variants[4];
+} O2nVdecAbiGroup;
+
+extern const O2nVdecAbiGroup g_o2n_vdec_abi_groups[];
+extern const uint32_t g_o2n_vdec_abi_group_count;
 
 /* Boot, launcher thread, before the hooks are installed. */
 void o2n_vdec_set_sdk(const O2nVdecSdk *sdk);
-/* Boot, launcher thread, outside virtmemLock: starts the decoder's worker.
-   Without it every decoder the game makes fails (logged). */
-bool o2n_vdec_start(void);
+/* The worker starts when the game first opens a decoder, not at boot: a
+   Switch 1 application has 96 threads, and a Switch 2 game may want all of
+   them at boot. o2n_vdec_defer arms it; the supervisor calls o2n_vdec_tick,
+   which starts the worker once a decoder asks for it. */
+void o2n_vdec_defer(void);
+void o2n_vdec_tick(void);
+
+/* Native image access from game threads or the NVN service thread. */
+bool o2n_vdec_native_info(uint32_t handle, uint32_t *pool_id, uint32_t *slot, uint16_t *w,
+                          uint16_t *h);
+uint32_t o2n_vdec_native_gen(uint32_t pool_id, uint32_t slot);
+/* Writes tightly packed pixels. A missing picture produces opaque black. */
+bool o2n_vdec_native_read_rgba(uint32_t pool_id, uint32_t slot, uint32_t *out_gen, uint8_t *dst,
+                               uint32_t w, uint32_t h, bool bgr);

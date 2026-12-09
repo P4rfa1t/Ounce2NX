@@ -37,6 +37,7 @@
 #include "o2n/livesize.h"
 #include "o2n/pgate.h"
 #include "o2n/util.h"
+#include "o2n/vdec.h"
 
 NvnState g_nvn;
 NvnCensus g_nvn_census[NVN_CENSUS_POOLS];
@@ -556,11 +557,13 @@ static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool 
     /* An address into a virtual pool goes out: MapVirtual maps every later
        run at once (nvn_vpool.c). A virtual pool with runs still to map asks
        the service thread, which maps the ones under the range first. */
-    if ((h->flags & NVN_POOL_VIRTUAL) && !__atomic_load_n(&h->vraw, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&h->vraw, 1, __ATOMIC_RELEASE);
+    if ((h->flags & NVN_POOL_VIRTUAL) && !__atomic_load_n(&h->vraw, __ATOMIC_SEQ_CST)) {
+        /* Either MapVirtual sees this address request or we see its
+           in-progress vpend and ask the service to finish the mapping. */
+        __atomic_store_n(&h->vraw, 1, __ATOMIC_SEQ_CST);
     }
     if (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 &&
-        !__atomic_load_n(&h->vpend, __ATOMIC_ACQUIRE)) {
+        !__atomic_load_n(&h->vpend, __ATOMIC_SEQ_CST)) {
         return h->gpu + (uint64_t)off;
     }
     /* A shader code pool's partial blocks (its data's, made by textures
@@ -2472,8 +2475,20 @@ static void nvnQueueSubmitCommands(NvnQueue *q, int n, const uint64_t *h)
     }
     q->submits++;
     NvnCall c = {.op = NC_SUBMIT, .a = {q->slot, (uint64_t)n, pgate_submit_flags()}, .p = {h}};
-    if (!post(&c, h, (uint32_t)n, 0)) {
+    bool posted = post(&c, h, (uint32_t)n, 0);
+    if (!posted) {
         rpc(&c);
+    }
+    static bool submit_done;
+    if (!__atomic_exchange_n(&submit_done, true, __ATOMIC_RELAXED)) {
+        O2N_INFO("NVN: first nvnQueueSubmitCommands %s", posted ? "posted" : "completed");
+    }
+    if (__atomic_load_n(&g_o2n_gfx.nvn_window, __ATOMIC_RELAXED)) {
+        static bool win_submit_done;
+        if (!__atomic_exchange_n(&win_submit_done, true, __ATOMIC_RELAXED)) {
+            O2N_INFO("NVN: first nvnQueueSubmitCommands after window open %s",
+                     posted ? "posted" : "completed");
+        }
     }
 }
 
@@ -2727,7 +2742,7 @@ static uint64_t nvnMemoryPoolGetBufferAddress(const NvnPool *p)
     if (h && (h->flags & NVN_POOL_VIRTUAL)) {
         /* Any address in a virtual pool may follow: every run is mapped,
            now and from now on. */
-        (void)slot_range_addr(p->slot, 0, h->size, false);
+        a = slot_range_addr(p->slot, 0, h->size, false);
     }
     if (!a) {
         ONCE("NVN: nvnMemoryPoolGetBufferAddress: pool %u has no GPU address",
@@ -3170,14 +3185,85 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
 uint32_t g_nvn_top_freed[NVN_TOP_KINDS], g_nvn_top_gen[NVN_TOP_KINDS];
 uint64_t g_nvn_top_freed_bytes[NVN_TOP_KINDS];
 
+bool o2n_nvn_native_image_initialize(NvnNativeImage *image, const NvnNativeImageBuilder *b)
+{
+    if (!image || !b) {
+        return false;
+    }
+    image->magic = 0;
+    uint32_t format = b->format ? b->format : 0x25;
+    switch (format) {
+    case 0x25: /* RGBA8 */
+    case 0x37: /* RGBX8_SRGB */
+    case 0x38: /* RGBA8_SRGB */
+    case 0x99: /* BGRX8 */
+    case 0x9A: /* BGRA8 */
+    case 0x9B: /* BGRX8_SRGB */
+    case 0x9C: /* BGRA8_SRGB */
+        break;
+    default:
+        ONCE("NVN: native image format 0x%x is unsupported", format);
+        return false;
+    }
+    uint32_t pool, slot;
+    uint16_t w, h;
+    if (!o2n_vdec_native_info(b->handle, &pool, &slot, &w, &h) || !w || !h) {
+        ONCE("NVN: native image handle 0x%x does not name a live decoder image", b->handle);
+        return false;
+    }
+    *image = (NvnNativeImage){NVN_NIMG_MAGIC, b->handle, format};
+    return true;
+}
+
+void o2n_nvn_native_image_finalize(NvnNativeImage *image)
+{
+    if (image) {
+        image->magic = 0;
+    }
+}
+
+bool o2n_nvn_texture_initialize_from_native_image(NvnTex *t, NvnNativeImage *image)
+{
+    if (!t) {
+        return false;
+    }
+    uint32_t pool, slot;
+    uint16_t w, h;
+    if (!image || image->magic != NVN_NIMG_MAGIC ||
+        !o2n_vdec_native_info(image->handle, &pool, &slot, &w, &h) || !w || !h) {
+        o2n_memset(t, 0, sizeof(*t));
+        return false;
+    }
+    NvnTex rec = {.magic = NVN_TEX_MAGIC,
+                  .target = NVN_TARGET_2D,
+                  .format = image->format,
+                  .width = w,
+                  .height = h,
+                  .depth = 1,
+                  .levels = 1};
+    bool bgr = rec.format >= 0x99 && rec.format <= 0x9C;
+    NvnCall c = {.op = NC_TEX_INIT_NATIVE, .a = {0, 0, 0, pool, slot, bgr}, .p = {&rec}};
+    if (rpc(&c) != 0) {
+        o2n_memset(t, 0, sizeof(*t));
+        return false;
+    }
+    rec.slot = (uint32_t)c.a[0];
+    rec.storage_size = c.a[1];
+    rec.gpu = c.a[2];
+    o2n_memcpy(t, &rec, sizeof(rec));
+    return true;
+}
+
 static void nvnTextureFinalize(NvnTex *t)
 {
     if (t->magic == NVN_TEX_MAGIC) {
         raw_drop(t, false);
         nocpu_pend_tex_gone(t, false);
-        NvnCensus *k = nvn_census(t->pool);
-        __atomic_fetch_add(&k->tex_freed, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&k->tex_freed_bytes, t->storage_size, __ATOMIC_RELAXED);
+        if (t->pool) {
+            NvnCensus *k = nvn_census(t->pool);
+            __atomic_fetch_add(&k->tex_freed, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&k->tex_freed_bytes, t->storage_size, __ATOMIC_RELAXED);
+        }
         NvnTexHost *h = nvn_tex_host(t->slot);
         if (h && h->top_kind && h->top_kind <= NVN_TOP_KINDS &&
             __atomic_load_n(&g_nvn_top_gen[h->top_kind - 1], __ATOMIC_RELAXED) == h->top_gen) {
@@ -3185,13 +3271,11 @@ static void nvnTextureFinalize(NvnTex *t)
             __atomic_fetch_add(&g_nvn_top_freed_bytes[h->top_kind - 1], h->bytes,
                                __ATOMIC_RELAXED);
         }
-        /* Queued submits that draw with it may not have run yet, and the
-           game may submit commands it recorded before (on the console the
-           commands hold the texture's address): the service thread keeps
-           the image for them (nvn_dk.c tex_fini). Only with the service
-           thread stuck is the slot freed here. */
+        /* Finalize in queue order. The service keeps pool-backed images for
+           commands recorded earlier and frees native image storage after GPU use. */
         NvnCall c = {.op = NC_TEX_FINI, .a = {t->slot}};
-        if (h && !post(&c, NULL, 0, 4) && rpc(&c) != 0) {
+        bool native = h && h->native_mb;
+        if (h && !post(&c, NULL, 0, 4) && rpc(&c) != 0 && !native) {
             h->ok = 0;
             __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
         }
@@ -4270,6 +4354,7 @@ static void nvnWindowFinalize(NvnWin *w)
    it. The sync is marked signalled. */
 static int nvnWindowAcquireTexture(NvnWin *w, NvnSync *s, int *idx)
 {
+    FIRST("nvnWindowAcquireTexture");
     if (w->magic != NVN_WIN_MAGIC || !idx) {
         return NVN_WINDOW_ACQUIRE_ERROR;
     }
@@ -4282,6 +4367,10 @@ static int nvnWindowAcquireTexture(NvnWin *w, NvnSync *s, int *idx)
     uint32_t ss = sync_slot(s);
     if (ss) {
         __atomic_store_n(&g_nvn.syncs[ss - 1].state, 2, __ATOMIC_RELEASE);
+    }
+    static bool acquire_done;
+    if (!__atomic_exchange_n(&acquire_done, true, __ATOMIC_RELAXED)) {
+        O2N_INFO("NVN: first nvnWindowAcquireTexture completed (idx %d)", i);
     }
     return NVN_WINDOW_ACQUIRE_SUCCESS;
 }
@@ -4616,8 +4705,14 @@ static void nvnQueuePresentTexture(NvnQueue *q, NvnWin *w, int idx)
        may run after the gate has begun the next frame. */
     NvnCall c = {.op = NC_PRESENT, .a = {q->slot, w->slot, (uint64_t)idx, nvn_pgate_group()}};
     present_room();
-    if (!post(&c, NULL, 0, 3)) {
+    bool posted = post(&c, NULL, 0, 3);
+    if (!posted) {
         rpc(&c);
+    }
+    static bool present_done;
+    if (!__atomic_exchange_n(&present_done, true, __ATOMIC_RELAXED)) {
+        O2N_INFO("NVN: first nvnQueuePresentTexture %s (idx %d)",
+                 posted ? "posted" : "completed", idx);
     }
 }
 
@@ -4636,6 +4731,11 @@ static void nvnCommandBufferFinalize(O2nNvnCmd *c)
 {
     if (c->drops) {
         O2N_ERR("NVN: a command buffer dropped %u record(s) for lack of memory", c->drops);
+    }
+    if (c->cb_skipped) {
+        O2N_INFO("NVN: a command buffer did not call its memory callback %u time(s): the game "
+                 "had turned it off",
+                 c->cb_skipped);
     }
     c->magic = 0;
 }
@@ -5405,6 +5505,25 @@ static void nvnCommandBufferBindTextures(O2nNvnCmd *c, int st, int first, int n,
     }
 }
 
+/* Switch 2. Zelda: Ocarina of Time binds the textures of its 3D scene with
+   it (EVT69: about 790 calls a frame; the scene drew nothing while it was a
+   stub). Its arguments are BindTextures': the game's call sites (main
+   +0x73a78, +0xe25e0) pass the command buffer, the stage (0 vertex, 1
+   fragment), the first slot, the count and a pointer to the handles. What
+   "deferred" defers is not known: the handles are read here, when the game
+   records the call, as BindTextures reads them. */
+static void nvnCommandBufferBindTexturesDeferred(O2nNvnCmd *c, int st, int first, int n,
+                                                 const uint64_t *h)
+{
+    static bool once;
+    if (!__atomic_exchange_n(&once, true, __ATOMIC_RELAXED)) {
+        O2N_INFO("NVN: nvnCommandBufferBindTexturesDeferred: bound as BindTextures (the handles "
+                 "read when the game records it; first call stage %d, first %d, count %d)",
+                 st, first, n);
+    }
+    nvnCommandBufferBindTextures(c, st, first, n, h);
+}
+
 static void nvnCommandBufferBindImages(O2nNvnCmd *c, int st, int first, int n, const uint64_t *h)
 {
     for (int i = 0; h && i < n; i++) {
@@ -5963,21 +6082,26 @@ static bool nvnCommandBufferIsRecording(const O2nNvnCmd *c)
     return c->recording != 0;
 }
 
-/* NVN2 (no prototypes known): the recorder always calls the memory
-   callback when memory runs out, as without these. */
+/* NVN2 (cmdbuf, bool): with a callback off the game keeps the memory topped
+   up itself, and the recorder no longer calls that callback for this command
+   buffer (a record that does not fit is dropped). Up to EVT62 it still
+   called it, and every run that reached the scene where the game turns it
+   off crashed in the game's draw-list code soon after. */
 static void nvnCommandBufferSetCommandMemoryCallbackEnabled(O2nNvnCmd *c, uint32_t e)
 {
-    (void)c;
+    o2n_nvn_cmd_set_callback_enabled(c, O2N_NVN_OUT_OF_COMMAND_MEMORY, NB(e));
     if (!NB(e)) {
-        NOTE_ONCE("NVN: the command memory callback was turned off; the recorder still calls it");
+        NOTE_ONCE("NVN: the command memory callback was turned off; the recorder no longer calls "
+                  "it for that command buffer");
     }
 }
 
 static void nvnCommandBufferSetControlMemoryCallbackEnabled(O2nNvnCmd *c, uint32_t e)
 {
-    (void)c;
+    o2n_nvn_cmd_set_callback_enabled(c, O2N_NVN_OUT_OF_CONTROL_MEMORY, NB(e));
     if (!NB(e)) {
-        NOTE_ONCE("NVN: the control memory callback was turned off; the recorder still calls it");
+        NOTE_ONCE("NVN: the control memory callback was turned off; the recorder no longer calls "
+                  "it for that command buffer");
     }
 }
 
@@ -6896,15 +7020,15 @@ static void nvnCommandBufferEvaluateDlss(O2nNvnCmd *c, NvnDlssNet *n, const NvnD
  * (x0 and v0), which is NVN's failure (FALSE, NULL, 0, 0.0f).
  * nvnDeviceGetInteger answers 0 (unsupported) for the capability items of
  * these features. */
-#define S2(name, what)                                                                             \
-    static uint64_t name(void)                                                                     \
-    {                                                                                              \
-        static bool once_;                                                                         \
-        if (!__atomic_exchange_n(&once_, true, __ATOMIC_RELAXED)) {                                \
+#define S2(name, what)                                                                            \
+    static uint64_t name##_calls;                                                                 \
+    static uint64_t name(void)                                                                    \
+    {                                                                                             \
+        if (__atomic_fetch_add(&name##_calls, 1, __ATOMIC_RELAXED) == 0) {                        \
             O2N_ERR("NVN: " #name ": " what "; it does nothing here");                            \
-        }                                                                                          \
-        __asm__ volatile("movi v0.2d, #0" ::: "v0");                                               \
-        return 0;                                                                                  \
+        }                                                                                         \
+        __asm__ volatile("movi v0.2d, #0" ::: "v0");                                              \
+        return 0;                                                                                 \
     }
 
 #define S2_RT "no ray tracing on the Switch 1 GPU"
@@ -6919,153 +7043,163 @@ static void nvnCommandBufferEvaluateDlss(O2nNvnCmd *c, NvnDlssNet *n, const NvnD
 #define S2_HINT "a Switch 2 scheduling hint with no Switch 1 counterpart"
 #define S2_S2U "a Switch 2 call whose prototype is not known"
 
-S2(nvnCommandBufferBeginDeviceCommands, S2_DEVCMD)
-S2(nvnCommandBufferBindAccelerationStructure, S2_RT)
-S2(nvnCommandBufferBindAccelerationStructures, S2_RT)
-S2(nvnCommandBufferBindAccelerationStructuresDeferred, S2_RT)
-S2(nvnCommandBufferBindDeviceMessageBuffer, S2_DEVCMD)
-S2(nvnCommandBufferBindDeviceMessageBufferDeferred, S2_DEVCMD)
-S2(nvnCommandBufferBindImagesDeferred, S2_S2U)
-S2(nvnCommandBufferBindSeparateSamplersDeferred, S2_S2U)
-S2(nvnCommandBufferBindSeparateTexturesDeferred, S2_S2U)
-S2(nvnCommandBufferBindShadingRateImage, S2_VRS)
-S2(nvnCommandBufferBindStorageBuffersDeferred, S2_S2U)
-S2(nvnCommandBufferBindTexturesDeferred, S2_S2U)
-S2(nvnCommandBufferBindUniformBuffersDeferred, S2_S2U)
-S2(nvnCommandBufferBuildAccelerationStructures, S2_RT)
-S2(nvnCommandBufferCompactAccelerationStructure, S2_RT)
-S2(nvnCommandBufferComputeDirtyTileMap, S2_DTM)
-S2(nvnCommandBufferComputeDirtyTileMapEx, S2_DTM)
-S2(nvnCommandBufferCopyAccelerationStructure, S2_RT)
-S2(nvnCommandBufferDispatchRays, S2_RT)
-S2(nvnCommandBufferDispatchRaysIndirect, S2_RT)
-S2(nvnCommandBufferDrawMeshTasks, S2_MESH)
-S2(nvnCommandBufferDrawMeshTasks3D, S2_MESH)
-S2(nvnCommandBufferDrawMeshTasks3DIndirect, S2_MESH)
-S2(nvnCommandBufferDrawMeshTasksIndirect, S2_MESH)
-S2(nvnCommandBufferEnableExclusiveScissor, S2_S2U)
-S2(nvnCommandBufferEndDeviceCommands, S2_DEVCMD)
-S2(nvnCommandBufferGetAccelerationStructureVisualizationData, S2_RT)
-S2(nvnCommandBufferMultiDrawMeshTasks3DIndirect, S2_MESH)
-S2(nvnCommandBufferMultiDrawMeshTasks3DIndirectCount, S2_MESH)
-S2(nvnCommandBufferMultiDrawMeshTasksIndirect, S2_MESH)
-S2(nvnCommandBufferMultiDrawMeshTasksIndirectCount, S2_MESH)
-S2(nvnCommandBufferOverrideSubtileSize, S2_DTM)
-S2(nvnCommandBufferPushComputeConstants, S2_S2U)
-S2(nvnCommandBufferPushComputeConstantsDeferred, S2_S2U)
-S2(nvnCommandBufferPushGraphicsConstants, S2_S2U)
-S2(nvnCommandBufferPushGraphicsConstantsDeferred, S2_S2U)
-S2(nvnCommandBufferRelocateAccelerationStructure, S2_RT)
-S2(nvnCommandBufferResetDeviceMessageBuffer, S2_DEVCMD)
-S2(nvnCommandBufferResetDeviceMessageBufferDeferred, S2_DEVCMD)
-S2(nvnCommandBufferSetColorReductionEnable, S2_DTM)
-S2(nvnCommandBufferSetColorReductionThresholds, S2_DTM)
-S2(nvnCommandBufferSetComputeOverlapMode, S2_HINT)
-S2(nvnCommandBufferSetComputeWorkloadPriority, S2_HINT)
-S2(nvnCommandBufferSetConservativeRasterMode, S2_S2U)
-S2(nvnCommandBufferSetExclusiveScissor, S2_S2U)
-S2(nvnCommandBufferSetExclusiveScissors, S2_S2U)
-S2(nvnCommandBufferSetFloatBlendClamp, S2_S2U)
-S2(nvnCommandBufferSetGeometryProcessingMode, S2_S2U)
-S2(nvnCommandBufferSetGraphicsWorkloadPriority, S2_HINT)
-S2(nvnCommandBufferSetRepresentativeFragmentTest, S2_S2U)
-S2(nvnCommandBufferSetResourceOccupancy, S2_HINT)
-S2(nvnCommandBufferSetShadingRatePaletteMode, S2_VRS)
-S2(nvnCommandBufferSetStencilCullCriteria, S2_S2U)
-S2(nvnCommandBufferSetZCullZF32CompressionEnable, S2_S2U)
-S2(nvnCommandBufferShadingRateImagePalette, S2_VRS)
-S2(nvnCommandBufferSubmitDeviceCommands, S2_DEVCMD)
-S2(nvnDeviceCalculateAccelerationStructureMemoryRequirements, S2_RT)
-S2(nvnDeviceCommandBufferGetHandle, S2_DEVCMD)
-S2(nvnDeviceCommandBufferSetCommandMemorySize, S2_DEVCMD)
-S2(nvnDeviceCommandBufferSetComputeMemorySize, S2_DEVCMD)
-S2(nvnDeviceCommandBufferSetDefaults, S2_DEVCMD)
-S2(nvnDeviceCommandBufferSetDevice, S2_DEVCMD)
-S2(nvnDeviceCommandBufferSetStorage, S2_DEVCMD)
-S2(nvnDeviceCompactAccelerationStructure, S2_RT)
-S2(nvnDeviceCopyAccelerationStructure, S2_RT)
-S2(nvnDeviceGetCommandHandleMemorySize, S2_DEVCMD)
-S2(nvnDeviceGetUniformBufferHandle, S2_S2U)
-S2(nvnDeviceMessageBufferBeginMessages, S2_DEVCMD)
-S2(nvnDeviceMessageBufferEndMessages, S2_DEVCMD)
-S2(nvnDeviceMessageBufferGetNextMessage, S2_DEVCMD)
-S2(nvnDeviceMessageBufferReset, S2_DEVCMD)
-S2(nvnDeviceMessageBufferSetDefaults, S2_DEVCMD)
-S2(nvnDeviceMessageBufferSetDevice, S2_DEVCMD)
-S2(nvnDeviceMessageBufferSetStorage, S2_DEVCMD)
-S2(nvnDeviceRegisterFastClearColoriIndex, S2_S2U)
-S2(nvnDeviceRegisterFastClearColorIndex, S2_S2U)
-S2(nvnDeviceRegisterFastClearColoruiIndex, S2_S2U)
-S2(nvnDeviceRegisterFastClearDepthIndex, S2_S2U)
-S2(nvnDeviceRegisterFastClearStencilIndex, S2_S2U)
-S2(nvnDeviceRelocateAccelerationStructure, S2_RT)
-S2(nvnDirtyTileMapParametersGetConstantColorTable, S2_DTM)
-S2(nvnDirtyTileMapParametersGetDepthStencilMask, S2_DTM)
-S2(nvnDirtyTileMapParametersGetExpandFootprint, S2_DTM)
-S2(nvnDirtyTileMapParametersGetInputs, S2_DTM)
-S2(nvnDirtyTileMapParametersGetOutputs, S2_DTM)
-S2(nvnDirtyTileMapParametersGetTexture, S2_DTM)
-S2(nvnDirtyTileMapParametersSetConstantColorTable, S2_DTM)
-S2(nvnDirtyTileMapParametersSetDefaults, S2_DTM)
-S2(nvnDirtyTileMapParametersSetDepthStencilMask, S2_DTM)
-S2(nvnDirtyTileMapParametersSetExpandFootprint, S2_DTM)
-S2(nvnDirtyTileMapParametersSetInputs, S2_DTM)
-S2(nvnDirtyTileMapParametersSetOutputs, S2_DTM)
-S2(nvnDirtyTileMapParametersSetTexture, S2_DTM)
-S2(nvnDlssNetworkBuilderGetDevice, S2_DLSS)
-S2(nvnDlssNetworkBuilderGetFlags, S2_DLSS)
-S2(nvnDlssNetworkBuilderGetMaxEvaluationEntries, S2_DLSS)
-S2(nvnDlssNetworkBuilderGetMemory, S2_DLSS)
-S2(nvnDlssNetworkBuilderGetMemorySize, S2_DLSS)
-S2(nvnDlssNetworkBuilderGetMethod, S2_DLSS)
-S2(nvnDlssNetworkBuilderGetOutputResolution, S2_DLSS)
-S2(nvnDlssNetworkBuilderGetPreset, S2_DLSS)
-S2(nvnDlssNetworkBuilderGetTextureIDs, S2_DLSS)
-S2(nvnDlssNetworkBuilderGetTexturePool, S2_DLSS)
-S2(nvnDlssParametersGetBiasCurrentColorSubrectangleBase, S2_DLSS)
-S2(nvnDlssParametersGetDepthSubrectangleBase, S2_DLSS)
-S2(nvnDlssParametersGetEvaluationIndex, S2_DLSS)
-S2(nvnDlssParametersGetHistoryReset, S2_DLSS)
-S2(nvnDlssParametersGetInputColorSubrectangleBase, S2_DLSS)
-S2(nvnDlssParametersGetInputSubrectangleSize, S2_DLSS)
-S2(nvnDlssParametersGetJitterOffset, S2_DLSS)
-S2(nvnDlssParametersGetMotionVectorScale, S2_DLSS)
-S2(nvnDlssParametersGetMotionVectorSubrectangleBase, S2_DLSS)
-S2(nvnDlssParametersGetOutputSubrectangleBase, S2_DLSS)
-S2(nvnDlssParametersGetPreExposure, S2_DLSS)
-S2(nvnDlssParametersSetOverlayDebugLayer, S2_DLSS)
-S2(nvnDlssParametersSetOverlayFullScreen, S2_DLSS)
-S2(nvnDlssParametersSetOverlayJitterDebug, S2_DLSS)
-S2(nvnDlssParametersSetOverlayShowNans, S2_DLSS)
-S2(nvnEventBuilderGetStorage, S2_S2U)
-S2(nvnMultisampleStateGetSampleLocations, S2_S2U)
-S2(nvnProgramBuilderGetDebugDataHashes, S2_S2U)
-S2(nvnProgramBuilderGetMaxCallableRecursionDepth, S2_RT)
-S2(nvnProgramBuilderGetMaxTraceRecursionDepth, S2_RT)
-S2(nvnProgramBuilderGetProgramRayTracingFlags, S2_RT)
-S2(nvnProgramBuilderGetRayTracingModuleCount, S2_RT)
-S2(nvnProgramBuilderGetRayTracingModuleData, S2_RT)
-S2(nvnProgramBuilderGetSubroutineLinkage, S2_SUB)
-S2(nvnProgramBuilderGetSubroutineLinkageCount, S2_SUB)
-S2(nvnProgramBuilderSetMaxCallableRecursionDepth, S2_RT)
-S2(nvnProgramBuilderSetMaxTraceRecursionDepth, S2_RT)
-S2(nvnProgramBuilderSetProgramRayTracingFlags, S2_RT)
-S2(nvnProgramBuilderSetRayTracingModules, S2_RT)
-S2(nvnProgramBuilderSetSubroutineLinkage, S2_SUB)
-S2(nvnProgramGetDeviceComputeMemorySize, S2_DEVCMD)
-S2(nvnProgramGetShaderGroupHandle, S2_RT)
-S2(nvnProgramGetSubtileSize, S2_DTM)
-S2(nvnQueueGetTotalRayTracingMemoryUsed, S2_RT)
-S2(nvnSyncCreateGLSync, S2_GL)
-S2(nvnSyncInitializeFromFencedGLSync, S2_GL)
-S2(nvnWindowBuilderGetHdrContentMetadata, S2_HDR)
-S2(nvnWindowBuilderGetHdrDisplayMetadata, S2_HDR)
-S2(nvnWindowBuilderSetHdrContentMetadata, S2_HDR)
-S2(nvnWindowBuilderSetHdrDisplayMetadata, S2_HDR)
-S2(nvnWindowGetHdrContentMetadata, S2_HDR)
-S2(nvnWindowGetHdrDisplayMetadata, S2_HDR)
-S2(nvnWindowSetHdrContentMetadata, S2_HDR)
-S2(nvnWindowSetHdrDisplayMetadata, S2_HDR)
+/* One entry and counter per stub, including games that call more than 32. */
+#define NVN_S2_STUBS(X) \
+    X(nvnCommandBufferBeginDeviceCommands, S2_DEVCMD) \
+    X(nvnCommandBufferBindAccelerationStructure, S2_RT) \
+    X(nvnCommandBufferBindAccelerationStructures, S2_RT) \
+    X(nvnCommandBufferBindAccelerationStructuresDeferred, S2_RT) \
+    X(nvnCommandBufferBindDeviceMessageBuffer, S2_DEVCMD) \
+    X(nvnCommandBufferBindDeviceMessageBufferDeferred, S2_DEVCMD) \
+    X(nvnCommandBufferBindImagesDeferred, S2_S2U) \
+    X(nvnCommandBufferBindSeparateSamplersDeferred, S2_S2U) \
+    X(nvnCommandBufferBindSeparateTexturesDeferred, S2_S2U) \
+    X(nvnCommandBufferBindShadingRateImage, S2_VRS) \
+    X(nvnCommandBufferBindStorageBuffersDeferred, S2_S2U) \
+    X(nvnCommandBufferBindUniformBuffersDeferred, S2_S2U) \
+    X(nvnCommandBufferBuildAccelerationStructures, S2_RT) \
+    X(nvnCommandBufferCompactAccelerationStructure, S2_RT) \
+    X(nvnCommandBufferComputeDirtyTileMap, S2_DTM) \
+    X(nvnCommandBufferComputeDirtyTileMapEx, S2_DTM) \
+    X(nvnCommandBufferCopyAccelerationStructure, S2_RT) \
+    X(nvnCommandBufferDispatchRays, S2_RT) \
+    X(nvnCommandBufferDispatchRaysIndirect, S2_RT) \
+    X(nvnCommandBufferDrawMeshTasks, S2_MESH) \
+    X(nvnCommandBufferDrawMeshTasks3D, S2_MESH) \
+    X(nvnCommandBufferDrawMeshTasks3DIndirect, S2_MESH) \
+    X(nvnCommandBufferDrawMeshTasksIndirect, S2_MESH) \
+    X(nvnCommandBufferEnableExclusiveScissor, S2_S2U) \
+    X(nvnCommandBufferEndDeviceCommands, S2_DEVCMD) \
+    X(nvnCommandBufferGetAccelerationStructureVisualizationData, S2_RT) \
+    X(nvnCommandBufferMultiDrawMeshTasks3DIndirect, S2_MESH) \
+    X(nvnCommandBufferMultiDrawMeshTasks3DIndirectCount, S2_MESH) \
+    X(nvnCommandBufferMultiDrawMeshTasksIndirect, S2_MESH) \
+    X(nvnCommandBufferMultiDrawMeshTasksIndirectCount, S2_MESH) \
+    X(nvnCommandBufferOverrideSubtileSize, S2_DTM) \
+    X(nvnCommandBufferPushComputeConstants, S2_S2U) \
+    X(nvnCommandBufferPushComputeConstantsDeferred, S2_S2U) \
+    X(nvnCommandBufferPushGraphicsConstants, S2_S2U) \
+    X(nvnCommandBufferPushGraphicsConstantsDeferred, S2_S2U) \
+    X(nvnCommandBufferRelocateAccelerationStructure, S2_RT) \
+    X(nvnCommandBufferResetDeviceMessageBuffer, S2_DEVCMD) \
+    X(nvnCommandBufferResetDeviceMessageBufferDeferred, S2_DEVCMD) \
+    X(nvnCommandBufferSetColorReductionEnable, S2_DTM) \
+    X(nvnCommandBufferSetColorReductionThresholds, S2_DTM) \
+    X(nvnCommandBufferSetComputeOverlapMode, S2_HINT) \
+    X(nvnCommandBufferSetComputeWorkloadPriority, S2_HINT) \
+    X(nvnCommandBufferSetConservativeRasterMode, S2_S2U) \
+    X(nvnCommandBufferSetExclusiveScissor, S2_S2U) \
+    X(nvnCommandBufferSetExclusiveScissors, S2_S2U) \
+    X(nvnCommandBufferSetFloatBlendClamp, S2_S2U) \
+    X(nvnCommandBufferSetGeometryProcessingMode, S2_S2U) \
+    X(nvnCommandBufferSetGraphicsWorkloadPriority, S2_HINT) \
+    X(nvnCommandBufferSetRepresentativeFragmentTest, S2_S2U) \
+    X(nvnCommandBufferSetResourceOccupancy, S2_HINT) \
+    X(nvnCommandBufferSetShadingRatePaletteMode, S2_VRS) \
+    X(nvnCommandBufferSetStencilCullCriteria, S2_S2U) \
+    X(nvnCommandBufferSetZCullZF32CompressionEnable, S2_S2U) \
+    X(nvnCommandBufferShadingRateImagePalette, S2_VRS) \
+    X(nvnCommandBufferSubmitDeviceCommands, S2_DEVCMD) \
+    X(nvnDeviceCalculateAccelerationStructureMemoryRequirements, S2_RT) \
+    X(nvnDeviceCommandBufferGetHandle, S2_DEVCMD) \
+    X(nvnDeviceCommandBufferSetCommandMemorySize, S2_DEVCMD) \
+    X(nvnDeviceCommandBufferSetComputeMemorySize, S2_DEVCMD) \
+    X(nvnDeviceCommandBufferSetDefaults, S2_DEVCMD) \
+    X(nvnDeviceCommandBufferSetDevice, S2_DEVCMD) \
+    X(nvnDeviceCommandBufferSetStorage, S2_DEVCMD) \
+    X(nvnDeviceCompactAccelerationStructure, S2_RT) \
+    X(nvnDeviceCopyAccelerationStructure, S2_RT) \
+    X(nvnDeviceGetCommandHandleMemorySize, S2_DEVCMD) \
+    X(nvnDeviceGetUniformBufferHandle, S2_S2U) \
+    X(nvnDeviceMessageBufferBeginMessages, S2_DEVCMD) \
+    X(nvnDeviceMessageBufferEndMessages, S2_DEVCMD) \
+    X(nvnDeviceMessageBufferGetNextMessage, S2_DEVCMD) \
+    X(nvnDeviceMessageBufferReset, S2_DEVCMD) \
+    X(nvnDeviceMessageBufferSetDefaults, S2_DEVCMD) \
+    X(nvnDeviceMessageBufferSetDevice, S2_DEVCMD) \
+    X(nvnDeviceMessageBufferSetStorage, S2_DEVCMD) \
+    X(nvnDeviceRegisterFastClearColoriIndex, S2_S2U) \
+    X(nvnDeviceRegisterFastClearColorIndex, S2_S2U) \
+    X(nvnDeviceRegisterFastClearColoruiIndex, S2_S2U) \
+    X(nvnDeviceRegisterFastClearDepthIndex, S2_S2U) \
+    X(nvnDeviceRegisterFastClearStencilIndex, S2_S2U) \
+    X(nvnDeviceRelocateAccelerationStructure, S2_RT) \
+    X(nvnDirtyTileMapParametersGetConstantColorTable, S2_DTM) \
+    X(nvnDirtyTileMapParametersGetDepthStencilMask, S2_DTM) \
+    X(nvnDirtyTileMapParametersGetExpandFootprint, S2_DTM) \
+    X(nvnDirtyTileMapParametersGetInputs, S2_DTM) \
+    X(nvnDirtyTileMapParametersGetOutputs, S2_DTM) \
+    X(nvnDirtyTileMapParametersGetTexture, S2_DTM) \
+    X(nvnDirtyTileMapParametersSetConstantColorTable, S2_DTM) \
+    X(nvnDirtyTileMapParametersSetDefaults, S2_DTM) \
+    X(nvnDirtyTileMapParametersSetDepthStencilMask, S2_DTM) \
+    X(nvnDirtyTileMapParametersSetExpandFootprint, S2_DTM) \
+    X(nvnDirtyTileMapParametersSetInputs, S2_DTM) \
+    X(nvnDirtyTileMapParametersSetOutputs, S2_DTM) \
+    X(nvnDirtyTileMapParametersSetTexture, S2_DTM) \
+    X(nvnDlssNetworkBuilderGetDevice, S2_DLSS) \
+    X(nvnDlssNetworkBuilderGetFlags, S2_DLSS) \
+    X(nvnDlssNetworkBuilderGetMaxEvaluationEntries, S2_DLSS) \
+    X(nvnDlssNetworkBuilderGetMemory, S2_DLSS) \
+    X(nvnDlssNetworkBuilderGetMemorySize, S2_DLSS) \
+    X(nvnDlssNetworkBuilderGetMethod, S2_DLSS) \
+    X(nvnDlssNetworkBuilderGetOutputResolution, S2_DLSS) \
+    X(nvnDlssNetworkBuilderGetPreset, S2_DLSS) \
+    X(nvnDlssNetworkBuilderGetTextureIDs, S2_DLSS) \
+    X(nvnDlssNetworkBuilderGetTexturePool, S2_DLSS) \
+    X(nvnDlssParametersGetBiasCurrentColorSubrectangleBase, S2_DLSS) \
+    X(nvnDlssParametersGetDepthSubrectangleBase, S2_DLSS) \
+    X(nvnDlssParametersGetEvaluationIndex, S2_DLSS) \
+    X(nvnDlssParametersGetHistoryReset, S2_DLSS) \
+    X(nvnDlssParametersGetInputColorSubrectangleBase, S2_DLSS) \
+    X(nvnDlssParametersGetInputSubrectangleSize, S2_DLSS) \
+    X(nvnDlssParametersGetJitterOffset, S2_DLSS) \
+    X(nvnDlssParametersGetMotionVectorScale, S2_DLSS) \
+    X(nvnDlssParametersGetMotionVectorSubrectangleBase, S2_DLSS) \
+    X(nvnDlssParametersGetOutputSubrectangleBase, S2_DLSS) \
+    X(nvnDlssParametersGetPreExposure, S2_DLSS) \
+    X(nvnDlssParametersSetOverlayDebugLayer, S2_DLSS) \
+    X(nvnDlssParametersSetOverlayFullScreen, S2_DLSS) \
+    X(nvnDlssParametersSetOverlayJitterDebug, S2_DLSS) \
+    X(nvnDlssParametersSetOverlayShowNans, S2_DLSS) \
+    X(nvnEventBuilderGetStorage, S2_S2U) \
+    X(nvnMultisampleStateGetSampleLocations, S2_S2U) \
+    X(nvnProgramBuilderGetDebugDataHashes, S2_S2U) \
+    X(nvnProgramBuilderGetMaxCallableRecursionDepth, S2_RT) \
+    X(nvnProgramBuilderGetMaxTraceRecursionDepth, S2_RT) \
+    X(nvnProgramBuilderGetProgramRayTracingFlags, S2_RT) \
+    X(nvnProgramBuilderGetRayTracingModuleCount, S2_RT) \
+    X(nvnProgramBuilderGetRayTracingModuleData, S2_RT) \
+    X(nvnProgramBuilderGetSubroutineLinkage, S2_SUB) \
+    X(nvnProgramBuilderGetSubroutineLinkageCount, S2_SUB) \
+    X(nvnProgramBuilderSetMaxCallableRecursionDepth, S2_RT) \
+    X(nvnProgramBuilderSetMaxTraceRecursionDepth, S2_RT) \
+    X(nvnProgramBuilderSetProgramRayTracingFlags, S2_RT) \
+    X(nvnProgramBuilderSetRayTracingModules, S2_RT) \
+    X(nvnProgramBuilderSetSubroutineLinkage, S2_SUB) \
+    X(nvnProgramGetDeviceComputeMemorySize, S2_DEVCMD) \
+    X(nvnProgramGetShaderGroupHandle, S2_RT) \
+    X(nvnProgramGetSubtileSize, S2_DTM) \
+    X(nvnQueueGetTotalRayTracingMemoryUsed, S2_RT) \
+    X(nvnSyncCreateGLSync, S2_GL) \
+    X(nvnSyncInitializeFromFencedGLSync, S2_GL) \
+    X(nvnWindowBuilderGetHdrContentMetadata, S2_HDR) \
+    X(nvnWindowBuilderGetHdrDisplayMetadata, S2_HDR) \
+    X(nvnWindowBuilderSetHdrContentMetadata, S2_HDR) \
+    X(nvnWindowBuilderSetHdrDisplayMetadata, S2_HDR) \
+    X(nvnWindowGetHdrContentMetadata, S2_HDR) \
+    X(nvnWindowGetHdrDisplayMetadata, S2_HDR) \
+    X(nvnWindowSetHdrContentMetadata, S2_HDR) \
+    X(nvnWindowSetHdrDisplayMetadata, S2_HDR)
+
+NVN_S2_STUBS(S2)
+#undef S2
+
+#define S2_ENTRY(name, what) {#name, &name##_calls},
+const NvnS2Stub g_o2n_nvn_s2_stubs[] = {NVN_S2_STUBS(S2_ENTRY)};
+const size_t g_o2n_nvn_s2_stub_count = O2N_ARRAY_SIZE(g_o2n_nvn_s2_stubs);
+#undef S2_ENTRY
+#undef NVN_S2_STUBS
 
 #undef S2_RT
 #undef S2_MESH
@@ -7171,6 +7305,9 @@ static const Entry g_entries[] = {
     E(nvnTextureBuilderGetStorageSize),
     E(nvnTextureBuilderGetStorageAlignment),
     E(nvnTextureInitialize),
+    {"nvnNativeImageInitialize", (void *)&o2n_nvn_native_image_initialize},
+    {"nvnNativeImageFinalize", (void *)&o2n_nvn_native_image_finalize},
+    {"nvnTextureInitializeFromNativeImage", (void *)&o2n_nvn_texture_initialize_from_native_image},
     E(nvnTextureFinalize),
     E(nvnTextureGetWidth),
     E(nvnTextureGetHeight),

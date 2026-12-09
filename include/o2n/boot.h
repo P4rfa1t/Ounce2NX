@@ -44,9 +44,12 @@ int o2n_selftest(char *err, size_t errsz);
 const char *o2n_log_dir(void);
 void o2n_log_set_dir(const char *game);
 
-/* Log file (launcher main thread only). */
+/* Log file: boot pumps it, then a dedicated writer owns it during play. */
 bool o2n_logfile_open(const char *path);
-void o2n_logfile_pump(void); /* drain the ring to the file and fsync */
+void o2n_logfile_pump(void);
+void o2n_logfile_start(void);
+void o2n_logfile_flush(void);
+uint32_t o2n_logfile_errors(void);
 void o2n_logfile_close(void);
 void o2n_logfile_set_mirror(void (*print)(const char *line, size_t len));
 

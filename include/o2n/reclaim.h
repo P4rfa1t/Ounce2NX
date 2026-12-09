@@ -38,6 +38,10 @@ void o2n_reclaim_tick(void);
    the bytes given back. Rate limited; never on a game thread. */
 uint64_t o2n_reclaim_now(uint64_t want, bool failed);
 
+/* Service thread: give back whole, all-zero lazy chunks in this range.
+   The caller has excluded GPU mappings and keeps them out until return. */
+uint64_t o2n_reclaim_pool_zeros(uint64_t addr, uint64_t size);
+
 /* Times the game's threads were paused for a reclaim so far (any thread). */
 uint64_t o2n_reclaim_pauses(void);
 /* Nanoseconds the game's threads were held for reclaim batches so far. */

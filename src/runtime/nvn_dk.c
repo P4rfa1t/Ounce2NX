@@ -57,6 +57,7 @@
 #include "o2n/textdraw.h"
 #include "o2n/texkeep.h"
 #include "o2n/util.h"
+#include "o2n/vdec.h"
 
 #define SC_WIDTH O2N_OUTPUT_WIDTH
 #define SC_HEIGHT O2N_OUTPUT_HEIGHT
@@ -152,7 +153,7 @@ static bool g_arena_up;
 static uint64_t g_arena_size;
 static uint32_t g_dk_errors;
 static void gpu_error_report(void);
-static void gpu_channel_log(const char *who, DkQueue dq);
+static uint32_t gpu_channel_log(const char *who, DkQueue dq);
 static uint64_t g_fault_addr; /* the last GPU page fault's address (gpu_channel_log) */
 /* The NvGpuChannel inside deko3d's Queue object (see gpu_channel_log). */
 #define DK_QUEUE_CHANNEL_OFFSET 0x18
@@ -3820,11 +3821,37 @@ void o2n_nvn_gpu_span_drop(uint32_t slot)
 /* Textures the game finalized whose images stay for commands it recorded
    before (o2n/texkeep.h). Service thread only. */
 static O2nTexKeep g_tex_keep;
+static uint32_t g_native_tex[64];
+static uint32_t g_native_tex_n;
+static uint32_t g_native_tex_ver;
+static DkQueue g_texel_q;
+
+static void native_tex_sweep(void);
 
 static void tex_free(uint32_t slot)
 {
     NvnTexHost *h = nvn_tex_host(slot);
     if (h) {
+        if (h->native_mb) {
+            /* Commands already submitted to any game queue may sample it. */
+            for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+                if (g_nvn.queues[i].q) {
+                    dkQueueWaitIdle(g_nvn.queues[i].q);
+                }
+            }
+            if (g_texel_q) {
+                dkQueueWaitIdle(g_texel_q);
+            }
+            dkMemBlockDestroy(h->native_mb);
+            h->native_mb = NULL;
+            h->native_pool = 0;
+            for (uint32_t i = 0; i < g_native_tex_n; i++) {
+                if (g_native_tex[i] == slot) {
+                    g_native_tex[i] = g_native_tex[--g_native_tex_n];
+                    break;
+                }
+            }
+        }
         h->fini = 0;
         h->ok = 0;
         __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
@@ -3839,7 +3866,7 @@ static void tex_fini(uint32_t slot)
     if (!h || h->fini) {
         return;
     }
-    if (!h->ok) {
+    if (h->native_mb || !h->ok) {
         tex_free(slot);
         return;
     }
@@ -3873,7 +3900,9 @@ static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data)
     }
     if (h->state == 1 && !(data && (h->flags & NVN_POOL_SHADER_CODE))) {
         if (h->vp && off < h->size) {
-            (void)o2n_nvn_vpool_ensure(slot, off, size); /* runs waiting for their first use */
+            if (o2n_nvn_vpool_ensure(slot, off, size)) {
+                return 0;
+            }
         }
         return off < h->size ? h->gpu + off : 0;
     }
@@ -4017,10 +4046,11 @@ static void shader_seen(uint64_t addr, uint64_t size)
  * The bytes of the levels a texture leaves out, [off, off + lead) of its
  * pool, are never read: their whole chunks are given back with their data,
  * as finalized pools are (lazy memory: unmapped; the game's own memory with
- * own-memory reclaims: o2n_gb_drop). Chunks under a GPU block of the pool stay (the
- * kernel keeps memory a device maps). A touch maps a chunk again as zero.
+ * own-memory reclaims: o2n_gb_drop). Chunks under a whole-pool or partial GPU
+ * block stay, including padding mapped by range_get. A touch maps a chunk
+ * again as zero.
  * Service thread, after the texture's image is made. */
-static uint64_t g_cut_tex, g_cut_bytes, g_cut_given;
+static uint64_t g_cut_tex, g_cut_bytes, g_cut_given, g_cut_pinned;
 static uint32_t g_cut_refused, g_cut_over;
 
 static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
@@ -4033,13 +4063,17 @@ static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
     }
     uint64_t chunk = lazy ? 1ull << c->shift : O2N_GB_CHUNK;
     uint64_t lo = (a + chunk - 1) & ~(chunk - 1), hi = (a + lead) & ~(chunk - 1);
-    uint64_t got = 0, run = 0, run_lo = 0;
+    bool whole = h->state == 1 && h->mb;
+    uint64_t got = 0, pinned = 0, run = 0, run_lo = 0;
     for (uint64_t ca = lo; ca <= hi; ca += chunk) {
-        bool take = ca < hi;
+        bool take = ca < hi && !whole;
         for (const NvnRange *e = h->ranges; take && e; e = e->next) {
             uint64_t elo = (uint64_t)(uintptr_t)h->cpu + e->lo;
             uint64_t ehi = (uint64_t)(uintptr_t)h->cpu + e->hi;
             take = ca + chunk <= elo || ca >= ehi;
+        }
+        if (ca < hi && !take) {
+            pinned += chunk;
         }
         if (take && lazy) {
             if (o2n_commit_mapped(c, ca) &&
@@ -4069,6 +4103,7 @@ static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
     }
     h->dropped += got;
     __atomic_add_fetch(&g_cut_given, got, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_cut_pinned, pinned, __ATOMIC_RELAXED);
     static uint32_t logged;
     if (logged < 4 && got) {
         logged++;
@@ -4317,11 +4352,12 @@ static void cut_log(void)
     }
     last = n;
     O2N_INFO("memory: %lu textures drawn at most %u pixels on a side (texture_size): %lu MiB "
-             "of larger levels left out, %lu MiB of that given back; %u copies or targets of "
-             "such levels skipped, %u textures over them",
+             "of larger levels left out, %lu MiB given back, %lu MiB of whole chunks kept "
+             "under GPU blocks; %u copies or targets of such levels skipped, %u textures over them",
              (unsigned long)n, o2n_nvn_texture_size(),
              (unsigned long)(__atomic_load_n(&g_cut_bytes, __ATOMIC_RELAXED) >> 20),
              (unsigned long)(__atomic_load_n(&g_cut_given, __ATOMIC_RELAXED) >> 20),
+             (unsigned long)(__atomic_load_n(&g_cut_pinned, __ATOMIC_RELAXED) >> 20),
              __atomic_load_n(&g_cut_refused, __ATOMIC_RELAXED), g_cut_over);
 }
 
@@ -4530,12 +4566,8 @@ static void tex_cut_done(const NvnTexHost *h, NvnPoolHost *ph, uint64_t off, uin
     cut_drop(h->pool, ph, off, lead);
 }
 
-static uint32_t tex_init(NvnCall *c)
+static uint32_t tex_alloc(void)
 {
-    const NvnTex *t = c->p[0];
-    if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
-        return k_fail;
-    }
     /* A slot, in a block of the table made here on first need. */
     uint32_t slot = 0;
     o2n_spin_lock(&g_nvn.lock);
@@ -4564,6 +4596,18 @@ static uint32_t tex_init(NvnCall *c)
     o2n_spin_unlock(&g_nvn.lock);
     if (!slot) {
         ONCE("NVN: texture table full");
+    }
+    return slot;
+}
+
+static uint32_t tex_init(NvnCall *c)
+{
+    const NvnTex *t = c->p[0];
+    if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
+        return k_fail;
+    }
+    uint32_t slot = tex_alloc();
+    if (!slot) {
         return k_fail;
     }
     NvnTexHost *h = nvn_tex_host(slot);
@@ -6661,6 +6705,13 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
     /* Graphics and compute programs have separate bind points: binding one
        leaves the other bound. */
     uint32_t mask = nvn_stage_mask_to_dk(r->stages);
+    NvnProgHost *p = nvn_prog_host(r->prog);
+    bool loaded = p && prog_load(p);
+    if (loaded && (mask & DkStageFlag_Compute) && (mask & DkStageFlag_GraphicsMask)) {
+        /* deko3d treats the first shader as compute whenever its bit is set. */
+        mask &= p->dk_mask & DkStageFlag_Compute ? (uint32_t)DkStageFlag_Compute
+                                                : (uint32_t)DkStageFlag_GraphicsMask;
+    }
     if (mask & DkStageFlag_Compute) {
         rs->cprog = r->prog;
         rs->dirty |= NVN_DIRTY_COMPUTE;
@@ -6675,8 +6726,7 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
         rs->dirty |= NVN_DIRTY_GFX;
         rs->gs_check = 1;
     }
-    NvnProgHost *p = nvn_prog_host(r->prog);
-    if (!p || !prog_load(p)) {
+    if (!loaded) {
         return;
     }
     const DkShader *sh[NVN_STAGES];
@@ -8422,6 +8472,9 @@ static void fr_dump_range(uint32_t qi, uint64_t lo, uint64_t hi, const char *why
     uint64_t oldest = q->records >= FR_N ? q->records - FR_N + 1 : 1;
     if (lo < oldest) {
         lo = oldest;
+    }
+    if (hi < lo) {
+        return;
     }
     if (hi - lo + 1 > max) {
         lo = hi - max + 1;
@@ -12110,11 +12163,30 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
 }
 
+/* Replay timing is sampled only with diagnostics or draw timing enabled. */
+static uint64_t g_replay_ticks[OP_COUNT + 1], g_replay_count[OP_COUNT + 1];
+static uint64_t g_replay_ringwait;
+
+static void replay_rec_timed(void *ctx, uint32_t op, const void *pl, uint32_t size)
+{
+    uint64_t start = armGetSystemTick();
+    replay_rec(ctx, op, pl, size);
+    uint32_t kind = op < OP_COUNT ? op : OP_COUNT;
+    g_replay_ticks[kind] += armGetSystemTick() - start;
+    g_replay_count[kind]++;
+}
+
 /* The records of the list at handle, replayed on queue q. */
 static __attribute__((noinline)) void replay_list(NvnQueueHost *q, uint64_t handle,
                                                   O2nNvnWalk *w)
 {
-    o2n_nvn_cmd_walk_inline(handle, replay_rec, q, w);
+    if (g_o2n_gfx.diagnostics || g_o2n_gfx.draw_timing) {
+        uint64_t ring = g_ringwait_ticks;
+        o2n_nvn_cmd_walk_inline(handle, replay_rec_timed, q, w);
+        g_replay_ringwait += g_ringwait_ticks - ring;
+    } else {
+        o2n_nvn_cmd_walk_inline(handle, replay_rec, q, w);
+    }
 }
 
 static bool fp_mark(NvnQueueHost *q, uint32_t kind);
@@ -12138,7 +12210,12 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     rx_set(RX_FR, o2n_log_get_level() >= O2N_LOG_INFO);
     g_pg_unshown += q->rs.unshown;
     o2n_nvn_nocpu_sweep();
+    native_tex_sweep();
     ring_begin(q);
+    if (q->native_tex_ver != g_native_tex_ver) {
+        dkCmdBufBarrier(q->cb, DkBarrier_None, DkInvalidateFlags_Image);
+        q->native_tex_ver = g_native_tex_ver;
+    }
     bc_clear(slot - 1);
     cs_submit_edge();
     tc_sync(q->cb, &q->rs);
@@ -12182,6 +12259,20 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
 
 /* --- windows ------------------------------------------------------------------------- */
 
+static void overlay_forget_window(uint32_t slot);
+
+/* deko3d stores pointers to the images it is given. Keep their addresses
+   stable across guest slots and while the producer is parked. */
+static struct {
+    DkSwapchain sc;
+    DkMemBlock mem;
+    DkImage images[NVN_SC_IMAGES_MAX];
+    uint32_t nimg, img_w, img_h;
+    int32_t interval;
+    uint64_t layer_id;
+    bool parked;
+} g_sc_cache;
+
 /* The picture's size for the console mode the game last read: 1920x1080
    docked with docked_output = 1080, else 1280x720. The swapchain images
    then have the docked size, and the crop shows 1280x720 of them in
@@ -12221,78 +12312,141 @@ static void output_follow(NvnWinHost *w, bool first)
     }
 }
 
-static uint32_t win_init(uint32_t slot)
+static DkSwapchain make_swapchain(DkSwapchainMaker *maker)
 {
-    NvnWinHost *w = &g_nvn.wins[slot - 1];
-    if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
-        return k_fail;
+    NvnGuard guard;
+    if (GUARD_TRY(&guard)) {
+        guard_log("swapchain creation");
+        return NULL;
     }
-    void *nwin = o2n_gfx_take_window();
-    if (!nwin) {
-        O2N_ERR("NVN: no window for the swapchain");
-        return k_fail;
+    DkSwapchain sc = dkSwapchainCreate(maker);
+    GUARD_END(&guard);
+    return sc;
+}
+
+static void swapchain_cache_destroy(void)
+{
+    if (!g_sc_cache.sc) {
+        return;
     }
+    /* win_fini idled the queues before parking; only a live slot can
+       submit work that uses these images. */
+    dkSwapchainDestroy(g_sc_cache.sc);
+    dkMemBlockDestroy(g_sc_cache.mem);
+    memset(&g_sc_cache, 0, sizeof(g_sc_cache));
+    g_nvn.native_window = NULL;
+    o2n_gfx_release_window();
+}
+
+static bool win_swapchain_create(NvnWinHost *w)
+{
     DkImageLayoutMaker lm;
     dkImageLayoutMakerDefaults(&lm, g_nvn.dev);
     lm.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
     lm.format = DkImageFormat_RGBA8_Unorm;
-    /* docked_output = 720: 1280x720 images, no crop (as before 1080p
-       output). 1080: images of the docked size, cropped by the mode. */
-    bool big = g_o2n_gfx.docked_output != 720;
-    w->img_w = big ? O2N_OUTPUT_DOCKED_WIDTH : SC_WIDTH;
-    w->img_h = big ? O2N_OUTPUT_DOCKED_HEIGHT : SC_HEIGHT;
     lm.dimensions[0] = w->img_w;
     lm.dimensions[1] = w->img_h;
     DkImageLayout l;
     dkImageLayoutInitialize(&l, &lm);
     uint32_t align = dkImageLayoutGetAlignment(&l);
     uint32_t size = ((uint32_t)dkImageLayoutGetSize(&l) + align - 1) & ~(align - 1);
-    /* As many images as the game has window textures (2 or 3), as the game
-       asked. The present op took 15-26 ms of the service thread's time a
-       frame (hardware runs at res:540 and res:720), and every game thread's
-       NVN calls wait behind it. That two images made acquiring the next one
-       wait for the display is a guess, unverified; the frame pacing report
-       splits the present op to check it. */
-    w->nimg = w->ntex < 2 ? 2 : w->ntex > NVN_SC_IMAGES_MAX ? NVN_SC_IMAGES_MAX : (uint32_t)w->ntex;
     DkMemBlockMaker mm;
     dkMemBlockMakerDefaults(&mm, g_nvn.dev,
                             (w->nimg * size + DK_MEMBLOCK_ALIGNMENT - 1) &
                                 ~(DK_MEMBLOCK_ALIGNMENT - 1));
     mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
-    w->mem = memblock_create(&mm);
-    if (!w->mem) {
+    DkMemBlock mem = memblock_create(&mm);
+    if (!mem) {
         O2N_ERR("NVN: swapchain image memory failed");
-        return k_fail;
+        return false;
     }
     const DkImage *pi[NVN_SC_IMAGES_MAX];
     for (uint32_t i = 0; i < w->nimg; i++) {
-        dkImageInitialize(&w->images[i], &l, w->mem, (uint32_t)i * size);
-        pi[i] = &w->images[i];
+        dkImageInitialize(&g_sc_cache.images[i], &l, mem, i * size);
+        pi[i] = &g_sc_cache.images[i];
     }
-    DkSwapchainMaker sm;
-    dkSwapchainMakerDefaults(&sm, g_nvn.dev, nwin, pi, w->nimg);
-    w->sc = dkSwapchainCreate(&sm);
-    if (!w->sc && w->nimg > 2) {
-        O2N_ERR("NVN: a swapchain of %u images failed; trying 2", w->nimg);
-        w->nimg = 2;
+    DkSwapchain sc = NULL;
+    void *nwin = o2n_gfx_take_window();
+    if (nwin) {
+        DkSwapchainMaker sm;
         dkSwapchainMakerDefaults(&sm, g_nvn.dev, nwin, pi, w->nimg);
-        w->sc = dkSwapchainCreate(&sm);
+        sc = make_swapchain(&sm);
+        if (!sc) {
+            o2n_gfx_release_window();
+            if (w->nimg > 2) {
+                O2N_INFO("NVN: a swapchain of %u images failed; trying 2", w->nimg);
+                nwin = o2n_gfx_take_window();
+                if (nwin) {
+                    w->nimg = 2;
+                    dkSwapchainMakerDefaults(&sm, g_nvn.dev, nwin, pi, w->nimg);
+                    sc = make_swapchain(&sm);
+                    if (!sc) {
+                        o2n_gfx_release_window();
+                    }
+                }
+            }
+        }
     }
-    if (!w->sc) {
-        O2N_ERR("NVN: deko3d swapchain failed");
-        dkMemBlockDestroy(w->mem);
-        w->mem = NULL;
+    if (!sc) {
+        O2N_ERR("NVN: %s", nwin ? "deko3d swapchain failed" : "no window for the swapchain");
+        dkMemBlockDestroy(mem);
+        return false;
+    }
+    g_nvn.native_window = nwin;
+    g_sc_cache.sc = sc;
+    g_sc_cache.mem = mem;
+    g_sc_cache.nimg = w->nimg;
+    g_sc_cache.img_w = w->img_w;
+    g_sc_cache.img_h = w->img_h;
+    g_sc_cache.layer_id = o2n_gfx_game_layer_id(nwin);
+    return true;
+}
+
+static uint32_t win_init(uint32_t slot)
+{
+    NvnWinHost *w = &g_nvn.wins[slot - 1];
+    if (g_sc_cache.sc && !g_sc_cache.parked) {
+        O2N_ERR("NVN: the game layer already has a live window");
         return k_fail;
     }
+    /* 1080p images are cropped to 720p in handheld mode. The swapchain has
+       as many images as the game has window textures, from two to three. */
+    bool big = g_o2n_gfx.docked_output != 720;
+    w->img_w = big ? O2N_OUTPUT_DOCKED_WIDTH : SC_WIDTH;
+    w->img_h = big ? O2N_OUTPUT_DOCKED_HEIGHT : SC_HEIGHT;
+    w->nimg = w->ntex < 2 ? 2 : w->ntex > NVN_SC_IMAGES_MAX ? NVN_SC_IMAGES_MAX : (uint32_t)w->ntex;
+    uint64_t layer = o2n_gfx_game_layer_id(g_nvn.native_window);
+    bool reuse = g_sc_cache.sc && layer && g_sc_cache.layer_id == layer &&
+                 g_sc_cache.img_w == w->img_w && g_sc_cache.img_h == w->img_h &&
+                 g_sc_cache.nimg == w->nimg;
+    if (!reuse) {
+        swapchain_cache_destroy();
+        if (make_device(g_nvn.origin, g_nvn.depth) != 0 || !win_swapchain_create(w)) {
+            return k_fail;
+        }
+    }
+    g_sc_cache.parked = false;
+    w->sc = g_sc_cache.sc;
+    w->images = g_sc_cache.images;
     w->sc_interval = w->interval > 0 ? w->interval : 1;
-    dkSwapchainSetSwapInterval(w->sc, (uint32_t)w->sc_interval);
+    if (!reuse || w->sc_interval != g_sc_cache.interval) {
+        dkSwapchainSetSwapInterval(w->sc, (uint32_t)w->sc_interval);
+    }
     w->width = SC_WIDTH;
     w->height = SC_HEIGHT;
+    w->presents = 0;
+    output_follow(w, true);
+    o2n_gfx_set_window_active(true);
+    static bool reuse_logged;
+    if (reuse && !reuse_logged) {
+        O2N_INFO("NVN: window %u reused cached swapchain %ux%u x%u (layer %lu)", slot,
+                 w->img_w, w->img_h, w->nimg, (unsigned long)layer);
+        reuse_logged = true;
+    }
     O2N_INFO("NVN: window %u: %d game texture(s), swapchain %ux%u x%u (interval %d), docked "
              "output %ux%u",
              slot, w->ntex, w->img_w, w->img_h, w->nimg, w->interval,
              big ? O2N_OUTPUT_DOCKED_WIDTH : SC_WIDTH, big ? O2N_OUTPUT_DOCKED_HEIGHT : SC_HEIGHT);
-    output_follow(w, true);
     return 0;
 }
 
@@ -12305,16 +12459,32 @@ static uint32_t win_fini(uint32_t slot)
         }
     }
     if (w->sc) {
-        dkSwapchainDestroy(w->sc);
+        g_sc_cache.interval = w->sc_interval;
+        g_sc_cache.parked = true;
+        o2n_gfx_set_window_active(false);
     }
-    if (w->mem) {
-        dkMemBlockDestroy(w->mem);
-    }
+    overlay_forget_window(slot);
     O2N_INFO("NVN: window %u closed after %lu presents", slot, (unsigned long)w->presents);
-    w->sc = NULL;
-    w->mem = NULL;
+    memset(&w->ntex, 0, sizeof(*w) - offsetof(NvnWinHost, ntex));
     __atomic_store_n(&w->used, 0, __ATOMIC_RELEASE);
     return 0;
+}
+
+bool o2n_nvn_close_windows(void)
+{
+    NvnGuard guard;
+    if (GUARD_TRY(&guard)) {
+        guard_log("closing the game display");
+        return false;
+    }
+    for (uint32_t i = 0; i < NVN_MAX_WINDOWS; i++) {
+        if (g_nvn.wins[i].sc) {
+            win_fini(i + 1);
+        }
+    }
+    swapchain_cache_destroy();
+    GUARD_END(&guard);
+    return true;
 }
 
 /* --- present probe: what the screen shows ------------------------------------------- */
@@ -12722,6 +12892,13 @@ static struct {
     uint64_t first_present, last_present, last_stall, stall_presents;
     bool gpu_busy_logged;
 } g_ovl;
+
+static void overlay_forget_window(uint32_t slot)
+{
+    if (g_ovl.have_last && g_ovl.last_w == slot) {
+        g_ovl.have_last = false;
+    }
+}
 
 static bool ovl_font(void)
 {
@@ -13162,6 +13339,7 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx)
     dd_present(w->presents);
     big_idle(w->presents);
     __atomic_add_fetch(&g_o2n_gfx.frames, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_o2n_gfx.game_frames, 1, __ATOMIC_RELAXED);
     uint64_t now = armGetSystemTick();
     g_ovl.have_last = true;
     g_ovl.last_q = qslot;
@@ -13289,6 +13467,7 @@ static uint32_t device_reset(void)
         }
         g_nvn.pools[i].state = 0;
     }
+    swapchain_cache_destroy();
     big_fini();
     o2n_nvn_vpool_device_reset();
     __atomic_store_n(&g_nvn.device_up, false, __ATOMIC_RELEASE);
@@ -13331,6 +13510,9 @@ static uint32_t device_reset(void)
     /* Every block and queue made on the device goes with it: the start-up
        self-test closes its device and the game's is a new one, so anything
        kept from the first (the texel read queue was) is freed memory. */
+    while (g_native_tex_n) {
+        tex_free(g_native_tex[g_native_tex_n - 1]);
+    }
     texel_fini();
     if (g_standin) {
         dkMemBlockDestroy(g_standin);
@@ -13391,6 +13573,7 @@ static const char *const k_nc_names[NC_OPS] = {
     [NC_SUBMIT] = "submit",           [NC_QUEUE_FENCE] = "queue fence",
     [NC_QUEUE_WAIT] = "queue wait",   [NC_QUEUE_FINISH] = "queue finish",
     [NC_SYNC_POLL] = "sync poll",     [NC_TEX_INIT] = "texture init",
+    [NC_TEX_INIT_NATIVE] = "native texture init",
     [NC_TEX_FINI] = "texture finalize", [NC_SAMPLER_DESC] = "sampler descriptor",
     [NC_WIN_INIT] = "window init",    [NC_WIN_FINI] = "window finalize",
     [NC_PRESENT] = "present",         [NC_PROG_FREE] = "program free",
@@ -13399,7 +13582,7 @@ static const char *const k_nc_names[NC_OPS] = {
     [NC_SHADER_SEEN] = "shader seen", [NC_CS_TEST] = "compute test",
     [NC_GPU_BENCH] = "GPU bench",     [NC_SYNC_FINI] = "sync finalize",
 };
-_Static_assert(NC_GPU_BENCH < NC_OPS, "service call counters");
+_Static_assert(NC_SYNC_FINI < NC_OPS, "service call counters");
 
 /* --- frame pacing ------------------------------------------------------------ */
 
@@ -13440,6 +13623,7 @@ _Static_assert(NC_GPU_BENCH < NC_OPS, "service call counters");
 #define FP_CONTROL_EVERY 16u /* one frame in this many without pass timestamps */
 #define FP_NO_SET 0xFFu      /* the set of a timestamp in such a frame: none */
 #define FP_WINDOW 600u
+#define FP_WINDOW_NS UINT64_C(20000000000)
 #define FP_PARTIAL_MIN 60u /* the fewest frames o2n_nvn_window_flush sums up */
 #define FP_HITCH_MS 100u
 #define FP_HITCH_LINES 16u /* long-frame lines in each FP_WINDOW */
@@ -13499,6 +13683,7 @@ static struct {
     O2nPassTable pt;
     struct { /* the window: frames read since the last summary */
         uint64_t first, frames, cpu, busy, late, untimed, hist[7];
+        uint64_t start_tick; /* first frame, including frames without GPU samples */
         uint64_t gpu0, gpu1, tick0, tick1; /* first and last frame end, GPU and CPU */
         uint64_t nc[NC_OPS], wait[2], faults, pauses, blocks;
         uint64_t acquire, ringwait, pring, qpresent, romfs, pause_ns, limit, ring_taken, pcpu;
@@ -14858,9 +15043,76 @@ static void fp_cpu_log(uint64_t n)
 #undef D10
 }
 
+void o2n_nvn_s2_report(void)
+{
+    static const char prefix[] = "NVN: Switch 2 stub calls:";
+    /* Leave room for the logger's level prefix and terminator. */
+    char line[O2N_LOG_LINE_MAX - 4] = "NVN: Switch 2 stub calls:";
+    size_t len = sizeof(prefix) - 1;
+    for (size_t i = 0; i < g_o2n_nvn_s2_stub_count; i++) {
+        const NvnS2Stub *stub = &g_o2n_nvn_s2_stubs[i];
+        uint64_t count = __atomic_load_n(stub->calls, __ATOMIC_RELAXED);
+        if (!count) {
+            continue;
+        }
+        char entry[sizeof(line) - sizeof(prefix)];
+        int n = snprintf(entry, sizeof(entry), " %s=%lu", stub->name, (unsigned long)count);
+        if (n < 0 || (size_t)n >= sizeof(entry)) {
+            O2N_INFO("%s %s=%lu", prefix, stub->name, (unsigned long)count);
+            continue;
+        }
+        if (len + (size_t)n >= sizeof(line)) {
+            O2N_INFO("%s", line);
+            len = sizeof(prefix) - 1;
+        }
+        memcpy(line + len, entry, (size_t)n + 1);
+        len += (size_t)n;
+    }
+    if (len > sizeof(prefix) - 1) {
+        O2N_INFO("%s", line);
+    }
+}
+
+static void fp_replay_log(uint64_t frames)
+{
+    uint64_t total = 0;
+    for (uint32_t k = 0; k <= OP_COUNT; k++) {
+        total += g_replay_ticks[k];
+    }
+    O2N_INFO("frame pacing: replay by record kind: %lu us a frame, %lu us waiting for command "
+             "ring slices (included), most expensive records:",
+             (unsigned long)(armTicksToNs(total) / frames / 1000),
+             (unsigned long)(armTicksToNs(g_replay_ringwait) / frames / 1000));
+    for (uint32_t i = 0; i < 10; i++) {
+        uint32_t best = OP_COUNT + 1;
+        for (uint32_t k = 0; k <= OP_COUNT; k++) {
+            if (g_replay_ticks[k] && (best > OP_COUNT || g_replay_ticks[k] > g_replay_ticks[best])) {
+                best = k;
+            }
+        }
+        if (best > OP_COUNT) {
+            break;
+        }
+        uint64_t ns = armTicksToNs(g_replay_ticks[best]);
+        uint64_t count = g_replay_count[best];
+        const char *name = best < OP_COUNT && k_op_name[best] ? k_op_name[best] : "?";
+        O2N_INFO("frame pacing:   %s: %lu us a frame, %lu calls a frame, %lu ns a call",
+                 name, (unsigned long)(ns / frames / 1000), (unsigned long)(count / frames),
+                 (unsigned long)(ns / count));
+        g_replay_ticks[best] = 0;
+    }
+    memset(g_replay_ticks, 0, sizeof(g_replay_ticks));
+    memset(g_replay_count, 0, sizeof(g_replay_count));
+    g_replay_ringwait = 0;
+}
+
 static void fp_window_log(void)
 {
     uint64_t n = g_fp.w.frames;
+    if (g_o2n_gfx.diagnostics || g_o2n_gfx.draw_timing) {
+        fp_replay_log(n);
+    }
+    o2n_nvn_s2_report();
     uint64_t cpu_ns = armTicksToNs(g_fp.w.tick1 - g_fp.w.tick0);
     if (g_fp.w.gpu1 > g_fp.w.gpu0 && cpu_ns >= 1000000ull) {
         g_fp.tpm = (g_fp.w.gpu1 - g_fp.w.gpu0) * 1000000ull / cpu_ns;
@@ -15082,6 +15334,11 @@ static void fp_window_log(void)
     O2N_INFO("frame pacing: RomFS reads %lu.%lu ms, reclaim pauses %lu.%lu ms, fps_limit sleep "
              "%lu.%lu ms a frame",
              X10(rf), X10(pz), X10(lm));
+    uint32_t cbs = __atomic_load_n(&g_o2n_nvn_cb_skipped, __ATOMIC_RELAXED);
+    if (cbs) {
+        O2N_INFO("NVN: %u memory callback(s) not called so far: the game had turned them off",
+                 cbs);
+    }
     O2N_INFO("frame pacing: the presenting game thread ran %lu.%lu ms a frame on the CPU, from "
              "present to present (without its waits and the fps_limit sleep)",
              X10(pc));
@@ -15353,6 +15610,7 @@ static void fp_read(uint64_t r)
     uint64_t d_blk = b->blk - a->blk;
     if (!g_fp.w.frames) {
         g_fp.w.first = r;
+        g_fp.w.start_tick = b->tick;
     }
     g_fp.w.frames++;
     g_fp.w.cpu += cpu;
@@ -15492,7 +15750,9 @@ static void fp_read(uint64_t r)
                  (unsigned long)fp_ms(d_ldr), (unsigned long)d_blocks,
                  (unsigned long)fp_ms(d_blk));
     }
-    if (g_fp.w.frames >= FP_WINDOW) {
+    if (g_fp.w.frames >= FP_WINDOW ||
+        (g_fp.w.frames >= FP_PARTIAL_MIN &&
+         armTicksToNs(b->tick - g_fp.w.start_tick) >= FP_WINDOW_NS)) {
         fp_window_log();
     }
 }
@@ -15975,16 +16235,16 @@ static void gpu_addr_describe(uint64_t addr, char *out, size_t outsz)
              "no texture, image or pool block (the runtime's own memory, or unmapped)");
 }
 
-/* Reads and decodes why the GPU channel of deko3d queue dq failed; who
-   names the queue in the log. */
-static void gpu_channel_log(const char *who, DkQueue dq)
+/* Logs why the GPU channel of deko3d queue dq failed and returns the
+   error type, or zero if unreadable. */
+static uint32_t gpu_channel_log(const char *who, DkQueue dq)
 {
     NvGpuChannel *ch = (NvGpuChannel *)((uint8_t *)dq + DK_QUEUE_CHANNEL_OFFSET);
     if (!ch->base.has_init || !ch->base.fd) {
         O2N_ERR("NVN: %s: the GPU channel failed (deko3d error state); its details are not "
                 "readable",
                 who);
-        return;
+        return 0u;
     }
     /* The ioctls themselves, which can be read again: libnx's
        nvGpuChannelGetErrorNotification first waits on the auto-clearing
@@ -16027,31 +16287,7 @@ static void gpu_channel_log(const char *who, DkQueue dq)
     } else if (R_SUCCEEDED(re) && e.type == 4) {
         O2N_ERR("NVN: %s: GPU timeout (a command or shader ran too long)", who);
     }
-}
-
-static void gpu_error_report(void)
-{
-    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
-        NvnQueueHost *q = &g_nvn.queues[i];
-        if (!q->q || g_gpu_err_logged[i] || !dkQueueIsInErrorState(q->q)) {
-            continue;
-        }
-        g_gpu_err_logged[i] = true;
-        char who[16];
-        snprintf(who, sizeof(who), "queue %u", i + 1);
-        gpu_channel_log(who, q->q);
-        O2N_ERR("NVN: queue %u: last record replayed: %lu (op %u); the channel was first seen "
-                "failed before submit %lu (records %lu-%lu of the one before)",
-                i + 1, (unsigned long)g_rec_index, g_rec_op, (unsigned long)g_gpu_err_submit[i],
-                (unsigned long)g_gpu_err_recs[i][0], (unsigned long)g_gpu_err_recs[i][1]);
-        if (g_cap_on) {
-            cap_stop("the GPU channel failed");
-        }
-        if (!g_gpu_err_submit[i]) {
-            fr_dump(i, q->records > 400 ? q->records - 400 : 1, q->records,
-                    "the last records before the GPU channel was found failed");
-        }
-    }
+    return R_SUCCEEDED(re) ? e.type : 0u;
 }
 
 /* The most lists a queue had sent that the GPU had not passed yet, seen at
@@ -16077,7 +16313,7 @@ static uint32_t lists_behind(const QueueRing *r, uint32_t cap)
 /* A fault report: the queue's last 16 lists, the newest first, with their
    records, whether the GPU passed each (its report), and the report's raw
    GPU timestamp. */
-static void list_table_log(uint32_t qi, const QueueRing *r)
+static void list_table_log(uint32_t qi, const QueueRing *r, bool pending_unsent)
 {
     for (uint32_t back = 1; back <= 16 && back <= r->seq; back++) {
         uint32_t s = r->seq - back;
@@ -16090,7 +16326,122 @@ static void list_table_log(uint32_t qi, const QueueRing *r)
                 qi + 1, s, (unsigned long)lo, (unsigned long)hi,
                 p == 1 ? "the GPU passed it" : p == 0 ? "not passed" : "not known",
                 r->prog_ok[s % PROG_N] ? "armed" : "not armed", (unsigned long)ts,
-                back == 1 ? " (not sent yet)" : "");
+                pending_unsent && back == 1 ? " (not sent yet)" : "");
+    }
+}
+
+/* The last completed list brackets the failed work from below. */
+static void gpu_fault_bracket_dump(uint32_t i, uint64_t hi, uint32_t err_type, bool pending_unsent)
+{
+    const QueueRing *r = &g_rings[i];
+    uint64_t fault_addr = err_type == 1 ? g_fault_addr : 0;
+    uint64_t done = 0, first_hi = hi;
+    uint32_t dseq = 0, ahead = 0;
+    bool known = false, all = false;
+    for (uint32_t back = pending_unsent ? 2u : 1u; back <= PROG_N && back <= r->seq; back++) {
+        uint32_t s = r->seq - back;
+        if (list_passed(r, s) == 1) {
+            done = r->list_rec[s % PROG_N];
+            dseq = s;
+            known = done < hi;
+            all = !known;
+            break;
+        }
+        first_hi = r->list_rec[s % PROG_N];
+        ahead++;
+    }
+
+    list_table_log(i, r, pending_unsent);
+    for (uint32_t j = 0; j < NVN_MAX_QUEUES; j++) {
+        const NvnQueueHost *q = &g_nvn.queues[j];
+        if (j == i || !q->q) {
+            continue;
+        }
+        bool errored = dkQueueIsInErrorState(q->q);
+        bool signalled = gpu_channel_signalled(q->q);
+        O2N_ERR("NVN: queue %u at queue %u's fault: %lu submits, %lu records; "
+                "error state %d, channel signalled %d",
+                j + 1, i + 1, (unsigned long)q->submits, (unsigned long)q->records,
+                errored, signalled);
+        list_table_log(j, &g_rings[j], false);
+        if (errored || signalled) {
+            char who[16];
+            snprintf(who, sizeof(who), "queue %u", j + 1);
+            gpu_channel_log(who, q->q);
+        }
+    }
+
+    if (all) {
+        O2N_ERR("NVN: queue %u: the GPU had finished every list sent (the last, list %u, "
+                "ends at record %lu) by its progress reports: the fault came after its last "
+                "report",
+                i + 1, dseq, (unsigned long)done);
+        fr_dump_writes(i, hi, "the last records submitted before the GPU channel signalled "
+                       "its error");
+    } else if (known) {
+        uint64_t end = hi - done > FR_FAULT_MAX ? done + FR_FAULT_MAX : hi;
+        O2N_ERR("NVN: queue %u: the GPU had finished list %u (records up to %lu) by its last "
+                "progress report, with %u newer lists submitted; the failed work is in records "
+                "%lu-%lu%s",
+                i + 1, dseq, (unsigned long)done, ahead, (unsigned long)(done + 1),
+                (unsigned long)hi, end < hi ? " (the first part dumped)" : "");
+        O2N_ERR("NVN: queue %u: before the fault the GPU was at most %u lists behind at a "
+                "submit (submit %lu)",
+                i + 1, g_lag_max[i], (unsigned long)g_lag_max_at[i]);
+        if (err_type == 4) {
+            if (first_hi > end) {
+                first_hi = end;
+            }
+            fr_dump_range(i, done + 1, first_hi, "the first list the GPU had not finished",
+                          FR_DUMP_MAX, false);
+            if (first_hi < end) {
+                fr_dump_range(i, first_hi + 1, end, "later records submitted after that list",
+                              FR_FAULT_MAX, true);
+            }
+        } else {
+            wlog_dump(i, done + 1, fault_addr);
+            fr_dump_range(i, done + 1, end, "the records submitted after the last list the GPU "
+                          "finished; the failed one is among them", FR_FAULT_MAX, true);
+        }
+    } else {
+        fr_dump_writes(i, hi,
+                       "the last records submitted before the GPU channel signalled its "
+                       "error (no progress report brackets it); the GPU runs behind, so the "
+                       "failed one is among them");
+    }
+    if (!known) {
+        wlog_dump(i, hi > 4000 ? hi - 4000 : 1, fault_addr);
+    }
+}
+
+static void gpu_error_report(void)
+{
+    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+        NvnQueueHost *q = &g_nvn.queues[i];
+        if (!q->q || g_gpu_err_logged[i] || !dkQueueIsInErrorState(q->q)) {
+            continue;
+        }
+        g_gpu_err_logged[i] = true;
+        char who[16];
+        snprintf(who, sizeof(who), "queue %u", i + 1);
+        uint32_t err_type = gpu_channel_log(who, q->q);
+        O2N_ERR("NVN: queue %u: last record replayed: %lu (op %u)",
+                i + 1, (unsigned long)g_rec_index, g_rec_op);
+        if (g_cap_on) {
+            cap_stop("the GPU channel failed");
+        }
+        if (!g_gpu_err_submit[i]) {
+            const QueueRing *r = &g_rings[i];
+            bool pending_unsent = r->seq >= 2 && r->list_rec[(r->seq - 1) % PROG_N] == q->records &&
+                                  g_rec_index == q->records;
+            uint64_t hi = pending_unsent ? r->list_rec[(r->seq - 2) % PROG_N] : q->records;
+            gpu_fault_bracket_dump(i, hi, err_type, pending_unsent);
+        } else {
+            O2N_ERR("NVN: queue %u: the channel was first seen failed before submit %lu "
+                    "(records %lu-%lu of the one before)",
+                    i + 1, (unsigned long)g_gpu_err_submit[i], (unsigned long)g_gpu_err_recs[i][0],
+                    (unsigned long)g_gpu_err_recs[i][1]);
+        }
     }
 }
 
@@ -16118,57 +16469,8 @@ static void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo)
         }
         char who[16];
         snprintf(who, sizeof(who), "queue %u", i + 1);
-        gpu_channel_log(who, q->q);
-        /* Only what was submitted can have failed: the records of the
-           submits before this one, not the ones this submit would send.
-           The newest list whose progress report is in brackets it from
-           below: the failed work comes after that list's last record. */
-        const QueueRing *r = &g_rings[i];
-        uint64_t hi = g_gpu_last_recs[i][1], done = 0;
-        uint32_t dseq = 0, ahead = 0;
-        bool known = false, all = false;
-        for (uint32_t back = 2; back <= PROG_N && back <= r->seq; back++) {
-            uint32_t s = r->seq - back; /* r->seq - 1: this list, not sent */
-            if (list_passed(r, s) == 1) {
-                done = r->list_rec[s % PROG_N];
-                dseq = s;
-                known = done < hi;
-                all = !known;
-                break;
-            }
-            ahead++;
-        }
-        if (all) {
-            O2N_ERR("NVN: queue %u: the GPU had finished every list sent (the last, list %u, "
-                    "ends at record %lu) by its progress reports: the fault came after its last "
-                    "report",
-                    i + 1, dseq, (unsigned long)done);
-            fr_dump_writes(i, hi, "the last records submitted before the GPU channel signalled "
-                           "its error");
-        } else if (known) {
-            uint64_t end = hi - done > FR_FAULT_MAX ? done + FR_FAULT_MAX : hi;
-            O2N_ERR("NVN: queue %u: the GPU had finished list %u (records up to %lu) by its last "
-                    "progress report, %u lists before this one; the failed work is in records "
-                    "%lu-%lu%s",
-                    i + 1, dseq, (unsigned long)done, ahead + 1, (unsigned long)(done + 1),
-                    (unsigned long)hi, end < hi ? " (the first part dumped)" : "");
-            O2N_ERR("NVN: queue %u: before the fault the GPU was at most %u lists behind at a "
-                    "submit (submit %lu)",
-                    i + 1, g_lag_max[i], (unsigned long)g_lag_max_at[i]);
-            list_table_log(i, r);
-            wlog_dump(i, done + 1, g_fault_addr);
-            fr_dump_range(i, done + 1, end, "the records submitted after the last list the GPU "
-                          "finished; the failed one is among them", FR_FAULT_MAX, true);
-        } else {
-            fr_dump_writes(i, hi,
-                           "the last records submitted before the GPU channel signalled its "
-                           "error (no progress report brackets it); the GPU runs behind, so the "
-                           "failed one is among them");
-        }
-        if (!known) {
-            list_table_log(i, r);
-            wlog_dump(i, hi > 4000 ? hi - 4000 : 1, g_fault_addr);
-        }
+        uint32_t err_type = gpu_channel_log(who, q->q);
+        gpu_fault_bracket_dump(i, g_gpu_last_recs[i][1], err_type, true);
     } else {
         uint32_t behind = lists_behind(&g_rings[i], 32);
         if (behind > g_lag_max[i]) {
@@ -16348,15 +16650,14 @@ bool o2n_nvn_serve_early(void)
 #define TEXEL_CMDMEM 0x4000u /* one copy's commands */
 static DkMemBlock g_texel_mb;
 static uint64_t g_texel_size;
-static DkQueue g_texel_q;
 static DkCmdBuf g_texel_cb;
 static DkMemBlock g_texel_cmd;
 static bool g_texel_q_tried, g_texel_q_bad;
 
-/* The texel read queue, made at the first read: copies only (no graphics or
+/* The texel copy queue, made at the first use: copies only (no graphics or
    compute, so no scratch or zcull memory), high priority so the GPU switches
-   to it soon while the game queues are busy. False: none, the read uses the
-   first live queue. */
+   to it soon while the game queues are busy. Reads can fall back to the
+   first live queue. A write must not wait on a game queue. */
 static bool texel_queue(void)
 {
     if (g_texel_q || g_texel_q_tried) {
@@ -16380,7 +16681,7 @@ static bool texel_queue(void)
         /* deko3d reports a failed queue through diagAbortWithResult. */
         NvnGuard g;
         if (GUARD_TRY(&g)) {
-            guard_log("dkQueueCreate (texel read queue)");
+            guard_log("dkQueueCreate (texel copy queue)");
             g_texel_q = NULL;
         } else {
             g_texel_q = dkQueueCreate(&qm);
@@ -16388,12 +16689,11 @@ static bool texel_queue(void)
         }
     }
     if (!g_texel_q) {
-        O2N_ERR("NVN: the texel read queue could not be made: block-linear texel reads wait for "
-                "the first game queue's work");
+        O2N_ERR("NVN: no texel copy queue: block-linear reads use the first game queue, "
+                "block-linear writes fail");
         return false;
     }
-    O2N_INFO("NVN: texel read queue made (copies only, high priority): block-linear texel "
-             "reads wait for their copy only, not for the game queues' work");
+    O2N_INFO("NVN: texel copy queue made (copies only, high priority)");
     return true;
 }
 
@@ -16421,6 +16721,178 @@ static void texel_fini(void)
     g_texel_q_tried = g_texel_q_bad = false;
 }
 
+static bool texel_staging_ensure(uint64_t total)
+{
+    if (!total || total > TEXEL_STAGING_MAX) {
+        return false;
+    }
+    if (total <= g_texel_size) {
+        return true;
+    }
+    if (g_texel_mb) {
+        dkMemBlockDestroy(g_texel_mb);
+        g_texel_mb = NULL;
+        g_texel_size = 0;
+    }
+    uint64_t size = (total + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)size);
+    /* Uncached on both sides: no L2 line of the block can go stale. */
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
+    g_texel_mb = memblock_create(&mm);
+    if (!g_texel_mb) {
+        ONCE("NVN: texel staging block of %lu MiB failed", (unsigned long)(size >> 20));
+        return false;
+    }
+    g_texel_size = size;
+    O2N_INFO("NVN: texel staging block: %lu MiB", (unsigned long)(size >> 20));
+    return true;
+}
+
+static bool texel_copy(uint32_t slot, bool read, const DkImageView *view, const DkImageRect *rect,
+                        const DkCopyBuf *buf)
+{
+    dkCmdBufClear(g_texel_cb);
+    if (read) {
+        dkCmdBufCopyImageToBuffer(g_texel_cb, view, rect, buf, 0);
+    } else {
+        dkCmdBufCopyBufferToImage(g_texel_cb, buf, view, rect, 0);
+        dkCmdBufBarrier(g_texel_cb, DkBarrier_Full, DkInvalidateFlags_Image);
+    }
+    dkQueueSubmitCommands(g_texel_q, dkCmdBufFinishList(g_texel_cb));
+    dkQueueWaitIdle(g_texel_q);
+    if (dkQueueIsInErrorState(g_texel_q)) {
+        g_texel_q_bad = true;
+        O2N_ERR("NVN: the texel copy queue failed (a GPU fault) on texture %u's %s",
+                slot, read ? "read" : "write");
+        return false;
+    }
+    return true;
+}
+
+static bool native_tex_upload(uint32_t slot, NvnTexHost *h, bool force)
+{
+    uint32_t cur_gen = o2n_vdec_native_gen(h->native_pool, h->native_slot);
+    if (!force && (!cur_gen || cur_gen == h->native_gen)) {
+        return true;
+    }
+    uint64_t total = (uint64_t)h->width * h->height * 4;
+    if (!texel_queue() || !texel_staging_ensure(total)) {
+        return false;
+    }
+    uint32_t gen;
+    uint8_t *dst = dkMemBlockGetCpuAddr(g_texel_mb);
+    bool picture = o2n_vdec_native_read_rgba(h->native_pool, h->native_slot, &gen, dst,
+                                            h->width, h->height, h->native_bgr);
+    if (!force && !gen) {
+        return true; /* pool finalized between the generation check and the read */
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    DkImageView view;
+    dkImageViewDefaults(&view, &h->img);
+    DkImageRect rect = {.width = h->width, .height = h->height, .depth = 1};
+    DkCopyBuf buf = {dkMemBlockGetGpuAddr(g_texel_mb), 0, 0};
+    NvnGuard g;
+    if (GUARD_TRY(&g)) {
+        guard_log("uploading a native image");
+        g_texel_q_bad = true;
+        return false;
+    }
+    bool copied = texel_copy(slot, false, &view, &rect, &buf);
+    GUARD_END(&g);
+    if (!copied) {
+        return false;
+    }
+    h->native_gen = force && !picture ? 0 : gen;
+    g_native_tex_ver++;
+    static bool noted;
+    if (picture && !noted) {
+        noted = true;
+        O2N_INFO("NVN: first native image uploaded to texture %u: pool %u slot %u, %ux%u",
+                 slot, h->native_pool, h->native_slot, h->width, h->height);
+    }
+    return true;
+}
+
+static void native_tex_sweep(void)
+{
+    for (uint32_t i = 0; i < g_native_tex_n; i++) {
+        uint32_t slot = g_native_tex[i];
+        native_tex_upload(slot, nvn_tex_host(slot), false);
+    }
+}
+
+static uint32_t tex_init_native(NvnCall *c)
+{
+    const NvnTex *t = c->p[0];
+    if (g_native_tex_n == O2N_ARRAY_SIZE(g_native_tex)) {
+        ONCE("NVN: native texture table full");
+        return k_fail;
+    }
+    if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
+        return k_fail;
+    }
+    if ((uint64_t)t->width * t->height * 4 > TEXEL_STAGING_MAX) {
+        ONCE("NVN: native texture %dx%d exceeds texel staging capacity", t->width, t->height);
+        return k_fail;
+    }
+    DkImageLayout layout;
+    if (!o2n_nvn_layout(t, &layout)) {
+        return k_fail;
+    }
+    uint64_t size = (dkImageLayoutGetSize(&layout) + DK_MEMBLOCK_ALIGNMENT - 1) &
+                    ~(uint64_t)(DK_MEMBLOCK_ALIGNMENT - 1);
+    if (!size || size > UINT32_MAX) {
+        return k_fail;
+    }
+    uint32_t slot = tex_alloc();
+    if (!slot) {
+        return k_fail;
+    }
+    NvnTexHost *h = nvn_tex_host(slot);
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)size);
+    /* Leave the CPU access bits clear, as for swapchain images. */
+    mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    DkMemBlock mb = memblock_create(&mm);
+    if (!mb) {
+        tex_free(slot);
+        return k_fail;
+    }
+    NvnGuard g;
+    if (GUARD_TRY(&g)) {
+        guard_log("initializing a native image texture");
+        dkMemBlockDestroy(mb);
+        tex_free(slot);
+        return k_fail;
+    }
+    dkImageInitialize(&h->img, &layout, mb, 0);
+    GUARD_END(&g);
+    h->native_mb = mb;
+    h->native_pool = (uint32_t)c->a[3];
+    h->native_slot = (uint32_t)c->a[4];
+    h->native_gen = 0;
+    h->native_bgr = c->a[5] != 0;
+    h->format = t->format;
+    h->width = (uint32_t)t->width;
+    h->height = (uint32_t)t->height;
+    h->target = NVN_TARGET_2D;
+    h->levels = h->layers = h->samples = 1;
+    h->gpu = dkMemBlockGetGpuAddr(mb);
+    h->bytes = h->ibytes = size;
+    h->ok = 1;
+    g_native_tex[g_native_tex_n++] = slot;
+    if (!native_tex_upload(slot, h, true)) {
+        tex_free(slot);
+        return k_fail;
+    }
+    g_nvn.textures++;
+    c->a[0] = slot;
+    c->a[1] = size;
+    c->a[2] = h->gpu;
+    return 0;
+}
+
 /* raw, raw_src, raw_len: for a read, the texture's storage is also copied
    to raw right after the GPU copy, before any other work is sent (nvn.c
    bl_check compares the two). */
@@ -16428,18 +16900,14 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
                        const void *src, void *dst, uint64_t raw_src, uint64_t raw_len, void *raw)
 {
     NvnTexHost *h = nvn_tex_host(slot);
-    NvnQueueHost *q = NULL;
-    for (uint32_t i = 0; i < NVN_MAX_QUEUES && !q; i++) {
-        q = g_nvn.queues[i].q ? &g_nvn.queues[i] : NULL;
-    }
     RecTarget t = {slot, 0, {0}};
     if (view) {
         t.view = *view;
     }
     DkImageView v;
-    if (!h || !h->ok || !q || !rg || !(read ? dst : src) || rg->width <= 0 || rg->height <= 0 ||
+    if (!h || !h->ok || !rg || !(read ? dst : src) || rg->width <= 0 || rg->height <= 0 ||
         rg->depth <= 0 || !target_view(&t, &v)) {
-        ONCE("NVN: texel %s on texture %u: no image, no queue or an empty region; skipped",
+        ONCE("NVN: texel %s on texture %u: no image or an empty region; skipped",
              read ? "read" : "write", slot);
         return k_fail;
     }
@@ -16454,25 +16922,8 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
              read ? "read" : "write", slot, h->format, (unsigned long)total);
         return k_fail;
     }
-    if (total > g_texel_size) {
-        if (g_texel_mb) {
-            dkMemBlockDestroy(g_texel_mb);
-            g_texel_mb = NULL;
-            g_texel_size = 0;
-        }
-        uint64_t size = (total + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
-        DkMemBlockMaker mm;
-        dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)size);
-        /* Uncached on both sides: no L2 line of the block can go stale. */
-        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
-        g_texel_mb = memblock_create(&mm);
-        if (!g_texel_mb) {
-            ONCE("NVN: texel staging block of %lu MiB failed", (unsigned long)(size >> 20));
-            return k_fail;
-        }
-        g_texel_size = size;
-        O2N_INFO("NVN: texel staging block: %lu MiB (first texel %s on a block-linear texture)",
-                 (unsigned long)(size >> 20), read ? "read" : "write");
+    if (!texel_staging_ensure(total)) {
+        return k_fail;
     }
     uint8_t *stg = dkMemBlockGetCpuAddr(g_texel_mb);
     if (!read) {
@@ -16482,37 +16933,29 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
     DkCopyBuf b = {dkMemBlockGetGpuAddr(g_texel_mb), 0, 0}; /* packed rows */
     DkImageRect r = rect(rg);
     r.z += view_slice(&t);
-    if (read && texel_queue()) {
-        dkCmdBufClear(g_texel_cb); /* back to the start of its memory */
-        dkCmdBufCopyImageToBuffer(g_texel_cb, &v, &r, &b, 0);
-        dkQueueSubmitCommands(g_texel_q, dkCmdBufFinishList(g_texel_cb));
-        dkQueueWaitIdle(g_texel_q);
-        if (dkQueueIsInErrorState(g_texel_q)) {
-            g_texel_q_bad = true;
-            O2N_ERR("NVN: the texel read queue failed (a GPU fault) copying texture %u: this "
-                    "read fails, later ones go on the first game queue",
-                    slot);
+    if (texel_queue()) {
+        if (!texel_copy(slot, read, &v, &r, &b)) {
             return k_fail;
         }
-        memcpy(dst, stg, total);
-        if (raw && raw_src && raw_len) {
-            armDCacheFlush((void *)(uintptr_t)raw_src, raw_len); /* if the pool is CPU-cached */
-            memcpy(raw, (const void *)(uintptr_t)raw_src, raw_len);
-        }
-        return 0;
-    }
-    ring_begin(q);
-    /* After the queue's earlier work (a read sees what it rendered). */
-    dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
-    if (read) {
-        dkCmdBufCopyImageToBuffer(q->cb, &v, &r, &b, 0);
     } else {
-        dkCmdBufCopyBufferToImage(q->cb, &b, &v, &r, 0);
-        /* Later sampling must not hit texture cache lines from before. */
-        dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_Image);
+        if (!read) {
+            return k_fail;
+        }
+        NvnQueueHost *q = NULL;
+        for (uint32_t i = 0; i < NVN_MAX_QUEUES && !q; i++) {
+            q = g_nvn.queues[i].q ? &g_nvn.queues[i] : NULL;
+        }
+        if (!q) {
+            ONCE("NVN: no queue for a block-linear texel read");
+            return k_fail;
+        }
+        ring_begin(q);
+        /* A fallback read sees the first queue's earlier rendering. */
+        dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+        dkCmdBufCopyImageToBuffer(q->cb, &v, &r, &b, 0);
+        ring_submit(q);
+        dkQueueWaitIdle(q->q);
     }
-    ring_submit(q);
-    dkQueueWaitIdle(q->q);
     if (read) {
         memcpy(dst, stg, total);
         if (raw && raw_src && raw_len) {
@@ -16638,6 +17081,9 @@ static uint32_t service_call(NvnCall *c)
         break;
     case NC_TEX_INIT:
         r = tex_init(c);
+        break;
+    case NC_TEX_INIT_NATIVE:
+        r = tex_init_native(c);
         break;
     case NC_SYNC_FINI:
         /* nvn.c nvnSyncFinalize, queued after the work that names it */

@@ -91,6 +91,7 @@
     "vi:m",
     "vi:s",
     "vi:sys",
+    "vi:u",
     "wlan"
   ],
   "kernel_capabilities": [

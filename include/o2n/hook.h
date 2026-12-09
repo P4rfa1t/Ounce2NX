@@ -30,6 +30,7 @@
 #include "o2n/rewrite.h"
 
 #define O2N_HOOK_VENEER_WORDS 6
+#define O2N_MAX_MODULE_HOOKS 128
 
 typedef struct {
     const char *name; /* mangled symbol name */

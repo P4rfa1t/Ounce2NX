@@ -44,6 +44,7 @@
 #include "o2n/gfx.h"
 #include "o2n/log.h"
 #include "o2n/nvn_vmap.h"
+#include "o2n/reclaim.h"
 
 #define ONCE_AT(level, ...)                                                                        \
     do {                                                                                           \
@@ -79,9 +80,8 @@ typedef struct {
     NvMap map;       /* over the physical pages of the run */
     bool xmap[XR_N]; /* also mapped in that range of the pool */
     /* Not mapped yet: its physical pages are not all committed (lazy memory
-       or given back, o2n/giveback.h) and the CPU may not touch them, so it
-       is mapped, a window at a time, when a texture or buffer there needs
-       it (o2n_nvn_vpool_ensure). */
+       or given back, o2n/giveback.h). The GPU gets a window at a time as
+       textures or buffers need it (o2n_nvn_vpool_ensure). */
     bool pending;
 } VpRun;
 
@@ -103,6 +103,7 @@ static bool g_as_checked;
 static DkMemBlock g_carrier;
 static uint64_t g_requests;
 static uint32_t g_deferred;
+static uint32_t g_gave_back;
 
 /* --- deko3d's address space ---------------------------------------------------- */
 
@@ -253,9 +254,9 @@ static void xmap_run(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, VpRun 
     }
 }
 
-static bool run_room(struct NvnVPool *vp)
+static bool run_room(struct NvnVPool *vp, uint32_t extra)
 {
-    if (vp->n < vp->cap) {
+    if (extra <= vp->cap - vp->n) {
         return true;
     }
     uint32_t cap = vp->cap ? vp->cap * 2 : 8;
@@ -271,7 +272,7 @@ static bool run_room(struct NvnVPool *vp)
 /* Records run r as pending: nothing is committed or mapped yet. */
 static uint32_t run_pending(NvnPoolHost *v, struct NvnVPool *vp, const O2nVmapRun *r)
 {
-    if (!run_room(vp)) {
+    if (!run_room(vp, 1)) {
         return k_fail;
     }
     VpRun *e = &vp->run[vp->n];
@@ -298,7 +299,7 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
              vslot, (unsigned long)r->size);
         return k_fail;
     }
-    if (!run_room(vp)) {
+    if (!run_room(vp, 1)) {
         return k_fail;
     }
     uint8_t *cpu = p->cpu + r->poff;
@@ -459,6 +460,37 @@ static uint32_t alias_first(uint32_t vslot, NvnPoolHost *v, const NvnVmapReq *q,
 
 /* --- requests ------------------------------------------------------------------------- */
 
+/* Service-thread-owned mappings cannot change during a MapVirtual call.
+   Check using CPU addresses so a second pool over the same storage counts. */
+static bool phys_in_use(const NvnPoolHost *p, uint64_t addr, uint64_t size)
+{
+    if (p->mb || p->ranges || __atomic_load_n(&p->cmdmem, __ATOMIC_ACQUIRE)) {
+        return true;
+    }
+    for (uint32_t s = 1, top = nvn_pools_top(); s <= top; s++) {
+        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+        if (h != p && (h->mb || h->ranges || h->alias)) {
+            uint64_t base = (uint64_t)(uintptr_t)h->cpu;
+            if (base && h->size && base < addr + size && (base >= addr || h->size > addr - base)) {
+                return true;
+            }
+        }
+        for (uint32_t j = 0; h->vp && j < h->vp->n; j++) {
+            const VpRun *run = &h->vp->run[j];
+            if (run->pending) {
+                continue;
+            }
+            const NvnPoolHost *backing = &g_nvn.pools[run->r.pslot - 1];
+            uint64_t lo = (uint64_t)(uintptr_t)backing->cpu + run->r.poff;
+            if (backing->cpu && lo < addr + size &&
+                (lo >= addr || run->r.size > addr - lo)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n)
 {
     NvnPoolHost *v = &g_nvn.pools[slot - 1];
@@ -509,31 +541,52 @@ uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n)
                       slot);
         }
         uint64_t lo = (uint64_t)q[i].voff, hi = lo + q[i].size;
-        cut(slot, v, vp, lo, hi);
+        /* Keep address requests on the service path over the whole update,
+           including the interval between cutting and installing a run. */
+        __atomic_add_fetch(&v->vpend, 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
+        uint32_t rc = 0;
         if (p) {
             O2nVmapRun r = {.voff = lo,
                             .size = q[i].size,
                             .poff = (uint64_t)q[i].poff,
                             .pslot = q[i].pslot,
                             .kind = KIND_PITCH};
-            /* Nothing points into the pool yet (no texture, buffer or
-               address of it was handed out), the CPU may not touch the
-               pages and they are not committed: they are mapped when the
-               first texture or buffer over them is made. */
-            bool defer = g_nvn_gb_test != 2 && !__atomic_load_n(&v->vraw, __ATOMIC_ACQUIRE) &&
-                         (p->flags & NVN_POOL_CPU_NO_ACCESS) &&
-                         o2n_nvn_uncommitted((uint64_t)(uintptr_t)(p->cpu + r.poff), r.size) != 0;
-            uint32_t rc = defer ? run_pending(v, vp, &r) : run_map(slot, v, vp, &r);
-            if (rc) {
-                return rc;
+            uint64_t addr = (uint64_t)(uintptr_t)(p->cpu + r.poff);
+            bool cpu_visible = !(p->flags & NVN_POOL_CPU_NO_ACCESS);
+            bool allow_defer = g_nvn_gb_test != 2 && !__atomic_load_n(&v->vraw, __ATOMIC_SEQ_CST);
+            /* Check before cutting so an old mapping being replaced also
+               excludes its backing from this reclaim. */
+            bool give_back = allow_defer && cpu_visible && (p->flags & NVN_POOL_PHYSICAL) &&
+                             (p->flags & NVN_POOL_GPU_NO_ACCESS) &&
+                             !phys_in_use(p, addr, r.size);
+            cut(slot, v, vp, lo, hi);
+            if (give_back) {
+                uint64_t bytes = o2n_reclaim_pool_zeros(addr, r.size);
+                if (bytes && g_gave_back++ < 8) {
+                    O2N_INFO("NVN: virtual memory pool %u: gave back %lu KiB of all-zero pages "
+                             "from physical pool %u", slot, (unsigned long)(bytes >> 10), r.pslot);
+                }
             }
-            if (defer && g_deferred++ < 8) {
+            /* A CPU write restores a lazy chunk on fault. The first GPU
+               user maps the pending run with whatever data is now there. */
+            bool defer = allow_defer && !__atomic_load_n(&v->vraw, __ATOMIC_SEQ_CST) &&
+                         (!cpu_visible || give_back) && o2n_nvn_uncommitted(addr, r.size) != 0;
+            rc = defer ? run_pending(v, vp, &r) : run_map(slot, v, vp, &r);
+            if (!rc && defer && g_deferred++ < 8) {
                 O2N_INFO("NVN: virtual memory pool %u + 0x%lx..0x%lx: pool %u's pages are mapped "
                          "only where textures or buffers use them (%lu MiB not committed)",
                          slot, (unsigned long)lo, (unsigned long)hi, q[i].pslot,
                          (unsigned long)(o2n_nvn_uncommitted((uint64_t)(uintptr_t)(p->cpu + r.poff),
                                                              r.size) >> 20));
             }
+        } else {
+            cut(slot, v, vp, lo, hi);
+        }
+        __atomic_sub_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&v->vpend, 1, __ATOMIC_RELEASE);
+        if (rc) {
+            return rc;
         }
     }
     return 0;
@@ -637,11 +690,16 @@ static uint32_t ensure_runs(uint32_t slot, NvnPoolHost *v, struct NvnVPool *vp, 
             continue;
         }
         O2nVmapRun r = vp->run[i].r;
-        run_unmap(v, vp, i); /* the last run moves to i: looked at next */
         uint64_t a = lo > r.voff ? lo : r.voff;
         uint64_t b = hi < r.voff + r.size ? hi : r.voff + r.size;
         O2nVmapRun keep[2];
         uint32_t k = o2n_vmap_cut(&r, a, b, keep);
+        /* A failed allocation must leave the pending run intact for retry. */
+        if (!run_room(vp, k)) {
+            ONCE("NVN: no space to split a pending virtual pool run");
+            return k_fail;
+        }
+        run_unmap(v, vp, i); /* the last run moves to i: looked at next */
         for (uint32_t j = 0; j < k; j++) {
             (void)run_pending(v, vp, &keep[j]); /* outside [lo, hi): not looked at again */
         }
@@ -855,7 +913,9 @@ bool o2n_nvn_vtex(DkImage *img, const DkImageLayout *l, uint32_t slot, uint64_t 
     }
     bool failed = false;
     __atomic_store_n(&h->vraw, 1, __ATOMIC_RELEASE); /* later runs map at once */
-    (void)o2n_nvn_vpool_ensure(slot, off, dkImageLayoutGetSize(l));
+    if (o2n_nvn_vpool_ensure(slot, off, dkImageLayoutGetSize(l))) {
+        return false;
+    }
     uint64_t gpu = tex_gpu(slot, h, vp, off, dkImageLayoutGetSize(l), kind, &failed);
     if (failed && g_nvn_vp_rekind == 3) {
         return false; /* the self-test: it is the verdict (a game's texture stays) */

@@ -434,10 +434,8 @@ static uint64_t find_sym(const char *name, bool object)
     return 0;
 }
 
-/* The nn::codec video decoder (vdec.c): whether the game defines every
-   required entry point and every SDK function the decoder calls. With log,
-   says what is missing. */
-static bool vdec_complete(bool log)
+/* Report the decoder ABI before choosing between vdec and graphics hooks. */
+static bool vdec_complete(void)
 {
     uint32_t found = 0, required = 0;
     const char *missing = NULL;
@@ -453,27 +451,39 @@ static bool vdec_complete(bool log)
         }
     }
     if (!found) {
-        if (log) {
-            O2N_INFO("vdec: the game has no nn::codec video decoder");
-        }
+        O2N_INFO("vdec: the game has no nn::codec video decoder");
         return false;
     }
     if (missing) {
-        if (log) {
-            O2N_ERR("vdec: %u of %u nn::codec decoder functions found (no %s); the SDK's "
-                    "decoder stays, and it needs the Switch 2's decoder service",
-                    found, required, missing);
+        O2N_ERR("vdec: %u of %u nn::codec decoder functions found (no %s); the SDK's "
+                "decoder stays, and it needs the Switch 2's decoder service",
+                found, required, missing);
+        return false;
+    }
+    bool abi_complete = true;
+    for (uint32_t g = 0; g < g_o2n_vdec_abi_group_count; g++) {
+        const O2nVdecAbiGroup *group = &g_o2n_vdec_abi_groups[g];
+        bool matched = false;
+        for (size_t k = 0; k < O2N_ARRAY_SIZE(group->variants); k++) {
+            if (group->variants[k].symbol && find_sym(group->variants[k].symbol, false)) {
+                O2N_INFO("vdec: %s ABI: %s", group->name, group->variants[k].name);
+                matched = true;
+            }
         }
+        if (!matched) {
+            O2N_ERR("vdec: no supported %s ABI found; the SDK's decoder stays", group->name);
+        }
+        abi_complete &= matched;
+    }
+    if (!abi_complete) {
         return false;
     }
     for (uint32_t i = 0; i < g_o2n_vdec_sym_count; i++) {
         if (!find_sym(g_o2n_vdec_syms[i].name, g_o2n_vdec_syms[i].object) &&
             !g_o2n_vdec_syms[i].optional) {
-            if (log) {
-                O2N_ERR("vdec: the game does not define %s, which the runtime's decoder calls; "
-                        "the SDK's decoder stays",
-                        g_o2n_vdec_syms[i].name);
-            }
+            O2N_ERR("vdec: the game does not define %s, which the runtime's decoder calls; "
+                    "the SDK's decoder stays",
+                    g_o2n_vdec_syms[i].name);
             return false;
         }
     }
@@ -485,9 +495,6 @@ static bool vdec_complete(bool log)
    a patch failed. */
 static int install_vdec(O2nRewriteTarget *t, char *err, size_t errsz)
 {
-    if (!vdec_complete(true)) {
-        return 0;
-    }
     O2nVdecSdk sdk;
     memset(&sdk, 0, sizeof(sdk));
     for (uint32_t i = 0; i < g_o2n_vdec_sym_count; i++) {
@@ -572,10 +579,10 @@ extern u32 __nx_applet_exit_mode;
 static Result send_exit(Service *self, const char *via)
 {
     O2N_INFO("sending ISelfController Exit (%s)", via);
-    o2n_logfile_pump();
+    o2n_logfile_flush();
     Result rc = serviceDispatch(self, 0);
     O2N_INFO("ISelfController Exit -> 0x%x; waiting for am to end the process", rc);
-    o2n_logfile_pump();
+    o2n_logfile_flush();
     if (R_SUCCEEDED(rc)) {
         for (int i = 0; i < 50; i++) {
             svcSleepThread(100000000ULL);
@@ -641,6 +648,7 @@ static Result exit_through_new_session(void)
    sm and open appletOE by hand. */
 static void NX_NORETURN leave(void)
 {
+    o2n_gfx_close_display();
     uint32_t h = 0, id = 0;
     if (o2n_ipc_find_object(O2N_IF_AM_SELF, &h, &id)) {
         Service self = {.session = h, .own_handle = 0, .object_id = id, .pointer_buffer_size = 0};
@@ -834,6 +842,7 @@ static void supervise(Handle game_thread)
             svcSleepThread(o2n_stall_wait_ns());
         }
         o2n_reclaim_tick();
+        o2n_vdec_tick();
         o2n_stall_gap_tick();
         o2n_diagfile_tick(); /* one write of a diagnostic file, if one is queued */
         if (armTicksToNs(armGetSystemTick() - last) >= STATUS_EVERY_NS) {
@@ -847,6 +856,7 @@ static void supervise(Handle game_thread)
                      (unsigned long)fails, keys,
                      (unsigned long)g_o2n_gate_stats.threads_created);
             o2n_ipc_log_busiest();
+            o2n_nvn_s2_report();
             {
                 static char last_census[512];
                 char census[512];
@@ -897,6 +907,14 @@ static void supervise(Handle game_thread)
             o2n_nvn_mem_status(false);
             o2n_nvn_pkg_status(false);
             o2n_stall_tick();
+            {
+                static uint32_t last_log_err;
+                uint32_t log_err = o2n_logfile_errors();
+                if (log_err != last_log_err) {
+                    last_log_err = log_err;
+                    O2N_INFO("status: log writer io errors: %u", log_err);
+                }
+            }
             /* In case the game's start-up cleared module BSS after boot set
                the flag. */
             if (g_vib_flag && !*(volatile uint8_t *)(uintptr_t)g_vib_flag) {
@@ -962,8 +980,9 @@ static void supervise(Handle game_thread)
     o2n_stall_final();
     o2n_reclaim_log_status(true);
     o2n_nvn_mem_status(true);
+    o2n_nvn_s2_report();
     o2n_nvn_pkg_status(true);
-    o2n_logfile_pump();
+    o2n_logfile_flush();
 
     char summary[300], mem[64] = "";
     if (g_o2n_gate.lazy) {
@@ -1539,8 +1558,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         /* Graphics hooks: after the rewrite, so they replace whatever it put
            at a function's first instruction. The graphics table's stops for
            nn::codec step aside when the runtime's decoder takes it over. */
-        bool hooked[64] = {false};
-        bool vdec_on = wrc == 0 && vdec_complete(false);
+        bool hooked[O2N_MAX_MODULE_HOOKS] = {false};
+        bool vdec_on = wrc == 0 && vdec_complete();
         for (uint32_t i = 0; i < g_o2n_gfx_hook_count && vdec_on; i++) {
             for (uint32_t j = 0; j < g_o2n_vdec_hook_count && !hooked[i]; j++) {
                 hooked[i] = strcmp(g_o2n_gfx_hooks[i].name, g_o2n_vdec_hooks[j].name) == 0;
@@ -1607,9 +1626,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         /* The nn::codec video decoder (vdec.c): all or nothing. */
         if (wrc == 0) {
             vdec_hooks = vdec_on ? install_vdec(&t, rerr, sizeof(rerr)) : 0;
-            if (!vdec_on) {
-                vdec_complete(true);
-            }
             wrc = vdec_hooks < 0 ? -1 : 0;
         }
         /* The game's own debug print (game.ini game_log, o2n/gamelog.h), then
@@ -1803,7 +1819,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_movie_start();
     }
     if (vdec_hooks > 0) {
-        o2n_vdec_start();
+        o2n_vdec_defer();
     }
     for (uint32_t m = 0; m < g_b.lay.count; m++) {
         const O2nModuleLayout *ml = &g_b.lay.mod[m];
@@ -2213,6 +2229,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_summary_write("Could not start the game thread; see last.log.");
         leave();
     }
+    o2n_logfile_start();
     supervise(th);
     return 0; /* not reached */
 

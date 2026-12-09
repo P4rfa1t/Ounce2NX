@@ -11,6 +11,7 @@
 #include <switch/arm/tls.h>
 #include <switch/result.h>
 
+#include "gate_affinity.h"
 #include "o2n/config.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
@@ -124,10 +125,12 @@ const char *o2n_gate_svc_name(uint32_t n)
 /* 0: free slot. A closed handle is cleared; a value the kernel reuses for
    another object fails the stall report's thread calls, which skip it. */
 static uint32_t g_threads[O2N_GATE_MAX_THREADS];
+static O2nGateCores g_thread_cores;
 static uint32_t g_threads_full; /* a game thread the list could not hold */
 
-void o2n_gate_note_thread(uint32_t handle)
+static void note_thread(uint32_t handle, uint64_t tid, uint32_t core)
 {
+    o2n_gate_core_add(&g_thread_cores, tid, core);
     for (uint32_t i = 0; handle && i < O2N_GATE_MAX_THREADS; i++) {
         uint32_t z = 0;
         if (__atomic_compare_exchange_n(&g_threads[i], &z, handle, false, __ATOMIC_ACQ_REL,
@@ -139,6 +142,25 @@ void o2n_gate_note_thread(uint32_t handle)
         /* A reclaim could not pause it: none runs from here on. */
         __atomic_store_n(&g_threads_full, 1, __ATOMIC_RELEASE);
     }
+}
+
+void o2n_gate_note_thread(uint32_t handle)
+{
+    u64 tid = 0;
+    svcGetThreadId(&tid, handle);
+    note_thread(handle, tid, 0);
+}
+
+static uint64_t tracked_thread_id(uint32_t handle)
+{
+    for (uint32_t i = 0; handle && i < O2N_GATE_MAX_THREADS; i++) {
+        if (__atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE) == handle) {
+            u64 tid = 0;
+            svcGetThreadId(&tid, handle);
+            return tid;
+        }
+    }
+    return 0;
 }
 
 static void forget_thread(uint32_t handle)
@@ -170,6 +192,7 @@ void o2n_gate_reset(void)
     o2n_memset(g_svc_logged, 0, sizeof(g_svc_logged));
     o2n_memset(g_unimpl_logged, 0, sizeof(g_unimpl_logged));
     o2n_memset(g_threads, 0, sizeof(g_threads));
+    o2n_memset(&g_thread_cores, 0, sizeof(g_thread_cores));
     __atomic_store_n(&g_stop_claimed, 0, __ATOMIC_RELEASE);
 }
 
@@ -483,61 +506,6 @@ static void fix_meminfo(MemoryInfo *mi, uint64_t addr)
             mi->type = STATE_CODE_DATA;
         }
     }
-}
-
-/* A Switch 1 application has cores 0-2 (APP_CORES). A Switch 2 game also
-   names core 3 and up: those fold onto 0..2 (n % 3), which keeps a per-core
-   worker pool spread evenly. A thread of the main thread's priority or
-   higher that this would put on the main thread's core goes to the other
-   two cores instead, as there it would preempt the main thread or, at the
-   same priority, hold the core from it. On the console, a priority 39
-   thread the game put on core 3 landed on core 0 and preempted the main
-   thread there. */
-#define APP_CORES 0x7ULL
-
-static uint64_t spare_cores(void)
-{
-    uint64_t m = APP_CORES & ~(1ULL << g_o2n_gate.main_core);
-    return m ? m : APP_CORES;
-}
-
-/* prio < 0: not known. */
-static bool keep_off_main(int32_t prio)
-{
-    return prio >= 0 && prio <= g_o2n_gate.main_prio;
-}
-
-static uint64_t fold_mask(uint64_t mask, int32_t prio)
-{
-    uint64_t low = mask & APP_CORES, high = 0;
-    for (unsigned i = 3; i < 64; i++) {
-        if ((mask >> i) & 1) {
-            high |= 1ULL << (i % 3);
-        }
-    }
-    uint64_t main_bit = 1ULL << g_o2n_gate.main_core;
-    if ((high & main_bit) && !(low & main_bit) && keep_off_main(prio)) {
-        high = (high & ~main_bit) | spare_cores();
-    }
-    return low | high;
-}
-
-static int32_t fold_core(int32_t core, int32_t prio)
-{
-    if (core < 3) {
-        return core;
-    }
-    int32_t c = core % 3;
-    if (c == g_o2n_gate.main_core && keep_off_main(prio)) {
-        uint64_t m = spare_cores();
-        uint32_t k = (uint32_t)(core / 3 - 1) % (uint32_t)__builtin_popcountll(m);
-        for (int32_t i = 0; i < 3; i++) {
-            if (((m >> i) & 1) && k-- == 0) {
-                return i;
-            }
-        }
-    }
-    return c;
 }
 
 static void copy_name(char *dst, size_t dstsz, uint64_t src, size_t max)
@@ -1033,6 +1001,12 @@ bool o2n_gate_inflight(O2nGateRangeFn fn, void *ctx)
             fn(ctx, r[1], r[2]);
             w.ok &= inflight_ipc(&w, r[1], r[2]);
             break;
+        case 0x2C: /* MapPhysicalMemory(addr, size) */
+        case 0x2D: /* UnmapPhysicalMemory(addr, size) */
+            /* Hold the range through phys_call's giveback bookkeeping.
+               k_lazy_args would map it ahead of the SVC. */
+            fn(ctx, r[0], r[1]);
+            break;
         default:
             break;
         }
@@ -1505,7 +1479,8 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
     case 0x08: { /* CreateThread */
         int32_t core = (int32_t)r[5];
         if (core >= 3) {
-            r[5] = (uint32_t)fold_core(core, (int32_t)in[4]);
+            r[5] = (uint32_t)o2n_gate_fold_core(core, (int32_t)in[4], g_o2n_gate.main_core,
+                                               g_o2n_gate.main_prio);
         }
         o2n_svc_invoke(r, 0x08);
         __atomic_fetch_add(&g_o2n_gate_stats.threads_created, 1, __ATOMIC_RELAXED);
@@ -1515,7 +1490,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         const char *how = core >= 3 ? " (folded)" : "";
         if (r[0] == 0) {
             svcGetThreadId(&tid, (Handle)r[1]);
-            o2n_gate_note_thread((uint32_t)r[1]);
+            note_thread((uint32_t)r[1], tid, (uint32_t)core);
             /* -2: the process's default core, which the kernel makes the
                thread's only core. The game's main thread is pinned there
                too, and the kernel never switches between threads of one
@@ -1526,7 +1501,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
                idle; it still starts on the default core, and a mask the game
                sets later replaces this one. */
             if (core == -2) {
-                how = R_SUCCEEDED(svcSetThreadCoreMask((Handle)r[1], -3, APP_CORES))
+                how = R_SUCCEEDED(svcSetThreadCoreMask((Handle)r[1], -3, O2N_APP_CORES))
                           ? " (any core)"
                           : " (any core refused)";
             }
@@ -1534,6 +1509,13 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         O2N_INFO("game thread: entry %s prio %d core %d%s -> 0x%x handle 0x%x id %lu", entry,
                  (int32_t)in[4], core, how, (uint32_t)r[0], (uint32_t)r[1],
                  (unsigned long)tid);
+        break;
+    }
+    case 0x0A: { /* ExitThread does not return. */
+        u64 tid = 0;
+        svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+        o2n_gate_core_update(&g_thread_cores, tid, 0, false, true);
+        o2n_svc_invoke(r, 0x0A);
         break;
     }
     case 0x0B: /* SleepThread */
@@ -1556,26 +1538,44 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         o2n_svc_invoke(r, 0x0B);
         break;
     case 0x0F: { /* SetThreadCoreMask */
-        int32_t core = (int32_t)r[1];
-        uint64_t mask = r[2];
-        if (core >= 3 || (mask >> 3) != 0) {
-            int32_t prio = -1;
-            svcGetThreadPriority(&prio, (Handle)in[0]);
-            uint64_t nm = fold_mask(mask, prio);
-            core = fold_core(core, prio);
-            if (core >= 0) {
-                nm |= 1ULL << core;
+        O2nGateAffinity affinity = {(int32_t)r[1], r[2]};
+        bool current = o2n_gate_affinity_needs_current(g_o2n_gate.scale_ticks, affinity);
+        bool fold = affinity.core >= 3 || (affinity.mask >> 3) != 0;
+        int32_t prio = -1;
+        u64 current_mask = 0;
+        if (current) {
+            s32 current_core;
+            if (R_FAILED(svcGetThreadCoreMask(&current_core, &current_mask, (Handle)in[0]))) {
+                current_mask = 0;
             }
-            r[1] = (uint32_t)core;
-            r[2] = nm;
+        } else if (fold) {
+            svcGetThreadPriority(&prio, (Handle)in[0]);
+        }
+        affinity = o2n_gate_adapt_affinity(affinity, g_o2n_gate.scale_ticks, current_mask, prio,
+                                           g_o2n_gate.main_core, g_o2n_gate.main_prio);
+        if (fold) {
             note = "(cores folded)";
+        }
+        if (current && affinity.mask) {
+            static bool told;
+            if (!__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) {
+                O2N_INFO("game SetThreadCoreMask(-1, 0x0): keeping the thread's allowed mask 0x%lx",
+                         (unsigned long)affinity.mask);
+            }
+        }
+        if (fold || (current && affinity.mask)) {
+            r[1] = (uint32_t)affinity.core;
+            r[2] = affinity.mask;
         }
         {
             int32_t sent_core = (int32_t)r[1];
             uint64_t sent_mask = r[2];
-            o2n_svc_invoke(r, 0x0F);
             u64 tid = 0;
             svcGetThreadId(&tid, (Handle)in[0]);
+            o2n_svc_invoke(r, 0x0F);
+            if ((uint32_t)r[0] == 0) {
+                o2n_gate_core_update(&g_thread_cores, tid, in[2], current, false);
+            }
             O2N_INFO("game thread %lu: core mask 0x%lx, ideal core %d -> mask 0x%lx, ideal %d: "
                      "0x%x",
                      (unsigned long)tid, (unsigned long)in[2], (int32_t)in[1],
@@ -1583,17 +1583,33 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         }
         break;
     }
-    case 0x16: /* CloseHandle */
-        /* One of several game references to a shared fsp-srv session
-           (ipc.c, fs_clone): only the last one closes it. */
+    case 0x10: { /* GetCurrentProcessorNumber */
+        o2n_svc_invoke(r, 0x10);
+        u64 tid = 0;
+        svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+        uint32_t physical = (uint32_t)r[0];
+        r[0] = o2n_gate_core_get(&g_thread_cores, tid, physical);
+        if (r[0] != physical) {
+            note = "(guest core)";
+        }
+        break;
+    }
+    case 0x16: { /* CloseHandle */
+        /* Only the last game reference closes a shared FSP or BSD session. */
         if (o2n_ipc_release_alias((uint32_t)r[0])) {
             r[0] = 0;
             break;
         }
-        o2n_ipc_forget((uint32_t)r[0]);
-        forget_thread((uint32_t)r[0]);
+        uint32_t handle = (uint32_t)in[0];
+        uint64_t tid = tracked_thread_id(handle);
+        o2n_ipc_forget(handle);
         o2n_svc_invoke(r, 0x16);
+        if ((uint32_t)r[0] == 0) {
+            o2n_gate_core_update(&g_thread_cores, tid, 0, false, true);
+            forget_thread(handle);
+        }
         break;
+    }
     case 0x1E: /* GetSystemTick */
         o2n_svc_invoke(r, 0x1E);
         if (g_o2n_gate.scale_ticks) {
