@@ -29,6 +29,10 @@ META = ({0: 600, 1: 400}, ["0.000000"], INFO)
 WEBM = movies.EBML + b"\x80" + movies.SEGMENT + b"\x01" + b"\0" * 7
 
 
+def webm(payload):
+    return WEBM[:-8] + (len(payload) | (1 << 56)).to_bytes(8, "big") + payload
+
+
 class MovieTests(unittest.TestCase):
     def setUp(self):
         tree = tempfile.TemporaryDirectory()
@@ -150,7 +154,7 @@ class MovieTests(unittest.TestCase):
         self.assertEqual(movies.probe_candidates(self.romfs, self.work, [cra], ["inside"]), [cra])
 
     def test_variants_survive_size_fps_and_same_size_source_changes(self):
-        clip = self.movie(data=b"first!")
+        clip = self.movie(data=webm(b"first!".ljust(512, b"\0")))
 
         def ffmpeg(cmd, update):
             self.assertEqual(cmd[cmd.index("-cpu-used") + 1], "2")
@@ -169,10 +173,11 @@ class MovieTests(unittest.TestCase):
             self.assertEqual(paths[0], paths[-1])
             self.assertEqual(encoder.call_count, 3)
             self.assertEqual(packets.call_count, 3)
-            self.movie(data=b"second")
+            updated = webm(b"second".ljust(512, b"\0"))
+            self.movie(data=updated)
             opts = self.options()
             jobs = movies.prepare_encodes(opts, [clip])
-            self.assertEqual(jobs[0].digest, hashlib.sha256(b"second").hexdigest())
+            self.assertEqual(jobs[0].digest, hashlib.sha256(updated).hexdigest())
             self.assertNotIn(jobs[0].dst, paths)
             movies.run_encodes(opts, jobs)
             self.assertEqual(encoder.call_count, 4)
@@ -183,7 +188,7 @@ class MovieTests(unittest.TestCase):
 
         def ffmpeg(cmd, _update):
             speed = cmd[cmd.index("-cpu-used") + 1]
-            Path(cmd[-1]).write_text(speed, encoding="utf-8")
+            Path(cmd[-1]).write_bytes(webm(speed.encode()))
 
         variants = {}
         with patch.object(movies, "packets", return_value=META), \
@@ -196,7 +201,7 @@ class MovieTests(unittest.TestCase):
             self.assertEqual(encoder.call_count, 3)
         self.assertEqual(len(set(variants.values())), 3)
         for speed, path in variants.items():
-            self.assertEqual(Path(path).read_text(encoding="utf-8"), str(speed))
+            self.assertEqual(Path(path).read_bytes(), webm(str(speed).encode()))
 
     def test_engine_loads_persisted_movie_speed_with_frontend_precedence(self):
         (self.root / ".env").write_text("O2N_MOVIE_SPEED=3\n", encoding="utf-8")
@@ -219,6 +224,121 @@ class MovieTests(unittest.TestCase):
             with self.assertRaisesRegex(movies.Error, "encoder stopped"):
                 movies.encode(opts, job, Mock())
         self.assertEqual(list((self.work / "enc").iterdir()), [])
+
+    def test_fit_check_matches_fill_at_exact_slot_boundary(self):
+        for delta in (-1, 0, 1):
+            with self.subTest(delta=delta):
+                slot = 512
+                encoded = webm(bytes(movies.max_fit_bytes(slot) - len(WEBM) + delta))
+                path = self.work / "boundary.webm"
+                path.write_bytes(encoded)
+                if delta > 0:
+                    with self.assertRaises(movies.FitError):
+                        movies.check_encode_fit(path, slot)
+                    with self.assertRaises(movies.FitError):
+                        movies.fill_to(encoded, slot, movies.OVERLAY_BLOCK)
+                else:
+                    movies.check_encode_fit(path, slot)
+                    prefix = movies.fill_to(encoded, slot, movies.OVERLAY_BLOCK)
+                    self.assertLessEqual(len(prefix), slot)
+        path.write_bytes(WEBM + b"trailing bytes")
+        with self.assertRaisesRegex(movies.Error, "bytes after the Segment"):
+            movies.check_encode_fit(path, 512)
+
+    def test_movie_tools_use_explicit_paths_and_probe_audio_bytes(self):
+        ffmpeg = "C:/movie tools/ffmpeg.exe"
+        ffprobe = "C:/movie tools/ffprobe.exe"
+        compact = "\n".join((
+            "packet|stream_index=0|pts_time=0.000000|size=120|flags=K__",
+            "packet|stream_index=1|size=64", "packet|stream_index=1|size=96",
+            "stream|index=0|codec_type=video", "stream|index=1|codec_type=audio",
+            "format|duration=1.00",
+        ))
+        header = json.dumps({"streams": [dict(INFO["video"], codec_type="video")]})
+        with patch.dict(os.environ, {"O2N_FFMPEG": ffmpeg, "O2N_FFPROBE": ffprobe}), \
+                patch.object(movies, "run", side_effect=(header, compact)) as run:
+            movies.probe("source.webm")
+            counts, keys, info = movies.packets("source.webm")
+            cmd, _ = movies.ffmpeg_args(self.options(), INFO, keys, "source.webm", "out.webm")
+        self.assertEqual([call.args[0][0] for call in run.call_args_list], [ffprobe, ffprobe])
+        self.assertEqual(cmd[0], ffmpeg)
+        self.assertEqual(counts, {0: 1, 1: 2})
+        self.assertEqual(info["audio_bytes"], 160)
+
+    def test_oversized_cache_entry_is_replaced_by_fitted_encode(self):
+        a = self.options(speed=4)
+        clip = self.movie()
+        job, = movies.prepare_encodes(a, [clip])
+        oversized, fitted = webm(bytes(clip.size)), webm(bytes(96))
+        Path(job.dst).write_bytes(oversized)
+        log = StringIO()
+        attempts = iter((oversized, fitted))
+
+        def ffmpeg(cmd, _update):
+            Path(cmd[-1]).write_bytes(next(attempts))
+
+        with patch.object(movies, "packets", return_value=META), \
+                patch.object(movies, "run_progress", side_effect=ffmpeg) as run, redirect_stderr(log):
+            movies.run_encodes(a, [job])
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("%s: the new movie (%d bytes)" % (clip.path, len(oversized)), log.getvalue())
+        self.assertIn("Retrying with tighter fit settings", log.getvalue())
+        self.assertEqual(Path(job.dst).read_bytes(), fitted)
+        self.assertEqual(movies.load_json(job.dst + ".json")["sha256"], hashlib.sha256(fitted).hexdigest())
+
+    def test_fit_fallback_steps_down_and_reuses_verified_encode(self):
+        clip = self.movie(data=webm(bytes(100_000)))
+        a = self.options(fps=30, speed=4)
+        job, = movies.prepare_encodes(a, [clip])
+        oversized, fitted = webm(bytes(clip.size)), webm(bytes(256))
+        attempts = iter((oversized, oversized, oversized, fitted))
+        metadata = (META[0], META[1], dict(INFO, audio_bytes=10_000))
+
+        def ffmpeg(cmd, _update):
+            Path(cmd[-1]).write_bytes(next(attempts))
+
+        with patch.object(movies, "packets", return_value=metadata), \
+                patch.object(movies, "run_progress", side_effect=ffmpeg) as run, redirect_stderr(StringIO()):
+            movies.run_encodes(a, [job])
+            warm, = movies.prepare_encodes(a, [clip])
+            self.assertEqual(warm.dst, job.dst)
+            movies.run_encodes(a, [warm])
+        self.assertEqual(run.call_count, 4)
+        for call in run.call_args_list:
+            cmd = call.args[0]
+            self.assertEqual(cmd[cmd.index("-c:a") + 1], "copy")
+            self.assertIn("fps=30,", cmd[cmd.index("-vf") + 1])
+            self.assertEqual(cmd[cmd.index("-force_key_frames") + 1], "0.000000")
+        fallback = run.call_args.args[0]
+        self.assertIn("scale=960:540", fallback[fallback.index("-vf") + 1])
+        self.assertEqual(fallback[fallback.index("-cpu-used") + 1], "2")
+        self.assertEqual(fallback[fallback.index("-crf") + 1], "44")
+        self.assertEqual(fallback[fallback.index("-b:v") + 1], "64k")
+        self.assertEqual(fallback[fallback.index("-maxrate") + 1], "64k")
+        self.assertEqual(fallback[fallback.index("-bufsize") + 1], "128k")
+        self.assertEqual(Path(job.dst).read_bytes(), fitted)
+        movies.fill_to(fitted, clip.size, movies.OVERLAY_BLOCK)
+
+    def test_unfittable_clip_names_clip_and_sizes_without_publishing(self):
+        a = self.options()
+        clip = self.movie("unfittable.webm")
+        job, = movies.prepare_encodes(a, [clip])
+        oversized = webm(bytes(clip.size))
+
+        def ffmpeg(cmd, _update):
+            Path(cmd[-1]).write_bytes(oversized)
+
+        with patch.object(movies, "packets", return_value=META), \
+                patch.object(movies, "run_progress", side_effect=ffmpeg) as run, redirect_stderr(StringIO()):
+            with self.assertRaisesRegex(movies.Error, r"unfittable\.webm.*%d bytes.*%d bytes" %
+                                        (len(oversized), clip.size)):
+                movies.run_encodes(a, [job])
+        self.assertEqual(run.call_count, 7)
+        self.assertEqual(list((self.work / "enc").iterdir()), [])
+        Path(job.dst).write_bytes(oversized)
+        with self.assertRaisesRegex(movies.Error, r"unfittable\.webm.*%d bytes.*%d bytes" %
+                                    (len(oversized), clip.size)):
+            movies.build_ranges(a, job, [self.work / "unused.range"])
 
     def test_lpt_schedule_uses_duration_and_falls_back_to_size(self):
         inputs = [movies.Movie(name, name, size, 0, size, info={"duration": duration})
@@ -359,7 +479,8 @@ progress=end"""
         with patch.multiple(engine, _OUT=out, profile_dir=Mock(), pin_version=Mock(),
                             game_info=Mock(return_value={"loads_modules": False}),
                             dump_check=Mock(return_value=(True, "")), check_output=Mock(),
-                            ffmpeg_check=Mock(return_value=("ffmpeg", None)),
+                            ffmpeg_check=Mock(return_value=("C:/tool folder/ffmpeg.exe",
+                                                           "C:/tool folder/ffprobe.exe", None)),
                             job_dir=Mock(return_value="unused"),
                             movie_target=Mock(return_value="unused/movies.pack"),
                             dump_paths=Mock(return_value=("exefs", "romfs", "modules")),
@@ -378,9 +499,34 @@ progress=end"""
                     self.assertEqual(args[args.index("--jobs") + 1], "3")
                     self.assertEqual(args[args.index("--threads") + 1], "4")
                     self.assertEqual(args[args.index("--speed") + 1], expected)
+                    env = argv.call_args.kwargs["env"]
+                    self.assertEqual(env["O2N_FFMPEG"], "C:/tool folder/ffmpeg.exe")
+                    self.assertEqual(env["O2N_FFPROBE"], "C:/tool folder/ffprobe.exe")
                     events = [json.loads(line) for line in out.getvalue().splitlines()]
                     self.assertEqual([e["phase"] for e in events if e["t"] == "progress"],
                                      ["scanning", *phases])
+
+    def test_engine_prefers_fatal_movie_error_over_earlier_cra_warning(self):
+        for prefix in ("", "warning: "):
+            warning = "o2n_movies: " + prefix + "archive.cra: a CRA archive and no module holds its file table"
+            for marker in ("", "error: "):
+                fatal = "clip.webm: the new movie (150 bytes) does not fit in the old one's 100 bytes"
+                child = SimpleNamespace(stdout=[warning, "o2n_movies: " + marker + fatal], wait=lambda: 1)
+                with self.subTest(prefix=prefix, marker=marker), \
+                        patch.multiple(engine, _OUT=StringIO(), profile_dir=Mock(), pin_version=Mock(),
+                                       game_info=Mock(return_value={"loads_modules": False}),
+                                       dump_check=Mock(return_value=(True, "")), check_output=Mock(),
+                                       ffmpeg_check=Mock(return_value=("ffmpeg", "ffprobe", None)),
+                                       job_dir=Mock(return_value="unused"),
+                                       movie_target=Mock(return_value="unused/movies.pack"),
+                                       dump_paths=Mock(return_value=("exefs", "romfs", "modules")),
+                                       read_keys=Mock(return_value=[{}])), \
+                        patch.object(engine.os, "makedirs"), \
+                        patch.object(engine.subprocess, "Popen", return_value=child):
+                    with self.assertRaises(engine.Failure) as failure:
+                        engine.cmd_movies(["sample"])
+                    self.assertEqual(failure.exception.code, "movies_failed")
+                    self.assertEqual(failure.exception.text, "Re-encoding stopped: " + fatal)
 
     def test_engine_movie_speed_default_and_validation(self):
         with patch.dict(os.environ, clear=True):

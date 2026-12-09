@@ -629,7 +629,7 @@ def doctor_checks():
                              if out_root else
                              "not chosen: titles go to %s, shader packs to the work folder" %
                              os.path.join(REPO, "build", "games"))))
-    ffmpeg, ffmpeg_why = ffmpeg_check()
+    ffmpeg, _, ffmpeg_why = ffmpeg_check()
     out.append(check("ffmpeg", "ffmpeg with VP9", ["movies"], not ffmpeg_why,
                      ffmpeg_why or ffmpeg, optional=True))
     platform = platform_name()
@@ -1419,20 +1419,25 @@ def cmd_build_app(args):
 
 
 def ffmpeg_check():
-    """(ffmpeg's path, None) when ffmpeg and ffprobe are there and ffmpeg
-    encodes VP9 (libvpx-vp9); else (None, why)."""
+    """Resolve the two movie tools and check that FFmpeg encodes VP9."""
     ffmpeg, ffprobe = which_any("ffmpeg"), which_any("ffprobe")
     if not ffmpeg or not ffprobe:
-        return None, "not found" if not ffmpeg else "ffprobe not found"
+        return None, None, "not found" if not ffmpeg else "ffprobe not found"
+    ffmpeg, ffprobe = os.path.abspath(ffmpeg), os.path.abspath(ffprobe)
     try:
         r = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True,
                            encoding="utf-8", errors="replace", timeout=20,
-                           creationflags=CREATE_NO_WINDOW)
+                           creationflags=CREATE_NO_WINDOW, check=True)
     except (OSError, subprocess.SubprocessError) as e:
-        return None, "%s does not run (%s)" % (ffmpeg, e)
+        return None, None, "%s does not run (%s)" % (ffmpeg, e)
     if "libvpx-vp9" not in r.stdout:
-        return None, "%s has no libvpx-vp9 encoder" % ffmpeg
-    return ffmpeg, None
+        return None, None, "%s has no libvpx-vp9 encoder" % ffmpeg
+    try:
+        subprocess.run([ffprobe, "-version"], capture_output=True, timeout=20,
+                       creationflags=CREATE_NO_WINDOW, check=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, None, "%s does not run (%s)" % (ffprobe, e)
+    return ffmpeg, ffprobe, None
 
 
 def movie_target(folder):
@@ -1493,7 +1498,7 @@ def cmd_movies(args):
         # Movies in an archive are found through the modules' file tables.
         raise Failure("no_modules", "The game's modules are not fetched yet.",
                       "Fetch them first (step 3).")
-    ffmpeg, why = ffmpeg_check()
+    ffmpeg, ffprobe, why = ffmpeg_check()
     if why:
         raise Failure("no_ffmpeg", "ffmpeg with VP9: %s." % why, fix_for("ffmpeg"))
     check_output()
@@ -1515,13 +1520,14 @@ def cmd_movies(args):
     argv = [sys.executable, "-I", "-X", "utf8", "-u", tool, "--jobs", str(jobs),
             "--threads", str(threads)] + opts + \
         ["--pack", out, romfs, work]
-    total, done, first, found = 0, 0, None, None
+    total, done, first, fatal, found = 0, 0, None, None, None
     structured = False
     emit("progress", task="movies", phase="scanning", done=0, total=0,
          unit="files", unit_key="files", text="Looking for movies")
     p = subprocess.Popen(argv, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-                         creationflags=CREATE_NO_WINDOW)
+                         creationflags=CREATE_NO_WINDOW,
+                         env=dict(os.environ, O2N_FFMPEG=ffmpeg, O2N_FFPROBE=ffprobe))
     for line in p.stdout:
         line = redact(line.rstrip())
         if not line:
@@ -1529,22 +1535,28 @@ def cmd_movies(args):
         if movie_progress_line(line):
             structured = True
             continue
-        emit("log", level="info", text=line)
+        detail = line.removeprefix("o2n_movies: ")
+        from_movies = detail != line
+        warning = from_movies and (detail.startswith("warning: ") or
+                                   ": a CRA archive and no module holds its file table" in detail)
+        emit("log", level="warn" if warning else "info", text=line)
         m = re.match(r"o2n_movies: (\d+) WebM movies, (\d+) larger", line)
         if m:
             found, total = int(m.group(1)), int(m.group(2))
         if line.startswith("  encoded "):
             done += 1
-        if first is None and line.startswith("o2n_movies: ") and not m and \
-                " range(s), " not in line:
-            first = line[len("o2n_movies: "):]
+        if from_movies and not warning and not m and " range(s), " not in detail:
+            if detail.startswith("error: "):
+                fatal = fatal or detail[len("error: "):]
+            elif first is None:
+                first = detail
         if not structured:
             emit("progress", task="movies", done=done, total=total, unit="movies", unit_key="movies",
                  phase="encoding" if total else "scanning",
                  text="Re-encoding" if total else "Looking for movies")
     rc = p.wait()
     if rc:
-        raise Failure("movies_failed", "Re-encoding stopped: %s" % (first or "exit %d" % rc),
+        raise Failure("movies_failed", "Re-encoding stopped: %s" % (fatal or first or "exit %d" % rc),
                       "The Activity page has its output.")
     if not total:
         # Nothing to re-encode with these options: the app's own older pack

@@ -40,9 +40,10 @@ import concurrent.futures
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
 import hashlib
-from itertools import islice
+from itertools import chain, islice
 import json
 import math
+import mmap
 import os
 import shlex
 import shutil
@@ -62,6 +63,7 @@ EBML = b"\x1a\x45\xdf\xa3"
 SEGMENT = b"\x18\x53\x80\x67"
 VOID = 0xEC
 VOID_HEADER = 9  # ID, then an 8-byte size
+OVERLAY_BLOCK = 16
 MAGIC = b"O2NROVL1"
 HEADER = 0x10
 ENTRY = 0x140
@@ -87,6 +89,14 @@ PHASES = {
 
 class Error(Exception):
     pass
+
+
+class FitError(Error):
+    def __init__(self, size, total, path="", block=OVERLAY_BLOCK):
+        self.size = size
+        prefix = path + ": " if path else ""
+        super().__init__(prefix + ("the new movie (%d bytes) does not fit in the old one's %d bytes "
+                                  "(encoded limit %d bytes)" % (size, total, max_fit_bytes(total, block))))
 
 
 def progress(phase, done=0, total=0, **extra):
@@ -182,22 +192,42 @@ def segment(d):
     return p + 4, n, p + 4 + n, size, size == (1 << (7 * n)) - 1
 
 
-def fill_to(new, total, block):
-    """new (a whole WebM file) made to fill total bytes: its Segment runs to
-    total and ends with a Void element that covers the rest, whatever bytes
-    are there. Returns the bytes up to the Void's data, padded to block;
-    they are the only bytes that change."""
-    d = bytearray(new)
-    szpos, szlen, data, size, unknown = segment(d)
-    if not unknown and data + size != len(d):
+def max_fit_bytes(total, block=OVERLAY_BLOCK):
+    # The Void needs two blocks of data. CRA uses one for its checksum fix.
+    return total - VOID_HEADER - 2 * block
+
+
+def fit_segment(new, total, block):
+    if len(new) > max_fit_bytes(total, block):
+        raise FitError(len(new), total, block=block)
+    szpos, szlen, data, size, unknown = segment(new)
+    if not unknown and data + size != len(new):
         raise Error("bytes after the Segment")
-    void_size = total - len(d) - VOID_HEADER
-    if void_size < 2 * block:
-        raise Error("the new movie (%d bytes) does not fit in the old one's %d" % (len(d), total))
+    if not unknown and szlen != 8:
+        raise Error("the Segment's size field is %d bytes, not 8" % szlen)
+    return szpos, data, unknown
+
+
+def check_encode_fit(path, total):
+    """Apply fill_to's checks without reading or copying the entire encode."""
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if not size:
+            raise Error("FFmpeg produced an empty encode")
+        if size > max_fit_bytes(total):
+            raise FitError(size, total)
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as new:
+            fit_segment(new, total, OVERLAY_BLOCK)
+
+
+def fill_to(new, total, block):
+    """Extend the WebM Segment with a Void. Return the replacement prefix
+    through the Void header, padded to a block boundary."""
+    szpos, data, unknown = fit_segment(new, total, block)
+    void_size = total - len(new) - VOID_HEADER
+    d = bytearray(new)
     d += bytes([VOID, 0x01]) + void_size.to_bytes(7, "big")
     if not unknown:
-        if szlen != 8:
-            raise Error("the Segment's size field is %d bytes, not 8" % szlen)
         d[szpos:szpos + 8] = b"\x01" + (total - data).to_bytes(7, "big")
     d += bytes(-len(d) % block)
     return bytes(d)
@@ -216,8 +246,8 @@ def cra_range(path, new, source, size):
     in source and become new (a whole WebM): fill_to, one more block in the
     Void whose summed word keeps the checksum, scrambled. Returns (stored,
     plain)."""
-    plain = bytearray(fill_to(new, size, 16) + bytes(16))
-    if len(plain) > size & ~15:
+    plain = bytearray(fill_to(new, size, OVERLAY_BLOCK) + bytes(OVERLAY_BLOCK))
+    if len(plain) > size & ~(OVERLAY_BLOCK - 1):
         raise Error("the new movie does not fit in whole blocks of the old one")
     with open(source, "rb") as f:
         old_plain = f.read(len(plain))
@@ -311,7 +341,7 @@ def cra_indexes(nros):
 def archive_movies(full, rel, size, indexes):
     entries = next((entries for end, entries in indexes if end <= size), None)
     if entries is None:
-        print("o2n_movies: %s: a CRA archive and no module holds its file table "
+        print("o2n_movies: warning: %s: a CRA archive and no module holds its file table "
               "(sdftp.py pull-modules)" % rel, file=sys.stderr, flush=True)
         return []
     with open(full, "rb") as f:
@@ -432,7 +462,8 @@ def media_info(streams, duration):
 
 
 def probe(path):
-    j = json.loads(run(["ffprobe", "-v", "error", "-show_entries", STREAM_ENTRIES,
+    ffprobe = os.environ.get("O2N_FFPROBE") or "ffprobe"
+    j = json.loads(run([ffprobe, "-v", "error", "-show_entries", STREAM_ENTRIES,
                         "-of", "json", path]))
     return media_info(j.get("streams", []), j.get("format", {}).get("duration"))
 
@@ -473,15 +504,17 @@ def probe_candidates(romfs, work, movies, only):
 
 def packets(path):
     """Packet counts, video keyframe times, streams and duration in one pass."""
-    out = run(["ffprobe", "-v", "error", "-show_entries",
-               "packet=stream_index,pts_time,flags:" + STREAM_ENTRIES, "-of", "compact", path])
-    counts, keys, streams, duration = {}, {}, [], None
+    ffprobe = os.environ.get("O2N_FFPROBE") or "ffprobe"
+    out = run([ffprobe, "-v", "error", "-show_entries",
+               "packet=stream_index,pts_time,flags,size:" + STREAM_ENTRIES, "-of", "compact", path])
+    counts, keys, sizes, streams, duration = {}, {}, {}, [], None
     for line in out.splitlines():
         section, *fields = line.split("|")
         values = dict(field.split("=", 1) for field in fields if "=" in field)
         if section == "packet":
             si = int(values["stream_index"])
             counts[si] = counts.get(si, 0) + 1
+            sizes[si] = sizes.get(si, 0) + int(values.get("size", "0"))
             if "K" in values.get("flags", "") and values.get("pts_time", "N/A") != "N/A":
                 keys.setdefault(si, []).append(values["pts_time"])
         elif section == "stream":
@@ -494,6 +527,7 @@ def packets(path):
     info = media_info(streams, duration)
     if not info["video"]:
         raise Error("ffprobe found no video in %s" % path)
+    info["audio_bytes"] = sum(sizes.get(s["index"], 0) for s in info["audio"])
     return counts, keys.get(info["video"]["index"], []), info
 
 
@@ -590,7 +624,11 @@ def ffmpeg_args(a, info, keys, src, dst):
     if a.fps and rate(v.get("r_frame_rate")) > a.fps + 0.01:
         vf = "fps=%d," % a.fps + vf
     kbps = cap_kbps(a, v)
-    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+    ceiling = getattr(a, "fit_kbps", None)
+    if ceiling is not None:
+        kbps = min(kbps, ceiling) if kbps else ceiling
+    ffmpeg = "ffmpeg" if a.remote else os.environ.get("O2N_FFMPEG") or "ffmpeg"
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
            "-nostats", "-stats_period", str(UPDATE_INTERVAL), "-progress", "pipe:1"]
     if a.hwdec == "vaapi":
         cmd += ["-hwaccel", "vaapi", "-hwaccel_device", a.vaapi_device]
@@ -600,6 +638,8 @@ def ffmpeg_args(a, info, keys, src, dst):
             "-crf", str(a.crf), "-deadline", "good",
             "-cpu-used", str(a.speed), "-row-mt", "1", "-tile-columns", "2",
             "-threads", str(a.threads), "-g", "600", "-auto-alt-ref", "1", "-lag-in-frames", "25"]
+    if ceiling is not None:
+        cmd += ["-maxrate", "%dk" % ceiling, "-bufsize", "%dk" % (2 * ceiling)]
     if keys:
         cmd += ["-force_key_frames", ",".join(keys)]
     # The new video is YUV 4:2:0 (format=yuv420p): an RGB source's tags
@@ -716,21 +756,65 @@ def remote_encode(a, job, info, keys, dst, update):
 
 def encode(a, job, update):
     job.metadata = packets(job.src)
-    _counts, keys, info = job.metadata
+    counts, keys, info = job.metadata
     duration = info["duration"] or job.seconds
+    clip = min(job.movies, key=lambda m: m.size)
 
     def elapsed(seconds):
         update(min(seconds / duration, 1.0))
 
-    with temp_path(os.path.dirname(job.dst), ".part") as tmp:
-        if a.remote:
-            remote_encode(a, job, info, keys, tmp, elapsed)
-        else:
-            cmd, _ = ffmpeg_args(a, info, keys, job.src, tmp)
-            run_progress(cmd, elapsed)
-        if not os.path.getsize(tmp):
-            raise Error("FFmpeg produced an empty encode")
-        os.replace(tmp, job.dst)
+    for opts in chain((a,), fit_options(a, info, counts, duration, clip.size)):
+        with temp_path(os.path.dirname(job.dst), ".part") as tmp:
+            if opts.remote:
+                remote_encode(opts, job, info, keys, tmp, elapsed)
+            else:
+                cmd, _ = ffmpeg_args(opts, info, keys, job.src, tmp)
+                run_progress(cmd, elapsed)
+            try:
+                check_encode_fit(tmp, clip.size)
+            except FitError as e:
+                if opts is a:
+                    print("o2n_movies: warning: %s: %s. Retrying with tighter fit settings." %
+                          (clip.path, e), file=sys.stderr)
+                last_size = e.size
+                continue
+            # The original key represents the requested settings. The stamp
+            # records the actual settings when a retry had to fit the slot.
+            if opts is not a:
+                save_json(job.dst + ".json", {"schema": ENCODE_SCHEMA, "max": opts.max,
+                                             "crf": opts.crf, "speed": opts.speed,
+                                             "fit_kbps": opts.fit_kbps,
+                                             "sha256": file_sha256(tmp)})
+            os.replace(tmp, job.dst)
+            return
+    raise FitError(last_size, clip.size, clip.path)
+
+
+def fit_options(a, info, counts, duration, total):
+    # Reserve the copied audio payload, a mux header and space per packet.
+    # The estimate steers the retries; the exact fit check decides acceptance.
+    budget = max_fit_bytes(total) - info.get("audio_bytes", 0) - 1024 - 8 * sum(counts.values())
+    ceiling = max(1, int(budget * 8 / (1000 * duration)))
+    video = info["video"]
+    w, h = target_size(video["width"], video["height"], *a.max)
+    tight_crf = max(a.crf, 44)
+    settings = [(a.max, max(a.crf, 38)), (a.max, tight_crf)]
+    # Scale the planned output by 3/4, 1/2, 3/8 and 1/4, rounded to even pixels.
+    for step in (6, 4, 3, 2):
+        size = (max(2, w * step // 16 * 2), max(2, h * step // 16 * 2))
+        if size != (w, h):
+            settings.append((size, tight_crf))
+    for size, crf in dict.fromkeys(settings):
+        yield argparse.Namespace(**dict(vars(a), max=size, crf=crf,
+                                        speed=min(a.speed, 2), fit_kbps=ceiling))
+
+
+def cached_encode_fits(job):
+    try:
+        check_encode_fit(job.dst, min(m.size for m in job.movies))
+    except (Error, OSError):
+        return False
+    return True
 
 
 class EncodeProgress:
@@ -765,14 +849,14 @@ class EncodeProgress:
 
 
 def run_encodes(a, jobs):
-    pending = [job for job in jobs if not os.path.isfile(job.dst)]
+    pending = [job for job in jobs if not cached_encode_fits(job)]
     report = EncodeProgress(jobs, pending)
 
     def work(job):
         encode(a, job, lambda fraction: report.update(job, fraction))
         report.update(job, 1.0, finished=True)
 
-    failed = 0
+    failed, first_error = 0, None
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
         tasks = {pool.submit(work, job): job for job in pending}
         for task in concurrent.futures.as_completed(tasks):
@@ -780,9 +864,11 @@ def run_encodes(a, jobs):
                 task.result()
             except (Error, OSError) as e:
                 failed += len(tasks[task].movies)
-                print("o2n_movies: %s: %s" % (tasks[task].movies[0].path, e), file=sys.stderr)
+                detail = str(e) if isinstance(e, FitError) else "%s: %s" % (tasks[task].movies[0].path, e)
+                first_error = first_error or detail
+                print("o2n_movies: error: %s" % detail, file=sys.stderr)
     if failed:
-        raise Error("%d encode(s) failed; no pack written" % failed)
+        raise Error("%d encode(s) failed; no pack written. %s" % (failed, first_error))
 
 
 def validate(m, source, replacement, fps):
@@ -816,10 +902,13 @@ def build_ranges(a, job, spools):
     info = verified.get(fps_key)
     ranges = []
     for m, spool in zip(job.movies, spools):
-        if m.entry:
-            stored, plain = cra_range(m.entry[1], new, job.src, m.size)
-        else:
-            stored = plain = fill_to(new, m.size, 16)
+        try:
+            if m.entry:
+                stored, plain = cra_range(m.entry[1], new, job.src, m.size)
+            else:
+                stored = plain = fill_to(new, m.size, OVERLAY_BLOCK)
+        except Error as e:
+            raise Error("%s: %s" % (m.path, e)) from e
         if not info:
             with temp_path(a.work, ".webm") as check:
                 with open(check, "wb") as f, open(job.src, "rb") as old:
@@ -926,5 +1015,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (Error, OSError, o2n_cra.Error) as e:
-        print("o2n_movies: %s" % e, file=sys.stderr)
+        print("o2n_movies: error: %s" % e, file=sys.stderr)
         sys.exit(1)
