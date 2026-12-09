@@ -1476,7 +1476,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     patch_words += o2n_hook_reserve_words(1); /* memset (o2n/zerofill.h) */
     /* The profile's code cave (o2n/patch.h), for every patch of module
        "cave" whether its option is on or not, and 16-byte alignment. */
-    const uint32_t cave_bytes = o2n_cave_need(&gi->code, gi->patch, gi->patch_count);
+    uint32_t cave_bytes = o2n_cave_need(&gi->code, gi->patch, gi->patch_count);
+    for (uint32_t i = 0; i < gi->scene_site_count; i++) {
+        uint32_t bytes = o2n_patch_cave_bytes(&gi->scene_site[i].site, 1);
+        if (bytes > cave_bytes) {
+            cave_bytes = bytes;
+        }
+    }
     if (cave_bytes > O2N_PATCH_CAVE_MAX) {
         FAIL("%s: the patches and code lines of module cave need 0x%x bytes; at most 0x%x",
              O2N_GAME_INFO_NAME, cave_bytes, O2N_PATCH_CAVE_MAX);
