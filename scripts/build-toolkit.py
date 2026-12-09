@@ -2,7 +2,8 @@
 """Packs the prebuilt tools of this checkout for one system, for a GitHub
 release: dist/ounce2nx-toolkit-<os>-<arch>.zip and dist/SHA256SUMS. The
 desktop app's download helper (tools/engine/o2n_fetch.py) installs it into a
-checkout of the same commit.
+checkout of the same commit. The checkout provides the host Python scripts,
+including the RomFS image packer.
 
 usage: scripts/build-toolkit.py [--commit SHA] [--out DIR] [--allow-libs]
        scripts/build-toolkit.py --check FILE...   (validate other binaries)
@@ -301,8 +302,6 @@ def collect(switch_build):
          os.path.join(ROOT, "external", "bin", "hacbrewpack" + EXE), "scripts/build-hacbrewpack.sh")
     rel = "external/bin/o2n-zbic" + EXE
     need(rel, os.path.join(ROOT, rel), "make zbic")
-    for path in ("tools/host/o2n_romfs_pack.py", "tools/host/o2n_zbic.py"):
-        need(path, os.path.join(ROOT, path), "restore the RomFS image packer")
     for path in ("scripts/build-zbic.sh", "tools/host/o2n_zbic.c", "tools/host/o2n_zbic.py",
                  "third_party/zbic/LICENSE", "third_party/zbic/PROVENANCE.md",
                  "third_party/zbic/zstd.c", "third_party/zbic/zstd.h",
