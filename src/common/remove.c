@@ -318,8 +318,11 @@ int o2n_remove_plan(const char *root, const char *folder, const char *title, uin
                  ? version_dirs(root, game, versions, VERSIONS_MAX)
                  : 0;
     if (parts & O2N_RM_BIT(O2N_RM_ROMFS)) {
+        add(&b, O2N_RM_ROMFS, "%s/%s", game, "romfs");
+        add(&b, O2N_RM_ROMFS, "%s/%s", game, O2N_ROMFS_IMG_DIR);
         for (int v = 0; v < nv; v++) {
             add(&b, O2N_RM_ROMFS, "%s/%s", versions[v], "romfs");
+            add(&b, O2N_RM_ROMFS, "%s/%s", versions[v], O2N_ROMFS_IMG_DIR);
         }
     }
     if (parts & O2N_RM_BIT(O2N_RM_CODE)) {

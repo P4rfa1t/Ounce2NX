@@ -6,8 +6,9 @@
  * Accepted layouts under a game folder:
  *   base/exefs, base/romfs, updates/<decimal version>/{exefs,romfs}
  *   exefs, romfs                      (bare dump)
- * The highest update that has an exefs with `main` provides the ExeFS; the
- * highest update with a romfs provides the RomFS; base is the fallback.
+ * The highest update with an exefs with `main` provides the ExeFS. RomFS
+ * is picked independently. At each level a published romfs.o2n-img takes
+ * precedence over romfs; base and the bare dump are fallbacks.
  */
 
 #include <stdbool.h>

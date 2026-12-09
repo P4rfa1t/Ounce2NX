@@ -24,6 +24,7 @@ holding all of it is a profile too.
 import os
 import re
 import struct
+import sys
 
 PROFILE_NAME = "profile.ini"
 LOCAL_NAME = "local.ini"
@@ -292,6 +293,19 @@ def where_local(path):
 # <repo>/build/games and packs stay where they are built. The runtime and
 # the settings app are Ounce2NX's own and stay in <repo>/build.
 OUTPUT_ENV = "O2N_OUTPUT"
+
+
+def work_root():
+    """Persistent host work outside the checkout, shared by the CLI and GUI."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+        default = os.path.join(base, "Ounce2NX", "work")
+    elif sys.platform == "darwin":
+        default = "~/Library/Application Support/Ounce2NX/work"
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or "~/.local/share"
+        default = os.path.join(base, "ounce2nx", "work")
+    return os.path.abspath(os.path.expanduser(os.environ.get("O2N_WORK") or default))
 
 
 def output_root():

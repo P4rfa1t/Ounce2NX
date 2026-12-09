@@ -59,7 +59,7 @@ jobs:
       - name: Collect
         run: |
           mkdir -p out/build out/external/bin
-          cp build/o2n-game.nso build/Ounce2NX.nro out/build/
+          cp build/o2n-game.nso build/o2n-game.npdm build/Ounce2NX.nro out/build/
           cp "$DEVKITPRO/tools/bin/npdmtool" "$DEVKITPRO/tools/bin/nacptool" out/external/bin/
       - uses: actions/upload-artifact@v7
         with:

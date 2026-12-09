@@ -395,6 +395,245 @@ bool o2n_romfs_part_at(const uint64_t *sizes, uint32_t n, uint64_t off, uint32_t
     return false;
 }
 
+static bool manifest_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r';
+}
+
+static bool manifest_key(const char *p, size_t n, const char *key)
+{
+    return n == o2n_strlen(key) && o2n_memcmp(p, key, n) == 0;
+}
+
+static bool manifest_uint(const char *p, const char *end, uint64_t *out)
+{
+    if (p == end) {
+        return false;
+    }
+    uint64_t n = 0;
+    for (; p != end; p++) {
+        uint32_t digit = (uint32_t)(*p - '0');
+        if (digit > 9 || n > (UINT64_MAX - digit) / 10) {
+            return false;
+        }
+        n = n * 10 + digit;
+    }
+    *out = n;
+    return true;
+}
+
+bool o2n_romfs_img_manifest_parse(const char *text, size_t size, O2nRomfsImgManifest *out)
+{
+    if (size > O2N_ROMFS_IMG_MANIFEST_MAX) {
+        return false;
+    }
+    enum { FORMAT = 1, ID = 2, TOTAL = 4, CHUNK_SIZE = 8, CHUNKS = 16, REQUIRED = 31 };
+    unsigned seen = 0;
+    O2nRomfsImgManifest m;
+    o2n_memset(&m, 0, sizeof(m));
+    const char *end = text + size;
+    while (text != end) {
+        const char *p = text;
+        while (text != end && *text != '\n') {
+            text++;
+        }
+        const char *line = text;
+        text += text != end;
+        while (p != line && manifest_space(*p)) {
+            p++;
+        }
+        while (p != line && manifest_space(line[-1])) {
+            line--;
+        }
+        if (p == line) {
+            continue;
+        }
+        const char *val = p;
+        while (val != line && *val != '=') {
+            val++;
+        }
+        if (val == line) {
+            return false;
+        }
+        const char *key = val++;
+        while (key != p && manifest_space(key[-1])) {
+            key--;
+        }
+        while (val != line && manifest_space(*val)) {
+            val++;
+        }
+        size_t n = (size_t)(key - p);
+        unsigned field = 0;
+        uint64_t number;
+        if (manifest_key(p, n, "format")) {
+            field = FORMAT;
+            if (!manifest_key(val, (size_t)(line - val), O2N_ROMFS_IMG_FORMAT)) {
+                return false;
+            }
+        } else if (manifest_key(p, n, "id")) {
+            field = ID;
+            if (line - val != 16) {
+                return false;
+            }
+            for (size_t i = 0; i < 16; i++) {
+                char c = val[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                    return false;
+                }
+                m.id[i] = c;
+            }
+        } else if (!manifest_uint(val, line, &number) || !number) {
+            return false;
+        } else if (manifest_key(p, n, "total_size")) {
+            field = TOTAL;
+            m.total_size = number;
+        } else if (manifest_key(p, n, "chunk_size") && number <= UINT32_MAX) {
+            field = CHUNK_SIZE;
+            m.chunk_size = number;
+        } else if (manifest_key(p, n, "chunks") && number <= O2N_ROMFS_MAX_PARTS) {
+            field = CHUNKS;
+            m.chunks = (uint32_t)number;
+        } else if (n > 6 && (n == 7 || p[6] != '0') && o2n_memcmp(p, "chunk_", 6) == 0) {
+            uint64_t i;
+            if (!manifest_uint(p + 6, key, &i) || i >= O2N_ROMFS_MAX_PARTS || m.chunk_sizes[i]) {
+                return false;
+            }
+            m.chunk_sizes[i] = number;
+        } else {
+            return false;
+        }
+        if (seen & field) {
+            return false;
+        }
+        seen |= field;
+    }
+    if (seen != REQUIRED) {
+        return false;
+    }
+    uint64_t left = m.total_size;
+    for (uint32_t i = 0; i < O2N_ROMFS_MAX_PARTS; i++) {
+        uint64_t n = m.chunk_sizes[i];
+        if ((i < m.chunks) != (n != 0) || n > m.chunk_size || n > left) {
+            return false;
+        }
+        left -= n;
+    }
+    if (left) {
+        return false;
+    }
+    o2n_memcpy(out, &m, sizeof(m));
+    return true;
+}
+
+bool o2n_romfs_img_header_parse(const uint8_t hdr[O2N_ROMFS_HEADER_SIZE], uint64_t total_size,
+                               O2nRomfsImgHeader *out)
+{
+    if (o2n_rd64(hdr) != O2N_ROMFS_HEADER_SIZE || o2n_rd64(hdr + 0x48) != O2N_ROMFS_PARTITION) {
+        return false;
+    }
+    O2nRomfsImgHeader h;
+    h.data_off = O2N_ROMFS_PARTITION;
+    O2nRomfsImgTable *const tables[] = {&h.dir_hash, &h.dir_meta, &h.file_hash, &h.file_meta};
+    uint64_t end = h.data_off;
+    for (size_t i = 0; i < O2N_ARRAY_SIZE(tables); i++) {
+        O2nRomfsImgTable *t = tables[i];
+        t->offset = o2n_rd64(hdr + 8 + i * 16);
+        t->size = o2n_rd64(hdr + 16 + i * 16);
+        if (((t->offset | t->size) & 3) || t->offset < end || t->offset > total_size ||
+            t->size > total_size - t->offset || t->size > UINT32_MAX) {
+            return false;
+        }
+        end = t->offset + t->size;
+    }
+    if (!h.dir_hash.size || !h.file_hash.size || h.dir_meta.size < DIR_ENTRY) {
+        return false;
+    }
+    o2n_memcpy(out, &h, sizeof(h));
+    return true;
+}
+
+/* Search one chain. Read names only for entries with a matching parent and length. */
+static bool img_find_name(const O2nRomfsImgTable *hash, const O2nRomfsImgTable *meta, bool file,
+                          O2nRomfsReadFn read_fn, void *ctx, uint32_t parent,
+                          const char *name, size_t len, uint32_t *entry, uint8_t *record)
+{
+    uint32_t fixed = file ? FILE_ENTRY : DIR_ENTRY;
+    uint64_t bucket = o2n_romfs_hash(parent, name, len) % (hash->size / 4);
+    uint8_t head[4];
+    if (!read_fn(ctx, hash->offset + bucket * 4, head, sizeof(head))) {
+        return false;
+    }
+    uint32_t off = o2n_rd32(head);
+    /* Even a corrupt chain with a cycle can only consume bounded boot I/O. */
+    uint64_t limit = meta->size / fixed;
+    for (uint64_t i = 0; off != NONE && i < limit && i < 4096; i++) {
+        if ((off & 3) || off > meta->size || fixed > meta->size - off ||
+            !read_fn(ctx, meta->offset + off, record, fixed)) {
+            return false;
+        }
+        uint32_t name_len = o2n_rd32(record + fixed - 4);
+        if (O2N_ALIGN_UP((uint64_t)name_len, 4) > meta->size - off - fixed) {
+            return false;
+        }
+        if (name_len == len && o2n_rd32(record) == parent) {
+            uint8_t stored[O2N_ROMFS_PATH_MAX];
+            if (!read_fn(ctx, meta->offset + off + fixed, stored, len)) {
+                return false;
+            }
+            if (o2n_memcmp(stored, name, len) == 0) {
+                *entry = off;
+                return true;
+            }
+        }
+        uint32_t next = o2n_rd32(record + fixed - 8);
+        if (next == off) {
+            return false;
+        }
+        off = next;
+    }
+    return false;
+}
+
+bool o2n_romfs_img_find(const O2nRomfsImgHeader *hdr, O2nRomfsReadFn read_fn, void *ctx,
+                        const char *rel_path, uint64_t *out_data_off, uint64_t *out_size)
+{
+    size_t len = o2n_strnlen(rel_path, O2N_ROMFS_PATH_MAX);
+    if (!len || len == O2N_ROMFS_PATH_MAX) {
+        return false;
+    }
+    uint32_t parent = 0;
+    const char *end = rel_path + len;
+    const char *p = rel_path;
+    for (;;) {
+        const char *name = p;
+        while (p != end && *p != '/') {
+            p++;
+        }
+        size_t n = (size_t)(p - name);
+        if (!n || (name[0] == '.' && (n == 1 || (n == 2 && name[1] == '.')))) {
+            return false;
+        }
+        bool file = p == end;
+        uint8_t record[FILE_ENTRY];
+        if (!img_find_name(file ? &hdr->file_hash : &hdr->dir_hash,
+                           file ? &hdr->file_meta : &hdr->dir_meta,
+                           file, read_fn, ctx, parent, name, n, &parent, record)) {
+            return false;
+        }
+        if (file) {
+            uint64_t off = o2n_rd64(record + 8), size = o2n_rd64(record + 16);
+            uint64_t partition = hdr->dir_hash.offset - hdr->data_off;
+            if ((off & 15) || off > partition || size > partition - off) {
+                return false;
+            }
+            *out_data_off = off;
+            *out_size = size;
+            return true;
+        }
+        p++;
+    }
+}
+
 uint64_t o2n_fnv64(uint64_t h, const void *p, size_t n)
 {
     const uint8_t *b = (const uint8_t *)p;

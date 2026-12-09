@@ -1904,21 +1904,8 @@ LOG_KEEP = 20 << 20  # a longer job log is moved to job.log.1 at the next build
 WORK_FREE = 30 << 30
 
 
-def default_work_root():
-    """A per-user data folder, outside the checkout (make clean removes build/)."""
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
-        return os.path.join(base, "Ounce2NX", "work")
-    if sys.platform == "darwin":
-        return os.path.expanduser("~/Library/Application Support/Ounce2NX/work")
-    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-    return os.path.join(base, "ounce2nx", "work")
-
-
 def work_root():
-    """Where shader packs are built (O2N_WORK, else default_work_root())."""
-    w = os.environ.get("O2N_WORK") or default_work_root()
-    return os.path.abspath(os.path.expanduser(w))
+    return profile_mod().work_root()
 
 
 def work_version(folder):
@@ -3101,10 +3088,35 @@ def cmd_card(args, via):
     return with_card(via, fn)
 
 
+def romfs_copy_present(sd, card, folder, record, targets):
+    pack = sd.o2n_romfs_pack
+    version = record.get("version")
+    if isinstance(version, int) and "image_id" in record:
+        dest = sd.romfs_destination(folder, version)
+        image = dest + "/" + pack.IMAGE_DIR
+        image_id = record["image_id"]
+        if image_id is not None:
+            return sd.image_complete(card, image, image_id)
+        return card.is_dir(dest + "/romfs") and card.size(image + "/" + pack.MANIFEST) is None
+    # Older records only stored the source path. Check the representations
+    # the card has, and require a complete image wherever it takes precedence.
+    for part, path in targets:
+        if part != "romfs":
+            continue
+        if path.endswith("/" + pack.IMAGE_DIR):
+            if sd.image_complete(card, path):
+                return True
+        else:
+            image = path.rsplit("/", 1)[0] + "/" + pack.IMAGE_DIR
+            if card.is_dir(path) and card.size(image + "/" + pack.MANIFEST) is None:
+                return True
+    return False
+
+
 def reconcile_copied(sd, card, on_card, folders=None):
     """Takes parts removed on the console (the settings app's Remove) off
     each game's copy record (or those of `folders`), when the record is
-    this card's. Reads only."""
+    this card's. Only reads the card."""
     cid = read_card_id(sd, card)
     out = {}
     d = games_dir()
@@ -3124,9 +3136,13 @@ def reconcile_copied(sd, card, on_card, folders=None):
         # A stopped copy's .part file and the modules the game saved are not
         # the copied part.
         parts = [p for p in sd.RM_PARTS if p != "fix"] if prof["folder"] in on_card else ["title"]
-        have = {p for p, path in sd.rm_targets(card, prof["folder"], title, parts)
-                if not path.endswith(".part") and not path.endswith("/modules")}
+        targets = sd.rm_targets(card, prof["folder"], title, parts)
+        have = {p for p, path in targets if p != "romfs" and
+                not path.endswith(".part") and not path.endswith("/modules")}
         if prof["folder"] in on_card:
+            if isinstance(done.get("romfs"), dict) and romfs_copy_present(
+                    sd, card, prof["folder"], done["romfs"], targets):
+                have.add("romfs")
             names = card.list("%s/games/%s" % (sd.ROOT, prof["folder"]))
             if "game.ini" in names:
                 have.add("ini")
@@ -3157,7 +3173,7 @@ PUSH_RECORDS = {"game": ("title", "code", "ini", "pack", "movies"), "nsp": ("tit
                 "pack": ("pack",), "code": ("code",)}
 
 
-def changed_pushes(parts):
+def changed_pushes(parts, force_romfs=False):
     """The pushes that bring the card up to date, cheapest first covered."""
     st = {p["id"]: p["status"] for p in parts}
     stale = ("never", "changed")
@@ -3167,7 +3183,7 @@ def changed_pushes(parts):
     # and goes while the title is not built.
     todo = [push for pid, push in (("code", "code"), ("title", "nsp"), ("ini", "ini"),
                                    ("pack", "pack"), ("movies", "movies"), ("romfs", "romfs"))
-            if st.get(pid) in stale]
+            if st.get(pid) in stale or (pid == "romfs" and force_romfs)]
     if st.get("movies") == "removed":
         todo.append("unmovies")
     if not todo and st.get("title") == "missing":
@@ -3437,15 +3453,19 @@ def cmd_remove_local(args):
 
 
 def cmd_push(args, via):
-    if len(args) != 2 or (args[1] not in PUSH and args[1] != "changed"):
-        raise Failure("usage", "usage: push <folder> <%s|changed>" % "|".join(PUSH))
+    flags = args[2:]
+    if (len(args) < 2 or (args[1] not in PUSH and args[1] != "changed") or
+            (flags and (args[1] not in ("romfs", "changed") or
+                        flags not in (["--pack-romfs"], ["--loose-romfs"])))):
+        raise Failure("usage", "usage: push <folder> <%s|changed> "
+                      "[--pack-romfs | --loose-romfs for romfs or changed]" % "|".join(PUSH))
     folder = args[0]
     d = profile_dir(folder)
     info = game_info(folder)
     before = read_copied(folder)
     # The title copied before its file was removed on the card.
     removed_title = read_copied_doc(folder).get("removed_title")
-    todo = changed_pushes(copy_state(info, folder)) if args[1] == "changed" else [args[1]]
+    todo = changed_pushes(copy_state(info, folder), bool(flags)) if args[1] == "changed" else [args[1]]
     if args[1] == "game" and any(p["id"] == "movies" and p["status"] == "removed"
                                  for p in copy_state(info, folder)):
         todo.append("unmovies")
@@ -3463,11 +3483,11 @@ def cmd_push(args, via):
             before = {}
             removed_title = None
             if args[1] == "changed":
-                todo = changed_pushes(copy_state(info, folder))
+                todo = changed_pushes(copy_state(info, folder), bool(flags))
         elif args[1] == "changed" and \
                 reconcile_copied(sd, card, card.list(sd.ROOT + "/games"), [folder]):
             # Parts removed on the console go again.
-            todo = changed_pushes(copy_state(info, folder))
+            todo = changed_pushes(copy_state(info, folder), bool(flags))
         # What was sent, not found the same on the card already.
         send = card.send
 
@@ -3482,9 +3502,12 @@ def cmd_push(args, via):
             # What is here before the copy: a file that changes while it
             # goes (a build ending) then shows as changed since the copy.
             now = copy_now(info, folder)
-            icon = title_icon(info)
-            getattr(sd, PUSH[push])(card, [d])
-            write_copied(folder, now, PUSH_RECORDS[push], {"title": {"icon": icon}})
+            extra = {"title": {"icon": title_icon(info)}}
+            if push == "romfs":
+                extra["romfs"] = sd.cmd_push_romfs(card, [d, *flags], work_dir=job_dir(folder))
+            else:
+                getattr(sd, PUSH[push])(card, [d])
+            write_copied(folder, now, PUSH_RECORDS[push], extra)
         # The settings app goes with every copy (push-game sends it itself):
         # it shows only the rows its own code knows, so one older than the
         # runtime hides new ones. The same file is left alone.

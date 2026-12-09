@@ -3,6 +3,9 @@
 /*
  * Serving the RomFS image (o2n/romfs.h) to the game.
  *
+ * A packed image uses only the chunk handles opened at boot. A loose RomFS
+ * is served as a virtual image over the original files.
+ *
  * romfs_boot.c (launcher thread, before game entry): walks the dump's romfs
  * folder, builds the image, opens up to O2N_ROMFS_OPEN_AT_BOOT files on the
  * runtime's own fsp-srv session (it stays open after the runtime's sm
@@ -60,8 +63,11 @@ typedef struct {
    each file's path relative to the romfs folder, and its counters. */
 void o2n_romfs_io_set(const O2nRomfsImage *img, const O2nRomfsHandle *handles,
                       const char *const *names, O2nRomfsFileStat *stats);
+/* The split image handle and its parts stay open for the guest's lifetime. */
+void o2n_romfs_io_init_image(const O2nRomfsHandle *image, uint64_t total_size);
 /* Ranges of files served from an overlay pack's file object instead
    (o2n/romfs.h): ov[n] sorted by entry, then offset, kept by the caller.
+   In packed-image mode entry is zero and offsets are absolute in the image.
    Launcher thread, before game entry. */
 void o2n_romfs_io_set_overlay(const O2nRovl *ov, uint32_t n, const O2nRomfsHandle *pack);
 /* Files opened when first read: lazy[e] for every entry (NULL: none); the
@@ -100,10 +106,10 @@ void o2n_romfs_io_report(void);
 #define O2N_ROMFS_RECENT 16384u
 void o2n_romfs_io_log_recent(uint64_t lo, uint64_t hi, uint32_t max, uint32_t latest);
 
-/* romfs_boot.c. dir is the dump's romfs folder ("sdmc:/..."), or empty.
+/* romfs_boot.c. dir is the selected RomFS folder ("sdmc:/..."), or empty.
    hide: nhide paths relative to it (files or directories) left out of the
-   image, each logged (game.ini romfs_hide). Returns whether the RomFS is
-   served; logs why not. */
+   loose image, each logged (game.ini romfs_hide). The host packer applies
+   these exclusions to packed images. Returns whether the RomFS is served. */
 bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide);
 /* After o2n_romfs_start: serves the overlay pack at path (o2n/romfs.h) if
    it is there; each range is checked against the file's size and original

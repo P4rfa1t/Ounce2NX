@@ -106,6 +106,8 @@ Commands:
                                     runtime reads as one file. With gio each
                                     part is staged in --tmp DIR first
                                     (default: the system's).
+  --pack-romfs / --loose-romfs      force the transfer format for push-romfs
+                                    or stage-romfs (default: pack >1024 files)
   stage-romfs <profile> <card folder | usb | URI> [--full] [--tmp DIR]
                                     the same as --via <...> push-romfs
   rm <remote>                       delete one file under /switch/ounce2nx
@@ -150,6 +152,7 @@ REPO = os.path.dirname(SCRIPTS)
 sys.path[:0] = [SCRIPTS, os.path.join(REPO, "tools", "host")]
 import o2n_card  # noqa: E402 (scripts/o2n_card.py)
 import o2n_profile  # noqa: E402 (scripts/o2n_profile.py)
+import o2n_romfs_pack  # noqa: E402 (tools/host/o2n_romfs_pack.py)
 import o2n_zbic  # noqa: E402
 
 ROOT = "/switch/ounce2nx"
@@ -182,16 +185,26 @@ ROMFS_SPLIT = 4 << 30
 ROMFS_PART = 0xFFFF0000
 PARTS_SUFFIX = ".o2n-parts"
 PART_MAX = 64
+ROMFS_PACK_THRESHOLD = 1024
+
+
+def romfs_source(prof):
+    exefs = os.path.expanduser(local_path(prof, "exefs"))
+    return os.path.join(os.path.dirname(os.path.normpath(exefs)), "romfs")
+
+
+def romfs_destination(folder, version):
+    sub = "updates/%d" % version if version else "base"
+    return "%s/games/%s/%s" % (ROOT, folder, sub)
 
 
 def romfs_units(prof):
     """The dump's RomFS folder, its folder on the card (under ROOT) and what
     goes there: (local file, card path relative to the RomFS folder, offset,
     size), a big file as its parts; smallest first."""
-    src = os.path.join(os.path.dirname(os.path.normpath(local_path(prof, "exefs"))), "romfs")
+    src = romfs_source(prof)
     if not os.path.isdir(src):
         die("no romfs folder next to the profile's exefs (%s)" % src)
-    sub = "updates/%d/romfs" % prof["version"] if prof["version"] else "base/romfs"
     units = []
     for dirpath, dirs, names in os.walk(src):
         dirs.sort()
@@ -213,11 +226,10 @@ def romfs_units(prof):
                 units.append((path, "%s%s/%d" % (rel, PARTS_SUFFIX, k), off,
                               min(ROMFS_PART, size - off)))
     units.sort(key=lambda u: u[3])
-    return src, "%s/games/%s/%s" % (ROOT, prof["folder"], sub), units
+    return src, romfs_destination(prof["folder"], prof["version"]) + "/romfs", units
 
 
-def push_romfs(card, prof, full):
-    _src, dest, units = romfs_units(prof)
+def push_romfs_units(card, dest, units, full):
     total = sum(u[3] for u in units)
     parts = sum(1 for u in units if PARTS_SUFFIX + "/" in u[1])
     print("RomFS -> %s on %s (%d files%s, %.2f GiB)" %
@@ -239,6 +251,63 @@ def push_romfs(card, prof, full):
                 card.reconnect()
     print("RomFS done: %.2f GiB in %d min" % (total / (1 << 30), (time.time() - t_start) / 60),
           flush=True)
+
+
+def read_image_manifest(card, image_dir):
+    manifest = image_dir + "/" + o2n_romfs_pack.MANIFEST
+    size = card.size(manifest)
+    if not size or size > o2n_romfs_pack.MAX_MANIFEST:
+        return None
+    data = card.read(manifest)
+    try:
+        return o2n_romfs_pack.parse_manifest(data) if data is not None else None
+    except ValueError:
+        return None
+
+
+def image_complete(card, image_dir, image_id=None):
+    manifest = read_image_manifest(card, image_dir)
+    return (manifest is not None and (image_id is None or manifest.id == image_id) and
+            all(card.size(image_dir + "/" + name) == size for name, size in manifest.chunks()))
+
+
+def push_romfs(card, prof, full, *, profile, mode=None, work_dir=None):
+    src = romfs_source(prof)
+    if not os.path.isdir(src):
+        die("no romfs folder next to the profile's exefs (%s)" % src)
+    dest = romfs_destination(prof["folder"], prof["version"])
+    image_dir = dest + "/" + o2n_romfs_pack.IMAGE_DIR
+    marker = image_dir + "/" + o2n_romfs_pack.MANIFEST
+    packed = mode == "pack" or (mode is None and
+                                o2n_romfs_pack.exceeds_file_count(src, ROMFS_PACK_THRESHOLD))
+    if not packed:
+        _, dest, units = romfs_units(prof)
+        if not units:
+            card.mkdirs(dest)
+        push_romfs_units(card, dest, units, full)
+        # Switch to loose data only after it is ready. The old chunks can
+        # still be reused by another packed push or removed with Game data.
+        if (card.size(marker) is not None and not card.remove(marker) and
+                card.size(marker) is not None):
+            raise o2n_card.CardError("cannot unpublish packed RomFS at %s" % marker)
+        return {"version": prof["version"], "image_id": None}
+
+    if work_dir is None:
+        work_dir = os.path.join(o2n_profile.work_root(), prof["folder"])
+        version = o2n_profile.chosen_version(profile)
+        if version is not None:
+            work_dir = os.path.join(work_dir, str(version))
+    out = os.path.join(work_dir, "romfs-img")
+    hide = read_romfs_hide(profile, prof)
+    try:
+        with o2n_romfs_pack.packed_image(src, out, hide=hide,
+                                        progress=lambda line: print(line, flush=True)) as manifest:
+            units = [(os.path.join(out, name), name, 0, size) for name, size in manifest.chunks()]
+            push_romfs_units(card, image_dir, units, full)
+            card.put_bytes(manifest.encode(), marker)
+            return {"version": prof["version"], "image_id": manifest.id}
+    except (OSError, ValueError) as e:
+        die(str(e))
 
 
 def take_flag(args, flag):
@@ -279,25 +348,36 @@ def check_dump(profile, prof):
             (o2n_profile.wrong_update(prof["version"]), bad))
 
 
-def cmd_push_romfs(card, args):
+def romfs_mode(args):
+    args, pack = take_flag(args, "--pack-romfs")
+    args, loose = take_flag(args, "--loose-romfs")
+    if pack and loose:
+        die("--pack-romfs and --loose-romfs are mutually exclusive")
+    return args, "pack" if pack else "loose" if loose else None
+
+
+def cmd_push_romfs(card, args, *, work_dir=None):
     args, full = take_flag(args, "--full")
+    args, mode = romfs_mode(args)
     if len(args) != 1:
-        die("usage: push-romfs <profile> [--full]")
+        die("usage: push-romfs <profile> [--full] [--pack-romfs | --loose-romfs]")
     prof = read_profile(args[0])
     check_dump(args[0], prof)
     park_updates(card, args[0], prof)
-    push_romfs(card, prof, full)
+    return push_romfs(card, prof, full, profile=args[0], mode=mode, work_dir=work_dir)
 
 
 def cmd_stage_romfs(_card, args):
     """push-romfs to the card that args[1] names (the older form of
     --via <card> push-romfs)."""
     args, full = take_flag(args, "--full")
+    args, mode = romfs_mode(args)
     args, tmpdir = take_value(args, "--tmp")
     if tmpdir is not None and not os.path.isdir(tmpdir):
         die("--tmp needs a folder")
     if len(args) != 2:
-        die("usage: stage-romfs <profile> <card folder | usb | URI> [--full] [--tmp DIR]")
+        die("usage: stage-romfs <profile> <card folder | usb | URI> [--full] [--tmp DIR] "
+            "[--pack-romfs | --loose-romfs]")
     prof = read_profile(args[0])
     check_dump(args[0], prof)
     try:
@@ -306,7 +386,7 @@ def cmd_stage_romfs(_card, args):
         die(str(e))
     try:
         park_updates(card, args[0], prof)
-        push_romfs(card, prof, full)
+        push_romfs(card, prof, full, profile=args[0], mode=mode)
     except o2n_card.CardError as e:
         die(str(e))
     finally:
@@ -1094,8 +1174,7 @@ def read_romfs_hide(path, prof):
                 "(no leading or trailing '/', no '.' or '..'), under %d bytes" %
                 (at, ROMFS_HIDE_LEN))
         if romfs is None:
-            romfs = os.path.join(os.path.dirname(os.path.normpath(local_path(prof, "exefs"))),
-                                 "romfs")
+            romfs = romfs_source(prof)
         if not os.path.exists(os.path.join(romfs, v)):
             die("%s: romfs_hide %s is not in %s" % (at, v, romfs))
         out.append(v)
@@ -1587,8 +1666,11 @@ def rm_targets(card, folder, title, parts):
         if part not in parts:
             continue
         if part in ("romfs", "code"):
+            data_names = ["romfs", o2n_romfs_pack.IMAGE_DIR]
+            if part == "romfs":
+                add(part, game, data_names, top)
             for v in versions:
-                add(part, v, ["romfs" if part == "romfs" else "exefs"], card.list(v))
+                add(part, v, data_names if part == "romfs" else ["exefs"], card.list(v))
             if part == "code":
                 add(part, game, ["modules"], top)
         elif part == "pack":

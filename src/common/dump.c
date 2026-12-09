@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 
 #include "o2n/util.h"
+#include "o2n/romfs.h"
 
 static bool is_dir(const char *p)
 {
@@ -45,6 +46,16 @@ static bool parse_version(const char *s, uint32_t *out)
     return true;
 }
 
+static bool candidate(const char *base, const char *sub, char *out, size_t outsz)
+{
+    if (strcmp(sub, "romfs") == 0 &&
+        o2n_path_join(out, outsz, base, O2N_ROMFS_IMG_DIR) &&
+        child_file(out, O2N_ROMFS_IMG_MANIFEST)) {
+        return true;
+    }
+    return o2n_path_join(out, outsz, base, sub) && is_dir(out);
+}
+
 /* Finds the highest numeric update that has `sub` (and, for exefs, a main). */
 static bool best_update(const char *updates, const char *sub, char *out, size_t outsz,
                         uint32_t *version)
@@ -63,7 +74,7 @@ static bool best_update(const char *updates, const char *sub, char *out, size_t 
         }
         char base[O2N_PATH_MAX], cand[O2N_PATH_MAX];
         if (!o2n_path_join(base, sizeof(base), updates, e->d_name) ||
-            !o2n_path_join(cand, sizeof(cand), base, sub) || !is_dir(cand)) {
+            !candidate(base, sub, cand, sizeof(cand))) {
             continue;
         }
         if (strcmp(sub, "exefs") == 0 && !child_file(cand, "main")) {
@@ -92,11 +103,11 @@ static bool pick(const char *game, const char *sub, char *out, size_t outsz, uin
         return true;
     }
     if (o2n_path_join(base, sizeof(base), game, "base") &&
-        o2n_path_join(cand, sizeof(cand), base, sub) && is_dir(cand)) {
+        candidate(base, sub, cand, sizeof(cand))) {
         o2n_strlcpy(out, cand, outsz);
         return true;
     }
-    if (o2n_path_join(cand, sizeof(cand), game, sub) && is_dir(cand)) {
+    if (candidate(game, sub, cand, sizeof(cand))) {
         o2n_strlcpy(out, cand, outsz);
         return true;
     }

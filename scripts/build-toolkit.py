@@ -301,6 +301,8 @@ def collect(switch_build):
          os.path.join(ROOT, "external", "bin", "hacbrewpack" + EXE), "scripts/build-hacbrewpack.sh")
     rel = "external/bin/o2n-zbic" + EXE
     need(rel, os.path.join(ROOT, rel), "make zbic")
+    for path in ("tools/host/o2n_romfs_pack.py", "tools/host/o2n_zbic.py"):
+        need(path, os.path.join(ROOT, path), "restore the RomFS image packer")
     for path in ("scripts/build-zbic.sh", "tools/host/o2n_zbic.c", "tools/host/o2n_zbic.py",
                  "third_party/zbic/LICENSE", "third_party/zbic/PROVENANCE.md",
                  "third_party/zbic/zstd.c", "third_party/zbic/zstd.h",
