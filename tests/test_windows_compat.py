@@ -1,11 +1,12 @@
 """Regression coverage for the Windows host-tool workflows."""
 
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import hashlib
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,54 @@ class TemporaryTreeTests(unittest.TestCase):
         tree = tempfile.TemporaryDirectory()
         self.addCleanup(tree.cleanup)
         self.root = Path(tree.name)
+
+
+class PackNacpTests(TemporaryTreeTests):
+    def test_fix_nacp_fills_empty_language_entries_and_preserves_save_sizes(self):
+        packer = o2n_engine.script("pack_game", "pack-game.py")
+        path = self.root / "control.nacp"
+        tid = 1
+        default_entry = bytearray(0x300)
+        default_entry[:5] = b"Title"
+        default_entry[0x200:0x209] = b"Publisher"
+        localized_entry = bytearray(default_entry)
+        localized_entry[:5] = b"Titre"
+        sizes = (0x3E00000, 0x180000)
+
+        for localized in (False, True):
+            with self.subTest(localized=localized):
+                nacp = bytearray(0x4000)
+                nacp[:0x300] = default_entry
+                if localized:
+                    nacp[2 * 0x300:3 * 0x300] = localized_entry
+                struct.pack_into("<I", nacp, 0x302C, 0x0BFF)
+                struct.pack_into("<Q", nacp, 0x3038, tid)
+                struct.pack_into("<Qqq", nacp, 0x3078, tid, *sizes)
+                path.write_bytes(nacp)
+
+                self.assertEqual(packer.fix_nacp(path, tid, {}), sizes)
+
+                result = path.read_bytes()
+                self.assertEqual(len(result), 0x4000)
+                self.assertEqual(struct.unpack_from("<I", result, 0x302C)[0], 0x0000FFFF)
+                for i in range(16):
+                    with self.subTest(slot=i):
+                        expected = localized_entry if localized and i == 2 else default_entry
+                        self.assertEqual(result[i * 0x300:(i + 1) * 0x300], expected)
+                self.assertEqual(result[0x3035], 1)
+                self.assertEqual(struct.unpack_from("<qq", result, 0x3080), sizes)
+
+    def test_fix_nacp_rejects_truncated_file(self):
+        packer = o2n_engine.script("pack_game", "pack-game.py")
+        path = self.root / "control.nacp"
+        original = bytes(0x3FFF)
+        path.write_bytes(original)
+
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit):
+            packer.fix_nacp(path, 1, {})
+
+        self.assertIn("truncated NACP", stderr.getvalue())
+        self.assertEqual(path.read_bytes(), original)
 
 
 class EngineTests(TemporaryTreeTests):

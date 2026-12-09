@@ -135,6 +135,10 @@ def read_profile(path):
 
 
 # NACP fields (libnx NacpStruct offsets).
+NACP_LANG_ENTRY_SIZE = 0x300
+NACP_LANG_COUNT = 16
+NACP_SUPPORTED_LANG = 0x302C
+NACP_ALL_LANGUAGES = 0x0000FFFF
 NACP_VIDEO_CAPTURE = 0x3035  # 0 disabled, 1 enabled (the title hands am its buffer), 2 automatic
 NACP_PRESENCE_GROUP = 0x3038
 NACP_ADDON_BASE = 0x3070
@@ -144,8 +148,11 @@ NACP_USER_JOURNAL = 0x3088
 
 
 def fix_nacp(path, tid, prof):
-    """Checks the title ID fields nacptool wrote, sets the save sizes and
-    allows video recording.
+    """Check title IDs, advertise all languages, set save sizes and enable recording.
+
+    Widen nacptool's SupportedLanguageFlag from 0x0BFF to 0xFFFF so Horizon
+    can return the console's language even for the slots nacptool omits.
+    Fill empty title and publisher entries with the default metadata.
 
     VideoCapture 1 ("enabled") lets the title record once it hands am a
     buffer of its own (IApplicationFunctions 66 and 67). The runtime does
@@ -160,11 +167,20 @@ def fix_nacp(path, tid, prof):
     check keeps it that way."""
     with open(path, "rb") as f:
         nacp = bytearray(f.read())
+    if len(nacp) < 0x4000:
+        die("nacptool wrote a truncated NACP (%d bytes, expected at least 0x4000)" % len(nacp))
     for name, off in (("save data owner", NACP_SAVE_OWNER),
                       ("presence group", NACP_PRESENCE_GROUP)):
         got = struct.unpack_from("<Q", nacp, off)[0]
         if got != tid:
             die("nacptool wrote %s %016x, not the title ID %016x" % (name, got, tid))
+    default_entry = nacp[:NACP_LANG_ENTRY_SIZE]
+    for i in range(1, NACP_LANG_COUNT):
+        start = i * NACP_LANG_ENTRY_SIZE
+        end = start + NACP_LANG_ENTRY_SIZE
+        if not any(nacp[start:end]):
+            nacp[start:end] = default_entry
+    struct.pack_into("<I", nacp, NACP_SUPPORTED_LANG, NACP_ALL_LANGUAGES)
     if prof.get("save_size"):
         struct.pack_into("<q", nacp, NACP_USER_SAVE, prof["save_size"])
     if prof.get("save_journal_size"):
