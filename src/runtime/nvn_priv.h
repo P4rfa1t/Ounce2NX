@@ -504,6 +504,7 @@ typedef struct {
 typedef struct {
     uint32_t used;
     uint32_t state;   /* 0 never fenced, 1 fence submitted */
+    uint32_t lifetime; /* advances when a game thread reclaims this slot */
     DkFence fence;
     /* Fences of this sync queued by game threads, and of those the ones
        the service thread has run (queued queue work, NvnPost). */

@@ -2557,6 +2557,7 @@ static bool nvnSyncInitialize(NvnSync *s, void *d)
     NvnSyncHost *h = &g_nvn.syncs[slot - 1];
     h->state = 0;
     o2n_memset(&h->fence, 0, sizeof(h->fence));
+    __atomic_add_fetch(&h->lifetime, 1, __ATOMIC_RELEASE);
     s->magic = NVN_SYNC_MAGIC;
     s->slot = slot;
     s->reserved = 0;

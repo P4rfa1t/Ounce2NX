@@ -28,6 +28,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "nvn_fault.h"
 #include "nvn_priv.h"
 #include "o2n/arena.h"
 #include "o2n/boot.h"
@@ -166,8 +167,9 @@ static bool gpu_channel_signalled(DkQueue dq)
     return ch->base.has_init && ch->error_event.revent &&
            svcWaitSynchronizationSingle(ch->error_event.revent, 0) == 0;
 }
-static void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo);
-static uint64_t g_ring_rec_lo[NVN_MAX_QUEUES];
+static void gpu_error_poll(NvnQueueHost *q);
+static bool g_gpu_err_logged[NVN_MAX_QUEUES];
+static uint64_t g_gpu_err_submit[NVN_MAX_QUEUES], g_gpu_err_recs[NVN_MAX_QUEUES][2];
 
 static bool arena_grow(size_t need)
 {
@@ -5014,10 +5016,61 @@ typedef struct {
     uint32_t nold;
 } QueueBlock;
 #define PROG_N 256u /* list progress slots per queue (list_passed) */
+#define FR_QUEUES 4u
+#define FAULT_MIB (1u << 20)
+#define FAULT_LIST_BYTES (96u << 10)
+#define FAULT_AT_END (1u << 28)
+#define FAULT_AT_REPORT (FAULT_AT_END + 1)
 
 typedef struct {
-    uint64_t value, ts; /* a deko3d counter report: the counter, then the GPU timestamp */
+    uint64_t value, ts; /* list-end counter report, 16-byte aligned */
+    uint32_t front, crop;
+    uint32_t pad[2]; /* keep the next timestamp naturally aligned */
 } ProgSlot;
+
+typedef struct {
+    uint64_t key[NVN_STAGES]; /* indexed by DkStage, including compute */
+    uint32_t slot[NVN_STAGES];
+} FaultPrograms;
+
+typedef struct {
+    uint64_t from, to, first_rec;
+    FaultPrograms programs;
+    RecRenderTargets rt;
+    uint32_t rt_gen[9];
+    uint32_t ubo[NVN_STAGES], ssbo[NVN_STAGES], tex[NVN_STAGES];
+    bool have_rt;
+} FaultList;
+
+typedef struct {
+    uint32_t queue, epoch, list, kind; /* queue is one-based; zero for CPU */
+    uint64_t rec;
+} FaultSite;
+
+typedef struct {
+    FaultSite producer;
+    FaultSite site;
+    uint32_t slot, lifetime, gen, result;
+} FaultSync;
+
+typedef struct {
+    FaultSite producer, consumer;
+    uint32_t lifetime, gen, cons_gen, cons_result;
+    bool fence_ready;
+    DkFence fence;
+} FaultSyncSlot;
+
+typedef struct {
+    uint16_t op, size;
+    uint32_t mark;
+} FaultRecord;
+
+_Static_assert(sizeof(ProgSlot) == 32 && offsetof(ProgSlot, front) == 16, "progress slot");
+_Static_assert(sizeof(FaultRecord) == 8, "fault journal record");
+_Static_assert(sizeof(FaultPrograms) % 8 == 0 && sizeof(FaultSync) % 8 == 0,
+               "fault journal alignment");
+_Static_assert(FR_QUEUES <= NVN_MAX_QUEUES, "fault journal queues");
+_Static_assert(NVN_MAX_SYNCS == 64 * 64, "fault fence bitmap");
 
 typedef struct {
     DkMemBlock ring;
@@ -5036,6 +5089,8 @@ typedef struct {
     volatile ProgSlot *prog_cpu;
     DkGpuAddr prog_gpu;
     uint32_t seq;                    /* lists ended so far */
+    uint32_t sent;                   /* lists handed to deko3d */
+    uint32_t baked;                  /* lists whose deko3d control commands were processed */
     uint8_t prog_ok[PROG_N];         /* that list's slot got its report */
     uint64_t list_rec[PROG_N];       /* that list's last record (a GPU fault's bracket) */
     uint32_t slice_seq[RING_SLICES]; /* the list a slice was last in */
@@ -5051,9 +5106,25 @@ typedef struct {
        clear of the next slice with the same only copies it again. */
     bool clr_ok;
     uint32_t clr_fmt, clr_w, clr_h, clr_rgba[4];
+    FaultList fault_list[PROG_N];
+    FaultPrograms fault_programs;
+    uint32_t fault_ubo[NVN_STAGES], fault_ssbo[NVN_STAGES], fault_tex[NVN_STAGES];
+    uint64_t fault_head, fault_tail;
+    uint32_t fault_oldest, fault_epoch;
+    uint32_t fault_capacity;
+    uint64_t fault_fence_groups, fault_fences[NVN_MAX_SYNCS / 64];
+    uint8_t *fault_bytes;
+    bool fault_on, fault_stopped;
+    DkVariable fault_front, fault_crop;
 } QueueRing;
 
 static QueueRing g_rings[NVN_MAX_QUEUES];
+static _Alignas(8) uint8_t g_fault_journal[4 * FAULT_MIB];
+static FaultSyncSlot g_fault_sync[NVN_MAX_SYNCS];
+#define FAULT_SYNC_HISTORY 256u
+static FaultSync g_fault_sync_history[FAULT_SYNC_HISTORY];
+static uint64_t g_fault_sync_head;
+static uint32_t g_fault_queue_epoch;
 
 /* A queue block of at least need bytes (64 KiB steps; GPU cached, CPU
    uncached, for images too). A larger one replaces it, the old one kept
@@ -5177,12 +5248,240 @@ static void queue_flush(DkQueue dq)
     }
 }
 
+/* Every in-flight list owns both journal bytes and its progress slot.
+   Retire from the oldest end only. A saturated journal waits for progress
+   instead of overwriting the evidence; check the channel during that wait. */
+static bool fault_make_room(NvnQueueHost *q, uint64_t end)
+{
+    QueueRing *r = &g_rings[q - g_nvn.queues];
+    while (r->fault_oldest != r->sent) {
+        const FaultList *old = &r->fault_list[r->fault_oldest % PROG_N];
+        if (r->seq - r->fault_oldest < PROG_N && end - r->fault_tail <= r->fault_capacity) {
+            break;
+        }
+        if (list_passed(r, r->fault_oldest) == 1) {
+            r->fault_tail = old->to;
+            r->fault_oldest++;
+            continue;
+        }
+        gpu_error_poll(q);
+        if (g_gpu_err_submit[q - g_nvn.queues]) {
+            r->fault_stopped = true;
+        }
+        if (r->fault_stopped || dkQueueIsInErrorState(q->q)) {
+            gpu_error_report();
+            return false;
+        }
+        svcSleepThread(NVN_WAIT_SLICE_NS);
+    }
+    return true;
+}
+
+static void fault_begin(NvnQueueHost *q, QueueRing *r)
+{
+    if (!r->fault_on || r->fault_stopped ||
+        (r->seq - r->fault_oldest >= PROG_N && !fault_make_room(q, r->fault_head))) {
+        return;
+    }
+    uint32_t k = r->seq % PROG_N;
+    FaultList *l = &r->fault_list[k];
+    l->from = l->to = r->fault_head;
+    l->first_rec = q->records + 1;
+    l->programs = r->fault_programs;
+    l->have_rt = q->rs.have_rt;
+    l->rt = q->rs.last_rt;
+    memcpy(l->rt_gen, q->rs.last_rt_gen, sizeof(l->rt_gen));
+    memcpy(l->ubo, r->fault_ubo, sizeof(l->ubo));
+    memcpy(l->ssbo, r->fault_ssbo, sizeof(l->ssbo));
+    memcpy(l->tex, r->fault_tex, sizeof(l->tex));
+    uint32_t off = k * sizeof(ProgSlot);
+    r->prog_cpu[k].front = 0;
+    r->prog_cpu[k].crop = 0;
+    dkVariableInitialize(&r->fault_front, r->prog, off + offsetof(ProgSlot, front));
+    dkVariableInitialize(&r->fault_crop, r->prog, off + offsetof(ProgSlot, crop));
+    dkCmdBufSignalVariable(q->cb, &r->fault_front, DkVarOp_Set, 1, DkPipelinePos_Top);
+}
+
+static void fault_front(NvnQueueHost *q, QueueRing *r, uint32_t token)
+{
+    dkCmdBufSignalVariable(q->cb, &r->fault_front, DkVarOp_Set, token, DkPipelinePos_Top);
+}
+
+static void fault_mark(NvnQueueHost *q, FaultRecord *rec, uint32_t kind)
+{
+    if (!rec) {
+        return;
+    }
+    QueueRing *r = &g_rings[q - g_nvn.queues];
+    const FaultList *l = &r->fault_list[r->seq % PROG_N];
+    uint32_t token = (uint32_t)(r->fault_head - l->from);
+    /* The record end is a unique, increasing token within this list. */
+    rec->mark = kind;
+    fault_front(q, r, token);
+}
+
+static void fault_mark_end(NvnQueueHost *q, const FaultRecord *rec)
+{
+    if (!rec || !rec->mark) {
+        return;
+    }
+    QueueRing *r = &g_rings[q - g_nvn.queues];
+    const FaultList *l = &r->fault_list[r->seq % PROG_N];
+    uint32_t token = (uint32_t)(r->fault_head - l->from);
+    /* ReportValue and Timestamp both report through 3D CROP. Use an
+       independent GPFIFO release (WFI disabled) for frontend progress and
+       a single-word CROP release for draw completion. A CROP report alone
+       cannot establish compute completion; only dispatches use a full
+       barrier before publishing their post marker. */
+    if (rec->mark == O2N_NVN_FAULT_CROP) {
+        dkCmdBufSignalVariable(q->cb, &r->fault_crop, DkVarOp_Set, token,
+                               DkPipelinePos_Bottom);
+    } else {
+        if (rec->mark == O2N_NVN_FAULT_FULL) {
+            dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+        }
+        fault_front(q, r, token | O2N_NVN_FAULT_POST);
+    }
+}
+
+static uint32_t fault_record_bytes(uint32_t op, uint32_t size)
+{
+    uint32_t extra = op == OP_PROGRAM ? sizeof(FaultPrograms)
+                     : op == OP_FENCE || op == OP_WAIT ? sizeof(FaultSync)
+                                                    : 0;
+    return sizeof(FaultRecord) + size + extra;
+}
+
+static FaultRecord *fault_record(NvnQueueHost *q, uint32_t op, const void *pl, uint32_t size)
+{
+    uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    QueueRing *r = &g_rings[qi];
+    if (!r->fault_on || r->fault_stopped) {
+        return NULL;
+    }
+    /* Zero is reserved as padding at the end of the journal. */
+    if (!op || op > UINT16_MAX) {
+        op = OP_COUNT;
+    }
+    uint32_t bytes = fault_record_bytes(op, size);
+    uint64_t head = r->fault_head;
+    uint32_t mask = r->fault_capacity - 1;
+    uint64_t at = o2n_nvn_fault_reserve(head, r->fault_capacity, bytes);
+    if (at + bytes - r->fault_tail > r->fault_capacity && !fault_make_room(q, at + bytes)) {
+        return NULL;
+    }
+    FaultList *l = &r->fault_list[r->seq % PROG_N];
+    if (head == l->from) {
+        l->first_rec = q->records;
+    }
+    uint8_t *buf = r->fault_bytes;
+    if (at != head) {
+        ((FaultRecord *)(buf + (head & mask)))->op = 0;
+    }
+    FaultRecord *rec = (FaultRecord *)(buf + (at & mask));
+    *rec = (FaultRecord){.op = (uint16_t)op, .size = (uint16_t)size};
+    memcpy(rec + 1, pl, size);
+    if (op == OP_PROGRAM) {
+        memcpy((uint8_t *)(rec + 1) + size, &r->fault_programs, sizeof(FaultPrograms));
+    } else if (op == OP_FENCE || op == OP_WAIT) {
+        memset((uint8_t *)(rec + 1) + size, 0, sizeof(FaultSync));
+    }
+    r->fault_head = at + bytes;
+    return rec;
+}
+
+static void fault_record_extra(FaultRecord *rec, const void *extra, size_t bytes)
+{
+    if (rec) {
+        memcpy((uint8_t *)(rec + 1) + rec->size, extra, bytes);
+    }
+}
+
+/* Direct queue calls are ordered after the last submitted list. An OP
+   site belongs to the list being built, before its end report. */
+static FaultSite fault_site(NvnQueueHost *q, uint32_t kind, bool replay)
+{
+    if (!q) {
+        return (FaultSite){.list = UINT32_MAX, .kind = kind};
+    }
+    uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    const QueueRing *r = &g_rings[qi];
+    return (FaultSite){.queue = qi + 1, .epoch = r->fault_epoch,
+                       .list = replay ? r->seq : r->sent - 1,
+                       .kind = kind, .rec = q->records};
+}
+
+static void fault_sync(NvnQueueHost *q, uint32_t slot, uint32_t kind, uint32_t result,
+                       bool signal, FaultRecord *record)
+{
+    FaultSync event = {0};
+    if (slot && slot <= NVN_MAX_SYNCS) {
+        NvnSyncHost *host = &g_nvn.syncs[slot - 1];
+        FaultSyncSlot *s = &g_fault_sync[slot - 1];
+        uint32_t lifetime = __atomic_load_n(&host->lifetime, __ATOMIC_ACQUIRE);
+        if (s->lifetime != lifetime) {
+            *s = (FaultSyncSlot){.lifetime = lifetime};
+        }
+        bool replay = kind == OP_WAIT || kind == OP_FENCE;
+        FaultSite site = fault_site(q, kind, replay);
+        bool repeated = false;
+        if (signal) {
+            if (replay) {
+                QueueRing *r = &g_rings[site.queue - 1];
+                uint32_t idx = slot - 1, group = idx / 64;
+                uint64_t bit = 1ull << group;
+                if (!(r->fault_fence_groups & bit)) {
+                    r->fault_fences[group] = 0;
+                    r->fault_fence_groups |= bit;
+                }
+                r->fault_fences[group] |= 1ull << (idx % 64);
+                s->fence_ready = false;
+            } else {
+                /* Direct calls populate the fence before returning. */
+                s->fence = host->fence;
+                s->fence_ready = true;
+            }
+            s->gen++;
+            s->producer = site;
+        } else {
+            repeated = kind == NC_SYNC_POLL && s->consumer.kind == kind &&
+                       s->cons_gen == s->gen && s->cons_result == result;
+            s->consumer = site;
+            s->cons_gen = s->gen;
+            s->cons_result = result;
+        }
+        event = (FaultSync){s->producer, site, slot, lifetime, s->gen, result};
+        if (!repeated) {
+            g_fault_sync_history[g_fault_sync_head++ % FAULT_SYNC_HISTORY] = event;
+        }
+    }
+    fault_record_extra(record, &event, sizeof(event));
+}
+
+static void fault_bake_fences(QueueRing *r)
+{
+    for (uint64_t groups = r->fault_fence_groups; groups; groups &= groups - 1) {
+        uint32_t group = (uint32_t)__builtin_ctzll(groups);
+        for (uint64_t bits = r->fault_fences[group]; bits; bits &= bits - 1) {
+            uint32_t idx = group * 64 + (uint32_t)__builtin_ctzll(bits);
+            FaultSyncSlot *s = &g_fault_sync[idx];
+            NvnSyncHost *host = &g_nvn.syncs[idx];
+            if (__atomic_load_n(&host->lifetime, __ATOMIC_ACQUIRE) == s->lifetime) {
+                s->fence = host->fence;
+                s->fence_ready = true;
+            }
+        }
+    }
+}
+
 static void ring_begin(NvnQueueHost *q)
 {
     QueueRing *r = &g_rings[q - g_nvn.queues];
     dkCmdBufClear(q->cb);
     r->ntouched = 0;
+    r->fault_fence_groups = 0;
     ring_take(q, r);
+    fault_begin(q, r);
 }
 
 static void ts_submitted(const NvnQueueHost *q, DkFence *f, uint32_t seq, bool prog);
@@ -5195,6 +5494,11 @@ static void ring_submit(NvnQueueHost *q)
     /* This list's progress slot, if the list before in it is done (its
        report is in): cleared now, its report goes last in the list. */
     uint32_t k = r->seq % PROG_N;
+    bool trace = r->fault_on && !r->fault_stopped;
+    if (trace) {
+        r->fault_list[k].to = r->fault_head;
+        fault_front(q, r, FAULT_AT_END);
+    }
     r->prog_ok[k] = 0;
     if (r->prog_cpu && (r->seq < PROG_N || r->prog_cpu[k].ts)) {
         r->prog_cpu[k].value = 0;
@@ -5214,6 +5518,9 @@ static void ring_submit(NvnQueueHost *q)
     }
     uint32_t fenced = r->ntouched;
     if (r->prog_ok[k]) {
+        if (trace) {
+            fault_front(q, r, FAULT_AT_REPORT);
+        }
         dkCmdBufReportCounter(q->cb, DkCounter_Timestamp, r->prog_gpu + k * sizeof(ProgSlot));
     }
     for (uint32_t i = 0; i < r->ntouched; i++) {
@@ -5229,9 +5536,11 @@ static void ring_submit(NvnQueueHost *q)
     r->list_rec[r->seq % PROG_N] = q->records;
     r->seq++;
     DkCmdList list = dkCmdBufFinishList(q->cb);
-    gpu_error_poll(q, g_ring_rec_lo[q - g_nvn.queues]);
-    g_ring_rec_lo[q - g_nvn.queues] = q->records;
+    gpu_error_poll(q);
+    r->sent = r->seq;
     dkQueueSubmitCommands(q->q, list);
+    r->baked = r->sent;
+    fault_bake_fences(r);
     dkQueueFlush(q->q);
     q->submits++;
     static bool error_logged;
@@ -5413,6 +5722,9 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     NvnQueueHost *q = &g_nvn.queues[slot - 1];
     QueueRing *r = &g_rings[slot - 1];
     memset(r, 0, sizeof(*r));
+    r->fault_epoch = ++g_fault_queue_epoch;
+    g_gpu_err_logged[slot - 1] = false;
+    g_gpu_err_submit[slot - 1] = 0;
     memset(&q->rs, 0, sizeof(q->rs));
     q->in_error = 0;
     bool main_taken = false;
@@ -5434,12 +5746,20 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     dkMemBlockMakerDefaults(&mm, g_nvn.dev,
                             (PROG_N * sizeof(ProgSlot) + DK_MEMBLOCK_ALIGNMENT - 1) &
                                 ~(DK_MEMBLOCK_ALIGNMENT - 1));
-    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    /* Match deko3d's fence semaphore mapping: the CPU samples words
+       written by both GPFIFO and CROP, including while a queue is wedged. */
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
     r->prog = memblock_create(&mm);
     if (r->prog) {
         r->prog_cpu = dkMemBlockGetCpuAddr(r->prog);
         r->prog_gpu = dkMemBlockGetGpuAddr(r->prog);
         memset((void *)r->prog_cpu, 0, PROG_N * sizeof(ProgSlot));
+        r->fault_on = slot <= FR_QUEUES && o2n_log_get_level() >= O2N_LOG_INFO;
+        if (r->fault_on) {
+            static const uint8_t offsets[] = {0, 4, 6, 7, 8}; /* units of 512 KiB */
+            r->fault_capacity = (offsets[slot] - offsets[slot - 1]) * (FAULT_MIB / 2);
+            r->fault_bytes = g_fault_journal + offsets[slot - 1] * (FAULT_MIB / 2);
+        }
     } else {
         O2N_ERR("NVN: deko3d queue %u: no block for its list progress reports (each command "
                 "slice waits on a fence instead)",
@@ -6484,7 +6804,7 @@ static bool big_ready(BigQueue *b, const NvnShader *cs)
 
 /* A dispatch of cs, which needs more scratch than q has, on the big-scratch
    queue with q's compute bindings. */
-static bool big_dispatch(NvnQueueHost *q, const NvnShader *cs, const uint32_t groups[3])
+static bool big_dispatch(NvnQueueHost *q, const NvnShader *cs, const RecWords *rec, uint32_t size)
 {
     BigQueue *volatile b = big_tier(cs); /* read after a guard longjmp */
     if (!big_ready(b, cs) || big_faulted(b, cs, "before its dispatch")) {
@@ -6535,7 +6855,10 @@ static bool big_dispatch(NvnQueueHost *q, const NvnShader *cs, const uint32_t gr
     const DkShader *sh = &cs->shader;
     dkCmdBufBindShaders(cb, DkStageFlag_Compute, &sh, 1);
     emit_bindings(cb, rs, true, NVN_MAX_QUEUES); /* compute: no cache */
-    dkCmdBufDispatchCompute(cb, groups[0], groups[1], groups[2]);
+    dkCmdBufDispatchCompute(cb, rec->words[0], rec->words[1], rec->words[2]);
+    if (g_rings[qi].fault_on && !g_rings[qi].fault_stopped) {
+        dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+    }
     dkCmdBufSignalFence(cb, &b->done[qi], true);
     dkCmdBufSignalFence(cb, &b->slice_done[si], false);
     dkQueueSubmitCommands(b->q, dkCmdBufFinishList(cb));
@@ -6550,14 +6873,17 @@ static bool big_dispatch(NvnQueueHost *q, const NvnShader *cs, const uint32_t gr
     /* The game queue's later work waits for the dispatch and reads what it
        wrote through invalidated caches. */
     ring_begin(q);
+    FaultRecord *trace = fault_record(q, OP_DISPATCH, rec, size);
+    fault_mark(q, trace, O2N_NVN_FAULT_FRONT);
     dkCmdBufWaitFence(q->cb, &b->done[qi]);
+    fault_mark_end(q, trace);
     dkCmdBufBarrier(q->cb, DkBarrier_None,
                     DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
     b->last_present = g_presents_seen;
     if (b->dispatches++ < 4) {
         O2N_INFO("NVN: compute shader %016lx dispatched on the big-scratch queue (%ux%ux%u "
                  "groups, queue %u)",
-                 (unsigned long)cs->key, groups[0], groups[1], groups[2], qi + 1);
+                 (unsigned long)cs->key, rec->words[0], rec->words[1], rec->words[2], qi + 1);
     }
     return true;
 }
@@ -6725,6 +7051,21 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
         }
         rs->dirty |= NVN_DIRTY_GFX;
         rs->gs_check = 1;
+    }
+    QueueRing *ring = &g_rings[q - g_nvn.queues];
+    if (ring->fault_on) {
+        for (uint32_t st = 0; st < NVN_STAGES; st++) {
+            if (!(mask & (1u << st))) {
+                continue;
+            }
+            ring->fault_programs.slot[st] = r->prog;
+            ring->fault_programs.key[st] = 0;
+            for (uint32_t i = 0; loaded && i < p->n; i++) {
+                if (p->sh[i]->dk_stage == st) {
+                    ring->fault_programs.key[st] = p->sh[i]->key;
+                }
+            }
+        }
     }
     if (!loaded) {
         return;
@@ -8352,7 +8693,6 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
  * the first 52 payload bytes, made each record 8 to 9% slower in one
  * title's match and 2% in another title's play
  * (without the walk's prefetch). */
-#define FR_QUEUES 4u
 #define FR_N 32768u /* a power of two; the GPU can be ten lists (17600 records) behind */
 #define FR_FAULT_MAX 24000u /* records dumped from the first one the GPU had not finished */
 #define FR_DUMP_MAX 1600u
@@ -10168,13 +10508,14 @@ static void clear_buffer(NvnQueueHost *q, const RecClearBuf *r)
 /* nvnCommandBufferMultiDraw*IndirectCount: deko3d draws a known number of
    indirect draws only, so the count is read on the CPU: the commands so far
    are submitted and waited for. A stall; logged once. */
-static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
+static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r, uint32_t size)
 {
     ONCE("NVN: MultiDraw*IndirectCount: the draw count is read on the CPU (the queue waits for "
          "the GPU each time)");
     ring_submit(q);
     dkQueueWaitIdle(q->q);
     ring_begin(q);
+    FaultRecord *trace = fault_record(q, OP_MULTI_DRAW_COUNT, r, size);
     DkCmdBuf cb = q->cb;
     const uint8_t *p = cap_cpu(r->count, 4); /* a whole block or a partial one */
     if (!p) {
@@ -10194,6 +10535,9 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
             break;
         }
         uint64_t a = r->indirect + (uint64_t)i * stride;
+        if (i == 0) {
+            fault_mark(q, trace, O2N_NVN_FAULT_CROP);
+        }
         if (idx) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, a);
@@ -10201,10 +10545,11 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, a);
         }
     }
+    fault_mark_end(q, trace);
 }
 
 /* NVN event signals and waits: GPU semaphores on the event's word. */
-static void event_op(NvnQueueHost *q, const RecEvent *r)
+static void event_op(NvnQueueHost *q, const RecEvent *r, FaultRecord *trace)
 {
     DkMemBlock mb;
     uint32_t off;
@@ -10216,6 +10561,7 @@ static void event_op(NvnQueueHost *q, const RecEvent *r)
     }
     DkVariable v;
     dkVariableInitialize(&v, mb, off);
+    fault_mark(q, trace, r->wait || r->loc == 0 ? O2N_NVN_FAULT_FRONT : O2N_NVN_FAULT_CROP);
     if (r->wait) {
         /* NVNeventWaitMode: 0 equal, 1 greater or equal (with wrap). */
         dkCmdBufWaitVariable(q->cb, &v, r->mode ? DkVarCompareOp_Sequential : DkVarCompareOp_Equal,
@@ -10228,6 +10574,7 @@ static void event_op(NvnQueueHost *q, const RecEvent *r)
                                           : DkPipelinePos_Bottom;
         dkCmdBufSignalVariable(q->cb, &v, r->mode ? DkVarOp_Add : DkVarOp_Set, r->value, pos);
     }
+    fault_mark_end(q, trace);
 }
 
 static float st_f(const RecWords *r, uint32_t i)
@@ -11293,26 +11640,14 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
 {
     NvnQueueHost *q = ctx;
     NvnReplayState *rs = &q->rs;
-    q->records++;
     const uint32_t rx = __atomic_load_n(&g_rx.bits, __ATOMIC_RELAXED);
-    if (rx & RX_FR) {
-        fr_put(q, op, pl, size);
-    }
-    if (rx & RX_SLOW) {
-        rec_extras(q, rx, op, pl, size);
-    } else if ((rx & RX_DD_VB) && (op == OP_VBUF || op == OP_VSTREAM)) {
-        dd_vb(q, op, pl);
-    }
-    g_rec_op = op;
-    g_rec_index = q->records;
-    (void)size;
     /* A list must never wrap onto ring slices it still uses (they have no
        fence yet): past half the ring, end the list here (a record boundary)
        and continue in a new one. Lists that are already finished stay valid
        across dkCmdBufClear. */
     QueueRing *ring = &g_rings[q - g_nvn.queues];
     uint32_t qi = (uint32_t)(q - g_nvn.queues);
-    if (g_split[qi].on && (q->records & 31) == 0) {
+    if (g_split[qi].on && ((q->records + 1) & 31) == 0) {
         uint64_t now = armGetSystemTick();
         if (now - g_split[qi].t0 >= (g_split[qi].n ? SPLIT_NEXT_TICKS : SPLIT_FIRST_TICKS)) {
             list_split(q);
@@ -11331,6 +11666,25 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                      (unsigned)(q - g_nvn.queues) + 1, ring->nslices / 2 * RING_SLICE >> 10);
         }
     }
+    if (ring->fault_on && !ring->fault_stopped) {
+        const FaultList *l = &ring->fault_list[ring->seq % PROG_N];
+        uint32_t bytes = fault_record_bytes(op, size);
+        if (ring->fault_head != l->from && ring->fault_head + bytes - l->from > FAULT_LIST_BYTES) {
+            list_split(q);
+        }
+    }
+    q->records++;
+    g_rec_op = op;
+    g_rec_index = q->records;
+    if (rx & RX_FR) {
+        fr_put(q, op, pl, size);
+    }
+    if (rx & RX_SLOW) {
+        rec_extras(q, rx, op, pl, size);
+    } else if ((rx & RX_DD_VB) && (op == OP_VBUF || op == OP_VSTREAM)) {
+        dd_vb(q, op, pl);
+    }
+    FaultRecord *trace = fault_record(q, op, pl, size);
     /* Not armed: nothing to reset (o2n_cs_reset clears armed only). */
     if (g_cs.armed && !cs_keeps(op)) {
         if (g_cs.armed && op < OP_COUNT) {
@@ -11502,6 +11856,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_PROGRAM:
         bind_program(q, pl);
+        fault_record_extra(trace, &ring->fault_programs, sizeof(ring->fault_programs));
         break;
     case OP_UBO:
     case OP_SSBO: {
@@ -11510,6 +11865,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             uint64_t(*t)[16][2] = op == OP_UBO ? rs->ubo : rs->ssbo;
             t[r->stage][r->slot][0] = r->addr;
             t[r->stage][r->slot][1] = r->size;
+            if (ring->fault_on) {
+                uint32_t *active = op == OP_UBO ? ring->fault_ubo : ring->fault_ssbo;
+                uint32_t bit = 1u << r->slot;
+                active[r->stage] = (active[r->stage] & ~bit) | (r->addr && r->size ? bit : 0);
+            }
             rs->dirty |= NVN_DIRTY_GFX | NVN_DIRTY_COMPUTE;
         }
         break;
@@ -11520,6 +11880,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (r->stage < NVN_STAGES) {
             if (op == OP_TEXTURE && r->slot < 32) {
                 rs->tex[r->stage][r->slot] = r->handle;
+                if (ring->fault_on) {
+                    uint32_t bit = 1u << r->slot;
+                    ring->fault_tex[r->stage] = (ring->fault_tex[r->stage] & ~bit) |
+                                               (r->handle ? bit : 0);
+                }
                 c2_touch(rs, r->stage, O2N_PACK_C2_TEX + 8 * r->slot);
             } else if (op == OP_IMAGE && r->slot < 8) {
                 rs->img[r->stage][r->slot] = r->handle;
@@ -11670,8 +12035,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             bool up = (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             c0_base_instance(cb, rs, r->base_instance);
+            fault_mark(q, trace, O2N_NVN_FAULT_CROP);
             dkCmdBufDraw(cb, (DkPrimitive)r->prim, r->count, r->instances, r->first,
                          r->base_instance);
+            fault_mark_end(q, trace);
             vp_scene_draw(&rs->vp[0]);
             if (up) {
                 scene_stretch_end(q, &ss);
@@ -11690,8 +12057,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             c0_base_instance(cb, rs, r->base_instance);
+            fault_mark(q, trace, O2N_NVN_FAULT_CROP);
             dkCmdBufDrawIndexed(cb, (DkPrimitive)r->prim, r->count, r->instances, 0,
                                 r->base_vertex, r->base_instance);
+            fault_mark_end(q, trace);
             vp_scene_draw(&rs->vp[0]);
             if (up) {
                 scene_stretch_end(q, &ss);
@@ -11705,7 +12074,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_DRAW_INDIRECT: {
         const RecDrawIndirect *r = pl;
         if (draw_ready(q)) {
+            fault_mark(q, trace, O2N_NVN_FAULT_CROP);
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, r->indirect);
+            fault_mark_end(q, trace);
         }
         break;
     }
@@ -11713,7 +12084,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDrawIndirect *r = pl;
         if (draw_ready(q)) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
+            fault_mark(q, trace, O2N_NVN_FAULT_CROP);
             dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, r->indirect);
+            fault_mark_end(q, trace);
         }
         break;
     }
@@ -11744,7 +12117,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         if (cs && cs->scratch > q->scratch) {
             oq_big();
-            if (big_dispatch(q, cs, r->words)) {
+            if (big_dispatch(q, cs, r, size)) {
                 q->draws++;
             } else {
                 q->skipped_draws++;
@@ -11757,7 +12130,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         compute_order_cs(q, cs ? cs->key : 0);
         fp_dispatch(q, cs ? cs->key : 0, r->words);
         bool oq = oq_start(q, cs ? cs->key : 0);
+        fault_mark(q, trace, O2N_NVN_FAULT_FULL);
         dkCmdBufDispatchCompute(cb, r->words[0], r->words[1], r->words[2]);
+        fault_mark_end(q, trace);
         if (oq) {
             oq_end(q);
         }
@@ -11775,16 +12150,27 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecWords *r = pl;
         uint32_t s = r->words[0];
         if (s && s <= NVN_MAX_SYNCS) {
+            fault_sync(q, s, OP_FENCE, 1, true, trace);
+            fault_mark(q, trace, O2N_NVN_FAULT_CROP);
             dkCmdBufSignalFence(cb, &g_nvn.syncs[s - 1].fence, true);
+            fault_mark_end(q, trace);
             __atomic_store_n(&g_nvn.syncs[s - 1].state, 1, __ATOMIC_RELEASE);
+        } else {
+            fault_sync(q, s, OP_FENCE, 0, false, trace);
         }
         break;
     }
     case OP_WAIT: {
         const RecWords *r = pl;
         uint32_t s = r->words[0];
-        if (s && s <= NVN_MAX_SYNCS && g_nvn.syncs[s - 1].state == 1) {
+        uint32_t state = s && s <= NVN_MAX_SYNCS
+                             ? __atomic_load_n(&g_nvn.syncs[s - 1].state, __ATOMIC_ACQUIRE)
+                             : 0;
+        fault_sync(q, s, OP_WAIT, state, false, trace);
+        if (state == 1) {
+            fault_mark(q, trace, O2N_NVN_FAULT_FRONT);
             dkCmdBufWaitFence(cb, &g_nvn.syncs[s - 1].fence);
+            fault_mark_end(q, trace);
         }
         break;
     }
@@ -12083,7 +12469,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             c0_cs_copy_groups(cb, r->addr);
         }
         bool oq = oq_start(q, cs ? cs->key : 0);
+        fault_mark(q, trace, O2N_NVN_FAULT_FULL);
         dkCmdBufDispatchComputeIndirect(cb, r->addr);
+        fault_mark_end(q, trace);
         if (oq) {
             oq_end(q);
         }
@@ -12139,10 +12527,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         break;
     }
     case OP_EVENT:
-        event_op(q, pl);
+        event_op(q, pl, trace);
         break;
     case OP_MULTI_DRAW_COUNT:
-        multi_draw_count(q, pl);
+        multi_draw_count(q, pl, size);
         break;
     case OP_UNSUPPORTED: {
         const RecWords *r = pl;
@@ -13428,16 +13816,16 @@ static uint32_t sync_poll(uint32_t slot, uint64_t ns)
     if (st == 0) {
         ONCE("NVN: a wait on a sync that was never fenced returns signalled (unverified NVN "
              "behaviour)");
-        return NVN_SYNC_ALREADY_SIGNALED;
     }
-    if (st == 2) {
-        return NVN_SYNC_ALREADY_SIGNALED;
+    uint32_t result = NVN_SYNC_ALREADY_SIGNALED;
+    if (st == 1) {
+        DkResult r = dkFenceWait(&s->fence, (int64_t)ns);
+        if (r != DkResult_Success) {
+            result = r == DkResult_Timeout ? NVN_SYNC_TIMEOUT_EXPIRED : NVN_SYNC_FAILED;
+        }
     }
-    DkResult r = dkFenceWait(&s->fence, (int64_t)ns);
-    if (r == DkResult_Success) {
-        return NVN_SYNC_ALREADY_SIGNALED;
-    }
-    return r == DkResult_Timeout ? NVN_SYNC_TIMEOUT_EXPIRED : NVN_SYNC_FAILED;
+    fault_sync(NULL, slot, NC_SYNC_POLL, result, false, NULL);
+    return result;
 }
 
 /* --- device reset (after the boot self-test) ------------------------------------------- */
@@ -15945,10 +16333,6 @@ uint32_t o2n_nvn_health(void *ctx)
    DK_QUEUE_CHANNEL_OFFSET in deko3d's Queue object (deko3d 0.5.0:
    Queue::checkError passes this + 0x18 to nvGpuChannelGetErrorNotification);
    it is used only after its NvChannel looks initialized. */
-static bool g_gpu_err_logged[NVN_MAX_QUEUES];
-static uint64_t g_gpu_err_submit[NVN_MAX_QUEUES];
-static uint64_t g_gpu_err_recs[NVN_MAX_QUEUES][2], g_gpu_last_recs[NVN_MAX_QUEUES][2];
-
 /* What a GPU address belongs to: a texture or a pool's GPU block. */
 /* Appends to out the textures (live, finalized and kept, or freed with
    their slot not taken again) whose storage overlaps [lo, hi) of pool
@@ -16330,10 +16714,370 @@ static void list_table_log(uint32_t qi, const QueueRing *r, bool pending_unsent)
     }
 }
 
+typedef struct {
+    const FaultList *list;
+    uint32_t seq, front, crop;
+} FaultSnapshot;
+
+static FaultSnapshot fault_snapshot(const QueueRing *r)
+{
+    if (!r->fault_on || !r->sent) {
+        return (FaultSnapshot){0};
+    }
+    /* Use the latest completed report as the lower bound, including when a
+       later list is empty. The journal also covers the first ever submit. */
+    uint32_t seq = r->sent;
+    while (seq != r->fault_oldest && list_passed(r, seq - 1) != 1) {
+        seq--;
+    }
+    if (seq == r->sent) {
+        return (FaultSnapshot){0};
+    }
+    const FaultList *l = &r->fault_list[seq % PROG_N];
+    const volatile ProgSlot *p = &r->prog_cpu[seq % PROG_N];
+    return (FaultSnapshot){l, seq, p->front, p->crop};
+}
+
+static const char *fault_sync_name(uint32_t kind)
+{
+    switch (kind) {
+    case OP_FENCE: return "OP_FENCE";
+    case OP_WAIT: return "OP_WAIT";
+    case NC_QUEUE_FENCE: return "NC_QUEUE_FENCE";
+    case NC_QUEUE_WAIT: return "NC_QUEUE_WAIT";
+    case NC_SYNC_SIGNAL: return "NC_SYNC_SIGNAL";
+    case NC_SYNC_POLL: return "NC_SYNC_POLL";
+    default: return "none";
+    }
+}
+
+static void fault_site_text(char *out, size_t size, const FaultSite *s)
+{
+    const char *name = fault_sync_name(s->kind);
+    if (!s->queue) {
+        snprintf(out, size, "%s%s", name, s->kind ? " CPU" : "");
+    } else if (s->list == UINT32_MAX) {
+        snprintf(out, size, "%s q%u@%u before list 0", name, s->queue, s->epoch);
+    } else {
+        bool in_list = s->kind == OP_FENCE || s->kind == OP_WAIT;
+        snprintf(out, size, "%s q%u@%u %slist %u #%lu", name, s->queue, s->epoch,
+                 in_list ? "" : "after ", s->list, (unsigned long)s->rec);
+    }
+}
+
+static const char *fault_producer_passed(const FaultSite *s)
+{
+    if (!s->queue || s->list == UINT32_MAX) {
+        return "n/a";
+    }
+    const QueueRing *r = &g_rings[s->queue - 1];
+    if (r->fault_epoch != s->epoch) {
+        return "queue retired";
+    }
+    if (s->list >= r->sent) {
+        return "unsent";
+    }
+    int passed = s->list < r->fault_oldest ? 1 : list_passed(r, s->list);
+    return passed == 1 ? "yes" : passed == 0 ? "no" : "unknown";
+}
+
+static void fault_sync_event_log(const char *where, const FaultSync *e)
+{
+    char prod[72], site[72];
+    fault_site_text(prod, sizeof(prod), &e->producer);
+    fault_site_text(site, sizeof(site), &e->site);
+    O2N_ERR("GPU %s sync %u life %u gen %u: %s (producer list passed %s); %s result %u",
+            where, e->slot, e->lifetime, e->gen, prod, fault_producer_passed(&e->producer),
+            site, e->result);
+}
+
+static void fault_sync_dump(const bool *referenced)
+{
+    for (uint32_t i = 0; i < NVN_MAX_SYNCS; i++) {
+        NvnSyncHost *host = &g_nvn.syncs[i];
+        FaultSyncSlot *s = &g_fault_sync[i];
+        uint32_t life = __atomic_load_n(&host->lifetime, __ATOMIC_ACQUIRE);
+        uint32_t state = __atomic_load_n(&host->state, __ATOMIC_ACQUIRE);
+        const FaultSite *p = &s->producer;
+        const QueueRing *r = p->queue ? &g_rings[p->queue - 1] : NULL;
+        bool live = __atomic_load_n(&host->used, __ATOMIC_ACQUIRE) && life == s->lifetime;
+        bool safe = live && state == 1 && s->fence_ready && r &&
+                    g_nvn.queues[p->queue - 1].q && r->fault_epoch == p->epoch &&
+                    (p->kind != OP_FENCE || p->list < r->baked);
+        /* Internal deko3d fences with timeout 0 only read the semaphore.
+           Query only a live generation whose producer populated DkFence. */
+        DkResult poll = safe ? dkFenceWait(&s->fence, 0) : DkResult_Fail;
+        if (!referenced[i] && (!live || state != 1 || poll == DkResult_Success)) {
+            continue;
+        }
+        char prod[72], cons[72];
+        fault_site_text(prod, sizeof(prod), p);
+        fault_site_text(cons, sizeof(cons), &s->consumer);
+        O2N_ERR("GPU sync slot %u life %u metadata life %u gen %u state %u fence %s: %s "
+                "(producer list passed %s)",
+                i + 1, life, s->lifetime, s->gen, state,
+                poll == DkResult_Success ? "signalled" :
+                poll == DkResult_Timeout ? "unsignalled" : "unknown",
+                prod, fault_producer_passed(p));
+        if (s->consumer.kind) {
+            O2N_ERR("GPU sync slot %u last consumer: %s gen %u result %u",
+                    i + 1, cons, s->cons_gen, s->cons_result);
+        }
+    }
+    uint64_t n = g_fault_sync_head < FAULT_SYNC_HISTORY ? g_fault_sync_head : FAULT_SYNC_HISTORY;
+    O2N_ERR("GPU sync history: %lu events, oldest first; repeated identical CPU polls coalesced",
+            (unsigned long)n);
+    for (uint64_t i = g_fault_sync_head - n; i < g_fault_sync_head; i++) {
+        fault_sync_event_log("history", &g_fault_sync_history[i % FAULT_SYNC_HISTORY]);
+    }
+}
+
+static void fault_programs_log(uint32_t qi, uint64_t rec, const FaultPrograms *p)
+{
+    O2N_ERR("GPU q%u #%lu programs VS %u/%016lx TCS %u/%016lx TES %u/%016lx "
+            "GS %u/%016lx FS %u/%016lx CS %u/%016lx (slot/key)",
+            qi + 1, (unsigned long)rec,
+            p->slot[DkStage_Vertex], (unsigned long)p->key[DkStage_Vertex],
+            p->slot[DkStage_TessCtrl], (unsigned long)p->key[DkStage_TessCtrl],
+            p->slot[DkStage_TessEval], (unsigned long)p->key[DkStage_TessEval],
+            p->slot[DkStage_Geometry], (unsigned long)p->key[DkStage_Geometry],
+            p->slot[DkStage_Fragment], (unsigned long)p->key[DkStage_Fragment],
+            p->slot[DkStage_Compute], (unsigned long)p->key[DkStage_Compute]);
+}
+
+static const FaultRecord *fault_next(uint32_t qi, uint64_t *at)
+{
+    const QueueRing *ring = &g_rings[qi];
+    const uint8_t *buf = ring->fault_bytes;
+    uint32_t off = *at & (ring->fault_capacity - 1);
+    const FaultRecord *r = (const FaultRecord *)(buf + off);
+    if (!r->op) {
+        *at += ring->fault_capacity - off;
+        r = (const FaultRecord *)buf;
+    }
+    *at += fault_record_bytes(r->op, r->size);
+    return r;
+}
+
+static void fault_payload_text(char *out, size_t size, const FaultRecord *r)
+{
+    const void *pl = r + 1;
+    switch (r->op) {
+    case OP_DRAW:
+    case OP_DRAW_IDX:
+        cap_format(out, size, r->op, pl, r->size);
+        break;
+    case OP_EVENT: {
+        const RecEvent *e = pl;
+        snprintf(out, size, "%s addr 0x%lx value 0x%x mode %u location %u",
+                 e->wait ? "wait" : "signal", (unsigned long)e->gpu, e->value, e->mode, e->loc);
+        break;
+    }
+    default: {
+        uint32_t words = r->size / 4;
+        cap_words(out, size, pl, words < 12 ? words : 12);
+        break;
+    }
+    }
+}
+
+static void fault_list_summary(uint32_t qi, const FaultSnapshot *s, bool *referenced)
+{
+    const FaultList *l = s->list;
+    uint32_t front = s->front & ~O2N_NVN_FAULT_POST;
+    O2N_ERR("GPU q%u first unpassed list %u: front 0x%x CROP 0x%x (%s), entry precedes #%lu",
+            qi + 1, s->seq, s->front, s->crop,
+            front == 0 ? "entry not reached" :
+            front == FAULT_AT_REPORT ? "list-end timestamp reached" :
+            front == FAULT_AT_END ? "list trailer reached" : "replaying list",
+            (unsigned long)l->first_rec);
+    fault_programs_log(qi, l->first_rec - 1, &l->programs);
+    O2N_ERR("GPU q%u entry render targets: bound %u, %u color slots",
+            qi + 1, l->have_rt, l->rt.ncolor);
+    if (l->have_rt) {
+        for (uint32_t i = 0; i <= l->rt.ncolor && i <= 8; i++) {
+            const RecTarget *t = i ? &l->rt.color[i - 1] : &l->rt.depth;
+            const NvnView *v = &t->view;
+            O2N_ERR("GPU q%u entry target %s[%u]: tex %u gen %u view 0x%x fmt 0x%x "
+                    "levels %u+%u layers %u+%u",
+                    qi + 1, i ? "color" : "depth", i ? i - 1 : 0, t->tex, l->rt_gen[i],
+                    v->set, v->format, v->base_level, v->nlevels, v->min_layer, v->nlayers);
+        }
+    }
+    for (uint32_t i = 0; i < NVN_STAGES; i++) {
+        if (l->ubo[i] || l->ssbo[i] || l->tex[i]) {
+            O2N_ERR("GPU q%u entry NVN stage %u active bindings: UBO %04x SSBO %04x tex %08x",
+                    qi + 1, i, l->ubo[i], l->ssbo[i], l->tex[i]);
+        }
+    }
+    uint64_t at = l->from, index = l->first_rec;
+    FaultPrograms programs = l->programs;
+    bool found = false, blocked = false;
+    while (at < l->to) {
+        const FaultRecord *r = fault_next(qi, &at);
+        const uint8_t *extra = (const uint8_t *)(r + 1) + r->size;
+        if (r->op == OP_PROGRAM) {
+            memcpy(&programs, extra, sizeof(programs));
+        }
+        if (r->op == OP_FENCE || r->op == OP_WAIT) {
+            FaultSync e;
+            memcpy(&e, extra, sizeof(e));
+            if (e.slot && e.slot <= NVN_MAX_SYNCS) {
+                referenced[e.slot - 1] = true;
+                fault_sync_event_log("list", &e);
+            }
+        }
+        uint32_t token = (uint32_t)(at - l->from);
+        O2nNvnFaultProgress progress = o2n_nvn_fault_progress(token, r->mark, s->front, s->crop);
+        bool inside = progress == O2N_NVN_FAULT_INSIDE;
+        bool front_blocked = !blocked && inside && r->mark != O2N_NVN_FAULT_CROP;
+        if (r->mark && progress != O2N_NVN_FAULT_PASSED && (!found || front_blocked)) {
+            char payload[136];
+            fault_payload_text(payload, sizeof(payload), r);
+            O2N_ERR("GPU q%u list %u #%lu %s token 0x%x: %s (%s)",
+                    qi + 1, s->seq, (unsigned long)index, k_op_name[r->op], token,
+                    inside ? "entered, completion marker missing" : "entry marker missing",
+                    found ? "frontend stopped here too" : "first incomplete checkpoint");
+            O2N_ERR("GPU q%u #%lu payload: %s", qi + 1, (unsigned long)index, payload);
+            fault_programs_log(qi, index, &programs);
+            found = true;
+            blocked |= front_blocked;
+        }
+        index++;
+    }
+    if (!found) {
+        O2N_ERR("GPU q%u list %u: all %scheckpoints passed, list-end timestamp missing",
+                qi + 1, s->seq, l->from == l->to ? "zero record " : "");
+    }
+}
+
+static void fault_list_log(uint32_t qi, const FaultSnapshot *s)
+{
+    const FaultList *l = s->list;
+    uint64_t at = l->from, index = l->first_rec;
+    /* Keep the useful part of both lists in the 8192-line runtime log.
+       The binary dump carries every byte, including large inline records. */
+    for (uint32_t n = 0; at < l->to && n < 768; n++, index++) {
+        const FaultRecord *r = fault_next(qi, &at);
+        const char *name = r->op < OP_COUNT && k_op_name[r->op] ? k_op_name[r->op] : "?";
+        char d[136];
+        fault_payload_text(d, sizeof(d), r);
+        O2N_INFO("GPU q%u list %u #%lu %s (%u B, token 0x%x kind %u): %s",
+                 qi + 1, s->seq, (unsigned long)index, name, r->size,
+                 (uint32_t)(at - l->from), r->mark, d);
+    }
+    if (at < l->to) {
+        O2N_ERR("GPU q%u list %u records #%lu onward are in gpu-timeout.bin",
+                qi + 1, s->seq, (unsigned long)index);
+    }
+}
+
+/* Little-endian v1. File tag, then entries: queue, sequence, front, CROP,
+   FaultList, then its journal bytes (including zero padding at wrap). */
+static O2nDiagFile g_fault_file;
+
+static void fault_file_done(O2nDiagFile *d, bool ok)
+{
+    O2N_INFO("GPU timeout payloads: %s (%lu bytes, %s)", d->path,
+             (unsigned long)d->size, ok ? "complete" : "write failed");
+    free(d->ctx);
+}
+
+static void fault_save(const FaultSnapshot *snap)
+{
+    static const char tag[8] = "O2NGPU1";
+    typedef struct {
+        uint32_t queue, seq, front, crop;
+        FaultList list;
+    } Header;
+    size_t size = sizeof(tag);
+    for (uint32_t i = 0; i < FR_QUEUES; i++) {
+        const FaultList *l = snap[i].list;
+        if (l) {
+            size += sizeof(Header) + l->to - l->from;
+        }
+    }
+    if (size == sizeof(tag) || o2n_diagfile_busy(&g_fault_file)) {
+        return;
+    }
+    uint8_t *data = calloc(1, size);
+    if (!data) {
+        O2N_ERR("GPU timeout: cannot allocate %lu bytes for the exact payload file",
+                (unsigned long)size);
+        return;
+    }
+    memcpy(data, tag, sizeof(tag));
+    uint8_t *out = data + sizeof(tag);
+    for (uint32_t i = 0; i < FR_QUEUES; i++) {
+        const FaultSnapshot *s = &snap[i];
+        const FaultList *l = s->list;
+        if (!l) {
+            continue;
+        }
+        Header h = {i + 1, s->seq, s->front, s->crop, *l};
+        memcpy(out, &h, sizeof(h));
+        out += sizeof(h);
+        uint64_t at = l->from;
+        while (at < l->to) {
+            const FaultRecord *r = fault_next(i, &at);
+            uint32_t bytes = fault_record_bytes(r->op, r->size);
+            memcpy(out + (at - l->from - bytes), r, bytes);
+        }
+        out += l->to - l->from;
+    }
+    static O2nDiagSeg seg;
+    seg = (O2nDiagSeg){data, size};
+    O2nDiagFile *d = &g_fault_file;
+    snprintf(d->path, sizeof(d->path), "%s/gpu-timeout.bin", o2n_log_dir());
+    d->size = size;
+    d->segs = &seg;
+    d->nsegs = 1;
+    d->ctx = data;
+    d->done = fault_file_done;
+    if (o2n_diagfile_post(d)) {
+        O2N_ERR("GPU timeout: queued gpu-timeout.bin with the full replay-time list payloads");
+    } else {
+        free(data);
+        O2N_ERR("GPU timeout: could not queue the exact payload file");
+    }
+}
+
+static bool fault_timeout_dump(void)
+{
+    FaultSnapshot snap[FR_QUEUES] = {0};
+    bool referenced[NVN_MAX_SYNCS] = {0};
+    bool any = false;
+    for (uint32_t i = 0; i < FR_QUEUES; i++) {
+        QueueRing *r = &g_rings[i];
+        if (g_nvn.queues[i].q && !r->fault_stopped) {
+            snap[i] = fault_snapshot(r);
+            any |= snap[i].list != NULL;
+        }
+    }
+    if (!any) {
+        return false;
+    }
+    for (uint32_t i = 0; i < FR_QUEUES; i++) {
+        g_rings[i].fault_stopped = true;
+        if (snap[i].list) {
+            fault_list_summary(i, &snap[i], referenced);
+        }
+    }
+    fault_save(snap);
+    fault_sync_dump(referenced);
+    for (uint32_t i = 0; i < FR_QUEUES; i++) {
+        if (snap[i].list) {
+            fault_list_log(i, &snap[i]);
+        }
+    }
+    return true;
+}
+
 /* The last completed list brackets the failed work from below. */
 static void gpu_fault_bracket_dump(uint32_t i, uint64_t hi, uint32_t err_type, bool pending_unsent)
 {
     const QueueRing *r = &g_rings[i];
+    bool captured = err_type == 4 && (r->fault_stopped || fault_timeout_dump());
     uint64_t fault_addr = err_type == 1 ? g_fault_addr : 0;
     uint64_t done = 0, first_hi = hi;
     uint32_t dseq = 0, ahead = 0;
@@ -16369,6 +17113,9 @@ static void gpu_fault_bracket_dump(uint32_t i, uint64_t hi, uint32_t err_type, b
             snprintf(who, sizeof(who), "queue %u", j + 1);
             gpu_channel_log(who, q->q);
         }
+    }
+    if (captured) {
+        return;
     }
 
     if (all) {
@@ -16432,9 +17179,8 @@ static void gpu_error_report(void)
         }
         if (!g_gpu_err_submit[i]) {
             const QueueRing *r = &g_rings[i];
-            bool pending_unsent = r->seq >= 2 && r->list_rec[(r->seq - 1) % PROG_N] == q->records &&
-                                  g_rec_index == q->records;
-            uint64_t hi = pending_unsent ? r->list_rec[(r->seq - 2) % PROG_N] : q->records;
+            bool pending_unsent = r->seq != r->sent;
+            uint64_t hi = r->sent ? r->list_rec[(r->sent - 1) % PROG_N] : 0;
             gpu_fault_bracket_dump(i, hi, err_type, pending_unsent);
         } else {
             O2N_ERR("NVN: queue %u: the channel was first seen failed before submit %lu "
@@ -16448,18 +17194,18 @@ static void gpu_error_report(void)
 /* Before each submit: whether the queue's channel has signalled its error
    event, without clearing it (deko3d reads it only when a kickoff fails).
    The first submit that finds it set brackets the work that failed. */
-static void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo)
+static void gpu_error_poll(NvnQueueHost *q)
 {
     uint32_t i = (uint32_t)(q - g_nvn.queues);
     if (g_gpu_err_submit[i]) {
-        g_gpu_last_recs[i][0] = rec_lo;
-        g_gpu_last_recs[i][1] = q->records;
         return;
     }
     if (gpu_channel_signalled(q->q)) {
+        const QueueRing *r = &g_rings[i];
+        uint64_t hi = r->sent ? r->list_rec[(r->sent - 1) % PROG_N] : 0;
         g_gpu_err_submit[i] = q->submits + 1;
-        g_gpu_err_recs[i][0] = g_gpu_last_recs[i][0];
-        g_gpu_err_recs[i][1] = g_gpu_last_recs[i][1];
+        g_gpu_err_recs[i][0] = r->sent >= 2 ? r->list_rec[(r->sent - 2) % PROG_N] + 1 : 1;
+        g_gpu_err_recs[i][1] = hi;
         O2N_ERR("NVN: queue %u: its GPU channel has signalled an error, seen before submit %lu "
                 "(the one before held records %lu-%lu)",
                 i + 1, (unsigned long)(q->submits + 1), (unsigned long)g_gpu_err_recs[i][0],
@@ -16470,7 +17216,7 @@ static void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo)
         char who[16];
         snprintf(who, sizeof(who), "queue %u", i + 1);
         uint32_t err_type = gpu_channel_log(who, q->q);
-        gpu_fault_bracket_dump(i, g_gpu_last_recs[i][1], err_type, true);
+        gpu_fault_bracket_dump(i, hi, err_type, r->seq != r->sent);
     } else {
         uint32_t behind = lists_behind(&g_rings[i], 32);
         if (behind > g_lag_max[i]) {
@@ -16478,8 +17224,6 @@ static void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo)
             g_lag_max_at[i] = q->submits;
         }
     }
-    g_gpu_last_recs[i][0] = rec_lo;
-    g_gpu_last_recs[i][1] = q->records;
 }
 
 uint32_t o2n_nvn_service(void *arg)
@@ -17017,6 +17761,7 @@ static uint32_t service_call(NvnCall *c)
         uint32_t s = (uint32_t)c->a[1];
         if (qok && g_nvn.queues[q - 1].q && s && s <= NVN_MAX_SYNCS) {
             dkQueueSignalFence(g_nvn.queues[q - 1].q, &g_nvn.syncs[s - 1].fence, true);
+            fault_sync(&g_nvn.queues[q - 1], s, NC_QUEUE_FENCE, 1, true, NULL);
             /* dkQueueSignalFence only writes into the queue's own command
                buffer; until a flush sends it, a CPU wait on the fence never
                ends. nvnQueueFlush does nothing here (every submit flushes),
@@ -17031,13 +17776,16 @@ static uint32_t service_call(NvnCall *c)
            frame written with NC_TEXELS, which waited for the queue): a fence
            on the first live queue, after that copy. */
         uint32_t s = (uint32_t)c->a[0];
-        DkQueue fq = NULL;
+        NvnQueueHost *fq = NULL;
         for (uint32_t i = 0; i < NVN_MAX_QUEUES && !fq; i++) {
-            fq = g_nvn.queues[i].q;
+            if (g_nvn.queues[i].q) {
+                fq = &g_nvn.queues[i];
+            }
         }
         if (fq && s && s <= NVN_MAX_SYNCS) {
-            dkQueueSignalFence(fq, &g_nvn.syncs[s - 1].fence, true);
-            queue_flush(fq); /* sent now, as for NC_QUEUE_FENCE */
+            dkQueueSignalFence(fq->q, &g_nvn.syncs[s - 1].fence, true);
+            fault_sync(fq, s, NC_SYNC_SIGNAL, 1, true, NULL);
+            queue_flush(fq->q); /* sent now, as for NC_QUEUE_FENCE */
             __atomic_store_n(&g_nvn.syncs[s - 1].state, 1, __ATOMIC_RELEASE);
         } else {
             r = k_fail;
@@ -17046,9 +17794,12 @@ static uint32_t service_call(NvnCall *c)
     }
     case NC_QUEUE_WAIT: {
         uint32_t s = (uint32_t)c->a[1];
-        if (qok && g_nvn.queues[q - 1].q && s && s <= NVN_MAX_SYNCS &&
-            g_nvn.syncs[s - 1].state == 1) {
-            dkQueueWaitFence(g_nvn.queues[q - 1].q, &g_nvn.syncs[s - 1].fence);
+        if (qok && g_nvn.queues[q - 1].q && s && s <= NVN_MAX_SYNCS) {
+            uint32_t state = __atomic_load_n(&g_nvn.syncs[s - 1].state, __ATOMIC_ACQUIRE);
+            fault_sync(&g_nvn.queues[q - 1], s, NC_QUEUE_WAIT, state, false, NULL);
+            if (state == 1) {
+                dkQueueWaitFence(g_nvn.queues[q - 1].q, &g_nvn.syncs[s - 1].fence);
+            }
         }
         break;
     }
