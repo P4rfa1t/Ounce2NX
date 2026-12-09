@@ -457,11 +457,13 @@ static void service_main(void *arg)
         } else if (op != O2N_GFX_OP_NONE) {
             o2n_gfx_serve_done(serve(op, a)); /* the queue ran dry meanwhile */
         } else {
-            if (!o2n_gfx_wait_bell(bell, overlay ? NVN_IDLE_NS : UINT64_MAX) && overlay) {
+            bool ranges = o2n_nvn_range_reclaim_tick();
+            if (!o2n_gfx_wait_bell(bell, overlay || ranges ? NVN_IDLE_NS : UINT64_MAX) && overlay) {
                 o2n_nvn_idle();
             }
             continue;
         }
+        o2n_nvn_range_reclaim_tick();
         if (overlay) {
             o2n_nvn_idle(); /* a busy service thread must not hide a stall */
         }

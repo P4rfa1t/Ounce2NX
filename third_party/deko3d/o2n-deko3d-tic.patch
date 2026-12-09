@@ -1,0 +1,14 @@
+--- a/source/maxwell/tic_generate.cpp
++++ b/source/maxwell/tic_generate.cpp
+@@ -111,7 +111,10 @@
+ 	uint32_t height = image->m_dimensions[1];
+ 	uint32_t depth = image->m_dimensions[2];
+
+-	if (origType == DkImageType_1DArray || origType == DkImageType_2DArray || origType == DkImageType_2DMSArray || origType == DkImageType_CubemapArray)
++	// Ounce2NX: A 2D view of a cubemap face must advance the TIC address by
++	// layerOffset times the layer size to reach the selected face.
++	if (origType == DkImageType_1DArray || origType == DkImageType_2DArray || origType == DkImageType_2DMSArray ||
++	    origType == DkImageType_Cubemap || origType == DkImageType_CubemapArray)
+ 		iova += view->layerOffset * image->m_layerSize;
+
+ 	if (decayMS)

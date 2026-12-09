@@ -5,8 +5,7 @@
 
 #include "o2n/gate.h"
 
-/* Switch 2 cores 3 and above fold onto the three Switch 1 application cores.
-   A high-priority thread folded onto the main core moves to the spare cores. */
+/* Switch 2 cores 3 and above fold onto the three Switch 1 application cores. */
 #define O2N_APP_CORES UINT64_C(0x7)
 
 typedef struct {
@@ -25,6 +24,13 @@ static inline uint64_t o2n_gate_spare_cores(int32_t main_core)
     return mask ? mask : O2N_APP_CORES;
 }
 
+/* A folded worker can move to an idle core when its preferred core is busy.
+   Only known lower-priority workers may share the main core by default. */
+static inline uint64_t o2n_gate_fold_mask(int32_t prio, int32_t main_core, int32_t main_prio)
+{
+    return prio >= 0 && prio > main_prio ? O2N_APP_CORES : o2n_gate_spare_cores(main_core);
+}
+
 static inline int32_t o2n_gate_fold_core(int32_t core, int32_t prio, int32_t main_core,
                                         int32_t main_prio)
 {
@@ -32,8 +38,8 @@ static inline int32_t o2n_gate_fold_core(int32_t core, int32_t prio, int32_t mai
         return core;
     }
     int32_t folded = core % 3;
-    if (folded == main_core && prio >= 0 && prio <= main_prio) {
-        uint64_t mask = o2n_gate_spare_cores(main_core);
+    uint64_t mask = o2n_gate_fold_mask(prio, main_core, main_prio);
+    if (!(mask & (UINT64_C(1) << folded))) {
         uint32_t k = (uint32_t)(core / 3 - 1) % (uint32_t)__builtin_popcountll(mask);
         for (int32_t i = 0; i < 3; i++) {
             if (((mask >> i) & 1) && k-- == 0) {
@@ -51,16 +57,8 @@ static inline O2nGateAffinity o2n_gate_adapt_affinity(O2nGateAffinity affinity, 
     if (o2n_gate_affinity_needs_current(switch2, affinity)) {
         affinity.mask = current_mask & O2N_APP_CORES;
     } else if (affinity.core >= 3 || (affinity.mask >> 3) != 0) {
-        uint64_t low = affinity.mask & O2N_APP_CORES, high = 0;
-        for (unsigned i = 3; i < 64; i++) {
-            if ((affinity.mask >> i) & 1) {
-                high |= UINT64_C(1) << (i % 3);
-            }
-        }
-        uint64_t main_bit = UINT64_C(1) << main_core;
-        if ((high & main_bit) && !(low & main_bit) && prio >= 0 && prio <= main_prio) {
-            high = (high & ~main_bit) | o2n_gate_spare_cores(main_core);
-        }
+        uint64_t low = affinity.mask & O2N_APP_CORES;
+        uint64_t high = o2n_gate_fold_mask(prio, main_core, main_prio);
         affinity.core = o2n_gate_fold_core(affinity.core, prio, main_core, main_prio);
         affinity.mask = low | high;
         if (affinity.core >= 0) {

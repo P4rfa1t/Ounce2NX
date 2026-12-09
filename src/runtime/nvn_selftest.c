@@ -1058,7 +1058,8 @@ out:
    for it, the give-back check passed by for the self-test's own memory,
    which is never given back). Level 1 copied out of each must read the
    same: the cut image lies where that level lies in the chain, with its
-   tile height. The verdict decides whether games' textures get cut
+   tile height. The cut texture also uses a partial block over its chunk
+   inside a larger pool. The verdict decides whether games' textures get cut
    (g_nvn_cut_test). cpu: the same in two pools the CPU may touch, with one
    title's flags (CPU and GPU cached, shader code): the bytes are Switch 2
    tiled data there at init, which the runtime converts in each, whole in
@@ -1066,7 +1067,8 @@ out:
    reads the same only if the cut texture's part was converted
    (g_nvn_cut_cpu_test). */
 #define CUT_W 128
-#define CUT_POOL 0x10000u
+#define CUT_CHUNK 0x10000u
+#define CUT_POOL (2 * CUT_CHUNK)
 #define CUT_L1_BYTES ((CUT_W / 2 / 4) * (CUT_W / 2 / 4) * 8)
 static bool cut_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem, bool cpu,
                      const char **step, uint32_t *got)
@@ -1105,7 +1107,7 @@ static bool cut_test(void *dev, void *queue, void *sync, void *pool, uint8_t *me
     static Blob pf, pc, pb, cmd, tf, tc, tb, view;
     bool ok = false, have_f = false, have_c = false, have_tf = false, have_tc = false,
          have_cmd = false;
-    uint8_t *m = memalign(CUT_POOL, 2 * CUT_POOL);
+    uint8_t *m = memalign(CUT_CHUNK, 2 * CUT_POOL);
     void *ctl = malloc(CTL_SIZE);
     uint32_t keep = o2n_nvn_texture_size();
     *got = 0;
@@ -1144,13 +1146,13 @@ static bool cut_test(void *dev, void *queue, void *sync, void *pool, uint8_t *me
     nvnTextureBuilderSetFormat(&tb, 0x42); /* RGBA_DXT1 */
     nvnTextureBuilderSetSize2D(&tb, CUT_W, CUT_W);
     nvnTextureBuilderSetLevels(&tb, 2);
-    nvnTextureBuilderSetStorage(&tb, &pf, 0);
+    nvnTextureBuilderSetStorage(&tb, &pf, CUT_CHUNK);
     o2n_nvn_set_texture_size(0);
     if (!(have_tf = nvnTextureInitialize(&tf, &tb))) {
         goto out;
     }
     *step = "texture with its first level left out";
-    nvnTextureBuilderSetStorage(&tb, &pc, 0);
+    nvnTextureBuilderSetStorage(&tb, &pc, CUT_CHUNK);
     o2n_nvn_set_texture_size(CUT_W / 2);
     __atomic_store_n(&g_nvn_cut_test, 3, __ATOMIC_RELEASE);
     have_tc = nvnTextureInitialize(&tc, &tb);
@@ -2354,6 +2356,10 @@ static bool run(uint32_t *pixel)
     FN(nvnCommandBufferSetRenderTargets, void, void *, int, const void *const *,
        const void *const *, const void *, const void *);
     FN(nvnCommandBufferClearColor, void, void *, int, const float *, int);
+    FN(nvnCommandBufferPushGraphicsConstants, void, O2nNvnCmd *, uint32_t, ptrdiff_t, size_t,
+       const void *);
+    FN(nvnCommandBufferPushComputeConstants, void, O2nNvnCmd *, uint32_t, ptrdiff_t, size_t,
+       const void *);
     FN(nvnTextureWriteTexels, void, const void *, const void *, const NvnCopyRegion *,
        const void *);
     FN(nvnTextureReadTexels, void, const void *, const void *, const NvnCopyRegion *, void *);
@@ -2416,6 +2422,13 @@ static bool run(uint32_t *pixel)
     nvnCommandBufferSetRenderTargets(&cmd, 1, targets, NULL, NULL, NULL);
     const float colour[4] = {1.0f, 0.5f, 0.25f, 1.0f};
     nvnCommandBufferClearColor(&cmd, 0, colour, 0xF);
+    O2nNvnCmd *push_cmd = (void *)&cmd;
+    uint8_t constants[] = {0x11, 0x22, 0x33, 0x44};
+    nvnCommandBufferPushGraphicsConstants(push_cmd, 0, 5, sizeof(constants), constants);
+    nvnCommandBufferPushComputeConstants(push_cmd, 0, O2N_PUSH_CONST_SIZE - sizeof(constants),
+                                         sizeof(constants), constants);
+    constants[0] = 0x55;
+    nvnCommandBufferPushGraphicsConstants(push_cmd, 0, 7, 1, constants);
     uint64_t h = nvnCommandBufferEndRecording(&cmd);
     if (!h) {
         O2N_ERR("NVN self-test: the recording has no handle");
@@ -2432,6 +2445,19 @@ static bool run(uint32_t *pixel)
     uint32_t r = *pixel & 0xFF, g = *pixel >> 8 & 0xFF, b = *pixel >> 16 & 0xFF, a = *pixel >> 24;
     ok = (wr == NVN_SYNC_ALREADY_SIGNALED || wr == NVN_SYNC_CONDITION_SATISFIED) && r == 0xFF &&
          a == 0xFF && (g == 0x7F || g == 0x80) && (b == 0x3F || b == 0x40);
+    if (ok) {
+        NvnQueue abi;
+        memcpy(&abi, &queue, sizeof(abi));
+        const NvnReplayState *rs = &g_nvn.queues[abi.slot - 1].rs;
+        const uint8_t gfx[] = {0, 0x11, 0x22, 0x55, 0x44, 0, 0, 0};
+        const uint8_t cs[] = {0, 0x11, 0x22, 0x33, 0x44};
+        ok = rs->push_gfx_lo == 4 && rs->push_gfx_hi == 12 &&
+             !memcmp(rs->push_gfx + 4, gfx, sizeof(gfx)) &&
+             !memcmp(rs->push_cs + O2N_PUSH_CONST_SIZE - sizeof(cs), cs, sizeof(cs));
+        if (!ok) {
+            O2N_ERR("NVN self-test: push constant replay failed");
+        }
+    }
     {
         /* Texel write and read on a block-linear texture (tiled by a GPU copy,
            nvn_dk.c texels): a 16x16 RGBA8 pattern must come back unchanged,

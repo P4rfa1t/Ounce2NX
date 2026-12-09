@@ -24,11 +24,28 @@ int main(void)
     check(true, -1, 1, 7, 47, -1, 1);
     check(true, -3, 2, 7, 47, -3, 2);
     check(true, -3, 0, 7, 47, -3, 0);
-    check(true, -3, 0x8, 0, 47, -3, 0x1);
-    check(true, -3, 0x10, 0, 47, -3, 0x2);
-    check(true, -1, 0x20, 0, 47, -1, 0x4);
+
+    /* Lower-priority folded workers can run wherever a core goes idle. */
+    check(true, -3, 0x8, 0, 47, -3, 0x7);
+    check(true, -3, 0x10, 0, 45, -3, 0x7);
+    check(true, -1, 0x20, 0, 47, -1, 0x7);
+    check(true, 5, 0x20, 0, 47, 2, 0x7);
+    check(true, 4, 0, 0, 45, 1, 0x7);
+
+    /* Equal, higher and unknown priorities use the spare cores when folded. */
     check(true, -3, 0x8, 0, 44, -3, 0x6);
-    check(true, 5, 0x20, 0, 47, 2, 0x4);
+    check(true, -3, 0x10, 0, 44, -3, 0x6);
+    check(true, -1, 0x20, 0, 28, -1, 0x6);
+    check(true, 3, 0x8, 0, 28, 1, 0x6);
+    check(true, -3, 0x10, 0, -1, -3, 0x6);
+    check(true, 3, 0x8, 0, -1, 1, 0x6);
+    check(true, -3, 0x11, 0, -1, -3, 0x7);
+    assert(o2n_gate_fold_mask(44, 1, 44) == 0x5);
+
+    /* Native core masks stay pinned, including the leader on core 1. */
+    check(true, -3, 0x1, 0, 44, -3, 0x1);
+    check(true, -3, 0x2, 0, 45, -3, 0x2);
+    check(true, -3, 0x4, 0, 45, -3, 0x4);
 
     /* EVT64 logical core tracking for folded pinned threads. */
     O2nGateCores cores = {0};
@@ -43,6 +60,9 @@ int main(void)
     assert(o2n_gate_core_get(&cores, 100, 1) == 4);
 
     /* Pinning to a single folded core updates; multi-core or low-core clears logical core. */
+    o2n_gate_core_update(&cores, 101, 0x10, false, false);
+    assert(o2n_gate_core_get(&cores, 101, 0) == 4);
+    assert(o2n_gate_core_get(&cores, 101, 2) == 4);
     o2n_gate_core_update(&cores, 100, UINT64_C(1) << 5, false, false);
     assert(o2n_gate_core_get(&cores, 100, 2) == 5);
     o2n_gate_core_update(&cores, 100, (UINT64_C(1) << 4) | (UINT64_C(1) << 5), false, false);

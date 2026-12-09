@@ -41,15 +41,16 @@
 #define RECLAIM_GAP_NS (2ull * 1000000ull)
 #define RECLAIM_BG_PAUSE_NS (4ull * 1000000ull)
 #define RECLAIM_BG_GAP_NS (25ull * 1000000ull)
-/* Below this free, the supervisor's pass runs as before: at the supervisor's
-   priority and with the long pauses. */
+/* Below this free, the supervisor's pass uses the longer pause budget. */
 #define RECLAIM_URGENT (256ull << 20)
 /* A pass for a failed map wants at least this much on top. */
 #define RECLAIM_OOM_WANT (128ull << 20)
 /* The short spacing below RECLAIM_URGENT only after a pass that gave back
    at least this much. */
 #define RECLAIM_NOW_WORTH (32ull << 20)
-/* A background pass prescans at this priority, below the game's threads
+#define RECLAIM_GPU_WAIT_NS 150000000ull
+#define RECLAIM_GPU_POLL_NS 5000000ull
+/* Low-priority prescans run below the game's threads
    (its main thread runs at 44), on any of the application's cores: the
    supervisor (priority 24, core 0, the core the game pins its main thread
    to) read up to 1 GiB while the game waited for that core. */
@@ -75,6 +76,7 @@ static uint32_t g_pause_lock;
 static bool g_ready;
 static u64 g_last_pass, g_last_now;
 static uint64_t g_last_got; /* given back by the supervisor's last pass */
+static uint64_t g_last_cpu_got = RECLAIM_NOW_WORTH; /* zero-page yield, under g_busy */
 static uint32_t g_refused_told; /* O2N_GATE_REFUSED_* reasons logged */
 /* The least free memory seen at a tick (every supervisor tick: 100 ms, 5 ms
    while a freeze profile samples), since the last status line and in the
@@ -108,9 +110,7 @@ static struct {
        ranges) or found the list busy. */
     uint64_t kept_runs, kept_bytes, kept_changed, kept_busy, kept_failed, kept_skipped,
         kept_refused, kept_locked;
-    /* Of those given back, runs the game had made a pool over again (only
-       for a map that failed), and runs left because of that. */
-    uint64_t kept_reused_runs, kept_reused_left;
+    uint64_t kept_reused_left; /* a later pool used the same backing data */
 } g_stat;
 
 void o2n_pause_lock(void)
@@ -535,14 +535,14 @@ static void log_scan(void)
         if (g_stat.kept_runs || g_stat.kept_changed || g_stat.kept_busy || g_stat.kept_failed ||
             g_stat.kept_refused || g_stat.kept_locked || g_stat.kept_reused_left) {
             O2N_INFO_LONG("memory reclaim: data finalized pools left: %lu MiB given back in all "
-                          "(%lu runs, %lu of them made over again before, for a map that "
-                          "failed; %lu passed over because a pool was made over them again; "
+                          "(%lu runs after failed maps; "
+                          "%lu passed over because a pool was made over them again; "
                           "%lu forgotten because their bytes changed, %lu because "
                           "they are no plain memory now, %lu failed unmaps, %lu passed over in "
                           "a live pool or named by an SVC, %lu batches that could not check "
                           "them, %lu that found the list busy)",
                           (unsigned long)(g_stat.kept_bytes >> 20),
-                          (unsigned long)g_stat.kept_runs, (unsigned long)g_stat.kept_reused_runs,
+                          (unsigned long)g_stat.kept_runs,
                           (unsigned long)g_stat.kept_reused_left,
                           (unsigned long)g_stat.kept_changed,
                           (unsigned long)g_stat.kept_busy, (unsigned long)g_stat.kept_failed,
@@ -590,12 +590,9 @@ static const O2nReclaimOps k_ops = {plain, protect, o2n_commit_svc_unmap, plain_
    or the time is up. A run a live pool covers or an SVC names stays noted;
    one whose bytes changed, or that is no plain memory any more, is forgotten
    (the game uses that memory again); a failed unmap leaves it noted. A run
-   the game made a pool over again before (o2n/giveback.h reused) goes only
-   with reused (a map failed): the game makes its pools again over what it
-   left, and such a pool would read zero. Returns 1 if runs are left to try,
-   2 if the list was busy (the service thread notes a pool), 0 if not. */
-static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint64_t pause_ns,
-                      bool reused)
+   the game made a pool over again before stays mapped. Returns 1 if runs
+   are left to try, 2 if the service thread is noting a pool, 0 otherwise. */
+static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint64_t pause_ns)
 {
     if (!o2n_nvn_kept_trylock()) {
         g_stat.kept_locked++;
@@ -611,8 +608,7 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
             i++;
             continue;
         }
-        bool was_reused = o2n_gb_kept_reused(k, &g_o2n_gb, e.addr, e.size);
-        if (was_reused && !reused) {
+        if (o2n_gb_kept_reused(k, &g_o2n_gb, e.addr, e.size)) {
             g_stat.kept_reused_left++;
             i++;
             continue;
@@ -621,7 +617,6 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
         case O2N_RECLAIM_DONE:
             *got += e.size;
             g_stat.kept_runs++;
-            g_stat.kept_reused_runs += was_reused;
             g_stat.kept_bytes += e.size;
             o2n_nvn_kept_given(e.size);
             o2n_gb_keep_remove(k, &g_o2n_gb, i);
@@ -748,10 +743,9 @@ uint64_t o2n_reclaim_pool_zeros(uint64_t addr, uint64_t size)
 
 /* One pause: the game's threads stopped, the runs from *next on reclaimed
    until the time is up or want is met (kept: the data finalized pools left
-   instead, 1 without the reused runs and 2 with them, *more as kept_batch
-   returns). Returns false if the game could not be paused safely (the pass
-   stops). */
-static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_ns, int kept,
+   instead, *more as kept_batch returns). Returns false if the game could
+   not be paused safely. */
+static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_ns, bool kept,
                   int *more)
 {
     o2n_pause_lock();
@@ -778,7 +772,7 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
     if (ok && kept) {
         g_stat.pauses++;
         if (own_ok) {
-            *more = kept_batch(next, want, got, t0, pause_ns, kept == 2);
+            *more = kept_batch(next, want, got, t0, pause_ns);
         } else {
             g_stat.kept_refused++;
             *more = 0;
@@ -852,8 +846,7 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
     return ok;
 }
 
-/* The prescan of a background pass: at a low priority on any application
-   core, then the thread's priority and cores as they were. */
+/* Temporarily run the prescan at low priority on any application core. */
 static void prescan_low(uint64_t want)
 {
     s32 prio = -1, ideal = 0;
@@ -874,21 +867,18 @@ static void prescan_low(uint64_t want)
     }
     if (!g_stat.bg_noted) {
         g_stat.bg_noted = true;
-        O2N_INFO("memory reclaim: background passes prescan at priority 0x%x on cores 0x%lx "
-                 "(%s, %s) and pause the game %lu ms at a time, %lu ms apart; below %lu MiB "
-                 "free they run as before",
+        O2N_INFO("memory reclaim: background and low-yield passes prescan at priority 0x%x "
+                 "on cores 0x%lx (%s, %s); background batches use %lu ms pauses, %lu ms apart",
                  RECLAIM_SCAN_PRIORITY, (unsigned long)RECLAIM_SCAN_CORES,
                  low ? "priority set" : "priority unchanged",
                  wide ? "cores set" : "cores unchanged",
                  (unsigned long)(RECLAIM_BG_PAUSE_NS / 1000000ull),
-                 (unsigned long)(RECLAIM_BG_GAP_NS / 1000000ull),
-                 (unsigned long)(RECLAIM_URGENT >> 20));
+                 (unsigned long)(RECLAIM_BG_GAP_NS / 1000000ull));
     }
 }
 
-/* failed: a map has failed (the game's, or the runtime's own of given-back
-   memory): the reused runs of the kept data may go too, last. */
-static uint64_t pass(uint64_t want, bool background, bool failed)
+/* failed: a map has failed (the game's or the runtime's). */
+static uint64_t pass(uint64_t want, bool bg_pauses, bool failed)
 {
     if (!g_ready || !g_o2n_commit.enabled || !want ||
         __atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
@@ -898,45 +888,40 @@ static uint64_t pass(uint64_t want, bool background, bool failed)
         want = RECLAIM_MAX_PASS;
     }
     uint64_t got = 0;
-    if (background) {
+    bool low_prescan = bg_pauses || g_last_cpu_got < RECLAIM_NOW_WORTH;
+    if (low_prescan) {
         prescan_low(want + want / 4);
     } else {
         prescan(want + want / 4);
     }
-    uint64_t pause_ns = background ? RECLAIM_BG_PAUSE_NS : RECLAIM_PAUSE_NS;
-    uint64_t gap_ns = background ? RECLAIM_BG_GAP_NS : RECLAIM_GAP_NS;
+    uint64_t pause_ns = bg_pauses ? RECLAIM_BG_PAUSE_NS : RECLAIM_PAUSE_NS;
+    uint64_t gap_ns = bg_pauses ? RECLAIM_BG_GAP_NS : RECLAIM_GAP_NS;
     uint32_t next = 0;
     bool stopped = false;
     int more = 0;
     while (next < g_nruns && got < want && resource_left() > RECLAIM_RESOURCE_SPARE) {
-        if (!batch(&next, want, &got, pause_ns, 0, &more)) {
+        if (!batch(&next, want, &got, pause_ns, false, &more)) {
             stopped = true;
             break;
         }
         svcSleepThread(gap_ns); /* let the game run between pauses */
     }
-    /* Then the data finalized pools left (o2n/giveback.h O2nGbKeep): only
-       when memory must be found (below RECLAIM_URGENT, a failed map, the
-       runtime's own map), never in a background pass. A game may make a pool
-       over that data again and use it, so it goes last: first the runs it
-       never made a pool over again, then, only for a map that failed, the
-       others. No pause when nothing is noted. */
-    for (int kind = 1; kind <= (failed ? 2 : 1); kind++) {
-        if (background || !g_own_on || stopped ||
-            !__atomic_load_n(&g_o2n_gb_keep.n, __ATOMIC_RELAXED)) {
-            break;
-        }
+    g_last_cpu_got = got;
+    /* Finalized pool data may be reused on reassignment. Only fall back to
+       it after a failed allocation and an uninterrupted zero-yield scan. */
+    uint64_t kept_want = want < RECLAIM_NOW_WORTH ? want : RECLAIM_NOW_WORTH;
+    if (failed && !got && !stopped && g_own_on &&
+        __atomic_load_n(&g_o2n_gb_keep.n, __ATOMIC_RELAXED)) {
         uint32_t knext = 0, locked = 0;
         more = 1;
-        while (more && got < want && resource_left() > RECLAIM_RESOURCE_SPARE) {
-            if (!batch(&knext, want, &got, pause_ns, kind, &more)) {
-                stopped = true;
+        while (more && !got && resource_left() > RECLAIM_RESOURCE_SPARE) {
+            if (!batch(&knext, kept_want, &got, pause_ns, true, &more)) {
                 break;
             }
             if (more == 2 && ++locked > 8) {
                 break;
             }
-            if (more) {
+            if (more && !got) {
                 svcSleepThread(gap_ns);
             }
         }
@@ -972,18 +957,13 @@ void o2n_reclaim_tick(void)
        pass now, whatever the free memory reads (the kernel's limit is what
        failed). */
     bool oom = __atomic_exchange_n(&g_o2n_commit.oom_want, 0, __ATOMIC_ACQ_REL) != 0;
-    if (!g_ready || (left >= RECLAIM_BELOW && !oom)) {
-        if (oom) {
-            __atomic_add_fetch(&g_o2n_commit.oom_empty, 1, __ATOMIC_RELEASE);
-        }
+    if (!oom && (!g_ready || left >= RECLAIM_BELOW)) {
         return;
     }
     u64 now = armGetSystemTick();
     /* Under RECLAIM_URGENT the 2 s spacing let a save's buffers take the
        rest before the next pass: then every RECLAIM_NOW_EVERY_NS, but only
-       while passes give back RECLAIM_NOW_WORTH or more (an urgent pass
-       prescans at the supervisor's priority, up to 1 GiB, so four a second
-       that find nothing would be the old periodic stutter again). */
+       while passes give back RECLAIM_NOW_WORTH or more. */
     uint64_t every = left < RECLAIM_URGENT && g_last_got >= RECLAIM_NOW_WORTH
                          ? RECLAIM_NOW_EVERY_NS
                          : RECLAIM_EVERY_NS;
@@ -999,7 +979,24 @@ void o2n_reclaim_tick(void)
     uint64_t passes0 = g_stat.passes, refused0 = g_stat.refused;
     uint32_t rc0 = g_stat.last_rc; /* kept for its log line, unless this pass sets one */
     g_stat.last_rc = 0;
-    uint64_t got = pass(want, left >= RECLAIM_URGENT && !oom, oom);
+    /* Ring the graphics service before any batch pauses the game threads.
+       Waiting for a GPU fence must also happen outside those pauses. */
+    uint64_t gpu_before = 0, gpu_total = 0, ticket = 0;
+    if (oom || left < RECLAIM_URGENT) {
+        ticket = o2n_nvn_range_reclaim_request(oom, &gpu_before);
+    }
+    uint64_t cpu_got = pass(want, left >= RECLAIM_URGENT && !oom, oom);
+    bool gpu_done = !ticket || o2n_nvn_range_reclaim_done(ticket, &gpu_total);
+    if (oom && cpu_got < RECLAIM_NOW_WORTH && !gpu_done) {
+        uint64_t start = armGetSystemTick();
+        while (!gpu_done && !o2n_gfx_stuck() &&
+               armTicksToNs(armGetSystemTick() - start) < RECLAIM_GPU_WAIT_NS) {
+            svcSleepThread(RECLAIM_GPU_POLL_NS);
+            gpu_done = o2n_nvn_range_reclaim_done(ticket, &gpu_total);
+        }
+    }
+    uint64_t gpu_got = ticket ? gpu_total - gpu_before : 0;
+    uint64_t got = cpu_got + gpu_got;
     bool cut = g_stat.last_rc != 0;
     if (!cut) {
         g_stat.last_rc = rc0;
@@ -1030,17 +1027,19 @@ void o2n_reclaim_tick(void)
            pass refused or cut short by a thread it could not pause says
            nothing. */
         bool ran = g_stat.passes != passes0 && g_stat.refused == refused0 && !cut;
-        if (!got && (ran || !g_o2n_commit.enabled)) {
+        if (!got && (gpu_done || o2n_gfx_stuck()) && (ran || !g_ready || !g_o2n_commit.enabled)) {
             __atomic_add_fetch(&g_o2n_commit.oom_empty, 1, __ATOMIC_RELEASE);
         }
     }
     if (got < (1ull << 20) && (g_stat.passes & (g_stat.passes - 1))) {
         return; /* little to say: logged at passes 1, 2, 4, 8, ... */
     }
-    O2N_INFO("memory reclaim: %lu MiB free, %lu MiB of zero pages given back (%lu runs so far: %lu "
+    O2N_INFO("memory reclaim: %lu MiB free, %lu MiB from CPU reclaim and %lu MiB from GPU blocks "
+             "(%lu zero-page runs so far: %lu "
              "kept by the kernel, %lu written meanwhile, %lu failed, %lu named by SVCs; %lu "
              "passes refused); longest pause %lu us",
-             (unsigned long)(left >> 20), (unsigned long)(got >> 20), (unsigned long)g_stat.runs,
+             (unsigned long)(left >> 20), (unsigned long)(cpu_got >> 20),
+             (unsigned long)(gpu_got >> 20), (unsigned long)g_stat.runs,
              (unsigned long)g_stat.busy, (unsigned long)g_stat.not_zero,
              (unsigned long)g_stat.failed, (unsigned long)g_stat.skipped,
              (unsigned long)g_stat.refused, (unsigned long)(g_stat.pause_ns_max / 1000));

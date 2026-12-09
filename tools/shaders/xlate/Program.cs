@@ -182,7 +182,7 @@ static class Program
     };
 
     // Bump when the front end changes generated code or binding metadata.
-    const int XLATE_FORMAT_VERSION = 1;
+    const int XLATE_FORMAT_VERSION = 2;
 
     static int Main(string[] args)
     {
@@ -194,7 +194,7 @@ static class Program
 
         if (args.Length == 1 && args[0] == "selftest")
         {
-            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run();
+            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run() | UboBindlessTest.Run();
         }
 
         if (args.Length is 1 or 2 && args[0] == "worker")

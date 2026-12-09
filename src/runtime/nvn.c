@@ -572,8 +572,10 @@ static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool 
        (nvn_priv.h NVN_SHADER_POOL_GPU). Fast Fusion, seen on hardware: a
        buffer address from a partial block named a shader's code, which then
        could not be keyed. The service thread gives the pool its address. */
-    NvnRange **win = (h->flags & NVN_POOL_SHADER_CODE) ? NULL
-                                                       : __atomic_load_n(&h->win, __ATOMIC_ACQUIRE);
+    /* The service must pin a retireable block before an address can escape
+       into game commands. Only permanent blocks take the lock-free lookup. */
+    NvnRange **win = (h->flags & NVN_POOL_SHADER_CODE) || nvn_range_retire_pool(h)
+                         ? NULL : __atomic_load_n(&h->win, __ATOMIC_ACQUIRE);
     uint64_t w0 = (uint64_t)off >> NVN_RANGE_SHIFT;
     if (win && w0 < h->nwin) {
         NvnRange *e = __atomic_load_n(&win[w0], __ATOMIC_ACQUIRE);
@@ -590,6 +592,15 @@ static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool 
 static uint64_t range_addr(const NvnPool *p, int64_t off, uint64_t size, bool standin)
 {
     return pool_host(p) ? slot_range_addr(p->slot, off, size, standin) : 0;
+}
+
+static void range_note_buffer(const NvnPool *p, int64_t off, uint64_t size)
+{
+    NvnPoolHost *h = pool_host(p);
+    if (h && off >= 0 && size && nvn_range_retire_pool(h)) {
+        NvnCall c = {.op = NC_RANGE, .a = {p->slot, (uint64_t)off, size, 0, NVN_RANGE_NOTE_BUFFER}};
+        rpc(&c);
+    }
 }
 
 /* For an address that goes to the GPU: as slot_range_addr, but in a shader
@@ -702,10 +713,8 @@ uint64_t g_nvn_addr_slow, g_nvn_addr_walks, g_nvn_addr_ticks;
 /* Whether a lies in a GPU mapping the runtime gave the game: a pool's
    whole-pool block (a virtual pool's range, a shader code pool's address)
    or one of its partial blocks. The index answers with a binary search;
-   the walk over every pool and its windows (thousands for a large pool)
-   is left for when it cannot. The index also holds partial blocks a larger
-   one replaced in the window index: they stay mapped until the pool goes,
-   so an address in one is still one the runtime gave. */
+   the walk over every pool and its blocks is left for when it cannot. The
+   index also holds partial blocks a larger one replaced in the window index. */
 static bool gpu_given(uint64_t a)
 {
     uint32_t slot = 0;
@@ -716,24 +725,24 @@ static bool gpu_given(uint64_t a)
     }
     __atomic_add_fetch(&g_nvn_addr_walks, 1, __ATOMIC_RELAXED);
     uint32_t top = __atomic_load_n(&g_pool_top, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < top; i++) {
+    bool found = false;
+    o2n_spin_lock(&g_nvn.lock);
+    for (uint32_t i = 0; i < top && !found; i++) {
         NvnPoolHost *h = &g_nvn.pools[i];
         if (!__atomic_load_n(&h->used, __ATOMIC_ACQUIRE)) {
             continue;
         }
         if (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 && h->gpu && a >= h->gpu &&
             a - h->gpu < h->size) {
-            return true;
+            found = true;
+            break;
         }
-        NvnRange **win = __atomic_load_n(&h->win, __ATOMIC_ACQUIRE);
-        for (uint32_t w = 0; win && w < h->nwin; w++) {
-            NvnRange *e = __atomic_load_n(&win[w], __ATOMIC_ACQUIRE);
-            if (e && a >= e->gpu && a - e->gpu < e->hi - e->lo) {
-                return true;
-            }
+        for (const NvnRange *e = h->ranges; e && !found; e = e->next) {
+            found = a >= e->gpu && a - e->gpu < e->hi - e->lo;
         }
     }
-    return false;
+    o2n_spin_unlock(&g_nvn.lock);
+    return found;
 }
 
 /* Whether pool memory shares a's 2 MiB (or, above the map, lies there). */
@@ -1653,7 +1662,7 @@ static void raw_summary(bool final)
  * tried any more. Textures shaders may store to or the video decoder writes
  * get no pending pages. */
 
-#define NOCPU_MAX 4096u
+#define NOCPU_MAX 16384u
 #define NOCPU_PEND_MAX 512u
 #define NOCPU_PEND_WORDS 8192u    /* 64-bit words of page bits: 512 Ki pages */
 #define NOCPU_PEND_SWEEPS 4096u   /* submits a texture with no new data is probed */
@@ -2784,6 +2793,7 @@ static bool nvnBufferInitialize(NvnBuf *buf, const NvnBufBuilder *b)
     buf->pool = b->pool;
     buf->off = b->off;
     buf->size = b->size;
+    range_note_buffer(b->pool, b->off, b->size);
     NvnCensus *k = nvn_census(b->pool);
     __atomic_fetch_add(&k->buf, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&k->buf_bytes, (uint64_t)b->size, __ATOMIC_RELAXED);
@@ -3276,7 +3286,8 @@ static void nvnTextureFinalize(NvnTex *t)
            commands recorded earlier and frees native image storage after GPU use. */
         NvnCall c = {.op = NC_TEX_FINI, .a = {t->slot}};
         bool native = h && h->native_mb;
-        if (h && !post(&c, NULL, 0, 4) && rpc(&c) != 0 && !native) {
+        bool counted = h && t->pool && nvn_range_retire_pool(pool_host(t->pool));
+        if (h && !post(&c, NULL, 0, 4) && rpc(&c) != 0 && !native && !counted) {
             h->ok = 0;
             __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
         }
@@ -4761,6 +4772,7 @@ static void nvnCommandBufferAddCommandMemory(O2nNvnCmd *c, const NvnPool *p, int
     }
     NvnPoolHost *h = pool_host(p);
     if (h && !__atomic_load_n(&h->cmdmem, __ATOMIC_RELAXED)) {
+        range_note_buffer(p, off, n);
         __atomic_store_n(&h->cmdmem, true, __ATOMIC_RELAXED);
     }
     o2n_nvn_cmd_add_command(c, p->mem + off, n);
@@ -5901,6 +5913,44 @@ static void nvnCommandBufferUpdateUniformBuffer(O2nNvnCmd *c, uint64_t ubo, size
         r->reserved = 0;
         o2n_memcpy(r->data, d + done, k);
     }
+}
+
+static void push_constants(O2nNvnCmd *c, bool compute, uint32_t index, ptrdiff_t offset,
+                           size_t size, const void *data)
+{
+    if (index != 0) {
+        ONCE("NVN: push constants use unsupported index %u; skipped", index);
+        return;
+    }
+    if (offset < 0 || (size_t)offset > O2N_PUSH_CONST_SIZE ||
+        size > O2N_PUSH_CONST_SIZE - (size_t)offset) {
+        ONCE("NVN: push constants outside their bank (offset %ld, 0x%lx bytes); skipped",
+             (long)offset, (unsigned long)size);
+        return;
+    }
+    if (!data || !size) {
+        return;
+    }
+    RecPushConst *r = o2n_nvn_cmd_put(c, OP_PUSH_CONST, sizeof(*r) + (uint32_t)size);
+    if (r) {
+        r->compute = compute;
+        r->off = (uint32_t)offset;
+        r->size = (uint32_t)size;
+        r->reserved = 0;
+        o2n_memcpy(r->data, data, size);
+    }
+}
+
+static void nvnCommandBufferPushGraphicsConstants(O2nNvnCmd *c, uint32_t index, ptrdiff_t offset,
+                                                 size_t size, const void *data)
+{
+    push_constants(c, false, index, offset, size, data);
+}
+
+static void nvnCommandBufferPushComputeConstants(O2nNvnCmd *c, uint32_t index, ptrdiff_t offset,
+                                                size_t size, const void *data)
+{
+    push_constants(c, true, index, offset, size, data);
 }
 
 static void resolve(O2nNvnCmd *c, const NvnTex *s, const NvnView *sv, const NvnTex *d,
@@ -7077,9 +7127,7 @@ static void nvnCommandBufferEvaluateDlss(O2nNvnCmd *c, NvnDlssNet *n, const NvnD
     X(nvnCommandBufferMultiDrawMeshTasksIndirect, S2_MESH) \
     X(nvnCommandBufferMultiDrawMeshTasksIndirectCount, S2_MESH) \
     X(nvnCommandBufferOverrideSubtileSize, S2_DTM) \
-    X(nvnCommandBufferPushComputeConstants, S2_S2U) \
     X(nvnCommandBufferPushComputeConstantsDeferred, S2_S2U) \
-    X(nvnCommandBufferPushGraphicsConstants, S2_S2U) \
     X(nvnCommandBufferPushGraphicsConstantsDeferred, S2_S2U) \
     X(nvnCommandBufferRelocateAccelerationStructure, S2_RT) \
     X(nvnCommandBufferResetDeviceMessageBuffer, S2_DEVCMD) \

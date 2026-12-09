@@ -24,6 +24,7 @@
 #include "o2n/spanset.h"
 #include "o2n/spin.h"
 #include "o2n/upscale.h"
+#include "nvn_range.h"
 
 /* One title had more than 2048 pools alive at once in a 4-player match. */
 #define NVN_MAX_POOLS O2N_NVN_MAX_POOLS
@@ -34,6 +35,7 @@
 #define NVN_TEX_BLOCKS 64 /* 65536 textures */
 #define NVN_PROG_BLOCK 1024
 #define NVN_PROG_BLOCKS 32 /* 32768 programs */
+#define O2N_PUSH_CONST_SIZE 0x400u
 
 /* RPC deadline for ordinary service-thread work; waits poll in slices. */
 #define NVN_RPC_MS 20000u
@@ -96,6 +98,7 @@ enum {
     OP_MULTI_DRAW_COUNT, /* nvnCommandBufferMultiDraw{Arrays,Elements}IndirectCount */
     OP_SEP_TEXTURE, /* nvnCommandBufferBindSeparateTexture(s): RecHandle */
     OP_SEP_SAMPLER, /* nvnCommandBufferBindSeparateSampler(s): RecHandle */
+    OP_PUSH_CONST,  /* nvnCommandBufferPush{Graphics,Compute}Constants: RecPushConst */
     OP_COUNT
 };
 
@@ -208,6 +211,11 @@ typedef struct {
 } RecUpdateUbo;
 
 typedef struct {
+    uint32_t compute, off, size, reserved;
+    uint8_t data[];
+} RecPushConst;
+
+typedef struct {
     RecTarget src, dst;
 } RecResolve;
 
@@ -287,8 +295,7 @@ typedef struct {
    are larger than a Switch 1 has memory (a 3.5 GB one in one game), and the
    GPU needs memory behind every byte it maps, so only the windows that
    textures, buffers and descriptor pools use get mapped. lo and hi are pool
-   offsets, multiples of the window (NVN_RANGE_SHIFT) or the pool's end. */
-#define NVN_RANGE_SHIFT 21 /* 2 MiB */
+   offsets; a block can cover whole windows or just the backing chunks. */
 /* Shader code pools get no whole-pool block: the game's code never runs, so
    their address only names shaders (o2n_nvn_gpu_to_cpu reads the code
    through the CPU). It lies outside the GPU's 40-bit space, so it never
@@ -306,11 +313,15 @@ typedef struct {
    blocks of a shader code pool instead of its made-up address. */
 #define NVN_RANGE_STANDIN 1u
 #define NVN_RANGE_DATA 2u
+#define NVN_RANGE_NOTE_BUFFER 4u /* record buffer storage without mapping it */
+#define NVN_RANGE_FENCE_NS 2000000LL
 typedef struct NvnRange {
     uint64_t lo, hi;
     DkMemBlock mb;
     uint64_t gpu;
     bool image; /* has deko3d's image mappings (textures can use it) */
+    bool keep_data; /* packaged, display, video or buffer image storage */
+    O2nNvnRangeUsers users;
     struct NvnXImg *ximg; /* else image mappings of the runtime's own, at the first texture */
     struct NvnRange *next;
 } NvnRange;
@@ -324,17 +335,21 @@ typedef struct {
     uint64_t gpu;
     uint32_t state;  /* 0 no block yet, 1 block (or a shader code pool's address), 2 failed */
     uint32_t serial;
-    /* Partial blocks. win[i] is the largest block that covers window i, or
-       NULL; ranges lists every block (for teardown). */
+    /* Partial blocks. win[i] caches the largest block touching window i.
+       ranges lists every block. g_nvn.lock protects list publication and
+       teardown from the game threads' GPU address fallback. */
     NvnRange *ranges;
     NvnRange **win;
     uint32_t nwin;
     uint32_t nranges;
-    uint64_t range_bytes;
-    uint64_t win_bytes; /* windows with a block (range_bytes counts overlaps twice) */
+    uint64_t range_bytes; /* bytes in partial GPU mappings, including any overlaps */
     uint64_t *seen;     /* shader code pools: 256-byte units of keyed code (NC_SHADER_SEEN) */
     uint64_t dropped;   /* bytes given back from it with their data (keyed shader code, discard pool) */
     uint64_t gb_bytes;  /* bytes given back when it was made (o2n/giveback.h; service thread) */
+    uint64_t *range_gb; /* initially given-back whole chunks, service thread */
+    uint64_t *range_buf; /* same chunk indices as range_gb, service thread */
+    bool range_buf_all; /* couldn't allocate the bitmap; pin every block */
+    bool range_failed; /* a partial block's teardown did not complete */
     /* Pool offsets that span the levels textures left out (texture_size),
        given back with their data; 0, 0: none (service thread). */
     uint64_t cut_lo, cut_hi;
@@ -353,6 +368,13 @@ typedef struct {
     uint32_t alias;
     uint64_t alias_off;
 } NvnPoolHost;
+
+static inline bool nvn_range_retire_pool(const NvnPoolHost *h)
+{
+    return h && (h->flags & NVN_POOL_CPU_NO_ACCESS) &&
+           !(h->flags & (NVN_POOL_PHYSICAL | NVN_POOL_VIRTUAL | NVN_POOL_SHADER_CODE)) &&
+           __atomic_load_n(&h->gb_bytes, __ATOMIC_ACQUIRE);
+}
 
 /* What the game puts in its pools (diagnostics: o2n_nvn_mem_status). Index:
    the pool's slot, or 0 for slots from NVN_CENSUS_POOLS on. The texture
@@ -496,6 +518,10 @@ typedef struct {
        has had (nvn_dk.c tex_init), so a record that names the slot can tell
        when the slot has been given to another texture since. */
     uint32_t gen;
+    uint32_t pool_serial;
+    bool range_ref; /* counted until tex_free, including time in g_tex_keep */
+    uint32_t fini_frame;
+    uint64_t fini_tick;
     DkMemBlock native_mb;
     uint32_t native_pool, native_slot, native_gen;
     bool native_bgr;
@@ -589,6 +615,11 @@ typedef struct {
        changed since that stage's part of the queue's block was last brought
        up to date (nvn_dk.c c2_stage); empty when c2_lo >= c2_hi. */
     uint16_t c2_lo[6], c2_hi[6];
+    /* Bank 24 is shared by the graphics stages, with a separate compute bank.
+       The dirty graphics range is aligned to the words uploaded by deko3d. */
+    _Alignas(uint32_t) uint8_t push_gfx[O2N_PUSH_CONST_SIZE];
+    uint8_t push_cs[O2N_PUSH_CONST_SIZE];
+    uint16_t push_gfx_lo, push_gfx_hi;
     /* Per deko3d graphics stage: the program slot bound there (NVN binds a
        program for the stages of a mask, so each stage can come from another
        program), 0 none. */
@@ -645,6 +676,7 @@ typedef struct {
        depth target, then the colour targets): the put-back after a texture
        clear leaves out a target whose slot holds another texture now. */
     uint32_t last_rt_gen[9];
+    uint64_t last_rt_gpu[9]; /* storage backing the targets still bound on the GPU */
     DkScissor sc0;
     /* The bound depth/stencil state (have_ds: one was bound since the
        queue was made) and whether the depth bounds test is on, for
@@ -671,6 +703,7 @@ typedef struct {
        since its last barrier that waits for it, and the bits of the game
        barriers since that work. Service thread. */
     bool cs_open;
+    bool cs_img_open; /* image dispatch pending a compute wait on this queue */
     uint32_t cs_bits;
     uint64_t cs_keys[8]; /* the open stretch's distinct compute shaders (the first 8) */
     uint8_t cs_nkeys;
@@ -917,7 +950,7 @@ bool o2n_nvn_pool_cpu_cached(uint32_t flags);
 struct NvnXImg;
 struct NvnXImg *o2n_nvn_ximg_create(uint32_t slot, DkMemBlock mb, uint8_t *cpu, uint64_t size,
                                     uint32_t flags);
-void o2n_nvn_ximg_destroy(struct NvnXImg *x);
+bool o2n_nvn_ximg_destroy(struct NvnXImg *x);
 const char *o2n_nvn_ximg_find(const struct NvnXImg *x, uint64_t addr, uint64_t *off, bool near);
 /* Logs the page kind changes in depth mappings over GPU address addr's
    page, newest first (the GPU fault report). */
@@ -1000,6 +1033,8 @@ static inline DkImageFormat nvn_window_raw_format(uint32_t nvn_format)
     }
 }
 void o2n_up_failed(void);
+/* A bounded drain for retirement of game-owned image storage. */
+bool o2n_up_range_idle(void);
 /* Scene upscaler (scene_upscale, nvn_dk.c scene_stretch) and FXAA
    (scene_fxaa: FXAA on the scene first, then the upscale, mode O2N_UP_NONE
    a bilinear pass), service thread. o2n_up_scene_ready: mode (with fxaa)

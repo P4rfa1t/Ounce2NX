@@ -95,8 +95,9 @@ PARTS = [
      {"libnx.txt": LIC + "libnx.txt"}, ""),
     ("deko3d", "pacman:deko3d", "Zlib", "https://github.com/devkitPro/deko3d", ("settings", "runtime"),
      {"deko3d.txt": "third_party/deko3d/LICENSE"},
-     "The runtime builds dk_cmdbuf.cpp and maxwell/gpu_3d_zcull.cpp itself, changed by "
-     "third_party/deko3d/o2n-deko3d.patch and o2n-deko3d-zcull.patch."),
+     "The runtime builds dk_cmdbuf.cpp, maxwell/gpu_3d_zcull.cpp and maxwell/tic_generate.cpp "
+     "with the corresponding patches in third_party/deko3d (o2n-deko3d.patch, "
+     "o2n-deko3d-zcull.patch and o2n-deko3d-tic.patch)."),
     ("newlib with devkitPro's libsysbase", "newlib", "BSD-style (see the texts)",
      "https://sourceware.org/newlib/ and https://github.com/devkitPro/buildscripts",
      ("settings", "runtime"),

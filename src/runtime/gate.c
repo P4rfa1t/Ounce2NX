@@ -1478,8 +1478,9 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
     }
     case 0x08: { /* CreateThread */
         int32_t core = (int32_t)r[5];
+        int32_t prio = (int32_t)in[4];
         if (core >= 3) {
-            r[5] = (uint32_t)o2n_gate_fold_core(core, (int32_t)in[4], g_o2n_gate.main_core,
+            r[5] = (uint32_t)o2n_gate_fold_core(core, prio, g_o2n_gate.main_core,
                                                g_o2n_gate.main_prio);
         }
         o2n_svc_invoke(r, 0x08);
@@ -1504,11 +1505,15 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
                 how = R_SUCCEEDED(svcSetThreadCoreMask((Handle)r[1], -3, O2N_APP_CORES))
                           ? " (any core)"
                           : " (any core refused)";
+            } else if (core >= 3) {
+                uint64_t mask = o2n_gate_fold_mask(prio, g_o2n_gate.main_core, g_o2n_gate.main_prio);
+                how = R_SUCCEEDED(svcSetThreadCoreMask((Handle)r[1], -3, mask))
+                          ? " (folded, mask widened)"
+                          : " (folded, wider mask refused)";
             }
         }
         O2N_INFO("game thread: entry %s prio %d core %d%s -> 0x%x handle 0x%x id %lu", entry,
-                 (int32_t)in[4], core, how, (uint32_t)r[0], (uint32_t)r[1],
-                 (unsigned long)tid);
+                 prio, core, how, (uint32_t)r[0], (uint32_t)r[1], (unsigned long)tid);
         break;
     }
     case 0x0A: { /* ExitThread does not return. */
@@ -1548,8 +1553,8 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
             if (R_FAILED(svcGetThreadCoreMask(&current_core, &current_mask, (Handle)in[0]))) {
                 current_mask = 0;
             }
-        } else if (fold) {
-            svcGetThreadPriority(&prio, (Handle)in[0]);
+        } else if (fold && R_FAILED(svcGetThreadPriority(&prio, (Handle)in[0]))) {
+            prio = -1;
         }
         affinity = o2n_gate_adapt_affinity(affinity, g_o2n_gate.scale_ticks, current_mask, prio,
                                            g_o2n_gate.main_core, g_o2n_gate.main_prio);

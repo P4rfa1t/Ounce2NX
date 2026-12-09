@@ -34,6 +34,7 @@ APP_TITLE   := Ounce2NX game runtime
 # for the GPU fault report (nvn_dk.c).
 # Keep libnx's VI session from startup and open its window only on demand.
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
+                 -Wl,--wrap=nvGpuChannelKickoff -Wl,--wrap=nvGpuChannelAppendEntry \
                  -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=__nx_win_init -Wl,--wrap=__nx_win_exit
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
@@ -220,6 +221,17 @@ o2n_dk_zcull.o: o2n_dk_zcull.cpp
 OFILES      += o2n_dk_zcull.o
 $(OUTPUT).elf: o2n_dk_zcull.o
 -include o2n_dk_zcull.d
+# deko3d's texture image control block (maxwell/tic_generate.cpp, the
+# library's tic_generate.o) with cubemap face offsets from o2n-deko3d-tic.patch.
+o2n_dk_tic.cpp: $(DK_DIR)/source/maxwell/tic_generate.cpp $(DK_DIR)/o2n-deko3d-tic.patch
+	@echo o2n-deko3d-tic.patch
+	@patch -s --fuzz=0 --no-backup-if-mismatch -r - -o $@ $< $(DK_DIR)/o2n-deko3d-tic.patch
+o2n_dk_tic.o: o2n_dk_tic.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -I$(DK_DIR)/source/maxwell -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_tic.o
+$(OUTPUT).elf: o2n_dk_tic.o
+-include o2n_dk_tic.d
 endif
 
 %.bin.o %_bin.h : %.bin

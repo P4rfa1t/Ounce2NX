@@ -1,17 +1,20 @@
 # Ounce2NX development handoff
 
-Snapshot as of 2026-12-09. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+Snapshot as of 2026-12-10. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
 
 ## Repository and build snapshot
 
 | Item | Status at handoff |
 | --- | --- |
-| Branch, HEAD and version | `main` at `dc6ee34`, matching the local `origin/main` ref. Source version `0.1.3` in `include/o2n/version.h` |
-| Ready to commit and push to `origin/main` | Fine-grained GPU timeout diagnostics in `src/runtime/nvn.c`, `src/runtime/nvn_dk.c`, `src/runtime/nvn_priv.h`, `src/runtime/nvn_fault.h` and `tests/test_nvn_fault.c`. The `uam` `CFGIterator` epilogue fix is in `tools/shaders/uam/o2n-uam.patch`, `tools/shaders/uam/changes.json` (ID `77016ace85149b0c`) and `tests/test_shader_perf.py`. This handoff records the verification. |
+| Branch, HEAD and version | `main` at `6386453`, matching the local `origin/main` ref. Source version `0.1.3` in `include/o2n/version.h` |
+| Latest Switch runtime (v7) | `build/o2n-game.nso` is 1,204,750 bytes. GNU build ID `966d8b6bd9fb5d34edb7925576c69abda042bd5f` (log prefix `966d8b6bd9fb5d34`). SHA-256 `52456bd55120f2765c76dc55cace703b0210050946c8284ae61b673084517877`. Built from the working tree in devkitA64 Docker with `uam-kind = o2n`. |
+| Fire Emblem NSP (v7) | `Fire Emblem Fortunes Weave.nsp` is 1,332,952 bytes. SHA-256 `6ddc075ec7714e17b2b8cd4ed8420d0e747dfe25bf2990d5ba6ba16cfe0f2700`. The pack receipt matches the v7 runtime SHA-256. See [v6 hardware findings and v7](#v6-hardware-findings-and-v7) for the DBI transfer status. |
+| Last verified Switch 1 run (v6) | GNU build ID `a77eb479f190f1d0b3889f19278d51483f48e61a` (log prefix `a77eb479f190f1d0`). The 1,204,464-byte NSO had SHA-256 `da430c0baa1e9579e70481e6b2f55fda6fc0a46b1c5a4958f1d65df5de98cc18`. |
 | Remotes | `origin` is `https://github.com/P4rfa1t/Ounce2NX.git`. `upstream` is `https://github.com/traumzip/Ounce2NX.git` |
 | Local PR branches | `pr/fix-bindless-txq-size` and `pr/shader-perf` |
 | Runtime for earlier timeout reproductions | Build `b4bdd27d05d501d1` corresponds to the runtime source in `0270305`, with `uam-kind = o2n`. The local NSO was 1,180,135 bytes and its verified SHA-256 was `61ee010e00c0fa59134cc93ffa830275c71baa77dd9ede2710d79153b0e4b9b2`. Both Switch logs identify that runtime by build ID |
 | Diagnostic runtime tested on Switch 1 | GNU build ID `f46e19e1090a8853cbbed0bdd9d4dedb25cdc57a` (log prefix `f46e19e1090a8853`). The 1,194,411-byte `build/o2n-game.nso` has SHA-256 `d6963b1d4254d1f88c436c64f524bf6dbf0452a55f185a125ef542c563839fe3`. Built from the uncommitted diagnostics on `dc6ee34` with `uam-kind = o2n` |
+| Earlier runtime with tight mip mappings | The NSO was 1,195,064 bytes. GNU build ID `b61a092d7b459703f2128d551d5093a664c1c4f3`, SHA-256 `5afdc4f64ea06047285f82b35fd5751966425de47f792fedd43cfdf5824e727d`. Built in devkitA64 Docker with `uam-kind = o2n` and the Linux compiler stamped `9e21c614a274679b`. |
 | Upstream release | [Author's GBAtemp release thread](https://gbatemp.net/threads/release-ounce2nx-play-your-switch-2-game-dumps-natively-on-a-switch-1.687303/) |
 
 GitHub links for checking remote status. [Repository](https://github.com/P4rfa1t/Ounce2NX) · [Tags](https://github.com/P4rfa1t/Ounce2NX/tags) · [Releases](https://github.com/P4rfa1t/Ounce2NX/releases) · [Open issues](https://github.com/P4rfa1t/Ounce2NX/issues?q=is%3Aissue+is%3Aopen) · [Open pull requests](https://github.com/P4rfa1t/Ounce2NX/pulls?q=is%3Apr+is%3Aopen)
@@ -34,6 +37,7 @@ GitHub links for checking remote status. [Repository](https://github.com/P4rfa1t
 | `0270305` | Harden runtime, add VP9 native bridge, fix startup flash, and bracket GPU faults |
 | `1146fca` | Populate all NACP language slots in game wrapper |
 | `dc6ee34` | Update development guidelines and handoff for the runtime changes |
+| `7022266`, `96ed2e9`, `6386453` | Add GPU timeout diagnostics, fix the `uam` `CFGIterator` epilogue, and record the game UBO texture binding findings |
 
 ## Recent runtime and wrapper changes (0270305, 1146fca)
 
@@ -92,18 +96,86 @@ The `nv50_ir_graph.cpp` fix in `tools/shaders/uam/o2n-uam.patch` restores the ep
 
 On Switch 1, deploying the minimal 10,048-byte `shaders.fix.pack` containing the rebuilt `04865110b5bd18b8` (SHA-256 `88e84ce525d33fca769175507aec6538b189bf651541662402b37ecd393f0b5c`) eliminated the post-dialogue timeout. The game passed dialogue and ran for 3,000+ frames into 3D scenes and the world map with zero GPU timeouts and zero deko3d errors.
 
-### Active 3D and world-map rendering blocker
+### 3D and world-map rendering fix pending Switch 1 verification
 
 Switch 1 screenshots show crisp, full-color 2D UI and portraits, dark 3D character silhouettes over a black background, and incorrect world-map textures. The map shows a black-and-white noise or foam texture and an orange 6×3 particle cloud flipbook sheet.
 
-Shader metadata and TGSI show that 1,945 shaders use 23,303 constant-offset texture bindings from game UBOs in `cbuf_slot` 4, 5, 6, 7, 11, 14, 15 and 16. `o2n_xlate` emits regular `layout(binding = N) uniform sampler2D` or `samplerCube` declarations (`DCL SAMP[N]` in TGSI). The `bound = t.get("cbuf_slot", -1) < 0` check in `tools/host/o2n_shpack.py` treats every `cbuf_slot >= 0` entry as bindless and skips packing its sampler binding. `nvn_dk.c` therefore leaves those sampler slots unbound for the draw. Shaders sample zero descriptors, which leaves the 3D background and lighting black, or stale descriptors from earlier draws, which produce textures such as the foam and cloud sheet.
+The original shader metadata and TGSI showed 23,303 regular sampler bindings from game UBOs across 1,945 shaders. The affected banks were 4, 5, 6, 7, 11, 14, 15 and 16. The packer skipped those bindings because the runtime can bind regular samplers from NVN's bank-2 driver table. The draws therefore read zero descriptors or descriptors left over from earlier draws.
+
+The Windows translator now emits native bindless pool handles for game UBO reads, including handles encoded directly in Ampere texture instructions. Translator output version 2 invalidates older translation caches. All 22 sampled Fire Emblem shaders translated and compiled with patched uam. `04865110b5bd18b8` and `c38fb87f76956273` each have zero residual non-pool UBO sampler bindings and retain their original bank-2 bindings 0, 1 and 2. A synthetic compute shader confirmed that a handle loaded through compute's uniform address table is read from the original SSBO.
 
 From about frame 2,700 in the same run with `texture_size = 512`, `MapPhysicalMemory(204800 KiB)` calls failed with `0x10801` as free memory fell to about 41 MiB. Reclaim subsequently stabilized free memory around 130 MiB.
 
+### Post-world-map allocation failure
+
+The latest Switch 1 report for `f46e19e1090a8853` with `shaders.fix.pack` found zero GPU timeouts across 3,000–4,200 frames. Around frame 2,246, both 200 MiB physical allocations failed after their reclaim waits. The log reported 554 MiB of mip levels left out, 239 MiB returned and 295 MiB pinned by GPU blocks.
+
+The runtime now maps kept mip chains in partial GPU blocks aligned to the backing chunk, with a 64 KiB minimum. Adjacent textures and buffers use tight blocks if their normal windows intersect a recorded cut or would recommit extra memory. Reclaim checks every overlapping block, and the GPU address fallback covers all partial blocks in a window. The boot mip self-test now copies from a cut texture mapped in one chunk of a larger pool. WSL2 C11 checks passed for `test_nvn_range`, `test_nvn_fault`, `test_nvn_cmd_cb` and `test_log_and_nvn_info`. The Docker build and runtime license map check passed.
+
+### Physical RAM exhaustion after skipping dialogue
+
+The hardware report for `6f88bcb19b1bf45a` verified the cubemap TIC and folded affinity fixes. Skipping dialogue increased the game's mapped physical memory by 472 MiB to 4,440 MiB. Process use reached 3,276 of 3,285 MiB with 0–12 MiB free. Eight physical maps failed with `0x10801` and 128 consecutive nvdrv submissions failed with `0xd5c`. The game aborted at `sdk+0x1a5500` with `0x2f5e02`. Pool 4 held 584 MiB in partial GPU blocks and retired none. Earlier runs also recorded reuse of discarded finalized-pool data. The log reports that loss when a later pool or texture reads it.
+
+Pool buffer reservations now mark exact 64 KiB physical chunks in a lazy bitmap. The graphics service can evict finalized partial-pool textures after four frames or one second, or after one frame or 100 ms under pressure. A failed map permits a forced pass if the urgent pass returns no physical bytes. Eviction checks bound render targets and waits for GPU fences. Retirement removes GPU block lookups and image mappings before returning whole originally empty chunks that no remaining block or live pool shares. The service logs evicted textures, retired blocks and recovered KiB.
+
+The supervisor rings the graphics service before pausing game threads for CPU reclaim. For an OOM pass that returns less than 32 MiB from CPU reclaim, it waits up to 150 ms for GPU progress and counts returned GPU bytes before marking the pass empty. Partial GPU block creation can retry after urgent reclaim with the requested span protected. The CPU-inaccessible texture table holds 16,384 entries. Its linked BSS symbol grew from 96 to 384 KiB, an increase of 288 KiB.
+
+The Fire Emblem ZBIC `main` NSO shows that `main+0x18102a4` and `main+0x18102b4` build the 3840×2160 pair. The constructor stores it in globals at `main+0x6467f0` and `main+0x6467f8`. `main+0x648098` and `main+0x64809c` load those globals for the two swapchain textures. `main+0x5e06c` loads the descriptor size for their texture builder, `main+0x5e19c` reloads the loop count after initialization, and `main+0x5e324` passes the texture array to the window builder. The other texture constructor reads the descriptor at `main+0x53e8c` and `main+0x53ea0`. `main+0x54058` follows the texture initialization call. One caller at `main+0x647514` uses the global dimensions. The nearby calls at `main+0x6475a8` and `main+0x647640` build their descriptors from renderer fields.
+
+The present wrapper at `main+0x5d1c8` passes the window and a texture index to `nvnQueuePresentTexture`. The crop calls at `main+0x6498f0` and `main+0x64991c` select dimensions from two renderer field pairs. The DLSS output builder at `main+0x1913c10` takes dimensions from its own descriptor. The existing sites at `main+0xaa97ac` through `main+0xaa97cc` build and store the separate profile-5 1280×720 output and 640×360 render sizes. The disassembly did not establish that the viewport, crop and DLSS dimensions would follow a 720p allocation across all four targets. The render-size patch file and installed `game.ini` were left as they were.
+
+### Graphics and compute push constants
+
+The packer now retains bank 24 bindings for existing DKSH modules. The runtime records inline graphics and compute pushes for index 0, replays partial writes into separate 1 KiB banks per queue, and binds them at the slots declared in the pack. Graphics stages share one command-ordered block. Compute uploads use the shared constant ring and invalidate cached bindings on wrap. Repack the affected modules with their binding JSON to add bank 24 metadata.
+
+The packer regression and native GCC checks passed, including a host harness with mocked deko3d calls for recording, replay, graphics uploads, and compute ring reuse. The latest Switch runtime build includes the bank 24 changes. Hardware verification is pending.
+
+### deko3d cubemap face views
+
+The runtime builds `o2n_dk_tic.o` from deko3d 0.5.0's TIC generator with `o2n-deko3d-tic.patch`. The patch applies the view's `layerOffset` to the descriptor address for a 2D view of a cubemap face. The NVN startup check `dk_tic_check` compares the TIC addresses for faces 0 and 2 of a 16×16 cubemap. A native GCC harness with stubbed memory and layout calls confirmed that the original generator aliases face 0 and the patched one passes the check.
+
+The Docker build applied the patch and compiled the replacement. The linker map shows `o2n_dk_tic.o` provides `dkImageDescriptorInitialize` and excludes `libdeko3d.a(tic_generate.o)`. The runtime map license check passed. The hardware run of `6f88bcb19b1bf45a` verified the TIC fix.
+
+### Horizon OS single-core thread starvation
+
+`o2n_gate_fold_mask` lets workers folded from Switch 2-only cores run on multiple Switch 1 application cores, addressing starvation when equal-priority workers share a single core. The default mask uses the spare cores for equal, higher, or unknown worker priorities and all application cores for known lower-priority workers. The SVC gate uses it for folded `CreateThread` affinity and `SetThreadCoreMask` requests. The C11 affinity regression passed in WSL2. The hardware run of `6f88bcb19b1bf45a` verified the battle transition.
+
+### v5 hardware findings and Step 2
+
+The v5 `last.log` read back from Switch 1 identifies runtime `3d4771ef9307964d`. The pool 4 overhaul retired more than 600 MiB of churned render targets. The game reached full 3D combat and 7,618 presents before a data abort.
+
+Step 1 is deployed on `s10001`. `shaders.fix.pack` contains the 21 shaders reported in `shader-images.txt` rebuilt with their bound `R11G11B10Float`, `RGBA16Float` and `R16Float` formats. The pack is 162,600 bytes and `shaders-warm.txt` is 17,404 bytes with 916 shader entries. Pre- and post-transfer SD readbacks of both files and the 68-byte `settings.ini` match by SHA-256. The settings readback confirms `texture_size = 512`.
+
+| v5 observation | Step 2 change |
+| --- | --- |
+| `O2nGbKeep` returned 48 MiB of finalized-pool data. Later pool reuse read zeros in 45 textures. | Reclaim falls back to `O2nGbKeep` only after a failed map and an uninterrupted zero-yield CPU pass. It stops requesting fallback batches when one returns memory. |
+| At 0–10 MiB free, a CPU prescan read 753 MiB across 2,357 memory queries and yielded zero. Core 0 frame spikes reached 230–242 ms. | Track CPU zero-page yield separately from GPU and finalized-pool bytes. After a yield below 32 MiB, prescan at priority `0x3B` on application cores `0x7`, even for urgent passes. Keep the urgent batch pause schedule. |
+| Nine texture initializations took 1,013–1,033 ms with no reclaim progress. | Retry `o2n_gb_back` immediately when reclaim returns memory. Bound failed-map polling to nine 5 ms waits and skip the second `gpu_commit` when GPU reclaim returns zero. |
+| Eight 510–796-entry submissions with flags `0x104` failed with `0xd5c` at about 486 MiB free. One present call took 559 ms. | Submit at most 256 entries at a time, route waiting to the first chunk and fence output to the last, and use scratch fence storage on earlier chunks. Retry `0xd5c` at 2 ms intervals with 16 retries per kickoff. Libnx 4.12.0 maps the logged result to `LibnxNvidiaError_Timeout`. If a chunk fails after earlier chunks landed, compact the pending entries so libnx can submit the remaining commands without replaying the accepted prefix. |
+
+DBI installed Step 2 through `5: SD Card install` (`s10005`). A readback of the 1,332,952-byte base NSP from `4: Installed games` (`s10004`) matched every PFS0 entry name and all three NCA payloads byte-for-byte against the packaged NSP. DBI's exported NSP has its own container SHA-256 `fc4755bd9f92fb3c824b7ef39d482e464d170c8a92df2d5d80c714a96af99afb`. The v6 run below verified Step 2 in gameplay.
+
+### v6 hardware findings and v7
+
+The v6 `last.log` from Switch 1 identifies runtime `a77eb479f190f1d0`. It recorded 20,381 presents with zero `0xd5c` errors, zero one-second `NC_TEX_INIT` freezes and 28 frames at or above 200 ms. Retirement freed 1,378.5 MiB across 1,168 GPU blocks. The game loaded 20 of the 21 shaders in `shaders.fix.pack`.
+
+| v6 observation | v7 runtime change |
+| --- | --- |
+| At log lines 1936–1943, fragment shaders `d3e4e8759508cdf9` and `22e1069408ac5b9e` read unbound bank 7 for the Volcano Eruption particle alpha fade. Stale constants could turn the blend alpha into NaN or a large value, producing opaque black quads or a white HDR blast. | Bind a single lazily allocated 64 KiB zero-initialized block for empty game UBO and storage slots, including storage bindings sourced from a UBO. Both bindings use the existing graphics bind cache and preserve missing-slot logs. |
+| Log lines 1321–1933 show unordered image dispatches, including successive `ff282a018acabdf9` HDR mip passes and a draw after `6f7220a5132ba132` with only a fragment wait. | Track outstanding image dispatches per queue. Before the next image dispatch or draw, emit `DkBarrier_Full` with `DkInvalidateFlags_Image` when a compute-waiting barrier is missing. Game ordering diagnostics still run, and SSBO-only dispatches add no wait. An existing game compute wait also invalidates the image cache when an image dispatch is pending. |
+| At frame 20,380 the chapter transition added about 215 MiB in `0x21` pools. Log line 16327 shows 1,046 MiB of larger mip levels omitted, 533 MiB returned and 183 MiB of whole chunks still pinned. `MapPhysicalMemory` and pool 4 recommits later failed with `0x10801` at 0–2 MiB free. | Use 256 KiB windows in CPU-inaccessible, non-virtual, non-shader pools with `texture_size` enabled and no `range_gb`. Cut textures keep their 64 KiB chunk alignment in this game. The 2 MiB lookup slots still cache one covering block, with a service-thread range-list lookup on a miss. |
+
+The Docker deko3d 0.5.0 header at `libnx/include/deko3d.h` defines full ordering and image cache invalidation independently. The implementation prevents command prefetch across a full wait and treats L2 writeback and system-memory invalidation as separate operations. The new automatic wait uses image invalidation for GPU consumers on the same queue. [deko3d barrier implementation](https://github.com/devkitPro/deko3d/blob/v0.5.0/source/maxwell/gpu_base.cpp#L49)
+
+The GPU span index now holds 8,192 entries with 96 KiB more static storage and retains binary-search reads. The host tests fill the index, find and remove the last span, and show that an earlier 256 KiB block leaves 11 full neighboring mip chunks available for giveback in the regression case. The v6 `nvdrv` status near the transition showed about 20 MiB available in the existing 24 MiB transfer memory. The smaller windows can increase the number of live GPU mappings, so measure driver usage and the pinned-mip total on the v7 replay.
+
+DBI installed the v7 NSP through `s10005`. After MTP reconnected, the base NSP exported through `s10004` matched all three packaged PFS0 entry names and NCA payloads byte-for-byte. The 1,332,952-byte DBI export has SHA-256 `782d4bc588cb5d7d5eed14247756c141c84566b5b3b59f9790d833c5375b9766`.
+
+Pre- and post-install reads from `s10001` matched byte-for-byte for `settings.ini`, `shaders.fix.pack` and `shaders-warm.txt`. The settings specify `texture_size = 512` and the fix pack is 162,600 bytes. The warm file preserves the 17,404-byte prefix containing the original 916 entries, followed by 273 entries that v6 appended before the v7 install. The full 22,045-byte file has SHA-256 `18b8f1ec7ea00acd36d915602acb9a2818d67a66c5f566aa930cfcaafa454284`.
+
 ## Immediate next steps
 
-1. Fix constant-offset game-UBO texture handles (`cbuf_slot >= 3`) in `o2n_xlate` and `third_party/ryujinx-shader` by emitting true bindless GLSL with `GL_ARB_bindless_texture` and reading handles from the bound game UBO `fp_cN`, or bind the handles in the runtime. Rebuild affected shaders into `shaders.fix.pack` or `shaders.pack` and verify 3D scene and world-map rendering on Switch 1.
-2. Rebuild Linux `o2n-uam` and the runtime as needed once the shader pipeline stabilizes. Revisit the late-run 200 MiB `MapPhysicalMemory` spikes and the perceived duration of the startup black screen.
+Launch the installed v7 Fire Emblem wrapper and confirm runtime log ID `966d8b6bd9fb5d34`. Replay Volcano Eruption and the chapter transition past frame 20,380, then check the blast, rotated smoke billboards, frame pacing, `nvdrv` status and how many cut mip chunks remain pinned.
 
 ## Main workflows
 
@@ -186,21 +258,21 @@ The matrix records the latest reported local checks and the earlier release CI r
 
 | Check | Coverage | Status at handoff |
 | --- | --- | --- |
-| `make check-public`, `scripts/check-public-tree.sh` | Scan the public tree. The hook uses the same script | Passed in WSL2 Ubuntu |
+| `make check-public` and `git diff --check` | Scan the public tree and check patch whitespace | Passed in WSL2 Ubuntu for the current working tree |
 | `py -3 -I -B scripts/check-i18n.py` / `make check-i18n` | Check translation keys, placeholders and literal lookup calls | Both UIs passed with both languages. Earlier desktop checks also matched the copied Borealis resources and project JSON to their sources |
-| `py -3 -I -B -m unittest discover -s tests` | Seven modules covering Windows host tools, MTP, shader, movie, NUP, ZBIC and split RomFS workflows | 121 tests passed for the `uam` fix, including the early-return epilogue regression |
-| Affected `tests/test_*.c` files | Build with `gcc -std=c11 -Wall -Wextra -Werror` and run with the needed project sources | `test_nvn_fault`, `test_nvn_cmd_cb` and `test_log_and_nvn_info` passed |
-| `make -B -C app FRONT=game -j1` | Rebuild `build/o2n-game.nso`, template NPDM and linker map | Passed in devkitA64 Docker with `uam-kind = o2n`. Upcaler DKSH headers and objects passed. |
-| `make check-cave` | Assemble with devkitA64 and compare generated patch INI files | The earlier local run found nine public `.s` files and required the missing `aarch64-none-elf-as` |
+| `py -3 -I -B -m unittest discover -s tests` | Seven modules covering Windows host tools, MTP, shader, movie, NUP, ZBIC and split RomFS workflows | All 122 tests passed |
+| Standalone host C11 tests | Build with `gcc -std=c11 -Wall -Wextra -Werror` and run with the needed project sources | Seven passed for v7 in WSL2. These covered NVN range, retirement, kickoff, fault reporting and command buffers, plus logging and NVN info and gate affinity. The Python suite also passed its RomFS C fixture. |
+| `make -C app FRONT=game` and `scripts/check-build-id.py` | Build the runtime and verify the ID the boot log reads | Passed for `966d8b6bd9fb5d34` in devkitA64 Docker. Patched uam ID `9e21c614a274679b` and `uam-kind = o2n`. `o2n_dk_tic.o` owns `dkImageDescriptorInitialize` and the map excludes `tic_generate.o`. |
+| `make check-cave` | Assemble with devkitA64 and compare generated patch INI files | All nine public cave sources matched in Docker |
 | `external/xlate/o2n_xlate selftest` or `external/xlate/o2n_xlate.exe selftest` | Half-precision lane folding, all 256 PLOP3 truth tables and operand constraints | The Windows translator passed in the portable ZIP smoke test |
-| `python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map` | Check that the license inventory covers every statically linked library | Passed for the diagnostic Docker build and in the earlier GitHub Actions `switch` job |
+| `python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map` | Check that the license inventory covers every statically linked library | Passed for `966d8b6bd9fb5d34` |
 | `scripts/test-appimage.sh <AppImage>` | Unpack and install with an isolated temporary HOME and PATH, then check tools, licenses, Python dependencies, selftest, a DKSH sample, the uam ID and shared libraries | Passed in the GitHub Actions `appimage` job. Verify window behavior separately |
 | `python3 -I scripts/test-windows-bundle.py <Windows ZIP>` | Check installation, PE imports, licenses, doctor and tools in an isolated directory | Passed with the built Switch NSO and NRO in the GitHub Actions `windows` job |
 | `python3 -I tools/shaders/o2n_uamcheck.py <old-uam> <new-uam> <work-dir>` | Compare output from two uam versions to find shaders missed by the `changes.json` rules | Zero misses in a 300-shader sample for `77016ace85149b0c` |
 | `python3 -I tools/engine/o2n_engine.py --repo . doctor` | Report the current checkout's tools, payload and prerequisites for each step | Passed in the isolated installation of the Windows portable ZIP |
-| `git diff --check`, byte inspection, `py -3 -I -B` and `bash -n` | Check UTF-8 without BOM, LF, final newlines, whitespace and changed Python, JSON, YAML and Bash syntax | Diff and byte checks passed for the diagnostic changes |
+| Byte inspection and `python3 -I -B` with `ast.parse` | Check UTF-8 without BOM, LF, final newlines, whitespace and changed Python syntax | Passed for all seven v7 task files and all modified Python files in the working tree |
 | `boot_stop=selftest` / `boot_stop=map` | On Switch 1, stop after the synthetic CPU self-test or at the end of mapping to isolate startup problems | Available for targeted hardware checks |
-| `src/runtime/selftest.c`, `commit_boot.c`, `nvn_selftest.c` and `nvn_cstest.c` | Verify rewriting, mapping and the SVC gate, lazy memory fault recovery, NVN and compute shaders on hardware. Additional self-tests cover upscaling and YUV | The latest game run passed dialogue and ran for 3,000+ frames. See [Switch 1 hardware status](#switch-1-hardware-status) for the active rendering blocker |
+| `src/runtime/selftest.c`, `commit_boot.c`, `nvn_selftest.c` and `nvn_cstest.c` | Verify rewriting, mapping and the SVC gate, lazy memory fault recovery, NVN and compute shaders on hardware. Additional self-tests cover upscaling and YUV | v6 reached 20,381 presents. The installed v7 runtime is awaiting the Switch 1 gameplay replay. |
 | `O2N_LANG`, `O2N_UI_SCRIPT` and `O2N_UI_SHOTS` | Start the desktop UIs, verify the language, take screenshots and exit | Both Windows apps exited normally in `en-US` and `zh-Hans`. In isolated directories, both apps saved `zh-Hans` through the UI and restored it on restart from `desktop.ini` and `ui.ini` |
 
 The release workflow, `.github/workflows/release.yml`, runs manually or when a `v*` tag is pushed. The `switch` job builds the runtime and NRO in a devkitA64 container and checks patched uam and linker map license coverage. The `linux` job builds the Linux x86-64 toolkit. The `appimage` job builds and tests the AppImage on Ubuntu 22.04, with additional smoke tests on Debian 12, Fedora 41 and Arch. The `windows` job reuses the `switch` artifacts, builds the native tools and GUI in UCRT64, produces the toolkit and portable ZIP, and runs smoke tests. A tag run collects the artifacts from both platforms and creates a draft release. Manual run 47878644765 for `bb9c6c2` passed `switch`, `linux`, `appimage` and `windows` with the built Switch NSO and NRO. The `release` job was skipped as expected for `workflow_dispatch`. [GitHub Actions run 47878644765](https://github.com/P4rfa1t/Ounce2NX/actions/runs/47878644765)
@@ -212,5 +284,5 @@ The release workflow, `.github/workflows/release.yml`, runs manually or when a `
 - **FAT32 splitting and overlay precedence.** Large files in loose RomFS go in `<name>.o2n-parts/` with parts named `0`, `1` and so on. Each part is 4,294,901,760 bytes, and the final part may be shorter. Packed RomFS images use `romfs.o2n-img/manifest.ini` and the image chunks it describes. Keep that manifest and its chunks together when syncing. Shader packs use `shaders.pack` and `shaders.<n>.pack`, with a default split threshold of 3,584 MiB. `shaders.fix.pack` takes precedence over the main pack. A stale patch pack can override newer modules after a pack update.
 - **Display and native video.** Keep the boot console lazy and reuse the swapchain only when the VI layer, dimensions and image count match. Native video uploads can be sampled across queues, so keep the per-queue image cache invalidation keyed to `g_native_tex_ver`.
 - **Licenses and the public tree.** Both UIs use the MIT-licensed `src/borealis_notify/` to replace the GPL-3.0 notification manager. The standalone GPL-2.0 `hacBrewPack` links against Mbed TLS 2.16.12 and ships with the corresponding source. Release symbol ceilings are glibc 2.35 and `GLIBCXX_3.4.30`. `o2n-uam` must never link against `jemalloc`. The public-tree check rejects keys, game data, game icons, logs, specific private or generated directories, files larger than 4 MiB, machine-specific user paths and game `title_id` values outside allowed locations. See `scripts/check-public-tree.sh` and the [licenses guide](docs/licences.md).
-- **Outdated documentation.** `third_party/deko3d/README.md` still mentions the removed `make check`/`check-build` targets. The header of `fetch-pfd.sh` incorrectly names bootstrap as the caller. The GUI build and packaging scripts call it. Use the root `Makefile`, the scripts and the release workflow to determine the current entry points.
+- **Outdated documentation.** The header of `fetch-pfd.sh` incorrectly names bootstrap as the caller. The GUI build and packaging scripts call it. Use the root `Makefile`, the scripts and the release workflow to determine the current entry points.
 - **WSL2 memory and cross-drive performance.** Large shader builds use both memory and disk bandwidth. Keep dumps and work directories on the WSL2 Linux file system when possible. If a build runs out of memory, check the WSL2 memory limit and build parallelism. Adjust `O2N_SHADER_JOBS` and `O2N_SHADER_MEM_GIB` as needed, and restart WSL if required after changing its settings.

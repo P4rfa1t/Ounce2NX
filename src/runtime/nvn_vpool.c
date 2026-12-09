@@ -207,12 +207,13 @@ uint32_t o2n_nvn_vpool_reserve(uint32_t slot)
     return 0;
 }
 
-static void unmap_at(uint64_t gpu)
+static bool unmap_at(uint64_t gpu)
 {
     Result rc = nvAddressSpaceUnmap(g_as, gpu);
     if (R_FAILED(rc)) {
         O2N_ERR("NVN: unmapping GPU pages at 0x%lx failed: 0x%x", (unsigned long)gpu, rc);
     }
+    return R_SUCCEEDED(rc);
 }
 
 static void run_unmap(NvnPoolHost *v, struct NvnVPool *vp, uint32_t i)
@@ -1062,22 +1063,24 @@ const char *o2n_nvn_ximg_find(const struct NvnXImg *x, uint64_t addr, uint64_t *
     return name;
 }
 
-void o2n_nvn_ximg_destroy(struct NvnXImg *x)
+bool o2n_nvn_ximg_destroy(struct NvnXImg *x)
 {
     if (!x) {
-        return;
+        return true;
     }
+    bool ok = true;
     for (int i = 0; i < XIMG_MAPS; i++) {
         uint64_t g = ximg_gpu(x, i);
-        if (g && g_as) {
+        if (g) {
             o2n_nvn_gone_note(0, g, x->size);
-            unmap_at(g);
+            ok &= g_as && unmap_at(g);
         }
     }
     if (x->own) {
         nvMapClose(&x->map);
     }
     free(x);
+    return ok;
 }
 
 /* Page kind changes in depth mappings, the newest last (the GPU fault

@@ -28,6 +28,11 @@ The code changes are listed below.
 
 Marked `Ounce2NX:` in the code.
 
+- `Translation/Optimizations/BindlessElimination.cs` and
+  `BindlessToArray.cs` keep sampled handles from game uniform buffers as
+  native bindless pool accesses. NVN's bank-2 driver table still supplies
+  bound samplers. `Instructions/InstEmitAmpereMem.cs` also uses the pool
+  when an immediate texture instruction names a handle in a game buffer.
 - `CodeGen/Glsl/Instructions/InstGen.cs`: a negation is written in
   parentheses. Its node adds none and neither does its parent, so
   `x * -(y)` came out as `x * 0 - y` and a ternary source as

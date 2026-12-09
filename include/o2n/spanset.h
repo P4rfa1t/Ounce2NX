@@ -13,7 +13,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define O2N_SPANSET_CAP 4096u
+#define O2N_SPANSET_CAP 8192u /* headroom for 256 KiB texture-pool windows */
 
 typedef struct {
     uint64_t lo, hi; /* [lo, hi) */
@@ -34,6 +34,8 @@ typedef struct {
 bool o2n_spanset_add(O2nSpanSet *s, uint64_t lo, uint64_t hi, uint32_t tag);
 /* The writer. Takes out every span with tag; returns how many. */
 uint32_t o2n_spanset_drop(O2nSpanSet *s, uint32_t tag);
+/* The writer. Removes the single span with this start and tag. */
+bool o2n_spanset_remove(O2nSpanSet *s, uint64_t lo, uint32_t tag);
 /* Any thread. 1: a span holds a (*tag its tag), 0: none does, -1: no answer
    (the writer was at work for every try, or lost is set). */
 int o2n_spanset_find(const O2nSpanSet *s, uint64_t a, uint32_t *tag);

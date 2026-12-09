@@ -31,11 +31,9 @@ void o2n_reclaim_own(void);
    reclaim mark (and the last pass is not too recent). */
 void o2n_reclaim_tick(void);
 
-/* A pass now, for at least want bytes, from any runtime thread (the NVN
-   service before it refuses GPU memory). failed: a map has failed or is
-   refused without enough, so data finalized pools left that the game used
-   again may go too (last). Returns
-   the bytes given back. Rate limited; never on a game thread. */
+/* A pass now, aiming for want bytes, from a runtime thread. After a failed
+   map, if no zero pages were found, it may also reclaim some finalized-pool
+   data with no observed reuse. Returns the bytes given back. Rate limited. */
 uint64_t o2n_reclaim_now(uint64_t want, bool failed);
 
 /* Service thread: give back whole, all-zero lazy chunks in this range.

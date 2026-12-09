@@ -915,6 +915,24 @@ void o2n_up_failed(void)
     g_up.ready = false;
 }
 
+bool o2n_up_range_idle(void)
+{
+    if (g_up.stuck) {
+        return false;
+    }
+    if (!g_up.q) {
+        return true;
+    }
+    if (dkQueueIsInErrorState(g_up.q)) {
+        return false;
+    }
+    DkFence fence;
+    dkQueueSignalFence(g_up.q, &fence, true);
+    dkQueueFlush(g_up.q);
+    return dkFenceWait(&fence, NVN_RANGE_FENCE_NS) == DkResult_Success &&
+           !dkQueueIsInErrorState(g_up.q);
+}
+
 bool o2n_up_present(uint32_t mode, const DkFence *before, const DkImage *src,
                     uint32_t src_nvn_format, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop,
                     const DkImage *target, uint32_t target_w, uint32_t target_h, O2nUpRect dst,

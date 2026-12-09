@@ -142,11 +142,11 @@ uint64_t o2n_gb_forget(O2nGiveback *g, uint64_t addr, uint64_t size);
    again over memory whose data had been given back). So the memory of a
    finalized pool the CPU could not touch stays as it is, and its whole
    chunks that are not given back are noted here in runs, each with a hash of
-   its bytes. Only a reclaim that must find memory gives a run back
-   (o2n_gb_reclaim_kept): oldest first, if no live pool covers it, no SVC
-   holds it and its bytes are unchanged, and data a pool was made over again
-   before (reused) only for a map that failed. Not thread safe, except where
-   a function says atomics: the runtime holds a lock around these. */
+   its bytes. After a failed map, a pass that found no zero pages can give
+   these runs back (o2n_gb_reclaim_kept). It checks the oldest runs first
+   and preserves data that changed, that a live pool or SVC holds, or that
+   a later pool already reused. The runtime holds a lock except for the
+   operations documented as atomic. */
 #define O2N_GB_KEEP_MAX 2048u
 #define O2N_GB_KEEP_RUN (16u * O2N_GB_CHUNK) /* bytes of a run at most */
 

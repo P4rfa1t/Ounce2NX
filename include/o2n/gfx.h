@@ -282,6 +282,13 @@ uint32_t o2n_nvn_window_flush(void *ctx);
    game has not presented for a second, presents its last picture again with
    the status strip and a stall banner. Cheap when there is nothing to do. */
 void o2n_nvn_idle(void);
+/* Supervisor, with the game running. Returns a ticket (0 if unavailable)
+   and a baseline for the total bytes retired by the graphics service. */
+uint64_t o2n_nvn_range_reclaim_request(bool oom, uint64_t *before);
+/* Returns the running byte total even if the requested pass is still pending. */
+bool o2n_nvn_range_reclaim_done(uint64_t ticket, uint64_t *total);
+/* Graphics service thread between calls. True if reclaim needs another poll. */
+bool o2n_nvn_range_reclaim_tick(void);
 /* The graphics service thread's handle (0 before it starts). */
 uint32_t o2n_gfx_service_handle(void);
 

@@ -1382,6 +1382,18 @@ def reference_pack(entries, scratch):
 
 
 class ShaderPackTests(unittest.TestCase):
+    def test_push_constant_bank_is_packed(self):
+        cbufs = [{"binding": i + 1, "slot": slot} for i, slot in enumerate((18, 19, 24, 25))]
+        cbufs.append({"binding": sp.MAX_BUF, "slot": 24})
+        self.assertEqual(sp.buffers(cbufs), ([(1, 18), (3, 24)], 3))
+        for stage in ("ps", "cs"):
+            with self.subTest(stage=stage):
+                dksh = module(stage)
+                blob, _, _ = sp.entry({"stage": stage, "cbufs": cbufs}, dksh)
+                self.assertEqual(blob[1], 2)
+                self.assertEqual(blob[8:12], bytes((1, 18, 3, 24)))
+                self.assertEqual(sp.entry_dksh(blob), dksh)
+
     def test_pack_and_fix_pack_match_reference_bytes_and_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -85,6 +85,21 @@ uint32_t o2n_spanset_drop(O2nSpanSet *s, uint32_t tag)
     return n - out;
 }
 
+bool o2n_spanset_remove(O2nSpanSet *s, uint64_t lo, uint32_t tag)
+{
+    uint32_t at = upper(s->e, s->n, lo);
+    if (!at || s->e[at - 1].lo != lo || s->e[at - 1].tag != tag) {
+        return false;
+    }
+    w_begin(s);
+    for (uint32_t i = at; i < s->n; i++) {
+        put(&s->e[i - 1], &s->e[i]);
+    }
+    ST(&s->n, s->n - 1);
+    w_end(s);
+    return true;
+}
+
 int o2n_spanset_find(const O2nSpanSet *s, uint64_t a, uint32_t *tag)
 {
     for (int t = 0; t < 8; t++) {

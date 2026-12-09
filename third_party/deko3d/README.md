@@ -1,14 +1,15 @@
-# deko3d command buffer and zcull size (two fixes)
+# deko3d command buffer, zcull size, and cubemap views (three fixes)
 
-`source/dk_cmdbuf.cpp` and `source/maxwell/gpu_3d_zcull.cpp` of deko3d 0.5.0
-(upstream tag `v0.5.0`, commit `5cc144d`) and the private headers they
-include, unmodified, plus `o2n-deko3d.patch` and `o2n-deko3d-zcull.patch`,
-which the build applies. Upstream:
+This directory contains unmodified copies of `source/dk_cmdbuf.cpp`,
+`source/maxwell/gpu_3d_zcull.cpp`, `source/maxwell/tic_generate.cpp`, and
+their private headers from deko3d 0.5.0 (tag `v0.5.0`, commit `5cc144d`).
+The build applies `o2n-deko3d.patch`, `o2n-deko3d-zcull.patch`, and
+`o2n-deko3d-tic.patch`. Upstream:
 <https://github.com/devkitPro/deko3d>. License: zlib, see `LICENSE`. The
 runtime links the rest of deko3d from devkitPro's `deko3d` package (0.5.0),
 which `scripts/bootstrap.sh` checks for.
 
-## The fix
+## The command buffer clear fix
 
 A command buffer keeps its control commands (fence waits and signals, the
 GPU command list entries, and every compute dispatch's shader, buffers and
@@ -41,16 +42,29 @@ bits of the layer size (the same two words otherwise).
 `gpu_3d_zcull.o`; only the depth target bind reads it. The runtime's NVN
 start-up calls it for 8192x8192 (log: `zcull size check passed`).
 
+## The cubemap view TIC fix
+
+deko3d 0.5.0 ignores `layerOffset` when calculating the address in the
+texture image control block (TIC) for a 2D view of a cubemap. Every face view
+therefore points to face 0. A compute pass that writes each face through a
+load/store view overwrites face 0 six times and leaves the other faces
+uninitialized. `o2n-deko3d-tic.patch` makes `dkImageDescriptorInitialize`
+advance the cubemap address by the face offset times the layer size. At NVN
+startup, the runtime checks that the addresses for faces 0 and 2 of a
+16x16 cubemap differ by one third of the image size. On success, it logs
+`cubemap view TIC check passed`.
+
 ## How it is built
 
 `app/Makefile` applies `o2n-deko3d.patch` to `source/dk_cmdbuf.cpp` with
 `patch --fuzz=0` into the build directory, compiles the result with the
 flags of deko3d's own release build into `o2n_dk_cmdbuf.o`, and links it
 ahead of `-ldeko3d`. It defines every symbol of the library's `dk_cmdbuf.o`,
-so the linker never takes that member; `make check` (`check-build`) checks
-the link map for that. `o2n-deko3d-zcull.patch` and `gpu_3d_zcull.cpp` go
-the same way into `o2n_dk_zcull.o`, in place of `gpu_3d_zcull.o`. The object layout comes from these 0.5.0 headers, as
-the library's does: `CmdBuf::clear()` compiled from the unpatched file is
+so the linker never takes that member. `o2n-deko3d-zcull.patch` and
+`gpu_3d_zcull.cpp` go the same way into `o2n_dk_zcull.o`, in place of
+`gpu_3d_zcull.o`. `o2n-deko3d-tic.patch` and `tic_generate.cpp` build
+`o2n_dk_tic.o` in place of `tic_generate.o`. The object layout matches the
+library's 0.5.0 headers. `CmdBuf::clear()` compiled from the unpatched file is
 the same code as the library's (built with devkitA64's GCC 13.2; ours is
 newer). The runtime's NVN start-up (`src/runtime/nvn_dk.c`) checks the fix:
 three rounds of control commands over several chunks, each followed by a
@@ -64,16 +78,16 @@ git clone --depth 1 --branch v0.5.0 https://github.com/devkitPro/deko3d
 cd deko3d
 for f in dk_cmdbuf.cpp dk_cmdbuf.h dk_ctrlcmd.h dk_memblock.h dk_private.h \
          cmdbuf_writer.h maxwell/command.h maxwell/helpers.h \
-         maxwell/gpu_3d_zcull.cpp dk_device.h codesegmgr.h maxwell/image_formats.h; do
+         maxwell/gpu_3d_zcull.cpp dk_device.h codesegmgr.h maxwell/image_formats.h \
+         dk_image.h dk_image_descriptor.h maxwell/texture_image_control_block.h \
+         maxwell/tic_generate.cpp; do
     cp source/$f <Ounce2NX>/third_party/deko3d/source/$f
 done
 cp LICENSE <Ounce2NX>/third_party/deko3d/LICENSE
 ```
 
-The header list is what `aarch64-none-elf-g++ -M` gives for
-`source/dk_cmdbuf.cpp` and `source/maxwell/gpu_3d_zcull.cpp` (`include/deko3d.h` comes from the installed
-package, which is the same file). For a newer deko3d, check that its
-`CmdBuf::clear()` still needs the fix, refresh the patch with
-`diff -u a/source/dk_cmdbuf.cpp b/source/dk_cmdbuf.cpp`, and update the
-installed package to the same version: the copied file and the library must
-come from one release.
+Use `aarch64-none-elf-g++ -M` to check the headers included by the three
+source files. `include/deko3d.h` comes from the installed package. For a
+newer deko3d, check which fixes still apply, regenerate the corresponding
+patches with `diff -u`, and update the installed package to the same version
+as the copied sources and headers.

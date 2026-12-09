@@ -134,14 +134,16 @@ def slot_of(handle, base, limit):
 
 # Uniform pairs name the hardware constant bank (include/o2n/nvn_pack.h): 0 the
 # driver's, 1 the shader's own constants, 2 the driver's texture handle tables,
-# 3 + s the game's uniform slot s < 16.
+# 3 + s the game's uniform slot s < 16, and 24 the game's push constants.
 CBUF_BANKS = 3 + 16
+CBUF_PUSH = 24
 
 
 def buffers(lst):
     """The {binding, bank} pairs the runtime can bind, and how many it cannot."""
     ok = [(c["binding"], c["slot"]) for c in lst
-          if 0 <= c.get("binding", -1) < MAX_BUF and 0 <= c.get("slot", -1) < CBUF_BANKS]
+          if 0 <= c.get("binding", -1) < MAX_BUF
+          and (0 <= c.get("slot", -1) < CBUF_BANKS or c.get("slot") == CBUF_PUSH)]
     return ok, len(lst) - len(ok)
 
 
