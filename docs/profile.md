@@ -68,8 +68,10 @@ Everything else goes to the console in `game.ini` (`sdftp.py push-ini`, no
 new title needed):
 
 - memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`;
-- settings defaults: `render`, `dynamic_floor`, `texture_size` and the
-  like, as in `config/settings.ini.example`;
+- settings defaults: `render`, `dynamic_floor` and other keys listed in
+  `config/settings.ini.example`, including `texture_size = full | 2048 | 1024 | 512 | 256`.
+  A numeric texture limit drops larger mip levels from eligible textures to save memory.
+  The player's `settings.ini` can override this default.
 - patches, options, scene sizes, shader swaps and GPU switches.
 
 The profiles in `games/` show them in use, each with a comment.

@@ -64,7 +64,7 @@ void o2n_config_defaults(O2nConfig *cfg)
     cfg->video_capture = false;
 }
 
-const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT] = {2048, 1024, 512};
+const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT] = {2048, 1024, 512, 256};
 
 /* "full" (0) or one of o2n_texture_sizes; false otherwise. */
 static bool parse_texture_size(const char *v, uint32_t *out)

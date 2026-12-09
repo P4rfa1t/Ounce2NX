@@ -32,6 +32,9 @@ render = 1280x720
 # on: lower the 3D scene, as far as dynamic_floor, to hold fps_limit.
 dynamic = on
 dynamic_floor = 640x360
+# full | 2048 | 1024 | 512 | 256: cap the longest side of eligible textures
+# by leaving out larger mip levels. Without the line, use the game default.
+# texture_size = full
 # Not in the settings app. 720: the console scales the 1280x720 picture to
 # the TV when docked; 1080: the runtime stretches it to 1920x1080 itself.
 # docked_output = 720

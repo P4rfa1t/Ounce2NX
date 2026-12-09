@@ -700,14 +700,14 @@ def read_size_default(path, key):
 
 
 def read_texture_size(path):
-    """The profile's 'texture_size = full|2048|1024|512' value, or None."""
+    """The profile's 'texture_size = full|2048|1024|512|256' value, or None."""
     lines = read_key_lines(path, "texture_size")
     if not lines:
         return None
     at, v = lines[-1]
     v = v.strip()
-    if v not in ("full", "2048", "1024", "512"):
-        die("%s: texture_size must be full, 2048, 1024 or 512" % at)
+    if v not in ("full", "2048", "1024", "512", "256"):
+        die("%s: texture_size must be full, 2048, 1024, 512 or 256" % at)
     return v
 
 

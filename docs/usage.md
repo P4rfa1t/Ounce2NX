@@ -238,7 +238,7 @@ The settings are saved per game in
 | `fps_limit` | `off`, `20` to `60` | the highest frame rate (default 30) |
 | `dynamic` | `off`, `on` | lower the resolution when the game cannot hold the limit |
 | `dynamic_floor` | a size below `render` | how far dynamic resolution may go |
-| `texture_size` | `full`, `2048`, `1024`, `512` | the largest texture size; smaller saves memory |
+| `texture_size` | `full`, `2048`, `1024`, `512`, `256` | the longest side of eligible textures in pixels. Smaller limits save memory by dropping larger mip levels |
 | `option` | `<name> on` or `<name> off` | one of the game's options |
 | `overlay` | `off`, `on` | a status strip at the bottom of the screen |
 | `video_capture` | `off`, `on` | allow video recording (sets 96 MiB aside) |

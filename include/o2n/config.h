@@ -71,8 +71,8 @@
    (full) or one of these. Larger textures with a mip chain are drawn from
    their first level that fits, and the memory of the levels above it is
    given back (nvn.c tex_cut). */
-#define O2N_TEXTURE_SIZE_COUNT 3u
-extern const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT]; /* 2048, 1024, 512 */
+#define O2N_TEXTURE_SIZE_COUNT 4u
+extern const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT]; /* 2048, 1024, 512, 256 */
 /* The recording buffer an application hands am (libnx, switchbrew: 0x6000000). */
 #define O2N_VIDEO_CAPTURE_BYTES 0x6000000ull
 
@@ -126,7 +126,7 @@ typedef struct {
     bool dynamic;
     uint16_t floor_w, floor_h;
     bool floor_set;
-    /* texture_size = full|2048|1024|512: the largest texture side drawn
+    /* texture_size = full|2048|1024|512|256: the largest texture side drawn
        (0: full detail). texture_size_set: it came from the file (or the
        settings app); until then o2n_config_game_defaults takes the
        profile's (O2nGameInfo texture_size). */
@@ -481,7 +481,7 @@ typedef struct {
     uint32_t max_aniso;
     uint32_t max_aniso_bad_line;
     uint8_t max_aniso_opt[O2N_OPTION_MAX];
-    /* texture_size = full | 2048 | 1024 | 512: the Texture size setting's
+    /* texture_size = full | 2048 | 1024 | 512 | 256: the Texture size setting's
        default for this game (0: full). An invalid line sets
        texture_size_bad_line; the boot refuses. */
     uint32_t texture_size;

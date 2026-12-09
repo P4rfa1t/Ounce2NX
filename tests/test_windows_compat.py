@@ -35,6 +35,18 @@ class TemporaryTreeTests(unittest.TestCase):
         self.root = Path(tree.name)
 
 
+class TextureSizeTests(TemporaryTreeTests):
+    def test_game_ini_includes_256_texture_size(self):
+        profile = self.root / "profile.ini"
+        profile.write_text("name = Test game\nfolder = test-game\n"
+                           "title_id = 1\ntexture_size = 256\n", encoding="utf-8")
+        sdftp = o2n_engine.script("sdftp", "sdftp.py")
+        with redirect_stdout(StringIO()):
+            folder, game_ini = sdftp.ini_text(str(profile))
+        self.assertEqual(folder, "test-game")
+        self.assertIn(b"texture_size = 256", game_ini.splitlines())
+
+
 class PackNacpTests(TemporaryTreeTests):
     def test_fix_nacp_fills_empty_language_entries_and_preserves_save_sizes(self):
         packer = o2n_engine.script("pack_game", "pack-game.py")
