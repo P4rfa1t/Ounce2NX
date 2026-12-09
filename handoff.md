@@ -6,11 +6,12 @@ Snapshot as of 2026-12-09. Read [AGENTS.md](AGENTS.md) for development rules and
 
 | Item | Status at handoff |
 | --- | --- |
-| Branch, HEAD and version | `main` at `1146fca`, following `0270305`. The `AGENTS.md` and `handoff.md` update is the next commit. Source version `0.1.3` in `include/o2n/version.h` |
+| Branch, HEAD and version | `main` at `dc6ee34`, matching the local `origin/main` ref. Source version `0.1.3` in `include/o2n/version.h` |
+| Ready to commit and push to `origin/main` | Fine-grained GPU timeout diagnostics in `src/runtime/nvn.c`, `src/runtime/nvn_dk.c`, `src/runtime/nvn_priv.h`, `src/runtime/nvn_fault.h` and `tests/test_nvn_fault.c`. The `uam` `CFGIterator` epilogue fix is in `tools/shaders/uam/o2n-uam.patch`, `tools/shaders/uam/changes.json` (ID `77016ace85149b0c`) and `tests/test_shader_perf.py`. This handoff records the verification. |
 | Remotes | `origin` is `https://github.com/P4rfa1t/Ounce2NX.git`. `upstream` is `https://github.com/traumzip/Ounce2NX.git` |
 | Local PR branches | `pr/fix-bindless-txq-size` and `pr/shader-perf` |
-| Latest compiled and deployed runtime | Build `b4bdd27d05d501d1` corresponds to the runtime source in `0270305`, with `uam-kind = o2n`. Reported SHA-256 of `build/o2n-game.nso` is `61ee010e00c0fa59134cc93ffa830275c71baa77dd9ede2710d79153b0e4b9b2` |
-| Deployment | The build report records the runtime packed into the game NSP, synced to the Windows portable bundle and installed on Switch via DBI MTP. The diagnostic repro is pending |
+| Runtime for earlier timeout reproductions | Build `b4bdd27d05d501d1` corresponds to the runtime source in `0270305`, with `uam-kind = o2n`. The local NSO was 1,180,135 bytes and its verified SHA-256 was `61ee010e00c0fa59134cc93ffa830275c71baa77dd9ede2710d79153b0e4b9b2`. Both Switch logs identify that runtime by build ID |
+| Diagnostic runtime tested on Switch 1 | GNU build ID `f46e19e1090a8853cbbed0bdd9d4dedb25cdc57a` (log prefix `f46e19e1090a8853`). The 1,194,411-byte `build/o2n-game.nso` has SHA-256 `d6963b1d4254d1f88c436c64f524bf6dbf0452a55f185a125ef542c563839fe3`. Built from the uncommitted diagnostics on `dc6ee34` with `uam-kind = o2n` |
 | Upstream release | [Author's GBAtemp release thread](https://gbatemp.net/threads/release-ounce2nx-play-your-switch-2-game-dumps-natively-on-a-switch-1.687303/) |
 
 GitHub links for checking remote status. [Repository](https://github.com/P4rfa1t/Ounce2NX) · [Tags](https://github.com/P4rfa1t/Ounce2NX/tags) · [Releases](https://github.com/P4rfa1t/Ounce2NX/releases) · [Open issues](https://github.com/P4rfa1t/Ounce2NX/issues?q=is%3Aissue+is%3Aopen) · [Open pull requests](https://github.com/P4rfa1t/Ounce2NX/pulls?q=is%3Apr+is%3Aopen)
@@ -32,6 +33,7 @@ GitHub links for checking remote status. [Repository](https://github.com/P4rfa1t
 | `365b767` | Translated `PACGA` using QARMA5-64 |
 | `0270305` | Harden runtime, add VP9 native bridge, fix startup flash, and bracket GPU faults |
 | `1146fca` | Populate all NACP language slots in game wrapper |
+| `dc6ee34` | Update development guidelines and handoff for the runtime changes |
 
 ## Recent runtime and wrapper changes (0270305, 1146fca)
 
@@ -50,7 +52,7 @@ The runtime changes landed in `0270305` and the wrapper language change landed i
 
 ### Local untracked workspace files
 
-Only the three local WIP profile directories `games/fire-emblem-fortune-s-weave/`, `games/pragmata/` and `games/the-legend-of-zelda-ocarina-of-time/` remain untracked. Leave them unstaged and out of runtime commits unless their inclusion is intended.
+The three local WIP profile directories `games/fire-emblem-fortune-s-weave/`, `games/pragmata/` and `games/the-legend-of-zelda-ocarina-of-time/` remain untracked. Leave them unstaged and out of runtime commits unless their inclusion is intended.
 
 ## Switch 1 hardware status
 
@@ -76,27 +78,32 @@ Measured startup times were comparable before and after the flash fix.
 | `rtld` to present 64 | 9.35 s | 9.41 s |
 | `rtld` to present 512 | 24.66 s | 24.69 s |
 
-Removing the boot and layer-swap flashes merged startup and the game's first 60-plus pure-black frames into one continuous black screen. After dialogue, clearing the old allocation failure lets the game load the scene, then the screen stays black for the 4.51 s GPU timeout wait before the crash. Revisit the loading experience once gameplay continues past dialogue.
+Removing the boot and layer-swap flashes merged startup and the game's first 60-plus pure-black frames into one continuous black screen. The separate 4.51 s wait after dialogue in earlier runs came from the GPU timeout resolved below.
 
-### Active post-dialogue GPU timeout
+### Resolved post-dialogue GPU timeout in `uam`
 
-On build `3f0e7e8f5eb19f72`, frame 2075 was the first 3D gameplay frame after dialogue. The GPU was at 1152 MHz with 106 MiB free and zero failed maps. Queue 1 timed out after 4,511 ms in `NC_SYNC_POLL` (op 9). The log showed `notification 0x0 status 0xffff info32 8 info16 0` and `error 0x0 type 4`, followed by deko3d error `0x367` at record `4681344` (op 8, `OP_UBO`, in `list_split`) and game `svcBreak` at `sdk+0x1a5500`.
+On diagnostic build `f46e19e1090a8853`, per-draw checkpoints isolated `q1 list 7537 #1437623` (`DRAW prim 5 count 4`, program slot `1931`, VS `04c5d3efd8a12f18`, FS `04865110b5bd18b8`, `front 0x2010`, `CROP 0x1558`). `q2` advanced through lists `2646..2650` only after the `q1` channel fault released its fences.
 
-That build's `gpu_error_report()` lacked list-table bracketing, so the failing draw, shader, indirect command or wait remains unidentified. Build `b4bdd27d05d501d1` is installed for a repro with the shared bracketing diagnostics.
+Disassembly of `04865110b5bd18b8` showed `PRET 0x0000` at `0x0008`, `BRA 0x0008` at `0x1ef8`, `RET` at `0x2568` and zero `EXIT` instructions. Every fragment entered an unconditional infinite loop. This was the only shader among all 16,888 in the pack with the missing `EXIT`, `PRET 0` and `BRA 8` pattern.
 
-Compare the next log against these unconfirmed candidates.
+In `mesa-imported/codegen/nv50_ir_graph.cpp`, `CFGIterator::search()` uses `incidentCountFwd()`, which counts all non-`BACK` incoming edges (`TREE`, `FORWARD` and `CROSS`). When the normal `END` (`TREE`) predecessor reached the exit before the early `RET` (`CROSS`) predecessor, the `TREE` edge incremented `cfgExit->tag` to `1`, below `incidentCountFwd()`. The `CROSS` edge then incremented it to `2`, failing the `tag == 1` test. The iterator skipped `cfgExit`, omitting `exportOutputs()` and `OP_EXIT` and leaving `binPos == 0`.
 
-- A hanging shader or loop, a corrupt indirect draw or dispatch, or an `OP_EVENT` wait.
-- A cross-queue `WaitFence` stall on queue 2.
-- A side effect of the mixed-stage `bind_program` changes or the virtual-pool mapping changes in `nvn_vpool.c`, both introduced in `0270305`.
-- A Switch 2 stub call such as `PushGraphicsConstants`, `PushComputeConstants`, `SetComputeOverlapMode` or `SetZCullZF32CompressionEnable`.
+The `nv50_ir_graph.cpp` fix in `tools/shaders/uam/o2n-uam.patch` restores the epilogue. The rebuilt `o2n-uam` (`77016ace85149b0c`) has a matching `changes.json` rule. `tests/test_shader_perf.py` adds an early-return regression with five GLSL lines after `#version`. See [Verification and CI](#verification-and-ci) for the test and shader comparison results.
+
+On Switch 1, deploying the minimal 10,048-byte `shaders.fix.pack` containing the rebuilt `04865110b5bd18b8` (SHA-256 `88e84ce525d33fca769175507aec6538b189bf651541662402b37ecd393f0b5c`) eliminated the post-dialogue timeout. The game passed dialogue and ran for 3,000+ frames into 3D scenes and the world map with zero GPU timeouts and zero deko3d errors.
+
+### Active 3D and world-map rendering blocker
+
+Switch 1 screenshots show crisp, full-color 2D UI and portraits, dark 3D character silhouettes over a black background, and incorrect world-map textures. The map shows a black-and-white noise or foam texture and an orange 6×3 particle cloud flipbook sheet.
+
+Shader metadata and TGSI show that 1,945 shaders use 23,303 constant-offset texture bindings from game UBOs in `cbuf_slot` 4, 5, 6, 7, 11, 14, 15 and 16. `o2n_xlate` emits regular `layout(binding = N) uniform sampler2D` or `samplerCube` declarations (`DCL SAMP[N]` in TGSI). The `bound = t.get("cbuf_slot", -1) < 0` check in `tools/host/o2n_shpack.py` treats every `cbuf_slot >= 0` entry as bindless and skips packing its sampler binding. `nvn_dk.c` therefore leaves those sampler slots unbound for the draw. Shaders sample zero descriptors, which leaves the 3D background and lighting black, or stale descriptors from earlier draws, which produce textures such as the foam and cloud sheet.
+
+From about frame 2,700 in the same run with `texture_size = 512`, `MapPhysicalMemory(204800 KiB)` calls failed with `0x10801` as free memory fell to about 41 MiB. Reclaim subsequently stabilized free memory around 130 MiB.
 
 ## Immediate next steps
 
-1. Run the installed `b4bdd27d05d501d1` build once to reproduce the crash. Pull `/switch/ounce2nx/games/fire-emblem-fortune-s-weave/logs/last.log` from the Switch SD card via MTP. Read the bracketed `list_table_log` output, the full first unpassed list and the state of queue 2.
-2. Identify and fix the cause of the frame-2075 timeout. Run the affected host tests and build the Switch runtime in Docker with `uam-kind = o2n`. Verify the fix on Switch by playing past the dialogue.
-3. Re-evaluate startup and loading black screens after gameplay continues reliably.
-4. Run the documentation checks before committing `AGENTS.md` and `handoff.md` together. Leave the local WIP profiles unstaged.
+1. Fix constant-offset game-UBO texture handles (`cbuf_slot >= 3`) in `o2n_xlate` and `third_party/ryujinx-shader` by emitting true bindless GLSL with `GL_ARB_bindless_texture` and reading handles from the bound game UBO `fp_cN`, or bind the handles in the runtime. Rebuild affected shaders into `shaders.fix.pack` or `shaders.pack` and verify 3D scene and world-map rendering on Switch 1.
+2. Rebuild Linux `o2n-uam` and the runtime as needed once the shader pipeline stabilizes. Revisit the late-run 200 MiB `MapPhysicalMemory` spikes and the perceived duration of the startup black screen.
 
 ## Main workflows
 
@@ -179,21 +186,21 @@ The matrix records the latest reported local checks and the earlier release CI r
 
 | Check | Coverage | Status at handoff |
 | --- | --- | --- |
-| `make check-public`, `scripts/check-public-tree.sh` | Scan the public tree. The hook uses the same script | Passed in the latest reported checks. Previously checked in WSL2 Ubuntu |
+| `make check-public`, `scripts/check-public-tree.sh` | Scan the public tree. The hook uses the same script | Passed in WSL2 Ubuntu |
 | `py -3 -I -B scripts/check-i18n.py` / `make check-i18n` | Check translation keys, placeholders and literal lookup calls | Both UIs passed with both languages. Earlier desktop checks also matched the copied Borealis resources and project JSON to their sources |
-| `py -3 -I -B -m unittest discover -s tests` | Seven modules covering Windows host tools, MTP, shader, movie, NUP, ZBIC and split RomFS workflows | 120 tests passed |
-| Affected `tests/test_*.c` files | Build with `gcc -std=c11 -Wall -Wextra -Werror` and run with the needed project sources | Re-run the affected tests for the next runtime fix |
-| `make -C app FRONT=game` | Build `build/o2n-game.nso`, template NPDM and linker map | Built `b4bdd27d05d501d1` in devkitA64 Docker with `uam-kind = o2n` |
+| `py -3 -I -B -m unittest discover -s tests` | Seven modules covering Windows host tools, MTP, shader, movie, NUP, ZBIC and split RomFS workflows | 121 tests passed for the `uam` fix, including the early-return epilogue regression |
+| Affected `tests/test_*.c` files | Build with `gcc -std=c11 -Wall -Wextra -Werror` and run with the needed project sources | `test_nvn_fault`, `test_nvn_cmd_cb` and `test_log_and_nvn_info` passed |
+| `make -B -C app FRONT=game -j1` | Rebuild `build/o2n-game.nso`, template NPDM and linker map | Passed in devkitA64 Docker with `uam-kind = o2n`. Upcaler DKSH headers and objects passed. |
 | `make check-cave` | Assemble with devkitA64 and compare generated patch INI files | The earlier local run found nine public `.s` files and required the missing `aarch64-none-elf-as` |
 | `external/xlate/o2n_xlate selftest` or `external/xlate/o2n_xlate.exe selftest` | Half-precision lane folding, all 256 PLOP3 truth tables and operand constraints | The Windows translator passed in the portable ZIP smoke test |
-| `python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map` | Check that the license inventory covers every statically linked library | Passed for the Docker runtime build and in the earlier GitHub Actions `switch` job |
+| `python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map` | Check that the license inventory covers every statically linked library | Passed for the diagnostic Docker build and in the earlier GitHub Actions `switch` job |
 | `scripts/test-appimage.sh <AppImage>` | Unpack and install with an isolated temporary HOME and PATH, then check tools, licenses, Python dependencies, selftest, a DKSH sample, the uam ID and shared libraries | Passed in the GitHub Actions `appimage` job. Verify window behavior separately |
 | `python3 -I scripts/test-windows-bundle.py <Windows ZIP>` | Check installation, PE imports, licenses, doctor and tools in an isolated directory | Passed with the built Switch NSO and NRO in the GitHub Actions `windows` job |
-| `python3 -I tools/shaders/o2n_uamcheck.py <old-uam> <new-uam> <work-dir>` | Compare output from two uam versions to find shaders missed by the `changes.json` rules | Pending both compiler versions and a GLSL work directory |
+| `python3 -I tools/shaders/o2n_uamcheck.py <old-uam> <new-uam> <work-dir>` | Compare output from two uam versions to find shaders missed by the `changes.json` rules | Zero misses in a 300-shader sample for `77016ace85149b0c` |
 | `python3 -I tools/engine/o2n_engine.py --repo . doctor` | Report the current checkout's tools, payload and prerequisites for each step | Passed in the isolated installation of the Windows portable ZIP |
-| `git diff --check`, byte inspection, `py -3 -I -B` and `bash -n` | Check UTF-8 without BOM, LF, final newlines, whitespace and changed Python, JSON, YAML and Bash syntax | Run the applicable checks before handoff or staging |
+| `git diff --check`, byte inspection, `py -3 -I -B` and `bash -n` | Check UTF-8 without BOM, LF, final newlines, whitespace and changed Python, JSON, YAML and Bash syntax | Diff and byte checks passed for the diagnostic changes |
 | `boot_stop=selftest` / `boot_stop=map` | On Switch 1, stop after the synthetic CPU self-test or at the end of mapping to isolate startup problems | Available for targeted hardware checks |
-| `src/runtime/selftest.c`, `commit_boot.c`, `nvn_selftest.c` and `nvn_cstest.c` | Verify rewriting, mapping and the SVC gate, lazy memory fault recovery, NVN and compute shaders on hardware. Additional self-tests cover upscaling and YUV | The reported game run reached frame 2075. See [Switch 1 hardware status](#switch-1-hardware-status) for verified behavior and the active blocker |
+| `src/runtime/selftest.c`, `commit_boot.c`, `nvn_selftest.c` and `nvn_cstest.c` | Verify rewriting, mapping and the SVC gate, lazy memory fault recovery, NVN and compute shaders on hardware. Additional self-tests cover upscaling and YUV | The latest game run passed dialogue and ran for 3,000+ frames. See [Switch 1 hardware status](#switch-1-hardware-status) for the active rendering blocker |
 | `O2N_LANG`, `O2N_UI_SCRIPT` and `O2N_UI_SHOTS` | Start the desktop UIs, verify the language, take screenshots and exit | Both Windows apps exited normally in `en-US` and `zh-Hans`. In isolated directories, both apps saved `zh-Hans` through the UI and restored it on restart from `desktop.ini` and `ui.ini` |
 
 The release workflow, `.github/workflows/release.yml`, runs manually or when a `v*` tag is pushed. The `switch` job builds the runtime and NRO in a devkitA64 container and checks patched uam and linker map license coverage. The `linux` job builds the Linux x86-64 toolkit. The `appimage` job builds and tests the AppImage on Ubuntu 22.04, with additional smoke tests on Debian 12, Fedora 41 and Arch. The `windows` job reuses the `switch` artifacts, builds the native tools and GUI in UCRT64, produces the toolkit and portable ZIP, and runs smoke tests. A tag run collects the artifacts from both platforms and creates a draft release. Manual run 47878644765 for `bb9c6c2` passed `switch`, `linux`, `appimage` and `windows` with the built Switch NSO and NRO. The `release` job was skipped as expected for `workflow_dispatch`. [GitHub Actions run 47878644765](https://github.com/P4rfa1t/Ounce2NX/actions/runs/47878644765)
