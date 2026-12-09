@@ -27,6 +27,7 @@
 #include "o2n/vdec.h"
 #include "o2n/npdm.h"
 #include "o2n/nso.h"
+#include "o2n/pacga.h"
 #include "o2n/rewrite.h"
 #include "o2n/s2only.h"
 #include "o2n/nro.h"
@@ -102,6 +103,40 @@ typedef struct {
 } Boot;
 
 static Boot g_b;
+/* Read by pacga_asm.s. Only the launcher initializes it, before any
+   rewritten code runs. It outlives the boot state and all dynamic modules. */
+O2nPacgaKey o2n_pacga_key __attribute__((visibility("hidden")));
+
+static Result init_pacga_key(void)
+{
+    static bool ready;
+    if (ready) {
+        return 0;
+    }
+
+    O2nPacgaKey key;
+    Result rc = csrngInitialize();
+    if (R_SUCCEEDED(rc)) {
+        rc = csrngGetRandomBytes(&key, sizeof(key));
+        csrngExit();
+    }
+    if (R_FAILED(rc)) {
+        u64 hi, lo;
+        rc = svcGetInfo(&hi, InfoType_RandomEntropy, INVALID_HANDLE, 0);
+        if (R_FAILED(rc)) {
+            return rc;
+        }
+        rc = svcGetInfo(&lo, InfoType_RandomEntropy, INVALID_HANDLE, 1);
+        if (R_FAILED(rc)) {
+            return rc;
+        }
+        key = (O2nPacgaKey){hi, lo};
+    }
+    o2n_pacga_key = key;
+    ready = true;
+    return 0;
+}
+
 /* The probe veneers' entries: game.ini's probes, then its present gate at
    g_gate_slot and its scene GPU time hook at g_load_slot (O2N_PROBE_SLOTS:
    none). */
@@ -1090,6 +1125,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_logfile_pump();
 
     /* 1. Self-test. */
+    rc = init_pacga_key();
+    if (R_FAILED(rc)) {
+        FAIL("cannot initialize the PACGA key (0x%x)", rc);
+    }
     if (o2n_selftest(err, errsz) != 0) {
         o2n_summary_write("Self-test failed; see last.log.");
         o2n_logfile_close();
@@ -1373,6 +1412,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     memset((void *)(uintptr_t)g_b.src, 0, modules_end);
     g_b.opt.scale_ticks = np->switch2;
     g_b.opt.gate_entry = (uint64_t)(uintptr_t)&o2n_svc_trampoline;
+    g_b.opt.pacga_entry = (uint64_t)(uintptr_t)&o2n_pacga_trampoline;
     uint64_t patch_words = 0;
     for (uint32_t m = 0; m < g_b.lay.count; m++) {
         O2nModuleLayout *ml = &g_b.lay.mod[m];
@@ -1396,10 +1436,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_rewrite_scan((const uint32_t *)(uintptr_t)(g_b.src + ml->offset),
                          ml->hdr.seg[0].size / 4, &g_b.opt, &st);
         O2N_INFO("%-8s build %s at +0x%08lx size 0x%08lx: ret_pac %u nop %u rcpc %u lse %u svc "
-                 "%u tick %u (read+load+scan %lu ms)",
+                 "%u tick %u pacga %u (read+load+scan %lu ms)",
                  ml->name, bid, (unsigned long)ml->offset, (unsigned long)ml->size,
                  st.sites[O2N_SITE_RET_PAC], st.sites[O2N_SITE_NOP], st.sites[O2N_SITE_RCPC],
                  st.sites[O2N_SITE_LSE], st.sites[O2N_SITE_SVC], st.sites[O2N_SITE_TICK],
+                 st.sites[O2N_SITE_PACGA],
                  (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
         if (st.unsupported) {
             FAIL("%s: %u instruction(s) the rewriter cannot translate; first %08x at text+0x%x",

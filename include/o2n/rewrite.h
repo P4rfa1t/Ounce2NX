@@ -14,6 +14,7 @@
  *   tick     MRS CNTPCT_EL0/CNTVCT_EL0 -> stub that rescales the counter
  *            (Switch 2 SDKs convert ticks at 31.25 MHz; the Switch 1
  *            counter runs at 19.2 MHz)
+ *   pacga    generic PAC -> QARMA5 stub, or NOP for an XZR destination
  *
  * HINT-space instructions (PACIASP, PACIBSP, AUTIASP, AUTIBSP, PACIAZ, ...,
  * XPACLRI, BTI) already execute as NOP on ARMv8.0 and are left untouched.
@@ -38,6 +39,7 @@ typedef enum {
     O2N_SITE_LSE,
     O2N_SITE_SVC,
     O2N_SITE_TICK,
+    O2N_SITE_PACGA,
     O2N_SITE_KINDS,
 } O2nSiteKind;
 
@@ -47,6 +49,7 @@ typedef enum {
 typedef struct {
     bool scale_ticks;    /* rewrite counter reads (Switch 2 modules) */
     uint64_t gate_entry; /* absolute address of o2n_svc_trampoline */
+    uint64_t pacga_entry; /* absolute address of o2n_pacga_trampoline */
 } O2nRewriteOptions;
 
 typedef struct {
@@ -91,7 +94,7 @@ int o2n_rewrite_apply(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewr
 long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
                       const O2nRewriteOptions *opt, uint32_t *out, size_t cap, size_t *used);
 
-/* In-place replacement for RET_PAC / NOP / RCPC sites. */
+/* In-place replacement for RET_PAC / NOP / RCPC and discarded PACGA sites. */
 uint32_t o2n_rewrite_inplace(uint32_t insn);
 
 const char *o2n_site_kind_name(int kind);

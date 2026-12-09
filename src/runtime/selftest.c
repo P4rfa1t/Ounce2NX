@@ -14,6 +14,7 @@
 #include "o2n/gate.h"
 #include "o2n/loader.h"
 #include "o2n/log.h"
+#include "o2n/pacga.h"
 #include "o2n/rewrite.h"
 #include "o2n/util.h"
 
@@ -42,6 +43,14 @@
  *     mov   x3, #0
  *     svc   #0x29
  *     stp   x0, x1, [x9, #56]
+ *     mov   x17, #0x1234
+ *     mov   x16, sp
+ *     cmp   x9, x9
+ *     pacga x3, x17, sp           ; uses the pre-instruction SP
+ *     pacga x17, x17, x16         ; same inputs, destination alias
+ *     stp   x3, x17, [x9, #72]
+ *     mrs   x8, nzcv
+ *     str   x8, [x9, #88]
  *     ldp   x29, x30, [sp], #16
  *     retab
  */
@@ -49,7 +58,8 @@ static const uint32_t k_blob[] = {
     0xd503237f, 0xa9bf7bfd, 0xd28000a2, 0xf8e20003, 0xf9000403, 0xd28001e4, 0xd2800545,
     0xc8e4fc05, 0xf9000804, 0xf8bfc006, 0xf9000c06, 0xd53be027, 0xf9001007, 0xaa0003e9,
     0x52800421, 0x52800002, 0xd2800003, 0xd4000521, 0xa9028520, 0x52800001, 0x52900022,
-    0x72bfffe2, 0xd2800003, 0xd4000521, 0xa9038520, 0xa8c17bfd, 0xd65f0fff,
+    0x72bfffe2, 0xd2800003, 0xd4000521, 0xa9038520, 0xd2824691, 0x910003f0, 0xeb09013f,
+    0x9adf3223, 0x9ad03231, 0xa904c523, 0xd53b4208, 0xf9002d28, 0xa8c17bfd, 0xd65f0fff,
 };
 
 #define PAGE 0x1000
@@ -101,7 +111,8 @@ int o2n_selftest(char *err, size_t errsz)
     g_o2n_gate.svc_trace = O2N_TRACE_ALL;
 
     O2nRewriteOptions opt = {.scale_ticks = true,
-                             .gate_entry = (uint64_t)(uintptr_t)&o2n_svc_trampoline};
+                             .gate_entry = (uint64_t)(uintptr_t)&o2n_svc_trampoline,
+                             .pacga_entry = (uint64_t)(uintptr_t)&o2n_pacga_trampoline};
     O2nRewriteStats st;
     char rerr[160];
 
@@ -128,9 +139,9 @@ int o2n_selftest(char *err, size_t errsz)
         snprintf(err, errsz, "rewrite: %s", rerr);
         goto out;
     }
-    O2N_INFO("selftest: rewrote ret_pac %u lse %u rcpc %u svc %u tick %u (%zu patch words)",
+    O2N_INFO("selftest: rewrote ret_pac %u lse %u rcpc %u svc %u tick %u pacga %u (%zu patch words)",
              st.sites[O2N_SITE_RET_PAC], st.sites[O2N_SITE_LSE], st.sites[O2N_SITE_RCPC],
-             st.sites[O2N_SITE_SVC], st.sites[O2N_SITE_TICK], t.patch_used);
+             st.sites[O2N_SITE_SVC], st.sites[O2N_SITE_TICK], st.sites[O2N_SITE_PACGA], t.patch_used);
     if (R_FAILED(rc)) {
         snprintf(err, errsz, "MapProcessCodeMemory: 0x%x", rc);
         goto out;
@@ -187,6 +198,8 @@ int o2n_selftest(char *err, size_t errsz)
         {"scaled counter", mem[4] >= lo && mem[4] <= hi},
         {"gate answer (GetInfo 33)", mem[5] == 0 && mem[6] == 0x1000},
         {"kernel call (GetInfo CoreMask)", mem[7] == 0 && mem[8] == cores},
+        {"pacga modifier and destination", mem[9] == mem[10] && (uint32_t)mem[9] == 0},
+        {"pacga NZCV", mem[11] == 0x60000000},
     };
     int bad = 0;
     for (size_t k = 0; k < O2N_ARRAY_SIZE(checks); k++) {
