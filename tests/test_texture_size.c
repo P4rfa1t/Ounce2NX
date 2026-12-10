@@ -2,11 +2,72 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "o2n/blocklinear.h"
 #include "o2n/config.h"
 #include "o2n/settings_model.h"
+#include "o2n/texture_size.h"
+
+/* deko3d's non-layered 2D BC layout: floor the mip dimensions in pixels,
+   then round to 4x4 blocks before calculating the GOB pitch and height. */
+static uint32_t bc_blocks(uint32_t pixels, uint32_t level)
+{
+    pixels >>= level;
+    return pixels ? (pixels + 3) / 4 : 1;
+}
+
+static void check_npot_tail(uint32_t w, uint32_t h, uint32_t bytes_per_block, uint32_t cut,
+                            uint64_t expected_lead, uint64_t expected_tail)
+{
+    uint64_t lead = 0, full = 0, tail = 0;
+    uint32_t cut_tile_h = o2n_bl_level_tile_h(4, bc_blocks(h, cut));
+    for (uint32_t level = 0; level < 13; level++) {
+        uint32_t width_bytes = bc_blocks(w, level) * bytes_per_block;
+        uint32_t rows = bc_blocks(h, level);
+        uint32_t tile_h = o2n_bl_level_tile_h(4, rows);
+        if (level < cut) {
+            lead += o2n_bl_size(width_bytes, rows, tile_h);
+        } else {
+            uint32_t tail_level = level - cut;
+            uint32_t tail_width = bc_blocks(w >> cut, tail_level) * bytes_per_block;
+            uint32_t tail_rows = bc_blocks(h >> cut, tail_level);
+            uint32_t tail_tile_h = o2n_bl_level_tile_h(cut_tile_h, tail_rows);
+            assert(full - lead == tail);
+            assert(width_bytes == tail_width && rows == tail_rows && tile_h == tail_tile_h);
+            tail += o2n_bl_size(tail_width, tail_rows, tail_tile_h);
+        }
+        full += o2n_bl_size(width_bytes, rows, tile_h);
+    }
+    assert(lead == expected_lead && tail == expected_tail);
+    assert(lead + tail == full);
+}
 
 int main(int argc, char **argv)
 {
+    check_npot_tail(5150, 4840, 16, 1, 26378240, 9486336);
+    check_npot_tail(5150, 4840, 16, 2, 32972800, 2891776);
+    check_npot_tail(5150, 4840, 16, 5, 35807232, 57344);
+    check_npot_tail(5196, 2776, 16, 1, 15974400, 5804544);
+    check_npot_tail(5196, 2776, 16, 2, 19980288, 1798656);
+    check_npot_tail(5196, 2776, 16, 5, 21745664, 33280);
+    check_npot_tail(5150, 4840, 8, 1, 13189120, 4790784);
+    check_npot_tail(5196, 2776, 8, 1, 8011776, 2923008);
+    /* 160x151 BC7 rounds to 40x38 blocks. A separately chosen 4-GOB
+       height and the inherited 8-GOB height use equal total bytes. */
+    assert(o2n_bl_size(640, 38, 2) == 40960 && o2n_bl_size(640, 38, 3) == 40960);
+    assert(o2n_bl_offset(64, 0, 640, 2) == 2048);
+    assert(o2n_bl_offset(64, 0, 640, 3) == 4096);
+    assert(o2n_texture_mip_cut(5150, 4840, 13, 256) == 0);
+    assert(o2n_texture_mip_cut(5196, 2776, 13, 256) == 0);
+    assert(o2n_texture_mip_cut(1920, 1080, 11, 256) == 0);
+    assert(o2n_texture_mip_cut(2048, 1080, 12, 256) == 0);
+    assert(o2n_texture_mip_cut(1920, 2048, 12, 256) == 0);
+    assert(o2n_texture_mip_cut(4096, 4096, 13, 256) == 4);
+    assert(o2n_texture_mip_cut(2048, 4096, 13, 256) == 4);
+    assert(o2n_texture_mip_cut(1024, 512, 11, 256) == 2);
+    assert(o2n_texture_mip_cut(1024, 512, 2, 256) == 1);
+    assert(o2n_texture_mip_cut(1024, 512, 1, 256) == 0);
+    assert(o2n_texture_mip_cut(1024, 512, 11, 0) == 0);
+    assert(o2n_texture_mip_cut(256, 128, 9, 256) == 0);
     assert(argc == 3); /* temporary game.ini and settings.ini paths */
     static O2nGameInfo game;
     O2nConfig cfg;
@@ -52,6 +113,6 @@ int main(int argc, char **argv)
     o2n_config_game_defaults(&cfg, &game);
     assert(cfg.texture_size_set && cfg.texture_size == 0);
     assert(o2n_texture_choice(&cfg) == 0);
-    puts("texture size: profile default, choices, and settings round trip passed");
+    puts("texture size: mip cuts, profile default, choices, and settings round trip passed");
     return 0;
 }

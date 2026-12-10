@@ -36,6 +36,7 @@
 #include "o2n/gate.h"
 #include "o2n/livesize.h"
 #include "o2n/pgate.h"
+#include "o2n/texture_size.h"
 #include "o2n/util.h"
 #include "o2n/vdec.h"
 
@@ -3027,8 +3028,8 @@ static size_t nvnTextureBuilderGetStorageAlignment(const NvnTexBuilder *b)
  * sees the whole chain: its storage size, address and level count.
  *
  * Only for what the game loads as asset data and nothing writes: 2D
- * textures with more than one level, one sample, packaged or block
- * compressed, in a pool that is not virtual, physical or compressible, and
+ * textures with power-of-two dimensions, more than one level, one sample,
+ * packaged or block compressed, in a pool that is not virtual, physical or compressible, and
  * not render targets, linear, display, video or (uncompressed) shader
  * images; and only where that memory can be given back with its data
  * (o2n_nvn_may_drop: lazy memory, or the game's own with own-memory
@@ -3065,11 +3066,14 @@ static uint32_t tex_cut(const NvnTex *t, const DkImageLayout *full, uint64_t *sk
     *skip = 0;
     const NvnPool *p = t->pool;
     const O2nNvnFormat *f = o2n_nvn_format(t->format);
+    if (!g_tex_size || t->target != NVN_TARGET_2D || t->levels < 2 ||
+        t->samples > 1 || !f || !f->image || !p || !p->mem || t->off < 0) {
+        return 0;
+    }
     uint32_t w = (uint32_t)(t->width > 0 ? t->width : 1);
     uint32_t h = (uint32_t)(t->height > 0 ? t->height : 1);
-    uint32_t side = w > h ? w : h;
-    if (!g_tex_size || side <= g_tex_size || t->target != NVN_TARGET_2D || t->levels < 2 ||
-        t->samples > 1 || !f || !f->image || !p || !p->mem || t->off < 0) {
+    uint32_t k = o2n_texture_mip_cut(w, h, (uint32_t)t->levels, g_tex_size);
+    if (!k) {
         return 0;
     }
     bool compressed = f->image >= DkImageFormat_RGB_BC1 &&
@@ -3089,10 +3093,6 @@ static uint32_t tex_cut(const NvnTex *t, const DkImageLayout *full, uint64_t *sk
                                                            __ATOMIC_ACQUIRE) != 1) ||
                       !o2n_nvn_may_drop((uint64_t)(uintptr_t)(p->mem + t->off)))) {
         return 0;
-    }
-    uint32_t k = 0;
-    while ((side >> k) > g_tex_size && k + 1 < (uint32_t)t->levels) {
-        k++;
     }
     NvnTex head = *t;
     head.levels = (int32_t)k;
