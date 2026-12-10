@@ -162,13 +162,15 @@ def _scan(root, hidden, report):
     return sorted(dirs), dict(sorted(files.items()))
 
 
-def _fingerprint(dirs, files, hidden, chunk_size):
+def _fingerprint(dirs, files, hidden, chunk_size, replaced):
     digest = hashlib.sha256(f"{FORMAT}\0{chunk_size}\0".encode("ascii"))
     for kind, paths in ((b"H", sorted(hidden)), (b"D", dirs)):
         for path in paths:
             digest.update(kind + path + b"\0")
-    for path, (_, stamp) in files.items():
+    for path, (source, stamp) in files.items():
         digest.update(b"F" + path + b"\0" + struct.pack("<Qqq", *stamp))
+        if path in replaced:
+            digest.update(b"O" + os.fsencode(source) + b"\0")
     return digest.hexdigest()
 
 
@@ -335,13 +337,16 @@ def _build(files, out, chunk_size, layout, fingerprint, report):
 
 
 @contextmanager
-def packed_image(root, out_dir, *, hide=(), chunk_size=DEFAULT_CHUNK, progress=print):
+def packed_image(root, out_dir, *, hide=(), overrides=(), chunk_size=DEFAULT_CHUNK,
+                 progress=print):
     """Build or reuse an image and hold its cache lock while the caller uses it."""
     if not 1 <= chunk_size <= MAX_CHUNK_SIZE:
         raise ValueError("RomFS chunk size must be between 1 and 0xFFFFFFFF bytes")
     root, out = Path(root).resolve(), Path(out_dir).resolve()
-    if out == root or root in out.parents or out in root.parents:
-        raise ValueError("RomFS input and output must be separate directories")
+    overrides = tuple(Path(folder).resolve() for folder in overrides)
+    for source in (root, *overrides):
+        if out == source or source in out.parents or out in source.parents:
+            raise ValueError("RomFS input and output must be separate directories")
     hidden = {path.encode("utf-8") for path in hide}
     last = 0.0
 
@@ -356,7 +361,13 @@ def packed_image(root, out_dir, *, hide=(), chunk_size=DEFAULT_CHUNK, progress=p
     with file_lock(out / ".pack.lock"):
         report("Scanning RomFS", force=True)
         dirs, files = _scan(root, hidden, report)
-        fingerprint = _fingerprint(dirs, files, hidden, chunk_size)
+        replaced = set()
+        for folder in overrides:
+            _, candidates = _scan(folder, hidden, report)
+            for path in files.keys() & candidates.keys():
+                files[path] = candidates[path]
+                replaced.add(path)
+        fingerprint = _fingerprint(dirs, files, hidden, chunk_size, replaced)
         previous = _read_manifest(out / MANIFEST)
         if previous and _matches_cache(out, previous, fingerprint):
             report(f"Reusing packed RomFS image {previous.id}", force=True)
@@ -377,10 +388,13 @@ def main(argv=None):
     parser.add_argument("romfs", help="source RomFS folder")
     parser.add_argument("out_dir", help="directory for chunks and manifest.ini")
     parser.add_argument("--hide", action="append", default=[], help="exclude an exact relative path")
+    parser.add_argument("--override", action="append", default=[], metavar="DIR",
+                        help="replace matching source files, with the last directory taking precedence")
     parser.add_argument("--chunk-size", type=lambda n: int(n, 0), default=DEFAULT_CHUNK)
     args = parser.parse_args(argv)
     try:
-        with packed_image(args.romfs, args.out_dir, hide=args.hide, chunk_size=args.chunk_size,
+        with packed_image(args.romfs, args.out_dir, hide=args.hide, overrides=args.override,
+                          chunk_size=args.chunk_size,
                           progress=lambda line: print(line, flush=True)):
             pass
     except (OSError, ValueError) as e:
