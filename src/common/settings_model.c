@@ -7,12 +7,17 @@
 #include "o2n/util.h"
 
 /* Whether option k changes anything itself: a patch, a shader swap, a
-   shader_depth_off line, a gpu_max_anisotropy line or a scene_fxaa line of
+   shader_depth_off line, a gpu_max_anisotropy line or a scene AA line of
    its own. */
 static bool option_has_effect(const O2nGameInfo *gi, uint32_t k)
 {
-    if (gi->max_aniso_opt[k] || (gi->scene_fxaa && gi->scene_fxaa_opt == k + 1)) {
+    if (gi->max_aniso_opt[k]) {
         return true;
+    }
+    for (uint32_t aa = O2N_AA_FXAA; aa < O2N_AA_COUNT; aa++) {
+        if (gi->scene_aa[aa] && gi->scene_aa_opt[aa] == k + 1) {
+            return true;
+        }
     }
     for (uint32_t i = 0; i < gi->patch_count; i++) {
         if (gi->patch[i].option == k + 1) {

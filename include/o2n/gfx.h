@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "o2n/hook.h"
+#include "o2n/upscale.h"
 
 /* Operations of the service thread. */
 enum {
@@ -53,10 +54,10 @@ typedef struct {
        scene_upscale): runs in place of the game's stretch of its scene to
        the picture (nvn_dk.c scene_stretch). 0: the game's own stretch. */
     uint32_t scene_upscale;
-    /* scene_fxaa: the runtime's FXAA on the scene before its upscale, in
+    /* The runtime's anti-aliasing on the scene before its upscale, in
        the DLSS stand-in (nvn_dk.c dlss_upscale) and in place of the game's
        stretch (nvn_dk.c scene_stretch). */
-    bool scene_fxaa;
+    O2nAaMode scene_aa;
     bool diagnostics;   /* diagnostics setting: rendering dumps on fixed frames */
     bool draw_timing;    /* draw_timing setting: GPU time by draw in sampled frames */
     bool draw_dump_sticks; /* draw_dump_sticks setting: both sticks start a draw dump */

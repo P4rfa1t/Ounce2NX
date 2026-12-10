@@ -143,6 +143,8 @@
     "fps_target": "Dynamic resolution aims for this",
     "fps_missing": "Dynamic resolution needs a limit",
     "smaller_textures": "Less memory, blurrier textures",
+    "bilinear": "Bilinear",
+    "bicubic": "Bicubic",
     "bilinear_sharp": "Bilinear + sharpening",
     "reset_help": "Restore this game's default settings.",
     "reset_defaults": "Reset to defaults",
@@ -152,6 +154,7 @@
     "reset_done": "Settings reset",
     "reset": "Reset",
     "anti_aliasing": "Anti-aliasing",
+    "forced_smaa": "Forced SMAA 1x",
     "forced_fxaa": "Forced FXAA",
     "game_antialiasing": "Game's choice"
   },

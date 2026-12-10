@@ -6,17 +6,9 @@
  * picture smaller than the screen with a filter better than the 2D
  * engine's bilinear stretch.
  *
- *   none   the 2D engine's bilinear stretch (as without this file)
- *   sharp  "Bilinear + sharpening": bilinear taps, then RCAS (FidelityFX
- *          FSR 1's sharpening) on them, in one pass
- *   fsr1   "FSR 1": EASU (FSR 1's edge-adaptive upscale) into an image of
- *          the output size, then RCAS from it
- *
- * The shaders are src/runtime/shaders/up*.glsl (written from AMD's public
- * FSR 1 algorithm, MIT); the GPU side is src/runtime/nvn_upscale.c. This
- * file is the pure part: the names, the shaders' constants for a pair of
- * rectangles, and the start-up self-check's pattern and verdict.
- * Host-tested.
+ * The built-in passes are in src/runtime/shaders/up*.glsl and run on
+ * the NVN service thread's upscaler queue (src/runtime/nvn_upscale.c).
+ * The mode tables, shader coordinates and readback checks are host-tested.
  */
 
 #include <stdbool.h>
@@ -26,19 +18,25 @@ enum {
     O2N_UP_NONE = 0,
     O2N_UP_SHARP = 1,
     O2N_UP_FSR1 = 2,
-    O2N_UP_COUNT = 3,
+    O2N_UP_SGSR = 3,
+    O2N_UP_NIS = 4,
+    O2N_UP_BICUBIC = 5,
+    O2N_UP_COUNT,
 };
 
-/* The settings value ("sharp", "fsr1"; "" for none) and the label the
-   settings app shows ("None", "Bilinear + sharpening", "FSR 1"). */
+typedef enum {
+    O2N_AA_NONE = 0,
+    O2N_AA_FXAA = 1,
+    O2N_AA_SMAA = 2,
+    O2N_AA_COUNT,
+} O2nAaMode;
+
+/* Settings value and display label. The empty value uses bilinear. */
 const char *o2n_up_name(uint32_t mode);
 const char *o2n_up_label(uint32_t mode);
-/* The passes of the scene upscale for log lines: mode's label, or with the
-   runtime's FXAA first (scene_fxaa) "FXAA + " and it, O2N_UP_NONE then
-   being a bilinear pass ("FXAA + Bilinear"). */
-const char *o2n_up_passes(uint32_t mode, bool fxaa);
-/* The mode a settings value names: O2N_UP_NONE for "", "none" or an
-   unknown name. */
+const char *o2n_aa_label(O2nAaMode aa);
+const char *o2n_up_passes(uint32_t mode, O2nAaMode aa);
+/* The empty value, "none", "bilinear" and unknown names use O2N_UP_NONE. */
 uint32_t o2n_up_from_name(const char *name);
 
 /* RCAS strength: exp2(-stops) on AMD's scale (0 stops is the strongest,
@@ -131,7 +129,7 @@ void o2n_up_hdr_source(uint16_t *texels);
    (0: passed), the first's index in *first. */
 uint32_t o2n_up_hdr_check(const uint16_t *texels, uint32_t *first);
 
-/* The FXAA check (the runtime FXAA before the scene upscale, scene_fxaa), with the
+/* The scene AA check (shared by FXAA and SMAA 1x), with the
    orientation the self-check found: a 16x16 texture, light above an edge
    that drops a row every three columns (rows 4 to 8) and dark below,
    through the FXAA pass 1:1 into a 16x16 target filled with a marker

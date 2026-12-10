@@ -16,6 +16,7 @@
 #include "o2n/patch.h"
 #include "o2n/peek.h"
 #include "o2n/pgate.h"
+#include "o2n/upscale.h"
 
 #define O2N_PATH_MAX 512
 #define O2N_NAME_MAX 128
@@ -312,7 +313,7 @@ enum { O2N_TS_NS = 0, O2N_TS_RAW = 1 };
    game, with the same bindings, built into the pack (or the fix pack) under
    its own key. Which shaders and what replaces them are per game (the
    profile); the mechanism is not. */
-#define O2N_SHADER_SWAP_MAX 16
+#define O2N_SHADER_SWAP_MAX 256
 typedef struct {
     uint64_t from, to;
     uint8_t option; /* index into option + 1; 0: always */
@@ -596,17 +597,11 @@ typedef struct {
        run that upscaler there instead (nvn_dk.c scene_stretch). A bad line
        sets option_bad_line. */
     bool scene_upscale;
-    /* scene_fxaa = [@<option>] on: the runtime's FXAA runs on the scene
-       before its upscale, in the DLSS stand-in (on the network's input
-       before its copy or upscale, nvn_dk.c dlss_upscale) and in place of
-       the game's stretch of a lowered scene (nvn_dk.c scene_stretch; the
-       runtime's bilinear pass when no upscaler is chosen); always, or with
-       an option only while it is on (scene_fxaa_opt, the option's index +
-       1). Once; a bad line, or an option not declared above it, sets
-       scene_fxaa_bad_line; the boot refuses. */
-    bool scene_fxaa;
-    uint32_t scene_fxaa_opt;
-    uint32_t scene_fxaa_bad_line;
+    /* scene_fxaa / scene_smaa = [@<option>] on, once per mode.
+       An enabled mode stores the option index + 1, or 0 if unconditional. */
+    bool scene_aa[O2N_AA_COUNT];
+    uint32_t scene_aa_opt[O2N_AA_COUNT];
+    uint32_t scene_aa_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */
@@ -643,9 +638,8 @@ uint32_t o2n_present_upscale(const O2nGameInfo *gi, const O2nConfig *cfg);
    own stretch of its scene: the upscale group member cfg's upscaling names,
    when its value names one and gi has scene_upscale; else O2N_UP_NONE. */
 uint32_t o2n_scene_upscale(const O2nGameInfo *gi, const O2nConfig *cfg);
-/* Whether the runtime's FXAA runs before the scene's upscale (scene_fxaa):
-   its line without an option, or with its option on in cfg. */
-bool o2n_scene_fxaa(const O2nGameInfo *gi, const O2nConfig *cfg);
+/* Mode enabled before the scene upscale. SMAA takes precedence if both apply. */
+O2nAaMode o2n_scene_aa(const O2nGameInfo *gi, const O2nConfig *cfg);
 /* Whether gi can change the scene size while the game runs: a dyn site
    (the game's own controller), a ranked size, a scene_gpu_time hook (the
    game's controller fed the GPU time) or a live site (the runtime's own

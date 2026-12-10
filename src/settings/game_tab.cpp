@@ -280,6 +280,8 @@ class GameTab : public Page
             o2n_option_row_value(gi, &cfg, row, (int)c, t, sizeof(t));
             if (c == 0 && row->none_member < 0) {
                 v.push_back(tr("o2n/game/default"));
+            } else if (antiAliasing(row) && std::strcmp(t, "Forced SMAA 1x") == 0) {
+                v.push_back(tr("o2n/game/forced_smaa"));
             } else if (antiAliasing(row) && std::strcmp(t, "Forced FXAA") == 0) {
                 v.push_back(tr("o2n/game/forced_fxaa"));
             } else if (antiAliasing(row) && std::strcmp(t, "Game's choice") == 0) {
@@ -370,9 +372,13 @@ class GameTab : public Page
             char t[64];
             o2n_upscale_value(gi, i, t, sizeof(t));
             if (!i) {
-                v.push_back(tr("o2n/game/none"));
-            } else if (!gi->upscale_group[0] && std::strcmp(t, "Bilinear + sharpening") == 0) {
+                v.push_back(gi->upscale_group[0] ? tr("o2n/game/none") : tr("o2n/game/bilinear"));
+            } else if (std::strcmp(t, "Bilinear") == 0) {
+                v.push_back(tr("o2n/game/bilinear"));
+            } else if (std::strcmp(t, "Bilinear + sharpening") == 0) {
                 v.push_back(tr("o2n/game/bilinear_sharp"));
+            } else if (std::strcmp(t, "Bicubic") == 0) {
+                v.push_back(tr("o2n/game/bicubic"));
             } else {
                 v.push_back(t);
             }

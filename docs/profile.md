@@ -68,11 +68,15 @@ Everything else goes to the console in `game.ini` (`sdftp.py push-ini`, no
 new title needed):
 
 - memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`;
-- settings defaults: `render`, `dynamic_floor` and other keys listed in
-  `config/settings.ini.example`, including `texture_size = full | 2048 | 1024 | 512 | 256`.
+- settings defaults: `render`, `dynamic_floor` and
+  `texture_size = full | 2048 | 1024 | 512 | 256`. Dynamic resolution and the
+  FPS limit have runtime defaults and can be set in the player's
+  `settings.ini`. The upscaler comes from the default option in the
+  profile's upscale group.
+  Mip cuts apply only to eligible textures with power-of-two dimensions.
   A numeric texture limit drops larger mip levels from eligible textures to save memory.
   The player's `settings.ini` can override this default.
-- patches, options, scene sizes, shader swaps and GPU switches.
+- patches, options, scene sizes, up to 256 shader swaps and GPU switches.
 
 The profiles in `games/` show them in use, each with a comment.
 
@@ -124,19 +128,20 @@ option = shadow:half off Shadow map: 1024
 option = shadow:off on Shadow map: Off
 ```
 
-A choice can also turn on the runtime's FXAA. A game that anti-aliases
-with DLSS gets none on the Switch 1, because the runtime's DLSS stand-in
-reads no motion vectors. With this line the stand-in runs FXAA on the scene
-before it upscales it, while that choice is on:
+The runtime can apply FXAA or SMAA 1x to the scene before scaling it.
+The DLSS stand-in also applies the selected filter to a 1:1 copy. Each
+filter accepts one line, optionally gated by a previously declared choice:
 
 ```
+option = aa:smaa off Anti-aliasing: Forced SMAA 1x
 option = aa:fxaa on Anti-aliasing: Forced FXAA
 option = aa:off off Anti-aliasing: Off
+scene_smaa = @aa:smaa on
 scene_fxaa = @aa:fxaa on
 ```
 
-If the game also has an anti-aliasing pass of its own, patch it off in the
-same choice, so the two don't both run.
+SMAA 1x takes precedence if both lines are active. If the game has an
+anti-aliasing pass of its own, patch it off for those choices.
 
 ## Several updates
 

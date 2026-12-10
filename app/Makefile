@@ -83,7 +83,7 @@ SFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES    := $(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
 GLSLFILES   := $(foreach dir,$(SHADERS),$(notdir $(wildcard $(dir)/*.glsl)))
 BINFILES    += $(GLSLFILES:.glsl=.dksh)
-# The upscaler passes' tone-mapped variants (o2n/upscale.h): each
+# The upscale and scene AA tone-mapped variants (o2n/upscale.h): each
 # up*_fsh.glsl again with O2N_TM defined, as up*tm_fsh (rule below).
 BINFILES    += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(filter up%_fsh.glsl,$(GLSLFILES)))
 
