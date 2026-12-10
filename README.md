@@ -18,9 +18,10 @@ Other games are untested.
 ## Fire Emblem: Fortune's Weave (this fork)
 
 You can try running Fire Emblem: Fortune's Weave on the switch 1:https://drive.google.com/drive/folders/13AC3CY-ghNJZP116cYLtf7-5cqfsZRiJ?usp=drive_link
+
 Algorithm : MD5
+
 Hash      : 56909BB289AB5237A21241470E3A0293
-Path      : D:\Fire-Emblem-Fortunes-Weave-Ounce2NX-v0.1.4-SD-Pack.zip
 
 The profile in `games/fire-emblem-fortune-s-weave/` targets Update 1.1.1.
 The latest installed test build is v14. Newly packaged titles use the
