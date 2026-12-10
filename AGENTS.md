@@ -19,9 +19,9 @@ Ounce2NX runs AArch64 code from your own Switch 2 game dumps natively on a Switc
 | `games/` | Game profiles, options, patches, cave assembly and custom GLSL |
 | `scripts/` | Build, packaging, verification, license collection and SD card transfer |
 | `tools/shaders/` | NVN2 extraction, the C# translator, patched uam and incremental compilation |
-| `tools/host/` | NUP unpacking (`o2n_nup.py`), shader packs (`o2n_shpack.py`), video overlay packs (`o2n_movies.py`), split RomFS image packing (`o2n_romfs_pack.py`) and the standalone host ZBIC decoder (`o2n_zbic.c` / `o2n_zbic.py`) |
+| `tools/host/` | NUP unpacking (`o2n_nup.py`), shader packs (`o2n_shpack.py`), video overlays (`o2n_movies.py`), offline BNTX mip trimming (`o2n_bntx_trim.py`), split RomFS packing with `--override` (`o2n_romfs_pack.py`) and standalone host ZBIC decoding (`o2n_zbic.c` / `o2n_zbic.py`) |
 | `tools/engine/` | Desktop workflow backend and download and payload installation helpers |
-| `tests/` | Seven Python unittest modules (`test_movies.py`, `test_nup.py`, `test_romfs_pack.py`, `test_shader_perf.py`, `test_win_mtp.py`, `test_windows_compat.py` and `test_zbic_preparation.py`) and standalone host C11 tests (`tests/*.c`) |
+| `tests/` | Ten Python unittest modules (`test_bntx_trim.py`, `test_kpka_extract.py`, `test_movies.py`, `test_nup.py`, `test_romfs_pack.py`, `test_shader_perf.py`, `test_ue_pak_extract.py`, `test_win_mtp.py`, `test_windows_compat.py` and `test_zbic_preparation.py`) and standalone host C11 tests, including `test_gb_lazy_phys.c` |
 | `third_party/` | Tracked third-party source, patches and licenses |
 | `docs/` | Build, usage, profile, GUI, FAQ and license documentation |
 
@@ -68,6 +68,8 @@ The Windows MTP helper takes `put DEVICE STORAGE MTP_PATH LOCAL_PATH`. It refuse
 
 Run `./scripts/build-shader-tools.sh --uam-only` or `make shader-tools` before building the runtime. Building the runtime with stock uam disables the upscaler. `uam-kind` records which compiler was used and triggers rebuilds of the affected objects.
 
+Use `o2n_bntx_trim.py trim-dir --verify` to build a sparse replacement tree from standalone `.bntx` or `.bntx.zst` files. Pass it to `o2n_romfs_pack.py --override DIR` with the base RomFS. Overrides replace matching paths, and the last directory wins when repeated.
+
 | Changes | Required checks |
 | --- | --- |
 | All changes, including documentation | `make check-public`, `git diff --check` and byte-level checks for UTF-8 without a BOM, LF line endings, a final newline and no trailing whitespace |
@@ -77,7 +79,7 @@ Run `./scripts/build-shader-tools.sh --uam-only` or `make shader-tools` before b
 | Runtime link inputs or static libraries | After building, run `python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map` |
 | Python or Bash | Check changed Python files with `python3 -I -B` and `ast.parse`. Run `bash -n` on each changed Bash script |
 | Runtime or common logic covered by host C11 tests | Build and run the affected `tests/test_*.c` files with `gcc -std=c11 -Wall -Wextra -Werror` and the needed include paths and sources |
-| Python host tools, MTP, shader, movie, NUP, ZBIC or RomFS workflows | `py -3 -I -B -m unittest discover -s tests` |
+| Python host tools, MTP, shader, movie, NUP, ZBIC, BNTX or RomFS workflows | `py -3 -I -B -m unittest discover -s tests` |
 | Desktop release, payload or packaging workflow | After building, run `scripts/test-appimage.sh <AppImage>` or `python3 -I scripts/test-windows-bundle.py <Windows ZIP>` on the corresponding platform |
 
 If the toolchain or hardware is unavailable, report the blocked commands, the reasons and the checks you ran when you deliver the change.
@@ -86,13 +88,14 @@ If the toolchain or hardware is unavailable, report the blocked commands, the re
 
 - **Public tree.** Never commit keys, game code or data, game icons, logs, `.env`, `private/`, `data/`, `external/`, `games/*/local.ini`, `games/*/copied.json`, files larger than 4 MiB or machine-specific user paths. Game `title_id` values may appear only in `games/` and in unmodified upstream files under `third_party/`. See `scripts/check-public-tree.sh` for the checks. Keep hard-coded `title_id` values, fixed game addresses and game-specific parameters out of `src/runtime/` and `src/game/`.
 - **Game threads.** Keep `GAME_THREAD_OBJS` and the NVN, movie and vdec game-thread paths independent of newlib and libnx thread state and blocking locks. Keep `-mgeneral-regs-only -fno-tree-loop-distribute-patterns` for `GAME_THREAD_OBJS` as set in `app/Makefile`. Preserve the per-object flags for the NVN and media FP/NEON paths. Return the appropriate error type for unimplemented operations and log each kind of operation only once.
+- **Lazy physical memory.** Keep the `o2n_gb` 16 MiB fault-remap reserve when backing deferred `svcMapPhysicalMemory` allocations. Partial unmaps must preserve the surviving pages and invalidate overlapping finalized-pool notes. Keep protection for reused backing until a full chunk is unmapped.
 - **Display and VI lifecycle.** Keep the `__nx_win_init` and `__nx_win_exit` wrappers in `app/Makefile` so launch does not open a premature VI layer. Open the boot console lazily on error or early stop. Keep `vi:u` in `config/game.npdm.json` and reuse the compatible `DkSwapchain` in `nvn_dk.c` (`g_sc_cache`) across same-layer window reopens to avoid startup flashes.
 - **Wrapper NACP and native video bridge.** Keep `fix_nacp` in `scripts/pack-game.py` widening `SupportedLanguageFlag` at `0x302C` to `0x0000FFFF` and filling empty title and publisher slots so the wrapper inherits the console language. Keep cross-queue texture cache invalidation for vdec native images (`include/o2n/vdec_native.h`) through `g_native_tex_ver` and `DkInvalidateFlags_Image`.
 - **Licenses.** Keep the MIT-licensed implementation in `src/borealis_notify/` for Settings and the GUI, and exclude Borealis's upstream GPL-3.0 notification manager. The GPL-2.0 `hacBrewPack` uses Mbed TLS 2.16.12 and runs as a standalone tool. When adding or changing a statically linked library, update the inventory in `scripts/collect-licenses.py` and the license coverage in `third_party/licenses/`.
 - **Internationalization.** Keep the keys and format placeholders in the `en-US` and `zh-Hans` JSON files in sync for both UIs. Keep translation lookups and formatting in the C++ UI layer so `src/common/` remains portable C, free of Borealis and C++ internationalization dependencies. In desktop `zh-Hans` mode, try the system Simplified Chinese fonts first, then other CJK fonts and the Borealis fonts. On Switch, prefer the system Simplified Chinese fonts and their extensions in `zh-Hans` mode.
 - **Shaders.** When changing `tools/shaders/uam/o2n-uam.patch`, update the last entry in `tools/shaders/uam/changes.json` and its rules for which shaders are affected. Compare old and new compiler output with `o2n_uamcheck.py`. The runtime checks `shaders.fix.pack` first. When updating the main pack, verify that the old patch pack has been removed.
 - **Game profiles and caves.** Follow `docs/profile.md` when adding keys to `profile.ini`, `patches/*.ini` or an ignored `local.ini`. Put version-specific changes in `versions/<version>/`. After editing `asm/*.s`, regenerate the matching INI with `python3 -I scripts/o2n_cave.py <source.s>` and run `make check-cave`.
-- **Releases.** Linux x86-64 releases target Ubuntu 22.04, with symbol version ceilings of glibc 2.35 and `GLIBCXX_3.4.30`. `o2n-uam` must never link against `jemalloc`. You can use `--allow-libs` for local packaging tests on newer distributions.
+- **Releases.** Before tagging a `v*` release, add the matching `## <version>` section to `CHANGELOG.md` and run `scripts/release-notes.sh v<version>`. Linux x86-64 releases target Ubuntu 22.04, with symbol version ceilings of glibc 2.35 and `GLIBCXX_3.4.30`. `o2n-uam` must never link against `jemalloc`. You can use `--allow-libs` for local packaging tests on newer distributions.
 
 ## Code, Git and session handoff conventions
 

@@ -2,17 +2,29 @@
 
 Snapshot as of 2026-12-10. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
 
+Release preparation for `v0.1.4` is on `main`. The local `origin/main` ref is at
+`ce8a93a`. Plan A and Plan B are ready for separate commits. The coordinator
+will rebuild the release binaries, tag the release and publish it.
+
+## Plan A runtime memory work
+
+The working tree defers the 64 KiB interior of free game alias mappings from 1 MiB onward, or for smaller requests under memory pressure. The boot self-test enables the path before the game thread starts. The gate budgets 16 MiB for fault remaps, requests early reclaim below 64 MiB, and reports logical coverage separately from backing. Explicit unmap handles partial chunks and invalidates finalized-pool notes. Prior pool reuse still protects the data.
+
+The host C11 regression models the two adjacent scene mappings and verifies they need only 72 KiB eagerly. The boot self-test covers deferred backing, a CPU fault and a partial unmap. The Plan A Switch runtime built in `devkitpro/devkita64:latest` with patched `o2n-uam`. The runtime linker map license check passed, and the v14 NSP was built and installed on Switch 1 through DBI MTP. The `v0.1.4` rebuild follows the source version bump.
+
 ## Repository and build snapshot
 
 | Item | Status at handoff |
 | --- | --- |
-| Branch and version | `main`. Source version `0.1.3` in `include/o2n/version.h` |
-| Latest Switch runtime (scene AA and upscale) | `build/o2n-game.nso` is 1,231,564 bytes. GNU build ID `dd457f5d62a67d6170863845ce8d8e9ad9e1bd08`. SHA-256 `e88450662bd7648771ff5335c6b1eed42fa2f5dc8859412cc59d082c058c3e49`. Built in devkitA64 Docker with patched `o2n-uam` and `uam-kind = o2n`. |
+| Branch and version | `main`. Source version `0.1.4` in `include/o2n/version.h`. Preparing GitHub Release `v0.1.4`. |
+| Latest Switch runtime (Plan A, v14) | `build/o2n-game.nso` is 1,235,873 bytes before the `0.1.4` bump. Built in `devkitpro/devkita64:latest` with patched `o2n-uam` and `uam-kind = o2n`. |
+| Latest Fire Emblem test installation | DBI MTP installed the v14 NSP. The 256 px split RomFS and v13.2 `shaders.fix.pack` are deployed. Extended gameplay testing is pending. |
 | Latest Switch Settings (scene AA and upscale) | `build/Ounce2NX.nro` is 2,823,092 bytes. GNU build ID `b0d8b7e101244407544ca3db0ef21d580eca37f8`. SHA-256 `aac9385da63a5bac81378a5bd55f579503835b1aa0cd3be35c35b9d89b9f1fb9`. Built in devkitA64 Docker. |
+| Prior Switch runtime (scene AA and upscale) | `build/o2n-game.nso` was 1,231,564 bytes. GNU build ID `dd457f5d62a67d6170863845ce8d8e9ad9e1bd08`. SHA-256 `e88450662bd7648771ff5335c6b1eed42fa2f5dc8859412cc59d082c058c3e49`. Built in devkitA64 Docker with `uam-kind = o2n`. |
 | Prior Switch runtime (v11) | `build/o2n-game.nso` is 1,218,618 bytes. GNU build ID `0917e44f347e3e63a2deb637df9a49185980e828`. SHA-256 `b0161407cf81f32b4e376dc53c441d82b98f0b16cdde859e93261a083adaa91b`. Built in devkitA64 Docker with `uam-kind = o2n`. |
 | Prior Switch Settings (v11) | `build/Ounce2NX.nro` is 2,822,884 bytes. GNU build ID `e47d81cea64d584ef5f579b378fc7892484791d2`. SHA-256 `6599de27161858c8fc8ad76fcbb4d37819dca0ace9667f432264c3a82d40dbd0`. Built with Borealis in devkitA64 Docker with the 128-swap parser and the `256` texture-size choice. |
 | Fire Emblem NSP (v11) | `Fire Emblem Fortunes Weave.nsp` under the local `O2N_OUTPUT` titles directory is 1,346,776 bytes. SHA-256 `a7e87d07d5d5109dd74d532efd4ce898e8da9bc1a18c3257338d67ecc42b04d0`. The pack receipt matches v11 and all three local NCA payload hashes passed. DBI SD Card install returned exit code 0. |
-| Last verified Switch 1 run (v10) | Runtime log ID `99c739267cbc5db7`. The display-slimming self-test passed on Switch 1. |
+| Switch 1 display-slimming run (v10) | Runtime log ID `99c739267cbc5db7`. The display-slimming self-test passed on Switch 1. |
 | Remotes | `origin` is `https://github.com/P4rfa1t/Ounce2NX.git`. `upstream` is `https://github.com/traumzip/Ounce2NX.git` |
 | Local PR branches | `pr/fix-bindless-txq-size` and `pr/shader-perf` |
 | Runtime for earlier timeout reproductions | Build `b4bdd27d05d501d1` corresponds to the runtime source in `0270305`, with `uam-kind = o2n`. The local NSO was 1,180,135 bytes and its verified SHA-256 was `61ee010e00c0fa59134cc93ffa830275c71baa77dd9ede2710d79153b0e4b9b2`. Both Switch logs identify that runtime by build ID |
@@ -41,6 +53,9 @@ GitHub links for checking remote status. [Repository](https://github.com/P4rfa1t
 | `1146fca` | Populate all NACP language slots in game wrapper |
 | `dc6ee34` | Update development guidelines and handoff for the runtime changes |
 | `7022266`, `96ed2e9`, `6386453` | Add GPU timeout diagnostics, fix the `uam` `CFGIterator` epilogue, and record the game UBO texture binding findings |
+| `97321ad`, `7cd1568` | Restrict `texture_size` mip cuts to power-of-two textures and top up failed-map reclaims with finalized-pool data |
+| `7aacf49`, `42aebed` | Add scene anti-aliasing and upscalers, KPKA and UE Pak shader extraction, and host tooling updates |
+| `26c0fdd`, `ce8a93a` | Add the tracked Fire Emblem profile and patches, then update the README and handoff |
 
 ## Recent runtime and wrapper changes (0270305, 1146fca)
 
@@ -59,7 +74,7 @@ The runtime changes landed in `0270305` and the wrapper language change landed i
 
 ### Local untracked workspace files
 
-The three local WIP profile directories `games/fire-emblem-fortune-s-weave/`, `games/pragmata/` and `games/the-legend-of-zelda-ocarina-of-time/` remain untracked. Leave them unstaged and out of runtime commits unless their inclusion is intended.
+Local WIP consists of `games/fire-emblem-fortune-s-weave/game.ini`, `games/pragmata/`, `games/stellar-blade-complete-edition/` and `games/the-legend-of-zelda-ocarina-of-time/`. Leave them unstaged and outside the release commits.
 
 ## Scene AA and upscaling
 
@@ -67,10 +82,9 @@ The three local WIP profile directories `games/fire-emblem-fortune-s-weave/`, `g
   uses scene-resolution edges and analytic coverage weights before
   neighborhood blending. The runtime checks RGBA8 and tone-mapped RGBA16F
   on first use of the respective format.
-- Fire Emblem's local profile exposes SMAA 1x, FXAA and Off alongside the
-  six scale choices. The regenerated `game.ini` retains FXAA and Bilinear
-  + sharpening as the profile defaults. The latest Switch builds await
-  deployment and on-device GPU timing.
+- The tracked Fire Emblem profile exposes SMAA 1x, FXAA and Off alongside
+  six scale choices, with FXAA and Bilinear + sharpening as defaults.
+  On-device timings for the new options are pending.
 - Mesa software readback passed the runtime checks for SGSR 1, NIS,
   Bicubic and SMAA in both formats. SMAA blended 28 RGBA8 and 24 RGBA16F
   texels with no wrong pixels, including an offset crop. The three C11
@@ -86,7 +100,7 @@ The three local WIP profile directories `games/fire-emblem-fortune-s-weave/`, `g
 - All 12 standalone C11 tests, 123 Python tests, both UI translation checks, 10 cave sources, the build-ID check and the runtime map license check passed. The INI and NSP were deployed and read back in full over FTP. The 2,998-byte `game.ini` has SHA-256 `ed143b03ae6a6027dc1be3f6d1fd4c05bb03242459f2bb7d8bd8b831fcdcae9c`.
 - The v10 log pulled through DBI confirms the display-slimming self-test used under 8 MiB and passed the 4K clear, 720p draw and readback, and 4K promotion and readback with zero GPU errors.
 
-## Fire Emblem v12 test build
+## Fire Emblem v12 test build history
 
 - v11 ran at 960×540 with dynamic resolution disabled. At frame 8,571 it
   failed a 3,032 KiB physical allocation with about 1 MiB free. v12 lets a
@@ -109,16 +123,16 @@ The three local WIP profile directories `games/fire-emblem-fortune-s-weave/`, `g
   they address 4,096 and 2,048 bytes respectively. The runtime inherits
   the full-chain height. The Switch 2 source mip offsets and the cause of
   the v10 seams still need a hardware or source-data check.
-- Performance replaces the clustered-light and local-probe blocks with
-  their existing empty-list paths in all 25 centered deferred shaders.
+- The v12 Performance mode replaced the clustered-light and local-probe
+  blocks with their existing empty-list paths in all 25 centered deferred shaders.
   Directional lighting, global environment, material inputs, emissive
   and fog stay active. The 30 forward entries reuse the centered 1-tap
   shaders. The hot deferred shaders go from 42,496 bytes and 166/167 GPRs
   to 17,920/18,176 bytes and 68/66 GPRs. Both contact-shadow passes swap
   to a white RGBA mask (256 bytes, 4 GPRs).
 - The updated runtime, Settings and host generator support 256 shader
-  swap rows. The local profile generates 167 rows targeting 136 unique
-  replacements. The 157-entry fix pack retains the 21 image conversions
+  swap rows. The v12 profile generated 167 rows targeting 136 unique
+  replacements. Its 157-entry fix pack retained the 21 image conversions
   byte-for-byte. The profile sets 960×540, a 640×360 floor, 256 textures
   and the GPU bind cache. The runtime defaults to dynamic resolution and
   30 FPS, and the upscale group defaults to sharp.
@@ -130,12 +144,12 @@ The three local WIP profile directories `games/fire-emblem-fortune-s-weave/`, `g
   2400 MHz. These are consistent with external clock control. The log
   records the actual rates and leaves the clock tool's policy unknown.
 
-## Fire Emblem local quality settings (v11)
+## Fire Emblem quality settings and v11 validation
 
 - Shadow map sizes are 1536, 768 (default), 512 and 256. The patch changes Profile 5's shadow-map side length at initialization, which both the target allocation and the texel-offset calculations use.
 - At `texture_size = 256` the old mip cut could reduce the 5150×4840 world map to 160×151, exposing seams in its block-compressed mip layout. The retained v8 log reports two NPOT world-map textures totaling 27 MiB and two 1920×1080 backgrounds totaling 6 MiB. The runtime now keeps both dimensions of NPOT textures at full resolution and continues cutting eligible power-of-two textures.
 - The old shadow variants kept samples from the far left of the Poisson disk and rotated those offsets per pixel. Fast now uses a fixed four-tap grid centered at the projected UV in each deferred block. Both Fast and Sharp use a centered tap in the forward blocks, and Sharp uses one centered tap in the deferred blocks as well. The existing depth comparisons and cascade selection are preserved. The verified 2D shadow lookups have zero noise-driven rotation. Deferred cubemap shadows retain their original filtering.
-- The profile uses 110 of the 128 shader-swap slots for 25 deferred and 30 forward shaders, with 55 swaps per mode. The forward list includes the four supplied keys plus 26 matches selected from retained hardware logs and the warm list because the raw v9 log was unavailable. All 110 variants compiled with zero diagnostics and valid DKSH headers. The patch pack contains all 110 replacement keys and all 21 original image entries byte-for-byte.
+- The v11 profile used 110 of the 128 shader-swap slots for 25 deferred and 30 forward shaders, with 55 swaps per mode. The forward list included the four supplied keys plus 26 matches selected from retained hardware logs and the warm list because the raw v9 log was unavailable. All 110 variants compiled with zero diagnostics and valid DKSH headers. The v11 patch pack contained all 110 replacement keys and all 21 original image entries byte-for-byte.
 - Profile 5's field at `+0x30` sets the character shadow map scale. The code at `main+0xc09dfc` and `main+0xc0a04c` derives allocation dimensions from the scale. The calculation at `main+0xc0a918` stores the same per-slot dimensions. The cave preserves the adjacent field and retains Half (1024) as the default. The profile enables the per-queue graphics bind cache, which omits unchanged bindings within a submission and clears at submission and device-reset boundaries.
 - The two v10 GPU candidates require different changes. `6125d3ebdbf8ca8b` blends material samples and writes G-buffer outputs. `50461cd65da128e6` jitters a ray along screen-space depth for contact shadows. Neither has the Poisson cascade sampling pattern.
 - DBI `s10001` full readbacks matched the new Settings NRO, `game.ini` (13,528 bytes, SHA-256 `fedbadabb4e57f9d4a467d8edd1e1dbee83ecfb3ff3c156022c6df4e2cd750d5`) and `shaders.fix.pack` (4,331,944 bytes, SHA-256 `a85af9cf0fd349a3f869bcd130d5e01ab1b4de483cb6562806b9d718cbefe045`). The v11 NSP was sent through `s10005` with exit code 0. DBI listed the installed title, then disconnected during the optional installed-NSP export.
@@ -146,7 +160,7 @@ The refreshed portable ZIP bundles the v11 NSO and NRO, the UCRT64 GUI and the p
 
 ## Switch 1 hardware status
 
-The December 9 hardware report covers *Fire Emblem: Fortune's Weave* with Update 1.1.1.
+The December 9–10 reports cover *Fire Emblem: Fortune's Weave* with Update 1.1.1.
 
 ### Verified on hardware
 
@@ -156,6 +170,7 @@ The December 9 hardware report covers *Fire Emblem: Fortune's Weave* with Update
 | Wrapper language selection, build `258c20124d4a727f` or later | `GetDesiredLanguage` returned `"zh-Hans"` automatically without a manual language override. |
 | Startup flash, build `3f0e7e8f5eb19f72` or later | The user confirmed the flash was gone. `window 1` reused the cached swapchain across a window reopen. |
 | Post-dialogue 147 MiB allocation failure | With per-game `texture_size = 512` in `settings.ini`, the runtime skipped 554 MiB of larger mip levels and returned 239 MiB. It loaded pools 463–486 and reached frame 2075 with 106 MiB free and zero failed maps. |
+| v13.2 `shaders.fix.pack` | Deployed to Switch 1, 754 entries and 29,850,632 bytes. Dynamic shadow-bias scaling (`1536 / textureSize(cascade0)`) eliminated black shadow-acne blotches at `Shadow map: 512` on hardware. The rebuilt non-black `spcf:perf` keeps clustered dynamic lights and local probes and skips only point and spot shadow-map taps. |
 
 ### Perceived loading time
 
@@ -265,15 +280,18 @@ The runtime and Settings share the `full`, `2048`, `1024`, `512`, `256` choices.
 
 The retained v6 hardware log shows DLSS network 2 evaluating at 960×540 with 1280×720 output. The single-frame stand-in used FXAA, bilinear filtering and sharpening while the 3D render size remained at 960×540. In Update 1.1.1, `main+0xab0500` computes Halton(2, 3) jitter and stores the current pair at camera offsets `+0x4c4` and `+0x4c8`. It keeps the previous pair at `+0x4cc` and `+0x4d0`. At `main+0xab085c` it subtracts the pair scaled by `(2/width, -2/height)` from the projection. The pass at `main+0xbc39a0` reads the same pair for `SetJitterOffset` at `main+0xb71130`, then `EvaluateDlss` at `main+0xb711e0`.
 
-The local `37-jitter.ini` zeroes both components before their stores and projection use on the Halton and negative-phase paths. All five expected words were checked against the hash-verified, decompressed `main`. The patch retains the phase update, viewport dimensions and projection operations. Its visual effect and memory usage at `256` await Switch 1 verification.
+The tracked `37-jitter.ini` zeroes both components before their stores and projection use on the Halton and negative-phase paths. All five expected words were checked against the hash-verified, decompressed `main`. The patch retains the phase update, viewport dimensions and projection operations. Its visual effect and memory usage at `256` await Switch 1 verification.
 
 ## Immediate next steps
 
-Replay the v11 route with v12 and diagnostics enabled. Check that the log
-identifies v12 and records the selected lighting and contact-shadow options.
-Compare Sharp and Performance at matched CPU, GPU and memory clocks.
-Record deferred/contact pass timing, dynamic-resolution steps, map seams
-and memory headroom through the frame-8,571 chapter transition.
+- Verify Plan A with the installed v14 NSP and repeat on the `v0.1.4`
+  rebuild. Keep Plan B's 256 px trimmed RomFS and the v13.2
+  `shaders.fix.pack` deployed for the combined test across new scenes and
+  dungeons. Record memory headroom, frame times, map seams and shadow
+  quality, including the chapter transition that exhausted memory in v11.
+- If dungeon corridors still look too dark, try a gentle ambient-light floor.
+- If more RAM headroom is needed later, investigate trimming BNTX textures
+  embedded in BFRES files.
 
 ## Main workflows
 
@@ -305,12 +323,13 @@ and memory headroom through the frame-8,571 chapter transition.
 | Directory | `profile.ini` | `asm/` | `patches/` | `custom_shaders/` | `versions/` |
 | --- | --- | --- | --- | --- | --- |
 | `games/fast-fusion/` (Fast Fusion) | Yes | 8 `.s` files | 15 `.ini` files | None | None |
+| `games/fire-emblem-fortune-s-weave/` (Fire Emblem: Fortune's Weave) | Yes | 2 `.s` files | 9 `.ini` files | None | None |
 | `games/mariotennis/` (Mario Tennis Fever) | Yes | None | 8 `.ini` files | None | None |
 | `games/pokopia/` (Pokopia) | Yes | 1 `.s` file | 12 `.ini` files | 9 `.glsl` files | None |
 
 The table lists tracked profiles. For the local WIP profiles, see [Local untracked workspace files](#local-untracked-workspace-files).
 
-`games/local.ini.template` lists paths for the local ExeFS, game icon, shader pack and video pack, along with clock and video preferences. Copy it into the matching profile directory as the ignored `local.ini`. The public `patches/*.ini` files load in filename order. Multi-version profiles support `versions/<version>/version.ini` and per-version `patches/`, `asm/` and `custom_shaders/` directories. The three tracked profiles each target a single version. Module build IDs and expected original patch values constrain the target code. See the [profile guide](docs/profile.md).
+`games/local.ini.template` lists paths for the local ExeFS, game icon, shader pack and video pack, along with clock and video preferences. Copy it into the matching profile directory as the ignored `local.ini`. The public `patches/*.ini` files load in filename order. Multi-version profiles support `versions/<version>/version.ini` and per-version `patches/`, `asm/` and `custom_shaders/` directories. Each tracked profile targets a single version. Module build IDs and expected original patch values constrain the target code. See the [profile guide](docs/profile.md).
 
 ### PC tools and scripts
 
@@ -325,7 +344,7 @@ when the cached shader index has only its header or is empty.
 | --- | --- |
 | `tools/shaders/` | `o2n_cra.py` reads CRA, `o2n_shextract.py` extracts NVN2, `o2n_shbuild.py` translates, compiles and packs shaders, and `o2n_uamcheck.py` verifies incremental rules. `requirements.txt` pins `lz4` and, for Python versions earlier than 3.14, `backports.zstd`. `LICENSE-nxnative.txt` records the source. `uam/` contains `o2n-uam.patch` and `changes.json` |
 | `tools/shaders/xlate/` | `Program.cs` supports GLSL or SPIR-V output and binding JSON. `o2n_xlate.csproj` defines a `net10.0` executable, enables unsafe code, disables nullable analysis and references the vendored Ryujinx code. `selftest` includes `HalfLaneTest.cs` and `PredLutTest.cs` |
-| `tools/host/` | `o2n_nup.py` validates and unpacks NUP files. `o2n_movies.py` re-encodes video and builds overlay packs. `o2n_shpack.py` writes the main DKSH pack, split volumes, patch packs and storage-buffer correction tables. `o2n_romfs_pack.py` builds split RomFS images. `o2n_zbic.c` and `o2n_zbic.py` provide standalone ZBIC decoding and NSO preparation |
+| `tools/host/` | `o2n_nup.py` validates and unpacks NUP files. `o2n_movies.py` re-encodes video and builds overlay packs. `o2n_shpack.py` writes the main DKSH pack, split volumes, patch packs and storage-buffer correction tables. `o2n_bntx_trim.py` trims standalone BNTX mip chains, and `o2n_romfs_pack.py` builds split RomFS images with optional `--override` directories. `o2n_zbic.c` and `o2n_zbic.py` provide standalone ZBIC decoding and NSO preparation |
 | `tools/engine/` | `o2n_engine.py` connects the local CLI to the GUI. `o2n_fetch.py` fetches source and a toolkit for the matching commit or installs the payload bundled in a desktop release |
 | `scripts/bootstrap.sh`, `env.sh` and `build.sh` | Set up a new checkout and check tools, load the environment, and forward to `make`, respectively |
 | `scripts/build-settings.sh`, `build-gui.sh`, `build-shader-tools.sh` and `build-hacbrewpack.sh` | Build Settings, the desktop GUI, the offline shader tools and the standalone NSP packer, respectively |
@@ -363,25 +382,52 @@ The matrix records the latest reported local checks and the earlier release CI r
 
 | Check | Coverage | Status at handoff |
 | --- | --- | --- |
-| `make check-public` and `git diff --check` | Scan the public tree and check patch whitespace | Passed in WSL2 Ubuntu for the current working tree |
+| `make check-public` and `git diff --check` | Scan the public tree and check patch whitespace | `git diff --check` and a fallback scan of 1,097 Git-visible paths passed. The Windows sandbox blocks Git Bash, MSYS2 Bash and WSL. |
 | `py -3 -I -B scripts/check-i18n.py` / `make check-i18n` | Check translation keys, placeholders and literal lookup calls | Both UIs passed with both languages. Earlier desktop checks also matched the copied Borealis resources and project JSON to their sources |
-| `py -3 -I -B -m unittest discover -s tests` | Seven modules covering Windows host tools, MTP, shader, movie, NUP, ZBIC and split RomFS workflows | All 124 passed for v11, including the 128-swap limit. |
-| Standalone host C11 tests | Build with `gcc -std=c11 -Wall -Wextra -Werror` and run with the needed project sources | All 12 passed for v11 in WSL2, including the NPOT texture regression. The RomFS C fixture also passed in WSL2 and the Windows Python suite. |
-| `make -C app FRONT=game` and `scripts/check-build-id.py` | Build the runtime and verify the ID the boot log reads | Passed for `0917e44f347e3e63` in devkitA64 Docker with `uam-kind = o2n`. `o2n_dk_tic.o` owns `dkImageDescriptorInitialize` and the map excludes `tic_generate.o`. |
+| `py -3 -I -B -m unittest discover -s tests` | Ten modules covering Windows host tools, MTP, shader extraction and compilation, movies, NUP, ZBIC, BNTX and split RomFS | All 145 passed during Plan B validation. The release-prep Windows sandbox blocks temporary-directory and process operations needed by the full suite. All 11 BNTX and RomFS tests passed with inherited permissions on temporary test directories. |
+| Standalone host C11 tests | Build with `gcc -std=c11 -Wall -Wextra -Werror` and run with the needed project sources | The lazy physical memory, reclaim and gate affinity tests passed in release preparation. The RomFS C fixture passed in the Windows Python suite. |
+| `make -C app FRONT=game` and `scripts/check-build-id.py` | Build the runtime and verify the ID the boot log reads | Plan A built in devkitA64 Docker with `uam-kind = o2n`. The release rebuild follows the version bump. The earlier v11 build-ID check passed for `0917e44f347e3e63`. |
 | `scripts/build-settings.sh switch` | Build the Settings NRO | Passed for v11 in devkitA64 Docker. The embedded build ID matches the linked ELF and the installed SD readback matches the local SHA-256. |
-| `make check-cave` | Assemble with devkitA64 and compare generated patch INI files | All 11 cave sources matched in Docker, including the two local Fire Emblem caves. |
+| `make check-cave` | Assemble with devkitA64 and compare generated patch INI files | All 11 cave sources matched in Docker, including the two tracked Fire Emblem caves. |
 | `external/xlate/o2n_xlate selftest` or `external/xlate/o2n_xlate.exe selftest` | Half-precision lane folding, all 256 PLOP3 truth tables and operand constraints | The Windows translator passed in the portable ZIP smoke test |
-| `python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map` | Check that the license inventory covers every statically linked library | Passed for `0917e44f347e3e63`. |
+| `python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map` | Check that the license inventory covers every statically linked library | Passed for the pre-bump Plan A runtime. |
 | `scripts/test-appimage.sh <AppImage>` | Unpack and install with an isolated temporary HOME and PATH, then check tools, licenses, Python dependencies, selftest, a DKSH sample, the uam ID and shared libraries | Passed in the GitHub Actions `appimage` job. Verify window behavior separately |
 | `python3 -I scripts/test-windows-bundle.py <Windows ZIP>` | Check installation, PE imports, licenses, doctor and tools in an isolated directory | Passed for the v11 Windows portable ZIP. |
 | `python3 -I tools/shaders/o2n_uamcheck.py <old-uam> <new-uam> <work-dir>` | Compare output from two uam versions to find shaders missed by the `changes.json` rules | Zero misses in a 300-shader sample for `77016ace85149b0c` |
 | `python3 -I tools/engine/o2n_engine.py --repo . doctor` | Report the current checkout's tools, payload and prerequisites for each step | Passed in the isolated installation of the Windows portable ZIP |
-| Byte inspection and `python3 -I -B` with `ast.parse` | Check UTF-8 without BOM, LF, final newlines, whitespace and changed Python syntax | Passed for the v11 changes and generated profile files. |
+| Byte inspection and `python3 -I -B` with `ast.parse` | Check UTF-8 without BOM, LF, final newlines, whitespace and changed Python syntax | Passed for the 19 release files, including syntax checks for three Python files. |
 | `boot_stop=selftest` / `boot_stop=map` | On Switch 1, stop after the synthetic CPU self-test or at the end of mapping to isolate startup problems | Available for targeted hardware checks |
-| `src/runtime/selftest.c`, `commit_boot.c`, `nvn_selftest.c` and `nvn_cstest.c` | Verify rewriting, mapping and the SVC gate, lazy memory fault recovery, NVN and compute shaders on hardware. Additional self-tests cover upscaling and YUV | v6 reached 20,381 presents. The installed v7 runtime is awaiting the Switch 1 gameplay replay. |
+| `src/runtime/selftest.c`, `commit_boot.c`, `nvn_selftest.c` and `nvn_cstest.c` | Verify rewriting, mapping and the SVC gate, lazy memory fault recovery, NVN and compute shaders on hardware. Additional self-tests cover upscaling and YUV | The v10 display-slimming self-test passed on Switch 1. Check the v14 deferred physical memory self-test and gameplay logs during the combined hardware replay. |
 | `O2N_LANG` and `O2N_UI_SCRIPT` | Verify Settings choices through the desktop test build | Native UCRT64 Settings selected `256` from `512` and saved it in `en-US`, then reloaded and displayed `256` in `zh-Hans`. |
 
 The release workflow, `.github/workflows/release.yml`, runs manually or when a `v*` tag is pushed. The `switch` job builds the runtime and NRO in a devkitA64 container and checks patched uam and linker map license coverage. The `linux` job builds the Linux x86-64 toolkit. The `appimage` job builds and tests the AppImage on Ubuntu 22.04, with additional smoke tests on Debian 12, Fedora 41 and Arch. The `windows` job reuses the `switch` artifacts, builds the native tools and GUI in UCRT64, produces the toolkit and portable ZIP, and runs smoke tests. A tag run collects the artifacts from both platforms and creates a draft release. Manual run 47878644765 for `bb9c6c2` passed `switch`, `linux`, `appimage` and `windows` with the built Switch NSO and NRO. The `release` job was skipped as expected for `workflow_dispatch`. [GitHub Actions run 47878644765](https://github.com/P4rfa1t/Ounce2NX/actions/runs/47878644765)
+
+## Plan B offline BNTX trimming
+
+`tools/host/o2n_bntx_trim.py` trims standalone Switch 2 and Switch 1 archives in a
+loose RomFS tree. It copies retained block-linear mip data verbatim, rewrites
+BRTD image offsets and relocations, and publishes only files that shrink. Give
+each run a new or empty output directory. Use `trim-dir --dry-run --verify` to
+measure recompressed sizes and verify retained bytes without creating an output
+tree. The `verify` command checks an existing file or tree. Zstd uses Python 3.14's
+standard library or the optional `zstandard` package.
+
+```sh
+python3 -I tools/host/o2n_bntx_trim.py trim-dir romfs --out romfs-256 --max-size 256 --verify
+python3 -I tools/host/o2n_romfs_pack.py romfs romfs.o2n-img --override romfs-256
+```
+
+Repeated `--override` directories replace matching base paths in order. The
+last match supplies the file and size. Keep the dump, overrides and split image
+in separate directories.
+
+In Fire Emblem Update 1.1.1, all 4,564 standalone `.bntx.zst` archives passed
+validation, covering 8,052 textures across 13 formats. The 256 px sparse
+override trimmed 5,921 textures across 245 archives, saving 2.90 GiB compressed
+and 5.01 GiB uncompressed. The repacked split RomFS image `3f14beac2a30b4d8`
+contains 252,686 files in 13 chunks and occupies 24.17 GiB. The original image
+occupied 27.06 GiB in 14 chunks. The new image was deployed and size-verified
+on Switch 1 through DBI MTP. The existing `movies.pack` remains compatible.
 
 ## Maintenance pitfalls
 

@@ -17,9 +17,9 @@ Other games are untested.
 
 ## Fire Emblem: Fortune's Weave (this fork)
 
-The local profile in `games/fire-emblem-fortune-s-weave/` targets Update
-1.1.1. The latest test build is v12 (`0.1.3-v12` on the title). Use ExeFS and
-RomFS from your own dump.
+The profile in `games/fire-emblem-fortune-s-weave/` targets Update 1.1.1.
+The latest installed test build is v14. Newly packaged titles use the
+runtime version (`0.1.4`). Use ExeFS and RomFS from your own dump.
 
 ### Current status (2026-12-10)
 
@@ -29,23 +29,22 @@ RomFS from your own dump.
 - At 960×540, v11 measured 22.6 ms average and 31.8 ms peak for a hot
   deferred lighting pass. The contact-shadow pass averaged 2.8 ms and peaked
   at 4.4 ms. v11 exhausted memory at frame 8,571 on a 3,032 KiB allocation.
-- v12 can reclaim finalized-pool data when a failed allocation recovers too
-  little from zero pages. Its Performance lighting and contact-shadow
-  options passed offline compilation and pack verification. Replay the
-  v11 route on Switch 1 to measure frame times, check lighting and the map,
-  and confirm the allocation succeeds.
+- The v14 runtime, the 256 px trimmed RomFS image and the v13.2 shader
+  fix pack were deployed to Switch 1. The shader fix eliminated black
+  shadow-acne blotches at a 512 px shadow map size in hardware testing.
+  Combined gameplay verification across new scenes and dungeons is pending.
 
 ### What it takes
 
-- **Memory.** Lazy memory, partial GPU pools, 4K-to-720p render-target
-  slimming, and `texture_size = 256` reduce peak memory. Finalized-pool
-  reclaim protects backing data seen in later pools. NPOT map textures
-  stay at full size while the Switch 2 mip layout is being verified.
-- **Shaders.** `shaders.fix.pack` includes 21 image-conversion fixes and
-  centered shadow filters. Performance uses one centered tap, directional
-  light and the global environment, with clustered lights and local
-  reflection probes skipped in deferred passes. Contact shadows can be
-  disabled independently. `gpu_bind_cache = on` reduces repeated GPU binds.
+- **Memory.** Demand-paged physical allocations, partial GPU pools,
+  4K-to-720p render-target slimming and `texture_size = 256` reduce peak
+  memory. Finalized-pool reclaim protects backing data seen in later
+  pools. The runtime keeps NPOT textures at full resolution.
+- **Shaders.** The v13.2 `shaders.fix.pack` includes image-conversion
+  fixes and centered shadow filters. Its Performance option keeps
+  directional light, clustered dynamic lights and local probes and skips
+  point and spot shadow-map taps in deferred passes. Contact shadows can
+  be disabled independently. `gpu_bind_cache = on` reduces repeated GPU binds.
 - **Resolution and graphics.** The live-resolution hook adjusts the 3D
   scene between 640×360 and 960×540 before upscaling to 720p output.
   Shadow-map and character-shadow atlas sizes can be set separately.
@@ -67,8 +66,8 @@ RomFS from your own dump.
 | Shadow and lighting | `spcf:perf` (Performance) |
 | Character shadows | `env:half` (1024) |
 | Contact shadows | `cshadow:off` |
-| Diagnostics | `diagnostics = on` for v12 verification, `off` for normal play |
-| Console clocks | `handheld_clocks = system` in desktop per-game settings for the v12 clock-tool test. Use `retail` for the stock handheld performance request. Compare timings at matched measured clocks. |
+| Diagnostics | `diagnostics = on` for hardware verification, `off` for normal play |
+| Console clocks | `handheld_clocks = system` in desktop per-game settings when using external clock control. Use `retail` for the stock handheld performance request. Compare timings at matched measured clocks. |
 
 ## What you need
 
