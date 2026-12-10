@@ -31,9 +31,17 @@ void o2n_reclaim_own(void);
    reclaim mark (and the last pass is not too recent). */
 void o2n_reclaim_tick(void);
 
+/* A failed allocation can use finalized data after a complete zero-page scan
+   even when that scan found some, but fewer than the target bytes. */
+static inline bool o2n_reclaim_kept_needed(bool failed, bool stopped, uint64_t got,
+                                           uint64_t want)
+{
+    return failed && !stopped && got < want;
+}
+
 /* A pass now, aiming for want bytes, from a runtime thread. After a failed
-   map, if no zero pages were found, it may also reclaim some finalized-pool
-   data with no observed reuse. Returns the bytes given back. Rate limited. */
+   map, a short zero-page scan may be topped up with finalized-pool data
+   with no observed reuse. Returns the bytes given back. Rate limited. */
 uint64_t o2n_reclaim_now(uint64_t want, bool failed);
 
 /* Service thread: give back whole, all-zero lazy chunks in this range.

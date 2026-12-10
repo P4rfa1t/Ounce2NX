@@ -907,21 +907,21 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed)
         svcSleepThread(gap_ns); /* let the game run between pauses */
     }
     g_last_cpu_got = got;
-    /* Finalized pool data may be reused on reassignment. Only fall back to
-       it after a failed allocation and an uninterrupted zero-yield scan. */
+    /* After a failed allocation, top up an uninterrupted zero-page scan.
+       kept_batch still protects finalized data with observed pool reuse. */
     uint64_t kept_want = want < RECLAIM_NOW_WORTH ? want : RECLAIM_NOW_WORTH;
-    if (failed && !got && !stopped && g_own_on &&
+    if (o2n_reclaim_kept_needed(failed, stopped, got, kept_want) && g_own_on &&
         __atomic_load_n(&g_o2n_gb_keep.n, __ATOMIC_RELAXED)) {
         uint32_t knext = 0, locked = 0;
         more = 1;
-        while (more && !got && resource_left() > RECLAIM_RESOURCE_SPARE) {
+        while (more && got < kept_want && resource_left() > RECLAIM_RESOURCE_SPARE) {
             if (!batch(&knext, kept_want, &got, pause_ns, true, &more)) {
                 break;
             }
             if (more == 2 && ++locked > 8) {
                 break;
             }
-            if (more && !got) {
+            if (more && got < kept_want) {
                 svcSleepThread(gap_ns);
             }
         }
