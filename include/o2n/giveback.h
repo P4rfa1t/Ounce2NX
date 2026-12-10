@@ -24,8 +24,9 @@
  *
  * With lazy memory, memory reclaims (src/runtime/reclaim.c) give back
  * all-zero chunks of the rest of the game's own memory the same way
- * (o2n_gb_reclaim), with the game paused: the bits then say what to map
- * again for the CPU, the GPU and SVCs alike.
+ * (o2n_gb_reclaim), with the game paused. The gate also uses the same bits
+ * to defer backing newly mapped physical memory. The bits say what to map
+ * for the CPU, the GPU and SVCs alike.
  */
 
 #include <stdbool.h>
@@ -36,6 +37,9 @@
 
 #define O2N_GB_SHIFT 16 /* 64 KiB chunks */
 #define O2N_GB_CHUNK (1ull << O2N_GB_SHIFT)
+#define O2N_GB_LAZY_MIN (1ull << 20)
+#define O2N_GB_FAULT_RESERVE (16ull << 20)
+#define O2N_GB_RECLAIM_BELOW (64ull << 20)
 
 typedef struct {
     uint64_t base; /* chunk aligned */
@@ -61,13 +65,18 @@ typedef struct {
        (o2n_gb_drop_check). */
     uint64_t *dropped;
     uint64_t drop_bytes; /* bytes o2n_gb_drop gave back in all */
+    uint64_t deferred; /* newly allocated bytes whose backing was deferred */
+    uint64_t fail_addr; /* first fault remap handed to the crash handler */
+    uint32_t fail_rc;
 } O2nGiveback;
 
 /* The exception entry (src/runtime/commit_asm.s) reads these offsets. */
 _Static_assert(offsetof(O2nGiveback, base) == 0x00 && offsetof(O2nGiveback, size) == 0x08 &&
                    offsetof(O2nGiveback, bits) == 0x10 && offsetof(O2nGiveback, out) == 0x18 &&
                    offsetof(O2nGiveback, taken) == 0x30 && offsetof(O2nGiveback, faults) == 0x38 &&
-                   offsetof(O2nGiveback, own) == 0x40,
+                   offsetof(O2nGiveback, own) == 0x40 &&
+                   offsetof(O2nGiveback, fail_addr) == 0x68 &&
+                   offsetof(O2nGiveback, fail_rc) == 0x70,
                "O2nGiveback layout");
 _Static_assert(O2N_GB_SHIFT == 16, "the exception entry maps 64 KiB chunks");
 
@@ -91,6 +100,40 @@ bool o2n_gb_is_out(const O2nGiveback *g, uint64_t addr);
 /* Bytes of the whole chunks inside [addr, addr + size) given back now (the
    parts outside the covered range count nothing). */
 uint64_t o2n_gb_out(const O2nGiveback *g, uint64_t addr, uint64_t size);
+
+/* Intersection with outstanding chunks, including partial chunks. */
+uint64_t o2n_gb_coverage(const O2nGiveback *g, uint64_t addr, uint64_t size);
+
+/* Clip a kernel free block to the run of out/free chunks containing addr.
+   Returns whether the result is logical physical memory (out). */
+bool o2n_gb_query(const O2nGiveback *g, uint64_t addr, uint64_t *lo, uint64_t *hi);
+
+static inline bool o2n_gb_phys_fits(uint64_t free, uint64_t need)
+{
+    return !need || (free >= O2N_GB_FAULT_RESERVE && need <= free - O2N_GB_FAULT_RESERVE);
+}
+
+typedef struct {
+    uint64_t lo, hi; /* whole-chunk interior */
+    uint64_t head, tail; /* boundary bytes to map now */
+} O2nGbLazyMap;
+
+/* Plan a request the gate verified is entirely kernel-free and in the
+   game's physical mapping region. Both end fragments must fit. */
+bool o2n_gb_lazy_plan(const O2nGiveback *g, uint64_t addr, uint64_t size, uint64_t free,
+                       O2nGbLazyMap *plan);
+/* Publish a planned interior after both edges succeeded. Returns newly
+   allocated bytes, preserving existing out chunks and their data notes.
+   The caller serializes against backing and explicit unmaps. */
+uint64_t o2n_gb_defer(O2nGiveback *g, const O2nGbLazyMap *plan);
+uint32_t o2n_gb_apply_lazy(O2nGiveback *g, const O2nGbLazyMap *plan, const O2nGbOps *ops,
+                           uint64_t *deferred, uint32_t *undo_rc);
+
+/* Unmap a kernel-validated physical range. At most two partially covered
+   outstanding chunks are backed first so their surviving pages retain the
+   mapping. Fully covered chunks are forgotten only after kernel success.
+   The caller serializes against backing and explicit maps. */
+uint32_t o2n_gb_phys_unmap(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOps *ops);
 
 /* Gives back the whole chunks inside [addr, addr + size) that read all zero
    and are not given back yet, each run of them with one unmap. A chunk that
@@ -163,8 +206,9 @@ typedef struct {
        zeroed words), or NULL. bits: the chunks noted now (o2n_gb_kept_check).
        reused: chunks a pool was made over while they were noted or lost (the
        game uses that memory again as it left it). lost: chunks a reclaim
-       gave back with noted data (o2n_gb_reclaim_kept). The game's own map or
-       unmap over a chunk clears its reused and lost bits (o2n_gb_keep_forget). */
+       gave back with noted data (o2n_gb_reclaim_kept). A physical unmap
+       invalidates overlapping notes and clears reuse and loss for chunks
+       it covers in full (o2n_gb_keep_forget). */
     uint64_t *bits;
     uint64_t *reused;
     uint64_t *lost;
@@ -185,6 +229,8 @@ uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t
 
 /* Forgets run i. */
 void o2n_gb_keep_remove(O2nGbKeep *k, const O2nGiveback *g, uint32_t i);
+/* Keep every chunk of a reused run protected until the game unmaps it. */
+void o2n_gb_keep_retire(O2nGbKeep *k, const O2nGiveback *g, uint32_t i);
 
 /* Bytes of the chunks [addr, addr + size) touches that are noted now (a pool
    made over the data a finalized pool left). Atomics only: any thread,
@@ -203,10 +249,11 @@ uint64_t o2n_gb_keep_made_over(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr
 /* Whether a chunk [addr, addr + size) touches is marked reused; whether the
    chunk at addr is lost (atomics only). */
 bool o2n_gb_kept_reused(const O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t size);
+bool o2n_gb_kept_valid(const O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t size);
 bool o2n_gb_is_lost(const O2nGbKeep *k, const O2nGiveback *g, uint64_t addr);
 
-/* The game mapped or unmapped [addr, addr + size) itself: the whole chunks
-   inside are neither reused nor lost any more (atomics only). */
+/* A successful physical unmap invalidates notes on any touched chunk, and
+   clears reused and lost on whole chunks (atomics only). */
 void o2n_gb_keep_forget(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t size);
 
 /* Gives back the noted run e if its bytes are unchanged: checks that it is
@@ -230,10 +277,9 @@ void o2n_nvn_kept_unlock(void);
 /* A reclaim gave back n bytes of it (counted for the status line). */
 void o2n_nvn_kept_given(uint64_t n);
 
-/* The runtime's give-back over the alias region (src/runtime/nvn_dk.c): the
-   SVC gate tells it of the game's own successful MapPhysicalMemory and
-   UnmapPhysicalMemory. Game threads. */
-void o2n_nvn_gb_forget(uint64_t addr, uint64_t size);
+/* Serialized against the game's physical map/unmap and the fault entry.
+   One attempt, with no reclaim wait while holding the mapping lock. */
+uint32_t o2n_gate_gb_back(uint64_t addr, uint64_t size);
 /* Sets the give-back up over the alias region if it is not yet (the first
    GPU-only pool does it otherwise). False if it cannot. Launcher or NVN
    service thread. */

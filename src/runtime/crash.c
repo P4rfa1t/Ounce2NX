@@ -86,9 +86,15 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
             O2N_ERR("lazy memory: the chunk is marked mapped but the access kept faulting");
         }
     }
+    if (ec == 0x24 && (ctx->esr & 0x3c) == 0x04 && g_o2n_gb.fail_rc &&
+        (ctx->far.x & ~(O2N_GB_CHUNK - 1)) == g_o2n_gb.fail_addr) {
+        out_of_memory |= o2n_commit_rc_waits(g_o2n_gb.fail_rc);
+        O2N_ERR("game memory: fault backing physical chunk 0x%lx failed with 0x%x",
+                (unsigned long)g_o2n_gb.fail_addr, g_o2n_gb.fail_rc);
+    }
     if (__atomic_load_n(&g_o2n_gate_phys.maps, __ATOMIC_RELAXED)) {
-        O2N_ERR("game memory: %lu MiB mapped by the game itself (%lu MiB of it given back by the "
-                "runtime; peak %lu MiB), %lu failed map(s)%s",
+        O2N_ERR("game memory: %lu MiB logically mapped (%lu MiB without backing, peak %lu MiB), "
+                "%lu failed map(s)%s",
                 (unsigned long)(__atomic_load_n(&g_o2n_gate_phys.mapped, __ATOMIC_RELAXED) >> 20),
                 (unsigned long)(__atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED) >> 20),
                 (unsigned long)(__atomic_load_n(&g_o2n_gate_phys.peak, __ATOMIC_RELAXED) >> 20),

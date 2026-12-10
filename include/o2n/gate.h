@@ -169,12 +169,10 @@ uint32_t o2n_gate_commit(uint64_t addr, uint64_t size);
 /* The game's own physical memory: svcMapPhysicalMemory and
    svcUnmapPhysicalMemory, which the SDK's virtual address memory uses (on
    with a system resource in the npdm: StandardAllocator::Initialize(nullptr,
-   size) and nn::os::AllocateMemoryPages). The lazy heap's reclaim and
-   lazy heap never sees these pages, so they are counted: bytes the kernel
-   newly mapped or unmapped per call, measured with QueryMemory (both SVCs
-   skip the parts already in the wanted state). A map that fails for want of
-   memory waits for reclaim passes like the runtime's own maps (gate.c
-   phys_call). */
+   size) and nn::os::AllocateMemoryPages). Logical coverage is measured
+   from kernel mappings and outstanding give-back chunks, so deferring,
+   reclaiming or backing a chunk doesn't change these totals. A map that
+   needs memory can wait for reclaim passes (gate.c phys_call). */
 typedef struct {
     uint64_t mapped, peak; /* bytes now, most at once */
     uint64_t maps, unmaps; /* calls that succeeded */

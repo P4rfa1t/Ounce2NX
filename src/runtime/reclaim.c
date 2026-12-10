@@ -110,7 +110,7 @@ static struct {
        ranges) or found the list busy. */
     uint64_t kept_runs, kept_bytes, kept_changed, kept_busy, kept_failed, kept_skipped,
         kept_refused, kept_locked;
-    uint64_t kept_reused_left; /* a later pool used the same backing data */
+    uint64_t kept_reused_left; /* retired after a later pool used the data */
 } g_stat;
 
 void o2n_pause_lock(void)
@@ -536,7 +536,7 @@ static void log_scan(void)
             g_stat.kept_refused || g_stat.kept_locked || g_stat.kept_reused_left) {
             O2N_INFO_LONG("memory reclaim: data finalized pools left: %lu MiB given back in all "
                           "(%lu runs after failed maps; "
-                          "%lu passed over because a pool was made over them again; "
+                          "%lu retired to preserve reused data; "
                           "%lu forgotten because their bytes changed, %lu because "
                           "they are no plain memory now, %lu failed unmaps, %lu passed over in "
                           "a live pool or named by an SVC, %lu batches that could not check "
@@ -603,36 +603,39 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
     int more = 0;
     while (i < k->n && *got < want) {
         const O2nGbKept e = k->e[i];
-        if (in_spans(e.addr, e.size) || held_by_svc(e.addr, e.size)) {
-            g_stat.kept_skipped++;
-            i++;
-            continue;
-        }
-        if (o2n_gb_kept_reused(k, &g_o2n_gb, e.addr, e.size)) {
-            g_stat.kept_reused_left++;
-            i++;
-            continue;
-        }
-        switch (o2n_gb_reclaim_kept(k, &g_o2n_gb, &e, &k_ops, o2n_gb_hash)) {
-        case O2N_RECLAIM_DONE:
-            *got += e.size;
-            g_stat.kept_runs++;
-            g_stat.kept_bytes += e.size;
-            o2n_nvn_kept_given(e.size);
-            o2n_gb_keep_remove(k, &g_o2n_gb, i);
-            break;
-        case O2N_RECLAIM_NOT_ZERO:
-            g_stat.kept_changed++;
-            o2n_gb_keep_remove(k, &g_o2n_gb, i);
-            break;
-        case O2N_RECLAIM_BUSY:
+        if (!o2n_gb_kept_valid(k, &g_o2n_gb, e.addr, e.size)) {
             g_stat.kept_busy++;
             o2n_gb_keep_remove(k, &g_o2n_gb, i);
-            break;
-        case O2N_RECLAIM_FAILED:
-            g_stat.kept_failed++;
+        } else if (o2n_gb_kept_reused(k, &g_o2n_gb, e.addr, e.size)) {
+            /* Keep the reuse bits until the game releases the memory.
+               Retire the entry so urgent passes stop revisiting it. */
+            g_stat.kept_reused_left++;
+            o2n_gb_keep_retire(k, &g_o2n_gb, i);
+        } else if (in_spans(e.addr, e.size) || held_by_svc(e.addr, e.size)) {
+            g_stat.kept_skipped++;
             i++;
-            break;
+        } else {
+            switch (o2n_gb_reclaim_kept(k, &g_o2n_gb, &e, &k_ops, o2n_gb_hash)) {
+            case O2N_RECLAIM_DONE:
+                *got += e.size;
+                g_stat.kept_runs++;
+                g_stat.kept_bytes += e.size;
+                o2n_nvn_kept_given(e.size);
+                o2n_gb_keep_remove(k, &g_o2n_gb, i);
+                break;
+            case O2N_RECLAIM_NOT_ZERO:
+                g_stat.kept_changed++;
+                o2n_gb_keep_remove(k, &g_o2n_gb, i);
+                break;
+            case O2N_RECLAIM_BUSY:
+                g_stat.kept_busy++;
+                o2n_gb_keep_remove(k, &g_o2n_gb, i);
+                break;
+            case O2N_RECLAIM_FAILED:
+                g_stat.kept_failed++;
+                i++;
+                break;
+            }
         }
         if (armTicksToNs(armGetSystemTick() - t0) >= pause_ns) {
             more = i < k->n && *got < want;
@@ -1190,7 +1193,7 @@ static bool own_self_test(void)
     O2nGiveback *g = &g_o2n_gb;
     uint64_t side = g_o2n_gate.lazy_side, page = O2N_COMMIT_PAGE;
     uint64_t a = side ? side + O2N_SIDE_SIZE - (4ull << 20) - 4 * OWN_CHUNK : 0;
-    if (!a || !g->bits || a < g->base || a + 2 * OWN_CHUNK > g->base + g->size) {
+    if (!a || !g->bits || a < g->base || a + 4 * OWN_CHUNK > g->base + g->size) {
         O2N_INFO("memory reclaim: own-memory self-test: skipped (side range 0x%lx, give-back "
                  "range 0x%lx+0x%lx)",
                  (unsigned long)side, (unsigned long)g->base, (unsigned long)g->size);
@@ -1203,7 +1206,7 @@ static bool own_self_test(void)
         return false;
     }
     uint64_t given0 = g->given, peak0 = g->peak, taken0 = g->taken, faults0 = g->faults,
-             reclaimed0 = g->reclaimed, rep0 = g_o2n_commit.repeats;
+             reclaimed0 = g->reclaimed, deferred0 = g->deferred, rep0 = g_o2n_commit.repeats;
     o2n_summary_write("Stopped in the own-memory self-test at boot (a touch of a chunk it gave "
                       "back did not resume). See last.log.");
     O2N_INFO("memory reclaim: own-memory self-test on 0x%lx (if the log ends here, the exception "
@@ -1244,13 +1247,42 @@ static bool own_self_test(void)
              (unsigned long)(g_o2n_commit.repeats - rep0), ok ? "ok" : "FAILED");
     uint32_t urc = o2n_commit_svc_unmap(a, 2 * OWN_CHUNK);
     (void)o2n_gb_forget(g, a, 2 * OWN_CHUNK);
+    bool lazy_ok = false;
+    if (ok && !urc) {
+        const O2nGbOps ops = {o2n_commit_svc_unmap, o2n_commit_svc_map, o2n_safe_all_zero};
+        const uint64_t start = a + page, size = 4 * OWN_CHUNK - 2 * page;
+        uint64_t deferred = 0;
+        uint32_t undo_rc = 0;
+        O2nGbLazyMap plan;
+        if (o2n_gb_lazy_plan(g, start, size, O2N_GB_FAULT_RESERVE + 2 * OWN_CHUNK, &plan) &&
+            !o2n_gb_apply_lazy(g, &plan, &ops, &deferred, &undo_rc)) {
+            uint64_t first = a + OWN_CHUNK, second_addr = first + OWN_CHUNK;
+            volatile uint64_t *word = (volatile uint64_t *)(uintptr_t)first;
+            if (deferred == 2 * OWN_CHUNK && !svcQueryMemory(&mi, &pi, first) &&
+                mi.type == MemType_Unmapped) {
+                uint64_t lo = mi.addr, hi = mi.addr + mi.size;
+                lazy_ok = o2n_gb_query(g, first, &lo, &hi) && lo == first &&
+                          hi == second_addr + OWN_CHUNK && *word == 0 &&
+                          !o2n_gb_is_out(g, first) &&
+                          !o2n_gb_phys_unmap(g, second_addr + page, page, &ops) &&
+                          !o2n_gb_is_out(g, second_addr) &&
+                          !svcQueryMemory(&mi, &pi, second_addr + page) &&
+                          mi.type == MemType_Unmapped &&
+                          !svcQueryMemory(&mi, &pi, second_addr) && mi.type == MemType_Heap;
+            }
+        }
+        lazy_ok = o2n_gb_phys_unmap(g, a, 4 * OWN_CHUNK, &ops) == 0 && lazy_ok;
+    }
+    O2N_INFO("memory reclaim: deferred physical map, fault and partial unmap self-test: %s",
+             lazy_ok ? "ok" : "FAILED");
     g->given = given0;
     g->peak = peak0;
     g->taken = taken0;
     g->faults = faults0;
     g->reclaimed = reclaimed0;
+    g->deferred = deferred0;
     svcQueryMemory(&mi, &pi, a);
-    ok = ok && urc == 0 && mi.type == MemType_Unmapped;
+    ok = ok && urc == 0 && lazy_ok && mi.type == MemType_Unmapped;
     if (!ok) {
         __atomic_store_n(&g->own, 0, __ATOMIC_RELEASE);
     }

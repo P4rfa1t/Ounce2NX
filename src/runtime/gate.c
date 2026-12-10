@@ -197,6 +197,7 @@ void o2n_gate_reset(void)
 }
 
 static uint64_t raw_info(uint32_t id);
+static uint64_t phys_free(void);
 
 void o2n_gate_lazy_setup(uint64_t base, uint64_t cap, uint64_t heap, uint64_t alias)
 {
@@ -474,6 +475,20 @@ static void fix_meminfo(MemoryInfo *mi, uint64_t addr)
     if (g_o2n_gate.lazy && fix_meminfo_lazy(mi, addr)) {
         return;
     }
+    uint64_t end = mi->addr + mi->size;
+    if (mi->type == MemType_Unmapped && end > addr &&
+        __atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED)) {
+        uint64_t lo = mi->addr;
+        if (o2n_gb_query(&g_o2n_gb, addr, &lo, &end)) {
+            mi->type = MemType_Heap;
+            mi->perm = Perm_Rw;
+            mi->attr = 0;
+            mi->ipc_refcount = 0;
+            mi->device_refcount = 0;
+        }
+        mi->addr = lo;
+        mi->size = end - lo;
+    }
     for (uint32_t k = 0; k < g_o2n_gate.hidden_count; k++) {
         const O2nGateModule *h = &g_o2n_gate.hidden[k];
         if (addr >= h->start && addr < h->end) {
@@ -675,6 +690,7 @@ static const LazyArg k_lazy_args[] = {
     {0x02, 0, 1, 1},      /* SetMemoryPermission(addr, size, perm) */
     {0x03, 0, 1, 1},      /* SetMemoryAttribute(addr, size, mask, attr) */
     {0x04, 1, 2, 1},      /* MapMemory(dst, src, size): the source */
+    /* UnmapMemory's source is still pinned by the alias it is undoing. */
     {0x06, 0, -1, 0x28},  /* QueryMemory(info out, -, addr) */
     {0x15, 1, 2, 1},      /* CreateTransferMemory(-, addr, size, perm) */
     {0x18, 1, 2, 4},      /* WaitSynchronization(-, handles, count, timeout) */
@@ -696,41 +712,91 @@ static const LazyArg k_lazy_args[] = {
     {0x5F, 1, 2, 1},
     {0x65, 1, 2, 8},      /* GetProcessList(-, ids, max) */
     {0x66, 1, 2, 8},      /* GetThreadList(-, ids, max, debug) */
+    {0x76, 0, -1, 0x28}, /* QueryProcessMemory(info out, -, process, addr) */
 };
 
 static uint32_t g_lazy_fail_logged, g_lazy_missed_logged[0x80];
 
-/* Memory a GPU-only pool gave back (o2n/giveback.h) in an SVC argument or
-   an IPC buffer: mapped again first, as lazy memory is, since the kernel
-   answers unmapped memory there with an error, not a fault. Raw SVCs and
-   atomics only. Returns the last map's result. */
+/* Back all deferred or reclaimed chunks an SVC or IPC buffer names.
+   Kernel accesses cannot fault them in. Raw SVCs and atomics only. */
 static const O2nGbOps k_gate_gb_ops = {o2n_commit_svc_unmap, o2n_commit_svc_map,
                                        o2n_safe_all_zero};
 static uint32_t g_gb_fail_logged;
+/* The exception entry uses the same TLS owner token. Hold this only for
+   memory queries and map/unmap operations, never across reclaim or IPC. */
+uint64_t g_o2n_phys_owner;
+
+static void phys_lock(void)
+{
+    uint64_t owner = tls_base(), none = 0;
+    while (!__atomic_compare_exchange_n(&g_o2n_phys_owner, &none, owner, true,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        none = 0;
+        svcSleepThread(100000);
+    }
+}
+
+static void phys_unlock(void)
+{
+    __atomic_store_n(&g_o2n_phys_owner, 0, __ATOMIC_RELEASE);
+}
+
+static bool own_process(uint32_t handle)
+{
+    uint64_t pid, self;
+    return handle == CUR_PROCESS_HANDLE ||
+           (R_SUCCEEDED(svcGetProcessId(&pid, handle)) &&
+            R_SUCCEEDED(svcGetProcessId(&self, CUR_PROCESS_HANDLE)) && pid == self);
+}
+
+uint32_t o2n_gate_gb_back(uint64_t addr, uint64_t size)
+{
+    if (!size || size > UINT64_MAX - addr ||
+        !__atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED)) {
+        return 0;
+    }
+    phys_lock();
+    uint64_t lo = addr & ~(O2N_GB_CHUNK - 1);
+    uint64_t last = (addr + size - 1) | (O2N_GB_CHUNK - 1);
+    uint64_t need = o2n_gb_out(&g_o2n_gb, lo, last == UINT64_MAX ? last - lo : last + 1 - lo);
+    uint64_t free = need ? phys_free() : 0;
+    uint32_t rc = O2N_COMMIT_RC_LIMIT;
+    if (o2n_gb_phys_fits(free, need)) {
+        rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gate_gb_ops);
+    }
+    if (need && (free < need || free - need < O2N_GB_RECLAIM_BELOW)) {
+        __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
+    }
+    phys_unlock();
+    return rc;
+}
 
 static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
 {
     if (!size || !__atomic_load_n(&g_o2n_gb.bits, __ATOMIC_ACQUIRE)) {
         return 0;
     }
-    uint32_t rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gate_gb_ops);
+    uint32_t rc = o2n_gate_gb_back(addr, size);
     for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES; t++) {
         __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_o2n_commit.oom_waits, 1, __ATOMIC_RELAXED);
         svcSleepThread((s64)O2N_COMMIT_OOM_WAIT_NS);
-        rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gate_gb_ops);
+        rc = o2n_gate_gb_back(addr, size);
     }
     if (rc && __atomic_fetch_add(&g_gb_fail_logged, 1, __ATOMIC_RELAXED) == 0) {
-        O2N_ERR("game memory: mapping what a GPU-only pool gave back in [0x%lx, +0x%lx) before "
+        O2N_ERR("game memory: backing physical memory in [0x%lx, +0x%lx) before "
                 "svc 0x%x failed: 0x%x",
                 (unsigned long)addr, (unsigned long)size, svc, rc);
     }
     return rc;
 }
 
-static void lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
+static uint32_t lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
 {
-    (void)gb_ahead(addr, size, svc);
+    uint32_t gb_rc = gb_ahead(addr, size, svc);
+    if (gb_rc) {
+        return gb_rc;
+    }
     uint64_t chunk = 0;
     uint32_t rc = o2n_commit_try_range(&g_o2n_commit, addr, size, &chunk);
     /* Out of memory: ask the supervisor for a reclaim pass and try again, as
@@ -751,22 +817,29 @@ static void lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
                 (unsigned long)addr, (unsigned long)size, svc, rc,
                 (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20));
     }
+    return rc;
 }
 
-static void lazy_args(uint32_t n, const uint64_t *r)
+static uint32_t lazy_args(uint32_t n, const uint64_t *r)
 {
     for (size_t k = 0; k < O2N_ARRAY_SIZE(k_lazy_args); k++) {
         const LazyArg *a = &k_lazy_args[k];
         if (a->svc != n) {
             continue;
         }
-        uint64_t size = a->size >= 0 ? r[a->size] * a->unit : a->unit;
-        lazy_map(r[a->addr], size, n);
+        uint64_t count = a->size >= 0 ? r[a->size] : 1;
+        if (count <= UINT64_MAX / a->unit) {
+            uint32_t rc = lazy_map(r[a->addr], count * a->unit, n);
+            if (rc) {
+                return rc;
+            }
+        }
     }
+    return 0;
 }
 
 typedef struct {
-    uint32_t svc;
+    uint32_t svc, rc;
 } LazyIpc;
 
 /* A service may keep using memory a request only points at, such as audio
@@ -804,21 +877,35 @@ static void own_pointers(uint64_t addr, uint64_t size, uint32_t svc)
 
 static void lazy_ipc_range(void *ctx, uint64_t addr, uint64_t size)
 {
-    lazy_map(addr, size, ((LazyIpc *)ctx)->svc);
-    own_pointers(addr, size, ((LazyIpc *)ctx)->svc);
+    LazyIpc *ipc = ctx;
+    if (!ipc->rc) {
+        ipc->rc = lazy_map(addr, size, ipc->svc);
+    }
+    if (!ipc->rc) {
+        own_pointers(addr, size, ipc->svc);
+    }
 }
 
 /* The buffers an IPC request names (X, A, B, W, C), and the message itself
    when it is a user buffer. */
-static void lazy_ipc(uint32_t svc, const void *msg, size_t cap, bool user_buffer)
+static uint32_t lazy_ipc(uint32_t svc, const void *msg, size_t cap, bool user_buffer)
 {
-    LazyIpc ctx = {svc};
+    LazyIpc ctx = {.svc = svc};
     if (user_buffer) {
-        lazy_map((uint64_t)(uintptr_t)msg, cap, svc);
+        ctx.rc = lazy_map((uint64_t)(uintptr_t)msg, cap, svc);
+        if (ctx.rc) {
+            return ctx.rc;
+        }
+        if (!cap || !o2n_gate_readable((uint64_t)(uintptr_t)msg, cap)) {
+            return RC_INVALID_CURRENT_MEMORY;
+        }
     }
     o2n_ipc_buffers(msg, cap, lazy_ipc_range, &ctx);
-    own_pointers((uint64_t)(uintptr_t)msg, cap < INFLIGHT_SCAN_MAX ? cap : INFLIGHT_SCAN_MAX,
-                 svc);
+    if (!ctx.rc) {
+        own_pointers((uint64_t)(uintptr_t)msg, cap < INFLIGHT_SCAN_MAX ? cap : INFLIGHT_SCAN_MAX,
+                     svc);
+    }
+    return ctx.rc;
 }
 
 /* --- SVCs in flight, for memory reclaims ----------------------------------
@@ -833,6 +920,7 @@ typedef struct {
     uint32_t ready; /* svc and r are written */
     uint32_t svc;
     uint64_t r[8];
+    uint32_t ipc_active; /* preparation finished and the kernel may be using the message */
 } Inflight;
 
 static Inflight g_inflight[O2N_GATE_MAX_THREADS];
@@ -851,6 +939,7 @@ static Inflight *inflight_claim(uint32_t n, const uint64_t *r)
                                         __ATOMIC_RELAXED)) {
             e->svc = n;
             o2n_memcpy(e->r, r, sizeof(e->r));
+            __atomic_store_n(&e->ipc_active, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
             return e;
         }
@@ -897,10 +986,12 @@ static void inflight_buffer(void *ctx, uint64_t addr, uint64_t size)
 
 /* The buffers of an IPC message and the pointers in it; false if it cannot
    be read (a user buffer the kernel holds during the request). */
-static bool inflight_ipc(InflightWalk *w, uint64_t msg, uint64_t cap)
+static bool inflight_ipc(InflightWalk *w, const Inflight *e, uint64_t msg, uint64_t cap)
 {
     if (!cap || cap > 0x10000 || !o2n_gate_readable(msg, cap)) {
-        return false;
+        /* Before the gate backs the buffer, no IPC can be using its
+           descriptors. The reclaim still excludes the buffer itself. */
+        return !__atomic_load_n(&e->ipc_active, __ATOMIC_ACQUIRE);
     }
     if (o2n_ipc_buffers((const void *)(uintptr_t)msg, (size_t)cap, inflight_buffer, w) < 0) {
         return false;
@@ -927,25 +1018,7 @@ void o2n_gate_hold(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size)
 
 uint32_t o2n_gate_commit(uint64_t addr, uint64_t size)
 {
-    uint32_t grc = gb_ahead(addr, size, 0);
-    if (grc) {
-        return grc;
-    }
-    if (!g_o2n_gate.lazy || !size) {
-        return 0;
-    }
-    uint64_t chunk = 0;
-    uint32_t rc = o2n_commit_try_range(&g_o2n_commit, addr, size, &chunk);
-    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES; t++) {
-        __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
-        __atomic_add_fetch(&g_o2n_commit.oom_waits, 1, __ATOMIC_RELAXED);
-        svcSleepThread((s64)O2N_COMMIT_OOM_WAIT_NS);
-        rc = o2n_commit_try_range(&g_o2n_commit, addr, size, &chunk);
-    }
-    if (rc) {
-        o2n_commit_note_fail(&g_o2n_commit, chunk, rc);
-    }
-    return rc;
+    return g_o2n_gate.lazy ? lazy_map(addr, size, 0) : gb_ahead(addr, size, 0);
 }
 
 uint32_t o2n_gate_inflight_why(void)
@@ -990,22 +1063,26 @@ bool o2n_gate_inflight(O2nGateRangeFn fn, void *ctx)
         switch (n) {
         case 0x21: /* SendSyncRequest: the message is in the thread's TLS */
         case 0x43: /* ReplyAndReceive */
-            w.ok &= inflight_ipc(&w, owner, 0x100);
+            w.ok &= inflight_ipc(&w, e, owner, 0x100);
             break;
         case 0x22: /* SendSyncRequestWithUserBuffer(buf, size, handle) */
             fn(ctx, r[0], r[1]);
-            w.ok &= inflight_ipc(&w, r[0], r[1]);
+            w.ok &= inflight_ipc(&w, e, r[0], r[1]);
             break;
         case 0x23: /* SendAsyncRequestWithUserBuffer(-, buf, size, handle) */
         case 0x44: /* ReplyAndReceiveWithUserBuffer(-, buf, size, ...) */
             fn(ctx, r[1], r[2]);
-            w.ok &= inflight_ipc(&w, r[1], r[2]);
+            w.ok &= inflight_ipc(&w, e, r[1], r[2]);
             break;
         case 0x2C: /* MapPhysicalMemory(addr, size) */
         case 0x2D: /* UnmapPhysicalMemory(addr, size) */
             /* Hold the range through phys_call's giveback bookkeeping.
                k_lazy_args would map it ahead of the SVC. */
             fn(ctx, r[0], r[1]);
+            break;
+        case 0x74: /* MapProcessMemory(dst, process, src, size) */
+        case 0x77: /* MapProcessCodeMemory(process, dst, src, size) */
+            fn(ctx, r[2], r[3]);
             break;
         default:
             break;
@@ -1053,66 +1130,161 @@ static uint32_t g_phys_fail_logged, g_phys_big_logged, g_phys_oom_logged;
 #define PHYS_BIG_MAP (32ull << 20) /* maps this large are logged, the first ones */
 #define PHYS_BIG_LOGGED 24u
 #define PHYS_FAIL_LOGGED 8u /* then every 64th failure */
-#define PHYS_QUERY_MAX 256u
 
-/* Bytes of [addr, addr + size) the kernel has mapped (any state but free);
-   UINT64_MAX if QueryMemory failed or the range has too many blocks. */
-static uint64_t mapped_in(uint64_t addr, uint64_t size)
+/* Snapshot of the kernel and logical mappings in a physical SVC range. */
+typedef struct {
+    uint64_t resident, out;
+    bool known;
+} PhysView;
+
+static PhysView phys_view(uint64_t addr, uint64_t size)
 {
-    uint64_t total = 0, end = addr + size, at = addr;
-    for (uint32_t k = 0; at < end && k < PHYS_QUERY_MAX; k++) {
+    PhysView v = {0};
+    const uint64_t end = addr + size;
+    for (uint64_t at = addr; at < end;) {
         MemoryInfo mi;
-        uint64_t q[8];
-        o2n_memset(q, 0, sizeof(q));
-        q[0] = (uint64_t)(uintptr_t)&mi;
-        q[2] = at;
-        o2n_svc_invoke(q, 0x06);
-        uint64_t bend = mi.addr + mi.size;
-        if ((uint32_t)q[0] != 0 || bend <= at) {
-            return UINT64_MAX;
+        uint32_t pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || mi.addr > at ||
+            mi.addr + mi.size <= at) {
+            return v;
         }
-        if ((mi.type & 0xff) != 0) { /* not MemType_Unmapped */
-            total += (bend < end ? bend : end) - at;
+        uint64_t hi = mi.addr + mi.size < end ? mi.addr + mi.size : end;
+        if (mi.type == MemType_Unmapped) {
+            v.out += o2n_gb_coverage(&g_o2n_gb, at, hi - at);
+        } else {
+            v.resident += hi - at;
         }
-        at = bend;
+        at = hi;
     }
-    return at >= end ? total : UINT64_MAX;
+    v.known = true;
+    return v;
 }
 
-static void phys_free_mib(uint64_t *free_mib)
+static uint64_t phys_free(void)
 {
-    uint64_t total = raw_info(6), used = raw_info(7);
-    *free_mib = (total > used ? total - used : 0) >> 20;
+    uint64_t total = raw_info(6), used = 0;
+    if (R_FAILED(svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0))) {
+        return 0;
+    }
+    return total > used ? total - used : 0;
 }
 
-/* MapPhysicalMemory (0x2C) or UnmapPhysicalMemory (0x2D) with arguments in;
-   sends it and counts what it did. */
+typedef struct {
+    uint64_t changed, deferred;
+    uint32_t undo_rc;
+} PhysChange;
+
+static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
+{
+    const uint64_t addr = in[0], size = in[1], end = addr + size;
+    const uint64_t mask = O2N_GB_CHUNK - 1;
+    uint64_t alias = 0, alias_size = 0;
+    bool have_alias = R_SUCCEEDED(svcGetInfo(&alias, InfoType_AliasRegionAddress,
+                                            CUR_PROCESS_HANDLE, 0)) &&
+                      R_SUCCEEDED(svcGetInfo(&alias_size, InfoType_AliasRegionSize,
+                                            CUR_PROCESS_HANDLE, 0));
+    if (!size || end <= addr || ((addr | size) & (O2N_COMMIT_PAGE - 1)) ||
+        (have_alias &&
+         (addr < alias || addr - alias >= alias_size || size > alias_size - (addr - alias)))) {
+        /* Let the kernel return its normal argument validation result. */
+        return n == 0x2C ? o2n_commit_svc_map(addr, size) : o2n_commit_svc_unmap(addr, size);
+    }
+
+    PhysView v = phys_view(addr, size);
+    if (n == 0x2D) {
+        uint32_t rc = o2n_gb_phys_unmap(&g_o2n_gb, addr, size, &k_gate_gb_ops);
+        if (!rc) {
+            o2n_gb_keep_forget(&g_o2n_gb_keep, &g_o2n_gb, addr, size);
+            change->changed = v.known ? v.resident + v.out : 0;
+        }
+        return rc;
+    }
+
+    uint64_t free = phys_free();
+    uint64_t side = g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side : g_o2n_gate.lazy_base;
+    O2nGbLazyMap plan;
+    uint64_t need;
+    uint32_t rc;
+    if (have_alias && v.known && !v.resident && v.out == size) {
+        return 0; /* Every requested page is already logically mapped. */
+    }
+    if (have_alias && v.known && !v.resident && end <= side &&
+        o2n_gb_lazy_plan(&g_o2n_gb, addr, size, free, &plan)) {
+        need = plan.head + plan.tail;
+        rc = o2n_gb_apply_lazy(&g_o2n_gb, &plan, &k_gate_gb_ops,
+                               &change->deferred, &change->undo_rc);
+    } else {
+        /* Preserve the granularity of the out bitmap. If an eager map hits
+           part of an out chunk, back the rest too in the same kernel call. */
+        uint64_t lo = o2n_gb_is_out(&g_o2n_gb, addr) ? addr & ~mask : addr;
+        uint64_t hi = (end & mask) && o2n_gb_is_out(&g_o2n_gb, end - 1)
+                          ? (end | mask) + 1 : end;
+        need = v.known ? hi - lo - v.resident : hi - lo;
+        if (!o2n_gb_phys_fits(free, need)) {
+            return O2N_COMMIT_RC_LIMIT;
+        }
+        rc = o2n_commit_svc_map(lo, hi - lo);
+        if (!rc) {
+            uint64_t backed = o2n_gb_forget(&g_o2n_gb, lo, hi - lo);
+            __atomic_add_fetch(&g_o2n_gb.taken, backed, __ATOMIC_RELAXED);
+        }
+    }
+    if (!rc) {
+        change->changed = v.known ? size - v.resident - v.out : 0;
+        if (free < need || free - need < O2N_GB_RECLAIM_BELOW ||
+            !o2n_gb_phys_fits(free, change->changed)) {
+            __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
+        }
+    }
+    return rc;
+}
+
+/* Serialize admission and bookkeeping with other physical SVCs and
+   give-back remaps. Drop the lock before asking the supervisor for memory. */
+static uint32_t phys_try(uint32_t n, const uint64_t *in, PhysChange *change, uint64_t *now)
+{
+    O2nGatePhys *p = &g_o2n_gate_phys;
+    phys_lock();
+    uint32_t rc = phys_attempt(n, in, change);
+    if (!rc && n == 0x2C) {
+        *now = __atomic_add_fetch(&p->mapped, change->changed, __ATOMIC_RELAXED);
+        if (*now > __atomic_load_n(&p->peak, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&p->peak, *now, __ATOMIC_RELAXED);
+        }
+        __atomic_add_fetch(&p->maps, 1, __ATOMIC_RELAXED);
+    } else if (!rc) {
+        uint64_t cur = __atomic_load_n(&p->mapped, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->mapped, cur > change->changed ? cur - change->changed : 0,
+                         __ATOMIC_RELAXED);
+        __atomic_add_fetch(&p->unmaps, 1, __ATOMIC_RELAXED);
+    }
+    phys_unlock();
+    return rc;
+}
+
+/* MapPhysicalMemory (0x2C) or UnmapPhysicalMemory (0x2D). */
 static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site)
 {
     O2nGatePhys *p = &g_o2n_gate_phys;
-    uint64_t before = mapped_in(in[0], in[1]);
-    o2n_svc_invoke(r, n);
-    uint32_t rc = (uint32_t)r[0];
-    /* A map that fails for want of memory waits for reclaim passes, as the
-       runtime's own maps do (o2n/commit.h): on the Switch 2 the game had
-       far more memory, and its own heap holds pages it never wrote. Once
-       two passes found nothing to give back, the failure goes to the game
-       (an SDK may map until a map fails and then trim its caches). */
+    PhysChange change = {0};
+    uint64_t now = 0;
     uint32_t tries = 0;
     uint32_t empty0 = __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE);
-    for (; n == 0x2C && o2n_commit_rc_waits(rc) && tries < O2N_COMMIT_OOM_TRIES &&
-           __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE) - empty0 < 2;
-         tries++) {
+    uint32_t rc = phys_try(n, in, &change, &now);
+    while (!change.undo_rc && o2n_commit_rc_waits(rc) && tries < O2N_COMMIT_OOM_TRIES &&
+           __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE) - empty0 < 2) {
         __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_o2n_commit.oom_waits, 1, __ATOMIC_RELAXED);
         svcSleepThread((s64)O2N_COMMIT_OOM_WAIT_NS);
-        for (int i = 0; i < 8; i++) {
-            r[i] = in[i];
-        }
-        o2n_svc_invoke(r, n);
-        rc = (uint32_t)r[0];
+        tries++;
+        rc = phys_try(n, in, &change, &now);
     }
-    if (tries) {
+    r[0] = rc;
+    if (change.undo_rc) {
+        O2N_ERR("game memory: could not undo the leading fragment of a failed deferred map "
+                "at 0x%lx (map 0x%x, rollback 0x%x)", (unsigned long)in[0], rc, change.undo_rc);
+    }
+    if (tries && n == 0x2C) {
         __atomic_add_fetch(rc ? &p->oom_failed : &p->oom_waited, 1, __ATOMIC_RELAXED);
         if (__atomic_fetch_add(&g_phys_oom_logged, 1, __ATOMIC_RELAXED) < PHYS_FAIL_LOGGED) {
             char where_oom[48];
@@ -1136,59 +1308,32 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
         uint32_t again = __atomic_exchange_n(&p->pending, 1, __ATOMIC_RELAXED);
         if (__atomic_fetch_add(&g_phys_fail_logged, 1, __ATOMIC_RELAXED) < PHYS_FAIL_LOGGED ||
             (k & 63) == 0) {
-            uint64_t free_mib;
-            phys_free_mib(&free_mib);
             o2n_gate_describe(site, where, sizeof(where));
             O2N_ERR("game memory: MapPhysicalMemory(0x%lx, %lu KiB) at %s failed with 0x%x "
-                    "(failure %lu%s); the game has %lu MiB mapped itself (%lu MiB of it given "
-                    "back by the runtime), lazy memory %lu MiB; %lu MiB free in the process",
+                    "(failure %lu%s); %lu MiB logically mapped by the game (%lu MiB without "
+                    "backing), lazy heap %lu MiB; %lu MiB free in the process",
                     (unsigned long)in[0], (unsigned long)(in[1] >> 10), where, rc,
                     (unsigned long)k, again ? ", the map before failed too" : "",
                     (unsigned long)(__atomic_load_n(&p->mapped, __ATOMIC_RELAXED) >> 20),
                     (unsigned long)(__atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED) >> 20),
                     (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20),
-                    (unsigned long)free_mib);
+                    (unsigned long)(phys_free() >> 20));
         }
         return;
     }
-    uint64_t after = mapped_in(in[0], in[1]), now;
-    o2n_nvn_gb_forget(in[0], in[1]); /* no longer given back by the runtime */
-    if (n == 0x2C) {
-        uint64_t added = before == UINT64_MAX || after == UINT64_MAX || after < before
-                             ? in[1]
-                             : after - before;
-        now = __atomic_add_fetch(&p->mapped, added, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&p->maps, 1, __ATOMIC_RELAXED);
-        uint64_t peak = __atomic_load_n(&p->peak, __ATOMIC_RELAXED);
-        while (now > peak && !__atomic_compare_exchange_n(&p->peak, &peak, now, true,
-                                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-        }
-        bool after_fail = __atomic_exchange_n(&p->pending, 0, __ATOMIC_RELAXED) != 0;
-        if (after_fail ||
-            (added >= PHYS_BIG_MAP &&
-             __atomic_fetch_add(&g_phys_big_logged, 1, __ATOMIC_RELAXED) < PHYS_BIG_LOGGED)) {
-            o2n_gate_describe(site, where, sizeof(where));
-            O2N_INFO("game memory: %s%lu MiB mapped at 0x%lx by %s; the game has %lu MiB mapped "
-                     "itself (%lu MiB of it given back by the runtime)",
+    bool after_fail = n == 0x2C && __atomic_exchange_n(&p->pending, 0, __ATOMIC_RELAXED) != 0;
+    if (after_fail || (change.changed >= PHYS_BIG_MAP &&
+                      __atomic_fetch_add(&g_phys_big_logged, 1, __ATOMIC_RELAXED) < PHYS_BIG_LOGGED)) {
+        o2n_gate_describe(site, where, sizeof(where));
+        if (n == 0x2C) {
+            O2N_INFO("game memory: %s%lu KiB mapped at 0x%lx by %s (%lu KiB deferred); "
+                     "%lu MiB logically mapped",
                      after_fail ? "after the failed map(s), " : "",
-                     (unsigned long)(added >> 20), (unsigned long)in[0], where,
-                     (unsigned long)(now >> 20),
-                     (unsigned long)(__atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED) >> 20));
-        }
-    } else {
-        uint64_t gone = before == UINT64_MAX || after == UINT64_MAX || before < after
-                            ? in[1]
-                            : before - after;
-        uint64_t cur = __atomic_load_n(&p->mapped, __ATOMIC_RELAXED);
-        while (!__atomic_compare_exchange_n(&p->mapped, &cur, cur > gone ? cur - gone : 0, true,
-                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-        }
-        __atomic_add_fetch(&p->unmaps, 1, __ATOMIC_RELAXED);
-        if (gone >= PHYS_BIG_MAP &&
-            __atomic_fetch_add(&g_phys_big_logged, 1, __ATOMIC_RELAXED) < PHYS_BIG_LOGGED) {
-            o2n_gate_describe(site, where, sizeof(where));
-            O2N_INFO("game memory: %lu MiB unmapped at 0x%lx by %s", (unsigned long)(gone >> 20),
-                     (unsigned long)in[0], where);
+                     (unsigned long)(change.changed >> 10), (unsigned long)in[0], where,
+                     (unsigned long)(change.deferred >> 10), (unsigned long)(now >> 20));
+        } else {
+            O2N_INFO("game memory: %lu MiB unmapped at 0x%lx by %s",
+                     (unsigned long)(change.changed >> 20), (unsigned long)in[0], where);
         }
     }
 }
@@ -1205,17 +1350,20 @@ void o2n_gate_phys_status(bool final)
         return;
     }
     last = calls;
-    uint64_t free_mib;
-    phys_free_mib(&free_mib);
-    O2N_INFO("game memory: %lu MiB mapped by the game itself (MapPhysicalMemory; peak %lu MiB; "
+    uint64_t mapped = __atomic_load_n(&p->mapped, __ATOMIC_RELAXED);
+    uint64_t out = __atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED);
+    O2N_INFO("game memory: %lu MiB logically mapped by the game (MapPhysicalMemory; peak %lu MiB; "
              "%lu maps, %lu unmaps, %lu failed maps%s; %lu maps waited for a reclaim pass and "
-             "then succeeded); %lu MiB free in the process",
-             (unsigned long)(__atomic_load_n(&p->mapped, __ATOMIC_RELAXED) >> 20),
+             "then succeeded); %lu MiB currently without backing, %lu MiB deferred in all; "
+             "%lu MiB free in the process",
+             (unsigned long)(mapped >> 20),
              (unsigned long)(__atomic_load_n(&p->peak, __ATOMIC_RELAXED) >> 20),
              (unsigned long)maps, (unsigned long)unmaps, (unsigned long)failed,
              failed ? ", see the first ones above" : "",
              (unsigned long)__atomic_load_n(&p->oom_waited, __ATOMIC_RELAXED),
-             (unsigned long)free_mib);
+             (unsigned long)(out >> 20),
+             (unsigned long)(__atomic_load_n(&g_o2n_gb.deferred, __ATOMIC_RELAXED) >> 20),
+             (unsigned long)(phys_free() >> 20));
 }
 
 /* The game sizes its heap from some pair of memory-size IDs; which one is not
@@ -1251,12 +1399,24 @@ static uint32_t runtime_send(void *ctx, uint32_t handle, void *msg, size_t cap)
 /* A game request through svc (0x21 or 0x22): traced, renumbered if it is a
    Switch 2 command with a Switch 1 equivalent, and answered by the runtime
    instead of being sent if the service must not see it (o2n_ipc_local). */
+static void ipc_active(Inflight *e)
+{
+    if (e) {
+        __atomic_store_n(&e->ipc_active, 1, __ATOMIC_RELEASE);
+    }
+}
+
 static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, size_t cap,
-                         uint64_t site, uint64_t game_fp)
+                         uint64_t site, uint64_t game_fp, Inflight *e)
 {
     if (g_o2n_gate.lazy) {
-        lazy_ipc(svc, msg, cap, svc == 0x22);
+        uint32_t rc = lazy_ipc(svc, msg, cap, svc == 0x22);
+        if (rc) {
+            r[0] = rc;
+            return;
+        }
     }
+    ipc_active(e);
     O2nIpcCall c;
     o2n_ipc_begin(&c, handle, msg, cap);
     c.send = runtime_send;
@@ -1284,7 +1444,7 @@ static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, 
     retry_check(&c, site, game_fp);
 }
 
-static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in);
+static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Inflight *e);
 
 /* One SVC of the presenting thread: its time by kind, and where the longest
    call since the last report came from. Runs on that game thread: tick
@@ -1341,7 +1501,7 @@ void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
     Inflight *e = track ? inflight_claim(n, in) : NULL;
     const bool timed = tls_base() == __atomic_load_n(&g_o2n_frame_tls, __ATOMIC_RELAXED);
     const uint64_t t0 = timed ? armGetSystemTick() : 0;
-    dispatch(f, game_fp, in);
+    dispatch(f, game_fp, in, e);
     if (timed) {
         frame_svc_time(n, armGetSystemTick() - t0, in[0], f, game_fp);
     }
@@ -1350,7 +1510,7 @@ void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
     }
 }
 
-static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
+static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Inflight *e)
 {
     uint32_t n = (uint32_t)f->num & 0xFFFF;
     uint64_t *r = f->x;
@@ -1378,7 +1538,11 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
     }
 
     if (g_o2n_gate.lazy) {
-        lazy_args(n, r);
+        uint32_t rc = lazy_args(n, r);
+        if (rc) {
+            r[0] = rc;
+            return;
+        }
     }
 
     switch (n) {
@@ -1463,11 +1627,20 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         break;
     }
     case 0x06: /* QueryMemory */
-        o2n_svc_invoke(r, 0x06);
-        if ((uint32_t)r[0] == 0) {
-            fix_meminfo((MemoryInfo *)(uintptr_t)in[0], in[2]);
+    case 0x76: { /* QueryProcessMemory */
+        bool own = n == 0x06 || own_process((uint32_t)in[2]);
+        if (own) {
+            phys_lock();
+        }
+        o2n_svc_invoke(r, n);
+        if (own) {
+            if ((uint32_t)r[0] == 0) {
+                fix_meminfo((MemoryInfo *)(uintptr_t)in[0], in[n == 0x06 ? 2 : 3]);
+            }
+            phys_unlock();
         }
         break;
+    }
     case 0x07: { /* ExitProcess */
         char where[48];
         o2n_gate_describe(caller_of(f), where, sizeof(where));
@@ -1649,20 +1822,40 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
     }
     case 0x21: /* SendSyncRequest */
         send_request(r, 0x21, (uint32_t)r[0], (void *)(uintptr_t)tls_base(), 0x100, site_of(f),
-                     game_fp);
+                     game_fp, e);
         break;
     case 0x22: /* SendSyncRequestWithUserBuffer */
         send_request(r, 0x22, (uint32_t)r[2], (void *)(uintptr_t)r[0], (size_t)r[1],
-                     site_of(f), game_fp);
+                     site_of(f), game_fp, e);
         break;
     case 0x23: { /* SendAsyncRequestWithUserBuffer: response arrives later */
         char name[O2N_IPC_NAME_MAX];
         o2n_ipc_handle_name((uint32_t)r[3], name, sizeof(name));
         if (g_o2n_gate.lazy) {
-            lazy_ipc(0x23, (const void *)(uintptr_t)r[1], (size_t)r[2], true);
+            uint32_t rc = lazy_ipc(0x23, (const void *)(uintptr_t)r[1], (size_t)r[2], true);
+            if (rc) {
+                r[0] = rc;
+                break;
+            }
         }
+        ipc_active(e);
         o2n_svc_invoke(r, 0x23);
         O2N_INFO("ipc %s: async request -> 0x%x (response not traced)", name, (uint32_t)r[0]);
+        break;
+    }
+    case 0x43: /* ReplyAndReceive */
+    case 0x44: { /* ReplyAndReceiveWithUserBuffer */
+        bool user = n == 0x44;
+        if (g_o2n_gate.lazy) {
+            uint32_t rc = lazy_ipc(n, (const void *)(uintptr_t)(user ? r[1] : tls_base()),
+                                   user ? (size_t)r[2] : 0x100, user);
+            if (rc) {
+                r[0] = rc;
+                break;
+            }
+        }
+        ipc_active(e);
+        o2n_svc_invoke(r, n);
         break;
     }
     case 0x26: { /* Break */
@@ -1747,6 +1940,17 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
     case 0x2C: /* MapPhysicalMemory(addr, size) */
     case 0x2D: /* UnmapPhysicalMemory(addr, size) */
         phys_call(n, in, r, site_of(f));
+        break;
+    case 0x74: /* MapProcessMemory(dst, process, src, size) */
+    case 0x77: /* MapProcessCodeMemory(process, dst, src, size) */
+        if (g_o2n_gate.lazy && own_process((uint32_t)in[n == 0x74 ? 1 : 0])) {
+            uint32_t rc = lazy_map(in[2], in[3], n);
+            if (rc) {
+                r[0] = rc;
+                break;
+            }
+        }
+        o2n_svc_invoke(r, n);
         break;
     default:
         if (n >= 0x80) {

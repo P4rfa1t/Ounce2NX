@@ -2768,7 +2768,8 @@ static void gb_give_pool(uint32_t slot)
     uint64_t t0 = armGetSystemTick();
     uint64_t base = (uint64_t)(uintptr_t)h->cpu;
     uint64_t got = o2n_gb_give(&g_o2n_gb, base, h->size, &k_gb_ops);
-    if (got && !(h->flags & NVN_POOL_PHYSICAL) && gb_own_on()) {
+    uint64_t out = o2n_gb_out(&g_o2n_gb, base, h->size);
+    if (out && !(h->flags & NVN_POOL_PHYSICAL) && gb_own_on()) {
         O2nNvnRangeBounds r = o2n_nvn_range_full_chunks((O2nNvnRangeBounds){base, base + h->size},
                                                        O2N_GB_CHUNK);
         uint64_t words = o2n_nvn_range_chunk_words(base, h->size, O2N_GB_CHUNK);
@@ -2780,13 +2781,13 @@ static void gb_give_pool(uint32_t slot)
             }
         }
     }
-    __atomic_store_n(&h->gb_bytes, got, __ATOMIC_RELEASE);
-    if (got && g_gb_pools++ < 16) {
-        O2N_INFO("NVN: memory pool %u (flags 0x%x): %lu of %lu MiB were never written and are given "
-                 "back until the GPU uses them (%lu ms); %lu MiB of such pools given back now",
-                 slot, h->flags, (unsigned long)(got >> 20), (unsigned long)(h->size >> 20),
-                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000),
-                 (unsigned long)(g_o2n_gb.out >> 20));
+    __atomic_store_n(&h->gb_bytes, out, __ATOMIC_RELEASE);
+    if (out && g_gb_pools++ < 16) {
+        O2N_INFO("NVN: memory pool %u (flags 0x%x): %lu of %lu MiB without backing "
+                 "(%lu MiB given back at initialization, %lu ms)",
+                 slot, h->flags, (unsigned long)(out >> 20), (unsigned long)(h->size >> 20),
+                 (unsigned long)(got >> 20),
+                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
     }
 }
 
@@ -2807,7 +2808,7 @@ static uint32_t gb_back_wait(uint64_t addr, uint64_t size, uint32_t tries)
 {
     uint32_t rc = 0;
     for (uint32_t i = 0; i < tries; i++) {
-        rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gb_ops);
+        rc = o2n_gate_gb_back(addr, size);
         if (!rc || !o2n_commit_rc_waits(rc) || i + 1 == tries) {
             break;
         }
@@ -2909,8 +2910,7 @@ uint64_t o2n_nvn_lost_zero(const uint8_t *p, uint64_t size)
    next scene. Without own-memory reclaims it is mapped again (pointers in IPC
    requests are not followed then). A chunk that does not fit now stays
    given back: the GPU block or CPU access (the exception entry) that needs
-   it maps it, and the game's own map or unmap over it ends that
-   (o2n_nvn_gb_forget). */
+   it backs it, and the game's own unmap can release it. */
 static void gb_take_pool(uint32_t slot)
 {
     NvnPoolHost *h = &g_nvn.pools[slot - 1];
@@ -3130,26 +3130,18 @@ bool o2n_nvn_may_drop(uint64_t addr)
            (gb_own_on() && addr - g_o2n_gb.base < g_o2n_gb.size);
 }
 
-/* The game mapped or unmapped memory itself (gate.c, game threads; atomics
-   only): what it covers whole is no longer given back. */
-void o2n_nvn_gb_forget(uint64_t addr, uint64_t size)
-{
-    if (__atomic_load_n(&g_gb_up, __ATOMIC_ACQUIRE)) {
-        (void)o2n_gb_forget(&g_o2n_gb, addr, size);
-        o2n_gb_keep_forget(&g_o2n_gb_keep, &g_o2n_gb, addr, size);
-    }
-}
-
 static void gb_status(void)
 {
-    static uint64_t last_given, last_taken;
+    static uint64_t last_given, last_taken, last_deferred;
     uint64_t given = __atomic_load_n(&g_o2n_gb.given, __ATOMIC_RELAXED),
-             taken = __atomic_load_n(&g_o2n_gb.taken, __ATOMIC_RELAXED);
-    if (!g_gb_up || (given == last_given && taken == last_taken)) {
+             taken = __atomic_load_n(&g_o2n_gb.taken, __ATOMIC_RELAXED),
+             deferred = __atomic_load_n(&g_o2n_gb.deferred, __ATOMIC_RELAXED);
+    if (!g_gb_up || (given == last_given && taken == last_taken && deferred == last_deferred)) {
         return;
     }
     last_given = given;
     last_taken = taken;
+    last_deferred = deferred;
     uint64_t faults = __atomic_load_n(&g_o2n_gb.faults, __ATOMIC_RELAXED);
     char touched[96] = "";
     if (faults) {
@@ -3162,12 +3154,13 @@ static void gb_status(void)
         snprintf(own_note, sizeof(own_note), "; %lu MiB of that by own-memory reclaims",
                  (unsigned long)(own >> 20));
     }
-    O2N_INFO("memory: %lu MiB of the game's %s given back now (peak %lu MiB; %lu MiB given back "
-             "and %lu MiB mapped again in all%s%s)",
+    O2N_INFO("memory: %lu MiB of the game's %s without backing (peak %lu MiB; %lu MiB given back, "
+             "%lu MiB deferred and %lu MiB backed in all%s%s)",
              (unsigned long)(__atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED) >> 20),
-             own ? "GPU-only pools and own memory" : "GPU-only pools",
+             own || deferred ? "GPU-only pools and own memory" : "GPU-only pools",
              (unsigned long)(__atomic_load_n(&g_o2n_gb.peak, __ATOMIC_RELAXED) >> 20),
-             (unsigned long)(given >> 20), (unsigned long)(taken >> 20), touched, own_note);
+             (unsigned long)(given >> 20), (unsigned long)(deferred >> 20),
+             (unsigned long)(taken >> 20), touched, own_note);
     uint64_t kn = __atomic_load_n(&g_keep_noted, __ATOMIC_RELAXED),
              fk = __atomic_load_n(&g_fin_kept, __ATOMIC_RELAXED),
              cd = __atomic_load_n(&g_code_drop, __ATOMIC_RELAXED);
@@ -3221,8 +3214,8 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
         return 0;
     }
     if (gb) {
-        /* Memory the game mapped itself: mapped again however full the
-           process is (no headroom kept). Bound polling to nine 5 ms waits. */
+        /* Back only the requested block, keeping the fault reserve.
+           Bound polling to nine 5 ms waits. */
         uint32_t rc = gb_back_wait(addr, size, 10);
         if (rc) {
             O2N_ERR("NVN: memory pool %u: mapping 0x%lx bytes it gave back again failed: 0x%x; "

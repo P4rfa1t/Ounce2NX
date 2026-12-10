@@ -40,8 +40,9 @@
  * bytes in the process-local region (this entry uses up to 0x80, libnx's 0x90).
  * The kernel lets one thread at a time into a user exception
  * (KProcess::EnterUserException waits), so the shared frame and stack are
- * safe. No locks and no logging: the faulting thread may hold any of the
- * runtime's locks.
+ * safe. No logging or blocking on a runtime lock. The give-back path
+ * coordinates with the gate's map/unmap using a TLS owner token, and
+ * returns from the exception before retrying if another thread owns it.
  */
 
 #define F_LR  0x48
@@ -81,6 +82,8 @@
 #define GB_TAKEN  0x30
 #define GB_FAULTS 0x38
 #define GB_OWN    0x40
+#define GB_FAIL_ADDR 0x68
+#define GB_FAIL_RC   0x70
 
     .macro load_state reg
     adrp    \reg, g_o2n_commit
@@ -409,7 +412,8 @@ __wrap___libnx_exception_entry:
     and     w3, w2, #0x3c           /* DFSC[5:2]: 0b0001 translation, 0b0011 permission */
     adrp    x4, g_o2n_gb
     add     x4, x4, :lo12:g_o2n_gb
-    ldr     x5, [x4, #GB_BITS]
+    add     x5, x4, #GB_BITS
+    ldar    x5, [x5]
     cbz     x5, 99f
     ldr     x2, [x1, #F_FAR]
     ldr     x6, [x4, #GB_BASE]
@@ -435,7 +439,7 @@ __wrap___libnx_exception_entry:
     load_state x4
     b       4b
 92: and     x2, x2, #0xffffffffffff0000
-    sub     sp, sp, #0x70           /* x0, x1, x9..x17, the chunk index, the chunk, waits */
+    sub     sp, sp, #0x80           /* saved registers, chunk/index, waits and lock ownership */
     stp     x0, x1, [sp, #0x00]
     stp     x9, x10, [sp, #0x10]
     stp     x11, x12, [sp, #0x20]
@@ -443,20 +447,47 @@ __wrap___libnx_exception_entry:
     stp     x15, x16, [sp, #0x40]
     stp     x17, x8, [sp, #0x50]
     stp     x2, xzr, [sp, #0x60]
-93: ldr     x0, [sp, #0x60]
+93: adrp    x4, g_o2n_phys_owner
+    add     x4, x4, :lo12:g_o2n_phys_owner
+    stp     x4, xzr, [sp, #0x70]
+    mrs     x3, tpidrro_el0
+    /* A fault while the owner grows its own stack can finish under its lock.
+       For a different owner, return from the exception before trying again:
+       the kernel admits only one faulting thread at a time. */
+    ldaxr   x6, [x4]
+    cmp     x6, x3
+    b.eq    97f
+    cbnz    x6, 96f
+    stxr    w7, x3, [x4]
+    cbnz    w7, 93b
+    str     x3, [sp, #0x78]
+97: clrex
+    adrp    x4, g_o2n_gb
+    add     x4, x4, :lo12:g_o2n_gb
+    ldr     x8, [sp, #0x58]
+    ldr     x5, [x4, #GB_BITS]
+    /* Reload the bit under the lock: an explicit unmap may have removed it. */
+    lsr     x6, x8, #6
+    ldr     x6, [x5, x6, lsl #3]
+    lsr     x6, x6, x8
+    tbz     x6, #0, 96f
+    ldr     x0, [sp, #0x60]
     mov     x1, #0x10000
     svc     #0x2C                   /* MapPhysicalMemory(chunk, 64 KiB): clears x8..x17 */
     cbz     w0, 95f
-    mov     w6, #0x0801
+    ldp     x5, x6, [sp, #0x70]
+    cbz     x6, 98f
+    stlr    xzr, [x5]
+98: mov     w6, #0x0801
     movk    w6, #0x1, lsl #16       /* RC_LIMIT */
     cmp     w0, w6
     b.eq    94f
     mov     w6, #RC_NOMEM
     cmp     w0, w6
-    b.ne    95f
+    b.ne    100f
 94: ldr     x6, [sp, #0x68]
     cmp     x6, #OOM_TRIES
-    b.hs    95f
+    b.hs    100f
     add     x6, x6, #1
     str     x6, [sp, #0x68]
     load_state x4
@@ -468,17 +499,9 @@ __wrap___libnx_exception_entry:
     movk    x0, #0x4c, lsl #16      /* 5000000 ns */
     svc     #0x0B                   /* SleepThread: clears x8..x17 */
     b       93b
-95: mov     w6, w0
-    ldp     x9, x10, [sp, #0x10]    /* the SVC return cleared x8..x17 */
-    ldp     x11, x12, [sp, #0x20]
-    ldp     x13, x14, [sp, #0x30]
-    ldp     x15, x16, [sp, #0x40]
-    ldp     x17, x8, [sp, #0x50]
-    ldp     x0, x1, [sp, #0x00]
-    add     sp, sp, #0x70
-    cbnz    w6, 99f
-    adrp    x4, g_o2n_gb
+95: adrp    x4, g_o2n_gb
     add     x4, x4, :lo12:g_o2n_gb
+    ldr     x8, [sp, #0x58]
     ldr     x5, [x4, #GB_BITS]
     lsr     x6, x8, #6
     add     x5, x5, x6, lsl #3
@@ -500,15 +523,40 @@ __wrap___libnx_exception_entry:
     stxr    w2, x6, [x5]
     cbnz    w2, 42b
     add     x5, x4, #GB_TAKEN
-44: ldxr    x6, [x5]
+46: ldxr    x6, [x5]
     add     x6, x6, #0x10000
     stxr    w2, x6, [x5]
-    cbnz    w2, 44b
+    cbnz    w2, 46b
     add     x5, x4, #GB_FAULTS
     atomic_inc x5
-43: mov     w0, #0
-    svc     #0x28                   /* ReturnFromException(0): resume */
-    brk     #0
+43: mov     w8, #0                  /* success */
+    b       44f
+96: clrex
+    mov     w8, #1                  /* retry the access with the exception released */
+44: ldp     x5, x6, [sp, #0x70]
+    cbz     x6, 45f
+    stlr    xzr, [x5]
+45: ldp     x9, x10, [sp, #0x10]
+    ldp     x11, x12, [sp, #0x20]
+    ldp     x13, x14, [sp, #0x30]
+    ldp     x15, x16, [sp, #0x40]
+    ldr     x17, [sp, #0x50]
+    ldp     x0, x1, [sp], #0x80
+    cbz     w8, 7b
+    ldr     x2, [x1, #F_FAR]
+    load_state x4
+    b       4b
+100: adrp    x4, g_o2n_gb
+    add     x4, x4, :lo12:g_o2n_gb
+    ldr     x2, [sp, #0x60]
+    str     x2, [x4, #GB_FAIL_ADDR]
+    str     w0, [x4, #GB_FAIL_RC]
+    ldp     x9, x10, [sp, #0x10]
+    ldp     x11, x12, [sp, #0x20]
+    ldp     x13, x14, [sp, #0x30]
+    ldp     x15, x16, [sp, #0x40]
+    ldr     x17, [sp, #0x50]
+    ldp     x0, x1, [sp], #0x80
 
 99: b       __real___libnx_exception_entry
     .size   __wrap___libnx_exception_entry, . - __wrap___libnx_exception_entry
