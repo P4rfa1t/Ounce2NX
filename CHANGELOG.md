@@ -3,6 +3,46 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## 0.1.4
+
+Build your titles again for this version.
+
+### New
+
+- Experimental Fire Emblem: Fortune's Weave profile for Update 1.1.1.
+  It includes live dynamic resolution, shadow map sizing, shadow filter
+  and Performance lighting options, character shadow atlas scaling, a
+  contact-shadow toggle and a camera jitter patch.
+- SMAA 1x scene anti-aliasing and single-pass SGSR 1, NIS and Bicubic
+  upscaling alongside Bilinear + sharpening, FSR 1 and Bilinear.
+- Offline BNTX mip trimming for standalone Switch 2 and Switch 1
+  `.bntx` and `.bntx.zst` archives. The split RomFS image packer accepts
+  `--override` directories with replacement files.
+- Shader extraction from KPKA v4 and Unreal Engine v11 Pak archives,
+  native bindless UBO sampler translation and a standalone host ZBIC
+  decoder (`o2n_zbic`).
+
+### Fixed
+
+- Game wrappers inherit the console language by filling all supported
+  NACP language slots.
+- The `o2n-uam` `CFGIterator` preserves the epilogue on early returns.
+- The runtime removes startup display flashes and uses the native VP9
+  bridge to supply decoded frames to game textures.
+- Runtime `texture_size` mip cuts now apply only to power-of-two textures.
+
+### Changed
+
+- Large `svcMapPhysicalMemory` allocations are backed on demand. The
+  runtime reserves 16 MiB for fault remaps, triggers reclaim below 64 MiB
+  and can top up a reclaim with finalized-pool data while protecting
+  reused backing.
+- Oversized 4K display targets start at 720p and promote automatically
+  when needed. The texture-size cap can go down to 256 pixels, and
+  profiles can use up to 256 shader-swap slots.
+- Faster movie re-encoding with speed controls, split RomFS image support
+  and improvements to the Windows portable bundle and WPD MTP transfers.
+
 ## 0.1.3
 
 Build your titles again for this version.
