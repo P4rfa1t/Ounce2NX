@@ -38,7 +38,10 @@ Where the shaders are looked for:
     the shader records the table names;
   - Camelot's CRA archives (o2n_cra.py): each file, unscrambled and unpacked,
     and the members of its NARC containers, read as above. Their file table
-    is in the game's NRO, so one of the modules must hold it.
+    is in the game's NRO, so one of the modules must hold it;
+  - Capcom RE Engine archives (KPKA v4.x .pak): each entry, decompressed
+    (raw, deflate or zstd), scanning SDF shader definitions (NVN2 control
+    and code sections) as well as embedded GLSLC outputs and BNSH files.
 Shaders of other stages than vertex, hull, domain, geometry, pixel and
 compute (task, mesh, ray tracing), GLSLC outputs of the Switch 1's format
 and files in containers not listed here are not taken; the summary counts
@@ -70,7 +73,10 @@ GLSLC_MAGIC = b"\x91\x68\x86\x19"
 BNSH_MAGIC = b"BNSH\0\0\0\0"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 IDRK, PDRK = b"IDRK0000", b"PDRK0000"
+KPKA_MAGIC = b"KPKA"
+SDF_MAGIC = b"SDF\0"
 SHN_MAGIC = b"SHN!"
+KPKA_SPLIT_MIN_BYTES = 16 << 20
 NVN2_VERSION = 0xC9
 KEY_CTL = 0x48
 STAGES = ("vs", "hs", "ds", "gs", "ps", "cs")  # BNSH program stage order
@@ -475,14 +481,16 @@ def nso_image(path):
 
 def scan_file(job):
     """(label, part file name, {key: (stage, offset, ...)}, skipped, programs)
-    for one file, or a range of a CRA archive's files; its shaders are in
+    for one file, or a range of an archive's files; its shaders are in
     <out>/parts/<part>."""
-    n, path, label, cra, out = job
+    n, path, label, extra, out = job
     part = "%d.bin" % n
     found = Found(os.path.join(out, "parts", part))
     try:
-        if cra is not None:
-            cra_shaders(path, label.split("[", 1)[0], cra, found)
+        if isinstance(extra, tuple) and len(extra) == 2 and extra[0] == "kpka":
+            kpka_shaders(path, label.split("[", 1)[0], found, extra[1])
+        elif extra is not None:
+            cra_shaders(path, label.split("[", 1)[0], extra, found)
         else:
             scan_one(path, label, found)
     except Exception as e:
@@ -615,6 +623,116 @@ def cra_jobs(path, label, nros, parts=64):
     return jobs
 
 
+def kpka_entries(d, file_size, found=None):
+    """Yield (offset, compressed_size, uncompressed_size, flags) from a KPKA v4.x TOC."""
+    if file_size < 16 or d[:4] != KPKA_MAGIC:
+        return
+    _, major, minor, feature, total_files, _ = struct.unpack_from("<4sBBHII", d, 0)
+    if major != 4:
+        if found is not None:
+            found.skipped["KPKA archive (unsupported version %d.%d)" % (major, minor)] += 1
+        return
+    if feature & 0x08:
+        if found is not None:
+            found.skipped["KPKA archive (encrypted TOC)"] += 1
+        return
+    if 16 + total_files * 48 > file_size:
+        if found is not None:
+            found.skipped["KPKA archive (truncated TOC)"] += 1
+        return
+    for i in range(total_files):
+        _, _, off, zsz, rsz, flags, _ = struct.unpack_from("<IIQQQQQ", d, 16 + i * 48)
+        if rsz >= KEY_CTL:
+            yield off, zsz, rsz, flags
+
+
+def kpka_data(d, file_size, data_start, off, zsz, flags, found):
+    """Decompress one KPKA entry, recording skips on errors or missing codecs."""
+    if off < data_start or off + zsz > file_size:
+        found.skipped["KPKA entry outside the data area"] += 1
+        return None
+    comp = flags & 0xF
+    raw = memoryview(d)[off:off + zsz]
+    try:
+        if comp == 0:
+            return bytes(raw)
+        if comp == 1:
+            return zlib.decompress(raw, -15)
+        if comp == 2:
+            dec = zstd_decompress(raw)
+            if dec is None:
+                found.skipped["zstd file (no zstd module)"] += 1
+            return dec
+    except (zlib.error, OSError, ValueError):
+        found.skipped["KPKA entry (decompression failed)"] += 1
+        return None
+    found.skipped["KPKA entry (unsupported compression %d)" % comp] += 1
+    return None
+
+
+def sdf_shaders(d, label, found):
+    """Extract NVN2 control + code shader pairs from a Capcom RE Engine SDF blob."""
+    pos = 0
+    marker = CTL_MAGIC + b"\xc9\x00\x00\x00"
+    n = len(d)
+    while True:
+        pos = d.find(marker, pos)
+        if pos < 0 or pos + KEY_CTL > n:
+            break
+        ctl_len = struct.unpack_from("<I", d, pos + 0x30)[0]
+        code_len = struct.unpack_from("<I", d, pos + 0x44)[0]
+        end = pos + ctl_len + code_len
+        if ctl_len < KEY_CTL or end > n:
+            pos += 8
+            continue
+        found.add(label, d[pos:pos + ctl_len], d[pos + ctl_len:end])
+        pos = end
+
+
+def kpka_shaders(path, label, found, entries=None):
+    """Scan a Capcom RE Engine KPKA archive for SDF shaders and GLSLC/BNSH blobs."""
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if size < 16:
+            return
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+            _, _, _, _, total_files, _ = struct.unpack_from("<4sBBHII", d, 0)
+            data_start = 16 + total_files * 48
+            it = kpka_entries(d, size, found) if entries is None else entries
+            for off, zsz, _, flags in it:
+                dec = kpka_data(d, size, data_start, off, zsz, flags, found)
+                if not dec:
+                    continue
+                where = "%s#KPKA@%#x" % (label, off)
+                if dec[:4] == SDF_MAGIC:
+                    sdf_shaders(dec, where, found)
+                if GLSLC_MAGIC in dec or BNSH_MAGIC in dec:
+                    scan_blob(dec, where, found)
+
+
+def kpka_jobs(path, label, parts=12):
+    """Split a large KPKA archive's entries into ranges weighted by compressed size."""
+    size = os.path.getsize(path)
+    if parts < 2 or size < KPKA_SPLIT_MIN_BYTES:
+        return None
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+        entries = list(kpka_entries(d, size))
+    if not entries:
+        return None
+    total = sum(max(1, zsz) for _, zsz, _, _ in entries)
+    target = max(1, (total + parts - 1) // parts)
+    jobs, cur, weight, idx = [], [], 0, 0
+    for e in entries:
+        cur.append(e)
+        weight += max(1, e[1])
+        if weight >= target:
+            jobs.append((path, "%s[%d]" % (label, idx), ("kpka", tuple(cur)), weight))
+            cur, weight, idx = [], 0, idx + 1
+    if cur:
+        jobs.append((path, "%s[%d]" % (label, idx), ("kpka", tuple(cur)), weight))
+    return jobs if len(jobs) > 1 else None
+
+
 def scan_one(path, label, found):
     if label == "main":
         scan_blob(nso_image(path), "main", found)
@@ -627,6 +745,8 @@ def scan_one(path, label, found):
         head = f.read(16)
     if head[:8] in (IDRK, PDRK):
         idrk_shaders(path, label, found)
+    elif head[:4] == KPKA_MAGIC:
+        kpka_shaders(path, label, found)
     elif head[:4] == SHN_MAGIC:
         with open(path, "rb") as f:
             shn_shaders(f.read(), label, found)
@@ -702,6 +822,11 @@ def main():
             else:
                 jobs += cj
             continue
+        if head == KPKA_MAGIC:
+            kj = kpka_jobs(p, r, max(jobs_n, 8))
+            if kj is not None:
+                jobs += kj
+                continue
         jobs.append((p, r, None, os.path.getsize(p)))
     # Largest first, so one long file does not run alone at the end.
     jobs[1:] = sorted(jobs[1:], key=lambda j: -j[3])
