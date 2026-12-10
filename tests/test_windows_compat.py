@@ -47,6 +47,29 @@ class TextureSizeTests(TemporaryTreeTests):
         self.assertIn(b"texture_size = 256", game_ini.splitlines())
 
 
+class ShaderSwapTests(TemporaryTreeTests):
+    def test_game_ini_accepts_256_swaps_and_rejects_257(self):
+        profile = self.root / "profile.ini"
+        profile.write_text("name = Test game\nfolder = test-game\ntitle_id = 1\n",
+                           encoding="utf-8")
+        patches = self.root / "patches"
+        patches.mkdir()
+        swap_file = patches / "shadow.ini"
+        swaps = [f"shader_swap = {i:016x} {i + 256:016x}" for i in range(1, 258)]
+        sdftp = o2n_engine.script("sdftp", "sdftp.py")
+
+        swap_file.write_text("\n".join(swaps[:256]) + "\n", encoding="utf-8")
+        with redirect_stdout(StringIO()):
+            _, game_ini = sdftp.ini_text(str(profile))
+        self.assertEqual([line.decode() for line in game_ini.splitlines()
+                          if line.startswith(b"shader_swap = ")], swaps[:256])
+
+        swap_file.write_text("\n".join(swaps) + "\n", encoding="utf-8")
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
+                self.assertRaises(SystemExit):
+            sdftp.ini_text(str(profile))
+
+
 class PackNacpTests(TemporaryTreeTests):
     def test_fix_nacp_fills_empty_language_entries_and_preserves_save_sizes(self):
         packer = o2n_engine.script("pack_game", "pack-game.py")

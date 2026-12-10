@@ -2336,9 +2336,15 @@ def extraction_reusable(had, want, extract_dir, info):
     else:
         compatible = "extract_format" not in had and had.get("extractor") == want["extractor"]
     dump = had.get("dump")
-    return (compatible and dump == (place_stamp(info) if old_stamp(dump) else want["dump"])
+    if not (compatible and dump == (place_stamp(info) if old_stamp(dump) else want["dump"])
             and all(os.path.isfile(os.path.join(extract_dir, n))
-                    for n in ("summary.txt", "shaders.tsv")))
+                    for n in ("summary.txt", "shaders.tsv"))):
+        return False
+    try:
+        with open(os.path.join(extract_dir, "shaders.tsv"), "rb") as f:
+            return bool(f.readline() and f.readline())
+    except OSError:
+        return False
 
 
 def have_modules(info):

@@ -826,22 +826,24 @@ class ShaderCacheTests(unittest.TestCase):
     def test_extraction_stamp_migrates_only_known_compatible_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            for name in ("summary.txt", "shaders.tsv"):
-                (out / name).touch()
+            (out / "summary.txt").touch()
+            (out / "shaders.tsv").write_text("key\tstage\tpart\toffset\tcontrol\tcode\tsource\n"
+                                             "0000000000000001\tvs\t0.bin\t0\t88\t8\tmain\n")
             dump = {"main": "a", "npdm": "b", "modules": []}
             want = {"dump": dump, **engine.extractor_identity(sx.__file__)}
             self.assertEqual(want["extract_format"], sx.EXTRACT_FORMAT)
+            format_one = dict(want, extract_format=1)
             for sha in ("5f11bfe26809a86400c81adc720487f6b9fb6372",
                         "3b46e9a8b8ce62abfbe302a8540d5338ff1a99dd"):
                 old = {"dump": dump, "extractor": sha}
-                self.assertTrue(engine.extraction_reusable(old, want, out, {}))
-                self.assertFalse(engine.extraction_reusable(
-                    old, dict(want, extract_format=sx.EXTRACT_FORMAT + 1), out, {}))
+                self.assertTrue(engine.extraction_reusable(old, format_one, out, {}))
+                self.assertFalse(engine.extraction_reusable(old, want, out, {}))
             self.assertTrue(engine.extraction_reusable(want, want, out, {}))
+            self.assertFalse(engine.extraction_reusable(format_one, want, out, {}))
             self.assertTrue(engine.extraction_reusable({
                 "dump": dump,
                 "extract": "233e99c241ac061eac5354fef5ac8d69174091a7acd587d4af9c326c3a84b287",
-            }, want, out, {}))
+            }, format_one, out, {}))
             self.assertFalse(engine.extraction_reusable(dict(want, dump={}), want, out, {}))
             self.assertFalse(engine.extraction_reusable(
                 {"dump": dump, "extractor": "unknown"}, want, out, {}))
@@ -852,6 +854,21 @@ class ShaderCacheTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"O2N_SHADER_JOBS": " 12 "}):
             self.assertEqual(engine.shader_job_options(), ["-j", "12"])
             self.assertEqual(engine.build_options()[:2], ["-j", "12"])
+
+    def test_extraction_requires_at_least_one_shader_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "summary.txt").write_text("shaders: 0 ()\n")
+            dump = {"main": "a", "npdm": "b", "modules": []}
+            want = {"dump": dump, "extract_format": sx.EXTRACT_FORMAT}
+            legacy = {"dump": dump, "extractor": engine.EXTRACT_FORMAT_1[0]}
+            manifest = out / "shaders.tsv"
+            header = b"key\tstage\tpart\toffset\tcontrol\tcode\tsource"
+            for data in (b"", header, header + b"\n", header + b"\r\n"):
+                with self.subTest(data=data):
+                    manifest.write_bytes(data)
+                    self.assertFalse(engine.extraction_reusable(want, want, out, {}))
+                    self.assertFalse(engine.extraction_reusable(legacy, want, out, {}))
 
     def test_translation_stamp_migrates_and_checks_semantic_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
