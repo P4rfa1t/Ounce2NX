@@ -23,7 +23,7 @@ index a7adec0..04d2801 100644
 @@ -1177,6 +1177,10 @@ void Program::releaseValue(Value *value)
  }
 
- 
+
 +// Ounce2NX change: set and counted by condenseSrcs (nv50_ir_ra.cpp)
 +extern bool o2nNoShareMerges;
 +extern int o2nSharedMerges;
@@ -369,7 +369,7 @@ index a3ff9a6..b655e50 100644
 
     if (su->op == OP_SUREDP) {
 diff --git a/mesa-imported/codegen/nv50_ir_peephole.cpp b/mesa-imported/codegen/nv50_ir_peephole.cpp
-index f12f68f..18a663c 100644
+index f12f68f..2070ba5 100644
 --- a/mesa-imported/codegen/nv50_ir_peephole.cpp
 +++ b/mesa-imported/codegen/nv50_ir_peephole.cpp
 @@ -23,6 +23,8 @@
@@ -668,7 +668,39 @@ index f12f68f..18a663c 100644
  CmpInstruction *
  ConstantFolding::findOriginForTestWithZero(Value *value)
  {
-@@ -1315,9 +1578,44 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -978,22 +1241,23 @@ ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *
+       return true;
+    }
+
+-   //a * (2^shl + 1) -> a << shl + a
+-   //a * -(2^shl + 1) -> -a << shl + a
+-   //a * (2^shl - 1) -> a << shl - a
+-   //a * -(2^shl - 1) -> -a << shl - a
++   // Ounce2NX change: the sign belongs to the entire product. ISCADD
++   // allows one negated operand; the fourth encoding adds one.
+    if (typeSizeof(ty) == 4 &&
+        (util_is_power_of_two_or_zero64(absB - 1) ||
+         util_is_power_of_two_or_zero64(absB + 1)) &&
+        target->isOpSupported(OP_SHLADD, TYPE_U32)) {
+-      bool subA = util_is_power_of_two_or_zero64(absB + 1);
+-      int shl = subA ? util_logbase2_64(absB + 1) : util_logbase2_64(absB - 1);
++      const bool subtract = util_is_power_of_two_or_zero64(absB + 1);
++      const bool negative = b < 0;
++      if (negative && !subtract)
++         return false; // -(2^shl + 1) needs the regular multiply path.
++      int shl = subtract ? util_logbase2_64(absB + 1) : util_logbase2_64(absB - 1);
+
+       Value *res = c ? bld.getSSA() : def;
+       Instruction *insn = bld.mkOp3(OP_SHLADD, TYPE_U32, res, a, bld.mkImm(shl), a);
+-      if (b < 0)
++      if (negative)
+          insn->src(0).mod = Modifier(NV50_IR_MOD_NEG);
+-      if (subA)
++      else if (subtract)
+          insn->src(2).mod = Modifier(NV50_IR_MOD_NEG);
+
+       if (c)
+@@ -1315,9 +1579,44 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
         */
        CmpInstruction *si = findOriginForTestWithZero(i->getSrc(t));
        CondCode cc, ccZ;
@@ -713,7 +745,7 @@ index f12f68f..18a663c 100644
        ccZ = (CondCode)((unsigned int)i->asCmp()->setCond & ~CC_U);
        // We do everything assuming var (cmp) 0, reverse the condition if 0 is
        // first.
-@@ -1337,8 +1635,13 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1337,8 +1636,13 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
        switch (ccZ) {
        case CC_LT: cc = CC_FL; break; // bool < 0 -- this is never true
        case CC_GE: cc = CC_TR; break; // bool >= 0 -- this is always true
@@ -729,7 +761,7 @@ index f12f68f..18a663c 100644
        case CC_GT: break; // bool > 0 -- bool
        case CC_NE: break; // bool != 0 -- bool
        default:
-@@ -1374,6 +1677,22 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1374,6 +1678,22 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
              i->src(0).mod = i->src(t).mod;
           }
           i->setSrc(1, NULL);
@@ -752,7 +784,7 @@ index f12f68f..18a663c 100644
        } else if (src->asCmp()) {
           CmpInstruction *cmp = src->asCmp();
           if (!cmp || cmp->op == OP_SLCT || cmp->getDef(0)->refCount() > 1)
-@@ -1761,6 +2080,8 @@ private:
+@@ -1761,6 +2081,8 @@ private:
     bool handleADD(Instruction *);
     bool tryADDToMADOrSAD(Instruction *, operation toOp);
     void handleMINMAX(Instruction *);
@@ -761,7 +793,7 @@ index f12f68f..18a663c 100644
     void handleRCP(Instruction *);
     void handleSLCT(Instruction *);
     void handleLOGOP(Instruction *);
-@@ -1933,6 +2254,71 @@ AlgebraicOpt::handleMINMAX(Instruction *minmax)
+@@ -1933,6 +2255,71 @@ AlgebraicOpt::handleMINMAX(Instruction *minmax)
     }
  }
 
@@ -833,7 +865,7 @@ index f12f68f..18a663c 100644
  // rcp(rcp(a)) = a
  // rcp(sqrt(a)) = rsq(a)
  void
-@@ -2337,7 +2723,9 @@ AlgebraicOpt::visit(BasicBlock *bb)
+@@ -2337,7 +2724,9 @@ AlgebraicOpt::visit(BasicBlock *bb)
           break;
        case OP_MIN:
        case OP_MAX:
@@ -844,7 +876,7 @@ index f12f68f..18a663c 100644
           break;
        case OP_SLCT:
           handleSLCT(i);
-@@ -2348,6 +2736,7 @@ AlgebraicOpt::visit(BasicBlock *bb)
+@@ -2348,6 +2737,7 @@ AlgebraicOpt::visit(BasicBlock *bb)
           handleLOGOP(i);
           break;
        case OP_CVT:
@@ -852,7 +884,7 @@ index f12f68f..18a663c 100644
           handleCVT_NEG(i);
           handleCVT_CVT(i);
           if (prog->getTarget()->isOpSupported(OP_EXTBF, TYPE_U32))
-@@ -2721,6 +3110,47 @@ MemoryOpt::reset()
+@@ -2721,6 +3111,47 @@ MemoryOpt::reset()
     }
  }
 
@@ -900,7 +932,7 @@ index f12f68f..18a663c 100644
  bool
  MemoryOpt::combineLd(Record *rec, Instruction *ld)
  {
-@@ -2731,7 +3161,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
+@@ -2731,7 +3162,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
     int size = sizeRc + sizeLd;
     int d, j;
 
@@ -919,7 +951,7 @@ index f12f68f..18a663c 100644
         isAccessSupported(ld->getSrc(0)->reg.file, typeOfSize(size)))
        return false;
     // no unaligned loads
-@@ -2741,6 +3181,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
+@@ -2741,6 +3182,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
     // for compute indirect loads are not guaranteed to be aligned
     if (prog->getType() == Program::TYPE_COMPUTE && rec->rel[0])
        return false;
@@ -937,7 +969,7 @@ index f12f68f..18a663c 100644
 
     assert(sizeRc + sizeLd <= 16 && offRc != offLd);
 
-@@ -3623,6 +4074,183 @@ private:
+@@ -3623,6 +4075,183 @@ private:
     virtual bool visit(BasicBlock *);
  };
 
@@ -1121,7 +1153,7 @@ index f12f68f..18a663c 100644
  bool
  Instruction::isActionEqual(const Instruction *that) const
  {
-@@ -4007,13 +4635,77 @@ private:
+@@ -4007,13 +4636,77 @@ private:
     virtual bool visit(BasicBlock *);
  };
 
@@ -1199,7 +1231,7 @@ index f12f68f..18a663c 100644
        it = it->prev;
     } while (it != a);
     return true;
-@@ -4028,6 +4720,11 @@ PostRADualIssue::visit(BasicBlock *bb)
+@@ -4028,6 +4721,11 @@ PostRADualIssue::visit(BasicBlock *bb)
     for (i = bb->getEntry(); i; i = next) {
        next = i->next;
 
@@ -1211,7 +1243,7 @@ index f12f68f..18a663c 100644
        if (!next || next->fixed || next->join || next->asFlow() || target->canDualIssue(i, next))
           continue;
 
-@@ -4036,7 +4733,10 @@ PostRADualIssue::visit(BasicBlock *bb)
+@@ -4036,7 +4734,10 @@ PostRADualIssue::visit(BasicBlock *bb)
           if (!check || check->fixed || check->join || check->asFlow())
              break;
 
@@ -1223,7 +1255,7 @@ index f12f68f..18a663c 100644
              while (check->prev != i)
                 bb->permuteAdjacent(check->prev, check);
              next = check;
-@@ -4064,6 +4764,7 @@ Program::optimizeSSA(int level)
+@@ -4064,6 +4765,7 @@ Program::optimizeSSA(int level)
     RUN_PASS(1, DeadCodeElim, buryAll);
     RUN_PASS(1, CopyPropagation, run);
     RUN_PASS(1, MergeSplits, run);
@@ -1231,7 +1263,7 @@ index f12f68f..18a663c 100644
     RUN_PASS(2, GlobalCSE, run);
     RUN_PASS(1, LocalCSE, run);
     RUN_PASS(2, AlgebraicOpt, run);
-@@ -4075,6 +4776,7 @@ Program::optimizeSSA(int level)
+@@ -4075,6 +4777,7 @@ Program::optimizeSSA(int level)
     RUN_PASS(1, IndirectPropagation, run);
     RUN_PASS(2, MemoryOpt, run);
     RUN_PASS(2, LocalCSE, run);

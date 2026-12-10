@@ -49,6 +49,13 @@
       "rules": [
         {"glsl": "\\b(return|break|continue)\\b|##|\\\\[\\r\\n]"}
       ]
+    },
+    {
+      "id": "43e3240feb0a9a98",
+      "what": "Preserve 32-bit integer products by negative constants near powers of two. Invalidate all cached modules because optimization can introduce the affected multiplication.",
+      "rule": [
+        {"glsl": "^"}
+      ]
     }
   ]
 }
