@@ -15,6 +15,7 @@
  * newlib or libnx functions other than raw SVC wrappers.
  */
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -35,7 +36,7 @@ typedef struct {
     uint64_t cs[10];
 } O2nGateFrame;
 
-_Static_assert(sizeof(O2nGateFrame) == 0xF0, "gate frame layout is shared with gate_asm.s");
+static_assert(sizeof(O2nGateFrame) == 0xF0, "gate frame layout is shared with gate_asm.s");
 
 typedef struct {
     char name[12];

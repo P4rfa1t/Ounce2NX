@@ -49,6 +49,7 @@
  * +0x44), read as a big-endian number.
  */
 
+#include <assert.h>
 #include <stdint.h>
 
 #define O2N_PACK_NAME "shaders.pack"
@@ -131,10 +132,10 @@ typedef struct {
     uint16_t samp; /* byte offset of the sampler word; the sampler ID for O2N_PACK_C2_SAMP_IMM */
 } O2nPackC2Tex;
 
-_Static_assert(sizeof(O2nPackHeader) == 16, "pack header");
-_Static_assert(sizeof(O2nPackIndex) == 16, "pack index");
-_Static_assert(sizeof(O2nPackEntry) == 8, "pack entry");
-_Static_assert(sizeof(O2nPackC2Tex) == 6, "pack bank 2 texture");
+static_assert(sizeof(O2nPackHeader) == 16, "pack header");
+static_assert(sizeof(O2nPackIndex) == 16, "pack index");
+static_assert(sizeof(O2nPackEntry) == 8, "pack entry");
+static_assert(sizeof(O2nPackC2Tex) == 6, "pack bank 2 texture");
 
 /* Storage buffer slot corrections for a pack (o2n_shpack.py --sbuf-table),
    next to it as shaders.sbuf: an O2nPackHeader with this magic, then
@@ -151,7 +152,7 @@ typedef struct {
     uint8_t reserved[7];
     uint8_t pairs[16][2];
 } O2nSbufEntry;
-_Static_assert(sizeof(O2nSbufEntry) == 48, "storage slot correction");
+static_assert(sizeof(O2nSbufEntry) == 48, "storage slot correction");
 
 #define O2N_DKSH_MAGIC 0x48534B44u /* "DKSH" */
 typedef struct {

@@ -22,6 +22,7 @@
  * on game threads (no libc).
  */
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -97,25 +98,25 @@ typedef struct {
     uint32_t oom_empty;
 } O2nCommit;
 
-_Static_assert(offsetof(O2nCommit, base) == 0x00, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, limit) == 0x08, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, bitmap) == 0x10, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, shift) == 0x18, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, enabled) == 0x1c, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, chunks) == 0x20, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, faults) == 0x28, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, repeats) == 0x30, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, fail_rc) == 0x38, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, fail_count) == 0x3c, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, fail_addr) == 0x40, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, pc_other) == 0x48, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, repeat_far) == 0x50, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, repeat_run) == 0x58, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, gave_up) == 0x5c, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, pcs) == 0x60, "commit_asm.s");
-_Static_assert(sizeof(O2nCommitPc) == 32, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, oom_want) == 0x860, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, oom_waits) == 0x868, "commit_asm.s");
+static_assert(offsetof(O2nCommit, base) == 0x00, "commit_asm.s");
+static_assert(offsetof(O2nCommit, limit) == 0x08, "commit_asm.s");
+static_assert(offsetof(O2nCommit, bitmap) == 0x10, "commit_asm.s");
+static_assert(offsetof(O2nCommit, shift) == 0x18, "commit_asm.s");
+static_assert(offsetof(O2nCommit, enabled) == 0x1c, "commit_asm.s");
+static_assert(offsetof(O2nCommit, chunks) == 0x20, "commit_asm.s");
+static_assert(offsetof(O2nCommit, faults) == 0x28, "commit_asm.s");
+static_assert(offsetof(O2nCommit, repeats) == 0x30, "commit_asm.s");
+static_assert(offsetof(O2nCommit, fail_rc) == 0x38, "commit_asm.s");
+static_assert(offsetof(O2nCommit, fail_count) == 0x3c, "commit_asm.s");
+static_assert(offsetof(O2nCommit, fail_addr) == 0x40, "commit_asm.s");
+static_assert(offsetof(O2nCommit, pc_other) == 0x48, "commit_asm.s");
+static_assert(offsetof(O2nCommit, repeat_far) == 0x50, "commit_asm.s");
+static_assert(offsetof(O2nCommit, repeat_run) == 0x58, "commit_asm.s");
+static_assert(offsetof(O2nCommit, gave_up) == 0x5c, "commit_asm.s");
+static_assert(offsetof(O2nCommit, pcs) == 0x60, "commit_asm.s");
+static_assert(sizeof(O2nCommitPc) == 32, "commit_asm.s");
+static_assert(offsetof(O2nCommit, oom_want) == 0x860, "commit_asm.s");
+static_assert(offsetof(O2nCommit, oom_waits) == 0x868, "commit_asm.s");
 
 extern O2nCommit g_o2n_commit;
 

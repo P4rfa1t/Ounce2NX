@@ -24,6 +24,7 @@
  * portable and runs on game threads (no libc).
  */
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -72,10 +73,10 @@ typedef struct {
    turned them off (nvnCommandBufferSet{Command,Control}MemoryCallbackEnabled). */
 extern uint32_t g_o2n_nvn_cb_skipped;
 
-_Static_assert(offsetof(O2nNvnCmd, game10) == 0x10, "game-owned bytes");
+static_assert(offsetof(O2nNvnCmd, game10) == 0x10, "game-owned bytes");
 /* The game's NVNcommandBuffer: 0xA0 bytes in the NVN headers; a 160-byte
    record ran this title. */
-_Static_assert(sizeof(O2nNvnCmd) <= 0xA0, "NVNcommandBuffer");
+static_assert(sizeof(O2nNvnCmd) <= 0xA0, "NVNcommandBuffer");
 
 void o2n_nvn_cmd_init(O2nNvnCmd *c, void *dev);
 void o2n_nvn_cmd_set_callback(O2nNvnCmd *c, O2nNvnMemCb cb);

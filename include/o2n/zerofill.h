@@ -16,6 +16,7 @@
  * instruction. Runs on game threads.
  */
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -27,8 +28,8 @@ typedef struct {
     uint64_t skipped; /* 0x10 chunks left unmapped */
 } O2nZeroFill;
 
-_Static_assert(offsetof(O2nZeroFill, body) == 0x00, "hook_asm.s");
-_Static_assert(offsetof(O2nZeroFill, on) == 0x08, "hook_asm.s");
+static_assert(offsetof(O2nZeroFill, body) == 0x00, "hook_asm.s");
+static_assert(offsetof(O2nZeroFill, on) == 0x08, "hook_asm.s");
 
 extern O2nZeroFill g_o2n_zero_fill;
 

@@ -29,6 +29,7 @@
  * for the CPU, the GPU and SVCs alike.
  */
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -71,14 +72,14 @@ typedef struct {
 } O2nGiveback;
 
 /* The exception entry (src/runtime/commit_asm.s) reads these offsets. */
-_Static_assert(offsetof(O2nGiveback, base) == 0x00 && offsetof(O2nGiveback, size) == 0x08 &&
+static_assert(offsetof(O2nGiveback, base) == 0x00 && offsetof(O2nGiveback, size) == 0x08 &&
                    offsetof(O2nGiveback, bits) == 0x10 && offsetof(O2nGiveback, out) == 0x18 &&
                    offsetof(O2nGiveback, taken) == 0x30 && offsetof(O2nGiveback, faults) == 0x38 &&
                    offsetof(O2nGiveback, own) == 0x40 &&
                    offsetof(O2nGiveback, fail_addr) == 0x68 &&
                    offsetof(O2nGiveback, fail_rc) == 0x70,
                "O2nGiveback layout");
-_Static_assert(O2N_GB_SHIFT == 16, "the exception entry maps 64 KiB chunks");
+static_assert(O2N_GB_SHIFT == 16, "the exception entry maps 64 KiB chunks");
 
 typedef struct {
     uint32_t (*unmap)(uint64_t addr, uint64_t size); /* svcUnmapPhysicalMemory */

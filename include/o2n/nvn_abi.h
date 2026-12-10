@@ -17,6 +17,7 @@
  * runtime never keeps pointers to them).
  */
 
+#include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -137,7 +138,7 @@ typedef struct {
     NvnShaderData sd;
     const uint64_t *ext;
 } NvnShaderDataExt;
-_Static_assert(sizeof(NvnShaderDataExt) == 24, "NVNshaderDataExt");
+static_assert(sizeof(NvnShaderDataExt) == 24, "NVNshaderDataExt");
 
 typedef struct {
     int32_t x, y, z, width, height, depth;
@@ -149,7 +150,7 @@ typedef struct {
 typedef struct {
     uint32_t flags;
 } NvnDevBuilder;
-_Static_assert(sizeof(NvnDevBuilder) <= 4, "NVNdeviceBuilder");
+static_assert(sizeof(NvnDevBuilder) <= 4, "NVNdeviceBuilder");
 
 #define NVN_DEV_MAGIC NVN_MAGIC('O', 'D', 'E', 'V')
 typedef struct {
@@ -159,7 +160,7 @@ typedef struct {
     uint32_t depth;
     uint64_t reserved[2];
 } NvnDev;
-_Static_assert(sizeof(NvnDev) <= 32, "NVNdevice");
+static_assert(sizeof(NvnDev) <= 32, "NVNdevice");
 
 typedef struct {
     void *dev;
@@ -171,7 +172,7 @@ typedef struct {
     uint32_t mem_size;
     uint32_t rt_size;   /* SetRayTracingMemorySize (NVN2; no ray tracing here) */
 } NvnQueueBuilder;
-_Static_assert(sizeof(NvnQueueBuilder) <= 56, "NVNqueueBuilder");
+static_assert(sizeof(NvnQueueBuilder) <= 56, "NVNqueueBuilder");
 
 #define NVN_QUEUE_MAGIC NVN_MAGIC('O', 'Q', 'U', 'E')
 typedef struct {
@@ -180,7 +181,7 @@ typedef struct {
     void *dev;
     uint64_t submits;
 } NvnQueue;
-_Static_assert(sizeof(NvnQueue) <= 40, "NVNqueue");
+static_assert(sizeof(NvnQueue) <= 40, "NVNqueue");
 
 typedef struct {
     void *dev;
@@ -188,7 +189,7 @@ typedef struct {
     uint64_t size;
     uint32_t flags;
 } NvnPoolBuilder;
-_Static_assert(sizeof(NvnPoolBuilder) <= 32, "NVNmemoryPoolBuilder");
+static_assert(sizeof(NvnPoolBuilder) <= 32, "NVNmemoryPoolBuilder");
 
 #define NVN_POOL_MAGIC NVN_MAGIC('O', 'P', 'O', 'L')
 typedef struct {
@@ -199,7 +200,7 @@ typedef struct {
     uint32_t slot; /* 1-based index into the pool table */
     uint32_t reserved;
 } NvnPool;
-_Static_assert(sizeof(NvnPool) <= 40, "NVNmemoryPool");
+static_assert(sizeof(NvnPool) <= 40, "NVNmemoryPool");
 
 /* NVNmappingRequest (nvnMemoryPoolMapVirtual): pages [poff, poff + size) of
    a physical pool mapped at voff of a virtual pool; a NULL physical pool
@@ -213,7 +214,7 @@ typedef struct {
     int32_t storage_class;
     int32_t reserved;
 } NvnMapRequest;
-_Static_assert(sizeof(NvnMapRequest) == 0x28, "NVNmappingRequest");
+static_assert(sizeof(NvnMapRequest) == 0x28, "NVNmappingRequest");
 
 typedef struct {
     void *dev;
@@ -221,7 +222,7 @@ typedef struct {
     int64_t off;
     uint64_t size;
 } NvnBufBuilder;
-_Static_assert(sizeof(NvnBufBuilder) <= 32, "NVNbufferBuilder");
+static_assert(sizeof(NvnBufBuilder) <= 32, "NVNbufferBuilder");
 
 /* Offset and size at +0x18 and +0x20: engines with their own ring allocators
    retarget an initialized buffer by storing there directly. */
@@ -234,8 +235,8 @@ typedef struct {
     int64_t off;
     uint64_t size;
 } NvnBuf;
-_Static_assert(offsetof(NvnBuf, off) == 0x18 && offsetof(NvnBuf, size) == 0x20, "NVNbuffer");
-_Static_assert(sizeof(NvnBuf) <= 40, "NVNbuffer");
+static_assert(offsetof(NvnBuf, off) == 0x18 && offsetof(NvnBuf, size) == 0x20, "NVNbuffer");
+static_assert(sizeof(NvnBuf) <= 40, "NVNbuffer");
 
 /* Texture and sampler pools: descriptor memory in a memory pool. */
 #define NVN_DPOOL_MAGIC NVN_MAGIC('O', 'D', 'P', 'L')
@@ -245,7 +246,7 @@ typedef struct {
     int32_t n;
     uint32_t magic;
 } NvnDescPool;
-_Static_assert(sizeof(NvnDescPool) <= 24, "NVNtexturePool / NVNsamplerPool");
+static_assert(sizeof(NvnDescPool) <= 24, "NVNtexturePool / NVNsamplerPool");
 
 typedef struct {
     void *dev;
@@ -264,7 +265,7 @@ typedef struct {
     uint32_t gl_name;     /* SetGLTextureName (no GL here: kept for the getter) */
     uint32_t reserved2;
 } NvnTexBuilder;
-_Static_assert(sizeof(NvnTexBuilder) <= 96, "NVNtextureBuilder");
+static_assert(sizeof(NvnTexBuilder) <= 96, "NVNtextureBuilder");
 
 /* NVNnativeImageBuilder's fields occupy exactly 20 bytes in the SDK. */
 #pragma pack(push, 4)
@@ -275,11 +276,11 @@ typedef struct NvnNativeImageBuilder {
     uint32_t format;
 } NvnNativeImageBuilder;
 #pragma pack(pop)
-_Static_assert(offsetof(NvnNativeImageBuilder, dev) == 0x00, "NVNnativeImageBuilder device");
-_Static_assert(offsetof(NvnNativeImageBuilder, handle) == 0x08, "NVNnativeImageBuilder handle");
-_Static_assert(offsetof(NvnNativeImageBuilder, perm) == 0x0C, "NVNnativeImageBuilder permission");
-_Static_assert(offsetof(NvnNativeImageBuilder, format) == 0x10, "NVNnativeImageBuilder format");
-_Static_assert(sizeof(NvnNativeImageBuilder) == 0x14, "NVNnativeImageBuilder size");
+static_assert(offsetof(NvnNativeImageBuilder, dev) == 0x00, "NVNnativeImageBuilder device");
+static_assert(offsetof(NvnNativeImageBuilder, handle) == 0x08, "NVNnativeImageBuilder handle");
+static_assert(offsetof(NvnNativeImageBuilder, perm) == 0x0C, "NVNnativeImageBuilder permission");
+static_assert(offsetof(NvnNativeImageBuilder, format) == 0x10, "NVNnativeImageBuilder format");
+static_assert(sizeof(NvnNativeImageBuilder) == 0x14, "NVNnativeImageBuilder size");
 
 #define NVN_NIMG_MAGIC NVN_MAGIC('O', 'N', 'I', 'M')
 typedef struct NvnNativeImage {
@@ -287,7 +288,7 @@ typedef struct NvnNativeImage {
     uint32_t handle;
     uint32_t format;
 } NvnNativeImage;
-_Static_assert(sizeof(NvnNativeImage) <= 0x1A0, "NVNnativeImage");
+static_assert(sizeof(NvnNativeImage) <= 0x1A0, "NVNnativeImage");
 
 /* NVNtexture: 0x80 bytes in newer SDKs. The DkImage (also 0x80) is in the
    texture table. */
@@ -316,7 +317,7 @@ typedef struct NvnTex {
     uint16_t full_w, full_h;
     uint8_t reserved2[2];
 } NvnTex;
-_Static_assert(sizeof(NvnTex) <= 0x80, "NVNtexture");
+static_assert(sizeof(NvnTex) <= 0x80, "NVNtexture");
 
 /* NVNtextureView: 16 bytes in newer SDKs (a game kept one in a 16-byte stack
    slot). */
@@ -338,20 +339,20 @@ typedef struct {
     uint8_t dsmode;
     uint8_t reserved;
 } NvnView;
-_Static_assert(sizeof(NvnView) <= 16, "NVNtextureView");
+static_assert(sizeof(NvnView) <= 16, "NVNtextureView");
 
 typedef struct {
     uint8_t min_filter, mag_filter, wrap_s, wrap_t, wrap_r, compare_mode, compare_func, reduction;
     float lod_min, lod_max, lod_bias, aniso;
     float border[4];
 } NvnSamplerParams;
-_Static_assert(sizeof(NvnSamplerParams) == 40, "sampler parameters");
+static_assert(sizeof(NvnSamplerParams) == 40, "sampler parameters");
 
 typedef struct {
     void *dev;
     NvnSamplerParams p;
 } NvnSamplerBuilder;
-_Static_assert(sizeof(NvnSamplerBuilder) <= 48, "NVNsamplerBuilder");
+static_assert(sizeof(NvnSamplerBuilder) <= 48, "NVNsamplerBuilder");
 
 /* All state from byte 8 on: games tell samplers apart by those bytes. */
 #define NVN_SAMPLER_MAGIC NVN_MAGIC('O', 'S', 'M', 'P')
@@ -360,7 +361,7 @@ typedef struct {
     uint32_t zero;
     NvnSamplerParams p;
 } NvnSampler;
-_Static_assert(offsetof(NvnSampler, p) == 8 && sizeof(NvnSampler) <= 48, "NVNsampler");
+static_assert(offsetof(NvnSampler, p) == 8 && sizeof(NvnSampler) <= 48, "NVNsampler");
 
 #define NVN_PROG_MAGIC NVN_MAGIC('O', 'P', 'R', 'G')
 typedef struct {
@@ -369,7 +370,7 @@ typedef struct {
     uint32_t nstage;
     uint32_t reserved;
 } NvnProg;
-_Static_assert(sizeof(NvnProg) <= 112, "NVNprogram");
+static_assert(sizeof(NvnProg) <= 112, "NVNprogram");
 
 #define NVN_SYNC_MAGIC NVN_MAGIC('O', 'S', 'Y', 'N')
 typedef struct {
@@ -377,14 +378,14 @@ typedef struct {
     uint32_t slot; /* 1-based index into the sync table */
     uint64_t reserved;
 } NvnSync;
-_Static_assert(sizeof(NvnSync) <= 16, "NVNsync");
+static_assert(sizeof(NvnSync) <= 16, "NVNsync");
 
 /* NVNeventBuilder / NVNevent: a 32-bit value in a memory pool. */
 typedef struct {
     const NvnPool *pool;
     int64_t off;
 } NvnEventBuilder;
-_Static_assert(sizeof(NvnEventBuilder) <= 16, "NVNeventBuilder");
+static_assert(sizeof(NvnEventBuilder) <= 16, "NVNeventBuilder");
 
 #define NVN_EVENT_MAGIC NVN_MAGIC('O', 'E', 'V', 'T')
 typedef struct {
@@ -393,7 +394,7 @@ typedef struct {
     const NvnPool *pool;
     int64_t off;
 } NvnEvent;
-_Static_assert(sizeof(NvnEvent) <= 24, "NVNevent");
+static_assert(sizeof(NvnEvent) <= 24, "NVNevent");
 
 #define NVN_WINDOW_TEXTURES 4
 typedef struct {
@@ -404,7 +405,7 @@ typedef struct {
     int32_t nactive;
     int32_t color_space; /* SetColorSpace (NVN2): kept for the getter, output is SDR */
 } NvnWinBuilder;
-_Static_assert(sizeof(NvnWinBuilder) <= 64, "NVNwindowBuilder");
+static_assert(sizeof(NvnWinBuilder) <= 64, "NVNwindowBuilder");
 
 #define NVN_WIN_MAGIC NVN_MAGIC('O', 'W', 'I', 'N')
 typedef struct {
@@ -417,7 +418,7 @@ typedef struct {
     int32_t nactive;
     uint32_t reserved;
 } NvnWin;
-_Static_assert(sizeof(NvnWin) <= 168, "NVNwindow");
+static_assert(sizeof(NvnWin) <= 168, "NVNwindow");
 
 /* State objects hold deko3d's own state words where the sizes allow, so a
    bind copies them as they are. */
@@ -462,11 +463,11 @@ typedef struct {
     uint32_t stride, divisor;
 } NvnVertexStreamState; /* DkVtxBufferState */
 
-_Static_assert(sizeof(NvnColorState) <= 4, "NVNcolorState");
-_Static_assert(sizeof(NvnChannelMaskState) <= 4, "NVNchannelMaskState");
-_Static_assert(sizeof(NvnBlendState) <= 8, "NVNblendState");
-_Static_assert(sizeof(NvnDepthStencilState) <= 8, "NVNdepthStencilState");
-_Static_assert(sizeof(NvnPolygonState) <= 4, "NVNpolygonState");
-_Static_assert(sizeof(NvnMultisampleState) <= 10, "NVNmultisampleState");
-_Static_assert(sizeof(NvnVertexAttribState) <= 4, "NVNvertexAttribState");
-_Static_assert(sizeof(NvnVertexStreamState) <= 8, "NVNvertexStreamState");
+static_assert(sizeof(NvnColorState) <= 4, "NVNcolorState");
+static_assert(sizeof(NvnChannelMaskState) <= 4, "NVNchannelMaskState");
+static_assert(sizeof(NvnBlendState) <= 8, "NVNblendState");
+static_assert(sizeof(NvnDepthStencilState) <= 8, "NVNdepthStencilState");
+static_assert(sizeof(NvnPolygonState) <= 4, "NVNpolygonState");
+static_assert(sizeof(NvnMultisampleState) <= 10, "NVNmultisampleState");
+static_assert(sizeof(NvnVertexAttribState) <= 4, "NVNvertexAttribState");
+static_assert(sizeof(NvnVertexStreamState) <= 8, "NVNvertexStreamState");

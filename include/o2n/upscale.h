@@ -11,6 +11,7 @@
  * The mode tables, shader coordinates and readback checks are host-tested.
  */
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -65,7 +66,7 @@ typedef struct {
     /* Texel fetches: the crop's first and last texel (x0, y0, x1, y1). */
     int32_t box[4];
 } O2nUpUniforms;
-_Static_assert(sizeof(O2nUpUniforms) == 80, "std140 block");
+static_assert(sizeof(O2nUpUniforms) == 80, "std140 block");
 
 /* A float source (linear light, values above 1) goes through the passes
    in a reversible tone map, c / (1 + max(r, g, b)), which puts it in 0..1
