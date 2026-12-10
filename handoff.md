@@ -7,10 +7,12 @@ Snapshot as of 2026-12-10. Read [AGENTS.md](AGENTS.md) for development rules and
 | Item | Status at handoff |
 | --- | --- |
 | Branch and version | `main`. Source version `0.1.3` in `include/o2n/version.h` |
-| Latest Switch runtime (v10) | `build/o2n-game.nso` is 1,218,463 bytes. GNU build ID `99c739267cbc5db721590ccb0825b3ebaa797741`. SHA-256 `0fd7436f7be376060de979158b247ba30110b914602ec32cc2d22bc2af661b13`. Built in devkitA64 Docker with `uam-kind = o2n`. |
-| Switch Settings (v8) | `build/Ounce2NX.nro` is 2,818,788 bytes. GNU build ID `f2d8e4c30e6293e70ee6b6a265f9dfb19f2b94eb`. SHA-256 `d25cee9d81b03aa8ced810e80f559a005da401b31280d77b69ec6ddd25469950`. Built with Borealis in devkitA64 Docker. |
-| Fire Emblem NSP (v10) | `Fire Emblem Fortunes Weave.nsp` is 1,346,776 bytes. SHA-256 `d94e37d82a1cc13ac9f79ed80ced54c832abcbde9ebb93a86acab2506a234764`. The pack receipt matches v10, and full FTP readback matched the local package. |
-| Last verified Switch 1 run (v9) | GNU build ID `77ae0a79a49ac8ce16bcbe3c9ab0c530f4744b10`. The 1,217,986-byte NSO had SHA-256 `69c78c14fa791670908a7704da8975ccead2eada200e84ceba1b47dce02de3f1`. |
+| Latest Switch runtime (scene AA and upscale) | `build/o2n-game.nso` is 1,231,564 bytes. GNU build ID `dd457f5d62a67d6170863845ce8d8e9ad9e1bd08`. SHA-256 `e88450662bd7648771ff5335c6b1eed42fa2f5dc8859412cc59d082c058c3e49`. Built in devkitA64 Docker with patched `o2n-uam` and `uam-kind = o2n`. |
+| Latest Switch Settings (scene AA and upscale) | `build/Ounce2NX.nro` is 2,823,092 bytes. GNU build ID `b0d8b7e101244407544ca3db0ef21d580eca37f8`. SHA-256 `aac9385da63a5bac81378a5bd55f579503835b1aa0cd3be35c35b9d89b9f1fb9`. Built in devkitA64 Docker. |
+| Prior Switch runtime (v11) | `build/o2n-game.nso` is 1,218,618 bytes. GNU build ID `0917e44f347e3e63a2deb637df9a49185980e828`. SHA-256 `b0161407cf81f32b4e376dc53c441d82b98f0b16cdde859e93261a083adaa91b`. Built in devkitA64 Docker with `uam-kind = o2n`. |
+| Prior Switch Settings (v11) | `build/Ounce2NX.nro` is 2,822,884 bytes. GNU build ID `e47d81cea64d584ef5f579b378fc7892484791d2`. SHA-256 `6599de27161858c8fc8ad76fcbb4d37819dca0ace9667f432264c3a82d40dbd0`. Built with Borealis in devkitA64 Docker with the 128-swap parser and the `256` texture-size choice. |
+| Fire Emblem NSP (v11) | `Fire Emblem Fortunes Weave.nsp` under the local `O2N_OUTPUT` titles directory is 1,346,776 bytes. SHA-256 `a7e87d07d5d5109dd74d532efd4ce898e8da9bc1a18c3257338d67ecc42b04d0`. The pack receipt matches v11 and all three local NCA payload hashes passed. DBI SD Card install returned exit code 0. |
+| Last verified Switch 1 run (v10) | Runtime log ID `99c739267cbc5db7`. The display-slimming self-test passed on Switch 1. |
 | Remotes | `origin` is `https://github.com/P4rfa1t/Ounce2NX.git`. `upstream` is `https://github.com/traumzip/Ounce2NX.git` |
 | Local PR branches | `pr/fix-bindless-txq-size` and `pr/shader-perf` |
 | Runtime for earlier timeout reproductions | Build `b4bdd27d05d501d1` corresponds to the runtime source in `0270305`, with `uam-kind = o2n`. The local NSO was 1,180,135 bytes and its verified SHA-256 was `61ee010e00c0fa59134cc93ffa830275c71baa77dd9ede2710d79153b0e4b9b2`. Both Switch logs identify that runtime by build ID |
@@ -59,6 +61,22 @@ The runtime changes landed in `0270305` and the wrapper language change landed i
 
 The three local WIP profile directories `games/fire-emblem-fortune-s-weave/`, `games/pragmata/` and `games/the-legend-of-zelda-ocarina-of-time/` remain untracked. Leave them unstaged and out of runtime commits unless their inclusion is intended.
 
+## Scene AA and upscaling
+
+- SGSR 1, NIS and cubic B-spline upscaling run in one pass each. SMAA 1x
+  uses scene-resolution edges and analytic coverage weights before
+  neighborhood blending. The runtime checks RGBA8 and tone-mapped RGBA16F
+  on first use of the respective format.
+- Fire Emblem's local profile exposes SMAA 1x, FXAA and Off alongside the
+  six scale choices. The regenerated `game.ini` retains FXAA and Bilinear
+  + sharpening as the profile defaults. The latest Switch builds await
+  deployment and on-device GPU timing.
+- Mesa software readback passed the runtime checks for SGSR 1, NIS,
+  Bicubic and SMAA in both formats. SMAA blended 28 RGBA8 and 24 RGBA16F
+  texels with no wrong pixels, including an offset crop. The three C11
+  tests, 132 Python unit tests, 11 cave checks, translations, public-tree
+  check, runtime license map and embedded build ID checks passed.
+
 ## Display and dynamic resolution (v9–v10)
 
 - Switch 1 testing of Fire Emblem Update 1.1.1 on v9 confirmed that `display.w/h` reduced pool 4's first four GPU blocks from 127 MiB to 15 MiB, saving 112 MiB. The game reached at least 11,065 frames and 5,584 MiB cumulatively mapped without a crash or GPU error.
@@ -66,14 +84,65 @@ The three local WIP profile directories `games/fire-emblem-fortune-s-weave/`, `g
 - v10 hooks `main+0x64a684` inside the renderer routine before it compares the pending and current sizes. The cave restores the displaced load and branches to `main+0x64a688`. Both branches fit the actual ExeFS layout, with 15.36 MiB of reach remaining after the rewrite scan and a 1 MiB reserve for boot hooks.
 - The v9 display self-test mapped under 8 MiB and read back `0xffbf7f40` after drawing. Its color check stopped the test before promotion. v10 accepts one LSB of rounding in RGB, checks the deferred clear outside the slim area, requires promotion to preserve the original drawn pixel exactly, and checks that one full GPU block remains. Successful slimming and promotion messages now use info level.
 - All 12 standalone C11 tests, 123 Python tests, both UI translation checks, 10 cave sources, the build-ID check and the runtime map license check passed. The INI and NSP were deployed and read back in full over FTP. The 2,998-byte `game.ini` has SHA-256 `ed143b03ae6a6027dc1be3f6d1fd4c05bb03242459f2bb7d8bd8b831fcdcae9c`.
-- v10 awaits a Switch 1 boot with `diagnostics = on` to verify promotion readback and observe DLSS input sizes changing during gameplay.
+- The v10 log pulled through DBI confirms the display-slimming self-test used under 8 MiB and passed the 4K clear, 720p draw and readback, and 4K promotion and readback with zero GPU errors.
 
-## Fire Emblem local quality settings
+## Fire Emblem v12 test build
+
+- v11 ran at 960×540 with dynamic resolution disabled. At frame 8,571 it
+  failed a 3,032 KiB physical allocation with about 1 MiB free. v12 lets a
+  failed-map pass top up a partial zero-page yield with finalized data,
+  using one cumulative target of up to 32 MiB and the existing pause,
+  resource and lock limits.
+- The first v11 finalized-data report counted 33 reuse skips. The final
+  cumulative count was 363 skip events, with 138 runs and 47 MiB reclaimed.
+  Recreating a pool over a noted chunk marks it reused until unmap.
+  A later pool can read unchanged bytes without uploading them again.
+  Earlier removal of finalized data led to 45 textures reading zeros.
+- NPOT mip cuts remain disabled. v11 identifies both map chains as
+  `0x49` (BC4), with 13 levels each. For 5150×4840 and 5196×2776, deko3d
+  level 1 starts at 13,189,120 and 8,011,776 bytes respectively, with
+  81 and 82 GOBs across and a 16-GOB block height. With that height
+  inherited, deko3d's cut chain has identical per-level layout. At level 5
+  of a 5150×4840 BC7 image, 160×151 rounds to 40×38 blocks. The inherited
+  height is 8 GOBs, while NVN's standalone size heuristic gives 4.
+  Both layouts consume 40,960 bytes for that mip. At byte x=64, row 0
+  they address 4,096 and 2,048 bytes respectively. The runtime inherits
+  the full-chain height. The Switch 2 source mip offsets and the cause of
+  the v10 seams still need a hardware or source-data check.
+- Performance replaces the clustered-light and local-probe blocks with
+  their existing empty-list paths in all 25 centered deferred shaders.
+  Directional lighting, global environment, material inputs, emissive
+  and fog stay active. The 30 forward entries reuse the centered 1-tap
+  shaders. The hot deferred shaders go from 42,496 bytes and 166/167 GPRs
+  to 17,920/18,176 bytes and 68/66 GPRs. Both contact-shadow passes swap
+  to a white RGBA mask (256 bytes, 4 GPRs).
+- The updated runtime, Settings and host generator support 256 shader
+  swap rows. The local profile generates 167 rows targeting 136 unique
+  replacements. The 157-entry fix pack retains the 21 image conversions
+  byte-for-byte. The profile sets 960×540, a 640×360 floor, 256 textures
+  and the GPU bind cache. The runtime defaults to dynamic resolution and
+  30 FPS, and the upscale group defaults to sharp.
+- The per-installation `local.ini` explicitly selects
+  `handheld_clocks = system`. The generator writes it to `game.ini`, so
+  boot leaves the handheld APM configuration alone. The IPC bridge
+  forwards Switch 2 FastLoad mode 2 as Switch 1 mode 1. v11 measured
+  1964 MHz while loading and 714–918 MHz during gameplay, with memory at
+  2400 MHz. These are consistent with external clock control. The log
+  records the actual rates and leaves the clock tool's policy unknown.
+
+## Fire Emblem local quality settings (v11)
 
 - Shadow map sizes are 1536, 768 (default), 512 and 256. The patch changes Profile 5's shadow-map side length at initialization, which both the target allocation and the texel-offset calculations use.
-- The environment atlas choices are Full (2048) and Half (1024, default). The half-size cave changes Profile 5's atlas scale at `+0x30` to 0.5 and preserves the adjacent field at `+0x2c`. The smaller atlas has one-quarter of the pixels.
-- The deferred shadow filter choices are Full, Fast (4-tap, default) and Sharp (1-tap). The fix pack includes 50 compiled variants for 25 shaders and retains all 21 original image fixes byte-for-byte. The v10 profile uses its 16 shader-swap slots for two variants of eight shaders, including all seven matching shaders observed in the hardware log. Other matching shaders retain their original filtering on v10.
-- Full FTP readback matched `game.ini` (5,678 bytes, SHA-256 `c9707c07d15cfd029a4f0e9f4e52b99774b8d889a7313486adb690a3d5ede499`) and `shaders.fix.pack` (2,256,264 bytes, SHA-256 `9e47d9eb09a2c97fbf632dbdb5e032ae29e13ad790f0dac389f099427e241e8d`). The local profile remains untracked. The settings are ready for a hardware run on v10.
+- At `texture_size = 256` the old mip cut could reduce the 5150×4840 world map to 160×151, exposing seams in its block-compressed mip layout. The retained v8 log reports two NPOT world-map textures totaling 27 MiB and two 1920×1080 backgrounds totaling 6 MiB. The runtime now keeps both dimensions of NPOT textures at full resolution and continues cutting eligible power-of-two textures.
+- The old shadow variants kept samples from the far left of the Poisson disk and rotated those offsets per pixel. Fast now uses a fixed four-tap grid centered at the projected UV in each deferred block. Both Fast and Sharp use a centered tap in the forward blocks, and Sharp uses one centered tap in the deferred blocks as well. The existing depth comparisons and cascade selection are preserved. The verified 2D shadow lookups have zero noise-driven rotation. Deferred cubemap shadows retain their original filtering.
+- The profile uses 110 of the 128 shader-swap slots for 25 deferred and 30 forward shaders, with 55 swaps per mode. The forward list includes the four supplied keys plus 26 matches selected from retained hardware logs and the warm list because the raw v9 log was unavailable. All 110 variants compiled with zero diagnostics and valid DKSH headers. The patch pack contains all 110 replacement keys and all 21 original image entries byte-for-byte.
+- Profile 5's field at `+0x30` sets the character shadow map scale. The code at `main+0xc09dfc` and `main+0xc0a04c` derives allocation dimensions from the scale. The calculation at `main+0xc0a918` stores the same per-slot dimensions. The cave preserves the adjacent field and retains Half (1024) as the default. The profile enables the per-queue graphics bind cache, which omits unchanged bindings within a submission and clears at submission and device-reset boundaries.
+- The two v10 GPU candidates require different changes. `6125d3ebdbf8ca8b` blends material samples and writes G-buffer outputs. `50461cd65da128e6` jitters a ray along screen-space depth for contact shadows. Neither has the Poisson cascade sampling pattern.
+- DBI `s10001` full readbacks matched the new Settings NRO, `game.ini` (13,528 bytes, SHA-256 `fedbadabb4e57f9d4a467d8edd1e1dbee83ecfb3ff3c156022c6df4e2cd750d5`) and `shaders.fix.pack` (4,331,944 bytes, SHA-256 `a85af9cf0fd349a3f869bcd130d5e01ab1b4de483cb6562806b9d718cbefe045`). The v11 NSP was sent through `s10005` with exit code 0. DBI listed the installed title, then disconnected during the optional installed-NSP export.
+
+### Windows portable bundle (v11)
+
+The refreshed portable ZIP bundles the v11 NSO and NRO, the UCRT64 GUI and the public v11 working-tree source changes, including the host-side 128-swap limit. The isolated bundle test passed installation, PE imports, licenses, Python, doctor and the native tools. The desktop portable installation was updated and all 1,543 replacement files matched the ZIP by SHA-256. The ZIP SHA-256 is `111cb671b82f0c8a22b52e5b3dcae13da3ecfe7067c72617e8644d87ca44538e`.
 
 ## Switch 1 hardware status
 
@@ -200,9 +269,11 @@ The local `37-jitter.ini` zeroes both components before their stores and project
 
 ## Immediate next steps
 
-With DBI MTP connected, install the v8 NSP on `s10005` and verify the exported NCA payloads on `s10004`. Replace the existing Settings NRO on `s10001` and verify its SHA-256. Send the regenerated `game.ini` and change the installed game's `settings.ini` to `texture_size = 256`, preserving `shaders.fix.pack` and `shaders-warm.txt`.
-
-Confirm runtime log ID `45ca68ad3c32fe1c` and the selected texture limit. Replay a 3D scene for camera jitter, then Volcano Eruption and the chapter transition past frame 20,380. Check the blast, rotated smoke billboards, frame pacing, `nvdrv` status and how many cut mip chunks remain pinned.
+Replay the v11 route with v12 and diagnostics enabled. Check that the log
+identifies v12 and records the selected lighting and contact-shadow options.
+Compare Sharp and Performance at matched CPU, GPU and memory clocks.
+Record deferred/contact pass timing, dynamic-resolution steps, map seams
+and memory headroom through the frame-8,571 chapter transition.
 
 ## Main workflows
 
@@ -242,6 +313,13 @@ The table lists tracked profiles. For the local WIP profiles, see [Local untrack
 `games/local.ini.template` lists paths for the local ExeFS, game icon, shader pack and video pack, along with clock and video preferences. Copy it into the matching profile directory as the ignored `local.ini`. The public `patches/*.ini` files load in filename order. Multi-version profiles support `versions/<version>/version.ini` and per-version `patches/`, `asm/` and `custom_shaders/` directories. The three tracked profiles each target a single version. Module build IDs and expected original patch values constrain the target code. See the [profile guide](docs/profile.md).
 
 ### PC tools and scripts
+
+`o2n_shextract.py` scans Capcom RE Engine KPKA v4 archives for SDF NVN2,
+GLSLC and BNSH shaders. It also reads v2 shader archives in Unreal Engine v11
+paks for LSLGS* NVN2, GLSLC and BNSH shaders. Large archives use parallel entry
+ranges. Extraction cache version 3 rebuilds older indexes to pick up graphics
+shaders with stage-specific LSLGS prefixes. The engine also retries extraction
+when the cached shader index has only its header or is empty.
 
 | Location | Contents and responsibilities |
 | --- | --- |
@@ -287,18 +365,18 @@ The matrix records the latest reported local checks and the earlier release CI r
 | --- | --- | --- |
 | `make check-public` and `git diff --check` | Scan the public tree and check patch whitespace | Passed in WSL2 Ubuntu for the current working tree |
 | `py -3 -I -B scripts/check-i18n.py` / `make check-i18n` | Check translation keys, placeholders and literal lookup calls | Both UIs passed with both languages. Earlier desktop checks also matched the copied Borealis resources and project JSON to their sources |
-| `py -3 -I -B -m unittest discover -s tests` | Seven modules covering Windows host tools, MTP, shader, movie, NUP, ZBIC and split RomFS workflows | All 123 tests passed for v8, including `game.ini` generation at `256`. |
-| Standalone host C11 tests | Build with `gcc -std=c11 -Wall -Wextra -Werror` and run with the needed project sources | Eight passed for v8 in WSL2. These covered the `256` config round trip, NVN range, retirement, kickoff, fault reporting, command buffers, logging and NVN info, and gate affinity. The Python suite also passed its RomFS C fixture. |
-| `make -C app FRONT=game` and `scripts/check-build-id.py` | Build the runtime and verify the ID the boot log reads | Passed for `45ca68ad3c32fe1c` in devkitA64 Docker with `uam-kind = o2n`. `o2n_dk_tic.o` owns `dkImageDescriptorInitialize` and the map excludes `tic_generate.o`. |
-| `scripts/build-settings.sh switch` | Build the Settings NRO | Passed for v8 in devkitA64 Docker. Both binaries contain the four numeric texture limits, and the NRO exposes five choices including Full. |
-| `make check-cave` | Assemble with devkitA64 and compare generated patch INI files | All nine public cave sources matched in Docker |
+| `py -3 -I -B -m unittest discover -s tests` | Seven modules covering Windows host tools, MTP, shader, movie, NUP, ZBIC and split RomFS workflows | All 124 passed for v11, including the 128-swap limit. |
+| Standalone host C11 tests | Build with `gcc -std=c11 -Wall -Wextra -Werror` and run with the needed project sources | All 12 passed for v11 in WSL2, including the NPOT texture regression. The RomFS C fixture also passed in WSL2 and the Windows Python suite. |
+| `make -C app FRONT=game` and `scripts/check-build-id.py` | Build the runtime and verify the ID the boot log reads | Passed for `0917e44f347e3e63` in devkitA64 Docker with `uam-kind = o2n`. `o2n_dk_tic.o` owns `dkImageDescriptorInitialize` and the map excludes `tic_generate.o`. |
+| `scripts/build-settings.sh switch` | Build the Settings NRO | Passed for v11 in devkitA64 Docker. The embedded build ID matches the linked ELF and the installed SD readback matches the local SHA-256. |
+| `make check-cave` | Assemble with devkitA64 and compare generated patch INI files | All 11 cave sources matched in Docker, including the two local Fire Emblem caves. |
 | `external/xlate/o2n_xlate selftest` or `external/xlate/o2n_xlate.exe selftest` | Half-precision lane folding, all 256 PLOP3 truth tables and operand constraints | The Windows translator passed in the portable ZIP smoke test |
-| `python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map` | Check that the license inventory covers every statically linked library | Passed for `45ca68ad3c32fe1c` |
+| `python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map` | Check that the license inventory covers every statically linked library | Passed for `0917e44f347e3e63`. |
 | `scripts/test-appimage.sh <AppImage>` | Unpack and install with an isolated temporary HOME and PATH, then check tools, licenses, Python dependencies, selftest, a DKSH sample, the uam ID and shared libraries | Passed in the GitHub Actions `appimage` job. Verify window behavior separately |
-| `python3 -I scripts/test-windows-bundle.py <Windows ZIP>` | Check installation, PE imports, licenses, doctor and tools in an isolated directory | Passed with the built Switch NSO and NRO in the GitHub Actions `windows` job |
+| `python3 -I scripts/test-windows-bundle.py <Windows ZIP>` | Check installation, PE imports, licenses, doctor and tools in an isolated directory | Passed for the v11 Windows portable ZIP. |
 | `python3 -I tools/shaders/o2n_uamcheck.py <old-uam> <new-uam> <work-dir>` | Compare output from two uam versions to find shaders missed by the `changes.json` rules | Zero misses in a 300-shader sample for `77016ace85149b0c` |
 | `python3 -I tools/engine/o2n_engine.py --repo . doctor` | Report the current checkout's tools, payload and prerequisites for each step | Passed in the isolated installation of the Windows portable ZIP |
-| Byte inspection and `python3 -I -B` with `ast.parse` | Check UTF-8 without BOM, LF, final newlines, whitespace and changed Python syntax | Passed for all 13 v8 text files and both changed Python files |
+| Byte inspection and `python3 -I -B` with `ast.parse` | Check UTF-8 without BOM, LF, final newlines, whitespace and changed Python syntax | Passed for the v11 changes and generated profile files. |
 | `boot_stop=selftest` / `boot_stop=map` | On Switch 1, stop after the synthetic CPU self-test or at the end of mapping to isolate startup problems | Available for targeted hardware checks |
 | `src/runtime/selftest.c`, `commit_boot.c`, `nvn_selftest.c` and `nvn_cstest.c` | Verify rewriting, mapping and the SVC gate, lazy memory fault recovery, NVN and compute shaders on hardware. Additional self-tests cover upscaling and YUV | v6 reached 20,381 presents. The installed v7 runtime is awaiting the Switch 1 gameplay replay. |
 | `O2N_LANG` and `O2N_UI_SCRIPT` | Verify Settings choices through the desktop test build | Native UCRT64 Settings selected `256` from `512` and saved it in `en-US`, then reloaded and displayed `256` in `zh-Hans`. |

@@ -11,8 +11,64 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Pokopia
 - Mario Tennis Fever
 - Fast Fusion
+- Fire Emblem: Fortune's Weave (this fork, experimental)
 
 Other games are untested.
+
+## Fire Emblem: Fortune's Weave (this fork)
+
+The local profile in `games/fire-emblem-fortune-s-weave/` targets Update
+1.1.1. The latest test build is v12 (`0.1.3-v12` on the title). Use ExeFS and
+RomFS from your own dump.
+
+### Current status (2026-12-10)
+
+- Earlier Switch 1 tests verified boot without a display flash, gameplay,
+  dialogue, battles, the world map, console-language inheritance, and live
+  dynamic resolution.
+- At 960×540, v11 measured 22.6 ms average and 31.8 ms peak for a hot
+  deferred lighting pass. The contact-shadow pass averaged 2.8 ms and peaked
+  at 4.4 ms. v11 exhausted memory at frame 8,571 on a 3,032 KiB allocation.
+- v12 can reclaim finalized-pool data when a failed allocation recovers too
+  little from zero pages. Its Performance lighting and contact-shadow
+  options passed offline compilation and pack verification. Replay the
+  v11 route on Switch 1 to measure frame times, check lighting and the map,
+  and confirm the allocation succeeds.
+
+### What it takes
+
+- **Memory.** Lazy memory, partial GPU pools, 4K-to-720p render-target
+  slimming, and `texture_size = 256` reduce peak memory. Finalized-pool
+  reclaim protects backing data seen in later pools. NPOT map textures
+  stay at full size while the Switch 2 mip layout is being verified.
+- **Shaders.** `shaders.fix.pack` includes 21 image-conversion fixes and
+  centered shadow filters. Performance uses one centered tap, directional
+  light and the global environment, with clustered lights and local
+  reflection probes skipped in deferred passes. Contact shadows can be
+  disabled independently. `gpu_bind_cache = on` reduces repeated GPU binds.
+- **Resolution and graphics.** The live-resolution hook adjusts the 3D
+  scene between 640×360 and 960×540 before upscaling to 720p output.
+  Shadow-map and character-shadow atlas sizes can be set separately.
+- **Video and language.** The video overlay supplies re-encoded clips from
+  the dump. The NSP wrapper fills all supported language slots so the
+  game can follow the console language.
+
+### Recommended settings
+
+| Setting | Value |
+| --- | --- |
+| Render resolution | `render = 960x540` |
+| Dynamic resolution | `dynamic = on` |
+| Lowest resolution | `dynamic_floor = 640x360` |
+| Upscaling | `upscaling = sharp` (bilinear + sharpening) |
+| Texture size | `texture_size = 256` |
+| Frame rate limit | `fps_limit = 30` |
+| Shadow map | `shadow:768` |
+| Shadow and lighting | `spcf:perf` (Performance) |
+| Character shadows | `env:half` (1024) |
+| Contact shadows | `cshadow:off` |
+| Diagnostics | `diagnostics = on` for v12 verification, `off` for normal play |
+| Console clocks | `handheld_clocks = system` in desktop per-game settings for the v12 clock-tool test. Use `retail` for the stock handheld performance request. Compare timings at matched measured clocks. |
 
 ## What you need
 
