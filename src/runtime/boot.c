@@ -1248,9 +1248,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_max_anisotropy must be 1, 2, 4, 8 or 16", O2N_GAME_INFO_NAME,
              gi->max_aniso_bad_line);
     }
-    if (gi->scene_fxaa_bad_line) {
-        FAIL("%s line %u: scene_fxaa must be one line, [@<option>] on, its option declared above",
-             O2N_GAME_INFO_NAME, gi->scene_fxaa_bad_line);
+    if (gi->scene_aa_bad_line) {
+        FAIL("%s line %u: scene_fxaa and scene_smaa each take one [@<option>] on line, with its option declared above",
+             O2N_GAME_INFO_NAME, gi->scene_aa_bad_line);
     }
     if (gi->barrier_l2_bad_line) {
         FAIL("%s line %u: gpu_barrier_l2 must be on, off or alternate", O2N_GAME_INFO_NAME,
@@ -2116,13 +2116,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     } else if (gi->scene_upscale && !gi->upscale_group[0]) {
         O2N_ERR("game.ini: scene_upscale without an upscale group: it does nothing");
     }
-    g_o2n_gfx.scene_fxaa = o2n_scene_fxaa(gi, cfg);
-    if (g_o2n_gfx.scene_fxaa) {
-        O2N_INFO("present: the runtime's FXAA on the scene before its upscale, in the DLSS "
-                 "stand-in or in place of the game's stretch (scene_fxaa%s%s; none if the FXAA "
-                 "check fails)",
-                 gi->scene_fxaa_opt ? ", option " : "",
-                 gi->scene_fxaa_opt ? gi->option[gi->scene_fxaa_opt - 1].name : "");
+    g_o2n_gfx.scene_aa = o2n_scene_aa(gi, cfg);
+    if (g_o2n_gfx.scene_aa) {
+        O2N_INFO("present: %s on the scene before its upscale in the DLSS stand-in or the "
+                 "scene stretch", o2n_aa_label(g_o2n_gfx.scene_aa));
     }
     g_o2n_gfx.diagnostics = cfg->diagnostics;
     g_o2n_gfx.draw_timing = cfg->draw_timing;

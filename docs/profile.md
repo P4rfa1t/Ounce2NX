@@ -118,19 +118,25 @@ option = shadow:half off Shadow map: 1024
 option = shadow:off on Shadow map: Off
 ```
 
-A choice can also turn on the runtime's FXAA. A game that anti-aliases
-with DLSS gets none on the Switch 1, because the runtime's DLSS stand-in
-reads no motion vectors. With this line the stand-in runs FXAA on the scene
-before it upscales it, while that choice is on:
+The runtime can apply FXAA or SMAA 1x to the scene before scaling it.
+The DLSS stand-in also applies the selected filter to a 1:1 copy. Each
+filter accepts one line, optionally gated by a previously declared choice:
 
 ```
+option = aa:smaa off Anti-aliasing: Forced SMAA 1x
 option = aa:fxaa on Anti-aliasing: Forced FXAA
 option = aa:off off Anti-aliasing: Off
+scene_smaa = @aa:smaa on
 scene_fxaa = @aa:fxaa on
 ```
 
-If the game also has an anti-aliasing pass of its own, patch it off in the
-same choice, so the two don't both run.
+SMAA 1x takes precedence if both lines are active. If the game has an
+anti-aliasing pass of its own, patch it off for those choices.
+
+The runtime also supports three single-pass upscalers: `sgsr` (SGSR 1),
+`nis` (NIS) and `bicubic` (cubic B-spline). Use these values for the
+`upscaling` setting or as members of a profile's `upscale` group with
+`scene_upscale = on`.
 
 ## Several updates
 

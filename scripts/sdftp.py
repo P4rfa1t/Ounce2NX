@@ -587,21 +587,20 @@ def read_max_aniso(path, opts):
     return ([plain] if plain else []) + ["@%s %s" % kv for kv in by_opt.items()]
 
 
-def read_scene_fxaa(path, opts):
-    """The profile's one 'scene_fxaa = [@<option>] on' line for game.ini (an
-    option must be declared above), or None."""
+def read_scene_aa(path, opts, key):
+    """The profile's optional 'scene_fxaa' or 'scene_smaa' value for game.ini."""
     names = [o.split()[0] for o in opts]
-    found = read_key_lines(path, "scene_fxaa")
+    found = read_key_lines(path, key)
     if not found:
         return None
     at, v = found[0]
     words = v.split()
     if len(found) > 1 or words[-1:] != ["on"] or len(words) > 2 or \
             (len(words) == 2 and not words[0].startswith("@")):
-        die("%s: scene_fxaa must be one '[@<option>] on' line" % (found[-1][0]))
+        die("%s: %s must be one '[@<option>] on' line" % (found[-1][0], key))
     if len(words) == 2 and words[0][1:] not in names:
-        die("%s: scene_fxaa names option %s, which no option line above declares"
-            % (at, words[0][1:]))
+        die("%s: %s names option %s, which no option line above declares"
+            % (at, key, words[0][1:]))
     return v
 
 
@@ -1266,12 +1265,11 @@ def ini_text(profile):
                  "# their option is on (docs/profile.md).\n")
         info += "".join("gpu_max_anisotropy = %s\n" % v for v in aniso)
         print("game.ini: gpu_max_anisotropy = %s" % ", ".join(aniso))
-    fxaa = read_scene_fxaa(profile, options)
-    if fxaa:
-        info += ("# FXAA on the DLSS stand-in's input, with an option only while it is on\n"
-                 "# (docs/profile.md).\n")
-        info += "scene_fxaa = %s\n" % fxaa
-        print("game.ini: scene_fxaa = %s" % fxaa)
+    for key in ("scene_fxaa", "scene_smaa"):
+        aa = read_scene_aa(profile, options, key)
+        if aa:
+            info += "# Apply scene anti-aliasing before upscaling.\n%s = %s\n" % (key, aa)
+            print("game.ini: %s = %s" % (key, aa))
     bkeys, bms = read_bisect(profile)
     if bkeys:
         info += ("# A diagnostic: shaders whose work is left out in phases "

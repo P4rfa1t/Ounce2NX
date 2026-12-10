@@ -10833,28 +10833,28 @@ static void list_split(NvnQueueHost *q)
    dynamic resolution) with that target's size as its first size. Such a
    shader can reach the lowered scene through its texture coordinates only
    (the game's own picture would be wrong otherwise), so a smaller viewport
-   draws the same picture smaller. With scene_fxaa the runtime's FXAA runs
+   draws the same picture smaller. With scene AA the runtime's filter runs
    on the scene first, then the upscale (the runtime's bilinear pass in
    place of the game's own stretch when no upscaler is chosen). A scene at
    the target's size is no lowered texture: no stretch is found, and no
-   FXAA runs. */
+   scene AA runs. */
 typedef struct {
     const NvnTexHost *t; /* the target */
     uint32_t w, h;       /* the scene's size */
     uint32_t src;        /* its texture slot */
     uint32_t mode;       /* the upscaler (scene_upscale) */
-    bool fxaa;           /* FXAA first (scene_fxaa) */
+    O2nAaMode aa;       /* anti-aliasing before scaling */
 } SceneStretch;
 
 /* The scene upscaler is off after an error: the game's own stretch, and
-   without the runtime's FXAA no anti-aliasing (the game's own is off). */
+   without runtime anti-aliasing. */
 static void scene_stretch_off(void)
 {
     O2N_ERR("NVN: upscale: off after that error; the game's stretch of its scene stays%s",
-            g_o2n_gfx.scene_fxaa ? ", without FXAA (no anti-aliasing)" : "");
+            g_o2n_gfx.scene_aa ? ", without runtime anti-aliasing" : "");
     o2n_up_failed();
     g_o2n_gfx.scene_upscale = 0;
-    g_o2n_gfx.scene_fxaa = false;
+    g_o2n_gfx.scene_aa = O2N_AA_NONE;
 }
 
 static uint32_t g_ss_done;
@@ -10984,17 +10984,17 @@ static bool scene_stretch_begin(NvnQueueHost *q, uint32_t count, uint32_t instan
 {
     NvnReplayState *rs = &q->rs;
     uint32_t mode = g_o2n_gfx.scene_upscale;
-    bool fxaa = g_o2n_gfx.scene_fxaa;
+    O2nAaMode aa = g_o2n_gfx.scene_aa;
     if (!scene_stretch_find(rs, count, instances, ss)) {
         return false;
     }
     ss->mode = mode;
-    ss->fxaa = fxaa;
+    ss->aa = aa;
     if (ss->t->format != 0x25 && ss->t->format != 0x38) {
         /* RGBA8 or its sRGB form only (nvn_upscale.c). */
         ONCE("NVN: upscale: the game stretches its scene into a target of format 0x%x, not one "
              "the scene upscaler takes; its own stretch stays for it%s",
-             ss->t->format, fxaa ? ", without FXAA" : "");
+             ss->t->format, aa ? ", without runtime anti-aliasing" : "");
         return false;
     }
     bool ok = false;
@@ -11004,16 +11004,16 @@ static bool scene_stretch_begin(NvnQueueHost *q, uint32_t count, uint32_t instan
         scene_stretch_off();
         return false;
     }
-    ok = o2n_up_scene_ready(mode, fxaa, ss->t->format, ss->t->width, ss->t->height);
+    ok = o2n_up_scene_ready(mode, aa, ss->t->format, ss->t->width, ss->t->height,
+                            ss->w, ss->h);
     GUARD_END(&g);
     if (!ok) {
         /* The set-up failed: told once by the upscaler. */
-        if (fxaa) {
-            ONCE("NVN: upscale: the game's stretch of its scene stays, without FXAA (no "
-                 "anti-aliasing)");
+        if (aa) {
+            ONCE("NVN: upscale: the game retains its original scene stretch");
         }
         g_o2n_gfx.scene_upscale = 0;
-        g_o2n_gfx.scene_fxaa = false;
+        g_o2n_gfx.scene_aa = O2N_AA_NONE;
         return false;
     }
     DkViewport v = rs->vp[0];
@@ -11039,7 +11039,7 @@ static bool scene_stretch_begin(NvnQueueHost *q, uint32_t count, uint32_t instan
                  "%ux%u) into texture %u (%ux%u, format 0x%x%s): %s takes it",
                  ss->src, ss->w, ss->h, src ? src->full_w : 0u, src ? src->full_h : 0u,
                  rs->last_rt.color[0].tex, ss->t->width, ss->t->height, ss->t->format, zn,
-                 o2n_up_passes(mode, fxaa));
+                 o2n_up_passes(mode, aa));
     }
     return true;
 }
@@ -11066,7 +11066,7 @@ static void scene_stretch_end(NvnQueueHost *q, const SceneStretch *ss)
         scene_stretch_off();
     } else {
         O2nUpRect vr = {0, 0, ss->w, ss->h};
-        ok = o2n_up_scene(ss->mode, ss->fxaa, &before, &ss->t->img, ss->t->width, ss->t->height,
+        ok = o2n_up_scene(ss->mode, ss->aa, &before, &ss->t->img, ss->t->width, ss->t->height,
                           vr, &done);
         GUARD_END(&g);
     }
@@ -11089,15 +11089,15 @@ static void scene_stretch_end(NvnQueueHost *q, const SceneStretch *ss)
 }
 
 /* The DLSS stand-in's copy (nvn.c nvnCommandBufferEvaluateDlss, marked
-   REC_T2T_DLSS) with Bilinear + sharpening or FSR 1 for the scene
-   (scene_upscale), FXAA first with scene_fxaa: the list ends, the upscaler
+   REC_T2T_DLSS) with the selected scene upscaler and AA: the list ends, the upscaler
    runs from the network's input to its output on its own queue, and the
    next list waits for it, as for the scene's stretch. An evaluation that
-   does not enlarge (1:1) stays a copy, or with FXAA gets FXAA alone.
+   does not enlarge (1:1) stays a copy, or gets scene AA alone.
    False: the filtered copy runs. Each guarded call has a frame of its own:
    nothing is read after a jump back. */
-static __attribute__((noinline)) bool dlss_ready(uint32_t mode, bool fxaa, const NvnTexHost *in,
-                                                 const NvnTexHost *out, bool same)
+static __attribute__((noinline)) bool dlss_ready(uint32_t mode, O2nAaMode aa, const NvnTexHost *in,
+                                                 const NvnTexHost *out, O2nUpRect crop,
+                                                 O2nUpRect dst, bool same)
 {
     NvnGuard g;
     if (GUARD_TRY(&g)) {
@@ -11105,16 +11105,16 @@ static __attribute__((noinline)) bool dlss_ready(uint32_t mode, bool fxaa, const
         O2N_ERR("NVN: upscale: off after that error; the DLSS stand-in keeps its filtered copy");
         o2n_up_failed();
         g_o2n_gfx.scene_upscale = 0;
-        g_o2n_gfx.scene_fxaa = false;
+        g_o2n_gfx.scene_aa = O2N_AA_NONE;
         return false;
     }
-    bool ok = o2n_up_dlss_ready(mode, fxaa, in->format, out->format, out->width, out->height,
-                                same ? 0 : in->width, same ? 0 : in->height);
+    bool ok = o2n_up_dlss_ready(mode, aa, in->format, out->format, dst.w, dst.h,
+                                same ? 0 : crop.w, same ? 0 : crop.h);
     GUARD_END(&g);
     return ok;
 }
 
-static __attribute__((noinline)) bool dlss_run(uint32_t mode, bool fxaa, const DkFence *before,
+static __attribute__((noinline)) bool dlss_run(uint32_t mode, O2nAaMode aa, const DkFence *before,
                                                const NvnTexHost *in, const NvnTexHost *out,
                                                const O2nUpRect *crop, const O2nUpRect *dst,
                                                DkFence *done)
@@ -11125,10 +11125,10 @@ static __attribute__((noinline)) bool dlss_run(uint32_t mode, bool fxaa, const D
         O2N_ERR("NVN: upscale: off after that error; the DLSS stand-in keeps its filtered copy");
         o2n_up_failed();
         g_o2n_gfx.scene_upscale = 0;
-        g_o2n_gfx.scene_fxaa = false;
+        g_o2n_gfx.scene_aa = O2N_AA_NONE;
         return false;
     }
-    bool ran = o2n_up_dlss(mode, fxaa, before, &in->img, in->format, in->width, in->height, *crop,
+    bool ran = o2n_up_dlss(mode, aa, before, &in->img, in->format, in->width, in->height, *crop,
                            &out->img, out->format, out->width, out->height, *dst, done);
     GUARD_END(&g);
     return ran;
@@ -11137,7 +11137,7 @@ static __attribute__((noinline)) bool dlss_run(uint32_t mode, bool fxaa, const D
 static bool dlss_upscale(NvnQueueHost *q, const RecCopyT2T *r)
 {
     uint32_t mode = g_o2n_gfx.scene_upscale;
-    bool fxaa = g_o2n_gfx.scene_fxaa;
+    O2nAaMode aa = g_o2n_gfx.scene_aa;
     const NvnTexHost *in = nvn_tex_host(r->src.tex), *out = nvn_tex_host(r->dst.tex);
     const char *why = NULL;
     if (!in || !out || !in->ok || !out->ok) {
@@ -11172,10 +11172,10 @@ static bool dlss_upscale(NvnQueueHost *q, const RecCopyT2T *r)
     O2nUpRect dst = {(uint32_t)r->dr.x, (uint32_t)r->dr.y, (uint32_t)r->dr.width,
                      (uint32_t)r->dr.height};
     bool same = crop.w == dst.w && crop.h == dst.h;
-    if (same && !fxaa) {
+    if (same && !aa) {
         return false; /* 1:1: the copy is the same picture */
     }
-    if (!dlss_ready(mode, fxaa, in, out, same)) {
+    if (!dlss_ready(mode, aa, in, out, crop, dst, same)) {
         return false; /* told by the upscaler */
     }
     NvnReplayState *rs = &q->rs;
@@ -11185,7 +11185,7 @@ static bool dlss_upscale(NvnQueueHost *q, const RecCopyT2T *r)
     tc_flush(q->cb, rs);
     dkCmdBufSignalFence(q->cb, &before, true);
     ring_submit(q);
-    bool ran = dlss_run(mode, fxaa, &before, in, out, &crop, &dst, &done);
+    bool ran = dlss_run(mode, aa, &before, in, out, &crop, &dst, &done);
     ring_begin(q);
     if (ran) {
         dkCmdBufWaitFence(q->cb, &done);
@@ -11614,7 +11614,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDraw *r = pl;
         if (draw_ready(q)) {
             SceneStretch ss;
-            bool up = (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
+            bool up = (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_aa) &&
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             c0_base_instance(cb, rs, r->base_instance);
             dkCmdBufDraw(cb, (DkPrimitive)r->prim, r->count, r->instances, r->first,
@@ -11633,7 +11633,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDrawIdx *r = pl;
         if (draw_ready(q)) {
             SceneStretch ss;
-            bool up = (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
+            bool up = (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_aa) &&
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             c0_base_instance(cb, rs, r->base_instance);
@@ -11825,7 +11825,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             break;
         }
         color_seen_note(q, r->dst.tex, &r->dst.view);
-        if (r->mark == REC_T2T_DLSS && (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
+        if (r->mark == REC_T2T_DLSS && (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_aa) &&
             dlss_upscale(q, r)) {
             wlog_tex(q, W_DLSS, r->dst.tex, &r->dst.view, &r->dr);
             break;
