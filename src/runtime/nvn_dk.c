@@ -22,6 +22,7 @@
 
 #include <deko3d.h>
 #include <malloc.h>
+#include <math.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,8 +60,27 @@
 #include "o2n/slab.h"
 #include "o2n/textdraw.h"
 #include "o2n/texkeep.h"
+#include "o2n/upscale.h"
 #include "o2n/util.h"
 #include "o2n/vdec.h"
+#include "imagestore_fsh_dksh.h"
+#include "imagestore_prim_fsh_dksh.h"
+#include "imagestore_rg16_fsh_dksh.h"
+#include "imagestore_rg16_vsh_dksh.h"
+#include "imagestore_remainder_vsh_dksh.h"
+#include "imagestore_sample_fsh_dksh.h"
+#include "upscale_vsh_dksh.h"
+
+/* Maxwell methods supplied by the patched deko3d command buffer. */
+void o2n_dk_flush_graphics_image_stores(DkCmdBuf cb);
+void o2n_dk_bind_attachmentless(DkCmdBuf cb);
+
+static void gfx_image_barrier(DkCmdBuf cb, uint32_t inv)
+{
+    o2n_dk_flush_graphics_image_stores(cb);
+    dkCmdBufBarrier(cb, DkBarrier_Full, inv | DkInvalidateFlags_L2Cache |
+                   DkInvalidateFlags_Image | DkInvalidateFlags_Shader);
+}
 
 #define SC_WIDTH O2N_OUTPUT_WIDTH
 #define SC_HEIGHT O2N_OUTPUT_HEIGHT
@@ -733,6 +753,431 @@ static __attribute__((noinline)) DkMemBlock memblock_make(const DkMemBlockMaker 
 static __attribute__((noinline)) DkMemBlock memblock_create(const DkMemBlockMaker *mm)
 {
     return memblock_make(mm, (uint64_t)(uintptr_t)__builtin_return_address(0), true);
+}
+
+static void dk_imagestore_check(DkDevice dev)
+{
+    enum { SIDE = 16, LAYERS = 4, CMD_SIZE = 0x1000, PIXELS = 0x1100 };
+    const struct {
+        const uint8_t *data;
+        uint32_t size;
+    } mods[] = {{upscale_vsh_dksh, upscale_vsh_dksh_size},
+                {imagestore_fsh_dksh, imagestore_fsh_dksh_size}};
+    O2nDkshHeader headers[2];
+    uint32_t offsets[2], code_size = 0;
+    for (uint32_t i = 0; i < 2; i++) {
+        if (mods[i].size < sizeof(headers[i])) {
+            O2N_ERR("NVN self-test: attachmentless fragment image2DArray store: short shader");
+            return;
+        }
+        memcpy(&headers[i], mods[i].data, sizeof(headers[i]));
+        if (headers[i].magic != O2N_DKSH_MAGIC || !headers[i].code_size ||
+            (uint64_t)headers[i].control_size + headers[i].code_size > mods[i].size) {
+            O2N_ERR("NVN self-test: attachmentless fragment image2DArray store: invalid shader");
+            return;
+        }
+        offsets[i] = code_size;
+        code_size = O2N_ALIGN_UP(code_size + headers[i].code_size, DK_SHADER_CODE_ALIGNMENT);
+    }
+
+    uint32_t errors = g_dk_errors;
+    DkImageLayoutMaker lm;
+    dkImageLayoutMakerDefaults(&lm, dev);
+    lm.type = DkImageType_2DArray;
+    lm.format = DkImageFormat_R32_Float;
+    lm.flags = DkImageFlags_UsageLoadStore;
+    lm.dimensions[0] = SIDE;
+    lm.dimensions[1] = SIDE;
+    lm.dimensions[2] = LAYERS;
+    DkImageLayout layout;
+    dkImageLayoutInitialize(&layout, &lm);
+    if (g_dk_errors != errors) {
+        O2N_ERR("NVN self-test: attachmentless fragment image2DArray store: invalid image layout");
+        return;
+    }
+
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, dev, O2N_ALIGN_UP(code_size + DK_SHADER_CODE_UNUSABLE_SIZE,
+                                                   DK_MEMBLOCK_ALIGNMENT));
+    mm.flags |= DkMemBlockFlags_Code;
+    DkMemBlock code = memblock_create(&mm);
+    dkMemBlockMakerDefaults(&mm, dev, O2N_ALIGN_UP(dkImageLayoutGetSize(&layout),
+                                                   DK_MEMBLOCK_ALIGNMENT));
+    mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    DkMemBlock image = code ? memblock_create(&mm) : NULL;
+    dkMemBlockMakerDefaults(&mm, dev, O2N_ALIGN_UP(PIXELS + SIDE * SIDE * LAYERS * sizeof(float),
+                                                   DK_MEMBLOCK_ALIGNMENT));
+    DkMemBlock data = image ? memblock_create(&mm) : NULL;
+    DkCmdBuf volatile cb = NULL;
+    DkQueue volatile queue = NULL;
+    NvnGuard g;
+    if (GUARD_TRY(&g)) {
+        O2N_ERR("NVN self-test: attachmentless fragment image2DArray store: deko3d error 0x%x",
+                g_guard_rc);
+        goto out;
+    }
+    DkCmdBufMaker cm;
+    dkCmdBufMakerDefaults(&cm, dev);
+    cb = data ? dkCmdBufCreate(&cm) : NULL;
+    DkQueueMaker qm;
+    dkQueueMakerDefaults(&qm, dev);
+    qm.flags = DkQueueFlags_Graphics | DkQueueFlags_MediumPrio | DkQueueFlags_DisableZcull;
+    queue = cb ? dkQueueCreate(&qm) : NULL;
+    if (!queue) {
+        O2N_ERR("NVN self-test: attachmentless fragment image2DArray store: allocation failed");
+        goto out;
+    }
+
+    DkShader shader[2];
+    uint8_t *code_cpu = dkMemBlockGetCpuAddr(code);
+    for (uint32_t i = 0; i < 2; i++) {
+        memcpy(code_cpu + offsets[i], mods[i].data + headers[i].control_size, headers[i].code_size);
+        DkShaderMaker sm;
+        dkShaderMakerDefaults(&sm, code, offsets[i]);
+        sm.control = mods[i].data;
+        dkShaderInitialize(&shader[i], &sm);
+        if (!dkShaderIsValid(&shader[i])) {
+            O2N_ERR("NVN self-test: attachmentless fragment image2DArray store: shader setup failed");
+            goto out;
+        }
+    }
+
+    DkImage img;
+    DkImageView view;
+    dkImageInitialize(&img, &layout, image, 0);
+    dkImageViewDefaults(&view, &img);
+    uint8_t *cpu = dkMemBlockGetCpuAddr(data);
+    DkGpuAddr gpu = dkMemBlockGetGpuAddr(data);
+    dkImageDescriptorInitialize((DkImageDescriptor *)(cpu + CMD_SIZE), &view, true, false);
+    float *pixels = (float *)(cpu + PIXELS);
+    memset(pixels, 0, SIDE * SIDE * LAYERS * sizeof(*pixels));
+    dkCmdBufAddMemory(cb, data, 0, CMD_SIZE);
+    DkImageRect rect = {0, 0, 0, SIDE, SIDE, LAYERS};
+    DkCopyBuf copy = {gpu + PIXELS, 0, 0};
+    dkCmdBufCopyBufferToImage(cb, &copy, &view, &rect, 0);
+    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image);
+
+    dkCmdBufTiledCacheOp(cb, DkTiledCacheOp_Disable);
+    o2n_dk_bind_attachmentless(cb);
+    DkRasterizerState rast;
+    dkRasterizerStateDefaults(&rast);
+    rast.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(cb, &rast);
+    DkDepthStencilState ds;
+    dkDepthStencilStateDefaults(&ds);
+    ds.depthTestEnable = false;
+    ds.depthWriteEnable = false;
+    dkCmdBufBindDepthStencilState(cb, &ds);
+    DkViewport vp = {0, 0, SIDE, SIDE, 0, 1};
+    DkScissor sc = {0, 0, SIDE, SIDE};
+    dkCmdBufSetViewports(cb, 0, &vp, 1);
+    dkCmdBufSetScissors(cb, 0, &sc, 1);
+    dkCmdBufBindImageDescriptorSet(cb, gpu + CMD_SIZE, 1);
+    dkCmdBufBindImage(cb, DkStage_Fragment, 0, dkMakeImageHandle(0));
+    dkCmdBufBindShaders(cb, DkStageFlag_Vertex | DkStageFlag_Fragment,
+                       (const DkShader *[]){&shader[0], &shader[1]}, 2);
+    dkCmdBufDraw(cb, DkPrimitive_Triangles, 3, 1, 0, 0);
+    gfx_image_barrier(cb, 0);
+    dkCmdBufCopyImageToBuffer(cb, &view, &rect, &copy, 0);
+    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    dkQueueSubmitCommands(queue, dkCmdBufFinishList(cb));
+    dkQueueWaitIdle(queue);
+    if (dkQueueIsInErrorState(queue) || g_dk_errors != errors) {
+        O2N_ERR("NVN self-test: attachmentless fragment image2DArray store: deko3d error");
+        goto out;
+    }
+
+    for (uint32_t l = 0; l < LAYERS; l++) {
+        for (uint32_t i = 0; i < SIDE * SIDE; i++) {
+            const float *value = pixels + l * SIDE * SIDE + i;
+            if (*value != (float)(l + 1)) {
+                uint32_t bits;
+                memcpy(&bits, value, sizeof(bits));
+                O2N_ERR("NVN self-test: attachmentless fragment image2DArray store: layer %u "
+                        "texel %u,%u read 0x%08x, expected %u.0", l, i % SIDE, i / SIDE, bits, l + 1);
+                goto out;
+            }
+        }
+    }
+    O2N_INFO("NVN self-test: attachmentless fragment image2DArray store: passed (16x16x4)");
+
+out:
+    GUARD_END(&g);
+    if (queue) {
+        dkQueueDestroy(queue);
+    }
+    if (cb) {
+        dkCmdBufDestroy(cb);
+    }
+    if (data) {
+        dkMemBlockDestroy(data);
+    }
+    if (image) {
+        dkMemBlockDestroy(image);
+    }
+    if (code) {
+        dkMemBlockDestroy(code);
+    }
+}
+
+enum { ARRAY_DIAG_POINTS = 3, ARRAY_DIAG_LAYERS = 4, ARRAY_DIAG_STRIDE = 32 };
+typedef struct {
+    uint32_t x, y;
+} ArrayDiagPoint;
+
+static void array_diag_copy(DkCmdBuf cb, const DkImageView *v, uint32_t layers,
+                            const ArrayDiagPoint points[ARRAY_DIAG_POINTS], DkGpuAddr dst)
+{
+    for (uint32_t layer = 0; layer < layers; layer++) {
+        for (uint32_t i = 0; i < ARRAY_DIAG_POINTS; i++) {
+            DkImageRect rect = {points[i].x, points[i].y, layer, 1, 1, 1};
+            DkCopyBuf copy = {dst, 0, 0};
+            dkCmdBufCopyImageToBuffer(cb, v, &rect, &copy, 0);
+            dst += ARRAY_DIAG_STRIDE;
+        }
+    }
+}
+
+static bool rg16_diag_values(const char *label, bool prim, const uint8_t *pixels, uint32_t stride,
+                             const ArrayDiagPoint points[ARRAY_DIAG_POINTS])
+{
+    /* Maxwell surface stores truncate FP32 to FP16. The sampled values
+       in test B are already representable as FP16. */
+    static const uint16_t store_r[] = {0x3a00, 0x38cc, 0x3733, 0x34cc};
+    static const uint16_t prim_r[] = {0x3400, 0x3733, 0x3933, 0x3acc};
+    const uint16_t *red = prim ? prim_r : store_r;
+    bool passed = true;
+    for (uint32_t layer = 0; layer < ARRAY_DIAG_LAYERS; layer++) {
+        uint32_t expect = red[layer] | ((uint32_t)o2n_up_half(-10.0f - layer) << 16);
+        for (uint32_t i = 0; i < ARRAY_DIAG_POINTS; i++, pixels += stride) {
+            uint32_t raw;
+            memcpy(&raw, pixels, sizeof(raw));
+            if (raw != expect) {
+                O2N_INFO("NVN self-test %s: layer=%u xy=(%u,%u) raw=0x%08x expected=0x%08x",
+                         label, layer, points[i].x, points[i].y, raw, expect);
+                passed = false;
+            }
+        }
+    }
+    return passed;
+}
+
+static void rg16_diag_draw(DkCmdBuf cb, const DkShader *vs, const DkShader *fs, uint32_t w,
+                           uint32_t h, uint32_t count)
+{
+    DkViewport vp = {0, 0, w, h, 0, 1};
+    DkScissor sc = {0, 0, w, h};
+    dkCmdBufSetViewports(cb, 0, &vp, 1);
+    dkCmdBufSetScissors(cb, 0, &sc, 1);
+    dkCmdBufBindShaders(cb, DkStageFlag_Vertex | DkStageFlag_Fragment,
+                       (const DkShader *[]){vs, fs}, 2);
+    dkCmdBufDraw(cb, DkPrimitive_Triangles, count, 1, 0, 0);
+}
+
+static void dk_rg16_imagestore_check(DkDevice dev)
+{
+    enum {
+        WIDTH = 384, HEIGHT = 216, FETCH_W = ARRAY_DIAG_LAYERS * ARRAY_DIAG_POINTS,
+        CMD_SIZE = 0x4000, PIXELS = CMD_SIZE + 0x100,
+        FETCH = PIXELS + FETCH_W * ARRAY_DIAG_STRIDE,
+        SOURCE_UBO = 0x4300, ZERO = 0x5000,
+        ZERO_SIZE = WIDTH * HEIGHT * ARRAY_DIAG_LAYERS * sizeof(uint32_t)
+    };
+    enum { VS, STORE, PRIM, SAMPLE, REMAINDER_VS, MODULES };
+    static const struct {
+        const char *name;
+        uint32_t vs, fs, vertices;
+    } cases[] = {
+        {"RG16F B store", VS, STORE, 3},
+        {"RG16F C primitive ID", VS, PRIM, 12},
+        {"RG16F D vertex remainder", REMAINDER_VS, PRIM, 12},
+    };
+    static const ArrayDiagPoint points[] = {{0, 0}, {16, 16}, {192, 108}};
+    const struct {
+        const uint8_t *data;
+        uint32_t size;
+    } mods[MODULES] = {
+        [VS] = {imagestore_rg16_vsh_dksh, imagestore_rg16_vsh_dksh_size},
+        [STORE] = {imagestore_rg16_fsh_dksh, imagestore_rg16_fsh_dksh_size},
+        [PRIM] = {imagestore_prim_fsh_dksh, imagestore_prim_fsh_dksh_size},
+        [SAMPLE] = {imagestore_sample_fsh_dksh, imagestore_sample_fsh_dksh_size},
+        [REMAINDER_VS] = {imagestore_remainder_vsh_dksh, imagestore_remainder_vsh_dksh_size},
+    };
+    O2nDkshHeader headers[MODULES];
+    uint32_t offsets[MODULES];
+    volatile uint32_t code_size = 0;
+    for (uint32_t i = 0; i < MODULES; i++) {
+        if (mods[i].size < sizeof(headers[i])) {
+            O2N_ERR("NVN self-test RG16F array image store: failed (short shader)");
+            return;
+        }
+        memcpy(&headers[i], mods[i].data, sizeof(headers[i]));
+        if (headers[i].magic != O2N_DKSH_MAGIC || !headers[i].code_size ||
+            (uint64_t)headers[i].control_size + headers[i].code_size > mods[i].size) {
+            O2N_ERR("NVN self-test RG16F array image store: failed (invalid shader)");
+            return;
+        }
+        offsets[i] = code_size;
+        code_size = O2N_ALIGN_UP(code_size + headers[i].code_size, DK_SHADER_CODE_ALIGNMENT);
+    }
+    DkMemBlock volatile code = NULL, images = NULL, data = NULL;
+    DkCmdBuf volatile cb = NULL;
+    DkQueue volatile queue = NULL;
+    const char *volatile phase = "RG16F array image store";
+    NvnGuard guard;
+    if (GUARD_TRY(&guard)) {
+        O2N_ERR("NVN self-test %s: failed (deko3d error 0x%x)", phase, g_guard_rc);
+        goto out;
+    }
+
+    NvnTex tex = {.format = 0x11, .target = NVN_TARGET_2D_ARRAY, .width = WIDTH, .height = HEIGHT,
+                  .depth = ARRAY_DIAG_LAYERS, .levels = 1, .flags = NVN_TEX_IMAGE};
+    DkImageLayout storage_layout, rt_layout;
+    if (!o2n_nvn_layout_on_device(dev, &tex, &storage_layout)) {
+        O2N_ERR("NVN self-test %s: failed (array layout)", phase);
+        goto out;
+    }
+    tex.target = NVN_TARGET_2D;
+    tex.width = FETCH_W;
+    tex.height = tex.depth = 1;
+    tex.flags = 0;
+    if (!o2n_nvn_layout_on_device(dev, &tex, &rt_layout)) {
+        O2N_ERR("NVN self-test %s: failed (render target layout)", phase);
+        goto out;
+    }
+    uint32_t rt_off = O2N_ALIGN_UP(dkImageLayoutGetSize(&storage_layout),
+                                   dkImageLayoutGetAlignment(&rt_layout));
+    uint32_t image_size = O2N_ALIGN_UP(rt_off + dkImageLayoutGetSize(&rt_layout),
+                                       DK_MEMBLOCK_ALIGNMENT);
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, dev, O2N_ALIGN_UP(code_size + DK_SHADER_CODE_UNUSABLE_SIZE,
+                                                    DK_MEMBLOCK_ALIGNMENT));
+    mm.flags |= DkMemBlockFlags_Code;
+    code = memblock_create(&mm);
+    dkMemBlockMakerDefaults(&mm, dev, image_size);
+    mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    images = code ? memblock_create(&mm) : NULL;
+    dkMemBlockMakerDefaults(&mm, dev, O2N_ALIGN_UP(ZERO + ZERO_SIZE, DK_MEMBLOCK_ALIGNMENT));
+    data = images ? memblock_create(&mm) : NULL;
+    DkCmdBufMaker cm;
+    dkCmdBufMakerDefaults(&cm, dev);
+    cb = data ? dkCmdBufCreate(&cm) : NULL;
+    DkQueueMaker qm;
+    dkQueueMakerDefaults(&qm, dev);
+    qm.flags = DkQueueFlags_Graphics | DkQueueFlags_MediumPrio | DkQueueFlags_DisableZcull;
+    queue = cb ? dkQueueCreate(&qm) : NULL;
+    if (!queue) {
+        O2N_ERR("NVN self-test %s: failed (allocation)", phase);
+        goto out;
+    }
+
+    DkShader shader[MODULES];
+    uint8_t *code_cpu = dkMemBlockGetCpuAddr(code);
+    for (uint32_t i = 0; i < MODULES; i++) {
+        memcpy(code_cpu + offsets[i], mods[i].data + headers[i].control_size, headers[i].code_size);
+        DkShaderMaker sm;
+        dkShaderMakerDefaults(&sm, code, offsets[i]);
+        sm.control = mods[i].data;
+        dkShaderInitialize(&shader[i], &sm);
+        if (!dkShaderIsValid(&shader[i])) {
+            O2N_ERR("NVN self-test %s: failed (shader %u setup)", phase, i);
+            goto out;
+        }
+    }
+
+    DkImage image, rt;
+    DkImageView view, rt_view;
+    dkImageInitialize(&image, &storage_layout, images, 0);
+    dkImageInitialize(&rt, &rt_layout, images, rt_off);
+    dkImageViewDefaults(&view, &image);
+    dkImageViewDefaults(&rt_view, &rt);
+    uint8_t *cpu = dkMemBlockGetCpuAddr(data);
+    DkGpuAddr gpu = dkMemBlockGetGpuAddr(data);
+    DkImageDescriptor *desc = (DkImageDescriptor *)(cpu + CMD_SIZE);
+    dkImageDescriptorInitialize(&desc[0], &view, true, false);
+    dkImageDescriptorInitialize(&desc[1], &view, false, false);
+    DkSampler sampler;
+    dkSamplerDefaults(&sampler);
+    dkSamplerDescriptorInitialize((DkSamplerDescriptor *)(cpu + CMD_SIZE + 64), &sampler);
+    uint32_t source[4] = {dkMakeTextureHandle(1, 0), 0, 0, 0};
+    memcpy(cpu + SOURCE_UBO, source, sizeof(source));
+    memset(cpu + ZERO, 0, ZERO_SIZE);
+    __asm__ volatile("dsb st" ::: "memory");
+
+    DkImageRect rect = {0, 0, 0, WIDTH, HEIGHT, ARRAY_DIAG_LAYERS};
+    DkCopyBuf zero = {gpu + ZERO, 0, 0};
+    for (uint32_t test = 0; test < sizeof(cases) / sizeof(cases[0]); test++) {
+        phase = cases[test].name;
+        memset(cpu + PIXELS, 0, SOURCE_UBO - PIXELS);
+        dkCmdBufClear(cb);
+        dkCmdBufAddMemory(cb, data, 0, CMD_SIZE);
+        dkCmdBufCopyBufferToImage(cb, &zero, &view, &rect, 0);
+        dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image);
+        dkCmdBufTiledCacheOp(cb, DkTiledCacheOp_Disable);
+        o2n_dk_bind_attachmentless(cb);
+        DkRasterizerState rast;
+        dkRasterizerStateDefaults(&rast);
+        rast.cullMode = DkFace_None;
+        dkCmdBufBindRasterizerState(cb, &rast);
+        DkDepthStencilState ds;
+        dkDepthStencilStateDefaults(&ds);
+        ds.depthTestEnable = false;
+        ds.depthWriteEnable = false;
+        dkCmdBufBindDepthStencilState(cb, &ds);
+        dkCmdBufBindImageDescriptorSet(cb, gpu + CMD_SIZE, 2);
+        dkCmdBufBindImage(cb, DkStage_Fragment, 0, dkMakeImageHandle(0));
+        rg16_diag_draw(cb, &shader[cases[test].vs], &shader[cases[test].fs],
+                       WIDTH, HEIGHT, cases[test].vertices);
+        gfx_image_barrier(cb, 0);
+        array_diag_copy(cb, &view, ARRAY_DIAG_LAYERS, points, gpu + PIXELS);
+        if (!test) {
+            phase = "RG16F B sample";
+            dkCmdBufBindRenderTargets(cb, (const DkImageView *[]){&rt_view}, 1, NULL);
+            DkColorWriteState mask;
+            dkColorWriteStateDefaults(&mask);
+            dkCmdBufBindColorWriteState(cb, &mask);
+            dkCmdBufBindSamplerDescriptorSet(cb, gpu + CMD_SIZE + 64, 1);
+            dkCmdBufBindUniformBuffer(cb, DkStage_Fragment, 0, gpu + SOURCE_UBO, 0x100);
+            rg16_diag_draw(cb, &shader[VS], &shader[SAMPLE], FETCH_W, 1, 3);
+            dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+            DkImageRect row = {0, 0, 0, FETCH_W, 1, 1};
+            DkCopyBuf fetch = {gpu + FETCH, 0, 0};
+            dkCmdBufCopyImageToBuffer(cb, &rt_view, &row, &fetch, 0);
+        }
+        dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        dkQueueSubmitCommands(queue, dkCmdBufFinishList(cb));
+        dkQueueWaitIdle(queue);
+        if (dkQueueIsInErrorState(queue)) {
+            O2N_ERR("NVN self-test %s: failed (GPU queue error)", phase);
+            goto out;
+        }
+        const char *label = cases[test].name;
+        bool pass = rg16_diag_values(label, test != 0, cpu + PIXELS, ARRAY_DIAG_STRIDE, points);
+        O2N_INFO("NVN self-test %s: %s (384x216x4, %u vertices)", label,
+                 pass ? "passed" : "failed", cases[test].vertices);
+        if (!test) {
+            pass = rg16_diag_values("RG16F B sample", false, cpu + FETCH, sizeof(uint32_t), points);
+            O2N_INFO("NVN self-test RG16F B sample: %s (12 texelFetch results)",
+                     pass ? "passed" : "failed");
+        }
+    }
+out:
+    GUARD_END(&guard);
+    if (queue) {
+        dkQueueDestroy(queue);
+    }
+    if (cb) {
+        dkCmdBufDestroy(cb);
+    }
+    if (data) {
+        dkMemBlockDestroy(data);
+    }
+    if (images) {
+        dkMemBlockDestroy(images);
+    }
+    if (code) {
+        dkMemBlockDestroy(code);
+    }
 }
 
 __attribute__((noinline)) DkMemBlock o2n_nvn_memblock(const DkMemBlockMaker *mm)
@@ -2547,6 +2992,8 @@ static uint32_t make_device(uint32_t origin, uint32_t depth)
         dk_clear_check(g_nvn.dev);
         dk_zcull_check(g_nvn.dev);
         dk_tic_check(g_nvn.dev);
+        dk_imagestore_check(g_nvn.dev);
+        dk_rg16_imagestore_check(g_nvn.dev);
     }
     /* The translated shaders' support buffer (binding 0 of every stage):
        render scale 1, no alpha test, no BGRA targets; the viewport fields
@@ -6319,11 +6766,13 @@ static void ring_begin(NvnQueueHost *q)
 
 static void ts_submitted(const NvnQueueHost *q, DkFence *f, uint32_t seq, bool prog);
 static void ts_poll(void);
+static bool gfx_image_wait(NvnQueueHost *q, uint32_t inv);
 
 static void ring_submit(NvnQueueHost *q)
 {
     QueueRing *r = &g_rings[q - g_nvn.queues];
     ts_poll();
+    gfx_image_wait(q, 0);
     /* This list's progress slot, if the list before in it is done (its
        report is in): cleared now, its report goes last in the list. */
     uint32_t k = r->seq % PROG_N;
@@ -6559,6 +7008,7 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     g_gpu_err_logged[slot - 1] = false;
     g_gpu_err_submit[slot - 1] = 0;
     memset(&q->rs, 0, sizeof(q->rs));
+    q->gfx_img_open = false;
     q->in_error = 0;
     bool main_taken = false;
     for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
@@ -7121,6 +7571,7 @@ void o2n_nvn_set_tiled_cache(uint32_t mode)
 /* Sends Enable (on) or Disable to the queue's commands, unless it already did. */
 static void tc_apply(DkCmdBuf cb, NvnReplayState *rs, bool on)
 {
+    on = on && !rs->attachmentless;
     uint8_t want = on ? 1 : 2;
     if (rs->tc_hw == want) {
         return;
@@ -7153,6 +7604,35 @@ static void tc_flush(DkCmdBuf cb, const NvnReplayState *rs)
 {
     if (rs->tc_hw == 1) {
         dkCmdBufTiledCacheOp(cb, DkTiledCacheOp_Flush);
+    }
+}
+
+static bool gfx_image_wait(NvnQueueHost *q, uint32_t inv)
+{
+    if (!q->gfx_img_open) {
+        return false;
+    }
+    tc_flush(q->cb, &q->rs);
+    gfx_image_barrier(q->cb, inv);
+    q->gfx_img_open = false;
+    return true;
+}
+
+static void bind_game_targets(DkCmdBuf cb, NvnReplayState *rs,
+                              const DkImageView *const *colors, uint32_t n,
+                              const DkImageView *depth)
+{
+    bool was_attachmentless = rs->attachmentless;
+    rs->attachmentless = !n && !depth;
+    if (rs->attachmentless) {
+        tc_apply(cb, rs, false);
+        o2n_dk_bind_attachmentless(cb);
+    } else {
+        tc_flush(cb, rs);
+        dkCmdBufBindRenderTargets(cb, colors, n, depth);
+        if (was_attachmentless && g_tc_on && rs->tc_req == 1) {
+            tc_apply(cb, rs, true);
+        }
     }
 }
 
@@ -7910,6 +8390,8 @@ static bool draw_ready(NvnQueueHost *q, uint32_t prim)
         g_bisect_left_out++;
         return false;
     }
+    /* Bindless handles can read images even when they have no static slot. */
+    gfx_image_wait(q, 0);
     if ((g_disp_textures || q->rs.disp_rebind) && !disp_draw(q, prim)) {
         q->skipped_draws++;
         return false;
@@ -7919,6 +8401,7 @@ static bool draw_ready(NvnQueueHost *q, uint32_t prim)
     }
     compute_order(q);
     compute_image_wait(q);
+    q->gfx_img_open = q->rs.gfx_image_stages != 0;
     q->draws++;
     fp_draw(q);
     return true;
@@ -7953,6 +8436,7 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
         rs->dirty |= NVN_DIRTY_COMPUTE;
     }
     if (mask & DkStageFlag_GraphicsMask) {
+        rs->gfx_image_stages &= ~mask;
         for (uint32_t st = 0; st < DkStage_MaxGraphics; st++) {
             if (mask & (1u << st)) {
                 rs->gprog[st] = r->prog;
@@ -7995,6 +8479,9 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
                 continue;
             }
             sh[n++] = &p->sh[i]->shader;
+            if (p->sh[i]->dk_stage < DkStage_MaxGraphics && p->sh[i]->nimg) {
+                rs->gfx_image_stages |= 1u << p->sh[i]->dk_stage;
+            }
         }
     }
     if (mask) {
@@ -8058,6 +8545,9 @@ static void barrier(NvnQueueHost *q, uint32_t bits)
     if (compute_wait && q->cs_img_open) {
         inv |= DkInvalidateFlags_Image;
         q->cs_img_open = false;
+    }
+    if ((b != DkBarrier_None || inv) && gfx_image_wait(q, inv)) {
+        return;
     }
     dkCmdBufBarrier(q->cb, b, inv);
 }
@@ -10054,7 +10544,9 @@ static void rb_pass(uint32_t qi, const PassSum *p, uint32_t pass)
     if (!q->cb) {
         return;
     }
-    dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+    if (!gfx_image_wait(q, 0)) {
+        dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+    }
     bool any = false;
     for (uint32_t i = 0; i < p->ncolor && i < 8; i++) {
         any |= rb_target(q, qi, pass, &p->color[i], false, p->vw, p->vh);
@@ -10594,7 +11086,9 @@ static void hls_take(NvnQueueHost *q)
                    v.layerOffset};
     /* The copy reads what the draws before it wrote, and the draws after it
        must not write before it read. */
-    dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+    if (!gfx_image_wait(q, 0)) {
+        dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+    }
     DkImageRect r = {0, 0, v.layerOffset, s->w, s->h, 1};
     DkCopyBuf d = {dkMemBlockGetGpuAddr(g_hls) + s->off, 0, 0}; /* packed rows */
     dkCmdBufCopyImageToBuffer(q->cb, &v, &r, &d, 0);
@@ -11309,8 +11803,7 @@ static void disp_rebind(NvnQueueHost *q)
     const DkImageView *pc[8];
     bool has_depth;
     uint32_t n = rt_views(&back, cv, pc, &dv, &has_depth);
-    tc_flush(q->cb, rs);
-    dkCmdBufBindRenderTargets(q->cb, pc, n, has_depth ? &dv : NULL);
+    bind_game_targets(q->cb, rs, pc, n, has_depth ? &dv : NULL);
     dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_Image);
 }
 
@@ -11520,7 +12013,9 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
                      first + nsl - 1);
         }
     }
-    tc_flush(cb, rs);
+    if (!gfx_image_wait(q, 0)) {
+        tc_flush(cb, rs);
+    }
     fp_note(q, false);
     color_seen_note(q, t.tex, &t.view);
     wlog_tex(q, W_CLEAR, t.tex, &t.view, &r->r);
@@ -11533,6 +12028,7 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
         if (!disp_clear(q, th, &sc, v.format, r->mask & 0xF, r->rgba)) {
             return;
         }
+        /* The temporary clear keeps the tiled-cache state of the game pass. */
         const DkImageView *pv = &v;
         dkCmdBufBindRenderTargets(cb, &pv, 1, NULL);
         memset(rs->last_rt_gpu, 0, sizeof(rs->last_rt_gpu));
@@ -11566,7 +12062,7 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
         const DkImageView *pc[8];
         bool has_depth;
         uint32_t n = rt_views(&back, cv, pc, &dv, &has_depth);
-        dkCmdBufBindRenderTargets(cb, pc, n, has_depth ? &dv : NULL);
+        bind_game_targets(cb, rs, pc, n, has_depth ? &dv : NULL);
     }
     /* No scissor set yet: deko3d's initial one, 0 to 0xFFFF (its queue
        setup also makes clears follow the scissor). */
@@ -11589,6 +12085,7 @@ static void clear_buffer(NvnQueueHost *q, const RecClearBuf *r)
     for (uint32_t i = 0; i < 1024; i++) {
         fill[i] = r->value;
     }
+    gfx_image_wait(q, 0);
     fp_note(q, true);
     wlog_buf(q, W_BUF, r->dst, r->size);
     uint64_t done = r->size < sizeof(fill) ? r->size : sizeof(fill);
@@ -12555,7 +13052,9 @@ static void scene_stretch_end(NvnQueueHost *q, const SceneStretch *ss)
     }
     static DkFence before, done;
     bool marked = g_split[qi].timed && fp_split_end(q);
-    tc_flush(q->cb, rs);
+    if (!gfx_image_wait(q, 0)) {
+        tc_flush(q->cb, rs);
+    }
     dkCmdBufSignalFence(q->cb, &before, true);
     ring_submit(q);
     bool ok = false;
@@ -12827,8 +13326,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const DkImageView *pc[8];
         bool has_depth;
         uint32_t n = rt_views(r, cv, pc, &dv, &has_depth);
-        tc_flush(cb, rs);
-        dkCmdBufBindRenderTargets(cb, pc, n, has_depth ? &dv : NULL);
+        bind_game_targets(cb, rs, pc, n, has_depth ? &dv : NULL);
         if (has_depth) {
             depth_seen_note(q, r->depth.tex);
             wlog_tex(q, W_DEPTH, r->depth.tex, &r->depth.view, NULL);
@@ -12943,6 +13441,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (cs_repeat(rs, v, 7)) {
             break;
         }
+        gfx_image_wait(q, 0);
         NvnTexHost *h = disp_bound(rs, r->index);
         DkScissor sc = disp_scissor(rs, 0);
         bool slim = h && h->disp_slim;
@@ -12973,6 +13472,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (cs_repeat(rs, v, 5)) {
             break;
         }
+        gfx_image_wait(q, 0);
         disp_rebind(q);
         dkCmdBufClearDepthStencil(cb, r->depth_mask != 0, r->depth, (uint8_t)r->stencil_mask,
                                   (uint8_t)r->stencil);
@@ -13236,6 +13736,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             g_bisect_left_out++;
             break;
         }
+        gfx_image_wait(q, 0);
         if (c0_cs_groups(cs, r->words)) {
             rs->dirty |= NVN_DIRTY_COMPUTE;
         }
@@ -13278,6 +13779,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecWords *r = pl;
         uint32_t s = r->words[0];
         if (s && s <= NVN_MAX_SYNCS) {
+            /* A consumer on another queue can run as soon as this signals. */
+            gfx_image_wait(q, 0);
             fault_sync(q, s, OP_FENCE, 1, true, trace);
             fault_mark(q, trace, O2N_NVN_FAULT_CROP);
             dkCmdBufSignalFence(cb, &g_nvn.syncs[s - 1].fence, true);
@@ -13306,6 +13809,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecCopyBuf *r = pl;
         fp_note(q, true);
         if (r->size && r->size <= 0xFFFFFFFFull) {
+            gfx_image_wait(q, 0);
             wlog_buf(q, W_BUF, r->dst, r->size);
             dkCmdBufCopyBuffer(cb, r->src, r->dst, (uint32_t)r->size);
         }
@@ -13313,6 +13817,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_COPY_B2T: {
         const RecCopyB2T *r = pl;
+        gfx_image_wait(q, 0);
         if (!disp_copy(q, r->dst.tex, &r->r)) {
             break;
         }
@@ -13352,6 +13857,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         /* The reverse of OP_COPY_B2T: the game reads a texture region back
            into a buffer (seen with both copy strides 0, packed). */
         const RecCopyT2B *r = pl;
+        gfx_image_wait(q, 0);
         if (!disp_copy(q, r->src.tex, &r->r)) {
             break;
         }
@@ -13391,6 +13897,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_COPY_T2T: {
         const RecCopyT2T *r = pl;
+        gfx_image_wait(q, 0);
         if (!disp_copy(q, r->src.tex, &r->sr) || !disp_copy(q, r->dst.tex, &r->dr)) {
             break;
         }
@@ -13595,6 +14102,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             q->skipped_draws++;
             break;
         }
+        gfx_image_wait(q, 0);
         if (c0_cs_groups(cs, NULL)) {
             rs->dirty |= NVN_DIRTY_COMPUTE;
         }
@@ -13667,6 +14175,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_RESOLVE: {
         const RecResolve *r = pl;
+        gfx_image_wait(q, 0);
         const NvnTexHost *s = nvn_tex_host(r->src.tex), *d = nvn_tex_host(r->dst.tex);
         DkImageView sv, dv;
         uint32_t sw, sh, dw, dh;

@@ -429,6 +429,38 @@ contains 252,686 files in 13 chunks and occupies 24.17 GiB. The original image
 occupied 27.06 GiB in 14 chunks. The new image was deployed and size-verified
 on Switch 1 through DBI MTP. The existing `movies.pack` remains compatible.
 
+## RG16F array image stores and vertex remainder
+
+Switch 1 read back all four layers in the B store, B sample and C primitive
+ID boot checks. The expected red half words now match the hardware's
+truncation. In the game, Deinterleave's four R32F layers contained -20000
+while HBAO's RG16F layers stayed zero even with the byte-identical B store
+fragment module.
+
+The HBAO vertex module used `ISCADD.PO` for the signed product in its vertex
+ID remainder. That encoding computed `5*q + 1` in place of `-3*q`. Each of
+the four resulting triangles touched the clip rectangle at one corner, with
+zero covered pixels. The capture recorded the same raster state in both
+passes and a different fragment image handle in slot 0. The image-store
+readback ran after writeback on the same queue. The temporary register and
+live array probes have been removed.
+
+Patched uam `43e3240feb0a9a98` fixes the source modifiers for signed products
+near a power of two. Recompiling the captured vertex module changed one bit
+in the DKSH. Existing shader packs need recompilation with that compiler.
+Boot test D uses the same signed remainder path in a synthetic 12-vertex
+draw and verifies primitive IDs in all four layers.
+
+Switch 1 hardware verification passed. Lighting in Obelisk Sanctuary and
+indoor SSAO rendered correctly with runtime `04ddfc483537d641` and the
+recompiled shader pack `a14cf17a6ea2d87d`.
+
+The devkitA64 Docker build produced a 1,244,151-byte `build/o2n-game.nso`
+with GNU build ID `04ddfc483537d641fce416655438058e5dfe6aa0`.
+The embedded ID, runtime linker map license inventory and `uam-kind = o2n`
+checks passed. The old/new uam comparison covered 349 unique sources,
+with two changed modules and zero cache-rule misses.
+
 ## Maintenance pitfalls
 
 - **Patched uam and caching.** Game shader packs and runtime upscaling depend on the project's patched `o2n-uam`. `app/Makefile` records `uam-kind` and rebuilds the relevant shaders and `nvn_upscale.o` when switching between stock and patched uam. After changing the patch, update the last entry in `changes.json`. It uses source IDs and matching rules to decide whether to reuse cached output. Rules can match GLSL or constant data in an old module. An empty rule list means zero shaders are affected. Missing rules or an unknown compiler ID trigger a full rebuild.

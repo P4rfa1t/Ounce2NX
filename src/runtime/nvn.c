@@ -142,29 +142,35 @@ static uint32_t nvn_tile_h(const NvnTex *t)
    (dk_image.cpp calcLevelOffset: adjustTileSize per level), so these levels
    lie as they do in the whole chain, cut levels' bytes in (tex_cut checks
    the sizes add up). */
-static bool layout_make(const NvnTex *t, uint32_t cut, DkImageLayout *out);
+static bool layout_make(DkDevice dev, const NvnTex *t, uint32_t cut, DkImageLayout *out);
 
 bool o2n_nvn_layout(const NvnTex *t, DkImageLayout *out)
 {
-    return layout_make(t, 0, out);
+    return __atomic_load_n(&g_nvn.device_up, __ATOMIC_ACQUIRE) &&
+           o2n_nvn_layout_on_device(g_nvn.dev, t, out);
 }
 
 bool o2n_nvn_layout_cut(const NvnTex *t, DkImageLayout *out)
 {
-    return layout_make(t, t->cut, out);
+    return __atomic_load_n(&g_nvn.device_up, __ATOMIC_ACQUIRE) &&
+           layout_make(g_nvn.dev, t, t->cut, out);
 }
 
-static bool layout_make(const NvnTex *t, uint32_t cut, DkImageLayout *out)
+bool o2n_nvn_layout_on_device(DkDevice dev, const NvnTex *t, DkImageLayout *out)
+{
+    return layout_make(dev, t, 0, out);
+}
+
+static bool layout_make(DkDevice dev, const NvnTex *t, uint32_t cut, DkImageLayout *out)
 {
     const O2nNvnFormat *f = o2n_nvn_format(t->format);
-    if (!f || !f->image || t->target > NVN_TARGET_BUFFER ||
-        !__atomic_load_n(&g_nvn.device_up, __ATOMIC_ACQUIRE)) {
+    if (!f || !f->image || t->target > NVN_TARGET_BUFFER) {
         return false;
     }
     bool compressed = f->image >= DkImageFormat_RGB_BC1 &&
                       f->image <= DkImageFormat_RGBA_ASTC_12x12_sRGB;
     DkImageLayoutMaker m;
-    dkImageLayoutMakerDefaults(&m, g_nvn.dev);
+    dkImageLayoutMakerDefaults(&m, dev);
     m.type = (DkImageType)(t->target + 1);
     m.format = (DkImageFormat)f->image;
     m.dimensions[0] = (uint32_t)(t->width > 0 ? t->width : 1);
