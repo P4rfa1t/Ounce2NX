@@ -3,6 +3,25 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## Unreleased
+
+Rebuild the runtime and recompile existing shader packs with the updated
+`o2n-uam`. Refresh or remove an older `shaders.fix.pack` when installing
+the rebuilt pack.
+
+### Fixed
+
+- The Maxwell `ISCADD.PO` lowering in `o2n-uam` now preserves the sign of
+  integer products by negative constants near powers of two. The compiler
+  change invalidates cached shader modules. Embedded upscaler and image-store
+  self-test shaders rebuild when the patched compiler changes.
+- Fragment `imageStore` works in draws without color or depth attachments.
+  The runtime binds a null color target and writes back pending graphics
+  image stores before dependent work. Boot readbacks cover array layers,
+  primitive IDs and signed vertex remainders.
+- Switch 1 hardware testing verified the indoor and dungeon SSAO lighting
+  fix in Fire Emblem: Fortune's Weave, including Obelisk Sanctuary.
+
 ## 0.1.4
 
 Build your titles again for this version.

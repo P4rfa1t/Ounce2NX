@@ -1,24 +1,30 @@
 # Ounce2NX development handoff
 
-Snapshot as of 2026-12-10. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+Snapshot as of 2026-12-11. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
 
-Release preparation for `v0.1.4` is on `main`. The local `origin/main` ref is at
-`ce8a93a`. Plan A and Plan B are ready for separate commits. The coordinator
-will rebuild the release binaries, tag the release and publish it.
+`v0.1.4` points to `6f7e4c8` on `main` and includes Plan A and Plan B.
+The Maxwell compiler fix (`7749df3`) and attachmentless image-store runtime
+fix (`ca0583b`) landed after the tag. The follow-up needs the rebuilt runtime
+and shader pack together.
+
+Automatic HOME icon extraction, packaging and the standalone Settings NRO
+release asset remain paused in the local worktree alongside other game profile
+work. Keep them out of the lighting follow-up.
 
 ## Plan A runtime memory work
 
-The working tree defers the 64 KiB interior of free game alias mappings from 1 MiB onward, or for smaller requests under memory pressure. The boot self-test enables the path before the game thread starts. The gate budgets 16 MiB for fault remaps, requests early reclaim below 64 MiB, and reports logical coverage separately from backing. Explicit unmap handles partial chunks and invalidates finalized-pool notes. Prior pool reuse still protects the data.
+Plan A defers the 64 KiB interior of free game alias mappings from 1 MiB onward, or for smaller requests under memory pressure. The boot self-test enables the path before the game thread starts. The gate budgets 16 MiB for fault remaps, requests early reclaim below 64 MiB, and reports logical coverage separately from backing. Explicit unmap handles partial chunks and invalidates finalized-pool notes. Prior pool reuse still protects the data.
 
-The host C11 regression models the two adjacent scene mappings and verifies they need only 72 KiB eagerly. The boot self-test covers deferred backing, a CPU fault and a partial unmap. The Plan A Switch runtime built in `devkitpro/devkita64:latest` with patched `o2n-uam`. The runtime linker map license check passed, and the v14 NSP was built and installed on Switch 1 through DBI MTP. The `v0.1.4` rebuild follows the source version bump.
+The host C11 regression models the two adjacent scene mappings and verifies they need only 72 KiB eagerly. The boot self-test covers deferred backing, a CPU fault and a partial unmap. The Plan A Switch runtime built in `devkitpro/devkita64:latest` with patched `o2n-uam`. The runtime linker map license check passed, and the v14 NSP was built and installed on Switch 1 through DBI MTP before the source version bump.
 
 ## Repository and build snapshot
 
 | Item | Status at handoff |
 | --- | --- |
-| Branch and version | `main`. Source version `0.1.4` in `include/o2n/version.h`. Preparing GitHub Release `v0.1.4`. |
-| Latest Switch runtime (Plan A, v14) | `build/o2n-game.nso` is 1,235,873 bytes before the `0.1.4` bump. Built in `devkitpro/devkita64:latest` with patched `o2n-uam` and `uam-kind = o2n`. |
-| Latest Fire Emblem test installation | DBI MTP installed the v14 NSP. The 256 px split RomFS and v13.2 `shaders.fix.pack` are deployed. Extended gameplay testing is pending. |
+| Branch and version | `main`. Source version `0.1.4` in `include/o2n/version.h`. The lighting fixes follow the `v0.1.4` tag. |
+| Latest verified Switch runtime | `build/o2n-game.nso` is 1,244,151 bytes. The devkitA64 Docker build used patched `o2n-uam` `43e3240feb0a9a98` and `uam-kind = o2n`. |
+| Latest Fire Emblem lighting test | Switch 1 ran runtime `04ddfc483537d641` and recompiled shader pack `a14cf17a6ea2d87d`. Indoor SSAO and Obelisk Sanctuary lighting passed. Extended gameplay testing is pending. |
+| Prior Switch runtime (Plan A, v14) | `build/o2n-game.nso` was 1,235,873 bytes before the `0.1.4` bump. DBI MTP installed the v14 NSP for testing with the 256 px split RomFS and v13.2 `shaders.fix.pack`. |
 | Latest Switch Settings (scene AA and upscale) | `build/Ounce2NX.nro` is 2,823,092 bytes. GNU build ID `b0d8b7e101244407544ca3db0ef21d580eca37f8`. SHA-256 `aac9385da63a5bac81378a5bd55f579503835b1aa0cd3be35c35b9d89b9f1fb9`. Built in devkitA64 Docker. |
 | Prior Switch runtime (scene AA and upscale) | `build/o2n-game.nso` was 1,231,564 bytes. GNU build ID `dd457f5d62a67d6170863845ce8d8e9ad9e1bd08`. SHA-256 `e88450662bd7648771ff5335c6b1eed42fa2f5dc8859412cc59d082c058c3e49`. Built in devkitA64 Docker with `uam-kind = o2n`. |
 | Prior Switch runtime (v11) | `build/o2n-game.nso` is 1,218,618 bytes. GNU build ID `0917e44f347e3e63a2deb637df9a49185980e828`. SHA-256 `b0161407cf81f32b4e376dc53c441d82b98f0b16cdde859e93261a083adaa91b`. Built in devkitA64 Docker with `uam-kind = o2n`. |
@@ -56,6 +62,8 @@ GitHub links for checking remote status. [Repository](https://github.com/P4rfa1t
 | `97321ad`, `7cd1568` | Restrict `texture_size` mip cuts to power-of-two textures and top up failed-map reclaims with finalized-pool data |
 | `7aacf49`, `42aebed` | Add scene anti-aliasing and upscalers, KPKA and UE Pak shader extraction, and host tooling updates |
 | `26c0fdd`, `ce8a93a` | Add the tracked Fire Emblem profile and patches, then update the README and handoff |
+| `221d46e`, `e8a5d4d`, `6f7e4c8` | Add lazy physical backing and offline BNTX trimming, then bump the source version to `0.1.4` |
+| `7749df3`, `ca0583b` | Fix Maxwell signed multiply lowering and support attachmentless fragment image stores with cache writeback and boot readbacks |
 
 ## Recent runtime and wrapper changes (0270305, 1146fca)
 
@@ -160,7 +168,7 @@ The refreshed portable ZIP bundles the v11 NSO and NRO, the UCRT64 GUI and the p
 
 ## Switch 1 hardware status
 
-The December 9–10 reports cover *Fire Emblem: Fortune's Weave* with Update 1.1.1.
+The December 9–11 reports cover *Fire Emblem: Fortune's Weave* with Update 1.1.1.
 
 ### Verified on hardware
 
@@ -171,6 +179,7 @@ The December 9–10 reports cover *Fire Emblem: Fortune's Weave* with Update 1.1
 | Startup flash, build `3f0e7e8f5eb19f72` or later | The user confirmed the flash was gone. `window 1` reused the cached swapchain across a window reopen. |
 | Post-dialogue 147 MiB allocation failure | With per-game `texture_size = 512` in `settings.ini`, the runtime skipped 554 MiB of larger mip levels and returned 239 MiB. It loaded pools 463–486 and reached frame 2075 with 106 MiB free and zero failed maps. |
 | v13.2 `shaders.fix.pack` | Deployed to Switch 1, 754 entries and 29,850,632 bytes. Dynamic shadow-bias scaling (`1536 / textureSize(cascade0)`) eliminated black shadow-acne blotches at `Shadow map: 512` on hardware. The rebuilt non-black `spcf:perf` keeps clustered dynamic lights and local probes and skips only point and spot shadow-map taps. |
+| Indoor and dungeon SSAO lighting | Runtime `04ddfc483537d641` and recompiled shader pack `a14cf17a6ea2d87d` restored the lighting in Obelisk Sanctuary and the tested indoor scenes. |
 
 ### Perceived loading time
 
@@ -284,12 +293,10 @@ The tracked `37-jitter.ini` zeroes both components before their stores and proje
 
 ## Immediate next steps
 
-- Verify Plan A with the installed v14 NSP and repeat on the `v0.1.4`
-  rebuild. Keep Plan B's 256 px trimmed RomFS and the v13.2
-  `shaders.fix.pack` deployed for the combined test across new scenes and
-  dungeons. Record memory headroom, frame times, map seams and shadow
-  quality, including the chapter transition that exhausted memory in v11.
-- If dungeon corridors still look too dark, try a gentle ambient-light floor.
+- Continue extended gameplay on the verified lighting runtime and rebuilt
+  shaders with Plan B's 256 px trimmed RomFS. Record memory headroom, frame
+  times, map seams and shadow quality, including the chapter transition
+  that exhausted memory in v11.
 - If more RAM headroom is needed later, investigate trimming BNTX textures
   embedded in BFRES files.
 
@@ -431,6 +438,11 @@ on Switch 1 through DBI MTP. The existing `movies.pack` remains compatible.
 
 ## RG16F array image stores and vertex remainder
 
+`ca0583b` binds a null color target for attachmentless draws and writes back
+pending graphics image stores before dependent work. Its boot readbacks
+exercise fragment stores without attachments as well as four-layer RG16F
+stores, sampling and primitive IDs.
+
 Switch 1 read back all four layers in the B store, B sample and C primitive
 ID boot checks. The expected red half words now match the hardware's
 truncation. In the game, Deinterleave's four R32F layers contained -20000
@@ -445,9 +457,14 @@ passes and a different fragment image handle in slot 0. The image-store
 readback ran after writeback on the same queue. The temporary register and
 live array probes have been removed.
 
-Patched uam `43e3240feb0a9a98` fixes the source modifiers for signed products
-near a power of two. Recompiling the captured vertex module changed one bit
-in the DKSH. Existing shader packs need recompilation with that compiler.
+In `7749df3`, patched uam `43e3240feb0a9a98` keeps the sign on the full
+product and falls back to multiplication when `ISCADD` cannot encode both
+negations. Recompiling the captured vertex module changed one bit in the
+DKSH. The `changes.json` entry invalidates all cached modules because the
+optimizer can introduce the affected multiplication. Existing shader packs
+need recompilation with that compiler, including any active patch pack.
+`app/Makefile` tracks the patched compiler binary for embedded upscaler
+and image-store self-test shaders as well as the `uam-kind` stamp.
 Boot test D uses the same signed remainder path in a synthetic 12-vertex
 draw and verifies primitive IDs in all four layers.
 

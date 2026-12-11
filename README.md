@@ -24,10 +24,11 @@ Algorithm : MD5
 Hash      : 56909BB289AB5237A21241470E3A0293
 
 The profile in `games/fire-emblem-fortune-s-weave/` targets Update 1.1.1.
-The latest installed test build is v14. Newly packaged titles use the
-runtime version (`0.1.4`). Use ExeFS and RomFS from your own dump.
+The latest Switch 1 lighting test used the post-`v0.1.4` runtime and a
+recompiled shader pack. Newly packaged titles use the runtime version
+(`0.1.4`). Use ExeFS and RomFS from your own dump.
 
-### Current status (2026-12-10)
+### Current status (2026-12-11)
 
 - Earlier Switch 1 tests verified boot without a display flash, gameplay,
   dialogue, battles, the world map, console-language inheritance, and live
@@ -38,7 +39,12 @@ runtime version (`0.1.4`). Use ExeFS and RomFS from your own dump.
 - The v14 runtime, the 256 px trimmed RomFS image and the v13.2 shader
   fix pack were deployed to Switch 1. The shader fix eliminated black
   shadow-acne blotches at a 512 px shadow map size in hardware testing.
-  Combined gameplay verification across new scenes and dungeons is pending.
+- The corrected `o2n-uam` signed multiply and runtime support for
+  attachmentless fragment `imageStore` fixed indoor SSAO and dungeon
+  lighting in Switch 1 testing, including Obelisk Sanctuary. The runtime
+  writes back graphics image stores before dependent work and checks array
+  layers, primitive IDs and signed vertex remainders at boot.
+  Extended gameplay and memory verification are pending.
 
 ### What it takes
 
@@ -51,6 +57,8 @@ runtime version (`0.1.4`). Use ExeFS and RomFS from your own dump.
   directional light, clustered dynamic lights and local probes and skips
   point and spot shadow-map taps in deferred passes. Contact shadows can
   be disabled independently. `gpu_bind_cache = on` reduces repeated GPU binds.
+  Recompile existing packs with the updated `o2n-uam` and refresh or remove
+  an older `shaders.fix.pack` so it cannot override the rebuilt modules.
 - **Resolution and graphics.** The live-resolution hook adjusts the 3D
   scene between 640×360 and 960×540 before upscaling to 720p output.
   Shadow-map and character-shadow atlas sizes can be set separately.
