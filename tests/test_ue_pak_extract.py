@@ -1,5 +1,6 @@
 import concurrent.futures as cf
 import contextlib
+import hashlib
 import io
 from pathlib import Path
 import pickle
@@ -9,11 +10,16 @@ import tempfile
 from typing import NamedTuple
 import unittest
 from unittest import mock
+import zlib
 
 
 SHADERS = Path(__file__).resolve().parents[1] / "tools" / "shaders"
 sys.path.insert(0, str(SHADERS))
 import o2n_shextract as sx
+
+
+TEST_KEY = bytes(range(32))
+MISSING_KEY = sx.UE_AES_ERROR + "set ue_aes_key_file in local.ini (--ue-aes-key-file for the extractor)"
 
 
 class PakMember(NamedTuple):
@@ -22,6 +28,7 @@ class PakMember(NamedTuple):
     flags: int = 0xe0000000
     encoded_offset: int | None = None
     offset: int | None = None
+    block_size: int = 128
 
 
 class ShaderEntry(NamedTuple):
@@ -36,41 +43,79 @@ def fstring(value, wide=False):
     return struct.pack("<i", len(data) // width) + data
 
 
+def seal(data):
+    padded = data.ljust((len(data) + 15) & ~15, b"\0")
+    with sx.Aes(TEST_KEY) as aes:
+        return padded, aes.crypt(padded, decrypt=False)
+
+
 def pak(*members, version=11, encrypted=False, has_hash=True, has_directory=True):
     data, encoded = bytearray(), bytearray()
     directories = bytearray(struct.pack("<I", 2) + fstring("/Empty/") + struct.pack("<I", 0))
     directories += fstring("/Shaders/", wide=True) + struct.pack("<I", len(members))
-    for name, payload, flags, encoded_offset, offset in members:
+    for name, payload, flags, encoded_offset, offset, block_size in members:
         off = len(data) if offset is None else offset
         directories += fstring(name, wide=not name.isascii())
         directories += struct.pack("<i", len(encoded) if encoded_offset is None else encoded_offset)
-        encoded += struct.pack("<I", flags)
-        encoded += struct.pack("<I" if flags & 0x80000000 else "<Q", off)
-        encoded += struct.pack("<I" if flags & 0x20000000 else "<Q", len(payload))
         compression = (flags >> 23) & 0x3f
+        encrypted_entry = bool(flags & 0x400000)
+        if compression in (1, 3):
+            compress = zlib.compress if compression == 1 else sx._zstd.compress
+            blocks = [compress(payload[i:i + block_size]) for i in range(0, len(payload), block_size)]
+        elif compression:
+            blocks = [payload]
+        else:
+            blocks = []
         if compression:
-            encoded += struct.pack("<I" if flags & 0x40000000 else "<Q", len(payload))
-        data += struct.pack("<QQQI20sBI", 0, len(payload), len(payload), compression,
-                            b"E" * 20, bool(flags & 0x400000), 0)
-        data += payload
+            flags |= (len(blocks) << 6) | 0x3f
+        encoded += struct.pack("<I", flags)
+        if compression:
+            encoded += struct.pack("<I", block_size)
+        encoded += struct.pack("<I" if flags & 0x80000000 else "<Q", off)
+        encoded += struct.pack("<I" if flags & 0x40000000 else "<Q", len(payload))
+        stored = sum(map(len, blocks)) if compression else len(payload)
+        data += struct.pack("<QQQI20s", 0, stored, len(payload), compression, b"E" * 20)
+        if compression:
+            encoded += struct.pack("<I" if flags & 0x20000000 else "<Q", stored)
+            data += struct.pack("<I", len(blocks))
+            start = 0x35 + 4 + 16 * len(blocks)
+            stored_blocks = []
+            for block in blocks:
+                stored_block = seal(block)[1] if encrypted_entry else block
+                data += struct.pack("<QQ", start, start + len(block))
+                start += len(stored_block)
+                stored_blocks.append(stored_block)
+            if len(blocks) > 1 or encrypted_entry:
+                encoded += b"".join(struct.pack("<I", len(block)) for block in blocks)
+            stored_payload = b"".join(stored_blocks)
+        else:
+            stored_payload = seal(payload)[1] if encrypted_entry else payload
+        data += struct.pack("<BI", encrypted_entry, block_size if compression else 0)
+        data += stored_payload
     hash_off = len(data)
+    path_hash = struct.pack("<I", 0)
     if has_hash:
-        data += b"test path hash index"
+        path_hash, stored_hash = seal(path_hash) if encrypted else (path_hash, path_hash)
+        data += stored_hash
     directory_off = len(data)
-    data += directories
+    directories, stored_directory = seal(directories) if encrypted else (directories, directories)
+    data += stored_directory
     index_off = len(data)
     index = fstring("../../../Test/", wide=True)
     index += struct.pack("<IQI", len(members), 123, has_hash)
     if has_hash:
-        index += struct.pack("<QQ20s", hash_off, directory_off - hash_off, b"H" * 20)
+        index += struct.pack("<QQ20s", hash_off, len(path_hash), hashlib.sha1(path_hash).digest())
     index += struct.pack("<I", has_directory)
     if has_directory:
-        index += struct.pack("<QQ20sI", directory_off, len(directories), b"D" * 20, len(encoded))
-        index += encoded
+        index += struct.pack("<QQ20sI", directory_off, len(directories), hashlib.sha1(directories).digest(),
+                             len(encoded))
+        index += encoded + struct.pack("<I", 0)
+    index, stored_index = seal(index) if encrypted else (index, index)
     footer = (bytes(16) + bytes([encrypted])
-              + struct.pack("<IIQQ20s", 0x5a6f12e1, version, index_off, len(index), b"I" * 20)
-              + b"Zlib".ljust(32, b"\0") + b"Oodle".ljust(32, b"\0") + bytes(96))
-    return bytes(data + index + footer)
+              + struct.pack("<IIQQ20s", 0x5a6f12e1, version, index_off, len(index), hashlib.sha1(index).digest())
+              + b"Zlib".ljust(32, b"\0") + b"Oodle".ljust(32, b"\0")
+              + b"Zstd".ljust(32, b"\0") + bytes(64))
+    return bytes(data + stored_index + footer)
 
 
 def shader_archive(*entries, version=2):
@@ -110,6 +155,35 @@ def compressed(data):
     return ShaderEntry(raw, len(data) + 37)
 
 
+def inline_row(entry, frequency):
+    data, raw_size, _ = entry
+    return (hashlib.sha1(data).digest() + struct.pack("<I", len(data)) + data +
+            struct.pack("<IB", len(data) if raw_size is None else raw_size, frequency))
+
+
+def iostore(export, other, block_size=128):
+    # Offsets are big endian and begin partway through the first block.
+    prefix = b"header"
+    logical = prefix + export
+    second = (len(logical) + block_size - 1) // block_size * block_size
+    logical = logical.ljust(second, b"\0") + other
+    ids = bytes(11) + b"\x02" + bytes(11) + b"\x03"
+    offsets = b"".join(n.to_bytes(5, "big") for n in (len(prefix), len(export), second, len(other)))
+    ucas, blocks = bytearray(), bytearray()
+    for i in range(0, len(logical), block_size):
+        raw = logical[i:i + block_size]
+        method = int(i > 0)
+        stored = zlib.compress(raw) if method else raw
+        blocks += (len(ucas).to_bytes(5, "little") + len(stored).to_bytes(3, "little") +
+                   len(raw).to_bytes(3, "little") + bytes([method]))
+        ucas += seal(stored)[1]
+    _, directory = seal(fstring("../../../Test/") + struct.pack("<III", 0, 0, 0))
+    header = sx.IOSTORE_HEADER.pack(sx.IOSTORE_MAGIC, 3, 144, 2, len(blocks) // 12, 12,
+                                    1, 32, block_size, len(directory), 1, 0, bytes(16), 0x0b, (1 << 64) - 1)
+    toc = header.ljust(144, b"\0") + ids + offsets + blocks + b"Zlib".ljust(32, b"\0") + directory
+    return toc, ucas
+
+
 def glslc(*pairs):
     header = bytearray(0xa8 + 0x98 * len(pairs))
     header[:4] = b"\x91\x68\x86\x19"
@@ -138,17 +212,125 @@ def bnsh(pair):
 
 
 class UePakExtractionTests(unittest.TestCase):
-    def scan(self, archive):
+    def scan(self, archive, key=None):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "test.PAK"
             path.write_bytes(archive)
             part = Path(tmp) / "part.bin"
+            key_file = Path(tmp) / "fixture.keys" if key is not None else None
+            if key_file is not None:
+                key_file.write_bytes(key)
             found = sx.Found(part)
             try:
-                sx.scan_one(path, "/test.PAK", len(archive), found)
+                sx.scan_one(path, "/test.PAK", len(archive), found, key_file)
             finally:
                 found.close()
             return found, part.read_bytes() if part.exists() else b""
+
+    def test_native_aes_known_answer_and_local_key_file(self):
+        plain = bytes.fromhex("00112233445566778899aabbccddeeff")
+        cipher = bytes.fromhex("8ea2b7ca516745bfeafc49904b496089")
+        with sx.Aes(TEST_KEY) as aes:
+            self.assertEqual(aes.crypt(cipher * 2), plain * 2)
+            self.assertEqual(aes.crypt(plain, decrypt=False), cipher)
+            self.assertEqual(aes.crypt(cipher), plain)
+        with tempfile.TemporaryDirectory() as tmp:
+            ini = Path(tmp) / "local.ini"
+            key_path = Path(tmp) / "fixture.keys"
+            ini.write_text("# profile\nue_aes_key_file = fixture.keys # synthetic only\n", encoding="utf-8")
+            key_path.write_text("0x" + TEST_KEY.hex() + "\n", encoding="ascii")
+            self.assertEqual(sx.read_key(sx.key_file_from_ini(ini)), TEST_KEY)
+            key_path.write_bytes(b"invalid")
+            with self.assertRaisesRegex(ValueError, "32 raw bytes or 64 hex digits"):
+                sx.read_key(key_path)
+
+    def test_encrypted_v11_global_cache_inline_rows(self):
+        vs, ps, ray = shader("vs", 32), shader("ps", 33), shader("cs", 34)
+        vs_row = inline_row(compressed(lslgs("vs", vs)), 0)
+        ps_row = inline_row(ShaderEntry(lslgs("ps", ps)), 3)
+        ray_row = inline_row(compressed(lslgs("cs", ray)), 8)
+        data = struct.pack("<I", 1) + vs_row + struct.pack("<I", 2) + ps_row + ray_row
+        for flags in (0xe0400000, 0xe0c00000, 0xe1c00000):
+            if flags == 0xe1c00000 and sx._zstd is None:
+                continue
+            with self.subTest(flags=flags):
+                archive = pak(PakMember("Engine/GlobalShaderCache-Test.bin", data, flags), encrypted=True)
+                found, part = self.scan(archive, TEST_KEY)
+                self.assertEqual(part, b"".join(vs + ps))
+                self.assertEqual(found.skipped, {"Unreal shader frequency 8 (ray hit group, unsupported)": 1})
+                missing, part = self.scan(archive)
+                self.assertEqual((missing.skipped, part), ({MISSING_KEY: 1}, b""))
+                wrong, part = self.scan(archive, bytes(32))
+                self.assertEqual(part, b"")
+                self.assertEqual(wrong.skipped, {
+                    sx.UE_AES_ERROR + "PAK primary index SHA-1 mismatch. Check the key and dump.": 1})
+        archive = pak(PakMember("inline.ushaderbytecode", data))
+        found, part = self.scan(archive)
+        self.assertEqual(part, b"".join(vs + ps))
+
+    def test_encrypted_secondary_index_hashes(self):
+        raw = lslgs("vs", shader("vs", 42))
+        archive = pak(PakMember("GlobalShaderCache.bin", inline_row(ShaderEntry(raw), 0)), encrypted=True)
+        magic = sx.ue_pak_magic(archive)
+        primary, size = struct.unpack_from("<QQ", archive, magic + 8)
+        with sx.Aes(TEST_KEY) as aes:
+            index = aes.crypt(archive[primary:primary + size])
+        path_hash = len(fstring("../../../Test/", wide=True)) + 16
+        for field, section in ((path_hash, "path-hash"), (path_hash + 40, "directory")):
+            with self.subTest(section=section):
+                offset = struct.unpack_from("<Q", index, field)[0]
+                damaged = bytearray(archive)
+                damaged[offset] ^= 1
+                found, part = self.scan(damaged, TEST_KEY)
+                self.assertEqual(part, b"")
+                self.assertEqual(found.skipped, {
+                    sx.UE_AES_ERROR + "PAK %s index SHA-1 mismatch. Check the key and dump." % section: 1})
+
+    def test_iostore_streams_only_type_two_and_pairs_once(self):
+        vs, cs, ignored = shader("vs", 43), shader("cs", 44), shader("ps", 45)
+        row = inline_row(compressed(lslgs("vs", vs)), 0)
+        fake = b"\xffLSLGS" + bytes(18)
+        export = bytes(100) + row + fake + inline_row(ShaderEntry(lslgs("cs", cs)), 5) + row
+        other = inline_row(ShaderEntry(lslgs("ps", ignored)), 3) + bnsh(ignored)
+        toc, ucas = iostore(export, other)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            romfs, exefs = root / "romfs", root / "exefs"
+            romfs.mkdir()
+            exefs.mkdir()
+            (romfs / "test.UTOC").write_bytes(toc)
+            (romfs / "test.ucas").write_bytes(ucas)
+            (exefs / "main").write_bytes(b"NSO0" + bytes(0xfc))
+            key_path = root / "fixture.keys"
+            key_path.write_bytes(TEST_KEY)
+            with mock.patch.object(sx, "INLINE_WINDOW", 64):
+                files = sx.romfs_files(romfs)
+                jobs = list(sx.romfs_jobs(files, (), 1, {}))
+                self.assertEqual(len(jobs), 1)
+                self.assertEqual(len(jobs[0].companions), 1)
+                self.assertEqual(Path(jobs[0].companions[0]).read_bytes(), ucas)
+                for name, key, expected in (("ok", key_path, None), ("missing", None, MISSING_KEY),
+                                            ("wrong", root / "wrong.keys",
+                                             sx.UE_AES_ERROR + "invalid IoStore directory. Check the key and dump.")):
+                    with self.subTest(name=name):
+                        (root / "wrong.keys").write_bytes(bytes(32))
+                        part = root / name
+                        records, _, _ = sx.scan_task(sx.ScanTask(tuple(jobs), part, len(ucas)), (), key)
+                        _, _, index, skipped = records[0]
+                        if expected is None:
+                            self.assertEqual(part.read_bytes(), b"".join(vs + cs))
+                            self.assertEqual(set(index), {sx.shader_key(*vs), sx.shader_key(*cs)})
+                            self.assertEqual(skipped, {})
+                        else:
+                            self.assertEqual((index, skipped), ({}, {expected: 1}))
+                argv = ["o2n_shextract.py", "-j", "1", "--ue-aes-key-file", str(key_path),
+                        str(exefs), str(romfs), str(root / "extract")]
+                with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), \
+                        mock.patch.object(sx.cf, "ProcessPoolExecutor", cf.ThreadPoolExecutor):
+                    sx.main()
+                rows = (root / "extract/shaders.tsv").read_text().splitlines()
+                self.assertEqual(len(rows), 3)
+                self.assertTrue(all(".UTOC#export[0]@" in row for row in rows[1:]))
 
     def test_v11_directory_and_v2_raw_and_lz4_stages(self):
         stages = ("vs", "ps", "cs", "gs", "hs", "ds")
@@ -190,7 +372,7 @@ class UePakExtractionTests(unittest.TestCase):
 
     def test_pak_level_skips(self):
         member = PakMember("test.ushaderbytecode", shader_archive(ShaderEntry(bnsh(shader("cs", 0)))))
-        for options, reason in (({"encrypted": True}, "encrypted Unreal pak index"),
+        for options, reason in (({"encrypted": True}, MISSING_KEY),
                                 ({"version": 7}, "unsupported Unreal pak version 7"),
                                 ({"version": 12}, "unsupported Unreal pak version 12"),
                                 ({"has_directory": False}, "Unreal pak has no directory index")):
@@ -216,8 +398,7 @@ class UePakExtractionTests(unittest.TestCase):
                       PakMember("outside.ushaderbytecode", valid, offset=1 << 40, flags=0),
                       PakMember("good.ushaderbytecode", valid))
         found, part = self.scan(archive)
-        self.assertEqual(found.skipped, {"encrypted Unreal pak shader archive": 1,
-                                         "unsupported Unreal pak shader archive compression 1": 1,
+        self.assertEqual(found.skipped, {MISSING_KEY: 1,
                                          "unsupported Unreal pak shader archive compression 2": 1,
                                          "unsupported Unreal shader archive version 1": 1,
                                          "truncated Unreal table": 1,
@@ -235,6 +416,8 @@ class UePakExtractionTests(unittest.TestCase):
         di_off = index + len(fstring("../../../Test/", wide=True)) + 16 + 36 + 4
         struct.pack_into("<Q", bad_directory, di_off, 1 << 40)
         struct.pack_into("<i", archive, index, -0x7fffffff)
+        for modified in (archive, bad_directory):
+            modified[magic + 24:magic + 44] = hashlib.sha1(modified[index:magic - 17]).digest()
         for broken, reason in ((archive, "truncated Unreal table"),
                                (outside, "Unreal pak primary index outside the file"),
                                (bad_directory, "Unreal pak directory index outside the file")):
@@ -296,7 +479,7 @@ class UePakExtractionTests(unittest.TestCase):
             for name in ("shaders.tsv", "programs.tsv", "summary.txt", "parts/1.bin"):
                 self.assertEqual((root / "1" / name).read_bytes(), (root / "3" / name).read_bytes(), name)
             self.assertEqual((root / "3/parts/1.bin").read_bytes(), b"".join(vs + ps + cs))
-            self.assertIn("1 encrypted Unreal pak shader archive", (root / "3/summary.txt").read_text())
+            self.assertIn("1 " + MISSING_KEY, (root / "3/summary.txt").read_text())
 
 
 if __name__ == "__main__":

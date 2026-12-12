@@ -43,7 +43,7 @@ TITLE_KEYS = ("name", "folder", "title_id", "version", "author", "display_versio
 # Only in local.ini of a profile folder: paths on this machine, the
 # handheld clocks asked for on this console (game.ini's handheld_clocks) and
 # how the movies are re-encoded (the desktop app's Movies row).
-PATH_KEYS = ("exefs", "icon", "shader_pack", "movie_pack")
+PATH_KEYS = ("exefs", "icon", "shader_pack", "movie_pack", "ue_aes_key_file")
 CLOCKS = ("retail", "memory_1600", "system")  # the first is the default
 MOVIE_DEFAULTS = {"movie_size": "1280x720", "movie_fps": "30"}
 MOVIE_MAX = (1280, 720)  # the largest movie_size (o2n_movies.py --max)
@@ -240,7 +240,7 @@ def lines(path, version=None):
                 raise ProfileError("%s: %s does not go in %s, which holds only this machine's "
                                    "paths and choices (%s)" % (at, k, LOCAL_NAME,
                                                                ", ".join(LOCAL_KEYS)))
-            if kind in ("title", "patches") and k in LOCAL_KEYS:
+            if (kind in ("title", "patches") and k in LOCAL_KEYS) or (kind != "local" and k == "ue_aes_key_file"):
                 raise ProfileError("%s: %s is %s: put it in %s next to %s (git-ignored)" %
                                    (at, k, "a path on this machine" if k in PATH_KEYS
                                     else "a choice for this console", LOCAL_NAME, PROFILE_NAME))

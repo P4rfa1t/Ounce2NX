@@ -25,6 +25,10 @@
 # Uploaded by push-game, push-sbuf and push-fix.
 # shader_pack = /path/to/shaders.pack
 
+# For Unreal games with encrypted PAK or IoStore files, the private AES-256
+# key file (raw 32 bytes or 64 hexadecimal digits). Only put its path here.
+# ue_aes_key_file = /path/to/unreal.keys
+
 # The clocks the runtime asks for in handheld mode, written to game.ini:
 # retail (the default: CPU 1020, GPU 460.8, memory 1331.2 MHz, the fastest
 # a Switch game can ask for), memory_1600 (the same with memory at 1600 MHz;

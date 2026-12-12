@@ -1,6 +1,8 @@
 """Finds every NVN2 shader in a Switch 2 dump: the first step of a shader pack.
 
-usage: o2n_shextract.py [-j N] [--nro <file>]... <exefs dir> <romfs dir> <out dir>
+usage: o2n_shextract.py [-j N] [--nro <file>]... [--ue-aes-key-file FILE]
+                       [--ue-local-ini FILE]
+                       <exefs dir> <romfs dir> <out dir>
 
 Every <build ID>.nro in the modules folder next to <exefs dir> (where
 scripts/sdftp.py pull-modules puts the modules the runtime saved on the
@@ -31,9 +33,10 @@ Where the shaders are looked for:
     G2S containers and system resources in the entries;
   - Capcom RE Engine .pak archives (KPKA v4.x): NVN2 control and code sections
     in SDF\\0 entries, and GLSLC outputs and BNSH files in archive entries;
-  - Unreal Engine .pak archives (v11): LSLGS* NVN2, GLSLC and BNSH shaders in
-    unencrypted, uncompressed v2 .ushaderbytecode members with raw or LZ4
-    shader entries;
+  - Unreal Engine .pak archives (v11): v2 .ushaderbytecode and inline shader
+    maps in GlobalShaderCache and .ushaderbytecode members;
+  - Unreal Engine 4.27 IoStore v3: inline shader maps in type-2 export bundles
+    streamed from .utoc/.ucas pairs. Encrypted archives use a local AES key file;
   - LINKDATA archives (LD_*.BIN beside LI_*.IDX, DATA1.bin beside DATA0.bin,
     LINKDATA.BIN beside LINKDATA.IDX): each entry, read as above;
   - each module the game loads with nn::ro (--nro, or the modules folder
@@ -58,6 +61,7 @@ shader-tools): without the lz4 module, LZ4 data is decoded in Python, slowly.
 """
 import collections
 import concurrent.futures as cf
+from contextlib import ExitStack
 import functools
 import hashlib
 import mmap
@@ -74,10 +78,11 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "host")]
 import o2n_cra  # noqa: E402
+from o2n_ue_aes import Aes, UE_AES_ERROR, key_file_from_ini, read_key  # noqa: E402
 import o2n_zbic  # noqa: E402
 
 # Bump when extraction changes its output format, keys or bytes.
-EXTRACT_FORMAT = 3
+EXTRACT_FORMAT = 4
 IDRK_SPLIT_MIN_BYTES = 64 << 20
 KPKA_SPLIT_MIN_BYTES = 64 << 20
 UE_PAK_SPLIT_MIN_BYTES = 64 << 20
@@ -100,6 +105,9 @@ KPKA_HEADER = struct.Struct("<4sBBHII")
 KPKA_ENTRY = struct.Struct("<IIQQQQQ")
 UE_PAK_MAGIC = b"\xe1\x12\x6f\x5a"
 UE_SHADER_ENTRY = struct.Struct("<QIIB")
+IOSTORE_MAGIC = b"-==--==--==--==-"
+IOSTORE_HEADER = struct.Struct("<16sB3x9IQ16sB7xQ")
+IOSTORE_EXPORT_BUNDLE = 2
 SHN_MAGIC = b"SHN!"
 NVN2_VERSION = 0xC9
 NVN2_CTL_MAGIC = CTL_MAGIC + struct.pack("<I", NVN2_VERSION)
@@ -126,6 +134,8 @@ def _lz4_py(src, size):
                 lit += b
                 if b != 255:
                     break
+        if i + lit > n or len(out) + lit > size:
+            raise ValueError("invalid LZ4 literal length")
         out += src[i:i + lit]
         i += lit
         if i >= n:
@@ -141,15 +151,15 @@ def _lz4_py(src, size):
                 if b != 255:
                     break
         ml += 4
+        if not 0 < off <= len(out) or len(out) + ml > size:
+            raise ValueError("invalid LZ4 match")
         start = len(out) - off
         if off >= ml:
             out += out[start:start + ml]
         else:
             for k in range(ml):
                 out.append(out[start + k])
-        if len(out) > size:
-            break
-    return bytes(out[:size])
+    return bytes(out)
 
 
 try:
@@ -482,7 +492,10 @@ class UeReader:
         (size,) = self.unpack("<i")
         encoding = "utf-16-le" if size < 0 else "utf-8"
         start = self.skip(-2 * size if size < 0 else size)
-        return self.data[start:self.pos].decode(encoding).removesuffix("\0")
+        value = self.data[start:self.pos].decode(encoding)
+        if size and not value.endswith("\0"):
+            raise ValueError("unterminated Unreal string")
+        return value.removesuffix("\0")
 
 
 class UeShaderArchive(NamedTuple):
@@ -491,6 +504,15 @@ class UeShaderArchive(NamedTuple):
     count: int
     payload: int
     end: int
+
+
+class UePakMember(NamedTuple):
+    name: str
+    method: str
+    encrypted: bool
+    size: int
+    block_size: int
+    blocks: tuple
 
 
 def ue_pak_magic(d):
@@ -513,31 +535,111 @@ def ue_shader_archive(d, start, end, name):
     return UeShaderArchive(name, table, count, r.pos, end)
 
 
-def ue_pak_archives(d, magic):
+def aes_aligned(size):
+    return (size + 15) & ~15
+
+
+def ue_index(d, bounds, limit, kind, encrypted, key_file):
+    off, size, digest = bounds
+    if off + size > limit:
+        raise ValueError("Unreal pak %s index outside the file" % kind)
+    data = d[off:off + size]
+    if encrypted:
+        with Aes(read_key(key_file)) as aes:
+            data = aes.crypt(data)
+    if hashlib.sha1(data).digest() != digest:
+        if encrypted:
+            raise ValueError(UE_AES_ERROR + "PAK %s index SHA-1 mismatch. Check the key and dump." % kind)
+        raise ValueError("Unreal pak %s index SHA-1 mismatch" % kind)
+    return data
+
+
+def ue_pak_header(r):
+    off, stored, size, method, _ = r.unpack("<QQQI20s")
+    blocks = ()
+    if method:
+        (count,) = r.unpack("<I")
+        table = r.skip(count * 16)
+        blocks = tuple(struct.unpack_from("<QQ", r.data, i) for i in range(table, r.pos, 16))
+    flags, block_size = r.unpack("<BI")
+    return off, stored, size, method, blocks, flags, block_size
+
+
+def ue_pak_member(d, off, size, method, encrypted, methods, limit, name, key_file):
+    if method and (method > len(methods) or methods[method - 1] not in (b"zlib", b"zstd")):
+        raise ValueError("unsupported Unreal pak shader archive compression %d" % method)
+    if encrypted and not key_file:
+        read_key(key_file)
+    if off + 0x35 > limit:
+        raise ValueError("Unreal pak shader archive outside the data area")
+    r = UeReader(d, off, limit)
+    _, stored, raw, header_method, blocks, flags, block_size = ue_pak_header(r)
+    if raw != size or header_method != method or bool(flags & 1) != encrypted:
+        raise ValueError("Unreal pak shader member and index disagree")
+    if flags & 2:
+        return None
+    if method:
+        if (not blocks or (len(blocks) > 1 and
+                           (not block_size or (size + block_size - 1) // block_size != len(blocks)))):
+            raise ValueError("invalid Unreal pak shader compression blocks")
+        blocks = tuple((off + start, end - start) for start, end in blocks)
+    else:
+        if stored != size:
+            raise ValueError("Unreal pak uncompressed shader member size mismatch")
+        blocks = ((r.pos, size),)
+    end = r.pos
+    for start, length in blocks:
+        if length < 0 or start < end or start + (aes_aligned(length) if encrypted else length) > limit:
+            raise ValueError("Unreal pak shader archive outside the data area")
+        end = start + (aes_aligned(length) if encrypted else length)
+    if not encrypted and not method and "globalshadercache" not in name.lower():
+        start = r.pos
+        try:
+            return ue_shader_archive(d, start, start + size, name)
+        except ValueError:
+            if d.find(b"LSLGS", start, start + size) < 0:
+                raise
+    return UePakMember(name, methods[method - 1].decode("ascii") if method else "",
+                       encrypted, size, size if len(blocks) == 1 else block_size, blocks)
+
+
+def ue_pak_archives(d, magic, key_file=None):
     """Yield shader archive locations or skip reasons in directory order."""
     footer = UeReader(d, magic + 4, len(d))
     (version,) = footer.unpack("<I")
     if not 8 <= version <= 11:
         raise ValueError("unsupported Unreal pak version %d" % version)
-    if d[magic - 1]:
-        raise ValueError("encrypted Unreal pak index")
-    idx_off, idx_size, _ = footer.unpack("<QQ20s")
-    if idx_off + idx_size > magic - 1:
-        raise ValueError("Unreal pak primary index outside the file")
-    index = UeReader(d, idx_off, idx_off + idx_size)
+    encrypted = bool(d[magic - 1])
+    primary = footer.unpack("<QQ20s")
+    if version == 9:
+        footer.skip(1)  # frozen-index flag
+    methods = tuple(d[i:i + 32].split(b"\0", 1)[0].lower()
+                    for i in range(footer.pos, len(d) - 31, 32))
+    primary_data = ue_index(d, primary, magic - 1, "primary", encrypted, key_file)
+    index = UeReader(primary_data, 0, len(primary_data))
     index.fstring()  # mount point
-    _, _, has_hash = index.unpack("<IQI")
+    file_count, _, has_hash = index.unpack("<IQI")
+    limit = primary[0]
     if has_hash:
-        index.skip(36)
+        path_hash = index.unpack("<QQ20s")
+        ue_index(d, path_hash, magic - 1, "path-hash", encrypted, key_file)
+        limit = min(limit, path_hash[0])
     (has_directory,) = index.unpack("<I")
     if not has_directory:
+        if not file_count:
+            return
         raise ValueError("Unreal pak has no directory index")
-    di_off, di_size, _ = index.unpack("<QQ20s")
+    directory_index = index.unpack("<QQ20s")
     (encoded_size,) = index.unpack("<I")
     encoded = index.skip(encoded_size)
-    if di_off + di_size > magic - 1:
-        raise ValueError("Unreal pak directory index outside the file")
-    directories = UeReader(d, di_off, di_off + di_size)
+    non_encoded = []
+    if index.end - index.pos >= 4:
+        (count,) = index.unpack("<I")
+        for _ in range(count):
+            non_encoded.append(ue_pak_header(index))
+    directory_data = ue_index(d, directory_index, magic - 1, "directory", encrypted, key_file)
+    directories = UeReader(directory_data, 0, len(directory_data))
+    limit = min(limit, directory_index[0])
     (dir_count,) = directories.unpack("<I")
     for _ in range(dir_count):
         directory = directories.fstring()
@@ -545,24 +647,30 @@ def ue_pak_archives(d, magic):
         for _ in range(files):
             name = directories.fstring()
             (eoff,) = directories.unpack("<i")
-            if eoff < 0 or not name.lower().endswith(".ushaderbytecode"):
+            lower = name.lower()
+            if not (lower.endswith(".ushaderbytecode") or "globalshadercache" in lower):
                 continue
             try:
-                entry = UeReader(d, encoded + eoff, encoded + encoded_size)
-                (flags,) = entry.unpack("<I")
-                comp = (flags >> 23) & 0x3f
-                (off,) = entry.unpack("<I" if flags & (1 << 31) else "<Q")
-                (size,) = entry.unpack("<I" if flags & (1 << 29) else "<Q")
-                if comp:
-                    entry.unpack("<I" if flags & (1 << 30) else "<Q")  # compressed size
-                if flags & (1 << 22):
-                    raise ValueError("encrypted Unreal pak shader archive")
-                if comp:
-                    raise ValueError("unsupported Unreal pak shader archive compression %d" % comp)
-                start = off + 0x35  # inline FPakEntry header for uncompressed data
-                if start + size > magic - 1:
-                    raise ValueError("Unreal pak shader archive outside the data area")
-                yield ue_shader_archive(d, start, start + size, directory + name)
+                if eoff < 0:
+                    if -eoff > len(non_encoded):
+                        continue  # deleted or pruned directory entry
+                    off, _, size, method, _, flags, _ = non_encoded[-eoff - 1]
+                    if flags & 2:
+                        continue
+                    is_encrypted = bool(flags & 1)
+                else:
+                    entry = UeReader(primary_data, encoded + eoff, encoded + encoded_size)
+                    (flags,) = entry.unpack("<I")
+                    if flags & 0x3f == 0x3f:
+                        entry.skip(4)  # explicit block size
+                    method = (flags >> 23) & 0x3f
+                    (off,) = entry.unpack("<I" if flags & (1 << 31) else "<Q")
+                    (size,) = entry.unpack("<I" if flags & (1 << 30) else "<Q")
+                    is_encrypted = bool(flags & (1 << 22))
+                member = ue_pak_member(d, off, size, method, is_encrypted, methods,
+                                       limit, directory + name, key_file)
+                if member is not None:
+                    yield member
             except ValueError as e:
                 yield str(e)
 
@@ -571,6 +679,8 @@ def ue_shader_weights(d, archives):
     for archive in archives:
         if isinstance(archive, str):
             yield 0  # One slot keeps this skip in directory order across ranges.
+        elif isinstance(archive, UePakMember):
+            yield archive.size
         else:
             end = archive.table + archive.count * UE_SHADER_ENTRY.size
             for at in range(archive.table, end, UE_SHADER_ENTRY.size):
@@ -578,7 +688,7 @@ def ue_shader_weights(d, archives):
                 yield max(stored, unpacked)
 
 
-def ue_pak_ranges(path, size, workers):
+def ue_pak_ranges(path, size, workers, key_file=None):
     """Split large paks by shader entry, carrying only table locations to workers."""
     if workers < 2 or size < UE_PAK_SPLIT_MIN_BYTES or not size:
         return (), ()
@@ -587,15 +697,15 @@ def ue_pak_ranges(path, size, workers):
         if magic < 0:
             return (), ()
         try:
-            archives = tuple(ue_pak_archives(d, magic))
+            archives = tuple(ue_pak_archives(d, magic, key_file))
         except ValueError:
             return (), ()  # The scan job reports the skip once.
         ranges = weighted_ranges(list(ue_shader_weights(d, archives)), workers)
     return (ranges, archives) if ranges else ((), ())
 
 
-def lslgs_shader(d, label, found):
-    """LSLGS* stores length-prefixed code and control sections in that order."""
+def lslgs_bounds(d):
+    """Find the length-prefixed code and control sections in an LSLGS shader."""
     pos = d.find(NVN2_CTL_MAGIC, 4)
     while 0 <= pos <= len(d) - KEY_CTL:
         (ctl_len,) = struct.unpack_from("<I", d, pos + 0x30)
@@ -604,10 +714,162 @@ def lslgs_shader(d, label, found):
         if (KEY_CTL <= ctl_len <= len(d) - pos and code_start >= 4 and
                 struct.unpack_from("<I", d, pos - 4)[0] == ctl_len and
                 struct.unpack_from("<I", d, code_start - 4)[0] == code_len):
-            found.add(label, d[pos:pos + ctl_len], d[code_start:pos - 4])
-            return
+            return pos, ctl_len, code_start
         pos = d.find(NVN2_CTL_MAGIC, pos + len(NVN2_CTL_MAGIC))
-    found.skipped["invalid LSLGS shader bounds"] += 1
+    return None
+
+
+def lslgs_shader(d, label, found):
+    bounds = lslgs_bounds(d)
+    if bounds is None:
+        found.skipped["invalid LSLGS shader bounds"] += 1
+    else:
+        pos, ctl_len, code_start = bounds
+        found.add(label, d[pos:pos + ctl_len], d[code_start:pos - 4])
+
+
+MAX_INLINE_SHADER = 16 << 20
+# Long LZ4 literal lengths have one extension byte for every 255 bytes.
+INLINE_PREFIX = 4 + 1 + 1 + MAX_INLINE_SHADER // 255
+INLINE_WINDOW = 1 << 20
+UE_SHADER_FREQUENCIES = ("vertex", "hull", "domain", "pixel", "geometry", "compute",
+                         "ray generation", "ray miss", "ray hit group", "ray callable")
+
+
+def inline_prefixes(d, marker):
+    yield marker  # Uncompressed bytecode.
+    if marker and 5 <= d[marker - 1] >> 4 < 15:
+        yield marker - 1
+    if marker >= 2 and d[marker - 1] < 255:
+        pos = marker - 2
+        while pos >= 4 and d[pos] == 255:
+            yield pos
+            pos -= 1
+        if pos >= 4 and d[pos] >> 4 == 15:
+            yield pos
+
+
+def inline_record(d, marker, final):
+    """Identify a shader-map row by its literal LSLGS prefix and paired sizes.
+
+    The same row occurs in counted global maps and in maps embedded in export
+    payloads. The 20-byte hash is opaque. Validate each row independently of
+    the surrounding export serialization.
+    """
+    pending = False
+    for start in inline_prefixes(d, marker):
+        if start < 24:  # 20-byte hash, then the stored byte count.
+            continue
+        (size,) = struct.unpack_from("<I", d, start - 4)
+        end = start + size
+        if not marker + 5 <= end or size > MAX_INLINE_SHADER:
+            continue
+        if end + 5 > len(d):
+            pending = not final
+            continue
+        raw_size, frequency = struct.unpack_from("<IB", d, end)
+        if not 0 <= frequency < len(UE_SHADER_FREQUENCIES):
+            continue
+        if start == marker:
+            if raw_size != size:
+                continue
+            bytecode = d[start:end]
+        else:
+            if not size < raw_size <= MAX_INLINE_SHADER:
+                continue
+            try:
+                bytecode = lz4_block(d[start:end], raw_size)
+            except Exception:
+                # The native and Python LZ4 decoders raise different types.
+                continue
+            if len(bytecode) != raw_size:
+                continue
+        if bytecode.startswith(b"LSLGS") and (bounds := lslgs_bounds(bytecode)) is not None:
+            return (end + 5, frequency, bytecode, bounds), False
+    return None, pending
+
+
+class InlineShaders:
+    """Scan a byte stream without retaining the complete member or export bundle."""
+
+    def __init__(self, source, found):
+        self.source, self.found = source, found
+        self.data = bytearray()
+        self.cursor = self.offset = 0
+
+    def feed(self, data, *, final=False):
+        self.data.extend(data)
+        if not final and len(self.data) - self.cursor < INLINE_WINDOW:
+            return
+        while True:
+            marker = self.data.find(b"LSLGS", self.cursor)
+            if marker < 0:
+                self.cursor = max(self.cursor, len(self.data) - 4)
+                break
+            row, pending = inline_record(self.data, marker, final)
+            if pending:
+                self.cursor = marker
+                break
+            self.cursor = marker + 5
+            if row is None:
+                continue
+            self.cursor, frequency, bytecode, (ctl, ctl_len, code) = row
+            if frequency >= 6:
+                self.found.skipped["Unreal shader frequency %d (%s, unsupported)" %
+                                   (frequency, UE_SHADER_FREQUENCIES[frequency])] += 1
+            else:
+                where = "%s@0x%x" % (self.source, self.offset + marker)
+                self.found.add(where, bytecode[ctl:ctl + ctl_len], bytecode[code:ctl - 4])
+        discard = max(0, self.cursor - INLINE_PREFIX - 24)
+        if discard:
+            del self.data[:discard]
+            self.offset += discard
+            self.cursor -= discard
+
+
+def ue_inflate(data, method, size):
+    if method == "zlib":
+        z = zlib.decompressobj()
+        data = z.decompress(data, size + 1)
+        if not z.eof or z.unused_data:
+            raise ValueError("invalid Unreal Zlib block")
+    elif method == "zstd":
+        if _zstd is None:
+            raise ValueError("Unreal Zstd block needs Python 3.14 or backports.zstd")
+        z = _zstd.ZstdDecompressor()
+        try:
+            data = z.decompress(data, size + 1)
+        except _zstd.ZstdError:
+            raise ValueError("invalid Unreal Zstd block") from None
+        if not z.eof or z.unused_data:
+            raise ValueError("invalid Unreal Zstd block")
+    if len(data) != size:
+        raise ValueError("Unreal compression block size mismatch")
+    return data
+
+
+def ue_pak_blocks(d, member, key_file):
+    with ExitStack() as stack:
+        aes = stack.enter_context(Aes(read_key(key_file))) if member.encrypted else None
+        remaining = member.size
+        for start, size in member.blocks:
+            step = max(1, size) if member.method else INLINE_WINDOW
+            for off in range(0, size, step):
+                length = min(size - off, step)
+                at = start + off
+                data = d[at:at + (aes_aligned(length) if aes else length)]
+                if aes:
+                    data = aes.crypt(data)[:length]
+                raw_size = min(remaining, member.block_size) if member.method else length
+                try:
+                    yield ue_inflate(data, member.method, raw_size)
+                except (ValueError, zlib.error) as e:
+                    if aes:
+                        raise ValueError(UE_AES_ERROR + "cannot inflate a PAK member. Check the key and dump.") from None
+                    raise ValueError("cannot inflate an Unreal PAK shader member: %s" % e) from None
+                remaining -= raw_size
+        if remaining:
+            raise ValueError("incomplete Unreal pak shader member")
 
 
 def ue_archive_shaders(d, label, found, archive, entries):
@@ -637,12 +899,37 @@ def ue_archive_shaders(d, label, found, archive, entries):
             scan_blob(data, where, found)
 
 
-def ue_pak_shaders(d, label, found, archives, entries=None):
+def ue_pak_member_shaders(d, label, found, member, key_file):
+    try:
+        if "globalshadercache" not in member.name.lower():
+            bytecode = b"".join(ue_pak_blocks(d, member, key_file))
+            try:
+                archive = ue_shader_archive(bytecode, 0, len(bytecode), member.name)
+            except ValueError:
+                if b"LSLGS" not in bytecode:
+                    if member.encrypted:
+                        raise ValueError(UE_AES_ERROR + "cannot read a PAK shader member. Check the key and dump.")
+                    raise
+            else:
+                ue_archive_shaders(bytecode, label, found, archive, range(archive.count))
+                return
+            blocks = (bytecode,)
+        else:
+            blocks = ue_pak_blocks(d, member, key_file)
+        scanner = InlineShaders("%s#%s" % (label, ascii(member.name)[1:-1]), found)
+        for block in blocks:
+            scanner.feed(block)
+        scanner.feed(b"", final=True)
+    except ValueError as e:
+        found.skipped[str(e)] += 1
+
+
+def ue_pak_shaders(d, label, found, archives, entries=None, key_file=None):
     """Scan all shader entries or a contiguous range across archive members."""
     start = 0
     for archive in archives:
         is_skip = isinstance(archive, str)
-        end = start + (1 if is_skip else archive.count)
+        end = start + (archive.count if isinstance(archive, UeShaderArchive) else 1)
         if entries is not None and entries.stop <= start:
             break
         selected = (range(end - start) if entries is None else
@@ -650,9 +937,165 @@ def ue_pak_shaders(d, label, found, archives, entries=None):
         if selected:
             if is_skip:
                 found.skipped[archive] += 1
+            elif isinstance(archive, UePakMember):
+                ue_pak_member_shaders(d, label, found, archive, key_file)
             else:
                 ue_archive_shaders(d, label, found, archive, selected)
         start = end
+
+
+# --- Unreal Engine 4.27 IoStore ------------------------------------------------
+
+class IoStoreToc(NamedTuple):
+    entries: int
+    ids_at: int
+    offsets_at: int
+    blocks_at: int
+    block_count: int
+    block_size: int
+    partitions: int
+    partition_size: int
+    methods: tuple
+    encrypted: bool
+    directory_at: int
+    directory_size: int
+
+
+def iostore_toc(d):
+    r = UeReader(d, 0, len(d))
+    (magic, version, header_size, entries, blocks, block_width, methods, method_width,
+     block_size, directory_size, partitions, _, _, flags, partition_size) = r.unpack(IOSTORE_HEADER.format)
+    if magic != IOSTORE_MAGIC:
+        raise ValueError("invalid Unreal IoStore TOC magic")
+    if version != 3:
+        raise ValueError("unsupported Unreal IoStore TOC version %d" % version)
+    if header_size < IOSTORE_HEADER.size or block_width != 12 or not 0 < block_size <= 0xffffff:
+        raise ValueError("invalid Unreal IoStore TOC layout")
+    if not partitions or not partition_size or (methods and not method_width):
+        raise ValueError("invalid Unreal IoStore partition or compression table")
+    r.skip(header_size - r.pos)
+    ids_at = r.skip(entries * 12)
+    offsets_at = r.skip(entries * 10)
+    blocks_at = r.skip(blocks * block_width)
+    methods_at = r.skip(methods * method_width)
+    names = ("",) + tuple(d[i:i + method_width].split(b"\0", 1)[0].decode("ascii").lower()
+                          for i in range(methods_at, r.pos, method_width or 1))
+    if flags & 4:  # TOC and block signatures precede the directory index.
+        (signature_size,) = r.unpack("<I")
+        r.skip(2 * signature_size + 20 * blocks)
+    directory_at = r.skip(directory_size)
+    return IoStoreToc(entries, ids_at, offsets_at, blocks_at, blocks, block_size, partitions,
+                      partition_size, names, bool(flags & 2), directory_at, directory_size)
+
+
+def validate_iostore_directory(data, entries):
+    r = UeReader(data, 0, len(data))
+    r.fstring()  # Mount point
+    (dirs,) = r.unpack("<I")
+    dir_at = r.skip(16 * dirs)
+    (files,) = r.unpack("<I")
+    file_at = r.skip(12 * files)
+    (strings,) = r.unpack("<I")
+    for _ in range(strings):
+        r.fstring()
+    if r.end - r.pos >= 16:
+        raise ValueError("unexpected data after the Unreal IoStore directory")
+    none = 0xffffffff
+    for name, child, sibling, first_file in struct.iter_unpack("<4I", data[dir_at:dir_at + 16 * dirs]):
+        if ((name != none and name >= strings) or (child != none and child >= dirs) or
+                (sibling != none and sibling >= dirs) or (first_file != none and first_file >= files)):
+            raise ValueError("invalid Unreal IoStore directory entry")
+    for name, next_file, chunk in struct.iter_unpack("<3I", data[file_at:file_at + 12 * files]):
+        if name >= strings or (next_file != none and next_file >= files) or chunk >= entries:
+            raise ValueError("invalid Unreal IoStore file entry")
+
+
+def iostore_chunks(d, toc):
+    chunks = []
+    for i in range(toc.entries):
+        if d[toc.ids_at + 12 * i + 11] != IOSTORE_EXPORT_BUNDLE:
+            continue
+        at = toc.offsets_at + 10 * i
+        offset = int.from_bytes(d[at:at + 5], "big")
+        length = int.from_bytes(d[at + 5:at + 10], "big")
+        if length:
+            chunks.append((offset, length, i))
+    return sorted(chunks)
+
+
+def iostore_block(d, toc, files, i, aes):
+    at = toc.blocks_at + 12 * i
+    block = d[at:at + 12]
+    physical = int.from_bytes(block[:5], "little")
+    stored = int.from_bytes(block[5:8], "little")
+    size = int.from_bytes(block[8:11], "little")
+    method = block[11]
+    if not 0 < size <= toc.block_size or not stored:
+        raise ValueError("invalid Unreal IoStore compression block size")
+    if method >= len(toc.methods) or toc.methods[method] not in ("", "zlib", "zstd"):
+        raise ValueError("unsupported Unreal IoStore compression method %d" % method)
+    partition, offset = divmod(physical, toc.partition_size)
+    read_size = aes_aligned(stored) if aes else stored
+    if partition >= len(files) or offset + read_size > toc.partition_size:
+        raise ValueError("Unreal IoStore block outside its partition")
+    f = files[partition]
+    f.seek(offset)
+    data = f.read(read_size)
+    if len(data) != read_size:
+        raise ValueError("truncated Unreal IoStore UCAS block")
+    if aes:
+        data = aes.crypt(data)[:stored]
+    try:
+        return ue_inflate(data, toc.methods[method], size)
+    except (ValueError, zlib.error):
+        if aes and not toc.directory_size:
+            raise ValueError(UE_AES_ERROR + "cannot inflate an IoStore block. Check the key and dump.") from None
+        raise ValueError("cannot inflate an Unreal IoStore block") from None
+
+
+def iostore_shaders(path, label, companions, found, key_file=None):
+    try:
+        with ExitStack() as stack:
+            f = stack.enter_context(open(path, "rb"))
+            if not os.fstat(f.fileno()).st_size:
+                raise ValueError("empty Unreal IoStore TOC")
+            d = stack.enter_context(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))
+            toc = iostore_toc(d)
+            chunks = iostore_chunks(d, toc)
+            if not chunks:
+                return
+            if len(companions) < toc.partitions or None in companions[:toc.partitions]:
+                raise ValueError("Unreal IoStore TOC is missing its UCAS file or a partition")
+            aes = stack.enter_context(Aes(read_key(key_file))) if toc.encrypted else None
+            if aes and toc.directory_size:
+                directory = aes.crypt(d[toc.directory_at:toc.directory_at + toc.directory_size])
+                try:
+                    validate_iostore_directory(directory, toc.entries)
+                except ValueError:
+                    raise ValueError(UE_AES_ERROR + "invalid IoStore directory. Check the key and dump.") from None
+                del directory
+            files = [stack.enter_context(open(p, "rb", buffering=INLINE_WINDOW))
+                     for p in companions[:toc.partitions]]
+            last = -1
+            for offset, size, i in chunks:
+                end = offset + size
+                first, local = divmod(offset, toc.block_size)
+                stop = (end + toc.block_size - 1) // toc.block_size
+                if stop > toc.block_count:
+                    raise ValueError("Unreal IoStore export bundle outside its TOC")
+                scanner = InlineShaders("%s#export[%d]" % (label, i), found)
+                for block in range(first, stop):
+                    if block != last:
+                        data = iostore_block(d, toc, files, block, aes)
+                        last = block
+                    limit = min(toc.block_size, end - block * toc.block_size)
+                    if limit > len(data):
+                        raise ValueError("Unreal IoStore export bundle outside its block")
+                    scanner.feed(data[local:limit])
+                    local = 0
+                scanner.feed(b"", final=True)
+    except (ValueError, OSError) as e:
+        found.skipped[str(e) if isinstance(e, ValueError) else "cannot read Unreal IoStore container"] += 1
 
 
 # --- Koei Tecmo containers --------------------------------------------------------
@@ -840,6 +1283,7 @@ class ScanJob(NamedTuple):
     batch: bool = False
     range_kind: str = "idrk"
     ue_archives: tuple = ()
+    companions: tuple = ()
 
 
 class ScanTask(NamedTuple):
@@ -861,11 +1305,12 @@ def job_order(job):
     return (-job.size if job.file_order else float("-inf"), job.file_order, job.cra_range)
 
 
-def scan_task(task, nros):
+def scan_task(task, nros, key_file=None):
     """Write one part, keeping each file or CRA range's own index and skips."""
     found = Found(task.part)
     records = []
     missing_cra = 0
+    scan_file = functools.partial(scan_one, key_file=key_file) if key_file else scan_one
 
     def recorded(job):
         if found.index or found.skipped:
@@ -877,13 +1322,15 @@ def scan_task(task, nros):
         for job in task.jobs:
             if task.entries is not None and job.range_kind == "ue_pak":
                 with open(job.path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-                    ue_pak_shaders(d, job.label, found, job.ue_archives, task.entries)
+                    ue_pak_shaders(d, job.label, found, job.ue_archives, task.entries, key_file)
             elif task.entries is not None:
                 scan = kpka_shaders if job.range_kind == "kpka" else idrk_shaders
                 scan(job.path, job.label, found, task.entries)
             elif job.cra is not None:
                 cra_shaders(job.path, job.label.split("[", 1)[0], job.cra, found)
-            elif scan_one(job.path, job.label, job.size, found):
+            elif job.range_kind == "iostore":
+                iostore_shaders(job.path, job.label, job.companions, found, key_file)
+            elif scan_file(job.path, job.label, job.size, found):
                 # Small CRA files are classified here. Keep the original
                 # ranges and their size order even though one worker scans all.
                 ranges = cra_jobs(job.path, job.label, nros, job.file_order)
@@ -956,7 +1403,7 @@ def scan_tasks(jobs, parts, scratch):
     return singles + batches, archive_parts
 
 
-def scan_jobs(jobs, parts, scratch, workers, nros, skipped, programs):
+def scan_jobs(jobs, parts, scratch, workers, nros, skipped, programs, key_file=None):
     """Cap submitted work and merge by source precedence after the scan."""
     tasks, archive_parts = scan_tasks(jobs, parts, scratch)
     remaining = collections.Counter(
@@ -978,8 +1425,9 @@ def scan_jobs(jobs, parts, scratch, workers, nros, skipped, programs):
     queue, large = collections.deque(), collections.deque()
     for task in tasks[1:]:
         (large if task.large_loose() else queue).append(task)
+    scan = functools.partial(scan_task, key_file=key_file)
     with cf.ProcessPoolExecutor(workers) as ex:
-        pending = {ex.submit(scan_task, main_task, nros): main_task}
+        pending = {ex.submit(scan, main_task, nros): main_task}
         large_pending = 0
         while pending or queue or large:
             while len(pending) < window:
@@ -992,7 +1440,7 @@ def scan_jobs(jobs, parts, scratch, workers, nros, skipped, programs):
                     task = queue.popleft()
                 else:
                     break
-                pending[ex.submit(scan_task, task, nros)] = task
+                pending[ex.submit(scan, task, nros)] = task
             ready, _ = cf.wait(pending, timeout=2, return_when=cf.FIRST_COMPLETED)
             for future in ready:
                 task = pending.pop(future)
@@ -1182,14 +1630,14 @@ def warn_cra_no_module(label):
           "with scripts/sdftp.py pull-modules <profile>" % label, file=sys.stderr)
 
 
-def scan_loose(d, label, found, pak=False):
+def scan_loose(d, label, found, pak=False, key_file=None):
     if pak and (magic := ue_pak_magic(d)) >= 0:
         try:
-            archives = tuple(ue_pak_archives(d, magic))
+            archives = tuple(ue_pak_archives(d, magic, key_file))
         except ValueError as e:
             found.skipped[str(e)] += 1
             return
-        ue_pak_shaders(d, label, found, archives)
+        ue_pak_shaders(d, label, found, archives, key_file=key_file)
     elif d[:4] == ZSTD_MAGIC:
         z = zstd_decompress(d)
         if z is None:
@@ -1206,7 +1654,7 @@ def scan_loose(d, label, found, pak=False):
             scan_blob(z, label, found)
 
 
-def scan_one(path, label, size, found):
+def scan_one(path, label, size, found, key_file=None):
     """Scan a file, or return True if it needs the CRA file table."""
     if label == "main":
         scan_blob(nso_image(path), "main", found)
@@ -1231,10 +1679,10 @@ def scan_one(path, label, size, found):
         elif head:
             pak = os.fspath(path).lower().endswith(".pak")
             if size <= LOOSE_READ_BYTES:
-                scan_loose(head + f.read(), label, found, pak)
+                scan_loose(head + f.read(), label, found, pak, key_file)
             else:
                 with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-                    scan_loose(d, label, found, pak)
+                    scan_loose(d, label, found, pak, key_file)
 
 
 MODULE_DIR = "modules"  # include/o2n/config.h O2N_MODULE_DIR
@@ -1281,12 +1729,26 @@ def romfs_files(root, report_progress=False):
     return files
 
 
-def romfs_jobs(files, nros, workers, skipped):
+def romfs_jobs(files, nros, workers, skipped, key_file=None):
     links = {path: idx for path, _, _ in files if (idx := linkdata_index(path))}
     indexes = set(links.values())
+    ucas = {os.path.normcase(path[:-5]): (path, size) for path, _, size in files
+            if path.lower().endswith(".ucas")}
     for order, (path, label, size) in enumerate(files, len(nros) + 1):
         if path in indexes:
             continue  # LINKDATA reads its own index.
+        if path.lower().endswith(".ucas"):
+            continue  # Read through the associated TOC.
+        if path.lower().endswith(".utoc"):
+            stem = os.path.normcase(path[:-5])
+            companions = []
+            pair = ucas.get(stem)
+            while pair is not None:
+                companions.append(pair[0])
+                size += pair[1]
+                pair = ucas.get(stem + "_s%d" % len(companions))
+            yield ScanJob(path, label, size, order, range_kind="iostore", companions=tuple(companions))
+            continue
         head = b""
         if size >= min(CRA_SPLIT_MIN_BYTES, IDRK_SPLIT_MIN_BYTES, KPKA_SPLIT_MIN_BYTES):
             with open(path, "rb") as f:
@@ -1308,7 +1770,7 @@ def romfs_jobs(files, nros, workers, skipped):
             ranges = kpka_ranges(path, size, workers)
             kind = "kpka"
         elif os.fspath(path).lower().endswith(".pak") and head[:4] != KPKA_MAGIC and head not in (IDRK, PDRK):
-            ranges, archives = ue_pak_ranges(path, size, workers)
+            ranges, archives = ue_pak_ranges(path, size, workers, key_file)
             kind = "ue_pak"
         else:
             ranges = ()
@@ -1321,7 +1783,8 @@ def main():
     args = sys.argv[1:]
     jobs_n = os.cpu_count() or 4
     nros = []
-    while len(args) >= 2 and args[0] in ("-j", "--nro"):
+    key_file = local_ini = None
+    while len(args) >= 2 and args[0] in ("-j", "--nro", "--ue-local-ini", "--ue-aes-key-file"):
         if args[0] == "-j":
             try:
                 jobs_n = int(args[1])
@@ -1329,9 +1792,20 @@ def main():
                 jobs_n = 0
             if jobs_n < 1:
                 sys.exit("o2n_shextract: -j must be a positive integer")
-        else:
+        elif args[0] == "--nro":
             nros.append(args[1])
+        elif args[0] == "--ue-local-ini":
+            local_ini = args[1]
+        else:
+            key_file = args[1]
         args = args[2:]
+    if local_ini and not key_file:
+        try:
+            key_file = key_file_from_ini(local_ini)
+        except ValueError as e:
+            sys.exit("o2n_shextract: %s" % e)
+    if len(args) == 1 and local_ini and (exefs := os.environ.get("O2N_JOB_EXEFS")):
+        args = [exefs, os.path.join(os.path.dirname(os.path.normpath(exefs)), "romfs"), args[0]]
     if len(args) != 3:
         sys.exit(__doc__)
     if os.name == "nt":
@@ -1339,7 +1813,7 @@ def main():
     exefs, romfs, out = args
     main_nso = os.path.join(exefs, "main")
     if not os.path.isfile(main_nso):
-        sys.exit("o2n_shextract: no main in %s" % exefs)
+        sys.exit("o2n_shextract: no main in the ExeFS directory")
     nros = tuple(nros + saved_modules(exefs, nros))
     cra_entries.cache_clear()
     print("o2n_shextract: listing RomFS files", flush=True)
@@ -1351,7 +1825,7 @@ def main():
     jobs.extend(ScanJob(n, "nro:" + os.path.basename(n), os.path.getsize(n), order)
                 for order, n in enumerate(nros, 1))
     skipped = collections.Counter()
-    jobs.extend(romfs_jobs(files, nros, jobs_n, skipped))
+    jobs.extend(romfs_jobs(files, nros, jobs_n, skipped, key_file))
     del files
     jobs.sort(key=job_order)
     parts = os.path.join(out, "parts")
@@ -1359,13 +1833,19 @@ def main():
     for old in os.listdir(parts):
         os.unlink(os.path.join(parts, old))
     keys = {}
+    ue_global = set()
+    ue_material = set()
     per_src = collections.Counter()
     conflicts = []
     programs = set()
     # Keep the first copy in the original job order.
     with tempfile.TemporaryDirectory(prefix=".archive-", dir=out) as scratch:
-        for label, part, index in scan_jobs(jobs, parts, scratch, jobs_n, nros, skipped, programs):
+        for label, part, index in scan_jobs(jobs, parts, scratch, jobs_n, nros, skipped, programs, key_file):
             for k, (st, off, nctl, ncode, where) in index.items():
+                if label.lower().endswith(".utoc"):
+                    ue_material.add(k)
+                elif label.lower().endswith(".pak") and "globalshadercache" in where.lower():
+                    ue_global.add(k)
                 if k in keys:
                     if keys[k][1] != st:
                         conflicts.append("%s: stage %s at %s, %s at %s" % (
@@ -1384,6 +1864,9 @@ def main():
     by_stage = collections.Counter(v[1] for v in keys.values())
     lines = ["shaders: %d (%s)" % (len(keys), ", ".join("%s %d" % (s, by_stage[s])
                                                          for s in STAGES if by_stage[s]))]
+    if ue_global or ue_material:
+        lines.append("Unreal unique keys by source: global shader cache %d, IoStore export bundles %d" %
+                     (len(ue_global), len(ue_material)))
     lines.append("graphics programs of two or more stages in the containers: %d" % len(programs))
     lines.append("by source (where each key was first found):")
     for label, n in per_src.most_common():

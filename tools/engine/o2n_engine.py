@@ -2751,13 +2751,13 @@ PROGRESS = [
 SHADER_ETA = re.compile(r", ~(?:(\d+)h )?(?:(\d+)m )?(\d+)s left$")
 
 
-def run_tool(folder, step, argv):
+def run_tool(folder, step, argv, *, env=None):
     write_job(folder, step=step)
     emit("log", level="info", text=redact("%s: %s" % (step, " ".join(
         os.path.basename(a) if os.path.isabs(a) and a.endswith(".py") else a for a in argv))))
     p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", cwd=REPO,
-                         creationflags=CREATE_NO_WINDOW)
+                         creationflags=CREATE_NO_WINDOW, env=env)
     last = ""
     for line in p.stdout:
         line = line.rstrip()
@@ -2861,7 +2861,8 @@ def cmd_job_run(args):
         extract, build, vpy = tool_paths()
         if not os.path.isfile(vpy):
             vpy = sys.executable
-        want = {"dump": stamp, **extractor_identity(extract)}
+        identity = extractor_identity(extract)
+        want = {"dump": stamp, **identity}
         stamp_file = os.path.join(extract_dir, "stamp.json")
         try:
             with open(stamp_file) as f:
@@ -2874,16 +2875,24 @@ def cmd_job_run(args):
         else:
             if os.path.isfile(stamp_file):
                 os.unlink(stamp_file)
-            run_tool(folder, "extract", [vpy, "-I", "-X", "utf8", extract] + shader_job_options() +
-                     [exefs, romfs, extract_dir])
-        if not kept or had != want:
-            with open(stamp_file + ".tmp", "w") as f:
-                json.dump(want, f)
-            os.replace(stamp_file + ".tmp", stamp_file)
+            args = [vpy, "-I", "-X", "utf8", extract] + shader_job_options()
+            if identity.get("extract_format", 0) >= 4:
+                local_ini = os.path.join(profile_dir(folder), profile_mod().LOCAL_NAME)
+                run_tool(folder, "extract", args + ["--ue-local-ini", local_ini, extract_dir],
+                         env={**os.environ, JOB_DUMP_ENV: exefs})
+            else:
+                run_tool(folder, "extract", args + [exefs, romfs, extract_dir])
         skipped = summary_skipped(os.path.join(extract_dir, "summary.txt"))
         for n, why in skipped:
             emit("log", level="warn", text="extract skipped %d: %s" % (n, why))
         write_job(folder, skipped=sum(n for n, _ in skipped))
+        aes_errors = [why for _, why in skipped if why.startswith("Unreal AES: ")]
+        if aes_errors:
+            raise Failure("ue_aes", aes_errors[0], "Check ue_aes_key_file in this game's local.ini.")
+        if not kept or had != want:
+            with open(stamp_file + ".tmp", "w") as f:
+                json.dump(want, f)
+            os.replace(stamp_file + ".tmp", stamp_file)
         try:
             with open(os.path.join(extract_dir, "shaders.tsv")) as f:
                 found = sum(1 for _ in f) - 1  # the header line

@@ -41,12 +41,20 @@ Your own paths, never committed. Copy `games/local.ini.template` to
 | `icon` | the home-screen icon: a 256x256 baseline JPEG, at most 128 KiB |
 | `shader_pack` | the game's shader pack |
 | `movie_pack` | the game's movie pack |
+| `ue_aes_key_file` | optional file for Unreal PAK and IoStore shader extraction, absolute or relative to `local.ini` |
 | `handheld_clocks` | `retail` (default), `memory_1600` or `system` |
 | `movie_size`, `movie_fps` | what the desktop app re-encodes movies to |
 
 The dump must be the update the profile is made for. Its modules are
 compared with the profile's `module_id` lines, and another update is
 refused.
+
+For encrypted Unreal archives, keep the key in a private file outside the
+repository or in an ignored directory. The file can contain 32 binary bytes
+or 64 hexadecimal digits with an optional `0x` prefix. Set only its path in
+`local.ini`. The desktop app uses the profile automatically. For direct
+extraction, pass `--ue-local-ini FILE` or `--ue-aes-key-file FILE` before the
+three directory arguments.
 
 ## Title keys
 
