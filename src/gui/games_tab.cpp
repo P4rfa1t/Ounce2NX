@@ -189,7 +189,7 @@ void copyChanged(const std::string& folder)
     startTask("push:" + folder + ":changed", { "push", folder, "changed" }, thenRefresh(folder));
 }
 
-// Copies everything again: the game (code, title, settings file, packs),
+// Copies everything again: the game (code, title, game.ini, packs),
 // then its data.
 void copyAll(const std::string& folder)
 {
@@ -2037,7 +2037,7 @@ class GamesTab : public brls::Box
         const json::Value& local = st["game"]["local"];
         std::string nsp = st["game"]["name"].str(open) + ".nsp";
         CopyState copy  = copyState(st);
-        // A built title is enough for a copy (a new title or settings file
+        // A built title is enough for a copy (a new title or game.ini
         // needs no dump); the first start needs the dump as well.
         bool canCopy    = stepDone(st, "nsp");
         bool canStart   = canCopy && stepDone(st, "dump");

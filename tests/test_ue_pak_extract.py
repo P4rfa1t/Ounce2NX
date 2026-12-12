@@ -370,15 +370,21 @@ class UePakExtractionTests(unittest.TestCase):
         self.assertEqual(found.programs, {(sx.shader_key(*vs), "-", "-", "-", sx.shader_key(*ps))})
         self.assertTrue(found.index[sx.shader_key(*other_cs)][4].endswith("#BNSH@0x6#var0"))
 
-    def test_pak_level_skips(self):
-        member = PakMember("test.ushaderbytecode", shader_archive(ShaderEntry(bnsh(shader("cs", 0)))))
+    def test_unreadable_pak_falls_back_except_on_aes_error(self):
+        pair = shader("cs", 0)
+        member = PakMember("test.ushaderbytecode", shader_archive(ShaderEntry(bnsh(pair))))
         for options, reason in (({"encrypted": True}, MISSING_KEY),
                                 ({"version": 7}, "unsupported Unreal pak version 7"),
                                 ({"version": 12}, "unsupported Unreal pak version 12"),
                                 ({"has_directory": False}, "Unreal pak has no directory index")):
             with self.subTest(options=options):
                 found, part = self.scan(pak(member, **options))
-                self.assertEqual((found.skipped, found.index, part), ({reason: 1}, {}, b""))
+                self.assertEqual(found.skipped, {reason: 1})
+                if options.get("encrypted"):
+                    self.assertEqual((found.index, part), ({}, b""))
+                else:
+                    self.assertEqual(set(found.index), {sx.shader_key(*pair)})
+                    self.assertEqual(part, b"".join(pair))
 
     def test_magic_outside_footer_window_keeps_loose_file_scan(self):
         cs = shader("cs", 9)

@@ -20,3 +20,6 @@ bool o2n_gpu_arena_owns(const void *p);
 void o2n_gpu_arena_trim(void);
 /* Also reports the committed size and high-water mark when no trim is needed. */
 void o2n_gpu_arena_trim_after_video(void);
+/* Spill blocks of the command recorder come from the arena (o2n/nvn_cmd.h,
+   nvn_command_ask spill): sets the recorder's hooks. */
+void o2n_gpu_arena_spill_hooks(void);

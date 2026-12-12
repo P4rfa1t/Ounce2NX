@@ -11,6 +11,39 @@ Automatic HOME icon extraction, packaging and the standalone Settings NRO
 release asset remain paused in the local worktree alongside other game profile
 work. Keep them out of the lighting follow-up.
 
+## Stage 1 upstream integration
+
+This branch merges upstream v0.1.4.1 with the fork's Maxwell compiler fix,
+attachmentless graphics image stores, Fire Emblem AA and upscalers, and
+six separately committed follow-ups for memory, reclaim, GPU and DSP
+telemetry, Fire Emblem audio, bindless translation and Unreal extraction.
+The HOME icon, standalone NRO release asset and other game profile work
+remain paused in the original checkout.
+
+The combined runtime keeps the 128 px setting and wide-texture rule from
+upstream alongside the fork's power-of-two mip-cut guard. Command-memory
+spills share the existing 160-byte object with callback enable flags and
+skip counters. Cached swapchains honor the configured image count and
+reuse a successful fallback for compatible reopens. Geometry shader
+folding and render conditions share replay with attachmentless targets and
+image-store writeback. The GPU span index records offsets for coalesced
+blocks as well as ordinary blocks. The extractor cache uses format 5 so
+existing format 4 extractions pick up loose GLSLC shaders and archive
+fallbacks. The translator output remains format 3.
+
+The devkitA64 Docker build produced the runtime NSO and 24 MiB NPDM
+with `uam-kind = o2n`. The GNU build ID is
+`b61c0b54afc00dfa580b1eb245b6bc022a9054f6`. The Borealis Settings NRO
+built with `switch-glm`, and its NACP reports 0.1.4.1. The Windows
+UCRT64 desktop GUI build also passed.
+
+The public-tree and i18n checks passed, as did all 16 generated caves,
+17 standalone C11 tests, 149 Windows Python tests, the translator
+self-tests and the runtime linker map license check. The host texture
+test covers the 128 px setting, elongated textures and the power-of-two
+guard. Switch gameplay and hardware boot self-tests for the combined
+runtime remain pending.
+
 ## Plan A runtime memory work
 
 Plan A defers the 64 KiB interior of free game alias mappings from 1 MiB onward, or for smaller requests under memory pressure. The boot self-test enables the path before the game thread starts. The gate budgets 16 MiB for fault remaps, requests early reclaim below 64 MiB, and reports logical coverage separately from backing. Explicit unmap handles partial chunks and invalidates finalized-pool notes. Prior pool reuse still protects the data.

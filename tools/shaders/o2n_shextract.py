@@ -82,7 +82,7 @@ from o2n_ue_aes import Aes, UE_AES_ERROR, key_file_from_ini, read_key  # noqa: E
 import o2n_zbic  # noqa: E402
 
 # Bump when extraction changes its output format, keys or bytes.
-EXTRACT_FORMAT = 4
+EXTRACT_FORMAT = 5
 IDRK_SPLIT_MIN_BYTES = 64 << 20
 KPKA_SPLIT_MIN_BYTES = 64 << 20
 UE_PAK_SPLIT_MIN_BYTES = 64 << 20
@@ -348,7 +348,8 @@ def bnsh_shaders(d, base, label, found):
 
 def scan_blob(d, label, found):
     """GLSLC outputs and BNSH files anywhere in d."""
-    if GLSLC_MAGIC in d:
+    # mmap membership compares individual bytes, so search for the whole magic.
+    if d.find(GLSLC_MAGIC) >= 0:
         glslc_shaders(d, label, found)
     scan_bnsh(d, label, found)
 
@@ -431,6 +432,7 @@ def kpka_shaders(path, label, found, entries=None):
             count = kpka_entry_count(d)
         except ValueError as e:
             found.skipped[str(e)] += 1
+            scan_loose(d, label, found)
             return
         table_end = KPKA_HEADER.size + count * KPKA_ENTRY.size
         for i in range(count) if entries is None else entries:
@@ -1630,15 +1632,18 @@ def warn_cra_no_module(label):
           "with scripts/sdftp.py pull-modules <profile>" % label, file=sys.stderr)
 
 
-def scan_loose(d, label, found, pak=False, key_file=None):
-    if pak and (magic := ue_pak_magic(d)) >= 0:
+def scan_loose(d, label, found, key_file=None):
+    if (magic := ue_pak_magic(d)) >= 0:
         try:
             archives = tuple(ue_pak_archives(d, magic, key_file))
         except ValueError as e:
             found.skipped[str(e)] += 1
+            if str(e).startswith(UE_AES_ERROR):
+                return
+        else:
+            ue_pak_shaders(d, label, found, archives, key_file=key_file)
             return
-        ue_pak_shaders(d, label, found, archives, key_file=key_file)
-    elif d[:4] == ZSTD_MAGIC:
+    if d[:4] == ZSTD_MAGIC:
         z = zstd_decompress(d)
         if z is None:
             found.skipped["zstd file (no zstd module)"] += 1
@@ -1647,9 +1652,7 @@ def scan_loose(d, label, found, pak=False, key_file=None):
     else:
         z = kt_gz(d)
         if z is None:
-            # The original raw mmap scan found BNSH only. Its GLSLC
-            # containment check iterated one byte at a time and never matched.
-            scan_bnsh(d, label, found)
+            scan_blob(d, label, found)
         else:
             scan_blob(z, label, found)
 
@@ -1677,12 +1680,11 @@ def scan_one(path, label, size, found, key_file=None):
         elif linkdata_index(path):
             linkdata_shaders(path, label, found)
         elif head:
-            pak = os.fspath(path).lower().endswith(".pak")
             if size <= LOOSE_READ_BYTES:
-                scan_loose(head + f.read(), label, found, pak, key_file)
+                scan_loose(head + f.read(), label, found, key_file)
             else:
                 with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-                    scan_loose(d, label, found, pak, key_file)
+                    scan_loose(d, label, found, key_file)
 
 
 MODULE_DIR = "modules"  # include/o2n/config.h O2N_MODULE_DIR

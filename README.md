@@ -94,7 +94,7 @@ recompiled shader pack. Newly packaged titles use the runtime version
   card reader
 - ffmpeg, if you want to re-encode a game's movies
 
-## Getting started
+## Getting started on Linux
 
 1. Download the package for your PC from [Releases](../../releases).
    On Linux, make `Ounce2NX-x86_64.AppImage` executable with
@@ -127,6 +127,8 @@ source on Windows. You can also run the Linux AppImage there.
 
 - The window needs the OpenGL drivers:
   `sudo apt install libgl1-mesa-dri`
+- File dialogs need zenity: `sudo apt install zenity`. Without it, you type
+  the path. A Windows path like `D:\switch\prod.keys` works too.
 - Movie re-encoding needs ffmpeg: `sudo apt install ffmpeg`
 - WSL2 gets half of your PC's memory. If a shader pack build runs out of
   memory, give WSL2 more in WSL Settings and restart it with

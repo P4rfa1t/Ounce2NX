@@ -22,6 +22,43 @@ the rebuilt pack.
 - Switch 1 hardware testing verified the indoor and dungeon SSAO lighting
   fix in Fire Emblem: Fortune's Weave, including Obelisk Sanctuary.
 
+### New
+
+- Fire Emblem: Fortune's Weave offers 250, 192, 160 and 128 MiB audio
+  pools. The allocator probe reports live and peak use, and the wrapper
+  handles a missing sound archive before dereferencing it.
+- Offline translator format 3 preserves full-pool bindless handles.
+- Shader extraction reads encrypted Unreal PAK v11 and UE 4.27 IoStore v3
+  archives with a key file referenced by the local profile.
+
+### Changed
+
+- The wrapper uses a 24 MiB system reservation and a 48 MiB launcher heap.
+  VP9 decoder buffers use short-lived mappings, and shader packs with no
+  reported graphics scratch use a 2 MiB scratch allocation.
+- The boot reclaim probes report failures before entering the game. Sparse
+  physical unmaps skip holes and preserve surviving boundary pages.
+- Resident GPU blocks can be coalesced. The frame log distinguishes backing
+  from nvmap time and records depth and overwritten render targets.
+- The Audio DSP probe reports pool acknowledgements and voice spans for
+  both the legacy and 0x188-byte voice layouts.
+
+## 0.1.4.1
+
+Build your titles again for this version.
+
+### Fixed
+
+- Mario Tennis Fever: in a tower stage the next opponent could stop coming
+  in, and the stage could not go on. The reworked 30 fps limiter caused it.
+
+### Changed
+
+- Mario Tennis Fever: the reworked 30 fps limiter is turned off, so no game
+  mode can get stuck from it.
+- Mario Tennis Fever: **Nearby shadow map** now starts at Off again.
+- Mario Tennis Fever: **Texture detail** now starts at 512 colour.
+
 ## 0.1.4
 
 Build your titles again for this version.
@@ -40,6 +77,18 @@ Build your titles again for this version.
 - Shader extraction from KPKA v4 and Unreal Engine v11 Pak archives,
   native bindless UBO sampler translation and a standalone host ZBIC
   decoder (`o2n_zbic`).
+- New **Texture detail** setting for Pokopia, Fast Fusion and Mario Tennis
+  Fever: how sharp the game's textures are. Lower settings leave more
+  memory free. Pokopia was stuck with blurry textures before and can now go
+  up to Full. Pokopia starts at 128, the other two at 512.
+- Games that check whether an object is hidden behind others can now skip
+  drawing it. Before, everything was drawn, which cost graphics time.
+- Mario Tennis Fever keeps full game speed at any frame rate. At 30 fps it
+  no longer draws an extra hidden frame each time, which cost a lot.
+- Mario Tennis Fever: shadows are drawn much faster.
+- Mario Tennis Fever: lower input lag. Each frame starts just in time
+  instead of early, and fewer finished pictures wait in line for the
+  screen, so your button presses show up sooner.
 
 ### Fixed
 
@@ -49,6 +98,15 @@ Build your titles again for this version.
 - The runtime removes startup display flashes and uses the native VP9
   bridge to supply decoded frames to game textures.
 - Runtime `texture_size` mip cuts now apply only to power-of-two textures.
+- Pokopia: blocky clouds in the sky and blocky cloud shadows on the ground.
+- Desktop app: some typed paths to the keys or game folders were not found,
+  such as paths in quotes, paths starting with ~, or Windows paths in WSL2.
+- Shader packs: some shaders could not be translated and were missing from
+  the pack (P4rfa1t).
+- Shader packs: shaders stored as separate files in a game's data were not
+  found, so some games' packs missed them.
+- Building from source: the setup check now asks for devkitPro's switch-glm
+  package. Without it the settings app did not build.
 
 ### Changed
 
@@ -57,10 +115,11 @@ Build your titles again for this version.
   and can top up a reclaim with finalized-pool data while protecting
   reused backing.
 - Oversized 4K display targets start at 720p and promote automatically
-  when needed. The texture-size cap can go down to 256 pixels, and
-  profiles can use up to 256 shader-swap slots.
+  when needed. Profiles can use up to 256 shader-swap slots.
 - Faster movie re-encoding with speed controls, split RomFS image support
   and improvements to the Windows portable bundle and WPD MTP transfers.
+- Mario Tennis Fever: **Nearby shadow map** now starts at 512 instead of
+  Off.
 
 ## 0.1.3
 

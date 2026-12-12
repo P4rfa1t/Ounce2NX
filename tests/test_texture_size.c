@@ -68,6 +68,10 @@ int main(int argc, char **argv)
     assert(o2n_texture_mip_cut(1024, 512, 1, 256) == 0);
     assert(o2n_texture_mip_cut(1024, 512, 11, 0) == 0);
     assert(o2n_texture_mip_cut(256, 128, 9, 256) == 0);
+    assert(o2n_texture_mip_cut(2048, 2048, 12, 128) == 4);
+    assert(o2n_texture_mip_cut(1024, 128, 11, 128) == 1);
+    assert(o2n_texture_mip_cut(1024, 256, 11, 256) == 1);
+    assert(o2n_texture_mip_cut(1024, 130, 11, 128) == 0);
     assert(argc == 3); /* temporary game.ini and settings.ini paths */
     static O2nGameInfo game;
     O2nConfig cfg;
@@ -82,7 +86,7 @@ int main(int argc, char **argv)
     o2n_config_defaults(&cfg);
     o2n_config_game_defaults(&cfg, &game);
     assert(cfg.texture_size_set && cfg.texture_size == 256);
-    assert(o2n_texture_choices() == 5);
+    assert(o2n_texture_choices() == 6);
     assert(o2n_texture_choice(&cfg) == 4);
 
     char value[16];
@@ -108,6 +112,22 @@ int main(int argc, char **argv)
     assert(o2n_config_load(&cfg, argv[2]));
     assert(cfg.texture_size_set && cfg.texture_size == 256);
     assert(o2n_texture_choice(&cfg) == 4);
+
+    o2n_texture_value(5, value, sizeof(value));
+    assert(strcmp(value, "128") == 0);
+    o2n_texture_set(&cfg, 5);
+    assert(cfg.texture_size_set && cfg.texture_size == 128);
+    assert(o2n_config_save(&cfg, argv[2]));
+    assert(o2n_config_load(&cfg, argv[2]));
+    assert(cfg.texture_size_set && cfg.texture_size == 128);
+    assert(o2n_texture_choice(&cfg) == 5);
+
+    f = fopen(argv[1], "wb");
+    assert(f);
+    assert(fputs("title_id = 1\ntexture_size = 128\n", f) >= 0);
+    assert(fclose(f) == 0);
+    assert(o2n_game_info_load(&game, argv[1]));
+    assert(!game.texture_size_bad_line && game.texture_size == 128);
 
     o2n_texture_set(&cfg, 0);
     o2n_config_game_defaults(&cfg, &game);

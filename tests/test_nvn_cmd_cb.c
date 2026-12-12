@@ -25,9 +25,48 @@ static void mem_cb(void *cmdbuf, int event, size_t min_size, void *user)
     }
 }
 
+static _Alignas(16) uint8_t spill[2][O2N_NVN_SPILL_BLOCK];
+static unsigned spills_allocated, spills_freed;
+
+static void *spill_alloc(void)
+{
+    return spills_allocated < 2 ? spill[spills_allocated++] : NULL;
+}
+
+static void spill_free(void *block)
+{
+    assert(block == spill[1 - spills_freed]);
+    spills_freed++;
+}
+
+static void test_disabled_callbacks_with_spills(void)
+{
+    O2nNvnCmd c = {.game10 = 0x1234};
+    CbState st = {0};
+    g_o2n_nvn_cmd_spill = true;
+    g_o2n_nvn_spill_alloc = spill_alloc;
+    g_o2n_nvn_spill_free = spill_free;
+    o2n_nvn_cmd_init(&c, NULL);
+    o2n_nvn_cmd_fini(&c);
+    o2n_nvn_cmd_init(&c, NULL);
+    assert(c.game10 == 0x1234);
+    o2n_nvn_cmd_set_callback(&c, mem_cb);
+    o2n_nvn_cmd_set_callback_data(&c, &st);
+    o2n_nvn_cmd_set_callback_enabled(&c, O2N_NVN_OUT_OF_COMMAND_MEMORY, false);
+    o2n_nvn_cmd_set_callback_enabled(&c, O2N_NVN_OUT_OF_CONTROL_MEMORY, false);
+    o2n_nvn_cmd_begin(&c);
+    assert(o2n_nvn_cmd_put(&c, 1, 8));
+    assert(!o2n_nvn_cmd_put(&c, 1, O2N_NVN_SPILL_DATA));
+    assert(o2n_nvn_cmd_end(&c));
+    assert(!st.cmd_calls && !st.ctl_calls && c.cb_skipped == 1);
+    assert(c.spill_used == 2 && !c.cmd_used && !c.ctl_used);
+    o2n_nvn_cmd_fini(&c);
+    assert(spills_freed == 2 && c.game10 == 0x1234);
+}
+
 int main(void)
 {
-    O2nNvnCmd c;
+    O2nNvnCmd c = {0};
     CbState st = {0};
     uint8_t ctl_small[16];
     uint8_t cmd_small[16];
@@ -55,7 +94,7 @@ int main(void)
     assert(c.cb_skipped == 1);
 
     /* Turn off control-memory callback independently and verify isolation. */
-    O2nNvnCmd c2;
+    O2nNvnCmd c2 = {0};
     CbState st2 = {0};
     uint8_t cmd2[64];
     o2n_nvn_cmd_init(&c2, NULL);
@@ -69,5 +108,6 @@ int main(void)
     assert(st2.ctl_calls == 0);
     assert(c2.cb_skipped >= 1);
     assert(g_o2n_nvn_cb_skipped >= 2);
+    test_disabled_callbacks_with_spills();
     return 0;
 }

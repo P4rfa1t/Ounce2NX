@@ -157,8 +157,9 @@ class KpkaExtractionTests(unittest.TestCase):
         self.assertEqual(set(found.index), {sx.shader_key(outer_ctl, code), sx.shader_key(*cs)})
         self.assertEqual(part, outer_ctl + code + b"".join(cs))
 
-    def test_invalid_and_encrypted_headers_skip_entire_archive(self):
-        payload = glslc(shader("vs", 14))
+    def test_unreadable_tables_fall_back_to_loose_shaders(self):
+        pair = shader("vs", 14)
+        payload = glslc(pair)
         for archive, reason in (
                 (b"KPKA\x04\x02", "KPKA header cut short"),
                 (pak(Member(payload), major=3), "unsupported KPKA header"),
@@ -168,8 +169,11 @@ class KpkaExtractionTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 found, part = self.scan(archive)
                 self.assertEqual(found.skipped, {reason: 1})
-                self.assertEqual(found.index, {})
-                self.assertFalse(part)
+                if payload in archive:
+                    self.assertEqual(set(found.index), {sx.shader_key(*pair)})
+                    self.assertEqual(part, b"".join(pair))
+                else:
+                    self.assertEqual((found.index, part), ({}, b""))
         found, part = self.scan(pak())
         self.assertEqual((found.skipped, found.index, part), ({}, {}, b""))
 

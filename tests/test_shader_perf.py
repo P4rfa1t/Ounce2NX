@@ -1104,7 +1104,8 @@ class ShaderExtractionTests(unittest.TestCase):
                              len(code), len(ctl))
             bnsh.extend(ctl + code)
             keys.append(sx.shader_key(ctl, code))
-        raw = bnsh + self.entry(10)[0][0x34:]
+        loose, loose_key = self.entry(10)
+        raw = bnsh + loose[0x34:]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path = root / "program"
@@ -1118,7 +1119,7 @@ class ShaderExtractionTests(unittest.TestCase):
             self.assertEqual(results[0], results[1])
             self.assertEqual(parts[0].read_bytes(), parts[1].read_bytes())
             records, programs, _ = results[0]
-            self.assertEqual(set(records[0][2]), set(keys))
+            self.assertEqual(set(records[0][2]), {*keys, loose_key})
             self.assertEqual(programs, {(keys[0], "-", "-", "-", keys[1])})
 
     def test_small_cra_and_linkdata_match_individual_archive_scan(self):
