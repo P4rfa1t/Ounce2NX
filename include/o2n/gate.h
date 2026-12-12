@@ -22,7 +22,7 @@
 #include "o2n/cpuload.h"
 
 #define O2N_GATE_MAX_MODULES 16
-#define O2N_GATE_MAX_HIDDEN 4
+#define O2N_GATE_MAX_HIDDEN (O2N_GATE_MAX_MODULES + 2)
 
 typedef struct {
     uint64_t x[16]; /* x0..x15 */

@@ -6,66 +6,127 @@
 #include <switch.h>
 #endif
 
+typedef struct {
+    O2nReadAt read;
+    void *ctx;
+    uint64_t offset;
+    size_t remaining;
+    uint8_t *scratch;
+    size_t capacity;
+    const uint8_t *next;
+    size_t available;
+    bool io_error;
+} Lz4Input;
+
+static bool lz4_fill(Lz4Input *in)
+{
+    if (in->available) {
+        return true;
+    }
+    if (!in->remaining) {
+        return false;
+    }
+    size_t n = in->remaining < in->capacity ? in->remaining : in->capacity;
+    if (!in->read(in->ctx, in->offset, in->scratch, n)) {
+        in->io_error = true;
+        return false;
+    }
+    in->next = in->scratch;
+    in->available = n;
+    in->offset += n;
+    in->remaining -= n;
+    return true;
+}
+
+static bool lz4_byte(Lz4Input *in, unsigned *out)
+{
+    if (!lz4_fill(in)) {
+        return false;
+    }
+    *out = *in->next++;
+    in->available--;
+    return true;
+}
+
+static bool lz4_length(Lz4Input *in, size_t *len, size_t limit)
+{
+    if (*len > limit) {
+        return false;
+    }
+    if (*len == 15) {
+        unsigned byte;
+        do {
+            if (!lz4_byte(in, &byte) || byte > limit - *len) {
+                return false;
+            }
+            *len += byte;
+        } while (byte == 255);
+    }
+    return true;
+}
+
+static long lz4_decode(Lz4Input *in, uint8_t *dst, size_t cap)
+{
+    size_t used = 0;
+    while (in->available || in->remaining) {
+        unsigned token, lo, hi;
+        if (!lz4_byte(in, &token)) {
+            goto bad;
+        }
+        size_t lit = token >> 4;
+        if (!lz4_length(in, &lit, cap - used) || lit > in->available + in->remaining) {
+            goto bad;
+        }
+        while (lit) {
+            if (!lz4_fill(in)) {
+                goto bad;
+            }
+            size_t n = lit < in->available ? lit : in->available;
+            o2n_memcpy(dst + used, in->next, n);
+            in->next += n;
+            in->available -= n;
+            used += n;
+            lit -= n;
+        }
+        if (!in->available && !in->remaining) {
+            break;
+        }
+        if (!lz4_byte(in, &lo) || !lz4_byte(in, &hi)) {
+            goto bad;
+        }
+        size_t offset = lo | (hi << 8);
+        size_t match = token & 15;
+        if (!offset || offset > used || cap - used < 4 ||
+            !lz4_length(in, &match, cap - used - 4)) {
+            goto bad;
+        }
+        match += 4;
+        /* Overlapping matches can use the bytes just written. */
+        size_t end = used + match;
+        for (; used < end; used++) {
+            dst[used] = dst[used - offset];
+        }
+    }
+    return (long)used;
+bad:
+    return in->io_error ? -2 : -1;
+}
+
 long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstcap)
 {
-    const uint8_t *ip = src;
-    const uint8_t *iend = src + srclen;
-    uint8_t *op = dst;
-    uint8_t *oend = dst + dstcap;
+    Lz4Input in = {.next = src, .available = srclen};
+    return lz4_decode(&in, dst, dstcap);
+}
 
-    while (ip < iend) {
-        unsigned token = *ip++;
-        size_t lit = token >> 4;
-        if (lit == 15) {
-            unsigned b;
-            do {
-                if (ip >= iend) {
-                    return -1;
-                }
-                b = *ip++;
-                lit += b;
-            } while (b == 255);
-        }
-        if (lit > (size_t)(iend - ip) || lit > (size_t)(oend - op)) {
-            return -1;
-        }
-        o2n_memcpy(op, ip, lit);
-        op += lit;
-        ip += lit;
-        if (ip >= iend) {
-            break; /* the last sequence has literals only */
-        }
-        if (iend - ip < 2) {
-            return -1;
-        }
-        size_t off = (size_t)ip[0] | ((size_t)ip[1] << 8);
-        ip += 2;
-        if (off == 0 || off > (size_t)(op - dst)) {
-            return -1;
-        }
-        size_t mlen = token & 15;
-        if (mlen == 15) {
-            unsigned b;
-            do {
-                if (ip >= iend) {
-                    return -1;
-                }
-                b = *ip++;
-                mlen += b;
-            } while (b == 255);
-        }
-        mlen += 4;
-        if (mlen > (size_t)(oend - op)) {
-            return -1;
-        }
-        const uint8_t *m = op - off;
-        /* Overlapping copies are the RLE case; copy byte by byte. */
-        for (size_t i = 0; i < mlen; i++) {
-            op[i] = m[i];
-        }
-        op += mlen;
+long o2n_lz4_stream(O2nReadAt read, void *ctx, uint64_t offset, size_t size,
+                   uint8_t *scratch, size_t scratch_size, uint8_t *dst, size_t dstcap)
+{
+    if (!read || !scratch || !scratch_size || size > UINT64_MAX - offset) {
+        return -1;
     }
-    return (long)(op - dst);
+    Lz4Input in = {.read = read, .ctx = ctx, .offset = offset, .remaining = size,
+                   .scratch = scratch, .capacity = scratch_size};
+    return lz4_decode(&in, dst, dstcap);
 }
 
 /* --- SHA-256 (FIPS 180-4) ------------------------------------------------ */

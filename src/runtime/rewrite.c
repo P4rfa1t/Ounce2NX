@@ -666,7 +666,8 @@ int o2n_rewrite_apply(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewr
         }
         int64_t d = (int64_t)(stub + (uint64_t)entry * 4 - site);
         if (!branch_ok(d, 25)) {
-            o2n_snprintf(err, errsz, "stub for text+0x%llx is out of branch range", off);
+            o2n_snprintf(err, errsz, "stub at 0x%llx for text+0x%llx is out of branch range",
+                         (unsigned long long)stub, off);
             return -1;
         }
         t->text[k] = 0x14000000u | ((uint32_t)(d >> 2) & 0x3FFFFFFu);
