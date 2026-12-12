@@ -5,7 +5,7 @@
  * movie::Decoder worker (movie_vpx.c) and the nn::codec decoder's worker
  * (vdec_vpx.c). libvpx's own threads come from the worker interface defined
  * in movie_vpx.c; VP9 reference frames come from a frame buffer set each,
- * whose blocks are taken from the GPU arena. libnx threads only.
+ * whose blocks use separately mapped video memory. libnx threads only.
  */
 
 #include <stdbool.h>
@@ -29,6 +29,10 @@ typedef struct {
     const char *who; /* for the log: "movie" or "vdec" */
     uint32_t k;      /* the decoder's number */
 } O2nVpxFbSet;
+
+/* Worker-only buffers fall back to newlib when video mappings are unavailable. */
+void *o2n_vpx_alloc_buffer(size_t n);
+void o2n_vpx_free(void *p);
 
 /* libvpx's frame buffer callbacks; priv is the O2nVpxFbSet. */
 int o2n_vpx_get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *fb);

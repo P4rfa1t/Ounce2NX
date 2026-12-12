@@ -13,6 +13,7 @@
 
 #include "o2n/arena.h"
 #include "o2n/log.h"
+#include "o2n/video_mem.h"
 #include "o2n/yuv.h"
 #include "vdec_priv.h"
 #include "vpx_glue.h"
@@ -45,25 +46,6 @@ enum {
 static uint64_t now_ns(void)
 {
     return armTicksToNs(armGetSystemTick());
-}
-
-/* Big blocks from the GPU arena, else the newlib heap. */
-static void *mem_alloc(size_t n)
-{
-    void *p = o2n_gpu_arena_alloc(64, n);
-    return p ? p : malloc(n);
-}
-
-static void mem_free(void *p)
-{
-    if (!p) {
-        return;
-    }
-    if (o2n_gpu_arena_owns(p)) {
-        o2n_gpu_arena_free(p);
-    } else {
-        free(p);
-    }
 }
 
 /* --- pictures -------------------------------------------------------------------- */
@@ -104,8 +86,8 @@ static int frame_get(VdDec *d, uint32_t need)
     /* A referenced picture is in no buffer: no game thread reads it. */
     VdFrame *f = &g_vd.frm[pick];
     if (f->cap < need) {
-        mem_free(f->mem);
-        uint8_t *m = mem_alloc(need);
+        o2n_vpx_free(f->mem);
+        uint8_t *m = o2n_vpx_alloc_buffer(need);
         o2n_spin_lock(&g_vd.lk);
         f->mem = m;
         f->cap = m ? need : 0;
@@ -337,14 +319,14 @@ static void do_request(VdDec *d, uint32_t k, uint32_t req)
         if (s < O2N_VD_HOLD && d->in_cap[s] < want) {
             uint64_t cap = (want + want / 4 + 0xfff) & ~0xfffull;
             cap = cap < IN_MIN ? IN_MIN : cap;
-            uint8_t *m = mem_alloc(cap);
+            uint8_t *m = o2n_vpx_alloc_buffer(cap);
             if (m) {
                 o2n_spin_lock(&g_vd.lk);
                 uint8_t *old = d->in[s];
                 d->in[s] = m;
                 d->in_cap[s] = (uint32_t)cap;
                 o2n_spin_unlock(&g_vd.lk);
-                mem_free(old);
+                o2n_vpx_free(old);
             } else {
                 ok = false;
             }
@@ -390,17 +372,13 @@ static void do_request(VdDec *d, uint32_t k, uint32_t req)
         }
         o2n_spin_unlock(&g_vd.lk);
         for (int i = 0; i < O2N_VD_HOLD; i++) {
-            mem_free(in[i]);
+            o2n_vpx_free(in[i]);
         }
         for (uint32_t i = 0; i < nmem; i++) {
-            mem_free(mem[i]);
+            o2n_vpx_free(mem[i]);
         }
-        if (nmem) {
-            /* The last decoder is gone: its pictures and libvpx's frame
-               buffers (about 64 MiB for a 1440p movie) go back to the
-               system as far as they lie at the arena's end. */
-            o2n_gpu_arena_trim();
-        }
+        o2n_video_mem_report("vdec");
+        o2n_gpu_arena_trim_after_video();
     }
     __atomic_store_n(&d->req_ok, ok ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&d->req, 0, __ATOMIC_RELEASE);

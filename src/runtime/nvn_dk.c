@@ -15,7 +15,7 @@
  *
  * deko3d's own large allocations (shader code, command rings, swapchain
  * images) come from a GPU arena past the runtime's heap when lazy memory is
- * on (the runtime's newlib heap is 64 MiB).
+ * on.
  */
 
 #include <switch.h>
@@ -152,8 +152,10 @@ _Static_assert(QUEUE_SCRATCH_CEIL % DK_PER_WARP_SCRATCH_MEM_ALIGNMENT == 0, "scr
 /* The first queue's scratch per warp: set by pack_open, before any queue
    is made (make_device opens the pack), and fixed from then on. */
 static uint32_t g_queue_scratch = QUEUE_SCRATCH_DEFAULT;
-/* The largest graphics need the opened parts state (0: none opened). */
+/* The largest graphics need, including the default for any legacy part.
+   A part with scratch metadata can explicitly report zero. */
 static uint32_t g_pack_gfx_scratch;
+static bool g_pack_has_gfx_scratch;
 _Static_assert(BIG_SCRATCH_MAX % DK_PER_WARP_SCRATCH_MEM_ALIGNMENT == 0, "scratch align");
 _Static_assert(BIG_SCRATCH_MID % DK_PER_WARP_SCRATCH_MEM_ALIGNMENT == 0, "scratch align");
 _Static_assert(SMALL_SCRATCH_PER_WARP % DK_PER_WARP_SCRATCH_MEM_ALIGNMENT == 0, "scratch align");
@@ -174,6 +176,7 @@ static const Result k_fail = MAKERESULT(Module_Libnx, LibnxError_BadInput);
 static O2nSlab g_arena;
 static bool g_arena_up;
 static uint64_t g_arena_size;
+static uint64_t g_arena_high_water;
 static uint32_t g_dk_errors;
 static void gpu_error_report(void);
 static uint32_t gpu_channel_log(const char *who, DkQueue dq);
@@ -220,16 +223,21 @@ static bool arena_grow(size_t need)
         return false;
     }
     g_arena_size += add;
+    if (g_arena_size > g_arena_high_water) {
+        g_arena_high_water = g_arena_size;
+    }
+    o2n_spin_lock(&g_arena.lock);
+    uint64_t in_use = g_arena.in_use, peak = g_arena.peak;
+    o2n_spin_unlock(&g_arena.lock);
     O2N_INFO("NVN: GPU arena %lu MiB at 0x%lx (%lu KiB in use before, peak %lu KiB; 0x%lx "
              "bytes asked for)",
              (unsigned long)(g_arena_size >> 20), (unsigned long)(uintptr_t)start,
-             (unsigned long)(g_arena.in_use >> 10), (unsigned long)(g_arena.peak >> 10),
+             (unsigned long)(in_use >> 10), (unsigned long)(peak >> 10),
              (unsigned long)need);
     return true;
 }
 
-/* Growing is serialized (the service thread's deko3d allocations, the movie
-   decoder on game threads and its worker); allocations run meanwhile. */
+/* Heap resize is serialized; allocations from existing pages run meanwhile. */
 static O2nSpin g_arena_lock = O2N_SPIN_INIT;
 
 static void *arena_alloc(size_t align, size_t size)
@@ -255,9 +263,12 @@ static void *arena_alloc(size_t align, size_t size)
 
 /* Gives the arena's free end back to the system, in GPU_ARENA_STEP steps
    (after a big-scratch queue is released). */
-static void arena_trim(void)
+static void arena_trim(bool after_video)
 {
     if (!__atomic_load_n(&g_arena_up, __ATOMIC_ACQUIRE)) {
+        if (after_video) {
+            O2N_INFO("NVN: GPU arena after video: 0 MiB committed, 0 MiB high-water");
+        }
         return;
     }
     o2n_spin_lock(&g_arena_lock);
@@ -272,17 +283,29 @@ static void arena_trim(void)
                     (unsigned long)(g_o2n_gate.heap_reserve + keep), rc);
         } else {
             g_arena_size = keep;
-            O2N_INFO("NVN: GPU arena %lu MiB, %lu MiB given back (%lu KiB in use)",
-                     (unsigned long)(keep >> 20), (unsigned long)((was - keep) >> 20),
-                     (unsigned long)(g_arena.in_use >> 10));
         }
+    }
+    if (after_video || g_arena_size < was) {
+        o2n_spin_lock(&g_arena.lock);
+        uint64_t in_use = g_arena.in_use;
+        o2n_spin_unlock(&g_arena.lock);
+        O2N_INFO("NVN: GPU arena%s: %lu -> %lu MiB committed, %lu MiB high-water, "
+                 "%lu KiB in use",
+                 after_video ? " after video" : " trim", (unsigned long)(was >> 20),
+                 (unsigned long)(g_arena_size >> 20), (unsigned long)(g_arena_high_water >> 20),
+                 (unsigned long)(in_use >> 10));
     }
     o2n_spin_unlock(&g_arena_lock);
 }
 
 void o2n_gpu_arena_trim(void)
 {
-    arena_trim();
+    arena_trim(false);
+}
+
+void o2n_gpu_arena_trim_after_video(void)
+{
+    arena_trim(true);
 }
 
 void *o2n_gpu_arena_alloc(size_t align, size_t size)
@@ -1261,6 +1284,7 @@ static bool pack_open_part(const char *path, bool required, PackPart *pp)
         g_pack_gfx_scratch = want;
     }
     if (said) {
+        g_pack_has_gfx_scratch = true;
         O2N_INFO("NVN: shader pack %s: %u shaders, graphics scratch at most 0x%x per warp", path,
                  h.count, want);
     } else {
@@ -1355,14 +1379,14 @@ static void pack_open(void)
         }
         if (snprintf(path, sizeof(path), "%s/%s", g_game_dir, name) >= (int)sizeof(path)) {
             O2N_ERR("NVN: shader pack path too long");
-            return;
+            break;
         }
         if (!pack_open_part(path, n == 0, &g_packs[g_npacks])) {
             break; /* parts are read until one is missing */
         }
         g_npacks++;
     }
-    if (g_pack_gfx_scratch) {
+    if (g_pack_has_gfx_scratch) {
         uint32_t a = DK_PER_WARP_SCRATCH_MEM_ALIGNMENT;
         uint32_t want = (g_pack_gfx_scratch + a - 1) & ~(a - 1);
         g_queue_scratch = want < SMALL_SCRATCH_PER_WARP ? SMALL_SCRATCH_PER_WARP
@@ -1374,6 +1398,10 @@ static void pack_open(void)
                     want, QUEUE_SCRATCH_CEIL);
         }
     }
+    O2N_INFO("NVN: main queue graphics scratch budget 0x%x bytes per warp "
+             "(pack metadata: %s, zero-scratch active: %s)",
+             g_queue_scratch, g_pack_has_gfx_scratch ? "present" : "absent",
+             g_pack_has_gfx_scratch && g_pack_gfx_scratch == 0 ? "yes" : "no");
 }
 
 /* Shader swaps (game.ini shader_swap lines whose option is on), set at boot

@@ -5,10 +5,10 @@
 #include <switch/result.h>
 
 #include "movie_priv.h"
-#include "o2n/arena.h"
 #include "o2n/gfx.h"
 #include "o2n/log.h"
 #include "o2n/util.h"
+#include "o2n/video_mem.h"
 #include "o2n/yuv.h"
 
 #include <string.h>
@@ -325,14 +325,13 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
         return;
     }
     for (int i = 0; i < O2N_MV_NIN; i++) {
-        uint8_t *p = o2n_gpu_arena_alloc(0x1000, MV_INCAP);
+        uint8_t *p = o2n_video_mem_alloc(MV_INCAP);
         if (!p) {
-            O2N_ERR("movie: decoder %p: no memory for its %u MiB of input buffers (the GPU "
-                    "arena needs lazy memory and room); every method fails",
+            O2N_ERR("movie: decoder %p: no video memory for its %u MiB of input buffers",
                     (void *)self, (O2N_MV_NIN * MV_INCAP) >> 20);
             o2n_spin_lock(&d->lk);
             for (int k = 0; k < i; k++) {
-                o2n_gpu_arena_free(d->in[k]);
+                o2n_video_mem_free(d->in[k]);
                 d->in[k] = NULL;
             }
             d->key = 0;
@@ -747,8 +746,8 @@ static uint32_t out_texture(O2nMovieDec *d, int32_t i, void *buf)
     if (pic && ow > 0 && oh > 0) {
         uint32_t need = (uint32_t)ow * (uint32_t)oh * 4;
         if (d->rgba_cap < need) {
-            o2n_gpu_arena_free(d->rgba);
-            d->rgba = o2n_gpu_arena_alloc(0x1000, need);
+            o2n_video_mem_free(d->rgba);
+            d->rgba = o2n_video_mem_alloc(need);
             d->rgba_cap = d->rgba ? need : 0;
         }
         if (!d->rgba) {

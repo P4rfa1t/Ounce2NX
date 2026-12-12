@@ -9,6 +9,7 @@
 #include "vpx_glue.h"
 #include "o2n/arena.h"
 #include "o2n/log.h"
+#include "o2n/video_mem.h"
 #include "o2n/yuv.h"
 
 #include "vpx/vp8dx.h"
@@ -24,8 +25,8 @@
  * from vpx_get_worker_interface, defined here instead of libvpx's
  * vpx_thread.c: libnx threads spread over the application's three cores.
  * Its large allocations (reference frames through the frame buffer
- * callbacks, and every vpx_malloc of 256 KiB or more) come from the GPU
- * arena, so the runtime's 64 MiB newlib heap keeps room.
+ * callbacks, and every vpx_malloc of 256 KiB or more) prefer independently
+ * mapped video memory.
  */
 
 /* libvpx's stack need on this build is not measured: room to spare (nxnative
@@ -41,28 +42,25 @@ static Thread g_worker;
 static vpx_codec_ctx_t g_vpx[MV_MAX_DEC];
 static bool g_vpx_on[MV_MAX_DEC];
 
-/* --- vpx_malloc's heap: big blocks from the GPU arena -------------------------- */
+/* --- shared worker allocation ------------------------------------------------ */
 
 /* vpx_mem.c is built with malloc / free renamed to these. */
 void *o2n_vpx_malloc(size_t n);
-void o2n_vpx_free(void *p);
+
+void *o2n_vpx_alloc_buffer(size_t n)
+{
+    void *p = o2n_video_mem_alloc(n);
+    return p ? p : malloc(n);
+}
 
 void *o2n_vpx_malloc(size_t n)
 {
-    if (n >= BIG_VPX_ALLOC) {
-        void *p = o2n_gpu_arena_alloc(64, n);
-        if (p) {
-            return p;
-        }
-    }
-    return malloc(n);
+    return n >= BIG_VPX_ALLOC ? o2n_vpx_alloc_buffer(n) : malloc(n);
 }
 
 void o2n_vpx_free(void *p)
 {
-    if (o2n_gpu_arena_owns(p)) {
-        o2n_gpu_arena_free(p);
-    } else {
+    if (p && !o2n_video_mem_free(p)) {
         free(p);
     }
 }
@@ -105,13 +103,13 @@ int o2n_vpx_get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *fb)
             if (!pool[i].used) {
                 e = &pool[i];
                 set->bytes -= e->size;
-                o2n_gpu_arena_free(e->p);
+                o2n_vpx_free(e->p);
                 e->p = NULL;
             }
         }
         if (e) {
             /* libvpx: the callback zeroes what it allocates. */
-            e->p = o2n_gpu_arena_alloc(64, min);
+            e->p = o2n_vpx_alloc_buffer(min);
             e->size = e->p ? min : 0;
             if (e->p) {
                 memset(e->p, 0, min);
@@ -161,7 +159,7 @@ void o2n_vpx_fb_free_all(O2nVpxFbSet *s)
 {
     o2n_spin_lock(&g_fb_lk);
     for (int i = 0; i < O2N_VPX_FB_MAX; i++) {
-        o2n_gpu_arena_free(s->fb[i].p);
+        o2n_vpx_free(s->fb[i].p);
         s->fb[i] = (O2nVpxFb){0};
     }
     s->bytes = 0;
@@ -416,8 +414,8 @@ static bool decode(O2nMovieDec *d, uint32_t k, const uint8_t *p, int32_t n, int3
     d->full = last->range == VPX_CR_FULL_RANGE;
     uint32_t need = (uint32_t)o2n_nv12_size(w, h);
     if (d->frm_cap[s] < need) {
-        o2n_gpu_arena_free(d->frm[s]);
-        d->frm[s] = o2n_gpu_arena_alloc(0x1000, need);
+        o2n_vpx_free(d->frm[s]);
+        d->frm[s] = o2n_vpx_alloc_buffer(need);
         d->frm_cap[s] = d->frm[s] ? need : 0;
     }
     if (!d->frm[s]) {
@@ -491,19 +489,20 @@ static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
         size_t slots = 0;
         for (int i = 0; i < O2N_MV_NOUT; i++) {
             slots += d->frm_cap[i];
-            o2n_gpu_arena_free(d->frm[i]);
+            o2n_vpx_free(d->frm[i]);
             d->frm[i] = NULL;
             d->frm_cap[i] = 0;
         }
         for (int i = 0; i < O2N_MV_NIN; i++) {
-            o2n_gpu_arena_free(d->in[i]); /* the destructor clears the pointers */
+            o2n_video_mem_free(d->in[i]); /* the destructor clears the pointers */
         }
-        o2n_gpu_arena_free(d->rgba);
+        o2n_video_mem_free(d->rgba);
         d->rgba = NULL;
         d->rgba_cap = 0;
         O2N_INFO("movie: decoder %u: freed %u frame buffers (%lu MiB), %lu MiB of output slots",
                  k, nfb, (unsigned long)(fbb >> 20), (unsigned long)(slots >> 20));
-        o2n_gpu_arena_trim(); /* the arena's free end goes back to the system */
+        o2n_video_mem_report("movie");
+        o2n_gpu_arena_trim_after_video();
     }
 }
 

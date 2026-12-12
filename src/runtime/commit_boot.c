@@ -16,6 +16,7 @@
 #include "o2n/log.h"
 #include "o2n/reclaim.h"
 #include "o2n/util.h"
+#include "o2n/video_mem.h"
 #include "o2n/zerofill.h"
 
 void o2n_commit_test_regs(uint64_t addr);
@@ -228,6 +229,22 @@ static bool self_test(O2nCommit *c)
     return true;
 }
 
+static uint64_t reserve_side(uint64_t base, uint64_t alias, uint64_t size)
+{
+    MemoryInfo mi;
+    if (base <= alias || base - alias <= size) {
+        return 0;
+    }
+    uint64_t side = base - size;
+    if (!query(side, &mi) || mi.type != MemType_Unmapped || mi.addr + mi.size < base) {
+        return 0;
+    }
+    virtmemLock();
+    VirtmemReservation *sv = virtmemAddReservation((void *)(uintptr_t)side, size);
+    virtmemUnlock();
+    return sv ? side : 0;
+}
+
 bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift)
 {
     uint64_t sr_total = info(InfoType_SystemResourceSizeTotal);
@@ -286,19 +303,23 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift)
         return false;
     }
     o2n_gate_lazy_setup(base, cap, heap_size, alias);
-    /* The side range below the heap: the runtime's own mappings there are
-       given back whole (svcUnmapPhysicalMemory) when it is done with them. */
-    uint64_t side = base - O2N_SIDE_SIZE;
-    if (side > alias && query(side, &mi) && mi.type == MemType_Unmapped &&
-        mi.addr + mi.size >= base) {
-        virtmemLock();
-        VirtmemReservation *sv = virtmemAddReservation((void *)(uintptr_t)side, O2N_SIDE_SIZE);
-        virtmemUnlock();
-        if (sv) {
-            g_o2n_gate.lazy_side = side;
-            O2N_INFO("lazy memory: side range 0x%lx+0x%lx kept for the runtime's own mappings",
-                     (unsigned long)side, (unsigned long)O2N_SIDE_SIZE);
+    /* Keep the original GPU side partition even if the larger reservation
+       for CPU video mappings is unavailable. Both reserve only addresses. */
+    uint64_t side_size = O2N_SIDE_SIZE + O2N_VIDEO_SIDE_SIZE;
+    uint64_t side = reserve_side(base, alias, side_size);
+    if (side) {
+        if (!o2n_video_mem_init(side + O2N_SIDE_SIZE)) {
+            O2N_ERR("lazy memory: could not initialize video side range");
         }
+    } else {
+        side_size = O2N_SIDE_SIZE;
+        side = reserve_side(base, alias, side_size);
+        O2N_ERR("lazy memory: no side range for video mappings");
+    }
+    if (side) {
+        g_o2n_gate.lazy_side = side;
+        O2N_INFO("lazy memory: side range 0x%lx+0x%lx kept for the runtime's own mappings",
+                 (unsigned long)side, (unsigned long)side_size);
     }
     /* Reclaims give back pages that read zero, so a page mapped again must
        read zero too. */
@@ -320,7 +341,7 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift)
     O2N_INFO("lazy memory: heap range 0x%lx+0x%lx (%lu MiB) reserved; the game sees an alias "
              "region of 0x%lx bytes",
              (unsigned long)base, (unsigned long)cap, (unsigned long)(cap >> 20),
-             (unsigned long)(base - alias));
+             (unsigned long)((side ? side : base) - alias));
     o2n_summary_write("Lazy memory ready; the game had not been entered yet. See last.log.");
     return true;
 }

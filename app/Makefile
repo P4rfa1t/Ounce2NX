@@ -151,7 +151,8 @@ $(OFILES_SRC): $(HFILES_BIN)
 # builder in romfs.o calls newlib, but only on the launcher thread at boot;
 # its span lookup runs on game threads.
 GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o \
-                    commit.o giveback.o nvn_cmd.o s2only.o gamelog.o zerofill.o pacga.o
+                    commit.o giveback.o nvn_cmd.o s2only.o gamelog.o zerofill.o pacga.o \
+                    video_mem.o
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 pacga.o: CFLAGS += -std=c11 -ffixed-x18
 # The NVN entry points (nvn.o, with the format table) run on game threads too,
@@ -170,7 +171,7 @@ ifeq ($(FRONT),game)
 # assertions. vpx_thread.c is left out: movie_vpx.c defines libvpx's worker
 # interface on libnx threads (and newlib's unistd.h declares a sync() that
 # clashes with that file's). vpx_mem.c's malloc / free become movie_vpx.c's
-# o2n_vpx_malloc / o2n_vpx_free, which take big blocks from the GPU arena.
+# o2n_vpx_malloc / o2n_vpx_free, which take big blocks from video mappings.
 VPX_DIR    := $(TOPDIR)/../third_party/libvpx
 VPX_SRC    := $(filter-out $(VPX_DIR)/vpx_util/vpx_thread.c,$(shell find $(VPX_DIR) -name '*.c'))
 VPX_OBJ    := $(patsubst $(VPX_DIR)/%.c,vpx/%.o,$(VPX_SRC))

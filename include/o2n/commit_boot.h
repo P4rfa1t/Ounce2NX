@@ -22,7 +22,7 @@ void o2n_commit_log_status(bool final);
    page: diagnostics may then read game memory with it. */
 bool o2n_commit_safe_reads(void);
 
-/* The size of the side range below the lazy heap (o2n/gate.h lazy_side). */
+/* The GPU partition at the start of the side range (o2n/gate.h lazy_side). */
 #define O2N_SIDE_SIZE (256ULL << 20)
 
 /* svcMapPhysicalMemory / svcUnmapPhysicalMemory (commit_asm.s). */
