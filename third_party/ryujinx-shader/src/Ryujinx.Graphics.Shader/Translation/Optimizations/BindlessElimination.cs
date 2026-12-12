@@ -396,14 +396,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             Operand bindlessHandle = texOp.GetSource(0);
+            bool nativePools = nativeGlsl && gpuAccessor.QueryHostBindlessPoolHandles();
+            int textureCount = gpuAccessor.QueryTextureArrayLengthFromPool();
+            int samplerCount = gpuAccessor.QuerySamplerArrayLengthFromPool();
+            bool packedPoolHandle = nativePools && textureCount == 1 << 20 && samplerCount == 1 << 12;
+            bool isImage = texOp.Inst.IsImage();
 
-            // nxnative: a sampled texture other than a buffer texture is indexed in the game's whole texture and sampler pools (the replay binds them by ID: dmsh_build.py pool_arrays,
-            // nvn_mtl.m pool_gpu), so its arrays take the pool lengths. Buffer textures and images keep arrays of NvnSlotArrayLength, which the replay binds slot by slot (tex_dyn_slots)
-            bool pooled = IsPooled(texOp);
+            // Native GLSL can use the descriptor ID for buffers and images too. Other hosts
+            // still need slot arrays for these, which only support handles from the driver table.
+            bool pooled = IsPooled(texOp) || packedPoolHandle;
 
-            // nxnative: a pooled read takes its handle from any source. Its texture ID indexes the pool as the GPU's does, so where the handle comes from does not matter; a handle the
-            // shader computes (RE Engine: a heap index from game memory or a uniform buffer, clamped to its range and ORed with a sampler ID) was deleted and read 0 before.
-            // The slot arrays of images and buffer textures keep Ryujinx's limit: the replay binds them only for handles from c2's tables
             if (!pooled && !IsBindlessHandleAllowed(bindlessHandle))
             {
                 return false;
@@ -415,10 +417,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 texOp.Type = SamplerType.Texture2D | SamplerType.Multisample;
             }
 
-            int texturePoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QueryTextureArrayLengthFromPool()) : NvnSlotArrayLength;
-            int samplerPoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QuerySamplerArrayLengthFromPool()) : NvnSlotArrayLength;
-            bool packedPoolHandle = pooled && nativeGlsl && gpuAccessor.QueryHostBindlessPoolHandles() &&
-                texturePoolLength == 1 << 20 && samplerPoolLength == 1 << 12;
+            if (nativePools && pooled && texOp.Inst == Instruction.TextureQuerySize && texOp.Index == 2)
+            {
+                // Ampere and Maxwell TXQ read the dimension from the descriptor. For an
+                // untyped handle, use the GLSL overload that exposes its third component.
+                texOp.Type = SamplerType.Texture3D;
+            }
+
+            int texturePoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, textureCount) : NvnSlotArrayLength;
+            int samplerPoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, samplerCount) : NvnSlotArrayLength;
 
             // Every bit pattern already names a valid pair of indices in full-width pools.
             if (!packedPoolHandle)
@@ -431,7 +438,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 texOp.SetSource(0, textureIndex);
             }
 
-            bool hasSampler = !texOp.Inst.IsImage();
+            bool hasSampler = !isImage;
 
             SetBindingPair textureSetAndBinding = resourceManager.GetTextureOrImageBinding(
                 texOp.Inst,
@@ -468,7 +475,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
             else
             {
-                texOp.TurnIntoArray(textureSetAndBinding);
+                texOp.TurnIntoArray(textureSetAndBinding, packedPoolHandle);
             }
 
             return true;

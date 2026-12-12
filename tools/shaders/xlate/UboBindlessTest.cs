@@ -7,7 +7,7 @@ using System.Text.Json.Nodes;
 
 static class UboBindlessTest
 {
-    private enum Read { Sample, Size, Samples, Image, Buffer }
+    private enum Read { Sample, Size, Depth, Samples, Image, ImageStore, Buffer, BufferSize }
     private enum Handle { Direct, Register, Indexed, Computed }
 
     public static int Run()
@@ -17,6 +17,7 @@ static class UboBindlessTest
         {
             ok &= CheckPool(Translate(14, 0x118, Read.Sample, handle), handle, "texture(sampler2D(uvec2(", ", 0u)), vec2(1.0, 2.0))");
             ok &= CheckPool(Translate(14, 0x118, Read.Size, handle), handle, "textureSize(sampler2D(uvec2(", ", 0u)), 3).r");
+            ok &= CheckPool(Translate(14, 0x118, Read.Depth, handle), handle, "textureSize(sampler3D(uvec2(", ", 0u)), 3).b");
             ok &= CheckPool(Translate(14, 0x118, Read.Samples, handle), handle, "textureSamples(sampler2DMS(uvec2(", ", 0u)))");
         }
 
@@ -39,6 +40,26 @@ static class UboBindlessTest
             buffer.Info.Textures is [{ ArrayLength: 1, Type: SamplerType.TextureBuffer }] &&
             buffer.Code.Contains("texelFetch(", StringComparison.Ordinal) &&
             !buffer.Code.Contains("uvec2(", StringComparison.Ordinal));
+
+        ShaderProgram bufferSize = Translate(2, 0x20, Read.BufferSize, Handle.Register);
+        ok &= Check(bufferSize, "scalar buffer width without LOD or swizzle",
+            bufferSize.Code.Contains("intBitsToFloat(textureSize(fp_t_tcb_8))", StringComparison.Ordinal));
+
+        ok &= CheckPool(Translate(14, 0x118, Read.Buffer, Handle.Computed), Handle.Computed,
+            "texelFetch(samplerBuffer(uvec2(", ", 0u)), 0).x");
+
+        ShaderProgram poolImage = Translate(14, 0x118, Read.Image, Handle.Computed);
+        ok &= Check(poolImage, "computed image handle uses the descriptor pool",
+            poolImage.Info.Images is [{ ArrayLength: 1 << 20 }] &&
+            poolImage.Code.Contains("#extension GL_ARB_bindless_texture : require", StringComparison.Ordinal) &&
+            poolImage.Code.Contains("imageLoad(image2D(uvec2(", StringComparison.Ordinal) &&
+            !poolImage.Code.Contains("uniform image", StringComparison.Ordinal) &&
+            !poolImage.Code.Contains("min(", StringComparison.Ordinal));
+
+        ShaderProgram poolStore = Translate(14, 0x118, Read.ImageStore, Handle.Computed);
+        ok &= Check(poolStore, "computed image store uses the descriptor pool",
+            poolStore.Code.Contains("imageStore(image2D(uvec2(", StringComparison.Ordinal) &&
+            !poolStore.Code.Contains("uniform image", StringComparison.Ordinal));
 
         foreach ((int textures, int samplers) in new[] { (1 << 19, 1 << 12), (1 << 20, 1 << 11) })
         {
@@ -131,10 +152,11 @@ static class UboBindlessTest
             Emit(inst++, always | source | (4UL << 24) | (1UL << 61),
                 (7UL << 17) | (1UL << 8) | 0xff); // TEX R0, (R4, R5), c[bank][byteOffset] or R2, 2D
         }
-        else if (read == Read.Image)
+        else if (read is Read.Image or Read.ImageStore)
         {
-            Emit(inst++, always | 0x998 | (0xffUL << 24) | (3UL << 61),
-                (1UL << 8) | 2); // SULD R0, [RZ], R2, formatted 2D
+            ulong surface = read == Read.Image ? 0x998UL : 0x99cUL | (4UL << 32);
+            Emit(inst++, always | surface | (0xffUL << 24) | (3UL << 61),
+                (1UL << 8) | 2); // SULD R0 or SUST R4, [RZ], R2, formatted 2D
         }
         else if (read == Read.Buffer)
         {
@@ -145,14 +167,15 @@ static class UboBindlessTest
         {
             ulong source = immediate ? 0xb6fUL | (3UL << 24) | cbufWord : 0x370UL | (2UL << 24);
             bool samples = read == Read.Samples;
+            ulong mask = read is Read.Depth or Read.Samples ? 4UL : 1UL;
             Emit(inst++, always | source | (samples ? 1UL << 62 : 0),
-                ((samples ? 4UL : 1UL) << 8) | 0xff); // TXQ width or sample count
+                (mask << 8) | 0xff); // TXQ width, depth or sample count
         }
 
         Emit(inst, always | 0x94d, noWriteBarrier | (7UL << 23) | (1UL << 52)); // EXIT, wait for barrier 0
 
         var job = new JsonObject { ["stage"] = "ps" };
-        if (read == Read.Buffer)
+        if (read is Read.Buffer or Read.BufferSize)
         {
             job["sampler_types"] = new JsonObject { [(byteOffset / 4).ToString()] = nameof(SamplerType.TextureBuffer) };
         }

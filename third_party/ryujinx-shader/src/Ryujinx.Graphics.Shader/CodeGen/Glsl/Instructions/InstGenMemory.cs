@@ -463,7 +463,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
             else
             {
                 context.Properties.Textures.TryGetValue(texOp.GetTextureSetAndBinding(), out TextureDefinition definition);
-                bool hasLod = !definition.Type.HasFlag(SamplerType.Multisample) && (definition.Type & SamplerType.Mask) != SamplerType.TextureBuffer;
+                SamplerType type = (texOp.Flags & TextureFlags.PackedPoolHandle) != 0 ? texOp.Type : definition.Type;
+                SamplerType shape = type & SamplerType.Mask;
+                bool hasLod = !type.HasFlag(SamplerType.Multisample) && shape != SamplerType.TextureBuffer;
+                bool scalar = !type.HasFlag(SamplerType.Array) && shape is SamplerType.Texture1D or SamplerType.TextureBuffer;
+                string mask = scalar && texOp.Index == 0 ? string.Empty : GetMask(texOp.Index);
                 string texCall;
 
                 if (hasLod)
@@ -471,11 +475,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
                     IAstNode lod = operation.GetSource(srcIndex);
                     string lodExpr = GetSourceExpr(context, lod, GetSrcVarType(operation.Inst, srcIndex));
 
-                    texCall = $"textureSize({samplerName}, {lodExpr}){GetMask(texOp.Index)}";
+                    texCall = $"textureSize({samplerName}, {lodExpr}){mask}";
                 }
                 else
                 {
-                    texCall = $"textureSize({samplerName}){GetMask(texOp.Index)}";
+                    texCall = $"textureSize({samplerName}){mask}";
                 }
 
                 return texCall;
@@ -683,6 +687,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
 
         private static string GetImageName(CodeGenContext context, AstTextureOperation texOp, ref int srcIndex)
         {
+            if ((texOp.Flags & TextureFlags.PackedPoolHandle) != 0)
+            {
+                string handle = GetSourceExpr(context, texOp.GetSource(srcIndex++), AggregateType.U32);
+                string imageType = texOp.Type.GetGlslImageTypeName(texOp.Format.GetComponentType());
+                return $"{imageType}(uvec2({handle}, 0u))";
+            }
+
             TextureDefinition definition = context.Properties.Images[texOp.GetTextureSetAndBinding()];
             string name = definition.Name;
 

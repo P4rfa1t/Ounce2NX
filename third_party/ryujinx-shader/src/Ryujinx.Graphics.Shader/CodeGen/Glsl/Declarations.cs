@@ -17,7 +17,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
             context.AppendLine("#extension GL_ARB_gpu_shader_int64 : enable");
 
             // Ounce2NX: only a shader that reads the pools gets the line, so every other shader's text, and its compiled module, stays the same
-            if (context.Properties.Textures.Values.Any(d => IsPoolTexture(context, d)))
+            if (context.Properties.Textures.Values.Any(d => IsPoolTexture(context, d)) ||
+                context.Properties.Images.Values.Any(d => IsPoolImage(context, d)))
             {
                 context.AppendLine("#extension GL_ARB_bindless_texture : require");
             }
@@ -360,6 +361,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
             return context.HostCapabilities.BindlessPoolSamplers != 0 && definition.Type == SamplerType.None && definition.ArrayLength == context.HostCapabilities.BindlessPoolSamplers;
         }
 
+        private static bool IsPoolImage(CodeGenContext context, TextureDefinition definition)
+        {
+            return context.HostCapabilities.BindlessPoolTextures != 0 && definition.ArrayLength == context.HostCapabilities.BindlessPoolTextures;
+        }
+
         private static void DeclareSamplers(CodeGenContext context, IEnumerable<TextureDefinition> definitions)
         {
             foreach (TextureDefinition definition in definitions)
@@ -397,6 +403,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
         {
             foreach (TextureDefinition definition in definitions)
             {
+                if (IsPoolImage(context, definition))
+                {
+                    continue;
+                }
+
                 string arrayDecl = string.Empty;
 
                 if (definition.ArrayLength > 1)

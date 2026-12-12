@@ -2909,7 +2909,7 @@ def cmd_job_run(args):
             raise Failure("no_shaders", "The extractor found no shaders in the dump.",
                           "It does not read this game's shader files yet.")
         run_tool(folder, "build", [sys.executable, "-I", "-X", "utf8", build, "--profile",
-                                   profile_dir(folder), "--pack", pack] + build_options() +
+                                   profile_dir(folder), "--pack", pack, "--allow-partial"] + build_options() +
                  [extract_dir, build_dir])
         failed = 0
         try:

@@ -33,22 +33,21 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
             SamplerBinding = -1;
         }
 
-        public void TurnIntoArray(SetBindingPair setAndBinding)
+        public void TurnIntoArray(SetBindingPair setAndBinding, bool packedPoolHandle = false)
         {
             Flags &= ~TextureFlags.Bindless;
+            if (packedPoolHandle)
+            {
+                Flags |= TextureFlags.PackedPoolHandle;
+            }
+
             Set = setAndBinding.SetIndex;
             Binding = setAndBinding.Binding;
         }
 
         public void TurnIntoArray(SetBindingPair textureSetAndBinding, SetBindingPair samplerSetAndBinding, bool packedPoolHandle = false)
         {
-            TurnIntoArray(textureSetAndBinding);
-
-            if (packedPoolHandle)
-            {
-                Flags |= TextureFlags.PackedPoolHandle;
-            }
-
+            TurnIntoArray(textureSetAndBinding, packedPoolHandle);
             SamplerSet = samplerSetAndBinding.SetIndex;
             SamplerBinding = samplerSetAndBinding.Binding;
         }

@@ -8,6 +8,12 @@ static class TextureQuerySizeTest
 {
     public static int Run()
     {
+        return Check(0, "textureSize(sampler2D(uvec2(0x200011u, 0u)), 3).r") |
+               Check(2, "textureSize(sampler3D(uvec2(0x200011u, 0u)), 3).b");
+    }
+
+    private static int Check(int component, string expected)
+    {
         const int headerSize = 0x80;
         byte[] code = new byte[headerSize + 4 * 16];
         BinaryPrimitives.WriteInt32LittleEndian(code, (int)ShaderStage.Fragment << 10);
@@ -19,21 +25,20 @@ static class TextureQuerySizeTest
         const ulong movControl = noWriteBarrier | (0xfUL << 8);
         Emit(0, always | 0x802 | (2UL << 16) | (handle << 32), movControl); // MOV R2, handle
         Emit(1, always | 0x802 | (3UL << 16) | (3UL << 32), movControl);     // MOV R3, 3 (mip level)
-        Emit(2, always | 0x370 | (2UL << 24), (1UL << 8) | 0xff);           // TXQ R0, R2 (width), write barrier 0
+        Emit(2, always | 0x370 | (2UL << 24), (1UL << (8 + component)) | 0xff); // TXQ R0, R2, write barrier 0
         Emit(3, always | 0x94d, noWriteBarrier | (7UL << 23) | (1UL << 52)); // EXIT, wait for barrier 0
 
         var accessor = new Accessor(code, Array.Empty<byte>(), new JsonObject { ["stage"] = "ps" }, null) { Glsl = true };
         var options = new TranslationOptions(TargetLanguage.Glsl, TargetApi.OpenGL, TranslationFlags.Ampere);
         string glsl = Translator.CreateContext(0, accessor, options).Translate().Code;
 
-        const string expected = "textureSize(sampler2D(uvec2(0x200011u, 0u)), 3).r";
         if (!glsl.Contains(expected, StringComparison.Ordinal))
         {
             Console.Error.WriteLine($"texture-query-size: expected {expected}\n{glsl}");
             return 1;
         }
 
-        Console.WriteLine("texture-query-size: bindless Ampere TXQ passed");
+        Console.WriteLine($"texture-query-size: bindless Ampere TXQ component {component} passed");
         return 0;
 
         void Emit(int index, ulong low, ulong high)

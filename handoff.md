@@ -8,8 +8,8 @@ fix (`ca0583b`) landed after the tag. The follow-up needs the rebuilt runtime
 and shader pack together.
 
 Automatic HOME icon extraction, packaging and the standalone Settings NRO
-release asset remain paused in the local worktree alongside other game profile
-work. Keep them out of the lighting follow-up.
+release asset remain paused alongside other game profile work. The original
+working files and ignored game settings have a verified local backup.
 
 ## Stage 2 runtime and shader optimizations
 
@@ -25,9 +25,29 @@ The pass keeps precision for depth, integer and address dependencies,
 and vertex and geometry stages. On a synthetic fragment shader compiled
 with Windows `o2n-uam` `43e3240feb0a9a98`, strict and relaxed both used
 4 GPRs and 6 SASS instructions, excluding scheduling words and padding.
-The FFMA count changed from 0 to 1. Deferred Lighting and HBAO still need
-their extracted shader jobs, constant buffers and image format metadata
-for the game A/B.
+The FFMA count changed from 0 to 1.
+
+The scratch Fire Emblem run translated the same extracted jobs in strict
+and opt-in modes and compiled both with Windows o2n-uam
+`43e3240feb0a9a98`. Maxwell SASS counts omit NOP padding and scheduling
+words. Every measured module used zero scratch bytes.
+
+| Loaded fragment shader | GPRs, strict to opt-in | SASS instructions, strict to opt-in |
+| --- | --- | --- |
+| Deferred Lighting `483e0c58e2da6484` | 160 → 160 | 4511 → 4511 |
+| Deferred Lighting `88d7f48d93663021` | 160 → 160 | 4488 → 4488 |
+| Deferred Lighting `5d2e3e3ccfabc61b` | 160 → 160 | 4453 → 4453 |
+| Deferred Lighting `173d95cb07426281` | 160 → 160 | 4038 → 4038 |
+| Deferred Lighting `cbf185d2a91a6f42` | 160 → 160 | 3999 → 3999 |
+| Deferred Lighting `5a58439ca7b47135` | 160 → 160 | 3999 → 3999 |
+| HBAO `b6726be4afc44691` | 43 → 43 | 314 → 314 |
+
+The 128-GPR Deferred Lighting and 40-GPR HBAO goals remain open.
+The Windows translator self-test passed both the fragment precision and
+Persona 3 Reload TXQ and computed bindless regressions. Format 4
+invalidates cached translator output. Desktop shader jobs can use a pack
+with individually reported failures after the pack and its geometry
+folding sidecar are written successfully.
 
 Packed RomFS uses one 256 KiB static read-ahead window. Sequential small
 reads can refill or reuse it within the same chunk. Seeks, large reads,
@@ -50,11 +70,9 @@ reclaim. A frame of -1 means the event has yet to be observed.
 GPU-computed bindless accesses are outside the draw observations.
 A seamless-transition replay on Switch 1 is pending.
 
-The devkitA64 Docker build used `uam-kind = o2n`. The 1,316,940-byte
-runtime NSO has GNU build ID `b9596caae19b49335470595daea546de0fcb2d3d`.
-The 1,740-byte NPDM was regenerated. The 2,831,524-byte Settings NRO has
-build ID `e4c98a34f3e2cbe57d2d7dd64c1b0239da40eac7` and NACP version
-`0.1.4.1`. The Windows translator was rebuilt with .NET 10.
+The Switch build uses patched uam and a 24 MiB NPDM reservation.
+The Settings NACP reports version 0.1.4.1. The Windows translator was
+published self-contained with .NET 10.
 
 The public-tree check, both UI translation checks, 16 caves, runtime
 linker map license check, 18 host C11 tests, 149 Windows Python tests,

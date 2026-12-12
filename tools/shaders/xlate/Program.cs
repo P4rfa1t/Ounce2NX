@@ -150,16 +150,26 @@ sealed class Accessor : IGpuAccessor
             : MemoryMarshal.Cast<byte, ulong>(new ReadOnlySpan<byte>(_code)[(int)address..]);
     public SetBindingPair CreateConstantBufferBinding(int index) => new(0, _ubo++);
     public SetBindingPair CreateStorageBufferBinding(int index) => new(0, _ssbo++);
-    // A pool array (the game's whole texture or sampler pool, read through a handle the shader computes) is not
-    // declared when QueryHostBindlessPoolHandles, so it takes bindings from its own range: from _tex, its length
-    // (2^20) pushed every later texture past uam's 32 bindings.
+    // Bindless pool arrays have no GLSL declarations. Use a separate binding range
+    // so they leave uam's static texture and image slots available.
     int _pool = 1 << 24;
     public SetBindingPair CreateTextureBinding(int count, bool isBuffer)
     {
         if (count >= QuerySamplerArrayLengthFromPool() && QueryHostBindlessPoolHandles()) { int p = _pool; _pool += count; return new(0, p); }
         int b = _tex; _tex += count; return new(0, b);
     }
-    public SetBindingPair CreateImageBinding(int count, bool isBuffer) { int b = _img; _img += count; return new(0, b); }
+    public SetBindingPair CreateImageBinding(int count, bool isBuffer)
+    {
+        if (count == QueryTextureArrayLengthFromPool() && QueryHostBindlessPoolHandles())
+        {
+            int binding = _pool;
+            _pool += count;
+            return new(0, binding);
+        }
+        int imageBinding = _img;
+        _img += count;
+        return new(0, imageBinding);
+    }
     public int QuerySamplerArrayLengthFromPool() => SamplerPoolLength;
     public int QueryTextureArrayLengthFromBuffer(int slot) => 32;
     public int QueryTextureArrayLengthFromPool() => TexturePoolLength;
@@ -183,7 +193,7 @@ static class Program
     };
 
     // Bump when the front end changes generated code or binding metadata.
-    const int XLATE_FORMAT_VERSION = 3;
+    const int XLATE_FORMAT_VERSION = 4;
 
     static int Main(string[] args)
     {

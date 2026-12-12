@@ -34,6 +34,8 @@ options:
                   shaders.fix.pack for a fix pack of the --keys shaders),
                   and shaders.gsfold beside it (tools/shaders/o2n_gsfold.py)
   --part-mib N    pack part size (o2n_shpack.py's default otherwise)
+  --allow-partial report per-shader failures in failed.txt and return success
+                  if a pack with compiled shaders was written
   --fix-pack      with --pack naming a pack that is there already, write
                   only the shaders that differ from it, to shaders.fix.pack
                   beside it, and leave its parts as they are (o2n_shpack.py
@@ -512,6 +514,7 @@ class Opts:
         self.keys, self.images = [], []
         self.pack = self.part_mib = self.host = self.profile = None
         self.fix_pack = False
+        self.allow_partial = False
         self.no_profile = False
         self.second = False
         self.label = ""  # in the progress lines: "second version: " for that build
@@ -531,6 +534,8 @@ class Opts:
                 self.second = False
             elif a == "--fix-pack":
                 self.fix_pack = True
+            elif a == "--allow-partial":
+                self.allow_partial = True
             elif a in ("--keys", "--images", "--pack", "--part-mib", "-j", "--timeout",
                        "--mem-gib", "--uam", "--xlate", "--host", "--maxregs", "--profile"):
                 v = next(it, None)
@@ -2394,6 +2399,8 @@ def main():
             f.write("%s\t%s\t%s\t%s\n" % (k, st, res, det))
             if res != "ok":
                 bad.write("%s\t%s\t%s\t%s\n" % (k, st, res, det))
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(opts.work, "dksh", k + ".dksh"))
     lines = []
     if unknown:
         lines.append("listed keys not in the extraction: %d" % len(unknown))
@@ -2464,6 +2471,8 @@ def main():
     # the newest files and leave them empty.
     if hasattr(os, "sync"):
         os.sync()
+    if opts.allow_partial and opts.pack and tot["ok"]:
+        return 0
     return 0 if tot["ok"] == sum(tot.values()) else 1
 
 
