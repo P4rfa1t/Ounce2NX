@@ -9,8 +9,10 @@
 #define MAGIC_SFCI 0x49434653u
 #define MAGIC_SFCO 0x4F434653u
 
-/* o2n_ipc_buffers; inputs: only what the game sends (X and A). */
-static int walk_buffers(const void *msg, size_t cap, bool inputs,
+typedef enum { BUFFERS_ALL, BUFFERS_IN, BUFFERS_OUT } BufferDirection;
+
+/* The renderer's input uses X/A and its outputs use B/C. */
+static int walk_buffers(const void *msg, size_t cap, BufferDirection direction,
                         void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx)
 {
     const uint8_t *b = (const uint8_t *)msg;
@@ -38,7 +40,7 @@ static int walk_buffers(const void *msg, size_t cap, bool inputs,
         uint64_t addr = (uint64_t)w1 | ((uint64_t)((w0 >> 12) & 0xF) << 32) |
                         ((uint64_t)((w0 >> 6) & 0x3F) << 36);
         uint64_t size = w0 >> 16;
-        if (size) {
+        if (size && direction != BUFFERS_OUT) {
             fn(ctx, addr, size);
             n++;
         }
@@ -51,12 +53,13 @@ static int walk_buffers(const void *msg, size_t cap, bool inputs,
         uint64_t addr = (uint64_t)w1 | ((uint64_t)((w2 >> 28) & 0xF) << 32) |
                         ((uint64_t)((w2 >> 2) & 0x3FFFFF) << 36);
         uint64_t size = (uint64_t)w0 | ((uint64_t)((w2 >> 24) & 0xF) << 32);
-        if (size && (!inputs || k < ((h0 >> 20) & 15))) {
+        bool input = k < ((h0 >> 20) & 15);
+        if (size && (direction == BUFFERS_ALL || input == (direction == BUFFERS_IN))) {
             fn(ctx, addr, size);
             n++;
         }
     }
-    if (inputs) {
+    if (direction == BUFFERS_IN) {
         return n;
     }
     off += (size_t)n_data * 4;
@@ -78,7 +81,7 @@ static int walk_buffers(const void *msg, size_t cap, bool inputs,
 int o2n_ipc_buffers(const void *msg, size_t cap,
                     void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx)
 {
-    return walk_buffers(msg, cap, false, fn, ctx);
+    return walk_buffers(msg, cap, BUFFERS_ALL, fn, ctx);
 }
 
 int o2n_ipc_parse(const void *msg, size_t cap, int mode, O2nIpcMsg *m)
@@ -322,8 +325,12 @@ static void desired_language(uint8_t *p)
     }
 }
 
+static void aud_reset(void);
+static void aud_close(uint32_t handle);
+
 void o2n_ipc_reset(void)
 {
+    aud_reset();
     o2n_spin_lock(&g_lock);
     o2n_memset(g_sess, 0, sizeof(g_sess));
     o2n_memset(g_keys, 0, sizeof(g_keys));
@@ -877,6 +884,7 @@ void o2n_ipc_forget(uint32_t handle)
         s->aliases = 0;
     }
     o2n_spin_unlock(&g_lock);
+    aud_close(handle);
 }
 
 uint32_t o2n_ipc_take_all(uint32_t *out, uint32_t max)
@@ -1115,15 +1123,220 @@ typedef struct {
    maps them fails that one attach; the next update asks again and the pool
    is mapped again. */
 #define AUD_POOL_BYTES 0x20u
+#define AUD_POOL_OUT_BYTES 0x10u
+#define AUD_POOL_DETACHED 3u
 #define AUD_POOL_REQUEST_ATTACH 4u
-#define AUD_POOL_LOGS 8u
+#define AUD_POOL_ATTACHED 5u
+#define AUD_POOL_RELEASED 6u
+#define AUD_VOICE_BYTES 0x170u
+#define AUD_VOICE_V2_BYTES 0x188u
+#define AUD_VOICE_V2_REV '?'
+#define AUD_VOICE_OUT_BYTES 0x10u
+#define AUD_WAVE_BYTES 0x38u
+#define AUD_RENDERERS 4u
+#define AUD_TRACKED_POOLS 64u
+#define AUD_TRACKED_VOICES 1024u
+#define AUD_PAGE_SHIFT 12u
+#define AUD_PAGE_WORDS 4096u /* scratch for up to 1 GiB per pool */
 
 static uint32_t (*g_commit)(uint64_t addr, uint64_t size);
-static uint32_t g_aud_pool_logs;
+static uint64_t (*g_uncommitted)(uint64_t addr, uint64_t size);
+
+typedef struct {
+    uint64_t lo, hi;
+} AudSpan;
+
+typedef struct {
+    AudSpan active, seen;
+} AudOffsets;
+
+typedef struct {
+    uint64_t base, size, backed;
+    AudOffsets waves, contexts;
+    uint64_t peak_active, peak_queued;
+    uint32_t active_pages, queued_pages, peak_active_pages, peak_queued_pages;
+    uint32_t index;
+    bool attached;
+} AudPool;
+
+typedef struct {
+    const uint8_t *buffer;
+    uint8_t queued, done, head;
+} AudVoiceQueue;
+
+typedef struct {
+    uint32_t handle, count;
+    AudPool pools[AUD_TRACKED_POOLS];
+    struct {
+        uint32_t node, consumed;
+        bool known;
+    } voices[AUD_TRACKED_VOICES];
+    uint64_t updates;
+} AudRenderer;
+
+static AudRenderer g_aud_renderers[AUD_RENDERERS];
+static O2nSpin g_aud_lock = O2N_SPIN_INIT;
+/* Update scratch shared by renderers under g_aud_lock. */
+static AudVoiceQueue g_aud_queues[AUD_TRACKED_VOICES];
+static uint64_t g_aud_active_pages[AUD_PAGE_WORDS], g_aud_queued_pages[AUD_PAGE_WORDS];
+static uint32_t g_aud_headers;
+typedef enum {
+    AUD_SKIP_DESCRIPTOR, AUD_SKIP_REVISION, AUD_SKIP_BOUNDS, AUD_SKIP_SECTION,
+    AUD_SKIP_LOCK, AUD_SKIP_CAPACITY, AUD_SKIP_COUNT,
+} AudSkip;
+static uint32_t g_aud_skipped[AUD_SKIP_COUNT];
+
+static void aud_skip(AudSkip reason)
+{
+    __atomic_add_fetch(&g_aud_skipped[reason], 1, __ATOMIC_RELAXED);
+}
 
 void o2n_ipc_set_commit(uint32_t (*fn)(uint64_t addr, uint64_t size))
 {
     g_commit = fn;
+}
+
+void o2n_ipc_set_uncommitted(uint64_t (*fn)(uint64_t addr, uint64_t size))
+{
+    g_uncommitted = fn;
+}
+
+static void aud_reset(void)
+{
+    o2n_memset(g_aud_renderers, 0, sizeof(g_aud_renderers));
+    o2n_memset(g_aud_skipped, 0, sizeof(g_aud_skipped));
+    g_aud_headers = 0;
+}
+
+static AudRenderer *aud_renderer(uint32_t handle, bool create)
+{
+    AudRenderer *unused = NULL;
+    for (uint32_t i = 0; i < AUD_RENDERERS; i++) {
+        AudRenderer *r = &g_aud_renderers[i];
+        if (r->handle == handle) {
+            return r;
+        }
+        if (!r->handle && !unused) {
+            unused = r;
+        }
+    }
+    if (create && unused) {
+        unused->handle = handle;
+        return unused;
+    }
+    return NULL;
+}
+
+static void aud_pool_report(const AudRenderer *r, const AudPool *p, const char *event)
+{
+    O2N_INFO("audio DSP: %s h%x pool %u 0x%llx+0x%llx, newly backed 0x%llx, %llu updates",
+             event, r->handle, p->index, (unsigned long long)p->base,
+             (unsigned long long)p->size, (unsigned long long)p->backed,
+             (unsigned long long)r->updates);
+    const AudOffsets *w = &p->waves, *a = &p->contexts;
+    O2N_INFO("audio DSP: h%x pool %u wave active [0x%llx,0x%llx), observed [0x%llx,0x%llx); "
+             "ADPCM active [0x%llx,0x%llx), observed [0x%llx,0x%llx)",
+             r->handle, p->index,
+             (unsigned long long)w->active.lo, (unsigned long long)w->active.hi,
+             (unsigned long long)w->seen.lo, (unsigned long long)w->seen.hi,
+             (unsigned long long)a->active.lo, (unsigned long long)a->active.hi,
+             (unsigned long long)a->seen.lo, (unsigned long long)a->seen.hi);
+    uint64_t end = w->seen.hi > a->seen.hi ? w->seen.hi : a->seen.hi;
+    uint64_t pages = ((p->base & 0xfff) + p->size - 1) / 0x1000 + 1;
+    O2N_INFO("audio DSP: h%x pool %u highest offset 0x%llx, peak active/queued span 0x%llx/0x%llx, "
+             "4 KiB pages active/queued %u/%u, peaks %u/%u of %llu%s",
+             r->handle, p->index, (unsigned long long)(end ? end - 1 : 0),
+             (unsigned long long)p->peak_active, (unsigned long long)p->peak_queued,
+             p->active_pages, p->queued_pages, p->peak_active_pages, p->peak_queued_pages,
+             (unsigned long long)pages, pages > AUD_PAGE_WORDS * 64u ? " (coverage capped at 1 GiB)" : "");
+}
+
+static void aud_report(const AudRenderer *r, const char *event)
+{
+    for (uint32_t i = 0; i < r->count; i++) {
+        if (r->pools[i].attached) {
+            aud_pool_report(r, &r->pools[i], event);
+        }
+    }
+}
+
+void o2n_ipc_audio_status(bool final)
+{
+    if (!o2n_spin_trylock(&g_aud_lock)) {
+        return;
+    }
+    for (uint32_t i = 0; i < AUD_RENDERERS; i++) {
+        aud_report(&g_aud_renderers[i], final ? "final" : "periodic");
+    }
+    uint32_t counts[AUD_SKIP_COUNT], any = 0;
+    for (uint32_t i = 0; i < AUD_SKIP_COUNT; i++) {
+        counts[i] = __atomic_load_n(&g_aud_skipped[i], __ATOMIC_RELAXED);
+        any |= counts[i];
+    }
+    if (any) {
+        O2N_INFO("audio DSP: skipped descriptor %u, revision %u, bounds %u, sections %u, lock %u, capacity %u",
+                 counts[AUD_SKIP_DESCRIPTOR], counts[AUD_SKIP_REVISION], counts[AUD_SKIP_BOUNDS],
+                 counts[AUD_SKIP_SECTION], counts[AUD_SKIP_LOCK], counts[AUD_SKIP_CAPACITY]);
+    }
+    o2n_spin_unlock(&g_aud_lock);
+}
+
+static void aud_close(uint32_t handle)
+{
+    o2n_spin_lock(&g_aud_lock);
+    AudRenderer *r = aud_renderer(handle, false);
+    if (r) {
+        aud_report(r, "renderer closed");
+        o2n_memset(r, 0, sizeof(*r));
+    }
+    o2n_spin_unlock(&g_aud_lock);
+}
+
+static void aud_pool_init(AudPool *p, uint32_t index, uint64_t base, uint64_t size)
+{
+    o2n_memset(p, 0, sizeof(*p));
+    p->index = index;
+    p->base = base;
+    p->size = size;
+}
+
+static AudPool *aud_pool(AudRenderer *r, uint32_t index, uint64_t base, uint64_t size)
+{
+    for (uint32_t i = 0; i < r->count; i++) {
+        AudPool *p = &r->pools[i];
+        if (p->index == index) {
+            if (p->base != base || p->size != size) {
+                if (p->attached) {
+                    aud_pool_report(r, p, "replaced");
+                }
+                aud_pool_init(p, index, base, size);
+            }
+            return p;
+        }
+    }
+    if (r->count == AUD_TRACKED_POOLS) {
+        return NULL;
+    }
+    AudPool *p = &r->pools[r->count++];
+    aud_pool_init(p, index, base, size);
+    return p;
+}
+
+static void aud_track_backing(uint32_t handle, uint32_t index, uint64_t base, uint64_t size,
+                              uint64_t backed)
+{
+    if (!o2n_spin_trylock(&g_aud_lock)) {
+        aud_skip(AUD_SKIP_LOCK);
+        return;
+    }
+    AudRenderer *r = aud_renderer(handle, true);
+    AudPool *p = r ? aud_pool(r, index, base, size) : NULL;
+    if (p && !p->attached) {
+        p->backed += backed;
+    } else if (!p) {
+        aud_skip(AUD_SKIP_CAPACITY);
+    }
+    o2n_spin_unlock(&g_aud_lock);
 }
 
 static void aud_pools(const AudUpdate *u, uint64_t addr, uint64_t size)
@@ -1142,14 +1355,32 @@ static void aud_pools(const AudUpdate *u, uint64_t addr, uint64_t size)
         if (o2n_rd32(p + off + 16) != AUD_POOL_REQUEST_ATTACH || !len || base + len < base) {
             continue;
         }
+        uint64_t before = g_uncommitted ? g_uncommitted(base, len) : 0;
         uint32_t rc = g_commit(base, len);
-        if (__atomic_fetch_add(&g_aud_pool_logs, 1, __ATOMIC_RELAXED) < AUD_POOL_LOGS) {
-            O2N_INFO("ipc %s command %u: memory pool [0x%llx, +0x%llx) to attach, mapped "
-                     "first for the audio DSP -> 0x%x",
-                     u->c->name, u->c->req.cmd, (unsigned long long)base,
-                     (unsigned long long)len, rc);
-        }
+        uint64_t after = g_uncommitted ? g_uncommitted(base, len) : 0;
+        uint64_t backed = before > after ? before - after : 0;
+        uint32_t index = (uint32_t)((off - at) / AUD_POOL_BYTES);
+        O2N_INFO("audio DSP: h%x pool %u attach request 0x%llx+0x%llx, newly backed 0x%llx "
+                 "(unbacked 0x%llx -> 0x%llx), commit 0x%x",
+                 u->c->handle, index, (unsigned long long)base, (unsigned long long)len,
+                 (unsigned long long)backed, (unsigned long long)before, (unsigned long long)after, rc);
+        aud_track_backing(u->c->handle, index, base, len, backed);
     }
+}
+
+static void aud_log_header(uint32_t bit, const char *direction, const uint8_t *p, uint64_t size)
+{
+    if (__atomic_fetch_or(&g_aud_headers, bit, __ATOMIC_RELAXED) & bit) {
+        return;
+    }
+    uint32_t rev = o2n_rd32(p);
+    O2N_INFO("audio DSP: first %s header rev 0x%08x, buffer 0x%llx, total 0x%x, section bytes "
+             "behavior %x, pools %x, voices %x, channels %x, effects %x, mixes %x, sinks %x",
+             direction, rev, (unsigned long long)size, o2n_rd32(p + 0x3c),
+             o2n_rd32(p + 4), o2n_rd32(p + 8), o2n_rd32(p + 12), o2n_rd32(p + 16),
+             o2n_rd32(p + 20), o2n_rd32(p + 24), o2n_rd32(p + 28));
+    O2N_INFO("audio DSP: first %s header remaining section bytes perf %x, splitters %x, render info %x",
+             direction, o2n_rd32(p + 32), o2n_rd32(p + 36), o2n_rd32(p + 40));
 }
 
 static void aud_update_buffer(void *ctx, uint64_t addr, uint64_t size)
@@ -1157,6 +1388,13 @@ static void aud_update_buffer(void *ctx, uint64_t addr, uint64_t size)
     AudUpdate *u = ctx;
     if (size < AUD_UPDATE_HEADER + 4) {
         return;
+    }
+    if (!u->c->aud_in) {
+        u->c->aud_in = addr;
+        u->c->aud_in_size = size;
+        if (g_readable && g_readable(addr, AUD_UPDATE_HEADER)) {
+            aud_log_header(1, "input", (const uint8_t *)(uintptr_t)addr, size);
+        }
     }
     aud_pools(u, addr, size);
     if (!g_writable || !g_writable(addr, AUD_UPDATE_HEADER + 4)) {
@@ -1176,6 +1414,248 @@ static void aud_update_buffer(void *ctx, uint64_t addr, uint64_t size)
         u->changed = true;
         aud_rev_log(u->c, 2, "the update header and its behaviour section", rev);
     }
+}
+
+static void aud_output_buffer(void *ctx, uint64_t addr, uint64_t size)
+{
+    O2nIpcCall *c = ctx;
+    if (!c->aud_out && size >= AUD_UPDATE_HEADER) {
+        c->aud_out = addr;
+        c->aud_out_size = size;
+    }
+}
+
+static void aud_span(AudSpan *span, uint64_t lo, uint64_t hi)
+{
+    if (!span->hi || lo < span->lo) {
+        span->lo = lo;
+    }
+    if (hi > span->hi) {
+        span->hi = hi;
+    }
+}
+
+/* Count unique 4 KiB pages even when waves or their contexts overlap. */
+static uint32_t aud_pages(uint64_t *bits, uint64_t lo, uint64_t hi)
+{
+    uint64_t first = lo >> AUD_PAGE_SHIFT, last = (hi - 1) >> AUD_PAGE_SHIFT;
+    if (last >= AUD_PAGE_WORDS * 64u) {
+        last = AUD_PAGE_WORDS * 64u - 1;
+    }
+    uint32_t pages = 0;
+    for (uint64_t w = first / 64; w <= last / 64; w++) {
+        uint64_t mask = UINT64_MAX;
+        if (w == first / 64) {
+            mask &= UINT64_MAX << (first % 64);
+        }
+        if (w == last / 64) {
+            mask &= UINT64_MAX >> (63 - last % 64);
+        }
+        uint64_t added = mask & ~bits[w];
+        bits[w] |= mask;
+        if (added == UINT64_MAX) {
+            pages += 64;
+        } else {
+            for (; added; added &= added - 1) {
+                pages++;
+            }
+        }
+    }
+    return pages;
+}
+
+static void aud_track_wave(AudPool *p, AudOffsets *offsets, AudSpan *queued,
+                           const uint8_t *ref, bool active)
+{
+    uint64_t addr = o2n_rd64(ref), size = o2n_rd64(ref + 8), off = addr - p->base;
+    if (!size || addr < p->base || off >= p->size || size > p->size - off) {
+        return;
+    }
+    aud_span(&offsets->seen, off, off + size);
+    aud_span(queued, off, off + size);
+    uint64_t page_off = off + (p->base & 0xfff);
+    p->queued_pages += aud_pages(g_aud_queued_pages, page_off, page_off + size);
+    if (active) {
+        aud_span(&offsets->active, off, off + size);
+        p->active_pages += aud_pages(g_aud_active_pages, page_off, page_off + size);
+    }
+}
+
+/* REV? and newer use float biquads, shifting the queue and waves by 0x18.
+   Include queued buffer extents and ADPCM contexts. The renderer reports
+   completions, but does not expose DSP DMA addresses or byte traffic. */
+static void aud_track_voices(AudRenderer *r, const uint8_t *in, const uint8_t *out,
+                             uint32_t count, uint32_t stride)
+{
+    uint32_t shift = stride - AUD_VOICE_BYTES, queues = 0;
+    for (uint32_t i = 0; i < count; i++, in += stride, out += AUD_VOICE_OUT_BYTES) {
+        if (in[9] != 1) {
+            r->voices[i].known = false;
+            continue;
+        }
+        uint32_t node = o2n_rd32(in + 4);
+        uint32_t consumed = o2n_rd32(out + 8);
+        uint32_t queued = o2n_rd32(in + 0x3c + shift);
+        uint32_t head = o2n_rd32(in + 0x40 + shift);
+        if (stride == AUD_VOICE_BYTES) {
+            head &= 0xffffu;
+        }
+        uint32_t done = in[8] ? consumed :
+                        r->voices[i].known && r->voices[i].node == node
+                            ? consumed - r->voices[i].consumed : 0;
+        r->voices[i].node = node;
+        r->voices[i].consumed = consumed;
+        r->voices[i].known = true;
+        if (in[10] == 1 || !queued || queued > 4 || head >= 4) {
+            continue; /* stopped or a malformed ring */
+        }
+        if (done > queued) {
+            done = 0; /* resynchronize after a reset or a skipped update */
+        }
+        g_aud_queues[queues++] = (AudVoiceQueue){
+            .buffer = in + 0x60 + shift, .queued = queued, .done = done, .head = head,
+        };
+    }
+    for (uint32_t i = 0; i < r->count; i++) {
+        AudPool *p = &r->pools[i];
+        if (!p->attached) {
+            continue;
+        }
+        p->waves.active = p->contexts.active = (AudSpan){0};
+        p->active_pages = p->queued_pages = 0;
+        uint64_t words = ((p->base & 0xfff) + p->size - 1) / (64u << AUD_PAGE_SHIFT) + 1;
+        size_t clear = (words < AUD_PAGE_WORDS ? words : AUD_PAGE_WORDS) * sizeof(uint64_t);
+        o2n_memset(g_aud_active_pages, 0, clear);
+        o2n_memset(g_aud_queued_pages, 0, clear);
+        AudSpan submitted = {0}, current = {0};
+        for (uint32_t k = 0; k < queues; k++) {
+            const AudVoiceQueue *q = &g_aud_queues[k];
+            for (uint32_t j = 0; j < q->queued; j++) {
+                const uint8_t *w = q->buffer + ((q->head + j) & 3) * AUD_WAVE_BYTES;
+                aud_track_wave(p, &p->waves, &submitted, w, j >= q->done);
+                aud_track_wave(p, &p->contexts, &submitted, w + 0x20, j >= q->done);
+            }
+        }
+        if (p->waves.active.hi) {
+            aud_span(&current, p->waves.active.lo, p->waves.active.hi);
+        }
+        if (p->contexts.active.hi) {
+            aud_span(&current, p->contexts.active.lo, p->contexts.active.hi);
+        }
+        uint64_t active = current.hi - current.lo;
+        uint64_t queued = submitted.hi - submitted.lo;
+        if (active > p->peak_active) {
+            p->peak_active = active;
+        }
+        if (queued > p->peak_queued) {
+            p->peak_queued = queued;
+        }
+        if (p->active_pages > p->peak_active_pages) {
+            p->peak_active_pages = p->active_pages;
+        }
+        if (p->queued_pages > p->peak_queued_pages) {
+            p->peak_queued_pages = p->queued_pages;
+        }
+    }
+}
+
+static bool aud_update_readable(uint64_t addr, uint64_t size, uint64_t total, uint64_t end)
+{
+    return end <= total && total <= size && end <= UINT64_MAX - addr && g_readable(addr, end);
+}
+
+static bool aud_valid_revision(uint32_t rev)
+{
+    uint32_t magic = rev & AUD_REV_MASK;
+    return (magic == AUD_REV_S1 || magic == AUD_REV_S2) && (rev >> 24) >= '1';
+}
+
+static bool aud_renderer_update(const O2nIpcCall *c)
+{
+    return (c->req.cmd == 4 || c->req.cmd == 10) &&
+           (o2n_strcmp(c->name, "audren:u:0") == 0 || o2n_strcmp(c->name, "audren:u:3") == 0);
+}
+
+static void aud_finish(const O2nIpcCall *c)
+{
+    if (!c->aud_in || !c->aud_out) {
+        aud_skip(AUD_SKIP_DESCRIPTOR);
+        return;
+    }
+    if (!g_readable || !g_readable(c->aud_in, AUD_UPDATE_HEADER) ||
+        !g_readable(c->aud_out, AUD_UPDATE_HEADER)) {
+        aud_skip(AUD_SKIP_BOUNDS);
+        return;
+    }
+    const uint8_t *in = (const uint8_t *)(uintptr_t)c->aud_in;
+    const uint8_t *out = (const uint8_t *)(uintptr_t)c->aud_out;
+    aud_log_header(2, "output", out, c->aud_out_size);
+    uint32_t rev = o2n_rd32(in);
+    /* The output identifies the service revision. Its checked pool/voice
+       sections can be used even if the service and client revisions differ. */
+    if (!aud_valid_revision(rev) || !aud_valid_revision(o2n_rd32(out))) {
+        aud_skip(AUD_SKIP_REVISION);
+        return;
+    }
+    uint64_t pools = AUD_UPDATE_HEADER + (uint64_t)o2n_rd32(in + 4);
+    uint32_t pool_bytes = o2n_rd32(in + 8), pool_out_bytes = o2n_rd32(out + 8);
+    uint32_t pool_count = pool_bytes / AUD_POOL_BYTES;
+    if (pool_bytes % AUD_POOL_BYTES || pool_out_bytes != pool_count * AUD_POOL_OUT_BYTES) {
+        aud_skip(AUD_SKIP_SECTION);
+        return;
+    }
+    uint32_t in_total = o2n_rd32(in + 0x3c), out_total = o2n_rd32(out + 0x3c);
+    uint64_t pools_end = pools + pool_bytes, voices_out = AUD_UPDATE_HEADER + (uint64_t)pool_out_bytes;
+    if (!aud_update_readable(c->aud_in, c->aud_in_size, in_total, pools_end) ||
+        !aud_update_readable(c->aud_out, c->aud_out_size, out_total, voices_out)) {
+        aud_skip(AUD_SKIP_BOUNDS);
+        return;
+    }
+    if (!o2n_spin_trylock(&g_aud_lock)) {
+        aud_skip(AUD_SKIP_LOCK);
+        return;
+    }
+    AudRenderer *r = aud_renderer(c->handle, false);
+    if (r) {
+        r->updates++;
+        const uint8_t *pool_out = out + AUD_UPDATE_HEADER;
+        for (uint32_t i = 0; i < r->count;) {
+            AudPool *p = &r->pools[i];
+            if (p->index < pool_count) {
+                const uint8_t *input = in + pools + p->index * AUD_POOL_BYTES;
+                uint32_t previous = o2n_rd32(input + 16);
+                uint32_t state = o2n_rd32(pool_out + p->index * AUD_POOL_OUT_BYTES);
+                if (state == 0) {
+                    state = previous; /* recover an acknowledgement missed by the probe */
+                }
+                if (!p->attached && state == AUD_POOL_ATTACHED &&
+                    o2n_rd64(input) == p->base && o2n_rd64(input + 8) == p->size) {
+                    p->attached = true;
+                    aud_pool_report(r, p, "attached");
+                } else if (p->attached && (state == AUD_POOL_DETACHED || state == AUD_POOL_RELEASED)) {
+                    aud_pool_report(r, p, "detached");
+                    *p = r->pools[--r->count];
+                    continue;
+                }
+            }
+            i++;
+        }
+    }
+    uint32_t stride = (rev >> 24) >= AUD_VOICE_V2_REV ? AUD_VOICE_V2_BYTES : AUD_VOICE_BYTES;
+    uint32_t voice_bytes = o2n_rd32(in + 12), voice_count = voice_bytes / stride;
+    uint32_t voice_out_bytes = o2n_rd32(out + 12);
+    uint64_t voices = pools_end + o2n_rd32(in + 16);
+    if (voice_bytes % stride || voice_out_bytes != voice_count * AUD_VOICE_OUT_BYTES) {
+        aud_skip(AUD_SKIP_SECTION);
+    } else if (voice_count > AUD_TRACKED_VOICES) {
+        aud_skip(AUD_SKIP_CAPACITY);
+    } else if (!aud_update_readable(c->aud_in, c->aud_in_size, in_total, voices + voice_bytes) ||
+               !aud_update_readable(c->aud_out, c->aud_out_size, out_total, voices_out + voice_out_bytes)) {
+        aud_skip(AUD_SKIP_BOUNDS);
+    } else if (r) {
+        aud_track_voices(r, in + voices, out + voices_out, voice_count, stride);
+    }
+    o2n_spin_unlock(&g_aud_lock);
 }
 
 static void aud_revision(O2nIpcCall *c, void *msg, size_t cap)
@@ -1201,10 +1681,10 @@ static void aud_revision(O2nIpcCall *c, void *msg, size_t cap)
             aud_rev_log(c, device ? 8 : 1,
                         device ? "the audio device request" : "the renderer parameter", was);
         }
-    } else if ((o2n_strcmp(c->name, "audren:u:0") == 0 || o2n_strcmp(c->name, "audren:u:3") == 0) &&
-               (cmd == 4 || cmd == 10)) {
+    } else if (aud_renderer_update(c)) {
         AudUpdate u = {c, false};
-        walk_buffers(msg, cap, true, aud_update_buffer, &u);
+        walk_buffers(msg, cap, BUFFERS_IN, aud_update_buffer, &u);
+        walk_buffers(msg, cap, BUFFERS_OUT, aud_output_buffer, c);
         c->arg_changed |= u.changed;
     }
 }
@@ -2722,6 +3202,10 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
     bool closed = c->parsed && c->req.type == 2 && kernel_rc == O2N_IPC_KERNEL_SESSION_CLOSED;
     bool fail = result != 0 && !closed;
     c->result = result;
+    if (have_resp && !fail && c->req.cmif && !c->req.control && !c->req.domain &&
+        aud_renderer_update(c)) {
+        aud_finish(c);
+    }
 
     /* ConvertCurrentObjectToDomain answers with the root object's ID. */
     if (have_resp && result == 0 && c->req.control && c->req.cmd == 0 && resp.payload &&

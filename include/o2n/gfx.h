@@ -174,6 +174,8 @@ void o2n_nvn_pkg_status(bool final);
    made there (textures by size, buffers); then the rest of lazy memory.
    Supervisor thread: at each status tick and once at the stop. */
 void o2n_nvn_mem_status(bool final);
+/* Bytes in the range currently missing runtime-managed physical backing. */
+uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size);
 void o2n_nvn_s2_report(void); /* runtime threads */
 /* For a memory reclaim: fn(ctx, addr, size) for the CPU memory of every NVN
    memory pool. Any thread; reads the pool table without the service (pool

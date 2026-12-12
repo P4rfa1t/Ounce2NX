@@ -906,6 +906,7 @@ static void supervise(Handle game_thread)
             o2n_commit_log_status(false);
             o2n_gate_phys_status(false);
             o2n_reclaim_log_status(false);
+            o2n_ipc_audio_status(false);
             o2n_nvn_mem_status(false);
             o2n_nvn_pkg_status(false);
             o2n_stall_tick();
@@ -982,6 +983,7 @@ static void supervise(Handle game_thread)
     o2n_gate_phys_status(true);
     o2n_stall_final();
     o2n_reclaim_log_status(true);
+    o2n_ipc_audio_status(true);
     o2n_nvn_mem_status(true);
     o2n_nvn_s2_report();
     o2n_nvn_pkg_status(true);
@@ -1867,6 +1869,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_ipc_set_writable(o2n_gate_writable);
     o2n_ipc_set_scratch(o2n_gpu_arena_alloc, ipc_scratch_free);
     o2n_ipc_set_commit(o2n_gate_commit);
+    o2n_ipc_set_uncommitted(o2n_nvn_uncommitted);
     o2n_ipc_set_clock(uptime_ms);
     o2n_ipc_set_focus_hook(focus_changed);
     if (gi->language[0]) {

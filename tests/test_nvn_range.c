@@ -111,11 +111,159 @@ static void texture_pool_windows(void)
     assert(!o2n_nvn_range_overlaps(tight, cuts));
 }
 
+static void bounded_coalescing(void)
+{
+    const uint64_t cap = NVN_RANGE_COALESCE_CAP;
+    const uint64_t capped = 1ull << NVN_RANGE_TEXTURE_SHIFT;
+    const O2nNvnRangeBounds need = {2 * CHUNK, 3 * CHUNK}, none = {0, 0};
+    const O2nNvnRangeBounds pool = {0, 3 * cap};
+    check(o2n_nvn_range_coalesce(need, pool, none, cap, CHUNK), need.lo, need.lo + cap);
+    check(o2n_nvn_range_coalesce(need, pool, none, capped, CHUNK), need.lo, need.lo + capped);
+
+    /* Unbacked neighbours and pool edges bound the verified run. */
+    const O2nNvnRangeBounds resident = {CHUNK, 4 * CHUNK + 0x1000};
+    check(o2n_nvn_range_coalesce(need, resident, none, cap, CHUNK), CHUNK, 4 * CHUNK + 0x1000);
+    check(o2n_nvn_range_coalesce(need, (O2nNvnRangeBounds){0, 0}, none, cap, CHUNK),
+          need.lo, need.hi);
+    check(o2n_nvn_range_coalesce(need, pool, (O2nNvnRangeBounds){CHUNK, 2 * CHUNK}, cap, CHUNK),
+          need.lo, need.lo + cap);
+    check(o2n_nvn_range_coalesce(need, pool, (O2nNvnRangeBounds){cap, cap + CHUNK}, cap, CHUNK),
+          0, cap);
+    check(o2n_nvn_range_coalesce(need, pool, need, cap, CHUNK),
+          need.lo, need.hi); /* cut bytes can still be resident */
+    const O2nNvnRangeBounds cross = {cap - CHUNK, cap + CHUNK};
+    check(o2n_nvn_range_coalesce(cross, pool, none, cap, CHUNK), cross.lo, cross.lo + cap);
+    const O2nNvnRangeBounds large = {0, cap + CHUNK};
+    check(o2n_nvn_range_coalesce(large, pool, none, cap, CHUNK), large.lo, large.hi);
+
+    const O2nNvnRangeBounds off_page = {2 * CHUNK + 0x5000, 3 * CHUNK + 0x5000};
+    check(o2n_nvn_range_coalesce(off_page, pool, none, cap, CHUNK), off_page.lo, off_page.lo + cap);
+}
+
+static void captured_pool_cluster(void)
+{
+    /* The frame 490 capture had both of these overlapping partial blocks
+       in a 0x21 pool. A capped 256 KiB window covers both, across the old
+       bucket boundary, even with the pool's 4 KiB-aligned tail. */
+    const O2nNvnRangeBounds first = {0x31000, 0x61000}, next = {0x40000, 0x6f000};
+    const O2nNvnRangeBounds resident = {0, 0x6f000}, none = {0, 0};
+    const uint64_t cap = 1ull << NVN_RANGE_TEXTURE_SHIFT;
+    uint32_t texture = o2n_nvn_range_texture_class(0x21, false, 0);
+    assert(texture == NVN_RANGE_TEXTURE_CLASS);
+    assert(o2n_nvn_range_texture_class(0x24, false, 0) == texture);
+    assert(o2n_nvn_range_texture_class(0xa1, true, 0) == 0);
+    assert(o2n_nvn_range_texture_class(0xa1, true, 42) == 42);
+    assert(o2n_nvn_range_texture_class(0x22, false, 0) == 0);
+    O2nNvnRangeBounds block = o2n_nvn_range_coalesce(first, resident, none, cap, 0x1000);
+    assert(block.hi - block.lo <= cap && block.lo <= next.lo && next.hi <= block.hi);
+    assert(o2n_nvn_range_class_matches(texture, texture));
+    assert(!o2n_nvn_range_class_matches(texture, 0));
+    assert(!o2n_nvn_range_class_matches(texture, 42));
+
+    const O2nNvnRangeBounds hole = {0x65000, 0x6f000};
+    block = o2n_nvn_range_coalesce(first, (O2nNvnRangeBounds){0x31000, hole.lo}, none, cap, 0x1000);
+    assert(!o2n_nvn_range_overlaps(block, hole) && block.hi < next.hi);
+    block = o2n_nvn_range_coalesce(first, resident, hole, cap, 0x1000);
+    assert(!o2n_nvn_range_overlaps(block, hole) && block.hi < next.hi);
+}
+
+typedef struct {
+    O2nNvnRangeBounds first, tail;
+} ResidentRuns;
+
+static O2nNvnRangeBounds resident_run(void *ctx, uint64_t off, bool padding)
+{
+    const ResidentRuns *runs = ctx;
+    if (runs->first.lo <= off && off < runs->first.hi) {
+        return runs->first;
+    }
+    if (padding && runs->tail.lo <= off && off < runs->tail.hi) {
+        return runs->tail;
+    }
+    return (O2nNvnRangeBounds){0};
+}
+
+static void captured_pool_1084(void)
+{
+    const O2nNvnRangeBounds pool = {0, 0x6f000}, none = {0, 0};
+    const O2nNvnRangeBounds first = {0x35000, 0x55000}, second = {0x40000, 0x6f000};
+    const uint32_t flags = 0x21, texture = o2n_nvn_range_texture_class(flags, false, 0);
+    const uint64_t cap = o2n_nvn_range_window(flags, false, 512), align = 0x1000;
+    assert(texture && cap == 0x40000);
+    assert(!o2n_nvn_range_covers(first, second, align));
+
+    /* The resident tail is in a separate kernel query region. */
+    ResidentRuns runs = {first, {0x55000, 0x6f000}};
+    O2nNvnRangeBounds block = o2n_nvn_range_resident(first, pool, none, cap, align,
+                                                   resident_run, &runs);
+    check(block, 0x35000, 0x6f000);
+    assert(!o2n_nvn_range_contains(first, block));
+    /* A cap-sized ordinary block of the same size could also miss the tail. */
+    assert(!o2n_nvn_range_contains((O2nNvnRangeBounds){0x15000, 0x55000}, block));
+    unsigned blocks = 1, hits = 0;
+    if (o2n_nvn_range_covers(block, second, align) &&
+        o2n_nvn_range_class_matches(texture, texture)) {
+        hits++;
+    } else {
+        blocks++;
+    }
+    assert(blocks == 1 && hits == 1);
+
+    O2nNvnRangeBounds hole = {0x55000, 0x56000};
+    runs.tail.lo = hole.hi;
+    block = o2n_nvn_range_resident(first, pool, none, cap, align, resident_run, &runs);
+    check(block, first.lo, first.hi);
+    assert(!o2n_nvn_range_covers(block, second, align));
+
+    /* A cut remains off-limits when its pages are still mapped. */
+    runs.tail.lo = hole.lo;
+    O2nNvnRangeBounds cut = {0x60000, 0x61000};
+    block = o2n_nvn_range_resident(first, pool, cut, cap, align, resident_run, &runs);
+    check(block, first.lo, cut.lo);
+    assert(!o2n_nvn_range_overlaps(block, cut));
+    assert(!o2n_nvn_range_covers(block, second, align));
+}
+
+static void coalesced_retirement(void)
+{
+    const O2nNvnRangeBounds merged = {0, 4 * CHUNK}, first = {0, CHUNK},
+                           next = {2 * CHUNK, 3 * CHUNK};
+    uint64_t returnable[1] = {0};
+    assert(o2n_nvn_range_coalesce_lifetime(NULL, BASE, merged, CHUNK));
+    assert(o2n_nvn_range_coalesce_lifetime(returnable, BASE, merged, CHUNK));
+    o2n_nvn_range_mark(returnable, BASE, next, CHUNK);
+    assert(!o2n_nvn_range_coalesce_lifetime(returnable, BASE, merged, CHUNK));
+    assert(o2n_nvn_range_coalesce_lifetime(returnable, BASE, first, CHUNK));
+
+    const uint32_t format = 1, other_format = 2;
+    assert(o2n_nvn_range_class_matches(format, format));
+    assert(!o2n_nvn_range_class_matches(format, 0)); /* buffer or keep_data */
+    assert(!o2n_nvn_range_class_matches(format, other_format));
+    assert(o2n_nvn_range_class_matches(0, format)); /* existing ordinary blocks */
+
+    const uint64_t gpu = BASE, span = merged.hi - merged.lo;
+    assert(o2n_nvn_range_owns_gpu(gpu, span, gpu + first.lo));
+    assert(o2n_nvn_range_owns_gpu(gpu, span, gpu + next.lo));
+    assert(!o2n_nvn_range_owns_gpu(gpu, span, gpu - 1));
+    assert(!o2n_nvn_range_owns_gpu(gpu, span, gpu + span));
+    O2nNvnRangeUsers users = {0};
+    o2n_nvn_range_ref(&users, merged, first, true);
+    o2n_nvn_range_ref(&users, merged, next, true);
+    o2n_nvn_range_ref(&users, merged, first, false);
+    assert(!o2n_nvn_range_unused(users));
+    o2n_nvn_range_ref(&users, merged, next, false);
+    assert(o2n_nvn_range_unused(users)); /* eligible for the usual idle-fence retirement */
+}
+
 int main(void)
 {
     cut_texture();
     pool_neighbors();
     pool_edges();
     texture_pool_windows();
+    bounded_coalescing();
+    captured_pool_cluster();
+    captured_pool_1084();
+    coalesced_retirement();
     return 0;
 }

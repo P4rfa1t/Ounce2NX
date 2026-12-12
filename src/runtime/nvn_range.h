@@ -8,6 +8,8 @@
 
 #define NVN_RANGE_SHIFT 21 /* 2 MiB lookup slots and default windows */
 #define NVN_RANGE_TEXTURE_SHIFT 18 /* 256 KiB windows in pools with capped textures */
+#define NVN_RANGE_COALESCE_CAP (512ull << 10)
+#define NVN_RANGE_TEXTURE_CLASS UINT32_MAX
 
 typedef struct {
     uint64_t lo, hi;
@@ -42,6 +44,107 @@ static inline uint64_t o2n_nvn_range_window(uint32_t flags, bool range_gb, uint3
 static inline bool o2n_nvn_range_overlaps(O2nNvnRangeBounds a, O2nNvnRangeBounds b)
 {
     return a.lo < a.hi && b.lo < b.hi && a.lo < b.hi && b.lo < a.hi;
+}
+
+static inline bool o2n_nvn_range_contains(O2nNvnRangeBounds outer, O2nNvnRangeBounds inner)
+{
+    return outer.lo <= inner.lo && inner.hi <= outer.hi;
+}
+
+static inline bool o2n_nvn_range_covers(O2nNvnRangeBounds block, O2nNvnRangeBounds need,
+                                       uint64_t align)
+{
+    return o2n_nvn_range_contains(block, need) && !(block.lo & (align - 1));
+}
+
+/* Prefer forward growth for ascending allocations. Preserve the block
+   start's alignment and allow a page-aligned end at the pool boundary. */
+static inline O2nNvnRangeBounds o2n_nvn_range_coalesce(O2nNvnRangeBounds need,
+                                                      O2nNvnRangeBounds resident,
+                                                      O2nNvnRangeBounds cuts,
+                                                      uint64_t cap, uint64_t align)
+{
+    if (need.lo >= need.hi || need.lo < resident.lo || need.hi > resident.hi ||
+        need.hi - need.lo >= cap || o2n_nvn_range_overlaps(need, cuts)) {
+        return need;
+    }
+    if (cuts.lo < cuts.hi) {
+        if (cuts.hi <= need.lo && cuts.hi > resident.lo) {
+            resident.lo = cuts.hi;
+        }
+        if (cuts.lo >= need.hi && cuts.lo < resident.hi) {
+            resident.hi = cuts.lo;
+        }
+    }
+    uint64_t grow = cap - (need.hi - need.lo);
+    uint64_t tail = resident.hi - need.hi;
+    uint64_t hi = need.hi + ((tail < grow ? tail : grow) & ~0xfffull);
+    grow = cap - (hi - need.lo);
+    uint64_t head = need.lo - resident.lo;
+    uint64_t lo = need.lo - ((head < grow ? head : grow) & ~(align - 1));
+    return (O2nNvnRangeBounds){lo, hi};
+}
+
+typedef O2nNvnRangeBounds (*O2nNvnRangeQuery)(void *ctx, uint64_t off, bool padding);
+
+/* Query the seed and then contiguous padding. Kernel region boundaries
+   can also mark changes in attributes or reference counts within a run. */
+static inline O2nNvnRangeBounds o2n_nvn_range_resident(
+    O2nNvnRangeBounds need, O2nNvnRangeBounds pool, O2nNvnRangeBounds cuts,
+    uint64_t cap, uint64_t align, O2nNvnRangeQuery query, void *ctx)
+{
+    uint64_t end = need.lo;
+    while (end < need.hi) {
+        O2nNvnRangeBounds run = query(ctx, end, false);
+        if (run.lo > end || run.hi <= end) {
+            return need;
+        }
+        end = run.hi;
+    }
+    O2nNvnRangeBounds want = o2n_nvn_range_coalesce(need, pool, cuts, cap, align);
+    uint64_t hi = need.hi;
+    while (hi < want.hi) {
+        O2nNvnRangeBounds run = query(ctx, hi, true);
+        if (run.lo > hi || run.hi <= hi) {
+            break;
+        }
+        hi = run.hi < want.hi ? run.hi : want.hi;
+    }
+    want = o2n_nvn_range_coalesce(need, (O2nNvnRangeBounds){pool.lo, hi}, cuts, cap, align);
+    uint64_t lo = need.lo;
+    while (lo > want.lo) {
+        O2nNvnRangeBounds run = query(ctx, lo - 1, true);
+        if (run.lo >= lo || run.hi < lo) {
+            break;
+        }
+        lo = run.lo > want.lo ? run.lo : want.lo;
+    }
+    return o2n_nvn_range_coalesce(need, (O2nNvnRangeBounds){lo, hi}, cuts, cap, align);
+}
+
+static inline uint32_t o2n_nvn_range_texture_class(uint32_t flags, bool returnable,
+                                                   uint32_t attachment_format)
+{
+    if (flags & (NVN_POOL_SHADER_CODE | NVN_POOL_GPU_NO_ACCESS |
+                 NVN_POOL_VIRTUAL | NVN_POOL_PHYSICAL | NVN_POOL_CPU_UNCACHED)) {
+        return 0;
+    }
+    if (returnable) {
+        return flags & NVN_POOL_COMPRESSIBLE ? attachment_format : 0;
+    }
+    return NVN_RANGE_TEXTURE_CLASS;
+}
+
+/* Expanded blocks stay out of raw buffer lookup. Independently returnable
+   pools additionally restrict reuse to the original attachment format. */
+static inline bool o2n_nvn_range_class_matches(uint32_t range_class, uint32_t request_class)
+{
+    return !range_class || range_class == request_class;
+}
+
+static inline bool o2n_nvn_range_owns_gpu(uint64_t gpu, uint64_t size, uint64_t address)
+{
+    return address >= gpu && address - gpu < size;
 }
 
 static inline void o2n_nvn_range_ref(O2nNvnRangeUsers *users, O2nNvnRangeBounds range,
@@ -109,6 +212,15 @@ static inline bool o2n_nvn_range_marked(const uint64_t *bits, uint64_t base,
                                         O2nNvnRangeBounds bytes, uint64_t chunk)
 {
     return bits && o2n_nvn_range_bitmap(bits, NULL, base, bytes, chunk);
+}
+
+/* No chunk in an expanded block may become independently returnable
+   while another attachment using the same block is still alive. */
+static inline bool o2n_nvn_range_coalesce_lifetime(const uint64_t *returnable,
+                                                  uint64_t base, O2nNvnRangeBounds bytes,
+                                                  uint64_t chunk)
+{
+    return !o2n_nvn_range_marked(returnable, base, bytes, chunk);
 }
 
 static inline bool o2n_nvn_range_keep_expired(bool urgent, uint32_t frames, uint32_t fini_frame,

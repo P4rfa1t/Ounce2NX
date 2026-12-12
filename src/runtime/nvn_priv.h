@@ -322,6 +322,7 @@ typedef struct NvnRange {
     bool image; /* has deko3d's image mappings (textures can use it) */
     bool disp_only; /* dedicated partial block for a slim display image */
     bool keep_data; /* packaged, display, video or buffer image storage */
+    uint32_t texture_class; /* nonzero for an expanded texture-only block */
     O2nNvnRangeUsers users;
     struct NvnXImg *ximg; /* else image mappings of the runtime's own, at the first texture */
     struct NvnRange *next;
@@ -718,6 +719,7 @@ typedef struct {
     bool cs_open;
     bool cs_img_open; /* image dispatch pending a compute wait on this queue */
     bool gfx_img_open; /* graphics image accesses pending a producer writeback */
+    uint8_t pool4_pass; /* pending depth pass telemetry, bucket + 1 */
     uint32_t cs_bits;
     uint64_t cs_keys[8]; /* the open stretch's distinct compute shaders (the first 8) */
     uint8_t cs_nkeys;
@@ -986,9 +988,6 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
 /* Maps the runs of virtual pool slot under [off, off + size) that wait for
    their first use (service thread). */
 uint32_t o2n_nvn_vpool_ensure(uint32_t slot, uint64_t off, uint64_t size);
-/* Bytes of [addr, addr + size) of a pool's memory not committed now: lazy
-   memory never mapped, or given back (o2n/giveback.h). */
-uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size);
 /* The deko3d device is closed. */
 void o2n_nvn_vpool_device_reset(void);
 /* nvn_dk.c: makes lazily mapped memory of pool h real before the GPU maps it. */
