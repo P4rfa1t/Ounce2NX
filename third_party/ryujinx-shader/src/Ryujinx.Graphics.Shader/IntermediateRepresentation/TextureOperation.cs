@@ -40,9 +40,14 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
             Binding = setAndBinding.Binding;
         }
 
-        public void TurnIntoArray(SetBindingPair textureSetAndBinding, SetBindingPair samplerSetAndBinding)
+        public void TurnIntoArray(SetBindingPair textureSetAndBinding, SetBindingPair samplerSetAndBinding, bool packedPoolHandle = false)
         {
             TurnIntoArray(textureSetAndBinding);
+
+            if (packedPoolHandle)
+            {
+                Flags |= TextureFlags.PackedPoolHandle;
+            }
 
             SamplerSet = samplerSetAndBinding.SetIndex;
             SamplerBinding = samplerSetAndBinding.Binding;

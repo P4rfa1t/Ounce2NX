@@ -26,7 +26,7 @@ static class TextureQuerySizeTest
         var options = new TranslationOptions(TargetLanguage.Glsl, TargetApi.OpenGL, TranslationFlags.Ampere);
         string glsl = Translator.CreateContext(0, accessor, options).Translate().Code;
 
-        const string expected = "textureSize(sampler2D(uvec2(uint(17) | (uint(2) << 20), 0u)), 3).r";
+        const string expected = "textureSize(sampler2D(uvec2(0x200011u, 0u)), 3).r";
         if (!glsl.Contains(expected, StringComparison.Ordinal))
         {
             Console.Error.WriteLine($"texture-query-size: expected {expected}\n{glsl}");

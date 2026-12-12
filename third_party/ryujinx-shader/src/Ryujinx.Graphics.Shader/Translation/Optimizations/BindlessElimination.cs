@@ -16,7 +16,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         private const int NvnSeparateSamplerEnd = NvnSeparateSamplerBase + 8 * 128;
 
         // nxnative: deferSeveral leaves the reads whose handle merges several constant buffer handles to a second sweep (see TryTableHandle)
-        public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, bool deferSeveral = false)
+        public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, bool nativeGlsl, bool deferSeveral = false)
         {
             // We can turn a bindless into regular access by recognizing the pattern
             // produced by the compiler for separate texture and sampler.
@@ -59,7 +59,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
 
                 if (!converted &&
-                    !GenerateBindlessAccess(block, resourceManager, gpuAccessor, texOp, node))
+                    !GenerateBindlessAccess(block, resourceManager, gpuAccessor, texOp, node, nativeGlsl))
                 {
                     // If we can't do bindless elimination, remove the texture operation.
                     // Set any destination variables to zero.
@@ -385,7 +385,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
             TextureOperation texOp,
-            LinkedListNode<INode> node)
+            LinkedListNode<INode> node,
+            bool nativeGlsl)
         {
             if (!gpuAccessor.QueryHostSupportsSeparateSampler())
             {
@@ -414,18 +415,21 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 texOp.Type = SamplerType.Texture2D | SamplerType.Multisample;
             }
 
-            Operand textureHandle = OperandHelper.Local();
-            Operand samplerHandle = OperandHelper.Local();
-            Operand textureIndex = OperandHelper.Local();
-
-            block.Operations.AddBefore(node, new Operation(Instruction.BitwiseAnd, textureHandle, bindlessHandle, OperandHelper.Const(0xfffff)));
-            block.Operations.AddBefore(node, new Operation(Instruction.ShiftRightU32, samplerHandle, bindlessHandle, OperandHelper.Const(20)));
-
             int texturePoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QueryTextureArrayLengthFromPool()) : NvnSlotArrayLength;
+            int samplerPoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QuerySamplerArrayLengthFromPool()) : NvnSlotArrayLength;
+            bool packedPoolHandle = pooled && nativeGlsl && gpuAccessor.QueryHostBindlessPoolHandles() &&
+                texturePoolLength == 1 << 20 && samplerPoolLength == 1 << 12;
 
-            block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, textureIndex, textureHandle, OperandHelper.Const(texturePoolLength - 1)));
+            // Every bit pattern already names a valid pair of indices in full-width pools.
+            if (!packedPoolHandle)
+            {
+                Operand textureHandle = OperandHelper.Local();
+                Operand textureIndex = OperandHelper.Local();
 
-            texOp.SetSource(0, textureIndex);
+                block.Operations.AddBefore(node, new Operation(Instruction.BitwiseAnd, textureHandle, bindlessHandle, OperandHelper.Const(0xfffff)));
+                block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, textureIndex, textureHandle, OperandHelper.Const(texturePoolLength - 1)));
+                texOp.SetSource(0, textureIndex);
+            }
 
             bool hasSampler = !texOp.Inst.IsImage();
 
@@ -441,13 +445,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (hasSampler)
             {
-                Operand samplerIndex = OperandHelper.Local();
+                if (!packedPoolHandle)
+                {
+                    Operand samplerHandle = OperandHelper.Local();
+                    Operand samplerIndex = OperandHelper.Local();
 
-                int samplerPoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QuerySamplerArrayLengthFromPool()) : NvnSlotArrayLength;
-
-                block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, samplerIndex, samplerHandle, OperandHelper.Const(samplerPoolLength - 1)));
-
-                texOp.InsertSource(1, samplerIndex);
+                    block.Operations.AddBefore(node, new Operation(Instruction.ShiftRightU32, samplerHandle, bindlessHandle, OperandHelper.Const(20)));
+                    block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, samplerIndex, samplerHandle, OperandHelper.Const(samplerPoolLength - 1)));
+                    texOp.InsertSource(1, samplerIndex);
+                }
 
                 SetBindingPair samplerSetAndBinding = resourceManager.GetTextureOrImageBinding(
                     texOp.Inst,
@@ -458,7 +464,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct),
                     samplerPoolLength);
 
-                texOp.TurnIntoArray(textureSetAndBinding, samplerSetAndBinding);
+                texOp.TurnIntoArray(textureSetAndBinding, samplerSetAndBinding, packedPoolHandle);
             }
             else
             {

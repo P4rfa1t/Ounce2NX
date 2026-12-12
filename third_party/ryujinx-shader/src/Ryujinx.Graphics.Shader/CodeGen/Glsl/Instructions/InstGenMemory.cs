@@ -640,6 +640,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
 
         private static string GetSamplerName(CodeGenContext context, AstTextureOperation texOp, ref int srcIndex)
         {
+            if ((texOp.Flags & TextureFlags.PackedPoolHandle) != 0)
+            {
+                string handle = GetSourceExpr(context, texOp.GetSource(srcIndex++), AggregateType.U32);
+                return $"{texOp.Type.GlslSamplerTypeName}(uvec2({handle}, 0u))";
+            }
+
             TextureDefinition textureDefinition = context.Properties.Textures[texOp.GetTextureSetAndBinding()];
             string name = textureDefinition.Name;
 

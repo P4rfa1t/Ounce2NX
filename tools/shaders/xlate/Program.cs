@@ -36,6 +36,8 @@ sealed class Accessor : IGpuAccessor
 
     readonly byte[] _c1;
     readonly JsonObject _host;
+    public int TexturePoolLength { get; init; } = 1 << 20;
+    public int SamplerPoolLength { get; init; } = 1 << 12;
     public Accessor(byte[] code, byte[] c1, JsonObject job, JsonObject host)
     {
         _code = code; _job = job; _host = host;
@@ -159,9 +161,9 @@ sealed class Accessor : IGpuAccessor
         int b = _tex; _tex += count; return new(0, b);
     }
     public SetBindingPair CreateImageBinding(int count, bool isBuffer) { int b = _img; _img += count; return new(0, b); }
-    public int QuerySamplerArrayLengthFromPool() => 1 << 12;
+    public int QuerySamplerArrayLengthFromPool() => SamplerPoolLength;
     public int QueryTextureArrayLengthFromBuffer(int slot) => 32;
-    public int QueryTextureArrayLengthFromPool() => 1 << 20;
+    public int QueryTextureArrayLengthFromPool() => TexturePoolLength;
     int Local(int i) => _job["local"] is JsonArray a && a.Count > i ? (int)a[i] : 1;
     public int QueryComputeLocalSizeX() => Local(0);
     public int QueryComputeLocalSizeY() => Local(1);
@@ -182,7 +184,7 @@ static class Program
     };
 
     // Bump when the front end changes generated code or binding metadata.
-    const int XLATE_FORMAT_VERSION = 2;
+    const int XLATE_FORMAT_VERSION = 3;
 
     static int Main(string[] args)
     {
