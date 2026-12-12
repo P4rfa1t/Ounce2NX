@@ -3,6 +3,22 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## 0.1.4.1
+
+Build your titles again for this version.
+
+### Fixed
+
+- Mario Tennis Fever: in a tower stage the next opponent could stop coming
+  in, and the stage could not go on. The reworked 30 fps limiter caused it.
+
+### Changed
+
+- Mario Tennis Fever: the reworked 30 fps limiter is turned off, so no game
+  mode can get stuck from it.
+- Mario Tennis Fever: **Nearby shadow map** now starts at Off again.
+- Mario Tennis Fever: **Texture detail** now starts at 512 colour.
+
 ## 0.1.4
 
 Build your titles again for this version.

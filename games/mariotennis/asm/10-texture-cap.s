@@ -39,9 +39,10 @@
 // BC6H (HDR) and uncompressed textures keep their full size, as in Fast
 // Fusion.
 //
-// The cap is the row's: 128, 256 or 512 on the longest side (512 the
-// default: the look of the play setup's Texture size 512, without the
-// memory that setting cannot give back), or Full (the game's own code).
+// The cap is the row's: 128, 256 or 512 on the longest side, or Full (the
+// game's own code). The default is 512 colour: colour textures at 512, the
+// rest at 256 (512 alone: the look of the play setup's Texture size 512,
+// without the memory that setting cannot give back).
 // A run at 512 (with Texture size 512) left the runtime 95 MiB
 // of larger levels to leave out, against 310 to 900 MiB in earlier runs
 // of that length, and peaked at 2173 MiB of process memory, against 2400
@@ -56,8 +57,8 @@
 
 //! base = 0x0
 //! option = texcap:full off Texture detail: Full
-//! option = texcap:512 on Texture detail: 512
-//! option = texcap:512c off Texture detail: 512 colour
+//! option = texcap:512 off Texture detail: 512
+//! option = texcap:512c on Texture detail: 512 colour
 //! option = texcap:256 off Texture detail: 256
 //! option = texcap:256c off Texture detail: 256 colour
 //! option = texcap:128 off Texture detail: 128
