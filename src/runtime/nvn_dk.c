@@ -765,6 +765,7 @@ static void guard_log(const char *what)
    stopping (o2n_nv_out_of_memory): no more requests for the driver to fail
    on. */
 static bool g_nv_oom;
+static bool pool_premap_evict_all(void);
 
 /* The pool whose block the next memblock_create makes (range_get,
    pool_block), for the address space list; 0 for any other block. Service
@@ -776,7 +777,7 @@ static void space_note_at(uint32_t what, uint32_t slot, uint64_t gpu, uint64_t s
 /* dkMemBlockCreate that returns NULL on failure, as its prototype says; ra
    is the call site, for the address space list. */
 static __attribute__((noinline)) DkMemBlock memblock_make(const DkMemBlockMaker *mm, uint64_t ra,
-                                                          bool check_oom)
+                                                          bool check_oom, bool speculative)
 {
     uint32_t pool = g_space_pool;
     g_space_pool = 0;
@@ -799,6 +800,9 @@ static __attribute__((noinline)) DkMemBlock memblock_make(const DkMemBlockMaker 
         return NULL;
     }
     DkMemBlock mb = dkMemBlockCreate(mm);
+    if (!mb && !speculative && pool_premap_evict_all()) {
+        mb = dkMemBlockCreate(mm);
+    }
     GUARD_END(&g);
     if (!mb && check_oom && o2n_nv_out_of_memory("a deko3d memory block")) {
         __atomic_store_n(&g_nv_oom, true, __ATOMIC_RELEASE);
@@ -812,7 +816,7 @@ static __attribute__((noinline)) DkMemBlock memblock_make(const DkMemBlockMaker 
 
 static __attribute__((noinline)) DkMemBlock memblock_create(const DkMemBlockMaker *mm)
 {
-    return memblock_make(mm, (uint64_t)(uintptr_t)__builtin_return_address(0), true);
+    return memblock_make(mm, (uint64_t)(uintptr_t)__builtin_return_address(0), true, false);
 }
 
 static void dk_imagestore_check(DkDevice dev)
@@ -1242,7 +1246,7 @@ out:
 
 __attribute__((noinline)) DkMemBlock o2n_nvn_memblock(const DkMemBlockMaker *mm)
 {
-    return memblock_make(mm, (uint64_t)(uintptr_t)__builtin_return_address(0), true);
+    return memblock_make(mm, (uint64_t)(uintptr_t)__builtin_return_address(0), true, false);
 }
 
 uint32_t o2n_nvn_dk_errors(void)
@@ -3380,6 +3384,8 @@ static bool gb_pool(const NvnPoolHost *h)
 static bool gb_own_on(void);
 static bool g_range_pending;
 static uint64_t range_reclaim(uint64_t addr, uint64_t size, bool urgent, bool oom);
+static void pool_lifecycle_snapshot(const char *reason);
+static void pool_publish_block(uint32_t slot, NvnPoolHost *h, DkMemBlock mb, uint32_t flags);
 
 /* nvnMemoryPoolInitialize of such a pool (NC_POOL_BLOCK, a[1] = 2): gives
    back its all-zero chunks before anything maps them for the GPU. */
@@ -3843,6 +3849,9 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
            Bound polling to nine 5 ms waits. */
         uint32_t rc = gb_back_wait(addr, size, 10);
         if (rc) {
+            if (rc == O2N_COMMIT_RC_LIMIT) {
+                pool_lifecycle_snapshot("map 0x10801");
+            }
             O2N_ERR("NVN: memory pool %u: mapping 0x%lx bytes it gave back again failed: 0x%x; "
                     "what uses them is not drawn",
                     slot, (unsigned long)size, rc);
@@ -3876,6 +3885,9 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
     }
     uint32_t rc = o2n_commit_range(&g_o2n_commit, addr, size);
     if (rc) {
+        if (rc == O2N_COMMIT_RC_LIMIT) {
+            pool_lifecycle_snapshot("map 0x10801");
+        }
         O2N_ERR("NVN: memory pool %u: mapping 0x%lx bytes of lazy memory failed: 0x%x", slot,
                 (unsigned long)size, rc);
     }
@@ -4012,6 +4024,160 @@ static O2nNvnRangeBounds range_resident(void *ctx, uint64_t off, bool padding)
     uint64_t end = mi.addr + mi.size - base;
     return (O2nNvnRangeBounds){mi.addr > base ? mi.addr - base : 0,
                                end < h->size ? end : h->size};
+}
+
+static O2nNvnPremapBudget g_premap_budget;
+static uint32_t g_premap_live, g_premap_closed_at = UINT32_MAX;
+static uint32_t g_premap_slots[O2N_NVN_PREMAP_COUNT];
+static uint32_t g_premap_budget_skips, g_premap_pressure_skips;
+static uint64_t g_premap_made, g_premap_hits, g_premap_dropped;
+
+static bool pool_premap_pressure(void)
+{
+    return __atomic_load_n(&g_nv_oom, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_RELAXED) ||
+           __atomic_load_n(&g_o2n_gate_phys.pending, __ATOMIC_RELAXED);
+}
+
+/* Game threads can bypass the service once this frame's budget is closed. */
+bool o2n_nvn_premap_offer(void)
+{
+    uint32_t frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
+    if (pool_premap_pressure()) {
+        __atomic_add_fetch(&g_premap_pressure_skips, 1, __ATOMIC_RELAXED);
+        return false;
+    }
+    if (__atomic_load_n(&g_premap_closed_at, __ATOMIC_RELAXED) == frame) {
+        __atomic_add_fetch(&g_premap_budget_skips, 1, __ATOMIC_RELAXED);
+        return false;
+    }
+    return true;
+}
+
+static DkMemBlock pool_premap_remove(NvnPoolHost *h)
+{
+    DkMemBlock mb = __atomic_exchange_n(&h->premap, NULL, __ATOMIC_ACQ_REL);
+    if (mb) {
+        uint32_t slot = (uint32_t)(h - g_nvn.pools) + 1;
+        for (uint32_t i = 0; i < g_premap_live; i++) {
+            if (g_premap_slots[i] == slot) {
+                g_premap_slots[i] = g_premap_slots[--g_premap_live];
+                break;
+            }
+        }
+    }
+    return mb;
+}
+
+static bool pool_premap_discard(NvnPoolHost *h)
+{
+    DkMemBlock mb = pool_premap_remove(h);
+    if (mb) {
+        dkMemBlockDestroy(mb);
+        g_premap_dropped++;
+    }
+    return mb != NULL;
+}
+
+/* A pending block has never been handed to a queue or a game thread.
+   Dropping these blocks needs no GPU fence. */
+static bool pool_premap_evict_all(void)
+{
+    bool dropped = g_premap_live != 0;
+    while (g_premap_live) {
+        pool_premap_discard(&g_nvn.pools[g_premap_slots[g_premap_live - 1] - 1]);
+    }
+    return dropped;
+}
+
+static void pool_premap_age(uint32_t frame)
+{
+    for (uint32_t i = 0; i < g_premap_live;) {
+        NvnPoolHost *h = &g_nvn.pools[g_premap_slots[i] - 1];
+        if (frame - h->premap_frame >= 4) {
+            pool_premap_discard(h);
+        } else {
+            i++;
+        }
+    }
+}
+
+static bool pool_premap_take(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t size, bool cut)
+{
+    if (!h->premap) {
+        return false;
+    }
+    if (!o2n_nvn_premap_reusable(h->size, off, size, cut) || h->cut_hi || h->ranges ||
+        h->alias || h->state || pool_premap_pressure()) {
+        pool_premap_discard(h);
+        return false;
+    }
+    uint32_t flags = pool_dk_flags(h) | (h->noimage ? 0 : DkMemBlockFlags_Image);
+    pool_publish_block(slot, h, pool_premap_remove(h), flags);
+    g_premap_hits++;
+    return true;
+}
+
+static void pool_premap(uint32_t slot)
+{
+    NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    uint64_t base = (uintptr_t)h->cpu, size = h->size;
+    if (!g_nvn.dev || h->state || h->premap || h->ranges || h->cut_hi || h->dropped ||
+        !o2n_nvn_premap_candidate(h->flags, base, size, O2N_NVN_PREMAP_CAP)) {
+        return;
+    }
+    uint32_t frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
+    uint64_t start = armGetSystemTick();
+    u64 used = 0, total = 0;
+    bool pressure = pool_premap_pressure() ||
+                    R_FAILED(svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) ||
+                    R_FAILED(svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) ||
+                    used >= total || total - used <= GPU_MAP_HEADROOM;
+    if (!o2n_nvn_premap_begin(&g_premap_budget, frame, g_premap_live, pressure)) {
+        if (pressure) {
+            __atomic_add_fetch(&g_premap_pressure_skips, 1, __ATOMIC_RELAXED);
+            pool_premap_evict_all();
+        } else {
+            __atomic_add_fetch(&g_premap_budget_skips, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_premap_closed_at, frame, __ATOMIC_RELAXED);
+        }
+        return;
+    }
+    /* Skip managed pages that the game or the mip-cut path can return. Verify
+       the whole pool, including padding outside the first image or buffer. */
+    if (!o2n_nvn_may_drop(base) && !o2n_nvn_may_drop(base + size - 1) &&
+        !o2n_nvn_uncommitted(base, size) && disp_alias(h, 0, size, false)) {
+        uint64_t end = 0;
+        while (end < size) {
+            O2nNvnRangeBounds run = range_resident(h, end, true);
+            if (run.lo > end || run.hi <= end) {
+                break;
+            }
+            end = run.hi;
+        }
+        if (end == size && !pool_premap_pressure() &&
+            g_premap_budget.ns + armTicksToNs(armGetSystemTick() - start) < O2N_NVN_PREMAP_NS) {
+            DkMemBlockMaker mm;
+            dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)size);
+            bool own = o2n_nvn_own_images();
+            mm.flags = pool_dk_flags(h) | (own ? 0 : DkMemBlockFlags_Image);
+            mm.storage = h->cpu;
+            g_space_pool = slot;
+            DkMemBlock mb = memblock_make(&mm, (uintptr_t)__builtin_return_address(0), false, true);
+            if (mb) {
+                h->noimage = own;
+                h->premap_frame = frame;
+                g_premap_slots[g_premap_live++] = slot;
+                __atomic_store_n(&h->premap, mb, __ATOMIC_RELEASE);
+                g_premap_made++;
+            }
+        }
+    }
+    g_premap_budget.ns += armTicksToNs(armGetSystemTick() - start);
+    if (g_premap_budget.ns >= O2N_NVN_PREMAP_NS ||
+        g_premap_budget.attempts >= O2N_NVN_PREMAP_COUNT) {
+        __atomic_store_n(&g_premap_closed_at, frame, __ATOMIC_RELAXED);
+    }
 }
 
 static CoalesceSkip range_coalesce(NvnPoolHost *h, O2nNvnRangeBounds need,
@@ -4187,7 +4353,7 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size, bool cut,
                 mm.size = (uint32_t)(grown.hi - grown.lo);
                 mm.storage = h->cpu + grown.lo;
                 g_space_pool = slot;
-                mb = memblock_make(&mm, caller, false);
+                mb = memblock_make(&mm, caller, false, false);
                 g_blk_map_ticks += armGetSystemTick() - before;
                 if (mb) {
                     lo = grown.lo;
@@ -4208,12 +4374,12 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size, bool cut,
             continue;
         }
         g_space_pool = slot;
-        mb = memblock_make(&mm, caller, false);
+        mb = memblock_make(&mm, caller, false, false);
         if (!mb && image) {
             mm.flags &= ~DkMemBlockFlags_Image;
             image = false;
             g_space_pool = slot;
-            mb = memblock_make(&mm, caller, false);
+            mb = memblock_make(&mm, caller, false, false);
         }
         g_blk_map_ticks += armGetSystemTick() - mapped;
         if (mb) {
@@ -5062,6 +5228,69 @@ static uint64_t range_give_back(NvnPoolHost *h, O2nNvnRangeBounds bytes)
    the remaining bits hold its increasing ticket. */
 static uint64_t g_range_request, g_range_done, g_range_reclaimed;
 
+static uint32_t g_lifecycle_live;
+
+static uint32_t pool_frame(void)
+{
+    return __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
+}
+
+static void pool_lifecycle_log(uint32_t slot, const NvnPoolHost *h, const char *event,
+                               const char *reason)
+{
+    O2N_INFO("NVN: large pool %u gen %u flags 0x%x, %lu bytes: frame %u, created %u, "
+             "last texture %d, last draw/dispatch %d, finalized %d, active textures %u, "
+             "%lu bytes in GPU blocks (%s: %s)",
+             slot, h->serial, h->flags, (unsigned long)h->size, pool_frame(), h->created_frame,
+             (int32_t)h->last_texture_frame, (int32_t)h->last_draw_frame,
+             (int32_t)h->finalize_frame, h->active_textures,
+             (unsigned long)(h->range_bytes + (h->mb ? h->size : 0)), event, reason);
+}
+
+static void pool_lifecycle_snapshot(const char *event)
+{
+    if (!g_lifecycle_live) {
+        return;
+    }
+    for (uint32_t i = 0, n = nvn_pools_top(); i < n; i++) {
+        const NvnPoolHost *h = &g_nvn.pools[i];
+        if (h->lifecycle) {
+            const char *reason = h->active_textures ? "live textures"
+                                 : __atomic_load_n(&h->cmdmem, __ATOMIC_ACQUIRE) ? "command memory"
+                                 : "live pool; GPU aliases and guest storage may remain";
+            pool_lifecycle_log(i + 1, h, event, reason);
+        }
+    }
+}
+
+static NvnPoolHost *pool_lifecycle_texture(const NvnTexHost *t)
+{
+    if (!g_lifecycle_live || !t || !t->ok || !t->pool) {
+        return NULL;
+    }
+    NvnPoolHost *h = &g_nvn.pools[t->pool - 1];
+    return h->lifecycle && h->serial == t->pool_serial ? h : NULL;
+}
+
+static void pool_lifecycle_touch(const NvnTexHost *t, bool draw)
+{
+    NvnPoolHost *h = pool_lifecycle_texture(t);
+    if (h) {
+        h->last_texture_frame = pool_frame();
+        if (draw) {
+            h->last_draw_frame = h->last_texture_frame;
+        }
+    }
+}
+
+static void pool_lifecycle_texture_end(const NvnTexHost *t)
+{
+    NvnPoolHost *h = pool_lifecycle_texture(t);
+    if (h && h->active_textures) {
+        h->active_textures--;
+    }
+}
+
 /* Service thread between replays. Batch a fence round across eligible pools.
    A timed-out or faulted queue leaves every candidate mapped for a later pass. */
 static uint64_t range_sweep(O2nNvnRangeBounds protect, RangeIdle *idle)
@@ -5138,6 +5367,9 @@ static void tex_free(uint32_t slot)
 {
     NvnTexHost *h = nvn_tex_host(slot);
     if (h) {
+        if (!h->fini) {
+            pool_lifecycle_texture_end(h);
+        }
         if (h->range_ref) {
             if (h->fini) {
                 g_range_kept--;
@@ -5195,6 +5427,7 @@ static void tex_fini(uint32_t slot)
         tex_free(slot);
         return;
     }
+    pool_lifecycle_texture_end(h);
     h->fini = 1;
     if (h->range_ref) {
         h->fini_frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
@@ -5270,6 +5503,12 @@ static void range_evict_kept(O2nNvnRangeBounds protect, bool urgent, bool force_
 
 static uint64_t range_reclaim(uint64_t addr, uint64_t size, bool urgent, bool oom)
 {
+    if (urgent) {
+        pool_premap_evict_all();
+    }
+    if (oom) {
+        pool_lifecycle_snapshot("OOM reclaim");
+    }
     O2nNvnRangeBounds protect = {addr, addr + size};
     RangeIdle idle = RANGE_IDLE_UNCHECKED;
     range_evict_kept(protect, urgent, false, &idle);
@@ -5363,6 +5602,7 @@ static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data)
     if ((h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_VIRTUAL)) && h->state == 0) {
         pool_block(slot, false); /* a virtual pool's range */
     }
+    pool_premap_take(slot, h, off, size, false);
     if (h->state == 1 && !(data && (h->flags & NVN_POOL_SHADER_CODE))) {
         if (h->vp && off < h->size) {
             if (o2n_nvn_vpool_ensure(slot, off, size)) {
@@ -5626,6 +5866,13 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
     }
     NvnPoolHost *h = &g_nvn.pools[slot - 1];
     if (destroy) {
+        if (h->lifecycle) {
+            h->finalize_frame = pool_frame();
+            pool_lifecycle_log(slot, h, "finalize", "game finalized; releasing GPU blocks");
+            h->lifecycle = false;
+            g_lifecycle_live--;
+        }
+        pool_premap_discard(h);
         o2n_nvn_gpu_span_drop(slot); /* before its blocks go: their GPU ranges can be reused */
         (void)o2n_tex_keep_drop(&g_tex_keep, tex_kept_in_pool, &slot);
         for (NvnTexHost *t = g_disp_textures, *next; t; t = next) {
@@ -5688,6 +5935,9 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
         __atomic_store_n(&h->state, 2, __ATOMIC_RELEASE);
         return k_fail;
     }
+    if (pool_premap_take(slot, h, 0, h->size, false)) {
+        return 0;
+    }
     /* The GPU cannot fault lazily mapped memory in. Only if it fits: a failed
        map half way would leave the process without memory. */
     uint32_t rc = gpu_commit(h, slot, addr, h->size);
@@ -5723,7 +5973,13 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
         __atomic_store_n(&h->state, 2, __ATOMIC_RELEASE);
         return k_fail;
     }
-    pool_attr_check(slot, h->cpu, h->size, mm.flags);
+    pool_publish_block(slot, h, mb, mm.flags);
+    return 0;
+}
+
+static void pool_publish_block(uint32_t slot, NvnPoolHost *h, DkMemBlock mb, uint32_t flags)
+{
+    pool_attr_check(slot, h->cpu, h->size, flags);
     h->mb = mb;
     h->gpu = dkMemBlockGetGpuAddr(mb);
     o2n_nvn_gpu_span_add(slot, h->gpu, h->size, 0);
@@ -5735,7 +5991,6 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
              slot, (unsigned long)h->gpu, (unsigned long)h->size, h->flags,
              (unsigned long)(g_nvn.pool_bytes >> 20),
              (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20));
-    return 0;
 }
 
 /* --- textures ---------------------------------------------------------------------- */
@@ -6359,6 +6614,9 @@ static uint32_t tex_init(NvnCall *c)
     if (!disp_alias(ph, t->off, c->a[1], true)) {
         return 0;
     }
+    if (t->cut || (t->flags & NVN_TEX_DISPLAY)) {
+        pool_premap_discard(ph);
+    }
     if (disp_try_slim(h, t, &l, c->a[1])) {
         h->disp_slot = slot;
         c->a[2] = h->gpu;
@@ -6405,6 +6663,7 @@ static uint32_t tex_init(NvnCall *c)
     struct NvnXImg **xi = NULL;
     uint8_t *xcpu = NULL;
     uint64_t xsize = 0, xgpu = 0;
+    pool_premap_take(h->pool, ph, ioff, isize, t->cut != 0);
     if (ph->state == 1 && ph->mb) {
         mb = ph->mb;
         moff = ioff;
@@ -7630,6 +7889,7 @@ static bool target_view(const RecTarget *t, DkImageView *v)
        layer, copies move the region's z (view_slice). Texture and image
        registrations keep the view as it is (deko3d's descriptors do not
        move a 3D image's address by its layer). */
+    pool_lifecycle_touch(h, false);
     if (h->target == NVN_TARGET_3D) {
         v->type = DkImageType_None;
         v->layerOffset = 0;
@@ -9308,6 +9568,54 @@ static inline void fold_copy(NvnQueueHost *q, uint32_t c)
     }
 }
 
+static void pool_lifecycle_handle(uint64_t handle, bool image)
+{
+    if (!handle) {
+        return;
+    }
+    uint32_t id = (uint32_t)(handle & 0xfffffu);
+    const NvnRegEntry *entry = image ? nvn_reg_find_image(id) : nvn_reg_find(false, id);
+    pool_lifecycle_touch(entry ? nvn_tex_host(entry->slot) : NULL, true);
+}
+
+static void pool_lifecycle_draw(NvnQueueHost *q, bool compute)
+{
+    if (!g_lifecycle_live) {
+        return;
+    }
+    /* Observe persistent bindings once per queue/frame and again after
+       bindings change. GPU-computed bindless handles are opaque here. */
+    static uint64_t seen[NVN_MAX_QUEUES][2];
+    uint64_t frame = (uint64_t)pool_frame() + 1;
+    NvnReplayState *rs = &q->rs;
+    uint64_t *last = &seen[q - g_nvn.queues][compute];
+    uint8_t changed = (uint8_t)(1u << compute);
+    if (*last == frame && !(rs->pool_lifecycle_dirty & changed)) {
+        return;
+    }
+    *last = frame;
+    rs->pool_lifecycle_dirty &= (uint8_t)~changed;
+    if (!compute && rs->have_rt) {
+        for (uint32_t i = 0; i < rs->last_rt.ncolor && i < 8; i++) {
+            pool_lifecycle_touch(nvn_tex_host(rs->last_rt.color[i].tex), true);
+        }
+        pool_lifecycle_touch(nvn_tex_host(rs->last_rt.depth.tex), true);
+    }
+    uint32_t start = compute ? NVN_STAGE_COMPUTE : 0;
+    uint32_t end = compute ? start + 1 : NVN_STAGE_COMPUTE;
+    for (uint32_t st = start; st < end; st++) {
+        for (uint32_t i = 0; i < 32; i++) {
+            pool_lifecycle_handle(rs->tex[st][i], false);
+        }
+        for (uint32_t i = 0; i < 8; i++) {
+            pool_lifecycle_handle(rs->img[st][i], true);
+        }
+        for (uint32_t i = 0; i < O2N_PACK_C2_SEP_SLOTS; i++) {
+            pool_lifecycle_handle(rs->septex[st][i], false);
+        }
+    }
+}
+
 static bool draw_ready(NvnQueueHost *q, uint32_t prim)
 {
     /* A vertex shader, and every bound graphics stage's program loaded. */
@@ -9350,6 +9658,7 @@ static bool draw_ready(NvnQueueHost *q, uint32_t prim)
         q->skipped_draws++;
         return false;
     }
+    pool_lifecycle_draw(q, false);
     if (q->rs.dirty & NVN_DIRTY_GFX) {
         flush_bindings(q, false);
     }
@@ -14612,6 +14921,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
         }
         rs->last_rt = *r; /* put back after a texture clear */
+        rs->pool_lifecycle_dirty |= 1u;
         rs->have_rt = 1;
         rs->disp_rebind = false;
         for (uint32_t i = 0; i < 9; i++) {
@@ -14791,6 +15101,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecHandle *r = pl;
         if (r->stage < NVN_STAGES) {
             if (op == OP_TEXTURE && r->slot < 32) {
+                if (rs->tex[r->stage][r->slot] != r->handle) {
+                    rs->pool_lifecycle_dirty |= (uint8_t)(1u << (r->stage == NVN_STAGE_COMPUTE));
+                }
                 rs->tex[r->stage][r->slot] = r->handle;
                 if (ring->fault_on) {
                     uint32_t bit = 1u << r->slot;
@@ -14799,6 +15112,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                 }
                 c2_touch(rs, r->stage, O2N_PACK_C2_TEX + 8 * r->slot);
             } else if (op == OP_IMAGE && r->slot < 8) {
+                if (rs->img[r->stage][r->slot] != r->handle) {
+                    rs->pool_lifecycle_dirty |= (uint8_t)(1u << (r->stage == NVN_STAGE_COMPUTE));
+                }
                 rs->img[r->stage][r->slot] = r->handle;
                 c2_touch(rs, r->stage, O2N_PACK_C2_IMG + 8 * r->slot);
             }
@@ -14811,6 +15127,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecHandle *r = pl;
         if (r->stage < NVN_STAGES && r->slot < O2N_PACK_C2_SEP_SLOTS) {
             if (op == OP_SEP_TEXTURE) {
+                if (rs->septex[r->stage][r->slot] != (uint32_t)r->handle) {
+                    rs->pool_lifecycle_dirty |= (uint8_t)(1u << (r->stage == NVN_STAGE_COMPUTE));
+                }
                 rs->septex[r->stage][r->slot] = (uint32_t)r->handle;
                 c2_touch(rs, r->stage, O2N_PACK_C2_SEPTEX + 8 * r->slot);
             } else {
@@ -15047,6 +15366,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (c0_cs_groups(cs, r->words)) {
             rs->dirty |= NVN_DIRTY_COMPUTE;
         }
+        pool_lifecycle_draw(q, true);
         if (cs && cs->scratch > q->scratch) {
             oq_big();
             if (big_dispatch(q, cs, r, size)) {
@@ -15424,6 +15744,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (c0_cs_groups(cs, NULL)) {
             rs->dirty |= NVN_DIRTY_COMPUTE;
         }
+        pool_lifecycle_draw(q, true);
         if (rs->dirty & NVN_DIRTY_COMPUTE) {
             flush_bindings(q, true);
         }
@@ -16773,7 +17094,11 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx)
     cap_present(w->presents);
     dd_present(w->presents);
     big_idle(w->presents);
-    __atomic_add_fetch(&g_o2n_gfx.frames, 1, __ATOMIC_RELAXED);
+    uint32_t frame = __atomic_add_fetch(&g_o2n_gfx.frames, 1, __ATOMIC_RELAXED);
+    pool_premap_age(frame);
+    if (frame == 1 || frame % 300 == 0) {
+        pool_lifecycle_snapshot("periodic");
+    }
     __atomic_add_fetch(&g_o2n_gfx.game_frames, 1, __ATOMIC_RELAXED);
     uint64_t now = armGetSystemTick();
     g_ovl.have_last = true;
@@ -19196,6 +19521,14 @@ static void fp_window_log(void)
              "reused a shader loaded before (%u kept)",
              (unsigned long)g_fp.w.ld_n, X10(ld), X10(ldr), (unsigned long)g_fp.w.blocks, X10(bk),
              (unsigned long)g_ld_reused, (unsigned long)g_ld_n, g_sh_table_n);
+    uint32_t budget_skips = __atomic_load_n(&g_premap_budget_skips, __ATOMIC_RELAXED);
+    uint32_t pressure_skips = __atomic_load_n(&g_premap_pressure_skips, __ATOMIC_RELAXED);
+    if (g_premap_made || budget_skips || pressure_skips) {
+        O2N_INFO("NVN: small pool pre-maps total: %lu mapped, %lu reused, %lu unused dropped, "
+                 "%u pending, %u budget skips, %u pressure skips",
+                 (unsigned long)g_premap_made, (unsigned long)g_premap_hits,
+                 (unsigned long)g_premap_dropped, g_premap_live, budget_skips, pressure_skips);
+    }
     O2N_INFO("frame pacing: partial GPU blocks: %lu created, %lu coalesced, %lu coalesced hits "
              "in %lu frames; %lu.%lu ms/frame backing, %lu.%lu ms/frame nvmap/block creation",
              (unsigned long)g_fp.w.blocks, (unsigned long)g_fp.w.blk_coalesced,
@@ -21407,10 +21740,27 @@ static uint32_t service_call(NvnCall *c)
         r = make_device((uint32_t)c->a[0], (uint32_t)c->a[1]);
         break;
     case NC_POOL_BLOCK:
-        if (c->a[1] == 2) { /* nvnMemoryPoolInitialize: give back what was never written */
+        if (c->a[1] == NVN_POOL_BLOCK_PREMAP) {
+            if (q && q <= NVN_MAX_POOLS) {
+                pool_premap(q);
+            }
+            break;
+        }
+        if (c->a[1] == NVN_POOL_BLOCK_INIT) {
             uint32_t gs = (uint32_t)c->a[0];
             if (gs && gs <= NVN_MAX_POOLS) {
-                gb_give_pool(gs);
+                NvnPoolHost *h = &g_nvn.pools[gs - 1];
+                if (!h->lifecycle && h->flags == O2N_NVN_LARGE_POOL_FLAGS &&
+                    h->size >= O2N_NVN_LARGE_POOL_MIN) {
+                    h->created_frame = (uint32_t)c->a[2];
+                    h->last_texture_frame = h->last_draw_frame = h->finalize_frame = UINT32_MAX;
+                    h->active_textures = 0;
+                    h->lifecycle = true;
+                    g_lifecycle_live++;
+                    pool_lifecycle_log(gs, h, "initialize", "live pool");
+                } else {
+                    gb_give_pool(gs);
+                }
             }
             r = 0;
             break;
@@ -21572,6 +21922,11 @@ static uint32_t service_call(NvnCall *c)
         NvnTexHost *t = r ? NULL : nvn_tex_host((uint32_t)c->a[0]);
         if (t && t->ok) {
             range_texture_ref(t, true);
+            NvnPoolHost *h = pool_lifecycle_texture(t);
+            if (h) {
+                h->active_textures++;
+                h->last_texture_frame = pool_frame();
+            }
         }
         break;
     }
@@ -21608,6 +21963,9 @@ static uint32_t service_call(NvnCall *c)
     case NC_TEX_PROMOTE: {
         NvnTexHost *h = nvn_tex_host((uint32_t)c->a[0]);
         r = h && h->ok && tex_disp_promote(h, "texture or image registration") ? 0 : k_fail;
+        if (!r) {
+            pool_lifecycle_touch(h, false);
+        }
         break;
     }
     case NC_TEXELS:

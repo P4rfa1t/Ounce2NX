@@ -255,8 +255,40 @@ static void coalesced_retirement(void)
     assert(o2n_nvn_range_unused(users)); /* eligible for the usual idle-fence retirement */
 }
 
+static void whole_pool_premap(void)
+{
+    const uint64_t cap = 512u << 10;
+    assert(o2n_nvn_premap_candidate(O2N_NVN_PREMAP_FLAGS, BASE, cap, cap));
+    assert(!o2n_nvn_premap_candidate(O2N_NVN_LARGE_POOL_FLAGS, BASE, cap, cap));
+    assert(!o2n_nvn_premap_candidate(O2N_NVN_PREMAP_FLAGS, BASE, cap + 4096, cap));
+    assert(!o2n_nvn_premap_candidate(O2N_NVN_PREMAP_FLAGS, BASE + 1, cap, cap));
+    assert(!o2n_nvn_premap_candidate(O2N_NVN_PREMAP_FLAGS, BASE, cap, 0));
+
+    O2nNvnPremapBudget budget = {0};
+    assert(!o2n_nvn_premap_begin(&budget, 1, 0, true));
+    assert(budget.attempts == 0);
+    assert(!o2n_nvn_premap_begin(&budget, 1, O2N_NVN_PREMAP_COUNT, false));
+    for (uint32_t i = 0; i < O2N_NVN_PREMAP_COUNT; i++) {
+        assert(o2n_nvn_premap_begin(&budget, 1, 0, false));
+    }
+    assert(!o2n_nvn_premap_begin(&budget, 1, 0, false));
+    assert(o2n_nvn_premap_begin(&budget, 2, 0, false));
+    budget.ns = O2N_NVN_PREMAP_NS;
+    assert(!o2n_nvn_premap_begin(&budget, 2, 0, false));
+    assert(o2n_nvn_premap_begin(&budget, 3, 0, false));
+
+    /* One published 512 KiB block covers the first small request and a
+       later request that crosses the first request's end. */
+    assert(o2n_nvn_premap_reusable(cap, 0, 4096, false));
+    assert(o2n_nvn_premap_reusable(cap, 4096, cap - 4096, false));
+    assert(!o2n_nvn_premap_reusable(cap, 4096, cap, false));
+    assert(!o2n_nvn_premap_reusable(cap, cap, 1, false));
+    assert(!o2n_nvn_premap_reusable(cap, 0, 4096, true));
+}
+
 int main(void)
 {
+    whole_pool_premap();
     cut_texture();
     pool_neighbors();
     pool_edges();

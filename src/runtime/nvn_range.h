@@ -11,6 +11,42 @@
 #define NVN_RANGE_COALESCE_CAP (512ull << 10)
 #define NVN_RANGE_TEXTURE_CLASS UINT32_MAX
 
+/* An optional build-time cap. Zero disables speculative pool mapping. */
+#ifndef O2N_NVN_PREMAP_CAP
+#define O2N_NVN_PREMAP_CAP (512u << 10)
+#endif
+#define O2N_NVN_PREMAP_COUNT 8u
+#define O2N_NVN_PREMAP_NS 2000000ull
+#define O2N_NVN_LARGE_POOL_MIN (32ull << 20)
+#define O2N_NVN_PREMAP_FLAGS (NVN_POOL_CPU_CACHED | NVN_POOL_GPU_CACHED)
+#define O2N_NVN_LARGE_POOL_FLAGS (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_GPU_CACHED)
+
+typedef struct {
+    uint64_t ns;
+    uint32_t frame, attempts;
+} O2nNvnPremapBudget;
+
+static inline bool o2n_nvn_premap_candidate(uint32_t flags, uint64_t base, uint64_t size,
+                                            uint64_t cap)
+{
+    return flags == O2N_NVN_PREMAP_FLAGS && base && size && size <= cap &&
+           !((base | size) & 0xfffull);
+}
+
+static inline bool o2n_nvn_premap_begin(O2nNvnPremapBudget *budget, uint32_t frame,
+                                       uint32_t outstanding, bool pressure)
+{
+    if (budget->frame != frame) {
+        *budget = (O2nNvnPremapBudget){.frame = frame};
+    }
+    if (pressure || outstanding >= O2N_NVN_PREMAP_COUNT ||
+        budget->attempts >= O2N_NVN_PREMAP_COUNT || budget->ns >= O2N_NVN_PREMAP_NS) {
+        return false;
+    }
+    budget->attempts++;
+    return true;
+}
+
 typedef struct {
     uint64_t lo, hi;
 } O2nNvnRangeBounds;
@@ -55,6 +91,12 @@ static inline bool o2n_nvn_range_covers(O2nNvnRangeBounds block, O2nNvnRangeBoun
                                        uint64_t align)
 {
     return o2n_nvn_range_contains(block, need) && !(block.lo & (align - 1));
+}
+
+static inline bool o2n_nvn_premap_reusable(uint64_t pool_size, uint64_t off, uint64_t size,
+                                          bool cut)
+{
+    return !cut && off < pool_size && size <= pool_size - off;
 }
 
 /* Prefer forward growth for ascending allocations. Preserve the block

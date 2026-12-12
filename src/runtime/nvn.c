@@ -2972,14 +2972,19 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
     if (!(b->flags & NVN_POOL_VIRTUAL)) {
         o2n_nvn_drop_check(slot, b->flags, b->mem, b->size);
     }
-    /* A large pool the CPU may not touch, for render targets or behind
-       virtual pools: what the game never wrote goes back to the system
-       until the GPU uses it (o2n/giveback.h; the service thread decides). */
-    if ((b->flags & NVN_POOL_CPU_NO_ACCESS) &&
-        (b->flags & (NVN_POOL_COMPRESSIBLE | NVN_POOL_PHYSICAL)) &&
-        !(b->flags & (NVN_POOL_VIRTUAL | NVN_POOL_SHADER_CODE)) && b->mem &&
-        b->size >= (4u << 20)) {
-        NvnCall g = {.op = NC_POOL_BLOCK, .a = {slot, 2}};
+    /* Track large CPU-inaccessible cached pools and let eligible
+       render-target or physical pools return unwritten chunks. */
+    if ((b->flags == O2N_NVN_LARGE_POOL_FLAGS && b->size >= O2N_NVN_LARGE_POOL_MIN) ||
+        ((b->flags & NVN_POOL_CPU_NO_ACCESS) &&
+         (b->flags & (NVN_POOL_COMPRESSIBLE | NVN_POOL_PHYSICAL)) &&
+         !(b->flags & (NVN_POOL_VIRTUAL | NVN_POOL_SHADER_CODE)) && b->mem &&
+         b->size >= (4u << 20))) {
+        uint32_t frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
+        NvnCall g = {.op = NC_POOL_BLOCK, .a = {slot, NVN_POOL_BLOCK_INIT, frame}};
+        rpc(&g);
+    } else if (o2n_nvn_premap_candidate(b->flags, (uintptr_t)b->mem, b->size, O2N_NVN_PREMAP_CAP) &&
+               !o2n_nvn_may_drop((uintptr_t)b->mem) && o2n_nvn_premap_offer()) {
+        NvnCall g = {.op = NC_POOL_BLOCK, .a = {slot, NVN_POOL_BLOCK_PREMAP}};
         rpc(&g);
     }
     return true;
@@ -2997,12 +3002,14 @@ static void nvnMemoryPoolFinalize(NvnPool *p)
        service thread also puts converted textures back in the Switch 2's
        order (o2n_nvn_nocpu_pool_gone, which ends their pending pages) and
        notes the data the pool leaves (o2n_nvn_fin_drop_wanted). */
-    if (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 ||
+    if ((p->flags == O2N_NVN_LARGE_POOL_FLAGS && p->size >= O2N_NVN_LARGE_POOL_MIN) ||
+        __atomic_load_n(&h->premap, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 ||
         __atomic_load_n(&h->win, __ATOMIC_ACQUIRE) || h->alias ||
         __atomic_load_n(&g_nvn_vp_runs, __ATOMIC_RELAXED) ||
         __atomic_load_n(&h->gb_bytes, __ATOMIC_ACQUIRE) ||
         o2n_nvn_fin_drop_wanted(h->flags, h->cpu, h->size) || nocpu_pool_has(p->slot, h->serial)) {
-        NvnCall f = {.op = NC_POOL_BLOCK, .a = {p->slot, 1}}; /* a[1] = 1: destroy */
+        NvnCall f = {.op = NC_POOL_BLOCK, .a = {p->slot, NVN_POOL_BLOCK_DESTROY}};
         rpc(&f);
     }
     /* Pending pages the service thread did not end (no call): no sweep reads

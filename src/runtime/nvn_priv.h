@@ -336,7 +336,12 @@ typedef struct {
     uint32_t flags;
     uint8_t *cpu;
     uint64_t size;
-    DkMemBlock mb;   /* whole-pool block: made only for nvnMemoryPoolGetBufferAddress */
+    DkMemBlock mb;   /* published whole-pool block */
+    DkMemBlock premap; /* service-owned until first use; no address has escaped */
+    uint32_t premap_frame;
+    uint32_t created_frame, last_texture_frame, last_draw_frame, finalize_frame;
+    uint32_t active_textures; /* large 0x21 pools, excluding retained finalized textures */
+    bool lifecycle;
     uint64_t gpu;
     uint32_t state;  /* 0 no block yet, 1 block (or a shader code pool's address), 2 failed */
     uint32_t serial;
@@ -653,6 +658,7 @@ typedef struct {
     uint32_t gfx_image_stages; /* bound graphics stages with load/store images */
     uint32_t cprog;          /* bound compute program slot (its own bind point) */
     uint32_t dirty;          /* NVN_DIRTY_*: bindings to redo before the next draw/dispatch */
+    uint8_t pool_lifecycle_dirty; /* target and texture changes since the last observation */
     uint64_t tex_pool[2];    /* last texture/sampler descriptor sets: addr, count (for */
     uint64_t samp_pool[2];   /* a dispatch on the big-scratch queue) */
     DkViewport vp[16];
@@ -968,9 +974,14 @@ void o2n_nvn_gpu_span_drop(uint32_t slot);
 extern uint64_t g_nvn_addr_slow, g_nvn_addr_walks, g_nvn_addr_ticks;
 
 enum {
+    NVN_POOL_BLOCK_DESTROY = 1,
+    NVN_POOL_BLOCK_INIT,
+    NVN_POOL_BLOCK_PREMAP,
+};
+
+enum {
     NC_DEVICE = 1,      /* make the deko3d device (origin, depth in a[0], a[1]) */
-    NC_POOL_BLOCK,      /* a[0] pool slot: make its memory block (a[1] 1: destroy it,
-                           2: give back what was never written, o2n/giveback.h) */
+    NC_POOL_BLOCK,      /* a[0] pool slot, a[1] zero or NVN_POOL_BLOCK_*, a[2] creation frame */
     NC_QUEUE_INIT,      /* a[0] queue slot, a[1] flags */
     NC_QUEUE_FINI,
     NC_SUBMIT,          /* a[0] queue slot, a[1] n, a[2] NVN_SUBMIT_*, p[0] handles */
@@ -1230,6 +1241,7 @@ uint64_t o2n_nvn_lost_zero(const uint8_t *p, uint64_t size);
    later (shader code, the levels a texture leaves out; game threads). */
 bool o2n_nvn_code_gone(uint64_t addr, uint64_t size);
 bool o2n_nvn_may_drop(uint64_t addr);
+bool o2n_nvn_premap_offer(void);
 /* The shader key table: entries used, and inserts that found no room
    (nvn.c). */
 void o2n_nvn_shader_cache_stats(uint32_t *used, uint32_t *full);

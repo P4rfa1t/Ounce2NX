@@ -1,6 +1,6 @@
 # Ounce2NX development handoff
 
-Snapshot as of 2026-12-11. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+Snapshot as of 2026-12-12. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
 
 `v0.1.4` points to `6f7e4c8` on `main` and includes Plan A and Plan B.
 The Maxwell compiler fix (`7749df3`) and attachmentless image-store runtime
@@ -10,6 +10,55 @@ and shader pack together.
 Automatic HOME icon extraction, packaging and the standalone Settings NRO
 release asset remain paused in the local worktree alongside other game profile
 work. Keep them out of the lighting follow-up.
+
+## Stage 2 runtime and shader optimizations
+
+The `integrate/upstream-v0.1.4.1` branch carries four changes on top of
+`648ca23`. Settings and the Fire Emblem profile offer FXAA 3.11 Console,
+5-Tap Catmull-Rom and FSR 1 (EASU-only). EASU-only keeps edge analysis and
+writes the upscaled result directly to its target, skipping RCAS. The
+embedded SDR and HDR shaders compiled with patched `o2n-uam`.
+
+`o2n_xlate glsl --relax-frag-precise` and the equivalent worker option
+permit contraction in eligible fragment FP32 add and multiply chains.
+The pass keeps precision for depth, integer and address dependencies,
+and vertex and geometry stages. On a synthetic fragment shader compiled
+with Windows `o2n-uam` `43e3240feb0a9a98`, strict and relaxed both used
+4 GPRs and 6 SASS instructions, excluding scheduling words and padding.
+The FFMA count changed from 0 to 1. Deferred Lighting and HBAO still need
+their extracted shader jobs, constant buffers and image format metadata
+for the game A/B.
+
+Packed RomFS uses one 256 KiB static read-ahead window. Sequential small
+reads can refill or reuse it within the same chunk. Seeks, large reads,
+contention and speculative-read failures use direct IPC as needed.
+
+The NVN service can pre-map fully resident `0x24` pools under the
+512 KiB default `O2N_NVN_PREMAP_CAP`. It skips managed returnable pages
+and pools with cut mips, and checks available memory before mapping.
+It admits up to eight attempts per frame within a 2 ms start budget,
+with up to eight pending maps. Unclaimed maps age out after four frames
+and can be discarded under pressure. Frame pacing logs report maps,
+promotions, drops and skips. The 2.72 MiB repeat-map example exceeds
+the default cap.
+
+Pools flagged `0x21` at 32 MiB and up report their size, slot generation,
+creation frame, most recent observed texture and draw or dispatch frames,
+active mapped texture count, finalization frame and the reason they
+remain live or were released. Snapshots run every 300 frames and on OOM
+reclaim. A frame of -1 means the event has yet to be observed.
+GPU-computed bindless accesses are outside the draw observations.
+A seamless-transition replay on Switch 1 is pending.
+
+The devkitA64 Docker build used `uam-kind = o2n`. The 1,316,940-byte
+runtime NSO has GNU build ID `b9596caae19b49335470595daea546de0fcb2d3d`.
+The 1,740-byte NPDM was regenerated. The 2,831,524-byte Settings NRO has
+build ID `e4c98a34f3e2cbe57d2d7dd64c1b0239da40eac7` and NACP version
+`0.1.4.1`. The Windows translator was rebuilt with .NET 10.
+
+The public-tree check, both UI translation checks, 16 caves, runtime
+linker map license check, 18 host C11 tests, 149 Windows Python tests,
+translator self-tests and byte-format checks passed.
 
 ## Stage 1 upstream integration
 
