@@ -42,9 +42,12 @@ Where the shaders are looked for:
   - Capcom RE Engine archives (KPKA v4.x .pak): each entry, decompressed
     (raw, deflate or zstd), scanning SDF shader definitions (NVN2 control
     and code sections) as well as embedded GLSLC outputs and BNSH files;
-  - Unreal Engine .pak archives (v8..v11): uncompressed v2 .ushaderbytecode
-    shader archives, decompressing LZ4 entries and reading LSLGS* NVN2,
-    GLSLC and BNSH shaders.
+  - Unreal Engine .pak archives (versions 10 and 11): uncompressed v2
+    .ushaderbytecode shader archives, decompressing LZ4 entries and reading
+    LSLGS* NVN2, GLSLC and BNSH shaders.
+An archive of these two engines whose file table cannot be read (encrypted,
+or another version) is read as plain data, like any other file; the summary
+says why.
 Shaders of other stages than vertex, hull, domain, geometry, pixel and
 compute (task, mesh, ray tracing), GLSLC outputs of the Switch 1's format
 and files in containers not listed here are not taken; the summary counts
@@ -65,15 +68,14 @@ import os
 import re
 import struct
 import sys
-from typing import NamedTuple
 import zlib
+from typing import NamedTuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import o2n_cra  # noqa: E402
 
 CTL_MAGIC = bytes.fromhex("34127698")
-NVN2_CTL_MAGIC = CTL_MAGIC + b"\xc9\x00\x00\x00"
 GLSLC_MAGIC = b"\x91\x68\x86\x19"
 BNSH_MAGIC = b"BNSH\0\0\0\0"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
@@ -86,6 +88,7 @@ SHN_MAGIC = b"SHN!"
 KPKA_SPLIT_MIN_BYTES = 16 << 20
 UE_PAK_SPLIT_MIN_BYTES = 16 << 20
 NVN2_VERSION = 0xC9
+NVN2_CTL_MAGIC = CTL_MAGIC + struct.pack("<I", NVN2_VERSION)
 KEY_CTL = 0x48
 STAGES = ("vs", "hs", "ds", "gs", "ps", "cs")  # BNSH program stage order
 SPH_STAGE = {1: "vs", 2: "hs", 3: "ds", 4: "gs", 5: "ps"}
@@ -321,7 +324,9 @@ def bnsh_shaders(d, base, label, found):
 
 def scan_blob(d, label, found):
     """GLSLC outputs and BNSH files anywhere in d."""
-    if GLSLC_MAGIC in d:
+    # find, not "in": on a file mapped with mmap, "in" compares single bytes
+    # and never matches the 4-byte magic.
+    if d.find(GLSLC_MAGIC) >= 0:
         glslc_shaders(d, label, found)
     at = d.find(BNSH_MAGIC)
     while at >= 0:
@@ -496,7 +501,8 @@ def scan_file(job):
     found = Found(os.path.join(out, "parts", part))
     try:
         if isinstance(extra, tuple) and len(extra) == 2 and extra[0] == "kpka":
-            kpka_shaders(path, label.split("[", 1)[0], found, extra[1])
+            with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+                kpka_shaders(d, label.split("[", 1)[0], found, extra[1])
         elif isinstance(extra, tuple) and len(extra) == 3 and extra[0] == "ue":
             with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
                 ue_pak_shaders(d, label.split("[", 1)[0], found, extra[1], extra[2])
@@ -634,27 +640,25 @@ def cra_jobs(path, label, nros, parts=64):
     return jobs
 
 
-def kpka_entries(d, file_size, found=None):
-    """Yield (offset, compressed_size, uncompressed_size, flags) from a KPKA v4.x TOC."""
-    if file_size < 16 or d[:4] != KPKA_MAGIC:
-        return
+def kpka_entries(d):
+    """(offset, compressed_size, uncompressed_size, flags) of each entry of a
+    KPKA v4.x archive large enough to hold a shader. ValueError when its file
+    table cannot be read."""
+    if len(d) < 16:
+        raise ValueError("KPKA archive cut short")
     _, major, minor, feature, total_files, _ = struct.unpack_from("<4sBBHII", d, 0)
     if major != 4:
-        if found is not None:
-            found.skipped["KPKA archive (unsupported version %d.%d)" % (major, minor)] += 1
-        return
+        raise ValueError("KPKA archive of version %d.%d" % (major, minor))
     if feature & 0x08:
-        if found is not None:
-            found.skipped["KPKA archive (encrypted TOC)"] += 1
-        return
-    if 16 + total_files * 48 > file_size:
-        if found is not None:
-            found.skipped["KPKA archive (truncated TOC)"] += 1
-        return
+        raise ValueError("KPKA archive with an encrypted file table")
+    if 16 + total_files * 48 > len(d):
+        raise ValueError("KPKA archive with its file table cut short")
+    entries = []
     for i in range(total_files):
         _, _, off, zsz, rsz, flags, _ = struct.unpack_from("<IIQQQQQ", d, 16 + i * 48)
         if rsz >= KEY_CTL:
-            yield off, zsz, rsz, flags
+            entries.append((off, zsz, rsz, flags))
+    return entries
 
 
 def kpka_data(d, file_size, data_start, off, zsz, flags, found):
@@ -663,10 +667,10 @@ def kpka_data(d, file_size, data_start, off, zsz, flags, found):
         found.skipped["KPKA entry outside the data area"] += 1
         return None
     comp = flags & 0xF
-    raw = memoryview(d)[off:off + zsz]
+    raw = d[off:off + zsz]
     try:
         if comp == 0:
-            return bytes(raw)
+            return raw
         if comp == 1:
             return zlib.decompress(raw, -15)
         if comp == 2:
@@ -674,7 +678,7 @@ def kpka_data(d, file_size, data_start, off, zsz, flags, found):
             if dec is None:
                 found.skipped["zstd file (no zstd module)"] += 1
             return dec
-    except (zlib.error, OSError, ValueError):
+    except Exception:  # zlib.error, zstd's ZstdError
         found.skipped["KPKA entry (decompression failed)"] += 1
         return None
     found.skipped["KPKA entry (unsupported compression %d)" % comp] += 1
@@ -684,10 +688,9 @@ def kpka_data(d, file_size, data_start, off, zsz, flags, found):
 def sdf_shaders(d, label, found):
     """Extract NVN2 control + code shader pairs from a Capcom RE Engine SDF blob."""
     pos = 0
-    marker = CTL_MAGIC + b"\xc9\x00\x00\x00"
     n = len(d)
     while True:
-        pos = d.find(marker, pos)
+        pos = d.find(NVN2_CTL_MAGIC, pos)
         if pos < 0 or pos + KEY_CTL > n:
             break
         ctl_len = struct.unpack_from("<I", d, pos + 0x30)[0]
@@ -700,25 +703,19 @@ def sdf_shaders(d, label, found):
         pos = end
 
 
-def kpka_shaders(path, label, found, entries=None):
-    """Scan a Capcom RE Engine KPKA archive for SDF shaders and GLSLC/BNSH blobs."""
-    with open(path, "rb") as f:
-        size = os.fstat(f.fileno()).st_size
-        if size < 16:
-            return
-        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-            _, _, _, _, total_files, _ = struct.unpack_from("<4sBBHII", d, 0)
-            data_start = 16 + total_files * 48
-            it = kpka_entries(d, size, found) if entries is None else entries
-            for off, zsz, _, flags in it:
-                dec = kpka_data(d, size, data_start, off, zsz, flags, found)
-                if not dec:
-                    continue
-                where = "%s#KPKA@%#x" % (label, off)
-                if dec[:4] == SDF_MAGIC:
-                    sdf_shaders(dec, where, found)
-                if GLSLC_MAGIC in dec or BNSH_MAGIC in dec:
-                    scan_blob(dec, where, found)
+def kpka_shaders(d, label, found, entries):
+    """Scan the given entries of a Capcom RE Engine KPKA archive (d, read by
+    kpka_entries) for SDF shaders and GLSLC/BNSH blobs."""
+    data_start = 16 + struct.unpack_from("<I", d, 8)[0] * 48
+    for off, zsz, _, flags in entries:
+        dec = kpka_data(d, len(d), data_start, off, zsz, flags, found)
+        if not dec:
+            continue
+        where = "%s#KPKA@%#x" % (label, off)
+        if dec[:4] == SDF_MAGIC:
+            sdf_shaders(dec, where, found)
+        if GLSLC_MAGIC in dec or BNSH_MAGIC in dec:
+            scan_blob(dec, where, found)
 
 
 def kpka_jobs(path, label, parts=12):
@@ -727,7 +724,10 @@ def kpka_jobs(path, label, parts=12):
     if parts < 2 or size < KPKA_SPLIT_MIN_BYTES:
         return None
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-        entries = list(kpka_entries(d, size))
+        try:
+            entries = kpka_entries(d)
+        except ValueError:
+            return None  # read as plain data, in one piece
     if not entries:
         return None
     total = sum(max(1, zsz) for _, zsz, _, _ in entries)
@@ -778,10 +778,14 @@ class UeShaderArchive(NamedTuple):
 
 
 def ue_pak_magic(d):
+    """Where the magic of an Unreal pak's footer is, in the file's last 256
+    bytes (the footer ends the file; its length depends on the version), or -1."""
     return d.rfind(UE_PAK_MAGIC, max(1, len(d) - 256), max(1, len(d) - 4))
 
 
 def ue_shader_archive(d, start, end, name):
+    """Where a version 2 shader archive (.ushaderbytecode, at d[start:end])
+    keeps its shader table and its code. ValueError when it is not one."""
     r = UeReader(d, start, end)
     (version,) = r.unpack("<I")
     if version != 2:
@@ -801,8 +805,8 @@ def ue_pak_archives(d, magic):
     """Yield shader archive locations or skip reasons in directory order."""
     footer = UeReader(d, magic + 4, len(d))
     (version,) = footer.unpack("<I")
-    if not 8 <= version <= 11:
-        raise ValueError("unsupported Unreal pak version %d" % version)
+    if version not in (10, 11):  # 8 and 9 have another index
+        raise ValueError("Unreal pak of version %d (only 10 and 11 are read)" % version)
     if d[magic - 1]:
         raise ValueError("encrypted Unreal pak index")
     idx_off, idx_size, _ = footer.unpack("<QQ20s")
@@ -833,12 +837,16 @@ def ue_pak_archives(d, magic):
                 continue
             try:
                 entry = UeReader(d, encoded + eoff, encoded + encoded_size)
+                # The encoded entry: flags, then a compression block size
+                # when bits 0-5 are all set, the offset (32 bits when bit 31
+                # is set), the uncompressed size (bit 30) and, only when
+                # compressed, the stored size (bit 29).
                 (flags,) = entry.unpack("<I")
                 comp = (flags >> 23) & 0x3F
+                if flags & 0x3F == 0x3F:
+                    entry.skip(4)
                 (off,) = entry.unpack("<I" if flags & (1 << 31) else "<Q")
-                (size,) = entry.unpack("<I" if flags & (1 << 29) else "<Q")
-                if comp:
-                    entry.unpack("<I" if flags & (1 << 30) else "<Q")
+                (size,) = entry.unpack("<I" if flags & (1 << 30) else "<Q")
                 if flags & (1 << 22):
                     raise ValueError("encrypted Unreal pak shader archive")
                 if comp:
@@ -852,6 +860,8 @@ def ue_pak_archives(d, magic):
 
 
 def ue_shader_weights(d, archives):
+    """Each shader entry's size, 0 for an archive that is skipped: the order
+    and count ue_pak_shaders' entry ranges use."""
     for archive in archives:
         if isinstance(archive, str):
             yield 0
@@ -908,6 +918,8 @@ def lslgsc_shader(d, label, found):
 
 
 def ue_archive_shaders(d, label, found, archive, entries):
+    """The given entries of one shader archive: LSLGS* records, GLSLC outputs
+    and BNSH files, LZ4 entries decompressed."""
     source = "%s#%s" % (label, ascii(archive.name)[1:-1])
     for i in entries:
         at = archive.table + i * UE_SHADER_ENTRY.size
@@ -951,6 +963,28 @@ def ue_pak_shaders(d, label, found, archives, entries=None):
         start = end
 
 
+def archive_shaders(d, head, label, found):
+    """Reads a KPKA archive or an Unreal pak through its file table; False for
+    any other file. An archive whose table cannot be read is read as plain
+    data, like any other file, and the summary says why."""
+    try:
+        if head[:4] == KPKA_MAGIC:
+            entries = kpka_entries(d)
+        else:
+            magic = ue_pak_magic(d)
+            if magic < 0:
+                return False
+            archives = tuple(ue_pak_archives(d, magic))
+    except ValueError as e:
+        found.skipped["%s: read as plain data" % e] += 1
+        return False
+    if head[:4] == KPKA_MAGIC:
+        kpka_shaders(d, label, found, entries)
+    else:
+        ue_pak_shaders(d, label, found, archives)
+    return True
+
+
 def scan_one(path, label, found):
     if label == "main":
         scan_blob(nso_image(path), "main", found)
@@ -963,8 +997,6 @@ def scan_one(path, label, found):
         head = f.read(16)
     if head[:8] in (IDRK, PDRK):
         idrk_shaders(path, label, found)
-    elif head[:4] == KPKA_MAGIC:
-        kpka_shaders(path, label, found)
     elif head[:4] == SHN_MAGIC:
         with open(path, "rb") as f:
             shn_shaders(f.read(), label, found)
@@ -972,14 +1004,9 @@ def scan_one(path, label, found):
         linkdata_shaders(path, label, found)
     elif os.path.getsize(path):
         with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-            if (magic := ue_pak_magic(d)) >= 0:
-                try:
-                    archives = tuple(ue_pak_archives(d, magic))
-                except ValueError as e:
-                    found.skipped[str(e)] += 1
-                else:
-                    ue_pak_shaders(d, label, found, archives)
-            elif head[:4] == ZSTD_MAGIC:
+            if archive_shaders(d, head, label, found):
+                return
+            if head[:4] == ZSTD_MAGIC:
                 z = zstd_decompress(d)
                 if z is None:
                     found.skipped["zstd file (no zstd module)"] += 1

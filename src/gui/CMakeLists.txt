@@ -98,6 +98,7 @@ add_executable(ounce2nx-gui
     app.cpp
     engine.cpp
     json.cpp
+    paths.cpp
     pick.cpp
     proc.cpp
     tasks.cpp
