@@ -7,7 +7,7 @@
 // the first part's result (upeasa_fsh.glsl); then an approximated Lanczos
 // 2 kernel stretched along the edge, clamped to the four nearest texels.
 // The fetches stay in the crop. Its tone-mapped variant writes the
-// tone-mapped result (RCAS's variant writes it back) and the source's
+// tone-mapped result for RCAS or restores linear light for EASU-only, and the source's
 // alpha, bilinear from the four nearest texels.
 
 layout (location = 0) out vec4 out_colour;
@@ -17,7 +17,7 @@ layout (std140, binding = 0) uniform Up {
     vec4 frag; // output position: x = fc.x + frag.x, y = fc.y * frag.y + frag.z
     vec4 map;  // source texel coordinate = output position * map.xy + map.zw
     vec4 lim;  // texel centres of the crop's edges
-    vec4 misc; // xy: 1 / the size of ana's texture, z: RCAS strength
+    vec4 misc; // xy: 1 / the size of ana's texture, z: restore linear light
     ivec4 box; // first and last texel of the crop
 };
 
@@ -128,7 +128,12 @@ void main()
 #ifdef O2N_TM
     float fa = texelFetch(src, ivec2(x1, y1), 0).a, ga = texelFetch(src, ivec2(x2, y1), 0).a;
     float ja = texelFetch(src, ivec2(x1, y2), 0).a, ka = texelFetch(src, ivec2(x2, y2), 0).a;
-    out_colour = vec4(min(mx4, max(mn4, acc / max(accw, 1.0 / 65536.0))),
+    vec3 c = min(mx4, max(mn4, acc / max(accw, 1.0 / 65536.0)));
+    if (misc.z > 0.0) {
+        c = clamp(c, vec3(0.0), vec3(1.0 - 1.0 / 4096.0));
+        c /= 1.0 - max(max(c.r, c.g), c.b);
+    }
+    out_colour = vec4(c,
                       mix(mix(fa, ga, pp.x), mix(ja, ka, pp.x), pp.y));
 #else
     out_colour = vec4(min(mx4, max(mn4, acc / max(accw, 1.0 / 65536.0))), 1.0);

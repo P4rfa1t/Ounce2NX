@@ -284,6 +284,8 @@ class GameTab : public Page
                 v.push_back(tr("o2n/game/forced_smaa"));
             } else if (antiAliasing(row) && std::strcmp(t, "Forced FXAA") == 0) {
                 v.push_back(tr("o2n/game/forced_fxaa"));
+            } else if (antiAliasing(row) && std::strcmp(t, "FXAA 3.11 Console") == 0) {
+                v.push_back(tr("o2n/game/fxaa_console"));
             } else if (antiAliasing(row) && std::strcmp(t, "Game's choice") == 0) {
                 v.push_back(tr("o2n/game/game_antialiasing"));
             } else if (antiAliasing(row) && std::strcmp(t, "Off") == 0) {
@@ -379,6 +381,10 @@ class GameTab : public Page
                 v.push_back(tr("o2n/game/bilinear_sharp"));
             } else if (std::strcmp(t, "Bicubic") == 0) {
                 v.push_back(tr("o2n/game/bicubic"));
+            } else if (std::strcmp(t, "FSR 1 (EASU-only)") == 0) {
+                v.push_back(tr("o2n/game/easu"));
+            } else if (std::strcmp(t, "5-Tap Catmull-Rom") == 0) {
+                v.push_back(tr("o2n/game/catmull_rom"));
             } else {
                 v.push_back(t);
             }

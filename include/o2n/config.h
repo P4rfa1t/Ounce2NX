@@ -694,7 +694,7 @@ typedef struct {
        run that upscaler there instead (nvn_dk.c scene_stretch). A bad line
        sets option_bad_line. */
     bool scene_upscale;
-    /* scene_fxaa / scene_smaa = [@<option>] on, once per mode.
+    /* scene_fxaa / scene_fxaa_console / scene_smaa = [@<option>] on, once per mode.
        An enabled mode stores the option index + 1, or 0 if unconditional. */
     bool scene_aa[O2N_AA_COUNT];
     uint32_t scene_aa_opt[O2N_AA_COUNT];

@@ -22,6 +22,8 @@ enum {
     O2N_UP_SGSR = 3,
     O2N_UP_NIS = 4,
     O2N_UP_BICUBIC = 5,
+    O2N_UP_EASU = 6,
+    O2N_UP_CATMULL_ROM = 7,
     O2N_UP_COUNT,
 };
 
@@ -29,6 +31,7 @@ typedef enum {
     O2N_AA_NONE = 0,
     O2N_AA_FXAA = 1,
     O2N_AA_SMAA = 2,
+    O2N_AA_FXAA_CONSOLE = 3,
     O2N_AA_COUNT,
 } O2nAaMode;
 

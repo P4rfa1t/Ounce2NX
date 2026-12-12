@@ -144,6 +144,8 @@
     "fps_missing": "Dynamic resolution needs a limit",
     "smaller_textures": "Less memory, blurrier textures",
     "bilinear": "Bilinear",
+    "easu": "FSR 1 (EASU-only)",
+    "catmull_rom": "5-Tap Catmull-Rom",
     "bicubic": "Bicubic",
     "bilinear_sharp": "Bilinear + sharpening",
     "reset_help": "Restore this game's default settings.",
@@ -155,6 +157,7 @@
     "reset": "Reset",
     "anti_aliasing": "Anti-aliasing",
     "forced_smaa": "Forced SMAA 1x",
+    "fxaa_console": "FXAA 3.11 Console",
     "forced_fxaa": "Forced FXAA",
     "game_antialiasing": "Game's choice"
   },

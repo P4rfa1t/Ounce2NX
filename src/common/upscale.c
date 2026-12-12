@@ -4,12 +4,14 @@
 
 #define UP_LABELS(prefix) { \
     prefix "Bilinear", prefix "Bilinear + sharpening", prefix "FSR 1", \
-    prefix "SGSR 1", prefix "NIS", prefix "Bicubic" \
+    prefix "SGSR 1", prefix "NIS", prefix "Bicubic", \
+    prefix "FSR 1 (EASU-only)", prefix "5-Tap Catmull-Rom" \
 }
 
-static const char *const k_name[] = {"", "sharp", "fsr1", "sgsr", "nis", "bicubic"};
+static const char *const k_name[] = {"", "sharp", "fsr1", "sgsr", "nis", "bicubic", "easu", "catmull_rom"};
 static const char *const k_up_label[] = UP_LABELS("");
 static const char *const k_fxaa_label[] = UP_LABELS("FXAA + ");
+static const char *const k_fxaa_console_label[] = UP_LABELS("FXAA 3.11 Console + ");
 static const char *const k_smaa_label[] = UP_LABELS("SMAA 1x + ");
 _Static_assert(sizeof(k_name) / sizeof(k_name[0]) == O2N_UP_COUNT, "upscale names");
 _Static_assert(sizeof(k_up_label) / sizeof(k_up_label[0]) == O2N_UP_COUNT, "upscale labels");
@@ -28,6 +30,7 @@ const char *o2n_aa_label(O2nAaMode aa)
 {
     switch (aa) {
     case O2N_AA_FXAA: return "FXAA";
+    case O2N_AA_FXAA_CONSOLE: return "FXAA 3.11 Console";
     case O2N_AA_SMAA: return "SMAA 1x";
     default: return "Off";
     }
@@ -38,6 +41,7 @@ const char *o2n_up_passes(uint32_t mode, O2nAaMode aa)
     uint32_t i = mode < O2N_UP_COUNT ? mode : O2N_UP_NONE;
     switch (aa) {
     case O2N_AA_FXAA: return k_fxaa_label[i];
+    case O2N_AA_FXAA_CONSOLE: return k_fxaa_console_label[i];
     case O2N_AA_SMAA: return k_smaa_label[i];
     default: return k_up_label[i];
     }

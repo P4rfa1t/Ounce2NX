@@ -20,15 +20,16 @@ static void load_game(const char *path, const char *lines)
 
 static void check_modes(const char *game_path, const char *settings_path)
 {
-    static const char *const names[] = {"", "sharp", "fsr1", "sgsr", "nis", "bicubic"};
+    static const char *const names[] = {"", "sharp", "fsr1", "sgsr", "nis", "bicubic", "easu", "catmull_rom"};
     static const char *const labels[] = {
         "Bilinear", "Bilinear + sharpening", "FSR 1", "SGSR 1", "NIS", "Bicubic",
+        "FSR 1 (EASU-only)", "5-Tap Catmull-Rom",
     };
     O2nConfig cfg;
     o2n_config_defaults(&cfg);
     assert(o2n_upscale_choices(&game) == sizeof(names) / sizeof(names[0]));
     for (uint32_t mode = 0; mode < O2N_UP_COUNT; mode++) {
-        char label[64], passes[80];
+        char label[64], passes[96];
         assert(strcmp(o2n_up_name(mode), names[mode]) == 0);
         assert(o2n_up_from_name(names[mode]) == mode);
         o2n_upscale_value(&game, mode, label, sizeof(label));
@@ -38,6 +39,8 @@ static void check_modes(const char *game_path, const char *settings_path)
         assert(strcmp(o2n_up_passes(mode, O2N_AA_SMAA), passes) == 0);
         snprintf(passes, sizeof(passes), "FXAA + %s", label);
         assert(strcmp(o2n_up_passes(mode, O2N_AA_FXAA), passes) == 0);
+        snprintf(passes, sizeof(passes), "FXAA 3.11 Console + %s", label);
+        assert(strcmp(o2n_up_passes(mode, O2N_AA_FXAA_CONSOLE), passes) == 0);
         o2n_upscale_set(&game, &cfg, mode);
         assert(o2n_config_save(&cfg, settings_path));
         assert(o2n_config_load(&cfg, settings_path));
@@ -92,6 +95,10 @@ static void check_scene_aa(const char *path)
     assert(o2n_option_row_set(&game, &cfg, &row, 0));
     assert(o2n_scene_aa(&game, &cfg) == O2N_AA_NONE);
 
+    load_game(path, "scene_fxaa_console = on\n");
+    assert(!game.scene_aa_bad_line && o2n_scene_aa(&game, &cfg) == O2N_AA_FXAA_CONSOLE);
+    load_game(path, "scene_fxaa_console = on\nscene_fxaa = on\n");
+    assert(!game.scene_aa_bad_line && o2n_scene_aa(&game, &cfg) == O2N_AA_FXAA);
     load_game(path, "scene_smaa = @aa:missing on\n");
     assert(game.scene_aa_bad_line == 2);
     load_game(path, "scene_fxaa = on\nscene_fxaa = on\n");

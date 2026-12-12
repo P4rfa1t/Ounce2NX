@@ -144,6 +144,8 @@
     "fps_missing": "动态分辨率需要设置帧率上限",
     "smaller_textures": "降低内存占用，但纹理会变模糊",
     "bilinear": "双线性插值",
+    "easu": "FSR 1（仅 EASU）",
+    "catmull_rom": "5 采样 Catmull-Rom",
     "bicubic": "双三次插值",
     "bilinear_sharp": "双线性插值 + 锐化",
     "reset_help": "恢复此游戏的默认设置。",
@@ -155,6 +157,7 @@
     "reset": "重置",
     "anti_aliasing": "抗锯齿",
     "forced_smaa": "强制使用 SMAA 1x",
+    "fxaa_console": "FXAA 3.11 主机版",
     "forced_fxaa": "强制使用 FXAA",
     "game_antialiasing": "由游戏决定"
   },

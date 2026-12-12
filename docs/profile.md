@@ -147,19 +147,22 @@ option = shadow:half off Shadow map: 1024
 option = shadow:off on Shadow map: Off
 ```
 
-The runtime can apply FXAA or SMAA 1x to the scene before scaling it.
+The runtime can apply FXAA, FXAA 3.11 Console or SMAA 1x to the scene before scaling it.
 The DLSS stand-in also applies the selected filter to a 1:1 copy. Each
 filter accepts one line, optionally gated by a previously declared choice:
 
 ```
 option = aa:smaa off Anti-aliasing: Forced SMAA 1x
 option = aa:fxaa on Anti-aliasing: Forced FXAA
+option = aa:fxaa_console off Anti-aliasing: FXAA 3.11 Console
 option = aa:off off Anti-aliasing: Off
 scene_smaa = @aa:smaa on
 scene_fxaa = @aa:fxaa on
+scene_fxaa_console = @aa:fxaa_console on
 ```
 
-SMAA 1x takes precedence if both lines are active. If the game has an
+If multiple lines are active, SMAA 1x wins, followed by FXAA Quality and
+FXAA 3.11 Console. If the game has an
 anti-aliasing pass of its own, patch it off for those choices.
 
 ## Several updates

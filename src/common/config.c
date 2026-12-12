@@ -1457,8 +1457,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->option_bad_line) {
                 gi->option_bad_line = lineno;
             }
-        } else if (strcmp(key, "scene_fxaa") == 0 || strcmp(key, "scene_smaa") == 0) {
-            O2nAaMode aa = strcmp(key, "scene_fxaa") == 0 ? O2N_AA_FXAA : O2N_AA_SMAA;
+        } else if (strcmp(key, "scene_fxaa") == 0 || strcmp(key, "scene_smaa") == 0 ||
+                   strcmp(key, "scene_fxaa_console") == 0) {
+            O2nAaMode aa = O2N_AA_FXAA;
+            if (strcmp(key, "scene_smaa") == 0) {
+                aa = O2N_AA_SMAA;
+            } else if (strcmp(key, "scene_fxaa_console") == 0) {
+                aa = O2N_AA_FXAA_CONSOLE;
+            }
             uint32_t k = 0;
             bool ref_ok = true;
             if (*val == '@') {
@@ -1623,7 +1629,9 @@ uint32_t o2n_scene_upscale(const O2nGameInfo *gi, const O2nConfig *cfg)
 
 O2nAaMode o2n_scene_aa(const O2nGameInfo *gi, const O2nConfig *cfg)
 {
-    for (uint32_t aa = O2N_AA_COUNT - 1; aa > O2N_AA_NONE; aa--) {
+    static const O2nAaMode priority[] = {O2N_AA_SMAA, O2N_AA_FXAA, O2N_AA_FXAA_CONSOLE};
+    for (uint32_t i = 0; i < sizeof(priority) / sizeof(priority[0]); i++) {
+        O2nAaMode aa = priority[i];
         uint32_t k = gi->scene_aa_opt[aa];
         if (gi->scene_aa[aa] && (!k || o2n_option_on(gi, cfg, k - 1, NULL))) {
             return (O2nAaMode)aa;

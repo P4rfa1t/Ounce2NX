@@ -1329,7 +1329,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->max_aniso_bad_line);
     }
     if (gi->scene_aa_bad_line) {
-        FAIL("%s line %u: scene_fxaa and scene_smaa each take one [@<option>] on line, with its option declared above",
+        FAIL("%s line %u: scene_fxaa, scene_fxaa_console and scene_smaa each take one [@<option>] on line, with its option declared above",
              O2N_GAME_INFO_NAME, gi->scene_aa_bad_line);
     }
     if (gi->barrier_l2_bad_line) {
