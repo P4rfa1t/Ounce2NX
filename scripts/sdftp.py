@@ -794,7 +794,7 @@ def read_max_aniso(path, opts):
 
 
 def read_scene_aa(path, opts, key):
-    """The profile's optional 'scene_fxaa' or 'scene_smaa' value for game.ini."""
+    """The profile's optional scene anti-aliasing value for game.ini."""
     names = [o.split()[0] for o in opts]
     found = read_key_lines(path, key)
     if not found:
@@ -1563,7 +1563,7 @@ def ini_text(profile):
                  "# their option is on (docs/profile.md).\n")
         info += "".join("gpu_max_anisotropy = %s\n" % v for v in aniso)
         print("game.ini: gpu_max_anisotropy = %s" % ", ".join(aniso))
-    for key in ("scene_fxaa", "scene_smaa"):
+    for key in ("scene_fxaa", "scene_smaa", "scene_fxaa_console"):
         aa = read_scene_aa(profile, options, key)
         if aa:
             info += "# Apply scene anti-aliasing before upscaling.\n%s = %s\n" % (key, aa)
