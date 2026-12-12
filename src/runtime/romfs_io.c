@@ -6,11 +6,13 @@
 #include <switch/kernel/svc.h>
 #include <switch/types.h>
 
+#include "o2n/gate.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
 #include "o2n/romfs_io.h"
 #include "o2n/spin.h"
 #include "o2n/util.h"
+#include "romfs_ahead.h"
 
 #define MAGIC_SFCI 0x49434653u
 #define IPC_BUFFER 0x100
@@ -22,6 +24,11 @@
 static const O2nRomfsImage *g_img;
 static const O2nRomfsHandle *g_packed;
 static uint64_t g_packed_size;
+/* Advisory cache. Contended reads use the ordinary IFile path without
+   waiting for a speculative IPC on another game thread. */
+static O2nSpin g_ahead_lock = O2N_SPIN_INIT;
+static O2nRomfsAhead g_ahead;
+static _Alignas(4096) uint8_t g_ahead_bytes[O2N_ROMFS_AHEAD_CAP];
 static const O2nRomfsHandle *g_handles;
 static const char *const *g_names;
 static O2nRomfsFileStat *g_fstat;
@@ -152,6 +159,7 @@ void o2n_romfs_io_set(const O2nRomfsImage *img, const O2nRomfsHandle *handles,
 void o2n_romfs_io_init_image(const O2nRomfsHandle *image, uint64_t total_size)
 {
     g_packed_size = total_size;
+    g_ahead = (O2nRomfsAhead){0};
     __atomic_store_n(&g_packed, image, __ATOMIC_RELEASE);
 }
 
@@ -307,6 +315,49 @@ static uint32_t file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t addr, 
         return 0;
     }
     return o2n_romfs_file_read(&h->parts[k], in, addr, size < left ? size : left, got);
+}
+
+static uint32_t packed_file_read(const O2nRomfsHandle *image, uint64_t off, uint64_t addr,
+                                 uint64_t size, uint64_t *got)
+{
+    if (!o2n_spin_trylock(&g_ahead_lock)) {
+        return file_read(image, off, addr, size, got);
+    }
+    const O2nRomfsHandle *h = image;
+    uint32_t chunk = 0;
+    uint64_t in = off, left = g_packed_size - off;
+    if (image->nparts) {
+        if (!o2n_romfs_part_at(image->part_sizes, image->nparts, off, &chunk, &in, &left)) {
+            g_ahead.sequential = false;
+            o2n_spin_unlock(&g_ahead_lock);
+            *got = 0;
+            return 0;
+        }
+        h = &image->parts[chunk];
+    }
+
+    O2nRomfsReadPlan plan = o2n_romfs_ahead_plan(&g_ahead, chunk, in, left, size);
+    if (plan.refill) {
+        uint64_t buffered = 0;
+        uint32_t rc = o2n_romfs_file_read(h, in, (uintptr_t)g_ahead_bytes, plan.refill, &buffered);
+        if (!rc && buffered >= plan.size && buffered <= plan.refill) {
+            g_ahead.start = in;
+            g_ahead.buffered = (uint32_t)buffered;
+            plan.hit = true;
+        }
+    }
+    /* Let the original mapped IPC validate a nonwritable guest buffer. */
+    if (plan.hit && o2n_gate_writable(addr, plan.size)) {
+        o2n_memcpy((void *)(uintptr_t)addr, g_ahead_bytes + plan.skip, plan.size);
+        *got = plan.size;
+        o2n_spin_unlock(&g_ahead_lock);
+        return 0;
+    }
+
+    /* Retry only the bytes requested if speculative I/O failed or stopped
+       short. The caller still handles partial reads and EOF as before. */
+    o2n_spin_unlock(&g_ahead_lock);
+    return o2n_romfs_file_read(h, in, addr, plan.size, got);
 }
 
 /* The request libnx's fsFsOpenFile sends: IFileSystem command 8 with (u32
@@ -506,7 +557,9 @@ static uint32_t read_with(const O2nRomfsHandle *h, uint32_t entry, uint64_t off,
     uint64_t done = 0;
     while (done < size) {
         uint64_t got = 0;
-        uint32_t rc = file_read(h, off + done, addr + done, size - done, &got);
+        uint32_t rc = h == __atomic_load_n(&g_packed, __ATOMIC_RELAXED)
+                          ? packed_file_read(h, off + done, addr + done, size - done, &got)
+                          : file_read(h, off + done, addr + done, size - done, &got);
         if (rc) {
             O2N_ERR("romfs: IFile Read of file %u at 0x%lx (0x%lx bytes): 0x%x", entry,
                     (unsigned long)(off + done), (unsigned long)(size - done), rc);
