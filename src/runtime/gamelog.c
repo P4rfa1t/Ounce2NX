@@ -6,6 +6,7 @@
 
 #include <switch/kernel/svc.h>
 
+#include "o2n/alloc_probe.h"
 #include "o2n/codec.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
@@ -16,6 +17,7 @@
 static uint32_t g_count, g_peeked;
 static O2nPeek g_peeks[O2N_PEEK_MAX];
 static uint32_t g_npeeks;
+static O2nAllocProbe g_alloc_probe;
 
 /* Probes: where, the test (cond_of[i] < 0: none), hits and hits shown. */
 static O2nPatch g_probe[O2N_PROBE_SLOTS];
@@ -256,9 +258,44 @@ typedef struct {
 } RawVaList;
 _Static_assert(sizeof(RawVaList) == sizeof(__builtin_va_list), "AAPCS64 va_list");
 
+void o2n_game_log_allocator_tick(uint64_t now_ms, bool force)
+{
+    static uint64_t last_ms, last_revision;
+    O2nAllocProbeSnapshot s;
+    if ((!force && now_ms - last_ms < 1000) ||
+        !o2n_alloc_probe_snapshot(&g_alloc_probe, last_revision, &s)) {
+        return;
+    }
+    last_ms = now_ms;
+    last_revision = s.revision;
+    O2N_INFO("allocator 0x%lx%s: capacity=%lu B (%lu MiB) live=%lu B peak=%lu B "
+             "min-free=%lu B min-largest=%lu B",
+             (unsigned long)s.id, s.active ? "" : " finalized", (unsigned long)s.capacity,
+             (unsigned long)(s.capacity >> 20), (unsigned long)s.live, (unsigned long)s.peak,
+             (unsigned long)s.min_free, (unsigned long)s.min_largest);
+    O2N_INFO("allocator 0x%lx: allocs=%lu frees=%lu failures=%lu largest-request=%lu B",
+             (unsigned long)s.id, (unsigned long)s.allocs, (unsigned long)s.frees,
+             (unsigned long)s.failures, (unsigned long)s.max_request);
+}
+
 void o2n_game_log_frame(const char *fmt, const uint64_t *gp, const uint64_t *cs, uint64_t lr,
                         uint64_t sp)
 {
+    /* The structured cave call borrows the game_log veneer, not its format
+       string parser or printf quota. No game pointer is dereferenced. */
+    if (!fmt && gp[0] == O2N_ALLOC_PROBE_TAG && lr >= g_o2n_gate.cave_start &&
+        lr < g_o2n_gate.cave_end) {
+        uint64_t event = gp[1], id = gp[2], request = gp[3], largest = gp[6];
+        if (o2n_alloc_probe_record(&g_alloc_probe, event, id, request, gp[4], gp[5], largest) &&
+            event == O2N_ALLOC_PROBE_FAIL) {
+            O2N_INFO("allocator 0x%lx: NULL request=%lu B total-free=%lu B largest=%lu B "
+                     "shortfall-vs-largest=%lu B",
+                     (unsigned long)id, (unsigned long)request, (unsigned long)gp[5],
+                     (unsigned long)largest,
+                     (unsigned long)o2n_alloc_probe_shortfall(request, largest));
+        }
+        return;
+    }
     uint32_t n = __atomic_add_fetch(&g_count, 1, __ATOMIC_RELAXED);
     if (n > O2N_GAME_LOG_LINES) {
         if (n == O2N_GAME_LOG_LINES + 1) {

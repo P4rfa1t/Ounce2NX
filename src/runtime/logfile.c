@@ -9,6 +9,7 @@
 
 #include "o2n/boot.h"
 #include "o2n/config.h"
+#include "o2n/gamelog.h"
 #include "o2n/log.h"
 
 /* Room left in an O2N_PATH_MAX path for a file name after it. */
@@ -149,6 +150,7 @@ bool o2n_logfile_open(const char *path)
 
 static void pump(size_t max_lines, bool force)
 {
+    o2n_game_log_allocator_tick(armTicksToNs(armGetSystemTick()) / 1000000, force);
     o2n_log_drain(sink, NULL, max_lines);
     uint64_t dropped = o2n_log_dropped();
     if (dropped != g_dropped_seen) {

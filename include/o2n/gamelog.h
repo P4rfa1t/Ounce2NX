@@ -79,3 +79,7 @@ void o2n_probe_set_load(uint32_t slot, uint32_t reg);
 
 /* Messages the game printed so far, logged or not. */
 uint32_t o2n_game_log_count(void);
+
+/* The SD log consumer samples profile allocator telemetry at most once
+   per second and reports changed counters before a forced drain. */
+void o2n_game_log_allocator_tick(uint64_t now_ms, bool force);
