@@ -369,15 +369,13 @@ O2nReclaimResult o2n_gb_reclaim(O2nGiveback *g, uint64_t addr, uint64_t size,
         return O2N_RECLAIM_BUSY;
     }
     if (ops->all_zero((const void *)(uintptr_t)addr, (size_t)size) != 1) {
-        ops->protect(addr, size, true);
-        return O2N_RECLAIM_NOT_ZERO;
+        return ops->protect(addr, size, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_NOT_ZERO;
     }
     set_bits(g, a, b - a);
     if (ops->unmap(addr, size)) {
         clear_bits(g, a, b - a);
         __atomic_sub_fetch(&g->given, size, __ATOMIC_RELAXED);
-        ops->protect(addr, size, true);
-        return O2N_RECLAIM_FAILED;
+        return ops->protect(addr, size, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_FAILED;
     }
     note_drops(g, a, b - a, false);
     __atomic_add_fetch(&g->reclaimed, size, __ATOMIC_RELAXED);
@@ -394,26 +392,57 @@ uint64_t o2n_gb_forget(O2nGiveback *g, uint64_t addr, uint64_t size)
     return clear_bits(g, a, b - a);
 }
 
-uint32_t o2n_gb_phys_unmap(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOps *ops)
+O2nGbUnmapResult o2n_gb_phys_unmap(O2nGiveback *g, O2nGbKeep *keep, uint64_t addr, uint64_t size,
+                                  const O2nGbOps *ops, O2nGbQueryFn query)
 {
-    uint64_t end = addr + size, mask = O2N_GB_CHUNK - 1;
-    uint32_t rc = 0;
-    if (size && end > addr && !((addr | size) & (O2N_COMMIT_PAGE - 1))) {
-        if (addr & mask) {
-            rc = o2n_gb_back(g, addr, 1, ops);
+    const uint64_t end = addr + size, mask = O2N_GB_CHUNK - 1;
+    O2nGbUnmapResult result = {0};
+    if (addr & mask) {
+        result.rc = o2n_gb_back(g, addr, 1, ops);
+    }
+    if (!result.rc && (end & mask) && (!(addr & mask) || ((addr ^ end) & ~mask))) {
+        result.rc = o2n_gb_back(g, end - 1, 1, ops);
+    }
+    if (result.rc) {
+        return result;
+    }
+
+    uint64_t pos = addr, block_end;
+    bool resident;
+    result.rc = query(pos, &block_end, &resident);
+    while (!result.rc) {
+        uint64_t hi = block_end < end ? block_end : end;
+        bool next_resident = false;
+        /* Adjacent kernel blocks can differ in permissions or attributes
+           while still forming one resident run. */
+        while (hi < end) {
+            result.rc = query(hi, &block_end, &next_resident);
+            if (result.rc || next_resident != resident) {
+                break;
+            }
+            hi = block_end < end ? block_end : end;
         }
-        if (!rc && (end & mask) && (!(addr & mask) || ((addr ^ end) & ~mask))) {
-            rc = o2n_gb_back(g, end - 1, 1, ops);
+        if (resident) {
+            uint32_t rc = ops->unmap(pos, hi - pos);
+            if (rc) {
+                result.rc = rc;
+                return result;
+            }
+            result.removed += hi - pos;
         }
+        /* Include the already processed prefix of this chunk. A whole
+           chunk can now be retired even if a hole split its backing. */
+        uint64_t lo = pos & ~mask;
+        lo = lo < addr ? addr : lo;
+        result.removed += o2n_gb_forget(g, lo, hi - lo);
+        o2n_gb_keep_forget(keep, g, lo, hi - lo);
+        if (hi == end) {
+            break;
+        }
+        pos = hi;
+        resident = next_resident;
     }
-    if (rc) {
-        return rc;
-    }
-    rc = ops->unmap(addr, size);
-    if (!rc) {
-        (void)o2n_gb_forget(g, addr, size);
-    }
-    return rc;
+    return result;
 }
 
 /* One word into a lane: the rotate brings high bits down before the
@@ -625,15 +654,13 @@ O2nReclaimResult o2n_gb_reclaim_kept(O2nGbKeep *k, O2nGiveback *g, const O2nGbKe
         return O2N_RECLAIM_BUSY;
     }
     if (hash((const void *)(uintptr_t)e->addr, (size_t)e->size) != e->hash) {
-        ops->protect(e->addr, e->size, true);
-        return O2N_RECLAIM_NOT_ZERO;
+        return ops->protect(e->addr, e->size, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_NOT_ZERO;
     }
     set_bits(g, a, b - a);
     if (ops->unmap(e->addr, e->size)) {
         clear_bits(g, a, b - a);
         __atomic_sub_fetch(&g->given, e->size, __ATOMIC_RELAXED);
-        ops->protect(e->addr, e->size, true);
-        return O2N_RECLAIM_FAILED;
+        return ops->protect(e->addr, e->size, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_FAILED;
     }
     if (k) {
         map_bits(k->lost, g, e->addr, e->size, true);

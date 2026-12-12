@@ -5,6 +5,7 @@
 
 #include <malloc.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -74,6 +75,8 @@ static uint64_t g_cursor; /* chunk index the next prescan starts at */
 static uint32_t g_busy;
 static uint32_t g_pause_lock;
 static bool g_ready;
+static bool g_boot_ok = true;
+uint32_t g_o2n_reclaim_supervised;
 static u64 g_last_pass, g_last_now;
 static uint64_t g_last_got; /* given back by the supervisor's last pass */
 static uint64_t g_last_cpu_got = RECLAIM_NOW_WORTH; /* zero-page yield, under g_busy */
@@ -566,7 +569,13 @@ static bool plain(uint64_t addr, uint64_t size)
 
 static uint32_t protect(uint64_t addr, uint64_t size, bool writable)
 {
-    return svcSetMemoryPermission((void *)(uintptr_t)addr, size, writable ? Perm_Rw : Perm_R);
+    uint32_t rc = svcSetMemoryPermission((void *)(uintptr_t)addr, size, writable ? Perm_Rw : Perm_R);
+    if (rc && writable) {
+        O2N_ERR("memory reclaim: restoring read/write on 0x%lx+0x%lx failed: 0x%x",
+                (unsigned long)addr, (unsigned long)size, rc);
+        o2n_gate_stop_what(O2N_STOP_MEMORY, rc, addr, 0, "reclaim permission rollback failed");
+    }
+    return rc;
 }
 
 /* Plain reads: the range was checked mapped and readable, and nothing can
@@ -635,6 +644,9 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
                 g_stat.kept_failed++;
                 i++;
                 break;
+            case O2N_RECLAIM_RESTORE_FAILED:
+                g_stat.kept_failed++;
+                goto unlock;
             }
         }
         if (armTicksToNs(armGetSystemTick() - t0) >= pause_ns) {
@@ -642,6 +654,7 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
             break;
         }
     }
+unlock:
     o2n_nvn_kept_unlock();
     *next = i;
     return more;
@@ -729,7 +742,12 @@ uint64_t o2n_reclaim_pool_zeros(uint64_t addr, uint64_t size)
              o2n_gate_inflight(check_pool_hold, &range) && range.size;
         if (ok) {
             do {
-                if (o2n_commit_reclaim(c, at, chunk, &k_ops) == O2N_RECLAIM_DONE) {
+                O2nReclaimResult result = o2n_commit_reclaim(c, at, chunk, &k_ops);
+                if (result == O2N_RECLAIM_RESTORE_FAILED) {
+                    ok = false;
+                    break;
+                }
+                if (result == O2N_RECLAIM_DONE) {
                     got += chunk;
                 }
                 at += chunk;
@@ -809,6 +827,10 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
                 case O2N_RECLAIM_FAILED:
                     g_stat.own_failed++;
                     break;
+                case O2N_RECLAIM_RESTORE_FAILED:
+                    g_stat.own_failed++;
+                    ok = false;
+                    goto resume;
                 }
                 if (armTicksToNs(armGetSystemTick() - t0) >= pause_ns) {
                     break;
@@ -833,12 +855,17 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
             case O2N_RECLAIM_FAILED:
                 g_stat.failed++;
                 break;
+            case O2N_RECLAIM_RESTORE_FAILED:
+                g_stat.failed++;
+                ok = false;
+                goto resume;
             }
             if (armTicksToNs(armGetSystemTick() - t0) >= pause_ns) {
                 break;
             }
         }
     }
+resume:
     resume_game(&game);
     uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
     o2n_pause_unlock();
@@ -1103,208 +1130,381 @@ void o2n_reclaim_log_status(bool final)
     log_scan();
 }
 
-typedef struct {
-    uint64_t addr;
-    uint32_t rc;
-} RestoreArg;
+/* The two instructions used to exercise the real fault paths. The exception
+   entry can return to their shared ret with a nonzero result. */
+extern const char o2n_reclaim_probe_load[], o2n_reclaim_probe_store[];
+uint32_t o2n_reclaim_probe_read(uint64_t addr, uint64_t *out);
+uint32_t o2n_reclaim_probe_write(uint64_t addr, uint64_t value);
 
-static void restore_later(void *p)
+#define PROBE_ABORT UINT32_MAX /* no failing SVC (the access kept faulting) */
+static O2nReclaimProbe g_probe;
+static uint32_t g_probe_last, g_probe_first_rc;
+static bool g_probe_helper_live;
+static const char *g_probe_test;
+static char g_probe_status[192];
+
+__attribute__((target("general-regs-only")))
+uint32_t o2n_reclaim_probe_fixup(uint64_t tls, uint64_t pc, uint64_t far, uint32_t esr, uint32_t rc)
 {
-    RestoreArg *a = p;
-    svcSleepThread(5000000);
-    a->rc = svcSetMemoryPermission((void *)(uintptr_t)a->addr, O2N_COMMIT_PAGE, Perm_Rw);
+    uint64_t owner = __atomic_load_n(&g_probe.tls, __ATOMIC_ACQUIRE);
+    if (!owner || owner != tls) {
+        return 0;
+    }
+    O2nReclaimProbe p = {owner, g_probe.pc, g_probe.far};
+    return o2n_reclaim_probe_matches(&p, tls, pc, far, esr) ? rc : 0;
 }
 
-/* At boot, on the first two chunks of the heap range: a part of a chunk and
-   a whole chunk given back and touched again (the exception entry maps the
-   hole, or the chunk), and a write to a read-only page that another thread
-   makes writable 5 ms later (the entry retries the permission fault).
-   Everything is undone. A failure turns reclaims off; a broken exception
-   entry stops the boot here (the summary says so). */
+static void probe_stage(const char *stage)
+{
+    static char build[41];
+    if (!build[0]) {
+        o2n_boot_build_id(build, sizeof(build));
+    }
+    if (!g_probe_first_rc) {
+        g_probe_first_rc = g_probe_last;
+    }
+    snprintf(g_probe_status, sizeof(g_probe_status),
+             "%s reclaim self-test build %s: %s (last SVC 0x%x, first failure 0x%x)",
+             g_probe_test, build, stage, g_probe_last, g_probe_first_rc);
+    o2n_log(g_probe_last ? O2N_LOG_ERROR : O2N_LOG_INFO, "memory reclaim: %s", g_probe_status);
+    /* With logging off or error-only, keep the checkpoint in the summary. */
+    if (o2n_log_get_level() < O2N_LOG_INFO) {
+        o2n_summary_write(g_probe_status);
+    }
+    o2n_logfile_flush(); /* before the writer and boot watchdog start */
+}
+
+static void probe_arm(const char *pc, uint64_t addr)
+{
+    g_probe.pc = (uintptr_t)pc;
+    g_probe.far = addr;
+    __atomic_store_n(&g_probe.tls, (uintptr_t)armGetTls(), __ATOMIC_RELEASE);
+}
+
+static bool probe_finish_access(uint32_t rc)
+{
+    __atomic_store_n(&g_probe.tls, 0, __ATOMIC_RELEASE);
+    if (rc && rc != PROBE_ABORT) {
+        g_probe_last = rc;
+    }
+    probe_stage(rc ? "probe access returned from exception" : "probe access completed");
+    return !rc;
+}
+
+static bool probe_read(const char *stage, uint64_t addr, uint64_t expected)
+{
+    uint64_t word;
+    probe_stage(stage);
+    probe_arm(o2n_reclaim_probe_load, addr);
+    return probe_finish_access(o2n_reclaim_probe_read(addr, &word)) && word == expected;
+}
+
+static bool probe_write(const char *stage, uint64_t addr, uint64_t value)
+{
+    probe_stage(stage);
+    probe_arm(o2n_reclaim_probe_store, addr);
+    return probe_finish_access(o2n_reclaim_probe_write(addr, value));
+}
+
+static uint32_t probe_result(uint32_t rc)
+{
+    if (rc && !g_probe_first_rc) {
+        g_probe_first_rc = rc;
+    }
+    return g_probe_last = rc;
+}
+
+static uint32_t probe_query(MemoryInfo *mi, uint64_t addr)
+{
+    u32 pi;
+    return probe_result(svcQueryMemory(mi, &pi, addr));
+}
+
+static bool probe_plain(uint64_t addr, uint64_t size)
+{
+    MemoryInfo mi;
+    return !probe_query(&mi, addr) && mi.type == MemType_Heap && mi.perm == Perm_Rw &&
+           mi.attr == 0 && mi.addr <= addr && addr + size <= mi.addr + mi.size;
+}
+
+static uint32_t probe_map(uint64_t addr, uint64_t size)
+{
+    return probe_result(o2n_commit_svc_map(addr, size));
+}
+
+static uint32_t probe_unmap(uint64_t addr, uint64_t size)
+{
+    return probe_result(o2n_commit_svc_unmap(addr, size));
+}
+
+static uint32_t probe_phys_unmap_run(uint64_t addr, uint64_t size)
+{
+    char stage[64];
+    snprintf(stage, sizeof(stage), "unmap run 0x%lx+0x%lx start",
+             (unsigned long)addr, (unsigned long)size);
+    probe_stage(stage);
+    uint32_t rc = probe_unmap(addr, size);
+    snprintf(stage, sizeof(stage), "unmap run 0x%lx+0x%lx returned",
+             (unsigned long)addr, (unsigned long)size);
+    probe_stage(stage);
+    return rc;
+}
+
+static uint32_t probe_phys_query(uint64_t addr, uint64_t *end, bool *resident)
+{
+    return probe_result(o2n_gate_phys_query(addr, end, resident));
+}
+
+static uint32_t probe_protect(uint64_t addr, uint64_t size, bool writable)
+{
+    return probe_result(svcSetMemoryPermission((void *)(uintptr_t)addr, size,
+                                               writable ? Perm_Rw : Perm_R));
+}
+
+static const O2nReclaimOps k_probe_ops = {probe_plain, probe_protect, probe_unmap, o2n_safe_all_zero};
+static const O2nGbOps k_probe_gb_ops = {probe_phys_unmap_run, probe_map, o2n_safe_all_zero};
+
+static uint32_t probe_release_heap(uint64_t addr, uint64_t size)
+{
+    return o2n_gb_phys_unmap(NULL, NULL, addr, size, &k_probe_gb_ops, probe_phys_query).rc;
+}
+
+static uint32_t probe_release_own(uint64_t addr, uint64_t size)
+{
+    return o2n_gb_phys_unmap(&g_o2n_gb, &g_o2n_gb_keep, addr, size,
+                             &k_probe_gb_ops, probe_phys_query).rc;
+}
+
+/* Static storage also covers the error path where waiting on the helper
+   itself fails. In that case boot exits without releasing its stack or
+   reusing the probe range. */
+static struct {
+    uint64_t addr;
+    uint32_t rc;
+} g_restore;
+
+static void restore_later(void *arg)
+{
+    (void)arg;
+    svcSleepThread(5000000);
+    uint32_t rc = svcSetMemoryPermission((void *)(uintptr_t)g_restore.addr, O2N_COMMIT_PAGE, Perm_Rw);
+    __atomic_store_n(&g_restore.rc, rc, __ATOMIC_RELEASE);
+}
+
+static bool probe_permission(uint64_t addr)
+{
+    const uint64_t page = O2N_COMMIT_PAGE;
+    g_restore.addr = addr;
+    g_restore.rc = PROBE_ABORT;
+    Thread t;
+    probe_stage("create permission helper");
+    g_probe_last = threadCreate(&t, restore_later, NULL, NULL, 0x2000, 0x2c, -2);
+    if (g_probe_last) {
+        probe_stage("permission helper creation failed");
+        return false;
+    }
+
+    probe_stage("set probe page read-only");
+    bool read_only = !probe_protect(addr, page, false);
+    bool ok = false;
+    if (read_only) {
+        probe_stage("start permission helper and write read-only probe page");
+        g_probe_last = threadStart(&t);
+        if (g_probe_last) {
+            probe_stage("permission helper start failed");
+        } else {
+            g_probe_helper_live = true;
+            probe_arm(o2n_reclaim_probe_store, addr);
+            ok = probe_finish_access(o2n_reclaim_probe_write(addr, 8));
+            g_probe_last = svcWaitSynchronizationSingle(t.handle, 1000000000ULL);
+            if (g_probe_last) {
+                probe_stage("permission helper wait failed");
+                return false;
+            }
+            g_probe_helper_live = false;
+            g_probe_last = __atomic_load_n(&g_restore.rc, __ATOMIC_ACQUIRE);
+            probe_stage("permission helper restore completed");
+            ok = ok && !g_probe_last;
+        }
+        if (!ok) {
+            probe_protect(addr, page, true);
+            probe_stage("launcher permission rollback completed");
+        }
+    } else {
+        probe_stage("set read-only failed");
+    }
+    g_probe_last = threadClose(&t);
+    probe_stage("permission helper close completed");
+    return ok && !g_probe_last && probe_read("verify permission probe write", addr, 8);
+}
+
+/* Heap holes, whole-chunk remaps and an in-flight permission restore. */
 static bool self_test(void)
 {
     O2nCommit *c = &g_o2n_commit;
     uint64_t chunk = 1ull << c->shift, base = c->base, page = O2N_COMMIT_PAGE;
-    if (chunk < 16 * page || c->limit || !c->enabled) {
+    if (chunk < 16 * page || c->cap < 2 * chunk || c->limit || !c->enabled) {
         O2N_INFO("memory reclaim self-test: skipped (chunk 0x%lx, limit 0x%lx, enabled %u)",
                  (unsigned long)chunk, (unsigned long)c->limit, c->enabled);
         return false;
     }
-    o2n_summary_write("Stopped in the memory reclaim self-test at boot (a touch of a page it gave "
-                      "back did not resume). See last.log.");
-    O2N_INFO("memory reclaim self-test: on 0x%lx (if the log ends here, the exception entry does "
-             "not map a reclaimed page again)",
-             (unsigned long)base);
-    o2n_logfile_pump();
+
+    g_boot_ok = false;
+    g_probe_test = "lazy heap";
+    g_probe_last = g_probe_first_rc = 0;
+    probe_stage("commit two probe chunks");
     __atomic_store_n(&c->limit, 2 * chunk, __ATOMIC_RELEASE);
-    bool ok = o2n_commit_range(c, base, 2 * chunk) == 0;
-    volatile uint64_t *w = (volatile uint64_t *)(uintptr_t)base;
+    g_probe_last = o2n_commit_range(c, base, 2 * chunk);
+    probe_stage("commit completed");
+    bool ok = !g_probe_last &&
+              probe_write("seed nonzero word", base, 0x0123456789abcdefull);
     MemoryInfo mi;
-    u32 pi;
-    uint64_t rep0 = c->repeats;
-    O2nReclaimResult part = O2N_RECLAIM_BUSY, whole = O2N_RECLAIM_BUSY, again = O2N_RECLAIM_BUSY;
-    uint32_t hole_type = 0xff, perm_rc = 0xffffffff;
-    uint64_t back = 1;
     if (ok) {
-        w[0] = 0x0123456789abcdefull; /* page 0 is not zero */
-        part = o2n_commit_reclaim(c, base + 4 * page, 4 * page, &k_ops);
-        svcQueryMemory(&mi, &pi, base + 5 * page);
-        hole_type = mi.type;
-        back = w[(5 * page) / 8 + 1];            /* a hole: mapped again by the entry */
-        w[(6 * page) / 8] = 6;                    /* and written */
-        again = o2n_commit_reclaim(c, base + 12 * page, 4 * page, &k_ops);
-        whole = o2n_commit_reclaim(c, base + chunk, chunk, &k_ops);
-        back |= *(volatile uint64_t *)(uintptr_t)(base + chunk + 64); /* mapped again */
-        /* A permission fault the entry retries. */
-        RestoreArg ra = {base + 8 * page, 0xffffffff};
-        Thread t;
-        if (R_SUCCEEDED(svcSetMemoryPermission((void *)(uintptr_t)ra.addr, page, Perm_R)) &&
-            R_SUCCEEDED(threadCreate(&t, restore_later, &ra, NULL, 0x2000, 0x2c, -2))) {
-            threadStart(&t);
-            w[(8 * page) / 8] = 8;
-            threadWaitForExit(&t);
-            threadClose(&t);
-            perm_rc = ra.rc;
-        }
-        ok = part == O2N_RECLAIM_DONE && hole_type == MemType_Unmapped && back == 0 &&
-             w[(6 * page) / 8] == 6 && again == O2N_RECLAIM_DONE && whole == O2N_RECLAIM_DONE &&
-             perm_rc == 0 && w[(8 * page) / 8] == 8 && w[0] == 0x0123456789abcdefull;
+        probe_stage("reclaim four pages and query the hole");
+        ok = o2n_commit_reclaim(c, base + 4 * page, 4 * page, &k_probe_ops) == O2N_RECLAIM_DONE &&
+             !probe_query(&mi, base + 5 * page) && mi.type == MemType_Unmapped;
     }
-    O2N_INFO("memory reclaim self-test: part of a chunk %d (then state 0x%x), touched again reads "
-             "%s; whole chunk %d; read-only write retried (restore 0x%x); %lu retries -> %s",
-             part, hole_type, back ? "not zero" : "zero", whole, perm_rc,
-             (unsigned long)(c->repeats - rep0), ok ? "ok" : "FAILED");
+    ok = ok && probe_read("fault in heap hole", base + 5 * page + 8, 0) &&
+         probe_write("write remapped heap hole", base + 6 * page, 6);
+    if (ok) {
+        probe_stage("reclaim four more pages and a whole chunk");
+        ok = o2n_commit_reclaim(c, base + 12 * page, 4 * page, &k_probe_ops) == O2N_RECLAIM_DONE &&
+             o2n_commit_reclaim(c, base + chunk, chunk, &k_probe_ops) == O2N_RECLAIM_DONE;
+    }
+    ok = ok && probe_read("fault in whole heap chunk", base + chunk + 64, 0) &&
+         probe_permission(base + 8 * page) &&
+         probe_read("check remapped page contents", base + 6 * page, 6) &&
+         probe_read("check original page contents", base, 0x0123456789abcdefull);
+
+    probe_stage("release heap probe backing");
     __atomic_store_n(&c->limit, 0, __ATOMIC_RELEASE);
-    o2n_commit_release(c, o2n_commit_svc_unmap);
-    svcQueryMemory(&mi, &pi, base);
-    return ok && mi.type == MemType_Unmapped;
+    if (!g_probe_helper_live) {
+        g_probe_last = o2n_commit_release(c, probe_release_heap);
+        probe_stage("release completed");
+        bool clean = !g_probe_last && !probe_query(&mi, base) && mi.type == MemType_Unmapped;
+        g_boot_ok = ok && clean;
+    }
+    probe_stage(g_boot_ok ? "passed" : "FAILED");
+    return g_boot_ok;
 }
 
-/* With own-memory reclaims, at boot, on two chunks near the top of the side range
-   (inside the give-back's range, below the NVN self-test's 4 MiB, before any
-   queue uses the range): a run that is not all zero is kept and stays
-   writable; a zero chunk is given back and touched (the exception entry maps
-   it again, it reads zero, its bit is cleared); a write to a read-only page
-   that another thread makes writable 5 ms later is retried (`own` set).
-   Everything is undone, the counters too. A failure leaves own-memory reclaims off;
-   a broken exception entry stops the boot here (the summary says so). */
+/* The give-back's two direct chunks and a deferred mapping below the NVN
+   self-test's 4 MiB. Neither probe range has game or GPU users yet. */
 static bool own_self_test(void)
 {
     O2nGiveback *g = &g_o2n_gb;
     uint64_t side = g_o2n_gate.lazy_side, page = O2N_COMMIT_PAGE;
     uint64_t a = side ? side + O2N_SIDE_SIZE - (4ull << 20) - 4 * OWN_CHUNK : 0;
+    g_probe_test = "own-memory";
+    g_probe_last = g_probe_first_rc = 0;
     if (!a || !g->bits || a < g->base || a + 4 * OWN_CHUNK > g->base + g->size) {
-        O2N_INFO("memory reclaim: own-memory self-test: skipped (side range 0x%lx, give-back "
-                 "range 0x%lx+0x%lx)",
-                 (unsigned long)side, (unsigned long)g->base, (unsigned long)g->size);
+        probe_stage("no probe range");
         return false;
     }
-    uint32_t mrc = o2n_commit_svc_map(a, 2 * OWN_CHUNK);
-    if (mrc) {
-        O2N_INFO("memory reclaim: own-memory self-test: MapPhysicalMemory(0x%lx) -> 0x%x",
-                 (unsigned long)a, mrc);
+
+    probe_stage("map two probe chunks");
+    if (probe_map(a, 2 * OWN_CHUNK)) {
+        probe_stage("map failed");
         return false;
     }
     uint64_t given0 = g->given, peak0 = g->peak, taken0 = g->taken, faults0 = g->faults,
-             reclaimed0 = g->reclaimed, deferred0 = g->deferred, rep0 = g_o2n_commit.repeats;
-    o2n_summary_write("Stopped in the own-memory self-test at boot (a touch of a chunk it gave "
-                      "back did not resume). See last.log.");
-    O2N_INFO("memory reclaim: own-memory self-test on 0x%lx (if the log ends here, the exception "
-             "entry does not map a chunk given back again)",
-             (unsigned long)a);
-    o2n_logfile_pump();
+             reclaimed0 = g->reclaimed, deferred0 = g->deferred;
     __atomic_store_n(&g->own, 1, __ATOMIC_RELEASE);
-    volatile uint64_t *w = (volatile uint64_t *)(uintptr_t)a;
-    const uint64_t second = OWN_CHUNK / 8;
-    w[second + 3] = 0x5a5a5a5a; /* the second chunk is not zero */
-    O2nReclaimResult nz = o2n_gb_reclaim(g, a, 2 * OWN_CHUNK, &k_ops);
-    w[second + 4] = 4; /* writable again */
-    O2nReclaimResult done = o2n_gb_reclaim(g, a, OWN_CHUNK, &k_ops);
-    MemoryInfo mi;
-    u32 pi;
-    svcQueryMemory(&mi, &pi, a);
-    uint32_t gone = mi.type;
-    bool marked = o2n_gb_is_out(g, a);
-    uint64_t back = w[7]; /* the entry maps it again: reads zero */
-    bool cleared = !o2n_gb_is_out(g, a) && g->faults == faults0 + 1;
-    RestoreArg ra = {a + 2 * page, 0xffffffff};
-    Thread t;
-    if (R_SUCCEEDED(svcSetMemoryPermission((void *)(uintptr_t)ra.addr, page, Perm_R)) &&
-        R_SUCCEEDED(threadCreate(&t, restore_later, &ra, NULL, 0x2000, 0x2c, -2))) {
-        threadStart(&t);
-        w[(2 * page) / 8] = 8;
-        threadWaitForExit(&t);
-        threadClose(&t);
+
+    bool ok = probe_write("seed nonzero chunk", a + OWN_CHUNK + 24, 0x5a5a5a5a);
+    if (ok) {
+        probe_stage("check nonzero run and restore its permissions");
+        ok = o2n_gb_reclaim(g, a, 2 * OWN_CHUNK, &k_probe_ops) == O2N_RECLAIM_NOT_ZERO;
     }
-    bool ok = nz == O2N_RECLAIM_NOT_ZERO && done == O2N_RECLAIM_DONE &&
-              gone == MemType_Unmapped && marked && back == 0 && cleared && ra.rc == 0 &&
-              w[(2 * page) / 8] == 8 && w[second + 3] == 0x5a5a5a5a && w[second + 4] == 4;
-    O2N_INFO("memory reclaim: own-memory self-test: not zero %d, zero chunk %d (then state 0x%x, "
-             "%s), touched again reads %s (%s); read-only write retried (restore 0x%x); %lu "
-             "retries -> %s",
-             nz, done, gone, marked ? "marked" : "not marked", back ? "not zero" : "zero",
-             cleared ? "mark cleared" : "mark kept", ra.rc,
-             (unsigned long)(g_o2n_commit.repeats - rep0), ok ? "ok" : "FAILED");
-    uint32_t urc = o2n_commit_svc_unmap(a, 2 * OWN_CHUNK);
-    (void)o2n_gb_forget(g, a, 2 * OWN_CHUNK);
-    bool lazy_ok = false;
-    if (ok && !urc) {
-        const O2nGbOps ops = {o2n_commit_svc_unmap, o2n_commit_svc_map, o2n_safe_all_zero};
+    ok = ok && probe_write("write restored nonzero chunk", a + OWN_CHUNK + 32, 4);
+    MemoryInfo mi;
+    if (ok) {
+        probe_stage("reclaim zero chunk and query its backing");
+        ok = o2n_gb_reclaim(g, a, OWN_CHUNK, &k_probe_ops) == O2N_RECLAIM_DONE &&
+             !probe_query(&mi, a) && mi.type == MemType_Unmapped && o2n_gb_is_out(g, a);
+    }
+    ok = ok && probe_read("fault in reclaimed chunk", a + 56, 0) &&
+         !o2n_gb_is_out(g, a) && g->faults == faults0 + 1 &&
+         probe_permission(a + 2 * page) &&
+         probe_read("check original chunk", a + OWN_CHUNK + 24, 0x5a5a5a5a) &&
+         probe_read("check restored chunk", a + OWN_CHUNK + 32, 4);
+
+    probe_stage("release direct probe backing");
+    if (!g_probe_helper_live) {
+        g_probe_last = probe_release_own(a, 2 * OWN_CHUNK);
+        probe_stage("direct probe release completed");
+        ok = ok && !g_probe_last;
+    }
+    if (ok) {
         const uint64_t start = a + page, size = 4 * OWN_CHUNK - 2 * page;
+        const uint64_t first = a + OWN_CHUNK, second = first + OWN_CHUNK;
         uint64_t deferred = 0;
         uint32_t undo_rc = 0;
         O2nGbLazyMap plan;
-        if (o2n_gb_lazy_plan(g, start, size, O2N_GB_FAULT_RESERVE + 2 * OWN_CHUNK, &plan) &&
-            !o2n_gb_apply_lazy(g, &plan, &ops, &deferred, &undo_rc)) {
-            uint64_t first = a + OWN_CHUNK, second_addr = first + OWN_CHUNK;
-            volatile uint64_t *word = (volatile uint64_t *)(uintptr_t)first;
-            if (deferred == 2 * OWN_CHUNK && !svcQueryMemory(&mi, &pi, first) &&
-                mi.type == MemType_Unmapped) {
-                uint64_t lo = mi.addr, hi = mi.addr + mi.size;
-                lazy_ok = o2n_gb_query(g, first, &lo, &hi) && lo == first &&
-                          hi == second_addr + OWN_CHUNK && *word == 0 &&
-                          !o2n_gb_is_out(g, first) &&
-                          !o2n_gb_phys_unmap(g, second_addr + page, page, &ops) &&
-                          !o2n_gb_is_out(g, second_addr) &&
-                          !svcQueryMemory(&mi, &pi, second_addr + page) &&
-                          mi.type == MemType_Unmapped &&
-                          !svcQueryMemory(&mi, &pi, second_addr) && mi.type == MemType_Heap;
+        probe_stage("apply deferred physical mapping");
+        ok = o2n_gb_lazy_plan(g, start, size, O2N_GB_FAULT_RESERVE + 2 * OWN_CHUNK, &plan);
+        if (ok) {
+            uint32_t rc = o2n_gb_apply_lazy(g, &plan, &k_probe_gb_ops, &deferred, &undo_rc);
+            if (rc) {
+                g_probe_last = rc;
+                probe_stage("deferred mapping failed");
             }
+            ok = !rc && deferred == 2 * OWN_CHUNK;
         }
-        lazy_ok = o2n_gb_phys_unmap(g, a, 4 * OWN_CHUNK, &ops) == 0 && lazy_ok;
+        if (ok && !probe_query(&mi, first) && mi.type == MemType_Unmapped) {
+            uint64_t lo = mi.addr, hi = mi.addr + mi.size;
+            ok = o2n_gb_query(g, first, &lo, &hi) && lo == first && hi == second + OWN_CHUNK &&
+                 probe_read("fault in deferred chunk", first, 0) && !o2n_gb_is_out(g, first);
+        } else {
+            ok = false;
+        }
+        if (ok) {
+            probe_stage("partially unmap second deferred chunk");
+            ok = !probe_release_own(second + page, page) &&
+                 !o2n_gb_is_out(g, second) &&
+                 !probe_query(&mi, second + page) && mi.type == MemType_Unmapped &&
+                 !probe_query(&mi, second) && mi.type == MemType_Heap;
+        }
+        if (undo_rc) {
+            g_probe_last = undo_rc;
+        }
+        probe_stage("release deferred probe backing");
+        g_probe_last = probe_release_own(a, 4 * OWN_CHUNK);
+        probe_stage("deferred probe release completed");
+        ok = ok && !g_probe_last;
     }
-    O2N_INFO("memory reclaim: deferred physical map, fault and partial unmap self-test: %s",
-             lazy_ok ? "ok" : "FAILED");
     g->given = given0;
     g->peak = peak0;
     g->taken = taken0;
     g->faults = faults0;
     g->reclaimed = reclaimed0;
     g->deferred = deferred0;
-    svcQueryMemory(&mi, &pi, a);
-    ok = ok && urc == 0 && lazy_ok && mi.type == MemType_Unmapped;
+    ok = ok && !probe_query(&mi, a) && mi.type == MemType_Unmapped;
     if (!ok) {
         __atomic_store_n(&g->own, 0, __ATOMIC_RELEASE);
     }
+    probe_stage(ok ? "passed" : "FAILED");
     return ok;
 }
 
-void o2n_reclaim_own(void)
+bool o2n_reclaim_boot_ok(void)
 {
-    if (!g_ready || !g_own_hi) {
-        O2N_INFO("memory reclaim: the memory the game maps itself is not given back (reclaims "
-                 "are off, or there is no range for it)");
-        return;
-    }
-    if (!o2n_nvn_gb_ready()) {
-        O2N_INFO("memory reclaim: the memory the game maps itself is not given back (the "
-                 "give-back cannot cover the alias region)");
-        return;
+    return g_boot_ok;
+}
+
+const char *o2n_reclaim_boot_status(void)
+{
+    return g_probe_status;
+}
+
+bool o2n_reclaim_own(void)
+{
+    if (!g_ready || !g_own_hi || !o2n_nvn_gb_ready()) {
+        O2N_INFO("memory reclaim: own-memory self-test skipped (reclaims or alias coverage off)");
+        return true;
     }
     if (!own_self_test()) {
-        O2N_ERR("memory reclaim: own-memory self-test failed; the memory the game maps itself "
-                "is only counted");
-        return;
+        return false;
     }
     g_own_on = true;
     O2N_INFO("memory reclaim: own memory: passes also give back all-zero 64 KiB chunks of the "
@@ -1312,6 +1512,7 @@ void o2n_reclaim_own(void)
              "most %lu KiB",
              (unsigned long)g_own_lo, (unsigned long)g_own_hi,
              (unsigned long)(OWN_RUN_MAX >> 10));
+    return true;
 }
 
 bool o2n_reclaim_init(void)

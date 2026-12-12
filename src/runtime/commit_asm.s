@@ -30,6 +30,8 @@
  *  - a data abort at o2n_safe_all_zero's load resumes at its fix-up, which
  *    returns -1 (diagnostics read memory the game owns: a buffer in an IPC
  *    request is NotMapped until the reply, kern_k_page_table_base.cpp);
+ *  - a failed boot reclaim probe can return an error to its caller when
+ *    the exception's thread, instruction and address match the armed access;
  *  - anything else goes to libnx's entry (__real___libnx_exception_entry)
  *    with x0, x1, x9..x30 and sp as the kernel left them, so crash reports
  *    are unchanged.
@@ -88,6 +90,14 @@
     .macro load_state reg
     adrp    \reg, g_o2n_commit
     add     \reg, \reg, :lo12:g_o2n_commit
+    .endm
+
+    /* No reclaim pass can answer an OOM request before supervise(). */
+    .macro reclaim_unavailable target
+    adrp    x6, g_o2n_reclaim_supervised
+    add     x6, x6, :lo12:g_o2n_reclaim_supervised
+    ldar    w6, [x6]
+    cbz     w6, \target
     .endm
 
     /* *(u64 *)addr += 1, atomically. Clobbers x6, w7. */
@@ -188,6 +198,7 @@ __wrap___libnx_exception_entry:
 17: ldp     x0, x1, [sp, #0x60]
     svc     #0x2C                   /* MapPhysicalMemory(chunk, size) */
     cbz     w0, 19f
+    reclaim_unavailable 34f
     /* Out of memory (as at 30 below; a page given back by a reclaim and
        written again lands here): ask for a reclaim pass, wait 5 ms and map
        again, up to OOM_TRIES times. Then record it and go to the crash
@@ -225,14 +236,18 @@ __wrap___libnx_exception_entry:
     mov     w6, #1                  /* restored below, then to the crash path */
     b       36f
 19: mov     w6, #0
-36: ldp     x0, x1, [sp, #0x00]     /* the SVC return cleared x8..x17 */
+36: mov     w8, w0                  /* map result for the boot probe */
+    ldp     x0, x1, [sp, #0x00]     /* the SVC return cleared x8..x17 */
     ldp     x2, x9, [sp, #0x10]
     ldp     x10, x11, [sp, #0x20]
     ldp     x12, x13, [sp, #0x30]
     ldp     x14, x15, [sp, #0x40]
     ldp     x16, x17, [sp, #0x50]
     add     sp, sp, #0x80
-    cbnz    w6, 90f
+    cbz     w6, 37f
+    reclaim_unavailable .Lprobe_fault
+    b       90f
+37:
     load_state x4
 
 4:  ldr     x5, [x4, #C_REP_FAR]
@@ -359,7 +374,8 @@ __wrap___libnx_exception_entry:
        prescan reads only what QueryMemory shows readable, so it never
        waits here (reclaim.c). Then, or for any other result, record it and
        let the crash path report it. */
-30: mov     w6, #0x0801
+30: reclaim_unavailable 33f
+    mov     w6, #0x0801
     movk    w6, #0x1, lsl #16       /* RC_LIMIT */
     cmp     w0, w6
     b.eq    32f
@@ -392,8 +408,10 @@ __wrap___libnx_exception_entry:
 31: ldr     w6, [x4, #C_FAIL_COUNT]
     add     w6, w6, #1
     str     w6, [x4, #C_FAIL_COUNT]
+    mov     w8, w0
     ldp     x16, x17, [sp, #0x10]
     ldp     x0, x1, [sp], #0x70
+    reclaim_unavailable .Lprobe_fault
 
     /* Not lazy memory's. A fault in the range the give-back covers
        (o2n/giveback.h): a translation fault in a chunk given back maps it
@@ -478,7 +496,8 @@ __wrap___libnx_exception_entry:
     ldp     x5, x6, [sp, #0x70]
     cbz     x6, 98f
     stlr    xzr, [x5]
-98: mov     w6, #0x0801
+98: reclaim_unavailable 100f
+    mov     w6, #0x0801
     movk    w6, #0x1, lsl #16       /* RC_LIMIT */
     cmp     w0, w6
     b.eq    94f
@@ -551,15 +570,70 @@ __wrap___libnx_exception_entry:
     ldr     x2, [sp, #0x60]
     str     x2, [x4, #GB_FAIL_ADDR]
     str     w0, [x4, #GB_FAIL_RC]
+    mov     w8, w0
     ldp     x9, x10, [sp, #0x10]
     ldp     x11, x12, [sp, #0x20]
     ldp     x13, x14, [sp, #0x30]
     ldp     x15, x16, [sp, #0x40]
     ldr     x17, [sp, #0x50]
     ldp     x0, x1, [sp], #0x80
+    b       .Lprobe_fault
 
-99: b       __real___libnx_exception_entry
+99: mov     w8, #-1                 /* exhausted retries or no remapping path */
+.Lprobe_fault:
+    cbz     x1, .Lcrash
+    /* On the terminal error path the original exception stack is back.
+       Preserve its entry registers across the leaf matcher. */
+    stp     x0, x1, [sp, #-0x70]!
+    stp     x9, x10, [sp, #0x10]
+    stp     x11, x12, [sp, #0x20]
+    stp     x13, x14, [sp, #0x30]
+    stp     x15, x16, [sp, #0x40]
+    stp     x17, x18, [sp, #0x50]
+    str     x30, [sp, #0x60]
+    ldr     x0, [x1, #F_PC]
+    ldr     w3, [x1, #F_ESR]
+    ldr     x2, [x1, #F_FAR]
+    mov     x1, x0
+    mrs     x0, tpidrro_el0
+    mov     w4, w8
+    bl      o2n_reclaim_probe_fixup
+    mov     w8, w0
+    ldp     x9, x10, [sp, #0x10]
+    ldp     x11, x12, [sp, #0x20]
+    ldp     x13, x14, [sp, #0x30]
+    ldp     x15, x16, [sp, #0x40]
+    ldp     x17, x18, [sp, #0x50]
+    ldr     x30, [sp, #0x60]
+    ldp     x0, x1, [sp], #0x70
+    cbz     w8, .Lcrash
+    str     x8, [x1]                /* the probe function's return value */
+    adr     x2, .Lprobe_return
+    str     x2, [x1, #F_PC]
+    b       7b
+.Lcrash:
+    b       __real___libnx_exception_entry
     .size   __wrap___libnx_exception_entry, . - __wrap___libnx_exception_entry
+
+    .global o2n_reclaim_probe_read, o2n_reclaim_probe_load
+    .type   o2n_reclaim_probe_read, %function
+o2n_reclaim_probe_read:
+o2n_reclaim_probe_load:
+    ldr     x2, [x0]
+    str     x2, [x1]
+    mov     w0, #0
+    ret
+    .size   o2n_reclaim_probe_read, . - o2n_reclaim_probe_read
+
+    .global o2n_reclaim_probe_write, o2n_reclaim_probe_store
+    .type   o2n_reclaim_probe_write, %function
+o2n_reclaim_probe_write:
+o2n_reclaim_probe_store:
+    str     x1, [x0]
+    mov     w0, #0
+.Lprobe_return:
+    ret
+    .size   o2n_reclaim_probe_write, . - o2n_reclaim_probe_write
 
     /* int o2n_safe_all_zero(const void *p, size_t n): 1 if the n bytes at p
        (8-byte aligned, n a multiple of 8) are all zero, 0 if not, -1 if a

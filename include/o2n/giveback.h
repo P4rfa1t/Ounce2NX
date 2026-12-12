@@ -130,12 +130,6 @@ uint64_t o2n_gb_defer(O2nGiveback *g, const O2nGbLazyMap *plan);
 uint32_t o2n_gb_apply_lazy(O2nGiveback *g, const O2nGbLazyMap *plan, const O2nGbOps *ops,
                            uint64_t *deferred, uint32_t *undo_rc);
 
-/* Unmap a kernel-validated physical range. At most two partially covered
-   outstanding chunks are backed first so their surviving pages retain the
-   mapping. Fully covered chunks are forgotten only after kernel success.
-   The caller serializes against backing and explicit maps. */
-uint32_t o2n_gb_phys_unmap(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOps *ops);
-
 /* Gives back the whole chunks inside [addr, addr + size) that read all zero
    and are not given back yet, each run of them with one unmap. A chunk that
    cannot be read, or a run whose unmap fails (memory the kernel will not
@@ -214,6 +208,23 @@ typedef struct {
     uint64_t *reused;
     uint64_t *lost;
 } O2nGbKeep;
+
+/* Query the kernel block containing addr. On success end is its exclusive
+   page-aligned end and resident distinguishes physical backing from a hole. */
+typedef uint32_t (*O2nGbQueryFn)(uint64_t addr, uint64_t *end, bool *resident);
+
+typedef struct {
+    uint64_t removed; /* resident and deferred bytes released, even on error */
+    uint32_t rc;
+} O2nGbUnmapResult;
+
+/* Release a validated, page-aligned physical range. Back any partially
+   covered outstanding boundary chunks to preserve their surviving pages.
+   Unmap verified resident runs and retire the bookkeeping for each
+   completed span, including deferred chunks skipped by the kernel calls.
+   The caller serializes against backing and explicit maps. */
+O2nGbUnmapResult o2n_gb_phys_unmap(O2nGiveback *g, O2nGbKeep *keep, uint64_t addr, uint64_t size,
+                                  const O2nGbOps *ops, O2nGbQueryFn query);
 
 /* A hash of n bytes (a multiple of 8, 8-byte aligned) for o2n_gb_keep: a
    change of any word changes it. */

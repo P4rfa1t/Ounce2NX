@@ -49,12 +49,13 @@ extern const u8 __relro_start[] __attribute__((visibility("hidden")));
 
 #define BUILD_ID_SHOWN 8 /* bytes of the 20 in the log */
 
-static void own_build_id(char *hex, size_t hexsz)
+void o2n_boot_build_id(char *hex, size_t hexsz)
 {
     static const u8 head[16] = { 4, 0, 0, 0, 20, 0, 0, 0, 3, 0, 0, 0, 'G', 'N', 'U', 0 };
     static const char digits[] = "0123456789abcdef";
     // As a number: the search reads before the symbol, in the rodata.
     uintptr_t end = (uintptr_t)__relro_start;
+    size_t bytes = hexsz >= 41 ? 20 : BUILD_ID_SHOWN;
     o2n_snprintf(hex, hexsz, "unknown");
     for (uintptr_t at = end - 36; at >= end - 0x1000 - 36; at -= 4) {
         const u8 *p = (const u8 *)at;
@@ -62,12 +63,12 @@ static void own_build_id(char *hex, size_t hexsz)
         while (k < sizeof(head) && p[k] == head[k]) {
             k++;
         }
-        if (k == sizeof(head) && hexsz > 2 * BUILD_ID_SHOWN) {
-            for (k = 0; k < BUILD_ID_SHOWN; k++) {
+        if (k == sizeof(head) && hexsz > 2 * bytes) {
+            for (k = 0; k < bytes; k++) {
                 hex[2 * k]     = digits[p[16 + k] >> 4];
                 hex[2 * k + 1] = digits[p[16 + k] & 15];
             }
-            hex[2 * BUILD_ID_SHOWN] = 0;
+            hex[2 * bytes] = 0;
             return;
         }
     }
@@ -796,7 +797,7 @@ static void log_header(const O2nConfig *cfg, const char *game)
 {
     u32 hos = hosversionGet();
     char build[2 * BUILD_ID_SHOWN + 1];
-    own_build_id(build, sizeof(build));
+    o2n_boot_build_id(build, sizeof(build));
     O2N_INFO("Ounce2NX %s runtime (build %s)", O2N_VERSION, build);
     O2N_INFO("firmware %u.%u.%u%s, game folder \"%s\"", HOSVER_MAJOR(hos), HOSVER_MINOR(hos),
              HOSVER_MICRO(hos), hosversionIsAtmosphere() ? " (Atmosphere)" : "", game);
@@ -822,6 +823,7 @@ static void log_header(const O2nConfig *cfg, const char *game)
 static void supervise(Handle game_thread)
 {
     svcSetThreadPriority(CUR_THREAD_HANDLE, SUPERVISOR_PRIORITY);
+    __atomic_store_n(&g_o2n_reclaim_supervised, 1, __ATOMIC_RELEASE);
     /* Applications cannot create kernel events (pm's EventCountMax is 0), so
        the stop reason is polled; the stopping thread parks, so 100 ms of
        latency costs nothing. */
@@ -930,6 +932,7 @@ static void supervise(Handle game_thread)
         o2n_logfile_pump();
     }
 
+    __atomic_store_n(&g_o2n_reclaim_supervised, 0, __ATOMIC_RELEASE);
     /* Let the stopping thread finish its log lines. */
     svcSleepThread(50000000ULL);
     o2n_diagfile_finish(3000000000ULL);
@@ -2125,10 +2128,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         while ((1u << (shift - 10)) < gi->lazy_chunk_kib) {
             shift++;
         }
-        if (!o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift)) {
+        bool lazy = o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift);
+        if (!o2n_reclaim_boot_ok()) {
+            FAIL("%s", o2n_reclaim_boot_status());
+        }
+        if (!lazy) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");
-        } else {
-            o2n_reclaim_own();
+        } else if (!o2n_reclaim_own()) {
+            FAIL("%s", o2n_reclaim_boot_status());
         }
     } else {
         O2N_INFO("memory = real: the game gets the real heap");

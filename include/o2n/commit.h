@@ -239,6 +239,7 @@ typedef enum {
     O2N_RECLAIM_BUSY,     /* not plain memory, or it could not be made read-only */
     O2N_RECLAIM_NOT_ZERO, /* not all zero (writable again) */
     O2N_RECLAIM_FAILED,   /* the unmap failed (writable again) */
+    O2N_RECLAIM_RESTORE_FAILED, /* backing remains, but the permission rollback failed */
 } O2nReclaimResult;
 
 /* Gives back [addr, addr + size), page aligned and inside one marked chunk,

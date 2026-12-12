@@ -1137,6 +1137,24 @@ typedef struct {
     bool known;
 } PhysView;
 
+uint32_t o2n_gate_phys_query(uint64_t addr, uint64_t *end, bool *resident)
+{
+    MemoryInfo mi;
+    uint32_t pi;
+    uint32_t rc = svcQueryMemory(&mi, &pi, addr);
+    if (rc) {
+        return rc;
+    }
+    if (mi.addr > addr || mi.size > UINT64_MAX - mi.addr || mi.addr + mi.size <= addr ||
+        ((mi.addr | mi.size) & (O2N_COMMIT_PAGE - 1)) ||
+        (mi.type != MemType_Heap && mi.type != MemType_Unmapped)) {
+        return RC_INVALID_CURRENT_MEMORY;
+    }
+    *end = mi.addr + mi.size;
+    *resident = mi.type == MemType_Heap;
+    return 0;
+}
+
 static PhysView phys_view(uint64_t addr, uint64_t size)
 {
     PhysView v = {0};
@@ -1179,27 +1197,39 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
     const uint64_t addr = in[0], size = in[1], end = addr + size;
     const uint64_t mask = O2N_GB_CHUNK - 1;
     uint64_t alias = 0, alias_size = 0;
-    bool have_alias = R_SUCCEEDED(svcGetInfo(&alias, InfoType_AliasRegionAddress,
-                                            CUR_PROCESS_HANDLE, 0)) &&
-                      R_SUCCEEDED(svcGetInfo(&alias_size, InfoType_AliasRegionSize,
-                                            CUR_PROCESS_HANDLE, 0));
-    if (!size || end <= addr || ((addr | size) & (O2N_COMMIT_PAGE - 1)) ||
-        (have_alias &&
-         (addr < alias || addr - alias >= alias_size || size > alias_size - (addr - alias)))) {
+    uint32_t alias_rc = svcGetInfo(&alias, InfoType_AliasRegionAddress, CUR_PROCESS_HANDLE, 0);
+    if (!alias_rc) {
+        alias_rc = svcGetInfo(&alias_size, InfoType_AliasRegionSize, CUR_PROCESS_HANDLE, 0);
+    }
+    const bool have_alias = !alias_rc;
+    const bool aligned_addr = !(addr & (O2N_COMMIT_PAGE - 1));
+    const bool valid_size = size && !(size & (O2N_COMMIT_PAGE - 1));
+    const bool valid_region = end > addr && (!have_alias ||
+        (addr >= alias && addr - alias < alias_size && size <= alias_size - (addr - alias)));
+    if (n == 0x2D) {
+        if (!aligned_addr) {
+            return KERNELRESULT(InvalidAddress);
+        }
+        if (!valid_size) {
+            return KERNELRESULT(InvalidSize);
+        }
+        if (!valid_region) {
+            return RC_INVALID_MEMORY_REGION;
+        }
+        if (alias_rc) {
+            return alias_rc;
+        }
+        O2nGbUnmapResult result = o2n_gb_phys_unmap(&g_o2n_gb, &g_o2n_gb_keep, addr, size,
+                                                   &k_gate_gb_ops, o2n_gate_phys_query);
+        change->changed = result.removed;
+        return result.rc;
+    }
+    if (!aligned_addr || !valid_size || !valid_region) {
         /* Let the kernel return its normal argument validation result. */
-        return n == 0x2C ? o2n_commit_svc_map(addr, size) : o2n_commit_svc_unmap(addr, size);
+        return o2n_commit_svc_map(addr, size);
     }
 
     PhysView v = phys_view(addr, size);
-    if (n == 0x2D) {
-        uint32_t rc = o2n_gb_phys_unmap(&g_o2n_gb, addr, size, &k_gate_gb_ops);
-        if (!rc) {
-            o2n_gb_keep_forget(&g_o2n_gb_keep, &g_o2n_gb, addr, size);
-            change->changed = v.known ? v.resident + v.out : 0;
-        }
-        return rc;
-    }
-
     uint64_t free = phys_free();
     uint64_t side = g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side : g_o2n_gate.lazy_base;
     O2nGbLazyMap plan;
@@ -1245,6 +1275,7 @@ static uint32_t phys_try(uint32_t n, const uint64_t *in, PhysChange *change, uin
 {
     O2nGatePhys *p = &g_o2n_gate_phys;
     phys_lock();
+    *change = (PhysChange){0};
     uint32_t rc = phys_attempt(n, in, change);
     if (!rc && n == 0x2C) {
         *now = __atomic_add_fetch(&p->mapped, change->changed, __ATOMIC_RELAXED);
@@ -1252,11 +1283,13 @@ static uint32_t phys_try(uint32_t n, const uint64_t *in, PhysChange *change, uin
             __atomic_store_n(&p->peak, *now, __ATOMIC_RELAXED);
         }
         __atomic_add_fetch(&p->maps, 1, __ATOMIC_RELAXED);
-    } else if (!rc) {
+    } else if (n == 0x2D) {
         uint64_t cur = __atomic_load_n(&p->mapped, __ATOMIC_RELAXED);
         __atomic_store_n(&p->mapped, cur > change->changed ? cur - change->changed : 0,
                          __ATOMIC_RELAXED);
-        __atomic_add_fetch(&p->unmaps, 1, __ATOMIC_RELAXED);
+        if (!rc) {
+            __atomic_add_fetch(&p->unmaps, 1, __ATOMIC_RELAXED);
+        }
     }
     phys_unlock();
     return rc;

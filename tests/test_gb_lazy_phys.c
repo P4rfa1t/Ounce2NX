@@ -11,11 +11,15 @@
 #define WORDS (SIZE / CHUNK / 64)
 
 static O2nGiveback gb;
-static uint64_t bits[WORDS], kept[WORDS], reused[WORDS], lost[WORDS];
+static uint64_t bits[WORDS], dropped[WORDS], kept[WORDS], reused[WORDS], lost[WORDS];
 static O2nGbKeep keep;
 static bool resident[SIZE / PAGE];
-static unsigned maps, unmaps, fail_map_at;
+static unsigned maps, unmaps, fail_map_at, fail_unmap_at;
 static bool fail_unmap;
+static uint64_t query_split, fail_query_at;
+static struct {
+    uint64_t addr, size;
+} unmap_calls[8];
 
 static void set_resident(uint64_t addr, uint64_t size, bool value)
 {
@@ -42,8 +46,15 @@ static uint32_t map(uint64_t addr, uint64_t size)
 
 static uint32_t unmap(uint64_t addr, uint64_t size)
 {
-    unmaps++;
-    if (fail_unmap) {
+    assert(addr >= BASE && size && addr + size <= BASE + SIZE);
+    assert(!((addr | size) & (PAGE - 1)));
+    for (uint64_t at = addr; at < addr + size; at += PAGE) {
+        assert(is_resident(at) && "svcUnmapPhysicalMemory received an unmapped page");
+    }
+    assert(unmaps < sizeof(unmap_calls) / sizeof(unmap_calls[0]));
+    unmap_calls[unmaps].addr = addr;
+    unmap_calls[unmaps].size = size;
+    if (++unmaps == fail_unmap_at || fail_unmap) {
         return O2N_COMMIT_RC_NOMEM;
     }
     set_resident(addr, size, false);
@@ -52,17 +63,43 @@ static uint32_t unmap(uint64_t addr, uint64_t size)
 
 static const O2nGbOps ops = {unmap, map, NULL};
 
+static uint32_t query(uint64_t addr, uint64_t *end, bool *backed)
+{
+    if (addr == fail_query_at) {
+        return O2N_COMMIT_RC_LIMIT;
+    }
+    *backed = is_resident(addr);
+    uint64_t hi = addr + PAGE;
+    while (hi < BASE + SIZE && hi != query_split && is_resident(hi) == *backed) {
+        hi += PAGE;
+    }
+    *end = hi;
+    return 0;
+}
+
+static O2nGbUnmapResult phys_unmap(uint64_t addr, uint64_t size)
+{
+    return o2n_gb_phys_unmap(&gb, &keep, addr, size, &ops, query);
+}
+
+static void expect_run(unsigned i, uint64_t addr, uint64_t size)
+{
+    assert(i < unmaps && unmap_calls[i].addr == addr && unmap_calls[i].size == size);
+}
+
 static void reset(void)
 {
     for (size_t i = 0; i < WORDS; i++) {
-        bits[i] = kept[i] = reused[i] = lost[i] = 0;
+        bits[i] = dropped[i] = kept[i] = reused[i] = lost[i] = 0;
     }
     set_resident(BASE, SIZE, false);
     assert(o2n_gb_init(&gb, BASE, SIZE, bits));
+    gb.dropped = dropped;
     keep = (O2nGbKeep){.bits = kept, .reused = reused, .lost = lost};
     gb.own = 1;
-    maps = unmaps = fail_map_at = 0;
+    maps = unmaps = fail_map_at = fail_unmap_at = 0;
     fail_unmap = false;
+    query_split = fail_query_at = 0;
 }
 
 static void scene_spike(void)
@@ -152,12 +189,9 @@ static void query_and_unmap(void)
     hi = BASE + SIZE + CHUNK;
     assert(!o2n_gb_query(&gb, BASE + SIZE, &lo, &hi) && lo == end);
 
-    fail_unmap = true;
-    assert(o2n_gb_phys_unmap(&gb, first, 2 * CHUNK, &ops) == O2N_COMMIT_RC_NOMEM);
-    assert(gb.out == end - first && !maps);
-    fail_unmap = false;
-    assert(!o2n_gb_phys_unmap(&gb, first, 2 * CHUNK, &ops));
-    assert(!o2n_gb_is_out(&gb, first) && !is_resident(first) && !maps);
+    O2nGbUnmapResult result = phys_unmap(first, 2 * CHUNK);
+    assert(!result.rc && result.removed == 2 * CHUNK);
+    assert(!o2n_gb_is_out(&gb, first) && !is_resident(first) && !maps && !unmaps);
     assert(gb.out == end - first - 2 * CHUNK);
     lo = BASE;
     hi = BASE + SIZE;
@@ -166,10 +200,18 @@ static void query_and_unmap(void)
     /* Only the live fragments of each boundary chunk survive a partial unmap. */
     uint64_t partial = first + 2 * CHUNK + PAGE;
     fail_map_at = 1;
-    assert(o2n_gb_phys_unmap(&gb, partial, CHUNK, &ops) == O2N_COMMIT_RC_LIMIT);
+    result = phys_unmap(partial, CHUNK);
+    assert(result.rc == O2N_COMMIT_RC_LIMIT && !result.removed && !unmaps);
     assert(!is_resident(partial) && o2n_gb_is_out(&gb, partial));
-    assert(!o2n_gb_phys_unmap(&gb, partial, CHUNK, &ops));
-    assert(maps == 3 && gb.taken == 2 * CHUNK);
+    fail_map_at = 3;
+    result = phys_unmap(partial, CHUNK);
+    assert(result.rc == O2N_COMMIT_RC_LIMIT && !result.removed && !unmaps);
+    assert(is_resident(partial) && !o2n_gb_is_out(&gb, partial));
+    assert(!is_resident(partial + CHUNK) && o2n_gb_is_out(&gb, partial + CHUNK));
+    result = phys_unmap(partial, CHUNK);
+    assert(!result.rc && result.removed == CHUNK);
+    assert(maps == 4 && gb.taken == 2 * CHUNK && unmaps == 1);
+    expect_run(0, partial, CHUNK);
     assert(!o2n_gb_is_out(&gb, partial) && !o2n_gb_is_out(&gb, partial + CHUNK));
     assert(is_resident(partial - PAGE) && !is_resident(partial));
     assert(!is_resident(partial + CHUNK - PAGE) && is_resident(partial + CHUNK));
@@ -179,6 +221,168 @@ static void query_and_unmap(void)
 static uint64_t fake_hash(const void *p, size_t n)
 {
     return (uintptr_t)p ^ n;
+}
+
+static void boot_probe_cleanup(void)
+{
+    const uint64_t start = BASE + PAGE, size = 4 * CHUNK - 2 * PAGE;
+    const uint64_t first = BASE + CHUNK, second = first + CHUNK;
+    O2nGbLazyMap plan;
+    uint64_t deferred = 0;
+    uint32_t undo = 0;
+    assert(o2n_gb_lazy_plan(&gb, start, size, RESERVE + 2 * CHUNK, &plan));
+    assert(!o2n_gb_apply_lazy(&gb, &plan, &ops, &deferred, &undo));
+    assert(deferred == 2 * CHUNK && !undo);
+    assert(!o2n_gb_back(&gb, first, 1, &ops));
+    O2nGbUnmapResult result = phys_unmap(second + PAGE, PAGE);
+    assert(!result.rc && result.removed == PAGE && gb.out == 0);
+    assert(is_resident(second) && !is_resident(second + PAGE) && is_resident(second + 2 * PAGE));
+
+    /* Match the boot cleanup request, including both unmapped edges. */
+    query_split = first; /* Split a resident run into adjacent query blocks. */
+    result = phys_unmap(BASE, 4 * CHUNK);
+    assert(!result.rc && result.removed == size - PAGE && unmaps == 3);
+    expect_run(0, second + PAGE, PAGE);
+    expect_run(1, start, 2 * CHUNK);
+    expect_run(2, second + 2 * PAGE, 2 * CHUNK - 3 * PAGE);
+    for (uint64_t addr = BASE; addr < BASE + 4 * CHUNK; addr += PAGE) {
+        assert(!is_resident(addr));
+    }
+    assert(!gb.out && !phys_unmap(BASE, 4 * CHUNK).removed && unmaps == 3);
+}
+
+static void sparse_reuse(void)
+{
+    set_resident(BASE, CHUNK, true);
+    assert(o2n_gb_keep(&keep, &gb, BASE, CHUNK, fake_hash) == CHUNK);
+    assert(o2n_gb_keep_made_over(&keep, &gb, BASE, CHUNK, NULL) == CHUNK);
+    O2nGbUnmapResult result = phys_unmap(BASE + PAGE, PAGE);
+    assert(!result.rc && result.removed == PAGE);
+    assert(is_resident(BASE) && !is_resident(BASE + PAGE) && is_resident(BASE + 2 * PAGE));
+    assert(!o2n_gb_kept_valid(&keep, &gb, BASE, CHUNK));
+    assert(o2n_gb_kept_reused(&keep, &gb, BASE, CHUNK));
+
+    /* Reuse protection survives a failed run in the same chunk. */
+    fail_unmap_at = 3;
+    result = phys_unmap(BASE, CHUNK);
+    assert(result.rc == O2N_COMMIT_RC_NOMEM && result.removed == PAGE);
+    assert(o2n_gb_kept_reused(&keep, &gb, BASE, CHUNK));
+    assert(!is_resident(BASE) && is_resident(BASE + 2 * PAGE));
+    result = phys_unmap(BASE, CHUNK);
+    assert(!result.rc && result.removed == CHUNK - 2 * PAGE);
+    assert(!o2n_gb_kept_reused(&keep, &gb, BASE, CHUNK) && unmaps == 4);
+    expect_run(1, BASE, PAGE);
+    expect_run(2, BASE + 2 * PAGE, CHUNK - 2 * PAGE);
+    expect_run(3, BASE + 2 * PAGE, CHUNK - 2 * PAGE);
+}
+
+static void failure_and_retry(void)
+{
+    for (unsigned i = 0; i < 5; i++) {
+        uint64_t addr = BASE + i * CHUNK;
+        if (i % 2) {
+            O2nGbLazyMap plan = {.lo = addr, .hi = addr + CHUNK};
+            assert(o2n_gb_defer(&gb, &plan) == CHUNK);
+            dropped[0] |= 1ull << i;
+            lost[0] |= 1ull << i;
+        } else {
+            set_resident(addr, CHUNK, true);
+        }
+    }
+    assert(o2n_gb_keep(&keep, &gb, BASE, 5 * CHUNK, fake_hash) == 3 * CHUNK);
+    assert(o2n_gb_keep_made_over(&keep, &gb, BASE, 5 * CHUNK, NULL) == 3 * CHUNK);
+    fail_unmap_at = 2;
+    O2nGbUnmapResult result = phys_unmap(BASE, 5 * CHUNK);
+    assert(result.rc == O2N_COMMIT_RC_NOMEM && result.removed == 2 * CHUNK && unmaps == 2);
+    expect_run(0, BASE, CHUNK);
+    expect_run(1, BASE + 2 * CHUNK, CHUNK);
+    assert(!is_resident(BASE) && is_resident(BASE + 2 * CHUNK) && is_resident(BASE + 4 * CHUNK));
+    assert(gb.out == CHUNK && !o2n_gb_is_out(&gb, BASE + CHUNK));
+    assert(o2n_gb_is_out(&gb, BASE + 3 * CHUNK));
+    assert(kept[0] == 0x14 && reused[0] == 0x1c && dropped[0] == 8 && lost[0] == 8);
+
+    result = phys_unmap(BASE, 5 * CHUNK);
+    assert(!result.rc && result.removed == 3 * CHUNK && unmaps == 4);
+    expect_run(2, BASE + 2 * CHUNK, CHUNK);
+    expect_run(3, BASE + 4 * CHUNK, CHUNK);
+    assert(!gb.out && !kept[0] && !reused[0] && !dropped[0] && !lost[0]);
+}
+
+static void heap_probe_query_failure(void)
+{
+    set_resident(BASE, PAGE, true);
+    set_resident(BASE + 2 * PAGE, PAGE, true);
+    fail_query_at = BASE + PAGE;
+    O2nGbUnmapResult result = o2n_gb_phys_unmap(NULL, NULL, BASE, CHUNK, &ops, query);
+    assert(result.rc == O2N_COMMIT_RC_LIMIT && result.removed == PAGE && unmaps == 1);
+    expect_run(0, BASE, PAGE);
+    assert(is_resident(BASE + 2 * PAGE));
+    fail_query_at = 0;
+    result = o2n_gb_phys_unmap(NULL, NULL, BASE, CHUNK, &ops, query);
+    assert(!result.rc && result.removed == PAGE && unmaps == 2);
+    expect_run(1, BASE + 2 * PAGE, PAGE);
+}
+
+static bool readonly, fail_restore, zero;
+static unsigned restores;
+
+static bool plain(uint64_t addr, uint64_t size)
+{
+    assert(addr == BASE && size == CHUNK);
+    return is_resident(addr) && !readonly;
+}
+
+static uint32_t protect(uint64_t addr, uint64_t size, bool writable)
+{
+    assert(addr == BASE && size == CHUNK);
+    if (writable) {
+        restores++;
+        if (fail_restore) {
+            return O2N_COMMIT_RC_LIMIT;
+        }
+    }
+    readonly = !writable;
+    return 0;
+}
+
+static int all_zero(const void *p, size_t n)
+{
+    assert((uintptr_t)p == BASE && n == CHUNK && readonly);
+    return zero;
+}
+
+static void permission_rollback(void)
+{
+    const O2nReclaimOps reclaim = {plain, protect, unmap, all_zero};
+    const O2nGbKept current = {.addr = BASE, .size = CHUNK, .hash = BASE ^ CHUNK};
+    O2nGbKept changed = current;
+    changed.hash++;
+    set_resident(BASE, CHUNK, true);
+    for (unsigned fail = 0; fail < 2; fail++) {
+        fail_restore = fail != 0;
+        const O2nReclaimResult changed_rc = fail ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_NOT_ZERO;
+        const O2nReclaimResult unmap_rc = fail ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_FAILED;
+
+        readonly = zero = fail_unmap = false;
+        unsigned before = unmaps;
+        assert(o2n_gb_reclaim(&gb, BASE, CHUNK, &reclaim) == changed_rc);
+        assert(readonly == fail_restore && unmaps == before);
+        readonly = false;
+        assert(o2n_gb_reclaim_kept(&keep, &gb, &changed, &reclaim, fake_hash) == changed_rc);
+        assert(readonly == fail_restore && unmaps == before);
+
+        readonly = false;
+        zero = fail_unmap = true;
+        assert(o2n_gb_reclaim(&gb, BASE, CHUNK, &reclaim) == unmap_rc);
+        assert(readonly == fail_restore && unmaps == before + 1);
+        assert(is_resident(BASE) && !o2n_gb_is_out(&gb, BASE) && !gb.out && !gb.given);
+        readonly = false;
+        assert(o2n_gb_reclaim_kept(&keep, &gb, &current, &reclaim, fake_hash) == unmap_rc);
+        assert(readonly == fail_restore && unmaps == before + 2);
+        assert(is_resident(BASE) && !o2n_gb_is_out(&gb, BASE) && !gb.out && !gb.given);
+        assert(!o2n_gb_is_lost(&keep, &gb, BASE));
+    }
+    assert(restores == 8 && !gb.reclaimed && !gb.taken);
 }
 
 static void finalized_pool(void)
@@ -210,7 +414,17 @@ int main(void)
     reset();
     query_and_unmap();
     reset();
+    boot_probe_cleanup();
+    reset();
+    sparse_reuse();
+    reset();
+    failure_and_retry();
+    reset();
+    heap_probe_query_failure();
+    reset();
     finalized_pool();
+    reset();
+    permission_rollback();
     puts("test_gb_lazy_phys passed");
     return 0;
 }

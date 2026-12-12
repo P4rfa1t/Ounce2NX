@@ -184,6 +184,8 @@ typedef struct {
     uint32_t pending;      /* a map failed and no map has succeeded since */
 } O2nGatePhys;
 extern O2nGatePhys g_o2n_gate_phys;
+/* Kernel backing of a physical mapping, without the gate's logical overlay. */
+uint32_t o2n_gate_phys_query(uint64_t addr, uint64_t *end, bool *resident);
 /* A status line about them (supervisor), when something changed since the
    last one or final; nothing before the game's first map. */
 void o2n_gate_phys_status(bool final);

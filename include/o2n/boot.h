@@ -49,6 +49,7 @@ bool o2n_logfile_open(const char *path);
 void o2n_logfile_pump(void);
 void o2n_logfile_start(void);
 void o2n_logfile_flush(void);
+void o2n_boot_build_id(char *hex, size_t hexsz);
 uint32_t o2n_logfile_errors(void);
 void o2n_logfile_close(void);
 void o2n_logfile_set_mirror(void (*print)(const char *line, size_t len));

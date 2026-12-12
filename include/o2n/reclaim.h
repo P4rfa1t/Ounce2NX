@@ -24,8 +24,27 @@ bool o2n_reclaim_init(void);
 /* With lazy memory: passes also give back all-zero 64 KiB chunks of the
    memory the game maps itself (o2n_gb_reclaim), after a boot self-test; a
    game that maps nothing itself is not touched by it. Launcher thread,
-   after o2n_reclaim_init. */
-void o2n_reclaim_own(void);
+   after o2n_reclaim_init. Returns false if the test ran and failed. */
+bool o2n_reclaim_own(void);
+bool o2n_reclaim_boot_ok(void);
+const char *o2n_reclaim_boot_status(void);
+
+/* The exception entry requests OOM passes only while supervise() can run them. */
+extern uint32_t g_o2n_reclaim_supervised;
+
+typedef struct {
+    uint64_t tls, pc, far;
+} O2nReclaimProbe;
+
+#ifdef __SWITCH__
+__attribute__((always_inline, target("general-regs-only")))
+#endif
+static inline bool o2n_reclaim_probe_matches(const O2nReclaimProbe *p, uint64_t tls,
+                                            uint64_t pc, uint64_t far, uint32_t esr)
+{
+    return p->tls && tls == p->tls && pc == p->pc && far == p->far &&
+           (esr >> 26) == 0x24 && !(esr & (1u << 10)); /* EL0 data abort, FAR valid */
+}
 
 /* Supervisor thread, every poll: a pass when the free memory is below the
    reclaim mark (and the last pass is not too recent). */
