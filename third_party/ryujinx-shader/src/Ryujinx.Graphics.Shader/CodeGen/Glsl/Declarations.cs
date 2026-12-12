@@ -218,11 +218,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
 
         public static void DeclareLocals(CodeGenContext context, StructuredFunction function)
         {
+            var relaxed = FragmentPrecision.FindRelaxedLocals(context, function);
             foreach (AstOperand decl in function.Locals)
             {
                 string name = context.OperandManager.DeclareLocal(decl);
 
-                context.AppendLine(GetVarTypeName(context, decl.VarType) + " " + name + ";");
+                context.AppendLine(GetVarTypeName(context, decl.VarType, relaxed?.Contains(decl) != true) + " " + name + ";");
             }
         }
 

@@ -53,14 +53,13 @@ sealed class Accessor : IGpuAccessor
     public bool QueryHostBindlessPoolHandles() => H("QueryHostBindlessPoolHandles", Glsl);
     // The runtime's support buffer has render scale 1 everywhere, always (nvn_dk.c).
     public bool QueryHostNeverScalesRenderTargets() => H("QueryHostNeverScalesRenderTargets", Glsl);
-    // Float temporaries without "precise" (uam may fuse a multiply and an add, and reassociate). Off by default; the host
-    // file's QueryHostReducedPrecisionFragment asks for it in pixel shaders only, for an A/B pack (vertex positions stay
-    // exact, so depth passes still match).
     // Short predicated blocks before their branch (ConditionalHoist); the host file's false builds without them.
     public bool QueryHostConditionalHoist() => H("QueryHostConditionalHoist", true);
-    public bool QueryHostReducedPrecision() =>
-        H("QueryHostReducedPrecision", false) ||
-        (H("QueryHostReducedPrecisionFragment", false) && (string)_job["stage"] == "ps");
+    // Preserve the old broad host overrides for experiments without the selective CLI flag.
+    public bool RelaxFragmentPrecise { get; init; }
+    public bool QueryHostReducedPrecision() => !RelaxFragmentPrecise &&
+        (H("QueryHostReducedPrecision", false) ||
+         (H("QueryHostReducedPrecisionFragment", false) && (string)_job["stage"] == "ps"));
 
     public int QueryConstantBuffer1Size() => _c1.Length;
     public uint ConstantBuffer1Read(int offset)
@@ -188,6 +187,17 @@ static class Program
 
     static int Main(string[] args)
     {
+        bool relaxFragmentPrecise = args.Contains("--relax-frag-precise");
+        if (relaxFragmentPrecise)
+        {
+            args = args.Where(arg => arg != "--relax-frag-precise").ToArray();
+            if (args.Length == 0 || args[0] is not ("glsl" or "worker"))
+            {
+                Console.Error.WriteLine("--relax-frag-precise is supported by glsl and worker.");
+                return 2;
+            }
+        }
+
         if (args.Length == 1 && args[0] == "--o2n-output-version")
         {
             Console.WriteLine(XLATE_FORMAT_VERSION);
@@ -196,12 +206,18 @@ static class Program
 
         if (args.Length == 1 && args[0] == "selftest")
         {
-            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run() | UboBindlessTest.Run();
+            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run() | UboBindlessTest.Run() | FragmentPrecisionTest.Run();
         }
 
         if (args.Length is 1 or 2 && args[0] == "worker")
         {
-            return Worker(args.Length == 2 ? JsonNode.Parse(File.ReadAllText(args[1])).AsObject() : null);
+            return Worker(args.Length == 2 ? JsonNode.Parse(File.ReadAllText(args[1])).AsObject() : null, relaxFragmentPrecise);
+        }
+
+        if (args.Length is < 3 or > 4)
+        {
+            Console.Error.WriteLine("Usage: o2n_xlate glsl|spv <jobs.json> <output> [host.json] [--relax-frag-precise]");
+            return 2;
         }
 
         bool glsl = args[0] == "glsl";
@@ -217,7 +233,7 @@ static class Program
             {
                 byte[] code = File.ReadAllBytes((string)job["code"]);
                 byte[] c1 = job["c1"] is JsonNode c ? File.ReadAllBytes((string)c) : Array.Empty<byte>();
-                var (program, bindings) = Translate(code, c1, job, host, glsl);
+                var (program, bindings) = Translate(code, c1, job, host, glsl, relaxFragmentPrecise);
                 if (glsl) File.WriteAllText(Path.Combine(outDir, key + ".glsl"), program.Code);
                 else File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), program.BinaryCode);
                 File.WriteAllText(Path.Combine(outDir, key + ".json"), bindings);
@@ -234,11 +250,17 @@ static class Program
         return bad == 0 ? 0 : 1;
     }
 
-    static (ShaderProgram, string) Translate(byte[] code, byte[] c1, JsonObject job, JsonObject host, bool glsl)
+    static (ShaderProgram, string) Translate(byte[] code, byte[] c1, JsonObject job, JsonObject host, bool glsl,
+                                                      bool relaxFragmentPrecise)
     {
         string key = (string)job["key"], stage = (string)job["stage"];
-        var acc = new Accessor(code, c1, job, host) { Glsl = glsl };
+        var acc = new Accessor(code, c1, job, host)
+        {
+            Glsl = glsl,
+            RelaxFragmentPrecise = relaxFragmentPrecise,
+        };
         var flags = TranslationFlags.Ampere | (stage == "cs" ? TranslationFlags.Compute : 0) |
+                    (relaxFragmentPrecise ? TranslationFlags.RelaxFragmentPrecise : 0) |
                     (Environment.GetEnvironmentVariable("O2N_DEBUGMODE") == "1" ? TranslationFlags.DebugMode : 0);
         var opts = new TranslationOptions(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv,
                                           glsl ? TargetApi.OpenGL : TargetApi.Vulkan, flags);
@@ -295,7 +317,7 @@ static class Program
         return data;
     }
 
-    static int Worker(JsonObject host)
+    static int Worker(JsonObject host, bool relaxFragmentPrecise)
     {
         var utf8 = new UTF8Encoding(false);
         using var input = new StreamReader(Console.OpenStandardInput(), utf8);
@@ -313,7 +335,7 @@ static class Program
                     var job = JsonNode.Parse(line).AsObject();
                     string gzPath = (string)job["glsl_gz"], jsonPath = (string)job["bindings"];
                     byte[] code = ReadInput(job, "code", parts), c1 = ReadInput(job, "c1", parts);
-                    var (program, bindings) = Translate(code, c1, job, host, true);
+                    var (program, bindings) = Translate(code, c1, job, host, true, relaxFragmentPrecise);
                     byte[] glsl = utf8.GetBytes(program.Code);
                     try
                     {

@@ -4,6 +4,7 @@ namespace Ryujinx.Graphics.Shader.Translation
     {
         public readonly bool MetalImageAtomics;
         public readonly bool ReducedPrecision;
+        public readonly bool RelaxFragmentPrecise;
         public readonly bool SupportsFragmentShaderInterlock;
         public readonly bool SupportsFragmentShaderOrderingIntel;
         public readonly bool SupportsGeometryShaderPassthrough;
@@ -34,13 +35,15 @@ namespace Ryujinx.Graphics.Shader.Translation
             bool metalImageAtomics,
             bool negatedFloatCompareIsUnordered = false,
             int bindlessPoolTextures = 0,
-            int bindlessPoolSamplers = 0)
+            int bindlessPoolSamplers = 0,
+            bool relaxFragmentPrecise = false)
         {
             BindlessPoolTextures = bindlessPoolTextures;
             BindlessPoolSamplers = bindlessPoolSamplers;
             NegatedFloatCompareIsUnordered = negatedFloatCompareIsUnordered;
             MetalImageAtomics = metalImageAtomics;
             ReducedPrecision = reducedPrecision;
+            RelaxFragmentPrecise = relaxFragmentPrecise;
             SupportsFragmentShaderInterlock = supportsFragmentShaderInterlock;
             SupportsFragmentShaderOrderingIntel = supportsFragmentShaderOrderingIntel;
             SupportsGeometryShaderPassthrough = supportsGeometryShaderPassthrough;

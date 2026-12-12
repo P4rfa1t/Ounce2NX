@@ -51,6 +51,23 @@ against their hashes), the uam source, the translator's NuGet packages, and
 the Python packages in `tools/shaders/requirements.txt`. No game data, keys
 or firmware.
 
+## Selective fragment precision experiments
+
+Run a batch of translator jobs into separate scratch directories to compare
+default GLSL with the optional fragment arithmetic relaxation. Use the
+same job list, host settings and patched `o2n-uam` for both variants.
+
+```sh
+o2n_xlate glsl jobs.json strict
+o2n_xlate glsl jobs.json relaxed --relax-frag-precise
+```
+
+`worker --relax-frag-precise` selects the same mode for worker sessions.
+The flag relaxes eligible FP32 add and multiply temporaries in fragment
+color and float-image output paths while preserving dependencies used for
+depth, integer operations, addresses and control flow. Use separate shader
+work directories for experiments so cached default modules stay reusable.
+
 ## Windows (MSYS2 UCRT64)
 
 Open an MSYS2 UCRT64 shell and install the host build tools. Install the
