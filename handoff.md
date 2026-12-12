@@ -11,6 +11,30 @@ Automatic HOME icon extraction, packaging and the standalone Settings NRO
 release asset remain paused alongside other game profile work. The original
 working files and ignored game settings have a verified local backup.
 
+## Large module verification for v0.1.4.1-r1
+
+The fork release tag uses the `-r1` suffix to distinguish it from upstream.
+The runtime version stays at `0.1.4.1`. All 20 host C11 tests and 150
+Python tests passed before packaging.
+
+The patched devkitA64 build has GNU ID
+`496b7c7a9b405dfc5876282484ace542d1c8e856` and a 24 MiB NPDM reservation.
+The launcher heap remains 48 MiB. Compressed NSO segments use a 64 KiB
+input window and decoded output for matches. Raw reads go to the arena.
+
+The host loaded, hash-checked, scanned and rewrote all four Persona 3
+Reload modules from update 262144. The images total 168.5625 MiB.
+The two patch areas bound branch spans to 10.37, 96.70, 17.62 and
+15.18 MiB in load order. The six Fire Emblem images retained their
+offsets and trailing patch area. No geometry shaders appeared among
+1,945 translated shaders, so the patch needs no folding sidecar.
+Verify both titles on Switch 1 before claiming gameplay compatibility.
+
+Use the Unreal archive extractor and translator format 4 for Persona 3
+Reload, including TXQ `.b` depth queries. Fire Emblem defaults to a
+250 MiB audio pool and also offers 192, 160 and 128 MiB. Check dialogue
+and scene transitions when trying the smaller pools.
+
 ## Stage 2 runtime and shader optimizations
 
 The `integrate/upstream-v0.1.4.1` branch carries four changes on top of

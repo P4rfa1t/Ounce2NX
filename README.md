@@ -13,7 +13,15 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Fast Fusion
 - Fire Emblem: Fortune's Weave (this fork, experimental)
 
-Other games are untested.
+Persona 3 Reload (update 262144) has passed host loading and rewriting.
+Switch 1 gameplay remains unverified. The extractor handles Unreal PAK
+and IoStore archives using the local key file. Rebuild older shader
+output to pick up the translator's TXQ `.b` depth query fix.
+
+The v0.1.4.1 runtime streams compressed NSO segments through 64 KiB of
+input scratch. Large modules can exceed the 48 MiB launcher heap if the
+decoded arena fits in memory. The loader places executable stubs within
+branch range of each module's code and rejects layouts it cannot reach.
 
 ## Fire Emblem: Fortune's Weave (this fork)
 
@@ -26,9 +34,14 @@ Hash      : 56909BB289AB5237A21241470E3A0293
 The profile in `games/fire-emblem-fortune-s-weave/` targets Update 1.1.1.
 The latest Switch 1 lighting test used the post-`v0.1.4` runtime and a
 recompiled shader pack. Newly packaged titles use the runtime version
-(`0.1.4`). Use ExeFS and RomFS from your own dump.
+(`0.1.4.1`). Use ExeFS and RomFS from your own dump.
 
-### Current status (2026-12-11)
+For lighter processing, try FXAA 3.11 Console and either 5-Tap Catmull-Rom
+or FSR 1 (EASU-only). The latter skips sharpening. The audio pool defaults
+to 250 MiB. Try 192, 160 or 128 MiB if memory runs low and check audio
+during scene transitions.
+
+### Current status (2026-12-12)
 
 - Earlier Switch 1 tests verified boot without a display flash, gameplay,
   dialogue, battles, the world map, console-language inheritance, and live

@@ -3,7 +3,7 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
-## Unreleased
+## 0.1.4.1-r1
 
 Rebuild the runtime and recompile existing shader packs with the updated
 `o2n-uam`. Refresh or remove an older `shaders.fix.pack` when installing
@@ -11,6 +11,15 @@ the rebuilt pack.
 
 ### Fixed
 
+- The v0.1.4.1 fork streams compressed NSO segments through a 64 KiB
+  buffer and reads raw segments directly into the arena. Allocation and
+  SD read failures have separate diagnostics.
+- Large module sets can use executable stub areas on either side of the
+  images or next to individual modules. Small layouts keep the original
+  trailing area. Host checks cover Persona 3 Reload and Fire Emblem.
+- Persona 3 Reload shader preparation handles Unreal archives and TXQ
+  `.b` depth queries with computed bindless handles. Translator cache
+  format 4 invalidates older output.
 - The Maxwell `ISCADD.PO` lowering in `o2n-uam` now preserves the sign of
   integer products by negative constants near powers of two. The compiler
   change invalidates cached shader modules. Embedded upscaler and image-store
@@ -27,7 +36,8 @@ the rebuilt pack.
 - Fire Emblem: Fortune's Weave offers 250, 192, 160 and 128 MiB audio
   pools. The allocator probe reports live and peak use, and the wrapper
   handles a missing sound archive before dereferencing it.
-- Offline translator format 3 preserves full-pool bindless handles.
+- Settings and Fire Emblem offer FXAA 3.11 Console, 5-Tap Catmull-Rom
+  and FSR 1 (EASU-only) for lower-cost AA and upscaling.
 - Shader extraction reads encrypted Unreal PAK v11 and UE 4.27 IoStore v3
   archives with a key file referenced by the local profile.
 
