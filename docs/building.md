@@ -12,6 +12,21 @@
 - For the desktop app: a C++17 compiler and SDL2 with its development files.
 - For `make game`: your own console's keyset.
 
+The first game build runs `bash scripts/build-avc.sh` to build a pinned
+FFmpeg H.264 decoder for Cortex-A57. For an offline build, place the
+upstream `ffmpeg-7.1.3.tar.xz` under `external/` first. The script checks
+its SHA-256. Keep the separate archives in `external/avc` to avoid linking
+the system FFmpeg configuration.
+
+The host AVC test uses native libavcodec and libavutil development headers.
+
+```bash
+gcc -std=c11 -Wall -Wextra -Werror -Iinclude -Isrc/runtime \
+    tests/test_movie_avc.c src/runtime/movie_avc.c src/common/yuv.c \
+    $(pkg-config --cflags --libs libavcodec libavutil) -lm -o /tmp/test_movie_avc
+/tmp/test_movie_avc
+```
+
 ## First setup
 
 ```bash

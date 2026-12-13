@@ -10,6 +10,7 @@
 #include "o2n/util.h"
 #include "o2n/video_mem.h"
 #include "o2n/yuv.h"
+#include "video_cache.h"
 
 #include <string.h>
 
@@ -36,10 +37,12 @@ typedef void (*FnSetData)(void *buf, void *data, size_t cap);
 typedef void (*FnSetRange)(void *buf, int off, int size);
 typedef void *(*FnData)(const void *buf);
 typedef size_t (*FnCap)(const void *buf);
+typedef int32_t (*FnSize)(const void *buf);
 typedef void *(*FnSync)(const void *buf);
 typedef void (*FnSetI32)(void *md, const char *k, int v);
 typedef void (*FnSetRect)(void *md, const char *k, int l, int t, int r, int b);
 typedef bool (*FnFindI32)(const void *md, const char *k, int *v);
+typedef bool (*FnFindBuffer)(const void *md, const char *k, void **buf);
 typedef uint32_t (*FnCreate)(void *tt, void (*fn)(void *), void *arg, void *stack, size_t size,
                              int prio);
 typedef void (*FnStart)(void *tt);
@@ -284,11 +287,11 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
     self[1] = NULL;
     static const char *const k_type[] = {"?", "H.264", "VP8", "VP9", "AAC", "Vorbis"};
     const char *tn = type >= 0 && type <= 5 ? k_type[type] : "?";
-    bool video = type == MV_TYPE_VP8 || type == MV_TYPE_VP9;
+    bool video = type == MV_TYPE_H264 || type == MV_TYPE_VP8 || type == MV_TYPE_VP9;
     bool ok_fmt = fmt == MV_FMT_NV12 || (fmt == MV_FMT_ABGR && mode == MV_MODE_TEX);
     if (!video || !ok_fmt) {
         O2N_ERR("movie: decoder %p: type %d (%s), output format %d, mode %d is not implemented "
-                "(VP8 / VP9 to NV12, or to RGBA in texture mode, are); every method fails",
+                "(H.264 / VP8 / VP9 to NV12 or RGBA textures supported); every method fails",
                 (void *)self, type, tn, fmt, mode);
         return;
     }
@@ -362,7 +365,7 @@ static void hk_dtor(void **self)
     request(d, MV_REQ_FREE);
     uint64_t dn = d->dec_n ? d->dec_n : 1, tn = d->tex_n ? d->tex_n : 1;
     O2N_INFO("movie: decoder %u destroyed: %u packets in, %u pictures out, most held %d; "
-             "libvpx %lu.%02lu ms a packet (longest %lu ms), to NV12 %lu.%02lu ms; "
+             "decode %lu.%02lu ms a packet (longest %lu ms), to NV12 %lu.%02lu ms; "
              "texture frames %lu: to RGBA %lu.%02lu ms, upload %lu.%02lu ms (longest %lu ms)",
              dec_index(d), d->ncall[C_SEND], d->ncall[C_ACQ_OUT], d->c.held_max,
              (unsigned long)(d->dec_ns / dn / 1000000),
@@ -385,6 +388,68 @@ static void hk_dtor(void **self)
 
 /* --- configuration and control ------------------------------------------------------- */
 
+/* MediaData and its buffers may be destroyed immediately after Configure.
+   Some SDKs supply an AVCDecoderConfigurationRecord, others two NALs. */
+static bool avc_configure(O2nMovieDec *d, void *md)
+{
+    static const char *const keys[] = {"avcc", "avcC", "csd-0", "csd-1"};
+    FnFindBuffer find = SDK(FnFindBuffer, md_find_buffer);
+    FnSize size = SDK(FnSize, buf_size);
+    if (!md || !find || !size) {
+        return true; /* in-band SPS/PPS */
+    }
+    const uint8_t *data[2] = {0};
+    size_t len[2] = {0}, total = 0;
+    bool prefix[2] = {false};
+    for (unsigned i = 0; i < 4; i++) {
+        void *buf = NULL;
+        if (!find(md, keys[i], &buf) || !buf) {
+            continue;
+        }
+        unsigned j = i == 3;
+        size_t n = size(buf);
+        const uint8_t *p = SDK(FnData, buf_data)(buf);
+        if (!n || n > (256u << 10) || n > SDK(FnCap, buf_capacity)(buf) || !readable(p, n)) {
+            return false;
+        }
+        data[j] = p;
+        len[j] = n;
+        prefix[j] = i >= 2 && (p[0] & 31) == (j ? 8 : 7);
+        total += n + (prefix[j] ? 4 : 0);
+        if (i < 2 || p[0] == 1) {
+            break;
+        }
+    }
+    uint8_t *copy = total ? o2n_video_mem_alloc(total) : NULL;
+    if (total && !copy) {
+        return false;
+    }
+    size_t pos = 0;
+    for (unsigned j = 0; j < 2; j++) {
+        if (len[j]) {
+            if (prefix[j]) {
+                memcpy(copy + pos, "\0\0\0\1", 4);
+                pos += 4;
+            }
+            memcpy(copy + pos, data[j], len[j]);
+            pos += len[j];
+        }
+    }
+    o2n_spin_lock(&d->lk);
+    bool idle = !d->c.started && !d->c.npend && !__atomic_load_n(&d->req, __ATOMIC_ACQUIRE);
+    if (idle) {
+        uint8_t *old = d->avc_config;
+        d->avc_config = copy;
+        d->avc_size = total;
+        copy = old;
+    }
+    o2n_spin_unlock(&d->lk);
+    if (copy) {
+        o2n_video_mem_free(copy);
+    }
+    return idle;
+}
+
 static uint32_t hk_configure(void **self, void *md)
 {
     O2nMovieDec *d = dec_of(self);
@@ -395,6 +460,10 @@ static uint32_t hk_configure(void **self, void *md)
     if (md) {
         SDK(FnFindI32, md_find_i32)(md, "width", &w);
         SDK(FnFindI32, md_find_i32)(md, "height", &h);
+    }
+    if (d->type == MV_TYPE_H264 &&
+        (w < 0 || h < 0 || w > 4096 || h > 2304 || !avc_configure(d, md))) {
+        return O2N_MV_BAD_ARG;
     }
     o2n_spin_lock(&d->lk);
     if (w > 0 && h > 0 && !d->fmt_sent) {
@@ -470,7 +539,11 @@ static uint32_t hk_reset(void **self)
     if (trace(d, C_RESET)) {
         O2N_INFO("movie: decoder %u: Reset", dec_index(d));
     }
-    events_drop(d);
+    if (d->type == MV_TYPE_H264) {
+        events_off(d);
+    } else {
+        events_drop(d);
+    }
     request(d, MV_REQ_CLOSE);
     events_drop(d);
     o2n_spin_lock(&d->lk);
@@ -547,13 +620,13 @@ static uint32_t hk_send_input(void **self, int32_t i, int32_t off, int32_t size,
     o2n_spin_lock(&d->lk);
     bool in_range = i >= 0 && i < O2N_MV_NIN && off >= 0 && size > 0 &&
                     (uint64_t)(uint32_t)off + (uint32_t)size <= MV_INCAP;
-    if (!d->w && in_range) {
+    if (!d->w && in_range && d->type != MV_TYPE_H264) {
         const uint8_t *p = d->in[i] + off;
         sized = d->type == MV_TYPE_VP9 ? o2n_vp9_frame_size(p, (size_t)size, &d->w, &d->h)
                                        : o2n_vp8_frame_size(p, (size_t)size, &d->w, &d->h);
     }
     uint32_t r = o2n_mv_send(&d->c, i, off, size, pts, flags, &what);
-    if (r == 0 && (what & O2N_MV_SENT_QUEUED) && !d->fmt_sent) {
+    if (r == 0 && (what & O2N_MV_SENT_QUEUED) && !d->fmt_sent && d->type != MV_TYPE_H264) {
         /* The size is fixed from here on (the client sizes its buffers by
            it). */
         d->fmt_sent = true;
@@ -649,6 +722,9 @@ static void set_format(O2nMovieDec *d, void *md)
     SDK(FnSetRect, md_set_rect)(md, "crop", 0, 0, w - 1, h - 1);
     set(md, "stride", w);
     set(md, "slice-height", h);
+    if (d->type == MV_TYPE_H264) {
+        set(md, "color-format", d->fmt);
+    }
     set(md, "nv12-y-stride", w);
     set(md, "nv12-y-offset", 0);
     set(md, "nv12-uv-offset", w * h);
@@ -832,8 +908,27 @@ static uint32_t hk_get_output(void **self, int32_t i, void *buf)
         memset(p, 16, (size_t)w * (size_t)h);
         memset(p + (size_t)w * (size_t)h, 128, need - (size_t)w * (size_t)h);
     }
+    /* The client may enqueue a GPU copy immediately, without flushing
+       a buffer it expects the video engine to have filled. */
+    o2n_video_clean(p, need);
     SDK(FnSetRange, buf_set_range)(buf, 0, (int)need);
     if (trace(d, C_GET_OUT)) {
+        if (g_o2n_gfx.diagnostics && pic && d->type == MV_TYPE_H264 && w >= 2 && h >= 2) {
+            size_t plane = (size_t)w * h;
+            const volatile uint8_t *dst = p;
+            unsigned lo = 255, hi = 0, diff = 0;
+            for (unsigned j = 0; j < 64; j++) {
+                size_t at = (2 * j + 1) * plane / 128;
+                unsigned y = dst[at];
+                lo = y < lo ? y : lo;
+                hi = y > hi ? y : hi;
+                diff += y != d->frm[i][at];
+            }
+            size_t uv = plane + ((plane / 4) & ~(size_t)1);
+            O2N_INFO("movie: guest NV12 stride %d slice %d UV at %lu Y %u..%u UV %u/%u "
+                     "Y mismatches %u/64", w, h, (unsigned long)plane, lo, hi,
+                     dst[uv], dst[uv + 1], diff);
+        }
         O2N_INFO("movie: decoder %u: GetOutputBuffer index %d -> %lu bytes%s", dec_index(d), i,
                  (unsigned long)need, pic ? "" : " (black frame)");
     }
@@ -877,8 +972,8 @@ static uint32_t hk_release_output(void **self, int32_t i)
 
 static uint32_t hk_last_error(void **self)
 {
-    (void)self;
-    return 0;
+    O2nMovieDec *d = dec_of(self);
+    return d ? __atomic_load_n(&d->avc_error, __ATOMIC_ACQUIRE) : 0;
 }
 
 /* --- tables ------------------------------------------------------------------------------ */
@@ -934,6 +1029,8 @@ const O2nMovieSym g_o2n_movie_syms[] = {
     SYM("_ZN5movie9MediaData8SetInt32EPKci", md_set_i32, false, false),
     SYM("_ZN5movie9MediaData7SetRectEPKciiii", md_set_rect, false, false),
     SYM("_ZNK5movie9MediaData9FindInt32EPKcPi", md_find_i32, false, false),
+    SYM("_ZNK5movie9MediaData10FindBufferEPKcPPNS_6BufferE", md_find_buffer, false, true),
+    SYM("_ZNK5movie6Buffer4SizeEv", buf_size, false, true),
 };
 
 const uint32_t g_o2n_movie_sym_count = O2N_ARRAY_SIZE(g_o2n_movie_syms);

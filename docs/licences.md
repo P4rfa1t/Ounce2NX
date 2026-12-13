@@ -21,7 +21,8 @@ Texts that no fetched source carries as a file of its own are in
 ## What the builds contain
 
 - The runtime: libnx (ISC), newlib (BSD-style), deko3d (zlib), libgcc (GCC
-  Runtime Library Exception), libvpx (BSD-3-Clause), the FSR 1 shaders (MIT)
+  Runtime Library Exception), libvpx (BSD-3-Clause), FFmpeg's H.264 decoder
+  and libavutil (LGPL-2.1-or-later), the FSR 1 shaders (MIT)
   and nxnative's decoder protocol (MIT).
 - The settings app: libnx, newlib, deko3d, libstdc++ and borealis
   (Apache-2.0) with the libraries it carries (nanovg, yoga, {fmt}, tweeny,
@@ -38,6 +39,11 @@ Texts that no fetched source carries as a file of its own are in
 
 ## Source that goes with them
 
+- For a runtime distribution include the matching runtime source, build
+  scripts and `external/ffmpeg-7.1.3.tar.xz`. The runtime links FFmpeg
+  statically. To relink with a modified library, build it with the flags
+  and allocator symbol changes in `scripts/build-avc.sh`, replace the two
+  archives under `external/avc/lib`, then run `make -C app FRONT=game`.
 - hacBrewPack (GPL-2.0): `hacbrewpack-source-<commit>.zip` in each release
   and in the AppImage, with the Mbed TLS archive and the build script.
 - libfuse (LGPL-2.1): its source and the AppImage runtime's are in the

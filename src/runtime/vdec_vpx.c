@@ -133,6 +133,11 @@ static void codec_close(uint32_t k)
 
 static bool codec_open(VdDec *d, uint32_t k)
 {
+    static uint32_t first_open;
+    if (!(first_open & (1u << d->codec))) {
+        first_open |= 1u << d->codec;
+        O2N_INFO("vdec: first %s libvpx open", k_codec[d->codec]);
+    }
     const char *name = k_codec[d->codec];
     /* libvpx's threads count against the application's 96, which a Switch 2
        game may nearly fill: only what is free beyond a margin of 2 for the
@@ -215,6 +220,11 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
     uint32_t pic = O2N_VD_NO_PIC;
     uint16_t pw = 0, ph = 0;
     if (p->size && (g_vpx_on[k] || codec_open(d, k))) {
+        static uint32_t first_decode;
+        if (!(first_decode & (1u << d->codec))) {
+            first_decode |= 1u << d->codec;
+            O2N_INFO("vdec: first %s libvpx decode", k_codec[d->codec]);
+        }
         uint64_t t0 = now_ns();
         vpx_image_t *last = NULL;
         if (vpx_codec_decode(&g_vpx[k], d->in[slot], (unsigned)p->size, NULL, 0)) {

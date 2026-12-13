@@ -16,6 +16,7 @@
 #include "o2n/log.h"
 #include "o2n/util.h"
 #include "o2n/yuv.h"
+#include "video_cache.h"
 #include "vdec_priv.h"
 
 VdState g_vd = {.lk = O2N_SPIN_INIT};
@@ -405,6 +406,10 @@ static uint32_t hk_work(uint64_t *size, uint64_t *align, uint64_t bs, uint16_t w
 
 static uint32_t dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t in, uint32_t out)
 {
+    static uint32_t seen;
+    if (!(__atomic_fetch_or(&seen, 1u << codec, __ATOMIC_RELAXED) & (1u << codec))) {
+        O2N_INFO("vdec: first %s init %ux%u", k_codec[codec], w, h);
+    }
     if (!t) {
         return O2N_VD_RC_BAD_ARG;
     }
@@ -497,6 +502,13 @@ static uint32_t hk_init_vp9(void *t, uint64_t bs, uint16_t w, uint16_t h, uint32
     (void)bs;
     (void)refs;
     return dec_init(t, VD_VP9, w, h, in, out);
+}
+
+static uint32_t hk_init_vp9_sizes(void *t, uint64_t a, uint64_t b, uint16_t w, uint16_t h,
+                                  uint32_t refs, uint32_t in, uint32_t out)
+{
+    (void)a;
+    return hk_init_vp9(t, b, w, h, refs, in, out);
 }
 
 static uint32_t hk_init_vp8_work(void *t, void *work, uint64_t wsize, uint64_t bs, uint16_t w,
@@ -1051,19 +1063,6 @@ static void rows_set(uint8_t *dst, uint64_t stride, uint32_t w, uint32_t rows, u
     }
 }
 
-/* Cleans the data cache over [p, p + n): a picture read lands in the game's
-   memory, which the GPU reads next (one title's movie player copies it into
-   textures with no flush of its own; a Switch 2's decoder output needs none).
-   Game threads make no libnx calls, so not armDCacheFlush. */
-static void dcache_clean(const void *p, uint64_t n)
-{
-    uintptr_t a = (uintptr_t)p & ~(uintptr_t)63, end = (uintptr_t)p + n;
-    for (; a < end; a += 64) {
-        __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
-    }
-    __asm__ volatile("dsb ish" ::: "memory");
-}
-
 /* The first picture the game reads out: the centre of the region in the
    decoded picture and, read back, in the game's memory (they differ when the
    write did not land). One line per boot. */
@@ -1119,8 +1118,8 @@ static uint32_t hk_read_nv12(const void *t, uint32_t i, uint16_t x, uint16_t y, 
         __atomic_fetch_add(&g_vd.reads_black, 1, __ATOMIC_RELAXED);
         rows_set(ydst, ystride, w, h, 16);
         rows_set(uvdst, uvstride, cw, ch, 128);
-        dcache_clean(ydst, (uint64_t)(h - 1) * ystride + w);
-        dcache_clean(uvdst, (uint64_t)(ch - 1) * uvstride + cw);
+        o2n_video_clean(ydst, (uint64_t)(h - 1) * ystride + w);
+        o2n_video_clean(uvdst, (uint64_t)(ch - 1) * uvstride + cw);
         return 0;
     }
     const uint8_t *ys = fr.mem + (size_t)y * fr.w + x;
@@ -1150,8 +1149,8 @@ static uint32_t hk_read_nv12(const void *t, uint32_t i, uint16_t x, uint16_t y, 
             memset(row + n, 128, cw - n);
         }
     }
-    dcache_clean(ydst, (uint64_t)(h - 1) * ystride + w);
-    dcache_clean(uvdst, (uint64_t)(ch - 1) * uvstride + cw);
+    o2n_video_clean(ydst, (uint64_t)(h - 1) * ystride + w);
+    o2n_video_clean(uvdst, (uint64_t)(ch - 1) * uvstride + cw);
     if (!__atomic_exchange_n(&g_vd.read_noted, true, __ATOMIC_RELAXED)) {
         read_note(&fr, x, y, w, h, ydst, ystride, uvdst, uvstride);
     }
@@ -1182,13 +1181,13 @@ static uint32_t read_rgb(const void *t, uint32_t i, uint16_t x, uint16_t y, uint
     }
     if (f < 0) {
         memset(dst, 0, (size_t)w * h * 4);
-        dcache_clean(dst, (uint64_t)w * h * 4);
+        o2n_video_clean(dst, (uint64_t)w * h * 4);
         return 0;
     }
     o2n_nv12_to_rgba(fr.mem, fr.w, fr.h, dst, w, h, fr.bt709 ? O2N_YUV_BT709 : O2N_YUV_BT601,
                      fr.full, bgr);
     frame_drop(f);
-    dcache_clean(dst, (uint64_t)w * h * 4);
+    o2n_video_clean(dst, (uint64_t)w * h * 4);
     return 0;
 }
 
@@ -1373,6 +1372,28 @@ static void hk_spt_destroy(void *e)
 
 #define FN(f) ((uint64_t)(uintptr_t)&(f))
 
+#define VD_INIT_SIZES \
+    "_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEmmttjNS0_23VideoDe" \
+    "coderInputFormatENS0_24VideoDecoderOutputFormatE"
+#define VD_PROPS \
+    "_ZN2nn5codec35GetVp9DecoderOutputBufferPropertiesEPtS1_S1_S1_PNS_8TimeSpanE" \
+    "PbPNS0_14Vp9DecoderTypeEj"
+#define VD_PROPS_COLOR \
+    "_ZN2nn5codec35GetVp9DecoderOutputBufferPropertiesEPtS1_S1_S1_PNS_5movie10Co" \
+    "lorSpaceEPNS_8TimeSpanEPbPNS0_14Vp9DecoderTypeEj"
+
+/* The extra 32-bit movie::ColorSpace output moves the slot to the stack.
+   No SDK color metadata is available from the legacy properties API. */
+static uint32_t hk_props_color(uint16_t *w, uint16_t *h, uint16_t *cw, uint16_t *ch,
+                               uint32_t *color, int64_t *ts, bool *eos, void *t, uint32_t i)
+{
+    uint32_t rc = hk_props(w, h, cw, ch, ts, eos, t, i);
+    if (!rc && color) {
+        *color = 0;
+    }
+    return rc;
+}
+
 /* Required first (the Vp9 family and what every player needs), then the
    functions hooked when the game defines them. */
 #define VD_HOOKS(X) \
@@ -1381,6 +1402,7 @@ static void hk_spt_destroy(void *e)
     X("_ZN2nn5codec15FlushVp9DecoderEPNS0_14Vp9DecoderTypeE", hk_flush, false) \
     X("_ZN2nn5codec15StartVp9DecoderEPNS0_14Vp9DecoderTypeE", hk_start, false) \
     X("_ZN2nn5codec18FinalizeVp9DecoderEPNS0_14Vp9DecoderTypeE", hk_fin, false) \
+    X(VD_INIT_SIZES, hk_init_vp9_sizes, true) \
     X("_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEPvmmttjNS0_23VideoDecod" \
       "erInputFormatENS0_24VideoDecoderOutputFormatE", hk_init_vp9_work, true) \
     X("_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEmttjNS0_23VideoDecoderI" \
@@ -1407,8 +1429,8 @@ static void hk_spt_destroy(void *e)
       "erenceEj", hk_pool_size, false) \
     X("_ZN2nn5codec33GetVp9DecoderSubmissionReadyEventEPPNS_2os15SystemEventTypeEPNS0_1" \
       "4Vp9DecoderTypeE", hk_event, true) \
-    X("_ZN2nn5codec35GetVp9DecoderOutputBufferPropertiesEPtS1_S1_S1_PNS_8TimeSpanEPbPNS" \
-      "0_14Vp9DecoderTypeEj", hk_props, false) \
+    X(VD_PROPS, hk_props, true) \
+    X(VD_PROPS_COLOR, hk_props_color, true) \
     X("_ZN2nn5codec5video10InitializeEv", hk_video_init, false) \
     X("_ZN2nn5codec5video8FinalizeEv", hk_video_fin, false) \
     X("_ZN2nn6syncpt3sdk20CancelSyncPointEventEPNS1_18SyncPointEventTypeE", hk_spt_cancel, false) \
@@ -1560,8 +1582,10 @@ const uint32_t g_o2n_vdec_hook_count = O2N_ARRAY_SIZE(g_o2n_vdec_hooks);
 
 /* At least one variant of each of these entry points must be defined. */
 const O2nVdecAbiGroup g_o2n_vdec_abi_groups[] = {
+    {"VP9 output properties", {{VD_PROPS, "legacy"}, {VD_PROPS_COLOR, "ColorSpace"}}},
     {"VP9 init",
-     {{"_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEmttjNS0_23VideoDecoderInputFormat"
+     {{VD_INIT_SIZES, "two sizes"},
+      {"_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEmttjNS0_23VideoDecoderInputFormat"
        "ENS0_24VideoDecoderOutputFormatE", "legacy"},
       {"_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEPvmmttjNS0_23VideoDecoderInput"
        "FormatENS0_24VideoDecoderOutputFormatE", "legacy work buffer"},

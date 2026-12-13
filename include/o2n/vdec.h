@@ -58,7 +58,7 @@ typedef struct {
     struct {
         const char *symbol;
         const char *name;
-    } variants[4];
+    } variants[5];
 } O2nVdecAbiGroup;
 
 extern const O2nVdecAbiGroup g_o2n_vdec_abi_groups[];

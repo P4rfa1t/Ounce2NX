@@ -117,6 +117,10 @@ PARTS = [
      {"winpthreads.txt": LIC + "winpthreads.txt"}, ""),
 
     # --- the runtime
+    ("FFmpeg (H.264 decoder and libavutil)", "7.1.3", "LGPL-2.1-or-later",
+     "https://ffmpeg.org/releases/ffmpeg-7.1.3.tar.xz", ("runtime",),
+     {"ffmpeg-lgpl.txt": LIC + "ffmpeg-lgpl.txt", "build-avc.sh": "scripts/build-avc.sh"},
+     "Use scripts/build-avc.sh and the runtime sources to rebuild and relink the decoder."),
     ("libvpx (VP8 and VP9 decoders)", "v1.17.0", "BSD-3-Clause, with Google's patent grant",
      "https://chromium.googlesource.com/webm/libvpx", ("runtime",),
      {"libvpx.txt": "third_party/libvpx/LICENSE", "libvpx-PATENTS.txt": "third_party/libvpx/PATENTS",
@@ -242,6 +246,7 @@ BUILDS = ("settings", "runtime", "tools", "gui", "appimage", "zbic", "windows-mi
 # The libraries the runtime links (app/build/game/o2n-game.map): each one a
 # part above.
 RUNTIME_LIBS = {
+    "libavcodec.a": "FFmpeg", "libavutil.a": "FFmpeg",
     "libo2nvpx.a": "libvpx", "libdeko3d.a": "deko3d", "libnx.a": "libnx",
     "libg.a": "newlib", "libc.a": "newlib", "libm.a": "newlib", "libsysbase.a": "newlib",
     "libgcc.a": "GCC", "libstdc++.a": "GCC", "libsupc++.a": "GCC",
