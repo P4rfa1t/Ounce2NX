@@ -15,6 +15,11 @@
 #ifndef O2N_NVN_PREMAP_CAP
 #define O2N_NVN_PREMAP_CAP (512u << 10)
 #endif
+/* Blind initialization-time offers cost an nvmap even for never-used
+   pools. Keep the experiment opt-in until a predictor proves useful. */
+#ifndef O2N_NVN_SPECULATIVE_PREMAP
+#define O2N_NVN_SPECULATIVE_PREMAP 0
+#endif
 #define O2N_NVN_PREMAP_COUNT 8u
 #define O2N_NVN_PREMAP_NS 2000000ull
 #define O2N_NVN_LARGE_POOL_MIN (32ull << 20)
@@ -26,11 +31,36 @@ typedef struct {
     uint32_t frame, attempts;
 } O2nNvnPremapBudget;
 
+typedef enum {
+    O2N_PM_FLAGS, O2N_PM_SIZE, O2N_PM_INVALID, O2N_PM_LAZY, O2N_PM_CUT,
+    O2N_PM_MAPPED, O2N_PM_DEVICE, O2N_PM_ALIAS, O2N_PM_ALLOC,
+    O2N_PM_TIME, O2N_PM_ATTEMPTS, O2N_PM_PENDING,
+    O2N_PM_SMALL, O2N_PM_MEDIUM, O2N_PM_LARGE, O2N_PM_HUGE, O2N_PM_COUNT
+} O2nPremapStat;
+
+static inline O2nPremapStat o2n_nvn_premap_bucket(uint64_t size)
+{
+    return size <= (512u << 10) ? O2N_PM_SMALL : size <= (2u << 20) ? O2N_PM_MEDIUM
+           : size <= (8u << 20) ? O2N_PM_LARGE : O2N_PM_HUGE;
+}
+
 static inline bool o2n_nvn_premap_candidate(uint32_t flags, uint64_t base, uint64_t size,
                                             uint64_t cap)
 {
-    return flags == O2N_NVN_PREMAP_FLAGS && base && size && size <= cap &&
+    return flags == O2N_NVN_PREMAP_FLAGS && base && size && size <= cap && size <= UINT64_MAX - base &&
            !((base | size) & 0xfffull);
+}
+
+static inline O2nPremapStat o2n_nvn_premap_limit(const O2nNvnPremapBudget *budget,
+                                                uint32_t outstanding)
+{
+    if (budget->ns >= O2N_NVN_PREMAP_NS) {
+        return O2N_PM_TIME;
+    }
+    if (budget->attempts >= O2N_NVN_PREMAP_COUNT) {
+        return O2N_PM_ATTEMPTS;
+    }
+    return outstanding >= O2N_NVN_PREMAP_COUNT ? O2N_PM_PENDING : O2N_PM_COUNT;
 }
 
 static inline bool o2n_nvn_premap_begin(O2nNvnPremapBudget *budget, uint32_t frame,
@@ -39,8 +69,7 @@ static inline bool o2n_nvn_premap_begin(O2nNvnPremapBudget *budget, uint32_t fra
     if (budget->frame != frame) {
         *budget = (O2nNvnPremapBudget){.frame = frame};
     }
-    if (pressure || outstanding >= O2N_NVN_PREMAP_COUNT ||
-        budget->attempts >= O2N_NVN_PREMAP_COUNT || budget->ns >= O2N_NVN_PREMAP_NS) {
+    if (pressure || o2n_nvn_premap_limit(budget, outstanding) != O2N_PM_COUNT) {
         return false;
     }
     budget->attempts++;
@@ -128,6 +157,59 @@ static inline O2nNvnRangeBounds o2n_nvn_range_coalesce(O2nNvnRangeBounds need,
 }
 
 typedef O2nNvnRangeBounds (*O2nNvnRangeQuery)(void *ctx, uint64_t off, bool padding);
+
+/* One service writer. A physical unmap announces itself before scanning the
+   fixed slots. Either it sees our reservation and drains it via the service,
+   or we see the unmap and decline before querying any pages. */
+typedef struct {
+    O2nNvnRangeBounds pins[O2N_NVN_PREMAP_COUNT];
+    uint32_t unmapping;
+} O2nPremapPins;
+
+static inline void o2n_nvn_unpin(O2nPremapPins *p, unsigned i)
+{
+    __atomic_store_n(&p->pins[i].lo, 0, __ATOMIC_SEQ_CST);
+}
+
+static inline bool o2n_nvn_pinned(const O2nPremapPins *p, uint64_t addr, uint64_t size)
+{
+    for (unsigned i = 0; i < O2N_NVN_PREMAP_COUNT; i++) {
+        uint64_t lo = __atomic_load_n(&p->pins[i].lo, __ATOMIC_SEQ_CST);
+        if (lo && lo < addr + size && addr < __atomic_load_n(&p->pins[i].hi, __ATOMIC_SEQ_CST)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline unsigned o2n_nvn_pin(O2nPremapPins *p, uint64_t addr, uint64_t size)
+{
+    for (unsigned i = 0; i < O2N_NVN_PREMAP_COUNT; i++) {
+        if (!__atomic_load_n(&p->pins[i].lo, __ATOMIC_SEQ_CST)) {
+            __atomic_store_n(&p->pins[i].hi, addr + size, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&p->pins[i].lo, addr, __ATOMIC_SEQ_CST);
+            if (!__atomic_load_n(&p->unmapping, __ATOMIC_SEQ_CST)) {
+                return i;
+            }
+            o2n_nvn_unpin(p, i);
+            break;
+        }
+    }
+    return O2N_NVN_PREMAP_COUNT;
+}
+
+static inline bool o2n_nvn_premap_backed(uint64_t size, O2nNvnRangeQuery query, void *ctx)
+{
+    for (uint64_t off = 0; off < size;) {
+        O2nNvnRangeBounds run = query(ctx, off, true);
+        if (run.lo > off || run.hi <= off || run.hi > size) {
+            return false;
+        }
+        off = run.hi;
+    }
+    return size != 0;
+}
+
 
 /* Query the seed and then contiguous padding. Kernel region boundaries
    can also mark changes in attributes or reference counts within a run. */

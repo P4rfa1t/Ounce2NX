@@ -213,6 +213,10 @@ typedef struct {
    page-aligned end and resident distinguishes physical backing from a hole. */
 typedef uint32_t (*O2nGbQueryFn)(uint64_t addr, uint64_t *end, bool *resident);
 
+/* Count resident pages once per pool VA, independent of overlapping GPU views.
+   Reject unaligned ranges, unsupported memory types and incomplete walks. */
+bool o2n_gb_resident_pages(uint64_t addr, uint64_t size, O2nGbQueryFn query, uint64_t *pages);
+
 typedef struct {
     uint64_t removed; /* resident and deferred bytes released, even on error */
     uint32_t rc;

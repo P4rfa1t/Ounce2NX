@@ -1,0 +1,73 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "o2n/codec.h"
+#include "o2n/util.h"
+
+typedef struct {
+    uint64_t data, head, key;
+    uint64_t cpu; /* Nonzero only for memory eligible for giveback. */
+    uint32_t ncode, serial;
+} O2nShaderCacheEntry;
+
+static inline bool o2n_shader_matches(const O2nShaderCacheEntry *entry, uint64_t data,
+                                      uint32_t size, uint64_t head, uint32_t serial)
+{
+    return serial && entry->serial == serial && entry->data == data &&
+           entry->ncode == size && entry->head == head;
+}
+
+/* GPU spans can be partial mappings of a larger CPU pool. */
+static inline bool o2n_shader_offset(uint64_t gpu, uint64_t size, uint64_t base,
+                                     uint64_t length, uint64_t offset, uint64_t pool,
+                                     uint64_t *out)
+{
+    if (!base || !size || gpu < base || size > length || gpu - base > length - size ||
+        offset > pool || length > pool - offset) {
+        return false;
+    }
+    *out = offset + (gpu - base);
+    return true;
+}
+
+static inline uint64_t o2n_shader_hash(const uint8_t *ctl, const void *code, uint32_t size)
+{
+    uint8_t head[72], md[32];
+    o2n_memcpy(head, ctl, sizeof(head));
+    o2n_memset(head + 48, 0, 4);
+    O2nSha256 h;
+    o2n_sha256_init(&h);
+    o2n_sha256_update(&h, head, sizeof(head));
+    o2n_sha256_update(&h, code, size);
+    o2n_sha256_final(&h, md);
+    uint64_t key = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        key = key << 8 | md[i];
+    }
+    return key;
+}
+
+typedef struct {
+    uint8_t digest[32];
+    uint64_t key;
+} O2nShaderIdentity;
+
+static inline uint64_t o2n_shader_lookup(const O2nShaderIdentity *index, uint32_t count,
+                                         const uint8_t digest[32])
+{
+    uint32_t lo = 0, hi = count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (o2n_memcmp(index[mid].digest, digest, 32) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == count || o2n_memcmp(index[lo].digest, digest, 32) ||
+        (lo + 1 < count && !o2n_memcmp(index[lo + 1].digest, digest, 32))) {
+        return 0;
+    }
+    return index[lo].key;
+}

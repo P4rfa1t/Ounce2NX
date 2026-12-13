@@ -1,0 +1,33 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <deko3d.h>
+
+/* Slot zero is an explicit unbind. A later partial shader bind leaves every
+   stage outside its mask untouched, so disable live optional stages here,
+   before bind_program returns without a program to load. deko3d cannot
+   disable vertex. draw_ready rejects draws with no vertex program. */
+static inline void o2n_nvn_program_slots(DkCmdBuf cb, uint32_t mask, uint32_t slot,
+                                         uint32_t *slots, uint8_t *over, uint8_t *gs_off)
+{
+    uint32_t disable = 0;
+    for (unsigned st = 0; st < DkStage_MaxGraphics; st++) {
+        uint32_t bit = 1u << st;
+        if (mask & bit) {
+            if (!slot && slots[st] && st != DkStage_Vertex) {
+                disable |= bit;
+            }
+            slots[st] = slot;
+            over[st] = 0;
+        }
+    }
+    if (!slot && (mask & DkStageFlag_Geometry) && *gs_off) {
+        /* A folded draw already disabled geometry. Cancel its restore. */
+        disable &= ~DkStageFlag_Geometry;
+        *gs_off = 0;
+    }
+    if (disable) {
+        dkCmdBufBindShaders(cb, disable, NULL, 0);
+    }
+}

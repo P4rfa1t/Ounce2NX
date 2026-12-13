@@ -110,6 +110,7 @@ typedef struct {
     /* Library applet log: a storage access's offset and its first buffer. */
     uint64_t buf_off, buf_addr, buf_size;
     /* IAudioRenderer update buffers, read again after a successful reply. */
+    bool aud_stage, aud_refused;
     uint64_t aud_in, aud_in_size, aud_out, aud_out_size;
     /* Scratch memory the request names in place of a game buffer (an album
        picture made smaller), freed by o2n_ipc_end. */
@@ -216,6 +217,7 @@ void o2n_ipc_set_scratch(void *(*alloc)(size_t align, size_t size), void (*relea
 void o2n_ipc_set_commit(uint32_t (*fn)(uint64_t addr, uint64_t size));
 void o2n_ipc_set_uncommitted(uint64_t (*fn)(uint64_t addr, uint64_t size));
 void o2n_ipc_audio_status(bool final);
+void o2n_ipc_audio_allocator(void *(*alloc)(size_t), bool (*release)(void *));
 /* A 1920x1080 RGBA8 picture (rows of 1920 x 4 bytes) as 1280x720 (rows of
    1280 x 4 bytes): each output pixel is the rounded area average of the
    input pixels it covers. Calls nothing. */

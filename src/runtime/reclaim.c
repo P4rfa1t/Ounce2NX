@@ -504,6 +504,13 @@ static void prescan(uint64_t want)
 
 static void log_scan(void)
 {
+    if (g_o2n_gfx.diagnostics) {
+        uint64_t covered = g_own.read + g_own.pooled + g_own.out;
+        O2N_INFO("memory reclaim: own scan_budget %lu KiB scan_covered %lu KiB including "
+                 "skips, actually_reclaimed %lu KiB (last pass, all sources)",
+                 (unsigned long)((RECLAIM_SCAN_CHUNKS * OWN_CHUNK) >> 10),
+                 (unsigned long)(covered >> 10), (unsigned long)(g_last_got >> 10));
+    }
     O2N_INFO("memory reclaim: last scan read %lu chunks (%lu in NVN pools passed over; %lu pages "
              "not mapped or not readable, %lu memory queries): %lu MiB in all-zero pages, %lu "
              "MiB of them in %u runs of %u pages or more (wanted %lu MiB)",

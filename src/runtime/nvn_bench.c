@@ -66,6 +66,7 @@
 #include <deko3d.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "nvn_priv.h"
@@ -849,6 +850,35 @@ static void fetch_bench(DkDevice dev)
             uint64_t a = rep[k * 4u + 1u], e = rep[k * 4u + 3u];
             have = have && a && e > a;
             ns[rows] = have ? ticks_ns(e - a) : 0;
+        }
+        /* Compare both paths against the same CPU reference. Recreate the
+           list rather than reading the uncached input block in a loop. */
+        uint32_t seed = 12345, bad[2] = {0};
+        uint16_t *indices = malloc(FB_N * sizeof(*indices));
+        if (indices) {
+            for (unsigned i = 0; i < FB_N; i++) {
+                seed = seed * 1103515245u + 12345u;
+                indices[i] = (seed >> 8) % (FB_N / 2u);
+            }
+            for (unsigned gidx = 0; gidx < FB_GROUPS; gidx += 17) {
+                for (unsigned lane = 0; lane < 64; lane += 7) {
+                    unsigned base = gidx * 64 + lane * spread[sp];
+                    float ref[4] = {0};
+                    for (unsigned j = 0; j < 64; j++) {
+                        unsigned t = 2u * indices[(base + j) % FB_N];
+                        for (unsigned c = 0; c < 4; c++) {
+                            ref[c] += ((t * (7 + 6 * c)) & 255) * (((t + 1) * 7) & 255) / 65536.f;
+                        }
+                    }
+                    for (unsigned row = 0; row < 2; row++) {
+                        size_t off = (sp * 2 + row) * FB_OUT + (gidx * 64 + lane) * 16;
+                        bad[row] += memcmp(d + FB_OUTS + off, ref, sizeof(ref)) != 0;
+                    }
+                }
+            }
+            free(indices);
+            O2N_INFO("gfx bench: texel fetch CPU reference spread %d: buffer %u rows %u mismatches",
+                     spread[sp], bad[0], bad[1]);
         }
         bool same = !memcmp(d + FB_OUTS + sp * 2u * FB_OUT, d + FB_OUTS + (sp * 2u + 1u) * FB_OUT,
                             FB_OUT);

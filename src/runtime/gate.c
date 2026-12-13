@@ -14,6 +14,8 @@
 #include "gate_affinity.h"
 #include "o2n/config.h"
 #include "o2n/ipc.h"
+#include "o2n/video_mem.h"
+#include "o2n/gfx.h"
 #include "o2n/log.h"
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
@@ -202,8 +204,14 @@ void o2n_gate_reset(void)
 static uint64_t raw_info(uint32_t id);
 static uint64_t phys_free(void);
 
+static void *audio_alloc(size_t bytes)
+{
+    return o2n_gb_phys_fits(phys_free(), bytes) ? o2n_video_mem_alloc(bytes) : NULL;
+}
+
 void o2n_gate_lazy_setup(uint64_t base, uint64_t cap, uint64_t heap, uint64_t alias)
 {
+    o2n_ipc_audio_allocator(audio_alloc, o2n_video_mem_free);
     g_o2n_gate.lazy_base = base;
     g_o2n_gate.lazy_cap = cap;
     g_o2n_gate.lazy_alias = alias;
@@ -1310,6 +1318,10 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
     return rc;
 }
 
+/* Successful logical additions by requested size. Faults and give-backs
+   also change net backing, independently of these map calls. */
+static uint64_t g_phys_added[4];
+
 /* Serialize admission and bookkeeping with other physical SVCs and
    give-back remaps. Drop the lock before asking the supervisor for memory. */
 static uint32_t phys_try(uint32_t n, const uint64_t *in, PhysChange *change, uint64_t *now)
@@ -1324,6 +1336,11 @@ static uint32_t phys_try(uint32_t n, const uint64_t *in, PhysChange *change, uin
             __atomic_store_n(&p->peak, *now, __ATOMIC_RELAXED);
         }
         __atomic_add_fetch(&p->maps, 1, __ATOMIC_RELAXED);
+        if (g_o2n_gfx.diagnostics) {
+            uint32_t bin = in[1] < 65536 ? 0 : in[1] < (1u << 20) ? 1 :
+                           in[1] < (4u << 20) ? 2 : 3;
+            __atomic_add_fetch(&g_phys_added[bin], change->changed, __ATOMIC_RELAXED);
+        }
     } else if (n == 0x2D) {
         uint64_t cur = __atomic_load_n(&p->mapped, __ATOMIC_RELAXED);
         __atomic_store_n(&p->mapped, cur > change->changed ? cur - change->changed : 0,
@@ -1420,6 +1437,23 @@ void o2n_gate_phys_status(bool final)
              unmaps = __atomic_load_n(&p->unmaps, __ATOMIC_RELAXED),
              failed = __atomic_load_n(&p->failed, __ATOMIC_RELAXED);
     uint64_t calls = maps + unmaps + failed;
+    if (g_o2n_gfx.diagnostics) {
+        static int64_t prev_logical, prev_backing;
+        int64_t logical = (int64_t)__atomic_load_n(&p->mapped, __ATOMIC_RELAXED);
+        int64_t backing = logical - (int64_t)__atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED);
+        if (final || logical != prev_logical || backing != prev_backing || calls != last) {
+            unsigned long kib[4];
+            for (unsigned i = 0; i < 4; i++) {
+                kib[i] = __atomic_exchange_n(&g_phys_added[i], 0, __ATOMIC_RELAXED) >> 10;
+            }
+            O2N_INFO("game memory: interval KiB logical %ld backing %ld, added by request "
+                     "<64K/<1M/<4M/4M+ %lu/%lu/%lu/%lu",
+                     (long)((logical - prev_logical) / 1024),
+                     (long)((backing - prev_backing) / 1024), kib[0], kib[1], kib[2], kib[3]);
+            prev_logical = logical;
+            prev_backing = backing;
+        }
+    }
     if (calls == 0 || (!final && calls == last)) {
         return;
     }
@@ -1480,8 +1514,70 @@ static void ipc_active(Inflight *e)
     }
 }
 
+/* Keep this independent of verbose tracing and its per-object statistics. */
+static void ipc_failure(const O2nIpcCall *c, uint64_t caller)
+{
+    static uint64_t seen[8];
+    if (!c->result || !c->parsed ||
+        (c->req.type == 2 && c->result == O2N_IPC_KERNEL_SESSION_CLOSED)) {
+        return;
+    }
+    uint64_t key = c->req.cmd;
+    for (const char *p = c->name; *p; p++) {
+        key = key * 1099511628211ull ^ (uint8_t)*p;
+    }
+    key = (key * 1099511628211ull ^ c->result) | (1ull << 63);
+    for (unsigned i = 0; i < 8; i++) {
+        uint64_t old = 0;
+        if (__atomic_compare_exchange_n(&seen[i], &old, key, false, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED)) {
+            char where[48];
+            o2n_gate_describe(caller, where, sizeof(where));
+            O2N_INFO("ipc: %s cmd %u failed 0x%x caller %s", c->name, c->req.cmd, c->result, where);
+            break;
+        }
+        if (old == key) {
+            break;
+        }
+    }
+}
+
+static uint32_t g_thread_probe;
+
+void o2n_gate_probe_threads(void)
+{
+    __atomic_store_n(&g_thread_probe, 6, __ATOMIC_RELEASE);
+}
+
+static void probe_thread(uint64_t caller, const char *entry, const uint64_t *in)
+{
+    uint32_t n = __atomic_load_n(&g_thread_probe, __ATOMIC_ACQUIRE);
+    if (!n || !__atomic_compare_exchange_n(&g_thread_probe, &n, n - 1, false,
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        return;
+    }
+    char where[48], fn[48] = "unknown";
+    o2n_gate_describe(caller, where, sizeof(where));
+    /* SDK trampoline loads the stack pair, then calls *(top - 32).
+       Verify the signature and SVC stack before interpreting ThreadType. */
+    uint64_t pc = in[1], arg = in[2];
+    const uint8_t *code = (const uint8_t *)(uintptr_t)pc;
+    const uint8_t *desc = (const uint8_t *)(uintptr_t)arg;
+    if (pc && arg && !(arg & 7) && o2n_gate_readable(pc, 0x58) &&
+        o2n_rd64(code + 0x48) == 0x8b080128a9452668ull &&
+        o2n_rd64(code + 0x50) == 0xd63f0100f85e0108ull && o2n_gate_readable(arg, 0x70)) {
+        uint64_t base = o2n_rd64(desc + 0x50), size = o2n_rd64(desc + 0x58);
+        uint64_t target = o2n_rd64(desc + 0x68);
+        if (size >= 32 && base <= UINT64_MAX - size && base + size - 32 == in[3] &&
+            target && !(target & 3) && o2n_gate_readable(target, 4)) {
+            o2n_gate_describe(target, fn, sizeof(fn));
+        }
+    }
+    O2N_INFO("black loop: CreateThread caller %s entry %s callback %s", where, entry, fn);
+}
+
 static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, size_t cap,
-                         uint64_t site, uint64_t game_fp, Inflight *e)
+                         uint64_t site, uint64_t caller, uint64_t game_fp, Inflight *e)
 {
     if (g_o2n_gate.lazy) {
         uint32_t rc = lazy_ipc(svc, msg, cap, svc == 0x22);
@@ -1515,6 +1611,7 @@ static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, 
         o2n_svc_invoke(r, svc);
     }
     o2n_ipc_end(&c, (uint32_t)r[0], msg, cap, g_o2n_gate.ipc_trace);
+    ipc_failure(&c, caller);
     retry_check(&c, site, game_fp);
 }
 
@@ -1734,6 +1831,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         __atomic_fetch_add(&g_o2n_gate_stats.threads_created, 1, __ATOMIC_RELAXED);
         char entry[48];
         o2n_gate_describe(in[1], entry, sizeof(entry));
+        probe_thread(caller_of(f), entry, in);
         u64 tid = 0;
         const char *how = core >= 3 ? " (folded)" : "";
         if (r[0] == 0) {
@@ -1903,11 +2001,11 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
     }
     case 0x21: /* SendSyncRequest */
         send_request(r, 0x21, (uint32_t)r[0], (void *)(uintptr_t)tls_base(), 0x100, site_of(f),
-                     game_fp, e);
+                     caller_of(f), game_fp, e);
         break;
     case 0x22: /* SendSyncRequestWithUserBuffer */
         send_request(r, 0x22, (uint32_t)r[2], (void *)(uintptr_t)r[0], (size_t)r[1],
-                     site_of(f), game_fp, e);
+                     site_of(f), caller_of(f), game_fp, e);
         break;
     case 0x23: { /* SendAsyncRequestWithUserBuffer: response arrives later */
         char name[O2N_IPC_NAME_MAX];
@@ -2020,7 +2118,15 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         break;
     case 0x2C: /* MapPhysicalMemory(addr, size) */
     case 0x2D: /* UnmapPhysicalMemory(addr, size) */
-        phys_call(n, in, r, site_of(f));
+        if (n == 0x2D) {
+            r[0] = o2n_nvn_unmap_begin(in[0], in[1]);
+            if (!r[0]) {
+                phys_call(n, in, r, site_of(f));
+            }
+            o2n_nvn_unmap_end();
+        } else {
+            phys_call(n, in, r, site_of(f));
+        }
         break;
     case 0x74: /* MapProcessMemory(dst, process, src, size) */
     case 0x77: /* MapProcessCodeMemory(process, dst, src, size) */

@@ -252,12 +252,16 @@ static const Info g_info[] = {
     {0x29, 1},                               /* SUPPORTS_STENCIL8_FORMAT */
     {0x2A, 1},                               /* SUPPORTS_ASTC_FORMATS */
     {0x2C, 16},                              /* MAX_TEXTURE_LEVELS */
+    {0x2D, 2048},  /* MAX_TEXTURE_LAYERS */
     {0x35, 4},                               /* INDIRECT_DISPATCH_ALIGNMENT */
     {0x36, 32},                              /* ZCULL_SAVE_RESTORE_ALIGNMENT */
     {0x38, DK_IMAGE_LINEAR_STRIDE_ALIGNMENT}, /* LINEAR_TEXTURE_STRIDE_ALIGNMENT */
     {0x39, 128},                             /* LINEAR_RENDER_TARGET_STRIDE_ALIGNMENT */
     {0x3C, 4},                               /* UNIFORM_BUFFER_UPDATE_ALIGNMENT */
+    {0x3D, 16384}, /* MAX_TEXTURE_SIZE */
+    {0x40, 16384}, /* MAX_CUBE_MAP_TEXTURE_SIZE */
     {0x46, 5},                               /* MAX_PRESENT_INTERVAL */
+    {0x4B, 0},     /* SUPPORTS_IMAGES_USING_TEXTURE_HANDLES */
     {0x4E, 2048},                            /* SHADER_CODE_MEMORY_POOL_PADDING_SIZE */
     {0x4F, 32},                              /* MAX_PATCH_SIZE */
     {0x50, 4096},                            /* QUEUE_COMMAND_MEMORY_GRANULARITY */

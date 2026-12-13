@@ -338,6 +338,212 @@ static void check_dsp_pool(uint32_t revision, uint32_t output_revision, uint32_t
         : "skipped descriptor 1, revision 1, bounds 1, sections 1, lock 0, capacity 0"));
 }
 
+#define MIB (1u << 20)
+static _Alignas(4096) uint8_t guest[32 * MIB], compact[8 * MIB];
+static unsigned allocated, released, direct;
+static Message staged_msg;
+static O2nIpcCall staged_call;
+
+static void *stage_alloc(size_t bytes)
+{
+    assert(bytes == sizeof(compact) && allocated++ == released);
+    return compact;
+}
+
+static bool stage_free(void *p)
+{
+    assert(p == compact && ++released == allocated);
+    return true;
+}
+
+static bool stage_read(uint64_t addr, uint64_t size)
+{
+    return audio_readable(addr, size) ||
+           (size <= sizeof(guest) && addr - (uintptr_t)guest <= sizeof(guest) - size);
+}
+
+static uint32_t stage_commit(uint64_t addr, uint64_t size)
+{
+    assert(stage_read(addr, size));
+    direct += size == sizeof(guest);
+    return 0;
+}
+
+static uint64_t stage_missing(uint64_t addr, uint64_t size)
+{
+    assert(addr == (uintptr_t)guest && size == sizeof(guest));
+    return size;
+}
+
+static void stage_send(void)
+{
+    Message *m = &staged_msg;
+    request(*m, 4 | (1u << 20) | (1u << 24), 4, 0);
+    memmove(*m + 32, *m + 16, 16);
+    map_descriptor(*m + 8, (uintptr_t)update_in, sizeof(update_in));
+    map_descriptor(*m + 20, (uintptr_t)update_out, sizeof(update_out));
+    begin(&staged_call, UNRELATED, *m, sizeof(*m));
+    assert(!staged_call.aud_refused);
+}
+
+static void stage_reply(uint32_t state, uint32_t spare, uint32_t rc)
+{
+    o2n_wr32(update_out + 0x40, state);
+    o2n_wr32(update_out + 0x50, spare);
+    handle_reply(staged_msg, 0, false);
+    o2n_ipc_end(&staged_call, rc, staged_msg, sizeof(staged_msg), O2N_TRACE_OFF);
+    assert(o2n_rd64(update_in + 0x50) == (uintptr_t)guest);
+    assert(o2n_rd64(update_in + 0x58) == sizeof(guest));
+    assert(!o2n_rd64(update_in + 0x70));
+}
+
+static void slice(uint8_t *field, unsigned off, unsigned len)
+{
+    o2n_wr64(field, (uintptr_t)guest + off);
+    o2n_wr64(field + 8, len);
+}
+
+static void check_stage(uint32_t rev, unsigned shift)
+{
+    o2n_ipc_reset();
+    o2n_ipc_name_handle(UNRELATED, "audren:u:0");
+    o2n_ipc_set_readable(stage_read);
+    o2n_ipc_set_writable(stage_read);
+    o2n_ipc_set_commit(stage_commit);
+    o2n_ipc_set_uncommitted(stage_missing);
+    o2n_ipc_audio_allocator(stage_alloc, stage_free);
+    memset(update_in, 0, sizeof(update_in));
+    memset(update_out, 0, sizeof(update_out));
+    direct = 0;
+    o2n_wr32(update_in, rev);
+    o2n_wr32(update_in + 4, 16);
+    o2n_wr32(update_in + 8, 64);
+    o2n_wr32(update_in + 12, 0x170 + shift);
+    o2n_wr32(update_in + 0x3c, sizeof(update_in));
+    o2n_wr32(update_in + 0x40, rev);
+    slice(update_in + 0x50, 0, sizeof(guest));
+    o2n_wr32(update_in + 0x60, 4);
+    o2n_wr32(update_out, REV_15);
+    o2n_wr32(update_out + 8, 32);
+    o2n_wr32(update_out + 12, 16);
+    o2n_wr32(update_out + 0x3c, sizeof(update_out));
+    stage_send();
+    assert(o2n_rd64(update_in + 0x50) == (uintptr_t)compact);
+    assert(o2n_rd64(update_in + 0x58) == sizeof(compact) && !direct);
+    stage_reply(5, 0, 0);
+    o2n_wr32(update_in + 0x60, 5);
+
+    uint8_t *v = update_in + 0x90, *w = v + 0x60 + shift, *loop = w + 3 * 0x38;
+    v[9] = 1;
+    v[11] = 6;
+    o2n_wr32(v + 0x3c + shift, 2);
+    o2n_wr32(v + 0x40 + shift, 3);
+    slice(v + 0x48 + shift, 64, 32);
+    slice(loop, 128, 1024);
+    slice(loop + 32, 32, 6);
+    loop[24] = 1;
+    slice(w, 128, 1024);
+    memset(guest, 42, 2048);
+    stage_send();
+    uint64_t pin = o2n_rd64(loop);
+    assert(pin == o2n_rd64(w) && pin >= (uintptr_t)compact && pin < (uintptr_t)compact + 2048);
+    assert(*(uint8_t *)(uintptr_t)o2n_rd64(v + 0x48 + shift) == 42);
+    assert(o2n_rd64(loop + 32) != (uintptr_t)guest + 32);
+    assert(!memcmp((void *)(uintptr_t)pin, guest + 128, 1024));
+    stage_reply(0, 0, 0);
+    assert(o2n_rd64(w) == (uintptr_t)guest + 128 && o2n_rd64(loop + 32) == (uintptr_t)guest + 32);
+    loop[26] = 1;
+    v[10] = 2;
+    stage_send();
+    assert(o2n_rd64(loop) == pin);
+    stage_reply(0, 0, 0xd001);
+    assert(o2n_rd64(loop) == (uintptr_t)guest + 128);
+
+    /* Reuse the same source address for another voice slot while the
+       original sent loop is still queued. Each must keep its own bytes. */
+    guest[128] = 77;
+    stage_send();
+    uint64_t replacement = o2n_rd64(w);
+    assert(replacement != pin && *(uint8_t *)(uintptr_t)replacement == 77);
+    assert(o2n_rd64(loop) == pin && *(uint8_t *)(uintptr_t)pin == 42);
+    stage_reply(0, 0, 0);
+    w[26] = 1;
+    stage_send();
+    assert(o2n_rd64(w) == replacement && o2n_rd64(loop) == pin);
+    stage_reply(0, 0, 0);
+    w[26] = 0;
+
+    /* Churn more than the entire arena. The paused loop must survive
+       replacement of the least recently used streaming slices. */
+    uint64_t first = 0;
+    for (unsigned i = 1; i <= 8; i++) {
+        slice(w, i * 3 * MIB, 3 * MIB);
+        guest[i * 3 * MIB] = (uint8_t)i;
+        stage_send();
+        assert(o2n_rd64(loop) == pin && *(uint8_t *)(uintptr_t)pin == 42);
+        uint64_t addr = o2n_rd64(w);
+        assert(*(uint8_t *)(uintptr_t)addr == i);
+        if (i == 1) {
+            first = addr;
+        }
+        if (i == 3) {
+            /* The older 1 KiB replacement abuts the first 3 MiB
+               slice. First-fit coalesces the two holes on eviction. */
+            assert(addr == replacement && addr + 1024 == first);
+            assert(*(uint8_t *)(uintptr_t)first == guest[i * 3 * MIB + 1024]);
+        }
+        stage_reply(0, 0, 0);
+    }
+    assert(!direct);
+    v[11] = 2;
+    slice(w, MIB, sizeof(compact) + 1);
+    stage_send();
+    assert(direct == 1 && o2n_rd64(loop) == (uintptr_t)guest + 128);
+    assert(o2n_rd64(update_in + 0x70) == (uintptr_t)guest && o2n_rd32(update_in + 0x80) == 4);
+    stage_reply(0, 5, 0);
+    assert(!o2n_rd32(update_out + 0x50));
+    o2n_wr32(update_in + 0x60, 2);
+    stage_send();
+    assert(o2n_rd32(update_in + 0x80) == 2);
+    stage_reply(3, 0, 0);
+    assert(!o2n_rd32(update_out + 0x40) && allocated > released);
+    stage_send();
+    stage_reply(0, 3, 0);
+    assert(o2n_rd32(update_out + 0x40) == 3 && allocated == released);
+
+    /* A normal detach needs no spare. An occupied spare cannot be
+       hijacked to satisfy an unrelated unsupported splitter update. */
+    o2n_wr32(update_in + 0x60, 4);
+    v[9] = 0;
+    stage_send();
+    stage_reply(5, 0, 0);
+    o2n_wr32(update_in + 0x60, 5);
+    o2n_wr32(update_in + 0x80, 5);
+    o2n_wr32(update_in + 36, 16);
+    request(staged_msg, 4 | (1u << 20) | (1u << 24), 4, 0);
+    memmove(staged_msg + 32, staged_msg + 16, 16);
+    map_descriptor(staged_msg + 8, (uintptr_t)update_in, sizeof(update_in));
+    map_descriptor(staged_msg + 20, (uintptr_t)update_out, sizeof(update_out));
+    begin(&staged_call, UNRELATED, staged_msg, sizeof(staged_msg));
+    assert(staged_call.aud_refused && local(&staged_call, staged_msg, sizeof(staged_msg)));
+    assert(staged_call.local_kernel_rc && direct == 1);
+    stage_reply(0, 0, staged_call.local_kernel_rc);
+    o2n_wr32(update_in + 36, 0);
+    o2n_wr32(update_in + 0x80, 0);
+    o2n_wr32(update_in + 0x60, 2);
+    stage_send();
+    stage_reply(3, 0, 0);
+    assert(allocated == released);
+
+    /* An auxiliary destination cannot use a read-only staged snapshot. */
+    o2n_wr32(update_in + 0x60, 4);
+    v[9] = 0;
+    slice(update_in + sizeof(update_in) - 16, 4096, 64);
+    stage_send();
+    assert(direct == 2 && allocated == released);
+    stage_reply(5, 0, 0);
+}
+
 int main(void)
 {
     o2n_ipc_reset();
@@ -373,5 +579,7 @@ int main(void)
     check_passthrough(OTHER_DEVICE, msg, sizeof(msg));
     check_dsp_pool(REV_6, REV_6, 0x170);
     check_dsp_pool(REv_AT, REV_15, 0x188);
+    check_stage(REV_6, 0);
+    check_stage(REv_AT, 0x18);
     return 0;
 }

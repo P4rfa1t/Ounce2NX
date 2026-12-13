@@ -403,8 +403,22 @@ static void finalized_pool(void)
     assert(!o2n_gb_keep(&keep, &gb, BASE, 2 * CHUNK, fake_hash));
 }
 
+static uint32_t residency_query(uint64_t addr, uint64_t *end, bool *resident)
+{
+    *end = addr < 3 * PAGE ? 3 * PAGE : addr < 5 * PAGE ? 5 * PAGE : 12 * PAGE;
+    *resident = addr < 3 * PAGE || addr >= 5 * PAGE;
+    return addr == 13 * PAGE;
+}
+
 int main(void)
 {
+    uint64_t pages = 99;
+    assert(o2n_gb_resident_pages(PAGE, 7 * PAGE, residency_query, &pages) && pages == 5);
+    assert(!o2n_gb_resident_pages(1, PAGE, residency_query, &pages));
+    assert(!o2n_gb_resident_pages(12 * PAGE, PAGE, residency_query, &pages));
+    assert(!o2n_gb_resident_pages(13 * PAGE, PAGE, residency_query, &pages));
+    assert(!o2n_gb_resident_pages(UINT64_MAX - PAGE + 1, PAGE, residency_query, &pages));
+    assert(pages == 5);
     reset();
     plan_ranges();
     reset();

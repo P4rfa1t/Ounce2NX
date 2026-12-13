@@ -3,43 +3,39 @@
 
 #include "romfs_ahead.h"
 
-#define READ 4096u
+#define PAGE O2N_ROMFS_AHEAD_SMALL
+
+static O2nRomfsAhead cache;
+
+static O2nRomfsReadPlan read_page(uint32_t chunk, uint64_t off)
+{
+    O2nRomfsReadPlan p = o2n_romfs_ahead_plan(&cache, chunk, off, PAGE * 4 - off, 16384);
+    if (p.refill) {
+        cache.pages[p.slot].stamp = ++cache.clock;
+    }
+    return p;
+}
 
 int main(void)
 {
-    O2nRomfsAhead state = {0};
-    O2nRomfsReadPlan plan = o2n_romfs_ahead_plan(&state, 0, 0, 1u << 20, READ);
-    assert(plan.size == READ && !plan.hit && !plan.refill);
-    plan = o2n_romfs_ahead_plan(&state, 0, READ, (1u << 20) - READ, READ);
-    assert(!plan.hit && plan.refill == O2N_ROMFS_AHEAD_CAP);
-    state.start = READ;
-    state.buffered = plan.refill;
-    plan = o2n_romfs_ahead_plan(&state, 0, 2 * READ, (1u << 20) - 2 * READ, READ);
-    assert(plan.hit && plan.skip == READ && !plan.refill);
-    plan = o2n_romfs_ahead_plan(&state, 0, READ, (1u << 20) - READ, READ);
-    assert(!plan.hit && !plan.refill && !state.buffered); /* seek inside the window */
-    plan = o2n_romfs_ahead_plan(&state, 0, 2 * READ, 1u << 20, O2N_ROMFS_AHEAD_SMALL + 1);
-    assert(!plan.hit && !plan.refill && !state.sequential);
-
-    const uint64_t end = 1u << 21;
-    plan = o2n_romfs_ahead_plan(&state, 0, end - 2 * READ - 17, 2 * READ + 17, READ);
-    assert(!plan.hit && !plan.refill);
-    plan = o2n_romfs_ahead_plan(&state, 0, end - READ - 17, READ + 17, READ);
-    assert(plan.refill == READ + 17); /* never fetch beyond the chunk */
-    state.start = end - READ - 17;
-    state.buffered = plan.refill;
-    plan = o2n_romfs_ahead_plan(&state, 0, end - 17, 17, READ);
-    assert(plan.hit && plan.size == 17 && plan.skip == READ);
-    plan = o2n_romfs_ahead_plan(&state, 1, 0, 2 * READ, READ - 17);
-    assert(!plan.hit && !plan.refill && plan.size == READ - 17);
-    plan = o2n_romfs_ahead_plan(&state, 1, READ - 17, READ + 17, READ);
-    assert(!plan.hit && plan.refill == READ + 17);
-    /* A short speculative read could only cache the bytes actually returned. */
-    state.start = READ - 17;
-    state.buffered = READ + 8;
-    plan = o2n_romfs_ahead_plan(&state, 1, 2 * READ - 17, 17, READ);
-    assert(!plan.hit && !plan.refill && plan.size == 17);
-    plan = o2n_romfs_ahead_plan(&state, 1, 2 * READ, 0, READ);
-    assert(!plan.hit && !plan.refill && !plan.size && !state.sequential);
+    for (unsigned i = 0; i < O2N_RA_PAGES; i++) {
+        assert(read_page(i, 0).refill == PAGE);
+    }
+    assert(read_page(0, 16384).hit);
+    assert(read_page(3, 0).hit);
+    uint64_t clock = cache.clock;
+    assert(o2n_romfs_ahead_plan(&cache, 8, 0, 12, PAGE + 1).reason == O2N_RA_LARGE);
+    assert(cache.clock == clock);
+    assert(read_page(16, 0).refill == PAGE);
+    assert(read_page(0, 0).hit);
+    assert(!read_page(1, 0).hit);
+    O2nRomfsReadPlan p = read_page(0, PAGE - 3);
+    assert(p.hit && p.size == 3 && p.skip == PAGE - 3);
+    assert(read_page(0, PAGE).refill == PAGE);
+    p = o2n_romfs_ahead_plan(&cache, 18, PAGE + 12, 7, 32);
+    assert(p.size == 7 && p.refill == 19 && p.skip == 12);
+    /* No publication on short refill. */
+    assert(!o2n_romfs_ahead_plan(&cache, 18, PAGE + 12, 7, 32).hit);
+    assert(read_page(19, 0).refill == PAGE);
     return 0;
 }

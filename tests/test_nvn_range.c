@@ -255,6 +255,39 @@ static void coalesced_retirement(void)
     assert(o2n_nvn_range_unused(users)); /* eligible for the usual idle-fence retirement */
 }
 
+static void backed_premap(void)
+{
+    ResidentRuns runs = {{0, CHUNK}, {CHUNK, 2 * CHUNK}};
+    assert(o2n_nvn_premap_backed(2 * CHUNK, resident_run, &runs));
+    runs.tail.lo += 4096;
+    assert(!o2n_nvn_premap_backed(2 * CHUNK, resident_run, &runs));
+    runs.tail.lo = CHUNK;
+    runs.tail.hi -= 4096;
+    assert(!o2n_nvn_premap_backed(2 * CHUNK, resident_run, &runs));
+    assert(!o2n_nvn_premap_candidate(0x24, UINT64_MAX - 4095, 4096, CHUNK));
+
+    O2nPremapPins pins = {0};
+    for (unsigned full = 0; full < 2; full++) {
+        unsigned a = o2n_nvn_pin(&pins, BASE, 2 * CHUNK);
+        unsigned b = o2n_nvn_pin(&pins, BASE + 2 * CHUNK, CHUNK);
+        assert(a != b && b < O2N_NVN_PREMAP_COUNT);
+        assert(o2n_nvn_pinned(&pins, BASE, 4096));
+        assert(!o2n_nvn_pinned(&pins, BASE - CHUNK, CHUNK));
+        pins.unmapping++;
+        assert(o2n_nvn_pin(&pins, BASE, CHUNK) == O2N_NVN_PREMAP_COUNT);
+        uint64_t addr = full ? BASE : BASE + CHUNK;
+        uint64_t size = full ? 2 * CHUNK : 4096;
+        assert(o2n_nvn_pinned(&pins, addr, size));
+        /* Even a partial unmap retires the entire speculative block. */
+        o2n_nvn_unpin(&pins, a);
+        assert(!o2n_nvn_pinned(&pins, BASE, 2 * CHUNK));
+        assert(o2n_nvn_pinned(&pins, BASE + 2 * CHUNK, 4096));
+        pins.unmapping--;
+        o2n_nvn_unpin(&pins, b);
+        assert(!o2n_nvn_pinned(&pins, BASE, 3 * CHUNK));
+    }
+}
+
 static void whole_pool_premap(void)
 {
     const uint64_t cap = 512u << 10;
@@ -267,13 +300,17 @@ static void whole_pool_premap(void)
     O2nNvnPremapBudget budget = {0};
     assert(!o2n_nvn_premap_begin(&budget, 1, 0, true));
     assert(budget.attempts == 0);
+    assert(o2n_nvn_premap_limit(&budget, O2N_NVN_PREMAP_COUNT) == O2N_PM_PENDING);
+    assert(o2n_nvn_premap_limit(&budget, 0) == O2N_PM_COUNT);
     assert(!o2n_nvn_premap_begin(&budget, 1, O2N_NVN_PREMAP_COUNT, false));
     for (uint32_t i = 0; i < O2N_NVN_PREMAP_COUNT; i++) {
         assert(o2n_nvn_premap_begin(&budget, 1, 0, false));
     }
     assert(!o2n_nvn_premap_begin(&budget, 1, 0, false));
+    assert(o2n_nvn_premap_limit(&budget, 0) == O2N_PM_ATTEMPTS);
     assert(o2n_nvn_premap_begin(&budget, 2, 0, false));
     budget.ns = O2N_NVN_PREMAP_NS;
+    assert(o2n_nvn_premap_limit(&budget, 0) == O2N_PM_TIME);
     assert(!o2n_nvn_premap_begin(&budget, 2, 0, false));
     assert(o2n_nvn_premap_begin(&budget, 3, 0, false));
 
@@ -288,6 +325,11 @@ static void whole_pool_premap(void)
 
 int main(void)
 {
+    assert(o2n_nvn_premap_bucket(512u << 10) == O2N_PM_SMALL);
+    assert(o2n_nvn_premap_bucket(2u << 20) == O2N_PM_MEDIUM);
+    assert(o2n_nvn_premap_bucket(8u << 20) == O2N_PM_LARGE);
+    assert(o2n_nvn_premap_bucket((8u << 20) + 1) == O2N_PM_HUGE);
+    backed_premap();
     whole_pool_premap();
     cut_texture();
     pool_neighbors();

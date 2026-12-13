@@ -299,16 +299,9 @@ typedef struct {
    GPU needs memory behind every byte it maps, so only the windows that
    textures, buffers and descriptor pools use get mapped. lo and hi are pool
    offsets; a block can cover whole windows or just the backing chunks. */
-/* Shader code pools get no whole-pool block: the game's code never runs, so
-   their address only names shaders (o2n_nvn_gpu_to_cpu reads the code
-   through the CPU). It lies outside the GPU's 40-bit space, so it never
-   aliases real GPU memory, and every address the game is told in such a pool
-   (the pool's, its buffers') stays made up, since a shader's code address
-   may be one of its buffers'. A Switch 2 title also keeps data there:
-   buffers, texture and sampler descriptors, textures, events (Fast Fusion:
-   its texture descriptors; the GPU refused the made-up address, seen on
-   hardware). That data gets partial blocks, and a made-up address is moved
-   to them where it goes to the GPU (nvn.c data_addr). */
+/* Dedicated shader pools use names outside the GPU's 40-bit space. Mixed
+   compressible pools also store data pointers inside uniforms and expose
+   real buffer mappings. shader_storage accepts either kind of address. */
 #define NVN_SHADER_POOL_GPU(slot) ((1ull << 40) + ((uint64_t)(slot) << 32))
 #define NVN_SHADER_POOL_LO NVN_SHADER_POOL_GPU(1)
 #define NVN_SHADER_POOL_HI NVN_SHADER_POOL_GPU((uint64_t)NVN_MAX_POOLS + 1)
@@ -338,8 +331,9 @@ typedef struct {
     uint64_t size;
     DkMemBlock mb;   /* published whole-pool block */
     DkMemBlock premap; /* service-owned until first use; no address has escaped */
-    uint32_t premap_frame;
+    uint32_t premap_frame, premap_pin;
     uint32_t created_frame, last_texture_frame, last_draw_frame, finalize_frame;
+    uint32_t descriptor_writes[2]; /* texture/image registrations, never a liveness proof */
     uint32_t active_textures; /* large 0x21 pools, excluding retained finalized textures */
     bool lifecycle;
     uint64_t gpu;
@@ -666,6 +660,15 @@ typedef struct {
     uint16_t vp_set, sc_set, disp_scissors;
     bool disp_rebind, disp_conservative;
     DkRasterizerState rast;
+    /* Persistent target-zero state for the active frame probe. */
+    DkBufExtents diag_vb[16];
+    DkVtxBufferState diag_stream[16];
+    uint32_t diag_attr[DK_MAX_VERTEX_ATTRIBS], diag_nattr, diag_nstream, diag_mask;
+    DkColorState diag_color;
+    DkColorWriteState diag_write;
+    DkMultisampleState diag_ms;
+    DkBlendState blend0;
+    uint8_t mask0, blend_enable0;
     uint32_t rast_discard;
     uint8_t stencil_mask[2], stencil_ref[2], stencil_vmask[2];
     /* Per deko3d graphics stage: its shader needs more scratch than the queue. */
@@ -977,6 +980,7 @@ enum {
     NVN_POOL_BLOCK_DESTROY = 1,
     NVN_POOL_BLOCK_INIT,
     NVN_POOL_BLOCK_PREMAP,
+    NVN_POOL_BLOCK_INVALIDATE,
 };
 
 enum {
@@ -1220,9 +1224,7 @@ void o2n_nvn_nocpu_pool_gone(uint32_t slot);
 /* Whether the chunk at addr was given back (o2n/giveback.h; any thread,
    atomics only). */
 bool o2n_nvn_gb_out(uint64_t addr);
-/* The CPU address of a GPU address inside a pool that has a memory block, or
-   NULL (nvn.c; any thread). */
-const uint8_t *o2n_nvn_gpu_to_cpu(uint64_t gpu, uint64_t size);
+bool o2n_nvn_publish_shader(const NvnCall *c, uint64_t key, bool may_drop);
 /* The data finalized pools left (nvn_dk.c, o2n/giveback.h O2nGbKeep) and
    memory given back with its data (keyed shader code, and kept data a
    reclaim needed). Whether the service thread notes a pool's data when the
@@ -1241,7 +1243,8 @@ uint64_t o2n_nvn_lost_zero(const uint8_t *p, uint64_t size);
    later (shader code, the levels a texture leaves out; game threads). */
 bool o2n_nvn_code_gone(uint64_t addr, uint64_t size);
 bool o2n_nvn_may_drop(uint64_t addr);
-bool o2n_nvn_premap_offer(void);
+extern O2nPremapPins g_nvn_pins;
+bool o2n_nvn_premap_offer(uint32_t flags, uint64_t base, uint64_t size);
 /* The shader key table: entries used, and inserts that found no room
    (nvn.c). */
 void o2n_nvn_shader_cache_stats(uint32_t *used, uint32_t *full);

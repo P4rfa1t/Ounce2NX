@@ -35,13 +35,15 @@ APP_TITLE   := Ounce2NX game runtime
 # Keep libnx's VI session from startup and open its window only on demand.
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
                  -Wl,--wrap=nvGpuChannelKickoff -Wl,--wrap=nvGpuChannelAppendEntry \
+                 -Wl,--wrap=nwindowQueueBuffer \
                  -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=__nx_win_init -Wl,--wrap=__nx_win_exit
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
 # graphics self-test's own shaders.
 SHADERS     := ../src/runtime/shaders
 # libvpx's decoder subset, built below as a static library of its own.
-FRONT_LIBS  := -lo2nvpx -ldeko3d -lm
+AVC_DIR     := $(TOPDIR)/../external/avc
+FRONT_LIBS  := -lo2nvpx -ldeko3d $(AVC_DIR)/lib/libavcodec.a $(AVC_DIR)/lib/libavutil.a -lm
 else
 $(error FRONT must be game; the settings app is scripts/build-settings.sh)
 endif
@@ -81,7 +83,9 @@ CFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES    := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES    := $(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
+export UP_VARIANTS := upcatroms_fsh.glsl upsmaawfast_fsh.glsl
 GLSLFILES   := $(foreach dir,$(SHADERS),$(notdir $(wildcard $(dir)/*.glsl)))
+GLSLFILES   += $(UP_VARIANTS)
 BINFILES    += $(GLSLFILES:.glsl=.dksh)
 # The upscale and scene AA tone-mapped variants (o2n/upscale.h): each
 # up*_fsh.glsl again with O2N_TM defined, as up*tm_fsh (rule below).
@@ -117,7 +121,10 @@ all: $(BUILD)
 # build ID (the NSO's module ID). A commit that leaves the runtime's code
 # alone then leaves its bytes alone, and the desktop app asks for no title
 # rebuild. scripts/runtime-build-id.sh lists each build ID with its commit.
-$(BUILD):
+$(AVC_DIR)/.built: $(TOPDIR)/../scripts/build-avc.sh
+	bash $<
+
+$(BUILD): $(AVC_DIR)/.built
 	@mkdir -p $@ $(dir $(OUTPUT))
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile FRONT=$(FRONT) O2N_INNER=1
 ifeq ($(FRONT),game)
@@ -185,7 +192,8 @@ libo2nvpx.a: $(VPX_OBJ)
 	@echo $(notdir $@)
 	@rm -f $@
 	@$(AR) rcs $@ $^
-$(OUTPUT).elf: libo2nvpx.a
+$(OUTPUT).elf: libo2nvpx.a $(AVC_DIR)/lib/libavcodec.a $(AVC_DIR)/lib/libavutil.a
+movie_avc.o: CFLAGS := -I$(AVC_DIR)/include $(CFLAGS)
 LIBPATHS   += -L$(CURDIR)
 movie_vpx.o vdec_vpx.o: CFLAGS += -I$(VPX_DIR) -I$(VPX_DIR)/config
 -include $(VPX_OBJ:.o=.d)
@@ -245,11 +253,12 @@ endif
 # texture instructions as the second of a pair, which miscompiles
 # texture-heavy shaders (docs/building.md). The runtime turns the upscalers
 # off when built without it (O2N_UAM_PATCHED). The fragment image-store
-# test uses the same compiler as the upscalers. The other self-test and
+# and texel-fetch tests use the same compiler as the upscalers. Other self-test and
 # bench shaders keep the stock uam they were checked with on the console.
 UAM := $(DEVKITPRO)/tools/bin/uam$(HOST_EXE)
 up%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
 imagestore%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
+benchfetch%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
 # Which uam that is ("o2n" or "stock") stays in the file uam-kind, written
 # only when it changes. Shaders that select the patched compiler and
 # nvn_upscale.o (which uses O2N_UAM_PATCHED) rebuild when it changes.
@@ -262,9 +271,16 @@ $(info Ounce2NX's uam is not built (make shader-tools): this runtime keeps its p
 endif
 UP_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*.glsl)))
 UP_DKSH += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*_fsh.glsl)))
+UP_DKSH += $(UP_VARIANTS:.glsl=.dksh) $(UP_VARIANTS:_fsh.glsl=tm_fsh.dksh)
 IMAGESTORE_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/imagestore*.glsl)))
-$(UP_DKSH) $(IMAGESTORE_DKSH) nvn_upscale.o: uam-kind
-$(UP_DKSH) $(IMAGESTORE_DKSH): $(O2N_UAM)
+PATCHED_DKSH := $(UP_DKSH) $(IMAGESTORE_DKSH) benchfetchbuf_csh.dksh benchfetchrow_csh.dksh
+$(PATCHED_DKSH) nvn_upscale.o: uam-kind
+$(PATCHED_DKSH): $(O2N_UAM)
+# Generate the filter variants before applying the usual tone-map rule.
+upcatroms_fsh.glsl: upcatrom_fsh.glsl
+	@{ head -n 1 $<; echo '#define O2N_CATROM_SHARP'; tail -n +2 $<; } > $@
+upsmaawfast_fsh.glsl: upsmaaw_fsh.glsl
+	@{ head -n 1 $<; echo '#define O2N_SMAA_FAST'; tail -n +2 $<; } > $@
 # A tone-mapped variant's source: the pass's, with O2N_TM defined after
 # its #version line. Kept in the build folder.
 .PRECIOUS: %tm_fsh.glsl

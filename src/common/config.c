@@ -637,6 +637,10 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
             cfg->video_capture = i == 1;
         } else if (strcmp(key, "diagnostics") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->diagnostics = i == 1;
+        } else if (strcmp(key, "diag_hold_frame") == 0 && parse_u64(val, &u) && u <= UINT32_MAX) {
+            cfg->diag_hold_frame = (uint32_t)u;
+        } else if (strcmp(key, "diag_ui_dst_alpha_bypass") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
+            cfg->diag_ui_dst_alpha_bypass = i == 1;
         } else if (strcmp(key, "draw_timing") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->draw_timing = i == 1;
         } else if (strcmp(key, "draw_dump_sticks") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
@@ -700,6 +704,8 @@ static bool config_write(FILE *f, const O2nConfig *cfg)
         ok &= fprintf(f, "fps_limit = off\n") >= 0;
     }
     ok &= fprintf(f, "diagnostics = %s\n", k_onoff[cfg->diagnostics ? 1 : 0]) >= 0;
+    ok &= fprintf(f, "diag_hold_frame = %u\n", (unsigned)cfg->diag_hold_frame) >= 0;
+    ok &= fprintf(f, "diag_ui_dst_alpha_bypass = %s\n", k_onoff[cfg->diag_ui_dst_alpha_bypass ? 1 : 0]) >= 0;
     ok &= fprintf(f, "draw_timing = %s\n", k_onoff[cfg->draw_timing ? 1 : 0]) >= 0;
     ok &= fprintf(f, "draw_dump_sticks = %s\n", k_onoff[cfg->draw_dump_sticks ? 1 : 0]) >= 0;
     for (uint32_t k = 0; k < cfg->option_count; k++) {
@@ -1129,6 +1135,17 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->gone_line = lineno;
                 gi->gone_key = (uint32_t)gone_index(key);
             }
+        } else if (strcmp(key, "diag_hold_frame") == 0 && parse_u64(val, &u) && u <= UINT32_MAX) {
+            gi->diag_hold_frame = (uint32_t)u;
+            gi->has_hold_frame = true;
+        } else if (strcmp(key, "diag_ui_bisect") == 0) {
+            gi->diag_ui_bisect = lookup(val, k_onoff, 2) == 1;
+        } else if (strcmp(key, "diag_ui_dst_alpha_bypass") == 0) {
+            int mode = lookup(val, k_onoff, 2);
+            if (mode >= 0) {
+                gi->has_ui_bypass = true;
+                gi->diag_ui_dst_alpha_bypass = mode == 1;
+            }
         } else if (strcmp(key, "handheld_clocks") == 0) {
             static const char *const k_clk[] = {"retail", "memory_1600", "system"};
             int c = lookup(val, k_clk, 3);
@@ -1458,10 +1475,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->option_bad_line = lineno;
             }
         } else if (strcmp(key, "scene_fxaa") == 0 || strcmp(key, "scene_smaa") == 0 ||
-                   strcmp(key, "scene_fxaa_console") == 0) {
+                   strcmp(key, "scene_fxaa_console") == 0 || strcmp(key, "scene_smaa_fast") == 0) {
             O2nAaMode aa = O2N_AA_FXAA;
             if (strcmp(key, "scene_smaa") == 0) {
                 aa = O2N_AA_SMAA;
+            } else if (strcmp(key, "scene_smaa_fast") == 0) {
+                aa = O2N_AA_SMAA_FAST;
             } else if (strcmp(key, "scene_fxaa_console") == 0) {
                 aa = O2N_AA_FXAA_CONSOLE;
             }
@@ -1629,7 +1648,8 @@ uint32_t o2n_scene_upscale(const O2nGameInfo *gi, const O2nConfig *cfg)
 
 O2nAaMode o2n_scene_aa(const O2nGameInfo *gi, const O2nConfig *cfg)
 {
-    static const O2nAaMode priority[] = {O2N_AA_SMAA, O2N_AA_FXAA, O2N_AA_FXAA_CONSOLE};
+    static const O2nAaMode priority[] = {O2N_AA_SMAA, O2N_AA_SMAA_FAST,
+                                         O2N_AA_FXAA, O2N_AA_FXAA_CONSOLE};
     for (uint32_t i = 0; i < sizeof(priority) / sizeof(priority[0]); i++) {
         O2nAaMode aa = priority[i];
         uint32_t k = gi->scene_aa_opt[aa];

@@ -289,7 +289,10 @@ static Result open_game_layer(void)
     g_game_layer.igbp_binder_obj_id = payload[2];
 
     rc = viSetLayerScalingMode(&g_game_layer, ViScalingMode_FitToLayer);
-    if (R_FAILED(rc)) {
+    if (g_o2n_gfx.diagnostics || g_o2n_gfx.diag_hold_frame) {
+        O2N_INFO("gfx: layer %lu FitToLayer rc=0x%x, visibility/Z managed by AM (unqueried)",
+                 (unsigned long)layer_id, rc);
+    } else if (R_FAILED(rc)) {
         O2N_INFO("gfx: SetLayerScalingMode: 0x%x (continuing)", rc);
     }
     O2N_INFO("gfx: game layer %lu open (binder %u), uptime %lu ms",

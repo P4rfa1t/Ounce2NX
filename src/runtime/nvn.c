@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include "nvn_priv.h"
+#include "nvn_shader_identity.h"
 #include "o2n/blocklinear.h"
 #include "o2n/codec.h"
 #include "o2n/commit.h"
@@ -876,17 +877,47 @@ static uint64_t game_buf_addr_slow(uint64_t a, uint64_t n, const char *what, boo
     return g ? g : a;
 }
 
-/* The CPU address of a GPU address inside a pool that has a memory block. */
-const uint8_t *o2n_nvn_gpu_to_cpu(uint64_t gpu, uint64_t size)
+/* Mixed shader/data pools expose real addresses to native global loads.
+   Accept both whole blocks and partial mappings. Never guess a pool from
+   the low address bits: its slot can be recycled after finalization. */
+static const uint8_t *shader_storage(uint64_t gpu, uint64_t size, uint32_t *slot)
 {
-    for (uint32_t i = 0, ptop = nvn_pools_top(); i < ptop; i++) {
+    O2nSpan sp;
+    uint64_t off;
+    int found = o2n_spanset_find_span(&g_nvn_gpu_spans, gpu, &sp);
+    if (found == 1 && sp.tag && sp.tag <= NVN_MAX_POOLS && sp.aux != NVN_SPAN_OFF_NONE) {
+        NvnPoolHost *h = &g_nvn.pools[sp.tag - 1];
+        if (__atomic_load_n(&h->used, __ATOMIC_ACQUIRE) && h->cpu &&
+            o2n_shader_offset(gpu, size, sp.lo, sp.hi - sp.lo, (uint64_t)sp.aux << 12,
+                              h->size, &off)) {
+            *slot = sp.tag;
+            return h->cpu + off;
+        }
+        return NULL;
+    }
+    const uint8_t *code = NULL;
+    o2n_spin_lock(&g_nvn.lock);
+    for (uint32_t i = 0, top = nvn_pools_top(); i < top && !code; i++) {
         NvnPoolHost *h = &g_nvn.pools[i];
-        if (h->used && h->cpu && __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 &&
-            gpu >= h->gpu && gpu - h->gpu + size <= h->size) {
-            return h->cpu + (gpu - h->gpu);
+        if (!h->used || !h->cpu) {
+            continue;
+        }
+        if (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 &&
+            o2n_shader_offset(gpu, size, h->gpu, h->size, 0, h->size, &off)) {
+            code = h->cpu + off;
+        }
+        for (NvnRange *e = h->ranges; e && !code; e = e->next) {
+            if (!e->disp_only && o2n_shader_offset(gpu, size, e->gpu, e->hi - e->lo,
+                                                    e->lo, h->size, &off)) {
+                code = h->cpu + off;
+            }
+        }
+        if (code) {
+            *slot = i + 1;
         }
     }
-    return 0;
+    o2n_spin_unlock(&g_nvn.lock);
+    return code;
 }
 
 static void cache_flush(const NvnPool *p, int64_t off, size_t n)
@@ -2489,10 +2520,85 @@ static void back_summary(bool final)
              (unsigned long)(bytes >> 10), pools);
 }
 
+/* Creation traffic, not live storage. Never sample guest data or alter a layout.
+   Estimate the ordinary BC/ASTC subset before the pool compressibility veto.
+   A candidate still needs layout, residency, ownership and CPU data checks. */
+typedef struct {
+    uint64_t made, mipped, pool_compressible, sparse, candidate_512, candidate_256;
+} MipTraffic;
+
+static MipTraffic g_mip_traffic[5];
+
+static void mip_traffic(const NvnTex *t)
+{
+    if (t->width <= 0 || t->height <= 0 || !t->storage_size ||
+        !t->pool || t->pool->magic != NVN_POOL_MAGIC) {
+        return;
+    }
+    uint32_t w = t->width, h = t->height, side = w > h ? w : h;
+    if (side < 256) {
+        return;
+    }
+    unsigned i = side >= 4096 ? 4 : side >= 2048 ? 3 : side >= 1024 ? 2 : side >= 512 ? 1 : 0;
+    MipTraffic *b = &g_mip_traffic[i];
+    uint32_t flags = t->pool->flags;
+    uint64_t bytes = t->storage_size;
+    __atomic_add_fetch(&b->made, bytes, __ATOMIC_RELAXED);
+    if (flags & NVN_POOL_COMPRESSIBLE) {
+        __atomic_add_fetch(&b->pool_compressible, bytes, __ATOMIC_RELAXED);
+    }
+    if (t->flags & NVN_TEX_SPARSE) {
+        __atomic_add_fetch(&b->sparse, bytes, __ATOMIC_RELAXED);
+    }
+    if (t->levels < 2) {
+        return;
+    }
+    __atomic_add_fetch(&b->mipped, bytes, __ATOMIC_RELAXED);
+    const O2nNvnFormat *f = o2n_nvn_format(t->format);
+    if (!f || f->image < DkImageFormat_RGB_BC1 ||
+        f->image > DkImageFormat_RGBA_ASTC_12x12_sRGB || t->target != NVN_TARGET_2D ||
+        t->samples > 1 || !t->pool->mem || t->off < 0 ||
+        (flags & (NVN_POOL_VIRTUAL | NVN_POOL_PHYSICAL)) ||
+        (t->flags & (NVN_TEX_LINEAR | NVN_TEX_LINEAR_RENDER_TARGET | NVN_TEX_COMPRESSIBLE |
+                     NVN_TEX_DISPLAY | NVN_TEX_VIDEO_DECODE | NVN_TEX_IMAGE | NVN_TEX_SPARSE)) ||
+        ((t->flags & NVN_TEX_MINIMAL_LAYOUT) && !t->has_layout)) {
+        return;
+    }
+    if (o2n_texture_mip_cut(w, h, t->levels, 512)) {
+        __atomic_add_fetch(&b->candidate_512, bytes, __ATOMIC_RELAXED);
+    }
+    if (o2n_texture_mip_cut(w, h, t->levels, 256)) {
+        __atomic_add_fetch(&b->candidate_256, bytes, __ATOMIC_RELAXED);
+    }
+}
+
+static void mip_report(bool final)
+{
+    static uint64_t last[5];
+    for (unsigned i = 0; i < 5; i++) {
+        MipTraffic *b = &g_mip_traffic[i];
+        uint64_t made = __atomic_load_n(&b->made, __ATOMIC_RELAXED);
+        if (!made || (!final && made == last[i])) {
+            continue;
+        }
+        last[i] = made;
+#define MIP_KIB(field) ((unsigned long)(__atomic_load_n(&b->field, __ATOMIC_RELAXED) >> 10))
+        O2N_INFO("NVN: mip creation KiB side bucket %u made %lu mipped %lu pool_compressible "
+                 "%lu sparse %lu candidate_512 %lu candidate_256 %lu (full bytes before pool veto)",
+                 256u << i, (unsigned long)(made >> 10), MIP_KIB(mipped),
+                 MIP_KIB(pool_compressible), MIP_KIB(sparse), MIP_KIB(candidate_512),
+                 MIP_KIB(candidate_256));
+#undef MIP_KIB
+    }
+}
+
 /* Supervisor thread: re-checks the tracked storage and logs a summary when
    anything changed since the last one (always when final). */
 void o2n_nvn_pkg_status(bool final)
 {
+    if (g_o2n_gfx.diagnostics) {
+        mip_report(final);
+    }
     static uint32_t last_events = ~0u;
     uint32_t ticks = __atomic_add_fetch(&g_pkg_ticks, 1, __ATOMIC_RELAXED);
     uint32_t n = pkg_count();
@@ -2558,7 +2664,12 @@ static void nvnDeviceGetInteger(const NvnDev *d, int what, int *out)
     (void)d;
     int32_t v = 0;
     if (!o2n_nvn_device_info((uint32_t)what, &v)) {
-        O2N_ERR("NVN: nvnDeviceGetInteger item 0x%x has no answer here; returning 0", what);
+        static uint32_t unknown[9];
+        unsigned item = (unsigned)what < 256 ? (unsigned)what : 256;
+        uint32_t bit = 1u << (item % 32);
+        if (!(__atomic_fetch_or(&unknown[item / 32], bit, __ATOMIC_RELAXED) & bit)) {
+            O2N_ERR("NVN: nvnDeviceGetInteger item 0x%x has no answer here; returning 0", what);
+        }
         v = 0;
     } else {
         O2N_DEBUG("NVN: nvnDeviceGetInteger 0x%x -> %d", what, v);
@@ -2930,9 +3041,34 @@ static void nvnMemoryPoolBuilderSetStorage(NvnPoolBuilder *b, void *m, size_t n)
     b->size = n;
 }
 
+O2nPremapPins g_nvn_pins;
+
+static uint32_t invalidate_premaps(uint64_t addr, uint64_t size)
+{
+    if (size && size <= UINT64_MAX - addr && o2n_nvn_pinned(&g_nvn_pins, addr, size)) {
+        NvnCall c = {.op = NC_POOL_BLOCK, .a = {0, NVN_POOL_BLOCK_INVALIDATE, addr, size}};
+        return rpc(&c);
+    }
+    return 0;
+}
+
+uint32_t o2n_nvn_unmap_begin(uint64_t addr, uint64_t size)
+{
+    __atomic_add_fetch(&g_nvn_pins.unmapping, 1, __ATOMIC_SEQ_CST);
+    return invalidate_premaps(addr, size);
+}
+
+void o2n_nvn_unmap_end(void)
+{
+    __atomic_sub_fetch(&g_nvn_pins.unmapping, 1, __ATOMIC_SEQ_CST);
+}
+
 static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
 {
     FIRST("nvnMemoryPoolInitialize");
+    if (!(b->flags & NVN_POOL_VIRTUAL) && invalidate_premaps((uintptr_t)b->mem, b->size)) {
+        return false;
+    }
     o2n_memset(p, 0, sizeof(*p));
     uint32_t slot = take_slot(&g_nvn.pools[0].used, sizeof(NvnPoolHost), NVN_MAX_POOLS);
     if (!slot) {
@@ -2958,7 +3094,11 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
     h->cut_lo = h->cut_hi = 0;
     h->vpend = 0;
     h->vraw = 0;
-    h->serial++;
+    /* A real GPU span can be reused by a different pool slot. */
+    static uint32_t pool_generation;
+    do {
+        h->serial = __atomic_add_fetch(&pool_generation, 1, __ATOMIC_RELAXED);
+    } while (!h->serial);
     __atomic_store_n(&h->state, 0, __ATOMIC_RELEASE);
     p->magic = NVN_POOL_MAGIC;
     p->flags = b->flags;
@@ -2982,8 +3122,7 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
         uint32_t frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
         NvnCall g = {.op = NC_POOL_BLOCK, .a = {slot, NVN_POOL_BLOCK_INIT, frame}};
         rpc(&g);
-    } else if (o2n_nvn_premap_candidate(b->flags, (uintptr_t)b->mem, b->size, O2N_NVN_PREMAP_CAP) &&
-               !o2n_nvn_may_drop((uintptr_t)b->mem) && o2n_nvn_premap_offer()) {
+    } else if (o2n_nvn_premap_offer(b->flags, (uintptr_t)b->mem, b->size)) {
         NvnCall g = {.op = NC_POOL_BLOCK, .a = {slot, NVN_POOL_BLOCK_PREMAP}};
         rpc(&g);
     }
@@ -3036,9 +3175,17 @@ static void nvnMemoryPoolInvalidateMappedRange(const NvnPool *p, int64_t off, si
     cache_flush(p, off, n);
 }
 
+/* A buffer address may be stored in a uniform block and dereferenced by
+   LDG without ever crossing a command argument we can translate. */
+static bool mixed_shader_pool(const NvnPool *p)
+{
+    const uint32_t mixed = NVN_POOL_SHADER_CODE | NVN_POOL_COMPRESSIBLE;
+    return p && (p->flags & mixed) == mixed;
+}
+
 static uint64_t nvnMemoryPoolGetBufferAddress(const NvnPool *p)
 {
-    uint64_t a = pool_gpu(p);
+    uint64_t a = mixed_shader_pool(p) ? data_addr(p, 0, p->size, false) : pool_gpu(p);
     NvnPoolHost *h = a ? pool_host(p) : NULL;
     if (h && (h->flags & NVN_POOL_VIRTUAL)) {
         /* Any address in a virtual pool may follow: every run is mapped,
@@ -3110,7 +3257,9 @@ static void nvnBufferFinalize(NvnBuf *buf)
 static uint64_t nvnBufferGetAddress(const NvnBuf *buf)
 {
     /* Off and size as they are now: engines retarget buffers in place. */
-    uint64_t a = range_addr(buf->pool, buf->off, buf->size, true);
+    uint64_t a = mixed_shader_pool(buf->pool)
+                     ? data_addr(buf->pool, buf->off, buf->size, false)
+                     : range_addr(buf->pool, buf->off, buf->size, true);
     if (!a) {
         ONCE("NVN: nvnBufferGetAddress: no GPU memory for a buffer (pool %u, offset 0x%lx, size "
              "0x%lx)",
@@ -3465,6 +3614,9 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     rec.slot = (uint32_t)c.a[0];
     nocpu_pend_bind(pend, rec.slot);
     rec.storage_size = c.a[1];
+    if (g_o2n_gfx.diagnostics) {
+        mip_traffic(&rec);
+    }
     rec.gpu = c.a[2];
     o2n_memcpy(t, &rec, sizeof(rec));
     /* Converted first, so the watch keeps the converted bytes as its
@@ -4161,6 +4313,10 @@ static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const N
     }
     o2n_memcpy(dst, &d, sizeof(d));
     cache_flush(tp->pool, tp->off + (int64_t)id * 32, 32);
+    if (h && h->pool && h->pool <= NVN_MAX_POOLS) {
+        NvnPoolHost *pool = &g_nvn.pools[h->pool - 1];
+        __atomic_add_fetch(&pool->descriptor_writes[image], 1, __ATOMIC_RELAXED);
+    }
     NvnRegEntry *e = reg_entry(image, (uint32_t)id);
     if (e) {
         if (v) {
@@ -4351,12 +4507,7 @@ static uint32_t take_prog_slot(void)
    into this table are reported as seen. */
 #define SHADER_CACHE_BITS 16
 #define SHADER_CACHE_PROBES 32
-typedef struct {
-    uint64_t data, head, key;
-    uint64_t cpu; /* the code's CPU address if it may be given back, else 0 */
-    uint32_t ncode, used;
-} ShaderCacheEnt;
-static ShaderCacheEnt g_shader_cache[1u << SHADER_CACHE_BITS];
+static O2nShaderCacheEntry g_shader_cache[1u << SHADER_CACHE_BITS];
 static O2nSpin g_shader_cache_lock = O2N_SPIN_INIT;
 static uint32_t g_shader_cache_used, g_shader_cache_full;
 
@@ -4377,16 +4528,16 @@ static uint64_t fnv1a(const uint8_t *p, size_t n)
 
 /* Looks (data, ncode, head) up; inserts key (and cpu) if insert and it is
    missing. True if found (*key set) or inserted. */
-static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t *key, bool insert,
-                         uint64_t cpu)
+static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t *key, uint32_t serial,
+                         bool insert, uint64_t cpu)
 {
-    uint64_t h = (data ^ head ^ ncode) * 0x9e3779b97f4a7c15ull;
+    uint64_t h = (data ^ head ^ ncode ^ serial) * 0x9e3779b97f4a7c15ull;
     uint32_t mask = (1u << SHADER_CACHE_BITS) - 1, i = (uint32_t)(h >> 40) & mask;
     bool done = false;
     o2n_spin_lock(&g_shader_cache_lock);
     for (uint32_t n = 0; n < SHADER_CACHE_PROBES && !done; n++, i = (i + 1) & mask) {
-        ShaderCacheEnt *e = &g_shader_cache[i];
-        if (e->used && e->data == data && e->ncode == ncode && e->head == head) {
+        O2nShaderCacheEntry *e = &g_shader_cache[i];
+        if (o2n_shader_matches(e, data, ncode, head, serial)) {
             if (insert) {
                 e->key = *key;
                 e->cpu = cpu;
@@ -4394,14 +4545,14 @@ static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t 
                 *key = e->key;
             }
             done = true;
-        } else if (!e->used) {
+        } else if (!e->serial) {
             if (insert) {
                 e->data = data;
                 e->ncode = ncode;
                 e->head = head;
                 e->key = *key;
                 e->cpu = cpu;
-                e->used = 1;
+                e->serial = serial;
                 g_shader_cache_used++;
                 done = true;
             }
@@ -4423,8 +4574,8 @@ static bool shader_cache_by_cpu(uint64_t cpu, uint32_t ncode, uint64_t head, uin
     bool found = false;
     o2n_spin_lock(&g_shader_cache_lock);
     for (uint32_t i = 0; i < (1u << SHADER_CACHE_BITS) && !found; i++) {
-        const ShaderCacheEnt *e = &g_shader_cache[i];
-        if (e->used && e->cpu == cpu && e->ncode == ncode && e->head == head) {
+        const O2nShaderCacheEntry *e = &g_shader_cache[i];
+        if (e->serial && e->cpu == cpu && e->ncode == ncode && e->head == head) {
             *key = e->key;
             found = true;
         }
@@ -4454,10 +4605,15 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
              ver);
         return false;
     }
-    const uint8_t *code = ncode && ncode < (1u << 24) ? o2n_nvn_gpu_to_cpu(sd->data, ncode) : 0;
+    uint32_t slot = 0;
+    const uint8_t *code = ncode && ncode < (1u << 24)
+                              ? shader_storage(sd->data, ncode, &slot)
+                              : NULL;
     if (!code) {
         return false;
     }
+    NvnPoolHost *pool = &g_nvn.pools[slot - 1];
+    uint32_t serial = pool->serial;
     uint32_t c1a;
     o2n_memcpy(&c1a, ctl + 0x40, 4);
     c1a = c1a < ncode ? c1a : ncode;
@@ -4469,7 +4625,7 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
     o2n_memcpy(head, ctl, sizeof(head));
     o2n_memset(head + 0x30, 0, 4);
     uint64_t hh = fnv1a(head, sizeof(head));
-    if (shader_cache(sd->data, ncode, hh, key, false, 0)) {
+    if (shader_cache(sd->data, ncode, hh, key, serial, false, 0)) {
         return true;
     }
     uint64_t cpu = (uint64_t)(uintptr_t)code;
@@ -4477,7 +4633,7 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
         /* Keyed before and given back since (shader_seen), now under another
            GPU address: its entry kept the CPU address. */
         if (shader_cache_by_cpu(cpu, ncode, hh, key)) {
-            (void)shader_cache(sd->data, ncode, hh, key, true, cpu);
+            (void)shader_cache(sd->data, ncode, hh, key, serial, true, cpu);
             return true;
         }
         static uint32_t gone_logged;
@@ -4488,28 +4644,43 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
         }
         return false;
     }
-    O2nSha256 h;
-    o2n_sha256_init(&h);
-    o2n_sha256_update(&h, head, sizeof(head));
-    o2n_sha256_update(&h, code, ncode);
-    uint8_t md[32];
-    o2n_sha256_final(&h, md);
-    uint64_t k = 0;
-    for (int i = 0; i < 8; i++) {
-        k = k << 8 | md[i];
+    /* Capture before yielding to the service. Never wait on another game
+       thread for a scratch slot. Oversize or contended snapshots are taken
+       by the service instead. */
+    static struct {
+        uint32_t busy;
+        uint8_t bytes[128u << 10];
+    } copies[2];
+    unsigned i = 0;
+    for (; i < O2N_ARRAY_SIZE(copies); i++) {
+        if (ncode <= sizeof(copies[i].bytes) &&
+            !__atomic_exchange_n(&copies[i].busy, 1, __ATOMIC_ACQUIRE)) {
+            o2n_memcpy(copies[i].bytes, code, ncode);
+            break;
+        }
     }
-    *key = k;
-    bool may_go = o2n_nvn_may_drop(cpu);
-    if (shader_cache(sd->data, ncode, hh, key, true, may_go ? cpu : 0)) {
-        /* The service thread keeps the shader's own constants (the code
-           pages may be given back after this) and gives back the code if
-           its entry kept the CPU address (a[4]). */
-        NvnCall c = {.op = NC_SHADER_SEEN,
-                     .a = {(uint64_t)(uintptr_t)code, ncode, c1a, k, may_go}};
-        rpc(&c);
+    NvnCall c = {.op = NC_SHADER_SEEN,
+                 .a = {cpu, ncode, c1a, sd->data, slot, serial},
+                 .p = {ctl, i < O2N_ARRAY_SIZE(copies) ? copies[i].bytes : NULL, head}};
+    uint32_t rc = rpc(&c);
+    if (i < O2N_ARRAY_SIZE(copies)) {
+        __atomic_store_n(&copies[i].busy, 0, __ATOMIC_RELEASE);
     }
+    if (rc || !pool->used || pool->serial != serial) {
+        return false;
+    }
+    *key = c.a[3];
     return true;
 }
+
+/* Publish only after the service has saved constants. No caller holds
+   g_shader_cache_lock across the synchronous service call. */
+bool o2n_nvn_publish_shader(const NvnCall *c, uint64_t key, bool may_drop)
+{
+    return shader_cache(c->a[3], c->a[1], fnv1a(c->p[2], 72), &key, c->a[5], true,
+                        may_drop ? c->a[0] : 0);
+}
+
 
 static void free_prog(NvnProg *p)
 {

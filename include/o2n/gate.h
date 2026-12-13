@@ -227,6 +227,7 @@ extern uint64_t g_o2n_self_start, g_o2n_self_end;
 
 /* Formats `addr` as "module+0xoff" when it falls inside a game module or
  * the launcher ("o2n"). */
+void o2n_gate_probe_threads(void);
 void o2n_gate_describe(uint64_t addr, char *out, unsigned outsz);
 
 /* asm (gate_asm.s) */

@@ -145,6 +145,30 @@ uint64_t o2n_gb_coverage(const O2nGiveback *g, uint64_t addr, uint64_t size)
     return bytes;
 }
 
+bool o2n_gb_resident_pages(uint64_t addr, uint64_t size, O2nGbQueryFn query, uint64_t *pages)
+{
+    uint64_t count = 0, limit = addr + size;
+    if (!size || limit < addr || ((addr | size) & 4095)) {
+        return false;
+    }
+    while (addr < limit) {
+        uint64_t end;
+        bool resident;
+        if (query(addr, &end, &resident) || end <= addr || (end & 4095)) {
+            return false;
+        }
+        if (end > limit) {
+            end = limit;
+        }
+        if (resident) {
+            count += (end - addr) >> 12;
+        }
+        addr = end;
+    }
+    *pages = count;
+    return true;
+}
+
 bool o2n_gb_query(const O2nGiveback *g, uint64_t addr, uint64_t *lo, uint64_t *hi)
 {
     uint64_t a, b;

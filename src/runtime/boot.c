@@ -503,6 +503,8 @@ static bool vdec_complete(void)
             return false;
         }
     }
+    O2N_INFO("vdec: %u required hooks and %u ABI groups resolved", required,
+             g_o2n_vdec_abi_group_count);
     return true;
 }
 
@@ -952,6 +954,7 @@ static void supervise(Handle game_thread)
     __atomic_store_n(&g_o2n_reclaim_supervised, 0, __ATOMIC_RELEASE);
     /* Let the stopping thread finish its log lines. */
     svcSleepThread(50000000ULL);
+    o2n_nvn_final_report();
     o2n_diagfile_finish(3000000000ULL);
     const O2nStopInfo *s = &g_o2n_stop;
     int reason = __atomic_load_n(&s->reason, __ATOMIC_ACQUIRE);
@@ -1162,6 +1165,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_log_set_level(cfg->log_level);
     o2n_logfile_set_mirror(hooks ? hooks->print : NULL);
     log_header(cfg, game);
+    o2n_nvn_reset_missing_log();
     o2n_logfile_pump();
 
     /* 1. Self-test. */
@@ -1338,7 +1342,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->max_aniso_bad_line);
     }
     if (gi->scene_aa_bad_line) {
-        FAIL("%s line %u: scene_fxaa, scene_fxaa_console and scene_smaa each take one [@<option>] on line, with its option declared above",
+        FAIL("%s line %u: scene_fxaa, scene_fxaa_console, scene_smaa and scene_smaa_fast each take one [@<option>] on line, with its option declared above",
              O2N_GAME_INFO_NAME, gi->scene_aa_bad_line);
     }
     if (gi->barrier_l2_bad_line) {
@@ -2401,6 +2405,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "scene stretch", o2n_aa_label(g_o2n_gfx.scene_aa));
     }
     g_o2n_gfx.diagnostics = cfg->diagnostics;
+    g_o2n_gfx.diag_ui_bisect = cfg->diagnostics && gi->diag_ui_bisect;
+    g_o2n_gfx.diag_hold_frame = gi->has_hold_frame ? gi->diag_hold_frame : cfg->diag_hold_frame;
+    g_o2n_gfx.diag_ui_dst_alpha_bypass = gi->has_ui_bypass ? gi->diag_ui_dst_alpha_bypass
+                                                          : cfg->diag_ui_dst_alpha_bypass;
     g_o2n_gfx.draw_timing = cfg->draw_timing;
     g_o2n_gfx.draw_dump_sticks = cfg->draw_dump_sticks;
     g_o2n_gfx.record_buf = g_b.record;

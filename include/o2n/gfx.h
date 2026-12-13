@@ -58,6 +58,9 @@ typedef struct {
        the DLSS stand-in (nvn_dk.c dlss_upscale) and in place of the game's
        stretch (nvn_dk.c scene_stretch). */
     O2nAaMode scene_aa;
+    uint32_t diag_hold_frame; /* One-based window present, zero disables capture and hold. */
+    bool diag_ui_dst_alpha_bypass;
+    bool diag_ui_bisect;
     bool diagnostics;   /* diagnostics setting: rendering dumps on fixed frames */
     bool draw_timing;    /* draw_timing setting: GPU time by draw in sampled frames */
     bool draw_dump_sticks; /* draw_dump_sticks setting: both sticks start a draw dump */
@@ -155,6 +158,9 @@ bool o2n_nvn_texture_initialize_from_native_image(struct NvnTex *tex,
                                                   struct NvnNativeImage *image);
 /* The game's folder on the card (for the shader pack); boot, before entry. */
 void o2n_nvn_set_game_dir(const char *dir);
+/* Launcher thread, once per run after selecting the log directory and at stop. */
+void o2n_nvn_reset_missing_log(void);
+void o2n_nvn_final_report(void);
 /* That folder ("" before boot set it). */
 const char *o2n_nvn_game_dir(void);
 /* The NVN layer's boot self-test (launcher thread, graphics service up). */
@@ -194,6 +200,9 @@ void o2n_nvn_s2_report(void); /* runtime threads */
    fn is called at most O2N_NVN_MAX_POOLS times. */
 #define O2N_NVN_MAX_POOLS 8192 /* NVN memory pools alive at once */
 void o2n_nvn_pool_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx);
+/* Bracket physical unmap outside the physical bookkeeping lock. */
+uint32_t o2n_nvn_unmap_begin(uint64_t addr, uint64_t size);
+void o2n_nvn_unmap_end(void);
 
 /* present_gate (o2n/pgate.h, o2n/config.h). Setup: boot, before the game,
    with the fps_limit setting, the line's max<k> (0: none) and the

@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <deko3d.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -30,7 +31,35 @@ static void capture_sink(void *ctx, const char *line, size_t len)
 
 int main(void)
 {
+    static const struct {
+        uint32_t format, image, bytes, side;
+    } colors[] = {
+        {0x25, DkImageFormat_RGBA8_Unorm, 4, 1},
+        {0x29, DkImageFormat_RGBA16_Float, 8, 1},
+        {0x2a, DkImageFormat_RGBA16_Unorm, 8, 1},
+        {0x38, DkImageFormat_RGBA8_Unorm_sRGB, 4, 1},
+        {0x3b, DkImageFormat_RGB5A1_Unorm, 2, 1},
+        {0x3d, DkImageFormat_RGB10A2_Unorm, 4, 1},
+        {0x3f, DkImageFormat_RG11B10_Float, 4, 1},
+        {0x4d, DkImageFormat_RGBA_BC7_Unorm, 16, 4},
+        {0x4e, DkImageFormat_RGBA_BC7_Unorm_sRGB, 16, 4},
+        {0x4f, DkImageFormat_RGBA_BC6H_SF16_Float, 16, 4},
+        {0x50, DkImageFormat_RGBA_BC6H_UF16_Float, 16, 4},
+        {0x9a, DkImageFormat_BGRA8_Unorm, 4, 1},
+    };
+    for (size_t i = 0; i < sizeof(colors) / sizeof(colors[0]); i++) {
+        const O2nNvnFormat *fmt = o2n_nvn_format(colors[i].format);
+        uint32_t w, h;
+        assert(fmt && fmt->image == colors[i].image);
+        assert(o2n_dk_format_block(fmt->image, &w, &h) == colors[i].bytes);
+        assert(w == colors[i].side && h == colors[i].side);
+    }
+
     int32_t v = 0;
+    assert(o2n_nvn_device_info(0x2d, &v) && v == 2048);
+    assert(o2n_nvn_device_info(0x3d, &v) && v == 16384);
+    assert(o2n_nvn_device_info(0x40, &v) && v == 16384);
+    assert(o2n_nvn_device_info(0x4b, &v) && v == 0);
     assert(o2n_nvn_device_info(0x85, &v));
     assert(v == 32);
 

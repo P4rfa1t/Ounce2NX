@@ -143,6 +143,8 @@ typedef struct {
        periodic frames. Each one stops the game for seconds while the files
        are written, so they are off unless turned on. */
     bool diagnostics;
+    uint32_t diag_hold_frame; /* One-based window present, zero disables capture and hold. */
+    bool diag_ui_dst_alpha_bypass;
     /* GPU time by draw: one frame in a few is timed draw by draw for the
        frame pacing summary (o2n/passtime.h). Those frames run slower, so it
        is off unless turned on. */
@@ -393,6 +395,10 @@ typedef struct {
     /* handheld_clocks = retail | memory_1600 | system; retail without the
        line. An invalid value keeps retail and sets clocks_bad_line. */
     O2nHandheldClocks handheld_clocks;
+    uint32_t diag_hold_frame;
+    bool has_hold_frame;
+    bool diag_ui_dst_alpha_bypass, has_ui_bypass;
+    bool diag_ui_bisect; /* Per-game only. Requires diagnostics. */
     uint32_t clocks_bad_line;
     /* RomFS paths left out of the served image (romfs_hide lines), for files
        the console has no way to use (e.g. movies without a decoder for their
@@ -694,7 +700,7 @@ typedef struct {
        run that upscaler there instead (nvn_dk.c scene_stretch). A bad line
        sets option_bad_line. */
     bool scene_upscale;
-    /* scene_fxaa / scene_fxaa_console / scene_smaa = [@<option>] on, once per mode.
+    /* scene_fxaa / scene_fxaa_console / scene_smaa / scene_smaa_fast = [@<option>] on, once per mode.
        An enabled mode stores the option index + 1, or 0 if unconditional. */
     bool scene_aa[O2N_AA_COUNT];
     uint32_t scene_aa_opt[O2N_AA_COUNT];
