@@ -311,6 +311,7 @@ class ConsoleTab : public brls::Box
         side->addView(sectionTitle(tr("gui/console/settings_app")));
         auto sc = panel();
         sc->addView(body(tr("gui/console/settings_help")));
+        sc->addView(body(tr("gui/console/graphics_help")));
         auto r4 = hbox();
         r4->setMarginTop(gap::m);
         copyApp = button(tr("gui/console/copy_settings"), Kind::Secondary,

@@ -24,6 +24,8 @@ enum {
     O2N_UP_BICUBIC = 5,
     O2N_UP_EASU = 6,
     O2N_UP_CATMULL_ROM = 7,
+    O2N_UP_CATROM_SHARP = 8,
+    O2N_UP_CAS = 9,
     O2N_UP_COUNT,
 };
 
@@ -32,6 +34,7 @@ typedef enum {
     O2N_AA_FXAA = 1,
     O2N_AA_SMAA = 2,
     O2N_AA_FXAA_CONSOLE = 3,
+    O2N_AA_SMAA_FAST = 4,
     O2N_AA_COUNT,
 } O2nAaMode;
 
@@ -52,6 +55,9 @@ uint32_t o2n_up_from_name(const char *name);
 typedef struct {
     uint32_t x, y, w, h;
 } O2nUpRect;
+
+/* Resolve the filter for this draw only. Dynamic resolution can change every frame. */
+uint32_t o2n_up_draw_mode(uint32_t mode, O2nUpRect src, O2nUpRect dst);
 
 /* The shaders' uniform block (std140, binding 0 of the fragment stage). */
 typedef struct {

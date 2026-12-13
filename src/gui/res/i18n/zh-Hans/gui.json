@@ -74,6 +74,7 @@
     "show_folder": "在文件夹中显示",
     "settings_app": "设置应用",
     "settings_help": "从自制程序菜单启动。",
+    "graphics_help": "在游戏的图形设置中选择 Catmull-Rom + 限幅自适应锐化、AMD CAS 单遍缩放或 SMAA 1x 极速版。可用选项取决于游戏配置。",
     "copy_settings": "复制设置应用",
     "open_setup": "打开配置",
     "folder_first_ftp": "请先选择目录。在此之前会通过 FTP 传输。",

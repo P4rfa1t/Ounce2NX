@@ -62,7 +62,13 @@
 #include "upfxaac_fsh_dksh.h"
 #include "upfxaactm_fsh_dksh.h"
 #include "upcatrom_fsh_dksh.h"
+#include "upsmaawfast_fsh_dksh.h"
+#include "upcas_fsh_dksh.h"
+#include "upcatroms_fsh_dksh.h"
 #include "upcatromtm_fsh_dksh.h"
+#include "upsmaawfasttm_fsh_dksh.h"
+#include "upcastm_fsh_dksh.h"
+#include "upcatromstm_fsh_dksh.h"
 #include "uprcas_fsh_dksh.h"
 #include "uprcastm_fsh_dksh.h"
 #include "upscale_vsh_dksh.h"
@@ -138,6 +144,9 @@ enum {
     SH_NIS,
     SH_BICUBIC,
     SH_CATMULL_ROM,
+    SH_SMAAW_FAST,
+    SH_CAS,
+    SH_CATROM_SHARP,
     SH_FXAA_CONSOLE,
     SH_SMAAE,
     SH_SMAAW,
@@ -151,6 +160,9 @@ enum {
     SH_NIS_TM,
     SH_BICUBIC_TM,
     SH_CATMULL_ROM_TM,
+    SH_SMAAW_FAST_TM,
+    SH_CAS_TM,
+    SH_CATROM_SHARP_TM,
     SH_FXAA_CONSOLE_TM,
     SH_SMAAE_TM,
     SH_SMAAW_TM,
@@ -412,10 +424,12 @@ static void up_record(uint32_t s, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop
             [O2N_UP_NONE] = SH_SHARP, [O2N_UP_SHARP] = SH_SHARP, [O2N_UP_SGSR] = SH_SGSR,
             [O2N_UP_NIS] = SH_NIS, [O2N_UP_BICUBIC] = SH_BICUBIC,
             [O2N_UP_CATMULL_ROM] = SH_CATMULL_ROM,
+            [O2N_UP_CATROM_SHARP] = SH_CATROM_SHARP, [O2N_UP_CAS] = SH_CAS,
         };
-        float k = g_up.mode == O2N_UP_SHARP ? O2N_UP_SHARP_STRENGTH : 0.0f;
+        uint32_t mode = o2n_up_draw_mode(g_up.mode, crop, dst);
+        float k = mode == O2N_UP_SHARP ? O2N_UP_SHARP_STRENGTH : 0.0f;
         o2n_up_uniforms(&u, crop, tex_w, tex_h, dst, target_h, g_up.flip_frag, k);
-        up_pass(s, 0, up_fs(shader[g_up.mode]), 0, ~0u, target, target_h, dst, &u);
+        up_pass(s, 0, up_fs(shader[mode]), 0, ~0u, target, target_h, dst, &u);
         return;
     }
     if (g_up.mode == O2N_UP_EASU) {
@@ -454,7 +468,8 @@ static void up_aa(uint32_t s, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop,
     o2n_up_uniforms(&w, area, g_up.smaa_w, g_up.smaa_h, area, g_up.smaa_h, g_up.flip_frag, 0.0f);
     up_pass(s, UP_UBO_EDGES, up_fs(SH_SMAAE), UP_DESC_AA, ~0u, &ev, g_up.smaa_h, area, &e);
     dkCmdBufBarrier(g_up.cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
-    up_pass(s, UP_UBO_WEIGHTS, SH_SMAAW, UP_DESC_EDGES, ~0u, &wv, g_up.smaa_h, area, &w);
+    uint32_t weights = g_up.aa == O2N_AA_SMAA_FAST ? SH_SMAAW_FAST : SH_SMAAW;
+    up_pass(s, UP_UBO_WEIGHTS, up_fs(weights), UP_DESC_EDGES, ~0u, &wv, g_up.smaa_h, area, &w);
     dkCmdBufBarrier(g_up.cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
     up_pass(s, UP_UBO_AA, up_fs(SH_SMAAB), UP_DESC_AA, UP_DESC_WEIGHTS, target, target_h, r, &u);
 }
@@ -477,7 +492,8 @@ static bool up_layout(uint32_t w, uint32_t h, uint32_t flags, DkImageFormat form
    surfaces together once the graphics queue has finished with them. */
 static bool up_smaa_targets(uint32_t w, uint32_t h)
 {
-    if (g_up.aa != O2N_AA_SMAA || (w <= g_up.smaa_w && h <= g_up.smaa_h)) {
+    if ((g_up.aa != O2N_AA_SMAA && g_up.aa != O2N_AA_SMAA_FAST) ||
+        (w <= g_up.smaa_w && h <= g_up.smaa_h)) {
         return true;
     }
     if (g_up.smaa_failed) {
@@ -831,6 +847,9 @@ static bool up_setup(uint32_t mode, O2nAaMode aa)
         {upnis_fsh_dksh, upnis_fsh_dksh_size},
         {upbicubic_fsh_dksh, upbicubic_fsh_dksh_size},
         {upcatrom_fsh_dksh, upcatrom_fsh_dksh_size},
+        {upsmaawfast_fsh_dksh, upsmaawfast_fsh_dksh_size},
+        {upcas_fsh_dksh, upcas_fsh_dksh_size},
+        {upcatroms_fsh_dksh, upcatroms_fsh_dksh_size},
         {upfxaac_fsh_dksh, upfxaac_fsh_dksh_size},
         {upsmaae_fsh_dksh, upsmaae_fsh_dksh_size},
         {upsmaaw_fsh_dksh, upsmaaw_fsh_dksh_size},
@@ -844,6 +863,9 @@ static bool up_setup(uint32_t mode, O2nAaMode aa)
         {upnistm_fsh_dksh, upnistm_fsh_dksh_size},
         {upbicubictm_fsh_dksh, upbicubictm_fsh_dksh_size},
         {upcatromtm_fsh_dksh, upcatromtm_fsh_dksh_size},
+        {upsmaawfasttm_fsh_dksh, upsmaawfasttm_fsh_dksh_size},
+        {upcastm_fsh_dksh, upcastm_fsh_dksh_size},
+        {upcatromstm_fsh_dksh, upcatromstm_fsh_dksh_size},
         {upfxaactm_fsh_dksh, upfxaactm_fsh_dksh_size},
         {upsmaaetm_fsh_dksh, upsmaaetm_fsh_dksh_size},
         {upsmaawtm_fsh_dksh, upsmaawtm_fsh_dksh_size},

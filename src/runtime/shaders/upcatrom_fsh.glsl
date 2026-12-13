@@ -48,12 +48,35 @@ void main()
     vec2 w12 = 1.0 - w0 - w3;
     vec2 base = floor(p) + 0.5;
     vec2 centre = base + w2 / w12;
-    vec4 c = tap(centre) * (w12.x * w12.y);
-    c += (tap(vec2(base.x - 1.0, centre.y)) * w0.x +
-          tap(vec2(base.x + 2.0, centre.y)) * w3.x) * w12.y;
-    c += (tap(vec2(centre.x, base.y - 1.0)) * w0.y +
-          tap(vec2(centre.x, base.y + 2.0)) * w3.y) * w12.x;
+    vec4 mid = tap(centre);
+    vec4 l = tap(vec2(base.x - 1.0, centre.y));
+    vec4 r = tap(vec2(base.x + 2.0, centre.y));
+    vec4 t = tap(vec2(centre.x, base.y - 1.0));
+    vec4 b = tap(vec2(centre.x, base.y + 2.0));
+    vec4 c = mid * (w12.x * w12.y);
+    c += (l * w0.x + r * w3.x) * w12.y;
+    c += (t * w0.y + b * w3.y) * w12.x;
     c /= 1.0 - (w0.x + w3.x) * (w0.y + w3.y);
+#ifdef O2N_CATROM_SHARP
+    vec4 lo = min(mid, min(min(l, r), min(t, b)));
+    vec4 hi = max(mid, max(max(l, r), max(t, b)));
+    // Fade out quantization noise and steep edges. Reject isolated
+    // extrema (large detail relative to the local range) as well.
+    vec3 span = hi.rgb - lo.rgb;
+    float contrast = max(span.r, max(span.g, span.b));
+    vec3 d = c.rgb - mid.rgb;
+    float detail = max(abs(d.r), max(abs(d.g), abs(d.b)));
+    float k = 0.20 * smoothstep(0.01, 0.06, contrast)
+                   * (1.0 - smoothstep(0.18, 0.65, contrast))
+                   * (1.0 - smoothstep(0.06 * contrast, 0.13 * contrast + 0.0001, detail));
+    c.rgb += k * d;
+    c = vec4(clamp(c.rgb, lo.rgb, hi.rgb), mid.a);
+#elif defined(O2N_TM)
+    // Negative lobes can push the peak towards the inverse map's pole.
+    // Bound ringing in mapped space, including coverage, before expanding.
+    c = clamp(c, min(mid, min(min(l, r), min(t, b))),
+                 max(mid, max(max(l, r), max(t, b))));
+#endif
 #ifdef O2N_TM
     c.rgb = untonemap(c.rgb);
 #endif

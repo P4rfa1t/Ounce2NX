@@ -74,6 +74,7 @@
     "show_folder": "Show in folder",
     "settings_app": "Settings app",
     "settings_help": "Starts from the homebrew menu.",
+    "graphics_help": "Open a game’s graphics settings to choose Catmull-Rom + Sharp, AMD CAS scaling or SMAA 1x Fast. Available filters depend on the game profile.",
     "copy_settings": "Copy the settings app",
     "open_setup": "Open Setup",
     "folder_first_ftp": "Choose it: until then copies go over FTP.",

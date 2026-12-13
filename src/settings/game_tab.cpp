@@ -282,6 +282,8 @@ class GameTab : public Page
                 v.push_back(tr("o2n/game/default"));
             } else if (antiAliasing(row) && std::strcmp(t, "Forced SMAA 1x") == 0) {
                 v.push_back(tr("o2n/game/forced_smaa"));
+            } else if (antiAliasing(row) && std::strcmp(t, "Forced SMAA 1x Fast") == 0) {
+                v.push_back(tr("o2n/game/forced_smaa_fast"));
             } else if (antiAliasing(row) && std::strcmp(t, "Forced FXAA") == 0) {
                 v.push_back(tr("o2n/game/forced_fxaa"));
             } else if (antiAliasing(row) && std::strcmp(t, "FXAA 3.11 Console") == 0) {
@@ -385,6 +387,10 @@ class GameTab : public Page
                 v.push_back(tr("o2n/game/easu"));
             } else if (std::strcmp(t, "5-Tap Catmull-Rom") == 0) {
                 v.push_back(tr("o2n/game/catmull_rom"));
+            } else if (std::strcmp(t, "5-Tap Catmull-Rom + Sharp") == 0) {
+                v.push_back(tr("o2n/game/catrom_sharp"));
+            } else if (std::strcmp(t, "AMD CAS") == 0) {
+                v.push_back(tr("o2n/game/cas"));
             } else {
                 v.push_back(t);
             }

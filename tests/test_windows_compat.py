@@ -71,14 +71,17 @@ class ShaderSwapTests(TemporaryTreeTests):
 
 
 class SceneAntiAliasingTests(TemporaryTreeTests):
-    def test_game_ini_includes_option_gated_console_fxaa(self):
+    def test_game_ini_includes_option_gated_scene_aa(self):
         profile = self.root / "profile.ini"
         profile.write_text("name = Test game\nfolder = test-game\ntitle_id = 1\n"
+                           "option = aa:smaa_fast off Fast SMAA\n"
+                           "scene_smaa_fast = @aa:smaa_fast on\n"
                            "option = aa:fxaa_console off Console FXAA\n"
                            "scene_fxaa_console = @aa:fxaa_console on\n", encoding="utf-8")
         sdftp = o2n_engine.script("sdftp", "sdftp.py")
         with redirect_stdout(StringIO()):
             _, game_ini = sdftp.ini_text(str(profile))
+        self.assertIn(b"scene_smaa_fast = @aa:smaa_fast on", game_ini.splitlines())
         self.assertIn(b"scene_fxaa_console = @aa:fxaa_console on", game_ini.splitlines())
 
 

@@ -32,6 +32,10 @@ void main()
     float center = luma_at(p);
     vec2 prev = vec2(luma_at(p - ivec2(1, 0)), luma_at(p - ivec2(0, 1)));
     vec2 delta = abs(center - prev);
+    if (max(delta.x, delta.y) < 0.03125) {
+        out_colour = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
     vec2 threshold = max(vec2(0.03125), 0.10 * max(vec2(center), prev));
     vec2 edges = step(threshold, delta);
     if (max(edges.x, edges.y) != 0.0) {

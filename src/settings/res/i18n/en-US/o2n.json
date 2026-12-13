@@ -146,6 +146,8 @@
     "bilinear": "Bilinear",
     "easu": "FSR 1 (EASU-only)",
     "catmull_rom": "5-Tap Catmull-Rom",
+    "catrom_sharp": "5-Tap Catmull-Rom + Sharp",
+    "cas": "AMD CAS (single pass)",
     "bicubic": "Bicubic",
     "bilinear_sharp": "Bilinear + sharpening",
     "reset_help": "Restore this game's default settings.",
@@ -157,6 +159,7 @@
     "reset": "Reset",
     "anti_aliasing": "Anti-aliasing",
     "forced_smaa": "Forced SMAA 1x",
+    "forced_smaa_fast": "Forced SMAA 1x Fast",
     "fxaa_console": "FXAA 3.11 Console",
     "forced_fxaa": "Forced FXAA",
     "game_antialiasing": "Game's choice"

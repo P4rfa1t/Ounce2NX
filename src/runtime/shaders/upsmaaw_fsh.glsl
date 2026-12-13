@@ -32,7 +32,11 @@ vec2 crossing(ivec2 p, ivec2 normal, int axis)
 
 vec2 area_weights(ivec2 p, ivec2 normal, ivec2 tangent, int axis)
 {
+#ifdef O2N_SMAA_FAST
+    const int limit = 2;
+#else
     const int limit = 4;
+#endif
     int lo = 0, hi = 0;
     for (int i = 1; i <= limit; i++) {
         if (edges_at(p - i * tangent)[axis] == 0.0) {
@@ -56,7 +60,11 @@ void main()
 {
     vec2 o = vec2(gl_FragCoord.x + frag.x, gl_FragCoord.y * frag.y + frag.z);
     ivec2 p = ivec2(floor(o * map.xy + map.zw));
-    vec2 e = edges_at(p);
+    vec2 e = texelFetch(src, p, 0).rg; // 1:1 inside the active rectangle
+    if (max(e.x, e.y) == 0.0) {
+        out_colour = vec4(0.0);
+        return;
+    }
     vec2 x = vec2(0.0), y = vec2(0.0);
     if (e.x > 0.0) {
         x = area_weights(p, ivec2(1, 0), ivec2(0, 1), 0);

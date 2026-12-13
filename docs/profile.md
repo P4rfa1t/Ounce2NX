@@ -147,21 +147,38 @@ option = shadow:half off Shadow map: 1024
 option = shadow:off on Shadow map: Off
 ```
 
-The runtime can apply FXAA, FXAA 3.11 Console or SMAA 1x to the scene before scaling it.
+For games without an upscale group, set `upscaling` in settings.ini to
+`catmull_rom` for the original five-tap filter, `catrom_sharp` for the
+same five taps with clamped adaptive sharpening, or `cas` for single-pass
+AMD CAS scaling. CAS switches to `catrom_sharp` whenever the output area
+exceeds four times the current source crop area. Exactly 4× still uses CAS.
+To expose these filters in a scene upscale group, add the corresponding
+choices alongside the existing options, keeping the group's default.
+
+```
+option = up:catmull_rom off Upscaling: 5-Tap Catmull-Rom
+option = up:catrom_sharp off Upscaling: 5-Tap Catmull-Rom + Sharp
+option = up:cas off Upscaling: AMD CAS
+```
+
+The runtime can apply FXAA, FXAA 3.11 Console, SMAA 1x or SMAA 1x Fast
+before scaling. Fast searches two texels per direction instead of four.
 The DLSS stand-in also applies the selected filter to a 1:1 copy. Each
 filter accepts one line, optionally gated by a previously declared choice:
 
 ```
 option = aa:smaa off Anti-aliasing: Forced SMAA 1x
+option = aa:smaa_fast off Anti-aliasing: Forced SMAA 1x Fast
 option = aa:fxaa on Anti-aliasing: Forced FXAA
 option = aa:fxaa_console off Anti-aliasing: FXAA 3.11 Console
 option = aa:off off Anti-aliasing: Off
 scene_smaa = @aa:smaa on
+scene_smaa_fast = @aa:smaa_fast on
 scene_fxaa = @aa:fxaa on
 scene_fxaa_console = @aa:fxaa_console on
 ```
 
-If multiple lines are active, SMAA 1x wins, followed by FXAA Quality and
+If multiple lines are active, SMAA 1x wins, followed by SMAA 1x Fast, FXAA Quality and
 FXAA 3.11 Console. If the game has an
 anti-aliasing pass of its own, patch it off for those choices.
 
