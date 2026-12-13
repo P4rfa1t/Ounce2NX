@@ -15,6 +15,7 @@ app/build/
 *.map
 *.nro
 *.nso
+*.nvn2
 *.npdm
 *.nacp
 *.pfs0

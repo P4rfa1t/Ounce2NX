@@ -1,6 +1,6 @@
 # Ounce2NX development handoff
 
-Snapshot as of 2026-12-12. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+Snapshot as of 2026-12-13. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
 
 `v0.1.4` points to `6f7e4c8` on `main` and includes Plan A and Plan B.
 The Maxwell compiler fix (`7749df3`) and attachmentless image-store runtime
@@ -10,6 +10,578 @@ and shader pack together.
 Automatic HOME icon extraction, packaging and the standalone Settings NRO
 release asset remain paused alongside other game profile work. The original
 working files and ignored game settings have a verified local backup.
+
+## Persona 3 Reload scene color diagnostics
+
+Build `2e1452dbf940bcec2957944239f3e4607104b5d1` passed host verification.
+Switch testing is pending. Keep both shader packs and `shaders.id`.
+The private L1 patch replaces Balanced (backed up separately). It sets a
+512 MiB streaming budget and 65% dynamic resolution bounds. The staged
+profile keeps the 48 GiB reservation and leaves AA, upscaling and the
+version-specific UE resolution cap off. Enable the cap to test the live
+render size and floor against the 1080p output. Check actual scene sizes,
+filter use and free memory on hardware. The NSO and NSP are unchanged.
+
+- L1 PAK SHA-256 `432fd411cba46ff0ef7e4f12f8665b58d78c0a526e30cdc81da13562a8197981`
+- Staged game.ini SHA-256 `a864beeda930f6f156e02970235117cf8987aa718ee4ce78ec0ca4eabffe1eaa`
+
+- NSO SHA-256 `79cd32dd0628ded0c8b2130977db68cbd9897d936f8c044e3642adf418e6d254`
+- NSP SHA-256 `7b314ccdf7567a9ccd1b07c212df41d5dd7525d93d3f97d6f0993696588067a0`
+
+Look for `NVN: color pass`. The volume slot samples a horizontal line
+from each slice of the first eligible cubic target. Check the layer
+count, instance count and variation across Z for the 32 by 32 RGB10A2
+pass. Compare its GPU address to the tonemapper's TIC at CB16 x[5].
+Use CPU descriptor notes only if the fenced handle words agree.
+The screen slots sample up to 24 distinct fragment program and format
+pairs after MRT work. Compare the input rows for x[2] and x[3] when
+the active descriptors match the registry, then the output and later
+fullscreen copies. Rows 0, 1 and 2 start at quarter, half and three-quarter
+width. Each pixel is logged as two words, with the second zero for
+four-byte formats. Compare video center Y, U and V with the first
+half-float RGB sample. No color correction has been applied.
+
+On hardware build `edff6b89` the title scene and station rendered with
+severe color bands behind a normal HUD. The opening played. All 268
+loaded modules resolved, 95 from the override. Of 23 snapshot misses,
+21 recovered to 20 distinct keys. The run issued 528,484 draws and
+dispatches with zero skips and zero deko3d errors. Six-target geometry
+passed clipping. Some live buffer TICs disagreed with the cross-pool
+registry. All six video probes matched both sampled upload rows and
+returned finite, nonzero RGB. The source of the discoloration is open.
+
+After 3,939 presents, two 4 KiB physical maps failed with 0x10801 at
+15 MiB free. The game then took a data abort writing address 3 at
+main+0x18959a4. The 303 live pools with flags 0xe2 held 360,151
+resident 4 KiB pages. Preserve the fault reserve.
+
+## Previous Persona 3 Reload shader registration work
+
+Generate a private index for the matching extraction with
+`python3 -I tools/host/o2n_shader_identity.py EXTRACT OUTPUT/shaders.id`.
+It contains 31,636 unique full-control hashes and keys for modules without
+embedded constants. Exact key matches take priority. Recovery requires a
+matching control and an available packed module. Never import the old
+mixed captures as replacement shaders.
+
+On build `29171357`, 22 of 27 captures failed key recomputation and 19
+differed from the logged code digest. All 25 skipped graphics controls
+resolved offline to existing main-pack modules. Two global compute
+modules failed register allocation but had no recorded skips. Registration
+now snapshots code before hashing and scopes cached addresses by pool
+generation. With diagnostics on, check snapshot recovery and recent
+overlapping copies. The prior trace did not identify the writer.
+
+On that earlier run two six-target passes had 40,294,276 clip inputs and zero outputs. Native
+global vertex loads consumed a synthetic pool address in bank 16. Mixed
+shader/data buffers now expose real GPU mappings. Check the buffer range,
+TIC words and clip totals on hardware. For black video, compare the fenced
+Y and UV upload samples with both textures, the fragment bank 16 handles
+and the RGB output. The earlier CPU Y comparison had zero mismatches in
+3,328 samples. The cause of the black output remains unverified.
+
+The earlier run read the patch 12 times and used a 4096 by 2048 depth
+atlas. The 1080p targets persisted. Free memory bottomed at 371 MiB,
+with no failed maps. Investigate the separate data abort at address 3
+after 4,232 presents if it repeats.
+
+## Previous Persona 3 Reload memory test
+
+Build `291713574468d1bfd78dfa18058ea998319b93e1` includes the rendering
+follow-up below. Keep the 18,463-entry shader override and staged game.ini
+unchanged. The Balanced patch and runtime have passed host verification.
+The later hardware observations are recorded above. Individual setting overrides remain unverified.
+
+- NSO SHA-256 `a135740ae6d5832c89131ee205ade74360891421dde382e9370e411b92f57a74`
+- NSP SHA-256 `b8ad2c5beb01cc9c1702d31aaae15ee7524910ba06423fb8bd8260155001adb2`
+- Private Balanced PAK SHA-256 `1d3f21c2426f67b5a09f4f82d18ecca1f8c5d50e462ca765242ffc03f8f706f1`
+
+For the loose update RomFS, place the 8,973-byte `pakchunk0-Sage_P.pak`
+beside the base PAK parts directory in `xrd777/Content/Paks/`. Keep the
+original parts intact. Remove only the patch to restore the baseline.
+The executable recognizes the patch suffix and adds 100 to the ordinary
+patch's mount order. Confirm actual discovery on hardware.
+
+`tools/host/o2n_ue_config.py` takes a UE v11 source PAK, a new patch path,
+a local key file when needed and repeated `--set MEMBER SECTION CVAR=VALUE`.
+Use small stored or single-block zlib INIs. The patch preserves index and
+member encryption. Keep generated PAKs, keys and game data outside Git.
+Balanced requests 1280x720, streaming pool 800 MiB, streaming temporary
+budget 35 MiB, render target pool minimum 200 MiB and two shadow cascades
+with both shadow limits at 1024.
+
+Run the same station transition with and without the patch using
+`diagnostics = on`. Compare backing deltas, map size bins, target sizes,
+pool address unions and resident pages. Mip buckets count full storage
+created before the pool veto, including repeated resource creation.
+Reclaim scan coverage is bounded. Check for at least 200 MiB free through
+player control, then revisit the scene. No allocation or eviction policy
+changed. The previous run grew from 2,854 to 3,269 MiB after teardown.
+
+All 22 host C11 programs, 165 Python tests, translator self-tests, the
+runtime license map, 16 caves and both UI language checks passed.
+The embedded main matches the NSO, all 55 shader payloads match and
+the embedded NPDM reserves 24 MiB.
+
+## Persona 3 Reload rendering follow-up
+
+Runtime `fd0914af61cda5a771c4de4824df66bd9b0c2707` and the 18,463-entry
+override await hardware testing together. The main pack stays unchanged.
+
+- NSO SHA-256 `de385dfcf1ca7fa098ef67f9f20c632cceb62039cdf65a542cc95a0b1746ab72`
+- Override SHA-256 `216bd0cdd5f19000b43e04a148a5edf5c7e338cfee54a73fd5b8ca146c1ac2db`
+
+The previous hardware run decoded 2,589 H.264 pictures but the player
+reported audio with a black screen. It reached exploration with a sharp
+HUD and a black or blurred world. A 12 KiB map failed at 15 MiB free
+before the SDK break after 5,549 presents. Memory pressure remains open.
+
+The old override missed static texture and image bindings sourced from
+game uniform buffers. Retranslation adds 3,685 modules and supersedes
+four fragment modules. The packer rejects stale game UBO bindings.
+The video output now cleans CPU cache lines before handing buffers back.
+Check guest NV12 samples, texel-fetch CPU comparisons, MRT vertex inputs
+and unrounded clip counts on the next run. The dominant six-target VS
+matched its previous translated module. Its live inputs remain unverified.
+
+The earlier 40 missing keys were absent in the offline scan. Check capture
+integrity and control identity before attempting any imports.
+All 22 C tests and 155 Python tests passed, along with translator self-tests,
+the runtime map check, cave and translation checks.
+
+## Previous Persona 3 Reload movie playback build
+
+Build `71c33ab44ce3903f56185a174a3962d2614cef57` adds H.264 decoding to
+the movie worker. Deploy the repacked NSP with the same 14,778-entry
+shader override. Settings and the staged game configuration are unchanged.
+
+- NSO SHA-256 `d055f55aaa2c16ff4dd42c25108eeea57d9b7610fc8b523adcbffc1a011b00c6`
+- NSP SHA-256 `6d9938866d65c80051028552b5bb6780baa96bdfe00c025e847a723cb92675e0`
+
+On hardware `2018ce7b` reached 1,915 presents with a healthy GPU queue,
+three override hits and no missing shaders or skipped work. The H.264
+constructor rejected CPU NV12, leaving event registration to fail and
+the game to assert. The SDK configuration helper supplies lowercase
+`avcc`. Both OP streams use Annex B High profile level 4.0, CABAC,
+1920×1088 at 29.97 fps. Both decoded fully on the host (6,516 pictures).
+The host also passed a 45-picture reordering and drain test with 33 B frames.
+
+The first runtime build compiles pinned LGPL FFmpeg with only the H.264
+decoder. See docs/building.md and docs/licences.md for dependencies and
+relinking. Large allocations use the existing video reservation. The
+separate codec service still supports VP8/VP9 only. The new runtime passed
+the map check, 55 shader comparisons, 22 host C tests, 152 Python tests,
+16 caves and the translation checks. NSP main matched and NPDM was 24 MiB.
+
+Next hardware run should check event registration, Configure, first picture,
+output cadence, video memory peak on teardown, audio sync and progress to
+the title and gameplay. CPU decode speed and thermal behaviour are unmeasured.
+
+## Present and scene filters
+
+Runtime `fd053f0eb8bb7efcabeb25e0ec6f6932f58d6bf3` (SHA-256
+`658ae3f5980aaefc90211cb57aaa4c5a61d459b8f796b79fb62ecf3b6496f0c9`)
+and Settings were built in devkitA64 Docker. All 55 DKSH payloads matched
+the decompressed runtime with patched uam. Fire Emblem exposes
+`catrom_sharp`, `cas` and `scene_smaa_fast` without changing defaults.
+CAS switches to sharpened Catmull-Rom above 4× area per draw.
+
+Fire Emblem was subsequently repacked with runtime `2018ce7b`. Extracted
+`main` matched the NSO byte for byte. The 24 MiB NPDM reservation, all
+16 NACP language entries and the icon matched the previous package.
+NSP SHA-256 is `1cab79c11e9d64d2a1dc05e0b2cc4719cd83152940b3d242a2045f70eaca2c47`.
+Install the NSP and sync only the staged game.ini for this profile
+(`2f8ded7783d914f2e68a2aca0c07084383440a5627c9349f992108cd94e24e23`).
+Keep settings.ini. Transfer and console testing remain pending.
+
+The 20 portable C tests and 150 Python tests passed. The additional
+`tests/test_upscale_gl.c` test uses Mesa EGL and the generated GLSL
+variants after the game build. SDR and HDR boot patterns passed in software.
+Console boot, image quality and GPU timings still need hardware checks.
+
+## Persona 3 Reload embedded GPU pointers
+
+Build `2018ce7b68fada85c6c2d536d65d6ba81cea61e0` introduced the updated
+`shaders.fix.pack`. The SD override is required. The clean runtime
+contains all 55 patched-uam payloads and the repacked NSP has identical main
+bytes and a 24 MiB NPDM reservation. SHA-256 values follow.
+
+- NSO `3de379ede3ea6a5f0479e222196dbb2f1790ed2fbfc0d397d2ba9b8f0c838f6a`
+- NSP `315740bd1ddab06806886ea053266a1c45b57edb3b0115370459a74818ae98e4`
+- Fix pack `75ebab438045af6d525e2b6982965f8be66ac6c57302ed8d18d8402d3d03b2fe`
+
+The staged override matches the 158,652,048-byte output. The retained
+compute entries include `b9363f8b98d7e3ca`. In vertex shader
+`49f665fc39d6bcce`, CB16 words 16 and 17 supply the native pointer and
+words 12 and 8 supply bindless buffer handles. Settings remains current
+at build `4117114174e667a8895528e1c5b0b2ee1cae5073` with NRO SHA-256
+`0c9c69ca2d721e66e7c6c904485fc42be856b47be2b1306024dbdcc8cf77c123`.
+
+The previous run hit a GPU page fault at address zero. The old shader
+pipeline lost game UBO pointers by assigning unbindable storage slots.
+GLSL translation now keeps native 64-bit addresses and the packer rejects
+unresolved SSBOs. Of 32,197 metadata files, 13,794 fragment, 925 vertex and
+two geometry shaders needed recompilation. The override retains the 57
+existing entries byte for byte and contains 14,778 entries. The original
+translation cache predates this fix. Regenerate it before a full repack.
+
+Translator self-tests, 152 Python tests, 21 host C tests including software
+EGL, the license map, 16 caves and both translation catalogs passed.
+The hardware run above passed the prior GPU fault. With INFO logging, collect
+`gpu-fault.bin` for page or method errors and `gpu-timeout.bin` for timeouts
+when a list snapshot is available. The prior run does not isolate one draw.
+
+## Persona 3 Reload GPU error and stop diagnostics
+
+Build `9a86cc73c5075b1c58fdc46fbf112b75d0752116` produced the page fault above.
+Only Persona was repacked. All 49 shader payloads matched the decompressed
+NSO in the clean patched-uam build. The NSP's main matched the NSO and
+the embedded NPDM reserves 24 MiB. The license map, 20 host C11 tests,
+150 Python tests, 16 caves and both translation catalogs passed.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Runtime NSO | `d691210cd35cdf19acb6647378064c34fb848bba3938c7ba20835dfbc9a7869c` |
+| Persona NSP | `134014b3aa8e142e8d999addc51327883fd7fff012e29870fad0d1666953eed0` |
+| Staged Persona game.ini | `21a442ca0c6dc1332b7d7328e64e1a4bca772f79d28e384d93f4a81be8d04a90` |
+
+On hardware `68603243` had 1,076 nonblack grids of 1,135 through present
+1200, with 298 consecutive. The network applet returned and the game
+regained focus. After 1,269 presents the SDK worker called svcBreak.
+The matching SDK's GPU error callback saw the system event from
+IApplicationFunctions command 130 signalled. The sampled IPC was in
+the abort observer. The log cannot identify the underlying GPU fault.
+Minimum free memory was 690 MiB and no physical maps failed.
+
+Repeat with info logging and diagnostics enabled. Collect the final
+queue state, channel notification and error info, failed record range
+and any fault capture before changing replay. The graphics service now
+checks live channels before teardown even without another submit. The
+supervisor reports shader and draw/dispatch totals on stops. Startup
+removes the previous missing-shader list. A clean run may have no file.
+
+### Previous shader unbind build
+
+GNU build ID `68603243b6a18b8c70803225a36b40cdeb5cce38` (1,353,315 bytes).
+Only Persona was repacked. The clean devkitA64 build used patched uam.
+All 49 shader objects matched the decompressed NSO. The final NSP's main
+matched the NSO byte for byte and its NPDM reserves 24 MiB. The license
+map, 16 caves, 20 host C11 tests, 150 Python tests and both translation
+catalogs passed.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Runtime NSO | `dfeaa806a83b6d0d6ef890f8d0b027a473dcdadec01a5a77c8fbfc3abf2f9c00` |
+| Persona NSP | `c417a724fa7e1fc7645a90399ac72255782b2889d2297ad3aeca0d722b0013d5` |
+| Staged Persona game.ini | `21a442ca0c6dc1332b7d7328e64e1a4bca772f79d28e384d93f4a81be8d04a90` |
+
+The staged configuration retains the 48 GiB patch with hold zero, bypass
+off and UI bisection off. Scheduled writer captures at 66 and 900 still
+run. Visual confirmation and Fire Emblem performance comparison are pending.
+
+### Hardware result from c6aff59d
+
+The dialog flashed briefly. Of 1,135 grids, 33 were nonblack including
+66 and 900. In the second sweep only program, state and full restored
+186/576 RGB for all six frames each. The 60-draw UI pass went from zero
+to 4,746,489 fragment invocations with 252 VS invocations and 153 clipper
+inputs and outputs in both cases. The first sweep showed smaller content.
+Readbacks skipped the full intervention on 259 and 261.
+
+Replay recorded a live geometry program followed by explicit null binds.
+bind_program cleared the software slot but returned before disabling the
+GPU stage. The diagnostic full graphics mask disabled absent stages.
+The new replay path disables previously occupied optional stages on null
+binds and cancels a folded geometry restore. No per-draw rebind or wait.
+
+## Previous Persona 3 Reload scanout test
+
+Persona-only GNU build ID `a06041fcbc0dbed8a8a315c0df65509d67c1bcec`
+(1,349,473 bytes). Package readback matched main byte for byte and confirmed
+the 24 MiB NPDM reservation. Patched uam and the 48 MiB heap remain in use.
+Fire Emblem's package and memory work are unchanged.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Runtime NSO | `810f681b7d821a4841206849bfdf833cc034bda2d6c7fcfbd9be001ed8be60bd` |
+| Persona NSP | `152f8154ecbd4cd53c66268b2d1d4b8dcd3c530eab55fc397363cfe47a5f78a9` |
+| Staged Persona game.ini | `2bdfdee2cee685569682a803009500d5ad62c2ed1809c62682766ed54e151717` |
+
+Both 7812c723 captures show focus 1, one successful managed layer (AM 40),
+Default OpenLayer (VI 2020), a 60-byte parcel and binder 20. Persona opens
+layer 180 during NVN bootstrap. CreateLayer reuses it. Fire Emblem opens
+188 during CreateLayer and reuses its two-buffer chain after one present.
+Persona has three buffers, upper-left origin at window creation and a zero
+guest crop that selects the full 1920x1080 source. Both output 1280x720.
+Neither requests vi:u directly in the captured guest service trace.
+Persona main references VI frame history and vsync in addition to the
+hooked calls. No visibility or Z setter surfaced in main or sdk.
+The DLSS and display slimming self-test errors are separate from VI setup.
+
+The linked libnx path initializes binder references and connects the producer.
+Deko3d configures dimensions, slots and transform, dequeues and requests
+buffers, then queues through Binder transactions. No VI defect was established.
+The old post-copy grids had RGB at 10/576 points on 66 and 186/576 on 900,
+all alpha 255. The user saw black. Physical scanout remains unverified.
+Diagnostics log FitToLayer, actual window geometry, crop, transform, interval,
+slot and QueueBuffer result. AM controls visibility and Z, which remain
+unqueried. A successful queue alone cannot prove panel visibility.
+
+## Persona startup and Fire Emblem hitch investigation
+
+The previous shared runtime has GNU ID
+`7812c723000d7115ce951ba00f5df264a96a3a2e`, patched uam
+`3f0066b76e0e1d78`, a 48 MiB launcher heap and a 24 MiB NPDM reservation.
+Both NSPs contain the same NSO. The Fire Emblem patch ZIP preserves the
+official icon, all 16 UTF-8 control slots, the Settings NRO, game configuration
+and 876 shader overrides. Its installation notes describe the new runtime.
+The older build notes below describe earlier snapshots.
+
+### Unified hardware test build
+
+The 1,346,633-byte NSO and both installed-title packages passed host
+readback. The ZIP contains the same Fire Emblem NSP. Nothing was deployed.
+The Chapter 4 dialogue and the Persona frontend still need hardware tests.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Runtime NSO | `34a63937d4ba4ad7019256f5f31271c7ed628535dff39cdaaa29243f0dc0eca8` |
+| Fire Emblem NSP | ec592277a7cd0fd2d54a9616ccc54254a0654f2f2e9853e93a44d0a350108477 |
+| Persona NSP | 2faa1d21cc35f9f87785ea11d003bffb97762a89bcdd6008d25cc6dd5df142be |
+| Fire Emblem patch ZIP | 9f2f09e8b071b7e83be51998fde442fe015b90ae0cae83a4a4b30d90f727304e |
+
+On the previous build (fb504afa), 23,080 DSP updates produced 166,928
+hits, 106 copies, no fallbacks and no errors. Peak active data was
+3,402 KiB across 933 pages. The new arena reserves 8 MiB instead of
+16 MiB per staged pool. Both renderer revisions passed host checks for
+capacity, pinned loop data, LRU eviction on the third 3 MiB slice and
+direct fallback at 8 MiB plus one byte. Check copies, fallbacks, errors
+and playback through Chapter 4 dialogue, loops, pauses and scene changes.
+
+One large sparse pool can use the shared video side allocator at a time.
+A 32 MiB minimum, more than 8 MiB unbacked and the fault reserve gate
+admission. Other pools retain direct backing. The cache retains submitted
+wave and context slices through the next acknowledged update. New data
+at reused addresses is compared before reuse. The synchronous IPC restores
+guest fields even on transport failure. A direct fallback after attach
+requires a spare renderer slot for the original pool. Both attachments
+must detach before release. If there is no spare or the slot is claimed,
+the update fails closed. The auxiliary pointer scan and spare-slot protocol
+still need real renderer validation.
+
+Large GPU pool reports count 4 KiB pages using kernel region queries
+and log texture/image descriptor writes. A failed walk reports -1.
+Each pool is a separate virtual range snapshot. Shared backing across
+pools may overlap. The four old cold pools had 477 live textures and
+312.86 MiB logical capacity. Descriptor registration writes GPU addresses
+and a shader can compute a handle after the last observed bind. A drained
+queue cannot prevent that later read. No live GPU pool is swapped out.
+The existing zero reclaim remains available for eligible guest audio pages.
+The fault handler maps writable zero pages directly. Other cores can read
+those pages before a decompressor finishes, even under the physical-map
+lock. Nonzero CPU spill remains disabled. No swap round trip was tested.
+
+### Persona compute shaders and first frame
+
+Use the new Persona `shaders.fix.pack` alongside the existing base pack.
+All 57 affected compute entries compiled, including the only missing key
+in the hardware trace, `b9363f8b98d7e3ca`. Its DKSH is 2048 bytes.
+The first six LDG instructions fetch three pointers through compute
+uniform slot 13. Five further LDGs and four STGs use their native GPU
+addresses. All 57 modules passed pack readback and SM53 disassembly.
+The other 33 compute failures are outside this group. Confirm a visible
+picture and check for GPU faults on hardware.
+
+Translator output version 5 needs the matching patched uam. Static
+descriptors still use normal buffer bindings. For untraced addresses,
+the private GLSL builtins carry the upper and lower words separately.
+The compiler uses an internal TGSI buffer index outside the 16 deko3d
+slots and builds a native address pair. A small store preserves neighboring
+bytes through compare-and-swap. Unsupported subword atomics fail explicitly.
+The SPIR-V pool lookup stays separate. Full-width game UBO handles for
+buffers and images now use the descriptor pools, including surface atomics.
+The packer reports 63 skipped static image bindings for these synthetic
+pool entries. The generated shaders consume their handles directly.
+The all-module invalidation for `43e3240feb0a9a98` remains in the history.
+
+### Active frame probe and isolated Persona test
+
+With shaders loaded, 60 consecutive complete black grids and five dark
+display samples still trigger a capture. Gaps and startup transitions reset
+the streak. With diagnostics on, presents 65 and 899 arm captures for
+66 and 900. Check the actual frame number after the queue fences complete.
+Up to eight shader, blend or mask transitions per captured window writer
+include the original state and a post-draw grid. The bypass flag identifies
+temporary RGB One/Zero/Add and alpha Zero/One/Add substitution for enabled
+window target-zero DstAlpha/InvDstAlpha/Add draws. Replay restores the
+original blend immediately. The game.ini switch diag_ui_dst_alpha_bypass
+overrides settings.ini and defaults to off.
+
+On fb504afa, frame 900 pass 35 wrote center RGBA 00074600 with
+9/16 nonblack samples under normal blending. The staged Persona game.ini
+keeps the 48 GiB patch with bypass off. Keep the base pack and the clean
+57-entry shaders.fix.pack. Enable diagnostics and info logging.
+
+For frames 66 and 900 compare the final writer with the pre-copy and
+post-copy writer grids. They use the same normalized points in the window
+crop and display area. Both present stages also report a 32 by 18 grid.
+The display readback precedes overlays. The original raw-format blit or
+fenced upscale is followed by a swapchain-only alpha clear with mask A.
+Expect center alpha ff, a_nz 576/576 and a=255..255 on the display.
+Check RGB, quarter points and visible output on hardware. The host mock
+checks the mask, target, scissor and clear value only.
+
+All 20 host C11 programs and 150 Python tests passed, along with translator
+self-tests, cave, i18n, public tree, runtime license map and text checks.
+
+For the previous isolation experiment only, copy the external `shaders.fix.diag.pack`
+to the SD game directory as `shaders.fix.pack`. Set `diagnostics = on`.
+Restore the clean pack under that same SD name after testing. The diagnostic
+filename alone is never loaded. All 57 compute blobs match the clean backup.
+The diagnostic fragment module for `5199e5f62b777c76` is now a 512-byte
+DKSH with a single opaque magenta output at location zero. It has no
+resource bindings or branches. All 58 DKSH entries passed readback.
+The old four-quadrant shader is retired.
+
+The first successful draw of each window pass is captured in submission
+order, up to 12 candidates on four queues. Only writers of the actual
+presented texture are reported. Locate the first writer by VS and PS,
+since pass numbering can change. The two controls require a single
+noninteger 4-byte window color target, base mip and layer, single sampling,
+available GPU backup memory and a valid VS and PS. The queue saves all
+pixels, clears to magenta (A), clears to transparent black and draws the
+embedded vertex-ID triangle in cyan (B), then restores pixels and state
+before the actual game draw (C). Each has an independent 16-point grid.
+A failed backup or unsupported target skips A and B. Counters are deltas
+around B and C with no reset. Check B's coverage before trusting zeroes.
+VS, clipper input/output and FS invocations help distinguish vertex input,
+clipping and rasterization. Check masks, scissor, culling and depth before
+blaming a shader. Magenta in C confirms coverage with the replacement PS.
+Compare with the clean run and later writers to isolate the original PS.
+A sparse grid can miss small primitives. Hardware confirmation is pending.
+
+Draw, raster, index, vertex and VS UBO lines describe the first successful
+draw. Indirect arguments and buffer words are CPU snapshots at replay and
+can lag GPU writes. The writer summary, state and PS bindings describe
+the last successful draw. Color and alpha use deko3d source
+factor, destination factor and equation. Depth shows test then write.
+Words are hexadecimal in offset order from 0x00 through 0x3c. Every
+referenced game UBO is a candidate. The probe ORs words 8 and 12 and
+checks the active descriptor pools. Sampler `present` means in range,
+mapped and nonempty. There is no separate sampler registration history.
+Texture `valid` requires a matching registered descriptor. Producer means
+the latest earlier captured draw pass targeting that slot, mip and layer,
+including MRT outputs. Copies, resolves and compute writes can intervene.
+The 192 ordinary grids have 48 extra slots for window readbacks. Unreadable samples are
+inconclusive and nonzero bytes may include alpha.
+
+```text
+black writer pass %u tex %u %ux%u fmt %x draws %u skipped %u last VS %016lx PS %016lx %s
+black draw pass %u first VS %016lx PS %016lx prim %u %s count %u first %u base_vertex %d instances %u base_instance %u indirect %lx%s
+black index type %u gpu %lx values %s
+black attr %u stream %u offset %u size %u type %u fixed %u raw %08x
+black VB slot %u gpu %lx size %lu stride %u divisor %u words %s
+black VS UBO slot %u gpu %lx size %lu words %s
+black first pass %u viewport (%s) scissor (%u,%u,%u,%u) mask %x blend %u depth %u/%u stencil %u
+black raster pass %u discard %u sample_mask %04x polygon %u/%u front_face %u depth_clamp %u depth_clip %u cull %u
+black counters pass %u %s samples %s vs %s clip_in %s clip_out %s fs %s
+black iso clear pass %u tex %u %s
+black iso known_tri pass %u tex %u %s
+black iso orig_draw pass %u tex %u samples_passed %s %s
+black state pass %u viewport (%s) scissor (%u,%u,%u,%u) mask %x blend %u color %u/%u/%u alpha %u/%u/%u depth %u/%u stencil %u cull %u
+black pools tex %lx count %lu samp %lx count %lu
+black PS UBO slot %u gpu %lx size %lu words %s
+black handle slot %u value %08x tex_id %u %s samp_id %u %s
+black source tex %u %ux%u fmt %x mip %u layer %u %s
+black producer pass %u color %u tex %u draws %u VS %016lx PS %016lx
+black producer none tex %u
+black bound PS slot %u tex %u fmt %x %s
+black intermediate pass %u tex %u %ux%u fmt %x draws %u %s
+black frame %lu presented tex %u writers %u intermediate %s%s
+black skipped %s key %016lx count %u
+```
+
+Viewport expands to `%g,%g,%g,%g`. Short UBOs print all complete words up to 16.
+An inaccessible range prints `unmapped`. PS handle decoding needs 13 words. Four-byte grids report center bytes, rgb_nz, a_nz and the alpha range. Missing copies print unreadable.
+Both NSPs passed embedded main and NPDM checks. The Fire Emblem ZIP
+passed CRC and payload comparison. All 20 host C11 tests, 150 Python
+tests, translator self-tests, cave, i18n and runtime license map checks
+passed. A temporary host harness exercised invalid UBO ranges, handle
+decoding, descriptor mismatch and pool bounds.
+
+Persona update 262144 defines VP9 output properties with a 32-bit ColorSpace
+output before the timestamp. The decoder slot is the ninth argument. The SDK
+also exports a second initializer taking two sizes. The SDK defines all 20
+mandatory hooks, all five ABI groups and eight required helpers. All 13 VP9
+imports in subsdk0 have matching hooks. The new properties adapter returns
+zero for color metadata pending confirmation of the SDK enum. Watch for
+first init, libvpx open and decode, then the first picture. Hardware must
+still establish whether the decoder participates in the black screen.
+
+The first eight distinct synchronous IPC failures include the immediate SVC
+caller. With zero shader loads, 60 consecutive complete black 32 by 18 grids
+and five black display samples arm three command summaries and six thread
+creation traces once. Gaps reset the streak. The SDK trampoline signature
+and stack bounds gate the ThreadType callback lookup. Sampling can miss
+small visible elements. Device queries now report 2048 layers, 16384 for
+2D and cube dimensions, and no image access through texture handles.
+Items 0x67, 0x74 and 0x7a remain unknown and return zero.
+
+### Fire Emblem transition and lighting
+
+On the previous hardware build, 45 of 204 speculative maps were reused
+and 159 expired unused. The transition took 1193 ms against 1059 ms
+before speculation. Blind 0x24 offers now stop before the residency
+walk and service call. Demand mapping, reclaim pins and the 16 MiB
+fault-remap reserve remain. The opt-in experiment counts time, attempts
+and pending slots separately. A full pending list can reopen on promotion
+within the same frame. Recheck frame 418 on hardware. The 16-slot
+64 KiB RomFS page cache is unchanged.
+
+| Fragment shader | Active override GPRs | Scratch bytes | SASS override / base | Cached GLSL |
+| --- | --- | --- | --- | --- |
+| Deferred lighting `88d7f48d93663021` | 160 | 0 | 4488 / 4674 | 135 fetch sites, one size query, three loops |
+| Five-target G-buffer `4667d1ae128f4173` | 21 | 0 | 181 / 206 | Four 2D samples, no loops |
+
+The cached lighting GLSL reproduced the active override byte for byte.
+Hoisting repeated constant UBO handles gave identical DKSH. The 128
+register cap produced 97 GPRs, 15872 scratch bytes per warp and 5540
+active instructions. The 96 cap produced 90 GPRs, 19968 bytes and 5855
+instructions. Both spilled. Keep the original override. Counts exclude
+scheduling words, NOPs and padding. The inner loop spans 1474 active
+instructions including 373 FMUL, 252 FFMA, 13 TEX and one TXQ.
+Dynamic trip counts and actual GPU time require hardware. The 9.68 ms
+G-buffer measurement covers the entire pass.
+
+Across 1531 locally available Fire Emblem inputs, the previous and new
+translators produced identical GLSL and binding JSON. This includes 740
+of the 876 override keys and all 960 keys in the separate load trace.
+The remaining override sources are available as cached GLSL. Across
+all 876 cached inputs, `o2n_uamcheck.py` found byte-identical output
+for all 874 distinct sources, zero baseline failures and zero misses. The final Windows compiler reproduced
+the exact lighting binaries for the baseline, handle hoist and register
+caps. The translator self-test includes a compute pointer chain, an
+atomic and a store.
+
+All 20 host C11 tests, 150 Windows Python tests, 16 caves, both translation
+checks and the runtime map license check passed.
+
+## Local HDR and diagnostics build
+
+Runtime GNU ID `55ebc11e7548fae6327ae81886124a4120fb2eda` uses patched
+uam `43e3240feb0a9a98`. The Catmull-Rom HDR regression reproduces the
+first failure at (4,4) before bounding the mapped five-tap result and
+passes the unchanged readback check afterwards. Both local wrappers
+contain the rebuilt NSO. The local Persona profile embeds its update
+patch in the staged game.ini. Deploy that file with the wrapper.
+
+Hardware verification remains open. Check Persona startup and the two
+float checks on Fire Emblem, then capture hitch reads, pre-map reasons
+and depth-only timings with diagnostics on. Read-ahead totals count
+packed pieces. The per-frame maximum covers whole IStorage reads and
+reports their starting chunk (-1 for loose or overlay) and path. The
+snapshot is best effort under contention. Diagnostics include timed
+512 and 1024 square depth binds outside the usual top 32.
 
 ## Large module verification for v0.1.4.1-r1
 
@@ -149,7 +721,7 @@ The host C11 regression models the two adjacent scene mappings and verifies they
 | Latest verified Switch runtime | `build/o2n-game.nso` is 1,244,151 bytes. The devkitA64 Docker build used patched `o2n-uam` `43e3240feb0a9a98` and `uam-kind = o2n`. |
 | Latest Fire Emblem lighting test | Switch 1 ran runtime `04ddfc483537d641` and recompiled shader pack `a14cf17a6ea2d87d`. Indoor SSAO and Obelisk Sanctuary lighting passed. Extended gameplay testing is pending. |
 | Prior Switch runtime (Plan A, v14) | `build/o2n-game.nso` was 1,235,873 bytes before the `0.1.4` bump. DBI MTP installed the v14 NSP for testing with the 256 px split RomFS and v13.2 `shaders.fix.pack`. |
-| Latest Switch Settings (scene AA and upscale) | `build/Ounce2NX.nro` is 2,823,092 bytes. GNU build ID `b0d8b7e101244407544ca3db0ef21d580eca37f8`. SHA-256 `aac9385da63a5bac81378a5bd55f579503835b1aa0cd3be35c35b9d89b9f1fb9`. Built in devkitA64 Docker. |
+| Latest Switch Settings (scene AA and upscale) | `build/Ounce2NX.nro` is 2,831,812 bytes. GNU build ID `4117114174e667a8895528e1c5b0b2ee1cae5073`. SHA-256 `0c9c69ca2d721e66e7c6c904485fc42be856b47be2b1306024dbdcc8cf77c123`. Built in devkitA64 Docker. |
 | Prior Switch runtime (scene AA and upscale) | `build/o2n-game.nso` was 1,231,564 bytes. GNU build ID `dd457f5d62a67d6170863845ce8d8e9ad9e1bd08`. SHA-256 `e88450662bd7648771ff5335c6b1eed42fa2f5dc8859412cc59d082c058c3e49`. Built in devkitA64 Docker with `uam-kind = o2n`. |
 | Prior Switch runtime (v11) | `build/o2n-game.nso` is 1,218,618 bytes. GNU build ID `0917e44f347e3e63a2deb637df9a49185980e828`. SHA-256 `b0161407cf81f32b4e376dc53c441d82b98f0b16cdde859e93261a083adaa91b`. Built in devkitA64 Docker with `uam-kind = o2n`. |
 | Prior Switch Settings (v11) | `build/Ounce2NX.nro` is 2,822,884 bytes. GNU build ID `e47d81cea64d584ef5f579b378fc7892484791d2`. SHA-256 `6599de27161858c8fc8ad76fcbb4d37819dca0ace9667f432264c3a82d40dbd0`. Built with Borealis in devkitA64 Docker with the 128-swap parser and the `256` texture-size choice. |
@@ -552,13 +1124,29 @@ Repeated `--override` directories replace matching base paths in order. The
 last match supplies the file and size. Keep the dump, overrides and split image
 in separate directories.
 
-In Fire Emblem Update 1.1.1, all 4,564 standalone `.bntx.zst` archives passed
-validation, covering 8,052 textures across 13 formats. The 256 px sparse
-override trimmed 5,921 textures across 245 archives, saving 2.90 GiB compressed
-and 5.01 GiB uncompressed. The repacked split RomFS image `3f14beac2a30b4d8`
-contains 252,686 files in 13 chunks and occupies 24.17 GiB. The original image
-occupied 27.06 GiB in 14 chunks. The new image was deployed and size-verified
-on Switch 1 through DBI MTP. The existing `movies.pack` remains compatible.
+Fire Emblem Update 1.1.1 has 4,564 standalone `.bntx.zst` archives
+and no loose `.bntx`. The fresh scan found 12,211 textures including
+3,950 with a non-power-of-two dimension. All 84 textures in
+`UI/Gmap/gmap_textures.bntx.zst` are in that group and remain unchanged.
+The first embedded BNTX in each of 738 particle containers parsed successfully
+with 9,949 additional textures in total. Those containers remain untouched.
+
+All three verified runs passed with zero errors. The tool requires an
+explicit maximum size. Input totals were 4,840,502,603 bytes on disk and
+9,417,968,312 bytes decoded.
+
+| Cap | Changed archives | Changed textures | File MiB saved | Decoded MiB saved |
+| --- | ---: | ---: | ---: | ---: |
+| 512 | 216 | 3,270 | 2,381.67 | 4,307.59 |
+| 256 | 245 | 5,921 | 2,965.70 | 5,126.21 |
+| 128 | 264 | 6,322 | 3,126.58 | 5,343.60 |
+
+The new external `bntx-trim-override` uses 256 px. It saves 3,109,765,451
+file bytes and 5,375,215,840 decoded bytes versus the dump. All 245 files
+match both the earlier override and the bytes inside split image
+`3f14beac2a30b4d8` (252,686 files, 13 chunks, 25,947,249,436 bytes).
+No rebuild is needed. The existing image was previously deployed through
+DBI MTP. The external inventory lists every archive and marks replacements.
 
 ## RG16F array image stores and vertex remainder
 

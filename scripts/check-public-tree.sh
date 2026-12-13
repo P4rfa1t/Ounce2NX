@@ -37,7 +37,7 @@ for f in "${files[@]}"; do
     case "$f" in
         .env|private/*|data/*|external/*)
             fail "private file is tracked: $f" ;;
-        *.nsp|*.nup|*.nca|*.xci|*.kip|*.romfs|*.exefs|*.tik|*.sav|*.save|*.cnmt|*.nro)
+        *.nsp|*.nup|*.nca|*.xci|*.kip|*.romfs|*.exefs|*.tik|*.sav|*.save|*.cnmt|*.nro|*.nvn2)
             fail "game/package file is tracked: $f" ;;
         prod.keys|title.keys|dev.keys|keys.dat|keys.txt|keys.ini|*.keys)
             fail "key file is tracked: $f" ;;

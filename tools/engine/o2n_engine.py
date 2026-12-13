@@ -2597,8 +2597,9 @@ def copy_now(info, folder):
                        [file_stamp(os.path.join(pdir, sd.PACK_FIX_NAME)),
                         file_stamp(os.path.join(pdir, sd.SBUF_NAME))])
         # Only when it is there, so records made before the table stay equal.
-        if os.path.isfile(os.path.join(pdir, sd.GSFOLD_NAME)):
-            now["pack"].append(file_stamp(os.path.join(pdir, sd.GSFOLD_NAME)))
+        for name in (sd.GSFOLD_NAME, sd.IDENTITY_NAME):
+            if os.path.isfile(os.path.join(pdir, name)):
+                now["pack"].append(file_stamp(os.path.join(pdir, name)))
     movies = os.path.expanduser(info["local"].get("movie_pack") or "")
     if movies and os.path.isfile(movies):
         now["movies"] = [os.path.abspath(movies), file_stamp(movies)]
@@ -3317,7 +3318,7 @@ LOCAL_PARTS = ("nsp", "pack", "work", "movies")
 LOCAL_TITLES = {"nsp": "Title (NSP)", "pack": "Shader pack", "work": "Shader work files",
                 "movies": "Movie pack"}
 PACK_FILES = (["shaders.pack"] + ["shaders.%d.pack" % k for k in range(1, 8)] +
-              ["shaders.fix.pack", "shaders.sbuf", "shaders.gsfold", "shaders.uam.json"])
+              ["shaders.fix.pack", "shaders.sbuf", "shaders.gsfold", "shaders.id", "shaders.uam.json"])
 
 
 def app_folders(folder):

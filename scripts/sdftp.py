@@ -38,7 +38,7 @@ Commands:
                                     (build/Ounce2NX.nro) when it is built
   push-pack <profile>               upload only the shader pack, as push-game
                                     does (its parts, shaders.sbuf,
-                                    shaders.gsfold, the fix pack)
+                                    shaders.gsfold, shaders.id, the fix pack)
   push-code <profile>               upload only the game's ExeFS modules, as
                                     push-game does
   push-sbuf <profile>               upload only shaders.sbuf from the folder of
@@ -416,6 +416,7 @@ PACK_FIX_NAME = "shaders.fix.pack"  # O2N_PACK_FIX_NAME
 MOVIES_NAME = "movies.pack"  # O2N_ROVL_NAME
 MOVIES_MAGIC = b"O2NROVL1"  # O2N_ROVL_MAGIC
 SBUF_MAGIC = b"O2NSBUF1"  # O2N_SBUF_MAGIC
+IDENTITY_NAME = "shaders.id"
 GSFOLD_NAME = "shaders.gsfold"  # O2N_GSFOLD_NAME
 GSFOLD_MAGIC = b"O2NGSFD1"  # O2N_GSFOLD_MAGIC
 
@@ -1563,7 +1564,7 @@ def ini_text(profile):
                  "# their option is on (docs/profile.md).\n")
         info += "".join("gpu_max_anisotropy = %s\n" % v for v in aniso)
         print("game.ini: gpu_max_anisotropy = %s" % ", ".join(aniso))
-    for key in ("scene_fxaa", "scene_smaa", "scene_fxaa_console"):
+    for key in ("scene_fxaa", "scene_smaa", "scene_smaa_fast", "scene_fxaa_console"):
         aa = read_scene_aa(profile, options, key)
         if aa:
             info += "# Apply scene anti-aliasing before upscaling.\n%s = %s\n" % (key, aa)
@@ -1583,6 +1584,19 @@ def ini_text(profile):
         info += "# Memory the stall report shows (include/o2n/peek.h).\n"
         info += "".join("stall_dump = %s\n" % v for v in dumps)
         print("game.ini: %d stall_dump line(s)" % len(dumps))
+    for key in ("diag_ui_dst_alpha_bypass", "diag_hold_frame", "diag_ui_bisect"):
+        entries = read_key_lines(profile, key)
+        if entries:
+            at, value = entries[-1]
+            valid = value in ("on", "off")
+            if key == "diag_hold_frame":
+                valid = bool(re.fullmatch(r"[0-9]{1,10}", value)) and int(value) <= 0xffffffff
+                if valid:
+                    value = str(int(value))
+            if len(entries) != 1 or not valid:
+                die("%s: expected one %s value (%s)" %
+                    (at, key, "uint32" if key == "diag_hold_frame" else "on or off"))
+            info += "%s = %s\n" % (key, value)
     check_all_written(profile, info)
     return prof["folder"], info.encode()
 
@@ -1789,6 +1803,17 @@ def push_pack(card, prof):
     push_sbuf(card, prof, False)
     push_gsfold(card, prof, False)
     push_fix(card, prof, False)
+    table = os.path.join(os.path.dirname(parts[0]), IDENTITY_NAME)
+    remote = "%s/games/%s/%s" % (ROOT, prof["folder"], IDENTITY_NAME)
+    if os.path.isfile(table):
+        with open(table, "rb") as f:
+            data = f.read((4 << 20) + 41)
+        if (not 40 < len(data) <= (4 << 20) + 40 or len(data) % 40 or
+                data[:8] != b"O2NSID01" or hashlib.sha256(data[40:]).digest() != data[8:40]):
+            die("invalid shader identity table %s" % table)
+        card.put_bytes(data, remote)
+    elif card.remove(remote):
+        print("  removed stale %s" % IDENTITY_NAME)
     # Higher parts left from an earlier, larger pack would still be read.
     for n in range(len(parts), PACK_PARTS):
         if card.remove("%s/games/%s/%s" % (ROOT, prof["folder"], PACK_PART_FMT % n)):
@@ -1929,7 +1954,7 @@ def rm_targets(card, folder, title, parts):
         elif part == "pack":
             add(part, game, with_parts(PACK_NAME, *[PACK_PART_FMT % k
                                                     for k in range(1, PACK_PARTS)],
-                                       PACK_FIX_NAME, SBUF_NAME, GSFOLD_NAME, WARM_NAME),
+                                       PACK_FIX_NAME, SBUF_NAME, GSFOLD_NAME, IDENTITY_NAME, WARM_NAME),
                 top)
         elif part == "fix":
             add(part, game, with_parts(PACK_FIX_NAME), top)
