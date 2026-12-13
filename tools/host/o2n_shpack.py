@@ -159,9 +159,9 @@ SBUF_MAGIC = b"O2NSBUF1"
 def sbuf_slot(stage, b):
     """The game's storage buffer slot of a translator sbuf entry (SBUF_FROM_UBO | r
     for a compute uniform slot read through global memory), or None."""
-    if b.get("cb_slot", -1) != 0:
+    if b.get("cb_slot") != 0 or not isinstance(b.get("cb_offset"), int):
         return None
-    o = b.get("cb_offset", -1)
+    o = b["cb_offset"]
     if stage == "cs" and UBO_TABLE_CS <= o < SBUF_BASE["cs"]:
         return SBUF_FROM_UBO | (o - UBO_TABLE_CS) // 4 if (o - UBO_TABLE_CS) % 4 == 0 else None
     off = o - SBUF_BASE[stage]
@@ -171,14 +171,18 @@ def sbuf_slot(stage, b):
     return s if s < MAX_BUF else None
 
 
-def storage(stage, lst):
-    """The {binding, game slot} pairs the runtime can bind, and how many it cannot."""
+def storage(stage, lst, key="<unknown>"):
+    """Every compiled SSBO must have a runtime binding, even for a patch pack."""
     ok = []
     for b in lst:
         s = sbuf_slot(stage, b)
-        if s is not None and 0 <= b.get("binding", -1) < MAX_BUF:
-            ok.append((b["binding"], s))
-    return ok, len(lst) - len(ok)
+        binding = b.get("binding")
+        if s is None or not isinstance(binding, int) or not 0 <= binding < MAX_BUF:
+            raise ValueError(f"shader {key} stage={stage}: unresolved SSBO binding={binding} "
+                             f"cb_slot={b.get('cb_slot')} cb_offset={b.get('cb_offset')}. "
+                             "Retranslate this shader before packing.")
+        ok.append((binding, s))
+    return ok
 
 
 def scratch_of(dksh):
@@ -187,14 +191,27 @@ def scratch_of(dksh):
     return struct.unpack_from("<I", dksh, po + 20)[0] if po + 24 <= len(dksh) else 0
 
 
+def check_native_handle(meta, resource):
+    """A fixed binding fed from a game UBO has no entry in the NVN tables.
+    Old translations emitted these even when no SSBO was present. Pool
+    declarations instead represent native handles used by shader code."""
+    bank = resource.get("cbuf_slot", -1)
+    if 3 <= bank < 17 and resource.get("array", 1) < POOL_ARRAY:
+        raise ValueError(f"shader {meta.get('key', '<unknown>')} stage={meta['stage']}: "
+                         f"unresolved texture/image binding={resource['binding']} "
+                         f"cb_slot={bank} handle={resource['handle']}. "
+                         "Retranslate this shader before packing.")
+
+
 def entry(meta, dksh):
     """(pack entry, bindless textures/images skipped, other bindings dropped)."""
     st = DK_STAGE[meta["stage"]]
     cb, dropped_cb = buffers(meta.get("cbufs", []))
-    sb, dropped_sb = storage(meta["stage"], meta.get("sbufs", []))
-    dropped = dropped_cb + dropped_sb
+    sb = storage(meta["stage"], meta.get("sbufs", []), meta.get("key", "<unknown>"))
+    dropped = dropped_cb
     tx, im, c2, skipped = [], [], [], 0
     for t in meta.get("textures", []):
+        check_native_handle(meta, t)
         if t.get("array", 1) >= POOL_ARRAY:
             continue
         bound = t.get("cbuf_slot", -1) < 0
@@ -225,6 +242,9 @@ def entry(meta, dksh):
             else:
                 dropped += 1
     for t in meta.get("images", []):
+        if t.get("array", 1) >= POOL_ARRAY:
+            continue
+        check_native_handle(meta, t)
         bound = t.get("cbuf_slot", -1) < 0
         s = slot_of(t["handle"], 0x120, MAX_IMG) if bound else None
         if s is None or t["binding"] >= MAX_IMG:
@@ -343,10 +363,7 @@ def sbuf_table(out, pack, metas):
                    0 <= b.get("slot", -1) < MAX_BUF]
             if sorted((b["binding"], b["slot"]) for b in lst) != sorted(sb):
                 continue
-            fix = []
-            for b in lst:
-                s = sbuf_slot(stage, b)
-                fix.append((b["binding"], 0xFF if s is None else s))
+            fix = storage(stage, lst, key)
             break
         if fix is None:
             unmatched += 1
@@ -578,7 +595,11 @@ def main():
                 if not valid_dksh(d):
                     continue
                 meta = json.load(mf)
-            blob, s, drops = entry(meta, d)
+            meta["key"] = key
+            try:
+                blob, s, drops = entry(meta, d)
+            except ValueError as exc:
+                sys.exit(str(exc))
             skipped += s
             dropped += drops
             chosen[key] = (blob, meta["stage"], scratch_of(d))

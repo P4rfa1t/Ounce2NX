@@ -1,6 +1,7 @@
 using Ryujinx.Graphics.Shader.Decoders;
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.Translation;
+using Ryujinx.Graphics.Shader.Translation.Optimizations;
 using System;
 using System.Collections.Generic;
 using System.Numerics;
@@ -734,7 +735,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             (int handle, int cbufSlot) = ATexHandle(context, x);
 
-            return (handle, cbufSlot, false);
+            // Immediate surface instructions can name a native image handle
+            // in a game UBO. Only the driver table has fixed image slots.
+            bool native = cbufSlot >= Constants.NxFirstUniformSlot &&
+                          cbufSlot < Constants.NxFirstUniformSlot + Constants.NxUniformSlots &&
+                          BindlessElimination.FullNativePool(context.TranslatorContext.GpuAccessor);
+            return (handle, cbufSlot, native);
         }
 
         // SULD Rd, [Ra] (0xb97 formatted with a channel mask at 72..76, 0xb99 binary with a size at 73..76) and SUST [Ra], Rb (0xb9b, 0xb9d): the handle as
@@ -864,7 +870,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // Ounce2NX: bank 2 is the driver table. Other banks hold pool handles even in immediate TEX and TXQ forms.
         private static bool ATexUsesPoolHandle(EmitterContext context, int cbufSlot, SamplerType type)
         {
-            return cbufSlot != TextureOperation.DefaultCbufSlot && (type & SamplerType.Mask) != SamplerType.TextureBuffer &&
+            return cbufSlot != TextureOperation.DefaultCbufSlot && ((type & SamplerType.Mask) != SamplerType.TextureBuffer ||
+                    (context.TranslatorContext.GpuAccessor.QueryTextureArrayLengthFromPool() == 1 << 20 &&
+                     context.TranslatorContext.GpuAccessor.QuerySamplerArrayLengthFromPool() == 1 << 12)) &&
                    context.TranslatorContext.GpuAccessor.QueryHostBindlessPoolHandles();
         }
 

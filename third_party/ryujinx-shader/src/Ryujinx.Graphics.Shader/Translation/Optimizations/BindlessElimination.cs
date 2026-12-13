@@ -545,6 +545,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 ? OperandHelper.Cbuf(Constants.NxFirstUniformSlot + slot, offset.Value) : source;
         }
 
+        internal static bool FullNativePool(IGpuAccessor gpuAccessor)
+        {
+            return gpuAccessor.QueryHostBindlessPoolHandles() &&
+                   gpuAccessor.QueryTextureArrayLengthFromPool() == 1 << 20 &&
+                   gpuAccessor.QuerySamplerArrayLengthFromPool() == 1 << 12;
+        }
+
         private static bool TryConvertBindless(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp)
         {
             if (texOp.Inst == Instruction.TextureSample || texOp.Inst.IsTextureQuery())
@@ -577,7 +584,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 {
                     int cbufSlot = bindlessHandle.GetCbufSlot();
                     int cbufOffset = bindlessHandle.GetCbufOffset();
-                    if (poolHandles && cbufSlot != NvnTextureBufferIndex)
+                    if ((poolHandles || FullNativePool(gpuAccessor)) && cbufSlot != NvnTextureBufferIndex)
                     {
                         return false;
                     }
@@ -751,6 +758,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         {
                             texOp.Format = ShaderProperties.GetTextureFormat(gpuAccessor, cbufOffset, cbufSlot);
                         }
+                    }
+
+                    // A game UBO word is already the native handle. A fixed
+                    // image binding would have no corresponding NVN slot.
+                    if (FullNativePool(gpuAccessor) && cbufSlot != NvnTextureBufferIndex)
+                    {
+                        return false;
                     }
 
                     bool rewriteSamplerType = texOp.Type == SamplerType.TextureBuffer;

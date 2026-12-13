@@ -261,7 +261,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (isBindless)
             {
-                sourcesList.Add(context.Copy(GetSrcReg(context, srcC)));
+                sourcesList.Add(cbufSlot != TextureOperation.DefaultCbufSlot
+                    ? Cbuf(cbufSlot, imm)
+                    : context.Copy(GetSrcReg(context, srcC)));
             }
 
             int coordsCount = type.Dimensions;
@@ -295,7 +297,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             // TODO: FP and 64-bit formats.
             TextureFormat format = size is SuatomSize.Sd32 or SuatomSize.Sd64
-                ? (isBindless ? TextureFormat.Unknown : (cbufSlot != TextureOperation.DefaultCbufSlot ? UniformHandleAtomicFormat(size) : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm, strict: metalAtomics)))
+                ? (cbufSlot != TextureOperation.DefaultCbufSlot ? UniformHandleAtomicFormat(size)
+                    : isBindless ? TextureFormat.Unknown
+                    : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm, strict: metalAtomics))
                 : GetTextureFormat(size);
 
             if (compareAndSwap)
@@ -386,7 +390,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (isBindless)
             {
-                sourcesList.Add(context.Copy(Register(srcC, RegisterType.Gpr)));
+                sourcesList.Add(cbufSlot != TextureOperation.DefaultCbufSlot
+                    ? Cbuf(cbufSlot, imm)
+                    : context.Copy(Register(srcC, RegisterType.Gpr)));
             }
 
             int coordsCount = type.Dimensions;
@@ -569,7 +575,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (isBindless)
             {
-                sourcesList.Add(context.Copy(GetSrcReg(context, srcC)));
+                sourcesList.Add(cbufSlot != TextureOperation.DefaultCbufSlot
+                    ? Cbuf(cbufSlot, imm)
+                    : context.Copy(GetSrcReg(context, srcC)));
             }
 
             int coordsCount = type.Dimensions;
@@ -603,7 +611,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             // TODO: FP and 64-bit formats.
             TextureFormat format = size is SuatomSize.Sd32 or SuatomSize.Sd64
-                ? (isBindless ? TextureFormat.Unknown : (cbufSlot != TextureOperation.DefaultCbufSlot ? UniformHandleAtomicFormat(size) : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm, strict: metalAtomics)))
+                ? (cbufSlot != TextureOperation.DefaultCbufSlot ? UniformHandleAtomicFormat(size)
+                    : isBindless ? TextureFormat.Unknown
+                    : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm, strict: metalAtomics))
                 : GetTextureFormat(size);
 
             sourcesList.Add(Rb());
@@ -680,7 +690,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (isBindless)
             {
-                sourcesList.Add(context.Copy(Register(srcC, RegisterType.Gpr)));
+                sourcesList.Add(cbufSlot != TextureOperation.DefaultCbufSlot
+                    ? Cbuf(cbufSlot, imm)
+                    : context.Copy(Register(srcC, RegisterType.Gpr)));
             }
 
             int coordsCount = type.Dimensions;

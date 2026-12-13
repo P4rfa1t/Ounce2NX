@@ -48,6 +48,21 @@ static class UboBindlessTest
         ok &= CheckPool(Translate(14, 0x118, Read.Buffer, Handle.Computed), Handle.Computed,
             "texelFetch(samplerBuffer(uvec2(", ", 0u)), 0).x");
 
+        ok &= CheckPool(Translate(14, 0x118, Read.Buffer, Handle.Register), Handle.Register,
+            "texelFetch(samplerBuffer(uvec2(", ", 0u)), 0).x");
+        ShaderProgram directImage = Translate(14, 0x118, Read.Image, Handle.Register);
+        ok &= Check(directImage, "UBO image uses a native handle",
+            directImage.Code.Contains("imageLoad(image2D(uvec2(", StringComparison.Ordinal));
+
+        foreach (Read op in new[] { Read.Image, Read.ImageStore })
+        {
+            ShaderProgram immediate = Translate(16, 0x20, op, Handle.Direct);
+            ok &= Check(immediate, "immediate surface uses a game UBO handle",
+                immediate.Code.Contains(op == Read.Image ? "imageLoad(image2D(uvec2(" : "imageStore(image2D(uvec2(", StringComparison.Ordinal) &&
+                immediate.Code.Contains("fp_c16.data[2].x", StringComparison.Ordinal) &&
+                !immediate.Code.Contains("uniform image", StringComparison.Ordinal));
+        }
+
         ShaderProgram poolImage = Translate(14, 0x118, Read.Image, Handle.Computed);
         ok &= Check(poolImage, "computed image handle uses the descriptor pool",
             poolImage.Info.Images is [{ ArrayLength: 1 << 20 }] &&
@@ -154,7 +169,12 @@ static class UboBindlessTest
         }
         else if (read is Read.Image or Read.ImageStore)
         {
-            ulong surface = read == Read.Image ? 0x998UL : 0x99cUL | (4UL << 32);
+            ulong surface = immediate ? (read == Read.Image ? 0xb97UL : 0xb9bUL) | cbufWord
+                                      : (read == Read.Image ? 0x998UL : 0x99cUL);
+            if (read == Read.ImageStore)
+            {
+                surface |= 4UL << 32;
+            }
             Emit(inst++, always | surface | (0xffUL << 24) | (3UL << 61),
                 (1UL << 8) | 2); // SULD R0 or SUST R4, [RZ], R2, formatted 2D
         }

@@ -193,7 +193,7 @@ static class Program
     };
 
     // Bump when the front end changes generated code or binding metadata.
-    const int XLATE_FORMAT_VERSION = 4;
+    const int XLATE_FORMAT_VERSION = 6;
 
     static int Main(string[] args)
     {
@@ -216,7 +216,8 @@ static class Program
 
         if (args.Length == 1 && args[0] == "selftest")
         {
-            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run() | UboBindlessTest.Run() | FragmentPrecisionTest.Run();
+            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run() | UboBindlessTest.Run() |
+                   FragmentPrecisionTest.Run() | GlobalMemoryTest.Run();
         }
 
         if (args.Length is 1 or 2 && args[0] == "worker")
@@ -283,7 +284,7 @@ static class Program
         var cb = new JsonArray(); foreach (var b in p.Info.CBuffers) cb.Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot });
         var sb = new JsonArray(); foreach (var b in p.Info.SBuffers) sb.Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot, ["cb_slot"] = b.SbCbSlot, ["cb_offset"] = b.SbCbOffset });
         var tx = new JsonArray(); foreach (var t in p.Info.Textures) tx.Add((JsonNode)new JsonObject { ["binding"] = t.Binding, ["type"] = t.Type.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex, ["array"] = t.ArrayLength });
-        var im = new JsonArray(); foreach (var t in p.Info.Images) im.Add((JsonNode)new JsonObject { ["binding"] = t.Binding, ["type"] = t.Type.ToString(), ["format"] = t.Format.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex });
+        var im = new JsonArray(); foreach (var t in p.Info.Images) im.Add((JsonNode)new JsonObject { ["binding"] = t.Binding, ["type"] = t.Type.ToString(), ["format"] = t.Format.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex, ["array"] = t.ArrayLength });
         res["cbufs"] = cb; res["sbufs"] = sb; res["textures"] = tx; res["images"] = im;
         if (stage == "gs")
         {

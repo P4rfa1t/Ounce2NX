@@ -244,6 +244,39 @@ class UePakExtractionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "32 raw bytes or 64 hex digits"):
                 sx.read_key(key_path)
 
+    def test_runtime_capture_round_trip_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            ctl, code = shader("vs", 45)
+            key = sx.shader_key(ctl, code)
+            path = folder / f"shader-{key}.nvn2"
+            path.write_bytes(ctl + code)
+            out = folder / "recovered"
+            with contextlib.redirect_stdout(io.StringIO()):
+                sx.import_captures(folder, out)
+            self.assertEqual((out / "parts/0.bin").read_bytes(), ctl + code)
+            self.assertIn(key + "\tvs\t0.bin\t0\t88\t8", (out / "shaders.tsv").read_text())
+            with self.assertRaises(FileExistsError):
+                sx.import_captures(folder, out)
+            with self.assertRaisesRegex(ValueError, "key mismatch"):
+                sx.read_capture(path, "0" * 16)
+            path.write_bytes(ctl + code[:-1])
+            with self.assertRaisesRegex(ValueError, "lengths"):
+                sx.read_capture(path, key)
+            ctl, code = shader("cs", 46)
+            path.write_bytes(ctl + code)
+            with self.assertRaisesRegex(ValueError, "compute header"):
+                sx.read_capture(path, sx.shader_key(ctl, code))
+
+    def test_compound_ray_record_does_not_hide_following_graphics(self):
+        control, _ = shader("cs", 50)
+        ray = inline_row(ShaderEntry(b"LSLGS1" + control * 2), 7)
+        ps = shader("ps", 51)
+        data = ray + inline_row(ShaderEntry(lslgs("ps", ps)), 3)
+        found, part = self.scan(pak(PakMember("GlobalShaderCache.bin", data)))
+        self.assertEqual(part, b"".join(ps))
+        self.assertEqual(found.skipped, {"Unreal shader frequency 7 (ray miss, unsupported)": 1})
+
     def test_encrypted_v11_global_cache_inline_rows(self):
         vs, ps, ray = shader("vs", 32), shader("ps", 33), shader("cs", 34)
         vs_row = inline_row(compressed(lslgs("vs", vs)), 0)

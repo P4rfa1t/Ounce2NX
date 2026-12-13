@@ -56,6 +56,13 @@
       "rule": [
         {"glsl": "^"}
       ]
+    },
+    {
+      "id": "3f0066b76e0e1d78",
+      "what": "Lower native GPU address loads, stores and atomics through private o2n-uam builtins",
+      "rules": [
+        {"glsl": "o2n(Load|Store|Atomic)"}
+      ]
     }
   ]
 }

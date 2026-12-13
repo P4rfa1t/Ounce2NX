@@ -3,6 +3,10 @@
 usage: o2n_shextract.py [-j N] [--nro <file>]... [--ue-aes-key-file FILE]
                        [--ue-local-ini FILE]
                        <exefs dir> <romfs dir> <out dir>
+       o2n_shextract.py --captures <private log dir> <new out dir>
+
+The second form imports diagnostic shader-<key>.nvn2 files as a separate
+extraction for incremental builds. Keep both directories outside the repository.
 
 Every <build ID>.nro in the modules folder next to <exefs dir> (where
 scripts/sdftp.py pull-modules puts the modules the runtime saved on the
@@ -786,8 +790,12 @@ def inline_record(d, marker, final):
                 continue
             if len(bytecode) != raw_size:
                 continue
-        if bytecode.startswith(b"LSLGS") and (bounds := lslgs_bounds(bytecode)) is not None:
-            return (end + 5, frequency, bytecode, bounds), False
+        if bytecode.startswith(b"LSLGS"):
+            bounds = lslgs_bounds(bytecode)
+            # Ray records can hold several control sections in one payload.
+            # Classify them by frequency even without a single program boundary.
+            if bounds is not None or (frequency >= 6 and NVN2_CTL_MAGIC in bytecode):
+                return (end + 5, frequency, bytecode, bounds), False
     return None, pending
 
 
@@ -815,11 +823,12 @@ class InlineShaders:
             self.cursor = marker + 5
             if row is None:
                 continue
-            self.cursor, frequency, bytecode, (ctl, ctl_len, code) = row
+            self.cursor, frequency, bytecode, bounds = row
             if frequency >= 6:
                 self.found.skipped["Unreal shader frequency %d (%s, unsupported)" %
                                    (frequency, UE_SHADER_FREQUENCIES[frequency])] += 1
             else:
+                ctl, ctl_len, code = bounds
                 where = "%s@0x%x" % (self.source, self.offset + marker)
                 self.found.add(where, bytecode[ctl:ctl + ctl_len], bytecode[code:ctl - 4])
         discard = max(0, self.cursor - INLINE_PREFIX - 24)
@@ -1781,8 +1790,57 @@ def romfs_jobs(files, nros, workers, skipped, key_file=None):
                       range_kind=kind, ue_archives=archives)
 
 
+def read_capture(path, key):
+    """Validate the runtime key and both lengths before accepting private data."""
+    with open(path, "rb") as f:
+        data = f.read((256 << 10) + 4097)
+    if not nvn2_ctl(data):
+        raise ValueError("invalid NVN2 header")
+    size = struct.unpack_from("<I", data, 0x30)[0]
+    ctl, code = data[:size], data[size:]
+    if not 0x58 <= size <= 4096 or not 0 < len(code) <= 256 << 10 or not nvn2_ok(ctl, code):
+        raise ValueError("invalid capture lengths")
+    stage = nvn2_stage(ctl, code)
+    if stage not in TAKEN or (stage == "cs" and size < 0xbc):
+        raise ValueError("unsupported stage or short compute header")
+    if shader_key(ctl, code) != key:
+        raise ValueError("shader key mismatch")
+    return ctl, code
+
+
+def import_captures(folder, out):
+    names = sorted(name for name in os.listdir(folder)
+                   if re.fullmatch(r"shader-[0-9a-f]{16}\.nvn2", name))
+    if not names:
+        raise ValueError("no runtime shader captures")
+    # Never clear an existing extraction, even if a capture is truncated.
+    os.makedirs(out, exist_ok=False)
+    os.mkdir(os.path.join(out, "parts"))
+    found = Found(os.path.join(out, "parts", "0.bin"))
+    try:
+        for name in names:
+            try:
+                found.add(name, *read_capture(os.path.join(folder, name), name[7:23]))
+            except ValueError as exc:
+                raise ValueError("%s: %s" % (name, exc)) from exc
+    finally:
+        found.close()
+    with open(os.path.join(out, "shaders.tsv"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("key\tstage\tpart\toffset\tcontrol\tcode\tsource\n")
+        for key, (stage, off, ctl, code, name) in found.index.items():
+            f.write(f"{key}\t{stage}\t0.bin\t{off}\t{ctl}\t{code}\t{name}\n")
+    with open(os.path.join(out, "programs.tsv"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("\t".join(STAGES[:5]) + "\n")
+    print("runtime captures: %d" % len(found.index))
+
+
 def main():
     args = sys.argv[1:]
+    if len(args) == 3 and args[0] == "--captures":
+        try:
+            return import_captures(*args[1:])
+        except (ValueError, OSError) as exc:
+            sys.exit("o2n_shextract: %s" % exc)
     jobs_n = os.cpu_count() or 4
     nros = []
     key_file = local_ini = None

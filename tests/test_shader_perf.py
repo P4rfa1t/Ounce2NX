@@ -44,6 +44,45 @@ def module(stage, payload=b"code!", scratch=0):
 
 
 class ShaderBuildTests(unittest.TestCase):
+    def test_storage_descriptors_and_compute_uniform_alias(self):
+        for stage, offset, expected in (("vs", 68, 0), ("ps", 384, 15),
+                                        ("cs", 184, sp.SBUF_FROM_UBO | 13), ("cs", 196, 0)):
+            with self.subTest(stage=stage, offset=offset):
+                meta = {"stage": stage, "sbufs": [
+                    {"binding": 2, "cb_slot": 0, "cb_offset": offset}]}
+                blob, _, drops = sp.entry(meta, module(stage))
+                self.assertEqual((blob[4], blob[8:10], drops), (1, bytes([2, expected]), 0))
+
+    def test_native_handles_require_retranslation_without_storage(self):
+        for kind, stage in (("textures", "vs"), ("images", "cs")):
+            with self.subTest(kind=kind):
+                resource = {"binding": 0, "cbuf_slot": 16, "handle": 8}
+                meta = {"stage": stage, kind: [resource], "sbufs": []}
+                with self.assertRaisesRegex(ValueError, "unresolved texture/image.*cb_slot=16"):
+                    sp.entry(meta, module(stage))
+                resource.update(cbuf_slot=0, array=sp.POOL_ARRAY, binding=1 << 24)
+                blob, skipped, drops = sp.entry(meta, module(stage))
+                self.assertEqual((blob[2:5], skipped, drops), (bytes(3), 0, 0))
+
+    def test_unresolved_storage_aborts_pack_before_replacing_output(self):
+        key = shader_key(17)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pack = root / "shaders.fix.pack"
+            pack.write_bytes(b"previous pack")
+            (root / (key + ".dksh")).write_bytes(module("vs"))
+            for slot, offset, binding in ((16, 16, 0), (0, 69, 1), (0, 132, 2), (0, 68, 16)):
+                with self.subTest(slot=slot, offset=offset, binding=binding):
+                    meta = {"stage": "vs", "sbufs": [
+                        {"binding": binding, "cb_slot": slot, "cb_offset": offset}]}
+                    (root / (key + ".json")).write_text(json.dumps(meta), encoding="utf-8")
+                    args = ["o2n_shpack.py", "--fix-pack", str(pack), f"{root}:{root}"]
+                    with mock.patch.object(sys, "argv", args), self.assertRaisesRegex(
+                            SystemExit, f"{key} stage=vs: unresolved SSBO binding={binding} "
+                                        f"cb_slot={slot} cb_offset={offset}"):
+                        sp.main()
+                    self.assertEqual(pack.read_bytes(), b"previous pack")
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
