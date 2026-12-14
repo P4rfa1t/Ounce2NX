@@ -15,6 +15,7 @@
 #include "o2n/log.h"
 #include "o2n/util.h"
 #include "o2n/yuv.h"
+#include "video_cache.h"
 #include "vdec_priv.h"
 
 VdState g_vd = {.lk = O2N_SPIN_INIT};
@@ -864,19 +865,6 @@ static void rows_set(uint8_t *dst, uint64_t stride, uint32_t w, uint32_t rows, u
     }
 }
 
-/* Cleans the data cache over [p, p + n): a picture read lands in the game's
-   memory, which the GPU reads next (one title's movie player copies it into
-   textures with no flush of its own; a Switch 2's decoder output needs none).
-   Game threads make no libnx calls, so not armDCacheFlush. */
-static void dcache_clean(const void *p, uint64_t n)
-{
-    uintptr_t a = (uintptr_t)p & ~(uintptr_t)63, end = (uintptr_t)p + n;
-    for (; a < end; a += 64) {
-        __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
-    }
-    __asm__ volatile("dsb ish" ::: "memory");
-}
-
 /* The first picture the game reads out: the centre of the region in the
    decoded picture and, read back, in the game's memory (they differ when the
    write did not land). One line per boot. */
@@ -932,8 +920,8 @@ static uint32_t hk_read_nv12(const void *t, uint32_t i, uint16_t x, uint16_t y, 
         __atomic_fetch_add(&g_vd.reads_black, 1, __ATOMIC_RELAXED);
         rows_set(ydst, ystride, w, h, 16);
         rows_set(uvdst, uvstride, cw, ch, 128);
-        dcache_clean(ydst, (uint64_t)(h - 1) * ystride + w);
-        dcache_clean(uvdst, (uint64_t)(ch - 1) * uvstride + cw);
+        o2n_video_clean(ydst, (uint64_t)(h - 1) * ystride + w);
+        o2n_video_clean(uvdst, (uint64_t)(ch - 1) * uvstride + cw);
         return 0;
     }
     const uint8_t *ys = fr.mem + (size_t)y * fr.w + x;
@@ -963,8 +951,8 @@ static uint32_t hk_read_nv12(const void *t, uint32_t i, uint16_t x, uint16_t y, 
             memset(row + n, 128, cw - n);
         }
     }
-    dcache_clean(ydst, (uint64_t)(h - 1) * ystride + w);
-    dcache_clean(uvdst, (uint64_t)(ch - 1) * uvstride + cw);
+    o2n_video_clean(ydst, (uint64_t)(h - 1) * ystride + w);
+    o2n_video_clean(uvdst, (uint64_t)(ch - 1) * uvstride + cw);
     if (!__atomic_exchange_n(&g_vd.read_noted, true, __ATOMIC_RELAXED)) {
         read_note(&fr, x, y, w, h, ydst, ystride, uvdst, uvstride);
     }
@@ -995,13 +983,13 @@ static uint32_t read_rgb(const void *t, uint32_t i, uint16_t x, uint16_t y, uint
     }
     if (f < 0) {
         memset(dst, 0, (size_t)w * h * 4);
-        dcache_clean(dst, (uint64_t)w * h * 4);
+        o2n_video_clean(dst, (uint64_t)w * h * 4);
         return 0;
     }
     o2n_nv12_to_rgba(fr.mem, fr.w, fr.h, dst, w, h, fr.bt709 ? O2N_YUV_BT709 : O2N_YUV_BT601,
                      fr.full, bgr);
     frame_drop(f);
-    dcache_clean(dst, (uint64_t)w * h * 4);
+    o2n_video_clean(dst, (uint64_t)w * h * 4);
     return 0;
 }
 

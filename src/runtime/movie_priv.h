@@ -5,8 +5,8 @@
  *  - movie.c: the movie::Decoder methods, on the game's threads (no libnx
  *    or newlib other than memcpy / memset / memmove), and the event
  *    notifier, a thread the SDK made;
- *  - movie_vpx.c: the worker, a libnx thread that runs libvpx (and its
- *    threads) and every reset of a decoder.
+ *  - movie_vpx.c: the worker runs libvpx or movie_avc.c and handles
+ *    every reset of a decoder.
  *
  * A decoder's queues and slots (O2nMvCore) are guarded by its spinlock.
  * Resets go to the worker as requests (req), so no packet is being decoded
@@ -14,6 +14,7 @@
  */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "o2n/movie.h"
@@ -24,7 +25,7 @@
 /* An input buffer: a VP9 1080p packet is far smaller (nxnative's bound). */
 #define MV_INCAP (4u << 20)
 
-#define MV_TYPE_AVC 1
+#define MV_TYPE_H264 1
 #define MV_TYPE_VP8 2
 #define MV_TYPE_VP9 3
 #define MV_FMT_ABGR 3 /* 4-byte pixels in the client's texture (texture mode) */
@@ -49,6 +50,9 @@ typedef struct {
     void *ev[4]; /* the entries that were events at registration */
     int32_t w, h; /* picture size, fixed by the first packet (lk) */
     bool fmt_sent; /* (lk) */
+    uint8_t *avc_config; /* copy owned by the decoder until Close */
+    size_t avc_size;
+    uint32_t avc_error;
     O2nMvCore c;   /* (lk) */
     uint8_t *in[O2N_MV_NIN];
     /* Worker: one NV12 picture per slot, made at first use. */

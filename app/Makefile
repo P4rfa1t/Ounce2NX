@@ -39,7 +39,9 @@ FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_Ki
 # graphics self-test's own shaders.
 SHADERS     := ../src/runtime/shaders
 # libvpx's decoder subset, built below as a static library of its own.
-FRONT_LIBS  := -lo2nvpx -ldeko3d -lm
+AVC_DIR     := $(TOPDIR)/../external/avc
+AVC_LIBS    := $(AVC_DIR)/lib/libavcodec.a $(AVC_DIR)/lib/libavutil.a
+FRONT_LIBS  := -lo2nvpx -ldeko3d $(AVC_LIBS) -lm
 else
 $(error FRONT must be game; the settings app is scripts/build-settings.sh)
 endif
@@ -111,7 +113,10 @@ all: $(BUILD)
 # build ID (the NSO's module ID). A commit that leaves the runtime's code
 # alone then leaves its bytes alone, and the desktop app asks for no title
 # rebuild. scripts/runtime-build-id.sh lists each build ID with its commit.
-$(BUILD):
+$(AVC_DIR)/.built: $(TOPDIR)/../scripts/build-avc.sh
+	bash $<
+
+$(BUILD): $(AVC_DIR)/.built
 	@mkdir -p $@ $(dir $(OUTPUT))
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile FRONT=$(FRONT) O2N_INNER=1
 ifeq ($(FRONT),game)
@@ -177,7 +182,8 @@ libo2nvpx.a: $(VPX_OBJ)
 	@echo $(notdir $@)
 	@rm -f $@
 	@$(AR) rcs $@ $^
-$(OUTPUT).elf: libo2nvpx.a
+$(OUTPUT).elf: libo2nvpx.a $(AVC_LIBS)
+movie_avc.o: CFLAGS := -I$(AVC_DIR)/include $(CFLAGS)
 LIBPATHS   += -L$(CURDIR)
 movie_vpx.o vdec_vpx.o: CFLAGS += -I$(VPX_DIR) -I$(VPX_DIR)/config
 -include $(VPX_OBJ:.o=.d)
