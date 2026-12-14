@@ -10,11 +10,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     {
         private const int NvnTextureBufferIndex = 2;   // nxnative: as BindlessToArray, see TryTableHandle
         private const int NvnSlotArrayLength = 32;      // nxnative: the arrays of GenerateBindlessAccess that are not indexed in the pools
+        private const int NvnCombinedTextureBase = 0x20;   // O2N_PACK_C2_TEX, 32 slots of 8 bytes
+        private const int NvnCombinedTextureEnd = NvnCombinedTextureBase + 8 * 32;
         private const int NvnSeparateSamplerBase = 0x568;   // nxnative: c[2]'s separate sampler table (dmsh_abi.h DMSH_C2_SAMP), 128 slots of 8 bytes; a word there is a sampler handle, never a texture's
         private const int NvnSeparateSamplerEnd = NvnSeparateSamplerBase + 8 * 128;
 
         // nxnative: deferSeveral leaves the reads whose handle merges several constant buffer handles to a second sweep (see TryTableHandle)
-        public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, bool deferSeveral = false)
+        public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, bool nativeGlsl, bool deferSeveral = false)
         {
             // We can turn a bindless into regular access by recognizing the pattern
             // produced by the compiler for separate texture and sampler.
@@ -57,7 +59,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
 
                 if (!converted &&
-                    !GenerateBindlessAccess(block, resourceManager, gpuAccessor, texOp, node))
+                    !GenerateBindlessAccess(block, resourceManager, gpuAccessor, texOp, node, nativeGlsl))
                 {
                     // If we can't do bindless elimination, remove the texture operation.
                     // Set any destination variables to zero.
@@ -83,7 +85,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
         }
 
-        // nxnative: NVN keeps every texture and image handle in c[2]. When a handle reaches the instruction through phis whose other inputs are not made of c[2]
+        // nxnative: NVN keeps its driver texture and image handle tables in c[2]. When a handle reaches the instruction through phis whose other inputs are not made of c[2]
         // words (undefined, or another value the compiler kept in the same register on a path where the predicated read does not run: float arithmetic, texture
         // results, uniform words), the read can only name a texture those c[2] words give. Unreal's Niagara vertex factories read particle attributes this way, under a
         // predicate (float or half data): GenerateBindlessAccess refuses such a phi, so the read was removed and its result 0 (58,122 reads, 3,197 of FINAL
@@ -94,7 +96,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         // Every use of a handle shares one binding, typed by the instructions that read it, so a candidate that other reads use as a texture of another shape (a 2D array
         // where this read is 2D: two of Unreal's global pixel shaders in FINAL FANTASY RESONANCE) would make the read invalid and is left out. Those reads are converted in a
         // second sweep (deferSeveral), once every other read has registered its texture.
-        // A game's own uniform buffer holds other data than handles, so a word of it alone is no handle here, but a texture word ORed with a sampler word of its bank or a constant sampler is one: Unreal
+        // For hosts without native pool handles, a texture word ORed with a sampler word of its bank or a constant sampler is also a candidate: Unreal
         // Engine 5.4 on the Switch 2 keeps its handles in c[3] and builds them under a guard (R = c[3][a]; R |= c[3][b]) for a read under a guard Utils.FindLastOperation cannot tie to it: !UP0
         // and !P0 with UP0 the vote of P0, P4 and P5 with P5 = P4 && !P1, and P6 and a branch over !P6. The phi then also takes the handle's first word and what the register held before.
         // With the OR unguarded the phi lies on its source, not on the handle.
@@ -109,7 +111,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         // A global load GlobalToStorage served is a copy that keeps the load's storage kind, of its helper's result (or of 0 where it dropped the load): Copy.GlobalMemory(Call)
         private static bool IsLoaded(Operand leaf) => leaf.AsgOp is Operation op && (op.Inst is Instruction.Load or Instruction.Call || (op.Inst == Instruction.Copy && op.StorageKind != StorageKind.None));
 
-        private static bool IsPooled(TextureOperation texOp) => !texOp.Inst.IsImage() && (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer;   // as GenerateBindlessAccess
+        internal static bool IsPooled(TextureOperation texOp) => !texOp.Inst.IsImage() && (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer;
 
         private static TableHandle TryTableHandle(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp, LinkedListNode<INode> node, bool deferSeveral)
         {
@@ -120,6 +122,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return TableHandle.None;   // GenerateBindlessAccess takes it, as before (a choice among c[2] words: the dynamic handle arrays of tex_dyn_slots)
             }
 
+            bool poolHandles = gpuAccessor.QueryHostBindlessPoolHandles() && IsPooled(texOp);
             List<(Operand Texture, Operand Sampler)> found = new();
 
             foreach (Operand leaf in PhiLeaves(handle))
@@ -143,7 +146,20 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         {
                             (Operand t, Operand sm) = IsSamplerWord(texture) && !IsSamplerWord(sampler) ? (sampler, texture) : (texture, sampler);   // either order, as TryConvertBindless
 
-                            if (t.Type == OperandType.ConstantBuffer && !IsSamplerWord(t) && (IsSameBankWord(sm, t) || (sm.Type == OperandType.Constant && (sm.Value & 0xfffff) == 0)))
+                            if (t.Type != OperandType.ConstantBuffer || IsSamplerWord(t))
+                            {
+                                continue;
+                            }
+
+                            bool constantSampler = sm.Type == OperandType.Constant && (sm.Value & 0xfffff) == 0;
+                            bool samplerWord = sm.Type == OperandType.ConstantBuffer;
+                            if (poolHandles && (samplerWord || constantSampler) &&
+                                (t.GetCbufSlot() != NvnTextureBufferIndex || (samplerWord && sm.GetCbufSlot() != NvnTextureBufferIndex)))
+                            {
+                                return TableHandle.None;
+                            }
+
+                            if (IsSameBankWord(sm, t) || constantSampler)
                             {
                                 AddCandidate(found, t, sm);
                             }
@@ -369,7 +385,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
             TextureOperation texOp,
-            LinkedListNode<INode> node)
+            LinkedListNode<INode> node,
+            bool nativeGlsl)
         {
             if (!gpuAccessor.QueryHostSupportsSeparateSampler())
             {
@@ -379,33 +396,49 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             Operand bindlessHandle = texOp.GetSource(0);
+            bool nativePools = nativeGlsl && gpuAccessor.QueryHostBindlessPoolHandles();
+            int textureCount = gpuAccessor.QueryTextureArrayLengthFromPool();
+            int samplerCount = gpuAccessor.QuerySamplerArrayLengthFromPool();
+            bool packedPoolHandle = nativePools && textureCount == 1 << 20 && samplerCount == 1 << 12;
+            bool isImage = texOp.Inst.IsImage();
 
-            // nxnative: a sampled texture other than a buffer texture is indexed in the game's whole texture and sampler pools (the replay binds them by ID: dmsh_build.py pool_arrays,
-            // nvn_mtl.m pool_gpu), so its arrays take the pool lengths. Buffer textures and images keep arrays of NvnSlotArrayLength, which the replay binds slot by slot (tex_dyn_slots)
-            bool pooled = !texOp.Inst.IsImage() && (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer;
+            // Native GLSL can use the descriptor ID for buffers and images too. Other hosts
+            // still need slot arrays for these, which only support handles from the driver table.
+            bool pooled = IsPooled(texOp) || packedPoolHandle;
 
-            // nxnative: a pooled read takes its handle from any source. Its texture ID indexes the pool as the GPU's does, so where the handle comes from does not matter; a handle the
-            // shader computes (RE Engine: a heap index from game memory or a uniform buffer, clamped to its range and ORed with a sampler ID) was deleted and read 0 before.
-            // The slot arrays of images and buffer textures keep Ryujinx's limit: the replay binds them only for handles from c2's tables
             if (!pooled && !IsBindlessHandleAllowed(bindlessHandle))
             {
                 return false;
             }
 
-            Operand textureHandle = OperandHelper.Local();
-            Operand samplerHandle = OperandHelper.Local();
-            Operand textureIndex = OperandHelper.Local();
+            if (pooled && gpuAccessor.QueryHostBindlessPoolHandles() && texOp.Inst == Instruction.TextureQuerySamples)
+            {
+                // Ounce2NX: Ampere TXQ does not encode a shape. GLSL textureSamples needs a multisample sampler.
+                texOp.Type = SamplerType.Texture2D | SamplerType.Multisample;
+            }
 
-            block.Operations.AddBefore(node, new Operation(Instruction.BitwiseAnd, textureHandle, bindlessHandle, OperandHelper.Const(0xfffff)));
-            block.Operations.AddBefore(node, new Operation(Instruction.ShiftRightU32, samplerHandle, bindlessHandle, OperandHelper.Const(20)));
+            if (nativePools && pooled && texOp.Inst == Instruction.TextureQuerySize && texOp.Index == 2)
+            {
+                // Ampere and Maxwell TXQ read the dimension from the descriptor. For an
+                // untyped handle, use the GLSL overload that exposes its third component.
+                texOp.Type = SamplerType.Texture3D;
+            }
 
-            int texturePoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QueryTextureArrayLengthFromPool()) : NvnSlotArrayLength;
+            int texturePoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, textureCount) : NvnSlotArrayLength;
+            int samplerPoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, samplerCount) : NvnSlotArrayLength;
 
-            block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, textureIndex, textureHandle, OperandHelper.Const(texturePoolLength - 1)));
+            // Every bit pattern already names a valid pair of indices in full-width pools.
+            if (!packedPoolHandle)
+            {
+                Operand textureHandle = OperandHelper.Local();
+                Operand textureIndex = OperandHelper.Local();
 
-            texOp.SetSource(0, textureIndex);
+                block.Operations.AddBefore(node, new Operation(Instruction.BitwiseAnd, textureHandle, bindlessHandle, OperandHelper.Const(0xfffff)));
+                block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, textureIndex, textureHandle, OperandHelper.Const(texturePoolLength - 1)));
+                texOp.SetSource(0, textureIndex);
+            }
 
-            bool hasSampler = !texOp.Inst.IsImage();
+            bool hasSampler = !isImage;
 
             SetBindingPair textureSetAndBinding = resourceManager.GetTextureOrImageBinding(
                 texOp.Inst,
@@ -419,13 +452,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (hasSampler)
             {
-                Operand samplerIndex = OperandHelper.Local();
+                if (!packedPoolHandle)
+                {
+                    Operand samplerHandle = OperandHelper.Local();
+                    Operand samplerIndex = OperandHelper.Local();
 
-                int samplerPoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QuerySamplerArrayLengthFromPool()) : NvnSlotArrayLength;
-
-                block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, samplerIndex, samplerHandle, OperandHelper.Const(samplerPoolLength - 1)));
-
-                texOp.InsertSource(1, samplerIndex);
+                    block.Operations.AddBefore(node, new Operation(Instruction.ShiftRightU32, samplerHandle, bindlessHandle, OperandHelper.Const(20)));
+                    block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, samplerIndex, samplerHandle, OperandHelper.Const(samplerPoolLength - 1)));
+                    texOp.InsertSource(1, samplerIndex);
+                }
 
                 SetBindingPair samplerSetAndBinding = resourceManager.GetTextureOrImageBinding(
                     texOp.Inst,
@@ -436,11 +471,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct),
                     samplerPoolLength);
 
-                texOp.TurnIntoArray(textureSetAndBinding, samplerSetAndBinding);
+                texOp.TurnIntoArray(textureSetAndBinding, samplerSetAndBinding, packedPoolHandle);
             }
             else
             {
-                texOp.TurnIntoArray(textureSetAndBinding);
+                texOp.TurnIntoArray(textureSetAndBinding, packedPoolHandle);
             }
 
             return true;
@@ -525,6 +560,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 bindlessHandle = UniformHandleWord(Utils.FindLastOperation(bindlessHandle, block), resourceManager);
 
+                // Ounce2NX: only NVN's driver table has runtime bindings. Game uniform words are pool handles.
+                bool poolHandles = gpuAccessor.QueryHostBindlessPoolHandles() && IsPooled(texOp);
+
                 // Some instructions do not encode an accurate sampler type:
                 // - Most instructions uses the same type for 1D and Buffer.
                 // - Query instructions may not have any type.
@@ -537,12 +575,27 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 if (bindlessHandle.Type == OperandType.ConstantBuffer)
                 {
+                    int cbufSlot = bindlessHandle.GetCbufSlot();
+                    int cbufOffset = bindlessHandle.GetCbufOffset();
+                    if (poolHandles && cbufSlot != NvnTextureBufferIndex)
+                    {
+                        return false;
+                    }
+
+                    // Ounce2NX: match direct TEX references to NVN's combined texture slots.
+                    int byteOffset = cbufOffset * 4;
+                    if (poolHandles && byteOffset >= NvnCombinedTextureBase && byteOffset < NvnCombinedTextureEnd &&
+                        (byteOffset - NvnCombinedTextureBase) % 8 == 0)
+                    {
+                        cbufSlot = TextureOperation.DefaultCbufSlot;
+                    }
+
                     SetHandle(
                         resourceManager,
                         gpuAccessor,
                         texOp,
-                        bindlessHandle.GetCbufOffset(),
-                        bindlessHandle.GetCbufSlot(),
+                        cbufOffset,
+                        cbufSlot,
                         rewriteSamplerType,
                         isImage: false);
 
@@ -644,7 +697,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 src0 = UniformHandleWord(src0, resourceManager);
                 src1 = UniformHandleWord(src1, resourceManager);
 
-                if (src0.Type != OperandType.ConstantBuffer)
+                if (src0.Type != OperandType.ConstantBuffer ||
+                    (poolHandles && src0.GetCbufSlot() != NvnTextureBufferIndex))
                 {
                     return false;
                 }
@@ -662,7 +716,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     return true;
                 }
-                else if (src1.Type == OperandType.ConstantBuffer)
+                else if (src1.Type == OperandType.ConstantBuffer &&
+                         (!poolHandles || src1.GetCbufSlot() == NvnTextureBufferIndex))
                 {
                     SetHandle(
                         resourceManager,

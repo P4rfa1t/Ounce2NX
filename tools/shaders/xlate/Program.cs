@@ -32,6 +32,8 @@ sealed class Accessor : IGpuAccessor
 
     readonly byte[] _c1;
     readonly JsonObject _host;
+    public int TexturePoolLength { get; init; } = 1 << 20;
+    public int SamplerPoolLength { get; init; } = 1 << 12;
     public Accessor(byte[] code, JsonObject job, JsonObject host)
     {
         _code = code; _job = job; _host = host;
@@ -145,19 +147,29 @@ sealed class Accessor : IGpuAccessor
             : MemoryMarshal.Cast<byte, ulong>(new ReadOnlySpan<byte>(_code)[(int)address..]);
     public SetBindingPair CreateConstantBufferBinding(int index) => new(0, _ubo++);
     public SetBindingPair CreateStorageBufferBinding(int index) => new(0, _ssbo++);
-    // A pool array (the game's whole texture or sampler pool, read through a handle the shader computes) is not
-    // declared when QueryHostBindlessPoolHandles, so it takes bindings from its own range: from _tex, its length
-    // (2^20) pushed every later texture past uam's 32 bindings.
+    // Bindless pool arrays have no GLSL declarations. Use a separate binding range
+    // so they leave uam's static texture and image slots available.
     int _pool = 1 << 24;
     public SetBindingPair CreateTextureBinding(int count, bool isBuffer)
     {
         if (count >= QuerySamplerArrayLengthFromPool() && QueryHostBindlessPoolHandles()) { int p = _pool; _pool += count; return new(0, p); }
         int b = _tex; _tex += count; return new(0, b);
     }
-    public SetBindingPair CreateImageBinding(int count, bool isBuffer) { int b = _img; _img += count; return new(0, b); }
-    public int QuerySamplerArrayLengthFromPool() => 1 << 12;
+    public SetBindingPair CreateImageBinding(int count, bool isBuffer)
+    {
+        if (count == QueryTextureArrayLengthFromPool() && QueryHostBindlessPoolHandles())
+        {
+            int binding = _pool;
+            _pool += count;
+            return new(0, binding);
+        }
+        int imageBinding = _img;
+        _img += count;
+        return new(0, imageBinding);
+    }
+    public int QuerySamplerArrayLengthFromPool() => SamplerPoolLength;
     public int QueryTextureArrayLengthFromBuffer(int slot) => 32;
-    public int QueryTextureArrayLengthFromPool() => 1 << 20;
+    public int QueryTextureArrayLengthFromPool() => TexturePoolLength;
     int Local(int i) => _job["local"] is JsonArray a && a.Count > i ? (int)a[i] : 1;
     public int QueryComputeLocalSizeX() => Local(0);
     public int QueryComputeLocalSizeY() => Local(1);
@@ -181,7 +193,7 @@ static class Program
     {
         if (args.Length == 1 && args[0] == "selftest")
         {
-            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run();
+            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run() | UboBindlessTest.Run();
         }
 
         bool glsl = args[0] == "glsl";
@@ -212,7 +224,7 @@ static class Program
                 var cb = new JsonArray(); foreach (var b in p.Info.CBuffers) cb.Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot });
                 var sb = new JsonArray(); foreach (var b in p.Info.SBuffers) sb.Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot, ["cb_slot"] = b.SbCbSlot, ["cb_offset"] = b.SbCbOffset });
                 var tx = new JsonArray(); foreach (var t in p.Info.Textures) tx.Add((JsonNode)new JsonObject { ["binding"] = t.Binding, ["type"] = t.Type.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex, ["array"] = t.ArrayLength });
-                var im = new JsonArray(); foreach (var t in p.Info.Images) im.Add((JsonNode)new JsonObject { ["binding"] = t.Binding, ["type"] = t.Type.ToString(), ["format"] = t.Format.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex });
+                var im = new JsonArray(); foreach (var t in p.Info.Images) im.Add((JsonNode)new JsonObject { ["binding"] = t.Binding, ["type"] = t.Type.ToString(), ["format"] = t.Format.ToString(), ["array"] = t.ArrayLength, ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex });
                 res["cbufs"] = cb; res["sbufs"] = sb; res["textures"] = tx; res["images"] = im;
                 if (stage == "gs")
                 {

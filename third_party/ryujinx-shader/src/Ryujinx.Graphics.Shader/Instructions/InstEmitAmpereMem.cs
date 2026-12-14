@@ -861,6 +861,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return (offset >> 2, bank == 2 ? TextureOperation.DefaultCbufSlot : bank);
         }
 
+        // Ounce2NX: bank 2 is the driver table. Other banks hold pool handles even in immediate TEX and TXQ forms.
+        private static bool ATexUsesPoolHandle(EmitterContext context, int cbufSlot, SamplerType type)
+        {
+            return cbufSlot != TextureOperation.DefaultCbufSlot && (type & SamplerType.Mask) != SamplerType.TextureBuffer &&
+                   context.TranslatorContext.GpuAccessor.QueryHostBindlessPoolHandles();
+        }
+
         // The two source blocks of a texture instruction from Ra and Rb (n0 and n1 registers). With .SCR (60) the whole sequence was spread over the two
         // registers instead (4 → 2 + 2, 3 → 2 + 1, 2 → 1 + 1; NAK try_scalarize_tex).
         private static (List<Operand> A, List<Operand> B) ATexBlocks(EmitterContext context, AmpereOp x, int n0, int n1)
@@ -1220,6 +1227,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 }
             }
 
+            if (!bindless && ATexUsesPoolHandle(context, cbufSlot, type))
+            {
+                sources.Insert(0, Cbuf(cbufSlot, handle));
+                flags |= TextureFlags.Bindless;
+                bindless = true;
+            }
+
             int count = BitOperations.PopCount((uint)mask);
             Operand[] results = new Operand[count];
 
@@ -1285,6 +1299,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool bindless = x.Opcode == 0x370 || inUniform;
             (int handle, int cbufSlot) = bindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
             SamplerType type = bindless ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(handle);
+            bool fromUbo = !bindless && ATexUsesPoolHandle(context, cbufSlot, type);
+            bindless |= fromUbo;
             TextureFlags flags = bindless ? TextureFlags.Bindless : TextureFlags.None;
 
             int count = BitOperations.PopCount((uint)mask);
@@ -1299,7 +1315,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand Ur(int ur) => ur == RegisterConsts.UniformZeroIndex ? Const(0) : context.Copy(Register(ur, RegisterType.Uniform));
 
-            Operand[] sources = inUniform ? [Ur(x.Bits(40, 46)), Src(x.Ra)] : bindless ? [Src(x.Ra), Src(x.Ra + 1)] : [Src(x.Ra)];
+            Operand[] sources = inUniform ? [Ur(x.Bits(40, 46)), Src(x.Ra)] :
+                                fromUbo ? [Cbuf(cbufSlot, handle), Src(x.Ra)] :
+                                bindless ? [Src(x.Ra), Src(x.Ra + 1)] : [Src(x.Ra)];
 
             if (query == 0)
             {
