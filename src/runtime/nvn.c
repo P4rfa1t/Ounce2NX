@@ -37,6 +37,7 @@
 #include "o2n/livesize.h"
 #include "o2n/pgate.h"
 #include "o2n/util.h"
+#include "o2n/vdec.h"
 
 NvnState g_nvn;
 NvnCensus g_nvn_census[NVN_CENSUS_POOLS];
@@ -3460,14 +3461,85 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
 uint32_t g_nvn_top_freed[NVN_TOP_KINDS], g_nvn_top_gen[NVN_TOP_KINDS];
 uint64_t g_nvn_top_freed_bytes[NVN_TOP_KINDS];
 
+bool o2n_nvn_native_image_initialize(NvnNativeImage *image, const NvnNativeImageBuilder *b)
+{
+    if (!image || !b) {
+        return false;
+    }
+    image->magic = 0;
+    uint32_t format = b->format ? b->format : 0x25;
+    switch (format) {
+    case 0x25: /* RGBA8 */
+    case 0x37: /* RGBX8_SRGB */
+    case 0x38: /* RGBA8_SRGB */
+    case 0x99: /* BGRX8 */
+    case 0x9A: /* BGRA8 */
+    case 0x9B: /* BGRX8_SRGB */
+    case 0x9C: /* BGRA8_SRGB */
+        break;
+    default:
+        ONCE("NVN: native image format 0x%x is unsupported", format);
+        return false;
+    }
+    uint32_t pool, slot;
+    uint16_t w, h;
+    if (!o2n_vdec_native_info(b->handle, &pool, &slot, &w, &h) || !w || !h) {
+        ONCE("NVN: native image handle 0x%x does not name a live decoder image", b->handle);
+        return false;
+    }
+    *image = (NvnNativeImage){NVN_NIMG_MAGIC, b->handle, format};
+    return true;
+}
+
+void o2n_nvn_native_image_finalize(NvnNativeImage *image)
+{
+    if (image) {
+        image->magic = 0;
+    }
+}
+
+bool o2n_nvn_texture_initialize_from_native_image(NvnTex *t, NvnNativeImage *image)
+{
+    if (!t) {
+        return false;
+    }
+    uint32_t pool, slot;
+    uint16_t w, h;
+    if (!image || image->magic != NVN_NIMG_MAGIC ||
+        !o2n_vdec_native_info(image->handle, &pool, &slot, &w, &h) || !w || !h) {
+        o2n_memset(t, 0, sizeof(*t));
+        return false;
+    }
+    NvnTex rec = {.magic = NVN_TEX_MAGIC,
+                  .target = NVN_TARGET_2D,
+                  .format = image->format,
+                  .width = w,
+                  .height = h,
+                  .depth = 1,
+                  .levels = 1};
+    bool bgr = rec.format >= 0x99 && rec.format <= 0x9C;
+    NvnCall c = {.op = NC_TEX_INIT_NATIVE, .a = {0, 0, 0, pool, slot, bgr}, .p = {&rec}};
+    if (rpc(&c) != 0) {
+        o2n_memset(t, 0, sizeof(*t));
+        return false;
+    }
+    rec.slot = (uint32_t)c.a[0];
+    rec.storage_size = c.a[1];
+    rec.gpu = c.a[2];
+    o2n_memcpy(t, &rec, sizeof(rec));
+    return true;
+}
+
 static void nvnTextureFinalize(NvnTex *t)
 {
     if (t->magic == NVN_TEX_MAGIC) {
         raw_drop(t, false);
         nocpu_pend_tex_gone(t, false);
-        NvnCensus *k = nvn_census(t->pool);
-        __atomic_fetch_add(&k->tex_freed, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&k->tex_freed_bytes, t->storage_size, __ATOMIC_RELAXED);
+        if (t->pool) {
+            NvnCensus *k = nvn_census(t->pool);
+            __atomic_fetch_add(&k->tex_freed, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&k->tex_freed_bytes, t->storage_size, __ATOMIC_RELAXED);
+        }
         NvnTexHost *h = nvn_tex_host(t->slot);
         if (h && h->top_kind && h->top_kind <= NVN_TOP_KINDS &&
             __atomic_load_n(&g_nvn_top_gen[h->top_kind - 1], __ATOMIC_RELAXED) == h->top_gen) {
@@ -3475,13 +3547,11 @@ static void nvnTextureFinalize(NvnTex *t)
             __atomic_fetch_add(&g_nvn_top_freed_bytes[h->top_kind - 1], h->bytes,
                                __ATOMIC_RELAXED);
         }
-        /* Queued submits that draw with it may not have run yet, and the
-           game may submit commands it recorded before (on the console the
-           commands hold the texture's address): the service thread keeps
-           the image for them (nvn_dk.c tex_fini). Only with the service
-           thread stuck is the slot freed here. */
+        /* Finalize in queue order. The service keeps pool-backed images for
+           commands recorded earlier and frees native image storage after GPU use. */
         NvnCall c = {.op = NC_TEX_FINI, .a = {t->slot}};
-        if (h && !post(&c, NULL, 0, 4) && rpc(&c) != 0) {
+        bool native = h && h->native_mb;
+        if (h && !post(&c, NULL, 0, 4) && rpc(&c) != 0 && !native) {
             h->ok = 0;
             __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
         }
@@ -8010,6 +8080,9 @@ static const Entry g_entries[] = {
     E(nvnTextureBuilderGetStorageSize),
     E(nvnTextureBuilderGetStorageAlignment),
     E(nvnTextureInitialize),
+    {"nvnNativeImageInitialize", (void *)&o2n_nvn_native_image_initialize},
+    {"nvnNativeImageFinalize", (void *)&o2n_nvn_native_image_finalize},
+    {"nvnTextureInitializeFromNativeImage", (void *)&o2n_nvn_texture_initialize_from_native_image},
     E(nvnTextureFinalize),
     E(nvnTextureGetWidth),
     E(nvnTextureGetHeight),
