@@ -5,7 +5,7 @@ index a7adec0..64edd0a 100644
 @@ -59,7 +59,7 @@ Modifier Modifier::operator*(const Modifier m) const
     return Modifier(a | c);
  }
- 
+
 -ValueRef::ValueRef(Value *v) : value(NULL), insn(NULL)
 +ValueRef::ValueRef(Value *v) : value(NULL), insn(NULL), useIdx(0)
  {
@@ -14,7 +14,7 @@ index a7adec0..64edd0a 100644
 @@ -67,7 +67,7 @@ ValueRef::ValueRef(Value *v) : value(NULL), insn(NULL)
     set(v);
  }
- 
+
 -ValueRef::ValueRef(const ValueRef& ref) : value(NULL), insn(ref.insn)
 +ValueRef::ValueRef(const ValueRef& ref) : value(NULL), insn(ref.insn), useIdx(0)
  {
@@ -22,19 +22,19 @@ index a7adec0..64edd0a 100644
     usedAsPtr = ref.usedAsPtr;
 @@ -1177,6 +1177,10 @@ void Program::releaseValue(Value *value)
  }
- 
- 
+
+
 +// Ounce2NX change: set and counted by condenseSrcs (nv50_ir_ra.cpp)
 +extern bool o2nNoShareMerges;
 +extern int o2nSharedMerges;
 +
  } // namespace nv50_ir
- 
+
  extern "C" {
 @@ -1207,8 +1211,62 @@ nv50_ir_init_prog_info(struct nv50_ir_prog_info *info)
     info->io.backFaceColor[0] = info->io.backFaceColor[1] = 0xff;
  }
- 
+
 +// Ounce2NX change: warps of a program with this many registers that fit on a
 +// Maxwell SM: 4 partitions of 16384 registers and at most 16 warps each, a
 +// warp's registers taken in units of 256 (8 a thread).
@@ -93,14 +93,14 @@ index a7adec0..64edd0a 100644
 +o2nGenerateCode(struct nv50_ir_prog_info *info)
  {
     int ret = 0;
- 
+
 diff --git a/mesa-imported/codegen/nv50_ir.h b/mesa-imported/codegen/nv50_ir.h
 index 337aedc..31757fa 100644
 --- a/mesa-imported/codegen/nv50_ir.h
 +++ b/mesa-imported/codegen/nv50_ir.h
 @@ -633,8 +633,46 @@ public:
     bool usedAsPtr; // for printing
- 
+
  private:
 +   friend class UseSet;
     Value *value;
@@ -143,12 +143,12 @@ index 337aedc..31757fa 100644
 +private:
 +   std::vector<ValueRef *> v;
  };
- 
+
  class ValueDef
 @@ -698,10 +736,10 @@ public:
- 
+
     static inline Value *get(Iterator&);
- 
+
 -   unordered_set<ValueRef *> uses;
 +   UseSet uses;
     std::list<ValueDef *> defs;
@@ -158,7 +158,7 @@ index 337aedc..31757fa 100644
 +   typedef UseSet::const_iterator UseCIterator;
     typedef std::list<ValueDef *>::iterator DefIterator;
     typedef std::list<ValueDef *>::const_iterator DefCIterator;
- 
+
 diff --git a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp b/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
 index 04717c8..13613eb 100644
 --- a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
@@ -166,7 +166,7 @@ index 04717c8..13613eb 100644
 @@ -3291,6 +3291,20 @@ CodeEmitterGM107::emitSULDx()
        emitField(0x34, 1, 1);
     emitSUTarget();
- 
+
 +   // Ounce2NX change: SULD.P takes a channel mask where SULD.B takes a size
 +   // (NAK sm50.rs OpSuLd): R, RG or RGBA, by the size of the one register
 +   // the results were merged into (nv50_ir_ra.cpp condenseDefs). The
@@ -200,11 +200,11 @@ index 04717c8..13613eb 100644
        } else {
           int wt = getWtDepBar(next);
 diff --git a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
-index 7ac4268..34e2e3b 100644
+index 7ac4268..43ee05b 100644
 --- a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 +++ b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 @@ -90,7 +90,13 @@ public:
- 
+
        int getIndex(int dim) const
        {
 -         return (dim && fsr) ? fsr->Dimension.Index : reg.Index;
@@ -216,10 +216,10 @@ index 7ac4268..34e2e3b 100644
 +         // from run to run). Temporaries are never addressed below 0, so their indices are read unsigned.
 +         return reg.File == TGSI_FILE_TEMPORARY ? (int)(uint16_t)reg.Index : reg.Index;
        }
- 
+
        int getSwizzle(int chan) const
 @@ -149,7 +155,10 @@ public:
- 
+
        int getIndex(int dim) const
        {
 -         return (dim && fdr) ? fdr->Dimension.Dimension : reg.Index;
@@ -228,7 +228,7 @@ index 7ac4268..34e2e3b 100644
 +         // Ounce2NX change: unsigned temporary indices, as in SrcRegister::getIndex.
 +         return reg.File == TGSI_FILE_TEMPORARY ? (int)(uint16_t)reg.Index : reg.Index;
        }
- 
+
        unsigned int getMask() const { return reg.WriteMask; }
 @@ -1512,6 +1521,7 @@ bool Source::scanDeclaration(const struct tgsi_full_declaration *decl)
        break;
@@ -241,7 +241,7 @@ index 7ac4268..34e2e3b 100644
 @@ -1639,7 +1649,7 @@ bool Source::scanInstruction(const struct tgsi_full_instruction *inst)
        }
     }
- 
+
 -   if (insn.srcCount() && (
 +   if (insn.srcCount() && insn.getSrc(0).getFile() != TGSI_FILE_CONSTBUF && (
               insn.getSrc(0).getFile() != TGSI_FILE_MEMORY ||
@@ -249,7 +249,7 @@ index 7ac4268..34e2e3b 100644
               TGSI_MEMORY_TYPE_GLOBAL)) {
 @@ -2730,6 +2740,27 @@ Converter::handleLOAD(Value *dst0[4])
        ind = fetchSrc(tgsi.getSrc(0).getIndirect(0), 0, 0);
- 
+
     switch (tgsi.getSrc(0).getFile()) {
 +   case TGSI_FILE_CONSTBUF:
 +      /* Ounce2NX change: LOAD from a constant buffer at a byte offset (the
@@ -275,14 +275,80 @@ index 7ac4268..34e2e3b 100644
     case TGSI_FILE_BUFFER:
     case TGSI_FILE_MEMORY:
        for (c = 0; c < 4; ++c) {
+@@ -2740,7 +2771,7 @@ Converter::handleLOAD(Value *dst0[4])
+          Symbol *sym;
+          uint32_t src0_component_offset = tgsi.getSrc(0).getSwizzle(c) * 4;
+
+-         if (tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE) {
++         if (r != 16 && tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE) {
+             off = NULL;
+             sym = makeSym(tgsi.getSrc(0).getFile(), r, -1, c,
+                           tgsi.getSrc(1).getValueU32(0, info) +
+@@ -2754,7 +2785,7 @@ Converter::handleLOAD(Value *dst0[4])
+
+          Instruction *ld = mkLoad(TYPE_U32, dst0[c], sym, off);
+          if (tgsi.getSrc(0).getFile() == TGSI_FILE_BUFFER &&
+-             code->bufferAtomics[r])
++             (r == 16 || code->bufferAtomics[r]))
+             ld->cache = nv50_ir::CACHE_CG;
+          else
+             ld->cache = tgsi.getCacheMode();
+@@ -2887,7 +2918,7 @@ Converter::handleSTORE()
+
+          Symbol *sym;
+          Value *off;
+-         if (tgsi.getSrc(0).getFile() == TGSI_FILE_IMMEDIATE) {
++         if (r != 16 && tgsi.getSrc(0).getFile() == TGSI_FILE_IMMEDIATE) {
+             off = NULL;
+             sym = makeSym(tgsi.getDst(0).getFile(), r, -1, c,
+                           tgsi.getSrc(0).getValueU32(0, info) + 4 * c);
+@@ -3006,7 +3037,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
+          Instruction *insn;
+          Value *off = fetchSrc(1, c);
+          Value *sym;
+-         if (tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE)
++         if (r != 16 && tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE)
+             sym = makeSym(tgsi.getSrc(0).getFile(), r, -1, c,
+                           tgsi.getSrc(1).getValueU32(c, info));
+          else
+@@ -3015,7 +3046,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
+             insn = mkOp3(OP_ATOM, ty, dst, sym, fetchSrc(2, c), fetchSrc(3, c));
+          else
+             insn = mkOp2(OP_ATOM, ty, dst, sym, fetchSrc(2, c));
+-         if (tgsi.getSrc(1).getFile() != TGSI_FILE_IMMEDIATE)
++         if (r == 16 || tgsi.getSrc(1).getFile() != TGSI_FILE_IMMEDIATE)
+             insn->setIndirect(0, 0, off);
+          if (ind)
+             insn->setIndirect(0, 1, ind);
 diff --git a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp b/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
-index a3ff9a6..b655e50 100644
+index a3ff9a6..121a025 100644
 --- a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
 +++ b/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
-@@ -2591,9 +2591,22 @@ NVC0LoweringPass::handleSurfaceOpGM107(TexInstruction *su)
+@@ -1695,6 +1695,8 @@ NVC0LoweringPass::handleATOM(Instruction *atom)
+       if (ptr)
+          base = bld.mkOp2v(OP_ADD, TYPE_U64, base, base, ptr);
+       assert(base->reg.size == 8);
++      if (atom->getSrc(0)->reg.fileIndex == 16)
++         atom->setIndirect(0, 1, NULL);
+       atom->setIndirect(0, 0, base);
+       atom->getSrc(0)->reg.file = FILE_MEMORY_GLOBAL;
+
+@@ -1812,6 +1814,11 @@ NVC0LoweringPass::loadResLength32(Value *ptr, uint32_t off, uint16_t base)
+ inline Value *
+ NVC0LoweringPass::loadBufInfo64(Value *ptr, uint32_t off)
+ {
++   // Ounce2NX: the private TGSI buffer carries a GPU VA, not a
++   // descriptor index. The usual U64 add below supplies its low word.
++   if (off == 16 * 16 && ptr)
++      return bld.mkOp2v(OP_MERGE, TYPE_U64, bld.getSSA(8),
++                        bld.loadImm(NULL, 0), ptr);
+    return loadResInfo64(ptr, off, prog->driver->io.bufInfoBase);
+ }
+
+@@ -2591,9 +2598,22 @@ NVC0LoweringPass::handleSurfaceOpGM107(TexInstruction *su)
  {
     processSurfaceCoordsGM107(su);
- 
+
 -   if (su->op == OP_SULDP) {
 +   // Ounce2NX change: a formatted load stays formatted (SULD.P). Maxwell
 +   // converts it by the format of the image bound, as it does a formatted
@@ -301,13 +367,26 @@ index a3ff9a6..b655e50 100644
 +      for (int c = 3; c >= n; --c)
 +         su->setDef(c, NULL);
     }
- 
+
     if (su->op == OP_SUREDP) {
 diff --git a/mesa-imported/codegen/nv50_ir_peephole.cpp b/mesa-imported/codegen/nv50_ir_peephole.cpp
-index f12f68f..a7627fb 100644
+index f12f68f..b7d55b2 100644
 --- a/mesa-imported/codegen/nv50_ir_peephole.cpp
 +++ b/mesa-imported/codegen/nv50_ir_peephole.cpp
-@@ -396,10 +396,214 @@ ConstantFolding::foldAll(Program *prog)
+@@ -337,6 +337,12 @@ IndirectPropagation::visit(BasicBlock *bb)
+             i->setSrc(s, cloneShallow(func, i->getSrc(s)));
+             i->src(s).get()->reg.data.offset -= imm.reg.data.u32;
+          } else if (insn->op == OP_MOV) {
++            // Ounce2NX: LDG/STG/ATOM need a register pair even if a
++            // native address is constant. Folding it into the displacement
++            // would discard its upper word and remove the base register.
++            if (i->src(s).getFile() == FILE_MEMORY_GLOBAL &&
++                i->getSrc(s)->reg.fileIndex == 16)
++               continue;
+             if (!insn->src(0).getImmediate(imm) ||
+                 !targ->insnCanLoadOffset(i, s, imm.reg.data.s32))
+                continue;
+@@ -396,10 +402,214 @@ ConstantFolding::foldAll(Program *prog)
        foldCount = 0;
        if (!run(prog))
           return false;
@@ -315,7 +394,7 @@ index f12f68f..a7627fb 100644
 +   } while (foldCount && ++iterCount < 6);
     return true;
  }
- 
+
 +// o2n: how many low bits of a 32-bit integer value are known to be zero (0 when
 +// unknown). Negation keeps a value's trailing zeros; a complement does not.
 +static int
@@ -523,22 +602,22 @@ index f12f68f..a7627fb 100644
  bool
  ConstantFolding::visit(BasicBlock *bb)
  {
-@@ -410,6 +614,11 @@ ConstantFolding::visit(BasicBlock *bb)
+@@ -410,6 +620,11 @@ ConstantFolding::visit(BasicBlock *bb)
        if (i->op == OP_MOV || i->op == OP_CALL)
           continue;
- 
+
 +      if ((i->op == OP_ADD || i->op == OP_SHLADD) && o2nRecombine(prog, i)) {
 +         foldCount++;
 +         continue;
 +      }
 +
        ImmediateValue src0, src1, src2;
- 
+
        if (i->srcExists(2) &&
-@@ -436,6 +645,58 @@ ConstantFolding::visit(BasicBlock *bb)
+@@ -436,6 +651,58 @@ ConstantFolding::visit(BasicBlock *bb)
     return true;
  }
- 
+
 +// Ounce2NX: the condition of a comparison that is true exactly where the one
 +// of cc is false. inverseCondCode (cc ^ 7) gives that for integers only: for
 +// floats !(a < b) is a >= b or unordered (a or b NaN), so the unordered bit
@@ -594,7 +673,7 @@ index f12f68f..a7627fb 100644
  CmpInstruction *
  ConstantFolding::findOriginForTestWithZero(Value *value)
  {
-@@ -1315,9 +1576,44 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1315,9 +1582,44 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
         */
        CmpInstruction *si = findOriginForTestWithZero(i->getSrc(t));
        CondCode cc, ccZ;
@@ -639,7 +718,7 @@ index f12f68f..a7627fb 100644
        ccZ = (CondCode)((unsigned int)i->asCmp()->setCond & ~CC_U);
        // We do everything assuming var (cmp) 0, reverse the condition if 0 is
        // first.
-@@ -1337,8 +1633,13 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1337,8 +1639,13 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
        switch (ccZ) {
        case CC_LT: cc = CC_FL; break; // bool < 0 -- this is never true
        case CC_GE: cc = CC_TR; break; // bool >= 0 -- this is always true
@@ -655,7 +734,7 @@ index f12f68f..a7627fb 100644
        case CC_GT: break; // bool > 0 -- bool
        case CC_NE: break; // bool != 0 -- bool
        default:
-@@ -1374,6 +1675,22 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1374,6 +1681,22 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
              i->src(0).mod = i->src(t).mod;
           }
           i->setSrc(1, NULL);
@@ -678,7 +757,7 @@ index f12f68f..a7627fb 100644
        } else if (src->asCmp()) {
           CmpInstruction *cmp = src->asCmp();
           if (!cmp || cmp->op == OP_SLCT || cmp->getDef(0)->refCount() > 1)
-@@ -1761,6 +2078,8 @@ private:
+@@ -1761,6 +2084,8 @@ private:
     bool handleADD(Instruction *);
     bool tryADDToMADOrSAD(Instruction *, operation toOp);
     void handleMINMAX(Instruction *);
@@ -687,10 +766,10 @@ index f12f68f..a7627fb 100644
     void handleRCP(Instruction *);
     void handleSLCT(Instruction *);
     void handleLOGOP(Instruction *);
-@@ -1933,6 +2252,71 @@ AlgebraicOpt::handleMINMAX(Instruction *minmax)
+@@ -1933,6 +2258,71 @@ AlgebraicOpt::handleMINMAX(Instruction *minmax)
     }
  }
- 
+
 +static bool
 +o2nIsF32Imm(const ValueRef &ref, uint32_t bits)
 +{
@@ -759,7 +838,7 @@ index f12f68f..a7627fb 100644
  // rcp(rcp(a)) = a
  // rcp(sqrt(a)) = rsq(a)
  void
-@@ -2337,7 +2721,9 @@ AlgebraicOpt::visit(BasicBlock *bb)
+@@ -2337,7 +2727,9 @@ AlgebraicOpt::visit(BasicBlock *bb)
           break;
        case OP_MIN:
        case OP_MAX:
@@ -770,7 +849,7 @@ index f12f68f..a7627fb 100644
           break;
        case OP_SLCT:
           handleSLCT(i);
-@@ -2348,6 +2734,7 @@ AlgebraicOpt::visit(BasicBlock *bb)
+@@ -2348,6 +2740,7 @@ AlgebraicOpt::visit(BasicBlock *bb)
           handleLOGOP(i);
           break;
        case OP_CVT:
@@ -778,10 +857,10 @@ index f12f68f..a7627fb 100644
           handleCVT_NEG(i);
           handleCVT_CVT(i);
           if (prog->getTarget()->isOpSupported(OP_EXTBF, TYPE_U32))
-@@ -2721,6 +3108,47 @@ MemoryOpt::reset()
+@@ -2721,6 +3114,47 @@ MemoryOpt::reset()
     }
  }
- 
+
 +// Ounce2NX: v is known to be a multiple of 16: an immediate, x << n (n >= 4),
 +// x & m (m a multiple of 16), x * 2^n + c or a + b of such values, or a copy
 +// of one. depth bounds the search.
@@ -826,10 +905,10 @@ index f12f68f..a7627fb 100644
  bool
  MemoryOpt::combineLd(Record *rec, Instruction *ld)
  {
-@@ -2731,7 +3159,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
+@@ -2731,7 +3165,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
     int size = sizeRc + sizeLd;
     int d, j;
- 
+
 -   if (!prog->getTarget()->
 +   // Ounce2NX change: two 32-bit constant loads behind the same register
 +   // index may become one 64-bit LDC (alignment checked below), outside
@@ -845,7 +924,7 @@ index f12f68f..a7627fb 100644
         isAccessSupported(ld->getSrc(0)->reg.file, typeOfSize(size)))
        return false;
     // no unaligned loads
-@@ -2741,6 +3179,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
+@@ -2741,6 +3185,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
     // for compute indirect loads are not guaranteed to be aligned
     if (prog->getType() == Program::TYPE_COMPUTE && rec->rel[0])
        return false;
@@ -860,13 +939,13 @@ index f12f68f..a7627fb 100644
 +         return false;
 +      }
 +   }
- 
+
     assert(sizeRc + sizeLd <= 16 && offRc != offLd);
- 
-@@ -3623,6 +4072,171 @@ private:
+
+@@ -3623,6 +4078,171 @@ private:
     virtual bool visit(BasicBlock *);
  };
- 
+
 +// Ounce2NX: a comparison into a predicate that a dominating block already
 +// made from the same values is replaced by that one. A translated shader
 +// tests one boolean in many small conditional blocks (each predicated
@@ -1035,10 +1114,10 @@ index f12f68f..a7627fb 100644
  bool
  Instruction::isActionEqual(const Instruction *that) const
  {
-@@ -4007,13 +4621,77 @@ private:
+@@ -4007,13 +4627,77 @@ private:
     virtual bool visit(BasicBlock *);
  };
- 
+
 +// Ounce2NX change: whether an instruction writes or reads memory that another
 +// may access (constant buffers and vertex attributes are read-only; local
 +// memory, the allocator's spill slots included, is per thread but still
@@ -1113,10 +1192,10 @@ index f12f68f..a7627fb 100644
        it = it->prev;
     } while (it != a);
     return true;
-@@ -4028,6 +4706,11 @@ PostRADualIssue::visit(BasicBlock *bb)
+@@ -4028,6 +4712,11 @@ PostRADualIssue::visit(BasicBlock *bb)
     for (i = bb->getEntry(); i; i = next) {
        next = i->next;
- 
+
 +      // Ounce2NX change: no pair can start at i, so the scan below would find
 +      // nothing (it ran to the end of the block for every such instruction).
 +      if (!target->mayDualIssueFirst(i))
@@ -1124,11 +1203,11 @@ index f12f68f..a7627fb 100644
 +
        if (!next || next->fixed || next->join || next->asFlow() || target->canDualIssue(i, next))
           continue;
- 
-@@ -4036,7 +4719,10 @@ PostRADualIssue::visit(BasicBlock *bb)
+
+@@ -4036,7 +4725,10 @@ PostRADualIssue::visit(BasicBlock *bb)
           if (!check || check->fixed || check->join || check->asFlow())
              break;
- 
+
 -         if (isChainedCommutationLegal(i, check) && target->canDualIssue(i, check)) {
 +         // Ounce2NX change: the cheap pair check first (both are const). The
 +         // walk back to i ran for every candidate and made this pass cubic
@@ -1137,7 +1216,7 @@ index f12f68f..a7627fb 100644
              while (check->prev != i)
                 bb->permuteAdjacent(check->prev, check);
              next = check;
-@@ -4064,6 +4750,7 @@ Program::optimizeSSA(int level)
+@@ -4064,6 +4756,7 @@ Program::optimizeSSA(int level)
     RUN_PASS(1, DeadCodeElim, buryAll);
     RUN_PASS(1, CopyPropagation, run);
     RUN_PASS(1, MergeSplits, run);
@@ -1145,13 +1224,13 @@ index f12f68f..a7627fb 100644
     RUN_PASS(2, GlobalCSE, run);
     RUN_PASS(1, LocalCSE, run);
     RUN_PASS(2, AlgebraicOpt, run);
-@@ -4075,6 +4762,7 @@ Program::optimizeSSA(int level)
+@@ -4075,6 +4768,7 @@ Program::optimizeSSA(int level)
     RUN_PASS(1, IndirectPropagation, run);
     RUN_PASS(2, MemoryOpt, run);
     RUN_PASS(2, LocalCSE, run);
 +   RUN_PASS(2, PredicateCSE, run);
     RUN_PASS(0, DeadCodeElim, buryAll);
- 
+
     return true;
 diff --git a/mesa-imported/codegen/nv50_ir_print.cpp b/mesa-imported/codegen/nv50_ir_print.cpp
 index 5dcbf3c..3715423 100644
@@ -1172,15 +1251,15 @@ index 6df2664..cfc4727 100644
 @@ -20,6 +20,7 @@
   * OTHER DEALINGS IN THE SOFTWARE.
   */
- 
+
 +#include <cstdlib>
  #include "codegen/nv50_ir.h"
  #include "codegen/nv50_ir_target.h"
- 
+
 @@ -118,12 +119,34 @@ RegisterSet::reset(DataFile f, bool resetMax)
        fill[f] = -1;
  }
- 
+
 +// Ounce2NX change: the O2N_UAM_MAXREG cap, or 0 for none.
 +static int
 +o2nGprCap()
@@ -1214,12 +1293,12 @@ index 6df2664..cfc4727 100644
        assert(last[rf] < MAX_REGISTER_FILE_SIZE);
 @@ -277,6 +300,9 @@ private:
        void handleScalarTexGM107(TexInstruction *);
- 
+
        std::list<Instruction *> constrList;
 +      // Ounce2NX change: the merges condenseSrcs may give another
 +      // instruction (see there)
 +      std::list<Instruction *> shareMerges;
- 
+
        const Target *targ;
     };
 @@ -305,6 +331,9 @@ public:
@@ -1229,11 +1308,11 @@ index 6df2664..cfc4727 100644
 +   // Ounce2NX change: drop the slots of an attempt given up before run()
 +   // (GCRA::allocateRegisters, loop-weighted redo), so they take no stack.
 +   void forgetSlots() { slots.clear(); stackSize = stackBase; }
- 
+
  private:
     Function *func;
 @@ -666,9 +695,11 @@ RegAlloc::BuildIntervalsPass::visit(BasicBlock *bb)
- 
+
     // remaining live-outs are live until end
     if (bb->getExit()) {
 -      for (unsigned int j = 0; j < bb->liveSet.getSize(); ++j)
@@ -1245,18 +1324,18 @@ index 6df2664..cfc4727 100644
 +         addLiveRange(func->getLValue(j), bb, end);
 +      });
     }
- 
+
     for (Instruction *i = bb->getExit(); i && i->op != OP_PHI; i = i->prev) {
 @@ -713,6 +744,10 @@ public:
- 
+
     bool allocateRegisters(ArrayList& insns);
- 
+
 +   // Ounce2NX change: true once, when an attempt that needed spills was
 +   // given up to be made again with loop-weighted spill costs.
 +   bool takeRedo() { bool r = redo; redo = false; return r; }
 +
     void printNodeInfo() const;
- 
+
  private:
 @@ -770,6 +805,7 @@ private:
     void buildRIG(ArrayList&);
@@ -1269,7 +1348,7 @@ index 6df2664..cfc4727 100644
 @@ -801,6 +837,11 @@ private:
     Function *func;
     Program *prog;
- 
+
 +   // Ounce2NX change: spill costs weighted by loop depth (calculateSpillWeights).
 +   bool loopWeights;
 +   bool redo;
@@ -1277,9 +1356,9 @@ index 6df2664..cfc4727 100644
 +
     struct RelDegree {
        uint8_t data[17][17];
- 
+
 @@ -1163,12 +1204,56 @@ GCRA::RIG_Node::addRegPreference(RIG_Node *node)
- 
+
  GCRA::GCRA(Function *fn, SpillCodeInserter& spill) :
     func(fn),
 +   loopWeights(false),
@@ -1289,7 +1368,7 @@ index 6df2664..cfc4727 100644
  {
     prog = func->getProgram();
  }
- 
+
 +// Ounce2NX change: how many loops hold each block (by block id): the
 +// natural loop of each loop header, from its back edges' origins up to it.
 +static std::vector<unsigned int>
@@ -1338,7 +1417,7 @@ index 6df2664..cfc4727 100644
 @@ -1243,9 +1328,23 @@ GCRA::buildRIG(ArrayList& insns)
     }
  }
- 
+
 +// Ounce2NX change: 8^(the loop depth of the instruction's block, at most 5).
 +float
 +GCRA::loopFactor(const Instruction *insn) const
@@ -1362,7 +1441,7 @@ index 6df2664..cfc4727 100644
 @@ -1257,7 +1356,23 @@ GCRA::calculateSpillWeights()
        }
        LValue *val = nodes[i].getValue();
- 
+
 -      if (!val->noSpill) {
 +      if (!val->noSpill && loopWeights) {
 +         // Ounce2NX change: a spilled value is stored after each def and
@@ -1419,7 +1498,7 @@ index 6df2664..cfc4727 100644
        } else {
 @@ -1534,6 +1671,25 @@ GCRA::allocateRegisters(ArrayList& insns)
        goto out;
- 
+
     ret = selectRegisters();
 +   if (!ret && !loopWeights && func->loopNestingBound > 0 && o2nGprCap() &&
 +       !getenv("O2N_UAM_FLAT_SPILL")) {
@@ -1446,7 +1525,7 @@ index 6df2664..cfc4727 100644
 @@ -1567,13 +1723,25 @@ GCRA::cleanup(const bool success)
        if (lval->join == lval)
           continue;
- 
+
 -      if (success) {
 +      if (success)
           lval->reg.data.id = lval->join->reg.data.id;
@@ -1473,7 +1552,7 @@ index 6df2664..cfc4727 100644
 +         lval->defs.remove_if([lval](ValueDef *d) { return d->get() != lval; });
        }
     }
- 
+
 @@ -1593,6 +1761,38 @@ Symbol *
  SpillCodeInserter::assignSlot(const Interval &livei, const unsigned int size)
  {
@@ -1533,7 +1612,7 @@ index 6df2664..cfc4727 100644
        LValue *lval = it->first->asLValue();
 @@ -1815,8 +2026,30 @@ SpillCodeInserter::run(const std::list<ValuePair>& lst)
        }
- 
+
        for (unordered_set<Instruction *>::const_iterator it = to_del.begin();
 -           it != to_del.end(); ++it)
 -         delete_Instruction(func->getProgram(), *it);
@@ -1562,10 +1641,10 @@ index 6df2664..cfc4727 100644
 +         delete_Instruction(func->getProgram(), insn);
 +      }
     }
- 
+
     // TODO: We're not trying to reuse old slots in a potential next iteration.
 @@ -1854,6 +2087,12 @@ RegAlloc::execFunc()
- 
+
     unsigned int i, retries;
     bool ret;
 +   unsigned int max_retries = 3; /* Ounce2NX change: see the retry loop */
@@ -1574,12 +1653,12 @@ index 6df2664..cfc4727 100644
 +      if (n > 0 && n <= 64)
 +         max_retries = (unsigned int)n;
 +   }
- 
+
     if (!func->ins.empty()) {
        // Insert a nop at the entry so inputs only used by the first instruction
 @@ -1875,7 +2114,10 @@ RegAlloc::execFunc()
        goto out;
- 
+
     // TODO: need to fix up spill slot usage ranges to support > 1 retry
 -   for (retries = 0; retries < 3; ++retries) {
 +   // Ounce2NX change: UAM_RA_RETRIES (default 3) sets the number of
@@ -1599,19 +1678,19 @@ index 6df2664..cfc4727 100644
 +         ++max_retries;
     }
     INFO_DBG(prog->dbgFlags, REG_ALLOC, "RegAlloc done: %i\n", ret);
- 
+
 @@ -1962,6 +2208,7 @@ bool
  RegAlloc::InsertConstraintsPass::exec(Function *ir)
  {
     constrList.clear();
 +   shareMerges.clear();
- 
+
     bool ret = run(ir, true, true);
     if (ret)
 @@ -2105,6 +2352,32 @@ RegAlloc::InsertConstraintsPass::condenseDefs(Instruction *insn,
     constrList.push_back(split);
  }
- 
+
 +// Ounce2NX change: whether two merge sources hold the same value: the same
 +// value, or two unpredicated moves of the same immediate (each texgrad's zero
 +// padding is a move of its own).
@@ -1681,15 +1760,15 @@ index 6df2664..cfc4727 100644
 +
     LValue *lval = new_LValue(func, FILE_GPR);
     lval->reg.size = size;
- 
+
 @@ -2134,6 +2441,8 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
     insn->putExtraSources(0, save);
- 
+
     constrList.push_back(merge);
 +   if (share)
 +      shareMerges.push_back(merge);
  }
- 
+
  bool
 diff --git a/mesa-imported/codegen/nv50_ir_target.h b/mesa-imported/codegen/nv50_ir_target.h
 index afeca14..4d3c70c 100644
@@ -1704,7 +1783,7 @@ index afeca14..4d3c70c 100644
 +   virtual bool mayDualIssueFirst(const Instruction *insn) const { return true; }
     virtual int getLatency(const Instruction *) const { return 1; }
     virtual int getThroughput(const Instruction *) const { return 1; }
- 
+
 diff --git a/mesa-imported/codegen/nv50_ir_target_gm107.cpp b/mesa-imported/codegen/nv50_ir_target_gm107.cpp
 index 50d0e80..3300dd0 100644
 --- a/mesa-imported/codegen/nv50_ir_target_gm107.cpp
@@ -1712,7 +1791,7 @@ index 50d0e80..3300dd0 100644
 @@ -195,7 +195,8 @@ enum DualIssueClass
     SFU,
  };
- 
+
 -static enum DualIssueClass
 +// Ounce2NX change: inline, as nothing calls it with dual issue off
 +static inline enum DualIssueClass
@@ -1721,7 +1800,7 @@ index 50d0e80..3300dd0 100644
     switch (insn->op) {
 @@ -289,16 +290,24 @@ getDualIssueClass(const Instruction *insn)
  }
- 
+
  bool
 -TargetGM107::canDualIssue(const Instruction *a, const Instruction *b) const
 +TargetGM107::canDualIssue(const Instruction *, const Instruction *) const
@@ -1742,7 +1821,7 @@ index 50d0e80..3300dd0 100644
 +   // measured (the cloud and the skinning runs) it was the same without them.
 +   return false;
 +}
- 
+
 -   // Dual issue is allowed if the first instruction is ALU, and the second is not
 -   return ac == ALU && bc != ALU;
 +bool
@@ -1750,7 +1829,7 @@ index 50d0e80..3300dd0 100644
 +{
 +   return false;
  }
- 
+
  // Return the number of stall counts needed to complete a single instruction.
 diff --git a/mesa-imported/codegen/nv50_ir_target_gm107.h b/mesa-imported/codegen/nv50_ir_target_gm107.h
 index 10f06d2..53eb86f 100644
@@ -1758,12 +1837,12 @@ index 10f06d2..53eb86f 100644
 +++ b/mesa-imported/codegen/nv50_ir_target_gm107.h
 @@ -21,6 +21,7 @@ public:
     virtual bool isBarrierRequired(const Instruction *) const;
- 
+
     virtual bool canDualIssue(const Instruction *, const Instruction *) const;
 +   virtual bool mayDualIssueFirst(const Instruction *) const;
     virtual int getLatency(const Instruction *) const;
     virtual int getReadLatency(const Instruction *) const;
- 
+
 diff --git a/mesa-imported/codegen/nv50_ir_util.cpp b/mesa-imported/codegen/nv50_ir_util.cpp
 index dc4ebd5..afb9fe3 100644
 --- a/mesa-imported/codegen/nv50_ir_util.cpp
@@ -1771,18 +1850,18 @@ index dc4ebd5..afb9fe3 100644
 @@ -88,136 +88,150 @@ Stack::moveTo(Stack& that)
     this->size = 0;
  }
- 
+
 -Interval::Interval(const Interval& that) : head(NULL), tail(NULL)
 +Interval::Interval(const Interval& that) : r(that.r)
  {
 -   this->insert(that);
  }
- 
+
  Interval::~Interval()
  {
 -   clear();
  }
- 
+
  void
  Interval::clear()
  {
@@ -1793,7 +1872,7 @@ index dc4ebd5..afb9fe3 100644
 -   head = tail = NULL;
 +   r.clear();
  }
- 
+
  bool
  Interval::extend(int a, int b)
  {
@@ -1803,7 +1882,7 @@ index dc4ebd5..afb9fe3 100644
 -   // if (a == b)
 -   //   return false;
     assert(a <= b);
- 
+
 -   for (r = head; r; r = r->next) {
 -      if (b < r->bgn)
 -         break; // insert before
@@ -1826,7 +1905,7 @@ index dc4ebd5..afb9fe3 100644
        }
 +      i = lo;
 +   }
- 
+
 -      // overlap
 -      if (a < r->bgn) {
 -         r->bgn = a;
@@ -1847,7 +1926,7 @@ index dc4ebd5..afb9fe3 100644
 +      r.insert(r.begin() + i, nr);
        return true;
     }
- 
+
 -   (*nextp) = new Range(a, b);
 -   (*nextp)->next = r;
 -
@@ -1868,7 +1947,7 @@ index dc4ebd5..afb9fe3 100644
 +   }
     return true;
  }
- 
+
  bool Interval::contains(int pos) const
  {
 -   for (Range *r = head; r && r->bgn <= pos; r = r->next)
@@ -1878,7 +1957,7 @@ index dc4ebd5..afb9fe3 100644
           return true;
     return false;
  }
- 
+
  bool Interval::overlaps(const Interval &that) const
  {
 -#if 1
@@ -1889,7 +1968,7 @@ index dc4ebd5..afb9fe3 100644
 +      return false;
 +   if (B.front().bgn >= A.back().end || A.front().bgn >= B.back().end)
 +      return false;
- 
+
 -   while (a && b) {
 -      if (b->bgn < a->end &&
 -          b->end > a->bgn)
@@ -1943,7 +2022,7 @@ index dc4ebd5..afb9fe3 100644
 -#endif
     return false;
  }
- 
+
  void Interval::insert(const Interval &that)
  {
 -   for (Range *r = that.head; r; r = r->next)
@@ -1951,7 +2030,7 @@ index dc4ebd5..afb9fe3 100644
 +   for (size_t i = 0; i < that.r.size(); ++i)
 +      this->extend(that.r[i].bgn, that.r[i].end);
  }
- 
+
  void Interval::unify(Interval &that)
  {
     assert(this != &that);
@@ -1965,7 +2044,7 @@ index dc4ebd5..afb9fe3 100644
 +      this->extend(that.r[i].bgn, that.r[i].end);
 +   that.r.clear();
  }
- 
+
  int Interval::length() const
  {
     int len = 0;
@@ -1975,7 +2054,7 @@ index dc4ebd5..afb9fe3 100644
 +      len += r[i].bgn - r[i].end;
     return len;
  }
- 
+
  void Interval::print() const
  {
 -   if (!head)
@@ -1989,7 +2068,7 @@ index dc4ebd5..afb9fe3 100644
 +      INFO(" [%i %i)", r[i].bgn, r[i].end);
     INFO("\n");
  }
- 
+
 diff --git a/mesa-imported/codegen/nv50_ir_util.h b/mesa-imported/codegen/nv50_ir_util.h
 index d6d5da7..06e0da1 100644
 --- a/mesa-imported/codegen/nv50_ir_util.h
@@ -1999,13 +2078,13 @@ index d6d5da7..06e0da1 100644
  #include <memory>
  #include <map>
 +#include <vector>
- 
+
  #ifndef NDEBUG
  # include <typeinfo>
 @@ -419,10 +420,15 @@ private:
     unsigned int size;
  };
- 
+
 +// Ounce2NX change: the ranges are a sorted array instead of a linked list.
 +// extend() and overlaps() walked the list from its head on every call, which
 +// made register allocation quadratic in large shaders (about 70% of uam's
@@ -2018,11 +2097,11 @@ index d6d5da7..06e0da1 100644
 +   Interval() { }
     Interval(const Interval&);
     ~Interval();
- 
+
 @@ -431,9 +437,9 @@ public:
     void unify(Interval&); // clears source interval
     void clear();
- 
+
 -   inline int begin() const { return head ? head->bgn : -1; }
 -   inline int end() const { checkTail(); return tail ? tail->end : -1; }
 -   inline bool isEmpty() const { return !head; }
@@ -2031,14 +2110,14 @@ index d6d5da7..06e0da1 100644
 +   inline bool isEmpty() const { return r.empty(); }
     bool overlaps(const Interval&) const;
     bool contains(int pos) const;
- 
+
 @@ -442,36 +448,17 @@ public:
- 
+
     void print() const;
- 
+
 -   inline void checkTail() const;
 +   inline void checkTail() const { }
- 
+
  private:
 -   class Range
 +   struct Range
@@ -2065,18 +2144,18 @@ index d6d5da7..06e0da1 100644
 -            *ptail = this;
 -      }
     };
- 
+
 -   Range *head;
 -   Range *tail;
 +   // sorted by bgn; r[i].end < r[i + 1].bgn (touching ranges are merged)
 +   std::vector<Range> r;
  };
- 
+
  class BitSet
 @@ -566,6 +553,19 @@ public:
- 
+
     unsigned int popCount() const;
- 
+
 +   // Ounce2NX change: f(i) for every set bit i below size, in increasing
 +   // order, a word at a time (a loop over test(i) costs a test per value).
 +   template <typename F> inline void forEachSet(F f) const
@@ -2091,12 +2170,12 @@ index d6d5da7..06e0da1 100644
 +   }
 +
     void print() const;
- 
+
  public:
 @@ -576,16 +576,6 @@ private:
     unsigned int size;
  };
- 
+
 -void Interval::checkTail() const
 -{
 -#if NV50_DEBUG & NV50_DEBUG_PROG_RA
@@ -2110,6 +2189,54 @@ index d6d5da7..06e0da1 100644
  class MemoryPool
  {
  private:
+diff --git a/mesa-imported/glsl/builtin_functions.cpp b/mesa-imported/glsl/builtin_functions.cpp
+index 0f747b9..964b080 100644
+--- a/mesa-imported/glsl/builtin_functions.cpp
++++ b/mesa-imported/glsl/builtin_functions.cpp
+@@ -1372,6 +1372,43 @@ builtin_builder::create_intrinsics()
+ void
+ builtin_builder::create_builtins()
+ {
++   // Ounce2NX: raw GPU addresses are two uints, high word first. Reuse
++   // SSBO intrinsics so accesses remain ordered with ordinary buffers.
++   const struct { const char *name; ir_intrinsic_id id; int count; } raw[] = {
++      {"o2nLoad", ir_intrinsic_ssbo_load, 2},
++      {"o2nStore", ir_intrinsic_ssbo_store, 3},
++      {"o2nAtomicAdd", ir_intrinsic_ssbo_atomic_add, 3},
++      {"o2nAtomicAnd", ir_intrinsic_ssbo_atomic_and, 3},
++      {"o2nAtomicOr", ir_intrinsic_ssbo_atomic_or, 3},
++      {"o2nAtomicXor", ir_intrinsic_ssbo_atomic_xor, 3},
++      {"o2nAtomicSwap", ir_intrinsic_ssbo_atomic_exchange, 3},
++      {"o2nAtomicCompareAndSwap", ir_intrinsic_ssbo_atomic_comp_swap, 4},
++      {"o2nAtomicMinS32", ir_intrinsic_ssbo_atomic_min, 3},
++      {"o2nAtomicMaxS32", ir_intrinsic_ssbo_atomic_max, 3},
++      {"o2nAtomicMinU32", ir_intrinsic_ssbo_atomic_min, 3},
++      {"o2nAtomicMaxU32", ir_intrinsic_ssbo_atomic_max, 3},
++   };
++   for (const auto &op : raw) {
++      const glsl_type *u = glsl_type::uint_type;
++      auto *sig = new_sig(op.id == ir_intrinsic_ssbo_store ? glsl_type::void_type : u,
++                          always_available, op.count, in_var(u, "high"), in_var(u, "low"),
++                          in_var(u, "data"), in_var(u, "replacement"));
++      sig->intrinsic_id = op.id;
++      const char *name = ralloc_asprintf(mem_ctx, "__intrinsic_%s", op.name);
++      add_function(name, sig, NULL);
++      auto *wrapper = new_sig(sig->return_type, always_available, op.count,
++                              in_var(u, "high"), in_var(u, "low"),
++                              in_var(u, "data"), in_var(u, "replacement"));
++      wrapper->is_defined = true;
++      ir_factory body(&wrapper->body, mem_ctx);
++      ir_variable *result = sig->return_type == glsl_type::void_type
++                            ? NULL : body.make_temp(u, "result");
++      body.emit(call(shader->symbols->get_function(name), result, wrapper->parameters));
++      if (result)
++         body.emit(ret(result));
++      add_function(op.name, wrapper, NULL);
++   }
++
+ #define F(NAME)                                 \
+    add_function(#NAME,                          \
+                 _##NAME(glsl_type::float_type), \
 diff --git a/mesa-imported/glsl/opt_algebraic.cpp b/mesa-imported/glsl/opt_algebraic.cpp
 index ff4be26..a83eb46 100644
 --- a/mesa-imported/glsl/opt_algebraic.cpp
@@ -2117,7 +2244,7 @@ index ff4be26..a83eb46 100644
 @@ -437,9 +437,16 @@ ir_algebraic_visitor::handle_expression(ir_expression *ir)
        if (op_expr[0] == NULL)
  	 break;
- 
+
 +      /* Ounce2NX: not for floats: !(a < b) is true where a or b is NaN and
 +       * a >= b is not. The Ounce2NX translator writes an unordered guest
 +       * comparison (FSETP.GEU) as !(a < b); the backend folds the NOT into
@@ -2134,13 +2261,13 @@ index ff4be26..a83eb46 100644
        case ir_binop_nequal:  new_op = ir_binop_equal;   break;
        case ir_binop_all_equal:   new_op = ir_binop_any_nequal;  break;
 diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
-index 8ee1094..da4ef79 100644
+index 8ee1094..eaf7b7e 100644
 --- a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 +++ b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 @@ -32,6 +32,8 @@
- 
+
  #include "st_glsl_to_tgsi.h"
- 
+
 +#include <vector> // Ounce2NX change: copy_propagate indexes
 +
  #include "glsl/glsl_parser_extras.h" // fincs-edit
@@ -2149,7 +2276,7 @@ index 8ee1094..da4ef79 100644
 @@ -156,6 +158,38 @@ st_translate_texture_type(enum glsl_base_type type)
     }
  }
- 
+
 +/* Ounce2NX change: true when every non-constant term of a UBO byte offset
 + * is a multiple of 16, so the constant term alone names the component. */
 +static bool
@@ -2219,7 +2346,7 @@ index 8ee1094..da4ef79 100644
 +           TGSI_OPCODE_DDY_FINE : TGSI_OPCODE_DDY, result_dst, op[0]);
        break;
     }
- 
+
 @@ -2133,6 +2155,14 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
           ir_constant *const_offset_ir = ir->operands[1]->as_constant();
           unsigned const_offset = const_offset_ir ?
@@ -2238,7 +2365,7 @@ index 8ee1094..da4ef79 100644
 @@ -2198,6 +2228,21 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
           }
           cbuf.has_index2 = true;
- 
+
 +         if (dyn_scalar) {
 +            /* Ounce2NX change: one 32-bit load at the full byte offset
 +             * (LOAD from CONSTBUF; the converter turns it into an LDC with
@@ -2293,10 +2420,58 @@ index 8ee1094..da4ef79 100644
     case ir_binop_interpolate_at_sample:
        emit_asm(ir, TGSI_OPCODE_INTERP_SAMPLE, result_dst, op[0], op[1]);
        break;
-@@ -5147,6 +5176,33 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -3600,12 +3629,16 @@ glsl_to_tgsi_visitor::visit_ssbo_intrinsic(ir_call *ir)
+    param = param->get_next();
+    ir_rvalue *offset = ((ir_instruction *)param)->as_rvalue();
+
+-   ir_constant *const_block = block->as_constant();
++   // Ounce2NX: buffer 16 is outside the 16 deko3d slots. Its
++   // indirect index carries the upper word verbatim to nv50.
++   const char *name = ir->callee->function_name();
++   bool raw = !strncmp(name, "__intrinsic_o2n", 15);
++   ir_constant *const_block = raw ? NULL : block->as_constant();
+    int buf_base = true //st_context(ctx)->has_hw_atomics //fincs-edit
+       ? 0 : ctx->Const.Program[shader->Stage].MaxAtomicBuffers;
+    st_src_reg buffer(
+          PROGRAM_BUFFER,
+-         buf_base + (const_block ? const_block->value.u[0] : 0),
++         raw ? 16 : buf_base + (const_block ? const_block->value.u[0] : 0),
+          GLSL_TYPE_UINT);
+
+    if (!const_block) {
+@@ -3638,10 +3671,14 @@ glsl_to_tgsi_visitor::visit_ssbo_intrinsic(ir_call *ir)
+       ir_rvalue *val = ((ir_instruction *)param)->as_rvalue();
+       val->accept(this);
+
+-      param = param->get_next();
+-      ir_constant *write_mask = ((ir_instruction *)param)->as_constant();
+-      assert(write_mask);
+-      dst.writemask = write_mask->value.u[0];
++      if (raw) {
++         dst.writemask = 1;
++      } else {
++         param = param->get_next();
++         ir_constant *write_mask = ((ir_instruction *)param)->as_constant();
++         assert(write_mask);
++         dst.writemask = write_mask->value.u[0];
++      }
+
+       dst.type = this->result.type;
+       inst = emit_asm(ir, TGSI_OPCODE_STORE, dst, off, this->result);
+@@ -3686,6 +3723,9 @@ glsl_to_tgsi_visitor::visit_ssbo_intrinsic(ir_call *ir)
+          return;
+       }
+
++      // get_opcode selects signed min/max from the data operand.
++      if (raw && strstr(name, "S32"))
++         data.type = GLSL_TYPE_INT;
+       inst = emit_asm(ir, opcode, dst, off, data, data2);
+    }
+
+@@ -5147,6 +5187,33 @@ glsl_to_tgsi_visitor::copy_propagate(void)
     int *acp_level = rzalloc_array(mem_ctx, int, this->next_temp * 4);
     int level = 0;
- 
+
 +   /* Ounce2NX change: the ACP slots are also indexed by the register their
 +    * copy reads (temporaries and outputs) and by the IF level they were set
 +    * at, so a write or an ENDIF/ELSE visits only the slots it can clear
@@ -2327,16 +2502,16 @@ index 8ee1094..da4ef79 100644
     foreach_in_list(glsl_to_tgsi_instruction, inst, &this->instructions) {
        assert(inst->dst[0].file != PROGRAM_TEMPORARY
               || inst->dst[0].index < this->next_temp);
-@@ -5215,7 +5271,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5215,7 +5282,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
        case TGSI_OPCODE_BGNLOOP:
        case TGSI_OPCODE_ENDLOOP:
           /* End of a basic block, clear the ACP entirely. */
 -         memset(acp, 0, sizeof(*acp) * this->next_temp * 4);
 +         clear_all();
           break;
- 
+
        case TGSI_OPCODE_IF:
-@@ -5228,14 +5284,12 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5228,14 +5295,12 @@ glsl_to_tgsi_visitor::copy_propagate(void)
           /* Clear all channels written inside the block from the ACP, but
            * leaving those that were not touched.
            */
@@ -2356,7 +2531,7 @@ index 8ee1094..da4ef79 100644
           }
           if (inst->op == TGSI_OPCODE_ENDIF)
              --level;
-@@ -5250,7 +5304,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5250,7 +5315,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
                 /* Any temporary might be written, so no copy propagation
                  * across this instruction.
                  */
@@ -2365,9 +2540,9 @@ index 8ee1094..da4ef79 100644
              } else if (inst->dst[d].file == PROGRAM_OUTPUT &&
                         inst->dst[d].reladdr) {
                 /* Any output might be written, so no copy propagation
-@@ -5276,19 +5330,23 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5276,19 +5341,23 @@ glsl_to_tgsi_visitor::copy_propagate(void)
                 }
- 
+
                 /* Clear where it's used as src. */
 -               for (int r = 0; r < this->next_temp; r++) {
 -                  for (int c = 0; c < 4; c++) {
@@ -2399,7 +2574,7 @@ index 8ee1094..da4ef79 100644
                 }
              }
           }
-@@ -5310,10 +5368,16 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5310,10 +5379,16 @@ glsl_to_tgsi_visitor::copy_propagate(void)
            !inst->src[0].reladdr2 &&
            !inst->src[0].negate &&
            !inst->src[0].abs) {
@@ -2416,7 +2591,7 @@ index 8ee1094..da4ef79 100644
              }
           }
        }
-@@ -5358,6 +5422,11 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5358,6 +5433,11 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
     int *write_level = rzalloc_array(mem_ctx, int, this->next_temp * 4);
     int level = 0;
     int removed = 0;
@@ -2425,10 +2600,10 @@ index 8ee1094..da4ef79 100644
 +    * (that scan made the pass cost ifs x temporaries). Entries may be stale;
 +    * each is checked as the scan checked it. */
 +   std::vector<std::vector<int> > level_chans(1);
- 
+
     foreach_in_list(glsl_to_tgsi_instruction, inst, &this->instructions) {
        assert(inst->dst[0].file != PROGRAM_TEMPORARY
-@@ -5384,13 +5453,25 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5384,13 +5464,25 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
           /* Promote the recorded level of all channels written inside the
            * preceding if or else block to the level above the if/else block.
            */
@@ -2451,7 +2626,7 @@ index 8ee1094..da4ef79 100644
 +               for (int c = 0; c < 4; c++) {
 +                  if (!writes[4 * r + c])
 +                     continue;
- 
+
 -               if (write_level[4 * r + c] == level)
 -                  write_level[4 * r + c] = level-1;
 +                  if (write_level[4 * r + c] == level)
@@ -2460,7 +2635,7 @@ index 8ee1094..da4ef79 100644
              }
           }
           if (inst->op == TGSI_OPCODE_ENDIF)
-@@ -5400,6 +5481,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5400,6 +5492,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
        case TGSI_OPCODE_IF:
        case TGSI_OPCODE_UIF:
           ++level;
@@ -2469,7 +2644,7 @@ index 8ee1094..da4ef79 100644
           /* fallthrough to default case to mark the condition as read */
        default:
           /* Continuing the block, clear any channels from the write array that
-@@ -5488,6 +5571,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5488,6 +5582,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
                    }
                    writes[4 * inst->dst[i].index + c] = inst;
                    write_level[4 * inst->dst[i].index + c] = level;
@@ -2478,10 +2653,30 @@ index 8ee1094..da4ef79 100644
                 }
              }
           }
-@@ -7258,6 +7343,19 @@ get_mesa_program_tgsi(struct gl_context *ctx,
- 
+@@ -6309,7 +6405,8 @@ compile_tgsi_instruction(struct st_translate *t,
+       if (inst->resource.file == PROGRAM_MEMORY) {
+          src[0] = t->shared_memory;
+       } else if (inst->resource.file == PROGRAM_BUFFER) {
+-         src[0] = t->buffers[inst->resource.index];
++         src[0] = inst->resource.index == 16 ? ureg_src_register(TGSI_FILE_BUFFER, 16)
++                                             : t->buffers[inst->resource.index];
+       } else if (inst->resource.file == PROGRAM_HW_ATOMIC) {
+          src[0] = translate_src(t, &inst->resource);
+       } else if (inst->resource.file == PROGRAM_CONSTANT) {
+@@ -6338,7 +6435,8 @@ compile_tgsi_instruction(struct st_translate *t,
+       if (inst->resource.file == PROGRAM_MEMORY) {
+          dst[0] = ureg_dst(t->shared_memory);
+       } else if (inst->resource.file == PROGRAM_BUFFER) {
+-         dst[0] = ureg_dst(t->buffers[inst->resource.index]);
++         dst[0] = ureg_dst(inst->resource.index == 16 ? ureg_src_register(TGSI_FILE_BUFFER, 16)
++                                                      : t->buffers[inst->resource.index]);
+       } else {
+          if (inst->resource.file == PROGRAM_IMAGE) {
+             dst[0] = ureg_dst(t->images[inst->resource.index]);
+@@ -7258,6 +7356,19 @@ get_mesa_program_tgsi(struct gl_context *ctx,
+
     v->renumber_registers();
- 
+
 +   /* Ounce2NX change: TGSI register indices have 16 bits. Temporaries (plain and arrays) are declared up to 65535 and
 +      read unsigned (nv50_ir_from_tgsi.cpp); immediates are signed. Fail with a message instead of wrapping. */
 +   {
@@ -2497,7 +2692,7 @@ index 8ee1094..da4ef79 100644
 +
     /* Write the END instruction. */
     v->emit_asm(NULL, TGSI_OPCODE_END);
- 
+
 diff --git a/meson.build b/meson.build
 index 1486cbc..f33f7be 100644
 --- a/meson.build
@@ -2515,7 +2710,7 @@ index 1486cbc..f33f7be 100644
 @@ -78,9 +76,15 @@ uam_incs = []
  subdir('source')
  subdir('mesa-imported')
- 
+
 +# Ounce2NX change: jemalloc where it is installed. The compiler's passes
 +# allocate a lot: a typical shader compiles about a quarter faster alone,
 +# 7% faster with six compiles at once. The output does not depend on it.
@@ -2575,7 +2770,7 @@ index 146e065..480f508 100644
 @@ -1,6 +1,22 @@
  #include "compiler_iface.h"
  #include <getopt.h>
- 
+
 +// Ounce2NX change: --o2n-id prints the source this binary was built from:
 +// scripts/build-shader-tools.sh writes source/o2n_id.h with uam's commit and
 +// the hash of tools/shaders/uam/o2n-uam.patch (its stamp). Shader pack builds
@@ -2610,7 +2805,7 @@ index 146e065..480f508 100644
 +		{ "o2n-id",  no_argument,       NULL, 'I' },
  		{ NULL, 0, NULL, 0 }
  	};
- 
+
 @@ -42,6 +60,11 @@ int main(int argc, char* argv[])
  			case 's': stageName = optarg; break;
  			case '?': usage(argv[0]); return EXIT_SUCCESS;

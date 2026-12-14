@@ -261,6 +261,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                         if (nextNode == null)
                         {
+                            if (ampere && targetLanguage == TargetLanguage.Glsl)
+                            {
+                                throw new InvalidOperationException($"Cannot lower {operation.Inst} on {operation.StorageKind}.");
+                            }
+
                             // The returned value being null means that the global memory replacement failed,
                             // so we just make loads read 0 and stores do nothing.
 
@@ -333,7 +338,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand globalAddress = operation.GetSource(0);
             SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, globalAddress, needsOffset: true);
 
-            if (result.Found)
+            // Only bank zero describes NVN storage slots. Game uniform words
+            // hold GPU addresses, so keep the original low/high operands.
+            if (result.Found && (targetLanguage != TargetLanguage.Glsl || result.SbCbSlot == 0))
             {
                 // We found the storage buffer that is being accessed.
                 // There are two possible paths here, if the operation is simple enough,
@@ -412,7 +419,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     return null;
                 }
 
-                if (raw &&
+                if (raw && targetLanguage == TargetLanguage.Spirv &&
                     operation.Inst == Instruction.Load &&
                     operation.StorageKind == StorageKind.GlobalMemory &&
                     operation.GlobalVectorCount > 1 &&
@@ -774,6 +781,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
             }
 
+            // A phi can mix a driver descriptor with an embedded pointer.
+            // On native GLSL every incoming address is already a GPU VA.
+            if (targetLanguage == TargetLanguage.Glsl && targetCbs.Exists(cb => UnpackCbSlotAndOffset(cb).Item1 != 0))
+            {
+                targetCbs.Clear();
+            }
             targetCbs.Sort();
 
             // nxnative: an address that is a storage buffer's on some paths and one the shader loaded from memory on others (PRAGMATA's cluster culling 251426e9d44fd558 reads each
@@ -785,9 +798,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (untraced && targetCbs.Count != 0 &&
                 (gtsContext.TryGetFunctionId(operation, isMultiTarget: true, [], out rawFallback) ||
-                 TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out rawFallback)))
+                 TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out rawFallback, targetLanguage: targetLanguage)))
             {
-                gpuAccessor.Log($"Global memory operation \"{operation.Inst}\" traced to a storage buffer on some paths only: the others go through the memory pool table.");
+                gpuAccessor.Log($"Global memory operation \"{operation.Inst}\" traced to a storage buffer on some paths only: the others use raw GPU addresses.");
                 targetCbs.Add(RawFallbackTag);
             }
             else
@@ -797,7 +810,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (targetCbs.Count == 0)
             {
-                gpuAccessor.Log($"Global memory operation \"{operation.Inst}\" traced to no storage buffer: it goes through the memory pool table.");
+                gpuAccessor.Log($"Untraced {operation.Inst} uses a raw GPU address.");
             }
 
             raw = targetCbs.Count == 0;
@@ -809,7 +822,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (targetCbs.Count == 0)
             {
-                return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId);
+                return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId, targetLanguage: targetLanguage);
             }
 
             int inArgumentsCount = 2;
@@ -980,17 +993,86 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         // that writes a whole frame costs a load, not an atomic (Ocarina of Time's movie compute ran at 41 ms a frame on a hash set of pages, which also ran out of slots)
         private const int GmemLogCbOffset = 1;
 
-        // nxnative: a global memory access whose address the search traced to no storage buffer, an address the shader loaded from memory (Donkey Kong Bananza: gsys's vertex
-        // shader that resets the terrain's indirect draw records reads each record's address from a storage buffer). Ryujinx drops such an access (a load reads 0). Here it
-        // goes to the address itself: a tagged hint for its 2 MiB chunk, else a branchless binary search, finds the host's pool holding it, the address moves by that pool's delta (its Metal GPU address minus its
-        // guest address) and is accessed through a physical storage buffer pointer. An address in no pool is still dropped
+        // Both hosts operate on words. Subword writes use a CAS loop to
+        // preserve concurrent changes to adjacent bytes.
+        private static void EmitRawAccess(EmitterContext context, ResourceManager resourceManager,
+            Operation operation, Operand addrLow, Operand hostLow, Operand hostHigh, int vectorCount)
+        {
+            bool isSmall = IsSmallInt(operation.StorageKind);
+            Operand resultValue = null;
+
+            if (operation.Inst == Instruction.Load && vectorCount > 1)
+            {
+                // A naturally aligned vector stays within one mapped page.
+                // Return the first word and leave the remaining words in gmem_vec.
+                resultValue = context.Add(Instruction.Load, StorageKind.GlobalMemoryVector, Local(), hostLow, hostHigh, Const(vectorCount), Const(resourceManager.GetRawVectorMemory()));
+            }
+            else if (operation.Inst == Instruction.Load)
+            {
+                resultValue = context.Load(StorageKind.GlobalMemory, hostLow, hostHigh);
+
+                if (isSmall)
+                {
+                    Operand bitOffset = HelperFunctionManager.GetBitOffset(context, addrLow);
+
+                    resultValue = operation.StorageKind switch
+                    {
+                        StorageKind.GlobalMemoryS8 => context.BitfieldExtractS32(context.ShiftRightS32(resultValue, bitOffset), Const(0), Const(8)),
+                        StorageKind.GlobalMemoryS16 => context.BitfieldExtractS32(context.ShiftRightS32(resultValue, bitOffset), Const(0), Const(16)),
+                        StorageKind.GlobalMemoryU8 => context.BitwiseAnd(context.ShiftRightU32(resultValue, bitOffset), Const(byte.MaxValue)),
+                        _ => context.BitwiseAnd(context.ShiftRightU32(resultValue, bitOffset), Const(ushort.MaxValue)),
+                    };
+                }
+            }
+            else if (operation.Inst == Instruction.Store)
+            {
+                Operand value = Argument(2);
+
+                if (isSmall)
+                {
+                    int bitSize = operation.StorageKind is StorageKind.GlobalMemoryS8 or StorageKind.GlobalMemoryU8 ? 8 : 16;
+                    Operand bitOffset = HelperFunctionManager.GetBitOffset(context, addrLow);
+
+                    Operand lblLoopHead = Label();
+                    context.MarkLabel(lblLoopHead);
+
+                    Operand oldValue = context.Load(StorageKind.GlobalMemory, hostLow, hostHigh);
+                    Operand newValue = context.BitfieldInsert(oldValue, value, bitOffset, Const(bitSize));
+                    Operand casResult = context.AtomicCompareAndSwap(StorageKind.GlobalMemory, hostLow, hostHigh, oldValue, newValue);
+
+                    context.BranchIfTrue(lblLoopHead, context.ICompareNotEqual(casResult, oldValue));
+                }
+                else
+                {
+                    context.Store(StorageKind.GlobalMemory, hostLow, hostHigh, value);
+                }
+            }
+            else if (operation.Inst == Instruction.AtomicCompareAndSwap)
+            {
+                resultValue = context.AtomicCompareAndSwap(StorageKind.GlobalMemory, hostLow, hostHigh, Argument(2), Argument(3));
+            }
+            else
+            {
+                resultValue = context.Add(operation.Inst, StorageKind.GlobalMemory, Local(), hostLow, hostHigh, Argument(2));
+            }
+
+            if (resultValue != null)
+            {
+                context.Return(resultValue);
+            }
+            else
+            {
+                context.Return();
+            }
+        }
+
         private static bool TryGenerateRawStorageOp(
             GtsContext gtsContext,
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
             Operation operation,
             out int functionId,
-            int vectorCount = 1)
+            int vectorCount = 1, TargetLanguage targetLanguage = TargetLanguage.Spirv)
         {
             functionId = 0;
 
@@ -998,24 +1080,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (isSmall && operation.Inst.IsAtomic())
             {
+                if (targetLanguage == TargetLanguage.Glsl)
+                {
+                    throw new NotSupportedException($"Raw {operation.Inst} on {operation.StorageKind}.");
+                }
+
                 gpuAccessor.Log($"Global memory operation \"{operation.Inst}\" on a small integer traced to no storage buffer: not implemented.");
                 return false;
             }
-
-            if (!resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, 0, write: false, out int mapBinding))
-            {
-                return false;
-            }
-
-            bool writes = operation.Inst == Instruction.Store || operation.Inst.IsAtomic();
-            int logBinding = 0;
-
-            if (writes && !resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, GmemLogCbOffset, write: true, out logBinding))
-            {
-                return false;
-            }
-
-            resourceManager.Properties.UsesPhysicalPointers = true;
 
             int inArgumentsCount = 2;
 
@@ -1032,6 +1104,35 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             Operand addrLow = Argument(0);
             Operand addrHigh = Argument(1);
+
+            // Ounce2NX: deko3d gives the game native GPU addresses. Only the
+            // SPIR-V host needs a pool lookup and a dirty bitmap. Keep both
+            // address words, including the carry generated by the guest.
+            if (targetLanguage == TargetLanguage.Glsl)
+            {
+                Operand low = isSmall ? context.BitwiseAnd(addrLow, Const(~3)) : addrLow;
+                EmitRawAccess(context, resourceManager, operation, addrLow, low, addrHigh, 1);
+                Function native = new(ControlFlowGraph.Create(context.GetOperations()).Blocks,
+                    GetFunctionName(operation, isMultiTarget: true, []) + "Native",
+                    operation.Dest != null, inArgumentsCount, 0);
+                functionId = gtsContext.AddFunction(operation, isMultiTarget: true, [], native);
+                return true;
+            }
+
+            if (!resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, 0, write: false, out int mapBinding))
+            {
+                return false;
+            }
+
+            bool writes = operation.Inst == Instruction.Store || operation.Inst.IsAtomic();
+            int logBinding = 0;
+
+            if (writes && !resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, GmemLogCbOffset, write: true, out logBinding))
+            {
+                return false;
+            }
+
+            resourceManager.Properties.UsesPhysicalPointers = true;
 
             Operand MapWord(Operand entry, int word)
             {
@@ -1115,74 +1216,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand carry = context.ConditionalSelect(context.ICompareLessUnsigned(hostLow, wordLow), Const(1), Const(0));
             Operand hostHigh = context.IAdd(context.IAdd(addrHigh, MapWord(found, 5)), carry);
 
-            Operand resultValue = null;
-
-            if (operation.Inst == Instruction.Load && vectorCount > 1)
-            {
-                // All the words of a 64- or 128-bit load in one vector load (ReplaceGlobalMemoryWithStorage, GenerateRawVectorLoad): word 0 returned, the others left in gmem_vec.
-                // The first word's entry holds them all: such a load is aligned to its size on the GPU, and every entry starts and ends on a pool's 4 KiB boundary
-                // (nvn_mtl.m gmem_map). Ocarina of Time's foliage mesh shaders read 464 of their 506 raw words as 116 such loads, which Metal's compiler kept as four word
-                // loads each, every one through a pointer of its own: one vector load each (first as an overlay of those shaders) took the frame's GPU time from 17.0 to
-                // 13.9 ms on an M4 Pro (docs/reference/shaders.md, 128-bit raw global loads read one word at a time)
-                resultValue = context.Add(Instruction.Load, StorageKind.GlobalMemoryVector, Local(), hostLow, hostHigh, Const(vectorCount), Const(resourceManager.GetRawVectorMemory()));
-            }
-            else if (operation.Inst == Instruction.Load)
-            {
-                resultValue = context.Load(StorageKind.GlobalMemory, hostLow, hostHigh);
-
-                if (isSmall)
-                {
-                    Operand bitOffset = HelperFunctionManager.GetBitOffset(context, addrLow);
-
-                    resultValue = operation.StorageKind switch
-                    {
-                        StorageKind.GlobalMemoryS8 => context.BitfieldExtractS32(context.ShiftRightS32(resultValue, bitOffset), Const(0), Const(8)),
-                        StorageKind.GlobalMemoryS16 => context.BitfieldExtractS32(context.ShiftRightS32(resultValue, bitOffset), Const(0), Const(16)),
-                        StorageKind.GlobalMemoryU8 => context.BitwiseAnd(context.ShiftRightU32(resultValue, bitOffset), Const(byte.MaxValue)),
-                        _ => context.BitwiseAnd(context.ShiftRightU32(resultValue, bitOffset), Const(ushort.MaxValue)),
-                    };
-                }
-            }
-            else if (operation.Inst == Instruction.Store)
-            {
-                Operand value = Argument(2);
-
-                if (isSmall)
-                {
-                    int bitSize = operation.StorageKind is StorageKind.GlobalMemoryS8 or StorageKind.GlobalMemoryU8 ? 8 : 16;
-                    Operand bitOffset = HelperFunctionManager.GetBitOffset(context, addrLow);
-
-                    Operand lblLoopHead = Label();
-                    context.MarkLabel(lblLoopHead);
-
-                    Operand oldValue = context.Load(StorageKind.GlobalMemory, hostLow, hostHigh);
-                    Operand newValue = context.BitfieldInsert(oldValue, value, bitOffset, Const(bitSize));
-                    Operand casResult = context.AtomicCompareAndSwap(StorageKind.GlobalMemory, hostLow, hostHigh, oldValue, newValue);
-
-                    context.BranchIfTrue(lblLoopHead, context.ICompareNotEqual(casResult, oldValue));
-                }
-                else
-                {
-                    context.Store(StorageKind.GlobalMemory, hostLow, hostHigh, value);
-                }
-            }
-            else if (operation.Inst == Instruction.AtomicCompareAndSwap)
-            {
-                resultValue = context.AtomicCompareAndSwap(StorageKind.GlobalMemory, hostLow, hostHigh, Argument(2), Argument(3));
-            }
-            else
-            {
-                resultValue = context.Add(operation.Inst, StorageKind.GlobalMemory, Local(), hostLow, hostHigh, Argument(2));
-            }
-
-            if (resultValue != null)
-            {
-                context.Return(resultValue);
-            }
-            else
-            {
-                context.Return();
-            }
+            EmitRawAccess(context, resourceManager, operation, addrLow, hostLow, hostHigh, vectorCount);
 
             context.MarkLabel(lblSkip);
 

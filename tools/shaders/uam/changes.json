@@ -37,6 +37,13 @@
       "id": "6f5c8745a605bd60",
       "what": "uam --o2n-id prints the source id",
       "rule": []
+    },
+    {
+      "id": "54ed6bb2fd6da227",
+      "what": "Lower native GPU address loads, stores and atomics through private o2n-uam builtins",
+      "rule": [
+        {"glsl": "o2n(Load|Store|Atomic)"}
+      ]
     }
   ]
 }

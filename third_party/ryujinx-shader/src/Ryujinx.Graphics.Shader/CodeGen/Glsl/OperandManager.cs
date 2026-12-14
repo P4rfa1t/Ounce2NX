@@ -55,6 +55,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
                 {
                     switch (operation.StorageKind)
                     {
+                        case StorageKind.GlobalMemory:
+                            return AggregateType.U32;
                         case StorageKind.ConstantBuffer:
                         case StorageKind.StorageBuffer:
                             if (operation.GetSource(0) is not AstOperand bindingIndex || bindingIndex.Type != OperandType.Constant)
