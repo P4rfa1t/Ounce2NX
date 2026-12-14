@@ -77,6 +77,10 @@
 #include "imagestore_rg16_vsh_dksh.h"
 #include "imagestore_remainder_vsh_dksh.h"
 #include "imagestore_sample_fsh_dksh.h"
+#include "imagestore_volume_fsh_dksh.h"
+#include "imagestore_volume_gsh_dksh.h"
+#include "imagestore_volume_sample_fsh_dksh.h"
+#include "imagestore_volume_vsh_dksh.h"
 #include "upscale_vsh_dksh.h"
 
 /* Maxwell methods supplied by the patched deko3d command buffer. */
@@ -1045,6 +1049,91 @@ static void rg16_diag_draw(DkCmdBuf cb, const DkShader *vs, const DkShader *fs, 
     dkCmdBufDraw(cb, DkPrimitive_Triangles, count, 1, 0, 0);
 }
 
+/* Reuse the idle array test queue and blocks. A volume has one tiled
+   allocation, so select the slice in the copy rectangle, never the view. */
+static void volume_check(DkDevice dev, DkQueue queue, DkCmdBuf cb, DkMemBlock images,
+                         uint32_t available, DkMemBlock data, const DkShader *vs,
+                         const DkShader *gs, const DkShader *fs, const DkShader *screen,
+                         const DkShader *sample)
+{
+    enum { CMD = 0x4000, UBO = 0x4100, RAW = 0x4200, FETCH = 0x4600, ZERO = 0x5000 };
+    static const unsigned z[] = {0, 1, 15, 31};
+    NvnTex t = {.format = 0x3d, .target = NVN_TARGET_3D, .width = 32, .height = 32,
+                .depth = 32, .levels = 1};
+    DkImageLayout vl, ol;
+    bool ok = o2n_nvn_layout_on_device(dev, &t, &vl);
+    t.target = NVN_TARGET_2D;
+    t.width = 8;
+    t.height = t.depth = 1;
+    if (!ok || !o2n_nvn_layout_on_device(dev, &t, &ol)) {
+        O2N_ERR("NVN self-test volume: layout failed");
+        return;
+    }
+    uint32_t off = O2N_ALIGN_UP(dkImageLayoutGetSize(&vl), dkImageLayoutGetAlignment(&ol));
+    if (off + dkImageLayoutGetSize(&ol) > available) {
+        O2N_ERR("NVN self-test volume: insufficient image storage");
+        return;
+    }
+    DkImage volume, output;
+    DkImageView view, out;
+    dkImageInitialize(&volume, &vl, images, 0);
+    dkImageInitialize(&output, &ol, images, off);
+    dkImageViewDefaults(&view, &volume);
+    dkImageViewDefaults(&out, &output);
+    uint8_t *cpu = dkMemBlockGetCpuAddr(data);
+    DkGpuAddr gpu = dkMemBlockGetGpuAddr(data);
+    DkImageDescriptor *desc = (DkImageDescriptor *)(cpu + CMD);
+    dkImageDescriptorInitialize(&desc[1], &view, false, false);
+    uint32_t handle = dkMakeTextureHandle(1, 0);
+    memset(cpu + UBO, 0, ZERO - UBO);
+    memcpy(cpu + UBO, &handle, sizeof(handle));
+    __asm__ volatile("dsb st" ::: "memory");
+    dkCmdBufClear(cb);
+    dkCmdBufAddMemory(cb, data, 0, CMD);
+    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Shader);
+    dkCmdBufBindRenderTargets(cb, (const DkImageView *[]){&view}, 1, NULL);
+    DkViewport vp = {0, 0, 32, 32, 0, 1};
+    DkScissor sc = {0, 0, 32, 32};
+    dkCmdBufSetViewports(cb, 0, &vp, 1);
+    dkCmdBufSetScissors(cb, 0, &sc, 1);
+    dkCmdBufBindShaders(cb, DkStageFlag_GraphicsMask, (const DkShader *[]){vs, gs, fs}, 3);
+    dkCmdBufDraw(cb, DkPrimitive_Triangles, 3, 32, 0, 0);
+    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image);
+    for (unsigned i = 0; i < 4; i++) {
+        DkImageRect r = {11, 16, z[i], 1, 1, 1};
+        DkCopyBuf dst = {gpu + RAW + i * 256, 0, 0};
+        dkCmdBufCopyImageToBuffer(cb, &view, &r, &dst, 0);
+    }
+    dkCmdBufBindRenderTargets(cb, (const DkImageView *[]){&out}, 1, NULL);
+    dkCmdBufBindImageDescriptorSet(cb, gpu + CMD, 2);
+    dkCmdBufBindSamplerDescriptorSet(cb, gpu + CMD + 64, 1);
+    dkCmdBufBindTexture(cb, DkStage_Fragment, 0, handle);
+    dkCmdBufBindUniformBuffer(cb, DkStage_Fragment, 0, gpu + UBO, 256);
+    dkCmdBufBindShaders(cb, DkStageFlag_Geometry, NULL, 0);
+    rg16_diag_draw(cb, screen, sample, 8, 1, 3);
+    dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+    DkImageRect row = {0, 0, 0, 8, 1, 1};
+    DkCopyBuf dst = {gpu + FETCH, 0, 0};
+    dkCmdBufCopyImageToBuffer(cb, &out, &row, &dst, 0);
+    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    dkQueueSubmitCommands(queue, dkCmdBufFinishList(cb));
+    dkQueueWaitIdle(queue);
+    if (dkQueueIsInErrorState(queue)) {
+        O2N_ERR("NVN self-test volume: queue error");
+        return;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t expect = 0xc0000000u | 11u * 33 | (16u * 33 << 10) | (z[i] * 33 << 20);
+        uint32_t raw = o2n_rd32(cpu + RAW + i * 256);
+        uint32_t direct = o2n_rd32(cpu + FETCH + i * 4);
+        uint32_t indirect = o2n_rd32(cpu + FETCH + 16 + i * 4);
+        ok &= raw == expect && direct == expect && indirect == expect;
+        O2N_INFO("NVN self-test volume z %u expected %08x copy %08x direct %08x bindless %08x",
+                 z[i], expect, raw, direct, indirect);
+    }
+    O2N_INFO("NVN self-test volume RGB10A2 32 instances: %s", ok ? "passed" : "failed");
+}
+
 static void dk_rg16_imagestore_check(DkDevice dev)
 {
     enum {
@@ -1054,7 +1143,7 @@ static void dk_rg16_imagestore_check(DkDevice dev)
         SOURCE_UBO = 0x4300, ZERO = 0x5000,
         ZERO_SIZE = WIDTH * HEIGHT * ARRAY_DIAG_LAYERS * sizeof(uint32_t)
     };
-    enum { VS, STORE, PRIM, SAMPLE, REMAINDER_VS, MODULES };
+    enum { VS, STORE, PRIM, SAMPLE, REMAINDER_VS, VOL_VS, VOL_GS, VOL_FS, VOL_SAMPLE, MODULES };
     static const struct {
         const char *name;
         uint32_t vs, fs, vertices;
@@ -1073,6 +1162,10 @@ static void dk_rg16_imagestore_check(DkDevice dev)
         [PRIM] = {imagestore_prim_fsh_dksh, imagestore_prim_fsh_dksh_size},
         [SAMPLE] = {imagestore_sample_fsh_dksh, imagestore_sample_fsh_dksh_size},
         [REMAINDER_VS] = {imagestore_remainder_vsh_dksh, imagestore_remainder_vsh_dksh_size},
+        [VOL_VS] = {imagestore_volume_vsh_dksh, imagestore_volume_vsh_dksh_size},
+        [VOL_GS] = {imagestore_volume_gsh_dksh, imagestore_volume_gsh_dksh_size},
+        [VOL_FS] = {imagestore_volume_fsh_dksh, imagestore_volume_fsh_dksh_size},
+        [VOL_SAMPLE] = {imagestore_volume_sample_fsh_dksh, imagestore_volume_sample_fsh_dksh_size},
     };
     O2nDkshHeader headers[MODULES];
     uint32_t offsets[MODULES];
@@ -1232,6 +1325,9 @@ static void dk_rg16_imagestore_check(DkDevice dev)
                      pass ? "passed" : "failed");
         }
     }
+    phase = "RGB10A2 volume";
+    volume_check(dev, queue, cb, images, image_size, data, &shader[VOL_VS], &shader[VOL_GS],
+                 &shader[VOL_FS], &shader[VS], &shader[VOL_SAMPLE]);
 out:
     GUARD_END(&guard);
     if (queue) {

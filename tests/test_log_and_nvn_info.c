@@ -60,6 +60,10 @@ int main(void)
     assert(o2n_nvn_device_info(0x3d, &v) && v == 16384);
     assert(o2n_nvn_device_info(0x40, &v) && v == 16384);
     assert(o2n_nvn_device_info(0x4b, &v) && v == 0);
+    assert(o2n_nvn_device_info(0x67, &v) && v == 256);
+    unsigned alignment = (unsigned)v;
+    assert(((257u + alignment - 1) & -alignment) == 512u);
+    assert(((256u + alignment - 1) & -alignment) == 256u);
     assert(o2n_nvn_device_info(0x85, &v));
     assert(v == 32);
 
