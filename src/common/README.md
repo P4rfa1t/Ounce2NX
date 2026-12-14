@@ -12,6 +12,7 @@ Everything here builds on the PC too.
 | `remove.c` | What Remove deletes of a game on the SD card, the guard, the delete walk (settings app) |
 | `nso.c` | NSO0 header validation, segment decompression and hash checks |
 | `npdm.c` | META/ACI0/ACID parsing: thread info, permitted SVCs, Switch 1/2 layout |
+| `zram_pool.c` | Cold heap compression, slab allocation and compaction, cooldowns and restore accounting |
 | `codec.c` | LZ4 block decoder; SHA-256 (hardware on the console) |
 | `romfs.c` | RomFS image metadata over the dump's `romfs` folder |
 | `commit.c` | Lazy memory bookkeeping: mapped chunks, holes, zero scans |

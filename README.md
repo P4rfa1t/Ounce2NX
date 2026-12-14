@@ -13,10 +13,41 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Fast Fusion
 - Fire Emblem: Fortune's Weave (this fork, experimental)
 
-Persona 3 Reload (update 262144) has passed host loading and rewriting.
-Switch 1 gameplay remains unverified. The extractor handles Unreal PAK
-and IoStore archives using the local key file. Rebuild older shader
-output to pick up the translator's TXQ `.b` depth query fix.
+## Switch 1 hardware results
+
+| Game | Verified progress | Observed frame rate |
+|---|---|---|
+| Fire Emblem: Fortune's Weave | Battles and the Chapter 4 hub and town | Roughly 10–20+ FPS in dialogue and hub scenes |
+| Persona 3 Reload (update 262144, local profile only) | 26,812 continuous frames (about 15 minutes) through April 7 at Gekkoukan High | 26.45 FPS average, 22–29 FPS by scene |
+
+**Fire Emblem.** Selecting `audiopool:192` saved 58 MiB with zero audio
+allocation failures. Earlier town and cutscene transitions put physical
+memory under pressure. Repacking with CPU LZ4 compression, the rewrite
+cache and `gpu_bind_cache` is on hold.
+
+**Persona 3 Reload.** Build `a3a89cf9` ran from the title screen through
+the opening H.264 movie, Iwatodai Station, Strip Mall 1F and the dorm to
+school. A null read in `Scene_AddLight` stopped the run at frame 26,812.
+The 50 timing windows through frame 26,489 averaged 31.35 ms of GPU
+busy time per frame. At 960×540 → 1920×1080, SMAA 1x Fast with 5-Tap
+Catmull-Rom + Sharp took 2.185 ms per measured frame and used 5.86 MiB
+of intermediate memory, compared with 25.38 MiB for the EASU path.
+
+- The warm rewrite scan took 53 ms, down from 783 ms (14.8× faster).
+- CPU LZ4 compression saved 316 MiB net, peaking at 335 MiB. All 6,796
+  fault restores succeeded.
+- `gpu_bind_cache` appeared to reduce bindings by about 56.65%. The
+  follow-up adds exact slot counts to check this estimate.
+
+Build `72daf1041eb911ba` passed local checks and awaits a hardware run.
+It adds emergency reclaim, longer cooldowns for incompressible chunks,
+live slab compaction, near-null crash diagnostics, point and spot shadow
+tuning and a single-pass hook catalog. See the [handoff](handoff.md)
+for the retest plan. The Persona profile remains outside the public tree.
+
+The extractor handles Unreal PAK and IoStore archives using a local key
+file. Rebuild older shader output for the TXQ `.b` depth query and Ampere
+triangle-input geometry shader fixes.
 
 The v0.1.4.1 runtime streams compressed NSO segments through 64 KiB of
 input scratch. Large modules can exceed the 48 MiB launcher heap if the
@@ -41,7 +72,7 @@ or FSR 1 (EASU-only). The latter skips sharpening. The audio pool defaults
 to 250 MiB. Try 192, 160 or 128 MiB if memory runs low and check audio
 during scene transitions.
 
-### Current status (2026-12-12)
+### Earlier hardware tests (through 2026-12-12)
 
 - Earlier Switch 1 tests verified boot without a display flash, gameplay,
   dialogue, battles, the world map, console-language inheritance, and live
@@ -57,7 +88,6 @@ during scene transitions.
   lighting in Switch 1 testing, including Obelisk Sanctuary. The runtime
   writes back graphics image stores before dependent work and checks array
   layers, primitive IDs and signed vertex remainders at boot.
-  Extended gameplay and memory verification are pending.
 
 ### What it takes
 

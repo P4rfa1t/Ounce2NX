@@ -56,6 +56,15 @@ or 64 hexadecimal digits with an optional `0x` prefix. Set only its path in
 extraction, pass `--ue-local-ini FILE` or `--ue-aes-key-file FILE` before the
 three directory arguments.
 
+For Unreal v11 PAKs, `tools/host/o2n_ue_config.py` writes a separate
+configuration patch and verifies it. Choose a new output path and repeat
+`--set MEMBER SECTION CVAR=VALUE` for each change. Use the archive's INI
+member and section names. For encrypted input, pass `--ue-aes-key-file FILE`.
+For example, `r.Shadow.TexelsPerPixelPointlight` and
+`r.Shadow.TexelsPerPixelSpotlight` accept values above 0 through 2.
+`r.Shadow.MaxNumPointShadowCacheUpdatesPerFrame` and
+`r.Shadow.MaxNumSpotShadowCacheUpdatesPerFrame` accept integers from 1 to 64.
+
 ## Title keys
 
 These go into the title (NSP). After a change, build and install it again.
@@ -67,8 +76,15 @@ These go into the title (NSP). After a change, build and install it again.
 | `title_id` | the title's ID, `0100xxxxxxxxx000`. Keep it: save data follows it |
 | `version` | the update the patches are made for (`0` for the base game) |
 | `module_id` | `<module> <build ID>`: the code the patches are made for |
+| `name.<language>` | Optional HOME title override (1–511 UTF-8 bytes). Use en-US, en-GB, ja, fr, de, es-419, es, it, nl, fr-CA, pt, ru, ko, zh-Hant, zh-Hans or pt-BR. Other slots use the default title. |
 | `author`, `display_version` | shown in the title's details |
 | `save_size`, `save_journal_size` | save data sizes in bytes |
+
+For example, `name.ja` changes only the Japanese HOME title. The packer
+fills empty NACP entries with the default title and publisher before
+applying overrides, so even `name.en-US` affects only its own slot.
+It sets `SupportedLanguageFlag` at `0x302C` to `0x0000FFFF` for all 16
+languages. Override values cannot contain a NUL byte.
 
 ## Game keys
 
@@ -93,6 +109,7 @@ the GPU and timing keys:
 | Key | What it does |
 |---|---|
 | `gpu_render_condition = on \| off` | the game's occlusion tests reach the GPU, so hidden objects are not drawn (default `on`) |
+| `gpu_bind_cache = off \| on \| alternate` | Reuse unchanged graphics bindings within a submit and merge adjacent ordinary target binds within a list. The default is off. Use alternate to compare frame pacing windows. |
 | `gpu_gs_fold = on \| off` | geometry shaders that only copy a triangle into several layers, such as a shadow map's, run as plain draws, which is much faster (default `on`). It uses the list `shaders.gsfold` the shader build writes next to the pack |
 | `present_pacing = on \| off` | the game starts its next frame later when it would only wait for the screen, so input shows up sooner (default `off`) |
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |

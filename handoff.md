@@ -1,6 +1,6 @@
 # Ounce2NX development handoff
 
-Snapshot as of 2026-12-13. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+Snapshot as of 2026-12-14. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
 
 `v0.1.4` points to `6f7e4c8` on `main` and includes Plan A and Plan B.
 The Maxwell compiler fix (`7749df3`) and attachmentless image-store runtime
@@ -11,35 +11,357 @@ Automatic HOME icon extraction, packaging and the standalone Settings NRO
 release asset remain paused alongside other game profile work. The original
 working files and ignored game settings have a verified local backup.
 
-## Persona 3 Reload scene color diagnostics
+## Switch 1 results and next hardware run
 
-Build `2e1452dbf940bcec2957944239f3e4607104b5d1` passed host verification.
-Switch testing is pending. Keep both shader packs and `shaders.id`.
-The private L1 patch replaces Balanced (backed up separately). It sets a
-512 MiB streaming budget and 65% dynamic resolution bounds. The staged
-profile keeps the 48 GiB reservation and leaves AA, upscaling and the
-version-specific UE resolution cap off. Enable the cap to test the live
-render size and floor against the 1080p output. Check actual scene sizes,
-filter use and free memory on hardware. The NSO and NSP are unchanged.
+**Fire Emblem: Fortune's Weave** is playable through battles and the
+Chapter 4 hub and town. Dialogue and hub scenes ran at roughly 10–20+ FPS.
+`audiopool:192` saved 58 MiB with zero audio allocation failures. Earlier
+town and cutscene transitions ran short of physical memory. Repacking
+with the shared CPU LZ4 pool, rewrite-plan cache and `gpu_bind_cache` is
+parked. Measure those transitions again when this work resumes.
+
+**Persona 3 Reload** used a local, untracked profile. Build `a3a89cf9`
+ran for 26,812 continuous frames (about 15 minutes) from the title screen
+through the opening H.264 video, Iwatodai Station, Strip Mall 1F and the
+dorm to Gekkoukan High on April 7. Scene rates ranged from 22 to 29 FPS
+and averaged 26.45 FPS across the timing windows.
+
+- The rewrite scan fell from 783 ms to 53 ms on a warm boot (14.8×).
+- Zram saved 316 MiB net, peaked at 335 MiB and restored 6,796 chunks on
+  fault with zero restore failures. GPU backing failures are separate.
+- CB16 bindless scene stretch used input-sized AA buffers at 960×540
+  for 1920×1080 output. SMAA 1x Fast with 5-Tap Catmull-Rom + Sharp
+  used 5.86 MiB of intermediate memory versus 25.38 MiB with EASU.
+- The apparent binding reduction was about 56.65%. Compare `requested_slots`,
+  `changed_slots`, `emitted_calls` and render-target coalescing rejection
+  reasons on the next run. No adjacent pair was skipped in the measured run.
+
+### Runtime changes since `fc83ae2`
+
+- **Memory.** After zero reclaim, the CPU compresses cold heap chunks
+  with `switch-lz4`. A1 backs off incompressible chunks for 60, 300 and
+  then 1,800 seconds independently of restore cooldowns. B counts internal
+  alignment waste and external holes in bytes. Below 64 MiB free, bounded
+  compaction moves live payloads out of sparse slabs to release backing.
+- **Pressure.** C1 briefly protects one large range for reuse when there
+  is headroom. C2 adds a deadline and progress checks to `gb_back_wait`.
+  It measures the deficit, requests bounded synchronous reclaim through
+  `o2n_reclaim_emergency` and checks the reclaim generation before retrying.
+  The regular map path retains `o2n_reclaim_now`. Below 64 MiB free the
+  supervisor starts early reclaim toward 96 MiB, preserving the 16 MiB
+  fault reserve. Small-FAR data aborts report candidate null records and
+  consult a 512-entry chunk history ring. The original fault still stops play.
+- **Startup.** After checking `rewrite-plan.bin`, the loader emits stubs
+  at current addresses. The follow-up indexes requested hook names in one
+  pass per module over `.dynsym`, avoiding repeated linear searches across
+  roughly 111,000 symbols. Compare hook time separately from scan time.
+- **Graphics.** The translator recognizes Ampere triangle-input geometry
+  shaders. `nvnDeviceGetInteger(0x67)` returns `DK_SHADER_CODE_ALIGNMENT`
+  (256). Indirect draws synchronize `BaseInstance` at `0x644` and the next
+  direct draw restores it. Timestamp polling checks for slot reuse before
+  writing a conversion and counts completed, unaddressable, cleared,
+  reused and overflow reports separately. The pass table classifies 512
+  GPU passes plus reserved entries.
+- **Packaging.** Profile `name.<language>` overrides populate HOME titles
+  with `SupportedLanguageFlag = 0x0000FFFF`. The Unreal v11 PAK tool
+  accepts point and spot shadow controls, streaming and dynamic resolution
+  settings. See [profile configuration](docs/profile.md).
+
+## Persona 3 Reload frame 26,812 and follow-up
+
+Hardware build `a3a89cf93b118ca5` hit the rewrite plan in 53 ms for
+363,728 sites. Hooks and patches took 1,838 ms. The 50 timing windows end
+at frame 26,489 and average 26.45 fps, 31.35 ms GPU busy and 2.185 ms
+per measured SMAA Fast and Catmull-Rom Sharp upscale. None of 1,863,857
+consecutive target pairs was skipped. No pre-slot restore retry was logged.
+Five mixed pools reported ten backing failures around the low of 24 MiB.
+Frame 23,546 took 365 ms with 78 ms of reclaim pauses. At 26,812 the
+Scene_AddLight traversal read through a null pointer in the first of 99
+records. The earlier mapping failures have no proven link to this crash.
+
+Locally verified build `72daf1041eb911ba` awaits hardware testing. It adds bounded GPU backing retries, generation
+polling, a short reuse hint for one large range and earlier low-memory
+passes. The 16 MiB fault reserve remains intact. Zram reports alignment
+and hole bytes separately, backs off incompressible pages for 60, 300
+and 1,800 seconds and can evacuate sparse slabs under the physical owner.
+Only cold candidates observed twice are eligible. Small-offset data aborts
+report candidate records and recent chunk events without skipping the fault.
+Check the split boot timings, binding slot totals and rejection counters.
+
+The local wrapper was repacked and read back with the original icon,
+16 localized title slots, matching program and save IDs and all 59 shader
+objects. The regenerated profile selects SMAA Fast and Catmull-Rom Sharp.
+Saved settings can override both. The three encrypted Plan A2 entries
+retain 50% resolution and a 320 MiB streaming pool. The Sage device profile
+sets point and spot shadow texels per pixel to 0.5 and each cache update
+limit to one per frame. Global and CSM shadow limits remain 512.
+Override SHA-256 `d80837e6d2af87cc52bc12816ff9bf0ce2213e07e614916e9497ca14d32b5a97`.
+
+All 30 host C11 tests passed in strict and ASan/UBSan builds, including
+software EGL. All 171 Python tests passed. No deployment. Replay the same
+route and check minimum free memory, actual backing deficits, retry time,
+slab yield, point and spot shadow quality and the 2048 square depth target.
+Check for missing images and null records beyond the previous stop.
+Hardware timing and stability of the follow-up remain unverified.
+
+## Persona 3 Reload frame 11,896
+
+Hardware build `85ca865fbae40600` stopped in the v262144 pool initializer.
+The call at main+0x401c6ac tests the low byte and reports a failed
+MemoryPool::Initialize at line 382 before the fatal call at main+0x401c6e4.
+The last logged mixed shader pool had already passed initialization and
+received a full data block. Its synthetic shader identifier is expected.
+No slot exhaustion or service failure was logged. The silent pre-slot
+zram restore could propagate a transient pause or map failure. The old
+log lacks the rejected range and return code.
+
+Build `a3a89cf93b118ca5` retries recoverable restores outside the physical
+owner before publishing a pool. Check for "pool restore" and "pool premap
+invalidation" on the next run and continue past the same scene. Hardware
+confirmation pending. Local NSP readback verified the NSO, 59 DKSH objects,
+original icon, localized control data and IDs. All 29 C11 programs and
+170 Python tests passed. No deployment.
+
+The old build presented 11,896 frames and issued 6,735,091 draws and
+dispatches with zero skips or deko3d errors. Free memory reached 66 MiB
+and ended at 151 MiB. Zram saved up to 333 MiB and ended at 327 MiB with
+4,300 faults. Longest reclaim pause was 8,928 us. Frame 11,525 accumulated
+98 ms of pauses. The 236,556 ms gap at frame 8,093 recorded none.
+Timing windows end at frame 11,471. From frame 3,460, windows reporting
+only 960x540 excluding the gap averaged 25.14 fps, GPU busy 34.52 ms,
+Catmull-Rom Sharp 1.49 ms and reclaim 0.80 ms per frame. Both 1024 and
+2048 square depth passes remained. No pass overflow line appeared.
+Across all windows 725,916 overwritten target binds were detected and
+none skipped. Timestamp reports counted 65,477 delivered, 10,185 cleared,
+zero reused, overflow or unaddressable, peak occupancy 16/256.
+Cold rewrite scan took 783 ms and saving 363,728 sites took 131 ms.
+Cache-hit latency remains unmeasured.
+
+## Persona 3 Reload Stage 3
+
+Combined runtime `85ca865fbae40600` includes Stages 1 and 2. Repacked the
+local NSP and regenerated game.ini for v262144. Verified the embedded
+runtime, all 59 DKSH objects, control languages, publisher, original icon,
+program and save owner IDs, the 32 lighting volume and both timing hooks.
+The Plan A2 override below is unchanged. No console deployment.
+
+The first boot writes rewrite-plan.bin beside game.ini. Each module uses
+SHA-256 over the build and module keys, counts and ordered 32-bit sites.
+A hit validates live opcodes and emits stubs at the current addresses.
+A stale or invalid file triggers one scan. Allocation failures fall back
+to linear emission. The upscaler already guards setup and checks HDR
+separately.
+
+All 29 host C11 programs and 170 Python tests passed. A host replay of
+the four v262144 modules matched full rewrite text, stubs and statistics
+byte for byte (363,728 sites, 1,455,840 bytes including headers). Compare
+read+lz4, scan/cache-hit, rewrite, hooks+patches and map+rx on consecutive
+hardware boots. The later warm-boot measurement is recorded above.
+
+## Persona 3 Reload Stage 2
+
+Runtime `9174140a70cb5b48` adds CPU-only cold heap compression after zero
+reclaim. The toolchain supplies switch-lz4. Payloads use a dedicated
+192 MiB VA reservation with 256 KiB slabs. Two paused observations,
+a read-only recheck and the physical owner protect eviction. Device and
+SVC pins last through partial unmaps. Restores pause peer game threads.
+Repeated restores extend the 30 second cooldown up to 480 seconds.
+
+All 59 embedded DKSH objects match the patched-uam build. Host checks
+covered 28 C11 tests and 170 Python tests, including 5,120 zram cycles
+also run with ASan and UBSan. No console deployment. On hardware check
+both boot fault probes, peer pause latency, fault counts, slab usage and
+net savings under pressure. See the later net savings above.
+
+## Persona 3 Reload Stage 1
+
+Switch runtime `d33ad84dea1c6d1c` built with patched uam. All 59 DKSH
+objects match the NSO. All 27 host C11 programs (including Mesa EGL)
+and 170 Python tests passed. No console deployment or packaging yet.
+
+The v262144 Plan A2 override contains three verified encrypted INIs.
+SHA-256 `3c7ec91ba8697526d2c29496ff27a6ed7012194d7329c6bda7fc1908109dc645`.
+Both preceding overrides are backed up outside the tree. Test fixed 50%,
+streaming pool 320, temporary budget 20, boost 1 and whole-scene shadow
+cache 16. The profile enables graphics binding reuse, consecutive target
+coalescing and Catmull-Rom Sharp. Saved FXAA and EASU settings override
+profile defaults. Check the actual options on the next hardware run.
+
+The previous run reached school and failed after six 4 MiB depth targets.
+Verify the depth target lifetimes, the remaining memory and the separate
+cleared, reused and overflow timestamp counters. Old logs combined cleared
+reports with overflow. Compare the 512 classified pass slots, skipped binds
+and scene staging sizes at matched clocks. No hardware gains verified yet.
+
+## Persona 3 Reload boot retest
+
+Runtime `5980adaa` stopped during rewrite because the timing cave could
+not reach the sleep helper. The v262144 INI now hooks both barriers
+after sleep and replays them on retry. All nine branches fit patch
+area 1 and eight AArch64 polling cases passed. Retest boot and the
+dorm with only the updated game.ini. Keep the existing NSO and NSP.
+
+## Persona 3 Reload HOME metadata
+
+The v262144 NUP lacks HOME assets. The repacked 5980adaa wrapper uses
+the supplied external JPEG via local.ini and profile title overrides
+for ja, ko, zh-Hant and zh-Hans with SEGA in all slots. Verified the
+final NSP by reading the program and control NCAs. The NSO and NACP
+bytes after the language table match the prior wrapper. NSP SHA-256
+is b1086273239d7078694b2badb8d4584585447f7a627371f305dcf20f5755db06.
+Console display remains untested.
+
+## Persona 3 Reload bindless scene stretch
+
+Retest runtime `5980adaa799c7a0614682414da2e296e6032ee6a` with the
+version 262144 game.ini, existing shader packs and the 45–55% stream2
+override. Keep ue_limit and dynamic on, 1280x720 render, 864x486 floor,
+30 fps, CAS and FXAA Console for the first comparison. The previous
+50% stream2 and DOF-off variants remain available for comparison.
+
+The prior log shows a split texture and sampler in CB16, a preceding
+color pass and independent vertex and fragment bounds. The new path
+keeps that draw at its active size, then applies AA and scaling before
+UI. Look for `CB16 scene stretch replaced` and the cumulative replaced
+and cropped counts in gameplay. Check both the 960x540 allocation case
+and smaller active rectangles, color order, UI, frame time and minimum
+free memory. Software GL passed the filter combinations. Hardware
+interception and the higher allocation ceiling remain unverified.
+
+The old 16.3 ms reading meant approximately 32.6 ms of estimated work
+at 30 fps. The controller still uses 95% down and 80% up thresholds.
+Its load now includes the fenced bindless scaling interval. UE has its
+own 33 ms budget and range of 864x486 to 1056x594. The live patch caps
+its chosen fraction and cannot raise it above the engine ceiling.
+The new hardware log ended before frame 8589. Retest past the dorm.
+
+## Previous Persona 3 Reload frame 8589 and streaming retest
+
+Build `718eb3e2` restored the coffins and escalator, with 98 MiB minimum
+free and no failed maps. At frame 8589 the presenting thread polled the
+first pair of GPU report timestamps at main+0x40185d8. All nine syncs
+had passed. The watchdog fault followed about 25 seconds later. The log
+does not distinguish a missing GPU write from reuse of a cleared slot.
+
+Retest `9e36a26b889fcd221267833925eb2201ae48a718` with the new version
+262144 game.ini. Conversion leaves cleared and superseded reports alone.
+Both timing loops discard the sample after 2^25 system ticks per pair
+via the existing empty-list path. The watchdog stays active. AArch64
+emulation covered normal, delayed and missing timestamps. Check for
+cleared report warnings and continued presents through the dorm on hardware.
+
+Keep the existing L2 override for the first run. Compare the same moon
+and storefront frames with the stream2 and dof0 overrides separately.
+Each changes one Sage device setting (streaming boost 2 or DOF 0).
+Both retain the 384 MiB pool and 24 MiB temporary budget. Mip creation
+totals are cumulative. Neither the sampled LOD nor the effect of these
+changes has been confirmed on hardware. Keep both shader packs.
+
+## Previous Persona 3 Reload station load and exposure
+
+Runtime `718eb3e2ae7f8010af64fd648144b1feaceb1f44` is packaged for Switch 1
+retest. Deploy the wrapper, regenerated version 262144 game.ini and revised
+L2 override together. Keep existing shader packs. The console command
+overrides the device profile, so the guarded profile patch also sets its
+translucency volume dimension to 32. The override keeps 50% resolution,
+AA quality 1 and mip bias 0 with a conservative 384 MiB streaming pool.
+
+The previous build stopped at frame 2285 with physical memory exhausted.
+Two thread samples point to shader pool retries. Device query 0x67 returned
+zero, collapsing aligned shader lengths to zero. It now reports 256 bytes.
+Keep the 16 MiB remap reserve. Verify station entry through the dorm, map
+growth, free memory and 32 by 32 volume passes before raising the pool.
+The exposure output stores current scale, target scale, metered luminance
+and compensation. The high target near the fade is consistent with low
+luminance. Check consecutive settled frames before adjusting exposure.
+
+## Previous Persona 3 Reload L2 and instance diagnostics
+
+Runtime `6d49543c27056b043c3f5b2e1aa3b546eb98d341` is built and packaged.
+Switch 1 reached the station load and ran out of memory. The control NCA matches the
+previous package byte for byte. Retain the main pack, identity table and
+18,532-entry triangle override. No translator or shader pack change.
+
+- NSO SHA-256 `79fe3a72cba1161c46fb1f5264b30fa95c2e4d821698a3b855a1bc3bef103e7f`
+- NSP SHA-256 `21f9439d358111c90b8a4d5dac6ef6822c555189cdc51e5bde342ffac3955148`
+- L2 SHA-256 `265a1304a5150bc1a4224276ea3b6956da73787c41ea3127d51aeab4a9e7e20f`
+- L2 55 SHA-256 `926063b6f4893d35b3e00833b6cc19e2395d62ae8993f9e02e3a71ee07b1de67`
+
+Both private variants were rebuilt from Balanced and decrypted for validation.
+Use one as `pakchunk0-Sage_P.pak`. The original L1 is backed up as
+`pakchunk0-Sage_P.l1.pak.bak`. All three are 9,021 bytes. Check hashes.
+L2 requests 50% (960 by 540), L2 55 allows 50 to 55%. Both keep the 512 MiB
+pool, 24 MiB temporary budget and 128 MiB RT pool minimum. Mip bias is zero
+with per-texture bias enabled. Console and handheld lighting volumes request
+32 cubed. One shadow cascade, both shadow limits 512, AA group 1, SSR and
+AO zero. Default AA remains temporal. Check actual viewport, AA dispatch,
+lighting volume size, shadow atlas, minimum free memory and GPU time.
+
+Indirect and counted indirect draws now copy firstInstance on the GPU to
+the vertex driver bank and invalidate its cached CPU value. Use diagnostics
+for the station, escalator and mall. Look for `NVN: fetch` (indirect counts,
+up to 16 MRT samples, clip deltas, descriptor and buffer heads),
+`NVN: exposure` (up to 12 fenced RGBA32F samples) and `NVN: raw overlap`
+(operation and destination). A registry lookup by ID alone spans pools.
+Compare the active descriptor and actual instance index before attributing
+missing or distorted geometry to a particular shader. The affected draws
+have not been identified. Check L1 on the same runtime for comparison.
+
+Keep runtime upscaling and dynamic control off for baseline timing. The
+observed game stretch uses a bindless source with no static texture slots,
+so the current scene stretch detector cannot select it. Measure performance
+with diagnostics off separately. The 25 to 30 fps goal remains unverified.
+
+## Persona 3 Reload triangle input and volume checks
+
+Build `6961e9e37b97647536bfb94dcff1bea173729997` passed host checks.
+Install the new runtime and 18,532-entry override together. Keep the
+main pack and identity table. Switch 1 passed all four volume test rows
+and seven in-game captures, including all 32 center rows and 32,768
+fragment invocations each. The run reached the dorm. Free memory fell to
+93 MiB with no failed maps. The log ended without a final exit report.
+
+- NSO SHA-256 `116883025ae05df21314b191b4160716c83613bd212a9181c5540f52cae9b1d6`
+- NSP SHA-256 `f831ec8f5f352cfc3fb8a633513e5366d8b27e1e1ab35c6205d76817c659ce5f`
+- Override SHA-256 `f83e700cf92249b0adca018226630910765982a6ea6de6e50bf44b191f1e6d9c`
+- Optional 65rt PAK SHA-256 `9e219362ca79742ed1131389e56cb69f8ab2180f7ab144cbb3928df382acb229`
+
+The offline translator used point input for a geometry shader that
+reads three primitive vertices. The old Maxwell module reused the
+same position across all three emissions. Translator output version 7
+recognizes the Ampere triangle fetch pattern unless the job specifies
+a topology. All 71 geometry modules compiled and retained their binding
+metadata. The LUT vertex and fragment modules and both tonemappers
+recompiled byte-identically. No uam changes.
+
+Check the four volume self-test rows for agreement between copies,
+direct sampling and bindless sampling. With diagnostics enabled, look
+for `NVN: volume round` and `NVN: volume frame`. Up to seven captures
+cover the first cubic draw and subsequent six-target MRT frames spaced
+480 presents apart. Each includes up to eight following screen draws in
+the same present. Compare the image IOVA with the consumer TIC, using
+the fenced CB16 words to validate CPU descriptor notes. The earlier
+probe printed the pitch address. Inspect clip and fragment counts, the
+32 row hashes, HDR inputs and the tonemap and upscale outputs together.
+The probe has no knowledge of game locations.
+
+Test L1 first. The optional 65rt variant changes only the streaming
+budget to 512 MiB and maximum screen percentage to 65 relative to
+Balanced. Its device profile keeps SSR at 2 and AO at 1. Use the normal
+patch filename when deploying one variant at a time.
+
+## Previous Persona 3 Reload scene color diagnostics
+
+Build `2e1452db` with L1 used 1248 by 704 scene targets with a 1248 by
+702 viewport. The lowest logged free memory was 171 MiB. No maps failed
+before the log stopped without a final report. All 32 central rows
+sampled from the grading volume matched zero on frame 4. On frame 1336
+a tonemapper received nonzero HDR data but returned black at the sample
+points. Slots ran out before the station. Runtime scene replacement was
+inactive. Video samples broadly agreed with the shader conversion.
 
 - L1 PAK SHA-256 `432fd411cba46ff0ef7e4f12f8665b58d78c0a526e30cdc81da13562a8197981`
 - Staged game.ini SHA-256 `a864beeda930f6f156e02970235117cf8987aa718ee4ce78ec0ca4eabffe1eaa`
-
-- NSO SHA-256 `79cd32dd0628ded0c8b2130977db68cbd9897d936f8c044e3642adf418e6d254`
-- NSP SHA-256 `7b314ccdf7567a9ccd1b07c212df41d5dd7525d93d3f97d6f0993696588067a0`
-
-Look for `NVN: color pass`. The volume slot samples a horizontal line
-from each slice of the first eligible cubic target. Check the layer
-count, instance count and variation across Z for the 32 by 32 RGB10A2
-pass. Compare its GPU address to the tonemapper's TIC at CB16 x[5].
-Use CPU descriptor notes only if the fenced handle words agree.
-The screen slots sample up to 24 distinct fragment program and format
-pairs after MRT work. Compare the input rows for x[2] and x[3] when
-the active descriptors match the registry, then the output and later
-fullscreen copies. Rows 0, 1 and 2 start at quarter, half and three-quarter
-width. Each pixel is logged as two words, with the second zero for
-four-byte formats. Compare video center Y, U and V with the first
-half-float RGB sample. No color correction has been applied.
 
 On hardware build `edff6b89` the title scene and station rendered with
 severe color bands behind a normal HUD. The opening played. All 268
@@ -525,7 +847,7 @@ creation traces once. Gaps reset the streak. The SDK trampoline signature
 and stack bounds gate the ThreadType callback lookup. Sampling can miss
 small visible elements. Device queries now report 2048 layers, 16384 for
 2D and cube dimensions, and no image access through texture handles.
-Items 0x67, 0x74 and 0x7a remain unknown and return zero.
+Items 0x74 and 0x7a remain unknown and return zero.
 
 ### Fire Emblem transition and lighting
 
@@ -987,7 +1309,7 @@ The retained v6 hardware log shows DLSS network 2 evaluating at 960×540 with 12
 
 The tracked `37-jitter.ini` zeroes both components before their stores and projection use on the Halton and negative-phase paths. All five expected words were checked against the hash-verified, decompressed `main`. The patch retains the phase update, viewport dimensions and projection operations. Its visual effect and memory usage at `256` await Switch 1 verification.
 
-## Immediate next steps
+## Earlier Fire Emblem follow-ups (parked)
 
 - Continue extended gameplay on the verified lighting runtime and rebuilt
   shaders with Plan B's 256 px trimmed RomFS. Record memory headroom, frame

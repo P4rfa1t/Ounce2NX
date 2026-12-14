@@ -7,6 +7,7 @@ Everything from the title's start to the game's stop.
 | `boot.c` | Boot sequence, cleanup on failure, supervisor loop, final report |
 | `selftest.c` | Self-test of the rewrite, map and gate path on synthetic code |
 | `rewrite.c` | Cortex-A57 rewriter: in-place rewrites and per-site stubs |
+| `rewrite_cache.c` | Validates and stores per-module rewrite sites in `rewrite-plan.bin` |
 | `layout.c` | Arena layout: modules in load order, then the patch area |
 | `loader.c` | Own process handle, heap sizing, permissions, unmapping |
 | `gate.c`, `gate_asm.s` | SVC gate: trampoline, dispatcher, real-SVC table, game entry |
@@ -17,10 +18,11 @@ Everything from the title's start to the game's stop.
 | `stall.c` | Stall report: thread registers and call chains when the game stops presenting |
 | `gamelog.c` | The game's debug print and probes |
 | `commit_boot.c`, `commit_asm.s` | Lazy memory: setup, self-test, the fault entry |
-| `reclaim.c` | Gives all-zero lazy memory back when the process runs short |
+| `zram_fault.c` | Restores compressed heap chunks on faults and before device access |
+| `reclaim.c` | Reclaims zero pages, scans cold chunks and handles urgent backing requests |
 | `zerofill.c` | Zero fills of lazy memory |
 | `romfs_boot.c`, `romfs_io.c` | RomFS from the SD card: image build at boot, reads on game threads |
-| `hook.c`, `hook_asm.s` | Function hooks by exported symbol, veneers |
+| `hook.c`, `hook_asm.s` | Single-pass catalog of requested exports and hook veneers |
 | `gfx.c`, `gfx_service.c` | Graphics hooks (nv, vi) and the graphics service thread |
 | `nvn.c` | NVN entry points on game threads: objects, command buffer recording |
 | `nvn_dk.c` | NVN service thread on deko3d: memory, textures, shaders, submits, presents |

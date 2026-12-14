@@ -8,9 +8,10 @@ calls and services, and the graphics.
 
 ### Which games work?
 
-Those with a profile in [`games/`](../games/): Pokopia and Mario Tennis
-Fever, and Fast Fusion (in progress). Expect frame-rate drops and some
-visual errors. Other games are untested.
+The [public profiles](../games/) include Pokopia, Mario Tennis Fever,
+Fast Fusion and Fire Emblem: Fortune's Weave. Persona 3 Reload has also
+run on Switch 1 with a local profile. See the [hardware results](../README.md#switch-1-hardware-results)
+for tested scenes, frame rates and the current stopping point.
 
 ### Does it work on stock firmware?
 
@@ -19,7 +20,8 @@ signature patches.
 
 ### Why do I need my console's keys?
 
-Only to pack the title (NSP) on your PC. Reading the dump needs no keys.
+Console keys are used to pack the title (NSP) on your PC. Encrypted
+Unreal archives use a separate [local key file](profile.md#localini).
 Never share your keyset.
 
 ### Why does building the shader pack take so long?
@@ -41,8 +43,8 @@ app from the homebrew menu, go to **System**, **HOME menu icons**, press
 
 ### Does it run docked?
 
-It is untested. The runtime always draws 1280x720; docked, the console
-scales that to the TV.
+Docked play remains unverified. Output size depends on the game and
+settings. The Persona test scaled a 960×540 scene to 1920×1080.
 
 ### What is the Ounce2NX app in the homebrew menu for?
 
