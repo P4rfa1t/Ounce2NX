@@ -3,10 +3,8 @@
 /*
  * Arena layout for the game's modules.
  *
- * Modules are placed back to back in load order (rtld, main, subsdk*, sdk),
- * each at a page-aligned offset, followed by the rewriter's patch area. This
- * matches how the system loader lays out a process's static modules, except
- * that the base is wherever the launcher maps the arena.
+ * Static modules keep their segment offsets and load order. The patch
+ * areas sit outside their images, with one area assigned to each module.
  */
 
 #include <stdint.h>
@@ -19,19 +17,27 @@ typedef struct {
     O2nNsoHeader hdr;
     uint64_t offset; /* from the arena start */
     uint64_t size;   /* image + BSS, page aligned */
+    uint64_t patch_words; /* rewrite scan budget */
+    uint32_t patch_area;
 } O2nModuleLayout;
+
+typedef struct {
+    uint64_t offset, size;
+} O2nPatchArea;
 
 typedef struct {
     O2nModuleLayout mod[O2N_MAX_MODULES];
     uint32_t count;
-    uint64_t patch_offset;
-    uint64_t patch_size;
+    O2nPatchArea patch[O2N_MAX_MODULES];
+    uint32_t patch_count;
+    uint32_t cave_area;
     uint64_t total_size;
 } O2nArenaLayout;
 
 /* Adds a module after the previous ones. */
 void o2n_layout_add(O2nArenaLayout *l, const char *name, const O2nNsoHeader *hdr);
 
-/* Places the patch area after the last module, sized for `patch_words`
- * plus slack, and computes the total. */
-void o2n_layout_finish(O2nArenaLayout *l, uint64_t patch_words);
+/* Plans reachable patch areas including hooks and the profile cave. Existing
+ * module bytes can move to the returned offsets in reverse module order.
+ * Returns false if an individual text segment cannot reach its area. */
+bool o2n_layout_finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words);
