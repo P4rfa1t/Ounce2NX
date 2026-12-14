@@ -18,7 +18,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define O2N_PT_SHAPES 250u /* below the runtime's "no entry" mark 0xFF */
+#define O2N_PT_SHAPES 514u /* 512 classified sets plus NONE and OTHER */
 #define O2N_PT_NONE 0u  /* work before the first render-target bind */
 #define O2N_PT_OTHER 1u /* targets that found no free entry */
 #define O2N_PT_PS 8u    /* pixel and vertex shaders tracked per entry */
@@ -126,7 +126,7 @@ void o2n_pt_draw_vp(O2nPassTable *t, uint32_t i, uint32_t w, uint32_t h);
    counters read with each timestamp. A piece adds their growth to its
    entry (none where a counter went back, as after a reset). */
 bool o2n_pt_charge(O2nPassTable *t, const uint64_t *ts, const uint8_t *kind,
-                   const uint8_t *shape, uint32_t n, const uint64_t *const *ctr,
+                   const uint16_t *shape, uint32_t n, const uint64_t *const *ctr,
                    uint64_t *busy, uint64_t *end, uint32_t *timed);
 
 /* Where a submit start came from, kept beside its kind for o2n_pt_gaps
@@ -134,8 +134,27 @@ bool o2n_pt_charge(O2nPassTable *t, const uint64_t *ts, const uint8_t *kind,
    same submit (its replay goes on), or a list after work on another queue;
    with O2N_PT_FROM_UNSHOWN set for a submit of a frame the present gate
    does not show. */
-enum { O2N_PT_FROM_SUBMIT = 0, O2N_PT_FROM_SPLIT = 1, O2N_PT_FROM_RESUME = 2 };
+enum {
+    O2N_PT_FROM_SUBMIT = 0, O2N_PT_FROM_SPLIT = 1, O2N_PT_FROM_RESUME = 2,
+    O2N_PT_FROM_SCENE = 3
+};
 #define O2N_PT_FROM_UNSHOWN 0x80u
+
+/* The bindless stretch runs between lists on a separate queue. Count the
+   fenced interval once in the resolution budget, outside main queue busy
+   time. Other gaps (CPU replay, display waits) are not scene passes. */
+static inline uint64_t o2n_pt_scene_ticks(const uint64_t *ts, const uint8_t *kind,
+                                          const uint8_t *from, uint32_t n)
+{
+    uint64_t ticks = 0;
+    for (uint32_t i = 1; i < n; i++) {
+        if (from[i] == O2N_PT_FROM_SCENE && kind[i] == O2N_PT_SUBMIT_START &&
+            kind[i - 1] == O2N_PT_SUBMIT_END && ts[i - 1] && ts[i] > ts[i - 1]) {
+            ticks += ts[i] - ts[i - 1];
+        }
+    }
+    return ticks;
+}
 
 /* The ticks between a submit end and the next submit start in one frame's
    timestamps (ts, kind, n as for o2n_pt_charge; from[k] an O2N_PT_FROM_*
@@ -150,7 +169,7 @@ void o2n_pt_gaps(const uint64_t *ts, const uint8_t *kind, const uint8_t *from, u
 
 /* Entries with ticks since the last report, most ticks first: up to max of
    them in order[]; returns how many. */
-uint32_t o2n_pt_order(const O2nPassTable *t, uint8_t *order, uint32_t max);
+uint32_t o2n_pt_order(const O2nPassTable *t, uint16_t *order, uint32_t max);
 
 /* Clears the counts since the last report (the shapes stay). */
 void o2n_pt_reset(O2nPassTable *t);
@@ -177,7 +196,7 @@ enum {
 
 typedef struct {
     bool used;
-    uint8_t pass;    /* the pass table entry of the draws */
+    uint16_t pass;    /* the pass table entry of the draws */
     uint64_t vs, ps; /* their shaders' keys, 0 none */
     uint64_t last;   /* the frame it was last given to a draw in */
     /* Since the last report: GPU ticks, draws, counter growth. */
@@ -194,7 +213,7 @@ void o2n_dt_init(O2nDrawTable *t);
 
 /* The entry of draws in pass `pass` with these shaders, marked as used in
    `frame`; O2N_DT_NONE when every entry is taken. */
-uint16_t o2n_dt_find(O2nDrawTable *t, uint8_t pass, uint64_t vs, uint64_t ps, uint64_t frame);
+uint16_t o2n_dt_find(O2nDrawTable *t, uint16_t pass, uint64_t vs, uint64_t ps, uint64_t frame);
 
 /* Charges one sampled frame of n marks: ts[k] its timestamp (0: not
    written), ent[k] the entry whose work starts at it, ctr[c][k] its
@@ -218,16 +237,16 @@ void o2n_dt_reset(O2nDrawTable *t, uint64_t keep_after);
 /* The entries since the last report summed by pass: what each pass's draws
    took, whatever their shaders. */
 typedef struct {
-    uint8_t pass;
+    uint16_t pass;
     uint32_t entries; /* shader pairs in it */
     uint64_t ticks, draws, ctr[O2N_DT_CTRS];
 } O2nDrawPassSum;
 
-/* Fills out[] (room for 256, one per pass entry) with the passes whose
+/* Fills out[] (room for O2N_PT_SHAPES, one per pass entry) with the passes whose
    draws have ticks, most first; returns how many. *all: the ticks of every
    entry, so the busy time past it is work outside draws and dispatches
    (clears, copies). */
-uint32_t o2n_dt_by_pass(const O2nDrawTable *t, O2nDrawPassSum out[256], uint64_t *all);
+uint32_t o2n_dt_by_pass(const O2nDrawTable *t, O2nDrawPassSum out[O2N_PT_SHAPES], uint64_t *all);
 
 /* A Switch 1 GPU timestamp in nanoseconds. Its counter reports count 614.4
    ticks a microsecond (ns x 384 / 625; the logs measure 613963 a
@@ -238,4 +257,43 @@ uint32_t o2n_dt_by_pass(const O2nDrawTable *t, O2nDrawPassSum out[256], uint64_t
 static inline uint64_t o2n_gpu_ticks_to_ns(uint64_t t)
 {
     return t / 384u * 625u + t % 384u * 625u / 384u;
+}
+
+/* A cleared report may already belong to the next query. Never publish
+   zero over a GPU write arriving between the load and the store. */
+static inline bool o2n_gpu_report_ns(uint64_t ticks, uint64_t *out)
+{
+    if (!ticks) {
+        return false;
+    }
+    *out = o2n_gpu_ticks_to_ns(ticks);
+    return true;
+}
+
+/* The owner may reset a finished query before the service gets to it.
+   A changed word belongs to a new generation. Never retry a zero slot:
+   the next nonzero value could be an unrelated GPU report. */
+typedef enum {
+    O2N_REPORT_READY,
+    O2N_REPORT_CLEARED,
+    O2N_REPORT_REUSED
+} O2nReportState;
+
+static inline O2nReportState o2n_gpu_report_check(uint64_t sample, uint64_t current)
+{
+    if (sample != current) {
+        return O2N_REPORT_REUSED;
+    }
+    return sample ? O2N_REPORT_READY : O2N_REPORT_CLEARED;
+}
+
+/* Cancel a pending writer as soon as another queue records a replacement.
+   This also covers a counter of a different type reusing the report. */
+static inline bool o2n_gpu_report_retire(uint64_t *pending, uint64_t replacement)
+{
+    if (!replacement || *pending != replacement) {
+        return false;
+    }
+    *pending = 0;
+    return true;
 }

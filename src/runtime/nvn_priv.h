@@ -45,64 +45,7 @@
 
 /* --- recorded commands (nvn_cmd.h records) -------------------------------- */
 
-enum {
-    OP_RENDER_TARGETS = 1,
-    OP_VIEWPORTS,
-    OP_DEPTH_RANGES,
-    OP_SCISSORS,
-    OP_CLEAR_COLOR,
-    OP_CLEAR_DS,
-    OP_PROGRAM,
-    OP_UBO,
-    OP_SSBO,
-    OP_TEXTURE,
-    OP_IMAGE,
-    OP_VBUF,
-    OP_VATTRIB,
-    OP_VSTREAM,
-    OP_BLEND,
-    OP_COLOR,
-    OP_CHMASK,
-    OP_DEPTH_STENCIL,
-    OP_POLYGON,
-    OP_MULTISAMPLE,
-    OP_TEX_POOL,
-    OP_SAMP_POOL,
-    OP_DRAW,
-    OP_DRAW_IDX,
-    OP_DRAW_INDIRECT,
-    OP_DRAW_IDX_INDIRECT,
-    OP_DISPATCH,
-    OP_BARRIER,
-    OP_FENCE,
-    OP_WAIT,
-    OP_COPY_BUF,
-    OP_COPY_B2T,
-    OP_COPY_T2T,
-    OP_PRIM_RESTART,
-    OP_PATCH_SIZE,
-    OP_POLY_OFFSET,
-    OP_STENCIL,
-    OP_RAST_DISCARD,
-    OP_COUNTER,
-    OP_DEPTH_BOUNDS,
-    OP_TILED_CACHE, /* nvnCommandBufferSetTiledCacheAction / TileSize */
-    OP_UNSUPPORTED, /* a command the replay cannot do: payload names it */
-    OP_COPY_T2B,    /* nvnCommandBufferCopyTextureToBuffer */
-    OP_STATE,       /* small dynamic state: RecWords, words[0] an ST_* */
-    OP_CLEAR_TEX,   /* nvnCommandBufferClearTexture{,i,ui}: RecClearTex */
-    OP_DISPATCH_INDIRECT, /* nvnCommandBufferDispatchComputeIndirect: RecBuffer addr */
-    OP_UPDATE_UBO,  /* nvnCommandBufferUpdateUniformBuffer: RecUpdateUbo */
-    OP_REPORT_VALUE, /* nvnCommandBufferReportValue: RecBuffer (slot = value, addr) */
-    OP_RESOLVE,     /* nvnCommandBuffer{,Tiled}Downsample{,TextureView}: RecResolve */
-    OP_EVENT,       /* nvnCommandBufferSignalEvent / WaitEvent: RecEvent */
-    OP_CLEAR_BUF,   /* nvnCommandBufferClearBuffer: RecClearBuf */
-    OP_MULTI_DRAW_COUNT, /* nvnCommandBufferMultiDraw{Arrays,Elements}IndirectCount */
-    OP_SEP_TEXTURE, /* nvnCommandBufferBindSeparateTexture(s): RecHandle */
-    OP_SEP_SAMPLER, /* nvnCommandBufferBindSeparateSampler(s): RecHandle */
-    OP_PUSH_CONST,  /* nvnCommandBufferPush{Graphics,Compute}Constants: RecPushConst */
-    OP_COUNT
-};
+#include "o2n/nvn_ops.h"
 
 /* gpu_timestamps (O2N_TS_*), for nvnDeviceGetTimestampInNanoseconds. */
 uint32_t o2n_nvn_ts_mode(void);
@@ -684,6 +627,7 @@ typedef struct {
     uint32_t c0_rows[DkStage_MaxGraphics][16][4];
     uint8_t c0_valid[DkStage_MaxGraphics];
     uint32_t c0_base_instance;
+    bool c0_indirect;
     /* gpu_tiled_cache (nvn_dk.c tc_apply): the game's last tiled cache
        request (0 none yet, 1 enable, 2 disable), what the queue last sent the
        GPU (0 nothing, 1 enable, 2 disable), and the window (tc_gen) that was
@@ -717,6 +661,9 @@ typedef struct {
     uint8_t have_rt, have_sc0;
     bool attachmentless;
     RecRenderTargets last_rt;
+    /* Last origin-aligned color producer, before a bindless scene stretch. */
+    uint32_t scene_gen, scene_w, scene_h;
+    uint64_t scene_frame;
     /* The gen of each of last_rt's textures when they were bound (0: the
        depth target, then the colour targets): the put-back after a texture
        clear leaves out a target whose slot holds another texture now. */
@@ -872,7 +819,7 @@ void nvn_pgate_cycle(uint64_t *waited, uint64_t *forced);
 /* The scene GPU time hook (nvn.c): the figure and the present it timed,
    the presents so far, the fps limit, its reads and holds (over, under). */
 extern uint64_t g_sgt_ns, g_sgt_of, g_sgt_now, g_sgt_reads, g_sgt_holds[2];
-extern uint32_t g_sgt_fps;
+extern uint32_t g_sgt_fps, g_sgt_rate;
 extern uint32_t g_sgt_aim; /* scene_aim, 50..100 (nvn.c) */
 extern uint64_t g_live_word, g_live_moves[2]; /* the live scene size (nvn.c) */
 extern uint32_t g_live_on;
@@ -1174,7 +1121,7 @@ bool o2n_up_range_idle(void);
 bool o2n_up_scene_ready(uint32_t mode, O2nAaMode aa, uint32_t nvn_format, uint32_t w, uint32_t h,
                         uint32_t scene_w, uint32_t scene_h);
 bool o2n_up_scene(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkImage *img,
-                  uint32_t w, uint32_t h, O2nUpRect vr, DkFence *done);
+                  uint32_t w, uint32_t h, O2nUpRect vr, bool keep_alpha, DkFence *done);
 /* The DLSS stand-in's upscale (scene_upscale, nvn_dk.c dlss_upscale) and
    scene AA (first, or alone at 1:1), service thread.
    o2n_up_dlss_ready: mode (with AA) can upscale from NVN format

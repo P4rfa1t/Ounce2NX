@@ -394,7 +394,7 @@ static bool up_uses_easu(uint32_t mode)
    least 2 more than the crop each way; 1:1, its first texel one before
    the crop's each way), then EASU reading it blended (texture 1, its size
    in misc). */
-static void up_easu(uint32_t s, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop,
+static void up_easu(uint32_t s, bool keep_alpha, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop,
                     const DkImageView *mid, uint32_t mid_h, O2nUpRect m, const DkImageView *ana,
                     uint32_t ana_w, uint32_t ana_h)
 {
@@ -408,11 +408,12 @@ static void up_easu(uint32_t s, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop,
     dkCmdBufBarrier(g_up.cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
     o2n_up_uniforms(&u, crop, ana_w, ana_h, m, mid_h, g_up.flip_frag,
                      g_up.mode == O2N_UP_EASU ? 1.0f : 0.0f);
+    u.misc[3] = keep_alpha ? 1.0f : 0.0f;
     up_pass(s, 0, up_fs(SH_EASU), 0, 2, mid, mid_h, m, &u);
 }
 
 /* EASU writes directly to dst unless RCAS needs an intermediate. */
-static void up_record(uint32_t s, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop,
+static void up_record(uint32_t s, bool keep_alpha, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop,
                       const DkImageView *target, uint32_t target_h, O2nUpRect dst,
                       const DkImageView *mid, uint32_t mid_w, uint32_t mid_h,
                       const DkImageView *ana, uint32_t ana_w, uint32_t ana_h)
@@ -429,17 +430,19 @@ static void up_record(uint32_t s, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop
         uint32_t mode = o2n_up_draw_mode(g_up.mode, crop, dst);
         float k = mode == O2N_UP_SHARP ? O2N_UP_SHARP_STRENGTH : 0.0f;
         o2n_up_uniforms(&u, crop, tex_w, tex_h, dst, target_h, g_up.flip_frag, k);
+        u.misc[3] = keep_alpha ? 1.0f : 0.0f;
         up_pass(s, 0, up_fs(shader[mode]), 0, ~0u, target, target_h, dst, &u);
         return;
     }
     if (g_up.mode == O2N_UP_EASU) {
-        up_easu(s, tex_w, tex_h, crop, target, target_h, dst, ana, ana_w, ana_h);
+        up_easu(s, keep_alpha, tex_w, tex_h, crop, target, target_h, dst, ana, ana_w, ana_h);
         return;
     }
     O2nUpRect m = {0, 0, dst.w, dst.h};
-    up_easu(s, tex_w, tex_h, crop, mid, mid_h, m, ana, ana_w, ana_h);
+    up_easu(s, keep_alpha, tex_w, tex_h, crop, mid, mid_h, m, ana, ana_w, ana_h);
     dkCmdBufBarrier(g_up.cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
     o2n_up_uniforms(&u, m, mid_w, mid_h, dst, target_h, g_up.flip_frag, O2N_UP_FSR1_STRENGTH);
+    u.misc[3] = keep_alpha ? 1.0f : 0.0f;
     up_pass(s, 1, up_fs(SH_RCAS), 1, ~0u, target, target_h, dst, &u);
 }
 
@@ -557,7 +560,7 @@ static uint32_t up_test_once(const DkImageView *src, const DkImageView *dst, con
     up_descriptors(s, src, mid, ana, NULL);
     O2nUpRect crop = {O2N_UP_TEST_CROP_X, O2N_UP_TEST_CROP_Y, O2N_UP_TEST_CROP, O2N_UP_TEST_CROP};
     O2nUpRect r = {0, 0, O2N_UP_TEST_RECT, O2N_UP_TEST_RECT};
-    up_record(s, O2N_UP_TEST_SRC, O2N_UP_TEST_SRC, crop, dst, O2N_UP_TEST_DST, r, mid,
+    up_record(s, false, O2N_UP_TEST_SRC, O2N_UP_TEST_SRC, crop, dst, O2N_UP_TEST_DST, r, mid,
               O2N_UP_TEST_DST, O2N_UP_TEST_DST, ana, O2N_UP_TEST_DST, O2N_UP_TEST_DST);
     dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     dkCmdBufCopyImageToBuffer(cb, dst, &rd, &cr, 0);
@@ -600,7 +603,7 @@ static uint32_t up_edge_once(const DkImageView *src, const DkImageView *mid, con
     O2nUpRect crop = {O2N_UP_EDGE_CROP_XY, O2N_UP_EDGE_CROP_XY, O2N_UP_EDGE_CROP,
                       O2N_UP_EDGE_CROP};
     O2nUpRect m = {0, 0, D, D};
-    up_easu(s, S, S, crop, mid, D, m, ana, D + 2u, D + 2u);
+    up_easu(s, false, S, S, crop, mid, D, m, ana, D + 2u, D + 2u);
     dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     dkCmdBufCopyImageToBuffer(cb, mid, &rm, &cr, 0);
     dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
@@ -939,7 +942,20 @@ static bool up_setup(uint32_t mode, O2nAaMode aa)
 static bool up_mid(uint32_t w, uint32_t h, bool fsr)
 {
     if (g_up.mid_mem) {
-        return w <= g_up.mid_w && h <= g_up.mid_h;
+        if (w <= g_up.mid_w && h <= g_up.mid_h) {
+            return true;
+        }
+        /* A later map can replace the source allocation with a larger
+           one. Drain only the queue that uses this private staging block.
+           On timeout leave its images alive and keep the game's stretch. */
+        if (!o2n_up_range_idle()) {
+            return false;
+        }
+        w = w > g_up.mid_w ? w : g_up.mid_w;
+        h = h > g_up.mid_h ? h : g_up.mid_h;
+        dkMemBlockDestroy(g_up.mid_mem);
+        g_up.mid_mem = NULL;
+        g_up.mid_w = g_up.mid_h = 0;
     }
     DkImageLayout l, la;
     /* The 2D engine too: the scene upscaler copies the scene into it. */
@@ -1135,7 +1151,7 @@ bool o2n_up_present(uint32_t mode, const DkFence *before, const DkImage *src,
     volatile uint64_t *ts = (volatile uint64_t *)up_cpu(s * UP_SLICE + UP_O_TS);
     ts[0] = ts[1] = ts[2] = ts[3] = 0;
     dkCmdBufReportCounter(cb, DkCounter_Timestamp, up_gpu(s * UP_SLICE + UP_O_TS));
-    up_record(s, tex_w, tex_h, crop, &tv, target_h, dst, fsr ? &mv : NULL, g_up.mid_w,
+    up_record(s, false, tex_w, tex_h, crop, &tv, target_h, dst, fsr ? &mv : NULL, g_up.mid_w,
               g_up.mid_h, easu ? &av : NULL, g_up.mid_w + 2u, g_up.mid_h + 2u);
     dkCmdBufReportCounter(cb, DkCounter_Timestamp, up_gpu(s * UP_SLICE + UP_O_TS + 16));
     dkCmdBufSignalFence(cb, done, true);
@@ -1191,16 +1207,18 @@ bool o2n_up_scene_ready(uint32_t mode, O2nAaMode aa, uint32_t nvn_format, uint32
     /* With FSR 1, AA writes its own target so EASU can use the intermediate.
        The one-pass filters can read AA's result straight from the intermediate. */
     bool fsr = mode == O2N_UP_FSR1;
-    return g_up.ready && !g_up.stuck && up_same(mode, aa) && up_mid(w, h, up_uses_easu(mode)) &&
+    return g_up.ready && !g_up.stuck && up_same(mode, aa) &&
+           up_mid(fsr ? w : scene_w, fsr ? h : scene_h, up_uses_easu(mode)) &&
            up_smaa_targets(scene_w, scene_h) && (!aa || !fsr || up_fx(scene_w, scene_h, false));
 }
 
 bool o2n_up_scene(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkImage *img,
-                  uint32_t w, uint32_t h, O2nUpRect vr, DkFence *done)
+                  uint32_t w, uint32_t h, O2nUpRect vr, bool keep_alpha, DkFence *done)
 {
     bool fsr = mode == O2N_UP_FSR1, easu = up_uses_easu(mode);
     if (!g_up.ready || mode != g_up.mode || aa != g_up.aa || g_up.stuck || !g_up.mid_mem ||
-        w > g_up.mid_w || h > g_up.mid_h || !vr.w || !vr.h || vr.x + vr.w > w || vr.y + vr.h > h ||
+        (fsr ? w : vr.w) > g_up.mid_w || (fsr ? h : vr.h) > g_up.mid_h ||
+        !vr.w || !vr.h || vr.x + vr.w > w || vr.y + vr.h > h ||
         (aa && fsr && (!g_up.fx_mem || vr.w > g_up.fx_w || vr.h > g_up.fx_h || g_up.fx_fl))) {
         return false;
     }
@@ -1235,20 +1253,20 @@ bool o2n_up_scene(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkIm
         dkImageViewDefaults(&xv, &g_up.fx);
         up_descriptors(s, &xv, &mv, &av, &tv);
         up_aa(s, w, h, crop, &xv, g_up.fx_h, fr);
-        up_record(s, g_up.fx_w, g_up.fx_h, fr, &tv, h, dst, &mv, g_up.mid_w, g_up.mid_h, &av,
+        up_record(s, keep_alpha, g_up.fx_w, g_up.fx_h, fr, &tv, h, dst, &mv, g_up.mid_w, g_up.mid_h, &av,
                   g_up.mid_w + 2u, g_up.mid_h + 2u);
     } else if (aa) {
         /* AA from the scene into the intermediate (in place of the copy
            below), then the one pass from there over the whole target. */
         up_descriptors(s, &mv, NULL, easu ? &av : NULL, &tv);
         up_aa(s, w, h, crop, &mv, g_up.mid_h, fr);
-        up_record(s, g_up.mid_w, g_up.mid_h, fr, &tv, h, dst, NULL, 0, 0,
+        up_record(s, keep_alpha, g_up.mid_w, g_up.mid_h, fr, &tv, h, dst, NULL, 0, 0,
                   easu ? &av : NULL, g_up.mid_w + 2u, g_up.mid_h + 2u);
     } else if (fsr) {
         /* EASU from the scene into the intermediate, RCAS from there over
            the whole target. */
         up_descriptors(s, &tv, &mv, &av, NULL);
-        up_record(s, w, h, crop, &tv, h, dst, &mv, g_up.mid_w, g_up.mid_h, &av, g_up.mid_w + 2u,
+        up_record(s, keep_alpha, w, h, crop, &tv, h, dst, &mv, g_up.mid_w, g_up.mid_h, &av, g_up.mid_w + 2u,
                   g_up.mid_h + 2u);
     } else {
         /* One pass: it cannot read the image it writes, so the scene is
@@ -1259,7 +1277,7 @@ bool o2n_up_scene(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkIm
         dkCmdBufCopyImage(cb, &tv, &from, &mv, &to, 0);
         O2nUpRect c2 = {0, 0, crop.w, crop.h};
         up_descriptors(s, &mv, NULL, easu ? &av : NULL, NULL);
-        up_record(s, g_up.mid_w, g_up.mid_h, c2, &tv, h, dst, NULL, 0, 0,
+        up_record(s, keep_alpha, g_up.mid_w, g_up.mid_h, c2, &tv, h, dst, NULL, 0, 0,
                   easu ? &av : NULL, g_up.mid_w + 2u, g_up.mid_h + 2u);
     }
     dkCmdBufReportCounter(cb, DkCounter_Timestamp, up_gpu(s * UP_SLICE + UP_O_TS + 16));
@@ -1455,7 +1473,7 @@ static uint32_t up_hdr_once(uint32_t *first)
     O2nUpRect crop = {O2N_UP_TEST_CROP_X, O2N_UP_TEST_CROP_Y, O2N_UP_TEST_CROP, O2N_UP_TEST_CROP};
     O2nUpRect r = {0, 0, O2N_UP_TEST_RECT, O2N_UP_TEST_RECT};
     g_up.tm = true;
-    up_record(s, O2N_UP_TEST_SRC, O2N_UP_TEST_SRC, crop, &vd, O2N_UP_TEST_DST, r, &vm,
+    up_record(s, false, O2N_UP_TEST_SRC, O2N_UP_TEST_SRC, crop, &vd, O2N_UP_TEST_DST, r, &vm,
               O2N_UP_TEST_DST, O2N_UP_TEST_DST, &va, O2N_UP_TEST_DST, O2N_UP_TEST_DST);
     g_up.tm = false;
     dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
@@ -1613,7 +1631,7 @@ bool o2n_up_dlss(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkIma
     }
     if (!same) {
         /* up_begin's barrier: AA's writes are done before this reads. */
-        up_record(s, fx ? g_up.fx_w : in_w, fx ? g_up.fx_h : in_h, fx ? fr : crop, &tv, out_h,
+        up_record(s, false, fx ? g_up.fx_w : in_w, fx ? g_up.fx_h : in_h, fx ? fr : crop, &tv, out_h,
                   dst, fsr ? &mv : NULL, g_up.fmid_w, g_up.fmid_h, easu ? &av : NULL,
                   g_up.fmid_w + 2u, g_up.fmid_h + 2u);
     }

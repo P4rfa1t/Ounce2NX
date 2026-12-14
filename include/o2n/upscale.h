@@ -70,7 +70,7 @@ typedef struct {
     /* Bilinear taps: the texel centres of the crop's edges (x0, y0, x1, y1);
        a tap clamped there reads nothing outside the crop. */
     float lim[4];
-    /* 1 / texture width, 1 / texture height, RCAS strength, 0. */
+    /* 1 / texture width, 1 / texture height, RCAS strength, preserve scene alpha. */
     float misc[4];
     /* Texel fetches: the crop's first and last texel (x0, y0, x1, y1). */
     int32_t box[4];

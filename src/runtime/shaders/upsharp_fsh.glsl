@@ -40,17 +40,18 @@ vec4 tap4(vec2 o)
     return vec4(tonemap(c.rgb), c.a);
 }
 
+#else
+vec4 tap4(vec2 o)
+{
+    vec2 s = clamp(o * map.xy + map.zw, lim.xy, lim.zw);
+    return textureLod(src, s * misc.xy, 0.0);
+}
+#endif
+
 vec3 tap(vec2 o)
 {
     return tap4(o).rgb;
 }
-#else
-vec3 tap(vec2 o)
-{
-    vec2 s = clamp(o * map.xy + map.zw, lim.xy, lim.zw);
-    return textureLod(src, s * misc.xy, 0.0).rgb;
-}
-#endif
 
 float luma2(vec3 c)
 {
@@ -80,12 +81,8 @@ vec3 rcas(vec3 b, vec3 d, vec3 e, vec3 f, vec3 h, float strength)
 void main()
 {
     vec2 o = vec2(gl_FragCoord.x + frag.x, gl_FragCoord.y * frag.y + frag.z);
-#ifdef O2N_TM
     vec4 e4 = tap4(o);
     vec3 e = e4.rgb;
-#else
-    vec3 e = tap(o);
-#endif
     vec3 b = tap(o + vec2(0.0, -1.0));
     vec3 d = tap(o + vec2(-1.0, 0.0));
     vec3 f = tap(o + vec2(1.0, 0.0));
@@ -93,6 +90,6 @@ void main()
 #ifdef O2N_TM
     out_colour = vec4(untonemap(rcas(b, d, e, f, h, misc.z)), e4.a);
 #else
-    out_colour = vec4(rcas(b, d, e, f, h, misc.z), 1.0);
+    out_colour = vec4(rcas(b, d, e, f, h, misc.z), misc.w > 0.0 ? e4.a : 1.0);
 #endif
 }

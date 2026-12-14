@@ -310,7 +310,7 @@ void o2n_pt_draw_vp(O2nPassTable *t, uint32_t i, uint32_t w, uint32_t h)
 }
 
 bool o2n_pt_charge(O2nPassTable *t, const uint64_t *ts, const uint8_t *kind,
-                   const uint8_t *shape, uint32_t n, const uint64_t *const *ctr,
+                   const uint16_t *shape, uint32_t n, const uint64_t *const *ctr,
                    uint64_t *busy, uint64_t *end, uint32_t *timed)
 {
     *busy = *end = 0;
@@ -418,7 +418,7 @@ uint32_t o2n_pt_merge_sizes(O2nPassTable *t, uint64_t keep_after)
     return n;
 }
 
-uint32_t o2n_pt_order(const O2nPassTable *t, uint8_t *order, uint32_t max)
+uint32_t o2n_pt_order(const O2nPassTable *t, uint16_t *order, uint32_t max)
 {
     uint32_t n = 0;
     for (uint32_t i = 0; i < O2N_PT_SHAPES; i++) {
@@ -434,7 +434,7 @@ uint32_t o2n_pt_order(const O2nPassTable *t, uint8_t *order, uint32_t max)
             at--;
         }
         if (at < max) {
-            order[at] = (uint8_t)i;
+            order[at] = (uint16_t)i;
             if (n < max) {
                 n++;
             }
@@ -468,7 +468,7 @@ void o2n_dt_init(O2nDrawTable *t)
     memset(t, 0, sizeof(*t));
 }
 
-uint16_t o2n_dt_find(O2nDrawTable *t, uint8_t pass, uint64_t vs, uint64_t ps, uint64_t frame)
+uint16_t o2n_dt_find(O2nDrawTable *t, uint16_t pass, uint64_t vs, uint64_t ps, uint64_t frame)
 {
     uint32_t free_i = O2N_DT_NONE;
     for (uint32_t i = 0; i < O2N_DT_ENTRIES; i++) {
@@ -566,7 +566,7 @@ uint32_t o2n_dt_order(const O2nDrawTable *t, uint16_t *order, uint32_t max)
     return n;
 }
 
-uint32_t o2n_dt_by_pass(const O2nDrawTable *t, O2nDrawPassSum out[256], uint64_t *all)
+uint32_t o2n_dt_by_pass(const O2nDrawTable *t, O2nDrawPassSum out[O2N_PT_SHAPES], uint64_t *all)
 {
     uint32_t n = 0;
     *all = 0;

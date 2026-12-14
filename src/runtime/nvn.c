@@ -1821,9 +1821,9 @@ static void raw_flush(const NvnPool *p, int64_t off, size_t n)
     o2n_spin_unlock(&g_raw_lock);
 }
 
-/* A GPU buffer copy into a candidate's storage: tiled data on a path that is
-   not converted (the game's loader has one; run 30 saw none). Logged. */
-static void raw_copy(uint64_t dst, size_t n)
+/* A range overlap alone does not tell us whether these bytes contain
+   tiled image data. Distinguish uploads from readbacks and buffer clears. */
+static void raw_copy(uint64_t dst, size_t n, const char *op)
 {
     if (!__atomic_load_n(&g_raw_n, __ATOMIC_RELAXED)) {
         return;
@@ -1832,10 +1832,14 @@ static void raw_copy(uint64_t dst, size_t n)
     for (uint32_t i = 0; i < g_raw_n; i++) {
         const RawTex *e = &g_raw[i];
         if (e->gpu && dst < e->gpu + (e->end - e->off) && dst + n > e->gpu) {
-            if (g_raw_copies++ < RAW_LOG_FIRST) {
-                O2N_INFO("NVN: texture %u: a GPU buffer copy (0x%lx bytes) writes into its "
-                         "storage; Switch 2 tiled data on that path is not converted",
-                         e->slot, (unsigned long)n);
+            uint64_t k = ++g_raw_copies;
+            if (g_o2n_gfx.diagnostics && (k <= RAW_LOG_FIRST ||
+                (k <= 65536 && !(k & (k - 1))))) {
+                O2N_INFO("NVN: raw overlap %lu %s dst %lx bytes %lx texture %u pool %u "
+                         "storage %lx bytes %lx converted at init %u",
+                         (unsigned long)k, op, (unsigned long)dst, (unsigned long)n, e->slot,
+                         e->pool_slot, (unsigned long)e->gpu, (unsigned long)(e->end - e->off),
+                         e->at_init);
             }
             break;
         }
@@ -1861,7 +1865,7 @@ static void raw_summary(bool final)
     if (show) {
         O2N_INFO("NVN: Switch 2 tiled CPU data: %lu candidate textures, %lu converted whole at a "
                  "flush (%lu MiB exchanged), %u waiting, %lu written by the GPU, %lu dropped "
-                 "(list full), %lu with split parts, %lu aliases, %lu GPU copies in",
+                 "(list full), %lu with split parts, %lu aliases, %lu GPU destination overlaps",
                  (unsigned long)made, (unsigned long)done, (unsigned long)(bytes >> 20), left,
                  (unsigned long)gone, (unsigned long)full, (unsigned long)split,
                  (unsigned long)alias, (unsigned long)copies);
@@ -5183,6 +5187,7 @@ static uint32_t steps_take(void)
 uint64_t g_sgt_ns;    /* the figure (service thread writes; 0: none yet) */
 uint64_t g_sgt_of;    /* the present it timed (service thread) */
 uint64_t g_sgt_now;   /* presents so far: the next present's number (service thread) */
+uint32_t g_sgt_rate; /* effective fps of the normalized load */
 uint32_t g_sgt_fps;   /* the fps limit aimed for (boot; 0: off) */
 uint32_t g_sgt_aim = 100; /* scene_aim (boot) */
 uint64_t g_sgt_reads, g_sgt_holds[2]; /* hook hits that got a figure; holds (over, under) */
@@ -5283,10 +5288,17 @@ static void live_step(void)
     bool down = g_live.at > at;
     uint64_t n = __atomic_add_fetch(&g_live_moves[down ? 0 : 1], 1, __ATOMIC_RELAXED);
     if (n <= 8 || (n & (n - 1)) == 0) {
-        O2N_INFO("NVN: live scene size: %ux%u (step %s %u: a frame read as %lu.%lu ms of a "
-                 "60 Hz refresh)",
+        uint32_t fps = __atomic_load_n(&g_sgt_rate, __ATOMIC_RELAXED);
+        if (!fps) {
+            return;
+        }
+        uint64_t load = ns * 60u * g_sgt_aim / (fps * 100u);
+        uint32_t budget = 100u * g_sgt_aim / fps; /* tenths of a millisecond */
+        O2N_INFO("NVN: live scene size: %ux%u (step %s %u: GPU + estimated overhead "
+                 "%lu.%lu ms of %u.%u ms at %u fps, aim %u%%)",
                  (unsigned)(sz & 0xFFFFFFFFu), (unsigned)(sz >> 32), down ? "down" : "up",
-                 (unsigned)n, (unsigned long)(ns / 1000000), (unsigned long)(ns / 100000 % 10));
+                 (unsigned)n, (unsigned long)(load / 1000000), (unsigned long)(load / 100000 % 10),
+                 budget / 10, budget % 10, fps, g_sgt_aim);
     }
 }
 
@@ -6279,7 +6291,7 @@ static void nvnCommandBufferCopyBufferToBuffer(O2nNvnCmd *c, uint64_t src, uint6
     src = game_buf_addr(src, n, "CopyBufferToBuffer source", &noted_src);
     dst = game_buf_addr(dst, n, "CopyBufferToBuffer destination", &noted_dst);
     pkg_copy(dst, n);
-    raw_copy(dst, n);
+    raw_copy(dst, n, "CopyBufferToBuffer");
     RecCopyBuf *r = PUT(c, OP_COPY_BUF, RecCopyBuf);
     if (r) {
         r->src = src;
@@ -6344,7 +6356,7 @@ static void nvnCommandBufferCopyTextureToBuffer(O2nNvnCmd *c, const NvnTex *t, c
     dst = game_buf_addr(dst, n, "CopyTextureToBuffer destination", &noted);
     if (n) {
         pkg_copy(dst, n);
-        raw_copy(dst, n);
+        raw_copy(dst, n, "CopyTextureToBuffer");
     }
     RecCopyT2B *r = PUT(c, OP_COPY_T2B, RecCopyT2B);
     if (!r) {
@@ -6874,7 +6886,7 @@ static void nvnCommandBufferClearBuffer(O2nNvnCmd *c, uint64_t dst, size_t n, ui
     static bool noted;
     dst = game_buf_addr(dst, n, "ClearBuffer destination", &noted);
     pkg_copy(dst, n);
-    raw_copy(dst, n);
+    raw_copy(dst, n, "ClearBuffer");
     RecClearBuf *r = PUT(c, OP_CLEAR_BUF, RecClearBuf);
     if (r) {
         r->dst = dst;

@@ -38,8 +38,10 @@ static GLuint texture(unsigned n, GLenum format, GLenum type, const void *pixels
     return t;
 }
 
-static void draw(const char *name, bool hdr, GLuint src, GLuint weights, GLuint dst,
-                 unsigned size, unsigned offset, unsigned crop, unsigned rect)
+static bool scene_alpha;
+
+static void draw_rect(const char *name, bool hdr, GLuint src, GLuint weights, GLuint dst,
+                      unsigned width, unsigned height, O2nUpRect crop, O2nUpRect rect)
 {
     char path[128], code[16384] = "#version 450\n";
     bool generated = hdr || !strcmp(name, "catroms") || !strcmp(name, "smaawfast");
@@ -65,15 +67,77 @@ static void draw(const char *name, bool hdr, GLuint src, GLuint weights, GLuint 
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
     assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
     O2nUpUniforms u;
-    o2n_up_uniforms(&u, (O2nUpRect){offset, offset, crop, crop}, size, size,
-                    (O2nUpRect){0, 0, rect, rect}, rect, false, 0);
+    o2n_up_uniforms(&u, crop, width, height, rect, rect.h, false, 0);
+    u.misc[3] = scene_alpha;
+    if (!strcmp(name, "easa")) {
+        u.map[0] = u.map[1] = 1;
+        u.map[2] = u.map[3] = -1;
+    } else if (!strcmp(name, "rcas")) {
+        u.misc[2] = O2N_UP_FSR1_STRENGTH;
+    }
     glBufferData(GL_UNIFORM_BUFFER, sizeof(u), &u, GL_STREAM_DRAW);
-    glViewport(0, 0, rect, rect);
+    glViewport(0, 0, rect.w, rect.h);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     assert(glGetError() == GL_NO_ERROR);
     glDeleteShader(vs);
     glDeleteShader(fs);
     glDeleteProgram(prog);
+}
+
+static void draw(const char *name, bool hdr, GLuint src, GLuint weights, GLuint dst,
+                 unsigned size, unsigned offset, unsigned crop, unsigned rect)
+{
+    draw_rect(name, hdr, src, weights, dst, size, size, (O2nUpRect){offset, offset, crop, crop},
+              (O2nUpRect){0, 0, rect, rect});
+}
+
+/* The original scene draw samples a BGRA view and stores RGBA. Model the
+   cropped 1:1 draw with a framebuffer blit, then the no-AA staging copy. */
+static void check_bgra_scene(void)
+{
+    enum { W = 960, H = 540 };
+    static unsigned char input[H][W][4];
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            input[y][x][0] = y < H / 2 ? 13 : 225;
+            input[y][x][1] = x < W / 2 ? 37 : 173;
+            input[y][x][2] = y < H / 2 ? 241 : 29;
+            input[y][x][3] = x < W / 2 ? 61 : 197;
+        }
+    }
+    GLuint src = texture(1, GL_RGBA8, GL_UNSIGNED_BYTE, NULL);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_BGRA, GL_UNSIGNED_BYTE, input);
+    GLuint target = texture(1, GL_RGBA8, GL_UNSIGNED_BYTE, NULL);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2 * W, 2 * H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    GLuint mid = texture(1, GL_RGBA8, GL_UNSIGNED_BYTE, NULL);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    GLuint reader;
+    glGenFramebuffers(1, &reader);
+    GLint fb;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, reader);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+    glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+    glCopyImageSubData(target, GL_TEXTURE_2D, 0, 0, 0, 0, mid, GL_TEXTURE_2D, 0, 0, 0, 0, W, H, 1);
+    scene_alpha = true;
+    draw_rect("catroms", false, mid, 0, target, W, H, (O2nUpRect){0, 0, W, H},
+              (O2nUpRect){0, 0, W * 2, H * 2});
+    for (int y = 0; y < H; y += 53) {
+        for (int x = 0; x < W; x += 79) {
+            unsigned char pixel[4];
+            glReadPixels(2 * x, 2 * y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            for (int c = 0; c < 4; c++) {
+                int delta = pixel[c] - input[y][x][c == 0 || c == 2 ? 2 - c : c];
+                assert(delta >= -1 && delta <= 1);
+            }
+        }
+    }
+    assert(glGetError() == GL_NO_ERROR);
+    scene_alpha = false;
+    glDeleteFramebuffers(1, &reader);
+    glDeleteTextures(3, (GLuint[]){src, target, mid});
 }
 
 static void check_scale(const char *name, bool hdr)
@@ -185,6 +249,59 @@ static void check_aa(const char *name, bool hdr)
     glDeleteTextures(4, (GLuint[]){src, dst, edges, weights});
 }
 
+/* The original scene pass writes RGBA into a corner. Green padding,
+   asymmetric red/blue rows and zero alpha expose crop, flip and alpha errors. */
+static void check_scene(bool smaa)
+{
+    enum { S = 12, C = 8, D = 16 };
+    unsigned char pixels[D][D][4];
+    unsigned char source[S][S][4] = {0};
+    for (int y = 0; y < S; y++) {
+        for (int x = 0; x < S; x++) {
+            bool pad = x >= C || y >= C;
+            source[y][x][pad ? 1 : y < C / 2 ? 0 : 2] = 255;
+            source[y][x][3] = pad ? 255 : 0;
+        }
+    }
+    GLuint src = texture(S, GL_RGBA8, GL_UNSIGNED_BYTE, source);
+    GLuint aa = texture(C, GL_RGBA8, GL_UNSIGNED_BYTE, NULL);
+    GLuint dst = texture(D, GL_RGBA8, GL_UNSIGNED_BYTE, NULL);
+    GLuint mid = texture(D, GL_RGBA8, GL_UNSIGNED_BYTE, NULL);
+    GLuint ana = texture(C + 2, GL_RGBA16F, GL_FLOAT, NULL);
+    if (smaa) {
+        GLuint edges = texture(C, GL_RG8, GL_UNSIGNED_BYTE, NULL);
+        GLuint weights = texture(C, GL_RGBA8, GL_UNSIGNED_BYTE, NULL);
+        draw("smaae", false, src, 0, edges, S, 0, C, C);
+        draw("smaawfast", false, edges, 0, weights, C, 0, C, C);
+        draw("smaab", false, src, weights, aa, S, 0, C, C);
+        glDeleteTextures(2, (GLuint[]){edges, weights});
+    } else {
+        draw("fxaac", false, src, 0, aa, S, 0, C, C);
+    }
+    scene_alpha = true;
+    const char *names[] = {"cas", "catroms", "sgsr", "sharp", "rcas"};
+    for (unsigned i = 0; i < sizeof(names) / sizeof(*names); i++) {
+        if (!strcmp(names[i], "rcas")) {
+            draw("easa", false, aa, 0, ana, C, 0, C, C + 2);
+            draw("easu", false, aa, ana, mid, C + 2, 0, C, D);
+            draw("rcas", false, mid, 0, dst, D, 0, D, D);
+        } else {
+            draw(names[i], false, aa, 0, dst, C, 0, C, D);
+        }
+        glReadPixels(0, 0, D, D, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        for (int y = 0; y < D; y++) {
+            for (int x = 0; x < D; x++) {
+                assert(!pixels[y][x][1] && !pixels[y][x][3]);
+                if (y < 2 || y >= D - 2) {
+                    assert(pixels[y][x][y < 2 ? 0 : 2] >= 253);
+                }
+            }
+        }
+    }
+    scene_alpha = false;
+    glDeleteTextures(5, (GLuint[]){src, aa, dst, mid, ana});
+}
+
 int main(void)
 {
     EGLDisplay display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL);
@@ -206,7 +323,17 @@ int main(void)
         check_aa("fxaa", hdr);
         check_aa("fxaac", hdr);
     }
-    eglTerminate(display);
+    check_bgra_scene();
+    check_scene(false);
+    check_scene(true);
+    glUseProgram(0);
+    glDeleteBuffers(1, &buffer);
+    glDeleteFramebuffers(1, &fb);
+    glDeleteVertexArrays(1, &vao);
+    assert(eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+    assert(eglDestroyContext(display, context));
+    assert(eglTerminate(display));
+    assert(eglReleaseThread());
     puts("Software upscale shader checks passed");
     return 0;
 }

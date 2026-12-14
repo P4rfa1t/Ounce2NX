@@ -136,6 +136,14 @@ void main()
     out_colour = vec4(c,
                       mix(mix(fa, ga, pp.x), mix(ja, ka, pp.x), pp.y));
 #else
-    out_colour = vec4(min(mx4, max(mn4, acc / max(accw, 1.0 / 65536.0))), 1.0);
+    float alpha = 1.0;
+    if (misc.w > 0.0) {
+        float a = mix(texelFetch(src, ivec2(x1, y1), 0).a,
+                      texelFetch(src, ivec2(x2, y1), 0).a, pp.x);
+        float b = mix(texelFetch(src, ivec2(x1, y2), 0).a,
+                      texelFetch(src, ivec2(x2, y2), 0).a, pp.x);
+        alpha = mix(a, b, pp.y);
+    }
+    out_colour = vec4(min(mx4, max(mn4, acc / max(accw, 1.0 / 65536.0))), alpha);
 #endif
 }
