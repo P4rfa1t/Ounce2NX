@@ -183,7 +183,7 @@ movie_vpx.o vdec_vpx.o: CFLAGS += -I$(VPX_DIR) -I$(VPX_DIR)/config
 -include $(VPX_OBJ:.o=.d)
 
 # deko3d 0.5.0's command buffer (third_party/deko3d, upstream's file) with
-# o2n-deko3d.patch applied here (its clear fix), built with the flags of
+# o2n-deko3d.patch applied here (clear, null targets and image writeback), built with the flags of
 # deko3d's release build. Linked ahead of -ldeko3d, it replaces the
 # library's dk_cmdbuf.o (it defines all of that member's symbols).
 DK_DIR      := $(TOPDIR)/../third_party/deko3d
@@ -224,11 +224,12 @@ endif
 # uam (make shader-tools) when it is built: the stock uam dual-issues
 # texture instructions as the second of a pair, which miscompiles
 # texture-heavy shaders (docs/building.md). The runtime turns the upscalers
-# off when built without it (O2N_UAM_PATCHED). The self-test and bench
-# shaders keep the stock uam they were checked with on the console.
+# off when built without it (O2N_UAM_PATCHED). The image-store tests also
+# use patched uam. Other tests and benchmarks keep the stock compiler.
 O2N_UAM := $(abspath $(TOPDIR)/../external/bin/o2n-uam)
 UAM := $(DEVKITPRO)/tools/bin/uam
 up%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
+imagestore%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
 # Which uam that is ("o2n" or "stock") stays in the file uam-kind, written
 # only when it changes. The upscaler shaders and nvn_upscale.o (the one user
 # of O2N_UAM_PATCHED) depend on it: Ounce2NX's uam built after a first make
@@ -242,7 +243,9 @@ $(info Ounce2NX's uam is not built (make shader-tools): this runtime keeps its p
 endif
 UP_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*.glsl)))
 UP_DKSH += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*_fsh.glsl)))
-$(UP_DKSH) nvn_upscale.o: uam-kind
+IMAGESTORE_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/imagestore*.glsl)))
+$(UP_DKSH) $(IMAGESTORE_DKSH) nvn_upscale.o: uam-kind
+$(UP_DKSH) $(IMAGESTORE_DKSH): $(wildcard $(O2N_UAM))
 # A tone-mapped variant's source: the pass's, with O2N_TM defined after
 # its #version line. Kept in the build folder.
 .PRECIOUS: %tm_fsh.glsl

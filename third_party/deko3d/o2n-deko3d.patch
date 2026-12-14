@@ -15,3 +15,28 @@
  		m_ctrlChunkFree = m_ctrlChunkCur;
  		m_ctrlChunkCur = nullptr;
  	}
+@@ -365,1 +371,24 @@
+ }
++
++extern "C" void o2n_dk_flush_graphics_image_stores(DkCmdBuf obj)
++{
++	// NVB197_INVALIDATE_SHADER_CACHES (0x021c) implicitly waits for idle.
++	// DATA (bit 4) and FLUSH_DATA (bit 2) write back shader stores.
++	constexpr uint16_t invalidateShaderCaches = 0x021c / 4;
++	CmdBufWriter w{obj};
++	w.reserveAdd(MakeInlineCmd(Subchannel3D, invalidateShaderCaches, 0x14));
++}
++
++extern "C" void o2n_dk_bind_attachmentless(DkCmdBuf obj)
++{
++	dkCmdBufBindRenderTargets(obj, nullptr, 0, nullptr);
++
++	// Canonical null RT0, matching NVK. Select one colour slot so the
++	// rasterizer can run with no attachments; its disabled format has no storage.
++	constexpr uint16_t colorTarget0 = 0x0800 / 4;
++	constexpr uint16_t colorTargetSelect = 0x121c / 4;
++	CmdBufWriter w{obj};
++	w.reserveAdd(MakeIncreasingCmd(Subchannel3D, colorTarget0,
++		0u, 0u, 64u, 0u, 0u, 0u, 1u, 0u, 0u),
++		MakeInlineCmd(Subchannel3D, colorTargetSelect, 1));
++}
