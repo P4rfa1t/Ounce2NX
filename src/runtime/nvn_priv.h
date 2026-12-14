@@ -627,6 +627,7 @@ typedef struct {
     uint32_t c0_rows[DkStage_MaxGraphics][16][4];
     uint8_t c0_valid[DkStage_MaxGraphics];
     uint32_t c0_base_instance;
+    bool c0_indirect;
     /* gpu_tiled_cache (nvn_dk.c tc_apply): the game's last tiled cache
        request (0 none yet, 1 enable, 2 disable), what the queue last sent the
        GPU (0 nothing, 1 enable, 2 disable), and the window (tc_gen) that was

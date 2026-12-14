@@ -2420,11 +2420,28 @@ static DkBufExtents c0_stage(DkCmdBuf cb, NvnReplayState *rs, uint32_t st, uint3
 /* Before a draw: the vertex stage's base instance word in the queue's block. */
 static void c0_base_instance(DkCmdBuf cb, NvnReplayState *rs, uint32_t base_instance)
 {
-    if (rs->c0_gpu && base_instance != rs->c0_base_instance) {
+    if (rs->c0_gpu && (rs->c0_indirect || base_instance != rs->c0_base_instance)) {
+        rs->c0_indirect = false;
         rs->c0_base_instance = base_instance;
         dkCmdBufPushConstants(cb, rs->c0_gpu + DkStage_Vertex * C0_GFX_SIZE, C0_GFX_SIZE,
                               C0_BASE_INSTANCE, 4, &base_instance);
     }
+}
+
+/* Indirect arguments can be written by GPU culling. The hardware draw reads
+   baseInstance itself, but a translated vertex program can also read the
+   driver's copy in c0. Serialize changes to this queue's shared vertex bank.
+   Never infer this word from the CPU's view of pending GPU writes. */
+static void c0_indirect_instance(DkCmdBuf cb, NvnReplayState *rs, DkGpuAddr args, bool indexed)
+{
+    if (!rs->c0_gpu) {
+        return;
+    }
+    DkGpuAddr dst = rs->c0_gpu + DkStage_Vertex * C0_GFX_SIZE + C0_BASE_INSTANCE;
+    dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+    dkCmdBufCopyBuffer(cb, args + (indexed ? 16 : 12), dst, 4);
+    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader);
+    rs->c0_indirect = true; /* force the next direct draw to restore even zero */
 }
 
 /* Before a compute dispatch of shader cs: the workgroup counts its bank 0
@@ -5358,6 +5375,9 @@ static void ring_submit(NvnQueueHost *q)
     dkQueueFlush(q->q);
     g_handoff_ticks += armGetSystemTick() - h0;
     g_handoff_n++;
+    /* Short lists can already be complete before the next game wait.
+       Check progress while the service still owns the submit. */
+    ts_poll();
     q->submits++;
     static bool error_logged;
     if (!q->in_error && dkQueueIsInErrorState(q->q)) {
@@ -5395,7 +5415,8 @@ typedef struct {
 static TsPending g_ts[TS_PENDING];
 static uint32_t g_ts_head, g_ts_tail; /* a ring; the tail is the oldest */
 static uint32_t g_ts_mode;            /* O2N_TS_* */
-static uint64_t g_ts_done, g_ts_lost, g_ts_nocpu;
+static uint64_t g_ts_done, g_ts_overflow, g_ts_nocpu, g_ts_cleared, g_ts_reused;
+static uint32_t g_ts_peak;
 
 void o2n_nvn_set_timestamps(uint32_t mode)
 {
@@ -5411,19 +5432,53 @@ uint32_t o2n_nvn_ts_mode(void)
 static bool fence_passed(DkFence *f);
 
 /* A report the GPU is about to write at gpu. */
-static void ts_note(const NvnQueueHost *q, uint64_t gpu)
+static void ts_note(const NvnQueueHost *q, uint64_t gpu, bool timestamp)
 {
     if (g_ts_mode != O2N_TS_NS || !gpu) {
         return;
     }
+    /* Retire every previous writer at record time. Waiting for its fence
+       here would allow a faster queue to publish and retire the newer
+       entry first, then the old queue could convert that word twice. */
+    for (uint32_t i = g_ts_tail; i != g_ts_head; i++) {
+        TsPending *old = &g_ts[i % TS_PENDING];
+        if (o2n_gpu_report_retire(&old->gpu, gpu)) {
+            g_ts_reused++;
+        }
+    }
+    while (g_ts_tail != g_ts_head && !g_ts[g_ts_tail % TS_PENDING].gpu) {
+        g_ts_tail++;
+    }
+    if (!timestamp) {
+        return;
+    }
+    if (g_ts_head - g_ts_tail >= TS_PENDING) {
+        ts_poll();
+        /* A blocked queue at the tail can pin holes from other queues.
+           Pack live entries in submission order before declaring overflow. */
+        uint32_t next = g_ts_tail;
+        for (uint32_t i = g_ts_tail; i != g_ts_head; i++) {
+            TsPending *old = &g_ts[i % TS_PENDING];
+            if (old->gpu) {
+                if (i != next) {
+                    g_ts[next % TS_PENDING] = *old;
+                }
+                next++;
+            }
+        }
+        g_ts_head = next;
+    }
     if (g_ts_head - g_ts_tail >= TS_PENDING) {
         /* The oldest is still not done (a stuck queue): it stays raw. */
         if (g_ts[g_ts_tail % TS_PENDING].gpu) {
-            g_ts_lost++;
+            g_ts_overflow++;
         }
         g_ts_tail++;
     }
     TsPending *e = &g_ts[g_ts_head++ % TS_PENDING];
+    if (g_ts_head - g_ts_tail > g_ts_peak) {
+        g_ts_peak = g_ts_head - g_ts_tail;
+    }
     e->gpu = gpu;
     e->fence = NULL;
     e->queue = (uint32_t)(q - g_nvn.queues);
@@ -5494,31 +5549,28 @@ static void ts_poll(void)
             blocked |= bit;
             continue;
         }
-        /* A later report to the same place that has landed too (in the same
-           submit, or a later one that is done) wrote over this one: only
-           that one is converted, or the value would be converted twice. */
-        bool over = false;
-        for (uint32_t j = i + 1; j != g_ts_head && !over; j++) {
-            const TsPending *l = &g_ts[j % TS_PENDING];
-            over = l->gpu == e->gpu && l->fence &&
-                   ((l->queue == e->queue && l->seq == e->seq) || ts_done(l));
-        }
-        if (over) {
-            e->gpu = 0;
-            continue;
-        }
         uint8_t *p = ts_cpu(e->gpu + 8);
         if (p) {
             /* The GPU wrote to memory: drop any cached copy before the read,
                and write the result back to memory for a reader that
                invalidates its cache. */
             armDCacheFlush(p, 8);
-            uint64_t t;
-            memcpy(&t, p, sizeof(t));
-            t = o2n_gpu_ticks_to_ns(t);
-            memcpy(p, &t, sizeof(t));
-            armDCacheFlush(p, 8);
-            g_ts_done++;
+            uint64_t ticks, ns;
+            memcpy(&ticks, p, sizeof(ticks));
+            /* GPU mappings can be uncached. Avoid exclusive RMW operations
+               on them. Recheck the aligned word just before publishing. */
+            if (!o2n_gpu_report_ns(ticks, &ns)) {
+                g_ts_cleared++;
+            } else if ((uintptr_t)p & 7u) {
+                g_ts_nocpu++;
+            } else if (o2n_gpu_report_check(ticks, __atomic_load_n((uint64_t *)p, __ATOMIC_ACQUIRE))
+                       != O2N_REPORT_READY) {
+                g_ts_reused++;
+            } else {
+                __atomic_store_n((uint64_t *)p, ns, __ATOMIC_RELEASE);
+                armDCacheFlush(p, 8);
+                g_ts_done++;
+            }
         } else {
             g_ts_nocpu++;
         }
@@ -10893,6 +10945,7 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
             break;
         }
         uint64_t a = r->indirect + (uint64_t)i * stride;
+        c0_indirect_instance(cb, &q->rs, a, idx);
         if (idx) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
         }
@@ -12700,6 +12753,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_DRAW_INDIRECT: {
         const RecDrawIndirect *r = pl;
         if (draw_ready(q, r->prim)) {
+            c0_indirect_instance(cb, rs, r->indirect, false);
             for (uint32_t c = 0, nc = FOLD_COPIES(rs); c < nc; c++) {
                 fold_copy(q, c);
                 dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, r->indirect);
@@ -12711,6 +12765,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDrawIndirect *r = pl;
         if (draw_ready(q, r->prim)) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
+            c0_indirect_instance(cb, rs, r->indirect, true);
             for (uint32_t c = 0, nc = FOLD_COPIES(rs); c < nc; c++) {
                 fold_copy(q, c);
                 dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, r->indirect);
@@ -13037,15 +13092,13 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         } else if (r->stage < 17) {
             wlog_buf(q, W_REPORT, r->addr, 16);
             dkCmdBufReportCounter(cb, (DkCounter)map[r->stage], r->addr);
-            if (r->stage == 0 || r->stage == 16) {
-                ts_note(q, r->addr);
-            }
+            ts_note(q, r->addr, r->stage == 0 || r->stage == 16);
         } else {
             ONCE("NVN: ReportCounter type %u is unknown; a timestamp is written instead",
                  r->stage);
             wlog_buf(q, W_REPORT, r->addr, 16);
             dkCmdBufReportCounter(cb, DkCounter_Timestamp, r->addr);
-            ts_note(q, r->addr);
+            ts_note(q, r->addr, true);
         }
         break;
     }
@@ -16199,16 +16252,18 @@ static void fp_window_log(void)
         memset(&g_vpw, 0, sizeof(g_vpw));
     }
     if (g_ts_mode == O2N_TS_NS) {
-        static uint64_t done0, lost0, nocpu0;
-        if (g_ts_done != done0 || g_ts_lost != lost0 || g_ts_nocpu != nocpu0) {
-            O2N_INFO("frame pacing: %lu GPU report timestamps given to the game in nanoseconds; "
-                     "left raw: %lu outside CPU memory, %lu not done in time",
-                     (unsigned long)(g_ts_done - done0), (unsigned long)(g_ts_nocpu - nocpu0),
-                     (unsigned long)(g_ts_lost - lost0));
-            done0 = g_ts_done;
-            lost0 = g_ts_lost;
-            nocpu0 = g_ts_nocpu;
-        }
+        static uint64_t done0, overflow0, nocpu0, cleared0, reused0;
+        O2N_INFO("frame pacing: %lu GPU report timestamps given to the game in nanoseconds; "
+                 "unaddressable %lu, cleared %lu, reused %lu, overflow %lu, peak ring %u/%u",
+                 (unsigned long)(g_ts_done - done0), (unsigned long)(g_ts_nocpu - nocpu0),
+                 (unsigned long)(g_ts_cleared - cleared0), (unsigned long)(g_ts_reused - reused0),
+                 (unsigned long)(g_ts_overflow - overflow0), g_ts_peak, TS_PENDING);
+        done0 = g_ts_done;
+        overflow0 = g_ts_overflow;
+        nocpu0 = g_ts_nocpu;
+        cleared0 = g_ts_cleared;
+        reused0 = g_ts_reused;
+        g_ts_peak = g_ts_head - g_ts_tail;
     }
     if (nvn_pgate_on()) {
         static uint64_t unshown0, dropped0;

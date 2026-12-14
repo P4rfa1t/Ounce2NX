@@ -239,3 +239,42 @@ static inline uint64_t o2n_gpu_ticks_to_ns(uint64_t t)
 {
     return t / 384u * 625u + t % 384u * 625u / 384u;
 }
+
+/* A cleared report may already belong to the next query. Never publish
+   zero over a GPU write arriving between the load and the store. */
+static inline bool o2n_gpu_report_ns(uint64_t ticks, uint64_t *out)
+{
+    if (!ticks) {
+        return false;
+    }
+    *out = o2n_gpu_ticks_to_ns(ticks);
+    return true;
+}
+
+/* The owner may reset a finished query before the service gets to it.
+   A changed word belongs to a new generation. Never retry a zero slot:
+   the next nonzero value could be an unrelated GPU report. */
+typedef enum {
+    O2N_REPORT_READY,
+    O2N_REPORT_CLEARED,
+    O2N_REPORT_REUSED
+} O2nReportState;
+
+static inline O2nReportState o2n_gpu_report_check(uint64_t sample, uint64_t current)
+{
+    if (sample != current) {
+        return O2N_REPORT_REUSED;
+    }
+    return sample ? O2N_REPORT_READY : O2N_REPORT_CLEARED;
+}
+
+/* Cancel a pending writer as soon as another queue records a replacement.
+   This also covers a counter of a different type reusing the report. */
+static inline bool o2n_gpu_report_retire(uint64_t *pending, uint64_t replacement)
+{
+    if (!replacement || *pending != replacement) {
+        return false;
+    }
+    *pending = 0;
+    return true;
+}
