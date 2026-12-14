@@ -87,6 +87,11 @@ static uint32_t e_ldr_off(unsigned rt, int off)
     return 0xF9400000u | ((uint32_t)(off / 8) << 10) | (REG_SP << 5) | rt;
 }
 
+static uint32_t e_str_off(unsigned rt, int off)
+{
+    return 0xF9000000u | ((uint32_t)(off / 8) << 10) | (REG_SP << 5) | rt;
+}
+
 static uint32_t e_ldr_post(unsigned rt, int off)
 {
     return 0xF8400400u | (((uint32_t)off & 0x1FFu) << 12) | (REG_SP << 5) | rt;
@@ -153,8 +158,8 @@ int o2n_rewrite_classify(uint32_t i, const O2nRewriteOptions *opt)
     if ((i & 0xFFFFFBE0u) == 0xDAC143E0u) { /* XPACI, XPACD */
         return O2N_SITE_NOP;
     }
-    if ((i & 0xFFE0FC00u) == 0x9AC03000u) { /* PACGA: result is data, not a pointer */
-        return O2N_SITE_UNSUPPORTED;
+    if ((i & 0xFFE0FC00u) == 0x9AC03000u) { /* PACGA */
+        return O2N_SITE_PACGA;
     }
     if ((i & 0xFF200400u) == 0xF8200400u) { /* LDRAA, LDRAB */
         return O2N_SITE_UNSUPPORTED;
@@ -271,6 +276,14 @@ static bool put_b(Asm *a, uint64_t target)
     }
     put(a, 0x14000000u | ((uint32_t)(d >> 2) & 0x3FFFFFFu));
     return true;
+}
+
+/* The absolute trampoline address is a nearby, aligned literal. */
+static void put_call_literal(Asm *a, unsigned rt, uint64_t literal)
+{
+    int64_t d = (int64_t)(literal - pc(a));
+    put(a, 0x58000000u | (((uint32_t)(d / 4) & 0x7FFFFu) << 5) | rt);
+    put(a, 0xD63F0000u | (rt << 5));
 }
 
 static void put_cbnz_w(Asm *a, unsigned rt, uint64_t target)
@@ -490,13 +503,37 @@ static bool emit_svc(Asm *a, uint32_t i, uint64_t ret, uint64_t gate)
 {
     unsigned imm = (i >> 5) & 0xFFFF;
     /* Literal first (8-byte aligned by the caller), code after it. */
+    uint64_t literal = pc(a);
     put(a, (uint32_t)gate);
     put(a, (uint32_t)(gate >> 32));
     put(a, e_stp_pre(29, 30, -16));
     put(a, e_movz(false, 16, imm));
-    put(a, 0x58000000u | ((((uint32_t)-4) & 0x7FFFFu) << 5) | 17); /* ldr x17, lit */
-    put(a, 0xD63F0000u | (17u << 5));                            /* blr x17 */
+    put_call_literal(a, 17, literal);
     put(a, e_ldp_post(29, 30, 16));
+    return put_b(a, ret);
+}
+
+static bool emit_pacga(Asm *a, uint32_t i, uint64_t ret, uint64_t trampoline)
+{
+    unsigned rd = i & 31, rn = (i >> 5) & 31, rm = (i >> 16) & 31;
+    uint64_t literal = pc(a);
+    put(a, (uint32_t)trampoline);
+    put(a, (uint32_t)(trampoline >> 32));
+
+    /* pacga_asm.s reads the operands at SP+16/+24 and returns the result
+     * at SP+16. Save IP0 and LR before using either, including as operands. */
+    put(a, e_stp_pre(16, 30, -32));
+    if (rm == REG_SP) {
+        put(a, e_str_off(rn, 16));
+        put(a, e_add_imm(16, REG_SP, 32));
+        put(a, e_str_off(16, 24));
+    } else {
+        put(a, e_stp_off(rn, rm, 16));
+    }
+    put_call_literal(a, 16, literal);
+    put(a, e_ldp_off(16, 30, 0));
+    put(a, e_ldr_off(rd, 16));
+    put(a, e_add_imm(REG_SP, REG_SP, 32));
     return put_b(a, ret);
 }
 
@@ -509,6 +546,11 @@ size_t o2n_rewrite_stub_words(uint32_t insn, const O2nRewriteOptions *opt)
         return 9 + 1; /* + alignment pad */
     case O2N_SITE_TICK:
         return 8;
+    case O2N_SITE_PACGA:
+        if ((insn & 31) == REG_ZR) {
+            return 0;
+        }
+        return (((insn >> 16) & 31) == REG_SP ? 12 : 10) + 1; /* + alignment pad */
     default:
         return 0;
     }
@@ -527,6 +569,17 @@ long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
         break;
     case O2N_SITE_TICK:
         ok = emit_tick(&a, insn, ret);
+        break;
+    case O2N_SITE_PACGA:
+        if ((insn & 31) == REG_ZR || !opt || !opt->pacga_entry) {
+            ok = false;
+            break;
+        }
+        if (pc(&a) & 7) {
+            put(&a, A64_UDF);
+        }
+        entry = (long)a.n + 2;
+        ok = emit_pacga(&a, insn, ret, opt->pacga_entry);
         break;
     case O2N_SITE_SVC:
         if (pc(&a) & 7) {
@@ -590,24 +643,30 @@ int o2n_rewrite_apply(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewr
         if (kind < 0) {
             continue;
         }
-        if (kind == O2N_SITE_RET_PAC || kind == O2N_SITE_NOP || kind == O2N_SITE_RCPC) {
+        if (kind == O2N_SITE_RET_PAC || kind == O2N_SITE_NOP || kind == O2N_SITE_RCPC ||
+            (kind == O2N_SITE_PACGA && (i & 31) == REG_ZR)) {
             t->text[k] = o2n_rewrite_inplace(i);
             continue;
         }
-        uint64_t site = t->text_addr + k * 4;
+        unsigned long long off = (unsigned long long)k * 4;
+        if (kind == O2N_SITE_PACGA && (!opt || !opt->pacga_entry)) {
+            o2n_snprintf(err, errsz, "PACGA trampoline unavailable at text+0x%llx", off);
+            return -1;
+        }
+        uint64_t site = t->text_addr + off;
         uint64_t stub = t->patch_addr + t->patch_used * 4;
         size_t used = 0;
         long entry = o2n_rewrite_emit(i, site, stub, opt, t->patch + t->patch_used,
                                       t->patch_cap - t->patch_used, &used);
         if (entry < 0) {
-            o2n_snprintf(err, errsz, "cannot emit stub for %08x at text+0x%zx (%s)", i, k * 4,
+            o2n_snprintf(err, errsz, "cannot emit stub for %08x at text+0x%llx (%s)", i, off,
                          t->patch_used + used > t->patch_cap ? "patch area full"
                                                              : "out of branch range");
             return -1;
         }
         int64_t d = (int64_t)(stub + (uint64_t)entry * 4 - site);
         if (!branch_ok(d, 25)) {
-            o2n_snprintf(err, errsz, "stub for text+0x%zx is out of branch range", k * 4);
+            o2n_snprintf(err, errsz, "stub for text+0x%llx is out of branch range", off);
             return -1;
         }
         t->text[k] = 0x14000000u | ((uint32_t)(d >> 2) & 0x3FFFFFFu);
@@ -619,8 +678,8 @@ int o2n_rewrite_apply(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewr
 
 const char *o2n_site_kind_name(int kind)
 {
-    static const char *const names[O2N_SITE_KINDS] = {"ret_pac", "nop", "rcpc",
-                                                      "lse",     "svc", "tick"};
+    static const char *const names[O2N_SITE_KINDS] = {"ret_pac", "nop", "rcpc", "lse",
+                                                      "svc", "tick", "pacga"};
     if (kind >= 0 && kind < O2N_SITE_KINDS) {
         return names[kind];
     }
