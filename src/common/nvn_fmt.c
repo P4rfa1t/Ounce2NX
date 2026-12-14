@@ -274,6 +274,9 @@ static const Info g_info[] = {
     {0x5C, 16384},                           /* QUEUE_CONTROL_MEMORY_DEFAULT_SIZE */
     {0x5D, 4096},                            /* QUEUE_CONTROL_MEMORY_GRANULARITY */
     {0x5F, 32},                              /* SEPARATE_SAMPLER_BINDINGS_PER_STAGE */
+    /* NVN2 clients round shader spans up with (size + a - 1) & -a.
+       Returning zero aliases all programs and can stall pool allocation. */
+    {0x67, DK_SHADER_CODE_ALIGNMENT},
     {0x6F, 256},                             /* (NVN2 item, unnamed here) */
     {0x7C, 64},                              /* (NVN2 item, unnamed here) */
 };
