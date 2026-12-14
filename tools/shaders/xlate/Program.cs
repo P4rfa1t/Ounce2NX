@@ -78,8 +78,34 @@ sealed class Accessor : IGpuAccessor
     // it), and the library takes points without one: a geometry shader that reads triangles then reads one
     // vertex of each, and a pass-through one (header bit 24: each primitive goes on unchanged, to the
     // viewports or layer it picks) draws a point at each triangle's first vertex. Job "gs_input" names it;
-    // without it a pass-through geometry shader takes triangles and any other points (unchanged). Other
-    // stages keep points, the library's default.
+    // otherwise recognize the three vertex fetches of an expanded triangle. Output
+    // topology alone is insufficient (a point sprite can also emit a strip).
+    static bool ReadsTriangle(byte[] code)
+    {
+        if (code.Length < 0x80 || (code[15] & 15) != 7) return false;
+        var indices = new HashSet<byte>();
+        var reads = new HashSet<byte>();
+        int info = -1, count = -1;
+        bool checksOne = false, checksTwo = false;
+        for (int i = 0x80; i + 16 <= code.Length; i += 16)
+        {
+            int op = BitConverter.ToUInt16(code, i) & 0xfff;
+            if (op == 0x923) indices.Add(code[i + 2]); // ISBERD destination
+            if (op == 0x321 && indices.Contains(code[i + 4])) reads.Add(code[i + 4]); // ALD.Rb
+            // S2R SR_INVOCATION_INFO, then PRMT extracts the vertex count byte.
+            if (op == 0x919 && code[i + 9] == 0x1d) info = code[i + 2];
+            if (op == 0x816 && code[i + 3] == info && BitConverter.ToUInt32(code, i + 4) == 0x7772)
+                count = code[i + 2];
+            if (op == 0x80c && code[i + 3] == count) // ISETP against the primitive vertex count
+            {
+                uint limit = BitConverter.ToUInt32(code, i + 4);
+                checksOne |= limit == 1;
+                checksTwo |= limit == 2;
+            }
+        }
+        return checksOne && checksTwo && indices.Count == 3 && reads.Count == 3;
+    }
+
     public static readonly string[] GsInputNames = { "points", "lines", "lines_adjacency", "triangles", "triangles_adjacency" };
     public InputTopology GsInput()
     {
@@ -90,7 +116,7 @@ sealed class Accessor : IGpuAccessor
             if (i < 0) throw new ArgumentException($"gs_input {(string)n}");
             return (InputTopology)i;
         }
-        return GsPassthrough ? InputTopology.Triangles : InputTopology.Points;
+        return GsPassthrough || ReadsTriangle(_code) ? InputTopology.Triangles : InputTopology.Points;
     }
     public bool GsPassthrough => (string)_job["stage"] == "gs" && _code.Length >= 4 && (BitConverter.ToUInt32(_code, 0) & (1u << 24)) != 0;
     // Job "gs_viewport_relative" (o2n_shbuild.py: NVN2 control section byte 0x5a): each viewport's copy of a
@@ -181,7 +207,7 @@ static class Program
     {
         if (args.Length == 1 && args[0] == "selftest")
         {
-            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run();
+            return GeometryInputTest.Run() | HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run();
         }
 
         bool glsl = args[0] == "glsl";
