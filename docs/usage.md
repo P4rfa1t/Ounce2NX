@@ -179,6 +179,11 @@ game's `profile.ini`; `<version>` is the dump's update number, such as
 | `shaders.pack` and its parts `shaders.1.pack`, `shaders.2.pack`, ... | `/switch/ounce2nx/games/<folder>/` |
 | `movies.pack` (if you made one) | `/switch/ounce2nx/games/<folder>/movies.pack` |
 
+The runtime can save `rewrite-plan.bin` in the game's folder on the SD card
+to speed up later starts. It checks the runtime build, module IDs, verified
+text and read-only segment hashes, and rewrite settings before reuse.
+You can delete this file to force a fresh scan.
+
 A pack built by the desktop app is in `packs/<folder>/` of the output folder
 you chose, or else in the game's work folder (the Shader pack step names
 it). Titles are in `titles/` of the output folder, or else `build/games/`.

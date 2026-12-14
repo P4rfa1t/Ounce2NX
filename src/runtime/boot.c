@@ -31,6 +31,7 @@
 #include "o2n/npdm.h"
 #include "o2n/nso.h"
 #include "o2n/rewrite.h"
+#include "o2n/rewrite_cache.h"
 #include "o2n/s2only.h"
 #include "o2n/nro.h"
 #include "o2n/pgate.h"
@@ -64,12 +65,13 @@ static void own_build_id(char *hex, size_t hexsz)
         while (k < sizeof(head) && p[k] == head[k]) {
             k++;
         }
-        if (k == sizeof(head) && hexsz > 2 * BUILD_ID_SHOWN) {
-            for (k = 0; k < BUILD_ID_SHOWN; k++) {
+        size_t bytes = hexsz >= 41 ? 20 : BUILD_ID_SHOWN;
+        if (k == sizeof(head) && hexsz > 2 * bytes) {
+            for (k = 0; k < bytes; k++) {
                 hex[2 * k]     = digits[p[16 + k] >> 4];
                 hex[2 * k + 1] = digits[p[16 + k] & 15];
             }
-            hex[2 * BUILD_ID_SHOWN] = 0;
+            hex[2 * bytes] = 0;
             return;
         }
     }
@@ -105,6 +107,34 @@ typedef struct {
 } Boot;
 
 static Boot g_b;
+static O2nRewriteCache g_plan;
+
+static unsigned long elapsed_ms(u64 start)
+{
+    return (unsigned long)(armTicksToNs(armGetSystemTick() - start) / 1000000);
+}
+
+static void save_plan(const char *path, const char *build)
+{
+    char tmp[O2N_PATH_MAX + 64];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (f) {
+        bool ok = o2n_plan_write(f, &g_plan, &g_b.lay, &g_b.opt, build);
+        long bytes = ftell(f);
+        if (fclose(f) == 0 && ok && bytes >= 0) {
+            /* Horizon may refuse to rename over an existing stale file. */
+            if (rename(tmp, path) == 0 || (remove(path) == 0 && rename(tmp, path) == 0)) {
+                O2N_INFO("rewrite cache: miss, saved (%u sites, %ld KiB)", g_plan.total,
+                         (bytes + 1023) / 1024);
+                return;
+            }
+        }
+        remove(tmp);
+    }
+    O2N_INFO("rewrite cache: miss, not saved (%u sites)", g_plan.total);
+}
+
 /* The probe veneers' entries: game.ini's probes, then its present gate at
    g_gate_slot, its scene GPU time hook at g_load_slot and its frame steps
    hook at g_steps_slot (O2N_PROBE_SLOTS: none). */
@@ -150,6 +180,7 @@ static uint8_t *read_file(const char *path, size_t *len, size_t limit)
 
 static void cleanup(void)
 {
+    o2n_plan_free(&g_plan);
     uint32_t rc;
     if (g_b.stack_mapped) {
         rc = svcUnmapMemory((void *)(uintptr_t)g_b.stack_dst, (void *)(uintptr_t)g_b.stack_src,
@@ -1440,17 +1471,42 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         if (lrc != 0) {
             FAIL("%s: %s", ml->name, perr);
         }
+        O2N_INFO("%-8s read+load %lu ms", ml->name, elapsed_ms(t0));
+        o2n_logfile_pump();
+    }
+
+    char plan_path[O2N_PATH_MAX + 32], runtime_id[41];
+    own_build_id(runtime_id, sizeof(runtime_id));
+    int plen = snprintf(plan_path, sizeof(plan_path), "%s/%s/rewrite-plan.bin", O2N_GAMES_DIR, game);
+    bool valid_path = plen > 0 && (size_t)plen < sizeof(plan_path);
+    const uint8_t *arena = (const uint8_t *)(uintptr_t)g_b.src;
+    u64 plan_start = armGetSystemTick();
+    FILE *cache = valid_path ? fopen(plan_path, "rb") : NULL;
+    bool hit = cache && o2n_plan_read(cache, &g_plan, &g_b.lay, arena, &g_b.opt, runtime_id);
+    if (cache) {
+        fclose(cache);
+    }
+    bool planned = hit || o2n_plan_scan(&g_plan, &g_b.lay, arena, &g_b.opt);
+    O2N_INFO("rewrite %s %lu ms", hit ? "cache-hit" : "scan", elapsed_ms(plan_start));
+    if (hit) {
+        O2N_INFO("rewrite cache: hit (%u sites)", g_plan.total);
+    } else if (planned && valid_path) {
+        u64 save_start = armGetSystemTick();
+        save_plan(plan_path, runtime_id);
+        O2N_INFO("rewrite cache write %lu ms", elapsed_ms(save_start));
+    } else {
+        O2N_INFO("rewrite cache: miss, %s", planned ? "invalid path" : "linear fallback");
+    }
+    for (uint32_t m = 0; m < g_b.lay.count; m++) {
+        O2nModuleLayout *ml = &g_b.lay.mod[m];
         char bid[33];
         o2n_build_id_hex(ml->hdr.module_id, bid);
-        O2nRewriteStats st;
-        o2n_rewrite_scan((const uint32_t *)(uintptr_t)(g_b.src + ml->offset),
-                         ml->hdr.seg[0].size / 4, &g_b.opt, &st);
+        O2nRewriteStats st = g_plan.mod[m].stats;
         O2N_INFO("%-8s build %s at +0x%08lx size 0x%08lx: ret_pac %u nop %u rcpc %u lse %u svc "
-                 "%u tick %u (read+load+scan %lu ms)",
+                 "%u tick %u",
                  ml->name, bid, (unsigned long)ml->offset, (unsigned long)ml->size,
                  st.sites[O2N_SITE_RET_PAC], st.sites[O2N_SITE_NOP], st.sites[O2N_SITE_RCPC],
-                 st.sites[O2N_SITE_LSE], st.sites[O2N_SITE_SVC], st.sites[O2N_SITE_TICK],
-                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+                 st.sites[O2N_SITE_LSE], st.sites[O2N_SITE_SVC], st.sites[O2N_SITE_TICK]);
         if (st.unsupported) {
             FAIL("%s: %u instruction(s) the rewriter cannot translate; first %08x at text+0x%x",
                  ml->name, st.unsupported, st.first_unsupported_insn, st.first_unsupported_off);
@@ -1531,8 +1587,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             t.text = (uint32_t *)(uintptr_t)(g_b.src + ml->offset);
             t.text_words = ml->hdr.seg[0].size / 4;
             t.text_addr = g_b.dst + ml->offset;
-            O2nRewriteStats st;
-            wrc = o2n_rewrite_apply(&t, &g_b.opt, &st, rerr, sizeof(rerr));
+            O2nRewritePlan *plan = &g_plan.mod[m];
+            wrc = o2n_rewrite_planned(&t, &g_b.opt, &plan->stats, planned ? plan->sites : NULL,
+                                      planned ? plan->count : t.text_words, rerr, sizeof(rerr));
             if (wrc != 0) {
                 char tmp[160];
                 snprintf(tmp, sizeof(tmp), "%s: %s", ml->name, rerr);
@@ -1792,6 +1849,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             rc = svcMapProcessCodeMemory(self, g_b.dst, g_b.src, g_b.lay.total_size);
         }
         virtmemUnlock();
+        o2n_plan_free(&g_plan);
         if (!g_b.dst) {
             FAIL("no free code region for 0x%lx bytes", (unsigned long)g_b.lay.total_size);
         }
