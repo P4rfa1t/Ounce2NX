@@ -37,6 +37,10 @@
       "id": "6f5c8745a605bd60",
       "what": "uam --o2n-id prints the source id",
       "rule": []
+    },
+    {
+      "id": "331437c36557c099",
+      "what": "Preserve early-return epilogues and signed constant products. Rebuild every module because optimization can introduce these multiplies."
     }
   ]
 }
