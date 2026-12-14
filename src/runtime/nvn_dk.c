@@ -10829,6 +10829,7 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
         const DkImageView *pc[8];
         bool has_depth;
         uint32_t n = rt_views(&back, cv, pc, &dv, &has_depth);
+        rs->attachmentless = !n && !has_depth;
         dkCmdBufBindRenderTargets(cb, pc, n, has_depth ? &dv : NULL);
     }
     /* No scissor set yet: deko3d's initial one, 0 to 0xFFFF (its queue
@@ -12343,6 +12344,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         bool has_depth;
         uint32_t n = rt_views(r, cv, pc, &dv, &has_depth);
         tc_flush(cb, rs);
+        rs->attachmentless = !n && !has_depth;
         dkCmdBufBindRenderTargets(cb, pc, n, has_depth ? &dv : NULL);
         rs->rt_layers = (uint16_t)rt_layers(r, cv, n, has_depth ? &dv : NULL);
         if (has_depth) {
@@ -13175,6 +13177,34 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
 }
 
+typedef struct {
+    NvnQueueHost *q;
+    O2nPendingRt pending;
+    uint64_t skipped;
+} ReplayWalk;
+
+static inline void replay_emit(void *ctx, uint32_t op, const void *pl, uint32_t size)
+{
+    ReplayWalk *w = ctx;
+    replay_rec(w->q, op, pl, size);
+}
+
+static inline void replay_defer(void *ctx, uint32_t op, const void *pl, uint32_t size)
+{
+    ReplayWalk *w = ctx;
+    bool rt = op == OP_RENDER_TARGETS;
+    const RecRenderTargets *r = pl;
+    bool valid = rt && size >= sizeof(*r);
+    const NvnReplayState *rs = &w->q->rs;
+    bool defer = rt && o2n_rt_defer((O2nRtPolicy){
+        .enabled = g_bind_cache, .tiled = g_tc_on,
+        .capture = (__atomic_load_n(&g_rx.bits, __ATOMIC_RELAXED) & ~RX_FR) || g_cs.armed,
+        .unshown = rs->unshown, .attachmentless = rs->attachmentless,
+        .fold_live = rs->fold_live, .gs_off = rs->gs_off,
+    }, valid);
+    o2n_rt_step(&w->pending, op, pl, size, defer, &w->skipped, replay_emit, w);
+}
+
 /* The records of the list at handle, replayed on queue q. A render
    condition holds only inside the game's lists: the runtime's own work on
    the queue between them (presenting) always draws. */
@@ -13184,7 +13214,9 @@ static __attribute__((noinline)) void replay_list(NvnQueueHost *q, uint64_t hand
     if (q->rs.cond_mode) {
         o2nCmdBufSetRenderCondition(q->cb, q->rs.cond_addr, q->rs.cond_mode);
     }
-    o2n_nvn_cmd_walk_inline(handle, replay_rec, q, w);
+    ReplayWalk walk = {.q = q};
+    o2n_nvn_cmd_walk_inline(handle, replay_defer, &walk, w);
+    o2n_rt_flush(&walk.pending, replay_emit, &walk);
     if (q->rs.cond_mode) {
         o2nCmdBufSetRenderCondition(q->cb, 0, 1);
     }
