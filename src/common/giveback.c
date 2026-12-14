@@ -3,6 +3,34 @@
 
 #include "o2n/giveback.h"
 
+/* Single-word publication, including in the exception path. Switch addresses
+   fit in 39 bits. Keep the start chunk, run length, kind and sequence stamp. */
+#define EVENTS 512
+static uint64_t history[EVENTS];
+static uint32_t sequence;
+
+void o2n_gb_event(uint64_t addr, uint64_t size, unsigned kind)
+{
+    uint32_t seq = __atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED);
+    uint64_t word = ((addr >> 16) & 0xffffff) | (((size >> 16) & 0xffffff) << 24) |
+                    ((uint64_t)kind << 48) | ((uint64_t)(seq / EVENTS) << 56);
+    __atomic_store_n(&history[seq % EVENTS], word, __ATOMIC_RELEASE);
+}
+
+unsigned o2n_gb_history(uint64_t addr, uint8_t *events, unsigned cap)
+{
+    uint32_t seq = __atomic_load_n(&sequence, __ATOMIC_ACQUIRE);
+    unsigned count = 0;
+    for (unsigned i = 0; i < EVENTS && count < cap; i++, seq--) {
+        uint64_t w = __atomic_load_n(&history[seq % EVENTS], __ATOMIC_ACQUIRE);
+        if ((uint8_t)(seq / EVENTS) == (w >> 56) &&
+            ((addr >> 16) & 0xffffff) - (w & 0xffffff) < ((w >> 24) & 0xffffff)) {
+            events[count++] = (uint8_t)(w >> 48);
+        }
+    }
+    return count;
+}
+
 size_t o2n_gb_words(uint64_t size)
 {
     return (size_t)(((size >> O2N_GB_SHIFT) + 63) / 64);
@@ -17,6 +45,8 @@ bool o2n_gb_init(O2nGiveback *g, uint64_t base, uint64_t size, uint64_t *bits)
     g->size = size;
     g->out = g->peak = g->given = g->taken = g->faults = g->reclaimed = 0;
     g->dropped = NULL;
+    g->removed = NULL;
+    g->materialize = NULL;
     g->drop_bytes = g->deferred = 0;
     g->fail_addr = 0;
     g->fail_rc = 0;
@@ -243,6 +273,7 @@ uint64_t o2n_gb_defer(O2nGiveback *g, const O2nGbLazyMap *plan)
     uint64_t size = plan->hi - plan->lo;
     uint64_t bytes = size - o2n_gb_out(g, plan->lo, size);
     add_out(g, bytes);
+    o2n_gb_event(plan->lo, size, O2N_GB_DEFER);
     while (a < b) {
         uint64_t next = (a | 63ull) + 1;
         uint64_t mask = (UINT64_MAX << (a % 64)) &
@@ -297,6 +328,7 @@ uint64_t o2n_gb_give(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
             if (ops->unmap(at, n << O2N_GB_SHIFT) == 0) {
                 set_bits(g, run, n);
                 note_drops(g, run, n, false);
+                o2n_gb_event(at, n << O2N_GB_SHIFT, O2N_GB_GIVE);
                 given += n << O2N_GB_SHIFT;
             }
             n = 0;
@@ -325,6 +357,7 @@ uint64_t o2n_gb_drop(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
             set_bits(g, run, n);
             if (ops->unmap(g->base + (run << O2N_GB_SHIFT), bytes) == 0) {
                 note_drops(g, run, n, true);
+                o2n_gb_event(g->base + (run << O2N_GB_SHIFT), bytes, O2N_GB_DROP);
                 dropped += bytes;
             } else {
                 clear_bits(g, run, n);
@@ -355,6 +388,14 @@ uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
     if (!ops || !span(g, addr, size, true, &a, &b)) {
         return 0;
     }
+    /* Includes the two surviving edges of a partial physical unmap.
+       Never issue a zero-fill map over a compressed payload. */
+    if (g->materialize) {
+        uint32_t rc = g->materialize(addr, size);
+        if (rc) {
+            return rc;
+        }
+    }
     uint64_t run = 0, n = 0;
     for (uint64_t i = a; i <= b; i++) {
         if (i < b && bit(g, i)) {
@@ -369,6 +410,7 @@ uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
             if (rc) {
                 return rc;
             }
+            o2n_gb_event(g->base + (run << O2N_GB_SHIFT), n << O2N_GB_SHIFT, O2N_GB_REMAP);
             __atomic_add_fetch(&g->taken, clear_bits(g, run, n), __ATOMIC_RELAXED);
             n = 0;
         }
@@ -395,6 +437,19 @@ O2nReclaimResult o2n_gb_reclaim(O2nGiveback *g, uint64_t addr, uint64_t size,
     if (ops->all_zero((const void *)(uintptr_t)addr, (size_t)size) != 1) {
         return ops->protect(addr, size, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_NOT_ZERO;
     }
+    O2nReclaimResult result = o2n_gb_publish(g, addr, size, ops);
+    if (result == O2N_RECLAIM_DONE) {
+        o2n_gb_event(addr, size, O2N_GB_ZERO);
+    }
+    return result;
+}
+
+/* Caller owns the paused, read-only span and has secured its contents. */
+O2nReclaimResult o2n_gb_publish(O2nGiveback *g, uint64_t addr, uint64_t size,
+                                const O2nReclaimOps *ops)
+{
+    uint64_t a = (addr - g->base) >> O2N_GB_SHIFT;
+    uint64_t b = a + (size >> O2N_GB_SHIFT);
     set_bits(g, a, b - a);
     if (ops->unmap(addr, size)) {
         clear_bits(g, a, b - a);
@@ -460,6 +515,9 @@ O2nGbUnmapResult o2n_gb_phys_unmap(O2nGiveback *g, O2nGbKeep *keep, uint64_t add
         lo = lo < addr ? addr : lo;
         result.removed += o2n_gb_forget(g, lo, hi - lo);
         o2n_gb_keep_forget(keep, g, lo, hi - lo);
+        if (g && g->removed) {
+            g->removed(lo, hi - lo);
+        }
         if (hi == end) {
             break;
         }
@@ -687,6 +745,7 @@ O2nReclaimResult o2n_gb_reclaim_kept(O2nGbKeep *k, O2nGiveback *g, const O2nGbKe
         return ops->protect(e->addr, e->size, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_FAILED;
     }
     if (k) {
+        o2n_gb_event(e->addr, e->size, O2N_GB_GIVE);
         map_bits(k->lost, g, e->addr, e->size, true);
     }
     return O2N_RECLAIM_DONE;

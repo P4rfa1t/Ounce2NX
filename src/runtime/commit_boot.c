@@ -12,6 +12,7 @@
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/gate.h"
+#include "o2n/zram.h"
 #include "o2n/loader.h"
 #include "o2n/log.h"
 #include "o2n/reclaim.h"
@@ -318,6 +319,24 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift)
     }
     if (side) {
         g_o2n_gate.lazy_side = side;
+        /* Keep the GPU/video offsets intact. Only the metadata is resident
+           at startup. The compressed store grows in independent slabs. */
+        /* Match giveback coverage through the side range. The fault
+           probe uses a private chunk there before any game map exists. */
+        uint64_t count = (base - alias) >> O2N_GB_SHIFT;
+        if (count > O2N_ZRAM_MAX) {
+            count = O2N_ZRAM_MAX;
+        }
+        uint64_t meta = (count * sizeof(O2nZramPage) + 4095) & ~4095ull;
+        uint64_t arena = reserve_side(side, alias, O2N_ZRAM_CAP + meta);
+        if (arena && meta && !o2n_commit_svc_map(arena + O2N_ZRAM_CAP, meta)) {
+            g_o2n_zram.arena = arena;
+            g_o2n_zram.base = alias;
+            g_o2n_zram.count = count;
+            g_o2n_zram.pages = (O2nZramPage *)(uintptr_t)(arena + O2N_ZRAM_CAP);
+            g_o2n_gate.hidden[g_o2n_gate.hidden_count++] =
+                (O2nGateModule){"zram", arena, side};
+        }
         O2N_INFO("lazy memory: side range 0x%lx+0x%lx kept for the runtime's own mappings",
                  (unsigned long)side, (unsigned long)side_size);
     }

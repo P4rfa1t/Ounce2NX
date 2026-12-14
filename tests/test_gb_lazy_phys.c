@@ -412,6 +412,14 @@ static uint32_t residency_query(uint64_t addr, uint64_t *end, bool *resident)
 
 int main(void)
 {
+    assert(o2n_gb_shortfall((O2nGbAttempt){0x10e0000, 24ull << 20}) == 0xce0000);
+    assert(!o2n_gb_shortfall((O2nGbAttempt){8ull << 20, 24ull << 20}));
+    assert(o2n_gb_shortfall((O2nGbAttempt){CHUNK, RESERVE}) == CHUNK + (4ull << 20));
+    uint8_t history[4];
+    o2n_gb_event(BASE, CHUNK * 2, O2N_GB_ZERO);
+    o2n_gb_event(BASE, CHUNK, O2N_GB_REMAP);
+    assert(o2n_gb_history(BASE, history, 4) == 2 && history[0] == O2N_GB_REMAP);
+    assert(o2n_gb_history(BASE + CHUNK, history, 4) == 1 && history[0] == O2N_GB_ZERO);
     uint64_t pages = 99;
     assert(o2n_gb_resident_pages(PAGE, 7 * PAGE, residency_query, &pages) && pages == 5);
     assert(!o2n_gb_resident_pages(1, PAGE, residency_query, &pages));

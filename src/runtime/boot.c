@@ -15,6 +15,7 @@
 #include "o2n/reclaim.h"
 #include "o2n/dump.h"
 #include "o2n/gate.h"
+#include "o2n/zram.h"
 #include "o2n/gamelog.h"
 #include "o2n/gfx.h"
 #include "o2n/hook.h"
@@ -2347,7 +2348,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
         if (!lazy) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");
-        } else if (!o2n_reclaim_own()) {
+        } else if (!o2n_reclaim_own() || !o2n_zram_boot()) {
             FAIL("%s", o2n_reclaim_boot_status());
         }
     } else {

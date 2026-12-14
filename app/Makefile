@@ -43,7 +43,7 @@ FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_Ki
 SHADERS     := ../src/runtime/shaders
 # libvpx's decoder subset, built below as a static library of its own.
 AVC_DIR     := $(TOPDIR)/../external/avc
-FRONT_LIBS  := -lo2nvpx -ldeko3d $(AVC_DIR)/lib/libavcodec.a $(AVC_DIR)/lib/libavutil.a -lm
+FRONT_LIBS  := -lo2nvpx -ldeko3d -llz4 $(AVC_DIR)/lib/libavcodec.a $(AVC_DIR)/lib/libavutil.a -lm
 else
 $(error FRONT must be game; the settings app is scripts/build-settings.sh)
 endif
@@ -158,8 +158,10 @@ $(OFILES_SRC): $(HFILES_BIN)
 # builder in romfs.o calls newlib, but only on the launcher thread at boot;
 # its span lookup runs on game threads.
 GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o \
-                    commit.o giveback.o nvn_cmd.o s2only.o gamelog.o zerofill.o pacga.o \
-                    video_mem.o
+                    commit.o giveback.o zram_pool.o zram_fault.o codec.o nvn_cmd.o s2only.o \
+                    gamelog.o zerofill.o pacga.o video_mem.o
+# Rebuild existing checkouts where the raw decoder previously allowed SIMD.
+codec.o: $(TOPDIR)/Makefile
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 pacga.o: CFLAGS += -std=c11 -ffixed-x18
 # The NVN entry points (nvn.o, with the format table) run on game threads too,

@@ -16,6 +16,8 @@
 #include "o2n/giveback.h"
 #include "o2n/log.h"
 #include "o2n/util.h"
+#include "o2n/zram.h"
+#include "o2n/reclaim.h"
 
 alignas(16) u8 __nx_exception_stack[0x8000];
 u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
@@ -57,6 +59,61 @@ static const char *ec_name(uint32_t ec)
         return "brk";
     default:
         return "other";
+    }
+}
+
+/* First crash only. Never materialize an absent chunk, wait on an owner,
+   follow untrusted pointers recursively or read across a region boundary. */
+static void record_dump(unsigned reg, uint64_t addr)
+{
+    O2nGiveback *g = &g_o2n_gb;
+    if (!g->bits || (addr & 7) || g->size < 64 || addr - g->base > g->size - 64 ||
+        (g_o2n_zram.arena && addr + 64 > g_o2n_zram.arena)) {
+        return;
+    }
+    uint8_t events[8] = {0};
+    unsigned count = o2n_gb_history(addr, events, 8);
+    O2N_ERR("  x%u candidate %lx out %u reused %u recent %u newest first %u %u %u %u %u %u %u %u",
+            reg, (unsigned long)addr, o2n_gb_is_out(g, addr),
+            o2n_gb_kept_reused(&g_o2n_gb_keep, g, addr, 1), count, events[0], events[1],
+            events[2], events[3], events[4], events[5], events[6], events[7]);
+    if (!o2n_pause_try()) {
+        return;
+    }
+    uint64_t none = 0;
+    if (!__atomic_compare_exchange_n(&g_o2n_phys_owner, &none, UINT64_MAX, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        o2n_pause_unlock();
+        return;
+    }
+    bool pinned = o2n_zram_pinned(&g_o2n_zram, addr);
+    bool compressed = o2n_zram_out(&g_o2n_zram, addr);
+    unsigned long words[10];
+    unsigned n = 0;
+    if (!compressed && !__atomic_exchange_n(&g_o2n_gb_gpu_unmap, 1, __ATOMIC_ACQUIRE)) {
+        MemoryInfo mi;
+        u32 pi;
+        if (!svcQueryMemory(&mi, &pi, addr) && mi.type == 5 && !mi.attr && (mi.perm & Perm_R) &&
+            mi.addr <= addr && mi.size >= 64 && addr - mi.addr <= mi.size - 64) {
+            n = addr - mi.addr >= 16 ? 10 : 8;
+            const volatile u64 *p = (const volatile u64 *)(uintptr_t)(addr - (n - 8) * 8);
+            for (unsigned i = 0; i < n; i++) {
+                words[i] = p[i];
+            }
+        }
+        __atomic_store_n(&g_o2n_gb_gpu_unmap, 0, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_o2n_phys_owner, 0, __ATOMIC_RELEASE);
+    o2n_pause_unlock();
+    O2N_ERR("  zram %u pinned %u words %u", compressed, pinned, n);
+    if (n == 10) {
+        O2N_ERR("  preceding %016lx %016lx", words[0], words[1]);
+    }
+    if (n) {
+        for (unsigned i = n - 8; i < n; i += 4) {
+            O2N_ERR("  record %016lx %016lx %016lx %016lx",
+                    words[i], words[i + 1], words[i + 2], words[i + 3]);
+        }
     }
 }
 
@@ -105,6 +162,16 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
     }
 
     if (n == 0) {
+        if (ec == 0x24 && ctx->error_desc == 0x101 && ctx->far.x < 0x1000) {
+            uint64_t base = ctx->cpu_gprs[25].x, offset = ctx->cpu_gprs[26].x;
+            O2N_ERR("  history 1 defer 2 give 3 drop 4 zero 5 compress 6 restore 7 remap");
+            if (offset && offset <= UINT64_MAX - base) {
+                record_dump(25, base + offset);
+            }
+            record_dump(25, base);
+            record_dump(24, ctx->cpu_gprs[24].x);
+            record_dump(19, ctx->cpu_gprs[19].x);
+        }
         for (int r = 0; r < 28; r += 4) {
             O2N_ERR("  x%-2d %016lx %016lx %016lx %016lx", r, (unsigned long)ctx->cpu_gprs[r].x,
                     (unsigned long)ctx->cpu_gprs[r + 1].x, (unsigned long)ctx->cpu_gprs[r + 2].x,

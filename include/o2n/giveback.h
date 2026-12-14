@@ -69,6 +69,9 @@ typedef struct {
     uint64_t deferred; /* newly allocated bytes whose backing was deferred */
     uint64_t fail_addr; /* first fault remap handed to the crash handler */
     uint32_t fail_rc;
+    /* Optional compressed backing. Called only under the physical owner. */
+    uint32_t (*materialize)(uint64_t addr, uint64_t size);
+    void (*removed)(uint64_t addr, uint64_t size);
 } O2nGiveback;
 
 /* The exception entry (src/runtime/commit_asm.s) reads these offsets. */
@@ -88,7 +91,18 @@ typedef struct {
     int (*all_zero)(const void *p, size_t n);
 } O2nGbOps;
 
+/* Publish a validated read-only span with rollback on unmap failure. */
+O2nReclaimResult o2n_gb_publish(O2nGiveback *g, uint64_t addr, uint64_t size,
+                                const O2nReclaimOps *ops);
+
 /* Words of bitmap for size bytes. */
+enum {
+    O2N_GB_DEFER = 1, O2N_GB_GIVE, O2N_GB_DROP, O2N_GB_ZERO,
+    O2N_GB_COMPRESS, O2N_GB_RESTORE, O2N_GB_REMAP
+};
+void o2n_gb_event(uint64_t addr, uint64_t size, unsigned kind);
+unsigned o2n_gb_history(uint64_t addr, uint8_t *events, unsigned cap);
+
 size_t o2n_gb_words(uint64_t size);
 
 /* Covers [base, base + size) (both chunk aligned, size not 0) with bits, which
@@ -288,6 +302,7 @@ O2nReclaimResult o2n_gb_reclaim_kept(O2nGbKeep *k, O2nGiveback *g, const O2nGbKe
    a reclaim takes it with the game paused only if it is free (trylock: false
    if not), so neither waits for the other long. */
 extern O2nGbKeep g_o2n_gb_keep;
+extern uint32_t g_o2n_gb_gpu_unmap;
 bool o2n_nvn_kept_trylock(void);
 void o2n_nvn_kept_unlock(void);
 /* A reclaim gave back n bytes of it (counted for the status line). */
@@ -295,6 +310,19 @@ void o2n_nvn_kept_given(uint64_t n);
 
 /* Serialized against the game's physical map/unmap and the fault entry.
    One attempt, with no reclaim wait while holding the mapping lock. */
+typedef struct {
+    uint64_t need, available;
+} O2nGbAttempt;
+
+static inline uint64_t o2n_gb_shortfall(O2nGbAttempt a)
+{
+    /* Need is bounded by the size of the alias region. */
+    uint64_t required = a.need + O2N_GB_FAULT_RESERVE;
+    return required > a.available ? required - a.available + (4ull << 20) : 0;
+}
+
+uint32_t o2n_gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snapshot,
+                             uint64_t deadline);
 uint32_t o2n_gate_gb_back(uint64_t addr, uint64_t size);
 /* Sets the give-back up over the alias region if it is not yet (the first
    GPU-only pool does it otherwise). False if it cannot. Launcher or NVN

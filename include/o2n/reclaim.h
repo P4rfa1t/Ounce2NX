@@ -50,6 +50,11 @@ static inline bool o2n_reclaim_probe_matches(const O2nReclaimProbe *p, uint64_t 
    reclaim mark (and the last pass is not too recent). */
 void o2n_reclaim_tick(void);
 
+/* Absolute system ticks. A busy supervisor is observed, never joined. */
+void o2n_reclaim_note_image(uint64_t addr, uint64_t size, uint32_t serial);
+uint32_t o2n_reclaim_generation(void);
+uint64_t o2n_reclaim_emergency(uint64_t want, uint64_t deadline, bool *busy);
+
 /* A failed allocation can use finalized data after a complete zero-page scan
    even when that scan found some, but fewer than the target bytes. */
 static inline bool o2n_reclaim_kept_needed(bool failed, bool stopped, uint64_t got,

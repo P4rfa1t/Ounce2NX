@@ -3581,7 +3581,21 @@ static uint64_t g_gb_lost_bits[(GB_MAX_ALIAS >> O2N_GB_SHIFT) / 64]; /* O2nGbKee
 static bool g_gb_up, g_gb_tried;
 uint8_t g_nvn_gb_test, g_nvn_force_noimage;
 static uint32_t g_gb_pools, g_gb_take_fail;
-static const O2nGbOps k_gb_ops = {o2n_commit_svc_unmap, o2n_commit_svc_map, o2n_safe_all_zero};
+/* Serialize only the physical unmap against an exceptional record snapshot.
+   Never wait for a crashed thread. A lost race simply retains the pages. */
+uint32_t g_o2n_gb_gpu_unmap;
+
+static uint32_t gpu_unmap(uint64_t addr, uint64_t size)
+{
+    if (__atomic_exchange_n(&g_o2n_gb_gpu_unmap, 1, __ATOMIC_ACQUIRE)) {
+        return O2N_COMMIT_RC_LIMIT;
+    }
+    uint32_t rc = o2n_commit_svc_unmap(addr, size);
+    __atomic_store_n(&g_o2n_gb_gpu_unmap, 0, __ATOMIC_RELEASE);
+    return rc;
+}
+
+static const O2nGbOps k_gb_ops = {gpu_unmap, o2n_commit_svc_map, o2n_safe_all_zero};
 
 bool o2n_nvn_own_images(void)
 {
@@ -3642,6 +3656,7 @@ static bool gb_pool(const NvnPoolHost *h)
 static bool gb_own_on(void);
 static bool g_range_pending;
 static uint64_t range_reclaim(uint64_t addr, uint64_t size, bool urgent, bool oom);
+static uint64_t range_reclaim_until(uint64_t addr, uint64_t size, bool urgent, bool oom, u64 deadline);
 static void pool_lifecycle_snapshot(const char *reason);
 static void pool_publish_block(uint32_t slot, NvnPoolHost *h, DkMemBlock mb, uint32_t flags);
 
@@ -3695,17 +3710,60 @@ static uint64_t gb_need(uint64_t addr, uint64_t size)
    reclaim makes room, or wait briefly for another thread to free memory. */
 static uint32_t gb_back_wait(uint64_t addr, uint64_t size, uint32_t tries)
 {
-    uint32_t rc = 0;
-    for (uint32_t i = 0; i < tries; i++) {
-        rc = o2n_gate_gb_back(addr, size);
-        if (!rc || !o2n_commit_rc_waits(rc) || i + 1 == tries) {
+    const u64 start = armGetSystemTick(), deadline = start + 19200 * 55;
+    uint32_t rc = 0, calls = 0, passes = 0, waits = 0, first = 0;
+    O2nGbAttempt a = {0}, last = {0};
+    uint64_t cpu = 0, gpu = 0;
+    while (calls < tries && (!calls || armGetSystemTick() < deadline)) {
+        uint32_t generation = o2n_reclaim_generation();
+        calls++;
+        rc = o2n_gate_gb_attempt(addr, size, &a, deadline);
+        if (!rc) {
             break;
         }
-        if ((!i && range_reclaim(addr, size, true, true)) ||
-            o2n_reclaim_now(gb_need(addr, size) + (32ull << 20), i != 0)) {
-            continue;
+        if (!first) {
+            first = rc;
+            O2N_INFO("NVN: backing 0x%lx size %lu need %lu free %lu reserve %lu rc 0x%x",
+                     (unsigned long)addr, (unsigned long)size, (unsigned long)a.need,
+                     (unsigned long)a.available, (unsigned long)O2N_GB_FAULT_RESERVE, rc);
         }
-        svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
+        last = a;
+        if (!o2n_commit_rc_waits(rc) || calls == tries || armGetSystemTick() >= deadline) {
+            break;
+        }
+        /* The gate released the physical owner. Only local service work here,
+           never wait for a supervisor ticket or a fence inside a pause. */
+        if (calls == 1 && (gpu = range_reclaim_until(addr, size, true, true, deadline))) {
+            continue; /* resample the holes and actual free bytes */
+        }
+        uint64_t want = o2n_gb_shortfall(a);
+        bool busy = false;
+        if (passes < 2 && want && armGetSystemTick() < deadline) {
+            u64 until = armGetSystemTick() + 19200 * 23;
+            uint64_t got = o2n_reclaim_emergency(want, until < deadline ? until : deadline, &busy);
+            cpu += got;
+            passes += !busy;
+            if (got) {
+                continue;
+            }
+        }
+        /* Don't spin on an empty scan. A batch completion wakes a busy
+           observer early, even if the supervisor is waiting for this queue. */
+        waits++;
+        u64 until = armGetSystemTick() + 19200 * 5;
+        while (armGetSystemTick() + 9600 < deadline && armGetSystemTick() < until &&
+               (!busy || generation == o2n_reclaim_generation())) {
+            svcSleepThread(500000);
+        }
+    }
+    if (first) {
+        O2N_INFO("NVN: backing retry 0x%lx size %lu need %lu free %lu reserve %lu shortfall %lu "
+                 "first 0x%x rc 0x%x attempts %u passes %u waits %u CPU %lu GPU %lu time %lu us",
+                 (unsigned long)addr, (unsigned long)size, (unsigned long)last.need,
+                 (unsigned long)last.available, (unsigned long)O2N_GB_FAULT_RESERVE,
+                 (unsigned long)o2n_gb_shortfall(last), first, rc, calls, passes, waits,
+                 (unsigned long)cpu, (unsigned long)gpu,
+                 (unsigned long)(armTicksToNs(armGetSystemTick() - start) / 1000));
     }
     return rc;
 }
@@ -4643,7 +4701,9 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size, bool cut,
     DkMemBlock mb = NULL;
     bool image = false, committed = false;
     for (uint32_t attempt = 0; attempt < 2; attempt++) {
-        if (attempt && !range_reclaim(addr, hi - lo, true, true)) {
+        /* A failed backing already exhausted its bounded emergency path.
+           Retry here only for a block creation failure after backing. */
+        if (attempt && (!committed || !range_reclaim(addr, hi - lo, true, true))) {
             break;
         }
         uint64_t before = armGetSystemTick();
@@ -4715,6 +4775,9 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size, bool cut,
     e->gpu = dkMemBlockGetGpuAddr(mb);
     e->image = image;
     e->disp_only = display;
+    if (!display && (h->flags & NVN_POOL_COMPRESSIBLE)) {
+        o2n_reclaim_note_image(base + lo, hi - lo, h->serial);
+    }
     e->keep_data = display;
     e->texture_class = coalesced ? texture_class : 0;
     if (h->range_gb) {
@@ -5606,7 +5669,7 @@ static void pool_lifecycle_texture_end(const NvnTexHost *t)
 
 /* Service thread between replays. Batch a fence round across eligible pools.
    A timed-out or faulted queue leaves every candidate mapped for a later pass. */
-static uint64_t range_sweep(O2nNvnRangeBounds protect, RangeIdle *idle)
+static uint64_t range_sweep(O2nNvnRangeBounds protect, RangeIdle *idle, u64 deadline)
 {
     if (!g_range_pending) {
         return 0;
@@ -5636,8 +5699,8 @@ static uint64_t range_sweep(O2nNvnRangeBounds protect, RangeIdle *idle)
                 continue;
             }
             g_range_pending = true;
-            if (!range_wait_idle(idle)) {
-                return 0;
+            if ((deadline && armGetSystemTick() >= deadline) || !range_wait_idle(idle)) {
+                return got;
             }
             (void)o2n_spanset_remove(&g_nvn_gpu_spans, e->gpu, slot);
             o2n_spin_lock(&g_nvn.lock);
@@ -5756,11 +5819,15 @@ typedef struct {
     uint64_t now;
     uint32_t frames;
     bool urgent, force_all;
+    u64 deadline;
 } RangeEvict;
 
 static bool range_drop_kept(uint32_t slot, void *arg)
 {
     const RangeEvict *ctx = arg;
+    if (ctx->deadline && armGetSystemTick() >= ctx->deadline) {
+        return false;
+    }
     const NvnTexHost *t = nvn_tex_host(slot);
     if (!t || !t->range_ref ||
         (!ctx->force_all && !o2n_nvn_range_keep_expired(ctx->urgent, ctx->frames, t->fini_frame,
@@ -5792,7 +5859,7 @@ static bool range_drop_kept(uint32_t slot, void *arg)
 }
 
 static void range_evict_kept(O2nNvnRangeBounds protect, bool urgent, bool force_all,
-                            RangeIdle *idle)
+                            RangeIdle *idle, u64 deadline)
 {
     /* Fences only cover submitted work. Give queued NVN calls a chance to
        replay before dropping the images they may still name. */
@@ -5806,6 +5873,7 @@ static void range_evict_kept(O2nNvnRangeBounds protect, bool urgent, bool force_
         .frames = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED),
         .urgent = urgent,
         .force_all = force_all,
+        .deadline = deadline,
     };
     uint32_t n = o2n_tex_keep_drop(&g_tex_keep, range_drop_kept, &ctx);
     if (n) {
@@ -5816,6 +5884,11 @@ static void range_evict_kept(O2nNvnRangeBounds protect, bool urgent, bool force_
 
 static uint64_t range_reclaim(uint64_t addr, uint64_t size, bool urgent, bool oom)
 {
+    return range_reclaim_until(addr, size, urgent, oom, 0);
+}
+
+static uint64_t range_reclaim_until(uint64_t addr, uint64_t size, bool urgent, bool oom, u64 deadline)
+{
     if (urgent) {
         pool_premap_evict_all();
     }
@@ -5824,11 +5897,11 @@ static uint64_t range_reclaim(uint64_t addr, uint64_t size, bool urgent, bool oo
     }
     O2nNvnRangeBounds protect = {addr, addr + size};
     RangeIdle idle = RANGE_IDLE_UNCHECKED;
-    range_evict_kept(protect, urgent, false, &idle);
-    uint64_t got = range_sweep(protect, &idle);
-    if (oom && !got) {
-        range_evict_kept(protect, true, true, &idle);
-        got = range_sweep(protect, &idle);
+    range_evict_kept(protect, urgent, false, &idle, deadline);
+    uint64_t got = range_sweep(protect, &idle, deadline);
+    if (oom && !got && (!deadline || armGetSystemTick() < deadline)) {
+        range_evict_kept(protect, true, true, &idle, deadline);
+        got = range_sweep(protect, &idle, deadline);
     }
     return got;
 }

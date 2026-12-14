@@ -1,0 +1,411 @@
+/* gcc -std=c11 -Wall -Wextra -Werror -Iinclude tests/test_zram_pool.c \
+   src/common/{zram_pool,giveback,codec,util}.c -llz4 -o /tmp/test_zram */
+#include "o2n/zram.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#define C O2N_GB_CHUNK
+#define N 128
+#define BASE ((uint64_t)(uintptr_t)heap)
+#define ARENA ((uint64_t)(uintptr_t)storage)
+static _Alignas(65536) unsigned char heap[N][65536];
+static _Alignas(4096) unsigned char storage[32 * O2N_ZRAM_SLAB];
+static O2nZram z;
+static O2nZramPage pages[N];
+static uint64_t bits[N / 64];
+static O2nGiveback g;
+static bool ro, race, late_write, map_fail, unmap_fail, slab_fail, slab_unmap_fail;
+static uint32_t mapped, restores;
+static unsigned char expected[65536];
+
+static uint32_t map(uint64_t a, uint64_t n)
+{
+    if (a >= ARENA && a < ARENA + sizeof(storage)) {
+        assert(n == O2N_ZRAM_SLAB);
+        if (slab_fail) {
+            return 1;
+        }
+        if (late_write) {
+            assert(ro);
+            heap[0][C - 1] ^= 1;
+        }
+        mapped++;
+    } else {
+        assert(a >= BASE && a < BASE + sizeof(heap) && n == C);
+        if (map_fail) {
+            return 1;
+        }
+        restores++;
+        memset((void *)(uintptr_t)a, 0, n);
+    }
+    return 0;
+}
+
+static uint32_t unmap(uint64_t a, uint64_t n)
+{
+    if (a >= ARENA && a < ARENA + sizeof(storage)) {
+        assert(mapped && n == O2N_ZRAM_SLAB);
+        if (slab_unmap_fail) {
+            return 1;
+        }
+        mapped--;
+    } else {
+        assert(a >= BASE && a < BASE + sizeof(heap));
+        if (unmap_fail) {
+            return 1;
+        }
+        ro = false;
+    }
+    memset((void *)(uintptr_t)a, 0xcd, n);
+    return 0;
+}
+
+static bool plain(uint64_t a, uint64_t n)
+{
+    return a >= BASE && a + n <= BASE + sizeof(heap) && !ro;
+}
+
+static uint32_t protect(uint64_t a, uint64_t n, bool writable)
+{
+    assert(ro == writable && n == C);
+    if (race && !writable) {
+        ((unsigned char *)(uintptr_t)a)[27] ^= 1;
+    }
+    ro = !writable;
+    return 0;
+}
+
+static int zero(const void *p, size_t n)
+{
+    const unsigned char *b = p;
+    assert(ro);
+    for (size_t i = 0; i < n; i++) {
+        if (b[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void removed(uint64_t a, uint64_t n)
+{
+    o2n_zram_remove(&z, a, n);
+}
+
+static uint32_t query(uint64_t a, uint64_t *end, bool *resident)
+{
+    *end = (a & ~(C - 1)) + C;
+    *resident = !o2n_gb_is_out(&g, a);
+    return 0;
+}
+
+static const O2nReclaimOps ops = {plain, protect, unmap, zero};
+static const O2nGbOps gb_ops = {unmap, map, zero};
+static uint16_t now;
+
+static uint32_t back(uint64_t a, bool fault)
+{
+    return o2n_zram_restore(&z, a, now, fault);
+}
+
+static uint32_t materialize(uint64_t a, uint64_t n)
+{
+    return o2n_zram_back(&z, &g, a, n, back);
+}
+
+static void fault_in(uint64_t a)
+{
+    assert(o2n_gb_is_out(&g, a) && !back(a, true));
+    assert(o2n_gb_forget(&g, a, C) == C);
+    g.taken += C;
+}
+
+static void discard(uint64_t a, uint64_t n)
+{
+    assert(!o2n_gb_phys_unmap(&g, NULL, a, n, &gb_ops, query).rc);
+}
+
+static void empty(void)
+{
+    assert(!ro && !mapped && !z.chunks && !z.payload && !z.slabs && !g.out);
+    for (unsigned i = 0; i < O2N_ZRAM_CAP / O2N_ZRAM_SLAB; i++) {
+        assert(!z.used[i] && !z.mapped[i]);
+    }
+}
+
+static void pattern(unsigned seed, unsigned random_bytes)
+{
+    unsigned r = seed;
+    for (unsigned i = 0; i < C; i++) {
+        r = r * 1664525u + 1013904223u;
+        expected[i] = i < random_bytes ? r >> 24 :
+                      (seed & 1) ? (i % 4096 == 32 ? seed : 0) : (i % 128) ^ (i >> 12);
+    }
+}
+
+static void save(unsigned i)
+{
+    uint64_t a = BASE + i * C;
+    o2n_zram_track(&z, a, C);
+    memcpy(heap[i], expected, C);
+    assert(o2n_zram_save(&z, &g, a, now, &ops) == O2N_RECLAIM_DONE);
+    assert(o2n_zram_out(&z, a) && pages[i].bytes <= O2N_ZRAM_LIMIT);
+    assert(o2n_gb_is_out(&g, a) && !ro);
+}
+
+static void failures(void)
+{
+    pattern(42, 65536);
+    memcpy(heap[0], expected, C);
+    assert(o2n_zram_save(&z, &g, BASE, now, &ops) == O2N_RECLAIM_BUSY);
+    o2n_zram_track(&z, BASE, C);
+    assert(o2n_zram_save(&z, &g, BASE, now, &ops) == O2N_RECLAIM_NOT_ZERO);
+    assert(!memcmp(heap[0], expected, C) && z.skips == 1);
+    empty();
+    now += 60;
+    pattern(4, 0);
+    memcpy(heap[0], expected, C);
+    race = true;
+    assert(o2n_zram_save(&z, &g, BASE, now, &ops) == O2N_RECLAIM_NOT_ZERO);
+    race = false;
+    assert(z.races == 1 && heap[0][27] == (expected[27] ^ 1));
+    assert(!o2n_zram_eligible(&z, BASE, now + 29));
+    empty();
+    now += 60;
+    slab_fail = true;
+    assert(o2n_zram_save(&z, &g, BASE, now, &ops) == O2N_RECLAIM_NOT_ZERO);
+    slab_fail = false;
+    empty();
+    now += 120;
+    unmap_fail = true;
+    assert(o2n_zram_save(&z, &g, BASE, now, &ops) == O2N_RECLAIM_FAILED);
+    unmap_fail = false;
+    empty();
+    now += 240;
+    late_write = true;
+    unsigned char tail = heap[0][C - 1];
+    assert(o2n_zram_save(&z, &g, BASE, now, &ops) == O2N_RECLAIM_NOT_ZERO);
+    assert(z.races == 2 && heap[0][C - 1] == (tail ^ 1));
+    late_write = false;
+    empty();
+    now += 480;
+    save(0);
+    map_fail = true;
+    assert(back(BASE, true) && o2n_zram_out(&z, BASE));
+    map_fail = false;
+    uint16_t bytes = pages[0].bytes;
+    pages[0].bytes = 1;
+    assert(back(BASE, true) && o2n_zram_out(&z, BASE));
+    pages[0].bytes = bytes;
+    pages[0].tag ^= 1;
+    assert(back(BASE, true) && o2n_zram_out(&z, BASE));
+    pages[0].tag ^= 1;
+    fault_in(BASE);
+    assert(!memcmp(heap[0], expected, C));
+    discard(BASE, C);
+    empty();
+}
+
+static void ranges(void)
+{
+    /* A mostly random prefix with a compressible tail is just over the cap. */
+    pattern(7, 49 * 1024);
+    memcpy(heap[0], expected, C);
+    o2n_zram_track(&z, BASE, C);
+    assert(o2n_zram_save(&z, &g, BASE, now, &ops) == O2N_RECLAIM_NOT_ZERO);
+    assert(z.skips == 2 && !memcmp(heap[0], expected, C));
+    discard(BASE, C);
+    empty();
+    pattern(7, 0);
+    for (unsigned i = 0; i < 3; i++) { /* pool, DSP and SVC subranges */
+        save(i);
+        uint64_t a = BASE + i * C, start = a + 123 + i;
+        o2n_zram_pin(&z, start, 1);
+        assert(!o2n_gb_back(&g, start, 1, &gb_ops));
+        assert(!memcmp(heap[i], expected, C) && !o2n_gb_is_out(&g, a));
+        assert(!o2n_zram_eligible(&z, a, now + 1000));
+        discard(a, C);
+    }
+    save(0);
+    save(1);
+    save(2);
+    uint32_t before = restores;
+    map_fail = true;
+    assert(o2n_gb_phys_unmap(&g, NULL, BASE + 4096, 3 * C - 8192, &gb_ops, query).rc);
+    assert(z.chunks == 3 && g.out == 3 * C);
+    map_fail = false;
+    discard(BASE + 4096, 3 * C - 8192);
+    assert(restores == before + 2 && !memcmp(heap[0], expected, 4096));
+    assert(!memcmp(heap[2] + C - 4096, expected + C - 4096, 4096));
+    discard(BASE, 3 * C);
+    empty();
+    o2n_zram_track(&z, BASE, C);
+    memset(heap[0], 0, C);
+    assert(o2n_zram_save(&z, &g, BASE, now, &ops) == O2N_RECLAIM_DONE);
+    assert(!z.chunks && !z.slabs && o2n_gb_is_out(&g, BASE));
+    discard(BASE, C);
+    empty();
+}
+
+static uint32_t injected, waits;
+static bool owner;
+
+static uint32_t pool_back(uint64_t a, bool fault)
+{
+    assert(owner && !fault);
+    return a == BASE + C && injected ? injected : back(a, fault);
+}
+
+uint32_t o2n_zram_before(uint64_t a, uint64_t n)
+{
+    assert(!owner);
+    owner = true;
+    o2n_zram_pin(&z, a, n);
+    uint32_t rc = o2n_zram_back(&z, &g, a, n, pool_back);
+    owner = false;
+    return rc;
+}
+
+static void pool_wait(uint32_t rc)
+{
+    assert(!owner && rc == injected && g.out == C && z.chunks == 1);
+    waits++;
+    if (injected == O2N_COMMIT_RC_LIMIT) {
+        injected = 0;
+    }
+}
+
+static void pool_retry(void)
+{
+    pattern(17, 0);
+    save(0);
+    save(1);
+    uint32_t before = restores, retries;
+    injected = UINT32_MAX;
+    assert(o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries) == injected);
+    assert(!waits && !retries && restores == before + 1);
+    injected = O2N_COMMIT_RC_NOMEM;
+    assert(o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries) == injected);
+    assert(waits == O2N_COMMIT_OOM_TRIES && retries == waits);
+    injected = O2N_COMMIT_RC_LIMIT;
+    assert(!o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries));
+    assert(retries == 1 && restores == before + 2);
+    assert(!memcmp(heap[0], expected, C) && !memcmp(heap[1], expected, C));
+    assert(!o2n_zram_eligible(&z, BASE + C, now + 1000));
+    discard(BASE, 2 * C);
+    empty();
+}
+
+static bool timeout(uint64_t end)
+{
+    static uint64_t calls;
+    return end && ++calls >= end;
+}
+
+static void compact_test(void)
+{
+    pattern(17, 0);
+    for (unsigned i = 0; i < 72; i++) {
+        save(i);
+    }
+    O2nZramStats s = o2n_zram_stats(&z);
+    assert(s.used_slots == 72 && s.sparse25 == 1 && s.sparse50 == 1);
+    assert(s.holes == 56 * 4096 && s.align_waste == 72 * 4096 - z.payload);
+    assert(!o2n_zram_compact(&z, 1, timeout, 0)); /* first slab full */
+    for (unsigned i = 0; i < 8; i++) {
+        discard(BASE + i * C, C);
+    }
+    uint64_t payload = z.payload;
+    assert(!o2n_zram_compact(&z, 1, timeout, 5));
+    slab_unmap_fail = true;
+    assert(!o2n_zram_compact(&z, 1, timeout, 0));
+    slab_unmap_fail = false;
+    assert(z.payload == payload && z.used[0] == (UINT64_MAX << 8) && z.used[1] == 255);
+    assert(o2n_zram_compact(&z, 1, timeout, 0) == O2N_ZRAM_SLAB);
+    assert(z.compacted_slabs == 1 && z.moved_chunks == 8 && z.compacted_bytes == O2N_ZRAM_SLAB);
+    assert(z.used[0] == UINT64_MAX && !z.mapped[1] && !z.used[1] && z.payload == payload);
+    for (unsigned i = 8; i < 72; i++) {
+        uint64_t a = BASE + i * C;
+        if (i == 64) {
+            pages[i].tag ^= 1;
+            assert(back(a, true) && o2n_zram_out(&z, a));
+            pages[i].tag ^= 1;
+        }
+        fault_in(a);
+        assert(!memcmp(heap[i], expected, C));
+        discard(a, C);
+    }
+    empty();
+}
+
+static void reject_test(void)
+{
+    const unsigned delays[] = {60, 300, 1800, 1800};
+    uint64_t repeats = z.repeats, hits = z.cooldown_hits;
+    pattern(99, C);
+    memcpy(heap[0], expected, C);
+    o2n_zram_track(&z, BASE, C);
+    now = 65520;
+    for (unsigned i = 0; i < 4; i++) {
+        assert(o2n_zram_save(&z, &g, BASE, now, &ops) == O2N_RECLAIM_NOT_ZERO);
+        assert(!pages[0].heat && !o2n_zram_eligible(&z, BASE, now + delays[i] - 1));
+        now += delays[i];
+        assert(o2n_zram_eligible(&z, BASE, now));
+    }
+    assert(z.repeats == repeats + 3 && z.cooldown_hits == hits + 4);
+    pattern(17, 0);
+    save(0);
+    fault_in(BASE);
+    now += 30;
+    pattern(99, C);
+    memcpy(heap[0], expected, C);
+    assert(o2n_zram_save(&z, &g, BASE, now, &ops) == O2N_RECLAIM_NOT_ZERO);
+    assert(z.repeats == repeats + 3 && o2n_zram_eligible(&z, BASE, now + 60));
+    discard(BASE, C);
+    empty();
+}
+
+int main(void)
+{
+    z = (O2nZram){.base = BASE, .arena = ARENA, .pages = pages, .count = N,
+                  .map = map, .unmap = unmap};
+    assert(o2n_gb_init(&g, BASE, sizeof(heap), bits));
+    g.removed = removed;
+    g.materialize = materialize;
+    failures();
+    ranges();
+    pool_retry();
+    reject_test();
+    compact_test();
+    now = 65520;
+    for (unsigned j = 0; j < 5; j++) {
+        save(0);
+        fault_in(BASE);
+        uint16_t delay = 30u << j;
+        assert(!o2n_zram_eligible(&z, BASE, now + delay - 1));
+        now += delay;
+        assert(o2n_zram_eligible(&z, BASE, now));
+    }
+    discard(BASE, C);
+    for (unsigned round = 0; round < 40; round++) {
+        for (unsigned i = 0; i < N; i++) {
+            pattern(round * N + i + 1, (i % 12) * 4096);
+            save(i);
+        }
+        assert(mapped > 1 && z.slabs == mapped * O2N_ZRAM_SLAB);
+        for (unsigned j = 0; j < N; j++) {
+            unsigned i = (j * 73) % N;
+            uint64_t a = BASE + i * C;
+            if (j % 5) {
+                fault_in(a);
+                pattern(round * N + i + 1, (i % 12) * 4096);
+                assert(!memcmp(heap[i], expected, C));
+            }
+            discard(a, C);
+        }
+        empty();
+    }
+    puts("zram: 5120 stress cycles, rollback, pins, partial unmap and cooldown passed");
+    return 0;
+}

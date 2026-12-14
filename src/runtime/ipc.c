@@ -1,4 +1,7 @@
 #include "o2n/ipc.h"
+#ifdef __SWITCH__
+#include "o2n/zram.h"
+#endif
 
 #include "o2n/config.h"
 #include "o2n/iface.h"
@@ -1631,6 +1634,13 @@ static bool stage_prepare(AudStage *s, O2nIpcCall *c)
                 ((base | len) & 4095) || len < (32ull << 20) || g_uncommitted(base, len) <= AUD_STAGE_SIZE) {
                 continue;
             }
+#ifdef __SWITCH__
+            /* Pin the entire guest source even when staging submits only
+               compact slices to the DSP. Deferred zero pages stay lazy. */
+            if (o2n_zram_before(base, len)) {
+                return false;
+            }
+#endif
             s->data = g_stage_alloc(AUD_STAGE_SIZE);
             if (!s->data) {
                 return true;
@@ -1819,6 +1829,10 @@ static void aud_pools(const AudUpdate *u, uint64_t addr, uint64_t size)
                  u->c->handle, index, (unsigned long long)base, (unsigned long long)len,
                  (unsigned long long)backed, (unsigned long long)before, (unsigned long long)after, rc);
         aud_track_backing(u->c->handle, index, base, len, backed);
+        if (rc) {
+            u->c->aud_refused = true;
+            return;
+        }
     }
 }
 

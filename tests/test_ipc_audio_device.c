@@ -244,6 +244,10 @@ static void audio_update(uint32_t state, uint32_t consumed, uint32_t result, uin
     uint32_t revision = o2n_rd32(update_in);
     begin(&call, UNRELATED, msg, sizeof(msg));
     assert(call.aud_in == (uintptr_t)update_in);
+    assert(call.aud_refused == (remaining != 0));
+    if (call.aud_refused) {
+        assert(local(&call, msg, sizeof(msg)) && call.local_kernel_rc == 0xd001);
+    }
     assert(call.aud_out == (out_size ? (uintptr_t)update_out : 0));
     assert(o2n_rd32(update_in) == (revision == REv_AT ? REV_AT : revision));
     o2n_wr32(update_out + 0x40, state);

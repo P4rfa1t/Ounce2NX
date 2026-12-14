@@ -121,6 +121,8 @@ PARTS = [
      "https://ffmpeg.org/releases/ffmpeg-7.1.3.tar.xz", ("runtime",),
      {"ffmpeg-lgpl.txt": LIC + "ffmpeg-lgpl.txt", "build-avc.sh": "scripts/build-avc.sh"},
      "Use scripts/build-avc.sh and the runtime sources to rebuild and relink the decoder."),
+    ("LZ4", "pacman:switch-lz4", "BSD-2-Clause", "https://github.com/lz4/lz4", ("runtime",),
+     {"lz4-library.txt": LIC + "lz4-library.txt"}, ""),
     ("libvpx (VP8 and VP9 decoders)", "v1.17.0", "BSD-3-Clause, with Google's patent grant",
      "https://chromium.googlesource.com/webm/libvpx", ("runtime",),
      {"libvpx.txt": "third_party/libvpx/LICENSE", "libvpx-PATENTS.txt": "third_party/libvpx/PATENTS",
@@ -246,6 +248,7 @@ BUILDS = ("settings", "runtime", "tools", "gui", "appimage", "zbic", "windows-mi
 # The libraries the runtime links (app/build/game/o2n-game.map): each one a
 # part above.
 RUNTIME_LIBS = {
+    "liblz4.a": "LZ4",
     "libavcodec.a": "FFmpeg", "libavutil.a": "FFmpeg",
     "libo2nvpx.a": "libvpx", "libdeko3d.a": "deko3d", "libnx.a": "libnx",
     "libg.a": "newlib", "libc.a": "newlib", "libm.a": "newlib", "libsysbase.a": "newlib",

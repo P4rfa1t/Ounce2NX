@@ -490,8 +490,18 @@ __wrap___libnx_exception_entry:
     lsr     x6, x6, x8
     tbz     x6, #0, 96f
     ldr     x0, [sp, #0x60]
-    mov     x1, #0x10000
-    svc     #0x2C                   /* MapPhysicalMemory(chunk, 64 KiB): clears x8..x17 */
+    /* Kernel stack has only 0x140 bytes. One exception at a time owns
+       this private stack. Preserve the platform register and entry LR. */
+    mov     x2, sp
+    adrp    x3, g_o2n_fault_stack
+    add     x3, x3, :lo12:g_o2n_fault_stack
+    add     sp, x3, #4, lsl #12
+    stp     x2, x18, [sp, #-32]!
+    str     x30, [sp, #16]
+    bl      o2n_zram_fault
+    ldr     x30, [sp, #16]
+    ldp     x2, x18, [sp]
+    mov     sp, x2
     cbz     w0, 95f
     ldp     x5, x6, [sp, #0x70]
     cbz     x6, 98f

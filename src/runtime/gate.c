@@ -4,6 +4,7 @@
  */
 
 #include "o2n/gate.h"
+#include "o2n/zram.h"
 
 #include <switch/types.h>
 #include <switch/kernel/svc.h>
@@ -175,6 +176,11 @@ static void forget_thread(uint32_t handle)
         __atomic_compare_exchange_n(&g_threads[i], &h, 0, false, __ATOMIC_ACQ_REL,
                                     __ATOMIC_RELAXED);
     }
+}
+
+bool o2n_gate_threads_complete(void)
+{
+    return !__atomic_load_n(&g_threads_full, __ATOMIC_ACQUIRE);
 }
 
 uint32_t o2n_gate_threads(uint32_t *out, uint32_t max)
@@ -578,7 +584,8 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
     uint64_t v;
     switch (id) {
     case 3: /* AliasRegionSize */
-        v = (g->lazy_side ? g->lazy_side : g->lazy_base) - g->lazy_alias;
+        v = (g_o2n_zram.arena ? g_o2n_zram.arena :
+             (g->lazy_side ? g->lazy_side : g->lazy_base)) - g->lazy_alias;
         break;
     case 4: /* HeapRegionAddress */
         v = g->lazy_base;
@@ -710,6 +717,9 @@ static const LazyArg k_lazy_args[] = {
     {0x1C, 0, -1, 4},     /* WaitProcessWideKeyAtomic(addr, key, tag, timeout) */
     {0x1C, 1, -1, 4},
     {0x1D, 0, -1, 4},     /* SignalProcessWideKey(key, count) */
+    {0x1F, 1, -1, 12},    /* ConnectToNamedPort(-, name) */
+    {0x26, 1, 2, 1},      /* Break(reason, buffer, size) */
+    {0x27, 0, 1, 1},      /* OutputDebugString */
     {0x2B, 0, 1, 1},      /* FlushDataCache(addr, size) */
     {0x33, 0, -1, 0x320}, /* GetThreadContext3(out, thread) */
     {0x34, 0, -1, 4},     /* WaitForAddress(addr, type, value, timeout) */
@@ -752,6 +762,22 @@ static void phys_unlock(void)
     __atomic_store_n(&g_o2n_phys_owner, 0, __ATOMIC_RELEASE);
 }
 
+/* If a live thread loses its last tracked handle we cannot pause it for
+   restore. Drain before the close, while the handle is still usable.
+   This is rare (normal closes follow a successful join). */
+static uint32_t drain_zram(void)
+{
+    O2nZram *z = &g_o2n_zram;
+    if (!z->arena) {
+        return 0;
+    }
+    phys_lock();
+    z->disabled = true;
+    uint32_t rc = o2n_zram_materialize(z->base, z->arena - z->base);
+    phys_unlock();
+    return rc;
+}
+
 static bool own_process(uint32_t handle)
 {
     uint64_t pid, self;
@@ -760,17 +786,59 @@ static bool own_process(uint32_t handle)
             R_SUCCEEDED(svcGetProcessId(&self, CUR_PROCESS_HANDLE)) && pid == self);
 }
 
+/* Pin even before the first eviction. No deferred zero pages are
+   committed merely because an NVN pool was declared. */
+uint32_t o2n_zram_before(uint64_t addr, uint64_t size)
+{
+    O2nZram *z = &g_o2n_zram;
+    if (!z->arena || !size || addr >= z->arena || size > UINT64_MAX - addr ||
+        addr + size <= z->base) {
+        return 0;
+    }
+    phys_lock();
+    o2n_zram_pin(z, addr, size);
+    uint32_t rc = o2n_zram_materialize(addr, size);
+    phys_unlock();
+    return rc;
+}
+
 uint32_t o2n_gate_gb_back(uint64_t addr, uint64_t size)
+{
+    return o2n_gate_gb_attempt(addr, size, NULL, 0);
+}
+
+uint32_t o2n_gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snapshot,
+                             uint64_t deadline)
 {
     if (!size || size > UINT64_MAX - addr ||
         !__atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED)) {
         return 0;
     }
-    phys_lock();
+    if (!deadline) {
+        phys_lock();
+    } else {
+        uint64_t none = 0;
+        while (!__atomic_compare_exchange_n(&g_o2n_phys_owner, &none, tls_base(), true,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            if (armGetSystemTick() >= deadline) {
+                uint64_t first = addr & ~(O2N_GB_CHUNK - 1);
+                uint64_t end = (addr + size + O2N_GB_CHUNK - 1) & ~(O2N_GB_CHUNK - 1);
+                snapshot->need = o2n_gb_out(&g_o2n_gb, first, end - first);
+                snapshot->available = phys_free();
+                return O2N_COMMIT_RC_LIMIT;
+            }
+            none = 0;
+            svcSleepThread(100000);
+        }
+    }
     uint64_t lo = addr & ~(O2N_GB_CHUNK - 1);
     uint64_t last = (addr + size - 1) | (O2N_GB_CHUNK - 1);
     uint64_t need = o2n_gb_out(&g_o2n_gb, lo, last == UINT64_MAX ? last - lo : last + 1 - lo);
     uint64_t free = need ? phys_free() : 0;
+    if (snapshot) {
+        snapshot->need = need;
+        snapshot->available = free;
+    }
     uint32_t rc = O2N_COMMIT_RC_LIMIT;
     if (o2n_gb_phys_fits(free, need)) {
         rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gate_gb_ops);
@@ -787,7 +855,10 @@ static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
     if (!size || !__atomic_load_n(&g_o2n_gb.bits, __ATOMIC_ACQUIRE)) {
         return 0;
     }
-    uint32_t rc = o2n_gate_gb_back(addr, size);
+    uint32_t rc = o2n_zram_before(addr, size);
+    if (!rc) {
+        rc = o2n_gate_gb_back(addr, size);
+    }
     for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES; t++) {
         __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_o2n_commit.oom_waits, 1, __ATOMIC_RELAXED);
@@ -872,18 +943,22 @@ static bool own_inside(uint64_t v)
    of the game's own memory in the words of [addr, addr + size) (a small
    buffer or the message) is mapped again first, as the reclaim leaves those
    spans alone while the request is in flight. */
-static void own_pointers(uint64_t addr, uint64_t size, uint32_t svc)
+static uint32_t own_pointers(uint64_t addr, uint64_t size, uint32_t svc)
 {
     if (!__atomic_load_n(&g_o2n_gb.own, __ATOMIC_ACQUIRE) || !size ||
         size > INFLIGHT_SCAN_MAX || (addr & 7) || !o2n_gate_readable(addr, size)) {
-        return;
+        return 0;
     }
     for (uint64_t p = addr; p + 8 <= addr + size; p += 8) {
         uint64_t v = o2n_rd64((const void *)(uintptr_t)p);
         if (own_inside(v)) {
-            (void)gb_ahead(v & ~0xFFFull, INFLIGHT_POINTER_SPAN, svc);
+            uint32_t rc = gb_ahead(v & ~0xFFFull, INFLIGHT_POINTER_SPAN, svc);
+            if (rc) {
+                return rc;
+            }
         }
     }
+    return 0;
 }
 
 static void lazy_ipc_range(void *ctx, uint64_t addr, uint64_t size)
@@ -893,7 +968,7 @@ static void lazy_ipc_range(void *ctx, uint64_t addr, uint64_t size)
         ipc->rc = lazy_map(addr, size, ipc->svc);
     }
     if (!ipc->rc) {
-        own_pointers(addr, size, ipc->svc);
+        ipc->rc = own_pointers(addr, size, ipc->svc);
     }
 }
 
@@ -911,9 +986,11 @@ static uint32_t lazy_ipc(uint32_t svc, const void *msg, size_t cap, bool user_bu
             return RC_INVALID_CURRENT_MEMORY;
         }
     }
-    o2n_ipc_buffers(msg, cap, lazy_ipc_range, &ctx);
+    if (o2n_ipc_buffers(msg, cap, lazy_ipc_range, &ctx) < 0 && g_o2n_zram.map) {
+        return RC_INVALID_CURRENT_MEMORY;
+    }
     if (!ctx.rc) {
-        own_pointers((uint64_t)(uintptr_t)msg, cap < INFLIGHT_SCAN_MAX ? cap : INFLIGHT_SCAN_MAX,
+        ctx.rc = own_pointers((uint64_t)(uintptr_t)msg, cap < INFLIGHT_SCAN_MAX ? cap : INFLIGHT_SCAN_MAX,
                      svc);
     }
     return ctx.rc;
@@ -1255,6 +1332,9 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
     const bool valid_size = size && !(size & (O2N_COMMIT_PAGE - 1));
     const bool valid_region = end > addr && (!have_alias ||
         (addr >= alias && addr - alias < alias_size && size <= alias_size - (addr - alias)));
+    if (g_o2n_zram.arena && addr < g_o2n_gate.lazy_side && end > g_o2n_zram.arena) {
+        return RC_INVALID_MEMORY_REGION;
+    }
     if (n == 0x2D) {
         if (!aligned_addr) {
             return KERNELRESULT(InvalidAddress);
@@ -1302,7 +1382,10 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
         if (!o2n_gb_phys_fits(free, need)) {
             return O2N_COMMIT_RC_LIMIT;
         }
-        rc = o2n_commit_svc_map(lo, hi - lo);
+        rc = o2n_zram_materialize(lo, hi - lo);
+        if (!rc) {
+            rc = o2n_commit_svc_map(lo, hi - lo);
+        }
         if (!rc) {
             uint64_t backed = o2n_gb_forget(&g_o2n_gb, lo, hi - lo);
             __atomic_add_fetch(&g_o2n_gb.taken, backed, __ATOMIC_RELAXED);
@@ -1331,6 +1414,7 @@ static uint32_t phys_try(uint32_t n, const uint64_t *in, PhysChange *change, uin
     *change = (PhysChange){0};
     uint32_t rc = phys_attempt(n, in, change);
     if (!rc && n == 0x2C) {
+        o2n_zram_track(&g_o2n_zram, in[0], in[1]);
         *now = __atomic_add_fetch(&p->mapped, change->changed, __ATOMIC_RELAXED);
         if (*now > __atomic_load_n(&p->peak, __ATOMIC_RELAXED)) {
             __atomic_store_n(&p->peak, *now, __ATOMIC_RELAXED);
@@ -1801,6 +1885,11 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
     case 0x76: { /* QueryProcessMemory */
         bool own = n == 0x06 || own_process((uint32_t)in[2]);
         if (own) {
+            uint32_t rc = o2n_zram_before(in[n == 0x06 ? 2 : 3], 1);
+            if (rc) {
+                r[0] = rc;
+                break;
+            }
             phys_lock();
         }
         o2n_svc_invoke(r, n);
@@ -1821,11 +1910,55 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         o2n_gate_park();
     }
     case 0x08: { /* CreateThread */
+        /* MapMemory stack sources are pinned by lazy_args. For a direct
+           alias-region SP the SVC supplies no length. Walk down through
+           contiguous logical backing, including any out chunks. */
+        uint64_t top = in[3], low = top;
+        if (top > g_o2n_zram.base && top <= g_o2n_zram.arena) {
+            while (low > g_o2n_zram.base) {
+                MemoryInfo mi;
+                uint32_t pi;
+                uint32_t rc = svcQueryMemory(&mi, &pi, low - 1);
+                if (rc) {
+                    r[0] = rc;
+                    return;
+                }
+                if (mi.type == MemType_Heap) {
+                    low = mi.addr;
+                } else if (mi.type == MemType_Unmapped && o2n_gb_is_out(&g_o2n_gb, low - 1)) {
+                    low = (low - 1) & ~(O2N_GB_CHUNK - 1);
+                } else {
+                    break;
+                }
+            }
+            uint32_t rc = o2n_zram_before(low, top - low);
+            if (rc) {
+                r[0] = rc;
+                return;
+            }
+        }
         int32_t core = (int32_t)r[5];
         int32_t prio = (int32_t)in[4];
         if (core >= 3) {
             r[5] = (uint32_t)o2n_gate_fold_core(core, prio, g_o2n_gate.main_core,
                                                g_o2n_gate.main_prio);
+        }
+        /* Count concurrent creates until their handles have been published.
+           If a new thread could exceed pause coverage, drain before creation. */
+        static uint32_t creating;
+        uint32_t pending = __atomic_add_fetch(&creating, 1, __ATOMIC_ACQ_REL);
+        if (g_o2n_zram.arena) {
+            for (unsigned i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+                pending += __atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE) != 0;
+            }
+            if (pending > O2N_GATE_MAX_THREADS) {
+                uint32_t rc = drain_zram();
+                if (rc) {
+                    __atomic_sub_fetch(&creating, 1, __ATOMIC_RELEASE);
+                    r[0] = rc;
+                    return;
+                }
+            }
         }
         o2n_svc_invoke(r, 0x08);
         __atomic_fetch_add(&g_o2n_gate_stats.threads_created, 1, __ATOMIC_RELAXED);
@@ -1857,6 +1990,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
                           : " (folded, wider mask refused)";
             }
         }
+        __atomic_sub_fetch(&creating, 1, __ATOMIC_RELEASE);
         O2N_INFO("game thread: entry %s prio %d core %d%s -> 0x%x handle 0x%x id %lu", entry,
                  prio, core, how, (uint32_t)r[0], (uint32_t)r[1], (unsigned long)tid);
         break;
@@ -1952,6 +2086,14 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         }
         uint32_t handle = (uint32_t)in[0];
         uint64_t tid = tracked_thread_id(handle);
+        s32 index;
+        if (tid && g_o2n_zram.arena && svcWaitSynchronization(&index, &handle, 1, 0)) {
+            uint32_t rc = drain_zram();
+            if (rc) {
+                r[0] = rc;
+                break;
+            }
+        }
         o2n_ipc_forget(handle);
         o2n_svc_invoke(r, 0x16);
         if ((uint32_t)r[0] == 0) {
