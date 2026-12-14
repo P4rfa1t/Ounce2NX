@@ -13,6 +13,8 @@ bool o2n_gb_init(O2nGiveback *g, uint64_t base, uint64_t size, uint64_t *bits)
     if (!g || !bits || !size || ((base | size) & (O2N_GB_CHUNK - 1)) || base + size < base) {
         return false;
     }
+    g->removed = NULL;
+    g->materialize = NULL;
     g->base = base;
     g->size = size;
     g->out = g->peak = g->given = g->taken = g->faults = g->reclaimed = 0;
@@ -331,6 +333,14 @@ uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
     if (!ops || !span(g, addr, size, true, &a, &b)) {
         return 0;
     }
+    /* Includes the two surviving edges of a partial physical unmap.
+       Never issue a zero-fill map over a compressed payload. */
+    if (g->materialize) {
+        uint32_t rc = g->materialize(addr, size);
+        if (rc) {
+            return rc;
+        }
+    }
     uint64_t run = 0, n = 0;
     for (uint64_t i = a; i <= b; i++) {
         if (i < b && bit(g, i)) {
@@ -371,6 +381,15 @@ O2nReclaimResult o2n_gb_reclaim(O2nGiveback *g, uint64_t addr, uint64_t size,
     if (ops->all_zero((const void *)(uintptr_t)addr, (size_t)size) != 1) {
         return ops->protect(addr, size, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_NOT_ZERO;
     }
+    return o2n_gb_publish(g, addr, size, ops);
+}
+
+/* Caller owns the paused, read-only span and has secured its contents. */
+O2nReclaimResult o2n_gb_publish(O2nGiveback *g, uint64_t addr, uint64_t size,
+                                const O2nReclaimOps *ops)
+{
+    uint64_t a = (addr - g->base) >> O2N_GB_SHIFT;
+    uint64_t b = a + (size >> O2N_GB_SHIFT);
     set_bits(g, a, b - a);
     if (ops->unmap(addr, size)) {
         clear_bits(g, a, b - a);
@@ -435,6 +454,9 @@ O2nGbUnmapResult o2n_gb_phys_unmap(O2nGiveback *g, O2nGbKeep *keep, uint64_t add
         uint64_t lo = pos & ~mask;
         lo = lo < addr ? addr : lo;
         result.removed += o2n_gb_forget(g, lo, hi - lo);
+        if (g && g->removed) {
+            g->removed(lo, hi - lo);
+        }
         o2n_gb_keep_forget(keep, g, lo, hi - lo);
         if (hi == end) {
             break;

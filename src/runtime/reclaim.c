@@ -11,6 +11,7 @@
 
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
+#include "o2n/zram.h"
 #include "o2n/gate.h"
 #include "o2n/log.h"
 #include "o2n/boot.h"
@@ -113,6 +114,11 @@ static struct {
         kept_refused, kept_locked;
     uint64_t kept_reused_left; /* retired after a later pool used the data */
 } g_stat;
+
+bool o2n_pause_try(void)
+{
+    return !__atomic_exchange_n(&g_pause_lock, 1, __ATOMIC_ACQUIRE);
+}
 
 void o2n_pause_lock(void)
 {
@@ -278,6 +284,9 @@ static void own_range(void)
     if (g_o2n_gate.lazy) {
         hi = g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side : g_o2n_gate.lazy_base;
     }
+    if (g_o2n_zram.arena) {
+        hi = g_o2n_zram.arena;
+    }
     g_own_lo = (alias + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1);
     g_own_hi = hi & ~(OWN_CHUNK - 1);
     if (g_own_hi <= g_own_lo) {
@@ -381,6 +390,9 @@ static void own_run_add(uint64_t c)
     g_own_run_size += OWN_CHUNK;
 }
 
+static uint64_t g_candidates[RECLAIM_SCAN_CHUNKS];
+static unsigned g_candidates_n, g_rotation;
+
 /* Reads [from, to) of the game's own memory, at most *budget chunks. Returns
    where it stopped (to if it got there). */
 static uint64_t own_scan_part(uint64_t from, uint64_t to, uint32_t *budget)
@@ -416,6 +428,8 @@ static uint64_t own_scan_part(uint64_t from, uint64_t to, uint32_t *budget)
                 int z = own_chunk_zero(c);
                 if (z < 0) {
                     g_own.unread += OWN_CHUNK;
+                } else if (!z && g_candidates_n < RECLAIM_SCAN_CHUNKS) {
+                    g_candidates[g_candidates_n++] = c;
                 } else if (z) {
                     g_own.zero += OWN_CHUNK;
                     own_run_add(c);
@@ -432,6 +446,7 @@ static uint64_t own_scan_part(uint64_t from, uint64_t to, uint32_t *budget)
 
 static void own_scan(void)
 {
+    g_candidates_n = 0;
     memset(&g_own, 0, sizeof(g_own));
     if (!g_own_hi) {
         return;
@@ -693,6 +708,11 @@ static Result pause_game(PausedGame *game)
             failure = rc;
         }
     }
+    uint32_t again[O2N_GATE_MAX_THREADS];
+    if (game->count != o2n_gate_threads(again, O2N_GATE_MAX_THREADS) ||
+        memcmp(again, game->handles, game->count * sizeof(*again))) {
+        failure = UINT32_MAX;
+    }
     return failure;
 }
 
@@ -705,12 +725,75 @@ static void resume_game(const PausedGame *game)
     }
 }
 
+/* Sample under the same pause and exclusions as eviction. Revisit the
+   bounded queue on the next pass. Hash stability is only a coldness hint,
+   never the protection against writes. */
+#define COLD_MAX 512
+static struct {
+    uint64_t addr, hash;
+} g_cold[COLD_MAX];
+static unsigned g_head, g_count, g_old, g_seen, g_cold_limit;
+static int64_t g_net;
+
+static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
+{
+    uint64_t none = 0;
+    if (!__atomic_compare_exchange_n(&g_o2n_phys_owner, &none, UINT64_MAX, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        return false; /* never wait on a paused owner */
+    }
+    O2nZram *z = &g_o2n_zram;
+    uint16_t now = o2n_zram_seconds();
+    bool ok = true;
+    while (!z->disabled && (g_old || (g_seen < g_candidates_n && g_count < g_cold_limit)) &&
+           g_net < (int64_t)want && armTicksToNs(armGetSystemTick() - t0) < budget) {
+        bool revisit = g_old != 0;
+        uint64_t a, hash = 0;
+        if (revisit) {
+            a = g_cold[g_head].addr;
+            hash = g_cold[g_head].hash;
+            g_head = (g_head + 1) % COLD_MAX;
+            g_old--;
+            g_count--;
+        } else {
+            a = g_candidates[g_rotation++ % g_candidates_n];
+            g_seen++;
+        }
+        if (a < g_own_lo || a >= g_own_hi || !o2n_zram_eligible(z, a, now) ||
+            in_spans(a, OWN_CHUNK) || held_by_svc(a, OWN_CHUNK) ||
+            o2n_gb_is_out(&g_o2n_gb, a) ||
+            o2n_gb_kept_check(&g_o2n_gb_keep, &g_o2n_gb, a, OWN_CHUNK) ||
+            o2n_gb_kept_reused(&g_o2n_gb_keep, &g_o2n_gb, a, OWN_CHUNK) ||
+            !plain(a, OWN_CHUNK)) {
+            continue;
+        }
+        uint64_t current = o2n_gb_hash((void *)(uintptr_t)a, OWN_CHUNK);
+        if (!revisit) {
+            unsigned i = (g_head + g_count++) % COLD_MAX;
+            g_cold[i].addr = a;
+            g_cold[i].hash = current;
+        } else if (hash == current) {
+            uint64_t before = z->slabs;
+            O2nReclaimResult r = o2n_zram_save(z, &g_o2n_gb, a, now, &k_ops);
+            g_net -= (int64_t)z->slabs - (int64_t)before;
+            if (r == O2N_RECLAIM_DONE) {
+                g_net += OWN_CHUNK;
+            } else if (r == O2N_RECLAIM_RESTORE_FAILED) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    __atomic_store_n(&g_o2n_phys_owner, 0, __ATOMIC_RELEASE);
+    return ok;
+}
+
 /* One pause: the game's threads stopped, the runs from *next on reclaimed
    until the time is up or want is met (kept: the data finalized pools left
    instead, *more as kept_batch returns). Returns false if the game could
    not be paused safely. */
 static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_ns, bool kept,
-                  int *more)
+                  bool compress, int *more)
 {
     o2n_pause_lock();
     u64 t0 = armGetSystemTick();
@@ -733,7 +816,10 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
         /* The pools as they are now, for the own runs (sorted, no lock). */
         own_ok = ok && g_own_on && !g_held_full && own_spans();
     }
-    if (ok && kept) {
+    if (ok && compress) {
+        g_stat.pauses++;
+        ok = own_ok && zram_batch(want - *got, t0, pause_ns);
+    } else if (ok && kept) {
         g_stat.pauses++;
         if (own_ok) {
             *more = kept_batch(next, want, got, t0, pause_ns);
@@ -873,13 +959,31 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed)
     bool stopped = false;
     int more = 0;
     while (next < g_nruns && got < want && resource_left() > RECLAIM_RESOURCE_SPARE) {
-        if (!batch(&next, want, &got, pause_ns, false, &more)) {
+        if (!batch(&next, want, &got, pause_ns, false, false, &more)) {
             stopped = true;
             break;
         }
         svcSleepThread(gap_ns); /* let the game run between pauses */
     }
     g_last_cpu_got = got;
+    if (!stopped && got < want && g_own_on && g_o2n_zram.map) {
+        g_cold_limit = free_bytes() < (96ull << 20) ? COLD_MAX : 256;
+        g_old = g_count;
+        g_seen = 0;
+        g_net = 0;
+        for (unsigned i = 0; i < (bg_pauses ? 4u : 8u) &&
+             (g_old || (g_seen < g_candidates_n && g_count < g_cold_limit)) &&
+             g_net < (int64_t)(want - got) && resource_left() > RECLAIM_RESOURCE_SPARE; i++) {
+            if (i || next) {
+                svcSleepThread(gap_ns);
+            }
+            if (!batch(&next, want, &got, pause_ns, false, true, &more)) {
+                stopped = true;
+                break;
+            }
+        }
+        got = g_net < -(int64_t)got ? 0 : (uint64_t)((int64_t)got + g_net);
+    }
     /* After a failed allocation, top up an uninterrupted zero-page scan.
        kept_batch still protects finalized data with observed pool reuse. */
     uint64_t kept_want = want < RECLAIM_NOW_WORTH ? want : RECLAIM_NOW_WORTH;
@@ -888,7 +992,7 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed)
         uint32_t knext = 0, locked = 0;
         more = 1;
         while (more && got < kept_want && resource_left() > RECLAIM_RESOURCE_SPARE) {
-            if (!batch(&knext, kept_want, &got, pause_ns, true, &more)) {
+            if (!batch(&knext, kept_want, &got, pause_ns, true, false, &more)) {
                 break;
             }
             if (more == 2 && ++locked > 8) {
@@ -1035,6 +1139,27 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed)
 
 void o2n_reclaim_log_status(bool final)
 {
+    O2nZram *z = &g_o2n_zram;
+    uint64_t none = 0;
+    if (z->map && __atomic_compare_exchange_n(&g_o2n_phys_owner, &none, UINT64_MAX, false,
+                                              __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        uint64_t n = z->chunks, bytes = z->payload, slabs = z->slabs, faults = z->faults;
+        O2nZramStats stats = o2n_zram_stats(z);
+        uint64_t repeats = z->repeats, hits = z->cooldown_hits;
+        uint64_t skips = z->skips, races = z->races, failures = z->failures;
+        __atomic_store_n(&g_o2n_phys_owner, 0, __ATOMIC_RELEASE);
+        O2N_INFO("memory zram: repeat rejects %lu, cooldown hits %lu, used_slots %lu, "
+                 "allocated_bytes %lu, align_waste %lu, hole_bytes %lu, sparse <25%% %u <50%% %u",
+                 (unsigned long)repeats, (unsigned long)hits, (unsigned long)stats.used_slots,
+                 (unsigned long)stats.allocated, (unsigned long)stats.align_waste,
+                 (unsigned long)stats.holes, stats.sparse25, stats.sparse50);
+        O2N_INFO("memory zram: compressed %lu chunks (%lu MiB -> %lu MiB, net saved %ld MiB), "
+                 "faults %lu, incompressible skips %lu, write-race aborts %lu, slabs %lu MiB, "
+                 "failures %lu", (unsigned long)n, (unsigned long)(n >> 4),
+                 (unsigned long)(bytes >> 20), (long)(((int64_t)n * 65536 - (int64_t)slabs) >> 20),
+                 (unsigned long)faults, (unsigned long)skips, (unsigned long)races,
+                 (unsigned long)(slabs >> 20), (unsigned long)failures);
+    }
     if (g_low_win != UINT64_MAX && (g_low_win < RECLAIM_BELOW || final)) {
         O2N_INFO("memory: least free %lu MiB since the last status line (at %u frames "
                  "presented); least in the run %lu MiB (at %u frames)",
@@ -1407,6 +1532,71 @@ static bool own_self_test(void)
     if (!ok) {
         __atomic_store_n(&g->own, 0, __ATOMIC_RELEASE);
     }
+    probe_stage(ok ? "passed" : "FAILED");
+    return ok;
+}
+
+__attribute__((target("general-regs-only")))
+static uint32_t zram_map(uint64_t a, uint64_t size)
+{
+    if (a >= g_o2n_zram.arena && a < g_o2n_zram.arena + O2N_ZRAM_CAP &&
+        !o2n_gb_phys_fits(free_bytes(), size)) {
+        return O2N_COMMIT_RC_LIMIT;
+    }
+    return o2n_commit_svc_map(a, size);
+}
+
+static void zram_removed(uint64_t a, uint64_t size)
+{
+    o2n_zram_remove(&g_o2n_zram, a, size);
+}
+
+bool o2n_zram_boot(void)
+{
+    O2nZram *z = &g_o2n_zram;
+    O2nGiveback *g = &g_o2n_gb;
+    if (!g_own_on || !z->arena) {
+        O2N_INFO("memory zram: off (no reserved arena or own-memory coverage)");
+        return true;
+    }
+    z->map = zram_map;
+    z->unmap = o2n_commit_svc_unmap;
+    g->removed = zram_removed;
+    g->materialize = o2n_zram_materialize;
+    g_probe_test = "zram";
+    g_probe_last = g_probe_first_rc = 0;
+    uint64_t a = g_o2n_gate.lazy_side + O2N_SIDE_SIZE - (4ull << 20) - OWN_CHUNK;
+    uint64_t faults = g->faults, peak = g->peak, given = g->given;
+    uint64_t taken = g->taken, reclaimed = g->reclaimed;
+    volatile uint64_t *words = (volatile uint64_t *)(uintptr_t)a;
+    bool ok = true;
+    for (unsigned pass = 0; pass < 2 && ok; pass++) {
+        probe_stage("map nonzero pattern");
+        if (probe_map(a, OWN_CHUNK)) {
+            return false;
+        }
+        o2n_zram_track(z, a, OWN_CHUNK);
+        for (unsigned i = 0; i < OWN_CHUNK / 8; i++) {
+            words[i] = 0x123456789abcdef0ull ^ (i % 127);
+        }
+        probe_stage("compress and check physical hole");
+        MemoryInfo mi;
+        ok = o2n_zram_save(z, g, a, 0, &k_probe_ops) == O2N_RECLAIM_DONE &&
+             o2n_zram_out(z, a) && !probe_query(&mi, a) && mi.type == MemType_Unmapped &&
+             (pass ? probe_write("zram write fault", a, 17)
+                   : probe_read("zram read fault", a, 0x123456789abcdef0ull)) &&
+             !o2n_gb_is_out(g, a) && !z->chunks && !z->slabs && z->faults == pass + 1;
+        for (unsigned i = 0; ok && i < OWN_CHUNK / 8; i++) {
+            ok = words[i] == (pass && !i ? 17 : (0x123456789abcdef0ull ^ (i % 127)));
+        }
+        ok = !probe_release_own(a, OWN_CHUNK) && ok;
+    }
+    g->faults = faults;
+    g->peak = peak;
+    g->given = given;
+    g->taken = taken;
+    g->reclaimed = reclaimed;
+    z->faults = 0;
     probe_stage(ok ? "passed" : "FAILED");
     return ok;
 }

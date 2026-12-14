@@ -90,6 +90,7 @@ typedef struct {
     bool sm_get;   /* sm GetServiceHandle */
     char sm_name[9];
     int32_t sent_as; /* command ID after o2n_ipc_translate, -1 if unchanged */
+    uint32_t pool_error; /* refuse DSP handoff if a pool could not be restored */
     bool arg_changed; /* o2n_ipc_translate rewrote an argument value */
     O2nIface iface;  /* interface of the target object, if known */
     bool local;      /* answered by o2n_ipc_local, not sent */

@@ -33,6 +33,7 @@
 #include "o2n/nvn_fmt.h"
 #include "o2n/nvn_state.h"
 #include "o2n/nvn_vmap.h"
+#include "o2n/zram.h"
 #include "o2n/gate.h"
 #include "o2n/livesize.h"
 #include "o2n/pgate.h"
@@ -2898,9 +2899,30 @@ static void nvnMemoryPoolBuilderSetStorage(NvnPoolBuilder *b, void *m, size_t n)
     b->size = n;
 }
 
+static void pool_restore_wait(uint32_t rc)
+{
+    /* LIMIT can just mean the supervisor is already pausing threads. */
+    if (rc == O2N_COMMIT_RC_NOMEM) {
+        __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
+    }
+    svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
+}
+
 static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
 {
     FIRST("nvnMemoryPoolInitialize");
+    if (!(b->flags & NVN_POOL_VIRTUAL)) {
+        uint32_t retries;
+        uint64_t addr = (uintptr_t)b->mem;
+        uint32_t rc = o2n_zram_prepare_pool(addr, b->size, pool_restore_wait, &retries);
+        if (rc || retries) {
+            O2N_INFO("NVN: pool restore at 0x%lx size 0x%lx flags 0x%x: %u retries, rc 0x%x",
+                     (unsigned long)addr, (unsigned long)b->size, b->flags, retries, rc);
+        }
+        if (rc) {
+            return false;
+        }
+    }
     o2n_memset(p, 0, sizeof(*p));
     uint32_t slot = take_slot(&g_nvn.pools[0].used, sizeof(NvnPoolHost), NVN_MAX_POOLS);
     if (!slot) {

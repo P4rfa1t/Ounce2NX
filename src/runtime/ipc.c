@@ -1074,6 +1074,10 @@ static void aud_pools(const AudUpdate *u, uint64_t addr, uint64_t size)
             continue;
         }
         uint32_t rc = g_commit(base, len);
+        if (rc) {
+            u->c->pool_error = rc;
+            return;
+        }
         if (__atomic_fetch_add(&g_aud_pool_logs, 1, __ATOMIC_RELAXED) < AUD_POOL_LOGS) {
             O2N_INFO("ipc %s command %u: memory pool [0x%llx, +0x%llx) to attach, mapped "
                      "first for the audio DSP -> 0x%x",

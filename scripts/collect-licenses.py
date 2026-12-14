@@ -101,6 +101,8 @@ PARTS = [
      "The exception lets programs built with them carry any licence."),
 
     # --- the runtime
+    ("LZ4", "pacman:switch-lz4", "BSD-2-Clause", "https://github.com/lz4/lz4", ("runtime",),
+     {"lz4-library.txt": LIC + "lz4-library.txt"}, ""),
     ("libvpx (VP8 and VP9 decoders)", "v1.17.0", "BSD-3-Clause, with Google's patent grant",
      "https://chromium.googlesource.com/webm/libvpx", ("runtime",),
      {"libvpx.txt": "third_party/libvpx/LICENSE", "libvpx-PATENTS.txt": "third_party/libvpx/PATENTS",
@@ -209,6 +211,7 @@ BUILDS = ("settings", "runtime", "tools", "gui", "appimage")
 # The libraries the runtime links (app/build/game/o2n-game.map): each one a
 # part above.
 RUNTIME_LIBS = {
+    "liblz4.a": "LZ4",
     "libo2nvpx.a": "libvpx", "libdeko3d.a": "deko3d", "libnx.a": "libnx",
     "libg.a": "newlib", "libc.a": "newlib", "libm.a": "newlib", "libsysbase.a": "newlib",
     "libgcc.a": "GCC", "libstdc++.a": "GCC", "libsupc++.a": "GCC",

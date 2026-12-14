@@ -4,7 +4,7 @@
 
 - Linux x86-64.
 - [devkitPro](https://devkitpro.org/) at `/opt/devkitpro` with devkitA64,
-  libnx, deko3d, uam, switch-glm and switch-tools.
+  libnx, deko3d, uam, switch-glm, switch-lz4 and switch-tools.
 - `make`, `git`, `patch`, `curl`, `sha256sum`, `python3` (with `venv`), a C
   and C++ compiler, `cmake` and `ninja`.
 - For the shader tools: `meson`, `bison`, `flex`, Python's `mako` module and

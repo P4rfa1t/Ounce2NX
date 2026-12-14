@@ -21,7 +21,7 @@ Texts that no fetched source carries as a file of its own are in
 ## What the builds contain
 
 - The runtime: libnx (ISC), newlib (BSD-style), deko3d (zlib), libgcc (GCC
-  Runtime Library Exception), libvpx (BSD-3-Clause), the FSR 1 shaders (MIT)
+  Runtime Library Exception), LZ4 (BSD-2-Clause), libvpx (BSD-3-Clause), the FSR 1 shaders (MIT)
   and nxnative's decoder protocol (MIT).
 - The settings app: libnx, newlib, deko3d, libstdc++ and borealis
   (Apache-2.0) with the libraries it carries (nanovg, yoga, {fmt}, tweeny,

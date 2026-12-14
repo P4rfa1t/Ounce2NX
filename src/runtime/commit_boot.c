@@ -11,6 +11,7 @@
 #include "o2n/boot.h"
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
+#include "o2n/zram.h"
 #include "o2n/gate.h"
 #include "o2n/loader.h"
 #include "o2n/log.h"
@@ -228,6 +229,22 @@ static bool self_test(O2nCommit *c)
     return true;
 }
 
+static uint64_t reserve_side(uint64_t base, uint64_t alias, uint64_t size)
+{
+    MemoryInfo mi;
+    if (base <= alias || base - alias <= size) {
+        return 0;
+    }
+    uint64_t side = base - size;
+    if (!query(side, &mi) || mi.type != MemType_Unmapped || mi.addr + mi.size < base) {
+        return 0;
+    }
+    virtmemLock();
+    VirtmemReservation *sv = virtmemAddReservation((void *)(uintptr_t)side, size);
+    virtmemUnlock();
+    return sv ? side : 0;
+}
+
 bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift)
 {
     uint64_t sr_total = info(InfoType_SystemResourceSizeTotal);
@@ -288,17 +305,29 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift)
     o2n_gate_lazy_setup(base, cap, heap_size, alias);
     /* The side range below the heap: the runtime's own mappings there are
        given back whole (svcUnmapPhysicalMemory) when it is done with them. */
-    uint64_t side = base - O2N_SIDE_SIZE;
-    if (side > alias && query(side, &mi) && mi.type == MemType_Unmapped &&
-        mi.addr + mi.size >= base) {
-        virtmemLock();
-        VirtmemReservation *sv = virtmemAddReservation((void *)(uintptr_t)side, O2N_SIDE_SIZE);
-        virtmemUnlock();
-        if (sv) {
-            g_o2n_gate.lazy_side = side;
-            O2N_INFO("lazy memory: side range 0x%lx+0x%lx kept for the runtime's own mappings",
-                     (unsigned long)side, (unsigned long)O2N_SIDE_SIZE);
+    uint64_t side = reserve_side(base, alias, O2N_SIDE_SIZE);
+    if (side) {
+        g_o2n_gate.lazy_side = side;
+        /* Keep the GPU offsets intact. Only the metadata is resident
+           at startup. The compressed store grows in independent slabs. */
+        /* Match giveback coverage through the side range. The fault
+           probe uses a private chunk there before any game map exists. */
+        uint64_t count = (base - alias) >> O2N_GB_SHIFT;
+        if (count > O2N_ZRAM_MAX) {
+            count = O2N_ZRAM_MAX;
         }
+        uint64_t meta = (count * sizeof(O2nZramPage) + 4095) & ~4095ull;
+        uint64_t arena = reserve_side(side, alias, O2N_ZRAM_CAP + meta);
+        if (arena && meta && !o2n_commit_svc_map(arena + O2N_ZRAM_CAP, meta)) {
+            g_o2n_zram.arena = arena;
+            g_o2n_zram.base = alias;
+            g_o2n_zram.count = count;
+            g_o2n_zram.pages = (O2nZramPage *)(uintptr_t)(arena + O2N_ZRAM_CAP);
+            g_o2n_gate.hidden[g_o2n_gate.hidden_count++] =
+                (O2nGateModule){"zram", arena, side};
+        }
+        O2N_INFO("lazy memory: side range 0x%lx+0x%lx kept for the runtime's own mappings",
+                 (unsigned long)side, (unsigned long)O2N_SIDE_SIZE);
     }
     /* Reclaims give back pages that read zero, so a page mapped again must
        read zero too. */

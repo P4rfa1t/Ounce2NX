@@ -39,7 +39,7 @@ FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_Ki
 # graphics self-test's own shaders.
 SHADERS     := ../src/runtime/shaders
 # libvpx's decoder subset, built below as a static library of its own.
-FRONT_LIBS  := -lo2nvpx -ldeko3d -lm
+FRONT_LIBS  := -lo2nvpx -ldeko3d -llz4 -lm
 else
 $(error FRONT must be game; the settings app is scripts/build-settings.sh)
 endif
@@ -145,7 +145,9 @@ $(OFILES_SRC): $(HFILES_BIN)
 # builder in romfs.o calls newlib, but only on the launcher thread at boot;
 # its span lookup runs on game threads.
 GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o \
-                    commit.o giveback.o nvn_cmd.o s2only.o gamelog.o zerofill.o
+                    commit.o giveback.o zram_pool.o zram_fault.o codec.o nvn_cmd.o s2only.o \
+                    gamelog.o zerofill.o
+codec.o: $(TOPDIR)/Makefile
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 # The NVN entry points (nvn.o, with the format table) run on game threads too,
 # but take floats, so they keep FP registers. They call no libnx or newlib

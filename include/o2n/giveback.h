@@ -69,6 +69,9 @@ typedef struct {
     uint64_t deferred; /* newly allocated bytes whose backing was deferred */
     uint64_t fail_addr; /* first fault remap handed to the crash handler */
     uint32_t fail_rc;
+    /* Optional compressed backing. Called only under the physical owner. */
+    uint32_t (*materialize)(uint64_t addr, uint64_t size);
+    void (*removed)(uint64_t addr, uint64_t size);
 } O2nGiveback;
 
 /* The exception entry (src/runtime/commit_asm.s) reads these offsets. */
@@ -87,6 +90,10 @@ typedef struct {
     /* 1 all zero, 0 not, -1 unreadable (o2n_safe_all_zero). */
     int (*all_zero)(const void *p, size_t n);
 } O2nGbOps;
+
+/* Publish a validated read-only span with rollback on unmap failure. */
+O2nReclaimResult o2n_gb_publish(O2nGiveback *g, uint64_t addr, uint64_t size,
+                                const O2nReclaimOps *ops);
 
 /* Words of bitmap for size bytes. */
 size_t o2n_gb_words(uint64_t size);
