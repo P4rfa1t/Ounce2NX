@@ -33,6 +33,7 @@
 #include "o2n/nso.h"
 #include "o2n/pacga.h"
 #include "o2n/rewrite.h"
+#include "o2n/rewrite_cache.h"
 #include "o2n/s2only.h"
 #include "o2n/nro.h"
 #include "o2n/pgate.h"
@@ -108,6 +109,34 @@ typedef struct {
 } Boot;
 
 static Boot g_b;
+static O2nRewriteCache g_plan;
+
+static unsigned long elapsed_ms(u64 start)
+{
+    return (unsigned long)(armTicksToNs(armGetSystemTick() - start) / 1000000);
+}
+
+static void save_plan(const char *path, const char *build)
+{
+    char tmp[O2N_PATH_MAX + 64];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (f) {
+        bool ok = o2n_plan_write(f, &g_plan, &g_b.lay, &g_b.opt, build);
+        long bytes = ftell(f);
+        if (fclose(f) == 0 && ok && bytes >= 0) {
+            /* Horizon may refuse to rename over an existing stale file. */
+            if (rename(tmp, path) == 0 || (remove(path) == 0 && rename(tmp, path) == 0)) {
+                O2N_INFO("rewrite cache: miss, saved (%u sites, %ld KiB)", g_plan.total,
+                         (bytes + 1023) / 1024);
+                return;
+            }
+        }
+        remove(tmp);
+    }
+    O2N_INFO("rewrite cache: miss, not saved (%u sites)", g_plan.total);
+}
+
 /* Read by pacga_asm.s. Only the launcher initializes it, before any
    rewritten code runs. It outlives the boot state and all dynamic modules. */
 O2nPacgaKey o2n_pacga_key __attribute__((visibility("hidden")));
@@ -190,6 +219,7 @@ static O2nRewriteTarget *module_target(O2nRewriteTarget *targets, const O2nModul
 
 static void cleanup(void)
 {
+    o2n_plan_free(&g_plan);
     uint32_t rc;
     if (g_b.stack_mapped) {
         rc = svcUnmapMemory((void *)(uintptr_t)g_b.stack_dst, (void *)(uintptr_t)g_b.stack_src,
@@ -1546,18 +1576,43 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         if (lrc != 0) {
             FAIL("%s: %s", ml->name, perr);
         }
+        O2N_INFO("%-8s read+lz4 %lu ms", ml->name, elapsed_ms(t0));
+        o2n_logfile_pump();
+    }
+
+    char plan_path[O2N_PATH_MAX + 32], runtime_id[41];
+    o2n_boot_build_id(runtime_id, sizeof(runtime_id));
+    int plen = snprintf(plan_path, sizeof(plan_path), "%s/%s/rewrite-plan.bin", O2N_GAMES_DIR, game);
+    bool valid_path = plen > 0 && (size_t)plen < sizeof(plan_path);
+    const uint8_t *arena = (const uint8_t *)(uintptr_t)g_b.src;
+    u64 plan_start = armGetSystemTick();
+    FILE *cache = valid_path ? fopen(plan_path, "rb") : NULL;
+    bool hit = cache && o2n_plan_read(cache, &g_plan, &g_b.lay, arena, &g_b.opt, runtime_id);
+    if (cache) {
+        fclose(cache);
+    }
+    bool planned = hit || o2n_plan_scan(&g_plan, &g_b.lay, arena, &g_b.opt);
+    O2N_INFO("rewrite %s %lu ms", hit ? "cache-hit" : "scan", elapsed_ms(plan_start));
+    if (hit) {
+        O2N_INFO("rewrite cache: hit (%u sites)", g_plan.total);
+    } else if (planned && valid_path) {
+        u64 save_start = armGetSystemTick();
+        save_plan(plan_path, runtime_id);
+        O2N_INFO("rewrite cache write %lu ms", elapsed_ms(save_start));
+    } else {
+        O2N_INFO("rewrite cache: miss, %s", planned ? "invalid path" : "linear fallback");
+    }
+    for (uint32_t m = 0; m < g_b.lay.count; m++) {
+        O2nModuleLayout *ml = &g_b.lay.mod[m];
         char bid[33];
         o2n_build_id_hex(ml->hdr.module_id, bid);
-        O2nRewriteStats st;
-        o2n_rewrite_scan((const uint32_t *)(uintptr_t)(g_b.src + ml->offset),
-                         ml->hdr.seg[0].size / 4, &g_b.opt, &st);
+        O2nRewriteStats st = g_plan.mod[m].stats;
         O2N_INFO("%-8s build %s at +0x%08lx size 0x%08lx: ret_pac %u nop %u rcpc %u lse %u svc "
-                 "%u tick %u pacga %u (read+load+scan %lu ms)",
+                 "%u tick %u pacga %u",
                  ml->name, bid, (unsigned long)ml->offset, (unsigned long)ml->size,
                  st.sites[O2N_SITE_RET_PAC], st.sites[O2N_SITE_NOP], st.sites[O2N_SITE_RCPC],
                  st.sites[O2N_SITE_LSE], st.sites[O2N_SITE_SVC], st.sites[O2N_SITE_TICK],
-                 st.sites[O2N_SITE_PACGA],
-                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+                 st.sites[O2N_SITE_PACGA]);
         if (st.unsupported) {
             FAIL("%s: %u instruction(s) the rewriter cannot translate; first %08x at text+0x%x",
                  ml->name, st.unsupported, st.first_unsupported_insn, st.first_unsupported_off);
@@ -1640,6 +1695,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (!self) {
         FAIL("own process handle: 0x%x", self_rc);
     }
+    u64 map_start = 0;
     int movie_hooks = 0;
     int vdec_hooks = 0;
     {
@@ -1661,14 +1717,50 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             t->text = (uint32_t *)(uintptr_t)(g_b.src + ml->offset);
             t->text_words = ml->hdr.seg[0].size / 4;
             t->text_addr = g_b.dst + ml->offset;
-            O2nRewriteStats st;
-            wrc = o2n_rewrite_apply(t, &g_b.opt, &st, rerr, sizeof(rerr));
+            O2nRewritePlan *p = &g_plan.mod[m];
+            wrc = o2n_rewrite_planned(t, &g_b.opt, &p->stats, planned ? p->sites : NULL,
+                                      planned ? p->count : t->text_words, rerr, sizeof(rerr));
             if (wrc != 0) {
                 char tmp[160];
                 snprintf(tmp, sizeof(tmp), "%s: %s", ml->name, rerr);
                 strcpy(rerr, tmp);
             }
         }
+        o2n_plan_free(&g_plan);
+        O2N_INFO("rewrite %lu ms", elapsed_ms(t0));
+        u64 hooks_start = armGetSystemTick();
+        static const char k_vib[] = "_ZN2nn3hid6detail28SetVibrationNxCompatibleModeEb";
+        o2n_hook_catalog_reset();
+        o2n_hook_request(O2N_S2_NIFM_GENERAL_SERVICE, false);
+        o2n_hook_request(O2N_S2_NIFM_CONVERT_V1, false);
+        o2n_hook_request("memset", false);
+        o2n_hook_request(k_vib, false);
+        for (uint32_t i = 0; i < g_o2n_gfx_hook_count; i++) {
+            o2n_hook_request(g_o2n_gfx_hooks[i].name, false);
+        }
+        for (uint32_t i = 0; i < g_o2n_movie_hook_count; i++) {
+            o2n_hook_request(g_o2n_movie_hooks[i].name, false);
+        }
+        for (uint32_t i = 0; i < g_o2n_movie_sym_count; i++) {
+            o2n_hook_request(g_o2n_movie_syms[i].name, g_o2n_movie_syms[i].object);
+        }
+        for (uint32_t i = 0; i < g_o2n_vdec_hook_count; i++) {
+            o2n_hook_request(g_o2n_vdec_hooks[i].name, false);
+        }
+        for (uint32_t i = 0; i < g_o2n_vdec_sym_count; i++) {
+            o2n_hook_request(g_o2n_vdec_syms[i].name, g_o2n_vdec_syms[i].object);
+        }
+        for (uint32_t i = 0; i < g_o2n_vdec_abi_group_count; i++) {
+            const O2nVdecAbiGroup *group = &g_o2n_vdec_abi_groups[i];
+            for (size_t j = 0; j < O2N_ARRAY_SIZE(group->variants); j++) {
+                o2n_hook_request(group->variants[j].symbol, false);
+            }
+        }
+        for (uint32_t m = 0; m < g_b.lay.count && wrc == 0; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            o2n_hook_index((const uint8_t *)(uintptr_t)(g_b.src + ml->offset), ml->size, &ml->hdr);
+        }
+        u64 install_start = armGetSystemTick();
         /* The SDK functions the nn::nifm profile hook calls (s2only.c). */
         if (wrc == 0) {
             O2nS2Nifm nifm = {find_sym(O2N_S2_NIFM_GENERAL_SERVICE, false),
@@ -1791,7 +1883,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         for (uint32_t m = 0; m < g_b.lay.count && wrc == 0; m++) {
             const O2nModuleLayout *ml = &g_b.lay.mod[m];
             uint8_t *img = (uint8_t *)(uintptr_t)(g_b.src + ml->offset);
-            static const char k_vib[] = "_ZN2nn3hid6detail28SetVibrationNxCompatibleModeEb";
             if (!o2n_hook_find(img, ml->size, &ml->hdr, k_vib)) {
                 continue;
             }
@@ -1808,6 +1899,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                         ml->name);
             }
         }
+        o2n_hook_catalog_reset();
+        u64 patch_start = armGetSystemTick();
         /* The profile's code cave: fresh zero words at the end of what the
            patch area holds so far, 16-byte aligned. */
         uint32_t *cave = NULL;
@@ -1836,7 +1929,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
         /* The log reaches the card at each step from here to the game's
            entry, so a hang in boot shows where it stopped. */
+        u64 flush_start = armGetSystemTick();
         o2n_logfile_pump();
+        u64 flush_ticks = armGetSystemTick() - flush_start;
         /* Profile patches: last, so they are checked against the code as the
            game will run it. Those of an option set that is off are left out;
            the scene size words follow (o2n_patch_plan). */
@@ -1919,6 +2014,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             }
         }
         if (wrc == 0) {
+            O2N_INFO("rewrite symbols %lu ms, hook installation %lu ms, patches %lu ms, flush %lu ms",
+                     (unsigned long)(armTicksToNs(install_start - hooks_start) / 1000000),
+                     (unsigned long)(armTicksToNs(patch_start - install_start) / 1000000),
+                     (unsigned long)(armTicksToNs(armGetSystemTick() - patch_start - flush_ticks) / 1000000),
+                     (unsigned long)(armTicksToNs(flush_ticks) / 1000000));
+            O2N_INFO("rewrite hooks+patches %lu ms", elapsed_ms(hooks_start));
+            map_start = armGetSystemTick();
             rc = svcMapProcessCodeMemory(self, g_b.dst, g_b.src, g_b.lay.total_size);
         }
         virtmemUnlock();
@@ -1932,8 +2034,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             O2N_INFO("rewrite area %u: %zu of %zu patch words used", i, targets[i].patch_used,
                      targets[i].patch_cap);
         }
-        O2N_INFO("rewrite+map %lu ms",
-                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
         o2n_logfile_pump();
         if (R_FAILED(rc)) {
             FAIL("MapProcessCodeMemory(0x%lx, 0x%lx bytes): 0x%x", (unsigned long)g_b.dst,
@@ -1966,6 +2066,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
     }
 
+    O2N_INFO("map+rx %lu ms", elapsed_ms(map_start));
     virtmemLock();
     g_b.stack_dst = (uint64_t)(uintptr_t)virtmemFindStack(g_b.stack_size, STACK_GUARD);
     rc = g_b.stack_dst ? svcMapMemory((void *)(uintptr_t)g_b.stack_dst,
