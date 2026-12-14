@@ -5,6 +5,7 @@
 
 #include <malloc.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,15 +42,14 @@
 #define RECLAIM_GAP_NS (2ull * 1000000ull)
 #define RECLAIM_BG_PAUSE_NS (4ull * 1000000ull)
 #define RECLAIM_BG_GAP_NS (25ull * 1000000ull)
-/* Below this free, the supervisor's pass runs as before: at the supervisor's
-   priority and with the long pauses. */
+/* Below this free, the supervisor's pass uses the longer pause budget. */
 #define RECLAIM_URGENT (256ull << 20)
 /* A pass for a failed map wants at least this much on top. */
 #define RECLAIM_OOM_WANT (128ull << 20)
 /* The short spacing below RECLAIM_URGENT only after a pass that gave back
    at least this much. */
 #define RECLAIM_NOW_WORTH (32ull << 20)
-/* A background pass prescans at this priority, below the game's threads
+/* Low-priority prescans run below the game's threads
    (its main thread runs at 44), on any of the application's cores: the
    supervisor (priority 24, core 0, the core the game pins its main thread
    to) read up to 1 GiB while the game waited for that core. */
@@ -73,8 +73,11 @@ static uint64_t g_cursor; /* chunk index the next prescan starts at */
 static uint32_t g_busy;
 static uint32_t g_pause_lock;
 static bool g_ready;
+static bool g_boot_ok = true;
+uint32_t g_o2n_reclaim_supervised;
 static u64 g_last_pass, g_last_now;
 static uint64_t g_last_got; /* given back by the supervisor's last pass */
+static uint64_t g_last_cpu_got = RECLAIM_NOW_WORTH; /* zero-page yield, under g_busy */
 static uint32_t g_refused_told; /* O2N_GATE_REFUSED_* reasons logged */
 /* The least free memory seen at a tick (every supervisor tick: 100 ms, 5 ms
    while a freeze profile samples), since the last status line and in the
@@ -108,9 +111,7 @@ static struct {
        ranges) or found the list busy. */
     uint64_t kept_runs, kept_bytes, kept_changed, kept_busy, kept_failed, kept_skipped,
         kept_refused, kept_locked;
-    /* Of those given back, runs the game had made a pool over again (only
-       for a map that failed), and runs left because of that. */
-    uint64_t kept_reused_runs, kept_reused_left;
+    uint64_t kept_reused_left; /* retired after a later pool used the data */
 } g_stat;
 
 void o2n_pause_lock(void)
@@ -535,14 +536,14 @@ static void log_scan(void)
         if (g_stat.kept_runs || g_stat.kept_changed || g_stat.kept_busy || g_stat.kept_failed ||
             g_stat.kept_refused || g_stat.kept_locked || g_stat.kept_reused_left) {
             O2N_INFO_LONG("memory reclaim: data finalized pools left: %lu MiB given back in all "
-                          "(%lu runs, %lu of them made over again before, for a map that "
-                          "failed; %lu passed over because a pool was made over them again; "
+                          "(%lu runs after failed maps; "
+                          "%lu retired to preserve reused data; "
                           "%lu forgotten because their bytes changed, %lu because "
                           "they are no plain memory now, %lu failed unmaps, %lu passed over in "
                           "a live pool or named by an SVC, %lu batches that could not check "
                           "them, %lu that found the list busy)",
                           (unsigned long)(g_stat.kept_bytes >> 20),
-                          (unsigned long)g_stat.kept_runs, (unsigned long)g_stat.kept_reused_runs,
+                          (unsigned long)g_stat.kept_runs,
                           (unsigned long)g_stat.kept_reused_left,
                           (unsigned long)g_stat.kept_changed,
                           (unsigned long)g_stat.kept_busy, (unsigned long)g_stat.kept_failed,
@@ -566,7 +567,13 @@ static bool plain(uint64_t addr, uint64_t size)
 
 static uint32_t protect(uint64_t addr, uint64_t size, bool writable)
 {
-    return svcSetMemoryPermission((void *)(uintptr_t)addr, size, writable ? Perm_Rw : Perm_R);
+    uint32_t rc = svcSetMemoryPermission((void *)(uintptr_t)addr, size, writable ? Perm_Rw : Perm_R);
+    if (rc && writable) {
+        O2N_ERR("memory reclaim: restoring read/write on 0x%lx+0x%lx failed: 0x%x",
+                (unsigned long)addr, (unsigned long)size, rc);
+        o2n_gate_stop_what(O2N_STOP_MEMORY, rc, addr, 0, "reclaim permission rollback failed");
+    }
+    return rc;
 }
 
 /* Plain reads: the range was checked mapped and readable, and nothing can
@@ -590,12 +597,9 @@ static const O2nReclaimOps k_ops = {plain, protect, o2n_commit_svc_unmap, plain_
    or the time is up. A run a live pool covers or an SVC names stays noted;
    one whose bytes changed, or that is no plain memory any more, is forgotten
    (the game uses that memory again); a failed unmap leaves it noted. A run
-   the game made a pool over again before (o2n/giveback.h reused) goes only
-   with reused (a map failed): the game makes its pools again over what it
-   left, and such a pool would read zero. Returns 1 if runs are left to try,
-   2 if the list was busy (the service thread notes a pool), 0 if not. */
-static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint64_t pause_ns,
-                      bool reused)
+   the game made a pool over again before stays mapped. Returns 1 if runs
+   are left to try, 2 if the service thread is noting a pool, 0 otherwise. */
+static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint64_t pause_ns)
 {
     if (!o2n_nvn_kept_trylock()) {
         g_stat.kept_locked++;
@@ -606,86 +610,115 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
     int more = 0;
     while (i < k->n && *got < want) {
         const O2nGbKept e = k->e[i];
-        if (in_spans(e.addr, e.size) || held_by_svc(e.addr, e.size)) {
-            g_stat.kept_skipped++;
-            i++;
-            continue;
-        }
-        bool was_reused = o2n_gb_kept_reused(k, &g_o2n_gb, e.addr, e.size);
-        if (was_reused && !reused) {
-            g_stat.kept_reused_left++;
-            i++;
-            continue;
-        }
-        switch (o2n_gb_reclaim_kept(k, &g_o2n_gb, &e, &k_ops, o2n_gb_hash)) {
-        case O2N_RECLAIM_DONE:
-            *got += e.size;
-            g_stat.kept_runs++;
-            g_stat.kept_reused_runs += was_reused;
-            g_stat.kept_bytes += e.size;
-            o2n_nvn_kept_given(e.size);
-            o2n_gb_keep_remove(k, &g_o2n_gb, i);
-            break;
-        case O2N_RECLAIM_NOT_ZERO:
-            g_stat.kept_changed++;
-            o2n_gb_keep_remove(k, &g_o2n_gb, i);
-            break;
-        case O2N_RECLAIM_BUSY:
+        if (!o2n_gb_kept_valid(k, &g_o2n_gb, e.addr, e.size)) {
             g_stat.kept_busy++;
             o2n_gb_keep_remove(k, &g_o2n_gb, i);
-            break;
-        case O2N_RECLAIM_FAILED:
-            g_stat.kept_failed++;
+        } else if (o2n_gb_kept_reused(k, &g_o2n_gb, e.addr, e.size)) {
+            /* Keep the reuse bits until the game releases the memory.
+               Retire the entry so urgent passes stop revisiting it. */
+            g_stat.kept_reused_left++;
+            o2n_gb_keep_retire(k, &g_o2n_gb, i);
+        } else if (in_spans(e.addr, e.size) || held_by_svc(e.addr, e.size)) {
+            g_stat.kept_skipped++;
             i++;
-            break;
+        } else {
+            switch (o2n_gb_reclaim_kept(k, &g_o2n_gb, &e, &k_ops, o2n_gb_hash)) {
+            case O2N_RECLAIM_DONE:
+                *got += e.size;
+                g_stat.kept_runs++;
+                g_stat.kept_bytes += e.size;
+                o2n_nvn_kept_given(e.size);
+                o2n_gb_keep_remove(k, &g_o2n_gb, i);
+                break;
+            case O2N_RECLAIM_NOT_ZERO:
+                g_stat.kept_changed++;
+                o2n_gb_keep_remove(k, &g_o2n_gb, i);
+                break;
+            case O2N_RECLAIM_BUSY:
+                g_stat.kept_busy++;
+                o2n_gb_keep_remove(k, &g_o2n_gb, i);
+                break;
+            case O2N_RECLAIM_FAILED:
+                g_stat.kept_failed++;
+                i++;
+                break;
+            case O2N_RECLAIM_RESTORE_FAILED:
+                g_stat.kept_failed++;
+                goto unlock;
+            }
         }
         if (armTicksToNs(armGetSystemTick() - t0) >= pause_ns) {
             more = i < k->n && *got < want;
             break;
         }
     }
+unlock:
     o2n_nvn_kept_unlock();
     *next = i;
     return more;
 }
 
-/* One pause: the game's threads stopped, the runs from *next on reclaimed
-   until the time is up or want is met (kept: the data finalized pools left
-   instead, 1 without the reused runs and 2 with them, *more as kept_batch
-   returns). Returns false if the game could not be paused safely (the pass
-   stops). */
-static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_ns, int kept,
-                  int *more)
-{
+typedef struct {
     uint32_t handles[O2N_GATE_MAX_THREADS];
     bool paused[O2N_GATE_MAX_THREADS];
-    uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
-    bool ok = true;
+    uint32_t count;
+} PausedGame;
+
+/* With o2n_pause_lock held. Even on failure the caller resumes the threads
+   this pause acquired. */
+static Result pause_game(PausedGame *game)
+{
+    game->count = o2n_gate_threads(game->handles, O2N_GATE_MAX_THREADS);
+    Result failure = 0;
     u64 self = 0;
     svcGetThreadId(&self, CUR_THREAD_HANDLE);
-    o2n_pause_lock();
-    u64 t0 = armGetSystemTick();
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < game->count; i++) {
+        Handle handle = game->handles[i];
         u64 tid = 0;
-        paused[i] = false;
-        if (R_SUCCEEDED(svcGetThreadId(&tid, handles[i])) && tid == self) {
-            g_stat.last_rc = 0xffffffff; /* a game thread cannot pause the game */
-            ok = false;
+        game->paused[i] = false;
+        if (R_SUCCEEDED(svcGetThreadId(&tid, handle)) && tid == self) {
+            failure = UINT32_MAX; /* a game thread cannot pause the game */
             continue;
         }
-        Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
-        paused[i] = R_SUCCEEDED(rc);
-        if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
+        Result rc = svcSetThreadActivity(handle, ThreadActivity_Paused);
+        game->paused[i] = R_SUCCEEDED(rc);
+        if (game->paused[i] || rc == KERNELRESULT(InvalidHandle)) {
             continue; /* a closed handle: the thread exited */
         }
         /* A thread that has exited (its handle is signalled) cannot be
            paused, and does not run; anything else (a thread not started yet,
            or paused by someone else) stops the pass. */
         s32 idx = -1;
-        if (R_FAILED(svcWaitSynchronization(&idx, &handles[i], 1, 0))) {
-            g_stat.last_rc = rc;
-            ok = false;
+        if (R_FAILED(svcWaitSynchronization(&idx, &handle, 1, 0))) {
+            failure = rc;
         }
+    }
+    return failure;
+}
+
+static void resume_game(const PausedGame *game)
+{
+    for (uint32_t i = 0; i < game->count; i++) {
+        if (game->paused[i]) {
+            svcSetThreadActivity(game->handles[i], ThreadActivity_Runnable);
+        }
+    }
+}
+
+/* One pause: the game's threads stopped, the runs from *next on reclaimed
+   until the time is up or want is met (kept: the data finalized pools left
+   instead, *more as kept_batch returns). Returns false if the game could
+   not be paused safely. */
+static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_ns, bool kept,
+                  int *more)
+{
+    o2n_pause_lock();
+    u64 t0 = armGetSystemTick();
+    PausedGame game;
+    Result rc = pause_game(&game);
+    bool ok = R_SUCCEEDED(rc);
+    if (!ok) {
+        g_stat.last_rc = rc;
     }
     bool own_ok = false;
     if (ok) {
@@ -703,7 +736,7 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
     if (ok && kept) {
         g_stat.pauses++;
         if (own_ok) {
-            *more = kept_batch(next, want, got, t0, pause_ns, kept == 2);
+            *more = kept_batch(next, want, got, t0, pause_ns);
         } else {
             g_stat.kept_refused++;
             *more = 0;
@@ -737,6 +770,10 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
                 case O2N_RECLAIM_FAILED:
                     g_stat.own_failed++;
                     break;
+                case O2N_RECLAIM_RESTORE_FAILED:
+                    g_stat.own_failed++;
+                    ok = false;
+                    goto resume;
                 }
                 if (armTicksToNs(armGetSystemTick() - t0) >= pause_ns) {
                     break;
@@ -761,17 +798,18 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
             case O2N_RECLAIM_FAILED:
                 g_stat.failed++;
                 break;
+            case O2N_RECLAIM_RESTORE_FAILED:
+                g_stat.failed++;
+                ok = false;
+                goto resume;
             }
             if (armTicksToNs(armGetSystemTick() - t0) >= pause_ns) {
                 break;
             }
         }
     }
-    for (uint32_t i = 0; i < n; i++) {
-        if (paused[i]) {
-            svcSetThreadActivity(handles[i], ThreadActivity_Runnable);
-        }
-    }
+resume:
+    resume_game(&game);
     uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
     o2n_pause_unlock();
     __atomic_add_fetch(&g_stat.pause_ns_total, ns, __ATOMIC_RELAXED);
@@ -781,8 +819,7 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
     return ok;
 }
 
-/* The prescan of a background pass: at a low priority on any application
-   core, then the thread's priority and cores as they were. */
+/* Temporarily run the prescan at low priority on any application core. */
 static void prescan_low(uint64_t want)
 {
     s32 prio = -1, ideal = 0;
@@ -803,21 +840,18 @@ static void prescan_low(uint64_t want)
     }
     if (!g_stat.bg_noted) {
         g_stat.bg_noted = true;
-        O2N_INFO("memory reclaim: background passes prescan at priority 0x%x on cores 0x%lx "
-                 "(%s, %s) and pause the game %lu ms at a time, %lu ms apart; below %lu MiB "
-                 "free they run as before",
+        O2N_INFO("memory reclaim: background and low-yield passes prescan at priority 0x%x "
+                 "on cores 0x%lx (%s, %s); background batches use %lu ms pauses, %lu ms apart",
                  RECLAIM_SCAN_PRIORITY, (unsigned long)RECLAIM_SCAN_CORES,
                  low ? "priority set" : "priority unchanged",
                  wide ? "cores set" : "cores unchanged",
                  (unsigned long)(RECLAIM_BG_PAUSE_NS / 1000000ull),
-                 (unsigned long)(RECLAIM_BG_GAP_NS / 1000000ull),
-                 (unsigned long)(RECLAIM_URGENT >> 20));
+                 (unsigned long)(RECLAIM_BG_GAP_NS / 1000000ull));
     }
 }
 
-/* failed: a map has failed (the game's, or the runtime's own of given-back
-   memory): the reused runs of the kept data may go too, last. */
-static uint64_t pass(uint64_t want, bool background, bool failed)
+/* failed: a map has failed (the game's or the runtime's). */
+static uint64_t pass(uint64_t want, bool bg_pauses, bool failed)
 {
     if (!g_ready || !g_o2n_commit.enabled || !want ||
         __atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
@@ -827,45 +861,40 @@ static uint64_t pass(uint64_t want, bool background, bool failed)
         want = RECLAIM_MAX_PASS;
     }
     uint64_t got = 0;
-    if (background) {
+    bool low_prescan = bg_pauses || g_last_cpu_got < RECLAIM_NOW_WORTH;
+    if (low_prescan) {
         prescan_low(want + want / 4);
     } else {
         prescan(want + want / 4);
     }
-    uint64_t pause_ns = background ? RECLAIM_BG_PAUSE_NS : RECLAIM_PAUSE_NS;
-    uint64_t gap_ns = background ? RECLAIM_BG_GAP_NS : RECLAIM_GAP_NS;
+    uint64_t pause_ns = bg_pauses ? RECLAIM_BG_PAUSE_NS : RECLAIM_PAUSE_NS;
+    uint64_t gap_ns = bg_pauses ? RECLAIM_BG_GAP_NS : RECLAIM_GAP_NS;
     uint32_t next = 0;
     bool stopped = false;
     int more = 0;
     while (next < g_nruns && got < want && resource_left() > RECLAIM_RESOURCE_SPARE) {
-        if (!batch(&next, want, &got, pause_ns, 0, &more)) {
+        if (!batch(&next, want, &got, pause_ns, false, &more)) {
             stopped = true;
             break;
         }
         svcSleepThread(gap_ns); /* let the game run between pauses */
     }
-    /* Then the data finalized pools left (o2n/giveback.h O2nGbKeep): only
-       when memory must be found (below RECLAIM_URGENT, a failed map, the
-       runtime's own map), never in a background pass. A game may make a pool
-       over that data again and use it, so it goes last: first the runs it
-       never made a pool over again, then, only for a map that failed, the
-       others. No pause when nothing is noted. */
-    for (int kind = 1; kind <= (failed ? 2 : 1); kind++) {
-        if (background || !g_own_on || stopped ||
-            !__atomic_load_n(&g_o2n_gb_keep.n, __ATOMIC_RELAXED)) {
-            break;
-        }
+    g_last_cpu_got = got;
+    /* After a failed allocation, top up an uninterrupted zero-page scan.
+       kept_batch still protects finalized data with observed pool reuse. */
+    uint64_t kept_want = want < RECLAIM_NOW_WORTH ? want : RECLAIM_NOW_WORTH;
+    if (o2n_reclaim_kept_needed(failed, stopped, got, kept_want) && g_own_on &&
+        __atomic_load_n(&g_o2n_gb_keep.n, __ATOMIC_RELAXED)) {
         uint32_t knext = 0, locked = 0;
         more = 1;
-        while (more && got < want && resource_left() > RECLAIM_RESOURCE_SPARE) {
-            if (!batch(&knext, want, &got, pause_ns, kind, &more)) {
-                stopped = true;
+        while (more && got < kept_want && resource_left() > RECLAIM_RESOURCE_SPARE) {
+            if (!batch(&knext, kept_want, &got, pause_ns, true, &more)) {
                 break;
             }
             if (more == 2 && ++locked > 8) {
                 break;
             }
-            if (more) {
+            if (more && got < kept_want) {
                 svcSleepThread(gap_ns);
             }
         }
@@ -1030,179 +1059,376 @@ void o2n_reclaim_log_status(bool final)
     log_scan();
 }
 
-typedef struct {
-    uint64_t addr;
-    uint32_t rc;
-} RestoreArg;
+/* The two instructions used to exercise the real fault paths. The exception
+   entry can return to their shared ret with a nonzero result. */
+extern const char o2n_reclaim_probe_load[], o2n_reclaim_probe_store[];
+uint32_t o2n_reclaim_probe_read(uint64_t addr, uint64_t *out);
+uint32_t o2n_reclaim_probe_write(uint64_t addr, uint64_t value);
 
-static void restore_later(void *p)
+#define PROBE_ABORT UINT32_MAX /* no failing SVC (the access kept faulting) */
+static O2nReclaimProbe g_probe;
+static uint32_t g_probe_last, g_probe_first_rc;
+static bool g_probe_helper_live;
+static const char *g_probe_test;
+static char g_probe_status[192];
+
+__attribute__((target("general-regs-only")))
+uint32_t o2n_reclaim_probe_fixup(uint64_t tls, uint64_t pc, uint64_t far, uint32_t esr, uint32_t rc)
 {
-    RestoreArg *a = p;
-    svcSleepThread(5000000);
-    a->rc = svcSetMemoryPermission((void *)(uintptr_t)a->addr, O2N_COMMIT_PAGE, Perm_Rw);
+    uint64_t owner = __atomic_load_n(&g_probe.tls, __ATOMIC_ACQUIRE);
+    if (!owner || owner != tls) {
+        return 0;
+    }
+    O2nReclaimProbe p = {owner, g_probe.pc, g_probe.far};
+    return o2n_reclaim_probe_matches(&p, tls, pc, far, esr) ? rc : 0;
 }
 
-/* At boot, on the first two chunks of the heap range: a part of a chunk and
-   a whole chunk given back and touched again (the exception entry maps the
-   hole, or the chunk), and a write to a read-only page that another thread
-   makes writable 5 ms later (the entry retries the permission fault).
-   Everything is undone. A failure turns reclaims off; a broken exception
-   entry stops the boot here (the summary says so). */
+static void probe_stage(const char *stage)
+{
+    if (!g_probe_first_rc) {
+        g_probe_first_rc = g_probe_last;
+    }
+    snprintf(g_probe_status, sizeof(g_probe_status),
+             "%s reclaim self-test: %s (last SVC 0x%x, first failure 0x%x)",
+             g_probe_test, stage, g_probe_last, g_probe_first_rc);
+    o2n_log(g_probe_last ? O2N_LOG_ERROR : O2N_LOG_INFO, "memory reclaim: %s", g_probe_status);
+    /* With logging off or error-only, keep the checkpoint in the summary. */
+    if (o2n_log_get_level() < O2N_LOG_INFO) {
+        o2n_summary_write(g_probe_status);
+    }
+}
+
+static void probe_arm(const char *pc, uint64_t addr)
+{
+    g_probe.pc = (uintptr_t)pc;
+    g_probe.far = addr;
+    __atomic_store_n(&g_probe.tls, (uintptr_t)armGetTls(), __ATOMIC_RELEASE);
+}
+
+static bool probe_finish_access(uint32_t rc)
+{
+    __atomic_store_n(&g_probe.tls, 0, __ATOMIC_RELEASE);
+    if (rc && rc != PROBE_ABORT) {
+        g_probe_last = rc;
+    }
+    probe_stage(rc ? "probe access returned from exception" : "probe access completed");
+    return !rc;
+}
+
+static bool probe_read(const char *stage, uint64_t addr, uint64_t expected)
+{
+    uint64_t word;
+    probe_stage(stage);
+    probe_arm(o2n_reclaim_probe_load, addr);
+    return probe_finish_access(o2n_reclaim_probe_read(addr, &word)) && word == expected;
+}
+
+static bool probe_write(const char *stage, uint64_t addr, uint64_t value)
+{
+    probe_stage(stage);
+    probe_arm(o2n_reclaim_probe_store, addr);
+    return probe_finish_access(o2n_reclaim_probe_write(addr, value));
+}
+
+static uint32_t probe_result(uint32_t rc)
+{
+    if (rc && !g_probe_first_rc) {
+        g_probe_first_rc = rc;
+    }
+    return g_probe_last = rc;
+}
+
+static uint32_t probe_query(MemoryInfo *mi, uint64_t addr)
+{
+    u32 pi;
+    return probe_result(svcQueryMemory(mi, &pi, addr));
+}
+
+static bool probe_plain(uint64_t addr, uint64_t size)
+{
+    MemoryInfo mi;
+    return !probe_query(&mi, addr) && mi.type == MemType_Heap && mi.perm == Perm_Rw &&
+           mi.attr == 0 && mi.addr <= addr && addr + size <= mi.addr + mi.size;
+}
+
+static uint32_t probe_map(uint64_t addr, uint64_t size)
+{
+    return probe_result(o2n_commit_svc_map(addr, size));
+}
+
+static uint32_t probe_unmap(uint64_t addr, uint64_t size)
+{
+    return probe_result(o2n_commit_svc_unmap(addr, size));
+}
+
+static uint32_t probe_phys_unmap_run(uint64_t addr, uint64_t size)
+{
+    char stage[64];
+    snprintf(stage, sizeof(stage), "unmap run 0x%lx+0x%lx start",
+             (unsigned long)addr, (unsigned long)size);
+    probe_stage(stage);
+    uint32_t rc = probe_unmap(addr, size);
+    snprintf(stage, sizeof(stage), "unmap run 0x%lx+0x%lx returned",
+             (unsigned long)addr, (unsigned long)size);
+    probe_stage(stage);
+    return rc;
+}
+
+static uint32_t probe_phys_query(uint64_t addr, uint64_t *end, bool *resident)
+{
+    return probe_result(o2n_gate_phys_query(addr, end, resident));
+}
+
+static uint32_t probe_protect(uint64_t addr, uint64_t size, bool writable)
+{
+    return probe_result(svcSetMemoryPermission((void *)(uintptr_t)addr, size,
+                                               writable ? Perm_Rw : Perm_R));
+}
+
+static const O2nReclaimOps k_probe_ops = {probe_plain, probe_protect, probe_unmap, o2n_safe_all_zero};
+static const O2nGbOps k_probe_gb_ops = {probe_phys_unmap_run, probe_map, o2n_safe_all_zero};
+
+static uint32_t probe_release_heap(uint64_t addr, uint64_t size)
+{
+    return o2n_gb_phys_unmap(NULL, NULL, addr, size, &k_probe_gb_ops, probe_phys_query).rc;
+}
+
+static uint32_t probe_release_own(uint64_t addr, uint64_t size)
+{
+    return o2n_gb_phys_unmap(&g_o2n_gb, &g_o2n_gb_keep, addr, size,
+                             &k_probe_gb_ops, probe_phys_query).rc;
+}
+
+/* Static storage also covers the error path where waiting on the helper
+   itself fails. In that case boot exits without releasing its stack or
+   reusing the probe range. */
+static struct {
+    uint64_t addr;
+    uint32_t rc;
+} g_restore;
+
+static void restore_later(void *arg)
+{
+    (void)arg;
+    svcSleepThread(5000000);
+    uint32_t rc = svcSetMemoryPermission((void *)(uintptr_t)g_restore.addr, O2N_COMMIT_PAGE, Perm_Rw);
+    __atomic_store_n(&g_restore.rc, rc, __ATOMIC_RELEASE);
+}
+
+static bool probe_permission(uint64_t addr)
+{
+    const uint64_t page = O2N_COMMIT_PAGE;
+    g_restore.addr = addr;
+    g_restore.rc = PROBE_ABORT;
+    Thread t;
+    probe_stage("create permission helper");
+    g_probe_last = threadCreate(&t, restore_later, NULL, NULL, 0x2000, 0x2c, -2);
+    if (g_probe_last) {
+        probe_stage("permission helper creation failed");
+        return false;
+    }
+
+    probe_stage("set probe page read-only");
+    bool read_only = !probe_protect(addr, page, false);
+    bool ok = false;
+    if (read_only) {
+        probe_stage("start permission helper and write read-only probe page");
+        g_probe_last = threadStart(&t);
+        if (g_probe_last) {
+            probe_stage("permission helper start failed");
+        } else {
+            g_probe_helper_live = true;
+            probe_arm(o2n_reclaim_probe_store, addr);
+            ok = probe_finish_access(o2n_reclaim_probe_write(addr, 8));
+            g_probe_last = svcWaitSynchronizationSingle(t.handle, 1000000000ULL);
+            if (g_probe_last) {
+                probe_stage("permission helper wait failed");
+                return false;
+            }
+            g_probe_helper_live = false;
+            g_probe_last = __atomic_load_n(&g_restore.rc, __ATOMIC_ACQUIRE);
+            probe_stage("permission helper restore completed");
+            ok = ok && !g_probe_last;
+        }
+        if (!ok) {
+            probe_protect(addr, page, true);
+            probe_stage("launcher permission rollback completed");
+        }
+    } else {
+        probe_stage("set read-only failed");
+    }
+    g_probe_last = threadClose(&t);
+    probe_stage("permission helper close completed");
+    return ok && !g_probe_last && probe_read("verify permission probe write", addr, 8);
+}
+
+/* Heap holes, whole-chunk remaps and an in-flight permission restore. */
 static bool self_test(void)
 {
     O2nCommit *c = &g_o2n_commit;
     uint64_t chunk = 1ull << c->shift, base = c->base, page = O2N_COMMIT_PAGE;
-    if (chunk < 16 * page || c->limit || !c->enabled) {
+    if (chunk < 16 * page || c->cap < 2 * chunk || c->limit || !c->enabled) {
         O2N_INFO("memory reclaim self-test: skipped (chunk 0x%lx, limit 0x%lx, enabled %u)",
                  (unsigned long)chunk, (unsigned long)c->limit, c->enabled);
         return false;
     }
-    o2n_summary_write("Stopped in the memory reclaim self-test at boot (a touch of a page it gave "
-                      "back did not resume). See last.log.");
-    O2N_INFO("memory reclaim self-test: on 0x%lx (if the log ends here, the exception entry does "
-             "not map a reclaimed page again)",
-             (unsigned long)base);
-    o2n_logfile_pump();
+
+    g_boot_ok = false;
+    g_probe_test = "lazy heap";
+    g_probe_last = g_probe_first_rc = 0;
+    probe_stage("commit two probe chunks");
     __atomic_store_n(&c->limit, 2 * chunk, __ATOMIC_RELEASE);
-    bool ok = o2n_commit_range(c, base, 2 * chunk) == 0;
-    volatile uint64_t *w = (volatile uint64_t *)(uintptr_t)base;
+    g_probe_last = o2n_commit_range(c, base, 2 * chunk);
+    probe_stage("commit completed");
+    bool ok = !g_probe_last &&
+              probe_write("seed nonzero word", base, 0x0123456789abcdefull);
     MemoryInfo mi;
-    u32 pi;
-    uint64_t rep0 = c->repeats;
-    O2nReclaimResult part = O2N_RECLAIM_BUSY, whole = O2N_RECLAIM_BUSY, again = O2N_RECLAIM_BUSY;
-    uint32_t hole_type = 0xff, perm_rc = 0xffffffff;
-    uint64_t back = 1;
     if (ok) {
-        w[0] = 0x0123456789abcdefull; /* page 0 is not zero */
-        part = o2n_commit_reclaim(c, base + 4 * page, 4 * page, &k_ops);
-        svcQueryMemory(&mi, &pi, base + 5 * page);
-        hole_type = mi.type;
-        back = w[(5 * page) / 8 + 1];            /* a hole: mapped again by the entry */
-        w[(6 * page) / 8] = 6;                    /* and written */
-        again = o2n_commit_reclaim(c, base + 12 * page, 4 * page, &k_ops);
-        whole = o2n_commit_reclaim(c, base + chunk, chunk, &k_ops);
-        back |= *(volatile uint64_t *)(uintptr_t)(base + chunk + 64); /* mapped again */
-        /* A permission fault the entry retries. */
-        RestoreArg ra = {base + 8 * page, 0xffffffff};
-        Thread t;
-        if (R_SUCCEEDED(svcSetMemoryPermission((void *)(uintptr_t)ra.addr, page, Perm_R)) &&
-            R_SUCCEEDED(threadCreate(&t, restore_later, &ra, NULL, 0x2000, 0x2c, -2))) {
-            threadStart(&t);
-            w[(8 * page) / 8] = 8;
-            threadWaitForExit(&t);
-            threadClose(&t);
-            perm_rc = ra.rc;
-        }
-        ok = part == O2N_RECLAIM_DONE && hole_type == MemType_Unmapped && back == 0 &&
-             w[(6 * page) / 8] == 6 && again == O2N_RECLAIM_DONE && whole == O2N_RECLAIM_DONE &&
-             perm_rc == 0 && w[(8 * page) / 8] == 8 && w[0] == 0x0123456789abcdefull;
+        probe_stage("reclaim four pages and query the hole");
+        ok = o2n_commit_reclaim(c, base + 4 * page, 4 * page, &k_probe_ops) == O2N_RECLAIM_DONE &&
+             !probe_query(&mi, base + 5 * page) && mi.type == MemType_Unmapped;
     }
-    O2N_INFO("memory reclaim self-test: part of a chunk %d (then state 0x%x), touched again reads "
-             "%s; whole chunk %d; read-only write retried (restore 0x%x); %lu retries -> %s",
-             part, hole_type, back ? "not zero" : "zero", whole, perm_rc,
-             (unsigned long)(c->repeats - rep0), ok ? "ok" : "FAILED");
+    ok = ok && probe_read("fault in heap hole", base + 5 * page + 8, 0) &&
+         probe_write("write remapped heap hole", base + 6 * page, 6);
+    if (ok) {
+        probe_stage("reclaim four more pages and a whole chunk");
+        ok = o2n_commit_reclaim(c, base + 12 * page, 4 * page, &k_probe_ops) == O2N_RECLAIM_DONE &&
+             o2n_commit_reclaim(c, base + chunk, chunk, &k_probe_ops) == O2N_RECLAIM_DONE;
+    }
+    ok = ok && probe_read("fault in whole heap chunk", base + chunk + 64, 0) &&
+         probe_permission(base + 8 * page) &&
+         probe_read("check remapped page contents", base + 6 * page, 6) &&
+         probe_read("check original page contents", base, 0x0123456789abcdefull);
+
+    probe_stage("release heap probe backing");
     __atomic_store_n(&c->limit, 0, __ATOMIC_RELEASE);
-    o2n_commit_release(c, o2n_commit_svc_unmap);
-    svcQueryMemory(&mi, &pi, base);
-    return ok && mi.type == MemType_Unmapped;
+    if (!g_probe_helper_live) {
+        g_probe_last = o2n_commit_release(c, probe_release_heap);
+        probe_stage("release completed");
+        bool clean = !g_probe_last && !probe_query(&mi, base) && mi.type == MemType_Unmapped;
+        g_boot_ok = ok && clean;
+    }
+    probe_stage(g_boot_ok ? "passed" : "FAILED");
+    return g_boot_ok;
 }
 
-/* With own-memory reclaims, at boot, on two chunks near the top of the side range
-   (inside the give-back's range, below the NVN self-test's 4 MiB, before any
-   queue uses the range): a run that is not all zero is kept and stays
-   writable; a zero chunk is given back and touched (the exception entry maps
-   it again, it reads zero, its bit is cleared); a write to a read-only page
-   that another thread makes writable 5 ms later is retried (`own` set).
-   Everything is undone, the counters too. A failure leaves own-memory reclaims off;
-   a broken exception entry stops the boot here (the summary says so). */
+/* The give-back's two direct chunks and a deferred mapping below the NVN
+   self-test's 4 MiB. Neither probe range has game or GPU users yet. */
 static bool own_self_test(void)
 {
     O2nGiveback *g = &g_o2n_gb;
     uint64_t side = g_o2n_gate.lazy_side, page = O2N_COMMIT_PAGE;
     uint64_t a = side ? side + O2N_SIDE_SIZE - (4ull << 20) - 4 * OWN_CHUNK : 0;
-    if (!a || !g->bits || a < g->base || a + 2 * OWN_CHUNK > g->base + g->size) {
-        O2N_INFO("memory reclaim: own-memory self-test: skipped (side range 0x%lx, give-back "
-                 "range 0x%lx+0x%lx)",
-                 (unsigned long)side, (unsigned long)g->base, (unsigned long)g->size);
+    g_probe_test = "own-memory";
+    g_probe_last = g_probe_first_rc = 0;
+    if (!a || !g->bits || a < g->base || a + 4 * OWN_CHUNK > g->base + g->size) {
+        probe_stage("no probe range");
         return false;
     }
-    uint32_t mrc = o2n_commit_svc_map(a, 2 * OWN_CHUNK);
-    if (mrc) {
-        O2N_INFO("memory reclaim: own-memory self-test: MapPhysicalMemory(0x%lx) -> 0x%x",
-                 (unsigned long)a, mrc);
+
+    probe_stage("map two probe chunks");
+    if (probe_map(a, 2 * OWN_CHUNK)) {
+        probe_stage("map failed");
         return false;
     }
     uint64_t given0 = g->given, peak0 = g->peak, taken0 = g->taken, faults0 = g->faults,
-             reclaimed0 = g->reclaimed, rep0 = g_o2n_commit.repeats;
-    o2n_summary_write("Stopped in the own-memory self-test at boot (a touch of a chunk it gave "
-                      "back did not resume). See last.log.");
-    O2N_INFO("memory reclaim: own-memory self-test on 0x%lx (if the log ends here, the exception "
-             "entry does not map a chunk given back again)",
-             (unsigned long)a);
-    o2n_logfile_pump();
+             reclaimed0 = g->reclaimed, deferred0 = g->deferred;
     __atomic_store_n(&g->own, 1, __ATOMIC_RELEASE);
-    volatile uint64_t *w = (volatile uint64_t *)(uintptr_t)a;
-    const uint64_t second = OWN_CHUNK / 8;
-    w[second + 3] = 0x5a5a5a5a; /* the second chunk is not zero */
-    O2nReclaimResult nz = o2n_gb_reclaim(g, a, 2 * OWN_CHUNK, &k_ops);
-    w[second + 4] = 4; /* writable again */
-    O2nReclaimResult done = o2n_gb_reclaim(g, a, OWN_CHUNK, &k_ops);
-    MemoryInfo mi;
-    u32 pi;
-    svcQueryMemory(&mi, &pi, a);
-    uint32_t gone = mi.type;
-    bool marked = o2n_gb_is_out(g, a);
-    uint64_t back = w[7]; /* the entry maps it again: reads zero */
-    bool cleared = !o2n_gb_is_out(g, a) && g->faults == faults0 + 1;
-    RestoreArg ra = {a + 2 * page, 0xffffffff};
-    Thread t;
-    if (R_SUCCEEDED(svcSetMemoryPermission((void *)(uintptr_t)ra.addr, page, Perm_R)) &&
-        R_SUCCEEDED(threadCreate(&t, restore_later, &ra, NULL, 0x2000, 0x2c, -2))) {
-        threadStart(&t);
-        w[(2 * page) / 8] = 8;
-        threadWaitForExit(&t);
-        threadClose(&t);
+
+    bool ok = probe_write("seed nonzero chunk", a + OWN_CHUNK + 24, 0x5a5a5a5a);
+    if (ok) {
+        probe_stage("check nonzero run and restore its permissions");
+        ok = o2n_gb_reclaim(g, a, 2 * OWN_CHUNK, &k_probe_ops) == O2N_RECLAIM_NOT_ZERO;
     }
-    bool ok = nz == O2N_RECLAIM_NOT_ZERO && done == O2N_RECLAIM_DONE &&
-              gone == MemType_Unmapped && marked && back == 0 && cleared && ra.rc == 0 &&
-              w[(2 * page) / 8] == 8 && w[second + 3] == 0x5a5a5a5a && w[second + 4] == 4;
-    O2N_INFO("memory reclaim: own-memory self-test: not zero %d, zero chunk %d (then state 0x%x, "
-             "%s), touched again reads %s (%s); read-only write retried (restore 0x%x); %lu "
-             "retries -> %s",
-             nz, done, gone, marked ? "marked" : "not marked", back ? "not zero" : "zero",
-             cleared ? "mark cleared" : "mark kept", ra.rc,
-             (unsigned long)(g_o2n_commit.repeats - rep0), ok ? "ok" : "FAILED");
-    uint32_t urc = o2n_commit_svc_unmap(a, 2 * OWN_CHUNK);
-    (void)o2n_gb_forget(g, a, 2 * OWN_CHUNK);
+    ok = ok && probe_write("write restored nonzero chunk", a + OWN_CHUNK + 32, 4);
+    MemoryInfo mi;
+    if (ok) {
+        probe_stage("reclaim zero chunk and query its backing");
+        ok = o2n_gb_reclaim(g, a, OWN_CHUNK, &k_probe_ops) == O2N_RECLAIM_DONE &&
+             !probe_query(&mi, a) && mi.type == MemType_Unmapped && o2n_gb_is_out(g, a);
+    }
+    ok = ok && probe_read("fault in reclaimed chunk", a + 56, 0) &&
+         !o2n_gb_is_out(g, a) && g->faults == faults0 + 1 &&
+         probe_permission(a + 2 * page) &&
+         probe_read("check original chunk", a + OWN_CHUNK + 24, 0x5a5a5a5a) &&
+         probe_read("check restored chunk", a + OWN_CHUNK + 32, 4);
+
+    probe_stage("release direct probe backing");
+    if (!g_probe_helper_live) {
+        g_probe_last = probe_release_own(a, 2 * OWN_CHUNK);
+        probe_stage("direct probe release completed");
+        ok = ok && !g_probe_last;
+    }
+    if (ok) {
+        const uint64_t start = a + page, size = 4 * OWN_CHUNK - 2 * page;
+        const uint64_t first = a + OWN_CHUNK, second = first + OWN_CHUNK;
+        uint64_t deferred = 0;
+        uint32_t undo_rc = 0;
+        O2nGbLazyMap plan;
+        probe_stage("apply deferred physical mapping");
+        ok = o2n_gb_lazy_plan(g, start, size, O2N_GB_FAULT_RESERVE + 2 * OWN_CHUNK, &plan);
+        if (ok) {
+            uint32_t rc = o2n_gb_apply_lazy(g, &plan, &k_probe_gb_ops, &deferred, &undo_rc);
+            if (rc) {
+                g_probe_last = rc;
+                probe_stage("deferred mapping failed");
+            }
+            ok = !rc && deferred == 2 * OWN_CHUNK;
+        }
+        if (ok && !probe_query(&mi, first) && mi.type == MemType_Unmapped) {
+            uint64_t lo = mi.addr, hi = mi.addr + mi.size;
+            ok = o2n_gb_query(g, first, &lo, &hi) && lo == first && hi == second + OWN_CHUNK &&
+                 probe_read("fault in deferred chunk", first, 0) && !o2n_gb_is_out(g, first);
+        } else {
+            ok = false;
+        }
+        if (ok) {
+            probe_stage("partially unmap second deferred chunk");
+            ok = !probe_release_own(second + page, page) &&
+                 !o2n_gb_is_out(g, second) &&
+                 !probe_query(&mi, second + page) && mi.type == MemType_Unmapped &&
+                 !probe_query(&mi, second) && mi.type == MemType_Heap;
+        }
+        if (undo_rc) {
+            g_probe_last = undo_rc;
+        }
+        probe_stage("release deferred probe backing");
+        g_probe_last = probe_release_own(a, 4 * OWN_CHUNK);
+        probe_stage("deferred probe release completed");
+        ok = ok && !g_probe_last;
+    }
     g->given = given0;
     g->peak = peak0;
     g->taken = taken0;
     g->faults = faults0;
     g->reclaimed = reclaimed0;
-    svcQueryMemory(&mi, &pi, a);
-    ok = ok && urc == 0 && mi.type == MemType_Unmapped;
+    g->deferred = deferred0;
+    ok = ok && !probe_query(&mi, a) && mi.type == MemType_Unmapped;
     if (!ok) {
         __atomic_store_n(&g->own, 0, __ATOMIC_RELEASE);
     }
+    probe_stage(ok ? "passed" : "FAILED");
     return ok;
 }
 
-void o2n_reclaim_own(void)
+bool o2n_reclaim_boot_ok(void)
 {
-    if (!g_ready || !g_own_hi) {
-        O2N_INFO("memory reclaim: the memory the game maps itself is not given back (reclaims "
-                 "are off, or there is no range for it)");
-        return;
-    }
-    if (!o2n_nvn_gb_ready()) {
-        O2N_INFO("memory reclaim: the memory the game maps itself is not given back (the "
-                 "give-back cannot cover the alias region)");
-        return;
+    return g_boot_ok;
+}
+
+const char *o2n_reclaim_boot_status(void)
+{
+    return g_probe_status;
+}
+
+bool o2n_reclaim_own(void)
+{
+    if (!g_ready || !g_own_hi || !o2n_nvn_gb_ready()) {
+        O2N_INFO("memory reclaim: own-memory self-test skipped (reclaims or alias coverage off)");
+        return true;
     }
     if (!own_self_test()) {
-        O2N_ERR("memory reclaim: own-memory self-test failed; the memory the game maps itself "
-                "is only counted");
-        return;
+        return false;
     }
     g_own_on = true;
     O2N_INFO("memory reclaim: own memory: passes also give back all-zero 64 KiB chunks of the "
@@ -1210,6 +1436,7 @@ void o2n_reclaim_own(void)
              "most %lu KiB",
              (unsigned long)g_own_lo, (unsigned long)g_own_hi,
              (unsigned long)(OWN_RUN_MAX >> 10));
+    return true;
 }
 
 bool o2n_reclaim_init(void)

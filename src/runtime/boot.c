@@ -786,6 +786,7 @@ static void log_header(const O2nConfig *cfg, const char *game)
 static void supervise(Handle game_thread)
 {
     svcSetThreadPriority(CUR_THREAD_HANDLE, SUPERVISOR_PRIORITY);
+    __atomic_store_n(&g_o2n_reclaim_supervised, 1, __ATOMIC_RELEASE);
     /* Applications cannot create kernel events (pm's EventCountMax is 0), so
        the stop reason is polled; the stopping thread parks, so 100 ms of
        latency costs nothing. */
@@ -884,6 +885,7 @@ static void supervise(Handle game_thread)
         o2n_logfile_pump();
     }
 
+    __atomic_store_n(&g_o2n_reclaim_supervised, 0, __ATOMIC_RELEASE);
     /* Let the stopping thread finish its log lines. */
     svcSleepThread(50000000ULL);
     o2n_diagfile_finish(3000000000ULL);
@@ -2200,10 +2202,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         while ((1u << (shift - 10)) < gi->lazy_chunk_kib) {
             shift++;
         }
-        if (!o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift)) {
+        bool lazy = o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift);
+        if (!o2n_reclaim_boot_ok()) {
+            FAIL("%s", o2n_reclaim_boot_status());
+        }
+        if (!lazy) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");
-        } else {
-            o2n_reclaim_own();
+        } else if (!o2n_reclaim_own()) {
+            FAIL("%s", o2n_reclaim_boot_status());
         }
     } else {
         O2N_INFO("memory = real: the game gets the real heap");

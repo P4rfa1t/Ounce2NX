@@ -296,8 +296,7 @@ O2nReclaimResult o2n_commit_reclaim(O2nCommit *c, uint64_t addr, uint64_t size,
         return O2N_RECLAIM_BUSY;
     }
     if (ops->all_zero((const void *)(uintptr_t)addr, size) != 1) {
-        ops->protect(addr, size, true);
-        return O2N_RECLAIM_NOT_ZERO;
+        return ops->protect(addr, size, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_NOT_ZERO;
     }
     uint64_t idx = (addr - c->base) >> c->shift;
     if (whole) {
@@ -305,8 +304,7 @@ O2nReclaimResult o2n_commit_reclaim(O2nCommit *c, uint64_t addr, uint64_t size,
         __atomic_fetch_and(&c->bitmap[idx / 64], ~bit, __ATOMIC_ACQ_REL);
         if (ops->unmap(addr, size)) {
             __atomic_fetch_or(&c->bitmap[idx / 64], bit, __ATOMIC_ACQ_REL);
-            ops->protect(addr, size, true);
-            return O2N_RECLAIM_FAILED;
+            return ops->protect(addr, size, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_FAILED;
         }
         __atomic_fetch_sub(&c->chunks, 1, __ATOMIC_RELAXED);
         /* As in o2n_commit_drop: marked again meanwhile means mapped. */
@@ -316,8 +314,7 @@ O2nReclaimResult o2n_commit_reclaim(O2nCommit *c, uint64_t addr, uint64_t size,
     } else {
         mark_hole(c, idx);
         if (ops->unmap(addr, size)) {
-            ops->protect(addr, size, true);
-            return O2N_RECLAIM_FAILED;
+            return ops->protect(addr, size, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_FAILED;
         }
         mark_hole(c, idx);
     }
