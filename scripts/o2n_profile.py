@@ -37,9 +37,13 @@ VERSION_TITLE_KEYS = ("module_id",)
 # hand for a game already in games/, filled in by pack-game.py new.
 TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         "games", LOCAL_NAME + ".template")
+# NACP language entries in libnx order, independent of the system language enum.
+NACP_LANGUAGES = ("en-US", "en-GB", "ja", "fr", "de", "es-419", "es", "it",
+                  "nl", "fr-CA", "pt", "ru", "ko", "zh-Hant", "zh-Hans", "pt-BR")
 # Only in profile.ini of a profile folder: make game reads them.
 TITLE_KEYS = ("name", "folder", "title_id", "version", "author", "display_version",
-              "save_size", "save_journal_size", "module_id")
+              "save_size", "save_journal_size", "module_id") + tuple(
+                  "name." + lang for lang in NACP_LANGUAGES)
 # Only in local.ini of a profile folder: paths on this machine, the
 # handheld clocks asked for on this console (game.ini's handheld_clocks) and
 # how the movies are re-encoded (the desktop app's Movies row).

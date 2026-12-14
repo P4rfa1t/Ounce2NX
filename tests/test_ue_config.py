@@ -36,6 +36,16 @@ class ConfigTests(unittest.TestCase):
         self.src.write_bytes(cfg.build(fmt, entries, self.key))
         return fmt, entries
 
+    def test_local_shadows(self):
+        for kind in ("point", "spot"):
+            density = f"r.shadow.texelsperpixel{kind}light"
+            updates = f"r.shadow.maxnum{kind}shadowcacheupdatesperframe"
+            cfg.validate(density, "0.5")
+            cfg.validate(updates, "1")
+            for name, value in ((density, "0"), (density, "2.1"), (updates, "0"), (updates, "1.5")):
+                with self.assertRaises(ValueError):
+                    cfg.validate(name, value)
+
     def test_round_trip_all_modes(self):
         for index in (False, True):
             for encrypted in (False, True):
@@ -51,6 +61,20 @@ class ConfigTests(unittest.TestCase):
                         self.assertEqual(result, {MEMBER: cfg.Entry(RAW.replace(b"1200", b"800"),
                                                                    method, encrypted)})
                         self.dest.unlink()
+
+    def test_shadow_budget(self):
+        section = "Sage DeviceProfile"
+        raw = b"[Sage DeviceProfile]\n+CVars=r.Shadow.DistanceScale=0.7\n"
+        out = cfg.edit(raw, section, {"r.Shadow.DistanceScale": "0.75",
+                                      "r.Shadow.WholeSceneShadowCacheMb": "16"})
+        self.assertEqual(out, b"[Sage DeviceProfile]\n+CVars=r.Shadow.DistanceScale=0.75\n"
+                              b"+CVars=r.Shadow.WholeSceneShadowCacheMb=16\n")
+        for key, values in (("r.Shadow.DistanceScale", ("-1", "1.01", "nan", "1e0", "0.1\n")),
+                            ("r.Shadow.WholeSceneShadowCacheMb", ("0", "1025", "1.5")),
+                            ("r.Shadow.MaxPointShadowResolution", ("512",))):
+            for value in values:
+                with self.assertRaises(ValueError):
+                    cfg.edit(raw, section, {key: value})
 
     def test_header_and_ciphertext_digest(self):
         self.make()
@@ -80,10 +104,16 @@ class ConfigTests(unittest.TestCase):
             ("r.DynamicRes.OperationMode", 0, 2),
             ("r.DynamicRes.MinScreenPercentage", 1, 100),
             ("r.DynamicRes.MaxScreenPercentage", 1, 100),
+            ("r.TranslucencyLightingVolumeDim", 16, 64),
+            ("sg.AntiAliasingQuality", 0, 3),
+            ("r.PostProcessAAQuality", 0, 6),
+            ("r.MaxAnisotropy", 1, 16),
             ("r.SSR.Quality", 0, 4),
             ("r.AmbientOcclusionLevels", 0, 3),
             ("r.BloomQuality", 0, 5),
             ("r.DepthOfFieldQuality", 0, 4),
+            ("r.Streaming.Boost", 1, 2),
+            ("r.DynamicRes.FrameTimeBudget", 1, 100),
             ("r.SSS.Scale", 0, 1),
             ("r.SSS.Quality", 0, 1),
         ):

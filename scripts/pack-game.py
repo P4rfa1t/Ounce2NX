@@ -137,7 +137,7 @@ def read_profile(path):
 
 # NACP fields (libnx NacpStruct offsets).
 NACP_LANG_ENTRY_SIZE = 0x300
-NACP_LANG_COUNT = 16
+NACP_LANG_COUNT = len(o2n_profile.NACP_LANGUAGES)
 NACP_SUPPORTED_LANG = 0x302C
 NACP_ALL_LANGUAGES = 0x0000FFFF
 NACP_VIDEO_CAPTURE = 0x3035  # 0 disabled, 1 enabled (the title hands am its buffer), 2 automatic
@@ -181,6 +181,15 @@ def fix_nacp(path, tid, prof):
         end = start + NACP_LANG_ENTRY_SIZE
         if not any(nacp[start:end]):
             nacp[start:end] = default_entry
+    # Apply overrides after fallback so an en-US override stays local to that slot.
+    for i, lang in enumerate(o2n_profile.NACP_LANGUAGES):
+        key = "name." + lang
+        if key in prof:
+            title = prof[key].encode("utf-8")
+            if not title or len(title) >= 0x200 or b"\0" in title:
+                die("%s must be 1 to 511 UTF-8 bytes without NUL" % key)
+            start = i * NACP_LANG_ENTRY_SIZE
+            nacp[start:start + 0x200] = title.ljust(0x200, b"\0")
     struct.pack_into("<I", nacp, NACP_SUPPORTED_LANG, NACP_ALL_LANGUAGES)
     if prof.get("save_size"):
         struct.pack_into("<q", nacp, NACP_USER_SAVE, prof["save_size"])

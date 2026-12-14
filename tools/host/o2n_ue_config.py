@@ -34,14 +34,23 @@ LIMITS = {
     "r.streaming.poolsize": (1, 16384),
     "r.streaming.maxtempmemoryallowed": (1, 1024),
     "r.rendertargetpoolmin": (0, 4096),
+    "r.shadow.maxnumpointshadowcacheupdatesperframe": (1, 64),
+    "r.shadow.maxnumspotshadowcacheupdatesperframe": (1, 64),
     "r.shadow.csm.maxcascades": (1, 10),
     "r.shadow.maxcsmresolution": (128, 8192),
     "r.shadow.maxresolution": (128, 8192),
+    "r.shadow.wholesceneshadowcachemb": (1, 1024),
     "r.streaming.mipbias": (0, 4),
+    "r.streaming.boost": (1, 2),
     "r.streaming.usepertexturebias": (0, 1),
     "r.dynamicres.operationmode": (0, 2),
+    "r.dynamicres.frametimebudget": (1, 100),
     "r.dynamicres.minscreenpercentage": (1, 100),
     "r.dynamicres.maxscreenpercentage": (1, 100),
+    "r.translucencylightingvolumedim": (16, 64),
+    "sg.antialiasingquality": (0, 3),
+    "r.postprocessaaquality": (0, 6),
+    "r.maxanisotropy": (1, 16),
     "r.ssr.quality": (0, 4),
     "r.ambientocclusionlevels": (0, 3),
     "r.bloomquality": (0, 5),
@@ -52,7 +61,13 @@ LIMITS = {
 
 
 def validate(name, value):
-    if name == "r.setres":
+    if name in ("r.shadow.texelsperpixelpointlight", "r.shadow.texelsperpixelspotlight"):
+        if re.fullmatch(r"[01](?:[.][0-9]{1,3})?|2(?:[.]0{1,3})?", value) and float(value) > 0:
+            return
+    elif name == "r.shadow.distancescale":
+        if re.fullmatch(r"(?:0(?:[.][0-9]{1,3})?|1(?:[.]0{1,3})?)", value):
+            return
+    elif name == "r.setres":
         if re.fullmatch(r"[1-9][0-9]{2,3}x[1-9][0-9]{2,3}", value):
             return
     elif name in LIMITS and re.fullmatch(r"[0-9]{1,5}", value):

@@ -120,6 +120,25 @@ class PackNacpTests(TemporaryTreeTests):
                 self.assertEqual(result[0x3035], 1)
                 self.assertEqual(struct.unpack_from("<qq", result, 0x3080), sizes)
 
+    def test_localized_titles_use_nacp_order_and_preserve_publisher(self):
+        packer = o2n_engine.script("pack_game", "pack-game.py")
+        path = self.root / "control.nacp"
+        data = bytearray(0x4000)
+        data[:7] = b"Default"
+        data[0x200:0x206] = b"Studio"
+        path.write_bytes(data)
+        packer.fix_nacp(path, 0, {"name.en-US": "US", "name.ja": "空", "name.ko": "하늘",
+                                   "name.zh-Hant": "雲", "name.zh-Hans": "云"})
+        result = path.read_bytes()
+        titles = {0: "US", 2: "空", 12: "하늘", 13: "雲", 14: "云"}
+        for i in range(16):
+            start = i * 0x300
+            expected = titles.get(i, "Default").encode().ljust(512, b"\0")
+            self.assertEqual(result[start:start + 768], expected + b"Studio".ljust(256, b"\0"))
+        with self.assertRaises(SystemExit):
+            packer.fix_nacp(path, 0, {"name.ja": "空" * 171})
+        self.assertEqual(path.read_bytes(), result)
+
     def test_fix_nacp_rejects_truncated_file(self):
         packer = o2n_engine.script("pack_game", "pack-game.py")
         path = self.root / "control.nacp"
