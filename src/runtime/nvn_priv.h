@@ -613,6 +613,9 @@ typedef struct {
     DkViewport vp[16];
     DkRasterizerState rast;
     uint32_t rast_discard;
+    uint8_t mask0, blend_enable0;
+    uint32_t scene_gen, scene_w, scene_h;
+    uint64_t scene_frame;
     uint8_t stencil_mask[2], stencil_ref[2], stencil_vmask[2];
     /* Per deko3d graphics stage: its shader needs more scratch than the queue. */
     uint8_t gover[DkStage_MaxGraphics];
@@ -1096,33 +1099,32 @@ static inline DkImageFormat nvn_window_raw_format(uint32_t nvn_format)
     }
 }
 void o2n_up_failed(void);
-/* Scene upscaler (scene_upscale, nvn_dk.c scene_stretch) and FXAA
-   (scene_fxaa: FXAA on the scene first, then the upscale, mode O2N_UP_NONE
-   a bilinear pass), service thread. o2n_up_scene_ready: mode (with fxaa)
+/* Scene upscaler (nvn_dk.c scene_stretch), with optional scene AA first.
+   O2N_UP_NONE with AA runs bilinear. o2n_up_scene_ready: mode (with AA)
    can upscale into a w x h target of NVN format nvn_format (RGBA8 or its
    sRGB form); the first call sets up the queue and runs the self-check.
    o2n_up_scene: after *before, upscales the part of img (w x h) that
    viewport rectangle vr drew to all of img, and signals *done; false:
    nothing was submitted. */
-bool o2n_up_scene_ready(uint32_t mode, bool fxaa, uint32_t nvn_format, uint32_t w, uint32_t h);
-bool o2n_up_scene(uint32_t mode, bool fxaa, const DkFence *before, const DkImage *img,
-                  uint32_t w, uint32_t h, O2nUpRect vr, DkFence *done);
+bool o2n_up_scene_ready(uint32_t mode, O2nAaMode aa, uint32_t nvn_format, uint32_t w, uint32_t h,
+                        uint32_t scene_w, uint32_t scene_h);
+bool o2n_up_scene(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkImage *img,
+                  uint32_t w, uint32_t h, O2nUpRect vr, bool keep_alpha, DkFence *done);
 /* The DLSS stand-in's upscale (scene_upscale, nvn_dk.c dlss_upscale) and
-   FXAA (scene_fxaa: FXAA on the input first, then the upscale, mode
-   O2N_UP_NONE a bilinear pass; at 1:1 FXAA alone), service thread.
-   o2n_up_dlss_ready: mode (with fxaa) can upscale from NVN format
+   scene AA (first, or alone at 1:1), service thread.
+   o2n_up_dlss_ready: mode (with AA) can upscale from NVN format
    in_format to out_format into an output of at most w x h (RGBA8 and its
    sRGB form to either, or RGBA16F and RG11B10F to either: linear light,
-   through the tone map), with FXAA's result for an input of up to
+   through the tone map), with an AA intermediate for an input of up to
    fx_w x fx_h (0: 1:1, none needed); the first call sets up the queue and
    runs the self-check, the first float one the float check. o2n_up_dlss:
    after *before, upscales the rectangle crop of in (in_w x in_h) onto the
    rectangle dst of out (out_w x out_h, no smaller than crop), both in
    memory coordinates (first row first), and signals *done; false: nothing
    was submitted. */
-bool o2n_up_dlss_ready(uint32_t mode, bool fxaa, uint32_t in_format, uint32_t out_format,
+bool o2n_up_dlss_ready(uint32_t mode, O2nAaMode aa, uint32_t in_format, uint32_t out_format,
                        uint32_t w, uint32_t h, uint32_t fx_w, uint32_t fx_h);
-bool o2n_up_dlss(uint32_t mode, bool fxaa, const DkFence *before, const DkImage *in,
+bool o2n_up_dlss(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkImage *in,
                  uint32_t in_format, uint32_t in_w, uint32_t in_h, O2nUpRect crop,
                  const DkImage *out, uint32_t out_format, uint32_t out_w, uint32_t out_h,
                  O2nUpRect dst, DkFence *done);
@@ -1183,4 +1185,5 @@ bool o2n_nvn_may_drop(uint64_t addr);
 void o2n_nvn_shader_cache_stats(uint32_t *used, uint32_t *full);
 /* An image view from a texture slot and an NVN view (NULL: whole texture). */
 bool o2n_nvn_view(uint32_t tex, const NvnView *v, DkImageView *out);
+bool o2n_nvn_descriptor(DkImageDescriptor *d, const DkImageView *view, uint32_t format, bool image);
 

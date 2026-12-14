@@ -8,7 +8,7 @@ export DEVKITARM
 export DEVKITA64
 export PATH := $(DEVKITPRO)/tools/bin:$(DEVKITPRO)/devkitA64/bin:$(PATH)
 
-.PHONY: all app game gui shader-tools check-cave check-public clean
+.PHONY: all app game gui shader-tools check-cave check-i18n check-public clean
 
 all: app
 
@@ -40,6 +40,14 @@ shader-tools:
 CAVE_SRC := $(wildcard games/*/asm/*.s games/*/versions/*/asm/*.s games/*/parked/asm/*.s)
 check-cave:
 	python3 -I scripts/o2n_cave.py --check $(CAVE_SRC) && echo "check-cave: $(words $(CAVE_SRC)) source(s) match"
+
+# Settings gets its English filter labels and option names from the C model.
+check-i18n:
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	$(CC) -std=c11 -Wall -Wextra -Werror -Iinclude -ffunction-sections -Wl,--gc-sections \
+	    tests/test_upscale.c src/common/{config,upscale,settings_model,util,pgate,patch,bisect,peek}.c \
+	    -lm -o "$$dir/check"; \
+	"$$dir/check" "$$dir/game.ini" "$$dir/settings.ini"
 
 # No private data, local paths or game files in the tree.
 check-public:

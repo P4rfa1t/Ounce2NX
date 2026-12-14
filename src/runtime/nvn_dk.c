@@ -50,6 +50,8 @@
 #include "o2n/fpsblock.h"
 #include "o2n/gamelog.h"
 #include "o2n/passtime.h"
+#include "o2n/scene_stretch.h"
+#include "o2n/livesize.h"
 #include "o2n/pgate.h"
 #include "o2n/clearskip.h"
 #include "o2n/diagfile.h"
@@ -5622,6 +5624,9 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
         return k_fail;
     }
     q->rs.rast_discard = 0;
+    q->rs.mask0 = DkColorMask_RGBA;
+    q->rs.blend_enable0 = false;
+    q->rs.scene_gen = 0;
     dkRasterizerStateDefaults(&q->rs.rast);
     for (int i = 0; i < 16; i++) {
         q->rs.vp[i].near = 0.0f;
@@ -11613,28 +11618,29 @@ static void list_split(NvnQueueHost *q)
    dynamic resolution) with that target's size as its first size. Such a
    shader can reach the lowered scene through its texture coordinates only
    (the game's own picture would be wrong otherwise), so a smaller viewport
-   draws the same picture smaller. With scene_fxaa the runtime's FXAA runs
+   draws the same picture smaller. With scene AA the runtime's filter runs
    on the scene first, then the upscale (the runtime's bilinear pass in
    place of the game's own stretch when no upscaler is chosen). A scene at
    the target's size is no lowered texture: no stretch is found, and no
-   FXAA runs. */
+   scene AA runs. */
 typedef struct {
     const NvnTexHost *t; /* the target */
     uint32_t w, h;       /* the scene's size */
     uint32_t src;        /* its texture slot */
+    bool bindless;       /* preserve the conversion draw's alpha */
     uint32_t mode;       /* the upscaler (scene_upscale) */
-    bool fxaa;           /* FXAA first (scene_fxaa) */
+    O2nAaMode aa;        /* anti-aliasing before scaling */
 } SceneStretch;
 
 /* The scene upscaler is off after an error: the game's own stretch, and
-   without the runtime's FXAA no anti-aliasing (the game's own is off). */
+   without runtime anti-aliasing. */
 static void scene_stretch_off(void)
 {
     O2N_ERR("NVN: upscale: off after that error; the game's stretch of its scene stays%s",
-            g_o2n_gfx.scene_fxaa ? ", without FXAA (no anti-aliasing)" : "");
+            g_o2n_gfx.scene_aa ? ", without runtime anti-aliasing" : "");
     o2n_up_failed();
     g_o2n_gfx.scene_upscale = 0;
-    g_o2n_gfx.scene_fxaa = false;
+    g_o2n_gfx.scene_aa = O2N_AA_NONE;
 }
 
 static uint32_t g_ss_done;
@@ -11651,8 +11657,142 @@ static bool scene_shape_ok(uint32_t w, uint32_t h, uint32_t tw, uint32_t th)
     return off <= 2u + h / 64u;
 }
 
-static bool scene_stretch_find(const NvnReplayState *rs, uint32_t count, uint32_t instances,
-                               SceneStretch *ss)
+static NvnTexHost *scene_target(const NvnReplayState *rs, uint32_t i)
+{
+    if (!rs->have_rt || i >= rs->last_rt.ncolor || i >= 8) {
+        return NULL;
+    }
+    NvnTexHost *h = nvn_tex_host(rs->last_rt.color[i].tex);
+    return h && h->gen == rs->last_rt_gen[i + 1] ? h : NULL;
+}
+
+static bool scene_read(uint32_t *out, const uint64_t binding[2], unsigned words)
+{
+    uint64_t addr = binding[0], size = words * sizeof(*out);
+    GpuCpuSpan span;
+    if (!addr || binding[1] < size || addr > UINT64_MAX - size ||
+        !gpu_cpu_span(addr, size, &span)) {
+        return false;
+    }
+    memcpy(out, span.cpu + (addr - span.lo), size);
+    return true;
+}
+
+static bool scene_descriptor(const uint64_t pool[2], uint32_t id, uint32_t words[8])
+{
+    uint64_t offset = (uint64_t)id * 32;
+    if (!pool[0] || id >= pool[1] || pool[0] > UINT64_MAX - offset ||
+        !scene_read(words, (uint64_t[]){pool[0] + offset, 32}, 8)) {
+        return false;
+    }
+    for (unsigned i = 0; i < 8; i++) {
+        if (words[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Registration spans pools. Require an exact match in the active pool. */
+static bool scene_texture(uint32_t id, const uint32_t desc[8], RecTarget *out)
+{
+    const NvnRegEntry *e = nvn_reg_find(false, id);
+    DkImageView view;
+    const NvnTexHost *tex = e ? nvn_tex_host(e->slot) : NULL;
+    if (!tex || !tex->ok || !o2n_nvn_view(e->slot, &e->view, &view) ||
+        view.mipLevelOffset || view.layerOffset) {
+        return false;
+    }
+    DkImageDescriptor expected;
+    o2n_nvn_descriptor(&expected, &view, tex->format, false);
+    *out = (RecTarget){e->slot, 0, e->view};
+    return memcmp(desc, &expected, sizeof(expected)) == 0;
+}
+
+/* Remember the actual viewport of the preceding color draw. A descriptor
+   for a sampled asset, or a texture recreated in the same slot, cannot
+   establish that it was a scene render target. */
+static void scene_producer(NvnReplayState *rs)
+{
+    if (!g_o2n_gfx.scene_upscale && !g_o2n_gfx.scene_aa) {
+        return;
+    }
+    rs->scene_gen = 0;
+    const DkViewport *v = &rs->vp[0];
+    const NvnTexHost *t = scene_target(rs, 0);
+    if (!t || !t->ok || t->target != NVN_TARGET_2D || rs->last_rt.ncolor != 1 ||
+        v->x || v->y || !(v->width >= 32 && v->height >= 32 &&
+                          v->width <= t->width && v->height <= t->height) ||
+        v->width != (uint32_t)v->width || v->height != (uint32_t)v->height ||
+        !rs->mask0 || rs->rast_discard ||
+        (rs->have_sc0 && (rs->sc0.x || rs->sc0.y || rs->sc0.width < v->width ||
+                          rs->sc0.height < v->height))) {
+        return;
+    }
+    const NvnView *view = &rs->last_rt.color[0].view;
+    if ((view->set & NVN_VIEW_LEVELS) && view->base_level) {
+        return;
+    }
+    rs->scene_gen = t->gen;
+    rs->scene_frame = g_presents_seen;
+    rs->scene_w = (uint32_t)v->width;
+    rs->scene_h = (uint32_t)v->height;
+}
+
+/* A fullscreen rectangle with a split handle and vertex/fragment bounds.
+   Keep the game's draw (including its swizzles, UV orientation and color
+   transform) at active size, then filter the converted target before UI. */
+static uint32_t scene_bindless(const NvnReplayState *rs, const NvnShader *s,
+                               const NvnTexHost *dst)
+{
+    const DkScissor *sc = &rs->sc0;
+    if (!rs->scene_gen || rs->scene_frame != g_presents_seen ||
+        rs->last_rt.ncolor != 1 || (dst->format != 0x25 && dst->format != 0x38) ||
+        rs->scene_w >= dst->width || rs->scene_h >= dst->height ||
+        rs->blend_enable0 || rs->mask0 != DkColorMask_RGBA || rs->rast_discard ||
+        dst->target != NVN_TARGET_2D || dst->samples > 1 || dst != scene_target(rs, 0) ||
+        copy_format(&rs->last_rt.color[0]) != dst->format ||
+        (rs->have_sc0 && (sc->x || sc->y || sc->width < dst->width || sc->height < dst->height)) ||
+        s->nimg || s->nsbuf || s->nc2tex || !reads_bank(s, 16) ||
+        !reads_bank(s, O2N_PACK_CBUF_GAME)) {
+        return 0;
+    }
+    const uint64_t *cb = rs->ubo[NVN_STAGE_FRAGMENT][16 - O2N_PACK_CBUF_GAME];
+    const uint64_t *ps = rs->ubo[NVN_STAGE_FRAGMENT][0];
+    const uint64_t *vs = rs->ubo[NVN_STAGE_VERTEX][0];
+    uint32_t words[16], id, sid, desc[8];
+    RecTarget input;
+    if (cb[1] != sizeof(words) || !scene_read(words, cb, 16) ||
+        !o2n_scene_handle(words, &id, &sid) ||
+        !scene_descriptor(rs->samp_pool, sid, desc) ||
+        !scene_descriptor(rs->tex_pool, id, desc) || !scene_texture(id, desc, &input)) {
+        return 0;
+    }
+    const NvnTexHost *src = nvn_tex_host(input.tex);
+    uint32_t fmt = copy_format(&input);
+    if (!src || src == dst || src->gen != rs->scene_gen || src->target != NVN_TARGET_2D ||
+        src->samples > 1 || src->buffer || src->cut ||
+        (fmt != 0x9a && fmt != 0x25 && fmt != 0x38 && fmt != 0x9c)) {
+        return 0;
+    }
+    float vertex[12], pixel[6];
+    if (!scene_read(words, vs, 12)) {
+        return 0;
+    }
+    memcpy(vertex, words, sizeof(vertex));
+    if (!scene_read(words, ps, 6)) {
+        return 0;
+    }
+    memcpy(pixel, words, sizeof(pixel));
+    if (!o2n_scene_rect(vertex, pixel, dst->width, dst->height, src->width, src->height,
+                        rs->scene_w, rs->scene_h)) {
+        return 0;
+    }
+    return input.tex;
+}
+
+static bool scene_stretch_find(const NvnReplayState *rs, uint32_t prim, uint32_t count,
+                               uint32_t instances, SceneStretch *ss)
 {
     if (count > 6 || instances != 1 || !rs->have_rt || !rs->last_rt.ncolor) {
         return false;
@@ -11676,6 +11816,12 @@ static bool scene_stretch_find(const NvnReplayState *rs, uint32_t count, uint32_
         return false;
     }
     uint32_t w = 0, h = 0, src = 0;
+    ss->bindless = !s->ntex && prim == DkPrimitive_Triangles && (count == 3 || count == 6);
+    if (ss->bindless) {
+        src = scene_bindless(rs, s, t);
+        w = rs->scene_w;
+        h = rs->scene_h;
+    }
     for (uint32_t k = 0; k < s->ntex; k++) {
         uint32_t sl = s->tex[k].slot;
         uint64_t hd = rs->tex[NVN_STAGE_FRAGMENT][sl & 31];
@@ -11759,22 +11905,22 @@ static bool scene_stretch_find(const NvnReplayState *rs, uint32_t count, uint32_
 
 /* Before the draw: whether it is the stretch and the upscaler takes it;
    then viewport 0 (and scissor 0) shrink to the scene's size. */
-static bool scene_stretch_begin(NvnQueueHost *q, uint32_t count, uint32_t instances,
-                                SceneStretch *ss)
+static bool scene_stretch_begin(NvnQueueHost *q, uint32_t prim, uint32_t count,
+                                uint32_t instances, SceneStretch *ss)
 {
     NvnReplayState *rs = &q->rs;
     uint32_t mode = g_o2n_gfx.scene_upscale;
-    bool fxaa = g_o2n_gfx.scene_fxaa;
-    if (!scene_stretch_find(rs, count, instances, ss)) {
+    O2nAaMode aa = g_o2n_gfx.scene_aa;
+    if (!scene_stretch_find(rs, prim, count, instances, ss)) {
         return false;
     }
     ss->mode = mode;
-    ss->fxaa = fxaa;
+    ss->aa = aa;
     if (ss->t->format != 0x25 && ss->t->format != 0x38) {
         /* RGBA8 or its sRGB form only (nvn_upscale.c). */
         ONCE("NVN: upscale: the game stretches its scene into a target of format 0x%x, not one "
              "the scene upscaler takes; its own stretch stays for it%s",
-             ss->t->format, fxaa ? ", without FXAA" : "");
+             ss->t->format, aa ? ", without scene AA" : "");
         return false;
     }
     bool ok = false;
@@ -11784,16 +11930,20 @@ static bool scene_stretch_begin(NvnQueueHost *q, uint32_t count, uint32_t instan
         scene_stretch_off();
         return false;
     }
-    ok = o2n_up_scene_ready(mode, fxaa, ss->t->format, ss->t->width, ss->t->height);
+    /* Reserve the source allocation, not just this frame's dynamic crop.
+       The game still draws its BGRA view into the RGBA target first. */
+    const NvnTexHost *source = nvn_tex_host(ss->src);
+    ok = source && ss->w <= source->width && ss->h <= source->height &&
+         o2n_up_scene_ready(mode, aa, ss->t->format, ss->t->width, ss->t->height,
+                            source->width, source->height);
     GUARD_END(&g);
     if (!ok) {
         /* The set-up failed: told once by the upscaler. */
-        if (fxaa) {
-            ONCE("NVN: upscale: the game's stretch of its scene stays, without FXAA (no "
-                 "anti-aliasing)");
+        if (aa) {
+            ONCE("NVN: upscale: the game retains its original scene stretch");
         }
         g_o2n_gfx.scene_upscale = 0;
-        g_o2n_gfx.scene_fxaa = false;
+        g_o2n_gfx.scene_aa = O2N_AA_NONE;
         return false;
     }
     DkViewport v = rs->vp[0];
@@ -11808,7 +11958,7 @@ static bool scene_stretch_begin(NvnQueueHost *q, uint32_t count, uint32_t instan
         sc.height = y1 > sc.y ? y1 - sc.y : 0;
         dkCmdBufSetScissors(q->cb, 0, &sc, 1);
     }
-    if (!g_ss_done) {
+    if (!g_ss_done && !ss->bindless) {
         const NvnTexHost *src = nvn_tex_host(ss->src);
         char zn[64] = "";
         if (rs->last_rt.depth.tex) {
@@ -11819,7 +11969,7 @@ static bool scene_stretch_begin(NvnQueueHost *q, uint32_t count, uint32_t instan
                  "%ux%u) into texture %u (%ux%u, format 0x%x%s): %s takes it",
                  ss->src, ss->w, ss->h, src ? src->full_w : 0u, src ? src->full_h : 0u,
                  rs->last_rt.color[0].tex, ss->t->width, ss->t->height, ss->t->format, zn,
-                 o2n_up_passes(mode, fxaa));
+                 o2n_up_passes(mode, aa));
     }
     return true;
 }
@@ -11846,8 +11996,8 @@ static void scene_stretch_end(NvnQueueHost *q, const SceneStretch *ss)
         scene_stretch_off();
     } else {
         O2nUpRect vr = {0, 0, ss->w, ss->h};
-        ok = o2n_up_scene(ss->mode, ss->fxaa, &before, &ss->t->img, ss->t->width, ss->t->height,
-                          vr, &done);
+        ok = o2n_up_scene(ss->mode, ss->aa, &before, &ss->t->img, ss->t->width, ss->t->height,
+                          vr, ss->bindless, &done);
         GUARD_END(&g);
     }
     ring_begin(q);
@@ -11869,15 +12019,15 @@ static void scene_stretch_end(NvnQueueHost *q, const SceneStretch *ss)
 }
 
 /* The DLSS stand-in's copy (nvn.c nvnCommandBufferEvaluateDlss, marked
-   REC_T2T_DLSS) with Bilinear + sharpening or FSR 1 for the scene
-   (scene_upscale), FXAA first with scene_fxaa: the list ends, the upscaler
+   REC_T2T_DLSS) with the selected scene upscaler and AA: the list ends, the upscaler
    runs from the network's input to its output on its own queue, and the
    next list waits for it, as for the scene's stretch. An evaluation that
-   does not enlarge (1:1) stays a copy, or with FXAA gets FXAA alone.
+   does not enlarge (1:1) stays a copy, or gets scene AA alone.
    False: the filtered copy runs. Each guarded call has a frame of its own:
    nothing is read after a jump back. */
-static __attribute__((noinline)) bool dlss_ready(uint32_t mode, bool fxaa, const NvnTexHost *in,
-                                                 const NvnTexHost *out, bool same)
+static __attribute__((noinline)) bool dlss_ready(uint32_t mode, O2nAaMode aa, const NvnTexHost *in,
+                                                 const NvnTexHost *out, O2nUpRect crop,
+                                                 O2nUpRect dst, bool same)
 {
     NvnGuard g;
     if (GUARD_TRY(&g)) {
@@ -11885,16 +12035,16 @@ static __attribute__((noinline)) bool dlss_ready(uint32_t mode, bool fxaa, const
         O2N_ERR("NVN: upscale: off after that error; the DLSS stand-in keeps its filtered copy");
         o2n_up_failed();
         g_o2n_gfx.scene_upscale = 0;
-        g_o2n_gfx.scene_fxaa = false;
+        g_o2n_gfx.scene_aa = O2N_AA_NONE;
         return false;
     }
-    bool ok = o2n_up_dlss_ready(mode, fxaa, in->format, out->format, out->width, out->height,
-                                same ? 0 : in->width, same ? 0 : in->height);
+    bool ok = o2n_up_dlss_ready(mode, aa, in->format, out->format, dst.w, dst.h,
+                                same ? 0 : crop.w, same ? 0 : crop.h);
     GUARD_END(&g);
     return ok;
 }
 
-static __attribute__((noinline)) bool dlss_run(uint32_t mode, bool fxaa, const DkFence *before,
+static __attribute__((noinline)) bool dlss_run(uint32_t mode, O2nAaMode aa, const DkFence *before,
                                                const NvnTexHost *in, const NvnTexHost *out,
                                                const O2nUpRect *crop, const O2nUpRect *dst,
                                                DkFence *done)
@@ -11905,10 +12055,10 @@ static __attribute__((noinline)) bool dlss_run(uint32_t mode, bool fxaa, const D
         O2N_ERR("NVN: upscale: off after that error; the DLSS stand-in keeps its filtered copy");
         o2n_up_failed();
         g_o2n_gfx.scene_upscale = 0;
-        g_o2n_gfx.scene_fxaa = false;
+        g_o2n_gfx.scene_aa = O2N_AA_NONE;
         return false;
     }
-    bool ran = o2n_up_dlss(mode, fxaa, before, &in->img, in->format, in->width, in->height, *crop,
+    bool ran = o2n_up_dlss(mode, aa, before, &in->img, in->format, in->width, in->height, *crop,
                            &out->img, out->format, out->width, out->height, *dst, done);
     GUARD_END(&g);
     return ran;
@@ -11917,7 +12067,7 @@ static __attribute__((noinline)) bool dlss_run(uint32_t mode, bool fxaa, const D
 static bool dlss_upscale(NvnQueueHost *q, const RecCopyT2T *r)
 {
     uint32_t mode = g_o2n_gfx.scene_upscale;
-    bool fxaa = g_o2n_gfx.scene_fxaa;
+    O2nAaMode aa = g_o2n_gfx.scene_aa;
     const NvnTexHost *in = nvn_tex_host(r->src.tex), *out = nvn_tex_host(r->dst.tex);
     const char *why = NULL;
     if (!in || !out || !in->ok || !out->ok) {
@@ -11952,10 +12102,10 @@ static bool dlss_upscale(NvnQueueHost *q, const RecCopyT2T *r)
     O2nUpRect dst = {(uint32_t)r->dr.x, (uint32_t)r->dr.y, (uint32_t)r->dr.width,
                      (uint32_t)r->dr.height};
     bool same = crop.w == dst.w && crop.h == dst.h;
-    if (same && !fxaa) {
+    if (same && !aa) {
         return false; /* 1:1: the copy is the same picture */
     }
-    if (!dlss_ready(mode, fxaa, in, out, same)) {
+    if (!dlss_ready(mode, aa, in, out, crop, dst, same)) {
         return false; /* told by the upscaler */
     }
     NvnReplayState *rs = &q->rs;
@@ -11965,7 +12115,7 @@ static bool dlss_upscale(NvnQueueHost *q, const RecCopyT2T *r)
     tc_flush(q->cb, rs);
     dkCmdBufSignalFence(q->cb, &before, true);
     ring_submit(q);
-    bool ran = dlss_run(mode, fxaa, &before, in, out, &crop, &dst, &done);
+    bool ran = dlss_run(mode, aa, &before, in, out, &crop, &dst, &done);
     ring_begin(q);
     if (ran) {
         dkCmdBufWaitFence(q->cb, &done);
@@ -12074,6 +12224,7 @@ static __attribute__((noinline)) void held_send(NvnQueueHost *q)
         }
     }
     if (m & O2N_HELD_CHMASK) {
+        q->rs.mask0 = h->chmask & 15;
         DkColorWriteState w = {h->chmask};
         dkCmdBufBindColorWriteState(cb, &w);
         g_held_sent++;
@@ -12570,6 +12721,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecWords *r = pl;
         DkColorState c;
         memcpy(&c, r->words, 4);
+        rs->blend_enable0 = c.blendEnableMask & 1;
         dkCmdBufBindColorState(cb, &c);
         break;
     }
@@ -12580,6 +12732,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             g_held_recs++;
             break;
         }
+        rs->mask0 = r->words[0] & 15;
         DkColorWriteState w = {r->words[0]};
         dkCmdBufBindColorWriteState(cb, &w);
         break;
@@ -12656,8 +12809,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDraw *r = pl;
         if (draw_ready(q, r->prim)) {
             SceneStretch ss;
-            bool up = !rs->fold_n && (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
-                      scene_stretch_begin(q, r->count, r->instances, &ss);
+            bool up = !rs->fold_n && (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_aa) &&
+                      scene_stretch_begin(q, r->prim, r->count, r->instances, &ss);
             c0_base_instance(cb, rs, r->base_instance);
             for (uint32_t c = 0, nc = FOLD_COPIES(rs); c < nc; c++) {
                 fold_copy(q, c);
@@ -12666,7 +12819,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
             vp_scene_draw(&rs->vp[0]);
             if (up) {
+                rs->scene_gen = 0;
                 scene_stretch_end(q, &ss);
+            } else {
+                scene_producer(rs);
             }
             if (g_hls_state == 1) {
                 hls_after_draw(q, op, pl);
@@ -12678,8 +12834,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDrawIdx *r = pl;
         if (draw_ready(q, r->prim)) {
             SceneStretch ss;
-            bool up = !rs->fold_n && (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
-                      scene_stretch_begin(q, r->count, r->instances, &ss);
+            bool up = !rs->fold_n && (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_aa) &&
+                      scene_stretch_begin(q, r->prim, r->count, r->instances, &ss);
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             c0_base_instance(cb, rs, r->base_instance);
             for (uint32_t c = 0, nc = FOLD_COPIES(rs); c < nc; c++) {
@@ -12689,7 +12845,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
             vp_scene_draw(&rs->vp[0]);
             if (up) {
+                rs->scene_gen = 0;
                 scene_stretch_end(q, &ss);
+            } else {
+                scene_producer(rs);
             }
             if (g_hls_state == 1) {
                 hls_after_draw(q, op, pl);
@@ -12879,7 +13038,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             break;
         }
         color_seen_note(q, r->dst.tex, &r->dst.view);
-        if (r->mark == REC_T2T_DLSS && (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
+        if (r->mark == REC_T2T_DLSS && (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_aa) &&
             dlss_upscale(q, r)) {
             wlog_tex(q, W_DLSS, r->dst.tex, &r->dst.view, &r->dr);
             break;
@@ -16734,7 +16893,7 @@ static void sgt_note(uint64_t r, uint64_t gpu_us, uint64_t took_us)
     }
     uint64_t load_us = gpu_us + g_sgt_rest_us;
     g_sgt.rest_us += g_sgt_rest_us;
-    uint64_t ns = load_us * 1000u * fps / 60u * 100u / g_sgt_aim;
+    uint64_t ns = o2n_live_normalize(load_us, fps, g_sgt_aim);
     __atomic_store_n(&g_sgt_ns, ns, __ATOMIC_RELEASE);
     __atomic_store_n(&g_sgt_of, r, __ATOMIC_RELEASE);
     g_sgt.n++;

@@ -129,19 +129,52 @@ option = shadow:half off Shadow map: 1024
 option = shadow:off on Shadow map: Off
 ```
 
-A choice can also turn on the runtime's FXAA. A game that anti-aliases
-with DLSS gets none on the Switch 1, because the runtime's DLSS stand-in
-reads no motion vectors. With this line the stand-in runs FXAA on the scene
-before it upscales it, while that choice is on:
+### Scene anti-aliasing and scaling
+
+The runtime can filter a scene before the DLSS stand-in or a recognized
+scene stretch scales it. Declare the options before the lines that use them.
 
 ```
-option = aa:fxaa on Anti-aliasing: Forced FXAA
+option = aa:console on Anti-aliasing: FXAA 3.11 Console
+option = aa:fxaa off Anti-aliasing: FXAA
+option = aa:fast off Anti-aliasing: SMAA 1x Fast
+option = aa:smaa off Anti-aliasing: SMAA 1x
 option = aa:off off Anti-aliasing: Off
+scene_fxaa_console = @aa:console on
 scene_fxaa = @aa:fxaa on
+scene_smaa_fast = @aa:fast on
+scene_smaa = @aa:smaa on
 ```
 
-If the game also has an anti-aliasing pass of its own, patch it off in the
-same choice, so the two don't both run.
+Use each key once. Omit the option reference to enable a filter unconditionally.
+If several apply, the runtime picks SMAA 1x, SMAA 1x Fast, FXAA, then
+FXAA 3.11 Console in that order. Disable the game's own AA in the same
+choice to avoid filtering twice. The SMAA passes estimate coverage without
+lookup textures. Fast searches two pixels in each direction instead of four.
+
+Games without an upscale group get the runtime filters in Settings. To use
+the same filters on a scene before the game draws its UI, name the group
+members after the filters and enable scene scaling.
+
+```
+option = up:bilinear on Upscaling: Bilinear
+option = up:easu off Upscaling: FSR 1 (EASU-only)
+option = up:catmull_rom off Upscaling: 5-Tap Catmull-Rom
+option = up:catrom_sharp off Upscaling: 5-Tap Catmull-Rom + Sharp
+option = up:cas off Upscaling: AMD CAS
+upscale = up bilinear
+scene_upscale = on
+```
+
+The existing `sharp` and `fsr1` choices still work. EASU-only skips the final
+sharpening pass. When the output exceeds four times the input area, CAS
+uses sharpened Catmull-Rom for that draw.
+
+For a bindless stretch, the runtime checks the CB16 handle against the
+active descriptor pool and matches the previous color draw's viewport
+to the shader's crop. If any check fails, the game keeps its own stretch.
+The conversion draw preserves alpha. Intermediate images use the source
+allocation size unless a pass needs the full output resolution.
 
 ## Several updates
 

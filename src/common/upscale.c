@@ -2,8 +2,21 @@
 
 #include <string.h>
 
-static const char *const k_name[O2N_UP_COUNT] = {"", "sharp", "fsr1"};
-static const char *const k_label[O2N_UP_COUNT] = {"None", "Bilinear + sharpening", "FSR 1"};
+#define UP_LABELS(prefix) { \
+    prefix "Bilinear", prefix "Bilinear + sharpening", prefix "FSR 1", \
+    prefix "FSR 1 (EASU-only)", prefix "5-Tap Catmull-Rom", \
+    prefix "5-Tap Catmull-Rom + Sharp", prefix "AMD CAS" \
+}
+
+static const char *const k_name[] = {"", "sharp", "fsr1", "easu", "catmull_rom",
+                                     "catrom_sharp", "cas"};
+static const char *const k_up_label[] = UP_LABELS("");
+static const char *const k_fxaa_label[] = UP_LABELS("FXAA + ");
+static const char *const k_fxaa_console_label[] = UP_LABELS("FXAA 3.11 Console + ");
+static const char *const k_smaa_fast_label[] = UP_LABELS("SMAA 1x Fast + ");
+static const char *const k_smaa_label[] = UP_LABELS("SMAA 1x + ");
+_Static_assert(sizeof(k_name) / sizeof(k_name[0]) == O2N_UP_COUNT, "upscale names");
+_Static_assert(sizeof(k_up_label) / sizeof(k_up_label[0]) == O2N_UP_COUNT, "upscale labels");
 
 const char *o2n_up_name(uint32_t mode)
 {
@@ -12,17 +25,30 @@ const char *o2n_up_name(uint32_t mode)
 
 const char *o2n_up_label(uint32_t mode)
 {
-    return mode < O2N_UP_COUNT ? k_label[mode] : k_label[0];
+    return k_up_label[mode < O2N_UP_COUNT ? mode : O2N_UP_NONE];
 }
 
-const char *o2n_up_passes(uint32_t mode, bool fxaa)
+const char *o2n_aa_label(O2nAaMode aa)
 {
-    static const char *const k_fxaa[O2N_UP_COUNT] = {"FXAA + Bilinear",
-                                                      "FXAA + Bilinear + sharpening", "FXAA + FSR 1"};
-    if (!fxaa) {
-        return o2n_up_label(mode);
+    switch (aa) {
+    case O2N_AA_FXAA: return "FXAA";
+    case O2N_AA_FXAA_CONSOLE: return "FXAA 3.11 Console";
+    case O2N_AA_SMAA_FAST: return "SMAA 1x Fast";
+    case O2N_AA_SMAA: return "SMAA 1x";
+    default: return "Off";
     }
-    return mode < O2N_UP_COUNT ? k_fxaa[mode] : k_fxaa[0];
+}
+
+const char *o2n_up_passes(uint32_t mode, O2nAaMode aa)
+{
+    uint32_t i = mode < O2N_UP_COUNT ? mode : O2N_UP_NONE;
+    switch (aa) {
+    case O2N_AA_FXAA: return k_fxaa_label[i];
+    case O2N_AA_FXAA_CONSOLE: return k_fxaa_console_label[i];
+    case O2N_AA_SMAA_FAST: return k_smaa_fast_label[i];
+    case O2N_AA_SMAA: return k_smaa_label[i];
+    default: return k_up_label[i];
+    }
 }
 
 uint32_t o2n_up_from_name(const char *name)
@@ -33,6 +59,19 @@ uint32_t o2n_up_from_name(const char *name)
         }
     }
     return O2N_UP_NONE;
+}
+
+uint32_t o2n_up_draw_mode(uint32_t mode, O2nUpRect src, O2nUpRect dst)
+{
+    if (mode == O2N_UP_CAS) {
+        uint64_t input = (uint64_t)src.w * src.h;
+        uint64_t output = (uint64_t)dst.w * dst.h;
+        /* ceil(output / 4) fits even for full-width uint32_t dimensions. */
+        if (!input || input < (output + 3) / 4) {
+            return O2N_UP_CATROM_SHARP;
+        }
+    }
+    return mode;
 }
 
 void o2n_up_uniforms(O2nUpUniforms *u, O2nUpRect src, uint32_t tex_w, uint32_t tex_h,

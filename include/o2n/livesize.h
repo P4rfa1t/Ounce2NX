@@ -37,6 +37,13 @@
 #define O2N_LIVE_OVER_N 3u
 #define O2N_LIVE_UNDER_N 30u
 
+/* The controller and the game hook share a 60 Hz scale. load_us includes
+   the estimate of non-GPU work. A full budget always maps to one refresh. */
+static inline uint64_t o2n_live_normalize(uint64_t load_us, uint32_t fps, uint32_t aim)
+{
+    return aim ? load_us * 1000u * fps / 60u * 100u / aim : 0;
+}
+
 typedef struct {
     uint32_t rw, rh;    /* the render size: the largest */
     uint32_t sw, sh;    /* one step */

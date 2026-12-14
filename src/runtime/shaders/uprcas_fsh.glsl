@@ -56,12 +56,8 @@ void main()
     // The neighbours' columns and rows, clamped once.
     int x0 = max(p.x - 1, box.x), x2 = min(p.x + 1, box.z);
     int y0 = max(p.y - 1, box.y), y2 = min(p.y + 1, box.w);
-#ifdef O2N_TM
     vec4 e4 = texelFetch(src, p, 0);
     vec3 e = e4.rgb;
-#else
-    vec3 e = texelFetch(src, p, 0).rgb;
-#endif
     vec3 b = texelFetch(src, ivec2(p.x, y0), 0).rgb;
     vec3 d = texelFetch(src, ivec2(x0, p.y), 0).rgb;
     vec3 f = texelFetch(src, ivec2(x2, p.y), 0).rgb;
@@ -69,6 +65,6 @@ void main()
 #ifdef O2N_TM
     out_colour = vec4(untonemap(rcas(b, d, e, f, h, misc.z)), e4.a);
 #else
-    out_colour = vec4(rcas(b, d, e, f, h, misc.z), 1.0);
+    out_colour = vec4(rcas(b, d, e, f, h, misc.z), misc.w > 0.0 ? e4.a : 1.0);
 #endif
 }

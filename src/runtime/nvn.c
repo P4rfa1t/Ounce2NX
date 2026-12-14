@@ -4024,6 +4024,23 @@ static NvnRegEntry *reg_entry(bool image, uint32_t id)
                                                     (id & (NVN_REG_PAGE - 1))];
 }
 
+/* Registration and bindless scene validation must produce identical descriptors.
+   Return true when the view uses a different block size. */
+bool o2n_nvn_descriptor(DkImageDescriptor *d, const DkImageView *view, uint32_t format, bool image)
+{
+    dkImageDescriptorInitialize(d, view, image, false);
+    if (view->format) {
+        const O2nNvnFormat *f = o2n_nvn_format(format);
+        uint32_t w[8];
+        o2n_memcpy(w, d, sizeof(w));
+        if (f && o2n_nvn_tic_view_dims(w, f->image, (uint32_t)view->format)) {
+            o2n_memcpy(d, w, sizeof(w));
+            return true;
+        }
+    }
+    return false;
+}
+
 static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const NvnView *v,
                          bool image)
 {
@@ -4045,21 +4062,11 @@ static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const N
         return;
     }
     DkImageDescriptor d;
-    dkImageDescriptorInitialize(&d, &view, image, false);
-    if (view.format) {
-        /* A view in a format of another block size (BC7 written as
-           RGBA32_Uint blocks): deko3d keeps the image's texel size
-           (o2n_nvn_tic_view_dims; the GPU's behaviour is unverified). */
-        const O2nNvnFormat *f = o2n_nvn_format(t->format);
-        uint32_t w[8];
-        o2n_memcpy(w, &d, sizeof(w));
-        if (f && o2n_nvn_tic_view_dims(w, f->image, (uint32_t)view.format)) {
-            o2n_memcpy(&d, w, sizeof(w));
-            ONCE("NVN: texture %u (format 0x%x) registered as %s in format 0x%x of another block "
-                 "size; its size is given in the view's texels",
-                 t->slot, t->format, image ? "an image" : "a texture",
-                 v && (v->set & NVN_VIEW_FORMAT) ? v->format : 0);
-        }
+    if (o2n_nvn_descriptor(&d, &view, t->format, image)) {
+        ONCE("NVN: texture %u (format 0x%x) registered as %s in format 0x%x of another block "
+             "size; its size is given in the view's texels",
+             t->slot, t->format, image ? "an image" : "a texture",
+             v && (v->set & NVN_VIEW_FORMAT) ? v->format : 0);
     }
     o2n_memcpy(dst, &d, sizeof(d));
     cache_flush(tp->pool, tp->off + (int64_t)id * 32, 32);

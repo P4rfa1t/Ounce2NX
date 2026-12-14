@@ -1356,8 +1356,16 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->option_bad_line) {
                 gi->option_bad_line = lineno;
             }
-        } else if (strcmp(key, "scene_fxaa") == 0) {
-            /* scene_fxaa = [@<option>] on, once. */
+        } else if (strcmp(key, "scene_fxaa") == 0 || strcmp(key, "scene_smaa") == 0 ||
+                   strcmp(key, "scene_fxaa_console") == 0 || strcmp(key, "scene_smaa_fast") == 0) {
+            O2nAaMode aa = O2N_AA_FXAA;
+            if (strcmp(key, "scene_smaa") == 0) {
+                aa = O2N_AA_SMAA;
+            } else if (strcmp(key, "scene_smaa_fast") == 0) {
+                aa = O2N_AA_SMAA_FAST;
+            } else if (strcmp(key, "scene_fxaa_console") == 0) {
+                aa = O2N_AA_FXAA_CONSOLE;
+            }
             uint32_t k = 0;
             bool ref_ok = true;
             if (*val == '@') {
@@ -1366,11 +1374,11 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 ref_ok = k != 0;
                 val = trim(val + 1 + n);
             }
-            if (ref_ok && strcmp(val, "on") == 0 && !gi->scene_fxaa) {
-                gi->scene_fxaa = true;
-                gi->scene_fxaa_opt = k;
-            } else if (!gi->scene_fxaa_bad_line) {
-                gi->scene_fxaa_bad_line = lineno;
+            if (ref_ok && strcmp(val, "on") == 0 && !gi->scene_aa[aa]) {
+                gi->scene_aa[aa] = true;
+                gi->scene_aa_opt[aa] = k;
+            } else if (!gi->scene_aa_bad_line) {
+                gi->scene_aa_bad_line = lineno;
             }
         } else if (strcmp(key, "shader_swap") == 0) {
             if (gi->shader_swap_count < O2N_SHADER_SWAP_MAX &&
@@ -1520,12 +1528,18 @@ uint32_t o2n_scene_upscale(const O2nGameInfo *gi, const O2nConfig *cfg)
     return o2n_up_from_name(cfg->upscaling);
 }
 
-bool o2n_scene_fxaa(const O2nGameInfo *gi, const O2nConfig *cfg)
+O2nAaMode o2n_scene_aa(const O2nGameInfo *gi, const O2nConfig *cfg)
 {
-    if (!gi->scene_fxaa) {
-        return false;
+    static const O2nAaMode priority[] = {O2N_AA_SMAA, O2N_AA_SMAA_FAST,
+                                         O2N_AA_FXAA, O2N_AA_FXAA_CONSOLE};
+    for (uint32_t i = 0; i < sizeof(priority) / sizeof(priority[0]); i++) {
+        O2nAaMode aa = priority[i];
+        uint32_t k = gi->scene_aa_opt[aa];
+        if (gi->scene_aa[aa] && (!k || o2n_option_on(gi, cfg, k - 1, NULL))) {
+            return (O2nAaMode)aa;
+        }
     }
-    return !gi->scene_fxaa_opt || o2n_option_on(gi, cfg, gi->scene_fxaa_opt - 1, NULL);
+    return O2N_AA_NONE;
 }
 
 bool o2n_scene_dynamic(const O2nGameInfo *gi)

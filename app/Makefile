@@ -75,7 +75,9 @@ CFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES    := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES    := $(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
+export UP_VARIANTS := upcatroms_fsh.glsl upsmaawfast_fsh.glsl
 GLSLFILES   := $(foreach dir,$(SHADERS),$(notdir $(wildcard $(dir)/*.glsl)))
+GLSLFILES   += $(UP_VARIANTS)
 BINFILES    += $(GLSLFILES:.glsl=.dksh)
 # The upscaler passes' tone-mapped variants (o2n/upscale.h): each
 # up*_fsh.glsl again with O2N_TM defined, as up*tm_fsh (rule below).
@@ -242,7 +244,14 @@ $(info Ounce2NX's uam is not built (make shader-tools): this runtime keeps its p
 endif
 UP_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*.glsl)))
 UP_DKSH += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*_fsh.glsl)))
+UP_DKSH += $(UP_VARIANTS:.glsl=.dksh) $(UP_VARIANTS:_fsh.glsl=tm_fsh.dksh)
 $(UP_DKSH) nvn_upscale.o: uam-kind
+$(UP_DKSH): $(wildcard $(O2N_UAM))
+.PRECIOUS: $(UP_VARIANTS)
+upcatroms_fsh.glsl: upcatrom_fsh.glsl
+	@{ head -n 1 $<; echo '#define O2N_CATROM_SHARP'; tail -n +2 $<; } > $@
+upsmaawfast_fsh.glsl: upsmaaw_fsh.glsl
+	@{ head -n 1 $<; echo '#define O2N_SMAA_FAST'; tail -n +2 $<; } > $@
 # A tone-mapped variant's source: the pass's, with O2N_TM defined after
 # its #version line. Kept in the build folder.
 .PRECIOUS: %tm_fsh.glsl
