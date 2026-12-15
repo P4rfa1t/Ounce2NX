@@ -9,8 +9,9 @@
 #define MIB (1u << 20)
 #define PAGE O2N_SLAB_PAGE
 
-_Alignas(PAGE) static uint8_t g_gpu_backing[120u * MIB];
-_Alignas(PAGE) static uint8_t g_video_backing[O2N_VIDEO_SIDE_SIZE];
+/* Align inside the allocation even on hosts with limited object alignment. */
+static uint8_t backing[120u * MIB + O2N_VIDEO_SIDE_SIZE + PAGE];
+static uint8_t *g_gpu_backing, *g_video_backing;
 static O2nSlab g_gpu;
 static bool g_pages[O2N_VIDEO_SIDE_SIZE / PAGE];
 static size_t g_bytes;
@@ -127,6 +128,8 @@ static void failures(void)
 
 int main(void)
 {
+    g_gpu_backing = (void *)(((uintptr_t)backing + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
+    g_video_backing = g_gpu_backing + 120u * MIB;
     assert(!o2n_video_mem_alloc(PAGE));
     assert(o2n_video_mem_init((uintptr_t)g_video_backing));
     arena_tail();

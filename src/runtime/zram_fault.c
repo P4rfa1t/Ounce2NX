@@ -3,6 +3,7 @@
    immediately, so peers must stay stopped through the entire copy. */
 #include <switch.h>
 #include "o2n/gate.h"
+#include "o2n/commit.h"
 #include "o2n/reclaim.h"
 #include "o2n/zram.h"
 
@@ -15,6 +16,12 @@ uint16_t o2n_zram_seconds(void)
 
 static uint32_t restore(uint64_t a, bool fault)
 {
+    /* Publish before the reserve check and before stopping any peers.
+       fault_wait / aside_map and gb_ahead retry after dropping phys_owner. */
+    if (o2n_zram_card_request(&g_o2n_zram, a)) {
+        __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
+        return O2N_COMMIT_RC_LIMIT;
+    }
     if (!fault) {
         u64 used, total;
         if (svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0) ||
@@ -30,21 +37,7 @@ static uint32_t restore(uint64_t a, bool fault)
     uint32_t handles[O2N_GATE_MAX_THREADS], again[O2N_GATE_MAX_THREADS];
     uint32_t stopped[O2N_GATE_MAX_THREADS], n = 0;
     uint32_t count = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
-    u64 self, tid;
-    bool ok = !svcGetThreadId(&self, CUR_THREAD_HANDLE);
-    for (uint32_t i = 0; ok && i < count; i++) {
-        Handle h = handles[i];
-        if (!svcGetThreadId(&tid, h) && tid == self) {
-            continue;
-        }
-        Result rc = svcSetThreadActivity(h, ThreadActivity_Paused);
-        if (!rc) {
-            stopped[n++] = h;
-        } else if (rc != KERNELRESULT(InvalidHandle)) {
-            s32 idx;
-            ok = !svcWaitSynchronization(&idx, &h, 1, 0);
-        }
-    }
+    bool ok = !o2n_gate_pause_threads(handles, count, true, stopped, &n);
     ok = ok && o2n_gate_threads_complete() &&
          count == o2n_gate_threads(again, O2N_GATE_MAX_THREADS);
     for (uint32_t i = 0; ok && i < count; i++) {
@@ -59,17 +52,115 @@ static uint32_t restore(uint64_t a, bool fault)
     return rc;
 }
 
-/* The assembly caller clears the out bit and updates fault accounting. */
-uint32_t o2n_zram_fault(uint64_t a)
+static uint32_t fault_map(uint64_t a)
 {
     if (o2n_zram_out(&g_o2n_zram, a)) {
         return restore(a, true);
     }
     uint32_t rc = svcMapPhysicalMemory((void *)(uintptr_t)a, O2N_GB_CHUNK);
+    if (o2n_commit_rc_waits(rc) && g_o2n_zram.spares) {
+        o2n_zram_trim(&g_o2n_zram);
+        rc = svcMapPhysicalMemory((void *)(uintptr_t)a, O2N_GB_CHUNK);
+    }
     if (!rc) {
         o2n_gb_event(a, O2N_GB_CHUNK, O2N_GB_REMAP);
     }
     return rc;
+}
+
+/* The assembly caller clears the out bit and updates fault accounting.
+   A failed pause is also retryable, but only after releasing phys_owner. */
+uint32_t o2n_zram_fault(uint64_t a)
+{
+    uint32_t rc = fault_map(a);
+    return o2n_commit_rc_waits(rc) &&
+           __atomic_load_n(&g_o2n_commit.oom_aside, __ATOMIC_ACQUIRE) ?
+           O2N_COMMIT_ASIDE : rc;
+}
+
+static uint32_t aside_map(uint64_t far, uint64_t tls)
+{
+    O2nCommit *c = &g_o2n_commit;
+    if (far - c->base < __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE)) {
+        uint64_t idx = (far - c->base) >> c->shift;
+        uint32_t rc = c->map(c->base + (idx << c->shift), 1ull << c->shift);
+        if (!rc && o2n_commit_mark(c, idx)) {
+            __atomic_add_fetch(&c->faults, 1, __ATOMIC_RELAXED);
+        }
+        return rc;
+    }
+
+    uint64_t a = far & ~(O2N_GB_CHUNK - 1);
+    uint64_t owner = 0;
+    bool acquired = __atomic_compare_exchange_n(&g_o2n_phys_owner, &owner, tls, false,
+                                                __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    if (!acquired && owner != tls) {
+        return O2N_COMMIT_RC_LIMIT;
+    }
+    uint32_t rc = 0;
+    if (o2n_gb_is_out(&g_o2n_gb, a)) {
+        rc = fault_map(a);
+        if (!rc) {
+            uint64_t bytes = o2n_gb_forget(&g_o2n_gb, a, O2N_GB_CHUNK);
+            __atomic_add_fetch(&g_o2n_gb.taken, bytes, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_o2n_gb.faults, 1, __ATOMIC_RELAXED);
+        }
+    }
+    if (acquired) {
+        __atomic_store_n(&g_o2n_phys_owner, 0, __ATOMIC_RELEASE);
+    }
+    return rc;
+}
+
+/* Called on a private stack after ReturnFromException, with preemption
+   enabled. Priority 25 sits between the supervisor and graphics service. */
+bool o2n_commit_aside_fault(uint64_t far, uint32_t reason)
+{
+    O2nCommit *c = &g_o2n_commit;
+    uint64_t tls = (uint64_t)(uintptr_t)armGetTls();
+    if (reason == 2) { /* Boot probe, before any supervisor or game threads. */
+        svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
+        return !aside_map(far, tls);
+    }
+    if (tls == c->sup_tls || !__atomic_load_n(&g_o2n_reclaim_supervised, __ATOMIC_ACQUIRE)) {
+        o2n_commit_arm_aside(c, false);
+        return false;
+    }
+    int32_t own = o2n_gate_own_priority(NULL);
+    s32 now;
+    bool raised = own > 25 && !svcGetThreadPriority(&now, CUR_THREAD_HANDLE) && now == own &&
+                  !svcSetThreadPriority(CUR_THREAD_HANDLE, 25);
+    /* A preemption-disabled access has not attempted its map yet. A repeat
+       needs only a delay (a transient permission change or IPC mapping). */
+    uint32_t rc = 0;
+    if (reason == 1) {
+        svcSleepThread(1000000);
+    } else {
+        rc = reason == O2N_COMMIT_ASIDE ? O2N_COMMIT_RC_LIMIT : aside_map(far, tls);
+        O2nZramCard *card = g_o2n_zram.card;
+        bool staging = card && __atomic_load_n(&card->request, __ATOMIC_ACQUIRE);
+        if (o2n_commit_rc_waits(rc) && !staging && o2n_reclaim_release_reserve(0)) {
+            rc = aside_map(far, tls);
+        }
+        for (uint32_t i = 0; o2n_commit_rc_waits(rc) && i < c->oom_tries; i++) {
+            __atomic_store_n(&c->oom_want, 1, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&c->oom_waits, 1, __ATOMIC_RELAXED);
+            svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
+            rc = aside_map(far, tls);
+        }
+        o2n_commit_arm_aside(c, !rc);
+    }
+    if (raised) {
+        for (unsigned i = 0; i < 4 && own >= 0; i++) {
+            svcSetThreadPriority(CUR_THREAD_HANDLE, own);
+            int32_t next = o2n_gate_own_priority(NULL);
+            if (next == own) {
+                break;
+            }
+            own = next;
+        }
+    }
+    return !rc;
 }
 
 uint32_t o2n_zram_materialize(uint64_t addr, uint64_t size)

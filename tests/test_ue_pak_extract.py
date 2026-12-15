@@ -319,6 +319,98 @@ class UePakExtractionTests(unittest.TestCase):
                 self.assertEqual(found.skipped, {
                     sx.UE_AES_ERROR + "PAK %s index SHA-1 mismatch. Check the key and dump." % section: 1})
 
+    def test_missing_oodle_is_not_reported_as_a_key_error(self):
+        archive = pak(PakMember("GlobalShaderCache.bin", bytes(500), 0xe0c00000))
+        archive = archive[:-160] + b"Oodle".ljust(32, b"\0") + archive[-128:]
+        sx.ooz_decoder.cache_clear()
+        with mock.patch("ctypes.CDLL", side_effect=OSError):
+            with self.assertRaises(sx.MissingOodle) as error:
+                sx.ooz_decoder()
+        with mock.patch.object(sx, "ooz_decoder", side_effect=error.exception):
+            found, _ = self.scan(archive, TEST_KEY)
+        self.assertTrue(str(error.exception).startswith("Unreal Oodle:"))
+        self.assertEqual(found.skipped, {str(error.exception): 1})
+
+    def test_native_oodle_stored_blocks(self):
+        # Oodle's copy flag allows a real stream with entirely synthetic bytes.
+        lib = "o2n_ooz.dll" if sys.platform == "win32" else "libo2n_ooz.so"
+        if not (SHADERS.parents[1] / "external/bin" / lib).exists():
+            self.skipTest("optional Oodle decoder is not built")
+        for codec in (6, 10):
+            self.assertEqual(sx.ue_inflate(bytes([0xcc, codec]) + b"fixture", "oodle", 7), b"fixture")
+        with self.assertRaisesRegex(ValueError, "invalid Unreal Oodle"):
+            sx.ue_inflate(b"\xcc\x06short", "oodle", 7)
+
+    def test_method_one_uses_footer_and_streams_assets(self):
+        vs, ps = shader("vs", 123), shader("ps", 124)
+        archive = pak(PakMember("a.ushaderbytecode", shader_archive(ShaderEntry(lslgs("vs", vs))),
+                                0xe0800000, block_size=51),
+                      PakMember("b.uasset", inline_row(ShaderEntry(lslgs("ps", ps)), 3),
+                                0xe0800000, block_size=27))
+        # Stand in for the optional native library with synthetic Zlib blocks.
+        def decode(src, length, dst, size):
+            self.assertEqual(length, len(src))
+            dst.raw = zlib.decompress(src)
+            return len(dst.raw)
+
+        with mock.patch.object(sx, "ooz_decoder", return_value=decode) as decoder:
+            found, part = self.scan(archive[:-160] + b"Oodle".ljust(32, b"\0") + archive[-128:])
+            self.assertGreater(decoder.call_count, 2)
+        self.assertEqual(part, b"".join(vs + ps))
+        self.assertEqual(found.skipped, {})
+        with mock.patch.object(sx, "ooz_decoder", return_value=lambda *args: 0):
+            with self.assertRaisesRegex(ValueError, "invalid Unreal Oodle"):
+                sx.ue_inflate(b"invalid", "oodle", 12)
+
+    def test_iostore_shader_groups(self):
+        vs, ps = shader("vs", 25), shader("ps", 26)
+        first = lslgs("vs", vs)[8:]
+        raw = first + lslgs("ps", ps)[8:]
+        group = zlib.compress(raw)
+        group_id = b"G" * 11 + b"\x09"
+        library = (struct.pack("<III", 1, 0, 2) + bytes(40) + struct.pack("<I", 1) + group_id
+                   + struct.pack("<IIQQ", 0, 2, 0, (len(first) << 34) | 3)
+                   + struct.pack("<5I", 1, 0, 2, len(raw), len(group))
+                   + struct.pack("<3I", 2, 0, 1))
+        # Reuse encrypted, mixed stored/Zlib blocks with the library across blocks.
+        toc, ucas = iostore(library, group, 64)
+        for version, width in ((7, 33), (8, 24)):
+            header = bytearray(toc[:144])
+            header[16] = version
+            struct.pack_into("<I", header, 84, 2)
+            struct.pack_into("<I", header, 96, 1)
+            blob = (header + bytes(11) + b"\x08" + group_id + toc[168:188]
+                    + struct.pack("<3I", 1, 2, 0) + toc[188:] + bytes(2 * width))
+            parsed = sx.iostore_toc(blob)
+            self.assertEqual(parsed.blocks_at, 200)
+            self.assertEqual(parsed.methods, ("", "zlib"))
+            self.assertEqual(parsed.directory_at + parsed.directory_size + 2 * width, len(blob))
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                sx.iostore_toc(blob[:-1])
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "test.utoc"
+                path.write_bytes(blob)
+                path.with_suffix(".ucas").write_bytes(ucas)
+                key = Path(tmp) / "key"
+                key.write_bytes(TEST_KEY)
+                found = sx.Found(Path(tmp) / "part")
+                original = sx.ue_inflate
+
+                def inflate(data, method, size):
+                    return original(data, "zlib" if method == "oodle" else method, size)
+
+                with mock.patch.object(sx, "ue_inflate", side_effect=inflate):
+                    sx.iostore_shaders(path, "test", [path.with_suffix(".ucas")], found, key)
+                found.close()
+                self.assertEqual(found.skipped, {})
+                self.assertEqual(set(found.index), {sx.shader_key(*vs), sx.shader_key(*ps)})
+        with self.assertRaisesRegex(ValueError, "mismatched"):
+            sx.iostore_library(library, {}, None, "test", None)
+        with self.assertRaisesRegex(ValueError, "shader index"):
+            with mock.patch.object(sx, "ue_inflate", return_value=raw):
+                sx.iostore_library(library[:-4] + struct.pack("<I", 2),
+                                   {group_id: (0, len(group), 1)}, lambda _: [group], "test", None)
+
     def test_iostore_streams_only_type_two_and_pairs_once(self):
         vs, cs, ignored = shader("vs", 43), shader("cs", 44), shader("ps", 45)
         row = inline_row(compressed(lslgs("vs", vs)), 0)
@@ -430,7 +522,7 @@ class UePakExtractionTests(unittest.TestCase):
         valid = shader_archive(ShaderEntry(lslgs("vs", vs)))
         archive = pak(PakMember("encrypted.ushaderbytecode", valid, 0xe0400000),
                       PakMember("zlib.ushaderbytecode", valid, 0xe0800000),
-                      PakMember("oodle.ushaderbytecode", valid, 0x01000000),
+                      PakMember("unknown.ushaderbytecode", valid, 0x02000000),
                       PakMember("v1.ushaderbytecode", shader_archive(version=1)),
                       PakMember("truncated.ushaderbytecode", valid[:50]),
                       PakMember("bad-toc.ushaderbytecode", valid, encoded_offset=0x7fffffff),
@@ -438,7 +530,7 @@ class UePakExtractionTests(unittest.TestCase):
                       PakMember("good.ushaderbytecode", valid))
         found, part = self.scan(archive)
         self.assertEqual(found.skipped, {MISSING_KEY: 1,
-                                         "unsupported Unreal pak shader archive compression 2": 1,
+                                         "unsupported Unreal pak shader archive compression 4": 1,
                                          "unsupported Unreal shader archive version 1": 1,
                                          "truncated Unreal table": 1,
                                          "Unreal table outside the file": 1,

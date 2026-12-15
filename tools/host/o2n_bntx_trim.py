@@ -1,8 +1,9 @@
-"""Trim standalone Switch BNTX mip chains into a sparse RomFS override tree."""
+"""Trim Switch BNTX mip chains into a sparse RomFS override tree."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 import os
 from pathlib import Path
 import shutil
@@ -168,6 +169,18 @@ def _texture(data, offset, limit, strings, strings_end):
                     array_length, layout, image_dim, size, alignment, table, mips), end)
 
 
+def _pointer_slots(data, entries, first, count, lower, limit):
+    for entry in range(first, first + count):
+        position, repeat, pointers, padding = RLT_ENTRY.unpack_from(
+            data, entries + entry * RLT_ENTRY.size)
+        stride = 8 * (pointers + padding)
+        last = position + (repeat - 1) * stride + 8 * pointers
+        _require(repeat and pointers and position % 8 == 0
+                 and lower <= position < last <= limit, f"invalid _RLT entry {entry}")
+        for row in range(position, position + repeat * stride, stride):
+            yield from range(row, row + 8 * pointers, 8)
+
+
 def _relocations(data, reloc, brtd, required_meta, required_data):
     magic, position, section_count, reserved = RLT_HEADER.unpack_from(data, reloc)
     _require(magic == b"_RLT" and position == reloc and section_count == 2 and reserved == 0,
@@ -190,22 +203,14 @@ def _relocations(data, reloc, brtd, required_meta, required_data):
             metadata_end = end
             metadata_count = count
         section_locations = set()
-        for entry in range(first, first + count):
-            position, repeat, pointers, padding = RLT_ENTRY.unpack_from(
-                data, entries_start + entry * RLT_ENTRY.size)
-            stride = 8 * (pointers + padding)
-            last = position + (repeat - 1) * stride + 8 * pointers
-            _require(repeat and pointers and position % 8 == 0
-                     and 0x28 <= position < last <= metadata_end, f"invalid _RLT entry {entry}")
-            for row in range(position, position + repeat * stride, stride):
-                for slot in range(row, row + 8 * pointers, 8):
-                    pointer = _u64(data, slot)
-                    _require(slot not in seen and (start <= pointer < end or pointer == 0),
-                             f"invalid _RLT pointer at {slot:#x}")
-                    seen.add(slot)
-                    section_locations.add(slot)
-                    if section == 1:
-                        data_pointers.append(slot)
+        for slot in _pointer_slots(data, entries_start, first, count, 0x28, metadata_end):
+            pointer = _u64(data, slot)
+            _require(slot not in seen and (start <= pointer < end or pointer == 0),
+                     f"invalid _RLT pointer at {slot:#x}")
+            seen.add(slot)
+            section_locations.add(slot)
+            if section == 1:
+                data_pointers.append(slot)
         _require(required <= section_locations, f"missing _RLT pointers in section {section}")
         index = first + count
     table_end = entries_start + index * RLT_ENTRY.size
@@ -260,11 +265,11 @@ def parse_bntx(data):
     return Archive(target, alignment, brtd, reloc, tuple(textures), meta_count, pointers)
 
 
-def _cut(tex, max_size):
+def _cut(tex, max_size, allow_npot=False):
     if not (tex.dim == 2 and tex.image_dim == 1 and tex.depth == tex.array_length == 1
             and tex.samples == 1 and tex.tile == 0 and tex.swizzle == 0 and tex.flags in (1, 9)
-            and tex.layout == tex.block_height and _power_of_two(tex.width)
-            and _power_of_two(tex.height)):
+            and tex.layout == tex.block_height
+            and (allow_npot or (_power_of_two(tex.width) and _power_of_two(tex.height)))):
         return 0, tex.block_height
     count = len(tex.mips)
     longest = max(tex.width, tex.height)
@@ -276,6 +281,9 @@ def _cut(tex, max_size):
     if not 0 < cut < count or geometry is None:
         return 0, tex.block_height
     original = _mip_layout(tex.width, tex.height, count, geometry, tex.block_height)
+    if allow_npot and not (_power_of_two(tex.width) and _power_of_two(tex.height)):
+        if tex.mips[0] % 512 or tex.alignment < 512 or tex.block_height != original[0][0]:
+            return 0, tex.block_height
     lengths = [b - a for a, b in zip(tex.mips, (*tex.mips[1:], tex.end))]
     if lengths != [size for _, size in original]:
         return 0, tex.block_height
@@ -313,11 +321,11 @@ def _write_relocations(output, original, archive, retired):
     struct.pack_into("<II", output, 0x18, reloc, len(output))
 
 
-def trim_bntx(data, max_size, *, verify=False):
+def trim_bntx(data, max_size, *, verify=False, allow_npot=False):
     """Return (rebuilt BNTX or None, number of textures trimmed)."""
     _require(max_size > 0, "maximum texture size must be positive")
     archive = parse_bntx(data)
-    cuts = [_cut(tex, max_size) for tex in archive.textures]
+    cuts = [_cut(tex, max_size, allow_npot) for tex in archive.textures]
     trimmed = sum(cut > 0 for cut, _ in cuts)
     if not trimmed:
         return None, 0
@@ -350,13 +358,133 @@ def trim_bntx(data, max_size, *, verify=False):
     _write_relocations(output, original, archive, retired)
     if len(output) >= len(data):
         return None, 0
-    parse_bntx(output)
-    if verify:
+    result = parse_bntx(output)
+    if verify or allow_npot:
         rebuilt = memoryview(output)
+        for old, new, (cut, bh) in zip(archive.textures, result.textures, cuts):
+            _require((new.width, new.height, new.block_height, new.format) ==
+                     (max(1, old.width >> cut), max(1, old.height >> cut), bh, old.format)
+                     and new.image_size == old.end - old.mips[cut]
+                     and new.mips == tuple(new.mips[0] + m - old.mips[cut] for m in old.mips[cut:]),
+                     "rebuilt mip layout differs from retained levels")
         for start, source, end in retained:
             _require(rebuilt[start:start + end - source] == original[source:end],
                      "retained image data differs from the source")
     return output, trimmed
+
+
+def _ptcl_span(data):
+    """VFXB 0x160400 has relative section links and no outer relocation table."""
+    _require(len(data) >= 64 and BNTX_HEADER.unpack_from(data) ==
+             (b"VFXB    ", 0x160400, 0xFEFF, 12, 64, 32, 0, 64, 0, len(data)),
+             "invalid or unsupported VFXB header")
+    pos = 64
+    for tag in (b"ESTA", b"GRTF", b"PRMA", b"G3PR", b"GRSN"):
+        _require(pos + 32 <= len(data), "truncated VFXB section")
+        magic, size, child, link, _, offset, _, count = struct.unpack_from("<4s7I", data, pos)
+        start = pos + offset
+        end = start + size
+        last = tag == b"GRSN"
+        limit = len(data) if last else pos + link
+        empty = (tag in (b"PRMA", b"G3PR") and not size and link == 32
+                 and child == offset == 0xFFFFFFFF)
+        _require(magic == tag and (link == 0xFFFFFFFF) == last
+                 and (last or link % 16 == 0) and limit <= len(data)
+                 and (empty or (size and child == 32 and 32 <= offset and start <= limit
+                                and size <= limit - pos)),
+                 f"invalid VFXB {tag!r} section")
+        if tag == b"GRTF":
+            _require(child == 32 and count == 1 and data[pos + 32:pos + 36] == b"GTNT"
+                     and start % 4096 == 0 and size >= 32 and 0 <= limit - end < 4096
+                     and not any(data[end:limit]), "invalid GRTF extent or padding")
+            span = pos, start, end, limit
+        if tag in (b"G3PR", b"GRSN") and size:
+            signature = b"FRES" if tag == b"G3PR" else b"BNSH"
+            _require(start % 4096 == 0 and size >= 32 and end <= limit
+                     and data[start:start + 4] == signature
+                     and struct.unpack_from("<I", data, start + 28)[0] == size,
+                     "invalid VFXB resource extent")
+        pos = limit
+    return span
+
+
+def _bfres_span(data):
+    """Only accept a single external file in the final, page-aligned section."""
+    _require(len(data) >= 0xF0, "truncated BFRES")
+    magic, version, bom, shift, bits, _, flags, strings, reloc, size = BNTX_HEADER.unpack_from(data)
+    _require((magic, version, bom, shift, bits, flags, size) ==
+             (b"FRES    ", 0x90100, 0xFEFF, 12, 0, 0, len(data))
+             and 0xF0 <= strings <= reloc - 16 and reloc + 136 <= size
+             and BLOCK.unpack_from(data, strings) == (b"_STR", 0, reloc - strings)
+             and struct.unpack_from("<H", data, 0xEC)[0] == 1, "unsupported BFRES header")
+    slot = _u64(data, 0xB8)
+    _require(0xF0 <= slot <= strings - 16 and slot % 8 == 0, "invalid BFRES external table")
+    start, length = struct.unpack_from("<QQ", data, slot)
+    end = start + length
+    _require(strings < start and start % 4096 == 0 and length >= 32
+             and _align(end, 4096) == reloc and not any(data[end:reloc]),
+             "invalid BFRES external extent")
+    _require(RLT_HEADER.unpack_from(data, reloc) == (b"_RLT", reloc, 5, 0),
+             "invalid BFRES _RLT header")
+    entries = reloc + 16 + 5 * RLT_SECTION.size
+    seen = set()
+    index = 0
+    for section in range(5):
+        base, offset, extent, first, count = RLT_SECTION.unpack_from(
+            data, reloc + 16 + section * RLT_SECTION.size)
+        _require(base == 0 and first == index and entries + (first + count) * 8 <= size,
+                 "invalid BFRES _RLT section")
+        if section == 4:
+            _require((offset, extent, count) == (start, reloc - start, 1)
+                     and RLT_ENTRY.unpack_from(data, entries + first * 8) == (slot, 1, 1, 0),
+                     "invalid BFRES external relocation")
+        else:
+            _require(offset + extent <= start, "overlapping BFRES section")
+        for field in _pointer_slots(data, entries, first, count, 0x20, strings):
+            value = _u64(data, field)
+            _require(field not in seen and (not value or offset <= value < offset + extent),
+                     "invalid BFRES relocation pointer")
+            seen.add(field)
+        index += count
+    _require(0xB8 in seen and entries + index * 8 == size, "invalid BFRES relocation table")
+    return strings, start, end, reloc
+
+
+def _trim_embedded(data, max_size, span_reader, allow_npot):
+    header, start, end, limit = span_reader(data)
+    source = memoryview(data)
+    if max_size is None:
+        parse_bntx(source[start:end])
+        return None, 0
+    image, count = trim_bntx(source[start:end], max_size, verify=True, allow_npot=allow_npot)
+    if image is None:
+        return None, 0
+    # Slide the entire suffix by whole pages. Its internal relative pointers
+    # and the absolute alignment of all FRES and BNSH resources stay intact.
+    delta = (limit - start - len(image)) // 4096 * 4096
+    if not delta:
+        return None, 0
+    new_limit = limit - delta
+    output = bytearray(source[:start])
+    output.extend(image)
+    output.extend(bytes(new_limit - len(output)))
+    output.extend(source[limit:])
+    struct.pack_into("<I", output, 28, len(output))
+    if span_reader is _ptcl_span:
+        struct.pack_into("<I", output, header + 4, len(image))
+        struct.pack_into("<I", output, header + 12, new_limit - header)
+        _require(memoryview(output)[new_limit:] == source[limit:], "VFXB suffix changed")
+    else:
+        struct.pack_into("<I", output, 24, new_limit)
+        struct.pack_into("<Q", output, header + 8, new_limit - header)
+        struct.pack_into("<Q", output, _u64(data, 0xB8) + 8, len(image))
+        struct.pack_into("<I", output, new_limit + 4, new_limit)
+        struct.pack_into("<I", output, new_limit + 16 + 4 * RLT_SECTION.size + 12,
+                         new_limit - start)
+    _require(span_reader(output) == (header, start, start + len(image), new_limit)
+             and memoryview(output)[start:start + len(image)] == image,
+             "invalid rebuilt embedded BNTX")
+    return output, count
 
 
 def _decompress(data):
@@ -393,8 +521,9 @@ def _compress(data):
     return encoded
 
 
-def _is_archive(path):
-    return path.name.lower().endswith((".bntx", ".bntx.zst"))
+def _is_archive(path, include_ptcl=False):
+    name = path.name.lower()
+    return name.endswith((".bntx", ".bntx.zst")) or (include_ptcl and name.endswith(".ptcl.zst"))
 
 
 def _is_link(path):
@@ -403,7 +532,7 @@ def _is_link(path):
         getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _files(root, sub):
+def _files(root, sub, include_ptcl=False, bfres=(), exclude=()):
     _require(root.is_dir(), "RomFS input must be a directory")
     paths = set()
     for part in sub or (".",):
@@ -419,9 +548,21 @@ def _files(root, sub):
             dirs[:] = [name for name in dirs if not _is_link(folder / name)]
             for name in names:
                 path = folder / name
-                if _is_archive(path) and not _is_link(path) and path.is_file():
+                if _is_archive(path, include_ptcl) and not _is_link(path) and path.is_file():
                     paths.add(path)
-    return sorted(paths)
+    for relative in bfres:
+        _require(not relative.anchor and ".." not in relative.parts
+                 and relative.name.lower().endswith(".bfres.zst"),
+                 "--bfres requires a relative .bfres.zst path")
+        path = root
+        for component in relative.parts:
+            path /= component
+            _require(not _is_link(path), "--bfres must not follow links")
+        _require(path.is_file(), "missing BFRES file")
+        paths.add(path)
+    patterns = [pattern.replace("\\", "/").lower() for pattern in exclude]
+    return sorted(path for path in paths if not any(
+        fnmatchcase(path.relative_to(root).as_posix().lower(), pattern) for pattern in patterns))
 
 
 def _raise(error):
@@ -437,14 +578,22 @@ class FileResult:
     textures: int = 0
 
 
-def _process(path, root, out, max_size, verify):
+def _process(path, root, out, max_size, verify, allow_npot=False):
     compressed = path.name.lower().endswith(".zst")
     encoded = path.read_bytes()
     raw = _decompress(encoded) if compressed else encoded
-    if max_size is None:
+    name = path.name.lower()
+    span = _ptcl_span if name.endswith(".ptcl.zst") else (
+        _bfres_span if name.endswith(".bfres.zst") else None)
+    verify = verify or allow_npot or span is not None
+    if span:
+        trimmed, count = _trim_embedded(raw, max_size, span, allow_npot)
+    elif max_size is None or name in ("gmap_textures.bntx", "gmap_textures.bntx.zst"):
+        # These tiled world-map textures show seams even with valid mip spans.
         parse_bntx(raw)
         return FileResult(len(encoded), len(encoded), len(raw), len(raw))
-    trimmed, count = trim_bntx(raw, max_size, verify=verify)
+    else:
+        trimmed, count = trim_bntx(raw, max_size, verify=verify, allow_npot=allow_npot)
     if trimmed is not None:
         packed = _compress(trimmed) if compressed else trimmed
         if len(packed) < len(encoded):
@@ -457,15 +606,19 @@ def _process(path, root, out, max_size, verify):
             if verify:
                 decoded = _decompress(packed) if compressed else packed
                 _require(decoded == trimmed, "output bytes differ after serialization")
-                parse_bntx(decoded)
+                if span:
+                    _, start, end, _ = span(decoded)
+                    parse_bntx(memoryview(decoded)[start:end])
+                else:
+                    parse_bntx(decoded)
             return FileResult(len(encoded), len(packed), len(raw), len(trimmed), count)
     return FileResult(len(encoded), len(encoded), len(raw), len(raw))
 
 
-def _run(files, root, out, max_size, workers, verify):
+def _run(files, root, out, max_size, workers, verify, allow_npot=False):
     def process(path):
         try:
-            return _process(path, root, out, max_size, verify), None
+            return _process(path, root, out, max_size, verify, allow_npot), None
         except (OSError, ValueError) as error:
             return None, error
 
@@ -508,12 +661,20 @@ def main(argv=None):
     trim.add_argument("romfs_dir", type=Path)
     trim.add_argument("--out", required=True, type=Path, help="new or empty override directory")
     trim.add_argument("--max-size", required=True, type=_positive)
+    trim.add_argument("--allow-npot", action="store_true",
+                      help="verify and trim matching NPOT layouts except gmap_textures.bntx[.zst]")
     trim.add_argument("--dry-run", action="store_true", help="measure savings without writing files")
     trim.add_argument("--verify", action="store_true",
                       help="also check retained bytes and round-trip every replacement")
     check = commands.add_parser("verify", help="validate an archive or directory of archives")
     check.add_argument("path", type=Path)
     for command in (trim, check):
+        command.add_argument("--include-ptcl", action="store_true",
+                             help="include VFXB .ptcl.zst particle archives")
+        command.add_argument("--bfres", action="append", type=Path, default=[],
+                             help="also process this relative single-BNTX .bfres.zst (repeatable)")
+        command.add_argument("--exclude-glob", action="append", default=[],
+                             help="skip matching RomFS-relative paths (case-insensitive, repeatable)")
         command.add_argument("--sub", nargs="+", help="scan these relative subdirectories")
         command.add_argument("--workers", type=_positive, default=4)
     args = parser.parse_args(argv)
@@ -521,17 +682,21 @@ def main(argv=None):
         if args.command == "verify":
             path = args.path.resolve(strict=True)
             if path.is_file():
-                _require(_is_archive(path) and not args.sub, "verify requires a BNTX file or directory")
+                _require((_is_archive(path, True) or path.name.lower().endswith(".bfres.zst"))
+                         and not (args.sub or args.bfres or args.exclude_glob),
+                         "verify requires an archive or directory")
                 return bool(_run([path], path.parent, None, None, args.workers, True))
-            return bool(_run(_files(path, args.sub), path, None, None, args.workers, True))
+            files = _files(path, args.sub, args.include_ptcl, args.bfres, args.exclude_glob)
+            return bool(_run(files, path, None, None, args.workers, True))
 
         root = args.romfs_dir.resolve(strict=True)
         out = args.out.resolve()
         _require(out != root and root not in out.parents and out not in root.parents,
                  "RomFS input and override output must be separate directories")
-        files = _files(root, args.sub)
+        files = _files(root, args.sub, args.include_ptcl, args.bfres, args.exclude_glob)
         if args.dry_run:
-            return bool(_run(files, root, None, args.max_size, args.workers, args.verify))
+            return bool(_run(files, root, None, args.max_size, args.workers, args.verify,
+                             args.allow_npot))
 
         _require(not out.exists() or (out.is_dir() and not any(out.iterdir())),
                  "override output must be a new or empty directory")
@@ -539,7 +704,7 @@ def main(argv=None):
         staged = out.with_name(f".o2n-bntx-{uuid.uuid4().hex}")
         staged.mkdir()
         try:
-            if _run(files, root, staged, args.max_size, args.workers, args.verify):
+            if _run(files, root, staged, args.max_size, args.workers, args.verify, args.allow_npot):
                 return 1
             if out.is_dir():
                 out.rmdir()

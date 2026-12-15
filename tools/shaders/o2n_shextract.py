@@ -38,9 +38,11 @@ Where the shaders are looked for:
   - Capcom RE Engine .pak archives (KPKA v4.x): NVN2 control and code sections
     in SDF\\0 entries, and GLSLC outputs and BNSH files in archive entries;
   - Unreal Engine .pak archives (v11): v2 .ushaderbytecode and inline shader
-    maps in GlobalShaderCache and .ushaderbytecode members;
+    maps in GlobalShaderCache, .uasset and .ushaderbytecode members;
   - Unreal Engine 4.27 IoStore v3: inline shader maps in type-2 export bundles
-    streamed from .utoc/.ucas pairs. Encrypted archives use a local AES key file;
+    and UE5 v7/v8 shader libraries and code groups streamed from .utoc/.ucas
+    pairs. Oodle blocks use the optional o2n_ooz helper. Encrypted archives
+    use a local AES key file;
   - LINKDATA archives (LD_*.BIN beside LI_*.IDX, DATA1.bin beside DATA0.bin,
     LINKDATA.BIN beside LINKDATA.IDX): each entry, read as above;
   - each module the game loads with nn::ro (--nro, or the modules folder
@@ -86,7 +88,7 @@ from o2n_ue_aes import Aes, UE_AES_ERROR, key_file_from_ini, read_key  # noqa: E
 import o2n_zbic  # noqa: E402
 
 # Bump when extraction changes its output format, keys or bytes.
-EXTRACT_FORMAT = 5
+EXTRACT_FORMAT = 6
 IDRK_SPLIT_MIN_BYTES = 64 << 20
 KPKA_SPLIT_MIN_BYTES = 64 << 20
 UE_PAK_SPLIT_MIN_BYTES = 64 << 20
@@ -572,7 +574,7 @@ def ue_pak_header(r):
 
 
 def ue_pak_member(d, off, size, method, encrypted, methods, limit, name, key_file):
-    if method and (method > len(methods) or methods[method - 1] not in (b"zlib", b"zstd")):
+    if method and (method > len(methods) or methods[method - 1] not in (b"zlib", b"zstd", b"oodle", b"lz4")):
         raise ValueError("unsupported Unreal pak shader archive compression %d" % method)
     if encrypted and not key_file:
         read_key(key_file)
@@ -598,7 +600,7 @@ def ue_pak_member(d, off, size, method, encrypted, methods, limit, name, key_fil
         if length < 0 or start < end or start + (aes_aligned(length) if encrypted else length) > limit:
             raise ValueError("Unreal pak shader archive outside the data area")
         end = start + (aes_aligned(length) if encrypted else length)
-    if not encrypted and not method and "globalshadercache" not in name.lower():
+    if not encrypted and not method and name.lower().endswith(".ushaderbytecode"):
         start = r.pos
         try:
             return ue_shader_archive(d, start, start + size, name)
@@ -654,7 +656,7 @@ def ue_pak_archives(d, magic, key_file=None):
             name = directories.fstring()
             (eoff,) = directories.unpack("<i")
             lower = name.lower()
-            if not (lower.endswith(".ushaderbytecode") or "globalshadercache" in lower):
+            if not (lower.endswith((".ushaderbytecode", ".uasset")) or "globalshadercache" in lower):
                 continue
             try:
                 if eoff < 0:
@@ -838,8 +840,40 @@ class InlineShaders:
             self.cursor -= discard
 
 
+class MissingOodle(ValueError):
+    """Keep a missing dependency distinct from corrupt data or a wrong key."""
+
+
+@functools.lru_cache(maxsize=1)
+def ooz_decoder():
+    import ctypes
+    name = "o2n_ooz.dll" if os.name == "nt" else "libo2n_ooz.so"
+    path = os.path.join(HERE, "..", "..", "external", "bin", name)
+    try:
+        decode = ctypes.CDLL(os.path.abspath(path)).o2n_ooz
+    except (OSError, AttributeError):
+        raise MissingOodle("Unreal Oodle: build the decoder with bash scripts/build-ooz.sh") from None
+    decode.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t)
+    decode.restype = ctypes.c_size_t
+    return decode
+
+
 def ue_inflate(data, method, size):
-    if method == "zlib":
+    if method in ("oodle", "lz4") and not 0 < size <= 256 << 20:
+        raise ValueError("invalid Unreal compression block size")
+    if method == "oodle":
+        import ctypes
+        decode = ooz_decoder()
+        buf = ctypes.create_string_buffer(size)
+        if decode(data, len(data), buf, size) != size:
+            raise ValueError("invalid Unreal Oodle block")
+        return buf.raw
+    elif method == "lz4":
+        try:
+            data = lz4_block(data, size)
+        except Exception:
+            raise ValueError("invalid Unreal LZ4 block") from None
+    elif method == "zlib":
         z = zlib.decompressobj()
         data = z.decompress(data, size + 1)
         if not z.eof or z.unused_data:
@@ -874,6 +908,8 @@ def ue_pak_blocks(d, member, key_file):
                 raw_size = min(remaining, member.block_size) if member.method else length
                 try:
                     yield ue_inflate(data, member.method, raw_size)
+                except MissingOodle:
+                    raise
                 except (ValueError, zlib.error) as e:
                     if aes:
                         raise ValueError(UE_AES_ERROR + "cannot inflate a PAK member. Check the key and dump.") from None
@@ -912,7 +948,7 @@ def ue_archive_shaders(d, label, found, archive, entries):
 
 def ue_pak_member_shaders(d, label, found, member, key_file):
     try:
-        if "globalshadercache" not in member.name.lower():
+        if member.name.lower().endswith(".ushaderbytecode"):
             bytecode = b"".join(ue_pak_blocks(d, member, key_file))
             try:
                 archive = ue_shader_archive(bytecode, 0, len(bytecode), member.name)
@@ -955,9 +991,10 @@ def ue_pak_shaders(d, label, found, archives, entries=None, key_file=None):
         start = end
 
 
-# --- Unreal Engine 4.27 IoStore ------------------------------------------------
+# --- Unreal Engine IoStore ----------------------------------------------------
 
 class IoStoreToc(NamedTuple):
+    version: int
     entries: int
     ids_at: int
     offsets_at: int
@@ -978,15 +1015,20 @@ def iostore_toc(d):
      block_size, directory_size, partitions, _, _, flags, partition_size) = r.unpack(IOSTORE_HEADER.format)
     if magic != IOSTORE_MAGIC:
         raise ValueError("invalid Unreal IoStore TOC magic")
-    if version != 3:
+    if version not in (3, 7, 8):
         raise ValueError("unsupported Unreal IoStore TOC version %d" % version)
-    if header_size < IOSTORE_HEADER.size or block_width != 12 or not 0 < block_size <= 0xffffff:
+    minimum = 144 if version >= 7 else IOSTORE_HEADER.size
+    if header_size < minimum or block_width != 12 or not 0 < block_size <= 0xffffff:
         raise ValueError("invalid Unreal IoStore TOC layout")
     if not partitions or not partition_size or (methods and not method_width):
         raise ValueError("invalid Unreal IoStore partition or compression table")
     r.skip(header_size - r.pos)
     ids_at = r.skip(entries * 12)
     offsets_at = r.skip(entries * 10)
+    if version >= 7:
+        # The seed count occupies the old padding after ContainerFlags.
+        seeds, overflow = struct.unpack_from("<I8xI", d, 84)
+        r.skip(4 * (seeds + overflow))
     blocks_at = r.skip(blocks * block_width)
     methods_at = r.skip(methods * method_width)
     names = ("",) + tuple(d[i:i + method_width].split(b"\0", 1)[0].decode("ascii").lower()
@@ -995,7 +1037,11 @@ def iostore_toc(d):
         (signature_size,) = r.unpack("<I")
         r.skip(2 * signature_size + 20 * blocks)
     directory_at = r.skip(directory_size)
-    return IoStoreToc(entries, ids_at, offsets_at, blocks_at, blocks, block_size, partitions,
+    if version >= 7:
+        # v8 replaced the 32-byte chunk hash with a 20-byte hash and
+        # added three padding bytes after the flags.
+        r.skip(entries * (24 if version == 8 else 33))
+    return IoStoreToc(version, entries, ids_at, offsets_at, blocks_at, blocks, block_size, partitions,
                       partition_size, names, bool(flags & 2), directory_at, directory_size)
 
 
@@ -1022,9 +1068,11 @@ def validate_iostore_directory(data, entries):
 
 
 def iostore_chunks(d, toc):
+    kinds = (8, 9) if toc.version >= 7 else (IOSTORE_EXPORT_BUNDLE,)
     chunks = []
     for i in range(toc.entries):
-        if d[toc.ids_at + 12 * i + 11] != IOSTORE_EXPORT_BUNDLE:
+        kind = d[toc.ids_at + 12 * i + 11]
+        if kind not in kinds:
             continue
         at = toc.offsets_at + 10 * i
         offset = int.from_bytes(d[at:at + 5], "big")
@@ -1043,7 +1091,7 @@ def iostore_block(d, toc, files, i, aes):
     method = block[11]
     if not 0 < size <= toc.block_size or not stored:
         raise ValueError("invalid Unreal IoStore compression block size")
-    if method >= len(toc.methods) or toc.methods[method] not in ("", "zlib", "zstd"):
+    if method >= len(toc.methods) or toc.methods[method] not in ("", "zlib", "zstd", "oodle", "lz4"):
         raise ValueError("unsupported Unreal IoStore compression method %d" % method)
     partition, offset = divmod(physical, toc.partition_size)
     read_size = aes_aligned(stored) if aes else stored
@@ -1058,10 +1106,60 @@ def iostore_block(d, toc, files, i, aes):
         data = aes.crypt(data)[:stored]
     try:
         return ue_inflate(data, toc.methods[method], size)
-    except (ValueError, zlib.error):
+    except MissingOodle:
+        raise
+    except (ValueError, zlib.error) as e:
         if aes and not toc.directory_size:
             raise ValueError(UE_AES_ERROR + "cannot inflate an IoStore block. Check the key and dump.") from None
-        raise ValueError("cannot inflate an Unreal IoStore block") from None
+        raise ValueError("cannot inflate an Unreal IoStore block: %s" % e) from None
+
+
+def iostore_library(data, chunks, pieces, label, found):
+    """UE5 FIoStoreShaderCodeArchiveHeader. Group IDs reference type-9 chunks."""
+    r = UeReader(data, 0, len(data))
+    (version,) = r.unpack("<I")
+    if version != 1:
+        raise ValueError("unsupported Unreal IoStore shader library version %d" % version)
+
+    def table(width):
+        (count,) = r.unpack("<I")
+        return r.skip(count * width), count
+
+    _, maps = table(20)
+    _, hashes = table(20)
+    ids, groups = table(12)
+    _, map_count = table(8)
+    codes, shaders = table(8)
+    entries, group_count = table(16)
+    indices, total = table(4)
+    if (maps, hashes, groups, len(data)) != (map_count, shaders, group_count, r.pos):
+        raise ValueError("invalid Unreal shader library tables")
+    for group in range(groups):
+        key = data[ids + group * 12:ids + (group + 1) * 12]
+        chunk = chunks.get(key)
+        at, count, raw, stored = struct.unpack_from("<4I", data, entries + group * 16)
+        if not chunk or key[-1] != 9 or chunk[1] != stored:
+            raise ValueError("missing or mismatched Unreal shader group chunk")
+        if not count or at + count > total or not 0 < stored <= raw <= 256 << 20:
+            raise ValueError("invalid Unreal shader group bounds")
+        payload = b"".join(pieces(chunk))
+        if raw != stored:
+            # Shader-group compression is independent of UCAS block compression.
+            payload = ue_inflate(payload, "oodle", raw)
+        end = raw
+        for j in reversed(range(at, at + count)):
+            (index,) = struct.unpack_from("<I", data, indices + j * 4)
+            if index >= shaders:
+                raise ValueError("invalid Unreal shader index")
+            (packed,) = struct.unpack_from("<Q", data, codes + index * 8)
+            # Low four bits are frequency, then 30 bits each for group and offset.
+            start = packed >> 34
+            if ((packed >> 4) & 0x3fffffff) != group or start >= end:
+                raise ValueError("invalid Unreal shader group offset")
+            # UE5 omits the LSLGS tag. The paired lengths and NVN2 control
+            # header still delimit code within each platform-specific record.
+            lslgs_shader(payload[start:end], "%s#group[%d][%d]" % (label, chunk[2], index), found)
+            end = start
 
 
 def iostore_shaders(path, label, companions, found, key_file=None):
@@ -1078,33 +1176,53 @@ def iostore_shaders(path, label, companions, found, key_file=None):
             if len(companions) < toc.partitions or None in companions[:toc.partitions]:
                 raise ValueError("Unreal IoStore TOC is missing its UCAS file or a partition")
             aes = stack.enter_context(Aes(read_key(key_file))) if toc.encrypted else None
-            if aes and toc.directory_size:
-                directory = aes.crypt(d[toc.directory_at:toc.directory_at + toc.directory_size])
+            if toc.directory_size:
+                directory = d[toc.directory_at:toc.directory_at + toc.directory_size]
+                if aes:
+                    directory = aes.crypt(directory)
                 try:
                     validate_iostore_directory(directory, toc.entries)
                 except ValueError:
+                    if not aes:
+                        raise
                     raise ValueError(UE_AES_ERROR + "invalid IoStore directory. Check the key and dump.") from None
                 del directory
             files = [stack.enter_context(open(p, "rb", buffering=INLINE_WINDOW))
                      for p in companions[:toc.partitions]]
-            last = -1
-            for offset, size, i in chunks:
+
+            @functools.lru_cache(maxsize=1)
+            def block_data(block):
+                return iostore_block(d, toc, files, block, aes)
+
+            def pieces(chunk):
+                offset, size, _ = chunk
                 end = offset + size
                 first, local = divmod(offset, toc.block_size)
                 stop = (end + toc.block_size - 1) // toc.block_size
                 if stop > toc.block_count:
-                    raise ValueError("Unreal IoStore export bundle outside its TOC")
-                scanner = InlineShaders("%s#export[%d]" % (label, i), found)
+                    raise ValueError("Unreal IoStore chunk outside its TOC")
                 for block in range(first, stop):
-                    if block != last:
-                        data = iostore_block(d, toc, files, block, aes)
-                        last = block
+                    data = block_data(block)
                     limit = min(toc.block_size, end - block * toc.block_size)
                     if limit > len(data):
-                        raise ValueError("Unreal IoStore export bundle outside its block")
-                    scanner.feed(data[local:limit])
+                        raise ValueError("Unreal IoStore chunk outside its block")
+                    yield data[local:limit]
                     local = 0
-                scanner.feed(b"", final=True)
+
+            if toc.version >= 7:
+                by_id = {d[toc.ids_at + 12 * i:toc.ids_at + 12 * i + 12]: (off, size, i)
+                         for off, size, i in chunks}
+                for key, chunk in by_id.items():
+                    if key[-1] == 8:
+                        if chunk[1] > 256 << 20:
+                            raise ValueError("oversized Unreal shader library")
+                        iostore_library(b"".join(pieces(chunk)), by_id, pieces, label, found)
+            else:
+                for chunk in chunks:
+                    scanner = InlineShaders("%s#export[%d]" % (label, chunk[2]), found)
+                    for data in pieces(chunk):
+                        scanner.feed(data)
+                    scanner.feed(b"", final=True)
     except (ValueError, OSError) as e:
         found.skipped[str(e) if isinstance(e, ValueError) else "cannot read Unreal IoStore container"] += 1
 
@@ -1925,7 +2043,7 @@ def main():
     lines = ["shaders: %d (%s)" % (len(keys), ", ".join("%s %d" % (s, by_stage[s])
                                                          for s in STAGES if by_stage[s]))]
     if ue_global or ue_material:
-        lines.append("Unreal unique keys by source: global shader cache %d, IoStore export bundles %d" %
+        lines.append("Unreal unique keys by source: global shader cache %d, IoStore %d" %
                      (len(ue_global), len(ue_material)))
     lines.append("graphics programs of two or more stages in the containers: %d" % len(programs))
     lines.append("by source (where each key was first found):")

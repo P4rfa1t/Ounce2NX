@@ -22,6 +22,7 @@ It holds what a user would otherwise build with devkitPro, meson and the
   external/bin/o2n-uam                        the shader compiler (make
                                               shader-tools)
   external/bin/o2n-mtp.exe                    Windows USB transfer helper
+  external/bin/o2n_ooz.dll                    optional Windows Oodle decoder
                                               (scripts/build-mtp.sh)
   external/bin/o2n-zbic[.exe]                 ExeFS ZBIC decoder (make zbic)
   build/zbic-source/                         corresponding decoder source
@@ -254,6 +255,15 @@ def collect(switch_build):
     if EXE:
         rel = "external/bin/o2n-mtp.exe"
         need(rel, os.path.join(ROOT, rel), "scripts/build-mtp.sh")
+        decoder = "external/bin/o2n_ooz.dll"
+        if os.path.isfile(os.path.join(ROOT, decoder)):
+            need(decoder, os.path.join(ROOT, decoder), "scripts/build-ooz.sh")
+            # Keep the matching extractor with the decoder sources. The installer
+            # only writes under build/ and external/, never over checkout code.
+            for path in ("scripts/build-ooz.sh", "tools/shaders/o2n_shextract.py",
+                         "tools/shaders/ooz/Cargo.toml", "tools/shaders/ooz/Cargo.lock",
+                         "tools/shaders/ooz/src/lib.rs"):
+                need("build/ooz-source/" + path, os.path.join(ROOT, path), "restore the decoder sources")
     need("external/bin/o2n-uam" + EXE, os.path.join(ROOT, "external", "bin", "o2n-uam" + EXE),
          "make shader-tools")
     xlate = os.path.join(ROOT, "external", "xlate")
@@ -329,6 +339,8 @@ def licences(files):
     tmp = os.path.join(ROOT, "build", "toolkit-licenses")
     shutil.rmtree(tmp, ignore_errors=True)
     parts = ["settings", "runtime", "tools"]
+    if any(rel == "external/bin/o2n_ooz.dll" for rel, _ in files):
+        parts.append("ooz")
     if EXE:
         parts += ["windows-mingw", "windows-switch-tools", "windows-mtp"]
     r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "scripts", "collect-licenses.py"),

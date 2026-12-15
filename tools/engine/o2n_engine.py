@@ -35,7 +35,8 @@ Commands:
                               delete what the app made for the game on this
                               computer: nsp, pack (its own, never one chosen
                               by hand), work (the shader work files), movies
-                              (its movie pack); never the dump or the profile
+                              (its movie pack), profile (user-added only).
+                              Never removes the dump.
   push <folder> <what>        copy to the card: game, code, ini, nsp, pack,
                               fix, movies, romfs (scripts/sdftp.py), or
                               changed: each part
@@ -138,12 +139,13 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
-PROTOCOL = "1.12"
+PROTOCOL = "1.13"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HERE = os.path.dirname(os.path.abspath(__file__))
 OWN_REPO = os.path.dirname(os.path.dirname(HERE))
@@ -1153,6 +1155,10 @@ def make_new_game(exefs, name, version=None):
         why = lines[-1] if lines else "exit %d" % r.returncode
         raise Failure("new_failed", why[len("pack-game: "):] if why.startswith("pack-game: ")
                       else why)
+    # Downloaded checkouts have no Git index to distinguish bundled games.
+    if not os.path.lexists(os.path.join(REPO, ".git")):
+        with open(os.path.join(pdir, "profile.ini"), "a", encoding="utf-8", newline="\n") as f:
+            f.write("\n" + USER_PROFILE + "\n")
     return {"folder": folder, "name": name}
 
 
@@ -1236,7 +1242,8 @@ def cmd_state(args):
             os.path.join(job_dir(args[0]), "shaders.pack"),
             # Remove: the card's parts (all offered) and the app's files here.
             "remove": {"card": [{"id": p, "title": t} for p, t in REMOVE_TITLES],
-                       "local": local_remove_state(args[0], info)}}
+                       "local": local_remove_state(args[0], info),
+                       "profile": removable_profile(args[0])}}
 
 
 def cmd_set_local(args):
@@ -2897,6 +2904,9 @@ def cmd_job_run(args):
         aes_errors = [why for _, why in skipped if why.startswith("Unreal AES: ")]
         if aes_errors:
             raise Failure("ue_aes", aes_errors[0], "Check ue_aes_key_file in this game's local.ini.")
+        for _, why in skipped:
+            if why.startswith("Unreal Oodle:"):
+                raise Failure("ue_oodle", why, "See tools/shaders/ooz/README.md in the checkout.")
         if not kept or had != want:
             with open(stamp_file + ".tmp", "w") as f:
                 json.dump(want, f)
@@ -3312,9 +3322,44 @@ def cmd_remove(args, via):
     return res
 
 
-# Parts on this computer: only what the app made. Never the dump, its
-# modules or the game's profile.
-LOCAL_PARTS = ("nsp", "pack", "work", "movies")
+# Profile removal is deliberately separate from generated-file cleanup.
+USER_PROFILE = "# Ounce2NX user-added profile"
+GENERATED_PARTS = ("nsp", "pack", "work", "movies")
+LOCAL_PARTS = GENERATED_PARTS + ("profile",)
+
+
+def linked(path):
+    return os.path.islink(path) or (os.name == "nt" and os.path.lexists(path) and
+                                    os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def removable_profile(folder):
+    """Only a plain user profile. Protect custom patches, dumps and unknown files."""
+    d = profile_dir(folder)
+    try:
+        if linked(games_dir()) or linked(d) or folder not in os.listdir(games_dir()):
+            return False
+        with os.scandir(d) as items:
+            contents = list(items)
+        for item in contents:
+            if linked(item.path):
+                return False
+            if item.name == "patches" and item.is_dir() and not os.listdir(item.path):
+                continue
+            if item.name not in ("profile.ini", "local.ini", COPIED_NAME) or not item.is_file():
+                return False
+        if os.path.lexists(os.path.join(REPO, ".git")):
+            # Query the whole folder, including staged files. Fail closed if
+            # Git is unavailable or cannot read the checkout.
+            result = subprocess.run(["git", "-C", REPO, "ls-files", "--", "games/" + folder],
+                                    capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW)
+            return result.returncode == 0 and not result.stdout
+        with open(os.path.join(d, "profile.ini"), encoding="utf-8") as f:
+            return USER_PROFILE in f.read().splitlines()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return False
+
+
 LOCAL_TITLES = {"nsp": "Title (NSP)", "pack": "Shader pack", "work": "Shader work files",
                 "movies": "Movie pack"}
 PACK_FILES = (["shaders.pack"] + ["shaders.%d.pack" % k for k in range(1, 8)] +
@@ -3328,6 +3373,8 @@ def app_folders(folder):
     root = profile_mod().output_root()
     if root:
         out.append(os.path.join(root, "packs", folder))
+    if any(linked(p) for p in out) or (root and linked(os.path.join(root, "packs"))):
+        raise Failure("not_ours", "Refusing to remove files through a linked game directory.")
     return [os.path.realpath(p) for p in out]
 
 
@@ -3348,6 +3395,8 @@ def local_targets(folder, info, parts):
     versions = game_versions(folder)
     if "nsp" in parts:
         nsp = nsp_path(info)
+        if linked(os.path.dirname(nsp)):
+            raise Failure("not_ours", "Refusing to remove files through a linked titles directory.")
         add("nsp", nsp)
         add("nsp", nsp + ".json")
     if "pack" in parts:
@@ -3369,8 +3418,10 @@ def local_targets(folder, info, parts):
     if "work" in parts:
         for v in versions:
             jd = job_dir(folder, v)
-            add("work", os.path.join(jd, "build"))
             ex = os.path.join(jd, "extract")
+            if any(linked(p) for p in (jd, ex, os.path.join(jd, JOB_FILE))):
+                raise Failure("not_ours", "Refusing to remove files through a linked work path.")
+            add("work", os.path.join(jd, "build"))
             # The image formats learned from console runs stay
             # (o2n_shbuild.py known_images).
             for n in sorted(os.listdir(ex)) if os.path.isdir(ex) else []:
@@ -3395,6 +3446,8 @@ def local_targets(folder, info, parts):
     dump = [os.path.realpath(p) for p in dump_paths(info)] \
         if info["local"].get("exefs") else []
     for part, path in out:
+        if linked(path) or (part in ("pack", "nsp") and not os.path.isfile(path)):
+            raise Failure("not_ours", "Unexpected file type: %s" % path)
         real = os.path.realpath(os.path.dirname(path))
         real = os.path.join(real, os.path.basename(path))
         inside = any(real.startswith(a + os.sep) for a in allowed) or \
@@ -3408,26 +3461,42 @@ def local_targets(folder, info, parts):
 def local_remove_state(folder, info):
     """The app's files for a game on this computer, by part, that exist."""
     try:
-        targets = local_targets(folder, info, LOCAL_PARTS)
+        targets = local_targets(folder, info, GENERATED_PARTS)
     except Failure:
         return []
     return [{"id": part, "title": LOCAL_TITLES[part],
              "paths": [p for x, p in targets if x == part]}
-            for part in LOCAL_PARTS if any(x == part for x, _ in targets)]
+            for part in GENERATED_PARTS if any(x == part for x, _ in targets)]
 
 
 def remove_local_path(path):
-    """A file, a link (never followed) or a folder."""
-    if os.path.isdir(path) and not os.path.islink(path):
-        shutil.rmtree(path)
-    else:
-        os.remove(path)
+    """Retry Windows read-only files once. Surface sharing violations."""
+    def retry(fn, name, exc):
+        err = exc[1]
+        if (os.name != "nt" or not isinstance(err, PermissionError) or linked(name)
+                or os.stat(name).st_nlink != 1 or os.stat(name).st_mode & stat.S_IWRITE):
+            raise err
+        os.chmod(name, stat.S_IWRITE)
+        fn(name)
+
+    try:
+        if linked(path):
+            raise Failure("not_ours", "Refusing to remove a link: %s" % path)
+        if os.path.isdir(path):
+            shutil.rmtree(path, onerror=retry)
+        else:
+            try:
+                os.remove(path)
+            except PermissionError:
+                retry(os.remove, path, sys.exc_info())
+    except OSError as e:
+        raise Failure("remove_failed", str(e), "Close programs using the files and try again.") from None
 
 
 def cmd_remove_local(args):
     """Deletes what the app made for a game on this computer: its title, its
     own shader pack (never one chosen by hand), the shader work files, its
-    movie pack. --dry-run: only what would go."""
+    movie pack, or an explicitly selected user profile. --dry-run: only what would go."""
     dry = "--dry-run" in args
     args = [a for a in args if a != "--dry-run"]
     if len(args) != 2:
@@ -3439,11 +3508,16 @@ def cmd_remove_local(args):
         raise Failure("usage", "Parts: %s." % ", ".join(LOCAL_PARTS))
     profile_dir(folder)
     info = game_info(folder)
-    if any(p in parts for p in ("pack", "work", "movies")) and \
+    profile = "profile" in parts
+    if profile and not removable_profile(folder):
+        raise Failure("not_ours", "Only user-added profiles without custom files can be removed.")
+    if any(p in parts for p in ("pack", "work", "movies", "profile")) and \
             any(job_running(folder, v) for v in game_versions(folder)):
         raise Failure("job_running", "A build of this game is running.", "Stop it first.")
-    targets = local_targets(folder, info, parts)
+    targets = local_targets(folder, info, parts) if parts != ["profile"] else []
     if dry:
+        if profile:
+            targets.append(("profile", profile_dir(folder)))
         return {"would": [{"part": p, "path": path} for p, path in targets], "game": folder}
     gone = []
     for part, path in targets:
@@ -3457,11 +3531,28 @@ def cmd_remove_local(args):
             if job is None:
                 continue
             if job.get("built"):
-                with open(path + ".tmp", "w") as f:
+                with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(path), delete=False) as f:
                     json.dump({"built": job["built"]}, f, indent=1)
-                os.replace(path + ".tmp", path)
+                os.replace(f.name, path)
             else:
-                os.remove(path)
+                remove_local_path(path)
+    if profile:
+        # Do this last. Never recursively erase a profile directory.
+        d = profile_dir(folder)
+        if not removable_profile(folder):
+            raise Failure("not_ours", "Profile changed during removal.")
+        try:
+            for name in (COPIED_NAME, "local.ini", "profile.ini"):
+                path = os.path.join(d, name)
+                if os.path.isfile(path):
+                    remove_local_path(path)
+            if os.path.isdir(os.path.join(d, "patches")):
+                os.rmdir(os.path.join(d, "patches"))
+            os.rmdir(d)
+        except OSError as e:
+            raise Failure("remove_failed", str(e)) from None
+        gone.append({"part": "profile", "path": d})
+        return {"removed": gone, "game": folder, "profile_removed": True}
     # A pack or movie pack chosen from what went is chosen no more. Its copy
     # stays on the card: off the record, or the next copy would take the
     # movie pack off the card (copy_state "removed").

@@ -24,6 +24,7 @@
 #include "o2n/romfs_io.h"
 #include "o2n/stall.h"
 #include "o2n/util.h"
+#include "o2n/version.h"
 
 #define STALL_FIRST_NS (15ull * 1000000000ull)
 #define STALL_AGAIN_NS (60ull * 1000000000ull)
@@ -1273,6 +1274,9 @@ static void play_file(uint32_t from, uint32_t to)
     if (!f) {
         return;
     }
+    char build[41];
+    o2n_boot_build_id(build, sizeof(build));
+    fprintf(f, "# Ounce2NX runtime version=%s gnu_build_id=%s\n", O2N_VERSION, build);
     g_play_file_started = true;
     for (uint32_t t = 0; t < PLAY_THREADS; t++) {
         fprintf(f, "window frames %u-%u thread %u samples %u at_svc %u tid %lu\n", from, to, t,

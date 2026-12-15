@@ -153,6 +153,26 @@ $(OUTPUT).elf:  $(OFILES)
 
 $(OFILES_SRC): $(HFILES_BIN)
 
+# CFILES includes gpu_cold_pool.c and rewrite_plan.c from src/common.
+# Only inline descriptor accounting runs on game threads. The LZ4 store
+# belongs to the service thread and uses the existing -llz4 link input.
+gpu_cold_pool.o nvn.o nvn_dk.o: $(TOPDIR)/../include/o2n/gpu_cold_pool.h
+
+# Fingerprint the rewrite rules and ABI independently of the linked NSO.
+# Hash hook declarations with symbolic targets, since their addresses
+# change with link order and ASLR.
+PLAN_RULES := rewrite.c rewrite_cache.c layout.c hook.c gate_asm.s hook_asm.s pacga_asm.s \
+              ../../include/o2n/rewrite.h ../../include/o2n/hook.h
+PLAN_TABLES := gfx.c movie.c vdec.c boot.c
+rewrite_plan.o: $(addprefix $(TOPDIR)/../src/runtime/,$(PLAN_RULES) $(PLAN_TABLES)) $(TOPDIR)/Makefile
+rewrite_plan.o: private CFLAGS += -DO2N_PLAN_RULES=\"$(shell cd $(TOPDIR)/../src/runtime && \
+    cat $(PLAN_RULES) | sha256sum | cut -c1-64)\" \
+    -DO2N_PLAN_TABLES=\"$(shell cd $(TOPDIR)/../src/runtime && \
+    sed -n -e '/define FN(f)/,/^const uint32_t g_o2n_.*_hook_count/p' \
+        -e '/^const O2n.*Sym g_o2n_.*_syms/,/^const uint32_t g_o2n_.*_sym_count/p' \
+        -e '/o2n_hook_catalog_reset();/,/o2n_hook_catalog_reset();/p' $(PLAN_TABLES) | \
+    sha256sum | cut -c1-64)\"
+
 # Code that runs on game threads (SVC gate, IPC trace, crash handler and the
 # helpers they call) must not touch SIMD/FP registers or call newlib. The RomFS
 # builder in romfs.o calls newlib, but only on the launcher thread at boot;

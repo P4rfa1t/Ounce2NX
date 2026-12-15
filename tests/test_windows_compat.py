@@ -35,6 +35,101 @@ class TemporaryTreeTests(unittest.TestCase):
         self.root = Path(tree.name)
 
 
+class RemoveGameTests(TemporaryTreeTests):
+    def setUp(self):
+        super().setUp()
+        self.profile = self.root / "games" / "example"
+        (self.profile / "patches").mkdir(parents=True)
+        self.dump = self.root / "dump" / "exefs"
+        self.dump.mkdir(parents=True)
+        (self.dump / "main").write_bytes(b"fixture")
+        (self.profile / "profile.ini").write_text("name = Example\nfolder = example\nversion = 0\n")
+        (self.profile / "local.ini").write_text(f"exefs = {self.dump}\n", encoding="utf-8")
+        # The state command loads the checkout's shader build helper.
+        helper = Path("tools/shaders/o2n_shbuild.py")
+        (self.root / helper.parent).mkdir(parents=True)
+        (self.root / helper).write_bytes((REPO / helper).read_bytes())
+        self.git("init", "-q")
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+
+    def engine(self, *args, error=None):
+        env = dict(os.environ, O2N_WORK=str(self.root / "work"), O2N_OUTPUT=str(self.root / "out"))
+        proc = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8",
+                               REPO / "tools/engine/o2n_engine.py", "--repo", self.root, *args],
+                              env=env, capture_output=True, encoding="utf-8")
+        events = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(proc.returncode, int(error is not None), (events, proc.stderr))
+        self.assertEqual(events[-1], {"t": "end", "ok": error is None})
+        if error:
+            self.assertEqual(events[-2]["code"], error)
+        else:
+            return events[-2]["data"]
+
+    def test_cleanup_then_remove_and_refresh(self):
+        nsp = self.root / "out/titles/Example.nsp"
+        nsp.parent.mkdir(parents=True)
+        nsp.write_bytes(b"test")
+        work = self.root / "work/example/extract"
+        work.mkdir(parents=True)
+        (work / "part").write_bytes(b"test")
+        (work / "shader-images.txt").touch()
+        (self.profile / "copied.json").write_text("{}")
+        self.assertTrue(self.engine("state", "example")["remove"]["profile"])
+        self.engine("remove-local", "example", "nsp,work")
+        self.assertFalse(nsp.exists())
+        self.assertFalse((work / "part").exists())
+        self.assertTrue((work / "shader-images.txt").exists())
+        self.assertEqual(self.engine("games")["games"][0]["folder"], "example")
+        plan = self.engine("remove-local", "example", "profile", "--dry-run")
+        self.assertEqual(plan["would"], [{"part": "profile", "path": str(self.profile)}])
+        self.assertTrue(self.profile.exists())
+        (self.profile / "profile.ini").chmod(0o444)
+        self.assertTrue(self.engine("remove-local", "example", "profile")["profile_removed"])
+        self.assertEqual(self.engine("games")["games"], [])
+        self.assertFalse(self.profile.exists())
+        self.assertEqual((self.dump / "main").read_bytes(), b"fixture")
+
+    def test_tracked_custom_and_traversal_refused(self):
+        extra = self.profile / "patches/custom.ini"
+        extra.touch()
+        self.engine("remove-local", "example", "profile", error="not_ours")
+        extra.unlink()
+        self.git("add", "games/example/profile.ini")
+        self.assertFalse(self.engine("state", "example")["remove"]["profile"])
+        self.engine("remove-local", "example", "profile", error="not_ours")
+        self.engine("remove-local", "../example", "profile", error="bad_folder")
+        self.assertTrue((self.profile / "local.ini").exists())
+
+    def test_downloaded_checkout_requires_user_marker(self):
+        (self.root / ".git").rename(self.root / "git-backup")
+        self.engine("remove-local", "example", "profile", error="not_ours")
+        with (self.profile / "profile.ini").open("a") as f:
+            f.write(o2n_engine.USER_PROFILE + "\n")
+        self.engine("remove-local", "example", "profile")
+        self.assertEqual(self.engine("games")["games"], [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing modes")
+    def test_locked_config_reports_failure_and_can_retry(self):
+        with (self.profile / "local.ini").open("rb"):
+            self.engine("remove-local", "example", "profile", error="remove_failed")
+        self.assertTrue((self.profile / "profile.ini").exists())
+        self.engine("remove-local", "example", "profile")
+        self.assertEqual(self.engine("games")["games"], [])
+
+    def test_linked_profile_refused(self):
+        target = self.root / "other"
+        self.profile.rename(target)
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", self.profile, target],
+                           capture_output=True, check=True)
+        else:
+            self.profile.symlink_to(target, target_is_directory=True)
+        self.engine("remove-local", "example", "profile", error="not_ours")
+        self.assertTrue((target / "profile.ini").exists())
+
+
 class TextureSizeTests(TemporaryTreeTests):
     def test_game_ini_includes_256_texture_size(self):
         profile = self.root / "profile.ini"

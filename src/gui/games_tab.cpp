@@ -428,18 +428,30 @@ std::string joined(const std::vector<std::string>& items, const std::string& sep
     return out;
 }
 
-// Remove… on a game's page: the game's parts on the console and the files
-// the app made for it on this computer (engine protocol 1.12, remove and
-// remove-local). The game's dump and profile are never offered.
+// Some dump names use the Windows-safe modifier colon (U+A789).
+// Keep the stored title and file names intact.
+std::string displayName(std::string name)
+{
+    const std::string colon = u8"\uA789";
+    for (size_t i = 0; (i = name.find(colon, i)) != std::string::npos; ++i) {
+        name.replace(i, colon.size(), ":");
+    }
+    return name;
+}
+
+void profileRemoved(const std::string& folder);
+
+// Console data, generated files and (when offered) the local profile.
 void openRemove(const std::string& folder)
 {
     const json::Value& st = task("state:" + folder).result;
     const json::Value& rm = st["remove"];
-    std::string name      = st["game"]["name"].str(folder);
+    std::string name      = displayName(st["game"]["name"].str(folder));
     bool noConsole        = needsConnection(st);
     bool console          = !noConsole && !cardBusy();
     // Not while the game's title or packs are made or copied.
     bool here = !running("nsp:" + folder) && !running("movies:" + folder) &&
+                !running("nup:" + folder) && !running("shaders:" + folder) &&
                 !anyRunning("push:" + folder + ":") && st["job"]["state"].str() != "running";
     struct Choice
     {
@@ -497,7 +509,18 @@ void openRemove(const std::string& folder)
         right->addView(c);
         onPc->push_back({ p["id"].str(), std::move(title), c });
     }
-    if (rm["local"].size() == 0) {
+    if (rm["profile"].truthy()) {
+        std::string title = tr("gui/remove/profile");
+        auto c = new Check(title, false);
+        c->setEnabled(here);
+        c->setMarginTop(gap::s);
+        right->addView(c);
+        onPc->push_back({ "profile", title, c });
+        right->addView(caption(tr("gui/remove/profile_detail")));
+    } else {
+        right->addView(caption(tr("gui/remove/keep_profile")));
+    }
+    if (onPc->empty()) {
         auto n = caption(tr("gui/remove/nothing"));
         n->setMarginTop(gap::s);
         right->addView(n);
@@ -549,24 +572,41 @@ void openRemove(const std::string& folder)
         confirm(uninstall ? trf("gui/remove/uninstall_confirm", name) : trf("gui/remove/confirm", name), list,
                 uninstall ? tr("gui/remove/uninstall") : tr("gui/remove/action"),
                 [folder, card, pc, uninstall] {
-                    if (!pc.empty()) {
+                    // Card removal still needs the profile and writes copied.json.
+                    auto local = [folder, pc] {
+                        if (pc.empty()) {
+                            refreshGame(folder);
+                            return;
+                        }
                         startTask("remove-local:" + folder, { "remove-local", folder, joined(pc, ",") },
                                   [folder](const Task& t) {
+                                      if (t.ok && t.result["profile_removed"].truthy()) {
+                                          profileRemoved(folder);
+                                          return;
+                                      }
                                       refreshGame(folder);
                                       if (!t.ok) {
+                                          refreshGames();
                                           alert(tr("gui/remove/partial"), errorText(t));
                                       }
                                   });
+                    };
+                    if (card.empty()) {
+                        local();
+                        return;
                     }
-                    if (!card.empty()) {
-                        startTask("remove:" + folder, { "remove", folder, joined(card, ",") },
-                                  [folder, uninstall](const Task& t) {
+                    startTask("remove:" + folder, { "remove", folder, joined(card, ",") },
+                              [folder, uninstall, local](const Task& t) {
+                                  if (!t.ok) {
                                       refreshGame(folder);
-                                      if (t.ok && uninstall) {
-                                          alert(tr("gui/remove/uninstalled"), tr("gui/remove/delete_title"));
-                                      }
-                                  });
-                    }
+                                      alert(tr("gui/remove/partial"), errorText(t));
+                                      return;
+                                  }
+                                  local();
+                                  if (uninstall) {
+                                      alert(tr("gui/remove/uninstalled"), tr("gui/remove/delete_title"));
+                                  }
+                              });
                 },
                 true);
     };
@@ -878,6 +918,14 @@ bool canAddGames()
     return protocolMinor() >= 10;
 }
 
+void profileRemoved(const std::string& folder)
+{
+    if (g_shown == folder) {
+        gamesForget();
+    }
+    refreshGames();
+}
+
 // The name a dump folder suggests for its game: the folder's own name (the
 // one a version or exefs folder picked is in), its first letter capital.
 std::string nameFor(const std::string& path)
@@ -1025,7 +1073,7 @@ class GamesTab : public brls::Box
         const json::Value& games = task("games").result["games"];
         for (size_t i = 0; i < games.size(); i++) {
             if (games[i]["folder"].str() == folder) {
-                name = games[i]["name"].str(folder);
+                name = displayName(games[i]["name"].str(folder));
             }
         }
         std::function<void()> goBack;
@@ -1151,7 +1199,7 @@ class GamesTab : public brls::Box
         } else if (!t.ran) {
             ids = "?";
         }
-        if (ids != rowsFor) {
+        if (ids != rowsFor || (ids.empty() && body->getChildren().empty())) {
             buildList(t, games);
             rowsFor = ids;
         }
@@ -1308,7 +1356,7 @@ class GamesTab : public brls::Box
             texts->setShrink(1);
             texts->setMinWidth(0);
             texts->setMarginLeft(gap::l);
-            texts->addView(text(g["name"].str(folder), size::lead, color::text(), Face::SemiBold));
+            texts->addView(text(displayName(g["name"].str(folder)), size::lead, color::text(), Face::SemiBold));
             // The second line has its height before the game's state is
             // read, so the rows never grow.
             std::string err = tidy(g["error"].str());
@@ -1390,7 +1438,7 @@ class GamesTab : public brls::Box
             stepsFor = ids;
         }
         if (st.has("game")) {
-            title->setText(st["game"]["name"].str(open));
+            title->setText(displayName(st["game"]["name"].str(open)));
             std::string ver = version(st["game"]);
             meta->setText((ver.empty() ? "" : ver + "      ") + trf("gui/games/profile", open));
         }

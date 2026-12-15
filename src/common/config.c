@@ -1002,6 +1002,7 @@ static bool romfs_hide_valid(const char *v)
 bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
 {
     memset(gi, 0, sizeof(*gi));
+    gi->memory_pack_card_below = 128;
     gi->memory = O2N_MEMORY_LAZY;
     gi->lazy_heap_mib = O2N_LAZY_HEAP_MIB_DEFAULT;
     gi->lazy_chunk_kib = O2N_LAZY_CHUNK_KIB_DEFAULT;
@@ -1122,6 +1123,53 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->memory = O2N_MEMORY_REAL;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
+            }
+        } else if (!strcmp(key, "memory_pack_card_mib") || !strcmp(key, "memory_pack_card_below")) {
+            bool capacity = !strcmp(key, "memory_pack_card_mib");
+            if (parse_u64(val, &u) && u <= (capacity ? 1024u : 512u)) {
+                if (capacity) {
+                    gi->memory_pack_card_mib = (uint32_t)u;
+                } else {
+                    gi->memory_pack_card_below = (uint32_t)u;
+                }
+            } else if (!gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_reserve_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 256) {
+                gi->memory_reserve_mib = (uint32_t)u;
+            } else if (!gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_oom_wait") == 0) {
+            if (parse_u64(val, &u) && u <= 120) {
+                gi->memory_oom_wait_s = (uint32_t)u;
+            } else if (!gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_pool_share_kib") == 0) {
+            if (parse_u64(val, &u) && (!u || (u >= 128 && u <= 4096 && !(u & (u - 1))))) {
+                gi->gpu_pool_share_kib = (uint32_t)u;
+            } else if (!gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+        } else if (strcmp(key, "tex_bind_convert") == 0) {
+            if (!strcmp(val, "on") || !strcmp(val, "true") || !strcmp(val, "1")) {
+                gi->tex_bind_convert = true;
+            } else if (!strcmp(val, "off") || !strcmp(val, "false") || !strcmp(val, "0")) {
+                gi->tex_bind_convert = false;
+            } else if (!gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_budget") == 0 || strcmp(key, "memory_budget_shadow") == 0) {
+            if (parse_u64(val, &u) && (!u || (u >= 512 && u <= 16384))) {
+                if (strcmp(key, "memory_budget") == 0) {
+                    gi->memory_budget_mib = (uint32_t)u;
+                } else {
+                    gi->memory_budget_shadow_mib = (uint32_t)u;
+                }
+            } else if (!gi->memory_budget_bad_line) {
+                gi->memory_budget_bad_line = lineno;
             }
         } else if (strcmp(key, "lazy_heap_mib") == 0) {
             if (parse_u64(val, &u) && u >= O2N_LAZY_HEAP_MIB_MIN && u <= O2N_LAZY_HEAP_MIB_MAX &&

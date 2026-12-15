@@ -63,6 +63,19 @@
       "rules": [
         {"glsl": "o2n(Load|Store|Atomic)"}
       ]
+    },
+    {
+      "id": "e79c5720f25eda3f",
+      "what": "Merge TGSI temporaries only above 65472, where previous builds failed before emitting DKSH",
+      "keep_fallbacks": true,
+      "rules": []
+    },
+    {
+      "id": "da936d1e532f7530",
+      "what": "Share Maxwell dependency barriers in o2nInsertBarriers, reserving barrier 5 for reads and limiting each barrier to 32 in-flight instructions. Recompile all shaders because scheduling can change in any module. Set O2N_UAM_OLD_BARS=1 to restore the previous scheduler.",
+      "rules": [
+        {"glsl": "^"}
+      ]
     }
   ]
 }

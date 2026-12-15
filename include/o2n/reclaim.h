@@ -16,6 +16,52 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below);
+void o2n_reclaim_card_start(void);
+void o2n_reclaim_card_stop(void);
+void o2n_reclaim_set_reserve_mib(uint32_t mib);
+uint64_t o2n_reclaim_reserve_bytes(void);
+uint64_t o2n_reclaim_release_reserve(uint64_t want);
+
+/* The caller serializes changes and publishes held only after the SVC succeeds. */
+typedef struct {
+    uint64_t target, held, released_at_ms;
+    uint32_t acquisitions, releases;
+} O2nReserve;
+
+static inline bool o2n_reserve_urgent(bool failed, uint64_t free_bytes)
+{
+    return failed || free_bytes < (32ull << 20);
+}
+
+static inline uint64_t o2n_reserve_take(const O2nReserve *r, uint64_t free_bytes,
+                                       uint64_t mark, uint64_t now_ms, uint32_t frame)
+{
+    uint64_t missing = r->target - r->held;
+    if (!frame || (r->releases && now_ms - r->released_at_ms < 10000) ||
+        free_bytes < mark + (64ull << 20) + missing) {
+        return 0;
+    }
+    return missing;
+}
+
+static inline uint64_t o2n_reserve_give(const O2nReserve *r, uint64_t want)
+{
+    uint64_t n = want < (16ull << 20) ? (16ull << 20) : want;
+    return n >= r->held ? r->held : (n + 4095) & ~4095ull;
+}
+
+static inline void o2n_reserve_publish(O2nReserve *r, uint64_t held, uint64_t now_ms)
+{
+    if (held < r->held) {
+        r->released_at_ms = now_ms;
+        __atomic_add_fetch(&r->releases, 1, __ATOMIC_RELAXED);
+    } else if (held > r->held) {
+        __atomic_add_fetch(&r->acquisitions, 1, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&r->held, held, __ATOMIC_RELEASE);
+}
+
 /* Allocates the pass's bookkeeping and turns partial-chunk reclaims on.
    Launcher thread, after the lazy heap is set up. Returns false (and logs)
    if it cannot; reclaims are then off. */
@@ -54,6 +100,15 @@ void o2n_reclaim_tick(void);
 void o2n_reclaim_note_image(uint64_t addr, uint64_t size, uint32_t serial);
 uint32_t o2n_reclaim_generation(void);
 uint64_t o2n_reclaim_emergency(uint64_t want, uint64_t deadline, bool *busy);
+
+/* GPU service thread, after releasing the physical owner. Pass the current
+   deficit (including reserve), estimated total burst deficit and an absolute
+   tick deadline (zero uses the default 23 ms slice). Returns bytes reclaimed.
+   Busy callers can observe generation as for emergency. Set final_retry only
+   on an urgent last attempt to allow one bypass per empty-sweep cooldown. */
+uint64_t o2n_reclaim_burst_gpu_backing(uint64_t needed_bytes, uint64_t burst_hint_bytes,
+                                       uint32_t frame_id, uint64_t deadline,
+                                       bool final_retry, bool *busy);
 
 /* A failed allocation can use finalized data after a complete zero-page scan
    even when that scan found some, but fewer than the target bytes. */

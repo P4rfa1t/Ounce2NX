@@ -13,6 +13,83 @@
  * and is taken and freed under g_nvn.lock.
  */
 
+#include "nvn_range.h"
+
+/* Before heap sizing, extra queue memory would reduce the game's heap. */
+#define O2N_QUEUE_CMDMEM (2u << 20)
+#define O2N_SMALL_QUEUE_CMDMEM (256u << 10)
+static inline uint32_t o2n_nvn_cmdmem(bool main_queue, bool sized, uint32_t request)
+{
+    uint32_t floor = main_queue ? O2N_QUEUE_CMDMEM : O2N_SMALL_QUEUE_CMDMEM;
+    uint64_t want = ((uint64_t)request * 8 + 4095) & ~4095ull;
+    return !sized || want < floor ? floor : want > (8u << 20) ? (8u << 20) : (uint32_t)want;
+}
+
+static inline uint64_t o2n_nvn_share_window(uint32_t kib)
+{
+    return kib >= 128 && kib <= 4096 && !(kib & (kib - 1)) ? (uint64_t)kib << 10 : 0;
+}
+
+static inline bool o2n_nvn_share_bounds(uint64_t win, uint64_t cpu, uint64_t size,
+                                         uint32_t flags, O2nNvnRangeBounds *bounds)
+{
+    if (!win || !size || size > 65536 || ((cpu | size) & 4095) ||
+        cpu > UINT64_MAX - size - (win - 1) ||
+        (flags & (NVN_POOL_SHADER_CODE | NVN_POOL_VIRTUAL | NVN_POOL_PHYSICAL |
+                  NVN_POOL_COMPRESSIBLE))) {
+        return false;
+    }
+    bounds->lo = cpu & ~(win - 1);
+    bounds->hi = (cpu + size + win - 1) & ~(win - 1);
+    return true;
+}
+
+/* NVN equal / unequal map to Maxwell modes 3 / 4. */
+static inline uint8_t o2n_nvn_cond_mode(uint32_t mode)
+{
+    return mode < 2 ? (uint8_t)(3 + mode) : 0;
+}
+
+/* Plain pools can share an ordinary buffer/image window. Keep special
+   mappings, especially mixed shader pools, on their own paths. */
+static inline bool o2n_nvn_plain_pool(uint32_t flags)
+{
+    return flags == (NVN_POOL_GPU_CACHED | NVN_POOL_CPU_CACHED) ||
+           flags == (NVN_POOL_GPU_CACHED | NVN_POOL_CPU_UNCACHED) ||
+           flags == (NVN_POOL_GPU_CACHED | NVN_POOL_CPU_NO_ACCESS);
+}
+
+static inline uint64_t o2n_nvn_growth_cap(uint64_t size, uint64_t window, bool plain,
+                                          bool cut, bool alias, bool display, bool returnable)
+{
+    if (cut || alias || display || returnable) {
+        return 0;
+    }
+    if (plain && size <= (1ull << NVN_RANGE_SHIFT)) {
+        return size;
+    }
+    return window == (1ull << NVN_RANGE_TEXTURE_SHIFT) ? window : NVN_RANGE_COALESCE_CAP;
+}
+
+static inline bool o2n_nvn_growth_pressure(bool pending, uint64_t used, uint64_t total,
+                                           uint64_t reserve)
+{
+    return pending || used >= total || total - used <= reserve;
+}
+
+/* OP_FENCE in a command list is not counted by the queue-fence counters.
+   Recorded handles can be submitted repeatedly, even after slot reuse. */
+static inline bool o2n_nvn_sync_current(uint32_t posted, uint32_t done, bool recorded)
+{
+    return posted == done && !recorded;
+}
+
+static inline bool o2n_nvn_sync_ready(uint32_t state, bool completed, bool current)
+{
+    return current && (state != 1 || completed);
+}
+
+#ifndef O2N_NVN_HOST_TEST
 #include <deko3d.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -26,10 +103,13 @@
 #include "o2n/spanset.h"
 #include "o2n/spin.h"
 #include "o2n/upscale.h"
-#include "nvn_range.h"
 
 /* One title had more than 2048 pools alive at once in a 4-player match. */
 #define NVN_MAX_POOLS O2N_NVN_MAX_POOLS
+#define NVN_RAW_NO 0u
+#define NVN_RAW_WAITS 1u
+#define NVN_RAW_INIT 2u
+#define NVN_RAW_ALIAS 3u
 #define NVN_MAX_QUEUES 4
 #define NVN_MAX_SYNCS 4096
 #define NVN_MAX_WINDOWS 2
@@ -259,6 +339,9 @@ typedef struct NvnRange {
     DkMemBlock mb;
     uint64_t gpu;
     bool image; /* has deko3d's image mappings (textures can use it) */
+    uint32_t share; /* 1-based shared window, zero for a private block */
+    bool share_uc; /* restore CPU caching on release */
+    bool coalesced; /* includes expanded raw buffer windows */
     bool disp_only; /* dedicated partial block for a slim display image */
     bool keep_data; /* packaged, display, video or buffer image storage */
     uint32_t texture_class; /* nonzero for an expanded texture-only block */
@@ -436,6 +519,7 @@ typedef struct NvnTexHost {
     uint32_t pool;
     uint32_t width, height;
     bool buffer;      /* NVN_TARGET_BUFFER: a deko3d buffer image (TIC 1D buffer) */
+    uint32_t raw_i, raw_seen; /* candidate index and last present + 1 */
     uint8_t raw;      /* a candidate for Switch 2 tiled CPU data (nvn.c raw_*) */
     uint8_t tbuf_bpp; /* a texel buffer's bytes per texel (0: unknown) */
     /* ReadTexels on the CPU (nvn.c bl_cpu_read): 0 not checked yet, 1 read
@@ -483,6 +567,10 @@ typedef struct NvnTexHost {
     bool native_bgr;
 } NvnTexHost;
 
+extern bool g_nvn_raw_bind;
+bool o2n_nvn_raw_bound(uint32_t slot, NvnTexHost *t, uint64_t n);
+void o2n_nvn_raw_image(uint32_t slot, NvnTexHost *t);
+
 typedef struct {
     uint32_t used;
     uint32_t state;   /* 0 never fenced, 1 fence submitted */
@@ -491,10 +579,19 @@ typedef struct {
     /* Fences of this sync queued by game threads, and of those the ones
        the service thread has run (queued queue work, NvnPost). */
     uint32_t posted, done;
+    bool recorded;  /* sticky for this slot: a command list may fence it */
+    bool completed; /* actual GPU completion and timestamp conversion */
     /* Its last fence was queued by the present gate's thread in a frame
        that is shown (gpu_sync_ahead: nvn_dk.c sync_poll). */
     uint32_t ahead;
 } NvnSyncHost;
+
+static inline bool nvn_sync_current(const NvnSyncHost *s)
+{
+    uint32_t posted = __atomic_load_n(&s->posted, __ATOMIC_ACQUIRE);
+    uint32_t done = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE);
+    return o2n_nvn_sync_current(posted, done, __atomic_load_n(&s->recorded, __ATOMIC_ACQUIRE));
+}
 
 /* What a translated shader binds, from the shader pack. */
 #define NVN_SH_MAX_BIND 32
@@ -638,8 +735,7 @@ typedef struct {
        rasterizer state), render / compute / copy disabled (1: skip them). */
     uint8_t depth_clamp, render_off, compute_off, copy_off;
     /* SetRenderEnableConditional: the 3D engine's condition mode (3 or 4;
-       0 none) and its counters' address, set again at each list's start
-       and taken off at its end (nvn_dk.c replay_list). */
+       0 none) and its counters' address, applied around game draws and clears. */
     uint8_t cond_mode;
     uint64_t cond_addr;
     /* NVN2 SetProvokingVertexMode: 0 as the polygon state says, 1 the first
@@ -709,10 +805,11 @@ typedef struct {
     bool main;        /* the queue with the pack's graphics scratch (nvn_dk.c) */
     uint32_t in_error; /* the deko3d queue was in its error state at a submit
                           (nvnQueueGetError reads it on a game thread) */
-    /* A diagnostic (nvn_dk.c compute_order): compute work was sent on this queue
-       since its last barrier that waits for it, and the bits of the game
-       barriers since that work. Service thread. */
-    bool cs_open;
+    /* Copy-engine semaphore storage and run boundaries, service thread. */
+    DkMemBlock ce_sync_mem;
+    uint32_t ce_sync_seq;
+    bool ce_run, ce_ordered;
+    bool cs_open; /* compute work since the last ordering barrier */
     bool cs_img_open; /* image dispatch pending a compute wait on this queue */
     bool gfx_img_open; /* graphics image accesses pending a producer writeback */
     uint8_t pool4_pass; /* pending depth pass telemetry, bucket + 1 */
@@ -1206,3 +1303,5 @@ typedef struct {
 
 extern const NvnS2Stub g_o2n_nvn_s2_stubs[];
 extern const size_t g_o2n_nvn_s2_stub_count;
+
+#endif /* !O2N_NVN_HOST_TEST */

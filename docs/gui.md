@@ -64,8 +64,14 @@ For the desktop build commands on either platform, see
   **Remove…** at the top of a game's page deletes parts of the game on the
   SD card, or all of them (**Uninstall game**), and what the app made for it
   on this PC: the title, its own shader pack, the shader work files and the
-  movie pack. Your dump and the game's profile are never deleted. Parts
-  removed from the card are sent again by the next copy.
+  movie pack. Cleaning up files keeps the game in the list. To remove a
+  user-added game, also select **Remove from Games**. This deletes its
+  profile, local settings and copy record. Your dump stays on disk.
+  The option is unavailable for tracked profiles, linked directories,
+  profiles with custom files and profiles whose origin cannot be verified.
+  Without Git, only profiles added by this version of the app are marked
+  for removal. When you keep the profile, the next copy restores parts
+  removed from the card.
 - **Console**: how files reach the SD card (Wi-Fi with an FTP app, USB, or a
   card folder), a connection test, fetching logs, and copying the settings
   app. To copy the files yourself: [usage.md](usage.md#copying-by-hand).

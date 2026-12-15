@@ -1,10 +1,12 @@
 /* RomFS reads on game threads (GAME_THREAD_OBJS: -mgeneral-regs-only, no
    libnx or libc state). See o2n/romfs_io.h. */
 
+#ifndef O2N_ROMFS_HOST_TEST
 #include <switch/arm/counter.h>
 #include <switch/arm/tls.h>
 #include <switch/kernel/svc.h>
 #include <switch/types.h>
+#endif
 
 #include "o2n/gate.h"
 #include "o2n/ipc.h"
@@ -24,10 +26,112 @@
 static const O2nRomfsImage *g_img;
 static const O2nRomfsHandle *g_packed;
 static uint64_t g_packed_size;
+
+/* A packed chunk can contain several interleaved streams. */
+#define O2N_RA_STREAMS 4u
+#define O2N_RA_WINDOW (256u << 10)
+#define O2N_RA_GAP (16u << 10)
+
+typedef struct {
+    uint64_t key, next, start, stamp;
+    uint32_t valid;
+} O2nRomfsStream;
+
+typedef struct {
+    O2nRomfsStream stream[O2N_RA_STREAMS];
+    uint64_t clock;
+    uint64_t hits, partial_hits, prefetches, coalesced_bytes, lowmem_bypasses, evictions;
+} O2nRomfsStreams;
+
+typedef struct {
+    uint32_t slot, skip, cached, fetch;
+} O2nRomfsWindow;
+
+static void o2n_romfs_forget(O2nRomfsStreams *a, uint32_t entry)
+{
+    for (unsigned i = 0; i < O2N_RA_STREAMS; i++) {
+        O2nRomfsStream *s = &a->stream[i];
+        if (entry == UINT32_MAX || s->key >> 32 == entry) {
+            if (s->valid) {
+                __atomic_fetch_add(&a->evictions, 1, __ATOMIC_RELAXED);
+            }
+            s->valid = 0;
+            s->stamp = 0;
+        }
+    }
+}
+
+/* Under the reader try-lock. Consume any cached prefix before overwriting
+   the same slot. Publish a refill only after a complete successful read. */
+static O2nRomfsWindow o2n_romfs_window(O2nRomfsStreams *a, uint64_t key, uint64_t off,
+                                       uint64_t left, uint64_t size, uint64_t asked)
+{
+    O2nRomfsWindow w = {0};
+    if (!size || size > left || asked >= O2N_RA_WINDOW || size >= O2N_RA_WINDOW) {
+        return w;
+    }
+    unsigned victim = 0, match = O2N_RA_STREAMS;
+    uint64_t gap = O2N_RA_GAP + 1;
+    for (unsigned i = 0; i < O2N_RA_STREAMS; i++) {
+        O2nRomfsStream *s = &a->stream[i];
+        if (s->stamp < a->stream[victim].stamp) {
+            victim = i;
+        }
+        if (!s->stamp || s->key != key) {
+            continue;
+        }
+        if (off >= s->start && off - s->start < s->valid) {
+            match = i;
+            w.skip = (uint32_t)(off - s->start);
+            w.cached = s->valid - w.skip;
+            if (w.cached > size) {
+                w.cached = (uint32_t)size;
+            }
+            break;
+        }
+        if (off >= s->next && off - s->next < gap) {
+            gap = off - s->next;
+            match = i;
+        }
+    }
+    w.slot = match == O2N_RA_STREAMS ? victim : match;
+    O2nRomfsStream *s = &a->stream[w.slot];
+    s->stamp = ++a->clock;
+    s->next = off + size;
+    if (match == O2N_RA_STREAMS) {
+        if (s->valid) {
+            __atomic_fetch_add(&a->evictions, 1, __ATOMIC_RELAXED);
+        }
+        s->key = key;
+        s->valid = 0;
+        return w;
+    }
+    if (w.cached) {
+        __atomic_fetch_add(&a->coalesced_bytes, w.cached, __ATOMIC_RELAXED);
+    }
+    if (w.cached == size) {
+        __atomic_fetch_add(&a->hits, 1, __ATOMIC_RELAXED);
+    } else {
+        if (w.cached) {
+            __atomic_fetch_add(&a->partial_hits, 1, __ATOMIC_RELAXED);
+        }
+        if (left > size) {
+            left -= w.cached;
+            w.fetch = left < O2N_RA_WINDOW ? (uint32_t)left : O2N_RA_WINDOW;
+            s->start = off + w.cached;
+            s->valid = 0;
+        }
+    }
+    return w;
+}
+
 /* Advisory cache. Contended reads use the ordinary IFile path without
    waiting for a speculative IPC on another game thread. */
 static O2nSpin g_ahead_lock = O2N_SPIN_INIT;
-static O2nRomfsAhead g_ahead;
+static O2nRomfsStreams g_ahead;
+static uint32_t g_forget_pending;
+_Static_assert(O2N_RA_STREAMS * O2N_RA_WINDOW == O2N_ROMFS_AHEAD_CAP &&
+               O2N_ROMFS_AHEAD_CAP <= (1u << 20), "RomFS read-ahead budget");
 static _Alignas(4096) uint8_t g_ahead_bytes[O2N_ROMFS_AHEAD_CAP];
 static const O2nRomfsHandle *g_handles;
 static const char *const *g_names;
@@ -150,6 +254,7 @@ void o2n_romfs_io_files(uint32_t *read, uint32_t *total)
 void o2n_romfs_io_set(const O2nRomfsImage *img, const O2nRomfsHandle *handles,
                       const char *const *names, O2nRomfsFileStat *stats)
 {
+    o2n_memset(&g_ahead, 0, sizeof(g_ahead));
     g_handles = handles;
     g_names = names;
     g_fstat = stats;
@@ -227,6 +332,7 @@ static void count_file(const O2nRomfsImage *img, const O2nRomfsSpan *s, bool new
 
 void o2n_romfs_io_report(void)
 {
+    o2n_romfs_ahead_log();
     const O2nRomfsImage *img = __atomic_load_n(&g_img, __ATOMIC_ACQUIRE);
     if (!img || !g_fstat) {
         return;
@@ -300,31 +406,25 @@ uint32_t o2n_romfs_file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t add
     return 0;
 }
 
-/* One read of a file's data, within one part for a file in parts (the
-   caller reads on from where it ends). */
-static uint32_t file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t addr, uint64_t size,
-                          uint64_t *got)
+static void forget_stream(uint32_t entry)
 {
-    if (!h->nparts) {
-        return o2n_romfs_file_read(h, off, addr, size, got);
+    /* A close never waits for another file's refill. If contended, flush
+       before the next lookup, even when the domain reuses its object ID. */
+    if (o2n_spin_trylock(&g_ahead_lock)) {
+        o2n_romfs_forget(&g_ahead, entry);
+        o2n_spin_unlock(&g_ahead_lock);
+    } else {
+        __atomic_store_n(&g_forget_pending, 1, __ATOMIC_RELEASE);
     }
-    uint32_t k;
-    uint64_t in, left;
-    if (!o2n_romfs_part_at(h->part_sizes, h->nparts, off, &k, &in, &left)) {
-        *got = 0;
-        return 0;
-    }
-    return o2n_romfs_file_read(&h->parts[k], in, addr, size < left ? size : left, got);
 }
 
-static uint64_t g_ahead_counts[O2N_RA_COUNT];
 static O2nSpin g_peak_lock = O2N_SPIN_INIT;
 static O2nAheadPeak g_peak;
 
 const char *o2n_romfs_ahead_reason(O2nAheadReason reason)
 {
     static const char *const names[] = {
-        "hit", "refill", ">64KiB", "busy", "short/error", "buffer",
+        "hit", "refill", ">=256KiB", "direct", "short/error", "buffer",
         "loose", "overlay"
     };
     return names[reason];
@@ -332,14 +432,16 @@ const char *o2n_romfs_ahead_reason(O2nAheadReason reason)
 
 void o2n_romfs_ahead_log(void)
 {
-    uint64_t n[O2N_RA_COUNT];
-    for (unsigned i = 0; i < O2N_RA_COUNT; i++) {
-        n[i] = __atomic_load_n(&g_ahead_counts[i], __ATOMIC_RELAXED);
-    }
-    O2N_INFO_LONG("romfs: packed totals hit %lu refill %lu; direct >64KiB %lu busy %lu "
-                  "short/error %lu buffer %lu",
-                  n[O2N_RA_HIT], n[O2N_RA_REFILL], n[O2N_RA_LARGE], n[O2N_RA_BUSY],
-                  n[O2N_RA_SHORT], n[O2N_RA_BUFFER]);
+    uint64_t hits = __atomic_load_n(&g_ahead.hits, __ATOMIC_RELAXED);
+    uint64_t partial = __atomic_load_n(&g_ahead.partial_hits, __ATOMIC_RELAXED);
+    uint64_t fills = __atomic_load_n(&g_ahead.prefetches, __ATOMIC_RELAXED);
+    uint64_t bytes = __atomic_load_n(&g_ahead.coalesced_bytes, __ATOMIC_RELAXED);
+    uint64_t low = __atomic_load_n(&g_ahead.lowmem_bypasses, __ATOMIC_RELAXED);
+    uint64_t evicted = __atomic_load_n(&g_ahead.evictions, __ATOMIC_RELAXED);
+    O2N_INFO_LONG("romfs: ra_hits=%lu, ra_partial_hits=%lu, ra_prefetches=%lu, "
+                  "ra_coalesced_bytes=%lu, ra_lowmem_bypasses=%lu, ra_evictions=%lu",
+                  (unsigned long)hits, (unsigned long)partial, (unsigned long)fills,
+                  (unsigned long)bytes, (unsigned long)low, (unsigned long)evicted);
 }
 
 /* Independent of the launcher's interval maximum. Never wait on a reader. */
@@ -353,62 +455,88 @@ void o2n_romfs_ahead_take(O2nAheadPeak *peak)
     }
 }
 
-static uint32_t packed_file_read(const O2nRomfsHandle *image, uint64_t off, uint64_t addr,
-                                 uint64_t size, uint64_t *got, O2nAheadPeak *request)
+/* One physical part, one synchronous IPC at most on the normal path.
+   The SD domain is distinct from the game's forwarded fsp-srv session.
+   Horizon queues simultaneous demand sends on the same session (ipc.c).
+   No worker, extra session or outstanding speculative request. */
+static uint32_t file_read(const O2nRomfsHandle *h, uint32_t entry, uint64_t off, uint64_t addr,
+                          uint64_t size, uint64_t left, uint64_t *got, O2nAheadPeak *request)
 {
-    const O2nRomfsHandle *h = image;
     uint32_t chunk = 0;
-    uint64_t in = off, left = g_packed_size - off;
-    if (image->nparts) {
-        if (!o2n_romfs_part_at(image->part_sizes, image->nparts, off, &chunk, &in, &left)) {
+    uint64_t in = off;
+    if (h->nparts) {
+        uint64_t part_left;
+        if (!o2n_romfs_part_at(h->part_sizes, h->nparts, off, &chunk, &in, &part_left)) {
             *got = 0;
             return 0;
         }
-        h = &image->parts[chunk];
+        h = &h->parts[chunk];
+        if (part_left < left) {
+            left = part_left;
+        }
     }
-
-    O2nRomfsReadPlan plan = {.size = size < left ? size : left, .reason = O2N_RA_BUSY};
-    bool small = request->size <= O2N_ROMFS_AHEAD_SMALL;
-    bool locked = small && o2n_spin_trylock(&g_ahead_lock);
-    if (!small) {
-        plan.reason = O2N_RA_LARGE;
+    if (size > left) {
+        size = left;
     }
-    if (locked) {
-        plan = o2n_romfs_ahead_plan(&g_ahead, chunk, in, left, size);
+    if (!request || !size) {
+        return o2n_romfs_file_read(h, in, addr, size, got);
     }
-    uint8_t *page = g_ahead_bytes + plan.slot * O2N_ROMFS_AHEAD_SMALL;
-    if (plan.refill) {
-        uint64_t buffered = 0;
-        uint32_t rc = o2n_romfs_file_read(h, in - plan.skip, (uintptr_t)page, plan.refill, &buffered);
-        if (!rc && buffered == plan.refill) {
-            g_ahead.pages[plan.slot].stamp = ++g_ahead.clock;
-            plan.hit = true;
+    bool packed = entry == UINT32_MAX;
+    O2nAheadReason reason = O2N_RA_BUSY;
+    uint64_t copied = 0;
+    if (o2n_spin_trylock(&g_ahead_lock)) {
+        if (__atomic_exchange_n(&g_forget_pending, 0, __ATOMIC_ACQUIRE)) {
+            o2n_romfs_forget(&g_ahead, UINT32_MAX);
+        }
+        /* The ring is static. Memory pressure cannot reclaim it. Only
+           copy from it after validating the entire guest destination. */
+        if (request->size >= O2N_RA_WINDOW) {
+            reason = O2N_RA_LARGE;
+        } else if (o2n_gate_writable(addr, size)) {
+            uint64_t key = ((uint64_t)entry << 32) | chunk;
+            O2nRomfsWindow w = o2n_romfs_window(&g_ahead, key, in, left, size, request->size);
+            uint8_t *page = g_ahead_bytes + w.slot * O2N_RA_WINDOW;
+            if (w.cached) {
+                o2n_memcpy((void *)(uintptr_t)addr, page + w.skip, w.cached);
+                copied = w.cached;
+                reason = O2N_RA_HIT;
+            }
+            if (w.fetch) {
+                uint64_t buffered = 0;
+                if (!o2n_romfs_file_read(h, in + copied, (uintptr_t)page, w.fetch, &buffered) &&
+                    buffered == w.fetch) {
+                    g_ahead.stream[w.slot].valid = w.fetch;
+                    __atomic_fetch_add(&g_ahead.prefetches, 1, __ATOMIC_RELAXED);
+                    /* Recheck after the blocking SD read, before writing
+                       through a guest pointer instead of an IPC alias. */
+                    if (o2n_gate_writable(addr + copied, size - copied)) {
+                        o2n_memcpy((void *)(uintptr_t)(addr + copied), page, size - copied);
+                        copied = size;
+                        reason = O2N_RA_REFILL;
+                    } else {
+                        reason = O2N_RA_BUFFER;
+                    }
+                } else {
+                    reason = O2N_RA_SHORT;
+                }
+            }
         } else {
-            plan.reason = O2N_RA_SHORT;
+            reason = O2N_RA_BUFFER;
         }
-    }
-    uint32_t rc = 0;
-    /* Let the original mapped IPC validate a nonwritable guest buffer. */
-    if (plan.hit && o2n_gate_writable(addr, plan.size)) {
-        o2n_memcpy((void *)(uintptr_t)addr, page + plan.skip, plan.size);
-        *got = plan.size;
         o2n_spin_unlock(&g_ahead_lock);
-    } else {
-        if (plan.hit) {
-            plan.reason = O2N_RA_BUFFER;
-        }
-        if (locked) {
-            o2n_spin_unlock(&g_ahead_lock);
-        }
-        rc = o2n_romfs_file_read(h, in, addr, plan.size, got);
     }
-    __atomic_add_fetch(&g_ahead_counts[plan.reason], 1, __ATOMIC_RELAXED);
-    /* Counters describe page or direct pieces. Frame timings describe whole IStorage reads,
-       with the starting chunk and path even if the request spans parts. */
-    if (off == request->offset) {
+    if (packed && off == request->offset) {
         request->chunk = chunk;
-        request->reason = plan.reason;
+        request->reason = reason;
     }
+    *got = copied;
+    if (copied == size) {
+        return 0;
+    }
+    /* Retry just the demanded suffix after a short or failed refill. */
+    uint64_t direct = 0;
+    uint32_t rc = o2n_romfs_file_read(h, in + copied, addr + copied, size - copied, &direct);
+    *got += direct;
     return rc;
 }
 
@@ -517,6 +645,7 @@ static int lazy_slot(void)
             __atomic_store_n(&z->object, obj, __ATOMIC_SEQ_CST);
             continue;
         }
+        forget_stream((uint32_t)g_slot[k]);
         raw_close(obj);
         g_lazy_closes++;
         g_slot[k] = -1;
@@ -560,7 +689,10 @@ void o2n_romfs_io_lazy_close(uint32_t entry)
     }
     o2n_spin_lock(&g_lazy_lock);
     uint32_t obj = __atomic_exchange_n(&g_lazy[entry].object, 0, __ATOMIC_SEQ_CST);
-    if (obj) {
+    if (obj && __atomic_load_n(&g_lazy[entry].refs, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&g_lazy[entry].object, obj, __ATOMIC_SEQ_CST);
+    } else if (obj) {
+        forget_stream(entry);
         raw_close(obj);
         g_lazy_closes++;
         for (uint32_t k = 0; k < O2N_ROMFS_LAZY_OPEN; k++) {
@@ -604,14 +736,13 @@ static void lazy_give(O2nRomfsLazy *z)
 
 /* [off, off + size) of file entry's own data into addr, with handle h. */
 static uint32_t read_with(const O2nRomfsHandle *h, uint32_t entry, uint64_t off, uint64_t addr,
-                          uint64_t size, O2nAheadPeak *request)
+                          uint64_t size, uint64_t limit, O2nAheadPeak *request)
 {
     uint64_t done = 0;
     while (done < size) {
         uint64_t got = 0;
-        uint32_t rc = request
-                          ? packed_file_read(h, off + done, addr + done, size - done, &got, request)
-                          : file_read(h, off + done, addr + done, size - done, &got);
+        uint32_t rc = file_read(h, entry, off + done, addr + done, size - done,
+                                limit - off - done, &got, request);
         if (rc) {
             O2N_ERR("romfs: IFile Read of file %u at 0x%lx (0x%lx bytes): 0x%x", entry,
                     (unsigned long)(off + done), (unsigned long)(size - done), rc);
@@ -630,16 +761,17 @@ static uint32_t read_with(const O2nRomfsHandle *h, uint32_t entry, uint64_t off,
 }
 
 /* [off, off + size) of file entry's own data into addr. */
-static uint32_t own_read(uint32_t entry, uint64_t off, uint64_t addr, uint64_t size)
+static uint32_t own_read(uint32_t entry, uint64_t off, uint64_t addr, uint64_t size,
+                         uint64_t limit, O2nAheadPeak *request)
 {
     O2nRomfsLazy *z = g_lazy && g_lazy[entry].lazy ? &g_lazy[entry] : NULL;
     if (!z) {
-        return read_with(&g_handles[entry], entry, off, addr, size, NULL);
+        return read_with(&g_handles[entry], entry, off, addr, size, limit, request);
     }
     O2nRomfsHandle h;
     uint32_t rc = lazy_take(entry, z, &h);
     if (rc == 0) {
-        rc = read_with(&h, entry, off, addr, size, NULL);
+        rc = read_with(&h, entry, off, addr, size, limit, request);
         lazy_give(z);
     }
     return rc;
@@ -677,7 +809,7 @@ static uint32_t pack_read(uint32_t entry, uint32_t k, uint64_t off, uint64_t pac
 
 uint32_t o2n_romfs_io_read_file(uint32_t entry, uint64_t off, uint64_t addr, uint64_t size)
 {
-    return g_handles ? own_read(entry, off, addr, size) : O2N_FS_RC_OUT_OF_RANGE;
+    return g_handles ? own_read(entry, off, addr, size, UINT64_MAX, NULL) : O2N_FS_RC_OUT_OF_RANGE;
 }
 
 static uint32_t packed_read(const O2nRomfsHandle *image, uint64_t off, uint64_t addr, uint64_t size,
@@ -691,8 +823,9 @@ static uint32_t packed_read(const O2nRomfsHandle *image, uint64_t off, uint64_t 
         uint64_t pack = UINT64_MAX;
         uint32_t k = UINT32_MAX;
         uint64_t n = ov ? o2n_rovl_piece(ov, g_novl, 0, off, size, &pack, &k) : size;
-        uint32_t rc = pack == UINT64_MAX ? read_with(image, 0, off, addr, n, request)
-                                        : pack_read(0, k, off, pack, addr, n);
+        uint32_t rc = pack == UINT64_MAX
+                          ? read_with(image, UINT32_MAX, off, addr, n, g_packed_size, request)
+                          : pack_read(0, k, off, pack, addr, n);
         if (rc) {
             return rc;
         }
@@ -703,7 +836,8 @@ static uint32_t packed_read(const O2nRomfsHandle *image, uint64_t off, uint64_t 
     return 0;
 }
 
-static uint32_t loose_read(const O2nRomfsImage *img, uint64_t off, uint64_t addr, uint64_t size)
+static uint32_t loose_read(const O2nRomfsImage *img, uint64_t off, uint64_t addr, uint64_t size,
+                           O2nAheadPeak *request)
 {
     const uint64_t asked = size, start = off;
     int64_t last_entry = -1;
@@ -743,7 +877,8 @@ static uint32_t loose_read(const O2nRomfsImage *img, uint64_t off, uint64_t addr
                     n = o2n_rovl_piece(ov, g_novl, e, s.file_off + done, n, &pack, &k);
                 }
                 uint32_t rc = pack == UINT64_MAX
-                                  ? own_read(e, s.file_off + done, addr + done, n)
+                                  ? own_read(e, s.file_off + done, addr + done, n,
+                                             img->files[s.file].size, request)
                                   : pack_read(e, k, s.file_off + done, pack, addr + done, n);
                 if (rc) {
                     return rc;
@@ -770,7 +905,7 @@ uint32_t o2n_romfs_io_read(uint64_t off, uint64_t addr, uint64_t size)
     O2nAheadPeak request = {.size = size, .offset = off, .chunk = UINT32_MAX,
                             .reason = packed ? O2N_RA_OVERLAY : O2N_RA_LOOSE};
     uint32_t rc = packed ? packed_read(packed, off, addr, size, &request)
-                         : loose_read(img, off, addr, size);
+                         : loose_read(img, off, addr, size, &request);
     if (rc) {
         return rc;
     }

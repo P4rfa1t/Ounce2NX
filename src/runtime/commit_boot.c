@@ -230,6 +230,37 @@ static bool self_test(O2nCommit *c)
     return true;
 }
 
+volatile uint64_t g_o2n_aside_probe;
+
+bool o2n_commit_wait_boot(uint32_t seconds)
+{
+    O2nCommit *c = &g_o2n_commit;
+    if (!seconds) {
+        return true;
+    }
+    /* Exercise the real sleep, map and second exception. The existing
+       register probe checks NZCV, integer and vector registers on resume. */
+    g_o2n_aside_probe = c->base;
+    __atomic_store_n(&c->limit, 1ull << c->shift, __ATOMIC_RELEASE);
+    o2n_commit_test_regs(c->base);
+    bool entered = !g_o2n_aside_probe;
+    g_o2n_aside_probe = 0;
+    char why[200];
+    const char *bad = check_regs((const uint8_t *)(uintptr_t)c->base, c->base, why, sizeof(why));
+    __atomic_store_n(&c->limit, 0, __ATOMIC_RELEASE);
+    bool ok = entered && !bad && c->faults == 1;
+    if (o2n_commit_release(c, o2n_commit_svc_unmap)) {
+        return false;
+    }
+    if (!ok) {
+        O2N_ERR("memory_oom_wait disabled: %s", bad ? bad : "unexpected probe fault count");
+        return true;
+    }
+    o2n_commit_wait_setup(c, seconds, (uint64_t)(uintptr_t)armGetTls());
+    O2N_INFO("memory_oom_wait: %u s, %u retries outside the exception", seconds, c->oom_tries);
+    return true;
+}
+
 static uint64_t reserve_side(uint64_t base, uint64_t alias, uint64_t size)
 {
     MemoryInfo mi;
@@ -328,8 +359,18 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift)
             count = O2N_ZRAM_MAX;
         }
         uint64_t meta = (count * sizeof(O2nZramPage) + 4095) & ~4095ull;
-        uint64_t arena = reserve_side(side, alias, O2N_ZRAM_CAP + meta);
+        /* Keep the emergency pages above the metadata, inside the same
+           hidden range excluded from game maps and own-memory scans. */
+        uint64_t extra = o2n_reclaim_reserve_target();
+        uint64_t arena = reserve_side(side, alias, O2N_ZRAM_CAP + meta + extra);
+        if (!arena && extra) {
+            extra = 0;
+            arena = reserve_side(side, alias, O2N_ZRAM_CAP + meta);
+        }
         if (arena && meta && !o2n_commit_svc_map(arena + O2N_ZRAM_CAP, meta)) {
+            if (extra) {
+                o2n_reclaim_reserve_setup(side - extra);
+            }
             g_o2n_zram.arena = arena;
             g_o2n_zram.base = alias;
             g_o2n_zram.count = count;

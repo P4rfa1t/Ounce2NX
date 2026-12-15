@@ -74,6 +74,136 @@ BIG = (1024, 1024, 11, 1, 1, 512)
 SMALL = (64, 32, 7, 1, 1, 2048)
 
 
+POOL = (2063, 2100, 12, 1, 1, 512)
+
+
+def particle(image):
+    data = bytearray(4096)
+    null = 0xFFFFFFFF
+    struct.pack_into("<4s7I", data, 64, b"ESTA", 64, 32, 64, null, 32, 0, 1)
+    data[96:100] = b"ESET"
+    data.extend(image)
+    data.extend(bytes(-len(data) % 16))
+    struct.pack_into("<4s7I", data, 128, b"GRTF", len(image), 32, len(data) - 128,
+                     null, 4096 - 128, 0, 1)
+    struct.pack_into("<4s7I", data, 160, b"GTNT", 16, null, 48, null, 32, 0, 0)
+    for tag in (b"PRMA", b"G3PR"):
+        data.extend(struct.pack("<4s7I", tag, 0, null, 32, null, null, 0, 0))
+    offset = 4096 - len(data) % 4096
+    data.extend(struct.pack("<4s7I", b"GRSN", 64, 32, null, null, offset, 0, 0))
+    data.extend(bytes(offset - 32))
+    data.extend(struct.pack("<4s24xI32s", b"BNSH", 64, b"retained shader"))
+    bntx.BNTX_HEADER.pack_into(data, 0, b"VFXB    ", 0x160400, 0xFEFF, 12, 64,
+                               32, 0, 64, 0, len(data))
+    return data
+
+
+def model(image):
+    data = bytearray(4096)
+    data.extend(image)
+    data.extend(bytes(-len(data) % 4096))
+    reloc = len(data)
+    struct.pack_into("<Q", data, 0xB8, 0x188)
+    struct.pack_into("<H", data, 0xEC, 1)
+    struct.pack_into("<QQ", data, 0x188, 4096, len(image))
+    bntx.BLOCK.pack_into(data, 512, b"_STR", 0, reloc - 512)
+    data.extend(bntx.RLT_HEADER.pack(b"_RLT", reloc, 5, 0))
+    data.extend(bntx.RLT_SECTION.pack(0, 0, 1024, 0, 1))
+    data.extend(bntx.RLT_SECTION.pack(0, 1024, 0, 1, 0) * 3)
+    data.extend(bntx.RLT_SECTION.pack(0, 4096, reloc - 4096, 1, 1))
+    data.extend(bntx.RLT_ENTRY.pack(0xB8, 1, 1, 0))
+    data.extend(bntx.RLT_ENTRY.pack(0x188, 1, 1, 0))
+    bntx.BNTX_HEADER.pack_into(data, 0, b"FRES    ", 0x90100, 0xFEFF, 12, 0,
+                               540, 0, 512, reloc, len(data))
+    return data
+
+
+class EmbeddedTests(unittest.TestCase):
+    def test_pool_layout(self):
+        offsets = (0, 2662400, 3473408, 3751936, 3825664, 3842048, 3846144,
+                   3846656, 3847168, 3847680, 3848192, 3848704)
+        for width in (2062, 2063):
+            raw = fixture(b"Ounc", ((width, *POOL[1:]),))
+            old = bntx.parse_bntx(raw).textures[0]
+            self.assertEqual(old.image_size, 3849216)
+            self.assertEqual(tuple(x - old.mips[0] for x in old.mips), offsets)
+            self.assertEqual(bntx.trim_bntx(raw, 256), (None, 0))
+            for cap, cut, shape in ((1050, 1, (1031, 1050, 4)), (525, 2, (515, 525, 4)),
+                                    (256, 4, (128, 131, 3))):
+                out, n = bntx.trim_bntx(raw, cap, allow_npot=True, verify=True)
+                t = bntx.parse_bntx(out).textures[0]
+                self.assertEqual((t.width, t.height, t.block_height), shape)
+                self.assertEqual((n, len(t.mips)), (1, 12 - cut))
+                self.assertEqual(out[t.mips[0]:t.end], raw[old.mips[cut]:old.end])
+            bad = bytearray(raw)
+            struct.pack_into("<Q", bad, old.mip_table + 8, old.mips[1] + 512)
+            self.assertEqual(bntx.trim_bntx(bad, 256, allow_npot=True), (None, 0))
+
+    def test_equal_spans_with_incompatible_gob_height(self):
+        raw = bytearray(fixture(b"Ounc", ((1023, 512, 10, 1, 1, 512),)))
+        tex = bntx.parse_bntx(raw).textures[0]
+        # Both four and eight GOBs divide the 64 rows at level one.
+        # The offsets agree but a fresh 511 x 256 surface uses eight GOBs.
+        struct.pack_into("<I", raw, tex.offset + 0x34, 2)
+        layout = bntx._mip_layout(1023, 512, 10, (4, 4, 8), 2)
+        self.assertEqual([size for _, size in layout],
+                         [b - a for a, b in zip(tex.mips, (*tex.mips[1:], tex.end))])
+        self.assertEqual(bntx.trim_bntx(raw, 511, allow_npot=True), (None, 0))
+
+    def test_containers(self):
+        image = fixture(b"Ounc", (POOL, SMALL))
+        for build, span in ((particle, bntx._ptcl_span), (model, bntx._bfres_span)):
+            raw = build(image)
+            self.assertEqual(bntx._trim_embedded(raw, 256, span, False), (None, 0))
+            out, n = bntx._trim_embedded(raw, 256, span, True)
+            self.assertEqual(n, 1)
+            _, start, end, limit = span(out)
+            self.assertEqual(out[start:end], bntx.trim_bntx(image, 256, allow_npot=True)[0])
+            self.assertEqual((len(raw) - len(out)) % 4096, 0)
+            if build is particle:
+                self.assertEqual(raw[span(raw)[3]:], out[limit:])
+                self.assertEqual(out.index(b"BNSH") % 4096, 0)
+            else:
+                self.assertEqual(out[limit + 136:], raw[span(raw)[3] + 136:])
+                self.assertEqual(bntx._u64(out, 520), limit - 512)
+
+    def test_invalid_container(self):
+        image = fixture(b"Ounc", (BIG,))
+        for build, span, offsets in (
+                (particle, bntx._ptcl_span, (0, 28, 76, 132, 140, 148, 160, -36)),
+                (model, bntx._bfres_span, (24, 28, 0xB8, 0xEC, 0x188, 0x190, 520, -8))):
+            for offset in offsets:
+                with self.subTest(build=build, offset=offset):
+                    bad = build(image)
+                    bad[offset] ^= 1
+                    with self.assertRaises(ValueError):
+                        bntx._trim_embedded(bad, 256, span, True)
+
+    def test_exclusions_and_opt_in(self):
+        if bntx.zstd is None and bntx.zstandard is None:
+            self.skipTest("needs Zstd")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "root"
+            root.mkdir()
+            image = fixture(b"Ounc", (POOL,))
+            (root / "Gmap_Textures.bntx.zst").write_bytes(bntx._compress(image))
+            (root / "omit.bntx").write_bytes(image)
+            (root / "effect.ptcl.zst").write_bytes(bntx._compress(particle(image)))
+            (root / "model.bfres.zst").write_bytes(bntx._compress(model(image)))
+            self.assertEqual(len(bntx._files(root, None)), 2)
+            out = Path(temp) / "out"
+            args = ["trim-dir", str(root), "--out", str(out), "--max-size", "256",
+                    "--allow-npot", "--include-ptcl", "--bfres", "model.bfres.zst",
+                    "--exclude-glob", "OM*.bntx", "--verify"]
+            self.assertEqual(bntx.main(args), 0)
+            self.assertEqual(sorted(p.name for p in out.iterdir()),
+                             ["effect.ptcl.zst", "model.bfres.zst"])
+            for p in out.iterdir():
+                self.assertEqual(bntx.main(["verify", str(p)]), 0)
+            with self.assertRaises(ValueError):
+                bntx._files(root, None, bfres=[Path("../model.bfres.zst")])
+
+
 class BntxTests(unittest.TestCase):
     def test_bit_exact_slice_and_relocations_for_both_targets(self):
         for target in (b"Ounc", b"NX  "):

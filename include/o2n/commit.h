@@ -34,6 +34,7 @@
 /* Waits for memory after a failed map: 400 x 5 ms = 2 s (commit_asm.s
    has the same values). */
 #define O2N_COMMIT_OOM_WAIT_NS 5000000ull
+#define O2N_COMMIT_ASIDE 0xfffeu /* retry outside the kernel exception slot */
 #define O2N_COMMIT_OOM_TRIES 400u
 
 /* A faulting pc and the lr at the fault: a fault in a shared routine (a
@@ -76,9 +77,9 @@ typedef struct {
        Each wait sets oom_want, which the supervisor answers with a reclaim
        pass at once (o2n_reclaim_tick), and counts in oom_waits. */
     uint32_t oom_want;  /* 0x860 */
-    uint32_t oom_pad;   /* 0x864 */
+    uint32_t oom_aside; /* 0x864 */
     uint64_t oom_waits; /* 0x868 */
-    /* C only. */
+    /* C only through oom_empty. */
     /* Pairs taken out of pcs by o2n_commit_window_pcs (no fault in a window),
        so that later ones find room; o2n_commit_top_pcs counts them too. */
     O2nCommitPc retired[O2N_COMMIT_TOP_PCS];
@@ -96,6 +97,8 @@ typedef struct {
        (no pass possible, or a pass that gave back nothing); the game's own
        failed maps stop waiting after two (gate.c phys_call). */
     uint32_t oom_empty;
+    uint32_t oom_tries; /* immutable after boot, zero keeps the original waits */
+    uint64_t sup_tls;   /* never wait for a reclaim pass on the supervisor */
 } O2nCommit;
 
 static_assert(offsetof(O2nCommit, base) == 0x00, "commit_asm.s");
@@ -116,9 +119,28 @@ static_assert(offsetof(O2nCommit, gave_up) == 0x5c, "commit_asm.s");
 static_assert(offsetof(O2nCommit, pcs) == 0x60, "commit_asm.s");
 static_assert(sizeof(O2nCommitPc) == 32, "commit_asm.s");
 static_assert(offsetof(O2nCommit, oom_want) == 0x860, "commit_asm.s");
+static_assert(offsetof(O2nCommit, oom_aside) == 0x864, "commit_asm.s");
 static_assert(offsetof(O2nCommit, oom_waits) == 0x868, "commit_asm.s");
+static_assert(offsetof(O2nCommit, oom_tries) == 0x10b4, "commit_asm.s");
 
 extern O2nCommit g_o2n_commit;
+
+static inline void o2n_commit_arm_aside(O2nCommit *c, bool success)
+{
+    __atomic_store_n(&c->oom_aside, success && c->oom_tries, __ATOMIC_RELEASE);
+}
+
+static inline uint32_t o2n_commit_tries(const O2nCommit *c, uint64_t tls)
+{
+    return c->oom_tries && tls != c->sup_tls ? c->oom_tries : O2N_COMMIT_OOM_TRIES;
+}
+
+static inline void o2n_commit_wait_setup(O2nCommit *c, uint32_t seconds, uint64_t tls)
+{
+    c->sup_tls = tls;
+    c->oom_tries = (uint32_t)(seconds * 1000000000ull / O2N_COMMIT_OOM_WAIT_NS);
+    o2n_commit_arm_aside(c, true);
+}
 
 /* Words of bitmap needed for cap bytes at 1 << shift per chunk. */
 size_t o2n_commit_bitmap_words(uint64_t cap, uint32_t shift);

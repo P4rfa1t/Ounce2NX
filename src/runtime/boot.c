@@ -33,7 +33,7 @@
 #include "o2n/nso.h"
 #include "o2n/pacga.h"
 #include "o2n/rewrite.h"
-#include "o2n/rewrite_cache.h"
+#include "o2n/rewrite_plan.h"
 #include "o2n/s2only.h"
 #include "o2n/nro.h"
 #include "o2n/pgate.h"
@@ -114,27 +114,6 @@ static O2nRewriteCache g_plan;
 static unsigned long elapsed_ms(u64 start)
 {
     return (unsigned long)(armTicksToNs(armGetSystemTick() - start) / 1000000);
-}
-
-static void save_plan(const char *path, const char *build)
-{
-    char tmp[O2N_PATH_MAX + 64];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    if (f) {
-        bool ok = o2n_plan_write(f, &g_plan, &g_b.lay, &g_b.opt, build);
-        long bytes = ftell(f);
-        if (fclose(f) == 0 && ok && bytes >= 0) {
-            /* Horizon may refuse to rename over an existing stale file. */
-            if (rename(tmp, path) == 0 || (remove(path) == 0 && rename(tmp, path) == 0)) {
-                O2N_INFO("rewrite cache: miss, saved (%u sites, %ld KiB)", g_plan.total,
-                         (bytes + 1023) / 1024);
-                return;
-            }
-        }
-        remove(tmp);
-    }
-    O2N_INFO("rewrite cache: miss, not saved (%u sites)", g_plan.total);
 }
 
 /* Read by pacga_asm.s. Only the launcher initializes it, before any
@@ -882,15 +861,19 @@ static void supervise(Handle game_thread)
         if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
             break;
         }
+        uint64_t wait_ns = o2n_stall_wait_ns();
+        if (g_o2n_zram.card && wait_ns > O2N_COMMIT_OOM_WAIT_NS) {
+            wait_ns = O2N_COMMIT_OOM_WAIT_NS;
+        }
         if (main_alive) {
             s32 idx = -1;
-            Result rc = svcWaitSynchronization(&idx, &game_thread, 1, o2n_stall_wait_ns());
+            Result rc = svcWaitSynchronization(&idx, &game_thread, 1, wait_ns);
             if (R_SUCCEEDED(rc)) {
                 O2N_INFO("game main thread exited; other game threads keep running");
                 main_alive = false;
             }
         } else {
-            svcSleepThread(o2n_stall_wait_ns());
+            svcSleepThread(wait_ns);
         }
         o2n_reclaim_tick();
         o2n_vdec_tick();
@@ -1032,6 +1015,7 @@ static void supervise(Handle game_thread)
     o2n_commit_log_status(true);
     o2n_gate_phys_status(true);
     o2n_stall_final();
+    o2n_reclaim_card_stop();
     o2n_reclaim_log_status(true);
     o2n_ipc_audio_status(true);
     o2n_nvn_mem_status(true);
@@ -1433,6 +1417,16 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
     }
+    if (gi->resilience_bad_line) {
+        FAIL("%s line %u: expected memory_reserve_mib 0..256, memory_oom_wait 0..120 seconds, "
+             "memory_pack_card_mib 0..1024, memory_pack_card_below 0..512, "
+             "gpu_pool_share_kib 0 or power of two 128..4096, or tex_bind_convert on/off",
+             O2N_GAME_INFO_NAME, gi->resilience_bad_line);
+    }
+    if (gi->memory_budget_bad_line) {
+        FAIL("%s line %u: memory_budget and memory_budget_shadow must be 0 or 512..16384 MiB",
+             O2N_GAME_INFO_NAME, gi->memory_budget_bad_line);
+    }
     if (gi->shader_swap_bad_line) {
         FAIL("%s line %u: shader_swap must be '[@<option>] <key> <key> [note]' (an option "
              "declared above, two different keys of 16 hex digits, at most %u lines)",
@@ -1466,6 +1460,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              O2N_GAME_INFO_NAME, gi->stall_dump_bad_line, O2N_PEEK_MAX);
     }
     snprintf(path, sizeof(path), "%s/%s", O2N_GAMES_DIR, game);
+    o2n_nvn_set_pool_share_kib(gi->gpu_pool_share_kib);
+    o2n_nvn_set_tex_bind_convert(gi->tex_bind_convert);
+    o2n_reclaim_set_reserve_mib(gi->memory_reserve_mib);
+    o2n_reclaim_card_setup(path, gi->memory_pack_card_mib, gi->memory_pack_card_below);
     o2n_nvn_set_game_dir(path); /* the shader pack is read from here */
     if (o2n_dump_discover(path, &g_b.dump, err, errsz) != 0) {
         O2N_ERR("boot failed: %s", err);
@@ -1580,27 +1578,63 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_logfile_pump();
     }
 
-    char plan_path[O2N_PATH_MAX + 32], runtime_id[41];
-    o2n_boot_build_id(runtime_id, sizeof(runtime_id));
+    /* Resolve active options and scene words without baking ASLR into
+       the key. The normal patch pass resolves live addresses again. */
+    static O2nPatch use[O2N_PATCH_USE_MAX];
+    O2nSceneChoice sc = {0};
+    uint32_t ns = 0;
+    char perr_plan[160];
+    o2n_scene_set_live_addr(0);
+    int active = o2n_patch_plan(gi, cfg, &sc, use, O2N_PATCH_USE_MAX, &ns,
+                                perr_plan, sizeof(perr_plan));
+    if (active < 0) {
+        FAIL("%s", perr_plan);
+    }
+    O2nPlanKey key;
+    O2nSha256 patch;
+    o2n_plan_key_init(&key, &g_b.lay, &g_b.opt, &patch);
+    o2n_plan_key_words(&patch, use, (uint32_t)active);
+    o2n_plan_key_words(&patch, gi->game_log, gi->game_log_count);
+    o2n_plan_key_words(&patch, g_probes, g_probe_n);
+    o2n_plan_key_words(&patch, gi->code.branch, gi->code.branch_count);
+    o2n_sha256_update(&patch, gi->code.set, sizeof(gi->code.set));
+    o2n_sha256_update(&patch, gi->code.word, gi->code.bytes);
+    for (uint32_t i = 0; i < gi->scene_site_count; i++) {
+        const O2nSceneSite *site = &gi->scene_site[i];
+        if (site->mode == O2N_SCENE_LIVE) {
+            o2n_plan_key_words(&patch, &site->site, 1);
+            o2n_sha256_update(&patch, &site->half, sizeof(site->half));
+        }
+    }
+    o2n_plan_key_hooks(&patch, g_o2n_gfx_hooks, g_o2n_gfx_hook_count);
+    o2n_plan_key_hooks(&patch, g_o2n_movie_hooks, g_o2n_movie_hook_count);
+    o2n_plan_key_hooks(&patch, g_o2n_vdec_hooks, g_o2n_vdec_hook_count);
+    o2n_sha256_final(&patch, key.patch);
+
+    char plan_path[O2N_PATH_MAX + 32];
     int plen = snprintf(plan_path, sizeof(plan_path), "%s/%s/rewrite-plan.bin", O2N_GAMES_DIR, game);
     bool valid_path = plen > 0 && (size_t)plen < sizeof(plan_path);
     const uint8_t *arena = (const uint8_t *)(uintptr_t)g_b.src;
     u64 plan_start = armGetSystemTick();
-    FILE *cache = valid_path ? fopen(plan_path, "rb") : NULL;
-    bool hit = cache && o2n_plan_read(cache, &g_plan, &g_b.lay, arena, &g_b.opt, runtime_id);
-    if (cache) {
-        fclose(cache);
-    }
-    bool planned = hit || o2n_plan_scan(&g_plan, &g_b.lay, arena, &g_b.opt);
-    O2N_INFO("rewrite %s %lu ms", hit ? "cache-hit" : "scan", elapsed_ms(plan_start));
-    if (hit) {
-        O2N_INFO("rewrite cache: hit (%u sites)", g_plan.total);
-    } else if (planned && valid_path) {
-        u64 save_start = armGetSystemTick();
-        save_plan(plan_path, runtime_id);
-        O2N_INFO("rewrite cache write %lu ms", elapsed_ms(save_start));
+    O2nPlanResult result = valid_path ? o2n_plan_load(plan_path, &key, &g_plan, &g_b.lay,
+                                                     arena, &g_b.opt) : O2N_PLAN_IO;
+    bool planned = result == O2N_PLAN_HIT;
+    if (planned) {
+        O2N_INFO("rewrite cache: hit (%u sites verified in %lu ms), skipped scan and write",
+                 g_plan.total, elapsed_ms(plan_start));
     } else {
-        O2N_INFO("rewrite cache: miss, %s", planned ? "invalid path" : "linear fallback");
+        O2N_INFO("rewrite cache: miss reason=%s", o2n_plan_reason(result));
+        u64 scan_start = armGetSystemTick();
+        planned = o2n_plan_scan(&g_plan, &g_b.lay, arena, &g_b.opt);
+        O2N_INFO("rewrite scan %lu ms (%u sites)%s", elapsed_ms(scan_start), g_plan.total,
+                 planned ? "" : ", linear fallback");
+        if (planned && valid_path && result != O2N_PLAN_UNVERIFIED &&
+            result != O2N_PLAN_IO && result != O2N_PLAN_MEMORY) {
+            u64 save_start = armGetSystemTick();
+            result = o2n_plan_save(plan_path, &key, &g_plan, &g_b.lay, arena, &g_b.opt);
+            O2N_INFO("rewrite cache write %lu ms: %s", elapsed_ms(save_start),
+                     result == O2N_PLAN_HIT ? "saved and verified" : o2n_plan_reason(result));
+        }
     }
     for (uint32_t m = 0; m < g_b.lay.count; m++) {
         O2nModuleLayout *ml = &g_b.lay.mod[m];
@@ -1935,9 +1969,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         /* Profile patches: last, so they are checked against the code as the
            game will run it. Those of an option set that is off are left out;
            the scene size words follow (o2n_patch_plan). */
-        static O2nPatch use[O2N_PATCH_USE_MAX];
-        O2nSceneChoice sc = {0};
-        uint32_t ns = 0;
+        ns = 0;
         o2n_scene_set_live_addr(o2n_nvn_live_addr());
         int nplan = wrc == 0 ? o2n_patch_plan(gi, cfg, &sc, use, O2N_PATCH_USE_MAX, &ns, rerr,
                                               sizeof(rerr))
@@ -2403,6 +2435,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     g_o2n_gate.svc_trace = cfg->svc_trace;
     g_o2n_gate.ipc_trace = cfg->ipc_trace;
     g_o2n_gate.retry_stop = cfg->retry_stop;
+    g_o2n_gate.memory_budget = (uint64_t)gi->memory_budget_mib << 20;
+    g_o2n_gate.memory_budget_shadow = (uint64_t)gi->memory_budget_shadow_mib << 20;
+    O2N_INFO("lazy memory budget: active %u MiB, shadow %u MiB (0 disables each limit)",
+             gi->memory_budget_mib, gi->memory_budget_shadow_mib);
     O2N_INFO("game stack at 0x%lx, game heap starts 0x%lx into the heap", (unsigned long)
              g_b.stack_dst, (unsigned long)g_o2n_gate.heap_reserve);
     log_memory("after map");
@@ -2451,6 +2487,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             O2N_ERR("lazy memory is not available; the game gets the real heap");
         } else if (!o2n_reclaim_own() || !o2n_zram_boot()) {
             FAIL("%s", o2n_reclaim_boot_status());
+        } else if (!o2n_commit_wait_boot(gi->memory_oom_wait_s)) {
+            FAIL("memory_oom_wait: could not release the probe mapping");
         }
     } else {
         O2N_INFO("memory = real: the game gets the real heap");
@@ -2551,9 +2589,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     boot_step("starting the game thread");
     o2n_gate_note_thread(th);
     o2n_stall_arm();
+    o2n_reclaim_card_start();
     rc = svcStartThread(th);
     boot_wd_stop();
     if (R_FAILED(rc)) {
+        o2n_reclaim_card_stop();
         O2N_ERR("start game main thread: 0x%x", rc);
         o2n_summary_write("Could not start the game thread; see last.log.");
         leave();

@@ -47,6 +47,14 @@
  * returns from the exception before retrying if another thread owns it.
  */
 
+#define F_PSTATE 0x60
+#define UNPIN_SLOTS 64
+#define UNPIN_SLOT_SHIFT 8
+#define UNPIN_SLOT (1 << UNPIN_SLOT_SHIFT)
+#define UNPIN_STACK_SHIFT 13
+#define C_OOM_ASIDE 0x864
+#define C_OOM_TRIES 0x10b4
+#define RC_ASIDE 0xfffe
 #define F_LR  0x48
 #define F_PC  0x58
 #define F_ESR 0x6c
@@ -92,6 +100,33 @@
     add     \reg, \reg, :lo12:g_o2n_commit
     .endm
 
+    /* A configured wait which timed out must reach the crash path on
+       the next failed map. Only zero configuration uses the legacy loop. */
+    .macro fault_wait aside, fail
+    load_state x4
+    ldr     w6, [x4, #C_OOM_ASIDE]
+    cbnz    w6, \aside
+    ldr     w6, [x4, #C_OOM_TRIES]
+    cbnz    w6, \fail
+    .endm
+
+    .macro map_success
+    load_state x4
+    ldr     w5, [x4, #C_OOM_TRIES]
+    cbz     w5, .Ldone\@
+    mov     w5, #1
+    str     w5, [x4, #C_OOM_ASIDE]
+.Ldone\@:
+    .endm
+
+    /* Before any mapping SVC, check both the disable count and pin flag.
+       A thread can have a nonzero count without being pinned. */
+    .macro check_pin
+    mrs     x5, tpidrro_el0
+    ldr     w5, [x5, #0x100]
+    cbnz    w5, .Lpinned
+    .endm
+
     /* No reclaim pass can answer an OOM request before supervise(). */
     .macro reclaim_unavailable target
     adrp    x6, g_o2n_reclaim_supervised
@@ -114,7 +149,60 @@
     .balign 4
 __wrap___libnx_exception_entry:
     cbz     x1, 90f
-    ldr     w2, [x1, #F_ESR]
+    /* The trampoline traps back with the original frame in its TLS slot. */
+    ldr     x5, [x1, #F_PC]
+    adr     x6, o2n_unpin_trap
+    cmp     x5, x6
+    b.ne    60f
+    mrs     x6, tpidrro_el0
+    adrp    x4, g_o2n_unpin_slots
+    add     x4, x4, :lo12:g_o2n_unpin_slots
+    mov     w5, #UNPIN_SLOTS
+65: ldr     x7, [x4]
+    cmp     x7, x6
+    b.eq    66f
+    add     x4, x4, #UNPIN_SLOT
+    subs    w5, w5, #1
+    b.ne    65b
+    b       99f
+66: ldr     w2, [x6, #0x100]        /* the count, and at 0x102 the interrupt flag */
+    cbz     w2, 67f
+    lsr     w3, w2, #16
+    cbnz    w3, 67f
+    /* The count is set and this trap did not pin the thread: another one is
+       pinned on this core. ReturnFromException needs a count of 0, and the
+       thread one that is set: it waits outside and traps again. */
+    strh    wzr, [x6, #0x100]
+    strh    w2, [x4, #0xc8]
+    adr     x2, o2n_unpin_again
+    str     x2, [x1, #F_PC]
+    mov     w0, #0
+    svc     #0x28                   /* ReturnFromException(0) */
+    brk     #0
+67: ldp     x2, x3, [x4, #0x08]     /* x0..x8, lr, sp, pc back into the frame */
+    stp     x2, x3, [x1, #0x00]
+    ldp     x2, x3, [x4, #0x18]
+    stp     x2, x3, [x1, #0x10]
+    ldp     x2, x3, [x4, #0x28]
+    stp     x2, x3, [x1, #0x20]
+    ldp     x2, x3, [x4, #0x38]
+    stp     x2, x3, [x1, #0x30]
+    ldp     x2, x3, [x4, #0x48]
+    stp     x2, x3, [x1, #0x40]
+    ldp     x2, x3, [x4, #0x58]
+    stp     x2, x3, [x1, #0x50]
+    ldr     w2, [x4, #0x68]
+    str     w2, [x1, #F_PSTATE]
+    ldp     x9, x10, [x4, #0x70]    /* the kernel keeps x9..x17 as they are now */
+    ldp     x11, x12, [x4, #0x80]
+    ldp     x13, x14, [x4, #0x90]
+    ldp     x15, x16, [x4, #0xa0]
+    ldr     x17, [x4, #0xb0]
+    stlr    xzr, [x4]
+    mov     w0, #0
+    svc     #0x28                   /* ReturnFromException(0) */
+    brk     #0
+60: ldr     w2, [x1, #F_ESR]
     lsr     w3, w2, #26
     cmp     w3, #0x24               /* data abort from EL0 */
     b.ne    90f
@@ -159,6 +247,11 @@ __wrap___libnx_exception_entry:
     sub     x6, x2, x3
     cmp     x6, x5
     b.hs    90f                     /* outside [base, base + limit) */
+    adrp    x5, g_o2n_aside_probe
+    ldr     x5, [x5, :lo12:g_o2n_aside_probe]
+    cmp     x5, x2
+    b.eq    .Lprobe_aside
+    check_pin
     ldr     w7, [x4, #C_SHIFT]
     lsr     x8, x6, x7              /* chunk index */
 
@@ -210,7 +303,8 @@ __wrap___libnx_exception_entry:
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    19f
-18: ldr     x6, [sp, #0x70]
+18: fault_wait .Lhole_aside, 34f
+    ldr     x6, [sp, #0x70]
     cmp     x6, #OOM_TRIES
     b.hs    34f
     add     x6, x6, #1
@@ -235,7 +329,13 @@ __wrap___libnx_exception_entry:
     str     w6, [x4, #C_FAIL_COUNT]
     mov     w6, #1                  /* restored below, then to the crash path */
     b       36f
-19: mov     w6, #0
+.Lhole_aside:
+    mov     w6, #2
+    b       36f
+19: cbnz    w0, .Lhole_done
+    map_success
+.Lhole_done:
+    mov     w6, #0
 36: mov     w8, w0                  /* map result for the boot probe */
     ldp     x0, x1, [sp, #0x00]     /* the SVC return cleared x8..x17 */
     ldp     x2, x9, [sp, #0x10]
@@ -245,6 +345,8 @@ __wrap___libnx_exception_entry:
     ldp     x16, x17, [sp, #0x50]
     add     sp, sp, #0x80
     cbz     w6, 37f
+    cmp     w6, #2
+    b.eq    .Lwait
     reclaim_unavailable .Lprobe_fault
     b       90f
 37:
@@ -263,8 +365,13 @@ __wrap___libnx_exception_entry:
     mov     w8, w5
     add     x5, x4, #C_REPEATS
     atomic_inc x5
+    mrs     x5, tpidrro_el0
+    ldr     w5, [x5, #0x100]
+    cbnz    w5, .Lrepeat
     cmp     w8, #REPEAT_FAST
     b.ls    7f
+    ldr     w5, [x4, #C_OOM_TRIES]
+    cbnz    w5, .Lrepeat
     sub     sp, sp, #0x80           /* x9..x17 (an SVC return clears x8..x17), MemoryInfo */
     stp     x9, x10, [sp, #0x00]
     stp     x11, x12, [sp, #0x10]
@@ -311,6 +418,7 @@ __wrap___libnx_exception_entry:
     ldp     x2, x8, [sp, #0x20]
     load_state x4
     cbnz    w0, 30f
+    map_success
 
     /* Mark it: bitmap[idx / 64] |= 1 << (idx % 64). */
     ldr     x5, [x4, #C_BITMAP]
@@ -382,7 +490,8 @@ __wrap___libnx_exception_entry:
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    33f
-32: ldr     x6, [sp, #0x68]
+32: fault_wait .Llazy_aside, 33f
+    ldr     x6, [sp, #0x68]
     cmp     x6, #OOM_TRIES
     b.hs    33f
     add     x6, x6, #1
@@ -401,6 +510,10 @@ __wrap___libnx_exception_entry:
     lsl     x1, x1, x7              /* chunk size */
     mov     x0, x2
     b       16b
+.Llazy_aside:
+    ldp     x16, x17, [sp, #0x10]
+    ldp     x0, x1, [sp], #0x70
+    b       .Lwait
 33: ldr     w6, [x4, #C_FAIL_RC]
     cbnz    w6, 31f
     str     w0, [x4, #C_FAIL_RC]
@@ -456,7 +569,8 @@ __wrap___libnx_exception_entry:
     cbz     w6, 99f
     load_state x4
     b       4b
-92: and     x2, x2, #0xffffffffffff0000
+92: check_pin
+    and     x2, x2, #0xffffffffffff0000
     sub     sp, sp, #0x80           /* saved registers, chunk/index, waits and lock ownership */
     stp     x0, x1, [sp, #0x00]
     stp     x9, x10, [sp, #0x10]
@@ -488,7 +602,7 @@ __wrap___libnx_exception_entry:
     lsr     x6, x8, #6
     ldr     x6, [x5, x6, lsl #3]
     lsr     x6, x6, x8
-    tbz     x6, #0, 96f
+    tbz     x6, #0, .Lgb_retry
     ldr     x0, [sp, #0x60]
     /* Kernel stack has only 0x140 bytes. One exception at a time owns
        this private stack. Preserve the platform register and entry LR. */
@@ -506,7 +620,11 @@ __wrap___libnx_exception_entry:
     ldp     x5, x6, [sp, #0x70]
     cbz     x6, 98f
     stlr    xzr, [x5]
+    str     xzr, [sp, #0x78]        /* 44 must not unlock a subsequent owner */
 98: reclaim_unavailable 100f
+    mov     w6, #RC_ASIDE
+    cmp     w0, w6
+    b.eq    .Lgb_aside
     mov     w6, #0x0801
     movk    w6, #0x1, lsl #16       /* RC_LIMIT */
     cmp     w0, w6
@@ -514,7 +632,8 @@ __wrap___libnx_exception_entry:
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    100f
-94: ldr     x6, [sp, #0x68]
+94: fault_wait .Lgb_aside, 100f
+    ldr     x6, [sp, #0x68]
     cmp     x6, #OOM_TRIES
     b.hs    100f
     add     x6, x6, #1
@@ -528,7 +647,8 @@ __wrap___libnx_exception_entry:
     movk    x0, #0x4c, lsl #16      /* 5000000 ns */
     svc     #0x0B                   /* SleepThread: clears x8..x17 */
     b       93b
-95: adrp    x4, g_o2n_gb
+95: map_success
+    adrp    x4, g_o2n_gb
     add     x4, x4, :lo12:g_o2n_gb
     ldr     x8, [sp, #0x58]
     ldr     x5, [x4, #GB_BITS]
@@ -561,7 +681,15 @@ __wrap___libnx_exception_entry:
 43: mov     w8, #0                  /* success */
     b       44f
 96: clrex
+    fault_wait .Lgb_aside, .Lgb_stuck
+.Lgb_retry:
     mov     w8, #1                  /* retry the access with the exception released */
+    b       44f
+.Lgb_stuck:
+    mov     w0, #RC_ASIDE
+    b       100f
+.Lgb_aside:
+    mov     w8, #RC_ASIDE
 44: ldp     x5, x6, [sp, #0x70]
     cbz     x6, 45f
     stlr    xzr, [x5]
@@ -572,6 +700,9 @@ __wrap___libnx_exception_entry:
     ldr     x17, [sp, #0x50]
     ldp     x0, x1, [sp], #0x80
     cbz     w8, 7b
+    mov     w6, #RC_ASIDE
+    cmp     w8, w6
+    b.eq    .Lwait
     ldr     x2, [x1, #F_FAR]
     load_state x4
     b       4b
@@ -623,7 +754,152 @@ __wrap___libnx_exception_entry:
     b       7b
 .Lcrash:
     b       __real___libnx_exception_entry
+    /* All paths arrive with the entry stack and x9..x30 restored.
+       Save x0..x8, lr, sp, pc and flags from Horizon's shared frame.
+       No blocking when a nested fault or a full slot table is found. */
+.Lprobe_aside:
+    /* One shot: if the probe map fails the normal fault path takes over. */
+    adrp    x5, g_o2n_aside_probe
+    str     xzr, [x5, :lo12:g_o2n_aside_probe]
+    mov     w2, #2
+    b       .Lsave
+.Lrepeat:
+    mov     w2, #1
+    b       .Lsave
+.Lpinned:
+    /* A mapped but inaccessible page (for example a live IPC buffer)
+       must not loop forever with preemption disabled. */
+    load_state x4
+    ldr     x5, [x4, #C_REP_FAR]
+    cmp     x5, x2
+    b.eq    .Lpin_again
+    str     x2, [x4, #C_REP_FAR]
+    str     wzr, [x4, #C_REP_RUN]
+.Lpin_again:
+    ldr     w5, [x4, #C_REP_RUN]
+    add     w5, w5, #1
+    str     w5, [x4, #C_REP_RUN]
+    cmp     w5, #REPEAT_MAX
+    b.hi    6b
+    mov     w2, #0
+    b       .Lsave
+.Lwait:
+    mov     w2, #RC_ASIDE
+.Lsave:
+    mrs     x6, tpidrro_el0
+    adrp    x4, g_o2n_unpin_slots
+    add     x4, x4, :lo12:g_o2n_unpin_slots
+    mov     w5, #UNPIN_SLOTS
+    mov     x3, #0
+.Lscan:
+    ldr     x7, [x4]
+    cmp     x7, x6
+    b.eq    99b
+    cbnz    x7, .Lnext
+    mov     x3, x4
+.Lnext:
+    add     x4, x4, #UNPIN_SLOT
+    subs    w5, w5, #1
+    b.ne    .Lscan
+    cbnz    x3, .Lclaim
+    /* No slot: retry without sleeping in the exception. A non-pinned
+       thread with a disable count cannot issue ReturnFromException. */
+    ldr     w5, [x6, #0x100]
+    cbz     w5, 7b
+    lsr     w5, w5, #16
+    cbnz    w5, 7b
+    b       99b
+.Lclaim:
+    mov     x4, x3
+    str     x6, [x4]
+    str     w2, [x4, #0xcc]
+    ldp     x2, x3, [x1, #0x00]
+    stp     x2, x3, [x4, #0x08]
+    ldp     x2, x3, [x1, #0x10]
+    stp     x2, x3, [x4, #0x18]
+    ldp     x2, x3, [x1, #0x20]
+    stp     x2, x3, [x4, #0x28]
+    ldp     x2, x3, [x1, #0x30]
+    stp     x2, x3, [x4, #0x38]
+    ldp     x2, x3, [x1, #0x40]
+    stp     x2, x3, [x4, #0x48]
+    ldp     x2, x3, [x1, #0x50]
+    stp     x2, x3, [x4, #0x58]
+    ldr     w2, [x1, #F_PSTATE]
+    str     w2, [x4, #0x68]
+    ldr     x2, [x1, #F_FAR]
+    str     x2, [x4, #0xb8]
+    mrs     x6, tpidrro_el0
+    ldrh    w2, [x6, #0x100]
+    str     w2, [x4, #0xc8]
+    strh    wzr, [x6, #0x100]
+    str     x4, [x1, #0x00]         /* x0: the slot */
+    adr     x6, o2n_unpin_tramp
+    str     x6, [x1, #F_PC]
+    mov     w0, #0
+    svc     #0x28                   /* ReturnFromException(0) */
+    brk     #0
     .size   __wrap___libnx_exception_entry, . - __wrap___libnx_exception_entry
+
+    /* Only general registers are used on this path. Each waiting thread
+       owns a separate stack until its trap has restored the game frame. */
+o2n_unpin_tramp:
+    stp     x9, x10, [x0, #0x70]
+    stp     x11, x12, [x0, #0x80]
+    stp     x13, x14, [x0, #0x90]
+    stp     x15, x16, [x0, #0xa0]
+    str     x17, [x0, #0xb0]
+    str     x18, [x0, #0xc0]
+    adrp    x9, g_o2n_unpin_slots
+    add     x9, x9, :lo12:g_o2n_unpin_slots
+    sub     x9, x0, x9
+    lsr     x9, x9, #UNPIN_SLOT_SHIFT /* the slot's number */
+    add     x10, x9, #1
+    lsl     x10, x10, #UNPIN_STACK_SHIFT
+    adrp    x11, g_o2n_unpin_stacks
+    add     x11, x11, :lo12:g_o2n_unpin_stacks
+    add     x10, x10, x11
+    mov     sp, x10
+    str     x0, [sp, #-16]!
+    /* SynchronizePreemptionState is illegal unless this thread is pinned.
+       The disable count was cleared before ReturnFromException. */
+    mrs     x10, tpidrro_el0
+    ldrh    w10, [x10, #0x102]
+    cbz     w10, .Lserve
+    svc     #0x36
+    mrs     x10, tpidrro_el0
+    ldrh    w10, [x10, #0x102]
+    cbnz    w10, .Lrestore_count    /* still pinned: no other SVC is legal */
+.Lserve:
+    ldr     x3, [sp]
+    ldr     w1, [x3, #0xcc]
+    ldr     x0, [x3, #0xb8]
+    bl      o2n_commit_aside_fault
+    cbnz    w0, .Lrestore_count
+    /* A terminal failure must refault without being pinned again. */
+    ldr     x0, [sp]
+    str     wzr, [x0, #0xc8]
+    b       .Lrestore_count
+o2n_unpin_again:
+    movz    x0, #0x4240
+    movk    x0, #0xf, lsl #16
+    svc     #0x0B
+.Lrestore_count:
+    ldr     x0, [sp]
+    ldr     x18, [x0, #0xc0]
+    ldr     w10, [x0, #0xc8]
+    mrs     x9, tpidrro_el0
+    strh    w10, [x9, #0x100]
+o2n_unpin_trap:
+    .inst   0
+
+    .pushsection .bss.o2n_aside, "aw", %nobits
+    .balign 16
+g_o2n_unpin_slots:
+    .skip UNPIN_SLOTS * UNPIN_SLOT
+g_o2n_unpin_stacks:
+    .skip UNPIN_SLOTS << UNPIN_STACK_SHIFT
+    .popsection
 
     .global o2n_reclaim_probe_read, o2n_reclaim_probe_load
     .type   o2n_reclaim_probe_read, %function

@@ -97,6 +97,16 @@ def test(archive):
         run(python, "-I", "-B", "-c", "import lz4.block; from backports import zstd")
         env["O2N_SHADER_PYTHON"] = str(python)
         doctor = checkout / "tools/engine/o2n_engine.py"
+        if doc.get("source_tree") and doctor.read_bytes() != (app / "engine/o2n_engine.py").read_bytes():
+            raise ValueError("local engine differs from the installed source snapshot")
+        decoder = checkout / "external/bin/o2n_ooz.dll"
+        if decoder.is_file():
+            check_files(licenses, ["ooz.txt"])
+            check_files(checkout / "build/licenses", ["ooz.txt"])
+            extractor = "tools/shaders/o2n_shextract.py"
+            if (checkout / extractor).read_bytes() != (checkout / "build/ooz-source" / extractor).read_bytes():
+                raise ValueError("the toolkit extractor differs from the installed source")
+            run(python, "-I", "-B", "-c", "import ctypes, sys; ctypes.CDLL(sys.argv[1]).o2n_ooz", decoder)
         checks = {c["id"]: c for c in result(
             run(python, "-I", "-B", "-X", "utf8", doctor, "--repo", checkout, "doctor")[0])["checks"]}
         for name in ("python", "runtime", "settings_app", "hacbrewpack", "switch_tools",

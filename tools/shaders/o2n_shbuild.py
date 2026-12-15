@@ -73,8 +73,9 @@ translated again. Such a pass lists the shaders it finished in xlate_done.txt,
 so a build stopped during it goes on where it was. Each source's compile record in comp/by-source/ names the uam that
 made it, by its binary's hash and its source id (o2n-uam --o2n-id). A newer
 uam compiles again only the sources its changes reach (UamChanges,
-tools/shaders/uam/changes.json), and every failed one or one built without
-'precise'; a change without a rule or a uam of no listed version compiles
+tools/shaders/uam/changes.json), and every failed one. Modules built without
+'precise' retry unless all intervening changes explicitly keep fallbacks.
+A change without a rule or a uam of no listed version compiles
 everything again (docs/usage.md, "Shader pack").
 
 Steps, in batches: the code and constant segment of each distinct translation go to in/;
@@ -399,6 +400,7 @@ class UamChanges:
         (uam_ids), after changes.json's and this computer's history."""
         self.new_id = new_id
         self.order, self.rules, self.binaries = {}, [], {}
+        self.keep_fallbacks = set()
         # Binaries without a source id in their results that this build
         # named (id_of found them): they go into tools.json's uam_ids, so
         # the work dir names them wherever it is built next.
@@ -409,6 +411,8 @@ class UamChanges:
             for n, c in enumerate(doc["changes"]):
                 self.order[c["id"]] = n
                 self.rules.append(self.rule(c.get("rules", c.get("rule"))))
+                if c.get("keep_fallbacks") is True and self.rules[-1] == []:
+                    self.keep_fallbacks.add(n)
             self.binaries = {str(k): str(v) for k, v in doc.get("binaries", {}).items()}
         except (OSError, ValueError, KeyError, TypeError, AttributeError, re.error):
             self.order, self.rules = {}, []  # nothing is kept
@@ -454,9 +458,8 @@ class UamChanges:
 
     def keeps(self, memo, glsl, dksh):
         """True if the module at dksh, made from glsl by the uam of memo, is
-        what the new uam would make too. A failure and a module built without
-        'precise' are compiled again: the new uam may do better."""
-        if memo.get("rc") != 0 or memo.get("note"):
+        safe to reuse. Failures always retry on a compiler change."""
+        if memo.get("rc") != 0:
             return False
         old_id = self.id_of(memo.get("uam"), memo.get("uam_id"))
         if old_id and not memo.get("uam_id") and memo.get("uam"):
@@ -464,6 +467,9 @@ class UamChanges:
         steps = self.steps(old_id)
         if steps is None:
             return False
+        if memo.get("note"):
+            return bool(steps) and all(i in self.keep_fallbacks for i in
+                                       range(self.order[old_id] + 1, self.order[self.new_id] + 1))
         text = None
         for rule in steps:
             for kind, rx in rule:
@@ -1635,15 +1641,16 @@ def nonempty(path):
         return False
 
 
-def compile_memory(size):
-    """Bytes one uam compile of a GLSL source of `size` bytes is counted as: peaks measured
-    on the largest shaders of two games were 0.2 to 0.7 GB for 1 to 3 MB compute shaders and
-    1.4 GB for a 1.9 MB pixel shader."""
-    return (128 << 20) + size * 800
+def compile_memory(size, stage):
+    """Estimated working set in bytes. Pixel shaders can hit 1.4 GiB at 1.9 MiB."""
+    base, slope = {"ps": (24, 768), "cs": (32, 320)}.get(stage.lower(), (16, 256))
+    return min(1792 << 20, (base << 20) + size * slope)
 
 
 MEMORY_HEADROOM = 2 << 30
 MEMORY_SAMPLE_SECONDS = 2.0
+MEMORY_DROP = 1 << 30
+MAX_LARGE_COMPILES = 2
 
 
 def free_memory():
@@ -1704,60 +1711,85 @@ class MemBudget:
 
 
 def admitted_compiles(ex, workers, budget, queue, compile_group, *,
-                      sample_memory=None, clock=None):
-    """Submit largest first, with idle slots backfilled by the smallest jobs.
-
-    A zero or unset budget samples available physical RAM while jobs run.
-    Backfill shares only the memory the waiting head will leave unused.
-    Once earlier compiles drain, the head can run even if backfill is still
-    running. An oversized head gets the whole budget and runs alone.
-    """
+                      sample_memory=None, clock=None, large_queue=(), stats=None):
+    """Prefer long jobs, with at most two large sources and small jobs filling gaps."""
     automatic = not budget
-    if sample_memory is None:
-        sample_memory = free_memory
-    if clock is None:
-        clock = time.monotonic
+    sample_memory = sample_memory or free_memory
+    clock = clock or time.monotonic
     next_sample = None
-    headroom = 0
+    epoch = headroom = sampled = previous = 0
+    paused = False
     pending = collections.deque(queue)
+    large = collections.deque(large_queue)
     running, backfill = {}, set()
-    used = borrowed = 0
-    while pending or running:
-        while pending and len(running) < workers:
+    used = borrowed = active_large = 0
+    while pending or large or running:
+        while (pending or large) and len(running) < workers:
             if automatic:
                 now = clock()
                 if next_sample is None or now >= next_sample:
-                    headroom = max(0, sample_memory() - MEMORY_HEADROOM)
-                    next_sample = clock() + MEMORY_SAMPLE_SECONDS
-                # Already-running workers' RSS is reflected in the sample.
-                # Charge each new admission against it until the next sample.
+                    free = sample_memory()
+                    paused = previous - free >= MEMORY_DROP
+                    previous = free
+                    sampled = headroom = max(0, free - MEMORY_HEADROOM)
+                    epoch += 1
+                    next_sample = now + MEMORY_SAMPLE_SECONDS
+                elif large and active_large < MAX_LARGE_COMPILES and not paused:
+                    # A live check may tighten this epoch, never replenish it.
+                    free = sample_memory()
+                    paused = previous - free >= MEMORY_DROP
+                    if paused:
+                        previous = free  # Do not count the same drop again next epoch.
+                    sampled = min(sampled, max(0, free - MEMORY_HEADROOM))
+                    headroom = min(headroom, sampled)
                 budget = used + headroom
-            need, group = pending[0]
+            take_large = bool(large) and active_large < MAX_LARGE_COMPILES and not paused
+            candidates = large if take_large else pending
+            if not candidates:
+                break
+            need, group = candidates[0]
             if not running or used + need <= budget:
-                pending.popleft()
+                candidates.popleft()
                 backfill.clear()
                 borrowed = 0
                 future = ex.submit(compile_group, *group)
             else:
+                if not pending:
+                    break
                 small, group = pending[-1]
                 if used + small > budget or borrowed + small > budget - need:
                     break
                 pending.pop()
+                take_large = False
                 need = small
                 future = ex.submit(compile_group, *group)
                 backfill.add(future)
                 borrowed += need
-            running[future] = need
+            if take_large:
+                active_large += 1
+            running[future] = need, epoch, take_large
             used += need
             if automatic:
                 headroom = max(0, headroom - need)
         timeout = None
-        if automatic and pending and len(running) < workers:
-            timeout = max(0, next_sample - clock())
+        if len(running) < workers and (pending or (large and active_large < MAX_LARGE_COMPILES)):
+            if stats is not None:
+                stats["waits"] += 1
+            if automatic:
+                timeout = max(0, next_sample - clock())
+        if not running:
+            # A sharp drop suspended the only remaining class of work.
+            time.sleep(timeout)
+            continue
         done, _ = cf.wait(running, timeout=timeout, return_when=cf.FIRST_COMPLETED)
         for future in done:
-            need = running.pop(future)
+            need, admitted_epoch, was_large = running.pop(future)
             used -= need
+            if was_large:
+                active_large -= 1
+            # Older jobs' RSS was already reflected in the current sample.
+            if automatic and admitted_epoch == epoch:
+                headroom = min(sampled, headroom + need)
             if future in backfill:
                 backfill.remove(future)
                 borrowed -= need
@@ -1813,6 +1845,7 @@ class Compiler:
         self.prefix = setarch_prefix()
         self.batch_argv = self.prefix + [self.opts.uam, "--batch"]
         self.batch_supported = None
+        self.large_memos = {}
         self.workers_lock = threading.Lock()
         self.workers = {}
         self.env_options = tuple(sorted((k, v) for k, v in self.env.items() if k.startswith(
@@ -1821,9 +1854,9 @@ class Compiler:
         self.budget = MemBudget(opts.mem)
 
     @contextlib.contextmanager
-    def slot(self, src):
+    def slot(self, src, stage):
         """The source's share of the memory budget while uam runs."""
-        need = compile_memory(os.path.getsize(src))
+        need = compile_memory(os.path.getsize(src), stage)
         self.budget.take(need)
         try:
             yield
@@ -1837,7 +1870,7 @@ class Compiler:
         if cap:
             env = dict(env, O2N_UAM_MAXREG=str(cap))
         try:
-            with contextlib.nullcontext() if admitted else self.slot(src):
+            with contextlib.nullcontext() if admitted else self.slot(src, st):
                 r = subprocess.run(self.prefix + [self.opts.uam, "-s", UAM_STAGE[st], "-o", dst,
                                                   src], capture_output=True, encoding="utf-8",
                                    errors="replace", creationflags=CREATE_NO_WINDOW,
@@ -1861,6 +1894,8 @@ class Compiler:
                 if tid not in self.workers:
                     self.workers[tid] = FramedWorker(self.batch_argv, UAM_READY, self.env, UAM_RECYCLE)
                 worker = self.workers[tid]
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(dst)
         if worker is None:
             with open(src, "wb") as f:
                 f.write(data)
@@ -1868,8 +1903,6 @@ class Compiler:
 
         path = os.fsencode(os.path.abspath(dst))
         header = "%s %d -1 -1 -1 %d %d\n" % (UAM_STAGE[st], cap or -1, len(path), len(data))
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(dst)
         try:
             line, diagnostics = worker.exchange((header.encode("ascii"), path, data),
                                                 self.opts.timeout, last=len(data) > UAM_LARGE)
@@ -1944,7 +1977,9 @@ class Compiler:
             return read_glsl(self.opts, key)
 
         fresh = False
-        m = read_json(memo) if cache_key + ".json" in self.cached else None
+        m = self.large_memos.pop(signature, None)
+        if m is None and cache_key + ".json" in self.cached:
+            m = read_json(memo)
         stat = self.cached.get(cache_key + ".dksh")
         if not self.reusable(m, data, dst, self.cached):
             # Old records have only a key, source and cap. A successful DKSH
@@ -2007,14 +2042,13 @@ class Compiler:
         t0 = time.time()
         base = os.path.join(self.opts.work, "tmp", key)
         src, npsrc, module = base + ".glsl", base + ".np.glsl", base + ".dksh"
-        paths = (src, npsrc, module)
+        moved = retry = False
         try:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(module)
             rc, err = self.run_source(st, module, src, data, cap)
             note = ""
             if rc < 0 or (os.name == "nt" and rc >= 0x80000000):
                 no_precise = PRECISE.sub("", data.decode(errors="replace")).encode("utf-8")
+                retry = True
                 rc2, err2 = self.run_source(st, module, npsrc, no_precise, cap)
                 if rc2 == 0:
                     last = err.splitlines()[-1] if err.strip() else "no message"
@@ -2028,8 +2062,14 @@ class Compiler:
             if cap:
                 out["maxreg"] = cap
             self.store(dst, memo, out, module, move=True)
+            moved = rc == 0
             return out
         finally:
+            paths = [] if moved else [module]
+            if not self.batch_supported:
+                paths.append(src)
+                if retry:
+                    paths.append(npsrc)
             for path in paths:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(path)
@@ -2065,9 +2105,27 @@ def compile_all(opts, comp, todo, *, resume_retry=None):
                 groups = {sig: [j for j in group if j["key"] not in retried]
                           for sig, group in groups.items()}
                 c.cached = scan_metadata(cache, (".json", ".dksh"))
-    queue = [(compile_memory(sizes[sig]), (sig, groups[sig]))
-             for sig in sorted(groups, key=sizes.get, reverse=True) if groups[sig]]
-    count = len(queue)
+
+    def priority(sig):
+        size, stage = sizes[sig], sig[1]
+        # Use measured runtime for stragglers without opening thousands of
+        # small cache records on the scheduler thread.
+        if size > UAM_LARGE:
+            name = c.cache_key(sig) + ".json"
+            if name in c.cached:
+                memo = read_json(os.path.join(cache, name))
+                c.large_memos[sig] = memo
+                if isinstance(memo, dict) and isinstance(memo.get("secs"), (int, float)):
+                    if memo["secs"] > 0:
+                        return memo["secs"]
+        return size * {"cs": 3, "ps": 2}.get(stage, 1) / (256 << 10)
+
+    queue, large = [], []
+    for sig in sorted(groups, key=priority, reverse=True):
+        if groups[sig]:
+            target = large if sizes[sig] > UAM_LARGE else queue
+            target.append((compile_memory(sizes[sig], sig[1]), (sig, groups[sig])))
+    count = len(queue) + len(large)
     lab = getattr(opts, "label", "")
     print("o2n_shbuild: %s%d shaders, %d distinct compiler inputs (compiled once each; earlier "
           "results with the same inputs and uam are reused)" % (lab, len(todo) - len(retried), count),
@@ -2077,12 +2135,29 @@ def compile_all(opts, comp, todo, *, resume_retry=None):
     # order handed out (and a line per 1000) showed nothing for an hour or
     # more (12-03).
     done = fresh_done = done_fresh_bytes = 0
-    remaining_bytes = sum(sizes[sig] for _, (sig, _) in queue)
+    remaining_bytes = sum(sizes[sig] for sig in groups if groups[sig])
+    stats = dict(waits=0, active=0, peak=0, busy=0.0)
+    lock = threading.Lock()
+
+    def timed_compile(*args):
+        with lock:
+            stats["active"] += 1
+            stats["peak"] = max(stats["peak"], stats["active"])
+        start = time.perf_counter()
+        try:
+            return c.compile(*args)
+        finally:
+            elapsed = time.perf_counter() - start
+            with lock:
+                stats["active"] -= 1
+                stats["busy"] += elapsed
+
+    wall = time.perf_counter()
     started = shown = time.monotonic()
     shader_progress(opts, "compiled", 0, count)
     with contextlib.closing(c), cf.ThreadPoolExecutor(opts.j) as ex:
         for sig, group, fresh, rc, err, secs, note in admitted_compiles(
-                ex, opts.j, opts.mem, queue, c.compile):
+                ex, opts.j, opts.mem, queue, timed_compile, large_queue=large, stats=stats):
             for i, job in enumerate(group):
                 comp[job["key"]] = (rc, err, 0.0 if i else secs, note)
             done += 1
@@ -2100,6 +2175,9 @@ def compile_all(opts, comp, todo, *, resume_retry=None):
                         elapsed >= 30 or (elapsed >= 15 and fresh_done >= 3)):
                     eta = max(1, round(remaining_bytes * elapsed / done_fresh_bytes))
                 shader_progress(opts, "compiled", done, count, eta)
+    average = stats["busy"] / max(1e-9, time.perf_counter() - wall)
+    print("o2n_shbuild: %sscheduler: average concurrency %.2f, peak workers %d, memory waits %d"
+          % (lab, average, stats["peak"], stats["waits"]), flush=True)
     save_learned(opts, c.changes.learned)
     if c.kept:
         print("o2n_shbuild: %s%d of %d sources kept from an earlier uam: its changes do not "

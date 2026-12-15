@@ -12,6 +12,7 @@
 #define REG_ZR 31
 #define REG_SP 31
 
+#define COND_EQ 0x0
 #define COND_NE 0x1
 #define COND_LO 0x3
 #define COND_HI 0x8
@@ -204,7 +205,8 @@ int o2n_rewrite_classify(uint32_t i, const O2nRewriteOptions *opt)
         return O2N_SITE_LSE;
     }
     if (is_casp(i)) {
-        return O2N_SITE_UNSUPPORTED;
+        /* Both register pairs must start at an even register. */
+        return (i & 0x10001u) ? O2N_SITE_UNSUPPORTED : O2N_SITE_LSE;
     }
     if ((i & 0x3F200C00u) == 0x19000000u) { /* LDAPUR*, STLUR* */
         return O2N_SITE_UNSUPPORTED;
@@ -300,14 +302,13 @@ static void put_bcond(Asm *a, unsigned cond, uint64_t target)
 
 /* Scratch registers: caller-saved ones that are not the instruction's
  * operands. Every scratch is saved and restored by the stub. */
-static int pick_scratch(unsigned *out, int count, unsigned avoid0, unsigned avoid1,
-                        unsigned avoid2)
+static int pick_scratch(unsigned *out, int count, uint32_t avoid)
 {
-    static const unsigned pool[] = {9, 10, 11, 12, 13, 14, 15, 16, 17};
+    static const unsigned pool[] = {9, 10, 11, 12, 13, 14, 15, 16, 17, 8, 7, 6};
     int n = 0;
     for (size_t k = 0; k < O2N_ARRAY_SIZE(pool) && n < count; k++) {
         unsigned r = pool[k];
-        if (r == avoid0 || r == avoid1 || r == avoid2) {
+        if (avoid & (1u << r)) {
             continue;
         }
         out[n++] = r;
@@ -357,7 +358,7 @@ static bool emit_lse_amo(Asm *a, uint32_t i, uint64_t ret)
 
     unsigned r[8];
     int count = 3 + (rn == REG_SP) + (minmax ? 1 : 0) + (minmax && narrow ? 2 : 0);
-    if (pick_scratch(r, count, rs, rt, rn) != 0) {
+    if (pick_scratch(r, count, (1u << rs) | (1u << rt) | (1u << rn)) != 0) {
         return false;
     }
     unsigned t_old = r[0], t_new = r[1], t_st = r[2];
@@ -433,7 +434,7 @@ static bool emit_cas(Asm *a, uint32_t i, uint64_t ret)
 
     unsigned r[8];
     int count = 3 + (rn == REG_SP) + (narrow ? 1 : 0);
-    if (pick_scratch(r, count, rs, rt, rn) != 0) {
+    if (pick_scratch(r, count, (1u << rs) | (1u << rt) | (1u << rn)) != 0) {
         return false;
     }
     unsigned t_old = r[0], t_st = r[1], t_flags = r[2];
@@ -482,11 +483,55 @@ static bool emit_cas(Asm *a, uint32_t i, uint64_t ret)
     return ok;
 }
 
+static bool emit_casp(Asm *a, uint32_t i, uint64_t ret)
+{
+    unsigned rs = (i >> 16) & 31, rn = (i >> 5) & 31, rt = i & 31;
+    bool sf = (i >> 30) & 1;
+    unsigned r[7];
+    int count = 6 + (rn == REG_SP);
+    if (pick_scratch(r, count, (3u << rs) | (3u << rt) | (1u << rn)) != 0) {
+        return false;
+    }
+    unsigned lo = r[0], hi = r[1], new_lo = r[2], new_hi = r[3], status = r[4], flags = r[5];
+    unsigned addr = rn == REG_SP ? r[6] : rn;
+    int frame = save_scratch(a, r, count);
+    if (rn == REG_SP) {
+        put(a, e_add_imm(addr, REG_SP, (unsigned)frame));
+    }
+    put(a, E_MRS_NZCV(flags));
+    uint64_t loop = pc(a);
+    uint32_t pair = (i & (1u << 30)) | (addr << 5);
+    put(a, 0x887F0000u | pair | (((i >> 22) & 1) << 15) | (hi << 10) | lo); /* LD[A]XP */
+    put(a, e_cmp(sf, lo, rs));
+    put(a, (sf ? 0xFA400000u : 0x7A400000u) | ((rs + 1) << 16) | (hi << 5)); /* CCMP EQ */
+    /* A 128-bit LDXP alone can tear. Validate even a mismatch by storing
+       the original pair back and retrying if the reservation was lost. */
+    put(a, e_csel(sf, new_lo, rt, lo, COND_EQ));
+    put(a, e_csel(sf, new_hi, rt + 1, hi, COND_EQ));
+    put(a, 0x88200000u | pair | (i & 0x8000u) | (status << 16) | (new_hi << 10) | new_lo);
+    put_cbnz_w(a, status, loop);
+    put(a, e_mov(sf, rs, lo));
+    if (rs + 1 != REG_ZR) {
+        put(a, e_mov(sf, rs + 1, hi));
+    }
+    put(a, E_MSR_NZCV(flags));
+    restore_scratch(a, r, count, frame);
+    return put_b(a, ret);
+}
+
+static bool emit_lse(Asm *a, uint32_t i, uint64_t ret)
+{
+    if (is_casp(i)) {
+        return emit_casp(a, i, ret);
+    }
+    return is_cas(i) ? emit_cas(a, i, ret) : emit_lse_amo(a, i, ret);
+}
+
 static bool emit_tick(Asm *a, uint32_t i, uint64_t ret)
 {
     unsigned rd = i & 31;
     unsigned r[2];
-    if (pick_scratch(r, 2, rd, rd, rd) != 0) {
+    if (pick_scratch(r, 2, 1u << rd) != 0) {
         return false;
     }
     put(a, i); /* the original counter read */
@@ -540,8 +585,13 @@ static bool emit_pacga(Asm *a, uint32_t i, uint64_t ret, uint64_t trampoline)
 static size_t stub_words(uint32_t insn, int kind)
 {
     switch (kind) {
-    case O2N_SITE_LSE:
-        return 24;
+    case O2N_SITE_LSE: {
+        /* put counts past capacity, and zero capacity suppresses all writes
+           including CAS fixups. Keep the synthetic return in branch range. */
+        Asm count = {0};
+        emit_lse(&count, insn, 4);
+        return count.n;
+    }
     case O2N_SITE_SVC:
         return 9 + 1; /* + alignment pad */
     case O2N_SITE_TICK:
@@ -580,7 +630,7 @@ long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
     bool ok;
     switch (o2n_rewrite_classify(insn, opt)) {
     case O2N_SITE_LSE:
-        ok = is_cas(insn) ? emit_cas(&a, insn, ret) : emit_lse_amo(&a, insn, ret);
+        ok = emit_lse(&a, insn, ret);
         break;
     case O2N_SITE_TICK:
         ok = emit_tick(&a, insn, ret);

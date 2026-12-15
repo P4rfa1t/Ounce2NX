@@ -67,7 +67,9 @@ this takes depend on the game. Keep the outputs outside the checkout.
    The modules land in `modules/` next to the dump's `exefs`. Fetch them
    again after a game update.
 
-2. Extract the shaders:
+2. For Oodle-compressed Unreal archives, build the optional
+   [host decoder](../tools/shaders/ooz/README.md) first with
+   `bash scripts/build-ooz.sh`. Extract the shaders:
 
    ```bash
    external/shader-venv/bin/python3 -I tools/shaders/o2n_shextract.py \

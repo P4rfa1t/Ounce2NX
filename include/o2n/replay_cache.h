@@ -62,22 +62,47 @@ static inline void o2n_rt_count(O2nRtStats *s, bool empty, bool prev_empty, bool
     s->eligible_pairs += eligible;
 }
 
-/* Only a plain target bind can replace a pending one. Every other record,
-   including unknown operations and list end, first consumes the pending bind.
-   The payload lives in immutable command memory for this walk only. */
+/* An empty unbind is replaceable until emitted. Once attachmentless,
+   always execute the transition back through the normal bind path. */
+typedef struct {
+    bool enabled, tiled, capture, unshown, attachmentless, fold_live, gs_off;
+} O2nRtPolicy;
+
+static inline bool o2n_rt_defer(O2nRtPolicy p, bool valid)
+{
+    return valid && p.enabled && !p.tiled && !p.capture && !p.unshown &&
+           !p.attachmentless && !p.fold_live && !p.gs_off;
+}
+
+/* The payload lives in immutable command memory for this walk only. */
 typedef struct {
     const void *record;
     uint32_t size;
 } O2nPendingRt;
 
-static inline O2nPendingRt o2n_rt_step(O2nPendingRt *pending, uint32_t op, const void *record,
-                                       uint32_t size, uint64_t *skipped)
+typedef void (*O2nRtEmit)(void *, uint32_t, const void *, uint32_t);
+
+static inline void o2n_rt_flush(O2nPendingRt *pending, O2nRtEmit emit, void *ctx)
 {
-    O2nPendingRt prev = *pending;
-    *pending = (O2nPendingRt){op == OP_RENDER_TARGETS ? record : 0, size};
-    if (pending->record && prev.record) {
-        (*skipped)++;
-        prev.record = NULL;
+    if (pending->record) {
+        O2nPendingRt prev = *pending;
+        *pending = (O2nPendingRt){0};
+        emit(ctx, OP_RENDER_TARGETS, prev.record, prev.size);
     }
-    return prev;
+}
+
+/* Every intervening record, including an unknown op, consumes the bind first. */
+static inline void o2n_rt_step(O2nPendingRt *pending, uint32_t op, const void *record,
+                               uint32_t size, bool defer, uint64_t *skipped,
+                               O2nRtEmit emit, void *ctx)
+{
+    if (op == OP_RENDER_TARGETS && defer) {
+        if (pending->record) {
+            (*skipped)++;
+        }
+        *pending = (O2nPendingRt){record, size};
+        return;
+    }
+    o2n_rt_flush(pending, emit, ctx);
+    emit(ctx, op, record, size);
 }

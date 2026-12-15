@@ -2,6 +2,77 @@
 
 Snapshot as of 2026-12-14. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
 
+## Render target protection and placeholder recovery
+
+Critical image backing requests use the urgent burst path first, with the
+existing 4 MiB cushion, 24 MiB burst cap and 16 MiB fault reserve. Missing
+attachments suppress draws and attachment clears until a valid bind.
+Intentional attachmentless passes still use the null color target.
+
+Recoverable physical images retain the layout and mapping parameters on
+the service thread. Present considers one candidate every four frames.
+Bind, clear, copy and resolve share a two-attempt frame budget with Present.
+Failed attempts back off for 2 to 32 frames. Lazy backing retries use a
+3 ms deadline. Descriptor refresh checks the texture generation, storage
+serial, physical slot and dummy bytes. Each queue invalidates image and
+descriptor caches before subsequent use. Skipped GPU work is not replayed.
+
+The six focused C11 tests passed under GCC and Clang ASan+UBSan. Both NVN
+objects compiled with AArch64 Clang against cached Switch headers. Python
+public-tree and file byte checks passed. The parent build still needs the
+NSO, runtime map, official public and cave checks, repack and deployment.
+On hardware, revisit the Fire Emblem white screen and Persona 3 Reload
+channel faults under pressure. Check the six periodic NVN counters, the
+descriptor refresh count per heal, and frame pacing during recovery.
+Host tests do not exercise deko3d or measure GPU timing.
+
+## Switch profile options
+
+Persona 3 Reload 262144 defaults to a 640 MiB streaming texture pool.
+Game / PAK leaves both update instructions untouched. Fire Emblem adds
+512 and 256 character shadows and keeps 1024 as the default. The shared
+scale code ends at the audio cave boundary. Both generated game.ini files
+passed host settings selection and rollback checks. Refresh game.ini and
+relaunch each title for hardware testing. Check texture residency and
+memory pressure, then shadow allocation and sampling at both new sizes.
+
+## Wave B GPU backing and descriptor tracking
+
+GPU backing retries use the burst policy within the existing 55 ms budget.
+Large GPU-only cached pools report generation-specific descriptor counts,
+texture formats, dimensions, writes, retained textures and completed fence
+rounds. A negative live count means tracking was incomplete. Explicit binds
+can coexist with opaque descriptor reads.
+
+Live GPU eviction remains disabled. Recorded GPU addresses can outlive
+texture finalization and the backing aliases pinned guest pages. Enabling
+release needs exclusive ownership, interception of every future use and
+cache invalidation before restored mappings become visible. The portable
+64 KiB LZ4 store passed host probe, round-trip and rollback tests with
+simulated backing. No Switch memory savings have been measured.
+
+GCC and Clang ASan+UBSan passed the eight focused tests. The broader GCC
+run passed 32 of 34. Native FFmpeg and EGL headers were missing. Rebuild
+the NSO, check the linker map and public tree, then verify lifecycle counts
+and retry timing on hardware.
+
+Windows UCRT64 `o2n-uam` source `e79c5720f25eda3f` merges plain TGSI
+temporaries only above 65,472. Keep the empty rule and explicit fallback
+reuse together. Orbitals has one successful module built without
+`precise` that would otherwise retry. Read-only compiler reuse checks kept
+8,832 Orbitals and 24,602 Persona 3 Reload successes. The current default
+translator matches Orbitals, while Persona 3 Reload has a different saved
+translator fingerprint and may retranslate on a full resume. Old/new DKSH
+matched for 41 runtime and 180 Orbitals sources. The Linux compiler and
+runtime were left unchanged.
+
+For a local Windows bundle with uncommitted fixes, prepare a reviewed Git tree
+in a temporary index. Pass its ID to both `build-toolkit.py --commit` and
+`build-windows-bundle.py --source-tree`. The installer uses the tree ID for
+a separate checkout. The optional Windows Oodle DLL travels with its notices
+and a matching extractor copy under `build/ooz-source/`. The active extractor
+comes from the source archive. Release builds still default to HEAD.
+
 `v0.1.4` points to `6f7e4c8` on `main` and includes Plan A and Plan B.
 The Maxwell compiler fix (`7749df3`) and attachmentless image-store runtime
 fix (`ca0583b`) landed after the tag. The follow-up needs the rebuilt runtime
@@ -13,12 +84,35 @@ working files and ignored game settings have a verified local backup.
 
 ## Switch 1 results and next hardware run
 
+The Persona 3 Reload diagnostic config PAK (`de98215bf3daa87e`) passed
+encrypted host read-back. It keeps the 480 MiB pool and sets
+`LimitPoolSizeToVRAM=0`, `UseFixedPoolSize=1` and `FullyLoadUsedTextures=1`
+under Sage SystemSettings. Deployment and hardware testing are pending.
+Compare texture detail and memory pressure against the previous PAK.
+
 **Fire Emblem: Fortune's Weave** is playable through battles and the
 Chapter 4 hub and town. Dialogue and hub scenes ran at roughly 10–20+ FPS.
-`audiopool:192` saved 58 MiB with zero audio allocation failures. Earlier
-town and cutscene transitions ran short of physical memory. Repacking
-with the shared CPU LZ4 pool, rewrite-plan cache and `gpu_bind_cache` is
-parked. Measure those transitions again when this work resumes.
+`audiopool:192` saved 58 MiB with zero audio allocation failures. With
+`texture_size = 512`, build `98c803ad601918a3` stalled at 52 MiB of full
+slabs after free RAM fell below 16 MiB around frame 3,186. Two pool restores
+exhausted 400 retries. The run ended at frame 3,339. The old slab guard
+required 16.25 MiB free before issuing an SVC. The 1,256 failures were
+aggregate and cannot be assigned individually to the guard or kernel.
+
+Build `dd2b600e3bcf315450321849dc03fac6593a3714` keeps up to two spare
+slabs, uses five returned chunks to fund a refill and can release a spare
+on a failed fault map. The deferred physical map reserve remains 16 MiB.
+Cold sampling accelerates below 192 MiB. Pool waits signal the supervisor
+for both retryable results after releasing the physical owner. Check spare
+slabs, guard denials, slab SVC errors and fault restores on the next run.
+
+The host pressure replay grew from 13,312 occupied slots to 160 MiB of
+payload slabs with two spares and zero failures under a 6 MiB ceiling.
+Both wrappers passed decrypted main, 59 DKSH, 24 MiB NPDM, NACP and icon
+checks. Fire Emblem retains `audiopool:192`, `gpu_bind_cache = on` and
+the staged 256 texture default. Retest at 512. Persona retains its localized
+titles and official icon. Neither repack has been deployed or tested on
+hardware.
 
 **Persona 3 Reload** used a local, untracked profile. Build `a3a89cf9`
 ran for 26,812 continuous frames (about 15 minutes) from the title screen
@@ -35,6 +129,14 @@ and averaged 26.45 FPS across the timing windows.
 - The apparent binding reduction was about 56.65%. Compare `requested_slots`,
   `changed_slots`, `emitted_calls` and render-target coalescing rejection
   reasons on the next run. No adjacent pair was skipped in the measured run.
+
+Build `72daf1041eb911ba` logged 221,040 adjacent target pairs across eight
+windows. Every pair started with an empty unbind and none were skipped.
+Build `98c803ad601918a3` defers eligible empty binds until the next command
+or list end. Active attachmentless mode still forces immediate binding.
+On hardware, check the boot image-store readbacks, lighting and SSAO,
+then compare `rt_eligible_pairs` with skipped binds and total adjacent pairs.
+The latest repack includes these changes.
 
 ### Runtime changes since `fc83ae2`
 

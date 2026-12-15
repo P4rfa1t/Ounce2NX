@@ -627,6 +627,143 @@ class ShaderBuildTests(unittest.TestCase):
                          ["o2n_shbuild: translated 15 of 17, ~1s left"])
         self.assertEqual(lines[-1], "o2n_shbuild: translated 17 of 17")
 
+    def test_stage_memory_estimates(self):
+        for stage in ("vs", "gs", "ps", "cs"):
+            sizes = (10 << 10, 64 << 10, 256 << 10, 2 << 20, int(5.35 * (1 << 20)))
+            estimates = [sb.compile_memory(n, stage) for n in sizes]
+            self.assertEqual(estimates, sorted(estimates))
+            self.assertTrue(10 << 20 <= estimates[0] <= 36 << 20)
+            self.assertLessEqual(estimates[-1], 1792 << 20)
+            if stage in ("ps", "cs"):
+                self.assertGreaterEqual(estimates[-1], 1638 << 20)
+        self.assertGreater(sb.compile_memory(64 << 10, "ps"), sb.compile_memory(64 << 10, "vs"))
+        self.assertGreaterEqual(sb.compile_memory(int(1.9 * (1 << 20)), "ps"), 1434 << 20)
+
+    def simulate_scheduler(self, small, large, workers, sample, complete):
+        now = 0
+        names = {}
+        stats = {"waits": 0}
+
+        def submit(_, name):
+            future = cf.Future()
+            names[future] = name
+            return future
+
+        def wait(running, *, timeout, return_when):
+            nonlocal now
+            active = {names[f]: f for f in running}
+            delay, finished = complete(now, set(active), timeout)
+            now += delay
+            done = {active[name] for name in finished}
+            for f in done:
+                f.set_result(names[f])
+            return done, set(running) - done
+
+        with mock.patch.object(sb.cf, "wait", side_effect=wait):
+            results = list(sb.admitted_compiles(SimpleNamespace(submit=submit), workers, 0,
+                                                 small, None, large_queue=large, stats=stats,
+                                                 sample_memory=lambda: sample(now), clock=lambda: now))
+        self.assertCountEqual(results, [name for _, (name,) in small + large])
+        return stats
+
+    def test_fast_shaders_refund_within_sample(self):
+        need = sb.compile_memory(10000, "vs")
+        sample = mock.Mock(return_value=sb.MEMORY_HEADROOM + 9 * need)
+
+        def complete(now, active, timeout):
+            self.assertEqual(len(active), 9)
+            self.assertLess(now, 2)
+            return 0.08, active
+
+        stats = self.simulate_scheduler([(need, (i,)) for i in range(180)], [], 9, sample, complete)
+        sample.assert_called_once_with(0)
+        self.assertEqual(stats["waits"], 0)
+
+    def test_old_epoch_completion_does_not_refund(self):
+        events = iter([({"a", "b"}, 2, set()), ({"a", "b"}, 0.1, {"a"}),
+                       ({"b"}, 0.1, {"b"}), ({"c"}, 0.1, {"c"})])
+
+        def complete(now, active, timeout):
+            want, delay, done = next(events)
+            self.assertEqual(active, want)
+            return delay, done
+
+        self.simulate_scheduler([(5, (n,)) for n in "abc"], [], 3,
+                                lambda now: sb.MEMORY_HEADROOM + (10 if now == 0 else 1), complete)
+
+    def test_large_limit_backfill_and_live_drop(self):
+        big = sb.compile_memory(5 << 20, "cs")
+        tiny = sb.compile_memory(10 << 10, "vs")
+        large = [(big, (n,)) for n in "ABC"]
+        small = [(tiny, (i,)) for i in range(15)]
+        events = iter([({"A", "B", *range(7)}, 0.08, {"A"}),
+                       ({"B", *range(8)}, 0.08, set(range(8))),
+                       ({"B", *range(8, 15)}, 1.9, set(range(8, 15))),
+                       ({"B", "C"}, 1, {"B", "C"})])
+
+        def complete(now, active, timeout):
+            want, delay, done = next(events)
+            self.assertEqual(active, want)
+            return delay, done
+
+        stats = self.simulate_scheduler(small, large, 9, lambda t: (16 if not t else 8) << 30,
+                                        complete)
+        self.assertEqual(stats["waits"], 1)
+
+    def test_batch_skips_unused_and_moved_temp_cleanup(self):
+        c = sb.Compiler(self.opts)
+        c.batch_supported = True
+        tmp = self.work / "tmp"
+        tmp.mkdir(exist_ok=True)
+        module_path = tmp / "shader.dksh"
+        calls = []
+        unlink = os.unlink
+
+        def record(path):
+            calls.append(Path(path))
+            unlink(path)
+
+        def exchange(*args, **kwargs):
+            module_path.write_bytes(b"ok")
+            return b"OK 2", ""
+
+        worker = mock.Mock(exchange=exchange)
+        c.workers[threading.get_ident()] = worker
+        with contextlib.closing(c), mock.patch.object(sb.os, "unlink", side_effect=record):
+            c._compile("shader", "vs", self.work / "out.dksh", self.work / "out.json",
+                       "digest", b"glsl", 0)
+        self.assertEqual([path for path in calls if path.parent == tmp], [module_path])
+        self.assertEqual((self.work / "out.dksh").read_bytes(), b"ok")
+
+    def test_lpt_stage_size_and_cached_seconds(self):
+        self.opts.j = 1
+        jobs = []
+        for i, (stage, kib) in enumerate((("vs", 250), ("ps", 320), ("cs", 300), ("ps", 400))):
+            key = shader_key(i)
+            self.glsl(key, b"x" * (kib << 10))
+            jobs.append({"key": key, "stage": stage})
+        called, run = self.compiler()
+        output = io.StringIO()
+        with run, mock.patch.object(sb, "worker_supported", return_value=False), \
+                contextlib.redirect_stdout(output):
+            sb.compile_all(self.opts, {}, jobs)
+        self.assertEqual([len(data) >> 10 for _, data, _ in called], [300, 400, 320, 250])
+        self.assertIn("peak workers 1, memory waits 0", output.getvalue())
+        for path in (self.work / "comp" / "by-source").glob("*.json"):
+            memo = json.loads(path.read_bytes())
+            memo["secs"] = 50 if memo["stage"] == "ps" else 1
+            path.write_text(json.dumps(memo), encoding="utf8")
+        order = []
+        compile_group = sb.Compiler.compile
+
+        def record(compiler, signature, group):
+            order.append(signature[1])
+            return compile_group(compiler, signature, group)
+
+        with mock.patch.object(sb.Compiler, "compile", record):
+            sb.compile_all(self.opts, {}, jobs)
+        self.assertEqual(order, ["ps", "ps", "cs", "vs"])
+
     def test_scheduler_backfills_and_reserves_memory_for_waiting_job(self):
         started = {name: threading.Event() for name in ("first", "waiting", "small")}
         release = {name: threading.Event() for name in started}
@@ -1407,6 +1544,62 @@ class ShaderWorkerIntegrationTests(unittest.TestCase):
                 target = (offset + 1) * 8 + displacement
                 self.assertNotEqual(target, 0 if opcode == 0xe2700000 else 8)
         self.assertIn(0xe3000000, opcodes)  # EXIT
+
+    def test_tgsi_merge_reuses_successes_only(self):
+        changes = sb.UamChanges(str(UAM), "e79c5720f25eda3f")
+        memo = {"uam_id": "3f0066b76e0e1d78", "rc": 0}
+        self.assertEqual(changes.steps(memo["uam_id"]), [[]])
+        self.assertTrue(changes.keeps(memo, None, None))
+        memo["note"] = "compiled without 'precise'"
+        self.assertTrue(changes.keeps(memo, None, None))
+        self.assertFalse(changes.keeps(dict(memo, uam_id="43e3240feb0a9a98"), None, None))
+        for rc in (-1, 1):
+            self.assertFalse(changes.keeps(dict(memo, note="", rc=rc), None, None))
+
+    @unittest.skipUnless(UAM.is_file(), "build uam to test the TGSI temporary limit")
+    def test_tgsi_merge_only_above_limit(self):
+        # An indirect array supplies most of the pressure cheaply. The scalar
+        # chain adds 110 plain temps including addressing and buffer access.
+        shader = """#version 450
+layout(local_size_x=1) in;
+layout(std430,binding=0) buffer Data { float value; };
+void main() {
+    float a[%d];
+    uint i = gl_GlobalInvocationID.x & 1023u;
+    a[i] = value;
+    a[i + 1u] = -value;
+    precise float x = a[i + (i & 1u)];
+""" + "    x = sin(x) + x;\n" * 100 + "    value = x;\n}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "test.glsl"
+            env = os.environ.copy()
+            env.pop("O2N_UAM_OLD_BARS", None)
+            for size in (65362, 65363, 65536):
+                src.write_text(shader % size, encoding="ascii")
+                dst = Path(tmp) / ("%d.dksh" % size)
+                result = subprocess.run([str(UAM), "-s", "comp", "-o", str(dst), str(src)],
+                                        env=env, capture_output=True, text=True, timeout=60)
+                if size == 65536:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("before merge: 65646, after merge: 65539", result.stderr)
+                    self.assertIn("TGSI indexes at most 65472 and 32767", result.stderr)
+                    self.assertFalse(dst.exists())
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(dst.read_bytes().startswith(b"DKSH"))
+                if size == 65362:
+                    self.assertNotIn("before merge", result.stderr)
+                    self.assertEqual(hashlib.sha256(dst.read_bytes()).hexdigest(),
+                                     "ec3a99b317c548ffe31dfa56ad63fb99a0087aed31b88d6685deab5ffd966f5f")
+                    legacy = Path(tmp) / "legacy.dksh"
+                    old = subprocess.run([str(UAM), "-s", "comp", "-o", str(legacy), str(src)],
+                                         env=dict(env, O2N_UAM_OLD_BARS="1"),
+                                         capture_output=True, text=True, timeout=60)
+                    self.assertEqual(old.returncode, 0, old.stderr)
+                    self.assertEqual(hashlib.sha256(legacy.read_bytes()).hexdigest(),
+                                     "61c0d6aa8e6d30c135bdafa9232aa1887ef44b03e326990519f3547f5ff78c97")
+                else:
+                    self.assertIn("before merge: 65473, after merge: 65366", result.stderr)
 
     @unittest.skipUnless(UAM.is_file(), "build uam to check its source ID")
     def test_uam_source_id_matches_changes(self):

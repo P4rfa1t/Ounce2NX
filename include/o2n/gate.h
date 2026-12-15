@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "o2n/cpuload.h"
+#include "o2n/membudget.h"
 
 #define O2N_GATE_MAX_MODULES 16
 #define O2N_GATE_MAX_HIDDEN (O2N_GATE_MAX_MODULES + 3)
@@ -97,6 +98,7 @@ typedef struct {
     uint64_t lazy_heap;   /* heap size the reported memory totals allow */
     uint64_t lazy_used7;  /* UsedMemorySize when lazy memory started, + headroom */
     uint64_t lazy_used22; /* UsedNonSystemMemorySize likewise */
+    uint64_t memory_budget, memory_budget_shadow; /* bytes, zero disables each limit */
 
     int svc_trace; /* O2nTraceMode */
     int ipc_trace; /* O2nTraceMode */
@@ -137,6 +139,20 @@ void o2n_gate_reset(void);
 void o2n_gate_note_thread(uint32_t handle);
 /* Copies up to max handles to out; returns how many. */
 uint32_t o2n_gate_threads(uint32_t *out, uint32_t max);
+bool o2n_gate_thread_unstarted(uint32_t handle);
+/* The game's requested priority, independent of kernel inheritance. Unknown is -1. */
+int32_t o2n_gate_own_priority(uint64_t *tid);
+
+/* Under the pause lock. Resume every stopped handle even on failure.
+   Only a restore may run on a game thread and leave that caller running. */
+uint32_t o2n_gate_pause_threads(const uint32_t *handles, uint32_t count, bool allow_self,
+                                uint32_t *stopped, uint32_t *n);
+
+/* A recent GPU event read can shorten the presenting thread's next short sleep. */
+#define O2N_EVENT_SLEEP_MAX_NS 2000000ull
+#define O2N_EVENT_SLEEP_STEP_NS 100000ull
+void o2n_gate_event_read(volatile uint32_t *p, uint32_t value, bool flush);
+
 /* "WaitSynchronization" etc., or "?" */
 const char *o2n_gate_svc_name(uint32_t n);
 
@@ -194,6 +210,7 @@ typedef struct {
     uint64_t oom_failed;   /* maps that still failed after those waits */
     uint32_t first_rc;     /* result of the first failed map */
     uint32_t pending;      /* a map failed and no map has succeeded since */
+    O2nBudgetStats budget;
 } O2nGatePhys;
 extern O2nGatePhys g_o2n_gate_phys;
 /* Kernel backing of a physical mapping, without the gate's logical overlay. */

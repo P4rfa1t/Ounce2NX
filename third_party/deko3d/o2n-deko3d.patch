@@ -15,7 +15,7 @@
  		m_ctrlChunkFree = m_ctrlChunkCur;
  		m_ctrlChunkCur = nullptr;
  	}
-@@ -365,1 +371,24 @@
+@@ -365,1 +371,70 @@
  }
 +
 +extern "C" void o2n_dk_flush_graphics_image_stores(DkCmdBuf obj)
@@ -39,4 +39,50 @@
 +	w.reserveAdd(MakeIncreasingCmd(Subchannel3D, colorTarget0,
 +		0u, 0u, 64u, 0u, 0u, 0u, 1u, 0u, 0u),
 +		MakeInlineCmd(Subchannel3D, colorTargetSelect, 1));
++}
++
++// Ounce2NX: the 3D engine's render enable (SetRenderEnableA-C, methods
++// 0x1550-0x1558), which deko3d has no call for: NVN's conditional rendering.
++// mode: 0 never, 1 always, 2 if the value at iova is not zero, 3 if the
++// 64-bit values at iova and iova + 16 are equal, 4 if they differ. Draws and
++// clears follow it; compute and the copy engine do not.
++extern "C" void o2n_dkCmdBufSetRenderEnable(DkCmdBuf obj, uint32_t mode, DkGpuAddr iova)
++{
++	DK_ENTRYPOINT(obj);
++	CmdBufWriter w{obj};
++	w.reserve(4);
++	w << MakeIncreasingCmd(Subchannel3D, 0x1550/4, uint32_t(iova >> 32), uint32_t(iova), mode);
++}
++
++// Ounce2NX: a wait between the 3D engine and the copy engine, which run
++// beside each other in one channel; a barrier orders the 3D and compute
++// work only. sem: 16 bytes of GPU memory (word 0 the 3D side's semaphore,
++// word 1 the copy side's, words 2-3 scratch); payload grows with each call.
++// to_copy: the 3D engine releases word 0 once its earlier work is done (the
++// nvc0 fence: QUERY_GET with fence, short and unit all), and the host waits
++// for it (semaphore acquire, greater or equal, with yield) before the
++// methods after it. Otherwise the copy engine copies 4 scratch bytes with a
++// non-pipelined launch (after its earlier copies), flushes and releases word
++// 1 (one-word semaphore), and the host waits for that.
++extern "C" void o2n_dkCmdBufEngineSync(DkCmdBuf obj, DkGpuAddr sem, uint32_t payload, bool to_copy)
++{
++	DK_ENTRYPOINT(obj);
++	CmdBufWriter w{obj};
++	if (to_copy)
++	{
++		w.reserve(10);
++		w << MakeIncreasingCmd(Subchannel3D, 0x1b00/4, uint32_t(sem >> 32), uint32_t(sem), payload,
++			0x1000f010);
++		w << MakeIncreasingCmd(Subchannel3D, 0x0010/4, uint32_t(sem >> 32), uint32_t(sem), payload,
++			0x1004);
++		return;
++	}
++	const DkGpuAddr s = sem + 4, in = sem + 8, out = sem + 12;
++	w.reserve(20);
++	w << MakeIncreasingCmd(SubchannelCopy, 0x0400/4, uint32_t(in >> 32), uint32_t(in),
++		uint32_t(out >> 32), uint32_t(out), 4, 4, 4, 1);
++	w << MakeIncreasingCmd(SubchannelCopy, 0x0240/4, uint32_t(s >> 32), uint32_t(s), payload);
++	w << MakeIncreasingCmd(SubchannelCopy, 0x0300/4, 0x18e);
++	w << MakeIncreasingCmd(Subchannel3D, 0x0010/4, uint32_t(s >> 32), uint32_t(s), payload,
++		0x1004);
 +}

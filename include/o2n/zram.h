@@ -4,13 +4,17 @@
 
 #define O2N_ZRAM_CAP (192ull << 20)
 #define O2N_ZRAM_SLAB (256u << 10)
+#define O2N_ZRAM_UNIT 1024u
+#define O2N_ZRAM_UNITS (O2N_ZRAM_SLAB / O2N_ZRAM_UNIT)
+#define O2N_ZRAM_SPARES 2u
 #define O2N_ZRAM_LIMIT (48u << 10)
 #define O2N_ZRAM_MAX (1u << 20) /* GB_MAX_ALIAS / 64 KiB */
 
 typedef struct {
-    uint16_t slot, bytes;
-    uint16_t tag; /* cooldown deadline when resident, checksum when compressed */
-    uint8_t heat, flags;
+    uint16_t slab : 10, heat : 6;
+    uint16_t bytes;
+    uint16_t tag; /* tracking time or cooldown deadline when resident, checksum when compressed */
+    uint8_t offset, flags;
 } O2nZramPage;
 
 #ifdef __cplusplus
@@ -26,25 +30,178 @@ typedef struct {
 
 typedef bool (*O2nZramExpired)(uint64_t deadline);
 
+#define O2N_ZRAM_PRESSURE (48ull << 20)
+#define O2N_ZRAM_ATTEMPTS 8u
+#define O2N_ZRAM_SLABS (O2N_ZRAM_CAP / O2N_ZRAM_SLAB)
+#define O2N_ZRAM_GROUP 1024u
+#define O2N_ZRAM_RECENT 4096u
+#define O2N_ZERO_REGION_SHIFT 24u
+#define O2N_ZERO_REGIONS 4096u
+
+static inline unsigned o2n_zram_attempts(uint64_t left)
+{
+    return left < (24ull << 20) ? O2N_ZRAM_ATTEMPTS : left < O2N_ZRAM_PRESSURE ? 6 : 2;
+}
+
+/* One decision per region per pass. Only completed reads train the next
+   interval. A hit anywhere in the region cancels the entire miss streak. */
+typedef struct {
+    uint64_t mapping;
+    uint32_t pass;
+    uint8_t delay, remaining;
+    bool skip : 1, sampled : 1, hit : 1;
+} O2nZeroRegion;
+
+static inline bool o2n_zero_skip(O2nZeroRegion *r, uint32_t pass, uint64_t mapping, bool urgent)
+{
+    if (r->mapping != mapping) {
+        r->mapping = mapping;
+        r->delay = r->remaining = 0;
+        r->skip = r->sampled = r->hit = false;
+    }
+    if (r->pass != pass) {
+        r->pass = pass;
+        r->sampled = r->hit = false;
+        r->skip = r->remaining && !urgent;
+        r->remaining -= r->skip;
+    }
+    return r->skip && !urgent;
+}
+
+static inline void o2n_zero_sample(O2nZeroRegion *r, bool hit)
+{
+    if (hit) {
+        r->hit = true;
+        r->delay = r->remaining = 0;
+    } else if (!r->hit && !r->sampled) {
+        r->delay = r->delay >= 16 ? 16 : r->delay ? 2 * r->delay : 2;
+        r->remaining = r->delay;
+    }
+    r->sampled = true;
+}
+
+/* Supervisor only. A chunk observed resident shortly after a successful
+   zero return was remapped by a fault or an explicit backing request. */
+typedef struct {
+    uint32_t chunk;
+    uint16_t stamp;
+    uint8_t heat;
+    bool pending;
+} O2nZeroHeat;
+
+static inline void o2n_zero_return(O2nZeroHeat *h, uint32_t chunk, uint16_t now)
+{
+    if (h->chunk != chunk) {
+        h->heat = 0;
+    }
+    h->chunk = chunk;
+    h->stamp = now;
+    h->pending = true;
+}
+
+static inline bool o2n_zero_cooling(O2nZeroHeat *h, uint32_t chunk, uint16_t now)
+{
+    if (h->chunk != chunk) {
+        return false;
+    }
+    if (h->pending) {
+        h->pending = false;
+        if ((uint16_t)(now - h->stamp) > 30) {
+            h->heat = 0;
+            return false;
+        }
+        if (h->heat < 5) {
+            h->heat++;
+        }
+        h->stamp = now;
+    }
+    return h->heat && (uint16_t)(now - h->stamp) < (15u << h->heat);
+}
+
+/* Physical owner protects the FIFO, slots and staging cache. Page numbers
+   in the FIFO and request are one-based. Non-RAM slab numbers encode the
+   card slot, keeping the alias page table at eight bytes per chunk. */
+#define O2N_CARD_SLOTS ((1024u << 20) / O2N_ZRAM_LIMIT)
+#define O2N_CARD_STAGES 4u
+
+typedef struct {
+    uint32_t prev, next;
+} O2nCardLink;
+
+typedef struct {
+    uint32_t request, first, last, free_slot, capacity;
+    O2nCardLink *links;
+    uint32_t crc_or_next[O2N_CARD_SLOTS];
+    uint32_t staged[O2N_CARD_STAGES], victim;
+    uint8_t cache[O2N_CARD_STAGES][O2N_ZRAM_LIMIT];
+    uint64_t spilled_chunks, staged_back, card_bytes, card_io_errors;
+    bool disabled;
+
+    /* One supervisor transaction. Release invalidates active even if the
+       same page and slot are reused before completion. */
+    uint32_t active, slot, bytes, crc;
+    bool reading;
+    uint8_t buffer[O2N_ZRAM_LIMIT];
+} O2nZramCard;
+
 typedef struct {
     uint64_t base, arena;
+    O2nZramCard *card;
     uint32_t count;
     bool disabled;
     O2nZramPage *pages;
-    uint64_t used[O2N_ZRAM_CAP / O2N_ZRAM_SLAB];
-    uint8_t mapped[O2N_ZRAM_CAP / O2N_ZRAM_SLAB];
+    uint64_t bitmap[O2N_ZRAM_SLABS][O2N_ZRAM_UNITS / 64];
+    uint16_t used[O2N_ZRAM_SLABS];
+    uint8_t mapped[O2N_ZRAM_SLABS];
+    unsigned spares, freed_chunks;
+    uint64_t slab_denied, slab_errors;
     uint64_t chunks, payload, slabs, faults, skips, races, failures;
     uint64_t repeats, cooldown_hits, compacted_slabs, moved_chunks, compacted_bytes;
-    /* A bounded, resumable owner search. Entries are revalidated before use. */
-    uint32_t cursor, owners[31], first_page, last_page;
-    uint64_t covered;
+    uint16_t (*seconds)(void);
+    uint64_t age_skips, fast_refaults_5s, fast_refaults_30s;
+    /* Recent compression times are advisory. Collisions drop samples. */
+    struct {
+        uint32_t index;
+        uint16_t stamp;
+    } recent[O2N_ZRAM_RECENT];
+    /* Logical map changes can leave identical QueryMemory boundaries. */
+    uint32_t generation[O2N_ZERO_REGIONS];
+    /* One bit per 64 MiB of alias per slab, plus inclusive page bounds. */
+    uint64_t groups[O2N_ZRAM_SLABS][O2N_ZRAM_MAX / O2N_ZRAM_GROUP / 64];
+    uint32_t first[O2N_ZRAM_SLABS], last[O2N_ZRAM_SLABS];
+    uint32_t cursor, owners[O2N_ZRAM_UNITS];
+    uint32_t covered;
     uint16_t source, next_source, found;
     bool scanning;
     O2nCommitMapFn map, unmap;
 } O2nZram;
 
+/* Only published unmaps can fund growth below the normal fault reserve.
+   Leave at least one whole chunk free. The spare itself is immediately
+   releasable if a fault needs more. */
+static inline bool o2n_zram_slab_fits(const O2nZram *z, uint64_t available)
+{
+    return o2n_gb_phys_fits(available, O2N_ZRAM_SLAB) ||
+           (z->freed_chunks > O2N_ZRAM_SLAB / O2N_GB_CHUNK &&
+            available >= O2N_GB_CHUNK + O2N_ZRAM_SLAB);
+}
+
+/* Physical owner required. Release one spare for a failed fault map. */
+void o2n_zram_trim(O2nZram *z);
+
 /* Physical owner required, compaction is never called by the fault path. */
 O2nZramStats o2n_zram_stats(const O2nZram *z);
+static inline bool o2n_zram_should_compact(const O2nZram *z, uint64_t available)
+{
+    if (available >= (160ull << 20) || z->slabs < (z->spares + 2) * O2N_ZRAM_SLAB) {
+        return false;
+    }
+    O2nZramStats stats = o2n_zram_stats(z);
+    /* Spare slabs are deliberately empty, not fragmented. */
+    return (available < (80ull << 20) && stats.sparse50) || stats.sparse50 >= 2 ||
+           stats.holes >= (1ull << 20) + z->spares * O2N_ZRAM_SLAB;
+}
+
 uint64_t o2n_zram_compact(O2nZram *z, unsigned limit, O2nZramExpired expired, uint64_t deadline);
 bool o2n_zram_pinned(O2nZram *z, uint64_t addr);
 
@@ -56,6 +213,7 @@ void o2n_zram_track(O2nZram *z, uint64_t addr, uint64_t size);
 void o2n_zram_pin(O2nZram *z, uint64_t addr, uint64_t size);
 void o2n_zram_remove(O2nZram *z, uint64_t addr, uint64_t size);
 bool o2n_zram_out(O2nZram *z, uint64_t addr);
+bool o2n_zram_mature(O2nZram *z, uint64_t addr, uint16_t now, bool urgent);
 bool o2n_zram_eligible(O2nZram *z, uint64_t addr, uint16_t now);
 uint32_t o2n_zram_restore(O2nZram *z, uint64_t addr, uint16_t now, bool fault);
 O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t addr,
@@ -64,9 +222,24 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t addr,
 uint32_t o2n_zram_back(O2nZram *z, O2nGiveback *g, uint64_t addr, uint64_t size,
                        uint32_t (*back)(uint64_t, bool));
 
+/* Init before game entry with zeroed card and count links. Begin and finish
+   under the physical owner. Only the supervisor touches buffer during I/O. */
+void o2n_zram_card_init(O2nZram *z, O2nZramCard *card, O2nCardLink *links, uint32_t mib);
+bool o2n_zram_card_request(O2nZram *z, uint64_t addr);
+bool o2n_zram_card_begin(O2nZram *z, bool spill);
+uint32_t o2n_zram_card_crc(const uint8_t *data, uint32_t bytes);
+void o2n_zram_card_finish(O2nZram *z, bool ok, uint32_t crc);
+
 /* Switch adapters. */
 bool o2n_zram_boot(void);
 uint32_t o2n_zram_before(uint64_t addr, uint64_t size);
+
+static inline void o2n_zram_pool_request(uint32_t rc, uint32_t *want)
+{
+    if (o2n_commit_rc_waits(rc)) {
+        __atomic_store_n(want, 1, __ATOMIC_RELEASE);
+    }
+}
 
 /* A pool may cover several compressed chunks. Retry the whole pin after
    releasing the physical owner. Already restored chunks are no longer out.

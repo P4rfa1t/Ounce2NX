@@ -1,0 +1,107 @@
+/* Link with src/common/{config,util,patch,peek,log,upscale,bisect}.c.
+   Pass a temporary game.ini path as the sole argument. */
+#include <assert.h>
+#include <stdio.h>
+
+#include "o2n/commit.h"
+#include "o2n/config.h"
+#include "o2n/reclaim.h"
+
+#define MIB (1ull << 20)
+
+static O2nGameInfo game;
+
+static void parse(const char *path, const char *lines, uint32_t bad)
+{
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    assert(fputs("title_id = 1\n", f) >= 0);
+    assert(fputs(lines, f) >= 0);
+    assert(fclose(f) == 0);
+    assert(o2n_game_info_load(&game, path));
+    assert(game.resilience_bad_line == bad);
+}
+
+static void check_config(const char *path)
+{
+    parse(path, "", 0);
+    assert(!game.memory_reserve_mib && !game.memory_oom_wait_s);
+    assert(!game.gpu_pool_share_kib && !game.tex_bind_convert);
+    parse(path, "memory_reserve_mib=256\nmemory_oom_wait=120\ngpu_pool_share_kib=4096\n"
+                "tex_bind_convert=on\nmemory_budget=1024\nmemory_budget_shadow=512\n", 0);
+    assert(game.memory_reserve_mib == 256 && game.memory_oom_wait_s == 120);
+    assert(game.gpu_pool_share_kib == 4096 && game.tex_bind_convert);
+    assert(game.memory_budget_mib == 1024 && game.memory_budget_shadow_mib == 512);
+    parse(path, "gpu_pool_share_kib=128\ntex_bind_convert=1\n", 0);
+    assert(game.gpu_pool_share_kib == 128 && game.tex_bind_convert);
+    parse(path, "memory_reserve_mib=0\nmemory_oom_wait=0\ngpu_pool_share_kib=0\n"
+                "tex_bind_convert=off\n", 0);
+    assert(!game.memory_reserve_mib && !game.memory_oom_wait_s);
+    assert(!game.gpu_pool_share_kib && !game.tex_bind_convert);
+    parse(path, "memory_reserve_mib=257\n", 2);
+    parse(path, "memory_oom_wait=121\n", 2);
+    parse(path, "memory_oom_wait=-1\n", 2);
+    parse(path, "gpu_pool_share_kib=64\n", 2);
+    parse(path, "gpu_pool_share_kib=384\n", 2);
+    parse(path, "gpu_pool_share_kib=8192\n", 2);
+    parse(path, "tex_bind_convert=maybe\nmemory_reserve_mib=300\n", 2);
+}
+
+static void check_reserve(void)
+{
+    assert(!o2n_reserve_urgent(false, 32 * MIB));
+    assert(o2n_reserve_urgent(false, 32 * MIB - 1));
+    assert(o2n_reserve_urgent(true, 1024 * MIB));
+    O2nReserve r = {0};
+    const uint64_t mark = 512 * MIB;
+    assert(!o2n_reserve_take(&r, 1024 * MIB, mark, 0, 1));
+    assert(!o2n_reserve_give(&r, 0));
+    r.target = 40 * MIB;
+    assert(!o2n_reserve_take(&r, 616 * MIB, mark, 0, 0));
+    assert(!o2n_reserve_take(&r, 616 * MIB - 1, mark, 0, 1));
+    uint64_t n = o2n_reserve_take(&r, 616 * MIB, mark, 0, 1);
+    assert(n == r.target && !r.held);
+    o2n_reserve_publish(&r, n, 0);
+    assert(!o2n_reserve_take(&r, 616 * MIB, mark, 1, 1));
+    assert(o2n_reserve_give(&r, 17 * MIB + 1) == 17 * MIB + 4096);
+    n = o2n_reserve_give(&r, 1);
+    assert(n == 16 * MIB);
+    o2n_reserve_publish(&r, r.held - n, 100);
+    assert(!o2n_reserve_take(&r, 592 * MIB, mark, 10099, 1));
+    assert(o2n_reserve_take(&r, 592 * MIB, mark, 10100, 1) == n);
+    o2n_reserve_publish(&r, r.held - o2n_reserve_give(&r, 0), 10100);
+    assert(o2n_reserve_give(&r, UINT64_MAX) == 8 * MIB);
+    o2n_reserve_publish(&r, 0, 10101);
+    assert(!o2n_reserve_take(&r, 616 * MIB, mark, 20100, 2));
+    n = o2n_reserve_take(&r, 616 * MIB, mark, 20101, 2);
+    o2n_reserve_publish(&r, n, 20101);
+    assert(r.held == r.target && r.acquisitions == 2 && r.releases == 3);
+}
+
+static void check_aside(void)
+{
+    O2nCommit c = {0};
+    assert(offsetof(O2nCommit, oom_aside) == 0x864);
+    assert(offsetof(O2nCommit, sup_tls) == 0x10b8);
+    assert(O2N_COMMIT_ASIDE == 0xfffeu && !o2n_commit_rc_waits(O2N_COMMIT_ASIDE));
+    assert(o2n_commit_rc_waits(O2N_COMMIT_RC_LIMIT));
+    assert(o2n_commit_rc_waits(O2N_COMMIT_RC_NOMEM));
+    o2n_commit_wait_setup(&c, 0, 7);
+    assert(!c.oom_aside && o2n_commit_tries(&c, 8) == O2N_COMMIT_OOM_TRIES);
+    o2n_commit_wait_setup(&c, 120, 7);
+    assert(c.oom_aside && o2n_commit_tries(&c, 8) == 24000);
+    assert(o2n_commit_tries(&c, 7) == O2N_COMMIT_OOM_TRIES);
+    o2n_commit_arm_aside(&c, false);
+    assert(!c.oom_aside && c.oom_tries == 24000);
+    o2n_commit_arm_aside(&c, true);
+    assert(c.oom_aside == 1);
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    check_config(argv[1]);
+    check_reserve();
+    check_aside();
+    return 0;
+}

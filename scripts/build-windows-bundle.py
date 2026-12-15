@@ -69,7 +69,7 @@ def bundle_python(payload):
     return python
 
 
-def build(toolkit_dir, out):
+def build(toolkit_dir, out, source_tree=None):
     commit = git("rev-parse", "HEAD")
     repo = os.environ.get("O2N_WINDOWS_REPO") or os.environ.get("GITHUB_REPOSITORY")
     if not repo:
@@ -79,7 +79,14 @@ def build(toolkit_dir, out):
         raise ValueError("set O2N_WINDOWS_REPO to the GitHub owner/repo")
     owner, name = repo.split("/")
     ref = os.environ.get("O2N_WINDOWS_REF") or os.environ.get("GITHUB_REF_NAME") or commit
-    if git("status", "--porcelain", "--untracked-files=no"):
+    if source_tree:
+        if not re.fullmatch("[0-9a-f]{40}", source_tree) or git("cat-file", "-t", source_tree) != "tree":
+            raise ValueError("--source-tree requires a Git tree ID")
+        print(f"build-windows-bundle: local source tree {source_tree} based on {commit}")
+        # Use a separate checkout for each local snapshot, even at the same HEAD.
+        base_commit = commit
+        commit = source_tree
+    elif git("status", "--porcelain", "--untracked-files=no"):
         print(f"build-windows-bundle: source.zip contains commit {commit[:12]}", file=sys.stderr)
 
     tk = toolkit_dir / TOOLKIT
@@ -118,24 +125,33 @@ def build(toolkit_dir, out):
         exe = gui / "ounce2nx-gui.exe"
         if "sdl2.dll" in o2n_pe.imports(exe):
             raise ValueError("build the GUI with O2N_GUI_SYSTEM_SDL2=OFF for the portable bundle")
-        shutil.copyfile(exe, app / exe.name)
+        shutil.copy2(exe, app / exe.name)
         shutil.copytree(gui / "resources", app / "resources", ignore=shutil.ignore_patterns("licenses"))
         (app / "engine").mkdir()
-        shutil.copyfile(gui / "engine/o2n_fetch.py", app / "engine/o2n_fetch.py")
+        for script in ("o2n_fetch.py", "o2n_engine.py"):
+            shutil.copy2(ROOT / "tools/engine" / script, app / "engine" / script)
 
         python = bundle_python(payload)
         subprocess.run([sys.executable, "-I", ROOT / "scripts/collect-licenses.py",
                         "gui", "tools", "windows-mingw", "bundled-sdl2", "windows-switch-tools",
-                        "windows-mtp", "windows-bundle", "--python-dir", python,
+                        "windows-mtp", "windows-bundle",
+                        *(["ooz"] if "external/bin/o2n_ooz.dll" in manifest["files"] else []),
+                        "--python-dir", python,
                         "--out", app / "resources/licenses"], check=True)
         o2n_pe.validate(o2n_pe.tree_files(root), (python.relative_to(root).as_posix(),))
 
         git("archive", "--format=zip", f"--prefix={name}-{commit}/",
             "-o", str(payload / "source.zip"), commit)
-        shutil.copyfile(tk, payload / tk.name)
+        if source_tree:
+            # git archive only supplies the installer identity for commit objects.
+            with zipfile.ZipFile(payload / "source.zip", "a") as archive:
+                archive.comment = source_tree.encode("ascii")
+        shutil.copy2(tk, payload / tk.name)
         shutil.copyfile(source, payload / source.name)
         doc = {"owner": owner, "repo": name, "ref": ref, "commit": commit,
                "python": PY_NAME + "-win-x64"}
+        if source_tree:
+            doc.update(source_tree=source_tree, base_commit=base_commit)
         for key, filename in (("source", "source.zip"), ("toolkit", tk.name),
                               ("hacbrewpack_source", source.name)):
             doc[key] = filename
@@ -166,11 +182,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--toolkit", type=Path, default=ROOT / "dist")
     parser.add_argument("--out", type=Path, default=ROOT / "out")
+    parser.add_argument("--source-tree", help="local builds only: use the same git write-tree ID as toolkit --commit")
     args = parser.parse_args()
     if os.name != "nt" or platform.machine().lower() not in {"amd64", "x86_64"}:
         parser.error("build on Windows x86_64")
     try:
-        build(args.toolkit.resolve(), args.out.resolve())
+        build(args.toolkit.resolve(), args.out.resolve(), args.source_tree)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError, zipfile.BadZipFile) as e:
         sys.exit(f"build-windows-bundle: {e}")
 

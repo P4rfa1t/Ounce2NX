@@ -18,8 +18,8 @@
  *
  * romfs_io.c (game threads, GAME_THREAD_OBJS): a Read of the game's IStorage
  * copies metadata and padding from memory and reads file data with raw
- * IFile::Read requests on those file objects. Packed reads can reuse
- * a fixed read-ahead window for sequential requests in one chunk.
+ * IFile::Read requests on those file objects. Packed and loose reads share
+ * fixed read-ahead windows, each confined to one file part.
  * A file opened when first read is opened and closed with raw
  * IFileSystem::OpenFile and domain Close requests. No libnx or libc call is
  * made there.

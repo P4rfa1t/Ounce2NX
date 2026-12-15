@@ -14,6 +14,13 @@
    then gets the real heap. */
 bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift);
 
+/* Exercise the wait trampoline before enabling it on game threads. */
+bool o2n_commit_wait_boot(uint32_t seconds);
+
+/* Private tail of the hidden zram range, allocated on demand. */
+uint64_t o2n_reclaim_reserve_target(void);
+void o2n_reclaim_reserve_setup(uint64_t base);
+
 /* One status line (and, if final, the faulting pcs). Nothing if lazy memory
    is off. */
 void o2n_commit_log_status(bool final);

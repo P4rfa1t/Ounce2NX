@@ -386,6 +386,18 @@ typedef struct {
     O2nMemoryMode memory;
     uint32_t lazy_heap_mib;  /* O2N_LAZY_HEAP_MIB_MIN..MAX */
     uint32_t lazy_chunk_kib; /* a power of two, 4..2048 */
+    /* memory_budget and memory_budget_shadow in MiB (0 disables, 512..16384).
+       Only memory_budget changes lazy GetInfo answers. */
+    uint32_t memory_budget_mib;
+    uint32_t memory_budget_shadow_mib;
+    uint32_t memory_budget_bad_line;
+    uint32_t memory_pack_card_mib;   /* 0..1024, zero disables SD spill */
+    uint32_t memory_pack_card_below; /* 0..512 MiB, default 128 */
+    uint32_t memory_reserve_mib; /* 0..256, held only after the first frame */
+    uint32_t memory_oom_wait_s;  /* 0: original exception path, 1..120: wait outside */
+    uint32_t gpu_pool_share_kib; /* 0 or a power of two in 128..4096 */
+    bool tex_bind_convert;
+    uint32_t resilience_bad_line;
     /* The first line of a key the runtime no longer takes (1-based, 0 if
        none) and which key it is (o2n_config_gone names it and says why):
        the boot refuses it. */

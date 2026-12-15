@@ -98,6 +98,9 @@ extern const uint32_t g_o2n_gfx_hook_count;
    stuck: this and every later call fail with a timeout result instead of
    blocking. */
 uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeout_ms);
+/* Configure before launch. Restore the game's own priority by default. */
+void o2n_gfx_set_caller_priority(bool own);
+
 /* o2n_gfx_call(O2N_GFX_OP_RUN, fn, ctx). ctx must stay valid until it
    returns; after a timeout the service thread may still use it. */
 uint32_t o2n_gfx_run(O2nGfxFn fn, void *ctx, uint32_t timeout_ms);
@@ -156,6 +159,9 @@ bool o2n_nvn_native_image_initialize(struct NvnNativeImage *image,
 void o2n_nvn_native_image_finalize(struct NvnNativeImage *image);
 bool o2n_nvn_texture_initialize_from_native_image(struct NvnTex *tex,
                                                   struct NvnNativeImage *image);
+/* Opt-in pool sharing and texture conversion, configured before entry. */
+void o2n_nvn_set_pool_share_kib(uint32_t kib);
+void o2n_nvn_set_tex_bind_convert(bool on);
 /* The game's folder on the card (for the shader pack); boot, before entry. */
 void o2n_nvn_set_game_dir(const char *dir);
 /* Launcher thread, once per run after selecting the log directory and at stop. */

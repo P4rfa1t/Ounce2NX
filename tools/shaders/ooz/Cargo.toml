@@ -1,0 +1,11 @@
+[package]
+name = "o2n_ooz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+oozextract = "=0.5.7"

@@ -151,6 +151,9 @@ PARTS = [
       "mbedtls-gpl-2.0.txt": MBED + "gpl-2.0.txt"},
      "hacBrewPack is built against this release, not against the Apache-2.0-only Mbed TLS 2.6.1 "
      "in its own checkout (scripts/build-hacbrewpack.sh); it is in the same source zip."),
+    ("oozextract and Rust dependencies", "0.5.7", "MIT, Zlib, Unicode-3.0",
+     "https://github.com/lvlvllvlvllvlvl/oozextract", ("ooz",),
+     {"ooz.txt": LIC + "ooz.txt"}, "Optional Windows o2n_ooz.dll decoder."),
     ("ZBIC host decoder", "third_party/zbic/PROVENANCE.md", "GPL-2.0",
      "https://github.com/kinnay/zbic", ("tools", "zbic"),
      {"zbic.txt": "third_party/zbic/LICENSE"},
@@ -243,7 +246,7 @@ PARTS = [
 ]
 
 BUILDS = ("settings", "runtime", "tools", "gui", "appimage", "zbic", "windows-mingw", "bundled-sdl2",
-          "windows-switch-tools", "windows-mtp", "windows-bundle")
+          "windows-switch-tools", "windows-mtp", "windows-bundle", "ooz")
 
 # The libraries the runtime links (app/build/game/o2n-game.map): each one a
 # part above.

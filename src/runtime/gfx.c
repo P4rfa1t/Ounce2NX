@@ -1,4 +1,10 @@
 #include "o2n/gfx.h"
+
+typedef struct {
+    int32_t before, target;
+} CallerBoost;
+
+#ifndef O2N_THREAD_TEST
 #include "o2n/s2only.h"
 
 #include <switch/types.h>
@@ -63,13 +69,10 @@ static bool stuck(void)
     return __atomic_load_n(&g_stuck, __ATOMIC_ACQUIRE);
 }
 
-static int32_t boost_caller(void);
+static CallerBoost boost_caller(void);
 
-/* lock() for the mailbox: gives up (false) once presenting is stuck. A
-   caller that has to wait for it waits one priority step up, like one that
-   waits for the answer (boost_caller); *boosted gets the priority to put
-   back, or stays -1. */
-static bool lock_mailbox(uint32_t *l, int32_t *boosted)
+/* Boost once across contention for the mailbox and the service reply. */
+static bool lock_mailbox(uint32_t *l, CallerBoost *boosted)
 {
     for (;;) {
         if (stuck()) {
@@ -80,7 +83,7 @@ static bool lock_mailbox(uint32_t *l, int32_t *boosted)
                                         __ATOMIC_RELAXED)) {
             return true;
         }
-        if (*boosted < 0) {
+        if (boosted->before < 0) {
             *boosted = boost_caller();
         }
         wait_while(l, 1);
@@ -133,36 +136,84 @@ static void ring_bell(void)
  * priority step higher: its wake-up preempts such a thread, and back at its
  * own priority while running it keeps the core (a running thread whose
  * priority changes stays at the front of its queue, KPriorityQueue::
- * ChangePriority). Its priority is put back only if nothing changed it
- * meanwhile. Returns the priority to put back, or -1.
+ * ChangePriority). The kernel reports the effective priority, which
+ * can be inherited. Restore the game's requested priority when known.
  */
-static int32_t boost_caller(void)
+#endif
+static bool g_own_prio = true;
+
+void o2n_gfx_set_caller_priority(bool own)
+{
+    g_own_prio = own;
+}
+
+static int32_t wait_floor(void)
+{
+    return g_o2n_gate.main_prio > 1 ? g_o2n_gate.main_prio - 1 : INT32_MAX;
+}
+
+static CallerBoost boost_to(int32_t floor)
 {
     static bool told;
     s32 prio = -1;
     if (R_FAILED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE)) || prio <= 0) {
-        return -1;
+        return (CallerBoost){-1, -1};
     }
-    Result rc = svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)(prio - 1));
+    s32 to = prio - 1 < floor ? prio - 1 : floor;
+    Result rc = svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)to);
     if (R_FAILED(rc)) {
         if (!__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) {
             O2N_INFO("gfx: a caller waiting for the service thread keeps priority %d (raising it "
                      "failed: 0x%x)", (int)prio, (unsigned)rc);
         }
-        return -1;
+        return (CallerBoost){-1, -1};
     }
-    return prio;
+    return (CallerBoost){prio, to};
 }
 
-static void unboost_caller(int32_t prio)
+static CallerBoost boost_caller(void)
 {
+    return boost_to(g_own_prio && o2n_gate_own_priority(NULL) >= 0 ? wait_floor() : INT32_MAX);
+}
+
+/* Raise low-priority workers before they can hold up mailbox waiters. */
+static CallerBoost boost_low(void)
+{
+    if (!g_own_prio || g_o2n_gate.main_prio <= 1) {
+        return (CallerBoost){-1, -1};
+    }
+    int32_t own = o2n_gate_own_priority(NULL);
+    return own > g_o2n_gate.main_prio + 1
+               ? boost_to(wait_floor()) : (CallerBoost){-1, -1};
+}
+
+static void unboost_caller(CallerBoost boost)
+{
+    int32_t prio = boost.before;
+    if (prio < 0) {
+        return;
+    }
+    int32_t own = g_own_prio ? o2n_gate_own_priority(NULL) : -1;
+    if (own >= 0) {
+        /* A game SetThreadPriority may race the restore. Bound the retries. */
+        for (unsigned i = 0; own >= 0 && i < 4; i++) {
+            svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)own);
+            int32_t again = o2n_gate_own_priority(NULL);
+            if (again == own) {
+                break;
+            }
+            own = again;
+        }
+        return;
+    }
+    /* The handle may have closed during the wait. Undo only our exact boost. */
     s32 now = -1;
-    if (prio >= 0 && R_SUCCEEDED(svcGetThreadPriority(&now, CUR_THREAD_HANDLE)) &&
-        now == prio - 1) {
+    if (R_SUCCEEDED(svcGetThreadPriority(&now, CUR_THREAD_HANDLE)) && now == boost.target) {
         svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)prio);
     }
 }
 
+#ifndef O2N_THREAD_TEST
 /* A call that takes longer than this is logged (SLOW_CALL_LINES at most):
    the wait for the mailbox and for the answer, to tell a busy service
    thread from a caller that did not get its core back. */
@@ -184,7 +235,7 @@ static void note_slow_call(uint32_t op, u64 t0, u64 t_locked, u64 t_done, int32_
              "answer (operation %u, thread %lu, priority %d%s)",
              (unsigned long)total, (unsigned long)(armTicksToNs(t_locked - t0) / 1000000ull),
              (unsigned long)(armTicksToNs(t_done - t_locked) / 1000000ull), op,
-             (unsigned long)tid, (int)prio, boosted >= 0 ? ", raised one step while waiting" : "");
+             (unsigned long)tid, (int)prio, boosted >= 0 ? ", raised while waiting" : "");
 }
 
 uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeout_ms)
@@ -193,7 +244,7 @@ uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeou
         return RC_NOT_INITIALIZED;
     }
     u64 t0 = armGetSystemTick();
-    int32_t boosted = -1;
+    CallerBoost boosted = boost_low();
     if (!lock_mailbox(&g_mb.lock, &boosted)) {
         unboost_caller(boosted);
         return RC_TIMED_OUT;
@@ -207,15 +258,15 @@ uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeou
     u64 start = armGetSystemTick();
     u64 deadline = start + armNsToTicks((u64)timeout_ms * 1000000ULL);
     u64 spin_end = start + armNsToTicks(CALL_SPIN_NS);
-    bool blocked = boosted >= 0;
+    bool blocked = boosted.before >= 0;
     uint32_t s;
     while ((s = __atomic_load_n(&g_mb.state, __ATOMIC_ACQUIRE)) != MB_DONE) {
         u64 now = armGetSystemTick();
         if (now >= deadline) {
-            unboost_caller(boosted);
             /* The mailbox stays locked; waiters see the flag and give up. */
             __atomic_store_n(&g_stuck, true, __ATOMIC_RELEASE);
             wake(&g_mb.lock, -1);
+            unboost_caller(boosted);
             O2N_ERR("gfx: operation %u did not finish in %u ms (%u frames presented so far); "
                     "presenting is stuck, later graphics service calls fail",
                     op, timeout_ms, __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED));
@@ -232,11 +283,11 @@ uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeou
         svcWaitForAddress(&g_mb.state, ArbitrationType_WaitIfEqual, (s32)s,
                           (s64)armTicksToNs(deadline - now));
     }
-    unboost_caller(boosted);
     uint32_t rc = g_mb.result;
     __atomic_store_n(&g_mb.state, MB_IDLE, __ATOMIC_RELAXED);
     unlock(&g_mb.lock);
-    note_slow_call(op, t0, start, armGetSystemTick(), boosted);
+    unboost_caller(boosted);
+    note_slow_call(op, t0, start, armGetSystemTick(), boosted.before);
     return rc;
 }
 
@@ -959,3 +1010,4 @@ const uint32_t g_o2n_gfx_hook_count = O2N_ARRAY_SIZE(g_o2n_gfx_hooks);
 
 _Static_assert(O2N_ARRAY_SIZE(g_o2n_gfx_hooks) <= O2N_MAX_MODULE_HOOKS,
                "graphics hooks must fit in the module installation table");
+#endif

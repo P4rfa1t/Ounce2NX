@@ -2,6 +2,7 @@
 #include <stdio.h>
 
 #include "o2n/giveback.h"
+#include "o2n/zram.h"
 
 #define BASE (64ull << 20)
 #define CHUNK O2N_GB_CHUNK
@@ -410,6 +411,45 @@ static uint32_t residency_query(uint64_t addr, uint64_t *end, bool *resident)
     return addr == 13 * PAGE;
 }
 
+static void zero_backoff(void)
+{
+    O2nZeroRegion r = {0};
+    unsigned pass = 1;
+    for (unsigned i = 0; i < 5; i++) {
+        assert(!o2n_zero_skip(&r, pass, 1, false));
+        o2n_zero_sample(&r, false);
+        o2n_zero_sample(&r, false);
+        unsigned interval = i < 4 ? 2u << i : 16u;
+        for (unsigned j = 0; j < interval; j++) {
+            pass++;
+            assert(o2n_zero_skip(&r, pass, 1, false));
+            assert(o2n_zero_skip(&r, pass, 1, false));
+            assert(!o2n_zero_skip(&r, pass, 1, true));
+        }
+        pass++;
+    }
+    assert(!o2n_zero_skip(&r, pass, 1, false));
+    o2n_zero_sample(&r, true);
+    o2n_zero_sample(&r, false);
+    assert(!o2n_zero_skip(&r, ++pass, 1, false));
+    o2n_zero_sample(&r, false);
+    assert(o2n_zero_skip(&r, ++pass, 1, false));
+    assert(!o2n_zero_skip(&r, pass, 2, false) && !r.delay);
+
+    O2nZeroHeat h = {0};
+    o2n_zero_return(&h, 7, 65530);
+    assert(o2n_zero_cooling(&h, 7, 1));
+    assert(!o2n_zero_cooling(&h, 8, 1));
+    assert(o2n_zero_cooling(&h, 7, 30));
+    assert(!o2n_zero_cooling(&h, 7, 31));
+    o2n_zero_return(&h, 7, 32);
+    assert(o2n_zero_cooling(&h, 7, 33));
+    assert(o2n_zero_cooling(&h, 7, 92));
+    assert(!o2n_zero_cooling(&h, 7, 93));
+    o2n_zero_return(&h, 7, 94);
+    assert(!o2n_zero_cooling(&h, 7, 125) && !h.heat);
+}
+
 int main(void)
 {
     assert(o2n_gb_shortfall((O2nGbAttempt){0x10e0000, 24ull << 20}) == 0xce0000);
@@ -428,6 +468,7 @@ int main(void)
     assert(!o2n_gb_resident_pages(UINT64_MAX - PAGE + 1, PAGE, residency_query, &pages));
     assert(pages == 5);
     reset();
+    zero_backoff();
     plan_ranges();
     reset();
     deferral();

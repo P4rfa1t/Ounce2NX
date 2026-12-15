@@ -36,6 +36,29 @@ class ConfigTests(unittest.TestCase):
         self.src.write_bytes(cfg.build(fmt, entries, self.key))
         return fmt, entries
 
+    def test_streaming_switches(self):
+        self.make()
+        argv = ["o2n_ue_config.py", str(self.src), str(self.dest),
+                "--ue-aes-key-file", str(self.key)]
+        expected = RAW
+        for suffix, value in (("LimitPoolSizeToVRAM", "0"), ("UseFixedPoolSize", "1"),
+                              ("FullyLoadUsedTextures", "1"), ("UseAllMips", "1")):
+            key = "r.Streaming." + suffix
+            argv.extend(["--set", MEMBER, "SystemSettings", key + "=" + value])
+            expected += f"{key}={value}\r\n".encode()
+            for valid in ("0", "1"):
+                with self.subTest(key=key, value=valid):
+                    self.assertEqual(cfg.edit(RAW, "SystemSettings", {key: valid}),
+                                     RAW + f"{key}={valid}\r\n".encode())
+            for invalid in ("-1", "2", "1.0", "true", "1\n"):
+                with self.subTest(key=key, value=invalid), self.assertRaises(ValueError):
+                    cfg.edit(RAW, "SystemSettings", {key: invalid})
+        with mock.patch.object(sys, "argv", argv):
+            cfg.main()
+        fmt, entries = cfg.read_pak(self.dest, None, self.key)
+        self.assertTrue(fmt.encrypted and entries[MEMBER].encrypted)
+        self.assertEqual(entries[MEMBER].raw, expected)
+
     def test_local_shadows(self):
         for kind in ("point", "spot"):
             density = f"r.shadow.texelsperpixel{kind}light"
@@ -98,6 +121,14 @@ class ConfigTests(unittest.TestCase):
                                   b"+CVars=Other=7\n[Other]\n+CVars=r.Shadow.MaxResolution=256\n"
                                   b"[HANDHELD DeviceProfile]\n+CVars=r.Shadow.CSM.MaxCascades=2\n"))
         self.assertEqual(cfg.edit(result, "Handheld DeviceProfile", values), result)
+
+    def test_fractional_streaming_boost(self):
+        raw = b"[SystemSettings]\nr.Streaming.Boost=1\n"
+        self.assertEqual(cfg.edit(raw, "SystemSettings", {"r.Streaming.Boost": "1.5"}),
+                         raw.replace(b"=1", b"=1.5"))
+        for value in ("0.99", "2.001", "1.", "1.5\nother=1", "nan"):
+            with self.assertRaises(ValueError):
+                cfg.validate("r.streaming.boost", value)
 
     def test_graphics_limits(self):
         for key, lo, hi in (

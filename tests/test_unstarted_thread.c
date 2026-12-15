@@ -1,0 +1,218 @@
+/* gcc -std=c11 -Wall -Wextra -Werror -Iinclude tests/test_unstarted_thread.c */
+#include <assert.h>
+#include <stdio.h>
+#include "../src/runtime/gate_affinity.h"
+
+/* Run the runtime helpers against deterministic kernel and clock substitutes. */
+#define O2N_THREAD_TEST
+typedef uint32_t Handle, Result, u32;
+typedef uint64_t u64;
+typedef int32_t s32;
+#define CUR_THREAD_HANDLE UINT32_MAX
+#define ThreadActivity_Paused 1
+#define InvalidHandle 0xe401u
+#define InvalidState 0xfa01u
+#define KERNELRESULT(x) (x)
+#define R_SUCCEEDED(x) ((x) == 0)
+#define R_FAILED(x) ((x) != 0)
+#define O2N_INFO(...) ((void)0)
+
+O2nGateConfig g_o2n_gate = {.main_prio = 44};
+uint64_t g_o2n_frame_tls = 1;
+static uint64_t current = 1, ticks;
+static int32_t effective, change_on_restore;
+static unsigned steps, change_at, flushes, attempts;
+static uint32_t word, retry_rc, priority_rc;
+static bool concurrent_start, exited;
+
+static uint64_t tls_base(void) { return current; }
+static uint64_t armGetSystemTick(void) { return ticks; }
+static uint64_t armTicksToNs(uint64_t t) { return t; }
+
+static void flush_event(volatile uint32_t *p)
+{
+    assert(p == &word);
+    flushes++;
+}
+
+static Result svcGetThreadId(u64 *id, Handle h)
+{
+    *id = h == CUR_THREAD_HANDLE ? current : h;
+    return 0;
+}
+
+static Result svcGetThreadPriority(s32 *out, Handle h)
+{
+    (void)h;
+    *out = effective;
+    return 0;
+}
+
+static Result svcSetThreadPriority(Handle h, u32 priority);
+static Result svcSetThreadActivity(Handle h, int activity);
+static Result svcWaitSynchronization(s32 *idx, Handle *h, int n, int timeout)
+{
+    (void)idx;
+    assert(*h == 2 && n == 1 && timeout == 0);
+    return exited ? 0 : 1;
+}
+
+#include "../src/runtime/gate.c"
+#include "../src/runtime/gfx.c"
+
+void o2n_svc_invoke(uint64_t r[8], uint32_t svc)
+{
+    switch (svc) {
+    case 0x09:
+        assert(!o2n_gate_thread_unstarted((Handle)r[0]));
+        break;
+    case 0x0B:
+        assert(r[0] && r[0] <= O2N_EVENT_SLEEP_STEP_NS);
+        ticks += r[0];
+        if (++steps == change_at) {
+            word++;
+        }
+        break;
+    case 0x0D:
+        assert(o2n_gate_own_priority(NULL) == (int32_t)r[1]);
+        r[0] = priority_rc;
+        break;
+    default:
+        assert(false);
+    }
+}
+
+static Result svcSetThreadActivity(Handle h, int activity)
+{
+    assert(activity == ThreadActivity_Paused);
+    if (h == 2) {
+        return ++attempts == 1 ? InvalidState : retry_rc;
+    }
+    assert(h == 3);
+    if (concurrent_start) {
+        uint64_t r[8] = {2};
+        start_thread(r);
+    }
+    return 0;
+}
+
+static void request_priority(int32_t priority)
+{
+    uint64_t r[8] = {CUR_THREAD_HANDLE, (uint32_t)priority};
+    set_thread_priority(r);
+}
+
+static Result svcSetThreadPriority(Handle h, u32 priority)
+{
+    assert(h == CUR_THREAD_HANDLE);
+    effective = (int32_t)priority;
+    if (change_on_restore) {
+        request_priority(change_on_restore);
+        change_on_restore = 0;
+    }
+    return 0;
+}
+
+static void check_pause(bool start, Result second, bool signalled, bool allow_self)
+{
+    uint32_t handles[] = {2, 3, 1}, stopped[3], n;
+    note_thread(2, 2, 0, 56, true);
+    assert(o2n_gate_thread_unstarted(2));
+    attempts = 0;
+    concurrent_start = start;
+    retry_rc = second;
+    exited = signalled;
+    Result rc = o2n_gate_pause_threads(handles, allow_self ? 3 : 2, allow_self, stopped, &n);
+    assert(rc == (second == InvalidState && !signalled ? InvalidState : 0));
+    assert(attempts == (start ? 2u : 1u));
+    assert(n == (start && !second ? 2u : 1u));
+    assert(stopped[0] == 3 && (n == 1 || stopped[1] == 2));
+    forget_thread(2);
+    assert(!o2n_gate_thread_unstarted(2));
+}
+
+static void check_priority(void)
+{
+    uint64_t tid;
+    current = 2;
+    effective = 51;
+    assert(o2n_gate_own_priority(&tid) == -1 && tid == 2);
+    assert(boost_low().before == -1);
+    CallerBoost saved = boost_caller();
+    assert(effective == 50);
+    unboost_caller(saved);
+    assert(effective == 51);
+    saved = boost_caller();
+    effective = 43;
+    unboost_caller(saved);
+    assert(effective == 43);
+
+    note_thread(2, 2, 0, 56, false);
+    effective = 48; /* inherited */
+    saved = boost_low();
+    assert(saved.before == 48 && effective == 43);
+    unboost_caller(saved);
+    assert(effective == 56);
+    priority_rc = InvalidState;
+    request_priority(50);
+    assert(o2n_gate_own_priority(NULL) == 56);
+    priority_rc = 0;
+    saved = boost_low();
+    request_priority(53);
+    change_on_restore = 52;
+    unboost_caller(saved);
+    assert(effective == 52);
+    o2n_gfx_set_caller_priority(false);
+    assert(boost_low().before == -1);
+    o2n_gfx_set_caller_priority(true);
+    saved = boost_low();
+    assert(effective == 43);
+    forget_thread(2);
+    unboost_caller(saved);
+    assert(effective == 52);
+    assert(o2n_gate_own_priority(NULL) == -1);
+}
+
+static void check_sleep(void)
+{
+    uint64_t r[8] = {1000000};
+    o2n_gate_event_read(&word, word, true); /* non-presenter */
+    current = 1;
+    assert(!event_sleep(r));
+    o2n_gate_event_read(&word, word, true);
+    current = 2;
+    assert(!event_sleep(r));
+    current = 1;
+    change_at = 3;
+    assert(event_sleep(r) && steps == 3 && flushes == 3);
+    r[0] = 1000000;
+    assert(!event_sleep(r)); /* consumed */
+    o2n_gate_event_read(&word, word, false);
+    ticks += 200001;
+    assert(!event_sleep(r));
+    o2n_gate_event_read(&word, word, false);
+    r[0] = O2N_EVENT_SLEEP_STEP_NS;
+    assert(!event_sleep(r));
+    r[0] = O2N_EVENT_SLEEP_MAX_NS + 1;
+    assert(!event_sleep(r));
+    r[0] = 250000;
+    uint64_t start = ticks;
+    assert(event_sleep(r) && ticks - start == 250000 && flushes == 3);
+}
+
+int main(void)
+{
+    for (int self = 0; self <= 1; self++) {
+        check_pause(false, 0, false, self);
+        check_pause(true, 0, false, self);
+        check_pause(true, InvalidState, false, self);
+        check_pause(true, InvalidState, true, self);
+        check_pause(true, InvalidHandle, false, self);
+    }
+    uint32_t self = 1, stopped, n;
+    assert(o2n_gate_pause_threads(&self, 1, false, &stopped, &n) && !n);
+    check_priority();
+    check_sleep();
+    puts("thread pause, priority restoration and event sleep passed");
+    return 0;
+}

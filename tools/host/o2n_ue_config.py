@@ -43,6 +43,10 @@ LIMITS = {
     "r.streaming.mipbias": (0, 4),
     "r.streaming.boost": (1, 2),
     "r.streaming.usepertexturebias": (0, 1),
+    "r.streaming.limitpoolsizetovram": (0, 1),
+    "r.streaming.usefixedpoolsize": (0, 1),
+    "r.streaming.useallmips": (0, 1),
+    "r.streaming.fullyloadusedtextures": (0, 1),
     "r.dynamicres.operationmode": (0, 2),
     "r.dynamicres.frametimebudget": (1, 100),
     "r.dynamicres.minscreenpercentage": (1, 100),
@@ -63,6 +67,9 @@ LIMITS = {
 def validate(name, value):
     if name in ("r.shadow.texelsperpixelpointlight", "r.shadow.texelsperpixelspotlight"):
         if re.fullmatch(r"[01](?:[.][0-9]{1,3})?|2(?:[.]0{1,3})?", value) and float(value) > 0:
+            return
+    elif name == "r.streaming.boost" and "." in value:
+        if re.fullmatch(r"1[.][0-9]{1,3}|2[.]0{1,3}", value):
             return
     elif name == "r.shadow.distancescale":
         if re.fullmatch(r"(?:0(?:[.][0-9]{1,3})?|1(?:[.]0{1,3})?)", value):
