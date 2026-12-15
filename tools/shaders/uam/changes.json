@@ -29,8 +29,12 @@
       "id": "e015ad728c5b1a80",
       "what": "dFdy and interpolateAtOffset no longer use a state variable that stayed 0; a shader that reads another state variable is refused",
       "rule": [
-        {"constant_data": true},
-        {"glsl": "\\b(dFdy|dFdyFine|dFdyCoarse|interpolateAtOffset)\\s*\\("}
+        {
+          "constant_data": true
+        },
+        {
+          "glsl": "\\b(dFdy|dFdyFine|dFdyCoarse|interpolateAtOffset)\\s*\\("
+        }
       ]
     },
     {
@@ -47,21 +51,27 @@
       "id": "77016ace85149b0c",
       "what": "Emit shader epilogues when an early return reaches the exit block after the normal path",
       "rules": [
-        {"glsl": "\\b(return|break|continue)\\b|##|\\\\[\\r\\n]"}
+        {
+          "glsl": "\\b(return|break|continue)\\b|##|\\\\[\\r\\n]"
+        }
       ]
     },
     {
       "id": "43e3240feb0a9a98",
       "what": "Preserve 32-bit integer products by negative constants near powers of two. Invalidate all cached modules because optimization can introduce the affected multiplication.",
       "rule": [
-        {"glsl": "^"}
+        {
+          "glsl": "^"
+        }
       ]
     },
     {
       "id": "3f0066b76e0e1d78",
       "what": "Lower native GPU address loads, stores and atomics through private o2n-uam builtins",
       "rules": [
-        {"glsl": "o2n(Load|Store|Atomic)"}
+        {
+          "glsl": "o2n(Load|Store|Atomic)"
+        }
       ]
     },
     {
@@ -74,7 +84,50 @@
       "id": "da936d1e532f7530",
       "what": "Share Maxwell dependency barriers in o2nInsertBarriers, reserving barrier 5 for reads and limiting each barrier to 32 in-flight instructions. Recompile all shaders because scheduling can change in any module. Set O2N_UAM_OLD_BARS=1 to restore the previous scheduler.",
       "rules": [
-        {"glsl": "^"}
+        {
+          "glsl": "^"
+        }
+      ]
+    },
+    {
+      "id": "c58abcd065ab8d34",
+      "what": "a shader with more temporaries than TGSI indexes gets Mesa's merge by live range instead of failing; every other shader compiles as before",
+      "rule": []
+    },
+    {
+      "id": "2bf21eb582484388",
+      "what": "a geometry shader with the line '#pragma o2n_gs_passthrough' is a pass-through one (header bit 24 and the attribute skip mask); every other shader compiles as before",
+      "rule": [
+        {
+          "glsl": "o2n_gs_passthrough"
+        }
+      ]
+    },
+    {
+      "id": "6ce34ac323909363",
+      "what": "a pass-through geometry shader's attribute skip mask is all 0 (it had a bit for each attribute word the shader writes, and a Switch 1 then ignored the viewport mask the shader wrote); every other shader compiles as before",
+      "rule": [
+        {
+          "glsl": "o2n_gs_passthrough"
+        }
+      ]
+    },
+    {
+      "id": "5b915a8c7a831351",
+      "what": "a pixel shader with the line '#pragma o2n_omap <map>' (the translator's, from the Switch 2 header's output map) lists only the colour components the map lists: the GPU leaves the others of a target as they are (it listed all four and wrote whatever the unwritten registers held into the others); every other shader compiles as before",
+      "rule": [
+        {
+          "glsl": "o2n_omap"
+        }
+      ]
+    },
+    {
+      "id": "1ddb896bf7c9b6ac",
+      "what": "Combine the two compiler histories, including Maxwell barrier scheduling, TGSI merging and geometry and fragment header pragmas. Rebuild every module from either branch.",
+      "rules": [
+        {
+          "glsl": "^"
+        }
       ]
     }
   ]

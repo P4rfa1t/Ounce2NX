@@ -16,6 +16,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/commit.h"
 void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below);
 void o2n_reclaim_card_start(void);
 void o2n_reclaim_card_stop(void);
@@ -95,6 +96,10 @@ static inline bool o2n_reclaim_probe_matches(const O2nReclaimProbe *p, uint64_t 
 /* Supervisor thread, every poll: a pass when the free memory is below the
    reclaim mark (and the last pass is not too recent). */
 void o2n_reclaim_tick(void);
+/* Whether a pass for a failed map (oom_want, o2n/commit.h) may run now: the
+   last one was 20 ms ago and gave memory back, or 100 ms ago. With
+   memory_wait_wake the supervisor runs its tick at once when it may. */
+bool o2n_reclaim_oom_ready(void);
 
 /* Absolute system ticks. A busy supervisor is observed, never joined. */
 void o2n_reclaim_note_image(uint64_t addr, uint64_t size, uint32_t serial);
@@ -131,11 +136,21 @@ uint64_t o2n_reclaim_pool_zeros(uint64_t addr, uint64_t size);
 uint64_t o2n_reclaim_pauses(void);
 /* Nanoseconds the game's threads were held for reclaim batches so far. */
 uint64_t o2n_reclaim_pause_ns(void);
+/* Passes so far in the urgent form (not the background one), and of those
+   the ones made for a thread waiting for memory or a failed map. */
+uint64_t o2n_reclaim_urgent_passes(void);
+/* reclaim_urgent_below_mib (o2n/config.h). */
+void o2n_reclaim_set_urgent_below(uint32_t mib);
+uint64_t o2n_reclaim_waited_passes(void);
 
 /* The status line (supervisor). Also the least free memory seen at a tick
    since the last status line, when under the reclaim mark (always at the
-   final one), and the least in the run. */
+   final one), and the least since boot. */
 void o2n_reclaim_log_status(bool final);
+
+/* The reclaim's checks for a give-back in a pause (RAM compression's
+   self-test uses them too). */
+const O2nReclaimOps *o2n_reclaim_ops(void);
 
 /* Taken around anything that pauses the game's threads (the reclaim and
    the stall report), so one never resumes a thread the other paused. */

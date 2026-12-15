@@ -53,6 +53,7 @@
 #define UNPIN_SLOT (1 << UNPIN_SLOT_SHIFT)
 #define UNPIN_STACK_SHIFT 13
 #define C_OOM_ASIDE 0x864
+#define C_OOM_GEN   0x10c0
 #define C_OOM_TRIES 0x10b4
 #define RC_ASIDE 0xfffe
 #define F_LR  0x48
@@ -135,6 +136,58 @@
     cbz     w6, \target
     .endm
 
+    /* Wait up to 5 ms for memory: WaitForAddress on oom_gen while it holds
+       its value now; with memory_wait_wake on, a reclaim that gives memory
+       back raises it and wakes the thread (o2n/commit.h). A wait that ends
+       so (success, or InvalidState: oom_gen moved before the wait) does not
+       count as a try (the count at [sp + tries], already raised for this
+       one) and counts in g_o2n_oom_woken: the thread may find the memory
+       taken by another, and the tries must still add up to 2 s before the
+       crash path. Any other result counts, so the thread never loops
+       without a wait. With memory_wait_wake on it first signals oom_want,
+       which the caller set, to wake the supervisor (boot.c supervise). x4
+       the state (loaded again after the signal); clobbers x0..x3, x5..x7
+       and, across the SVCs, x8..x17. */
+    .macro oom_wait tries
+    dmb     ish                     /* oom_waits counted before oom_gen is read (o2n_commit_oom_freed) */
+    /* oom_gen before the signal: the supervisor, woken on this core at a
+       higher priority, may give memory back before this thread waits. One
+       thread at a time is in here, so one word keeps it across the SVC. */
+    ldr     w2, [x4, #C_OOM_GEN]
+    adrp    x5, g_o2n_oom_gen_seen
+    str     w2, [x5, :lo12:g_o2n_oom_gen_seen]
+    adrp    x5, g_o2n_oom_wake
+    ldrb    w5, [x5, :lo12:g_o2n_oom_wake]
+    cbz     w5, .Loom_nosig\@
+    add     x0, x4, #C_OOM_WANT
+    mov     w1, #0                  /* SignalType_Signal */
+    mov     w2, #0
+    mov     w3, #1                  /* the supervisor (boot.c supervise sleeps on oom_want) */
+    svc     #0x35                   /* SignalToAddress: x1..x17 lost */
+    load_state x4
+.Loom_nosig\@:
+    mov     x0, #C_OOM_GEN
+    add     x0, x4, x0
+    mov     w1, #2                  /* ArbitrationType_WaitIfEqual */
+    adrp    x5, g_o2n_oom_gen_seen
+    ldr     w2, [x5, :lo12:g_o2n_oom_gen_seen]
+    movz    x3, #0x4b40
+    movk    x3, #0x4c, lsl #16      /* 5000000 ns */
+    svc     #0x34                   /* WaitForAddress: clears x8..x17 */
+    cbz     w0, .Loom_woken\@
+    mov     w6, #0xfa01             /* InvalidState */
+    cmp     w0, w6
+    b.ne    .Loom_timed\@
+.Loom_woken\@:
+    ldr     x6, [sp, #\tries]
+    sub     x6, x6, #1
+    str     x6, [sp, #\tries]
+    adrp    x5, g_o2n_oom_woken
+    add     x5, x5, :lo12:g_o2n_oom_woken
+    atomic_inc x5
+.Loom_timed\@:
+    .endm
+
     /* *(u64 *)addr += 1, atomically. Clobbers x6, w7. */
     .macro atomic_inc addr
 1:  ldxr    x6, [\addr]
@@ -207,11 +260,15 @@ __wrap___libnx_exception_entry:
     cmp     w3, #0x24               /* data abort from EL0 */
     b.ne    90f
     ldr     x5, [x1, #F_PC]
-    adr     x6, o2n_safe_all_zero_load
-    cmp     x5, x6
-    b.ne    2f
+    adr     x6, o2n_safe_copy_fix
+    adr     x7, o2n_safe_copy_load
+    cmp     x5, x7
+    b.eq    1f
     adr     x6, o2n_safe_all_zero_fix
-    str     x6, [x1, #F_PC]         /* the kernel takes the frame's pc back */
+    adr     x7, o2n_safe_all_zero_load
+    cmp     x5, x7
+    b.ne    2f
+1:  str     x6, [x1, #F_PC]         /* the kernel takes the frame's pc back */
     mov     w0, #0
     svc     #0x28                   /* ReturnFromException(0) */
     brk     #0
@@ -314,9 +371,7 @@ __wrap___libnx_exception_entry:
     str     w6, [x4, #C_OOM_WANT]
     add     x5, x4, #C_OOM_WAITS
     atomic_inc x5
-    movz    x0, #0x4b40
-    movk    x0, #0x4c, lsl #16      /* 5000000 ns */
-    svc     #0x0B                   /* SleepThread: clears x8..x17 */
+    oom_wait 0x70
     b       17b
 34: load_state x4
     ldr     w6, [x4, #C_FAIL_RC]
@@ -500,9 +555,7 @@ __wrap___libnx_exception_entry:
     str     w6, [x4, #C_OOM_WANT]
     add     x5, x4, #C_OOM_WAITS
     atomic_inc x5
-    movz    x0, #0x4b40
-    movk    x0, #0x4c, lsl #16      /* 5000000 ns */
-    svc     #0x0B                   /* SleepThread: clears x8..x17 */
+    oom_wait 0x68
     ldp     x2, x8, [sp, #0x20]
     load_state x4
     ldr     w7, [x4, #C_SHIFT]
@@ -643,9 +696,7 @@ __wrap___libnx_exception_entry:
     str     w6, [x4, #C_OOM_WANT]
     add     x5, x4, #C_OOM_WAITS
     atomic_inc x5
-    movz    x0, #0x4b40
-    movk    x0, #0x4c, lsl #16      /* 5000000 ns */
-    svc     #0x0B                   /* SleepThread: clears x8..x17 */
+    oom_wait 0x68
     b       93b
 95: map_success
     adrp    x4, g_o2n_gb
@@ -753,7 +804,45 @@ __wrap___libnx_exception_entry:
     str     x2, [x1, #F_PC]
     b       7b
 .Lcrash:
-    b       __real___libnx_exception_entry
+    /* The crash path. libnx's entry leaves the user exception
+       (svcReturnFromException) before its handler runs, and the handler
+       runs on one exception stack with one register dump for every thread,
+       so a second thread faulting meanwhile would write over the first
+       one's report. The first thread to get here owns the report
+       (g_o2n_crash_owner = its TLS pointer, which is per thread) and goes on
+       to libnx's entry. If it faults again in its handler it goes on too.
+       Any other thread is counted (g_o2n_crash_parked) and resumed in a
+       sleep loop on its own stack, which also leaves the user exception, so
+       faults of other threads (lazy memory) are still served while the
+       report is written. */
+    cbz     x1, 96f                 /* no frame: libnx aborts at once */
+    adrp    x2, g_o2n_crash_owner
+    add     x2, x2, :lo12:g_o2n_crash_owner
+    mrs     x3, tpidrro_el0
+98: ldaxr   x4, [x2]
+    cbz     x4, 97f
+    clrex
+    cmp     x4, x3
+    b.eq    96f                     /* the reporting thread itself */
+    ldr     x7, [x1, #F_PC]
+    adr     x8, o2n_crash_park_pinned
+    sub     x7, x7, x8
+    cmp     x7, #4
+    b.ls    95f                     /* its unpin was refused: it was not pinned, so it may sleep */
+    ldrh    w8, [x3, #0x100]        /* the SDK's disable counter (o2n/pinfault.h) */
+    adrp    x5, g_o2n_crash_parked
+    add     x5, x5, :lo12:g_o2n_crash_parked
+    atomic_inc x5
+    adr     x6, o2n_crash_park_pinned
+    cbnz    w8, 94f
+95: adr     x6, o2n_crash_park
+94: str     x6, [x1, #F_PC]         /* the kernel takes the frame's pc back */
+    mov     w0, #0
+    svc     #0x28                   /* ReturnFromException(0): to the park */
+    brk     #0
+97: stxr    w5, x3, [x2]
+    cbnz    w5, 98b
+96: b       __real___libnx_exception_entry
     /* All paths arrive with the entry stack and x9..x30 restored.
        Save x0..x8, lr, sp, pc and flags from Horizon's shared frame.
        No blocking when a nested fault or a full slot table is found. */
@@ -920,6 +1009,53 @@ o2n_reclaim_probe_store:
 .Lprobe_return:
     ret
     .size   o2n_reclaim_probe_write, . - o2n_reclaim_probe_write
+
+    /* A thread that faulted inside an SDK critical section may be pinned:
+       the kernel then allows it no SleepThread, and runs no other thread of
+       the process on its core, the reporting thread's included. It unpins
+       itself first (SynchronizePreemptionState, allowed only while pinned).
+       If it was not pinned, the kernel refuses the call, and the entry above
+       sends it on to the plain park. */
+    .global o2n_crash_park_pinned
+    .type   o2n_crash_park_pinned, %function
+    .balign 4
+o2n_crash_park_pinned:
+    svc     #0x36                   /* SynchronizePreemptionState */
+    b       o2n_crash_park
+    .size   o2n_crash_park_pinned, . - o2n_crash_park_pinned
+
+    /* A thread that faulted while another one's crash is reported sleeps
+       here for good: the report ends the game. No stack is used. */
+    .global o2n_crash_park
+    .type   o2n_crash_park, %function
+    .balign 4
+o2n_crash_park:
+    mov     x0, #-1
+    lsr     x0, x0, #1              /* INT64_MAX ns */
+    svc     #0x0b                   /* SleepThread */
+    b       o2n_crash_park
+    .size   o2n_crash_park, . - o2n_crash_park
+
+    /* int o2n_safe_copy(void *dst, const void *src, size_t n): copies n bytes
+       (n a multiple of 16): 0, or -1 if a read faulted (the entry above
+       resumes at the fix-up). */
+    .global o2n_safe_copy
+    .type   o2n_safe_copy, %function
+    .balign 4
+o2n_safe_copy:
+    add     x2, x1, x2
+1:  cmp     x1, x2
+    b.hs    3f
+o2n_safe_copy_load:
+    ldp     x3, x4, [x1], #16
+    stp     x3, x4, [x0], #16
+    b       1b
+3:  mov     w0, #0
+    ret
+o2n_safe_copy_fix:
+    mov     w0, #-1
+    ret
+    .size   o2n_safe_copy, . - o2n_safe_copy
 
     /* int o2n_safe_all_zero(const void *p, size_t n): 1 if the n bytes at p
        (8-byte aligned, n a multiple of 8) are all zero, 0 if not, -1 if a

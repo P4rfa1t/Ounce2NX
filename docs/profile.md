@@ -20,7 +20,8 @@ line.
 
 ## A new profile
 
-The desktop app's **New game…** makes one from a dump. By hand:
+The desktop app makes no profiles: a game needs patches made for it. By
+hand:
 
 ```bash
 python3 -I scripts/pack-game.py new <dump>/updates/<version>/exefs "<Name>" <folder>
@@ -43,7 +44,7 @@ Your own paths, never committed. Copy `games/local.ini.template` to
 | `movie_pack` | the game's movie pack |
 | `ue_aes_key_file` | optional file for Unreal PAK and IoStore shader extraction, absolute or relative to `local.ini` |
 | `handheld_clocks` | `retail` (default), `memory_1600` or `system` |
-| `movie_size`, `movie_fps` | what the desktop app re-encodes movies to |
+| `movie_size`, `movie_fps` | from older desktop apps, no longer read |
 
 The dump must be the update the profile is made for. Its modules are
 compared with the profile's `module_id` lines, and another update is
@@ -78,6 +79,9 @@ These go into the title (NSP). After a change, build and install it again.
 | `module_id` | `<module> <build ID>`: the code the patches are made for |
 | `name.<language>` | Optional HOME title override (1–511 UTF-8 bytes). Use en-US, en-GB, ja, fr, de, es-419, es, it, nl, fr-CA, pt, ru, ko, zh-Hant, zh-Hans or pt-BR. Other slots use the default title. |
 | `author`, `display_version` | shown in the title's details |
+| `game_version` | the game's own name of that update (`1.1.1`), shown in the desktop app |
+| `experimental = 1` | a profile still being made: the desktop app lists it only when asked |
+| `overclocking = required` | the game needs the console overclocked to play well; the desktop app lists it apart (default `not_required`) |
 | `save_size`, `save_journal_size` | save data sizes in bytes |
 
 For example, `name.ja` changes only the Japanese HOME title. The packer
@@ -114,7 +118,7 @@ the GPU and timing keys:
 | `present_pacing = on \| off` | the game starts its next frame later when it would only wait for the screen, so input shows up sooner (default `off`) |
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |
 | `nvn_command_min = 512 \| 1024 \| 2048 \| 4096 \| 8192` | the smallest piece of command memory the game asks for at a time (default `512`) |
-| `frame_steps = <module>+0x<offset> 0x<word> x<n> [max<k>]` | at a frame limit below the game's own rate, the game runs several steps of play in each frame instead of drawing frames nobody sees. It needs a hook in the game's code and changes the order of the game's logic, so it can stop a game mode; no profile uses it now (Mario Tennis Fever's is parked in its profile's `parked/` folder) |
+| `frame_steps = <module>+0x<offset> 0x<word> x<n> [max<k>]` | at a frame limit below the game's own rate, the game runs several steps of play in each frame instead of drawing frames nobody sees. It needs a hook in the game's code and changes the order of the game's logic, so it can stop a game mode; no profile uses it now (Mario Tennis Fever's frames not shown run the game's logic only instead) |
 
 ## Patches
 

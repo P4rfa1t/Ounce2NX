@@ -197,7 +197,7 @@ int o2n_selftest(char *err, size_t errsz)
         {"ldapr value", mem[3] == 42},
         {"scaled counter", mem[4] >= lo && mem[4] <= hi},
         {"gate answer (GetInfo 33)", mem[5] == 0 && mem[6] == 0x1000},
-        {"kernel call (GetInfo CoreMask)", mem[7] == 0 && mem[8] == cores},
+        {"kernel call (GetInfo CoreMask)", mem[7] == 0 && mem[8] == (cores & 7)},
         {"pacga modifier and destination", mem[9] == mem[10] && (uint32_t)mem[9] == 0},
         {"pacga NZCV", mem[11] == 0x60000000},
     };

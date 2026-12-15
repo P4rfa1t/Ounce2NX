@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "o2n/romfs.h"
 #include "o2n/util.h"
 #include "o2n/romfs.h"
 
@@ -13,6 +14,18 @@ static bool is_dir(const char *p)
 {
     struct stat st;
     return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* A romfs folder, or the packed RomFS beside its name (o2n/romfs.h). */
+static bool has_sub(const char *cand, const char *sub)
+{
+    if (is_dir(cand)) {
+        return true;
+    }
+    char pack[O2N_PATH_MAX];
+    return strcmp(sub, "romfs") == 0 &&
+           snprintf(pack, sizeof(pack), "%s%s", cand, O2N_ROMFS_PACK_SUFFIX) < (int)sizeof(pack) &&
+           is_dir(pack);
 }
 
 static bool is_file(const char *p)
@@ -53,7 +66,7 @@ static bool candidate(const char *base, const char *sub, char *out, size_t outsz
         child_file(out, O2N_ROMFS_IMG_MANIFEST)) {
         return true;
     }
-    return o2n_path_join(out, outsz, base, sub) && is_dir(out);
+    return o2n_path_join(out, outsz, base, sub) && has_sub(out, sub);
 }
 
 /* Finds the highest numeric update that has `sub` (and, for exefs, a main). */

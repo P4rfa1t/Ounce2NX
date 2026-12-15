@@ -124,7 +124,11 @@ void dispatch(int gen, const Call& call, const json::Value& v)
         return;
     }
     if (t == "hello") {
-        if (v["engine"].str() == "o2n-engine") { // not the download helper's
+        // Not the download helper's, and not one of a checkout used before:
+        // a command of the old checkout that answers after a switch (the
+        // app's own version put in at its first start) would show the old
+        // runtime and protocol again.
+        if (v["engine"].str() == "o2n-engine" && call.repo == g_settings.repo) {
             g_hello = v;
         }
         return;
@@ -146,6 +150,11 @@ void dispatch(int gen, const Call& call, const json::Value& v)
         progress.text = v["text"].str();
         progress.phase = v["phase"].str();
         progress.unitKey = v["unit_key"].str();
+        std::string task = v["task"].str();
+        if (task == "translate" || task == "compile" || task == "extract") {
+            progress.phase = task;
+            progress.unitKey = progress.unit;
+        }
         double fraction = v["fraction"].num(-1);
         if (fraction >= 0 && fraction <= 1) {
             progress.fraction = fraction;
@@ -161,7 +170,7 @@ void dispatch(int gen, const Call& call, const json::Value& v)
                 progress.unitKey = "movies";
             }
         }
-        double eta = v["eta_sec"].num();
+        double eta = v["eta_sec"].num(v["eta"].num());
         if (eta >= 1 && eta < static_cast<double>(std::numeric_limits<long long>::max()) &&
             std::floor(eta) == eta) {
             progress.etaSec = static_cast<long long>(eta);
@@ -210,6 +219,11 @@ void reader(std::shared_ptr<Job> job, std::vector<std::string> argv, EnvList env
         job->finished = true;
         return;
     }
+    if (job->stopAsked) {
+        // Stop came while the program was being started (no process to
+        // end yet then).
+        job->proc.stop();
+    }
     std::string line;
     bool first = true, ended = false, ok = false, refused = false;
     while (job->proc.readLine(line)) {
@@ -253,8 +267,12 @@ void reader(std::shared_ptr<Job> job, std::vector<std::string> argv, EnvList env
     bool asked = job->stopAsked;
     post([gen, call, ended, ok, refused, code, asked] {
         if (!ended && !refused && asked) {
-            // A stop asked for is no failure (the task says it stopped).
+            // A stop asked for is no failure: the task says it stopped
+            // (its error callback marks it so).
             logFor(call, LogLevel::Info, tr("gui/console/stopped"));
+            if (gen == g_generation.load() && call.error) {
+                call.error("stopped", tr("gui/console/stopped"), "");
+            }
         } else if (!ended && !refused) {
             std::string text = trf("gui/engine/stopped", code);
             logFor(call, LogLevel::Error, text);
@@ -450,6 +468,8 @@ void loadSettings()
             g_settings.movieSpeed = (v == "2" || v == "3" || v == "4") ? std::stoi(v) : 2;
         } else if (k == "language") {
             g_settings.language = ui::normalizeLanguage(v);
+        } else if (k == "experimental") {
+            g_settings.experimental = v;
         } else if (k == "trusted" && !v.empty()) {
             g_settings.trusted.push_back(v);
         }
@@ -488,6 +508,7 @@ bool saveSettings(std::string* error)
         f << "fix_pack = " << g_settings.fixPack << "\n";
         f << "movie_speed = " << g_settings.movieSpeed << "\n";
         f << "language = " << ui::normalizeLanguage(g_settings.language) << "\n";
+        f << "experimental = " << g_settings.experimental << "\n";
         for (const auto& t : g_settings.trusted) {
             f << "trusted = " << t << "\n";
         }
@@ -584,6 +605,7 @@ int run(const std::vector<std::string>& args, Call call)
 {
     reap();
     std::string engine = enginePath(g_settings.repo);
+    call.repo = g_settings.repo;
     int gen = g_generation.load();
     std::string shown;
     for (const auto& a : args) {
@@ -591,7 +613,8 @@ int run(const std::vector<std::string>& args, Call call)
     }
     // The questions the pages ask on their own show only when they say
     // something; what the user started shows at once.
-    static const char* quiet[] = { "doctor", "games", "state", "job-status", "hello" };
+    static const char* quiet[] = { "doctor", "games", "state", "job-status", "hello",
+                                   "movies-check" };
     bool isQuiet = false;
     for (const char* q : quiet) {
         isQuiet = isQuiet || (!args.empty() && args[0] == q);
@@ -843,6 +866,11 @@ void shutdown()
         }
     }
     g_jobs.clear();
+}
+
+void forgetHello()
+{
+    g_hello = json::Value();
 }
 
 const json::Value& hello()

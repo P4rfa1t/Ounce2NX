@@ -82,7 +82,7 @@ static_assert(sizeof(O2nUpUniforms) == 80, "std140 block");
    as FSR 1 expects; the result goes back through its inverse,
    c / (1 - max(r, g, b)), with the max kept below 1 - 1/4096. Each pass
    has a variant of its own for that, built from the same source with
-   O2N_TM defined (app/Makefile), so the byte passes stay as they were:
+   O2N_TM defined (app/Makefile), so the byte passes are unchanged:
    Bilinear + sharpening reads through the tone map and writes through the
    inverse; FSR 1's analysis and EASU read through it into the
    intermediate, and RCAS writes through the inverse from there. The

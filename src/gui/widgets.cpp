@@ -27,6 +27,15 @@ std::string mb(double bytes)
 
 std::string progressPhase(const Progress& p)
 {
+    if (p.phase == "extract") {
+        return tr("gui/progress/shader_find");
+    }
+    if (p.phase == "translate" || p.phase == "compile") {
+        auto phase = p.phase == "translate" ? tr("gui/progress/shader_translate")
+                                            : tr("gui/progress/shader_compile");
+        return p.text.find("second version") == std::string::npos
+                   ? phase : trf("gui/progress/second_pass", phase);
+    }
     if (p.phase == "scanning") {
         return tr("gui/progress/movie_scanning");
     }
@@ -47,6 +56,12 @@ std::string progressPhase(const Progress& p)
 
 std::string progressUnit(const Progress& p, double count)
 {
+    if (p.unitKey == "shaders") {
+        return tr("gui/progress/shaders");
+    }
+    if (p.unitKey == "sources") {
+        return tr("gui/progress/sources");
+    }
     if (p.unitKey == "files") {
         return count == 1 ? tr("gui/progress/file") : tr("gui/progress/files");
     }

@@ -12,6 +12,10 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Mario Tennis Fever
 - Fast Fusion
 - Fire Emblem: Fortune's Weave (this fork, experimental)
+- Donkey Kong Bananza (experimental, needs overclocking)
+
+The desktop app shows experimental games. To hide them, set
+**Settings** > **Experimental** to **Hidden**.
 
 ## Switch 1 hardware results
 
@@ -147,8 +151,8 @@ during scene transitions.
 
 2. In **Setup**, choose your keys file.
 3. In **Console**, choose how to reach the SD card and test the connection.
-4. In **Games**, open your game (or add one with **New game…**) and follow
-   its steps: choose the dump, build the title, build the shader pack, copy
+4. In **Games**, open your game and follow its steps: choose the dump,
+   build the title, build the shader pack and the movie pack, copy
    everything to the console.
 5. On the Switch, install `/switch/ounce2nx/install/<Name>.nsp` with your
    NSP installer. Then start the game from the home screen.

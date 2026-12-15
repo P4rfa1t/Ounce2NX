@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <vector>
 
 #include "games.hpp"
@@ -71,6 +72,8 @@ std::string renderSizeNote(const char* note)
     return modelNote(note);
 }
 
+const uint32_t FOURTH_CORE_VALUE[] = {0, 2, 1};
+
 class GameTab : public Page
 {
   public:
@@ -123,8 +126,8 @@ class GameTab : public Page
     {
         content->addView(hero(g));
         // No End button: a game ended from here (pm:shell) makes the system
-        // say "The software was closed because an error occurred" (seen on
-        // hardware). The HOME menu's own close does not. System keeps its
+        // say "The software was closed because an error occurred". The
+        // HOME menu's own close does not. System keeps its
         // End button for a game stuck after that close.
         if (runningGame() == index) {
             auto c = card();
@@ -152,6 +155,9 @@ class GameTab : public Page
             addFloorRow();
         }
         addTextureRow();
+        addBool(simplifiedChinese() ? "内存压缩" : "RAM compression", &cfg.ram_compression,
+                simplifiedChinese() ? "释放更多内存，可能出现短暂停顿" : "More free memory, short pauses");
+        addFourthCore();
         for (uint32_t r = 0; r < nrows; r++) {
             if (rows[r].swaps) {
                 addOptionRow(r);
@@ -482,6 +488,26 @@ class GameTab : public Page
             setNote(s, about());
         };
         addSetting(content, s);
+    }
+
+    void addFourthCore()
+    {
+        addSelector(simplifiedChinese() ? "第 4 个 CPU 核心" : "4th CPU core",
+                    {tr("o2n/game/off"), simplifiedChinese() ? "仅服务" : "Service",
+                     simplifiedChinese() ? "开启" : "On"},
+                    [this] {
+                        for (int i = 0; i < (int)std::size(FOURTH_CORE_VALUE); i++) {
+                            if (FOURTH_CORE_VALUE[i] == cfg.fourth_core) {
+                                return i;
+                            }
+                        }
+                        return 0;
+                    },
+                    [this](int i) {
+                        cfg.fourth_core = FOURTH_CORE_VALUE[i];
+                        cfg.fourth_core_set = true;
+                    },
+                    [] { return std::string(); });
     }
 
     void addLogLevel()

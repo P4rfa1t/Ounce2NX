@@ -46,7 +46,10 @@
     "movie_speed_balanced": "Balanced (3)",
     "movie_speed_fast": "Fast (4)",
     "movie_speed_note": "Higher settings encode faster and may produce slightly larger files. Default is 2.",
-    "movie_speed_save_failed": "Couldn't save the encoding speed"
+    "movie_speed_save_failed": "Couldn't save the encoding speed",
+    "hidden": "Hidden",
+    "shown": "Shown",
+    "experimental": "Experimental"
   },
   "console": {
     "wifi_ftp": "Wi-Fi (FTP)",
@@ -149,7 +152,13 @@
     "eta_under_minute": "less than 1 min left",
     "eta_minutes": "about {0} min left",
     "eta_hours": "about {0} h {1} min left",
-    "working": "Working…"
+    "working": "Working…",
+    "shader_find": "Finding shaders",
+    "shader_translate": "Translating",
+    "shader_compile": "Compiling",
+    "second_pass": "Second version · {0}",
+    "shaders": "shaders",
+    "sources": "sources"
   },
   "setup": {
     "build_title_group": "Build a game's title",
@@ -343,7 +352,26 @@
     "part_ini": "game.ini",
     "part_romfs": "Game data (RomFS)",
     "part_shaders": "Shader pack (shaders.pack)",
-    "icon_failed": "Could not prepare the icon ({0})."
+    "icon_failed": "Could not prepare the icon ({0}).",
+    "version_label": "Version {0} ({1})",
+    "dump_version": "{0} from your dump's folder.",
+    "pack_missing": "Pack missing",
+    "hidden_games": "All games are experimental. Show them in Settings.",
+    "open_settings": "Open Settings",
+    "standard_clocks": "Overclocking not required",
+    "needs_overclock": "Overclocking required",
+    "experimental": "Experimental",
+    "checking_movies": "Checking the movies…",
+    "check_failed": "Could not check the movies. {0}",
+    "movie_missing": "Re-encode the required movies ({0}) to play correctly.",
+    "movie_incomplete": "The pack is missing {0} of {1} required movies. Re-encode them.",
+    "movie_settings": "The pack uses different video settings. Re-encode it.",
+    "movie_file": "Movie pack not found at {0}. Reconnect the drive and refresh.",
+    "movie_complete": "All required movies ({0}) are in the pack.",
+    "movie_unneeded": "No movies need re-encoding.",
+    "shader_warning": "The game needs a shader pack to run.",
+    "pack_warning": "The game may not run correctly without {0}.",
+    "both_packs": "{0} and {1}"
   },
   "engine": {
     "python_failed": "Python could not be started ({0}).",

@@ -12,6 +12,7 @@
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/gate.h"
+#include "o2n/heapalias.h"
 #include "o2n/zram.h"
 #include "o2n/loader.h"
 #include "o2n/log.h"
@@ -117,7 +118,7 @@ static bool query(uint64_t addr, MemoryInfo *mi)
    (0x400 bytes) fits the first chunk, which is at least 4 KiB. */
 /* Set by the self-test: a freshly mapped chunk read all zero (o2n/zerofill.h). */
 static bool g_fresh_zero;
-/* Set by the self-test: o2n_safe_all_zero returns -1 for an unmapped page. */
+/* Both diagnostic readers must recover from an unmapped page. */
 static bool g_safe_reads;
 
 bool o2n_commit_safe_reads(void)
@@ -223,10 +224,12 @@ static bool self_test(O2nCommit *c)
 
     /* 5. The fault-tolerant reader on the now unmapped base (diagnostics
        only: a failure here turns them off, not lazy memory). */
-    int z = o2n_safe_all_zero((const void *)(uintptr_t)base, 64);
-    g_safe_reads = z == -1;
-    O2N_INFO("lazy memory self-test: a read of an unmapped page through the safe reader -> %d%s",
-             z, g_safe_reads ? " (as it should)" : "; the zero-page sample is off");
+    uint64_t tmp[8];
+    int z = o2n_safe_all_zero((const void *)(uintptr_t)base, sizeof(tmp));
+    int cz = o2n_safe_copy(tmp, (const void *)(uintptr_t)base, sizeof(tmp));
+    g_safe_reads = z == -1 && cz == -1;
+    O2N_INFO("lazy memory self-test: unmapped page read %d, copy %d%s", z, cz,
+             g_safe_reads ? "" : " (safe diagnostics disabled)");
     return true;
 }
 
@@ -277,8 +280,11 @@ static uint64_t reserve_side(uint64_t base, uint64_t alias, uint64_t size)
     return sv ? side : 0;
 }
 
-bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift)
+bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
 {
+    if (aliased) {
+        return false;
+    }
     uint64_t sr_total = info(InfoType_SystemResourceSizeTotal);
     uint64_t sr_used = info(InfoType_SystemResourceSizeUsed);
     uint64_t alias = info(InfoType_AliasRegionAddress);
@@ -334,7 +340,7 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift)
         __atomic_store_n(&g_o2n_commit.enabled, 0, __ATOMIC_RELEASE);
         return false;
     }
-    o2n_gate_lazy_setup(base, cap, heap_size, alias);
+    o2n_gate_lazy_setup(base, base, cap, heap_size, alias);
     /* Keep the original GPU side partition even if the larger reservation
        for CPU video mappings is unavailable. Both reserve only addresses. */
     uint64_t side_size = O2N_SIDE_SIZE + O2N_VIDEO_SIDE_SIZE;
@@ -557,4 +563,98 @@ void o2n_commit_log_status(bool final)
     if (other) {
         O2N_INFO("  other pairs: %lu", (unsigned long)other);
     }
+}
+
+uint64_t g_o2n_oom_woken;
+/* oom_gen as commit_asm.s's oom_wait read it before its signal (the
+   exception entry: one thread at a time). */
+uint32_t g_o2n_oom_gen_seen;
+/* memory_wait_wake; a byte commit_asm.s reads too (oom_wait). */
+uint8_t g_o2n_oom_wake;
+#define g_oom_wake g_o2n_oom_wake
+
+void o2n_commit_set_oom_wake(bool on)
+{
+    g_oom_wake = on;
+}
+
+bool o2n_commit_oom_wake(void)
+{
+    return g_oom_wake;
+}
+
+bool o2n_commit_oom_wait(O2nCommit *c)
+{
+    uint32_t g = __atomic_load_n(&c->oom_gen, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&c->oom_want, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&c->oom_waits, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (g_oom_wake) {
+        /* The supervisor sleeps on oom_want (boot.c supervise). */
+        svcSignalToAddress(&c->oom_want, SignalType_Signal, 0, 1);
+    }
+    Result rc = svcWaitForAddress(&c->oom_gen, ArbitrationType_WaitIfEqual, (s32)g,
+                                  (s64)O2N_COMMIT_OOM_WAIT_NS);
+    /* Woken by a give-back, or oom_gen moved before the wait: not a try.
+       Any other result (the thread asked to end) counts, so it never loops
+       without a wait. */
+    if (rc == 0 || rc == O2N_COMMIT_RC_ARB_CHANGED) {
+        __atomic_add_fetch(&g_o2n_oom_woken, 1, __ATOMIC_RELAXED);
+        return false;
+    }
+    return true;
+}
+
+/* oom_waits at the last signal: a thread counts its wait before it reads
+   oom_gen (commit_asm.s, after a barrier) or after (o2n_commit_oom_wait,
+   which reads first); either way a free that sees no new count leaves no
+   thread waiting on the old oom_gen. Spares the SVC for every squeeze while
+   no thread waits. */
+static uint64_t g_oom_signalled;
+
+void o2n_commit_oom_freed(O2nCommit *c)
+{
+    if (!g_oom_wake) {
+        return;
+    }
+    __atomic_add_fetch(&c->oom_gen, 1, __ATOMIC_SEQ_CST);
+    uint64_t w = __atomic_load_n(&c->oom_waits, __ATOMIC_SEQ_CST);
+    if (w == __atomic_load_n(&g_oom_signalled, __ATOMIC_RELAXED)) {
+        return;
+    }
+    __atomic_store_n(&g_oom_signalled, w, __ATOMIC_RELAXED);
+    svcSignalToAddress(&c->oom_gen, SignalType_Signal, 0, -1);
+}
+
+/* nn::ro and NVN share the direct physical mapping. There is no second
+   address to hide or restore when lending module pages. */
+bool o2n_heap_inside(uint64_t addr, uint64_t size)
+{
+    (void)addr;
+    (void)size;
+    return false;
+}
+
+uint64_t o2n_heap_b(uint64_t addr)
+{
+    return addr;
+}
+
+uint64_t o2n_heap_lend(uint64_t addr, uint64_t size, uint32_t *rc)
+{
+    (void)size;
+    *rc = 0;
+    return addr;
+}
+
+uint32_t o2n_heap_reshow(uint64_t addr, uint64_t size)
+{
+    (void)addr;
+    (void)size;
+    return 0;
+}
+
+uint32_t o2n_heap_unmap(uint64_t addr, uint64_t size)
+{
+    return o2n_commit_svc_unmap(addr, size);
 }

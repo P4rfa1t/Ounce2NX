@@ -1,4 +1,4 @@
-# deko3d patches for command buffers, zcull, cubemap views and rendering
+# deko3d patches for command buffers, zcull, blits, render targets and cubemap views
 
 This directory contains unmodified copies of `source/dk_cmdbuf.cpp`,
 `source/maxwell/gpu_3d_zcull.cpp`, `source/maxwell/tic_generate.cpp`, and
@@ -54,6 +54,35 @@ startup, the runtime checks that the addresses for faces 0 and 2 of a
 16x16 cubemap differ by one third of the image size. On success, it logs
 `cubemap view TIC check passed`.
 
+## The 2D engine width fix
+
+`ImageInfo::fromImageView` (in the library's `dk_image.o`) rounds a
+block-linear image's width up to its tile, 64 bytes (16 texels of RGBA8),
+and `dk::detail::Blit2DEngine` hands that width to the 2D engine as the
+surface width. The engine's bilinear filter clamps there, so a filtered
+scaled blit from an image whose width is not a multiple of its tile mixed
+the padding past the right edge into the last column: the runtime's DLSS
+stand-in self-test (an 8x8 RGBA8 picture filtered onto 16x16) read three
+quarters of the right edge's blue and three quarters alpha. The engine
+rounds a block-linear surface's width to the same tiles itself, so the
+layout does not change; Mesa's nouveau driver gives it the true width
+(`nvc0_2d_texture_set`: the level's width times the samples across).
+`o2n_dk_blit.cpp`, our own file, is the library function's link wrapper
+(`-Wl,--wrap` on its symbol in `app/Makefile`; `dk_image.o` calls it): it
+passes each block-linear side's true width (`m_widthMs`) and calls the
+library's function. It needs `source/dk_image.h` (upstream's, unmodified).
+The runtime link map lists the wrapper as `o2n_dk_blit.o`.
+
+## The fence semaphore
+
+`o2n_dk_fence.cpp`, our own file, reads the GPU semaphore a queue fence
+waits for: its CPU address and value (`Fence::_Internal`, the words
+`Fence::internalPoll` compares). The runtime's service thread reads them
+after it signals a game sync's fence, and the game thread that waits for
+the sync compares the word itself, without a service call. It needs
+`source/dk_fence.h` (upstream's, unmodified); it changes nothing in the
+library.
+
 ## How it is built
 
 `app/Makefile` applies `o2n-deko3d.patch` to `source/dk_cmdbuf.cpp` with
@@ -79,7 +108,7 @@ cd deko3d
 for f in dk_cmdbuf.cpp dk_cmdbuf.h dk_ctrlcmd.h dk_memblock.h dk_private.h \
          cmdbuf_writer.h maxwell/command.h maxwell/helpers.h \
          maxwell/gpu_3d_zcull.cpp dk_device.h codesegmgr.h maxwell/image_formats.h \
-         dk_image.h dk_image_descriptor.h maxwell/texture_image_control_block.h \
+         dk_fence.h dk_image.h dk_image_descriptor.h maxwell/texture_image_control_block.h \
          maxwell/tic_generate.cpp; do
     cp source/$f <Ounce2NX>/third_party/deko3d/source/$f
 done
@@ -91,6 +120,16 @@ source files. `include/deko3d.h` comes from the installed package. For a
 newer deko3d, check which fixes still apply, regenerate the corresponding
 patches with `diff -u`, and update the installed package to the same version
 as the copied sources and headers.
+
+## A 3D render target's slice
+
+A colour target's registers end with its base layer (method `0x208 + 0x10 *
+id`), which 0.5.0 never writes: a draw into a 3D texture went to its first
+slice whatever slice the view named. `o2n-deko3d-zcull.patch` also adds
+`o2nCmdBufSetColorTargetLayer`, which writes a target's base layer and,
+when asked, its layer count (method `0x206 + 0x10 * id`: first slice plus
+count), as Mesa's nouveau driver does (`nvc0_validate_fb`). The runtime
+calls it after binding render targets (`rt_bind` in `nvn_dk.c`).
 
 ## The render condition
 

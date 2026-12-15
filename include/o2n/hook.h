@@ -30,7 +30,10 @@
 #include "o2n/rewrite.h"
 
 #define O2N_HOOK_VENEER_WORDS 6
-#define O2N_MAX_MODULE_HOOKS 128
+/* Entries of a hook table at most (the graphics table's; arrays of this many
+   flags sit on the stack where a table is installed). */
+#define O2N_HOOK_TABLE_MAX 128u
+#define O2N_MAX_MODULE_HOOKS O2N_HOOK_TABLE_MAX
 
 typedef struct {
     const char *name; /* mangled symbol name */
@@ -77,7 +80,7 @@ bool o2n_hook_encode(uint64_t entry_addr, uint64_t veneer_addr, uint32_t index, 
                      uint32_t veneer[O2N_HOOK_VENEER_WORDS], uint32_t *entry_insn);
 
 /* Installs one hook at text offset off of a module (a function the module
- * does not export, named by a private profile): veneer from t's patch area,
+ * does not export, named by a game profile): veneer from t's patch area,
  * hook index `index`. Returns false with err set when off is not in text,
  * the patch area is full or the veneer is out of branch range. */
 bool o2n_hook_install_at(uint8_t *img, uint64_t text_size, uint64_t img_addr, O2nRewriteTarget *t,

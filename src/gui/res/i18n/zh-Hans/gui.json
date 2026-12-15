@@ -46,7 +46,10 @@
     "movie_speed_balanced": "均衡 (3)",
     "movie_speed_fast": "快速 (4)",
     "movie_speed_note": "更高的档位转码更快，文件体积可能略有增加。默认档位为 2。",
-    "movie_speed_save_failed": "无法保存编码速度"
+    "movie_speed_save_failed": "无法保存编码速度",
+    "hidden": "隐藏",
+    "shown": "显示",
+    "experimental": "实验性游戏"
   },
   "console": {
     "wifi_ftp": "Wi-Fi（FTP）",
@@ -149,7 +152,13 @@
     "eta_under_minute": "剩余不到 1 分钟",
     "eta_minutes": "剩余约 {0} 分钟",
     "eta_hours": "剩余约 {0} 小时 {1} 分钟",
-    "working": "正在处理…"
+    "working": "正在处理…",
+    "shader_find": "正在查找着色器",
+    "shader_translate": "正在转换着色器",
+    "shader_compile": "正在编译着色器",
+    "second_pass": "第二版 · {0}",
+    "shaders": "个着色器",
+    "sources": "个源文件"
   },
   "setup": {
     "build_title_group": "构建游戏 NSP",
@@ -343,7 +352,26 @@
     "part_ini": "game.ini",
     "part_romfs": "游戏数据（RomFS）",
     "part_shaders": "着色器包（shaders.pack）",
-    "icon_failed": "无法生成图标（{0}）。"
+    "icon_failed": "无法生成图标（{0}）。",
+    "version_label": "版本 {0}（{1}）",
+    "dump_version": "来自转储目录的{0}。",
+    "pack_missing": "缺少资源包",
+    "hidden_games": "所有游戏都处于实验阶段。可在设置中显示这些游戏。",
+    "open_settings": "打开设置",
+    "standard_clocks": "无需超频",
+    "needs_overclock": "需要超频",
+    "experimental": "实验性",
+    "checking_movies": "正在检查视频…",
+    "check_failed": "无法检查视频。{0}",
+    "movie_missing": "有 {0} 个视频需要重新编码，才能正常播放。",
+    "movie_incomplete": "视频包缺少 {0} 个视频（共需 {1} 个），请重新编码。",
+    "movie_settings": "视频包与当前设置不符，请重新编码。",
+    "movie_file": "找不到视频包 {0}。请重新连接存储设备并刷新。",
+    "movie_complete": "视频包已包含所需的全部 {0} 个视频。",
+    "movie_unneeded": "没有需要重新编码的视频。",
+    "shader_warning": "缺少着色器包，游戏无法运行。",
+    "pack_warning": "缺少{0}，游戏可能无法正常运行。",
+    "both_packs": "{0}和{1}"
   },
   "engine": {
     "python_failed": "无法启动 Python（{0}）。",

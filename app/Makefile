@@ -17,7 +17,7 @@ FRONT       ?= game
 INCLUDES    := ../include
 DATA        :=
 APP_AUTHOR  := Ounce2NX contributors
-APP_VERSION := 0.1.4.1
+APP_VERSION := 0.1.5
 NO_ICON     := 1
 
 ifeq ($(FRONT),game)
@@ -28,15 +28,24 @@ SOURCES     := ../src/game ../src/runtime ../src/common
 CONFIG_JSON := ../config/game.npdm.json
 APP_TITLE   := Ounce2NX game runtime
 # Lazy memory's exception entry runs before libnx's (src/runtime/commit_asm.s).
-# The GPU command submission ioctl is wrapped to keep the driver's result of
-# a refused submission (src/runtime/nvn_dk.c), which deko3d does not report.
+# The GPU command submission ioctl is wrapped to ask again while the driver
+# is busy, as the Switch 1 SDK does, and to keep the driver's result of a
+# refused submission (src/runtime/nvn_dk.c), which deko3d does not report.
+# The append of a submission entry is wrapped to hand the driver at most
+# KICK_ENTRIES at a time (nvn_dk.c), not libnx's 2040.
 # deko3d's memory block destroy is wrapped to note the GPU range that goes,
 # for the GPU fault report (nvn_dk.c).
+# The default display open is wrapped to keep libnx's display: vi opens a
+# display once per client, and the game's vsync event needs it (gfx_service.c).
+# deko3d's 2D engine blit is wrapped to give it an image's true width
+# (third_party/deko3d/o2n_dk_blit.cpp).
+DK_BLIT2D     := _ZN2dk6detail12Blit2DEngineEPNS0_6CmdBufERKNS0_9ImageInfoES5_RKNS0_10BlitParamsEiijj
 # Keep libnx's VI session from startup and open its window only on demand.
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
                  -Wl,--wrap=nvGpuChannelKickoff -Wl,--wrap=nvGpuChannelAppendEntry \
                  -Wl,--wrap=nwindowQueueBuffer \
-                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=__nx_win_init -Wl,--wrap=__nx_win_exit
+                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=__nx_win_init -Wl,--wrap=__nx_win_exit \
+                 -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D)
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
 # graphics self-test's own shaders.
@@ -80,6 +89,8 @@ export VPATH        := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
 export DEPSDIR      := $(CURDIR)/$(BUILD)
 
 CFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
+# Keep physical-memory compression without the lazy-heap alias backend.
+CFILES      := $(filter-out zram.c heapalias.c pinfault.c zalias_probe.c,$(CFILES))
 CPPFILES    := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES    := $(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
@@ -264,6 +275,22 @@ o2n_dk_tic.o: o2n_dk_tic.cpp
 OFILES      += o2n_dk_tic.o
 $(OUTPUT).elf: o2n_dk_tic.o
 -include o2n_dk_tic.d
+# deko3d's 2D engine blit with an image's true width (o2n_dk_blit.cpp, our
+# wrapper of the library's dk::detail::Blit2DEngine).
+o2n_dk_blit.o: $(DK_DIR)/o2n_dk_blit.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -I$(DK_DIR)/source/maxwell -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_blit.o
+$(OUTPUT).elf: o2n_dk_blit.o
+-include o2n_dk_blit.d
+# A queue fence's GPU semaphore (o2n_dk_fence.cpp, our own reader): the
+# service thread hands it to game threads that wait for a sync.
+o2n_dk_fence.o: $(DK_DIR)/o2n_dk_fence.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_fence.o
+$(OUTPUT).elf: o2n_dk_fence.o
+-include o2n_dk_fence.d
 endif
 
 %.bin.o %_bin.h : %.bin
@@ -281,6 +308,7 @@ UAM := $(DEVKITPRO)/tools/bin/uam$(HOST_EXE)
 up%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
 imagestore%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
 benchfetch%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
+benchfast%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
 # Which uam that is ("o2n" or "stock") stays in the file uam-kind, written
 # only when it changes. Shaders that select the patched compiler and
 # nvn_upscale.o (which uses O2N_UAM_PATCHED) rebuild when it changes.
@@ -296,6 +324,7 @@ UP_DKSH += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(notdir $(wildcard $(TOPDIR)/../s
 UP_DKSH += $(UP_VARIANTS:.glsl=.dksh) $(UP_VARIANTS:_fsh.glsl=tm_fsh.dksh)
 IMAGESTORE_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/imagestore*.glsl)))
 PATCHED_DKSH := $(UP_DKSH) $(IMAGESTORE_DKSH) benchfetchbuf_csh.dksh benchfetchrow_csh.dksh
+PATCHED_DKSH += $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/benchfast*.glsl)))
 $(PATCHED_DKSH) nvn_upscale.o: uam-kind
 $(PATCHED_DKSH): $(O2N_UAM)
 # Generate the filter variants before applying the usual tone-map rule.

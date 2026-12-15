@@ -142,6 +142,23 @@ class SettingsTab : public brls::Box
         moviePanel->addView(speedRow);
         moviePanel->addView(speedNote);
         p.column->addView(moviePanel);
+
+        // Experimental profiles are visible by default.
+        auto g = heading(tr("gui/app/games"));
+        g->setMarginTop(gap::xl);
+        g->setMarginBottom(gap::m);
+        p.column->addView(g);
+        auto gp = panel();
+        experimental = new Segmented({ tr("gui/settings/hidden"), tr("gui/settings/shown") }, settings().experimental == "off" ? 0 : 1,
+                                     [](int i) {
+                                         settings().experimental = i == 1 ? "on" : "off";
+                                         saveSettings();
+                                         gamesChanged();
+                                     });
+        auto er = formRow(tr("gui/settings/experimental"), experimental);
+        er->setMarginTop(0);
+        gp->addView(er);
+        p.column->addView(gp);
     }
 
   private:
@@ -151,6 +168,7 @@ class SettingsTab : public brls::Box
     Segmented* bestOfTwo;
     Segmented* rebuilds;
     Segmented* movieSpeed;
+    Segmented* experimental;
 
     // A row with a number field (empty: the default the placeholder shows),
     // an optional unit, and beside them what a refused value should be.

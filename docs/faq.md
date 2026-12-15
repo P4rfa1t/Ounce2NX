@@ -9,7 +9,8 @@ calls and services, and the graphics.
 ### Which games work?
 
 The [public profiles](../games/) include Pokopia, Mario Tennis Fever,
-Fast Fusion and Fire Emblem: Fortune's Weave. Persona 3 Reload has also
+Fast Fusion, Donkey Kong Bananza (experimental, requires overclocking)
+and Fire Emblem: Fortune's Weave. Persona 3 Reload has also
 run on Switch 1 with a local profile. See the [hardware results](../README.md#switch-1-hardware-results)
 for tested scenes, frame rates and the current stopping point.
 

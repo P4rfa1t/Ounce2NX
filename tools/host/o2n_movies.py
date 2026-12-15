@@ -27,7 +27,12 @@ packets as the original and the same duration.
 
   o2n_movies.py [--nro NRO] [--max 1280x720] [--fps 30] [--max-rate 4]
                 [--crf 30] [--remote HOST]
-                [--hwdec vaapi] [--only PATH]... [--list] ROMFS WORK
+                [--hwdec vaapi] [--only PATH]... [--list] [--check PACK] ROMFS WORK
+
+--check PACK says whether an existing pack holds every movie the options
+re-encode, at its place in this dump (one JSON line): a pack made with a
+lower bar (larger size or higher frame rate) or for another update misses
+some. How the movies in it were made (size, frame rate) is not checked.
 
 The modules in the modules folder next to ROMFS (sdftp.py pull-modules)
 are read as if given with --nro.
@@ -305,6 +310,47 @@ def write_pack(out, ranges):
         os.replace(tmp, out)
 
 
+def read_pack(path):
+    """A pack's ranges: [{path, file_size, offset, length, check}]."""
+    with open(path, "rb") as f:
+        head = f.read(HEADER)
+        if len(head) < HEADER or head[:8] != MAGIC:
+            raise Error("%s is not a movie pack" % path)
+        n, esz = struct.unpack_from("<II", head, 8)
+        if esz != ENTRY or n > 1 << 16:
+            raise Error("%s: an unknown pack layout" % path)
+        table = f.read(ENTRY * n)
+    if len(table) < ENTRY * n:
+        raise Error("%s is cut short" % path)
+    out = []
+    for i in range(n):
+        e = table[i * ENTRY:(i + 1) * ENTRY]
+        fs, off, ln, _at, chk = struct.unpack_from("<QQQQQ", e, 0x100)
+        out.append({"path": e[:PATH_MAX].split(b"\0", 1)[0].decode(errors="replace"),
+                    "file_size": fs, "offset": off, "length": ln, "check": chk})
+    return out
+
+
+def check_pack(romfs, wanted_movies, pack):
+    """How a pack covers the movies to re-encode: each needs a range at its
+    place in this dump (file, size, offset, and the check of the original's
+    first bytes the runtime compares)."""
+    ranges = {(r["path"], r["offset"]): r for r in read_pack(pack)}
+    missing, stale = [], []
+    for m in wanted_movies:
+        r = ranges.get((m.romfs_file, m.offset))
+        if r is None:
+            missing.append(m.path)
+            continue
+        with open(os.path.join(romfs, m.romfs_file), "rb") as f:
+            f.seek(m.offset)
+            orig = f.read(min(r["length"], CHECK))
+        if r["file_size"] != m.file_size or r["check"] != fnv64(orig):
+            stale.append(m.path)
+    return {"wanted": len(wanted_movies), "ranges": len(ranges), "missing": missing,
+            "stale": stale}
+
+
 # --- finding the movies -----------------------------------------------------------------
 
 
@@ -569,13 +615,11 @@ def extract(romfs, m, folder):
     return src, digest
 
 
-# The bitrate cap without --max-rate: 4 Mbit/s for a 1280x720 video at 30 fps
-# (one title's movies decoded on the console at 8 ms a packet with it), scaled
-# with the new video's pixels and, above 30, its frames a second, so every
-# size gets as many bits a pixel (the other sizes are unchecked).
+# The bitrate cap without --max-rate: 4 Mbit/s for a 1280x720 video at 30 fps,
+# scaled with the new video's pixels and, above 30, its frames a second, so
+# every size gets as many bits a pixel.
 AUTO_KBPS = 4000
-# The largest --max: larger movies were not checked on the console, and a
-# larger decode is unlikely to keep up there.
+# The largest --max: a larger decode is unlikely to keep up on the console.
 MAX_SIZE = (1280, 720)
 AUTO_PIXELS = 1280 * 720
 AUTO_FPS = 30
@@ -964,6 +1008,9 @@ def main():
     ap.add_argument("--only", action="append", default=[], help="only this movie (repeatable)")
     ap.add_argument("--list", action="store_true", help="list the movies and stop")
     ap.add_argument("--pack", help="output (default WORK/movies.pack)")
+    ap.add_argument("--check", metavar="PACK",
+                    help="whether PACK holds every movie these options re-encode, for this "
+                         "dump; prints one line 'o2n_movies: check: {json}' and stops")
     a = ap.parse_args()
     try:
         a.max = tuple(int(x) for x in a.max.lower().split("x"))
@@ -988,6 +1035,15 @@ def main():
         v = m.info["video"]
         print("  %-60s %4dx%-4d %s  %.1f MiB" % (m.path, v["width"], v["height"],
                                                 v["r_frame_rate"], m.size / 2**20))
+    if a.check:
+        try:
+            r = check_pack(a.romfs, big, a.check)
+        except (OSError, Error) as e:
+            print("o2n_movies: %s" % e, file=sys.stderr)
+            return 1
+        r["movies"] = len(movies)
+        print("o2n_movies: check: %s" % json.dumps(r, sort_keys=True))
+        return 0
     if a.list or not big:
         return 0
     check_range_count(len(big))

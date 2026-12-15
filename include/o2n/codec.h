@@ -17,6 +17,12 @@ typedef bool (*O2nReadAt)(void *ctx, uint64_t offset, void *dst, size_t size);
  * bytes written, -1 for malformed data, or -2 when a read fails. */
 long o2n_lz4_stream(O2nReadAt read, void *ctx, uint64_t offset, size_t size,
                    uint8_t *scratch, size_t scratch_size, uint8_t *dst, size_t dstcap);
+/* Encodes n (<= O2N_LZ4_MAX_IN) bytes as one raw LZ4 block of at most cap
+   bytes; tab is scratch of 1 << O2N_LZ4_HASH_LOG entries. Returns the size,
+   or 0 if the block does not fit in cap. */
+#define O2N_LZ4_MAX_IN 0x10000u /* 16-bit offsets and hash table positions */
+#define O2N_LZ4_HASH_LOG 12
+size_t o2n_lz4_compress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, uint16_t *tab);
 
 /* A SHA-256 state. On the console the streaming functions below run on the
    CPU's SHA-256 instructions through libnx's context, kept in `room`

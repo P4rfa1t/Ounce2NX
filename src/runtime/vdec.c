@@ -94,7 +94,7 @@ void vd_wake_worker(void)
 
 /* The player's events are the SDK's in-process system events: an
    application on a Switch 1 may make no kernel events (its resource limit
-   allows 0; svcCreateEvent answered 0x10801 on the console), and the game
+   allows 0; svcCreateEvent answers 0x10801), and the game
    waits on them through nn::os only. nn::os signals them on threads the SDK
    knows: a game thread does it in its call, and what the worker finishes is
    signalled by the notifier, a thread made with nn::os::CreateThread at the
@@ -102,11 +102,10 @@ void vd_wake_worker(void)
    g_vd.lk, and the notifier applies the latest state, so a game thread's
    newer state is never undone by an older one of the worker's. */
 
-/* The notifier's ThreadType (0x1c0 bytes in the SDK read for movie.c; 0x400
-   leaves room) and its stack:
-   nn::os::CreateThread maps the stack into the stack region (svcMapMemory),
-   which makes these pages inaccessible meanwhile, so they are whole pages
-   that nothing else uses. */
+/* The notifier's ThreadType (0x1c0 bytes in the SDK; 0x400 leaves room)
+   and its stack: nn::os::CreateThread maps the stack into the stack region
+   (svcMapMemory), which makes these pages inaccessible meanwhile, so they
+   are whole pages that nothing else uses. */
 #define VD_NOTIFIER_PRIO 10 /* nn::os priority (16 is the default) */
 static uint8_t g_nt_thread[0x400] __attribute__((aligned(16)));
 static uint8_t g_nt_stack[0x8000] __attribute__((aligned(0x1000)));
@@ -152,7 +151,7 @@ static VdDec *dec_of(void *t)
     return d->key == h->key && !d->quit ? d : NULL;
 }
 
-/* The pool's number (index + 1), or 0 if the type is not one of ours. */
+/* The pool's number (index + 1), or 0 if the runtime did not make the type. */
 static uint32_t pool_of(const void *t)
 {
     const VdTypeHead *h = t;
@@ -1085,7 +1084,7 @@ static void read_note(const VdFrame *fr, uint16_t x, uint16_t y, uint16_t w, uin
 /* The picture of pool image i, the region x, y, w, h, as NV12: luma rows at
    ystride, interleaved chroma rows at uvstride. A missing picture reads as
    black. The region may reach the picture's size rounded up to even (a
-   player sizes its pool so; one title's rounds (w + 1) & ~1): the luma
+   player sizes its pool so, as (w + 1) & ~1): the luma
    column and row past an odd picture repeat its last ones. */
 static uint32_t hk_read_nv12(const void *t, uint32_t i, uint16_t x, uint16_t y, uint16_t w,
                              uint16_t h, void *ydst, uint64_t ystride, uint64_t ysize,

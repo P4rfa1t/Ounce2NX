@@ -17,6 +17,13 @@ Commands:
                               (games/<folder>/local.ini: exefs, icon,
                               shader_pack, movie_pack); an empty value
                               removes the key
+  movies <folder>             re-encode movies above the selected size or
+                              frame rate into the game's movie
+                              pack (tools/host/o2n_movies.py)
+  movies-check <folder>       whether the game's movie pack holds every
+                              movie that needs re-encoding (state's
+                              "movies" keeps the answer until the pack,
+                              the dump or the tool changes)
   build-nsp <folder>          build/games/<name>.nsp (scripts/pack-game.py), or
                               <O2N_OUTPUT>/titles/<name>.nsp
   build-app                   the runtime and the settings app from source
@@ -78,7 +85,7 @@ Commands:
                               dump yet (result "nup"; nup extracts it)
   adopt-local <checkout>      copy each game's local.ini from another
                               checkout where this one has none, and the
-                              profiles made here (new-game) it lacks
+                              profiles made there (pack-game.py new) it lacks
   setup-python                make external/shader-venv (the extractor's
                               Python) from tools/shaders/requirements.txt
   movies <folder>             build the game's movie pack with FFmpeg.
@@ -702,14 +709,29 @@ def game_info(folder):
         version = None
     several = profile_mod().versions(d)
     vdir = profile_mod().version_dir(d) if several else None
+    try:
+        names = profile_mod().game_versions(d)
+    except profile_mod().ProfileError:
+        names = {}
     return {
         "folder": folder,
         "name": keys.get("name", folder),
         "version": version,
+        # The game's own name of each version (game_version, such as
+        # 1.1.1), by version number as text; a version without one is left
+        # out (a front end shows the number).
+        "version_names": {str(v): n for v, n in names.items()},
+        # A profile still being made: shown by default unless hidden.
+        "experimental": keys.get("experimental", "").split(" #", 1)[0].strip().lower() in
+        ("1", "yes", "true", "on"),
+        # The game needs the console overclocked to play well
+        # (overclocking = required): front ends list it apart.
+        "overclocking": keys.get("overclocking", "").split(" #", 1)[0].strip() == "required",
         "local": local,
         "has_local": os.path.isfile(os.path.join(d, profile_mod().LOCAL_NAME)),
         # What the chosen movie pack was made with, when the app made it.
-        "movie_pack_made": movie_pack_made(local["movie_pack"]) if local["movie_pack"] else None,
+        "movie_pack_made": movie_pack_made(os.path.expanduser(local["movie_pack"]))
+        if local["movie_pack"] else None,
         # A game whose patches name a module it loads at run time (nro0+...)
         # needs those modules next to its dump before its shaders can be
         # extracted.
@@ -776,7 +798,7 @@ def dump_check(info):
 
 def made_for(info):
     """The versions the profile is made for, for messages."""
-    return " or ".join(version_name(v) for v in info["versions"]) or "another version"
+    return " or ".join(version_name(v, info) for v in info["versions"]) or "another version"
 
 
 def exefs_check(info, exefs, version=None):
@@ -800,7 +822,7 @@ def exefs_check(info, exefs, version=None):
     if not os.path.isdir(romfs):
         return False, "No romfs folder next to %s." % exefs
     # A copy that did not finish: its module IDs (in the header) still pass,
-    # and the shader step fails much later (a WSL2 run, 12-03).
+    # and the shader step fails much later.
     try:
         names = sorted(os.listdir(exefs))
     except OSError:
@@ -875,8 +897,14 @@ def dump_root(exefs):
     return ""
 
 
-def version_name(v):
-    return "the base game" if v == 0 else "update %d" % v
+def version_name(v, info=None):
+    """A version for messages: the game's own name of it when the profile
+    has one (game_version), else the base game or the update's number."""
+    num = "the base game" if v == 0 else "update %d" % v
+    name = (info or {}).get("version_names", {}).get(str(v))
+    if name:
+        return "version %s (%s)" % (name, num)
+    return num
 
 
 def scan_dump(info, path):
@@ -934,7 +962,7 @@ def scan_dump(info, path):
             if ok:
                 out.append({"version": None, "exefs": exefs, "ok": True, "detail": detail})
                 continue
-        label = version_name(v)
+        label = version_name(v, info)
         detail = "%s; the profile is made for %s." % (label[0].upper() + label[1:], made_for(info))
         out.append({"version": v, "exefs": exefs, "ok": False, "detail": detail})
     return root, out, named
@@ -998,7 +1026,7 @@ def cmd_dump_root(args):
         cmd_set_local([args[0], "exefs=" + pick["exefs"]])
         return {"root": root, "exefs": pick["exefs"], "version": pick["version"],
                 "candidates": cands}
-    found = [version_name(c["version"]) for c in (good if len(good) > 1 else cands)
+    found = [version_name(c["version"], info) for c in (good if len(good) > 1 else cands)
              if c["version"] is not None]  # (a hand-made exefs has none)
     found = ", ".join(found[:-1]) + " and " + found[-1] if len(found) > 1 else "".join(found)
     if len(good) > 1:
@@ -1019,7 +1047,9 @@ def cmd_dump_root(args):
 
 # --- a new game ----------------------------------------------------------
 
+
 NAME_MAX = 64
+
 
 
 def folder_for(name):
@@ -1232,10 +1262,28 @@ def cmd_state(args):
     steps[-1]["waits"] = (["modules"] if info["loads_modules"] and not
                           (info["local"].get("exefs") and have_modules(info)) else [])
     nxt = next((s["id"] for s in steps if s["status"] != "done"), None)
+    movies = movies_state(info, args[0])
+    movies["unfinished"] = movies_unfinished(args[0], info)
+    # What the game needs to run that is not there yet: the front end says
+    # so on the game's page and before a copy (it does not stop either).
+    warnings = []
+    # A pack to build again (another dump, a new compiler) is the step's
+    # own message: the game still has one.
+    spack = os.path.expanduser(info["local"].get("shader_pack") or "")
+    if not spack or not os.path.isfile(spack):
+        warnings.append({"id": "shaders", "text": "The game needs its shader pack: without it, "
+                         "it does not run."})
+    if movies["status"] == "missing":
+        warnings.append({"id": "movies", "text": "The game needs its movie pack: " +
+                         movies["text"][:-1] + " to play right."})
+    elif movies["status"] in ("incomplete", "no_file"):
+        warnings.append({"id": "movies", "text": movies["text"] +
+                         " The game needs its movie pack to play right."})
     con = checks.get("console", {})
     copy = {"parts": copy_state(info, args[0]),
             "needs": [con["title"]] if con.get("status") not in ("ok", None) else []}
     return {"game": info, "steps": steps, "next": nxt, "job": job,
+            "movies": movies, "warnings": warnings,
             "work": job_dir(args[0]), "copy": copy, "nsp": nsp_path(info),
             "dump_choices": dump_choices(info),
             "pack_target": profile_mod().pack_path(args[0], work_version(args[0])) or
@@ -1492,8 +1540,7 @@ def movie_progress_line(line):
 
 
 def cmd_movies(args):
-    """Re-encodes the game's movies larger than movie_size (local.ini,
-    default 1280x720) or faster than movie_fps (default 30) with
+    """Re-encodes the game's movies above the selected limits with
     tools/host/o2n_movies.py into a movie pack, chosen as the game's
     movie_pack. The options it was made with go next to it (.json)."""
     if len(args) != 1:
@@ -1520,17 +1567,26 @@ def cmd_movies(args):
     os.makedirs(os.path.dirname(out), exist_ok=True)
     # The choice in local.ini (checked when the profile was read); the
     # bitrate cap follows the size and frame rate (o2n_movies.py AUTO_KBPS).
-    keys = read_keys(profile_dir(folder))[0]
-    made = movie_options(keys)
+    made = movie_options(info.get("local", {}))
     opts = ["--max", made["size"], "--speed", str(movie_speed())]
     if made["fps"] != "original":
         opts += ["--fps", made["fps"]]
-    tool = os.environ.get("O2N_MOVIES") or os.path.join(REPO, "tools", "host", "o2n_movies.py")
+    tool = movies_tool()
     jobs, threads = movie_parallelism()
     # -u: its lines as they come (the progress), not when it ends.
     argv = [sys.executable, "-I", "-X", "utf8", "-u", tool, "--jobs", str(jobs),
             "--threads", str(threads)] + opts + \
         ["--pack", out, romfs, work]
+    # Removed when the run ends well; a stop leaves it (movies_unfinished).
+    run_mark = os.path.join(work, MOVIES_RUN_NAME)
+    try:
+        with open(run_mark + ".tmp", "w") as f:
+            json.dump(movies_run_key(info), f)
+        os.replace(run_mark + ".tmp", run_mark)
+    except OSError as e:
+        # The marker only controls the Continue label, not the encoder cache.
+        emit("log", level="warn", text=redact(str(e)))
+        run_mark = None
     total, done, first, fatal, found = 0, 0, None, None, None
     structured = False
     emit("progress", task="movies", phase="scanning", done=0, total=0,
@@ -1554,8 +1610,12 @@ def cmd_movies(args):
         m = re.match(r"o2n_movies: (\d+) WebM movies, (\d+) larger", line)
         if m:
             found, total = int(m.group(1)), int(m.group(2))
+        extra = {}
         if line.startswith("  encoded "):
             done += 1
+            secs = re.search(r", about (\d+) s left$", line)
+            if secs:
+                extra = {"eta_sec": int(secs.group(1)), "eta": int(secs.group(1)), "left": time_left_text(int(secs.group(1)))}
         if from_movies and not warning and not m and " range(s), " not in detail:
             if detail.startswith("error: "):
                 fatal = fatal or detail[len("error: "):]
@@ -1564,11 +1624,13 @@ def cmd_movies(args):
         if not structured:
             emit("progress", task="movies", done=done, total=total, unit="movies", unit_key="movies",
                  phase="encoding" if total else "scanning",
-                 text="Re-encoding" if total else "Looking for movies")
+                 text="Re-encoding" if total else "Looking for movies", **extra)
     rc = p.wait()
     if rc:
         raise Failure("movies_failed", "Re-encoding stopped: %s" % (fatal or first or "exit %d" % rc),
                       "The Activity page has its output.")
+    if run_mark and (os.path.isfile(out) or not total):
+        os.remove(run_mark)
     if not total:
         # Nothing to re-encode with these options: the app's own older pack
         # goes too (the next copy takes it off the card), so the game plays
@@ -1579,6 +1641,9 @@ def cmd_movies(args):
                 if os.path.isfile(f):
                     os.remove(f)
             choose_pack(folder, "movie_pack", "")
+        if run_mark:
+            save_movies_check(folder, game_info(folder),
+                              {"movies": found, "wanted": 0, "missing": [], "stale": []})
         return dict(made, count=0, movies=found, pack=None)
     if not os.path.isfile(out):
         raise Failure("movies_failed", "The re-encode ended without %s." % out,
@@ -1587,6 +1652,9 @@ def cmd_movies(args):
         json.dump(made, f)
     os.replace(out + ".json.tmp", out + ".json")
     choose_pack(folder, "movie_pack", out)
+    # What it re-encoded is all that needs it (the same rule as the check).
+    save_movies_check(folder, game_info(folder),
+                      {"movies": found, "wanted": total, "missing": [], "stale": []})
     return dict(made, count=total, movies=found, pack=out)
 
 
@@ -1596,6 +1664,184 @@ def movie_options(keys):
     pm = profile_mod()
     return {"size": keys.get("movie_size") or pm.MOVIE_DEFAULTS["movie_size"],
             "fps": keys.get("movie_fps") or pm.MOVIE_DEFAULTS["movie_fps"]}
+
+
+MOVIES_CHECK_NAME = "check.json"  # in the game's movie work folder
+# A re-encode that has not ended (stopped, failed, or the app closed): its
+# finished movies are kept, so the next run goes on from them.
+MOVIES_RUN_NAME = "run.json"
+
+
+def movies_run_key(info):
+    """What a re-encode's kept movies hold for: the dump's RomFS and the
+    options."""
+    return {"romfs": dump_paths(info)[1], "options": movie_options(info["local"])}
+
+
+def movies_unfinished(folder, info):
+    """Whether a re-encode of this dump with these options started and did
+    not end: the front end offers to continue it."""
+    try:
+        with open(os.path.join(job_dir(folder), "movies", MOVIES_RUN_NAME)) as f:
+            return json.load(f) == movies_run_key(info)
+    except (OSError, ValueError):
+        return False
+
+
+def movies_tool():
+    return os.environ.get("O2N_MOVIES") or os.path.join(REPO, "tools", "host", "o2n_movies.py")
+
+
+def movies_check_path(folder):
+    return os.path.join(job_dir(folder), "movies", MOVIES_CHECK_NAME)
+
+
+def movies_check_key(info):
+    """What a movie check's answer holds for: the chosen pack (path, size
+    and date), the dump and its modules, the options and the tool."""
+    pack = os.path.expanduser(info["local"].get("movie_pack") or "")
+    pack = os.path.abspath(pack) if pack else ""
+    romfs = dump_paths(info)[1]
+    cra = os.path.join(REPO, "tools", "shaders", "o2n_cra.py")
+    return {"pack": pack, "pack_file": file_stamp(pack) if pack else None,
+            "romfs": romfs, "romfs_files": tree_stamp(romfs), "dump": dump_stamp(info),
+            "options": movie_options(info["local"]), "tool": [file_sum(movies_tool()), file_sum(cra)]}
+
+
+def tree_stamp(top):
+    """A folder's file count, total size and newest date: a RomFS put back
+    or extracted again at the same place is checked again."""
+    n = size = newest = 0
+    for d, _, files in os.walk(top):
+        for name in files:
+            try:
+                st = os.stat(os.path.join(d, name))
+            except OSError:
+                continue
+            n, size, newest = n + 1, size + st.st_size, max(newest, int(st.st_mtime))
+    return [n, size, newest]
+
+
+def save_movies_check(folder, info, result):
+    path = movies_check_path(folder)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump({"key": movies_check_key(info), "result": result}, f)
+    os.replace(path + ".tmp", path)
+
+
+def movies_state(info, folder):
+    """The movie pack, for state: {"status", "text", "wanted", "missing"}.
+    status: complete, incomplete (it lacks movies, or was made for another
+    dump), missing (movies need re-encoding and no pack is chosen),
+    not_needed (no movie needs it), no_file (the chosen pack is not there),
+    unknown (not checked for this pack and dump: movies-check; "check" is
+    a short id of what a check would hold for)."""
+    pack = os.path.expanduser(info["local"].get("movie_pack") or "")
+    if pack and not os.path.isfile(pack):
+        return {"status": "no_file", "wanted": None, "missing": None,
+                "text": "%s is not there. If it is on another drive, connect it, then "
+                        "Refresh." % pack}
+    result, key = None, None
+    if dump_check(info)[0]:
+        key = movies_check_key(info)
+        try:
+            with open(movies_check_path(folder)) as f:
+                kept = json.load(f)
+            if isinstance(kept, dict) and kept.get("key") == key:
+                result = kept.get("result")
+        except (OSError, ValueError):
+            pass
+    if not isinstance(result, dict):
+        # "check": what a check would hold for, in short: a front end checks
+        # again when it changes (another pack file, dump, RomFS or tool).
+        return {"status": "unknown", "wanted": None, "missing": None, "text": "",
+                "check": hashlib.sha1(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
+                if key else ""}
+    try:
+        wanted = int(result.get("wanted") or 0)
+        lack = len(result.get("missing") or []) + len(result.get("stale") or [])
+    except (TypeError, ValueError):
+        return {"status": "unknown", "wanted": None, "missing": None, "text": ""}
+    if wanted == 0:
+        return {"status": "not_needed", "wanted": 0, "missing": 0,
+                "text": "No movie of this game needs re-encoding."}
+    if not pack:
+        return {"status": "missing", "wanted": wanted, "missing": wanted,
+                "text": "%d movie%s of this game need%s re-encoding." % (
+                    wanted, "" if wanted == 1 else "s", "s" if wanted == 1 else "")}
+    if lack:
+        return {"status": "incomplete", "wanted": wanted, "missing": lack,
+                "text": "The movie pack lacks %d of the %d movies that need re-encoding: "
+                        "re-encode it." % (lack, wanted)}
+    # The check sees where the movies are, not how they were made: the
+    # app's record beside the pack says that (an older app's 960x540, or
+    # Original fps). A pack without a record is taken as it is.
+    made = info.get("movie_pack_made")
+    if made and made != movie_options(info["local"]):
+        return {"status": "incomplete", "wanted": wanted, "missing": 0,
+                "text": "The movie pack was made at %s, %s: re-encode it with the selected settings." % (
+                    made["size"], "original frame rates" if made["fps"] == "original" else
+                    made["fps"] + " fps")}
+    return {"status": "complete", "wanted": wanted, "missing": 0,
+            "text": "All %d movies that need re-encoding are in the pack." % wanted}
+
+
+def cmd_movies_check(args):
+    """Checks the chosen movie pack against the dump: every movie above
+    the chosen limits must be in it (o2n_movies.py
+    --check); with no pack, how many need it (--list). The answer is kept
+    until the pack, the dump or the tool changes."""
+    if len(args) != 1:
+        raise Failure("usage", "usage: movies-check <folder>")
+    folder = args[0]
+    profile_dir(folder)
+    pin_version(folder)
+    info = game_info(folder)
+    ok, detail = dump_check(info)
+    if not ok:
+        raise Failure("no_dump", detail, "Choose the dump first.")
+    if info["loads_modules"] and not have_modules(info):
+        raise Failure("no_modules", "The game's modules are not fetched yet.",
+                      "Fetch them first (step 3).")
+    if not which_any("ffprobe"):
+        raise Failure("no_ffmpeg", "ffmpeg with VP9: ffprobe not found.", fix_for("ffmpeg"))
+    pack = os.path.expanduser(info["local"].get("movie_pack") or "")
+    if pack and not os.path.isfile(pack):
+        return movies_state(info, folder)
+    _exefs, romfs, _mods = dump_paths(info)
+    work = os.path.join(job_dir(folder), "movies", "check")
+    os.makedirs(work, exist_ok=True)
+    made = movie_options(info["local"])
+    argv = [sys.executable, "-I", "-X", "utf8", "-u", movies_tool(), "--max", made["size"]]
+    if made["fps"] != "original":
+        argv += ["--fps", made["fps"]]
+    argv += (["--check", pack] if pack else ["--list"]) + [romfs, work]
+    emit("progress", task="movies-check", done=0, total=0, unit="movies",
+         text="Checking the movies")
+    r = subprocess.run(argv, cwd=REPO, stdin=subprocess.DEVNULL, capture_output=True,
+                       encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
+    result, first = None, None
+    for line in (r.stdout + "\n" + r.stderr).splitlines():
+        if line.strip():
+            emit("log", level="info", text=redact(line.rstrip()))
+        if line.startswith("o2n_movies: check: "):
+            try:
+                result = json.loads(line[len("o2n_movies: check: "):])
+            except ValueError:
+                pass
+        m = re.match(r"o2n_movies: (\d+) WebM movies, (\d+) larger", line)
+        if m and not pack:
+            result = {"movies": int(m.group(1)), "wanted": int(m.group(2)), "missing": [],
+                      "stale": []}
+        if first is None and line.startswith("o2n_movies: ") and not m and \
+                not line.startswith("o2n_movies: check: "):
+            first = line[len("o2n_movies: "):]
+    if r.returncode or result is None:
+        raise Failure("movies_failed", "The movie check stopped: %s" % redact(
+            first or "exit %d" % r.returncode), "The Activity page has its output.")
+    save_movies_check(folder, info, result)
+    return movies_state(info, folder)
 
 
 def movie_pack_made(pack):
@@ -1742,7 +1988,7 @@ def cmd_nup(args):
         vers = sorted(weight)
         if not vers:
             have = sorted({nup_version(p) for p in held})
-            names = [version_name(v) for v in have]
+            names = [version_name(v, info) for v in have]
             names = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else \
                 "".join(names) or "no game"
             raise Failure("no_package", "This NUP holds %s; the profile is made for %s." % (
@@ -2752,18 +2998,33 @@ def cmd_shaders(args):
 PROGRESS = [
     (re.compile(r"o2n_shextract: (\d+)/(\d+) files"), "extract", "files",
      "Part 1 of 3, finding the shaders"),
-    (re.compile(r"o2n_shbuild: translated (\d+) of (\d+)"), "translate", "shaders",
-     "Part 2 of 3, translating"),
-    (re.compile(r"o2n_shbuild: compiled (\d+) of (\d+)"), "compile", "sources",
-     "Part 3 of 3, compiling"),
+    (re.compile(r"o2n_shbuild: translated (\d+) of (\d+)(?:, about (\d+) s left)?"), "translate",
+     "shaders", "Part 2 of 3, translating"),
+    (re.compile(r"o2n_shbuild: compiled (\d+) of (\d+)(?:, about (\d+) s left)?"), "compile",
+     "sources", "Part 3 of 3, compiling"),
     # o2n_shbuild's second version of each shader (without one translator step)
-    (re.compile(r"o2n_shbuild: second version: translated (\d+) of (\d+)"), "translate", "shaders",
-     "Part 3 of 3, second version: translating"),
-    (re.compile(r"o2n_shbuild: second version: compiled (\d+) of (\d+)"), "compile", "sources",
-     "Part 3 of 3, second version: compiling"),
+    (re.compile(r"o2n_shbuild: second version: translated (\d+) of (\d+)(?:, about (\d+) s left)?"),
+     "translate", "shaders", "Part 3 of 3, second version: translating"),
+    (re.compile(r"o2n_shbuild: second version: compiled (\d+) of (\d+)(?:, about (\d+) s left)?"),
+     "compile", "sources", "Part 3 of 3, second version: compiling"),
 ]
 # The progress suffix from o2n_shbuild.shader_progress preserves whole seconds.
 SHADER_ETA = re.compile(r", ~(?:(\d+)h )?(?:(\d+)m )?(\d+)s left$")
+
+
+def time_left_text(secs, this_part=False):
+    """"about 1 h 35 min left": rounded to 5 minutes from 10 minutes on."""
+    secs = max(int(secs), 0)
+    if secs < 60:
+        t = "less than a minute"
+    else:
+        m = (secs + 30) // 60
+        if m >= 10:
+            m = (m + 2) // 5 * 5
+        h, m = divmod(m, 60)
+        t = "about " + " ".join(x for x in ("%d h" % h if h else "", "%d min" % m if m else "")
+                                if x)
+    return t + " left" + (" in this part" if this_part else "")
 
 
 def run_tool(folder, step, argv, *, env=None):
@@ -2783,6 +3044,15 @@ def run_tool(folder, step, argv, *, env=None):
             m = pat.search(line)
             if m:
                 extra = {}
+                if m.lastindex and m.lastindex >= 3 and m.group(3):
+                    # The compile follows a translation; the first
+                    # version's compile is not the last part when a second
+                    # version follows.
+                    more = task == "translate" or (
+                        os.environ.get("O2N_SHADER_BEST_OF_TWO", "").strip() == "1" and
+                        "second version" not in text)
+                    extra = {"eta_sec": int(m.group(3)), "eta": int(m.group(3)),
+                             "left": time_left_text(int(m.group(3)), more)}
                 if task in ("translate", "compile"):
                     eta = SHADER_ETA.fullmatch(line, m.end())
                     if eta:
@@ -3741,6 +4011,7 @@ COMMANDS = {
     "build-nsp": cmd_build_nsp,
     "build-app": cmd_build_app,
     "movies": cmd_movies,
+    "movies-check": cmd_movies_check,
     "nup-info": cmd_nup_info,
     "nup": cmd_nup,
     "dump-root": cmd_dump_root,

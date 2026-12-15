@@ -37,8 +37,12 @@ For the desktop build commands on either platform, see
   your keyset here. Without a choice, the app looks for
   `~/.switch/prod.keys`. **Where files go** sets the output folder (titles and
   packs) and the work folder (where shader packs are built).
-- **Games**: the game profiles. **New game…** adds a game without a profile
-  from a dump folder or a `.nup` file. A game's page shows its steps:
+- **Games**: use **New game…** to create a profile from a dump folder or a
+  NUP file. You still need to supply any game-specific patches. Each
+  game shows the version its profile targets
+  ("Version 1.1.1 (update 327680)"), under two headings: **Overclocking not
+  required** and **Overclocking required**. Experimental profiles are
+  shown by default. A game's page shows its steps:
   1. **Game dump**: your dump folder, holding `base/` and/or
      `updates/<version>/`, each with `exefs` and `romfs`. A dump of another
      update than the profile's is refused. **Extract a NUP…** writes a dump
@@ -50,6 +54,8 @@ For the desktop build commands on either platform, see
      game, install the title, let it run for a minute (without a shader pack
      the screen stays black), then **Fetch the modules**.
   4. **Shader pack**: extracts, translates and compiles the game's shaders.
+     While it translates and compiles, the progress line says about how long
+     is left.
      **Stop** and **Continue** pick up where it stopped. After an app update
      whose shader compiler changes some of the pack's shaders, the step
      opens again: the new build compiles only those. A pack you picked
@@ -58,8 +64,14 @@ For the desktop build commands on either platform, see
      **Copy what changed** sends only that.
 
   **Handheld clocks** (before the title) picks the clocks the game asks for
-  in handheld mode. **Movie pack** (after the shader pack) re-encodes movies
-  larger or faster than the size and frame rate you choose (needs ffmpeg).
+  in handheld mode. **Movie pack** (after the shader pack) re-encodes the
+  movies that exceed your chosen limits using ffmpeg. Choose 1280x720,
+  960x540 or 640x360, and 30 fps or **Original**. The progress line shows
+  the estimated time left. **Continue** resumes an interrupted encode. The step checks that the pack holds every
+  movie that needs it and says how many it lacks.
+
+  The shader pack and the movie pack are needed for the game to run right:
+  while one is missing, the game's page and the list say so in amber.
 
   **Remove…** at the top of a game's page deletes parts of the game on the
   SD card, or all of them (**Uninstall game**), and what the app made for it
@@ -77,7 +89,9 @@ For the desktop build commands on either platform, see
   app. To copy the files yourself: [usage.md](usage.md#copying-by-hand).
 - **Activity**: what the tools printed. IP addresses, console serials and
   title IDs are hidden, so it can be shared.
-- **Settings**: how shader packs are built.
+- **Settings**: how shader packs are built, and which games are listed.
+  - **Experimental** shows experimental games by default. Choose **Hidden**
+    to hide them.
   - **Language** offers **Auto**, **English** and **简体中文**. Restart the
     app after changing it. **Auto** uses the system locale and accepts an
     `O2N_LANG=en-US` or `O2N_LANG=zh-Hans` environment override.
@@ -95,6 +109,8 @@ For the desktop build commands on either platform, see
     - **Fix pack**: only the changed shaders go into a small extra file,
       `shaders.fix.pack`, and only that file is copied. Copies faster, uses
       more space on the card.
+  - **Experimental**: **Shown** (default) or **Hidden**: games whose
+    profile is still being made.
 
 After copying, install `sdmc:/switch/ounce2nx/install/<Name>.nsp` with an
 NSP installer. A title with a new icon or name may keep the old one on the

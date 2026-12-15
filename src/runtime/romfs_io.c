@@ -463,6 +463,7 @@ static uint32_t file_read(const O2nRomfsHandle *h, uint32_t entry, uint64_t off,
                           uint64_t size, uint64_t left, uint64_t *got, O2nAheadPeak *request)
 {
     uint32_t chunk = 0;
+    off += h->base;
     uint64_t in = off;
     if (h->nparts) {
         uint64_t part_left;

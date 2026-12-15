@@ -14,6 +14,7 @@
 #include "o2n/gate.h"
 #include "o2n/zram.h"
 #include "o2n/cardwhen.h"
+#include "o2n/rpace.h"
 #include "o2n/reclaim_burst.h"
 #include "o2n/log.h"
 #include "o2n/boot.h"
@@ -134,6 +135,7 @@ static struct {
     uint64_t kept_runs, kept_bytes, kept_changed, kept_busy, kept_failed, kept_skipped,
         kept_refused, kept_locked;
     uint64_t kept_reused_left; /* retired after a later pool used the data */
+    uint64_t urgent_passes, waited_passes;
 } g_stat;
 
 bool o2n_pause_try(void)
@@ -1115,28 +1117,61 @@ resume:
 }
 
 /* Temporarily run the prescan at low priority on any application core. */
+typedef struct {
+    s32 prio;
+    u64 mask;
+    bool low, wide;
+} LowPrio;
+
+/* 1 while a background pass has the supervisor at RECLAIM_SCAN_PRIORITY, 2
+   once the run watchdog gave it its own priority back (boot.c) because it
+   got no CPU there: later passes keep its priority. */
+volatile uint32_t g_o2n_reclaim_low;
+
+static void low_enter(LowPrio *l)
+{
+    s32 ideal = 0;
+    l->prio = -1;
+    l->mask = 0;
+    bool have_prio = R_SUCCEEDED(svcGetThreadPriority(&l->prio, CUR_THREAD_HANDLE));
+    bool have_mask = R_SUCCEEDED(svcGetThreadCoreMask(&ideal, &l->mask, CUR_THREAD_HANDLE));
+    /* Cores first (-3: keep the ideal core): lowered on core 0 alone, it
+       can get no CPU for many seconds while the game loads. */
+    l->wide = have_mask && R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3,
+                                                            RECLAIM_SCAN_CORES));
+    uint32_t off = 0;
+    l->low = have_prio && __atomic_compare_exchange_n(&g_o2n_reclaim_low, &off, 1, false,
+                                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (l->low && R_FAILED(svcSetThreadPriority(CUR_THREAD_HANDLE, RECLAIM_SCAN_PRIORITY))) {
+        l->low = false;
+        __atomic_store_n(&g_o2n_reclaim_low, 0, __ATOMIC_RELEASE);
+    }
+}
+
+static void low_leave(const LowPrio *l)
+{
+    if (l->wide) {
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3, l->mask);
+    }
+    if (l->low) {
+        svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)l->prio);
+        uint32_t on = 1; /* 2 stays */
+        __atomic_compare_exchange_n(&g_o2n_reclaim_low, &on, 0, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE);
+    }
+}
+
 static void prescan_low(uint64_t want)
 {
-    s32 prio = -1, ideal = 0;
-    u64 mask = 0;
-    bool have_prio = R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE));
-    bool have_mask = R_SUCCEEDED(svcGetThreadCoreMask(&ideal, &mask, CUR_THREAD_HANDLE));
-    bool low = have_prio &&
-               R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, RECLAIM_SCAN_PRIORITY));
-    /* -3: keep the ideal core, widen the mask. */
-    bool wide = have_mask && R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3,
-                                                              RECLAIM_SCAN_CORES));
+    LowPrio lp;
+    low_enter(&lp);
     prescan(want);
-    if (wide) {
-        svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3, mask);
-    }
-    if (low) {
-        svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)prio);
-    }
+    low_leave(&lp);
+    bool low = lp.low, wide = lp.wide;
     if (!g_stat.bg_noted) {
         g_stat.bg_noted = true;
         O2N_INFO("memory reclaim: background and low-yield passes prescan at priority 0x%x "
-                 "on cores 0x%lx (%s, %s); background batches use %lu ms pauses, %lu ms apart",
+                 "on cores 0x%lx (%s, %s); background batches use up to %lu ms pauses, at least %lu ms apart",
                  RECLAIM_SCAN_PRIORITY, (unsigned long)RECLAIM_SCAN_CORES,
                  low ? "priority set" : "priority unchanged",
                  wide ? "cores set" : "cores unchanged",
@@ -1179,6 +1214,35 @@ static bool batch_gap(uint64_t gap_ns, uint64_t deadline)
     return true;
 }
 
+/* Leave a pending request for the supervisor instead of finishing a
+   long background sweep while a game thread waits for memory. */
+static bool oom_hurry(bool background)
+{
+    return background && __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) != 0;
+}
+
+static uint64_t g_urgent_below;
+
+void o2n_reclaim_set_urgent_below(uint32_t mib)
+{
+    g_urgent_below = (uint64_t)mib << 20;
+}
+
+const O2nReclaimOps *o2n_reclaim_ops(void)
+{
+    return &k_ops;
+}
+
+uint64_t o2n_reclaim_urgent_passes(void)
+{
+    return __atomic_load_n(&g_stat.urgent_passes, __ATOMIC_RELAXED);
+}
+
+uint64_t o2n_reclaim_waited_passes(void)
+{
+    return __atomic_load_n(&g_stat.waited_passes, __ATOMIC_RELAXED);
+}
+
 static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadline, bool *busy)
 {
     if (!g_ready || !g_o2n_commit.enabled || !want || expired(deadline)) {
@@ -1195,6 +1259,13 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
     }
     uint64_t got = 0;
     uint64_t available = free_bytes();
+    if (!bg_pauses) {
+        __atomic_add_fetch(&g_stat.urgent_passes, 1, __ATOMIC_RELAXED);
+        if (failed) {
+            __atomic_add_fetch(&g_stat.waited_passes, 1, __ATOMIC_RELAXED);
+        }
+    }
+    g_o2n_reclaim_step = "prescan";
     g_urgent = available < O2N_ZRAM_PRESSURE;
     g_allow_hint = !failed && available >= (96ull << 20);
     bool low_prescan = bg_pauses || g_last_cpu_got < RECLAIM_NOW_WORTH;
@@ -1211,13 +1282,16 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
     } else {
         prescan(want + want / 4);
     }
-    uint64_t pause_ns = bg_pauses ? RECLAIM_BG_PAUSE_NS : RECLAIM_PAUSE_NS;
-    uint64_t gap_ns = bg_pauses ? RECLAIM_BG_GAP_NS : RECLAIM_GAP_NS;
+    g_o2n_reclaim_step = "reclaim batches";
+    bool light = bg_pauses && available >= O2N_RPACE_LIGHT;
+    uint64_t pause_ns = light ? 1500000ull : bg_pauses ? RECLAIM_BG_PAUSE_NS : RECLAIM_PAUSE_NS;
+    uint64_t gap_ns = light ? 45000000ull : bg_pauses ? RECLAIM_BG_GAP_NS : RECLAIM_GAP_NS;
     uint32_t next = 0;
     bool stopped = false;
     int more = 0;
     while (!expired(deadline) && next < g_nruns && got < want && resource_left() > RECLAIM_RESOURCE_SPARE) {
-        if (!batch(&next, want, &got, pause_ns, false, false, &more, deadline)) {
+        if (oom_hurry(bg_pauses) ||
+            !batch(&next, want, &got, pause_ns, false, false, &more, deadline)) {
             stopped = true;
             break;
         }
@@ -1238,7 +1312,7 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
         for (unsigned i = 0; i < (gentle ? 2u : bg_pauses ? 4u : 8u) && !expired(deadline) &&
              (g_old || (g_seen < g_candidates_n && g_count < g_cold_limit)) &&
              g_net < (int64_t)(want - got) && resource_left() > RECLAIM_RESOURCE_SPARE; i++) {
-            if ((i || next) && !batch_gap(cold_gap, deadline)) {
+            if (oom_hurry(bg_pauses) || ((i || next) && !batch_gap(cold_gap, deadline))) {
                 stopped = true;
                 break;
             }
@@ -1272,6 +1346,10 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
     g_stat.passes++;
     g_stat.bytes += got;
     g_stat.last_bytes = got;
+    if (got) {
+        o2n_commit_oom_freed(&g_o2n_commit);
+    }
+    g_o2n_reclaim_step = "none";
     __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
     progress();
     return got;
@@ -1512,6 +1590,20 @@ static bool card_tick(bool oom, uint64_t left)
     return c->reading || __atomic_load_n(&c->request, __ATOMIC_ACQUIRE);
 }
 
+#define RECLAIM_OOM_EMPTY_GAP_NS 100000000ull
+#define RECLAIM_OOM_GAP_NS 20000000ull
+static u64 g_oom_pass_at;
+static uint64_t g_oom_pass_got;
+
+bool o2n_reclaim_oom_ready(void)
+{
+    if (!g_oom_pass_at) {
+        return true;
+    }
+    uint64_t since = armTicksToNs(armGetSystemTick() - g_oom_pass_at);
+    return since >= (g_oom_pass_got ? RECLAIM_OOM_GAP_NS : RECLAIM_OOM_EMPTY_GAP_NS);
+}
+
 void o2n_reclaim_tick(void)
 {
     u64 t = armGetSystemTick();
@@ -1549,6 +1641,10 @@ void o2n_reclaim_tick(void)
         /* Coalesce repeat wakeups during the read. A still-failing map
            reasserts the bit on its next retry. */
         __atomic_store_n(&g_o2n_commit.oom_want, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    if (oom && o2n_commit_oom_wake() && !o2n_reclaim_oom_ready()) {
+        __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
         return;
     }
     left = reserve_tick(oom, left, frame);
@@ -1594,7 +1690,7 @@ void o2n_reclaim_tick(void)
     if (oom || left < RECLAIM_URGENT) {
         ticket = o2n_nvn_range_reclaim_request(oom, &gpu_before);
     }
-    uint64_t cpu_got = pass(want, left >= RECLAIM_URGENT && !oom, oom, 0, NULL);
+    uint64_t cpu_got = pass(want, left >= g_urgent_below && !oom, oom, 0, NULL);
     bool gpu_done = !ticket || o2n_nvn_range_reclaim_done(ticket, &gpu_total);
     if (oom && cpu_got < RECLAIM_NOW_WORTH && !gpu_done) {
         uint64_t start = armGetSystemTick();
@@ -1609,6 +1705,13 @@ void o2n_reclaim_tick(void)
     bool cut = g_stat.last_rc != 0;
     if (!cut) {
         g_stat.last_rc = rc0;
+    }
+    if (oom) {
+        g_oom_pass_got = got;
+        g_oom_pass_at = armGetSystemTick();
+    }
+    if (gpu_got) {
+        o2n_commit_oom_freed(&g_o2n_commit);
     }
     g_last_got = got;
     uint32_t why = g_stat.refused != refused0 ? o2n_gate_inflight_why() & ~g_refused_told : 0;

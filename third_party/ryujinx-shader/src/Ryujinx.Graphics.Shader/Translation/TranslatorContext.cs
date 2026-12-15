@@ -395,7 +395,9 @@ namespace Ryujinx.Graphics.Shader.Translation
                 // Ounce2NX: as BindlessElimination.GenerateBindlessAccess sizes the pool arrays
                 GpuAccessor.QueryHostBindlessPoolHandles() ? Math.Max(BindlessToArray.MinimumArrayLength, GpuAccessor.QueryTextureArrayLengthFromPool()) : 0,
                 GpuAccessor.QueryHostBindlessPoolHandles() ? Math.Max(BindlessToArray.MinimumArrayLength, GpuAccessor.QuerySamplerArrayLengthFromPool()) : 0,
-                Options.Flags.HasFlag(TranslationFlags.RelaxFragmentPrecise));
+                Options.Flags.HasFlag(TranslationFlags.RelaxFragmentPrecise),
+                GpuAccessor.QueryHostLoopGuard(),
+                GpuAccessor.QueryHostGeometryShaderPassthroughPragma());
 
             CodeGenParameters parameters = new CodeGenParameters(attributeUsage, definitions, resourceManager.Properties, hostCapabilities, GpuAccessor, Options.TargetApi);
 
