@@ -24,9 +24,9 @@ paths, a folder tree without loops or shared folders. Metadata written with
 type numbers one too low (some versions of the reference packer) is read
 either way.
 
-zstd-compressed files need Python's zstd module: compression.zstd (Python
-3.14+) or backports.zstd. 'info' needs it only for a program ID that the
-metadata does not carry.
+Reads raw, zstd, and LZ4B (codec 2) files. zstd-compressed files need
+Python's compression.zstd (Python 3.14+) or backports.zstd. LZ4B uses
+lz4.block when available, with a built-in pure-Python fallback.
 
   o2n_nup.py info FILE [--json]
   o2n_nup.py extract FILE OUT [--version N] [--title-id HEX]
@@ -55,12 +55,21 @@ except ImportError:
     except ImportError:
         zstd = None
 
+try:
+    from lz4 import block as lz4_block
+except ImportError:
+    lz4_block = None
+
 SUPER = struct.Struct("<4sHHQQ32sQQII16s32s")  # 0x80
 TOC = struct.Struct("<4sIQQQQQ")  # 0x30
 PKG = struct.Struct("<QIIIIBBHIQI20x")  # 0x40
 DIR = struct.Struct("<IIIIQ")  # 0x18
 FILE = struct.Struct("<IIQQQ32sBBH12x")  # 0x50
 TLV = struct.Struct("<HHI")
+LZ4B_HDR = struct.Struct("<4sIII")
+CODEC_RAW = 0
+CODEC_ZSTD = 1
+CODEC_LZ4B = 2
 NO_DIR = 0xFFFFFFFF
 BASE, UPDATE, ADDON = 0, 1, 2
 KINDS = ("base", "update", "addon", "addon_update", "system")
@@ -79,6 +88,56 @@ class Error(Exception):
     def __init__(self, code, text):
         super().__init__(text)
         self.code, self.text = code, text
+
+
+def _lz4_decompress_block(src, expected_size):
+    """Decode one raw LZ4 block, bounded by its recorded output size."""
+    data = bytearray()
+    pos = 0
+
+    def length(value):
+        nonlocal pos
+        if value == 15:
+            while True:
+                if pos == len(src):
+                    raise Error("bad_nup", "truncated LZ4 block length")
+                extra = src[pos]
+                pos += 1
+                value += extra
+                if extra != 255:
+                    break
+        return value
+
+    while pos < len(src):
+        token = src[pos]
+        pos += 1
+        literals = length(token >> 4)
+        if pos + literals > len(src) or len(data) + literals > expected_size:
+            raise Error("bad_nup", "LZ4 block literal length is out of bounds")
+        data.extend(src[pos:pos + literals])
+        pos += literals
+        if pos == len(src):
+            if len(data) != expected_size:
+                raise Error("bad_nup", "LZ4 block does not match its size")
+            return bytes(data)
+
+        if pos + 2 > len(src):
+            raise Error("bad_nup", "truncated LZ4 block match offset")
+        distance = struct.unpack_from("<H", src, pos)[0]
+        pos += 2
+        if not 0 < distance <= len(data):
+            raise Error("bad_nup", "LZ4 block match offset is out of bounds")
+        match = length(token & 15) + 4
+        if len(data) + match > expected_size:
+            raise Error("bad_nup", "LZ4 block match length is out of bounds")
+        # An overlapping match repeats the bytes before the write position.
+        start = len(data) - distance
+        seed = data[start:start + min(distance, match)]
+        repeats, tail = divmod(match, len(seed))
+        data.extend(seed * repeats)
+        data.extend(seed[:tail])
+
+    raise Error("bad_nup", "LZ4 block has no final literal sequence")
 
 
 def is_image(v):
@@ -148,7 +207,7 @@ class Package:
     def npdm(self):
         """The package's NPDM: exefs/main.npdm, else the meta record."""
         i = self.nup.child(self.exefs, b"main.npdm") if self.exefs != NO_DIR else None
-        if i is not None and (self.nup.files[i][5] == 0 or zstd is not None):
+        if i is not None and (self.nup.files[i][5] != CODEC_ZSTD or zstd is not None):
             return self.nup.read(i)
         return self.meta().get(T_NPDM)
 
@@ -233,11 +292,13 @@ class Nup:
             o, n, size, eoff, esz, sha, codec, cflags, _r = FILE.unpack_from(toc, p)
             p += FILE.size
             nm = name(o, n)
-            if codec not in (0, 1) or cflags:
-                raise Error("bad_nup", "%r uses codec %d; this reads raw and zstd" %
+            if codec not in (CODEC_RAW, CODEC_ZSTD, CODEC_LZ4B):
+                raise Error("unsupported_codec", "%r uses codec %d; this reads raw, zstd and LZ4B" %
                             (nm, codec))
+            if cflags:
+                raise Error("unsupported_codec", "%r uses unsupported codec flags %d" % (nm, cflags))
             if size and (eoff < self.blob or eoff + esz > fsize or eoff % 16 or not esz or
-                         (codec == 0 and esz != size)):
+                         (codec == CODEC_RAW and esz != size)):
                 raise Error("bad_nup", "%r lies outside the file" % nm)
             if not size and (eoff or esz or codec):
                 raise Error("bad_nup", "the empty file %r has data" % nm)
@@ -338,14 +399,14 @@ class Nup:
         tick = tick or (lambda n: None)
         view = memoryview(self.mm)
         try:
-            if codec == 0:
+            if codec == CODEC_RAW:
                 for p in range(eoff, eoff + esz, CHUNK):
                     with view[p:min(p + CHUNK, eoff + esz)] as b:
                         h.update(b)
                         out.write(b)
                         n += len(b)
                     tick(n)
-            elif size:
+            elif codec == CODEC_ZSTD and size:
                 if zstd is None:
                     raise Error("no_zstd", "reading this NUP needs Python's zstd module: "
                                 "Python 3.14, or the backports.zstd package")
@@ -370,6 +431,44 @@ class Nup:
                     raise Error("bad_nup", "%r: %s (damaged file)" % (nm, e)) from None
                 if not d.eof:
                     n = -1
+            elif codec == CODEC_LZ4B:
+                if esz < LZ4B_HDR.size:
+                    raise Error("bad_nup", "%r: truncated LZ4B header" % nm)
+                magic, shift, count, flags = LZ4B_HDR.unpack_from(view, eoff)
+                if magic != b"LZ4B" or flags or not 1 <= shift <= 24:
+                    raise Error("bad_nup", "%r: invalid LZ4B header" % nm)
+                unit = 1 << shift
+                table_end = LZ4B_HDR.size + (count + 1) * 8
+                if count != (size + unit - 1) // unit or table_end > esz:
+                    raise Error("bad_nup", "%r: invalid LZ4B block table size" % nm)
+                table = eoff + LZ4B_HDR.size
+                lo = struct.unpack_from("<Q", view, table)[0]
+                last = struct.unpack_from("<Q", view, table + count * 8)[0]
+                if lo != table_end or last != esz:
+                    raise Error("bad_nup", "%r: invalid LZ4B block table bounds" % nm)
+                for block in range(count):
+                    hi = struct.unpack_from("<Q", view, table + (block + 1) * 8)[0]
+                    expected = min(unit, size - n)
+                    if not table_end <= lo < hi <= esz or hi - lo > expected:
+                        raise Error("bad_nup", "%r: invalid LZ4B block %d bounds" % (nm, block))
+                    with view[eoff + lo:eoff + hi] as b:
+                        if len(b) == expected:
+                            data = b
+                        elif lz4_block is None:
+                            data = _lz4_decompress_block(b, expected)
+                        else:
+                            try:
+                                data = lz4_block.decompress(b, uncompressed_size=expected)
+                            except (lz4_block.LZ4BlockError, ValueError) as e:
+                                raise Error("bad_nup", "%r: invalid LZ4B block %d (%s)" %
+                                            (nm, block, e)) from None
+                        if len(data) != expected:
+                            raise Error("bad_nup", "%r: wrong LZ4B block %d size" % (nm, block))
+                        out.write(data)
+                        h.update(data)
+                        n += len(data)
+                    tick(n)
+                    lo = hi
         finally:
             view.release()
         if n != size or h.digest() != sha:

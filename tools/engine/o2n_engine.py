@@ -1634,6 +1634,9 @@ except ImportError:
 # What to do about each error of tools/host/o2n_nup.py.
 NUP_FIX = {
     "bad_nup": "The file is damaged or not a NUP: copy it again.",
+    "unsupported_codec": "Use a NUP reader that supports this codec and its flags.",
+    "no_zstd": "Set up the shader extractor's Python under Setup (it has zstd), or "
+               "use Python 3.14.",
     "no_file": "Choose the NUP file again.",
     "no_room": "Free room on that drive, or extract to another folder.",
     "exists": "Extract to another folder.",
@@ -1666,38 +1669,36 @@ def nup_python(need_zstd=True):
     return None if need_zstd else sys.executable
 
 
-def nup_tool(argv, progress=None, need_zstd=True):
+def nup_tool(argv, progress=None, need_zstd=False):
     """tools/host/o2n_nup.py's JSON result; its error as a Failure."""
     py = nup_python(need_zstd)
     if py is None:
-        raise Failure("no_zstd", "Reading a NUP needs Python's zstd module.",
-                      "Set up the shader extractor's Python under Setup (it has zstd), or "
-                      "use Python 3.14.")
+        raise Failure("no_zstd", "This operation needs Python's zstd module.", NUP_FIX["no_zstd"])
     tool = os.environ.get("O2N_NUP") or os.path.join(OWN_REPO, "tools", "host", "o2n_nup.py")
-    p = subprocess.Popen([py, "-I", "-u", tool] + argv + ["--json"], cwd=REPO,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace")
     result, error = None, None
-    for line in p.stdout:
-        line = line.rstrip()
-        m = re.match(r"o2n_nup: progress (\d+) (\d+)$", line)
-        if m:
-            if progress:
-                progress(int(m.group(1)), int(m.group(2)))
-            continue
-        if line.startswith("{"):
-            try:
-                result = json.loads(line)
-                continue
-            except ValueError:
-                pass
-        if line:
-            m = re.match(r"o2n_nup: error: (\w+): (.*)", line)
+    with subprocess.Popen([py, "-I", "-u", tool] + argv + ["--json"], cwd=REPO,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace") as p:
+        for line in p.stdout:
+            line = line.rstrip()
+            m = re.match(r"o2n_nup: progress (\d+) (\d+)$", line)
             if m:
-                error = (m.group(1), m.group(2))  # the failure says it (once)
+                if progress:
+                    progress(int(m.group(1)), int(m.group(2)))
                 continue
-            emit("log", level="info", text=redact(line))
-    rc = p.wait()
+            if line.startswith("{"):
+                try:
+                    result = json.loads(line)
+                    continue
+                except ValueError:
+                    pass
+            if line:
+                m = re.match(r"o2n_nup: error: (\w+): (.*)", line)
+                if m:
+                    error = (m.group(1), m.group(2))  # the failure says it (once)
+                    continue
+                emit("log", level="info", text=redact(line))
+    rc = p.returncode
     if rc or result is None:
         code, text = error or ("nup_failed", "o2n_nup.py ended with exit %d" % rc)
         raise Failure(code, text[:1].upper() + text[1:] + ".",
