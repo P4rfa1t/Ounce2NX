@@ -3,6 +3,50 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## 0.1.5-r1
+
+### New
+
+- Experimental game profiles for Orbitals and PRAGMATA.
+- Fire Emblem: Fortune's Weave shows its Japanese, Simplified Chinese or
+  Traditional Chinese title on the HOME Menu. New graphics options are
+  `spcf:ultra`, `gbuf:fast`, `ibl:fast`, `ao:off` and `temporal:off`.
+- Persona 3 Reload: updated patches and a choice of 600 or 640 MiB for
+  streaming textures (`texpool:600` or `texpool:640`). New graphics
+  options are `reflect:lite`, `gbuffer:fast`, `post:fast` and `trans:fast`.
+- Settings NRO: Half, Low and Fitted Soft controller vibration settings.
+  Fitted Soft reduces strong pulses and fades out lingering vibration.
+- Desktop app: check how much space smaller textures could save, limit
+  their size in the next copy and choose an H.264 hardware encoder.
+- Games can use a local `hwopus` audio client. GameChat and virtual
+  display requests now have offline stubs.
+- Game profiles can set `gpu_mapped_buffers = on` for games that use
+  mapped buffer addresses as CPU pointers.
+
+### Improved
+
+- Maxwell 2D `SrcCopy` avoids Copy Engine waits for whole-image copies
+  that do not overlap. At startup the runtime copies and reads back
+  RGBA8, RGBA8_SRGB, R16F, R8 and ZF32 depth images separately.
+  Formats that fail the check still use the Copy Engine.
+- Fewer repeated requests to look up buffers in shared memory pools.
+  Each window can pin up to 128 ranges without locks, including whole
+  blocks checked for overlap with display memory.
+- Dynamic resolution is less likely to stay at its lowest setting.
+  Only consecutive late frames add to the overhead estimate, up to an
+  eighth of the frame budget. Each timely frame halves it. Resolution
+  rises one step after 8 frames below 89% of the budget and targets 91%
+  when it drops.
+- NVN frees texture slots in constant time with an atomic bitmap and
+  delays splitting command lists during Copy Engine batches. Replay
+  reuses validated shader and graphics storage buffer (SSBO) bindings.
+- Game profiles can swap up to 384 shaders. The Ryujinx translator and
+  `o2n-uam` handle packed 16-bit floating-point maths more efficiently.
+- The runtime uses LZ4 on the CPU to reclaim RAM and reads ahead when
+  games stream files from packed RomFS images.
+- Updated English and Simplified Chinese menus in the Settings NRO and
+  desktop app.
+
 ## 0.1.5
 
 Build your games again with this version.
