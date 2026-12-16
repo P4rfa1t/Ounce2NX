@@ -45,6 +45,7 @@ FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_Ki
                  -Wl,--wrap=nvGpuChannelKickoff -Wl,--wrap=nvGpuChannelAppendEntry \
                  -Wl,--wrap=nwindowQueueBuffer \
                  -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=__nx_win_init -Wl,--wrap=__nx_win_exit \
+                 -Wl,--wrap=avcodec_send_packet \
                  -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D)
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
@@ -89,8 +90,6 @@ export VPATH        := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
 export DEPSDIR      := $(CURDIR)/$(BUILD)
 
 CFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
-# Keep physical-memory compression without the lazy-heap alias backend.
-CFILES      := $(filter-out zram.c heapalias.c pinfault.c zalias_probe.c,$(CFILES))
 CPPFILES    := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES    := $(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
@@ -189,10 +188,15 @@ rewrite_plan.o: private CFLAGS += -DO2N_PLAN_RULES=\"$(shell cd $(TOPDIR)/../src
 # builder in romfs.o calls newlib, but only on the launcher thread at boot;
 # its span lookup runs on game threads.
 GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o \
+                    zram.o heapalias.o pinfault.o \
                     commit.o giveback.o zram_pool.o zram_fault.o codec.o nvn_cmd.o s2only.o \
                     gamelog.o zerofill.o pacga.o video_mem.o
 # Rebuild existing checkouts where the raw decoder previously allowed SIMD.
 codec.o: $(TOPDIR)/Makefile
+# Prepend the lazy-record dispatch to the existing exception entry. Keep
+# the unpin trampoline, safe-reader fixups and physical fault ABI together.
+commit_asm.o: commit_asm.s $(TOPDIR)/../include/o2n/zram.h $(TOPDIR)/Makefile
+	$(CC) $(ASFLAGS) -x assembler-with-cpp -include $(TOPDIR)/../include/o2n/zram.h -c $< -o $@
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 pacga.o: CFLAGS += -std=c11 -ffixed-x18
 # The NVN entry points (nvn.o, with the format table) run on game threads too,
@@ -226,7 +230,7 @@ libo2nvpx.a: $(VPX_OBJ)
 	@rm -f $@
 	@$(AR) rcs $@ $^
 $(OUTPUT).elf: libo2nvpx.a $(AVC_DIR)/lib/libavcodec.a $(AVC_DIR)/lib/libavutil.a
-movie_avc.o: CFLAGS := -I$(AVC_DIR)/include $(CFLAGS)
+movie_vpx.o movie_avc.o: CFLAGS := -I$(AVC_DIR)/include $(CFLAGS)
 LIBPATHS   += -L$(CURDIR)
 movie_vpx.o vdec_vpx.o: CFLAGS += -I$(VPX_DIR) -I$(VPX_DIR)/config
 -include $(VPX_OBJ:.o=.d)

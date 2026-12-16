@@ -4,6 +4,22 @@
 #include <stdint.h>
 #include "o2n/nvn_ops.h"
 
+/* Time one occurrence per group of 16 for each opcode. Vary the position
+   to avoid always measuring the same binding in a repeating sequence.
+   The first occurrence of each window is always sampled. */
+static inline bool o2n_replay_sample(uint64_t index)
+{
+    uint32_t group = (uint32_t)(index >> 4);
+    return (index & 15u) == ((group * UINT32_C(2654435769)) >> 28);
+}
+
+/* CPU binding shadows or register setters only. Viewports may upload
+   constants, descriptor pools bind GPU addresses and barriers must join. */
+static inline bool o2n_copy_state(uint32_t op)
+{
+    return op == OP_UBO || op == OP_SSBO || op == OP_SCISSORS || op == OP_DEPTH_RANGES;
+}
+
 static inline bool o2n_bind_boundary(uint32_t op)
 {
     switch (op) {

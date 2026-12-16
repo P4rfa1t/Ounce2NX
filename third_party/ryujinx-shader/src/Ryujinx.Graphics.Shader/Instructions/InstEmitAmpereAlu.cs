@@ -845,9 +845,35 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, res);
         }
 
+        // Plain RRR/RR only. Require the entire modifier fields to be zero
+        // (identity lanes, packed RN result, no sign, SAT, RELU, FTZ or rotation).
+        // HFMA2.MMA has a separate opcode and is deliberately left scalar.
+        private static bool TryPackedHalf(EmitterContext context, AmpereOp x, Instruction inst)
+        {
+            if (x.Form != 1 || x.Opcode == 0x235 || x.Field(40, 64) != 0 ||
+                x.Field(72, 91) != 0 || !HostCapabilities.SupportsPackedFp16(context.TranslatorContext))
+            {
+                return false;
+            }
+
+            (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x);
+            Operand left = AGet(context, a);
+            Operand right = AGet(context, b);
+            Operand result = inst == Instruction.PackedHalf2Fma
+                ? context.Add(inst, Local(), left, right, AGet(context, c))
+                : context.Add(inst, Local(), left, right);
+            ASet(context, x, result);
+            return true;
+        }
+
         public static void AHadd2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            if (TryPackedHalf(context, x, Instruction.PackedHalf2Add))
+            {
+                return;
+            }
+
             (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
 
             AHalfResult(context, x, context.FPAdd(a[0], b[0]), context.FPAdd(a[1], b[1]));
@@ -856,6 +882,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void AHmul2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            if (TryPackedHalf(context, x, Instruction.PackedHalf2Mul))
+            {
+                return;
+            }
+
             (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
 
             AHalfResult(context, x, context.FPMultiply(a[0], b[0]), context.FPMultiply(a[1], b[1]));
@@ -864,6 +895,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void AHfma2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            if (TryPackedHalf(context, x, Instruction.PackedHalf2Fma))
+            {
+                return;
+            }
+
             (Operand[] a, Operand[] b, Operand[] c) = AHalfSrcs(context, x);
 
             if (x.Bit(80))

@@ -52,10 +52,11 @@ namespace Ryujinx.Graphics.Shader
         /// Ounce2NX: a compute shader's loads through its uniform buffer address table in c[0] read that uniform buffer as a constant buffer (bank
         /// NxFirstUniformSlot + slot) instead of taking a storage buffer binding, for shaders that would need more storage bindings than the host has.
         /// </summary>
-        bool QueryComputeUniformTableAsConstant()
-        {
-            return false;
-        }
+        bool QueryComputeUniformTableAsConstant() => false;
+
+        void ReportComputeUniformTableCandidate() { }
+
+        bool QueryHostPackedFp16() => false;
 
         /// <summary>
         /// Ounce2NX: raw global memory (GlobalToStorage.TryGenerateRawStorageOp) is read and written in one more storage buffer the host binds, the window
@@ -277,6 +278,11 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// Prefer native handles for combined table reads after static sampler overflow.
+        /// </summary>
+        bool QueryPreferPoolSamplers() => false;
+
+        /// <summary>
         /// Ounce2NX: queries whether the host samples a texture of the game's pools by its combined handle, texture ID | sampler ID &lt;&lt; 20,
         /// through GL_ARB_bindless_texture, instead of separate texture and sampler arrays its GLSL compiler cannot parse (uam). The host binds
         /// the game's texture and sampler pools as the GPU's descriptor sets, so the IDs the shader computes name the same descriptors.
@@ -298,6 +304,10 @@ namespace Ryujinx.Graphics.Shader
         {
             return false;
         }
+
+        bool QueryHostFoldImmutableC1() => false;
+        bool QueryHostLoopInvariantMotion() => false;
+        uint QueryHostUsedOutputsMask() => uint.MaxValue;
 
         /// <summary>
         /// Ounce2NX: queries host about whether short predicated blocks whose results merge only with undefined
@@ -463,6 +473,8 @@ namespace Ryujinx.Graphics.Shader
             return true;
         }
 
+        bool QueryHostSupportsNonConstantGatherOffset() => QueryHostSupportsNonConstantTextureOffset();
+
         /// <summary>
         /// Queries host support for per-texel gather offsets (four of them) that are not constants.
         /// </summary>
@@ -600,6 +612,8 @@ namespace Ryujinx.Graphics.Shader
         {
             return SamplerType.Texture2D;
         }
+
+        void NoteDepthQuery(int handle) { }
 
         /// <summary>
         /// Gets the size in bytes of a bound constant buffer for the current shader stage.

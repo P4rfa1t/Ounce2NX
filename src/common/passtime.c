@@ -13,6 +13,29 @@ void o2n_pt_init(O2nPassTable *t)
     t->e[O2N_PT_LATE].used = true;
 }
 
+bool o2n_pt_runs(O2nPassTable *t, const volatile O2nPassReport *m, const uint16_t *pass,
+                 const bool *copy, uint32_t n)
+{
+    uint64_t prev = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t start = m[2 * i].ts, end = m[2 * i + 1].ts;
+        if (pass[i] >= O2N_PT_SHAPES || !start || start < prev || end < start) {
+            return false;
+        }
+        prev = end;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        O2nPassEnt *e = &t->e[pass[i]];
+        uint64_t ticks = m[2 * i + 1].ts - m[2 * i].ts;
+        if (copy[i]) {
+            e->copy_ticks += ticks;
+        } else {
+            e->draw_ticks += ticks;
+        }
+    }
+    return n != 0;
+}
+
 static bool same(const O2nPassShape *a, const O2nPassShape *b)
 {
     return a->w == b->w && a->h == b->h && a->cfmt == b->cfmt && a->dfmt == b->dfmt &&
@@ -56,6 +79,10 @@ static void size_seen(O2nPassEnt *e, const O2nPassShape *s)
 static void fold(O2nPassEnt *into, const O2nPassEnt *e)
 {
     into->ticks += e->ticks;
+    into->copy_ticks += e->copy_ticks;
+    into->copy_pre += e->copy_pre;
+    into->copy_post += e->copy_post;
+    into->draw_ticks += e->draw_ticks;
     into->binds += e->binds;
     into->draws += e->draws;
     into->dispatches += e->dispatches;
@@ -63,6 +90,10 @@ static void fold(O2nPassEnt *into, const O2nPassEnt *e)
     into->barriers += e->barriers;
     into->clears += e->clears;
     into->copies += e->copies;
+    into->copy_bytes += e->copy_bytes;
+    for (unsigned i = 0; i < O2N_PT_COPY_COUNTERS; i++) {
+        into->copy_count[i] += e->copy_count[i];
+    }
     for (uint32_t c = 0; c < O2N_PT_CTRS; c++) {
         into->ctr[c] += e->ctr[c];
     }
@@ -477,9 +508,12 @@ void o2n_pt_reset(O2nPassTable *t)
 {
     for (uint32_t i = 0; i < O2N_PT_SHAPES; i++) {
         O2nPassEnt *e = &t->e[i];
+        e->copy_ticks = e->draw_ticks = 0;
+        e->copy_pre = e->copy_post = 0;
         e->ticks = e->binds = e->draws = e->dispatches = e->barriers = 0;
         memset(e->ctr, 0, sizeof(e->ctr));
-        e->clears = e->copies = 0;
+        e->clears = e->copies = e->copy_bytes = 0;
+        memset(e->copy_count, 0, sizeof(e->copy_count));
         e->vp_min_w = e->vp_min_h = e->vp_max_w = e->vp_max_h = 0;
         memset(e->vp_hist, 0, sizeof(e->vp_hist));
         /* The range starts again at the size it has now. */

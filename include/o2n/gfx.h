@@ -145,6 +145,7 @@ bool o2n_nvn_post_busy(void);
    while later work runs (nvn_dk.c); o2n_nvn_post_step runs it once one is
    free. Service thread. */
 bool o2n_nvn_presents_pending(void);
+void o2n_gfx_vi_present(uint32_t number, uint64_t ticks);
 bool o2n_nvn_request_ready(void);
 /* Converts the GPU timestamps a game thread asked for after a sync wait
    that ended without a service call (nvn.c), and wakes it. Service thread:
@@ -191,17 +192,18 @@ void o2n_nvn_final_report(void);
 /* That folder ("" before boot set it). */
 const char *o2n_nvn_game_dir(void);
 /* The NVN layer's boot self-test (launcher thread, graphics service up). */
-void o2n_nvn_selftest(void);
-/* Opens the clock sessions the frame pacing summaries read (clkrst). At
-   boot, while the runtime's sm session is open; logs the clocks. */
-void o2n_nvn_clocks_open(void);
+void o2n_nvn_selftest(const char *build_id, bool cache);
+/* EVT166 compute dispatch matcher. Pass the original shader hash. */
+bool o2n_up_neural_shader(uint64_t hash);
+/* Requires sm:. Returns true if any CPU/GPU/EMC rate was read, 0 MHz for missing rates. */
+bool o2n_clocks_read_once(uint32_t mhz[3]);
 
 /* Movie frames in native-texture mode (movie.c, game threads). The client
    hands its NVNtexture object and an NVNsync.
    o2n_nvn_movie_texture: size and NVN format of a texture the runtime
    made; false if p is not one.
-   o2n_nvn_movie_write: rows of 4-byte pixels, packed at w × 4 bytes, into
-   the top-left w × h of the texture; 0 on success (the copy has finished).
+   o2n_nvn_movie_write: rows of 4-byte pixels, packed at w 脳 4 bytes, into
+   the top-left w 脳 h of the texture; 0 on success (the copy has finished).
    o2n_nvn_movie_signal: signals the sync after that write; 0 on success. */
 bool o2n_nvn_movie_texture(const void *p, int *w, int *h, uint32_t *format);
 uint32_t o2n_nvn_movie_write(const void *p, const void *rgba, int w, int h);
@@ -242,6 +244,11 @@ void o2n_nvn_unmap_end(void);
    o2n_nvn_gpu_pools_on: o2n_nvn_pool_spans. Supervisor; no locks, no
    faults. */
 void o2n_nvn_gpu_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx);
+/* Generation-checked cold candidates and per-pool accounting. */
+uint64_t o2n_nvn_gpu_cold_target(uint64_t addr, uint64_t size);
+void o2n_nvn_gpu_cold_saved(uint64_t target, uint64_t bytes, uint64_t packed);
+void o2n_nvn_gpu_cold_back(uint64_t target, uint64_t bytes, uint64_t packed, uint64_t ns);
+
 /* Whether [addr, addr + size) overlaps what o2n_nvn_gpu_spans reports; *pool
    set if it overlaps an NVN pool's memory at all. The service thread
    publishes the range of a block it makes before it maps that memory
@@ -354,6 +361,7 @@ void o2n_nvn_set_cached_pools(uint32_t mode);
 void o2n_nvn_set_uncached_pools(uint32_t mode);
 /* gpu_map_headroom_mib (boot). */
 void o2n_nvn_set_map_headroom(uint32_t mib);
+void o2n_nvn_set_buffer_headroom(uint32_t mib);
 /* gpu_map_quick (o2n/gpumap.h): small GPU maps that fit above the 4 MiB
    floor are made at once instead of waiting for the headroom. */
 void o2n_nvn_set_map_quick(bool on);
@@ -408,8 +416,10 @@ void o2n_nvn_set_serialize(uint32_t mode);
 void o2n_nvn_set_zcull(uint32_t mode);
 /* gpu_target_barrier (O2N_TARGET_BARRIER_*, o2n/config.h): off leaves out
    the barrier at a change of render targets after draws the game put no
-   barrier behind; alternate switches it at every frame pacing summary. Boot. */
+   barrier behind. Alternate switches it at each pacing summary. Smart
+   defers it until a possible consumer or list end. */
 void o2n_nvn_set_target_barrier(uint32_t mode);
+void o2n_nvn_set_half_rate(const uint64_t *keys, uint32_t count);
 /* gpu_l2_wait: bit 1 SetReference before each L2 cache flush in a list,
    as the Switch 1 driver sends it at a game barrier; bit 2 also at each
    list's end and before a lone fence, ahead of deko3d's L2 flush after
@@ -418,6 +428,8 @@ void o2n_nvn_set_l2_wait(uint32_t mode);
 /* gpu_list_split off: a game submit's replay is not handed to the GPU in
    timed parts (the split past half the command ring stays). Boot. */
 void o2n_nvn_set_list_split(bool on);
+/* Startup only, before any game thread reads buffer addresses. */
+void o2n_nvn_set_mapped_buffers(bool on);
 /* gpu_kick_split (o2n/config.h). Boot, before the game. */
 void o2n_nvn_set_kick_split(bool on);
 /* gpu_dry_fence, gpu_replay_rare (o2n/config.h). Boot, before the game. */

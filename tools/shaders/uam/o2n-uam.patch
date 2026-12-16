@@ -109,10 +109,18 @@ index a7adec0..04d2801 100644
     int ret = 0;
 
 diff --git a/mesa-imported/codegen/nv50_ir.h b/mesa-imported/codegen/nv50_ir.h
-index 337aedc..31757fa 100644
+index 337aedc..89d9d6f 100644
 --- a/mesa-imported/codegen/nv50_ir.h
 +++ b/mesa-imported/codegen/nv50_ir.h
-@@ -633,8 +633,46 @@ public:
+@@ -167,6 +167,7 @@ enum operation
+    OP_SHFL, // warp shuffle
+    OP_VOTE,
+    OP_BUFQ, // buffer query
++   OP_HADD2, OP_HMUL2, OP_HFMA2, // packed halves in a single GPR
+    OP_LAST
+ };
+
+@@ -633,8 +634,46 @@ public:
     bool usedAsPtr; // for printing
 
  private:
@@ -159,7 +167,7 @@ index 337aedc..31757fa 100644
  };
 
  class ValueDef
-@@ -698,10 +736,10 @@ public:
+@@ -698,10 +737,10 @@ public:
 
     static inline Value *get(Iterator&);
 
@@ -173,6 +181,14 @@ index 337aedc..31757fa 100644
     typedef std::list<ValueDef *>::iterator DefIterator;
     typedef std::list<ValueDef *>::const_iterator DefCIterator;
 
+@@ -1204,6 +1243,7 @@ public:
+    bool setExit(BasicBlock *);
+
+    unsigned int orderInstructions(ArrayList&);
++   bool o2nPressure(std::vector<int> &, ArrayList &);
+
+    inline void add(BasicBlock *bb, int& id) { allBBlocks.insert(bb, id); }
+    inline void add(Instruction *insn, int& id) { allInsns.insert(insn, id); }
 diff --git a/mesa-imported/codegen/nv50_ir_driver.h b/mesa-imported/codegen/nv50_ir_driver.h
 index 79decf3..f0a38c7 100644
 --- a/mesa-imported/codegen/nv50_ir_driver.h
@@ -187,10 +203,18 @@ index 79decf3..f0a38c7 100644
                                    uint32_t codePos,
                                    uint32_t libPos,
 diff --git a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp b/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
-index 04717c8..789f9db 100644
+index 04717c8..7e9433d 100644
 --- a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
 +++ b/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
-@@ -3291,6 +3291,20 @@ CodeEmitterGM107::emitSULDx()
+@@ -23,6 +23,7 @@
+  */
+
+ #include "codegen/nv50_ir_target_gm107.h"
++#include <bitset>
+
+ //#define GM107_DEBUG_SCHED_DATA
+
+@@ -3291,6 +3292,20 @@ CodeEmitterGM107::emitSULDx()
        emitField(0x34, 1, 1);
     emitSUTarget();
 
@@ -211,7 +235,38 @@ index 04717c8..789f9db 100644
     switch (insn->dType) {
     case TYPE_S8:   type = 1; break;
     case TYPE_U16:  type = 2; break;
-@@ -3878,6 +3892,7 @@ private:
+@@ -3524,6 +3539,30 @@ CodeEmitterGM107::emitInstruction(Instruction *i)
+       else
+          emitSHR();
+       break;
++   case OP_HADD2:
++   case OP_HMUL2:
++   case OP_HFMA2:
++      // ptxas 12.8 -arch=sm_53, add/mul/fma.rn.f16x2, register forms.
++      // R4=R4+R5 5d10000000570404, R0=R4*R6 5d08000000670400,
++      // R6=R0*R7+R5 5d00028000770006. All lane/merge, FTZ and SAT
++      // fields zero. emitInsn supplies predicate bits 16..19.
++      // envytools envydis/gm107.c tables 5d10, 5d08, 5d00:
++      // A[48:47], B[29:28], C[36:35], merge[50:49], SAT[32].
++      // FTZ is bit 39 for add/mul, bit 37 for FMA. No rounding
++      // modifier for these RN forms. Fixed six-cycle OPCLASS_ARITH.
++      if (targGM107->getChipset() != 0x12b)
++         return false;
++      for (int s = 0; s < (insn->op == OP_HFMA2 ? 3 : 2); ++s)
++         if (insn->src(s).getFile() != FILE_GPR || insn->src(s).mod)
++            return false;
++      emitInsn(insn->op == OP_HADD2 ? 0x5d100000 :
++               insn->op == OP_HMUL2 ? 0x5d080000 : 0x5d000000);
++      emitGPR(0x00, insn->def(0));
++      emitGPR(0x08, insn->src(0));
++      emitGPR(0x14, insn->src(1));
++      if (insn->op == OP_HFMA2)
++         emitGPR(0x27, insn->src(2));
++      break;
+    case OP_POPCNT:
+       emitPOPC();
+       break;
+@@ -3878,6 +3917,7 @@ private:
     };
 
     bool insertBarriers(BasicBlock *);
@@ -219,7 +274,7 @@ index 04717c8..789f9db 100644
 
     bool doesInsnWriteTo(const Instruction *insn, const Value *val) const;
     Instruction *findFirstUse(const Instruction *) const;
-@@ -4119,7 +4134,13 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
+@@ -4119,7 +4159,13 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
     if (delay <= GM107_MIN_ISSUE_DELAY && (wr & rd) != 7) {
        // Barriers take one additional clock cycle to become active on top of
        // the clock consumed by the instruction producing it.
@@ -234,7 +289,7 @@ index 04717c8..789f9db 100644
           delay = 0x2;
        } else {
           int wt = getWtDepBar(next);
-@@ -4298,6 +4319,114 @@ SchedDataCalculatorGM107::findFirstDef(const Instruction *bari) const
+@@ -4298,6 +4344,114 @@ SchedDataCalculatorGM107::findFirstDef(const Instruction *bari) const
     return NULL;
  }
 
@@ -349,7 +404,7 @@ index 04717c8..789f9db 100644
  // Dependency barriers:
  // This pass is a bit ugly and could probably be improved by performing a
  // better allocation.
-@@ -4307,6 +4436,17 @@ SchedDataCalculatorGM107::findFirstDef(const Instruction *bari) const
+@@ -4307,6 +4461,17 @@ SchedDataCalculatorGM107::findFirstDef(const Instruction *bari) const
  bool
  SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
  {
@@ -367,8 +422,211 @@ index 04717c8..789f9db 100644
     std::list<LiveBarUse> live_uses;
     std::list<LiveBarDef> live_defs;
     Instruction *insn, *next;
+@@ -4415,11 +4580,202 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
+    return true;
+ }
+
++// Post-RA, before orderInstructions assigns the serials used by barriers.
++// Only move through explicitly known ALU. All memory operations retain their
++// relative order. Unknown instructions (including quad operations) end a run.
++struct O2nIssue {
++   typedef std::bitset<264> Regs;
++   Instruction *insn;
++   Regs reads, writes;
++   bool load;
++
++   static bool mark(Regs &set, Value *v) {
++      if (v->inFile(FILE_IMMEDIATE) || v->inFile(FILE_MEMORY_CONST) ||
++          v->inFile(FILE_MEMORY_GLOBAL))
++         return true;
++      const int id = v->rep()->reg.data.id;
++      switch (v->reg.file) {
++      case FILE_GPR:
++         if (id < 0 || id > 255)
++            return false;
++         if (id != 255)
++            for (int n = 0; n < (v->reg.size + 3) / 4; ++n) {
++               if (id + n >= 255)
++                  return false;
++               set.set(id + n);
++            }
++         break;
++      case FILE_PREDICATE:
++         if (id < 0 || id > 7)
++            return false;
++         set.set(256 + id);
++         break;
++      default:
++         return false; // includes FILE_FLAGS
++      }
++      return true;
++   }
++
++   bool init(Instruction *i) {
++      if (i->join || i->exit || i->terminator || i->fixed ||
++          i->flagsDef >= 0 || i->usesFlags())
++         return false;
++      insn = i;
++      load = true;
++      switch (i->op) {
++      case OP_TXF: case OP_TXG: case OP_TEX: case OP_TXL:
++      case OP_TXB: case OP_TXQ: case OP_TXD:
++         break;
++      case OP_LOAD:
++         if (i->subOp || i->cache == CACHE_CV ||
++             !(i->getSrc(0)->inFile(FILE_MEMORY_GLOBAL) ||
++               (i->getSrc(0)->inFile(FILE_MEMORY_CONST) && i->src(0).isIndirect(0))))
++            return false;
++         break;
++      case OP_ADD: case OP_SUB: case OP_MUL: case OP_FMA: case OP_MAD:
++      case OP_AND: case OP_OR: case OP_XOR: case OP_NOT: case OP_MOV:
++      case OP_MIN: case OP_MAX: case OP_SHL: case OP_SHR: case OP_SHLADD:
++      case OP_SET: case OP_SELP: case OP_SLCT: case OP_XMAD:
++      case OP_HADD2: case OP_HMUL2: case OP_HFMA2:
++         load = false;
++         break;
++      default:
++         return false;
++      }
++      for (int s = 0; i->srcExists(s); ++s)
++         if (!mark(reads, i->getSrc(s)))
++            return false;
++      for (int d = 0; i->defExists(d); ++d)
++         if (!mark(writes, i->getDef(d)))
++            return false;
++      return true;
++   }
++
++   bool conflicts(const O2nIssue &later) const {
++      return (writes & (later.reads | later.writes)).any() ||
++             (reads & later.writes).any();
++   }
++};
++
++// Score only the distance we can see. A source clobber before a
++// result is consumed may introduce a separate read-barrier wait.
++static int
++o2nShadow(const O2nIssue *q, const unsigned *order, unsigned n)
++{
++   int score = 0;
++   for (unsigned k = 0; k < n; ++k) {
++      const O2nIssue &load = q[order[k]];
++      if (!load.load)
++         continue;
++      for (unsigned j = k + 1; j < n; ++j) {
++         const O2nIssue &later = q[order[j]];
++         if (load.conflicts(later)) {
++            if (!(load.writes & (later.reads | later.writes)).any())
++               score -= 16;
++            break;
++         }
++         ++score;
++      }
++   }
++   return score;
++}
++
++static void
++o2nSchedule(BasicBlock *bb)
++{
++   for (Instruction *cursor = bb->getEntry(); cursor; ) {
++      const unsigned window = 16;
++      O2nIssue q[window];
++      unsigned n = 0, loads = 0;
++      while (cursor && n < window && q[n].init(cursor)) {
++         if (loads == 4 && q[n].load)
++            break;
++         loads += q[n++].load;
++         cursor = cursor->next;
++      }
++      if (!n)
++         cursor = cursor->next;
++      if (!loads)
++         continue;
++
++      // Form a bounded dependence DAG. Prefer the oldest ready load, then
++      // independent ALU before the first use/overwrite of an outstanding load.
++      unsigned deps[window] = {}, hazards[window] = {};
++      for (unsigned j = 1; j < n; ++j)
++         for (unsigned k = 0; k < j; ++k)
++            if (q[k].conflicts(q[j])) {
++               deps[j] |= 1u << k;
++               hazards[j] |= 1u << k;
++            } else if (q[k].load && q[j].load) {
++               deps[j] |= 1u << k;
++            }
++
++      // Keep source reuse after the first result wait when it was there
++      // originally. Otherwise batching can turn one wait into two (WAR
++      // on the address register, then RAW on the result).
++      for (unsigned k = 0; k < n; ++k) {
++         if (!q[k].load)
++            continue;
++         unsigned first = 0;
++         for (unsigned j = k + 1; j < n; ++j) {
++            if ((q[k].reads & q[j].writes).any())
++               deps[j] |= first;
++            if (!first && (q[k].writes & (q[j].reads | q[j].writes)).any())
++               first = 1u << j;
++         }
++      }
++      unsigned order[window];
++      for (unsigned k = 0; k < n; ++k)
++         order[k] = k;
++      const int before = o2nShadow(q, order, n);
++      unsigned todo = (1u << n) - 1, pending = 0, issued = 0;
++      while (todo) {
++         unsigned first = 0;
++         while (!(todo & (1u << first)))
++            ++first;
++         unsigned best = first;
++         int priority = -1;
++         for (unsigned j = first; j < n; ++j) {
++            if (!(todo & (1u << j)) || (deps[j] & todo))
++               continue;
++            int score = (hazards[j] & pending) ? 0 : q[j].load ? 2 : 1;
++            if (score > priority) {
++               best = j;
++               priority = score;
++               if (score == 2)
++                  break;
++            }
++         }
++         order[issued++] = best;
++         todo &= ~(1u << best);
++         pending &= ~hazards[best];
++         if (q[best].load)
++            pending |= 1u << best;
++      }
++      if (o2nShadow(q, order, n) <= before)
++         continue;
++      Instruction *pos = q[0].insn;
++      for (unsigned k = 0; k < n; ++k) {
++         Instruction *i = q[order[k]].insn;
++         if (i == pos) {
++            pos = pos->next;
++         } else {
++            bb->remove(i);
++            bb->insertBefore(pos, i);
++         }
++      }
++   }
++}
++
+ bool
+ SchedDataCalculatorGM107::visit(Function *func)
+ {
+    ArrayList insns;
+
++   const char *off = getenv("O2N_UAM_NO_TEXSCHED");
++   if (targ->getChipset() == 0x12b && (!off || atoi(off) != 1))
++      for (ArrayList::Iterator it = func->allBBlocks.iterator(); !it.end(); it.next())
++         o2nSchedule(BasicBlock::get(it));
+    func->orderInstructions(insns);
+
+    scoreBoards.resize(func->cfg.getSize());
 diff --git a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
-index 7ac4268..43ee05b 100644
+index 7ac4268..9424600 100644
 --- a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 +++ b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 @@ -90,7 +90,13 @@ public:
@@ -398,7 +656,27 @@ index 7ac4268..43ee05b 100644
        }
 
        unsigned int getMask() const { return reg.WriteMask; }
-@@ -1512,6 +1521,7 @@ bool Source::scanDeclaration(const struct tgsi_full_declaration *decl)
+@@ -585,6 +594,9 @@ nv50_ir::DataType Instruction::inferSrcType() const
+    case TGSI_OPCODE_U2F:
+    case TGSI_OPCODE_U2D:
+    case TGSI_OPCODE_U2I64:
++   case TGSI_OPCODE_HADD2:
++   case TGSI_OPCODE_HMUL2:
++   case TGSI_OPCODE_HFMA2:
+    case TGSI_OPCODE_UADD:
+    case TGSI_OPCODE_UDIV:
+    case TGSI_OPCODE_UMOD:
+@@ -798,6 +810,9 @@ static nv50_ir::operation translateOpcode(uint opcode)
+    NV50_IR_OPCODE_CASE(SQRT, SQRT);
+
+    NV50_IR_OPCODE_CASE(MUL, MUL);
++   NV50_IR_OPCODE_CASE(HADD2, HADD2);
++   NV50_IR_OPCODE_CASE(HMUL2, HMUL2);
++   NV50_IR_OPCODE_CASE(HFMA2, HFMA2);
+    NV50_IR_OPCODE_CASE(ADD, ADD);
+
+    NV50_IR_OPCODE_CASE(MIN, MIN);
+@@ -1512,6 +1527,7 @@ bool Source::scanDeclaration(const struct tgsi_full_declaration *decl)
        break;
     case TGSI_FILE_ADDRESS:
     case TGSI_FILE_CONSTANT:
@@ -406,7 +684,7 @@ index 7ac4268..43ee05b 100644
     case TGSI_FILE_IMMEDIATE:
     case TGSI_FILE_SAMPLER:
     case TGSI_FILE_IMAGE:
-@@ -1639,7 +1649,7 @@ bool Source::scanInstruction(const struct tgsi_full_instruction *inst)
+@@ -1639,7 +1655,7 @@ bool Source::scanInstruction(const struct tgsi_full_instruction *inst)
        }
     }
 
@@ -415,7 +693,7 @@ index 7ac4268..43ee05b 100644
               insn.getSrc(0).getFile() != TGSI_FILE_MEMORY ||
               memoryFiles[insn.getSrc(0).getIndex(0)].mem_type ==
               TGSI_MEMORY_TYPE_GLOBAL)) {
-@@ -2730,6 +2740,27 @@ Converter::handleLOAD(Value *dst0[4])
+@@ -2730,6 +2746,27 @@ Converter::handleLOAD(Value *dst0[4])
        ind = fetchSrc(tgsi.getSrc(0).getIndirect(0), 0, 0);
 
     switch (tgsi.getSrc(0).getFile()) {
@@ -443,7 +721,7 @@ index 7ac4268..43ee05b 100644
     case TGSI_FILE_BUFFER:
     case TGSI_FILE_MEMORY:
        for (c = 0; c < 4; ++c) {
-@@ -2740,7 +2771,7 @@ Converter::handleLOAD(Value *dst0[4])
+@@ -2740,7 +2777,7 @@ Converter::handleLOAD(Value *dst0[4])
           Symbol *sym;
           uint32_t src0_component_offset = tgsi.getSrc(0).getSwizzle(c) * 4;
 
@@ -452,7 +730,7 @@ index 7ac4268..43ee05b 100644
              off = NULL;
              sym = makeSym(tgsi.getSrc(0).getFile(), r, -1, c,
                            tgsi.getSrc(1).getValueU32(0, info) +
-@@ -2754,7 +2785,7 @@ Converter::handleLOAD(Value *dst0[4])
+@@ -2754,7 +2791,7 @@ Converter::handleLOAD(Value *dst0[4])
 
           Instruction *ld = mkLoad(TYPE_U32, dst0[c], sym, off);
           if (tgsi.getSrc(0).getFile() == TGSI_FILE_BUFFER &&
@@ -461,7 +739,7 @@ index 7ac4268..43ee05b 100644
              ld->cache = nv50_ir::CACHE_CG;
           else
              ld->cache = tgsi.getCacheMode();
-@@ -2887,7 +2918,7 @@ Converter::handleSTORE()
+@@ -2887,7 +2924,7 @@ Converter::handleSTORE()
 
           Symbol *sym;
           Value *off;
@@ -470,7 +748,7 @@ index 7ac4268..43ee05b 100644
              off = NULL;
              sym = makeSym(tgsi.getDst(0).getFile(), r, -1, c,
                            tgsi.getSrc(0).getValueU32(0, info) + 4 * c);
-@@ -3006,7 +3037,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
+@@ -3006,7 +3043,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
           Instruction *insn;
           Value *off = fetchSrc(1, c);
           Value *sym;
@@ -479,7 +757,7 @@ index 7ac4268..43ee05b 100644
              sym = makeSym(tgsi.getSrc(0).getFile(), r, -1, c,
                            tgsi.getSrc(1).getValueU32(c, info));
           else
-@@ -3015,7 +3046,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
+@@ -3015,7 +3052,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
              insn = mkOp3(OP_ATOM, ty, dst, sym, fetchSrc(2, c), fetchSrc(3, c));
           else
              insn = mkOp2(OP_ATOM, ty, dst, sym, fetchSrc(2, c));
@@ -488,6 +766,25 @@ index 7ac4268..43ee05b 100644
              insn->setIndirect(0, 0, off);
           if (ind)
              insn->setIndirect(0, 1, ind);
+@@ -3265,6 +3302,18 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
+    }
+
+    switch (tgsi.getOpcode()) {
++   case TGSI_OPCODE_HADD2:
++   case TGSI_OPCODE_HMUL2:
++   case TGSI_OPCODE_HFMA2:
++      FOR_EACH_DST_ENABLED_CHANNEL(0, c, tgsi) {
++         src0 = fetchSrc(0, c);
++         src1 = fetchSrc(1, c);
++         if (op == OP_HFMA2)
++            mkOp3(op, TYPE_U32, dst0[c], src0, src1, fetchSrc(2, c));
++         else
++            mkOp2(op, TYPE_U32, dst0[c], src0, src1);
++      }
++      break;
+    case TGSI_OPCODE_ADD:
+    case TGSI_OPCODE_UADD:
+    case TGSI_OPCODE_AND:
 diff --git a/mesa-imported/codegen/nv50_ir_graph.cpp b/mesa-imported/codegen/nv50_ir_graph.cpp
 index e9a9981..33c9790 100644
 --- a/mesa-imported/codegen/nv50_ir_graph.cpp
@@ -585,7 +882,7 @@ index a3ff9a6..121a025 100644
 
     if (su->op == OP_SUREDP) {
 diff --git a/mesa-imported/codegen/nv50_ir_peephole.cpp b/mesa-imported/codegen/nv50_ir_peephole.cpp
-index f12f68f..eb368dd 100644
+index f12f68f..0b38324 100644
 --- a/mesa-imported/codegen/nv50_ir_peephole.cpp
 +++ b/mesa-imported/codegen/nv50_ir_peephole.cpp
 @@ -23,6 +23,8 @@
@@ -1198,7 +1495,17 @@ index f12f68f..eb368dd 100644
 
     assert(sizeRc + sizeLd <= 16 && offRc != offLd);
 
-@@ -3623,6 +4081,183 @@ private:
+@@ -3620,9 +4078,231 @@ private:
+ class GlobalCSE : public Pass
+ {
+ private:
++   bool high;
++   virtual bool visit(Function *fn) {
++      ArrayList order;
++      std::vector<int> live;
++      high = fn->loopNestingBound && fn->o2nPressure(live, order);
++      return true;
++   }
     virtual bool visit(BasicBlock *);
  };
 
@@ -1217,6 +1524,8 @@ index f12f68f..eb368dd 100644
 +   void search(BasicBlock *);
 +   static bool candidate(const Instruction *);
 +   std::vector<Instruction *> avail;
++   std::vector<int> pressure;
++   std::vector<int> predicates;
 +};
 +
 +bool
@@ -1252,6 +1561,13 @@ index f12f68f..eb368dd 100644
 +         if (avail[n]->isResultEqual(i))
 +            k = avail[n];
 +      }
++      if (k && k->bb != bb && !pressure.empty()) {
++         // A spare predicate can save repeated SETs even at high GPR
++         // pressure. Reserve two of P0..P6 for local comparisons.
++         int start = k->serial, end = i->serial;
++         if (pressure[end] > 40 && predicates[end] >= 5 && end - start > 16)
++            k = NULL;
++      }
 +      if (k && k->bb != bb) {
 +         i->def(0).replace(k->getDef(0), false);
 +         delete_Instruction(prog, i);
@@ -1268,6 +1584,25 @@ index f12f68f..eb368dd 100644
 +bool
 +PredicateCSE::visit(Function *fn)
 +{
++   ArrayList order;
++   if (fn->o2nPressure(pressure, order)) {
++      predicates.assign(pressure.size(), 0);
++      for (int k = 0; k < order.getSize(); ++k) {
++         Instruction *i = static_cast<Instruction *>(order.get(k));
++         if (!candidate(i))
++            continue;
++         int last = k;
++         for (ValueRef *r : i->getDef(0)->uses)
++            if (r->getInsn() && r->getInsn()->bb)
++               last = std::max(last, r->getInsn()->serial);
++         ++predicates[k];
++         --predicates[last + 1];
++      }
++      for (size_t k = 1; k < predicates.size(); ++k)
++         predicates[k] += predicates[k - 1];
++   } else {
++      pressure.clear();
++   }
 +   if (!fn->domTree || !fn->domTree->getRoot())
 +      return true;
 +   avail.clear();
@@ -1318,6 +1653,9 @@ index f12f68f..eb368dd 100644
 +bool
 +InterpHoist::visit(Function *fn)
 +{
++   ArrayList order;
++   std::vector<int> live;
++   const bool high = fn->o2nPressure(live, order);
 +   if (prog->getType() != Program::TYPE_FRAGMENT || !fn->domTree ||
 +       !fn->domTree->getRoot())
 +      return true;
@@ -1354,6 +1692,13 @@ index f12f68f..eb368dd 100644
 +      for (size_t g = 1; g < grp.size(); ++g)
 +         while (!grp[g]->bb->dominatedBy(top))
 +            top = top->idom();
++      // Avoid extending an IPA across a busy dominator for little
++      // reuse. Charge one more use per occupancy tier.
++      if (high && top->getExit()) {
++         int p = live[top->getExit()->serial];
++         if (p > 40 && grp.size() <= size_t(2 + (p > 64) + (p > 96) + (p > 128)))
++            continue;
++      }
 +      Instruction *keep = NULL;
 +      for (Instruction *i = top->getEntry(); i && !keep; i = i->next) {
 +         for (size_t g = 0; g < grp.size() && !keep; ++g)
@@ -1382,7 +1727,19 @@ index f12f68f..eb368dd 100644
  bool
  Instruction::isActionEqual(const Instruction *that) const
  {
-@@ -4007,13 +4642,77 @@ private:
+@@ -3727,6 +4407,11 @@ GlobalCSE::visit(BasicBlock *bb)
+    Instruction *phi, *next, *ik;
+    int s;
+
++   if (high)
++      for (Graph::EdgeIterator e = bb->cfg.incident(); !e.end(); e.next())
++         if (e.getType() == Graph::Edge::BACK)
++            return true;
++
+    // TODO: maybe do this with OP_UNION, too
+
+    for (phi = bb->getPhi(); phi && phi->op == OP_PHI; phi = next) {
+@@ -4007,13 +4692,77 @@ private:
     virtual bool visit(BasicBlock *);
  };
 
@@ -1460,7 +1817,7 @@ index f12f68f..eb368dd 100644
        it = it->prev;
     } while (it != a);
     return true;
-@@ -4028,6 +4727,11 @@ PostRADualIssue::visit(BasicBlock *bb)
+@@ -4028,6 +4777,11 @@ PostRADualIssue::visit(BasicBlock *bb)
     for (i = bb->getEntry(); i; i = next) {
        next = i->next;
 
@@ -1472,7 +1829,7 @@ index f12f68f..eb368dd 100644
        if (!next || next->fixed || next->join || next->asFlow() || target->canDualIssue(i, next))
           continue;
 
-@@ -4036,7 +4740,10 @@ PostRADualIssue::visit(BasicBlock *bb)
+@@ -4036,7 +4790,10 @@ PostRADualIssue::visit(BasicBlock *bb)
           if (!check || check->fixed || check->join || check->asFlow())
              break;
 
@@ -1484,7 +1841,7 @@ index f12f68f..eb368dd 100644
              while (check->prev != i)
                 bb->permuteAdjacent(check->prev, check);
              next = check;
-@@ -4064,6 +4771,7 @@ Program::optimizeSSA(int level)
+@@ -4064,6 +4821,7 @@ Program::optimizeSSA(int level)
     RUN_PASS(1, DeadCodeElim, buryAll);
     RUN_PASS(1, CopyPropagation, run);
     RUN_PASS(1, MergeSplits, run);
@@ -1492,7 +1849,7 @@ index f12f68f..eb368dd 100644
     RUN_PASS(2, GlobalCSE, run);
     RUN_PASS(1, LocalCSE, run);
     RUN_PASS(2, AlgebraicOpt, run);
-@@ -4075,6 +4783,7 @@ Program::optimizeSSA(int level)
+@@ -4075,6 +4833,7 @@ Program::optimizeSSA(int level)
     RUN_PASS(1, IndirectPropagation, run);
     RUN_PASS(2, MemoryOpt, run);
     RUN_PASS(2, LocalCSE, run);
@@ -1501,10 +1858,18 @@ index f12f68f..eb368dd 100644
 
     return true;
 diff --git a/mesa-imported/codegen/nv50_ir_print.cpp b/mesa-imported/codegen/nv50_ir_print.cpp
-index 5dcbf3c..3715423 100644
+index 5dcbf3c..9c2f614 100644
 --- a/mesa-imported/codegen/nv50_ir_print.cpp
 +++ b/mesa-imported/codegen/nv50_ir_print.cpp
-@@ -300,6 +300,7 @@ static const char *SemanticStr[SV_LAST + 1] =
+@@ -193,6 +193,7 @@ const char *operationStr[OP_LAST + 1] =
+    "shfl",
+    "vote",
+    "bufq",
++   "hadd2", "hmul2", "hfma2",
+    "(invalid)"
+ };
+
+@@ -300,6 +301,7 @@ static const char *SemanticStr[SV_LAST + 1] =
     "VERTEX_COUNT",
     "LAYER",
     "VIEWPORT_INDEX",
@@ -1513,7 +1878,7 @@ index 5dcbf3c..3715423 100644
     "FACE",
     "POINT_SIZE",
 diff --git a/mesa-imported/codegen/nv50_ir_ra.cpp b/mesa-imported/codegen/nv50_ir_ra.cpp
-index 6df2664..ad8160b 100644
+index 6df2664..64a54d8 100644
 --- a/mesa-imported/codegen/nv50_ir_ra.cpp
 +++ b/mesa-imported/codegen/nv50_ir_ra.cpp
 @@ -20,6 +20,7 @@
@@ -1931,7 +2296,184 @@ index 6df2664..ad8160b 100644
     }
 
     // TODO: We're not trying to reuse old slots in a potential next iteration.
-@@ -1854,6 +2107,11 @@ RegAlloc::execFunc()
+@@ -1841,6 +2094,176 @@ RegAlloc::exec()
+    return true;
+ }
+
++// Linearized SSA intervals are a cost estimate only. Count words, including
++// live-through values. Never use this ordering to prove dominance or legality.
++bool
++Function::o2nPressure(std::vector<int> &live, ArrayList &order)
++{
++   const char *off = getenv("O2N_UAM_NO_REMAT");
++   if ((off && atoi(off) == 1) || getProgram()->getTarget()->getChipset() != 0x12b ||
++       allLValues.getSize() <= 10)
++      return false;
++   const int n = orderInstructions(order);
++   live.assign(n + 1, 0);
++   for (int k = 0; k < n; ++k) {
++      Instruction *i = static_cast<Instruction *>(order.get(k));
++      for (int d = 0; i->defExists(d); ++d) {
++         Value *v = i->getDef(d);
++         if (!v->inFile(FILE_GPR))
++            continue;
++         int last = k;
++         for (ValueRef *r : v->uses) {
++            Instruction *use = r->getInsn();
++            if (use && use->bb)
++               last = std::max(last, use->serial);
++         }
++         int words = (v->reg.size + 3) / 4;
++         live[k] += words;
++         live[last + 1] -= words;
++      }
++   }
++   int peak = 0;
++   for (int k = 0; k < n; ++k) {
++      if (k)
++         live[k] += live[k - 1];
++      peak = std::max(peak, live[k]);
++   }
++   return peak > 40;
++}
++
++static bool
++o2nCheap(Instruction *i, Instruction *use)
++{
++   if (i->fixed || i->join || i->exit || i->subOp || i->getPredicate() ||
++       i->flagsDef >= 0 || i->usesFlags() || i->lanes != 0xf ||
++       i->getDef(0)->reg.size != 4 || i->getDef(0)->reg.data.id >= 0)
++      return false;
++
++   switch (i->op) {
++   case OP_MOV:
++      return !i->srcExists(1) && i->getSrc(0)->inFile(FILE_IMMEDIATE);
++   case OP_LOAD:
++      return !i->srcExists(1) && i->getSrc(0)->inFile(FILE_MEMORY_CONST) &&
++             !i->src(0).isIndirect(0) && !i->src(0).isIndirect(1) &&
++             i->cache != CACHE_CV;
++   case OP_ADD: case OP_SUB: case OP_SHL: case OP_SHR: case OP_AND:
++   case OP_SHLADD:
++      break;
++   default:
++      return false;
++   }
++
++   // A new use of an otherwise dead input would just move the pressure.
++   // Require immutable SSA inputs already needed at or beyond this use.
++   bool imm = false;
++   for (int s = 0; i->srcExists(s); ++s) {
++      Value *v = i->getSrc(s);
++      if (v->inFile(FILE_IMMEDIATE)) {
++         imm = true;
++         continue;
++      }
++      if (!v->inFile(FILE_GPR) || v->reg.data.id >= 0 || v->defs.size() != 1 ||
++          v->reg.size != 4 || v->getInsn()->getPredicate())
++         return false;
++      bool live = false;
++      for (ValueRef *r : v->uses)
++         if (r->getInsn() && r->getInsn()->serial >= use->serial) {
++            live = true;
++            break;
++         }
++      if (!live)
++         return false;
++   }
++   return imm;
++}
++
++static void
++o2nRematerialize(Function *fn)
++{
++   ArrayList order;
++   std::vector<int> live;
++   if (!fn->o2nPressure(live, order))
++      return;
++
++   // Prefix counts make checking the empty part of a live range O(1).
++   auto depth = blockLoopDepths(fn);
++   // The spill cost model deliberately skips single-block loops.
++   for (ArrayList::Iterator it = fn->allBBlocks.iterator(); !it.end(); it.next()) {
++      BasicBlock *bb = BasicBlock::get(it);
++      for (Graph::EdgeIterator e = bb->cfg.incident(); !e.end(); e.next())
++         if (e.getNode() == &bb->cfg)
++            ++depth[bb->getId()];
++   }
++   // Only pay for additional instructions when the gap actually covers
++   // the peak. Sinking a single-use definition adds no instructions,
++   // so also consider regions within eight registers of that peak.
++   const int peak = *std::max_element(live.begin(), live.end());
++   int hot = 0, loop = 0, peaks = 0;
++   std::vector<int> atPeak(order.getSize());
++   std::vector<int> loops(order.getSize());
++   for (int k = 0; k < order.getSize(); ++k) {
++      Instruction *i = static_cast<Instruction *>(order.get(k));
++      if (live[k] > 40 && live[k] >= peak - 8) {
++         ++hot;
++         if (depth[i->bb->getId()])
++            ++loop;
++      }
++      if (live[k] == peak)
++         ++peaks;
++      atPeak[k] = peaks;
++      live[k] = hot;
++      loops[k] = loop;
++   }
++
++   for (int k = 0; k < order.getSize(); ++k) {
++      Instruction *i = static_cast<Instruction *>(order.get(k));
++      if (!i->defExists(0) || i->defExists(1) || !i->getDef(0)->inFile(FILE_GPR))
++         continue;
++      Value *v = i->getDef(0);
++      if (v->defs.size() != 1 || v->uses.empty())
++         continue;
++
++      // Only split off the final consumer. Avoid PHI edge uses, loop
++      // recurrence, and multiplying work by sinking into a loop.
++      int prev = k;
++      Instruction *last = NULL;
++      for (ValueRef *r : v->uses) {
++         Instruction *u = r->getInsn();
++         if (!u || !u->bb || u->isPseudo() || u->serial <= k) {
++            last = NULL;
++            break;
++         }
++         if (!last || u->serial > last->serial) {
++            if (last)
++               prev = last->serial;
++            last = u;
++         } else if (u != last) {
++            prev = std::max(prev, u->serial);
++         }
++      }
++      if (!last || (last->bb != i->bb && depth[last->bb->getId()]))
++         continue;
++      int end = last->serial - 1;
++      if (live[end] == live[prev] ||
++          (loops[end] == loops[prev] && end - prev < 32) ||
++          !o2nCheap(i, last))
++         continue;
++      if (prev != k && (atPeak[end] == atPeak[prev] || depth[last->bb->getId()]))
++         continue;
++      if (prev == k) {
++         i->bb->remove(i);
++         last->bb->insertBefore(last, i);
++      } else {
++         Instruction *split = cloneForward(fn, i);
++         split->serial = last->serial;
++         last->bb->insertBefore(last, split);
++         for (int s = 0; last->srcExists(s); ++s)
++            if (last->getSrc(s) == v)
++               last->src(s).set(split->getDef(0));
++      }
++   }
++}
++
+ bool
+ RegAlloc::execFunc()
+ {
+@@ -1854,6 +2277,11 @@ RegAlloc::execFunc()
 
     unsigned int i, retries;
     bool ret;
@@ -1943,7 +2485,15 @@ index 6df2664..ad8160b 100644
 
     if (!func->ins.empty()) {
        // Insert a nop at the entry so inputs only used by the first instruction
-@@ -1875,7 +2133,10 @@ RegAlloc::execFunc()
+@@ -1862,6 +2290,7 @@ RegAlloc::execFunc()
+       BasicBlock::get(func->cfg.getRoot())->insertHead(nop);
+    }
+
++   o2nRematerialize(func);
+    ret = insertConstr.exec(func);
+    if (!ret)
+       goto out;
+@@ -1875,7 +2304,10 @@ RegAlloc::execFunc()
        goto out;
 
     // TODO: need to fix up spill slot usage ranges to support > 1 retry
@@ -1955,7 +2505,7 @@ index 6df2664..ad8160b 100644
        if (retries && (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC))
           INFO("Retry: %i\n", retries);
        if (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC)
-@@ -1901,6 +2162,10 @@ RegAlloc::execFunc()
+@@ -1901,6 +2333,10 @@ RegAlloc::execFunc()
        ret = gcra.allocateRegisters(insns);
        if (ret)
           break; // success
@@ -1966,7 +2516,7 @@ index 6df2664..ad8160b 100644
     }
     INFO_DBG(prog->dbgFlags, REG_ALLOC, "RegAlloc done: %i\n", ret);
 
-@@ -1962,6 +2227,7 @@ bool
+@@ -1962,6 +2398,7 @@ bool
  RegAlloc::InsertConstraintsPass::exec(Function *ir)
  {
     constrList.clear();
@@ -1974,7 +2524,7 @@ index 6df2664..ad8160b 100644
 
     bool ret = run(ir, true, true);
     if (ret)
-@@ -2105,6 +2371,32 @@ RegAlloc::InsertConstraintsPass::condenseDefs(Instruction *insn,
+@@ -2105,6 +2542,32 @@ RegAlloc::InsertConstraintsPass::condenseDefs(Instruction *insn,
     constrList.push_back(split);
  }
 
@@ -2007,7 +2557,7 @@ index 6df2664..ad8160b 100644
  void
  RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
                                                const int a, const int b)
-@@ -2116,6 +2408,40 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
+@@ -2116,6 +2579,40 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
        size += insn->getSrc(s)->reg.size;
     if (!size)
        return;
@@ -2048,7 +2598,7 @@ index 6df2664..ad8160b 100644
     LValue *lval = new_LValue(func, FILE_GPR);
     lval->reg.size = size;
 
-@@ -2134,6 +2460,8 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
+@@ -2134,6 +2631,8 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
     insn->putExtraSources(0, save);
 
     constrList.push_back(merge);
@@ -2057,6 +2607,26 @@ index 6df2664..ad8160b 100644
  }
 
  bool
+diff --git a/mesa-imported/codegen/nv50_ir_target.cpp b/mesa-imported/codegen/nv50_ir_target.cpp
+index 00be0cf..d412973 100644
+--- a/mesa-imported/codegen/nv50_ir_target.cpp
++++ b/mesa-imported/codegen/nv50_ir_target.cpp
+@@ -58,6 +58,7 @@ const uint8_t Target::operationSrcNr[] =
+    3,                      // SHFL
+    1,                      // VOTE
+    1,                      // BUFQ
++   2, 2, 3,                // HADD2, HMUL2, HFMA2
+    0
+ };
+
+@@ -136,6 +137,7 @@ const OpClass Target::operationClass[] =
+    OPCLASS_OTHER,
+    // BUFQ
+    OPCLASS_OTHER,
++   OPCLASS_ARITH, OPCLASS_ARITH, OPCLASS_ARITH,
+    OPCLASS_PSEUDO // LAST
+ };
+
 diff --git a/mesa-imported/codegen/nv50_ir_target.h b/mesa-imported/codegen/nv50_ir_target.h
 index afeca14..4d3c70c 100644
 --- a/mesa-imported/codegen/nv50_ir_target.h
@@ -2072,7 +2642,7 @@ index afeca14..4d3c70c 100644
     virtual int getThroughput(const Instruction *) const { return 1; }
 
 diff --git a/mesa-imported/codegen/nv50_ir_target_gm107.cpp b/mesa-imported/codegen/nv50_ir_target_gm107.cpp
-index 50d0e80..3300dd0 100644
+index 50d0e80..34b308b 100644
 --- a/mesa-imported/codegen/nv50_ir_target_gm107.cpp
 +++ b/mesa-imported/codegen/nv50_ir_target_gm107.cpp
 @@ -195,7 +195,8 @@ enum DualIssueClass
@@ -2118,6 +2688,16 @@ index 50d0e80..3300dd0 100644
  }
 
  // Return the number of stall counts needed to complete a single instruction.
+@@ -319,6 +328,9 @@ TargetGM107::getLatency(const Instruction *insn) const
+       return 1;
+    case OP_SHFL:
+       return 2;
++   case OP_HADD2:
++   case OP_HMUL2:
++   case OP_HFMA2:
+    case OP_ADD:
+    case OP_AND:
+    case OP_EXTBF:
 diff --git a/mesa-imported/codegen/nv50_ir_target_gm107.h b/mesa-imported/codegen/nv50_ir_target_gm107.h
 index 10f06d2..53eb86f 100644
 --- a/mesa-imported/codegen/nv50_ir_target_gm107.h
@@ -2477,16 +3057,19 @@ index d6d5da7..06e0da1 100644
  {
  private:
 diff --git a/mesa-imported/glsl/builtin_functions.cpp b/mesa-imported/glsl/builtin_functions.cpp
-index 0f747b9..964b080 100644
+index 0f747b9..ae9d003 100644
 --- a/mesa-imported/glsl/builtin_functions.cpp
 +++ b/mesa-imported/glsl/builtin_functions.cpp
-@@ -1372,6 +1372,43 @@ builtin_builder::create_intrinsics()
+@@ -1372,6 +1372,46 @@ builtin_builder::create_intrinsics()
  void
  builtin_builder::create_builtins()
  {
 +   // Ounce2NX: raw GPU addresses are two uints, high word first. Reuse
 +   // SSBO intrinsics so accesses remain ordered with ordinary buffers.
 +   const struct { const char *name; ir_intrinsic_id id; int count; } raw[] = {
++      {"o2nHadd2", ir_intrinsic_o2n_hadd2, 2},
++      {"o2nHmul2", ir_intrinsic_o2n_hmul2, 2},
++      {"o2nHfma2", ir_intrinsic_o2n_hfma2, 3},
 +      {"o2nLoad", ir_intrinsic_ssbo_load, 2},
 +      {"o2nStore", ir_intrinsic_ssbo_store, 3},
 +      {"o2nAtomicAdd", ir_intrinsic_ssbo_atomic_add, 3},
@@ -2524,6 +3107,93 @@ index 0f747b9..964b080 100644
  #define F(NAME)                                 \
     add_function(#NAME,                          \
                  _##NAME(glsl_type::float_type), \
+diff --git a/mesa-imported/glsl/ir.h b/mesa-imported/glsl/ir.h
+index 8b32ed8..020904f 100644
+--- a/mesa-imported/glsl/ir.h
++++ b/mesa-imported/glsl/ir.h
+@@ -1115,6 +1115,9 @@ enum ir_intrinsic_id {
+    ir_intrinsic_image_size,
+    ir_intrinsic_image_samples,
+
++   ir_intrinsic_o2n_hadd2,
++   ir_intrinsic_o2n_hmul2,
++   ir_intrinsic_o2n_hfma2,
+    ir_intrinsic_ssbo_load,
+    ir_intrinsic_ssbo_store = MAKE_INTRINSIC_FOR_TYPE(store, ssbo),
+    ir_intrinsic_ssbo_atomic_add = MAKE_INTRINSIC_FOR_TYPE(atomic_add, ssbo),
+diff --git a/mesa-imported/glsl/loop_unroll.cpp b/mesa-imported/glsl/loop_unroll.cpp
+index 874f418..ccf17cb 100644
+--- a/mesa-imported/glsl/loop_unroll.cpp
++++ b/mesa-imported/glsl/loop_unroll.cpp
+@@ -58,6 +58,8 @@ public:
+ class loop_unroll_count : public ir_hierarchical_visitor {
+ public:
+    int nodes;
++   unsigned extra_cost = 0;
++   bool static_index = false;
+    bool unsupported_variable_indexing;
+    bool array_indexed_by_induction_var_with_exact_iterations;
+    /* If there are nested loops, the node count will be inaccurate. */
+@@ -93,6 +95,18 @@ public:
+       return visit_continue;
+    }
+
++   virtual ir_visitor_status visit_enter(ir_texture *)
++   {
++      extra_cost += 12;
++      return visit_continue;
++   }
++
++   virtual ir_visitor_status visit_enter(ir_call *)
++   {
++      extra_cost += 8;
++      return visit_continue;
++   }
++
+    virtual ir_visitor_status visit_enter(ir_dereference_array *ir)
+    {
+       /* Force unroll in case of dynamic indexing with sampler arrays
+@@ -121,6 +135,11 @@ public:
+          ir_variable *array = ir->array->variable_referenced();
+          loop_variable *lv = ls->get(ir->array_index->variable_referenced());
+          if (array && lv && lv->is_induction_var()) {
++            // Keep sampler and buffer block selection static. Ordinary
++            // local arrays can be indexed unless EmitNoIndirectTemp is set.
++            if (ir->array->type->contains_sampler() ||
++                (array->data.mode == ir_var_uniform && array->is_interface_instance()))
++               static_index = true;
+             /* If an array is indexed by a loop induction variable, and the
+              * array size is exactly the number of loop iterations, this is
+              * probably a simple for-loop trying to access each element in
+@@ -470,18 +489,22 @@ loop_unroll_visitor::visit_leave(ir_loop *ir)
+
+    /* Don't try to unroll loops that have zillions of iterations either.
+     */
+-   if (iterations > max_iterations)
++   if (iterations > 16384)
+       return visit_continue;
+
+    /* Don't try to unroll nested loops and loops with a huge body.
+     */
+    loop_unroll_count count(&ir->body_instructions, ls, options);
+
+-   bool loop_too_large =
+-      count.nested_loop || count.nodes * iterations > max_iterations * 5;
+-
+-   if (loop_too_large && !count.unsupported_variable_indexing &&
+-       !count.array_indexed_by_induction_var_with_exact_iterations)
++   // Keep Mesa's original cap and exact-array exception for A/B runs.
++   const bool legacy = max_iterations == 16384;
++   const bool mandatory = count.unsupported_variable_indexing ||
++      (legacy ? count.array_indexed_by_induction_var_with_exact_iterations
++              : count.static_index);
++   const uint64_t cost = (uint64_t(count.nodes) + (legacy ? 0 : count.extra_cost))
++                         * iterations;
++   if (!mandatory && (count.nested_loop || iterations > max_iterations ||
++       (legacy ? cost > 16384 * 5 : iterations > 4 && cost > 192)))
+       return visit_continue;
+
+    /* Note: the limiting terminator contributes 1 to ls->num_loop_jumps.
 diff --git a/mesa-imported/glsl/opt_algebraic.cpp b/mesa-imported/glsl/opt_algebraic.cpp
 index ff4be26..a83eb46 100644
 --- a/mesa-imported/glsl/opt_algebraic.cpp
@@ -2547,8 +3217,24 @@ index ff4be26..a83eb46 100644
        case ir_binop_equal:   new_op = ir_binop_nequal;  break;
        case ir_binop_nequal:  new_op = ir_binop_equal;   break;
        case ir_binop_all_equal:   new_op = ir_binop_any_nequal;  break;
+diff --git a/mesa-imported/pipe/p_shader_tokens.h b/mesa-imported/pipe/p_shader_tokens.h
+index c00233b..6efb9e3 100644
+--- a/mesa-imported/pipe/p_shader_tokens.h
++++ b/mesa-imported/pipe/p_shader_tokens.h
+@@ -614,7 +614,10 @@ enum tgsi_opcode {
+
+    TGSI_OPCODE_LOD                = 249,
+
+-   TGSI_OPCODE_LAST               = 250,
++   TGSI_OPCODE_HADD2              = 250,
++   TGSI_OPCODE_HMUL2              = 251,
++   TGSI_OPCODE_HFMA2              = 252,
++   TGSI_OPCODE_LAST               = 253,
+ };
+
+
 diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
-index 8ee1094..f9892b8 100644
+index 8ee1094..81d7070 100644
 --- a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 +++ b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 @@ -32,6 +32,8 @@
@@ -2755,7 +3441,34 @@ index 8ee1094..f9892b8 100644
        inst = emit_asm(ir, opcode, dst, off, data, data2);
     }
 
-@@ -5147,6 +5187,33 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -4083,6 +4123,26 @@ glsl_to_tgsi_visitor::visit(ir_call *ir)
+       visit_atomic_counter_intrinsic(ir);
+       return;
+
++   case ir_intrinsic_o2n_hadd2:
++   case ir_intrinsic_o2n_hmul2:
++   case ir_intrinsic_o2n_hfma2:
++   {
++      const tgsi_opcode op = sig->intrinsic_id == ir_intrinsic_o2n_hadd2
++         ? TGSI_OPCODE_HADD2 : sig->intrinsic_id == ir_intrinsic_o2n_hmul2
++         ? TGSI_OPCODE_HMUL2 : TGSI_OPCODE_HFMA2;
++      st_src_reg args[3] = { undef_src, undef_src, undef_src };
++      unsigned n = 0;
++      foreach_in_list(ir_rvalue, arg, &ir->actual_parameters) {
++         arg->accept(this);
++         args[n++] = this->result;
++      }
++      ir->return_deref->accept(this);
++      st_dst_reg dst(this->result);
++      dst.writemask = WRITEMASK_X;
++      emit_asm(ir, op, dst, args[0], args[1], args[2]);
++      return;
++   }
++
+    case ir_intrinsic_ssbo_load:
+    case ir_intrinsic_ssbo_store:
+    case ir_intrinsic_ssbo_atomic_add:
+@@ -5147,6 +5207,33 @@ glsl_to_tgsi_visitor::copy_propagate(void)
     int *acp_level = rzalloc_array(mem_ctx, int, this->next_temp * 4);
     int level = 0;
 
@@ -2789,7 +3502,7 @@ index 8ee1094..f9892b8 100644
     foreach_in_list(glsl_to_tgsi_instruction, inst, &this->instructions) {
        assert(inst->dst[0].file != PROGRAM_TEMPORARY
               || inst->dst[0].index < this->next_temp);
-@@ -5215,7 +5282,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5215,7 +5302,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
        case TGSI_OPCODE_BGNLOOP:
        case TGSI_OPCODE_ENDLOOP:
           /* End of a basic block, clear the ACP entirely. */
@@ -2798,7 +3511,7 @@ index 8ee1094..f9892b8 100644
           break;
 
        case TGSI_OPCODE_IF:
-@@ -5228,14 +5295,12 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5228,14 +5315,12 @@ glsl_to_tgsi_visitor::copy_propagate(void)
           /* Clear all channels written inside the block from the ACP, but
            * leaving those that were not touched.
            */
@@ -2818,7 +3531,7 @@ index 8ee1094..f9892b8 100644
           }
           if (inst->op == TGSI_OPCODE_ENDIF)
              --level;
-@@ -5250,7 +5315,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5250,7 +5335,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
                 /* Any temporary might be written, so no copy propagation
                  * across this instruction.
                  */
@@ -2827,7 +3540,7 @@ index 8ee1094..f9892b8 100644
              } else if (inst->dst[d].file == PROGRAM_OUTPUT &&
                         inst->dst[d].reladdr) {
                 /* Any output might be written, so no copy propagation
-@@ -5276,19 +5341,23 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5276,19 +5361,23 @@ glsl_to_tgsi_visitor::copy_propagate(void)
                 }
 
                 /* Clear where it's used as src. */
@@ -2861,7 +3574,7 @@ index 8ee1094..f9892b8 100644
                 }
              }
           }
-@@ -5310,10 +5379,16 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5310,10 +5399,16 @@ glsl_to_tgsi_visitor::copy_propagate(void)
            !inst->src[0].reladdr2 &&
            !inst->src[0].negate &&
            !inst->src[0].abs) {
@@ -2878,7 +3591,7 @@ index 8ee1094..f9892b8 100644
              }
           }
        }
-@@ -5358,6 +5433,11 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5358,6 +5453,11 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
     int *write_level = rzalloc_array(mem_ctx, int, this->next_temp * 4);
     int level = 0;
     int removed = 0;
@@ -2890,7 +3603,7 @@ index 8ee1094..f9892b8 100644
 
     foreach_in_list(glsl_to_tgsi_instruction, inst, &this->instructions) {
        assert(inst->dst[0].file != PROGRAM_TEMPORARY
-@@ -5384,13 +5464,25 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5384,13 +5484,25 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
           /* Promote the recorded level of all channels written inside the
            * preceding if or else block to the level above the if/else block.
            */
@@ -2922,7 +3635,7 @@ index 8ee1094..f9892b8 100644
              }
           }
           if (inst->op == TGSI_OPCODE_ENDIF)
-@@ -5400,6 +5492,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5400,6 +5512,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
        case TGSI_OPCODE_IF:
        case TGSI_OPCODE_UIF:
           ++level;
@@ -2931,7 +3644,7 @@ index 8ee1094..f9892b8 100644
           /* fallthrough to default case to mark the condition as read */
        default:
           /* Continuing the block, clear any channels from the write array that
-@@ -5488,6 +5582,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5488,6 +5602,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
                    }
                    writes[4 * inst->dst[i].index + c] = inst;
                    write_level[4 * inst->dst[i].index + c] = level;
@@ -2940,7 +3653,7 @@ index 8ee1094..f9892b8 100644
                 }
              }
           }
-@@ -5714,9 +5810,6 @@ glsl_to_tgsi_visitor::merge_registers(void)
+@@ -5714,9 +5830,6 @@ glsl_to_tgsi_visitor::merge_registers(void)
        get_temp_registers_remapping(reg_live_ranges, this->next_temp,
  				   reg_live_ranges, renames);
        rename_temp_registers(renames);
@@ -2950,7 +3663,7 @@ index 8ee1094..f9892b8 100644
     }
 
     if (arr_live_ranges)
-@@ -6309,7 +6402,8 @@ compile_tgsi_instruction(struct st_translate *t,
+@@ -6309,7 +6422,8 @@ compile_tgsi_instruction(struct st_translate *t,
        if (inst->resource.file == PROGRAM_MEMORY) {
           src[0] = t->shared_memory;
        } else if (inst->resource.file == PROGRAM_BUFFER) {
@@ -2960,7 +3673,7 @@ index 8ee1094..f9892b8 100644
        } else if (inst->resource.file == PROGRAM_HW_ATOMIC) {
           src[0] = translate_src(t, &inst->resource);
        } else if (inst->resource.file == PROGRAM_CONSTANT) {
-@@ -6338,7 +6432,8 @@ compile_tgsi_instruction(struct st_translate *t,
+@@ -6338,7 +6452,8 @@ compile_tgsi_instruction(struct st_translate *t,
        if (inst->resource.file == PROGRAM_MEMORY) {
           dst[0] = ureg_dst(t->shared_memory);
        } else if (inst->resource.file == PROGRAM_BUFFER) {
@@ -2970,7 +3683,7 @@ index 8ee1094..f9892b8 100644
        } else {
           if (inst->resource.file == PROGRAM_IMAGE) {
              dst[0] = ureg_dst(t->images[inst->resource.index]);
-@@ -7258,6 +7353,36 @@ get_mesa_program_tgsi(struct gl_context *ctx,
+@@ -7258,6 +7373,36 @@ get_mesa_program_tgsi(struct gl_context *ctx,
 
     v->renumber_registers();
 
@@ -3008,7 +3721,7 @@ index 8ee1094..f9892b8 100644
     v->emit_asm(NULL, TGSI_OPCODE_END);
 
 diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi_temprename.cpp b/mesa-imported/state_tracker/st_glsl_to_tgsi_temprename.cpp
-index 210c25e..546e126 100644
+index 210c25e..32fc240 100644
 --- a/mesa-imported/state_tracker/st_glsl_to_tgsi_temprename.cpp
 +++ b/mesa-imported/state_tracker/st_glsl_to_tgsi_temprename.cpp
 @@ -30,11 +30,7 @@
@@ -3193,6 +3906,41 @@ index 210c25e..546e126 100644
     }
     ralloc_free(reg_access);
  }
+diff --git a/mesa-imported/tgsi/tgsi_info.c b/mesa-imported/tgsi/tgsi_info.c
+index d249b95..05bd96a 100644
+--- a/mesa-imported/tgsi/tgsi_info.c
++++ b/mesa-imported/tgsi/tgsi_info.c
+@@ -138,6 +138,9 @@ tgsi_opcode_infer_type(enum tgsi_opcode opcode)
+    case TGSI_OPCODE_UMAD:
+    case TGSI_OPCODE_UMAX:
+    case TGSI_OPCODE_UMIN:
++   case TGSI_OPCODE_HADD2:
++   case TGSI_OPCODE_HMUL2:
++   case TGSI_OPCODE_HFMA2:
+    case TGSI_OPCODE_UMOD:
+    case TGSI_OPCODE_UMUL:
+    case TGSI_OPCODE_USEQ:
+@@ -260,6 +263,9 @@ tgsi_opcode_infer_src_type(enum tgsi_opcode opcode, uint src_idx)
+    case TGSI_OPCODE_TXF_LZ:
+    case TGSI_OPCODE_U2F:
+    case TGSI_OPCODE_U2D:
++   case TGSI_OPCODE_HADD2:
++   case TGSI_OPCODE_HMUL2:
++   case TGSI_OPCODE_HFMA2:
+    case TGSI_OPCODE_UADD:
+    case TGSI_OPCODE_SWITCH:
+    case TGSI_OPCODE_CASE:
+diff --git a/mesa-imported/tgsi/tgsi_info_opcodes.h b/mesa-imported/tgsi/tgsi_info_opcodes.h
+index f391b0c..2c3ebfd 100644
+--- a/mesa-imported/tgsi/tgsi_info_opcodes.h
++++ b/mesa-imported/tgsi/tgsi_info_opcodes.h
+@@ -250,3 +250,6 @@ OPCODE(1, 2, COMP, I64MOD)
+ OPCODE(1, 2, COMP, U64MOD)
+ OPCODE(1, 2, COMP, DDIV)
+ OPCODE(1, 3, OTHR, LOD)
++OPCODE(1, 2, COMP, HADD2)
++OPCODE(1, 2, COMP, HMUL2)
++OPCODE(1, 3, COMP, HFMA2)
 diff --git a/meson.build b/meson.build
 index 1486cbc..f33f7be 100644
 --- a/meson.build
@@ -3224,9 +3972,10 @@ index 1486cbc..f33f7be 100644
  	install: true,
  )
 diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
+index 7ce5809..89428cb 100644
 --- a/source/compiler_iface.cpp
 +++ b/source/compiler_iface.cpp
-@@ -202,7 +202,7 @@
+@@ -202,7 +202,7 @@ nvc0_program_assign_varying_slots(struct nv50_ir_prog_info *info)
 
  DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel) :
  	m_stage{stage}, m_glsl{}, m_tgsi{}, m_tgsiNumTokens{}, m_info{}, m_code{}, m_codeSize{},
@@ -3235,7 +3984,7 @@ diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
  {
  	m_nvsh.version = 3;
  	m_nvsh.sass_version = 3;
-@@ -283,14 +283,95 @@
+@@ -283,14 +283,95 @@ DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel) :
 
  DekoCompiler::~DekoCompiler()
  {
@@ -3331,7 +4080,7 @@ diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
  	m_glsl = glsl_program_create(glsl, m_stage);
  	if (!m_glsl) return false;
 
-@@ -432,9 +513,24 @@
+@@ -432,9 +513,24 @@ void DekoCompiler::GenerateHeaders()
 
  			// Generate output map (Omap)
  			//-----------------------------------------------------------------
@@ -3357,7 +4106,7 @@ diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
 
  			// There are no "regular" attachments, but the shader still needs to be
  			// executed. It seems like it wants to think that it has some color
-@@ -557,6 +653,21 @@
+@@ -557,6 +653,21 @@ void DekoCompiler::GenerateHeaders()
  							break;
  					}
 
@@ -3379,7 +4128,7 @@ diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
  					m_dkph.geom.flag_47c = m_info.io.layer_viewport_relative;
  					break;
  				}
-@@ -618,11 +729,38 @@
+@@ -618,11 +729,38 @@ void DekoCompiler::GenerateHeaders()
  					}
  				}
  			}
@@ -3418,43 +4167,40 @@ diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
  {
  	DkshHeader hdr = {};
  	hdr.magic        = DKSH_MAGIC;
-@@ -632,30 +770,24 @@
+@@ -632,30 +770,24 @@ void DekoCompiler::OutputDksh(const char* dkshFile)
  	hdr.programs_off = sizeof(DkshHeader);
  	hdr.num_programs = 1;
 
 -	FILE* f = fopen(dkshFile, "wb");
 -	if (f)
--	{
--		fwrite(&hdr, 1, sizeof(hdr), f);
--		fwrite(&m_dkph, 1, sizeof(m_dkph), f);
 +	fwrite(&hdr, 1, sizeof(hdr), f);
 +	fwrite(&m_dkph, 1, sizeof(m_dkph), f);
 +	FileAlign256(f);
 +
 +	if (m_stage != pipeline_stage_compute)
-+	{
+ 	{
+-		fwrite(&hdr, 1, sizeof(hdr), f);
+-		fwrite(&m_dkph, 1, sizeof(m_dkph), f);
+-		FileAlign256(f);
 +		static const char s_padding[s_shaderStartOffset] = "lol nvidia why did you make us waste space here";
 +		fwrite(s_padding, 1, sizeof(s_padding), f);
 +		fwrite(&m_nvsh, 1, sizeof(m_nvsh), f);
 +	}
-+
-+	fwrite(m_code, 1, m_codeSize, f);
-+	FileAlign256(f);
-+
-+	if (m_dataSize)
-+	{
-+		fwrite(m_data, 1, m_dataSize, f);
- 		FileAlign256(f);
--
+
 -		if (m_stage != pipeline_stage_compute)
 -		{
 -			static const char s_padding[s_shaderStartOffset] = "lol nvidia why did you make us waste space here";
 -			fwrite(s_padding, 1, sizeof(s_padding), f);
 -			fwrite(&m_nvsh, 1, sizeof(m_nvsh), f);
 -		}
--
++	fwrite(m_code, 1, m_codeSize, f);
++	FileAlign256(f);
+
 -		fwrite(m_code, 1, m_codeSize, f);
--		FileAlign256(f);
++	if (m_dataSize)
++	{
++		fwrite(m_data, 1, m_dataSize, f);
+ 		FileAlign256(f);
 -
 -		if (m_dataSize)
 -		{
@@ -3467,9 +4213,10 @@ diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
  }
 
 diff --git a/source/compiler_iface.h b/source/compiler_iface.h
+index 63e1042..db4496b 100644
 --- a/source/compiler_iface.h
 +++ b/source/compiler_iface.h
-@@ -30,6 +30,15 @@
+@@ -30,6 +30,15 @@ class DekoCompiler
  	NvShaderHeader m_nvsh;
  	DkshProgramHeader m_dkph;
 
@@ -3485,7 +4232,7 @@ diff --git a/source/compiler_iface.h b/source/compiler_iface.h
  	void RetrieveAndPadCode();
  	void GenerateHeaders();
 
-@@ -39,6 +48,7 @@
+@@ -39,6 +48,7 @@ public:
 
  	bool CompileGlsl(const char* glsl);
  	void OutputDksh(const char* dkshFile);
@@ -3494,7 +4241,7 @@ diff --git a/source/compiler_iface.h b/source/compiler_iface.h
  	void OutputTgsi(const char* tgsiFile);
  };
 diff --git a/source/glsl_frontend.cpp b/source/glsl_frontend.cpp
-index 5e940ca..97a970d 100644
+index 5e940ca..97717ca 100644
 --- a/source/glsl_frontend.cpp
 +++ b/source/glsl_frontend.cpp
 @@ -16,6 +16,7 @@
@@ -3505,7 +4252,7 @@ index 5e940ca..97a970d 100644
  #include "state_tracker/st_glsl_to_tgsi.h"
  #include "tgsi/tgsi_from_mesa.h"
  #include "glsl/ir_uniform.h"
-@@ -263,7 +264,13 @@ initialize_context(struct gl_context *ctx, gl_api api)
+@@ -263,9 +264,16 @@ initialize_context(struct gl_context *ctx, gl_api api)
  		pc->LowInt.RangeMax = 30;
  		pc->LowInt.Precision = 0;
  		pc->MediumInt = pc->HighInt = pc->LowInt;
@@ -3518,9 +4265,13 @@ index 5e940ca..97a970d 100644
 +		// graphics stages do not: those keep nouveau's 16.
 +		options->MaxIfDepth = sh == PIPE_SHADER_COMPUTE ? UINT_MAX : 16;
  		options->EmitNoIndirectOutput = sh == PIPE_SHADER_FRAGMENT ? GL_TRUE : GL_FALSE;
- 		options->MaxUnrollIterations = 16384;
+-		options->MaxUnrollIterations = 16384;
++		const char *oldUnroll = getenv("O2N_UAM_OLD_UNROLL");
++		options->MaxUnrollIterations = oldUnroll && atoi(oldUnroll) == 1 ? 16384 : 16;
  		options->LowerCombinedClipCullDistance = GL_TRUE;
-@@ -511,6 +518,20 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+ 		options->LowerBufferInterfaceBlocks = GL_TRUE;
+ 	}
+@@ -511,6 +519,20 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
  				has_uniforms_in_driver_cbuf = true;
  			}
  		}
@@ -3541,7 +4292,7 @@ index 5e940ca..97a970d 100644
  		if (has_uniforms_in_driver_cbuf)
  			goto _fail;
  	}
-@@ -580,9 +601,18 @@ void glsl_program_free(glsl_program prg)
+@@ -580,9 +602,18 @@ void glsl_program_free(glsl_program prg)
  {
  	for (unsigned i = 0; i < MESA_SHADER_STAGES; i++) {
  		if (prg->_LinkedShaders[i])

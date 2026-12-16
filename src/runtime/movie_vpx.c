@@ -7,6 +7,8 @@
 
 #include "movie_priv.h"
 #include "movie_avc.h"
+#include "o2n/movie_speed.h"
+#include <libavcodec/avcodec.h>
 #include "vpx_glue.h"
 #include "o2n/arena.h"
 #include "o2n/log.h"
@@ -447,18 +449,47 @@ static bool decode(O2nMovieDec *d, uint32_t k, const uint8_t *p, int32_t n, int3
 
 /* One access unit per SDK packet. A delayed frame carries the original
    presentation timestamp, independent of the input that released it. */
+static O2nMovieSpeed g_speed[MV_MAX_DEC];
+static bool g_fast_packet; /* FFmpeg is called only by this single worker. */
+
+/* Apply the policy at the public codec API boundary, keeping the portable
+   decoder opaque. The pinned library has no thread backend. */
+int __real_avcodec_send_packet(AVCodecContext *ctx, const AVPacket *pkt);
+int __wrap_avcodec_send_packet(AVCodecContext *ctx, const AVPacket *pkt)
+{
+    if (ctx->codec_id == AV_CODEC_ID_H264 && pkt) {
+        if (g_fast_packet) {
+            ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+        } else {
+            ctx->flags2 &= ~AV_CODEC_FLAG2_FAST;
+        }
+        ctx->skip_loop_filter = g_fast_packet ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+    }
+    return __real_avcodec_send_packet(ctx, pkt);
+}
+
+static void open_avc(O2nMovieDec *d, uint32_t k)
+{
+    uint64_t start = now_ns();
+    o2n_movie_speed_reset(&g_speed[k]);
+    g_avc[k] = o2n_avc_open(d->avc_config, d->avc_size);
+    if (g_avc[k]) {
+        O2N_INFO("movie: decoder %u: H.264 opened in %lu us, %lu config bytes, single worker",
+                 k, (unsigned long)((now_ns() - start) / 1000), (unsigned long)d->avc_size);
+    }
+}
+
 static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *format)
 {
-    uint64_t t0 = now_ns();
-    O2nAvc *a = g_avc[k];
-    if (!a) {
-        a = g_avc[k] = o2n_avc_open(d->avc_config, d->avc_size);
-        if (!a) {
+    if (!g_avc[k]) {
+        open_avc(d, k);
+        if (!g_avc[k]) {
             return -1;
         }
-        O2N_INFO("movie: decoder %u: H.264 opened, %lu bytes of configuration", k,
-                 (unsigned long)d->avc_size);
     }
+    O2nAvc *a = g_avc[k];
+    uint64_t t0 = now_ns();
+    g_fast_packet = g_speed[k].fast;
     if (pk->in != -2) {
         if (!pk->size && !(pk->flags & O2N_MV_FLAG_EOS)) {
             return 0;
@@ -476,6 +507,13 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
     d->dec_ns += t1 - t0;
     if (t1 - t0 > d->dec_max) {
         d->dec_max = t1 - t0;
+    }
+    if (pk->in != -2 && pk->size > 0 && got >= 0) {
+        o2n_movie_sample(&g_speed[k], t1 - t0);
+        if (g_fast_packet != g_speed[k].fast) {
+            O2N_INFO("movie: decoder %u: H.264 fast + skip nonref filter %s after %lu us",
+                     k, g_speed[k].fast ? "on" : "off", (unsigned long)((t1 - t0) / 1000));
+        }
     }
     if (got <= 0) {
         return got;
@@ -523,8 +561,15 @@ static bool pump_one(O2nMovieDec *d, uint32_t k)
     bool ok = d->key && !__atomic_load_n(&d->req, __ATOMIC_ACQUIRE) && d->in[0] &&
               o2n_mv_take(&d->c, &pk, &s);
     int w = d->w > 0 ? d->w : 1920, h = d->h > 0 ? d->h : 1080;
+    /* Start makes the configuration immutable until a worker reset.
+       Overlap open with the deferred input event and client demux. */
+    bool warm = !ok && d->key && d->c.started && d->type == MV_TYPE_H264 &&
+                !g_avc[k] && !__atomic_load_n(&d->req, __ATOMIC_ACQUIRE);
     o2n_spin_unlock(&d->lk);
     if (!ok) {
+        if (warm) {
+            open_avc(d, k);
+        }
         return false;
     }
     bool format = false;
@@ -563,6 +608,7 @@ static bool pump_one(O2nMovieDec *d, uint32_t k)
 static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
 {
     if (d->type == MV_TYPE_H264) {
+        o2n_movie_speed_reset(&g_speed[k]);
         if (req == MV_REQ_FLUSH) {
             o2n_avc_flush(g_avc[k]);
         } else {
@@ -587,6 +633,10 @@ static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
         return;
     }
     if (req == MV_REQ_FREE) {
+        /* Do not pre-warm again while the destructor is retiring this slot. */
+        o2n_spin_lock(&d->lk);
+        d->c.started = false;
+        o2n_spin_unlock(&d->lk);
         codec_close(k);
         uint32_t nfb = o2n_vpx_fb_count(&g_fb[k]);
         size_t fbb = g_fb[k].bytes;

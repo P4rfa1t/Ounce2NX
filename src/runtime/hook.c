@@ -280,7 +280,8 @@ bool o2n_hook_install_probe_at(uint8_t *img, uint64_t text_size, uint64_t img_ad
     uint32_t at;
     if (!o2n_probe_encode(img_addr + off, insn, veneer_addr, index, target,
                           t->patch + t->patch_used, &at)) {
-        o2n_snprintf(err, errsz, "veneer out of branch range");
+        o2n_snprintf(err, errsz, "text+0x%lx cannot reach veneer at patch+0x%lx",
+                     (unsigned long)off, (unsigned long)(t->patch_used * 4));
         return false;
     }
     t->patch_used += O2N_PROBE_VENEER_WORDS;
@@ -304,7 +305,8 @@ bool o2n_hook_install_at(uint8_t *img, uint64_t text_size, uint64_t img_addr, O2
     uint32_t insn;
     if (!o2n_hook_encode(img_addr + off, veneer_addr, index, target, t->patch + t->patch_used,
                          &insn)) {
-        o2n_snprintf(err, errsz, "veneer out of branch range");
+        o2n_snprintf(err, errsz, "text+0x%lx cannot reach veneer at patch+0x%lx",
+                     (unsigned long)off, (unsigned long)(t->patch_used * 4));
         return false;
     }
     t->patch_used += O2N_HOOK_VENEER_WORDS;

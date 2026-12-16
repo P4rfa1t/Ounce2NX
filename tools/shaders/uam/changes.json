@@ -129,6 +129,15 @@
           "glsl": "^"
         }
       ]
+    },
+    {
+      "id": "1aee5b9398a900e9",
+      "what": "Limit optional loop expansion, account for register pressure in CSE and rematerialization, schedule Maxwell loads and lower packed FP16 arithmetic on GM20B. Rebuild all modules because backend scheduling and allocation can change any stage.",
+      "rules": [
+        {
+          "glsl": "^"
+        }
+      ]
     }
   ]
 }

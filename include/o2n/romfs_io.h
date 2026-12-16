@@ -69,6 +69,10 @@ void o2n_romfs_io_set(const O2nRomfsImage *img, const O2nRomfsHandle *handles,
                       const char *const *names, O2nRomfsFileStat *stats);
 /* The split image handle and its parts stay open for the guest's lifetime. */
 void o2n_romfs_io_init_image(const O2nRomfsHandle *image, uint64_t total_size);
+/* Boot supplies the validated readers and persistent physical handles.
+   Optional second scratch buffers let concurrent small-block reads overlap. */
+void o2n_romfs_io_init_view(const O2nRomfsView *view, const O2nRomfsHandle *base,
+                            const O2nRomfsHandle *delta, uint8_t *base_extra, uint8_t *delta_extra);
 /* Ranges of files served from an overlay pack's file object instead
    (o2n/romfs.h): ov[n] sorted by entry, then offset, kept by the caller.
    In packed-image mode entry is zero and offsets are absolute in the image.

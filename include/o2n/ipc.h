@@ -47,6 +47,7 @@ typedef struct {
     bool cmif;          /* CMIF header found */
     bool control;       /* CMIF control message (type 5 or 7) */
     bool domain;        /* CMIF domain header present */
+    uint16_t domain_data_size; /* request CMIF header and arguments, excluding padding */
     uint8_t domain_cmd; /* requests: 1 SendMessage, 2 Close */
     uint32_t object_id;
     uint32_t num_in_objects;  /* domain requests */
@@ -86,6 +87,7 @@ typedef uint32_t (*O2nIpcSendFn)(void *ctx, uint32_t handle, void *msg, size_t c
 typedef struct {
     uint32_t handle;
     char name[O2N_IPC_NAME_MAX];
+    uint8_t vib_slot; /* one-based snapshot until the HID reply */
     uint8_t session_kind; /* session identity read with the name at begin */
     bool parsed;
     O2nIpcMsg req; /* payload pointer is not valid after the call */
@@ -104,6 +106,8 @@ typedef struct {
        bridge): set by the caller after o2n_ipc_begin. NULL: no such answer. */
     O2nIpcSendFn send;
     void *send_ctx;
+    /* A fresh caller-owned, unsignalled waitable handle for offline services. */
+    uint32_t (*make_idle_handle)(uint32_t *out);
     /* Set by o2n_ipc_end. */
     uint32_t result; /* kernel result, else the CMIF/TIPC result */
     uint32_t streak; /* consecutive failures of this command, 0 after a success */
@@ -119,6 +123,12 @@ typedef struct {
 
 
 void o2n_ipc_reset(void);
+/* The asynchronous codec protocol uses the game's own software decoders. */
+enum { O2N_OPUS_SYMBOLS = 8 };
+extern const char *const o2n_opus_names[O2N_OPUS_SYMBOLS];
+extern uintptr_t o2n_opus_sdk[O2N_OPUS_SYMBOLS];
+void o2n_opus_transfer(uint32_t handle, uint64_t addr, uint64_t size);
+bool o2n_opus_clear(uint32_t handle, bool reset, uint32_t *rc);
 void o2n_ipc_name_handle(uint32_t handle, const char *name);
 void o2n_ipc_forget(uint32_t handle);
 /* Removes every recorded session (the game's sm:, services and sub-sessions)
@@ -233,6 +243,11 @@ typedef struct {
 } O2nKbdFix;
 bool o2n_ipc_kbd_config_fix(uint8_t *cfg, uint64_t size, O2nKbdFix *f);
 
+void o2n_vib_ensure_nx_mode(void);
+void o2n_ipc_set_vibration(uint32_t mode);
+void o2n_ipc_vibration_status(void);
+void o2n_ipc_vibration_tick(bool shutdown);
+
 /* Milliseconds since boot, for the uptime on am message lines. NULL, the
    default and the host's: no uptime. */
 void o2n_ipc_set_clock(uint64_t (*ms)(void));
@@ -284,3 +299,4 @@ void o2n_ipc_log_busiest(void);
    handheld, 1 docked, -1 before the game asked. The game asks again when
    am tells it the mode changed. */
 int o2n_ipc_operation_mode(void);
+void o2n_ipc_set_game_handheld(bool on);

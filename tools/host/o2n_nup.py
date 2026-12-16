@@ -30,14 +30,18 @@ metadata does not carry.
 
   o2n_nup.py info FILE [--json]
   o2n_nup.py extract FILE OUT [--version N] [--title-id HEX]
-                     [--only exefs|romfs] [--json]
+                     [--only exefs|romfs] [--jobs N] [--resume] [--keys FILE] [--json]
 
 Exits 0 when done, 1 on an error (its last line 'o2n_nup: error: CODE:
 TEXT'), 2 on wrong usage. While extracting it prints 'o2n_nup: progress
 DONE TOTAL' lines (bytes); with --json its last line is the result."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import errno
+from pathlib import Path
+import threading
+from types import SimpleNamespace
 import hashlib
 import json
 import mmap
@@ -330,51 +334,61 @@ class Nup:
             self._sizes[d] = sum(self.files[i][1] for _p, i in self.walk(d))
         return self._sizes[d]
 
+    def blocks(self, i, offset=0, size=None):
+        name, length, sha, start, stored, codec = self.files[i]
+        end = length if size is None else min(length, offset + size)
+        if offset < 0 or (size is not None and size < 0):
+            raise ValueError("negative read range")
+        digest = hashlib.sha256() if offset == 0 and end == length and sha is not None else None
+        pos = offset
+        if codec and end > offset:
+            if zstd is None:
+                raise Error("no_zstd", "install backports.zstd or use Python 3.14")
+            decoder = zstd.ZstdDecompressor()
+            pos = 0
+            cursor = start
+            try:
+                while not decoder.eof:
+                    data = b""
+                    if decoder.needs_input:
+                        data = self.mm[cursor:min(cursor + CHUNK, start + stored)]
+                        if not data:
+                            raise Error("bad_nup", "truncated zstd stream")
+                        cursor += len(data)
+                    block = decoder.decompress(data, CHUNK)
+                    if pos + len(block) > length:
+                        raise Error("bad_nup", "oversized zstd stream")
+                    if digest:
+                        digest.update(block)
+                    if pos + len(block) > offset:
+                        yield block[max(0, offset - pos):end - pos]
+                    pos += len(block)
+                    if pos >= end and end < length:
+                        return
+            except (zstd.ZstdError, EOFError) as exc:
+                raise Error("bad_nup", str(exc)) from None
+        else:
+            while pos < end:
+                block = self.range_bytes(start + pos, min(CHUNK, end - pos))
+                if not block:
+                    raise Error("bad_nup", "short container read")
+                if digest:
+                    digest.update(block)
+                pos += len(block)
+                yield block
+        if pos < end or (digest and digest.digest() != sha):
+            raise Error("bad_nup", "%r does not match its size or SHA-256 (damaged file)" % name)
+
+    def range_bytes(self, start, size):
+        return self.mm[start:start + size]
+
     def copy(self, i, out, tick=None):
-        """File i to out (a binary file), checked against its size and
-        SHA-256; tick(bytes so far) after each piece."""
-        nm, size, sha, eoff, esz, codec = self.files[i]
-        h, n = hashlib.sha256(), 0
-        tick = tick or (lambda n: None)
-        view = memoryview(self.mm)
-        try:
-            if codec == 0:
-                for p in range(eoff, eoff + esz, CHUNK):
-                    with view[p:min(p + CHUNK, eoff + esz)] as b:
-                        h.update(b)
-                        out.write(b)
-                        n += len(b)
-                    tick(n)
-            elif size:
-                if zstd is None:
-                    raise Error("no_zstd", "reading this NUP needs Python's zstd module: "
-                                "Python 3.14, or the backports.zstd package")
-                d = zstd.ZstdDecompressor()
-                try:
-                    for p in range(eoff, eoff + esz, CHUNK):
-                        with view[p:min(p + CHUNK, eoff + esz)] as b:
-                            data = d.decompress(b, CHUNK)
-                        while True:
-                            h.update(data)
-                            out.write(data)
-                            n += len(data)
-                            if n > size:
-                                raise Error("bad_nup", "%r is longer than its size" % nm)
-                            tick(n)
-                            if d.eof or d.needs_input:
-                                break
-                            data = d.decompress(b"", CHUNK)
-                        if d.eof:
-                            break
-                except (zstd.ZstdError, EOFError) as e:
-                    raise Error("bad_nup", "%r: %s (damaged file)" % (nm, e)) from None
-                if not d.eof:
-                    n = -1
-        finally:
-            view.release()
-        if n != size or h.digest() != sha:
-            raise Error("bad_nup", "%s does not match its size or SHA-256 (damaged file)" %
-                        nm.decode("utf-8", "replace"))
+        n = 0
+        for block in self.blocks(i):
+            out.write(block)
+            n += len(block)
+            if tick:
+                tick(n)
         return n
 
     def read(self, i):
@@ -398,6 +412,172 @@ class Nup:
         return k.text(T_NAME), k.text(T_DISPLAY)
 
 
+def _decrypt(key, mode, data):
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    except ImportError:
+        raise Error("no_crypto", "encrypted NCA input requires cryptography") from None
+    ctx = Cipher(algorithms.AES(key), getattr(modes, mode[0])(*mode[1:])).decryptor()
+    return ctx.update(data) + ctx.finalize()
+
+
+class Nca(Nup):
+    """Standalone NCA3 RomFS, plaintext or standard AES-CTR with a key area."""
+
+    def __init__(self, path, keys):
+        self.keys = keys
+        super().__init__(path)
+
+    def _read(self):
+        keys = {}
+        if self.keys:
+            for line in Path(self.keys).read_text(encoding="utf-8-sig").splitlines():
+                name, sep, value = line.partition("=")
+                if sep:
+                    keys[name.strip().lower()] = value.split("#")[0].strip()
+
+        def key(name, length=16):
+            try:
+                result = bytes.fromhex(keys.get(name, ""))
+                if len(result) == length:
+                    return result
+            except ValueError:
+                pass
+            raise Error("bad_keys", "missing or invalid " + name)
+
+        h = self.mm[:0xc00]
+        if len(h) != 0xc00:
+            raise Error("bad_nca", "short NCA header")
+        if h[0x200:0x204] != b"NCA3":
+            h = b"".join(_decrypt(key("header_key", 32), ("XTS", i.to_bytes(16, "big")),
+                                   h[i * 512:(i + 1) * 512]) for i in range(6))
+        if h[0x200:0x204] != b"NCA3":
+            raise Error("bad_nca", "expected NCA3 header, check --keys")
+        self.toc_sha = hashlib.sha256(h + struct.pack("<q", os.stat(self.path).st_mtime_ns)).hexdigest()
+        for i in range(4):
+            lo, hi = struct.unpack_from("<II", h, 0x240 + i * 16)
+            fs = h[0x400 + 512 * i:0x600 + 512 * i]
+            if hi and fs[2] == 0:
+                break
+        else:
+            raise Error("no_romfs", "no RomFS section")
+        if not 6 <= lo < hi <= len(self.mm) // 512 or any(fs[0x148:0x1a0]):
+            raise Error("bad_nca", "invalid, sparse or compressed NCA section")
+        self.ctr_key = None
+        if fs[4] in (3, 5):
+            if any(h[0x230:0x240]) or h[0x207] > 2:
+                raise Error("bad_nca", "NCA requires a standard key area")
+            gen = max(1, h[0x206], h[0x220]) - 1
+            kind = ("application", "ocean", "system")[h[0x207]]
+            kek = key(f"key_area_key_{kind}_{gen:02x}")
+            self.ctr_key = _decrypt(kek, ("ECB",), h[0x320:0x330])
+            self.counter = fs[0x140:0x148][::-1]
+        elif fs[4] != 1:
+            raise Error("bad_nca", "unsupported NCA section encryption or patch")
+        start, length = 0, (hi - lo) * 512
+        if fs[8:12] == b"IVFC":
+            levels = struct.unpack_from("<I", fs, 0x14)[0]
+            if not 2 <= levels <= 7:
+                raise Error("bad_nca", "invalid IVFC levels")
+            start, length = struct.unpack_from("<QQ", fs, 0x18 + (levels - 2) * 24)
+        if length < 80 or start + length > (hi - lo) * 512:
+            raise Error("bad_nca", "invalid RomFS bounds")
+        self._index(lo * 512 + start, length)
+
+    def range_bytes(self, start, size):
+        if not self.ctr_key:
+            return super().range_bytes(start, size)
+        skip = start % 16
+        iv = self.counter + (start // 16).to_bytes(8, "big")
+        return _decrypt(self.ctr_key, ("CTR", iv), self.mm[start - skip:start + size])[skip:]
+
+    def _index(self, base, length):
+        header = struct.unpack("<10Q", self.range_bytes(base, 80))
+        if header[0] != 80 or header[9] > length:
+            raise Error("bad_nca", "invalid RomFS header, check keys")
+        self.entries, self.folders, self.files = [], [], []
+        seen, names = set(), set()
+        pending = [(True, 0, ())]
+        while pending:
+            directory, pos, parent = pending.pop()
+            if pos == 0xffffffff:
+                continue
+            table, size = header[3:5] if directory else header[7:9]
+            fmt = "<6I" if directory else "<IIQQII"
+            fixed = struct.calcsize(fmt)
+            if (directory, pos) in seen or table + size > length or pos + fixed > size:
+                raise Error("bad_nca", "invalid RomFS metadata link")
+            seen.add((directory, pos))
+            at = base + table + pos
+            _, sibling, a, b, _, n = struct.unpack(fmt, self.range_bytes(at, fixed))
+            if n >= 0x300 or pos + fixed + n > size:
+                raise Error("bad_nca", "invalid RomFS name length")
+            name = self.range_bytes(at + fixed, n)
+            if directory and not pos:
+                if name or sibling != 0xffffffff:
+                    raise Error("bad_nca", "invalid RomFS root")
+                path = ()
+            else:
+                if (name in (b"", b".", b"..") or any(c in name for c in b"/\\:\0")
+                        or len(b"/".join(parent + (name,))) >= 0x300):
+                    raise Error("bad_nca", "unsafe RomFS name")
+                path = parent + (name,)
+                label = os.path.normcase(b"/".join(path).decode())
+                if label in names:
+                    raise Error("bad_nca", "duplicate RomFS path")
+                names.add(label)
+                pending.append((directory, sibling, parent))
+            if directory:
+                self.folders.append((b"romfs",) + path)
+                pending.extend(((True, a, path), (False, b, path)))
+            else:
+                if header[9] + a + b > length:
+                    raise Error("bad_nca", "invalid RomFS extent")
+                self.entries.append(((b"romfs",) + path, len(self.files)))
+                self.files.append((name, b, None, base + header[9] + a, b, 0))
+
+
+def container(path, keys=None):
+    return Nca(path, keys) if Path(path).suffix.lower() == ".nca" else Nup(path)
+
+
+class StreamingNupReader:
+    """Context manager. iter_files yields relative POSIX names and byte counts."""
+
+    def __init__(self, path, keys=None, version=None, title_id=None):
+        self.archive = container(path, keys)
+        try:
+            self.package, base = pick(self.archive, version, title_id)
+            files, dirs = plan(self.archive, self.package, base, "romfs")
+            self.index = {b"/".join(p[1:]).decode(): i for p, i in files}
+            self.dirs = [b"/".join(p[1:]).decode() for p in dirs]
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.archive.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def iter_files(self):
+        for name, i in self.index.items():
+            yield name, self.archive.files[i][1]
+
+    def iter_bytes(self, path, offset=0, size=None):
+        return self.archive.blocks(self.index[path.lstrip("/")], offset, size)
+
+    def read(self, path, offset=0, size=None):
+        return b"".join(self.iter_bytes(path, offset, size))
+
+
+VirtualNupRomFS = StreamingNupReader
+
+
 def pid_of(k):
     return program_id(k.npdm())
 
@@ -406,6 +586,10 @@ def pick(nup, version=None, title_id=None):
     """(package, base package or None) to write: the update of `version`
     (0: the base game), else the newest update, else the base game; of the
     program `title_id` when given."""
+    if isinstance(nup, Nca):
+        if version or title_id is not None:
+            raise Error("usage", "a single NCA has no package selection")
+        return SimpleNamespace(kind=BASE, version=0, exefs=NO_DIR), None
     real = nup.real()
     if title_id is None:
         # Several programs (a Switch 2 Edition also holds the Switch 1
@@ -463,6 +647,10 @@ def target_of(k):
 def plan(nup, k, base, only=None):
     """([(path under the package folder, file index)], [folder paths]):
     what to write (an empty folder too: a game may list one)."""
+    if isinstance(nup, Nca):
+        if only == "exefs":
+            raise Error("no_code", "NCA reader exposes RomFS only")
+        return nup.entries, nup.folders
     out, dirs = [], []
     if only in (None, "exefs"):
         if k.exefs == NO_DIR or nup.child(k.exefs, b"main.npdm") is None:
@@ -500,8 +688,8 @@ def load_marker(out):
         return {}
 
 
-def save_marker(out, d):
-    path = os.path.join(out, MARKER)
+def save_marker(out, d, name=MARKER):
+    path = os.path.join(out, name)
     with open(path + ".tmp", "w", encoding="utf-8") as f:
         json.dump(d, f, indent=1, sort_keys=True)
     os.replace(path + ".tmp", path)
@@ -524,7 +712,13 @@ def free_room(path):
     return shutil.disk_usage(p).free
 
 
-def extract(nup, out, version=None, title_id=None, only=None):
+RESUME = ".o2n-nup-resume.json"
+JOBS = min(4, os.cpu_count() or 1)
+
+
+def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=False):
+    if jobs < 1:
+        raise Error("usage", "--jobs must be positive")
     k, base = pick(nup, version, title_id)
     files, dirs = plan(nup, k, base, only)
     rel = target_of(k)
@@ -538,16 +732,47 @@ def extract(nup, out, version=None, title_id=None, only=None):
     total = sum(nup.files[i][1] for _p, i in files)
     when = os.stat(nup.path).st_mtime_ns
 
+    checkpoint = {"source": ident, "completed": {}}
+    if resume and mine:
+        try:
+            saved = json.loads((Path(out) / RESUME).read_bytes())
+            if (isinstance(saved, dict) and saved.get("source") == ident
+                    and isinstance(saved.get("completed"), dict)):
+                checkpoint = saved
+        except (ValueError, OSError):
+            pass
+
     def done_already(parts, i):
         p = os.path.join(folder, *(x.decode("utf-8", "surrogateescape") for x in parts))
         try:
-            return os.path.getsize(p) == nup.files[i][1] and not os.path.islink(p)
+            if os.path.islink(p) or os.path.getsize(p) != nup.files[i][1]:
+                return False
+            if not resume:
+                return True
+            record = checkpoint["completed"].get(os.path.relpath(p, out))
+            expected = nup.files[i][2]
+            if expected:
+                # The source TOC can recover a completed rename lost between checkpoints.
+                record = {"size": nup.files[i][1], "sha256": expected.hex()}
+            if not isinstance(record, dict) or record.get("size") != nup.files[i][1]:
+                return False
+            h = hashlib.sha256()
+            with open(p, "rb") as src:
+                for block in iter(lambda: src.read(CHUNK), b""):
+                    h.update(block)
+            if h.hexdigest() != record.get("sha256"):
+                return False
+            checkpoint["completed"][os.path.relpath(p, out)] = record
+            return True
         except OSError:
             return False
 
+    if any(part.endswith(PART.encode()) or b":" in part for parts, _ in files for part in parts):
+        raise Error("bad_name", "unsafe output name or reserved partial file suffix")
     if mine:
         drop_parts(folder)
-    left = sum(nup.files[i][1] for p, i in files if not (mine and done_already(p, i)))
+    pending = [(p, i) for p, i in files if not (mine and done_already(p, i))]
+    left = sum(nup.files[i][1] for p, i in pending)
     room = free_room(out)
     if left + ROOM_MARGIN > room:
         raise Error("no_room", "it needs %s in %s, %s is free" % (gib(left), out, gib(room)))
@@ -561,41 +786,51 @@ def extract(nup, out, version=None, title_id=None, only=None):
                                         gib(total), folder))
     for parts in dirs:
         d = os.path.join(folder, *(x.decode("utf-8", "surrogateescape") for x in parts))
-        if os.path.lexists(d) and not os.path.isdir(d):
+        if os.path.lexists(d) and (not os.path.isdir(d) or os.path.islink(d)):
             raise Error("exists", "%s is there and is no folder" % d)
         os.makedirs(d, exist_ok=True)
-    done, last, written = 0, 0.0, 0
+    done, last, written = total - left, 0.0, 0
+    lock = threading.Lock()
 
-    def tick(n):
-        nonlocal last
-        now = time.monotonic()
-        if now - last >= 0.25:
-            say("progress %d %d" % (done + n, total))
-            last = now
-
-    for parts, i in files:
-        size = nup.files[i][1]
+    def unpack(item):
+        nonlocal done, last, written
+        parts, i = item
         path = os.path.join(folder, *(x.decode("utf-8", "surrogateescape") for x in parts))
-        if not (mine and done_already(parts, i)):
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            if os.path.isdir(path) and not os.path.islink(path):
-                raise Error("exists", "%s is a folder" % path)
-            try:
-                with open(path + PART, "wb") as f:
-                    nup.copy(i, f, tick)
-            except BaseException:
-                try:
-                    os.remove(path + PART)
-                except OSError:
-                    pass
-                raise
+        digest = hashlib.sha256() if resume and nup.files[i][2] is None else None
+        try:
+            with open(path + PART, "xb") as f:
+                for block in nup.blocks(i):
+                    f.write(block)
+                    if digest:
+                        digest.update(block)
+                    with lock:
+                        done += len(block)
+                        now = time.monotonic()
+                        if now - last >= 0.25:
+                            say("progress %d %d" % (done, total))
+                            last = now
             os.replace(path + PART, path)
-            # The NUP's date: the same file written again looks the same
-            # (a pack's record of its dump compares dates).
             os.utime(path, ns=(when, when))
+        except BaseException:
+            Path(path + PART).unlink(missing_ok=True)
+            raise
+        with lock:
             written += 1
-        done += size
-        tick(0)
+            if resume:
+                checkpoint["completed"][os.path.relpath(path, out)] = {
+                    "size": nup.files[i][1],
+                    "sha256": digest.hexdigest() if digest else nup.files[i][2].hex()}
+                if written == 1 or written % 2048 == 0:
+                    save_marker(out, checkpoint, RESUME)
+
+    try:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            for start in range(0, len(pending), 512):
+                for _ in pool.map(unpack, pending[start:start + 512]):
+                    pass
+    finally:
+        if resume:
+            save_marker(out, checkpoint, RESUME)
     for d in set(rel + "/" + p[0].decode() for p, _i in files):
         if d not in marker["done"]:
             marker["done"].append(d)
@@ -626,6 +861,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("info", help="what the NUP holds")
     a.add_argument("file")
+    a.add_argument("--keys")
     a.add_argument("--json", action="store_true")
     a = sub.add_parser("extract", help="write one package out as a dump folder")
     a.add_argument("file")
@@ -634,6 +870,9 @@ def main(argv=None):
     a.add_argument("--title-id", help="the program's ID (16 hex digits)")
     a.add_argument("--only", choices=("exefs", "romfs"))
     a.add_argument("--json", action="store_true")
+    a.add_argument("--jobs", type=int, default=JOBS)
+    a.add_argument("--resume", action="store_true")
+    a.add_argument("--keys")
     args = ap.parse_args(argv)
     try:
         tid = None
@@ -642,8 +881,14 @@ def main(argv=None):
                 tid = int(args.title_id, 16)
             except ValueError:
                 raise Error("usage", "--title-id takes 16 hex digits") from None
-        with Nup(args.file) as nup:
+        with container(args.file, getattr(args, "keys", None)) as nup:
             if args.cmd == "info":
+                if isinstance(nup, Nca):
+                    if args.json:
+                        print(json.dumps({"files": len(nup.files)}))
+                    else:
+                        say("NCA RomFS: %d files" % len(nup.files))
+                    return 0
                 d = info(nup)
                 if args.json:
                     print(json.dumps(d), flush=True)
@@ -660,10 +905,13 @@ def main(argv=None):
                         " (no files)" if p["empty"] else " " + gib(p["bytes"]),
                         " standalone" if p["standalone"] else ""))
                 return 0
-            r = extract(nup, args.out, args.version, tid, args.only)
+            r = extract(nup, args.out, args.version, tid, args.only, args.jobs, args.resume)
             if args.json:
                 print(json.dumps(r), flush=True)
             return 0
+    except ValueError as e:
+        say("error: bad_container: %s" % e)
+        return 1
     except Error as e:
         say("error: %s: %s" % (e.code, e.text))
         return 1

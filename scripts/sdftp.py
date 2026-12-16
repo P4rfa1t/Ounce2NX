@@ -492,8 +492,9 @@ def cmd_ls(card, args):
 
 # Profile keys copied to game.ini as they are (the runtime checks them).
 MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "lazy_alias", "zram_pools", "zram_hot_backoff", "gpu_map_headroom_mib",
+               "gpu_cold", "memory_pack_early",
                "ram_compression", "reclaim_urgent_below_mib", "memory_wait_wake", "gpu_map_quick",
-               "shader_prefetch_mib") + o2n_profile.RUNTIME_KEYS
+               "gpu_map_buffer_headroom_mib", "shader_prefetch_mib") + o2n_profile.RUNTIME_KEYS
 PACK_NAME = "shaders.pack"  # O2N_PACK_NAME in include/o2n/nvn_pack.h
 PACK_PART_FMT = "shaders.%d.pack"  # O2N_PACK_PART_FMT
 PACK_PARTS = 8  # O2N_PACK_PARTS
@@ -769,14 +770,15 @@ def read_clear_skip(path):
 
 
 def read_tiled_cache(path):
-    """The profile's 'gpu_tiled_cache = off|on|alternate' value, or None."""
+    """The profile's 'gpu_tiled_cache = off|on|alternate|mrt' value, or None."""
     lines = read_key_lines(path, "gpu_tiled_cache")
     if not lines:
         return None
     at, v = lines[-1]
     v = v.strip()
-    if v not in ("off", "on", "alternate"):
-        die("%s: gpu_tiled_cache must be off, on or alternate" % at)
+    v = {"1": "on", "true": "on", "0": "off", "false": "off"}.get(v, v)
+    if v not in ("off", "on", "alternate", "mrt"):
+        die("%s: gpu_tiled_cache must be off, on, alternate or mrt" % at)
     return v
 
 
@@ -849,6 +851,17 @@ def read_bisect(path):
     return keys, ms
 
 
+def read_half_rate(path):
+    keys = []
+    for at, value in read_key_lines(path, "gpu_half_rate_shader"):
+        if not re.fullmatch(r"[0-9a-fA-F]{16}", value) or not int(value, 16):
+            die("%s: gpu_half_rate_shader takes one nonzero 16-digit hex key" % at)
+        if len(keys) >= 8:
+            die("%s: at most 8 gpu_half_rate_shader lines" % at)
+        keys.append(value.lower())
+    return keys
+
+
 def read_skip(path):
     """The profile's 'gpu_skip = <key> ...' keys (docs/profile.md); [] without."""
     keys = []
@@ -880,11 +893,12 @@ CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "ow
                ("gpu_async_submit", ("on", "off")),
                ("gpu_l2_wait", ("off", "barriers", "lists")),
                ("gpu_list_split", ("on", "off")),
+               ("gpu_mapped_buffers", ("on", "off")),
                ("gpu_kick_split", ("on", "off")),
                ("gpu_dry_fence", ("on", "off")),
                ("gpu_replay_rare", ("on", "off")),
                ("gpu_zcull", ("all", "main", "off")),
-               ("gpu_target_barrier", ("on", "off", "alternate")),
+               ("gpu_target_barrier", ("on", "off", "alternate", "smart")),
                ("gpu_swapchain_images", ("game", "2", "3", "4")),
                ("gpu_readback", ("off", "on")),
                ("gpu_passthrough_test", ("off", "on")),
@@ -1233,7 +1247,7 @@ def read_patches(path):
 
 
 SWAP_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16}) ([0-9a-fA-F]{16})(?: .*)?")
-SHADER_SWAP_MAX = 256  # O2N_SHADER_SWAP_MAX
+SHADER_SWAP_MAX = 384  # O2N_SHADER_SWAP_MAX
 DEPTH_OFF_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16})(?: .*)?")
 SHADER_DEPTH_OFF_MAX = 64  # O2N_SHADER_DEPTH_OFF_MAX
 
@@ -1508,6 +1522,9 @@ def ini_text(profile):
     info = ("# Written by scripts/sdftp.py push-game. The installed title with this\n"
             "# title_id boots this folder.\nname = %s\ntitle_id = 0x%016x\n" %
             (prof["name"], prof["title_id"]))
+    for key in ("memory_pack_early", "gpu_cold"):
+        if key in prof and prof[key] not in ("on", "off"):
+            die("%s must be on or off" % key)
     mem = [(k, prof[k]) for k in MEMORY_KEYS if prof.get(k)]
     if mem:
         info += "# Memory settings from the profile (docs/profile.md).\n"
@@ -1756,6 +1773,8 @@ def ini_text(profile):
             info += "gpu_bisect_ms = %d\n" % bms
         print("game.ini: gpu_bisect with %d shader(s)%s" %
               (len(bkeys), ", %d ms a phase" % bms if bms else ""))
+    for shader in read_half_rate(profile):
+        info += "gpu_half_rate_shader = %s\n" % shader
     skeys = read_skip(profile)
     if skeys:
         info += "# A diagnostic: shaders whose work is left out (docs/profile.md).\n"
@@ -1782,7 +1801,8 @@ def ini_text(profile):
         info += "# Memory the stall report shows (include/o2n/peek.h).\n"
         info += "".join("stall_dump = %s\n" % v for v in dumps)
         print("game.ini: %d stall_dump line(s)" % len(dumps))
-    for key in ("diag_ui_dst_alpha_bypass", "diag_hold_frame", "diag_ui_bisect"):
+    for key in ("selftest_cache", "docked_as_handheld",
+                "diag_ui_dst_alpha_bypass", "diag_hold_frame", "diag_ui_bisect"):
         entries = read_key_lines(profile, key)
         if entries:
             at, value = entries[-1]
@@ -2346,7 +2366,8 @@ def cmd_pull_modules(card, args):
 SETTINGS_KEYS = ("log_level", "svc_trace", "ipc_trace", "boot_stop", "retry_stop", "overlay",
                  "video_capture", "render", "upscaling", "dynamic", "dynamic_floor",
                  "texture_size", "ram_compression", "fourth_core", "docked_output",
-                 "fps_limit", "diagnostics", "draw_timing", "draw_dump_sticks")
+                 "fps_limit", "selftest_cache", "docked_as_handheld", "diagnostics",
+                 "draw_timing", "draw_dump_sticks")
 
 
 def cmd_set(card, args):

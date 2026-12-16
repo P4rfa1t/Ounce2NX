@@ -56,6 +56,12 @@ static class UboBindlessTest
 
         foreach (Read op in new[] { Read.Image, Read.ImageStore })
         {
+            ShaderProgram pushed = Translate(24, 0x110, op, Handle.Direct);
+            ok &= Check(pushed, "push block surface uses bank 24 and the image pool",
+                pushed.Info.CBuffers.Any(b => b.Slot == 24) &&
+                pushed.Info.Images is [{ ArrayLength: 1 << 20 }] &&
+                pushed.Code.Contains("fp_c24.data[17].x") && !pushed.Code.Contains("uniform image"));
+
             ShaderProgram immediate = Translate(16, 0x20, op, Handle.Direct);
             ok &= Check(immediate, "immediate surface uses a game UBO handle",
                 immediate.Code.Contains(op == Read.Image ? "imageLoad(image2D(uvec2(" : "imageStore(image2D(uvec2(", StringComparison.Ordinal) &&

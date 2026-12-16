@@ -115,7 +115,10 @@ enum {
 /* NVNformat values the runtime names (the full table is in nvn_fmt.c). */
 enum {
     NVN_FORMAT_NONE = 0x0,
+    NVN_FORMAT_R8 = 0x01,
+    NVN_FORMAT_R16F = 0x05,
     NVN_FORMAT_RGBA8 = 0x25,
+    NVN_FORMAT_DEPTH32F = 0x34,
     NVN_FORMAT_RGBA8_SRGB = 0x38,
     NVN_FORMAT_BGRA8 = 0x9A,
     NVN_FORMAT_COUNT = 0x9D,

@@ -4,6 +4,34 @@
 
 #include "o2n/gate.h"
 #include "o2n/log.h"
+#include "o2n/rewrite.h"
+
+bool o2n_scan_workers(O2nScanWorker scan, void *jobs[3])
+{
+    Thread workers[2];
+    unsigned started = 0;
+    for (; started < 2; started++) {
+        Thread *t = &workers[started];
+        if (R_FAILED(threadCreate(t, scan, jobs[started], NULL, 0x8000, 44, started + 1))) {
+            break;
+        }
+        if (R_FAILED(threadStart(t))) {
+            threadClose(t);
+            break;
+        }
+    }
+    if (started == 2) {
+        scan(jobs[2]);
+    }
+    for (unsigned i = 0; i < started; i++) {
+        /* A cancelled wait does not retire the worker. Its arguments
+           and output still belong to it until the join completes. */
+        while (R_VALUE(threadWaitForExit(&workers[i])) == KERNELRESULT(Cancelled)) {
+        }
+        threadClose(&workers[i]);
+    }
+    return started == 2;
+}
 
 size_t __nx_heap_size = O2N_LAUNCHER_HEAP;
 /* The launcher's SD card access: 2 fsp-srv sessions, not libnx's 3.

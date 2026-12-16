@@ -710,6 +710,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     return false;
                 }
 
+                // Under static binding pressure retain the original packed expression.
+                // The full native pool consumes both fields directly, including dynamic C2 reads.
+                if (poolHandles && gpuAccessor.QueryPreferPoolSamplers() && FullNativePool(gpuAccessor))
+                {
+                    return false;
+                }
+
                 if (handleType == TextureHandleType.SeparateConstantSamplerHandle)
                 {
                     SetHandle(

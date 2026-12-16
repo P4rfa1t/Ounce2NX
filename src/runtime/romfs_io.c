@@ -26,6 +26,26 @@
 static const O2nRomfsImage *g_img;
 static const O2nRomfsHandle *g_packed;
 static uint64_t g_packed_size;
+static const O2nRomfsView *g_view;
+
+/* Separate read-ahead keys for direct guest reads and private v2 scratch.
+   Each layer has its own chunk numbering, starting at zero. */
+#define DIRECT_BASE UINT32_MAX
+#define DIRECT_DELTA (UINT32_MAX - 1u)
+#define BLOCK_BASE (UINT32_MAX - 2u)
+#define BLOCK_DELTA (UINT32_MAX - 3u)
+
+typedef struct {
+    O2nSpin busy;
+    O2nRomfsReader reader;
+    const O2nRomfsHandle *handle;
+    O2nAheadPeak *request;
+    uint64_t physical_size;
+    uint32_t entry, error;
+} BlockSlot;
+
+static BlockSlot g_slots[2][2]; /* layer, then scratch owner */
+static bool physical_read(void *ctx, uint64_t off, void *dst, size_t size);
 
 /* A packed chunk can contain several interleaved streams. */
 #define O2N_RA_STREAMS 4u
@@ -263,9 +283,39 @@ void o2n_romfs_io_set(const O2nRomfsImage *img, const O2nRomfsHandle *handles,
 
 void o2n_romfs_io_init_image(const O2nRomfsHandle *image, uint64_t total_size)
 {
+    g_view = NULL;
     g_packed_size = total_size;
     o2n_memset(&g_ahead, 0, sizeof(g_ahead));
     __atomic_store_n(&g_packed, image, __ATOMIC_RELEASE);
+}
+
+void o2n_romfs_io_init_view(const O2nRomfsView *view, const O2nRomfsHandle *base,
+                            const O2nRomfsHandle *delta, uint8_t *base_extra, uint8_t *delta_extra)
+{
+    for (unsigned layer = 0; layer < (view->delta ? 2u : 1u); ++layer) {
+        const O2nRomfsReader *src = layer ? view->delta : view->base;
+        const O2nRomfsImgManifest *m = &src->manifest;
+        for (unsigned i = 0; i < 2; ++i) {
+            BlockSlot *slot = &g_slots[layer][i];
+            slot->handle = layer ? delta : base;
+            slot->entry = m->block_size ? (layer ? BLOCK_DELTA : BLOCK_BASE)
+                                        : (layer ? DIRECT_DELTA : DIRECT_BASE);
+            o2n_memcpy(&slot->reader, src, sizeof(*src));
+            slot->reader.ctx = slot;
+            slot->reader.physical = physical_read;
+            slot->reader.scratch = i ? (layer ? delta_extra : base_extra) : src->scratch;
+            /* Boot may still use its reader to validate movie patches. */
+            slot->reader.page = slot->reader.cached = UINT64_MAX;
+            if (m->block_size) {
+                slot->physical_size = m->table_offset +
+                                      16 * (1 + (m->total_size - 1) / m->block_size);
+            }
+        }
+    }
+    g_view = view;
+    g_packed_size = view->size;
+    o2n_memset(&g_ahead, 0, sizeof(g_ahead));
+    __atomic_store_n(&g_packed, base, __ATOMIC_RELEASE);
 }
 
 static const char *name_of(uint32_t entry)
@@ -482,7 +532,8 @@ static uint32_t file_read(const O2nRomfsHandle *h, uint32_t entry, uint64_t off,
     if (!request || !size) {
         return o2n_romfs_file_read(h, in, addr, size, got);
     }
-    bool packed = entry == UINT32_MAX;
+    bool packed = entry >= BLOCK_DELTA;
+    bool internal = entry == BLOCK_BASE || entry == BLOCK_DELTA;
     O2nAheadReason reason = O2N_RA_BUSY;
     uint64_t copied = 0;
     if (o2n_spin_trylock(&g_ahead_lock)) {
@@ -493,7 +544,7 @@ static uint32_t file_read(const O2nRomfsHandle *h, uint32_t entry, uint64_t off,
            copy from it after validating the entire guest destination. */
         if (request->size >= O2N_RA_WINDOW) {
             reason = O2N_RA_LARGE;
-        } else if (o2n_gate_writable(addr, size)) {
+        } else if (internal || o2n_gate_writable(addr, size)) {
             uint64_t key = ((uint64_t)entry << 32) | chunk;
             O2nRomfsWindow w = o2n_romfs_window(&g_ahead, key, in, left, size, request->size);
             uint8_t *page = g_ahead_bytes + w.slot * O2N_RA_WINDOW;
@@ -510,7 +561,7 @@ static uint32_t file_read(const O2nRomfsHandle *h, uint32_t entry, uint64_t off,
                     __atomic_fetch_add(&g_ahead.prefetches, 1, __ATOMIC_RELAXED);
                     /* Recheck after the blocking SD read, before writing
                        through a guest pointer instead of an IPC alias. */
-                    if (o2n_gate_writable(addr + copied, size - copied)) {
+                    if (internal || o2n_gate_writable(addr + copied, size - copied)) {
                         o2n_memcpy((void *)(uintptr_t)(addr + copied), page, size - copied);
                         copied = size;
                         reason = O2N_RA_REFILL;
@@ -813,6 +864,76 @@ uint32_t o2n_romfs_io_read_file(uint32_t entry, uint64_t off, uint64_t addr, uin
     return g_handles ? own_read(entry, off, addr, size, UINT64_MAX, NULL) : O2N_FS_RC_OUT_OF_RANGE;
 }
 
+static bool physical_read(void *ctx, uint64_t off, void *dst, size_t size)
+{
+    BlockSlot *slot = ctx;
+    slot->error = read_with(slot->handle, slot->entry, off, (uintptr_t)dst, size,
+                            slot->physical_size, slot->request);
+    return !slot->error;
+}
+
+/* Lease only one block at a time. No nested leases or read-ahead lock
+   while waiting. Yield to lower priority owners on a saturated pool. */
+static BlockSlot *take_slot(BlockSlot *slots)
+{
+    for (;;) {
+        for (unsigned i = 0; i < 2; ++i) {
+            if (slots[i].reader.scratch && o2n_spin_trylock(&slots[i].busy)) {
+                return &slots[i];
+            }
+        }
+        o2n_spin_yield();
+    }
+}
+
+static uint32_t view_read(uint64_t off, uint64_t addr, size_t size, O2nAheadPeak *request)
+{
+    while (size) {
+        O2nRomfsReader *src;
+        const uint8_t *mem;
+        uint64_t pos;
+        size_t n = o2n_romfs_view_span(g_view, off, size, &src, &pos, &mem);
+        BlockSlot *slots = g_slots[src == g_view->delta];
+        uint32_t rc = 0;
+        if (src && !src->manifest.block_size) {
+            rc = read_with(slots->handle, slots->entry, pos, addr, n,
+                           src->manifest.total_size, request);
+        } else {
+            BlockSlot *slot = NULL;
+            if (src) {
+                slot = take_slot(slots);
+                slot->request = request;
+                slot->error = 0;
+                mem = o2n_romfs_block_slice(&slot->reader, pos, &n);
+                if (!mem) {
+                    rc = slot->error ? slot->error : O2N_FS_RC_OUT_OF_RANGE;
+                }
+            }
+            /* A guest mapping can change during the physical read. */
+            if (!rc && !o2n_gate_writable(addr, n)) {
+                rc = O2N_FS_RC_OUT_OF_RANGE;
+            }
+            if (!rc) {
+                if (mem) {
+                    o2n_memcpy((void *)(uintptr_t)addr, mem, n);
+                } else {
+                    o2n_memset((void *)(uintptr_t)addr, 0, n);
+                }
+            }
+            if (slot) {
+                o2n_spin_unlock(&slot->busy);
+            }
+        }
+        if (rc) {
+            return rc;
+        }
+        off += n;
+        addr += n;
+        size -= n;
+    }
+    return 0;
+}
+
 static uint32_t packed_read(const O2nRomfsHandle *image, uint64_t off, uint64_t addr, uint64_t size,
                             O2nAheadPeak *request)
 {
@@ -824,9 +945,14 @@ static uint32_t packed_read(const O2nRomfsHandle *image, uint64_t off, uint64_t 
         uint64_t pack = UINT64_MAX;
         uint32_t k = UINT32_MAX;
         uint64_t n = ov ? o2n_rovl_piece(ov, g_novl, 0, off, size, &pack, &k) : size;
-        uint32_t rc = pack == UINT64_MAX
-                          ? read_with(image, UINT32_MAX, off, addr, n, g_packed_size, request)
-                          : pack_read(0, k, off, pack, addr, n);
+        uint32_t rc;
+        if (pack != UINT64_MAX) {
+            rc = pack_read(0, k, off, pack, addr, n);
+        } else if (g_view) {
+            rc = view_read(off, addr, n, request);
+        } else {
+            rc = read_with(image, DIRECT_BASE, off, addr, n, g_packed_size, request);
+        }
         if (rc) {
             return rc;
         }

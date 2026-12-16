@@ -10,6 +10,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+void o2n_s2_chat_gsv_initialize(void);
+uint32_t o2n_s2_chat_display_open(void *display, const char *name);
+uint32_t o2n_s2_chat_display_close(void *display);
+
 uint64_t o2n_s2_stpl_memory_size(int type, int mode, int n);
 uint32_t o2n_s2_stpl_initialize(int type, int mode, void *work, size_t size);
 void o2n_s2_stpl_finalize(void);

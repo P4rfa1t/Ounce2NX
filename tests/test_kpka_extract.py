@@ -35,6 +35,20 @@ def pak(*members, major=4, minor=2, feature=0x20):
     return bytes(table + data)
 
 
+def blocked(data, block_size=128, compress=False):
+    blocks = []
+    for i in range(0, len(data), block_size):
+        raw = data[i:i + block_size].ljust(block_size, b"\0")
+        blocks.append(sx._zstd.compress(raw) if compress and i else raw)
+    table = struct.pack("<II", block_size, len(blocks))
+    off = 64 + 8 + len(blocks) * 8
+    for block in blocks:
+        table += struct.pack("<Q", off | len(block) << 42)
+        off += len(block)
+    archive = pak(Member(b"".join(blocks), 0x01000400, len(data), 0))
+    return archive[:64] + table + archive[64:]
+
+
 def shader(stage, number, copy=0):
     ctl = bytearray(0x58)
     ctl[:8] = b"\x34\x12\x76\x98\xc9\0\0\0"
@@ -101,9 +115,41 @@ class KpkaExtractionTests(unittest.TestCase):
                 found.close()
             return found, part.read_bytes() if part.exists() else b""
 
+    def test_block_index_raw_and_split_signatures(self):
+        pair = shader("cs", 30)
+        for data in (sdf(pair), b"x" * 126 + glslc(pair), b"x" * 125 + bnsh((5, pair))):
+            with self.subTest(prefix=data[:4]):
+                found, part = self.scan(blocked(data))
+                self.assertEqual(found.skipped, {})
+                self.assertEqual(part, b"".join(pair))
+
+    @unittest.skipIf(sx._zstd is None, "zstd module unavailable")
+    def test_block_index_mixed_zstd_and_raw(self):
+        pair = shader("ps", 31)
+        found, part = self.scan(blocked(b"x" * 126 + glslc(pair), compress=True))
+        self.assertEqual(found.skipped, {})
+        self.assertEqual(part, b"".join(pair))
+
+    def test_ocio_inline_compute(self):
+        pair = shader("cs", 42)
+        data = b"OCIO" + bytes(124) + b"".join(pair)
+        for archive in (blocked(data), pak(deflated(data, 0x1001))):
+            found, part = self.scan(archive)
+            self.assertEqual(part, b"".join(pair))
+            self.assertIn("#OCIO@0x80", found.index[sx.shader_key(*pair)][4])
+
+    def test_invalid_block_descriptors(self):
+        data = blocked(sdf(shader("cs", 32)))
+        for bad in (data[:68], data[:77], data[:-1], data[:72] + bytes(8) + data[80:],
+                    data[:68] + bytes(4) + data[72:], data[:64] + bytes(4) + data[68:]):
+            found, part = self.scan(bad)
+            self.assertEqual(part, b"")
+            self.assertEqual(sum(found.skipped.values()), 1)
+            self.assertIn("block", next(iter(found.skipped)))
+
     def test_v42_header_and_raw_deflate_sdf_stages(self):
         vs, ps, cs = shader("vs", 1), shader("ps", 2), shader("cs", 3)
-        archive = pak(Member(sdf(vs, ps), 0x1000000), deflated(sdf(cs), 0x1001))
+        archive = pak(Member(sdf(vs, ps), 0x400), deflated(sdf(cs), 0x1001))
         self.assertEqual(sx.kpka_entry_count(archive), 2)
         found, part = self.scan(archive)
         self.assertEqual(found.skipped, {})

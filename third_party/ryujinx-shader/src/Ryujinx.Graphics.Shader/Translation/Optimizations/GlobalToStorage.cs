@@ -329,6 +329,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
         }
 
+        // Scan before lowering any function. Even distinct descriptors or raw pointers
+        // can alias a uniform buffer at dispatch time. Shared/local stores are private.
+        public static bool IsReadOnly(Translator.FunctionCode[] functions)
+        {
+            return !functions.Any(f => f.Code.Any(op => op.Inst.IsImageStore() ||
+                ((IsGlobalMemory(op.StorageKind) || op.StorageKind == StorageKind.StorageBuffer) &&
+                 op.Inst != Instruction.Load)));
+        }
+
         private static bool IsGlobalMemory(StorageKind storageKind)
         {
             return storageKind is StorageKind.GlobalMemory or
@@ -552,8 +561,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             bool isStore = operation.Inst == Instruction.Store || operation.Inst.IsAtomic();
 
             // Ounce2NX: a load through the compute uniform table reads that uniform buffer as a constant buffer (IGpuAccessor.QueryComputeUniformTableAsConstant).
-            if (operation.Inst == Instruction.Load && gpuAccessor.QueryComputeUniformTableAsConstant() &&
-                resourceManager.ComputeUniformTableSlot(result.SbCbSlot, result.SbCbOffset, out int uniformSlot))
+            int uniformSlot = -1;
+            bool eligible = operation.Inst == Instruction.Load && resourceManager.ReadOnlyGlobalMemory &&
+                !gpuAccessor.QueryHasUnalignedStorageBuffer() &&
+                resourceManager.ComputeUniformTableSlot(result.SbCbSlot, result.SbCbOffset, out uniformSlot);
+            if (eligible)
+            {
+                gpuAccessor.ReportComputeUniformTableCandidate();
+            }
+            if (eligible && gpuAccessor.QueryComputeUniformTableAsConstant())
             {
                 int cbBinding = resourceManager.GetConstantBufferBinding(Constants.NxFirstUniformSlot + uniformSlot);
                 Operand word = Local(), vecIndex = Local(), elemIndex = Local();

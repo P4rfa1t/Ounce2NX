@@ -708,15 +708,14 @@ int o2n_rewrite_apply(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewr
     return o2n_rewrite_planned(t, opt, st, NULL, t->text_words, err, errsz);
 }
 
-int o2n_rewrite_planned(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewriteStats *st,
-                         const uint32_t *sites, size_t count, char *err, size_t errsz)
+static int emit_group(O2nRewriteTarget *t, const O2nRewriteOptions *opt, bool lse,
+                      const uint32_t *sites, size_t first, size_t count, char *err, size_t errsz)
 {
-    size_t start_used = t->patch_used;
-    for (size_t n = 0; n < count; n++) {
+    for (size_t n = first; n < count; n++) {
         size_t k = sites ? sites[n] & O2N_SITE_MASK : n;
         uint32_t i = t->text[k];
         int kind = sites ? (int)(sites[n] >> O2N_SITE_SHIFT) : o2n_rewrite_classify(i, opt);
-        if (kind < 0) {
+        if (kind < 0 || (kind == O2N_SITE_LSE) != lse) {
             continue;
         }
         if (kind == O2N_SITE_RET_PAC || kind == O2N_SITE_NOP || kind == O2N_SITE_RCPC ||
@@ -749,7 +748,79 @@ int o2n_rewrite_planned(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRe
         t->text[k] = 0x14000000u | ((uint32_t)(d >> 2) & 0x3FFFFFFu);
         t->patch_used += used;
     }
+    return 0;
+}
+
+int o2n_rewrite_planned(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewriteStats *st,
+                         const uint32_t *sites, size_t count, char *err, size_t errsz)
+{
+    /* Dense PC-ordered LSE cluster at the module's patch head. No padding:
+       both directions stay inside the original layout's reach envelope.
+       In linear mode the second pass sees ordinary B at converted sites. */
+    size_t start_used = t->patch_used;
+    if ((st->sites[O2N_SITE_LSE] && emit_group(t, opt, true, sites, 0, count, err, errsz)) ||
+        emit_group(t, opt, false, sites, 0, count, err, errsz)) {
+        return -1;
+    }
     st->patch_words = t->patch_used - start_used;
+    return 0;
+}
+
+/* A private prefix grows towards the module. Take the longest run whose
+ * last return PC can reach the current stub head. The next run starts
+ * further into the prefix. Empty stretches need no executable storage.
+ * Keep original word indices in both cached and linear passes. */
+int o2n_rewrite_partitioned(O2nRewriteTarget *t, const O2nRewriteOptions *opt,
+                            O2nRewriteStats *st, const uint32_t *sites, size_t count,
+                            char *err, size_t errsz)
+{
+    const uint64_t reach = 1ull << 27;
+    size_t start = t->patch_used;
+    for (size_t first = 0; first < count;) {
+        uint64_t head = t->patch_addr + t->patch_used * 4;
+        size_t end = first, words = 0;
+        bool lse = false;
+        for (; end < count; end++) {
+            size_t k = sites ? sites[end] & O2N_SITE_MASK : end;
+            uint32_t insn = t->text[k];
+            int kind = sites ? (int)(sites[end] >> O2N_SITE_SHIFT)
+                             : o2n_rewrite_classify(insn, opt);
+            size_t n = stub_words(insn, kind);
+            if (!n) {
+                continue;
+            }
+            uint64_t pc = t->text_addr + k * 4;
+            /* The two extreme distances bound every branch within this
+             * run, even when LSE emission moves ahead of SVC literals. */
+            uint64_t tail = head + (words + n) * 4;
+            size_t begin = sites ? sites[first] & O2N_SITE_MASK : first;
+            if (pc + 4 >= head + reach || tail >= t->text_addr + begin * 4 + reach) {
+                if (words) {
+                    break;
+                }
+                uint64_t span = pc + 4 > head ? pc + 4 - head : tail - pc;
+                o2n_snprintf(err, errsz, "text+0x%llx needs span 0x%llx at patch+0x%llx "
+                             "(limit 0x8000000)", (unsigned long long)k * 4,
+                             (unsigned long long)span, (unsigned long long)t->patch_used * 4);
+                return -1;
+            }
+            words += n;
+            lse |= kind == O2N_SITE_LSE;
+        }
+        if (words > t->patch_cap - t->patch_used) {
+            o2n_snprintf(err, errsz, "partition exceeds patch capacity");
+            return -1;
+        }
+        O2nRewriteTarget run = *t;
+        run.patch_cap = run.patch_used + words;
+        if ((lse && emit_group(&run, opt, true, sites, first, end, err, errsz)) ||
+            emit_group(&run, opt, false, sites, first, end, err, errsz)) {
+            return -1;
+        }
+        t->patch_used = run.patch_used;
+        first = end;
+    }
+    st->patch_words = t->patch_used - start;
     return 0;
 }
 

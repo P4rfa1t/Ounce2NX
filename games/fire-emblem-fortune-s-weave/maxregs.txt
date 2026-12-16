@@ -1,0 +1,6 @@
+# 129 -> 128 GPRs, 12 -> 16 register-limited warps per SM, zero scratch.
+0deeac2deeae077e 128
+# perf2 forward lighting: 129 -> 128 GPRs, 12 -> 16 warps, zero scratch.
+be7b41f4b15661d2 128
+# Ultra forward lighting, zero scratch with the scheduled GLSL.
+d3f1504ca8b93890 64

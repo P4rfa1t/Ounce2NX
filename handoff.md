@@ -1,6 +1,288 @@
 # Ounce2NX development handoff
 
-Snapshot as of 2026-12-14. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+Snapshot as of 2026-12-16. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+
+## December 16 FE depth and colour copies and pool ranges
+
+Hardware baseline `828fc1d6e5ae30a9` reached 39.8 ms in FE W4 (GPU 36.6,
+service 20.0). P3R W7-W8 held 928x522 at 30 FPS. These results predate
+the following changes.
+
+The sampled 256x256 depth run contains two copies. Its 3509 us entry
+includes prior graphics work, ordering, tile flushes and the CE handoff.
+The 2077 us middle interval includes the return acquire. The timestamps
+cannot isolate transfer cost or attribute the entire stall to CE. Check
+the pass time again with graphics-channel SrcCopy and with queue 2 busy.
+
+deko3d 0.5.0 supports ZF32 through its 2D R32Float engine format on the
+original depth mapping (kind 0x7b, while 0x46 is Z24S8). The boot probe
+checks exact bytes, then clears the bound depth target, copies again,
+invalidates image and Zcull state and verifies depth-tested writes.
+RGBA8 sRGB uses two linear RGBA8 views. NVN 0x05 is R16F and 0x01 is
+R8. Check each 2D SrcCopy verdict separately. Failed formats and
+already open CE batches stay on the original path.
+
+All four FE windows had zero CPU translations in pool range other.
+Notes and virtual requests have separate counts. The old log cannot
+establish pin exhaustion. A permanent buffer mapping now publishes
+its full display-checked span or just the checked request if padding
+aliases display storage. Both strict and stand-in-eligible lookups
+can reuse real pins. Each start window can hold 128 immutable entries.
+Check W4 against 30597 calls at 1545 us/frame. The new subset counts
+overlap and report saturation after the service lookup.
+
+Passed 21 strict GCC C11 tests and Clang AArch64 compilation of nvn,
+nvn_dk and nvn_selftest. Local mocks covered 30 copy probe cases,
+four concurrent pin readers and 128000 cached address lookups.
+MSYS2 could not create its signal pipe. Native make check-public and
+the Docker NSO build remain with the coordinator. Verify the new boot
+verdicts, shadow correctness, copy counts and frame times on hardware.
+
+## December 16 FE buffer addresses, SrcCopy and P3R live size
+
+The matching `c1e15de8b820a82d` ELF places +0x3c700..+0x3c744 in
+`cpu_pool`, with a call to `o2n_cpuaddr_in_pool` at +0x3c740. The return
+addresses +0x43084 and +0x4373c lead through `game_buf_addr_slow` to
+`nvnCommandBufferBindUniformBuffer`. The first bad run (`752197afb636da8c`)
+and this run both log pool 1 mapped pointers and CPU-to-GPU uniform binds
+at offset 0x200500. The two good runs have zero shared-grain slow calls.
+Returning CPU pointers from GetAddress made ordinary binds translate them
+again. Pool 1 (flags 0x22) has at least 32 blocks in its first 2 MiB.
+One largest-block slot plus a single first-buffer pin missed other intervals
+and sent repeated requests to the service. The shared-grain count includes
+local lookups. The old range-other totals include all non-note, nonvirtual
+requests without block creation. New logs count CPU translations within
+that total separately.
+
+GPU addresses are again the default. Regenerate PRAGMATA game.ini with
+`gpu_mapped_buffers = on` to keep CPU header writes working. The service
+publishes up to 64 checked intervals per fragmented or retireable window.
+No unchecked padding, display-only blocks or stand-ins enter this cache.
+The block stays pinned until pool destruction, which frees the window
+tables. Cache misses and allocation failures use the existing service path.
+
+FE slow copies at 348x28 and 41x53 used CE despite matching RGBA8 block
+images. The logs omit the views, rectangles and overlap checks. Explicit
+identity base views now use the same defaults as the boot readback.
+Inspect `SrcCopy gate` and view masks on hardware before relaxing any
+other constraints. Depth and open CE runs keep the existing path.
+
+P3R W5 averaged 26.1 ms GPU plus 7.4 ms estimated overhead. Limiter sleep
+was already removed. The old late-frame estimate decayed by only 1/32
+on timely frames. The filter now requires consecutive late frames, caps
+samples at 1/8 budget, halves on timely frames and resets on hitches.
+Eight frames below 89% restore one step. Three over 95% still drop quickly
+toward 91%. Check the floor occupancy and frame pacing on hardware.
+
+Verification covered 20 strict GCC C11 tests and a mock service running
+the actual address functions for 32 buffers over 1,000 iterations. Clang
+compiled the AArch64 NVN and boot objects. All 25 cave outputs matched
+using Clang with the project checker. A Python public-tree scan, byte
+checks and git diff --check passed. Python discovery hit Windows temp
+permissions. With workspace temp directories 235 of 244 passed and all
+nine remaining cases passed separately with a rebuilt host decoder.
+
+No final NSO build ID yet. The intermediate build
+`011fa9e799acd12cf0428372474d432bfba27f2f` passed the runtime map license
+check but lacks the final cache and diagnostics. Windows denied Docker
+and MSYS2 pipe access. Rebuild with patched uam and devkitA64, rerun the
+map check, make check-cave and make check-public, then compare FE bind
+and range counts and P3R resolution on hardware.
+
+## December 16 FE copy and pool ranges
+
+Build `752197afb636da8c` logged 24 slow runs. Queue 2 was pending at CPU
+replay in 19, complete in three and unknown in two. Two had timed overlap.
+The CE semaphore belongs to the submitting queue. Preemption is unproven.
+Check the new RGBA8 SrcCopy startup readback and `2D-copy-fast` / `CE-copy`
+counts on hardware. Only standalone full, disjoint RGBA8 copies without
+view overrides or flags can skip CE. Depth stays on CE with Zcull invalidation.
+
+Frames 797 and 1163 spent 83 and 643 ms in nvmap/block creation across
+165 and 991 blocks. W4/W6 creation took only 1.2/0.2 ms per frame against
+8.9/6.1 ms in pool range. Compare the new note, virtual, new block and
+other timings after pinned buffer reuse, duplicate note suppression and
+resident buffer growth up to 2 MiB. Hardware gains remain unmeasured.
+
+## December 16 FE copy and draw replay
+
+Hardware baseline `15fd0a0bfbc5d497` confirmed P3R's finalize improvement.
+FE W4 replay took 22.2 ms/frame. Depth #3 spent 2,652 us entering copies
+and 2,449 us through return acquire. Colour #2 spent 170 and 1,790 us.
+These include synchronization. Queue 2 preemption remains unproven.
+
+Pending hardware comparison with diagnostics on. Optional early cuts now
+defer through open CE runs. Mandatory list limits still apply. Draw replay
+reuses validated shaders and unchanged graphics SSBO tables and shares
+live descriptor reads. Shader swaps now allow 384 entries.
+
+`slow copy` shows the worst sampled run per pass for up to four passes
+at or above 500 us, up to three ops each (128 snapshots per sampled frame).
+Events before/inside/after use a 32-record radius, with bits 1 early,
+2 list split, 4 queue wait and 8 command fence wait. Queue 2 pending is
+the last compute list's progress at CPU replay (-1 unknown). Overlap bits
+1/2/4 indicate entry/work through acquire/final barrier. Only timed dispatches
+in the same or adjacent frames count. Zero cannot exclude untimed work.
+
+## December 16 PRAGMATA and Orbitals
+
+Runtime build `308b998996dbf157` keeps the existing layouts when reachable.
+Oversized modules use ordered text ranges in private prefix areas. The
+rewrite plan format is unchanged. The rules fingerprint triggers a rescan.
+Host cache replay and branch checks passed for PRAGMATA (181,022 stubs),
+Orbitals (189,298), Fire Emblem and Persona 3 Reload.
+
+Round 3 hardware passed both earlier blockers with runtime
+`d6f792125feacb5d`. PRAGMATA passed the CPU overclock query. Orbitals
+update 327680 passed allocator startup and reached NVN. Keep its 48 GiB
+game.ini. Both games then stalled opening chat:u.
+
+Round 4 `99941fbac890d750` passed chat:u session and event setup on both
+games. The SDK then tried to lock a null GSV session. Round 5
+`05472f29902ed460` handles GameChat graphics initialization and virtual
+display open/close offline. Both SDKs reproduced the original faults in
+AArch64 replay and completed all five opens with the compiled hooks.
+Orbitals camera acquisition uses a PID and 64-bit applet resource ID.
+Both games passed offline GameChat startup on hardware. No capture or
+sharing is provided.
+Orbitals NVN queries 0x69 and 0xa4 through 0xa6 still return zero.
+
+Round 6 `bd694f889d86a948` handles Orbitals' latest-frame query on the
+runtime layer before it can branch through an empty VI dispatch slot.
+Frame history is empty. PRAGMATA used the first ordinary buffer's GPU
+address as a CPU header pointer. Mapped buffers now expose their backing
+bytes while retaining GPU translation. Generic virtual images can precede
+their first mapping. Device item `0x3a` reports the 64 KiB mapping page.
+Hardware reached three presents in Orbitals and two in PRAGMATA.
+
+Phase 7 `670a27eb0d08e21c` reached 35 presents and 150 audio updates
+in Orbitals. PRAGMATA presented 1,026 grey frames with no GPU fault.
+Keep the five raw-window compute shaders and the local hwopus client.
+
+Phase 8 `9a7a50715e5b14b8` passed both prior faults. Orbitals saved the
+GPU address of a CPU-inaccessible compressible pool for allocator release.
+GetBufferAddress now returns its backing address as an allocation token.
+Check movie startup and late packaged texture uploads.
+
+PRAGMATA's missing compute shader `2ceb3ec288321a37` builds a 3D color
+lookup table. Extractor format 8 scans inline OCIO shaders in KPKA members.
+The wrapper embeds 65 OCIO shaders plus the five raw-window overrides.
+An SD fix pack takes priority. Replace any older copy before testing.
+Phase 8 loaded the missing compute shader. Orbitals showed startup video.
+
+Phase 9 `011fa9e799acd12c` awaits hardware testing. Orbitals stopped at
+64 presents. Empty VI history prevented the display worker from signaling
+the frame queue. Publish one completed frame with timestamps estimated
+from present completion in guest ticks. The compiled hook passed replay
+through the game's status and frame-number checks.
+
+PRAGMATA's busy workers repeatedly exchanged a lock after a timed sleep.
+The generated acquisition and release stubs passed AArch64 replay.
+Repeated samples of two workers exchanging one at the same address now
+trigger a bounded pause of both and a one-time peer stack report. Check
+for shared exchange and exchange peer lines if loading still stops.
+The lock holder is unconfirmed. Keep the 70-shader override unchanged.
+
+## December 16 NVN replay and streaming
+
+Build `5908d32b6085e8dd` charged 116 and 160 ms to P3R texture finalize.
+The service timer includes earlier waits. Slow calls now report those
+separately from eviction. Texture slot release uses an atomic bitmap.
+Unchanged single-range images release their reference directly. Aliases
+and changed range lists retain the overlap walk.
+
+FE measured 9.708 ms of sampled copy runs and 22.9 ms of CPU replay.
+Check per-pass transfer totals, CE runs and joined state gaps on hardware.
+Buffer binds, scissors and depth ranges can share a run. Image routes
+and explicit synchronization remain intact. Compare control frames since
+CROP timestamps can flush tiles. Per-op CPU times sample one call in 16
+unless draw timing is enabled. Counts and submit timing cover all calls.
+Console timing and rendering verification are pending.
+
+## December 16 PRAGMATA shader verification
+
+The Windows self-contained translator now uses output version 10. Extractor
+format 8 triggers automatic re-extraction on resume. Keep the by-source
+compiler cache. The translator regenerates GLSL and the scheduler reuses
+matching modules before admitting fresh work.
+
+With the original UAM binary, 132 corrected inputs compiled and packed as
+148 keys (40 CS, 108 PS) with no dropped bindings. This includes both
+previously compiled compute shaders with unresolved push-block images.
+All 300 unaffected sample keys retained identical GLSL. The block table
+reader decoded 3,046 previously skipped entries without finding more
+shaders. The 614 mesh-stage occurrences still lack a runtime path.
+
+Fragment barycentrics remain explicitly unsupported. The affected shader
+uses interpolated barycentrics and derivatives for per-sample triangle
+coverage, then divides an intensity between the first target's red and
+green channels using a warp ballot. A constant replacement is unsafe.
+The full pending compile and console validation are still outstanding.
+On hardware verify bank 24 image writes and atomics, combined bank 2
+samplers, mip offsets and the compacted uniform bindings.
+
+## December 16 Settings launch investigation
+
+The failing Settings NRO has SHA-256 prefix `babe760babc20fae` and ELF build
+ID `b72bec7892a766588eedf6954959a4e4e9b2e62f`. Preserve the matching ELF
+before rebuilding. The linked C and C++ layouts agree, all three UI shaders
+are embedded and the four copied profiles passed host selector checks.
+Settings now tracks shader outputs and propagates compiler errors. This
+build fix does not establish the cause of the hardware failure.
+
+Retest a clean devkitA64 build in the same launch mode. For a crash, match
+the report's module ID to the ELF and symbolize the module-relative PC and
+return addresses. Record whether startup reaches the first game tab.
+
+## December 16 runtime retest
+
+Build a2b7526882b76add repeatedly evicted a 6 MiB lazy heap. The bitmap
+retains logical ownership while a compressed record owns the bytes. The
+pinned exception path charged each restore to the same-address retry limit.
+A successful restore now resets the matching run before publishing resident
+memory. Lazy compression waits for a heap of at least 64 MiB. Recheck that
+Persona 3 Reload skips lazy compression and physical zram remains available.
+
+Fire Emblem used target barriers on and tiled cache off. Replay compares
+resolved uniform bindings again and gates target checks at submit. Repeat
+the same scene at matching clocks and diagnostics settings. Compare records,
+requested and changed slots, emitted calls and time per record. The old
+counters excluded early uniform skips. Retest smart barriers, MRT and
+half-rate rendering separately.
+
+Shader builds read profile maxregs.txt before explicit caps. Fire Emblem's
+4-MRT shader 0deeac2deeae077e compiled at 128 GPRs with zero scratch.
+The 80, 96 and 112 caps spilled across the tested hot shaders. The perf2
+lighting replacement used 159 GPRs. Retest the capped pack on hardware.
+Half-rate skips leave clears and other writes intact. The attachmentless
+AO image store is excluded by the runtime.
+
+Build e5cd895fdc710260 showed excessive smart waits in Fire Emblem and
+Persona 3 Reload. Only written target switches now add pending ranges.
+Retest both scenes against on and check for stale textures and flicker.
+
+Per-game vibration defaults to on and supports half, low (25%), soft and off.
+Soft caps attacks at 451/1024, shifts low-band 135-190 Hz to 105 Hz and adds
+a quarter-strength 245 Hz tone to low-only cues. Without updates it halves
+the fitted attack at 90 ms and stops at 650 ms. The supervisor caps its wait
+at 20 ms in soft mode. Retest short cues and long pulses in Persona 3 Reload.
+Other active modes retain the 400 ms strong-pulse decay and 900 ms cutoff.
+A motor mutes after 2.5 seconds of identical sends or 6 seconds of changing
+active sends until a game zero. Check the new vibration totals and recovery on hardware.
+
+The host simulation emitted 48 smart waits versus 64 on across 32,768 draws.
+Movie/vibration, config and NVN host tests passed. Clang AArch64 disassembly
+showed no FP/SIMD instructions in all 23 game-thread objects. The Python suite needed writable temporary
+directories and an isolated rerun of decoder and shader extraction tests.
+Bash and Docker were unavailable in the sandbox. Repeat the public-tree script and full Switch build before release.
+No new hardware measurements yet.
+
+## Private shader replacements
+
+Fire Emblem's private fix pack supplied all 140 distinct replacement keys
+in a read-only GUI argument check. Full builds retain only required private
+entries in the fix pack. Incremental builds also include changed modules.
+The three focused tests passed. A live GUI rebuild remains untested.
 
 ## Render target protection and placeholder recovery
 

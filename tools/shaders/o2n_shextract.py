@@ -3,9 +3,10 @@
 usage: o2n_shextract.py [-j N] [--nro <file>]... [--ue-aes-key-file FILE]
                        [--ue-local-ini FILE]
                        <exefs dir> <romfs dir> <out dir>
+       o2n_shextract.py [-j N] --nup FILE [--keys FILE] [<exefs dir>] <out dir>
        o2n_shextract.py --captures <private log dir> <new out dir>
 
-The second form imports diagnostic shader-<key>.nvn2 files as a separate
+The last form imports diagnostic shader-<key>.nvn2 files as a separate
 extraction for incremental builds. Keep both directories outside the repository.
 
 Every <build ID>.nro in the modules folder next to <exefs dir> (where
@@ -41,7 +42,8 @@ Where the shaders are looked for:
   - Koei Tecmo RDB data (.fdata / .rdb files: PDRK and IDRK entries): the
     G2S containers and system resources in the entries;
   - Capcom RE Engine .pak archives (KPKA v4.x): NVN2 control and code sections
-    in SDF\\0 entries, and GLSLC outputs and BNSH files in archive entries;
+    in SDF\\0 entries, and GLSLC outputs and BNSH files in ordinary
+    and block-indexed archive entries;
   - Unreal Engine .pak archives (v11): v2 .ushaderbytecode and inline shader
     maps in GlobalShaderCache, .uasset and .ushaderbytecode members;
   - Unreal Engine 4.27 IoStore v3: inline shader maps in type-2 export bundles
@@ -72,7 +74,8 @@ shader-tools): without the lz4 module, LZ4 data is decoded in Python, slowly.
 """
 import collections
 import concurrent.futures as cf
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
+import io
 import functools
 import hashlib
 import mmap
@@ -81,7 +84,6 @@ import re
 import shutil
 import struct
 import sys
-import tempfile
 import time
 from typing import NamedTuple
 import zlib
@@ -93,7 +95,7 @@ from o2n_ue_aes import Aes, UE_AES_ERROR, key_file_from_ini, read_key  # noqa: E
 import o2n_zbic  # noqa: E402
 
 # Bump when extraction changes its output format, keys or bytes.
-EXTRACT_FORMAT = 6
+EXTRACT_FORMAT = 8
 IDRK_SPLIT_MIN_BYTES = 64 << 20
 KPKA_SPLIT_MIN_BYTES = 64 << 20
 UE_PAK_SPLIT_MIN_BYTES = 64 << 20
@@ -286,7 +288,7 @@ def glslc_sections(d, h):
     None when the output is not NVN2 or a header does not fit."""
     if h + 0x68 > len(d):
         return None
-    w = lambda o: struct.unpack_from("<I", d, h + o)[0]  # noqa: E731
+    w = lambda o: _unpack("<I", d, h + o)[0]  # noqa: E731
     if w(0x30) != NVN2_VERSION or w(0x44):
         return None
     size, n = w(0x5C), w(0x64)
@@ -295,10 +297,10 @@ def glslc_sections(d, h):
     secs = []
     for i in range(n):
         s = h + 0xA8 + 0x98 * i
-        ssz, soff, typ = struct.unpack_from("<3I", d, s)
+        ssz, soff, typ = _unpack("<3I", d, s)
         if typ:
             continue
-        co, ko, kn, cn = struct.unpack_from("<4I", d, s + 0x30)
+        co, ko, kn, cn = _unpack("<4I", d, s + 0x30)
         if soff + ssz > size or co + cn > ssz or ko + kn > ssz:
             return None
         base = h + soff
@@ -310,8 +312,9 @@ def glslc_shaders(d, label, found):
     """Every NVN2 GLSLC output in d (one stage, or several compiled together).
     The magic is only 4 bytes: a section must pass the length check to count.
     Outputs in the Switch 1's format are counted as skipped."""
-    for m in re.finditer(re.escape(GLSLC_MAGIC), d):
-        h = m.start()
+    cursor = 0
+    while (h := d.find(GLSLC_MAGIC, cursor)) >= 0:
+        cursor = h + len(GLSLC_MAGIC)
         secs = glslc_sections(d, h)
         if secs is None:
             continue
@@ -328,12 +331,12 @@ def bnsh_shaders(d, base, label, found):
     stage record has +0x08 control pointer, +0x10 code pointer, +0x18 code
     length, +0x1c control length. Pointers are relative to the BNSH start."""
     def q(at):
-        return struct.unpack_from("<Q", d, at)[0] if 0 <= at <= len(d) - 8 else None
+        return _unpack("<Q", d, at)[0] if 0 <= at <= len(d) - 8 else None
 
     if d[base + 0x60:base + 0x64] != b"grsc" or base + 0x88 > len(d):
         found.skipped["BNSH magic without a grsc block"] += 1
         return
-    nvar = struct.unpack_from("<I", d, base + 0x7C)[0]
+    nvar = _unpack("<I", d, base + 0x7C)[0]
     pvar = q(base + 0x80)
     if pvar is None or nvar > 1 << 20:
         found.skipped["BNSH with a damaged variation table"] += 1
@@ -347,7 +350,7 @@ def bnsh_shaders(d, base, label, found):
             sc = q(base + prog + 8 + 8 * si)
             if not sc or base + sc + 0x20 > len(d):
                 continue
-            pctl, pcode, ncode, nctl = struct.unpack_from("<QQII", d, base + sc + 8)
+            pctl, pcode, ncode, nctl = _unpack("<QQII", d, base + sc + 8)
             a, b = base + pctl, base + pcode
             if a + nctl > len(d) or b + ncode > len(d):
                 found.skipped["BNSH stage outside the file"] += 1
@@ -369,16 +372,16 @@ def sarc_members(d):
     order = {b"\xff\xfe": "<", b"\xfe\xff": ">"}.get(bytes(d[6:8]))
     if order is None:
         return []
-    hl, _, _, doff = struct.unpack_from(order + "HHII", d, 4)
+    hl, _, _, doff = _unpack(order + "HHII", d, 4)
     if hl + 12 > len(d):
         return []
-    n = struct.unpack_from(order + "H", d, hl + 6)[0]
+    n = _unpack(order + "H", d, hl + 6)[0]
     names = hl + 12 + 16 * n + 8
     if not names <= doff <= len(d):
         return []
     out = []
     for i in range(n):
-        _, attr, a, b = struct.unpack_from(order + "IIII", d, hl + 12 + 16 * i)
+        _, attr, a, b = _unpack(order + "IIII", d, hl + 12 + 16 * i)
         if not a <= b <= len(d) - doff:
             return []
         if attr >> 24:
@@ -402,7 +405,7 @@ def bahs_records(d, region, entries):
     arr = min(entries) - 0x18
     if arr < 0x20:
         return None
-    asz, acnt = struct.unpack_from("<II", d, arr)
+    asz, acnt = _unpack("<II", d, arr)
     end = arr + asz
     strays = max(1, len(entries) // 100)
     if not acnt or end > region or acnt < len(entries) - strays:
@@ -411,7 +414,7 @@ def bahs_records(d, region, entries):
     for _ in range(acnt):
         if o + 0x20 > end:
             return None
-        rs, kind = struct.unpack_from("<II", d, o)
+        rs, kind = _unpack("<II", d, o)
         if rs < 0x20:
             return None
         recs.append((o + 0x10, kind))
@@ -428,14 +431,14 @@ def bahs_programs(d, recs, o):
     array does not read back."""
     if o + 8 > len(d):
         return []
-    psz, pcnt = struct.unpack_from("<II", d, o)
+    psz, pcnt = _unpack("<II", d, o)
     if o + psz > len(d) or not pcnt:
         return []
     q, bases = o + 8, []
     for _ in range(pcnt):
         if q + 16 > o + psz:
             return []
-        rs, _nl, _mask, base = struct.unpack_from("<IIII", d, q)
+        rs, _nl, _mask, base = _unpack("<IIII", d, q)
         if rs < 16 or base > len(recs) or (bases and base < bases[-1]):
             return []
         bases.append(base)
@@ -458,13 +461,13 @@ def bahs_shaders(d, label, found):
     translator. Ported from nxnative's shader extractor (bahs_shaders)."""
     if len(d) < 0x20:
         return
-    rsz, region = struct.unpack_from("<II", d, 0x18)
+    rsz, region = _unpack("<II", d, 0x18)
     if region < 0x20 or region + rsz > len(d):
         found.skipped["agl shader archive with its code region outside the file"] += 1
         return
     cand = {}
     for a in range(0, region - 16, 4):
-        off, z, csz, rel = struct.unpack_from("<IIIi", d, a)
+        off, z, csz, rel = _unpack("<IIIi", d, a)
         c = a + rel
         if z or off % 0x100 or not KEY_CTL <= csz < 0x10000 or c < 0 or c + csz > region:
             continue
@@ -518,12 +521,12 @@ def ndsr_shaders(d, label, found):
 
     def hits(o):
         count = min(16, (len(d) - o) // 16)
-        return sum(1 for i in range(count) if ctl_at(struct.unpack_from("<I", d, o + 16 * i)[0]))
+        return sum(1 for i in range(count) if ctl_at(_unpack("<I", d, o + 16 * i)[0]))
 
     o = max((0x10, 0x14), key=hits)
     vs = None
     while o + 16 <= len(d):
-        c, cl, k, t = struct.unpack_from("<4I", d, o)
+        c, cl, k, t = _unpack("<4I", d, o)
         if not (c or cl or k or t):
             break
         if not ctl_at(c):
@@ -554,12 +557,12 @@ def sead_prim_shaders(d, label, found):
     extractor (sead_prim_shaders)."""
     if len(d) < 0x10:
         return False
-    offs = struct.unpack_from("<4I", d, 0)
+    offs = _unpack("<4I", d, 0)
     shaders = []
     for st, c, k in (("vs", offs[0], offs[2]), ("ps", offs[1], offs[3])):
         if not (0x10 <= c and c + KEY_CTL <= len(d) and nvn2_ctl(d[c:c + KEY_CTL])):
             return False
-        own = struct.unpack_from("<I", d, c + 0x30)[0]
+        own = _unpack("<I", d, c + 0x30)[0]
         ctl = d[c:c + max(own, KEY_CTL)]
         n = struct.unpack_from("<I", ctl, 0x44)[0]
         code = d[k:k + n]
@@ -624,7 +627,7 @@ def weighted_ranges(weights, workers):
 def kpka_entry_count(d):
     if len(d) < KPKA_HEADER.size:
         raise ValueError("KPKA header cut short")
-    magic, major, _, feature, count, _ = KPKA_HEADER.unpack_from(d)
+    magic, major, _, feature, count, _ = _unpack(KPKA_HEADER.format, d)
     if magic != KPKA_MAGIC or major != 4:
         raise ValueError("unsupported KPKA header")
     if feature & 0x08:
@@ -638,7 +641,7 @@ def kpka_ranges(path, size, workers):
     """Weight TOC ranges by stored size without reading the entry data."""
     if workers < 2 or size < KPKA_SPLIT_MIN_BYTES:
         return []
-    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+    with _source(path) as f, _mapped(f) as d:
         try:
             count = kpka_entry_count(d)
         except ValueError:
@@ -649,25 +652,79 @@ def kpka_ranges(path, size, workers):
 
 
 def sdf_shaders(d, label, found):
-    """SDF stores NVN2 code immediately after each control section."""
+    """SDF and OCIO store NVN2 code immediately after each control section."""
+    kind = "OCIO" if d[:4] == b"OCIO" else "SDF"
     pos = d.find(NVN2_CTL_MAGIC, 4)
     while pos >= 0:
         if nvn2_ctl(d[pos:pos + KEY_CTL]):
-            ctl_len = struct.unpack_from("<I", d, pos + 0x30)[0]
-            code_len = struct.unpack_from("<I", d, pos + 0x44)[0]
+            ctl_len = _unpack("<I", d, pos + 0x30)[0]
+            code_len = _unpack("<I", d, pos + 0x44)[0]
             code_at = pos + ctl_len
             end = code_at + code_len
             if ctl_len >= KEY_CTL and end <= len(d):
-                found.add("%s#SDF@%#x" % (label, pos), d[pos:code_at], d[code_at:end])
+                found.add("%s#%s@%#x" % (label, kind, pos), d[pos:code_at], d[code_at:end])
                 pos = d.find(NVN2_CTL_MAGIC, end)
                 continue
-        found.skipped["invalid SDF shader bounds"] += 1
+        found.skipped["invalid %s shader bounds" % kind] += 1
         pos = d.find(NVN2_CTL_MAGIC, pos + 8)
+
+
+def kpka_blocks(d, table, index, stored, logical):
+    """In a block-indexed entry the TOC offset is a block number."""
+    if table + 8 > len(d):
+        raise ValueError("KPKA block header truncated")
+    block_size, count = _unpack("<II", d, table)
+    data_start = table + 8 + 8 * count
+    if not 0 < block_size < (1 << 22) or data_start > len(d):
+        raise ValueError("invalid KPKA block table")
+    blocks = (logical + block_size - 1) // block_size
+    if index + blocks > count:
+        raise ValueError("KPKA block range outside the table")
+    for i in range(index, index + blocks):
+        descriptor, = _unpack("<Q", d, table + 8 + 8 * i)
+        off, size = descriptor & ((1 << 42) - 1), descriptor >> 42
+        if not size or size > stored or off < data_start or off + size > len(d):
+            raise ValueError("invalid KPKA block descriptor")
+        stored -= size
+        data = d[off:off + size]
+        if size != block_size and data.startswith(b"\x28\xb5\x2f\xfd"):
+            if _zstd is None:
+                raise ValueError("KPKA zstd entry (no zstd module)")
+            try:
+                decoder = _zstd.ZstdDecompressor()
+                data = decoder.decompress(data, block_size + 1)
+            except Exception as e:
+                raise ValueError("KPKA block decompression failed") from e
+            if not decoder.eof:
+                raise ValueError("incomplete or oversized KPKA block")
+        take = min(block_size, logical)
+        if not take <= len(data) <= block_size:
+            raise ValueError("KPKA block size mismatch")
+        yield data[:take]
+        logical -= take
+    if stored:
+        raise ValueError("KPKA block stored size mismatch")
+
+
+def kpka_block_data(d, table, index, stored, logical):
+    # Most block entries are large media files. Only materialize an entry
+    # for random access if its logical bytes contain a shader signature.
+    tail = b""
+    candidate = False
+    for block in kpka_blocks(d, table, index, stored, logical):
+        if not candidate:
+            window = tail + block
+            candidate = (b"SDF\0" in window or b"OCIO" in window or
+                         GLSLC_MAGIC in window or BNSH_MAGIC in window)
+            tail = window[-7:]
+    if candidate:
+        return b"".join(kpka_blocks(d, table, index, stored, logical))
+    return b""
 
 
 def kpka_shaders(path, label, found, entries=None):
     """Scan a KPKA v4 archive or one range of its 48-byte TOC entries."""
-    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+    with _source(path) as f, _mapped(f) as d:
         try:
             count = kpka_entry_count(d)
         except ValueError as e:
@@ -677,18 +734,27 @@ def kpka_shaders(path, label, found, entries=None):
         table_end = KPKA_HEADER.size + count * KPKA_ENTRY.size
         for i in range(count) if entries is None else entries:
             at = KPKA_HEADER.size + i * KPKA_ENTRY.size
-            _, _, off, zsz, rsz, flags, _ = KPKA_ENTRY.unpack_from(d, at)
+            _, _, off, zsz, rsz, flags, _ = _unpack(KPKA_ENTRY.format, d, at)
             if rsz < KEY_CTL:
                 continue
-            if off < table_end or off + zsz > len(d):
-                found.skipped["KPKA entry outside the data area"] += 1
-                continue
-            # The upper flag bits do not change how Switch 2 entries are decoded.
             compression = flags & 0xf
-            if compression > 2:
-                found.skipped["unknown KPKA compression %d" % compression] += 1
-                continue
-            data = d[off:off + zsz]
+            if flags & 0x01000000:
+                try:
+                    data = kpka_block_data(d, table_end, off, zsz, rsz)
+                except ValueError as e:
+                    found.skipped[str(e)] += 1
+                    continue
+                if not data:
+                    continue
+                compression = 0
+            else:
+                if off < table_end or off + zsz > len(d):
+                    found.skipped["KPKA entry outside the data area"] += 1
+                    continue
+                if compression > 2:
+                    found.skipped["unknown KPKA compression %d" % compression] += 1
+                    continue
+                data = d[off:off + zsz]
             try:
                 if compression == 1:
                     data = zlib.decompress(data, -15)
@@ -704,7 +770,7 @@ def kpka_shaders(path, label, found, entries=None):
                 found.skipped["KPKA entry size mismatch"] += 1
                 continue
             where = "%s#KPKA@%#x" % (label, off)
-            if data[:4] == b"SDF\0":
+            if data[:4] in (b"SDF\0", b"OCIO"):
                 sdf_shaders(data, where, found)
             if GLSLC_MAGIC in data or BNSH_MAGIC in data:
                 scan_blob(data, where, found)
@@ -728,7 +794,7 @@ class UeReader:
         return start
 
     def unpack(self, fmt):
-        return struct.unpack_from(fmt, self.data, self.skip(struct.calcsize(fmt)))
+        return _unpack(fmt, self.data, self.skip(struct.calcsize(fmt)))
 
     def fstring(self):
         (size,) = self.unpack("<i")
@@ -802,7 +868,7 @@ def ue_pak_header(r):
     if method:
         (count,) = r.unpack("<I")
         table = r.skip(count * 16)
-        blocks = tuple(struct.unpack_from("<QQ", r.data, i) for i in range(table, r.pos, 16))
+        blocks = tuple(_unpack("<QQ", r.data, i) for i in range(table, r.pos, 16))
     flags, block_size = r.unpack("<BI")
     return off, stored, size, method, blocks, flags, block_size
 
@@ -926,7 +992,7 @@ def ue_shader_weights(d, archives):
         else:
             end = archive.table + archive.count * UE_SHADER_ENTRY.size
             for at in range(archive.table, end, UE_SHADER_ENTRY.size):
-                _, stored, unpacked, _ = UE_SHADER_ENTRY.unpack_from(d, at)
+                _, stored, unpacked, _ = _unpack(UE_SHADER_ENTRY.format, d, at)
                 yield max(stored, unpacked)
 
 
@@ -934,7 +1000,7 @@ def ue_pak_ranges(path, size, workers, key_file=None):
     """Split large paks by shader entry, carrying only table locations to workers."""
     if workers < 2 or size < UE_PAK_SPLIT_MIN_BYTES or not size:
         return (), ()
-    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+    with _source(path) as f, _mapped(f) as d:
         magic = ue_pak_magic(d)
         if magic < 0:
             return (), ()
@@ -950,12 +1016,12 @@ def lslgs_bounds(d):
     """Find the length-prefixed code and control sections in an LSLGS shader."""
     pos = d.find(NVN2_CTL_MAGIC, 4)
     while 0 <= pos <= len(d) - KEY_CTL:
-        (ctl_len,) = struct.unpack_from("<I", d, pos + 0x30)
-        (code_len,) = struct.unpack_from("<I", d, pos + 0x44)
+        (ctl_len,) = _unpack("<I", d, pos + 0x30)
+        (code_len,) = _unpack("<I", d, pos + 0x44)
         code_start = pos - 4 - code_len
         if (KEY_CTL <= ctl_len <= len(d) - pos and code_start >= 4 and
-                struct.unpack_from("<I", d, pos - 4)[0] == ctl_len and
-                struct.unpack_from("<I", d, code_start - 4)[0] == code_len):
+                _unpack("<I", d, pos - 4)[0] == ctl_len and
+                _unpack("<I", d, code_start - 4)[0] == code_len):
             return pos, ctl_len, code_start
         pos = d.find(NVN2_CTL_MAGIC, pos + len(NVN2_CTL_MAGIC))
     return None
@@ -1002,14 +1068,14 @@ def inline_record(d, marker, final):
     for start in inline_prefixes(d, marker):
         if start < 24:  # 20-byte hash, then the stored byte count.
             continue
-        (size,) = struct.unpack_from("<I", d, start - 4)
+        (size,) = _unpack("<I", d, start - 4)
         end = start + size
         if not marker + 5 <= end or size > MAX_INLINE_SHADER:
             continue
         if end + 5 > len(d):
             pending = not final
             continue
-        raw_size, frequency = struct.unpack_from("<IB", d, end)
+        raw_size, frequency = _unpack("<IB", d, end)
         if not 0 <= frequency < len(UE_SHADER_FREQUENCIES):
             continue
         if start == marker:
@@ -1158,7 +1224,7 @@ def ue_archive_shaders(d, label, found, archive, entries):
     source = "%s#%s" % (label, ascii(archive.name)[1:-1])
     for i in entries:
         at = archive.table + i * UE_SHADER_ENTRY.size
-        off, size, unpacked, _ = UE_SHADER_ENTRY.unpack_from(d, at)
+        off, size, unpacked, _ = _unpack(UE_SHADER_ENTRY.format, d, at)
         start = archive.payload + off
         if start + size > archive.end:
             found.skipped["Unreal shader entry outside the archive"] += 1
@@ -1261,7 +1327,7 @@ def iostore_toc(d):
     offsets_at = r.skip(entries * 10)
     if version >= 7:
         # The seed count occupies the old padding after ContainerFlags.
-        seeds, overflow = struct.unpack_from("<I8xI", d, 84)
+        seeds, overflow = _unpack("<I8xI", d, 84)
         r.skip(4 * (seeds + overflow))
     blocks_at = r.skip(blocks * block_width)
     methods_at = r.skip(methods * method_width)
@@ -1399,10 +1465,10 @@ def iostore_library(data, chunks, pieces, label, found):
 def iostore_shaders(path, label, companions, found, key_file=None):
     try:
         with ExitStack() as stack:
-            f = stack.enter_context(open(path, "rb"))
-            if not os.fstat(f.fileno()).st_size:
+            f = stack.enter_context(_source(path))
+            if not (len(f) if isinstance(f, _Member) else os.fstat(f.fileno()).st_size):
                 raise ValueError("empty Unreal IoStore TOC")
-            d = stack.enter_context(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))
+            d = stack.enter_context(_mapped(f))
             toc = iostore_toc(d)
             chunks = iostore_chunks(d, toc)
             if not chunks:
@@ -1421,7 +1487,7 @@ def iostore_shaders(path, label, companions, found, key_file=None):
                         raise
                     raise ValueError(UE_AES_ERROR + "invalid IoStore directory. Check the key and dump.") from None
                 del directory
-            files = [stack.enter_context(open(p, "rb", buffering=INLINE_WINDOW))
+            files = [stack.enter_context(_source(p, INLINE_WINDOW))
                      for p in companions[:toc.partitions]]
 
             @functools.lru_cache(maxsize=1)
@@ -1474,10 +1540,10 @@ def idrk_entries(d):
             o = d.find(IDRK, o)
             if o < 0:
                 return
-        esz, csz = struct.unpack_from("<QQ", d, o + 8)
+        esz, csz = _unpack("<QQ", d, o + 8)
         if not esz:
             return
-        yield o + esz - csz, o + esz, struct.unpack_from("<I", d, o + 0x2C)[0]
+        yield o + esz - csz, o + esz, _unpack("<I", d, o + 0x2C)[0]
         o += esz
 
 
@@ -1492,10 +1558,10 @@ def idrk_data(d, a, b, flags, head=0):
     out = []
     while a + 4 <= b:
         if new:
-            cs = struct.unpack_from("<H", d, a)[0]
+            cs = _unpack("<H", d, a)[0]
             a += 10
         else:
-            cs = struct.unpack_from("<I", d, a)[0]
+            cs = _unpack("<I", d, a)[0]
             a += 4
         if not cs:
             break
@@ -1515,7 +1581,7 @@ def idrk_data(d, a, b, flags, head=0):
 def idrk_shaders(path, label, found, entries=None):
     """KTGL keeps its shaders in G2S containers ('_S2G') and system resources
     ('_DOK') of GLSLC outputs; only those entries are inflated."""
-    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+    with _source(path) as f, _mapped(f) as d:
         for a, b, flags in idrk_entries(d) if entries is None else entries:
             if idrk_data(d, a, b, flags, 4) in (b"_S2G", b"_DOK"):
                 glslc_shaders(idrk_data(d, a, b, flags), "%s#IDRK@%#x" % (label, a), found)
@@ -1525,7 +1591,7 @@ def idrk_ranges(path, size, workers):
     """Contiguous runs of entries, weighted by their stored lengths."""
     if workers < 2 or size < IDRK_SPLIT_MIN_BYTES:
         return []
-    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+    with _source(path) as f, _mapped(f) as d:
         entries = list(idrk_entries(d))
     return [(entries[r.start:r.stop], weight)
             for r, weight in weighted_ranges([b - a for a, b, _ in entries], workers)]
@@ -1539,10 +1605,10 @@ def kt_gz(d):
     d is not in this form."""
     if len(d) < 16:
         return None
-    cs, n, tot = struct.unpack_from("<III", d)
+    cs, n, tot = _unpack("<III", d)
     if cs < 0x10000 or cs & (cs - 1) or not n or n != (tot + cs - 1) // cs or 12 + 4 * n > len(d):
         return None
-    sizes = struct.unpack_from("<%dI" % n, d, 12)
+    sizes = _unpack("<%dI" % n, d, 12)
     o = (12 + 4 * n + 0x7F) & ~0x7F
     out = []
     for i, s in enumerate(sizes):
@@ -1551,7 +1617,7 @@ def kt_gz(d):
         if s == min(cs, tot - i * cs):
             out.append(bytes(d[o:o + s]))
         else:
-            ln = struct.unpack_from("<I", d, o)[0]
+            ln = _unpack("<I", d, o)[0]
             try:
                 out.append(zlib.decompress(d[o + 4:o + 4 + ln]))
             except zlib.error:
@@ -1571,6 +1637,9 @@ def linkdata_index(path):
     else:
         return None
     idx = os.path.join(os.path.dirname(path), idx)
+    if isinstance(path, _VirtualPath):
+        idx = idx.replace(os.sep, "/")
+        return _VirtualPath(idx, *path.source) if idx in _reader(*path.source).index else None
     return idx if os.path.exists(idx) else None
 
 
@@ -1578,9 +1647,9 @@ def linkdata_shaders(path, label, found):
     """A LINKDATA archive: its index has 32-byte entries {u64 offset, u64
     inflated length, u64 stored length, u64 compressed}; each entry is read
     like a loose file (Koei Tecmo's chunked zlib when compressed)."""
-    with open(linkdata_index(path), "rb") as f:
+    with _source(linkdata_index(path)) as f:
         idx = f.read()
-    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+    with _source(path) as f, _mapped(f) as d:
         for i in range(len(idx) // 32):
             off, n, stored, comp = struct.unpack_from("<QQQQ", idx, i * 32)
             if not n:
@@ -1598,14 +1667,14 @@ def nso_image(path):
     ZBIC, selected by bit 7), and
     checked against the SHA-256 in the header when bits 3..5 say so. A file
     cut short or damaged is a ValueError that says so."""
-    with open(path, "rb") as f:
+    with _source(path) as f:
         d = f.read()
     if len(d) < 0x100 or d[:4] != b"NSO0":
         raise ValueError("%s is not an NSO" % path)
-    flags = struct.unpack_from("<I", d, 0x0C)[0]
+    flags = _unpack("<I", d, 0x0C)[0]
     zbic = o2n_zbic.zbic_flags(d)
-    heads = [struct.unpack_from("<III", d, 0x10 + 0x10 * i) +
-             struct.unpack_from("<I", d, 0x60 + 4 * i) for i in range(3)]
+    heads = [_unpack("<III", d, 0x10 + 0x10 * i) +
+             _unpack("<I", d, 0x60 + 4 * i) for i in range(3)]
     need = max(foff + csize for foff, _, _, csize in heads)
     if len(d) < need:
         raise ValueError("%s is cut short: %d of %d bytes. Copy the dump again." %
@@ -1684,7 +1753,7 @@ def scan_task(task, nros, key_file=None):
     try:
         for job in task.jobs:
             if task.entries is not None and job.range_kind == "ue_pak":
-                with open(job.path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+                with _source(job.path) as f, _mapped(f) as d:
                     ue_pak_shaders(d, job.label, found, job.ue_archives, task.entries, key_file)
             elif task.entries is not None:
                 scan = kpka_shaders if job.range_kind == "kpka" else idrk_shaders
@@ -1784,12 +1853,19 @@ def scan_jobs(jobs, parts, scratch, workers, nros, skipped, programs, key_file=N
     last = progress(" (starting %d tasks)" % len(tasks))
     first = True
     window = max(workers * 4, 8)
+    if not tasks:
+        return
     main_task = tasks[0]
     queue, large = collections.deque(), collections.deque()
     for task in tasks[1:]:
         (large if task.large_loose() else queue).append(task)
     scan = functools.partial(scan_task, key_file=key_file)
-    with cf.ProcessPoolExecutor(workers) as ex:
+    try:
+        pool = cf.ProcessPoolExecutor(workers)
+    except PermissionError:
+        # Restricted Windows sessions may disallow multiprocessing pipes.
+        pool = cf.ThreadPoolExecutor(workers)
+    with pool as ex:
         pending = {ex.submit(scan, main_task, nros): main_task}
         large_pending = 0
         while pending or queue or large:
@@ -1854,6 +1930,9 @@ def scan_jobs(jobs, parts, scratch, workers, nros, skipped, programs, key_file=N
                 sk.update(chunk_skipped)
                 pieces.append((tmp, index))
         index = merge_archive_parts(part, pieces)
+        for tmp, _ in chunks.values():
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         results.append((job_order(job), job.label, part, index, sk))
     results.sort(key=lambda result: result[0])
     for _, label, part, index, sk in results:
@@ -1871,7 +1950,7 @@ def shn_blocks(d):
     block. Raises ValueError when they do not fit the file."""
     if len(d) < 0x38:
         raise ValueError("header cut short")
-    w = struct.unpack_from("<13I", d, 4)
+    w = _unpack("<13I", d, 4)
     out = []
     for off, stored, size in ((w[0], w[1], w[2]), (w[5], w[6], w[7]), (w[8], w[9], w[10])):
         if off + stored > len(d):
@@ -1940,7 +2019,7 @@ def cra_blob(d, label, found):
 def cra_shaders(path, label, entries, found):
     """A range of a CRA archive's files. Sound streams and movies are left out
     by their first block, as unscrambling is the slow part."""
-    with open(path, "rb") as f:
+    with _source(path) as f:
         for e in entries:
             if o2n_cra.head(f, e)[:4] in o2n_cra.SKIP_HEADS:
                 continue
@@ -2005,7 +2084,7 @@ def scan_loose(d, label, found, key_file=None):
             ue_pak_shaders(d, label, found, archives, key_file=key_file)
             return
     if d[:4] == ZSTD_MAGIC:
-        z = zstd_decompress(d)
+        z = zstd_decompress(d[:] if isinstance(d, _Member) else d)
         if z is None:
             found.skipped["zstd file (no zstd module)"] += 1
         else:
@@ -2024,10 +2103,10 @@ def scan_one(path, label, size, found, key_file=None):
         scan_blob(nso_image(path), "main", found)
         return
     if label.startswith("nro:"):
-        with open(path, "rb") as f:
+        with _source(path) as f:
             scan_blob(f.read(), label, found)
         return
-    with open(path, "rb") as f:
+    with _source(path) as f:
         head = f.read(16)
         if head[:4] == o2n_cra.MAGIC:
             return True
@@ -2044,7 +2123,7 @@ def scan_one(path, label, size, found, key_file=None):
             if size <= LOOSE_READ_BYTES:
                 scan_loose(head + f.read(), label, found, key_file)
             else:
-                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+                with _mapped(f) as d:
                     scan_loose(d, label, found, key_file)
 
 
@@ -2064,6 +2143,120 @@ def saved_modules(beside, given):
     if found:
         print("o2n_shextract: %d module(s) from %s" % (len(found), d), flush=True)
     return found
+
+
+class _VirtualPath(str):
+    """Keep worker inputs picklable without sending the archive or its keys."""
+
+    def __new__(cls, name, archive, keys, exefs=False):
+        path = super().__new__(cls, name)
+        path.source = archive, keys
+        path.exefs = exefs
+        return path
+
+    def __getnewargs__(self):
+        return (str(self), *self.source, self.exefs)
+
+
+@functools.lru_cache(maxsize=1)
+def _reader(archive, keys):
+    from o2n_nup import StreamingNupReader
+    return StreamingNupReader(archive, keys)
+
+
+class _Member(io.IOBase):
+    """Seekable window over one container entry for mmap-based scanners."""
+
+    def __init__(self, path):
+        reader = _reader(*path.source)
+        self.archive = reader.archive
+        self.index = (reader.archive.child(reader.package.exefs, b"main")
+                      if path.exefs else reader.index[path])
+        self.size = self.archive.files[self.index][1]
+        self.raw = not (self.archive.files[self.index][-1] or getattr(self.archive, "ctr_key", None))
+        self.pos = self.start = 0
+        self.window = b""
+        self.stream = None
+
+    def __len__(self):
+        return self.size
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=0):
+        self.pos = (0, self.pos, self.size)[whence] + offset
+        if self.pos < 0:
+            raise ValueError("negative member offset")
+        return self.pos
+
+    def read(self, size=-1):
+        end = self.size if size < 0 else self.pos + size
+        data = self[self.pos:end]
+        self.pos += len(data)
+        return data
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            if key < 0:
+                key += self.size
+            if not 0 <= key < self.size:
+                raise IndexError(key)
+            return self[key:key + 1][0]
+        begin, end, step = key.indices(self.size)
+        if step != 1:
+            raise ValueError("unsupported slice stride")
+        pieces = []
+        while begin < end:
+            after = self.start + len(self.window)
+            if not self.start <= begin < after:
+                if self.stream is None or begin != after:
+                    self.stream = self.archive.blocks(self.index, begin)
+                self.start = begin
+                self.window = next(self.stream)
+                after = begin + len(self.window)
+            pieces.append(self.window[begin - self.start:end - self.start])
+            begin = after
+        if end == self.size and self.stream is not None and self.start + len(self.window) == end:
+            next(self.stream, None)  # finish the full-stream SHA-256 check
+        return b"".join(pieces)
+
+    def find(self, needle, start=0, end=None):
+        end = min(self.size, end if end is not None else self.size)
+        if self.raw:
+            base = self.archive.files[self.index][3]
+            pos = self.archive.mm.find(needle, base + start, base + end)
+            return pos - base if pos >= 0 else -1
+        tail = b""
+        while start < end:
+            stop = min(start + (1 << 20), end)
+            data = tail + self[start:stop]
+            i = data.find(needle)
+            if i >= 0:
+                return start - len(tail) + i
+            tail = data[1 - len(needle):] if len(needle) > 1 else b""
+            start = stop
+        return -1
+
+    def rfind(self, needle, start, end):
+        pos = self[start:end].rfind(needle)
+        return pos + start if pos >= 0 else -1
+
+
+def _source(path, buffering=-1):
+    return _Member(path) if isinstance(path, _VirtualPath) else open(path, "rb", buffering=buffering)
+
+
+def _mapped(f):
+    if isinstance(f, _Member):
+        return nullcontext(f)
+    return mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+
+
+def _unpack(fmt, data, offset=0):
+    if isinstance(data, _Member):
+        return struct.unpack(fmt, data[offset:offset + struct.calcsize(fmt)])
+    return struct.unpack_from(fmt, data, offset)
 
 
 def romfs_files(root, report_progress=False):
@@ -2114,8 +2307,11 @@ def romfs_jobs(files, nros, workers, skipped, key_file=None):
             continue
         head = b""
         if size >= min(CRA_SPLIT_MIN_BYTES, IDRK_SPLIT_MIN_BYTES, KPKA_SPLIT_MIN_BYTES):
-            with open(path, "rb") as f:
-                head = f.read(8)
+            if isinstance(path, _VirtualPath):
+                head = _reader(*path.source).read(path, 0, 8)
+            else:
+                with open(path, "rb") as f:
+                    head = f.read(8)
         if head[:4] == o2n_cra.MAGIC:
             chunks = cra_jobs(path, label, nros, order)
             if chunks is None:
@@ -2195,8 +2391,8 @@ def main():
             sys.exit("o2n_shextract: %s" % exc)
     jobs_n = os.cpu_count() or 4
     nros = []
-    key_file = local_ini = None
-    while len(args) >= 2 and args[0] in ("-j", "--nro", "--ue-local-ini", "--ue-aes-key-file"):
+    archive = keys_path = key_file = local_ini = None
+    while len(args) >= 2 and args[0] in ("-j", "--nup", "--keys", "--nro", "--ue-local-ini", "--ue-aes-key-file"):
         if args[0] == "-j":
             try:
                 jobs_n = int(args[1])
@@ -2204,6 +2400,10 @@ def main():
                 jobs_n = 0
             if jobs_n < 1:
                 sys.exit("o2n_shextract: -j must be a positive integer")
+        elif args[0] == "--nup":
+            archive = args[1]
+        elif args[0] == "--keys":
+            keys_path = args[1]
         elif args[0] == "--nro":
             nros.append(args[1])
         elif args[0] == "--ue-local-ini":
@@ -2216,6 +2416,12 @@ def main():
             key_file = key_file_from_ini(local_ini)
         except ValueError as e:
             sys.exit("o2n_shextract: %s" % e)
+    if not archive and len(args) in (2, 3) and args[-2].lower().endswith((".nup", ".nca")):
+        archive = args.pop(-2)
+    if archive and len(args) not in (1, 2):
+        sys.exit(__doc__)
+    if archive:
+        args = [args[0] if len(args) == 2 else "", archive, args[-1]]
     if len(args) == 1 and local_ini and (exefs := os.environ.get("O2N_JOB_EXEFS")):
         args = [exefs, os.path.join(os.path.dirname(os.path.normpath(exefs)), "romfs"), args[0]]
     if len(args) != 3:
@@ -2224,16 +2430,31 @@ def main():
         jobs_n = min(jobs_n, 61)
     exefs, romfs, out = args
     main_nso = os.path.join(exefs, "main")
-    if not os.path.isfile(main_nso):
+    if archive:
+        from o2n_nup import Error as ContainerError
+        try:
+            reader = _reader(archive, keys_path)
+        except (OSError, ContainerError, ValueError) as exc:
+            sys.exit(f"o2n_shextract: {exc}")
+        if not exefs:
+            from o2n_nup import NO_DIR
+            index = reader.archive.child(reader.package.exefs, b"main") if reader.package.exefs != NO_DIR else None
+            if index is not None:
+                main_nso = _VirtualPath("main", archive, keys_path, exefs=True)
+    if (exefs or not archive) and not os.path.isfile(main_nso):
         sys.exit("o2n_shextract: no main in the ExeFS directory")
-    nros = tuple(nros + saved_modules(exefs, nros))
+    nros = tuple(nros + (saved_modules(exefs, nros) if exefs else []))
     cra_entries.cache_clear()
     print("o2n_shextract: listing RomFS files", flush=True)
     start = time.monotonic()
-    files = romfs_files(romfs, report_progress=True)
+    if archive:
+        files = sorted((_VirtualPath(name, archive, keys_path), "/" + name, size)
+                       for name, size in reader.iter_files())
+    else:
+        files = romfs_files(romfs, report_progress=True)
     print("o2n_shextract: listed %d RomFS files in %.2f s" %
           (len(files), time.monotonic() - start), flush=True)
-    jobs = [ScanJob(main_nso, "main", 0, 0)]
+    jobs = [ScanJob(main_nso, "main", 0, 0)] if exefs or isinstance(main_nso, _VirtualPath) else []
     jobs.extend(ScanJob(n, "nro:" + os.path.basename(n), os.path.getsize(n), order)
                 for order, n in enumerate(nros, 1))
     skipped = collections.Counter()
@@ -2251,20 +2472,21 @@ def main():
     conflicts = []
     programs = set()
     # Keep the first copy in the original job order.
-    with tempfile.TemporaryDirectory(prefix=".archive-", dir=out) as scratch:
-        for label, part, index in scan_jobs(jobs, parts, scratch, jobs_n, nros, skipped, programs, key_file):
-            for k, (st, off, nctl, ncode, where) in index.items():
-                if label.lower().endswith(".utoc"):
-                    ue_material.add(k)
-                elif label.lower().endswith(".pak") and "globalshadercache" in where.lower():
-                    ue_global.add(k)
-                if k in keys:
-                    if keys[k][1] != st:
-                        conflicts.append("%s: stage %s at %s, %s at %s" % (
-                            k, keys[k][1], keys[k][6], st, where))
-                    continue
-                keys[k] = (k, st, part, off, nctl, ncode, where)
-                per_src[label.split("[", 1)[0]] += 1
+    # Range parts use i-j.bin; merged parts use i.bin. Both live in the
+    # extraction's work directory so interruption has a single cleanup path.
+    for label, part, index in scan_jobs(jobs, parts, parts, jobs_n, nros, skipped, programs, key_file):
+        for k, (st, off, nctl, ncode, where) in index.items():
+            if label.lower().endswith(".utoc"):
+                ue_material.add(k)
+            elif label.lower().endswith(".pak") and "globalshadercache" in where.lower():
+                ue_global.add(k)
+            if k in keys:
+                if keys[k][1] != st:
+                    conflicts.append("%s: stage %s at %s, %s at %s" % (
+                        k, keys[k][1], keys[k][6], st, where))
+                continue
+            keys[k] = (k, st, part, off, nctl, ncode, where)
+            per_src[label.split("[", 1)[0]] += 1
     with open(os.path.join(out, "shaders.tsv"), "w") as f:
         f.write("key\tstage\tpart\toffset\tcontrol\tcode\tsource\n")
         for k in sorted(keys):

@@ -90,6 +90,9 @@ bool o2n_romfs_span(const O2nRomfsImage *img, uint64_t off, uint64_t len, O2nRom
 #define O2N_ROMFS_IMG_DIR "romfs.o2n-img"
 #define O2N_ROMFS_IMG_MANIFEST "manifest.ini"
 #define O2N_ROMFS_IMG_FORMAT "o2n-romfs-img-v1"
+#define O2N_ROMFS_IMG_FORMAT_V2 "o2n-romfs-img-v2"
+#define O2N_ROMFS_DELTA_DIR "romfs.overlay.o2n-img"
+#define O2N_ROMFS_DELTA_MANIFEST "overlay-manifest.ini"
 #define O2N_ROMFS_IMG_MANIFEST_MAX 4096u
 #define O2N_ROMFS_MAX_PARTS O2N_ROMFS_PART_MAX
 
@@ -97,6 +100,8 @@ typedef struct {
     char id[17];
     uint64_t total_size, chunk_size;
     uint32_t chunks;
+    uint32_t block_size; /* zero for v1, otherwise independent LZ4 blocks */
+    uint64_t table_offset;
     uint64_t chunk_sizes[O2N_ROMFS_MAX_PARTS];
 } O2nRomfsImgManifest;
 
@@ -111,6 +116,46 @@ typedef struct {
 
 /* True on an exact read of size bytes at an absolute image offset. */
 typedef bool (*O2nRomfsReadFn)(void *ctx, uint64_t off, void *dst, size_t size);
+
+/* Launcher allocates scratch and verifies the entire table before publication.
+   A reader has a single owner at a time. The physical callback spans chunks. */
+#define O2N_ROMFS_TABLE_PAGE 4096u
+/* One page, a compressed input buffer and a decoded block. */
+#define O2N_ROMFS_SCRATCH(block) (O2N_ROMFS_TABLE_PAGE + 2u * (block))
+typedef int (*O2nRomfsDecodeFn)(const char *, char *, int, int);
+typedef struct {
+    O2nRomfsImgManifest manifest;
+    O2nRomfsImgHeader header;
+    O2nRomfsReadFn physical;
+    void *ctx;
+    O2nRomfsDecodeFn decode;
+    uint8_t *scratch;
+    uint64_t page, cached;
+} O2nRomfsReader;
+
+bool o2n_romfs_reader_open(O2nRomfsReader *reader, O2nRomfsReadFn physical, void *ctx,
+                           O2nRomfsDecodeFn decode);
+void o2n_romfs_reader_close(O2nRomfsReader *reader);
+/* A v2 slice stays valid until the next read with this scratch buffer. */
+const uint8_t *o2n_romfs_block_slice(O2nRomfsReader *r, uint64_t off, size_t *size);
+/* Clamp at EOF. SIZE_MAX indicates invalid data or an I/O error. */
+size_t o2n_romfs_reader_read(O2nRomfsReader *reader, uint64_t off, void *dst, size_t size);
+
+/* The merged storage has two contiguous file partitions and one in-memory
+   header and metadata section. No per-file runtime lookup is required. */
+typedef struct {
+    O2nRomfsReader *base, *delta;
+    uint64_t delta_start, meta_start, size;
+    uint8_t header[O2N_ROMFS_PARTITION];
+    uint8_t *meta;
+} O2nRomfsView;
+
+bool o2n_romfs_delta_matches(const char *text, size_t size, const char *base, const char *id);
+bool o2n_romfs_merge(O2nRomfsView *view, O2nRomfsReader *base, O2nRomfsReader *delta);
+/* Return a contiguous span. With no source, copy mem or zero-fill if NULL. */
+size_t o2n_romfs_view_span(const O2nRomfsView *v, uint64_t off, size_t size,
+                           O2nRomfsReader **source, uint64_t *pos, const uint8_t **mem);
+bool o2n_romfs_view_read(void *ctx, uint64_t off, void *dst, size_t size);
 
 bool o2n_romfs_img_manifest_parse(const char *text, size_t size, O2nRomfsImgManifest *out);
 bool o2n_romfs_img_header_parse(const uint8_t hdr[O2N_ROMFS_HEADER_SIZE], uint64_t total_size,

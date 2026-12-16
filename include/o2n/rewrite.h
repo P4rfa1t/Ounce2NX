@@ -87,12 +87,23 @@ typedef bool (*O2nCollectSite)(void *ctx, size_t word, unsigned kind);
 void o2n_rewrite_collect(const uint32_t *text, size_t words, const O2nRewriteOptions *opt,
                          O2nRewriteStats *st, O2nCollectSite collect, void *ctx);
 
+/* Boot scans two page ranges on workers and one on the calling thread.
+   On failure all started workers have exited before the caller retries. */
+typedef void (*O2nScanWorker)(void *);
+bool o2n_scan_workers(O2nScanWorker scan, void *jobs[3]);
+
 #define O2N_SITE_SHIFT 28
 #define O2N_SITE_MASK ((1u << O2N_SITE_SHIFT) - 1)
 
 /* Only for a validated plan over the same unmodified text. */
 int o2n_rewrite_planned(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewriteStats *st,
                          const uint32_t *sites, size_t count, char *err, size_t errsz);
+
+/* Private prefix only. Sites are in increasing text order, as in the plan.
+ * Without a plan, count is text_words. No partition metadata is serialized. */
+int o2n_rewrite_partitioned(O2nRewriteTarget *t, const O2nRewriteOptions *opt,
+                            O2nRewriteStats *st, const uint32_t *sites, size_t count,
+                            char *err, size_t errsz);
 
 /* Pass 1: counts sites and patch words. Does not write. */
 void o2n_rewrite_scan(const uint32_t *text, size_t words, const O2nRewriteOptions *opt,

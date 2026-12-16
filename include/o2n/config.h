@@ -135,6 +135,7 @@ typedef struct {
        profile's (O2nGameInfo texture_size). */
     uint32_t texture_size;
     bool texture_size_set;
+    uint32_t vibration; /* on (0), half, low, soft, off */
     /* ram_compression = on|off: compress cold heap memory when the process
        runs short (o2n/zram.h). ram_compression_set: it came from the file
        (or the settings app); until then the profile's (O2nGameInfo). */
@@ -156,6 +157,8 @@ typedef struct {
        periodic frames. Each one stops the game for seconds while the files
        are written, so they are off unless turned on. */
     bool diagnostics;
+    bool selftest_cache; /* reuse successful GPU probes for this build */
+    bool docked_as_handheld; /* game-facing applet mode only */
     uint32_t diag_hold_frame; /* One-based window present, zero disables capture and hold. */
     bool diag_ui_dst_alpha_bypass;
     /* GPU time by draw: one frame in a few is timed draw by draw for the
@@ -326,9 +329,16 @@ enum {
     O2N_NVN_ASK_SPILL = 2,
     O2N_NVN_ASK_ALTERNATE = 3
 };
-enum { O2N_TILED_CACHE_OFF = 0, O2N_TILED_CACHE_ON = 1, O2N_TILED_CACHE_ALTERNATE = 2 };
+enum {
+    O2N_TILED_CACHE_OFF = 0,
+    O2N_TILED_CACHE_ON = 1,
+    O2N_TILED_CACHE_ALTERNATE = 2,
+    O2N_TILED_CACHE_MRT = 3
+};
 enum { O2N_CLEAR_SKIP_ON = 0, O2N_CLEAR_SKIP_OFF = 1, O2N_CLEAR_SKIP_ALTERNATE = 2 };
-enum { O2N_TARGET_BARRIER_ON = 0, O2N_TARGET_BARRIER_OFF = 1, O2N_TARGET_BARRIER_ALTERNATE = 2 };
+enum { O2N_TARGET_BARRIER_ON = 0, O2N_TARGET_BARRIER_OFF = 1, O2N_TARGET_BARRIER_ALTERNATE = 2,
+       O2N_TARGET_BARRIER_SMART = 3 };
+#define O2N_HALF_RATE_MAX 8u
 enum { O2N_SYNC_AHEAD_OFF = 0, O2N_SYNC_AHEAD_ON = 1, O2N_SYNC_AHEAD_ALTERNATE = 2 };
 enum { O2N_FRAME_AHEAD_OFF = 0, O2N_FRAME_AHEAD_ON = 1, O2N_FRAME_AHEAD_ALTERNATE = 2 };
 enum { O2N_RENDER_COND_ON = 0, O2N_RENDER_COND_OFF = 1, O2N_RENDER_COND_ALTERNATE = 2 };
@@ -344,7 +354,7 @@ enum { O2N_TS_NS = 0, O2N_TS_RAW = 1 };
    game, with the same bindings, built into the pack (or the fix pack) under
    its own key. Which shaders and what replaces them are per game (the
    profile); the mechanism is not. */
-#define O2N_SHADER_SWAP_MAX 256
+#define O2N_SHADER_SWAP_MAX 384
 typedef struct {
     uint64_t from, to;
     uint8_t option; /* index into option + 1; 0: always */
@@ -410,6 +420,8 @@ typedef struct {
     uint32_t memory_budget_mib;
     uint32_t memory_budget_shadow_mib;
     uint32_t memory_budget_bad_line;
+    bool gpu_cold;          /* opt in to cold texture backing reclaim */
+    bool memory_pack_early; /* start packing below 2048 MiB */
     uint32_t memory_pack_card_mib;   /* 0..1024, zero disables SD spill */
     uint32_t memory_pack_card_below; /* 0..512 MiB, default 128 */
     uint32_t memory_reserve_mib; /* 0..256, held only after the first frame */
@@ -429,6 +441,10 @@ typedef struct {
        game's heap when the runtime maps lazy memory for the GPU; a map that
        would cut into it is refused (what uses it reads the stand-in). */
     uint32_t map_headroom_mib;
+    /* gpu_map_buffer_headroom_mib (0..1024). Zero disables dedicated
+       256 KiB buffer grains after a failed window reclaim. */
+    uint32_t buffer_headroom_mib;
+    uint32_t buffer_headroom_bad_line;
     /* gpu_map_quick = off | on (default off): a GPU map of new lazy memory
        at most a quarter of map_headroom_mib that fits above the 4 MiB floor
        is made at once instead of after the service thread's pass and 100 ms
@@ -467,6 +483,8 @@ typedef struct {
     uint32_t diag_hold_frame;
     bool has_hold_frame;
     bool diag_ui_dst_alpha_bypass, has_ui_bypass;
+    bool disable_selftest_cache;
+    bool docked_as_handheld;
     bool diag_ui_bisect; /* Per-game only. Requires diagnostics. */
     uint32_t clocks_bad_line;
     /* RomFS paths left out of the served image (romfs_hide lines), for files
@@ -625,12 +643,12 @@ typedef struct {
        refuses. */
     uint32_t render_cond;
     uint32_t render_cond_bad_line;
-    /* gpu_tiled_cache = off | on | alternate: whether the game's
+    /* gpu_tiled_cache = off | on | alternate | mrt: whether the game's
        nvnCommandBufferSetTiledCacheAction calls reach the GPU's tiled cache
        (binning) (O2N_TILED_CACHE_*). off drops them, as deko3d never turns
        the tiled cache on. alternate switches with every frame pacing summary,
-       like gpu_barrier_l2. An invalid line sets tiled_cache_bad_line; the
-       boot refuses. */
+       like gpu_barrier_l2. mrt forces caching on eligible 2D multi-target
+       passes. An invalid line sets tiled_cache_bad_line and stops boot. */
     uint32_t tiled_cache;
     uint32_t tiled_cache_bad_line;
     /* gpu_cached_pools = uncached | cached: how the GPU memory blocks over
@@ -766,13 +784,15 @@ typedef struct {
        A bad value sets zcull_bad_line; the boot refuses. */
     uint32_t zcull;
     uint32_t zcull_bad_line;
-    /* gpu_target_barrier = on | off | alternate (O2N_TARGET_BARRIER_*; on,
+    /* gpu_target_barrier = on | off | alternate | smart (O2N_TARGET_BARRIER_*; on,
        the default, is 0): a barrier where the game drew and then binds other
        render targets with no barrier between (nvn_dk.c OP_RENDER_TARGETS).
        alternate switches it at every frame pacing summary. A bad value sets
        target_barrier_bad_line; the boot refuses. */
     uint32_t target_barrier;
     uint32_t target_barrier_bad_line;
+    uint32_t half_rate_n, half_rate_bad_line;
+    uint64_t half_rate_shader[O2N_HALF_RATE_MAX];
     /* gpu_l2_wait = off | barriers | lists: bit 1 SetReference before each
        L2 cache flush inside a list, as the Switch 1 driver sends it at a
        game barrier (deko3d sends the flush alone); bit 2 also at the end of
@@ -787,6 +807,8 @@ typedef struct {
        boot refuses. */
     uint32_t list_split_off;
     uint32_t list_split_bad_line;
+    /* Expose CPU pointers to clients that dereference buffer addresses. */
+    uint32_t mapped_buffers_on, mapped_buffers_bad_line;
     /* gpu_kick_split = on | off (default off): 1 on, the GPU driver gets a
        queue's command entries in parts of 512 (nvn_dk.c KICK_ENTRIES), not
        as libnx gathers them (up to 2040 at a time). A bad value sets

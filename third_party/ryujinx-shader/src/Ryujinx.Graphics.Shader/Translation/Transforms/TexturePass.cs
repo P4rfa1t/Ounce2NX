@@ -289,7 +289,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             // however some GPUs does support that.
             // For GPUs where it is not supported, we can replace the instruction with the following:
             // For texture*Offset, we replace it by texture*, and add the offset to the P coords.
-            // The offset can be calculated as offset / textureSize(lod), where lod = textureQueryLod(coords).
+            // Normalize with the explicit mip when present, otherwise use the implicit query.
             // For texelFetchOffset, we replace it by texelFetch and add the offset to the P coords directly.
             // For textureGatherOffset, we split the operation into up to 4 operations, one for each component
             // that is accessed, where each textureGather operation has a different offset for each pixel.
@@ -305,7 +305,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             // textureGatherOffsets takes constant offsets only, while one offset may come from a register.
             bool supportsRuntimeOffset = hasOffsets
                 ? gpuAccessor.QueryHostSupportsNonConstantTextureGatherOffsets()
-                : gpuAccessor.QueryHostSupportsNonConstantTextureOffset();
+                : (texOp.Flags & TextureFlags.Gather) != 0
+                    ? gpuAccessor.QueryHostSupportsNonConstantGatherOffset()
+                    : gpuAccessor.QueryHostSupportsNonConstantTextureOffset();
 
             bool hasInvalidOffset = needsOffsetsEmulation || ((hasOffset || hasOffsets) && !supportsRuntimeOffset);
 
@@ -379,12 +381,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 copyCount += coordsCount * 2;
             }
 
+            Operand explicitLod = null;
             if (isMultisample)
             {
                 copyCount++;
             }
             else if (hasLodLevel)
             {
+                explicitLod = texOp.GetSource(copyCount);
                 copyCount++;
             }
 
@@ -442,7 +446,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
 
             LinkedListNode<INode> oldNode = node;
 
-            if (isGather && hasOffsets && !needsOffsetsEmulation && gpuAccessor.QueryHostSupportsNonConstantTextureOffset())
+            if (isGather && hasOffsets && !needsOffsetsEmulation && gpuAccessor.QueryHostSupportsNonConstantGatherOffset())
             {
                 // Ounce2NX: per-texel offsets from registers on a host that takes one offset from a register: one gather
                 // per used component with that component's offset, its i0j0 texel (w) the result, which is how
@@ -477,7 +481,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                     node = node.List.AddBefore(node, newTexOp);
                 }
             }
-            else if (isGather && !isShadow && hasOffsets)
+            else if (isGather && hasOffsets)
             {
                 Operand[] newSources = new Operand[sources.Length];
 
@@ -548,7 +552,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 {
                     Operand[] texSizes = isGather
                         ? InsertTextureBaseSize(node, texOp, bindlessHandle, coordsCount)
-                        : InsertTextureLod(node, texOp, lodSources, bindlessHandle, coordsCount, stage);
+                        : InsertTextureLod(node, texOp, lodSources, bindlessHandle, coordsCount, stage, explicitLod);
 
                     for (int index = 0; index < coordsCount; index++)
                     {
@@ -640,13 +644,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             Operand[] lodSources,
             Operand bindlessHandle,
             int coordsCount,
-            ShaderStage stage)
+            ShaderStage stage,
+            Operand explicitLod)
         {
             Operand[] texSizes = new Operand[coordsCount];
 
             Operand lod;
 
-            if (stage == ShaderStage.Fragment)
+            if (explicitLod != null)
+            {
+                lod = explicitLod;
+            }
+            else if (stage == ShaderStage.Fragment)
             {
                 lod = Local();
 

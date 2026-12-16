@@ -64,6 +64,17 @@ class ShaderBuildTests(unittest.TestCase):
                 blob, skipped, drops = sp.entry(meta, module(stage))
                 self.assertEqual((blob[2:5], skipped, drops), (bytes(3), 0, 0))
 
+    def test_static_resource_ranges_must_resolve(self):
+        for kind, binding, bank, handle, length in (
+                ("images", 3, 24, 64, 1), ("images", 8, -1, 72, 1),
+                ("textures", 32, -1, 8, 1), ("textures", 31, -1, 8, 2),
+                ("textures", 0, 24, 64, 1)):
+            meta = {"key": "test", "stage": "cs", kind: [
+                {"binding": binding, "cbuf_slot": bank, "handle": handle, "array": length}]}
+            with self.subTest(kind=kind, binding=binding, bank=bank), self.assertRaisesRegex(
+                    ValueError, "shader test stage=cs: unresolved texture/image binding="):
+                sp.entry(meta, module("cs"))
+
     def test_unresolved_storage_aborts_pack_before_replacing_output(self):
         key = shader_key(17)
         with tempfile.TemporaryDirectory() as folder:
@@ -98,6 +109,135 @@ class ShaderBuildTests(unittest.TestCase):
         output = contextlib.redirect_stdout(io.StringIO())
         output.__enter__()
         self.addCleanup(output.__exit__, None, None, None)
+
+    def test_replace_file_retries_windows_locks(self):
+        dst = self.work / "shader.dksh"
+        dst.write_bytes(b"old")
+        src = Path(sb.temp_path(dst))
+        src.write_bytes(b"new")
+        replace = os.replace
+        errors = iter((5, 32, 33))
+
+        def locked(a, b):
+            code = next(errors, None)
+            if code is None:
+                return replace(a, b)
+            exc = PermissionError("busy")
+            exc.winerror = code
+            raise exc
+
+        with mock.patch.object(sb.os, "replace", side_effect=locked), \
+                mock.patch.object(sb.time, "sleep") as sleep:
+            sb.replace_file(src, dst)
+        self.assertEqual(sleep.call_args_list, [mock.call(t) for t in (0.01, 0.02, 0.04)])
+        self.assertEqual(dst.read_bytes(), b"new")
+        self.assertFalse(src.exists())
+
+    def test_replace_accepts_identical_winner_and_bounds_retries(self):
+        dst = self.work / "shader.dksh"
+        dst.write_bytes(b"new")
+        busy = PermissionError("busy")
+        busy.winerror = 5
+        with mock.patch.object(sb.os, "replace", side_effect=busy) as replace, \
+                mock.patch.object(sb.time, "sleep") as sleep:
+            with sb.atomic_output(dst, "wb") as f:
+                f.write(b"new")
+            sleep.assert_not_called()
+            replace.reset_mock()
+            with self.assertRaises(PermissionError), sb.atomic_output(dst, "wb") as f:
+                f.write(b"old")
+            self.assertEqual(replace.call_count, 12)
+            self.assertEqual(sleep.call_count, 11)
+        self.assertEqual(dst.read_bytes(), b"new")
+        self.assertEqual(list(self.work.glob("*.tmp")), [])
+
+    def test_duplicate_output_dispatched_once(self):
+        job = {"key": shader_key(1), "stage": "vs"}
+        self.glsl(job["key"], b"source")
+        _, run = self.compiler()
+        with run, mock.patch.object(sb, "link_or_copy", wraps=sb.link_or_copy) as publish:
+            sb.compile_all(self.opts, {}, [job, dict(job)])
+            publish.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "conflicting shader jobs"):
+            sb.compile_all(self.opts, {}, [job, dict(job, stage="ps")])
+
+    def test_unique_temps_and_failed_publish_cleanup(self):
+        dst = self.work / "shader.json"
+        with sb.atomic_output(dst) as outer:
+            outer.write("first")
+            with sb.atomic_output(dst) as inner:
+                self.assertNotEqual(outer.name, inner.name)
+                inner.write("second")
+            self.assertEqual(dst.read_text(), "second")
+        self.assertEqual(dst.read_text(), "first")
+        with mock.patch.object(sb.os, "replace", side_effect=PermissionError("permanent")), \
+                self.assertRaises(PermissionError):
+            sb.write_json(dst, {})
+        self.assertEqual(list(self.work.glob("*.tmp")), [])
+        self.assertEqual(dst.read_text(), "first")
+
+    def swap_profile(self):
+        profile = self.root / "game.ini"
+        profile.write_text(f"shader_swap = {shader_key(1)} {shader_key(2)}\n", encoding="utf-8")
+        return str(profile)
+
+    def test_swap_work_source_after_profile(self):
+        profile = self.swap_profile()
+        key = shader_key(2)
+        for base in (self.work, self.root):
+            source = base / "custom_shaders" / (key + ".glsl")
+            source.parent.mkdir()
+            source.touch()
+            self.assertEqual(sb.profile_swaps(profile, self.work), {key: ([shader_key(1)], str(source))})
+
+    def test_profile_maxregs_and_explicit_overrides(self):
+        profile = self.root / "profile"
+        profile.mkdir()
+        (profile / "profile.ini").write_text("# test\n", encoding="utf-8")
+        a, b, c = map(shader_key, (1, 2, 3))
+        (profile / "maxregs.txt").write_text(f"{a} 80\n{b} 96\n", encoding="utf-8")
+        first, last = self.root / "first.txt", self.root / "last.txt"
+        first.write_text(f"{b} 112\n{c} 96\n", encoding="utf-8")
+        last.write_text(f"{c} 80\n", encoding="utf-8")
+        args = ["--profile", str(profile), "--uam", __file__, "--xlate", __file__,
+                str(self.extract), str(self.work)]
+        self.assertEqual(sb.Opts(args.copy()).maxregs, {a: 80, b: 96})
+        opts = sb.Opts(["--maxregs", str(first), "--maxregs", str(last)] + args)
+        self.assertEqual(opts.maxregs, {a: 80, b: 112, c: 80})
+
+    def test_swap_from_fix_pack_survives_gui_rebuild(self):
+        profile = self.swap_profile()
+        key = shader_key(2)
+        fix = str(self.root / "shaders.fix.pack")
+        blob = sp.entry({"stage": "vs"}, module("vs"))[0]
+        sp.write_part(fix, [key, shader_key(3)], [blob, blob])
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            opts = sb.Opts(["--profile", profile, "--uam", profile, "--xlate", profile,
+                            str(self.extract), str(self.root / "build")])
+        self.assertEqual(opts.swaps, {})
+        self.assertEqual(opts.from_fix_pack, [key])
+        self.assertIn("1 shader_swap replacement(s) supplied by shaders.fix.pack", log.getvalue())
+        pack = str(self.root / "shaders.pack")
+        for k in (shader_key(1), key):
+            (self.work / (k + ".dksh")).write_bytes(module("vs"))
+            (self.work / (k + ".json")).write_text('{"stage":"vs"}', encoding="utf-8")
+        for flags in ([], ["--fix-pack"]):
+            args = ["o2n_shpack.py", *flags, "--swap-pack", opts.swap_pack, key, pack,
+                    f"{self.work}:{self.work}"]
+            with mock.patch.object(sys, "argv", args):
+                sp.main()
+            self.assertEqual(sp.read_pack(fix)[0], {key: blob})
+            self.assertNotIn(key, sp.read_pack(pack)[0])
+
+    def test_missing_swap_source_and_fix_key(self):
+        profile = self.swap_profile()
+        sp.write_part(str(self.work / "shaders.fix.pack"), [shader_key(3)],
+                      [sp.entry({"stage": "vs"}, module("vs"))[0]])
+        with self.assertRaises(SystemExit) as error:
+            sb.profile_swaps(profile, self.work)
+        source = self.root / "custom_shaders" / (shader_key(2) + ".glsl")
+        self.assertEqual(str(error.exception),
+                         f"o2n_shbuild: the profile's shader_swap replacement source(s) {source} are missing")
 
     def extraction_jobs(self, specs):
         part = self.extract / "parts" / "0.bin"
@@ -369,6 +509,59 @@ class ShaderBuildTests(unittest.TestCase):
             repair.assert_not_called()
             self.assertEqual(compiled, [])
 
+    def test_optimization_flags_separate_translator_cache_entries(self):
+        tool = self.root / "tool.exe"
+        tool.touch()
+        stamps = []
+        for flags in ([], ["--compute-cbuf-opt"], ["--packed-fp16"],
+                      ["--compute-cbuf-opt", "--packed-fp16"]):
+            opts = sb.Opts(["--no-profile", "--uam", str(tool), "--xlate", str(tool),
+                            *flags, str(self.extract), str(self.work)])
+            self.assertEqual(sb.translator_args(opts), [f for f in flags if f == "--packed-fp16"])
+            stamp = sb.translator_identity(opts)
+            self.assertFalse(any(sb.same_translator(old, stamp) for old in stamps))
+            stamps.append(stamp)
+
+    def test_compute_cbuf_selection_and_resume(self):
+        jobs = self.extraction_jobs([("cs", code, b"") for code in
+                                     (b"win", b"tie", b"fail", b"mutable")])
+        self.opts.compute_cbuf_opt = True
+
+        def emit(job, code, _c1, _host):
+            if job.get("ubo_table_cbuf"):
+                return {b"win": b"x", b"tie": b"abc", b"fail": b"error"}[code]
+            return code
+
+        def build(stage, dst, data, _cap):
+            if data == b"error":
+                return 1, "error: rejected"
+            Path(dst).write_bytes(module(stage, data))
+            return 0, ""
+
+        called, translate = self.translator(emit)
+        compiled, uam = self.compiler(build)
+        comp, fails = {}, {}
+        with translate, uam, mock.patch.object(sb, "tool_hashes", return_value=self.opts.tools):
+            sb.translate(self.opts, jobs, fails)
+            sb.compile_all(self.opts, comp, jobs)
+            for job in jobs[:3]:
+                meta = self.work / "glsl" / (job["key"] + ".json")
+                meta.write_text(json.dumps(dict(json.loads(meta.read_text()), ubo_table_candidate=True)))
+            candidates = list(sb.compute_candidates(self.opts, jobs, comp, fails))
+            self.assertEqual(len(candidates), 3)
+            self.assertTrue(all("ubo_table_cbuf" not in j for j in jobs))
+            winner = jobs[0]["key"]
+            for _ in range(2):
+                picked = sb.second_version(self.opts, candidates, comp, fails, set(), cbuf=True)
+                self.assertEqual(picked, {winner: "fewer instructions"})
+            self.assertFalse(fails)
+            self.assertEqual(len(called), 7)
+            self.assertEqual(len(compiled), 7)
+            self.assertEqual((self.work / "cbuf" / "pick" / (winner + ".dksh")).read_bytes(),
+                             module("cs", b"x"))
+            self.assertEqual((self.work / "dksh" / (winner + ".dksh")).read_bytes(),
+                             module("cs", b"win"))
+
     def test_best_of_two_deduplicates_per_variant_and_resumes(self):
         jobs = self.extraction_jobs([("vs", b"same", b"")] * 2)
         self.opts.second = True
@@ -545,7 +738,6 @@ class ShaderBuildTests(unittest.TestCase):
         lines = [line for line in output.getvalue().splitlines()
                  if line.startswith("o2n_shbuild: compiled ")]
         self.assertEqual(lines, [
-            "o2n_shbuild: compiled 0 of 6",
             "o2n_shbuild: compiled 1 of 6",
             "o2n_shbuild: compiled 2 of 6",
             "o2n_shbuild: compiled 3 of 6",
@@ -636,6 +828,7 @@ class ShaderBuildTests(unittest.TestCase):
             self.assertLessEqual(estimates[-1], 1792 << 20)
             if stage in ("ps", "cs"):
                 self.assertGreaterEqual(estimates[-1], 1638 << 20)
+        self.assertGreaterEqual(sb.compile_memory(768 << 10, "cs"), 600 << 20)
         self.assertGreater(sb.compile_memory(64 << 10, "ps"), sb.compile_memory(64 << 10, "vs"))
         self.assertGreaterEqual(sb.compile_memory(int(1.9 * (1 << 20)), "ps"), 1434 << 20)
 
@@ -715,7 +908,7 @@ class ShaderBuildTests(unittest.TestCase):
         c.batch_supported = True
         tmp = self.work / "tmp"
         tmp.mkdir(exist_ok=True)
-        module_path = tmp / "shader.dksh"
+        modules = []
         calls = []
         unlink = os.unlink
 
@@ -723,8 +916,9 @@ class ShaderBuildTests(unittest.TestCase):
             calls.append(Path(path))
             unlink(path)
 
-        def exchange(*args, **kwargs):
-            module_path.write_bytes(b"ok")
+        def exchange(chunks, *args, **kwargs):
+            modules.append(Path(os.fsdecode(chunks[1])))
+            modules[-1].write_bytes(b"ok")
             return b"OK 2", ""
 
         worker = mock.Mock(exchange=exchange)
@@ -732,10 +926,10 @@ class ShaderBuildTests(unittest.TestCase):
         with contextlib.closing(c), mock.patch.object(sb.os, "unlink", side_effect=record):
             c._compile("shader", "vs", self.work / "out.dksh", self.work / "out.json",
                        "digest", b"glsl", 0)
-        self.assertEqual([path for path in calls if path.parent == tmp], [module_path])
+        self.assertEqual([path for path in calls if path.parent == tmp], modules)
         self.assertEqual((self.work / "out.dksh").read_bytes(), b"ok")
 
-    def test_lpt_stage_size_and_cached_seconds(self):
+    def test_lpt_stage_size_and_cached_jobs_bypass_admission(self):
         self.opts.j = 1
         jobs = []
         for i, (stage, kib) in enumerate((("vs", 250), ("ps", 320), ("cs", 300), ("ps", 400))):
@@ -749,20 +943,14 @@ class ShaderBuildTests(unittest.TestCase):
             sb.compile_all(self.opts, {}, jobs)
         self.assertEqual([len(data) >> 10 for _, data, _ in called], [300, 400, 320, 250])
         self.assertIn("peak workers 1, memory waits 0", output.getvalue())
-        for path in (self.work / "comp" / "by-source").glob("*.json"):
-            memo = json.loads(path.read_bytes())
-            memo["secs"] = 50 if memo["stage"] == "ps" else 1
-            path.write_text(json.dumps(memo), encoding="utf8")
-        order = []
-        compile_group = sb.Compiler.compile
-
-        def record(compiler, signature, group):
-            order.append(signature[1])
-            return compile_group(compiler, signature, group)
-
-        with mock.patch.object(sb.Compiler, "compile", record):
-            sb.compile_all(self.opts, {}, jobs)
-        self.assertEqual(order, ["ps", "ps", "cs", "vs"])
+        output = io.StringIO()
+        with mock.patch.object(sb, "free_memory", side_effect=AssertionError("cache hit admitted")), \
+                mock.patch.object(sb.Compiler, "_compile", side_effect=AssertionError("cache miss")), \
+                contextlib.redirect_stdout(output):
+            comp = {}
+            sb.compile_all(self.opts, comp, jobs)
+        self.assertEqual(len(comp), 4)
+        self.assertIn("fresh 0, reused 4, failed 0", output.getvalue())
 
     def test_scheduler_backfills_and_reserves_memory_for_waiting_job(self):
         started = {name: threading.Event() for name in ("first", "waiting", "small")}

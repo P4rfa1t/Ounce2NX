@@ -19,6 +19,7 @@ typedef struct {
     uint64_t size;   /* image + BSS, page aligned */
     uint64_t patch_words; /* rewrite scan budget */
     uint32_t patch_area;
+    bool partitioned; /* validate individual ranges during emission */
 } O2nModuleLayout;
 
 typedef struct {
@@ -41,3 +42,7 @@ void o2n_layout_add(O2nArenaLayout *l, const char *name, const O2nNsoHeader *hdr
  * module bytes can move to the returned offsets in reverse module order.
  * Returns false if an individual text segment cannot reach its area. */
 bool o2n_layout_finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words);
+
+/* Boot can defer the reach proof for a private prefix to the partitioned
+ * emitter. Callers without access to the text must use the strict API. */
+bool o2n_layout_plan(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words);

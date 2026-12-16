@@ -3,6 +3,7 @@
 #include <switch.h>
 
 #include <dirent.h>
+#include <lz4.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,10 +33,15 @@ static O2nRovl *g_ovl;
 static FsFile *g_part_files;
 static O2nRomfsHandle *g_part_handles;
 static uint64_t *g_part_sizes;
-static O2nRomfsImgManifest g_img_manifest;
+typedef struct {
+    O2nRomfsReader reader;
+    O2nRomfsHandle handle, handles[O2N_ROMFS_MAX_PARTS];
+    FsFile chunks[O2N_ROMFS_MAX_PARTS];
+} PackedImage;
+
+static PackedImage g_base, g_delta;
+static O2nRomfsView g_view;
 static O2nRomfsImgHeader g_img_header;
-static O2nRomfsHandle g_img_handle, g_img_handles[O2N_ROMFS_MAX_PARTS];
-static FsFile g_img_chunks[O2N_ROMFS_MAX_PARTS];
 /* Files opened when first read (o2n/romfs_io.h): their state, and the card
    path of the romfs folder. */
 static O2nRomfsLazy *g_lazy;
@@ -344,20 +350,54 @@ static bool open_parts(FsFileSystem *sd, const char *path, const Walk *w, uint32
 }
 
 /* Launcher only. The game reads these same objects through raw IPC. */
-static bool image_read(void *ctx, uint64_t off, void *dst, size_t size)
+/* The SVC trampoline keeps the guest SIMD registers live. liblz4 and its
+   copy helpers may use any of them, including the upper halves of v8-v15.
+   Keep the entire call inside the wrapper, outside compiler register use. */
+#ifdef __aarch64__
+extern int o2n_romfs_decode(const char *, char *, int, int);
+__asm__(
+    ".pushsection .text.o2n_romfs_decode, \"ax\", %progbits\n"
+    ".balign 4\n"
+    ".type o2n_romfs_decode, %function\n"
+    "o2n_romfs_decode:\n"
+    "sub sp, sp, #544\n"
+    "mrs x9, fpsr\n"
+    "mrs x10, fpcr\n"
+    "stp x9, x10, [sp, #0]\n"
+    "stp x18, x30, [sp, #16]\n"
+    ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+    "str q\\n, [sp, #(32 + 16 * \\n)]\n"
+    ".endr\n"
+    "bl LZ4_decompress_safe\n"
+    ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+    "ldr q\\n, [sp, #(32 + 16 * \\n)]\n"
+    ".endr\n"
+    "ldp x18, x30, [sp, #16]\n"
+    "ldp x9, x10, [sp, #0]\n"
+    "msr fpsr, x9\n"
+    "msr fpcr, x10\n"
+    "add sp, sp, #544\n"
+    "ret\n"
+    ".popsection\n");
+#else
+#define o2n_romfs_decode LZ4_decompress_safe
+#endif
+
+static bool chunk_read(void *ctx, uint64_t off, void *dst, size_t size)
 {
-    (void)ctx;
+    PackedImage *img = ctx;
+    const O2nRomfsImgManifest *m = &img->reader.manifest;
     uint8_t *buf = (uint8_t *)dst;
     while (size) {
         uint32_t k;
         uint64_t in, left;
-        if (!o2n_romfs_part_at(g_img_manifest.chunk_sizes, g_img_manifest.chunks, off,
+        if (!o2n_romfs_part_at(m->chunk_sizes, m->chunks, off,
                                &k, &in, &left)) {
             return false;
         }
         size_t n = left < size ? (size_t)left : size;
         u64 got = 0;
-        Result rc = fsFileRead(&g_img_chunks[k], (s64)in, buf, n, FsReadOption_None, &got);
+        Result rc = fsFileRead(&img->chunks[k], (s64)in, buf, n, FsReadOption_None, &got);
         if (R_FAILED(rc) || got != n) {
             return false;
         }
@@ -368,36 +408,53 @@ static bool image_read(void *ctx, uint64_t off, void *dst, size_t size)
     return true;
 }
 
-static bool start_image(const char *dir, const char *card_dir)
+static size_t read_manifest(const char *path, char *text, size_t cap)
 {
-    char path[O2N_PATH_MAX];
-    char text[O2N_ROMFS_IMG_MANIFEST_MAX + 1];
-    FILE *f = o2n_path_join(path, sizeof(path), dir, O2N_ROMFS_IMG_MANIFEST)
-                  ? fopen(path, "rb") : NULL;
-    size_t n = f ? fread(text, 1, sizeof(text), f) : 0;
-    bool ok = f && !ferror(f) && feof(f);
-    if (f) {
-        fclose(f);
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return 0;
     }
-    if (!ok || !o2n_romfs_img_manifest_parse(text, n, &g_img_manifest)) {
-        O2N_ERR("romfs: %s/%s missing or invalid; packed image not served",
-                dir, O2N_ROMFS_IMG_MANIFEST);
+    size_t n = fread(text, 1, cap, f);
+    bool ok = !ferror(f) && feof(f);
+    fclose(f);
+    return ok ? n : 0;
+}
+
+static bool load_manifest(PackedImage *img, const char *dir)
+{
+    char path[O2N_PATH_MAX], text[O2N_ROMFS_IMG_MANIFEST_MAX + 1];
+    if (!o2n_path_join(path, sizeof(path), dir, O2N_ROMFS_IMG_MANIFEST)) {
         return false;
     }
+    size_t n = read_manifest(path, text, sizeof(text));
+    return n && o2n_romfs_img_manifest_parse(text, n, &img->reader.manifest);
+}
+
+static void close_chunks(PackedImage *img, uint32_t opened)
+{
+    while (opened) {
+        fsFileClose(&img->chunks[--opened]);
+    }
+    o2n_romfs_reader_close(&img->reader);
+}
+
+static bool open_image(PackedImage *img, const char *card_dir)
+{
+    O2nRomfsImgManifest *m = &img->reader.manifest;
     FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
     if (!sd) {
         O2N_ERR("romfs: no SD card file system; packed image not served");
         return false;
     }
     uint32_t opened = 0, k;
-    for (k = 0; k < g_img_manifest.chunks; k++) {
+    for (k = 0; k < m->chunks; k++) {
         char name[32], chunk[FS_MAX_PATH];
-        snprintf(name, sizeof(name), "%s.%03u", g_img_manifest.id, k);
+        snprintf(name, sizeof(name), "%s.%03u", m->id, k);
         if (!o2n_path_join(chunk, sizeof(chunk), card_dir, name)) {
             O2N_ERR("romfs: packed image path too long for chunk %s", name);
             break;
         }
-        FsFile *file = &g_img_chunks[k];
+        FsFile *file = &img->chunks[k];
         Result rc = fsFsOpenFile(sd, chunk, FsOpenMode_Read, file);
         if (R_FAILED(rc)) {
             O2N_ERR("romfs: open packed image chunk %s: 0x%x", chunk, rc);
@@ -406,35 +463,97 @@ static bool start_image(const char *dir, const char *card_dir)
         opened++;
         s64 size = 0;
         rc = fsFileGetSize(file, &size);
-        if (R_FAILED(rc) || size < 0 || (uint64_t)size != g_img_manifest.chunk_sizes[k]) {
+        if (R_FAILED(rc) || size < 0 || (uint64_t)size != m->chunk_sizes[k]) {
             O2N_ERR("romfs: packed image chunk %s: expected %lu bytes, got %ld (result 0x%x)",
-                    chunk, (unsigned long)g_img_manifest.chunk_sizes[k], (long)size, rc);
+                    chunk, (unsigned long)m->chunk_sizes[k], (long)size, rc);
             break;
         }
-        g_img_handles[k].session = file->s.session;
-        g_img_handles[k].object = file->s.object_id;
+        img->handles[k].session = file->s.session;
+        img->handles[k].object = file->s.object_id;
     }
-    if (k == g_img_manifest.chunks) {
-        uint8_t hdr[O2N_ROMFS_HEADER_SIZE];
-        if (image_read(NULL, 0, hdr, sizeof(hdr)) &&
-            o2n_romfs_img_header_parse(hdr, g_img_manifest.total_size, &g_img_header)) {
-            g_img_handle = (O2nRomfsHandle){g_img_handles[0].session, g_img_handles[0].object,
-                                           g_img_manifest.chunks, g_img_handles,
-                                           g_img_manifest.chunk_sizes, 0};
-            o2n_romfs_io_init_image(&g_img_handle, g_img_manifest.total_size);
-            g_storage.size = g_img_manifest.total_size;
-            g_storage.read = o2n_romfs_io_read;
-            o2n_ipc_set_rom_storage(&g_storage);
-            O2N_INFO("romfs: packed image %s, %u chunks, %lu bytes", g_img_manifest.id,
-                     g_img_manifest.chunks, (unsigned long)g_img_manifest.total_size);
-            return true;
-        }
-        O2N_ERR("romfs: invalid header for packed image %s", g_img_manifest.id);
+    if (k == m->chunks &&
+        o2n_romfs_reader_open(&img->reader, chunk_read, img, o2n_romfs_decode)) {
+        img->handle = (O2nRomfsHandle){img->handles[0].session, img->handles[0].object,
+                                       m->chunks, img->handles, m->chunk_sizes, 0};
+        return true;
     }
-    while (opened) {
-        fsFileClose(&g_img_chunks[--opened]);
-    }
+    O2N_ERR("romfs: cannot load chunks, block table or header for %s", m->id);
+    close_chunks(img, opened);
     return false;
+}
+
+static void try_delta(const char *dir)
+{
+    char path[O2N_PATH_MAX], descriptor[256];
+    size_t parent = strlen(dir) - strlen(O2N_ROMFS_IMG_DIR);
+    if (parent + sizeof(O2N_ROMFS_DELTA_MANIFEST) > sizeof(path) ||
+        parent + sizeof(O2N_ROMFS_DELTA_DIR) > sizeof(path)) {
+        return;
+    }
+    memcpy(path, dir, parent);
+    memcpy(path + parent, O2N_ROMFS_DELTA_MANIFEST, sizeof(O2N_ROMFS_DELTA_MANIFEST));
+    size_t n = read_manifest(path, descriptor, sizeof(descriptor));
+    if (!n) {
+        return;
+    }
+    memcpy(path + parent, O2N_ROMFS_DELTA_DIR, sizeof(O2N_ROMFS_DELTA_DIR));
+    const char *base = g_base.reader.manifest.id;
+    const O2nRomfsImgManifest *m = &g_delta.reader.manifest;
+    if (!load_manifest(&g_delta, path) || !o2n_romfs_delta_matches(descriptor, n, base, m->id)) {
+        O2N_ERR("romfs: warning: invalid overlay or base_id/id mismatch (active base %s), "
+                "ignoring overlay", base);
+        return;
+    }
+    if (!open_image(&g_delta, path + strlen("sdmc:"))) {
+        return;
+    }
+    O2nRomfsView merged;
+    if (!o2n_romfs_merge(&merged, &g_base.reader, &g_delta.reader)) {
+        O2N_ERR("romfs: cannot merge overlay %s, ignoring it", m->id);
+        close_chunks(&g_delta, m->chunks);
+        return;
+    }
+    if (!o2n_romfs_img_header_parse(merged.header, merged.size, &g_img_header)) {
+        O2N_ERR("romfs: invalid merged header, ignoring overlay %s", m->id);
+        free(merged.meta);
+        close_chunks(&g_delta, m->chunks);
+        return;
+    }
+    g_view = merged;
+    O2N_INFO("romfs: mounted overlay %s over %s", m->id, base);
+}
+
+static uint8_t *extra_scratch(const O2nRomfsReader *reader)
+{
+    uint32_t block = reader ? reader->manifest.block_size : 0;
+    return block && block <= (256u << 10) ? malloc(O2N_ROMFS_SCRATCH(block)) : NULL;
+}
+
+static bool start_image(const char *dir, const char *card_dir)
+{
+    if (!load_manifest(&g_base, dir)) {
+        O2N_ERR("romfs: %s/%s missing or invalid", dir, O2N_ROMFS_IMG_MANIFEST);
+        return false;
+    }
+    if (!open_image(&g_base, card_dir)) {
+        return false;
+    }
+    const O2nRomfsImgManifest *m = &g_base.reader.manifest;
+    g_img_header = g_base.reader.header;
+    g_view = (O2nRomfsView){.base = &g_base.reader, .size = m->total_size};
+    try_delta(dir);
+    if (m->block_size || g_view.delta) {
+        o2n_romfs_io_init_view(&g_view, &g_base.handle, &g_delta.handle,
+                               extra_scratch(g_view.base), extra_scratch(g_view.delta));
+    } else {
+        o2n_romfs_io_init_image(&g_base.handle, m->total_size);
+    }
+    g_storage.size = g_view.size;
+    g_storage.read = o2n_romfs_io_read;
+    o2n_ipc_set_rom_storage(&g_storage);
+    O2N_INFO("romfs: packed image %s, %u chunks, %lu logical bytes", m->id,
+             m->chunks, (unsigned long)g_view.size);
+    return true;
 }
 
 /* Whether rel, or a folder above it, is left out by romfs_hide (a packed
@@ -847,7 +966,7 @@ static bool overlay_check(const O2nRovlEntry *r, uint32_t e, uint8_t *buf)
 static bool image_overlay(const O2nRovlEntry *r, uint8_t *buf, uint64_t *off)
 {
     uint64_t data, size;
-    if (!o2n_romfs_img_find(&g_img_header, image_read, NULL, r->path, &data, &size) ||
+    if (!o2n_romfs_img_find(&g_img_header, o2n_romfs_view_read, &g_view, r->path, &data, &size) ||
         size != r->file_size) {
         O2N_ERR("romfs: %s: %s missing or wrong size in the packed image; range left out",
                 O2N_ROVL_NAME, r->path);
@@ -855,7 +974,8 @@ static bool image_overlay(const O2nRovlEntry *r, uint8_t *buf, uint64_t *off)
     }
     *off = g_img_header.data_off + data + r->offset;
     size_t n = r->length < O2N_ROVL_CHECK ? (size_t)r->length : O2N_ROVL_CHECK;
-    if (!image_read(NULL, *off, buf, n) || o2n_fnv64(O2N_FNV64_INIT, buf, n) != r->check) {
+    if (!o2n_romfs_view_read(&g_view, *off, buf, n) ||
+        o2n_fnv64(O2N_FNV64_INIT, buf, n) != r->check) {
         O2N_ERR("romfs: %s: the bytes of %s at +0x%lx differ; range left out",
                 O2N_ROVL_NAME, r->path, (unsigned long)r->offset);
         return false;
@@ -866,7 +986,7 @@ static bool image_overlay(const O2nRovlEntry *r, uint8_t *buf, uint64_t *off)
 void o2n_romfs_overlay_start(const char *path)
 {
     const char *dev = "sdmc:";
-    bool packed = g_img_handle.nparts != 0;
+    bool packed = g_base.handle.nparts != 0;
     if ((!packed && (!g_handles || !g_names)) || strncmp(path, dev, strlen(dev)) != 0) {
         return;
     }

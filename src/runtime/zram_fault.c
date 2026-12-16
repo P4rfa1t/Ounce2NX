@@ -14,11 +14,13 @@ uint16_t o2n_zram_seconds(void)
     return armGetSystemTick() / 19200000ull;
 }
 
-static uint32_t restore(uint64_t a, bool fault)
+_Static_assert(offsetof(O2nCommit, zrec) == 4296, "lazy dispatch offset");
+
+static uint32_t restore(uint64_t a, bool fault, bool lazy)
 {
     /* Publish before the reserve check and before stopping any peers.
        fault_wait / aside_map and gb_ahead retry after dropping phys_owner. */
-    if (o2n_zram_card_request(&g_o2n_zram, a)) {
+    if (!lazy && o2n_zram_card_request(&g_o2n_zram, a)) {
         __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
         return O2N_COMMIT_RC_LIMIT;
     }
@@ -43,8 +45,11 @@ static uint32_t restore(uint64_t a, bool fault)
     for (uint32_t i = 0; ok && i < count; i++) {
         ok = handles[i] == again[i];
     }
-    uint32_t rc = ok ? o2n_zram_restore(&g_o2n_zram, a, o2n_zram_seconds(), fault)
-                     : O2N_COMMIT_RC_LIMIT;
+    uint32_t rc = O2N_COMMIT_RC_LIMIT;
+    if (ok) {
+        rc = lazy ? o2n_lzram_resume(a)
+                  : o2n_zram_restore(&g_o2n_zram, a, o2n_zram_seconds(), fault);
+    }
     while (n) {
         svcSetThreadActivity(stopped[--n], ThreadActivity_Runnable);
     }
@@ -52,10 +57,15 @@ static uint32_t restore(uint64_t a, bool fault)
     return rc;
 }
 
+static uint32_t restore_physical(uint64_t a, bool fault)
+{
+    return restore(a, fault, false);
+}
+
 static uint32_t fault_map(uint64_t a)
 {
     if (o2n_zram_out(&g_o2n_zram, a)) {
-        return restore(a, true);
+        return restore_physical(a, true);
     }
     uint32_t rc = svcMapPhysicalMemory((void *)(uintptr_t)a, O2N_GB_CHUNK);
     if (o2n_commit_rc_waits(rc) && g_o2n_zram.spares) {
@@ -83,6 +93,9 @@ static uint32_t aside_map(uint64_t far, uint64_t tls)
     O2nCommit *c = &g_o2n_commit;
     if (far - c->base < __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE)) {
         uint64_t idx = (far - c->base) >> c->shift;
+        if (o2n_commit_zrec(c, idx)) {
+            return restore(idx, true, true);
+        }
         uint32_t rc = c->map(c->base + (idx << c->shift), 1ull << c->shift);
         if (!rc && o2n_commit_mark(c, idx)) {
             __atomic_add_fetch(&c->faults, 1, __ATOMIC_RELAXED);
@@ -165,5 +178,5 @@ bool o2n_commit_aside_fault(uint64_t far, uint32_t reason)
 
 uint32_t o2n_zram_materialize(uint64_t addr, uint64_t size)
 {
-    return o2n_zram_back(&g_o2n_zram, &g_o2n_gb, addr, size, restore);
+    return o2n_zram_back(&g_o2n_zram, &g_o2n_gb, addr, size, restore_physical);
 }

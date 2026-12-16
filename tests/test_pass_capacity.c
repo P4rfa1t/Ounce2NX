@@ -7,7 +7,7 @@ int main(void)
     static O2nPassTable t;
     uint16_t order[O2N_PT_SHAPES];
     o2n_pt_init(&t);
-    for (uint32_t i = 2; i < O2N_PT_SHAPES; i++) {
+    for (uint32_t i = O2N_PT_FIRST; i < O2N_PT_SHAPES; i++) {
         O2nPassShape shape = {.cs = i};
         assert(o2n_pt_find(&t, &shape, 1, 0) == i);
     }
@@ -21,5 +21,46 @@ int main(void)
     assert(o2n_pt_order(&t, order, O2N_PT_SHAPES) == 3);
     assert(order[0] == 513 && order[1] == 256 && order[2] == 255);
     assert(t.e[513].ticks == 30 && !t.e[1].ticks);
+    O2nPassReport m[] = {{0, 10}, {0, 12}, {0, 14}, {0, 0}};
+    uint16_t pass[] = {513, 513};
+    bool copy[] = {true, false};
+    assert(!o2n_pt_runs(&t, m, pass, copy, 2));
+    m[3].ts = 19;
+    m[2].ts = 11;
+    assert(!o2n_pt_runs(&t, m, pass, copy, 2));
+    assert(!t.e[513].copy_ticks && !t.e[513].draw_ticks);
+    m[2].ts = 14;
+    assert(o2n_pt_runs(&t, m, pass, copy, 2));
+    assert(t.e[513].copy_ticks == 2 && t.e[513].draw_ticks == 5 && t.e[513].ticks == 30);
+    o2n_pt_reset(&t);
+    assert(!t.e[513].copy_ticks && !t.e[513].draw_ticks);
+    o2n_pt_init(&t);
+    O2nPassShape shape = {.w = 100, .h = 100, .ncolor = 1};
+    uint32_t a = o2n_pt_find(&t, &shape, 1, 0);
+    shape.w = shape.h = 120;
+    uint32_t b = o2n_pt_find(&t, &shape, 1, 0);
+    assert(a != b);
+    assert(o2n_pt_find(&t, &shape, 2, 0) == b);
+    assert(o2n_pt_bytes(960, 540, 1, 1, 1, 2) == 1036800);
+    assert(o2n_pt_bytes(9, 7, 3, 4, 4, 16) == 288);
+    assert(!o2n_pt_bytes(9, 7, 3, 0, 4, 16));
+    t.e[a].copy_bytes = UINT64_C(1) << 33;
+    t.e[b].copy_bytes = 8;
+    t.e[a].copy_count[O2N_PT_CE] = 2;
+    t.e[b].copy_count[O2N_PT_CE] = 1;
+    t.e[a].copy_count[O2N_PT_JOINED] = 1;
+    t.e[a].copy_ticks = 10;
+    t.e[a].copy_pre = 3;
+    t.e[a].copy_post = 2;
+    t.e[b].copy_ticks = 20;
+    t.e[b].copy_pre = 1;
+    t.e[b].copy_post = 4;
+    assert(o2n_pt_merge_sizes(&t, 2) == 1);
+    assert(t.e[b].copy_bytes == (UINT64_C(1) << 33) + 8);
+    assert(t.e[b].copy_count[O2N_PT_CE] == 3 && t.e[b].copy_count[O2N_PT_JOINED] == 1);
+    assert(t.e[b].copy_ticks == 30 && t.e[b].copy_pre == 4 && t.e[b].copy_post == 6);
+    o2n_pt_reset(&t);
+    assert(!t.e[b].copy_bytes && !t.e[b].copy_count[O2N_PT_CE]);
+    assert(!t.e[b].copy_ticks && !t.e[b].copy_pre && !t.e[b].copy_post);
     return 0;
 }

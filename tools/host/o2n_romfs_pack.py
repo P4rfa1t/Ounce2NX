@@ -2,9 +2,11 @@
 """Build a split Horizon RomFS image or an indexed SD card pack (--pack)."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
+import functools
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -41,12 +43,19 @@ class Manifest:
     chunk_size: int
     sizes: tuple
 
+    block_size: int = 0
+    table_offset: int = 0
+
     def chunks(self):
         return ((f"{self.id}.{i:03d}", size) for i, size in enumerate(self.sizes))
 
     def encode(self):
         lines = [f"format = {FORMAT}", f"id = {self.id}", f"total_size = {self.total_size}",
                  f"chunk_size = {self.chunk_size}", f"chunks = {len(self.sizes)}"]
+        if self.block_size:
+            lines[0] = "format = o2n-romfs-img-v2"
+            lines.extend(("compression = lz4", f"block_size = {self.block_size}",
+                          f"table_offset = {self.table_offset}"))
         lines.extend(f"chunk_{i} = {size}" for i, size in enumerate(self.sizes))
         return ("\n".join(lines) + "\n").encode("ascii")
 
@@ -71,7 +80,8 @@ def parse_manifest(data):
             raise ValueError(f"invalid RomFS image manifest {key}")
         return int(value)
 
-    if values.pop("format", "") != FORMAT:
+    version = values.pop("format", "")
+    if version not in (FORMAT, "o2n-romfs-img-v2"):
         raise ValueError("unknown RomFS image manifest format")
     image_id = values.pop("id", "")
     if not re.fullmatch(r"[0-9a-f]{16}", image_id):
@@ -79,9 +89,16 @@ def parse_manifest(data):
     total = number("total_size", (1 << 64) - 1)
     chunk_size = number("chunk_size", MAX_CHUNK_SIZE)
     sizes = tuple(number(f"chunk_{i}", chunk_size) for i in range(number("chunks", MAX_CHUNKS)))
-    if values or sum(sizes) != total:
+    stored, block, table = total, 0, 0
+    if version != FORMAT:
+        block = number("block_size", BLOCK)
+        table = number("table_offset", (1 << 64) - 1)
+        if values.pop("compression", "") != "lz4" or not valid_block(block) or table > total:
+            raise ValueError("invalid v2 compression")
+        stored = table + ((total + block - 1) // block) * RECORD_V2.size
+    if values or sum(sizes) != stored:
         raise ValueError("RomFS image manifest keys or total size do not match the chunks")
-    return Manifest(image_id, total, chunk_size, sizes)
+    return Manifest(image_id, total, chunk_size, sizes, block, table)
 
 
 def _align(n, alignment):
@@ -249,6 +266,8 @@ class _ChunkWriter:
             inner = self.offset % self.chunk_size
             if not inner:
                 self.close()
+                if len(self.paths) >= MAX_CHUNKS:
+                    raise ValueError("too many physical RomFS chunks")
                 path = self.out / f"{self.id}.{len(self.paths):03d}"
                 self.stream = path.open("xb")
                 self.paths.append(path)
@@ -294,21 +313,193 @@ def _matches_cache(out, manifest, fingerprint):
         return False
 
 
-def _build(files, out, chunk_size, layout, fingerprint, report):
+# v2 concatenates physical chunks, then addresses the logical Horizon image
+# in independent blocks. Payloads start at byte zero. At table_offset are
+# ceil(total_size/block_size) little-endian <QII> records (physical offset,
+# stored length, decoded length). Equal lengths mean raw, otherwise raw LZ4
+# block syntax without a size prefix. No padding, frame or per-block header.
+RECORD_V2 = struct.Struct("<QII")
+
+
+def valid_block(size):
+    return 4096 <= size <= BLOCK and size & (size - 1) == 0
+
+
+@functools.lru_cache(maxsize=1)
+def _lz4():
+    try:
+        import lz4.block
+        return lz4.block
+    except ImportError:
+        import ctypes as c
+        import ctypes.util
+        name = ctypes.util.find_library("lz4") or ctypes.util.find_library("liblz4")
+        if not name:
+            raise ValueError("install Python lz4 or put liblz4 on PATH") from None
+        lib = c.CDLL(name)
+        for fn in (lib.LZ4_compress_default, lib.LZ4_decompress_safe):
+            fn.argtypes = (c.c_char_p, c.c_char_p, c.c_int, c.c_int)
+            fn.restype = c.c_int
+
+        class Native:
+            @staticmethod
+            def compress(data, store_size=False):
+                buf = c.create_string_buffer(lib.LZ4_compressBound(len(data)))
+                n = lib.LZ4_compress_default(data, buf, len(data), len(buf))
+                return buf[:n] if n else data
+
+            @staticmethod
+            def decompress(data, uncompressed_size):
+                buf = c.create_string_buffer(uncompressed_size)
+                if lib.LZ4_decompress_safe(data, buf, len(data), len(buf)) != len(buf):
+                    raise ValueError("invalid LZ4 block")
+                return buf.raw
+
+        return Native
+
+
+class _Compressed:
+    def __init__(self, sink, size):
+        self.sink, self.size, self.offset = sink, size, 0
+        self.pending, self.table = bytearray(), bytearray()
+
+    def flush_block(self):
+        raw = bytes(self.pending)
+        packed = _lz4().compress(raw, store_size=False)
+        if len(packed) >= len(raw) - 64:
+            packed = raw
+        self.table.extend(RECORD_V2.pack(self.sink.offset, len(packed), len(raw)))
+        self.sink.write(packed)
+        self.pending.clear()
+
+    def write(self, data):
+        self.offset += len(data)
+        view = memoryview(data)
+        while view:
+            n = min(self.size - len(self.pending), len(view))
+            self.pending.extend(view[:n])
+            view = view[n:]
+            if len(self.pending) == self.size:
+                self.flush_block()
+
+    def finish(self):
+        if self.pending:
+            self.flush_block()
+        table_offset = self.sink.offset
+        self.sink.write(self.table)
+        return table_offset
+
+
+class ImageReader:
+    """Random logical byte access and full structural verification of v1/v2."""
+
+    def __init__(self, manifest):
+        path = Path(manifest)
+        self.manifest = m = parse_manifest(path.read_bytes())
+        self.paths = [path.parent / name for name, _ in m.chunks()]
+        self.ends = list(itertools.accumulate(m.sizes))
+        if any(p.stat().st_size != size for p, size in zip(self.paths, m.sizes)):
+            raise ValueError("RomFS chunk size mismatch")
+        if m.block_size:
+            self.table = self._physical(m.table_offset, self.ends[-1] - m.table_offset)
+            pos = 0
+            for i, (at, stored, raw) in enumerate(RECORD_V2.iter_unpack(self.table)):
+                if (at != pos or raw != min(m.block_size, m.total_size - i * m.block_size)
+                        or not 0 < stored <= raw or stored != raw and stored >= raw - 64):
+                    raise ValueError("invalid v2 block record")
+                pos += stored
+            if pos != m.table_offset:
+                raise ValueError("invalid v2 payload size")
+
+    def _physical(self, start, size):
+        data = bytearray()
+        for path, end in zip(self.paths, self.ends):
+            if start >= end:
+                continue
+            n = min(end - start, size)
+            with path.open("rb") as src:
+                src.seek(start - end, 2)
+                data.extend(src.read(n))
+            size -= n
+            start += n
+            if not size:
+                break
+        return bytes(data)
+
+    def read(self, offset, size):
+        m = self.manifest
+        if min(offset, size) < 0 or offset + size > m.total_size:
+            raise ValueError("invalid image range")
+        if not m.block_size or not size:
+            return self._physical(offset, size) if size else b""
+        # Coalesce a logical request into one contiguous physical read.
+        first = offset // m.block_size
+        last = (offset + size - 1) // m.block_size
+        begin = RECORD_V2.unpack_from(self.table, RECORD_V2.size * first)[0]
+        end, final_size, _ = RECORD_V2.unpack_from(self.table, RECORD_V2.size * last)
+        payload = self._physical(begin, end + final_size - begin)
+        data = bytearray()
+        while size:
+            i, skip = divmod(offset, m.block_size)
+            at, stored, raw = RECORD_V2.unpack_from(self.table, RECORD_V2.size * i)
+            block = payload[at - begin:at - begin + stored]
+            if stored != raw:
+                block = _lz4().decompress(block, uncompressed_size=raw)
+            if len(block) != raw:
+                raise ValueError("wrong decoded size")
+            take = min(size, raw - skip)
+            data.extend(block[skip:skip + take])
+            size -= take
+            offset += take
+        return bytes(data)
+
+    def files(self):
+        header = struct.unpack("<10Q", self.read(0, 80))
+        if header[0] != 80:
+            raise ValueError("invalid base RomFS header")
+        dirs, files = self.read(*header[3:5]), self.read(*header[7:9])
+        parents, result = {}, {}
+        for table, fixed in ((dirs, 24), (files, 32)):
+            pos = 0
+            while pos < len(table):
+                if pos + fixed > len(table):
+                    raise ValueError("truncated base metadata")
+                parent = struct.unpack_from("<I", table, pos)[0]
+                n = struct.unpack_from("<I", table, pos + fixed - 4)[0]
+                name = table[pos + fixed:pos + fixed + n]
+                if len(name) != n or parent and parent not in parents:
+                    raise ValueError("invalid base metadata")
+                path = parents.get(parent, b"")
+                path = path + b"/" + name if path else name
+                if fixed == 24:
+                    parents[pos] = path
+                else:
+                    off, size = struct.unpack_from("<QQ", table, pos + 8)
+                    result[path] = header[9] + off, size
+                pos += fixed + _align(n, 4)
+        return result
+
+
+def _build(files, out, chunk_size, layout, fingerprint, report, block_size=0, reader=None):
     header, tables, meta_start, total = layout
     count = (total + chunk_size - 1) // chunk_size
-    if count > MAX_CHUNKS:
+    if not block_size and count > MAX_CHUNKS:
         raise ValueError(f"RomFS image needs {count} chunks, maximum is {MAX_CHUNKS}")
     image_id = secrets.token_hex(8)
-    sizes = (chunk_size,) * (count - 1) + (total - (count - 1) * chunk_size,)
-    manifest = Manifest(image_id, total, chunk_size, sizes)
-    writer = _ChunkWriter(out, image_id, chunk_size)
+    manifest = None
+    sink = _ChunkWriter(out, image_id, chunk_size)
+    writer = _Compressed(sink, block_size) if block_size else sink
     published = False
     try:
         try:
             writer.write(header)
             for path, stamp in files.values():
                 writer.write(bytes(-writer.offset % 16))
+                if isinstance(path, bytes):
+                    for data in reader.iter_bytes(path.decode()):
+                        writer.write(data)
+                        report(f"Packing RomFS ({writer.offset:,} / {total:,} bytes)")
+                    continue
                 with open(path, "rb") as f:
                     if _file_stamp(os.fstat(f.fileno())) != stamp:
                         raise ValueError(f"RomFS file changed during packing: {path}")
@@ -325,25 +516,76 @@ def _build(files, out, chunk_size, layout, fingerprint, report):
             writer.write(bytes(meta_start - writer.offset))
             for table in tables:
                 writer.write(table)
+            table_at = writer.finish() if block_size else 0
         finally:
-            writer.close()
+            sink.close()
+        sizes = tuple(path.stat().st_size for path in sink.paths)
+        manifest = Manifest(image_id, total, chunk_size, sizes, block_size, table_at)
         _atomic_write(out / CACHE, json.dumps({"id": image_id, "fingerprint": fingerprint}).encode())
         _atomic_write(out / MANIFEST, manifest.encode())
         published = True
     finally:
-        if not published and _read_manifest(out / MANIFEST) != manifest:
-            for path in writer.paths:
+        if not published and (manifest is None or _read_manifest(out / MANIFEST) != manifest):
+            for path in sink.paths:
                 path.unlink(missing_ok=True)
     return manifest
 
 
+def _hot_files(log, files):
+    ordered = {}
+    with open(log, encoding="utf-8-sig", errors="replace") as stream:
+        for line in stream:
+            value = line.strip().replace("\\", "/")
+            match = re.search(r"(?:first read of |bytes of |opening |romfs:/+|rom:/+)(.+?)(?: at \+|: 0x| \(at |$)", value)
+            if match:
+                value = match[1]
+            name = re.sub(r"^(?:romfs|rom):", "", value.strip('"')).lstrip("/").encode()
+            if name in files:
+                ordered[name] = files[name]
+    ordered.update(files)
+    return ordered
+
+
+def _virtual(reader, hidden):
+    dirs, files = {b""}, {}
+    stamp = _file_stamp(os.stat(reader.archive.path))
+    for path in sorted(reader.dirs):
+        name = path.encode()
+        if len(name) >= 0x300:
+            raise ValueError("RomFS directory path too long")
+        if name not in hidden and name.rpartition(b"/")[0] in dirs:
+            dirs.add(name)
+    for path, size in reader.iter_files():
+        name = path.encode()
+        if len(name) >= 0x300:
+            raise ValueError("RomFS path too long")
+        if name not in hidden and name.rpartition(b"/")[0] in dirs:
+            files[name] = name, (size, *stamp[1:])
+    return sorted(dirs), dict(sorted(files.items()))
+
+
+def _different(base, entry, path, stamp):
+    if not entry or entry[1] != stamp[0]:
+        return True
+    with open(path, "rb") as f:
+        for offset in range(0, stamp[0], BLOCK):
+            size = min(BLOCK, stamp[0] - offset)
+            if f.read(size) != base.read(entry[0] + offset, size):
+                return True
+    return False
+
+
 @contextmanager
 def packed_image(root, out_dir, *, hide=(), overrides=(), chunk_size=DEFAULT_CHUNK,
-                 progress=print):
+                 progress=print, layout_log=None, compress=None, block_size=65536,
+                 nup=None, keys=None, base_manifest=None):
     """Build or reuse an image and hold its cache lock while the caller uses it."""
     if not 1 <= chunk_size <= MAX_CHUNK_SIZE:
         raise ValueError("RomFS chunk size must be between 1 and 0xFFFFFFFF bytes")
-    root, out = Path(root).resolve(), Path(out_dir).resolve()
+    if compress not in (None, "lz4") or compress and not valid_block(block_size):
+        raise ValueError("LZ4 block size must be a power of two from 4096 to 4194304")
+    block_size = block_size if compress else 0
+    root, out = Path(nup or root).resolve(), Path(out_dir).resolve()
     overrides = tuple(Path(folder).resolve() for folder in overrides)
     for source in (root, *overrides):
         if out == source or source in out.parents or out in source.parents:
@@ -359,16 +601,43 @@ def packed_image(root, out_dir, *, hide=(), overrides=(), chunk_size=DEFAULT_CHU
             last = now
 
     out.mkdir(parents=True, exist_ok=True)
-    with file_lock(out / ".pack.lock"):
+    with file_lock(out / ".pack.lock"), ExitStack() as stack:
         report("Scanning RomFS", force=True)
-        dirs, files = _scan(root, hidden, report)
+        reader = None
+        salt = ""
+        if nup:
+            from o2n_nup import StreamingNupReader
+            reader = stack.enter_context(StreamingNupReader(root, keys))
+            dirs, files = _virtual(reader, hidden)
+            salt = reader.archive.toc_sha
+        elif base_manifest:
+            dirs, files = [b""], {}
+        else:
+            dirs, files = _scan(root, hidden, report)
         replaced = set()
         for folder in overrides:
             _, candidates = _scan(folder, hidden, report)
-            for path in files.keys() & candidates.keys():
+            for path in (candidates if base_manifest else files.keys() & candidates.keys()):
                 files[path] = candidates[path]
                 replaced.add(path)
+        if base_manifest:
+            base = ImageReader(base_manifest)
+            index = base.files()
+            salt = base.manifest.id
+            files = {k: v for k, v in sorted(files.items()) if _different(base, index.get(k), *v)}
+            parents = {b""}
+            for path in files:
+                while b"/" in path:
+                    path = path.rpartition(b"/")[0]
+                    parents.add(path)
+            if parents & files.keys():
+                raise ValueError("overlay file conflicts with directory")
+            dirs = sorted(parents)
+        if layout_log:
+            files = _hot_files(layout_log, files)
         fingerprint = _fingerprint(dirs, files, hidden, chunk_size, replaced)
+        if salt or block_size:
+            fingerprint += f":{salt}:{block_size}"
         previous = _read_manifest(out / MANIFEST)
         if previous and _matches_cache(out, previous, fingerprint):
             report(f"Reusing packed RomFS image {previous.id}", force=True)
@@ -376,7 +645,7 @@ def packed_image(root, out_dir, *, hide=(), overrides=(), chunk_size=DEFAULT_CHU
             return
         layout = _layout(dirs, files)
         report(f"Packing RomFS ({len(files):,} files, {layout[-1]:,} bytes)", force=True)
-        manifest = _build(files, out, chunk_size, layout, fingerprint, report)
+        manifest = _build(files, out, chunk_size, layout, fingerprint, report, block_size, reader)
         if previous:
             for name, _ in previous.chunks():
                 (out / name).unlink(missing_ok=True)
@@ -572,15 +841,39 @@ def read_index(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("romfs", help="source RomFS folder")
-    parser.add_argument("out_dir", help="directory for chunks and manifest.ini")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["pack-overlay"] and "--base-manifest" in argv:
+        argv[0] = "--overlay-only"
+    parser.add_argument("--nup")
+    parser.add_argument("--keys")
+    parser.add_argument("--layout-log")
+    parser.add_argument("--compress", choices=["lz4"])
+    parser.add_argument("--block-size", type=int, default=65536)
+    parser.add_argument("--base-manifest")
+    parser.add_argument("--overlay-only", action="store_true")
+    parser.add_argument("--out")
+    parser.add_argument("romfs", nargs="?", help="source RomFS folder")
+    parser.add_argument("out_dir", nargs="?", help="directory for chunks and manifest.ini")
     parser.add_argument("--hide", action="append", default=[], help="exclude an exact relative path")
     parser.add_argument("--override", action="append", default=[], metavar="DIR",
                         help="replace matching source files, with the last directory taking precedence")
     parser.add_argument("--chunk-size", type=lambda n: int(n, 0), default=DEFAULT_CHUNK)
     parser.add_argument("--pack", action="store_true", help="write an index and numbered parts")
     args = parser.parse_args(argv)
+    if args.nup or args.overlay_only:
+        args.out_dir = args.out or args.out_dir or args.romfs
+        args.romfs = args.nup or args.base_manifest
+    elif args.out:
+        args.out_dir = args.out
+    if not args.romfs or not args.out_dir:
+        parser.error("input and output are required")
+    if args.overlay_only and (not args.override or not args.base_manifest or args.nup):
+        parser.error("overlay needs --base-manifest and --override")
+    if args.base_manifest and not args.overlay_only:
+        parser.error("--base-manifest requires --overlay-only")
     if args.pack:
+        if args.nup or args.overlay_only or args.compress or args.layout_log:
+            parser.error("these options require a Horizon image")
         if args.hide or args.override or args.chunk_size != DEFAULT_CHUNK:
             parser.error("--hide, --override and --chunk-size require the Horizon image format")
         try:
@@ -591,11 +884,20 @@ def main(argv=None):
             print(f"romfs pack: {args.out_dir} is up to date ({len(sizes)} parts)")
         return
     try:
-        with packed_image(args.romfs, args.out_dir, hide=args.hide, overrides=args.override,
-                          chunk_size=args.chunk_size,
-                          progress=lambda line: print(line, flush=True)):
-            pass
-    except (OSError, ValueError) as e:
+        from o2n_nup import Error as ContainerError
+        out = Path(args.out_dir)
+        image = out / "romfs.overlay.o2n-img" if args.overlay_only else out
+        with packed_image(args.romfs, image, hide=args.hide, overrides=args.override,
+                          chunk_size=args.chunk_size, layout_log=args.layout_log,
+                          compress=args.compress, block_size=args.block_size, nup=args.nup,
+                          keys=args.keys, base_manifest=args.base_manifest,
+                          progress=lambda line: print(line, flush=True)) as manifest:
+            if args.overlay_only:
+                base = parse_manifest(Path(args.base_manifest).read_bytes())
+                _atomic_write(out / "overlay-manifest.ini",
+                              (f"format = o2n-romfs-overlay-v1\nbase_id = {base.id}\n"
+                               f"id = {manifest.id}\nimage = {image.name}\n").encode("ascii"))
+    except (OSError, ValueError, ContainerError) as e:
         parser.exit(1, f"o2n-romfs-pack: {e}\n")
 
 

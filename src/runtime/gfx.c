@@ -6,6 +6,7 @@ typedef struct {
 
 #ifndef O2N_THREAD_TEST
 #include "o2n/s2only.h"
+#include "vi_frame.h"
 
 #include <switch/types.h>
 #include <switch/arm/counter.h>
@@ -386,7 +387,9 @@ enum {
     H_VI_SWAP_EXT,
     H_VI_HDR_PAPER_WHITE,
     H_VI_VSYNC_EVENT,
-    H_IMPLEMENTED,
+    H_VI_LATEST_FRAME,
+    H_VI_FRAME_HISTORY,
+    H_CHAT_GSV_INITIALIZE,
 };
 
 static uint64_t g_called[(O2N_HOOK_TABLE_MAX + 63) / 64];
@@ -605,6 +608,7 @@ static Handle_ g_display = {0x4F32444Fu};
 static Handle_ g_layer = {0x4F32434Cu};
 static uint32_t g_vi_users, g_display_opens;
 static bool g_layer_taken;
+static O2nViHistory g_history;
 
 static void hk_vi_initialize(void)
 {
@@ -728,6 +732,7 @@ static uint32_t hk_vi_create_layer(void **out, void *display)
         O2N_ERR("nn::vi::CreateLayer: a second layer; the runtime has one (the application's)");
         return RC_ONE_LAYER;
     }
+    o2n_vi_publish(&g_history, 0, 0);
     uint32_t rc = open_layer("nn::vi::CreateLayer");
     if (rc) {
         __atomic_store_n(&g_layer_taken, false, __ATOMIC_RELEASE);
@@ -765,6 +770,29 @@ static uint32_t hk_vi_get_native_window(void **out, void *layer)
     }
     O2N_INFO("nn::vi::GetNativeWindow: 0x%lx", (unsigned long)(uintptr_t)*out);
     return 0;
+}
+
+/* The SDK normally delegates these queries to vi2. Its dispatch table
+   stays empty when the runtime owns the application layer. */
+static uint32_t hk_vi_latest_frame(uint64_t *out, const void *layer)
+{
+    FIRST_CALL(H_VI_LATEST_FRAME);
+    return o2n_vi_latest_frame(out, layer, &g_layer,
+                               __atomic_load_n(&g_layer_taken, __ATOMIC_ACQUIRE),
+                               __atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED),
+                               RC_BAD_INPUT);
+}
+
+void o2n_gfx_vi_present(uint32_t number, uint64_t ticks)
+{
+    o2n_vi_publish(&g_history, number, ticks);
+}
+
+static int hk_vi_frame_history(void *out, int capacity, const void *layer)
+{
+    FIRST_CALL(H_VI_FRAME_HISTORY);
+    return o2n_vi_history(&g_history, out, capacity, layer, &g_layer,
+                          __atomic_load_n(&g_layer_taken, __ATOMIC_ACQUIRE));
 }
 
 /* The game declares that it can use variable refresh rate. The Switch 1 has
@@ -989,6 +1017,16 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     [H_VI_VSYNC_EVENT] = {"_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7"
                           "DisplayE",
                           FN(hk_vi_vsync_event)},
+    [H_VI_LATEST_FRAME] = {"_ZN2nn2vi20GetLatestFrameNumberEPmPKNS0_5LayerE",
+                           FN(hk_vi_latest_frame)},
+    [H_VI_FRAME_HISTORY] = {"_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE",
+                            FN(hk_vi_frame_history)},
+
+    [H_CHAT_GSV_INITIALIZE] = {"_ZN2nn4chat3gsv10InitializeEv", FN(o2n_s2_chat_gsv_initialize)},
+    {"_ZN2nn4chat3gsv18OpenVirtualDisplayEPNS1_18VirtualDisplayTypeEPKc",
+     FN(o2n_s2_chat_display_open)},
+    {"_ZN2nn4chat3gsv19CloseVirtualDisplayEPNS1_18VirtualDisplayTypeE",
+     FN(o2n_s2_chat_display_close)},
 
     /* Switch 2 SDK features with no Switch 1 service (s2only.c): no GameShare
        guest, no Joy-Con 2 mouse sensor. Unhooked, their SDK code waits forever

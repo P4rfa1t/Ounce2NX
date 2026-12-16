@@ -71,6 +71,7 @@ std::vector<std::string> runningWork()
         { "remove:", tr("gui/work/remove_card") },
         { "remove-local:", tr("gui/work/remove_local") },
         { "nsp:", tr("gui/work/build_title") },
+        { "assets:", tr("gui/games/assets") },
         { "movies:", tr("gui/work/movies") },
         { "nup:", tr("gui/work/nup") },
         { "build-app", tr("gui/work/build_app") },
@@ -269,6 +270,19 @@ TaskListener::~TaskListener()
 void refreshDoctor()
 {
     startWith("doctor", {"doctor"}, nullptr, false, true);
+}
+
+void runAssets(const std::string& folder, int maxSize)
+{
+    std::vector<std::string> args = { "audit-assets", folder };
+    if (maxSize) {
+        args = { "slim-assets", folder, "--max-size", std::to_string(maxSize) };
+    }
+    startTask("assets:" + folder, args, [folder](const Task& t) {
+        if (t.ok && t.result.has("override")) {
+            refreshGame(folder);
+        }
+    });
 }
 
 void refreshGames()

@@ -10,7 +10,7 @@
  * runs on the service thread, through o2n_gfx_run.
  *
  * Tables are fixed arrays. A slot is 1-based in the game's record (0 = none)
- * and is taken and freed under g_nvn.lock.
+ * and is taken and freed under g_nvn.lock except for the atomic texture bitmap.
  */
 
 #include "nvn_range.h"
@@ -87,6 +87,126 @@ static inline bool o2n_nvn_sync_current(uint32_t posted, uint32_t done, bool rec
 static inline bool o2n_nvn_sync_ready(uint32_t state, bool completed, bool current)
 {
     return current && (state != 1 || completed);
+}
+
+/* Half-open storage ranges. Unknown extents force ordering, never wrap. */
+typedef struct {
+    struct {
+        uint64_t base, end;
+    } range[32];
+    uint32_t count, deferred;
+    bool overflow;
+} O2nDirtyTargets;
+
+static inline bool o2n_rt_pending(const O2nDirtyTargets *d)
+{
+    return d->count || d->overflow;
+}
+
+static inline bool o2n_rt_hazard(const O2nDirtyTargets *d, uint64_t base, uint64_t size)
+{
+    if (d->overflow || !base || !size || size > UINT64_MAX - base) {
+        return o2n_rt_pending(d);
+    }
+    for (unsigned i = 0; i < d->count; i++) {
+        if (base < d->range[i].end && d->range[i].base < base + size) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline void o2n_rt_write(O2nDirtyTargets *d, uint64_t base, uint64_t size)
+{
+    if (!base || !size || size > UINT64_MAX - base) {
+        d->overflow = true;
+        return;
+    }
+    for (unsigned i = 0; i < d->count; i++) {
+        if (d->range[i].base <= base && base + size <= d->range[i].end) {
+            return;
+        }
+    }
+    if (d->count == 32) {
+        d->overflow = true;
+        return;
+    }
+    d->range[d->count].base = base;
+    d->range[d->count++].end = base + size;
+}
+
+static inline bool o2n_rt_switch(O2nDirtyTargets *d, bool written, bool overlap)
+{
+    if (!o2n_rt_pending(d)) {
+        return false;
+    }
+    d->deferred += written;
+    return overlap || d->overflow;
+}
+
+/* One delayed barrier still costs one wait unless a game barrier covered it. */
+static inline uint32_t o2n_rt_retire(O2nDirtyTargets *d, bool game)
+{
+    uint32_t saved = d->deferred - (!game && d->deferred);
+    d->count = d->deferred = 0;
+    d->overflow = false;
+    return saved;
+}
+
+/* Every extra wait must consume at least one written target switch.
+   A flush for an older pass does not end the current pass. */
+static inline bool o2n_rt_consume(O2nDirtyTargets *d, uint64_t *saved)
+{
+    if (!d->deferred) {
+        return false;
+    }
+    *saved += o2n_rt_retire(d, false);
+    return true;
+}
+
+static inline bool o2n_half_rate_skip(const uint64_t *keys, unsigned n, uint64_t ps,
+                                      uint64_t frame, bool window)
+{
+    if ((frame & 1u) && !window && ps) {
+        for (unsigned i = 0; i < n; i++) {
+            if (keys[i] == ps) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Only remember a completed primitives/full wait. A weaker order may still
+   have producers in flight. Keep the original superset across a hit. */
+typedef struct {
+    uint32_t inv;
+    bool valid, full;
+} O2nBarrierCoverage;
+
+/* Carry an existing full wait across register-only records while the
+   queue's duplicate-barrier tracker still certifies no producer intervened.
+   This never replaces either engine semaphore or a cache invalidation. */
+static inline bool o2n_copy_keep_order(bool uninterrupted, const O2nBarrierCoverage *last,
+                                       bool ordinary, bool compute, bool tiled)
+{
+    return uninterrupted && last->valid && last->full && ordinary && !compute && !tiled;
+}
+
+static inline bool o2n_copy_marks_valid(uint64_t start, uint64_t ready, uint64_t joined,
+                                        uint64_t end)
+{
+    return start && start <= ready && ready <= joined && joined <= end;
+}
+
+static inline bool o2n_barrier_covered(O2nBarrierCoverage *last, bool eligible, bool full,
+                                       uint32_t inv)
+{
+    if (eligible && last->valid && (!full || last->full) && !(inv & ~last->inv)) {
+        return true;
+    }
+    *last = (O2nBarrierCoverage){inv, eligible, full};
+    return false;
 }
 
 #ifndef O2N_NVN_HOST_TEST
@@ -385,10 +505,14 @@ typedef struct {
     uint32_t state;  /* 0 no block yet, 1 block (or a shader code pool's address), 2 failed */
     uint32_t serial;
     /* Partial blocks. win[i] caches the largest block touching window i.
+       pins[i] holds service-validated buffer intervals. Both tables die
+       with the pool. Read pins only after acquiring win.
        ranges lists every block. g_nvn.lock protects list publication and
        teardown from the game threads' GPU address fallback. */
     NvnRange *ranges;
+    uint64_t range_revision; /* service thread, changed on every insertion/removal */
     NvnRange **win;
+    O2nNvnWindowPins **pins;
     uint32_t nwin;
     uint32_t nranges;
     uint64_t range_bytes; /* bytes in partial GPU mappings, including any overlaps */
@@ -461,6 +585,7 @@ typedef struct {
     uint32_t slot; /* texture slot, 0 none */
     NvnView view;
 } NvnRegEntry;
+uint32_t o2n_nvn_reg_hint(bool image, uint32_t id);
 extern NvnRegEntry g_nvn_reg_tex[NVN_REG_TEX_PAGES * NVN_REG_PAGE];
 extern NvnRegEntry g_nvn_reg_img[NVN_REG_IMG_PAGES * NVN_REG_PAGE];
 /* Each id range's page in the table above, plus one; 0 none. */
@@ -616,12 +741,14 @@ typedef struct NvnTexHost {
     /* img's levels (from the cut on) and the layers a view counts in (cube
        faces for cube maps): target_view refuses a view past them. */
     uint8_t levels;
+    bool pitch_linear; /* layout requested at creation, for copy diagnostics */
     uint32_t layers;
     /* Which texture this is: a number no other texture made in any slot
        has had (nvn_dk.c tex_init), so a record that names the slot can tell
        when the slot has been given to another texture since. */
     uint32_t gen;
     uint32_t pool_serial;
+    O2nNvnRangeRef range_cache;
     bool range_ref; /* counted until tex_free, including time in g_tex_keep */
     uint32_t fini_frame;
     uint64_t fini_tick;
@@ -768,6 +895,9 @@ typedef struct {
 
 /* Replay state of one queue: NVN state persists across command buffers. */
 typedef struct {
+    O2nDirtyTargets targets;
+    uint32_t vbo_dirty, vbo_valid;
+    DkBufExtents vbo_sent[16];
     uint64_t ubo[6][16][2];  /* per NVN stage: game slot -> addr, size */
     uint64_t ssbo[6][16][2];
     uint64_t tex[6][32];
@@ -860,6 +990,7 @@ typedef struct {
     uint64_t c0_gpu;
     uint32_t c0_rows[DkStage_MaxGraphics][16][4];
     uint8_t c0_valid[DkStage_MaxGraphics];
+    uint8_t c0_ssbo_dirty; /* graphics stages with changed table inputs */
     uint32_t c0_base_instance;
     bool c0_indirect;
     /* gpu_tiled_cache (nvn_dk.c tc_apply): the game's last tiled cache
@@ -881,12 +1012,12 @@ typedef struct {
        render / compute / copy off: SetRenderEnable and the NVN2 compute and
        copy enables disabled them (1: skip them). The others are described
        below: unshown and pgate before pass_drop, fold_live and gs_off with
-       the geometry shader fold's fields. rare_pad stays 0. */
+       the geometry shader fold's fields. Target hazard checks are opt-in. */
     union {
         uint64_t rare;
         struct {
             uint8_t render_off, compute_off, copy_off, unshown, pgate, fold_live, gs_off;
-            uint8_t rare_pad;
+            uint8_t target_checks; /* smart barriers or forced MRT */
         };
     };
     /* Dynamic state the replay applies itself: depth clamp (ORed into each
@@ -971,7 +1102,7 @@ typedef struct {
     /* Copy-engine semaphore storage and run boundaries, service thread. */
     DkMemBlock ce_sync_mem;
     uint32_t ce_sync_seq;
-    bool ce_run, ce_ordered;
+    bool ce_run, ce_ordered, ce_intervening;
     bool cs_open; /* compute work since the last ordering barrier */
     bool cs_img_open; /* image dispatch pending a compute wait on this queue */
     bool gfx_img_open; /* graphics image accesses pending a producer writeback */
@@ -1390,6 +1521,23 @@ uint32_t o2n_nvn_service(void *call);
    the count of deko3d errors so far, and the compute shader tests. */
 DkMemBlock o2n_nvn_memblock(const DkMemBlockMaker *mm);
 uint32_t o2n_nvn_dk_errors(void);
+bool o2n_nvn_copy_probe(DkDevice dev, DkQueue queue, DkCmdBuf cb, DkMemBlock image,
+                        DkMemBlock data, DkMemBlock code, uint32_t format);
+
+/* deko3d 0.5.0 format_traits.inc enables Transfer2D for ZF32. It picks
+   R32Float on the engine while retaining the original depth GPU address.
+   Never override that view. Only sRGB needs a linear colour view. */
+static inline void nvn_copy_blit(DkCmdBuf cb, uint32_t format, const DkImage *src,
+                                 const DkImage *dst, const DkImageRect *area)
+{
+    DkImageView sv, dv;
+    dkImageViewDefaults(&sv, src);
+    dkImageViewDefaults(&dv, dst);
+    if (format == NVN_FORMAT_RGBA8_SRGB) {
+        sv.format = dv.format = DkImageFormat_RGBA8_Unorm;
+    }
+    dkCmdBufBlitImage(cb, &sv, area, &dv, area, 0, 0);
+}
 uint32_t o2n_nvn_cstest(DkDevice dev);
 /* layers_only: only the layer probes the geometry shader fold needs
    (o2n_nvn_bench_layer_register_ok), no timing; for a boot without

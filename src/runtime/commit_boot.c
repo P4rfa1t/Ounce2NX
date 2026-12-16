@@ -14,6 +14,7 @@
 #include "o2n/gate.h"
 #include "o2n/heapalias.h"
 #include "o2n/zram.h"
+#include "o2n/alias_view.h"
 #include "o2n/loader.h"
 #include "o2n/log.h"
 #include "o2n/reclaim.h"
@@ -368,7 +369,14 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
         /* Keep the emergency pages above the metadata, inside the same
            hidden range excluded from game maps and own-memory scans. */
         uint64_t extra = o2n_reclaim_reserve_target();
-        uint64_t arena = reserve_side(side, alias, O2N_ZRAM_CAP + meta + extra);
+        /* Extend the hidden range, never overlap physical slabs, metadata
+           or the emergency reserve. No lazy store pages are committed here. */
+        uint64_t lazy = o2n_lzram_requested() ? O2N_LZRAM_STORE_SIZE : 0;
+        uint64_t arena = reserve_side(side, alias, O2N_ZRAM_CAP + meta + extra + lazy);
+        if (!arena && lazy) {
+            lazy = 0;
+            arena = reserve_side(side, alias, O2N_ZRAM_CAP + meta + extra);
+        }
         if (!arena && extra) {
             extra = 0;
             arena = reserve_side(side, alias, O2N_ZRAM_CAP + meta);
@@ -376,6 +384,9 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
         if (arena && meta && !o2n_commit_svc_map(arena + O2N_ZRAM_CAP, meta)) {
             if (extra) {
                 o2n_reclaim_reserve_setup(side - extra);
+            }
+            if (lazy) {
+                o2n_lzram_reserve(arena + O2N_ZRAM_CAP + meta);
             }
             g_o2n_zram.arena = arena;
             g_o2n_zram.base = alias;
@@ -407,7 +418,7 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
     O2N_INFO("lazy memory: heap range 0x%lx+0x%lx (%lu MiB) reserved; the game sees an alias "
              "region of 0x%lx bytes",
              (unsigned long)base, (unsigned long)cap, (unsigned long)(cap >> 20),
-             (unsigned long)((side ? side : base) - alias));
+             (unsigned long)(o2n_alias_end(base, side, g_o2n_zram.arena) - alias));
     o2n_summary_write("Lazy memory ready; the game had not been entered yet. See last.log.");
     return true;
 }
@@ -624,37 +635,4 @@ void o2n_commit_oom_freed(O2nCommit *c)
     }
     __atomic_store_n(&g_oom_signalled, w, __ATOMIC_RELAXED);
     svcSignalToAddress(&c->oom_gen, SignalType_Signal, 0, -1);
-}
-
-/* nn::ro and NVN share the direct physical mapping. There is no second
-   address to hide or restore when lending module pages. */
-bool o2n_heap_inside(uint64_t addr, uint64_t size)
-{
-    (void)addr;
-    (void)size;
-    return false;
-}
-
-uint64_t o2n_heap_b(uint64_t addr)
-{
-    return addr;
-}
-
-uint64_t o2n_heap_lend(uint64_t addr, uint64_t size, uint32_t *rc)
-{
-    (void)size;
-    *rc = 0;
-    return addr;
-}
-
-uint32_t o2n_heap_reshow(uint64_t addr, uint64_t size)
-{
-    (void)addr;
-    (void)size;
-    return 0;
-}
-
-uint32_t o2n_heap_unmap(uint64_t addr, uint64_t size)
-{
-    return o2n_commit_svc_unmap(addr, size);
 }

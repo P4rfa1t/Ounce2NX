@@ -52,6 +52,21 @@ typedef struct {
     uint64_t cs;  /* a compute entry: the compute shader's key (the rest 0); else 0 */
 } O2nPassShape;
 
+enum {
+    O2N_PT_T2T, O2N_PT_B2T, O2N_PT_T2B, O2N_PT_B2B, O2N_PT_BLIT, O2N_PT_FILL,
+    O2N_PT_CE, O2N_PT_JOINED, O2N_PT_COPY_COUNTERS
+};
+
+/* Logical payload, excluding row padding and repeated staging traffic. */
+static inline uint64_t o2n_pt_bytes(uint32_t w, uint32_t h, uint32_t d,
+                                    uint32_t bw, uint32_t bh, uint32_t bytes)
+{
+    if (!bw || !bh) {
+        return 0;
+    }
+    return (((uint64_t)w + bw - 1) / bw) * (((uint64_t)h + bh - 1) / bh) * d * bytes;
+}
+
 typedef struct {
     O2nPassShape shape;
     bool used;
@@ -61,6 +76,10 @@ typedef struct {
        (Misra-Gries: each count is at most the true count, and a shader drawn
        with in more than 1/(O2N_PT_PS + 1) of the draws is always listed). */
     uint64_t ticks, binds, draws, dispatches, barriers, clears, copies;
+    uint32_t copy_count[O2N_PT_COPY_COUNTERS];
+    uint64_t copy_bytes;
+    uint64_t copy_ticks, draw_ticks; /* sampled runs only, separate from total ticks */
+    uint64_t copy_pre, copy_post; /* portions of copy_ticks outside the handoffs */
     uint64_t ps_key[O2N_PT_PS], ps_n[O2N_PT_PS];
     uint64_t vs_key[O2N_PT_PS], vs_n[O2N_PT_PS]; /* the same for vertex shaders */
     /* The pixel and vertex shader counters the last draw counted with:
@@ -89,6 +108,14 @@ typedef struct {
 } O2nPassTable;
 
 void o2n_pt_init(O2nPassTable *t);
+
+typedef struct {
+    uint64_t value, ts; /* deko3d counter and GPU timestamp */
+} O2nPassReport;
+
+/* Two reports per run. Reject the whole sample if any pair is incomplete. */
+bool o2n_pt_runs(O2nPassTable *t, const volatile O2nPassReport *m, const uint16_t *pass,
+                 const bool *copy, uint32_t n);
 
 /* The entry for shape s, bound in frame `frame`. A shape with no entry
    takes over the entry of the same pass at another size, if there is one:

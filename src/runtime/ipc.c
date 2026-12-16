@@ -1,5 +1,8 @@
 #include "o2n/ipc.h"
+#include "o2n/vibration.h"
 #ifdef __SWITCH__
+#include <switch/arm/tls.h>
+#include <switch/kernel/svc.h>
 #include "o2n/zram.h"
 #endif
 
@@ -173,7 +176,8 @@ int o2n_ipc_parse(const void *msg, size_t cap, int mode, O2nIpcMsg *m)
             /* Input object IDs follow the domain payload (data_size bytes,
                counted from the CMIF header). */
             m->num_in_objects = base[a + 1];
-            size_t io = a + 16 + ((size_t)base[a + 2] | ((size_t)base[a + 3] << 8));
+            m->domain_data_size = (uint16_t)(o2n_rd32(base + a) >> 16);
+            size_t io = a + 16 + m->domain_data_size;
             for (unsigned k = 0; k < m->num_in_objects && k < 4; k++) {
                 if (io + 4 * (k + 1) <= end) {
                     m->in_objects[k] = o2n_rd32(base + io + 4 * k);
@@ -240,6 +244,7 @@ enum {
     SESS_AUD_DEVICE,
     SESS_BSD,
     SESS_HID,
+    SESS_CHAT,
 };
 
 /* Domain objects whose interface is known: roots of known services, the
@@ -278,6 +283,7 @@ static uint32_t g_seen[SEEN_MAX];
 static uint32_t g_seen_count;
 static uint32_t g_dumped;
 static uint8_t g_dump_req[64];
+static uint32_t g_cpu_overclock; /* guest request only, never changes host clocks */
 static uint32_t g_gfx_notify; /* SetGraphicsScaleChangedNotificationEnabled */
 static const O2nIpcRomStorage *g_rom;
 static uint32_t g_rom_reads_logged;
@@ -328,11 +334,22 @@ static void desired_language(uint8_t *p)
 }
 
 static void aud_reset(void);
+static void opus_reset(void);
+static void opus_close(uint32_t handle);
 static void aud_close(uint32_t handle);
+
+static bool g_game_handheld;
+
+void o2n_ipc_set_game_handheld(bool on)
+{
+    g_game_handheld = on;
+}
 
 void o2n_ipc_reset(void)
 {
+    g_game_handheld = false;
     aud_reset();
+    opus_reset();
     o2n_spin_lock(&g_lock);
     o2n_memset(g_sess, 0, sizeof(g_sess));
     o2n_memset(g_keys, 0, sizeof(g_keys));
@@ -340,6 +357,8 @@ void o2n_ipc_reset(void)
     g_xlate_logged = 0;
     o2n_memset(g_objs, 0, sizeof(g_objs));
     g_local_next = 0;
+    g_cpu_overclock = 0;
+    g_gfx_notify = 0;
     g_domain_next = 0;
     g_seen_count = 0;
     g_dumped = 0;
@@ -357,10 +376,10 @@ static Sess *find_locked(uint32_t handle)
     return NULL;
 }
 
-static void name_handle(uint32_t handle, const char *name, uint8_t kind)
+static bool name_handle(uint32_t handle, const char *name, uint8_t kind)
 {
     if (!handle) {
-        return;
+        return false;
     }
     o2n_spin_lock(&g_lock);
     Sess *s = find_locked(handle);
@@ -375,6 +394,7 @@ static void name_handle(uint32_t handle, const char *name, uint8_t kind)
         o2n_strlcpy(s->name, name, sizeof(s->name));
     }
     o2n_spin_unlock(&g_lock);
+    return s != NULL;
 }
 
 void o2n_ipc_name_handle(uint32_t handle, const char *name)
@@ -871,6 +891,8 @@ int o2n_ipc_translate(O2nIpcCall *c, void *msg, size_t cap)
     return ret;
 }
 
+static void vib_close(uint32_t handle);
+
 void o2n_ipc_forget(uint32_t handle)
 {
     if (!handle) {
@@ -879,6 +901,7 @@ void o2n_ipc_forget(uint32_t handle)
     o2n_spin_lock(&g_lock);
     obj_forget_locked(handle);
     Sess *s = find_locked(handle);
+    bool hid = s && s->kind == SESS_HID;
     if (s) {
         s->handle = 0;
         s->domain = 0;
@@ -886,7 +909,11 @@ void o2n_ipc_forget(uint32_t handle)
         s->aliases = 0;
     }
     o2n_spin_unlock(&g_lock);
+    if (hid) {
+        vib_close(handle);
+    }
     aud_close(handle);
+    opus_close(handle);
 }
 
 uint32_t o2n_ipc_take_all(uint32_t *out, uint32_t max)
@@ -3284,7 +3311,19 @@ static bool local_command(const O2nIpcCall *c, uint32_t cmd, const void *msg, si
     if (c->iface == O2N_IF_FS_ROM_STORAGE) {
         return rom_storage_command(c, cmd, &m, out, out_size, result);
     }
-    if (c->iface == O2N_IF_AM_GFX_SCALING && cmd == 1050 && m.payload_size >= 1) {
+    if (c->iface == O2N_IF_AM_PERFORMANCE && cmd == 0 && m.domain_data_size == 16) {
+        /* IsCpuOverclockEnabled reads one byte. Zero the rest of the HIPC word. */
+        o2n_wr32(out, __atomic_load_n(&g_cpu_overclock, __ATOMIC_RELAXED));
+        *out_size = 4;
+        return true;
+    }
+    /* Both setters take one byte. HIPC padding is not a missing argument. */
+    bool has_flag = m.domain_data_size == 17 && m.payload_size >= 1;
+    if (c->iface == O2N_IF_AM_PERFORMANCE && cmd == 1 && has_flag) {
+        __atomic_store_n(&g_cpu_overclock, m.payload[0] & 1, __ATOMIC_RELAXED);
+        return true;
+    }
+    if (c->iface == O2N_IF_AM_GFX_SCALING && cmd == 1050 && has_flag) {
         uint32_t on = m.payload[0] & 1;
         __atomic_store_n(&g_gfx_notify, on, __ATOMIC_RELAXED);
         if (first_seen(c->iface, cmd, 4)) {
@@ -3441,12 +3480,312 @@ void o2n_ipc_fs_stats(uint64_t *sent, uint64_t *waited, uint32_t *longest_us)
     *longest_us = __atomic_exchange_n(&g_fs_wait_max_us, 0, __ATOMIC_RELAXED);
 }
 
-/* Switch 1 hid closes the session on command 220. The observed request is
-   plain CMIF and expects only a result. Check the wire shape before replying. */
+/* X buffers belong to the game and may be read-only. Keep a private copy
+   alive through the real SVC and use the same bytes to account for its reply. */
+typedef struct {
+    uint32_t session, object, count;
+    uint64_t aruid;
+    uint32_t devices[O2N_VIB_MAX];
+    O2nVibValue values[O2N_VIB_MAX], input[O2N_VIB_MAX];
+    uint64_t when;
+} VibSend;
+
+static VibSend g_vib_pending[O2N_VIB_MAX];
+static O2nVibTable g_vib;
+static O2nSpin g_vib_lock = O2N_SPIN_INIT;
+
+static uint32_t g_vib_mode;
+static uint64_t g_vib_stops, g_vib_failed;
+
+void o2n_ipc_set_vibration(uint32_t mode)
+{
+    g_vib_mode = mode;
+    o2n_memset(&g_vib, 0, sizeof(g_vib));
+    g_vib_stops = g_vib_failed = 0;
+}
+
+void o2n_ipc_vibration_status(void)
+{
+    o2n_spin_lock(&g_vib_lock);
+    uint64_t active = g_vib.active, zero = g_vib.zero;
+    uint64_t latches = g_vib.latches, longest = g_vib.max_ms;
+    o2n_spin_unlock(&g_vib_lock);
+    uint64_t sent = __atomic_load_n(&g_vib_stops, __ATOMIC_RELAXED);
+    uint64_t failed = __atomic_load_n(&g_vib_failed, __ATOMIC_RELAXED);
+    if (active || zero || sent || failed) {
+        O2N_INFO("vibration: active %lu zero %lu stuck %lu stops sent %lu failed %lu max %lu ms",
+                 (unsigned long)active, (unsigned long)zero, (unsigned long)latches,
+                 (unsigned long)sent, (unsigned long)failed, (unsigned long)longest);
+    }
+}
+
+static bool vib_send(const O2nVibMotor *m, O2nVibValue value)
+{
+#ifdef __SWITCH__
+    /* Raw SVC, no serviceDispatch or thread state. Preserve the entire
+       command area, including any pending close request or error reply. */
+    uint8_t saved[0x100], *msg = armGetTls();
+    o2n_memcpy(saved, msg, sizeof(saved));
+    o2n_memset(msg, 0, sizeof(saved));
+    o2n_vib_request(msg, m, value);
+    O2nIpcMsg reply;
+    bool ok = !svcSendSyncRequest(m->session) &&
+              !o2n_ipc_parse(msg, sizeof(saved), O2N_IPC_RESPONSE_CMIF, &reply) &&
+              reply.cmif && !reply.result;
+    o2n_memcpy(msg, saved, sizeof(saved));
+    if (!ok || !o2n_vib_active(value)) {
+        __atomic_add_fetch(ok ? &g_vib_stops : &g_vib_failed, 1, __ATOMIC_RELAXED);
+    }
+    return ok;
+#else
+    (void)m;
+    (void)value;
+    return false;
+#endif
+}
+
+static bool vib_stop(const O2nVibMotor *m)
+{
+    return vib_send(m, o2n_vib_zero());
+}
+
+enum VibReason { VIB_IDLE, VIB_CLOSE, VIB_ERROR, VIB_UNSUPPORTED, VIB_SHUTDOWN };
+
+static void vib_cleanup(uint32_t session, uint32_t object, enum VibReason reason)
+{
+    uint64_t now = g_clock_ms ? g_clock_ms() : 0;
+    int focus = __atomic_load_n(&g_focus, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < O2N_VIB_MAX; i++) {
+        o2n_spin_lock(&g_vib_lock);
+        O2nVibMotor m = g_vib.motors[i];
+        if (!o2n_vib_matches(&m, session, object) || (reason == VIB_IDLE && m.muted)) {
+            o2n_spin_unlock(&g_vib_lock);
+            continue;
+        }
+        if (reason == VIB_IDLE && !o2n_vib_due(&m, now, focus)) {
+            O2nVibValue sustain;
+            bool decay = o2n_vib_sustain(&g_vib.motors[i], now, &sustain);
+            o2n_spin_unlock(&g_vib_lock);
+            if (decay && vib_send(&m, sustain)) {
+                /* A game zero racing the synthetic send must win. */
+                o2n_spin_lock(&g_vib_lock);
+                O2nVibMotor *slot = o2n_vib_slot(&g_vib, m);
+                bool stopped = !slot || !slot->session || slot->muted;
+                o2n_spin_unlock(&g_vib_lock);
+                if (stopped) {
+                    vib_stop(&m);
+                }
+            }
+            continue;
+        }
+        o2n_spin_unlock(&g_vib_lock);
+        /* Never hold the table lock over a service call. A later send
+           owns its own generation even when it uses the same handle. */
+        bool ok = vib_stop(&m);
+        if (ok || reason == VIB_CLOSE || reason == VIB_SHUTDOWN) {
+            o2n_spin_lock(&g_vib_lock);
+            if (g_vib.motors[i].generation == m.generation) {
+                if (!m.muted && now >= m.active_since && now - m.active_since > g_vib.max_ms) {
+                    g_vib.max_ms = now - m.active_since;
+                }
+                if (!m.muted || reason == VIB_CLOSE || reason == VIB_SHUTDOWN) {
+                    o2n_vib_release(&g_vib.motors[i]);
+                }
+            }
+            o2n_spin_unlock(&g_vib_lock);
+        }
+        static const char *const why[] = {"idle/focus", "close", "send error", "213/214", "shutdown"};
+        if (first_seen(O2N_IF_NONE, reason + (ok ? 0 : 8), 12)) {
+            O2N_INFO("vibration: h%x stop on %s %s", m.session, why[reason], ok ? "sent" : "failed");
+        }
+    }
+}
+
+void o2n_ipc_vibration_tick(bool shutdown)
+{
+    vib_cleanup(0, 0, shutdown ? VIB_SHUTDOWN : VIB_IDLE);
+    if (shutdown) {
+        o2n_ipc_vibration_status();
+    }
+}
+
+static void vib_end(O2nIpcCall *c, bool success)
+{
+    VibSend *s = &g_vib_pending[c->vib_slot - 1];
+    if (success) {
+        unsigned overflow = 0;
+        O2nVibMotor m = {.session = s->session, .object = s->object, .aruid = s->aruid,
+                         .updated = s->when};
+        o2n_spin_lock(&g_vib_lock);
+        bool first = !g_vib.latches;
+        for (unsigned i = 0; i < s->count; i++) {
+            m.device = s->devices[i];
+            /* Keep the acknowledged wire payload separate from latch input. */
+            m.mode = g_vib_mode;
+            m.attack_val = s->values[i];
+            if (!o2n_vib_record(&g_vib, m, s->input[i])) {
+                overflow |= 1u << i;
+            }
+        }
+        first = first && g_vib.latches;
+        o2n_spin_unlock(&g_vib_lock);
+        if (first) {
+            O2N_INFO("vibration: stuck rumble muted until the game sends zero");
+        }
+        for (unsigned i = 0; overflow && i < s->count; i++) {
+            if (overflow & (1u << i)) {
+                m.device = s->devices[i];
+                vib_stop(&m);
+            }
+        }
+    } else {
+        vib_cleanup(c->handle, 0, VIB_ERROR);
+    }
+    o2n_spin_lock(&g_vib_lock);
+    s->session = 0;
+    o2n_spin_unlock(&g_vib_lock);
+    c->vib_slot = 0;
+}
+
+static void vib_pointer(uint8_t *x, const void *data)
+{
+    uint64_t a = (uintptr_t)data;
+    o2n_wr32(x, (o2n_rd32(x) & 0xffff003fu) | ((a >> 36 & 63) << 6) | ((a >> 32 & 15) << 12));
+    o2n_wr32(x + 4, (uint32_t)a);
+}
+
+static bool vib_prepare(O2nIpcCall *c, uint8_t *msg, unsigned cmd)
+{
+    /* begin clears req.payload. Both checked layouts align SFCI at 32
+       (20 bytes with PID, 24 with two X descriptors), plus a domain header. */
+    uint8_t *p = msg + (c->req.domain ? 64 : 48);
+    const void *devices = p, *values = p + 4;
+    unsigned count = 1;
+    if (cmd == O2N_VIB_BATCH) {
+        /* Two input pointers, no PID or handles. */
+        for (unsigned i = 0; i < 2; i++) {
+            uint8_t *x = msg + 8 + 8 * i;
+            uint32_t w = o2n_rd32(x), size = w >> 16;
+            uint64_t a = o2n_rd32(x + 4) | ((uint64_t)(w >> 12 & 15) << 32) |
+                         ((uint64_t)(w >> 6 & 63) << 36);
+            if (!i) {
+                count = size / 4;
+                devices = (const void *)(uintptr_t)a;
+            } else {
+                values = (const void *)(uintptr_t)a;
+            }
+            if (!count || count > O2N_VIB_MAX || size != count * (i ? 16 : 4) ||
+                !g_readable || !g_readable(a, size)) {
+                return false;
+            }
+        }
+    }
+    VibSend *s = NULL;
+    o2n_spin_lock(&g_vib_lock);
+    for (unsigned i = 0; i < O2N_ARRAY_SIZE(g_vib_pending); i++) {
+        if (!g_vib_pending[i].session) {
+            s = &g_vib_pending[i];
+            s->session = c->handle;
+            c->vib_slot = i + 1;
+            break;
+        }
+    }
+    o2n_spin_unlock(&g_vib_lock);
+    if (!s) {
+        return false;
+    }
+    s->object = c->req.object_id;
+    s->aruid = o2n_rd64(p + (cmd == O2N_VIB_SINGLE ? 24 : 0));
+    s->count = count;
+    o2n_memcpy(s->devices, devices, count * sizeof(*s->devices));
+    o2n_memcpy(s->values, values, count * sizeof(*s->values));
+    bool changed = false;
+    O2nVibValue sample = {0};
+    for (unsigned i = 0; i < count; i++) {
+        if (!o2n_vib_active(sample)) {
+            sample = s->values[i];
+        }
+        changed |= o2n_vib_sanitize(&s->values[i]);
+    }
+    s->when = g_clock_ms ? g_clock_ms() : 0;
+    o2n_spin_lock(&g_vib_lock);
+    for (unsigned i = 0; i < count; i++) {
+        O2nVibMotor key = {.session = s->session, .object = s->object, .device = s->devices[i]};
+        O2nVibMotor *slot = o2n_vib_slot(&g_vib, key);
+        O2nVibMotor preview = slot && slot->session ? *slot : key;
+        s->input[i] = s->values[i];
+        s->values[i] = o2n_vib_filter(&preview, s->input[i], s->when, g_vib_mode);
+        changed |= o2n_vib_active(s->input[i]) && (preview.muted || g_vib_mode != O2N_VIB_ON);
+    }
+    o2n_spin_unlock(&g_vib_lock);
+    static bool reported;
+    if (o2n_vib_active(sample) && !__atomic_exchange_n(&reported, true, __ATOMIC_RELAXED)) {
+        O2N_INFO("vibration: cmd %u raw low %08x/%08x high %08x/%08x sanitized %u",
+                 c->req.cmd, sample.low, sample.low_hz, sample.high, sample.high_hz, changed);
+    }
+    if (cmd != c->req.cmd) {
+        o2n_wr32(p - 8, cmd);
+        c->sent_as = cmd;
+    }
+    if (cmd == O2N_VIB_SINGLE) {
+        o2n_memcpy(p + 4, s->values, sizeof(*s->values));
+    } else {
+        vib_pointer(msg + 8, s->devices);
+        vib_pointer(msg + 16, s->values);
+    }
+    c->arg_changed = changed;
+    return true;
+}
+
+static void vib_close(uint32_t handle)
+{
+    vib_cleanup(handle, 0, VIB_CLOSE);
+}
+
 static bool hid_command(O2nIpcCall *c, void *msg, size_t cap)
 {
-    if (c->req.cmd != 220 || c->req.control || c->req.domain || cap < 8 ||
-        !plain_cmif_request(msg, cap, o2n_rd32((uint8_t *)msg + 4) & 0x3ffu) ||
+#ifdef __SWITCH__
+    o2n_vib_ensure_nx_mode();
+#endif
+    O2nIpcMsg *r = &c->req;
+    if (!c->parsed || r->control || r->tipc) {
+        return false;
+    }
+    if (r->type == 2 || (r->domain && r->domain_cmd == 2)) {
+        vib_cleanup(c->handle, r->object_id, VIB_CLOSE);
+        return false;
+    }
+    if (!r->cmif) {
+        return false;
+    }
+    uint32_t h0 = o2n_rd32(msg), h1 = o2n_rd32((uint8_t *)msg + 4);
+    unsigned words = h1 & 1023;
+    if (o2n_vib_fallback(r->cmd)) {
+        if (first_seen(O2N_IF_NONE, r->cmd, 11)) {
+            unsigned overhead = 8 + (r->domain ? 4 + r->num_in_objects : 0);
+            O2N_INFO("vibration: hid cmd %u payload %u bytes, answered locally",
+                     r->cmd, words > overhead ? 4 * (words - overhead) : 0);
+        }
+        vib_cleanup(c->handle, 0, VIB_UNSUPPORTED);
+        bool ok = r->domain ? write_reply(msg, cap, 0, NULL, 0, NULL, 0)
+                            : write_plain_reply(msg, cap, 0, NULL, 0, NULL, 0);
+        c->local = true;
+        c->local_kernel_rc = ok ? 0 : 0xd001;
+        return true;
+    }
+    unsigned cmd = o2n_vib_command(r->cmd, words, h0 >> 16, r->send_pid, r->domain);
+    if (cmd && !r->num_copy && !r->num_move && !r->num_in_objects &&
+        (h1 >> 31) == r->send_pid && r->payload_size >= (cmd == O2N_VIB_SINGLE ? 32u : 8u)) {
+        if (vib_prepare(c, msg, cmd)) {
+            return false;
+        }
+        vib_cleanup(c->handle, 0, VIB_ERROR);
+        c->local = true;
+        c->local_kernel_rc = 0xd001;
+        return true;
+    }
+    /* Switch 1 hid closes the session on command 220. */
+    if (r->cmd != 220 || r->domain || !plain_cmif_request(msg, cap, words) ||
         !write_plain_reply(msg, cap, 0, NULL, 0, NULL, 0)) {
         return false;
     }
@@ -3457,9 +3796,539 @@ static bool hid_command(O2nIpcCall *c, void *msg, size_t cap)
     return true;
 }
 
+/* nn::chat::Initialize aborts on a failed open. Keep this entire domain
+   local, including clones. IDs are scoped to this session. The inactive
+   chat state never signals the SDK's IsChatting event. */
+enum { CHAT_USER = 1, CHAT_SHIM, CHAT_LAYOUT, CHAT_CAMERA };
+
+static bool chat_command(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out,
+                         uint32_t *n_close)
+{
+    const O2nIpcMsg *r = &c->req;
+    uint8_t *b = msg;
+    uint32_t h = 0, obj = 0, rc = O2N_IPC_RC_UNKNOWN_COMMAND;
+    c->local = true;
+    c->local_kernel_rc = 0xd001; /* invalid message */
+    if (!c->parsed) {
+        return true;
+    }
+    if (r->type == 2) {
+        c->local_kernel_rc = O2N_IPC_KERNEL_SESSION_CLOSED;
+        return true;
+    }
+    bool clone = r->control && (r->cmd == 2 || r->cmd == 4);
+    bool event = r->domain && r->domain_cmd == 1 &&
+                 ((r->object_id == CHAT_SHIM && r->cmd >= 1 && r->cmd <= 7) ||
+                  (r->object_id == CHAT_LAYOUT && r->cmd == 1));
+    if (c->sm_get || clone || event) {
+        if (cap < (r->tipc ? 20u : event ? 64u : 48u) || !c->make_idle_handle) {
+            return true;
+        }
+        rc = c->make_idle_handle(&h);
+        if (!rc && !event && !name_handle(h, "chat:u", SESS_CHAT)) {
+            close_out[(*n_close)++] = h;
+            rc = O2N_IPC_RC_UNKNOWN_COMMAND;
+        }
+        if (rc) {
+            O2N_ERR("ipc chat:u: cannot create local handle (0x%x)", rc);
+            c->local_kernel_rc = rc;
+            return true;
+        }
+        if (c->sm_get) {
+            O2N_INFO("ipc chat:u: local offline session h%x", h);
+        }
+        if (r->tipc) {
+            o2n_wr32(b, 0);
+            o2n_wr32(b + 4, 0x80000001u);
+            o2n_wr32(b + 8, 1u << 5);
+            o2n_wr32(b + 12, h);
+            o2n_wr32(b + 16, 0);
+        } else if (event) {
+            /* One copy handle fits before the aligned domain reply. */
+            write_reply(msg, cap, 0, NULL, 0, NULL, 0);
+            o2n_wr32(b + 4, 0x8000000cu);
+            o2n_wr32(b + 8, 1u << 1);
+            o2n_wr32(b + 12, h);
+        } else {
+            write_plain_reply(msg, cap, 0, NULL, 0, &h, 1);
+        }
+        c->local_kernel_rc = 0;
+        return true;
+    }
+    if (r->control && r->cmif) {
+        uint8_t data[4] = {0};
+        if (r->cmd == 0 || r->cmd == 3) { /* ConvertToDomain, QueryPointerBufferSize */
+            o2n_wr32(data, r->cmd == 0 ? CHAT_USER : 0);
+            rc = 0;
+        }
+        if (write_plain_reply(msg, cap, rc, data, rc ? 0 : 4, NULL, 0)) {
+            c->local_kernel_rc = 0;
+        }
+        return true;
+    }
+    if (!r->domain) {
+        return true;
+    }
+    if (r->domain_cmd == 2) {
+        rc = 0;
+    } else if (r->domain_cmd == 1 && r->cmif) {
+        if (r->object_id == CHAT_USER) {
+            switch (r->cmd) {
+            case 0:
+                obj = CHAT_SHIM;
+                break;
+            case 2:
+                obj = CHAT_LAYOUT;
+                break;
+            case 3: /* Open virtual camera with PID and AppletResourceUserId. */
+                if (r->send_pid && r->domain_data_size == 24 && r->payload_size >= 8) {
+                    obj = CHAT_CAMERA;
+                }
+                break;
+            case 23: /* SetScreenSharingMode(u32), no video is shared */
+                if (r->domain_data_size == 20 && r->payload_size >= 4) {
+                    rc = 0;
+                }
+                break;
+            }
+        } else if (r->object_id == CHAT_LAYOUT && r->cmd == 0) {
+            rc = 0; /* initialize layout shim */
+        }
+        if (obj) {
+            rc = 0;
+        }
+    }
+    if (write_reply(msg, cap, rc, NULL, 0, &obj, obj ? 1 : 0)) {
+        c->local_kernel_rc = 0;
+    }
+    return true;
+}
+
+/* The old hwopus manager and decoder commands 0..9 stay on the real
+   service. Manager 100 opens a different, asynchronous codec protocol.
+   Its domain children use guest SDK software Opus and the SDK's I/O ring.
+   No libnx service state, heap allocation or worker thread is required. */
+const char *const o2n_opus_names[O2N_OPUS_SYMBOLS] = {
+    "_ZN2nn5codec28GetOpusDecoderWorkBufferSizeEii",
+    "_ZN2nn5codec21InitializeOpusDecoderEPNS0_15OpusDecoderTypeEiiPvm",
+    "_ZN2nn5codec21DecodeOpusInterleavedEPNS0_15OpusDecoderTypeEPmPiPsmPKvm",
+    "_ZN2nn5codec16ResetOpusDecoderEPNS0_15OpusDecoderTypeE",
+    "_ZN2nn5codec39GetOpusMultiStreamDecoderWorkBufferSizeEiiii",
+    "_ZN2nn5codec32InitializeOpusMultiStreamDecoderEPNS0_26OpusMultiStreamDecoderTypeEiiiiPKhPvm",
+    "_ZN2nn5codec32DecodeOpusMultiStreamInterleavedEPNS0_26OpusMultiStreamDecoderTypeEPmPiPsmPKvm",
+    "_ZN2nn5codec27ResetOpusMultiStreamDecoderEPNS0_26OpusMultiStreamDecoderTypeE",
+};
+uintptr_t o2n_opus_sdk[O2N_OPUS_SYMBOLS];
+
+#ifdef __SWITCH__
+extern uint64_t o2n_opus_call(uintptr_t fn, const uint64_t args[8], uintptr_t stack);
+#else
+static uint64_t o2n_opus_call(uintptr_t fn, const uint64_t args[8], uintptr_t stack)
+{
+    (void)stack;
+    return ((uint64_t (*)(const uint64_t *))fn)(args);
+}
+#endif
+
+#define OPUS_CLIENT 0x4f330001u
+#define OPUS_MANAGER 0x4f331000u
+#define OPUS_STACK (128u << 10)
+#define OPUS_BAD 0x7dc6fu
+
+typedef struct {
+    uint32_t domain, reader, writer, connection;
+    uint32_t count, stride, inputs, outputs, slots;
+    uint8_t *work, *io, *ring;
+    uintptr_t stack;
+    bool busy;
+} OpusManager;
+
+static OpusManager g_opus[8];
+static struct {
+    uint32_t handle;
+    uint64_t addr, size;
+} g_opus_tm[32];
+
+static void opus_reset(void)
+{
+    o2n_memset(g_opus, 0, sizeof(g_opus));
+    o2n_memset(g_opus_tm, 0, sizeof(g_opus_tm));
+}
+
+void o2n_opus_transfer(uint32_t handle, uint64_t addr, uint64_t size)
+{
+    if (!handle || !addr || size < OPUS_STACK || addr > UINT64_MAX - size) {
+        return;
+    }
+    o2n_spin_lock(&g_lock);
+    for (unsigned i = 0; i < O2N_ARRAY_SIZE(g_opus_tm); i++) {
+        if (!g_opus_tm[i].handle) {
+            g_opus_tm[i].handle = handle;
+            g_opus_tm[i].addr = addr;
+            g_opus_tm[i].size = size;
+            break;
+        }
+    }
+    o2n_spin_unlock(&g_lock);
+}
+
+/* Applications have zero kernel event quota. A queued connection makes
+   a server port waitable until ResetSignal consumes it. Coalesce signals. */
+static void opus_drop(OpusManager *m)
+{
+#ifdef __SWITCH__
+    if (m->connection) {
+        svcCloseHandle(m->connection);
+    }
+    if (m->writer) {
+        svcCloseHandle(m->writer);
+    }
+#endif
+    m->writer = m->connection = m->reader = 0;
+}
+
+static void opus_close(uint32_t handle)
+{
+    o2n_spin_lock(&g_lock);
+    for (unsigned i = 0; i < O2N_ARRAY_SIZE(g_opus_tm); i++) {
+        if (g_opus_tm[i].handle == handle) {
+            g_opus_tm[i].handle = 0;
+        }
+    }
+    for (unsigned i = 0; i < O2N_ARRAY_SIZE(g_opus); i++) {
+        if (g_opus[i].reader == handle) {
+            opus_drop(&g_opus[i]);
+        }
+    }
+    o2n_spin_unlock(&g_lock);
+}
+
+bool o2n_opus_clear(uint32_t handle, bool reset, uint32_t *rc)
+{
+    if (!handle) {
+        return false;
+    }
+    o2n_spin_lock(&g_lock);
+    for (unsigned i = 0; i < O2N_ARRAY_SIZE(g_opus); i++) {
+        OpusManager *m = &g_opus[i];
+        if (m->reader != handle) {
+            continue;
+        }
+        *rc = 0;
+        if (m->connection) {
+#ifdef __SWITCH__
+            Handle accepted;
+            *rc = svcAcceptSession(&accepted, handle);
+            if (!*rc) {
+                svcCloseHandle(accepted);
+                svcCloseHandle(m->connection);
+            }
+#endif
+            if (!*rc) {
+                m->connection = 0;
+            }
+        } else if (reset) {
+            *rc = 0xfa01; /* InvalidState */
+        }
+        o2n_spin_unlock(&g_lock);
+        return true;
+    }
+    o2n_spin_unlock(&g_lock);
+    return false;
+}
+
+static uint32_t opus_signal(OpusManager *m)
+{
+    uint32_t rc = 0;
+    o2n_spin_lock(&g_lock);
+    if (m->writer && !m->connection) {
+#ifdef __SWITCH__
+        Handle h;
+        rc = svcConnectToPort(&h, m->writer);
+        if (!rc) {
+            m->connection = h;
+        }
+#else
+        m->connection = 1;
+#endif
+    }
+    o2n_spin_unlock(&g_lock);
+    return rc;
+}
+
+/* The 0x120 byte parameter is a tag, sample rate, channels, frame
+   duration (ns), and for multistream the stream counts and channel map. */
+static uint32_t opus_instance(const uint8_t *p, OpusManager *m, uint32_t id)
+{
+    uint32_t type = o2n_rd32(p), rate = o2n_rd32(p + 8), ch = o2n_rd32(p + 12);
+    uint32_t streams = o2n_rd32(p + 24), stereo = o2n_rd32(p + 28);
+    if ((type && rate != 8000 && rate != 12000 && rate != 16000 && rate != 24000 &&
+         rate != 48000) || !ch || ch > 255 || type > 2 || (type == 1 && ch > 2) ||
+        (type == 2 && (!streams || streams > 255 || stereo > streams || streams + stereo > 255))) {
+        return 0;
+    }
+    unsigned k = type == 2 ? 4 : 0;
+    uint64_t args[8] = {rate, ch, streams, stereo};
+    if (type && (!o2n_opus_sdk[k] || !o2n_opus_sdk[k + 1] || !o2n_opus_sdk[k + 2] ||
+                 !o2n_opus_sdk[k + 3])) {
+        return 0;
+    }
+    uint64_t size = type ? o2n_opus_call(o2n_opus_sdk[k], args, 0) : 0;
+    if (size > (1u << 24) || (type && !size)) {
+        return 0;
+    }
+    if (!m) {
+        return (uint32_t)size + 128;
+    }
+    if (id >= m->count || size + 128 > m->stride) {
+        return 0;
+    }
+    uint8_t *d = m->work + (size_t)id * m->stride;
+    o2n_memset(d, 0, 128);
+    if (type) {
+        uint64_t init[8] = {(uintptr_t)(d + 64), rate, ch, streams, stereo,
+                            (uintptr_t)(p + 32), (uintptr_t)(d + 128), size};
+        if (type == 1) {
+            init[3] = init[6];
+            init[4] = size;
+        }
+        if ((uint32_t)o2n_opus_call(o2n_opus_sdk[k + 1], init, m->stack)) {
+            return 0;
+        }
+    }
+    o2n_wr32(d, type + 1);
+    o2n_wr32(d + 4, ch);
+    return 1;
+}
+
+static uint32_t opus_submit(OpusManager *m, const uint8_t *tasks, uint64_t bytes)
+{
+    if (!bytes || bytes % 16 || bytes / 16 > m->slots) {
+        return OPUS_BAD;
+    }
+    uint32_t tail = o2n_rd32(m->ring + 4);
+    uint32_t head = __atomic_load_n((uint32_t *)(m->ring + 68), __ATOMIC_ACQUIRE);
+    uint32_t n = m->slots + 1;
+    if (tail >= n || head >= n || bytes / 16 > (head + n - tail - 1) % n) {
+        return OPUS_BAD;
+    }
+    for (uint64_t pos = 0; pos < bytes; pos += 16) {
+        const uint8_t *t = tasks + pos;
+        uint32_t id = o2n_rd32(t) >> 16, buf = o2n_rd32(t + 4) & 65535;
+        uint32_t len = o2n_rd32(t + 8);
+        if (id >= m->count || buf >= m->slots || len > m->inputs) {
+            return OPUS_BAD;
+        }
+    }
+    for (uint64_t pos = 0; pos < bytes; pos += 16) {
+        const uint8_t *t = tasks + pos;
+        uint32_t id = o2n_rd32(t) >> 16, buf = o2n_rd32(t + 4) & 65535;
+        uint32_t len = o2n_rd32(t + 8), result = OPUS_BAD, produced = 0;
+        uint8_t *d = m->work + (size_t)id * m->stride;
+        uint8_t *in = m->io + (size_t)buf * ((uint64_t)m->inputs + m->outputs);
+        uint8_t *out = in + m->inputs;
+        uint32_t tag = o2n_rd32(d), ch = o2n_rd32(d + 4);
+        if (tag == 1 && len <= m->outputs) {
+            o2n_memcpy(out, in, len);
+            produced = len;
+            result = 0;
+        } else if ((tag == 2 || tag == 3) && ch && ch <= 255) {
+            unsigned k = tag == 3 ? 4 : 0;
+            uint64_t consumed = 0;
+            int32_t frames = 0;
+            uint64_t args[8] = {(uintptr_t)(d + 64), (uintptr_t)&consumed, (uintptr_t)&frames,
+                                (uintptr_t)out, m->outputs, (uintptr_t)in, len};
+            if (t[12]) {
+                o2n_opus_call(o2n_opus_sdk[k + 3], args, m->stack);
+            }
+            if (!(uint32_t)o2n_opus_call(o2n_opus_sdk[k + 2], args, m->stack) &&
+                frames >= 0 && (uint64_t)frames * ch * 2 <= m->outputs) {
+                produced = (uint32_t)frames * ch * 2;
+                result = 0;
+            }
+        }
+        uint8_t *entry = m->ring + 128 + tail * 64;
+        o2n_memcpy(entry, t, 8);
+        o2n_wr64(entry + 8, 0);
+        o2n_wr32(entry + 16, produced);
+        o2n_wr32(entry + 20, result);
+        tail = (tail + 1) % n;
+    }
+    __atomic_store_n((uint32_t *)(m->ring + 4), tail, __ATOMIC_RELEASE);
+    return opus_signal(m);
+}
+
+static uint32_t opus_open(O2nIpcCall *c, const uint8_t *p, uint32_t domain,
+                          uint32_t *obj, uint32_t *reader, uint32_t *id)
+{
+    uint64_t tm = o2n_rd64(p + 96), addr = o2n_rd64(p + 104), size = o2n_rd64(p + 112);
+    uint32_t io = o2n_rd32(p + 36), ring = o2n_rd32(p + 44);
+    uint32_t stride = o2n_rd32(p + 52), count = o2n_rd32(p + 56);
+    uint32_t input = o2n_rd32(p + 60), output = o2n_rd32(p + 64), slots = o2n_rd32(p + 68);
+    if (o2n_rd32(p) != 1 || !count || count > 65535 || !slots || slots > 255 ||
+        !input || !output || stride < 128 || ((addr | io | ring | stride) & 63) ||
+        tm < OPUS_STACK || (uint64_t)stride * count > tm - OPUS_STACK ||
+        !addr || addr > UINT64_MAX - size || size > UINT32_MAX ||
+        io + ((uint64_t)input + output) * slots > ring ||
+        ring + 128ull + (slots + 1ull) * 64 > size ||
+        (g_writable && !g_writable(addr, size))) {
+        return OPUS_BAD;
+    }
+    uint32_t rc = OPUS_BAD;
+    o2n_spin_lock(&g_lock);
+    uintptr_t base = 0;
+    for (unsigned i = 0; i < O2N_ARRAY_SIZE(g_opus_tm); i++) {
+        if (g_opus_tm[i].handle == c->req.handles[0] && g_opus_tm[i].size == tm &&
+            g_opus_tm[i].addr + tm == addr) {
+            base = g_opus_tm[i].addr;
+            break;
+        }
+    }
+    for (unsigned i = 0; base && i < O2N_ARRAY_SIZE(g_opus); i++) {
+        OpusManager *m = &g_opus[i];
+        if (m->domain || m->busy) {
+            continue;
+        }
+        uint32_t writer = 0;
+#ifdef __SWITCH__
+        rc = svcCreatePort(reader, &writer, 1, false, NULL);
+#else
+        rc = c->make_idle_handle ? c->make_idle_handle(reader) : OPUS_BAD;
+        writer = *reader;
+#endif
+        if (!rc) {
+            m->domain = domain;
+            m->writer = writer;
+            m->reader = *reader;
+            m->count = count;
+            m->stride = stride;
+            m->inputs = input;
+            m->outputs = output;
+            m->slots = slots;
+            m->work = (uint8_t *)base;
+            m->stack = base + OPUS_STACK;
+            m->work += OPUS_STACK;
+            m->io = (uint8_t *)(uintptr_t)(addr + io);
+            m->ring = (uint8_t *)(uintptr_t)(addr + ring);
+            *id = i;
+            *obj = OPUS_MANAGER + i;
+        }
+        break;
+    }
+    o2n_spin_unlock(&g_lock);
+    return rc;
+}
+
+static bool opus_command(O2nIpcCall *c, void *msg, size_t cap)
+{
+    O2nIpcMsg r;
+    if (!c->parsed || !c->req.domain || c->req.control ||
+        o2n_memcmp(c->name, "hwopus", 6) || (c->name[6] && c->name[6] != ':') ||
+        o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &r)) {
+        return false;
+    }
+    bool client = r.object_id == OPUS_CLIENT;
+    uint32_t index = r.object_id - OPUS_MANAGER;
+    bool manager = index < O2N_ARRAY_SIZE(g_opus);
+    if (!client && !manager && !(r.domain_cmd == 1 && r.cmd == 100)) {
+        return false;
+    }
+    c->local = true;
+    c->local_kernel_rc = 0xd001;
+    if (cap < 64) {
+        return true;
+    }
+    uint32_t rc = O2N_IPC_RC_UNKNOWN_COMMAND, obj = 0, reader = 0, value = 0, length = 0;
+    uint32_t domain = domain_make(c->handle);
+    FirstBuf buf = {0};
+    int buffers = walk_buffers(msg, cap, BUFFERS_IN, first_buf, &buf);
+    bool input = buffers == 1 && buf.addr && buf.size <= 255 * 16 &&
+                 (!g_readable || g_readable(buf.addr, buf.size));
+    bool valid = r.domain_cmd == 1 && r.cmif && !r.num_in_objects && !r.num_move &&
+                 r.domain_data_size >= 16 && r.domain_data_size - 16u <= r.payload_size;
+    if (domain && !client && !manager && valid && r.domain_data_size == 16 && !r.num_copy) {
+        obj = OPUS_CLIENT;
+        rc = 0;
+        if (first_seen(O2N_IF_NONE, 100, 10)) {
+            O2N_INFO("ipc hwopus: local asynchronous codec client using SDK software decoders");
+        }
+    } else if (domain && client) {
+        if (r.domain_cmd == 2) {
+            rc = 0;
+        } else if (valid && !r.num_copy && r.cmd == 0 && input && buf.size == 0x120) {
+            value = opus_instance((const uint8_t *)(uintptr_t)buf.addr, NULL, 0);
+            length = 4;
+            rc = value ? 0 : OPUS_BAD;
+        } else if (valid && !r.num_copy && r.cmd == 1 && r.domain_data_size == 20) {
+            value = OPUS_STACK;
+            length = 4;
+            rc = 0;
+        } else if (valid && r.cmd == 10 && r.num_copy == 2 && r.domain_data_size == 144) {
+            rc = opus_open(c, r.payload, domain, &obj, &reader, &value);
+            length = 4;
+        }
+    } else if (domain && manager) {
+        OpusManager *m = &g_opus[index];
+        o2n_spin_lock(&g_lock);
+        bool acquired = !m->busy && m->domain == domain;
+        if (acquired) {
+            m->busy = true;
+        }
+        o2n_spin_unlock(&g_lock);
+        if (acquired) {
+            if (valid && !r.num_copy) {
+                if (r.cmd == 0 && r.domain_data_size == 20 && input && buf.size == 0x120) {
+                    rc = opus_instance((const uint8_t *)(uintptr_t)buf.addr, m,
+                                       o2n_rd32(r.payload)) ? 0 : OPUS_BAD;
+                } else if (r.cmd == 1 && r.domain_data_size == 20) {
+                    uint32_t id = o2n_rd32(r.payload);
+                    if (id < m->count) {
+                        o2n_wr32(m->work + (size_t)id * m->stride, 0);
+                        rc = 0;
+                    }
+                } else if (r.cmd == 10 && input) {
+                    rc = opus_submit(m, (const uint8_t *)(uintptr_t)buf.addr, buf.size);
+                }
+            }
+            o2n_spin_lock(&g_lock);
+            if (r.domain_cmd == 2) {
+                opus_drop(m);
+                m->domain = 0;
+                rc = 0;
+            }
+            m->busy = false;
+            o2n_spin_unlock(&g_lock);
+        }
+    }
+    uint8_t data[4];
+    if ((client || manager) && r.domain_cmd == 1 &&
+        first_seen(O2N_IF_NONE, (r.cmd & 0xff) | (manager ? 256 : 0) | (rc ? 512 : 0), 14)) {
+        O2N_INFO("ipc hwopus: %s cmd %u result 0x%x input %lu bytes",
+                 client ? "client" : "manager", r.cmd, rc, (unsigned long)buf.size);
+    }
+    o2n_wr32(data, value);
+    if (write_reply(msg, cap, rc, data, rc ? 0 : length, &obj, obj ? 1 : 0)) {
+        if (reader) {
+            uint8_t *b = msg;
+            o2n_wr32(b + 4, 0x8000000eu);
+            o2n_wr32(b + 8, 2);
+            o2n_wr32(b + 12, reader);
+        }
+        c->local_kernel_rc = 0;
+    }
+    return true;
+}
+
 bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, uint32_t *n_close)
 {
     *n_close = 0;
+    if (opus_command(c, msg, cap)) {
+        return true;
+    }
+    if (c->session_kind == SESS_CHAT ||
+        (c->sm_get && o2n_memcmp(c->sm_name, "chat:u\0", 8) == 0)) {
+        return chat_command(c, msg, cap, close_out, n_close);
+    }
     if (c->aud_refused) {
         static bool warned;
         if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED)) {
@@ -3482,7 +4351,7 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
         /* A blocking BSD request can hold up other requests on this session. */
         return shared_clone(c, msg, cap, kind == SESS_BSD);
     }
-    if (kind == SESS_HID) {
+    if (c->session_kind == SESS_HID) {
         return hid_command(c, msg, cap);
     }
     if (kind == SESS_RO && !c->req.control && !c->req.domain) {
@@ -3675,6 +4544,9 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
     bool closed = c->parsed && c->req.type == 2 && kernel_rc == O2N_IPC_KERNEL_SESSION_CLOSED;
     bool fail = result != 0 && !closed;
     c->result = result;
+    if (c->vib_slot) {
+        vib_end(c, have_resp && !fail);
+    }
     if (c->aud_stage) {
         stage_end(c, have_resp && !fail);
     }
@@ -3769,6 +4641,17 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
     if (kernel_rc == 0 && !closed) {
         applet_end(c, result);
         am_note(c, have_resp ? &resp : NULL);
+        /* Keep the real mode above for present and clocks. Only change
+           GetOperationMode (u8) and GetPerformanceMode (u32) in the reply. */
+        if (g_game_handheld && have_resp && !result && !c->local &&
+            c->iface == O2N_IF_AM_COMMON_STATE && c->req.cmif && !c->req.control &&
+            (c->req.cmd == 5 || c->req.cmd == 6) && resp.payload) {
+            size_t len = c->req.cmd == 5 ? 1 : 4;
+            uintptr_t off = (uintptr_t)resp.payload - (uintptr_t)msg;
+            if (resp.payload_size >= len && cap >= len && off <= cap - len) {
+                o2n_memset((uint8_t *)msg + off, 0, len);
+            }
+        }
     }
     if (trace_mode == O2N_TRACE_OFF) {
         uint32_t a, b;

@@ -50,11 +50,14 @@ sealed class Accessor : IGpuAccessor
     // uam's patched GLSL front end keeps !(a < b) unordered, and its != is unordered (TGSI FSNE).
     public bool QueryHostNegatedFloatCompareIsUnordered() => H("QueryHostNegatedFloatCompareIsUnordered", Glsl);
     // uam's GLSL has no separate textures and samplers; it has GL_ARB_bindless_texture, and the runtime binds the game's pools as deko3d's descriptor sets.
+    public bool PreferPoolSamplers { get; init; }
+    public bool QueryPreferPoolSamplers() => PreferPoolSamplers;
     public bool QueryHostBindlessPoolHandles() => H("QueryHostBindlessPoolHandles", Glsl);
     // The runtime's support buffer has render scale 1 everywhere, always (nvn_dk.c).
     public bool QueryHostNeverScalesRenderTargets() => H("QueryHostNeverScalesRenderTargets", Glsl);
     // Short predicated blocks before their branch (ConditionalHoist); the host file's false builds without them.
-    public bool QueryHostConditionalHoist() => H("QueryHostConditionalHoist", true);
+    public bool QueryHostConditionalHoist() => (string)_job["tune_variant"] != "no-conditional-hoist" &&
+        H("QueryHostConditionalHoist", true);
     // Compute loops end after 2^20 rounds (GlslGenerator LoopGuardRounds): their bounds often come from storage buffer
     // data, and one that reads differently here than on the console must not keep the GPU busy. The host file sets it for
     // every stage.
@@ -65,6 +68,15 @@ sealed class Accessor : IGpuAccessor
         (H("QueryHostReducedPrecision", false) ||
          (H("QueryHostReducedPrecisionFragment", false) && (string)_job["stage"] == "ps"));
 
+    public bool QueryHostFoldImmutableC1() => Glsl &&
+        ((string)_job["tune_variant"] == "c1-fold" || H("QueryHostFoldImmutableC1", false));
+    public bool QueryHostLoopInvariantMotion() => Glsl &&
+        ((string)_job["tune_variant"] == "licm" || H("QueryHostLoopInvariantMotion", false));
+    public uint QueryHostUsedOutputsMask() => Glsl && (string)_job["stage"] == "vs" &&
+        !((bool?)_job["xfb"] ?? false) && !H("QueryTransformFeedbackEnabled", false)
+        ? (uint?)_job["used_outputs_mask"] ?? (uint?)_host?["used_outputs_mask"] ?? uint.MaxValue
+        : uint.MaxValue;
+
     public int QueryConstantBuffer1Size() => _c1.Length;
     public uint ConstantBuffer1Read(int offset)
     {
@@ -74,8 +86,12 @@ sealed class Accessor : IGpuAccessor
     }
     public int[] QueryAmpereComputeC0Layout() => _job["nvn2_cs"] is JsonArray l ? l.Select(v => (int)v).ToArray() : null;
     public int QueryAmpereStageBank() => _job["stage_bank"] is JsonNode b ? (int)b : -1;
-    // Job "ubo_table_cbuf" (o2n_shbuild.py sbuf_retry): uniform-table loads read constant buffers, not storage bindings.
-    public bool QueryComputeUniformTableAsConstant() => _job["ubo_table_cbuf"] is JsonNode n && (bool)n;
+    public bool PackedFp16 { get; init; }
+    public bool QueryHostPackedFp16() => Glsl && PackedFp16;
+    public bool UniformTableCandidate { get; private set; }
+    public void ReportComputeUniformTableCandidate() => UniformTableCandidate = true;
+    public bool QueryComputeUniformTableAsConstant() => (_job["ubo_table_cbuf"] is JsonNode n && (bool)n) ||
+        ((string)_job["stage"] == "cs" && H("QueryComputeUniformTableAsConstant", false));
     // Raw global memory through the runtime's window binding (nvn_dk.c raw_stage): GLSL has no pointers.
     public bool QueryHostRawWindow() => H("QueryHostRawWindow", false);
     // Texture handles whose array samples read layer 0 (pitch-linear textures bound there): "layer_clamp": [8, ...].
@@ -156,9 +172,34 @@ sealed class Accessor : IGpuAccessor
         false, 1f, AlphaTestOp.Always, 0f, default, true, default, false, false, false, false);
     // Per-job override of the texture type for a handle (TXQ has no type): "sampler_types":
     // {"<handle>": "Texture3D", ...}. Default as the library: Texture2D.
+    readonly HashSet<int> _depthQueries = new();
+    public Dictionary<int, SamplerType> InferredTypes { get; init; }
+    public void NoteDepthQuery(int handle) => _depthQueries.Add(handle);
+
+    public Dictionary<int, SamplerType> InferDepthTypes(ShaderProgramInfo info)
+    {
+        if (_depthQueries.Count == 0) return null;
+        var result = new Dictionary<int, SamplerType>();
+        foreach (int handle in _depthQueries)
+        {
+            var shapes = info.Images.Concat(info.Textures)
+                .Where(t => t.CbufSlot < 0 && t.HandleIndex == handle && t.Type != SamplerType.Texture2D)
+                .Select(t => t.Type).Distinct().ToArray();
+            // For a size-only query the descriptor supplies depth/layers.
+            // Use the same third-component overload as native pool TXQ.
+            if (shapes.Length == 0 && info.Textures.Any(t => t.CbufSlot < 0 && t.HandleIndex == handle))
+                result.Add(handle, SamplerType.Texture3D);
+            else if (shapes.Length == 1 && (shapes[0] == SamplerType.Texture3D ||
+                shapes[0] == (SamplerType.Texture2D | SamplerType.Array)))
+                result.Add(handle, shapes[0]);
+        }
+        return result.Count == 0 ? null : result;
+    }
+
     public SamplerType QuerySamplerType(int handle, int cbufSlot = -1) =>
         _job["sampler_types"] is JsonObject o && o[handle.ToString()] is JsonNode n
-            ? Enum.Parse<SamplerType>((string)n) : SamplerType.Texture2D;
+            ? Enum.Parse<SamplerType>((string)n)
+            : InferredTypes != null && InferredTypes.TryGetValue(handle, out var type) ? type : SamplerType.Texture2D;
     // Per-job image formats by handle (from the runtime's logs/shader-images.txt): "image_formats":
     // {"<handle>": "R32Float", ...}; image slot r is handle 72 + 2r. The declared type only: uam keeps an
     // image load formatted (SULD.P), which the hardware converts by the format of the image bound.
@@ -169,7 +210,8 @@ sealed class Accessor : IGpuAccessor
     // image load (the shipped packs were all translated with this answer).
     public bool QueryHostSupportsImageLoadFormatted() => H("QueryHostSupportsImageLoadFormatted", false);
     public bool QueryHostSupportsLayerVertexTessellation() => H("QueryHostSupportsLayerVertexTessellation", true);
-    public bool QueryHostSupportsNonConstantTextureOffset() => H("QueryHostSupportsNonConstantTextureOffset", true);
+    public bool QueryHostSupportsNonConstantTextureOffset() => H("QueryHostSupportsNonConstantTextureOffset", false);
+    public bool QueryHostSupportsNonConstantGatherOffset() => H("QueryHostSupportsNonConstantGatherOffset", true);
     // GLSL (and so uam) takes textureGatherOffsets' four offsets as constants only; one offset may be a register
     public bool QueryHostSupportsNonConstantTextureGatherOffsets() => H("QueryHostSupportsNonConstantTextureGatherOffsets", false);
     public bool QueryHostSupportsScaledVertexFormats() => H("QueryHostSupportsScaledVertexFormats", true);
@@ -238,17 +280,52 @@ static class Program
     };
 
     // Bump when the front end changes generated code or binding metadata.
-    const int XLATE_FORMAT_VERSION = 7;
+    const int XLATE_FORMAT_VERSION = 10;
 
     static int Main(string[] args)
     {
         bool relaxFragmentPrecise = args.Contains("--relax-frag-precise");
-        if (relaxFragmentPrecise)
+        bool packedFp16 = args.Contains("--packed-fp16");
+        var overrides = new JsonObject();
+        foreach (var (flag, name, value) in new[]
         {
-            args = args.Where(arg => arg != "--relax-frag-precise").ToArray();
+            ("--c1-fold", "QueryHostFoldImmutableC1", true),
+            ("--licm", "QueryHostLoopInvariantMotion", true),
+            ("--no-conditional-hoist", "QueryHostConditionalHoist", false),
+            ("--compute-cbuf-opt", "QueryComputeUniformTableAsConstant", true),
+        })
+        {
+            if (args.Contains(flag))
+            {
+                overrides[name] = value;
+                args = args.Where(a => a != flag).ToArray();
+            }
+        }
+        int mask = Array.IndexOf(args, "--used-outputs-mask");
+        if (mask >= 0)
+        {
+            if (mask + 1 >= args.Length || !uint.TryParse(
+                args[mask + 1].StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? args[mask + 1][2..] : args[mask + 1],
+                System.Globalization.NumberStyles.HexNumber, null, out uint used))
+            {
+                Console.Error.WriteLine("--used-outputs-mask requires a 32-bit hex value");
+                return 2;
+            }
+            overrides["used_outputs_mask"] = used;
+            args = args.Where((_, i) => i != mask && i != mask + 1).ToArray();
+        }
+        JsonObject ReadHost(string path)
+        {
+            var result = path == null ? new JsonObject() : JsonNode.Parse(File.ReadAllText(path)).AsObject();
+            foreach (var pair in overrides) result[pair.Key] = pair.Value.DeepClone();
+            return result;
+        }
+        if (relaxFragmentPrecise || packedFp16 || overrides.Count != 0)
+        {
+            args = args.Where(arg => arg != "--relax-frag-precise" && arg != "--packed-fp16").ToArray();
             if (args.Length == 0 || args[0] is not ("glsl" or "worker"))
             {
-                Console.Error.WriteLine("--relax-frag-precise is supported by glsl and worker.");
+                Console.Error.WriteLine("Shader optimization flags are supported by glsl and worker.");
                 return 2;
             }
         }
@@ -262,23 +339,24 @@ static class Program
         if (args.Length == 1 && args[0] == "selftest")
         {
             return GeometryInputTest.Run() | HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run() | UboBindlessTest.Run() |
-                   FragmentPrecisionTest.Run() | GlobalMemoryTest.Run();
+                   FragmentPrecisionTest.Run() | GlobalMemoryTest.Run() | PackedHalfTest.Run() | PipelineTest.Run() | ResourceLimitTest.Run();
         }
 
         if (args.Length is 1 or 2 && args[0] == "worker")
         {
-            return Worker(args.Length == 2 ? JsonNode.Parse(File.ReadAllText(args[1])).AsObject() : null, relaxFragmentPrecise);
+            return Worker(ReadHost(args.Length == 2 ? args[1] : null), relaxFragmentPrecise, packedFp16);
         }
 
         if (args.Length is < 3 or > 4)
         {
-            Console.Error.WriteLine("Usage: o2n_xlate glsl|spv <jobs.json> <output> [host.json] [--relax-frag-precise]");
+            Console.Error.WriteLine("Usage: o2n_xlate glsl|spv <jobs.json> <output> [host.json] [--relax-frag-precise] [--packed-fp16] " +
+                "[--c1-fold] [--licm] [--no-conditional-hoist] [--compute-cbuf-opt] [--used-outputs-mask HEX]");
             return 2;
         }
 
         bool glsl = args[0] == "glsl";
         var jobs = JsonNode.Parse(File.ReadAllText(args[1])).AsArray();
-        JsonObject host = args.Length > 3 ? JsonNode.Parse(File.ReadAllText(args[3])).AsObject() : null;
+        JsonObject host = ReadHost(args.Length > 3 ? args[3] : null);
         string outDir = args[2];
         Directory.CreateDirectory(outDir);
         int ok = 0, bad = 0;
@@ -289,7 +367,7 @@ static class Program
             {
                 byte[] code = File.ReadAllBytes((string)job["code"]);
                 byte[] c1 = job["c1"] is JsonNode c ? File.ReadAllBytes((string)c) : Array.Empty<byte>();
-                var (program, bindings) = Translate(code, c1, job, host, glsl, relaxFragmentPrecise);
+                var (program, bindings) = Translate(code, c1, job, host, glsl, relaxFragmentPrecise, packedFp16);
                 if (glsl) File.WriteAllText(Path.Combine(outDir, key + ".glsl"), program.Code);
                 else File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), program.BinaryCode);
                 File.WriteAllText(Path.Combine(outDir, key + ".json"), bindings);
@@ -306,13 +384,19 @@ static class Program
         return bad == 0 ? 0 : 1;
     }
 
-    static (ShaderProgram, string) Translate(byte[] code, byte[] c1, JsonObject job, JsonObject host, bool glsl,
-                                                      bool relaxFragmentPrecise)
+    internal static bool NeedsPoolSamplers(IEnumerable<TextureDescriptor> textures) =>
+        textures.Any(t => t.Binding < (1 << 24) && t.Binding + t.ArrayLength > 32);
+
+    internal static (ShaderProgram, string) Translate(byte[] code, byte[] c1, JsonObject job, JsonObject host, bool glsl,
+                                                      bool relaxFragmentPrecise, bool packedFp16)
     {
         string key = (string)job["key"], stage = (string)job["stage"];
-        var acc = new Accessor(code, c1, job, host)
+        Accessor MakeAccessor(bool preferPool, Dictionary<int, SamplerType> inferred = null) => new Accessor(code, c1, job, host)
         {
+            PreferPoolSamplers = preferPool,
+            InferredTypes = inferred,
             Glsl = glsl,
+            PackedFp16 = packedFp16,
             RelaxFragmentPrecise = relaxFragmentPrecise,
         };
         var flags = TranslationFlags.Ampere | (stage == "cs" ? TranslationFlags.Compute : 0) |
@@ -320,12 +404,25 @@ static class Program
                     (Environment.GetEnvironmentVariable("O2N_DEBUGMODE") == "1" ? TranslationFlags.DebugMode : 0);
         var opts = new TranslationOptions(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv,
                                           glsl ? TargetApi.OpenGL : TargetApi.Vulkan, flags);
+        var acc = MakeAccessor(false);
         ShaderProgram p = Translator.CreateContext(0, acc, opts).Translate();
+        // Resolve untyped TXQ and static sampler pressure once, after all
+        // instructions (including later surface uses) have been decoded.
+        var inferred = glsl ? acc.InferDepthTypes(p.Info) : null;
+        bool preferPool = glsl && acc.QueryHostBindlessPoolHandles() && NeedsPoolSamplers(p.Info.Textures);
+        if (preferPool || inferred != null)
+        {
+            acc = MakeAccessor(preferPool, inferred);
+            p = Translator.CreateContext(0, acc, opts).Translate();
+        }
+        if (glsl && (p.Code.Contains("gl_BaryCoordEXT") || p.Code.Contains("gl_BaryCoordNoPerspEXT")))
+            throw new NotSupportedException("Fragment barycentric coordinates require primitive inputs unavailable in uam GLSL.");
         var res = new JsonObject
         {
             ["key"] = key, ["stage"] = stage, ["program_stage"] = p.Info.Stage.ToString(),
             ["notes"] = new JsonArray(acc.Notes.ConvertAll(n => (JsonNode)n).ToArray()),
         };
+        if (acc.UniformTableCandidate) res["ubo_table_candidate"] = true;
         var cb = new JsonArray(); foreach (var b in p.Info.CBuffers) cb.Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot });
         var sb = new JsonArray(); foreach (var b in p.Info.SBuffers) sb.Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot, ["cb_slot"] = b.SbCbSlot, ["cb_offset"] = b.SbCbOffset });
         var tx = new JsonArray(); foreach (var t in p.Info.Textures) tx.Add((JsonNode)new JsonObject { ["binding"] = t.Binding, ["type"] = t.Type.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex, ["array"] = t.ArrayLength });
@@ -373,7 +470,7 @@ static class Program
         return data;
     }
 
-    static int Worker(JsonObject host, bool relaxFragmentPrecise)
+    static int Worker(JsonObject host, bool relaxFragmentPrecise, bool packedFp16)
     {
         var utf8 = new UTF8Encoding(false);
         using var input = new StreamReader(Console.OpenStandardInput(), utf8);
@@ -391,7 +488,7 @@ static class Program
                     var job = JsonNode.Parse(line).AsObject();
                     string gzPath = (string)job["glsl_gz"], jsonPath = (string)job["bindings"];
                     byte[] code = ReadInput(job, "code", parts), c1 = ReadInput(job, "c1", parts);
-                    var (program, bindings) = Translate(code, c1, job, host, true, relaxFragmentPrecise);
+                    var (program, bindings) = Translate(code, c1, job, host, true, relaxFragmentPrecise, packedFp16);
                     byte[] glsl = utf8.GetBytes(program.Code);
                     try
                     {

@@ -3,6 +3,7 @@
 
 #include "nvn_range.h"
 #include "o2n/giveback.h"
+#include "o2n/gpumap.h"
 
 #define CHUNK O2N_GB_CHUNK
 #define WINDOW (1ull << NVN_RANGE_SHIFT)
@@ -323,8 +324,169 @@ static void whole_pool_premap(void)
     assert(!o2n_nvn_premap_reusable(cap, 0, 4096, true));
 }
 
+static void copy_and_buffer_ranges(void)
+{
+    O2nNvnPinnedBuffer pin = {4096, 8192};
+    assert(o2n_nvn_pinned_gpu(pin, CHUNK, BASE, CHUNK + 4096, 8192) == BASE + 4096);
+    assert(o2n_nvn_pinned_gpu(pin, CHUNK, BASE, CHUNK + 12287, 1) == BASE + 12287);
+    assert(!o2n_nvn_pinned_gpu(pin, CHUNK, BASE, CHUNK + 4095, 1));
+    assert(!o2n_nvn_pinned_gpu(pin, CHUNK, BASE, CHUNK + 12287, 2));
+    assert(!o2n_nvn_pinned_gpu(pin, CHUNK, BASE, CHUNK + 4096, UINT64_MAX));
+    assert(!o2n_nvn_pinned_gpu(pin, CHUNK, BASE, UINT64_MAX, 1));
+    assert(!o2n_nvn_pinned_gpu(pin, CHUNK, BASE, 0, 1));
+    assert(!o2n_nvn_pinned_gpu(pin, CHUNK, BASE, CHUNK + 4096, 0));
+
+    NvnView v = {.set = NVN_VIEW_LEVELS | NVN_VIEW_LAYERS | NVN_VIEW_FORMAT | NVN_VIEW_TARGET,
+                 .nlevels = 1, .nlayers = 1, .format = NVN_FORMAT_RGBA8, .target = NVN_TARGET_2D};
+    assert(o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    v.format = NVN_FORMAT_RGBA8_SRGB;
+    assert(!o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    v.format = NVN_FORMAT_RGBA8;
+    v.min_layer = 1;
+    assert(!o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    v.min_layer = 0;
+    v.set |= NVN_VIEW_SWIZZLE;
+    assert(!o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    NvnCopyRegion wide = {0, 0, 0, 348, 28, 1};
+    assert(o2n_nvn_copy_2d_side(0x25, NVN_TARGET_2D, 1, 1, 1, 348, 28, &wide));
+    wide.x++;
+    assert(!o2n_nvn_copy_2d_side(0x25, NVN_TARGET_2D, 1, 1, 1, 348, 28, &wide));
+    NvnCopyRegion r = {0, 0, 0, 41, 53, 1};
+    bool verified[NVN_FORMAT_COUNT] = {0};
+    for (unsigned f = 0; f < 256; f++) {
+        bool allowed = f == 1 || f == 5 || f == 0x25 || f == 0x34 || f == 0x38;
+        assert(o2n_nvn_copy_2d_side(f, NVN_TARGET_2D, 0, 1, 1, 41, 53, &r) == allowed);
+        assert(!o2n_nvn_copy_pair(f, f, verified));
+        if (!allowed) {
+            continue;
+        }
+        verified[f] = true;
+        v.set &= ~NVN_VIEW_SWIZZLE;
+        v.format = f;
+        assert(o2n_nvn_copy_base_view(&v, f));
+        assert(!o2n_nvn_copy_base_view(&v, f + 1));
+        for (unsigned other = 0; other < 256; other++) {
+            assert(o2n_nvn_copy_pair(f, other, verified) == (f == other));
+            assert(o2n_nvn_copy_pair(other, other, verified) == (f == other));
+        }
+        verified[f] = false;
+    }
+    assert(o2n_nvn_copy_2d_side(0x25, NVN_TARGET_2D, 1, 1, 1, 41, 53, &r));
+    assert(!o2n_nvn_copy_2d_side(0x25, NVN_TARGET_3D, 1, 1, 1, 41, 53, &r));
+    assert(!o2n_nvn_copy_2d_side(0x25, NVN_TARGET_2D, 2, 1, 1, 41, 53, &r));
+    assert(!o2n_nvn_copy_2d_side(0x25, NVN_TARGET_2D, 1, 2, 1, 41, 53, &r));
+    assert(!o2n_nvn_copy_2d_side(0x25, NVN_TARGET_2D, 1, 1, 2, 41, 53, &r));
+    assert(!o2n_nvn_copy_2d_side(0x25, NVN_TARGET_2D, 1, 1, 1, 42, 53, &r));
+    r.z = 1;
+    assert(!o2n_nvn_copy_2d_side(0x25, NVN_TARGET_2D, 1, 1, 1, 41, 53, &r));
+
+    const uint64_t small = 1ull << NVN_RANGE_TEXTURE_SHIFT;
+    assert(o2n_nvn_buffer_growth(small, small, true, true) == WINDOW);
+    assert(o2n_nvn_buffer_growth(0, small, true, true) == 0);
+    assert(o2n_nvn_buffer_growth(small, small, false, true) == small);
+    assert(o2n_nvn_buffer_growth(small, small, true, false) == small);
+    assert(o2n_nvn_buffer_growth(small, WINDOW, true, true) == small);
+
+    /* Consecutive buffer requests from a capped pool. A hole before
+       the tail must stop growth even when the rest is resident. */
+    const O2nNvnRangeBounds pool = {0, 3 * WINDOW}, none = {0};
+    ResidentRuns runs = {{0, small}, {small, 3 * WINDOW}};
+    uint64_t cap = o2n_nvn_buffer_growth(small, small, true, true);
+    check(o2n_nvn_range_resident(runs.first, pool, none, cap, 4096, resident_run, &runs),
+          0, WINDOW);
+    runs.tail.lo += 4096;
+    check(o2n_nvn_range_resident(runs.first, pool, none, cap, 4096, resident_run, &runs),
+          0, small);
+
+    uint64_t bits[2] = {0};
+    O2nNvnRangeBounds span = {63 * CHUNK, 64 * CHUNK};
+    assert(o2n_nvn_range_mark(bits, BASE + 4096, span, CHUNK));
+    assert(bits[0] == (1ull << 63) && bits[1] == 1);
+    assert(!o2n_nvn_range_mark(bits, BASE + 4096, span, CHUNK));
+    span.hi += CHUNK;
+    assert(o2n_nvn_range_mark(bits, BASE + 4096, span, CHUNK));
+    assert(bits[1] == 3);
+}
+
+static void permanent_blocks(void)
+{
+    O2nNvnWindowPins pins = {0};
+    O2nNvnRangeBounds b = {WINDOW - 4096, WINDOW + 65536};
+    uint64_t off = WINDOW - 128;
+    o2n_nvn_pin_block(&pins, b, BASE, off, 256, true);
+    assert(o2n_nvn_window_gpu(&pins, off, 256) == BASE + 3968);
+    for (unsigned i = 0; i < 256; i++) {
+        uint64_t start = WINDOW + i * 256;
+        o2n_nvn_pin_block(&pins, b, BASE, start, 128, true);
+        assert(o2n_nvn_window_gpu(&pins, start, 128) == BASE + 4096 + i * 256);
+    }
+    assert(!pins.gpu[1]);
+    assert(!o2n_nvn_window_gpu(&pins, b.lo - 1, 1));
+    assert(!o2n_nvn_window_gpu(&pins, b.hi - 1, 2));
+    assert(!o2n_nvn_window_gpu(&pins, off, 0));
+    assert(!o2n_nvn_window_gpu(&pins, off, UINT64_MAX));
+    pins = (O2nNvnWindowPins){0};
+    o2n_nvn_pin_block(&pins, b, 0, off, 256, true);
+    o2n_nvn_pin_block(&pins, b, UINT64_MAX, off, 256, true);
+    o2n_nvn_pin_block(&pins, b, BASE, b.lo - 1, 1, true);
+    o2n_nvn_pin_block(&pins, b, BASE, b.hi - 1, 2, true);
+    o2n_nvn_pin_block(&pins, b, BASE, off, 0, true);
+    assert(!pins.gpu[0]);
+    o2n_nvn_pin_block(&pins, b, BASE, off, 256, false);
+    assert(!o2n_nvn_window_gpu(&pins, off - 1, 1));
+    assert(!o2n_nvn_window_gpu(&pins, off, 257));
+    assert(o2n_nvn_window_gpu(&pins, off, 256) == BASE + 3968);
+    o2n_nvn_pin_block(&pins, b, BASE * 2, off + 256, 64, false);
+    assert(!o2n_nvn_window_gpu(&pins, off, 320));
+    assert(o2n_nvn_window_gpu(&pins, off + 256, 64) == BASE * 2 + 4224);
+}
+
 int main(void)
 {
+    permanent_blocks();
+    /* Repeated GetAddress and uniform sub-binds in one retired-pool
+       window. Never authorize a gap, a stand-in or a stale pool. */
+    O2nNvnWindowPins pins = {0};
+    unsigned calls = 0;
+    NvnPool pool = {.size = WINDOW, .flags = NVN_POOL_CPU_UNCACHED | NVN_POOL_GPU_CACHED};
+    uint8_t storage[1];
+    pool.mem = storage;
+    for (unsigned frame = 0; frame < 1000; frame++) {
+        for (unsigned i = 0; i < 32; i++) {
+            uint64_t off = 65536 * i, gpu = BASE + i * 131072;
+            NvnBuf b = {.pool = &pool, .off = off, .size = 512};
+            uint64_t addr = o2n_nvn_window_gpu(&pins, off, b.size);
+            if (!addr) {
+                calls++;
+                o2n_nvn_window_pin(&pins, off, b.size, gpu);
+                addr = gpu;
+            }
+            assert(o2n_nvn_buffer_address(&b, addr, false) == gpu);
+            assert(o2n_nvn_window_gpu(&pins, off + 256, 48) == gpu + 256);
+            assert(!o2n_nvn_window_gpu(&pins, off + 511, 2));
+            assert(!o2n_nvn_window_gpu(&pins, off, UINT64_MAX));
+        }
+    }
+    assert(calls == 32);
+    for (unsigned i = 32; i < O2N_NVN_WINDOW_PINS; i++) {
+        o2n_nvn_window_pin(&pins, 1024 * i + 512, 512, BASE + 1024 * i + 512);
+    }
+    o2n_nvn_window_pin(&pins, 2048, 512, BASE + 2048);
+    assert(!o2n_nvn_window_gpu(&pins, 2048, 1));
+    assert(o2n_nvn_window_gpu(&pins, 0, 512) == BASE);
+    pins = (O2nNvnWindowPins){0};
+    o2n_nvn_window_pin(&pins, 0, 512, 0);
+    assert(!o2n_nvn_window_gpu(&pins, 0, 1));
+    copy_and_buffer_ranges();
+    const uint64_t mib = 1ull << 20;
+    assert(o2n_gpu_map_keep(128 * mib, 0, true) == 16 * mib);
+    assert(o2n_gpu_map_keep(8 * mib, 0, true) == 8 * mib);
+    assert(o2n_gpu_map_keep(128 * mib, 4 * mib, true) == 12 * mib);
+    assert(o2n_gpu_map_keep(128 * mib, 0, false) == 128 * mib);
+    assert(o2n_gpu_map_keep(32 * mib, 16 * mib, false) == 16 * mib);
+    assert(!o2n_gpu_map_keep(16 * mib, 32 * mib, false));
+    check(o2n_nvn_range_bounds(0, WINDOW, 0x3ffff, 2, NVN_BUF_GRAIN), 0, 0x80000);
+    check(o2n_nvn_range_bounds(0, 0x51000, 0x50000, 1, NVN_BUF_GRAIN), 0x40000, 0x51000);
     assert(o2n_nvn_premap_bucket(512u << 10) == O2N_PM_SMALL);
     assert(o2n_nvn_premap_bucket(2u << 20) == O2N_PM_MEDIUM);
     assert(o2n_nvn_premap_bucket(8u << 20) == O2N_PM_LARGE);

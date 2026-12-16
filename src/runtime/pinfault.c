@@ -13,6 +13,18 @@
 
 O2nPinStat g_o2n_pin_stat;
 
+/* The unified entry unpins first and runs this on its private stack.
+   The caller has stopped peer threads. Never wait for memory here. */
+uint32_t o2n_lzram_resume(uint64_t idx)
+{
+    O2nCommit *c = &g_o2n_commit;
+    if (idx >= (__atomic_load_n(&c->limit, __ATOMIC_ACQUIRE) >> c->shift)) {
+        return O2N_COMMIT_RC_LIMIT;
+    }
+    uint32_t rc = o2n_lzram_fault(idx);
+    return rc == 1 ? O2N_COMMIT_RC_LIMIT : rc;
+}
+
 /* The one request: the exception entry lets one thread in at a time. seq
    is raised by the faulting thread, taken by the helper that claims it,
    done when its rc is written. */
@@ -80,7 +92,7 @@ static uint32_t handle(uint64_t far, uint32_t esr)
             return PIN_RETRY;
         }
         if (r) {
-            uint32_t zrc = o2n_zram_fault(idx);
+            uint32_t zrc = o2n_lzram_fault(idx);
             return zrc == 1 ? PIN_RETRY : zrc;
         }
         /* Marked mapped (as the entry's label 12): pages a reclaim gave

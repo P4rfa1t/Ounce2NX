@@ -41,6 +41,41 @@
 #include "o2n/log.h"
 #include "o2n/upscale.h"
 
+/* Arthur Freitas, EVT166 (f119f35). All scales use texture 8, image
+   0x4a and constant bank 24. Match exact compute programs only. */
+static const uint64_t k_nn_up[] = {
+    0x0253bd17deceee79ull, 0x028bd0b187f7342cull, 0x04135bb812a0d66eull, 0x14c10aa70b81f04eull,
+    0x17c6bd35f159a957ull, 0x18f53257e4a46245ull, 0x196dfe02185a7518ull, 0x1de2a54f4b81e4e0ull,
+    0x2f9bca45ef842a3bull, 0x37121447f861a7d3ull, 0x3bed6a425f72e4d6ull, 0x3fe6b091bb8c40ceull,
+    0x45f7364945aff920ull, 0x48d00da84b3484dfull, 0x49e67caae643e42aull, 0x4aa7eec58d2fa656ull,
+    0x4acef5afefba098bull, 0x54c6b94ddf539d9full, 0x57cdcd5913bd385full, 0x6160882513197af3ull,
+    0x725bcf5c3f4bb3f3ull, 0x7a5a51af95b27ae5ull, 0x7c511cc23ff85d14ull, 0x87bdc29ac7ce9adbull,
+    0x8df148d58b7cbe8eull, 0x927ceaf3cf1be240ull, 0x9327ea56aafa15b9ull, 0xa326e7353ec81e2cull,
+    0xaa1243f635baa8e8ull, 0xaad7ea7e5c02f41dull, 0xabef20ad0d9a9b12ull, 0xadd52a00627e7e84ull,
+    0xaec4dfce7ab3cefaull, 0xb106afba1a18faa9ull, 0xbdb298c6aa71a298ull, 0xc16ce0c879c981a3ull,
+    0xc78798281d3519c1ull, 0xc8b20adc9d4978e0ull, 0xcaf3a6e1b2f70605ull, 0xd8fffc05afaaa981ull,
+    0xd99fbeeb53d38847ull, 0xe16733ed9a14fc7aull, 0xe30678db92cf66ffull, 0xe4b49569547e3d47ull,
+    0xe9213c7fba8ccf93ull, 0xf0c1f33f84b619dcull, 0xf407ab4429b8eae6ull, 0xf54f031dbc6f65f5ull,
+    0xfa3033d05c0a41d6ull, 0xfb5038f1befcd03bull, 0xfbe679b956a85e1full, 0xfdeb898427db8562ull,
+};
+
+bool o2n_up_neural_shader(uint64_t hash)
+{
+    size_t lo = 0, hi = sizeof(k_nn_up) / sizeof(k_nn_up[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (hash == k_nn_up[mid]) {
+            return true;
+        }
+        if (hash < k_nn_up[mid]) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return false;
+}
+
 #include "upbicubic_fsh_dksh.h"
 #include "upbicubictm_fsh_dksh.h"
 #include "upnis_fsh_dksh.h"

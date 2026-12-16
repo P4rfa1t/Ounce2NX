@@ -152,7 +152,7 @@ import sys
 import tempfile
 import time
 
-PROTOCOL = "1.13"
+PROTOCOL = "1.14"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HERE = os.path.dirname(os.path.abspath(__file__))
 OWN_REPO = os.path.dirname(os.path.dirname(HERE))
@@ -1539,12 +1539,174 @@ def movie_progress_line(line):
     return True
 
 
+ASSET_PROTECTED = ("ui", "font", "bustup", "bust_up", "bust-up", "lut")
+ASSET_TEXTURES = (".bntx", ".bntx.zst", ".bfres.zst", ".ucas")
+ASSET_AUDIO = (".wav", ".ogg", ".opus", ".wem", ".bnk", ".pck", ".awb", ".acb",
+               ".bfstm", ".bfwav", ".bfsar", ".hca", ".mp3", ".flac", ".adpcm")
+MIB = 1 << 20
+
+
+def asset_root(folder):
+    profile_dir(folder)
+    pin_version(folder)
+    info = game_info(folder)
+    root = dump_paths(info)[1]
+    if not info["local"].get("exefs") or not os.path.isdir(root):
+        raise Failure("no_dump", "Choose an extracted dump with a RomFS folder first.")
+    return os.path.realpath(root)
+
+
+def asset_files(root):
+    def fail(error):
+        raise error
+
+    for folder, dirs, names in os.walk(root, onerror=fail):
+        dirs[:] = [d for d in dirs if not linked(os.path.join(folder, d))]
+        for name in names:
+            path = os.path.join(folder, name)
+            if not linked(path) and os.path.isfile(path):
+                yield os.path.relpath(path, root), os.path.getsize(path)
+
+
+def cmd_audit_assets(args):
+    """Inventory large containers. Only standalone BNTX contributes to potential savings."""
+    if len(args) != 1:
+        raise Failure("usage", "usage: audit-assets <folder>")
+    root = asset_root(args[0])
+    total = candidates = protected = trimmable = audio = 0
+    for i, (relative, size) in enumerate(asset_files(root)):
+        if i % 512 == 0:
+            emit("progress", task="audit-assets", done=i, total=0, unit="files", text="Scanning RomFS")
+        name = relative.lower()
+        if size < MIB or not name.endswith(ASSET_TEXTURES + ASSET_AUDIO):
+            continue
+        total += size
+        if any(token in name for token in ASSET_PROTECTED):
+            protected += 1
+            continue
+        candidates += 1
+        if name.endswith(ASSET_AUDIO):
+            audio += size
+        elif name.endswith((".bntx", ".bntx.zst")):
+            trimmable += size
+    # Rough planning estimate only. Compressed size and mip coverage vary.
+    return dict(total_mib=round(total / MIB, 2), candidate_count=candidates, protected_count=protected,
+                audio_mib=round(audio / MIB, 2), estimated_savings_mib=round(trimmable * 0.5 / MIB, 2))
+
+
+def asset_override(folder, root):
+    if not root:
+        return None
+    work = job_dir(folder)
+    try:
+        with open(os.path.join(work, "slim.json"), encoding="utf-8") as f:
+            state = json.load(f)
+        name = state["directory"]
+        if state["root"] == os.path.realpath(root) and re.fullmatch(r"slim-[a-z0-9_]+", name):
+            path = os.path.join(work, name)
+            if (not linked(path) and os.path.isdir(path) and
+                    os.path.dirname(os.path.realpath(path)) == os.path.realpath(work)):
+                return path
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def cmd_slim_assets(args):
+    args, size = take(args, "--max-size")
+    if len(args) != 1 or size not in ("256", "512", "1024"):
+        raise Failure("usage", "usage: slim-assets <folder> --max-size 256|512|1024")
+    folder = args[0]
+    root = asset_root(folder)
+    work = os.path.abspath(job_dir(folder))
+    if os.path.realpath(work) == root or os.path.realpath(work).startswith(root + os.sep):
+        raise Failure("usage", "Choose a work folder outside RomFS.")
+    os.makedirs(work, exist_ok=True)
+    old = asset_override(folder, root)
+    out = tempfile.mkdtemp(prefix="slim-", dir=work)
+    marker = os.path.join(work, "slim.json")
+    argv = [sys.executable, "-I", "-X", "utf8", "-u",
+            os.path.join(REPO, "tools", "host", "o2n_bntx_trim.py"), "trim-dir", root,
+            "--out", out, "--max-size", size, "--verify"]
+    for token in ASSET_PROTECTED:
+        argv.extend(["--exclude-glob", "*" + token + "*"])
+    emit("progress", task="slim-assets", done=0, total=1, text="Trimming and verifying textures")
+    try:
+        with subprocess.Popen(argv, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                              creationflags=CREATE_NO_WINDOW) as process:
+            for line in process.stdout:
+                emit("log", level="info", text=redact(line.rstrip()))
+            if process.wait():
+                raise Failure("slim_failed", "Texture verification failed. See Activity for details.")
+        files = {rel: [file_stamp(os.path.join(root, rel)), file_stamp(os.path.join(out, rel))]
+                 for rel, _ in asset_files(out)}
+        saved = sum(src[0] - dst[0] for src, dst in files.values())
+        # Publish the verified generation in one rename. A failed run keeps the previous tree.
+        with open(out + ".json", "w", encoding="utf-8") as f:
+            json.dump(dict(root=root, directory=os.path.basename(out), max_size=int(size), files=files), f)
+        os.replace(out + ".json", marker)
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            os.unlink(out + ".json")
+        raise
+    if old:
+        shutil.rmtree(old, ignore_errors=True)
+    emit("progress", task="slim-assets", done=1, total=1, text="Verified textures")
+    return dict(override=out, max_size=int(size), count=len(files), saved_mib=round(saved / MIB, 2))
+
+
+def push_asset_image(sd, card, profile, folder, flags, stamp):
+    work = job_dir(folder)
+    if not isinstance(stamp, list):
+        return sd.cmd_push_romfs(card, [profile, *flags], work_dir=work)
+    if "--loose-romfs" in flags:
+        raise Failure("usage", "Choose packed RomFS to include the verified texture overrides.")
+    root, generation = stamp
+    overlay = asset_override(folder, root)
+    if not overlay or os.path.basename(overlay) != generation:
+        raise Failure("slim_changed", "Texture overrides changed. Retry the copy.")
+    # A new dump may have been extracted over the same directory since verification.
+    with open(os.path.join(work, "slim.json"), encoding="utf-8") as f:
+        state = json.load(f)
+    actual = {rel: [file_stamp(os.path.join(root, rel)), file_stamp(os.path.join(overlay, rel))]
+              for rel, _ in asset_files(overlay)}
+    if state.get("directory") != generation or state.get("files") != actual:
+        raise Failure("slim_changed", "Textures changed after verification. Run Auto-slim again.")
+    # sdftp owns the transfer and manifest publish. Scope the extra packed_image
+    # argument to this one engine command, including on transfer failure.
+    pack = sd.o2n_romfs_pack
+    original = pack.packed_image
+
+    def packed(source, out, **kwargs):
+        if os.path.realpath(source) != os.path.realpath(root):
+            raise Failure("wrong_dump", "Texture overrides belong to a different dump.")
+        return original(source, out, overrides=[overlay], **kwargs)
+
+    pack.packed_image = packed
+    try:
+        return sd.cmd_push_romfs(card, [profile, "--pack-romfs"], work_dir=work)
+    finally:
+        pack.packed_image = original
+
+
+def movie_encoder_args(encoder):
+    if encoder not in ("auto", "nvenc", "qsv", "amf", "off"):
+        raise Failure("usage", "Unknown movie encoder.")
+    return ["--hwaccel", encoder]
+
+
 def cmd_movies(args):
     """Re-encodes the game's movies above the selected limits with
     tools/host/o2n_movies.py into a movie pack, chosen as the game's
     movie_pack. The options it was made with go next to it (.json)."""
+    args, encoder = take(args, "--hwaccel")
+    if encoder is None:
+        encoder = os.environ.get("O2N_MOVIE_HWACCEL", "auto")
     if len(args) != 1:
-        raise Failure("usage", "usage: movies <folder>")
+        raise Failure("usage", "usage: movies <folder> [--hwaccel auto|nvenc|qsv|amf|off]")
+    encoder_args = movie_encoder_args(encoder)
     folder = args[0]
     profile_dir(folder)
     pin_version(folder)
@@ -1572,6 +1734,7 @@ def cmd_movies(args):
     if made["fps"] != "original":
         opts += ["--fps", made["fps"]]
     tool = movies_tool()
+    opts += encoder_args
     jobs, threads = movie_parallelism()
     # -u: its lines as they come (the progress), not when it ends.
     argv = [sys.executable, "-I", "-X", "utf8", "-u", tool, "--jobs", str(jobs),
@@ -1594,7 +1757,7 @@ def cmd_movies(args):
     p = subprocess.Popen(argv, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
                          creationflags=CREATE_NO_WINDOW,
-                         env=dict(os.environ, O2N_FFMPEG=ffmpeg, O2N_FFPROBE=ffprobe))
+                         env=dict(os.environ, O2N_FFMPEG=ffmpeg, O2N_FFPROBE=ffprobe, O2N_MOVIE_HWACCEL=encoder))
     for line in p.stdout:
         line = redact(line.rstrip())
         if not line:
@@ -2843,6 +3006,9 @@ def copy_now(info, folder):
         "romfs": romfs if have_dump and os.path.isdir(romfs) else None,
         "pack": None, "movies": None,
     }
+    overlay = asset_override(folder, now["romfs"])
+    if overlay:
+        now["romfs"] = [romfs, os.path.basename(overlay)]
     pack = os.path.expanduser(info["local"].get("shader_pack") or "")
     if pack and os.path.isfile(pack):
         pdir = os.path.dirname(os.path.abspath(pack))
@@ -3888,7 +4054,7 @@ def cmd_push(args, via):
             now = copy_now(info, folder)
             extra = {"title": {"icon": title_icon(info)}}
             if push == "romfs":
-                extra["romfs"] = sd.cmd_push_romfs(card, [d, *flags], work_dir=job_dir(folder))
+                extra["romfs"] = push_asset_image(sd, card, d, folder, flags, now["romfs"])
             else:
                 getattr(sd, PUSH[push])(card, [d])
             write_copied(folder, now, PUSH_RECORDS[push], extra)
@@ -4010,6 +4176,8 @@ COMMANDS = {
     "set-local": cmd_set_local,
     "build-nsp": cmd_build_nsp,
     "build-app": cmd_build_app,
+    "audit-assets": cmd_audit_assets,
+    "slim-assets": cmd_slim_assets,
     "movies": cmd_movies,
     "movies-check": cmd_movies_check,
     "nup-info": cmd_nup_info,

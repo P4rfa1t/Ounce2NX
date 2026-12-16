@@ -72,10 +72,42 @@ int main(void)
     for (unsigned i = 31; i <= 33; i++) {
         assert(o2n_live_note(&live, heavy, budget, i, i + 1) == (i == 33));
     }
-    assert((uint32_t)o2n_live_size(&live) == 1184);
-    for (unsigned i = 34; i <= 63; i++) {
-        assert(o2n_live_note(&live, light, budget, i, i + 1) == (i == 63));
-    }
     assert((uint32_t)o2n_live_size(&live) == 1216);
+    for (unsigned i = 34; i <= 41; i++) {
+        assert(o2n_live_note(&live, light, budget, i, i + 1) == (i == 41));
+    }
+    assert((uint32_t)o2n_live_size(&live) == 1248);
+
+    O2nLiveRest rest = {0};
+    for (unsigned i = 0; i < 585; i++) {
+        /* Isolated load spikes amid paced frames must not accumulate. */
+        assert(!o2n_live_rest(&rest, 33333, 26100, i % 5 ? 27133 : 91000));
+    }
+    for (unsigned i = 0; i < 40; i++) {
+        assert(o2n_live_rest(&rest, 33333, 26100, 60000) <= 33333 / 8);
+    }
+    assert(rest.us > 4000);
+    for (unsigned i = 0; i < 8; i++) {
+        o2n_live_rest(&rest, 33333, 26100, 27133);
+    }
+    assert(rest.us < 17);
+    for (unsigned us = 27000; us <= 29500; us += 500) {
+        o2n_live_init(&live, 1280, 720, 864, 486, 32, 18);
+        live.at = live.steps;
+        unsigned i = 1;
+        for (; i <= O2N_LIVE_UNDER_N; i++) {
+            assert(o2n_live_note(&live, o2n_live_normalize(us, 30, 100), budget, i, i + 1)
+                   == (i == O2N_LIVE_UNDER_N));
+        }
+        assert((uint32_t)o2n_live_size(&live) == 896);
+        for (; i < 100; i++) {
+            uint64_t steady = o2n_live_normalize(i % 2 ? 30000 : 31000, 30, 100);
+            assert(!o2n_live_note(&live, steady, budget, i, i + 1));
+        }
+        for (; i <= 102; i++) {
+            assert(o2n_live_note(&live, heavy, budget, i, i + 1) == (i == 102));
+        }
+        assert(live.at == live.steps);
+    }
     return 0;
 }

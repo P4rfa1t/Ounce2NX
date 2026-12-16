@@ -29,7 +29,7 @@ static void check_queries(void)
     assert(o2n_budget_query(&s, 7, total, used, limit + 1, limit, 0) == total);
     assert(o2n_budget_query(&s, 22, total, total - 1, limit - 2, limit, 0) == total - 1);
     assert(s.queries_id7 == 4 && s.queries_id22 == 3 && s.min_free == 0);
-    assert(s.active_clamps == 4 && !s.shadow_clamps);
+    assert(s.active_clamps == 4 && s.active_zero == 2 && !s.shadow_clamps);
 
     assert(o2n_budget_used(total, total, limit, limit) == total);
     assert(o2n_budget_used(total, total + 1, limit, limit) == total + 1);
@@ -46,7 +46,7 @@ static void check_shadow(void)
     assert(o2n_budget_query(&s, 7, total, used, limit - 24, 0, limit) == used);
     assert(o2n_budget_query(&s, 22, total, total - 16, limit - 16, 0, limit) == total - 16);
     assert(s.queries_id7 == 1 && s.queries_id22 == 2 && s.min_free == 12);
-    assert(!s.active_clamps && s.shadow_clamps == 2);
+    assert(!s.active_clamps && !s.active_zero && s.shadow_clamps == 2);
     /* A tighter active limit must not mask a hypothetical shadow clamp. */
     assert(o2n_budget_query(&s, 7, total, used, limit - 4, limit / 2, limit) == total);
     assert(s.active_clamps == 1 && s.shadow_clamps == 3 && s.min_free == 4);

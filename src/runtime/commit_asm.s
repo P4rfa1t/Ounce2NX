@@ -171,6 +171,11 @@
     mov     w1, #2                  /* ArbitrationType_WaitIfEqual */
     adrp    x5, g_o2n_oom_gen_seen
     ldr     w2, [x5, :lo12:g_o2n_oom_gen_seen]
+    /* The supervisor may have freed memory during SignalToAddress.
+       A changed generation is the same InvalidState path as the SVC. */
+    ldar    w6, [x0]
+    cmp     w6, w2
+    b.ne    .Loom_woken\@
     movz    x3, #0x4b40
     movk    x3, #0x4c, lsl #16      /* 5000000 ns */
     svc     #0x34                   /* WaitForAddress: clears x8..x17 */

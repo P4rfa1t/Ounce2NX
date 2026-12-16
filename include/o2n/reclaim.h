@@ -125,7 +125,8 @@ static inline bool o2n_reclaim_kept_needed(bool failed, bool stopped, uint64_t g
 
 /* A pass now, aiming for want bytes, from a runtime thread. After a failed
    map, a short zero-page scan may be topped up with finalized-pool data
-   with no observed reuse. Returns the bytes given back. Rate limited. */
+   with no observed reuse. The supervisor packs any remaining shortfall.
+   Returns only the bytes given back synchronously. Rate limited. */
 uint64_t o2n_reclaim_now(uint64_t want, bool failed);
 
 /* Service thread: give back whole, all-zero lazy chunks in this range.
@@ -139,6 +140,25 @@ uint64_t o2n_reclaim_pause_ns(void);
 /* Passes so far in the urgent form (not the background one), and of those
    the ones made for a thread waiting for memory or a failed map. */
 uint64_t o2n_reclaim_urgent_passes(void);
+
+static inline bool o2n_gpu_cold_pressure(bool enabled, uint64_t left)
+{
+    return enabled && left < (192ull << 20);
+}
+
+static inline bool o2n_gpu_cold_allowed(uint64_t size, uint32_t idle, int live,
+                                        bool writable, bool fenced)
+{
+    return size >= (32ull << 20) && idle >= 300 && live == 0 && !writable && fenced;
+}
+
+void o2n_reclaim_pack_early(bool enabled);
+
+static inline bool o2n_pack_early_due(bool enabled, uint64_t free_bytes, uint64_t elapsed_ns)
+{
+    return enabled && free_bytes < (2048ull << 20) && elapsed_ns >= 500000000ull;
+}
+
 /* reclaim_urgent_below_mib (o2n/config.h). */
 void o2n_reclaim_set_urgent_below(uint32_t mib);
 uint64_t o2n_reclaim_waited_passes(void);

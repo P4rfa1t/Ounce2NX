@@ -1,5 +1,52 @@
 #pragma once
 
+#ifdef __ASSEMBLER__
+/* Included only for commit_asm.o. A compressed lazy chunk still has its
+   mapped bit set. Divert translation faults before the ordinary hole
+   repair can map zeroes. Use the existing per-thread unpin stack, never
+   call C on Horizon's exception stack. Diagnostic reads retain their
+   normal fixups. Only frame-saved registers x2..x8 are scratch here. */
+    .pushsection .text.o2n_commit_entry, "ax", %progbits
+    .global __wrap___libnx_exception_entry
+    .type __wrap___libnx_exception_entry, %function
+__wrap___libnx_exception_entry:
+    cbz x1, o2n_normal_entry
+    adrp x4, g_o2n_commit
+    add x4, x4, :lo12:g_o2n_commit
+    add x5, x4, #1, lsl #12
+    add x5, x5, #200
+    ldar x5, [x5]
+    cbz x5, o2n_normal_entry
+    ldr w3, [x1, #0x6c]
+    lsr w6, w3, #26
+    cmp w6, #0x24
+    b.ne o2n_normal_entry
+    and w3, w3, #0x3c
+    cmp w3, #4
+    b.ne o2n_normal_entry
+    ldr x6, [x1, #0x58]
+    adr x7, o2n_safe_copy_load
+    cmp x6, x7
+    b.eq o2n_normal_entry
+    adr x7, o2n_safe_all_zero_load
+    cmp x6, x7
+    b.eq o2n_normal_entry
+    ldr x2, [x1, #0x70]
+    ldp x6, x7, [x4]
+    sub x6, x2, x6
+    cmp x6, x7
+    b.hs o2n_normal_entry
+    ldr w7, [x4, #0x18]
+    lsr x6, x6, x7
+    add x5, x5, x6, lsl #2
+    ldar w5, [x5]
+    cbz w5, o2n_normal_entry
+    b .Lpinned
+    .size __wrap___libnx_exception_entry, . - __wrap___libnx_exception_entry
+    .popsection
+#define __wrap___libnx_exception_entry o2n_normal_entry
+#else
+
 #include "o2n/giveback.h"
 
 #define O2N_ZRAM_CAP (192ull << 20)
@@ -261,3 +308,25 @@ uint32_t o2n_zram_materialize(uint64_t addr, uint64_t size);
 uint16_t o2n_zram_seconds(void);
 bool o2n_pause_try(void);
 bool o2n_gate_threads_complete(void);
+
+/* Lazy heap uses chunk indices. Physical zram uses guest addresses. */
+#define O2N_LZRAM_MIN_HEAP_BYTES (64ULL << 20)
+
+static inline bool o2n_lzram_heap_ready(uint64_t limit)
+{
+    return limit >= O2N_LZRAM_MIN_HEAP_BYTES;
+}
+
+#define O2N_LZRAM_STORE_SIZE (32ull << 20)
+void o2n_lzram_set_hot_backoff(bool on);
+void o2n_lzram_configure(bool heap, bool gpu, bool backoff);
+bool o2n_lzram_requested(void);
+void o2n_lzram_reserve(uint64_t base);
+uint64_t o2n_lzram_publish(uint64_t addr, uint32_t rec, uint64_t target);
+uint64_t o2n_reclaim_lazy_publish(uint64_t addr, uint32_t rec, uint64_t target);
+void o2n_lzram_tick(uint64_t left, bool urgent);
+void o2n_lzram_log_status(bool final);
+void o2n_lzram_forget(uint32_t rec);
+uint32_t o2n_lzram_fault(uint64_t idx);
+uint32_t o2n_lzram_resume(uint64_t idx);
+#endif

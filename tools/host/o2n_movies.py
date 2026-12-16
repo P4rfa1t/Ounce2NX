@@ -25,6 +25,7 @@ is libvpx on the CPU). Every movie is checked before it goes into the pack:
 the new file, as the game will read it, must hold as many video and audio
 packets as the original and the same duration.
 
+  o2n_movies.py --h264 [--hwaccel auto|nvenc|qsv|amf|off] [--audio copy|aac] INPUT OUTPUT.mp4
   o2n_movies.py [--nro NRO] [--max 1280x720] [--fps 30] [--max-rate 4]
                 [--crf 30] [--remote HOST]
                 [--hwdec vaapi] [--only PATH]... [--list] [--check PACK] ROMFS WORK
@@ -661,6 +662,86 @@ def wanted(a, v):
         bool(a.fps) and rate(v.get("r_frame_rate")) > a.fps + 0.01
 
 
+ENCODERS = ("nvenc", "qsv", "amf")
+
+
+def h264_options(encoder, quality):
+    q = str(max(0, min(51, quality)))
+    options = {
+        "libx264": ["-crf", q],
+        "h264_nvenc": ["-rc", "vbr", "-cq", q, "-b:v", "0"],
+        "h264_qsv": ["-global_quality", q],
+        "h264_amf": ["-rc", "cqp", "-qp_i", q, "-qp_p", q],
+    }
+    # QSV's software upload expects semi-planar 8-bit 4:2:0.
+    return ["-c:v", encoder, "-profile:v", "main", "-pix_fmt",
+            "nv12" if encoder == "h264_qsv" else "yuv420p",
+            "-g", "120", "-bf", "0", *options[encoder]]
+
+
+def choose_encoder(hwaccel="auto", ffmpeg="ffmpeg", quality=23):
+    if hwaccel == "off":
+        return "libx264"
+    errors = (Error, OSError, subprocess.TimeoutExpired)
+    try:
+        listing = run([ffmpeg, "-hide_banner", "-encoders"], timeout=10).split()
+    except errors:
+        return "libx264"
+    for kind in ENCODERS if hwaccel == "auto" else (hwaccel,):
+        encoder = "h264_" + kind
+        if encoder not in listing:
+            continue
+        try:
+            run([ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                 "color=black:s=320x240:r=30", "-frames:v", "1",
+                 *h264_options(encoder, quality), "-f", "null", "-"], timeout=15)
+            return encoder
+        except errors:
+            continue
+    return "libx264"
+
+
+def transcode_h264(a):
+    src, dst = a.romfs, a.work
+    if os.path.realpath(src) == os.path.realpath(dst):
+        raise Error("choose a separate video output")
+    suffix = os.path.splitext(dst)[1].lower()
+    if suffix not in (".mp4", ".mkv", ".mov"):
+        raise Error("H.264 output must be MP4, MOV or Matroska")
+    ffmpeg = os.environ.get("O2N_FFMPEG") or "ffmpeg"
+    video = probe(src)["video"]
+    if not video:
+        raise Error("no video stream")
+    w, h = target_size(video["width"], video["height"], *a.max)
+    filters = f"scale={w}:{h}:flags=lanczos,format=yuv420p"
+    if a.fps and rate(video.get("r_frame_rate")) > a.fps:
+        filters = f"fps={a.fps}," + filters
+    cmd = [ffmpeg, "-nostdin", "-y", "-v", "error", "-i", src, "-map", "0:v:0",
+           "-map", "0:a?", "-c:a", a.audio, "-vf", filters]
+    kbps = cap_kbps(a, video)
+    if kbps:
+        cmd += ["-maxrate", f"{kbps}k", "-bufsize", f"{2 * kbps}k"]
+    encoder = choose_encoder(a.hwaccel, ffmpeg, a.crf)
+    folder = os.path.dirname(os.path.abspath(dst))
+    os.makedirs(folder, exist_ok=True)
+    with temp_path(folder, suffix) as tmp:
+        while True:
+            print("o2n_movies: encoder " + encoder, flush=True)
+            try:
+                run([*cmd, *h264_options(encoder, a.crf), tmp])
+                result = probe(tmp)["video"] or {}
+                if result.get("codec_name") != "h264" or result.get("pix_fmt") != "yuv420p":
+                    raise Error("invalid H.264 output")
+                break
+            except (Error, OSError, subprocess.TimeoutExpired) as exc:
+                if encoder == "libx264":
+                    raise
+                print(f"o2n_movies: {encoder} failed ({exc}), retrying on CPU", file=sys.stderr)
+                encoder = "libx264"
+        os.replace(tmp, dst)
+    return 0
+
+
 def ffmpeg_args(a, info, keys, src, dst):
     v = info["video"]
     w, h = target_size(v["width"], v["height"], a.max[0], a.max[1])
@@ -982,6 +1063,10 @@ def build_ranges(a, job, spools):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--hwaccel", choices=("auto", *ENCODERS, "off"), default="auto",
+                    help="standalone H.264 encoder preference (default auto)")
+    ap.add_argument("--h264", action="store_true", help="transcode INPUT OUTPUT.mp4|mkv|mov")
+    ap.add_argument("--audio", choices=("copy", "aac"), default="copy")
     ap.add_argument("romfs", help="the dump's romfs folder")
     ap.add_argument("work", help="work folder (originals, encodes; kept between runs)")
     ap.add_argument("--nro", action="append", default=[],
@@ -1021,6 +1106,10 @@ def main():
         ap.error("--max takes at most %dx%d" % MAX_SIZE)
     if a.max_rate is not None and not 0 <= a.max_rate <= 100:
         ap.error("--max-rate takes 0..100 (Mbit/s)")
+    if a.h264 or os.path.isfile(a.romfs):
+        return transcode_h264(a)
+    if not a.check and not a.list:
+        print("o2n_movies: encoder libvpx-vp9 (WebM overlay)")
     for sub in ("src", "enc", "verified"):
         os.makedirs(os.path.join(a.work, sub), exist_ok=True)
     a.nro += saved_modules(a.romfs, a.nro)

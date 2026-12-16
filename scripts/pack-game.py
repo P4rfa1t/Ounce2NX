@@ -417,11 +417,19 @@ def cmd_pack(args):
                 "center -extent 256x256 -strip -interlace none -quality 92 <out>.jpg" % (icon, why))
         shutil.copyfile(icon, os.path.join(work, "control", "icon_AmericanEnglish.dat"))
 
+    romfs = ["--noromfs"]
+    fix = os.environ.get("O2N_WRAPPER_SHADER_FIX")
+    if fix:
+        # Per-wrapper override, kept outside the public profile and runtime.
+        folder = os.path.join(work, "romfs")
+        os.makedirs(folder, exist_ok=True)
+        shutil.copyfile(fix, os.path.join(folder, "shaders.fix.pack"))
+        romfs = ["--romfsdir", folder]
     print("pack-game: packing %s (title %016x)" % (prof["name"], tid))
     run([hac, "-k", keys, "--titleid", "%016x" % tid,
          "--exefsdir", os.path.join(work, "exefs"),
          "--controldir", os.path.join(work, "control"),
-         "--noromfs", "--nologo",
+         *romfs, "--nologo",
          "--nspdir", os.path.join(work, "nsp"),
          "--tempdir", os.path.join(work, "tmp"),
          "--ncadir", os.path.join(work, "nca"),

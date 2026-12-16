@@ -16,6 +16,38 @@ namespace Ryujinx.Graphics.Shader.Translation
 {
     public class TranslatorContext
     {
+        internal static uint PruneOutputs(BasicBlock[] blocks, uint mask)
+        {
+            if (mask == uint.MaxValue) return mask;
+            foreach (BasicBlock block in blocks)
+            {
+                foreach (INode node in block.Operations)
+                {
+                    if (node is not Operation op || op.StorageKind != StorageKind.Output) continue;
+                    if (op.Inst != Instruction.Store || op.SourcesCount < 2 ||
+                        op.GetSource(0).Type != OperandType.Constant) return uint.MaxValue;
+                    if (op.GetSource(0).Value == (int)IoVariable.UserDefined &&
+                        (op.SourcesCount != 4 || op.GetSource(1).Type != OperandType.Constant ||
+                         (uint)op.GetSource(1).Value >= 32)) return uint.MaxValue;
+                }
+            }
+            foreach (BasicBlock block in blocks)
+            {
+                for (var node = block.Operations.First; node != null;)
+                {
+                    var current = node;
+                    node = node.Next;
+                    if (current.Value is Operation op && op.StorageKind == StorageKind.Output &&
+                        op.GetSource(0).Value == (int)IoVariable.UserDefined &&
+                        (mask & (1u << op.GetSource(1).Value)) == 0)
+                    {
+                        Optimizer.RemoveNode(block, current);
+                    }
+                }
+            }
+            return mask;
+        }
+
         private readonly DecodedProgram _program;
         private readonly int _localMemorySize;
         private IoUsage _vertexOutput;
@@ -259,6 +291,9 @@ namespace Ryujinx.Graphics.Shader.Translation
                 usedFeatures |= FeatureFlags.VtgAsCompute;
             }
 
+            resourceManager.ReadOnlyGlobalMemory = Definitions.Stage == ShaderStage.Compute &&
+                GlobalToStorage.IsReadOnly(functions);
+
             ControlFlowGraph[] cfgs = new ControlFlowGraph[functions.Length];
             RegisterUsage.FunctionRegisterUsage[] frus = new RegisterUsage.FunctionRegisterUsage[functions.Length];
 
@@ -317,7 +352,18 @@ namespace Ryujinx.Graphics.Shader.Translation
                         Options.Flags.HasFlag(TranslationFlags.Ampere),
                         ref usedFeatures);
 
+                    Definitions.UsedOutputsMask = uint.MaxValue;
+                    if (!asCompute && functions.Length == 1 && Definitions.Stage == ShaderStage.Vertex &&
+                        !Definitions.TransformFeedbackEnabled && !Definitions.OaIndexing &&
+                        !usedFeatures.HasFlag(FeatureFlags.FixedFuncAttr))
+                    {
+                        Definitions.UsedOutputsMask = PruneOutputs(cfg.Blocks, GpuAccessor.QueryHostUsedOutputsMask());
+                    }
                     Optimizer.RunPass(context);
+                    if (GpuAccessor.QueryHostLoopInvariantMotion())
+                    {
+                        LoopInvariantMotion.RunPass(cfg.Blocks);
+                    }
                     TransformPasses.RunPass(context);
                 }
 
@@ -363,8 +409,14 @@ namespace Ryujinx.Graphics.Shader.Translation
                 _ => 1
             };
 
+            var uniformBuffers = resourceManager.GetConstantBufferDescriptors();
+            if (Options.TargetLanguage == TargetLanguage.Glsl && Options.TargetApi == TargetApi.OpenGL &&
+                Options.Flags.HasFlag(TranslationFlags.Ampere))
+            {
+                resourceManager.Properties.CompactUniformBindings(uniformBuffers);
+            }
             ShaderProgramInfo info = new ShaderProgramInfo(
-                resourceManager.GetConstantBufferDescriptors(),
+                uniformBuffers,
                 resourceManager.GetStorageBufferDescriptors(),
                 resourceManager.GetTextureDescriptors(),
                 resourceManager.GetImageDescriptors(),

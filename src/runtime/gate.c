@@ -6,6 +6,7 @@
 #include "o2n/gate.h"
 #ifndef O2N_THREAD_TEST
 #include "o2n/zram.h"
+#include "o2n/alias_view.h"
 
 #include <switch/types.h>
 #include <switch/kernel/svc.h>
@@ -383,6 +384,8 @@ uint32_t o2n_gate_pause_threads(const uint32_t *handles, uint32_t count, bool al
 }
 
 #ifndef O2N_THREAD_TEST
+static uint64_t g_unlock_tls[O2N_GATE_MAX_THREADS];
+
 static uint64_t tracked_thread_id(uint32_t handle)
 {
     uint32_t i = thread_slot(handle);
@@ -414,6 +417,7 @@ void o2n_gate_reset(void)
     o2n_memset(g_svc_logged, 0, sizeof(g_svc_logged));
     o2n_memset(g_unimpl_logged, 0, sizeof(g_unimpl_logged));
     o2n_memset(g_threads, 0, sizeof(g_threads));
+    o2n_memset(g_unlock_tls, 0, sizeof(g_unlock_tls));
     o2n_memset(g_thread_id, 0, sizeof(g_thread_id));
     o2n_memset(g_thread_own_prio, 0xff, sizeof(g_thread_own_prio));
     o2n_memset(g_thread_unstarted, 0, sizeof(g_thread_unstarted));
@@ -913,9 +917,19 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
     uint64_t v;
     switch (id) {
     case 3: /* AliasRegionSize */
-        v = (g_o2n_zram.arena ? g_o2n_zram.arena :
-             (g->lazy_side ? g->lazy_side : g->lazy_base)) - g->lazy_alias;
+    case 28: /* AliasRegionExtraSize */
+    case 29: { /* Empty Switch 2 region begins at the guest alias end. */
+        uint64_t end = o2n_alias_end(g->lazy_base, g->lazy_side, g_o2n_zram.arena);
+        v = id == 29 ? end : end - g->lazy_alias;
+        if (id == 28) {
+            o2n_svc_invoke(r, 0x29);
+            if ((uint32_t)r[0]) {
+                return true;
+            }
+            v = o2n_alias_extra(g->lazy_base + g->lazy_cap - g->lazy_alias, v, r[1]);
+        }
         break;
+    }
     case 4: /* HeapRegionAddress */
         v = g->lazy_base;
         break;
@@ -1580,6 +1594,44 @@ static uint64_t gate_tick(void)
     return armGetSystemTick();
 }
 
+/* Only touch aligned words in the lazy heap after lazy_args has restored
+   their pages. The in-flight SVC keeps reclaim away until dispatch returns. */
+static uint32_t *fast_word(uint64_t addr)
+{
+    return !(addr & 3) && g_o2n_gate.lazy && o2n_commit_mapped(&g_o2n_commit, addr)
+               ? (uint32_t *)(uintptr_t)addr : NULL;
+}
+
+/* Learn a TLS owner's real handle once, from the kernel thread ID.
+   A slot collision is a miss. ExitThread retires it before TLS reuse. */
+static bool fast_unlock(uint32_t *word)
+{
+    if (!word) {
+        return false;
+    }
+    uint32_t owner = __atomic_load_n(word, __ATOMIC_RELAXED);
+    if (!owner || (owner & O2N_LOCK_WAIT_BIT)) {
+        return false;
+    }
+    uint64_t tls = tls_base();
+    if (!tls || (tls & 511) || (tls >> 41)) {
+        return false;
+    }
+    /* Pack the full 512-byte TLS index and handle into one atomic word
+       so a reused thread slot cannot inherit someone else's identity. */
+    uint64_t key = (tls << 23) | owner;
+    uint64_t *slot = &g_unlock_tls[(tls >> 9) % O2N_GATE_MAX_THREADS];
+    if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != key) {
+        uint32_t i = thread_slot(owner);
+        if (i == O2N_GATE_MAX_THREADS || priority_slot(CUR_THREAD_HANDLE, NULL) != i ||
+            __atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE) != owner) {
+            return false;
+        }
+        __atomic_store_n(slot, key, __ATOMIC_RELEASE);
+    }
+    return o2n_gate_unlock_fast(word, owner);
+}
+
 /* game.ini lock_spin: svcArbitrateLock(owner, addr, tag) in r. True when the
    lock word stopped reading owner | wait bit within O2N_LOCK_SPIN_NS; then
    the call is answered with success, as the kernel answers it when it finds
@@ -1928,6 +1980,10 @@ static void budget_status(const O2nGatePhys *p, bool final)
              (unsigned long)__atomic_load_n(&s->active_clamps, __ATOMIC_RELAXED),
              (unsigned long)__atomic_load_n(&s->shadow_clamps, __ATOMIC_RELAXED),
              (unsigned long)peak, q7 || q22 ? (long)min : -1L);
+    if (g_o2n_gate.memory_budget) {
+        O2N_INFO("memory budget: active_zero=%lu",
+                 (unsigned long)__atomic_load_n(&s->active_zero, __ATOMIC_RELAXED));
+    }
 }
 
 void o2n_gate_phys_status(bool final)
@@ -1992,6 +2048,19 @@ static void log_memory_info(const uint64_t *in, const uint64_t *out, const char 
                      (unsigned long)out[1], (unsigned long)(out[1] >> 20), note);
         }
     }
+}
+
+/* Applications can have zero kernel events and no spare session slots.
+   An anonymous server port with no clients never has a pending connection.
+   The guest can wait on it and close it normally. No session is opened. */
+static uint32_t make_idle_handle(uint32_t *out)
+{
+    Handle client;
+    Result rc = svcCreatePort(out, &client, 1, false, NULL);
+    if (!rc) {
+        svcCloseHandle(client);
+    }
+    return rc;
 }
 
 /* The runtime's own requests made while it answers a game request (the
@@ -2118,6 +2187,7 @@ static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, 
     O2nIpcCall c;
     o2n_ipc_begin(&c, handle, msg, cap);
     c.send = runtime_send;
+    c.make_idle_handle = make_idle_handle;
     c.send_ctx = &svc;
     o2n_ipc_translate(&c, msg, cap);
     uint32_t closes[O2N_IPC_MAX_HANDLES];
@@ -2450,6 +2520,8 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         u64 tid = 0;
         svcGetThreadId(&tid, CUR_THREAD_HANDLE);
         o2n_gate_core_update(&g_thread_cores, tid, 0, false, true);
+        __atomic_store_n(&g_unlock_tls[(tls_base() >> 9) % O2N_GATE_MAX_THREADS], 0,
+                         __ATOMIC_RELEASE);
         o2n_svc_invoke(r, 0x0A);
         break;
     }
@@ -2545,6 +2617,22 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         }
         break;
     }
+    case 0x12: /* ClearEvent */
+    case 0x17: { /* ResetSignal */
+        uint32_t rc;
+        if (o2n_opus_clear((uint32_t)r[0], n == 0x17, &rc)) {
+            r[0] = rc;
+        } else {
+            o2n_svc_invoke(r, n);
+        }
+        break;
+    }
+    case 0x15: /* CreateTransferMemory */
+        o2n_svc_invoke(r, n);
+        if (!r[0] && in[3] == 3) {
+            o2n_opus_transfer((uint32_t)r[1], in[1], in[2]);
+        }
+        break;
     case 0x16: { /* CloseHandle */
         /* Only the last game reference closes a shared FSP or BSD session. */
         if (o2n_ipc_release_alias((uint32_t)r[0])) {
@@ -2570,11 +2658,34 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         break;
     }
     case 0x1A: /* ArbitrateLock(owner, addr, tag) */
+        if (o2n_gate_lock_changed(fast_word(r[1]), (uint32_t)r[0])) {
+            __atomic_fetch_add(&g_o2n_gate_stats.fast_lock, 1, __ATOMIC_RELAXED);
+            r[0] = 0;
+            break;
+        }
         if (__atomic_load_n(&g_o2n_lock_spin_on, __ATOMIC_RELAXED) && lock_spin(r)) {
             note = "(the lock was freed while the gate checked it)";
             break;
         }
         o2n_svc_invoke(r, 0x1A);
+        break;
+    case 0x1B: /* ArbitrateUnlock */
+        if (fast_unlock(fast_word(r[0]))) {
+            __atomic_fetch_add(&g_o2n_gate_stats.fast_unlock, 1, __ATOMIC_RELAXED);
+            r[0] = 0;
+        } else {
+            o2n_svc_invoke(r, n);
+        }
+        break;
+    case 0x34: /* WaitForAddress */
+    case 0x35: /* SignalToAddress */
+        if (o2n_gate_address_mismatch(fast_word(r[0]), n == 0x35, r[1], r[2])) {
+            __atomic_fetch_add(n == 0x35 ? &g_o2n_gate_stats.fast_signal
+                                         : &g_o2n_gate_stats.fast_wait, 1, __ATOMIC_RELAXED);
+            r[0] = 0xfa01; /* InvalidState */
+        } else {
+            o2n_svc_invoke(r, n);
+        }
         break;
     case 0x1E: /* GetSystemTick */
         o2n_svc_invoke(r, 0x1E);

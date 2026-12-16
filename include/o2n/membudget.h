@@ -7,7 +7,7 @@
 
 typedef struct {
     uint64_t queries_id7, queries_id22;
-    uint64_t active_clamps, shadow_clamps;
+    uint64_t active_clamps, shadow_clamps, active_zero;
     uint64_t min_free; /* Initialize to UINT64_MAX before starting game threads. */
 } O2nBudgetStats;
 
@@ -36,6 +36,9 @@ static inline uint64_t o2n_budget_query(O2nBudgetStats *s, uint32_t id, uint64_t
     uint64_t trial = shadow ? o2n_budget_used(total, used, mapped, shadow) : answer;
     if (answer != used) {
         __atomic_add_fetch(&s->active_clamps, 1, __ATOMIC_RELAXED);
+        if (answer == total) {
+            __atomic_add_fetch(&s->active_zero, 1, __ATOMIC_RELAXED);
+        }
     }
     if (shadow && trial != used) {
         __atomic_add_fetch(&s->shadow_clamps, 1, __ATOMIC_RELAXED);

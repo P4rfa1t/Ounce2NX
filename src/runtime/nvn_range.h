@@ -6,6 +6,97 @@
 
 #include "o2n/nvn_abi.h"
 
+/* Only formats with an independent exact readback test may opt in. */
+static inline bool o2n_nvn_copy_format(uint32_t format)
+{
+    return format == NVN_FORMAT_RGBA8 || format == NVN_FORMAT_RGBA8_SRGB ||
+           format == NVN_FORMAT_R8 || format == NVN_FORMAT_R16F ||
+           format == NVN_FORMAT_DEPTH32F;
+}
+
+static inline bool o2n_nvn_copy_pair(uint32_t src, uint32_t dst, const bool *verified)
+{
+    return src == dst && o2n_nvn_copy_format(src) && verified[src];
+}
+
+static inline bool o2n_nvn_copy_2d_side(uint32_t format, uint32_t target, uint32_t samples,
+                                        uint32_t layers, uint32_t levels, uint32_t width,
+                                        uint32_t height, const NvnCopyRegion *r)
+{
+    return o2n_nvn_copy_format(format) && target == NVN_TARGET_2D && samples <= 1 &&
+           layers == 1 && levels == 1 && !r->x && !r->y && !r->z && r->depth == 1 &&
+           r->width > 0 && r->height > 0 && (uint32_t)r->width == width &&
+           (uint32_t)r->height == height;
+}
+
+/* For a single-level, single-layer 2D image an explicit base
+   view is equivalent to the default view exercised by the boot test. */
+static inline bool o2n_nvn_copy_base_view(const NvnView *v, uint32_t format)
+{
+    return !(v->set & ~(NVN_VIEW_LEVELS | NVN_VIEW_LAYERS | NVN_VIEW_FORMAT | NVN_VIEW_TARGET)) &&
+           (!(v->set & NVN_VIEW_LEVELS) || (!v->base_level && v->nlevels == 1)) &&
+           (!(v->set & NVN_VIEW_LAYERS) || (!v->min_layer && v->nlayers == 1)) &&
+           (!(v->set & NVN_VIEW_FORMAT) || v->format == format) &&
+           (!(v->set & NVN_VIEW_TARGET) || v->target == NVN_TARGET_2D);
+}
+
+/* Unmapped render pools still have an allocation identity. Engines use
+   GetBufferAddress instead of Map to release that backing after Finalize.
+   The address is a token, not permission to read CPU-inaccessible bytes. */
+static inline uint64_t o2n_nvn_pool_address(const NvnPool *p, uint64_t gpu)
+{
+    const uint32_t render = NVN_POOL_CPU_NO_ACCESS | NVN_POOL_COMPRESSIBLE;
+    const uint32_t separate = NVN_POOL_VIRTUAL | NVN_POOL_PHYSICAL | NVN_POOL_SHADER_CODE |
+                              NVN_POOL_GPU_NO_ACCESS | NVN_POOL_CPU_CACHED | NVN_POOL_CPU_UNCACHED;
+    return gpu && p && p->mem && p->size && (p->flags & (render | separate)) == render
+               ? (uintptr_t)p->mem : gpu;
+}
+
+/* NVN2 clients can use a buffer address as a CPU pointer. Keep the GPU
+   mapping for replay and shader address translation, but expose the backing
+   bytes for ordinary mapped buffers. Special pools have separate addressing. */
+static inline uint64_t o2n_nvn_buffer_address(const NvnBuf *buf, uint64_t gpu, bool mapped)
+{
+    if (!mapped) {
+        return gpu;
+    }
+    const NvnPool *p = buf->pool;
+    if (!gpu || !p || !p->mem || !(p->flags & (NVN_POOL_CPU_CACHED | NVN_POOL_CPU_UNCACHED)) ||
+        (p->flags & (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_GPU_NO_ACCESS | NVN_POOL_VIRTUAL |
+                     NVN_POOL_PHYSICAL | NVN_POOL_SHADER_CODE | NVN_POOL_COMPRESSIBLE)) ||
+        buf->off < 0 || (uint64_t)buf->off >= p->size || buf->size > p->size - (uint64_t)buf->off) {
+        return gpu;
+    }
+    return (uintptr_t)(p->mem + buf->off);
+}
+
+typedef struct {
+    uint64_t lo, hi, gpu;
+    uint32_t win;
+} RawEnt;
+
+/* Each lookup must find a unique interval. Keep uncovered suffixes when
+   overlapping partial mappings share the same CPU backing. Input is sorted
+   by start, longest first on ties. */
+static inline uint32_t o2n_raw_disjoint(RawEnt *e, uint32_t n)
+{
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        RawEnt r = e[i];
+        if (out && r.lo < e[out - 1].hi) {
+            uint64_t end = e[out - 1].hi;
+            if (r.hi <= end) {
+                continue;
+            }
+            r.gpu += end - r.lo;
+            r.lo = end;
+        }
+        e[out++] = r;
+    }
+    return out;
+}
+
+#define NVN_BUF_GRAIN (256ull << 10)
 #define NVN_RANGE_SHIFT 21 /* 2 MiB lookup slots and default windows */
 #define NVN_RANGE_TEXTURE_SHIFT 18 /* 256 KiB windows in pools with capped textures */
 #define NVN_RANGE_COALESCE_CAP (512ull << 10)
@@ -80,6 +171,83 @@ typedef struct {
     uint64_t lo, hi;
 } O2nNvnRangeBounds;
 
+/* Bounds relative to a single deko3d block (at most 0xfffff000 bytes).
+   Only the bytes checked for display aliases may bypass the service. */
+typedef struct {
+    uint32_t start, size;
+} O2nNvnPinnedBuffer;
+
+static inline uint64_t o2n_nvn_pinned_gpu(O2nNvnPinnedBuffer pin, uint64_t lo, uint64_t gpu,
+                                           uint64_t off, uint64_t size)
+{
+    if (!size || off < lo || off - lo < pin.start || size > pin.size ||
+        off - lo - pin.start > pin.size - size) {
+        return 0;
+    }
+    return gpu + (off - lo);
+}
+
+/* Service thread appends alias-checked intervals. A nonzero GPU
+   start publishes immutable bounds. A full cache simply falls back to
+   NC_RANGE. No entry references a block that can retire independently. */
+#define O2N_NVN_WINDOW_PINS 128u
+typedef struct {
+    O2nNvnPinnedBuffer bytes[O2N_NVN_WINDOW_PINS];
+    uint64_t gpu[O2N_NVN_WINDOW_PINS];
+} O2nNvnWindowPins;
+
+static inline uint64_t o2n_nvn_window_gpu(const O2nNvnWindowPins *pins, uint64_t off,
+                                          uint64_t size)
+{
+    for (unsigned i = 0; pins && i < O2N_NVN_WINDOW_PINS; i++) {
+        uint64_t gpu = __atomic_load_n(&pins->gpu[i], __ATOMIC_ACQUIRE);
+        if (!gpu) {
+            break;
+        }
+        O2nNvnPinnedBuffer b = pins->bytes[i];
+        uint64_t addr = o2n_nvn_pinned_gpu((O2nNvnPinnedBuffer){0, b.size}, b.start,
+                                           gpu, off, size);
+        if (addr) {
+            return addr;
+        }
+    }
+    return 0;
+}
+
+static inline void o2n_nvn_window_pin(O2nNvnWindowPins *pins, uint64_t off, uint64_t size,
+                                       uint64_t gpu)
+{
+    if (!pins || !gpu || !size || off > UINT32_MAX || size > UINT32_MAX ||
+        o2n_nvn_window_gpu(pins, off, size)) {
+        return;
+    }
+    for (unsigned i = 0; i < O2N_NVN_WINDOW_PINS; i++) {
+        if (!__atomic_load_n(&pins->gpu[i], __ATOMIC_RELAXED)) {
+            pins->bytes[i] = (O2nNvnPinnedBuffer){(uint32_t)off, (uint32_t)size};
+            __atomic_store_n(&pins->gpu[i], gpu, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+}
+
+/* One release publication covers all sub-buffers of a permanent block.
+   A request may cross a window boundary but must fit one mapping. Never
+   combine adjacent mappings or authorize unchecked padding. */
+static inline void o2n_nvn_pin_block(O2nNvnWindowPins *pins, O2nNvnRangeBounds block,
+                                      uint64_t gpu, uint64_t off, uint64_t size,
+                                      bool alias_free)
+{
+    if (!gpu || !size || off < block.lo || off >= block.hi || size > block.hi - off ||
+        block.hi - block.lo - 1 > UINT64_MAX - gpu) {
+        return;
+    }
+    if (alias_free && block.hi - block.lo <= UINT32_MAX) {
+        o2n_nvn_window_pin(pins, block.lo, block.hi - block.lo, gpu);
+    } else {
+        o2n_nvn_window_pin(pins, off, size, gpu + (off - block.lo));
+    }
+}
+
 typedef struct {
     uint32_t textures; /* live images and images retained after finalize */
     bool has_buf;      /* a raw address may still be in a recorded command */
@@ -104,6 +272,16 @@ static inline uint64_t o2n_nvn_range_window(uint32_t flags, bool range_gb, uint3
         return 1ull << NVN_RANGE_TEXTURE_SHIFT;
     }
     return 1ull << NVN_RANGE_SHIFT;
+}
+
+/* A raw buffer request can span consecutive capped texture windows.
+   Probe up to one normal lookup slot, still subject to all resident,
+   cut, alias, pressure and lifetime checks in range_coalesce. */
+static inline uint64_t o2n_nvn_buffer_growth(uint64_t cap, uint64_t window, bool plain,
+                                             bool buffer)
+{
+    return cap && plain && buffer && window == (1ull << NVN_RANGE_TEXTURE_SHIFT)
+               ? 1ull << NVN_RANGE_SHIFT : cap;
 }
 
 static inline bool o2n_nvn_range_overlaps(O2nNvnRangeBounds a, O2nNvnRangeBounds b)
@@ -271,6 +449,30 @@ static inline bool o2n_nvn_range_owns_gpu(uint64_t gpu, uint64_t size, uint64_t 
     return address >= gpu && address - gpu < size;
 }
 
+/* A later block may overlap a live texture. Check the revision before
+   reading even the pointer, since an old range may already be gone. */
+typedef struct {
+    O2nNvnRangeUsers *sole;
+    uint64_t revision;
+} O2nNvnRangeRef;
+
+static inline void o2n_nvn_range_remember(O2nNvnRangeRef *ref, O2nNvnRangeUsers *users,
+                                          unsigned matches, uint64_t revision)
+{
+    ref->sole = users;
+    ref->revision = matches == 1 ? revision : 0;
+}
+
+static inline bool o2n_nvn_range_release_cached(O2nNvnRangeRef *ref, uint64_t current)
+{
+    if (!ref->revision || ref->revision != current) {
+        return false;
+    }
+    ref->sole->textures--;
+    ref->revision = 0;
+    return true;
+}
+
 static inline void o2n_nvn_range_ref(O2nNvnRangeUsers *users, O2nNvnRangeBounds range,
                                      O2nNvnRangeBounds texture, bool add)
 {
@@ -303,13 +505,14 @@ static inline uint64_t o2n_nvn_range_word_mask(uint64_t first, uint64_t last)
 }
 
 /* Valid pool-relative byte offsets, with an exclusive end. Returns whether
-   any covered chunk was marked when querying, or marks all when setting. */
+   any covered chunk was marked when querying, or changed when setting. */
 static inline bool o2n_nvn_range_bitmap(const uint64_t *bits, uint64_t *mark, uint64_t base,
                                         O2nNvnRangeBounds bytes, uint64_t chunk)
 {
     if (bytes.lo >= bytes.hi) {
         return false;
     }
+    bool changed = false;
     uint64_t head = base & (chunk - 1);
     uint64_t first = (head + bytes.lo) / chunk;
     uint64_t last = (head + bytes.hi - 1) / chunk;
@@ -318,18 +521,20 @@ static inline bool o2n_nvn_range_bitmap(const uint64_t *bits, uint64_t *mark, ui
         uint64_t hi = w == last / 64 ? last % 64 : 63;
         uint64_t mask = o2n_nvn_range_word_mask(lo, hi);
         if (mark) {
+            changed |= (mark[w] & mask) != mask;
             mark[w] |= mask;
         } else if (bits[w] & mask) {
             return true;
         }
     }
-    return false;
+    return changed;
 }
 
-static inline void o2n_nvn_range_mark(uint64_t *bits, uint64_t base, O2nNvnRangeBounds bytes,
+/* A repeated buffer note need not revisit every block in the pool. */
+static inline bool o2n_nvn_range_mark(uint64_t *bits, uint64_t base, O2nNvnRangeBounds bytes,
                                       uint64_t chunk)
 {
-    o2n_nvn_range_bitmap(NULL, bits, base, bytes, chunk);
+    return o2n_nvn_range_bitmap(NULL, bits, base, bytes, chunk);
 }
 
 static inline bool o2n_nvn_range_marked(const uint64_t *bits, uint64_t base,

@@ -428,6 +428,8 @@ bool o2n_romfs_img_manifest_parse(const char *text, size_t size, O2nRomfsImgMani
         return false;
     }
     enum { FORMAT = 1, ID = 2, TOTAL = 4, CHUNK_SIZE = 8, CHUNKS = 16, REQUIRED = 31 };
+    enum { COMPRESSION = 32, BLOCK = 64, TABLE = 128 };
+    bool v2 = false;
     unsigned seen = 0;
     O2nRomfsImgManifest m;
     o2n_memset(&m, 0, sizeof(m));
@@ -467,7 +469,8 @@ bool o2n_romfs_img_manifest_parse(const char *text, size_t size, O2nRomfsImgMani
         uint64_t number;
         if (manifest_key(p, n, "format")) {
             field = FORMAT;
-            if (!manifest_key(val, (size_t)(line - val), O2N_ROMFS_IMG_FORMAT)) {
+            v2 = manifest_key(val, line - val, O2N_ROMFS_IMG_FORMAT_V2);
+            if (!v2 && !manifest_key(val, line - val, O2N_ROMFS_IMG_FORMAT)) {
                 return false;
             }
         } else if (manifest_key(p, n, "id")) {
@@ -482,8 +485,20 @@ bool o2n_romfs_img_manifest_parse(const char *text, size_t size, O2nRomfsImgMani
                 }
                 m.id[i] = c;
             }
+        } else if (manifest_key(p, n, "compression")) {
+            field = COMPRESSION;
+            if (!manifest_key(val, line - val, "lz4")) {
+                return false;
+            }
         } else if (!manifest_uint(val, line, &number) || !number) {
             return false;
+        } else if (manifest_key(p, n, "block_size") && number >= 4096 &&
+                   number <= (4u << 20) && !(number & (number - 1))) {
+            field = BLOCK;
+            m.block_size = (uint32_t)number;
+        } else if (manifest_key(p, n, "table_offset")) {
+            field = TABLE;
+            m.table_offset = number;
         } else if (manifest_key(p, n, "total_size")) {
             field = TOTAL;
             m.total_size = number;
@@ -507,10 +522,17 @@ bool o2n_romfs_img_manifest_parse(const char *text, size_t size, O2nRomfsImgMani
         }
         seen |= field;
     }
-    if (seen != REQUIRED) {
+    if (seen != (v2 ? REQUIRED | COMPRESSION | BLOCK | TABLE : REQUIRED)) {
         return false;
     }
     uint64_t left = m.total_size;
+    if (v2) {
+        uint64_t count = 1 + (m.total_size - 1) / m.block_size;
+        if (m.table_offset > m.total_size || count > (UINT64_MAX - m.table_offset) / 16) {
+            return false;
+        }
+        left = m.table_offset + 16 * count;
+    }
     for (uint32_t i = 0; i < O2N_ROMFS_MAX_PARTS; i++) {
         uint64_t n = m.chunk_sizes[i];
         if ((i < m.chunks) != (n != 0) || n > m.chunk_size || n > left) {
@@ -549,6 +571,351 @@ bool o2n_romfs_img_header_parse(const uint8_t hdr[O2N_ROMFS_HEADER_SIZE], uint64
         return false;
     }
     o2n_memcpy(out, &h, sizeof(h));
+    return true;
+}
+
+enum { TABLE_PAGE = O2N_ROMFS_TABLE_PAGE, RECORD_BYTES = 16 };
+
+static const uint8_t *block_record(O2nRomfsReader *r, uint64_t i)
+{
+    const O2nRomfsImgManifest *m = &r->manifest;
+    uint64_t count = 1 + (m->total_size - 1) / m->block_size;
+    uint64_t page = O2N_ALIGN_DOWN(i * RECORD_BYTES, TABLE_PAGE);
+    if (r->page != page) {
+        uint64_t left = count * RECORD_BYTES - page;
+        r->page = UINT64_MAX;
+        if (!r->physical(r->ctx, m->table_offset + page, r->scratch,
+                         left < TABLE_PAGE ? (size_t)left : TABLE_PAGE)) {
+            return NULL;
+        }
+        r->page = page;
+    }
+    const uint8_t *rec = r->scratch + (i * RECORD_BYTES - page);
+    uint64_t off = o2n_rd64(rec), remaining = m->total_size - i * m->block_size;
+    uint32_t stored = o2n_rd32(rec + 8), raw = o2n_rd32(rec + 12);
+    if (raw != (remaining < m->block_size ? remaining : m->block_size) ||
+        !stored || (stored != raw && (raw <= 64 || stored >= raw - 64)) ||
+        off > m->table_offset || stored > m->table_offset - off) {
+        return NULL;
+    }
+    return rec;
+}
+
+const uint8_t *o2n_romfs_block_slice(O2nRomfsReader *r, uint64_t off, size_t *size)
+{
+    uint32_t block = r->manifest.block_size;
+    if (!block || off >= r->manifest.total_size) {
+        return NULL;
+    }
+    uint64_t index = off / block;
+    uint32_t skip = off % block;
+    uint8_t *input = r->scratch + TABLE_PAGE, *output = input + block;
+    if (index != r->cached) {
+        const uint8_t *rec = block_record(r, index);
+        if (!rec) {
+            return NULL;
+        }
+        uint32_t stored = o2n_rd32(rec + 8), raw = o2n_rd32(rec + 12);
+        r->cached = UINT64_MAX;
+        if (!r->physical(r->ctx, o2n_rd64(rec), stored == raw ? output : input, stored) ||
+            (stored != raw && r->decode((const char *)input, (char *)output,
+                                        (int)stored, (int)raw) != (int)raw)) {
+            return NULL;
+        }
+        r->cached = index;
+    }
+    uint64_t left = r->manifest.total_size - off;
+    if (*size > left) {
+        *size = (size_t)left;
+    }
+    if (*size > block - skip) {
+        *size = block - skip;
+    }
+    return output + skip;
+}
+
+size_t o2n_romfs_reader_read(O2nRomfsReader *r, uint64_t off, void *dst, size_t size)
+{
+    const O2nRomfsImgManifest *m = &r->manifest;
+    if (off >= m->total_size || !size) {
+        return 0;
+    }
+    if (size > m->total_size - off) {
+        size = (size_t)(m->total_size - off);
+    }
+    uint32_t block = m->block_size;
+    if (!block) {
+        return r->physical(r->ctx, off, dst, size) ? size : SIZE_MAX;
+    }
+    size_t done = 0;
+    while (done < size) {
+        size_t n = size - done;
+        const uint8_t *slice = o2n_romfs_block_slice(r, off, &n);
+        if (!slice) {
+            return SIZE_MAX;
+        }
+        o2n_memcpy((uint8_t *)dst + done, slice, n);
+        done += n;
+        off += n;
+    }
+    return done;
+}
+
+void o2n_romfs_reader_close(O2nRomfsReader *r)
+{
+    free(r->scratch);
+    r->scratch = NULL;
+}
+
+bool o2n_romfs_reader_open(O2nRomfsReader *r, O2nRomfsReadFn physical, void *ctx,
+                           O2nRomfsDecodeFn decode)
+{
+    const O2nRomfsImgManifest *m = &r->manifest;
+    r->physical = physical;
+    r->ctx = ctx;
+    r->decode = decode;
+    r->cached = r->page = UINT64_MAX;
+    r->scratch = NULL;
+    if (m->block_size) {
+        if (!decode || !(r->scratch = malloc(O2N_ROMFS_SCRATCH(m->block_size)))) {
+            return false;
+        }
+        uint64_t pos = 0, count = 1 + (m->total_size - 1) / m->block_size;
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint8_t *rec = block_record(r, i);
+            if (!rec || o2n_rd64(rec) != pos) {
+                goto fail;
+            }
+            pos += o2n_rd32(rec + 8);
+        }
+        if (pos != m->table_offset) {
+            goto fail;
+        }
+    }
+    uint8_t hdr[O2N_ROMFS_HEADER_SIZE];
+    if (o2n_romfs_reader_read(r, 0, hdr, sizeof(hdr)) == sizeof(hdr) &&
+        o2n_romfs_img_header_parse(hdr, m->total_size, &r->header)) {
+        return true;
+    }
+fail:
+    o2n_romfs_reader_close(r);
+    return false;
+}
+
+bool o2n_romfs_delta_matches(const char *text, size_t size, const char *base, const char *id)
+{
+    /* Both IDs have already passed the image manifest's lowercase hex check. */
+    const char *parts[] = {"format = o2n-romfs-overlay-v1\nbase_id = ", base,
+                           "\nid = ", id, "\nimage = " O2N_ROMFS_DELTA_DIR "\n"};
+    for (size_t i = 0; i < O2N_ARRAY_SIZE(parts); i++) {
+        size_t len = strlen(parts[i]);
+        if (size < len || memcmp(text, parts[i], len)) {
+            return false;
+        }
+        text += len;
+        size -= len;
+    }
+    return !size;
+}
+
+/* Rebuild both indices and sibling chains at boot. The packer places parents
+   before children, even when a locality log reorders the file table. Load
+   each input directly into unused output space and compact duplicates there. */
+typedef struct {
+    uint8_t *hash, *entries;
+    uint32_t buckets, used;
+} MergeTable;
+
+static uint8_t *merge_entry(MergeTable *t, uint32_t fixed, uint32_t parent,
+                            const uint8_t *name, uint32_t len, uint32_t *bucket)
+{
+    *bucket = o2n_romfs_hash(parent, (const char *)name, len) % t->buckets;
+    uint32_t at = o2n_rd32(t->hash + 4 * *bucket);
+    while (at != NONE) {
+        uint8_t *e = t->entries + at;
+        if (o2n_rd32(e) == parent && o2n_rd32(e + fixed - 4) == len &&
+            !memcmp(e + fixed, name, len)) {
+            return e;
+        }
+        at = o2n_rd32(e + fixed - 8);
+    }
+    return NULL;
+}
+
+static bool merge_table(MergeTable tables[2], O2nRomfsReader *r, bool file,
+                        uint32_t *parents, uint64_t shift)
+{
+    O2nRomfsImgHeader *h = &r->header;
+    O2nRomfsImgTable src = file ? h->file_meta : h->dir_meta;
+    MergeTable *t = &tables[file];
+    uint32_t fixed = file ? FILE_ENTRY : DIR_ENTRY;
+    uint8_t *input = t->entries + t->used;
+    if (o2n_romfs_reader_read(r, src.offset, input, src.size) != src.size) {
+        return false;
+    }
+    for (uint32_t pos = 0; pos < src.size;) {
+        if (src.size - pos < fixed) {
+            return false;
+        }
+        uint8_t *e = input + pos;
+        uint32_t len = o2n_rd32(e + fixed - 4), parent = o2n_rd32(e);
+        bool root = !file && !pos;
+        if (len >= O2N_ROMFS_PATH_MAX || align4(len) > src.size - pos - fixed ||
+            (root ? len || parent : !len) || (parent & 3) || parent >= h->dir_meta.size ||
+            (!root && parents[parent / 4] == NONE) ||
+            memchr(e + fixed, '/', len) || memchr(e + fixed, 0, len)) {
+            return false;
+        }
+        parent = root ? 0 : parents[parent / 4];
+        uint32_t bytes = fixed + align4(len), bucket;
+        uint8_t *match = merge_entry(t, fixed, parent, e + fixed, len, &bucket);
+        uint64_t data = 0, size = 0;
+        if (file) {
+            uint64_t limit = h->dir_hash.offset - h->data_off;
+            data = o2n_rd64(e + 8);
+            size = o2n_rd64(e + 16);
+            if ((data & 15) || data > limit || size > limit - data) {
+                return false;
+            }
+        }
+        if (!match) {
+            match = t->entries + t->used;
+            memmove(match, e, bytes);
+            o2n_wr32(match, parent);
+            o2n_wr32(match + fixed - 8, o2n_rd32(t->hash + 4 * bucket));
+            o2n_wr32(t->hash + 4 * bucket, t->used);
+            if (!file) {
+                memset(match + 4, 0xff, 12);
+            }
+            if (!root) {
+                uint8_t *head = tables[0].entries + parent + (file ? 12 : 8);
+                o2n_wr32(match + 4, o2n_rd32(head));
+                o2n_wr32(head, t->used);
+            }
+            t->used += bytes;
+        }
+        if (file) {
+            o2n_wr64(match + 8, shift + data);
+            o2n_wr64(match + 16, size);
+        } else {
+            parents[pos / 4] = (uint32_t)(match - t->entries);
+        }
+        pos += bytes;
+    }
+    return true;
+}
+
+bool o2n_romfs_merge(O2nRomfsView *view, O2nRomfsReader *base, O2nRomfsReader *delta)
+{
+    O2nRomfsImgHeader *a = &base->header, *b = &delta->header;
+    uint64_t start = O2N_ALIGN_UP(a->dir_hash.offset, 16);
+    uint64_t length = b->dir_hash.offset - b->data_off;
+    if (start < a->dir_hash.offset || length > UINT64_MAX - start) {
+        return false;
+    }
+    uint64_t meta = start + length;
+    uint64_t sizes[] = {a->dir_hash.size + b->dir_hash.size, a->dir_meta.size + b->dir_meta.size,
+                        a->file_hash.size + b->file_hash.size, a->file_meta.size + b->file_meta.size};
+    uint64_t cap = sizes[0] + sizes[1] + sizes[2] + sizes[3];
+    if (cap > UINT32_MAX || meta > UINT64_MAX - cap) {
+        return false;
+    }
+    uint8_t *buf = malloc((size_t)cap);
+    if (!buf) {
+        return false;
+    }
+    MergeTable tables[2] = {
+        {buf, buf + sizes[0], (uint32_t)(sizes[0] / 4), 0},
+        {buf + sizes[0] + sizes[1], buf + sizes[0] + sizes[1] + sizes[2],
+         (uint32_t)(sizes[2] / 4), 0},
+    };
+    memset(tables[0].hash, 0xff, sizes[0]);
+    memset(tables[1].hash, 0xff, sizes[2]);
+    for (unsigned layer = 0; layer < 2; layer++) {
+        O2nRomfsReader *r = layer ? delta : base;
+        size_t bytes = r->header.dir_meta.size;
+        uint32_t *parents = malloc(bytes);
+        if (parents) {
+            memset(parents, 0xff, bytes);
+        }
+        bool ok = parents && merge_table(tables, r, false, parents, 0) &&
+                  merge_table(tables, r, true, parents, layer ? start - b->data_off : 0);
+        free(parents);
+        if (!ok) {
+            free(buf);
+            return false;
+        }
+    }
+    sizes[1] = tables[0].used;
+    sizes[3] = tables[1].used;
+    memmove(buf + sizes[0] + sizes[1], tables[1].hash, sizes[2] + sizes[3]);
+    *view = (O2nRomfsView){.base = base, .delta = delta, .delta_start = start,
+                           .meta_start = meta, .size = meta, .meta = buf};
+    o2n_wr64(view->header, O2N_ROMFS_HEADER_SIZE);
+    for (unsigned i = 0; i < 4; i++) {
+        o2n_wr64(view->header + 8 + 16 * i, view->size);
+        o2n_wr64(view->header + 16 + 16 * i, sizes[i]);
+        view->size += sizes[i];
+    }
+    o2n_wr64(view->header + 72, O2N_ROMFS_PARTITION);
+    return true;
+}
+
+size_t o2n_romfs_view_span(const O2nRomfsView *v, uint64_t off, size_t size,
+                           O2nRomfsReader **source, uint64_t *pos, const uint8_t **mem)
+{
+    *mem = NULL;
+    *source = NULL;
+    *pos = off;
+    uint64_t end = v->size;
+    if (off >= end) {
+        return 0;
+    }
+    if (!v->delta) {
+        *source = v->base;
+    } else if (off < O2N_ROMFS_PARTITION) {
+        *mem = v->header + off;
+        end = O2N_ROMFS_PARTITION;
+    } else if (off < v->base->header.dir_hash.offset) {
+        *source = v->base;
+        end = v->base->header.dir_hash.offset;
+    } else if (off < v->delta_start) {
+        end = v->delta_start;
+    } else if (off < v->meta_start) {
+        *source = v->delta;
+        *pos = off - v->delta_start + O2N_ROMFS_PARTITION;
+        end = v->meta_start;
+    } else {
+        *mem = v->meta + (off - v->meta_start);
+    }
+    return end - off < size ? (size_t)(end - off) : size;
+}
+
+bool o2n_romfs_view_read(void *ctx, uint64_t off, void *dst, size_t size)
+{
+    O2nRomfsView *v = ctx;
+    if (off > v->size || size > v->size - off) {
+        return false;
+    }
+    uint8_t *out = dst;
+    while (size) {
+        O2nRomfsReader *source;
+        uint64_t pos;
+        const uint8_t *mem;
+        size_t n = o2n_romfs_view_span(v, off, size, &source, &pos, &mem);
+        if (source) {
+            if (o2n_romfs_reader_read(source, pos, out, n) != n) {
+                return false;
+            }
+        } else if (mem) {
+            o2n_memcpy(out, mem, n);
+        } else {
+            o2n_memset(out, 0, n);
+        }
+        off += n;
+        out += n;
+        size -= n;
+    }
     return true;
 }
 

@@ -44,6 +44,51 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         public IReadOnlyDictionary<int, int> BoundedStorageBuffers => _boundedStorageBuffers;
         public int StorageLengthsBinding { get; set; } = -1;
 
+        // Run after IR optimizations. Keys remain the original IR indices,
+        // while declarations and the pack both use the compacted bindings.
+        public void CompactUniformBindings(BufferDescriptor[] live)
+        {
+            if (_constantBuffers.Count <= 16 && !_constantBuffers.ContainsKey(16))
+            {
+                return;
+            }
+
+            var used = new HashSet<int> { SupportBuffer.Binding };
+            foreach (var descriptor in live)
+            {
+                used.Add(descriptor.Binding);
+            }
+            if (used.Count > 16)
+            {
+                throw new NotSupportedException($"Shader needs {used.Count} live uniform buffers including support (limit 16).");
+            }
+            foreach (int binding in new List<int>(_constantBuffers.Keys))
+            {
+                if (!used.Contains(binding))
+                {
+                    _constantBuffers.Remove(binding);
+                }
+            }
+
+            int free = 1;
+            for (int i = 0; i < live.Length; i++)
+            {
+                var descriptor = live[i];
+                if (descriptor.Binding < 16)
+                {
+                    continue;
+                }
+                while (used.Contains(free))
+                {
+                    free++;
+                }
+                var buffer = _constantBuffers[descriptor.Binding];
+                _constantBuffers[descriptor.Binding] = new(buffer.Layout, buffer.Set, free, buffer.Name, buffer.Type);
+                live[i] = new(descriptor.Set, free, descriptor.Slot, descriptor.FixedSize);
+                used.Add(free);
+            }
+        }
+
         public void AddBoundedStorageBuffer(int binding, int lengthIndex)
         {
             _boundedStorageBuffers[binding] = lengthIndex;

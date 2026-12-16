@@ -11,6 +11,9 @@ wins, so list reruns first. --base PACK (it and its parts) adds every entry
 of an existing pack whose key no input has, unchanged: a fix pack is updated
 with a few rebuilt modules without the folders it was made from.
 
+--swap-pack PACK KEY,KEY,... keeps those private replacements in the output
+fix pack across full and incremental builds. Other old entries are discarded.
+
 shaders.fix.pack beside a pack belongs to the pack writer: the runtime
 searches it first, so one left from an earlier build would replace newer
 entries. Writing a pack's parts removes it. With --fix-pack and the pack
@@ -53,7 +56,8 @@ Binding rules (resource file -> pack):
             slots 0x80, 0x81, 0x82; the runtime binds its own buffers there.
   textures  {binding, handle, array, cbuf_slot}: handle is a word offset into
             the driver constant buffer; combined texture slot r is at byte
-            0x20 + 8r. Bindless textures (cbuf_slot >= 0) are not bound.
+            0x20 + 8r. Static texture and image bindings must resolve
+            to runtime slots or bank 2 records. Unknown bindings abort packing.
   images    same, image slot r at byte 0x120 + 8r.
   A texture whose handle is an image slot (TXQ on an image handle) is stored
   with slot 0x80 | r: the runtime binds that image's handle as the texture.
@@ -196,75 +200,60 @@ def scratch_of(dksh):
     return struct.unpack_from("<I", dksh, po + 20)[0] if po + 24 <= len(dksh) else 0
 
 
-def check_native_handle(meta, resource):
-    """A fixed binding fed from a game UBO has no entry in the NVN tables.
-    Old translations emitted these even when no SSBO was present. Pool
-    declarations instead represent native handles used by shader code."""
-    bank = resource.get("cbuf_slot", -1)
-    if 3 <= bank < 17 and resource.get("array", 1) < POOL_ARRAY:
-        raise ValueError(f"shader {meta.get('key', '<unknown>')} stage={meta['stage']}: "
-                         f"unresolved texture/image binding={resource['binding']} "
-                         f"cb_slot={bank} handle={resource['handle']}. "
-                         "Retranslate this shader before packing.")
+def unresolved(meta, resource):
+    raise ValueError(f"shader {meta.get('key', '<unknown>')} stage={meta['stage']}: "
+                     f"unresolved texture/image binding={resource.get('binding')} "
+                     f"cb_slot={resource.get('cbuf_slot', -1)} handle={resource.get('handle')} "
+                     f"array={resource.get('array', 1)}. Retranslate with native pool handles "
+                     f"and check the static limits ({MAX_TEX} textures, {MAX_IMG} images).")
+
+
+def static_resources(meta, kind, limit):
+    for t in meta.get(kind, []):
+        n = t.get("array", 1)
+        if n >= POOL_ARRAY:
+            continue  # The shader indexes the native descriptor pool itself.
+        if n < 1 or not 0 <= t["binding"] <= limit - n:
+            unresolved(meta, t)
+        yield t, n
 
 
 def entry(meta, dksh):
-    """(pack entry, bindless textures/images skipped, other bindings dropped)."""
+    """Return the packed entry and legacy skip counters. Static resources must resolve."""
     st = DK_STAGE[meta["stage"]]
     cb, dropped_cb = buffers(meta.get("cbufs", []))
     sb = storage(meta["stage"], meta.get("sbufs", []), meta.get("key", "<unknown>"))
-    dropped = dropped_cb
-    tx, im, c2, skipped = [], [], [], 0
-    for t in meta.get("textures", []):
-        check_native_handle(meta, t)
-        if t.get("array", 1) >= POOL_ARRAY:
-            continue
+    tx, im, c2 = [], [], []
+    for t, n in static_resources(meta, "textures", MAX_TEX):
         bound = t.get("cbuf_slot", -1) < 0
         s = slot_of(t["handle"], 0x20, MAX_TEX) if bound else None
-        if s is None:
-            si = slot_of(t["handle"], 0x120, MAX_IMG) if bound else None
-            if si is not None and t.get("array", 1) <= 1 and t["binding"] < MAX_TEX:
-                tx.append((t["binding"], TEX_FROM_IMAGE | si))
-                continue
-            rec = c2_texture(t)
-            n = max(1, t.get("array", 1))
-            if rec and (n == 1 or rec[0] == C2_ALONE):
-                kind, to, so = rec
-                for i in range(n):
-                    if t["binding"] + i < MAX_TEX and to + 8 * i + 4 <= C2_END:
-                        c2.append((t["binding"] + i, kind, to + 8 * i, so))
-                    else:
-                        dropped += 1
-                continue
-            if bound:
-                dropped += 1
-            else:
-                skipped += 1
+        if s is not None:
+            if s + n > MAX_TEX:
+                unresolved(meta, t)
+            tx.extend((t["binding"] + i, s + i) for i in range(n))
             continue
-        for i in range(max(1, t.get("array", 1))):
-            if t["binding"] + i < MAX_TEX and s + i < MAX_TEX:
-                tx.append((t["binding"] + i, s + i))
-            else:
-                dropped += 1
-    for t in meta.get("images", []):
-        if t.get("array", 1) >= POOL_ARRAY:
+        si = slot_of(t["handle"], 0x120, MAX_IMG) if bound else None
+        if si is not None and n == 1:
+            tx.append((t["binding"], TEX_FROM_IMAGE | si))
             continue
-        check_native_handle(meta, t)
-        bound = t.get("cbuf_slot", -1) < 0
-        s = slot_of(t["handle"], 0x120, MAX_IMG) if bound else None
-        if s is None or t["binding"] >= MAX_IMG:
-            if bound:
-                dropped += 1
-            else:
-                skipped += 1
-            continue
-        im.append((t["binding"], s))
+        rec = c2_texture(t)
+        if not rec or (n > 1 and rec[0] != C2_ALONE):
+            unresolved(meta, t)
+        kind, to, so = rec
+        if to + 8 * (n - 1) + 4 > C2_END:
+            unresolved(meta, t)
+        c2.extend((t["binding"] + i, kind, to + 8 * i, so) for i in range(n))
+    for t, n in static_resources(meta, "images", MAX_IMG):
+        s = slot_of(t["handle"], 0x120, MAX_IMG) if t.get("cbuf_slot", -1) < 0 else None
+        if s is None or s + n > MAX_IMG:
+            unresolved(meta, t)
+        im.extend((t["binding"] + i, s + i) for i in range(n))
     flags = PACK_GS_PASSTHROUGH if meta.get("gs_passthrough") else 0
     hdr = struct.pack("<7Bx", st, len(cb), len(tx), len(im), len(sb), flags, len(c2))
     pairs = b"".join(struct.pack("<2B", b, s) for b, s in cb + tx + im + sb)
     body = hdr + pairs + b"".join(struct.pack("<2B2H", *r) for r in c2)
     body += b"\0" * (-len(body) % 8)
-    return body + dksh, skipped, dropped
+    return body + dksh, 0, dropped_cb
 
 
 def valid_dksh(d):
@@ -535,9 +524,12 @@ def old_dfdy_count(pack):
     return sum(1 for v in have.values() if v)
 
 
-def remove_fix(out, why):
-    """Removes the fix pack beside the pack at out (see --fix-pack)."""
+def update_fix(out, entries, why):
+    """Keep private replacements alongside any incremental changes."""
     fix = os.path.join(os.path.dirname(os.path.abspath(out)), FIX_NAME)
+    if entries:
+        keys = sorted(entries)
+        return write_part(fix, keys, [entries[k] for k in keys])
     if os.path.exists(fix):
         os.remove(fix)
         print("%s removed: %s" % (fix, why))
@@ -559,7 +551,19 @@ def main():
     part_bytes = 3584 << 20
     base = None
     fix_mode = False
-    while args[:1] in (["--part-mib"], ["--base"], ["--fix-pack"]):
+    swaps = {}
+    while args[:1] in (["--part-mib"], ["--base"], ["--fix-pack"], ["--swap-pack"]):
+        if args[0] == "--swap-pack":
+            if len(args) < 3:
+                sys.exit(__doc__)
+            try:
+                entries, _ = read_pack(args[1])
+                swaps = {k: entries[k] for k in args[2].split(",")}
+            except (OSError, ValueError, struct.error, KeyError) as e:
+                sys.exit("cannot load shader_swap replacements from %s: %s" % (args[1], e))
+            del entries
+            args = args[3:]
+            continue
         if args[0] == "--fix-pack":
             fix_mode, args = True, args[1:]
             continue
@@ -587,7 +591,7 @@ def main():
             if not name.endswith(".dksh"):
                 continue
             key = name[:-5]
-            if key in chosen or len(key) != 16:
+            if key in chosen or key in swaps or len(key) != 16:
                 continue
             mp = os.path.join(meta_dir, key + ".json")
             try:
@@ -637,15 +641,17 @@ def main():
         remove_record(out)
     if fix_mode and main_pack and os.path.exists(out):
         plan = fix_plan(out, keys, blobs)
-        if isinstance(plan, list) and 16 + sum(24 + len(blobs[i]) for i in plan) > part_bytes:
+        swap_bytes = sum(24 + len(b) for b in swaps.values())
+        if isinstance(plan, list) and 16 + swap_bytes + sum(24 + len(blobs[i]) for i in plan) > part_bytes:
             plan = "the changes do not fit in one file"
         if isinstance(plan, list):
             if not plan:
                 print("%s: all %d shaders as they are in the pack" % (out, len(keys)))
-                remove_fix(out, "no shader differs from the pack's")
+                update_fix(out, swaps, "no shader differs from the pack's")
                 return
             fix = os.path.join(os.path.dirname(os.path.abspath(out)), FIX_NAME)
-            fsize = write_part(fix, [keys[i] for i in plan], [blobs[i] for i in plan])
+            swaps.update((keys[i], blobs[i]) for i in plan)
+            fsize = update_fix(out, swaps, "")
             print("%s: %d of %d shaders differ from %s (%.1f MiB); its parts are left as they "
                   "are" % (fix, len(plan), len(keys), out, fsize / 2**20))
             if refused:
@@ -676,7 +682,7 @@ def main():
         if os.path.exists(part_name(out, n)):
             os.remove(part_name(out, n))
     if main_pack:
-        remove_fix(out, "the pack holds its shaders")
+        update_fix(out, swaps, "the pack holds its shaders")
     by = {}
     for k in keys:
         by[stages[k]] = by.get(stages[k], 0) + 1

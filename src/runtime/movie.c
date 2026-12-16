@@ -56,6 +56,9 @@ typedef void (*FnSetName)(void *tt, const char *name);
 #define NOTIFIER_PRIO 10          /* nn::os priority (16 is the default) */
 #define PACE_PICS 300
 
+/* Protected by the corresponding decoder lock. */
+static uint64_t g_start_ns[MV_MAX_DEC], g_input_ns[MV_MAX_DEC];
+
 /* --- small helpers ---------------------------------------------------------- */
 
 uint64_t o2n_movie_now(void)
@@ -523,7 +526,14 @@ static uint32_t hk_start(void **self)
     }
     o2n_spin_lock(&d->lk);
     o2n_mv_start(&d->c);
+    if (d->type == MV_TYPE_H264) {
+        g_start_ns[dec_index(d)] = o2n_movie_now();
+        g_input_ns[dec_index(d)] = 0;
+    }
     o2n_spin_unlock(&d->lk);
+    if (d->type == MV_TYPE_H264) {
+        o2n_movie_wake_worker();
+    }
     if (trace(d, C_START)) {
         O2N_INFO("movie: decoder %u: Start", dec_index(d));
     }
@@ -642,6 +652,10 @@ static uint32_t hk_send_input(void **self, int32_t i, int32_t off, int32_t size,
                                        : o2n_vp8_frame_size(p, (size_t)size, &d->w, &d->h);
     }
     uint32_t r = o2n_mv_send(&d->c, i, off, size, pts, flags, &what);
+    if (!r && size > 0 && (what & O2N_MV_SENT_QUEUED) && d->type == MV_TYPE_H264 &&
+        !g_input_ns[dec_index(d)]) {
+        g_input_ns[dec_index(d)] = o2n_movie_now();
+    }
     if (r == 0 && (what & O2N_MV_SENT_QUEUED) && !d->fmt_sent && d->type != MV_TYPE_H264) {
         /* The size is fixed from here on (the client sizes its buffers by
            it). */
@@ -698,9 +712,21 @@ static uint32_t hk_acquire_output(void **self, int32_t *idx, int64_t *pts, uint3
     bool next;
     o2n_spin_lock(&d->lk);
     uint32_t r = o2n_mv_acquire_output(&d->c, idx, pts, flags, left, &next);
+    uint32_t k = dec_index(d);
+    uint64_t start = g_start_ns[k], input = g_input_ns[k];
+    if (!r && d->type == MV_TYPE_H264 && start && input) {
+        g_start_ns[k] = 0;
+    } else {
+        start = 0;
+    }
     o2n_spin_unlock(&d->lk);
     if (r) {
         return r;
+    }
+    if (start) {
+        O2N_INFO("movie: decoder %u: Start to input %lu us, input to first pickup %lu us",
+                 k, (unsigned long)((input - start) / 1000),
+                 (unsigned long)((o2n_movie_now() - input) / 1000));
     }
     if (next) {
         o2n_movie_post(d, O2N_MV_EV_OUTPUT, o2n_movie_now() + DEFER_INPUT_NS);

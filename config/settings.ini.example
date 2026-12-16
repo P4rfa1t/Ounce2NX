@@ -32,6 +32,11 @@ render = 1280x720
 # on: lower the 3D scene, as far as dynamic_floor, to hold fps_limit.
 dynamic = on
 dynamic_floor = 640x360
+
+# Controller vibration: on (100%), half (50%), low (25%), soft or off.
+# Soft compresses strong pulses and shifts low-band 135-190 Hz cues to 105 Hz.
+# Without updates, soft halves strength after 90 ms and stops after 650 ms.
+vibration = on
 # full | 2048 | 1024 | 512 | 256: cap the longest side of eligible textures
 # by leaving out larger mip levels. Without the line, use the game default.
 # texture_size = full

@@ -25,6 +25,13 @@ static void parse(const char *path, const char *lines, uint32_t bad)
 static void check_config(const char *path)
 {
     parse(path, "", 0);
+    assert(!game.buffer_headroom_mib && !game.buffer_headroom_bad_line);
+    parse(path, "gpu_map_buffer_headroom_mib=1024\ngpu_map_headroom_mib=96\n", 0);
+    assert(game.buffer_headroom_mib == 1024 && game.map_headroom_mib == 96);
+    parse(path, "gpu_map_buffer_headroom_mib=1025\ngpu_map_buffer_headroom_mib=-1\n", 0);
+    assert(game.buffer_headroom_bad_line == 2);
+    parse(path, "gpu_map_buffer_headroom_mib=16\ngpu_map_buffer_headroom_mib=0\n", 0);
+    assert(!game.buffer_headroom_mib && !game.buffer_headroom_bad_line);
     assert(!game.memory_reserve_mib && !game.memory_oom_wait_s);
     assert(!game.gpu_pool_share_kib && !game.tex_bind_convert);
     parse(path, "memory_reserve_mib=256\nmemory_oom_wait=120\ngpu_pool_share_kib=4096\n"

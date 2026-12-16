@@ -2,6 +2,10 @@ namespace Ryujinx.Graphics.Shader.Translation
 {
     class HostCapabilities
     {
+        // Only the patched GLSL backend implements the packed uint builtins.
+        public static bool SupportsPackedFp16(TranslatorContext context) =>
+            context.Options.TargetLanguage == TargetLanguage.Glsl && context.GpuAccessor.QueryHostPackedFp16();
+
         public readonly bool MetalImageAtomics;
         public readonly bool ReducedPrecision;
         public readonly bool RelaxFragmentPrecise;

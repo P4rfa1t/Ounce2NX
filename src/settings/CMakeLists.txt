@@ -123,7 +123,27 @@ add_custom_command(OUTPUT "${O2N_RES_STAMP}"
     COMMENT "Assembling the settings app's resources")
 add_custom_target(o2n_settings_resources DEPENDS "${O2N_RES_STAMP}")
 if(PLATFORM_SWITCH)
-    gen_dksh("${O2N_RES}/shaders")
+    # Borealis's gen_dksh runs at configure time and ignores uam errors.
+    # Track each shader so Ninja can restore missing outputs and fail the
+    # package build if compilation fails.
+    find_program(NX_UAM_EXE NAMES uam HINTS "${DEVKITPRO}/tools/bin" REQUIRED)
+    set(O2N_SHADER_DIR "${BOREALIS_LIBRARY}/lib/extern/nanovg/deko3d/shaders")
+    set(O2N_DKSH)
+    foreach(shader IN ITEMS fill_vsh fill_aa_fsh fill_fsh)
+        if(shader STREQUAL "fill_vsh")
+            set(stage vert)
+        else()
+            set(stage frag)
+        endif()
+        set(source "${O2N_SHADER_DIR}/${shader}.glsl")
+        set(output "${O2N_RES}/shaders/${shader}.dksh")
+        add_custom_command(OUTPUT "${output}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${O2N_RES}/shaders"
+            COMMAND "${NX_UAM_EXE}" -s ${stage} -o "${output}" "${source}"
+            DEPENDS "${source}" "${NX_UAM_EXE}"
+            VERBATIM)
+        list(APPEND O2N_DKSH "${output}")
+    endforeach()
 endif()
 
 # --- the app ----------------------------------------------------------------
@@ -162,7 +182,7 @@ else()
                 "${O2N_VERSION}" o2n-settings.nacp
         COMMAND ${NX_ELF2NRO_EXE} o2n-settings.elf Ounce2NX.nro --icon=${O2N_ICON}
                 --nacp=o2n-settings.nacp --romfsdir=${O2N_RES}
-        DEPENDS o2n-settings "${O2N_RES_STAMP}" "${O2N_ICON}"
+        DEPENDS o2n-settings "${O2N_RES_STAMP}" "${O2N_ICON}" ${O2N_DKSH}
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
         COMMENT "Building Ounce2NX.nro")
     add_custom_target(o2n_settings_nro ALL DEPENDS "${CMAKE_BINARY_DIR}/Ounce2NX.nro")

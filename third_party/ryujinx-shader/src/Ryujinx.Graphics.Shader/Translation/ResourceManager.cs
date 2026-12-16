@@ -9,6 +9,8 @@ namespace Ryujinx.Graphics.Shader.Translation
 {
     class ResourceManager
     {
+        public bool ReadOnlyGlobalMemory { get; set; }
+
         // Those values are used if the shader as local or shared memory access,
         // but for some reason the supplied size was 0.
         private const int DefaultLocalMemorySize = 128;
@@ -777,7 +779,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             if (found)
             {
                 selectedMeta.UsageFlags |= TextureUsageFlags.NeedsScaleValue;
-                
+
                 int dimensions = type.Dimensions;
                 bool canScale = _stage.SupportsRenderScale && selectedInfo.ArrayLength == 1 && dimensions == 2;
 

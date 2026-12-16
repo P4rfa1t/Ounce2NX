@@ -24,6 +24,7 @@
 #include "o2n/hook.h"
 #include "o2n/zerofill.h"
 #include "o2n/ipc.h"
+#include "o2n/vibration.h"
 #include "o2n/layout.h"
 #include "o2n/loader.h"
 #include "o2n/lockspin.h"
@@ -111,6 +112,20 @@ typedef struct {
 } Boot;
 
 static Boot g_b;
+static uint8_t *g_vib_nx_flag;
+
+void o2n_vib_ensure_nx_mode(void)
+{
+    static bool reported;
+    uint8_t *flag = __atomic_load_n(&g_vib_nx_flag, __ATOMIC_ACQUIRE);
+    if (flag && __atomic_load_n(flag, __ATOMIC_RELAXED) != 1) {
+        __atomic_store_n(flag, 1, __ATOMIC_RELEASE);
+        if (!__atomic_exchange_n(&reported, true, __ATOMIC_RELAXED)) {
+            O2N_INFO("vibration: SDK cleared Nx compatible mode after boot, restored");
+        }
+    }
+}
+
 static O2nRewriteCache g_plan;
 
 static unsigned long elapsed_ms(u64 start)
@@ -158,8 +173,6 @@ static Result init_pacga_key(void)
 static O2nPatch g_probes[O2N_PROBE_SLOTS];
 static uint32_t g_probe_n, g_gate_slot = O2N_PROBE_SLOTS, g_load_slot = O2N_PROBE_SLOTS;
 static uint32_t g_steps_slot = O2N_PROBE_SLOTS;
-/* Runtime address of the SDK's vibration "Nx compatible" flag, 0 if none. */
-static uint64_t g_vib_flag;
 static O2nGameBoot g_game_boot;
 
 static const char *const k_stop_names[] = {"none",       "exit",    "break",
@@ -1101,7 +1114,7 @@ static void run_wd_start(void)
    waits for memory but the next pass for it must wait (o2n_reclaim_oom_ready). */
 #define SUPERVISE_OOM_NS 2000000ull
 
-static void supervise(Handle game_thread)
+static void supervise(Handle game_thread, bool soft_vibration)
 {
     svcSetThreadPriority(CUR_THREAD_HANDLE, SUPERVISOR_PRIORITY);
     __atomic_store_n(&g_o2n_reclaim_supervised, 1, __ATOMIC_RELEASE);
@@ -1120,6 +1133,14 @@ static void supervise(Handle game_thread)
             break;
         }
         uint64_t wait = o2n_stall_wait_ns();
+        /* Keep the 90 ms attack and 650 ms release within one short poll. */
+        if (soft_vibration && wait > 20000000ull) {
+            wait = 20000000ull;
+        }
+        if (o2n_lzram_requested() &&
+            __atomic_load_n(&g_o2n_commit.limit, __ATOMIC_ACQUIRE) && wait > 20000000ull) {
+            wait = 20000000ull;
+        }
         if (g_o2n_zram.card && wait > O2N_COMMIT_OOM_WAIT_NS) {
             wait = O2N_COMMIT_OOM_WAIT_NS;
         }
@@ -1172,6 +1193,8 @@ static void supervise(Handle game_thread)
             }
         }
         g_sup_rounds++;
+        o2n_vib_ensure_nx_mode();
+        o2n_ipc_vibration_tick(false);
         g_o2n_step = "memory reclaim";
         o2n_reclaim_tick();
         o2n_vdec_tick();
@@ -1191,6 +1214,7 @@ static void supervise(Handle game_thread)
                      (unsigned long)fails, keys,
                      (unsigned long)g_o2n_gate_stats.threads_created);
             o2n_ipc_log_busiest();
+            o2n_ipc_vibration_status();
             o2n_nvn_s2_report();
             {
                 static char last_census[512];
@@ -1252,17 +1276,6 @@ static void supervise(Handle game_thread)
                     O2N_INFO("status: log writer io errors: %u", log_err);
                 }
             }
-            /* In case the game's start-up cleared module BSS after boot set
-               the flag. */
-            if (g_vib_flag && !*(volatile uint8_t *)(uintptr_t)g_vib_flag) {
-                *(volatile uint8_t *)(uintptr_t)g_vib_flag = 1;
-                static bool told;
-                if (!told) {
-                    told = true;
-                    O2N_INFO("vibration: the Nx compatible flag was cleared after boot; set "
-                             "again");
-                }
-            }
         }
         g_o2n_step = "log write";
         o2n_logfile_pump();
@@ -1270,6 +1283,7 @@ static void supervise(Handle game_thread)
     }
 
     __atomic_store_n(&g_o2n_reclaim_supervised, 0, __ATOMIC_RELEASE);
+    o2n_ipc_vibration_tick(true);
     /* Let the stopping thread finish its log lines. */
     svcSleepThread(50000000ULL);
     o2n_nvn_final_report();
@@ -1285,6 +1299,9 @@ static void supervise(Handle game_thread)
              s->what[0] ? ": " : "", s->what, (unsigned long)s->code, (unsigned long)s->arg0,
              (unsigned long)s->arg1, site, (unsigned long)s->thread_id);
 
+    O2N_INFO("svc fast paths: lock %lu unlock %lu wait %lu signal %lu",
+             (unsigned long)g_o2n_gate_stats.fast_lock, (unsigned long)g_o2n_gate_stats.fast_unlock,
+             (unsigned long)g_o2n_gate_stats.fast_wait, (unsigned long)g_o2n_gate_stats.fast_signal);
     O2N_INFO("svc counts:");
     char line[200];
     size_t len = 0;
@@ -1735,7 +1752,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              O2N_GAME_INFO_NAME, gi->render_cond_bad_line);
     }
     if (gi->tiled_cache_bad_line) {
-        FAIL("%s line %u: gpu_tiled_cache must be off, on or alternate", O2N_GAME_INFO_NAME,
+        FAIL("%s line %u: gpu_tiled_cache must be off, on, alternate or mrt", O2N_GAME_INFO_NAME,
              gi->tiled_cache_bad_line);
     }
     if (gi->cached_pools_bad_line) {
@@ -1744,9 +1761,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     if (gi->resilience_bad_line) {
         FAIL("%s line %u: expected memory_reserve_mib 0..256, memory_oom_wait 0..120 seconds, "
+             "gpu_cold and memory_pack_early on/off, "
              "memory_pack_card_mib 0..1024, memory_pack_card_below 0..512, "
              "gpu_pool_share_kib 0 or power of two 128..4096, or tex_bind_convert on/off",
              O2N_GAME_INFO_NAME, gi->resilience_bad_line);
+    }
+    if (gi->buffer_headroom_bad_line) {
+        FAIL("%s line %u: gpu_map_buffer_headroom_mib must be 0 to 1024", O2N_GAME_INFO_NAME,
+             gi->buffer_headroom_bad_line);
     }
     if (gi->memory_budget_bad_line) {
         FAIL("%s line %u: memory_budget and memory_budget_shadow must be 0 or 512..16384 MiB",
@@ -1809,8 +1831,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_zcull must be all, main or off", O2N_GAME_INFO_NAME,
              gi->zcull_bad_line);
     }
+    if (gi->half_rate_bad_line) {
+        FAIL("%s line %u: gpu_half_rate_shader takes one nonzero 16-digit hex key (8 lines max)",
+             O2N_GAME_INFO_NAME, gi->half_rate_bad_line);
+    }
     if (gi->target_barrier_bad_line) {
-        FAIL("%s line %u: gpu_target_barrier must be on, off or alternate", O2N_GAME_INFO_NAME,
+        FAIL("%s line %u: gpu_target_barrier must be on, off, alternate or smart", O2N_GAME_INFO_NAME,
              gi->target_barrier_bad_line);
     }
     if (gi->l2_wait_bad_line) {
@@ -1828,6 +1854,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->replay_rare_bad_line) {
         FAIL("%s line %u: gpu_replay_rare must be on or off", O2N_GAME_INFO_NAME,
              gi->replay_rare_bad_line);
+    }
+    if (gi->mapped_buffers_bad_line) {
+        FAIL("%s line %u: gpu_mapped_buffers must be on or off", O2N_GAME_INFO_NAME,
+             gi->mapped_buffers_bad_line);
     }
     if (gi->kick_split_bad_line) {
         FAIL("%s line %u: gpu_kick_split must be on or off", O2N_GAME_INFO_NAME,
@@ -1851,6 +1881,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_nvn_set_pool_share_kib(gi->gpu_pool_share_kib);
     o2n_nvn_set_tex_bind_convert(gi->tex_bind_convert);
     o2n_reclaim_set_reserve_mib(gi->memory_reserve_mib);
+    o2n_reclaim_pack_early(gi->memory_pack_early);
     o2n_reclaim_card_setup(path, gi->memory_pack_card_mib, gi->memory_pack_card_below);
     o2n_nvn_set_game_dir(path); /* the shader pack is read from here */
     if (o2n_dump_discover(path, &g_b.dump, err, errsz) != 0) {
@@ -2061,8 +2092,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s: the patches and code lines of module cave need 0x%x bytes; at most 0x%x",
              O2N_GAME_INFO_NAME, cave_bytes, O2N_PATCH_CAVE_MAX);
     }
-    if (!o2n_layout_finish(&g_b.lay, hook_words, cave_bytes ? cave_bytes / 4 + 4 : 0)) {
-        FAIL("cannot place rewrite stubs within branch reach of every module's text");
+    if (!o2n_layout_plan(&g_b.lay, hook_words, cave_bytes ? cave_bytes / 4 + 4 : 0)) {
+        FAIL("no modules for rewrite layout");
     }
     g_b.stack_size = O2N_ALIGN_UP(np->main_stack_size ? np->main_stack_size : 0x100000, 0x1000);
     g_b.stack_src = g_b.src + g_b.lay.total_size;
@@ -2140,8 +2171,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             t->text_words = ml->hdr.seg[0].size / 4;
             t->text_addr = g_b.dst + ml->offset;
             O2nRewritePlan *p = &g_plan.mod[m];
-            wrc = o2n_rewrite_planned(t, &g_b.opt, &p->stats, planned ? p->sites : NULL,
-                                      planned ? p->count : t->text_words, rerr, sizeof(rerr));
+            const uint32_t *sites = planned ? p->sites : NULL;
+            size_t count = planned ? p->count : t->text_words;
+            if (ml->partitioned) {
+                wrc = o2n_rewrite_partitioned(t, &g_b.opt, &p->stats, sites, count,
+                                              rerr, sizeof(rerr));
+            } else {
+                wrc = o2n_rewrite_planned(t, &g_b.opt, &p->stats, sites, count, rerr, sizeof(rerr));
+            }
             if (wrc != 0) {
                 char tmp[160];
                 snprintf(tmp, sizeof(tmp), "%s: %s", ml->name, rerr);
@@ -2153,6 +2190,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         u64 hooks_start = armGetSystemTick();
         static const char k_vib[] = "_ZN2nn3hid6detail28SetVibrationNxCompatibleModeEb";
         o2n_hook_catalog_reset();
+        for (unsigned i = 0; i < O2N_OPUS_SYMBOLS; i++) {
+            o2n_hook_request(o2n_opus_names[i], false);
+        }
         o2n_hook_request(O2N_S2_NIFM_GENERAL_SERVICE, false);
         o2n_hook_request(O2N_S2_NIFM_CONVERT_V1, false);
         o2n_hook_request("memset", false);
@@ -2188,6 +2228,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             O2nS2Nifm nifm = {find_sym(O2N_S2_NIFM_GENERAL_SERVICE, false),
                               find_sym(O2N_S2_NIFM_CONVERT_V1, false)};
             o2n_s2_nifm_set_sdk(&nifm);
+            for (unsigned i = 0; i < O2N_OPUS_SYMBOLS; i++) {
+                o2n_opus_sdk[i] = find_sym(o2n_opus_names[i], false);
+            }
             o2n_gfx_set_attach_event(find_sym(O2N_SDK_ATTACH_EVENT, false));
         }
         /* Graphics hooks: after the rewrite, so they replace whatever it put
@@ -2312,7 +2355,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             uint64_t g = o2n_hook_setter_global(img, ml->size, ml->size, &ml->hdr, k_vib);
             if (g) {
                 img[g] = 1;
-                g_vib_flag = g_b.dst + ml->offset + g;
+                __atomic_store_n(&g_vib_nx_flag, (uint8_t *)(uintptr_t)(g_b.dst + ml->offset + g),
+                                 __ATOMIC_RELEASE);
                 O2N_INFO("%-8s vibration: Nx compatible mode on (flag at +0x%lx), so vibration "
                          "uses the Switch 1 hid commands",
                          ml->name, (unsigned long)g);
@@ -2505,6 +2549,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     /* Gate. */
     o2n_gate_reset();
     o2n_ipc_reset();
+    o2n_ipc_set_game_handheld(cfg->docked_as_handheld || gi->docked_as_handheld);
+    if (cfg->docked_as_handheld || gi->docked_as_handheld) {
+        O2N_INFO("docked_as_handheld: game sees handheld operation and normal performance");
+    }
     o2n_ro_setup(&g_b.opt);
     o2n_ro_set_patches(g_b.nro_patches, g_b.nro_patch_count, boot_text, &g_b.text);
     o2n_ro_set_entries(gi->game_log, gi->game_log_count, g_probes, g_probe_n);
@@ -2515,6 +2563,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_ipc_set_commit(o2n_gate_commit);
     o2n_ipc_set_uncommitted(o2n_nvn_uncommitted);
     o2n_ipc_set_clock(uptime_ms);
+    o2n_ipc_set_vibration(cfg->vibration);
     o2n_ipc_set_focus_hook(focus_changed);
     if (gi->language[0]) {
         O2N_INFO("%s: the game is told its language is %s (language)", O2N_GAME_INFO_NAME,
@@ -2704,7 +2753,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->clear_skip == O2N_CLEAR_SKIP_OFF ? "off" : "alternate");
     }
     o2n_nvn_set_tiled_cache(gi->tiled_cache);
-    if (gi->tiled_cache != O2N_TILED_CACHE_OFF) {
+    if (gi->tiled_cache == O2N_TILED_CACHE_MRT) {
+        O2N_INFO("%s: forced MRT tiled cache (gpu_tiled_cache mrt)", O2N_GAME_INFO_NAME);
+    } else if (gi->tiled_cache != O2N_TILED_CACHE_OFF) {
         O2N_INFO("%s: the game's tiled cache actions reach the GPU%s (gpu_tiled_cache %s)",
                  O2N_GAME_INFO_NAME,
                  gi->tiled_cache == O2N_TILED_CACHE_ON ? "" : ", in turns (alternate)",
@@ -2718,6 +2769,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME);
     }
     o2n_nvn_set_map_headroom(gi->map_headroom_mib);
+    o2n_nvn_set_buffer_headroom(gi->buffer_headroom_mib);
+    if (gi->buffer_headroom_mib) {
+        O2N_INFO("%s: gpu_map_buffer_headroom_mib %u, dedicated buffer blocks after window reclaim",
+                 O2N_GAME_INFO_NAME, gi->buffer_headroom_mib);
+    }
     o2n_nvn_set_map_quick(gi->map_quick);
     if (gi->map_quick) {
         O2N_INFO("memory: a small GPU map that fits above 4 MiB free is made at once instead of "
@@ -2821,10 +2877,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                                         "queue gets a fence but no wait"
                                       : "for the queue's own earlier work before each list");
     }
+    o2n_nvn_set_half_rate(gi->half_rate_shader, gi->half_rate_n);
+    o2n_nvn_set_target_barrier(gi->target_barrier);
     if (gi->target_barrier) {
-        o2n_nvn_set_target_barrier(gi->target_barrier);
         O2N_INFO("%s: gpu_target_barrier: %s", O2N_GAME_INFO_NAME,
-                 gi->target_barrier == O2N_TARGET_BARRIER_ALTERNATE
+                 gi->target_barrier == O2N_TARGET_BARRIER_SMART ? "smart"
+                 : gi->target_barrier == O2N_TARGET_BARRIER_ALTERNATE
                      ? "alternate (the barrier at a change of render targets the game put none "
                        "before goes on and off at every frame pacing summary)"
                      : "off (no barrier at a change of render targets the game put none before)");
@@ -2854,6 +2912,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("%s: gpu_replay_rare off: every record runs the rare checks",
                  O2N_GAME_INFO_NAME);
     }
+    o2n_nvn_set_mapped_buffers(gi->mapped_buffers_on != 0);
     if (gi->kick_split_on) {
         o2n_nvn_set_kick_split(true);
         O2N_INFO("%s: gpu_kick_split on: the GPU driver gets command entries in parts of 512 "
@@ -2927,7 +2986,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  : g_o2n_gate.core3
                      ? "the graphics service thread and the threads the game pins to its "
                        "core 3 run on the console's core 3, beside the system's services"
-                     : "the graphics service thread runs on the console's core 3, beside the "
+                     : "the graphics service thread is pinned to core 3, beside the "
                        "system's services");
     }
     for (uint32_t m = 0; m < g_b.lay.count && m < O2N_GATE_MAX_MODULES; m++) {
@@ -3006,12 +3065,17 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         while ((1u << (shift - 10)) < gi->lazy_chunk_kib) {
             shift++;
         }
+        o2n_lzram_configure(cfg->ram_compression, gi->gpu_cold, gi->zram_hot_backoff);
+        o2n_nvn_gpu_pools_on(gi->gpu_cold);
         bool lazy = o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift, false);
         if (!o2n_reclaim_boot_ok()) {
             FAIL("%s", o2n_reclaim_boot_status());
         }
         if (!lazy) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");
+            if (o2n_lzram_requested()) {
+                O2N_ERR("ram_compression: fallback, no lazy memory");
+            }
         } else if (!o2n_reclaim_own() || !o2n_zram_boot()) {
             FAIL("%s", o2n_reclaim_boot_status());
         } else if (!o2n_commit_wait_boot(gi->memory_oom_wait_s)) {
@@ -3081,7 +3145,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     g_o2n_gfx.record_buf = g_b.record;
     if (o2n_gfx_service_start()) {
         o2n_logfile_pump();
-        o2n_nvn_selftest();
+        char build_id[41];
+        o2n_boot_build_id(build_id, sizeof(build_id));
+        o2n_nvn_selftest(build_id, cfg->selftest_cache && !gi->disable_selftest_cache);
         o2n_logfile_pump();
     }
     if (cfg->diagnostics) {
@@ -3095,8 +3161,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     boot_wd_start();
     boot_step("SaltyNX and the clocks");
     o2n_saltynx_find();
-    handheld_clocks(gi);   /* needs sm, which closes below */
-    o2n_nvn_clocks_open(); /* needs sm, which closes below */
+    handheld_clocks(gi);
+    uint32_t mhz[3];
+    o2n_clocks_read_once(mhz);
+    O2N_INFO("clocks at boot: CPU %u MHz, GPU %u MHz, memory %u MHz (set by the system or a "
+             "clock tool, 0 if unavailable)",
+             mhz[0], mhz[1], mhz[2]);
     boot_step("closing the launcher's applet");
     __nx_applet_exit_mode = 2;
     appletExit();
@@ -3104,8 +3174,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     probe_applet_free();
     boot_step("closing sm");
     /* The game connects to sm: itself, and the application's single session
-       slot must be free for that. The launcher needs no new service from
-       here on. */
+       slot must be free for that. */
     smExit();
     boot_step("the limits at game entry");
     log_limits("at game entry");
@@ -3128,7 +3197,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         leave();
     }
     o2n_logfile_start();
-    supervise(th);
+    supervise(th, cfg->vibration == O2N_VIB_SOFT);
     return 0; /* not reached */
 
 fail: {

@@ -18,6 +18,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             RunOptimizationPasses(context.Blocks, context.ResourceManager, context.Ampere, context.GpuAccessor.QueryHostConditionalHoist());
 
+            if (context.Ampere && context.GpuAccessor.QueryHostFoldImmutableC1())
+            {
+                foreach (BasicBlock block in context.Blocks)
+                {
+                    foreach (Operation op in block.Operations.OfType<Operation>())
+                    {
+                        Instructions.InstEmit.FoldImmutableC1(op, context.GpuAccessor);
+                    }
+                }
+                RunOptimizationPasses(context.Blocks, context.ResourceManager, true, context.GpuAccessor.QueryHostConditionalHoist());
+            }
+
             // nxnative: a hull shader's stores into the stage's circular buffer become its outputs, once the header words are constants and the addresses are folded
             if (context.UsedFeatures.HasFlag(FeatureFlags.DirectCbe))
             {

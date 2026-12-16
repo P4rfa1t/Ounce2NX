@@ -13,8 +13,7 @@
  * 60 Hz refresh at the rate aimed for, so a frame that fills its budget
  * reads as one refresh). A few frames in a row over the budget step down
  * at once as far as the load says (the GPU time taken to follow the scene's
- * pixels); more frames in a row with time to spare step up the same way, at
- * least one step.
+ * pixels). Sustained spare time restores one step at a time.
  * After a step, the figures of frames presented before the next one are of
  * the old size and wait out. With dynamic resolution off the size stays the
  * render size.
@@ -27,18 +26,38 @@
 
 #include "o2n/pgate.h"
 
-/* In percent of the budget: a frame over it (O2N_LIVE_OVER_N in a row step
-   down), one with time to spare for a step up (O2N_LIVE_UNDER_N in a row,
-   half a second at 30 fps), and the load a step aims for, down or up. One
-   step up adds 7 to 11% of the pixels (32x18 steps from 1280x720 to
-   416x234), so the one step a frame just under 80% always gets stays under
-   95%. Steps of one at a time would take seconds to bring the size back
-   after a heavy scene. */
+/* Percent of budget. At 30 Hz the rise threshold is 29.67 ms, the
+   downward aim 30.33 ms and the overload threshold 31.67 ms. */
 #define O2N_LIVE_OVER 95u
-#define O2N_LIVE_UNDER 80u
-#define O2N_LIVE_AIM 85u
+#define O2N_LIVE_UNDER 89u
+#define O2N_LIVE_AIM 91u
 #define O2N_LIVE_OVER_N 3u
-#define O2N_LIVE_UNDER_N 15u
+#define O2N_LIVE_UNDER_N 8u
+
+/* The caller removes present waits and limiter sleep from work_us.
+   Ignore isolated late frames. Even sustained CPU stalls can contribute
+   at most 1/8 of the budget. Halve the estimate on each timely frame. */
+typedef struct {
+    uint64_t us;
+    bool late;
+} O2nLiveRest;
+
+static inline uint64_t o2n_live_rest(O2nLiveRest *r, uint64_t budget, uint64_t gpu,
+                                     uint64_t work)
+{
+    bool late = work > budget + budget / 16;
+    if (late && r->late) {
+        uint64_t sample = work > gpu ? work - gpu : 0;
+        if (sample > budget / 8) {
+            sample = budget / 8;
+        }
+        r->us = (3 * r->us + sample) / 4;
+    } else {
+        r->us /= 2;
+    }
+    r->late = late;
+    return r->us;
+}
 
 /* The controller and the game hook share a 60 Hz scale. load_us includes
    the estimate of non-GPU work. A full budget always maps to one refresh. */

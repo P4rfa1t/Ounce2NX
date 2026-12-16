@@ -737,8 +737,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             // Immediate surface instructions can name a native image handle
             // in a game UBO. Only the driver table has fixed image slots.
-            bool native = cbufSlot >= Constants.NxFirstUniformSlot &&
-                          cbufSlot < Constants.NxFirstUniformSlot + Constants.NxUniformSlots &&
+            // AMapC0 maps push blocks into bank 24. A surface instruction
+            // names a descriptor word there, just as in a game UBO.
+            bool uniform = cbufSlot >= Constants.NxFirstUniformSlot &&
+                           cbufSlot < Constants.NxFirstUniformSlot + Constants.NxUniformSlots;
+            bool native = (uniform || cbufSlot == 24) &&
                           BindlessElimination.FullNativePool(context.TranslatorContext.GpuAccessor);
             return (handle, cbufSlot, native);
         }
@@ -1318,6 +1321,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool bindless = x.Opcode == 0x370 || inUniform;
             (int handle, int cbufSlot) = bindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
             SamplerType type = bindless ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(handle);
+            if (!bindless && cbufSlot == TextureOperation.DefaultCbufSlot && query == 0 &&
+                (mask & 4) != 0 && type == SamplerType.Texture2D)
+            {
+                context.TranslatorContext.GpuAccessor.NoteDepthQuery(handle);
+            }
             bool fromUbo = !bindless && ATexUsesPoolHandle(context, cbufSlot, type);
             bindless |= fromUbo;
             TextureFlags flags = bindless ? TextureFlags.Bindless : TextureFlags.None;

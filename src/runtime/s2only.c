@@ -35,6 +35,32 @@
         }                                                                                          \
     } while (0)
 
+/* After attaching the chat:u event, nn::chat initializes its own graphics
+   client. The SDK locks GetUserSession() unconditionally, but Switch 1 has
+   no GSV session. Keep the offline display records in the empty state that
+   OpenVirtualDisplay writes before contacting GSV. Finalize is already a
+   no-op in both SDKs. */
+void o2n_s2_chat_gsv_initialize(void)
+{
+    FIRST("nn::chat::gsv::Initialize: offline virtual displays");
+}
+
+uint32_t o2n_s2_chat_display_open(void *display, const char *name)
+{
+    (void)name;
+    if (!display) {
+        return O2N_IPC_RC_UNKNOWN_COMMAND;
+    }
+    o2n_memset(display, 0, 0x20);
+    return 0;
+}
+
+uint32_t o2n_s2_chat_display_close(void *display)
+{
+    (void)display;
+    return 0;
+}
+
 /* --- nn::streamplay (GameShare) ------------------------------------------------ */
 
 uint64_t o2n_s2_stpl_memory_size(int type, int mode, int n)

@@ -663,6 +663,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
             }
             else
             {
+                if (context.Definitions.Stage == ShaderStage.Vertex && context.Definitions.UsedOutputsMask != uint.MaxValue)
+                {
+                    outputs = outputs.Where(x => (uint)x.Location >= 32 ||
+                        (context.Definitions.UsedOutputsMask & (1u << x.Location)) != 0);
+                }
                 outputs = outputs.OrderBy(x => x.Location);
 
                 if (context.Definitions.Stage == ShaderStage.Fragment && context.Definitions.DualSourceBlend)

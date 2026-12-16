@@ -51,6 +51,38 @@ static class GlobalMemoryTest
             Console.Error.WriteLine(shader.Code);
             return 1;
         }
+        // The same LDG is eligible with a shared-memory sink, but a later
+        // global store (even via a different descriptor) may alias it.
+        job["shared"] = 16;
+        Emit(0, 0xa02 | (2UL << 16) | (0x210UL << 38), control | 0xf00);
+        Emit(1, 0xa02 | (3UL << 16) | (0x214UL << 38), control | 0xf00);
+        Emit(2, 0x381 | (2UL << 24) | (4UL << 16), control | 0x900);
+        Emit(3, 0x388 | (255UL << 24) | (4UL << 32), control | 0x800);
+        foreach (string sink in new[] { "shared", "store", "atomic", "alias" })
+        {
+            bool mutable = sink != "shared";
+            if (sink == "store") Emit(3, 0x386 | (2UL << 24) | (4UL << 32), control | 0x900 | (1UL << 52));
+            if (sink == "atomic") Emit(3, 0x3a8 | (2UL << 24) | (4UL << 32), control | 0x100 | (1UL << 52));
+            if (sink == "alias")
+            {
+                Emit(3, 0xa02 | (2UL << 16) | (0x310UL << 38), control | 0xf00);
+                Emit(4, 0x386 | (2UL << 24) | (4UL << 32), control | 0x900 | (1UL << 52));
+            }
+            foreach (bool enabled in new[] { false, true })
+            {
+                job["ubo_table_cbuf"] = enabled;
+                var acc = new Accessor(code, Array.Empty<byte>(), job, null) { Glsl = true };
+                shader = Translator.CreateContext(0, acc, options).Translate();
+                bool promoted = enabled && !mutable;
+                if (acc.UniformTableCandidate == mutable || shader.Info.SBuffers.Count != (promoted ? 0 : sink == "alias" ? 2 : 1) ||
+                    shader.Code.Contains("c3.data[0].x") != promoted)
+                {
+                    Console.Error.WriteLine($"uniform table sink={sink} enabled={enabled} candidate={acc.UniformTableCandidate} sb={shader.Info.SBuffers.Count}\n{shader.Code}");
+                    return 1;
+                }
+            }
+        }
+        Console.WriteLine("compute uniform table: read-only and mutable bindings passed");
         Console.WriteLine("global-memory: native compute load, atomic, store and embedded pointer passed");
         return 0;
 

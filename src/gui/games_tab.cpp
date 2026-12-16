@@ -213,7 +213,7 @@ std::vector<std::string> copyKeys(const std::string& folder)
 // its modules fetch, its shader build and its movie re-encode.
 bool dumpInUse(const std::string& folder)
 {
-    bool on = running("shaders:" + folder) || running("watch:" + folder) ||
+    bool on = running("assets:" + folder) || running("shaders:" + folder) || running("watch:" + folder) ||
               running("movies:" + folder) || running("pull:" + folder + ":modules");
     for (const auto& k : copyKeys(folder)) {
         on = on || running(k);
@@ -514,7 +514,7 @@ void openRemove(const std::string& folder)
     bool noConsole        = needsConnection(st);
     bool console          = !noConsole && !cardBusy();
     // Not while the game's title or packs are made or copied.
-    bool here = !running("nsp:" + folder) && !running("movies:" + folder) &&
+    bool here = !running("assets:" + folder) && !running("nsp:" + folder) && !running("movies:" + folder) &&
                 !running("nup:" + folder) && !running("shaders:" + folder) &&
                 !anyRunning("push:" + folder + ":") && st["job"]["state"].str() != "running";
     struct Choice
@@ -1919,12 +1919,15 @@ class GamesTab : public brls::Box
         if (moviesStep) {
             order.push_back({ "movies", tr("gui/games/movies") });
         }
+        if (protocolMinor() >= 14) {
+            order.push_back({ "assets", tr("gui/games/assets") });
+        }
         order.push_back({ "copy", stepName("copy", "") });
         int n = 0;
         for (const auto& o : order) {
             // The movie pack is needed as the shader pack is (protocol
             // 1.13): numbered.
-            bool numbered = o.first != "clocks" && (o.first != "movies" || protocolMinor() >= 13);
+            bool numbered = o.first != "assets" && o.first != "clocks" && (o.first != "movies" || protocolMinor() >= 13);
             addStep(p, numbered ? ++n : 0, o.first, o.second);
         }
         body->addView(p);
@@ -2086,6 +2089,15 @@ class GamesTab : public brls::Box
             s.content->addView(clocks);
             s.task = "set:" + folder + ":handheld_clocks";
         }
+        auto maxSize = std::make_shared<int>(512);
+        if (id == "assets") {
+            auto sizes = new Segmented({ "256", "512", "1024" }, 1, [maxSize](int i) {
+                *maxSize = 256 << i;
+            });
+            sizes->setAlignSelf(brls::AlignSelf::FLEX_START);
+            sizes->setMarginTop(gap::s);
+            s.content->addView(sizes);
+        }
         if (id == "movies" && protocolMinor() >= 6) {
             movieSize = new Segmented(movieSizes(), 0, [folder](int i) {
                 setLocal(folder, "movie_size", movieSizes()[i]);
@@ -2099,6 +2111,25 @@ class GamesTab : public brls::Box
             movieFps->setAlignSelf(brls::AlignSelf::FLEX_START);
             movieFps->setMarginTop(gap::s);
             s.content->addView(movieFps);
+            if (protocolMinor() >= 14) {
+                int chosen = 0;
+                for (size_t i = 0; i < movieEncoders().size(); ++i) {
+                    if (movieEncoders()[i] == settings().movieEncoder) {
+                        chosen = (int)i;
+                    }
+                }
+                auto caption = o2n::desk::body(tr("gui/games/movie_encoder"));
+                caption->setMarginTop(gap::s);
+                s.content->addView(caption);
+                auto encoder = new Segmented({ tr("gui/games/encoder_auto"), "NVENC", "QSV", "AMF", "CPU" },
+                                             chosen, [](int i) {
+                    settings().movieEncoder = movieEncoders()[i];
+                    saveSettings();
+                });
+                encoder->setAlignSelf(brls::AlignSelf::FLEX_START);
+                encoder->setMarginTop(gap::xs);
+                s.content->addView(encoder);
+            }
         }
         // The buttons on one grid (all one width): first a slot for the
         // main action, which Open Setup (Open Console) takes while the step
@@ -2210,9 +2241,20 @@ class GamesTab : public brls::Box
             s.busyText = tr("gui/games/building");
         } else if (id == "movies") {
             addButton(s, tr("gui/setup/movies_group"), Kind::Secondary, [folder] {
-                startTask("movies:" + folder, { "movies", folder }, thenRefresh(folder));
+                std::vector<std::string> args = { "movies", folder };
+                if (protocolMinor() >= 14) {
+                    args.insert(args.end(), { "--hwaccel", settings().movieEncoder });
+                }
+                startTask("movies:" + folder, args, thenRefresh(folder));
             });
             s.task = "movies:" + folder;
+        } else if (id == "assets") {
+            addButton(s, tr("gui/games/audit_assets"), Kind::Secondary, [folder] { runAssets(folder); });
+            addButton(s, tr("gui/games/slim_assets"), Kind::Secondary, [folder, maxSize] {
+                runAssets(folder, *maxSize);
+            });
+            s.task = "assets:" + folder;
+            s.busyText = tr("gui/games/assets_busy");
         } else if (id == "copy") {
             addButton(s, tr("gui/games/copy_changes"), Kind::Primary, [this, folder] {
                 copyFroms()[folder] = "copy";
@@ -2426,6 +2468,20 @@ class GamesTab : public brls::Box
             if (t.ran && t.ok && !busy && !hidden) {
                 note = key.rfind("remove:", 0) == 0 ? removedText(t) : copiedText(key, nsp);
             }
+        } else if (s.id == "assets") {
+            detail = tr("gui/games/assets_help");
+            ready = stepDone(st, "dump") && !running("nup:" + open);
+            enable(s.buttons[0], ready && !busy);
+            enable(s.buttons[1], ready && !busy && !card);
+            done = t.ran && t.ok && !busy;
+            if (done && t.result.has("override")) {
+                note = trf("gui/games/assets_saved", (long long)t.result["count"].num(),
+                           (long long)t.result["max_size"].num(), t.result["saved_mib"].num());
+            } else if (done) {
+                note = trf("gui/games/assets_report", t.result["total_mib"].num(),
+                           (long long)t.result["candidate_count"].num(),
+                           (long long)t.result["protected_count"].num(), t.result["estimated_savings_mib"].num());
+            }
         } else if (s.id == "clocks") {
             done          = true; // a choice is always in effect, the default too
             std::string v = shownChoice(open, "handheld_clocks", local["handheld_clocks"].str());
@@ -2549,7 +2605,7 @@ class GamesTab : public brls::Box
         s.marker->set(busy ? Mark::Busy : failed ? Mark::Problem : done ? Mark::Done
                       : isNow ? Mark::Now : Mark::Later);
         // The movie pack is lit once it can run.
-        bool lit = done || isNow || (s.id == "movies" && ready);
+        bool lit = done || isNow || ready;
         s.title->setTextColor(lit ? color::text() : color::text2());
 
         s.detail->setText(detail);

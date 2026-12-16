@@ -34,7 +34,7 @@ static uint64_t patch_bytes(uint64_t words)
     return O2N_ALIGN_UP(words * 4 + 0x4000, 0x1000);
 }
 
-bool o2n_layout_finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words)
+static bool finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words, bool partition)
 {
     if (!l->count) {
         return false;
@@ -99,11 +99,22 @@ bool o2n_layout_finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_wor
         l->patch[i] = (O2nPatchArea){end, patch_bytes(words)};
         m->offset = end + l->patch[i].size;
         m->patch_area = i;
-        if (!reaches(m, &l->patch[i])) {
+        m->partitioned = !reaches(m, &l->patch[i]);
+        if (m->partitioned && !partition) {
             return false;
         }
         end = m->offset + m->size;
     }
     l->total_size = end;
     return true;
+}
+
+bool o2n_layout_finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words)
+{
+    return finish(l, hook_words, cave_words, false);
+}
+
+bool o2n_layout_plan(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words)
+{
+    return finish(l, hook_words, cave_words, true);
 }

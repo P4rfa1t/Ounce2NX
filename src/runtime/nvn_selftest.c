@@ -18,12 +18,199 @@
 #include "benchconst_fsh_dksh.h"
 #include "upscale_vsh_dksh.h"
 #include "nvn_priv.h"
+#include "o2n/arena.h"
 #include "o2n/commit_boot.h"
+#include "o2n/config.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
 #include "o2n/giveback.h"
 #include "o2n/log.h"
+#include "o2n/nvn_fmt.h"
+#include "o2n/nvn_pack.h"
 #include "o2n/nvn_vmap.h"
+
+/* Service thread, once per boot. The two 64 KiB image slots are disjoint
+   even for depth mappings. Both CE transfers run in separate submissions
+   from SrcCopy, including when the destination is immediately drawn to. */
+enum { PROBE_W = 128, PROBE_H = 32, PROBE_CMD = 16384 };
+
+static bool copy_probe_shaders(DkMemBlock code, DkShader shaders[2])
+{
+    const uint8_t *mod[] = {upscale_vsh_dksh, benchconst_fsh_dksh};
+    const size_t size[] = {upscale_vsh_dksh_size, benchconst_fsh_dksh_size};
+    if (!code) {
+        return false;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        O2nDkshHeader hdr;
+        if (size[i] < sizeof(hdr)) {
+            return false;
+        }
+        memcpy(&hdr, mod[i], sizeof(hdr));
+        uint32_t off = i * 32768;
+        if (hdr.magic != O2N_DKSH_MAGIC || !hdr.code_size ||
+            (uint64_t)hdr.control_size + hdr.code_size > size[i] ||
+            hdr.code_size > 32768 - DK_SHADER_CODE_UNUSABLE_SIZE) {
+            return false;
+        }
+        memcpy((uint8_t *)dkMemBlockGetCpuAddr(code) + off, mod[i] + hdr.control_size,
+               hdr.code_size);
+        DkShaderMaker sm;
+        dkShaderMakerDefaults(&sm, code, off);
+        sm.control = mod[i];
+        dkShaderInitialize(&shaders[i], &sm);
+        if (!dkShaderIsValid(&shaders[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void copy_probe_draw(DkCmdBuf cb, const DkShader shaders[2])
+{
+    DkRasterizerState rast;
+    dkRasterizerStateDefaults(&rast);
+    rast.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(cb, &rast);
+    DkDepthStencilState ds;
+    dkDepthStencilStateDefaults(&ds);
+    ds.depthTestEnable = ds.depthWriteEnable = true;
+    ds.depthCompareOp = DkCompareOp_Less;
+    dkCmdBufBindDepthStencilState(cb, &ds);
+    /* Constant viewport depth works with both clip-space conventions. */
+    DkViewport vp = {0, 0, PROBE_W, PROBE_H, 0.5f, 0.5f};
+    DkScissor sc = {0, 0, PROBE_W, PROBE_H};
+    dkCmdBufSetViewports(cb, 0, &vp, 1);
+    dkCmdBufSetScissors(cb, 0, &sc, 1);
+    dkCmdBufBindShaders(cb, DkStageFlag_Vertex | DkStageFlag_Fragment,
+                       (const DkShader *[]){&shaders[0], &shaders[1]}, 2);
+    dkCmdBufDraw(cb, DkPrimitive_Triangles, 3, 1, 0, 0);
+}
+
+static bool copy_probe_submit(DkQueue queue, DkCmdBuf cb, uint32_t errors)
+{
+    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    dkQueueSubmitCommands(queue, dkCmdBufFinishList(cb));
+    dkQueueWaitIdle(queue);
+    return !dkQueueIsInErrorState(queue) && errors == o2n_nvn_dk_errors();
+}
+
+bool o2n_nvn_copy_probe(DkDevice dev, DkQueue queue, DkCmdBuf cb, DkMemBlock image,
+                        DkMemBlock data, DkMemBlock code, uint32_t format)
+{
+    uint32_t errors = o2n_nvn_dk_errors();
+    bool depth = format == NVN_FORMAT_DEPTH32F;
+    DkShader shaders[2];
+    if (!o2n_nvn_copy_format(format) || (depth && !copy_probe_shaders(code, shaders))) {
+        return false;
+    }
+    DkImageLayoutMaker lm;
+    dkImageLayoutMakerDefaults(&lm, dev);
+    lm.type = DkImageType_2D;
+    lm.format = o2n_nvn_format(format)->image;
+    lm.flags = DkImageFlags_Usage2DEngine | DkImageFlags_UsageRender;
+    lm.dimensions[0] = PROBE_W;
+    lm.dimensions[1] = PROBE_H;
+    DkImageLayout layout;
+    dkImageLayoutInitialize(&layout, &lm);
+    uint32_t bw, bh, bpp = o2n_dk_format_block(lm.format, &bw, &bh);
+    uint32_t bytes = PROBE_W * PROBE_H * bpp;
+    if (!bpp || bpp > 4 || bw != 1 || bh != 1 || !dkImageLayoutGetSize(&layout) ||
+        (format == NVN_FORMAT_R16F && lm.format != DkImageFormat_R16_Float) ||
+        (depth && lm.format != DkImageFormat_ZF32) ||
+        dkImageLayoutGetSize(&layout) > 65536 || dkImageLayoutGetAlignment(&layout) > 65536 ||
+        dkMemBlockGetSize(image) < 131072 || dkMemBlockGetSize(data) < PROBE_CMD + 2 * bytes ||
+        errors != o2n_nvn_dk_errors()) {
+        return false;
+    }
+    DkImage img[2];
+    DkImageView view[2];
+    for (unsigned i = 0; i < 2; i++) {
+        dkImageInitialize(&img[i], &layout, image, i * 65536);
+        dkImageViewDefaults(&view[i], &img[i]);
+        if (!dkImageGetGpuAddr(&img[i]) || dkImageGetGpuAddr(&img[i]) == DK_GPU_ADDR_INVALID ||
+            errors != o2n_nvn_dk_errors()) {
+            return false;
+        }
+    }
+    uint8_t *src = (uint8_t *)dkMemBlockGetCpuAddr(data) + PROBE_CMD;
+    uint8_t *dst = src + bytes;
+    DkCopyBuf upload = {dkMemBlockGetGpuAddr(data) + PROBE_CMD, 0, 0};
+    DkCopyBuf readback = {upload.addr + bytes, 0, 0};
+    DkImageRect area = {0, 0, 0, PROBE_W, PROBE_H, 1};
+    if (depth) {
+        for (unsigned i = 0; i < PROBE_W * PROBE_H; i++) {
+            /* Include low mantissa bits that an 8/16-bit round trip loses. */
+            ((float *)src)[i] = (float)((i * 7919u) & 0xffffffu) / 16777216.0f;
+        }
+        ((float *)src)[1] = 1.0f;
+        ((float *)src)[2] = 0.5f;
+    } else if (format == NVN_FORMAT_R16F) {
+        /* Include NaNs, subnormals and signed zero. Any canonicalization
+           must fail the raw copy test. */
+        for (unsigned i = 0; i < PROBE_W * PROBE_H; i++) {
+            ((uint16_t *)src)[i] = (uint16_t)(i * 7919u);
+        }
+        ((uint16_t *)src)[1] = 0x8000;
+    } else {
+        /* Every channel covers all bytes (including 40/80/c0), with
+           different rows across GOBs. */
+        for (unsigned i = 0; i < PROBE_W * PROBE_H; i++) {
+            for (unsigned c = 0; c < bpp; c++) {
+                src[i * bpp + c] = (uint8_t)(i * (2 * c + 1) + 37 * c + 17 * (i >> 8));
+            }
+        }
+    }
+    for (unsigned i = 0; i < bytes; i++) {
+        dst[i] = ~src[i];
+    }
+    dkCmdBufClear(cb);
+    dkCmdBufAddMemory(cb, data, 0, PROBE_CMD);
+    dkCmdBufCopyBufferToImage(cb, &upload, &view[0], &area, 0);
+    dkCmdBufCopyBufferToImage(cb, &readback, &view[1], &area, 0);
+    if (!copy_probe_submit(queue, cb, errors)) {
+        return false;
+    }
+    for (unsigned draw = 0; draw <= (unsigned)depth; draw++) {
+        dkCmdBufClear(cb);
+        dkCmdBufAddMemory(cb, data, 0, PROBE_CMD);
+        if (draw) {
+            /* Prime Zcull to reject all fragments. Keep this target bound
+               across the blit and test without any intervening CE work. */
+            dkCmdBufTiledCacheOp(cb, DkTiledCacheOp_Disable);
+            dkCmdBufBindRenderTargets(cb, NULL, 0, &view[1]);
+            dkCmdBufClearDepthStencil(cb, true, 0.0f, 0, 0);
+        }
+        dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image);
+        nvn_copy_blit(cb, format, &img[0], &img[1], &area);
+        dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Zcull);
+        if (draw) {
+            copy_probe_draw(cb, shaders);
+        }
+        if (!copy_probe_submit(queue, cb, errors)) {
+            return false;
+        }
+        memset(dst, 0xff, bytes);
+        dkCmdBufClear(cb);
+        dkCmdBufAddMemory(cb, data, 0, PROBE_CMD);
+        dkCmdBufCopyImageToBuffer(cb, &view[1], &area, &readback, 0);
+        if (!copy_probe_submit(queue, cb, errors)) {
+            return false;
+        }
+        if (draw) {
+            for (unsigned i = 0; i < PROBE_W * PROBE_H; i++) {
+                float *z = (float *)src + i;
+                if (*z > 0.5f) {
+                    *z = 0.5f;
+                }
+            }
+        }
+        if (memcmp(src, dst, bytes)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 #define POOL_SIZE (1u << 20)
 #define CMD_OFF (512u << 10)
@@ -2003,15 +2190,22 @@ static bool disp_slim_test(void *dev, void *queue, void *sync, void *pool, uint8
     DispTestProgram program = {0};
     bool have_pool = false, have_tex = false, have_cmd = false, ok = false;
     *step = "storage";
-    void *storage = memalign(0x10000, STORAGE), *ctl = malloc(CTL_SIZE);
+    void *storage = o2n_gpu_arena_alloc(0x10000, STORAGE);
+    if (!storage) {
+        *step = NULL; /* Skipped, no failure to report. */
+        return false;
+    }
+    *step = "control memory";
+    void *ctl = malloc(CTL_SIZE);
     uint32_t errors = o2n_nvn_dk_errors();
-    if (!storage || !ctl) {
+    if (!ctl) {
         goto out;
     }
     nvnMemoryPoolBuilderSetDefaults(&poolb);
     nvnMemoryPoolBuilderSetDevice(&poolb, dev);
     nvnMemoryPoolBuilderSetFlags(&poolb, NVN_POOL_CPU_NO_ACCESS | NVN_POOL_GPU_CACHED);
     nvnMemoryPoolBuilderSetStorage(&poolb, storage, STORAGE);
+    *step = "pool init";
     if (!(have_pool = nvnMemoryPoolInitialize(&gpu_pool, &poolb))) {
         goto out;
     }
@@ -2101,7 +2295,8 @@ out:
         nvnMemoryPoolFinalize(&gpu_pool);
     }
     free(ctl);
-    free(storage);
+    o2n_gpu_arena_free(storage);
+    o2n_gpu_arena_trim();
     return ok;
 }
 
@@ -2674,7 +2869,7 @@ out:
     return ok;
 }
 
-static bool run(uint32_t *pixel)
+static bool run(uint32_t *pixel, bool layers_only)
 {
     FN(nvnDeviceBuilderSetDefaults, void, void *);
     FN(nvnDeviceInitialize, bool, void *, const void *);
@@ -2726,8 +2921,22 @@ static bool run(uint32_t *pixel)
     static Blob dev, devb, pool, poolb, queue, queueb, sync, tex, texb, cmd, tex2;
     bool ok = false, have_dev = false, have_pool = false, have_queue = false, have_sync = false,
          have_tex = false, have_cmd = false;
-    uint8_t *mem = memalign(0x1000, POOL_SIZE);
-    void *ctl = malloc(CTL_SIZE);
+    uint8_t *mem = NULL;
+    void *ctl = NULL;
+    if (layers_only) {
+        nvnDeviceBuilderSetDefaults(&devb);
+        if ((have_dev = nvnDeviceInitialize(&dev, &devb))) {
+            /* DeviceInitialize alone is lazy. No pool creates the device
+               on this path, so create it explicitly before the probes. */
+            NvnCall dc = {.op = NC_DEVICE, .a = {g_nvn.origin, g_nvn.depth}};
+            NvnCall bc = {.op = NC_GPU_BENCH, .a = {1}};
+            ok = !o2n_gfx_run(o2n_nvn_service, &dc, NVN_RPC_MS) && !dc.result &&
+                 !o2n_gfx_run(o2n_nvn_service, &bc, CSTEST_RPC_MS) && !bc.result;
+        }
+        goto out;
+    }
+    mem = memalign(0x1000, POOL_SIZE);
+    ctl = malloc(CTL_SIZE);
     if (!mem || !ctl) {
         O2N_ERR("NVN self-test: no memory");
         goto out;
@@ -2855,7 +3064,7 @@ static bool run(uint32_t *pixel)
     /* The checks below whose verdict decides nothing run only with the
        Diagnostics setting; the ones that pick how games' memory and
        textures are served (virtual pools, memory given back, image
-       mappings, depth textures off a page, levels left out) always run. */
+       mappings, depth textures off a page, levels left out) run on a cache miss. */
     if (!g_o2n_gfx.diagnostics) {
         O2N_INFO("NVN self-test: the checks that decide nothing run only with Diagnostics on");
     }
@@ -3130,6 +3339,8 @@ static bool run(uint32_t *pixel)
         if (disp_slim_test(&dev, &queue, &sync, &pool, mem, &step, &got)) {
             O2N_INFO("NVN self-test: display slimming PASSED: under 8 MiB, 4K clear, 720p "
                      "draw and readback, 4K promotion and readback, zero GPU errors");
+        } else if (!step) {
+            O2N_INFO("NVN self-test: display slimming skipped (no 34 MiB arena storage)");
         } else {
             O2N_ERR("NVN self-test: display slimming FAILED at %s (0x%08x)", step, got);
         }
@@ -3182,6 +3393,7 @@ out:
     NvnCall c = {.op = NC_DEVICE_RESET};
     uint32_t rc = o2n_gfx_run(o2n_nvn_service, &c, NVN_RPC_MS);
     if (rc || c.result) {
+        ok = false;
         O2N_ERR("NVN self-test: closing the deko3d device: 0x%x / 0x%x", rc, c.result);
     }
     free(ctl);
@@ -3189,13 +3401,90 @@ out:
     return ok;
 }
 
-void o2n_nvn_selftest(void)
+/* Each capability has its own fallback. Preserve those decisions even
+   when the overall clear/readback test passed. Check the complete record
+   before publishing any of the decisions. */
+static uint8_t *const verdicts[] = {
+    &g_nvn_vp_mode, &g_nvn_vp_rekind, &g_nvn_gb_test, &g_nvn_ximg_test,
+    &g_nvn_cut_test, &g_nvn_cut_cpu_test, &g_nvn_ximg_offpage
+};
+#define STAMP_PATH O2N_SD_ROOT "/selftest-ok.txt"
+#define VERDICTS (sizeof(verdicts) / sizeof(verdicts[0]))
+
+static uint32_t stamp_checksum(const char *record, size_t len)
 {
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        hash = (hash ^ (uint8_t)record[i]) * 16777619u;
+    }
+    return hash;
+}
+
+static bool restore_stamp(const char *key, size_t n)
+{
+    FILE *f = fopen(STAMP_PATH, "rb");
+    if (!f) {
+        return false;
+    }
+    char record[192];
+    size_t len = fread(record, 1, sizeof(record), f);
+    bool match = feof(f) && !ferror(f) && len == n + VERDICTS + 10 &&
+                 !memcmp(record, key, n);
+    fclose(f);
+    if (!match) {
+        return false;
+    }
+    char check[11];
+    snprintf(check, sizeof(check), " %08x\n", stamp_checksum(record, n + VERDICTS));
+    if (memcmp(record + n + VERDICTS, check, 10)) {
+        return false;
+    }
+    for (size_t i = 0; i < VERDICTS; i++) {
+        int v = record[n + i] - '0';
+        if (v < (i == VERDICTS - 1 ? 0 : 1) || v > 2) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < VERDICTS; i++) {
+        *verdicts[i] = record[n + i] - '0';
+    }
+    return true;
+}
+
+void o2n_nvn_selftest(const char *build_id, bool cache)
+{
+    char key[144];
+    int n = snprintf(key, sizeof(key), "v1 %s %u %u %u %u %u %u ", build_id,
+                     g_o2n_gfx.upscale, g_o2n_gfx.scene_upscale, (unsigned)g_o2n_gfx.scene_aa,
+                     g_o2n_gfx.docked_output, o2n_nvn_texture_size(), hosversionGet());
+    cache = cache && strlen(build_id) == 40 && n > 0 && (size_t)n + VERDICTS < sizeof(key);
     uint32_t pixel = 0;
+    if (cache && !g_o2n_gfx.diagnostics && !o2n_nvn_passthrough_test() && restore_stamp(key, n)) {
+        /* nvn_bench owns private per-process state for the fold. */
+        if (o2n_nvn_gs_fold_wanted() && !run(&pixel, true)) {
+            O2N_ERR("NVN self-test: layer probes unavailable");
+        }
+        O2N_INFO("NVN self-test: cached pass for build %s, skipping", build_id);
+        return;
+    }
+    remove(STAMP_PATH);
     u64 t0 = armGetSystemTick();
-    bool ok = run(&pixel);
+    bool ok = run(&pixel, false);
     O2N_INFO("NVN self-test: %s (%lu ms)",
              ok ? "PASSED: record -> deko3d replay -> GPU clear -> sync -> CPU read back"
                 : "FAILED (see above)",
              (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ULL));
+    if (ok && cache) {
+        FILE *f = fopen(STAMP_PATH, "wb");
+        if (f) {
+            for (size_t i = 0; i < VERDICTS; i++) {
+                key[n++] = '0' + *verdicts[i];
+            }
+            key[n] = 0;
+            int written = fprintf(f, "%s %08x\n", key, stamp_checksum(key, n));
+            if (fclose(f) || written != n + 10) {
+                remove(STAMP_PATH);
+            }
+        }
+    }
 }

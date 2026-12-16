@@ -40,11 +40,11 @@
    Ideal core 2: the game's main thread is on core 0. With fourth_core on or
    service (the 4th CPU core setting, whose default the profile gives;
    g_o2n_gate.service3) its ideal core is 3, where Horizon runs its system
-   services, and it may use all four: the game's workers on core 2 then keep
-   their core while it replays. The kernel moves it to a core of 0..2 that
-   goes idle while a system service holds core 3. */
+   services. "on" allows migration to idle cores. "service" pins replay
+   to core 3 at the NPDM priority ceiling and blocks on the work bell. */
 #define SERVICE_STACK 0x20000
 #define SERVICE_PRIORITY 26
+#define SERVICE_PINNED_PRIORITY 24
 #define SERVICE_CORE 2
 #define SERVICE_CORE_MASK 0x7
 
@@ -499,6 +499,7 @@ static Result serve(uint32_t op, const uint64_t a[2])
 static void service_main(void *arg)
 {
     (void)arg;
+    const bool pinned = g_o2n_gate.service3 && !g_o2n_gate.core3;
     for (;;) {
         bool overlay = __atomic_load_n(&g_o2n_gfx.nvn_window, __ATOMIC_RELAXED) &&
                        g_o2n_gfx.overlay;
@@ -516,7 +517,7 @@ static void service_main(void *arg)
         } else if (op != O2N_GFX_OP_NONE) {
             o2n_gfx_serve_done(serve(op, a)); /* the queue ran dry meanwhile */
         } else if (o2n_nvn_presents_pending()) {
-            (void)o2n_gfx_wait_bell(bell, NVN_PP_SLICE_NS);
+            (void)o2n_gfx_wait_bell(bell, pinned ? NVN_PP_SLICE_NS / 2 : NVN_PP_SLICE_NS);
             continue;
         } else {
             bool ranges = o2n_nvn_range_reclaim_tick();
@@ -637,9 +638,14 @@ bool o2n_gfx_service_start(void)
         return false;
     }
     int core = g_o2n_gate.service3 ? 3 : SERVICE_CORE;
-    uint32_t mask = g_o2n_gate.service3 ? 0xF : SERVICE_CORE_MASK;
-    rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, SERVICE_PRIORITY,
-                      core);
+    bool pinned = g_o2n_gate.service3 && !g_o2n_gate.core3;
+    int priority = pinned ? SERVICE_PINNED_PRIORITY : SERVICE_PRIORITY;
+    uint32_t mask = pinned ? 8 : g_o2n_gate.service3 ? 0xF : SERVICE_CORE_MASK;
+    rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, priority, core);
+    if (R_FAILED(rc) && pinned) {
+        priority = SERVICE_PRIORITY;
+        rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, priority, core);
+    }
     if (R_FAILED(rc) && g_o2n_gate.service3) {
         /* fourth_core: the kernel did not take core 3 (the process's mask
            allows it); the thread goes where it goes without the setting. */
@@ -653,7 +659,7 @@ bool o2n_gfx_service_start(void)
                           core);
     }
     if (R_SUCCEEDED(rc)) {
-        /* -3: keep the ideal core, widen the mask. */
+        /* -3: keep the ideal core when setting affinity. */
         Result mrc = svcSetThreadCoreMask(g_thread.handle, -3, mask);
         if (R_FAILED(mrc)) {
             O2N_ERR("gfx: service thread core mask 0x%x: 0x%x; it stays on core %d", mask, mrc,
@@ -670,6 +676,6 @@ bool o2n_gfx_service_start(void)
     }
     __atomic_store_n(&g_o2n_gfx.ready, true, __ATOMIC_RELEASE);
     O2N_INFO("gfx: service thread up (aruid 0x%lx, priority %d, cores 0x%x, ideal core %d)",
-             (unsigned long)g_aruid, SERVICE_PRIORITY, mask, core);
+             (unsigned long)g_aruid, priority, mask, core);
     return true;
 }

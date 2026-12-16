@@ -392,6 +392,39 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
         }
 
+        // Run after SSA copy propagation so MOVs expose the actual consumer.
+        // A dynamic LDC remains a Load, never a packed fixed Cbuf operand.
+        internal static void FoldImmutableC1(Operation op, IGpuAccessor gpu)
+        {
+            Instruction inst = op.Inst & Instruction.Mask;
+            for (int i = 0; i < op.SourcesCount; i++)
+            {
+                Operand src = op.GetSource(i);
+                if (src.Type != OperandType.ConstantBuffer || src.GetCbufSlot() != 1)
+                {
+                    continue;
+                }
+                int offset = src.GetCbufOffset() * 4;
+                if (offset + 4 > gpu.QueryConstantBuffer1Size())
+                {
+                    continue;
+                }
+                bool index = inst == Instruction.Load || (inst == Instruction.Store && i < op.SourcesCount - 1);
+                bool profitable = index || inst.IsComparison() || inst is Instruction.BranchIfTrue or
+                    Instruction.BranchIfFalse or Instruction.ConditionalSelect or Instruction.BitfieldExtractS32 or
+                    Instruction.BitfieldExtractU32 or Instruction.BitfieldInsert or Instruction.BitwiseAnd or
+                    Instruction.ShiftLeft or Instruction.ShiftRightS32 or Instruction.ShiftRightU32;
+                if (profitable || inst == Instruction.Multiply)
+                {
+                    uint bits = gpu.ConstantBuffer1Read(offset);
+                    if (profitable || bits is 0 or 1 or 0x3f800000)
+                    {
+                        op.SetSource(i, Const(unchecked((int)bits)));
+                    }
+                }
+            }
+        }
+
         // The upper word of a 64-bit operand pair.
         private static Operand AGetHigh(EmitterContext context, ASrc s)
         {

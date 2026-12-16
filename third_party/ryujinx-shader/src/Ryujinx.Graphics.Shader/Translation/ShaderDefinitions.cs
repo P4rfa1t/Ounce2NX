@@ -55,6 +55,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         public ImapPixelType[] ImapTypes { get; }
         public bool IaIndexing { get; private set; }
+        public uint UsedOutputsMask { get; internal set; } = uint.MaxValue;
         public bool OaIndexing { get; private set; }
 
         public int OmapTargets { get; }

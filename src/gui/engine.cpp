@@ -303,6 +303,12 @@ void reap()
 }
 }
 
+const std::vector<std::string>& movieEncoders()
+{
+    static const std::vector<std::string> values = { "auto", "nvenc", "qsv", "amf", "off" };
+    return values;
+}
+
 Settings& settings()
 {
     return g_settings;
@@ -464,6 +470,11 @@ void loadSettings()
             g_settings.bestOfTwo = v;
         } else if (k == "fix_pack") {
             g_settings.fixPack = v;
+        } else if (k == "movie_encoder") {
+            const auto& encoders = movieEncoders();
+            if (std::find(encoders.begin(), encoders.end(), v) != encoders.end()) {
+                g_settings.movieEncoder = v;
+            }
         } else if (k == "movie_speed") {
             g_settings.movieSpeed = (v == "2" || v == "3" || v == "4") ? std::stoi(v) : 2;
         } else if (k == "language") {
@@ -506,6 +517,7 @@ bool saveSettings(std::string* error)
         f << "memory = " << g_settings.memory << "\n";
         f << "best_of_two = " << g_settings.bestOfTwo << "\n";
         f << "fix_pack = " << g_settings.fixPack << "\n";
+        f << "movie_encoder = " << g_settings.movieEncoder << "\n";
         f << "movie_speed = " << g_settings.movieSpeed << "\n";
         f << "language = " << ui::normalizeLanguage(g_settings.language) << "\n";
         f << "experimental = " << g_settings.experimental << "\n";

@@ -725,7 +725,8 @@ static uint64_t pool_gpu(const NvnPool *p)
    without a call to the service thread when one covers the range. A buffer
    (standin) whose range cannot get memory gets the service's stand-in block
    instead, so the GPU never reads at 0. */
-static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool standin)
+static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool standin,
+                                bool from_cpu)
 {
     NvnPoolHost *h = slot && slot <= NVN_MAX_POOLS ? &g_nvn.pools[slot - 1] : NULL;
     if (!h || off < 0) {
@@ -752,18 +753,30 @@ static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool 
        (nvn_priv.h NVN_SHADER_POOL_GPU). Fast Fusion, seen on hardware: a
        buffer address from a partial block named a shader's code, which then
        could not be keyed. The service thread gives the pool its address. */
-    /* The service must pin a retireable block before an address can escape
-       into game commands. Only permanent blocks take the lock-free lookup. */
-    NvnRange **win = (h->flags & NVN_POOL_SHADER_CODE) || nvn_range_retire_pool(h)
-                         ? NULL : __atomic_load_n(&h->win, __ATOMIC_ACQUIRE);
+    /* Never read a retireable block through the ordinary window. A
+       service-pinned buffer stays live until the whole pool is destroyed. */
+    NvnRange **win = (h->flags & NVN_POOL_SHADER_CODE) ? NULL :
+                     __atomic_load_n(&h->win, __ATOMIC_ACQUIRE);
     uint64_t w0 = (uint64_t)off >> NVN_RANGE_SHIFT;
     if (win && w0 < h->nwin) {
-        NvnRange *e = __atomic_load_n(&win[w0], __ATOMIC_ACQUIRE);
-        if (e && e->lo <= (uint64_t)off && (uint64_t)off + size <= e->hi) {
-            return e->gpu + ((uint64_t)off - e->lo);
+        if (!nvn_range_retire_pool(h)) {
+            NvnRange *e = __atomic_load_n(&win[w0], __ATOMIC_ACQUIRE);
+            if (e && e->lo <= (uint64_t)off && (uint64_t)off < e->hi &&
+                size <= e->hi - (uint64_t)off) {
+                return e->gpu + ((uint64_t)off - e->lo);
+            }
+        }
+        /* standin controls allocation failure only. Every pin names
+           real storage, including for descriptors and event words. */
+        if (h->pins) {
+            const O2nNvnWindowPins *pins = __atomic_load_n(&h->pins[w0], __ATOMIC_ACQUIRE);
+            uint64_t gpu = o2n_nvn_window_gpu(pins, off, size);
+            if (gpu) {
+                return gpu;
+            }
         }
     }
-    NvnCall c = {.op = NC_RANGE, .a = {slot, (uint64_t)off, size, 0, standin}};
+    NvnCall c = {.op = NC_RANGE, .a = {slot, (uint64_t)off, size, 0, standin, from_cpu}};
     rpc(&c);
     return c.a[3];
 }
@@ -771,7 +784,7 @@ static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool 
 /* The same for the game's pool object p. */
 static uint64_t range_addr(const NvnPool *p, int64_t off, uint64_t size, bool standin)
 {
-    return pool_host(p) ? slot_range_addr(p->slot, off, size, standin) : 0;
+    return pool_host(p) ? slot_range_addr(p->slot, off, size, standin, false) : 0;
 }
 
 static void range_note_buffer(const NvnPool *p, int64_t off, uint64_t size)
@@ -786,11 +799,12 @@ static void range_note_buffer(const NvnPool *p, int64_t off, uint64_t size)
 /* For an address that goes to the GPU: as slot_range_addr, but in a shader
    code pool its partial blocks instead of the made-up address that names its
    shaders (nvn_priv.h NVN_SHADER_POOL_GPU). */
-static uint64_t slot_data_addr(uint32_t slot, int64_t off, uint64_t size, bool standin)
+static uint64_t slot_data_addr(uint32_t slot, int64_t off, uint64_t size, bool standin,
+                                bool from_cpu)
 {
     NvnPoolHost *h = slot && slot <= NVN_MAX_POOLS ? &g_nvn.pools[slot - 1] : NULL;
     if (!h || off < 0 || !(h->flags & NVN_POOL_SHADER_CODE)) {
-        return slot_range_addr(slot, off, size, standin);
+        return slot_range_addr(slot, off, size, standin, from_cpu);
     }
     if (!size) {
         size = 1;
@@ -799,20 +813,21 @@ static uint64_t slot_data_addr(uint32_t slot, int64_t off, uint64_t size, bool s
     uint64_t w0 = (uint64_t)off >> NVN_RANGE_SHIFT;
     if (win && w0 < h->nwin) {
         NvnRange *e = __atomic_load_n(&win[w0], __ATOMIC_ACQUIRE);
-        if (e && e->lo <= (uint64_t)off && (uint64_t)off + size <= e->hi) {
+        if (e && e->lo <= (uint64_t)off && (uint64_t)off < e->hi &&
+            size <= e->hi - (uint64_t)off) {
             return e->gpu + ((uint64_t)off - e->lo);
         }
     }
     NvnCall c = {.op = NC_RANGE,
                  .a = {slot, (uint64_t)off, size, 0,
-                       NVN_RANGE_DATA | (standin ? NVN_RANGE_STANDIN : 0u)}};
+                       NVN_RANGE_DATA | (standin ? NVN_RANGE_STANDIN : 0u), from_cpu}};
     rpc(&c);
     return c.a[3];
 }
 
 static uint64_t data_addr(const NvnPool *p, int64_t off, uint64_t size, bool standin)
 {
-    return pool_host(p) ? slot_data_addr(p->slot, off, size, standin) : 0;
+    return pool_host(p) ? slot_data_addr(p->slot, off, size, standin, false) : 0;
 }
 
 /* A made-up shader code pool address in a buffer address the game gives a
@@ -830,7 +845,7 @@ static uint64_t shader_pool_data(uint64_t a, uint64_t n, const char *what)
              what, (unsigned long)a);
         return a;
     }
-    uint64_t g = slot_data_addr((uint32_t)slot, (int64_t)off, n, true);
+    uint64_t g = slot_data_addr((uint32_t)slot, (int64_t)off, n, true, false);
     static bool noted;
     if (!__atomic_exchange_n(&noted, true, __ATOMIC_RELAXED)) {
         O2N_INFO("NVN: %s: address 0x%lx is data in shader code pool %u (+ 0x%lx); used as its "
@@ -1024,7 +1039,7 @@ static uint64_t game_buf_addr_slow(uint64_t a, uint64_t n, const char *what, boo
              what, (unsigned long)n, (unsigned long)a);
         return a;
     }
-    uint64_t g = slot_data_addr(slot, (int64_t)off, n, true);
+    uint64_t g = slot_data_addr(slot, (int64_t)off, n, true, true);
     if (!__atomic_exchange_n(noted, true, __ATOMIC_RELAXED)) {
         /* What the CPU sees in the middle of the bytes now: a movie player
            may fill its source just before the copy, so a GPU result that
@@ -4291,7 +4306,7 @@ static uint64_t nvnMemoryPoolGetBufferAddress(const NvnPool *p)
     if (h && (h->flags & NVN_POOL_VIRTUAL)) {
         /* Any address in a virtual pool may follow: every run is mapped,
            now and from now on. */
-        a = slot_range_addr(p->slot, 0, h->size, false);
+        a = slot_range_addr(p->slot, 0, h->size, false, false);
     }
     if (!a && p && p->magic != NVN_POOL_MAGIC) {
         /* A game engine may ask this of a pool object it has not
@@ -4311,7 +4326,7 @@ static uint64_t nvnMemoryPoolGetBufferAddress(const NvnPool *p)
                     (unsigned long)(uintptr_t)__builtin_return_address(0));
         }
     }
-    return a;
+    return o2n_nvn_pool_address(p, a);
 }
 
 static int nvnMemoryPoolGetFlags(const NvnPool *p)
@@ -4369,6 +4384,13 @@ static void nvnBufferFinalize(NvnBuf *buf)
     buf->magic = 0;
 }
 
+static bool g_mapped_buffers;
+
+void o2n_nvn_set_mapped_buffers(bool on)
+{
+    g_mapped_buffers = on;
+}
+
 static uint64_t nvnBufferGetAddress(const NvnBuf *buf)
 {
     /* Off and size as they are now: engines retarget buffers in place. */
@@ -4381,7 +4403,12 @@ static uint64_t nvnBufferGetAddress(const NvnBuf *buf)
              buf->pool ? buf->pool->slot : 0, (unsigned long)buf->off,
              (unsigned long)buf->size);
     }
-    return a;
+    uint64_t addr = o2n_nvn_buffer_address(buf, a, g_mapped_buffers);
+    if (addr != a) {
+        NOTE_ONCE("NVN: mapped buffer in pool %u: CPU 0x%lx, GPU 0x%lx",
+                  buf->pool->slot, (unsigned long)addr, (unsigned long)a);
+    }
+    return addr;
 }
 
 static const NvnPool *nvnBufferGetMemoryPool(const NvnBuf *buf)
@@ -5460,6 +5487,15 @@ NvnRegEntry g_nvn_reg_img[NVN_REG_IMG_PAGES * NVN_REG_PAGE];
 uint16_t g_nvn_reg_tex_dir[NVN_REG_IDS >> NVN_REG_PAGE_BITS];
 uint16_t g_nvn_reg_img_dir[NVN_REG_IDS >> NVN_REG_PAGE_BITS];
 static uint32_t g_reg_tex_pages, g_reg_img_pages;
+/* High descriptor IDs may exhaust the diagnostic registry. Preserve a
+   bounded hint for the scene upscaler. A hit still requires an exact
+   descriptor match against the active pool on the service thread. */
+static uint32_t g_reg_hint[2][1024];
+
+uint32_t o2n_nvn_reg_hint(bool image, uint32_t id)
+{
+    return __atomic_load_n(&g_reg_hint[image][id & 1023u], __ATOMIC_ACQUIRE);
+}
 
 /* The table entry of a texture or image id (nvn_priv.h), its range's page
    taken on the first registration in it; NULL when the pages ran out. */
@@ -5768,6 +5804,8 @@ static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const N
             o2n_memset(&e->view, 0, sizeof(e->view));
         }
         __atomic_store_n(&e->slot, t->slot, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_reg_hint[image][(uint32_t)id & 1023u], t->slot, __ATOMIC_RELEASE);
     }
     o2n_spin_unlock(&g_desc_lock);
     cache_flush(tp->pool, tp->off + (int64_t)id * 32, 32);

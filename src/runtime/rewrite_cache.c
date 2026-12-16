@@ -56,6 +56,81 @@ static bool append(void *ctx, size_t word, unsigned kind)
     return true;
 }
 
+#if defined(__SWITCH__) || defined(O2N_TEST_WORKERS)
+typedef struct {
+    O2nRewritePlan part;
+    const uint32_t *text;
+    const O2nRewriteOptions *opt;
+    size_t start, words;
+    uint32_t limit;
+    bool failed;
+} ScanJob;
+
+static void scan_part(void *arg)
+{
+    ScanJob *j = arg;
+    Collector a = {&j->part, j->limit, false};
+    o2n_rewrite_collect(j->text + j->start, j->words, j->opt, &j->part.stats, append, &a);
+    j->failed = a.failed;
+}
+
+static bool parallel_scan(O2nRewritePlan *out, const uint32_t *text, size_t words,
+                          const O2nRewriteOptions *opt, uint32_t limit)
+{
+    if (words < (1u << 18) || words > O2N_SITE_MASK || limit < 3) {
+        return false;
+    }
+    ScanJob jobs[3] = {0};
+    void *args[3];
+    size_t stride = (words / 3) & ~(size_t)1023;
+    for (unsigned i = 0; i < 3; i++) {
+        jobs[i].text = text;
+        jobs[i].opt = opt;
+        jobs[i].start = i * stride;
+        jobs[i].words = i == 2 ? words - 2 * stride : stride;
+        jobs[i].limit = limit / 3;
+        args[i] = &jobs[i];
+    }
+    bool ok = o2n_scan_workers(scan_part, args);
+    uint32_t count = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        ok = ok && !jobs[i].failed;
+        count += jobs[i].part.count;
+    }
+    if (ok && count) {
+        out->sites = malloc(count * sizeof(*out->sites));
+        ok = out->sites != NULL;
+    }
+    if (ok) {
+        out->capacity = count;
+        O2nRewriteStats *st = &out->stats;
+        for (unsigned i = 0; i < 3; i++) {
+            const O2nRewritePlan *part = &jobs[i].part;
+            const O2nRewriteStats *s = &part->stats;
+            for (uint32_t k = 0; k < part->count; k++) {
+                out->sites[out->count++] = part->sites[k] + (uint32_t)jobs[i].start;
+            }
+            for (unsigned k = 0; k < O2N_SITE_KINDS; k++) {
+                st->sites[k] += s->sites[k];
+            }
+            for (size_t k = 0; k < sizeof(st->svc_seen); k++) {
+                st->svc_seen[k] |= s->svc_seen[k];
+            }
+            if (!st->unsupported && s->unsupported) {
+                st->first_unsupported_off = s->first_unsupported_off + 4 * jobs[i].start;
+                st->first_unsupported_insn = s->first_unsupported_insn;
+            }
+            st->unsupported += s->unsupported;
+            st->patch_words += s->patch_words;
+        }
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        free(jobs[i].part.sites);
+    }
+    return ok;
+}
+#endif
+
 bool o2n_plan_scan(O2nRewriteCache *c, const O2nArenaLayout *layout, const uint8_t *arena,
                    const O2nRewriteOptions *opt)
 {
@@ -66,8 +141,15 @@ bool o2n_plan_scan(O2nRewriteCache *c, const O2nArenaLayout *layout, const uint8
         const O2nModuleLayout *ml = &layout->mod[m];
         O2nRewritePlan *p = &c->mod[m];
         Collector a = {p, remaining, false};
-        o2n_rewrite_collect((const uint32_t *)(arena + ml->offset), ml->hdr.seg[0].size / 4,
-                            opt, &p->stats, ok ? append : NULL, &a);
+        const uint32_t *text = (const uint32_t *)(arena + ml->offset);
+        size_t words = ml->hdr.seg[0].size / 4;
+        bool scanned = false;
+#if defined(__SWITCH__) || defined(O2N_TEST_WORKERS)
+        scanned = ok && parallel_scan(p, text, words, opt, remaining);
+#endif
+        if (!scanned) {
+            o2n_rewrite_collect(text, words, opt, &p->stats, ok ? append : NULL, &a);
+        }
         remaining -= p->capacity;
         c->total += p->count;
         if (a.failed || p->stats.unsupported) {

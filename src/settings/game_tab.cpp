@@ -157,6 +157,13 @@ class GameTab : public Page
         addTextureRow();
         addBool(simplifiedChinese() ? "内存压缩" : "RAM compression", &cfg.ram_compression,
                 simplifiedChinese() ? "释放更多内存，可能出现短暂停顿" : "More free memory, short pauses");
+        addSelector(tr("o2n/game/vibration"),
+                    {tr("o2n/game/vibration_on"), tr("o2n/game/vibration_half"),
+                     tr("o2n/game/vibration_low"), tr("o2n/game/vibration_soft"),
+                     tr("o2n/game/off")},
+                    [this] { return (int)cfg.vibration; },
+                    [this](int i) { cfg.vibration = (uint32_t)i; },
+                    [] { return std::string(tr("o2n/game/vibration_help")); });
         addFourthCore();
         for (uint32_t r = 0; r < nrows; r++) {
             if (rows[r].swaps) {

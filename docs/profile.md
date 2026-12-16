@@ -107,18 +107,81 @@ is left out:
   The player's `settings.ini` can override this default.
 - patches, options, scene sizes, up to 256 shader swaps and GPU switches.
 
+With `memory = lazy`, the following profile keys are copied to `game.ini`.
+Both experimental switches default to `off`.
+
+- `memory_pack_early = on | off` starts background LZ4 packing of cold
+  `MapPhysicalMemory` chunks below 2048 MiB free. The supervisor samples
+  at most once per 500 ms. Urgent reclaim and pending card reads take
+  priority. Use this for games with a long menu before a large allocation.
+- `gpu_cold = on | off` allows the supervisor to pack resident lazy-heap
+  chunks in partially backed read-only texture pools below 192 MiB free.
+  Pools must be at least 32 MiB and idle for 300 frames. Render targets,
+  retained textures, unknown or live descriptors, and GPU-visible windows
+  are excluded. A `backing` diagnostic alone does not establish eligibility.
+  The next CPU access or GPU window map restores the needed chunks.
+  Direct physical pools remain pinned. Check the periodic `gpu_cold:`
+  counts and maximum chunk restore time on hardware before enabling it.
+
+`ram_compression = on | off` supplies the player's default for ordinary
+lazy-heap compression. The supervisor waits for a nonempty heap, then
+uses a separate 32 MiB address range with 8–64 KiB chunks. It packs
+unchanged chunks below 512 MiB free and stops packing if system resource
+headroom reaches 4 MiB. This uses direct heap mappings and the existing
+unpin trampoline. The log reports startup or fallback. Physical-memory
+compression keeps its independent store, compaction below 48 MiB and
+optional SD spill (`memory_pack_card_mib`, default 0, threshold
+`memory_pack_card_below`, default 128 MiB).
+
+With `memory = lazy`, `memory_budget` and `memory_budget_shadow` each accept
+`0` (default, disabled) or 512–16384 MiB. Once the game has mapped 256 MiB
+itself, `memory_budget` caps the free memory it sees at the remaining budget,
+down to zero. GetInfo totals (6 and 21) stay unchanged. Used values (7 and
+22) can increase so the game trims caches earlier. Allocations remain
+allowed. `memory_budget_shadow` only logs what would change. When enabled,
+it also supplies the logged minimum free memory.
+
+Virtual GPU pool runs cap the normal lazy mapping headroom at 16 MiB.
+`gpu_map_buffer_headroom_mib` accepts 0–1024 MiB. At `0` (default), buffers
+use the usual window and stand-in behavior. A positive value lets a buffer
+whose window still fails after reclaim use a dedicated block covering its
+256 KiB grains, up to 256 blocks per run. The value specifies how much
+memory to keep for the game, including any held reserve. Later lookups
+reuse the block. The graphics service returns zero pages synchronously
+and leaves compression to the supervisor.
+
 The profiles in `games/` show them in use, each with a comment. Some of
 the GPU and timing keys:
 
 | Key | What it does |
 |---|---|
+| `gpu_mapped_buffers = on \| off` | Default `off` returns GPU addresses. Enable only for clients that dereference ordinary mapped buffer addresses on the CPU. Each bind must then translate the pointer back to a GPU address. |
 | `gpu_render_condition = on \| off` | the game's occlusion tests reach the GPU, so hidden objects are not drawn (default `on`) |
+| `gpu_target_barrier = on \| off \| alternate \| smart` | Defaults to on. Off omits extra target barriers. Alternate toggles them each pacing window. Smart tracks up to 32 written storage ranges per queue and waits on overlaps, unknown reads, transfers, compute, overflow and list completion. The pacing log reports extra barriers and savings. |
+| `gpu_half_rate_shader = <16 hex digits>` | Repeat up to eight times, one nonzero pixel shader key per line. Omit to disable. Matching offscreen draws run on even frames and are skipped on odd frames, counting from zero at startup. Use only for persistent secondary targets. Clears, copies and other draws still run and can erase the previous result. Window targets are excluded. |
 | `gpu_bind_cache = off \| on \| alternate` | Reuse unchanged graphics bindings within a submit and merge adjacent ordinary target binds within a list. The default is off. Use alternate to compare frame pacing windows. |
+| `gpu_tiled_cache = off \| on \| alternate \| mrt` | Default `off` ignores game cache actions. `on` follows them and `alternate` switches each frame pacing window. Experimental `mrt` forces caching on eligible 2D passes with at least two color targets. Check the forced pass count in the frame pacing summary. |
 | `gpu_gs_fold = on \| off` | geometry shaders that only copy a triangle into several layers, such as a shadow map's, run as plain draws, which is much faster (default `on`). It uses the list `shaders.gsfold` the shader build writes next to the pack |
 | `present_pacing = on \| off` | the game starts its next frame later when it would only wait for the screen, so input shows up sooner (default `off`) |
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |
 | `nvn_command_min = 512 \| 1024 \| 2048 \| 4096 \| 8192` | the smallest piece of command memory the game asks for at a time (default `512`) |
 | `frame_steps = <module>+0x<offset> 0x<word> x<n> [max<k>]` | at a frame limit below the game's own rate, the game runs several steps of play in each frame instead of drawing frames nobody sees. It needs a hook in the game's code and changes the order of the game's logic, so it can stop a game mode; no profile uses it now (Mario Tennis Fever's frames not shown run the game's logic only instead) |
+
+### Boot and console mode
+
+- `selftest_cache = on|off` defaults to `on`. A successful boot GPU test
+  saves its capability results in `sdmc:/switch/ounce2nx/selftest-ok.txt`.
+  The full runtime build ID, firmware, output and scaling settings must
+  match. Diagnostics and explicit passthrough tests always run. Geometry
+  folding still runs its layer probes. Set this to `off` in either
+  `settings.ini` or the profile to force a fresh test.
+- `docked_as_handheld = on|off` defaults to `off`. Enabling it in either
+  file gives the game handheld operation mode and normal performance mode
+  through appletOE. The runtime still uses the real mode for output and
+  clocks. The game chooses its own resolution for that mode.
+- `fourth_core = service` pins the graphics service to core 3 at priority
+  24 when permitted. Pending presents check again after 125 microseconds
+  or when work arrives. The game stays on cores 0 to 2.
 
 ## Patches
 
@@ -181,6 +244,11 @@ option = up:catmull_rom off Upscaling: 5-Tap Catmull-Rom
 option = up:catrom_sharp off Upscaling: 5-Tap Catmull-Rom + Sharp
 option = up:cas off Upscaling: AMD CAS
 ```
+
+With scene upscaling or scene anti-aliasing enabled, the runtime also
+recognizes the EVT166 neural compute shaders across scale presets. Direct
+dispatches with verified full 2D input and output images use the scene
+filter when supported. Other dispatches keep the original compute shader.
 
 The runtime can apply FXAA, FXAA 3.11 Console, SMAA 1x or SMAA 1x Fast
 before scaling. Fast searches two texels per direction instead of four.

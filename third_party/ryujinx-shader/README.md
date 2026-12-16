@@ -186,6 +186,10 @@ Marked `Ounce2NX:` in the code.
   The GLSL generator consumes both indices before reading the mip level,
   which previously ran past the two entries in the operand type table.
 
+- Detect read-only compute uniform-table loads for optional constant-buffer
+  promotion and lower plain register half-pair add, multiply and FMA to
+  opt-in packed GLSL builtins for the patched Maxwell compiler.
+
 ## How it is used
 
 The shader translator front end, `tools/shaders/xlate/`, builds against

@@ -30,7 +30,7 @@
 #define O2N_COMMIT_TOP_PCS 64
 #define O2N_COMMIT_MIN_SHIFT 12 /* 4 KiB */
 #define O2N_COMMIT_MAX_SHIFT 21 /* 2 MiB: heap sizes are 2 MiB multiples */
-#define O2N_COMMIT_REPEAT_MAX 8
+#define O2N_COMMIT_REPEAT_MAX 520 /* REPEAT_MAX in commit_asm.s */
 /* Waits for memory after a failed map: 400 x 5 ms = 2 s (commit_asm.s
    has the same values). */
 #define O2N_COMMIT_OOM_WAIT_NS 5000000ull
@@ -112,6 +112,26 @@ typedef struct {
     uint32_t (*zin)(uint64_t addr);
     void (*zdrop)(uint64_t idx);
 } O2nCommit;
+
+/* Pair with lazy startup publishing the table and its callbacks. */
+static inline uint32_t o2n_commit_zrec(const O2nCommit *c, uint64_t idx)
+{
+    uint32_t *records = __atomic_load_n(&c->zrec, __ATOMIC_ACQUIRE);
+    return records ? __atomic_load_n(&records[idx], __ATOMIC_ACQUIRE) : 0;
+}
+
+/* The exception wrapper counts even successful compressed faults as
+   pinned retries. While peers are paused, end this chunk's retry run
+   before publishing the restored bytes. Keep repeat_far for diagnostics.
+   A failed restore or an unrelated fault must retain its retry budget. */
+static inline void o2n_commit_restored(O2nCommit *c, uint64_t idx)
+{
+    uint64_t far = __atomic_load_n(&c->repeat_far, __ATOMIC_RELAXED);
+    if (((far - c->base) >> c->shift) == idx) {
+        __atomic_store_n(&c->repeat_run, 0, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
+}
 
 #define O2N_ZREC_BUSY 0xffffffffu
 #define O2N_ZREC_PROBE 0xfffffffeu

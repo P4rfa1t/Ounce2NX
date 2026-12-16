@@ -96,6 +96,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
             Add(Instruction.LoopBreak,                InstType.OpNullary,      "break");
             Add(Instruction.LoopContinue,             InstType.OpNullary,      "continue");
             Add(Instruction.PackDouble2x32,           InstType.Special);
+            Add(Instruction.PackedHalf2Add,          InstType.CallBinary, "o2nHadd2");
+            Add(Instruction.PackedHalf2Mul,          InstType.CallBinary, "o2nHmul2");
+            Add(Instruction.PackedHalf2Fma,          InstType.CallTernary, "o2nHfma2");
             Add(Instruction.PackHalf2x16,             InstType.Special);
             Add(Instruction.Maximum,                  InstType.CallBinary,     "max");
             Add(Instruction.MaximumU32,               InstType.CallBinary,     "max");

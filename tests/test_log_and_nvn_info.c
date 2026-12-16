@@ -5,6 +5,7 @@
 
 #include "o2n/log.h"
 #include "o2n/nvn_fmt.h"
+#include "o2n/nvn_vmap.h"
 
 typedef struct {
     char lines[32][64];
@@ -34,6 +35,9 @@ int main(void)
     static const struct {
         uint32_t format, image, bytes, side;
     } colors[] = {
+        {0x01, DkImageFormat_R8_Unorm, 1, 1},
+        {0x05, DkImageFormat_R16_Float, 2, 1},
+        {0x34, DkImageFormat_ZF32, 4, 1},
         {0x25, DkImageFormat_RGBA8_Unorm, 4, 1},
         {0x29, DkImageFormat_RGBA16_Float, 8, 1},
         {0x2a, DkImageFormat_RGBA16_Unorm, 8, 1},
@@ -64,6 +68,8 @@ int main(void)
     unsigned alignment = (unsigned)v;
     assert(((257u + alignment - 1) & -alignment) == 512u);
     assert(((256u + alignment - 1) & -alignment) == 256u);
+    assert(o2n_nvn_device_info(0x3a, &v));
+    assert(v == (int32_t)O2N_VMAP_PAGE && v == 65536);
     assert(o2n_nvn_device_info(0x85, &v));
     assert(v == 32);
 

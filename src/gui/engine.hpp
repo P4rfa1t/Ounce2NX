@@ -38,6 +38,7 @@ struct Settings
     std::string bestOfTwo;
     std::string fixPack;
     int movieSpeed = 2;
+    std::string movieEncoder = "auto";
     std::string language;
     // "off": the Games list hides experimental games (profiles still being
     // made); anything else, empty included: it shows them (the default).
@@ -46,6 +47,7 @@ struct Settings
     std::vector<std::string> trusted;
 };
 Settings& settings();
+const std::vector<std::string>& movieEncoders();
 // The app's own data folder (downloaded checkouts go to checkouts/ in it):
 // ~/.local/share/ounce2nx, %LOCALAPPDATA%\Ounce2NX, ~/Library/Application
 // Support/Ounce2NX.

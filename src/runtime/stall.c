@@ -25,6 +25,7 @@
 #include "o2n/stall.h"
 #include "o2n/util.h"
 #include "o2n/version.h"
+#include "stall_swap.h"
 
 #define STALL_FIRST_NS (15ull * 1000000000ull)
 #define STALL_AGAIN_NS (60ull * 1000000000ull)
@@ -58,6 +59,7 @@ typedef struct {
        is a thread kept off its core. */
     uint64_t cpu;
     uint64_t pc, lr, sp, fp, x[4], x19;
+    uint64_t swap;
     uint32_t word;     /* the instruction at pc: an svc if the thread is in one */
     bool gate_args;    /* in o2n_svc_invoke: args holds the game's SVC arguments */
     uint64_t args[4];
@@ -341,8 +343,9 @@ void o2n_stall_arm(void)
     __atomic_store_n(&g_armed, true, __ATOMIC_RELEASE); /* the relief's thread reads it */
 }
 
-static void snap_thread(Snap *s)
+static void snap_thread(Snap *s, bool details)
 {
+    s->swap = 0;
     svcGetThreadId(&s->tid, s->handle);
     s->prio = -1;
     svcGetThreadPriority(&s->prio, s->handle);
@@ -360,6 +363,13 @@ static void snap_thread(Snap *s)
     s->rc = svcGetThreadContext3(&ctx, s->handle);
     if (R_SUCCEEDED(s->rc)) {
         s->pc = ctx.pc.x;
+        if (!details && s->pc >= 12 && !(s->pc & 3) && o2n_gate_readable(s->pc - 12, 28)) {
+            unsigned src;
+            int rn = o2n_stall_swap((const uint32_t *)(uintptr_t)s->pc, &src);
+            if (rn >= 0 && ctx.cpu_gprs[src].w == 1) {
+                s->swap = ctx.cpu_gprs[rn].x;
+            }
+        }
         s->lr = ctx.lr;
         s->sp = ctx.sp;
         s->fp = ctx.fp;
@@ -400,7 +410,7 @@ static void snap_thread(Snap *s)
            which also holds the game's x19..x28. */
         s->game_cs = false;
         s->dump = NULL;
-        if (s->game_lr &&
+        if (details && s->game_lr &&
             o2n_gate_readable(s->x19 + offsetof(O2nGateFrame, cs), sizeof(s->cs))) {
             for (int i = 0; i < 10; i++) {
                 s->cs[i] = ((const volatile uint64_t *)(uintptr_t)(
@@ -574,7 +584,7 @@ static void report(void)
     memset(g_peek_out, 0, sizeof(g_peek_out));
     o2n_pause_lock(); /* not while a memory reclaim has the game paused */
     for (uint32_t i = 0; i < total; i++) {
-        snap_thread(&g_snaps[i]);
+        snap_thread(&g_snaps[i], true);
     }
     o2n_pause_unlock();
     o2n_romfs_io_report();
@@ -635,7 +645,7 @@ static void gap_sample(uint32_t gap, uint64_t ms, uint32_t frame)
     const u64 t0 = armGetSystemTick();
     o2n_pause_lock();
     for (uint32_t i = 0; i < total; i++) {
-        snap_thread(&g_snaps[i]);
+        snap_thread(&g_snaps[i], true);
     }
     o2n_pause_unlock();
     const uint64_t snap_us = armTicksToNs(armGetSystemTick() - t0) / 1000ull;
@@ -1847,6 +1857,97 @@ void o2n_stall_gap_tick(void)
     gap_sample(g_gap_no, ms, f - g_base_frames);
 }
 
+/* Presents can continue while loading workers spin. Use the supervisor's
+   existing five-second tick for four intervals, with no per-frame cost.
+   Only pause the two hottest qualifying workers and never dump memory. */
+static void busy_workers(uint32_t frames)
+{
+    typedef struct { Handle h; u64 ticks; } Usage;
+    static Usage prev[O2N_GATE_MAX_THREADS];
+    static uint32_t count, rounds;
+    if (rounds >= 5 || !frames) {
+        return;
+    }
+    rounds++;
+    uint32_t handles[O2N_GATE_MAX_THREADS];
+    uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
+    static Usage next[O2N_GATE_MAX_THREADS];
+    Usage top[2] = {0};
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        Handle h = handles[i];
+        u64 ticks;
+        if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, h, UINT64_MAX))) {
+            continue;
+        }
+        next[used++] = (Usage){h, ticks};
+        for (uint32_t j = 0; j < count; j++) {
+            if (prev[j].h != h || ticks <= prev[j].ticks) {
+                continue;
+            }
+            u64 delta = ticks - prev[j].ticks;
+            if (armTicksToNs(delta) / frames >= 20000000 && delta > top[1].ticks) {
+                unsigned k = delta > top[0].ticks ? 0 : 1;
+                if (!k) {
+                    top[1] = top[0];
+                }
+                top[k] = (Usage){h, delta};
+            }
+            break;
+        }
+    }
+    memcpy(prev, next, used * sizeof(*prev));
+    count = used;
+    static uint64_t previous;
+    uint64_t swap[2] = {0};
+    for (unsigned i = 0; i < 2 && top[i].h; i++) {
+        Snap *s = &g_snaps[i];
+        s->handle = top[i].h;
+        o2n_pause_lock();
+        snap_thread(s, false);
+        o2n_pause_unlock();
+        log_snap(s, "busy worker");
+        swap[i] = s->swap;
+    }
+    /* Frames can advance independently of a loading job. Only give up
+       both cores together after two consecutive intervals at the same
+       exchange address. Never write the lock or change thread priorities. */
+    if (o2n_stall_shared_swap(swap[0], swap[1], previous)) {
+        unsigned paused = 0;
+        o2n_pause_lock();
+        for (unsigned i = 0; i < 2; i++) {
+            if (R_SUCCEEDED(svcSetThreadActivity(top[i].h, ThreadActivity_Paused))) {
+                paused |= 1u << i;
+            }
+        }
+        if (paused == 3) {
+            svcSleepThread(RELIEF_PAUSE_MAX_NS);
+        }
+        for (unsigned i = 0; i < 2; i++) {
+            if (paused & (1u << i)) {
+                svcSetThreadActivity(top[i].h, ThreadActivity_Runnable);
+            }
+        }
+        o2n_pause_unlock();
+        O2N_INFO("stall: shared exchange at 0x%lx, worker relief mask %u",
+                 (unsigned long)swap[0], paused);
+        static bool peers;
+        if (!peers) {
+            peers = true;
+            for (uint32_t i = 0; i < n; i++) {
+                Snap *s = &g_snaps[2];
+                s->handle = handles[i];
+                o2n_pause_lock();
+                snap_thread(s, false);
+                o2n_pause_unlock();
+                log_snap(s, "exchange peer");
+                o2n_logfile_pump();
+            }
+        }
+    }
+    previous = swap[0] == swap[1] ? swap[0] : 0;
+}
+
 void o2n_stall_tick(void)
 {
     if (!g_armed) {
@@ -1857,6 +1958,7 @@ void o2n_stall_tick(void)
     u64 now = armGetSystemTick();
     if (f != g_last_frames) {
         uint32_t recent = f - g_last_frames;
+        busy_workers(recent);
         g_last_frames = f;
         g_last_change = now;
         g_reports_this_stall = 0;

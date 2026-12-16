@@ -3,6 +3,7 @@
 #include <deko3d.h>
 
 #include "o2n/nvn_abi.h"
+#include "o2n/nvn_vmap.h"
 
 #define I(nvn, dk) [nvn] = {DkImageFormat_##dk, 0, 0, 0}
 #define IV(nvn, dk, sz, ty) [nvn] = {DkImageFormat_##dk, DkVtxAttribSize_##sz, DkVtxAttribType_##ty, 0}
@@ -261,6 +262,7 @@ static const Info g_info[] = {
     {0x36, 32},                              /* ZCULL_SAVE_RESTORE_ALIGNMENT */
     {0x38, DK_IMAGE_LINEAR_STRIDE_ALIGNMENT}, /* LINEAR_TEXTURE_STRIDE_ALIGNMENT */
     {0x39, 128},                             /* LINEAR_RENDER_TARGET_STRIDE_ALIGNMENT */
+    {0x3A, O2N_VMAP_PAGE},                   /* Virtual memory pool page size */
     {0x3C, 4},                               /* UNIFORM_BUFFER_UPDATE_ALIGNMENT */
     {0x3D, 16384}, /* MAX_TEXTURE_SIZE */
     {0x40, 16384}, /* MAX_CUBE_MAP_TEXTURE_SIZE */

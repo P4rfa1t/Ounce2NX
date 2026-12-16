@@ -20,6 +20,16 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Held reserve already protects the game. Virtual runs need at most
+   16 MiB extra, even when the ordinary window budget is larger. */
+static inline uint64_t o2n_gpu_map_keep(uint64_t room, uint64_t held, bool virtual_run)
+{
+    if (virtual_run && room > (16ull << 20)) {
+        room = 16ull << 20;
+    }
+    return room > held ? room - held : 0;
+}
+
 static inline bool o2n_gpu_map_now(uint64_t used, uint64_t total, uint64_t need,
                                    uint64_t headroom, uint64_t floor)
 {

@@ -801,8 +801,9 @@ static bool xrange(uint32_t slot, NvnPoolHost *h, struct NvnVPool *vp, int x)
     return true;
 }
 
-/* Whether every run under [lo, hi) is mapped in range x (and pages are
-   mapped there at all). */
+/* Every overlapping run must be mapped. A generic image may precede
+   its first run: xmap_run will populate its reserved range on MapVirtual.
+   Depth needs live pages for the page-kind change. */
 static bool xcovered(const struct NvnVPool *vp, uint64_t lo, uint64_t hi, int x)
 {
     bool any = false;
@@ -814,7 +815,7 @@ static bool xcovered(const struct NvnVPool *vp, uint64_t lo, uint64_t hi, int x)
             any = true;
         }
     }
-    return any;
+    return any || x == XR_GENERIC;
 }
 
 /* Gives the pages of [off, off + size) in the pool's depth range page kind
@@ -966,15 +967,17 @@ bool o2n_nvn_vtex(DkImage *img, const DkImageLayout *l, uint32_t slot, uint64_t 
     NvnPoolHost *h = &g_nvn.pools[slot - 1];
     struct NvnVPool *vp = h->vp;
     uint8_t kind = 0;
-    if (!vp || !carrier_image(img, l, &kind)) {
+    uint64_t size = dkImageLayoutGetSize(l);
+    if (!vp || !size || off >= h->size || size > h->size - off ||
+        !carrier_image(img, l, &kind)) {
         return false;
     }
     bool failed = false;
     __atomic_store_n(&h->vraw, 1, __ATOMIC_RELEASE); /* later runs map at once */
-    if (o2n_nvn_vpool_ensure(slot, off, dkImageLayoutGetSize(l))) {
+    if (o2n_nvn_vpool_ensure(slot, off, size)) {
         return false;
     }
-    uint64_t gpu = tex_gpu(slot, h, vp, off, dkImageLayoutGetSize(l), kind, &failed);
+    uint64_t gpu = tex_gpu(slot, h, vp, off, size, kind, &failed);
     if (failed && g_nvn_vp_rekind == 3) {
         return false; /* the self-test: it is the verdict (a game's texture stays) */
     }

@@ -20,7 +20,38 @@
 #include <stdint.h>
 
 #include "o2n/cpuload.h"
+#include "o2n/lockspin.h"
 #include "o2n/membudget.h"
+
+/* Call only on mapped game words. ArbitrateLock never acquires a free
+   word: a changed value returns success to the SDK retry loop. Unlock
+   releases only our exact handle. A racing waiter defeats the CAS. */
+static inline bool o2n_gate_lock_changed(const uint32_t *word, uint32_t owner)
+{
+    return word && !((uintptr_t)word & 3) && owner && !(owner & O2N_LOCK_WAIT_BIT) &&
+           __atomic_load_n(word, __ATOMIC_ACQUIRE) != (owner | O2N_LOCK_WAIT_BIT);
+}
+
+static inline bool o2n_gate_unlock_fast(uint32_t *word, uint32_t self)
+{
+    return word && !((uintptr_t)word & 3) && self && !(self & O2N_LOCK_WAIT_BIT) &&
+           __atomic_compare_exchange_n(word, &self, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+/* No user word proves a wake queue empty. Only reject a comparison
+   which already fails. Leave decrement, wide waits and plain wakes alone. */
+static inline bool o2n_gate_address_mismatch(const uint32_t *word, bool signal,
+                                             uint32_t type, uint32_t value)
+{
+    if (!word || ((uintptr_t)word & 3)) {
+        return false;
+    }
+    if (!signal && type == 0) {
+        return (int32_t)__atomic_load_n(word, __ATOMIC_ACQUIRE) >= (int32_t)value;
+    }
+    return (signal ? type == 1 || type == 2 : type == 2) &&
+           __atomic_load_n(word, __ATOMIC_ACQUIRE) != value;
+}
 
 #define O2N_GATE_MAX_MODULES 16
 #define O2N_GATE_MAX_HIDDEN (O2N_GATE_MAX_MODULES + 3)
@@ -75,7 +106,7 @@ typedef struct {
     int main_prio; /* its main thread's priority (NPDM) */
     bool core3;    /* fourth_core on: the game's core 3 is the console's core 3 */
     bool service3; /* fourth_core on or service: the graphics service thread
-                      prefers the console's core 3 (gfx_service.c) */
+                      uses core 3, exclusively in service mode (gfx_service.c) */
 
     /* Layout. */
     O2nGateModule modules[O2N_GATE_MAX_MODULES];
@@ -128,6 +159,7 @@ typedef struct {
     uint64_t svc_calls;
     uint64_t svc_by_num[0x100];
     uint64_t threads_created;
+    uint64_t fast_lock, fast_unlock, fast_wait, fast_signal;
     /* The lock spin (game.ini lock_spin, o2n/lockspin.h): the lock waits it
        checked, those that found the lock freed (no kernel wait), those that
        found another owner (the kernel handed the lock to a thread that

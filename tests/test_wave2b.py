@@ -1,0 +1,154 @@
+"""Wave 2B translator scheduling, tuning, and desktop asset workflow."""
+
+import os
+from pathlib import Path
+import struct
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from test_bntx_trim import BIG, fixture, romfs
+from test_shader_perf import engine, module, sb
+
+
+class Wave2B(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_metrics(self):
+        path = self.root / "sample.dksh"
+        ops = struct.pack("<4Q", 1 << 32, 0xc038000000070000, 0x5c10000000000000, 0x50b0000000070f00)
+        data = bytearray(module("vs", bytes(80) + ops + ops, scratch=64))
+        struct.pack_into("<2I", data, 36, 112, 32)
+        path.write_bytes(data)
+        self.assertEqual(sb.dksh_metrics(path), sb.Metrics(64, 64, 2, 1, 1, 8))
+        path.write_bytes(data[:-1])
+        with self.assertRaises(ValueError):
+            sb.dksh_metrics(path)
+
+    def test_guards_and_ties(self):
+        base = sb.Metrics(0, 32, 100, 6, 4, 60)
+        variants = {"baseline": base, "tie": base, "spill": base._replace(scratch=1, warps=64),
+                    "licm": base._replace(warps=28, instructions=50)}
+        self.assertEqual(sb.tune_winner(variants), "baseline")
+        self.assertEqual(sb.tune_winner({"baseline": base._replace(scratch=128),
+                                         "both": base._replace(warps=28, instructions=101)}), "baseline")
+        variants["c1-fold"] = base._replace(instructions=90)
+        variants["better"] = variants["c1-fold"]._replace(waits=1)
+        self.assertEqual(sb.tune_winner(variants), "better")
+
+    def test_links_and_cache(self):
+        opts = SimpleNamespace(extract=self.root, rows={}, j=1)
+        rows = {"v": ("vs",), "a": ("ps", "a", 0, 0, 80), "b": ("ps", "b", 0, 0, 80)}
+        opts.rows = rows
+        (self.root / "parts").mkdir()
+        for name, index in (("a", 0), ("b", 31)):
+            data = bytearray(80)
+            data[24 + index] = 1
+            (self.root / "parts" / name).write_bytes(data)
+        table = self.root / "programs.tsv"
+        self.assertEqual(sb.linked_outputs(opts, rows), {})
+        links = "vs hs ds gs ps\nv - - - a\nv - - - b\n"
+        table.write_text(links)
+        opts.vs_masks = sb.linked_outputs(opts, rows)
+        self.assertEqual(opts.vs_masks, {"v": 0x80000001})
+        with patch.object(sb, "base_translator_identity", return_value={"xlate": "original"}):
+            stamp = sb.translator_identity(opts)
+            opts.j = 8
+            self.assertEqual(sb.translator_identity(opts), stamp)
+            opts.vs_masks = {}
+            self.assertNotEqual(sb.translator_identity(opts), stamp)
+        for suffix in ("v - - gs a", "v hs ds - a", "v - - - missing", "v - - - -", "v - - - b xfb"):
+            table.write_text(links + suffix)
+            self.assertEqual(sb.linked_outputs(opts, rows), {})
+
+    def test_pool_lifetime(self):
+        with sb.BuildPool(2) as pool:
+            w = pool.translators_for(["x"], 1)[0]
+            self.assertIs(w, pool.translators_for(["x"], 2)[0])
+            self.assertIsNot(w, pool.translators_for(["x", "--licm"], 1)[0])
+            pool.uam[1] = compiler = Mock()
+        compiler.close.assert_called_once()
+
+    def test_hot_list_and_winning_bindings(self):
+        opts = SimpleNamespace(work=self.root, hot_list=self.root / "hot", host_answers={},
+                               c1_fold=False, licm=False)
+        opts.hot_list.write_text("a 12\n")
+        (self.root / "dksh").mkdir()
+        (self.root / "dksh/a.dksh").write_bytes(module("cs", struct.pack("<4Q", 0, 1, 2, 3)))
+        jobs = [dict(key=k, stage="cs", c1="x") for k in ("a", "b")]
+        calls = []
+
+        def variant(_, subset, *args, tuning, scores):
+            self.assertEqual([j["key"] for j in subset], ["a"])
+            calls.append(tuning)
+            scores["a"][tuning] = scores["a"]["baseline"]._replace(instructions=1 if tuning == "licm" else 2)
+            for sub, name in (("glsl", "a.json"), ("dksh", "a.dksh")):
+                path = self.root / ("tune-" + tuning) / sub / name
+                path.parent.mkdir(parents=True)
+                path.write_text(tuning)
+
+        with patch.object(sb, "second_version", variant), patch.object(sb, "read_json", return_value={
+                "ubo_table_candidate": True}):
+            self.assertEqual(sb.tune_shaders(opts, jobs, {"a": (0,)}, {}, set()), {"a": "licm"})
+        self.assertEqual(calls, ["no-conditional-hoist", "compute-cbuf-opt", "c1-fold", "licm"])
+        for name in ("a.json", "a.dksh"):
+            self.assertEqual((self.root / "tuned" / name).read_text(), "licm")
+
+    def test_audit(self):
+        for name in ("A.bntx", "B.BNTX.ZST", "C.bfres.zst", "D.ucas", "audio.bfsar",
+                     "UI.bntx", "Font.bntx", "Bustup.bntx", "LUT.bntx", "unrelated.mp4"):
+            with (self.root / name).open("wb") as f:
+                f.truncate(engine.MIB)
+        before = sorted(self.root.iterdir())
+        with patch.object(engine, "asset_root", return_value=self.root), patch.object(engine, "emit"):
+            result = engine.COMMANDS["audit-assets"](["game"])
+        self.assertEqual(sorted(self.root.iterdir()), before)
+        self.assertEqual(result, dict(total_mib=9, candidate_count=5, protected_count=4,
+                                      audio_mib=1, estimated_savings_mib=1))
+
+    def test_verified_overlay_and_failed_rerun(self):
+        root = self.root / "romfs"
+        root.mkdir()
+        raw = fixture(b"Ounc", (BIG,))
+        (root / "scene.bntx").write_bytes(raw)
+        for name in ("UI", "Font", "Bustup", "LUT"):
+            (root / (name + ".bntx")).write_bytes(b"excluded")
+        work = str(self.root / "work")
+        with patch.object(engine, "asset_root", return_value=str(root)), patch.object(engine, "emit"), \
+                patch.object(engine, "job_dir", return_value=work):
+            args = ["game", "--max-size", "256"]
+            result = engine.COMMANDS["slim-assets"](args)
+            self.assertEqual(result["count"], 1)
+            self.assertGreater(result["saved_mib"], 0)
+            self.assertEqual((root / "scene.bntx").read_bytes(), raw)
+            (root / "bad.bntx").write_bytes(b"bad")
+            with self.assertRaises(engine.Failure):
+                engine.cmd_slim_assets(args)
+            self.assertEqual(engine.asset_override("game", root), result["override"])
+            self.assertIsNone(engine.asset_override("game", self.root))
+            original = romfs.packed_image
+
+            def push(card, command, work_dir):
+                self.assertEqual(command, ["profile", "--pack-romfs"])
+                with romfs.packed_image(root, self.root / "image") as manifest:
+                    return manifest.id
+
+            sd = SimpleNamespace(cmd_push_romfs=push, o2n_romfs_pack=romfs)
+            stamp = [str(root), os.path.basename(result["override"])]
+            self.assertTrue(engine.push_asset_image(sd, None, "profile", "game", [], stamp))
+            self.assertIs(romfs.packed_image, original)
+            (root / "scene.bntx").write_bytes(b"new dump")
+            with self.assertRaises(engine.Failure):
+                engine.push_asset_image(sd, None, "profile", "game", [], stamp)
+
+    def test_encoder_and_size_validation(self):
+        for name in ("auto", "nvenc", "qsv", "amf", "off"):
+            self.assertEqual(engine.movie_encoder_args(name), ["--hwaccel", name])
+        with self.assertRaises(engine.Failure):
+            engine.movie_encoder_args("unknown")
+        with self.assertRaises(engine.Failure):
+            engine.cmd_slim_assets(["game", "--max-size", "2048"])
