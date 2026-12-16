@@ -42,6 +42,8 @@ Both games were tested on Switch 1 with `v0.1.5` (build `152ac25fb0ddeede`).
 
 ### Fire Emblem: Fortune's Weave
 
+You can try running Fire Emblem: Fortune's Weave on the switch 1:https://drive.google.com/drive/folders/13AC3CY-ghNJZP116cYLtf7-5cqfsZRiJ?usp=drive_link
+
 The game ran stably at `960x540` with `audiopool:192`. Free RAM dipped
 to about 285 MiB. Smart barriers saved about 15.9 barriers per frame.
 
@@ -56,6 +58,8 @@ per measurement window. They eliminated the depth stalls at `256x256`
 (5.85 ms) and when scaling `960x540` to `1280x720` (1.88 ms).
 
 ### Persona 3 Reload (update 262144)
+
+You can try running Persona 3 Reload on the switch 1:https://drive.google.com/drive/folders/1vAOB515nKuBkz3m0G-56KiwzHetPwVNN?usp=sharing
 
 Gameplay ran for 4,756+ continuous frames with no crashes or failed pool
 mappings using `texpool:640` and `output:720`. Smart barriers saved 38–48
@@ -72,9 +76,7 @@ spills in the optimized shaders.
 
 You can try running Fire Emblem: Fortune's Weave on the switch 1:https://drive.google.com/drive/folders/13AC3CY-ghNJZP116cYLtf7-5cqfsZRiJ?usp=drive_link
 
-Algorithm : MD5
 
-Hash      : 56909BB289AB5237A21241470E3A0293
 
 The profile in `games/fire-emblem-fortune-s-weave/` targets Update 1.1.1.
 Use ExeFS and RomFS from your own dump. The audio pool defaults to
