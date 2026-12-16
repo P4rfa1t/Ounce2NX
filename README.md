@@ -1,182 +1,194 @@
 # Ounce2NX
 
-Ounce2NX runs Switch 2 games natively on a Switch 1, from your own game
-dumps. Each game gets its own installable NSP.
+Ounce2NX runs AArch64 code from your own Switch 2 game dumps natively on a
+Switch 1. The PC tools convert shaders offline, re-encode video as needed
+and build a separate installable NSP wrapper for each game.
 
-The game's code runs directly on the Switch 1. Ounce2NX fills in what the
-Switch 1 is missing and converts the game's shaders for its GPU.
+**[P4rfa1t/Ounce2NX](https://github.com/P4rfa1t/Ounce2NX) · v0.1.5-r2**
+builds on upstream `v0.1.5` with graphics, memory, shader and usability
+improvements tested on Switch 1 hardware. Both the desktop app and the
+Switch Settings app have full English and Simplified Chinese interfaces.
 
-## Games (work in progress)
+Ounce2NX 可在 Switch 1 上原生运行你自行转储的 Switch 2 游戏的 AArch64 代码。
+电脑端可离线转换着色器、按需转码视频，并为每款游戏生成独立的 NSP 安装包。
+本分支基于上游 `v0.1.5`，在 Switch 1 实机上验证了图形、内存、着色器和易用性改进。
+电脑端和 Switch 设置应用均完整支持简体中文和英文。
 
-- Pokopia
-- Mario Tennis Fever
-- Fast Fusion
-- Fire Emblem: Fortune's Weave (this fork, experimental)
-- Persona 3 Reload (this fork, experimental)
-- Donkey Kong Bananza (experimental, needs overclocking)
+[Quick start / 快速上手](#getting-started-windows-linux--switch) ·
+[Releases / 下载](https://github.com/P4rfa1t/Ounce2NX/releases) ·
+[Issues / 反馈问题](https://github.com/P4rfa1t/Ounce2NX/issues)
 
-The desktop app shows experimental games. To hide them, set
-**Settings** > **Experimental** to **Hidden**.
+## Games
+
+| Profile group | Games |
+| --- | --- |
+| **Upstream profiles** | Pokopia, Mario Tennis Fever, Fast Fusion, Donkey Kong Bananza (experimental, needs overclocking) |
+| **This fork (hardware-tested)** | [Fire Emblem: Fortune's Weave](#fire-emblem-fortunes-weave-update-111) (Update 1.1.1), [Persona 3 Reload](#persona-3-reload-update-262144) (Update 262144) |
+| **This fork (early / experimental profiles)** | Orbitals, PRAGMATA, Splatoon Raiders, The Legend of Zelda: Ocarina of Time |
+
+The desktop app shows experimental profiles by default. To hide them, choose
+**Settings > Experimental > Hidden**.
+
+实机测试结果仅适用于下列版本和测试场景。早期实验配置仍在开发中，可在电脑端的设置中隐藏。
 
 ## Fork highlights
 
-- **Faster copies.** Hardware self-tests gate the 2D fast paths and
-  inline 3D depth copies. Depth copies keep Zcull coherent even when scaling.
+- **Faster GPU copies.** Boot self-tests enable 2D SrcCopy for `0x25`,
+  `0x38`, `0x01` and `0x05` and gate inline 3D fullscreen depth copies
+  and nearest-neighbor blits for `0x34` (`ZF32`). Zcull stays coherent at
+  `1:1`, `1/2` and `3/4`. Eligible standalone `0x29` → `0x3f` 2D blits
+  bypass the copy engine (CE).
 - **Fewer GPU waits.** `gpu_target_barrier = smart` skips redundant
-  render-target barriers. `O2nNvnWindowPins` pins pool ranges without locks.
-- **Local shader preparation.** After translation, `o2n_shbuild.py` runs
-  the game's `prepare_shaders.py` automatically for unresolved swaps.
-  It generates optimized replacements deterministically from your own dump.
-  The repository contains no copyrighted game shader source. Missing
-  optional `@<option>` swaps warn and skip unless you use `--strict-swaps`.
-- **Settings protection.** This fork mirrors extended options from
-  `settings.ini` to `settings.ext.ini`. They survive a save in the official
-  or a third-party `Ounce2NX.nro`. Examples include `vibration = half`,
-  `low` or `soft`, `upscaling = catrom_sharp`, `texture_size = 256` or `128`,
-  and `aa:fxaa_console`. We recommend this fork's bundled
-  `/switch/ounce2nx/Ounce2NX.nro`.
+  render-target barriers. `O2nNvnWindowPins` pins pool ranges without
+  locks to avoid contention during lookups.
+- **Local shader preparation.** After translation, `o2n_shbuild.py`
+  automatically runs the game's `prepare_shaders.py` with
+  `--out <work_dir>/custom_shaders` for unresolved swaps. It generates
+  replacements deterministically from your dump. Git contains no copyrighted
+  game shader source. Missing optional `@<option>` swaps produce a warning
+  and are skipped unless you pass `--strict-swaps`. Missing unconditional
+  swaps always fail the build.
+- **Settings protection.** The fork mirrors extended options from
+  `settings.ini` to `settings.ext.ini` so they survive a save with an
+  official or third-party `Ounce2NX.nro`. These include `vibration = half`,
+  `low` or `soft`, `upscaling = catrom_sharp`, `texture_size = 256` or
+  `128`, and `aa:fxaa_console`.
+- **Image quality and HD Rumble.** Choose 5-Tap Catmull-Rom or its Sharp
+  variant (`catrom_sharp`), FSR 1 (EASU-only), FXAA 3.11 Console
+  (`aa:fxaa_console`), SMAA 1x or SMAA 1x Fast. Fitted Soft HD Rumble uses
+  `vibration = soft`.
+- **Memory savings.** The runtime allocates physical backing on demand
+  and uses LZ4 compression on the CPU to reclaim RAM. The desktop app
+  can trim BNTX texture mip levels offline.
 
 ## Switch 1 hardware results
 
-Both games were tested on Switch 1 with `v0.1.5` (build `152ac25fb0ddeede`).
+The Switch 1 results reported for [v0.1.5-r2](CHANGELOG.md#015-r2)
+were measured with runtime `v0.1.5` (build `152ac25fb0ddeede`). Results depend on
+the scene and clock speeds.
 
-### Fire Emblem: Fortune's Weave
+| Game | Observed gameplay | Redundant barriers skipped per frame |
+| --- | --- | --- |
+| Fire Emblem: Fortune's Weave | Stable at `960x540` with `audiopool:192`. Minimum free RAM was about 285 MiB. | 15.9 on average |
+| Persona 3 Reload | Near 30 FPS over 4,756+ continuous frames with `texpool:640` and `output:720`. No crashes or failed pool mappings. | 38–48 |
 
-You can try running Fire Emblem: Fortune's Weave on the switch 1:https://drive.google.com/drive/folders/13AC3CY-ghNJZP116cYLtf7-5cqfsZRiJ?usp=drive_link
+- **Fire Emblem** passed all five copy self-tests. CE copies fell from
+  3,318 to 846 per measurement window (about 75% fewer). The fast paths
+  eliminated the measured depth stalls at `256x256` (5.85 ms) and when
+  scaling `960x540` to `1280x720` (1.88 ms).
+- **Persona 3 Reload** typically rendered at `992x558` to `1184x666`,
+  reaching `1280x720` in lighter scenes. The configured floor was
+  `864x486`. The test used `catrom_sharp`, `aa:fxaa_console` and
+  `vibration = soft`.
 
-The game ran stably at `960x540` with `audiopool:192`. Free RAM dipped
-to about 285 MiB. Smart barriers saved about 15.9 barriers per frame.
+以下为推荐配置，部分选项与默认值不同。日常游玩建议关闭诊断，测试性能时再开启。
 
-All five copy self-tests passed on hardware. Four tested 2D SrcCopy
-(`0x25`, `0x38`, `0x01` and `0x05`). The fifth tested inline 3D fullscreen
-depth copies and nearest-neighbor blits for `0x34`. Zcull stayed coherent
-at `1:1`, `1/2` and `3/4`.
+## Fire Emblem: Fortune's Weave (Update 1.1.1)
 
-Standalone `0x29` → `0x3f` 2D blits also bypass the copy engine (CE).
-Together, the fast paths cut CE copies by about 75%, from 3,318 to 846
-per measurement window. They eliminated the depth stalls at `256x256`
-(5.85 ms) and when scaling `960x540` to `1280x720` (1.88 ms).
+You can try running Fire Emblem: Fortune's Weave on the switch 1: https://drive.google.com/drive/folders/13AC3CY-ghNJZP116cYLtf7-5cqfsZRiJ?usp=drive_link
 
-### Persona 3 Reload (update 262144)
+Use [the Fire Emblem profile](games/fire-emblem-fortune-s-weave/) with
+ExeFS and RomFS from your own Update 1.1.1 dump. Build the video overlay
+for re-encoded clips. The wrapper lets the game follow the console language.
 
-You can try running Persona 3 Reload on the switch 1:https://drive.google.com/drive/folders/1vAOB515nKuBkz3m0G-56KiwzHetPwVNN?usp=sharing
-
-Gameplay ran for 4,756+ continuous frames with no crashes or failed pool
-mappings using `texpool:640` and `output:720`. Smart barriers saved 38–48
-full GPU barriers per frame.
-
-Dynamic resolution ranged from a floor of `864x486` to `1280x720`.
-Gameplay stayed near 30 FPS, typically at `992x558` to `1184x666`, reaching
-`1280x720` in lighter scenes. The test used `catrom_sharp`, `aa:fxaa_console`
-and `vibration = soft` for HD Rumble. The game's `prepare_shaders.py`
-generated all 27 Wave 1 and Wave 2 shader swaps locally with no register
-spills in the optimized shaders.
-
-## Fire Emblem: Fortune's Weave (this fork)
-
-You can try running Fire Emblem: Fortune's Weave on the switch 1:https://drive.google.com/drive/folders/13AC3CY-ghNJZP116cYLtf7-5cqfsZRiJ?usp=drive_link
-
-
-
-The profile in `games/fire-emblem-fortune-s-weave/` targets Update 1.1.1.
-Use ExeFS and RomFS from your own dump. The audio pool defaults to
-250 MiB. The tested 192 MiB setting saves 58 MiB.
-
-### What it takes
-
-- **Memory.** Demand-paged physical allocations, partial GPU pools,
-  4K-to-720p render-target slimming and `texture_size = 256` reduce peak
-  memory. Finalized-pool reclaim protects backing data seen in later
-  pools. The runtime keeps NPOT textures at full resolution.
-- **Shaders.** The v13.2 `shaders.fix.pack` includes image-conversion
-  fixes and centered shadow filters. Its Performance option keeps
-  directional light, clustered dynamic lights and local probes and skips
-  point and spot shadow-map taps in deferred passes. Contact shadows can
-  be disabled independently. `gpu_bind_cache = on` reduces repeated GPU binds.
-  Recompile existing packs with the updated `o2n-uam` and refresh or remove
-  an older `shaders.fix.pack` so it cannot override the rebuilt modules.
-- **Resolution and graphics.** The live-resolution hook adjusts the 3D
-  scene between 640×360 and 960×540 before upscaling to 720p output.
-  Shadow-map and character-shadow atlas sizes can be set separately.
-- **Video and language.** The video overlay supplies re-encoded clips from
-  the dump. The NSP wrapper fills all supported language slots so the
-  game can follow the console language.
+- **Memory.** The 192 MiB audio pool saves 58 MiB over the 250 MiB default.
+  Partial GPU pools and smaller render targets reduce peak memory. The
+  runtime keeps non-power-of-two textures at full resolution.
+- **Shaders.** Rebuild with the fork's patched `o2n-uam` and let
+  `prepare_shaders.py` generate the replacements locally. When replacing
+  `shaders.pack`, update or remove any stale `shaders.fix.pack` on the SD
+  card. The runtime checks the fix pack first.
 
 ### Recommended settings
 
-| Setting | Value |
-| --- | --- |
-| Render resolution | `render = 960x540` |
-| Dynamic resolution | `dynamic = on` |
-| Lowest resolution | `dynamic_floor = 640x360` |
-| Upscaling | `upscaling = catrom_sharp` |
-| Anti-aliasing | `aa:fxaa_console` |
-| Audio pool | `audiopool:192` |
-| Texture size | `texture_size = 256` |
-| Frame rate limit | `fps_limit = 30` |
-| Shadow map | `shadow:768` |
-| Shadow and lighting | `spcf:perf` (Performance) |
-| Character shadows | `env:half` (1024) |
-| Contact shadows | `cshadow:off` |
-| Diagnostics | `diagnostics = off` for play, `on` for profiling |
-| Console clocks | `handheld_clocks = system` in desktop per-game settings when using external clock control. Use `retail` for the stock handheld performance request. Compare timings at matched measured clocks. |
+| Setting | Recommendation | Alternative |
+| --- | --- | --- |
+| Render and frame rate | `render = 960x540`, `fps_limit = 30` | |
+| Dynamic resolution | `dynamic = off` | `dynamic = on` with `dynamic_floor = 640x360` |
+| Upscaling and AA | `upscaling = catrom_sharp`, `aa:fxaa_console` | |
+| Textures and audio | `texture_size = 256`, `audiopool:192` | |
+| Shadow map | `shadow:256` | `shadow:768` |
+| Shadows and lighting | `spcf:ultra` (experimental) | `spcf:perf` |
+| Character shadows | `env:quarter` (512) | `env:half` (1024) |
+| G-buffer and environment lighting | `gbuf:fast`, `ibl:fast` | |
+| Ambient occlusion, temporal filter and contact shadows | `ao:off`, `temporal:off`, `cshadow:off` | |
+| Diagnostics | `diagnostics = off` for play | `diagnostics = on` for profiling |
+| Handheld clocks (desktop per-game settings) | `handheld_clocks = system` with external clock control | `handheld_clocks = retail` for stock handheld clocks |
 
-## Persona 3 Reload (this fork)
+## Persona 3 Reload (Update 262144)
 
-Use update 262144. The extractor reads Unreal PAK and IoStore archives
-using a local key file.
+You can try running Persona 3 Reload on the switch 1: https://drive.google.com/drive/folders/1vAOB515nKuBkz3m0G-56KiwzHetPwVNN?usp=sharing
+
+Use [the Persona 3 Reload profile](games/persona-3-reload/) with Update
+262144. Extract the Unreal PAK and IoStore archives using a local key file.
+Keep it outside the repository. After translation, `prepare_shaders.py`
+automatically generates all 27 Wave 1 and Wave 2 replacements. All 27
+compiled with the patched `o2n-uam` without register spills.
 
 ### Recommended settings
 
-| Setting | Value |
+| Setting | Recommendation |
 | --- | --- |
-| Render resolution | `render = 1280x720` |
-| Dynamic resolution | `dynamic = on` |
-| Lowest resolution | `dynamic_floor = 864x486` |
-| Frame rate limit | `fps_limit = 30` |
-| Texture pool | `texpool:640` |
-| Output | `output:720` |
+| Render, output and frame rate | `render = 1280x720`, `output:720`, `fps_limit = 30` |
+| Dynamic resolution | `dynamic = on`, `dynamic_floor = 864x486` |
+| Texture pool | `texpool:640` or `texpool:600` for extra RAM headroom |
+| Shadows and reflections | `shadow:1024`, `reflect:lite`, `contact:off` |
+| G-buffer and post-processing | `gbuffer:fast`, `post:fast` |
+| Translucency and ambient occlusion | `trans:fast`, `ao:fast` |
 | HD Rumble | `vibration = soft` |
-| Upscaling | `upscaling = catrom_sharp` |
-| Anti-aliasing | `aa:fxaa_console` |
+| Upscaling and AA | `upscaling = catrom_sharp`, `aa:fxaa_console` |
 | Diagnostics | `diagnostics = off` for play |
 
-## What you need
+## Getting started (Windows, Linux & Switch)
 
-- A Switch 1 with Atmosphère, signature patches and an NSP installer
-- Your own dump of the game: its `exefs` and `romfs` folders, or a `.nup`
-  file
-- Your console's keys (`prod.keys`)
-- A PC with x86-64 Linux or native Windows x64
-- A way to copy files to the SD card: an FTP app on the Switch, USB, or a
-  card reader
-- ffmpeg, if you want to re-encode a game's movies
+You need a Switch 1 with Atmosphère, signature patches and an NSP installer,
+your console's `prod.keys`, and your own game dump (`exefs` and `romfs`
+folders or a `.nup` file). Install FFmpeg on the PC for movie re-encoding.
 
-## Getting started on Linux
+### Downloads / 下载
 
-1. Download the package for your PC from [Releases](../../releases).
-  On Linux, make `Ounce2NX-x86_64.AppImage` executable with
-  `chmod +x Ounce2NX-x86_64.AppImage` and run it with
-  `./Ounce2NX-x86_64.AppImage`. On Windows, extract
-  `Ounce2NX-windows-x86_64.zip` and open `bin\ounce2nx-gui.exe`.
+Choose your PC package from [Releases](https://github.com/P4rfa1t/Ounce2NX/releases).
+Both desktop packages include the toolkit.
 
-2. In **Setup**, choose your keys file.
-3. In **Console**, choose how to reach the SD card and test the connection.
-4. In **Games**, open your game and follow its steps: choose the dump,
-  build the title, build the shader pack and the movie pack, copy
-  everything to the console.
-5. On the Switch, install `/switch/ounce2nx/install/<Name>.nsp` with your
-  NSP installer. Then start the game from the home screen.
+| Platform | Release asset | How to use it |
+| --- | --- | --- |
+| Windows x64 | `Ounce2NX-windows-x86_64.zip` | Extract to an ASCII-only path and run `bin\ounce2nx-gui.exe`. |
+| Linux x86-64 | `Ounce2NX-x86_64.AppImage` | Run `chmod +x Ounce2NX-x86_64.AppImage`, then `./Ounce2NX-x86_64.AppImage`. |
+| Switch Settings app | `Ounce2NX.nro` | Copy this standalone app directly to `/switch/ounce2nx/Ounce2NX.nro` on the SD card. It automatically maintains `settings.ext.ini`. |
+| Prebuilt command-line toolkits | `ounce2nx-toolkit-windows-x86_64.zip`, `ounce2nx-toolkit-linux-x86_64.zip` | See the [command-line guide](docs/usage.md). |
+| Source and checksums | `hacbrewpack-source-<commit>.zip`, `SHA256SUMS` | Get the bundled packer's source or verify the downloaded files. |
 
-You can change each game's settings in the **Ounce2NX** app in the homebrew
-menu.
+### First launch / 首次运行
 
-Both apps detect the system language and support English and Simplified
-Chinese. To choose a language yourself, use **Settings** on the desktop or
-**System** in the homebrew app, then restart the app.
+1. In **Setup**, select your `prod.keys` file.
+2. In **Console**, choose FTP, USB or an SD card reader and test the connection.
+3. In **Games**, select the profile and dump. Build the NSP, shader pack
+  and any required movie pack.
+4. Copy the prepared files to the console. For manual transfers, follow
+  [Copying by hand](docs/usage.md#copying-by-hand).
+5. On Switch, install `/switch/ounce2nx/install/<Name>.nsp`.
+6. Open `/switch/ounce2nx/Ounce2NX.nro` from the homebrew menu to adjust
+  per-game settings. Launch the game from the HOME Menu.
 
-To copy the files yourself, see
-[docs/usage.md](docs/usage.md#copying-by-hand).
+Both apps detect the system language. To switch between English and
+Simplified Chinese, choose **Settings** on the desktop or **System** in
+the Switch app, then restart the app.
+
+Windows 用户请将压缩包解压到纯英文路径。电脑端先在 **Setup** 选择自己的
+`prod.keys`，再到 **Console** 测试连接。在 **Games** 选择游戏和转储文件，
+生成 NSP、着色器包及所需的视频包，然后复制到主机。安装 NSP 后，从自制软件菜单
+打开 `/switch/ounce2nx/Ounce2NX.nro` 调整游戏设置，再从 HOME 菜单启动游戏。
+两端均可切换简体中文和英文，重启应用后生效。
+
+### Moving a game between your own Switches / 换机
+
+Copy the entire `/switch/ounce2nx/games/<game-folder>/` directory,
+including `game.ini`, `shaders.pack`, all split parts, the matching
+`shaders.fix.pack` if present, `settings.ini` and `settings.ext.ini`.
+Copy the Settings app and install the matching NSP on the destination Switch.
+
+换机时请完整复制游戏目录，保留所有着色器分包、配套的 `shaders.fix.pack`
+和两份设置文件。将设置应用复制到新主机，并安装对应的 NSP。
 
 ## Windows (WSL2)
 
@@ -195,15 +207,18 @@ source on Windows. You can also run the Linux AppImage there.
   Reading from `/mnt/c` is slow.
 - USB copying is tested on Linux, not in WSL2.
 
-## Reporting bugs
+## Reporting bugs / 反馈问题
 
 [Open an issue](https://github.com/P4rfa1t/Ounce2NX/issues) with the game
-version, steps to reproduce and `/switch/ounce2nx/games/<game-folder>/logs/last.log`.
+version and steps to reproduce. Always attach
+`/switch/ounce2nx/games/<game-folder>/logs/last.log` from the affected run.
 For performance reports, set `diagnostics = on` before reproducing the issue.
-Include save data if needed to reach a specific scene or reproduce a crash.
+Attach save data if needed to reach a specific scene or reproduce a crash.
 
-请在上方链接提交问题，附上游戏版本、复现步骤和 `last.log`。反馈性能问题时，请先开启
-`diagnostics = on` 再复现。如需特定存档才能进入相关场景或复现崩溃，请一并附上。
+请在 [Issues](https://github.com/P4rfa1t/Ounce2NX/issues) 中注明游戏版本和复现步骤，
+并务必附上本次运行的 `/switch/ounce2nx/games/<game-folder>/logs/last.log`。
+反馈性能问题时，请先设置 `diagnostics = on` 再复现。如需特定存档才能进入相关场景
+或复现崩溃，请一并附上存档。
 
 ## Building from source
 
