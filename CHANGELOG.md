@@ -3,6 +3,33 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## 0.1.5-r2
+
+### New
+
+- Inline 3D fullscreen depth copy and nearest-neighbor scaling shader for `ZF32`
+  (`0x34`) depth textures with Zcull coherence across 1:1, 1/2 and 3/4 ratios
+  (boot self-test gated).
+- Dual-file fork settings protection (`settings.ini` + `settings.ext.ini`) so
+  saving with an official or third-party `Ounce2NX.nro` does not reset
+  fork-extended vibration, upscaler, texture size or AA options.
+- Deterministic local shader preparation (`prepare_shaders.py`) for Persona 3
+  Reload (27/27 zero-spill swaps) and automatic post-translation execution in
+  `o2n_shbuild.py`, with graceful warning/skip for missing optional `@option`
+  swaps unless `--strict-swaps` is passed.
+
+### Improved
+
+- Bypass Copy Engine handoffs for eligible standalone 2D color format-converting
+  blits (`RGBA16F -> R11G11B10F`) and accept base views with zero counts and
+  linear/sRGB `RGBA8` aliases.
+- Enable `gpu_target_barrier = smart` in Fire Emblem: Fortune's Weave and
+  Persona 3 Reload profiles, deduplicate missing vertex buffer warnings and trim
+  replay CPU checks.
+- Wire Persona 3 Reload Wave 2 zero-spill shader swaps (`reflect:lite`,
+  `contact:off`, `gbuffer:fast`) and update `README.md` with verified `v0.1.5`
+  Switch 1 results.
+
 ## 0.1.5-r1
 
 ### New
