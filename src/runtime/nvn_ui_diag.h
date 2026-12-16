@@ -56,6 +56,13 @@ static inline bool o2n_ui_probe(bool diagnostics, uint64_t present)
     return diagnostics && o2n_ui_capture(present);
 }
 
+/* Sample recovery after a black capture without repeating the control draw. */
+static inline bool o2n_ui_followup(uint64_t trigger, uint64_t present)
+{
+    uint64_t elapsed = present - trigger;
+    return present > trigger && (elapsed == 30 || elapsed == 90 || elapsed == 180);
+}
+
 /* The first writer sample is the center. Keep the remaining 4x4 cell centers. */
 static inline DkImageRect o2n_ui_point(DkImageRect area, unsigned i)
 {

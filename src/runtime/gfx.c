@@ -1028,6 +1028,23 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     {"_ZN2nn4chat3gsv19CloseVirtualDisplayEPNS1_18VirtualDisplayTypeE",
      FN(o2n_s2_chat_display_close)},
 
+    {"_ZN2nn5audio29GetDefaultVirtualOutputDeviceEPNS0_15AudioDeviceNameE",
+     FN(o2n_s2_audio_default_device)},
+    {"_ZN2nn5audio24ListVirtualOutputDevicesEPNS0_15AudioDeviceNameEi",
+     FN(o2n_s2_audio_list_devices)},
+#define O2N_STREAM "_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeE"
+#define O2N_EVENT "PNS_2os11SystemEventE"
+#define O2N_FORMAT "PvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi"
+#define O2N_FLAGS "NS_4util10BitFlagSetILi32ENS0_16OutputStreamFlagEEE"
+    {O2N_STREAM O2N_FORMAT, FN(o2n_s2_audio_open_stream)},
+    {O2N_STREAM O2N_FORMAT O2N_FLAGS, FN(o2n_s2_audio_open_stream)},
+    {O2N_STREAM O2N_EVENT O2N_FORMAT "i", FN(o2n_s2_audio_open_stream)},
+    {O2N_STREAM O2N_EVENT O2N_FORMAT "i" O2N_FLAGS, FN(o2n_s2_audio_open_stream)},
+#undef O2N_FLAGS
+#undef O2N_FORMAT
+#undef O2N_EVENT
+#undef O2N_STREAM
+
     /* Switch 2 SDK features with no Switch 1 service (s2only.c): no GameShare
        guest, no Joy-Con 2 mouse sensor. Unhooked, their SDK code waits forever
        in sm for a service that is never registered, or sends hid commands

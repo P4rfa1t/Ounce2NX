@@ -363,7 +363,7 @@ static void snap_thread(Snap *s, bool details)
     s->rc = svcGetThreadContext3(&ctx, s->handle);
     if (R_SUCCEEDED(s->rc)) {
         s->pc = ctx.pc.x;
-        if (!details && s->pc >= 12 && !(s->pc & 3) && o2n_gate_readable(s->pc - 12, 28)) {
+        if (!details && s->pc >= 24 && !(s->pc & 3) && o2n_gate_readable(s->pc - 24, 48)) {
             unsigned src;
             int rn = o2n_stall_swap((const uint32_t *)(uintptr_t)s->pc, &src);
             if (rn >= 0 && ctx.cpu_gprs[src].w == 1) {
@@ -1857,18 +1857,46 @@ void o2n_stall_gap_tick(void)
     gap_sample(g_gap_no, ms, f - g_base_frames);
 }
 
+/* Reuse the five existing post-copy samples. A gap breaks the streak.
+   This heuristic only requests backtraces, never changes scheduling. */
+static uint64_t g_still_since, g_screen_tick;
+
+void o2n_stall_screen(uint64_t present, uint32_t hash)
+{
+    static uint64_t last;
+    static uint32_t previous_hash;
+    uint64_t now = armGetSystemTick();
+    if (!last || last + 1 != present || hash != previous_hash) {
+        __atomic_store_n(&g_still_since, now, __ATOMIC_RELEASE);
+    }
+    previous_hash = hash;
+    last = present;
+    __atomic_store_n(&g_screen_tick, now, __ATOMIC_RELEASE);
+}
+
 /* Presents can continue while loading workers spin. Use the supervisor's
-   existing five-second tick for four intervals, with no per-frame cost.
+   five-second tick and retain CPU history by thread handle.
    Only pause the two hottest qualifying workers and never dump memory. */
 static void busy_workers(uint32_t frames)
 {
-    typedef struct { Handle h; u64 ticks; } Usage;
+    typedef struct { Handle h; u64 ticks, hot; } Usage;
     static Usage prev[O2N_GATE_MAX_THREADS];
     static uint32_t count, rounds;
-    if (rounds >= 5 || !frames) {
+    static bool peers;
+    static u64 last;
+    u64 now = armGetSystemTick();
+    u64 elapsed = last ? armTicksToNs(now - last) : 0;
+    last = now;
+    u64 sample = __atomic_load_n(&g_screen_tick, __ATOMIC_ACQUIRE);
+    u64 since = __atomic_load_n(&g_still_since, __ATOMIC_ACQUIRE);
+    u64 still = sample && sample >= since && now >= sample &&
+                armTicksToNs(now - sample) < 1000000000ull ? armTicksToNs(sample - since) : 0;
+    if (!frames || (rounds >= 5 && (peers || !still))) {
+        count = 0;
         return;
     }
     rounds++;
+    bool report_busy = false;
     uint32_t handles[O2N_GATE_MAX_THREADS];
     uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
     static Usage next[O2N_GATE_MAX_THREADS];
@@ -1880,18 +1908,21 @@ static void busy_workers(uint32_t frames)
         if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, h, UINT64_MAX))) {
             continue;
         }
-        next[used++] = (Usage){h, ticks};
+        next[used++] = (Usage){h, ticks, 0};
         for (uint32_t j = 0; j < count; j++) {
             if (prev[j].h != h || ticks <= prev[j].ticks) {
                 continue;
             }
             u64 delta = ticks - prev[j].ticks;
-            if (armTicksToNs(delta) / frames >= 20000000 && delta > top[1].ticks) {
+            u64 hot = o2n_stall_busy_ns(prev[j].hot, armTicksToNs(delta), elapsed);
+            next[used - 1].hot = hot;
+            report_busy |= o2n_stall_static_busy(hot, still);
+            if ((hot || armTicksToNs(delta) / frames >= 20000000) && delta > top[1].ticks) {
                 unsigned k = delta > top[0].ticks ? 0 : 1;
                 if (!k) {
                     top[1] = top[0];
                 }
-                top[k] = (Usage){h, delta};
+                top[k] = (Usage){h, delta, hot};
             }
             break;
         }
@@ -1899,6 +1930,10 @@ static void busy_workers(uint32_t frames)
     memcpy(prev, next, used * sizeof(*prev));
     count = used;
     static uint64_t previous;
+    if (rounds > 5 && !report_busy) {
+        previous = 0;
+        return;
+    }
     uint64_t swap[2] = {0};
     for (unsigned i = 0; i < 2 && top[i].h; i++) {
         Snap *s = &g_snaps[i];
@@ -1908,11 +1943,15 @@ static void busy_workers(uint32_t frames)
         o2n_pause_unlock();
         log_snap(s, "busy worker");
         swap[i] = s->swap;
+        O2N_INFO("stall: worker %lu exchange 0x%lx hot %lu ms, screen stable %lu ms",
+                 (unsigned long)s->tid, (unsigned long)s->swap,
+                 (unsigned long)(top[i].hot / 1000000), (unsigned long)(still / 1000000));
     }
     /* Frames can advance independently of a loading job. Only give up
        both cores together after two consecutive intervals at the same
        exchange address. Never write the lock or change thread priorities. */
-    if (o2n_stall_shared_swap(swap[0], swap[1], previous)) {
+    bool shared = o2n_stall_shared_swap(swap[0], swap[1], previous);
+    if (shared) {
         unsigned paused = 0;
         o2n_pause_lock();
         for (unsigned i = 0; i < 2; i++) {
@@ -1931,18 +1970,17 @@ static void busy_workers(uint32_t frames)
         o2n_pause_unlock();
         O2N_INFO("stall: shared exchange at 0x%lx, worker relief mask %u",
                  (unsigned long)swap[0], paused);
-        static bool peers;
-        if (!peers) {
-            peers = true;
-            for (uint32_t i = 0; i < n; i++) {
-                Snap *s = &g_snaps[2];
-                s->handle = handles[i];
-                o2n_pause_lock();
-                snap_thread(s, false);
-                o2n_pause_unlock();
-                log_snap(s, "exchange peer");
-                o2n_logfile_pump();
-            }
+    }
+    if (!peers && (shared || report_busy)) {
+        peers = true;
+        for (uint32_t i = 0; i < n; i++) {
+            Snap *s = &g_snaps[2];
+            s->handle = handles[i];
+            o2n_pause_lock();
+            snap_thread(s, false);
+            o2n_pause_unlock();
+            log_snap(s, shared ? "exchange peer" : "static screen peer");
+            o2n_logfile_pump();
         }
     }
     previous = swap[0] == swap[1] ? swap[0] : 0;

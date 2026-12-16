@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "benchconst_fsh_dksh.h"
+#include "depthcopy_fsh_dksh.h"
 #include "upscale_vsh_dksh.h"
 #include "nvn_priv.h"
 #include "o2n/arena.h"
@@ -29,28 +30,30 @@
 #include "o2n/nvn_pack.h"
 #include "o2n/nvn_vmap.h"
 
-/* Service thread, once per boot. The two 64 KiB image slots are disjoint
+/* Service thread, once per device. The two 64 KiB image slots are disjoint
    even for depth mappings. Both CE transfers run in separate submissions
-   from SrcCopy, including when the destination is immediately drawn to. */
+   from the graphics copy, including when the destination is immediately drawn to. */
 enum { PROBE_W = 128, PROBE_H = 32, PROBE_CMD = 16384 };
 
-static bool copy_probe_shaders(DkMemBlock code, DkShader shaders[2])
+/* Device lifetime. Replay uses the pair and orientation tested here. */
+static DkShader copy_shaders[3];
+static bool copy_flip_y;
+
+static bool copy_probe_shaders(DkMemBlock code, DkShader shaders[3])
 {
-    const uint8_t *mod[] = {upscale_vsh_dksh, benchconst_fsh_dksh};
-    const size_t size[] = {upscale_vsh_dksh_size, benchconst_fsh_dksh_size};
-    if (!code) {
-        return false;
-    }
-    for (unsigned i = 0; i < 2; i++) {
+    const uint8_t *mod[] = {upscale_vsh_dksh, benchconst_fsh_dksh, depthcopy_fsh_dksh};
+    const size_t size[] = {upscale_vsh_dksh_size, benchconst_fsh_dksh_size,
+                           depthcopy_fsh_dksh_size};
+    for (unsigned i = 0; i < 3; i++) {
         O2nDkshHeader hdr;
         if (size[i] < sizeof(hdr)) {
             return false;
         }
         memcpy(&hdr, mod[i], sizeof(hdr));
-        uint32_t off = i * 32768;
+        uint32_t off = i * 16384;
         if (hdr.magic != O2N_DKSH_MAGIC || !hdr.code_size ||
             (uint64_t)hdr.control_size + hdr.code_size > size[i] ||
-            hdr.code_size > 32768 - DK_SHADER_CODE_UNUSABLE_SIZE) {
+            hdr.code_size > 16384 - DK_SHADER_CODE_UNUSABLE_SIZE) {
             return false;
         }
         memcpy((uint8_t *)dkMemBlockGetCpuAddr(code) + off, mod[i] + hdr.control_size,
@@ -66,25 +69,74 @@ static bool copy_probe_shaders(DkMemBlock code, DkShader shaders[2])
     return true;
 }
 
-static void copy_probe_draw(DkCmdBuf cb, const DkShader shaders[2])
+static void copy_triangle(DkCmdBuf cb, const DkImageRect *dr, bool copy)
 {
     DkRasterizerState rast;
     dkRasterizerStateDefaults(&rast);
     rast.cullMode = DkFace_None;
+    rast.depthClampEnable = false;
     dkCmdBufBindRasterizerState(cb, &rast);
+    DkColorWriteState no_color = {0};
+    dkCmdBufBindColorWriteState(cb, &no_color);
+    dkCmdBufBindVtxAttribState(cb, NULL, 0);
+    dkCmdBufBindVtxBufferState(cb, NULL, 0);
     DkDepthStencilState ds;
     dkDepthStencilStateDefaults(&ds);
     ds.depthTestEnable = ds.depthWriteEnable = true;
-    ds.depthCompareOp = DkCompareOp_Less;
+    ds.depthCompareOp = copy ? DkCompareOp_Always : DkCompareOp_Less;
     dkCmdBufBindDepthStencilState(cb, &ds);
     /* Constant viewport depth works with both clip-space conventions. */
-    DkViewport vp = {0, 0, PROBE_W, PROBE_H, 0.5f, 0.5f};
-    DkScissor sc = {0, 0, PROBE_W, PROBE_H};
+    DkViewport vp = {dr->x, dr->y, dr->width, dr->height,
+                     copy ? 0.0f : 0.5f, copy ? 1.0f : 0.5f};
+    DkScissor sc = {dr->x, dr->y, dr->width, dr->height};
+    DkViewportSwizzle sw = {DkSwizzle_PositiveX,
+                            copy && copy_flip_y ? DkSwizzle_NegativeY : DkSwizzle_PositiveY,
+                            DkSwizzle_PositiveZ, DkSwizzle_PositiveW};
+    dkCmdBufSetViewportSwizzles(cb, 0, &sw, 1);
     dkCmdBufSetViewports(cb, 0, &vp, 1);
     dkCmdBufSetScissors(cb, 0, &sc, 1);
-    dkCmdBufBindShaders(cb, DkStageFlag_Vertex | DkStageFlag_Fragment,
-                       (const DkShader *[]){&shaders[0], &shaders[1]}, 2);
+    dkCmdBufBindShaders(cb, DkStageFlag_GraphicsMask,
+                       (const DkShader *[]){&copy_shaders[0], &copy_shaders[copy ? 2 : 1]}, 2);
     dkCmdBufDraw(cb, DkPrimitive_Triangles, 3, 1, 0, 0);
+}
+
+/* PushData records the descriptors in command order. The full barrier
+   after each draw protects this queue's next reuse of the same 64 bytes. */
+void nvn_depth_copy_draw(DkCmdBuf cb, DkGpuAddr scratch, const DkImage *src,
+                         const DkImage *dst, const DkImageRect *dr)
+{
+    DkImageView sv, dv;
+    dkImageViewDefaults(&sv, src);
+    dkImageViewDefaults(&dv, dst);
+    /* tic_generate.cpp selects R for native ZF32 with the default depth source. */
+    struct {
+        DkImageDescriptor image;
+        DkSamplerDescriptor sampler;
+    } descriptors;
+    _Static_assert(sizeof(descriptors) == 64, "depth descriptor slice");
+    dkImageDescriptorInitialize(&descriptors.image, &sv, false, false);
+    DkSampler smp;
+    dkSamplerDefaults(&smp);
+    smp.minFilter = smp.magFilter = DkFilter_Nearest;
+    smp.mipFilter = DkMipFilter_None;
+    smp.wrapMode[0] = smp.wrapMode[1] = smp.wrapMode[2] = DkWrapMode_ClampToEdge;
+    smp.compareEnable = false;
+    dkSamplerDescriptorInitialize(&descriptors.sampler, &smp);
+    dkCmdBufPushData(cb, scratch, &descriptors, sizeof(descriptors));
+    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Image);
+    dkCmdBufBindImageDescriptorSet(cb, scratch, 1);
+    dkCmdBufBindSamplerDescriptorSet(cb, scratch + sizeof(descriptors.image), 1);
+    dkCmdBufBindTexture(cb, DkStage_Fragment, 0, dkMakeTextureHandle(0, 0));
+    dkCmdBufBindRenderTargets(cb, NULL, 0, &dv);
+    DkColorState color;
+    dkColorStateDefaults(&color);
+    dkCmdBufBindColorState(cb, &color);
+    DkMultisampleState ms;
+    dkMultisampleStateDefaults(&ms);
+    dkCmdBufBindMultisampleState(cb, &ms);
+    dkCmdBufSetSampleMask(cb, 0xffff);
+    copy_triangle(cb, dr, true);
+    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Zcull);
 }
 
 static bool copy_probe_submit(DkQueue queue, DkCmdBuf cb, uint32_t errors)
@@ -95,15 +147,28 @@ static bool copy_probe_submit(DkQueue queue, DkCmdBuf cb, uint32_t errors)
     return !dkQueueIsInErrorState(queue) && errors == o2n_nvn_dk_errors();
 }
 
+static bool probe_error(uint32_t format, const char *step)
+{
+    O2N_ERR("NVN self-test: %s fmt=0x%x failed at %s",
+            format == NVN_FORMAT_DEPTH32F ? "3D depth copy" : "2D SrcCopy", format, step);
+    return false;
+}
+
 bool o2n_nvn_copy_probe(DkDevice dev, DkQueue queue, DkCmdBuf cb, DkMemBlock image,
-                        DkMemBlock data, DkMemBlock code, uint32_t format)
+                        DkMemBlock data, DkMemBlock code, uint32_t format,
+                        const char *volatile *stage)
 {
     uint32_t errors = o2n_nvn_dk_errors();
     bool depth = format == NVN_FORMAT_DEPTH32F;
-    DkShader shaders[2];
-    if (!o2n_nvn_copy_format(format) || (depth && !copy_probe_shaders(code, shaders))) {
-        return false;
+    copy_flip_y = false;
+    if (!o2n_nvn_copy_format(format)) {
+        return probe_error(format, "format");
     }
+    *stage = "shader initialization";
+    if (depth && (!code || !copy_probe_shaders(code, copy_shaders) || errors != o2n_nvn_dk_errors())) {
+        return probe_error(format, code ? "shader initialization" : "code allocation");
+    }
+    *stage = "2D render layout";
     DkImageLayoutMaker lm;
     dkImageLayoutMakerDefaults(&lm, dev);
     lm.type = DkImageType_2D;
@@ -115,28 +180,36 @@ bool o2n_nvn_copy_probe(DkDevice dev, DkQueue queue, DkCmdBuf cb, DkMemBlock ima
     dkImageLayoutInitialize(&layout, &lm);
     uint32_t bw, bh, bpp = o2n_dk_format_block(lm.format, &bw, &bh);
     uint32_t bytes = PROBE_W * PROBE_H * bpp;
-    if (!bpp || bpp > 4 || bw != 1 || bh != 1 || !dkImageLayoutGetSize(&layout) ||
+    if (errors != o2n_nvn_dk_errors() || !dkImageLayoutGetSize(&layout) ||
+        dkImageLayoutGetSize(&layout) > 65536 || dkImageLayoutGetAlignment(&layout) > 65536) {
+        return probe_error(format, "2D render layout");
+    }
+    if (!bpp || bpp > 4 || bw != 1 || bh != 1 ||
         (format == NVN_FORMAT_R16F && lm.format != DkImageFormat_R16_Float) ||
-        (depth && lm.format != DkImageFormat_ZF32) ||
-        dkImageLayoutGetSize(&layout) > 65536 || dkImageLayoutGetAlignment(&layout) > 65536 ||
-        dkMemBlockGetSize(image) < 131072 || dkMemBlockGetSize(data) < PROBE_CMD + 2 * bytes ||
-        errors != o2n_nvn_dk_errors()) {
-        return false;
+        (depth && lm.format != DkImageFormat_ZF32)) {
+        return probe_error(format, "format mapping");
+    }
+    if (dkMemBlockGetSize(image) < 131072 || dkMemBlockGetSize(data) < PROBE_CMD + 2 * bytes + 128) {
+        return probe_error(format, "storage size");
     }
     DkImage img[2];
     DkImageView view[2];
-    for (unsigned i = 0; i < 2; i++) {
-        dkImageInitialize(&img[i], &layout, image, i * 65536);
-        dkImageViewDefaults(&view[i], &img[i]);
-        if (!dkImageGetGpuAddr(&img[i]) || dkImageGetGpuAddr(&img[i]) == DK_GPU_ADDR_INVALID ||
-            errors != o2n_nvn_dk_errors()) {
-            return false;
-        }
+    *stage = "destination mapping";
+    dkImageInitialize(&img[1], &layout, image, 65536);
+    dkImageViewDefaults(&view[1], &img[1]);
+    if (errors != o2n_nvn_dk_errors() || !dkImageGetGpuAddr(&img[1]) ||
+        dkImageGetGpuAddr(&img[1]) == DK_GPU_ADDR_INVALID) {
+        return probe_error(format, "destination mapping");
     }
     uint8_t *src = (uint8_t *)dkMemBlockGetCpuAddr(data) + PROBE_CMD;
     uint8_t *dst = src + bytes;
     DkCopyBuf upload = {dkMemBlockGetGpuAddr(data) + PROBE_CMD, 0, 0};
     DkCopyBuf readback = {upload.addr + bytes, 0, 0};
+    /* The same CE release/acquire as replay. Keep the semaphore and
+       its scratch word outside the command and staging ranges. */
+    DkGpuAddr sem = readback.addr + bytes;
+    uint32_t seq = 0;
+    memset(dst + bytes, 0, 16);
     DkImageRect area = {0, 0, 0, PROBE_W, PROBE_H, 1};
     if (depth) {
         for (unsigned i = 0; i < PROBE_W * PROBE_H; i++) {
@@ -161,52 +234,114 @@ bool o2n_nvn_copy_probe(DkDevice dev, DkQueue queue, DkCmdBuf cb, DkMemBlock ima
             }
         }
     }
-    for (unsigned i = 0; i < bytes; i++) {
-        dst[i] = ~src[i];
-    }
-    dkCmdBufClear(cb);
-    dkCmdBufAddMemory(cb, data, 0, PROBE_CMD);
-    dkCmdBufCopyBufferToImage(cb, &upload, &view[0], &area, 0);
-    dkCmdBufCopyBufferToImage(cb, &readback, &view[1], &area, 0);
-    if (!copy_probe_submit(queue, cb, errors)) {
-        return false;
-    }
-    for (unsigned draw = 0; draw <= (unsigned)depth; draw++) {
+    /* Exercise two exactly representable nearest steps, including 3/4.
+       Use real smaller layouts, not a crop with the full-size tile height.
+       Each pass starts with an independent upload and a poisoned output. */
+    static const unsigned widths[] = {PROBE_W, PROBE_W / 2, PROBE_W * 3 / 4};
+    for (unsigned pass = 0; pass < (depth ? 3u : 1u); pass++) {
+        DkImageRect sr = area;
+        sr.width = lm.dimensions[0] = widths[pass];
+        sr.height = lm.dimensions[1] = widths[pass] * PROBE_H / PROBE_W;
+        *stage = "source layout";
+        dkImageLayoutInitialize(&layout, &lm);
+        if (errors != o2n_nvn_dk_errors() || !dkImageLayoutGetSize(&layout) ||
+            dkImageLayoutGetSize(&layout) > 65536 || dkImageLayoutGetAlignment(&layout) > 65536) {
+            return probe_error(format, "source layout");
+        }
+        *stage = "source mapping";
+        dkImageInitialize(&img[0], &layout, image, 0);
+        dkImageViewDefaults(&view[0], &img[0]);
+        if (errors != o2n_nvn_dk_errors() || !dkImageGetGpuAddr(&img[0]) ||
+            dkImageGetGpuAddr(&img[0]) == DK_GPU_ADDR_INVALID) {
+            return probe_error(format, "source mapping");
+        }
+        for (unsigned i = 0; i < bytes; i++) {
+            dst[i] = ~src[i];
+        }
+        *stage = "CE upload";
         dkCmdBufClear(cb);
         dkCmdBufAddMemory(cb, data, 0, PROBE_CMD);
-        if (draw) {
-            /* Prime Zcull to reject all fragments. Keep this target bound
-               across the blit and test without any intervening CE work. */
-            dkCmdBufTiledCacheOp(cb, DkTiledCacheOp_Disable);
-            dkCmdBufBindRenderTargets(cb, NULL, 0, &view[1]);
-            dkCmdBufClearDepthStencil(cb, true, 0.0f, 0, 0);
-        }
-        dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image);
-        nvn_copy_blit(cb, format, &img[0], &img[1], &area);
-        dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Zcull);
-        if (draw) {
-            copy_probe_draw(cb, shaders);
-        }
+        __asm__ volatile("dsb st" ::: "memory");
+        o2n_dkCmdBufEngineSync(cb, sem, ++seq, true);
+        dkCmdBufCopyBufferToImage(cb, &upload, &view[0], &sr, 0);
+        dkCmdBufCopyBufferToImage(cb, &readback, &view[1], &area, 0);
+        o2n_dkCmdBufEngineSync(cb, sem, ++seq, false);
         if (!copy_probe_submit(queue, cb, errors)) {
-            return false;
+            return probe_error(format, "CE upload");
         }
-        memset(dst, 0xff, bytes);
-        dkCmdBufClear(cb);
-        dkCmdBufAddMemory(cb, data, 0, PROBE_CMD);
-        dkCmdBufCopyImageToBuffer(cb, &view[1], &area, &readback, 0);
-        if (!copy_probe_submit(queue, cb, errors)) {
-            return false;
-        }
-        if (draw) {
+        /* A control draw isolates shader, viewport and depth state failures
+           from Zcull coherence after a successful raw copy. */
+        enum { RAW, CONTROL, LESS };
+        for (unsigned test = RAW; test <= (depth ? LESS : RAW); test++) {
+            const char *step = test == RAW ? "raw" : test == CONTROL ? "control" : "Zcull/Less";
+retry_orientation:
+            *stage = step;
+            dkCmdBufClear(cb);
+            dkCmdBufAddMemory(cb, data, 0, PROBE_CMD);
+            if (depth) {
+                dkCmdBufTiledCacheOp(cb, DkTiledCacheOp_Disable);
+            }
+            if (test != RAW) {
+                /* Prime Zcull to reject all fragments. No CE between clear,
+                   the graphics copy and the depth-tested draw. */
+                dkCmdBufBindRenderTargets(cb, NULL, 0, &view[1]);
+                dkCmdBufClearDepthStencil(cb, true, test == CONTROL ? 1.0f : 0.0f, 0, 0);
+            }
+            dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image);
+            if (depth && test != CONTROL) {
+                nvn_depth_copy_draw(cb, sem + 64, &img[0], &img[1], &area);
+            } else if (!depth) {
+                nvn_copy_blit(cb, format, &img[0], &img[1], &sr, &area);
+                dkCmdBufBarrier(cb, DkBarrier_Full,
+                                DkInvalidateFlags_Image | DkInvalidateFlags_Zcull);
+            }
+            if (test != RAW) {
+                copy_triangle(cb, &area, false);
+            }
+            if (!copy_probe_submit(queue, cb, errors)) {
+                O2N_ERR("NVN self-test: %s fmt=0x%x %ux%u %s submit failed",
+                        depth ? "3D depth copy" : "2D SrcCopy", format, sr.width, sr.height, step);
+                return false;
+            }
+            *stage = "CE readback";
+            memset(dst, 0xff, bytes);
+            dkCmdBufClear(cb);
+            dkCmdBufAddMemory(cb, data, 0, PROBE_CMD);
+            __asm__ volatile("dsb st" ::: "memory");
+            o2n_dkCmdBufEngineSync(cb, sem, ++seq, true);
+            dkCmdBufCopyImageToBuffer(cb, &view[1], &area, &readback, 0);
+            o2n_dkCmdBufEngineSync(cb, sem, ++seq, false);
+            if (!copy_probe_submit(queue, cb, errors)) {
+                O2N_ERR("NVN self-test: %s fmt=0x%x %ux%u %s CE readback failed",
+                        depth ? "3D depth copy" : "2D SrcCopy", format, sr.width, sr.height, step);
+                return false;
+            }
             for (unsigned i = 0; i < PROBE_W * PROBE_H; i++) {
-                float *z = (float *)src + i;
-                if (*z > 0.5f) {
-                    *z = 0.5f;
+                unsigned x = (2 * (i % PROBE_W) + 1) * sr.width / (2 * PROBE_W);
+                unsigned y = (2 * (i / PROBE_W) + 1) * sr.height / (2 * PROBE_H);
+                uint32_t expected = 0, actual = 0;
+                memcpy(&expected, src + (y * sr.width + x) * bpp, bpp);
+                memcpy(&actual, dst + i * bpp, bpp);
+                /* All test depths are nonnegative finite IEEE floats. */
+                if (test == CONTROL || (test == LESS && expected > 0x3f000000u)) {
+                    expected = 0x3f000000u;
+                }
+                if (actual != expected) {
+                    /* Retry only a mirrored first row. The selected orientation
+                       must pass every pixel at every size on this device. */
+                    if (depth && !pass && test == RAW && !i && !copy_flip_y &&
+                        !memcmp(&actual, src + (PROBE_H - 1) * PROBE_W * bpp, bpp)) {
+                        copy_flip_y = true;
+                        goto retry_orientation;
+                    }
+                    O2N_ERR("NVN self-test: %s fmt=0x%x %ux%u -> %ux%u %s at %u,%u "
+                            "expected=%08x got=%08x", depth ? "3D depth copy" : "2D SrcCopy",
+                            format, sr.width, sr.height,
+                            PROBE_W, PROBE_H, step,
+                            i % PROBE_W, i / PROBE_W, expected, actual);
+                    return false;
                 }
             }
-        }
-        if (memcmp(src, dst, bytes)) {
-            return false;
         }
     }
     return true;

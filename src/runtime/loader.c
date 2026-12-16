@@ -200,6 +200,8 @@ uint32_t o2n_loader_protect_module(uint64_t base, const O2nNsoHeader *h, uint64_
         uint64_t off, len;
         u32 perm;
     } parts[3] = {
+        /* Switch 1 code mappings require RX even for ExecuteOnlyMemory.
+           Keep text readable for diagnostics and never grant write access. */
         {0, ro, Perm_Rx},
         {ro, rw - ro, Perm_R},
         {rw, size - rw, Perm_Rw},

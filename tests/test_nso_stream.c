@@ -99,6 +99,16 @@ static void test_nso(void)
     O2nNsoHeader hdr;
     char err[128];
     assert(o2n_nso_parse(file, O2N_NSO_HEADER_SIZE, sizeof(file), &hdr, err, sizeof(err)) == 0);
+    o2n_wr32(file + 0x0c, 0x7f);
+    assert(!o2n_nso_parse(file, sizeof(file), sizeof(file), &hdr, err, sizeof(err)));
+    for (unsigned i = 0; i < 3; i++) {
+        assert(hdr.seg[i].compressed && hdr.seg[i].hashed);
+    }
+    o2n_wr32(file + 0x0c, 0xf9);
+    assert(o2n_nso_parse(file, sizeof(file), sizeof(file), &hdr, err, sizeof(err)) == -1);
+    o2n_wr32(file + 0x0c, 0x39 | O2N_NSO_EXECUTE_ONLY);
+    assert(!o2n_nso_parse(file, sizeof(file), sizeof(file), &hdr, err, sizeof(err)));
+    assert(hdr.flags == 0x79 && hdr.seg[0].compressed && !hdr.seg[1].compressed);
     uint8_t *dst = calloc(1, 0x3000);
     assert(dst);
     uint8_t scratch[3];

@@ -88,6 +88,14 @@ static void offline_displays(void)
 
 int main(void)
 {
+    char names[9 * 256];
+    memset(names, 'x', sizeof(names));
+    o2n_s2_audio_default_device(names);
+    assert(!names[0] && names[1] == 'x');
+    assert(!o2n_s2_audio_list_devices(names, 9));
+    assert(!names[7 * 256] && names[8 * 256] == 'x');
+    assert(o2n_s2_audio_open_stream() == 0xa99);
+
     o2n_ipc_reset();
     o2n_ipc_name_handle(1, "sm:");
     o2n_wr32(msg, 17);

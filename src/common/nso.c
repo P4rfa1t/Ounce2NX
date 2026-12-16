@@ -22,8 +22,8 @@ int o2n_nso_parse(const uint8_t *hdr, size_t hdrlen, uint64_t file_size, O2nNsoH
     }
     o2n_memset(out, 0, sizeof(*out));
     out->flags = o2n_rd32(hdr + 0xC);
-    if (out->flags & ~0x3Fu) {
-        /* Bits above 5 are not part of the documented NSO0 format. */
+    /* ExecuteOnlyMemory changes text permissions, never the codec or hashes. */
+    if (out->flags & ~(0x3Fu | O2N_NSO_EXECUTE_ONLY)) {
         return fail(err, errsz, "NSO flags 0x%llx have unknown bits", out->flags, 0);
     }
     uint64_t prev_end = 0;

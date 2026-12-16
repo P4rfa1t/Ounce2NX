@@ -1684,6 +1684,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             int i2 = lookup(val, k_mb, 2);
             if (i2 >= 0) {
                 gi->mapped_buffers_on = (uint32_t)i2;
+                gi->mapped_buffers_set = 1;
             } else if (!gi->mapped_buffers_bad_line) {
                 gi->mapped_buffers_bad_line = lineno;
             }

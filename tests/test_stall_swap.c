@@ -7,14 +7,15 @@
 static void exchange(unsigned base, unsigned value, unsigned result)
 {
     uint32_t insn = 0xb8e08000u | (value << 16) | (base << 5) | result;
-    uint32_t words[40] = {0};
+    uint32_t storage[44] = {0};
+    uint32_t *words = storage + 4;
     O2nRewriteTarget t = {&insn, 1, 0x10000, words + 4, 32, 0, 0x20000};
     O2nRewriteStats st;
     char err[128];
     assert(!o2n_rewrite_apply(&t, NULL, &st, err, sizeof(err)));
     assert(st.sites[O2N_SITE_LSE] == 1);
     unsigned src = 0;
-    for (unsigned i = 6; i < 10; i++) {
+    for (unsigned i = 4; i <= 12; i++) {
         int rn = o2n_stall_swap(words + i, &src);
         if (value == 31) {
             assert(rn < 0);
@@ -32,6 +33,11 @@ static void exchange(unsigned base, unsigned value, unsigned result)
 
 int main(void)
 {
+    assert(!o2n_stall_busy_ns(100, 90, 100));
+    assert(o2n_stall_busy_ns(100, 91, 100) == 200);
+    assert(!o2n_stall_static_busy(10000000000ull, 11000000000ull));
+    assert(!o2n_stall_static_busy(11000000000ull, 0));
+    assert(o2n_stall_static_busy(11000000000ull, 11000000000ull));
     exchange(26, 25, 9);
     exchange(8, 25, 8);
     exchange(8, 31, 8);

@@ -89,6 +89,30 @@ static inline bool o2n_nvn_sync_ready(uint32_t state, bool completed, bool curre
     return current && (state != 1 || completed);
 }
 
+typedef struct {
+    uint64_t vs;
+    uint32_t missing;
+} O2nMissingAttributes;
+
+typedef struct {
+    O2nMissingAttributes seen[16];
+    unsigned count;
+} O2nVertexWarnings;
+
+static inline bool o2n_nvn_vertex_warning(O2nVertexWarnings *log, uint64_t vs, uint32_t missing)
+{
+    if (!missing || log->count >= sizeof(log->seen) / sizeof(log->seen[0])) {
+        return false;
+    }
+    for (unsigned i = 0; i < log->count; i++) {
+        if (log->seen[i].vs == vs && log->seen[i].missing == missing) {
+            return false;
+        }
+    }
+    log->seen[log->count++] = (O2nMissingAttributes){vs, missing};
+    return true;
+}
+
 /* Half-open storage ranges. Unknown extents force ordering, never wrap. */
 typedef struct {
     struct {
@@ -914,6 +938,10 @@ typedef struct {
        program for the stages of a mask, so each stage can come from another
        program), 0 none. */
     uint32_t gprog[DkStage_MaxGraphics];
+    /* Actual emitted bindings survive partial, missing and over-budget programs. */
+    const DkShader *bound_graphics[DkStage_MaxGraphics];
+    DkResHandle frag_tex0;
+    uint32_t pending_queries;
     uint32_t gfx_image_stages; /* bound graphics stages with load/store images */
     uint32_t cprog;          /* bound compute program slot (its own bind point) */
     uint32_t dirty;          /* NVN_DIRTY_*: bindings to redo before the next draw/dispatch */
@@ -970,9 +998,11 @@ typedef struct {
     uint64_t vbuf_addr[16];
     uint32_t vattr[32];
     uint32_t nvattr;
-    /* vtx_check found these good: checked again only after an attribute
-       state or a vertex buffer bind at address 0. */
-    uint8_t vtx_ok;
+    /* Recheck missing attributes only when slot occupancy, attributes
+       or (for a known missing slot) the vertex shader changes. */
+    uint8_t vtx_checked;
+    uint32_t vtx_missing;
+    uint64_t vtx_checked_vs;
     /* The vertex attribute and stream states this submit's commands last
        sent, as the game gave them, and how many (NVN_VSTATE_NONE: none
        yet): a record that repeats them is left out (nvn_dk.c OP_VATTRIB,
@@ -1521,14 +1551,20 @@ uint32_t o2n_nvn_service(void *call);
    the count of deko3d errors so far, and the compute shader tests. */
 DkMemBlock o2n_nvn_memblock(const DkMemBlockMaker *mm);
 uint32_t o2n_nvn_dk_errors(void);
-bool o2n_nvn_copy_probe(DkDevice dev, DkQueue queue, DkCmdBuf cb, DkMemBlock image,
-                        DkMemBlock data, DkMemBlock code, uint32_t format);
+/* Full graphics barriers alone do not join the copy engine. */
+void o2n_dkCmdBufEngineSync(DkCmdBuf obj, DkGpuAddr sem, uint32_t payload, bool to_copy);
 
-/* deko3d 0.5.0 format_traits.inc enables Transfer2D for ZF32. It picks
-   R32Float on the engine while retaining the original depth GPU address.
-   Never override that view. Only sRGB needs a linear colour view. */
+bool o2n_nvn_copy_probe(DkDevice dev, DkQueue queue, DkCmdBuf cb, DkMemBlock image,
+                        DkMemBlock data, DkMemBlock code, uint32_t format,
+                        const char *volatile *stage);
+
+void nvn_depth_copy_draw(DkCmdBuf cb, DkGpuAddr scratch, const DkImage *src,
+                         const DkImage *dst, const DkImageRect *dr);
+
+/* Colour only. Use a linear view to preserve raw sRGB bytes. */
 static inline void nvn_copy_blit(DkCmdBuf cb, uint32_t format, const DkImage *src,
-                                 const DkImage *dst, const DkImageRect *area)
+                                 const DkImage *dst, const DkImageRect *sr,
+                                 const DkImageRect *dr)
 {
     DkImageView sv, dv;
     dkImageViewDefaults(&sv, src);
@@ -1536,7 +1572,7 @@ static inline void nvn_copy_blit(DkCmdBuf cb, uint32_t format, const DkImage *sr
     if (format == NVN_FORMAT_RGBA8_SRGB) {
         sv.format = dv.format = DkImageFormat_RGBA8_Unorm;
     }
-    dkCmdBufBlitImage(cb, &sv, area, &dv, area, 0, 0);
+    dkCmdBufBlitImage(cb, &sv, sr, &dv, dr, 0, 0);
 }
 uint32_t o2n_nvn_cstest(DkDevice dev);
 /* layers_only: only the layer probes the geometry shader fold needs

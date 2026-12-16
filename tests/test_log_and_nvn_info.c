@@ -60,6 +60,8 @@ int main(void)
     }
 
     int32_t v = 0;
+    assert(o2n_nvn_device_info(0, &v) && v == 231);
+    assert(o2n_nvn_device_info(1, &v) && v >= 39);
     assert(o2n_nvn_device_info(0x2d, &v) && v == 2048);
     assert(o2n_nvn_device_info(0x3d, &v) && v == 16384);
     assert(o2n_nvn_device_info(0x40, &v) && v == 16384);

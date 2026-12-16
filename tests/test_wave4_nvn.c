@@ -148,6 +148,26 @@ static void retained_ranges(void)
 
 static void copy_runs(void)
 {
+    NvnCopyRegion full = {0, 0, 0, 960, 540, 1};
+    for (unsigned f = 0; f < 256; f++) {
+        assert(o2n_nvn_direct_conversion(f, 0x3f, 0, false, false) == (f == 0x29));
+        assert(o2n_nvn_direct_conversion(0x29, f, 0, false, false) == (f == 0x3f));
+        if (f != 0x29 && f != 0x3f) {
+            continue;
+        }
+        assert(o2n_nvn_copy_2d_side(f, NVN_TARGET_2D, 1, 1, 1, 960, 540, &full));
+        assert(!o2n_nvn_copy_2d_side(f, NVN_TARGET_3D, 1, 1, 1, 960, 540, &full));
+        assert(!o2n_nvn_copy_2d_side(f, NVN_TARGET_2D, 2, 1, 1, 960, 540, &full));
+        assert(!o2n_nvn_copy_2d_side(f, NVN_TARGET_2D, 1, 1, 2, 960, 540, &full));
+        assert(!o2n_nvn_copy_2d_side(f, NVN_TARGET_2D, 1, 2, 1, 960, 540, &full));
+        assert(!o2n_nvn_copy_2d_side(f, NVN_TARGET_2D, 1, 1, 1, 961, 540, &full));
+    }
+    for (unsigned flags = 0; flags < 32; flags++) {
+        assert(o2n_nvn_direct_conversion(0x29, 0x3f, flags, false, false) == (flags < 4));
+        assert(!o2n_nvn_direct_conversion(0x29, 0x3f, flags, true, false));
+        assert(!o2n_nvn_direct_conversion(0x29, 0x3f, flags, false, true));
+    }
+
     for (unsigned op = 0; op <= OP_COUNT; op++) {
         bool safe = op == OP_UBO || op == OP_SSBO || op == OP_SCISSORS || op == OP_DEPTH_RANGES;
         assert(o2n_copy_state(op) == safe);
@@ -206,8 +226,27 @@ static void barriers(void)
     assert(!o2n_barrier_covered(&a, true, false, 3));
 }
 
+static void vertex_warnings(void)
+{
+    O2nVertexWarnings w = {0};
+    assert(!o2n_nvn_vertex_warning(&w, 1, 0));
+    assert(o2n_nvn_vertex_warning(&w, 1, 0x80fe));
+    for (unsigned i = 0; i < 1000; i++) {
+        assert(!o2n_nvn_vertex_warning(&w, 1, 0x80fe));
+    }
+    assert(o2n_nvn_vertex_warning(&w, 1, 2));
+    assert(o2n_nvn_vertex_warning(&w, 1ull << 32 | 1, 0x80fe));
+    assert(!o2n_nvn_vertex_warning(&w, 1, 0x80fe));
+    for (unsigned i = 3; i < 16; i++) {
+        assert(o2n_nvn_vertex_warning(&w, i, 1));
+    }
+    assert(!o2n_nvn_vertex_warning(&w, 17, 1));
+    assert(w.count == 16);
+}
+
 int main(int argc, char **argv)
 {
+    vertex_warnings();
     assert(argc == 2 || argc == 3);
     barriers();
     copy_runs();
@@ -222,7 +261,9 @@ int main(int argc, char **argv)
     const char *modes[] = {"on", "off", "alternate", "smart"};
     load(path, "");
     assert(game.target_barrier == O2N_TARGET_BARRIER_ON && !game.half_rate_n);
-    assert(!game.mapped_buffers_on && !game.mapped_buffers_bad_line);
+    assert(!game.mapped_buffers_set && !game.mapped_buffers_bad_line);
+    load(path, "gpu_mapped_buffers = off\n");
+    assert(game.mapped_buffers_set && !game.mapped_buffers_on);
     load(path, "gpu_mapped_buffers = on\n");
     assert(game.mapped_buffers_on && !game.mapped_buffers_bad_line);
     load(path, "gpu_mapped_buffers = invalid\n");

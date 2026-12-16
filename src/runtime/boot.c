@@ -2912,7 +2912,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("%s: gpu_replay_rare off: every record runs the rare checks",
                  O2N_GAME_INFO_NAME);
     }
-    o2n_nvn_set_mapped_buffers(gi->mapped_buffers_on != 0);
+    bool mapped = gi->mapped_buffers_on != 0;
+    if (!gi->mapped_buffers_set && R_SUCCEEDED(romfsMountFromCurrentProcess("o2ncfg"))) {
+        struct stat marker;
+        mapped = stat("o2ncfg:/gpu_mapped_buffers", &marker) == 0;
+        romfsUnmount("o2ncfg");
+    }
+    o2n_nvn_set_mapped_buffers(mapped);
+    O2N_INFO("gpu_mapped_buffers %s (%s)", mapped ? "on" : "off",
+             gi->mapped_buffers_set ? O2N_GAME_INFO_NAME : "wrapper default");
     if (gi->kick_split_on) {
         o2n_nvn_set_kick_split(true);
         O2N_INFO("%s: gpu_kick_split on: the GPU driver gets command entries in parts of 512 "

@@ -47,6 +47,11 @@ static void buffer_address(void)
     uint32_t *header = (uint32_t *)(uintptr_t)a;
     *header = (*header & 0xc0u) | 0x60bu;
     assert(words[0] == 0x60b);
+    assert(flags == 0x24 && o2n_nvn_pool_address(&p, gpu) == gpu);
+    p.flags = 0xa1;
+    assert(o2n_nvn_pool_address(&p, gpu) == a);
+    assert(o2n_nvn_buffer_address(&b, gpu, false) == gpu);
+    assert(o2n_nvn_buffer_address(&b, gpu, true) == gpu);
     b.off = 16;
     b.size -= 16;
     p.flags = NVN_POOL_CPU_UNCACHED | NVN_POOL_GPU_CACHED;

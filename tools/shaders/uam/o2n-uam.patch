@@ -4271,7 +4271,59 @@ index 5e940ca..97717ca 100644
  		options->LowerCombinedClipCullDistance = GL_TRUE;
  		options->LowerBufferInterfaceBlocks = GL_TRUE;
  	}
-@@ -511,6 +519,20 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+@@ -352,4 +360,6 @@
+ {
+ 	struct gl_shader_program *prg;
++	int8_t original[16];
++	memset(original, -1, sizeof(original));
+
+ 	prg = rzalloc (NULL, struct gl_shader_program);
+@@ -409,4 +419,34 @@
+ 		goto _fail;
+ 	}
++    // Maxwell has 32 locations. Mesa only links 16 simultaneous inputs.
++    // Compact sparse explicit single-slot inputs, then restore the hardware
++    // locations after TGSI translation. Leave complex layouts to the linker.
++    if (stage == pipeline_stage_vertex) {
++        unsigned used = 0;
++        bool simple = true;
++        foreach_in_list(ir_instruction, node, shader->ir) {
++            ir_variable *v = node->as_variable();
++            if (!v || v->data.mode != ir_var_shader_in || v->data.location < VERT_ATTRIB_GENERIC0)
++                continue;
++            unsigned loc = v->data.location - VERT_ATTRIB_GENERIC0;
++            if (!v->data.explicit_location || loc >= 32 || (used & (1u << loc)) ||
++                !(v->type->is_scalar() || v->type->is_vector()) || v->type->is_double()) {
++                simple = false;
++                break;
++            }
++            used |= 1u << loc;
++        }
++        if (simple && (used >> 16) && __builtin_popcount(used) <= 16) {
++            foreach_in_list(ir_instruction, node, shader->ir) {
++                ir_variable *v = node->as_variable();
++                if (!v || v->data.mode != ir_var_shader_in || v->data.location < VERT_ATTRIB_GENERIC0 + 16)
++                    continue;
++                unsigned slot = __builtin_ctz(~used);
++                original[slot] = v->data.location - VERT_ATTRIB_GENERIC0;
++                v->data.location = VERT_ATTRIB_GENERIC0 + slot;
++                used |= 1u << slot;
++            }
++        }
++    }
+ 	_mesa_clear_shader_program_data(&gl_ctx, prg);
+
+@@ -460,4 +500,9 @@
+ 				rc = tgsi_translate_vertex(&gl_ctx, linked_shader->Program,
+ 					gl_program_with_tgsi::from_ptr(linked_shader->Program)->vtx_in_locations);
++                if (rc) {
++                    for (auto &loc : gl_program_with_tgsi::from_ptr(linked_shader->Program)->vtx_in_locations)
++                        if (loc >= 0 && loc < 16 && original[loc] >= 0)
++                            loc = original[loc];
++                }
+ 				break;
+ 			case pipeline_stage_tess_ctrl:
+@@ -511,6 +556,20 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
  				has_uniforms_in_driver_cbuf = true;
  			}
  		}

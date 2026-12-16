@@ -1,6 +1,148 @@
 # Ounce2NX development handoff
 
-Snapshot as of 2026-12-16. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+Snapshot as of 2026-12-17. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+
+## December 16 inline depth copies and colour conversion
+
+Build `de97140e3d9eeff7` passed raw ZF32 and the control draw. After a
+zero clear and 2D SrcCopy, Less left 1.0 at (1,0) instead of 0.5. The
+new path writes depth through a fullscreen draw on the replay command
+buffer. Each device probes the actual origin and requires exact raw,
+control and Less results for 128x32, 64x16 and 96x24 into 128x32.
+Look for `3D depth copy fmt=0x34 + nearest scale/depth test/Zcull passed`.
+
+The probe retains its code and one data block with separate descriptor
+slices for each queue. Replay restores the game targets, layers, graphics
+state, descriptor pools, fragment texture zero and tiled mode. A
+`draw-state` rejection includes incomplete bindings, stale targets,
+pending queries or deferred state. Failed gates keep the existing copy
+run, including the old scaled blit. Full 0x29 to 0x3f colour conversions
+retain the direct BlitImage call and skip CE outside an existing run.
+
+Nine strict C11 host tests passed. An isolated mock checked nine draws
+including layer and attachmentless restoration. Patched uam compiled
+both shaders and the isolated Makefile rules rebuilt both on a compiler
+change. AArch64 Clang built both runtime objects with staged headers.
+WSL and Docker access blocked the devkitA64 link. Bash signal pipes were
+denied, so the public-tree rules were checked separately.
+
+On Switch, check both origins, the first game draw and clear after a copy,
+the two 256x256 copies, the 960x540 to 1280x720 nearest blit and the
+960x540 conversion followed by depth. Compare whole passes and entry
+waits with `3D-depth-copy`, `2D-copy-fast` and `SrcCopy gate` diagnostics.
+No new hardware verdict or timing is available.
+
+## December 17 Phase 11 hardware candidates
+
+Build `1709664367887f24eb17b1c01da9e315a80cac4d`, NSO SHA-256
+`0c1e0f00b997a2c36283f4bca8fae3e980ff2eea2847b7b2a6bc8645ecc090c4`. All three wrappers
+verified against the NSO and 24 MiB NPDM reservation. Patched uam, runtime
+map, 23 general-register objects, 59 strict and sanitized host tests, 245
+Python tests, both catalogs and 25 caves passed. No deployment or console
+test. The following conclusions use Round 10 only.
+
+Splatoon Raiders update 65536 returns from graphics startup at the NVN
+version gate. It accepts major 231 and minor at least 39. The old default
+30 skipped the singleton store at main+0x31b87a4. The virtual startup call
+then dereferenced null at main+0x31bb864. Default minor is now 39 for all
+titles. Verify the next device, TLS and window setup calls on hardware.
+
+Orbitals has a working menu over black at 30 FPS. The two replayed draws
+were at present 301, before the films and far earlier than presents 7200
+and 7800. Their fragment handle expressions combine words from slot zero.
+The generic handle warnings for slots four and five do not prove a bad
+binding. All eleven later missing keys failed uam at vertex location 16.
+The wrapper includes 305 recovered vertex shaders. An older SD fix pack
+would take precedence. Sync the generated Orbitals game.ini. It enables
+bind conversion for late CPU uploads, a five-second OOM retry setting and
+256 MiB of SD spill below 192 MiB free. Check conversion and spill counts,
+the background, and memory while entering a level.
+
+The Round 10 compressed store filled at 192 MiB. A 4 KiB map failed with
+15 MiB free. The physical allocator's failure handler re-entered allocation
+while holding its region mutex. Another thread held the bin mutex and
+waited for the region mutex during free. Command recording was a third
+waiter. The pressure changes aim to avoid this path. They cannot break an
+existing cycle. Verify progress beyond frame 9747.
+
+PRAGMATA base only. Keep the embedded 70-shader override and mapped buffer
+default. Two workers spin during audio bank registration on the exchange
+word at manager offset 0x1380 guarding 64-byte entries. Both insertion
+and removal must release it. No owner stack was captured. The sole failed
+IPC was appletOE command 321. No evidence connects it to the lock.
+The supervisor now recognizes the exchange stub's surrounding instructions
+and takes one peer snapshot independently of the exact PC when a worker
+exceeds 90 percent CPU for over ten seconds with stable screen probes.
+Check exchange addresses and peer stacks if the grey frame persists.
+Five sampled pixels cannot establish whole-frame identity.
+
+## December 16 Phase 10 hardware candidates
+
+Build `8c11143ba08b04c4553a298bbc3739e4970254f9` has NSO SHA-256
+`d8810df818964818cb30f7e2792797c226f17146f044a7e5552b0f6739b82d09`.
+All three wrappers contain that NSO and reserve 24 MiB. Patched uam,
+the map inventory, 23 general-register objects, 59 strict and sanitized
+host tests, 244 Python tests, both catalogs and 25 caves passed.
+
+Splatoon Raiders base and update 65536 use ExecuteOnlyMemory on main.
+Switch 1 uses RX. All 24 raw LZ4 segments matched their digests. Host
+load, rewrite and hook installation passed both builds. The update used
+487266 of 492544 patch words including 80 graphics and 77 decoder hooks.
+Check actual startup and memory pressure on hardware.
+
+PRAGMATA regressed before the first present when the new address option
+was absent on SD. Phase 10 carries the profile default in wrapper RomFS.
+Explicit game.ini settings win. Check gpu_mapped_buffers on, the mapped
+buffer note and the unchanged 70-shader override. AArch64 replay reproduced
+the old fault and passed the corrected header write. Phase 9 shared
+exchange relief remains active. Check for exchange peer reports after load.
+
+Orbitals stopped after 937 presents. The virtual audio device query waited
+in sm for auddmg:u. The SDK would abort on a failed lookup. Hooks return
+empty device names and fail stream open with the SDK audio result.
+The caller took its error branch in replay. Check progress and sound on
+hardware. The 521 friend invitation polls after eight earlier IPC failures
+ended before the stall report. BSD polling continued.
+
+The second movie was already being read at local present 256. The 60
+black grids through 299 preceded the control capture. Its triangle cleared
+vertex attributes behind the replay cache, invalidating both original
+draw measurements. Restore now forces an attribute bind. Check coverage
+and follow-up grids 30, 90 and 180 presents after the trigger. The earlier
+black interval and the late packaged texture warning remain unconfirmed
+on hardware. No installation or console test was performed.
+
+## December 16 smart barriers and depth copy verification
+
+The supplied excerpts from build `e7aba18251f883d1` show P3R using
+`gpu_target_barrier on` and FE rejecting one colour copy at `view` and
+depth work at `self-test`, `open-CE` and `scale`. Both profiles now select
+`smart`, verified with the SD transfer script's profile reader. The old
+`f/f` masks describe which fields were set, not their values. The old
+depth verdict did not identify the failed stage.
+
+Full single-level, single-layer 2D copies accept zero counts and paired
+linear/sRGB RGBA8 aliases. Effective format conversions keep their old
+path. Slow view rejections show both recorded views. Standalone verified
+2D transfers retain graphics ordering, tile flushes and image/Zcull
+invalidation while skipping CE handoffs. Existing CE batches stay intact.
+
+The boot test explicitly joins CE uploads and readbacks. It checks raw
+ZF32 bits and a Less draw at 0.5 after a zero clear and copy, for 128x32,
+64x16 and 96x24 sources into 128x32. A separate draw over a clear of 1
+checks the draw setup. All checks must pass for depth acceleration.
+On hardware, check the first failing stage or pixel, the two 256x256
+copies, the 960x540 to 1280x720 blit and queue overlap. Compare whole
+passes and smart barrier counters. No new Switch timings are available.
+
+Missing-buffer diagnostics cache slot occupancy and report each of up
+to 16 shader and attribute-mask pairs once. Render target binds skip
+base-slice texture lookups and clear only stale layer registers.
+
+Eight C11 host tests passed. AArch64 Clang compiled both runtime objects
+against the staged Switch headers. The full devkitA64 link and hardware
+run remain outstanding. Windows denied Bash signal pipes, so the public
+tree rules were checked separately.
 
 ## December 16 FE depth and colour copies and pool ranges
 

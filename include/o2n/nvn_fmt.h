@@ -60,7 +60,7 @@ bool o2n_nvn_tic_view_dims(uint32_t tic[8], uint32_t image_dk, uint32_t view_dk)
 bool o2n_nvn_device_info(uint32_t item, int32_t *out);
 /* The API version the runtime reports (items 0 and 1). */
 #define O2N_NVN_API_MAJOR 231
-#define O2N_NVN_API_MINOR_DEFAULT 30
+#define O2N_NVN_API_MINOR_DEFAULT 39
 void o2n_nvn_set_api_minor(int32_t minor);
 /* game.ini nvn_command_min: the answer for COMMAND_BUFFER_MIN_COMMAND_SIZE
    (item 0x15), 512 until set. */

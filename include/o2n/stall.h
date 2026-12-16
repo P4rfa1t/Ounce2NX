@@ -23,6 +23,8 @@ void o2n_stall_set_samples(uint32_t s1, uint32_t s2);
 void o2n_stall_arm(void);
 /* At every status tick. */
 void o2n_stall_tick(void);
+/* Graphics service, after the present probe fence. */
+void o2n_stall_screen(uint64_t present, uint32_t hash);
 /* The game main thread's ID, for the freeze samples. */
 void o2n_stall_set_main(uint64_t tid);
 /* Supervisor loop (every 100 ms): when the game has presented nothing for

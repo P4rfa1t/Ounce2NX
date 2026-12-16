@@ -339,14 +339,55 @@ static void copy_and_buffer_ranges(void)
     NvnView v = {.set = NVN_VIEW_LEVELS | NVN_VIEW_LAYERS | NVN_VIEW_FORMAT | NVN_VIEW_TARGET,
                  .nlevels = 1, .nlayers = 1, .format = NVN_FORMAT_RGBA8, .target = NVN_TARGET_2D};
     assert(o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    v.nlevels = 0;
+    assert(o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    v.nlayers = 0;
+    assert(o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8_SRGB));
     v.format = NVN_FORMAT_RGBA8_SRGB;
+    assert(o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    assert(!o2n_nvn_copy_base_view(&v, NVN_FORMAT_DEPTH32F));
+    v.base_level = 1;
     assert(!o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    v.base_level = 0;
+    v.nlevels = 2;
+    assert(!o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    v.nlevels = 1;
+    assert(o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    v.nlayers = 2;
+    assert(!o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    v.nlayers = 1;
+    v.target = NVN_TARGET_3D;
+    assert(!o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    v.target = NVN_TARGET_2D;
     v.format = NVN_FORMAT_RGBA8;
     v.min_layer = 1;
     assert(!o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
     v.min_layer = 0;
     v.set |= NVN_VIEW_SWIZZLE;
     assert(!o2n_nvn_copy_base_view(&v, NVN_FORMAT_RGBA8));
+    NvnCopyRegion src = {0, 0, 0, 64, 16, 1}, dst = {0, 0, 0, 128, 32, 1};
+    assert(o2n_nvn_depth_copy_step(&src, &src));
+    assert(o2n_nvn_depth_copy_step(&src, &dst));
+    assert(!o2n_nvn_depth_copy_step(&dst, &src));
+    src.width = 96;
+    assert(!o2n_nvn_depth_copy_step(&src, &dst));
+    src.height = 24;
+    assert(o2n_nvn_depth_copy_step(&src, &dst));
+    src = (NvnCopyRegion){0, 0, 0, 960, 540, 1};
+    dst = (NvnCopyRegion){0, 0, 0, 1280, 720, 1};
+    assert(o2n_nvn_depth_copy_step(&src, &dst));
+    for (unsigned mask = 0; mask < 16; mask++) {
+        assert(o2n_nvn_depth_draw_ok(&src, &dst, mask & 1, !(mask & 2), mask & 4, mask & 8) ==
+               (mask == 0));
+    }
+    assert(!o2n_nvn_depth_draw_ok(&src, &dst, NVN_COPY_ENGINE_2D, true, false, false));
+    assert(!o2n_nvn_depth_draw_ok(&src, &dst, NVN_COPY_MIRROR_Y, true, false, false));
+    dst.height++;
+    assert(!o2n_nvn_depth_copy_step(&src, &dst));
+    assert(!o2n_nvn_depth_draw_ok(&src, &dst, 0, true, false, false));
+    src.width = src.height = 256;
+    assert(o2n_nvn_depth_draw_ok(&src, &src, 0, true, false, false));
+
     NvnCopyRegion wide = {0, 0, 0, 348, 28, 1};
     assert(o2n_nvn_copy_2d_side(0x25, NVN_TARGET_2D, 1, 1, 1, 348, 28, &wide));
     wide.x++;
@@ -355,7 +396,9 @@ static void copy_and_buffer_ranges(void)
     bool verified[NVN_FORMAT_COUNT] = {0};
     for (unsigned f = 0; f < 256; f++) {
         bool allowed = f == 1 || f == 5 || f == 0x25 || f == 0x34 || f == 0x38;
-        assert(o2n_nvn_copy_2d_side(f, NVN_TARGET_2D, 0, 1, 1, 41, 53, &r) == allowed);
+        bool side = allowed || f == 0x29 || f == 0x3f;
+        assert(o2n_nvn_copy_2d_side(f, NVN_TARGET_2D, 0, 1, 1, 41, 53, &r) == side);
+        assert(o2n_nvn_copy_format(f) == allowed);
         assert(!o2n_nvn_copy_pair(f, f, verified));
         if (!allowed) {
             continue;

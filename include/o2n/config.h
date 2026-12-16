@@ -808,7 +808,7 @@ typedef struct {
     uint32_t list_split_off;
     uint32_t list_split_bad_line;
     /* Expose CPU pointers to clients that dereference buffer addresses. */
-    uint32_t mapped_buffers_on, mapped_buffers_bad_line;
+    uint32_t mapped_buffers_on, mapped_buffers_set, mapped_buffers_bad_line;
     /* gpu_kick_split = on | off (default off): 1 on, the GPU driver gets a
        queue's command entries in parts of 512 (nvn_dk.c KICK_ENTRIES), not
        as libnx gathers them (up to 2040 at a time). A bad value sets

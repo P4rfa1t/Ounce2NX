@@ -1789,6 +1789,25 @@ void main() {
                 else:
                     self.assertIn("before merge: 65473, after merge: 65366", result.stderr)
 
+    @unittest.skipUnless(UAM.is_file(), "build uam to check sparse vertex inputs")
+    def test_sparse_vertex_locations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "sparse.vert"
+            dst = Path(tmp) / "shader.dksh"
+            modules = []
+            for slot in (1, 16, 31, 32):
+                src.write_text("#version 450\nlayout(location=0) in vec4 pos;\n"
+                               f"layout(location={slot}) in vec4 offset;\n"
+                               "void main() { gl_Position = pos + offset; }\n")
+                result = subprocess.run([str(UAM), "-s", "vert", "-o", str(dst), str(src)],
+                                        capture_output=True, text=True)
+                if slot == 32:
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    modules.append(dst.read_bytes())
+            self.assertEqual(len(set(modules)), 3)
+
     @unittest.skipUnless(UAM.is_file(), "build uam to check its source ID")
     def test_uam_source_id_matches_changes(self):
         entries = json.loads(Path(sb.UAM_CHANGES).read_bytes())["changes"]

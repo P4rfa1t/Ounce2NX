@@ -306,9 +306,10 @@ endif
 # texture instructions as the second of a pair, which miscompiles
 # texture-heavy shaders (docs/building.md). The runtime turns the upscalers
 # off when built without it (O2N_UAM_PATCHED). The fragment image-store
-# and texel-fetch tests use the same compiler as the upscalers. Other self-test and
-# bench shaders keep the stock uam they were checked with on the console.
+# and texel-fetch tests and the depth-copy shader use the same compiler.
+# Other self-test and bench shaders keep the stock uam checked on the console.
 UAM := $(DEVKITPRO)/tools/bin/uam$(HOST_EXE)
+depthcopy_fsh.dksh: UAM := $(or $(O2N_UAM),$(UAM))
 up%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
 imagestore%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
 benchfetch%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
@@ -328,6 +329,7 @@ UP_DKSH += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(notdir $(wildcard $(TOPDIR)/../s
 UP_DKSH += $(UP_VARIANTS:.glsl=.dksh) $(UP_VARIANTS:_fsh.glsl=tm_fsh.dksh)
 IMAGESTORE_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/imagestore*.glsl)))
 PATCHED_DKSH := $(UP_DKSH) $(IMAGESTORE_DKSH) benchfetchbuf_csh.dksh benchfetchrow_csh.dksh
+PATCHED_DKSH += depthcopy_fsh.dksh
 PATCHED_DKSH += $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/benchfast*.glsl)))
 $(PATCHED_DKSH) nvn_upscale.o: uam-kind
 $(PATCHED_DKSH): $(O2N_UAM)

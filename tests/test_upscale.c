@@ -152,6 +152,9 @@ static void check_modes(const char *game_path, const char *settings_path)
     assert(!grid.rgb_nz && grid.a_nz == 16 && grid.amin == 255 && grid.amax == 255);
     o2n_ui_sample(&grid, 0x000000ff);
     assert(grid.rgb_nz == 1 && grid.a_nz == 16 && !grid.amin);
+    assert(!o2n_ui_followup(200, 199) && !o2n_ui_followup(200, 200));
+    assert(o2n_ui_followup(200, 230) && o2n_ui_followup(200, 290));
+    assert(o2n_ui_followup(200, 380) && !o2n_ui_followup(200, 381));
     assert(o2n_ui_probe(true, 66) && o2n_ui_probe(true, 900) && !o2n_ui_probe(false, 900));
     DkImageRect area = {10, 20, 0, 640, 360, 1};
     DkImageRect center = o2n_ui_point(area, 0), corner = o2n_ui_point(area, 15);

@@ -8,6 +8,7 @@
 
 #include "o2n/codec.h"
 
+#define O2N_NSO_EXECUTE_ONLY (1u << 6)
 #define O2N_NSO_HEADER_SIZE 0x100
 #define O2N_NSO_INPUT_SIZE (64u << 10)
 

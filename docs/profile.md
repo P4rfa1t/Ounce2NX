@@ -155,7 +155,7 @@ the GPU and timing keys:
 
 | Key | What it does |
 |---|---|
-| `gpu_mapped_buffers = on \| off` | Default `off` returns GPU addresses. Enable only for clients that dereference ordinary mapped buffer addresses on the CPU. Each bind must then translate the pointer back to a GPU address. |
+| `gpu_mapped_buffers = on \| off` | The wrapper carries the profile default (normally `off`, returning GPU addresses) for older SD configurations. An explicit `game.ini` setting takes precedence. Enable only for clients that dereference ordinary mapped buffer addresses on the CPU. Each bind must then translate the pointer back to a GPU address. |
 | `gpu_render_condition = on \| off` | the game's occlusion tests reach the GPU, so hidden objects are not drawn (default `on`) |
 | `gpu_target_barrier = on \| off \| alternate \| smart` | Defaults to on. Off omits extra target barriers. Alternate toggles them each pacing window. Smart tracks up to 32 written storage ranges per queue and waits on overlaps, unknown reads, transfers, compute, overflow and list completion. The pacing log reports extra barriers and savings. |
 | `gpu_half_rate_shader = <16 hex digits>` | Repeat up to eight times, one nonzero pixel shader key per line. Omit to disable. Matching offscreen draws run on even frames and are skipped on odd frames, counting from zero at startup. Use only for persistent secondary targets. Clears, copies and other draws still run and can erase the previous result. Window targets are excluded. |

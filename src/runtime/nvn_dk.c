@@ -934,7 +934,8 @@ static __attribute__((noinline)) DkMemBlock memblock_create(const DkMemBlockMake
     return memblock_make(mm, (uint64_t)(uintptr_t)__builtin_return_address(0), true, false);
 }
 
-static bool g_copy_2d_ok[NVN_FORMAT_COUNT];
+static bool g_copy_ok[NVN_FORMAT_COUNT];
+static DkMemBlock g_depth_code, g_depth_data;
 
 /* Independent of the optional cached NVN tests. Use a private graphics
    queue with Zcull enabled, even when the game's queue disables it. */
@@ -943,9 +944,15 @@ static void dk_copy_check(DkDevice dev)
     DkCmdBuf volatile cb = NULL;
     DkQueue volatile queue = NULL;
     DkMemBlock volatile image = NULL, data = NULL, code = NULL;
+    /* Keep the failure site even when deko3d jumps out of the probe. */
+    const char *volatile stage = "allocation";
+    volatile uint32_t format = 0;
+    memset(g_copy_ok, 0, sizeof(g_copy_ok));
     NvnGuard g;
     if (GUARD_TRY(&g)) {
-        O2N_ERR("NVN self-test: SrcCopy deko3d error 0x%x", g_guard_rc);
+        O2N_ERR("NVN self-test: %s fmt=0x%x deko3d error 0x%x at %s",
+                format == NVN_FORMAT_DEPTH32F ? "3D depth copy" : "2D SrcCopy",
+                format, g_guard_rc, stage);
         goto out;
     }
     DkCmdBufMaker cm;
@@ -964,7 +971,7 @@ static void dk_copy_check(DkDevice dev)
     mm.flags |= DkMemBlockFlags_Code;
     code = data ? memblock_create(&mm) : NULL;
     if (!data) {
-        O2N_ERR("NVN self-test: SrcCopy allocation failed, keeping CE");
+        O2N_ERR("NVN self-test: graphics copy allocation failed, keeping CE");
         goto out;
     }
     /* Depth last so its page kinds never get reused for colour. */
@@ -972,10 +979,12 @@ static void dk_copy_check(DkDevice dev)
                                       NVN_FORMAT_R8, NVN_FORMAT_R16F, NVN_FORMAT_DEPTH32F};
     for (unsigned i = 0; i < sizeof(formats); i++) {
         uint32_t f = formats[i];
-        g_copy_2d_ok[f] = o2n_nvn_copy_probe(dev, queue, cb, image, data, code, f);
-        O2N_INFO("NVN self-test: 2D SrcCopy fmt=0x%x%s %s", f,
-                 f == NVN_FORMAT_DEPTH32F ? " + depth test/Zcull" : "",
-                 g_copy_2d_ok[f] ? "passed" : "unverified, keeping CE");
+        format = f;
+        g_copy_ok[f] = o2n_nvn_copy_probe(dev, queue, cb, image, data, code, f, &stage);
+        O2N_INFO("NVN self-test: %s fmt=0x%x%s %s",
+                 f == NVN_FORMAT_DEPTH32F ? "3D depth copy" : "2D SrcCopy", f,
+                 f == NVN_FORMAT_DEPTH32F ? " + nearest scale/depth test/Zcull" : "",
+                 g_copy_ok[f] ? "passed" : "unverified, keeping CE");
         if (dkQueueIsInErrorState(queue)) {
             break;
         }
@@ -988,11 +997,18 @@ out:
     if (cb) {
         dkCmdBufDestroy(cb);
     }
-    if (code) {
-        dkMemBlockDestroy(code);
-    }
-    if (data) {
-        dkMemBlockDestroy(data);
+    if (g_copy_ok[NVN_FORMAT_DEPTH32F]) {
+        /* The private queue is gone. Reuse its data block for disjoint
+           queue descriptor slices until the device is torn down. */
+        g_depth_code = code;
+        g_depth_data = data;
+    } else {
+        if (code) {
+            dkMemBlockDestroy(code);
+        }
+        if (data) {
+            dkMemBlockDestroy(data);
+        }
     }
     if (image) {
         dkMemBlockDestroy(image);
@@ -3883,9 +3899,10 @@ static uint32_t make_device(uint32_t origin, uint32_t depth)
         dk_zcull_check(g_nvn.dev);
         dk_tic_check(g_nvn.dev);
         dk_imagestore_check(g_nvn.dev);
-        dk_copy_check(g_nvn.dev);
         dk_rg16_imagestore_check(g_nvn.dev);
     }
+    /* The launcher test device can have a different origin from the game. */
+    dk_copy_check(g_nvn.dev);
     /* The translated shaders' support buffer (binding 0 of every stage):
        render scale 1, no alpha test, no BGRA targets; the viewport fields
        are pushed with the viewport. */
@@ -9634,9 +9651,6 @@ static void compute_wait(NvnQueueHost *q);
    for the frame trace's split of a replay (NC_SUBMIT). */
 static uint64_t g_handoff_ticks, g_handoff_n;
 
-/* Full barriers alone do not join the copy engine to the 3D channel. */
-void o2n_dkCmdBufEngineSync(DkCmdBuf obj, DkGpuAddr sem, uint32_t payload, bool to_copy);
-
 static void fp_transfer(NvnQueueHost *q, unsigned kind, uint64_t bytes);
 
 static void ce_sync(NvnQueueHost *q, bool to_copy)
@@ -9682,9 +9696,9 @@ typedef struct {
     uint32_t images, blits, staged, flags;
     uint16_t run;
     uint8_t kind;
-    bool fast;
+    bool fast, depth_draw;
     const char *reject;
-    uint8_t src_view, dst_view;
+    NvnView src_view, dst_view;
 } CopyOp;
 
 enum { COPY_EARLY = 1, COPY_SPLIT = 2, COPY_SYNC = 4, COPY_WAIT = 8 };
@@ -9695,7 +9709,7 @@ static struct {
 } g_copy_events[NVN_MAX_QUEUES];
 
 static CopyOp *g_copy_op;
-static uint64_t g_copy_fast, g_copy_ce;
+static uint64_t g_copy_fast, g_depth_draws, g_copy_ce;
 static void copy_event(NvnQueueHost *q, unsigned event);
 static void copy_record(NvnQueueHost *q, uint32_t op, const void *pl);
 static void fp_run(NvnQueueHost *q, unsigned next);
@@ -11857,6 +11871,9 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                         have ? &have->valid.sbuf : NULL, DK_NUM_STORAGE_BUFS, sizeof(DkBufExtents));
             }
             if (want->valid.tex) {
+                if (st == DkStage_Fragment && (want->valid.tex & 1u)) {
+                    rs->frag_tex0 = want->tex[0];
+                }
                 bc_send(cb, st, 2, want->tex, want->valid.tex, have ? have->tex : NULL,
                         have ? &have->valid.tex : NULL, DK_NUM_TEXTURE_BINDINGS, sizeof(DkResHandle));
             }
@@ -12622,32 +12639,39 @@ static void mk_report(void)
     }
 }
 
-/* A draw whose vertex attributes read a buffer slot with no buffer bound:
-   the GPU fetches those vertices at address 0 (the first 8 such draws are
-   logged, with the attributes and the vertex shader). */
-static uint32_t g_vtx_logged;
+/* Only occupancy matters for this diagnostic, not the buffer address. */
+static inline void vtx_buffer_note(NvnReplayState *rs, unsigned slot, uint64_t addr)
+{
+    if (!!rs->vbuf_addr[slot] != !!addr) {
+        rs->vtx_checked = 0;
+    }
+    rs->vbuf_addr[slot] = addr;
+}
+
 static void vtx_check(NvnQueueHost *q)
 {
-    const NvnReplayState *rs = &q->rs;
-    uint32_t bad = 0, slot = 0;
-    if (g_vtx_logged >= 8 || rs->vtx_ok) {
+    static O2nVertexWarnings warnings;
+    NvnReplayState *rs = &q->rs;
+    if (rs->vtx_checked && (!rs->vtx_missing || rs->vtx_checked_vs == rs->gkey_vs)) {
         return;
     }
-    for (uint32_t i = 0; i < rs->nvattr && i < 32; i++) {
-        uint32_t w = rs->vattr[i];
-        if (!(w & 0x40u) && (w & 31u) < 16 && !rs->vbuf_addr[w & 31u]) {
-            if (!bad) {
-                slot = w & 31u;
+    if (!rs->vtx_checked) {
+        rs->vtx_missing = 0;
+        for (uint32_t i = 0; i < rs->nvattr && i < 32; i++) {
+            uint32_t w = rs->vattr[i];
+            if (!(w & 0x40u) && (w & 31u) < 16 && !rs->vbuf_addr[w & 31u]) {
+                rs->vtx_missing |= 1u << i;
             }
-            bad |= 1u << i;
         }
+        rs->vtx_checked = 1;
     }
-    if (!bad) {
-        q->rs.vtx_ok = 1;
+    uint32_t bad = rs->vtx_missing;
+    uint64_t key = rs->gkey_vs;
+    rs->vtx_checked_vs = key;
+    if (!o2n_nvn_vertex_warning(&warnings, key, bad)) {
         return;
     }
-    g_vtx_logged++;
-    uint64_t key = stage_key(rs->gprog[DkStage_Vertex], DkStage_Vertex);
+    uint32_t slot = rs->vattr[__builtin_ctz(bad)] & 31u;
     O2N_ERR("NVN: queue %u record %lu: a draw with vertex shader %016lx reads attributes 0x%x from "
             "buffer slots with no buffer (first: attribute %u, slot %u; %u attributes bound, the "
             "first %08x %08x %08x %08x)",
@@ -13707,6 +13731,13 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
     if (mask & DkStageFlag_GraphicsMask) {
         rs->gfx_image_stages &= ~mask;
         o2n_nvn_program_slots(q->cb, mask, r->prog, rs->gprog, rs->gover, &rs->gs_off);
+        if (!r->prog) {
+            for (unsigned st = 0; st < DkStage_MaxGraphics; st++) {
+                if (mask & (1u << st)) {
+                    rs->bound_graphics[st] = NULL;
+                }
+            }
+        }
         rs->gdirty |= (uint8_t)(mask & DkStageFlag_GraphicsMask);
         rs->dirty |= NVN_DIRTY_GFX;
         rs->gs_check = 1;
@@ -13762,6 +13793,12 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
        turn the graphics stages off, which the game did not ask for. */
     if ((mask & DkStageFlag_GraphicsMask) && (n || !csh)) {
         dkCmdBufBindShaders(q->cb, mask & DkStageFlag_GraphicsMask, sh, n);
+        for (unsigned st = 0; st < DkStage_MaxGraphics; st++) {
+            if (mask & (1u << st)) {
+                NvnShader *bound = stage_shader(rs, st);
+                rs->bound_graphics[st] = bound ? &bound->shader : NULL;
+            }
+        }
     }
     if (csh) {
         dkCmdBufBindShaders(q->cb, DkStageFlag_Compute, &csh, 1);
@@ -16507,6 +16544,9 @@ static bool black_controls(NvnQueueHost *q, unsigned qi, unsigned id)
     dkCmdBufClearColorFloat(cb, 0, DkColorMask_RGBA, 1, 0, 1, 1);
     black_grid(q, qi, id, ISO_CLEAR);
     dkCmdBufClearColorFloat(cb, 0, DkColorMask_RGBA, 0, 0, 0, 0);
+    /* The control bypasses vattrib_bind. Its fixed attributes must not
+       survive ui_restore's identical-state check on the original draw. */
+    q->rs.vattr_nsent = NVN_VSTATE_NONE;
     dkCmdBufBindVtxAttribState(cb, NULL, 0);
     dkCmdBufBindVtxBufferState(cb, NULL, 0);
     dkCmdBufBindShaders(cb, DkStageFlag_GraphicsMask,
@@ -18825,9 +18865,11 @@ static bool gpu_block(uint64_t gpu, uint64_t size, DkMemBlock *mb, uint32_t *off
    out of the deko3d view: copies add it to their region's z. */
 static uint32_t view_slice(const RecTarget *t)
 {
+    if (!(t->view.set & NVN_VIEW_LAYERS) || !t->view.min_layer) {
+        return 0;
+    }
     const NvnTexHost *h = t->tex ? nvn_tex_host(t->tex) : NULL;
-    return h && h->target == NVN_TARGET_3D && (t->view.set & NVN_VIEW_LAYERS) ? t->view.min_layer
-                                                                            : 0;
+    return h && h->target == NVN_TARGET_3D ? t->view.min_layer : 0;
 }
 
 void o2nCmdBufSetColorTargetLayer(DkCmdBuf obj, uint32_t id, uint32_t first, uint32_t count);
@@ -18850,10 +18892,8 @@ static void rt_bind(DkCmdBuf cb, NvnReplayState *rs, const RecRenderTargets *r,
             set |= (uint8_t)(1u << i);
         }
     }
-    for (uint32_t i = 0; i < 8; i++) {
-        if ((rs->rt_layer & ~set) >> i & 1) {
-            o2nCmdBufSetColorTargetLayer(cb, i, 0, 0);
-        }
+    for (unsigned stale = rs->rt_layer & ~set; stale; stale &= stale - 1) {
+        o2nCmdBufSetColorTargetLayer(cb, __builtin_ctz(stale), 0, 0);
     }
     rs->rt_layer = set;
 }
@@ -18943,8 +18983,7 @@ static void fp_image_copy(NvnQueueHost *q, unsigned kind, const RecTarget *t,
 /* Layout creation requests Usage2DEngine on ordinary block-linear 2D
    textures. Exclude native, promoted and cut layouts and nonidentity views.
    Compare backing bytes, since distinct GPU mappings can alias one pool. */
-/* NULL means the boot-tested 2D path is safe. Save the first reason
-   during replay, before texture slots can be reused. */
+/* Save the first rejection during replay, before texture slots can be reused. */
 static const char *copy_fast_side(const RecTarget *t, const NvnCopyRegion *r,
                                   O2nNvnRangeBounds *span)
 {
@@ -18965,6 +19004,11 @@ static const char *copy_fast_side(const RecTarget *t, const NvnCopyRegion *r,
                               h->width, h->height, r)) {
         return h->samples > 1 ? "samples" : "layout/region";
     }
+    /* These are exactly layout_make's UsageRender and Usage2DEngine
+       conditions for the unmodified block-linear 2D layouts above. */
+    if (!o2n_nvn_render_format(h->format) || !copy_2d_ok(t)) {
+        return "usage";
+    }
     const NvnPoolHost *p = &g_nvn.pools[h->pool - 1];
     if (!p->used || p->serial != h->pool_serial || !p->cpu || p->alias || p->vp ||
         h->poff < 0 || (uint64_t)h->poff >= p->size || !h->bytes ||
@@ -18973,19 +19017,19 @@ static const char *copy_fast_side(const RecTarget *t, const NvnCopyRegion *r,
     }
     span->lo = (uintptr_t)p->cpu + h->poff;
     span->hi = span->lo + h->bytes;
-    return NULL;
+    return span->lo < (uintptr_t)p->cpu || span->hi <= span->lo ? "pool/mapping" : NULL;
 }
 
-static const char *copy_2d_reject(const RecCopyT2T *r, bool in_run)
+static bool depth_restore_ready(const NvnQueueHost *q);
+
+static const char *copy_graphics_reject(const RecCopyT2T *r, const NvnQueueHost *q)
 {
+    bool in_run = q->ce_run;
     if (in_run) {
         return "open-CE";
     }
-    if (r->mark != REC_T2T_COPY || r->flags) {
+    if (r->mark != REC_T2T_COPY || (r->flags & ~(NVN_COPY_LINEAR_FILTER | NVN_COPY_ENGINE_2D))) {
         return r->flags ? "flags" : "special-copy";
-    }
-    if (r->sr.width != r->dr.width || r->sr.height != r->dr.height) {
-        return "scale";
     }
     O2nNvnRangeBounds src, dst;
     const char *reason = copy_fast_side(&r->src, &r->sr, &src);
@@ -18996,10 +19040,27 @@ static const char *copy_2d_reject(const RecCopyT2T *r, bool in_run)
         return reason;
     }
     uint32_t sf = nvn_tex_host(r->src.tex)->format, df = nvn_tex_host(r->dst.tex)->format;
-    if (!o2n_nvn_copy_pair(sf, df, g_copy_2d_ok)) {
-        return sf == df ? "self-test" : "format";
+    bool overlap = o2n_nvn_range_overlaps(src, dst);
+    if (sf == NVN_FORMAT_DEPTH32F && df == sf) {
+        if (!o2n_nvn_depth_draw_ok(&r->sr, &r->dr, r->flags, g_copy_ok[sf], in_run, overlap)) {
+            return overlap ? "overlap" : r->flags ? "flags" : !g_copy_ok[sf] ? "self-test" : "scale";
+        }
+        return depth_restore_ready(q) ? NULL : "draw-state";
     }
-    return o2n_nvn_range_overlaps(src, dst) ? "overlap" : NULL;
+    if (o2n_nvn_direct_conversion(sf, df, r->flags, in_run, overlap)) {
+        return copy_converts(r) ? NULL : "conversion";
+    }
+    if (overlap) {
+        return "overlap";
+    }
+    /* Preserve effective view formats, including paired RGBA8 aliases. */
+    if (copy_format(&r->src) != copy_format(&r->dst)) {
+        return "conversion";
+    }
+    if (!o2n_nvn_copy_pair(sf, df, g_copy_ok)) {
+        return sf == df && o2n_nvn_copy_format(sf) ? "self-test" : "format";
+    }
+    return NULL;
 }
 
 static bool layered_target(uint32_t target)
@@ -19313,6 +19374,41 @@ static bool missing_targets(const RecRenderTargets *r, unsigned n, bool depth)
     return o2n_rt_missing(colors, n, r->depth.tex != 0, depth);
 }
 
+/* Check before choosing the graphics path. A stale RT slot or program,
+   a deferred state change or an active game query makes a draw unsafe. */
+static bool depth_restore_ready(const NvnQueueHost *q)
+{
+    const NvnReplayState *rs = &q->rs;
+    /* Vertex cannot be disabled. Neither descriptor set can be restored
+       to an unbound address, and viewport zero has no implicit game size. */
+    if (!rs->bound_graphics[DkStage_Vertex] || !rs->tex_pool[0] || !rs->samp_pool[0] ||
+        !(rs->vp_set & 1u) || rs->pending_queries || rs->depth_bounds ||
+        rs->disp_conservative || rs->held.held ||
+        rs->fold_live || rs->gs_off || rs->disp_rebind || rs->disp_scissors ||
+        g_missing_rt[q - g_nvn.queues] || !rs->have_rt || rs->last_rt.ncolor > 8) {
+        return false;
+    }
+    for (unsigned i = 0; i < DkStage_MaxGraphics; i++) {
+        const NvnShader *sh = stage_shader(rs, i);
+        if (rs->gover[i] || (sh ? &sh->shader : NULL) != rs->bound_graphics[i]) {
+            return false;
+        }
+    }
+    const RecRenderTargets *r = &rs->last_rt;
+    for (unsigned i = 0; i <= r->ncolor; i++) {
+        const RecTarget *target = i ? &r->color[i - 1] : &r->depth;
+        if (target->tex) {
+            const NvnTexHost *t = nvn_tex_host(target->tex);
+            DkImageView view;
+            if (!t || !t->used || !t->ok || t->gen != rs->last_rt_gen[i] ||
+                t->gpu != rs->last_rt_gpu[i] || !target_view(target, &view)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static void ui_targets(NvnQueueHost *q)
 {
     NvnReplayState *rs = &q->rs;
@@ -19330,6 +19426,29 @@ static void ui_targets(NvnQueueHost *q)
     uint32_t n = rt_views(r, cv, pc, &dv, &depth);
     g_missing_rt[q - g_nvn.queues] |= missing_targets(r, n, depth);
     bind_game_targets(q->cb, rs, pc, n, depth ? &dv : NULL);
+}
+
+static void inline_depth_copy(NvnQueueHost *q, const DkImage *src, const DkImage *dst,
+                              const DkImageRect *dr, bool tiled)
+{
+    NvnReplayState *rs = &q->rs;
+    DkCmdBuf cb = q->cb;
+    unsigned qi = q - g_nvn.queues;
+    tc_apply(cb, rs, false);
+    nvn_depth_copy_draw(cb, dkMemBlockGetGpuAddr(g_depth_data) + 64u * qi, src, dst, dr);
+
+    /* Rebuild the original views (including layer registers or null RT).
+       UI_STATE restores all graphics stages, vertex layout, raster, output,
+       sample mask, viewport 0, swizzle and scissor. Force attribute emission
+       despite the identical-state cache. Buffer addresses were never changed. */
+    ui_targets(q);
+    rs->vattr_nsent = NVN_VSTATE_NONE;
+    ui_restore(q, UI_STATE);
+    dkCmdBufBindImageDescriptorSet(cb, rs->tex_pool[0], (uint32_t)rs->tex_pool[1]);
+    dkCmdBufBindSamplerDescriptorSet(cb, rs->samp_pool[0], (uint32_t)rs->samp_pool[1]);
+    dkCmdBufBindTexture(cb, DkStage_Fragment, 0, rs->frag_tex0);
+    dkCmdBufBarrier(cb, DkBarrier_None, DkInvalidateFlags_Descriptors);
+    tc_apply(cb, rs, tiled);
 }
 
 static void disp_rebind(NvnQueueHost *q)
@@ -19806,7 +19925,8 @@ static void state_op(NvnQueueHost *q, const RecWords *r)
            is 0xFFFF): SetSampleMask(-1) would fail the GPU channel with a
            method error at MultisampleSampleMask. The bits above sample 15
            select no sample here. */
-        dkCmdBufSetSampleMask(cb, w1 & 0xffffu);
+        rs->diag_mask = w1 & 0xffffu;
+        dkCmdBufSetSampleMask(cb, rs->diag_mask);
         break;
     case ST_CONSERVATIVE:
         rs->disp_conservative = w1 != 0;
@@ -21072,7 +21192,7 @@ static void vattrib_bind(NvnReplayState *rs, DkCmdBuf cb, const uint32_t *words,
     dkCmdBufBindVtxAttribState(cb, (const DkVtxAttribState *)w, n);
     memcpy(rs->vattr, w, n * sizeof(w[0]));
     rs->nvattr = n;
-    rs->vtx_ok = 0;
+    rs->vtx_checked = 0;
 }
 
 _Static_assert(sizeof(DkBlendState) == 4 && sizeof(DkColorWriteState) == 4 &&
@@ -21097,6 +21217,7 @@ static __attribute__((noinline)) void held_send(NvnQueueHost *q)
             if (h->vbuf & (1u << s)) {
                 DkBufExtents e = {h->vbuf_addr[s], h->vbuf_size[s]};
                 dkCmdBufBindVtxBuffers(cb, s, &e, 1);
+                vtx_buffer_note(&q->rs, s, e.addr);
                 /* A held bind bypasses bc_send and supersedes any queued value. */
                 q->rs.vbo_valid &= ~(1u << s);
                 q->rs.vbo_dirty &= ~(1u << s);
@@ -21615,9 +21736,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
     }
     DkCmdBuf cb = q->cb;
-    /* Leave an existing CE batch intact. A standalone SrcCopy uses the
-       graphics channel's 2D subchannel between full graphics barriers. */
-    const char *reject = op == OP_COPY_T2T ? copy_2d_reject(pl, q->ce_run) : NULL;
+    /* Leave existing CE batches intact. Snapshot tiled mode before the
+       entry flush, which may disable the cache in MRT mode. */
+    bool tiled = rs->tc_hw == 1;
+    const char *reject = op == OP_COPY_T2T ? copy_graphics_reject(pl, q) : NULL;
+    bool depth_draw = false;
     bool fast = op == OP_COPY_T2T && !reject;
     if (copy && q->ce_run && q->ce_intervening) {
         fp_transfer(q, O2N_PT_JOINED, 0);
@@ -21632,9 +21755,14 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                                            q->cs_open || q->cs_img_open, rs->tc_hw == 1);
         fp_run(q, FP_COPY_RUN);
         uint32_t inv = q->cs_open ? DkInvalidateFlags_Image | DkInvalidateFlags_Shader : 0;
+        if (fast) {
+            inv |= DkInvalidateFlags_Image;
+        }
         if (!gfx_image_wait(q, inv)) {
             tc_flush(cb, rs);
-            if (!q->ce_ordered && covered) {
+            if (fast && (!covered || (inv & ~prior.inv))) {
+                dkCmdBufBarrier(cb, DkBarrier_Full, inv);
+            } else if (!q->ce_ordered && covered) {
                 g_copy_waits_saved++;
             } else if (!q->ce_ordered || rs->tc_hw == 1) {
                 dkCmdBufBarrier(cb, DkBarrier_Full, inv);
@@ -21653,8 +21781,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (g_copy_op && op == OP_COPY_T2T) {
             const RecCopyT2T *r = pl;
             g_copy_op->reject = reject;
-            g_copy_op->src_view = r->src.view.set;
-            g_copy_op->dst_view = r->dst.view.set;
+            g_copy_op->src_view = r->src.view;
+            g_copy_op->dst_view = r->dst.view;
         }
     }
     switch (op) {
@@ -21701,7 +21829,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             color_seen_note(q, r->color[i].tex, &r->color[i].view);
             wlog_tex(q, W_COLOR, r->color[i].tex, &r->color[i].view, NULL);
             static bool slice_noted;
-            if (view_slice(&r->color[i]) && !slice_noted) {
+            if (!slice_noted && view_slice(&r->color[i])) {
                 slice_noted = true; /* a note: o2nCmdBufSetColorTargetLayer binds the slice */
                 O2N_INFO("NVN: texture %u, a 3D texture, is a render target at slice %u (the "
                          "target's base layer)",
@@ -21976,8 +22104,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             } else {
                 dkCmdBufBindVtxBuffers(cb, r->slot, &e, 1);
             }
-            rs->vbuf_addr[r->slot] = r->addr;
-            rs->vtx_ok &= r->addr != 0;
+            vtx_buffer_note(rs, r->slot, r->addr);
         }
         break;
     }
@@ -22577,22 +22704,46 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         sr.z += view_slice(&r->src);
         dr.z += view_slice(&r->dst);
-        uint32_t sbw, sbh, dbw, dbh;
-        copy_block(&r->src, &sbw, &sbh);
-        copy_block(&r->dst, &dbw, &dbh);
-        bool converts = copy_converts(r);
         if (fast) {
+            const NvnTexHost *src = nvn_tex_host(r->src.tex);
+            const NvnTexHost *dst = nvn_tex_host(r->dst.tex);
+            if (src->format == NVN_FORMAT_DEPTH32F) {
+                wlog_tex(q, W_COPY, r->dst.tex, &r->dst.view, &r->dr);
+                fp_image_copy(q, O2N_PT_T2T, &r->dst, &dv, dr, true);
+                inline_depth_copy(q, &src->img, &dst->img, &dr, tiled);
+                depth_draw = true;
+                g_depth_draws++;
+                if (g_copy_op) {
+                    g_copy_op->depth_draw = true;
+                }
+                break;
+            }
+            if (src->format != dst->format || sr.width != dr.width || sr.height != dr.height ||
+                (r->flags & NVN_COPY_ENGINE_2D)) {
+                /* Exactly the existing direct 2D blit, without a CE handoff.
+                   Both sides passed the 2D-only gate, so no staging here. */
+                if (g_copy_op) {
+                    g_copy_op->fast = true;
+                }
+                g_copy_fast++;
+                wlog_tex(q, W_BLIT, r->dst.tex, &r->dst.view, &r->dr);
+                blit_image(q, &r->src, &sv, sr, &r->dst, &dv, dr, copy_flags(r->flags));
+                break;
+            }
             wlog_tex(q, W_COPY, r->dst.tex, &r->dst.view, &r->dr);
             fp_image_copy(q, O2N_PT_T2T, &r->dst, &dv, dr, true);
             if (g_copy_op) {
                 g_copy_op->fast = true;
                 g_copy_op->blits++;
             }
-            const NvnTexHost *src = nvn_tex_host(r->src.tex);
             g_copy_fast++;
-            nvn_copy_blit(cb, src->format, &src->img, &nvn_tex_host(r->dst.tex)->img, &sr);
+            nvn_copy_blit(cb, src->format, &src->img, &dst->img, &sr, &dr);
             break;
         }
+        uint32_t sbw, sbh, dbw, dbh;
+        copy_block(&r->src, &sbw, &sbh);
+        copy_block(&r->dst, &dbw, &dbh);
+        bool converts = copy_converts(r);
         if (sbw * sbh > 1 || dbw * dbh > 1) {
             /* NVN's regions count texels. deko3d 0.5.0's dkCmdBufCopyImage
                hands its rectangles to the copy engine unchanged, which counts
@@ -22732,6 +22883,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             /* ResetCounter. deko3d resets the samples-passed counter for
                the timestamps, which have nothing to reset. */
             if (r->stage < 17) {
+                if (r->stage > 0 && r->stage < 16) {
+                    rs->pending_queries |= 1u << r->stage;
+                }
                 dkCmdBufResetCounter(cb, (DkCounter)map[r->stage]);
             } else {
                 ONCE("NVN: ResetCounter type %u is unknown; skipped", r->stage);
@@ -22739,6 +22893,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         } else if (r->stage < 17) {
             wlog_buf(q, W_REPORT, r->addr, 16);
             dkCmdBufReportCounter(cb, (DkCounter)map[r->stage], r->addr);
+            rs->pending_queries &= ~(1u << r->stage);
             ts_note(q, r->addr, r->stage);
         } else {
             ONCE("NVN: ReportCounter type %u is unknown; a timestamp is written instead",
@@ -22916,7 +23071,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     if (fast) {
         fp_copy_mark(q, true);
-        dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Zcull);
+        if (!depth_draw) {
+            dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Zcull);
+        }
         fp_run(q, FP_IDLE);
     }
     if (rs->disp_scissors) {
@@ -23556,7 +23713,8 @@ static bool pass_frame(uint64_t after_present);
 
 static bool probe_due(uint64_t n)
 {
-    return o2n_ui_probe(g_o2n_gfx.diagnostics, n) || n <= 3 || n == 60 || n % 600 == 0 ||
+    return (g_black_active && o2n_ui_followup(g_black_last, n)) ||
+           o2n_ui_probe(g_o2n_gfx.diagnostics, n) || n <= 3 || n == 60 || n % 600 == 0 ||
            (n && pass_frame(n - 1));
 }
 
@@ -23634,6 +23792,11 @@ static void probe_read(PresentProbe *p)
     for (int i = 0; i < PROBE_POINTS; i++) {
         px[i] = *(const volatile uint32_t *)(b + i * PROBE_STRIDE);
     }
+    uint32_t signature = 2166136261u;
+    for (unsigned i = 0; i < PROBE_POINTS; i++) {
+        signature = (signature ^ px[i]) * 16777619u;
+    }
+    o2n_stall_screen(p->present, signature);
     uint32_t strip = *(const volatile uint32_t *)(b + PROBE_STRIP * PROBE_STRIDE);
     const volatile uint8_t *t = b + PROBE_TEX * PROBE_STRIDE;
     if (report) {
@@ -25432,6 +25595,12 @@ static uint32_t device_reset(void)
     g_rb_failed = g_rbc_failed = false;
     g_rb_state = 0;
     memset(g_rb_fenced, 0, sizeof(g_rb_fenced));
+    if (g_depth_code) {
+        dkMemBlockDestroy(g_depth_code);
+        dkMemBlockDestroy(g_depth_data);
+        g_depth_code = g_depth_data = NULL;
+        g_copy_ok[NVN_FORMAT_DEPTH32F] = false;
+    }
     dkDeviceDestroy(g_nvn.dev);
     g_nvn.dev = NULL;
     O2N_INFO("NVN: deko3d device closed (%u deko3d errors so far)", g_dk_errors);
@@ -26915,11 +27084,22 @@ static void slow_copy_log(void)
             copy_side_name(src, sizeof(src), &o->src);
             copy_side_name(dst, sizeof(dst), &o->dst);
             O2N_INFO("  %s CopyImage=%u BlitImage=%u staged=%u flags=%x src=%s dst=%s",
-                     o->fast ? "2D-copy-fast" : kinds[o->blits ? O2N_PT_BLIT : o->kind],
+                     o->depth_draw ? "3D-depth-copy"
+                     : o->fast     ? "2D-copy-fast"
+                                   : kinds[o->blits ? O2N_PT_BLIT : o->kind],
                      o->images, o->blits, o->staged, o->flags, src, dst);
             if (o->kind == O2N_PT_T2T) {
                 O2N_INFO("  SrcCopy gate=%s views=%x/%x", o->reject ? o->reject : "pass",
-                         o->src_view, o->dst_view);
+                         o->src_view.set, o->dst_view.set);
+                if (o->reject && !strcmp(o->reject, "view")) {
+                    for (unsigned k = 0; k < 2; k++) {
+                        const NvnView *v = k ? &o->dst_view : &o->src_view;
+                        O2N_INFO("    %s set=%x base_level=%u nlevels=%u min_layer=%u "
+                                 "nlayers=%u format=%x target=%u",
+                                 k ? "dst" : "src", v->set, v->base_level, v->nlevels,
+                                 v->min_layer, v->nlayers, v->format, v->target);
+                    }
+                }
             }
         }
     }
@@ -26934,9 +27114,9 @@ static void slow_copy_log(void)
 static void fp_pass_log(uint64_t n)
 {
     slow_copy_log();
-    O2N_INFO("NVN: texture copies 2D-copy-fast=%lu CE-copy=%lu",
-             (unsigned long)g_copy_fast, (unsigned long)g_copy_ce);
-    g_copy_fast = g_copy_ce = 0;
+    O2N_INFO("NVN: texture copies 2D-copy-fast=%lu 3D-depth-copy=%lu CE-copy=%lu",
+             (unsigned long)g_copy_fast, (unsigned long)g_depth_draws, (unsigned long)g_copy_ce);
+    g_copy_fast = g_depth_draws = g_copy_ce = 0;
     uint64_t read = g_fp.w.inst_frames; /* the frames the sets' GPU time comes from */
     uint16_t order[O2N_PT_SHAPES];
     /* A pass drawn at several sizes in the window is one line (entries

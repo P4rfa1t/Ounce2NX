@@ -138,6 +138,15 @@
           "glsl": "^"
         }
       ]
+    },
+    {
+      "id": "6cb043dd33bf0018",
+      "what": "Compact sparse vertex input locations for Mesa and restore them for Maxwell.",
+      "rules": [
+        {
+          "glsl": "location\\s*=\\s*(1[6-9]|2[0-9]|3[01])\\s*\\)\\s*in\\b"
+        }
+      ]
     }
   ]
 }

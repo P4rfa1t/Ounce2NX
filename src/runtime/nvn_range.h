@@ -19,24 +19,53 @@ static inline bool o2n_nvn_copy_pair(uint32_t src, uint32_t dst, const bool *ver
     return src == dst && o2n_nvn_copy_format(src) && verified[src];
 }
 
+/* Only the nearest steps covered by the boot readbacks, on both axes.
+   Called after the full-surface check has established positive sizes. */
+static inline bool o2n_nvn_depth_copy_step(const NvnCopyRegion *src, const NvnCopyRegion *dst)
+{
+    int64_t w = src->width, h = src->height, dw = dst->width, dh = dst->height;
+    return (w == dw && h == dh) || (2 * w == dw && 2 * h == dh) ||
+           (4 * w == 3 * dw && 4 * h == 3 * dh);
+}
+
 static inline bool o2n_nvn_copy_2d_side(uint32_t format, uint32_t target, uint32_t samples,
                                         uint32_t layers, uint32_t levels, uint32_t width,
                                         uint32_t height, const NvnCopyRegion *r)
 {
-    return o2n_nvn_copy_format(format) && target == NVN_TARGET_2D && samples <= 1 &&
+    return (o2n_nvn_copy_format(format) || format == NVN_FORMAT_RGBA16F ||
+            format == NVN_FORMAT_RG11B10F) && target == NVN_TARGET_2D && samples <= 1 &&
            layers == 1 && levels == 1 && !r->x && !r->y && !r->z && r->depth == 1 &&
            r->width > 0 && r->height > 0 && (uint32_t)r->width == width &&
            (uint32_t)r->height == height;
 }
 
+/* After checking both full surfaces and their backing ranges. This pair
+   already uses BlitImage on the graphics channel, even at equal sizes. */
+static inline bool o2n_nvn_direct_conversion(uint32_t src, uint32_t dst, uint32_t flags,
+                                             bool in_run, bool overlap)
+{
+    return !in_run && !overlap && src == NVN_FORMAT_RGBA16F && dst == NVN_FORMAT_RG11B10F &&
+           !(flags & ~(NVN_COPY_LINEAR_FILTER | NVN_COPY_ENGINE_2D));
+}
+
+static inline bool o2n_nvn_depth_draw_ok(const NvnCopyRegion *src, const NvnCopyRegion *dst,
+                                        uint32_t flags, bool verified, bool in_run, bool overlap)
+{
+    return verified && !in_run && !overlap && !flags && o2n_nvn_depth_copy_step(src, dst);
+}
+
 /* For a single-level, single-layer 2D image an explicit base
-   view is equivalent to the default view exercised by the boot test. */
+   view with count zero (all remaining) also selects just the base.
+   Linear and sRGB aliases are interchangeable only for raw copies.
+   The caller must still compare the two effective view formats. */
 static inline bool o2n_nvn_copy_base_view(const NvnView *v, uint32_t format)
 {
     return !(v->set & ~(NVN_VIEW_LEVELS | NVN_VIEW_LAYERS | NVN_VIEW_FORMAT | NVN_VIEW_TARGET)) &&
-           (!(v->set & NVN_VIEW_LEVELS) || (!v->base_level && v->nlevels == 1)) &&
-           (!(v->set & NVN_VIEW_LAYERS) || (!v->min_layer && v->nlayers == 1)) &&
-           (!(v->set & NVN_VIEW_FORMAT) || v->format == format) &&
+           (!(v->set & NVN_VIEW_LEVELS) || (!v->base_level && v->nlevels <= 1)) &&
+           (!(v->set & NVN_VIEW_LAYERS) || (!v->min_layer && v->nlayers <= 1)) &&
+           (!(v->set & NVN_VIEW_FORMAT) || v->format == format ||
+            (format == NVN_FORMAT_RGBA8 && v->format == NVN_FORMAT_RGBA8_SRGB) ||
+            (format == NVN_FORMAT_RGBA8_SRGB && v->format == NVN_FORMAT_RGBA8)) &&
            (!(v->set & NVN_VIEW_TARGET) || v->target == NVN_TARGET_2D);
 }
 
