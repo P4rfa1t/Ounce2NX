@@ -366,6 +366,10 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
             count = O2N_ZRAM_MAX;
         }
         uint64_t meta = (count * sizeof(O2nZramPage) + 4095) & ~4095ull;
+        /* Reserve optional spill bookkeeping adjacent to the page index.
+           Its backing is acquired separately after the boot probes. */
+        uint64_t index_bytes = meta;
+        meta += o2n_reclaim_card_space(count);
         /* Keep the emergency pages above the metadata, inside the same
            hidden range excluded from game maps and own-memory scans. */
         uint64_t extra = o2n_reclaim_reserve_target();
@@ -381,7 +385,7 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
             extra = 0;
             arena = reserve_side(side, alias, O2N_ZRAM_CAP + meta);
         }
-        if (arena && meta && !o2n_commit_svc_map(arena + O2N_ZRAM_CAP, meta)) {
+        if (arena && meta && !o2n_commit_svc_map(arena + O2N_ZRAM_CAP, index_bytes)) {
             if (extra) {
                 o2n_reclaim_reserve_setup(side - extra);
             }

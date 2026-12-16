@@ -2,6 +2,109 @@
 
 Snapshot as of 2026-12-17. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
 
+## December 17 Phase 13 hardware candidates
+
+Build `fa4c47dc6891e23409190cc618de97ec8f32fa21`, NSO SHA-256
+`9f122fcf78005a6ccbbcd5f64663d9efd9176719b2e5071bdde9833ef32d9fdd`.
+Only PRAGMATA base and Splatoon Raiders update 65536 were packed.
+Both ExeFS copies match and both NPDMs reserve 24 MiB. Install both
+wrappers and sync the Splatoon Raiders game.ini. PRAGMATA game.ini
+is unchanged. The SD fix pack wins over the embedded one. Replace
+any existing PRAGMATA SD override with the archived fix or remove it.
+No hardware verdict yet.
+
+PRAGMATA passed Wwise and reached frame 64. Dispatch 6984 used
+`0f9d239bbb488411` to store zero through the pointer at push offset
+0x100. The fault binary identifies this program. Pool 6 blocks 3 and
+4 both covered offset 0x14b000 before raw table construction. The
+original shader bypassed that table. Verify the fix hit and writes
+on hardware. Pool 16 already had a depth range. It now retains requested
+page kinds across holes and replacements separately from live mappings.
+
+The full cache scan found 28554 shaders with native global operations.
+The compact override covers 748 raw keys including all observed in Round
+12, small compute modules and selected direct push-pointer accesses.
+Large unobserved variants remain in the main pack. Signed min and max
+use atomic compare-and-swap in GLSL windows. Rebuild the translator
+before regenerating. The missing PS `5367453d98983dab` matched both
+hashes in another OCIO member at offset 0x94a0. The two members give
+102 unique shaders. All 850 entries verified, fix pack SHA-256
+`e71dc3c11fe504b8da8d572595cf1eba246bf2e793ce2bfd266644047323ca8e`.
+
+Splatoon Raiders reached 632 presents. The wave queue count is reduced
+before sizing the free list and allocating the attached DSP buffer.
+Expect about 75 MiB in pool 3. Check for voice loss and later exhaustion.
+The old spill error combined allocation and filesystem failures. The
+alias link index alone needed about 7 MiB contiguous in the launcher.
+Spill bookkeeping now has a separate hidden mapping and stage diagnostics.
+Check for the 512 MiB open, spill and stage-back counts. Watch for
+refaults below the new 768 MiB urgent threshold. A denied refill keeps
+published credit. Spill can keep eight releasable slabs. The 16 MiB
+fault reserve and 48 MiB launcher are unchanged. Single-mip rejection
+is intentional. Lazy heap compression is separate from alias zram.
+
+Docker build, runtime map, patched uam, 23 general-register objects,
+translator self-tests, 251 Python tests and 60 C11 tests in normal and
+ASan/UBSan builds passed. Both generated INIs parsed and all 14 original
+instruction words matched. No deployment was performed.
+
+## December 17 local shader preparation
+
+CLI and desktop shader builds now run the selected version's or profile's
+`prepare_shaders.py` after translation when sources and the fix pack leave
+unresolved swaps. Generated GLSL stays in the work directory. Missing
+optional swaps warn and use the originals. Unconditional swaps are required.
+Use `--strict-swaps` to catch script failures and incomplete optional coverage.
+
+Fire Emblem generated 35 replacements in memory from local translations.
+The sandbox denied writes to the requested scratch folder. Six swap tests
+passed with inherited temporary directory permissions. Windows blocked the
+ZBIC executable and MSYS2 signal pipe, so repeat full discovery and
+`make check-public` outside the sandbox. No hardware or full pack run.
+
+## December 17 Phase 12 hardware candidates
+
+Build `452a007ce3d8772cb6e9baf916150872043aafc5`, NSO SHA-256
+`87db8ee1a94c56ef370f2b8bcac194266d0cb0a715f566e5dcafd38250a7ead2`.
+Only PRAGMATA base and Splatoon Raiders update 65536 were packed.
+Both ExeFS copies match the runtime and both NPDMs reserve 24 MiB.
+Sync both generated game.ini files. The PRAGMATA wrapper includes the
+same 70-shader fix and mapped buffer marker. No SD shader changes.
+No deployment or hardware verdict yet.
+
+PRAGMATA Round 11 shows a recursive output query on worker 697.
+The event stream open at main+0x47df018 failed on the virtual output
+stub. The sink returned 2 and called the failure notification at
+main+0x47660bc. It queried readiness inside initialization. The 5 ms
+loop at main+0x46fe120 waits for the initial result or output count
+to become nonzero. Both are zero until the caller can finish. This
+held up thread 695, then 690 and the two exchange waiters. The base
+profile skips that failure notification while preserving cleanup and
+fallback. The opt-in AudioOut bridge uses a real buffer release event.
+Check for the audout stereo line, sound and bank progress. Gain is
+fixed, statistics are zero and auxiliary output is silent. Bind
+conversion covers the three reported late CPU writes. Watch the
+unknown counter type 17 and subsequent texture loads.
+
+Splatoon Raiders was handheld with 720p presentation. The engine
+allocated 4K images independently. Twelve display size sites cover
+window setup, the ceiling, CapturedLayerDrawer and Layer3DCustomize,
+including level calculations. Verify actual dimensions and the
+derived RenderDisplay target. All 32 recorded shaders used at most
+0x800 scratch per warp. The 0xf7000 pack maximum remains a later risk.
+Pool 5 had zero mapped bytes in the lazy pool report. Do not evict
+opaque bindless images. Of 2589 MiB logically mapped, 775 MiB lacked
+backing at the last map report. The lazy heap reached 1169 MiB.
+Compression saw 11512 slab guard denials and zero slab SVC errors.
+Early packing now honors the opt-in urgent threshold for age checks
+and resampling. Check active budget clamps, free memory, compression,
+card traffic and frame time past frame 559. The 2304 MiB budget
+applies to logical game maps. Allow 512 MiB for spill. Check saved
+player overrides for RAM compression and the 2048 texture limit.
+
+Host checks covered 60 strict and sanitized C tests, 245 Python tests,
+a mock AudioOut lifecycle, both generated configs and both display sizes.
+
 ## December 16 inline depth copies and colour conversion
 
 Build `de97140e3d9eeff7` passed raw ZF32 and the control draw. After a

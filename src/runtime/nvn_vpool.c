@@ -96,6 +96,8 @@ struct NvnVPool {
        not mapped there or not known (dkind_note); NULL until the first
        rekind. */
     uint8_t *dkind;
+    /* The requested kind survives holes and physical run replacement. */
+    uint8_t *wanted;
 };
 
 uint8_t g_nvn_vp_mode;
@@ -361,9 +363,29 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
             xmap_run(vslot, v, vp, e, x);
         }
     }
-    dkind_note(vp, r->voff, r->voff + r->size, 0); /* generic in the depth range */
+    dkind_note(vp, r->voff, r->voff + r->size, 0);
     vp->n++;
     __atomic_add_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
+    if (vp->wanted) {
+        uint64_t limit = (r->voff + r->size) / O2N_VMAP_PAGE;
+        for (uint64_t page = r->voff / O2N_VMAP_PAGE, end; page < limit; page = end) {
+            end = o2n_vmap_kind_end(vp->wanted, page, limit);
+            uint8_t kind = vp->wanted[page];
+            if (!kind) {
+                continue;
+            }
+            uint64_t lo = page * O2N_VMAP_PAGE, hi = end * O2N_VMAP_PAGE;
+            if (!e->xmap[XR_DEPTH] ||
+                R_FAILED(res = nvAddressSpaceModify(as, vp->xgpu[XR_DEPTH] + r->voff,
+                                                    lo - r->voff, hi - lo, (NvKind)kind))) {
+                O2N_ERR("NVN: pool %u depth replay at 0x%lx kind 0x%x failed (mapped %u, 0x%x)",
+                        vslot, (unsigned long)lo, kind, e->xmap[XR_DEPTH], res);
+                run_unmap(v, vp, vp->n - 1);
+                return k_fail;
+            }
+            dkind_note(vp, lo, hi, kind);
+        }
+    }
     return 0;
 }
 
@@ -563,11 +585,6 @@ uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n)
                       "(the pages are mapped as the textures there need all the same)",
                       (unsigned)q[i].storage_class);
         }
-        if (vp->rekinded) {
-            ONCE_INFO("NVN: virtual memory pool %u is mapped again while depth textures in it have "
-                      "pages of their own kind: the new pages are generic in its depth range",
-                      slot);
-        }
         uint64_t lo = (uint64_t)q[i].voff, hi = lo + q[i].size;
         /* Keep address requests on the service path over the whole update,
            including the interval between cutting and installing a run. */
@@ -670,6 +687,7 @@ void o2n_nvn_vpool_destroy(uint32_t slot)
             }
         }
         free(vp->run);
+        free(vp->wanted);
         free(vp->dkind);
         free(vp);
         h->vp = NULL;
@@ -801,21 +819,18 @@ static bool xrange(uint32_t slot, NvnPoolHost *h, struct NvnVPool *vp, int x)
     return true;
 }
 
-/* Every overlapping run must be mapped. A generic image may precede
-   its first run: xmap_run will populate its reserved range on MapVirtual.
-   Depth needs live pages for the page-kind change. */
+/* A texture can precede its first run. Existing runs must have the
+   requested mapping. MapVirtual fills holes and replays depth kinds. */
 static bool xcovered(const struct NvnVPool *vp, uint64_t lo, uint64_t hi, int x)
 {
-    bool any = false;
     for (uint32_t i = 0; i < vp->n; i++) {
         if (o2n_vmap_overlaps(&vp->run[i].r, lo, hi)) {
             if (vp->run[i].pending || !vp->run[i].xmap[x]) {
                 return false;
             }
-            any = true;
         }
     }
-    return any || x == XR_GENERIC;
+    return true;
 }
 
 /* Gives the pages of [off, off + size) in the pool's depth range page kind
@@ -826,6 +841,12 @@ static bool xcovered(const struct NvnVPool *vp, uint64_t lo, uint64_t hi, int x)
 static bool rekind(uint32_t slot, struct NvnVPool *vp, uint64_t off, uint64_t size, uint32_t kind)
 {
     uint64_t lo = off, hi = (off + size + O2N_VMAP_PAGE - 1) & ~(O2N_VMAP_PAGE - 1);
+    if (!vp->wanted) {
+        vp->wanted = calloc(vp->span / O2N_VMAP_PAGE, 1);
+        if (!vp->wanted) {
+            return false;
+        }
+    }
     if (!xcovered(vp, lo, hi, XR_DEPTH)) {
         return false;
     }
@@ -847,8 +868,9 @@ static bool rekind(uint32_t slot, struct NvnVPool *vp, uint64_t off, uint64_t si
         }
         dkind_note(vp, a, b, (uint8_t)kind);
     }
+    memset(vp->wanted + lo / O2N_VMAP_PAGE, kind, (hi - lo) / O2N_VMAP_PAGE);
     if (!vp->rekinded++) {
-        O2N_INFO("NVN: virtual memory pool %u: a depth texture's pages (0x%lx..0x%lx) got its page "
+        O2N_INFO("NVN: virtual memory pool %u: a depth texture's pages (0x%lx..0x%lx) request page "
                  "kind 0x%x in the depth range",
                  slot, (unsigned long)lo, (unsigned long)hi, kind);
     }
@@ -874,7 +896,7 @@ static uint64_t tex_gpu(uint32_t slot, NvnPoolHost *h, struct NvnVPool *vp, uint
         const char *why = g_nvn_vp_rekind == 2         ? "the boot self-test found it not working"
                           : (off & (O2N_VMAP_PAGE - 1)) ? "the texture does not start on a page"
                           : !xrange(slot, h, vp, XR_DEPTH) ? "the pool has no depth range"
-                          : !xcovered(vp, off, phi, XR_DEPTH) ? "its pages are not mapped (yet)"
+                          : !xcovered(vp, off, phi, XR_DEPTH) ? "an existing depth mapping failed"
                                                               : NULL;
         if (!why && rekind(slot, vp, off, size, kind)) {
             return vp->xgpu[XR_DEPTH] + off;

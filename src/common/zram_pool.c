@@ -448,9 +448,16 @@ static bool grow(O2nZram *z, unsigned i)
     return true;
 }
 
+/* With card spill, keep up to 2 MiB releasable during bursts. The
+   physical owner can drop these immediately on a fault. */
+static unsigned spare_target(const O2nZram *z)
+{
+    return z->card && !z->card->disabled ? 8u : O2N_ZRAM_SPARES;
+}
+
 static void replenish(O2nZram *z)
 {
-    if (!z->chunks || z->spares >= O2N_ZRAM_SPARES || z->slabs == O2N_ZRAM_CAP) {
+    if (!z->chunks || z->spares >= spare_target(z) || z->slabs == O2N_ZRAM_CAP) {
         return;
     }
     /* Five 64 KiB returns cover one slab with a chunk left over. Never
@@ -460,8 +467,11 @@ static void replenish(O2nZram *z)
         while (i < SLABS && z->mapped[i]) {
             i++;
         }
-        grow(z, i);
-        z->freed_chunks = 0;
+        /* A denied refill spent nothing. Preserve the published returns
+           for the next demand allocation, even if no more chunks fit. */
+        if (!grow(z, i)) {
+            z->freed_chunks = O2N_ZRAM_SLAB / CHUNK + 1;
+        }
     }
 }
 
@@ -632,7 +642,7 @@ static void release(O2nZram *z, O2nZramPage *p)
         z->spares++;
         if (!z->chunks) {
             o2n_zram_trim(z);
-        } else if (z->spares > O2N_ZRAM_SPARES) {
+        } else if (z->spares > spare_target(z)) {
             drop_empty(z, i);
         }
     }

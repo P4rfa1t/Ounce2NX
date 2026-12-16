@@ -13,8 +13,10 @@ options:
                   version's versions/<version>/custom_shaders first); it is
                   compiled with the bindings of the shader it replaces (they
                   must be the same) and goes into the pack under its own key,
-                  whenever the replaced shader is part of the build. A missing
-                  source stops the build before it starts
+                  whenever the replaced shader is part of the build. Missing
+                  replacements trigger prepare_shaders.py after translation.
+                  Unconditional replacements are required
+  --strict-swaps  fail on preparation errors or missing @option replacements
   --no-profile    build without a profile (a test build): no replacements
   --keys FILE     only these keys (the first word of each line: a key list,
                   or the game's logs/shaders-loaded.txt or
@@ -608,6 +610,7 @@ class Opts:
         self.keys, self.images = [], []
         self.pack = self.part_mib = self.host = self.profile = None
         self.fix_pack = False
+        self.strict_swaps = False
         self.allow_partial = False
         self.no_profile = False
         self.tune = self.c1_fold = self.licm = self.prune_varyings = False
@@ -623,7 +626,7 @@ class Opts:
         pos = []
         it = iter(argv)
         for a in it:
-            if a in ("--tune", "--c1-fold", "--licm", "--prune-varyings"):
+            if a in ("--tune", "--c1-fold", "--licm", "--prune-varyings", "--strict-swaps"):
                 setattr(self, a[2:].replace("-", "_"), True)
             elif a == "--hot-list":
                 self.hot_list = next(it, None)
@@ -695,7 +698,6 @@ class Opts:
             defaults = os.path.join(self.profile, "maxregs.txt")
             if os.path.isfile(defaults):
                 self.maxregs = {**read_maxregs(defaults), **self.maxregs}
-        self.from_fix_pack = []
         # The GUI puts its extract and build caches under the game's work directory.
         work_dir = os.path.normpath(self.work)
         parent = os.path.dirname(work_dir)
@@ -704,8 +706,9 @@ class Opts:
                 not os.path.isdir(os.path.join(work_dir, "custom_shaders")) and
                 not os.path.isfile(os.path.join(work_dir, "shaders.fix.pack"))):
             work_dir = parent
+        self.swap_dir = work_dir
         self.swap_pack = os.path.join(work_dir, "shaders.fix.pack")
-        self.swaps = profile_swaps(self.profile, work_dir, self.from_fix_pack) if self.profile else {}
+        self.load_swaps()
         self.host_answers = {}
         if self.host:
             try:
@@ -722,21 +725,34 @@ class Opts:
             if not os.path.isfile(path):
                 die("%s not found at %s (scripts/build-shader-tools.sh builds it)" % (what, path))
 
+    def load_swaps(self):
+        self.from_fix_pack = []
+        self.missing_swaps = {}
+        self.swaps = profile_swaps(self.profile, self.swap_dir, self.from_fix_pack,
+                                   self.missing_swaps) if self.profile else {}
+
 
 SWAP = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16}) ([0-9a-fA-F]{16})(?: .*)?")
 
 
-def profile_swaps(path, work_dir, from_fix_pack=None):
-    """Return source-backed replacements and collect keys supplied by the fix pack."""
-    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+def swap_dirs(path):
+    scripts = os.path.join(ROOT, "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import o2n_profile
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    vdir = o2n_profile.version_dir(path)
+    return [vdir, folder] if vdir else [folder]
+
+
+def profile_swaps(path, work_dir, from_fix_pack=None, missing_swaps=None):
+    """Collect sources and fix keys. A missing_swaps dict defers validation."""
+    dirs = swap_dirs(path)
     import o2n_profile
     try:
         lines = o2n_profile.lines(path)
     except o2n_profile.ProfileError as e:
         die(str(e))
-    folder = path if os.path.isdir(path) else os.path.dirname(path)
-    # A profile of several versions: the version's own sources first.
-    vdir = o2n_profile.version_dir(path) if o2n_profile.versions(path) else None
     out, missing = {}, {}
     for at, line in lines:
         k, v = line.split("=", 1)
@@ -746,22 +762,24 @@ def profile_swaps(path, work_dir, from_fix_pack=None):
         if not m:
             die("%s: shader_swap must be '[@<option>] <key> <key> [note]'" % at)
         frm, to = m.group(2).lower(), m.group(3).lower()
+        required = m.group(1) is None
         if to in missing:
+            # An unconditional use wins even if an option named this key first.
+            if required:
+                missing[to] = (missing[to][0], True)
             continue
         if to in out:
             if frm not in out[to][0]:
                 out[to][0].append(frm)
             continue
         name = os.path.join("custom_shaders", to + ".glsl")
-        for base in (vdir, folder, work_dir):
-            if base is None:
-                continue
+        for base in [*dirs, work_dir]:
             src = os.path.join(base, name)
             if os.path.isfile(src):
                 out[to] = ([frm], src)
                 break
         else:
-            missing[to] = os.path.join(folder, name)
+            missing[to] = (os.path.join(dirs[-1], name), required)
     fix = os.path.join(work_dir, "shaders.fix.pack")
     if missing and os.path.isfile(fix):
         sys.path.insert(0, os.path.dirname(SHPACK))
@@ -778,10 +796,42 @@ def profile_swaps(path, work_dir, from_fix_pack=None):
                 from_fix_pack.extend(supplied)
             print("o2n_shbuild: %d shader_swap replacement(s) supplied by shaders.fix.pack" %
                   len(supplied), flush=True)
-    if missing:
-        die("the profile's shader_swap replacement source(s) %s are missing" %
-            ", ".join(sorted(missing.values())))
+    if missing_swaps is not None:
+        missing_swaps.update(missing)
+    else:
+        check_swaps(missing)
     return out
+
+
+def check_swaps(missing, strict=False):
+    fatal = [src for src, required in missing.values() if strict or required]
+    if fatal:
+        die("the profile's shader_swap replacement source(s) %s are missing" %
+            ", ".join(sorted(fatal)))
+    if missing:
+        print("o2n_shbuild: warning: skipping %d missing optional shader_swap replacement(s); "
+              "original game shaders will be used" % len(missing), file=sys.stderr, flush=True)
+
+
+def prepare_swaps(opts, glsl_dir):
+    if not opts.missing_swaps:
+        return
+    for base in swap_dirs(opts.profile):
+        script = os.path.join(base, "prepare_shaders.py")
+        if not os.path.isfile(script):
+            continue
+        out = os.path.join(opts.swap_dir, "custom_shaders")
+        try:
+            subprocess.run([sys.executable, "-I", "-B", script, glsl_dir, "--out", out],
+                           check=True, creationflags=CREATE_NO_WINDOW)
+        except (OSError, subprocess.CalledProcessError) as e:
+            msg = "prepare_shaders.py failed: %s" % e
+            if opts.strict_swaps:
+                die(msg)
+            print("o2n_shbuild: warning: " + msg, file=sys.stderr, flush=True)
+        opts.load_swaps()
+        break
+    check_swaps(opts.missing_swaps, opts.strict_swaps)
 
 
 def swap_bindings(gd, to, frms):
@@ -2935,6 +2985,7 @@ def build(opts):
         translate(opts, clamped, fails)
         redo.update(j["key"] for j in clamped)
         save_jobs(opts, jobs)
+    prepare_swaps(opts, gd)
     comp = {}
     retried = compile_all(opts, comp, [j for j in jobs if j["key"] not in fails],
                           resume_retry=lambda cached: txq_retry(opts, jobs, cached, fails))

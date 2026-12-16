@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "o2n/arena.h"
 #include "o2n/config.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
@@ -545,11 +546,32 @@ uint32_t o2n_gfx_service_handle(void)
    of firmware memory, increase buffer passed to nv::InitializeGraphics".
    8 MiB is too little for games with many GPU memory blocks: new nvmap
    handles then fail with 0x1000 and the GPU driver's own process can stop,
-   which takes the whole system down. Taken from the runtime's heap
-   (O2N_LAUNCHER_HEAP); o2n_nv_status reads what is left. */
+   which takes the whole system down. Prefer the GPU arena for this process-lifetime allocation.
+   o2n_nv_status reads what is left. */
 #define O2N_NV_TRANSFERMEM (24u << 20)
 #define LIBNX_NV_TRANSFERMEM (8u << 20)
 u32 __nx_nv_transfermem_size = O2N_NV_TRANSFERMEM;
+
+/* Override libnx's weak nv hook only. The graphics service holds its nv
+   reference until exit. Closing the local transfer handle after Initialize
+   does not release the driver's pages, so keep the slab allocated too. */
+Result __nx_nv_create_tmem(TransferMemory *t, u32 *size, Permission perm)
+{
+    *size = __nx_nv_transfermem_size;
+    void *storage = o2n_gpu_arena_alloc(0x1000, *size);
+    if (storage) {
+        memset(storage, 0, *size);
+        Result rc = tmemCreateFromMemory(t, storage, *size, perm);
+        if (R_SUCCEEDED(rc)) {
+            O2N_INFO("gfx: nvdrv transfer memory in GPU arena (%u KiB)", *size >> 10);
+            return rc;
+        }
+        o2n_gpu_arena_free(storage);
+        o2n_gpu_arena_trim();
+        O2N_ERR("gfx: nvdrv arena transfer memory failed 0x%x", rc);
+    }
+    return tmemCreate(t, *size, perm);
+}
 
 uint32_t o2n_nv_status(uint32_t sizes[4], uint32_t *nv_error)
 {

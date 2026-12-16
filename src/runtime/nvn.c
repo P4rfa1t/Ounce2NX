@@ -3351,6 +3351,11 @@ static void nvnDeviceGetInteger(const NvnDev *d, int what, int *out)
         }
         v = 0;
     } else {
+        if (what == 0x04) {
+            NOTE_ONCE("NVN: uniform buffer alignment queried, returning %d", v);
+        } else if (what == 0x7c) {
+            NOTE_ONCE("NVN: device item 0x7c queried, returning %d", v);
+        }
         O2N_DEBUG("NVN: nvnDeviceGetInteger 0x%x -> %d", what, v);
     }
     if (out) {

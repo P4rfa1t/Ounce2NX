@@ -7,6 +7,7 @@ typedef struct {
 #ifndef O2N_THREAD_TEST
 #include "o2n/s2only.h"
 #include "vi_frame.h"
+#include "output.h"
 
 #include <switch/types.h>
 #include <switch/arm/counter.h>
@@ -390,6 +391,9 @@ enum {
     H_VI_LATEST_FRAME,
     H_VI_FRAME_HISTORY,
     H_CHAT_GSV_INITIALIZE,
+    H_OUTPUT_ERROR = O2N_HOOK_TABLE_MAX - 3,
+    H_OUTPUT_STATS,
+    H_OUTPUT_GAIN,
 };
 
 static uint64_t g_called[(O2N_HOOK_TABLE_MAX + 63) / 64];
@@ -703,6 +707,210 @@ static uint32_t hk_vi_vsync_event(void *ev, const void *display)
     ((AttachEventFn)(uintptr_t)g_attach_event)(ev, handle, false, 1);
     O2N_INFO("nn::vi::GetDisplayVsyncEvent: the display's vsync event");
     return 0;
+}
+
+/* A single hardware output with an optional, independently paced virtual
+   companion (no second speaker endpoint on this machine). The SDK writes
+   planar float frames. Keep all libnx calls and DMA buffers on the service
+   side. Never pass a guest buffer or a stack request through the mailbox. */
+typedef struct {
+    void *owner, *event;
+    unsigned state, channels, capacity;
+    uint64_t until;
+} OutputStream;
+
+static OutputStream g_primary, g_aux;
+static uint64_t g_destroy_event;
+static O2nOutputRequest g_output;
+static bool g_output_busy;
+
+void o2n_gfx_enable_audio(uint64_t destroy_event)
+{
+    g_destroy_event = destroy_event;
+}
+
+static OutputStream *output_find(void *owner)
+{
+    if (!owner) {
+        return NULL;
+    }
+    if (__atomic_load_n(&g_primary.owner, __ATOMIC_ACQUIRE) == owner) {
+        return &g_primary;
+    }
+    return __atomic_load_n(&g_aux.owner, __ATOMIC_ACQUIRE) == owner ? &g_aux : NULL;
+}
+
+static bool output_enter(void)
+{
+    /* A timed-out request can still be executing on the service thread. */
+    if (o2n_gfx_stuck()) {
+        return false;
+    }
+    return !__atomic_exchange_n(&g_output_busy, true, __ATOMIC_ACQUIRE);
+}
+
+static void output_leave(void)
+{
+    if (!o2n_gfx_stuck()) {
+        __atomic_store_n(&g_output_busy, false, __ATOMIC_RELEASE);
+    }
+}
+
+static uint32_t output_call(O2nOutputOp op)
+{
+    g_output.op = op;
+    uint32_t rc = o2n_gfx_run(o2n_output_service, &g_output, O2N_GFX_OPEN_TIMEOUT_MS);
+    if (rc && first_call(H_OUTPUT_ERROR)) {
+        O2N_ERR("audio: audout operation %u failed (0x%x)", op, rc);
+    }
+    return rc;
+}
+
+static uint32_t output_open_event(void **owner, void *ev, void *work, uint64_t bytes,
+                                  const char *name, const O2nOutputFormat *f, int n, int threshold)
+{
+    (void)name;
+    if (!g_destroy_event || !g_attach_event || !owner || !ev || !work || !bytes ||
+        !o2n_output_supported(f, n) || threshold < 0 || threshold > n || !output_enter()) {
+        return o2n_s2_audio_open_stream();
+    }
+    uint32_t rc = 0xa99;
+    if (!g_primary.owner && !output_find(owner)) {
+        g_output.capacity = n;
+        rc = output_call(O2N_OUT_OPEN);
+        if (!rc) {
+            ((AttachEventFn)(uintptr_t)g_attach_event)(ev, g_output.event, true, 1);
+            g_primary.event = ev;
+            g_primary.capacity = n;
+            g_primary.channels = f->channels;
+            g_primary.state = 1;
+            *owner = work;
+            __atomic_store_n(&g_primary.owner, owner, __ATOMIC_RELEASE);
+            O2N_INFO("audio: audout stereo, %u input channels, %d frames, threshold %d",
+                     f->channels, n, threshold);
+        }
+    }
+    output_leave();
+    return rc;
+}
+
+static uint32_t output_open(void **owner, void *work, uint64_t bytes, const char *name,
+                            const O2nOutputFormat *f, int n)
+{
+    (void)name;
+    if (!g_destroy_event || !owner || !work || !bytes || !o2n_output_supported(f, n) ||
+        !output_enter()) {
+        return o2n_s2_audio_open_stream();
+    }
+    uint32_t rc = 0xa99;
+    if (g_primary.owner && !g_aux.owner && !output_find(owner)) {
+        g_aux.capacity = n;
+        g_aux.channels = f->channels;
+        g_aux.until = 0;
+        g_aux.state = 1;
+        *owner = work;
+        __atomic_store_n(&g_aux.owner, owner, __ATOMIC_RELEASE);
+        O2N_INFO("audio: auxiliary virtual output timed without playback");
+        rc = 0;
+    }
+    output_leave();
+    return rc;
+}
+
+static unsigned output_state(void *owner)
+{
+    OutputStream *s = output_find(owner);
+    return s ? __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) : 0;
+}
+
+static void output_control(void **owner, O2nOutputOp op)
+{
+    if (!output_enter()) {
+        return;
+    }
+    OutputStream *s = output_find(owner);
+    if (s && (s == &g_aux || !output_call(op))) {
+        if (op == O2N_OUT_CLOSE) {
+            if (s->event) {
+                ((void (*)(void *))(uintptr_t)g_destroy_event)(s->event);
+            }
+            *owner = NULL;
+            __atomic_store_n(&s->owner, NULL, __ATOMIC_RELEASE);
+        } else if (op == O2N_OUT_PURGE) {
+            s->until = 0;
+        } else {
+            __atomic_store_n(&s->state, op == O2N_OUT_START ? 2 : 1, __ATOMIC_RELEASE);
+        }
+    }
+    output_leave();
+}
+
+static void output_start(void **owner) { output_control(owner, O2N_OUT_START); }
+static void output_stop(void **owner) { output_control(owner, O2N_OUT_STOP); }
+static void output_close(void **owner) { output_control(owner, O2N_OUT_CLOSE); }
+static void output_purge(void **owner) { output_control(owner, O2N_OUT_PURGE); }
+
+static unsigned output_free(void *owner)
+{
+    if (!output_enter()) {
+        return 0;
+    }
+    OutputStream *s = output_find(owner);
+    unsigned free_frames = 0;
+    if (s == &g_aux) {
+        uint64_t now = armGetSystemTick();
+        uint64_t used = s->until > now ? (s->until - now + 399) / 400 : 0;
+        free_frames = used < s->capacity ? s->capacity - used : 0;
+    } else if (s && !output_call(O2N_OUT_QUERY)) {
+        free_frames = g_output.free_frames;
+    }
+    output_leave();
+    return free_frames;
+}
+
+static int output_write(void *owner, const uint32_t *src, int n)
+{
+    if (!src || n <= 0 || n > O2N_OUTPUT_FRAMES || !output_enter()) {
+        return 0;
+    }
+    OutputStream *s = output_find(owner);
+    int written = 0;
+    if (s == &g_aux) {
+        uint64_t now = armGetSystemTick();
+        uint64_t end = (s->until > now ? s->until : now) + 400u * n;
+        if (end <= now + 400u * s->capacity) {
+            s->until = end;
+            written = n;
+        }
+    } else if (s) {
+        o2n_output_convert(g_output.samples, src, n, s->channels);
+        g_output.count = n;
+        if (!output_call(O2N_OUT_WRITE)) {
+            written = n;
+        }
+    }
+    output_leave();
+    return written;
+}
+
+/* The volume argument lives in s0. Keep unity gain and leave FP untouched. */
+static void output_gain(void)
+{
+    if (first_call(H_OUTPUT_GAIN)) {
+        O2N_INFO("audio: virtual stream gain fixed at unity");
+    }
+}
+
+typedef struct {
+    uint64_t counters[3];
+} OutputStats;
+
+static OutputStats output_stats(void)
+{
+    if (first_call(H_OUTPUT_STATS)) {
+        O2N_INFO("audio: virtual stream statistics unavailable");
+    }
+    return (OutputStats){0};
 }
 
 static void hk_vi_close_display(void *display)
@@ -1036,10 +1244,10 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
 #define O2N_EVENT "PNS_2os11SystemEventE"
 #define O2N_FORMAT "PvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi"
 #define O2N_FLAGS "NS_4util10BitFlagSetILi32ENS0_16OutputStreamFlagEEE"
-    {O2N_STREAM O2N_FORMAT, FN(o2n_s2_audio_open_stream)},
-    {O2N_STREAM O2N_FORMAT O2N_FLAGS, FN(o2n_s2_audio_open_stream)},
-    {O2N_STREAM O2N_EVENT O2N_FORMAT "i", FN(o2n_s2_audio_open_stream)},
-    {O2N_STREAM O2N_EVENT O2N_FORMAT "i" O2N_FLAGS, FN(o2n_s2_audio_open_stream)},
+    {O2N_STREAM O2N_FORMAT, FN(output_open)},
+    {O2N_STREAM O2N_FORMAT O2N_FLAGS, FN(output_open)},
+    {O2N_STREAM O2N_EVENT O2N_FORMAT "i", FN(output_open_event)},
+    {O2N_STREAM O2N_EVENT O2N_FORMAT "i" O2N_FLAGS, FN(output_open_event)},
 #undef O2N_FLAGS
 #undef O2N_FORMAT
 #undef O2N_EVENT
@@ -1146,10 +1354,35 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     {"_Z22nvnNativeImageFinalizeP14NVNnativeImage", FN(o2n_nvn_native_image_finalize)},
     {"_Z35nvnTextureInitializeFromNativeImageP10NVNtextureP14NVNnativeImage",
      FN(o2n_nvn_texture_initialize_from_native_image)},
+    /* Optional stream consumers must stay last. Keep the SDK's original
+       functions for profiles which only need the discovery/open stubs. */
+#define O2N_OUT "PNS0_16OutputStreamTypeE"
+    {"_ZN2nn5audio17StartOutputStreamE" O2N_OUT, FN(output_start)},
+    {"_ZN2nn5audio16StopOutputStreamE" O2N_OUT, FN(output_stop)},
+    {"_ZN2nn5audio17CloseOutputStreamE" O2N_OUT, FN(output_close)},
+    {"_ZN2nn5audio17PurgeOutputStreamE" O2N_OUT, FN(output_purge)},
+    {"_ZN2nn5audio20GetOutputStreamStateEPKNS0_16OutputStreamTypeE", FN(output_state)},
+    {"_ZN2nn5audio29GetOutputStreamFreeFrameCountEPKNS0_16OutputStreamTypeE", FN(output_free)},
+    {"_ZN2nn5audio17WriteOutputStreamE" O2N_OUT "PKvi", FN(output_write)},
+    {"_ZN2nn5audio19SetOutputStreamGainE" O2N_OUT "fNS_8TimeSpanE", FN(output_gain)},
+    {"_ZN2nn5audio25GetOutputStreamStatisticsE" O2N_OUT "b", FN(output_stats)},
+#undef O2N_OUT
 };
 
 const uint32_t g_o2n_gfx_hook_count = O2N_ARRAY_SIZE(g_o2n_gfx_hooks);
 
-_Static_assert(O2N_ARRAY_SIZE(g_o2n_gfx_hooks) <= O2N_MAX_MODULE_HOOKS,
+uint32_t o2n_gfx_hook_count(bool audio)
+{
+    if (!audio) {
+        for (uint32_t i = 0; i < g_o2n_gfx_hook_count; i++) {
+            if (g_o2n_gfx_hooks[i].target == FN(output_start)) {
+                return i;
+            }
+        }
+    }
+    return g_o2n_gfx_hook_count;
+}
+
+_Static_assert(O2N_ARRAY_SIZE(g_o2n_gfx_hooks) <= H_OUTPUT_ERROR,
                "graphics hooks must fit in the module installation table");
 #endif

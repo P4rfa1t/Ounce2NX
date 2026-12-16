@@ -1,4 +1,5 @@
 #include "o2n/config.h"
+#include "o2n/vibration.h"
 #include "o2n/pgate.h"
 #include "o2n/upscale.h"
 #include "o2n/bisect.h"
@@ -522,16 +523,25 @@ static bool parse_scene_site(const char *val, O2nSceneSite *out)
     return true;
 }
 
+static uint32_t config_option_index(const O2nConfig *cfg, const char *name)
+{
+    for (uint32_t k = 0; k < cfg->option_count; k++) {
+        if (strcmp(cfg->option_name[k], name) == 0) {
+            return k;
+        }
+    }
+    return cfg->option_count;
+}
+
 bool o2n_config_set_option(O2nConfig *cfg, const char *name, bool on)
 {
     if (!option_name_valid(name, strlen(name))) {
         return false;
     }
-    for (uint32_t k = 0; k < cfg->option_count; k++) {
-        if (strcmp(cfg->option_name[k], name) == 0) {
-            cfg->option_on[k] = on;
-            return true;
-        }
+    uint32_t k = config_option_index(cfg, name);
+    if (k < cfg->option_count) {
+        cfg->option_on[k] = on;
+        return true;
     }
     if (cfg->option_count >= O2N_OPTION_MAX) {
         return false;
@@ -539,6 +549,37 @@ bool o2n_config_set_option(O2nConfig *cfg, const char *name, bool on)
     o2n_strlcpy(cfg->option_name[cfg->option_count], name, O2N_OPTION_NAME_MAX);
     cfg->option_on[cfg->option_count++] = on;
     return true;
+}
+
+#define CONFIG_MARKER "# Ounce2NX fork settings (sidecar: " O2N_SETTINGS_EXT_NAME ")"
+#define EXT_SUFFIX ".ext.ini"
+
+bool o2n_config_ext_path(const char *path, char *out, size_t cap)
+{
+    if (!path || !*path || !out) {
+        return false;
+    }
+    size_t n = strlen(path);
+    if (n >= 4 && strcmp(path + n - 4, ".ini") == 0) {
+        n -= 4;
+    }
+    if (cap < sizeof(EXT_SUFFIX) || n > cap - sizeof(EXT_SUFFIX)) {
+        return false;
+    }
+    memmove(out, path, n);
+    memcpy(out + n, EXT_SUFFIX, sizeof(EXT_SUFFIX));
+    return true;
+}
+
+static char *config_ext_path(const char *path)
+{
+    size_t cap = strlen(path) + sizeof(EXT_SUFFIX);
+    char *out = malloc(cap);
+    if (!o2n_config_ext_path(path, out, cap)) {
+        free(out);
+        return NULL;
+    }
+    return out;
 }
 
 static char *config_backup_path(const char *path)
@@ -552,7 +593,7 @@ static char *config_backup_path(const char *path)
     return backup;
 }
 
-bool o2n_config_reset(O2nConfig *cfg, const O2nGameInfo *gi, const char *path)
+static bool config_delete(const char *path)
 {
     /* Drop the fallback first, so an interrupted reset cannot restore it
        after the main settings file has gone. */
@@ -562,7 +603,15 @@ bool o2n_config_reset(O2nConfig *cfg, const O2nGameInfo *gi, const char *path)
     }
     bool ok = remove(backup) == 0 || errno == ENOENT;
     free(backup);
-    if (!ok || (remove(path) != 0 && errno != ENOENT)) {
+    return ok && (remove(path) == 0 || errno == ENOENT);
+}
+
+bool o2n_config_reset(O2nConfig *cfg, const O2nGameInfo *gi, const char *path)
+{
+    char *ext = config_ext_path(path);
+    bool ok = ext && config_delete(ext) && config_delete(path);
+    free(ext);
+    if (!ok) {
         return false;
     }
     o2n_config_defaults(cfg);
@@ -572,7 +621,12 @@ bool o2n_config_reset(O2nConfig *cfg, const O2nGameInfo *gi, const char *path)
     return true;
 }
 
-bool o2n_config_load(O2nConfig *cfg, const char *path)
+typedef struct {
+    bool from_fork_writer;
+    bool selftest_cache, docked_as_handheld, diag_hold_frame, diag_ui_dst_alpha_bypass;
+} ConfigKeys;
+
+static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
 {
     o2n_config_defaults(cfg);
     FILE *f = fopen(path, "r");
@@ -589,11 +643,14 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
     }
 #endif
     if (!f) {
-        return true;
+        return errno == ENOENT;
     }
     char line[640];
     while (fgets(line, sizeof(line), f)) {
         char *s = trim(line);
+        if (strcmp(s, CONFIG_MARKER) == 0) {
+            keys->from_fork_writer = true;
+        }
         if (!*s || *s == '#' || *s == ';') {
             continue;
         }
@@ -666,14 +723,18 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
         } else if (strcmp(key, "video_capture") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->video_capture = i == 1;
         } else if (strcmp(key, "selftest_cache") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
+            keys->selftest_cache = true;
             cfg->selftest_cache = i == 1;
         } else if (strcmp(key, "docked_as_handheld") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
+            keys->docked_as_handheld = true;
             cfg->docked_as_handheld = i == 1;
         } else if (strcmp(key, "diagnostics") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->diagnostics = i == 1;
         } else if (strcmp(key, "diag_hold_frame") == 0 && parse_u64(val, &u) && u <= UINT32_MAX) {
+            keys->diag_hold_frame = true;
             cfg->diag_hold_frame = (uint32_t)u;
         } else if (strcmp(key, "diag_ui_dst_alpha_bypass") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
+            keys->diag_ui_dst_alpha_bypass = true;
             cfg->diag_ui_dst_alpha_bypass = i == 1;
         } else if (strcmp(key, "draw_timing") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->draw_timing = i == 1;
@@ -699,14 +760,177 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
             }
         }
     }
-    fclose(f);
+    bool ok = !ferror(f);
+    return fclose(f) == 0 && ok;
+}
+
+static bool extended_vibration(uint32_t mode)
+{
+    return mode == O2N_VIB_HALF || mode == O2N_VIB_LOW || mode == O2N_VIB_SOFT;
+}
+
+static bool extended_texture(const O2nConfig *cfg)
+{
+    return cfg->texture_size_set && (cfg->texture_size == 256 || cfg->texture_size == 128);
+}
+
+static bool extended_upscaler(const char *name)
+{
+    return *name && strcmp(name, "none") && strcmp(name, "bilinear") &&
+           strcmp(name, "sharp") && strcmp(name, "fsr1");
+}
+
+static const char *extended_aa(const O2nConfig *cfg)
+{
+    for (uint32_t i = 0; i < cfg->option_count; i++) {
+        const char *name = cfg->option_name[i];
+        if (cfg->option_on[i] &&
+            (!strcmp(name, "aa:fxaa_console") || !strcmp(name, "aa:smaa") ||
+             !strcmp(name, "aa:smaa_fast"))) {
+            return name;
+        }
+    }
+    return NULL;
+}
+
+/* Additional profile options absent from upstream/main. Ordinary options
+   stay under primary-file control, even when explicitly switched off. */
+static bool extended_option(const char *name)
+{
+    static const char *const groups[] = {
+        "audiopool:", "contact:", "env:", "gbuf:", "gbuffer:", "ibl:", "output:",
+        "post:", "reflect:", "spcf:", "temporal:", "texpool:", "trans:",
+    };
+    static const char *const members[] = {
+        "ao:3tap", "ao:fast", "cshadow:on", "shadow:1024", "shadow:1536",
+        "shadow:256", "shadow:512", "shadow:768", "shadow:game", "ue_limit",
+    };
+    for (size_t i = 0; i < O2N_ARRAY_SIZE(groups); i++) {
+        if (!strncmp(name, groups[i], strlen(groups[i]))) {
+            return true;
+        }
+    }
+    return lookup(name, members, O2N_ARRAY_SIZE(members)) >= 0 ||
+           (!strncmp(name, "up:", 3) && extended_upscaler(name + 3));
+}
+
+static bool merge_options(O2nConfig *cfg, const O2nConfig *ext)
+{
+    /* Only a missing selection indicates a dropped AA mode. An explicit
+       off for that name must survive even when another mode is selected. */
+    const char *aa = extended_aa(ext);
+    bool restore_aa = aa && config_option_index(cfg, aa) == cfg->option_count;
+    if (restore_aa) {
+        if (!o2n_config_set_option(cfg, aa, true)) {
+            return false;
+        }
+        for (uint32_t i = 0; i < cfg->option_count; i++) {
+            if (o2n_option_same_group(cfg->option_name[i], aa)) {
+                cfg->option_on[i] = !strcmp(cfg->option_name[i], aa);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < ext->option_count; i++) {
+        const char *name = ext->option_name[i];
+        if (!(restore_aa && o2n_option_same_group(name, aa)) && !extended_option(name)) {
+            continue;
+        }
+        if (config_option_index(cfg, name) < cfg->option_count) {
+            continue;
+        }
+        bool on = ext->option_on[i];
+        for (uint32_t k = 0; on && k < cfg->option_count; k++) {
+            if (cfg->option_on[k] && o2n_option_same_group(name, cfg->option_name[k])) {
+                on = false;
+            }
+        }
+        if (!o2n_config_set_option(cfg, name, on)) {
+            return false;
+        }
+    }
     return true;
+}
+
+bool o2n_config_load(O2nConfig *cfg, const char *path)
+{
+    ConfigKeys main_keys = {0}, ext_keys = {0};
+    if (!config_read(cfg, path, &main_keys)) {
+        return false;
+    }
+    if (main_keys.from_fork_writer) {
+        return true;
+    }
+    O2nConfig ext;
+    char *sidecar = config_ext_path(path);
+    bool ok = sidecar && config_read(&ext, sidecar, &ext_keys);
+    free(sidecar);
+    if (!ok) {
+        return false;
+    }
+    if (cfg->vibration == O2N_VIB_ON && extended_vibration(ext.vibration)) {
+        cfg->vibration = ext.vibration;
+    }
+    if ((!cfg->texture_size_set || cfg->texture_size == 512) && extended_texture(&ext)) {
+        cfg->texture_size = ext.texture_size;
+        cfg->texture_size_set = true;
+    }
+    if (!extended_upscaler(cfg->upscaling) && ext.upscaling_set && extended_upscaler(ext.upscaling)) {
+        memcpy(cfg->upscaling, ext.upscaling, sizeof(cfg->upscaling));
+        cfg->upscaling_set = true;
+    }
+    if (!main_keys.selftest_cache && ext_keys.selftest_cache) {
+        cfg->selftest_cache = ext.selftest_cache;
+    }
+    if (!main_keys.docked_as_handheld && ext_keys.docked_as_handheld) {
+        cfg->docked_as_handheld = ext.docked_as_handheld;
+    }
+    if (!main_keys.diag_hold_frame && ext_keys.diag_hold_frame) {
+        cfg->diag_hold_frame = ext.diag_hold_frame;
+    }
+    if (!main_keys.diag_ui_dst_alpha_bypass && ext_keys.diag_ui_dst_alpha_bypass) {
+        cfg->diag_ui_dst_alpha_bypass = ext.diag_ui_dst_alpha_bypass;
+    }
+    return merge_options(cfg, &ext);
+}
+
+static bool write_fork_scalars(FILE *f, const O2nConfig *cfg)
+{
+    bool ok = true;
+    ok &= fprintf(f, "selftest_cache = %s\n", k_onoff[cfg->selftest_cache]) >= 0;
+    ok &= fprintf(f, "docked_as_handheld = %s\n", k_onoff[cfg->docked_as_handheld]) >= 0;
+    ok &= fprintf(f, "diag_hold_frame = %u\n", (unsigned)cfg->diag_hold_frame) >= 0;
+    ok &= fprintf(f, "diag_ui_dst_alpha_bypass = %s\n", k_onoff[cfg->diag_ui_dst_alpha_bypass ? 1 : 0]) >= 0;
+    return ok;
+}
+
+/* Rewrite even at defaults so a later unmarked save cannot revive old choices. */
+static bool config_write_ext(FILE *f, const O2nConfig *cfg)
+{
+    bool ok = fprintf(f, "version = %d\n", O2N_CONFIG_VERSION) >= 0;
+    ok &= write_fork_scalars(f, cfg);
+    if (extended_vibration(cfg->vibration)) {
+        ok &= fprintf(f, "vibration = %s\n", k_vibration[cfg->vibration]) >= 0;
+    }
+    if (extended_texture(cfg)) {
+        ok &= fprintf(f, "texture_size = %u\n", cfg->texture_size) >= 0;
+    }
+    if (cfg->upscaling_set && extended_upscaler(cfg->upscaling)) {
+        ok &= fprintf(f, "upscaling = %s\n", cfg->upscaling) >= 0;
+    }
+    const char *aa = extended_aa(cfg);
+    for (uint32_t k = 0; k < cfg->option_count; k++) {
+        const char *name = cfg->option_name[k];
+        if ((aa && !strncmp(name, "aa:", 3)) || extended_option(name)) {
+            ok &= fprintf(f, "option = %s %s\n", name, k_onoff[cfg->option_on[k]]) >= 0;
+        }
+    }
+    return ok;
 }
 
 static bool config_write(FILE *f, const O2nConfig *cfg)
 {
     bool ok = true;
-    ok &= fprintf(f, "# Ounce2NX game settings. Written by the settings app.\n") >= 0;
+    ok &= fprintf(f, "# Ounce2NX game settings. Written by the settings app.\n" CONFIG_MARKER "\n") >= 0;
     ok &= fprintf(f, "version = %d\n", O2N_CONFIG_VERSION) >= 0;
     ok &= fprintf(f, "log_level = %s\n", o2n_level_name(cfg->log_level)) >= 0;
     ok &= fprintf(f, "svc_trace = %s\n", o2n_trace_name(cfg->svc_trace)) >= 0;
@@ -741,11 +965,8 @@ static bool config_write(FILE *f, const O2nConfig *cfg)
     } else {
         ok &= fprintf(f, "fps_limit = off\n") >= 0;
     }
-    ok &= fprintf(f, "selftest_cache = %s\n", k_onoff[cfg->selftest_cache]) >= 0;
-    ok &= fprintf(f, "docked_as_handheld = %s\n", k_onoff[cfg->docked_as_handheld]) >= 0;
+    ok &= write_fork_scalars(f, cfg);
     ok &= fprintf(f, "diagnostics = %s\n", k_onoff[cfg->diagnostics ? 1 : 0]) >= 0;
-    ok &= fprintf(f, "diag_hold_frame = %u\n", (unsigned)cfg->diag_hold_frame) >= 0;
-    ok &= fprintf(f, "diag_ui_dst_alpha_bypass = %s\n", k_onoff[cfg->diag_ui_dst_alpha_bypass ? 1 : 0]) >= 0;
     ok &= fprintf(f, "draw_timing = %s\n", k_onoff[cfg->draw_timing ? 1 : 0]) >= 0;
     ok &= fprintf(f, "draw_dump_sticks = %s\n", k_onoff[cfg->draw_dump_sticks ? 1 : 0]) >= 0;
     for (uint32_t k = 0; k < cfg->option_count; k++) {
@@ -785,7 +1006,7 @@ static bool config_replace(const char *tmp, const char *path)
 #endif
 }
 
-bool o2n_config_save(const O2nConfig *cfg, const char *path)
+static bool config_save_file(const O2nConfig *cfg, const char *path, bool ext)
 {
     size_t len = strlen(path);
     const size_t suffix_size = sizeof(".tmp.") + sizeof(unsigned) * CHAR_BIT;
@@ -808,7 +1029,7 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path)
         free(tmp);
         return false;
     }
-    bool ok = config_write(f, cfg);
+    bool ok = ext ? config_write_ext(f, cfg) : config_write(f, cfg);
     ok &= fflush(f) == 0;
     ok &= fclose(f) == 0;
     if (ok) {
@@ -818,6 +1039,14 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path)
         remove(tmp);
     }
     free(tmp);
+    return ok;
+}
+
+bool o2n_config_save(const O2nConfig *cfg, const char *path)
+{
+    char *ext = config_ext_path(path);
+    bool ok = ext && config_save_file(cfg, path, false) && config_save_file(cfg, ext, true);
+    free(ext);
     return ok;
 }
 
@@ -1210,6 +1439,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->resilience_bad_line) {
                 gi->resilience_bad_line = lineno;
             }
+        } else if (!strcmp(key, "audio_output_stream")) {
+            int on = lookup(val, k_onoff, 2);
+            if (on < 0 && !gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+            gi->audio_output_stream = on == 1;
         } else if (strcmp(key, "tex_bind_convert") == 0) {
             if (!strcmp(val, "on") || !strcmp(val, "true") || !strcmp(val, "1")) {
                 gi->tex_bind_convert = true;

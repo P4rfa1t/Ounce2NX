@@ -356,6 +356,8 @@ int o2n_remove_plan(const char *root, const char *folder, const char *title, uin
         add(&b, O2N_RM_LOGS, "%s/%s", game, O2N_DRAWDUMP_NAME);
     }
     if (parts & O2N_RM_BIT(O2N_RM_SETTINGS)) {
+        add(&b, O2N_RM_SETTINGS, "%s/%s", game, O2N_SETTINGS_EXT_NAME ".bak");
+        add_file(&b, O2N_RM_SETTINGS, game, O2N_SETTINGS_EXT_NAME);
         add(&b, O2N_RM_SETTINGS, "%s/%s", game, O2N_SETTINGS_NAME ".bak");
         add_file(&b, O2N_RM_SETTINGS, game, O2N_SETTINGS_NAME);
     }

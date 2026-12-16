@@ -35,6 +35,7 @@
 #include "nvn_disp.h"
 #include "nvn_fault.h"
 #include "nvn_priv.h"
+#include "nvn_ubo.h"
 #include "nvn_shader_identity.h"
 #include "nvn_program.h"
 #include "nvn_ui_diag.h"
@@ -9027,6 +9028,41 @@ typedef struct {
 } QueueRing;
 
 static QueueRing g_rings[NVN_MAX_QUEUES];
+
+/* Lazy, fixed-size slots avoid invalidating addresses already recorded
+   in a command list. The two extra rows are the big compute queues. */
+static DkMemBlock g_ubo_stage[NVN_MAX_QUEUES + 2][NVN_STAGES][DK_NUM_UNIFORM_BUFS];
+
+static void ubo_release(uint32_t qi)
+{
+    for (unsigned st = 0; st < NVN_STAGES; st++) {
+        for (unsigned b = 0; b < DK_NUM_UNIFORM_BUFS; b++) {
+            DkMemBlock *slot = &g_ubo_stage[qi][st][b];
+            if (*slot) {
+                dkMemBlockDestroy(*slot);
+                *slot = NULL;
+            }
+        }
+    }
+}
+
+static DkGpuAddr ubo_destination(uint32_t qi, DkStage st, uint32_t binding)
+{
+    if (binding >= DK_NUM_UNIFORM_BUFS) {
+        return 0;
+    }
+    DkMemBlock *slot = &g_ubo_stage[qi][st][binding];
+    if (!*slot) {
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, DK_UNIFORM_BUF_MAX_SIZE);
+        *slot = memblock_create(&mm);
+        if (*slot) {
+            O2N_INFO("NVN: staging unaligned uniforms on queue %u stage %u binding %u",
+                     qi + 1, st, binding);
+        }
+    }
+    return *slot ? dkMemBlockGetGpuAddr(*slot) : 0;
+}
 static _Alignas(8) uint8_t g_fault_journal[4 * FAULT_MIB];
 static FaultSyncSlot g_fault_sync[NVN_MAX_SYNCS];
 #define FAULT_SYNC_HISTORY 256u
@@ -10335,6 +10371,7 @@ static uint32_t queue_fini(uint32_t slot)
     }
     r->nspill = 0;
     r->spilling = false;
+    ubo_release(slot - 1);
     if (q->ce_sync_mem) {
         dkMemBlockDestroy(q->ce_sync_mem);
         q->ce_sync_mem = NULL;
@@ -11727,6 +11764,21 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
             }
             if (game && e.addr && e.size) {
                 note_uncached_buf(e.addr, 3, "uniform");
+                if (e.addr & (DK_UNIFORM_BUF_ALIGNMENT - 1)) {
+                    /* Recapture on every use. Even with the same binding,
+                       a dispatch or an update may have changed its bytes. */
+                    if (!compute) {
+                        rs->gdirty |= 1u << sti;
+                        rs->dirty |= NVN_DIRTY_GFX;
+                    } else if (qi < NVN_MAX_QUEUES) {
+                        rs->dirty |= NVN_DIRTY_COMPUTE;
+                    }
+                    DkGpuAddr dst = ubo_destination(qi, st, s->cbuf[k].binding);
+                    if (!o2n_ubo_stage(cb, &e, dst)) {
+                        ONCE("NVN: uniform staging failed, substituting zero");
+                        e = (DkBufExtents){0, 0};
+                    }
+                }
             }
             if (game && (!e.addr || !e.size)) {
                 e = zero_ubo();
@@ -11890,8 +11942,8 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
 
 static void flush_bindings(NvnQueueHost *q, bool compute)
 {
-    emit_bindings(q->cb, &q->rs, compute, (uint32_t)(q - g_nvn.queues));
     q->rs.dirty &= compute ? ~NVN_DIRTY_COMPUTE : ~NVN_DIRTY_GFX;
+    emit_bindings(q->cb, &q->rs, compute, (uint32_t)(q - g_nvn.queues));
     if (compute) {
         g_cs_bound_at[q - g_nvn.queues] = g_c0_ring_total;
         g_cs_readers[q - g_nvn.queues] = true;
@@ -12076,6 +12128,7 @@ static bool big_release(BigQueue *b)
     uint32_t index = NVN_MAX_QUEUES + (uint32_t)(b - g_big);
     g_cs_armed[index] = g_cs_readers[index] = false;
     dkQueueDestroy(b->q);
+    ubo_release(index);
     dkCmdBufDestroy(b->cb);
     dkMemBlockDestroy(b->mem);
     GUARD_END(&g);
@@ -12252,7 +12305,7 @@ static bool big_dispatch(NvnQueueHost *q, const NvnShader *cs, const RecWords *r
     }
     const DkShader *sh = &cs->shader;
     dkCmdBufBindShaders(cb, DkStageFlag_Compute, &sh, 1);
-    emit_bindings(cb, rs, true, NVN_MAX_QUEUES); /* compute: no cache */
+    emit_bindings(cb, rs, true, NVN_MAX_QUEUES + (uint32_t)(b - g_big));
     g_cs_readers[NVN_MAX_QUEUES + (b - g_big)] = true;
     dkCmdBufDispatchCompute(cb, rec->words[0], rec->words[1], rec->words[2]);
     dkCmdBufBarrier(cb, DkBarrier_Primitives, 0); /* the fence waits for it (compute_wait) */
@@ -22997,14 +23050,14 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         /* deko3d's constant update takes the buffer's size in 256-byte
            units. */
         uint32_t usz = (r->ubo_size + 0xFF) & ~0xFFu;
-        if (!r->ubo || (r->ubo & 0xFF) || usz > 0x10000 || (r->off & 3) || (r->size & 3) ||
-            !r->size || r->size > 0x7FFC || r->off + r->size > usz) {
+        if (!r->ubo || (r->ubo & 3) || usz > 0x10000 || (r->off & 3) || (r->size & 3) ||
+            !r->size || r->size > 0x7FFC || (uint64_t)r->off + r->size > r->ubo_size) {
             ONCE("NVN: a uniform buffer update deko3d cannot do (buffer 0x%lx, 0x%x bytes, "
                  "offset 0x%x, 0x%x bytes: not aligned); skipped",
                  (unsigned long)r->ubo, r->ubo_size, r->off, r->size);
             break;
         }
-        dkCmdBufPushConstants(cb, r->ubo, usz, r->off, r->size, r->data);
+        o2n_ubo_update(cb, r->ubo, usz, r->off, r->size, r->data);
         break;
     }
     case OP_REPORT_VALUE: {

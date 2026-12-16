@@ -191,6 +191,15 @@ typedef struct {
     uint8_t buffer[O2N_ZRAM_LIMIT];
 } O2nZramCard;
 
+/* The link index covers the entire alias, including uncommitted chunks.
+   Keep it with zram metadata, outside the launcher heap. */
+static inline uint64_t o2n_zram_card_bytes(uint64_t count)
+{
+    return count && count <= O2N_ZRAM_MAX
+               ? (sizeof(O2nZramCard) + count * sizeof(O2nCardLink) + 4095) & ~4095ull
+               : 0;
+}
+
 typedef struct {
     uint64_t base, arena;
     O2nZramCard *card;

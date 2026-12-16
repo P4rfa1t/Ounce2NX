@@ -1,0 +1,203 @@
+/* Link with src/common/{config,remove,util,patch,peek,pgate,bisect,upscale,codec,log}.c.
+   Run in a writable directory. The fixture must not exist before the test. */
+#include "o2n/config.h"
+#include "o2n/remove.h"
+#include "o2n/vibration.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#define make_dir(path) _mkdir(path)
+#define drop_dir(path) _rmdir(path)
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#define make_dir(path) mkdir(path, 0700)
+#define drop_dir(path) rmdir(path)
+#endif
+
+#define ROOT "test-config-ext"
+#define GAMES ROOT "/games"
+#define GAME GAMES "/sample"
+#define MAIN GAME "/" O2N_SETTINGS_NAME
+#define EXT GAME "/" O2N_SETTINGS_EXT_NAME
+#define MARKER "# Ounce2NX fork settings (sidecar: settings.ext.ini)\n"
+
+static void write_file(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "wb");
+    assert(f && fputs(text, f) >= 0 && !fclose(f));
+}
+
+static bool contains(const char *path, const char *text)
+{
+    char buf[4096];
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    assert(feof(f) && !ferror(f) && !fclose(f));
+    buf[n] = 0;
+    return strstr(buf, text) != NULL;
+}
+
+static void gone(const char *path)
+{
+    assert(!fopen(path, "rb") && errno == ENOENT);
+}
+
+static int option(const O2nConfig *cfg, const char *name)
+{
+    for (uint32_t i = 0; i < cfg->option_count; i++) {
+        if (!strcmp(name, cfg->option_name[i])) {
+            return cfg->option_on[i];
+        }
+    }
+    return -1;
+}
+
+static void check_paths(void)
+{
+    char path[O2N_PATH_MAX];
+    assert(o2n_config_ext_path(MAIN, path, sizeof(path)) && !strcmp(path, EXT));
+    assert(o2n_config_ext_path("dir.ini/foo.ini", path, sizeof(path)));
+    assert(!strcmp(path, "dir.ini/foo.ext.ini"));
+    assert(o2n_config_ext_path("foo", path, sizeof("foo.ext.ini")));
+    assert(!strcmp(path, "foo.ext.ini"));
+    assert(!o2n_config_ext_path("foo.ini", path, sizeof("foo.ext.ini") - 1));
+}
+
+static void check_merge(void)
+{
+    O2nConfig cfg;
+    assert(o2n_config_load(&cfg, MAIN));
+    cfg.vibration = O2N_VIB_SOFT;
+    cfg.texture_size_set = cfg.upscaling_set = true;
+    cfg.texture_size = 256;
+    strcpy(cfg.upscaling, "catrom_sharp");
+    cfg.docked_output = 1080;
+    cfg.diagnostics = cfg.docked_as_handheld = cfg.diag_ui_dst_alpha_bypass = true;
+    cfg.selftest_cache = false;
+    cfg.diag_hold_frame = 47;
+    assert(o2n_config_set_option(&cfg, "aa:fxaa_console", true));
+    assert(o2n_config_set_option(&cfg, "aa:smaa", false));
+    assert(o2n_config_set_option(&cfg, "ue_limit", true));
+    assert(o2n_config_set_option(&cfg, "ordinary", true));
+    assert(o2n_config_save(&cfg, MAIN));
+    assert(contains(MAIN, MARKER) && contains(MAIN, "docked_output = 1080\n"));
+    assert(contains(EXT, "version = ") && contains(EXT, "vibration = soft\n"));
+    assert(contains(EXT, "texture_size = 256\n") && contains(EXT, "upscaling = catrom_sharp\n"));
+    assert(contains(EXT, "option = aa:fxaa_console on\n") && contains(EXT, "option = aa:smaa off\n"));
+    assert(!contains(EXT, "ordinary") && !contains(EXT, "docked_output") && !contains(EXT, "render ="));
+    write_file(MAIN, "# Ounce2NX game settings. Written by the settings app.\n"
+                     "render = 960x540\ndiagnostics = off\nvibration = on\ntexture_size = 512\n"
+                     "upscaling = sharp\noption = aa:fxaa on\nfps_limit = 40\ndynamic = off\n");
+    assert(o2n_config_load(&cfg, MAIN));
+    assert(cfg.render_w == 960 && cfg.render_h == 540 && !cfg.diagnostics);
+    assert(cfg.fps_limit == 40 && !cfg.dynamic && cfg.docked_output == 720);
+    assert(cfg.vibration == O2N_VIB_SOFT && cfg.texture_size_set && cfg.texture_size == 256);
+    assert(cfg.upscaling_set && !strcmp(cfg.upscaling, "catrom_sharp"));
+    assert(!cfg.selftest_cache && cfg.docked_as_handheld && cfg.diag_hold_frame == 47);
+    assert(cfg.diag_ui_dst_alpha_bypass && option(&cfg, "ue_limit") == 1);
+    assert(option(&cfg, "aa:fxaa_console") == 1 && option(&cfg, "aa:fxaa") == 0);
+    assert(option(&cfg, "aa:smaa") == 0 && option(&cfg, "ordinary") == -1);
+
+    write_file(MAIN, "vibration = off\ntexture_size = full\nupscaling = easu\n"
+                     "option = aa:fxaa_console off\noption = aa:fxaa on\nselftest_cache = on\n"
+                     "docked_as_handheld = off\ndiag_hold_frame = 0\ndiag_ui_dst_alpha_bypass = off\n");
+    assert(o2n_config_load(&cfg, MAIN));
+    assert(cfg.vibration == O2N_VIB_OFF && cfg.texture_size_set && !cfg.texture_size);
+    assert(!strcmp(cfg.upscaling, "easu") && option(&cfg, "aa:fxaa_console") == 0);
+    assert(option(&cfg, "aa:fxaa") == 1 && cfg.selftest_cache && !cfg.docked_as_handheld);
+    assert(!cfg.diag_hold_frame && !cfg.diag_ui_dst_alpha_bypass);
+    write_file(MAIN, "texture_size = 1024\nvibration = half\nupscaling = fsr1\n");
+    assert(o2n_config_load(&cfg, MAIN) && cfg.texture_size == 1024 && cfg.vibration == O2N_VIB_HALF);
+    assert(!strcmp(cfg.upscaling, "catrom_sharp"));
+    write_file(MAIN, MARKER "vibration = on\nupscaling = sharp\n");
+    assert(o2n_config_load(&cfg, MAIN) && !cfg.vibration && !strcmp(cfg.upscaling, "sharp"));
+    assert(!cfg.texture_size_set && cfg.selftest_cache && !cfg.option_count);
+    assert(!remove(MAIN));
+    assert(o2n_config_load(&cfg, MAIN) && cfg.vibration == O2N_VIB_SOFT && cfg.texture_size == 256);
+    assert(!strcmp(cfg.upscaling, "catrom_sharp") && option(&cfg, "aa:fxaa_console") == 1);
+
+    cfg.vibration = O2N_VIB_ON;
+    strcpy(cfg.upscaling, "sharp");
+    cfg.texture_size = 512;
+    assert(o2n_config_set_option(&cfg, "aa:fxaa_console", false));
+    assert(o2n_config_save(&cfg, MAIN));
+    assert(!contains(EXT, "vibration") && !contains(EXT, "upscaling"));
+    assert(!contains(EXT, "texture_size") && !contains(EXT, "aa:"));
+    write_file(MAIN, "vibration = on\nupscaling = sharp\ntexture_size = 512\n");
+    assert(o2n_config_load(&cfg, MAIN) && !cfg.vibration && cfg.texture_size == 512);
+    assert(!strcmp(cfg.upscaling, "sharp") && option(&cfg, "aa:fxaa_console") == -1);
+}
+
+static void check_modes(void)
+{
+    static const char *const filters[] = {
+        "catrom_sharp", "easu", "sgsr", "nis", "bicubic", "cas", "catmull_rom",
+    };
+    static const char *const aa[] = {"aa:fxaa_console", "aa:smaa", "aa:smaa_fast"};
+    for (size_t i = 0; i < O2N_ARRAY_SIZE(filters); i++) {
+        O2nConfig cfg;
+        o2n_config_defaults(&cfg);
+        cfg.vibration = O2N_VIB_HALF + i % 3;
+        cfg.texture_size_set = cfg.upscaling_set = true;
+        cfg.texture_size = 128;
+        strcpy(cfg.upscaling, filters[i]);
+        const char *mode = aa[i % O2N_ARRAY_SIZE(aa)];
+        assert(o2n_config_set_option(&cfg, mode, true));
+        assert(o2n_config_save(&cfg, MAIN));
+        write_file(MAIN, "upscaling = bilinear\noption = aa:game on\n");
+        assert(o2n_config_load(&cfg, MAIN) && cfg.vibration == O2N_VIB_HALF + i % 3);
+        assert(cfg.texture_size == 128 && !strcmp(cfg.upscaling, filters[i]));
+        assert(option(&cfg, mode) == 1 && option(&cfg, "aa:game") == 0);
+    }
+}
+
+static void check_cleanup(void)
+{
+    O2nConfig cfg;
+    write_file(EXT, "render = 416x234\ndiagnostics = on\noption = ordinary on\n"
+                    "option = aa:smaa_fast on\ntexture_size = 128\nvibration = low\nupscaling = cas\n");
+    assert(o2n_config_load(&cfg, MAIN) && !cfg.render_set && !cfg.diagnostics);
+    assert(option(&cfg, "ordinary") == -1 && option(&cfg, "aa:smaa_fast") == 1);
+    assert(cfg.texture_size == 128 && cfg.vibration == O2N_VIB_LOW && !strcmp(cfg.upscaling, "cas"));
+    write_file(MAIN ".bak", "");
+    write_file(EXT ".bak", "");
+    assert(o2n_config_reset(&cfg, NULL, MAIN) && !cfg.vibration);
+    gone(MAIN);
+    gone(EXT);
+    gone(MAIN ".bak");
+    gone(EXT ".bak");
+
+    assert(!make_dir(EXT));
+    assert(!o2n_config_save(&cfg, MAIN) && contains(MAIN, MARKER));
+    assert(!drop_dir(EXT));
+    assert(o2n_config_save(&cfg, MAIN));
+    write_file(MAIN ".bak", "");
+    write_file(EXT ".bak", "");
+    static O2nRemovePlan plan;
+    char err[512];
+    assert(!o2n_remove_plan(ROOT, "sample", NULL, O2N_RM_BIT(O2N_RM_SETTINGS), &plan, err, sizeof(err)));
+    assert(plan.count == 4);
+    assert(!o2n_remove_run(ROOT, "sample", NULL, &plan, NULL, NULL, err, sizeof(err)));
+    gone(MAIN);
+    gone(EXT);
+    gone(MAIN ".bak");
+    gone(EXT ".bak");
+}
+
+int main(void)
+{
+    check_paths();
+    assert(!make_dir(ROOT) && !make_dir(GAMES) && !make_dir(GAME));
+    check_merge();
+    check_modes();
+    check_cleanup();
+    assert(!drop_dir(GAME) && !drop_dir(GAMES) && !drop_dir(ROOT));
+    puts("config sidecar tests passed");
+    return 0;
+}

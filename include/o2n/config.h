@@ -11,6 +11,7 @@
  */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "o2n/patch.h"
@@ -56,6 +57,7 @@
    read when the game's folder has none. */
 #define O2N_DRAWDUMP_FILE O2N_SD_ROOT "/drawdump.txt"
 #define O2N_SETTINGS_NAME "settings.ini"
+#define O2N_SETTINGS_EXT_NAME "settings.ext.ini"
 #define O2N_GAME_INFO_NAME "game.ini"
 /* In a game's folder: the shaders earlier boots loaded (nvn_dk.c). */
 #define O2N_WARM_NAME "shaders-warm.txt"
@@ -177,8 +179,11 @@ typedef struct {
 } O2nConfig;
 
 void o2n_config_defaults(O2nConfig *cfg);
-/* Missing file: defaults, returns true. Unknown keys are ignored. */
+/* Replace a trailing .ini with .ext.ini, or append .ext.ini. */
+bool o2n_config_ext_path(const char *path, char *out, size_t cap);
+/* Missing files give defaults. An unmarked primary can recover fork settings. */
 bool o2n_config_load(O2nConfig *cfg, const char *path);
+/* Both files are replaced individually. False if either write failed. */
 bool o2n_config_save(const O2nConfig *cfg, const char *path);
 /* Sets the player's choice for option `name` (adds it if new; false when the
    table is full or the name is invalid). */
@@ -428,6 +433,7 @@ typedef struct {
     uint32_t memory_oom_wait_s;  /* 0: original exception path, 1..120: wait outside */
     uint32_t gpu_pool_share_kib; /* 0 or a power of two in 128..4096 */
     bool tex_bind_convert;
+    bool audio_output_stream;
     uint32_t resilience_bad_line;
     /* lazy_alias = on | off (default on): the lazy heap as code-memory
        aliases (o2n/heapalias.h). */
@@ -1000,7 +1006,7 @@ bool o2n_scene_choice(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoic
    ("option = up:fsr1 on ..."), else none. Boot and the settings app call
    it after loading both files. */
 void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi);
-/* Reset to defaults: deletes the settings file at path (a game without one
+/* Reset to defaults: deletes both settings files and backups (a game without one
    starts with the defaults, as after a fresh install, and follows its
    profile's defaults when they change), then sets cfg to what loading would
    give now: the defaults, and gi's (NULL: none) on top. False, and cfg left

@@ -1,6 +1,7 @@
 """Build private GLSL replacements from the profile's translated shader dump.
 
-Run with python3 -I -B prepare_shaders.py PATH/TO/build/glsl before shbuild.
+Shbuild runs this after translation. For manual use, run
+python3 -I -B prepare_shaders.py PATH/TO/build/glsl [--out DIR].
 The translator's temporary numbers are specific to these inputs. Reject a
 different translation before writing anything. Keep generated GLSL local.
 """
@@ -54,7 +55,11 @@ def digest(text):
 
 
 def source(folder, key, expected):
-    with gzip.open(folder / (key + ".glsl.gz"), "rt", encoding="utf-8") as f:
+    path = folder / (key + ".glsl.gz")
+    if not path.is_file():
+        print(f"prepare_shaders: skipping missing {path.name}")
+        return None
+    with gzip.open(path, "rt", encoding="utf-8") as f:
         text = f.read()
     if digest(text) != expected:
         raise ValueError(f"Unexpected GLSL translation for {key}")
@@ -408,16 +413,23 @@ def variants(folder):
     diffuse = "c683452aca957fc6"
     specular = "8f207704e19fce85"
     diffuse_text = source(folder, diffuse, "f53748e3b6d22b10")
-    specular_text = specular_ibl(source(folder, specular, "70b1fa0201c88fd3"))
+    specular_text = source(folder, specular, "70b1fa0201c88fd3")
     for option, samples in (("ibl:full", 128), ("ibl:fast", 64)):
-        yield option, diffuse, diffuse_ibl(diffuse_text, samples)
-        yield option, specular, specular_text
+        if diffuse_text is not None:
+            yield option, diffuse, diffuse_ibl(diffuse_text, samples)
+        if specular_text is not None:
+            yield option, specular, specular_ibl(specular_text)
     for key, (expected, components) in GBUFFER.items():
         # Two-sided cutouts flip the normal on the back face.
         sign = "temp_20 * " if key == "4f9a3232e4e9a83c" else ""
-        yield "gbuf:fast", key, geometric_normal(source(folder, key, expected), components, sign)
+        text = source(folder, key, expected)
+        if text is not None:
+            yield "gbuf:fast", key, geometric_normal(text, components, sign)
     for key, expected in FORWARD.items():
-        text = forward(source(folder, key, expected))
+        text = source(folder, key, expected)
+        if text is None:
+            continue
+        text = forward(text)
         if key != "5743b0078253f3ed":  # Already mapped in perf2.
             yield "spcf:perf2", key, lighting(text, False)
         text = ultra_forward(text)
@@ -433,13 +445,18 @@ def variants(folder):
         yield "spcf:ultra", key, text
     for key, expected in ULTRA_FORWARD.items():
         text = source(folder, key, expected)
+        if text is None:
+            continue
         if key == "4ec5340bf6475aa3":
             # Inline the hoisted X offset of the fifth character tap.
             text = text.replace("vec2(temp_333, fma(temp_255,",
                                 "vec2(fma(temp_251, fp_c16.data[4].x, temp_331), fma(temp_255,")
         yield "spcf:ultra", key, ultra_forward(forward(text))
     for key, expected in THREE_MRT.items():
-        text = collapse_cascades(ultra_forward(three_mrt(source(folder, key, expected))))
+        text = source(folder, key, expected)
+        if text is None:
+            continue
+        text = collapse_cascades(ultra_forward(three_mrt(text)))
         if key == "e496014da6497fad":
             text = schedule_forward(clean(text), 107, 64, 0)
         yield "spcf:ultra", key, text
@@ -447,7 +464,10 @@ def variants(folder):
         ("ad9be1ba9046ebf7", "33f2082f0b60ad68", forward),
         ("c461c40d210cca38", "1dfd3e0f23162185", three_mrt),
     ):
-        text = lighting(shadow(source(folder, key, expected)), True, forward_probes=True)
+        text = source(folder, key, expected)
+        if text is None:
+            continue
+        text = lighting(shadow(text), True, forward_probes=True)
         if shadow is forward:
             # Skip the mode 1 point light only. Keep modes 3/4 intact.
             text = text.replace("floatBitsToInt(fp_c6.data[19].w) != 1", "true")
@@ -456,17 +476,22 @@ def variants(folder):
         if text.count("samplerCube") != 5:
             raise ValueError("Missing forward environment or probe lookup")
         yield "spcf:ultra", key, text
-    yield "temporal:off", TEMPORAL, temporal_off(source(folder, TEMPORAL, "f1fedb0fd2e15baf"))
-    ao = "b6726be4afc44691"
-    yield "ao:off", ao, ao_off(source(folder, ao, "f5559948917c5d2f"))
-    yield "spcf:ultra", DEFERRED, deferred(source(folder, DEFERRED, "86977950d47bc601"))
+    for option, key, expected, transform in (
+        ("temporal:off", TEMPORAL, "f1fedb0fd2e15baf", temporal_off),
+        ("ao:off", "b6726be4afc44691", "f5559948917c5d2f", ao_off),
+        ("spcf:ultra", DEFERRED, "86977950d47bc601", deferred),
+    ):
+        text = source(folder, key, expected)
+        if text is not None:
+            yield option, key, transform(text)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("glsl", type=Path)
+    parser.add_argument("--out", type=Path, default=PROFILE / "custom_shaders")
     args = parser.parse_args()
-    out = PROFILE / "custom_shaders"
+    out = args.out
     # A source change also requires updating the replacement keys in the
     # profile and reviewing any register caps before rebuilding the pack.
     rules = set()
@@ -481,7 +506,7 @@ def main():
         if ("@" + option, key, dest) not in rules:
             raise ValueError(f"Missing swap for {option} {key} {dest}")
         replacements[dest] = text
-    out.mkdir(exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     for dest, text in replacements.items():
         (out / (dest + ".glsl")).write_bytes(text.encode())
     print(f"Prepared {len(replacements)} local shaders")

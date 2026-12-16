@@ -1761,7 +1761,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     if (gi->resilience_bad_line) {
         FAIL("%s line %u: expected memory_reserve_mib 0..256, memory_oom_wait 0..120 seconds, "
-             "gpu_cold and memory_pack_early on/off, "
+             "audio_output_stream, gpu_cold and memory_pack_early on/off, "
              "memory_pack_card_mib 0..1024, memory_pack_card_below 0..512, "
              "gpu_pool_share_kib 0 or power of two 128..4096, or tex_bind_convert on/off",
              O2N_GAME_INFO_NAME, gi->resilience_bad_line);
@@ -2025,7 +2025,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             o2n_sha256_update(&patch, &site->half, sizeof(site->half));
         }
     }
-    o2n_plan_key_hooks(&patch, g_o2n_gfx_hooks, g_o2n_gfx_hook_count);
+    uint32_t gfx_hooks = o2n_gfx_hook_count(gi->audio_output_stream);
+    o2n_plan_key_hooks(&patch, g_o2n_gfx_hooks, gfx_hooks);
     o2n_plan_key_hooks(&patch, g_o2n_movie_hooks, g_o2n_movie_hook_count);
     o2n_plan_key_hooks(&patch, g_o2n_vdec_hooks, g_o2n_vdec_hook_count);
     o2n_sha256_final(&patch, key.patch);
@@ -2073,7 +2074,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         ml->patch_words = st.patch_words;
         o2n_logfile_pump();
     }
-    uint64_t hook_words = o2n_hook_reserve_words(g_o2n_gfx_hook_count);
+    uint64_t hook_words = o2n_hook_reserve_words(gfx_hooks);
     hook_words += o2n_hook_reserve_words(g_o2n_movie_hook_count);
     hook_words += o2n_hook_reserve_words(g_o2n_vdec_hook_count);
     hook_words += o2n_hook_reserve_words(O2N_GAME_LOG_MAX);
@@ -2197,7 +2198,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_hook_request(O2N_S2_NIFM_CONVERT_V1, false);
         o2n_hook_request("memset", false);
         o2n_hook_request(k_vib, false);
-        for (uint32_t i = 0; i < g_o2n_gfx_hook_count; i++) {
+        for (uint32_t i = 0; i < gfx_hooks; i++) {
             o2n_hook_request(g_o2n_gfx_hooks[i].name, false);
         }
         for (uint32_t i = 0; i < g_o2n_movie_hook_count; i++) {
@@ -2232,13 +2233,17 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 o2n_opus_sdk[i] = find_sym(o2n_opus_names[i], false);
             }
             o2n_gfx_set_attach_event(find_sym(O2N_SDK_ATTACH_EVENT, false));
+            if (gi->audio_output_stream) {
+                o2n_gfx_enable_audio(find_sym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE",
+                                              false));
+            }
         }
         /* Graphics hooks: after the rewrite, so they replace whatever it put
            at a function's first instruction. The graphics table's stops for
            nn::codec step aside when the runtime's decoder takes it over. */
         bool hooked[O2N_HOOK_TABLE_MAX] = {false};
         bool vdec_on = wrc == 0 && vdec_complete();
-        for (uint32_t i = 0; i < g_o2n_gfx_hook_count && vdec_on; i++) {
+        for (uint32_t i = 0; i < gfx_hooks && vdec_on; i++) {
             for (uint32_t j = 0; j < g_o2n_vdec_hook_count && !hooked[i]; j++) {
                 hooked[i] = strcmp(g_o2n_gfx_hooks[i].name, g_o2n_vdec_hooks[j].name) == 0;
             }
@@ -2248,7 +2253,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             int n = o2n_hook_install((uint8_t *)(uintptr_t)(g_b.src + ml->offset), ml->size,
                                      &ml->hdr, g_b.dst + ml->offset, module_target(targets, ml),
                                      g_o2n_gfx_hooks,
-                                     g_o2n_gfx_hook_count, hooked, rerr, sizeof(rerr));
+                                     gfx_hooks, hooked, rerr, sizeof(rerr));
             if (n < 0) {
                 char tmp[160];
                 snprintf(tmp, sizeof(tmp), "%s: %s", ml->name, rerr);
@@ -2258,7 +2263,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 O2N_INFO("%-8s %d graphics hook(s) installed", ml->name, n);
             }
         }
-        for (uint32_t i = 0; i < g_o2n_gfx_hook_count && wrc == 0; i++) {
+        for (uint32_t i = 0; i < gfx_hooks && wrc == 0; i++) {
             if (!hooked[i]) {
                 O2N_INFO("graphics hook %s: no module defines it", g_o2n_gfx_hooks[i].name);
             }

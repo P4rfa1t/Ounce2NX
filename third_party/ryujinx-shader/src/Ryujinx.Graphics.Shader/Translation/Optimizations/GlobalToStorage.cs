@@ -1390,6 +1390,17 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 {
                     resultValue = RawCas(Argument(2), Argument(3));
                 }
+                else if (window && targetLanguage == TargetLanguage.Glsl &&
+                         operation.Inst is Instruction.AtomicMinS32 or Instruction.AtomicMaxS32)
+                {
+                    // Window storage is uint. Use the same signed comparison and
+                    // atomic retry as ordinary GLSL storage buffer accesses.
+                    Operand value = Argument(2);
+                    resultValue = GenerateAtomicCasLoop(context, rawIndex, curBinding, old =>
+                        operation.Inst == Instruction.AtomicMinS32
+                            ? context.IMinimumS32(old, value)
+                            : context.IMaximumS32(old, value));
+                }
                 else
                 {
                     resultValue = RawAtomic(operation.Inst, Argument(2));

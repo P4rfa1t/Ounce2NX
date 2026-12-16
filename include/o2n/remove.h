@@ -28,7 +28,7 @@ enum {
     O2N_RM_FIX,      /* Shader fix pack: shaders.fix.pack only */
     O2N_RM_MOVIES,   /* Movie pack */
     O2N_RM_LOGS,     /* Logs: the game's logs/ and drawdump.txt */
-    O2N_RM_SETTINGS, /* Settings: settings.ini and its backup */
+    O2N_RM_SETTINGS, /* Settings: settings.ini, settings.ext.ini and their backups */
     O2N_RM_TITLE,    /* Title (NSP): install/<title>.nsp, the file to install */
     O2N_RM_PARTS,
     O2N_RM_GAME = O2N_RM_PARTS /* Uninstall: the whole folder and the title */

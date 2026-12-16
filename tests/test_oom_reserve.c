@@ -25,6 +25,10 @@ static void parse(const char *path, const char *lines, uint32_t bad)
 static void check_config(const char *path)
 {
     parse(path, "", 0);
+    assert(!game.audio_output_stream);
+    parse(path, "audio_output_stream=on\n", 0);
+    assert(game.audio_output_stream);
+    parse(path, "audio_output_stream=maybe\n", 2);
     assert(!game.buffer_headroom_mib && !game.buffer_headroom_bad_line);
     parse(path, "gpu_map_buffer_headroom_mib=1024\ngpu_map_headroom_mib=96\n", 0);
     assert(game.buffer_headroom_mib == 1024 && game.map_headroom_mib == 96);
@@ -56,6 +60,10 @@ static void check_config(const char *path)
 
 static void check_reserve(void)
 {
+    assert(!o2n_pack_burst(false, 64 * MIB, 384 * MIB));
+    assert(!o2n_pack_burst(true, 64 * MIB, 0));
+    assert(!o2n_pack_burst(true, 384 * MIB, 384 * MIB));
+    assert(o2n_pack_burst(true, 383 * MIB, 384 * MIB));
     assert(!o2n_reserve_urgent(false, 32 * MIB));
     assert(o2n_reserve_urgent(false, 32 * MIB - 1));
     assert(o2n_reserve_urgent(true, 1024 * MIB));

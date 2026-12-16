@@ -9,6 +9,7 @@ games/<folder>/
 ├─ profile.ini        name, title ID, version, memory, settings defaults
 ├─ patches/*.ini      patches and option sets, read in name order
 ├─ asm/*.s            cave code, turned into patches/*.ini (optional)
+├─ prepare_shaders.py generates local replacements from translated shaders
 ├─ custom_shaders/    replacement shaders (optional)
 ├─ local.ini          your paths (git-ignored)
 └─ copied.json        what the desktop app copied (git-ignored)
@@ -17,6 +18,30 @@ games/<folder>/
 The files read as one: `profile.ini`, then `patches/*.ini` in name order,
 then `local.ini`. A key in the wrong file stops the tools with the file and
 line.
+
+## Shader replacements
+
+Use `shader_swap = @<option> <from> <to> [note]` for an optional replacement
+or `shader_swap = <from> <to> [note]` for a required one. Both keys are
+16 hexadecimal digits. If any rule requires a key, that key is required.
+
+For every `shader_swap` or `shaders.fix.pack` optimization, include a
+deterministic `prepare_shaders.py <glsl_dir> [--out <dir>]`. Derive replacements
+from the user's own translated `<from>.glsl.gz` files. Check the inputs before
+applying edits and write `<to>.glsl` to the requested directory. Include no
+copyrighted game GLSL in the script. Keep generated sources and packs local.
+
+The CLI and desktop app look for `custom_shaders/<to>.glsl` in the selected
+`versions/<version>/` directory, the profile root and the work directory, in
+that order. They also accept keys from the work directory's `shaders.fix.pack`.
+If keys are still missing after translation, `o2n_shbuild.py` runs the version's
+script if present, otherwise the profile's script. The desktop layout uses
+`build/glsl` as input and writes to `custom_shaders` alongside `build`.
+
+After preparation the builder checks all sources again, even if the script
+failed. By default it warns on script failure and skips unresolved optional
+swaps, keeping the original shaders. Missing required keys always stop the
+build. Pass `--strict-swaps` to fail on script errors or any missing key.
 
 ## A new profile
 
@@ -107,6 +132,12 @@ is left out:
   The player's `settings.ini` can override this default.
 - patches, options, scene sizes, up to 256 shader swaps and GPU switches.
 
+`audio_output_stream = on` routes one event-driven 48 kHz planar float
+stream to Switch 1 stereo AudioOut. It accepts mono, stereo and six
+channels. A second virtual output without an event is timed silently.
+Gain stays at unity and statistics return zero. The default is off.
+`tex_bind_convert = on` checks for late CPU texture writes at bind time.
+
 With `memory = lazy`, the following profile keys are copied to `game.ini`.
 Both experimental switches default to `off`.
 
@@ -122,6 +153,11 @@ Both experimental switches default to `off`.
   The next CPU access or GPU window map restores the needed chunks.
   Direct physical pools remain pinned. Check the periodic `gpu_cold:`
   counts and maximum chunk restore time on hardware before enabling it.
+
+With `memory_pack_early = on`, setting `reclaim_urgent_below_mib` also
+allows recent physical pages below that free-memory threshold to enter
+the two-sample compression check. The supervisor revisits candidates
+every 250 ms under pressure. Live pool and SVC exclusions still apply.
 
 `ram_compression = on | off` supplies the player's default for ordinary
 lazy-heap compression. The supervisor waits for a nonempty heap, then

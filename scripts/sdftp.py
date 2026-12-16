@@ -65,7 +65,7 @@ Commands:
                                     settings, patches, romfs_hide from the profile)
   write-ini <profile> <file>        write that game.ini to a local file only (no
                                     FTP), for checks on the PC
-  pull-settings <profile> <dir>     download the game's settings.ini and game.ini
+  pull-settings <profile> <dir>     download game.ini and both settings files
   pull-modules <profile> [dir]      download the modules the runtime saved for
                                     the game (games/<folder>/modules/<build
                                     ID>.nro: each module the game loads with
@@ -2183,7 +2183,8 @@ def rm_targets(card, folder, title, parts):
         elif part == "logs":
             add(part, game, ["logs", DRAWDUMP_NAME], top)
         elif part == "settings":
-            add(part, game, ["settings.ini.bak", *with_parts("settings.ini")], top)
+            for name in ("settings.ext.ini", "settings.ini"):
+                add(part, game, [name + ".bak", *with_parts(name)], top)
         elif part == "title":
             add(part, ROOT + "/install", with_parts(*nsp), card.list(ROOT + "/install"))
     return out
@@ -2264,7 +2265,7 @@ def cmd_pull_settings(card, args):
         die("usage: pull-settings <profile> <dir>")
     folder = read_profile(args[0])["folder"]
     os.makedirs(args[1], exist_ok=True)
-    for name in ("settings.ini", "game.ini"):
+    for name in ("settings.ini", "settings.ext.ini", "game.ini"):
         remote = "%s/games/%s/%s" % (ROOT, folder, name)
         if card.size(remote) is None:
             print("  absent   %s" % remote)

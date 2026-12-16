@@ -33,6 +33,19 @@ static class GlobalMemoryTest
             Console.Error.WriteLine(shader.Code);
             return 1;
         }
+        var host = new JsonObject { ["QueryHostRawWindow"] = true };
+        foreach (ulong op in new ulong[] { 1, 2 })
+        {
+            Emit(3, 0x3a8 | (4UL << 16) | (2UL << 24), 0x300 | (op << 23) | (1UL << 52));
+            var window = new Accessor(code, Array.Empty<byte>(), job, host) { Glsl = true };
+            shader = Translator.CreateContext(0, window, options).Translate();
+            if (shader.Info.SBuffers.Count != 4 || shader.Code.Contains("o2nStore(") ||
+                !shader.Code.Contains("atomicCompSwap(") || !shader.Code.Contains(op == 1 ? "min(" : "max("))
+            {
+                Console.Error.WriteLine(shader.Code);
+                return 1;
+            }
+        }
         // A game UBO holds an address, not a driver SSBO descriptor.
         // The high word must survive the addition of the dynamic byte
         // offset and the second word of this 64-bit load.

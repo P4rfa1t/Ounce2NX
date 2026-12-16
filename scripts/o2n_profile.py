@@ -58,7 +58,7 @@ LOCAL_KEYS = PATH_KEYS + ("handheld_clocks", "movie_size", "movie_fps")
 # Runtime tuning keys are shared by all versions and copied verbatim to game.ini.
 RUNTIME_KEYS = ("memory_budget", "memory_budget_shadow", "memory_oom_wait", "memory_reserve_mib",
                 "memory_pack_card_mib", "memory_pack_card_below", "gpu_pool_share_kib",
-                "tex_bind_convert")
+                "tex_bind_convert", "audio_output_stream")
 UNUSED_LOCAL_KEYS = ()
 # Profile keys that are gone, and what replaced them; a line with one is
 # refused. The runtime refuses those a game.ini could carry too (k_gone in

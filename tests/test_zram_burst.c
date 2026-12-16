@@ -14,12 +14,16 @@ static O2nZram z;
 static O2nZramPage pages[N];
 static O2nGiveback gb;
 static uint64_t bits[N / 64], available, ceiling;
-static bool fail_drop, fail_fault, race;
+static bool fail_drop, fail_fault, race, deny_growth;
 
 static uint32_t map(uint64_t a, uint64_t n)
 {
     if (n == SLAB) {
         assert(a - z.arena <= sizeof(arena) - SLAB);
+        if (deny_growth) {
+            assert(!o2n_zram_slab_fits(&z, available));
+            return O2N_COMMIT_RC_LIMIT;
+        }
         assert(o2n_zram_slab_fits(&z, available));
         available -= n;
         if (race) {
@@ -85,7 +89,7 @@ static void save(unsigned i)
     uint64_t a = z.base + i * C;
     memcpy((void *)(uintptr_t)a, pattern, C);
     assert(o2n_zram_save(&z, &gb, a, 0, &ops) == O2N_RECLAIM_DONE);
-    assert(z.spares <= 2);
+    assert(z.spares <= (z.card ? 8u : 2u));
 }
 
 static void restore(unsigned i)
@@ -305,6 +309,37 @@ static void burst(void)
 
 int main(void)
 {
+    /* Deny the refill after five publishes. A later demand allocation
+       can use the same returns without eating the last free chunk. */
+    init(0);
+    for (unsigned i = 0; i < 4; i++) {
+        save(i);
+    }
+    ceiling = available = SLAB;
+    deny_growth = true;
+    save(4);
+    deny_growth = false;
+    assert(!z.spares && z.freed_chunks == 5);
+    assert(o2n_zram_slab_fits(&z, SLAB + C));
+    for (unsigned i = 0; i < 5; i++) {
+        restore(i);
+    }
+    assert(!z.slabs && !gb.out);
+    static O2nZramCard card;
+    static O2nCardLink links[N];
+    assert(!o2n_zram_card_bytes(0) && !o2n_zram_card_bytes(O2N_ZRAM_MAX + 1));
+    uint64_t bytes = o2n_zram_card_bytes(O2N_ZRAM_MAX);
+    assert(!(bytes & 4095) && bytes >= sizeof(card) + O2N_ZRAM_MAX * sizeof(*links));
+    init(0);
+    o2n_zram_card_init(&z, &card, links, 512);
+    for (unsigned i = 0; i < 48; i++) {
+        save(i);
+    }
+    assert(z.spares == 8);
+    for (unsigned i = 0; i < 48; i++) {
+        restore(i);
+    }
+    assert(!z.slabs && !gb.out);
     packing();
     fragmented();
     progressive();

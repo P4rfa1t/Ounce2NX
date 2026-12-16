@@ -15,6 +15,17 @@
    its GPU address space. */
 #define O2N_VMAP_PAGE 0x10000ull
 
+/* Coalesce adjacent requests only within this physical mapping.
+   Zero means no depth view has requested a kind for the page. */
+static inline uint64_t o2n_vmap_kind_end(const uint8_t *wanted, uint64_t page, uint64_t limit)
+{
+    uint64_t end = page + 1;
+    while (end < limit && wanted[end] == wanted[page]) {
+        end++;
+    }
+    return end;
+}
+
 /* One run of mapped pages of a virtual pool. */
 typedef struct {
     uint64_t voff, size; /* in the virtual pool */

@@ -18,6 +18,7 @@
 
 #include "o2n/commit.h"
 void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below);
+uint64_t o2n_reclaim_card_space(uint64_t count);
 void o2n_reclaim_card_start(void);
 void o2n_reclaim_card_stop(void);
 void o2n_reclaim_set_reserve_mib(uint32_t mib);
@@ -153,6 +154,13 @@ static inline bool o2n_gpu_cold_allowed(uint64_t size, uint32_t idle, int live,
 }
 
 void o2n_reclaim_pack_early(bool enabled);
+
+/* Opt-in loading bursts may consume the slab reserve before a new page
+   reaches normal age. Still require two stable samples and all pin checks. */
+static inline bool o2n_pack_burst(bool early, uint64_t left, uint64_t urgent_below)
+{
+    return early && left < urgent_below;
+}
 
 static inline bool o2n_pack_early_due(bool enabled, uint64_t free_bytes, uint64_t elapsed_ns)
 {

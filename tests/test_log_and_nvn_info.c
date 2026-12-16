@@ -32,6 +32,12 @@ static void capture_sink(void *ctx, const char *line, size_t len)
 
 int main(void)
 {
+    /* A hole, two adjacent requests, a split physical run and a new kind. */
+    const uint8_t wanted[] = {0, 0xc3, 0xc3, 0x46, 0};
+    assert(o2n_vmap_kind_end(wanted, 0, 5) == 1);
+    assert(o2n_vmap_kind_end(wanted, 1, 2) == 2);
+    assert(o2n_vmap_kind_end(wanted, 1, 5) == 3);
+    assert(o2n_vmap_kind_end(wanted, 3, 5) == 4);
     static const struct {
         uint32_t format, image, bytes, side;
     } colors[] = {
@@ -62,6 +68,7 @@ int main(void)
     int32_t v = 0;
     assert(o2n_nvn_device_info(0, &v) && v == 231);
     assert(o2n_nvn_device_info(1, &v) && v >= 39);
+    assert(o2n_nvn_device_info(0x04, &v) && v == 256);
     assert(o2n_nvn_device_info(0x2d, &v) && v == 2048);
     assert(o2n_nvn_device_info(0x3d, &v) && v == 16384);
     assert(o2n_nvn_device_info(0x40, &v) && v == 16384);

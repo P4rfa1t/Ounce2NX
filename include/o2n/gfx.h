@@ -109,6 +109,8 @@ uint32_t o2n_gfx_run(O2nGfxFn fn, void *ctx, uint32_t timeout_ms);
 uint32_t o2n_gfx_vsync_handle(void *out);
 /* Boot: the SDK's nn::os::AttachReadableHandleToSystemEvent (0: none). */
 void o2n_gfx_set_attach_event(uint64_t fn);
+void o2n_gfx_enable_audio(uint64_t destroy_event);
+uint32_t o2n_gfx_hook_count(bool audio);
 #define O2N_SDK_ATTACH_EVENT                                                                       \
     "_ZN2nn2os33AttachReadableHandleToSystemEventEPNS0_15SystemEventTypeEjbNS0_14EventClearModeE"
 

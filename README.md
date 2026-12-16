@@ -12,51 +12,61 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Mario Tennis Fever
 - Fast Fusion
 - Fire Emblem: Fortune's Weave (this fork, experimental)
+- Persona 3 Reload (this fork, experimental)
 - Donkey Kong Bananza (experimental, needs overclocking)
 
 The desktop app shows experimental games. To hide them, set
 **Settings** > **Experimental** to **Hidden**.
 
+## Fork highlights
+
+- **Faster copies.** Hardware self-tests gate the 2D fast paths and
+  inline 3D depth copies. Depth copies keep Zcull coherent even when scaling.
+- **Fewer GPU waits.** `gpu_target_barrier = smart` skips redundant
+  render-target barriers. `O2nNvnWindowPins` pins pool ranges without locks.
+- **Local shader preparation.** After translation, `o2n_shbuild.py` runs
+  the game's `prepare_shaders.py` automatically for unresolved swaps.
+  It generates optimized replacements deterministically from your own dump.
+  The repository contains no copyrighted game shader source. Missing
+  optional `@<option>` swaps warn and skip unless you use `--strict-swaps`.
+- **Settings protection.** This fork mirrors extended options from
+  `settings.ini` to `settings.ext.ini`. They survive a save in the official
+  or a third-party `Ounce2NX.nro`. Examples include `vibration = half`,
+  `low` or `soft`, `upscaling = catrom_sharp`, `texture_size = 256` or `128`,
+  and `aa:fxaa_console`. We recommend this fork's bundled
+  `/switch/ounce2nx/Ounce2NX.nro`.
+
 ## Switch 1 hardware results
 
-| Game | Verified progress | Observed frame rate |
-|---|---|---|
-| Fire Emblem: Fortune's Weave | Battles and the Chapter 4 hub and town | Roughly 10–20+ FPS in dialogue and hub scenes |
-| Persona 3 Reload (update 262144, local profile only) | 26,812 continuous frames (about 15 minutes) through April 7 at Gekkoukan High | 26.45 FPS average, 22–29 FPS by scene |
+Both games were tested on Switch 1 with `v0.1.5` (build `152ac25fb0ddeede`).
 
-**Fire Emblem.** Selecting `audiopool:192` saved 58 MiB with zero audio
-allocation failures. Earlier town and cutscene transitions put physical
-memory under pressure. Repacking with CPU LZ4 compression, the rewrite
-cache and `gpu_bind_cache` is on hold.
+### Fire Emblem: Fortune's Weave
 
-**Persona 3 Reload.** Build `a3a89cf9` ran from the title screen through
-the opening H.264 movie, Iwatodai Station, Strip Mall 1F and the dorm to
-school. A null read in `Scene_AddLight` stopped the run at frame 26,812.
-The 50 timing windows through frame 26,489 averaged 31.35 ms of GPU
-busy time per frame. At 960×540 → 1920×1080, SMAA 1x Fast with 5-Tap
-Catmull-Rom + Sharp took 2.185 ms per measured frame and used 5.86 MiB
-of intermediate memory, compared with 25.38 MiB for the EASU path.
+The game ran stably at `960x540` with `audiopool:192`. Free RAM dipped
+to about 285 MiB. Smart barriers saved about 15.9 barriers per frame.
 
-- The warm rewrite scan took 53 ms, down from 783 ms (14.8× faster).
-- CPU LZ4 compression saved 316 MiB net, peaking at 335 MiB. All 6,796
-  fault restores succeeded.
-- `gpu_bind_cache` appeared to reduce bindings by about 56.65%. The
-  follow-up adds exact slot counts to check this estimate.
+All five copy self-tests passed on hardware. Four tested 2D SrcCopy
+(`0x25`, `0x38`, `0x01` and `0x05`). The fifth tested inline 3D fullscreen
+depth copies and nearest-neighbor blits for `0x34`. Zcull stayed coherent
+at `1:1`, `1/2` and `3/4`.
 
-Build `72daf1041eb911ba` passed local checks and awaits a hardware run.
-It adds emergency reclaim, longer cooldowns for incompressible chunks,
-live slab compaction, near-null crash diagnostics, point and spot shadow
-tuning and a single-pass hook catalog. See the [handoff](handoff.md)
-for the retest plan. The Persona profile remains outside the public tree.
+Standalone `0x29` → `0x3f` 2D blits also bypass the copy engine (CE).
+Together, the fast paths cut CE copies by about 75%, from 3,318 to 846
+per measurement window. They eliminated the depth stalls at `256x256`
+(5.85 ms) and when scaling `960x540` to `1280x720` (1.88 ms).
 
-The extractor handles Unreal PAK and IoStore archives using a local key
-file. Rebuild older shader output for the TXQ `.b` depth query and Ampere
-triangle-input geometry shader fixes.
+### Persona 3 Reload (update 262144)
 
-The v0.1.4.1 runtime streams compressed NSO segments through 64 KiB of
-input scratch. Large modules can exceed the 48 MiB launcher heap if the
-decoded arena fits in memory. The loader places executable stubs within
-branch range of each module's code and rejects layouts it cannot reach.
+Gameplay ran for 4,756+ continuous frames with no crashes or failed pool
+mappings using `texpool:640` and `output:720`. Smart barriers saved 38–48
+full GPU barriers per frame.
+
+Dynamic resolution ranged from a floor of `864x486` to `1280x720`.
+Gameplay stayed near 30 FPS, typically at `992x558` to `1184x666`, reaching
+`1280x720` in lighter scenes. The test used `catrom_sharp`, `aa:fxaa_console`
+and `vibration = soft` for HD Rumble. The game's `prepare_shaders.py`
+generated all 27 Wave 1 and Wave 2 shader swaps locally with no register
+spills in the optimized shaders.
 
 ## Fire Emblem: Fortune's Weave (this fork)
 
@@ -67,31 +77,8 @@ Algorithm : MD5
 Hash      : 56909BB289AB5237A21241470E3A0293
 
 The profile in `games/fire-emblem-fortune-s-weave/` targets Update 1.1.1.
-The latest Switch 1 lighting test used the post-`v0.1.4` runtime and a
-recompiled shader pack. Newly packaged titles use the runtime version
-(`0.1.4.1`). Use ExeFS and RomFS from your own dump.
-
-For lighter processing, try FXAA 3.11 Console and either 5-Tap Catmull-Rom
-or FSR 1 (EASU-only). The latter skips sharpening. The audio pool defaults
-to 250 MiB. Try 192, 160 or 128 MiB if memory runs low and check audio
-during scene transitions.
-
-### Earlier hardware tests (through 2026-12-12)
-
-- Earlier Switch 1 tests verified boot without a display flash, gameplay,
-  dialogue, battles, the world map, console-language inheritance, and live
-  dynamic resolution.
-- At 960×540, v11 measured 22.6 ms average and 31.8 ms peak for a hot
-  deferred lighting pass. The contact-shadow pass averaged 2.8 ms and peaked
-  at 4.4 ms. v11 exhausted memory at frame 8,571 on a 3,032 KiB allocation.
-- The v14 runtime, the 256 px trimmed RomFS image and the v13.2 shader
-  fix pack were deployed to Switch 1. The shader fix eliminated black
-  shadow-acne blotches at a 512 px shadow map size in hardware testing.
-- The corrected `o2n-uam` signed multiply and runtime support for
-  attachmentless fragment `imageStore` fixed indoor SSAO and dungeon
-  lighting in Switch 1 testing, including Obelisk Sanctuary. The runtime
-  writes back graphics image stores before dependent work and checks array
-  layers, primitive IDs and signed vertex remainders at boot.
+Use ExeFS and RomFS from your own dump. The audio pool defaults to
+250 MiB. The tested 192 MiB setting saves 58 MiB.
 
 ### What it takes
 
@@ -120,15 +107,37 @@ during scene transitions.
 | Render resolution | `render = 960x540` |
 | Dynamic resolution | `dynamic = on` |
 | Lowest resolution | `dynamic_floor = 640x360` |
-| Upscaling | `upscaling = sharp` (bilinear + sharpening) |
+| Upscaling | `upscaling = catrom_sharp` |
+| Anti-aliasing | `aa:fxaa_console` |
+| Audio pool | `audiopool:192` |
 | Texture size | `texture_size = 256` |
 | Frame rate limit | `fps_limit = 30` |
 | Shadow map | `shadow:768` |
 | Shadow and lighting | `spcf:perf` (Performance) |
 | Character shadows | `env:half` (1024) |
 | Contact shadows | `cshadow:off` |
-| Diagnostics | `diagnostics = on` for hardware verification, `off` for normal play |
+| Diagnostics | `diagnostics = off` for play, `on` for profiling |
 | Console clocks | `handheld_clocks = system` in desktop per-game settings when using external clock control. Use `retail` for the stock handheld performance request. Compare timings at matched measured clocks. |
+
+## Persona 3 Reload (this fork)
+
+Use update 262144. The extractor reads Unreal PAK and IoStore archives
+using a local key file.
+
+### Recommended settings
+
+| Setting | Value |
+| --- | --- |
+| Render resolution | `render = 1280x720` |
+| Dynamic resolution | `dynamic = on` |
+| Lowest resolution | `dynamic_floor = 864x486` |
+| Frame rate limit | `fps_limit = 30` |
+| Texture pool | `texpool:640` |
+| Output | `output:720` |
+| HD Rumble | `vibration = soft` |
+| Upscaling | `upscaling = catrom_sharp` |
+| Anti-aliasing | `aa:fxaa_console` |
+| Diagnostics | `diagnostics = off` for play |
 
 ## What you need
 
@@ -144,18 +153,18 @@ during scene transitions.
 ## Getting started on Linux
 
 1. Download the package for your PC from [Releases](../../releases).
-   On Linux, make `Ounce2NX-x86_64.AppImage` executable with
-   `chmod +x Ounce2NX-x86_64.AppImage` and run it with
-   `./Ounce2NX-x86_64.AppImage`. On Windows, extract
-   `Ounce2NX-windows-x86_64.zip` and open `bin\ounce2nx-gui.exe`.
+  On Linux, make `Ounce2NX-x86_64.AppImage` executable with
+  `chmod +x Ounce2NX-x86_64.AppImage` and run it with
+  `./Ounce2NX-x86_64.AppImage`. On Windows, extract
+  `Ounce2NX-windows-x86_64.zip` and open `bin\ounce2nx-gui.exe`.
 
 2. In **Setup**, choose your keys file.
 3. In **Console**, choose how to reach the SD card and test the connection.
 4. In **Games**, open your game and follow its steps: choose the dump,
-   build the title, build the shader pack and the movie pack, copy
-   everything to the console.
+  build the title, build the shader pack and the movie pack, copy
+  everything to the console.
 5. On the Switch, install `/switch/ounce2nx/install/<Name>.nsp` with your
-   NSP installer. Then start the game from the home screen.
+  NSP installer. Then start the game from the home screen.
 
 You can change each game's settings in the **Ounce2NX** app in the homebrew
 menu.
@@ -175,7 +184,7 @@ source on Windows. You can also run the Linux AppImage there.
 - The window needs the OpenGL drivers:
   `sudo apt install libgl1-mesa-dri`
 - File dialogs need zenity: `sudo apt install zenity`. Without it, you type
-  the path. A Windows path like `D:\switch\prod.keys` works too.
+  the path. Windows paths work too.
 - Movie re-encoding needs ffmpeg: `sudo apt install ffmpeg`
 - WSL2 gets half of your PC's memory. If a shader pack build runs out of
   memory, give WSL2 more in WSL Settings and restart it with
@@ -183,6 +192,16 @@ source on Windows. You can also run the Linux AppImage there.
 - Keep your dump in the Linux file system, for example in your home folder.
   Reading from `/mnt/c` is slow.
 - USB copying is tested on Linux, not in WSL2.
+
+## Reporting bugs
+
+[Open an issue](https://github.com/P4rfa1t/Ounce2NX/issues) with the game
+version, steps to reproduce and `/switch/ounce2nx/games/<game-folder>/logs/last.log`.
+For performance reports, set `diagnostics = on` before reproducing the issue.
+Include save data if needed to reach a specific scene or reproduce a crash.
+
+请在上方链接提交问题，附上游戏版本、复现步骤和 `last.log`。反馈性能问题时，请先开启
+`diagnostics = on` 再复现。如需特定存档才能进入相关场景或复现崩溃，请一并附上。
 
 ## Building from source
 

@@ -259,7 +259,7 @@ static int scan_all_zero(const void *p, size_t n)
 static O2nZeroRegion g_heap_regions[1024], g_own_regions[O2N_ZERO_REGIONS];
 static O2nZeroHeat g_zero_heat[4096];
 static uint32_t g_scan_pass;
-static bool g_urgent;
+static bool g_urgent, g_pack_burst;
 static uint64_t g_zero_region_skips, g_zero_cool_skips;
 
 static bool skip_zero_region(O2nZeroRegion *r, uint64_t mapping)
@@ -958,7 +958,7 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
             o2n_gb_is_out(&g_o2n_gb, a) ||
             o2n_gb_kept_check(&g_o2n_gb_keep, &g_o2n_gb, a, OWN_CHUNK) ||
             o2n_gb_kept_reused(&g_o2n_gb_keep, &g_o2n_gb, a, OWN_CHUNK) ||
-            zero_cooling(a, now) || !o2n_zram_mature(z, a, now, g_urgent) ||
+            zero_cooling(a, now) || !o2n_zram_mature(z, a, now, g_urgent || g_pack_burst) ||
             !plain(a, OWN_CHUNK)) {
             continue;
         }
@@ -1317,6 +1317,7 @@ static void pack_early(uint64_t left)
     g_early_last = now;
     g_o2n_reclaim_step = "early packing";
     g_urgent = false;
+    g_pack_burst = o2n_pack_burst(g_pack_early, left, g_urgent_below);
     g_allow_hint = false;
     g_nruns = 0;
     g_run_bytes = 0;
@@ -1349,7 +1350,9 @@ static void pack_asked(void)
     if (ask && g_ready && g_o2n_commit.enabled && g_own_on && g_o2n_zram.map) {
         g_pack_last = now;
         g_o2n_reclaim_step = "graphics packing";
-        g_urgent = free_bytes() < O2N_ZRAM_PRESSURE;
+        uint64_t left = free_bytes();
+        g_urgent = left < O2N_ZRAM_PRESSURE;
+        g_pack_burst = o2n_pack_burst(g_pack_early, left, g_urgent_below);
         g_allow_hint = false;
         pack_stage(ask, false, false, RECLAIM_PAUSE_NS, RECLAIM_GAP_NS, false);
         uint64_t got = g_net > 0 ? (uint64_t)g_net : 0;
@@ -1391,6 +1394,7 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
     }
     g_o2n_reclaim_step = "prescan";
     g_urgent = available < O2N_ZRAM_PRESSURE;
+    g_pack_burst = o2n_pack_burst(g_pack_early, available, g_urgent_below);
     g_allow_hint = !failed && available >= (96ull << 20);
     bool low_prescan = bg_pauses || g_last_cpu_got < RECLAIM_NOW_WORTH;
     bool truncated = false;
@@ -1606,6 +1610,9 @@ void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below)
     if (!g_card.sd || strncmp(dir, "sdmc:/", 6) ||
         (unsigned)snprintf(g_card.path, sizeof(g_card.path), "%s/zram-swap.bin", dir + 5)
             >= sizeof(g_card.path)) {
+        if (mib) {
+            O2N_ERR("zram card: %s", g_card.sd ? "invalid game path" : "no SD filesystem");
+        }
         g_card.sd = NULL;
         return;
     }
@@ -1624,30 +1631,54 @@ void o2n_reclaim_card_stop(void)
     }
 }
 
+uint64_t o2n_reclaim_card_space(uint64_t count)
+{
+    return g_card.sd && g_card.mib && g_card.mib <= 1024 ? o2n_zram_card_bytes(count) : 0;
+}
+
 void o2n_reclaim_card_start(void)
 {
     O2nZram *z = &g_o2n_zram;
-    if (!g_card.mib || !z->map || !z->count || z->chunks) {
+    if (!g_card.mib) {
         return;
     }
-    O2nZramCard *c = calloc(1, sizeof(*c));
-    O2nCardLink *links = calloc(z->count, sizeof(*links));
-    if (c && links && g_card.sd && g_card.mib <= 1024 &&
-        R_SUCCEEDED(fsFsCreateFile(g_card.sd, g_card.path, (s64)g_card.mib << 20, 0))) {
-        if (R_SUCCEEDED(fsFsOpenFile(g_card.sd, g_card.path, FsOpenMode_Read | FsOpenMode_Write,
-                                     &g_card.file))) {
-            o2n_zram_card_init(z, c, links, g_card.mib);
-            g_card.open = true;
-            O2N_INFO("zram card: %u MiB, spill below %lu MiB or on OOM", g_card.mib,
-                     (unsigned long)(g_card.below >> 20));
-            return;
-        }
-        fsFsDeleteFile(g_card.sd, g_card.path);
+    uint64_t bytes = o2n_reclaim_card_space(z->count);
+    if (!bytes || !z->pages || !z->map || z->chunks) {
+        O2N_ERR("zram card: unavailable (size %u MiB, pages %u, SD %u, zram ready %u)",
+                g_card.mib, (unsigned)z->count, !!g_card.sd, !!z->map);
+        g_card.failed = true;
+        return;
     }
-    free(links);
-    free(c);
+    uint64_t addr = ((uintptr_t)(z->pages + z->count) + 4095) & ~4095ull;
+    const char *step = "map metadata";
+    Result rc = o2n_commit_svc_map(addr, bytes);
+    if (R_SUCCEEDED(rc)) {
+        step = "create file";
+        rc = fsFsCreateFile(g_card.sd, g_card.path, (s64)g_card.mib << 20, 0);
+        if (R_SUCCEEDED(rc)) {
+            step = "open file";
+            rc = fsFsOpenFile(g_card.sd, g_card.path, FsOpenMode_Read | FsOpenMode_Write,
+                              &g_card.file);
+            if (R_SUCCEEDED(rc)) {
+                O2nZramCard *c = (O2nZramCard *)(uintptr_t)addr;
+                memset(c, 0, bytes);
+                o2n_zram_card_init(z, c, (O2nCardLink *)(c + 1), g_card.mib);
+                g_card.open = true;
+                O2N_INFO("zram card: %u MiB, spill below %lu MiB or on OOM, metadata %lu KiB",
+                         g_card.mib, (unsigned long)(g_card.below >> 20),
+                         (unsigned long)(bytes >> 10));
+                return;
+            }
+            fsFsDeleteFile(g_card.sd, g_card.path);
+        }
+        Result cleanup = o2n_commit_svc_unmap(addr, bytes);
+        if (R_FAILED(cleanup)) {
+            O2N_ERR("zram card: release metadata failed 0x%x", cleanup);
+        }
+    }
     g_card.failed = true;
-    O2N_ERR("zram card: setup failed, spilling disabled");
+    O2N_ERR("zram card: %s failed 0x%x (%u MiB file, %lu KiB metadata)", step, rc,
+            g_card.mib, (unsigned long)(bytes >> 10));
 }
 
 static bool card_owner(void)
@@ -1788,7 +1819,8 @@ void o2n_reclaim_tick(void)
                          : RECLAIM_EVERY_NS;
     /* Revisit sampled pages before a texture burst can consume the
        remaining headroom, even when the last zero scan yielded little. */
-    if (g_own_on && g_o2n_zram.map && left < (192ull << 20)) {
+    if (g_own_on && g_o2n_zram.map &&
+        (left < (192ull << 20) || o2n_pack_burst(g_pack_early, left, g_urgent_below))) {
         every = RECLAIM_NOW_EVERY_NS;
     }
     if (g_pressure) {
