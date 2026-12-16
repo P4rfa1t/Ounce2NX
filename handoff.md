@@ -2,6 +2,49 @@
 
 Snapshot as of 2026-12-17. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
 
+## December 17 Phase 14 hardware candidates
+
+Build `5a86444223a217497b00e8c5cdaad0255da6114d`, NSO SHA-256
+`7598909baa67e363f1c26f14c4ac98d9d7d9a7a86cfe5e19868edd05e81f6e9d`.
+Only PRAGMATA and Splatoon Raiders were packed. Install both titles and
+replace `/switch/ounce2nx/games/splatoon-raiders/game.ini`. The PRAGMATA
+INI and 850-entry fix pack are unchanged. Round 13 used the embedded copy.
+An SD fix pack takes priority if present. No console deployment or Phase 14
+hardware result yet.
+
+PRAGMATA reached 45 shaders with zero missing. The Maxwell selector failure
+matched the low word of a 32-byte fragment binding at records 7017 and
+7046. The binary snapshot starts at record 6816 and does not contain the
+faulting address. Item 4 already returns 256. Round 13 info logging cannot
+establish which queries ran. Look for the new item 4 and 0x7c query notes
+and uniform staging messages. The replay copies unaligned ranges on the
+GPU before each use, including cached bindings and large compute queues.
+Updates write the original bytes. Check for selector faults and new stalls.
+
+Splatoon Raiders reached 3139 presents. The 720p swapchain had a 1080p
+crop. The resolved mode, viewport input and both paths to the window
+rectangle now use the display dimensions. Verify a complete difficulty
+screen, 1280x720 crop and matching viewport. The old voice count change
+affected pool 2. It is reverted. The SoundResource MiB conversion now
+requests 75 MiB for pool 3. Round 13 reached offset 0x258dbb3 with a
+peak active and queued span of 0x264000. Check later levels for audio loss.
+
+The guarded service stopped in ring_take after GPU arena growth failed
+and a 256 KiB command spill failed with 18 blocks live. The 48 MiB
+launcher peaked at 49068 KiB. The 24 MiB nvdrv transfer now prefers
+the lazy GPU arena. Look for the transfer log and compare the runtime
+heap before frame one and past the old stop. The packed RomFS metadata,
+tables and paths account for about 10 MiB before allocation overhead.
+The 27195-entry shader index costs 435120 bytes. Round 13 did not trace
+individual allocations. The card spill path saved 257 MiB with no errors.
+
+Docker runtime, patched uam, runtime map, 23 general-register objects,
+251 Python tests and 62 host C11 tests in regular and ASan/UBSan builds
+passed. The config sidecar test needed remove.c linked separately.
+Both INIs parsed, all 24 original words matched and the 20 display sites
+were checked at 720p and 1080p. Extracted ExeFS copies match the NSO,
+both NPDMs reserve 24 MiB and PRAGMATA RomFS matches the archived fix.
+
 ## December 17 Phase 13 hardware candidates
 
 Build `fa4c47dc6891e23409190cc618de97ec8f32fa21`, NSO SHA-256
