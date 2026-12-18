@@ -2028,6 +2028,8 @@ except ImportError:
 # What to do about each error of tools/host/o2n_nup.py.
 NUP_FIX = {
     "bad_nup": "The file is damaged or not a NUP: copy it again.",
+    "unsupported_codec": "Update Ounce2NX or repack the NUP using raw, zstd or LZ4B without codec flags.",
+    "no_zstd": "Use Python 3.14 or newer, or install backports.zstd in the extractor's Python.",
     "no_file": "Choose the NUP file again.",
     "no_room": "Free room on that drive, or extract to another folder.",
     "exists": "Extract to another folder.",
@@ -2061,13 +2063,13 @@ def nup_python(need_zstd=True):
     return None if need_zstd else sys.executable
 
 
-def nup_tool(argv, progress=None, need_zstd=True):
+def nup_tool(argv, progress=None, need_zstd=False):
     """tools/host/o2n_nup.py's JSON result; its error as a Failure."""
+    # Prefer zstd support, but only require it when the reader encounters a zstd entry.
     py = nup_python(need_zstd)
     if py is None:
         raise Failure("no_zstd", "Reading a NUP needs Python's zstd module.",
-                      "Set up the shader extractor's Python under Setup (it has zstd), or "
-                      "use Python 3.14.")
+                      NUP_FIX["no_zstd"])
     tool = os.environ.get("O2N_NUP") or os.path.join(OWN_REPO, "tools", "host", "o2n_nup.py")
     result, error = None, None
     with subprocess.Popen([py, "-I", "-X", "utf8", "-u", tool] + argv + ["--json"], cwd=REPO,

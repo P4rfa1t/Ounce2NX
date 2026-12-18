@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_nup import make_nup, SWITCH_2_PROGRAM, nup
+from test_nup import ASSET, asset_extent, make_nup, SWITCH_2_PROGRAM, nup
 import o2n_romfs_pack as pack
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/shaders"))
@@ -25,6 +25,61 @@ class Stream(unittest.TestCase):
         self.root = Path(tmp.name)
         self.src = self.root / "sample.nup"
         make_nup(self.src, [(nup.BASE, 0, SWITCH_2_PROGRAM, ("exefs", "romfs"))])
+
+    def make_lz4b(self, extent):
+        make_nup(self.src, [(nup.BASE, 0, SWITCH_2_PROGRAM, ("romfs",))],
+                 asset=ASSET, encoded={b"asset.bin": (2, 0, extent)})
+
+    def test_lz4b_ranges(self):
+        self.make_lz4b(asset_extent())
+        for decoder in (None, nup.lz4_block) if nup.lz4_block else (None,):
+            with self.subTest(decoder=decoder), patch.object(nup, "lz4_block", decoder), \
+                    nup.StreamingNupReader(self.src) as reader:
+                self.assertEqual(reader.read("asset.bin"), ASSET)
+                for start, size in ((0, 0), (7, 8), (31, 2), (32, 32), (30, 37),
+                                    (63, 20), (68, 1), (80, 9), (0, 100)):
+                    self.assertEqual(reader.read("asset.bin", start, size), ASSET[start:start + size])
+                self.assertEqual(reader.read("asset.bin", 60), ASSET[60:])
+
+    def test_lz4b_damage(self):
+        valid = asset_extent()
+        # The offset table occupies [16, 48). The first match offset is at 51.
+        cases = {"header": valid[:15], "table": valid[:47],
+                 "truncated block": valid[:24] + struct.pack("<Q", 52) + valid[32:]}
+        for label, pos, value in (("magic", 0, 0), ("shift", 4, 0), ("large shift", 4, 25),
+                                  ("count", 8, 4), ("flags", 12, 1), ("first", 16, 47),
+                                  ("last", 40, 0), ("empty", 24, 48), ("outside", 24, 255),
+                                  ("oversize", 24, 81), ("zero offset", 51, 0),
+                                  ("short output", 53, 5), ("sha", -1, 0)):
+            data = bytearray(valid)
+            data[pos] = value
+            cases[label] = data
+        for label, data in cases.items():
+            self.make_lz4b(data)
+            for decoder in (None, nup.lz4_block) if nup.lz4_block else (None,):
+                with self.subTest(case=label, decoder=decoder), patch.object(nup, "lz4_block", decoder), \
+                        nup.StreamingNupReader(self.src) as reader:
+                    if label == "zero offset":
+                        # An invalid first block must not affect a seek into the second.
+                        self.assertEqual(reader.read("asset.bin", 32), ASSET[32:])
+                    with self.assertRaises(nup.Error) as err:
+                        reader.read("asset.bin")
+                    self.assertEqual(err.exception.code, "bad_nup")
+                    if label == "sha":
+                        self.assertIn("SHA-256", str(err.exception))
+
+    def test_lz4_extended_lengths(self):
+        literals = bytes(range(256)) + bytes(15)
+        src = b"\xff\xff\x01" + literals + b"\x01\0\xff\xff\x01\x50final"
+        expected = literals + bytes(530) + b"final"
+        self.assertEqual(nup._lz4_decompress_block(src, len(expected)), expected)
+        self.assertEqual(nup._lz4_decompress_block(b"\x30abc", 3), b"abc")
+        for data, size in ((b"", 1), (b"\xf0\xff", 1), (b"\x30ab", 3), (b"\x10a\1", 5),
+                           (b"\x10a\2\0\x00", 5), (b"\x1fa\1\0\xff", 8), (b"\x10a\1\0", 5),
+                           (b"\x30abc", 2), (src, len(expected) - 6)):
+            with self.subTest(size=size), self.assertRaises(nup.Error) as err:
+                nup._lz4_decompress_block(data, size)
+            self.assertEqual(err.exception.code, "bad_nup")
 
     def test_read_shader_and_pack(self):
         with nup.StreamingNupReader(self.src) as reader:
