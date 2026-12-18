@@ -53,6 +53,11 @@ a version's list into its release notes (`scripts/release-notes.sh`).
 - Fire Emblem: Fortune's Weave: character faces looked too dark indoors.
   All 89 `ultra_forward()` shaders now use local environment probes and
   honor special character lighting modes (`fp_c6.data[19].w`) again.
+- Fire Emblem: Fortune's Weave: cave walls could turn black. All 127
+  `spcf:ultra` shaders (25 deferred and 102 forward) now use local dynamic
+  lights and local environment probes again in caves and indoor scenes.
+  The 25 deferred shaders still skip shadow map sampling for local point
+  lights and spotlights.
 
 ## 0.1.6
 

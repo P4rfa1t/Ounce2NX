@@ -39,6 +39,17 @@ FORWARD = {
     "5743b0078253f3ed": "b7d789a6fa7bb6d0",
 }
 ULTRA_FORWARD = {
+    "173d95cb07426281": "9a3e635d47d6a8c2",
+    "2a22cc163c50de12": "487b0e85bafd15dc",
+    "6172203ad9ef33ed": "c980027ef88b5718",
+    "6f77f88c9d78a858": "d3e456984f342958",
+    "9ceda86357e4e889": "3d07e5afce9685ed",
+    "a2b5a2a920de8ca2": "f490b9356449956a",
+    "0487607fe4e245fd": "363641f567a82f81",
+    "400a2fe80bff7dbd": "2de4575121513617",
+    "5225a44bf0f0940d": "0f619b76670be596",
+    "8bc7ee14379a00bf": "342c740aeb0233b8",
+    "8c9dac3ec6fac2e6": "7a71aef5110f8cc9",
     "4ec5340bf6475aa3": "430fd41aab4695fc",
     "b5e78c44aefa26bc": "678c85b326e6df4a",
     "ca7d120d3d11bacc": "ecdebfd645d4ebbc",
@@ -194,30 +205,61 @@ def geometric_normal(text, components, sign=""):
     return text
 
 
-def lighting(text, ultra, *, keep_probes=False, forward_probes=False, indent="    "):
-    # Use the existing empty-list branches, including their accumulator
-    # initialization. Keep global environment, directional light and emission.
+def lighting_lists(text, indent="    "):
     lines = text.splitlines()
-    loops = [i for i, line in enumerate(lines) if line.rstrip() == indent + "    do"]
-    if len(loops) != 2:
+    starts = [i for i, line in enumerate(lines) if line.rstrip() == indent + "    do"]
+    if len(starts) != 2:
         raise ValueError("Expected probe and light lists")
-    if keep_probes:
-        # Deferred uses the second list for diffuse and specular IBL.
-        loops.pop()
-    elif forward_probes:
-        # These forward shaders evaluate both probe maps in the first list.
-        loops.pop(0)
-        end = lines.index("    }", loops[0])
-        if any("samplerCube" in line for line in lines[loops[0]:end]):
-            raise ValueError("Unexpected probe in local light loop")
-    for i in reversed(loops):
-        start = max(j for j in range(i) if lines[j].startswith(indent + "if ("))
-        end = lines.index(indent + "}", i)
-        if lines[end + 1] != indent + "else":
-            raise ValueError("Missing empty-list path")
-        if ultra or any("samplerCube" in line for line in lines[i:end]):
-            del lines[start:end + 2]
-    return "\n".join(lines)
+    return [lines[i:lines.index(indent + "}", i)] for i in starts]
+
+
+def perf2_forward(text):
+    # Only the first list contains probe lookups in this preset.
+    probe, lights = lighting_lists(text)
+    if "samplerCube" in "\n".join(lights) or "samplerCube" not in "\n".join(probe):
+        raise ValueError("Unexpected probe order")
+    lines = text.splitlines()
+    end = lines.index("        do") + len(probe)
+    start = max(i for i in range(lines.index("        do")) if lines[i].startswith("    if ("))
+    if lines[end + 1] != "    else":
+        raise ValueError("Missing empty-list path")
+    return "\n".join(lines[:start] + lines[end + 2:])
+
+
+def unshadowed_lights(text):
+    # Use the game's null shadow handle path. It initializes occlusion to
+    # zero (full visibility). Keep the light vector, attenuation and both
+    # BRDF accumulations outside the guarded texture reads.
+    indent = "    " if "\n        do\n" in text else "        "
+    lights, probes = lighting_lists(text, indent)
+    if "\n".join(probes).count("textureLod(samplerCube") != 2:
+        raise ValueError("Unexpected deferred probes")
+    guard = re.compile(r" +(temp_\d+) = floatBitsToInt\(temp_\d+\) != 0 \|\| "
+                       r"floatBitsToInt\((temp_\d+)\) != 0;")
+    guards = [m.groups() for line in lights if (m := guard.fullmatch(line))]
+    if len(guards) != 2:
+        raise ValueError("Expected point and spot shadow guards")
+    original = "\n".join(lights)
+    for (flag, handle), kind in zip(guards, ("Cube", "2D")):
+        off, on = (next(i for i, line in enumerate(lights) if line.strip() == test)
+                   for test in (f"if (!{flag})", f"if (!(!{flag}))"))
+        pad = lights[on].split("if")[0]
+        end = lights.index(pad + "}", on)
+        block = "\n".join(lights[on + 2:end])
+        taps = re.findall(r"texture(?:Offset)?\(sampler(\w+)\(", block)
+        if (off >= on or lights[off + 1] != pad + "{" or lights[off + 3] != pad + "}"
+                or not re.fullmatch(r" +temp_\d+ = 0\.0;", lights[off + 2])
+                or lights[on + 1] != pad + "{" or set(taps) != {kind}
+                or len(taps) not in ((8, 16) if kind == "Cube" else (5,))
+                or block.count(f"floatBitsToUint({handle})") != block.count("texture")
+                or block.count(" > ") < len(taps)):
+            raise ValueError(f"Unexpected local {kind} shadow path")
+        del lights[on:end + 1]
+        lights[off:off + 4] = [lights[off + 2][4:]]
+    result = "\n".join(lights)
+    if "texture" in result or text.count(original) != 1 or result.count(" do\n") != 2:
+        raise ValueError("Unexpected local light sampling")
+    return text.replace(original, result)
 
 
 def shadow_bias(text, handle):
@@ -271,6 +313,8 @@ def three_mrt(text):
     # These shaders inline the Poisson rotation. Each cascade's first
     # offset has both base coordinates. Reuse its center for all five
     # comparisons, keeping the original reference and visibility math.
+    # Restoring the light loop makes some interleaved register copies live.
+    # Only the separately checked c461c40d210cca38 can drop the whole block.
     centers = {}
     offset = r"fma\(fma\([^)]+\), temp_\d+, (temp_\d+)\)"
     pattern = (r"(temp_\d+) = (texture\(sampler2D\(uvec2\(floatBitsToUint\("
@@ -319,11 +363,10 @@ def collapse_cascades(text):
 
 
 def ultra_forward(text):
-    # Keep local probes and character lighting modes. Drop only the light list.
-    text = lighting(text, True, forward_probes=True)
-    mode = "floatBitsToInt(fp_c6.data[19].w)"
-    if mode not in text:
-        raise ValueError("Missing forward lighting selector")
+    probes, lights = lighting_lists(text)
+    if ("texture" in "\n".join(lights) or "\n".join(probes).count("textureLod(samplerCube") != 2
+            or not any(line.strip() == "do" for line in lights[1:])):
+        raise ValueError("Unexpected forward light or probe list")
     return text
 
 
@@ -389,101 +432,6 @@ def early_rim(text, before, first, last):
         raise ValueError("Unexpected rim lighting dependencies")
     lines[pos:pos] = reversed(moved)
     return "\n".join(lines) + "\n"
-
-
-def schedule_deferred(text):
-    # Both the entry test and the back edge require a nonzero mask.
-    # Visit its lowest set bit and clear only that bit, including bit 31.
-    # Keep the exact order of the six log-space accumulations.
-    start = text.index("            temp_1537 =")
-    end = text.index("            temp_1542 =", start)
-    text = text[:start] + "            temp_1538 = findLSB(uint(temp_1529));\n" + text[end:]
-    text = re.sub(r"            temp_1558 = .*;",
-                  "            temp_1558 = int(uint(temp_1529) & (uint(temp_1529) - 1u));", text)
-    start = text.index("        if (!temp_1541)")
-    end = text.index("    }\n    else\n    {\n        temp_1589", start)
-    text = text[:start] + """        temp_1589 = temp_1565;
-        temp_1590 = temp_1581;
-        temp_1591 = temp_1584;
-""" + text[end:]
-
-    # Default to the reflection vector. Box projection overwrites all
-    # three coordinates together. Neither path needs the shifted bit.
-    start = text.index("            temp_1560 =")
-    end = text.index("                temp_1568 =", start)
-    text = text[:start] + """            temp_1565 = temp_1559 + temp_1530;
-            temp_1562 = temp_1514;
-            temp_1566 = temp_1515;
-            temp_1567 = temp_1516;
-            if (temp_1548)
-            {
-""" + text[end:]
-
-    def move(first, stop, before):
-        nonlocal text
-        start = text.index(f"    temp_{first} =")
-        end = text.index(f"    temp_{stop} =", start)
-        block = text[start:end]
-        text = text[:start] + text[end:]
-        pos = text.index(f"    temp_{before} =")
-        text = text[:pos] + block + text[pos:]
-
-    # Consume probe results in the global fallback immediately. Finish
-    # shadow visibility before the BRDF, then fetch emission near its use.
-    move(1600, 1628, 675)
-    move(760, 761, 726)
-    move(772, 773, 726)
-    move(40, 41, 1628)
-    move(711, 712, 1628)
-    move(762, 766, 1628)
-    return text
-
-
-def deferred_shadows(lines, clusters, visibility):
-    for first, ref, end, x, y in reversed(clusters):
-        start = next(i for i, line in enumerate(lines) if f"temp_{first} = texture(" in line)
-        depth = next(i for i, line in enumerate(lines) if f"temp_{ref} = clamp(" in line)
-        lookup = lines[start].split(", vec2(")[0] + f", vec2(temp_{x}, temp_{y})).x;"
-        indent = " " * (len(lookup) - len(lookup.lstrip()))
-        compare = f"{indent}temp_{visibility} = temp_{first} >= temp_{ref} ? 1.0 : 0.0;"
-        lines[start:end] = [lookup, lines[depth], compare]
-    text = shadow_bias("\n".join(lines), "fp_c7.data[3].z")
-    return lighting(text, True, keep_probes=True)
-
-
-def deferred_four_cascades(text):
-    # Three 25-tap clusters and one 5-tap cluster. The selected visibility
-    # is the only value carried past the blend once local lights are off.
-    # Leave the original probe mask, box projection and IBL order intact.
-    clusters = [
-        (196, 222, 2280, 193, 195), (296, 322, 2493, 293, 295),
-        (386, 412, 2696, 383, 385), (476, 481, 2744, 475, 473),
-    ]
-    lines = text.splitlines()
-    lines[2747:2898] = ["    temp_571 = temp_279;"]
-    return deferred_shadows(lines, clusters, 279)
-
-
-def deferred(text):
-    # (first sample, reference, last accumulation line, center x/y).
-    # Keep cascade selection. Use only the selected map in transition bands.
-    clusters = [
-        (213, 240, 2381, 207, 209), (326, 354, 2613, 320, 321),
-        (422, 450, 2832, 416, 417), (514, 519, 2880, 511, 513),
-        (540, 546, 2937, 538, 539),
-    ]
-    lines = text.splitlines()
-    # Bypass the second cluster and its rotation state. temp_304 already
-    # holds the selected cascade's visibility in [0, 1].
-    lines[2950:3165] = ["    temp_672 = temp_304;"]
-    text = deferred_shadows(lines, clusters, 304)
-    # Evaluate probes just after roughness squared is available. Otherwise
-    # the directional BRDF stays live across the loop and raises GPR usage.
-    start = text.index("    temp_1511 =")
-    end = text.index("    temp_1600 =", start)
-    before = text.index("    temp_675 =")
-    text = text[:before] + text[start:end] + text[before:start] + text[end:]
-    return schedule_deferred(clean(text))
 
 
 def clean(text):
@@ -675,7 +623,7 @@ def centered_deferred(text):
         for i in group[1:]:
             lines[i] = lines[i].split(" = ")[0] + f" = {sample};"
     text = shadow_bias("\n".join(lines), "fp_c7.data[3].z")
-    return lighting(text, True, keep_probes=True, indent="        " if "        do" not in lines else "    ")
+    return unshadowed_lights(text)
 
 
 def normal_variant(text):
@@ -694,7 +642,7 @@ def extra_variants(folder):
     for table, transform, option in (
         (EXTRA_DEFERRED, centered_deferred, "spcf:ultra"),
         (EXTRA_FORWARD, lambda t: ultra_forward(forward(t)), "spcf:ultra"),
-        (EXTRA_THREE_MRT, lambda t: collapse_cascades(ultra_forward(three_mrt(t))), "spcf:ultra"),
+        (EXTRA_THREE_MRT, lambda t: ultra_forward(three_mrt(t)), "spcf:ultra"),
         (EXTRA_GBUFFER, normal_variant, "gbuf:fast"),
     ):
         for key, expected in table.items():
@@ -730,8 +678,7 @@ def variants(folder):
                 text = text.replace("temp_73 = temp_54;", "temp_73 = 0.0;")
                 text = text.replace("temp_74 = temp_61;", "temp_74 = 0.0;")
             yield "gbuf:fast", key, geometric_normal(text, components, sign)
-    # Like 5a58439ca7b47135, all four centered presets share the same
-    # forward taps. Only Ultra drops the probe and local light loops.
+    # All centered presets share the same forward taps for this shader.
     key = "d3ed7186284839cb"
     text = source(folder, key, "09723651653b3838")
     if text is not None:
@@ -745,7 +692,7 @@ def variants(folder):
             continue
         text = forward(text)
         if key != "5743b0078253f3ed":  # Already mapped in perf2.
-            yield "spcf:perf2", key, lighting(text, False)
+            yield "spcf:perf2", key, perf2_forward(text)
         text = ultra_forward(text)
         if key == "57293ab4de10f6a9":
             text = schedule_forward(clean(text), 349, 552, 6)
@@ -765,7 +712,7 @@ def variants(folder):
             # Inline the hoisted X offset of the fifth character tap.
             text = text.replace("vec2(temp_333, fma(temp_255,",
                                 "vec2(fma(temp_251, fp_c16.data[4].x, temp_331), fma(temp_255,")
-        elif key == "e11d687b5044e60a":
+        elif key in ("6172203ad9ef33ed", "e11d687b5044e60a"):
             # This translation hoists Y instead of X.
             text = text.replace("temp_333), temp_337)).x;",
                                 "temp_333), fma(temp_257, fp_c16.data[4].x, temp_334))).x;")
@@ -774,7 +721,7 @@ def variants(folder):
         text = source(folder, key, expected)
         if text is None:
             continue
-        text = collapse_cascades(ultra_forward(three_mrt(text)))
+        text = ultra_forward(three_mrt(text))
         if key == "e496014da6497fad":
             text = schedule_forward(clean(text), 107, 64, 0)
         yield "spcf:ultra", key, text
@@ -785,11 +732,8 @@ def variants(folder):
         text = source(folder, key, expected)
         if text is None:
             continue
-        text = lighting(shadow(text), True, forward_probes=True)
-        if shadow is forward:
-            # Skip the mode 1 point light only. Keep modes 3/4 intact.
-            text = text.replace("floatBitsToInt(fp_c6.data[19].w) != 1", "true")
-        else:
+        text = ultra_forward(shadow(text))
+        if shadow is three_mrt:
             text = collapse_cascades(text)
         if text.count("samplerCube") != 5:
             raise ValueError("Missing forward environment or probe lookup")
@@ -797,8 +741,8 @@ def variants(folder):
     for option, key, expected, transform in (
         ("temporal:off", TEMPORAL, "f1fedb0fd2e15baf", temporal_off),
         ("ao:off", "b6726be4afc44691", "f5559948917c5d2f", ao_off),
-        ("spcf:ultra", "8ccdb928dc490123", "d9b80918cffe6b3c", deferred_four_cascades),
-        ("spcf:ultra", DEFERRED, "86977950d47bc601", deferred),
+        ("spcf:ultra", "8ccdb928dc490123", "d9b80918cffe6b3c", centered_deferred),
+        ("spcf:ultra", DEFERRED, "86977950d47bc601", centered_deferred),
     ):
         text = source(folder, key, expected)
         if text is not None:
