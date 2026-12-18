@@ -14,6 +14,7 @@
 #include <switch.h>
 
 #include "o2n/log.h"
+#include "o2n/video_mem.h"
 #include "o2n/util.h"
 #include "o2n/yuv.h"
 #include "video_cache.h"
@@ -403,7 +404,8 @@ static uint32_t hk_work(uint64_t *size, uint64_t *align, uint64_t bs, uint16_t w
     return 0;
 }
 
-static uint32_t dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t in, uint32_t out)
+static uint32_t dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t in, uint32_t out,
+                         uint8_t *config, size_t len)
 {
     static uint32_t seen;
     if (!(__atomic_fetch_or(&seen, 1u << codec, __ATOMIC_RELAXED) & (1u << codec))) {
@@ -453,6 +455,8 @@ static uint32_t dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t in
     d->gen++;
     d->key = k | (d->gen & 0xffffff) << 8; /* k is index + 1 after the loop */
     d->codec = codec;
+    d->avc_config = config;
+    d->avc_size = len;
     d->w = w;
     d->h = h;
     d->type = t;
@@ -479,9 +483,8 @@ static uint32_t dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t in
     /* As the SDK's: signalled at once (a client may clear it before Start). */
     event_do(d->event, O2N_VD_EV_SIGNAL);
     o2n_spin_unlock(&g_vd.lk);
-    O2N_INFO("vdec: %s decoder %u: %ux%u, input format %u, output format %u (libvpx on the "
-             "runtime's worker)",
-             k_codec[codec], key & 0xff, w, h, in, out);
+    O2N_INFO("vdec: %s decoder %u: %ux%u, input format %u, output format %u (%lu config bytes)",
+             k_codec[codec], key & 0xff, w, h, in, out, (unsigned long)len);
     return 0;
 }
 
@@ -492,7 +495,7 @@ static uint32_t hk_init_vp9_work(void *t, void *work, uint64_t wsize, uint64_t b
     (void)wsize;
     (void)bs;
     (void)refs;
-    return dec_init(t, VD_VP9, w, h, in, out);
+    return dec_init(t, VD_VP9, w, h, in, out, NULL, 0);
 }
 
 static uint32_t hk_init_vp9(void *t, uint64_t bs, uint16_t w, uint16_t h, uint32_t refs,
@@ -500,7 +503,7 @@ static uint32_t hk_init_vp9(void *t, uint64_t bs, uint16_t w, uint16_t h, uint32
 {
     (void)bs;
     (void)refs;
-    return dec_init(t, VD_VP9, w, h, in, out);
+    return dec_init(t, VD_VP9, w, h, in, out, NULL, 0);
 }
 
 static uint32_t hk_init_vp9_sizes(void *t, uint64_t a, uint64_t b, uint16_t w, uint16_t h,
@@ -517,7 +520,7 @@ static uint32_t hk_init_vp8_work(void *t, void *work, uint64_t wsize, uint64_t b
     (void)wsize;
     (void)bs;
     (void)refs;
-    return dec_init(t, VD_VP8, w, h, in, out);
+    return dec_init(t, VD_VP8, w, h, in, out, NULL, 0);
 }
 
 static uint32_t hk_init_vp8(void *t, uint64_t bs, uint16_t w, uint16_t h, uint32_t refs,
@@ -525,7 +528,7 @@ static uint32_t hk_init_vp8(void *t, uint64_t bs, uint16_t w, uint16_t h, uint32
 {
     (void)bs;
     (void)refs;
-    return dec_init(t, VD_VP8, w, h, in, out);
+    return dec_init(t, VD_VP8, w, h, in, out, NULL, 0);
 }
 
 /* The codec API of later Switch 2 SDKs (Zelda: Ocarina of Time): the
@@ -564,13 +567,61 @@ static uint32_t hk_init_vp8_rm(void *t, uint64_t bs, uint16_t w, uint16_t h, uin
     return hk_init_vp8(t, bs, w, h, refs, in, out);
 }
 
-/* H.264 and AV1: the runtime has no decoder for them. */
+/* The caller may release its codec record immediately after Initialize.
+   Keep it across flushes so the worker can reopen at the next key frame. */
+static uint32_t hk_init_avc(void *t, uint64_t bs, uint16_t w, uint16_t h, uint32_t refs,
+                            uint32_t in, uint32_t out, const void *data, size_t len)
+{
+    (void)bs;
+    (void)refs;
+    if (len > (1u << 20) || (len && !data)) {
+        return O2N_VD_RC_BAD_ARG;
+    }
+    uint8_t *copy = NULL;
+    if (len) {
+        copy = o2n_video_mem_alloc(len);
+        if (!copy) {
+            return O2N_VD_RC_BAD_ARG;
+        }
+        memcpy(copy, data, len);
+    }
+    uint32_t rc = dec_init(t, VD_H264, w, h, in, out, copy, len);
+    if (rc && copy) {
+        o2n_video_mem_free(copy);
+    }
+    return rc;
+}
+
+static uint32_t hk_init_avc_work(void *t, void *work, uint64_t size, uint64_t bs, uint16_t w,
+                                 uint16_t h, uint32_t refs, uint32_t in, uint32_t out,
+                                 const void *data, size_t len)
+{
+    (void)work;
+    (void)size;
+    return hk_init_avc(t, bs, w, h, refs, in, out, data, len);
+}
+
+static uint32_t hk_init_avc_tm(void *t, void *work, uint64_t size, uint64_t bs, uint16_t w,
+                               uint16_t h, uint32_t refs, uint32_t in, uint32_t out,
+                               uint32_t mode, const void *data, size_t len)
+{
+    (void)mode;
+    return hk_init_avc_work(t, work, size, bs, w, h, refs, in, out, data, len);
+}
+
+static uint32_t hk_init_avc_rm(void *t, uint64_t bs, uint16_t w, uint16_t h, uint32_t refs,
+                               uint32_t in, uint32_t out, uint32_t mode,
+                               const void *data, size_t len)
+{
+    (void)mode;
+    return hk_init_avc(t, bs, w, h, refs, in, out, data, len);
+}
+
 static uint32_t hk_init_unsupported(void *t)
 {
     (void)t;
     if (once(ONCE_UNSUPPORTED)) {
-        O2N_ERR("vdec: an H.264 or AV1 decoder: not served (the runtime decodes VP8 and VP9 "
-                "only); its movie cannot play");
+        O2N_ERR("vdec: AV1 decoding unavailable");
     }
     return O2N_VD_RC_BAD_ARG;
 }
@@ -1465,11 +1516,11 @@ static uint32_t hk_props_color(uint16_t *w, uint16_t *h, uint16_t *cw, uint16_t 
       "nputFormatENS0_24VideoDecoderOutputFormatE", hk_init_vp8, true) \
     X("_ZN2nn5codec21InitializeH264DecoderEPNS0_15H264DecoderTypeEPvmmttjNS0_23VideoDec" \
       "oderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputMod" \
-      "eEPKvm", hk_init_unsupported, true) \
+      "eEPKvm", hk_init_avc_tm, true) \
     X("_ZN2nn5codec21InitializeH264DecoderEPNS0_15H264DecoderTypeEPvmmttjNS0_23VideoDec" \
-      "oderInputFormatENS0_24VideoDecoderOutputFormatEPKvm", hk_init_unsupported, true) \
+      "oderInputFormatENS0_24VideoDecoderOutputFormatEPKvm", hk_init_avc_work, true) \
     X("_ZN2nn5codec21InitializeH264DecoderEPNS0_15H264DecoderTypeEmttjNS0_23VideoDecode" \
-      "rInputFormatENS0_24VideoDecoderOutputFormatEPKvm", hk_init_unsupported, true) \
+      "rInputFormatENS0_24VideoDecoderOutputFormatEPKvm", hk_init_avc, true) \
     X("_ZN2nn5codec24RegisterAv1DecoderBufferEPNS0_14Av1DecoderTypeEjPNS0_25VideoDecode" \
       "rImagePoolTypeEj", hk_reg, true) \
     X("_ZN2nn5codec24RegisterVp8DecoderBufferEPNS0_14Vp8DecoderTypeEjPNS0_25VideoDecode" \
@@ -1554,10 +1605,10 @@ static uint32_t hk_props_color(uint16_t *w, uint16_t *h, uint16_t *cw, uint16_t 
       hk_init_unsupported, true) \
     X("_ZN2nn5codec37InitializeH264DecoderByTransferMemoryEPNS0_15H264DecoderTypeEPvmmttjNS0_23" \
       "VideoDecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeEPKvm", \
-      hk_init_unsupported, true) \
+      hk_init_avc_tm, true) \
     X("_ZN2nn5codec35InitializeH264DecoderByRemoteMemoryEPNS0_15H264DecoderTypeEmttjNS0_23Video" \
       "DecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeEPKvm", \
-      hk_init_unsupported, true) \
+      hk_init_avc_rm, true) \
     X("_ZN2nn5codec33GetVp9DecoderSubmissionReadyEventEPNS0_14Vp9DecoderTypeE", hk_event_ret, \
       true) \
     X("_ZN2nn5codec33GetVp8DecoderSubmissionReadyEventEPNS0_14Vp8DecoderTypeE", hk_event_ret, \

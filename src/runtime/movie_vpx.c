@@ -450,7 +450,7 @@ static bool decode(O2nMovieDec *d, uint32_t k, const uint8_t *p, int32_t n, int3
 /* One access unit per SDK packet. A delayed frame carries the original
    presentation timestamp, independent of the input that released it. */
 static O2nMovieSpeed g_speed[MV_MAX_DEC];
-static bool g_fast_packet; /* FFmpeg is called only by this single worker. */
+static _Thread_local bool g_fast_packet; /* The nn::codec worker uses normal filtering. */
 
 /* Apply the policy at the public codec API boundary, keeping the portable
    decoder opaque. The pinned library has no thread backend. */

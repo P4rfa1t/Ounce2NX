@@ -1,4 +1,4 @@
-/* FFmpeg is private to the movie worker. Never call it on an SDK thread. */
+/* FFmpeg runs on the movie and video decoder workers. Never call it on an SDK thread. */
 #include "movie_avc.h"
 #include "o2n/yuv.h"
 
@@ -127,7 +127,7 @@ void o2n_avc_close(O2nAvc **avc)
     }
 }
 
-O2nAvc *o2n_avc_open(const uint8_t *data, size_t len)
+static O2nAvc *open_decoder(const uint8_t *data, size_t len, int delay)
 {
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
     O2nAvc *a = av_mallocz(sizeof(*a));
@@ -139,11 +139,25 @@ O2nAvc *o2n_avc_open(const uint8_t *data, size_t len)
     }
     a->ctx->max_pixels = 4096 * 2304;
     a->ctx->thread_count = 1;
+    a->ctx->has_b_frames = delay;
     a->ctx->pkt_timebase = (AVRational){1, 1000000};
     if (avcodec_open2(a->ctx, codec, NULL) < 0) {
         o2n_avc_close(&a);
     }
     return a;
+}
+
+O2nAvc *o2n_avc_open(const uint8_t *data, size_t len)
+{
+    return open_decoder(data, len, 0);
+}
+
+O2nAvc *o2n_avc_open_vdec(const uint8_t *data, size_t len)
+{
+    /* The packet API supplies no demuxer delay hint. Without space for
+       the initial B-frame pair the decoder can discard the first late
+       picture before learning the reorder depth. EOS drains this delay. */
+    return open_decoder(data, len, 2);
 }
 
 void o2n_avc_flush(O2nAvc *a)

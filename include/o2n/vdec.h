@@ -7,8 +7,8 @@
  * The Switch 2 SDK sends every decoder call to a video decoder service
  * (nn::codec::video, IPC) that a Switch 1 does not have. Games whose movie
  * player sits on nn::codec (movie::VideoDecoder in the game's own module,
- * fed by nn::movie's demuxer) get the runtime's decoder instead: VP8 and
- * VP9 with libvpx on a runtime thread, pictures kept as NV12 and copied out
+ * fed by nn::movie's demuxer) get the runtime's decoder instead. The worker decodes
+ * VP8/VP9 with libvpx and H.264 with libavcodec. NV12 pictures are copied out
  * by ReadDecoderOutputImageNv12 / Rgba / Bgra. The player waits on two kinds
  * of events, both the SDK's in-process system events (nn::os::
  * CreateSystemEvent, not inter-process: an application on a Switch 1 may

@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* One complete access unit per send. All calls run on the movie worker. */
+/* One complete access unit per send. All calls run on the owning decoder worker. */
 typedef struct O2nAvc O2nAvc;
 typedef struct {
     int w, h;
@@ -13,6 +13,7 @@ typedef struct {
 } O2nAvcPicture;
 
 O2nAvc *o2n_avc_open(const uint8_t *config, size_t len);
+O2nAvc *o2n_avc_open_vdec(const uint8_t *config, size_t len);
 void o2n_avc_close(O2nAvc **avc);
 void o2n_avc_flush(O2nAvc *avc);
 int o2n_avc_send(O2nAvc *avc, const uint8_t *data, size_t len, int64_t pts);

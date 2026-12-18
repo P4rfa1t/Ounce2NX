@@ -1,0 +1,43 @@
+/* Link with src/common/vdec_core.c. */
+#include "o2n/vdec_core.h"
+#include <assert.h>
+
+int main(void)
+{
+    O2nVdCore c;
+    O2nVdFilled filled = {0};
+    O2nVdDropped drop = {0};
+    O2nVdPacket p;
+    uint32_t slot, epoch;
+    bool reopen, full;
+    int ev;
+    o2n_vd_init(&c);
+    assert(O2N_VD_RC_BAD_ARG == 0xfa86f);
+    for (unsigned i = 0; i < 3; i++) {
+        assert(!o2n_vd_register(&c, i, 1, i, &full, &filled, &drop, &ev));
+    }
+    assert(!o2n_vd_submit(&c, 100, 800, true, &slot, &ev));
+    assert(o2n_vd_take(&c, &slot, &p, &epoch, &reopen) && p.eos && !p.draining);
+    o2n_vd_drain(&c, epoch, false);
+    o2n_vd_done(&c, epoch, 5, 16, 16, 700, false, &filled, &drop);
+    assert(o2n_vd_take(&c, &slot, &p, &epoch, &reopen) && !p.size && !p.draining);
+    o2n_vd_drain(&c, epoch, true);
+    o2n_vd_done(&c, epoch, 6, 16, 16, 800, false, &filled, &drop);
+    assert(o2n_vd_take(&c, &slot, &p, &epoch, &reopen) && p.draining);
+    o2n_vd_done(&c, epoch, O2N_VD_NO_PIC, 0, 0, 0, true, &filled, &drop);
+    assert(c.submits == 1 && c.pictures == 2 && !o2n_vd_pending(&c));
+    assert(c.buf[0].ts == 700 && c.buf[1].ts == 800 && c.buf[2].eos);
+    assert(!c.buf[1].eos && filled.n == 3 && !drop.n);
+
+    /* A flush during decode cancels the old drain, including after wrap. */
+    for (unsigned i = 0; i < 2 * O2N_VD_HOLD; i++) {
+        assert(!o2n_vd_submit(&c, 0, 0, true, &slot, &ev));
+        assert(o2n_vd_take(&c, &slot, &p, &epoch, &reopen) && !p.draining);
+        o2n_vd_reset(&c, &drop);
+        o2n_vd_drain(&c, epoch, true);
+        drop.n = 0;
+        o2n_vd_done(&c, epoch, 7, 16, 16, 0, false, &filled, &drop);
+        assert(!o2n_vd_pending(&c) && drop.n == 1 && drop.pic[0] == 7);
+    }
+    return 0;
+}

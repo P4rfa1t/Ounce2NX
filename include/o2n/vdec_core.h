@@ -83,7 +83,7 @@ typedef struct {
 typedef struct {
     int64_t ts;
     uint64_t size;
-    bool eos;
+    bool eos, draining;
 } O2nVdPacket;
 
 typedef struct {
@@ -152,6 +152,10 @@ bool o2n_vd_sync_reached(const O2nVdCore *c, uint32_t i, uint32_t gen);
 
 /* Worker: takes the next packet when there is room for its picture. */
 bool o2n_vd_take(O2nVdCore *c, uint32_t *slot, O2nVdPacket *p, uint32_t *epoch, bool *reopen);
+/* Retain the current EOS slot for another delayed picture before done.
+   The next take observes output backpressure and Stop/Flush as usual. */
+void o2n_vd_drain(O2nVdCore *c, uint32_t epoch, bool draining);
+
 /* Worker: the packet taken under epoch is done; pic is its picture (w × h)
    or O2N_VD_NO_PIC. */
 int o2n_vd_done(O2nVdCore *c, uint32_t epoch, uint32_t pic, uint16_t w, uint16_t h, int64_t ts,

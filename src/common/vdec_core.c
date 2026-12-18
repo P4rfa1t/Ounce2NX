@@ -180,6 +180,7 @@ uint32_t o2n_vd_submit(O2nVdCore *c, uint64_t size, int64_t ts, bool eos, uint32
     c->q[s].ts = ts;
     c->q[s].size = size;
     c->q[s].eos = eos;
+    c->q[s].draining = false;
     c->qcount++;
     c->submits++;
     *slot = s;
@@ -263,6 +264,15 @@ bool o2n_vd_take(O2nVdCore *c, uint32_t *slot, O2nVdPacket *p, uint32_t *epoch, 
     *reopen = c->reopen;
     c->reopen = false;
     return true;
+}
+
+void o2n_vd_drain(O2nVdCore *c, uint32_t epoch, bool draining)
+{
+    if (c->busy && c->epoch == epoch) {
+        c->qhead = (c->qhead + O2N_VD_HOLD - 1) % O2N_VD_HOLD;
+        c->q[c->qhead] = (O2nVdPacket){.eos = true, .draining = draining};
+        c->qcount++;
+    }
 }
 
 int o2n_vd_done(O2nVdCore *c, uint32_t epoch, uint32_t pic, uint16_t w, uint16_t h, int64_t ts,

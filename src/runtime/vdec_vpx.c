@@ -1,6 +1,6 @@
 /*
  * The nn::codec decoder's worker (vdec_priv.h): a libnx thread that takes
- * the decoders' queued packets in turn, decodes them with libvpx (its
+ * the decoders' queued packets in turn, decodes them with libavcodec or libvpx (its
  * threads and frame buffers as the movie decoder's, vpx_glue.h), converts
  * each picture to NV12 and hands it to the protocol core. It also makes and
  * frees all of the decoder's memory, for the game threads that ask
@@ -16,6 +16,7 @@
 #include "o2n/video_mem.h"
 #include "o2n/yuv.h"
 #include "vdec_priv.h"
+#include "movie_avc.h"
 #include "vpx_glue.h"
 
 #include "vpx/vp8dx.h"
@@ -32,6 +33,7 @@ static const char *const k_codec[] = {"VP8", "VP9", "H.264", "AV1"};
 
 static Thread g_worker;
 static vpx_codec_ctx_t g_vpx[VD_MAX_DEC];
+static O2nAvc *g_avc[VD_MAX_DEC];
 static bool g_vpx_on[VD_MAX_DEC];
 static O2nVpxFbSet g_fbs[VD_MAX_DEC];
 
@@ -123,6 +125,7 @@ static size_t frames_in_use(uint32_t *n)
 
 static void codec_close(uint32_t k)
 {
+    o2n_avc_close(&g_avc[k]);
     if (g_vpx_on[k]) {
         vpx_codec_destroy(&g_vpx[k]);
         g_vpx_on[k] = false;
@@ -193,7 +196,7 @@ static void report(VdDec *d, uint32_t k, const char *when)
     o2n_spin_lock(&g_vd.lk);
     size_t fb = frames_in_use(&nf);
     o2n_spin_unlock(&g_vd.lk);
-    O2N_INFO_LONG("vdec: %s decoder %u%s: %lu packets: libvpx %lu.%02lu ms a packet (longest "
+    O2N_INFO_LONG("vdec: %s decoder %u%s: %lu packets: decode %lu.%02lu ms a packet (longest "
                   "%lu ms), to NV12 %lu.%02lu ms; %lu without a picture; %u frame buffers (%lu "
                   "MiB), %u pictures (%lu MiB); the game has read out %u pictures (%u of them "
                   "black: no picture to read); properties asked for before the picture %u times",
@@ -218,7 +221,53 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
     }
     uint32_t pic = O2N_VD_NO_PIC;
     uint16_t pw = 0, ph = 0;
-    if (p->size && (g_vpx_on[k] || codec_open(d, k))) {
+    int64_t pts = p->ts;
+    bool more = false;
+    if (d->codec == VD_H264) {
+        uint64_t start = now_ns();
+        if (!g_avc[k]) {
+            g_avc[k] = o2n_avc_open_vdec(d->avc_config, d->avc_size);
+        }
+        O2nAvc *a = g_avc[k];
+        O2nAvcPicture img;
+        int rc = a ? 0 : -1;
+        if (a && !p->draining && (p->size || p->eos)) {
+            rc = o2n_avc_send(a, d->in[slot], p->size, pts);
+        }
+        if (!rc) {
+            rc = o2n_avc_receive(a, &img);
+        }
+        uint64_t end = now_ns();
+        d->dec_n++;
+        d->dec_ns += end - start;
+        if (end - start > d->dec_max) {
+            d->dec_max = end - start;
+        }
+        /* A final data packet still needs a null send. After that, receive
+           once per worker turn until all reordered pictures have emerged. */
+        more = p->eos && (p->size || rc > 0);
+        if (rc > 0) {
+            int fi = frame_get(d, (uint32_t)o2n_nv12_size(img.w, img.h));
+            if (fi >= 0) {
+                VdFrame *frame = &g_vd.frm[fi];
+                o2n_avc_copy(a, frame->mem);
+                frame->w = pw = (uint16_t)img.w;
+                frame->h = ph = (uint16_t)img.h;
+                frame->bt709 = img.bt709;
+                frame->full = img.full;
+                pts = img.pts;
+                pic = (uint32_t)fi;
+                d->cvt_ns += now_ns() - end;
+            }
+        } else {
+            d->nopic++;
+            if (rc < 0 && !(d->once & W_ONCE_DECODE)) {
+                d->once |= W_ONCE_DECODE;
+                O2N_ERR("vdec: H.264 decoder %u failed (%d, %lu bytes)",
+                        k + 1, rc, (unsigned long)p->size);
+            }
+        }
+    } else if (p->size && (g_vpx_on[k] || codec_open(d, k))) {
         static uint32_t first_decode;
         if (!(first_decode & (1u << d->codec))) {
             first_decode |= 1u << d->codec;
@@ -288,7 +337,10 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
     O2nVdDropped drop = {.n = 0};
     o2n_spin_lock(&g_vd.lk);
     uint64_t before = d->c.pictures;
-    int ev = o2n_vd_done(&d->c, epoch, pic, pw, ph, p->ts, p->eos, &f, &drop);
+    if (more) {
+        o2n_vd_drain(&d->c, epoch, !p->size);
+    }
+    int ev = o2n_vd_done(&d->c, epoch, pic, pw, ph, pts, p->eos && !more, &f, &drop);
     bool post = vd_apply(d, &f, &drop, ev, false);
     bool first = !before && d->c.pictures;
     o2n_spin_unlock(&g_vd.lk);
@@ -299,7 +351,7 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
         O2N_INFO("vdec: %s decoder %u: first picture %ux%u", k_codec[d->codec], d->key & 0xff,
                  pw, ph);
     }
-    if (p->eos) {
+    if (p->eos && !more) {
         O2N_INFO("vdec: %s decoder %u: end of stream after %lu packets", k_codec[d->codec],
                  d->key & 0xff, (unsigned long)d->dec_n);
     }
@@ -344,6 +396,10 @@ static void do_request(VdDec *d, uint32_t k, uint32_t req)
     } else if (req == VD_REQ_FREE) {
         report(d, k, " finalized");
         codec_close(k);
+        if (d->avc_config) {
+            o2n_video_mem_free(d->avc_config);
+            d->avc_config = NULL;
+        }
         o2n_vpx_fb_free_all(&g_fbs[k]);
         uint8_t *in[O2N_VD_HOLD];
         o2n_spin_lock(&g_vd.lk);

@@ -4,7 +4,8 @@
  * State shared by the nn::codec decoder's two halves (o2n/vdec.h):
  *  - vdec.c: the SDK entry points, on the game's threads (no libnx thread
  *    state, no newlib other than memcpy / memset; leaf SVCs only);
- *  - vdec_vpx.c: the worker, a libnx thread that runs libvpx, converts
+ *  - vdec_vpx.c: the worker, a libnx thread that runs libvpx or
+ *    libavcodec, converts
  *    pictures to NV12 and owns every allocation (game threads never
  *    allocate or free: they ask the worker, and wait).
  *
@@ -85,6 +86,8 @@ typedef struct {
     uint32_t key; /* 0 free, else index + 1 | generation << 8 */
     uint32_t gen;
     int codec;
+    uint8_t *avc_config;
+    size_t avc_size;
     uint16_t w, h;
     void *type;
     void *event; /* the submission-ready SystemEventType, in the type */

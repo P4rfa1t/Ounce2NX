@@ -73,6 +73,18 @@ int main(void)
     uint8_t packet[4 + sizeof(idr)] = {0, 0, 0, sizeof(idr)};
     memcpy(packet + 4, idr, sizeof(idr));
     check(o2n_avc_open(avcc, n), packet, sizeof(packet));
+    /* A single frame must survive the packet decoder's reorder delay. */
+    O2nAvc *vdec = o2n_avc_open_vdec(avcc, n);
+    O2nAvcPicture picture;
+    assert(vdec && !o2n_avc_send(vdec, packet, sizeof(packet), 123));
+    int got = o2n_avc_receive(vdec, &picture);
+    assert(got >= 0 && !o2n_avc_send(vdec, NULL, 0, 0));
+    if (!got) {
+        assert(o2n_avc_receive(vdec, &picture) == 1);
+    }
+    assert(picture.pts == 123 && picture.w == 16 && picture.h == 16);
+    assert(!o2n_avc_receive(vdec, &picture));
+    o2n_avc_close(&vdec);
     avcc[4] = 253; /* Two-byte lengths, also accepted alongside Annex B. */
     check(o2n_avc_open(avcc, n), packet + 2, sizeof(packet) - 2);
     packet[3] = 1;
