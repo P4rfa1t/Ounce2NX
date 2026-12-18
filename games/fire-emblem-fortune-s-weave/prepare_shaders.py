@@ -4,6 +4,10 @@ Shbuild runs this after translation. For manual use, run
 python3 -I -B prepare_shaders.py PATH/TO/build/glsl [--out DIR].
 The translator's temporary numbers are specific to these inputs. Reject a
 different translation before writing anything. Keep generated GLSL local.
+Compile the generated stock-key fragment sources with o2n-uam -s frag.
+Set O2N_UAM_MAXREG to 40 for b379732fd2d58b51 and 48 for e8c6740ddc1bbd9e.
+Compile 56298d779c82cf9f uncapped. These caps apply to the rewritten sources.
+Use the resulting DKSH modules as stock-key overrides in shaders.fix.pack.
 """
 
 import argparse
@@ -409,6 +413,78 @@ def specular_ibl(text):
             text[text.index("temp_36 ="):])
 
 
+def post_mask_loop(text):
+    # Both loops visit the lowest set bit first. The inner loop also
+    # carries the isolated bit, so keep that value where the shader uses it.
+    text, removed = re.subn(r"^ +temp_(?:74|108|109|130|142|143) = .*;\n", "", text, flags=re.M)
+    if removed != 6:
+        raise ValueError("Unexpected post-processing bitmask loop")
+    for dst, expr in (
+        (75, "findLSB(uint(temp_57))"), (131, "findLSB(uint(temp_114))"),
+        (110, "int(uint(temp_57) & (uint(temp_57) - 1u))"),
+        (145, "int(uint(temp_113) & (uint(temp_113) - 1u))"),
+        (144, "int(1u << uint(temp_131))"),
+    ):
+        text, count = re.subn(rf"(^ +temp_{dst} = ).*;$", rf"\g<1>{expr};", text, flags=re.M)
+        if count != 1:
+            raise ValueError("Unexpected post-processing bitmask loop")
+    return text
+
+
+def post_neighbor_minimum(text):
+    # Preserve the original min operands and compare the resulting minimum
+    # against each candidate. This keeps the last candidate on equal or
+    # unordered comparisons and keeps each ladder's sentinel index.
+    for first, candidates, outputs, sentinel in (
+        (31, (16, 18, 20, 22, 5, 24, 26, 28, 30), (40,), "4"),
+        (96, (89, 91, 93, 95), (100, 101), "4"),
+        (136, (129, 131, 133, 135), (140,), "temp_101"),
+        (178, (163, 165, 167, 169, 5, 171, 173, 175, 177), (187,), "temp_157"),
+    ):
+        following = len(candidates) + len(outputs) - 1
+        ladder = re.search(rf"(?m)^( +)temp_{first} = min\([^\n]*\n"
+                           rf"(?: +temp_\d+ = [^\n]*\n){{{following}}}", text)
+        if ladder is None:
+            raise ValueError("Unexpected post-processing minimum ladder")
+        indent = ladder[1]
+        minima = ladder[0].splitlines()[:len(candidates)]
+        index = f"temp_{outputs[0]}"
+        lines = [minima[0], f"{indent}{index} = temp_{first} < temp_{candidates[0]} ? {sentinel} : 0;"]
+        for i, (candidate, minimum) in enumerate(zip(candidates[1:], minima[1:]), 1):
+            dest = f"temp_{outputs[-1]}" if i == len(candidates) - 1 else index
+            lines.extend((minimum, f"{indent}{dest} = temp_{first + i} < temp_{candidate} ? {index} : {i};"))
+        text = text[:ladder.start()] + "\n".join(lines) + "\n" + text[ladder.end():]
+    return text
+
+
+def post_accumulator_inputs(text):
+    # The sampled components already carry the same per-lane fallback when
+    # the predicate is false. Reuse them for the accumulator in tap order.
+    for predicate, staged, sampled, accum in (
+        (94, 102, 123, 163), (95, 106, 133, 167), (96, 110, 142, 171), (127, 114, 151, 175),
+    ):
+        for channel in range(4):
+            src = f"temp_{sampled + channel}"
+            via = f"temp_{staged + channel}"
+            dst = f"temp_{accum + channel}"
+            text, count = re.subn(rf"(?m)^( +)if \(!temp_{predicate}\)\n\1\{{\n +{via} = {src};\n"
+                                  rf"\1\}}\n\1{dst} = {via};$", rf"\g<1>{dst} = {src};", text)
+            if count != 1:
+                raise ValueError("Unexpected post-processing accumulator input")
+    return text
+
+
+def stock_overrides(folder):
+    for key, expected, transform in (
+        ("b379732fd2d58b51", "91bb130598b42f7d", post_mask_loop),
+        ("56298d779c82cf9f", "3609e598f6c3834d", post_neighbor_minimum),
+        ("e8c6740ddc1bbd9e", "be7cc71045bcfa17", post_accumulator_inputs),
+    ):
+        text = source(folder, key, expected)
+        if text is not None:
+            yield key, transform(text)
+
+
 def variants(folder):
     diffuse = "c683452aca957fc6"
     specular = "8f207704e19fce85"
@@ -506,6 +582,7 @@ def main():
         if ("@" + option, key, dest) not in rules:
             raise ValueError(f"Missing swap for {option} {key} {dest}")
         replacements[dest] = text
+    replacements.update(stock_overrides(args.glsl))
     out.mkdir(parents=True, exist_ok=True)
     for dest, text in replacements.items():
         (out / (dest + ".glsl")).write_bytes(text.encode())
