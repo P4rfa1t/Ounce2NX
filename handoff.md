@@ -2,6 +2,241 @@
 
 Snapshot as of 2026-12-17. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
 
+## December 17 follow-up 8a2f4271
+
+Both games ran 135fdf8d. FE frame 1751 showed 37051 supervisor iterations in 691 ms with no new GPU submissions. The previous card path reposted its own wake bit. Candidate `8a2f427172ecf08b` removes that loop, adds conditional refault protection and collects CPU ticks even when register capture is busy. See [hardware report](Runtime-135fdf8d-hardware.md). Offline checks passed. No device run of this fix yet. Historical notes below predate the latest tests.
+
+## December 17 candidate 135fdf8d
+
+Build `135fdf8dc0c062b7` supersedes the tested `c2e40008` for the next hardware run only. Both versioned archives are under `build/dec17b/tmpuzncl071/`. Prior ZIPs and installed settings were left alone. See [implementation and validation](Runtime-135fdf8d.md) and [open checks](TODO.md). The clean devkitA64 game build, patched uam marker, runtime library map, 27 host programs and both archives passed offline checks. No console run yet.
+
+Watch for the asynchronous card reader startup line and CRC or cancellation failures. Keep the 640 MiB P3R texture pool. Test FE resume, queue starvation, loading and audio separately. A successful fence sample covers only its observed wait. Renderer replies do not carry mixed output PCM. Neither the final FE freeze nor the reported volume loss has a confirmed cause.
+
+## December 17 hardware follow-up for c2e40008
+
+Both games ran build `c2e40008f9731502` on firmware 23.5.0. Neither wrote a final report. FE reached a complete window ending at 6027. Frames 566 and 3627 ended within 2 and 26 ms of resume messages. At 1905 submissions stopped temporarily while supervisor and card work progressed. Fast refaults within five seconds reached 638/1012, above the target. P3R reached frame 31813 with a 640 MiB texture pool and 183 MiB minimum headroom. The earlier allocation failure chain was absent in this run. Matched-route validation remains open.
+
+See [hardware analysis](FE-P3R-runtime-c2e40008-analysis.md), [translation costs](Ounce2NX-translation-overhead.md) and [priorities](TODO.md). The candidate notes below describe the earlier pre-test state.
+
+## December 17 dual-game freeze and thermal sampling candidate
+
+Runtime `c2e40008f9731502`, NSO SHA-256
+`ed17402e1fce88a4c91bb60f60df801038ecfe287564e05b59a579209da83c90`.
+An isolated devkitA64 build, patched uam, license map and 16 strict host
+programs passed. Hardware validation is pending. The old FE run reached
+2122 presents with 903 physical ZRAM faults, 723 within 5 s and 880 within
+30 s. No snapshot records the final 0% GPU interval. Use info logging and
+collect all four freeze-*.txt files before restarting. Distinguish a lack
+of new submissions from outstanding queue work. Physical-owner retry,
+restore-first pre-SVC retry and wake-reason coalescing changed; check both
+titles for regressions near the 16 MiB reserve. Compare the same route and
+free-memory low point; below 40% fast refaults is a target, not a result.
+
+Draw sampling is separate from replay diagnostics. For the FE MRT pass,
+logical pixel key `4667d1ae128f4173` ran as `1a41de6d0035bd7d` with fast
+G-buffer settings. Do not add inclusive VS and PS totals. No shader pack
+was changed. The P3R failure was a separate 7.5 MiB pool restore after
+400 retries in the older build. Verify a like-for-like run before changing
+the 640 MiB streaming budget. DBI was unavailable at packaging; local
+rollback artifacts are not a fresh dump of installed NSPs.
+
+## December 17 Fire Emblem memory test package
+
+Runtime `ba6eb5c8744a6566`, NSO SHA-256
+`ee49c7799b0a6ce9560c5ba59c69824bd8b5f8a4851b7a289e2fa5dd6af43f55`.
+The last diagnostic run had 154 MiB minimum free, 1151 fast refaults in
+five seconds of compression and 625 ms of reclaim pauses in frame 3842.
+No final report was written. The quieter audio has not been attributed to a
+specific path; the 192 MiB audio option is unchanged.
+
+The test package uses the reference settings (960x540, diagnostics off).
+It enables gated cold GPU pages, not eviction of live physical pools. The
+roughly 86 MiB in two idle-looking pools is not a measured saving. Recheck
+`memory fault retries`, frame pauses, texture integrity and audio on hardware.
+The supervisor limits failed-map batches with at least 128 MiB free; this is
+not a frame-wide deadline. Retained nonzero texture data no longer qualifies
+for destructive failed-map top-up. Eight C11 test programs, the devkitA64
+runtime build and the runtime license map check passed. No hardware test yet.
+
+## December 17 Fire Emblem copy and lock spinning
+
+The runtime can use graphics SrcCopy for full-surface, unflagged 1:1
+RGBA16F copies after a boot readback compares all eight bytes per texel.
+The probe has its own queue and verdict. A passing copy stays on the
+graphics queue so the next depth copy can evaluate its draw path.
+Fire Emblem enables `lock_spin = on`. The generated game INI loaded with
+all 67 `bad_line` fields clear. Three strict C11 host tests and AArch64
+object builds passed. All 258 Python tests passed with a locally rebuilt
+ZBIC helper. The boot readback still needs Switch 1 validation.
+
+Three Fire Emblem fragment modules were rebuilt as stock-key overrides.
+The local GLSL recipe reproduced all 38 outputs across two runs.
+
+| Stock key | GPRs before → after | Instructions before → after | Code bytes before → after |
+| --- | ---: | ---: | ---: |
+| `b379732fd2d58b51` | 41 → 40 | 414 → 376 | 4608 → 4352 |
+| `56298d779c82cf9f` | 62 → 47 | 931 → 676 | 10240 → 7424 |
+| `e8c6740ddc1bbd9e` | 63 → 47 | 341 → 310 | 3840 → 3584 |
+
+Each module uses zero scratch and is staged in `build/fe-postopt/` for
+the separate fix-pack merge. The current fix pack contains 181 zero-scratch
+graphics modules and three compute modules with scratch, up to 2048 bytes
+per warp.
+
+## December 17 Phase 17 hardware candidates
+
+Build `b9178c66bed8d3e7423e03bda18a2b134a052954`, NSO SHA-256
+`20f7c3467c93ec4587f1dad94685a937428a523087121336ff0b5694b9948ecf`.
+Both packaged ExeFS images match the rebuilt NSO and both NPDMs reserve
+24 MiB. Install the PRAGMATA and Splatoon Raiders wrappers and sync each
+title's `game.ini`. PRAGMATA embeds the revised 851-entry fix pack,
+SHA-256 `abbc7b38180e8cd4a30bb98dbaba4a824eeb7474d833a91382cd484422019b0a`.
+An SD copy of `shaders.fix.pack` takes priority and needs the same update.
+
+PRAGMATA Round 16 reached 1188 presents and 70164 draws and dispatches.
+The first incomplete checkpoint was queue 1 list 3539. The write to
+`0x6c26dff000` used a CPU pointer into pool 158. The exact journal
+contains seven compute and one graphics buffer-array write. Staging now
+recognizes complete address-and-extent arrays in compute block 1 and
+graphics stage blocks 1–5 when the profile opts in. It validates the
+rows against live pool ranges and keeps other push values as recorded.
+Replay of all 14 push records covered 23 CPU translations, 19 preserved
+GPU addresses and six non-descriptor writes. Both previous per-shader
+layouts remain compatible. All five missing keys are mesh stages. The
+fifth key, `2fecff6cfe84677c`, is paired with pixel shader
+`ca69c08036deb659`. The mesh path still needs support.
+
+The tagged upload shader `9d5de89b049f5915` copies or fills raw bytes
+from 32-byte batch records. These dispatches bypass CPU texture flush
+and bind conversion. The revised pack flags it for a GPU pass that
+exchanges the middle two 32-byte sectors in each aligned 128-byte
+group written from CPU staging into a uniquely owned tiled virtual
+texture. A host model matches the Maxwell address permutation for an
+entire GOB. The Round 16 logs lack the complete early upload batches,
+so the splash texture matches and the picture still need console
+validation. Early packing, RAM compression, a 512 MiB SD spill store,
+and five-second OOM waits are enabled for the new loading test.
+
+Splatoon Raiders Round 16 confirmed 1571 presents, the queue 4 event fix,
+and uncropped 1280×720 output. After confirming the difficulty, both
+failed maps exhausted 400 legacy wait slices at zero free RAM. The
+extended wait probe found 24 corrupted vector registers. The trampoline
+now saves all 32 vector registers plus FPCR and FPSR before leaving the
+first exception and restores them during the second. The new profile
+starts SD spill below 512 MiB and caps eligible mip chains at 1024. The
+sampled first-tutorial bake did not qualify for the default offline mip
+trim. The 75 MiB audio pool is still sized for later audio loads.
+
+The Raiders BC5 render-target views now use one RGBA32_UINT pixel per
+compressed block. For the reported 400×240 surfaces this gives a 100×60
+view over the same storage. A mismatched view previously dropped the
+render-target bind and related operations. The log confirms the Chinese
+font archive read and successful built-in font responses. Test whether
+the repaired render pass restores the two confirmation labels and
+whether the memory changes reach live 3D gameplay. No Phase 17 console
+run has been performed.
+
+The Docker runtime build with patched uam, runtime license map, 23
+general-register objects, exception disassembly, 25 cave checks,
+translation catalogs, 258 Python tests, and 66 host C11 tests in both
+regular and ASan/UBSan builds passed. The archive checksum manifest
+covers both wrappers, both INIs, the fix pack, NSO, NPDM, ELF and map.
+
+## December 17 Phase 16 hardware candidates
+
+Build `f3be60400bc346b067f749cfd474661f85ebe31a`, NSO SHA-256
+`5757b680232462142201b32076ff5fd8e8ee259d36500ff61ed98aeb5b85d799`.
+Only PRAGMATA and Splatoon Raiders were packed. Both installed ExeFS
+images match the rebuilt NSO and both NPDMs reserve 24 MiB. The PRAGMATA
+wrapper embeds its new 851-entry fix pack, SHA-256
+`a409b70c88299c6ff35b62979ed51a0dc396950eb5cf5683a81b6e27c1b712c4`.
+Sync `/switch/ounce2nx/games/splatoon-raiders/game.ini` and
+`/switch/ounce2nx/games/pragmata/shaders.fix.pack`. An SD fix pack takes
+priority over the embedded one. Console validation is pending.
+
+Splatoon Raiders Round 13 reached 3139 presents. Round 14 exhausted
+command spill storage, and Round 15 first spilled on queue 4 at list 32
+with list 16 outstanding. Each queue 4 submit contains one event record.
+Op 50 is OP_EVENT. The game emits exact waits on event tickets and
+bottom-of-pipe writes on the producer. The capture stops
+short of identifying the blocked list's semaphore and its producer.
+The cause of the missed release and the Phase 13 to 14 change that
+exposed it remain unconfirmed. Phase 16 enables ordered event publication
+for Raiders. The producer drains and writes back before a command-processor
+release. Exact wait semantics are retained. If it spills again, the
+first spill logs the affected list's event address, value and CPU sample
+with the last matching-address signals. Check progress past list 16,
+the initial difficulty screen and 3139 presents.
+
+PRAGMATA Round 15 played the AVC intro and reached frame 2080. The exact
+fault payload has six buffer rows in compute push block 1. The first two
+rows are CPU addresses and the first points beyond pool 114's mapped
+blocks. The other four already name GPU addresses. The faulting shader
+`2dcf2337efbe5b40` takes its addresses from bank 24. The
+pack declares the buffer rows for that shader and `9049969788825c42`.
+The runtime stages those rows with GPU addresses and can map and pin
+missing pool ranges. Other push words retain their original bits. Check
+the reported push-buffer mappings and whether the title scene passes
+dispatch 1095967 without a GPU fault.
+
+The upload shader `9d5de89b049f5915` copies bytes from CPU staging into
+virtual pool 16. Those writes bypass CPU flush and bind conversion.
+The affected UI texture ranges and pool 200 uploads remain unverified.
+Match the copy destinations with live texture ranges and their mip layout
+before swizzling verified Switch 2 GOBs on the GPU. The four missing keys are
+mesh stages. The examined device initialization queries the NVN API
+version. The mesh draw's neighboring branch rejoins the mesh call.
+A classic vertex path for those passes remains unverified.
+
+The Docker runtime build, patched uam, license map, 23 general-register
+objects, both translation catalogs, 25 caves and 257 Python tests passed.
+All 65 host tests passed in strict C11 and with ASan/UBSan. The event
+mock covered 3139 publications.
+
+## December 17 Phase 15 hardware candidates
+
+Build `95c09765d2dd4f4fb4c911664b49e7104b9ca6c3`, NSO SHA-256
+`6403e1eba215acf0a4670c3dba0ff01cb9f8f25a1f2bf1297944dba739c517e7`.
+Only PRAGMATA and Splatoon Raiders were packed. Install both NSPs over
+Round 14. There are no SD changes. Keep the Round 14 Splatoon Raiders
+game.ini and the existing PRAGMATA configuration. The embedded 850-entry
+fix pack is unchanged. Both extracted NSOs matched the build and both
+NPDMs reserve 24 MiB. No console deployment or Phase 15 hardware result yet.
+
+PRAGMATA reached frame 363 with 57 shaders and no GPU errors. Its movie
+initializer dispatches on the decoder type. The H.264 work-buffer branch
+and AV1 branch shared a rejecting hook. Result 0xfa86f (module 111,
+description 2004) took the SDK abort path. Round 14 omitted the selector,
+but all 89 detected MP4 headers in the base PAK advertised AVC. The
+nn::codec H.264 hooks now use the linked software decoder, retain the
+codec record across flushes and drain reordered frames before EOS.
+AV1 remains unsupported. A private 720p sample produced 111 of 111 frames
+in timestamp order after reserving two reorder slots. Check the first
+decoder type, picture, EOS, audio timing and progress beyond frame 363.
+
+Splatoon Raiders reached frame 152. The 720p crop, 75 MiB audio pool and
+20056 KiB launcher peak were confirmed. The guarded service aborted in
+ring_take at submit entry. No uniform staging was logged. The GPU arena
+grew through 184 MiB and the queue reached the 128-block limit. Queues
+2 through 5 recorded 3, 2, 1 and 0 records per submit through submit 128.
+Each list previously held at least 256 KiB. The log cannot identify the
+blocked queue or its dependency. Watch for the first spill per queue,
+oldest list, event list and journal pause. Verify progress beyond 3139
+presents and check that the backlog retires.
+
+Secondary rings poll without a quarter-second service stall. Spill lists
+start with separate 4 KiB ranges and callbacks can request full blocks.
+The newest same-queue fence covers the live prefix. Timestamp ownership
+replaces age-based completion guesses. A saturated diagnostic journal
+can pause during spill and resume when the queue drains. A host replay
+with mocked fences held 3155 lists, used 50 spill blocks and checked
+abandoned recording and retirement. A permanently stalled queue can
+still fill the bounded storage.
+
+Docker runtime build, patched uam, license map, 23 general-register
+objects, 251 Python tests and 63 regular and sanitized host C11 tests
+passed. The AVC tests were rerun after the reorder adjustment.
+
 ## December 17 Phase 14 hardware candidates
 
 Build `5a86444223a217497b00e8c5cdaad0255da6114d`, NSO SHA-256
