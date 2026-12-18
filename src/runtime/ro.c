@@ -119,7 +119,7 @@ static void op_lock(void *ctx, bool on)
 static uint64_t op_find(void *ctx, uint64_t size)
 {
     (void)ctx;
-    return (uint64_t)(uintptr_t)virtmemFindCodeMemory(size, CODE_GUARD);
+    return o2n_loader_find(size, CODE_GUARD, 0, 0);
 }
 
 /* A source in the aliased heap is taken back from the game's address and

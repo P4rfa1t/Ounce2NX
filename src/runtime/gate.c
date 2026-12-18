@@ -25,7 +25,7 @@
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/reclaim.h"
-#include "o2n/gfx.h"
+#include "o2n/blockkeep.h"
 #include "o2n/giveback.h"
 #include "o2n/spin.h"
 #include "o2n/lockspin.h"
@@ -633,6 +633,11 @@ static inline uint64_t tls_base(void)
     uint64_t v;
     __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(v));
     return v;
+}
+
+bool o2n_gate_may_svc(void)
+{
+    return *(const volatile uint16_t *)(uintptr_t)(tls_base() + 0x100) == 0;
 }
 
 /* The stub's `blr` returns to its `ldp x29, x30`; the word after it is
@@ -1320,6 +1325,22 @@ static uint32_t lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
     return rc;
 }
 
+/* gpu_block_reuse (o2n/blockkeep.h): a GPU block kept over memory the
+   kernel is handed in an IPC buffer or a memory SVC goes first (the kernel
+   refuses memory a device maps there). Runs on the service thread, with the
+   NVN calls' timeout (nvn_priv.h NVN_RPC_MS): a timeout marks presenting
+   stuck, and the service thread may be busy for seconds (a GPU map that
+   waits for memory). */
+#define KEPT_DROP_MS 20000u
+
+static void kept_ahead(uint64_t addr, uint64_t size)
+{
+    if (o2n_bk_pub_overlap(&g_o2n_bk_pub, addr, size)) {
+        uint64_t r[2] = {addr, size};
+        (void)o2n_gfx_run(o2n_nvn_kept_drop, r, KEPT_DROP_MS);
+    }
+}
+
 static uint32_t lazy_args(uint32_t n, const uint64_t *r)
 {
     for (size_t k = 0; k < O2N_ARRAY_SIZE(k_lazy_args); k++) {
@@ -1329,6 +1350,10 @@ static uint32_t lazy_args(uint32_t n, const uint64_t *r)
         }
         uint64_t count = a->size >= 0 ? r[a->size] : 1;
         if (count <= UINT64_MAX / a->unit) {
+            if (n == 0x02 || n == 0x03 || n == 0x04 || n == 0x15 || n == 0x4B ||
+                (n == 0x44 && a->addr == 1)) {
+                kept_ahead(r[a->addr], count * a->unit);
+            }
             uint32_t rc = lazy_map(r[a->addr], count * a->unit, n);
             if (rc) {
                 return rc;
@@ -1383,6 +1408,7 @@ static void lazy_ipc_range(void *ctx, uint64_t addr, uint64_t size)
 {
     LazyIpc *ipc = ctx;
     if (!ipc->rc) {
+        kept_ahead(addr, size);
         ipc->rc = lazy_map(addr, size, ipc->svc);
     }
     if (!ipc->rc) {
@@ -1396,6 +1422,7 @@ static uint32_t lazy_ipc(uint32_t svc, const void *msg, size_t cap, bool user_bu
 {
     LazyIpc ctx = {.svc = svc};
     if (user_buffer) {
+        kept_ahead((uint64_t)(uintptr_t)msg, cap);
         ctx.rc = lazy_map((uint64_t)(uintptr_t)msg, cap, svc);
         if (ctx.rc) {
             return ctx.rc;

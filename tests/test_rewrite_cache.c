@@ -11,7 +11,7 @@ static const uint32_t sample[] = {
 static uint32_t arena[4][10];
 static O2nArenaLayout layout;
 static O2nRewriteCache scan, hit;
-static O2nRewriteOptions opt = {true, 0x1234, 0x5678};
+static O2nRewriteOptions opt = {.scale_ticks = true, .gate_entry = 0x1234, .pacga_entry = 0x5678};
 static char build[] = "0123456789abcdef0123456789abcdef01234567";
 
 static FILE *encode(void)
@@ -55,6 +55,8 @@ static void parity(unsigned m)
 
 int main(void)
 {
+    /* An enabled counter must fit both the cached and linear budgets. */
+    opt.spin_entry = 0x12340000;
     const char *names[] = {"rtld", "main", "subsdk0", "sdk"};
     layout.count = 4;
     for (unsigned m = 0; m < 4; m++) {
@@ -66,11 +68,17 @@ int main(void)
         ml->hdr.seg[0].hashed = ml->hdr.seg[1].hashed = true;
         if (m) {
             memcpy(arena[m], sample, sizeof(sample));
+            if (m == 2) {
+                arena[m][4] = 0xc8a07c22u;
+            }
         }
         o2n_sha256(arena[m], sizeof(sample), ml->hdr.seg[0].hash);
     }
     assert(o2n_plan_scan(&scan, &layout, (const uint8_t *)arena, &opt));
     assert(scan.total == 27);
+    assert(scan.mod[2].stats.cas == 1);
+    assert(scan.mod[2].stats.patch_words >= O2N_REWRITE_SPIN_WORDS +
+           o2n_rewrite_stub_words(arena[2][4], &opt));
     FILE *f = encode();
     opt.gate_entry += 4096;
     opt.pacga_entry += 8192;
@@ -88,6 +96,9 @@ int main(void)
     REJECT(h->seg[1].hashed);
     REJECT(build[39]);
     REJECT(opt.scale_ticks);
+    opt.spin_entry = 0;
+    assert(!read_plan(f));
+    opt.spin_entry = 0x12340000;
     REJECT(layout.count);
     REJECT(arena[3][1]);
     assert(!hit.total && !hit.mod[1].sites);

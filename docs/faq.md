@@ -9,7 +9,7 @@ calls and services, and the graphics.
 ### Which games work?
 
 The [public profiles](../games/) include Pokopia, Mario Tennis Fever,
-Fast Fusion, Donkey Kong Bananza (experimental, requires overclocking)
+Fast Fusion, Mewgenics (experimental), Donkey Kong Bananza (experimental, requires overclocking)
 and Fire Emblem: Fortune's Weave. Persona 3 Reload has also
 run on Switch 1 with a local profile. See the [hardware results](../README.md#switch-1-hardware-results)
 for tested scenes, frame rates and the current stopping point.
@@ -36,16 +36,17 @@ and your PC. A build that stops continues where it stopped.
 The console has no shader pack for the game yet. Build it and copy it to the
 console.
 
-### The game shows the wrong icon or name on the home screen.
+### The game shows the wrong icon, name or version on the home screen.
 
 The home screen caches them, even across a reinstall. Open the **Ounce2NX**
-app from the homebrew menu, go to **System**, **HOME menu icons**, press
-**Check icons**, empty the cache and restart the console.
+app from the homebrew menu, go to **System**, **HOME menu cache**, press
+**Check cache**, empty the cache and restart the console.
 
 ### Does it run docked?
 
 Docked play remains unverified. Output size depends on the game and
 settings. The Persona test scaled a 960×540 scene to 1920×1080.
+The **Console mode** setting selects the mode reported to the game.
 
 ### What is the Ounce2NX app in the homebrew menu for?
 
@@ -58,9 +59,11 @@ In WSL2 with Ubuntu: see the [README](../README.md#windows-wsl2).
 
 ### How do I report a problem?
 
-Turn on **Log detail** in the game's **Troubleshooting** settings, play
-until the problem shows, then fetch the logs (**Console**, fetch logs in the
-desktop app, or `sdftp.py pull-logs`). Share `last.log`, never game files.
+Logs are on by default. If **Log detail** in the game's
+**Troubleshooting** settings says **Off**, set it to **Normal** (settings
+saved by an older version keep it off). Play until the problem shows, then
+fetch the logs (**Console**, fetch logs in the desktop app, or
+`sdftp.py pull-logs`). Share `last.log`, never game files.
 
 ### Does it support piracy?
 

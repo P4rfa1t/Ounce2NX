@@ -5,13 +5,13 @@ Switch 1. The PC tools convert shaders offline, re-encode video as needed
 and build a separate installable NSP wrapper for each game.
 
 **[P4rfa1t/Ounce2NX](https://github.com/P4rfa1t/Ounce2NX) · v0.1.5-r2**
-builds on upstream `v0.1.5` with graphics, memory, shader and usability
+is the last fork release. The development branch integrates upstream `v0.1.6` with graphics, memory, shader and usability
 improvements tested on Switch 1 hardware. Both the desktop app and the
 Switch Settings app have full English and Simplified Chinese interfaces.
 
 Ounce2NX 可在 Switch 1 上原生运行你自行转储的 Switch 2 游戏的 AArch64 代码。
 电脑端可离线转换着色器、按需转码视频，并为每款游戏生成独立的 NSP 安装包。
-本分支基于上游 `v0.1.5`，在 Switch 1 实机上验证了图形、内存、着色器和易用性改进。
+本分支已合并上游 `v0.1.6`，在 Switch 1 实机上验证了图形、内存、着色器和易用性改进。
 电脑端和 Switch 设置应用均完整支持简体中文和英文。
 
 [Quick start / 快速上手](#getting-started-windows-linux--switch) ·
@@ -20,9 +20,11 @@ Ounce2NX 可在 Switch 1 上原生运行你自行转储的 Switch 2 游戏的 AA
 
 ## Games
 
+For DLC from your own dump, see the [desktop guide](docs/gui.md). Rebuild wrappers when moving to 0.1.6.
+
 | Profile group | Games |
 | --- | --- |
-| **Upstream profiles** | Pokopia, Mario Tennis Fever, Fast Fusion, Donkey Kong Bananza (experimental, needs overclocking) |
+| **Upstream profiles** | Pokopia 3.0.0, Mario Tennis Fever, Fast Fusion, Donkey Kong Bananza (experimental, needs overclocking), Mewgenics (experimental) |
 | **This fork (hardware-tested)** | [Fire Emblem: Fortune's Weave](#fire-emblem-fortunes-weave-update-111) (Update 1.1.1), [Persona 3 Reload](#persona-3-reload-update-262144) (Update 262144) |
 | **This fork (early / experimental profiles)** | Orbitals, PRAGMATA, Splatoon Raiders, The Legend of Zelda: Ocarina of Time |
 

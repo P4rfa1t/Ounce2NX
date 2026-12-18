@@ -346,7 +346,24 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             else if (ioVariable == IoVariable.ViewportMask)
             {
-                return gpuAccessor.QueryHostSupportsViewportMask();
+                // Ounce2NX: GLSL has gl_ViewportMask only as an output of the stages before the
+                // rasterizer, so a fragment shader's load reads 0.
+                return stage != ShaderStage.Fragment && gpuAccessor.QueryHostSupportsViewportMask();
+            }
+            else if (ioVariable is IoVariable.FrontColorDiffuse or IoVariable.FrontColorSpecular or
+                     IoVariable.BackColorDiffuse or IoVariable.BackColorSpecular or
+                     IoVariable.FogCoord or IoVariable.TextureCoord)
+            {
+                // Ounce2NX: these fixed-function varyings get here only when no user attribute was
+                // free for them. Their GLSL names exist only in the compatibility profile, which the
+                // shader compiler rejects, so a load reads 0 and a store is dropped. A shader that
+                // indexes its inputs reaches them in branches it never takes.
+                return false;
+            }
+            else if (ioVariable is IoVariable.BaryCoord or IoVariable.BaryCoordNoPersp)
+            {
+                // Ounce2NX: the shader compiler's GLSL has no barycentric inputs, so a load reads 0.
+                return false;
             }
 
             return true;

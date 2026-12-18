@@ -34,7 +34,7 @@ enum { WORDS = 3 * 100 * 1024 + 13, CAP = 65536 };
 static uint32_t text[WORDS], copy[WORDS], a[CAP], b[CAP];
 static O2nArenaLayout layout;
 static O2nRewriteCache parallel, serial;
-static O2nRewriteOptions opt = {true, 0x1234, 0x5678};
+static O2nRewriteOptions opt = {.scale_ticks = true, .gate_entry = 0x1234, .pacga_entry = 0x5678};
 
 static void compare(bool valid)
 {

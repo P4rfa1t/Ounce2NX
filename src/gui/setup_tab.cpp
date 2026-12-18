@@ -22,6 +22,9 @@ namespace
 {
 using namespace o2n::desk;
 
+// A row's state icon; its texts and buttons start after it.
+constexpr float ROW_ICON = 18;
+
 struct Group
 {
     std::string title;
@@ -317,6 +320,8 @@ class SetupTab : public brls::Box
         auto b = vbox();
         b->setMarginTop(gap::s);
         b->setMarginBottom(gap::l);
+        // On the same left edge as the rows' own buttons (after their icon).
+        b->setMarginLeft(ROW_ICON + gap::m);
         auto row = hbox();
         row->setHeight(CONTROL_HEIGHT);
         buildButton = button(tr("gui/setup/build_app"), Kind::Secondary,
@@ -481,7 +486,7 @@ class SetupTab : public brls::Box
             row->setLineTop(1);
             row->setLineColor(color::line());
         }
-        auto icon = new Icon(busy ? glyph::BUSY : checkGlyph(st), 18,
+        auto icon = new Icon(busy ? glyph::BUSY : checkGlyph(st), ROW_ICON,
                              busy ? color::accent() : checkColor(st));
         icon->setMarginTop(1);
         row->addView(icon);
@@ -499,8 +504,12 @@ class SetupTab : public brls::Box
 #endif
         top->addView(text(title, size::body, color::text(), Face::SemiBold));
         top->addView(spacer());
-        top->addView(text(busy ? tr("gui/setup/setting_up") : checkWord(st), 13,
-                          busy ? color::accent() : checkColor(st)));
+        // A ready row shows it by its tick (its group says "Ready"); the
+        // others name their state, so they stand out.
+        if (busy || st != "ok") {
+            top->addView(text(busy ? tr("gui/setup/setting_up") : checkWord(st), 13,
+                              busy ? color::accent() : checkColor(st)));
+        }
         texts->addView(top);
         std::string shownDetail =
             busy ? tr("gui/setup/python_progress") : detail;
@@ -633,20 +642,6 @@ class SetupTab : public brls::Box
         if (!other.ids.empty()) {
             all.push_back(other);
         }
-        // Side by side on a wide window: the first half of the groups left,
-        // the rest right (stacked, they keep their order).
-        size_t shown = 0;
-        for (const auto& g : all) {
-            for (const auto& id : g.ids) {
-                if (byId.count(id)) {
-                    shown++;
-                    break;
-                }
-            }
-        }
-        auto cols = new Columns(1000, 0, 0);
-        checks->addView(cols);
-        size_t placed = 0;
         for (const auto& g : all) {
             // Rows keep the group's order whatever their state: a row that
             // gets ready stays where it is.
@@ -693,7 +688,7 @@ class SetupTab : public brls::Box
             if (!g.ids.empty() && g.ids.front() == "devkitpro" && protocolMinor() >= 3) {
                 p->addView(buildBox());
             }
-            (placed++ < (shown + 1) / 2 ? cols->main : cols->side)->addView(p);
+            checks->addView(p);
         }
         fillBuild();
     }

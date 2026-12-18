@@ -527,6 +527,20 @@ O2nGbUnmapResult o2n_gb_phys_unmap(O2nGiveback *g, O2nGbKeep *keep, uint64_t add
     return result;
 }
 
+uint32_t o2n_gb_back_edges(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOps *ops)
+{
+    const uint64_t mask = O2N_GB_CHUNK - 1;
+    uint64_t end = addr + size;
+    if (!size || end < addr) {
+        return 0;
+    }
+    uint32_t rc = (addr & mask) ? o2n_gb_back(g, addr, 1, ops) : 0;
+    if (!rc && (end & mask)) {
+        rc = o2n_gb_back(g, end - 1, 1, ops);
+    }
+    return rc;
+}
+
 /* One word into a lane: the rotate brings high bits down before the
    multiply spreads them up (a multiply alone never moves a difference
    down, so two flips of bit 63 would cancel). */

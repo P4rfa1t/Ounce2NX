@@ -66,7 +66,7 @@ static O2nRomfsHandle file = {.session = 1, .object = 5};
 static void read_at(uint64_t off, uint64_t size)
 {
     memset(buf, 0xee, sizeof(buf));
-    assert(!o2n_romfs_io_read(off, (uintptr_t)buf, size));
+    assert(!o2n_romfs_io_read(o2n_romfs_io_base(), off, (uintptr_t)buf, size));
     for (uint64_t i = 0; i < size; i++) {
         assert(buf[i] == (uint8_t)((off + i) / 4096));
     }
@@ -123,7 +123,7 @@ int main(void)
     assert(last_size == 12 * K);
     read_at(4088 * K, 8 * K);
     assert(last_size == 12 * K);
-    assert(o2n_romfs_io_read(4096 * K, (uintptr_t)buf, 1) == O2N_FS_RC_OUT_OF_RANGE);
+    assert(o2n_romfs_io_read(o2n_romfs_io_base(), 4096 * K, (uintptr_t)buf, 1) == O2N_FS_RC_OUT_OF_RANGE);
 
     o2n_romfs_io_init_image(&file, 4096 * K);
     for (unsigned i = 0; i < 4; i++) read_at(i * 512 * K, 4 * K);
@@ -146,29 +146,30 @@ int main(void)
     read_at(16 * K, 4 * K);
     read_at(20 * K, 4 * K);
     assert(last_size == 12 * K);
-    assert(!o2n_romfs_io_read(28 * K, (uintptr_t)buf, 8 * K));
+    assert(!o2n_romfs_io_read(o2n_romfs_io_base(), 28 * K, (uintptr_t)buf, 8 * K));
     assert(buf[0] == 7 && buf[4096] == 0 && last_off == 0);
 
     O2nRomfsLazy lazy = {.lazy = 1, .object = 5};
+    file.lazy = &lazy;
     o2n_romfs_io_set_lazy(&lazy, 1, 2, "");
     o2n_romfs_io_set(NULL, &file, NULL, NULL);
     O2nAheadPeak request = {.size = 4 * K};
     for (unsigned n = 0; n < 2; n++) {
-        assert(!own_read(0, n * 4 * K, (uintptr_t)buf, 4 * K, 24 * K, &request));
+        assert(!own_read(o2n_romfs_io_base(), 0, n * 4 * K, (uintptr_t)buf, 4 * K, 24 * K, &request));
     }
     assert(last_size == 20 * K && !lazy.refs);
     o2n_romfs_io_lazy_close(0);
     assert(!lazy.object && g_ahead.evictions == 1);
     lazy.object = 5;
-    assert(!own_read(0, 8 * K, (uintptr_t)buf, 4 * K, 24 * K, &request));
+    assert(!own_read(o2n_romfs_io_base(), 0, 8 * K, (uintptr_t)buf, 4 * K, 24 * K, &request));
     assert(last_size == 4 * K);
     /* Closing while another stream owns the try-lock defers invalidation. */
-    assert(!own_read(0, 12 * K, (uintptr_t)buf, 4 * K, 24 * K, &request));
+    assert(!own_read(o2n_romfs_io_base(), 0, 12 * K, (uintptr_t)buf, 4 * K, 24 * K, &request));
     assert(o2n_spin_trylock(&g_ahead_lock));
     o2n_romfs_io_lazy_close(0);
     o2n_spin_unlock(&g_ahead_lock);
     lazy.object = 5;
-    assert(!own_read(0, 16 * K, (uintptr_t)buf, 4 * K, 24 * K, &request));
+    assert(!own_read(o2n_romfs_io_base(), 0, 16 * K, (uintptr_t)buf, 4 * K, 24 * K, &request));
     assert(last_size == 4 * K && g_ahead.evictions == 2);
 
     /* A base window can cover an overlay, but never serves its bytes. */
@@ -178,7 +179,7 @@ int main(void)
     read_at(0, 4 * K);
     read_at(4 * K, 4 * K);
     before = sends;
-    assert(!o2n_romfs_io_read(8 * K, (uintptr_t)buf, 12 * K));
+    assert(!o2n_romfs_io_read(o2n_romfs_io_base(), 8 * K, (uintptr_t)buf, 12 * K));
     assert(sends == before + 1 && buf[0] == 2 && buf[4 * K] == 16 && buf[8 * K] == 4);
     puts("RomFS read-ahead passed");
     O2nRomfsStreams streams = {0};

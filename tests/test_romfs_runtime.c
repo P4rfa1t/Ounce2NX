@@ -124,7 +124,8 @@ static void load(unsigned index, const char *dir)
     size_t n = read_text(dir, O2N_ROMFS_IMG_MANIFEST, text);
     O2nRomfsImgManifest *m = &f->reader.manifest;
     assert(o2n_romfs_img_manifest_parse(text, n, m));
-    f->handle = (O2nRomfsHandle){index + 1, 1, m->chunks, f->parts, m->chunk_sizes, 0};
+    f->handle = (O2nRomfsHandle){.session = index + 1, .object = 1, .nparts = m->chunks,
+                                  .parts = f->parts, .part_sizes = m->chunk_sizes};
     for (uint32_t i = 0; i < m->chunks; i++) {
         snprintf(path, sizeof(path), "%s/%s/%s.%03u", getenv("O2N_ROMFS_TEST_TMP"), dir, m->id, i);
         f->files[i] = fopen(path, "rb");
@@ -168,7 +169,7 @@ static void test_blocks(void)
     uint8_t *ref = malloc(total), *buf = malloc(total);
     assert(ref && buf);
     o2n_romfs_io_init_image(&plain.handle, total);
-    assert(!o2n_romfs_io_read(0, (uintptr_t)ref, total));
+    assert(!o2n_romfs_io_read(o2n_romfs_io_base(), 0, (uintptr_t)ref, total));
     assert(o2n_romfs_reader_read(&base.reader, 0, buf, total) == total);
     assert(!memcmp(buf, ref, total));
     assert(o2n_romfs_reader_read(&base.reader, total - 17, buf, 64) == 17);
@@ -177,19 +178,19 @@ static void test_blocks(void)
     O2nRomfsView view = {.base = &base.reader, .size = total};
     uint8_t extra[O2N_ROMFS_SCRATCH(4096)];
     o2n_romfs_io_init_view(&view, &base.handle, NULL, extra, NULL);
-    assert(!o2n_romfs_io_read(4093, (uintptr_t)buf, 6149));
+    assert(!o2n_romfs_io_read(o2n_romfs_io_base(), 4093, (uintptr_t)buf, 6149));
     assert(!memcmp(buf, ref + 4093, 6149));
     unsigned before = sends;
-    assert(!o2n_romfs_io_read(9000, (uintptr_t)buf, 80) && sends == before);
+    assert(!o2n_romfs_io_read(o2n_romfs_io_base(), 9000, (uintptr_t)buf, 80) && sends == before);
     assert(o2n_spin_trylock(&g_slots[0][0].busy));
-    assert(!o2n_romfs_io_read(0, (uintptr_t)buf, total));
+    assert(!o2n_romfs_io_read(o2n_romfs_io_base(), 0, (uintptr_t)buf, total));
     o2n_spin_unlock(&g_slots[0][0].busy);
     assert(!memcmp(buf, ref, total));
     assert(g_ahead.hits && !g_ahead.lowmem_bypasses);
     writable = false;
-    assert(o2n_romfs_io_read(0, (uintptr_t)buf, 32));
+    assert(o2n_romfs_io_read(o2n_romfs_io_base(), 0, (uintptr_t)buf, 32));
     writable = true;
-    assert(o2n_romfs_io_read(total - 1, (uintptr_t)buf, 2) == O2N_FS_RC_OUT_OF_RANGE);
+    assert(o2n_romfs_io_read(o2n_romfs_io_base(), total - 1, (uintptr_t)buf, 2) == O2N_FS_RC_OUT_OF_RANGE);
     free(ref);
     free(buf);
 }
@@ -197,7 +198,7 @@ static void test_blocks(void)
 static bool game_read(void *ctx, uint64_t off, void *dst, size_t size)
 {
     (void)ctx;
-    return !o2n_romfs_io_read(off, (uintptr_t)dst, size);
+    return !o2n_romfs_io_read(o2n_romfs_io_base(), off, (uintptr_t)dst, size);
 }
 
 static void check_file(O2nRomfsImgHeader *h, const char *path, size_t len, const char *prefix)

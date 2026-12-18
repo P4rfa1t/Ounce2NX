@@ -122,6 +122,10 @@ static bool parallel_scan(O2nRewritePlan *out, const uint32_t *text, size_t word
             }
             st->unsupported += s->unsupported;
             st->patch_words += s->patch_words;
+            if (s->cas && st->cas && opt && opt->spin_entry) {
+                st->patch_words -= O2N_REWRITE_SPIN_WORDS;
+            }
+            st->cas += s->cas;
         }
     }
     for (unsigned i = 0; i < 3; i++) {
@@ -164,7 +168,7 @@ static PlanHeader header(const O2nArenaLayout *l, uint32_t m, const O2nRewriteOp
 {
     const O2nNsoHeader *h = &l->mod[m].hdr;
     PlanHeader b = {.magic = {'O', '2', 'R', 'P'}, .version = PLAN_VERSION, .modules = l->count,
-                    .index = m, .flags = opt->scale_ticks, .file_off = h->seg[0].file_off,
+                    .index = m, .flags = opt->scale_ticks | (!!opt->spin_entry << 1), .file_off = h->seg[0].file_off,
                     .mem_off = h->seg[0].mem_off, .size = h->seg[0].size};
     memcpy(b.build, build, sizeof(b.build));
     memcpy(b.id, h->module_id, 32);
@@ -259,6 +263,7 @@ bool o2n_plan_read(FILE *f, O2nRewriteCache *c, const O2nArenaLayout *l,
             }
             o2n_rewrite_account(&p->stats, text[k], kind);
         }
+        o2n_rewrite_spin_budget(&p->stats, opt);
         if (memcmp(b.kinds, p->stats.sites, sizeof(b.kinds))) {
             goto invalid;
         }

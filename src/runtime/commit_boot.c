@@ -13,6 +13,8 @@
 #include "o2n/commit_boot.h"
 #include "o2n/gate.h"
 #include "o2n/heapalias.h"
+#include "o2n/heapfree.h"
+#include "o2n/freedrop.h"
 #include "o2n/zram.h"
 #include "o2n/alias_view.h"
 #include "o2n/loader.h"
@@ -31,6 +33,29 @@ void o2n_commit_test_regs(uint64_t addr);
 #define LAZY_WINDOW_MIN (16ull << 20)
 #define LAZY_WINDOW_SHOWN 6
 #define TEST_CHUNKS (TIMING_FAULTS + 4)
+
+static uint64_t ticks(void)
+{
+    return armGetSystemTick();
+}
+
+/* Each free that gave back this much gets a log line. */
+#define FREED_LINE O2N_HEAP_FREE_ALL
+#define FREED_LINES 64u
+
+/* The game frees a block of size bytes, which gave back chunks in dt ticks
+   (O2nFreeGive). Game threads. */
+static void freed(uint64_t size, uint64_t chunks, uint64_t dt)
+{
+    static uint32_t told;
+    const uint64_t bytes = chunks << g_o2n_commit.shift;
+    o2n_commit_oom_freed(&g_o2n_commit); /* a thread may wait for this memory */
+    if (bytes >= FREED_LINE && __atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < FREED_LINES) {
+        O2N_INFO("lazy memory: the game freed %lu MiB at once: %lu MiB given back in %lu ms",
+                 (unsigned long)(size >> 20), (unsigned long)(bytes >> 20),
+                 (unsigned long)(armTicksToNs(dt) / 1000000));
+    }
+}
 
 static uint64_t info(uint32_t id)
 {
@@ -425,6 +450,32 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
                  O2N_ZERO_FILL_MIN >> 10);
     } else if (g_o2n_zero_fill.body) {
         O2N_INFO("lazy memory: zero fills map what they clear (a fresh chunk did not read zero)");
+    }
+    if (g_o2n_heap_free.body || g_o2n_free_drop.body) {
+        /* What the game frees (o2n/heapfree.h, o2n/freedrop.h). The game runs
+           after this. */
+        const O2nFreeGive give = {
+            .stamp = (uint16_t *)calloc(cap >> chunk_shift, sizeof(uint16_t)),
+            .commit = &g_o2n_commit,
+            .unmap = o2n_commit_svc_unmap,
+            .freed = freed,
+            .may_svc = o2n_gate_may_svc,
+            .ticks = ticks,
+        };
+        g_o2n_heap_free.give = g_o2n_free_drop.give = give;
+        if (give.stamp && g_o2n_heap_free.body) {
+            __atomic_store_n(&g_o2n_heap_free.on, 1, __ATOMIC_RELEASE);
+            O2N_INFO("lazy memory: what the game's heaps free is given back at once (heap_free)");
+        }
+        if (give.stamp && g_o2n_free_drop.body) {
+            __atomic_store_n(&g_o2n_free_drop.on, 1, __ATOMIC_RELEASE);
+            O2N_INFO("lazy memory: frees of %u KiB or more give their chunks back at once "
+                     "(StandardAllocator::Free hooked)",
+                     O2N_FREE_DROP_MIN >> 10);
+        }
+        if (!give.stamp) {
+            O2N_ERR("lazy memory: what the game frees stays mapped (no memory for its stamps)");
+        }
     }
     O2N_INFO("lazy memory: heap range 0x%lx+0x%lx (%lu MiB) reserved; the game sees an alias "
              "region of 0x%lx bytes",

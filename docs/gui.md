@@ -45,8 +45,10 @@ For the desktop build commands on either platform, see
   shown by default. A game's page shows its steps:
   1. **Game dump**: your dump folder, holding `base/` and/or
      `updates/<version>/`, each with `exefs` and `romfs`. A dump of another
-     update than the profile's is refused. **Extract a NUP…** writes a dump
-     folder out of a `.nup` file.
+     update than the profile's is refused. For a game made for several
+     updates, a list under the field shows the ones your dump holds:
+     choose the one to build. **Extract a NUP…** writes a dump folder out
+     of a `.nup` file, with the game's DLC in it.
   2. **Title (NSP)**: builds the title with the runtime. It needs building
      again only when the runtime's code changed. **Choose an icon…** takes
      any picture and converts it.
@@ -63,6 +65,11 @@ For the desktop build commands on either platform, see
   5. **Copy to the console**: what was copied, and what changed since.
      **Copy what changed** sends only that.
 
+  **DLC** (after the game dump) lists the game's DLC found in the dump
+  folder's `dlc/`, or in a folder chosen with **Browse…**. Ticked DLC are
+  copied with the game. The shader pack covers every DLC, ticked or not, so
+  turning one on later needs no new pack.
+
   **Handheld clocks** (before the title) picks the clocks the game asks for
   in handheld mode. **Movie pack** (after the shader pack) re-encodes the
   movies that exceed your chosen limits using ffmpeg. Choose 1280x720,
@@ -74,7 +81,8 @@ For the desktop build commands on either platform, see
   while one is missing, the game's page and the list say so in amber.
 
   **Remove…** at the top of a game's page deletes parts of the game on the
-  SD card, or all of them (**Uninstall game**), and what the app made for it
+  SD card, such as one DLC or a version other than the one that starts, or
+  all of them (**Uninstall game**), and what the app made for it
   on this PC: the title, its own shader pack, the shader work files and the
   movie pack. Cleaning up files keeps the game in the list. To remove a
   user-added game, also select **Remove from Games**. This deletes its
@@ -113,8 +121,9 @@ For the desktop build commands on either platform, see
     profile is still being made.
 
 After copying, install `sdmc:/switch/ounce2nx/install/<Name>.nsp` with an
-NSP installer. A title with a new icon or name may keep the old one on the
-home screen until the icon cache is emptied (the settings app, **System**).
+NSP installer. A title with a new icon, name or version may keep the old
+one on the home screen until the HOME menu cache is emptied (the settings
+app, **System**).
 
 On Linux, the app's settings are kept in `~/.config/ounce2nx/desktop.ini`
 by default.

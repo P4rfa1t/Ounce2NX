@@ -42,5 +42,15 @@
 # "Movies"; the desktop app makes it). Uploaded by push-game and push-movies.
 # movie_pack = /path/to/movies.pack
 
+# The game's DLC (add-on content): a folder holding their dumps, each
+# <id>/<version>/romfs (the folder dlc/ of a dump folder, or one DLC's own
+# folder). Unset: dlc/ in the dump folder of exefs, when there is one.
+# Copied by push-dlc, also one that only unlocks content inside the game.
+# dlc = /path/to/dump/dlc
+
+# DLC not to copy: their IDs (16 hex digits), separated by spaces. push-dlc
+# renames them on the card to <id>.off, which the runtime skips.
+# dlc_off = <id> <id>
+
 # movie_size and movie_fps lines of older desktop apps are not read: the app
 # always re-encodes to at most 1280x720 at 30 fps.

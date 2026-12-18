@@ -160,11 +160,7 @@ class ConsoleTab : public brls::Box
         p.root->setGrow(1);
         addView(p.root);
         pageHead(p.header, tr("gui/app/console"));
-        // The connection left, logs and the settings app right on a wide
-        // window.
-        auto cols = new Columns(1100);
-        p.column->addView(cols);
-        brls::Box* col = cols->main;
+        brls::Box* col = p.column;
 
         auto t1 = sectionTitle(tr("gui/console/connection"));
         t1->setMarginTop(0);
@@ -261,10 +257,14 @@ class ConsoleTab : public brls::Box
         test = button(tr("gui/console/test"), Kind::Primary, [] {
             g_testedFor = connection();
             startTask("card", { "card" }, [](const Task& t) {
-                // Games with parts removed on the console since the copy.
-                const json::Value& dropped = t.result["dropped"];
-                for (size_t i = 0; i < dropped.o.size(); i++) {
-                    refreshGame(dropped.o[i].first);
+                // Games with parts removed on the console since the copy,
+                // and games whose DLC or version the console changed
+                // (protocol 1.14).
+                for (const char* k : { "dropped", "followed" }) {
+                    const json::Value& games = t.result[k];
+                    for (size_t i = 0; i < games.o.size(); i++) {
+                        refreshGame(games.o[i].first);
+                    }
                 }
             });
         });
@@ -280,10 +280,8 @@ class ConsoleTab : public brls::Box
         c->addView(resultProblem);
         col->addView(c);
 
-        brls::Box* side = cols->side;
-        auto t2         = sectionTitle(tr("gui/console/logs"));
-        t2->setMarginTop(0);
-        side->addView(t2);
+        brls::Box* side = p.column;
+        side->addView(sectionTitle(tr("gui/console/logs")));
         auto lc = panel();
         lc->addView(body(tr("gui/console/logs_help")));
         auto r3 = hbox();
@@ -361,7 +359,7 @@ class ConsoleTab : public brls::Box
     TextField* field(const std::string& placeholder, std::function<void(const std::string&)> set)
     {
         auto f = new TextField(placeholder);
-        f->setMaxWidth(440);
+        f->setMaxWidth(FIELD_WIDTH);
         f->onCommit([this, set](const std::string& v) {
             set(v);
             saveAndCheck();

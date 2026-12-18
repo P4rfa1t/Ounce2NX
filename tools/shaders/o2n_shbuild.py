@@ -15,9 +15,12 @@ options:
                   must be the same) and goes into the pack under its own key,
                   whenever the replaced shader is part of the build. Missing
                   replacements trigger prepare_shaders.py after translation.
-                  Unconditional replacements are required
+                  Unconditional replacements are required. Profile shader_host
+                  lines provide translator host answers (--host takes precedence),
+                  and shader_image lines provide image bindings for each build.
   --strict-swaps  fail on preparation errors or missing @option replacements
-  --no-profile    build without a profile (a test build): no replacements
+  --no-profile    build without a profile (a test build): no replacements,
+                  no host answers or image lines of a profile
   --keys FILE     only these keys (the first word of each line: a key list,
                   or the game's logs/shaders-loaded.txt or
                   logs/shaders-missing.txt); may be given more than once.
@@ -75,10 +78,12 @@ options:
   --host FILE     a JSON object of host answers for the translator, e.g.
                   {"QueryHostFlushesGraphicsCompareDenormals": false} to
                   keep the flush in front of .FTZ compares (an A/B pack);
-                  part of the translator's stamp below
+                  part of the translator's stamp below. With answers from
+                  the profile as well, both go to <work dir>/host.json,
+                  which the translator gets instead
 
 A work dir remembers which uam and translator built it (tools.json, by
-their files' hashes and the --host file's, and uam_ids: the source id of
+their files' hashes and the host answers' file's, and uam_ids: the source id of
 every uam binary its results come from, as far as a build could name it, so
 the work dir carries them to another computer or a fresh checkout whose uam
 has no history of them): after a rebuild of the translator every shader is
@@ -220,9 +225,10 @@ def xlate_argv(dll):
     return ["dotnet", dll]
 
 
-def file_hash(paths, length=16):
+def file_hash(paths, length=16, then=()):
+    """Hash paths in order, followed by the ordered extra files."""
     h = hashlib.sha256()
-    for p in sorted(paths):
+    for p in sorted(paths) + list(then):
         h.update(os.path.basename(p).encode() + b"\0")
         with open(p, "rb") as f:
             for block in iter(lambda: f.read(1 << 20), b""):
@@ -268,7 +274,7 @@ def xlate_output_hash(version, libraries, host):
 def legacy_xlate_hash(opts):
     xd = os.path.dirname(os.path.abspath(opts.xlate))
     dlls = [os.path.join(xd, f) for f in os.listdir(xd) if f.endswith(".dll")]
-    return file_hash(dlls + ([opts.host] if opts.host else []))
+    return file_hash(dlls, then=[opts.host] if opts.host else [])
 
 
 def optimization_flags(opts):
@@ -478,6 +484,76 @@ def constant_data(path):
         return True
 
 
+def module_code(path):
+    """(first code byte, its bytes) of the code section of the
+    single-program uam module at path; None if it cannot be read. The code
+    starts after the program's 0x50-byte header (compute has none)."""
+    try:
+        with open(path, "rb") as f:
+            b = f.read()
+        code_at, size, poff = struct.unpack_from("<III", b, 8)
+        ptype, entry = struct.unpack_from("<II", b, poff)
+        seg = b[code_at:code_at + size]
+        if len(seg) != size or size % 8 or entry >= size:
+            return None
+        return entry + (0 if ptype == 5 else 0x50), seg
+    except (OSError, struct.error):
+        return None
+
+
+ANY_INSTRUCTION = re.compile(rb"..", re.S)
+
+
+def instructions(start, code, top=ANY_INSTRUCTION):
+    """(byte, word) of each instruction of a module's code (module_code)
+    whose two highest bytes match top. Each 32-byte bundle's first word is
+    its scheduling word. The bytes are searched, not the words one by one:
+    every build looks at every shader it keeps from an earlier uam."""
+    for m in top.finditer(code):
+        at = m.start() - 6
+        if at >= start and at % 8 == 0 and (at - start) % 32:
+            yield at, int.from_bytes(code[at:at + 8], "little")
+
+
+# The two highest bytes of an ISCADD with its shifted operand negated and of
+# an IADD with both operands negated (register, constant bank, immediate).
+NEG_ADD = re.compile(rb"[\x1a\x1b\x13][\x5c\x4c\x38]")
+
+
+def neg_add(path):
+    """True if the module at path has an ISCADD with its shifted operand
+    negated or an IADD with both operands negated (IADD.PO), or cannot be
+    read. Before uam 072606bc63f4bb18, integer multiplies by negative
+    constants became these, with wrong results."""
+    m = module_code(path)
+    return m is None or any(True for _ in instructions(*m, NEG_ADD))
+
+
+# The two highest bytes of the branches with a 24-bit offset from the next
+# word (bits 20-43): BRA 0xE24, CAL 0xE26, PRET 0xE27, SSY 0xE29, PBK 0xE2A,
+# PCNT 0xE2B.
+BRANCH = re.compile(rb"[\x40-\x4f\x60-\x7f\x90-\xbf]\xe2")
+
+
+def branch_to_start(path):
+    """True if a branch of the module at path goes to its first code bundle,
+    or the module cannot be read. Before uam 072606bc63f4bb18, uam left
+    out a block it never queued, and branches to it went there."""
+    m = module_code(path)
+    if m is None:
+        return True
+    start = m[0]
+    for at, w in instructions(*m, BRANCH):
+        d = (w >> 20) & 0xFFFFFF
+        if at + 8 + d - ((d & 0x800000) << 1) in (start, start + 8):
+            return True
+    return False
+
+
+# The module tests a rule may name ({"module": name}).
+MODULE_TESTS = {"neg_add": neg_add, "branch_to_start": branch_to_start}
+
+
 class UamChanges:
     """Which compiled shaders of an earlier uam a newer one leaves as they
     are (tools/shaders/uam/changes.json): a result is kept when every change
@@ -491,6 +567,7 @@ class UamChanges:
         self.new_id = new_id
         self.order, self.rules, self.binaries = {}, [], {}
         self.keep_fallbacks = set()
+        self.also = {}  # a version beside the list: (the one it counts as, its own rule)
         # Binaries without a source id in their results that this build
         # named (id_of found them): they go into tools.json's uam_ids, so
         # the work dir names them wherever it is built next.
@@ -504,8 +581,10 @@ class UamChanges:
                 if c.get("keep_fallbacks") is True and self.rules[-1] == []:
                     self.keep_fallbacks.add(n)
             self.binaries = {str(k): str(v) for k, v in doc.get("binaries", {}).items()}
+            self.also = {c["id"]: (c["as"], self.rule(c.get("rule")))
+                         for c in doc.get("also", [])}
         except (OSError, ValueError, KeyError, TypeError, AttributeError, re.error):
-            self.order, self.rules = {}, []  # nothing is kept
+            self.order, self.rules, self.also = {}, [], {}  # nothing is kept
         # The binaries this computer built (scripts/build-shader-tools.sh).
         try:
             with open(uam + ".history", encoding="utf-8") as f:
@@ -520,8 +599,9 @@ class UamChanges:
 
     @staticmethod
     def rule(tests):
-        """[(kind, regex or None)] of a rule; None (every shader) for a
-        missing rule or one with a test this code does not know."""
+        """[(kind, regex or module test or None)] of a rule; None (every
+        shader) for a missing rule or one with a test this code does not
+        know."""
         if not isinstance(tests, list):
             return None
         out = []
@@ -530,17 +610,25 @@ class UamChanges:
                 out.append(("glsl", re.compile(t["glsl"])))
             elif t == {"constant_data": True}:
                 out.append(("constant_data", None))
+            elif isinstance(t, dict) and set(t) == {"module"} and t["module"] in MODULE_TESTS:
+                out.append(("module", MODULE_TESTS[t["module"]]))
             else:
                 return None
         return out
 
     def steps(self, old_id):
         """The rules of the changes from old_id to the new uam; None when one
-        of them has none, an id is not known, or the new uam is older."""
+        of them has none, an id is not known, or the new uam is older. A
+        version beside the list (also) has the rules of the one it counts as
+        and its own."""
+        own = []
+        if old_id in self.also:
+            old_id, rule = self.also[old_id]
+            own = [rule]
         a, b = self.order.get(old_id), self.order.get(self.new_id)
         if a is None or b is None or a > b:
             return None
-        rules = self.rules[a + 1:b + 1]
+        rules = own + self.rules[a + 1:b + 1]
         return None if any(r is None for r in rules) else rules
 
     def id_of(self, binary, source_id=None):
@@ -558,7 +646,7 @@ class UamChanges:
         if steps is None:
             return False
         if memo.get("note"):
-            return bool(steps) and all(i in self.keep_fallbacks for i in
+            return old_id in self.order and bool(steps) and all(i in self.keep_fallbacks for i in
                                        range(self.order[old_id] + 1, self.order[self.new_id] + 1))
         text = None
         for rule in steps:
@@ -568,7 +656,10 @@ class UamChanges:
                         text = (glsl() if callable(glsl) else glsl).decode(errors="replace")
                     if rx.search(text):
                         return False
-                elif constant_data(dksh):
+                elif kind == "constant_data":
+                    if constant_data(dksh):
+                        return False
+                elif rx(dksh):
                     return False
         return True
 
@@ -709,6 +800,8 @@ class Opts:
         self.swap_dir = work_dir
         self.swap_pack = os.path.join(work_dir, "shaders.fix.pack")
         self.load_swaps()
+        prof_host, self.profile_images = (profile_shader_lines(self.profile) if self.profile
+                                          else ({}, set()))
         self.host_answers = {}
         if self.host:
             try:
@@ -719,6 +812,13 @@ class Opts:
             if not isinstance(host, dict):
                 die("--host %s: not a JSON object" % self.host)
             self.host_answers = host
+        if prof_host:
+            # The profile's answers and the --host file's (which win) in one
+            # file: the translator reads one, and the work dir's stamp
+            # follows that one.
+            self.host_answers = {**prof_host, **self.host_answers}
+            self.host = write_host(os.path.abspath(os.path.join(self.work, HOST_NAME)),
+                                   self.host_answers)
         if self.host_answers.get(HOIST_OFF, True) is False:
             self.second = False  # the first version is already built without the step
         for path, what in ((self.uam, "uam"), (self.xlate, "the translator")):
@@ -832,6 +932,47 @@ def prepare_swaps(opts, glsl_dir):
         opts.load_swaps()
         break
     check_swaps(opts.missing_swaps, opts.strict_swaps)
+
+
+HOST_NAME = "host.json"  # the host answers' file the translator gets, in a work dir
+HOST_ANSWER = re.compile(r"(Query\w+) (true|false)")
+
+
+def profile_shader_lines(path):
+    """The profile's shader_host answers ({name: bool}) and its shader_image
+    lines (as image_line gives them). Stops at a line of another form."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import o2n_profile
+    try:
+        lines = o2n_profile.lines(path)
+    except o2n_profile.ProfileError as e:
+        die(str(e))
+    host, images = {}, set()
+    for at, line in lines:
+        k, v = line.split("=", 1)
+        k, v = k.strip(), " ".join(v.split(" #", 1)[0].split())
+        if k == "shader_host":
+            m = HOST_ANSWER.fullmatch(v)
+            if not m:
+                die("%s: shader_host must be '<host answer> true|false'" % at)
+            host[m.group(1)] = m.group(2) == "true"
+        elif k == "shader_image":
+            ln = image_line(v.lower())
+            if ln is None:
+                die("%s: shader_image must be '<key> t<binding> pitch' or "
+                    "'<key> <slot> 0x<NVN format> [<texel buffer>]'" % at)
+            images.add(ln)
+    return host, images
+
+
+def write_host(path, answers):
+    """The host answers to path, unless it holds them already. Returns path."""
+    if read_json(path) != answers:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump(answers, f, sort_keys=True)
+        os.replace(path + ".tmp", path)
+    return path
 
 
 def swap_bindings(gd, to, frms):
@@ -1739,33 +1880,35 @@ def reset_translations(opts, keep=()):
     opts.sources = SourceManifest(opts)
 
 
+def image_line(text):
+    """A '<key> <slot> 0x<NVN format> <texel buffer>' line of a runtime
+    logs/shader-images.txt, or a '<key> t<binding> pitch' line (a texture
+    binding given a pitch-linear texture), normalised; None for another."""
+    p = text.split()
+    if len(p) == 3 and KEY.fullmatch(p[0]) and p[1][:1] == "t" and p[2] == "pitch":
+        with contextlib.suppress(ValueError):
+            return "%s t%d pitch" % (p[0], int(p[1][1:]))
+    elif len(p) >= 3 and KEY.fullmatch(p[0]):
+        with contextlib.suppress(ValueError):
+            return "%s %d 0x%x %s" % (p[0], int(p[1]), int(p[2], 16), p[3] if len(p) > 3 else "0")
+    return None
+
+
 def image_lines(path):
-    """The '<key> <slot> 0x<NVN format> <texel buffer>' lines of a runtime
-    logs/shader-images.txt, and its '<key> t<binding> pitch' lines (a texture
-    binding given a pitch-linear texture), normalised."""
-    out = set()
+    """The lines of a shader-images.txt (image_line), normalised."""
     with open(path) as f:
-        for line in f:
-            p = line.split()
-            if len(p) == 3 and KEY.fullmatch(p[0]) and p[1][:1] == "t" and p[2] == "pitch":
-                with contextlib.suppress(ValueError):
-                    out.add("%s t%d pitch" % (p[0], int(p[1][1:])))
-            elif len(p) >= 3 and KEY.fullmatch(p[0]):
-                try:
-                    out.add("%s %d 0x%x %s" % (p[0], int(p[1]), int(p[2], 16),
-                                               p[3] if len(p) > 3 else "0"))
-                except ValueError:
-                    continue
-    return out
+        return {ln for ln in map(image_line, f) if ln}
 
 
 def known_images(opts, rows):
     """Every image format line the extraction's shaders were ever bound with:
-    <extract dir>/shader-images.txt plus the --images files. Lines of other
-    games' shaders (the shared logs/ of older titles) are left out. New
-    lines are added to the file, so a pack built later, in another work dir
-    or without --images, still translates those loads with their formats.
-    Returns (lines, how many were new)."""
+    <extract dir>/shader-images.txt plus the --images files, and the
+    profile's shader_image lines. Lines of other games' shaders (the shared
+    logs/ of older titles) are left out. New lines of --images files are
+    added to the file, so a pack built later, in another work dir or without
+    --images, still translates those loads with their formats; the
+    profile's are not (it gives them to every build). Returns (lines, how
+    many were new)."""
     path = os.path.join(opts.extract, "shader-images.txt")
     have = image_lines(path) if os.path.exists(path) else set()
     given = set()
@@ -1776,7 +1919,8 @@ def known_images(opts, rows):
     if new:
         with atomic_output(path) as f:
             f.write("".join(ln + "\n" for ln in sorted(have | new)))
-    return sorted(have | new), len(new)
+    prof = {ln for ln in getattr(opts, "profile_images", ()) if ln.split()[0] in rows}
+    return sorted(have | new | prof), len(new)
 
 
 def sph_masks(opts, k):
@@ -2917,6 +3061,10 @@ def build(opts):
         print("o2n_shbuild: %d listed key(s) are not in the extraction (first: %s)" % (
             len(unknown), unknown[0]), flush=True)
     opts.rows = rows
+    if opts.host_answers:
+        print("o2n_shbuild: host answers for the translator: %s" % ", ".join(
+            "%s %s" % (k, json.dumps(v)) for k, v in sorted(opts.host_answers.items())),
+            flush=True)
     opts.image_lines, img_new = known_images(opts, rows)
     if opts.image_lines:
         print("o2n_shbuild: %d image format line(s) known for this extraction (%d new; "
@@ -2948,12 +3096,14 @@ def build(opts):
               "done)" % resumed, flush=True)
     elif journal and before:
         print("o2n_shbuild: the translator changed since this work dir was built: every "
-              "shader is translated again", flush=True)
+              "shader is translated again (one whose GLSL stays the same is not compiled "
+              "for that)", flush=True)
     if before and before.get("uam") != opts.tools["uam"]:
         ch = UamChanges(opts.uam, opts.tools["uam_id"], known=opts.tools["uam_ids"])
         if ch.steps(ch.id_of(before.get("uam"), before.get("uam_id"))) is None:
-            print("o2n_shbuild: uam changed since this work dir was built: every source is "
-                  "compiled again", flush=True)
+            print("o2n_shbuild: uam changed since this work dir was built, and "
+                  "tools/shaders/uam/changes.json does not cover the change: what that uam "
+                  "compiled is compiled again", flush=True)
         else:
             print("o2n_shbuild: uam changed since this work dir was built: a source is "
                   "compiled again where its changes reach it (tools/shaders/uam/changes.json)",

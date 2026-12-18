@@ -4,11 +4,13 @@
 #include <switch.h>
 
 #include <malloc.h>
+#include <stdio.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "o2n/blockkeep.h"
 #include "o2n/commit.h"
 #include "o2n/mem_wait.h"
 #include "o2n/util.h"
@@ -370,7 +372,7 @@ static bool scan_chunk(void *ctx, uint64_t addr)
    count says what giving them back would gain. */
 #define OWN_CHUNK O2N_GB_CHUNK
 #define OWN_PAGE 0x1000ull
-#define OWN_MAX_SPANS O2N_NVN_MAX_POOLS
+#define OWN_MAX_SPANS (O2N_NVN_MAX_POOLS + O2N_BK_MAX) /* pools and kept GPU blocks */
 
 /* Runs given back at once are at most this long (the pass reads a run again
    while the game is paused). */
@@ -1269,16 +1271,21 @@ static void low_enter(LowPrio *l)
     }
 }
 
+/* The priority first, then the cores: the reverse of low_enter. Back on core
+   0 alone while still low, the supervisor waits there behind the game's
+   threads, and a background pass leaves once for every chunk it packs: in
+   a battle that held a pass for over 5 s, with enough CPU now and then that
+   the run watchdog never saw it starve. */
 static void low_leave(const LowPrio *l)
 {
-    if (l->wide) {
-        svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3, l->mask);
-    }
     if (l->low) {
         svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)l->prio);
         uint32_t on = 1; /* 2 stays */
         __atomic_compare_exchange_n(&g_o2n_reclaim_low, &on, 0, false, __ATOMIC_ACQ_REL,
                                     __ATOMIC_ACQUIRE);
+    }
+    if (l->wide) {
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3, l->mask);
     }
 }
 
@@ -1433,7 +1440,7 @@ static void pack_early(uint64_t left)
     low_leave(&lp);
     pack_stage(16ull << 20, true, true, RECLAIM_BG_PAUSE_NS, RECLAIM_BG_GAP_NS, false, 0);
     if (g_net > 0) {
-        g_stat.bytes += g_net;
+        __atomic_add_fetch(&g_stat.bytes, g_net, __ATOMIC_RELAXED);
         o2n_commit_oom_freed(&g_o2n_commit);
     }
     g_o2n_reclaim_step = "none";
@@ -1459,7 +1466,7 @@ static void pack_asked(void)
         g_allow_hint = false;
         pack_stage(ask, false, false, RECLAIM_PAUSE_NS, RECLAIM_GAP_NS, false, 0);
         uint64_t got = g_net > 0 ? (uint64_t)g_net : 0;
-        g_stat.bytes += got;
+        __atomic_add_fetch(&g_stat.bytes, got, __ATOMIC_RELAXED);
         g_pack_stages++;
         g_pack_bytes += got;
         g_pack_ns += armTicksToNs(armGetSystemTick() - now);
@@ -1490,6 +1497,7 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
     uint64_t got = 0;
     uint64_t available = free_bytes();
     if (!bg_pauses) {
+        o2n_nvn_kept_flush_ask();
         __atomic_add_fetch(&g_stat.urgent_passes, 1, __ATOMIC_RELAXED);
         if (failed) {
             __atomic_add_fetch(&g_stat.waited_passes, 1, __ATOMIC_RELAXED);
@@ -1570,7 +1578,7 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
         __atomic_add_fetch(&g_pack_asks, 1, __ATOMIC_RELAXED);
     }
     g_stat.passes++;
-    g_stat.bytes += got;
+    __atomic_add_fetch(&g_stat.bytes, got, __ATOMIC_RELAXED);
     g_stat.last_bytes = got;
     if (got) {
         o2n_commit_oom_freed(&g_o2n_commit);
@@ -1965,7 +1973,7 @@ void o2n_reclaim_tick(void)
         g_low_win_frame = frame;
     }
     if (left < g_low_run) {
-        g_low_run = left;
+        __atomic_store_n(&g_low_run, left, __ATOMIC_RELAXED);
         g_low_run_frame = frame;
     }
     /* The normal 512 MiB background mark stays in force. Below 64 MiB
@@ -2129,6 +2137,11 @@ void o2n_reclaim_tick(void)
     }
 }
 
+uint64_t o2n_reclaim_bytes(void)
+{
+    return __atomic_load_n(&g_stat.bytes, __ATOMIC_RELAXED);
+}
+
 uint64_t o2n_reclaim_pause_ns(void)
 {
     return __atomic_load_n(&g_stat.pause_ns_total, __ATOMIC_RELAXED);
@@ -2137,6 +2150,11 @@ uint64_t o2n_reclaim_pause_ns(void)
 uint64_t o2n_reclaim_pauses(void)
 {
     return __atomic_load_n(&g_stat.pauses, __ATOMIC_RELAXED);
+}
+
+bool o2n_reclaim_ran_short(void)
+{
+    return __atomic_load_n(&g_low_run, __ATOMIC_RELAXED) < RECLAIM_BELOW;
 }
 
 uint64_t o2n_reclaim_now(uint64_t want, bool failed)
@@ -2154,6 +2172,53 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed)
     }
     g_last_now = now;
     return released + pass(want - released, false, failed, 0, NULL, true);
+}
+
+/* The largest block one allocation gets, to 64 KiB, below hi. */
+static uint64_t largest_block(uint64_t hi)
+{
+    uint64_t lo = 0;
+    while (hi - lo > (64u << 10)) {
+        uint64_t mid = ((lo + hi) / 2) & ~(uint64_t)0xFFFF;
+        if (mid <= lo) {
+            break;
+        }
+        void *p = malloc(mid);
+        if (p) {
+            free(p);
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+void o2n_heap_text(char *buf, size_t cap, bool largest)
+{
+    struct mallinfo mi = mallinfo();
+    uint64_t arena = (uint64_t)mi.arena, inside = (uint64_t)mi.fordblks;
+    int n = snprintf(buf, cap, "%lu of %lu KiB taken, %lu in use, %lu free in it",
+                     (unsigned long)(arena >> 10), (unsigned long)(O2N_LAUNCHER_HEAP >> 10),
+                     (unsigned long)((uint64_t)mi.uordblks >> 10),
+                     (unsigned long)(inside >> 10));
+    if (largest && n > 0 && (size_t)n < cap) {
+        uint64_t left = arena < O2N_LAUNCHER_HEAP ? O2N_LAUNCHER_HEAP - arena : 0;
+        snprintf(buf + n, cap - (size_t)n, ", largest block %lu KiB",
+                 (unsigned long)(largest_block(left + inside + (64u << 10)) >> 10));
+    }
+}
+
+bool o2n_heap_room(uint64_t a, uint64_t b, uint64_t margin)
+{
+    void *pa = a ? memalign(0x1000, a) : NULL;
+    void *pb = b && (pa || !a) ? memalign(0x1000, b) : NULL;
+    void *pm = margin && (pa || !a) && (pb || !b) ? malloc(margin) : NULL;
+    bool ok = (pa || !a) && (pb || !b) && (pm || !margin);
+    free(pm);
+    free(pb);
+    free(pa);
+    return ok;
 }
 
 void o2n_reclaim_log_status(bool final)
@@ -2260,7 +2325,7 @@ void o2n_reclaim_log_status(bool final)
     }
     O2N_INFO("memory reclaim: %lu MiB given back in %lu passes (%lu pauses, longest %lu us; %lu "
              "for a failed map); %lu MiB free, system resource %lu KiB left%s",
-             (unsigned long)(g_stat.bytes >> 20), (unsigned long)g_stat.passes,
+             (unsigned long)(o2n_reclaim_bytes() >> 20), (unsigned long)g_stat.passes,
              (unsigned long)g_stat.pauses, (unsigned long)(g_stat.pause_ns_max / 1000),
              (unsigned long)g_stat.oom_passes, (unsigned long)(free_bytes() >> 20),
              (unsigned long)(resource_left() >> 10), final ? "; final" : "");

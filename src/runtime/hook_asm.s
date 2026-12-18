@@ -163,6 +163,33 @@ o2n_memset_entry:
 1:  ret
     .size o2n_memset_entry, . - o2n_memset_entry
 
+// The SDK's StandardAllocator::Free(this, p) (o2n/freedrop.h): a page-aligned
+// block, while the drop is on, goes to o2n_free_drop first; then the original
+// Free at its second instruction, with this, p and the return address as
+// they came.
+    .global o2n_free_entry
+    .type o2n_free_entry, %function
+    .balign 16
+o2n_free_entry:
+    adrp x16, g_o2n_free_drop
+    add  x16, x16, :lo12:g_o2n_free_drop
+    ldr  w17, [x16, #8]         // on
+    cbz  w17, 1f
+    cbz  x1, 1f
+    tst  x1, #0xfff
+    b.ne 1f
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    stp  x0, x1, [sp, #16]
+    bl   o2n_free_drop
+    ldp  x0, x1, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    adrp x16, g_o2n_free_drop
+    add  x16, x16, :lo12:g_o2n_free_drop
+1:  ldr  x17, [x16]             // body
+    br   x17
+    .size o2n_free_entry, . - o2n_free_entry
+
 // o2n_memset_orig(dst, c, n): the original memset.
     .global o2n_memset_orig
     .type o2n_memset_orig, %function

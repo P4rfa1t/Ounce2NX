@@ -5,10 +5,16 @@ from, the layout the rest of Ounce2NX takes:
 
   OUT/updates/<version>/exefs/  romfs/   an update
   OUT/base/exefs/  romfs/                the base game
+  OUT/dlc/<id>/<version>/romfs/          a DLC (add-on content)
 
-One package is written: the newest update (else the base game), or the one
---version names. An update without a RomFS of its own gets the base game's,
-which it runs with. DLC is not written: Ounce2NX runs no DLC.
+One game package is written: the newest update (else the base game), or the
+one --version names. An update without a RomFS of its own gets the base
+game's, which it runs with. Without --only and --no-dlc, the DLC of that
+program comes along (their IDs are the program's + 0x1000 + their index), each in its own
+folder; a DLC update goes to its own version folder beside the DLC's, so
+the newest version is there to pick. A DLC folder there already that was
+not written from this container is left as it is, and a DLC that cannot be
+written is named in the result; neither stops the game's.
 
 Every file is checked against the size and SHA-256 the container records
 before it takes its name (it is written as NAME.o2n-part first). A run that
@@ -31,7 +37,7 @@ metadata does not carry.
 
   o2n_nup.py info FILE [--json]
   o2n_nup.py extract FILE OUT [--version N] [--title-id HEX]
-                     [--only exefs|romfs] [--jobs N] [--resume] [--keys FILE] [--json]
+                     [--only exefs|romfs] [--jobs N] [--resume] [--keys FILE] [--no-dlc] [--json]
 
 Exits 0 when done, 1 on an error (its last line 'o2n_nup: error: CODE:
 TEXT'), 2 on wrong usage. While extracting it prints 'o2n_nup: progress
@@ -76,7 +82,7 @@ DIR = struct.Struct("<IIIIQ")  # 0x18
 FILE = struct.Struct("<IIQQQ32sBBH12x")  # 0x50
 TLV = struct.Struct("<HHI")
 NO_DIR = 0xFFFFFFFF
-BASE, UPDATE, ADDON = 0, 1, 2
+BASE, UPDATE, ADDON, ADDON_UPDATE = 0, 1, 2, 3
 KINDS = ("base", "update", "addon", "addon_update", "system")
 STANDALONE = 1  # package flags bit 0: an update in a container with no base game
 # Meta block types (SPEC section 5).
@@ -744,7 +750,24 @@ def held(updates, base=None):
 
 
 def target_of(k):
+    if k.kind in (ADDON, ADDON_UPDATE):
+        return "dlc/%016x/%d" % (k.title_id, k.version)
     return os.path.join("updates", str(k.version)) if k.kind == UPDATE else "base"
+
+
+def addons(nup, k):
+    """The DLC packages of k's program that hold a RomFS: one per ID and
+    version (a DLC update over a DLC of the same version)."""
+    pid = pid_of(k)
+    want = (k.title_id if pid is None else pid) & ~0xfff | 0x1000
+    found = {}
+    for a in nup.packages:
+        if (a.kind in (ADDON, ADDON_UPDATE) and a.title_id & ~0xfff == want and
+                a.title_id & 0xfff and a.romfs != NO_DIR):
+            have = found.get((a.title_id, a.version))
+            if have is None or a.kind == ADDON_UPDATE:
+                found[(a.title_id, a.version)] = a
+    return [found[x] for x in sorted(found)]
 
 
 def plan(nup, k, base, only=None):
@@ -771,6 +794,8 @@ def plan(nup, k, base, only=None):
 
 
 def what(k):
+    if k.kind in (ADDON, ADDON_UPDATE):
+        return "DLC %d" % (k.title_id & 0xfff)
     return "update %d" % k.version if k.kind == UPDATE else "base game"
 
 
@@ -819,7 +844,13 @@ RESUME = ".o2n-nup-resume.json"
 JOBS = min(4, os.cpu_count() or 1)
 
 
-def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=False):
+def tree_plan(nup, d, top):
+    """plan()'s lists for folder d written as top."""
+    return ([((top,) + p, i) for p, i in nup.walk(d)],
+            [(top,)] + [(top,) + p for p in nup.walk_dirs(d)])
+
+
+def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=False, with_dlc=True):
     if jobs < 1:
         raise Error("usage", "--jobs must be positive")
     k, base = pick(nup, version, title_id)
@@ -828,15 +859,25 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
     folder = os.path.join(out, rel)
     ident = {"size": len(nup.mm), "toc_sha256": nup.toc_sha}
     marker = load_marker(out)
-    mine = marker.get("nup") == ident and rel in marker.get("started", [])
-    if os.path.lexists(folder) and not mine:
+    started = set(marker.get("started", [])) if marker.get("nup") == ident else set()
+    if os.path.lexists(folder) and rel not in started:
         raise Error("exists", "%s is there already and was not written from this NUP" %
                     folder)
-    total = sum(nup.files[i][1] for _p, i in files)
+    # (rel, package, files, folders): the game first, then its DLC.
+    tasks, dlc = [(rel, k, files, dirs)], []
+    for a in addons(nup, k) if only is None and with_dlc and not isinstance(nup, Nca) else []:
+        arel = target_of(a)
+        if os.path.lexists(os.path.join(out, arel)) and arel not in started:
+            say("%s: %s is there already and was not written from this NUP; left as it is" %
+                (what(a), os.path.join(out, arel)))
+            dlc.append(dlc_item(out, a, error="exists"))
+            continue
+        tasks.append((arel,) + (a,) + tree_plan(nup, a.romfs, b"romfs"))
+    total = sum(nup.files[i][1] for j in tasks for _p, i in j[2])
     when = os.stat(nup.path).st_mtime_ns
 
     checkpoint = {"source": ident, "completed": {}}
-    if resume and mine:
+    if resume and started:
         try:
             saved = json.loads((Path(out) / RESUME).read_bytes())
             if (isinstance(saved, dict) and saved.get("source") == ident
@@ -845,8 +886,8 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
         except (ValueError, OSError):
             pass
 
-    def done_already(parts, i):
-        p = os.path.join(folder, *(x.decode("utf-8", "surrogateescape") for x in parts))
+    def done_already(top, parts, i):
+        p = os.path.join(top, *(x.decode("utf-8", "surrogateescape") for x in parts))
         try:
             if os.path.islink(p) or os.path.getsize(p) != nup.files[i][1]:
                 return False
@@ -870,79 +911,111 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
         except OSError:
             return False
 
-    if any(part.endswith(PART.encode()) or b":" in part for parts, _ in files for part in parts):
+    if any(part.endswith(PART.encode()) or b":" in part
+           for _rel, _a, jfiles, _dirs in tasks for parts, _ in jfiles for part in parts):
         raise Error("bad_name", "unsafe output name or reserved partial file suffix")
-    if mine:
-        drop_parts(folder)
-    pending = [(p, i) for p, i in files if not (mine and done_already(p, i))]
-    left = sum(nup.files[i][1] for p, i in pending)
+    left = 0
+    for jrel, _a, jfiles, _d in tasks:
+        top = os.path.join(out, jrel)
+        if jrel in started:
+            drop_parts(top)
+        left += sum(nup.files[i][1] for p, i in jfiles
+                    if not (jrel in started and done_already(top, p, i)))
     room = free_room(out)
     if left + ROOM_MARGIN > room:
         raise Error("no_room", "it needs %s in %s, %s is free" % (gib(left), out, gib(room)))
     os.makedirs(out, exist_ok=True)
-    if not mine:
-        marker = {"nup": ident, "started": sorted(set(marker.get("started", [])) | {rel})
-                  if marker.get("nup") == ident else [rel], "done": marker.get("done", [])
-                  if marker.get("nup") == ident else []}
+    if not started >= {j[0] for j in tasks}:
+        marker = {"nup": ident, "started": sorted(started | {j[0] for j in tasks}),
+                  "done": marker.get("done", []) if started else []}
         save_marker(out, marker)
-    say("%s, %s: %d files, %s -> %s" % (os.path.basename(nup.path), what(k), len(files),
-                                        gib(total), folder))
-    for parts in dirs:
-        d = os.path.join(folder, *(x.decode("utf-8", "surrogateescape") for x in parts))
-        if os.path.lexists(d) and (not os.path.isdir(d) or os.path.islink(d)):
-            raise Error("exists", "%s is there and is no folder" % d)
-        os.makedirs(d, exist_ok=True)
+    marker.setdefault("done", [])
     done, last, written = total - left, 0.0, 0
     lock = threading.Lock()
 
-    def unpack(item):
+    def write(jrel, a, jfiles, jdirs):
         nonlocal done, last, written
-        parts, i = item
-        path = os.path.join(folder, *(x.decode("utf-8", "surrogateescape") for x in parts))
-        digest = hashlib.sha256() if resume and nup.files[i][2] is None else None
-        try:
-            with open(path + PART, "xb") as f:
-                for block in nup.blocks(i):
-                    f.write(block)
-                    if digest:
-                        digest.update(block)
-                    with lock:
-                        done += len(block)
-                        now = time.monotonic()
-                        if now - last >= 0.25:
-                            say("progress %d %d" % (done, total))
-                            last = now
-            os.replace(path + PART, path)
-            os.utime(path, ns=(when, when))
-        except BaseException:
-            Path(path + PART).unlink(missing_ok=True)
-            raise
-        with lock:
-            written += 1
-            if resume:
-                checkpoint["completed"][os.path.relpath(path, out)] = {
-                    "size": nup.files[i][1],
-                    "sha256": digest.hexdigest() if digest else nup.files[i][2].hex()}
-                if written == 1 or written % 2048 == 0:
-                    save_marker(out, checkpoint, RESUME)
+        top = os.path.join(out, jrel)
+        mine = jrel in started
+        say("%s, %s: %d files, %s -> %s" % (os.path.basename(nup.path), what(a),
+                                            len(jfiles), gib(sum(nup.files[i][1] for _, i in jfiles)), top))
+        for parts in jdirs:
+            d = os.path.join(top, *(x.decode("utf-8", "surrogateescape") for x in parts))
+            if os.path.lexists(d) and (not os.path.isdir(d) or os.path.islink(d)):
+                raise Error("exists", "%s is there and is no folder" % d)
+            os.makedirs(d, exist_ok=True)
+        pending = [(parts, i) for parts, i in jfiles if not (mine and done_already(top, parts, i))]
 
-    try:
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            for start in range(0, len(pending), 512):
-                for _ in pool.map(unpack, pending[start:start + 512]):
-                    pass
-    finally:
-        if resume:
-            save_marker(out, checkpoint, RESUME)
-    for d in set(rel + "/" + p[0].decode() for p, _i in files):
-        if d not in marker["done"]:
-            marker["done"].append(d)
-    marker["done"].sort()
-    save_marker(out, marker)
+        def unpack(item):
+            nonlocal done, last, written
+            parts, i = item
+            path = os.path.join(top, *(x.decode("utf-8", "surrogateescape") for x in parts))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            digest = hashlib.sha256() if resume and nup.files[i][2] is None else None
+            try:
+                with open(path + PART, "xb") as f:
+                    for block in nup.blocks(i):
+                        f.write(block)
+                        if digest:
+                            digest.update(block)
+                        with lock:
+                            done += len(block)
+                            now = time.monotonic()
+                            if now - last >= 0.25:
+                                say("progress %d %d" % (done, total))
+                                last = now
+                os.replace(path + PART, path)
+                os.utime(path, ns=(when, when))
+            except BaseException:
+                Path(path + PART).unlink(missing_ok=True)
+                raise
+            with lock:
+                written += 1
+                if resume:
+                    checkpoint["completed"][os.path.relpath(path, out)] = {
+                        "size": nup.files[i][1],
+                        "sha256": digest.hexdigest() if digest else nup.files[i][2].hex()}
+                    if written == 1 or written % 2048 == 0:
+                        save_marker(out, checkpoint, RESUME)
+
+        try:
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                for start in range(0, len(pending), 512):
+                    for _ in pool.map(unpack, pending[start:start + 512]):
+                        pass
+        finally:
+            if resume:
+                save_marker(out, checkpoint, RESUME)
+        for d in set(jrel + "/" + p[0].decode() for p, _i in jfiles):
+            if d not in marker["done"]:
+                marker["done"].append(d)
+        marker["done"].sort()
+        save_marker(out, marker)
+        return len(pending)
+
+    write(*tasks[0])
+    for j in tasks[1:]:
+        size, before = sum(nup.files[i][1] for _p, i in j[2]), done
+        try:
+            dlc.append(dlc_item(out, j[1], files=len(j[2]), written=write(*j), size=size))
+        except (Error, OSError) as e:
+            say("%s: not written: %s" % (what(j[1]), e))
+            shutil.rmtree(os.path.join(out, j[0]), ignore_errors=True)
+            done = before + size
+            dlc.append(dlc_item(out, j[1], error="io"))
+    dlc.sort(key=lambda d: (d["id"], d["version"]))
     say("progress %d %d" % (total, total))
-    say("wrote %d of %d files, %s in all" % (written, len(files), gib(total)))
+    say("wrote %d of %d files, %s in all" % (written, sum(len(j[2]) for j in tasks),
+                                             gib(total)))
     return {"folder": folder, "exefs": os.path.join(folder, "exefs"), "kind": KINDS[k.kind],
-            "version": k.version, "files": len(files), "written": written, "bytes": total}
+            "version": k.version, "files": len(files), "written": written,
+            "bytes": sum(nup.files[i][1] for _p, i in files), "dlc": dlc}
+
+
+def dlc_item(out, a, files=0, written=0, size=0, error=""):
+    return {"id": "%016x" % a.title_id, "index": a.title_id & 0xfff, "version": a.version,
+            "folder": os.path.join(out, target_of(a)), "files": files, "written": written,
+            "bytes": size, "error": error}
 
 
 def info(nup):
@@ -972,6 +1045,7 @@ def main(argv=None):
     a.add_argument("--version", type=int, help="the update's version number; 0: the base game")
     a.add_argument("--title-id", help="the program's ID (16 hex digits)")
     a.add_argument("--only", choices=("exefs", "romfs"))
+    a.add_argument("--no-dlc", action="store_true", help="write the game alone")
     a.add_argument("--json", action="store_true")
     a.add_argument("--jobs", type=int, default=JOBS)
     a.add_argument("--resume", action="store_true")
@@ -1008,7 +1082,7 @@ def main(argv=None):
                         " (no files)" if p["empty"] else " " + gib(p["bytes"]),
                         " standalone" if p["standalone"] else ""))
                 return 0
-            r = extract(nup, args.out, args.version, tid, args.only, args.jobs, args.resume)
+            r = extract(nup, args.out, args.version, tid, args.only, args.jobs, args.resume, not args.no_dlc)
             if args.json:
                 print(json.dumps(r), flush=True)
             return 0

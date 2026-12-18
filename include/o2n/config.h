@@ -36,6 +36,8 @@
 #define O2N_OPTION_LABEL_MAX 64
 #define O2N_OPTION_NOTE_MAX 96
 #define O2N_ROMFS_HIDE_LEN 160
+/* exefs_hide lines in game.ini: at most one per subsdk module. */
+#define O2N_EXEFS_HIDE_MAX 10
 
 #define O2N_SD_ROOT "sdmc:/switch/ounce2nx"
 #define O2N_GAMES_DIR O2N_SD_ROOT "/games"
@@ -149,6 +151,19 @@ typedef struct {
        settings app); until then the profile's (O2nGameInfo). */
     uint32_t fourth_core;
     bool fourth_core_set;
+    /* console_mode = auto|handheld|docked (O2nConsoleMode): the console mode
+       the game is told, by am's GetOperationMode, GetPerformanceMode and
+       GetDefaultDisplayResolution answers (ipc.c). handheld and docked hold
+       at all times, also after the console is docked or taken out; auto
+       passes the console's own answers. Default handheld. */
+    uint32_t console_mode;
+    /* performance_profile = 0x<configuration>: one of o2n_perf_profiles,
+       what the runtime asks apm for in handheld mode (boot.c).
+       perf_profile_set: it came from the file (or the settings app); until
+       then o2n_config_game_defaults takes the profile's (O2nGameInfo
+       perf_profile). */
+    uint32_t perf_profile;
+    bool perf_profile_set;
     /* The picture sent when docked: 720 (the default; the console scales
        1280x720 to the TV) or 1080 (the runtime stretches it to
        O2N_OUTPUT_DOCKED_WIDTH x HEIGHT). Handheld is always 1280x720. Not
@@ -194,13 +209,32 @@ typedef enum {
     O2N_MEMORY_REAL = 1, /* the game gets real heap memory, as much as is free */
 } O2nMemoryMode;
 
-/* handheld_clocks (game.ini, from the game's local.ini): the apm performance
-   configuration the runtime asks for in handheld mode (boot.c). */
+/* Legacy game.ini clock selector. Explicit performance profiles take precedence. */
 typedef enum {
-    O2N_CLOCKS_RETAIL = 0,  /* 0x92220008: CPU 1020, GPU 460.8, memory 1331.2 MHz */
-    O2N_CLOCKS_MEMORY_1600, /* 0x92220007: the same with memory at 1600 MHz */
-    O2N_CLOCKS_SYSTEM,      /* no request: the system's own (GPU 307.2 MHz) */
+    O2N_CLOCKS_RETAIL = 0,
+    O2N_CLOCKS_MEMORY_1600,
+    O2N_CLOCKS_SYSTEM,
 } O2nHandheldClocks;
+
+/* console_mode (the settings file): the console mode the game is told. */
+typedef enum {
+    O2N_CONSOLE_AUTO = 0,     /* the console's own answers */
+    O2N_CONSOLE_HANDHELD = 1, /* handheld at all times, also when docked */
+    O2N_CONSOLE_DOCKED = 2,   /* docked at all times, also in handheld */
+} O2nConsoleMode;
+
+/* The apm performance configurations the runtime can ask for in handheld
+   mode (boot.c), by the system's own names (switchbrew,
+   PerformanceConfiguration). The first is the default: a game.ini without
+   a performance_profile line takes it. */
+typedef struct {
+    uint32_t id;
+    const char *name;
+} O2nPerfProfile;
+#define O2N_PERF_PROFILE_COUNT 4
+extern const O2nPerfProfile o2n_perf_profiles[O2N_PERF_PROFILE_COUNT];
+/* id's index in o2n_perf_profiles, or -1. */
+int o2n_perf_profile_index(uint32_t id);
 
 /* Lazy memory defaults. The heap size is a runtime choice: the reference
    emulator gives Switch 2 titles about 9.5 GiB of heap. */
@@ -459,6 +493,11 @@ typedef struct {
        of waits for the headroom (o2n/gpumap.h). A bad value sets
        mem_bad_line. */
     bool map_quick;
+    /* gpu_map_first = off | on (default off): a GPU map of new lazy memory
+       that must wait for memory holds the game's own maps of lazy memory
+       back until it is made, at most half the time (o2n/gpumap.h). A bad
+       value sets mem_bad_line. */
+    bool map_first;
     /* zram_hot_backoff = off | on (default off): RAM compression keeps a
        chunk the game brings back again out for longer each time, chunk by
        chunk (o2n/zheat.h), instead of letting every hot chunk go again
@@ -495,6 +534,13 @@ typedef struct {
     bool docked_as_handheld;
     bool diag_ui_bisect; /* Per-game only. Requires diagnostics. */
     uint32_t clocks_bad_line;
+    bool legacy_clock_set, profile_explicit;
+    /* performance_profile = 0x<configuration>: one of o2n_perf_profiles,
+       the default of the game's Performance profile row (O2nConfig
+       perf_profile); the first of them without the line. Another value
+       keeps that and sets perf_profile_bad_line. */
+    uint32_t perf_profile;
+    uint32_t perf_profile_bad_line;
     /* RomFS paths left out of the served image (romfs_hide lines), for files
        the console has no way to use (e.g. movies without a decoder for their
        codec): the game finds them missing and takes its own path for that.
@@ -504,6 +550,16 @@ typedef struct {
     char romfs_hide[O2N_ROMFS_HIDE_MAX][O2N_ROMFS_HIDE_LEN];
     uint32_t romfs_hide_count;
     uint32_t romfs_hide_bad_line;
+    /* ExeFS modules left out of the load (exefs_hide lines): a subsdk the
+       game links but never calls on this console, such as a Vulkan or
+       OpenGL driver when the profile turns the game to NVN. Its code takes
+       no memory and no place in the module layout; an import only it
+       defines stays unbound, and the game stops if it ever calls one. Only
+       subsdk0..subsdk9; anything else, a repeat or an excess line sets
+       exefs_hide_bad_line (1-based) and the boot refuses. */
+    char exefs_hide[O2N_EXEFS_HIDE_MAX][12];
+    uint32_t exefs_hide_count;
+    uint32_t exefs_hide_bad_line;
     /* The language the game is told it is to use (IApplicationFunctions
        21, GetDesiredLanguage), in place of the console's: a language code
        such as "en-US". Empty: the console's answer. An invalid value sets
@@ -756,6 +812,23 @@ typedef struct {
        readback_bad_line; the boot refuses. */
     uint32_t readback;
     uint32_t readback_bad_line;
+    /* gpu_copy_check = on | off (default off): each buffer-to-texture
+       copy's source is checked from the game's record to the GPU's read. A
+       bad value sets copy_check_bad_line; the boot refuses. */
+    uint32_t copy_check;
+    uint32_t copy_check_bad_line;
+    /* gpu_frame_wait = off | count | on (0, 1, 2; default off): whether a
+       present returns to the game only once the GPU has finished the work
+       before the game's previous present (count: only counted). A bad value
+       sets frame_wait_bad_line; the boot refuses. */
+    uint32_t frame_wait;
+    uint32_t frame_wait_bad_line;
+    /* gpu_block_reuse = on | off (default off): the GPU memory blocks of a
+       finalized pool are kept, and a pool made again over the same memory
+       gets them back (o2n/blockkeep.h). A bad value sets
+       block_reuse_bad_line; the boot refuses. */
+    uint32_t block_reuse;
+    uint32_t block_reuse_bad_line;
     /* gpu_passthrough_test = on | off (default off): the boot GPU bench
        runs and tests a hardware pass-through geometry shader. A bad value
        sets passthrough_test_bad_line; the boot refuses. */
@@ -934,6 +1007,10 @@ typedef struct {
        run that upscaler there instead (nvn_dk.c scene_stretch). A bad line
        sets option_bad_line. */
     bool scene_upscale;
+    /* scene_upscale = window: as on, and the game's own filtered copy of its
+       picture into its window (nvn_dk.c window_stretch) is taken too, by
+       the upscaler and by scene_fxaa. */
+    bool window_copy;
     /* upscale_always = on: the game draws its scene below the picture and
        upscales it at every render size, the full one too. The picture is
        the render size whatever the upscaling choice (o2n_scene_choice): the
@@ -945,6 +1022,31 @@ typedef struct {
     bool scene_aa[O2N_AA_COUNT];
     uint32_t scene_aa_opt[O2N_AA_COUNT];
     uint32_t scene_aa_bad_line;
+    /* caller_priority = current | own (own): the priority a game thread
+       gets back after a wait for the graphics service thread, during which
+       it runs a step higher (gfx.c boost_caller). own: the one the game gave
+       it, and a low thread waits one step above the game's main thread.
+       current: the one it ran at when the wait began, also when that was
+       another thread's (priority inheritance), which then stays for good.
+       An invalid line sets caller_prio_bad_line; the boot refuses. */
+    uint32_t caller_prio_own;
+    uint32_t caller_prio_bad_line;
+    /* spin_sleep = on | off (on): whether a game thread that only waits for
+       a compare-and-swap to work sleeps between its tries (o2n/spinsleep.h).
+       An invalid line sets spin_sleep_bad_line; the boot refuses. */
+    uint32_t spin_sleep;
+    uint32_t spin_sleep_bad_line;
+    /* heap_free: what the game's heaps free is given back (o2n/heapfree.h)
+       through the function of the game's heap library that puts a block on a
+       heap's list of free blocks. Without a line the runtime looks for that
+       function; <module>+0x<offset> 0x<first word> [note] names it instead;
+       off: neither, and nothing the game frees in large blocks goes back
+       (o2n/freedrop.h). An invalid or second line, or one in a module the
+       game loads while it runs, sets heap_free_bad_line; the boot refuses. */
+    O2nPatch heap_free;
+    bool has_heap_free;
+    bool heap_free_off;
+    uint32_t heap_free_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */

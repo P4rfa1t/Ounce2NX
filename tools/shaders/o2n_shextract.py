@@ -1,6 +1,6 @@
 """Finds every NVN2 shader in a Switch 2 dump: the first step of a shader pack.
 
-usage: o2n_shextract.py [-j N] [--nro <file>]... [--ue-aes-key-file FILE]
+usage: o2n_shextract.py [-j N] [--nro <file>]... [--romfs <label>=<dir>]... [--ue-aes-key-file FILE]
                        [--ue-local-ini FILE]
                        <exefs dir> <romfs dir> <out dir>
        o2n_shextract.py [-j N] --nup FILE [--keys FILE] [<exefs dir>] <out dir>
@@ -11,7 +11,9 @@ extraction for incremental builds. Keep both directories outside the repository.
 
 Every <build ID>.nro in the modules folder next to <exefs dir> (where
 scripts/sdftp.py pull-modules puts the modules the runtime saved on the
-console) is read as if given with --nro.
+console) is read as if given with --nro. --romfs adds another RomFS read
+like <romfs dir>, a DLC's: its files are named <label>:/<path> (a label of
+letters, digits, _ and -); files a dump tool adds (.listing) are left out.
 
 Writes into <out dir>:
   parts/<n>.bin  the shaders found in one file or batch (omitted if empty):
@@ -2128,6 +2130,7 @@ def scan_one(path, label, size, found, key_file=None):
 
 
 MODULE_DIR = "modules"  # include/o2n/config.h O2N_MODULE_DIR
+DUMP_TOOL_FILES = (".listing",)  # no game files (tools/host/o2n_nup.py ARTIFACTS)
 
 
 def saved_modules(beside, given):
@@ -2390,9 +2393,9 @@ def main():
         except (ValueError, OSError) as exc:
             sys.exit("o2n_shextract: %s" % exc)
     jobs_n = os.cpu_count() or 4
-    nros = []
+    nros, extra = [], {}
     archive = keys_path = key_file = local_ini = None
-    while len(args) >= 2 and args[0] in ("-j", "--nup", "--keys", "--nro", "--ue-local-ini", "--ue-aes-key-file"):
+    while len(args) >= 2 and args[0] in ("-j", "--nup", "--keys", "--nro", "--ue-local-ini", "--ue-aes-key-file", "--romfs"):
         if args[0] == "-j":
             try:
                 jobs_n = int(args[1])
@@ -2408,6 +2411,13 @@ def main():
             nros.append(args[1])
         elif args[0] == "--ue-local-ini":
             local_ini = args[1]
+        elif args[0] == "--romfs":
+            label, eq, d = args[1].partition("=")
+            if not eq or not re.fullmatch(r"[A-Za-z0-9_-]+", label) or label in extra:
+                sys.exit("o2n_shextract: --romfs takes <label>=<dir>, each label once")
+            if not os.path.isdir(d):
+                sys.exit("o2n_shextract: no folder %s" % d)
+            extra[label] = d
         else:
             key_file = args[1]
         args = args[2:]
@@ -2452,6 +2462,12 @@ def main():
                        for name, size in reader.iter_files())
     else:
         files = romfs_files(romfs, report_progress=True)
+    files = [(path, name, size) for path, name, size in files
+             if os.path.basename(path) not in DUMP_TOOL_FILES]
+    for label, d in sorted(extra.items()):
+        files.extend((path, label + ":" + name.replace(os.sep, "/"), size)
+                     for path, name, size in romfs_files(d)
+                     if os.path.basename(path) not in DUMP_TOOL_FILES)
     print("o2n_shextract: listed %d RomFS files in %.2f s" %
           (len(files), time.monotonic() - start), flush=True)
     jobs = [ScanJob(main_nso, "main", 0, 0)] if exefs or isinstance(main_nso, _VirtualPath) else []

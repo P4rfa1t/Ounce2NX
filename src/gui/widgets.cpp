@@ -9,9 +9,7 @@ namespace o2n::gui
 {
 using ui::tr;
 using ui::trf;
-namespace
-{
-std::string mb(double bytes)
+std::string sizeText(double bytes)
 {
     char t[32];
     if (bytes >= 1e9) {
@@ -25,6 +23,8 @@ std::string mb(double bytes)
     return t;
 }
 
+namespace
+{
 std::string progressPhase(const Progress& p)
 {
     if (p.phase == "extract") {
@@ -80,7 +80,7 @@ std::string progressText(const Task& t, const std::string& fallback)
     if (p.total > 0 || scanning) {
         std::string n;
         if (p.unit == "bytes") {
-            n = trf("gui/progress/amount", mb(p.done), mb(p.total));
+            n = trf("gui/progress/amount", sizeText(p.done), sizeText(p.total));
         } else {
             n = scanning ? trf("gui/progress/count", p.done)
                          : trf("gui/progress/number", p.done, p.total);

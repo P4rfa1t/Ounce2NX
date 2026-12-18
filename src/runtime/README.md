@@ -21,7 +21,7 @@ Everything from the title's start to the game's stop.
 | `zram_fault.c` | Restores compressed heap chunks on faults and before device access |
 | `reclaim.c` | Reclaims zero pages, scans cold chunks and handles urgent backing requests |
 | `zerofill.c` | Zero fills of lazy memory |
-| `romfs_boot.c`, `romfs_io.c` | RomFS from the SD card: image build at boot, reads on game threads |
+| `romfs_boot.c`, `romfs_io.c` | RomFS from the SD card (the game's and each DLC's): image build at boot, reads on game threads |
 | `hook.c`, `hook_asm.s` | Single-pass catalog of requested exports and hook veneers |
 | `gfx.c`, `gfx_service.c` | Graphics hooks (nv, vi) and the graphics service thread |
 | `nvn.c` | NVN entry points on game threads: objects, command buffer recording |

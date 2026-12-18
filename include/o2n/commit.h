@@ -277,6 +277,23 @@ uint64_t o2n_commit_zero_fill(const O2nCommit *c, uint64_t addr, uint64_t size,
    uses the chunk: a write between the steps is lost. */
 uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap);
 
+/* What o2n_commit_drop_range did with the mapped chunks of its range. */
+typedef struct {
+    uint64_t dropped; /* given back */
+    uint64_t kept;    /* left, because want said so */
+    uint64_t refused; /* left, because the kernel did not let their memory go */
+} O2nCommitDrops;
+typedef bool (*O2nCommitWantFn)(void *ctx, uint64_t idx);
+
+/* o2n_commit_drop for every mapped chunk that lies whole in [addr, addr +
+   size), clipped to [base, base + limit), if want(ctx, chunk index) agrees
+   (NULL: all of them). Neighbours go with one unmap, up to 64 at a time; if
+   that is refused, each goes on its own, and only those refused then stay
+   mapped. The same rule: nothing may use the chunks meanwhile. */
+void o2n_commit_drop_range(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommitMapFn unmap,
+                           O2nCommitWantFn want, void *ctx, O2nCommitDrops *out);
+
+
 /* The kernel maps and unmaps memory in pages of this size. */
 #define O2N_COMMIT_PAGE 0x1000u
 

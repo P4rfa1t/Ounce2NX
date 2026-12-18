@@ -206,6 +206,45 @@
     cbnz    w7, 1b
     .endm
 
+    .macro wait_gpu_first
+    /* gpu_map_first (o2n/gpumap.h): while a waiting GPU map's window is
+       open, the thread sleeps 1 ms at a time (each counted) and maps once
+       it has closed: no try of the out-of-memory waits is spent on it. The
+       arguments wait on the stack (an SVC may change x1..x17). */
+.Lhm_hold\@:
+    adrp    x6, g_o2n_gpu_first
+    ldr     x6, [x6, :lo12:g_o2n_gpu_first]
+    cbz     x6, .Lhm_go\@
+    mrs     x7, cntpct_el0
+    cmp     x7, x6
+    b.hs    .Lhm_go\@
+    adrp    x5, g_o2n_gpu_first_held
+    add     x5, x5, :lo12:g_o2n_gpu_first_held
+    atomic_inc x5
+    stp     x0, x1, [sp, #-16]!
+    movz    x0, #0x4240
+    movk    x0, #0xf, lsl #16       /* 1000000 ns */
+    svc     #0x0B                   /* SleepThread */
+    ldp     x0, x1, [sp], #16
+    /* Another thread may have committed this chunk during the hold.
+       Retry through the exception wrapper if it is now marked, so a
+       compressed chunk cannot be repaired as an ordinary zero hole. */
+    load_state x4
+    ldr     x8, [sp, #0x28]
+    ldr     x5, [x4, #C_BITMAP]
+    lsr     x6, x8, #6
+    add     x5, x5, x6, lsl #3
+    ldar    x5, [x5]
+    lsr     x5, x5, x8
+    tbz     x5, #0, .Lhm_hold\@
+    ldp     x9, x10, [sp, #0x30]
+    ldp     x11, x12, [sp, #0x40]
+    ldp     x13, x14, [sp, #0x50]
+    ldr     x15, [sp, #0x60]
+    b       20f
+.Lhm_go\@:
+    .endm
+
     .macro unpin_simd op
     \op     q0, q1, [x4, #(UNPIN_SIMD + 0x0)]
     \op     q2, q3, [x4, #(UNPIN_SIMD + 0x20)]
@@ -499,7 +538,8 @@ __wrap___libnx_exception_entry:
     stp     x15, xzr, [sp, #0x60]   /* 0x68: failed maps of this fault so far */
     mov     x0, x2
     mov     x1, x3
-16: svc     #0x2C                   /* MapPhysicalMemory(chunk, size) */
+16: wait_gpu_first
+    svc     #0x2C                   /* MapPhysicalMemory(chunk, size) */
     ldp     x9, x10, [sp, #0x30]    /* the SVC return cleared x8..x17 */
     ldp     x11, x12, [sp, #0x40]
     ldp     x13, x14, [sp, #0x50]

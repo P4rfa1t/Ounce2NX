@@ -1,6 +1,14 @@
 # Ounce2NX development handoff
 
-Snapshot as of 2026-12-17. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+Snapshot as of 2026-12-18. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+
+## December 18 upstream v0.1.6 integration
+
+The pre-merge snapshot is `7d917bf` on `backup/local-before-v0.1.6`. Upstream `d42c9c4` adds DLC images, versioned Pokopia profiles, experimental Mewgenics support and scheduling options. The merge retains the fork’s asynchronous card reader, freeze reports, PACGA and partitioned rewrite cache. Heap-free batches skip compressed and busy chunks. The fork’s lazy heap still declines alias mode. The GPU-first window applies to ordinary new lazy faults. Pinned faults retain the fork’s separate restore path.
+
+Offline checks covered 258 Python tests, 36 C11 programs, 31 cave sources, both Windows UIs, Switch Settings, the game runtime and its link map, translations and translator self-tests. The candidate UAM patch produced the same patched source tree as the fork patch, so the existing `6cb043dd33bf0018` compiler ID stays valid.
+
+No merged build has run on hardware yet. Check DLC reads alongside the base image, GPU block reuse and memory pressure in Mewgenics, then compare FE and P3R against the December 17 logs. The earlier ZIPs remain pre-merge builds.
 
 ## December 17 follow-up 8a2f4271
 

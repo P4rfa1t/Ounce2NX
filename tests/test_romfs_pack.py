@@ -187,7 +187,8 @@ class RomfsPackTests(unittest.TestCase):
         card.mkdirs(dest + "/romfs")
         with redirect_stdout(StringIO()), patch.multiple(
                 engine, games_dir=lambda: str(profile.parent), work_root=lambda: str(self.out),
-                game_info=lambda folder: {}, copy_now=lambda info, folder: {"romfs": str(self.romfs)},
+                game_info=lambda folder: {"several_versions": False},
+                copy_now=lambda info, folder: {"romfs": str(self.romfs)},
                 refuse_wrong_dump=lambda info: None, title_icon=lambda info: None,
                 with_card=lambda via, fn: fn(sdftp, card)), \
                 patch.object(sdftp, "push_settings_app"):
@@ -196,10 +197,11 @@ class RomfsPackTests(unittest.TestCase):
             record = engine.read_copied("sample")["romfs"]
             self.assertEqual(record["image_id"], manifest.id)
             self.assertEqual(record["version"], 9)
-            self.assertEqual(engine.reconcile_copied(sdftp, card, ["sample"]), {})
+            self.assertEqual(engine.reconcile_copied(sdftp, card, ["sample"]), ({}, {}))
             chunk = image + "/" + next(manifest.chunks())[0]
             self.assertTrue(card.remove(chunk))
-            self.assertEqual(engine.reconcile_copied(sdftp, card, ["sample"]), {"sample": ["romfs"]})
+            self.assertEqual(engine.reconcile_copied(sdftp, card, ["sample"]),
+                             ({"sample": ["romfs"]}, {}))
             self.assertNotIn("romfs", engine.read_copied("sample"))
 
 

@@ -65,11 +65,19 @@ constexpr float BUTTON_WIDTH      = 192;
 constexpr float BUTTON_WIDTH_WIDE = 2 * BUTTON_WIDTH + gap::s;
 // Every choice in a row of options (Segmented) is this wide; a row with a
 // label that does not fit has all its choices one wider size, a button's
-// width.
+// width. A label too long for that is cut short: a row never leaves the
+// grid.
 constexpr float TAB_WIDTH      = 120;
 constexpr float TAB_WIDTH_WIDE = BUTTON_WIDTH;
+// A text field: one choice wide (a number), or three (an address, a name),
+// so its edges line up with a row of three choices above or below.
+constexpr float FIELD_WIDTH_SMALL = TAB_WIDTH;
+constexpr float FIELD_WIDTH       = 3 * TAB_WIDTH + 2 * gap::s;
 // One line of body text.
 constexpr float LINE_HEIGHT = 20;
+// A tick box (Check): its square, and where its label starts.
+constexpr float CHECK_SIZE   = 18;
+constexpr float CHECK_INDENT = CHECK_SIZE + gap::s + 2;
 
 // Once, after the window exists: the fonts, the window sizing, the keyboard
 // and pointer handling.
@@ -362,14 +370,25 @@ class ProgressBar : public brls::View
     float fraction = 0;
 };
 
-// Two to four choices side by side; one is chosen.
+// How a Segmented lays out its choices.
+enum class Layout
+{
+    Row,     // side by side
+    Stacked, // one under the other, as wide as two buttons
+};
+
+// Choices of which one is chosen. In a row, every choice is TAB_WIDTH or
+// TAB_WIDTH_WIDE, and the row spans whole columns of that width (gap::s
+// apart), so it lines up with the controls above and below.
 class Segmented : public brls::Box
 {
   public:
     Segmented(const std::vector<std::string>& labels, int chosen,
-              std::function<void(int)> onChange);
+              std::function<void(int)> onChange, Layout layout = Layout::Row);
     void setChosen(int i);
     void setEnabled(bool on);
+    void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
+              brls::FrameContext* ctx) override;
 
   private:
     std::vector<Button*> buttons;
@@ -390,9 +409,11 @@ void add(brls::Box* box, brls::View* v, float before = 0);
 // inside (null: to the parking view, setParkingFocus).
 void clear(brls::Box* box, brls::View* keep = nullptr);
 
-// How wide a page's content gets at most; a wider window gets margins, the
-// same on both sides (the content stays centred).
-constexpr float PAGE_MAX_WIDTH = 1400;
+// How wide a page's content gets at most, its header too: a step's icon,
+// buttons and states stay near their text. A wider window gets margins, the
+// same on both sides (the content stays centred), so the header's title and
+// actions stay in the same place on every page.
+constexpr float PAGE_MAX_WIDTH = 880;
 
 // A page: a header that stays (title, actions) above the part that
 // scrolls. Both keep the same left edge and width on every page.
@@ -404,9 +425,7 @@ struct Page
     brls::ScrollingFrame* scroller;
 };
 // stickToEnd: opens at the end and follows what is added there (a log).
-// maxWidth: a page of one narrow column (a game's steps) is that wide at
-// most, its header too, so it stays centred under the header.
-Page page(bool stickToEnd = false, float maxWidth = PAGE_MAX_WIDTH);
+Page page(bool stickToEnd = false);
 
 // The header's line: an optional back button, the title, the actions at
 // the right; with a meta line under it, that line keeps its height from
@@ -420,25 +439,6 @@ struct PageHead
 };
 PageHead pageHead(brls::Box* header, const std::string& title, bool withMeta = false,
                   std::function<void()> back = {}, const std::string& backTip = "");
-
-// Two columns side by side once the box is at least `breakpoint` wide;
-// below that the side column goes under the main one, `stackGap` below
-// it. The side column is `sideWidth` wide, or as wide as the main one
-// with 0.
-class Columns : public brls::Box
-{
-  public:
-    Columns(float breakpoint, float sideWidth = 0, float stackGap = 24);
-    brls::Box* main;
-    brls::Box* side;
-    void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
-              brls::FrameContext* ctx) override;
-
-  private:
-    void arrange(bool wide);
-    float breakpoint, sideWidth, stackGap;
-    int wide = -1;
-};
 
 // Views on top of each other, one shown at a time. The box is as tall as
 // the first one (add the tallest first), so switching between them never

@@ -17,7 +17,7 @@ FRONT       ?= game
 INCLUDES    := ../include
 DATA        :=
 APP_AUTHOR  := Ounce2NX contributors
-APP_VERSION := 0.1.5
+APP_VERSION := 0.1.6
 NO_ICON     := 1
 
 ifeq ($(FRONT),game)
@@ -187,8 +187,8 @@ rewrite_plan.o: private CFLAGS += -DO2N_PLAN_RULES=\"$(shell cd $(TOPDIR)/../src
 # helpers they call) must not touch SIMD/FP registers or call newlib. The RomFS
 # builder in romfs.o calls newlib, but only on the launcher thread at boot;
 # its span lookup runs on game threads.
-GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o \
-                    zram.o heapalias.o pinfault.o \
+GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o dlc.o spinsleep.o spinlook.o \
+                    heapfree.o freedrop.o freekeep.o zram.o heapalias.o pinfault.o \
                     commit.o giveback.o zram_pool.o zram_fault.o codec.o nvn_cmd.o s2only.o \
                     gamelog.o zerofill.o pacga.o video_mem.o
 # Rebuild existing checkouts where the raw decoder previously allowed SIMD.

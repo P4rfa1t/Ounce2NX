@@ -155,6 +155,13 @@ uint32_t o2n_steps_next(O2nSteps *s, uint64_t took_us)
     return k;
 }
 
+uint64_t o2n_sgt_rest(uint64_t took_us, uint64_t gpu_us, uint64_t setup_us, uint64_t budget_us)
+{
+    uint64_t rest = took_us > gpu_us ? took_us - gpu_us : 0;
+    rest = rest > setup_us ? rest - setup_us : 0;
+    return rest > budget_us / 2 ? budget_us / 2 : rest;
+}
+
 int o2n_sgt_step(O2nSgtCount *c, uint64_t ns, uint64_t over, uint64_t under, uint32_t over_n,
                  uint32_t under_n)
 {

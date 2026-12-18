@@ -147,6 +147,8 @@ void o2n_gfx_set_caller_priority(bool own)
     g_own_prio = own;
 }
 
+/* The highest priority number a caller waits at with caller_priority = own:
+   one step above the game's main thread. */
 static int32_t wait_floor(void)
 {
     return g_o2n_gate.main_prio > 1 ? g_o2n_gate.main_prio - 1 : INT32_MAX;
@@ -390,7 +392,10 @@ enum {
     H_VI_VSYNC_EVENT,
     H_VI_LATEST_FRAME,
     H_VI_FRAME_HISTORY,
+    H_VI_CREATE_LAYER_SIZE,
+    H_VI_CREATE_LAYER_SETTINGS,
     H_CHAT_GSV_INITIALIZE,
+    H_IMPLEMENTED,
     H_OUTPUT_ERROR = O2N_HOOK_TABLE_MAX - 3,
     H_OUTPUT_STATS,
     H_OUTPUT_GAIN,
@@ -925,9 +930,10 @@ static void hk_vi_close_display(void *display)
     O2N_INFO("nn::vi::CloseDisplay");
 }
 
-static uint32_t hk_vi_create_layer(void **out, void *display)
+/* The game's layer, the application's Switch 1 layer, for every CreateLayer
+   overload: one at a time. from names the overload in the log. */
+static uint32_t create_layer(void **out, void *display, const char *from)
 {
-    FIRST_CALL(H_VI_CREATE_LAYER);
     if (!out || display != &g_display) {
         return RC_BAD_INPUT;
     }
@@ -937,18 +943,48 @@ static uint32_t hk_vi_create_layer(void **out, void *display)
     bool expected = false;
     if (!__atomic_compare_exchange_n(&g_layer_taken, &expected, true, false, __ATOMIC_ACQ_REL,
                                      __ATOMIC_ACQUIRE)) {
-        O2N_ERR("nn::vi::CreateLayer: a second layer; the runtime has one (the application's)");
+        O2N_ERR("%s: a second layer; the runtime has one (the application's)", from);
         return RC_ONE_LAYER;
     }
     o2n_vi_publish(&g_history, 0, 0);
-    uint32_t rc = open_layer("nn::vi::CreateLayer");
+    uint32_t rc = open_layer(from);
     if (rc) {
         __atomic_store_n(&g_layer_taken, false, __ATOMIC_RELEASE);
         return rc;
     }
-    O2N_INFO("nn::vi::CreateLayer: the application's Switch 1 layer");
+    O2N_INFO("%s: the application's Switch 1 layer", from);
     *out = &g_layer;
     return 0;
+}
+
+static uint32_t hk_vi_create_layer(void **out, void *display)
+{
+    FIRST_CALL(H_VI_CREATE_LAYER);
+    return create_layer(out, display, "nn::vi::CreateLayer");
+}
+
+/* nn::vi::CreateLayer(Layer**, Display*, int, int): a layer for buffers of
+   that size (SDL's window). The Switch 2 SDK's own code checks the display
+   against its own, so the runtime's display fails there. The Switch 1
+   layer keeps the runtime's size; the game draws into its own window
+   textures, which NVN's window takes. */
+static uint32_t hk_vi_create_layer_size(void **out, void *display, int width, int height)
+{
+    FIRST_CALL(H_VI_CREATE_LAYER_SIZE);
+    O2N_INFO("nn::vi::CreateLayer: asked for %dx%d", width, height);
+    return create_layer(out, display, "nn::vi::CreateLayer (with a size)");
+}
+
+/* nn::vi::CreateLayer(Layer**, Display*, const LayerCreationSettings*): as
+   above, with the size and flags in a settings block. */
+static uint32_t hk_vi_create_layer_settings(void **out, void *display, const uint32_t *settings)
+{
+    FIRST_CALL(H_VI_CREATE_LAYER_SETTINGS);
+    if (settings) {
+        O2N_INFO("nn::vi::CreateLayer: settings 0x%x 0x%x 0x%x", settings[0], settings[1],
+                 settings[2]);
+    }
+    return create_layer(out, display, "nn::vi::CreateLayer (with settings)");
 }
 
 static void hk_vi_destroy_layer(void *layer)
@@ -1230,6 +1266,12 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     [H_VI_FRAME_HISTORY] = {"_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE",
                             FN(hk_vi_frame_history)},
 
+    [H_VI_CREATE_LAYER_SIZE] = {"_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEii",
+                                FN(hk_vi_create_layer_size)},
+    [H_VI_CREATE_LAYER_SETTINGS] = {"_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEPKNS0_21"
+                                    "LayerCreationSettingsE",
+                                    FN(hk_vi_create_layer_settings)},
+
     [H_CHAT_GSV_INITIALIZE] = {"_ZN2nn4chat3gsv10InitializeEv", FN(o2n_s2_chat_gsv_initialize)},
     {"_ZN2nn4chat3gsv18OpenVirtualDisplayEPNS1_18VirtualDisplayTypeEPKc",
      FN(o2n_s2_chat_display_open)},
@@ -1316,6 +1358,21 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
      FN(o2n_s2_nmouse_config)},
     {"_ZN2nn3hid33SetNmouseButtonConfigJoyRightJcmsERKNS0_30NmouseButtonConfigJoyRightJcmsE",
      FN(o2n_s2_nmouse_config)},
+    {"_ZN2nn3hid34SetNmouseButtonConfigStandardMouseERKNS0_31NmouseButtonConfigStandardMouseE",
+     FN(o2n_s2_nmouse_config)},
+    {"_ZN2nn3hid16InitializeNmouseEPvmiiNS0_17NmousePointerTypeE",
+     FN(o2n_s2_nmouse_initialize_type)},
+    {"_ZN2nn3hid22SetNmousePointerRangesEii", FN(o2n_s2_nmouse_set_ranges)},
+    {"_ZN2nn3hid22GetNmousePointerRangesEPiS1_", FN(o2n_s2_nmouse_get_ranges)},
+    {"_ZN2nn3hid21RestrictNmousePointerEffff", FN(o2n_s2_nmouse_restrict)},
+    {"_ZN2nn3hid28SetNmousePointerMovementAreaEiiii", FN(o2n_s2_nmouse_area)},
+    {"_ZN2nn3hid28GetStandardMouseNmouseHandleEPNS0_12NmouseHandleE",
+     FN(o2n_s2_nmouse_standard)},
+    {"_ZN2nn3hid13GetNpadIdTypeEPjNS0_12NmouseHandleE", FN(o2n_s2_nmouse_npad_id)},
+    {"_ZN2nn3hid14GetNmouseStateEPNS0_11NmouseStateENS0_12NmouseHandleE",
+     FN(o2n_s2_nmouse_state)},
+    {"_ZN2nn3hid19EnableNmousePointerENS0_12NmouseHandleEb", FN(o2n_s2_nmouse_enable)},
+    {"_ZN2nn3hid24SetNmousePointerPositionENS0_12NmouseHandleEii", FN(o2n_s2_nmouse_position)},
     /* Sends Switch 2 IGeneralService command 101, which Switch 1 nifm lacks
        (s2only.c); GetCurrentProxySetting calls it. */
     {"_ZN2nn4nifm24GetCurrentNetworkProfileEPNS0_20NetworkProfileDataV2E",

@@ -17,8 +17,10 @@ struct Task
     bool running = false;
     bool ran = false;  // has finished at least once
     bool ok = false;   // the last run succeeded
+    unsigned long long started = 0;  // order of the last start, on the count of `finished`
     unsigned long long finished = 0; // order of the last ends, across tasks
     Progress progress;
+    unsigned long long answered = 0; // `started` of the run that gave `result`
     bool stopAsked = false; // Stop was pressed: its end is no failure
     std::string code;  // the last failure ("stopped" after a Stop)
     std::string error;

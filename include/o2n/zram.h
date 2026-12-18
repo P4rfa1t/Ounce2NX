@@ -342,6 +342,7 @@ static inline bool o2n_lzram_heap_ready(uint64_t limit)
 }
 
 #define O2N_LZRAM_STORE_SIZE (32ull << 20)
+void o2n_lzram_back_totals(uint64_t *n, uint64_t *ns);
 void o2n_lzram_set_hot_backoff(bool on);
 void o2n_lzram_configure(bool heap, bool gpu, bool backoff);
 bool o2n_lzram_requested(void);

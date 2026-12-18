@@ -70,6 +70,8 @@ Your own paths, never committed. Copy `games/local.ini.template` to
 | `ue_aes_key_file` | optional file for Unreal PAK and IoStore shader extraction, absolute or relative to `local.ini` |
 | `handheld_clocks` | `retail` (default), `memory_1600` or `system` |
 | `movie_size`, `movie_fps` | from older desktop apps, no longer read |
+| `dlc` | a folder with the game's DLC, when they are not in `dlc/` of the dump folder |
+| `dlc_off` | the IDs of the DLC not to copy, separated by spaces |
 
 The dump must be the update the profile is made for. Its modules are
 compared with the profile's `module_id` lines, and another update is
@@ -122,7 +124,7 @@ new title needed). A key `sdftp.py` does not know stops the write, so none
 is left out:
 
 - memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`;
-- settings defaults: `render`, `dynamic_floor` and
+- settings defaults: `performance_profile`, `render`, `dynamic_floor` and
   `texture_size = full | 2048 | 1024 | 512 | 256`. Dynamic resolution and the
   FPS limit have runtime defaults and can be set in the player's
   `settings.ini`. The upscaler comes from the default option in the
@@ -331,6 +333,23 @@ scene_fxaa_console = @aa:fxaa_console on
 If multiple lines are active, SMAA 1x wins, followed by SMAA 1x Fast, FXAA Quality and
 FXAA 3.11 Console. If the game has an
 anti-aliasing pass of its own, patch it off for those choices.
+
+## Thread priorities after a graphics wait
+
+Over a long session, a game's background threads could end up with a higher
+priority than the game gave them, as high as the threads that draw each
+frame. They then took CPU time from that work, and frames got slower. So
+after a thread waits for the runtime's graphics helper, the runtime now
+gives it back the priority the game gave it. While a background thread uses
+the helper, it runs just above the game's main thread, so the main thread
+never waits behind it.
+
+If a game runs worse with this, this line in its profile brings back the
+old behaviour:
+
+```
+caller_priority = current
+```
 
 ## Several updates
 

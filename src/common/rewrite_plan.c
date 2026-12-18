@@ -29,6 +29,8 @@ void o2n_plan_key_init(O2nPlanKey *key, const O2nArenaLayout *l,
     HASH(&sha, rules);
     HASH(&sha, abi);
     HASH(&sha, opt->scale_ticks);
+    bool spin = opt->spin_entry != 0;
+    HASH(&sha, spin);
     o2n_sha256_final(&sha, key->rewriter);
     o2n_sha256_init(&sha);
     o2n_sha256_init(&layout);

@@ -1,5 +1,6 @@
 #include "o2n/rewrite.h"
 
+#include "o2n/spinsleep.h"
 #include "o2n/util.h"
 
 /* --- encodings ----------------------------------------------------------- */
@@ -91,6 +92,11 @@ static uint32_t e_ldr_off(unsigned rt, int off)
 static uint32_t e_str_off(unsigned rt, int off)
 {
     return 0xF9000000u | ((uint32_t)(off / 8) << 10) | (REG_SP << 5) | rt;
+}
+
+static uint32_t e_stur(unsigned rt, int off)
+{
+    return 0xF8000000u | (((uint32_t)off & 0x1FFu) << 12) | (REG_SP << 5) | rt;
 }
 
 static uint32_t e_ldr_post(unsigned rt, int off)
@@ -230,6 +236,13 @@ uint32_t o2n_rewrite_inplace(uint32_t i)
         unsigned rn = (i >> 5) & 31;
         return ((i >> 21) & 1 ? 0xD63F0000u : 0xD61F0000u) | (rn << 5);
     }
+    if ((i & 0xFFE0FC00u) == 0x9AC03000u) {
+        /* PACGA's code is data the SDK stores beside saved registers
+           (setjmp, fiber contexts) and compares with a code made again from
+           the same registers later. Every code zero keeps each such pair
+           equal. */
+        return 0xD2800000u | (i & 31);
+    }
     if (is_lse_amo(i)) { /* LDAPR{,B,H} -> LDAR{,B,H} */
         unsigned sz = i >> 30, rn = (i >> 5) & 31, rt = i & 31;
         return 0x08DFFC00u | (sz << 30) | (rn << 5) | rt;
@@ -286,6 +299,16 @@ static void put_call_literal(Asm *a, unsigned rt, uint64_t literal)
     int64_t d = (int64_t)(literal - pc(a));
     put(a, 0x58000000u | (((uint32_t)(d / 4) & 0x7FFFFu) << 5) | rt);
     put(a, 0xD63F0000u | (rt << 5));
+}
+
+static bool put_bl(Asm *a, uint64_t target)
+{
+    int64_t d = (int64_t)(target - pc(a));
+    if (!branch_ok(d, 25)) {
+        return false;
+    }
+    put(a, 0x94000000u | ((uint32_t)(d >> 2) & 0x3FFFFFFu));
+    return true;
 }
 
 static void put_cbnz_w(Asm *a, unsigned rt, uint64_t target)
@@ -425,7 +448,63 @@ static bool emit_lse_amo(Asm *a, uint32_t i, uint64_t ret)
     return put_b(a, ret);
 }
 
-static bool emit_cas(Asm *a, uint32_t i, uint64_t ret)
+/* The counter of a module's failed CAS tries (o2n/spinsleep.h). A stub calls
+ * it after a try that failed, with its return address in x30 and, at the
+ * stack pointer, the game's x30, the address and the value found. The
+ * counter's state (O2nSpinState) lies below the stack pointer: nothing
+ * there is the game's (AAPCS64 has no red zone), a call the game makes
+ * between two tries overwrites it, and then the count starts again. */
+static const uint32_t k_spin_count[] = {
+    0xA9BE07E0u, /*     stp   x0, x1, [sp, #-32]! */
+    0xA9010FE2u, /*     stp   x2, x3, [sp, #16] */
+    0xA94287E0u, /*     ldp   x0, x1, [sp, #40]    the address, the value found */
+    0xA97E0FE2u, /*     ldp   x2, x3, [sp, #-32]   the last failed try's */
+    0xEB02001Fu, /*     cmp   x0, x2 */
+    0xFA430020u, /*     ccmp  x1, x3, #0, eq */
+    0xF85F03E2u, /*     ldur  x2, [sp, #-16]       the tries before it */
+    0x9A8217E2u, /*     csinc x2, xzr, x2, ne      one more, or none */
+    0xA93E07E0u, /*     stp   x0, x1, [sp, #-32] */
+    0xF81F03E2u, /*     stur  x2, [sp, #-16] */
+    0xB40000A2u, /*     cbz   x2, 1f */
+    0xF2401C5Fu, /*     tst   x2, #O2N_SPIN_TRIES - 1 */
+    0x54000061u, /*     b.ne  1f */
+    0x58FFFE23u, /*     ldr   x3, the literal before the counter */
+    0xD61F0060u, /*     br    x3                   o2n_spin_entry */
+    0xA9410FE2u, /* 1:  ldp   x2, x3, [sp, #16] */
+    0xA8C207E0u, /*     ldp   x0, x1, [sp], #32 */
+    0xD65F03C0u, /*     ret */
+};
+#define SPIN_LIT_WORDS 2u
+_Static_assert(O2N_SPIN_TRIES == 256, "the tst above");
+_Static_assert(O2N_ARRAY_SIZE(k_spin_count) + SPIN_LIT_WORDS + 1 == O2N_REWRITE_SPIN_WORDS,
+               "the counter, its literal and the literal's alignment");
+
+/* A stub's call of it: the 32 bytes pushed, and from the stub's stack pointer
+ * the place of O2nSpinState.tries. */
+#define SPIN_CALL 32
+#define SPIN_TRIES_AT (-SPIN_CALL - 32 - (int)sizeof(O2nSpinState) +                             \
+                       (int)offsetof(O2nSpinState, tries))
+
+uint64_t o2n_rewrite_spin_count(uint64_t addr, const O2nRewriteOptions *opt, uint32_t *out,
+                                size_t cap, size_t *used)
+{
+    Asm a = {out, cap, 0, addr, false};
+    if (pc(&a) & 7) {
+        put(&a, A64_UDF);
+    }
+    put(&a, (uint32_t)opt->spin_entry);
+    put(&a, (uint32_t)(opt->spin_entry >> 32));
+    uint64_t at = pc(&a);
+    for (size_t k = 0; k < O2N_ARRAY_SIZE(k_spin_count); k++) {
+        put(&a, k_spin_count[k]);
+    }
+    *used = a.n;
+    return a.overflow ? 0 : at;
+}
+
+/* spin: the module's counter of failed tries (0: none). A try that works
+ * clears the count, so the tries counted are of one wait. */
+static bool emit_cas(Asm *a, uint32_t i, uint64_t ret, uint64_t spin)
 {
     unsigned sz = i >> 30, acq = (i >> 22) & 1, rel = (i >> 15) & 1;
     unsigned rs = (i >> 16) & 31, rn = (i >> 5) & 31, rt = i & 31;
@@ -457,10 +536,21 @@ static bool emit_cas(Asm *a, uint32_t i, uint64_t ret)
     put(a, 0); /* b.ne fail, patched below */
     put(a, e_stxr(sz, rel, t_st, rt, t_addr));
     put_cbnz_w(a, t_st, loop);
+    if (spin) {
+        put(a, e_stur(REG_ZR, SPIN_TRIES_AT));
+    }
     uint64_t b_done_at = pc(a);
     put(a, 0); /* b done */
     uint64_t fail = pc(a);
     put(a, A64_CLREX);
+    if (spin) {
+        put(a, e_stp_pre(30, t_addr, -SPIN_CALL));
+        put(a, e_str_off(t_old, 16));
+        if (!put_bl(a, spin)) {
+            return false;
+        }
+        put(a, e_ldr_post(30, SPIN_CALL));
+    }
     uint64_t done = pc(a);
     if (rs != REG_ZR) {
         put(a, e_mov(sf, rs, t_old));
@@ -519,12 +609,12 @@ static bool emit_casp(Asm *a, uint32_t i, uint64_t ret)
     return put_b(a, ret);
 }
 
-static bool emit_lse(Asm *a, uint32_t i, uint64_t ret)
+static bool emit_lse(Asm *a, uint32_t i, uint64_t ret, uint64_t spin)
 {
     if (is_casp(i)) {
         return emit_casp(a, i, ret);
     }
-    return is_cas(i) ? emit_cas(a, i, ret) : emit_lse_amo(a, i, ret);
+    return is_cas(i) ? emit_cas(a, i, ret, spin) : emit_lse_amo(a, i, ret);
 }
 
 static bool emit_tick(Asm *a, uint32_t i, uint64_t ret)
@@ -582,14 +672,14 @@ static bool emit_pacga(Asm *a, uint32_t i, uint64_t ret, uint64_t trampoline)
     return put_b(a, ret);
 }
 
-static size_t stub_words(uint32_t insn, int kind)
+static size_t stub_words(uint32_t insn, int kind, bool spin)
 {
     switch (kind) {
     case O2N_SITE_LSE: {
         /* put counts past capacity, and zero capacity suppresses all writes
            including CAS fixups. Keep the synthetic return in branch range. */
         Asm count = {0};
-        emit_lse(&count, insn, 4);
+        emit_lse(&count, insn, 4, spin ? 4 : 0);
         return count.n;
     }
     case O2N_SITE_SVC:
@@ -608,13 +698,14 @@ static size_t stub_words(uint32_t insn, int kind)
 
 size_t o2n_rewrite_stub_words(uint32_t insn, const O2nRewriteOptions *opt)
 {
-    return stub_words(insn, o2n_rewrite_classify(insn, opt));
+    return stub_words(insn, o2n_rewrite_classify(insn, opt), opt && opt->spin_entry);
 }
 
 void o2n_rewrite_account(O2nRewriteStats *st, uint32_t i, int kind)
 {
     st->sites[kind]++;
-    st->patch_words += stub_words(i, kind);
+    st->cas += kind == O2N_SITE_LSE && is_cas(i);
+    st->patch_words += stub_words(i, kind, false);
     if (kind == O2N_SITE_SVC) {
         unsigned imm = (i >> 5) & 0xFF;
         st->svc_seen[imm / 8] |= (uint8_t)(1u << (imm % 8));
@@ -630,7 +721,7 @@ long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
     bool ok;
     switch (o2n_rewrite_classify(insn, opt)) {
     case O2N_SITE_LSE:
-        ok = emit_lse(&a, insn, ret);
+        ok = emit_lse(&a, insn, ret, opt ? opt->spin_count : 0);
         break;
     case O2N_SITE_TICK:
         ok = emit_tick(&a, insn, ret);
@@ -692,6 +783,18 @@ void o2n_rewrite_collect(const uint32_t *text, size_t words, const O2nRewriteOpt
             collect = NULL;
         }
         o2n_rewrite_account(st, i, kind);
+    }
+    o2n_rewrite_spin_budget(st, opt);
+}
+
+void o2n_rewrite_spin_budget(O2nRewriteStats *st, const O2nRewriteOptions *opt)
+{
+    if (st->cas && opt && opt->spin_entry) {
+        /* Count the additional instructions from the same emitter used
+           for a real CAS. There is one shared counter per module. */
+        const uint32_t cas = 0xc8a07c22u;
+        size_t extra = stub_words(cas, O2N_SITE_LSE, true) - stub_words(cas, O2N_SITE_LSE, false);
+        st->patch_words += O2N_REWRITE_SPIN_WORDS + st->cas * extra;
     }
 }
 
@@ -758,6 +861,23 @@ int o2n_rewrite_planned(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRe
        both directions stay inside the original layout's reach envelope.
        In linear mode the second pass sees ordinary B at converted sites. */
     size_t start_used = t->patch_used;
+    O2nRewriteOptions with;
+    if (opt) {
+        with = *opt;
+        with.spin_count = 0;
+        if (st->cas && opt->spin_entry) {
+            size_t used = 0;
+            with.spin_count = o2n_rewrite_spin_count(t->patch_addr + t->patch_used * 4, opt,
+                                                     t->patch + t->patch_used,
+                                                     t->patch_cap - t->patch_used, &used);
+            if (!with.spin_count) {
+                o2n_snprintf(err, errsz, "patch area full at the counter of failed tries");
+                return -1;
+            }
+            t->patch_used += used;
+        }
+        opt = &with;
+    }
     if ((st->sites[O2N_SITE_LSE] && emit_group(t, opt, true, sites, 0, count, err, errsz)) ||
         emit_group(t, opt, false, sites, 0, count, err, errsz)) {
         return -1;
@@ -776,6 +896,23 @@ int o2n_rewrite_partitioned(O2nRewriteTarget *t, const O2nRewriteOptions *opt,
 {
     const uint64_t reach = 1ull << 27;
     size_t start = t->patch_used;
+    O2nRewriteOptions with;
+    if (opt) {
+        with = *opt;
+        with.spin_count = 0;
+        if (st->cas && opt->spin_entry) {
+            size_t used = 0;
+            with.spin_count = o2n_rewrite_spin_count(t->patch_addr + t->patch_used * 4, opt,
+                                                     t->patch + t->patch_used,
+                                                     t->patch_cap - t->patch_used, &used);
+            if (!with.spin_count) {
+                o2n_snprintf(err, errsz, "patch area full at the counter of failed tries");
+                return -1;
+            }
+            t->patch_used += used;
+        }
+        opt = &with;
+    }
     for (size_t first = 0; first < count;) {
         uint64_t head = t->patch_addr + t->patch_used * 4;
         size_t end = first, words = 0;
@@ -785,7 +922,7 @@ int o2n_rewrite_partitioned(O2nRewriteTarget *t, const O2nRewriteOptions *opt,
             uint32_t insn = t->text[k];
             int kind = sites ? (int)(sites[end] >> O2N_SITE_SHIFT)
                              : o2n_rewrite_classify(insn, opt);
-            size_t n = stub_words(insn, kind);
+            size_t n = stub_words(insn, kind, opt && opt->spin_count);
             if (!n) {
                 continue;
             }
