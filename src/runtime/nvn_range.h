@@ -11,12 +11,19 @@ static inline bool o2n_nvn_copy_format(uint32_t format)
 {
     return format == NVN_FORMAT_RGBA8 || format == NVN_FORMAT_RGBA8_SRGB ||
            format == NVN_FORMAT_R8 || format == NVN_FORMAT_R16F ||
-           format == NVN_FORMAT_DEPTH32F;
+           format == NVN_FORMAT_RGBA16F || format == NVN_FORMAT_DEPTH32F;
 }
 
 static inline bool o2n_nvn_copy_pair(uint32_t src, uint32_t dst, const bool *verified)
 {
     return src == dst && o2n_nvn_copy_format(src) && verified[src];
+}
+
+/* Called after both full-surface checks. Only raw 1:1 RGBA16F was probed. */
+static inline bool o2n_nvn_rgba16f_raw(const NvnCopyRegion *src, const NvnCopyRegion *dst,
+                                       uint32_t flags)
+{
+    return !flags && src->width == dst->width && src->height == dst->height;
 }
 
 /* Only the nearest steps covered by the boot readbacks, on both axes.
@@ -32,8 +39,8 @@ static inline bool o2n_nvn_copy_2d_side(uint32_t format, uint32_t target, uint32
                                         uint32_t layers, uint32_t levels, uint32_t width,
                                         uint32_t height, const NvnCopyRegion *r)
 {
-    return (o2n_nvn_copy_format(format) || format == NVN_FORMAT_RGBA16F ||
-            format == NVN_FORMAT_RG11B10F) && target == NVN_TARGET_2D && samples <= 1 &&
+    return (o2n_nvn_copy_format(format) || format == NVN_FORMAT_RG11B10F) &&
+           target == NVN_TARGET_2D && samples <= 1 &&
            layers == 1 && levels == 1 && !r->x && !r->y && !r->z && r->depth == 1 &&
            r->width > 0 && r->height > 0 && (uint32_t)r->width == width &&
            (uint32_t)r->height == height;
@@ -604,4 +611,16 @@ static inline bool o2n_nvn_range_prefer_tight(uint64_t base, O2nNvnRangeBounds w
     return (cuts.lo < cuts.hi && o2n_nvn_range_overlaps(window, cuts)) ||
            uncommitted(base + window.lo, window.hi - window.lo) >
                uncommitted(base + tight.lo, tight.hi - tight.lo);
+}
+
+/* Expand only a proven ascending run. The caller still verifies residency,
+   aliases, lifetimes, exclusions and pressure for the complete window. */
+static inline uint64_t o2n_nvn_batch_cap(uint64_t cap, uint64_t end, uint64_t off,
+                                         bool same, bool plain)
+{
+    if (!same || !plain || !cap || off < end || off - end > 65536 ||
+        cap >= (1ull << NVN_RANGE_SHIFT)) {
+        return cap;
+    }
+    return cap > (1ull << (NVN_RANGE_SHIFT - 1)) ? 1ull << NVN_RANGE_SHIFT : cap * 2;
 }

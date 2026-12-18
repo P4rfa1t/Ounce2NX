@@ -246,6 +246,25 @@ typedef struct {
     uint64_t lost;         /* draws in sampled frames that got no entry or no mark */
 } O2nDrawTable;
 
+/* Shift a collision one frame forward; never instrument a control frame. */
+#define O2N_DRAW_PERIOD 150u
+static inline bool o2n_dt_due(bool enabled, uint64_t frame, unsigned control_period)
+{
+    if (!enabled || control_period < 2) {
+        return false;
+    }
+    uint64_t phase = frame % O2N_DRAW_PERIOD;
+    return phase == O2N_DRAW_PERIOD / 2 ? frame % control_period != control_period - 1 :
+           phase == O2N_DRAW_PERIOD / 2 + 1 && frame % control_period == 0;
+}
+
+typedef struct {
+    uint64_t key, ticks, draws, invocations;
+} O2nDrawGroup;
+
+/* Inclusive draw times by shader key, NOT independent stage timings. */
+uint32_t o2n_dt_groups(const O2nDrawTable *t, bool vertex, O2nDrawGroup *top, uint32_t cap);
+
 void o2n_dt_init(O2nDrawTable *t);
 
 /* The entry of draws in pass `pass` with these shaders, marked as used in

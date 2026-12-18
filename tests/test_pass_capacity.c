@@ -4,6 +4,25 @@
 
 int main(void)
 {
+    unsigned due = 0;
+    for (unsigned f = 0; f < 2400; f++) {
+        assert(!o2n_dt_due(false, f, 16));
+        if (o2n_dt_due(true, f, 16)) {
+            assert(f % 16 != 15);
+            due++;
+        }
+    }
+    assert(due == 16 && o2n_dt_due(true, 976, 16));
+    static O2nDrawTable dt;
+    dt.e[0] = (O2nDrawEnt){.used=true, .vs=1, .ps=4, .ticks=3, .draws=2};
+    dt.e[1] = (O2nDrawEnt){.used=true, .vs=2, .ps=4, .ticks=5, .draws=1};
+    dt.e[2] = (O2nDrawEnt){.used=true, .vs=1, .ps=5, .ticks=6};
+    dt.e[3] = (O2nDrawEnt){.used=true, .ps=4, .ticks=100}; /* compute */
+    O2nDrawGroup top[2];
+    assert(o2n_dt_groups(&dt, false, top, 2) == 2);
+    assert(top[0].key == 4 && top[0].ticks == 8 && top[0].draws == 3);
+    assert(o2n_dt_groups(&dt, true, top, 1) == 1 && top[0].key == 1 && top[0].ticks == 9);
+    assert(!o2n_dt_groups(&dt, true, NULL, 0));
     static O2nPassTable t;
     uint16_t order[O2N_PT_SHAPES];
     o2n_pt_init(&t);

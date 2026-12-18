@@ -14,6 +14,13 @@ with a few rebuilt modules without the folders it was made from.
 --swap-pack PACK KEY,KEY,... keeps those private replacements in the output
 fix pack across full and incremental builds. Other old entries are discarded.
 
+--push-buffers FILE adds compute push layouts from a profile JSON mapping
+shader keys to [block, count]. These describe address and extent rows at
+the start of the named compute push block.
+
+--tiled-uploads FILE marks the compute copy-batch keys listed in FILE for
+conversion of staged Switch 2 block-linear uploads.
+
 shaders.fix.pack beside a pack belongs to the pack writer: the runtime
 searches it first, so one left from an earlier build would replace newer
 entries. Writing a pack's parts removes it. With --fix-pack and the pack
@@ -91,6 +98,7 @@ DK_STAGE = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4, "cs": 5}
 MAX_TEX, MAX_IMG, MAX_BUF = 32, 8, 16
 TEX_FROM_IMAGE = 0x80  # include/o2n/nvn_pack.h O2N_PACK_TEX_FROM_IMAGE
 PACK_GS_PASSTHROUGH = 0x01  # O2N_PACK_GS_PASSTHROUGH (entry flags)
+PACK_TILED_UPLOAD = 0x02
 # src/runtime/nvn_dk.c: the first queue's scratch per warp is the largest
 # graphics need in the pack (O2nPackHeader.gfx_scratch, include/o2n/nvn_pack.h),
 # aligned, at least the other queues' and at most QUEUE_SCRATCH_CEIL; a compute
@@ -249,7 +257,23 @@ def entry(meta, dksh):
             unresolved(meta, t)
         im.extend((t["binding"] + i, s + i) for i in range(n))
     flags = PACK_GS_PASSTHROUGH if meta.get("gs_passthrough") else 0
-    hdr = struct.pack("<7Bx", st, len(cb), len(tx), len(im), len(sb), flags, len(c2))
+    if meta.get("tiled_upload"):
+        if st != DK_STAGE["cs"] or not {3, 4} <= {bank for _, bank in cb}:
+            raise ValueError("%s: tiled upload needs compute banks 3 and 4"
+                             % meta.get("key", "<unknown>"))
+        flags |= PACK_TILED_UPLOAD
+    push = 0
+    if "push_buffers" in meta:
+        layout = meta["push_buffers"]
+        valid_fields = isinstance(layout, list) and len(layout) == 2 and all(
+            type(field) is int for field in layout
+        )
+        if (not valid_fields or not 0 <= layout[0] < 8 or not 1 <= layout[1] < 16
+                or st != DK_STAGE["cs"] or not any(bank == 24 for _, bank in cb)):
+            raise ValueError("%s: invalid compute push buffer layout" % meta.get("key", "<unknown>"))
+        block, count = layout
+        push = block << 4 | count
+    hdr = struct.pack("<8B", st, len(cb), len(tx), len(im), len(sb), flags, len(c2), push)
     pairs = b"".join(struct.pack("<2B", b, s) for b, s in cb + tx + im + sb)
     body = hdr + pairs + b"".join(struct.pack("<2B2H", *r) for r in c2)
     body += b"\0" * (-len(body) % 8)
@@ -552,7 +576,10 @@ def main():
     base = None
     fix_mode = False
     swaps = {}
-    while args[:1] in (["--part-mib"], ["--base"], ["--fix-pack"], ["--swap-pack"]):
+    push_buffers = {}
+    tiled_uploads = set()
+    while args[:1] in (["--part-mib"], ["--base"], ["--fix-pack"], ["--swap-pack"],
+                       ["--push-buffers"], ["--tiled-uploads"]):
         if args[0] == "--swap-pack":
             if len(args) < 3:
                 sys.exit(__doc__)
@@ -571,6 +598,12 @@ def main():
             break
         if args[0] == "--part-mib":
             part_bytes = int(args[1]) << 20
+        elif args[0] == "--push-buffers":
+            with open(args[1], encoding="utf-8") as f:
+                push_buffers.update(json.load(f))
+        elif args[0] == "--tiled-uploads":
+            with open(args[1], encoding="utf-8") as f:
+                tiled_uploads.update(f.read().split())
         else:
             base = args[1]
         args = args[2:]
@@ -605,6 +638,10 @@ def main():
                     continue
                 meta = json.load(mf)
             meta["key"] = key
+            if key in push_buffers:
+                meta["push_buffers"] = push_buffers[key]
+            if key in tiled_uploads:
+                meta["tiled_upload"] = True
             try:
                 blob, s, drops = entry(meta, d)
             except ValueError as exc:

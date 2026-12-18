@@ -44,6 +44,31 @@ def module(stage, payload=b"code!", scratch=0):
 
 
 class ShaderBuildTests(unittest.TestCase):
+    def test_tiled_upload_pack_flag(self):
+        meta = {"stage": "cs", "tiled_upload": True, "cbufs": [
+            {"binding": 1, "slot": 3}, {"binding": 2, "slot": 4}]}
+        dksh = module("cs")
+        blob, _, _ = sp.entry(meta, dksh)
+        self.assertEqual(blob[5], sp.PACK_TILED_UPLOAD)
+        self.assertEqual(bytes(sp.entry_dksh(blob)), dksh)
+        with self.assertRaisesRegex(ValueError, "needs compute banks 3 and 4"):
+            sp.entry({**meta, "cbufs": meta["cbufs"][:1]}, dksh)
+
+    def test_compute_push_buffer_pack_layout(self):
+        dksh = module("cs")
+        meta = {"stage": "cs", "cbufs": [{"binding": 1, "slot": 24}]}
+        plain, _, _ = sp.entry(meta, dksh)
+        typed, _, _ = sp.entry({**meta, "push_buffers": [1, 6]}, dksh)
+        self.assertEqual(typed[:7], plain[:7])
+        self.assertEqual((plain[7], typed[7]), (0, 0x16))
+        self.assertEqual(typed[8:], plain[8:])
+        self.assertEqual(bytes(sp.entry_dksh(typed)), dksh)
+        for layout in ([8, 1], [1, 0], [1, 16], [1], ["1", 6]):
+            with self.subTest(layout=layout), self.assertRaisesRegex(ValueError, "push buffer layout"):
+                sp.entry({**meta, "push_buffers": layout}, dksh)
+        with self.assertRaisesRegex(ValueError, "push buffer layout"):
+            sp.entry({"stage": "cs", "push_buffers": [1, 6]}, dksh)
+
     def test_storage_descriptors_and_compute_uniform_alias(self):
         for stage, offset, expected in (("vs", 68, 0), ("ps", 384, 15),
                                         ("cs", 184, sp.SBUF_FROM_UBO | 13), ("cs", 196, 0)):

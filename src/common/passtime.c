@@ -527,6 +527,41 @@ void o2n_pt_reset(O2nPassTable *t)
     }
 }
 
+uint32_t o2n_dt_groups(const O2nDrawTable *t, bool vertex, O2nDrawGroup *top, uint32_t cap)
+{
+    /* Run once per reporting window, only for opt-in draw timing. */
+    bool seen[O2N_DT_ENTRIES] = {false};
+    uint32_t n = 0;
+    for (unsigned i = 0; i < O2N_DT_ENTRIES; i++) {
+        const O2nDrawEnt *e = &t->e[i];
+        if (seen[i] || !e->used || !e->vs || !e->ticks || (!vertex && !e->ps)) {
+            continue;
+        }
+        O2nDrawGroup g = {.key = vertex ? e->vs : e->ps};
+        for (unsigned j = i; j < O2N_DT_ENTRIES; j++) {
+            const O2nDrawEnt *d = &t->e[j];
+            if (d->used && d->vs && (vertex ? d->vs : d->ps) == g.key) {
+                seen[j] = true;
+                g.ticks += d->ticks;
+                g.draws += d->draws;
+                g.invocations += d->ctr[vertex ? O2N_DT_CTR_VS : O2N_DT_CTR_FS];
+            }
+        }
+        uint32_t pos = n;
+        while (pos && top[pos - 1].ticks < g.ticks) {
+            if (pos < cap) {
+                top[pos] = top[pos - 1];
+            }
+            pos--;
+        }
+        if (pos < cap) {
+            top[pos] = g;
+            n += n < cap;
+        }
+    }
+    return n;
+}
+
 void o2n_dt_init(O2nDrawTable *t)
 {
     memset(t, 0, sizeof(*t));

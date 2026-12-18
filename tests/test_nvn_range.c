@@ -395,8 +395,8 @@ static void copy_and_buffer_ranges(void)
     NvnCopyRegion r = {0, 0, 0, 41, 53, 1};
     bool verified[NVN_FORMAT_COUNT] = {0};
     for (unsigned f = 0; f < 256; f++) {
-        bool allowed = f == 1 || f == 5 || f == 0x25 || f == 0x34 || f == 0x38;
-        bool side = allowed || f == 0x29 || f == 0x3f;
+        bool allowed = f == 1 || f == 5 || f == 0x25 || f == 0x29 || f == 0x34 || f == 0x38;
+        bool side = allowed || f == 0x3f;
         assert(o2n_nvn_copy_2d_side(f, NVN_TARGET_2D, 0, 1, 1, 41, 53, &r) == side);
         assert(o2n_nvn_copy_format(f) == allowed);
         assert(!o2n_nvn_copy_pair(f, f, verified));
@@ -414,6 +414,14 @@ static void copy_and_buffer_ranges(void)
         }
         verified[f] = false;
     }
+    verified[NVN_FORMAT_RGBA8] = verified[NVN_FORMAT_DEPTH32F] = true;
+    assert(o2n_nvn_copy_pair(NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8, verified));
+    assert(o2n_nvn_copy_pair(NVN_FORMAT_DEPTH32F, NVN_FORMAT_DEPTH32F, verified));
+    assert(!o2n_nvn_copy_pair(NVN_FORMAT_RGBA16F, NVN_FORMAT_RGBA16F, verified));
+    assert(o2n_nvn_rgba16f_raw(&r, &r, 0));
+    assert(!o2n_nvn_rgba16f_raw(&r, &r, NVN_COPY_ENGINE_2D));
+    assert(!o2n_nvn_rgba16f_raw(&r, &r, NVN_COPY_LINEAR_FILTER));
+    assert(!o2n_nvn_rgba16f_raw(&r, &wide, 0));
     assert(o2n_nvn_copy_2d_side(0x25, NVN_TARGET_2D, 1, 1, 1, 41, 53, &r));
     assert(!o2n_nvn_copy_2d_side(0x25, NVN_TARGET_3D, 1, 1, 1, 41, 53, &r));
     assert(!o2n_nvn_copy_2d_side(0x25, NVN_TARGET_2D, 2, 1, 1, 41, 53, &r));
@@ -486,6 +494,11 @@ static void permanent_blocks(void)
 
 int main(void)
 {
+    assert(o2n_nvn_batch_cap(0, 32, 32, true, true) == 0);
+    assert(o2n_nvn_batch_cap(524288, 32, 32, true, true) == 1048576);
+    assert(o2n_nvn_batch_cap(524288, 32, 32, true, false) == 524288);
+    assert(o2n_nvn_batch_cap(524288, 33, 32, true, true) == 524288);
+    assert(o2n_nvn_batch_cap(524288, 0, 65537, true, true) == 524288);
     permanent_blocks();
     /* Repeated GetAddress and uniform sub-binds in one retired-pool
        window. Never authorize a gap, a stand-in or a stale pool. */

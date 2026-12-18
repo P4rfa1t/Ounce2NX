@@ -137,6 +137,31 @@ stream to Switch 1 stereo AudioOut. It accepts mono, stereo and six
 channels. A second virtual output without an event is timed silently.
 Gain stays at unity and statistics return zero. The default is off.
 `tex_bind_convert = on` checks for late CPU texture writes at bind time.
+`gpu_event_release = ordered` publishes bottom-of-pipe GPU event signals
+after waiting for producer work and writing back its cache. Wait
+comparisons and top and rasterizer releases keep their NVN semantics.
+The default is `native`.
+
+The optional `push-buffers.json` shader profile file maps compute shader
+keys to `[block, count]`. Use it for verified bank 24 blocks whose first
+`count` rows contain a 64-bit buffer address and a 64-bit byte extent.
+The shader pack carries the layout so the runtime can map the buffer
+while staging push constants. Blocks are numbered 0 through 7.
+
+`push_buffer_rows = on` supports clients that use compute push block 1
+and graphics stage blocks 1–5 for arrays of 64-bit addresses and 64-bit byte
+extents. A complete block-prefix write qualifies only when each nonempty
+row names a known GPU or CPU pool range. The resolver runs when a shader
+binds bank 24. Other clients use the default `off`.
+
+`bc5_block_views = on` allows a single-level 2D BC5 surface to be used as
+an RGBA32_UINT render or copy view. Each integer texel addresses one
+complete 4×4 compressed block. The default is `off`.
+
+`tiled-uploads.txt` lists compute shaders using the raw copy-batch ABI.
+The shader pack marks these modules so replay can convert aligned writes
+from CPU staging to block-linear virtual textures. Fills, buffers and
+ambiguous texture aliases keep their original bytes.
 
 With `memory = lazy`, the following profile keys are copied to `game.ini`.
 Both experimental switches default to `off`.

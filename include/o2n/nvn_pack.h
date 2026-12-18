@@ -124,12 +124,14 @@ typedef struct {
    shader (tools/shaders/o2n_shbuild.py, the extraction's programs.tsv). 0
    in packs written before the field. */
 #define O2N_PACK_GS_PASSTHROUGH 0x01u
+/* Compute copy batch with 32-byte raw upload records in game UBOs 0 and 1. */
+#define O2N_PACK_TILED_UPLOAD 0x02u
 typedef struct {
     uint8_t dk_stage; /* DkStage */
     uint8_t ncbuf, ntex, nimg, nsbuf;
     uint8_t flags;  /* O2N_PACK_* entry flags */
     uint8_t nc2tex; /* bank 2 texture records; 0 in packs written before them */
-    uint8_t reserved;
+    uint8_t push_buffers; /* compute bank 24: block in high nibble, buffer row count low; 0 absent */
     uint8_t bind[]; /* {binding, slot} pairs, then O2nPackC2Tex records */
 } O2nPackEntry;
 

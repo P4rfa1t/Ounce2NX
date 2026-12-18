@@ -433,6 +433,8 @@ typedef struct {
     uint32_t memory_oom_wait_s;  /* 0: original exception path, 1..120: wait outside */
     uint32_t gpu_pool_share_kib; /* 0 or a power of two in 128..4096 */
     bool tex_bind_convert;
+    bool push_buffer_rows;
+    bool bc5_block_views;
     bool audio_output_stream;
     uint32_t resilience_bad_line;
     /* lazy_alias = on | off (default on): the lazy heap as code-memory
@@ -807,6 +809,7 @@ typedef struct {
        refuses. */
     uint32_t l2_wait;
     uint32_t l2_wait_bad_line;
+    uint32_t ordered_event_release, event_release_bad_line;
     /* gpu_list_split = on | off (a diagnostic, default on): 1 off, each game
        submit goes to the GPU as one list (the runtime still splits one past
        half its command ring). A bad value sets list_split_bad_line; the

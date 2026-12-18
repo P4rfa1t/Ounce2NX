@@ -31,3 +31,24 @@ extern "C" void O2N_NAME(__wrap_, O2N_BLIT2D)(DkCmdBuf obj, ImageInfo const& src
 		d.m_horizontal = d.m_widthMs;
 	O2N_NAME(__real_, O2N_BLIT2D)(obj, s, d, params, dudx, dvdy, flags, factor);
 }
+
+// BC5 and RGBA32_UINT both store 16 bytes per block. For a single 2D mip,
+// retain the image address, tile geometry, and pitch in blocks and expose
+// one integer pixel per BC5 block to the render and copy engines.
+extern "C" bool o2n_dk_bc5_block_view(DkImage* dst, const DkImage* src)
+{
+	const auto& in = *reinterpret_cast<const Image*>(src);
+	if (in.m_format != DkImageFormat_RG_BC5_Unorm || in.m_type != DkImageType_2D ||
+	    in.m_hasLayers || in.m_numSamplesLog2 || in.m_mipLevels != 1 ||
+	    in.m_blockW != 4 || in.m_blockH != 4 || in.m_bytesPerBlock != 16 ||
+	    in.m_stride || in.m_tileW || in.m_tileD || in.m_memKind != 0xfe)
+		return false;
+	auto& out = *reinterpret_cast<Image*>(dst);
+	out = in;
+	out.m_format = DkImageFormat_RGBA32_Uint;
+	out.m_dimensions[0] = (in.m_dimensions[0] + 3) / 4;
+	out.m_dimensions[1] = (in.m_dimensions[1] + 3) / 4;
+	out.m_blockW = out.m_blockH = 1;
+	out.m_flags |= DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+	return true;
+}

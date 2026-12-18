@@ -186,6 +186,8 @@ bool o2n_nvn_texture_initialize_from_native_image(struct NvnTex *tex,
 /* Opt-in pool sharing and texture conversion, configured before entry. */
 void o2n_nvn_set_pool_share_kib(uint32_t kib);
 void o2n_nvn_set_tex_bind_convert(bool on);
+void o2n_nvn_set_push_buffer_rows(bool on);
+void o2n_nvn_set_bc5_block_views(bool on);
 /* The game's folder on the card (for the shader pack); boot, before entry. */
 void o2n_nvn_set_game_dir(const char *dir);
 /* Launcher thread, once per run after selecting the log directory and at stop. */
@@ -427,6 +429,7 @@ void o2n_nvn_set_half_rate(const uint64_t *keys, uint32_t count);
    list's end and before a lone fence, ahead of deko3d's L2 flush after
    every queue flush. Boot. */
 void o2n_nvn_set_l2_wait(uint32_t mode);
+void o2n_nvn_set_event_release(bool ordered);
 /* gpu_list_split off: a game submit's replay is not handed to the GPU in
    timed parts (the split past half the command ring stays). Boot. */
 void o2n_nvn_set_list_split(bool on);

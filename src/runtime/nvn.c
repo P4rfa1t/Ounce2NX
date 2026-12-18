@@ -43,6 +43,7 @@
 #include "o2n/nvn_vmap.h"
 #include "o2n/gate.h"
 #include "o2n/zram.h"
+#include "o2n/mem_wait.h"
 #include "o2n/livesize.h"
 #include "o2n/pgate.h"
 #include "o2n/texture_size.h"
@@ -909,13 +910,13 @@ uint64_t g_nvn_addr_slow, g_nvn_addr_walks, g_nvn_addr_ticks;
    or one of its partial blocks. The index answers with a binary search;
    the walk over every pool and its blocks is left for when it cannot. The
    index also holds partial blocks a larger one replaced in the window index. */
-static bool gpu_given(uint64_t a)
+bool o2n_nvn_gpu_given_range(uint64_t a, uint64_t size)
 {
-    uint32_t slot = 0;
-    int r = o2n_spanset_find(&g_nvn_gpu_spans, a, &slot);
+    O2nSpan span;
+    int r = o2n_spanset_find_span(&g_nvn_gpu_spans, a, &span);
     if (r >= 0) {
-        return r == 1 && slot && slot <= NVN_MAX_POOLS &&
-               __atomic_load_n(&g_nvn.pools[slot - 1].used, __ATOMIC_ACQUIRE);
+        return r == 1 && span.tag && span.tag <= NVN_MAX_POOLS && size <= span.hi - a &&
+               __atomic_load_n(&g_nvn.pools[span.tag - 1].used, __ATOMIC_ACQUIRE);
     }
     __atomic_add_fetch(&g_nvn_addr_walks, 1, __ATOMIC_RELAXED);
     uint32_t top = __atomic_load_n(&g_pool_top, __ATOMIC_ACQUIRE);
@@ -927,16 +928,22 @@ static bool gpu_given(uint64_t a)
             continue;
         }
         if (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 && h->gpu && a >= h->gpu &&
-            a - h->gpu < h->size) {
+            a - h->gpu < h->size && size <= h->size - (a - h->gpu)) {
             found = true;
             break;
         }
         for (const NvnRange *e = h->ranges; e && !found; e = e->next) {
-            found = !e->disp_only && a >= e->gpu && a - e->gpu < e->hi - e->lo;
+            found = !e->disp_only && a >= e->gpu && a - e->gpu < e->hi - e->lo &&
+                    size <= e->hi - e->lo - (a - e->gpu);
         }
     }
     o2n_spin_unlock(&g_nvn.lock);
     return found;
+}
+
+bool o2n_nvn_gpu_given(uint64_t a)
+{
+    return o2n_nvn_gpu_given_range(a, 1);
 }
 
 /* Whether pool memory shares a's 2 MiB (or, above the map, lies there). */
@@ -951,7 +958,7 @@ static bool cpu_grain_hit(uint64_t a)
 /* The pool (1-based slot) whose memory holds the bytes [a, a + n) (*off
    their offset), 0 if none does. *cross: one holds where they begin but not
    where they end. */
-static uint32_t cpu_pool(uint64_t a, uint64_t n, uint64_t *off, bool *cross)
+uint32_t o2n_nvn_cpu_pool(uint64_t a, uint64_t n, uint64_t *off, bool *cross)
 {
     *cross = false;
     if (!cpu_grain_hit(a)) {
@@ -1013,16 +1020,17 @@ static uint64_t game_buf_addr_slow(uint64_t a, uint64_t n, const char *what, boo
 {
     uint64_t off = 0;
     bool cross;
-    if (gpu_given(a)) {
+    if (o2n_nvn_gpu_given(a)) {
         static uint32_t looks; /* the note below: only the first few look */
-        if (__atomic_add_fetch(&looks, 1, __ATOMIC_RELAXED) <= 16 && cpu_pool(a, n, &off, &cross)) {
+        if (__atomic_add_fetch(&looks, 1, __ATOMIC_RELAXED) <= 16 &&
+            o2n_nvn_cpu_pool(a, n, &off, &cross)) {
             NOTE_ONCE("NVN: %s: address 0x%lx is both a pool's memory and a GPU address the "
                       "runtime gave the game; used as the GPU address",
                       what, (unsigned long)a);
         }
         return a;
     }
-    uint32_t slot = cpu_pool(a, n, &off, &cross);
+    uint32_t slot = o2n_nvn_cpu_pool(a, n, &off, &cross);
     if (!slot && !cross) {
         return a;
     }
@@ -1031,7 +1039,7 @@ static uint64_t game_buf_addr_slow(uint64_t a, uint64_t n, const char *what, boo
              "address is moved over its first byte",
              what, (unsigned long)n, (unsigned long)a);
         n = 1;
-        slot = cpu_pool(a, n, &off, &cross);
+        slot = o2n_nvn_cpu_pool(a, n, &off, &cross);
     }
     if (!slot) {
         ONCE("NVN: %s: 0x%lx bytes at 0x%lx begin in a pool's memory and end past it; the "
@@ -4127,7 +4135,9 @@ static void pool_restore_wait(uint32_t rc)
 {
     /* LIMIT also covers the reserve guard and kernel map limits. The
        physical owner and pause lock have both been released here. */
-    o2n_zram_pool_request(rc, &g_o2n_commit.oom_want);
+    /* The failing owner posted the specific reason. A pending SD read
+       or a changed thread list must not be promoted to an OOM here. */
+    (void)rc;
     svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
 }
 
@@ -4136,6 +4146,7 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
     FIRST("nvnMemoryPoolInitialize");
     if (!(b->flags & NVN_POOL_VIRTUAL)) {
         uint32_t retries;
+        o2n_gpu_forecast(b->size);
         uint64_t addr = (uintptr_t)b->mem;
         uint32_t rc = o2n_zram_prepare_pool(addr, b->size, pool_restore_wait, &retries);
         if (rc || retries) {
@@ -8117,10 +8128,10 @@ static uint64_t ind_idx_bytes(uint64_t ib, uint64_t ind, int it, uint32_t nd, ui
 {
     uint64_t off = 0, hi = 0;
     bool cross;
-    if (!cpu_grain_hit(ind) || gpu_given(ind)) {
+    if (!cpu_grain_hit(ind) || o2n_nvn_gpu_given(ind)) {
         return 1; /* a GPU address: its bytes are not at that number on the CPU */
     }
-    uint32_t slot = cpu_pool(ind, (nd - 1) * stride + 12, &off, &cross);
+    uint32_t slot = o2n_nvn_cpu_pool(ind, (nd - 1) * stride + 12, &off, &cross);
     if (!slot || (g_nvn.pools[slot - 1].flags & NVN_POOL_CPU_NO_ACCESS)) {
         return 1;
     }
@@ -8129,7 +8140,7 @@ static uint64_t ind_idx_bytes(uint64_t ib, uint64_t ind, int it, uint32_t nd, ui
         uint64_t end = ((uint64_t)w[2] + w[0]) * idx_size(it);
         hi = end > hi ? end : hi;
     }
-    if (!hi || !cpu_pool(ib, hi, &off, &cross)) {
+    if (!hi || !o2n_nvn_cpu_pool(ib, hi, &off, &cross)) {
         return 1;
     }
     return hi;

@@ -1445,6 +1445,16 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->resilience_bad_line = lineno;
             }
             gi->audio_output_stream = on == 1;
+        } else if (!strcmp(key, "push_buffer_rows") || !strcmp(key, "bc5_block_views")) {
+            int on = lookup(val, k_onoff, 2);
+            if (on < 0 && !gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+            if (!strcmp(key, "push_buffer_rows")) {
+                gi->push_buffer_rows = on == 1;
+            } else {
+                gi->bc5_block_views = on == 1;
+            }
         } else if (strcmp(key, "tex_bind_convert") == 0) {
             if (!strcmp(val, "on") || !strcmp(val, "true") || !strcmp(val, "1")) {
                 gi->tex_bind_convert = true;
@@ -1889,6 +1899,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->l2_wait = i2 == 2 ? 3u : (uint32_t)i2;
             } else if (!gi->l2_wait_bad_line) {
                 gi->l2_wait_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_event_release") == 0) {
+            static const char *const k_release[] = {"native", "ordered"};
+            int i2 = lookup(val, k_release, 2);
+            if (i2 >= 0) {
+                gi->ordered_event_release = (uint32_t)i2;
+            } else if (!gi->event_release_bad_line) {
+                gi->event_release_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_list_split") == 0) {
             static const char *const k_ls[] = {"on", "off"};

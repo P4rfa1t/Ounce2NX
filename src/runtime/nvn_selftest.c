@@ -160,7 +160,9 @@ bool o2n_nvn_copy_probe(DkDevice dev, DkQueue queue, DkCmdBuf cb, DkMemBlock ima
 {
     uint32_t errors = o2n_nvn_dk_errors();
     bool depth = format == NVN_FORMAT_DEPTH32F;
-    copy_flip_y = false;
+    if (depth) {
+        copy_flip_y = false;
+    }
     if (!o2n_nvn_copy_format(format)) {
         return probe_error(format, "format");
     }
@@ -184,7 +186,9 @@ bool o2n_nvn_copy_probe(DkDevice dev, DkQueue queue, DkCmdBuf cb, DkMemBlock ima
         dkImageLayoutGetSize(&layout) > 65536 || dkImageLayoutGetAlignment(&layout) > 65536) {
         return probe_error(format, "2D render layout");
     }
-    if (!bpp || bpp > 4 || bw != 1 || bh != 1 ||
+    bool rgba16f = format == NVN_FORMAT_RGBA16F;
+    if (!bpp || bw != 1 || bh != 1 ||
+        (rgba16f ? bpp != 8 || lm.format != DkImageFormat_RGBA16_Float : bpp > 4) ||
         (format == NVN_FORMAT_R16F && lm.format != DkImageFormat_R16_Float) ||
         (depth && lm.format != DkImageFormat_ZF32)) {
         return probe_error(format, "format mapping");
@@ -225,6 +229,18 @@ bool o2n_nvn_copy_probe(DkDevice dev, DkQueue queue, DkCmdBuf cb, DkMemBlock ima
             ((uint16_t *)src)[i] = (uint16_t)(i * 7919u);
         }
         ((uint16_t *)src)[1] = 0x8000;
+    } else if (rgba16f) {
+        static const uint16_t special[] = {
+            0x0000, 0x8000, 0x0001, 0x03ff, 0x3c00, 0xbc00,
+            0x3555, 0xc123, 0x7c00, 0xfc00, 0x7e01, 0xfe55,
+        };
+        uint16_t *half = (uint16_t *)src;
+        for (unsigned i = 0; i < PROBE_W * PROBE_H; i++) {
+            for (unsigned c = 0; c < 4; c++) {
+                half[4 * i + c] = (uint16_t)(i * (7919u + 2 * c) + c * 16381u);
+            }
+        }
+        memcpy(half, special, sizeof(special));
     } else {
         /* Every channel covers all bytes (including 40/80/c0), with
            different rows across GOBs. */
@@ -315,6 +331,12 @@ retry_orientation:
                 O2N_ERR("NVN self-test: %s fmt=0x%x %ux%u %s CE readback failed",
                         depth ? "3D depth copy" : "2D SrcCopy", format, sr.width, sr.height, step);
                 return false;
+            }
+            if (rgba16f) {
+                if (memcmp(src, dst, bytes)) {
+                    return probe_error(format, "bit-exact readback");
+                }
+                return true;
             }
             for (unsigned i = 0; i < PROBE_W * PROBE_H; i++) {
                 unsigned x = (2 * (i % PROBE_W) + 1) * sr.width / (2 * PROBE_W);

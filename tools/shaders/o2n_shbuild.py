@@ -3090,6 +3090,14 @@ def build(opts):
     if opts.pack:
         os.makedirs(os.path.dirname(os.path.abspath(opts.pack)), exist_ok=True)
         cmd = [sys.executable, "-I", "-X", "utf8", SHPACK]
+        if opts.profile:
+            for folder in reversed(swap_dirs(opts.profile)):
+                layout = os.path.join(folder, "push-buffers.json")
+                if os.path.isfile(layout):
+                    cmd += ["--push-buffers", layout]
+                uploads = os.path.join(folder, "tiled-uploads.txt")
+                if os.path.isfile(uploads):
+                    cmd += ["--tiled-uploads", uploads]
         if opts.part_mib:
             cmd += ["--part-mib", opts.part_mib]
         if opts.fix_pack:
