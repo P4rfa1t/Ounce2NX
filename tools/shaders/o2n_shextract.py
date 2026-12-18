@@ -1,10 +1,13 @@
 """Finds every NVN2 shader in a Switch 2 dump: the first step of a shader pack.
 
-usage: o2n_shextract.py [-j N] [--nro <file>]... <exefs dir> <romfs dir> <out dir>
+usage: o2n_shextract.py [-j N] [--nro <file>]... [--romfs <label>=<dir>]...
+                       <exefs dir> <romfs dir> <out dir>
 
 Every <build ID>.nro in the modules folder next to <exefs dir> (where
 scripts/sdftp.py pull-modules puts the modules the runtime saved on the
-console) is read as if given with --nro.
+console) is read as if given with --nro. --romfs adds another RomFS read
+like <romfs dir>, a DLC's: its files are named <label>:/<path> (a label of
+letters, digits, _ and -); files a dump tool adds (.listing) are left out.
 
 Writes into <out dir>:
   parts/<n>.bin  the shaders found in one file (one part per file with any):
@@ -1251,6 +1254,7 @@ def scan_one(path, label, found):
 
 
 MODULE_DIR = "modules"  # include/o2n/config.h O2N_MODULE_DIR
+DUMP_TOOL_FILES = (".listing",)  # no game files (tools/host/o2n_nup.py ARTIFACTS)
 
 
 def saved_modules(beside, given):
@@ -1271,12 +1275,19 @@ def saved_modules(beside, given):
 def main():
     args = sys.argv[1:]
     jobs_n = os.cpu_count() or 4
-    nros = []
-    while len(args) >= 2 and args[0] in ("-j", "--nro"):
+    nros, extra = [], {}
+    while len(args) >= 2 and args[0] in ("-j", "--nro", "--romfs"):
         if args[0] == "-j":
             jobs_n = int(args[1])
-        else:
+        elif args[0] == "--nro":
             nros.append(args[1])
+        else:
+            label, eq, d = args[1].partition("=")
+            if not eq or not re.fullmatch(r"[A-Za-z0-9_-]+", label) or label in extra:
+                sys.exit("o2n_shextract: --romfs takes <label>=<dir>, each label once")
+            if not os.path.isdir(d):
+                sys.exit("o2n_shextract: no folder %s" % d)
+            extra[label] = d
         args = args[2:]
     if len(args) != 3:
         sys.exit(__doc__)
@@ -1287,6 +1298,10 @@ def main():
     nros += saved_modules(exefs, nros)
     files = sorted((os.path.join(dp, f), "/" + os.path.relpath(os.path.join(dp, f), romfs))
                    for dp, _, fs in os.walk(romfs) for f in fs)
+    for label, d in sorted(extra.items()):
+        files += sorted((os.path.join(dp, f), "%s:/%s" % (label, os.path.relpath(
+            os.path.join(dp, f), d).replace(os.sep, "/")))
+            for dp, _, fs in os.walk(d) for f in fs if f not in DUMP_TOOL_FILES)
     # The indexes of LINKDATA archives are read with their archive.
     indexes = {linkdata_index(p) for p, _ in files} - {None}
     jobs = [(main_nso, "main", None, 0)]

@@ -29,7 +29,7 @@ class ConsoleTab : public Page
         content->addView(appCard);
         buildApp();
         fillApp();
-        content->addView(section("HOME menu icons"));
+        content->addView(section("HOME menu cache"));
         content->addView(icons());
         content->addView(section("Logs"));
         content->addView(logs());
@@ -168,11 +168,12 @@ class ConsoleTab : public Page
     brls::View* icons()
     {
         auto c = card();
-        c->addView(note("Old icon or name after a reinstall? Empty the icon cache, then restart",
+        c->addView(note("Old icon, name or version number after a reinstall? Empty the cache, "
+                        "then restart",
                         17));
         auto buttons = row();
         buttons->setMarginTop(14);
-        auto b = button("Check icons", ButtonKind::Plain, [] { checkIcons(); });
+        auto b = button("Check cache", ButtonKind::Plain, [] { checkIcons(); });
         b->setWidth(240);
         buttons->addView(b);
         c->addView(buttons);
@@ -201,13 +202,15 @@ class ConsoleTab : public Page
         if (report.empty()) {
             report = "No installed games to check.\n";
         }
-        confirm(report + "\nEmpty the icon cache? Icons reload after a restart",
+        confirm(report + "\nEmpty the cache? Icons, names and version numbers reload after a "
+                         "restart",
                 "Empty cache", [] {
                     uint32_t rc = o2n_ui_icon_cache_clear();
                     if (rc) {
                         alert("Couldn't empty the cache", "ns answered " + code(rc) + ".");
                     } else {
-                        alert("Cache emptied", "Restart the console to see the new icons.");
+                        alert("Cache emptied", "Restart the console to see the new icons, "
+                                               "names and version numbers.");
                     }
                 });
     }

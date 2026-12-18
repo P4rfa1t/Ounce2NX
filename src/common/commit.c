@@ -47,12 +47,16 @@ bool o2n_commit_init(O2nCommit *c, uint64_t base, uint64_t cap, uint32_t shift,
     c->repeat_run = c->gave_up = 0;
     clear_pcs(c);
     c->cap = cap;
-    c->pre = 0;
+    c->pre = c->dropped = c->reclaimed = 0;
     c->map = map;
     c->holes = 0;
-    c->reclaimed = 0;
+    c->oom_gen = c->oom_empty = 0;
     c->zrec = 0;
+    c->zin = 0;
+    c->zdrop = 0;
+    c->zfresh = 0;
     c->filling = 0;
+    c->map_again = 0;
     return true;
 }
 
@@ -129,6 +133,50 @@ uint32_t o2n_commit_range(O2nCommit *c, uint64_t addr, uint64_t size)
     return rc;
 }
 
+/* One chunk of o2n_commit_try_range. */
+static uint32_t range_chunk(O2nCommit *c, uint64_t idx)
+{
+    uint64_t chunk = c->base + (idx << c->shift);
+    if (bit_set(c, idx)) {
+        if (zrec(c, idx)) {
+            return c->zin(chunk); /* compressed: brought back */
+        }
+        if (!hole_set(c, idx)) {
+            /* Another thread may be filling a hole here: its bit is
+               clear before its map is done, and the kernel must not
+               get a page that is still missing. */
+            if (__atomic_load_n(&c->filling, __ATOMIC_ACQUIRE)) {
+                return c->map(chunk, 1ULL << c->shift);
+            }
+            return 0;
+        }
+        /* Cleared first: a reclaim that unmaps pages meanwhile marks the
+           chunk again after its unmap. Counted as filling before. */
+        uint64_t bit = 1ULL << (idx % 64);
+        __atomic_add_fetch(&c->filling, 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_and(&c->holes[idx / 64], ~bit, __ATOMIC_ACQ_REL);
+        uint32_t rc = c->map(chunk, 1ULL << c->shift);
+        if (rc) {
+            mark_hole(c, idx);
+        }
+        __atomic_sub_fetch(&c->filling, 1, __ATOMIC_RELEASE);
+        return rc;
+    }
+    uint32_t rc = c->map(chunk, 1ULL << c->shift);
+    if (rc) {
+        return rc;
+    }
+    if (o2n_commit_mark(c, idx)) {
+        __atomic_fetch_add(&c->pre, 1, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+
+/* A chunk RAM compression took while the range looked at it (the map's
+   O2N_COMMIT_RC_AGAIN) is brought back or waited for (zin), then looked at
+   again, this many times at most. */
+#define RANGE_AGAIN_MAX 8u
+
 uint32_t o2n_commit_try_range(O2nCommit *c, uint64_t addr, uint64_t size, uint64_t *failed)
 {
     uint64_t limit = __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE);
@@ -148,52 +196,45 @@ uint32_t o2n_commit_try_range(O2nCommit *c, uint64_t addr, uint64_t size, uint64
     uint64_t last = (hi - 1 - c->base) >> c->shift;
     for (uint64_t idx = first; idx <= last; idx++) {
         uint64_t chunk = c->base + (idx << c->shift);
-        if (bit_set(c, idx)) {
-            if (zrec(c, idx)) {
-                uint32_t rc = c->zin(chunk); /* compressed: brought back */
-                if (rc) {
-                    *failed = chunk;
-                    return rc;
-                }
-                continue;
+        uint32_t rc = range_chunk(c, idx);
+        for (uint32_t t = 0; rc == O2N_COMMIT_RC_AGAIN && t < RANGE_AGAIN_MAX; t++) {
+            rc = c->zin ? c->zin(chunk) : 0;
+            if (!rc) {
+                rc = range_chunk(c, idx);
             }
-            if (!hole_set(c, idx)) {
-                /* Another thread may be filling a hole here: its bit is
-                   clear before its map is done, and the kernel must not
-                   get a page that is still missing. */
-                if (__atomic_load_n(&c->filling, __ATOMIC_ACQUIRE)) {
-                    uint32_t rc = c->map(chunk, 1ULL << c->shift);
-                    if (rc) {
-                        *failed = chunk;
-                        return rc;
-                    }
-                }
-                continue;
-            }
-            /* Cleared first: a reclaim that unmaps pages meanwhile marks the
-               chunk again after its unmap. Counted as filling before. */
-            uint64_t bit = 1ULL << (idx % 64);
-            __atomic_add_fetch(&c->filling, 1, __ATOMIC_SEQ_CST);
-            __atomic_fetch_and(&c->holes[idx / 64], ~bit, __ATOMIC_ACQ_REL);
-            uint32_t rc = c->map(chunk, 1ULL << c->shift);
-            if (rc) {
-                mark_hole(c, idx);
-            }
-            __atomic_sub_fetch(&c->filling, 1, __ATOMIC_RELEASE);
-            if (rc) {
-                *failed = chunk;
-                return rc;
-            }
-            continue;
         }
-        uint32_t rc = c->map(chunk, 1ULL << c->shift);
         if (rc) {
             *failed = chunk;
             return rc;
         }
-        if (o2n_commit_mark(c, idx)) {
-            __atomic_fetch_add(&c->pre, 1, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+
+uint32_t o2n_commit_map_owned(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommitMapFn map)
+{
+    uint32_t *z = __atomic_load_n(&c->zrec, __ATOMIC_ACQUIRE);
+    uint64_t limit = __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE);
+    uint64_t end = addr + size;
+    if (!z || !size || addr < c->base || end < addr || end - c->base > limit) {
+        return map(addr, size);
+    }
+    for (uint64_t a = addr; a < end;) {
+        uint64_t idx = (a - c->base) >> c->shift;
+        uint64_t next = c->base + ((idx + 1) << c->shift);
+        next = next < end ? next : end;
+        uint32_t zero = 0;
+        if (!__atomic_compare_exchange_n(&z[idx], &zero, O2N_ZREC_BUSY, false, __ATOMIC_SEQ_CST,
+                                         __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(&c->map_again, 1, __ATOMIC_RELAXED);
+            return O2N_COMMIT_RC_AGAIN;
         }
+        uint32_t rc = map(a, next - a);
+        __atomic_store_n(&z[idx], 0, __ATOMIC_RELEASE);
+        if (rc) {
+            return rc;
+        }
+        a = next;
     }
     return 0;
 }
@@ -261,6 +302,127 @@ uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap)
         c->map(chunk, 1ULL << c->shift);
     }
     return 0;
+}
+
+/* o2n_commit_drop_range for the chunks w * 64 + k, k the bits set in bits. The
+   steps are o2n_commit_drop's, each done for all the chunks before the next. */
+static void drop_word(O2nCommit *c, uint64_t w, uint64_t bits, O2nCommitMapFn unmap,
+                      O2nCommitWantFn want, void *ctx, O2nCommitDrops *out)
+{
+    const uint64_t size = 1ULL << c->shift, at = c->base + ((w * 64) << c->shift);
+    uint64_t *marks = &c->bitmap[w];
+    uint64_t mine = 0;  /* marks cleared here */
+    uint64_t there = 0; /* of these, the chunks that may have memory */
+    uint64_t whole = 0; /* of these, the chunks shown from end to end: they go together */
+    uint64_t holes = 0;
+    for (uint64_t left = bits; left; left &= left - 1) {
+        const uint64_t bit = left & -left, idx = w * 64 + (uint64_t)__builtin_ctzll(left);
+        if (want && !want(ctx, idx)) {
+            out->kept++;
+            continue;
+        }
+        const bool stored = zrec(c, idx) != 0;
+        const bool memory = !stored || c->zdrop(idx);
+        if (!(__atomic_fetch_and(marks, ~bit, __ATOMIC_ACQ_REL) & bit)) {
+            continue;
+        }
+        mine |= bit;
+        there |= memory ? bit : 0;
+        whole |= stored ? 0 : bit;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (uint64_t left = mine; left; left &= left - 1) {
+        const uint64_t bit = left & -left, idx = w * 64 + (uint64_t)__builtin_ctzll(left);
+        if (zrec(c, idx)) {
+            whole &= ~bit;
+            there &= c->zdrop(idx) ? ~0ULL : ~bit;
+        }
+        if (hole_set(c, idx)) {
+            __atomic_fetch_and(&c->holes[w], ~bit, __ATOMIC_ACQ_REL);
+            whole &= ~bit;
+            holes |= bit;
+        }
+    }
+    uint64_t refused = 0;
+    for (uint64_t left = there; left;) {
+        const uint32_t k = (uint32_t)__builtin_ctzll(left);
+        uint32_t n = 1;
+        while (((whole >> k) & 1) && k + n < 64 && ((whole >> (k + n)) & 1)) {
+            n++;
+        }
+        const uint64_t run = (~0ULL >> (64 - n)) << k, chunk = at + ((uint64_t)k << c->shift);
+        left &= ~run;
+        if (!unmap(chunk, (uint64_t)n << c->shift)) {
+            continue;
+        }
+        if (n == 1) {
+            refused |= run;
+            continue;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            if (unmap(chunk + ((uint64_t)i << c->shift), size)) {
+                refused |= 1ULL << (k + i);
+            }
+        }
+    }
+    uint64_t less = 0;
+    for (uint64_t left = refused; left; left &= left - 1) {
+        const uint64_t bit = left & -left, idx = w * 64 + (uint64_t)__builtin_ctzll(left);
+        if (holes & bit) {
+            mark_hole(c, idx);
+        }
+        if (__atomic_fetch_or(marks, bit, __ATOMIC_ACQ_REL) & bit) {
+            less++; /* another thread marked it meanwhile and counted it too */
+        }
+        out->refused++;
+    }
+    for (uint64_t left = mine & ~refused; left; left &= left - 1) {
+        const uint64_t bit = left & -left, idx = w * 64 + (uint64_t)__builtin_ctzll(left);
+        if (c->zfresh) {
+            c->zfresh(idx);
+        }
+        /* As in o2n_commit_drop: marked again meanwhile means mapped. One
+           whose memory was gone already was really mapped then. */
+        if ((there & bit) && (__atomic_load_n(marks, __ATOMIC_ACQUIRE) & bit)) {
+            c->map(c->base + (idx << c->shift), size);
+        }
+        less++;
+        out->dropped++;
+    }
+    __atomic_fetch_sub(&c->chunks, less, __ATOMIC_RELAXED);
+}
+
+void o2n_commit_drop_range(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommitMapFn unmap,
+                           O2nCommitWantFn want, void *ctx, O2nCommitDrops *out)
+{
+    *out = (O2nCommitDrops){0, 0, 0};
+    uint64_t limit = __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE);
+    uint64_t end = addr + size < addr ? UINT64_MAX : addr + size;
+    if (addr < c->base) {
+        addr = c->base;
+    }
+    if (end > c->base + limit) {
+        end = c->base + limit;
+    }
+    if (addr >= end) {
+        return;
+    }
+    /* The chunks from first to last - 1 lie whole in it. */
+    uint64_t first = (addr - c->base + (1ULL << c->shift) - 1) >> c->shift;
+    uint64_t last = (end - c->base) >> c->shift;
+    for (uint64_t w = first / 64; w * 64 < last; w++) {
+        uint64_t bits = __atomic_load_n(&c->bitmap[w], __ATOMIC_ACQUIRE);
+        if (w == first / 64) {
+            bits &= ~0ULL << (first % 64);
+        }
+        if (last - w * 64 < 64) {
+            bits &= ~(~0ULL << (last - w * 64));
+        }
+        if (bits) {
+            drop_word(c, w, bits, unmap, want, ctx, out);
+        }
+    }
+    __atomic_fetch_add(&c->dropped, out->dropped, __ATOMIC_RELAXED);
 }
 
 int32_t o2n_commit_zero_runs(const O2nCommit *c, uint64_t addr, uint32_t min_pages,

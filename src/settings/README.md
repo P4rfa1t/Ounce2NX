@@ -17,7 +17,7 @@ AddressSanitizer).
 | `main.cpp` | start-up: borealis, the system font, the style |
 | `kit.*` | palette, cards, setting rows with a note, buttons, dialogs; `Page`, which also scrolls with Up and Down where no button is left |
 | `games.*` | the game list, paths, the running application |
-| `game_tab.cpp` | one game's settings, grouped into sections, and its Reset card (`o2n_config_reset`) |
+| `game_tab.cpp` | one game's settings, grouped into sections; its version and DLC rows (`o2n/content.h`) and its Reset card (`o2n_config_reset`) |
 | `console_tab.cpp` | System (last run, running now, icon cache, logs); About; the tab frame |
 | `remove_page.cpp` | a game's Remove card: Remove files and Uninstall game (rules in `o2n/remove.h`) |
 | `platform.h` | the console services the app uses, behind one seam |

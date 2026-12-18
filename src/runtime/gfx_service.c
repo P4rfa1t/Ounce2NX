@@ -1,6 +1,8 @@
 #include <switch.h>
 
+#include <malloc.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "o2n/config.h"
@@ -9,6 +11,7 @@
 #include "o2n/iface.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
+#include "o2n/reclaim.h"
 
 /*
  * The graphics service thread: a libnx thread created before game entry. It
@@ -173,10 +176,13 @@ static void record_start(void)
 }
 
 /* The game's layer: am creates it for the game's applet, vi opens it for the
-   runtime's window. */
+   runtime's window. Once NVN presents on it, it stays open: a game that
+   closes its NVN window and makes another (SDL's GPU device does at start)
+   gets the same layer's window again, whose buffers the swapchain's
+   destruction released. A second layer for the applet is refused (vi). */
 static Result open_game_layer(void)
 {
-    if (g_cur == &g_game_fb) {
+    if (g_cur == &g_game_fb || g_o2n_gfx.nvn_window) {
         return 0;
     }
     record_start();
@@ -381,6 +387,69 @@ uint32_t o2n_gfx_service_handle(void)
 #define LIBNX_NV_TRANSFERMEM (8u << 20)
 u32 __nx_nv_transfermem_size = O2N_NV_TRANSFERMEM;
 
+uint64_t o2n_gfx_start_heap(uint64_t *tmem, uint64_t *fb)
+{
+    /* framebufferCreate: rows padded to 64-byte GOBs, the height to blocks
+       of 16 GOBs (128 lines), every buffer in one page-aligned block. */
+    uint64_t row = ((uint64_t)FB_WIDTH * 4 + 63) & ~(uint64_t)63;
+    uint64_t lines = ((uint64_t)FB_HEIGHT + 127) & ~(uint64_t)127;
+    *fb = (FB_COUNT * row * lines + 0xFFF) & ~(uint64_t)0xFFF;
+    *tmem = __nx_nv_transfermem_size;
+    return *tmem + *fb;
+}
+
+/* The blocks o2n_gfx_keep_heap took, until libnx asks for their sizes. */
+static void *g_kept[2];
+static size_t g_kept_size[2];
+
+bool o2n_gfx_keep_heap(void)
+{
+    uint64_t tmem, fb;
+    o2n_gfx_start_heap(&tmem, &fb);
+    void *a = memalign(0x1000, tmem);
+    void *b = a ? memalign(0x1000, fb) : NULL;
+    if (!b) {
+        free(a);
+        return false;
+    }
+    g_kept_size[0] = tmem;
+    g_kept_size[1] = fb;
+    __atomic_store_n(&g_kept[0], a, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_kept[1], b, __ATOMIC_RELEASE);
+    return true;
+}
+
+bool o2n_gfx_heap_kept(void)
+{
+    return __atomic_load_n(&g_kept[0], __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&g_kept[1], __ATOMIC_ACQUIRE);
+}
+
+/* libnx's page-aligned allocations (nvInitialize's transfer memory,
+   framebufferCreate's buffers): a kept block of the size asked for, once;
+   else the heap, as libnx's own does. */
+void *__libnx_aligned_alloc(size_t alignment, size_t size)
+{
+    size = (size + alignment - 1) & ~(alignment - 1);
+    for (int i = 0; i < 2; i++) {
+        if (alignment <= 0x1000 && size == g_kept_size[i]) {
+            void *p = __atomic_exchange_n(&g_kept[i], NULL, __ATOMIC_ACQ_REL);
+            if (p) {
+                return p;
+            }
+        }
+    }
+    return aligned_alloc(alignment, size);
+}
+
+/* A kept block libnx did not ask for (its fallback sizes) goes back. */
+static void drop_kept(void)
+{
+    for (int i = 0; i < 2; i++) {
+        free(__atomic_exchange_n(&g_kept[i], NULL, __ATOMIC_ACQ_REL));
+    }
+}
+
 uint32_t o2n_nv_status(uint32_t sizes[4], uint32_t *nv_error)
 {
     /* As the Switch 1 SDK reads it: 0x20 bytes of status, of which
@@ -436,6 +505,9 @@ bool o2n_nv_out_of_memory(const char *what)
 bool o2n_gfx_service_start(void)
 {
     g_aruid = appletGetAppletResourceUserId();
+    char heap[192];
+    o2n_heap_text(heap, sizeof(heap), false);
+    O2N_INFO("memory: runtime heap at the graphics start: %s", heap);
     /* References that keep nvdrv, nvmap and the fences open whatever happens
        to the framebuffers. */
     Result rc = nvInitialize();
@@ -464,6 +536,7 @@ bool o2n_gfx_service_start(void)
         rc = nvFenceInit();
     }
     if (R_FAILED(rc)) {
+        drop_kept();
         O2N_ERR("gfx: nv services: 0x%x; no graphics", rc);
         return false;
     }
@@ -475,9 +548,13 @@ bool o2n_gfx_service_start(void)
     rc = framebufferCreate(&g_boot_fb, win, FB_WIDTH, FB_HEIGHT, PIXEL_FORMAT_RGBA_8888,
                            FB_COUNT);
     if (R_FAILED(rc)) {
-        O2N_ERR("gfx: framebuffer on the default window: 0x%x; no graphics", rc);
+        drop_kept();
+        o2n_heap_text(heap, sizeof(heap), true);
+        O2N_ERR("gfx: framebuffer on the default window: 0x%x; no graphics (runtime heap: %s)",
+                rc, heap);
         return false;
     }
+    drop_kept();
     int core = g_o2n_gate.service3 ? 3 : SERVICE_CORE;
     uint32_t mask = g_o2n_gate.service3 ? 0xF : SERVICE_CORE_MASK;
     rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, SERVICE_PRIORITY,

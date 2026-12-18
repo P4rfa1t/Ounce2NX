@@ -8,6 +8,8 @@
 
 namespace o2n::gui
 {
+// "1.25 GB", "120 MB", "3 KB".
+std::string sizeText(double bytes);
 // "120 of 900 MB", "Extracting: 1 of 3".
 std::string progressText(const Task& t);
 // 0..1; below 0 when the length is unknown.

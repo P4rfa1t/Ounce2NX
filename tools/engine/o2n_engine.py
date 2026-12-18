@@ -15,8 +15,10 @@ Commands:
   set-local <folder> key=value ...
                               the paths on this machine for a game
                               (games/<folder>/local.ini: exefs, icon,
-                              shader_pack, movie_pack); an empty value
-                              removes the key
+                              shader_pack, movie_pack, dlc) and the
+                              player's choices (dlc_off: the IDs of the
+                              DLC not to copy, separated by spaces); an
+                              empty value removes the key
   movies <folder>             re-encode the game's movies larger than
                               1280x720 or faster than 30 fps into its movie
                               pack (tools/host/o2n_movies.py)
@@ -30,21 +32,25 @@ Commands:
                               (scripts/bootstrap.sh: its checks, borealis,
                               then make app): needs devkitPro; Linux and macOS
   card                        whether the console's SD card can be reached,
-                              and which games are on it; parts removed on
-                              the console come off the copy record (when it
-                              is this card's)
+                              and which games are on it; when a game's copy
+                              record is this card's, parts removed on the
+                              console come off it ("dropped"), DLC turned
+                              on or off there are taken over and the
+                              version the console starts is kept
+                              ("followed"; every push does the same first)
   remove <folder> <part>[,<part>...] [--dry-run]
                               delete parts of the game on the card
-                              (scripts/sdftp.py rm-game): romfs code pack fix
-                              movies logs settings title, or all; they come
-                              off the copy record
+                              (scripts/sdftp.py rm-game): romfs other dlc
+                              code pack fix movies logs settings title,
+                              other:<version> or dlc:<ID> (one version or
+                              DLC), or all; they come off the copy record
   remove-local <folder> <part>[,<part>...] [--dry-run]
                               delete what the app made for the game on this
                               computer: nsp, pack (its own, never one chosen
                               by hand), work (the shader work files), movies
                               (its movie pack); never the dump or the profile
   push <folder> <what>        copy to the card: game, code, ini, nsp, pack,
-                              fix, movies, romfs (scripts/sdftp.py), or
+                              fix, movies, romfs, dlc (scripts/sdftp.py), or
                               changed: each part
                               that is not on the card as it is here now (see
                               "copied" below; parts removed on the console
@@ -63,7 +69,9 @@ Commands:
                               <parent>/<name>/updates/<version>/ (<name>:
                               the file's name without .nup; default
                               <parent>: the file's folder), and choose it
-                              as the game's dump
+                              as the game's dump; the DLC of the game the
+                              NUP holds go to <name>/dlc/<id>/<version>/,
+                              where the game's page finds them
   dump-root <folder> <path>   choose the game's dump from its dump folder
                               (base/ and updates/<version>/, each with exefs
                               and romfs): the version the profile is made
@@ -104,10 +112,26 @@ Every push also copies the settings app (build/Ounce2NX.nro) when it is
 built and the card's differs: it shows only the rows its own code knows.
 What push copied is recorded per part in games/<folder>/copied.json
 (git-ignored, like local.ini): the title, the game's code, its game.ini,
-the shader pack (with its fix pack and storage table), the movie pack and
-the game data (romfs). state's "copy" compares that record with the files
-now: copied, changed (since the copy), never (copied), missing (nothing to
-copy yet). It knows only copies made through the engine, not the card.
+the shader pack (with its fix pack and storage table), the movie pack, the
+game data (romfs) and the DLC that are on. state's "copy" compares that
+record with the files now: copied, changed (since the copy), never
+(copied), missing (nothing to copy yet). It knows only copies made through
+the engine, and what the last card read found: the version the console
+starts, for a profile of several ("card_version"; null when not known), and
+the parked versions and DLC on the card, which state's remove offers one by
+one ("card_items"). While the version the console starts is not the one
+chosen here, the code and game.ini count as changed: the next copy switches
+the console back. A DLC removed on the console comes off the record: while
+it is on here, the next copy sends it again.
+
+DLC (add-on content): state's "dlc" lists the DLC found where local.ini's
+dlc points (unset: dlc/ in the game's dump folder), each with its kind:
+content (copied when on), unlock (it only unlocks content inside the game:
+copied when on, like content) or refused (another game's, or no game dump
+to tell). The shader pack reads the RomFS of every DLC with content too, on
+or off, so a DLC turned on at the console needs no new pack; a movie check
+counts the movies of the DLC with content that are on, which the movie pack
+does not cover. A DLC that only unlocks is read by neither.
 
 --repo DIR reads games/ and build/ of another checkout (tests); the scripts
 are always this checkout's. --via is sdftp's: ftp (default, or O2N_VIA),
@@ -142,7 +166,7 @@ import sys
 import tempfile
 import time
 
-PROTOCOL = "1.13"
+PROTOCOL = "1.16"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OWN_REPO = os.path.dirname(os.path.dirname(HERE))
 SCRIPTS = os.path.join(OWN_REPO, "scripts")
@@ -166,6 +190,11 @@ REDACT = [
     (re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"), "<ip>"),
     (re.compile(r"\bXA[A-Z]\d{8,}\b"), "<serial>"),
     (re.compile(r"\b(?:0x)?0100[0-9A-Fa-f]{12}\b"), "<tid>"),
+    # A DLC's folder is named by its ID (the dump's and the card's dlc/).
+    (re.compile(r"([/\\]dlc[/\\])[0-9A-Fa-f]{16}\b"), r"\1<tid>"),
+    # The IDs of the DLC turned off (local.ini dlc_off, set-local).
+    (re.compile(r"\bdlc_off\b.*"),
+     lambda m: re.sub(r"\b[0-9A-Fa-f]{16}\b", "<tid>", m.group(0))),
 ]
 
 
@@ -678,6 +707,7 @@ def read_keys(d):
 
 def game_info(folder):
     d = profile_dir(folder)
+    adopt_copied(folder)
     keys, patches = read_keys(d)
     local = {k: keys.get(k, "") for k in profile_mod().LOCAL_KEYS}
     try:
@@ -1112,15 +1142,19 @@ def cmd_state(args):
                          " The game needs its movie pack to play right."})
     con = checks.get("console", {})
     copy = {"parts": copy_state(info, args[0]),
-            "needs": [con["title"]] if con.get("status") not in ("ok", None) else []}
+            "needs": [con["title"]] if con.get("status") not in ("ok", None) else [],
+            # The version the console starts (a profile of several), as the
+            # last card read found it; None when not known.
+            "card_version": card_version(info, args[0])}
     return {"game": info, "steps": steps, "next": nxt, "job": job,
             "movies": movies, "warnings": warnings,
             "work": job_dir(args[0]), "copy": copy, "nsp": nsp_path(info),
             "dump_choices": dump_choices(info),
+            "dlc": dlc_state(info),
             "pack_target": profile_mod().pack_path(args[0], work_version(args[0])) or
             os.path.join(job_dir(args[0]), "shaders.pack"),
             # Remove: the card's parts (all offered) and the app's files here.
-            "remove": {"card": [{"id": p, "title": t} for p, t in REMOVE_TITLES],
+            "remove": {"card": remove_card_rows(info, args[0]),
                        "local": local_remove_state(args[0], info)}}
 
 
@@ -1139,17 +1173,24 @@ def cmd_set_local(args):
                           (k, ", ".join(pm.LOCAL_KEYS)))
         if "\n" in v or "\r" in v:
             raise Failure("bad_value", "a value cannot hold a line break")
-        if k == "handheld_clocks":
-            if v and v not in pm.CLOCKS:
-                raise Failure("bad_value", "handheld_clocks must be %s" % " or ".join(pm.CLOCKS))
-            # The default is the line left out (game.ini as before).
-            want[k] = "" if v == pm.CLOCKS[0] else v
+        if k in pm.UNUSED_LOCAL_KEYS and k not in pm.MOVIE_DEFAULTS:
+            # No longer read: only its removal is taken.
+            if v:
+                raise Failure("bad_key", "%s is no longer used: the settings app picks the "
+                              "performance profile" % k)
+            want[k] = ""
             continue
         if k in pm.MOVIE_DEFAULTS:
             problem = v and pm.movie_problem(k, v)
             if problem:
                 raise Failure("bad_value", problem)
             want[k] = "" if v == pm.MOVIE_DEFAULTS[k] else v
+            continue
+        if k == "dlc_off":
+            try:
+                want[k] = " ".join(sorted(set(script("sdftp", "sdftp.py").dlc_off_list(v))))
+            except ValueError as e:
+                raise Failure("bad_value", "dlc_off: %s" % e)
             continue
         v = pm.user_path(v)
         want[k] = os.path.abspath(v) if v else ""
@@ -1213,6 +1254,71 @@ def cmd_set_local(args):
     if was and want.get("exefs"):
         carry_modules(was, want["exefs"])
     return {"local": game_info(args[0])["local"]}
+
+
+# --- DLC ----------------------------------------------------------------
+# The game's DLC (add-on content), found by scripts/sdftp.py's dlc_items in
+# the folder local.ini's dlc names, else in dlc/ of the game's dump folder.
+
+def dlc_scan(info):
+    """(the folder the DLC are found in, or "", sdftp dlc_items)."""
+    sd = script("sdftp", "sdftp.py")
+    local = info["local"]
+    root = os.path.expanduser(local.get("dlc") or "") or sd.dlc_default(local.get("exefs") or "")
+    if not root or not os.path.isdir(root):
+        return root, []
+    off = [w for w in (local.get("dlc_off") or "").split() if sd.DLC_ID_RE.fullmatch(w)]
+    pid = sd.npdm_program_id(dump_paths(info)[0]) if local.get("exefs") else None
+    return root, sd.dlc_items(root, pid, off)
+
+
+def dlc_built(items, on_only=False):
+    """What a shader pack holds of the DLC: [[id, version, files, bytes]] of
+    every DLC with content, on or off, so one turned on at the console is in
+    the pack already (on_only: of the DLC that are on)."""
+    return [[d["id"], d["version"], d["files"], d["bytes"]] for d in items
+            if d["kind"] == "content" and (d["on"] or not on_only)]
+
+
+JOB_DLC_ENV = "O2N_JOB_DLC"  # the DLC a shader job reads, as when it started
+
+
+def job_dlc(info):
+    """[(index, romfs folder, dlc_built entry)] of every DLC with content."""
+    return [(d["index"], d["romfs"], [d["id"], d["version"], d["files"], d["bytes"]])
+            for d in dlc_scan(info)[1] if d["kind"] == "content"]
+
+
+DLC_PACKAGES = (".nsp", ".nsz")  # files the DLC step does not read
+
+
+def dlc_packages(root):
+    """How many package files (NSP) are in the DLC folder itself."""
+    try:
+        return sum(1 for e in os.scandir(root)
+                   if e.name.lower().endswith(DLC_PACKAGES) and e.is_file())
+    except OSError:
+        return 0
+
+
+def dlc_state(info):
+    """The DLC for state: {"root", "chosen", "status", "items", "packages"}.
+    root: the folder they are found in; chosen: local.ini's dlc ("" when
+    the dump folder's dlc/ is taken); status: found, none (no DLC there) or
+    missing (the folder chosen is not there); items: id, index, version,
+    bytes, files, kind (content, unlock, refused), why (for refused) and
+    on (copied; content and unlock alike; every DLC with content is read for
+    shaders);
+    packages: the package files (NSP) in the folder itself, which are not
+    read."""
+    chosen = info["local"].get("dlc") or ""
+    root, items = dlc_scan(info)
+    status = ("missing" if chosen and not os.path.isdir(os.path.expanduser(chosen)) else
+              "found" if items else "none")
+    return {"root": root, "chosen": chosen, "status": status,
+            "items": [{k: d[k] for k in ("id", "index", "version", "bytes", "files", "kind",
+                                         "why", "on")} for d in items],
+            "packages": dlc_packages(root) if root else 0}
 
 
 # --- building -----------------------------------------------------------
@@ -1474,9 +1580,15 @@ def movies_check_key(info):
     pack = os.path.abspath(pack) if pack else ""
     romfs = dump_paths(info)[1]
     cra = os.path.join(REPO, "tools", "shaders", "o2n_cra.py")
-    return {"pack": pack, "pack_file": file_stamp(pack) if pack else None,
-            "romfs": romfs, "romfs_files": tree_stamp(romfs), "dump": dump_stamp(info),
-            "options": movie_options(), "tool": [file_sum(movies_tool()), file_sum(cra)]}
+    key = {"pack": pack, "pack_file": file_stamp(pack) if pack else None,
+           "romfs": romfs, "romfs_files": tree_stamp(romfs), "dump": dump_stamp(info),
+           "options": movie_options(), "tool": [file_sum(movies_tool()), file_sum(cra)]}
+    # Only with DLC on, so answers from before DLC stay. The check counts
+    # the movies of the DLC that are on.
+    dlc = dlc_built(dlc_scan(info)[1], on_only=True)
+    if dlc:
+        key["dlc"] = dlc
+    return key
 
 
 def tree_stamp(top):
@@ -1534,6 +1646,19 @@ def movies_state(info, folder):
         lack = len(result.get("missing") or []) + len(result.get("stale") or [])
     except (TypeError, ValueError):
         return {"status": "unknown", "wanted": None, "missing": None, "text": ""}
+    out = movies_answer(info, pack, wanted, lack)
+    # The DLC's movies: the movie pack holds the game's alone.
+    dlc = result.get("dlc_wanted")
+    if isinstance(dlc, int) and dlc > 0:
+        out["dlc_wanted"] = dlc
+        out["dlc_text"] = "%d DLC movie%s need%s re-encoding: the movie pack does not " \
+            "cover DLC." % (dlc, "" if dlc == 1 else "s", "s" if dlc == 1 else "")
+    return out
+
+
+def movies_answer(info, pack, wanted, lack):
+    """movies_state's answer from a check: wanted movies need re-encoding,
+    lack of them are not in the pack."""
     if wanted == 0:
         return {"status": "not_needed", "wanted": 0, "missing": 0,
                 "text": "No movie of this game needs re-encoding."}
@@ -1609,6 +1734,25 @@ def cmd_movies_check(args):
     if r.returncode or result is None:
         raise Failure("movies_failed", "The movie check stopped: %s" % redact(
             first or "exit %d" % r.returncode), "The Activity page has its output.")
+    # The DLC that are on: how many of their movies need re-encoding (the
+    # movie pack does not cover them; None when one could not be read).
+    dlc = [d for d in dlc_scan(info)[1] if d["on"] and d["kind"] == "content"]
+    if dlc:
+        result["dlc_wanted"] = 0
+    for d in dlc:
+        dwork = os.path.join(job_dir(folder), "movies", "check-dlc-%d" % d["index"])
+        os.makedirs(dwork, exist_ok=True)
+        r = subprocess.run([sys.executable, "-I", "-u", movies_tool(), "--max", made["size"],
+                            "--fps", made["fps"], "--list", d["romfs"], dwork], cwd=REPO,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           errors="replace")
+        m = re.search(r"^o2n_movies: \d+ WebM movies, (\d+) larger", r.stdout, re.M)
+        if r.returncode or not m:
+            emit("log", level="warn", text="DLC %d: its movies could not be checked" %
+                 d["index"])
+            result["dlc_wanted"] = None
+            break
+        result["dlc_wanted"] += int(m.group(1))
     save_movies_check(folder, info, result)
     return movies_state(info, folder)
 
@@ -1801,6 +1945,8 @@ def cmd_nup(args):
     total = sum(weight.values())
     before, results = 0, []
     for v in vers:
+        last = v == vers[-1]
+
         def progress(done, whole, v=v, before=before):
             if len(vers) == 1:
                 emit("progress", task="nup", done=done, total=whole, unit="bytes",
@@ -1808,7 +1954,8 @@ def cmd_nup(args):
             else:  # each version's share of the whole
                 emit("progress", task="nup", done=before + weight[v] * done // max(1, whole),
                      total=total, unit="bytes", text="Extracting")
-        r = nup_tool(["extract", nup, out] + sel(v), progress)
+        # The DLC once, with the last version.
+        r = nup_tool(["extract", nup, out] + sel(v) + ([] if last else ["--no-dlc"]), progress)
         refuse_wrong(r, v)  # NRO modules are checked through the RomFS
         results.append(r)
         before += weight.get(v, 0)
@@ -1817,7 +1964,11 @@ def cmd_nup(args):
     return {"exefs": r["exefs"], "root": dump_root(r["exefs"]), "folder": r["folder"],
             "bytes": sum(x["bytes"] for x in results),
             "written": sum(x["written"] for x in results),
-            "versions": [x["version"] for x in results]}
+            "versions": [x["version"] for x in results],
+            # The DLC written beside the game (index, version, error: exists
+            # or io for one that was not).
+            "dlc": [{k: x.get(k) for k in ("index", "version", "error")}
+                    for x in r.get("dlc") or []]}
 
 
 def cmd_adopt_local(args):
@@ -1954,10 +2105,83 @@ def pin_version(folder, version=None):
 
 def job_dir(folder, version=None):
     """The game's work folder; <folder>/<version> for one version of a
-    profile of several (default: the one in use)."""
+    profile of several (default: the one in use), except the version whose
+    builds the folder held before the profile was made for several
+    (root_version): its stay where they are."""
     d = os.path.join(work_root(), folder)
     v = work_version(folder) if version is None else version
-    return d if v is None else os.path.join(d, str(v))
+    return d if v is None or v == root_version(folder) else os.path.join(d, str(v))
+
+
+# A profile made for one update can later be made for several. Its work
+# folder then holds that update's builds directly (<work>/<game>/build, ...)
+# and its copy record names no update. Both stay that update's: the one the
+# chosen dump is when this is first seen, kept in <work>/<game>/version.json
+# (the other updates get <work>/<game>/<update>/), and the record's game code
+# gets that update. Without this the new profile would build the pack again,
+# re-encode the movies and call the copied code changed. Nothing is moved,
+# so a checkout of before still finds its files.
+ROOT_VERSION_FILE = "version.json"
+_root_versions = {}
+
+
+def root_version(folder):
+    """The update whose builds the game's work folder holds directly, for a
+    profile made for several that was made for one before; else None."""
+    if folder in _root_versions:
+        return _root_versions[folder]
+    pm = profile_mod()
+    d = os.path.join(games_dir(), folder)
+    root = os.path.join(work_root(), folder)
+    marker = os.path.join(root, ROOT_VERSION_FILE)
+    v = None
+    try:
+        with open(marker) as f:
+            v = json.load(f).get("version")
+        v = v if isinstance(v, int) else None
+    except (OSError, ValueError, AttributeError):
+        try:
+            several = pm.versions(d)
+        except pm.ProfileError:
+            several = []
+        loose = [n for n in (os.listdir(root) if several and os.path.isdir(root) else [])
+                 if not n.isdigit() and n != ROOT_VERSION_FILE]
+        if loose:
+            exefs = pm.local_exefs(d)
+            v = pm.matching_version(d, os.path.expanduser(exefs)) if exefs else None
+            if v is None:
+                return None  # no dump chosen yet: decided once there is one
+            tmp = "%s.%d.tmp" % (marker, os.getpid())
+            with open(tmp, "w") as f:
+                json.dump({"version": v}, f)
+            os.replace(tmp, marker)
+    _root_versions[folder] = v
+    return v
+
+
+def adopt_copied(folder):
+    """A copy record made while the profile was made for one update: its
+    game code gets the update it was (copy_now records it since)."""
+    pm = profile_mod()
+    d = os.path.join(games_dir(), folder)
+    try:
+        if not pm.versions(d):
+            return
+    except pm.ProfileError:
+        return
+    doc = read_copied_doc(folder)
+    code = doc.get("parts", {}).get("code") if isinstance(doc.get("parts"), dict) else None
+    stamp = code.get("stamp") if isinstance(code, dict) else None
+    if not isinstance(stamp, list) or any(isinstance(e, list) and e and e[0] == "version"
+                                          for e in stamp):
+        return
+    v = root_version(folder)
+    if v is None:
+        exefs = pm.local_exefs(d)
+        v = pm.matching_version(d, os.path.expanduser(exefs)) if exefs else None
+    if v is not None:
+        code["stamp"] = [["version", v]] + stamp
+        save_copied(folder, doc["parts"], doc.get("card"))
 
 
 def job_version(folder):
@@ -2443,6 +2667,11 @@ def pack_state(info, folder):
                            pack), 0
         if old_stamp(built.get("stamp")):
             upgrade_built_stamp(folder, info)
+        have = built.get("dlc") or []
+        if any(e not in have for e in dlc_built(dlc_scan(info)[1])):
+            # A DLC added or changed since the build.
+            return False, "The DLC changed since the last build: build it again.", \
+                int(built.get("failed") or 0)
         if uam_changed(folder, built):
             # A rebuild compiles only the shaders the new uam changes
             # (tools/shaders/uam/changes.json).
@@ -2458,9 +2687,10 @@ def pack_state(info, folder):
 # --- what was copied to the card -------------------------------------------
 
 COPIED_NAME = "copied.json"
-COPY_PARTS = ("title", "code", "ini", "pack", "movies", "romfs")
+COPY_PARTS = ("title", "code", "ini", "pack", "movies", "romfs", "dlc")
 COPY_TITLES = {"title": "Title (NSP)", "code": "Game code", "ini": "Game patches (game.ini)",
-               "pack": "Shader pack", "movies": "Movie pack", "romfs": "Game data"}
+               "pack": "Shader pack", "movies": "Movie pack", "romfs": "Game data",
+               "dlc": "DLC"}
 
 
 def copied_path(folder):
@@ -2481,21 +2711,36 @@ def read_copied(folder):
     return parts if isinstance(parts, dict) else {}
 
 
-def save_copied(folder, parts, card, removed_title=True):
+def save_copied(folder, parts, card, removed_title=True, card_version=True, card_items=True):
     """removed_title: the title's record from before its file was removed
     on the card (drop_copied), so a copy of the same title asks for no
-    reinstall; True keeps the one recorded, None drops it."""
+    reinstall; True keeps the one recorded, None drops it. card_version: the
+    version the console starts (card_active_version); card_items: the
+    parked versions and DLC on the card (sdftp.py rm_items). For both, True
+    keeps the one recorded while the card is the same, None drops it."""
     path = copied_path(folder)
+    old = read_copied_doc(folder)
     if removed_title is True:
-        removed_title = read_copied_doc(folder).get("removed_title")
+        removed_title = old.get("removed_title")
+    if card_version is True:
+        card_version = old.get("card_version") if old.get("card") == card else None
+    if card_items is True:
+        card_items = old.get("card_items") if old.get("card") == card else None
     doc = {"parts": parts}
     if card:
         doc["card"] = card
     if isinstance(removed_title, dict) and "title" not in parts:
         doc["removed_title"] = removed_title
-    with open(path + ".tmp", "w") as f:
+    if isinstance(card_version, int) and not isinstance(card_version, bool):
+        doc["card_version"] = card_version
+    if isinstance(card_items, dict):
+        doc["card_items"] = card_items
+    # One file per process: two writing at once each replace the record
+    # whole.
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
         json.dump(doc, f, indent=1, sort_keys=True)
-    os.replace(path + ".tmp", path)
+    os.replace(tmp, path)
 
 
 def write_copied(folder, now, parts, extra=None):
@@ -2537,14 +2782,21 @@ def same_card(folder, cid):
 
 
 def game_ini_hash(folder):
-    """The game.ini push would write now (sdftp.py ini_text), hashed."""
+    """The game.ini push would write now (sdftp.py ini_text), hashed. A
+    profile of several versions adds each other version's own game.ini
+    (sdftp.py other_version_inis), so a change to another version's words is
+    copied too: the settings app switches to that one."""
     sd = script("sdftp", "sdftp.py")
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             _, text = sd.ini_text(profile_dir(folder))
+            others = sd.other_version_inis(profile_dir(folder))
     except BaseException:  # a profile it refuses: nothing to compare
         return None
-    return hashlib.sha1(text).hexdigest()
+    h = hashlib.sha1(text)
+    for v, data in others:
+        h.update(b"\0%d\0" % v + data)
+    return h.hexdigest()
 
 
 def copy_now(info, folder):
@@ -2581,7 +2833,22 @@ def copy_now(info, folder):
     movies = os.path.expanduser(info["local"].get("movie_pack") or "")
     if movies and os.path.isfile(movies):
         now["movies"] = [os.path.abspath(movies), file_stamp(movies)]
+    now["dlc"] = dlc_copy_stamp(info, folder, have_dump)
     return now
+
+
+def dlc_copy_stamp(info, folder, have_dump):
+    """The DLC part as push-dlc would copy it now: [[id, version, files,
+    bytes, newest]] of the DLC that are on; [] for none after a copy with
+    some (the card's are turned off then); None: nothing to copy, or the
+    DLC or the game's dump not there to tell."""
+    chosen = os.path.expanduser(info["local"].get("dlc") or "")
+    if not have_dump or (chosen and not os.path.isdir(chosen)):
+        return None
+    stamp = [[d["id"], d["version"], d["files"], d["bytes"], d["newest"]]
+             for d in dlc_scan(info)[1] if d["on"]]
+    old = read_copied(folder).get("dlc")
+    return stamp if stamp or (isinstance(old, dict) and old.get("stamp")) else None
 
 
 def title_icon(info):
@@ -2603,17 +2870,30 @@ def copied_code_stamp(stamp, modules):
             if isinstance(e, list) and e and (e[0] == "version" or e[0] in modules)]
 
 
+def card_version(info, folder):
+    """The version the console starts, as the last card read found it
+    (card_active_version), for a profile of several versions; else None."""
+    v = read_copied_doc(folder).get("card_version") if info["several_versions"] else None
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
 def copy_state(info, folder, now=None):
     now = now if now is not None else copy_now(info, folder)
     done = read_copied(folder)
     modules = script("sdftp", "sdftp.py").MODULES
+    # The console starts another version than the one chosen here (switched
+    # in the settings app): the next copy switches it back, so the code and
+    # game.ini count as changed (push-ini parks and restores the folders).
+    cv = card_version(info, folder)
+    switched = cv is not None and info["version"] is not None and cv != info["version"]
     parts = []
     for pid in COPY_PARTS:
         cur, old = now.get(pid), done.get(pid)
         if cur is None:
             if pid == "movies" and isinstance(old, dict):
                 status = "removed"  # copied before, none now: off the card
-            elif pid in ("pack", "movies"):
+            elif pid in ("pack", "movies") or (
+                    pid == "dlc" and not (isinstance(old, dict) and old.get("stamp"))):
                 continue  # none chosen or built: not part of the game yet
             else:
                 status = "missing"
@@ -2624,6 +2904,8 @@ def copy_state(info, folder, now=None):
             status = "changed"
         else:
             status = "copied"
+        if status == "copied" and switched and pid in ("code", "ini"):
+            status = "changed"
         parts.append({"id": pid, "title": COPY_TITLES[pid], "status": status,
                       "time": old.get("time") if isinstance(old, dict) else None})
     return parts
@@ -2665,6 +2947,7 @@ def cmd_shaders(args):
     pin_version(folder, pm.version_for(profile_dir(folder), exefs)
                 if info["several_versions"] else None)
     os.environ[JOB_DUMP_ENV] = exefs
+    os.environ[JOB_DLC_ENV] = json.dumps(job_dlc(info))
     check_output()
     if info["loads_modules"] and not have_modules(info):
         raise Failure("no_modules", "This game loads code at run time, and some of its shaders "
@@ -2849,6 +3132,10 @@ def cmd_job_run(args):
             info["local"]["exefs"] = os.environ[JOB_DUMP_ENV]
         exefs, romfs, _ = dump_paths(info)
         stamp = dump_stamp(info)
+        try:
+            dlc = [(int(i), str(r), e) for i, r, e in json.loads(os.environ[JOB_DLC_ENV])]
+        except (KeyError, ValueError, TypeError):
+            dlc = job_dlc(info)
         extract_dir = os.path.join(d, "extract")
         build_dir = os.path.join(d, "build")
         keep_built_uam(folder, build_dir)
@@ -2863,12 +3150,15 @@ def cmd_job_run(args):
         # The extraction is kept while the dump, its modules and the
         # extractor are the same.
         want = {"dump": stamp, "extractor": file_hash(extract)}
+        if dlc:  # only with DLC, so extractions from before DLC stay
+            want["dlc"] = [e for _i, _r, e in dlc]
         stamp_file = os.path.join(extract_dir, "stamp.json")
         try:
             with open(stamp_file) as f:
                 had = json.load(f)
             kept = (isinstance(had, dict) and had.get("extractor") == want["extractor"] and
                     same_dump(had.get("dump"), info) and
+                    had.get("dlc", []) == want.get("dlc", []) and
                     os.path.isfile(os.path.join(extract_dir, "summary.txt")))
         except (OSError, ValueError):
             had, kept = None, False
@@ -2878,12 +3168,14 @@ def cmd_job_run(args):
                 json.dump(want, f)
             os.replace(stamp_file + ".tmp", stamp_file)
         if kept:
-            emit("log", level="info", text="extract: kept (the dump and the extractor are the "
-                 "same as last time)")
+            emit("log", level="info", text="extract: kept (the dump%s and the extractor are "
+                 "the same as last time)" % (", its DLC" if dlc else ""))
         else:
             if os.path.isfile(stamp_file):
                 os.unlink(stamp_file)
-            run_tool(folder, "extract", [vpy, "-I", extract, exefs, romfs, extract_dir])
+            run_tool(folder, "extract", [vpy, "-I", extract] +
+                     [x for i, r, _e in dlc for x in ("--romfs", "dlc%d=%s" % (i, r))] +
+                     [exefs, romfs, extract_dir])
             with open(stamp_file + ".tmp", "w") as f:
                 json.dump(want, f)
             os.replace(stamp_file + ".tmp", stamp_file)
@@ -2911,6 +3203,8 @@ def cmd_job_run(args):
         choose_pack(folder, "shader_pack", pack)
         ended = time.time()
         built = {"pack": pack, "stamp": stamp, "failed": failed, "ended": ended}
+        if dlc:
+            built["dlc"] = [e for _i, _r, e in dlc]
         uam, uam_id = read_tools_stamp(build_dir)  # the uam that built it
         built.update({k: v for k, v in (("uam", uam), ("uam_id", uam_id)) if v})
         write_job(folder, state="done", step="done", failed=failed, pack=pack, ended=ended,
@@ -3083,18 +3377,22 @@ def cmd_card(args, via):
         root = sd.ROOT if hasattr(sd, "ROOT") else "/switch/ounce2nx"
         games = sorted(n for n in card.list(root + "/games")) if card.exists(root) else []
         names = [posixpath_base(g) for g in games]
-        dropped = reconcile_copied(sd, card, names) if card.exists(root) else {}
+        dropped, followed = reconcile_copied(sd, card, names) if card.exists(root) else ({}, {})
         return {"reachable": True, "ounce2nx": card.exists(root), "games": names,
-                "dropped": dropped}
+                "dropped": dropped, "followed": followed}
     return with_card(via, fn)
 
 
 def reconcile_copied(sd, card, on_card, folders=None):
-    """Takes parts removed on the console (the settings app's Remove) off
-    each game's copy record (or those of `folders`), when the record is
-    this card's. Reads only."""
+    """Brings each game's copy record (or those of `folders`) up to the
+    card, when the record is this card's: parts removed on the console (the
+    settings app's Remove) come off it, DLC turned on or off there are taken
+    over (follow_dlc) and the version the console starts is kept
+    (card_active_version). Returns (dropped, followed): {folder: [parts]}
+    and {folder: {"dlc_on", "dlc_off", "card_version"}} of what changed.
+    Reads the card only."""
     cid = read_card_id(sd, card)
-    out = {}
+    out, followed = {}, {}
     d = games_dir()
     if folders is None:
         folders = sorted(os.listdir(d)) if os.path.isdir(d) else []
@@ -3102,11 +3400,27 @@ def reconcile_copied(sd, card, on_card, folders=None):
         if not os.path.isfile(os.path.join(d, folder, "profile.ini")):
             continue
         done = read_copied(folder) if os.path.isfile(copied_path(folder)) else {}
-        if not done or not cid or read_copied_doc(folder).get("card") != cid:
+        if not cid or read_copied_doc(folder).get("card") != cid:
             continue
         try:
             prof = sd.read_profile(os.path.join(d, folder))
         except SystemExit:
+            continue
+        if not done:
+            # Nothing on the record (an uninstall): only what is left on the
+            # card to remove one by one, and the version it starts.
+            items = sd.rm_items(card, prof["folder"]) if prof["folder"] in on_card else \
+                {"parked": [], "dlc": []}
+            got = {}
+            cv = card_active_version(sd, card, prof["folder"]) \
+                if sd.o2n_profile.versions(os.path.join(d, folder)) and \
+                prof["folder"] in on_card else None
+            if set_card_version(folder, cv):
+                got["card_version"] = cv
+            if set_card_items(folder, items):
+                got["card_items"] = items
+            if got:
+                followed[folder] = got
             continue
         title = sd.o2n_profile.title_name(prof["name"], prof["folder"])
         # A stopped copy's .part file and the modules the game saved are not
@@ -3114,17 +3428,200 @@ def reconcile_copied(sd, card, on_card, folders=None):
         parts = [p for p in sd.RM_PARTS if p != "fix"] if prof["folder"] in on_card else ["title"]
         have = {p for p, path in sd.rm_targets(card, prof["folder"], title, parts)
                 if not path.endswith(".part") and not path.endswith("/modules")}
+        several = bool(sd.o2n_profile.versions(os.path.join(d, folder)))
         if prof["folder"] in on_card:
             names = card.list("%s/games/%s" % (sd.ROOT, prof["folder"]))
             if "game.ini" in names:
                 have.add("ini")
             if "shaders.pack" not in names:
                 have.discard("pack")
+            if several:
+                # The code and data copied are one version's: they count
+                # only while its own folder (active or parked) holds them.
+                for part, subs in (("code", ("exefs",)), ("romfs", ("romfs", sd.ROMFS_PACK_DIR))):
+                    v = copied_version(sd, done.get(part), part)
+                    if v is not None and not version_holds(sd, card, prof["folder"], v, subs):
+                        have.discard(part)
+                # The game.ini copied goes into the code's version folder
+                # too (the settings app switches to it): without it there,
+                # the patches are due again.
+                v = copied_version(sd, done.get("code"), "code")
+                if v is not None and not version_holds(sd, card, prof["folder"], v,
+                                                       ("game.ini",)):
+                    have.discard("ini")
         gone = [p for p in COPY_PARTS if p in done and p not in have]
         if gone:
             drop_copied(folder, gone)
             out[folder] = gone
-    return out
+        got = {}
+        items = sd.rm_items(card, prof["folder"]) if prof["folder"] in on_card else \
+            {"parked": [], "dlc": []}
+        if prof["folder"] in on_card:
+            try:
+                got = follow_dlc(sd, card, folder, prof["folder"], game_info(folder))
+            except Failure:
+                got = {}
+            # A DLC removed on the console (neither <id> nor <id>.off left)
+            # goes again with the next copy.
+            rec = read_copied(folder).get("dlc")
+            stamp = rec.get("stamp") if isinstance(rec, dict) else None
+            ids = [e[0] for e in stamp if isinstance(e, list) and e and e[0] not in items["dlc"]] \
+                if isinstance(stamp, list) else []
+            if ids and drop_copied_dlc(folder, ids):
+                out[folder] = out.get(folder, []) + ([] if "dlc" in out.get(folder, []) else
+                                                     ["dlc"])
+        cv = card_active_version(sd, card, prof["folder"]) \
+            if several and prof["folder"] in on_card else None
+        if set_card_version(folder, cv):
+            got["card_version"] = cv
+        if set_card_items(folder, items):
+            got["card_items"] = items
+        if got:
+            followed[folder] = got
+    return out, followed
+
+
+# --- following the console -------------------------------------------------
+# The settings app switches a game's version and turns its DLC on or off on
+# the card. The card read (card, and each push before it copies) takes that
+# over when the copy record is this card's: a DLC turned on or off, unless
+# a change made here waits for its copy, and the version the console starts
+# (card_version). The version chosen here never follows the card: a copy
+# switches the console back.
+
+def card_active_version(sd, card, folder):
+    """The version of the game the console starts, as the runtime picks it
+    (src/common/dump.c): the highest updates/<n> (digits only) with
+    exefs/main, else base with exefs/main; None when there is neither."""
+    top = "%s/games/%s" % (sd.ROOT, folder)
+    best = None
+    for n in card.list(top + "/updates"):
+        if re.fullmatch(r"[0-9]+", n) and int(n) <= 0xFFFFFFFF and \
+                (best is None or int(n) > best) and \
+                card.size("%s/updates/%s/exefs/main" % (top, n)) is not None:
+            best = int(n)
+    if best is None and card.size(top + "/base/exefs/main") is not None:
+        best = 0
+    return best
+
+
+def set_card_version(folder, version):
+    """Keeps the version the console starts in the copy record; True when it
+    changed."""
+    doc = read_copied_doc(folder)
+    if doc.get("card_version") == version:
+        return False
+    save_copied(folder, read_copied(folder), doc.get("card"), card_version=version)
+    return True
+
+
+def set_card_items(folder, items):
+    """Keeps the parked versions and DLC on the card (sdftp.py rm_items) in
+    the copy record; True when they changed."""
+    doc = read_copied_doc(folder)
+    if doc.get("card_items") == items:
+        return False
+    save_copied(folder, read_copied(folder), doc.get("card"), card_items=items)
+    return True
+
+
+def card_items(folder):
+    """The parked versions and DLC on the card as the last card read found
+    them: {"parked": [numbers], "dlc": [IDs]}; None when not known."""
+    items = read_copied_doc(folder).get("card_items")
+    if not isinstance(items, dict):
+        return None
+    parked = items.get("parked")
+    dlc = items.get("dlc")
+    if not isinstance(parked, list) or not isinstance(dlc, list) or \
+            not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in parked) or \
+            not all(isinstance(i, str) and re.fullmatch(r"[0-9a-f]{16}", i) for i in dlc):
+        return None
+    return {"parked": parked, "dlc": dlc}
+
+
+def drop_copied_dlc(folder, ids):
+    """Takes single DLC off the copy record (removed from the card): while
+    they are on here, the DLC part is due again. True when one was there."""
+    done = read_copied(folder)
+    rec = done.get("dlc")
+    stamp = rec.get("stamp") if isinstance(rec, dict) else None
+    if not isinstance(stamp, list):
+        return False
+    keep = [e for e in stamp if not (isinstance(e, list) and e and e[0] in ids)]
+    if len(keep) == len(stamp):
+        return False
+    done["dlc"] = dict(rec, stamp=keep)
+    save_copied(folder, done, read_copied_doc(folder).get("card"))
+    return True
+
+
+def copied_version(sd, part, pid):
+    """The version a copy record's code or data part was copied from (a
+    profile of several versions), else None."""
+    stamp = part.get("stamp") if isinstance(part, dict) else None
+    if pid == "code" and isinstance(stamp, list):
+        v = next((e[1] for e in stamp if isinstance(e, list) and len(e) == 2 and
+                  e[0] == "version"), None)
+        return v if isinstance(v, int) else None
+    if pid == "romfs" and isinstance(stamp, str):
+        return sd.o2n_profile.dump_version(os.path.join(os.path.dirname(stamp), "exefs"))
+    return None
+
+
+def version_holds(sd, card, folder, version, names):
+    """Whether one of the version's folders on the card (base or
+    updates/<n>, parked ones too) holds one of `names`."""
+    top = "%s/games/%s" % (sd.ROOT, folder)
+    if version == 0:
+        subs = [n for n in card.list(top) if n == "base" or n.startswith("base" + sd.PARKED)]
+    else:
+        subs = ["updates/" + n for n in card.list(top + "/updates")
+                if n == str(version) or n.startswith("%d%s" % (version, sd.PARKED))]
+    return any(n in card.list("%s/%s" % (top, sub)) for sub in subs for n in names)
+
+
+def follow_dlc(sd, card, folder, game, info):
+    """Takes over the DLC turned on or off on the console. Each DLC has
+    three states: the copy record's (on: in the DLC part's stamp),
+    local.ini's (dlc_off) and the card's (<id>: on, <id>.off: off). Where
+    local.ini matches the record and the card differs, local.ini and the
+    record take the card's (no copy is due for it); where local.ini differs
+    from the record, the change made here waits for its copy. Returns
+    {"dlc_on": [...], "dlc_off": [...]} of the DLC taken over."""
+    rec = read_copied(folder).get("dlc")
+    stamp = rec.get("stamp") if isinstance(rec, dict) else None
+    if not isinstance(stamp, list):
+        return {}
+    items = [x for x in dlc_scan(info)[1] if x["kind"] != "refused"]
+    names = {n.lower() for n in card.list("%s/games/%s/%s" % (sd.ROOT, game, sd.DLC_DIR))}
+    old = {e[0]: e for e in stamp if isinstance(e, list) and e and isinstance(e[0], str)}
+    on, off = [], []
+    for x in items:
+        i = x["id"]
+        at = True if i in names else False if i + sd.DLC_OFF in names else None
+        if at is None or x["on"] != (i in old) or at == (i in old):
+            continue
+        (on if at else off).append(i)
+    if not on and not off:
+        return {}
+    # local.ini as it is now, not as it was before the card was read: a DLC
+    # ticked or unticked here meanwhile keeps its choice.
+    now_off = read_keys(profile_dir(folder))[0].get("dlc_off") or ""
+    words = [w.lower() for w in now_off.replace(",", " ").split() if sd.DLC_ID_RE.fullmatch(w)]
+    cmd_set_local([folder, "dlc_off=" + " ".join(sorted(
+        {w for w in words if w not in on} | set(off)))])
+    # In the order dlc_copy_stamp gives; a DLC kept on keeps its entry, so
+    # one changed here since still shows as changed.
+    found = {x["id"] for x in items}
+    new = [[x["id"], x["version"], x["files"], x["bytes"], x["newest"]] if x["id"] in on
+           else old[x["id"]] for x in items if x["id"] in on or (x["id"] in old and
+                                                               x["id"] not in off)]
+    new += [e for i, e in old.items() if i not in found]
+    done = read_copied(folder)
+    done["dlc"] = dict(done["dlc"], stamp=new)
+    save_copied(folder, done, read_copied_doc(folder).get("card"))
+    return {k: v for k, v in (("dlc_on", on), ("dlc_off", off)) if v}
 
 
 def posixpath_base(p):
@@ -3134,7 +3631,7 @@ def posixpath_base(p):
 PUSH = {
     "game": "cmd_push_game", "ini": "cmd_push_ini", "nsp": "cmd_push_nsp",
     "fix": "cmd_push_fix", "movies": "cmd_push_movies", "romfs": "cmd_push_romfs",
-    "pack": "cmd_push_pack", "code": "cmd_push_code",
+    "pack": "cmd_push_pack", "code": "cmd_push_code", "dlc": "cmd_push_dlc",
 }
 
 
@@ -3142,7 +3639,7 @@ PUSH = {
 # nothing, since the pack's record holds the pack and its fix pack together.
 PUSH_RECORDS = {"game": ("title", "code", "ini", "pack", "movies"), "nsp": ("title",),
                 "ini": ("ini",), "movies": ("movies",), "romfs": ("romfs",), "fix": (),
-                "pack": ("pack",), "code": ("code",)}
+                "pack": ("pack",), "code": ("code",), "dlc": ("dlc",)}
 
 
 def changed_pushes(parts):
@@ -3154,7 +3651,8 @@ def changed_pushes(parts):
     # Each part on its own: a new pack needs no new title on the console,
     # and goes while the title is not built.
     todo = [push for pid, push in (("code", "code"), ("title", "nsp"), ("ini", "ini"),
-                                   ("pack", "pack"), ("movies", "movies"), ("romfs", "romfs"))
+                                   ("pack", "pack"), ("movies", "movies"), ("romfs", "romfs"),
+                                   ("dlc", "dlc"))
             if st.get(pid) in stale]
     if st.get("movies") == "removed":
         todo.append("unmovies")
@@ -3178,12 +3676,39 @@ def remove_movies(sd, card, d, folder):
 # Card parts (sdftp.py rm-game, the settings app's Remove) and the copy record
 # parts each takes off: a removed part counts as not copied. fix takes the
 # pack's record, which holds the pack and its fix pack together.
-REMOVE_RECORDS = {"romfs": ("romfs",), "code": ("code",), "pack": ("pack",), "fix": ("pack",),
+REMOVE_RECORDS = {"romfs": ("romfs",), "other": (), "dlc": ("dlc",), "code": ("code",),
+                  "pack": ("pack",),
+                  "fix": ("pack",),
                   "movies": ("movies",), "logs": (), "settings": (), "title": ("title",),
                   "all": COPY_PARTS}
-REMOVE_TITLES = (("romfs", "Game data"), ("code", "Game code"), ("pack", "Shader pack"),
+# "other": offered only for a profile of several versions (remove_titles).
+REMOVE_TITLES = (("romfs", "Game data"), ("other", "Other versions"), ("dlc", "DLC"),
+                 ("code", "Game code"),
+                 ("pack", "Shader pack"),
                  ("fix", "Shader fix pack"), ("movies", "Movie pack"), ("logs", "Logs"),
                  ("settings", "Settings"), ("title", "Title (NSP)"))
+
+
+def remove_card_rows(info, folder):
+    """The rows of Remove for the card: each part, but a row for each parked
+    version and each DLC the last card read found (other:<version>,
+    dlc:<ID>); while that is not known, Other versions (a profile of several
+    versions) and DLC whole."""
+    items = card_items(folder)
+    rows = []
+    for p, t in REMOVE_TITLES:
+        if p == "other" and items is not None:
+            for v in items["parked"]:
+                name = info.get("version_names", {}).get(str(v))
+                rows.append({"id": "other:%s" % ("base" if v == 0 else v),
+                             "title": "Version " + name if name else
+                             "Base game" if v == 0 else "Update %d" % v})
+        elif p == "dlc" and items is not None:
+            rows += [{"id": "dlc:" + i, "title": "DLC %d" % (int(i, 16) & 0xFFF)}
+                     for i in items["dlc"]]
+        elif p != "other" or info["several_versions"]:
+            rows.append({"id": p, "title": t})
+    return rows
 
 
 def read_card_id(sd, card):
@@ -3213,14 +3738,18 @@ def drop_copied(folder, parts, keep_title=True):
 
 
 def remove_parts(args):
+    """The parts asked for; a single version or DLC is other:<version> or
+    dlc:<ID> (sdftp.py rm_item)."""
     if len(args) != 2:
         raise Failure("usage", "usage: remove <folder> <part>[,<part>...] [--dry-run]; parts: "
-                      "%s, or all" % " ".join(p for p in REMOVE_RECORDS if p != "all"))
-    parts = [p for p in args[1].split(",") if p]
-    if not parts or any(p not in REMOVE_RECORDS for p in parts) or \
+                      "%s, or all; other:<version> and dlc:<ID> one version or DLC" %
+                      " ".join(p for p in REMOVE_RECORDS if p != "all"))
+    sd = script("sdftp", "sdftp.py")
+    parts = [p.lower() if p.startswith("dlc:") else p for p in args[1].split(",") if p]
+    if not parts or any(p not in REMOVE_RECORDS and sd.rm_item(p) is None for p in parts) or \
             ("all" in parts and len(parts) > 1):
-        raise Failure("usage", "Parts: %s, or all alone." %
-                      ", ".join(p for p in REMOVE_RECORDS if p != "all"))
+        raise Failure("usage", "Parts: %s, or all alone; other:<version> and dlc:<ID> one "
+                      "version or DLC." % ", ".join(p for p in REMOVE_RECORDS if p != "all"))
     return parts
 
 
@@ -3243,9 +3772,16 @@ def cmd_remove(args, via):
         ours = record_is_cards(folder, read_card_id(sd, card))
         if ours:
             # Off the record first: a removal that stops shows them as not
-            # copied, and the next copy sends them again.
-            drop_copied(folder, [r for p in parts for r in REMOVE_RECORDS[p]],
-                        keep_title="all" not in parts)
+            # copied, and the next copy sends them again. Game code of a
+            # profile of several versions takes each version's own game.ini;
+            # a single DLC only its own entry. A single version: the card
+            # read below finds what it held.
+            records = [r for p in parts if p in REMOVE_RECORDS for r in REMOVE_RECORDS[p]]
+            if "code" in parts and sd.o2n_profile.versions(d):
+                records.append("ini")
+            drop_copied(folder, records, keep_title="all" not in parts)
+            drop_copied_dlc(folder, [i for k, i in (sd.rm_item(p) or ("", "") for p in parts)
+                                     if k == "dlc"])
         count = [0]
 
         def done(path):
@@ -3254,6 +3790,10 @@ def cmd_remove(args, via):
                 emit("progress", task="remove", done=count[0], total=0, unit="files",
                      text="Removing")
         targets = sd.remove_game(card, prof["folder"], title, parts, done=done)
+        if ours:
+            # The code and data of a removed version, and what is left to
+            # remove one by one (state's remove).
+            reconcile_copied(sd, card, card.list(sd.ROOT + "/games"), [folder])
         return {"removed": [{"part": p, "path": path} for p, path in targets],
                 "files": count[0], "record": ours, "title_note": "all" in parts}
     res = with_card(via, fn)
@@ -3437,13 +3977,14 @@ def cmd_push(args, via):
     if args[1] == "game" and any(p["id"] == "movies" and p["status"] == "removed"
                                  for p in copy_state(info, folder)):
         todo.append("unmovies")
-    if any(p in ("game", "code", "romfs") for p in todo):
+    if any(p in ("game", "code", "romfs", "dlc") for p in todo):
         refuse_wrong_dump(info)
 
     sent = []
 
     def fn(sd, card):
-        nonlocal todo, before, removed_title
+        nonlocal todo, before, removed_title, info
+        game = sd.read_profile(d)["folder"]
         if not same_card(folder, card_id(sd, card)):
             # Another SD card than the last copy: it gets everything.
             emit("log", level="info", text="Another SD card than the last copy: the record "
@@ -3452,10 +3993,18 @@ def cmd_push(args, via):
             removed_title = None
             if args[1] == "changed":
                 todo = changed_pushes(copy_state(info, folder))
-        elif args[1] == "changed" and \
-                reconcile_copied(sd, card, card.list(sd.ROOT + "/games"), [folder]):
-            # Parts removed on the console go again.
-            todo = changed_pushes(copy_state(info, folder))
+        elif any(reconcile_copied(sd, card, card.list(sd.ROOT + "/games"), [folder])):
+            # Parts removed on the console go again; DLC turned on or off
+            # there are taken over, and another version started there is
+            # switched back.
+            info = game_info(folder)
+            if args[1] == "changed":
+                todo = changed_pushes(copy_state(info, folder))
+                if any(p in ("code", "romfs", "dlc") for p in todo):
+                    refuse_wrong_dump(info)
+        # The parked versions and DLC change with the copy: until it has
+        # ended, Remove offers them whole (a copy stopped half way).
+        set_card_items(folder, None)
         # What was sent, not found the same on the card already.
         send = card.send
 
@@ -3473,6 +4022,10 @@ def cmd_push(args, via):
             icon = title_icon(info)
             getattr(sd, PUSH[push])(card, [d])
             write_copied(folder, now, PUSH_RECORDS[push], {"title": {"icon": icon}})
+        if info["several_versions"]:
+            # The copy parks and restores version folders.
+            set_card_version(folder, card_active_version(sd, card, game))
+        set_card_items(folder, sd.rm_items(card, game))
         # The settings app goes with every copy (push-game sends it itself):
         # it shows only the rows its own code knows, so one older than the
         # runtime hides new ones. The same file is left alone.

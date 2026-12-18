@@ -60,7 +60,9 @@ stale() { # <output> <stamp file> <stamp>
 }
 UAM_STAMP=$(stamp_of "$PATCH")
 XLATE_SC="${O2N_XLATE_SELF_CONTAINED:-0}"
-XLATE_STAMP="$(stamp_of "$ROOT/tools/shaders/xlate" "$ROOT/third_party/ryujinx-shader")-sc$XLATE_SC"
+# -map-nolink: built with the folder's path mapped and without source link
+# (below); an older build counts as stale.
+XLATE_STAMP="$(stamp_of "$ROOT/tools/shaders/xlate" "$ROOT/third_party/ryujinx-shader")-sc$XLATE_SC-map-nolink"
 
 # --- uam ---------------------------------------------------------------------
 if stale "$UAM_BIN" "$UAM_BIN.stamp" "$UAM_STAMP"; then
@@ -132,12 +134,21 @@ if stale "$XLATE_OUT/o2n_xlate.dll" "$XLATE_OUT/.o2n-stamp" "$XLATE_STAMP"; then
     # One kind at a time: a self-contained build leaves the runtime's files.
     rm -rf "${XLATE_OUT:?}"
     # No shared build servers: they outlive the build and hold the tree.
-    # Without the commit in the assembly's version: the same translator from
-    # the same source at every commit (packs translate again for another).
+    # The same translator from the same source at every commit and in every
+    # folder (packs translate again for another one): no commit in the
+    # assembly's version, and the folder's path mapped to one name (an
+    # assembly holds its .pdb's path, and the regular expression generator
+    # names its types after a hash of its file's path). No source link: in a
+    # git checkout it writes the repository's address and commit into the
+    # .pdb, and the .dll carries the .pdb's checksum.
+    case "$ROOT" in
+        *[,\;=]*) fail "the translator build maps the path of $ROOT, which may not hold , ; or =" ;;
+    esac
     dotnet publish "$ROOT/tools/shaders/xlate/o2n_xlate.csproj" -c Release --nologo \
         -o "$XLATE_OUT" --artifacts-path "$ROOT/external/xlate-build" "${sc[@]}" \
         -nodeReuse:false -p:UseSharedCompilation=false \
-        -p:IncludeSourceRevisionInInformationalVersion=false
+        -p:IncludeSourceRevisionInInformationalVersion=false "-p:PathMap=$ROOT=/o2n" \
+        -p:EnableSourceLink=false -p:EmbedUntrackedSources=false
     if [ "$XLATE_SC" = 1 ]; then
         # The runtime's LTTng trace provider links liblttng-ust, which few
         # systems have; .NET runs without it.

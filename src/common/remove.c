@@ -9,13 +9,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "o2n/dlc.h"
 #include "o2n/gsfold.h"
 #include "o2n/nvn_pack.h"
 #include "o2n/romfs.h"
 
 static const char *const TITLES[O2N_RM_PARTS + 1] = {
-    "Game data", "Game code", "Shader pack", "Shader fix pack", "Movie pack",
-    "Logs",      "Settings",  "Title (NSP)", "Uninstall game",
+    "Game data", "Other versions", "DLC",      "Game code",   "Shader pack",
+    "Shader fix pack", "Movie pack", "Logs",   "Settings",    "Title (NSP)",
+    "Uninstall game",
 };
 
 const char *o2n_remove_title(unsigned part)
@@ -150,7 +152,11 @@ static void add(Builder *b, uint8_t part, const char *fmt, const char *a, const 
         return;
     }
     for (uint32_t k = 0; k < b->plan->count; k++) {
-        if (strcmp(b->plan->t[k].path, path) == 0) {
+        const O2nRemoveTarget *t = &b->plan->t[k];
+        size_t tn = strlen(t->path);
+        /* The same path, or one inside a folder that goes already. */
+        if (strcmp(t->path, path) == 0 ||
+            (t->dir && strncmp(t->path, path, tn) == 0 && path[tn] == '/')) {
             return;
         }
     }
@@ -218,8 +224,71 @@ static int version_dirs(const char *game, char (*out)[O2N_PATH_MAX], int max)
 
 #define VERSIONS_MAX 64
 
+/* A parked version folder (sdftp.py park_updates): base.off*, or
+   updates/<digits>.off*. Its version into *number: 0 the base game, else
+   the update's number. */
+static bool parked_version(const char *path, uint32_t *number)
+{
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    *number = 0;
+    if (strncmp(name, "base.off", 8) == 0) {
+        return true;
+    }
+    const char *p = name;
+    uint64_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v < 0xFFFFFFFFu ? v * 10 + (uint64_t)(*p - '0') : v;
+        p++;
+    }
+    *number = v > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)v;
+    return p > name && strncmp(p, ".off", 4) == 0 && strstr(path, "/updates/") != NULL;
+}
+
+/* A DLC folder's name: <id>, or <id>.off when turned off (o2n/content.h). */
+static bool dlc_folder(const char *name, uint64_t *id)
+{
+    char plain[17];
+    size_t n = strlen(name);
+    if (n == 20 && strcmp(name + 16, ".off") == 0) {
+        memcpy(plain, name, 16);
+        plain[16] = 0;
+        name = plain;
+    } else if (n != 16) {
+        return false;
+    }
+    return o2n_dlc_parse_name(name, id);
+}
+
+static bool has_version(const O2nRemoveItems *items, uint32_t v)
+{
+    for (uint32_t k = 0; k < items->versions; k++) {
+        if (items->version[k] == v) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool has_dlc(const O2nRemoveItems *items, uint64_t id)
+{
+    for (uint32_t k = 0; k < items->dlcs; k++) {
+        if (items->dlc[k] == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int o2n_remove_plan(const char *root, const char *folder, const char *title, uint32_t parts,
                     O2nRemovePlan *plan, char *err, size_t errsz)
+{
+    return o2n_remove_plan_items(root, folder, title, parts, NULL, plan, err, errsz);
+}
+
+int o2n_remove_plan_items(const char *root, const char *folder, const char *title,
+                          uint32_t parts, const O2nRemoveItems *only, O2nRemovePlan *plan,
+                          char *err, size_t errsz)
 {
     Builder b = {plan, err, errsz, 0};
     char game[O2N_PATH_MAX];
@@ -243,18 +312,53 @@ int o2n_remove_plan(const char *root, const char *folder, const char *title, uin
         return b.failed ? -1 : 0;
     }
     static char versions[VERSIONS_MAX][O2N_PATH_MAX];
-    int nv = (parts & (O2N_RM_BIT(O2N_RM_ROMFS) | O2N_RM_BIT(O2N_RM_CODE)))
+    int nv = (parts & (O2N_RM_BIT(O2N_RM_ROMFS) | O2N_RM_BIT(O2N_RM_CODE) |
+                       O2N_RM_BIT(O2N_RM_OTHER)))
                  ? version_dirs(game, versions, VERSIONS_MAX)
                  : 0;
+    /* First, so the parts below skip what is inside its folders. */
+    if (parts & O2N_RM_BIT(O2N_RM_OTHER)) {
+        for (int v = 0; v < nv; v++) {
+            uint32_t number;
+            if (parked_version(versions[v], &number) &&
+                (!only || !only->versions || has_version(only, number))) {
+                add(&b, O2N_RM_OTHER, "%s%s", versions[v], "");
+            }
+        }
+    }
     if (parts & O2N_RM_BIT(O2N_RM_ROMFS)) {
         for (int v = 0; v < nv; v++) {
             add(&b, O2N_RM_ROMFS, "%s/%s", versions[v], "romfs");
             add(&b, O2N_RM_ROMFS, "%s/%s", versions[v], "romfs" O2N_ROMFS_PACK_SUFFIX);
         }
     }
+    if (parts & O2N_RM_BIT(O2N_RM_DLC)) {
+        /* games/<folder>/dlc/<id>/romfs (or romfs.o2n-pack), <id>.off when
+           turned off: scripts/sdftp.py push-dlc. */
+        if (only && only->dlcs) {
+            char dir[O2N_PATH_MAX + 8];
+            snprintf(dir, sizeof(dir), "%s/dlc", game);
+            DIR *d = opendir(dir);
+            struct dirent *e;
+            uint64_t id;
+            while (d && (e = readdir(d)) != NULL) {
+                if (dlc_folder(e->d_name, &id) && has_dlc(only, id)) {
+                    add(&b, O2N_RM_DLC, "%s/%s", dir, e->d_name);
+                }
+            }
+            if (d) {
+                closedir(d);
+            }
+        } else {
+            add(&b, O2N_RM_DLC, "%s/%s", game, "dlc");
+        }
+    }
     if (parts & O2N_RM_BIT(O2N_RM_CODE)) {
         for (int v = 0; v < nv; v++) {
             add(&b, O2N_RM_CODE, "%s/%s", versions[v], "exefs");
+            /* Its own game.ini (a profile of several versions) is made for
+               that code. */
+            add(&b, O2N_RM_CODE, "%s/%s", versions[v], "game.ini");
         }
         add(&b, O2N_RM_CODE, "%s/%s", game, O2N_MODULE_DIR);
     }
@@ -287,6 +391,62 @@ int o2n_remove_plan(const char *root, const char *folder, const char *title, uin
         add_file(&b, O2N_RM_TITLE, install, nsp);
     }
     return b.failed ? -1 : 0;
+}
+
+int o2n_remove_items(const char *root, const char *folder, O2nRemoveItems *out, char *err,
+                     size_t errsz)
+{
+    memset(out, 0, sizeof(*out));
+    err[0] = 0;
+    if (!o2n_remove_folder_ok(folder)) {
+        snprintf(err, errsz, "\"%s\" is not a game folder name", folder ? folder : "");
+        return -1;
+    }
+    char game[O2N_PATH_MAX], dir[O2N_PATH_MAX + 8];
+    snprintf(game, sizeof(game), "%s/games/%s", root, folder);
+    static char versions[VERSIONS_MAX][O2N_PATH_MAX];
+    int nv = version_dirs(game, versions, VERSIONS_MAX);
+    for (int v = 0; v < nv; v++) {
+        uint32_t number;
+        if (parked_version(versions[v], &number) && !has_version(out, number) &&
+            out->versions < O2N_RM_ITEM_MAX) {
+            /* In ascending order. */
+            uint32_t k = out->versions++;
+            for (; k > 0 && out->version[k - 1] > number; k--) {
+                out->version[k] = out->version[k - 1];
+            }
+            out->version[k] = number;
+        }
+    }
+    snprintf(dir, sizeof(dir), "%s/dlc", game);
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    uint64_t id;
+    while (d && (e = readdir(d)) != NULL) {
+        if (!dlc_folder(e->d_name, &id) || has_dlc(out, id)) {
+            continue;
+        }
+        if (out->dlcs < O2N_RM_ITEM_MAX) {
+            out->dlc[out->dlcs++] = id;
+            continue;
+        }
+        /* Full: the lowest IDs stay, as the settings app's DLC rows
+           (o2n/content.h) list them. */
+        uint32_t top = 0;
+        for (uint32_t k = 1; k < out->dlcs; k++) {
+            if (out->dlc[k] > out->dlc[top]) {
+                top = k;
+            }
+        }
+        if (id < out->dlc[top]) {
+            out->dlc[top] = id;
+        }
+    }
+    if (d) {
+        closedir(d);
+    }
+    o2n_dlc_sort(out->dlc, out->dlcs);
+    return 0;
 }
 
 typedef struct {
@@ -397,7 +557,7 @@ int o2n_remove_run(const char *root, const char *folder, const char *title,
                    size_t errsz)
 {
     Runner r = {progress, ctx, 0, err, errsz};
-    bool versions = false;
+    bool versions = false, dlc = false;
     err[0] = 0;
     for (uint32_t k = 0; k < plan->count; k++) {
         const O2nRemoveTarget *t = &plan->t[k];
@@ -408,12 +568,19 @@ int o2n_remove_run(const char *root, const char *folder, const char *title,
         if (remove_tree(&r, t->path) != 0) {
             return -1;
         }
-        versions |= t->part == O2N_RM_ROMFS || t->part == O2N_RM_CODE;
+        versions |=
+            t->part == O2N_RM_ROMFS || t->part == O2N_RM_CODE || t->part == O2N_RM_OTHER;
+        dlc |= t->part == O2N_RM_DLC;
+    }
+    char game[O2N_PATH_MAX], path[O2N_PATH_MAX + 16];
+    snprintf(game, sizeof(game), "%s/games/%s", root, folder);
+    if (dlc) {
+        /* The last DLC chosen one by one. */
+        snprintf(path, sizeof(path), "%s/dlc", game);
+        remove_if_empty(&r, path);
     }
     if (versions) {
-        char game[O2N_PATH_MAX], path[O2N_PATH_MAX + 16];
         static char dirs[VERSIONS_MAX][O2N_PATH_MAX];
-        snprintf(game, sizeof(game), "%s/games/%s", root, folder);
         int nv = version_dirs(game, dirs, VERSIONS_MAX);
         for (int v = 0; v < nv; v++) {
             remove_if_empty(&r, dirs[v]);
@@ -422,4 +589,16 @@ int o2n_remove_run(const char *root, const char *folder, const char *title,
         remove_if_empty(&r, path);
     }
     return 0;
+}
+
+int o2n_remove_path(const char *root, const char *folder, const char *path, char *err,
+                    size_t errsz)
+{
+    Runner r = {NULL, NULL, 0, err, errsz};
+    err[0] = 0;
+    if (!o2n_remove_allowed(root, folder, NULL, path)) {
+        snprintf(err, errsz, "%s: not a file of this game", path ? path : "");
+        return -1;
+    }
+    return remove_tree(&r, path);
 }

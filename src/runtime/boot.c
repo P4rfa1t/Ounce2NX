@@ -24,7 +24,9 @@
 #include "o2n/gamelog.h"
 #include "o2n/gfx.h"
 #include "o2n/hook.h"
+#include "o2n/heapfree.h"
 #include "o2n/zerofill.h"
+#include "o2n/freedrop.h"
 #include "o2n/ipc.h"
 #include "o2n/layout.h"
 #include "o2n/loader.h"
@@ -38,6 +40,7 @@
 #include "o2n/nso.h"
 #include "o2n/rewrite.h"
 #include "o2n/s2only.h"
+#include "o2n/spinsleep.h"
 #include "o2n/nro.h"
 #include "o2n/pgate.h"
 #include "o2n/upscale.h"
@@ -269,9 +272,10 @@ static uint32_t drop_prewritten(O2nPatch *use, uint32_t n)
     return k;
 }
 
-static int install_at_entry(const char *what, const O2nPatch *g, uint32_t index, uint64_t target,
-                            bool probe, const O2nGameInfo *gi, O2nRewriteTarget *t, char *err,
-                            size_t errsz)
+/* The module g names, and its image in *img, when g's place lies in its text;
+   NULL with err set if not. */
+static const O2nModuleLayout *hook_place(const char *what, const O2nPatch *g, uint8_t **img,
+                                         char *err, size_t errsz)
 {
     const O2nModuleLayout *ml = NULL;
     for (uint32_t m = 0; m < g_b.lay.count; m++) {
@@ -282,14 +286,26 @@ static int install_at_entry(const char *what, const O2nPatch *g, uint32_t index,
     if (!ml) {
         o2n_snprintf(err, errsz, "%s %s+0x%x: the game has no module %s", what, g->module,
                      g->offset, g->module);
-        return -1;
+        return NULL;
     }
-    uint8_t *img = (uint8_t *)(uintptr_t)(g_b.src + ml->offset);
-    uint64_t text = ml->hdr.seg[0].size;
-    if (g->offset >= text) {
+    if (g->offset >= ml->hdr.seg[0].size) {
         o2n_snprintf(err, errsz, "%s %s+0x%x: not in its text", what, g->module, g->offset);
+        return NULL;
+    }
+    *img = (uint8_t *)(uintptr_t)(g_b.src + ml->offset);
+    return ml;
+}
+
+static int install_at_entry(const char *what, const O2nPatch *g, uint32_t index, uint64_t target,
+                            bool probe, const O2nGameInfo *gi, O2nRewriteTarget *t, char *err,
+                            size_t errsz)
+{
+    uint8_t *img;
+    const O2nModuleLayout *ml = hook_place(what, g, &img, err, errsz);
+    if (!ml) {
         return -1;
     }
+    uint64_t text = ml->hdr.seg[0].size;
     uint32_t have = o2n_rd32(img + g->offset);
     if (have != g->old_word) {
         const O2nPatch *p = probe ? patch_under(gi, g, have) : NULL;
@@ -313,6 +329,33 @@ static int install_at_entry(const char *what, const O2nPatch *g, uint32_t index,
         o2n_snprintf(err, errsz, "%s %s+0x%x: %s", what, g->module, g->offset, why);
         return -1;
     }
+    return 0;
+}
+
+/* Hooks the function of the game's heap library at g (o2n/heapfree.h): what
+   the game's heaps free is given back once lazy memory runs (commit_boot.c). */
+static int install_heap_free(const O2nPatch *g, O2nRewriteTarget *t, char *err, size_t errsz)
+{
+    uint8_t *img;
+    const O2nModuleLayout *ml = hook_place("heap_free", g, &img, err, errsz);
+    if (!ml) {
+        return -1;
+    }
+    uint32_t have = o2n_rd32(img + g->offset);
+    if (have != g->old_word) {
+        o2n_snprintf(err, errsz, "heap_free %s+0x%x: the word there is 0x%08x, not 0x%08x",
+                     g->module, g->offset, have, g->old_word);
+        return -1;
+    }
+    char why[112];
+    if (!o2n_hook_install_wrap_at(img, ml->hdr.seg[0].size, g_b.dst + ml->offset, t, g->offset,
+                                  (uint64_t)(uintptr_t)o2n_heap_free_entry, &g_o2n_heap_free.body,
+                                  why, sizeof(why))) {
+        o2n_snprintf(err, errsz, "heap_free %s+0x%x: %s", g->module, g->offset, why);
+        return -1;
+    }
+    O2N_INFO("heap_free %s+0x%x: what the game's heaps free goes through the runtime (%s)",
+             g->module, g->offset, g->note[0] ? g->note : "no note");
     return 0;
 }
 
@@ -770,7 +813,8 @@ static void log_header(const O2nConfig *cfg, const char *game)
     O2N_INFO_LONG("settings: log_level %s, svc_trace %s, ipc_trace %s, boot_stop %s, retry_stop %u, "
              "overlay %s, video_capture %s, render %ux%u, upscaling %s, dynamic %s, "
              "dynamic_floor %ux%u, texture_size %u, docked_output %u, fps_limit %u, "
-             "fourth_core %s, diagnostics %s, draw_timing %s, draw_dump_sticks %s",
+             "fourth_core %s, console_mode %s, performance_profile 0x%08x, diagnostics %s, "
+             "draw_timing %s, draw_dump_sticks %s",
              o2n_level_name(cfg->log_level), o2n_trace_name(cfg->svc_trace),
              o2n_trace_name(cfg->ipc_trace), o2n_stop_name(cfg->boot_stop), cfg->retry_stop,
              cfg->overlay ? "on" : "off", cfg->video_capture ? "on" : "off", cfg->render_w,
@@ -780,7 +824,10 @@ static void log_header(const O2nConfig *cfg, const char *game)
              cfg->fourth_core == 1   ? "on"
              : cfg->fourth_core == 2 ? "service"
                                      : "off",
-             cfg->diagnostics ? "on" : "off", cfg->draw_timing ? "on" : "off",
+             cfg->console_mode == O2N_CONSOLE_HANDHELD ? "handheld"
+             : cfg->console_mode == O2N_CONSOLE_DOCKED ? "docked"
+                                                       : "auto",
+             cfg->perf_profile, cfg->diagnostics ? "on" : "off", cfg->draw_timing ? "on" : "off",
              cfg->draw_dump_sticks ? "on" : "off");
     O2N_INFO("launcher image o2n at 0x%lx..0x%lx, heap base 0x%lx",
              (unsigned long)g_o2n_self_start, (unsigned long)g_o2n_self_end,
@@ -1205,6 +1252,7 @@ static void supervise(Handle game_thread)
     O2N_INFO("game stopped: %s%s%s (code 0x%lx, 0x%lx, 0x%lx) at %s on thread %lu", rname,
              s->what[0] ? ": " : "", s->what, (unsigned long)s->code, (unsigned long)s->arg0,
              (unsigned long)s->arg1, site, (unsigned long)s->thread_id);
+    o2n_nvn_stop_gpu_report();
 
     O2N_INFO("svc counts:");
     char line[200];
@@ -1261,42 +1309,41 @@ static void supervise(Handle game_thread)
     leave();
 }
 
-/* Handheld clocks, by game.ini's handheld_clocks (the desktop app's choice
-   per game, retail by default).
-   retail: apm's performance configuration 0x92220008, CPU 1020, GPU 460.8
-   and memory 1331.2 MHz (switchbrew PTM services); the console's default
-   for handheld mode runs the GPU at 307.2 MHz. The Switch 1 SDK's
-   nn::oe::SetPerformanceConfiguration takes only 0x10001, 0x20003, 0x20004
-   and 0x92220008, so 0x92220008 is the fastest a retail game can ask for in
-   handheld mode.
-   memory_1600: 0x92220007, the same with memory at 1600 MHz. It is in the
-   system's list (switchbrew) but not one a game can pick through the SDK.
-   When apm refuses it, or reads back something else, the runtime asks for
-   0x92220008 instead. The "clocks at boot" line, read from clkrst right
-   after this, shows the memory clock in handheld mode.
-   system: no request; handheld mode keeps the system's configuration.
-   Only handheld mode (PerformanceMode 0) is set; docked mode keeps the
-   system's choice. A clock tool such as sys-clk still overrides it. The
-   apm sessions stay open for the whole run, in case the configuration ends
-   when they close. */
-#define HANDHELD_RETAIL_MAX 0x92220008u
-#define HANDHELD_MEMORY_1600 0x92220007u
+/* The performance profile (the settings' performance_profile, the game's
+   Performance profile row; its default from game.ini's
+   performance_profile): the apm performance configuration asked for in
+   handheld mode (PerformanceMode 0), one of o2n_perf_profiles. The
+   console's own for handheld mode is 0x20003 (GPU 307.2 MHz).
+   Only handheld mode is set; docked mode keeps the system's choice. A clock
+   tool such as sys-clk still overrides it. When apm refuses the
+   configuration, or reads back another, the runtime asks for 0x92220008
+   (CPU 1020, GPU 460.8, memory 1331.2 MHz) instead: the fastest one the
+   Switch 1 SDK's nn::oe::SetPerformanceConfiguration takes (it takes only
+   0x10001, 0x20003, 0x20004 and 0x92220008). The "clocks at boot" line,
+   read from clkrst right after this, shows the clocks in handheld mode.
+   The apm sessions stay open for the whole run, in case the configuration
+   ends when they close. */
+#define PERF_FALLBACK 0x92220008u
 
-static const char *clocks_label(u32 conf)
+static const char *perf_name(u32 conf)
 {
-    return conf == HANDHELD_RETAIL_MAX
-               ? "the retail maximum: CPU 1020, GPU 460.8, memory 1331.2 MHz"
-               : "memory_1600: CPU 1020, GPU 460.8, memory 1600 MHz by the system's list "
-                 "(unverified)";
+    int i = o2n_perf_profile_index(conf);
+    return i >= 0                   ? o2n_perf_profiles[i].name
+           : conf == PERF_FALLBACK ? "Cpu1020MhzGpu460MhzEmc1331Mhz"
+                                   : "not one of the profiles";
 }
 
-static void handheld_clocks(const O2nGameInfo *gi)
+static void perf_profile(const O2nConfig *cfg, const O2nGameInfo *gi)
 {
-    if (gi->clocks_bad_line) {
-        O2N_ERR("%s line %u: handheld_clocks must be retail, memory_1600 or system; retail is "
-                "used",
-                O2N_GAME_INFO_NAME, gi->clocks_bad_line);
+    if (gi->perf_profile_bad_line) {
+        O2N_ERR("%s line %u: performance_profile must be 0x%08x, 0x%08x, 0x%08x or 0x%08x; "
+                "0x%08x is the default",
+                O2N_GAME_INFO_NAME, gi->perf_profile_bad_line, o2n_perf_profiles[0].id,
+                o2n_perf_profiles[1].id, o2n_perf_profiles[2].id, o2n_perf_profiles[3].id,
+                gi->perf_profile);
     }
+    u32 want = o2n_perf_profile_index(cfg->perf_profile) >= 0 ? cfg->perf_profile
+                                                               : o2n_perf_profiles[0].id;
     Result rc = apmInitialize();
     if (R_FAILED(rc)) {
         O2N_ERR("clocks: apm failed (0x%x); handheld mode keeps the system's clocks", rc);
@@ -1304,43 +1351,34 @@ static void handheld_clocks(const O2nGameInfo *gi)
     }
     u32 was = 0, now = 0;
     Result grc = apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &was);
-    if (gi->handheld_clocks == O2N_CLOCKS_SYSTEM) {
-        O2N_INFO("clocks: handheld_clocks = system: no request; handheld configuration 0x%x%s",
-                 was, R_SUCCEEDED(grc) ? "" : " (unread)");
-        return;
-    }
-    u32 want = gi->handheld_clocks == O2N_CLOCKS_MEMORY_1600 ? HANDHELD_MEMORY_1600
-                                                             : HANDHELD_RETAIL_MAX;
     rc = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, want);
-    if (want == HANDHELD_MEMORY_1600) {
-        bool read = R_SUCCEEDED(rc) &&
-                    R_SUCCEEDED(apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &now));
-        if (R_FAILED(rc) || !read || now != want) {
-            if (R_FAILED(rc)) {
-                O2N_ERR("clocks: apm refused handheld configuration 0x%x (0x%x); asking for the "
-                        "retail maximum instead",
-                        want, rc);
-            } else {
-                O2N_ERR("clocks: apm took handheld configuration 0x%x but reads 0x%x%s; asking "
-                        "for the retail maximum instead",
-                        want, now, read ? "" : " (unread)");
-            }
-            want = HANDHELD_RETAIL_MAX;
-            rc   = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, want);
+    bool read =
+        R_SUCCEEDED(rc) && R_SUCCEEDED(apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &now));
+    if (R_FAILED(rc) || !read || now != want) {
+        if (R_FAILED(rc)) {
+            O2N_ERR("clocks: apm refused handheld configuration 0x%x (0x%x); asking for 0x%x "
+                    "instead",
+                    want, rc, PERF_FALLBACK);
+        } else {
+            O2N_ERR("clocks: apm took handheld configuration 0x%x but reads 0x%x%s; asking for "
+                    "0x%x instead",
+                    want, now, read ? "" : " (unread)", PERF_FALLBACK);
+        }
+        want = PERF_FALLBACK;
+        rc   = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, want);
+        if (R_FAILED(rc)) {
+            O2N_ERR("clocks: apm refused handheld configuration 0x%x (0x%x); handheld mode "
+                    "keeps the system's (0x%x)",
+                    want, rc, was);
+            return;
+        }
+        if (R_FAILED(apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &now))) {
+            now = 0;
         }
     }
-    if (R_FAILED(rc)) {
-        O2N_ERR("clocks: apm refused handheld configuration 0x%x (0x%x); handheld mode keeps "
-                "the system's (0x%x)",
-                want, rc, was);
-        return;
-    }
-    if (R_FAILED(apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &now))) {
-        now = 0;
-    }
-    O2N_INFO("clocks: handheld configuration 0x%x%s -> 0x%x (%s); docked mode keeps the "
-             "system's; a clock tool still overrides it",
-             was, R_SUCCEEDED(grc) ? "" : " (unread)", now, clocks_label(want));
+    O2N_INFO("clocks: handheld configuration 0x%x%s -> 0x%x (%s, performance_profile); docked "
+             "mode keeps the system's; a clock tool still overrides it",
+             was, R_SUCCEEDED(grc) ? "" : " (unread)", now, perf_name(want));
 }
 
 /* Album pictures made 1280x720 (ipc.c): scratch memory from the GPU arena,
@@ -1480,6 +1518,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "no leading or trailing '/', no '.' or '..'), under %u bytes, at most %u lines",
              O2N_GAME_INFO_NAME, gi->romfs_hide_bad_line, O2N_ROMFS_HIDE_LEN, O2N_ROMFS_HIDE_MAX);
     }
+    if (gi->exefs_hide_bad_line) {
+        FAIL("%s line %u: exefs_hide must name a module subsdk0..subsdk9, each once",
+             O2N_GAME_INFO_NAME, gi->exefs_hide_bad_line);
+    }
     if (gi->language_bad_line) {
         FAIL("%s line %u: language must be a language code such as en-US (letters, digits "
              "and '-', at most 7 bytes)",
@@ -1489,6 +1531,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: game_log must be '<module>+0x<offset> 0x<first word> [note]' (at most "
              "%u lines)",
              O2N_GAME_INFO_NAME, gi->game_log_bad_line, O2N_GAME_LOG_MAX);
+    }
+    if (gi->heap_free_bad_line) {
+        FAIL("%s line %u: heap_free must be off or '<module>+0x<offset> 0x<first word> [note]' "
+             "in a module the game starts with (one line)",
+             O2N_GAME_INFO_NAME, gi->heap_free_bad_line);
     }
     if (gi->probe_bad_line) {
         FAIL("%s line %u: probe must be '<module>+0x<offset> 0x<word there> [note]' (at most "
@@ -1689,6 +1736,18 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_readback must be on or off", O2N_GAME_INFO_NAME,
              gi->readback_bad_line);
     }
+    if (gi->copy_check_bad_line) {
+        FAIL("%s line %u: gpu_copy_check must be on or off", O2N_GAME_INFO_NAME,
+             gi->copy_check_bad_line);
+    }
+    if (gi->frame_wait_bad_line) {
+        FAIL("%s line %u: gpu_frame_wait must be off, count or on", O2N_GAME_INFO_NAME,
+             gi->frame_wait_bad_line);
+    }
+    if (gi->block_reuse_bad_line) {
+        FAIL("%s line %u: gpu_block_reuse must be on or off", O2N_GAME_INFO_NAME,
+             gi->block_reuse_bad_line);
+    }
     if (gi->passthrough_test_bad_line) {
         FAIL("%s line %u: gpu_passthrough_test must be on or off", O2N_GAME_INFO_NAME,
              gi->passthrough_test_bad_line);
@@ -1750,6 +1809,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: caller_priority must be current or own", O2N_GAME_INFO_NAME,
              gi->caller_prio_bad_line);
     }
+    if (gi->spin_sleep_bad_line) {
+        FAIL("%s line %u: spin_sleep must be on or off", O2N_GAME_INFO_NAME,
+             gi->spin_sleep_bad_line);
+    }
     if (gi->stall_dump_bad_line) {
         FAIL("%s line %u: stall_dump must be '<module>+0x<offset> x<19..28><steps>:0x<size>' "
              "(include/o2n/peek.h), at most %u lines",
@@ -1760,6 +1823,16 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (o2n_dump_discover(path, &g_b.dump, err, errsz) != 0) {
         O2N_ERR("boot failed: %s", err);
         goto fail;
+    }
+    if (gi->exefs_hide_count) {
+        uint32_t gone = o2n_dump_hide(&g_b.dump, gi->exefs_hide, gi->exefs_hide_count);
+        for (uint32_t i = 0; i < gi->exefs_hide_count; i++) {
+            O2N_INFO("exefs: %s left out (game.ini exefs_hide)", gi->exefs_hide[i]);
+        }
+        if (gone != gi->exefs_hide_count) {
+            O2N_INFO("exefs: %u of the %u exefs_hide module(s) are not in this dump",
+                     gi->exefs_hide_count - gone, gi->exefs_hide_count);
+        }
     }
     O2N_INFO("exefs %s (version %u), romfs %s", g_b.dump.exefs, g_b.dump.exefs_version,
              g_b.dump.romfs[0] ? g_b.dump.romfs : "(none)");
@@ -1820,7 +1893,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     memset((void *)(uintptr_t)g_b.src, 0, modules_end);
     g_b.opt.scale_ticks = np->switch2;
     g_b.opt.gate_entry = (uint64_t)(uintptr_t)&o2n_svc_trampoline;
+    g_b.opt.spin_entry = gi->spin_sleep ? (uint64_t)(uintptr_t)&o2n_spin_entry : 0;
     uint64_t patch_words = 0;
+    /* The heap library's function (o2n/heapfree.h), by its code as the game
+       has it: how many times it was found, and where last. */
+    const bool look = gi->memory == O2N_MEMORY_LAZY && !gi->has_heap_free && !gi->heap_free_off;
+    uint32_t frees = 0;
+    O2nPatch free_at = {.note = "found by its code"};
     for (uint32_t m = 0; m < g_b.lay.count; m++) {
         O2nModuleLayout *ml = &g_b.lay.mod[m];
         size_t len;
@@ -1840,8 +1919,16 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         char bid[33];
         o2n_build_id_hex(ml->hdr.module_id, bid);
         O2nRewriteStats st;
-        o2n_rewrite_scan((const uint32_t *)(uintptr_t)(g_b.src + ml->offset),
-                         ml->hdr.seg[0].size / 4, &g_b.opt, &st);
+        const uint32_t *text = (const uint32_t *)(uintptr_t)(g_b.src + ml->offset);
+        o2n_rewrite_scan(text, ml->hdr.seg[0].size / 4, &g_b.opt, &st);
+        uint64_t off = 0;
+        const uint32_t n = look ? o2n_heap_free_find(text, ml->hdr.seg[0].size / 4, &off) : 0;
+        if (n) {
+            frees += n;
+            o2n_snprintf(free_at.module, sizeof(free_at.module), "%s", ml->name);
+            free_at.offset = (uint32_t)off;
+            free_at.old_word = text[off / 4];
+        }
         O2N_INFO("%-8s build %s at +0x%08lx size 0x%08lx: ret_pac %u nop %u rcpc %u lse %u svc "
                  "%u tick %u (read+load+scan %lu ms)",
                  ml->name, bid, (unsigned long)ml->offset, (unsigned long)ml->size,
@@ -1861,6 +1948,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     patch_words += o2n_hook_reserve_words(O2N_GAME_LOG_MAX);
     patch_words += o2n_probe_reserve_words(O2N_PROBE_SLOTS);
     patch_words += o2n_hook_reserve_words(1); /* memset (o2n/zerofill.h) */
+    patch_words += o2n_hook_wrap_reserve_words(1); /* heap_free (o2n/heapfree.h) */
+    patch_words += o2n_hook_reserve_words(1); /* StandardAllocator::Free (o2n/freedrop.h) */
     /* The profile's code cave (o2n/patch.h), for every patch of module
        "cave" whether its option is on or not, and 16-byte alignment. */
     const uint32_t cave_bytes = o2n_cave_need(&gi->code, gi->patch, gi->patch_count);
@@ -1916,7 +2005,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         char rerr[160] = "";
         u64 t0 = armGetSystemTick();
         virtmemLock();
-        g_b.dst = (uint64_t)(uintptr_t)virtmemFindCodeMemory(g_b.lay.total_size, CODE_GUARD);
+        g_b.dst = o2n_loader_find(g_b.lay.total_size, CODE_GUARD, 0, 0);
         int wrc = g_b.dst ? 0 : -1;
         O2nRewriteTarget t = {
             .patch = (uint32_t *)(uintptr_t)(g_b.src + g_b.lay.patch_offset),
@@ -2006,6 +2095,42 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 O2N_INFO("%-8s memset hooked for zero fills of lazy memory", ml->name);
             }
         }
+        /* The SDK's StandardAllocator::Free, for large frees of lazy memory
+           (o2n/freedrop.h): the sdk module's, when its first instruction is
+           a hint and the module defines GetSizeOf too. heap_free = off leaves
+           it out. */
+        for (uint32_t m = 0; m < g_b.lay.count && wrc == 0 && !g_o2n_free_drop.body; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            if (gi->heap_free_off || strcmp(ml->name, "sdk") != 0) {
+                continue;
+            }
+            uint8_t *img = (uint8_t *)(uintptr_t)(g_b.src + ml->offset);
+            uint64_t off = o2n_hook_find(img, ml->size, &ml->hdr,
+                                         "_ZN2nn3mem17StandardAllocator4FreeEPv");
+            uint64_t size_of = o2n_hook_find(img, ml->size, &ml->hdr,
+                                             "_ZNK2nn3mem17StandardAllocator9GetSizeOfEPKv");
+            if (!off || !size_of) {
+                break;
+            }
+            uint32_t first = o2n_rd32(img + off);
+            if (!o2n_free_drop_entry_ok(first)) {
+                O2N_INFO("%-8s StandardAllocator::Free begins with 0x%08x, not a hint: large "
+                         "frees are not hooked",
+                         ml->name, first);
+                break;
+            }
+            char why[96];
+            if (!o2n_hook_install_at(img, ml->hdr.seg[0].size, g_b.dst + ml->offset, &t, off, 0,
+                                     (uint64_t)(uintptr_t)o2n_free_entry, why, sizeof(why))) {
+                O2N_ERR("%s StandardAllocator::Free: %s; large blocks the game frees stay mapped",
+                        ml->name, why);
+                break;
+            }
+            g_o2n_free_drop.size_of = g_b.dst + ml->offset + size_of;
+            g_o2n_free_drop.body = g_b.dst + ml->offset + off + 4;
+            O2N_INFO("%-8s StandardAllocator::Free hooked for large frees of lazy memory",
+                     ml->name);
+        }
         /* The movie decoder (movie.c): all or nothing. */
         if (wrc == 0) {
             movie_hooks = install_movie(&t, rerr, sizeof(rerr));
@@ -2019,9 +2144,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             }
             wrc = vdec_hooks < 0 ? -1 : 0;
         }
-        /* The game's own debug print (game.ini game_log, o2n/gamelog.h), then
-           the probes: after the other hooks, checked against the code as
-           rewritten. */
+        /* The game's own debug print (game.ini game_log, o2n/gamelog.h), its
+           heaps' free (heap_free), then the probes: after the other hooks,
+           checked against the code as rewritten. */
         for (uint32_t i = 0; i < gi->game_log_count && wrc == 0; i++) {
             const O2nPatch *g = &gi->game_log[i];
             if (o2n_patch_is_nro(g->module)) {
@@ -2032,6 +2157,18 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             if (wrc == 0) {
                 O2N_INFO("game_log %s+0x%x: the game's debug print goes to the log (%s)",
                          g->module, g->offset, g->note[0] ? g->note : "no note");
+            }
+        }
+        if (gi->has_heap_free && wrc == 0) {
+            wrc = install_heap_free(&gi->heap_free, &t, rerr, sizeof(rerr));
+        } else if (look && wrc == 0) {
+            char why[160];
+            if (frees != 1) {
+                O2N_INFO("heap_free: found the heap library's function %u times in the game's "
+                         "code, not once; what the game's heaps free stays mapped",
+                         frees);
+            } else if (install_heap_free(&free_at, &t, why, sizeof(why)) != 0) {
+                O2N_ERR("%s; what the game's heaps free stays mapped", why);
             }
         }
         for (uint32_t i = 0; i < g_probe_n && wrc == 0; i++) {
@@ -2255,6 +2392,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_ipc_set_commit(o2n_gate_commit);
     o2n_ipc_set_clock(uptime_ms);
     o2n_ipc_set_focus_hook(focus_changed);
+    o2n_ipc_set_console_mode((int)cfg->console_mode);
+    if (cfg->console_mode == O2N_CONSOLE_HANDHELD || cfg->console_mode == O2N_CONSOLE_DOCKED) {
+        O2N_INFO("settings: the game is told the console is %s at all times (console_mode)",
+                 cfg->console_mode == O2N_CONSOLE_DOCKED ? "docked" : "handheld");
+    }
     if (gi->language[0]) {
         O2N_INFO("%s: the game is told its language is %s (language)", O2N_GAME_INFO_NAME,
                  gi->language);
@@ -2367,6 +2509,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->lock_spin == O2N_LOCK_SPIN_ON ? "" : ", in turns (alternate)",
                  gi->lock_spin == O2N_LOCK_SPIN_ON ? "on" : "alternate");
     }
+    if (!gi->spin_sleep) {
+        O2N_INFO("%s: a game thread that only waits for a compare-and-swap never sleeps between "
+                 "its tries (spin_sleep off)",
+                 O2N_GAME_INFO_NAME);
+    }
     g_o2n_nvn_cmd_remember = gi->nvn_command_ask == O2N_NVN_ASK_REMEMBER;
     if (g_o2n_nvn_cmd_remember) {
         O2N_INFO("%s: when the game sets up a command buffer again, its first ask for command "
@@ -2462,6 +2609,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("memory: a small GPU map that fits above 4 MiB free is made at once instead of "
                  "waiting for the headroom (gpu_map_quick)");
     }
+    o2n_nvn_set_map_first(gi->map_first);
+    if (gi->map_first) {
+        O2N_INFO("memory: a GPU map that waits for memory holds the game's own maps back until it "
+                 "is made, at most half the time (gpu_map_first)");
+    }
     o2n_nvn_set_shader_prefetch(gi->shader_prefetch_mib);
     if (gi->shader_prefetch_mib) {
         O2N_INFO("NVN: the shader prefetch keeps up to %u MiB read ahead (shader_prefetch_mib)",
@@ -2533,6 +2685,27 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_nvn_set_readback(true);
         O2N_INFO("%s: gpu_readback: pass readback and periodic diagnostic frames (with "
                  "diagnostics)", O2N_GAME_INFO_NAME);
+    }
+    if (gi->copy_check) {
+        o2n_nvn_set_copy_check(true);
+        O2N_INFO("%s: gpu_copy_check: each buffer-to-texture copy's source is checked from the "
+                 "game's record to the GPU's read",
+                 O2N_GAME_INFO_NAME);
+    }
+    if (gi->frame_wait) {
+        o2n_nvn_set_frame_wait(gi->frame_wait);
+        O2N_INFO("%s: gpu_frame_wait %s: %s", O2N_GAME_INFO_NAME,
+                 gi->frame_wait == 2 ? "on" : "count",
+                 gi->frame_wait == 2 ? "a present returns once the GPU has finished the frame "
+                                       "before"
+                                     : "presents whose frame before the GPU has not finished "
+                                       "are counted");
+    }
+    if (gi->block_reuse) {
+        o2n_nvn_set_block_reuse(true);
+        O2N_INFO("%s: gpu_block_reuse: the GPU blocks of a finalized pool are kept for a pool "
+                 "made again over the same memory",
+                 O2N_GAME_INFO_NAME);
     }
     if (gi->present_wait) {
         o2n_nvn_set_present_wait(true);
@@ -2724,6 +2897,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             o2n_romfs_overlay_start(ovl);
         }
     }
+    o2n_dlc_start(g_b.dump.dir);
     o2n_logfile_pump();
 
     /* Lazy memory for the game's heap (o2n/commit.h). */
@@ -2802,6 +2976,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  o2n_up_label(g_o2n_gfx.upscale));
     }
     g_o2n_gfx.scene_upscale = o2n_scene_upscale(gi, cfg);
+    g_o2n_gfx.window_copy = gi->window_copy;
     if (g_o2n_gfx.scene_upscale) {
         O2N_INFO("present: %s in place of the game's stretch of its scene to the picture "
                  "(the game's own stretch if the upscaler's self-check fails)",
@@ -2810,9 +2985,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_ERR("game.ini: scene_upscale without an upscale group: it does nothing");
     }
     o2n_gfx_set_caller_priority(gi->caller_prio_own != 0);
-    if (gi->caller_prio_own) {
-        O2N_INFO("%s: a game thread that waited for the graphics service gets the priority the "
-                 "game gave it back (caller_priority own)",
+    if (!gi->caller_prio_own) {
+        O2N_INFO("%s: a game thread that waited for the graphics service gets back the priority "
+                 "it ran at when the wait began (caller_priority current)",
                  O2N_GAME_INFO_NAME);
     }
     g_o2n_gfx.scene_fxaa = o2n_scene_fxaa(gi, cfg);
@@ -2843,7 +3018,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     boot_wd_start();
     boot_step("SaltyNX and the clocks");
     o2n_saltynx_find();
-    handheld_clocks(gi);   /* needs sm, which closes below */
+    perf_profile(cfg, gi); /* needs sm, which closes below */
     o2n_nvn_clocks_open(); /* needs sm, which closes below */
     boot_step("closing the launcher's applet");
     __nx_applet_exit_mode = 2;

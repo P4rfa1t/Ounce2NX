@@ -3,6 +3,44 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## 0.1.6
+
+Build your games again with this version.
+
+### New
+
+- Experimental Mewgenics support.
+- Pokopia 3.0.0 support.
+- DLC support: DLC from your own dump, a folder or a NUP file, goes to the
+  SD card with the game.
+- Settings app: Console mode tells a game it is in handheld or docked mode,
+  whatever mode the console is in. Handheld is the default, also on a
+  docked console.
+- Settings app: Performance profile picks each game's clocks in handheld
+  mode.
+
+### Improved
+
+- Donkey Kong Bananza: the ground draws faster.
+- Desktop app: the shader step finishes sooner when a game is built again.
+
+### Fixed
+
+- Donkey Kong Bananza: the game crashed or loaded forever on the way to
+  the next layer.
+- Donkey Kong Bananza: 4GB consoles ran out of memory after moving to the
+  next layer.
+- Games started in English on consoles set to Portuguese, Korean or
+  Chinese.
+- Desktop app: building the NSP failed with key files from newer dump
+  tools.
+- Desktop app: copying a large game over FTP could fail with a time-out.
+
+### Removed
+
+- Desktop app: the Handheld clocks choice. Performance profile in the
+  settings app replaces it.
+
 ## 0.1.5
 
 Build your games again with this version.

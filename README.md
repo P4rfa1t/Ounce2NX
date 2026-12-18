@@ -12,6 +12,7 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Mario Tennis Fever
 - Fast Fusion
 - Donkey Kong Bananza (experimental, needs overclocking)
+- Mewgenics (experimental)
 
 The desktop app shows experimental games. To hide them, set
 **Settings** > **Experimental** to **Hidden**.
@@ -21,6 +22,7 @@ The desktop app shows experimental games. To hide them, set
 - A Switch 1 with Atmosphère, signature patches and an NSP installer
 - Your own dump of the game: its `exefs` and `romfs` folders, or a `.nup`
   file
+- Optional: your own dumps of the game's DLC
 - Your console's keys (`prod.keys`)
 - A PC with Linux, or Windows with WSL2
 - A way to copy files to the SD card: an FTP app on the Switch, USB, or a

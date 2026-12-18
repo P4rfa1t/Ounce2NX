@@ -5,11 +5,11 @@
 
 version = 3
 # off | error | info | debug | trace (off: no log files)
-log_level = off
+log_level = info
 # off | first | all
-svc_trace = off
+svc_trace = first
 # off | first | all
-ipc_trace = off
+ipc_trace = first
 # selftest | map | run
 boot_stop = run
 # Stop the game after this many failures in a row of one IPC command it keeps
@@ -38,6 +38,13 @@ dynamic_floor = 640x360
 # off: the game's own frame rate; 20 to 60: at most that many frames a second.
 # Also the frame rate dynamic resolution aims for; with off, it stays off.
 fps_limit = 30
+# handheld | docked | auto: the mode the game is told. handheld: also in a
+# docked console, which scales the picture to the TV; auto: the console's own.
+console_mode = handheld
+# The clocks in handheld mode: 0x92220007, 0x92220008, 0x00020004 or
+# 0x00010000. Without the line: the default of the game's profile (0x92220007
+# if it names none).
+# performance_profile = 0x92220007
 # on: rendering diagnostics (pass summaries, command captures, readback and
 # screen dumps in the log folder) on fixed frames. Each stops the game for
 # seconds; off: none.

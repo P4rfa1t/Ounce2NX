@@ -5,9 +5,7 @@
 
 namespace o2n::gui
 {
-namespace
-{
-std::string mb(double bytes)
+std::string sizeText(double bytes)
 {
     char t[32];
     if (bytes >= 1e9) {
@@ -20,7 +18,6 @@ std::string mb(double bytes)
     }
     return t;
 }
-}
 
 std::string progressText(const Task& t)
 {
@@ -28,7 +25,7 @@ std::string progressText(const Task& t)
     if (t.total > 0) {
         std::string n;
         if (t.unit == "bytes") {
-            n = mb(t.done) + " of " + mb(t.total);
+            n = sizeText(t.done) + " of " + sizeText(t.total);
         } else {
             char b[64];
             std::snprintf(b, sizeof(b), "%.0f of %.0f", t.done, t.total);

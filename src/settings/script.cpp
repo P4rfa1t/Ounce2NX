@@ -4,6 +4,9 @@
 //
 //   wait 500          milliseconds
 //   press a|b|x|y|l|r|plus|minus|up|down|left|right [count]
+//                     waits while input is blocked (a screen moving in,
+//                     a removal running), where a player's press is not
+//                     read: it goes to what is on screen afterwards
 //   shot <name>
 //   focus             log the focused view and its title
 //   quit
@@ -97,6 +100,9 @@ void step()
     }
     if (cmd == "wait") {
         g_resume = nowMs() + std::atof(arg.c_str());
+    } else if (cmd == "press" && brls::Application::isInputBlocks()) {
+        g_lines.push_front(line);
+        g_resume = nowMs() + 50;
     } else if (cmd == "press") {
         std::istringstream a(arg);
         std::string name;

@@ -151,6 +151,24 @@ int o2n_dump_discover(const char *game_dir, O2nDump *dump, char *err, size_t err
     return 0;
 }
 
+uint32_t o2n_dump_hide(O2nDump *dump, const char (*names)[12], uint32_t count)
+{
+    uint32_t kept = 0, gone = 0;
+    for (uint32_t k = 0; k < dump->module_count; k++) {
+        bool hide = false;
+        for (uint32_t i = 0; i < count && !hide; i++) {
+            hide = strcmp(dump->modules[k], names[i]) == 0;
+        }
+        if (hide) {
+            gone++;
+        } else if (kept++ != k) {
+            o2n_strlcpy(dump->modules[kept - 1], dump->modules[k], sizeof(dump->modules[0]));
+        }
+    }
+    dump->module_count = kept;
+    return gone;
+}
+
 static int cmp_names(const void *a, const void *b)
 {
     return strcmp((const char *)a, (const char *)b);

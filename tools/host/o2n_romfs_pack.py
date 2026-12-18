@@ -42,12 +42,14 @@ class Error(Exception):
     pass
 
 
-def tree(src):
+def tree(src, skip=()):
     """The files and empty folders of src in the runtime's order: [(path
-    relative to src, size, date in ns, is a folder)]."""
+    relative to src, size, date in ns, is a folder)]; files named in skip
+    left out (a folder with nothing else counts as empty)."""
     out = []
     for dirpath, dirs, names in os.walk(src):
         dirs.sort()
+        names = [n for n in names if n not in skip]
         rel_dir = os.path.relpath(dirpath, src).replace(os.sep, "/")
         if not dirs and not names and rel_dir != ".":
             st = os.stat(dirpath)
@@ -118,12 +120,13 @@ def up_to_date(out, entries, sizes):
         os.path.join(out, str(k))) else False for k, s in enumerate(sizes))
 
 
-def build(src, out, log=print):
-    """Packs src into out unless out holds a pack of the same tree. Returns
-    (part sizes, written: whether anything was written)."""
+def build(src, out, log=print, skip=()):
+    """Packs src (without the files named in skip) into out unless out holds
+    a pack of the same tree. Returns (part sizes, written: whether anything
+    was written)."""
     if not os.path.isdir(src):
         raise Error("%s is not a folder" % src)
-    entries = tree(src)
+    entries = tree(src, skip)
     offs, total, sizes = layout(entries)
     if up_to_date(out, entries, sizes):
         return sizes, False

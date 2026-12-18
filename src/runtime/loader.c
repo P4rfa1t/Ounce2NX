@@ -61,6 +61,24 @@ uint32_t o2n_sm_reopen(void)
     return rc;
 }
 
+uint64_t o2n_loader_find(uint64_t size, uint64_t guard, uint64_t lo, uint64_t hi)
+{
+    /* Both held as reservations while libnx looks, and given up in turn. */
+    VirtmemReservation *gpu = virtmemAddReservation(NULL, O2N_GPU_ADDR_END);
+    VirtmemReservation *keep =
+        lo < hi ? virtmemAddReservation((void *)(uintptr_t)lo, hi - lo) : NULL;
+    void *p = virtmemFindCodeMemory(size, guard);
+    if (gpu) {
+        virtmemRemoveReservation(gpu);
+        p = p ? p : virtmemFindCodeMemory(size, guard);
+    }
+    if (keep) {
+        virtmemRemoveReservation(keep);
+        p = p ? p : virtmemFindCodeMemory(size, guard);
+    }
+    return (uint64_t)(uintptr_t)p;
+}
+
 uint32_t o2n_loader_self(uint32_t *out_rc)
 {
     if (g_self) {

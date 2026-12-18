@@ -39,7 +39,9 @@ static uint32_t g_rep_run;
 #define PIN_REPORT_NS 1000000000ull /* for the report's line to reach the card */
 
 /* c->map with the entry's waits for memory: a reclaim pass asked for, up
-   to 5 ms, up to O2N_COMMIT_OOM_TRIES timed-out waits (o2n/commit.h). */
+   to 5 ms, up to O2N_COMMIT_OOM_TRIES timed-out waits (o2n/commit.h).
+   O2N_COMMIT_RC_AGAIN (RAM compression has the chunk now, nothing mapped)
+   is no failure: the caller retries. */
 static uint32_t map_wait(O2nCommit *c, uint64_t chunk, uint64_t size)
 {
     uint32_t rc, tries = 0;
@@ -47,7 +49,7 @@ static uint32_t map_wait(O2nCommit *c, uint64_t chunk, uint64_t size)
            tries < O2N_COMMIT_OOM_TRIES) {
         tries += o2n_commit_oom_wait(c);
     }
-    if (rc) {
+    if (rc && rc != O2N_COMMIT_RC_AGAIN) {
         o2n_commit_note_fail(c, chunk, rc);
     }
     return rc;
@@ -80,7 +82,7 @@ static uint32_t handle(uint64_t far, uint32_t esr)
             return PIN_RETRY;
         }
         if (r) {
-            uint32_t zrc = o2n_zram_fault(idx);
+            uint32_t zrc = o2n_zram_fault_pinned(idx);
             return zrc == 1 ? PIN_RETRY : zrc;
         }
         /* Marked mapped (as the entry's label 12): pages a reclaim gave
@@ -97,9 +99,12 @@ static uint32_t handle(uint64_t far, uint32_t esr)
         if (rc && hbit) {
             __atomic_fetch_or(&holes[idx / 64], bit, __ATOMIC_ACQ_REL);
         }
-        return rc ? rc : PIN_RETRY;
+        return rc && rc != O2N_COMMIT_RC_AGAIN ? rc : PIN_RETRY;
     }
     uint32_t rc = map_wait(c, chunk, size);
+    if (rc == O2N_COMMIT_RC_AGAIN) {
+        return PIN_RETRY;
+    }
     if (!rc && o2n_commit_mark(c, idx)) { /* counts the chunk */
         __atomic_add_fetch(&c->faults, 1, __ATOMIC_RELAXED);
     }

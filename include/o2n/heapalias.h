@@ -44,6 +44,10 @@ bool o2n_heap_inside(uint64_t addr, uint64_t size);
    aliases off, svcMapPhysicalMemory(g, size). 0 or the first failing SVC's
    result (out of memory comes from the B map, o2n_commit_rc_waits). */
 uint32_t o2n_heap_map(uint64_t g, uint64_t size);
+/* o2n_heap_map with the chunk's RAM compression word taken
+   (o2n_commit_map_owned): lazy memory's map and the exception entry's
+   (commit_boot.c). */
+uint32_t o2n_heap_map_owned(uint64_t g, uint64_t size);
 /* Unmaps [g, g + size): every shown part of G is taken back, then the B
    pages are unmapped. A part with an attribute (IPC-locked, device-shared,
    uncached) cannot be taken back: the kernel refuses, and so does this,

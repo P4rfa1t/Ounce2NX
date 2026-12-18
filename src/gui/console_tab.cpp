@@ -154,11 +154,7 @@ class ConsoleTab : public brls::Box
         p.root->setGrow(1);
         addView(p.root);
         pageHead(p.header, "Console");
-        // The connection left, logs and the settings app right on a wide
-        // window.
-        auto cols = new Columns(1100);
-        p.column->addView(cols);
-        brls::Box* col = cols->main;
+        brls::Box* col = p.column;
 
         auto t1 = sectionTitle("Connection");
         t1->setMarginTop(0);
@@ -203,7 +199,7 @@ class ConsoleTab : public brls::Box
         ftpBox->addView(formRow("Address", host));
         port = field("5000", [](const std::string& v) { settings().port = v; });
         port->setGrow(0);
-        port->setWidth(120);
+        port->setWidth(FIELD_WIDTH_SMALL);
         ftpBox->addView(formRow("Port", port));
         user = field("anonymous", [](const std::string& v) { settings().user = v; });
         ftpBox->addView(formRow("User", user));
@@ -255,10 +251,14 @@ class ConsoleTab : public brls::Box
         test = button("Test the connection", Kind::Primary, [] {
             g_testedFor = connection();
             startTask("card", { "card" }, [](const Task& t) {
-                // Games with parts removed on the console since the copy.
-                const json::Value& dropped = t.result["dropped"];
-                for (size_t i = 0; i < dropped.o.size(); i++) {
-                    refreshGame(dropped.o[i].first);
+                // Games with parts removed on the console since the copy,
+                // and games whose DLC or version the console changed
+                // (protocol 1.14).
+                for (const char* k : { "dropped", "followed" }) {
+                    const json::Value& games = t.result[k];
+                    for (size_t i = 0; i < games.o.size(); i++) {
+                        refreshGame(games.o[i].first);
+                    }
                 }
             });
         });
@@ -274,10 +274,8 @@ class ConsoleTab : public brls::Box
         c->addView(resultProblem);
         col->addView(c);
 
-        brls::Box* side = cols->side;
-        auto t2         = sectionTitle("Logs");
-        t2->setMarginTop(0);
-        side->addView(t2);
+        brls::Box* side = p.column;
+        side->addView(sectionTitle("Logs"));
         auto lc = panel();
         lc->addView(body("Runtime logs and crash reports (with addresses and serials)."));
         auto r3 = hbox();
@@ -354,7 +352,7 @@ class ConsoleTab : public brls::Box
     TextField* field(const std::string& placeholder, std::function<void(const std::string&)> set)
     {
         auto f = new TextField(placeholder);
-        f->setMaxWidth(440);
+        f->setMaxWidth(FIELD_WIDTH);
         f->onCommit([this, set](const std::string& v) {
             set(v);
             saveAndCheck();

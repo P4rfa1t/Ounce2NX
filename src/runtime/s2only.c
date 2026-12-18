@@ -210,13 +210,58 @@ void o2n_s2_jcms_stop(const uint32_t *handle)
     FIRST("nn::hid::StopJcms: no sensor to stop");
 }
 
+/* The pointer's ranges as the game set them (InitializeNmouse,
+   SetNmousePointerRanges), for GetNmousePointerRanges. */
+static int g_nm_range_w, g_nm_range_h;
+
 void o2n_s2_nmouse_initialize(void *work, size_t size, int w, int h)
 {
     (void)work;
     (void)size;
+    g_nm_range_w = w;
+    g_nm_range_h = h;
+    FIRST("nn::hid::InitializeNmouse: no Joy-Con 2 mouse pointer on a Switch 1");
+}
+
+/* The overload with a pointer type. */
+void o2n_s2_nmouse_initialize_type(void *work, size_t size, int w, int h, uint32_t type)
+{
+    (void)type;
+    o2n_s2_nmouse_initialize(work, size, w, h);
+}
+
+void o2n_s2_nmouse_set_ranges(int w, int h)
+{
+    FIRST("nn::hid::SetNmousePointerRanges: kept for GetNmousePointerRanges");
+    g_nm_range_w = w;
+    g_nm_range_h = h;
+}
+
+void o2n_s2_nmouse_get_ranges(int *w, int *h)
+{
+    FIRST("nn::hid::GetNmousePointerRanges: the ranges the game set");
+    if (w) {
+        *w = g_nm_range_w;
+    }
+    if (h) {
+        *h = g_nm_range_h;
+    }
+}
+
+/* RestrictNmousePointer(float, float, float, float): the floats arrive in
+   registers this code (built without floating point) leaves alone. */
+void o2n_s2_nmouse_restrict(void)
+{
+    FIRST("nn::hid::RestrictNmousePointer: no pointer to restrict");
+}
+
+void o2n_s2_nmouse_area(int x, int y, int w, int h)
+{
+    (void)x;
+    (void)y;
     (void)w;
     (void)h;
-    FIRST("nn::hid::InitializeNmouse: no Joy-Con 2 mouse pointer on a Switch 1");
+    FIRST("nn::hid::SetNmousePointerMovementArea: no pointer to move");
 }
 
 void o2n_s2_nmouse_finalize(void)
@@ -238,6 +283,51 @@ bool o2n_s2_nmouse_merged(uint64_t *out)
     if (out) {
         *out = 0;
     }
+    return true;
+}
+
+/* The standard (USB) mouse's pointer: the same handle 0. */
+bool o2n_s2_nmouse_standard(uint64_t *out)
+{
+    FIRST("nn::hid::GetStandardMouseNmouseHandle: handle 0, with no states");
+    if (out) {
+        *out = 0;
+    }
+    return true;
+}
+
+/* No controller is behind a handle: the call fails, nothing written. */
+bool o2n_s2_nmouse_npad_id(uint32_t *out, uint64_t handle)
+{
+    (void)out;
+    (void)handle;
+    FIRST("nn::hid::GetNpadIdType: no controller behind a pointer handle");
+    return false;
+}
+
+/* No state to give: the call fails, nothing written. */
+bool o2n_s2_nmouse_state(void *out, uint64_t handle)
+{
+    (void)out;
+    (void)handle;
+    FIRST("nn::hid::GetNmouseState: none");
+    return false;
+}
+
+bool o2n_s2_nmouse_enable(uint64_t handle, bool on)
+{
+    (void)handle;
+    (void)on;
+    FIRST("nn::hid::EnableNmousePointer: no pointer to show");
+    return true;
+}
+
+bool o2n_s2_nmouse_position(uint64_t handle, int x, int y)
+{
+    (void)handle;
+    (void)x;
+    (void)y;
+    FIRST("nn::hid::SetNmousePointerPosition: no pointer to move");
     return true;
 }
 
@@ -275,7 +365,7 @@ bool o2n_s2_nmouse_states(int *count, void *out, int n, uint64_t handle)
 void o2n_s2_nmouse_config(const void *config)
 {
     (void)config;
-    FIRST("nn::hid::SetNmouseButtonConfigJoy*Jcms: no sensor to configure");
+    FIRST("nn::hid::SetNmouseButtonConfig*: no device to configure");
 }
 
 /* --- nn::nifm network profile ------------------------------------------------- */

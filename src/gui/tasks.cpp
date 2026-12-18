@@ -106,8 +106,9 @@ namespace
 // Queries asked for again while they ran: they run once more at the end,
 // so an answer never predates the change that asked for it.
 std::set<std::string> g_again;
-// Ends of tasks so far (Task::finished).
-unsigned long long g_finishes = 0;
+// Starts and ends of tasks so far (Task::started, Task::finished): one
+// count, so a start and an end can be told apart in time.
+unsigned long long g_order = 0;
 // The run of each task the app does itself (beginLocalTask).
 std::map<std::string, unsigned long long> g_local;
 unsigned long long g_nextLocal = 1;
@@ -115,6 +116,7 @@ unsigned long long g_nextLocal = 1;
 void begin(Task& t)
 {
     t.running = true;
+    t.started = ++g_order;
     t.stopAsked = false;
     t.done = t.total = 0;
     t.unit.clear();
@@ -152,7 +154,9 @@ void startWith(const std::string& key, const std::vector<std::string>& args,
     };
     call.result = [key, epoch](const json::Value& data) {
         if (epoch == g_epoch) {
-            g_tasks[key].result = data;
+            Task& t    = g_tasks[key];
+            t.result   = data;
+            t.answered = t.started;
         }
     };
     call.error = [key, epoch](const std::string& code, const std::string& text,
@@ -180,7 +184,7 @@ void startWith(const std::string& key, const std::vector<std::string>& args,
         t.running = false;
         t.ran = true;
         t.ok = ok;
-        t.finished = ++g_finishes;
+        t.finished = ++g_order;
         g_ids.erase(key);
         changed(key);
         if (then) {
@@ -236,7 +240,7 @@ bool endLocalTask(const std::string& key, unsigned long long run, const std::str
     t.code = code;
     t.error = error;
     t.fix = fix;
-    t.finished = ++g_finishes;
+    t.finished = ++g_order;
     changed(key);
     return true;
 }

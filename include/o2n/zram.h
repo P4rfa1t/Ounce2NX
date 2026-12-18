@@ -38,8 +38,10 @@
 
 #include "o2n/commit.h"
 
-/* VA reserved for the store, below the side range. */
-#define O2N_ZRAM_STORE_SIZE (1024ULL << 20)
+/* VA reserved for the store, below the side range: this much, or the
+   smaller size when the larger does not fit there. */
+#define O2N_ZRAM_STORE_SIZE (2048ULL << 20)
+#define O2N_ZRAM_STORE_SIZE_MIN (1024ULL << 20)
 
 /* Launcher thread, after lazy memory and the reclaim are up: allocates the
    bookkeeping, reserves the store and turns compression on. Returns false
@@ -57,8 +59,13 @@ void o2n_zram_self_test(void);
 
 /* Exception entry, with the chunk's word not 0: 0 when the chunk is back
    (or changed meanwhile: the access is retried at once), 1 to retry after a
-   wait (busy: being given back), else the map's result (the crash path). */
+   wait (busy: being given back), else the map's result (the crash path).
+   While a gpu_map_first hold is open (o2n/gpumap.h) a chunk that needs new
+   memory first sleeps until it closes, then gives 0. */
 uint32_t o2n_zram_fault(uint64_t idx);
+/* The same for a pinned thread's helper (o2n/pinfault.h), without the
+   hold: the pinned thread spins meanwhile. */
+uint32_t o2n_zram_fault_pinned(uint64_t idx);
 
 /* Supervisor. Whether chunk idx (marked mapped, outside the pools) may be
    compressed now; then its copy in the store (its word, 0 if it does not

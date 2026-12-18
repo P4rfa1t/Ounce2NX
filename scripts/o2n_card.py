@@ -292,6 +292,23 @@ class FtpCard(Card):
         return name in self.list(parent)
 
     def size(self, path):
+        """The file's size, read from its folder's listing (LIST): the
+        console's FTP server can take longer than the time-out to answer SIZE
+        for a file of gigabytes. None for a folder or no entry; SIZE only
+        when the listing has the name in a form not read here."""
+        parent, name = posixpath.split(path.rstrip("/"))
+        lines = []
+        try:
+            self.ftp.retrlines("LIST " + (parent or "/"), lines.append)
+        except (error_perm, error_temp):
+            return None
+        for line in lines:
+            f = line.split(None, 8)
+            if len(f) == 9 and f[8] == name:
+                if f[0][:1] == "d":
+                    return None  # a folder
+                if f[0][:1] == "-" and f[4].isdigit():
+                    return int(f[4])
         if not self.exists(path):
             return None
         try:
@@ -372,11 +389,13 @@ class FtpCard(Card):
                        for off, n in sample_offsets(size))
 
     def send(self, local, base, size, part, progress):
-        have = self.size(part) or 0
+        on_card = self.size(part)
+        have = on_card or 0
         if have > size:
             self.remove(part)
-            have = 0
-        if have < size:
+            have, on_card = 0, None
+        # A STOR with no bytes makes an empty file: game data has some.
+        if have < size or on_card is None:
             progress.skip = have
             with open(local, "rb") as f:
                 f.seek(base + have)

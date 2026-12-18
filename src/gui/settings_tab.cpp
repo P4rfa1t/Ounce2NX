@@ -126,7 +126,7 @@ class SettingsTab : public brls::Box
     {
         auto f = new TextField(placeholder);
         f->setGrow(0);
-        f->setWidth(120);
+        f->setWidth(FIELD_WIDTH_SMALL);
         f->setText(*value);
         auto row = hbox();
         row->addView(f);

@@ -9,8 +9,11 @@
 #include <sys/stat.h>
 
 #include "o2n/config.h"
+#include "o2n/dlc.h"
+#include "o2n/gfx.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
+#include "o2n/reclaim.h"
 #include "o2n/romfs_io.h"
 
 /* Files and folders; files past O2N_ROMFS_OPEN_AT_BOOT are opened when first
@@ -617,6 +620,9 @@ bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide)
         }
         if (lazy && opened >= O2N_ROMFS_OPEN_AT_BOOT) {
             g_lazy[i].lazy = 1;
+            g_lazy[i].part = -1;
+            g_lazy[i].name = w.e[i].path;
+            g_handles[i].lazy = &g_lazy[i];
             later++;
             continue;
         }
@@ -688,6 +694,7 @@ bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide)
     o2n_romfs_io_set(&g_img, g_handles, g_names, g_fstat);
     g_storage.size = g_img.size;
     g_storage.read = o2n_romfs_io_read;
+    g_storage.ctx = o2n_romfs_io_base();
     o2n_ipc_set_rom_storage(&g_storage);
     char more[96] = "";
     if (later) {
@@ -823,4 +830,444 @@ void o2n_romfs_overlay_start(const char *path)
     O2N_INFO("romfs: %s: %u of %d ranges over %u file(s) are served from it (0x%lx bytes of "
              "the files)",
              O2N_ROVL_NAME, kept, n, files, (unsigned long)bytes);
+}
+
+/* --- DLC (o2n/dlc.h) ------------------------------------------------------
+   Each DLC folder the rules let through becomes an image of its own, served
+   for fsp-srv 202. Every file of it is opened when first read, from the
+   slots the base game's files past its boot budget use, so the base game's
+   open files stay as they are; the read check's file is closed again. */
+
+_Static_assert(O2N_ROMFS_IMAGES == 1u + O2N_DLC_MAX, "an image for the base game and each DLC");
+
+/* Memory the DLC images keep at most (their tables, names, handles and
+   file states), so DLC cannot take the launcher heap the later boot steps
+   need; a DLC past it is not served. */
+#define DLC_KEEP_MAX (8u << 20)
+/* The runtime heap the boot steps between the DLC and the graphics start
+   take (lazy memory, RAM compression's bookkeeping), on top of the
+   graphics start's own (o2n_gfx_start_heap) when o2n_gfx_keep_heap did
+   not keep that. */
+#define DLC_HEAP_MARGIN (4u << 20)
+/* dlc/ entries with a DLC folder's name looked at at most. */
+#define DLC_SCAN_MAX 256u
+
+typedef struct {
+    O2nRomfsServe serve;
+    O2nRomfsImage img;
+    O2nRomfsHandle *handles;      /* by entry */
+    O2nRomfsHandle *part_handles; /* each file part, or each data part of a packed image */
+    uint64_t *part_sizes;
+    O2nRomfsLazy *lazy; /* each file on the card */
+    const char **names; /* by entry, the walk's paths */
+    char *root;         /* card path of the romfs folder or pack */
+    O2nIpcRomStorage storage;
+    uint32_t n; /* entries */
+} Dlc;
+
+static O2nDlcSet g_dlc_set;
+static uint64_t g_dlc_kept; /* bytes the DLC served keep */
+
+static void dlc_free(Dlc *d)
+{
+    if (!d) {
+        return;
+    }
+    o2n_romfs_io_drop(&d->serve);
+    for (uint32_t i = 0; d->names && i < d->n; i++) {
+        free((void *)d->names[i]);
+    }
+    free(d->names);
+    free(d->handles);
+    free(d->part_handles);
+    free(d->part_sizes);
+    free(d->lazy);
+    free(d->root);
+    o2n_romfs_free(&d->img);
+    free(d);
+}
+
+/* The first CHECK_BYTES of one file of d through its read path (the file
+   opened at the read and closed after) against stdio. path: the card path
+   of the romfs folder or pack ("sdmc:/..."). */
+static bool dlc_check(Dlc *d, const char *path, bool packed, const Walk *w,
+                      const uint64_t *bases, const O2nRomfsPackIndex *ix)
+{
+    for (uint32_t i = 0; i < w->n; i++) {
+        char full[O2N_PATH_MAX + O2N_ROMFS_PATH_MAX + 128];
+        uint64_t at = 0;
+        if (w->e[i].dir || w->e[i].size < CHECK_BYTES || (!packed && w->nparts[i])) {
+            continue;
+        }
+        if (packed) {
+            uint32_t k;
+            uint64_t left;
+            if (!o2n_romfs_part_at(ix->sizes, ix->parts, bases[i], &k, &at, &left) ||
+                left < CHECK_BYTES) {
+                continue;
+            }
+            snprintf(full, sizeof(full), "%s/%u", path, k);
+        } else {
+            snprintf(full, sizeof(full), "%s/%s", path, d->names[i]);
+        }
+        uint8_t *raw = (uint8_t *)malloc(CHECK_BYTES), want[CHECK_BYTES];
+        FILE *f = fopen(full, "rb");
+        bool have = f && fseek(f, (long)at, SEEK_SET) == 0 &&
+                    fread(want, 1, CHECK_BYTES, f) == CHECK_BYTES;
+        if (f) {
+            fclose(f);
+        }
+        uint32_t rc = raw ? o2n_romfs_io_read_entry(&d->serve, i, 0, (uint64_t)(uintptr_t)raw,
+                                                    CHECK_BYTES)
+                          : 1;
+        bool same = have && rc == 0 && memcmp(raw, want, CHECK_BYTES) == 0;
+        o2n_romfs_io_drop(&d->serve);
+        O2N_INFO("dlc %016lx: read check on %s: result 0x%x, %s", (unsigned long)d->serve.id,
+                 d->names[i], rc, same ? "same as stdio" : "DIFFERENT from stdio");
+        free(raw);
+        return same;
+    }
+    O2N_INFO("dlc %016lx: no file of %u bytes to check the read path with",
+             (unsigned long)d->serve.id, CHECK_BYTES);
+    return true;
+}
+
+/* The sizes of the np parts of a file stored in parts (path: its parts
+   folder) into sizes; whether they add up to total. */
+static bool dlc_part_sizes(const char *path, uint32_t np, uint64_t total, uint64_t *sizes)
+{
+    uint64_t sum = 0;
+    for (uint32_t k = 0; k < np; k++) {
+        char pp[O2N_PATH_MAX + O2N_ROMFS_PATH_MAX + 160];
+        struct stat st;
+        snprintf(pp, sizeof(pp), "%s/%u", path, k);
+        if (stat(pp, &st) != 0 || !S_ISREG(st.st_mode)) {
+            return false;
+        }
+        sizes[k] = (uint64_t)st.st_size;
+        sum += sizes[k];
+    }
+    return sum == total;
+}
+
+/* Builds the image of DLC id from its folder dir ("sdmc:/.../dlc/<id>"),
+   as image `image`. A DLC that only unlocks content in the game (a file of
+   a few bytes) is served like any other. NULL when it is not served
+   (logged): no romfs, a bad tree, past the memory DLC may keep, too little
+   heap left, or a read check that fails. */
+static Dlc *dlc_build(FsFileSystem *sd, const char *dir, uint64_t id, uint32_t image)
+{
+    const char *dev = "sdmc:";
+    unsigned long lid = (unsigned long)id;
+    uint32_t index = o2n_dlc_index(id);
+    u64 t0 = armGetSystemTick();
+    char romfs[O2N_PATH_MAX + 64], pack[O2N_PATH_MAX + 80], index_path[O2N_PATH_MAX + 96];
+    snprintf(romfs, sizeof(romfs), "%s/romfs", dir);
+    snprintf(pack, sizeof(pack), "%s%s", romfs, O2N_ROMFS_PACK_SUFFIX);
+    snprintf(index_path, sizeof(index_path), "%s/%s", pack, O2N_ROMFS_PACK_INDEX);
+    struct stat st;
+    bool packed = stat(index_path, &st) == 0;
+    if (!packed && (stat(romfs, &st) != 0 || !S_ISDIR(st.st_mode))) {
+        O2N_ERR("dlc %016lx: no romfs folder and no romfs%s in its folder; not served", lid,
+                O2N_ROMFS_PACK_SUFFIX);
+        return NULL;
+    }
+    Walk w = {0};
+    uint64_t *bases = NULL;
+    O2nRomfsPackIndex ix = {0};
+    Dlc *d = NULL;
+    bool ok;
+    if (packed) {
+        ok = pack_read(index_path, &w, &bases, &ix);
+        if (!ok) {
+            O2N_ERR("dlc %016lx: its packed RomFS cannot be read; not served", lid);
+        }
+    } else {
+        w.e = (O2nRomfsEntry *)calloc(ROMFS_MAX_ENTRIES, sizeof(O2nRomfsEntry));
+        w.nparts = (uint8_t *)calloc(ROMFS_MAX_ENTRIES, 1);
+        ok = w.e && w.nparts && walk(&w, romfs, "");
+        if (!ok) {
+            O2N_ERR("dlc %016lx: %s; not served", lid,
+                    !w.e || !w.nparts ? "out of memory"
+                    : w.full          ? "more than 32768 files and folders (a packed RomFS has "
+                                        "no such limit)"
+                                      : "its romfs folder cannot be read");
+        }
+    }
+    uint64_t bytes = 0;
+    uint32_t files = 0, nlazy = 0;
+    uint64_t names = 0;
+    for (uint32_t i = 0; ok && i < w.n; i++) {
+        names += strlen(w.e[i].path) + 1;
+        if (!w.e[i].dir) {
+            bytes += w.e[i].size;
+            files++;
+            nlazy += !packed && w.nparts[i] ? w.nparts[i] : 1u;
+        }
+    }
+    char err[160] = "";
+    d = ok ? (Dlc *)calloc(1, sizeof(Dlc)) : NULL;
+    if (ok && (!d || o2n_romfs_build(w.e, w.n, &d->img, err, sizeof(err)) != 0)) {
+        O2N_ERR("dlc %016lx: %s; not served", lid, d ? err : "out of memory");
+        ok = false;
+    }
+    /* What it keeps: the image's tables, the names, a handle per entry and
+       per part, and a state per file on the card. */
+    uint32_t nparts = packed ? ix.parts : w.parts;
+    if (packed) {
+        nlazy = ix.parts;
+    }
+    uint64_t cost = ok ? sizeof(Dlc) + d->img.meta_size +
+                             (uint64_t)d->img.file_count * sizeof(O2nRomfsFile) + names +
+                             (uint64_t)w.n * (sizeof(char *) + sizeof(O2nRomfsHandle)) +
+                             (uint64_t)nparts * (sizeof(O2nRomfsHandle) + sizeof(uint64_t)) +
+                             (uint64_t)nlazy * sizeof(O2nRomfsLazy)
+                       : 0;
+    if (ok && g_dlc_kept + cost > DLC_KEEP_MAX) {
+        O2N_ERR("dlc %016lx: it needs %lu KiB of tables, and DLC may keep %u KiB in all (%lu KiB "
+                "kept); not served",
+                lid, (unsigned long)(cost >> 10), DLC_KEEP_MAX >> 10,
+                (unsigned long)(g_dlc_kept >> 10));
+        ok = false;
+    }
+    if (ok) {
+        d->n = w.n;
+        d->names = (const char **)calloc(w.n ? w.n : 1, sizeof(char *));
+        d->handles = (O2nRomfsHandle *)calloc(w.n ? w.n : 1, sizeof(O2nRomfsHandle));
+        d->part_handles = (O2nRomfsHandle *)calloc(nparts ? nparts : 1, sizeof(O2nRomfsHandle));
+        d->part_sizes = (uint64_t *)calloc(nparts ? nparts : 1, sizeof(uint64_t));
+        d->lazy = (O2nRomfsLazy *)calloc(nlazy ? nlazy : 1, sizeof(O2nRomfsLazy));
+        d->root = strdup((packed ? pack : romfs) + strlen(dev));
+        ok = d->names && d->handles && d->part_handles && d->part_sizes && d->lazy && d->root;
+        if (!ok) {
+            O2N_ERR("dlc %016lx: out of memory; not served", lid);
+        }
+    }
+    /* The names take the walk's paths over. */
+    for (uint32_t i = 0; ok && i < w.n; i++) {
+        d->names[i] = w.e[i].path;
+        w.e[i].path = NULL;
+    }
+    if (ok && packed) {
+        for (uint32_t k = 0; k < ix.parts; k++) {
+            char pp[O2N_PATH_MAX + 96];
+            snprintf(pp, sizeof(pp), "%s/%u", pack, k);
+            uint64_t have = stat(pp, &st) == 0 ? (uint64_t)st.st_size : 0;
+            if (have != ix.sizes[k]) {
+                O2N_ERR("dlc %016lx: data part %s is 0x%lx bytes, the index says 0x%lx; not "
+                        "served",
+                        lid, pp, (unsigned long)have, (unsigned long)ix.sizes[k]);
+                ok = false;
+                break;
+            }
+            d->lazy[k] = (O2nRomfsLazy){.lazy = 1, .part = (int16_t)k};
+            d->part_handles[k].lazy = &d->lazy[k];
+            d->part_sizes[k] = ix.sizes[k];
+        }
+        for (uint32_t i = 0; ok && i < w.n; i++) {
+            if (!w.e[i].dir) {
+                d->handles[i] = (O2nRomfsHandle){.nparts = ix.parts,
+                                                 .parts = d->part_handles,
+                                                 .part_sizes = d->part_sizes,
+                                                 .base = bases[i]};
+            }
+        }
+    } else if (ok) {
+        uint32_t u = 0, p = 0;
+        for (uint32_t i = 0; ok && i < w.n; i++) {
+            if (w.e[i].dir) {
+                continue;
+            }
+            if (!w.nparts[i]) {
+                d->lazy[u] = (O2nRomfsLazy){.lazy = 1, .part = -1, .name = d->names[i]};
+                d->handles[i].lazy = &d->lazy[u++];
+                continue;
+            }
+            char pp[O2N_PATH_MAX + O2N_ROMFS_PATH_MAX + 96];
+            snprintf(pp, sizeof(pp), "%s/%s%s", romfs, d->names[i], O2N_ROMFS_PARTS_SUFFIX);
+            if (!dlc_part_sizes(pp, w.nparts[i], w.e[i].size, &d->part_sizes[p])) {
+                O2N_ERR("dlc %016lx: the parts of %s changed since they were listed; not served",
+                        lid, d->names[i]);
+                ok = false;
+                break;
+            }
+            for (uint32_t k = 0; k < w.nparts[i]; k++) {
+                d->lazy[u] = (O2nRomfsLazy){.lazy = 1, .part = (int16_t)k, .name = d->names[i]};
+                d->part_handles[p + k].lazy = &d->lazy[u++];
+            }
+            d->handles[i] = (O2nRomfsHandle){.nparts = w.nparts[i],
+                                             .parts = &d->part_handles[p],
+                                             .part_sizes = &d->part_sizes[p]};
+            p += w.nparts[i];
+        }
+    }
+    if (ok) {
+        d->serve = (O2nRomfsServe){.img = &d->img,
+                                   .handles = d->handles,
+                                   .names = d->names,
+                                   .fs_session = sd->s.session,
+                                   .fs_object = sd->s.object_id,
+                                   .root = d->root,
+                                   .image = image,
+                                   .id = id};
+        ok = dlc_check(d, packed ? pack : romfs, packed, &w, bases, &ix);
+        if (!ok) {
+            O2N_ERR("dlc %016lx: the read path does not match stdio; not served", lid);
+        }
+    }
+    free(bases);
+    free_walk(&w);
+    /* The graphics start later takes the GPU driver's memory and the
+       framebuffers from the same heap: a DLC that leaves too little for
+       them is not served, so the game starts without it. */
+    uint64_t tmem, fb;
+    o2n_gfx_start_heap(&tmem, &fb);
+    if (o2n_gfx_heap_kept()) {
+        tmem = fb = 0;
+    }
+    if (ok && !o2n_heap_room(tmem, fb, DLC_HEAP_MARGIN)) {
+        char heap[192];
+        o2n_heap_text(heap, sizeof(heap), true);
+        O2N_ERR("dlc %016lx: the runtime heap left after it cannot hold the GPU driver's memory "
+                "(%lu KiB, 0 when kept) and the framebuffers (%lu KiB) with %u KiB to spare; not "
+                "served",
+                lid, (unsigned long)(tmem >> 10), (unsigned long)(fb >> 10),
+                DLC_HEAP_MARGIN >> 10);
+        O2N_ERR("dlc %016lx: runtime heap: %s", lid, heap);
+        ok = false;
+    }
+    if (!ok) {
+        dlc_free(d);
+        return NULL;
+    }
+    g_dlc_kept += cost;
+    d->storage.size = d->img.size;
+    d->storage.read = o2n_romfs_io_read;
+    d->storage.ctx = &d->serve;
+    O2N_INFO("dlc %016lx: index %u, %u file(s), %lu bytes, image 0x%lx bytes (%s), built in %lu "
+             "ms; served",
+             lid, index, files, (unsigned long)bytes, (unsigned long)d->img.size,
+             packed ? "packed RomFS" : "romfs folder",
+             (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+    return d;
+}
+
+void o2n_dlc_start(const char *game_dir)
+{
+    char dir[O2N_PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/%s", game_dir, O2N_DLC_DIR);
+    DIR *dd = opendir(dir);
+    if (!dd) {
+        O2N_INFO("dlc: no %s folder in the game's folder; aoc:u and fsp-srv 202 go to the system",
+                 O2N_DLC_DIR);
+        return;
+    }
+    /* The DLC folders' IDs and names as the card writes them. */
+    typedef struct {
+        uint64_t id;
+        char name[17];
+    } Found;
+    Found *found = (Found *)calloc(DLC_SCAN_MAX, sizeof(Found));
+    uint64_t *ids = (uint64_t *)calloc(DLC_SCAN_MAX, sizeof(uint64_t));
+    uint32_t n = 0, more = 0;
+    struct dirent *de;
+    while (found && ids && (de = readdir(dd)) != NULL) {
+        uint64_t id;
+        if (!o2n_dlc_parse_name(de->d_name, &id)) {
+            continue;
+        }
+        if (n < DLC_SCAN_MAX) {
+            found[n].id = id;
+            memcpy(found[n].name, de->d_name, 16);
+            ids[n++] = id;
+        } else {
+            more++;
+        }
+    }
+    closedir(dd);
+    if (!found || !ids) {
+        O2N_ERR("dlc: out of memory; none served");
+        free(found);
+        free(ids);
+        return;
+    }
+    if (more) {
+        O2N_ERR("dlc: %u more DLC folders past the first %u are not looked at", more, DLC_SCAN_MAX);
+    }
+    /* By ascending ID: the card lists a folder in no set order, and which
+       base is served first and which DLC the cap leaves out must not
+       depend on it. Each DLC then joins the set at its end, so its image
+       number is its slot + 1. */
+    o2n_dlc_sort(ids, n);
+    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+    if (n && (!sd || sd->s.object_id == 0)) {
+        O2N_ERR("dlc: the SD card's session is not a domain to open DLC files on; none served");
+        n = 0;
+    }
+    /* The graphics start's blocks, before the DLC's tables split the free
+       space. */
+    if (n && !o2n_gfx_keep_heap()) {
+        O2N_ERR("memory: the runtime heap cannot keep the GPU driver's memory and the "
+                "framebuffers now; the graphics start takes them later");
+    }
+    uint32_t full = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        unsigned long lid = (unsigned long)ids[i];
+        const char *name = NULL;
+        for (uint32_t j = 0; j < n && !name; j++) {
+            name = found[j].id == ids[i] ? found[j].name : NULL;
+        }
+        O2nDlcVerdict v = o2n_dlc_check(&g_dlc_set, ids[i]);
+        char sub[O2N_PATH_MAX + 32];
+        struct stat st;
+        snprintf(sub, sizeof(sub), "%s/%s", dir, name);
+        if (v == O2N_DLC_INDEX_ZERO) {
+            O2N_ERR("dlc %016lx: index 0 (DLC indices start at 1); not served", lid);
+        } else if (v == O2N_DLC_OTHER_BASE) {
+            O2N_ERR("dlc %016lx: base %016lx, not the base %016lx of the DLC served first; not "
+                    "served",
+                    lid, (unsigned long)o2n_dlc_base(ids[i]), (unsigned long)g_dlc_set.base);
+        } else if (v == O2N_DLC_SAME_INDEX) {
+            O2N_ERR("dlc %016lx: served already from another folder; not served again", lid);
+        } else if (v == O2N_DLC_FULL) {
+            full++;
+        } else if (stat(sub, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            O2N_ERR("dlc %016lx: not a folder; not served", lid);
+        } else {
+            Dlc *d = dlc_build(sd, sub, ids[i], g_dlc_set.count + 1);
+            if (d && o2n_dlc_add(&g_dlc_set, ids[i], &d->storage)) {
+                o2n_romfs_io_add(&d->serve);
+            } else {
+                dlc_free(d);
+            }
+        }
+    }
+    free(found);
+    free(ids);
+    if (full) {
+        O2N_ERR("dlc: %u more DLC not served: at most %u are", full, O2N_DLC_MAX);
+    }
+    if (!g_dlc_set.count) {
+        O2N_INFO("dlc: none served; aoc:u and fsp-srv 202 go to the system");
+        return;
+    }
+    /* The indices, as many as keep the line within one log line. */
+    char list[128];
+    size_t used = 0;
+    list[0] = 0;
+    for (uint32_t i = 0; i < g_dlc_set.count; i++) {
+        if (used + 12 >= sizeof(list)) {
+            snprintf(list + used, sizeof(list) - used, ", ...");
+            break;
+        }
+        used += (size_t)snprintf(list + used, sizeof(list) - used, "%s%u", i ? ", " : "",
+                                 o2n_dlc_index(g_dlc_set.items[i].id));
+    }
+    o2n_ipc_set_dlc(&g_dlc_set);
+    O2N_INFO("dlc: %u served, base %016lx, indices %s; aoc:u and fsp-srv 202 answered for them",
+             g_dlc_set.count, (unsigned long)g_dlc_set.base, list);
+    char heap[192];
+    o2n_heap_text(heap, sizeof(heap), false);
+    O2N_INFO("memory: runtime heap after the DLC%s: %s",
+             o2n_gfx_heap_kept() ? " (the graphics start's blocks kept)" : "", heap);
 }

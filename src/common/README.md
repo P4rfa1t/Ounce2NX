@@ -10,10 +10,12 @@ Everything here builds on the PC too.
 | `peek.c` | `stall_dump` and probe expressions: parse and evaluate |
 | `dump.c` | Find the ExeFS/RomFS of a dump under `sdmc:/switch/ounce2nx/games` |
 | `remove.c` | What Remove deletes of a game on the SD card, the guard, the delete walk (settings app) |
+| `content.c` | A game's versions and DLC on the SD card: which version starts, switching it, DLC on and off, the repair after a stopped switch (settings app) |
 | `nso.c` | NSO0 header validation, segment decompression and hash checks |
 | `npdm.c` | META/ACI0/ACID parsing: thread info, permitted SVCs, Switch 1/2 layout |
 | `codec.c` | LZ4 block decoder; SHA-256 (hardware on the console) |
 | `romfs.c` | RomFS image metadata over the dump's `romfs` folder |
+| `dlc.c` | DLC on the card: folder names, which are served, the `aoc:u` answers, fsp-srv 202 |
 | `commit.c` | Lazy memory bookkeeping: mapped chunks, holes, zero scans |
 | `slab.c` | Small allocator over one fixed arena (deko3d's allocations) |
 | `nvn_cmd.c` | NVN command buffer records: write on game threads, walk at submit |
@@ -26,6 +28,6 @@ Everything here builds on the PC too.
 | `movie_core.c` | The movie decoder's queues, slots and deferred events (no locks, no clock) |
 | `yuv.c` | VP8 / VP9 key frame size, I420 to NV12, NV12 to RGBA (NEON on the console) |
 
-`log.c`, `util.c`, `romfs.c`, `commit.c` and `nvn_cmd.c` also run on game
+`log.c`, `util.c`, `romfs.c`, `dlc.c`, `commit.c` and `nvn_cmd.c` also run on game
 threads. They must stay free of newlib calls and floating point (see
 `GAME_THREAD_OBJS` in `app/Makefile`).

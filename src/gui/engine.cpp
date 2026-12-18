@@ -832,8 +832,20 @@ std::string redact(const std::string& text)
     static const std::regex ip(R"(\b\d{1,3}(?:\.\d{1,3}){3}\b)");
     static const std::regex serial(R"(\bXA[A-Z]\d{8,}\b)");
     static const std::regex tid(R"(\b(?:0x)?0100[0-9A-Fa-f]{12}\b)");
+    // A DLC's folder is named by its ID, whatever its first digits.
+    static const std::regex dlc(R"(([/\\]dlc[/\\])[0-9A-Fa-f]{16}\b)");
     std::string s = std::regex_replace(text, ip, "<ip>");
     s = std::regex_replace(s, serial, "<serial>");
+    s = std::regex_replace(s, dlc, "$1<tid>");
+    // The IDs of the DLC turned off (set-local's dlc_off), to the end of the
+    // line.
+    static const std::regex id16(R"(\b[0-9A-Fa-f]{16}\b)");
+    for (size_t at = s.find("dlc_off"); at != std::string::npos; at = s.find("dlc_off", at + 1)) {
+        size_t end       = s.find('\n', at);
+        std::string line = s.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        std::string done = std::regex_replace(line, id16, "<tid>");
+        s.replace(at, line.size(), done);
+    }
     return std::regex_replace(s, tid, "<tid>");
 }
 }

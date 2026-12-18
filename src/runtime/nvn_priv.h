@@ -288,7 +288,94 @@ typedef struct {
     RecTarget dst;
     NvnCopyRegion r;
     uint32_t flags;
+    /* gpu_copy_check: the source's CPU address, the bytes checked from its
+       start, their hash when the copy was recorded and the pool they were
+       found in (slot, serial). check_n 0: not hashed when recorded (the
+       replay looks the source up itself). check_k: the bytes to check;
+       check_presents: the presents the game had queued when it recorded the
+       copy. */
+    uint32_t check_slot, check_serial;
+    uint64_t check_cpu, check_n, check_hash, check_k;
+    uint32_t check_presents, check_pad;
 } RecCopyB2T;
+
+/* gpu_copy_check (a diagnostic, o2n_nvn_set_copy_check): each
+   buffer-to-texture copy's source is hashed when the game records the copy,
+   again when the service thread replays it, and as the GPU reads it (a copy
+   of the same bytes into a block of the runtime's own, read once a fence
+   after it passed). At most the first NVN_COPY_CHECK_MAX bytes. */
+#define NVN_COPY_CHECK_MAX 0x10000u
+
+/* How many presents the game had queued since it recorded a copy, by 0, 1,
+   2 or more. */
+#define NVN_COPY_LAGS 3u
+
+typedef struct {
+    uint64_t checked;     /* copies with a hash when recorded */
+    uint64_t replay_only; /* copies the replay found and hashed itself */
+    uint64_t lost;        /* copies neither the record nor the replay found */
+    uint64_t no_pool;     /* not checked: no pool holds the source */
+    uint64_t no_cpu;      /* not checked: the source's pool has no CPU access */
+    uint64_t unreadable;  /* not checked: the source's memory is not readable now */
+    uint64_t gone;        /* the source's pool gone or made again by the replay */
+    uint64_t cpu_changed; /* the CPU's bytes changed between record and replay */
+    uint64_t gpu_same;    /* the GPU read the bytes hashed when recorded */
+    uint64_t gpu_other;   /* the GPU read other bytes */
+    uint64_t no_probe;    /* every GPU probe was still waiting */
+    /* Every copy at its replay, and every probe when its fence was seen
+       passed (at most a present late), by the presents queued since the
+       record: the game's upload buffers come round again after 2. */
+    uint64_t lag_replay[NVN_COPY_LAGS], lag_gpu[NVN_COPY_LAGS];
+} NvnCopyCheck;
+
+extern uint32_t g_nvn_copy_check;
+extern NvnCopyCheck g_nvn_cc;
+
+/* gpu_frame_wait (o2n/gfx.h o2n_nvn_set_frame_wait). A Switch 2 GPU has long
+   finished a frame by the time the game is two frames further on, and a game
+   may count on that: Mewgenics writes its upload memory again two frames
+   later and waits for nothing. Here the replay and a slower GPU can still be
+   on that frame. At each present the service thread fences the work before
+   it (before the present's own wait for the display) and publishes the
+   fence's semaphore in slot present % NVN_FW_SLOTS, presents counted from 1
+   on both sides; seq is odd while it writes; sem NULL: no fence (nothing to
+   wait for). The game thread's next present checks the fence of the one
+   before it. */
+#define NVN_FW_SLOTS 4u
+
+typedef struct {
+    uint32_t seq, present;
+    volatile uint32_t *sem;
+    uint32_t val, pad;
+} NvnFrameFence;
+
+typedef struct {
+    uint64_t presents;     /* presents that checked the frame before */
+    uint64_t not_done;     /* ... and found the GPU not done with it */
+    uint64_t not_replayed; /* ... and its fence not made yet (the replay behind) */
+    uint64_t gave_up;      /* waits that ended at the time limit */
+    uint64_t wait_ticks, wait_max;
+} NvnFrameWaitStats;
+
+extern uint32_t g_nvn_fw_mode; /* 0 off, 1 count, 2 on */
+extern NvnFrameFence g_nvn_fw[NVN_FW_SLOTS];
+extern NvnFrameWaitStats g_nvn_fw_st;
+
+/* The hash of n bytes of pool memory, read 8 bytes at a time (the pool may
+   be uncached for the CPU). */
+static inline uint64_t nvn_copy_hash(const uint8_t *p, uint64_t n)
+{
+    uint64_t h = 0xcbf29ce484222325ull, i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        __builtin_memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+    }
+    for (; i < n; i++) {
+        h = (h ^ p[i]) * 0x100000001b3ull;
+    }
+    return h;
+}
 
 typedef struct {
     RecTarget src, dst;
@@ -1188,6 +1275,12 @@ enum {
                            unmap pages (nvnMemoryPoolMapVirtual) */
     NC_SYNC_FINI,       /* a[0] sync slot: free it (queued after the work that uses it) */
 };
+
+/* gpu_block_reuse (o2n/blockkeep.h). Any thread: whether a kept block
+   overlaps [addr, addr + size) (a torn read counts as one). */
+bool o2n_nvn_kept_overlap(uint64_t addr, uint64_t size);
+/* The kept blocks' memory (the reclaim leaves it alone); any thread. */
+void o2n_nvn_kept_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx);
 
 /* --- virtual memory pools (nvn_vpool.c; service thread unless noted) ------ */
 

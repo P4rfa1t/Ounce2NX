@@ -72,6 +72,7 @@
 #define C_ZREC       0x870
 #define OOM_TRIES    400             /* O2N_COMMIT_OOM_TRIES */
 #define RC_NOMEM     0xd001          /* O2N_COMMIT_RC_NOMEM; RC_LIMIT is 0x10801 */
+#define RC_AGAIN     0x3ff           /* O2N_COMMIT_RC_AGAIN */
 #define REPEAT_FAST  8               /* resumed at once */
 #define REPEAT_MAX   520             /* then 1 ms waits: about half a second */
 #define PC_PROBES    4
@@ -151,11 +152,35 @@
 
     /* svcMapPhysicalMemory(x0, x1) for lazy heap chunks; with the heap as
        code-memory aliases (o2n/heapalias.h, g_o2n_heap_delta set)
-       o2n_heap_map(x0, x1) instead, in C on the runtime's own stack through
-       o2n_heap_map_tramp. w0 the result; x2..x17 are lost, as across an SVC
+       o2n_heap_map_owned(x0, x1) instead, in C on the runtime's own stack
+       through o2n_heap_map_tramp: the chunk's RAM compression word is taken
+       first, so a chunk RAM compression took during the hold below (or
+       during the waits for memory) is not shown over it (RC_AGAIN, nothing
+       done: the fault comes again and reads the word). w0 the result; x2..x17 are lost, as across an SVC
        (which clears x8..x17); x18, x30, sp and the SIMD and FP state are
        kept. */
     .macro heap_map_svc
+    /* gpu_map_first (o2n/gpumap.h): while a waiting GPU map's window is
+       open, the thread sleeps 1 ms at a time (each counted) and maps once
+       it has closed: no try of the out-of-memory waits is spent on it. The
+       arguments wait on the stack (an SVC may change x1..x17). */
+.Lhm_hold\@:
+    adrp    x6, g_o2n_gpu_first
+    ldr     x6, [x6, :lo12:g_o2n_gpu_first]
+    cbz     x6, .Lhm_go\@
+    mrs     x7, cntpct_el0
+    cmp     x7, x6
+    b.hs    .Lhm_go\@
+    adrp    x5, g_o2n_gpu_first_held
+    add     x5, x5, :lo12:g_o2n_gpu_first_held
+    atomic_inc x5
+    stp     x0, x1, [sp, #-16]!
+    movz    x0, #0x4240
+    movk    x0, #0xf, lsl #16       /* 1000000 ns */
+    svc     #0x0B                   /* SleepThread */
+    ldp     x0, x1, [sp], #16
+    b       .Lhm_hold\@
+.Lhm_go\@:
     adrp    x6, g_o2n_heap_delta
     ldr     x6, [x6, :lo12:g_o2n_heap_delta]
     cbnz    x6, .Lhm_c\@
@@ -165,8 +190,8 @@
     adrp    x6, o2n_hsave
     add     x6, x6, :lo12:o2n_hsave
     str     x30, [x6, #0x08]
-    adrp    x7, o2n_heap_map
-    add     x7, x7, :lo12:o2n_heap_map
+    adrp    x7, o2n_heap_map_owned
+    add     x7, x7, :lo12:o2n_heap_map_owned
     bl      o2n_heap_map_tramp
     adrp    x6, o2n_hsave
     add     x6, x6, :lo12:o2n_hsave
@@ -541,7 +566,17 @@ __wrap___libnx_exception_entry:
        prescan reads only what QueryMemory shows readable, so it never
        waits here (reclaim.c). Then, or for any other result, record it and
        let the crash path report it. */
-30: mov     w6, #0x0801
+30: cmp     w0, #RC_AGAIN
+    b.ne    37f
+    /* RAM compression has the chunk now (o2n_commit_map_owned): it was
+       mapped and marked by another thread meanwhile and then taken. Not
+       marked here; resumed as a repeat (by the fault's address, as every
+       repeat), so the fault comes again and reads the chunk's state. */
+    ldp     x16, x17, [sp, #0x10]
+    ldp     x0, x1, [sp], #0x70
+    ldr     x2, [x1, #F_FAR]
+    b       4b
+37: mov     w6, #0x0801
     movk    w6, #0x1, lsl #16       /* RC_LIMIT */
     cmp     w0, w6
     b.eq    32f

@@ -79,7 +79,9 @@ add_library(o2n_common STATIC
     ${O2N_ROOT}/src/common/bisect.c
     ${O2N_ROOT}/src/common/dump.c
     ${O2N_ROOT}/src/common/npdm.c
-    ${O2N_ROOT}/src/common/remove.c)
+    ${O2N_ROOT}/src/common/remove.c
+    ${O2N_ROOT}/src/common/dlc.c
+    ${O2N_ROOT}/src/common/content.c)
 target_include_directories(o2n_common PUBLIC ${O2N_ROOT}/include)
 target_compile_definitions(o2n_common PRIVATE _GNU_SOURCE _FILE_OFFSET_BITS=64)
 target_compile_options(o2n_common PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)

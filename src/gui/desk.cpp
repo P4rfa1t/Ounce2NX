@@ -1021,11 +1021,6 @@ void enable(Button* b, bool on)
     }
 }
 
-namespace
-{
-constexpr float CHECK_SIZE = 18;
-}
-
 Check::Check(const std::string& text_, bool on, std::function<void(bool)> f)
     : checked(on)
     , onChange(std::move(f))
@@ -1035,7 +1030,7 @@ Check::Check(const std::string& text_, bool on, std::function<void(bool)> f)
     setAlignSelf(brls::AlignSelf::FLEX_START);
     setHeight(CONTROL_HEIGHT);
     // The box is drawn in the left padding.
-    setPadding(0, gap::s, 0, CHECK_SIZE + gap::s + 2);
+    setPadding(0, gap::s, 0, CHECK_INDENT);
     auto label = text(text_, size::body, color::text());
     label->setSingleLine(true);
     addView(label);
@@ -1619,20 +1614,20 @@ void StatusLine::draw(NVGcontext* vg, float x, float y, float width, float heigh
     tip = cut ? value : "";
 }
 
-Segmented::Segmented(const std::vector<std::string>& labels, int c, std::function<void(int)> f)
+Segmented::Segmented(const std::vector<std::string>& labels, int c, std::function<void(int)> f,
+                     Layout layout)
     : chosen(c)
     , onChange(std::move(f))
 {
-    setAxis(brls::Axis::ROW);
-    setAlignItems(brls::AlignItems::CENTER);
+    const bool stacked = layout == Layout::Stacked;
+    // The frame: 3 points inside it.
+    constexpr float PAD = 3;
+    setAxis(stacked ? brls::Axis::COLUMN : brls::Axis::ROW);
+    setAlignItems(stacked ? brls::AlignItems::STRETCH : brls::AlignItems::CENTER);
     setAlignSelf(brls::AlignSelf::FLEX_START);
-    setBackgroundColor(nvgRGB(17, 21, 24));
-    setBorderColor(color::line());
-    setBorderThickness(1);
-    setCornerRadius(CONTROL_RADIUS + 2);
-    setPadding(3, 3, 3, 3);
+    setPadding(PAD, PAD, PAD, PAD);
     // All choices one width: TAB_WIDTH, or TAB_WIDTH_WIDE when a label does
-    // not fit (wider still only for a label too long for that).
+    // not fit; a label too long for that is cut short.
     float widest   = 0;
     NVGcontext* vg = Application::getNVGContext();
     if (vg && g_regular >= 0) {
@@ -1646,7 +1641,17 @@ Segmented::Segmented(const std::vector<std::string>& labels, int c, std::functio
     }
     // (+2: a label measured right at the limit was still cut short.)
     float need = std::ceil(widest) + 2 * gap::m + 2;
-    float tab  = need <= TAB_WIDTH ? TAB_WIDTH : std::max(TAB_WIDTH_WIDE, need);
+    float tab  = need <= TAB_WIDTH ? TAB_WIDTH : TAB_WIDTH_WIDE;
+    // Between choices: what is left when the row spans n columns of the
+    // choice's width, gap::s apart (2 points for two choices).
+    float n   = (float)std::max<size_t>(labels.size(), 1);
+    float sep = n > 1 ? gap::s - 2 * PAD / (n - 1) : 0;
+    if (stacked) {
+        // One under the other, as wide as two buttons.
+        setWidth(BUTTON_WIDTH_WIDE);
+        tab = BUTTON_WIDTH_WIDE - 2 * PAD;
+        sep = 2;
+    }
     for (size_t i = 0; i < labels.size(); i++) {
         int idx = (int)i;
         auto b  = button(labels[i], Kind::Ghost, [this, idx] {
@@ -1657,21 +1662,45 @@ Segmented::Segmented(const std::vector<std::string>& labels, int c, std::functio
                 }
             }
         });
-        // Inside the 3-point frame: the whole control is CONTROL_HEIGHT.
+        // Inside the frame: the whole control is CONTROL_HEIGHT (a row).
         // The chosen one shows by its background, in the same weight.
         b->fixed = false;
         b->setWidth(tab);
-        b->setHeight(CONTROL_HEIGHT - 6);
+        b->setHeight(CONTROL_HEIGHT - 2 * PAD);
         b->setMinWidth(0);
         b->setPadding(0, gap::m, 0, gap::m);
         b->label->setFace(Face::Regular);
-        if (i) {
-            b->setMarginLeft(2);
+        b->label->setShrink(1);
+        b->label->setMinWidth(0);
+        if (stacked) {
+            b->setJustifyContent(brls::JustifyContent::FLEX_START);
+        }
+        if (i && stacked) {
+            b->setMarginTop(sep);
+        } else if (i) {
+            b->setMarginLeft(sep);
         }
         addView(b);
         buttons.push_back(b);
     }
     setChosen(c);
+}
+
+// The frame inside the box, as a field's: its edges are those of the
+// buttons and fields above and below.
+void Segmented::draw(NVGcontext* vg, float x, float y, float width, float height,
+                     brls::Style style, brls::FrameContext* ctx)
+{
+    nvgBeginPath(vg);
+    nvgRoundedRect(vg, x, y, width, height, CONTROL_RADIUS + 2);
+    nvgFillColor(vg, a(nvgRGB(17, 21, 24)));
+    nvgFill(vg);
+    nvgBeginPath(vg);
+    nvgRoundedRect(vg, x + 0.5f, y + 0.5f, width - 1, height - 1, CONTROL_RADIUS + 2);
+    nvgStrokeColor(vg, a(color::line()));
+    nvgStrokeWidth(vg, 1);
+    nvgStroke(vg);
+    Box::draw(vg, x, y, width, height, style, ctx);
 }
 
 void Segmented::setEnabled(bool on)
@@ -1842,12 +1871,12 @@ class PageScroller : public brls::ScrollingFrame
 };
 } // namespace
 
-Page page(bool stickToEnd, float maxWidth)
+Page page(bool stickToEnd)
 {
     auto root = vbox();
     root->setGrow(1);
     root->setAlignSelf(brls::AlignSelf::STRETCH);
-    auto head = new PageBody(gap::xl, gap::l, true, maxWidth);
+    auto head = new PageBody(gap::xl, gap::l, true, PAGE_MAX_WIDTH);
     head->setShrink(0);
     root->addView(head);
     auto sf = new PageScroller(stickToEnd);
@@ -1856,7 +1885,7 @@ Page page(bool stickToEnd, float maxWidth)
     sf->setShrink(1);
     sf->setAlignSelf(brls::AlignSelf::STRETCH);
     sf->setFocusable(false);
-    auto col = new PageBody(gap::xl, 48, false, maxWidth);
+    auto col = new PageBody(gap::xl, 48, false, PAGE_MAX_WIDTH);
     sf->setContentView(col);
     root->addView(sf);
     return { root, head, col, sf };
@@ -1899,66 +1928,6 @@ PageHead pageHead(brls::Box* header, const std::string& title, bool withMeta,
         header->addView(h.meta);
     }
     return h;
-}
-
-Columns::Columns(float bp, float sw, float sg)
-    : Box(brls::Axis::COLUMN)
-    , breakpoint(bp)
-    , sideWidth(sw)
-    , stackGap(sg)
-{
-    setAlignItems(brls::AlignItems::STRETCH);
-    main = vbox();
-    main->setMinWidth(0);
-    main->setShrink(1);
-    addView(main);
-    side = vbox();
-    side->setMinWidth(0);
-    side->setShrink(0);
-    addView(side);
-    arrange(false);
-}
-
-void Columns::arrange(bool w)
-{
-    wide = w ? 1 : 0;
-    if (w) {
-        setAxis(brls::Axis::ROW);
-        setAlignItems(brls::AlignItems::FLEX_START);
-        main->setGrow(1);
-        side->setMarginTop(0);
-        side->setMarginLeft(gap::xl);
-        if (sideWidth > 0) {
-            side->setGrow(0);
-            side->setWidth(sideWidth);
-        } else {
-            // Two equal halves.
-            main->setWidth(0);
-            side->setWidth(0);
-            side->setGrow(1);
-        }
-    } else {
-        setAxis(brls::Axis::COLUMN);
-        setAlignItems(brls::AlignItems::STRETCH);
-        main->setGrow(0);
-        main->setWidth(brls::View::AUTO);
-        side->setGrow(0);
-        side->setWidth(brls::View::AUTO);
-        side->setMarginLeft(0);
-        side->setMarginTop(stackGap);
-    }
-}
-
-void Columns::draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
-                   brls::FrameContext* ctx)
-{
-    // From the width this box got (the window's, not its content's), so
-    // switching never feeds back into the choice.
-    bool w = width >= breakpoint;
-    if ((w ? 1 : 0) != wide) {
-        arrange(w);
-    }
-    Box::draw(vg, x, y, width, height, style, ctx);
 }
 
 // --- dialogs ----------------------------------------------------------------------------

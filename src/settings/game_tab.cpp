@@ -11,6 +11,7 @@
 #include "screens.hpp"
 
 extern "C" {
+#include "o2n/content.h"
 #include "o2n/dump.h"
 #include "o2n/npdm.h"
 #include "o2n/settings_model.h"
@@ -39,13 +40,34 @@ const std::vector<std::string> START_MODES = {"Self-test only", "Load only", "No
 // (0 off, 1 on, 2 service).
 const std::vector<std::string> FOURTH_CORE = {"Off", "Runtime", "Runtime + game"};
 const uint32_t FOURTH_CORE_VALUE[] = {0, 2, 1};
+// The console mode row, in the order of console_mode's values
+// (O2nConsoleMode).
+const std::vector<std::string> CONSOLE_MODES = {"Auto", "Handheld", "Docked"};
+
+class GameTab;
+// The game tab on screen (the tab frame shows one at a time).
+GameTab* g_shown = nullptr;
 
 class GameTab : public Page
 {
   public:
     explicit GameTab(int index) : index(index)
     {
+        g_shown = this;
         Game& g = games()[index];
+        // A version switch stopped half way can leave the top game.ini
+        // behind the version that boots: put it right before it is read.
+        // Not while the game runs, as the Version and DLC section.
+        if (runningGame() != index) {
+            bool changed = false;
+            char err[256];
+            if (o2n_content_repair(root().c_str(), g.folder.c_str(), &changed, err,
+                                   sizeof(err)) == 0 &&
+                changed) {
+                std::string ini = g.dir() + "/" + O2N_GAME_INFO_NAME;
+                g.hasInfo = o2n_game_info_load(g.info.get(), ini.c_str());
+            }
+        }
         path = g.settingsPath();
         o2n_config_load(&cfg, path.c_str());
         gi = g.info.get();
@@ -63,14 +85,47 @@ class GameTab : public Page
         refreshAll();
     }
 
+    ~GameTab() override
+    {
+        if (g_shown == this) {
+            g_shown = nullptr;
+        }
+    }
+
+    // After the tabs are built anew for a version switch: the page where it
+    // was scrolled to and the focus on Game version, as before the switch.
+    static void backToVersionRow(int index, float y)
+    {
+        GameTab* t = g_shown;
+        if (!t || t->index != index || !t->versionCell) {
+            return;
+        }
+        t->setContentOffsetY(y, false);
+        brls::Application::giveFocus(t->versionCell);
+    }
+
+    // The same after a removal, with the focus on Remove files.
+    static void backToRemoveFiles(int index, float y)
+    {
+        GameTab* t = g_shown;
+        if (!t || t->index != index || !t->removeFiles) {
+            return;
+        }
+        t->setContentOffsetY(y, false);
+        brls::Application::giveFocus(t->removeFiles);
+    }
+
   private:
     int index;
+    brls::View* versionCell = nullptr;
+    brls::View* removeFiles = nullptr;
     std::string path;
     O2nConfig cfg;
     const O2nGameInfo* gi;
     const O2nGameInfo* giLoaded = nullptr; // gi when its game.ini loaded
     O2nOptionRow rows[O2N_OPTION_MAX];
     uint32_t nrows = 0;
+    O2nContent onCard; // the game's versions and DLC on the SD card
     std::deque<Setting> settings; // rows keep references to their own element
 
     void refreshAll()
@@ -142,6 +197,10 @@ class GameTab : public Page
             }
         }
 
+        content->addView(section("Console"));
+        addConsoleMode();
+        addPerfProfile();
+
         content->addView(section("Extras"));
         addBool("Status overlay", &cfg.overlay, "FPS, memory and log on screen");
         addBool("Video recording", &cfg.video_capture, "Hold Capture to record. Uses 96 MiB");
@@ -160,6 +219,11 @@ class GameTab : public Page
         addBootStop();
         addRetryStop();
 
+        // Not while the game runs: its files are open.
+        if (runningGame() != index) {
+            addVersionAndDlc(g);
+        }
+
         content->addView(section("Reset"));
         content->addView(resetCard(g));
 
@@ -169,7 +233,7 @@ class GameTab : public Page
         // Not while the game runs: its files are open.
         if (runningGame() != index) {
             content->addView(section("Remove"));
-            content->addView(removeCard(index));
+            content->addView(removeCard(index, &removeFiles));
         }
     }
 
@@ -434,6 +498,40 @@ class GameTab : public Page
                     [] { return std::string(); });
     }
 
+    // The console mode the game is told: Auto passes the console's own,
+    // Handheld and Docked hold at all times (console_mode).
+    void addConsoleMode()
+    {
+        addSelector("Console mode", CONSOLE_MODES,
+                    [this] { return cfg.console_mode < 3 ? (int)cfg.console_mode : 0; },
+                    [this](int i) { cfg.console_mode = (uint32_t)i; },
+                    [] { return std::string(); });
+    }
+
+    // The handheld clocks, by the system's name and number of each
+    // configuration (performance_profile; the game's profile picks the
+    // default).
+    void addPerfProfile()
+    {
+        std::vector<std::string> v;
+        for (int i = 0; i < O2N_PERF_PROFILE_COUNT; i++) {
+            char t[64];
+            std::snprintf(t, sizeof(t), "%s (0x%08x)", o2n_perf_profiles[i].name,
+                          (unsigned)o2n_perf_profiles[i].id);
+            v.push_back(t);
+        }
+        addSelector("Performance profile", v,
+                    [this] {
+                        int i = o2n_perf_profile_index(cfg.perf_profile);
+                        return i >= 0 ? i : 0;
+                    },
+                    [this](int i) {
+                        cfg.perf_profile = o2n_perf_profiles[i].id;
+                        cfg.perf_profile_set = true;
+                    },
+                    [] { return std::string(); });
+    }
+
     void addLogLevel()
     {
         /* The list starts with Off (O2N_LOG_OFF, -1). */
@@ -480,6 +578,121 @@ class GameTab : public Page
                                                ? "Ends the game after this many failures in a row"
                                                : "");
                     });
+    }
+
+    // The version the title boots and the DLC it serves (o2n/content.h).
+    // The section shows only with a row in it.
+    void addVersionAndDlc(Game& g)
+    {
+        char err[256];
+        if (o2n_content_read(root().c_str(), g.folder.c_str(), &onCard, err, sizeof(err)) != 0) {
+            return;
+        }
+        bool versions = onCard.switchable >= 2;
+        if (!versions && onCard.dlc_count == 0) {
+            return;
+        }
+        content->addView(section("Version and DLC"));
+        if (versions) {
+            addVersionRow(g);
+        }
+        for (uint32_t k = 0; k < onCard.dlc_count; k++) {
+            addDlcRow(g, onCard.dlc[k]);
+        }
+    }
+
+    // The versions that can be switched to, the one that boots chosen. A
+    // choice asks first, then switches and builds the tabs anew: the
+    // game.ini and with it the options may differ.
+    void addVersionRow(Game& g)
+    {
+        std::vector<std::string> labels, shortLabels, dirs;
+        int current = -1;
+        for (uint32_t k = 0; k < onCard.count; k++) {
+            const O2nContentVersion& v = onCard.v[k];
+            if (!v.switchable) {
+                continue;
+            }
+            char t[96];
+            if (v.active) {
+                current = (int)labels.size();
+            }
+            o2n_content_label(&v, t, sizeof(t));
+            labels.push_back(t);
+            o2n_content_short_label(&v, t, sizeof(t));
+            shortLabels.push_back(t);
+            dirs.push_back(v.dir);
+        }
+        settings.emplace_back();
+        Setting& s = settings.back();
+        auto cell = new brls::SelectorCell();
+        // No value when the version that boots is not in the list (or none
+        // boots): any choice switches.
+        auto showCurrent = [cell, current] {
+            cell->setSelection(current < 0 ? 0 : current, true);
+            if (current < 0) {
+                cell->detail->setText("");
+            }
+        };
+        std::string folder = g.folder;
+        int at = index;
+        versionCell = cell;
+        // The choice is handled once the list has closed (dismissCb): a
+        // dialog opened while it closes would close with it.
+        cell->init("Game version", labels, current < 0 ? 0 : current, [](int) {},
+                   [=](int i) {
+                       if (i == current) {
+                           return;
+                       }
+                       // The row shows the version that boots until a switch.
+                       showCurrent();
+                       std::string dir = dirs[i];
+                       float y = getContentOffsetY();
+                       confirm("Switch to " + shortLabels[i] +
+                                   "?\n\nA save played on a newer version may not load on an "
+                                   "older one. Back up your save first, with JKSV for example.",
+                               "Switch", [folder, dir, at, y] {
+                                   char e[256];
+                                   bool ok = o2n_content_switch(root().c_str(), folder.c_str(),
+                                                                dir.c_str(), e, sizeof(e)) == 0;
+                                   std::string why = e;
+                                   // The tab goes with the reload: nothing of
+                                   // it is used afterwards. The new one opens
+                                   // where this one was.
+                                   brls::sync([at, ok, why, y] {
+                                       reloadTabs(at);
+                                       backToVersionRow(at, y);
+                                       if (!ok) {
+                                           alert("Couldn't switch", why);
+                                       }
+                                   });
+                               });
+                   });
+        showCurrent();
+        s.cell = cell;
+        s.refresh = [&s] { setNote(s, ""); };
+        addSetting(content, s);
+    }
+
+    // A DLC on or off: a press turns it at once (dlc/<id> and <id>.off).
+    void addDlcRow(Game& g, const O2nContentDlc& d)
+    {
+        settings.emplace_back();
+        Setting& s = settings.back();
+        auto cell = new brls::BooleanCell();
+        std::string folder = g.folder;
+        uint64_t id = d.id;
+        cell->init("DLC " + std::to_string(d.index), d.on, [cell, folder, id](bool on) {
+            char err[256];
+            if (o2n_content_dlc_set(root().c_str(), folder.c_str(), id, on, err, sizeof(err)) !=
+                0) {
+                cell->setOn(!on, false);
+                alert("Couldn't change the DLC", err);
+            }
+        });
+        s.cell = cell;
+        s.refresh = [&s] { setNote(s, ""); };
+        addSetting(content, s);
     }
 
     brls::View* details(Game& g)
@@ -558,5 +771,15 @@ class GameTab : public Page
 brls::View* makeGameTab(int index)
 {
     return new GameTab(index);
+}
+
+float shownGameOffset()
+{
+    return g_shown ? g_shown->getContentOffsetY() : 0;
+}
+
+void backToRemoveFiles(int index, float y)
+{
+    GameTab::backToRemoveFiles(index, y);
 }
 }

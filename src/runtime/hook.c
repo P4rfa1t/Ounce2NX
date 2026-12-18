@@ -217,6 +217,44 @@ bool o2n_hook_install_at(uint8_t *img, uint64_t text_size, uint64_t img_addr, O2
     return true;
 }
 
+uint64_t o2n_hook_wrap_reserve_words(uint32_t n)
+{
+    return (uint64_t)n * O2N_HOOK_WRAP_WORDS + 2;
+}
+
+bool o2n_hook_install_wrap_at(uint8_t *img, uint64_t text_size, uint64_t img_addr,
+                              O2nRewriteTarget *t, uint64_t off, uint64_t target, uint64_t *body,
+                              char *err, size_t errsz)
+{
+    if (off >= text_size || (off & 3)) {
+        o2n_snprintf(err, errsz, "+0x%lx is not in text", (unsigned long)off);
+        return false;
+    }
+    uint32_t insn = o2n_rd32(img + off), back;
+    const char *why = o2n_probe_unmovable(insn);
+    if (why) {
+        o2n_snprintf(err, errsz, "the instruction there (0x%08x) cannot move: %s", insn, why);
+        return false;
+    }
+    uint64_t used = O2N_ALIGN_UP(t->patch_used, 2);
+    if (used + O2N_HOOK_WRAP_WORDS > t->patch_cap) {
+        o2n_snprintf(err, errsz, "patch area full");
+        return false;
+    }
+    uint64_t moved = t->patch_addr + (used + O2N_HOOK_VENEER_WORDS) * 4;
+    if (!branch26(moved + 4, img_addr + off + 4, 0x14000000u, &back)) {
+        o2n_snprintf(err, errsz, "veneer out of branch range");
+        return false;
+    }
+    if (!o2n_hook_install_at(img, text_size, img_addr, t, off, 0, target, err, errsz)) {
+        return false;
+    }
+    t->patch[t->patch_used++] = insn;
+    t->patch[t->patch_used++] = back;
+    *body = moved;
+    return true;
+}
+
 int o2n_hook_install(uint8_t *img, uint64_t img_size, const O2nNsoHeader *h, uint64_t img_addr,
                      O2nRewriteTarget *t, const O2nHookDef *defs, uint32_t n, bool *installed,
                      char *err, size_t errsz)

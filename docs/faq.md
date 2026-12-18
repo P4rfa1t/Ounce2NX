@@ -9,8 +9,8 @@ calls and services, and the graphics.
 ### Which games work?
 
 Those with a profile in [`games/`](../games/): Pokopia, Mario Tennis
-Fever, Fast Fusion and Donkey Kong Bananza (experimental, needs
-overclocking).
+Fever, Fast Fusion, Donkey Kong Bananza (experimental, needs overclocking)
+and Mewgenics (experimental).
 
 ### Does it work on stock firmware?
 
@@ -33,16 +33,17 @@ and your PC. A build that stops continues where it stopped.
 The console has no shader pack for the game yet. Build it and copy it to the
 console.
 
-### The game shows the wrong icon or name on the home screen.
+### The game shows the wrong icon, name or version on the home screen.
 
 The home screen caches them, even across a reinstall. Open the **Ounce2NX**
-app from the homebrew menu, go to **System**, **HOME menu icons**, press
-**Check icons**, empty the cache and restart the console.
+app from the homebrew menu, go to **System**, **HOME menu cache**, press
+**Check cache**, empty the cache and restart the console.
 
 ### Does it run docked?
 
-It is untested. The runtime always draws 1280x720; docked, the console
-scales that to the TV.
+Yes. The runtime always draws 1280x720; docked, the console scales that to
+the TV. **Console mode** in the settings app picks the mode the game is told
+(Handheld by default).
 
 ### What is the Ounce2NX app in the homebrew menu for?
 
@@ -55,9 +56,11 @@ In WSL2 with Ubuntu: see the [README](../README.md#windows-wsl2).
 
 ### How do I report a problem?
 
-Turn on **Log detail** in the game's **Troubleshooting** settings, play
-until the problem shows, then fetch the logs (**Console**, fetch logs in the
-desktop app, or `sdftp.py pull-logs`). Share `last.log`, never game files.
+Logs are on by default. If **Log detail** in the game's
+**Troubleshooting** settings says **Off**, set it to **Normal** (settings
+saved by an older version keep it off). Play until the problem shows, then
+fetch the logs (**Console**, fetch logs in the desktop app, or
+`sdftp.py pull-logs`). Share `last.log`, never game files.
 
 ### Does it support piracy?
 

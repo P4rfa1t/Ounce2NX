@@ -6,20 +6,41 @@
     "shader pack builds take the new uam for an unknown one and compile everything again.",
     "rule: the shaders whose module the change can make different, as a list of tests (any",
     "one is enough):",
-    "  {\"glsl\": regex}            the GLSL source given to uam has a match",
+    "  {\"glsl\": regex}            the GLSL source given to uam has a match. Begin it with",
+    "                              plain letters, not a word boundary or a choice: every",
+    "                              build searches each shader it keeps, and those take 20",
+    "                              times as long",
     "  {\"constant_data\": true}    the module made by the version before has constant data",
     "                              (constbuf1 of its program)",
+    "  {\"module\": \"neg_add\"}      the module made by the version before has an ISCADD with",
+    "                              its shifted operand negated, or an IADD with both negated",
+    "                              (IADD.PO)",
+    "  {\"module\": \"branch_to_start\"}",
+    "                              a branch of the module made by the version before goes to",
+    "                              its first code bundle",
     "An empty list: no module changes. An entry without rule: every shader is compiled again.",
     "tools/shaders/o2n_shbuild.py keeps a compiled shader of an earlier version when no rule",
     "after it reaches the shader; tools/shaders/o2n_uamcheck.py compiles work folders with both",
     "versions to check a rule before it goes in.",
     "binaries: uam binaries built before uam printed its id (their hash as o2n_shbuild.py",
     "file_hash takes it) and the id they were built from. external/bin/o2n-uam.history adds the",
-    "binaries this computer built (scripts/build-shader-tools.sh)."
+    "binaries this computer built (scripts/build-shader-tools.sh).",
+    "also: versions beside the list, an older patch with only some of the later changes. as: the",
+    "listed version that makes the same modules, but for the shaders the rule reaches."
   ],
   "binaries": {
     "ba985d48441400ed": "fb141eb4223094fb"
   },
+  "also": [
+    {
+      "id": "0d11620e59bc235d",
+      "as": "5b915a8c7a831351",
+      "what": "6f5c8745a605bd60 with the output map change alone: it does not know pass-through geometry shaders",
+      "rule": [
+        {"glsl": "o2n_gs_passthrough"}
+      ]
+    }
+  ],
   "changes": [
     {
       "id": "fb141eb4223094fb",
@@ -30,7 +51,8 @@
       "what": "dFdy and interpolateAtOffset no longer use a state variable that stayed 0; a shader that reads another state variable is refused",
       "rule": [
         {"constant_data": true},
-        {"glsl": "\\b(dFdy|dFdyFine|dFdyCoarse|interpolateAtOffset)\\s*\\("}
+        {"glsl": "dFdy(Fine|Coarse)?\\s*\\("},
+        {"glsl": "interpolateAtOffset\\s*\\("}
       ]
     },
     {
@@ -62,6 +84,14 @@
       "what": "a pixel shader with the line '#pragma o2n_omap <map>' (the translator's, from the Switch 2 header's output map) lists only the colour components the map lists: the GPU leaves the others of a target as they are (it listed all four and wrote whatever the unwritten registers held into the others); every other shader compiles as before",
       "rule": [
         {"glsl": "o2n_omap"}
+      ]
+    },
+    {
+      "id": "072606bc63f4bb18",
+      "what": "integer multiplies by negative constants are right: x * -5 gave -3x, x * -3 gave 5x + 1, x * -2 gave 2x + 1, and x * -2 + y as one multiply-add gave y (ISCADD with the wrong operand negated, or ISCADD or IADD with both negated, which Maxwell reads as no negation and plus one); and a block whose last forward edge is a cross edge is no longer left out (branches to it went to the shader's start)",
+      "rule": [
+        {"module": "neg_add"},
+        {"module": "branch_to_start"}
       ]
     }
   ]

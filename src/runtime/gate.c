@@ -11,6 +11,7 @@
 #include <switch/arm/tls.h>
 #include <switch/result.h>
 
+#include "o2n/blockkeep.h"
 #include "o2n/config.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
@@ -422,6 +423,11 @@ static inline uint64_t tls_base(void)
     return v;
 }
 
+bool o2n_gate_may_svc(void)
+{
+    return *(const volatile uint16_t *)(uintptr_t)(tls_base() + 0x100) == 0;
+}
+
 /* The stub's `blr` returns to its `ldp x29, x30`; the word after it is
  * `b site+4`. */
 static uint64_t site_of(const O2nGateFrame *f)
@@ -758,7 +764,8 @@ static void trace(uint32_t n, const uint64_t *in, const uint64_t *out, uint64_t 
             note);
 }
 
-/* Lazy heap: the alias region ends where the heap range starts, the heap
+/* Lazy heap: the alias region ends where the heap range starts (or the
+   runtime's side range or RAM compression's store below it), the heap
    region is the range, and the memory totals let the game size a lazy_heap
    heap (used memory counts the heap as the game sized it, not what is
    mapped). Returns false for other IDs. */
@@ -768,7 +775,8 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
     uint64_t v;
     switch (id) {
     case 3: /* AliasRegionSize */
-        v = (g->lazy_side ? g->lazy_side : g->lazy_b) - g->lazy_alias;
+        v = (g->lazy_store ? g->lazy_store : g->lazy_side ? g->lazy_side : g->lazy_b) -
+            g->lazy_alias;
         break;
     case 4: /* HeapRegionAddress */
         v = g->lazy_base;
@@ -900,40 +908,42 @@ static void svc_get_info(uint64_t *r, const char **note)
 /* --- lazy heap: memory the kernel is handed must be mapped first ----------
    The kernel answers unmapped memory in an SVC argument with an error, not a
    fault, so these ranges are mapped before the call. Rows: register with the
-   address, register with the size (-1: fixed), and the fixed size or the
-   size register's unit. */
+   address, register with the size (-1: fixed), the fixed size or the size
+   register's unit, and 1 where the kernel refuses memory a device maps
+   (kept GPU blocks go first, kept_ahead). */
 typedef struct {
     uint8_t svc;
     int8_t addr;
     int8_t size;
     uint16_t unit;
+    uint8_t attr;
 } LazyArg;
 
 static const LazyArg k_lazy_args[] = {
-    {0x02, 0, 1, 1},      /* SetMemoryPermission(addr, size, perm) */
-    {0x03, 0, 1, 1},      /* SetMemoryAttribute(addr, size, mask, attr) */
-    {0x04, 1, 2, 1},      /* MapMemory(dst, src, size): the source */
-    {0x06, 0, -1, 0x28},  /* QueryMemory(info out, -, addr) */
-    {0x15, 1, 2, 1},      /* CreateTransferMemory(-, addr, size, perm) */
-    {0x18, 1, 2, 4},      /* WaitSynchronization(-, handles, count, timeout) */
-    {0x1A, 1, -1, 4},     /* ArbitrateLock(owner, addr, tag) */
-    {0x1B, 0, -1, 4},     /* ArbitrateUnlock(addr) */
-    {0x1C, 0, -1, 4},     /* WaitProcessWideKeyAtomic(addr, key, tag, timeout) */
-    {0x1C, 1, -1, 4},
-    {0x1D, 0, -1, 4},     /* SignalProcessWideKey(key, count) */
-    {0x2B, 0, 1, 1},      /* FlushDataCache(addr, size) */
-    {0x33, 0, -1, 0x320}, /* GetThreadContext3(out, thread) */
-    {0x34, 0, -1, 4},     /* WaitForAddress(addr, type, value, timeout) */
-    {0x35, 0, -1, 4},     /* SignalToAddress(addr, type, value, count) */
-    {0x43, 1, 2, 4},      /* ReplyAndReceive(-, handles, count, target, timeout) */
-    {0x44, 1, 2, 1},      /* ReplyAndReceiveWithUserBuffer(-, buf, size, handles, count, ...) */
-    {0x44, 3, 4, 4},
-    {0x4B, 1, 2, 1},      /* CreateCodeMemory(-, addr, size) */
-    {0x5D, 1, 2, 1},      /* Flush/Store/InvalidateProcessDataCache(process, addr, size) */
-    {0x5E, 1, 2, 1},
-    {0x5F, 1, 2, 1},
-    {0x65, 1, 2, 8},      /* GetProcessList(-, ids, max) */
-    {0x66, 1, 2, 8},      /* GetThreadList(-, ids, max, debug) */
+    {0x02, 0, 1, 1, 1},      /* SetMemoryPermission(addr, size, perm) */
+    {0x03, 0, 1, 1, 1},      /* SetMemoryAttribute(addr, size, mask, attr) */
+    {0x04, 1, 2, 1, 1},      /* MapMemory(dst, src, size): the source */
+    {0x06, 0, -1, 0x28, 0},  /* QueryMemory(info out, -, addr) */
+    {0x15, 1, 2, 1, 1},      /* CreateTransferMemory(-, addr, size, perm) */
+    {0x18, 1, 2, 4, 0},      /* WaitSynchronization(-, handles, count, timeout) */
+    {0x1A, 1, -1, 4, 0},     /* ArbitrateLock(owner, addr, tag) */
+    {0x1B, 0, -1, 4, 0},     /* ArbitrateUnlock(addr) */
+    {0x1C, 0, -1, 4, 0},     /* WaitProcessWideKeyAtomic(addr, key, tag, timeout) */
+    {0x1C, 1, -1, 4, 0},
+    {0x1D, 0, -1, 4, 0},     /* SignalProcessWideKey(key, count) */
+    {0x2B, 0, 1, 1, 0},      /* FlushDataCache(addr, size) */
+    {0x33, 0, -1, 0x320, 0}, /* GetThreadContext3(out, thread) */
+    {0x34, 0, -1, 4, 0},     /* WaitForAddress(addr, type, value, timeout) */
+    {0x35, 0, -1, 4, 0},     /* SignalToAddress(addr, type, value, count) */
+    {0x43, 1, 2, 4, 0},      /* ReplyAndReceive(-, handles, count, target, timeout) */
+    {0x44, 1, 2, 1, 1},      /* ReplyAndReceiveWithUserBuffer(-, buf, size, handles, count, ...) */
+    {0x44, 3, 4, 4, 0},
+    {0x4B, 1, 2, 1, 1},      /* CreateCodeMemory(-, addr, size) */
+    {0x5D, 1, 2, 1, 0},      /* Flush/Store/InvalidateProcessDataCache(process, addr, size) */
+    {0x5E, 1, 2, 1, 0},
+    {0x5F, 1, 2, 1, 0},
+    {0x65, 1, 2, 8, 0},      /* GetProcessList(-, ids, max) */
+    {0x66, 1, 2, 8, 0},      /* GetThreadList(-, ids, max, debug) */
 };
 
 static uint32_t g_lazy_fail_logged, g_lazy_missed_logged[0x80];
@@ -964,6 +974,26 @@ static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
     return rc;
 }
 
+/* Before the game unmaps [addr, +size) itself: the given-back chunks it
+   covers in part are mapped again (o2n_gb_back_edges), with gb_ahead's
+   waits. A failure leaves them given back, as before. */
+static void gb_edges(uint64_t addr, uint64_t size)
+{
+    if (!size || !__atomic_load_n(&g_o2n_gb.bits, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint32_t rc = o2n_gb_back_edges(&g_o2n_gb, addr, size, &k_gate_gb_ops);
+    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES;) {
+        t += o2n_commit_oom_wait(&g_o2n_commit);
+        rc = o2n_gb_back_edges(&g_o2n_gb, addr, size, &k_gate_gb_ops);
+    }
+    if (rc && __atomic_fetch_add(&g_gb_fail_logged, 1, __ATOMIC_RELAXED) == 0) {
+        O2N_ERR("game memory: mapping the given-back chunks at the ends of [0x%lx, +0x%lx) "
+                "before UnmapPhysicalMemory failed: 0x%x",
+                (unsigned long)addr, (unsigned long)size, rc);
+    }
+}
+
 static void lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
 {
     (void)gb_ahead(addr, size, svc);
@@ -987,6 +1017,22 @@ static void lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
     }
 }
 
+/* gpu_block_reuse (o2n/blockkeep.h): a GPU block kept over memory the
+   kernel is handed in an IPC buffer or a memory SVC goes first (the kernel
+   refuses memory a device maps there). Runs on the service thread, with the
+   NVN calls' timeout (nvn_priv.h NVN_RPC_MS): a timeout marks presenting
+   stuck, and the service thread may be busy for seconds (a GPU map that
+   waits for memory). */
+#define KEPT_DROP_MS 20000u
+
+static void kept_ahead(uint64_t addr, uint64_t size)
+{
+    if (o2n_bk_pub_overlap(&g_o2n_bk_pub, addr, size)) {
+        uint64_t r[2] = {addr, size};
+        (void)o2n_gfx_run(o2n_nvn_kept_drop, r, KEPT_DROP_MS);
+    }
+}
+
 static void lazy_args(uint32_t n, const uint64_t *r)
 {
     for (size_t k = 0; k < O2N_ARRAY_SIZE(k_lazy_args); k++) {
@@ -995,6 +1041,9 @@ static void lazy_args(uint32_t n, const uint64_t *r)
             continue;
         }
         uint64_t size = a->size >= 0 ? r[a->size] * a->unit : a->unit;
+        if (a->attr) {
+            kept_ahead(r[a->addr], size);
+        }
         lazy_map(r[a->addr], size, n);
     }
 }
@@ -1038,6 +1087,7 @@ static void own_pointers(uint64_t addr, uint64_t size, uint32_t svc)
 
 static void lazy_ipc_range(void *ctx, uint64_t addr, uint64_t size)
 {
+    kept_ahead(addr, size);
     lazy_map(addr, size, ((LazyIpc *)ctx)->svc);
     own_pointers(addr, size, ((LazyIpc *)ctx)->svc);
 }
@@ -1048,6 +1098,7 @@ static void lazy_ipc(uint32_t svc, const void *msg, size_t cap, bool user_buffer
 {
     LazyIpc ctx = {svc};
     if (user_buffer) {
+        kept_ahead((uint64_t)(uintptr_t)msg, cap);
         lazy_map((uint64_t)(uintptr_t)msg, cap, svc);
     }
     o2n_ipc_buffers(msg, cap, lazy_ipc_range, &ctx);
@@ -1062,11 +1113,18 @@ static void lazy_ipc(uint32_t svc, const void *msg, size_t cap, bool user_buffer
    read or write for a thread blocked in an SVC (IPC buffers, the mutex word
    of a condition variable wait), and what the gate mapped for an SVC the
    thread has not entered yet. */
+#define INFLIGHT_MSG 0x100u
+
 typedef struct {
     uint64_t owner; /* the thread's TLS address; 0: free */
-    uint32_t ready; /* svc and r are written */
+    uint32_t ready; /* svc, r and msg are written */
     uint32_t svc;
     uint64_t r[8];
+    /* SendSyncRequest: the message as the game sent it. A request the runtime
+       answers itself may send its own requests from the same TLS meanwhile
+       (a RomFS file opened at its first read, then read into the game's
+       buffer), and the TLS then no longer names the game's buffers. */
+    uint8_t msg[INFLIGHT_MSG];
 } Inflight;
 
 static Inflight g_inflight[O2N_GATE_MAX_THREADS];
@@ -1085,6 +1143,9 @@ static Inflight *inflight_claim(uint32_t n, const uint64_t *r)
                                         __ATOMIC_RELAXED)) {
             e->svc = n;
             o2n_memcpy(e->r, r, sizeof(e->r));
+            if (n == 0x21) {
+                o2n_memcpy(e->msg, (const void *)(uintptr_t)tls, sizeof(e->msg));
+            }
             __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
             return e;
         }
@@ -1244,8 +1305,11 @@ bool o2n_gate_inflight(O2nGateRangeFn fn, void *ctx)
         }
         switch (n) {
         case 0x21: /* SendSyncRequest: the message is in the thread's TLS */
+            w.ok &= inflight_ipc(&w, owner, INFLIGHT_MSG);
+            w.ok &= inflight_ipc(&w, (uint64_t)(uintptr_t)e->msg, sizeof(e->msg));
+            break;
         case 0x43: /* ReplyAndReceive */
-            w.ok &= inflight_ipc(&w, owner, 0x100);
+            w.ok &= inflight_ipc(&w, owner, INFLIGHT_MSG);
             break;
         case 0x22: /* SendSyncRequestWithUserBuffer(buf, size, handle) */
             g_namer.kind = O2N_GATE_NAMED_MSG;
@@ -1257,6 +1321,17 @@ bool o2n_gate_inflight(O2nGateRangeFn fn, void *ctx)
             g_namer.kind = O2N_GATE_NAMED_MSG;
             fn(ctx, r[1], r[2]);
             w.ok &= inflight_ipc(&w, r[1], r[2]);
+            break;
+        case 0x2C: /* MapPhysicalMemory(addr, size) */
+        case 0x2D: /* UnmapPhysicalMemory(addr, size) */
+            /* Until phys_call has forgotten the range's given-back marks. A
+               pass between the kernel's map and that forget could give back
+               chunks the map had just made (they read zero); the forget then
+               cleared their marks, and the game's first write there faulted
+               with nothing to map it again. Not in k_lazy_args: the gate
+               must not map this range ahead. */
+            g_namer.kind = O2N_GATE_NAMED_ARG;
+            fn(ctx, r[0], r[1]);
             break;
         default:
             break;
@@ -1379,6 +1454,9 @@ static void phys_free_mib(uint64_t *free_mib)
 static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site)
 {
     O2nGatePhys *p = &g_o2n_gate_phys;
+    if (n == 0x2D) {
+        gb_edges(in[0], in[1]);
+    }
     uint64_t before = mapped_in(in[0], in[1]);
     o2n_svc_invoke(r, n);
     uint32_t rc = (uint32_t)r[0];

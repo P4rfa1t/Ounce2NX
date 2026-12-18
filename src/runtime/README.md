@@ -19,7 +19,7 @@ Everything from the title's start to the game's stop.
 | `commit_boot.c`, `commit_asm.s` | Lazy memory: setup, self-test, the fault entry |
 | `reclaim.c` | Gives all-zero lazy memory back when the process runs short |
 | `zerofill.c` | Zero fills of lazy memory |
-| `romfs_boot.c`, `romfs_io.c` | RomFS from the SD card: image build at boot, reads on game threads |
+| `romfs_boot.c`, `romfs_io.c` | RomFS from the SD card (the game's and each DLC's): image build at boot, reads on game threads |
 | `hook.c`, `hook_asm.s` | Function hooks by exported symbol, veneers |
 | `gfx.c`, `gfx_service.c` | Graphics hooks (nv, vi) and the graphics service thread |
 | `nvn.c` | NVN entry points on game threads: objects, command buffer recording |

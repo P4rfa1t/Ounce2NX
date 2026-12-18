@@ -1,6 +1,7 @@
 #include "o2n/ipc.h"
 
 #include "o2n/config.h"
+#include "o2n/dlc.h"
 #include "o2n/iface.h"
 #include "o2n/log.h"
 #include "o2n/spin.h"
@@ -213,7 +214,9 @@ typedef struct {
        "ldr:ro" session (and clones). The runtime answers their CMIF
        commands (the aud:u bridge and ldr:ro, below). SESS_PL: its "pl:u"
        session (and clones), whose Switch 2 commands are answered here.
-       SESS_FS: its "fsp-srv" session, whose clones it shares (fs_clone). */
+       SESS_FS: its "fsp-srv" session, whose clones it shares (fs_clone).
+       SESS_AOC: its "aoc:u" session (and clones) while DLC is served
+       (aoc_command). */
     uint8_t kind;
     /* SESS_FS: game references to this session beyond the first, one per
        clone the runtime answered with the same handle. Closing one of them
@@ -221,7 +224,7 @@ typedef struct {
     uint16_t aliases;
 } Sess;
 
-enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS };
+enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_AOC };
 
 /* Domain objects whose interface is known: roots of known services, the
    objects known getters returned, and the runtime's local objects. Keyed by
@@ -231,6 +234,7 @@ typedef struct {
     uint32_t domain; /* 0 = free */
     uint32_t id;
     uint8_t iface;
+    uint8_t image; /* a local IStorage: the RomFS image it reads (O2nIpcCall.image) */
 } Obj;
 
 /* (interface, command) pairs whose local answer or classification was logged */
@@ -262,10 +266,30 @@ static uint8_t g_dump_req[64];
 static uint32_t g_gfx_notify; /* SetGraphicsScaleChangedNotificationEnabled */
 static const O2nIpcRomStorage *g_rom;
 static uint32_t g_rom_reads_logged;
+/* The DLC served (o2n_ipc_set_dlc), NULL while none is. Reads of each
+   DLC's image logged, and its 202 opens. */
+static const O2nDlcSet *g_dlc;
+static uint32_t g_dlc_reads_logged[O2N_DLC_MAX];
+static uint32_t g_dlc_opens_logged[O2N_DLC_MAX];
+#define DLC_LOGS 4u /* reads and opens logged per DLC */
 
 void o2n_ipc_set_rom_storage(const O2nIpcRomStorage *rs)
 {
     __atomic_store_n(&g_rom, rs, __ATOMIC_RELEASE);
+}
+
+void o2n_ipc_set_dlc(const O2nDlcSet *s)
+{
+    for (uint32_t k = 0; k < O2N_DLC_MAX; k++) {
+        g_dlc_reads_logged[k] = 0;
+        g_dlc_opens_logged[k] = 0;
+    }
+    __atomic_store_n(&g_dlc, s && s->count ? s : NULL, __ATOMIC_RELEASE);
+}
+
+static const O2nDlcSet *dlc_served(void)
+{
+    return __atomic_load_n(&g_dlc, __ATOMIC_ACQUIRE);
 }
 
 static char g_lang[8];
@@ -481,6 +505,26 @@ static Obj *obj_find_locked(uint32_t domain, uint32_t id)
     return NULL;
 }
 
+/* A new ID for a local object. The count wraps after 0xFFFF IDs: one that
+   a live object still holds is passed over, so two objects never share an
+   ID (a game may keep its RomFS storage open while it opens and closes DLC
+   storages many times). */
+static uint32_t local_id_new(void)
+{
+    uint32_t id = 0;
+    for (uint32_t tries = 0; tries <= 0xFFFFu; tries++) {
+        uint32_t n = __atomic_add_fetch(&g_local_next, 1, __ATOMIC_RELAXED);
+        id = O2N_IPC_LOCAL_ID_BASE + (n & 0xFFFFu ? n & 0xFFFFu : 1);
+        o2n_spin_lock(&g_lock);
+        bool live = obj_find_locked(0, id) != NULL;
+        o2n_spin_unlock(&g_lock);
+        if (!live) {
+            break;
+        }
+    }
+    return id;
+}
+
 static Obj *obj_free_locked(void)
 {
     for (unsigned k = 0; k < OBJ_MAX; k++) {
@@ -491,8 +535,9 @@ static Obj *obj_free_locked(void)
     return NULL;
 }
 
-/* Records the interface of object id on the session's domain. */
-static void obj_set(uint32_t handle, uint32_t id, O2nIface iface)
+/* Records the interface of object id on the session's domain (and, for a
+   local IStorage, the image it reads). */
+static void obj_set_image(uint32_t handle, uint32_t id, O2nIface iface, uint8_t image)
 {
     if (!handle || iface == O2N_IF_NONE) {
         return;
@@ -507,6 +552,7 @@ static void obj_set(uint32_t handle, uint32_t id, O2nIface iface)
         o->domain = d;
         o->id = id;
         o->iface = (uint8_t)iface;
+        o->image = image;
     }
     o2n_spin_unlock(&g_lock);
     if (d && !o) {
@@ -515,11 +561,17 @@ static void obj_set(uint32_t handle, uint32_t id, O2nIface iface)
     }
 }
 
-static O2nIface obj_iface(uint32_t handle, uint32_t id)
+static void obj_set(uint32_t handle, uint32_t id, O2nIface iface)
+{
+    obj_set_image(handle, id, iface, 0);
+}
+
+static O2nIface obj_iface(uint32_t handle, uint32_t id, uint8_t *image)
 {
     o2n_spin_lock(&g_lock);
     Obj *o = obj_find_locked(domain_of_locked(handle), id);
     O2nIface k = o ? (O2nIface)o->iface : O2N_IF_NONE;
+    *image = o ? o->image : 0;
     o2n_spin_unlock(&g_lock);
     return k;
 }
@@ -1550,10 +1602,19 @@ static void (*g_focus_hook)(int focus);
 static uint32_t g_am_lines;
 static int g_focus = -1;
 static int g_op_mode = -1, g_perf_mode = -1;
+static int g_console_mode = O2N_CONSOLE_AUTO;
 
 int o2n_ipc_operation_mode(void)
 {
     return __atomic_load_n(&g_op_mode, __ATOMIC_RELAXED);
+}
+
+void o2n_ipc_set_console_mode(int mode)
+{
+    if (mode != O2N_CONSOLE_HANDHELD && mode != O2N_CONSOLE_DOCKED) {
+        mode = O2N_CONSOLE_AUTO;
+    }
+    __atomic_store_n(&g_console_mode, mode, __ATOMIC_RELAXED);
 }
 
 void o2n_ipc_set_clock(uint64_t (*ms)(void))
@@ -1589,6 +1650,64 @@ static const char *am_message_name(uint32_t m)
         return "recording saved";
     default:
         return "unknown";
+    }
+}
+
+/* console_mode handheld or docked: am's answers that tell the game the
+   console mode become that mode's, before the game reads them (and before
+   am_note records them): GetOperationMode (5, u8: 0 handheld, 1 docked),
+   GetPerformanceMode (6, u32: 0 normal, 1 boost) and
+   GetDefaultDisplayResolution (60, two s32: 1280x720 handheld, 1920x1080
+   docked). The messages that say the mode changed (30, 31) and the
+   resolution change event (61) still come: the game asks again and gets
+   the same answer. Each change of the console's own answer is logged. */
+static void am_force_mode(const O2nIpcCall *c, void *msg, size_t cap, const O2nIpcMsg *resp)
+{
+    int force = __atomic_load_n(&g_console_mode, __ATOMIC_RELAXED);
+    if (force == O2N_CONSOLE_AUTO || c->iface != O2N_IF_AM_COMMON_STATE || c->local ||
+        !c->req.cmif || c->req.control || resp->result || !resp->payload) {
+        return;
+    }
+    uint32_t cmd = c->req.cmd;
+    uint32_t need = cmd == 5 ? 1u : cmd == 6 ? 4u : cmd == 60 ? 8u : 0u;
+    const uint8_t *base = msg;
+    if (!need || resp->payload_size < need || resp->payload < base ||
+        resp->payload + need > base + cap) {
+        return;
+    }
+    uint8_t *p = (uint8_t *)msg + (resp->payload - base);
+    bool docked = force == O2N_CONSOLE_DOCKED;
+    char was[24], told[24];
+    int real;
+    const char *what;
+    if (cmd == 5) {
+        what = "GetOperationMode";
+        real = p[0];
+        o2n_snprintf(was, sizeof(was), "%d (%s)", real,
+                     real == 0 ? "handheld" : real == 1 ? "docked" : "unknown");
+        o2n_snprintf(told, sizeof(told), "%s", docked ? "1 (docked)" : "0 (handheld)");
+        p[0] = docked ? 1 : 0;
+    } else if (cmd == 6) {
+        what = "GetPerformanceMode";
+        real = (int)o2n_rd32(p);
+        o2n_snprintf(was, sizeof(was), "%d (%s)", real,
+                     real == 0 ? "normal" : real == 1 ? "boost" : "unknown");
+        o2n_snprintf(told, sizeof(told), "%s", docked ? "1 (boost)" : "0 (normal)");
+        o2n_wr32(p, docked ? 1u : 0u);
+    } else {
+        what = "GetDefaultDisplayResolution";
+        real = (int)o2n_rd32(p);
+        o2n_snprintf(was, sizeof(was), "%dx%d", real, (int)o2n_rd32(p + 4));
+        o2n_snprintf(told, sizeof(told), "%s", docked ? "1920x1080" : "1280x720");
+        o2n_wr32(p, docked ? 1920u : 1280u);
+        o2n_wr32(p + 4, docked ? 1080u : 720u);
+    }
+    static int last[3] = {-1, -1, -1};
+    int k = cmd == 5 ? 0 : cmd == 6 ? 1 : 2;
+    if (real != __atomic_exchange_n(&last[k], real, __ATOMIC_RELAXED) &&
+        __atomic_fetch_add(&g_am_lines, 1, __ATOMIC_RELAXED) < AM_LINES) {
+        O2N_INFO("am: %s: the console answers %s, the game is told %s (console_mode %s)", what,
+                 was, told, docked ? "docked" : "handheld");
     }
 }
 
@@ -1686,7 +1805,7 @@ void o2n_ipc_begin(O2nIpcCall *c, uint32_t handle, const void *msg, size_t cap)
     }
     /* Domain Close requests carry only the domain header (no CMIF header). */
     if (c->parsed && c->req.domain && !c->req.control) {
-        c->iface = obj_iface(handle, c->req.object_id);
+        c->iface = obj_iface(handle, c->req.object_id, &c->image);
     }
     /* One real getter exchange, raw, so a rejected local reply can be compared
        with what am sends: IApplicationProxy GetApplicationFunctions. */
@@ -2098,6 +2217,198 @@ static bool pl_command(O2nIpcCall *c, void *msg, size_t cap)
     return true;
 }
 
+/* --- aoc:u while DLC is served (o2n_ipc_set_dlc) ---------------------------
+   The SDK's proxy keeps aoc:u a plain session. o2n_dlc_aoc (o2n/dlc.h)
+   names the commands answered here from the DLC served; the others go to
+   the service. Count and List add the DLC the console has installed for
+   the game: the runtime asks the service with ListAddOnContent on the
+   game's session first. */
+static uint32_t g_aoc_logged;     /* bit per answered command */
+static uint32_t g_aoc_err_logged; /* bit per command answered with an error */
+static uint32_t g_aoc_domain_logged;
+static uint32_t g_aoc_sys_logged; /* the console's list could not be read */
+
+/* Installed DLC asked for at most, and per request. */
+#define AOC_SYS_MAX 128u
+#define AOC_SYS_CHUNK 32u
+
+/* Switch 1 ListAddOnContent(u32 offset, u32 count, u64 pid placeholder),
+   the process ID in the special header, one B buffer of s32: count indices
+   from offset into out. Returns the result; *written is how many. */
+static uint32_t aoc_list_call(const O2nIpcCall *c, void *msg, size_t cap, uint32_t offset,
+                              int32_t *out, uint32_t count, uint32_t *written)
+{
+    *written = 0;
+    if (!c->send || cap < 0x50) {
+        return O2N_IPC_RC_UNKNOWN_COMMAND;
+    }
+    uint8_t *b = (uint8_t *)msg;
+    uint64_t a = (uint64_t)(uintptr_t)out, size = (uint64_t)count * 4;
+    o2n_memset(b, 0, 0x50);
+    o2n_wr32(b, 4 | (1u << 24));       /* Request, one B buffer */
+    o2n_wr32(b + 4, 12 | 0x80000000u); /* data words; a special header */
+    o2n_wr32(b + 8, 1);                /* send the process ID (at 12) */
+    o2n_wr32(b + 20, (uint32_t)size);
+    o2n_wr32(b + 24, (uint32_t)a);
+    o2n_wr32(b + 28, (uint32_t)(((a >> 36) & 0x3FFFFF) << 2) |
+                         (uint32_t)(((size >> 32) & 0xF) << 24) |
+                         (uint32_t)(((a >> 32) & 0xF) << 28));
+    o2n_wr32(b + 32, MAGIC_SFCI);
+    o2n_wr32(b + 40, 3);
+    o2n_wr32(b + 48, offset);
+    o2n_wr32(b + 52, count);
+    uint32_t rc = c->send(c->send_ctx, c->handle, msg, cap);
+    if (rc) {
+        return rc;
+    }
+    O2nIpcMsg r;
+    if (o2n_ipc_parse(msg, cap, O2N_IPC_RESPONSE_CMIF, &r) != 0 || !r.cmif) {
+        return O2N_IPC_RC_UNKNOWN_COMMAND;
+    }
+    if (r.result) {
+        return r.result;
+    }
+    if (!r.payload || r.payload_size < 4) {
+        return O2N_IPC_RC_UNKNOWN_COMMAND;
+    }
+    uint32_t n = o2n_rd32(r.payload);
+    *written = n < count ? n : count;
+    return 0;
+}
+
+/* The DLC the console has installed for the game, at most AOC_SYS_MAX
+   indices into sys; how many. A list that cannot be read is empty (logged
+   once): the game then sees the DLC served only. */
+static uint32_t aoc_installed(const O2nIpcCall *c, void *msg, size_t cap, int32_t *sys)
+{
+    uint32_t n = 0;
+    while (c->send && n < AOC_SYS_MAX) {
+        uint32_t want = AOC_SYS_MAX - n < AOC_SYS_CHUNK ? AOC_SYS_MAX - n : AOC_SYS_CHUNK;
+        uint32_t got = 0;
+        uint32_t rc = aoc_list_call(c, msg, cap, n, sys + n, want, &got);
+        if (rc) {
+            if (!__atomic_exchange_n(&g_aoc_sys_logged, 1, __ATOMIC_RELAXED)) {
+                O2N_ERR("ipc %s: the console's list of installed DLC could not be read "
+                        "(0x%x); the game sees the DLC served only",
+                        c->name, rc);
+            }
+            return 0;
+        }
+        n += got;
+        if (got < want) {
+            break;
+        }
+    }
+    return n;
+}
+
+static uint32_t aoc_bit(uint32_t cmd)
+{
+    return cmd < 31 ? 1u << cmd : 1u << 31;
+}
+
+static const char *aoc_name(uint32_t cmd)
+{
+    switch (cmd) {
+    case 2:
+        return "CountAddOnContent";
+    case 3:
+        return "ListAddOnContent";
+    case 5:
+        return "GetAddOnContentBaseId";
+    case 7:
+        return "PrepareAddOnContent";
+    case 11:
+        return "NotifyMountAddOnContent";
+    case 12:
+        return "NotifyUnmountAddOnContent";
+    case 50:
+        return "CheckAddOnContentMountStatus";
+    default:
+        return "?";
+    }
+}
+
+static bool aoc_command(O2nIpcCall *c, void *msg, size_t cap)
+{
+    const O2nDlcSet *s = dlc_served();
+    O2nIpcMsg m;
+    if (!s || o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &m) != 0 || !m.cmif) {
+        return false;
+    }
+    uint32_t cmd = c->req.cmd;
+    O2nAocReq r;
+    if (o2n_dlc_aoc(s, cmd, m.payload, m.payload ? m.payload_size : 0, &r) == O2N_AOC_FORWARD) {
+        return false;
+    }
+    uint8_t out[8];
+    uint32_t out_size = 0, result = 0;
+    uint32_t h0 = o2n_rd32(msg), h1 = o2n_rd32((const uint8_t *)msg + 4); /* for the error line */
+    char what[96];
+    what[0] = 0;
+    /* The game's B buffer, read before the service is asked on msg. */
+    uint64_t ba = 0, bs = 0;
+    bool have_b = r.answer == O2N_AOC_LIST && ab_desc(msg, cap, 1, 0, &ba, &bs);
+    int32_t sys[AOC_SYS_MAX];
+    uint32_t nsys = r.answer == O2N_AOC_COUNT || (r.answer == O2N_AOC_LIST && have_b)
+                        ? aoc_installed(c, msg, cap, sys)
+                        : 0;
+    if (r.answer == O2N_AOC_COUNT) {
+        uint32_t n = o2n_dlc_count(s, sys, nsys);
+        o2n_wr32(out, n);
+        out_size = 4;
+        o2n_snprintf(what, sizeof(what), "%u (%u served, %u installed on the console)", n,
+                     s->count, nsys);
+    } else if (r.answer == O2N_AOC_BASE) {
+        o2n_wr64(out, s->base);
+        out_size = 8;
+        o2n_snprintf(what, sizeof(what), "%016lx", (unsigned long)s->base);
+    } else if (r.answer == O2N_AOC_LIST) {
+        /* The indices go straight into the game's B buffer; at most every
+           served and installed one fits. */
+        bool ok = have_b;
+        uint64_t most = (uint64_t)O2N_DLC_MAX + AOC_SYS_MAX;
+        uint32_t room = !ok ? 0 : bs / 4 < most ? (uint32_t)(bs / 4) : (uint32_t)most;
+        uint32_t want = r.count < room ? r.count : room;
+        ok = ok && (!want || (g_writable && g_writable(ba, (uint64_t)want * 4)));
+        if (!ok) {
+            result = O2N_IPC_RC_UNKNOWN_COMMAND;
+        } else {
+            uint32_t n =
+                o2n_dlc_list(s, sys, nsys, r.offset, want, (uint8_t *)(uintptr_t)ba, want);
+            o2n_wr32(out, n);
+            out_size = 4;
+            o2n_snprintf(what, sizeof(what),
+                         "%u written from offset %u (%u asked, room for %u; %u installed on "
+                         "the console)",
+                         n, r.offset, r.count, room, nsys);
+        }
+    } else if (cmd == 7) {
+        o2n_snprintf(what, sizeof(what), "index %d served", (int)r.index);
+    } else if (cmd == 11 || cmd == 12) {
+        o2n_snprintf(what, sizeof(what), "%016lx served", (unsigned long)r.data_id);
+    } else {
+        o2n_snprintf(what, sizeof(what), "done");
+    }
+    if (!write_plain_reply(msg, cap, result, result ? NULL : out, result ? 0 : out_size, NULL,
+                           0)) {
+        return false;
+    }
+    uint32_t bit = aoc_bit(cmd);
+    if (result) {
+        if (!(__atomic_fetch_or(&g_aoc_err_logged, bit, __ATOMIC_RELAXED) & bit)) {
+            O2N_ERR("ipc %s command %u %s: its B buffer is missing or not writable (header "
+                    "0x%08x 0x%08x); answered with 0x%x",
+                    c->name, cmd, aoc_name(cmd), h0, h1, result);
+        }
+    } else if (!(__atomic_fetch_or(&g_aoc_logged, bit, __ATOMIC_RELAXED) & bit)) {
+        O2N_INFO("ipc %s command %u %s: answered by the runtime from the DLC served: %s", c->name,
+                 cmd, aoc_name(cmd), what);
+    }
+    c->local = true;
+    return true;
+}
+
 /* --- ldr:ro (o2n_ipc_set_ro) ---------------------------------------------
    The SDK's proxy (nn::ro) sends plain CMIF requests, each with the process
    ID (the kernel's special header) and a placeholder for it as the first
@@ -2198,13 +2509,20 @@ static bool ro_command(O2nIpcCall *c, void *msg, size_t cap)
     return true;
 }
 
-/* IStorage of the RomFS. Reads go to the image's read function, which may
-   use the thread's message buffer: everything needed from the request is
-   copied out first. */
+/* IStorage of a RomFS: the game's own (image 0) or a DLC's (image 1 +
+   slot). Reads go to the image's read function, which may use the thread's
+   message buffer: everything needed from the request is copied out first. */
 static bool rom_storage_command(const O2nIpcCall *c, uint32_t cmd, const O2nIpcMsg *m,
                                 uint8_t *out, uint32_t *out_size, uint32_t *result)
 {
-    const O2nIpcRomStorage *rs = __atomic_load_n(&g_rom, __ATOMIC_ACQUIRE);
+    const O2nIpcRomStorage *rs = NULL;
+    const O2nDlcSet *dlc = c->image ? dlc_served() : NULL;
+    uint32_t slot = c->image ? c->image - 1u : 0;
+    if (!c->image) {
+        rs = __atomic_load_n(&g_rom, __ATOMIC_ACQUIRE);
+    } else if (dlc && slot < dlc->count) {
+        rs = (const O2nIpcRomStorage *)dlc->items[slot].data;
+    }
     if (!rs) {
         return false;
     }
@@ -2233,13 +2551,22 @@ static bool rom_storage_command(const O2nIpcCall *c, uint32_t cmd, const O2nIpcM
     } else if (off > rs->size || size > rs->size - off) {
         *result = O2N_FS_RC_OUT_OF_RANGE;
     } else {
-        *result = size ? rs->read(off, addr, size) : 0;
+        *result = size ? rs->read(rs->ctx, off, addr, size) : 0;
     }
-    if (__atomic_fetch_add(&g_rom_reads_logged, 1, __ATOMIC_RELAXED) < 16 || *result) {
-        O2N_INFO("ipc %s.%u IStorage (RomFS) Read(0x%lx, 0x%lx) into 0x%lx (buffer 0x%lx, "
-                 "mode %u) -> 0x%x",
-                 c->name, c->req.object_id, (unsigned long)off, (unsigned long)size,
-                 (unsigned long)addr, (unsigned long)cap, m->recv_mode, *result);
+    if (!c->image) {
+        if (__atomic_fetch_add(&g_rom_reads_logged, 1, __ATOMIC_RELAXED) < 16 || *result) {
+            O2N_INFO("ipc %s.%u IStorage (RomFS) Read(0x%lx, 0x%lx) into 0x%lx (buffer 0x%lx, "
+                     "mode %u) -> 0x%x",
+                     c->name, c->req.object_id, (unsigned long)off, (unsigned long)size,
+                     (unsigned long)addr, (unsigned long)cap, m->recv_mode, *result);
+        }
+    } else if (__atomic_fetch_add(&g_dlc_reads_logged[slot], 1, __ATOMIC_RELAXED) < DLC_LOGS ||
+               *result) {
+        O2N_INFO("ipc %s.%u IStorage (DLC %016lx RomFS) Read(0x%lx, 0x%lx) into 0x%lx (buffer "
+                 "0x%lx) -> 0x%x",
+                 c->name, c->req.object_id, (unsigned long)dlc->items[slot].id,
+                 (unsigned long)off, (unsigned long)size, (unsigned long)addr,
+                 (unsigned long)cap, *result);
     }
     return true;
 }
@@ -2438,6 +2765,20 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     if (kind == SESS_PL && !c->req.control && !c->req.domain && c->req.cmd >= 2000) {
         return pl_command(c, msg, cap);
     }
+    if (kind == SESS_AOC) {
+        if (c->req.domain || (c->req.control && c->req.cmd == 0)) {
+            if (!__atomic_exchange_n(&g_aoc_domain_logged, 1, __ATOMIC_RELAXED)) {
+                O2N_ERR("ipc %s: a domain request on the game's aoc:u session, which the runtime "
+                        "answers on a plain session only (the SDK's proxy is plain); it goes to "
+                        "the service, which does not know the DLC served",
+                        c->name);
+            }
+            return false;
+        }
+        if (!c->req.control) {
+            return aoc_command(c, msg, cap);
+        }
+    }
     if (kind == SESS_AUD) {
         if (c->req.control) {
             if (c->req.cmd == 0 && first_seen(O2N_IF_NONE, 0, 6)) {
@@ -2462,6 +2803,8 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     uint32_t cmd = c->sent_as >= 0 ? (uint32_t)c->sent_as : c->req.cmd;
     uint32_t result = O2N_IPC_RC_UNKNOWN_COMMAND;
     uint32_t out_obj = 0;
+    O2nIface out_iface = O2N_IF_NONE; /* NONE: the command's child interface */
+    uint8_t out_image = 0;
     uint8_t out_data[16];
     uint32_t out_size = 0;
 
@@ -2497,6 +2840,31 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
                          c->name, id, o2n_iface_name(iface), cmd, result);
             }
         } else {
+            /* fsp-srv 202 OpenDataStorageByDataId for a DLC served: a local
+               IStorage of its image. Any other data ID goes on as before. */
+            const O2nDlcSet *dlc = iface == O2N_IF_FS_PROXY && cmd == 202 ? dlc_served() : NULL;
+            O2nIpcMsg m;
+            uint64_t data_id = 0;
+            uint8_t storage = 0;
+            int slot = dlc && o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &m) == 0 && m.payload
+                           ? o2n_dlc_data_storage(dlc, m.payload, m.payload_size, &data_id,
+                                                  &storage)
+                           : -1;
+            if (slot >= 0) {
+                out_obj = local_id_new();
+                out_iface = O2N_IF_FS_ROM_STORAGE;
+                out_image = (uint8_t)(slot + 1);
+                result = 0;
+                if (__atomic_fetch_add(&g_dlc_opens_logged[slot], 1, __ATOMIC_RELAXED) <
+                    DLC_LOGS) {
+                    O2N_INFO("ipc %s.%u %s command 202 OpenDataStorageByDataId(storage %u, "
+                             "%016lx): answered by the runtime, local IStorage object 0x%x of "
+                             "the DLC's RomFS",
+                             c->name, id, o2n_iface_name(iface), storage, (unsigned long)data_id,
+                             out_obj);
+                }
+                goto reply;
+            }
             O2nCmdClass cls = o2n_iface_classify(iface, cmd);
             if (iface == O2N_IF_NONE || cls == O2N_CMD_SWITCH1) {
                 return false;
@@ -2513,8 +2881,7 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
                     }
                     return false;
                 }
-                uint32_t n = __atomic_add_fetch(&g_local_next, 1, __ATOMIC_RELAXED);
-                out_obj = O2N_IPC_LOCAL_ID_BASE + (n & 0xFFFFu ? n & 0xFFFFu : 1);
+                out_obj = local_id_new();
                 result = 0;
                 O2N_INFO("ipc %s.%u %s command %u: answered by the runtime, local %s object 0x%x",
                          c->name, id, o2n_iface_name(iface), cmd, o2n_iface_name(child), out_obj);
@@ -2530,8 +2897,7 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
             }
             O2nIface child = o2n_iface_child(iface, cmd);
             if (child != O2N_IF_NONE && o2n_iface_local(child)) {
-                uint32_t n = __atomic_add_fetch(&g_local_next, 1, __ATOMIC_RELAXED);
-                out_obj = O2N_IPC_LOCAL_ID_BASE + (n & 0xFFFFu ? n & 0xFFFFu : 1);
+                out_obj = local_id_new();
                 result = 0;
                 O2N_INFO("ipc %s.%u %s command %u (Switch 2 only): local %s object 0x%x", c->name,
                          id, o2n_iface_name(iface), cmd, o2n_iface_name(child), out_obj);
@@ -2547,7 +2913,9 @@ reply:
         return false;
     }
     if (out_obj) {
-        obj_set(c->handle, out_obj, o2n_iface_child(c->iface, cmd));
+        obj_set_image(c->handle, out_obj,
+                      out_iface != O2N_IF_NONE ? out_iface : o2n_iface_child(c->iface, cmd),
+                      out_image);
     }
     /* A real send moves these handles to the service; here they are closed. */
     for (uint32_t k = c->req.num_copy; k < c->req.num_copy + c->req.num_move &&
@@ -2662,6 +3030,8 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
                 sess_set_kind(h, SESS_PL);
             } else if (o2n_strcmp(c->sm_name, "fsp-srv") == 0) {
                 sess_set_kind(h, SESS_FS);
+            } else if (o2n_strcmp(c->sm_name, "aoc:u") == 0 && dlc_served()) {
+                sess_set_kind(h, SESS_AOC);
             }
         } else if (!resp.domain) {
             char sub[O2N_IPC_NAME_MAX];
@@ -2679,6 +3049,9 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
 
     if (kernel_rc == 0 && !closed) {
         applet_end(c, result);
+        if (have_resp) {
+            am_force_mode(c, msg, cap, &resp);
+        }
         am_note(c, have_resp ? &resp : NULL);
     }
     if (trace_mode == O2N_TRACE_OFF) {

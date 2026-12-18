@@ -48,6 +48,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -135,6 +136,9 @@ def read_profile(path):
 
 
 # NACP fields (libnx NacpStruct offsets).
+NACP_LANGUAGE_ENTRY = 0x300  # a title slot: name and author, one per language
+NACP_LANGUAGES = 16
+NACP_SUPPORTED_LANGUAGES = 0x302C  # bit n: language n
 NACP_VIDEO_CAPTURE = 0x3035  # 0 disabled, 1 enabled (the title hands am its buffer), 2 automatic
 NACP_PRESENCE_GROUP = 0x3038
 NACP_ADDON_BASE = 0x3070
@@ -144,8 +148,16 @@ NACP_USER_JOURNAL = 0x3088
 
 
 def fix_nacp(path, tid, prof):
-    """Checks the title ID fields nacptool wrote, sets the save sizes and
-    allows video recording.
+    """Checks the title ID fields nacptool wrote, sets the save sizes, lists
+    every language and allows video recording.
+
+    The console hands the game its system language (IApplicationFunctions
+    21) only when the NACP lists that language, else a listed one. nacptool
+    lists 11 (0x0BFF) and leaves out Portuguese, Korean, both Chinese and
+    Brazilian Portuguese, and fills only the first 12 title slots. The dump
+    holds no NACP of the game's to take the list from, so all 16 are
+    listed, and every title slot gets the name so the HOME menu shows it in
+    each language.
 
     VideoCapture 1 ("enabled") lets the title record once it hands am a
     buffer of its own (IApplicationFunctions 66 and 67). The runtime does
@@ -169,6 +181,10 @@ def fix_nacp(path, tid, prof):
         struct.pack_into("<q", nacp, NACP_USER_SAVE, prof["save_size"])
     if prof.get("save_journal_size"):
         struct.pack_into("<q", nacp, NACP_USER_JOURNAL, prof["save_journal_size"])
+    struct.pack_into("<I", nacp, NACP_SUPPORTED_LANGUAGES, (1 << NACP_LANGUAGES) - 1)
+    entry = bytes(nacp[:NACP_LANGUAGE_ENTRY])
+    for i in range(1, NACP_LANGUAGES):
+        nacp[i * NACP_LANGUAGE_ENTRY:(i + 1) * NACP_LANGUAGE_ENTRY] = entry
     nacp[NACP_VIDEO_CAPTURE] = 1
     with open(path, "wb") as f:
         f.write(nacp)
@@ -289,6 +305,79 @@ def host_tool(name, devkitpro=True):
     return os.path.join(os.environ.get("DEVKITPRO", "/opt/devkitpro"), "tools", "bin", exe)
 
 
+# The keyset names hacBrewPack reads, with their size in bytes (its
+# extkeys.c). It stops at a line of one of these whose value has another
+# number of hex digits; keysets of newer dump tools have such lines.
+HBP_KEY_SIZES = {
+    "header_key_source": 0x20, "header_key": 0x20,
+    "sd_card_nca_key_source": 0x20, "sd_card_save_key_source": 0x20,
+    "beta_nca0_exponent": None,  # read, never parsed
+}
+for _n in ("aes_kek_generation_source", "aes_key_generation_source",
+           "key_area_key_application_source", "key_area_key_ocean_source",
+           "key_area_key_system_source", "titlekek_source", "header_kek_source",
+           "package2_key_source", "sd_card_kek_source", "save_mac_kek_source",
+           "save_mac_key_source", "master_key_source", "keyblob_mac_key_source",
+           "secure_boot_key", "tsec_key", "tsec_root_key", "tsec_root_kek",
+           "package1_mac_kek", "package1_kek"):
+    HBP_KEY_SIZES[_n] = 0x10
+# Names with a two-digit hex index: <name>_00, <name>_01, ...
+HBP_INDEXED_KEY_SIZES = {"encrypted_keyblob": 0xB0, "keyblob": 0x90}
+for _n in ("keyblob_key_source", "keyblob_key", "keyblob_mac_key", "tsec_auth_signature",
+           "tsec_root_key", "master_kek_source", "package1_mac_key", "master_kek",
+           "master_key", "package1_key", "package2_key", "titlekek",
+           "key_area_key_application", "key_area_key_ocean", "key_area_key_system"):
+    HBP_INDEXED_KEY_SIZES[_n] = 0x10
+
+
+def hbp_key_size(name):
+    """The size in bytes hacBrewPack reads key `name` (lower case) at, or
+    None for a name it does not parse."""
+    if name in HBP_KEY_SIZES:
+        return HBP_KEY_SIZES[name]
+    m = re.fullmatch(r"(.+)_[0-9a-f]{2}", name)
+    return HBP_INDEXED_KEY_SIZES.get(m.group(1)) if m else None
+
+
+def hbp_unreadable_keys(text):
+    """The keyset `text`'s lines hacBrewPack would stop at, as
+    [(line index, key name)]: a name it parses with a value that is not
+    exactly that many hex digits. The values are never returned."""
+    out = []
+    for i, line in enumerate(text.splitlines()):
+        m = re.match(r"\s*([A-Za-z0-9_]+)\s*[=,](.*)$", line)
+        if not m:
+            continue
+        name = m.group(1).lower()
+        size = hbp_key_size(name)
+        if size is None:
+            continue
+        value = m.group(2).strip(" \t")
+        if len(value) != 2 * size or not re.fullmatch(r"[0-9A-Fa-f]*", value):
+            out.append((i, name))
+    return out
+
+
+def hbp_keyset(keys, tmp):
+    """The keyset to give hacBrewPack: `keys` itself, or a copy in the
+    folder `tmp` without the lines it would stop at (hbp_unreadable_keys).
+    The copy is only readable by the user; the caller deletes `tmp`."""
+    with open(keys, "r", encoding="utf-8", errors="replace", newline="") as f:
+        text = f.read()
+    bad = hbp_unreadable_keys(text)
+    if not bad:
+        return keys
+    drop = {i for i, _ in bad}
+    lines = text.splitlines(keepends=True)
+    copy = os.path.join(tmp, "prod.keys")
+    fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+        f.writelines(line for i, line in enumerate(lines) if i not in drop)
+    print("pack-game: %d keyset line(s) hacBrewPack cannot read are left out: %s"
+          % (len(bad), ", ".join(sorted({n for _, n in bad}))))
+    return copy
+
+
 def sha256_of(path):
     """A file's SHA-256 (hex), or "unreadable"."""
     try:
@@ -377,14 +466,18 @@ def cmd_pack(args):
         shutil.copyfile(icon, os.path.join(work, "control", "icon_AmericanEnglish.dat"))
 
     print("pack-game: packing %s (title %016x)" % (prof["name"], tid))
-    run([hac, "-k", keys, "--titleid", "%016x" % tid,
-         "--exefsdir", os.path.join(work, "exefs"),
-         "--controldir", os.path.join(work, "control"),
-         "--noromfs", "--nologo",
-         "--nspdir", os.path.join(work, "nsp"),
-         "--tempdir", os.path.join(work, "tmp"),
-         "--ncadir", os.path.join(work, "nca"),
-         "--backupdir", os.path.join(work, "backup")])
+    keydir = tempfile.mkdtemp(prefix="o2n-keys-")
+    try:
+        run([hac, "-k", hbp_keyset(keys, keydir), "--titleid", "%016x" % tid,
+             "--exefsdir", os.path.join(work, "exefs"),
+             "--controldir", os.path.join(work, "control"),
+             "--noromfs", "--nologo",
+             "--nspdir", os.path.join(work, "nsp"),
+             "--tempdir", os.path.join(work, "tmp"),
+             "--ncadir", os.path.join(work, "nca"),
+             "--backupdir", os.path.join(work, "backup")])
+    finally:
+        shutil.rmtree(keydir, ignore_errors=True)
     made = [n for n in os.listdir(os.path.join(work, "nsp")) if n.endswith(".nsp")]
     if len(made) != 1:
         die("hacbrewpack produced %d NSPs" % len(made))

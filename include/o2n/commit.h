@@ -96,7 +96,7 @@ typedef struct {
     uint64_t other_seen;    /* pc_other at the last window */
     uint64_t cap;       /* size of the reserved range */
     uint64_t pre;       /* chunks mapped by o2n_commit_range */
-    uint64_t dropped;   /* chunks given back by o2n_commit_drop */
+    uint64_t dropped;   /* chunks given back by o2n_commit_drop and o2n_commit_drop_range */
     O2nCommitMapFn map; /* svcMapPhysicalMemory, or a fake in tests */
     /* One bit per chunk: marked mapped, but o2n_commit_reclaim unmapped some
        of its pages (NULL: only whole chunks are reclaimed). */
@@ -108,13 +108,20 @@ typedef struct {
     uint32_t oom_empty;
     /* RAM compression: zin brings back the compressed chunk at addr (or
        waits while it is busy) before o2n_commit_range hands it to the
-       kernel; zdrop forgets the copy of a chunk given back (drop). */
+       kernel; zdrop forgets the copy of a chunk given back (drop), and is
+       false when there was one: the chunk's memory went when it was made. */
     uint32_t (*zin)(uint64_t addr);
-    void (*zdrop)(uint64_t idx);
+    bool (*zdrop)(uint64_t idx);
+    /* RAM compression, NULL when off: forgets what it noted about how chunk
+       idx is used (o2n_commit_drop_range: its next content is another). */
+    void (*zfresh)(uint64_t idx);
     /* Hole fills in progress in o2n_commit_try_range: their hole bit is
        already clear, so while this is not 0 a chunk marked mapped is mapped
        again too (that maps only what is missing). */
     uint32_t filling;
+    /* Maps o2n_commit_map_owned did not make: the chunk was RAM
+       compression's (on probation, compressed or busy) when they came. */
+    uint64_t map_again;
 } O2nCommit;
 
 #define O2N_ZREC_BUSY 0xffffffffu
@@ -204,6 +211,25 @@ extern uint64_t g_o2n_oom_woken;
    memory was given back meanwhile; not a try either. */
 #define O2N_COMMIT_RC_ARB_CHANGED 0xfa01u
 
+/* o2n_commit_map_owned: the chunk is RAM compression's now; nothing was
+   mapped. Module 511, never a kernel result (commit_asm.s RC_AGAIN). */
+#define O2N_COMMIT_RC_AGAIN 0x3ffu
+/* map(addr, size) one chunk at a time, each with its RAM compression word
+   (zrec) taken first, 0 to O2N_ZREC_BUSY, and set back to 0 after. A map
+   decides from a look at the chunk's state that came earlier (the
+   exception entry may wait between them, for memory or a GPU map's hold),
+   and RAM compression may have taken the chunk since: put it on probation
+   (the game shown out of it, its memory read through B) or given its
+   memory back for a copy. Mapped and shown then, the chunk would have the
+   game shown over B again (B becomes unreadable: the squeeze that copies
+   it next stops the supervisor), or new zero memory over a compressed
+   copy. A chunk whose word is not 0 is left alone: O2N_COMMIT_RC_AGAIN,
+   and the caller looks at the chunk again (the entry's fault comes back
+   and reads the word; o2n_commit_try_range brings it back, zin). The map's
+   own result otherwise. Without RAM compression (zrec NULL) or outside the
+   range, map(addr, size) as it is. */
+uint32_t o2n_commit_map_owned(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommitMapFn map);
+
 /* Bytes o2n_commit_range(c, addr, size) would have to map now: the unmapped
    chunks the range shares with [base, base + limit), and those with holes
    (whole; at most that much). */
@@ -244,6 +270,22 @@ uint64_t o2n_commit_zero_fill(const O2nCommit *c, uint64_t addr, uint64_t size,
    meanwhile, it is mapped again (with c->map). The caller makes sure nothing
    uses the chunk: a write between the steps is lost. */
 uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap);
+
+/* What o2n_commit_drop_range did with the mapped chunks of its range. */
+typedef struct {
+    uint64_t dropped; /* given back */
+    uint64_t kept;    /* left, because want said so */
+    uint64_t refused; /* left, because the kernel did not let their memory go */
+} O2nCommitDrops;
+typedef bool (*O2nCommitWantFn)(void *ctx, uint64_t idx);
+
+/* o2n_commit_drop for every mapped chunk that lies whole in [addr, addr +
+   size), clipped to [base, base + limit), if want(ctx, chunk index) agrees
+   (NULL: all of them). Neighbours go with one unmap, up to 64 at a time; if
+   that is refused, each goes on its own, and only those refused then stay
+   mapped. The same rule: nothing may use the chunks meanwhile. */
+void o2n_commit_drop_range(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommitMapFn unmap,
+                           O2nCommitWantFn want, void *ctx, O2nCommitDrops *out);
 
 /* The kernel maps and unmaps memory in pages of this size. */
 #define O2N_COMMIT_PAGE 0x1000u

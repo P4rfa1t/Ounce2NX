@@ -139,19 +139,16 @@ static void ring_bell(void)
  * holds a mutex a higher thread waits for (the kernel's priority
  * inheritance). So the way above made an inherited priority the thread's own
  * for good, or, when the inheritance began during the wait, left it the step
- * it was raised. In Zelda: Ocarina of Time the worker that packs the save's
- * picture (created at 56, core 2 only) was later seen at 55, 54, 52, 51, 50,
- * 47, 45 and 44, and loading workers went from 51 to 44. At 44 such a worker
- * keeps its core from the game's frame jobs (44 too, no time slices) for as
- * long as it computes, and the GPU waits for the frame. With own, the
- * priority put back is the one the game gave the thread (gate.h). Its low
- * threads would then hold the mailbox at a low priority, so they wait one
- * step above the game's main thread, from before they take the mailbox
+ * it was raised. A low worker can climb that way, wait by wait, to the
+ * priority of the game's frame jobs. Then it keeps its core from them for as
+ * long as it computes (no time slices), and the GPU waits for the frame. With
+ * own, the priority put back is the one the game gave the thread (gate.h).
+ * Its low threads would then hold the mailbox at a low priority, so they wait
+ * one step above the game's main thread, from before they take the mailbox
  * (boost_low) until they have left it. A thread the gate does not know (the
  * runtime's own) goes one step up and back as before.
  */
 static bool g_own_prio;
-static uint64_t g_own_kept; /* waits that began at an inherited priority */
 
 void o2n_gfx_set_caller_priority(bool own)
 {
@@ -204,14 +201,11 @@ static void unboost_caller(int32_t prio)
     uint64_t tid = 0;
     int32_t own = g_own_prio && prio >= 0 ? o2n_gate_own_priority(&tid) : -1;
     if (own >= 0) {
-        if (prio != own) {
-            uint64_t n = __atomic_add_fetch(&g_own_kept, 1, __ATOMIC_RELAXED);
-            if (n <= 4 || !(n & (n - 1))) {
-                O2N_INFO("gfx: thread %lu waited for the service thread at an inherited priority "
-                         "(%d, its own is %d): its own is put back (%lu times so far, all "
-                         "threads)",
-                         (unsigned long)tid, (int)prio, (int)own, (unsigned long)n);
-            }
+        static bool told;
+        if (prio != own && !__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) {
+            O2N_INFO("gfx: thread %lu waited for the service thread at an inherited priority (%d, "
+                     "its own is %d): its own is put back, here and from now on",
+                     (unsigned long)tid, (int)prio, (int)own);
         }
         /* Again if the game changed it between the read and the call. */
         for (uint32_t i = 0; own >= 0 && i < 4; i++) {
@@ -405,6 +399,8 @@ enum {
     H_VI_BUFFER_MAX,
     H_VI_SWAP_EXT,
     H_VI_VSYNC_EVENT,
+    H_VI_CREATE_LAYER_SIZE,
+    H_VI_CREATE_LAYER_SETTINGS,
     H_IMPLEMENTED,
 };
 
@@ -751,9 +747,10 @@ static void hk_vi_close_display(void *display)
     O2N_INFO("nn::vi::CloseDisplay");
 }
 
-static uint32_t hk_vi_create_layer(void **out, void *display)
+/* The game's layer, the application's Switch 1 layer, for every CreateLayer
+   overload: one at a time. from names the overload in the log. */
+static uint32_t create_layer(void **out, void *display, const char *from)
 {
-    FIRST_CALL(H_VI_CREATE_LAYER);
     if (!out || display != &g_display) {
         return RC_BAD_INPUT;
     }
@@ -763,18 +760,48 @@ static uint32_t hk_vi_create_layer(void **out, void *display)
     bool expected = false;
     if (!__atomic_compare_exchange_n(&g_layer_taken, &expected, true, false, __ATOMIC_ACQ_REL,
                                      __ATOMIC_ACQUIRE)) {
-        O2N_ERR("nn::vi::CreateLayer: a second layer; the runtime has one (the application's)");
+        O2N_ERR("%s: a second layer; the runtime has one (the application's)", from);
         return RC_ONE_LAYER;
     }
-    uint32_t rc = open_layer("nn::vi::CreateLayer");
+    uint32_t rc = open_layer(from);
     if (rc) {
         __atomic_store_n(&g_layer_taken, false, __ATOMIC_RELEASE);
         return rc;
     }
-    O2N_INFO("nn::vi::CreateLayer: the application's Switch 1 layer");
-    show_hook_colour("nn::vi::CreateLayer");
+    O2N_INFO("%s: the application's Switch 1 layer", from);
+    show_hook_colour(from);
     *out = &g_layer;
     return 0;
+}
+
+static uint32_t hk_vi_create_layer(void **out, void *display)
+{
+    FIRST_CALL(H_VI_CREATE_LAYER);
+    return create_layer(out, display, "nn::vi::CreateLayer");
+}
+
+/* nn::vi::CreateLayer(Layer**, Display*, int, int): a layer for buffers of
+   that size (SDL's window). The Switch 2 SDK's own code checks the display
+   against its own, so the runtime's display fails there. The Switch 1
+   layer keeps the runtime's size; the game draws into its own window
+   textures, which NVN's window takes. */
+static uint32_t hk_vi_create_layer_size(void **out, void *display, int width, int height)
+{
+    FIRST_CALL(H_VI_CREATE_LAYER_SIZE);
+    O2N_INFO("nn::vi::CreateLayer: asked for %dx%d", width, height);
+    return create_layer(out, display, "nn::vi::CreateLayer (with a size)");
+}
+
+/* nn::vi::CreateLayer(Layer**, Display*, const LayerCreationSettings*): as
+   above, with the size and flags in a settings block. */
+static uint32_t hk_vi_create_layer_settings(void **out, void *display, const uint32_t *settings)
+{
+    FIRST_CALL(H_VI_CREATE_LAYER_SETTINGS);
+    if (settings) {
+        O2N_INFO("nn::vi::CreateLayer: settings 0x%x 0x%x 0x%x", settings[0], settings[1],
+                 settings[2]);
+    }
+    return create_layer(out, display, "nn::vi::CreateLayer (with settings)");
 }
 
 static void hk_vi_destroy_layer(void *layer)
@@ -1009,6 +1036,11 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     [H_VI_VSYNC_EVENT] = {"_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7"
                           "DisplayE",
                           FN(hk_vi_vsync_event)},
+    [H_VI_CREATE_LAYER_SIZE] = {"_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEii",
+                                FN(hk_vi_create_layer_size)},
+    [H_VI_CREATE_LAYER_SETTINGS] = {"_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEPKNS0_21"
+                                    "LayerCreationSettingsE",
+                                    FN(hk_vi_create_layer_settings)},
 
     /* Switch 2 SDK features with no Switch 1 service (s2only.c): no GameShare
        guest, no Joy-Con 2 mouse sensor. Unhooked, their SDK code waits forever
@@ -1073,6 +1105,21 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
      FN(o2n_s2_nmouse_config)},
     {"_ZN2nn3hid33SetNmouseButtonConfigJoyRightJcmsERKNS0_30NmouseButtonConfigJoyRightJcmsE",
      FN(o2n_s2_nmouse_config)},
+    {"_ZN2nn3hid34SetNmouseButtonConfigStandardMouseERKNS0_31NmouseButtonConfigStandardMouseE",
+     FN(o2n_s2_nmouse_config)},
+    {"_ZN2nn3hid16InitializeNmouseEPvmiiNS0_17NmousePointerTypeE",
+     FN(o2n_s2_nmouse_initialize_type)},
+    {"_ZN2nn3hid22SetNmousePointerRangesEii", FN(o2n_s2_nmouse_set_ranges)},
+    {"_ZN2nn3hid22GetNmousePointerRangesEPiS1_", FN(o2n_s2_nmouse_get_ranges)},
+    {"_ZN2nn3hid21RestrictNmousePointerEffff", FN(o2n_s2_nmouse_restrict)},
+    {"_ZN2nn3hid28SetNmousePointerMovementAreaEiiii", FN(o2n_s2_nmouse_area)},
+    {"_ZN2nn3hid28GetStandardMouseNmouseHandleEPNS0_12NmouseHandleE",
+     FN(o2n_s2_nmouse_standard)},
+    {"_ZN2nn3hid13GetNpadIdTypeEPjNS0_12NmouseHandleE", FN(o2n_s2_nmouse_npad_id)},
+    {"_ZN2nn3hid14GetNmouseStateEPNS0_11NmouseStateENS0_12NmouseHandleE",
+     FN(o2n_s2_nmouse_state)},
+    {"_ZN2nn3hid19EnableNmousePointerENS0_12NmouseHandleEb", FN(o2n_s2_nmouse_enable)},
+    {"_ZN2nn3hid24SetNmousePointerPositionENS0_12NmouseHandleEii", FN(o2n_s2_nmouse_position)},
     /* Sends Switch 2 IGeneralService command 101, which Switch 1 nifm lacks
        (s2only.c); GetCurrentProxySetting calls it. */
     {"_ZN2nn4nifm24GetCurrentNetworkProfileEPNS0_20NetworkProfileDataV2E",
