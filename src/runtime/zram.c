@@ -26,6 +26,7 @@ void o2n_lzram_configure(bool heap, bool gpu, bool backoff)
     g_heap_requested = heap;
     g_gpu_requested = gpu;
     o2n_lzram_set_hot_backoff(backoff);
+    g_o2n_zram.hot_backoff = backoff;
     if (heap || gpu) {
         O2N_INFO("ram_compression: heap=%u gpu_cold=%u, awaiting SetHeapSize", heap, gpu);
     }

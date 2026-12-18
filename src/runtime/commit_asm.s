@@ -49,13 +49,19 @@
 
 #define F_PSTATE 0x60
 #define UNPIN_SLOTS 64
-#define UNPIN_SLOT_SHIFT 8
+#define UNPIN_SLOT_SHIFT 10
 #define UNPIN_SLOT (1 << UNPIN_SLOT_SHIFT)
 #define UNPIN_STACK_SHIFT 13
+#define UNPIN_FPCR 0xd0
+#define UNPIN_SIMD 0x100
 #define C_OOM_ASIDE 0x864
 #define C_OOM_GEN   0x10c0
 #define C_OOM_TRIES 0x10b4
 #define RC_ASIDE 0xfffe
+
+#if UNPIN_SIMD + 32 * 16 > UNPIN_SLOT
+#error SIMD state does not fit in the unpin slot
+#endif
 #define F_LR  0x48
 #define F_PC  0x58
 #define F_ESR 0x6c
@@ -136,19 +142,20 @@
     cbz     w6, \target
     .endm
 
-    /* Wait up to 5 ms for memory: WaitForAddress on oom_gen while it holds
-       its value now; with memory_wait_wake on, a reclaim that gives memory
-       back raises it and wakes the thread (o2n/commit.h). A wait that ends
-       so (success, or InvalidState: oom_gen moved before the wait) does not
-       count as a try (the count at [sp + tries], already raised for this
-       one) and counts in g_o2n_oom_woken: the thread may find the memory
-       taken by another, and the tries must still add up to 2 s before the
-       crash path. Any other result counts, so the thread never loops
-       without a wait. With memory_wait_wake on it first signals oom_want,
-       which the caller set, to wake the supervisor (boot.c supervise). x4
-       the state (loaded again after the signal); clobbers x0..x3, x5..x7
-       and, across the SVCs, x8..x17. */
-    .macro oom_wait tries
+    /* Publish a physical limit without overwriting other pending reasons.
+       x4 is the commit state, x5..x7 scratch. */
+    .macro post_map_wait
+    add     x5, x4, #C_OOM_WANT
+91: ldxr    w6, [x5]
+    orr     w6, w6, #1             /* O2N_WAIT_MAP, preserve other reasons */
+    stlxr   w7, w6, [x5]
+    cbnz    w7, 91b
+    .endm
+
+    /* Wait up to 5 ms on oom_gen. A changed generation or signal counts
+       towards the bounded attempt budget even when another thread took
+       the freed memory. Clobbers x0..x3, x5..x7 and across SVCs x8..x17. */
+    .macro oom_wait
     dmb     ish                     /* oom_waits counted before oom_gen is read (o2n_commit_oom_freed) */
     /* oom_gen before the signal: the supervisor, woken on this core at a
        higher priority, may give memory back before this thread waits. One
@@ -184,9 +191,7 @@
     cmp     w0, w6
     b.ne    .Loom_timed\@
 .Loom_woken\@:
-    ldr     x6, [sp, #\tries]
-    sub     x6, x6, #1
-    str     x6, [sp, #\tries]
+    /* Unrelated wakeups must not reset the per-page attempt bound. */
     adrp    x5, g_o2n_oom_woken
     add     x5, x5, :lo12:g_o2n_oom_woken
     atomic_inc x5
@@ -199,6 +204,25 @@
     add     x6, x6, #1
     stxr    w7, x6, [\addr]
     cbnz    w7, 1b
+    .endm
+
+    .macro unpin_simd op
+    \op     q0, q1, [x4, #(UNPIN_SIMD + 0x0)]
+    \op     q2, q3, [x4, #(UNPIN_SIMD + 0x20)]
+    \op     q4, q5, [x4, #(UNPIN_SIMD + 0x40)]
+    \op     q6, q7, [x4, #(UNPIN_SIMD + 0x60)]
+    \op     q8, q9, [x4, #(UNPIN_SIMD + 0x80)]
+    \op     q10, q11, [x4, #(UNPIN_SIMD + 0xa0)]
+    \op     q12, q13, [x4, #(UNPIN_SIMD + 0xc0)]
+    \op     q14, q15, [x4, #(UNPIN_SIMD + 0xe0)]
+    \op     q16, q17, [x4, #(UNPIN_SIMD + 0x100)]
+    \op     q18, q19, [x4, #(UNPIN_SIMD + 0x120)]
+    \op     q20, q21, [x4, #(UNPIN_SIMD + 0x140)]
+    \op     q22, q23, [x4, #(UNPIN_SIMD + 0x160)]
+    \op     q24, q25, [x4, #(UNPIN_SIMD + 0x180)]
+    \op     q26, q27, [x4, #(UNPIN_SIMD + 0x1a0)]
+    \op     q28, q29, [x4, #(UNPIN_SIMD + 0x1c0)]
+    \op     q30, q31, [x4, #(UNPIN_SIMD + 0x1e0)]
     .endm
 
     .section .text.o2n_commit_entry, "ax", %progbits
@@ -256,6 +280,12 @@ __wrap___libnx_exception_entry:
     ldp     x13, x14, [x4, #0x90]
     ldp     x15, x16, [x4, #0xa0]
     ldr     x17, [x4, #0xb0]
+    /* Restore inside the second exception, after the ordinary SVCs on
+       the trampoline have finished. Keep the slot owned until then. */
+    ldp     x2, x3, [x4, #UNPIN_FPCR]
+    msr     fpcr, x2
+    msr     fpsr, x3
+    unpin_simd ldp
     stlr    xzr, [x4]
     mov     w0, #0
     svc     #0x28                   /* ReturnFromException(0) */
@@ -372,11 +402,10 @@ __wrap___libnx_exception_entry:
     add     x6, x6, #1
     str     x6, [sp, #0x70]
     load_state x4
-    mov     w6, #1
-    str     w6, [x4, #C_OOM_WANT]
+    post_map_wait
     add     x5, x4, #C_OOM_WAITS
     atomic_inc x5
-    oom_wait 0x70
+    oom_wait
     b       17b
 34: load_state x4
     ldr     w6, [x4, #C_FAIL_RC]
@@ -556,11 +585,10 @@ __wrap___libnx_exception_entry:
     b.hs    33f
     add     x6, x6, #1
     str     x6, [sp, #0x68]
-    mov     w6, #1
-    str     w6, [x4, #C_OOM_WANT]
+    post_map_wait
     add     x5, x4, #C_OOM_WAITS
     atomic_inc x5
-    oom_wait 0x68
+    oom_wait
     ldp     x2, x8, [sp, #0x20]
     load_state x4
     ldr     w7, [x4, #C_SHIFT]
@@ -697,11 +725,10 @@ __wrap___libnx_exception_entry:
     add     x6, x6, #1
     str     x6, [sp, #0x68]
     load_state x4
-    mov     w6, #1
-    str     w6, [x4, #C_OOM_WANT]
+    /* o2n_zram_fault already posted the exact reason. */
     add     x5, x4, #C_OOM_WAITS
     atomic_inc x5
-    oom_wait 0x68
+    oom_wait
     b       93b
 95: map_success
     adrp    x4, g_o2n_gb
@@ -907,6 +934,12 @@ __wrap___libnx_exception_entry:
     mov     x4, x3
     str     x6, [x4]
     str     w2, [x4, #0xcc]
+    /* Ordinary SVCs outside a user exception discard the caller-saved
+       vector state. Save all lanes before leaving the first exception. */
+    mrs     x2, fpcr
+    mrs     x3, fpsr
+    stp     x2, x3, [x4, #UNPIN_FPCR]
+    unpin_simd stp
     ldp     x2, x3, [x1, #0x00]
     stp     x2, x3, [x4, #0x08]
     ldp     x2, x3, [x1, #0x10]
@@ -1107,14 +1140,15 @@ o2n_commit_svc_unmap:
  * void o2n_commit_test_regs(uint64_t addr): the boot self-test of resuming.
  * Loads known values into x1..x30 (not x18), v0..v31 and NZCV, stores to
  * addr (unmapped: the entry above must map it and resume), then dumps them
- * at addr: x0 at +0, x_n at +8n, NZCV at +0x100, q_n at +0x200 + 16n.
+ * at addr: x0 at +0, x_n at +8n, NZCV/FPCR/FPSR at +0x100, +0x108,
+ * +0x110, q_n at +0x200 + 16n.
  */
     .section .text.o2n_commit_test_regs, "ax", %progbits
     .global o2n_commit_test_regs
     .type   o2n_commit_test_regs, %function
     .balign 4
 o2n_commit_test_regs:
-    stp     x29, x30, [sp, #-0xa0]!
+    stp     x29, x30, [sp, #-0xb0]!
     stp     x19, x20, [sp, #0x10]
     stp     x21, x22, [sp, #0x20]
     stp     x23, x24, [sp, #0x30]
@@ -1124,6 +1158,13 @@ o2n_commit_test_regs:
     stp     d10, d11, [sp, #0x70]
     stp     d12, d13, [sp, #0x80]
     stp     d14, d15, [sp, #0x90]
+    mrs     x1, fpcr
+    mrs     x2, fpsr
+    stp     x1, x2, [sp, #0xa0]
+    mov     x1, #0x400000          /* round toward +infinity */
+    msr     fpcr, x1
+    mov     x2, #0x10             /* inexact exception status */
+    msr     fpsr, x2
 
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     mov     x1, #(0x5100 + \n)
@@ -1156,6 +1197,9 @@ o2n_commit_test_regs:
     str     x30, [x0, #0xf0]
     mrs     x1, nzcv
     str     x1, [x0, #0x100]
+    mrs     x1, fpcr
+    mrs     x2, fpsr
+    stp     x1, x2, [x0, #0x108]
     add     x1, x0, #0x200
     stp     q0, q1, [x1, #0x000]
     stp     q2, q3, [x1, #0x020]
@@ -1178,11 +1222,14 @@ o2n_commit_test_regs:
     ldp     d10, d11, [sp, #0x70]
     ldp     d12, d13, [sp, #0x80]
     ldp     d14, d15, [sp, #0x90]
+    ldp     x1, x2, [sp, #0xa0]
+    msr     fpcr, x1
+    msr     fpsr, x2
     ldp     x19, x20, [sp, #0x10]
     ldp     x21, x22, [sp, #0x20]
     ldp     x23, x24, [sp, #0x30]
     ldp     x25, x26, [sp, #0x40]
     ldp     x27, x28, [sp, #0x50]
-    ldp     x29, x30, [sp], #0xa0
+    ldp     x29, x30, [sp], #0xb0
     ret
     .size   o2n_commit_test_regs, . - o2n_commit_test_regs

@@ -13,6 +13,9 @@
 #include "o2n/arena.h"
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
+#include "o2n/mem_wait.h"
+#include "freeze_tiers.h"
+#include "freeze_capture.h"
 #include "o2n/diagfile.h"
 #include "o2n/fpsblock.h"
 #include "o2n/reclaim.h"
@@ -964,13 +967,15 @@ static void run_wd_main(void *arg)
     if (diag) {
         hb_open();
     }
-    uint64_t seen = g_sup_rounds;
+    uint64_t seen = __atomic_load_n(&g_sup_rounds, __ATOMIC_RELAXED);
     uint32_t still = 0;   /* 500 ms ticks in a row without a supervisor round */
     uint32_t starved = 0; /* looks in a row of a background pass without CPU */
     uint32_t look = 0;
     u64 sup_cpu = 0;
     bool told = false, probed = false;
     uint32_t told_frame = 0;
+    O2nFreezeTiers freeze = {0};
+    uint64_t last_ms = 0, resume = 0, event = 0;
     for (;;) {
         svcSleepThread(WD_LOOK_NS);
         if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
@@ -1000,10 +1005,31 @@ static void run_wd_main(void *arg)
                     "passes keep it",
                     starved * (unsigned)(WD_LOOK_NS / 1000000), SUPERVISOR_PRIORITY, prc);
         }
+        uint32_t frame = __atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED);
+        uint64_t ms = armTicksToNs(armGetSystemTick()) / 1000000ull;
+        uint64_t resumed = __atomic_load_n(&g_o2n_resume_ms, __ATOMIC_ACQUIRE);
+        uint64_t gap = last_ms && ms >= last_ms ? ms - last_ms : 0;
+        last_ms = ms;
+        if (resume != resumed || gap >= 1000) {
+            /* A scheduling gap alone cannot prove a system suspend. */
+            o2n_freeze_request((O2nFreezeEvent){++event, ms, __atomic_load_n(&g_sup_rounds,
+                __ATOMIC_RELAXED), resumed, gap, (uint32_t)freeze.progress, 0, 0});
+            freeze.armed = 0;
+            resume = resumed;
+        }
+        unsigned skipped;
+        unsigned tier = o2n_freeze_due(&freeze, ms, frame, &skipped);
+        if (tier) {
+            if (freeze.next == skipped + 1) {
+                event++;
+            }
+            o2n_freeze_request((O2nFreezeEvent){event, ms, __atomic_load_n(&g_sup_rounds,
+                __ATOMIC_RELAXED), resume, gap, frame, tier, skipped});
+        }
         if (++look % WD_LOOKS_A_TICK) {
             continue;
         }
-        uint64_t r = g_sup_rounds;
+        uint64_t r = __atomic_load_n(&g_sup_rounds, __ATOMIC_RELAXED);
         still = r == seen ? still + 1 : 0;
         seen = r;
         if (!diag) {
@@ -1119,6 +1145,9 @@ static void supervise(Handle game_thread, bool soft_vibration)
     svcSetThreadPriority(CUR_THREAD_HANDLE, SUPERVISOR_PRIORITY);
     __atomic_store_n(&g_o2n_reclaim_supervised, 1, __ATOMIC_RELEASE);
     o2n_gate_note_own_thread("supervisor", envGetMainThreadHandle());
+    if (o2n_log_get_level() != O2N_LOG_OFF) {
+        o2n_freeze_start(SUPERVISOR_PRIORITY);
+    }
     run_wd_start();
     /* Above the supervisor, as the run watchdog: the relief must not wait
        for a reclaim pass or a stall report. */
@@ -1179,8 +1208,9 @@ static void supervise(Handle game_thread, bool soft_vibration)
                     break;
                 }
                 uint64_t left = wait - el;
-                if (__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE)) {
-                    if (o2n_reclaim_oom_ready()) {
+                uint32_t pending = __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE);
+                if (pending) {
+                    if (o2n_reclaim_oom_ready() || (pending & O2N_WAIT_CARD)) {
                         break;
                     }
                     svcSleepThread((s64)(left < SUPERVISE_OOM_NS ? left : SUPERVISE_OOM_NS));
@@ -1192,7 +1222,7 @@ static void supervise(Handle game_thread, bool soft_vibration)
                 }
             }
         }
-        g_sup_rounds++;
+        __atomic_fetch_add(&g_sup_rounds, 1, __ATOMIC_RELAXED);
         o2n_vib_ensure_nx_mode();
         o2n_ipc_vibration_tick(false);
         g_o2n_step = "memory reclaim";
@@ -1763,7 +1793,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: expected memory_reserve_mib 0..256, memory_oom_wait 0..120 seconds, "
              "audio_output_stream, gpu_cold and memory_pack_early on/off, "
              "memory_pack_card_mib 0..1024, memory_pack_card_below 0..512, "
-             "gpu_pool_share_kib 0 or power of two 128..4096, or tex_bind_convert on/off",
+             "gpu_pool_share_kib 0 or power of two 128..4096, tex_bind_convert, "
+             "push_buffer_rows or bc5_block_views on/off",
              O2N_GAME_INFO_NAME, gi->resilience_bad_line);
     }
     if (gi->buffer_headroom_bad_line) {
@@ -1843,6 +1874,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_l2_wait must be off, barriers or lists", O2N_GAME_INFO_NAME,
              gi->l2_wait_bad_line);
     }
+    if (gi->event_release_bad_line) {
+        FAIL("%s line %u: gpu_event_release must be native or ordered", O2N_GAME_INFO_NAME,
+             gi->event_release_bad_line);
+    }
     if (gi->list_split_bad_line) {
         FAIL("%s line %u: gpu_list_split must be on or off", O2N_GAME_INFO_NAME,
              gi->list_split_bad_line);
@@ -1880,6 +1915,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     snprintf(path, sizeof(path), "%s/%s", O2N_GAMES_DIR, game);
     o2n_nvn_set_pool_share_kib(gi->gpu_pool_share_kib);
     o2n_nvn_set_tex_bind_convert(gi->tex_bind_convert);
+    o2n_nvn_set_push_buffer_rows(gi->push_buffer_rows);
+    o2n_nvn_set_bc5_block_views(gi->bc5_block_views);
     o2n_reclaim_set_reserve_mib(gi->memory_reserve_mib);
     o2n_reclaim_pack_early(gi->memory_pack_early);
     o2n_reclaim_card_setup(path, gi->memory_pack_card_mib, gi->memory_pack_card_below);
@@ -2901,6 +2938,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_nvn_set_l2_wait(gi->l2_wait);
         O2N_INFO("%s: gpu_l2_wait: SetReference before L2 cache flushes in lists%s",
                  O2N_GAME_INFO_NAME, gi->l2_wait & 2 ? " and at list ends" : "");
+    }
+    o2n_nvn_set_event_release(gi->ordered_event_release != 0);
+    if (gi->ordered_event_release) {
+        O2N_INFO("%s: gpu_event_release ordered: publish bottom signals after GPU cache writeback",
+                 O2N_GAME_INFO_NAME);
     }
     if (gi->list_split_off) {
         o2n_nvn_set_list_split(false);

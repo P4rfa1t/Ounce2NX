@@ -1,3 +1,4 @@
+#include "freeze_capture.h"
 /*
  * SVC gate dispatcher. Runs on game threads: see the rules in gate.h.
  * Built with -mgeneral-regs-only.
@@ -6,6 +7,7 @@
 #include "o2n/gate.h"
 #ifndef O2N_THREAD_TEST
 #include "o2n/zram.h"
+#include "o2n/mem_wait.h"
 #include "o2n/alias_view.h"
 
 #include <switch/types.h>
@@ -1117,19 +1119,35 @@ static uint32_t g_gb_fail_logged;
    memory queries and map/unmap operations, never across reclaim or IPC. */
 uint64_t g_o2n_phys_owner;
 
-static void phys_lock(void)
+/* Never take this while holding pause. Contention does not justify
+   reclaim. Bound both a stale owner and a sequence of changing owners. */
+static bool phys_lock(uint64_t budget_ns)
 {
     uint64_t owner = tls_base(), none = 0;
-    while (!__atomic_compare_exchange_n(&g_o2n_phys_owner, &none, owner, true,
-                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        none = 0;
-        svcSleepThread(100000);
+    if (__atomic_compare_exchange_n(&g_o2n_phys_owner, &none, owner, false,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        return true;
     }
+    uint64_t start = armGetSystemTick();
+    O2nOwnerWatch watch = {0};
+    do {
+        uint64_t now = armGetSystemTick();
+        uint64_t seq = __atomic_load_n(&g_o2n_phys_progress, __ATOMIC_RELAXED);
+        if (owner == none || now - start >= armNsToTicks(budget_ns) ||
+            o2n_wait_stuck(&watch, none, seq, now, armNsToTicks(250000000))) {
+            o2n_mem_request(O2N_WAIT_LOCK);
+            return false;
+        }
+        svcSleepThread(100000);
+        none = 0;
+    } while (!__atomic_compare_exchange_n(&g_o2n_phys_owner, &none, owner, false,
+                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+    return true;
 }
 
 static void phys_unlock(void)
 {
-    __atomic_store_n(&g_o2n_phys_owner, 0, __ATOMIC_RELEASE);
+    o2n_phys_released();
 }
 
 /* If a live thread loses its last tracked handle we cannot pause it for
@@ -1141,7 +1159,9 @@ static uint32_t drain_zram(void)
     if (!z->arena) {
         return 0;
     }
-    phys_lock();
+    if (!phys_lock(500000000)) {
+        return O2N_COMMIT_RC_LIMIT;
+    }
     z->disabled = true;
     uint32_t rc = o2n_zram_materialize(z->base, z->arena - z->base);
     phys_unlock();
@@ -1165,7 +1185,9 @@ uint32_t o2n_zram_before(uint64_t addr, uint64_t size)
         addr + size <= z->base) {
         return 0;
     }
-    phys_lock();
+    if (!phys_lock(5000000)) {
+        return O2N_COMMIT_RC_LIMIT;
+    }
     o2n_zram_pin(z, addr, size);
     uint32_t rc = o2n_zram_materialize(addr, size);
     phys_unlock();
@@ -1185,7 +1207,9 @@ uint32_t o2n_gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snapsho
         return 0;
     }
     if (!deadline) {
-        phys_lock();
+        if (!phys_lock(5000000)) {
+            return O2N_COMMIT_RC_LIMIT;
+        }
     } else {
         uint64_t none = 0;
         while (!__atomic_compare_exchange_n(&g_o2n_phys_owner, &none, tls_base(), true,
@@ -1193,6 +1217,7 @@ uint32_t o2n_gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snapsho
             if (armGetSystemTick() >= deadline) {
                 uint64_t first = addr & ~(O2N_GB_CHUNK - 1);
                 uint64_t end = (addr + size + O2N_GB_CHUNK - 1) & ~(O2N_GB_CHUNK - 1);
+                o2n_mem_request(O2N_WAIT_LOCK);
                 snapshot->need = o2n_gb_out(&g_o2n_gb, first, end - first);
                 snapshot->available = phys_free();
                 return O2N_COMMIT_RC_LIMIT;
@@ -1213,8 +1238,8 @@ uint32_t o2n_gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snapsho
     if (o2n_gb_phys_fits(free, need)) {
         rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gate_gb_ops);
     }
-    if (need && (free < need || free - need < O2N_GB_RECLAIM_BELOW)) {
-        __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
+    if (need && (o2n_commit_rc_waits(rc) || free < need || free - need < O2N_GB_RECLAIM_BELOW)) {
+        o2n_mem_request(snapshot ? O2N_WAIT_GPU : O2N_WAIT_MAP);
     }
     phys_unlock();
     return rc;
@@ -1233,16 +1258,26 @@ static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
     if (!size || !__atomic_load_n(&g_o2n_gb.bits, __ATOMIC_ACQUIRE)) {
         return 0;
     }
-    uint32_t rc = o2n_zram_before(addr, size);
-    if (!rc) {
-        rc = o2n_gate_gb_back(addr, size);
-    }
     uint32_t limit = o2n_commit_tries(&g_o2n_commit, tls_base());
-    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < limit;) {
-        t += map_wait();
-        rc = o2n_gate_gb_back(addr, size);
-        if (!rc) {
-            o2n_commit_arm_aside(&g_o2n_commit, true);
+    uint32_t rc;
+    for (uint32_t t = 0;; t++) {
+        /* Always restore compressed bytes before any zero-page backing.
+           A retryable restore is not permission to skip the restore. */
+        rc = o2n_zram_before(addr, size);
+        bool restoring = rc != 0;
+        if (!restoring) {
+            rc = o2n_gate_gb_back(addr, size);
+        }
+        if (!o2n_commit_rc_waits(rc) || t >= limit) {
+            if (!rc && t) {
+                o2n_commit_arm_aside(&g_o2n_commit, true);
+            }
+            break;
+        }
+        if (restoring) {
+            svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
+        } else {
+            (void)map_wait();
         }
     }
     if (rc && __atomic_fetch_add(&g_gb_fail_logged, 1, __ATOMIC_RELAXED) == 0) {
@@ -1266,7 +1301,8 @@ static uint32_t lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
        in-flight slot, so the pass leaves its arguments alone. */
     uint32_t limit = o2n_commit_tries(&g_o2n_commit, tls_base());
     for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < limit;) {
-        t += map_wait();
+        (void)map_wait();
+        t++;
         rc = o2n_commit_try_range(&g_o2n_commit, addr, size, &chunk);
         if (!rc) {
             o2n_commit_arm_aside(&g_o2n_commit, true);
@@ -1396,6 +1432,37 @@ typedef struct {
 static Inflight g_inflight[O2N_GATE_MAX_THREADS];
 static uint32_t g_inflight_unknown; /* threads in the gate without a slot */
 static uint32_t g_inflight_why;     /* O2N_GATE_REFUSED_*: the last false return */
+
+/* Each diagnostic slot has the same exclusive writer as its inflight
+   entry. Readers never follow an IPC or guest pointer. */
+typedef struct {
+    uint64_t sequence, tls, start, elapsed;
+    uint32_t svc, result, active;
+} GateWait;
+static GateWait g_waits[O2N_GATE_MAX_THREADS];
+
+void o2n_gate_wait_snapshot(char *out, size_t size)
+{
+    uint64_t now = armGetSystemTick();
+    size_t pos = 0;
+    out[0] = 0;
+    for (unsigned i = 0; i < O2N_GATE_MAX_THREADS && pos + 160 < size; i++) {
+        GateWait *w = &g_waits[i];
+#define LOAD(field) __atomic_load_n(&w->field, __ATOMIC_ACQUIRE)
+        uint64_t seq = LOAD(sequence), tls = LOAD(tls), start = LOAD(start), elapsed = LOAD(elapsed);
+        unsigned svc = LOAD(svc), active = LOAD(active), result = LOAD(result);
+        if (!seq || (seq & 1) || seq != LOAD(sequence) || now < start ||
+            (!active && armTicksToNs(now - start) > 2000000000ull)) {
+            continue;
+        }
+#undef LOAD
+        uint64_t us = armTicksToNs(active ? now - start : elapsed) / 1000;
+        pos += o2n_snprintf(out + pos, size - pos,
+            "gate tls=%lx seq=%lu svc=%x %s %s_us=%lu x0=%x\n", (unsigned long)tls,
+            (unsigned long)seq, svc, o2n_gate_svc_name(svc), active ? "inflight" : "returned",
+            (unsigned long)us, result);
+    }
+}
 
 static Inflight *inflight_claim(uint32_t n, const uint64_t *r)
 {
@@ -1761,6 +1828,7 @@ static uint64_t phys_free(void)
 typedef struct {
     uint64_t changed, deferred;
     uint32_t undo_rc;
+    bool retry_restore;
 } PhysChange;
 
 static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
@@ -1828,6 +1896,7 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
             return O2N_COMMIT_RC_LIMIT;
         }
         rc = o2n_zram_materialize(lo, hi - lo);
+        change->retry_restore = o2n_commit_rc_waits(rc);
         if (!rc) {
             rc = o2n_commit_svc_map(lo, hi - lo);
         }
@@ -1840,7 +1909,7 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
         change->changed = v.known ? size - v.resident - v.out : 0;
         if (free < need || free - need < O2N_GB_RECLAIM_BELOW ||
             !o2n_gb_phys_fits(free, change->changed)) {
-            __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
+            o2n_mem_request(O2N_WAIT_MAP);
         }
     }
     return rc;
@@ -1855,8 +1924,11 @@ static uint64_t g_phys_added[4];
 static uint32_t phys_try(uint32_t n, const uint64_t *in, PhysChange *change, uint64_t *now)
 {
     O2nGatePhys *p = &g_o2n_gate_phys;
-    phys_lock();
     *change = (PhysChange){0};
+    if (!phys_lock(5000000)) {
+        change->retry_restore = true;
+        return O2N_COMMIT_RC_LIMIT;
+    }
     uint32_t rc = phys_attempt(n, in, change);
     if (!rc && n == 0x2C) {
         o2n_zram_track(&g_o2n_zram, in[0], in[1]);
@@ -1895,7 +1967,12 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
     uint32_t empty_max = g_o2n_commit.oom_tries ? 10u : 2u;
     while (!change.undo_rc && o2n_commit_rc_waits(rc) && tries < limit &&
            __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE) - empty0 < empty_max) {
-        tries += map_wait();
+        if (change.retry_restore) {
+            svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
+        } else {
+            (void)map_wait();
+        }
+        tries++;
         rc = phys_try(n, in, &change, &now);
     }
     if (!rc && n == 0x2C && g_o2n_commit.oom_tries) {
@@ -2277,7 +2354,26 @@ void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
                                   ? &g_o2n_feed_waits
                                   : NULL;
     const uint64_t t0 = tw ? armGetSystemTick() : 0;
+    GateWait *w = e && (n == 0x0b || n == 0x18 || n == 0x1a || n == 0x1c ||
+                        n == 0x21 || n == 0x34) ? &g_waits[e - g_inflight] : NULL;
+    if (w) {
+        __atomic_add_fetch(&w->sequence, 1, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&w->tls, me, __ATOMIC_RELAXED);
+        __atomic_store_n(&w->svc, n, __ATOMIC_RELAXED);
+        __atomic_store_n(&w->start, armGetSystemTick(), __ATOMIC_RELAXED);
+        __atomic_store_n(&w->active, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&w->result, 0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&w->sequence, 1, __ATOMIC_RELEASE);
+    }
     dispatch(f, game_fp, in, e);
+    if (w) {
+        __atomic_add_fetch(&w->sequence, 1, __ATOMIC_ACQ_REL);
+        uint64_t elapsed = armGetSystemTick() - __atomic_load_n(&w->start, __ATOMIC_RELAXED);
+        __atomic_store_n(&w->elapsed, elapsed, __ATOMIC_RELAXED);
+        __atomic_store_n(&w->active, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&w->result, (uint32_t)f->x[0], __ATOMIC_RELAXED);
+        __atomic_add_fetch(&w->sequence, 1, __ATOMIC_RELEASE);
+    }
     if (tw) {
         frame_svc_time(tw, n, armGetSystemTick() - t0, in[0], f, game_fp);
     }
@@ -2411,7 +2507,10 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
                 r[0] = rc;
                 break;
             }
-            phys_lock();
+            if (!phys_lock(500000000)) {
+                r[0] = O2N_COMMIT_RC_LIMIT;
+                break;
+            }
         }
         o2n_svc_invoke(r, n);
         if (own) {

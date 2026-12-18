@@ -177,6 +177,11 @@ typedef struct {
 
 typedef struct {
     uint32_t request, first, last, free_slot, capacity;
+    uint32_t read_id, speculative;
+    uint64_t (*read_clock)(void);
+    uint64_t queued_at;
+    uint64_t merged, prefetched, hits, rejected;
+    uint8_t input[O2N_ZRAM_LIMIT];
     O2nCardLink *links;
     uint32_t crc_or_next[O2N_CARD_SLOTS];
     uint32_t staged[O2N_CARD_STAGES], victim;
@@ -200,11 +205,13 @@ static inline uint64_t o2n_zram_card_bytes(uint64_t count)
                : 0;
 }
 
+#include "o2n/zram_heat.h"
+
 typedef struct {
     uint64_t base, arena;
     O2nZramCard *card;
     uint32_t count;
-    bool disabled;
+    bool disabled, hot_backoff;
     O2nZramPage *pages;
     uint64_t bitmap[O2N_ZRAM_SLABS][O2N_ZRAM_UNITS / 64];
     uint16_t used[O2N_ZRAM_SLABS];
@@ -214,7 +221,9 @@ typedef struct {
     uint64_t chunks, payload, slabs, faults, skips, races, failures;
     uint64_t repeats, cooldown_hits, compacted_slabs, moved_chunks, compacted_bytes;
     uint16_t (*seconds)(void);
+    O2nHeat heat_stats; /* protected by physical owner */
     uint64_t age_skips, fast_refaults_5s, fast_refaults_30s;
+    uint64_t wait_memory, wait_card, wait_busy, wait_exhausted;
     /* Recent compression times are advisory. Collisions drop samples. */
     struct {
         uint32_t index;
@@ -282,7 +291,13 @@ uint32_t o2n_zram_back(O2nZram *z, O2nGiveback *g, uint64_t addr, uint64_t size,
    under the physical owner. Only the supervisor touches buffer during I/O. */
 void o2n_zram_card_init(O2nZram *z, O2nZramCard *card, O2nCardLink *links, uint32_t mib);
 bool o2n_zram_card_request(O2nZram *z, uint64_t addr);
+typedef struct {
+    uint32_t id, slot, bytes, crc;
+} O2nCardRead;
+bool o2n_card_read_begin(O2nZram *z, O2nCardRead *r, uint32_t ahead);
+void o2n_card_read_finish(O2nZram *z, const O2nCardRead *r, bool ok);
 bool o2n_zram_card_begin(O2nZram *z, bool spill);
+bool o2n_zram_spill_ready(O2nZram *z, uint16_t now, bool urgent);
 uint32_t o2n_zram_card_crc(const uint8_t *data, uint32_t bytes);
 void o2n_zram_card_finish(O2nZram *z, bool ok, uint32_t crc);
 

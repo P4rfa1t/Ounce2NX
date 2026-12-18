@@ -459,6 +459,18 @@ static void age_test(void)
         discard(BASE, C);
     }
     assert(z.fast_refaults_5s == fast5 + 1 && z.fast_refaults_30s == fast30 + 2);
+    z.hot_backoff = true;
+    now = 65520;
+    save(0);
+    now += 5;
+    fault_in(BASE);
+    assert(!o2n_zram_eligible(&z, BASE, now + 29));
+    assert(o2n_zram_eligible(&z, BASE, now + 30));
+    assert(!o2n_zram_mature(&z, BASE, now + 30, false));
+    assert(o2n_zram_mature(&z, BASE, now + 30, true));
+    assert(o2n_zram_mature(&z, BASE, now + 60, false));
+    discard(BASE, C);
+    z.hot_backoff = false;
     z.seconds = NULL;
     empty();
 }
@@ -477,6 +489,35 @@ int main(void)
     reject_test();
     compact_test();
     pressure_test();
+    O2nHeat heat = {0};
+    for (unsigned i = 0; i < 64; i++) {
+        o2n_heat_feedback(&heat, i < 40);
+    }
+    assert(heat.protect && o2n_heat_delay(&heat, true, 0, 1));
+    assert(!o2n_heat_delay(&heat, true, 0, 2));
+    assert(o2n_heat_delay(&heat, true, 2, 5));
+    assert(!o2n_heat_delay(&heat, true, 2, 6));
+    assert(!o2n_heat_delay(&heat, false, 2, 1));
+    for (unsigned i = 0; i < 64; i++) {
+        o2n_heat_feedback(&heat, i < 32);
+    }
+    assert(heat.protect);
+    for (unsigned i = 0; i < 64; i++) {
+        o2n_heat_feedback(&heat, i < 24);
+    }
+    assert(!heat.protect);
+    o2n_heat_touch(&heat, 4, 65534, 4);
+    o2n_heat_touch(&heat, 7, 65535, 2);
+    assert(o2n_heat_density(&heat, 3, 65535) == 6);
+    assert(o2n_heat_density(&heat, 3, 1) == 5);
+    assert(!o2n_heat_density(&heat, 32, 1));
+    assert(!o2n_heat_density(&heat, 3, 11));
+    assert(o2n_heat_class(true, false, true, 0, 20, true) == O2N_HEAT_PINNED);
+    assert(o2n_heat_class(false, false, true, 6, 20, false) == O2N_HEAT_HOT);
+    assert(o2n_heat_class(false, false, false, 0, 20, true) == O2N_HEAT_WARM);
+    assert(o2n_heat_class(false, false, true, 3, 3, false) == O2N_HEAT_WARM);
+    assert(o2n_heat_class(false, false, true, 3, 4, false) == O2N_HEAT_COLD);
+    assert(o2n_heat_class(false, false, true, 0, 15, false) == O2N_HEAT_FROZEN);
     age_test();
     now = 65520;
     for (unsigned j = 0; j < 5; j++) {

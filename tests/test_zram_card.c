@@ -109,6 +109,10 @@ int main(int argc, char **argv)
     o2n_zram_card_init(&z, &card, links, 1);
     save(b);
     save(a);
+    z.hot_backoff = true;
+    assert(!o2n_zram_spill_ready(&z, 15, false));
+    assert(o2n_zram_spill_ready(&z, 15, true));
+    assert(o2n_zram_spill_ready(&z, 16, false));
     assert(!o2n_zram_card_begin(&z, false));
     assert(o2n_zram_card_begin(&z, true) && card.active == 2);
     transfer(false);
@@ -118,10 +122,20 @@ int main(int argc, char **argv)
     assert(card.card_bytes && o2n_gb_is_out(&g, b));
     assert(back(b, true) == O2N_COMMIT_RC_LIMIT);
     assert(o2n_zram_back(&z, &g, a, C, back) == O2N_COMMIT_RC_LIMIT);
-    assert(card.request == 2 && o2n_zram_card_begin(&z, false));
-    transfer(false);
+    O2nCardRead r;
+    assert(card.request == 2 && o2n_card_read_begin(&z, &r, 0));
+    assert(!o2n_card_read_begin(&z, &r, 0));
+    memcpy(card.input, disk[r.slot], r.bytes);
+    o2n_card_read_finish(&z, &r, true);
+    assert(!card.request && !card.read_id);
     assert(!back(b, true) && o2n_gb_forget(&g, b, C) == C);
     assert(!memcmp((void *)(uintptr_t)b, original, C));
+    assert(z.heat_stats.card_back == 1 && z.heat_stats.card_deferred == 1);
+    assert(!o2n_zram_eligible(&z, b, 61));
+    assert(o2n_zram_eligible(&z, b, 62));
+    assert(!o2n_zram_mature(&z, b, 62, false));
+    assert(o2n_zram_mature(&z, b, 62, true));
+    z.hot_backoff = false;
 
     /* An unmap during a write cancels publication even on same-address reuse. */
     uint64_t d = a + 2 * C;
@@ -172,7 +186,8 @@ int main(int argc, char **argv)
         assert(o2n_zram_card_begin(&z, true));
         transfer(false);
     }
-    assert(o2n_zram_card_request(&z, a) && o2n_zram_card_begin(&z, false));
+    assert(o2n_zram_card_request(&z, a) && o2n_zram_card_begin(&z, true));
+    assert(card.reading && card.active == 1); /* A read beats an eligible spill. */
     o2n_zram_remove(&z, a, C);
     assert(o2n_gb_forget(&g, a, C) == C && o2n_zram_card_request(&z, b));
     transfer(false);
@@ -181,5 +196,34 @@ int main(int argc, char **argv)
     transfer(false);
     assert(!o2n_zram_back(&z, &g, b, C, back));
     assert(!card.card_bytes && !z.chunks && !g.out);
+    memset(&card, 0, sizeof(card));
+    memset(pages, 0, sizeof(pages));
+    o2n_zram_card_init(&z, &card, links, 1);
+    save(a);
+    save(b);
+    for (unsigned i = 0; i < 2; i++) {
+        assert(o2n_zram_card_begin(&z, true));
+        transfer(false);
+    }
+    assert(!o2n_card_read_begin(&z, &r, 5));
+    assert(o2n_zram_card_request(&z, a) && o2n_card_read_begin(&z, &r, 0));
+    o2n_card_read_finish(&z, &r, false);
+    assert(card.card_io_errors == 1 && card.disabled && !card.staged_back && !card.request);
+    assert(o2n_gb_is_out(&g, a));
+    card.disabled = false; /* resume the independent speculation test */
+    assert(o2n_card_read_begin(&z, &r, 1));
+    assert(o2n_zram_card_request(&z, b) && o2n_zram_card_request(&z, b));
+    o2n_card_read_finish(&z, &r, true);
+    assert(card.merged == 1 && card.rejected == 1 && card.request == 2);
+    assert(o2n_card_read_begin(&z, &r, 1) && r.id == 2);
+    o2n_zram_remove(&z, b, C);
+    assert(o2n_gb_forget(&g, b, C) == C);
+    o2n_card_read_finish(&z, &r, true);
+    assert(!card.staged_back && !card.request);
+    assert(o2n_card_read_begin(&z, &r, 1));
+    memcpy(card.input, disk[r.slot], r.bytes);
+    o2n_card_read_finish(&z, &r, true);
+    assert(card.prefetched == 1 && !o2n_zram_back(&z, &g, a, C, back));
+    assert(card.hits == 1 && !memcmp((void *)(uintptr_t)a, original, C));
     return 0;
 }

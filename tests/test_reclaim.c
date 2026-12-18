@@ -29,6 +29,10 @@ int main(void)
     assert(!o2n_reclaim_kept_needed(true, false, 33 * mib, target));
     assert(!o2n_reclaim_kept_needed(false, false, 0, target));
     assert(!o2n_reclaim_kept_needed(true, true, 2 * mib, target));
+    assert(o2n_reclaim_slice_ns(true, false, 128 * mib) == 16000000);
+    assert(!o2n_reclaim_slice_ns(true, false, 128 * mib - 1));
+    assert(!o2n_reclaim_slice_ns(true, true, 256 * mib));
+    assert(!o2n_reclaim_slice_ns(false, false, 256 * mib));
     probe_fixup();
     puts("reclaim: failed-map top-up and scoped boot probe fixup passed");
     return 0;

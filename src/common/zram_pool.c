@@ -12,6 +12,7 @@
 #define TIER 24
 #define REJECT 32
 #define NEW_PAGE 64
+#define FAST_REFAULT 128
 #define CHUNK O2N_GB_CHUNK
 #define SLABS O2N_ZRAM_SLABS
 
@@ -48,7 +49,7 @@ static void mark(O2nZram *z, uint64_t a, uint64_t n, unsigned flag)
             break;
         }
         if (flag == OWN && !(p->flags & OWN)) {
-            p->flags &= ~(TIER | REJECT | COOL);
+            p->flags &= ~(TIER | REJECT | COOL | FAST_REFAULT);
             if (!p->bytes && z->seconds) {
                 p->flags |= NEW_PAGE;
                 p->tag = now;
@@ -107,6 +108,17 @@ bool o2n_zram_mature(O2nZram *z, uint64_t a, uint16_t now, bool urgent)
     O2nZramPage *p = page(z, a);
     if (!p || p->bytes) {
         return false;
+    }
+    /* After the mandatory cooldown, give fast refaults an extra quiet
+       interval in background scans only. Urgent reclaim can still use them. */
+    if (p->flags & FAST_REFAULT) {
+        int16_t elapsed = (int16_t)(uint16_t)(now - p->tag);
+        unsigned density = o2n_heat_density(&z->heat_stats, (uint32_t)(p - z->pages), now);
+        if (elapsed < (density >= 6 ? 90 : p->heat > 1 ? 60 : 30)) {
+            z->age_skips += !urgent;
+            return urgent;
+        }
+        p->flags &= ~FAST_REFAULT;
     }
     if (p->flags & NEW_PAGE) {
         if ((uint16_t)(now - p->tag) < 15) {
@@ -540,11 +552,21 @@ bool o2n_zram_card_request(O2nZram *z, uint64_t addr)
     }
     uint32_t id = (uint32_t)(p - z->pages) + 1;
     if (staged(c, id)) {
+        if (id == c->speculative) {
+            c->hits++;
+            c->speculative = 0;
+        }
         return false;
     }
     /* Do not overwrite a different waiter's request. It retries in 5 ms. */
     uint32_t empty = 0;
-    __atomic_compare_exchange_n(&c->request, &empty, id, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    if (__atomic_compare_exchange_n(&c->request, &empty, id, false,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        /* The consumer also takes the physical owner before reading this stamp. */
+        c->queued_at = c->read_clock ? c->read_clock() : 0;
+    } else if (empty == id) {
+        c->merged++;
+    }
     return true;
 }
 
@@ -605,6 +627,12 @@ static void release(O2nZram *z, O2nZramPage *p)
     O2nZramCard *c = z->card;
     if (c) {
         uint32_t id = (uint32_t)(p - z->pages) + 1;
+        if (c->speculative == id) {
+            c->speculative = 0;
+        }
+        if (c->read_id == id) {
+            c->read_id = 0; /* Cancel even if a new mapping reuses the same id and slot. */
+        }
         if (c->active == id) {
             c->active = 0;
         }
@@ -664,6 +692,102 @@ uint32_t o2n_zram_card_crc(const uint8_t *data, uint32_t bytes)
     return ~crc;
 }
 
+/* Only the FIFO head is inspected, never scan the alias on a tick.
+   A pending read bypasses this write policy in card_begin. */
+bool o2n_zram_spill_ready(O2nZram *z, uint16_t now, bool urgent)
+{
+    if (!z->hot_backoff || !z->card || !z->card->first || urgent) {
+        return true;
+    }
+    uint32_t idx = z->card->first - 1;
+    if (idx >= z->count || (z->pages[idx].flags & PIN)) {
+        return false;
+    }
+    unsigned slot = idx % O2N_ZRAM_RECENT;
+    /* A missing timestamp must not indefinitely block the FIFO. */
+    uint16_t age = z->recent[slot].index == idx + 1 ?
+                   (uint16_t)(now - z->recent[slot].stamp) : 15;
+    O2nHeat *h = &z->heat_stats;
+    O2nHeatClass state = o2n_heat_class(false, false, true, o2n_heat_density(h, idx, now), age, false);
+    h->samples[state]++;
+    if (state != O2N_HEAT_FROZEN) {
+        h->card_deferred++;
+        return false;
+    }
+    return true;
+}
+
+bool o2n_card_read_begin(O2nZram *z, O2nCardRead *r, uint32_t ahead)
+{
+    O2nZramCard *c = z->card;
+    uint32_t id = __atomic_load_n(&c->request, __ATOMIC_ACQUIRE);
+    if (!id) {
+        /* Leave room for two demand results, never chain speculation. */
+        unsigned used = 0;
+        for (unsigned i = 0; i < O2N_CARD_STAGES; i++) {
+            used += !!c->staged[i];
+        }
+        if (used >= O2N_CARD_STAGES - 2 || c->disabled || c->speculative) {
+            return false;
+        }
+        id = ahead;
+    }
+    if (!id || id > z->count || c->read_id || staged(c, id)) {
+        return false;
+    }
+    O2nZramPage *p = &z->pages[id - 1];
+    if (!p->bytes || p->bytes > O2N_ZRAM_LIMIT || p->slab < SLABS || card_slot(p) >= c->capacity) {
+        return false;
+    }
+    c->read_id = id;
+    uint32_t slot = card_slot(p);
+    *r = (O2nCardRead){id, slot, p->bytes, c->crc_or_next[slot]};
+    return true;
+}
+
+void o2n_card_read_finish(O2nZram *z, const O2nCardRead *r, bool ok)
+{
+    O2nZramCard *c = z->card;
+    if (c->read_id != r->id) {
+        return;
+    }
+    c->read_id = 0;
+    uint32_t id = r->id;
+    uint32_t demand = __atomic_load_n(&c->request, __ATOMIC_ACQUIRE);
+    if (id != demand) {
+        if (!ok || demand) {
+            c->rejected++;
+            return;
+        }
+        c->speculative = id;
+        c->prefetched++;
+    }
+    if (ok) {
+        unsigned i = 0;
+        while (i < O2N_CARD_STAGES && c->staged[i]) {
+            i++;
+        }
+        if (i == O2N_CARD_STAGES) {
+            i = c->victim++ % O2N_CARD_STAGES;
+            if (c->speculative) {
+                for (unsigned j = 0; j < O2N_CARD_STAGES; j++) {
+                    if (c->staged[j] == c->speculative) {
+                        i = j;
+                    }
+                }
+                c->speculative = 0;
+            }
+        }
+        o2n_memcpy(c->cache[i], c->input, r->bytes);
+        c->staged[i] = id;
+        __atomic_add_fetch(&c->staged_back, 1, __ATOMIC_RELAXED);
+    } else {
+        c->disabled = true;
+        __atomic_add_fetch(&c->card_io_errors, 1, __ATOMIC_RELAXED);
+    }
+    __atomic_compare_exchange_n(&c->request, &id, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
 bool o2n_zram_card_begin(O2nZram *z, bool spill)
 {
     O2nZramCard *c = z->card;
@@ -706,7 +830,7 @@ void o2n_zram_card_finish(O2nZram *z, bool ok, uint32_t crc)
     c->active = 0;
     if (!ok || (c->reading && crc != c->crc)) {
         c->disabled = true;
-        c->card_io_errors++;
+        __atomic_add_fetch(&c->card_io_errors, 1, __ATOMIC_RELAXED);
         ok = false;
     }
     if (c->reading) {
@@ -723,7 +847,7 @@ void o2n_zram_card_finish(O2nZram *z, bool ok, uint32_t crc)
                 }
                 o2n_memcpy(c->cache[i], c->buffer, c->bytes);
                 c->staged[i] = id;
-                c->staged_back++;
+                __atomic_add_fetch(&c->staged_back, 1, __ATOMIC_RELAXED);
             }
             __atomic_store_n(&c->request, 0, __ATOMIC_RELEASE);
         }
@@ -815,8 +939,26 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
     }
     uint32_t index = (uint32_t)(p - z->pages);
     unsigned slot = index % O2N_ZRAM_RECENT;
+    bool from_card = p->slab >= SLABS;
+    if (z->hot_backoff && (fault || from_card)) {
+        o2n_heat_touch(&z->heat_stats, index, now, from_card ? 4 : 2);
+        if (from_card) {
+            z->heat_stats.card_back++;
+            p->flags |= FAST_REFAULT;
+            if (p->heat < 1) {
+                p->heat = 1;
+            }
+        }
+    }
     if (fault && z->recent[slot].index == index + 1) {
         uint16_t age = now - z->recent[slot].stamp;
+        if (z->hot_backoff) {
+            o2n_heat_feedback(&z->heat_stats, age <= 5);
+        }
+        if (age <= 5 && z->hot_backoff) {
+            p->flags |= FAST_REFAULT;
+            o2n_heat_touch(&z->heat_stats, index, now, p->heat >= 2 ? 6 : 4);
+        }
         z->fast_refaults_5s += age <= 5;
         z->fast_refaults_30s += age <= 30;
     }
@@ -836,7 +978,7 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
         return O2N_RECLAIM_BUSY;
     }
     O2nZramPage *p = page(z, a);
-    p->flags &= ~NEW_PAGE;
+    p->flags &= ~(NEW_PAGE | FAST_REFAULT);
     const uint8_t *src = (const uint8_t *)(uintptr_t)a;
     uint64_t before = o2n_gb_hash(src, CHUNK);
     if (ops->protect(a, CHUNK, false)) {
@@ -882,6 +1024,8 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
     if (result == O2N_RECLAIM_DONE) {
         if (!zero) {
             uint32_t index = (uint32_t)(p - z->pages);
+            z->heat_stats.cold_saves++;
+            z->heat_stats.cold_bytes += p->bytes;
             z->recent[index % O2N_ZRAM_RECENT].index = index + 1;
             z->recent[index % O2N_ZRAM_RECENT].stamp = now;
         }

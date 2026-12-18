@@ -89,6 +89,13 @@ static const char *check_regs(const uint8_t *d, uint64_t addr, char *buf, size_t
     if (nzcv != 0x60000000u) {
         bad_reg(buf, bufsz, &count, "NZCV = 0x%lx", (unsigned long)nzcv);
     }
+    uint64_t fpcr = o2n_rd64(d + 0x108), fpsr = o2n_rd64(d + 0x110);
+    if (fpcr != 0x400000) {
+        bad_reg(buf, bufsz, &count, "FPCR = 0x%lx", (unsigned long)fpcr);
+    }
+    if (fpsr != 0x10) {
+        bad_reg(buf, bufsz, &count, "FPSR = 0x%lx", (unsigned long)fpsr);
+    }
     for (unsigned n = 0; n < 32; n++) {
         uint64_t lo = o2n_rd64(d + 0x200 + 16 * n), hi = o2n_rd64(d + 0x208 + 16 * n);
         if (lo != 0x5100u + n || hi != 0x5100u + n) {
@@ -601,7 +608,7 @@ bool o2n_commit_oom_wake(void)
 bool o2n_commit_oom_wait(O2nCommit *c)
 {
     uint32_t g = __atomic_load_n(&c->oom_gen, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&c->oom_want, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&c->oom_want, 1u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&c->oom_waits, 1, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (g_oom_wake) {

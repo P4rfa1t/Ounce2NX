@@ -20,6 +20,9 @@
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
 #include "o2n/log.h"
+#include "o2n/mem_wait.h"
+#include "o2n/zram.h"
+#include "freeze_capture.h"
 #include "o2n/reclaim.h"
 #include "o2n/romfs_io.h"
 #include "o2n/stall.h"
@@ -438,6 +441,199 @@ static void snap_thread(Snap *s, bool details)
         }
     }
     svcSetThreadActivity(s->handle, ThreadActivity_Runnable);
+}
+
+/* Freeze reports use a separate worker: storage or a diagnostic provider may
+   block, but neither can stop the watchdog. A single producer publishes immutable snapshots. */
+static Thread g_freeze_worker;
+static uint64_t g_boot_id;
+static O2nFreezeEvent g_events[16];
+static uint32_t g_head_event, g_tail_event, g_drops;
+static bool g_freeze_available;
+
+void o2n_freeze_request(O2nFreezeEvent event)
+{
+    if (!__atomic_load_n(&g_freeze_available, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint32_t head = __atomic_load_n(&g_head_event, __ATOMIC_RELAXED);
+    if (head - __atomic_load_n(&g_tail_event, __ATOMIC_ACQUIRE) >= 16) {
+        __atomic_add_fetch(&g_drops, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    g_events[head % 16] = event;
+    __atomic_store_n(&g_head_event, head + 1, __ATOMIC_RELEASE);
+}
+
+typedef struct {
+    uint32_t handle;
+    Result rc;
+    uint64_t tid, pc, lr, sp, cpu;
+} FreezeThread;
+
+static FreezeThread g_freeze_threads[O2N_GATE_MAX_THREADS + 2];
+
+static FILE *freeze_open(const char *name, unsigned index)
+{
+    static unsigned opened;
+    char path[O2N_PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", o2n_log_dir(), name);
+    FILE *f = fopen(path, (opened & (1u << index)) ? "a" : "w");
+    if (f) {
+        opened |= 1u << index;
+    }
+    return f;
+}
+
+static void freeze_capture(O2nFreezeEvent e, bool backlog)
+{
+    unsigned ms = e.tier;
+    uint64_t tick_ms = armTicksToNs(armGetSystemTick()) / 1000000;
+    uint32_t frame = __atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED);
+    uint64_t resumed = __atomic_load_n(&g_o2n_resume_ms, __ATOMIC_ACQUIRE);
+    bool resume = resumed != e.resume || (resumed && tick_ms >= resumed && tick_ms - resumed < 250);
+    bool stale = backlog || !ms || resume || frame != e.frame || tick_ms - e.trigger > 250;
+    const char *kind = resume ? "resume" : !ms ? "scheduler-gap" : stale ? "late" : "stall";
+    char tag[256];
+    snprintf(tag, sizeof(tag), "boot=%llx event=%llu origin=%u trigger=%llu kind=%s gap=%llu "
+             "resume=%llu skipped=%u dropped=%u", (unsigned long long)g_boot_id,
+             (unsigned long long)e.event, e.frame, (unsigned long long)e.trigger, kind,
+             (unsigned long long)e.gap, (unsigned long long)resumed, e.skipped,
+             __atomic_load_n(&g_drops, __ATOMIC_RELAXED));
+    uint32_t handles[O2N_GATE_MAX_THREADS];
+    uint32_t n = 0;
+    g_freeze_threads[n++].handle = envGetMainThreadHandle();
+    Handle service = o2n_gfx_service_handle();
+    if (service) {
+        g_freeze_threads[n++].handle = service;
+    }
+    uint32_t count = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
+    for (uint32_t i = 0; i < count; i++) {
+        g_freeze_threads[n++].handle = handles[i];
+    }
+    /* CPU counters and IDs are independent of register capture. Collect
+       them even when the pause lock is busy, without extending a pause. */
+    if (!stale) {
+        for (uint32_t i = 0; i < n; i++) {
+            FreezeThread *s = &g_freeze_threads[i];
+            s->tid = s->pc = s->lr = s->sp = 0;
+            svcGetThreadId(&s->tid, s->handle);
+            if (R_FAILED(svcGetInfo(&s->cpu, InfoType_ThreadTickCount, s->handle, UINT64_MAX))) {
+                s->cpu = UINT64_MAX;
+            }
+        }
+    }
+    bool advanced = __atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED) != frame;
+    bool locked = !stale && !advanced && ms >= 1000 && o2n_pause_try();
+    if (locked) {
+        for (uint32_t i = 0; i < n; i++) {
+            FreezeThread *s = &g_freeze_threads[i];
+            uint64_t tid = 0;
+            if (!s->tid || R_FAILED(svcGetThreadId(&tid, s->handle)) || tid != s->tid) {
+                s->rc = UINT32_MAX;
+                continue;
+            }
+            s->rc = svcSetThreadActivity(s->handle, ThreadActivity_Paused);
+            if (R_SUCCEEDED(s->rc)) {
+                ThreadContext ctx;
+                s->rc = svcGetThreadContext3(&ctx, s->handle);
+                if (R_SUCCEEDED(s->rc)) {
+                    s->pc = ctx.pc.x;
+                    s->lr = ctx.lr;
+                    s->sp = ctx.sp;
+                }
+                svcSetThreadActivity(s->handle, ThreadActivity_Runnable);
+            }
+        }
+        o2n_pause_unlock();
+    }
+    uint64_t used = 0, total = 0;
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    char mem[512] = "";
+    char gpu[640] = "";
+    static char waits[8192];
+    waits[0] = 0;
+    if (!stale) {
+        o2n_gate_wait_snapshot(waits, sizeof(waits));
+    }
+    o2n_mem_wait_brief(mem, sizeof(mem));
+    o2n_freeze_gpu(gpu, sizeof(gpu));
+    uint64_t round = e.round;
+    FILE *f = freeze_open("freeze-report.txt", 0);
+    if (f) {
+        fprintf(f, "%u ms frame=%u at=%llu supervisor_round=%llu step=%s reclaim=%s %s\n", ms, frame,
+                (unsigned long long)tick_ms, (unsigned long long)round, g_o2n_step, g_o2n_reclaim_step, tag);
+        fclose(f);
+    }
+    f = freeze_open("freeze-threads.txt", 1);
+    if (f) {
+        fprintf(f, "%u ms frame=%u at=%llu %s %s\n", ms, frame, (unsigned long long)tick_ms, tag,
+                locked ? "snapshot" : stale ? "expired" : advanced ? "advanced" :
+                ms < 1000 ? "deferred" : "busy: pause lock held");
+        fputs(waits, f);
+        if (!stale && !locked) {
+            for (uint32_t i = 0; i < n; i++) {
+                const FreezeThread *s = &g_freeze_threads[i];
+                fprintf(f, "cpu handle=%x tid=%llu cpu_ticks=%llu\n", s->handle,
+                        (unsigned long long)s->tid, (unsigned long long)s->cpu);
+            }
+        }
+        if (locked) {
+            for (uint32_t i = 0; i < n; i++) {
+                const FreezeThread *s = &g_freeze_threads[i];
+                fprintf(f, "%s handle=%x tid=%llu rc=%x pc=%llx lr=%llx sp=%llx cpu_ticks=%llu\n",
+                        i == 0 ? "supervisor" : service && i == 1 ? "graphics" : "game",
+                        s->handle, (unsigned long long)s->tid, s->rc,
+                        (unsigned long long)s->pc, (unsigned long long)s->lr,
+                        (unsigned long long)s->sp, (unsigned long long)s->cpu);
+            }
+        }
+        fclose(f);
+    }
+    f = freeze_open("freeze-memory.txt", 2);
+    if (f) {
+        fprintf(f, "%u ms frame=%u at=%llu used=%llu total=%llu free=%llu %s %s\n", ms,
+                frame, (unsigned long long)tick_ms, (unsigned long long)used, (unsigned long long)total,
+                (unsigned long long)(total > used ? total - used : 0), mem, tag);
+        fclose(f);
+    }
+    f = freeze_open("freeze-gpu.txt", 3);
+    if (f) {
+        fprintf(f, "%u ms presents=%u at=%llu %s %s\n", ms, frame, (unsigned long long)tick_ms, gpu, tag);
+        fclose(f);
+    }
+}
+
+static void freeze_worker_main(void *arg)
+{
+    (void)arg;
+    while (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) == O2N_STOP_NONE) {
+        uint32_t tail = __atomic_load_n(&g_tail_event, __ATOMIC_RELAXED);
+        uint32_t head = __atomic_load_n(&g_head_event, __ATOMIC_ACQUIRE);
+        if (tail != head) {
+            O2nFreezeEvent e = g_events[tail % 16];
+            __atomic_store_n(&g_tail_event, tail + 1, __ATOMIC_RELEASE);
+            freeze_capture(e, head - tail > 1);
+        }
+        svcSleepThread(50000000);
+    }
+}
+
+void o2n_freeze_start(int priority)
+{
+    g_boot_id = armGetSystemTick();
+    O2N_INFO("freeze boot=%lx", (unsigned long)g_boot_id);
+    Result rc = threadCreate(&g_freeze_worker, freeze_worker_main, NULL, NULL, 0x8000,
+                             priority, -2);
+    if (R_SUCCEEDED(rc)) {
+        rc = threadStart(&g_freeze_worker);
+    }
+    if (R_SUCCEEDED(rc)) {
+        __atomic_store_n(&g_freeze_available, true, __ATOMIC_RELEASE);
+    } else {
+        O2N_ERR("freeze: worker failed to start (0x%x)", rc);
+    }
 }
 
 static void log_snap(const Snap *s, const char *who)

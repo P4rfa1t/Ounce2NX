@@ -181,5 +181,15 @@ int main(void)
     assert(!o2n_romfs_io_read(8 * K, (uintptr_t)buf, 12 * K));
     assert(sends == before + 1 && buf[0] == 2 && buf[4 * K] == 16 && buf[8 * K] == 4);
     puts("RomFS read-ahead passed");
+    O2nRomfsStreams streams = {0};
+    O2nRomfsWindow w = o2n_romfs_window(&streams, 1, 0, 1024 * K, 4 * K, 4 * K);
+    assert(!w.fetch);
+    w = o2n_romfs_window(&streams, 1, 4 * K, 1020 * K, 4 * K, 4 * K);
+    assert(w.fetch == 256 * K);
+    streams.stream[w.slot].valid = w.fetch;
+    w = o2n_romfs_window(&streams, 1, 256 * K, 768 * K, 4 * K, 4 * K);
+    assert(w.cached == 4 * K);
+    w = o2n_romfs_window(&streams, 1, 292 * K, 732 * K, 4 * K, 4 * K);
+    assert(w.fetch == 64 * K);
     return 0;
 }

@@ -54,7 +54,7 @@ static bool physical_read(void *ctx, uint64_t off, void *dst, size_t size);
 
 typedef struct {
     uint64_t key, next, start, stamp;
-    uint32_t valid;
+    uint32_t valid, forward, useful;
 } O2nRomfsStream;
 
 typedef struct {
@@ -91,7 +91,7 @@ static O2nRomfsWindow o2n_romfs_window(O2nRomfsStreams *a, uint64_t key, uint64_
         return w;
     }
     unsigned victim = 0, match = O2N_RA_STREAMS;
-    uint64_t gap = O2N_RA_GAP + 1;
+    uint64_t gap = 65537;
     for (unsigned i = 0; i < O2N_RA_STREAMS; i++) {
         O2nRomfsStream *s = &a->stream[i];
         if (s->stamp < a->stream[victim].stamp) {
@@ -109,13 +109,21 @@ static O2nRomfsWindow o2n_romfs_window(O2nRomfsStreams *a, uint64_t key, uint64_
             }
             break;
         }
-        if (off >= s->next && off - s->next < gap) {
+        /* Permit a wider stride only after a confirmed forward stream. */
+        uint64_t limit = s->forward >= 2 ? 65536 : O2N_RA_GAP;
+        if (off >= s->next && off - s->next <= limit && off - s->next < gap) {
             gap = off - s->next;
             match = i;
         }
     }
     w.slot = match == O2N_RA_STREAMS ? victim : match;
     O2nRomfsStream *s = &a->stream[w.slot];
+    if (match == O2N_RA_STREAMS || off < s->next) {
+        s->forward = 0;
+        s->useful = 0;
+    } else if (s->forward < 8) {
+        s->forward++;
+    }
     s->stamp = ++a->clock;
     s->next = off + size;
     if (match == O2N_RA_STREAMS) {
@@ -127,6 +135,9 @@ static O2nRomfsWindow o2n_romfs_window(O2nRomfsStreams *a, uint64_t key, uint64_
         return w;
     }
     if (w.cached) {
+        if (s->useful < O2N_RA_WINDOW) {
+            s->useful += w.cached;
+        }
         __atomic_fetch_add(&a->coalesced_bytes, w.cached, __ATOMIC_RELAXED);
     }
     if (w.cached == size) {
@@ -137,7 +148,17 @@ static O2nRomfsWindow o2n_romfs_window(O2nRomfsStreams *a, uint64_t key, uint64_
         }
         if (left > size) {
             left -= w.cached;
-            w.fetch = left < O2N_RA_WINDOW ? (uint32_t)left : O2N_RA_WINDOW;
+            /* Avoid another full refill after consuming very little of
+               the previous speculative window. Never truncate demand. */
+            uint32_t window = O2N_RA_WINDOW;
+            if (s->valid && s->useful < s->valid / 4 && !w.cached) {
+                window = 65536;
+                if (size - w.cached > window) {
+                    window = (uint32_t)(size - w.cached);
+                }
+            }
+            s->useful = 0;
+            w.fetch = left < window ? (uint32_t)left : window;
             s->start = off + w.cached;
             s->valid = 0;
         }

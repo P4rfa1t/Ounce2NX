@@ -3,6 +3,7 @@
    immediately, so peers must stay stopped through the entire copy. */
 #include <switch.h>
 #include "o2n/gate.h"
+#include "o2n/mem_wait.h"
 #include "o2n/commit.h"
 #include "o2n/reclaim.h"
 #include "o2n/zram.h"
@@ -16,12 +17,33 @@ uint16_t o2n_zram_seconds(void)
 
 _Static_assert(offsetof(O2nCommit, zrec) == 4296, "lazy dispatch offset");
 
-static uint32_t restore(uint64_t a, bool fault, bool lazy)
+typedef enum {
+    RESTORE_MEMORY = O2N_WAIT_MAP,
+    RESTORE_CARD = O2N_WAIT_CARD,
+    RESTORE_BUSY = O2N_WAIT_LOCK,
+    RESTORE_THREADS = O2N_WAIT_THREADS,
+} RestoreReason;
+
+/* Count attempts, not unique chunks. No logging on the exception stack. */
+static void note_retry(RestoreReason reason)
 {
+    O2nZram *z = &g_o2n_zram;
+    uint64_t *counter = reason == RESTORE_CARD ? &z->wait_card :
+                        reason == RESTORE_MEMORY ? &z->wait_memory : &z->wait_busy;
+    __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
+}
+
+static uint32_t restore(uint64_t a, bool fault, bool lazy, RestoreReason *why)
+{
+    if (why) {
+        *why = RESTORE_MEMORY;
+    }
     /* Publish before the reserve check and before stopping any peers.
        fault_wait / aside_map and gb_ahead retry after dropping phys_owner. */
     if (!lazy && o2n_zram_card_request(&g_o2n_zram, a)) {
-        __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
+        if (why) {
+            *why = RESTORE_CARD;
+        }
         return O2N_COMMIT_RC_LIMIT;
     }
     if (!fault) {
@@ -29,23 +51,29 @@ static uint32_t restore(uint64_t a, bool fault, bool lazy)
         if (svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0) ||
             svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0) ||
             used >= total || !o2n_gb_phys_fits(total - used, O2N_GB_CHUNK)) {
-            __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
             return O2N_COMMIT_RC_LIMIT;
         }
     }
     if (!o2n_pause_try()) {
+        if (why) {
+            *why = RESTORE_BUSY;
+        }
         return O2N_COMMIT_RC_LIMIT;
     }
     uint32_t handles[O2N_GATE_MAX_THREADS], again[O2N_GATE_MAX_THREADS];
     uint32_t stopped[O2N_GATE_MAX_THREADS], n = 0;
     uint32_t count = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
-    bool ok = !o2n_gate_pause_threads(handles, count, true, stopped, &n);
+    bool paused = !o2n_gate_pause_threads(handles, count, true, stopped, &n);
+    bool ok = paused;
     ok = ok && o2n_gate_threads_complete() &&
          count == o2n_gate_threads(again, O2N_GATE_MAX_THREADS);
     for (uint32_t i = 0; ok && i < count; i++) {
         ok = handles[i] == again[i];
     }
     uint32_t rc = O2N_COMMIT_RC_LIMIT;
+    if (!ok && why) {
+        *why = paused ? RESTORE_THREADS : RESTORE_BUSY;
+    }
     if (ok) {
         rc = lazy ? o2n_lzram_resume(a)
                   : o2n_zram_restore(&g_o2n_zram, a, o2n_zram_seconds(), fault);
@@ -59,13 +87,21 @@ static uint32_t restore(uint64_t a, bool fault, bool lazy)
 
 static uint32_t restore_physical(uint64_t a, bool fault)
 {
-    return restore(a, fault, false);
+    RestoreReason why;
+    uint32_t rc = restore(a, fault, false, &why);
+    if (o2n_commit_rc_waits(rc)) {
+        o2n_mem_request(why | O2N_WAIT_RESTORE);
+    }
+    return rc;
 }
 
-static uint32_t fault_map(uint64_t a)
+static uint32_t fault_map(uint64_t a, RestoreReason *why)
 {
+    if (why) {
+        *why = RESTORE_MEMORY;
+    }
     if (o2n_zram_out(&g_o2n_zram, a)) {
-        return restore_physical(a, true);
+        return restore(a, true, false, why);
     }
     uint32_t rc = svcMapPhysicalMemory((void *)(uintptr_t)a, O2N_GB_CHUNK);
     if (o2n_commit_rc_waits(rc) && g_o2n_zram.spares) {
@@ -82,19 +118,27 @@ static uint32_t fault_map(uint64_t a)
    A failed pause is also retryable, but only after releasing phys_owner. */
 uint32_t o2n_zram_fault(uint64_t a)
 {
-    uint32_t rc = fault_map(a);
+    RestoreReason why;
+    uint32_t rc = fault_map(a, &why);
+    if (o2n_commit_rc_waits(rc)) {
+        note_retry(why);
+        o2n_mem_request(why | (o2n_zram_out(&g_o2n_zram, a) ? O2N_WAIT_RESTORE : 0));
+    }
     return o2n_commit_rc_waits(rc) &&
            __atomic_load_n(&g_o2n_commit.oom_aside, __ATOMIC_ACQUIRE) ?
            O2N_COMMIT_ASIDE : rc;
 }
 
-static uint32_t aside_map(uint64_t far, uint64_t tls)
+static uint32_t aside_map(uint64_t far, uint64_t tls, RestoreReason *why)
 {
+    if (why) {
+        *why = RESTORE_MEMORY;
+    }
     O2nCommit *c = &g_o2n_commit;
     if (far - c->base < __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE)) {
         uint64_t idx = (far - c->base) >> c->shift;
         if (o2n_commit_zrec(c, idx)) {
-            return restore(idx, true, true);
+            return restore(idx, true, true, why);
         }
         uint32_t rc = c->map(c->base + (idx << c->shift), 1ull << c->shift);
         if (!rc && o2n_commit_mark(c, idx)) {
@@ -108,11 +152,14 @@ static uint32_t aside_map(uint64_t far, uint64_t tls)
     bool acquired = __atomic_compare_exchange_n(&g_o2n_phys_owner, &owner, tls, false,
                                                 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
     if (!acquired && owner != tls) {
+        if (why) {
+            *why = RESTORE_BUSY;
+        }
         return O2N_COMMIT_RC_LIMIT;
     }
     uint32_t rc = 0;
     if (o2n_gb_is_out(&g_o2n_gb, a)) {
-        rc = fault_map(a);
+        rc = fault_map(a, why);
         if (!rc) {
             uint64_t bytes = o2n_gb_forget(&g_o2n_gb, a, O2N_GB_CHUNK);
             __atomic_add_fetch(&g_o2n_gb.taken, bytes, __ATOMIC_RELAXED);
@@ -120,7 +167,7 @@ static uint32_t aside_map(uint64_t far, uint64_t tls)
         }
     }
     if (acquired) {
-        __atomic_store_n(&g_o2n_phys_owner, 0, __ATOMIC_RELEASE);
+        o2n_phys_released();
     }
     return rc;
 }
@@ -133,7 +180,7 @@ bool o2n_commit_aside_fault(uint64_t far, uint32_t reason)
     uint64_t tls = (uint64_t)(uintptr_t)armGetTls();
     if (reason == 2) { /* Boot probe, before any supervisor or game threads. */
         svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
-        return !aside_map(far, tls);
+        return !aside_map(far, tls, NULL);
     }
     if (tls == c->sup_tls || !__atomic_load_n(&g_o2n_reclaim_supervised, __ATOMIC_ACQUIRE)) {
         o2n_commit_arm_aside(c, false);
@@ -149,17 +196,21 @@ bool o2n_commit_aside_fault(uint64_t far, uint32_t reason)
     if (reason == 1) {
         svcSleepThread(1000000);
     } else {
-        rc = reason == O2N_COMMIT_ASIDE ? O2N_COMMIT_RC_LIMIT : aside_map(far, tls);
-        O2nZramCard *card = g_o2n_zram.card;
-        bool staging = card && __atomic_load_n(&card->request, __ATOMIC_ACQUIRE);
-        if (o2n_commit_rc_waits(rc) && !staging && o2n_reclaim_release_reserve(0)) {
-            rc = aside_map(far, tls);
+        RestoreReason why;
+        rc = aside_map(far, tls, &why);
+        if (o2n_commit_rc_waits(rc) && why == RESTORE_MEMORY &&
+            o2n_reclaim_release_reserve(0)) {
+            rc = aside_map(far, tls, &why);
         }
         for (uint32_t i = 0; o2n_commit_rc_waits(rc) && i < c->oom_tries; i++) {
-            __atomic_store_n(&c->oom_want, 1, __ATOMIC_RELEASE);
+            note_retry(why);
+            o2n_mem_request(why | O2N_WAIT_RESTORE);
             __atomic_add_fetch(&c->oom_waits, 1, __ATOMIC_RELAXED);
             svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
-            rc = aside_map(far, tls);
+            rc = aside_map(far, tls, &why);
+        }
+        if (o2n_commit_rc_waits(rc)) {
+            __atomic_add_fetch(&g_o2n_zram.wait_exhausted, 1, __ATOMIC_RELAXED);
         }
         o2n_commit_arm_aside(c, !rc);
     }
