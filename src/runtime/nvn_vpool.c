@@ -76,6 +76,7 @@ static const char *const k_xr_name[XR_N] = {"block-linear", "depth"};
 
 typedef struct {
     O2nVmapRun r;
+    uint32_t backing_serial;
     NvMap map;       /* over the physical pages of the run */
     bool xmap[XR_N]; /* also mapped in that range of the pool */
     /* Not mapped yet: its physical pages are not all committed (lazy memory
@@ -307,6 +308,7 @@ static uint32_t run_pending(NvnPoolHost *v, struct NvnVPool *vp, const O2nVmapRu
     VpRun *e = &vp->run[vp->n];
     memset(e, 0, sizeof(*e));
     e->r = *r;
+    e->backing_serial = g_nvn.pools[r->pslot - 1].serial;
     e->pending = true;
     vp->n++;
     __atomic_add_fetch(&v->vpend, 1, __ATOMIC_RELEASE);
@@ -342,6 +344,7 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
     VpRun *e = &vp->run[vp->n];
     memset(e, 0, sizeof(*e));
     e->r = *r;
+    e->backing_serial = g_nvn.pools[r->pslot - 1].serial;
     Result res = nvMapCreate(&e->map, cpu, (u32)r->size, (u32)O2N_VMAP_PAGE, NvKind_Pitch,
                              o2n_nvn_pool_cpu_cached(p->flags));
     if (R_FAILED(res)) {
@@ -804,6 +807,7 @@ static bool xrange(uint32_t slot, NvnPoolHost *h, struct NvnVPool *vp, int x)
         return false;
     }
     vp->xgpu[x] = iova;
+    o2n_nvn_raw_changed();
     for (uint32_t i = 0; i < vp->n; i++) {
         if (!vp->run[i].pending) {
             xmap_run(slot, h, vp, &vp->run[i], x);
@@ -1316,4 +1320,69 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
         gpu = dgpu + off;
     }
     return carrier_place(img, gpu, kind);
+}
+
+uint64_t o2n_nvn_upload_alias(const NvnPoolHost *h)
+{
+    return h->vp ? h->vp->xgpu[XR_GENERIC] : 0;
+}
+
+/* Service thread only. A pending run has no pitch mapping yet. Never
+   widen a sector exchange over a mapping boundary or a depth alias. */
+bool o2n_nvn_upload_virtual(uint64_t addr, uint64_t bytes, O2nUploadSpan *back)
+{
+    for (uint32_t i = 0, top = nvn_pools_top(); i < top; i++) {
+        const NvnPoolHost *v = &g_nvn.pools[i];
+        const struct NvnVPool *vp = v->vp;
+        uint64_t off;
+        if (!v->used || !vp) {
+            continue;
+        }
+        bool alias = !o2n_upload_alias(addr, bytes, v->gpu, v->size, &off);
+        if (alias && !o2n_upload_alias(addr, bytes, vp->xgpu[XR_GENERIC], v->size, &off)) {
+            continue;
+        }
+        for (uint32_t j = 0; j < vp->n; j++) {
+            const VpRun *e = &vp->run[j];
+            const O2nVmapRun *r = &e->r;
+            if (e->pending || (alias && !e->xmap[XR_GENERIC]) || !r->pslot ||
+                off < r->voff || bytes > r->size || off - r->voff > r->size - bytes) {
+                continue;
+            }
+            const NvnPoolHost *p = &g_nvn.pools[r->pslot - 1];
+            *back = (O2nUploadSpan){r->pslot, p->serial, r->poff + off - r->voff, bytes};
+            return p->used && p->serial == e->backing_serial;
+        }
+    }
+    return false;
+}
+
+/* Reverse lookup also handles uploads naming the physical allocation.
+   Reject even partial second owners. */
+bool o2n_nvn_upload_view(O2nUploadSpan back, O2nUploadSpan *view, uint64_t *gpu)
+{
+    bool found = false;
+    for (uint32_t i = 0, top = nvn_pools_top(); i < top; i++) {
+        const NvnPoolHost *v = &g_nvn.pools[i];
+        const struct NvnVPool *vp = v->vp;
+        if (!v->used || !vp) {
+            continue;
+        }
+        for (uint32_t j = 0; j < vp->n; j++) {
+            const VpRun *e = &vp->run[j];
+            const O2nVmapRun *r = &e->r;
+            O2nUploadSpan run = {r->pslot, back.serial, r->poff, r->size};
+            if (!o2n_upload_overlap(back, run)) {
+                continue;
+            }
+            if (found || e->pending || !v->gpu || e->backing_serial != back.serial ||
+                !o2n_upload_owner(back, run, true)) {
+                return false;
+            }
+            found = true;
+            *view = (O2nUploadSpan){i + 1, v->serial, r->voff + back.offset - r->poff, back.length};
+            *gpu = v->gpu + view->offset;
+        }
+    }
+    return found;
 }

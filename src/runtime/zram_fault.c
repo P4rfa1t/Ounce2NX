@@ -33,6 +33,14 @@ static void note_retry(RestoreReason reason)
     __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
 }
 
+static uint64_t g_restore_last;
+
+bool o2n_restore_lock_wanted(void)
+{
+    uint64_t last = __atomic_load_n(&g_restore_last, __ATOMIC_ACQUIRE);
+    return o2n_restore_recent(last, armGetSystemTick());
+}
+
 static uint32_t restore(uint64_t a, bool fault, bool lazy, RestoreReason *why)
 {
     if (why) {
@@ -47,14 +55,30 @@ static uint32_t restore(uint64_t a, bool fault, bool lazy, RestoreReason *why)
         return O2N_COMMIT_RC_LIMIT;
     }
     if (!fault) {
+        O2nZram *z = &g_o2n_zram;
         u64 used, total;
         if (svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0) ||
-            svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0) ||
-            used >= total || !o2n_gb_phys_fits(total - used, O2N_GB_CHUNK)) {
+            svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) {
+            z->last_failure = O2N_POOL_INFO;
+            return O2N_COMMIT_RC_LIMIT;
+        }
+        if (used < total && o2n_zram_can_trim(total - used, z->spares)) {
+            o2n_zram_trim(z);
+            if (svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) {
+                z->last_failure = O2N_POOL_INFO;
+                return O2N_COMMIT_RC_LIMIT;
+            }
+        }
+        if (used >= total || !o2n_gb_phys_fits(total - used, O2N_GB_CHUNK)) {
+            z->last_failure = O2N_POOL_RESERVE;
             return O2N_COMMIT_RC_LIMIT;
         }
     }
     if (!o2n_pause_try()) {
+        __atomic_add_fetch(&g_o2n_zram.wait_pause_lock, 1, __ATOMIC_RELAXED);
+        if (!lazy) {
+            o2n_restore_mark(&g_restore_last, armGetSystemTick());
+        }
         if (why) {
             *why = RESTORE_BUSY;
         }
@@ -63,7 +87,16 @@ static uint32_t restore(uint64_t a, bool fault, bool lazy, RestoreReason *why)
     uint32_t handles[O2N_GATE_MAX_THREADS], again[O2N_GATE_MAX_THREADS];
     uint32_t stopped[O2N_GATE_MAX_THREADS], n = 0;
     uint32_t count = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
-    bool paused = !o2n_gate_pause_threads(handles, count, true, stopped, &n);
+    uint32_t peer;
+    uint32_t failure = o2n_gate_pause_threads_detail(handles, count, true, stopped, &n, &peer);
+    bool paused = !failure;
+    if (!paused) {
+        __atomic_store_n(&g_o2n_zram.last_peer, ((uint64_t)peer << 32) | failure, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&g_o2n_zram.wait_peer_pause, 1, __ATOMIC_RELEASE);
+        if (!lazy) {
+            o2n_restore_mark(&g_restore_last, armGetSystemTick());
+        }
+    }
     bool ok = paused;
     ok = ok && o2n_gate_threads_complete() &&
          count == o2n_gate_threads(again, O2N_GATE_MAX_THREADS);
@@ -88,7 +121,17 @@ static uint32_t restore(uint64_t a, bool fault, bool lazy, RestoreReason *why)
 static uint32_t restore_physical(uint64_t a, bool fault)
 {
     RestoreReason why;
+    /* Only used by o2n_zram_back under the physical owner. */
+    O2nZram *z = &g_o2n_zram;
+    z->last_failure = O2N_POOL_RESTORE;
     uint32_t rc = restore(a, fault, false, &why);
+    if (why == RESTORE_CARD) {
+        z->last_failure = O2N_POOL_CARD;
+    } else if (why == RESTORE_BUSY) {
+        z->last_failure = O2N_POOL_PAUSE;
+    } else if (why == RESTORE_THREADS) {
+        z->last_failure = O2N_POOL_THREADS;
+    }
     if (o2n_commit_rc_waits(rc)) {
         o2n_mem_request(why | O2N_WAIT_RESTORE);
     }
@@ -152,6 +195,7 @@ static uint32_t aside_map(uint64_t far, uint64_t tls, RestoreReason *why)
     bool acquired = __atomic_compare_exchange_n(&g_o2n_phys_owner, &owner, tls, false,
                                                 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
     if (!acquired && owner != tls) {
+        __atomic_add_fetch(&g_o2n_zram.wait_phys_owner, 1, __ATOMIC_RELAXED);
         if (why) {
             *why = RESTORE_BUSY;
         }

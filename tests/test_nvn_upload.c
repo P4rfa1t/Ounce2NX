@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "o2n/rawgob.h"
+#include "../src/runtime/nvn_range.h"
 #include "../src/runtime/nvn_upload.h"
 
 int main(void)
@@ -22,6 +23,34 @@ int main(void)
     assert(o2n_upload_bytes(&upload) == 0);
     upload.src += 32;
     assert(!o2n_upload_tiled_copy(&upload, 512));
+
+    /* Same-start expansion sorted longest first by raw_cmp. The old
+       partial block must never shadow the last page of the larger one. */
+    RawEnt ranges[] = {
+        {0x1000000, 0x1400000, 0x500000000, 0},
+        {0x1000000, 0x1200000, 0x600000000, 1},
+    };
+    assert(o2n_raw_disjoint(ranges, 2) == 1);
+    assert(ranges[0].hi > 0x13f4000);
+    assert(ranges[0].gpu + 0x13f4000 - ranges[0].lo == 0x5003f4000);
+
+    uint64_t cpu, pitch, block;
+    assert(o2n_upload_alias(0x100100, 512, 0x100000, 4096, &cpu));
+    assert(o2n_upload_alias(0x200100, 512, 0x200000, 4096, &pitch));
+    assert(o2n_upload_alias(0x300100, 512, 0x300000, 4096, &block));
+    assert(!o2n_upload_alias(0x300f00, 512, 0x300000, 4096, &block));
+    O2nUploadSpan a = {1, 7, cpu, 512}, b = {1, 7, block, 512};
+    O2nUploadSpan image = {1, 7, pitch, 1024};
+    assert(o2n_upload_overlap(a, b));
+    assert(!o2n_upload_owner(a, image, false)); /* buffer before image creation */
+    assert(o2n_upload_owner(a, image, true));
+    b.offset += 512;
+    assert(!o2n_upload_overlap(a, b) && o2n_upload_owner(b, image, true));
+    b.offset++;
+    assert(!o2n_upload_owner(b, image, true));
+    image.serial++;
+    assert(!o2n_upload_owner(a, image, true));
+    assert(!o2n_upload_overlap(a, image));
 
     uint32_t storage[128], expected[128], via_cpu[128];
     for (uint32_t y = 0; y < 8; y++) {

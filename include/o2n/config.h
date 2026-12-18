@@ -503,10 +503,12 @@ typedef struct {
        chunk (o2n/zheat.h), instead of letting every hot chunk go again
        together each ZRAM_HOT_LAPS laps. A bad value sets mem_bad_line. */
     bool zram_hot_backoff;
+    uint32_t zram_store_mib; /* lazy heap compressed store: 32 (default) or 64 */
     /* shader_prefetch_mib (0..64, default 0): how much the shader prefetch
        keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
        entries. */
     uint32_t shader_prefetch_mib;
+    bool shader_memory_compact;
     /* reclaim_urgent_below_mib (0..1024, default 0): under this free, a
        reclaim pass no thread waits for runs in the urgent form; 0: only a
        pass for a thread waiting for memory or a failed map does

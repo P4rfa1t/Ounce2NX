@@ -14,6 +14,7 @@
 #include "o2n/log.h"
 #include "o2n/reclaim.h"
 #include "o2n/zram.h"
+#include "lzram_review.h"
 #include "o2n/zheat.h"
 #include "o2n/heapalias.h"
 
@@ -21,8 +22,17 @@
 static bool g_heap_requested, g_gpu_requested, g_attempted;
 static uint64_t g_store_base, *g_pool_tags;
 
-void o2n_lzram_configure(bool heap, bool gpu, bool backoff)
+/* Fixed before reserving the hidden range. Only compressed pages are mapped. */
+static uint64_t g_store_bytes = 32ull << 20;
+
+uint64_t o2n_lzram_store_size(void)
 {
+    return g_store_bytes;
+}
+
+void o2n_lzram_configure(bool heap, bool gpu, bool backoff, uint32_t store_mib)
+{
+    g_store_bytes = (store_mib == 64 ? 64ull : 32ull) << 20;
     g_heap_requested = heap;
     g_gpu_requested = gpu;
     o2n_lzram_set_hot_backoff(backoff);
@@ -66,6 +76,8 @@ static struct {
     uint16_t *tab;
     uint32_t *sample; /* previous lap's nonzero fingerprint for ordinary heap chunks */
     /* Counters. */
+    uint32_t buffer_busy, buffer_held, buffer_fills, buffer_released, buffer_hits;
+    uint64_t reviewed, review_saved, failed_restore, failed_store, failed_unmap, failed_other;
     uint64_t now, store_pages, made, back, small, unread, changed, full, failed, bad;
     uint64_t saved, back_ns_max, back_ns_total, again, laps, touched, seen_far;
     /* Give-backs without a pause (o2n_lzram_commit_live): refused because an
@@ -183,8 +195,15 @@ static uint32_t store_alloc(uint32_t n)
             g_z.cursor = p + n;
             return p;
         }
-        tried += k + 1;
-        p += k + 1;
+        /* A nearly full store used to probe every occupied page separately.
+           Skip the occupied suffix in one acquire load, never across a word. */
+        uint32_t at = p + k;
+        uint64_t used = __atomic_load_n(&g_z.pages[at / 64], __ATOMIC_ACQUIRE);
+        uint64_t holes = ~used >> (at % 64);
+        uint32_t skip = holes ? (uint32_t)__builtin_ctzll(holes) : 64 - at % 64;
+        /* A concurrent restore may already have freed the page we saw. */
+        tried += k + (skip ? skip : 1);
+        p += k + (skip ? skip : 1);
     }
     return UINT32_MAX;
 }
@@ -314,6 +333,12 @@ static void back_done(uint64_t idx, uint32_t r, uint64_t chunk, u64 t0, u64 t1)
     if (g_z.was[idx / 64] & (1ull << (idx % 64))) {
         g_z.again++;
         hot_again(idx);
+    } else if (g_z.heat && g_z.sample) {
+        /* A first restore just before the lap boundary used to lose its
+           skip bit immediately. Keep it out through the next full lap. */
+        uint16_t lap = (uint16_t)__atomic_load_n(&g_z.laps, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_z.until[idx], (uint16_t)(lap + 2), __ATOMIC_RELAXED);
+        __atomic_fetch_or(&g_z.hot[idx / 64], 1ull << (idx % 64), __ATOMIC_RELEASE);
     }
     g_z.was[idx / 64] |= 1ull << (idx % 64);
     o2n_commit_restored(c, idx);
@@ -346,6 +371,7 @@ static uint32_t fault_alias(uint64_t idx, uint32_t r, uint64_t chunk, uint64_t s
     }
     if (rc) {
         __atomic_store_n(&c->zrec[idx], r, __ATOMIC_RELEASE);
+        g_z.failed_restore++;
         g_z.failed++;
         return rc; /* the crash path; the copy stays */
     }
@@ -361,11 +387,42 @@ static uint32_t fault_alias(uint64_t idx, uint32_t r, uint64_t chunk, uint64_t s
     if (rc) {
         o2n_commit_svc_unmap(at, size);
         __atomic_store_n(&c->zrec[idx], r, __ATOMIC_RELEASE);
+        g_z.failed_restore++;
         g_z.failed++;
         return rc;
     }
     back_done(idx, r, chunk, t0, t1);
     return 0;
+}
+
+_Static_assert(O2N_RESTORE_SLOTS * 65536u <= ZRAM_RESERVE_PAGES * PAGE,
+               "direct restore buffer must fit in the unused tail");
+
+/* No waiting in a fault. The tail is separate from compressed copies and
+   alias squeeze is disabled on this track. A lost race just falls through
+   to the existing aside retry with the compressed record still intact. */
+static bool restore_buffer(bool fill, uint64_t size)
+{
+    if (!g_z.heat || !g_z.sample || o2n_heap_alias_on() ||
+        __atomic_exchange_n(&g_z.buffer_busy, 1, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    unsigned held = __atomic_load_n(&g_z.buffer_held, __ATOMIC_RELAXED);
+    bool ok = false;
+    uint64_t top = g_z.store + g_store_bytes;
+    if (fill && held < O2N_RESTORE_SLOTS &&
+        !o2n_commit_svc_map(top - (held + 1) * size, size)) {
+        held++;
+        g_z.buffer_fills++;
+        ok = true;
+    } else if (!fill && held && !o2n_commit_svc_unmap(top - held * size, size)) {
+        held--;
+        __atomic_add_fetch(&g_z.buffer_released, 1, __ATOMIC_RELAXED);
+        ok = true;
+    }
+    __atomic_store_n(&g_z.buffer_held, held, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_z.buffer_busy, 0, __ATOMIC_RELEASE);
+    return ok;
 }
 
 uint32_t o2n_lzram_fault(uint64_t idx)
@@ -413,8 +470,16 @@ uint32_t o2n_lzram_fault(uint64_t idx)
        leave the record intact and retry after releasing the pause. */
     u64 t1 = armGetSystemTick();
     uint32_t rc = o2n_heap_map(chunk, size);
+    if (rc && o2n_restore_take(__atomic_load_n(&g_z.buffer_held, __ATOMIC_ACQUIRE), rc) &&
+        restore_buffer(false, size)) {
+        rc = o2n_heap_map(chunk, size);
+        if (!rc) {
+            __atomic_add_fetch(&g_z.buffer_hits, 1, __ATOMIC_RELAXED);
+        }
+    }
     if (rc) {
         __atomic_store_n(&c->zrec[idx], r, __ATOMIC_RELEASE);
+        g_z.failed_restore++;
         g_z.failed++;
         return rc;
     }
@@ -552,6 +617,7 @@ static uint32_t pack(uint64_t idx)
             __atomic_fetch_and(&g_z.pages[(p + k) / 64], ~(1ull << ((p + k) % 64)),
                                __ATOMIC_ACQ_REL);
         }
+        g_z.failed_store++;
         g_z.failed++;
         return 0;
     }
@@ -673,6 +739,7 @@ uint64_t o2n_lzram_commit_live(uint64_t addr, uint32_t rec)
         o2n_heap_reshow(addr, size);
         __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
         store_free(rec);
+        g_z.failed_other++;
         g_z.failed++;
         return 0;
     }
@@ -691,7 +758,7 @@ static uint64_t g_res[ZRAM_RESERVE_PAGES];
 
 bool o2n_lzram_in_store(uint64_t addr, uint64_t size)
 {
-    return g_z.store && addr < g_z.store + O2N_LZRAM_STORE_SIZE && addr + size > g_z.store;
+    return g_z.store && addr < g_z.store + g_store_bytes && addr + size > g_z.store;
 }
 
 /* Squeeze's way back when it gives up before the chunk's memory went: the
@@ -769,6 +836,7 @@ uint64_t o2n_lzram_squeeze(uint64_t addr, bool fresh)
         }
         if (o2n_commit_svc_map(g_z.store + (uint64_t)p * PAGE, (uint64_t)pages * PAGE)) {
             pages_clear(p, pages);
+            g_z.failed_other++;
             g_z.failed++;
             return squeeze_undo(addr, size, idx);
         }
@@ -780,6 +848,7 @@ uint64_t o2n_lzram_squeeze(uint64_t addr, bool fresh)
             o2n_commit_svc_unmap(g_z.store + (uint64_t)p * PAGE, (uint64_t)pages * PAGE);
             pages_clear(p, pages);
         }
+        g_z.failed_other++;
         g_z.failed++;
         return squeeze_undo(addr, size, idx);
     }
@@ -949,6 +1018,7 @@ uint64_t o2n_lzram_evict(uint64_t addr, uint32_t rec)
     __atomic_sub_fetch(&g_z.probing, 1, __ATOMIC_RELAXED);
     if (!rec || o2n_commit_svc_unmap(o2n_heap_b(addr), size)) {
         /* Does not compress, store full, or the unmap failed: shown again. */
+        g_z.failed_other += rec != 0;
         g_z.failed += rec != 0;
         o2n_lzram_forget(rec);
         o2n_heap_reshow(addr, size);
@@ -1014,6 +1084,7 @@ static uint64_t commit_paused(uint64_t addr, uint32_t rec, const O2nReclaimOps *
         __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
         ops->protect(addr, size, true);
         store_free(rec);
+        g_z.failed_unmap++;
         g_z.failed++;
         return 0;
     }
@@ -1121,14 +1192,14 @@ bool o2n_lzram_start(void)
         return false;
     }
     O2nCommit *c = &g_o2n_commit;
-    uint64_t side = g_store_base + O2N_LZRAM_STORE_SIZE;
+    uint64_t side = g_store_base + g_store_bytes;
     if (!c->enabled || !g_store_base || c->shift < 13 || c->shift > 16 ||
         !o2n_commit_safe_reads() || o2n_heap_alias_on()) {
         O2N_ERR("RAM compression: needs a direct lazy heap, reserved store, "
                 "8 to 64 KiB chunks and safe reads");
         return false;
     }
-    uint64_t base = side - O2N_LZRAM_STORE_SIZE;
+    uint64_t base = side - g_store_bytes;
     MemoryInfo mi;
     u32 pi;
     if (base <= g_o2n_gate.lazy_alias || R_FAILED(svcQueryMemory(&mi, &pi, base)) ||
@@ -1138,7 +1209,7 @@ bool o2n_lzram_start(void)
     }
     size_t words = o2n_commit_bitmap_words(c->cap, c->shift);
     uint64_t chunks = c->cap >> c->shift, size = 1ull << c->shift;
-    g_z.npages = (uint32_t)(O2N_LZRAM_STORE_SIZE / PAGE);
+    g_z.npages = (uint32_t)(g_store_bytes / PAGE);
     uint32_t *zrec = calloc(chunks, sizeof(uint32_t));
     g_z.skip = calloc(words, sizeof(uint64_t));
     g_z.was = calloc(words, sizeof(uint64_t));
@@ -1187,14 +1258,14 @@ bool o2n_lzram_start(void)
         memset(&g_z, 0, sizeof(g_z));
         return false;
     }
-    /* No alias squeeze on this track. Leave the reserve tail unmapped. */
+    /* Direct heap only. The supervisor can back restore slots in the tail. */
     g_z.store = base;
     c->zin = zin;
     c->zdrop = zdrop;
     __atomic_store_n(&c->zrec, zrec, __ATOMIC_RELEASE);
     g_z.on = true;
     O2N_INFO("RAM compression: on; store 0x%lx+0x%lx, %lu KiB of bookkeeping", (unsigned long)base,
-             (unsigned long)O2N_LZRAM_STORE_SIZE,
+             (unsigned long)g_store_bytes,
              (unsigned long)((chunks * (4 + (g_z.sample ? 4 : 0) + (g_z.heat ? 3 : 0)) +
                               words * 24 + g_z.npages / 8 + 3 * size + 16 + LZ4_sizeofState() +
                               (g_pool_tags ? g_z.npages * sizeof(*g_pool_tags) : 0)) >> 10));
@@ -1208,8 +1279,10 @@ uint64_t o2n_lzram_publish(uint64_t addr, uint32_t rec, uint64_t target)
 
 /* One bounded supervisor slice. The process system resource is page-table
    accounting, separate from the store's physical pages. Keep 4 MiB spare. */
-void o2n_lzram_tick(uint64_t left, bool urgent)
+void o2n_lzram_tick(uint64_t left, bool urgent, bool early)
 {
+    static O2nReview queue;
+    early = early && g_heap_requested;
     static uint64_t cursor, last;
     O2nCommit *c = &g_o2n_commit;
     uint64_t limit = __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE);
@@ -1244,21 +1317,36 @@ void o2n_lzram_tick(uint64_t left, bool urgent)
             return;
         }
         g_attempted = true;
-        O2N_INFO("ram_compression: lazy track active, direct heap, 32 MiB store");
+        O2N_INFO("ram_compression: lazy track active, direct heap, %lu MiB store",
+                 (unsigned long)(g_store_bytes >> 20));
     }
-    if (left >= (512ull << 20) || (!g_heap_requested && left >= (192ull << 20)) ||
+    if (early && o2n_restore_refill(__atomic_load_n(&g_z.buffer_held, __ATOMIC_ACQUIRE),
+                                    left, urgent)) {
+        restore_buffer(true, 1ull << c->shift);
+    }
+    if ((!early && left >= (512ull << 20)) || (!g_heap_requested && left >= (192ull << 20)) ||
         !o2n_lzram_may_give(urgent)) {
         return;
     }
     uint64_t size = 1ull << c->shift;
     for (unsigned i = 0, attempts = 0; i < 512 && attempts < 8 &&
          armTicksToNs(armGetSystemTick() - now) < 2000000; i++) {
-        if (cursor >= count) {
+        uint64_t idx;
+        uint32_t ms = (uint32_t)(now / 19200ull);
+        bool review = early && !(i & 1) && o2n_review_due(&queue, ms, &idx);
+        if (review) {
+            if (idx >= count || !g_z.sample[idx]) {
+                continue;
+            }
+            g_z.reviewed++;
+        } else if (cursor >= count) {
             cursor = 0;
             o2n_lzram_lap(urgent);
             break;
+        } else {
+            idx = cursor++;
         }
-        uint64_t idx = cursor++, addr = c->base + idx * size;
+        uint64_t addr = c->base + idx * size;
         if (!o2n_commit_mapped(c, addr) || !o2n_lzram_candidate(idx) ||
             o2n_commit_has_holes(c, addr)) {
             continue;
@@ -1269,7 +1357,7 @@ void o2n_lzram_tick(uint64_t left, bool urgent)
         }
         uint64_t target = 0;
         if (pool) {
-            if (!o2n_gpu_cold_pressure(g_gpu_requested, left) ||
+            if (review || !o2n_gpu_cold_pressure(g_gpu_requested, left) ||
                 !(target = o2n_nvn_gpu_cold_target(addr, size))) {
                 continue;
             }
@@ -1287,6 +1375,9 @@ void o2n_lzram_tick(uint64_t left, bool urgent)
             uint32_t hash = (uint32_t)o2n_gb_hash(g_z.buf, size) | 1u;
             if (g_z.sample[idx] != hash) {
                 g_z.sample[idx] = hash;
+                if (early && !review) {
+                    o2n_review_add(&queue, (uint32_t)idx, ms);
+                }
                 continue;
             }
             g_z.sample[idx] = 0;
@@ -1294,6 +1385,7 @@ void o2n_lzram_tick(uint64_t left, bool urgent)
         attempts++;
         uint32_t rec = pack(idx);
         if (rec && o2n_reclaim_lazy_publish(addr, rec, target)) {
+            g_z.review_saved += review;
             o2n_commit_oom_freed(c);
         }
     }
@@ -1370,6 +1462,16 @@ void o2n_lzram_log_status(bool final)
     if (!g_z.on || (!g_z.made && !g_z.unread && !final)) {
         return;
     }
+    if (g_z.buffer_fills) {
+        O2N_INFO("RAM restore buffer: held=%u filled=%u released=%u recovered=%u",
+                 __atomic_load_n(&g_z.buffer_held, __ATOMIC_ACQUIRE), g_z.buffer_fills,
+                 __atomic_load_n(&g_z.buffer_released, __ATOMIC_RELAXED),
+                 __atomic_load_n(&g_z.buffer_hits, __ATOMIC_RELAXED));
+    }
+    O2N_INFO("RAM compression detail: reviewed=%lu saved=%lu failures restore=%lu store=%lu "
+             "unmap=%lu other=%lu", (unsigned long)g_z.reviewed, (unsigned long)g_z.review_saved,
+             (unsigned long)g_z.failed_restore, (unsigned long)g_z.failed_store,
+             (unsigned long)g_z.failed_unmap, (unsigned long)g_z.failed_other);
     O2N_INFO_LONG("RAM compression: %lu chunks compressed now in %lu KiB of store; %lu made in all "
              "(%lu MiB saved at the time), %lu brought back (%lu of them not for the first time; "
              "longest %lu us, %lu us on average; about %lu touched by another thread "

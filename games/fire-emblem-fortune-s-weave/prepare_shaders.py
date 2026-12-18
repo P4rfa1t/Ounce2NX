@@ -20,6 +20,8 @@ import re
 PROFILE = Path(__file__).resolve().parent
 # Source key and SHA-256 prefix of the decompressed translation.
 GBUFFER = {
+    "cfab9b4d4164ed12": ("9564f6626f6a2bc5", (63, 64, 65)),
+    "bac3a5c69efb397c": ("704888277e6e166f", (31, 32, 33)),
     "4667d1ae128f4173": ("3cfcbca49efab97b", (35, 36, 37)),
     "c8e34c6099b71072": ("686079b6cbf6bfe4", (43, 44, 45)),
     "6125d3ebdbf8ca8b": ("a7105559fbe30d78", (56, 57, 58)),
@@ -41,6 +43,17 @@ ULTRA_FORWARD = {
     "b5e78c44aefa26bc": "678c85b326e6df4a",
     "ca7d120d3d11bacc": "ecdebfd645d4ebbc",
     "e6e1eac0e6e196fb": "d61a6205e671e34e",
+    "0596a4eec56156bf": "bc7489445fa51775",
+    "1ae0f907dbcbb074": "52047a5b216a74df",
+    "41038ea4412f7874": "d84efdbdc992aa20",
+    "520058c892824bfe": "9706b0cf22c00af1",
+    "57c57b3bcfb86dc6": "3c6dd1927691a4b6",
+    "5a58439ca7b47135": "632fd01885cb73ac",
+    "6fda10a420a7d387": "70bab615579c5b8a",
+    "d5437dda17e458c8": "c160a6a596f7c00e",
+    "e11d687b5044e60a": "13fa7d6af967c688",
+    "f1e07186714124c0": "612fbbf777281990",
+    "fbd426582a7325d6": "4b000e63e3fcc731",
 }
 THREE_MRT = {
     "7710736df3c818ae": "ec7792db4a46e627",
@@ -49,9 +62,109 @@ THREE_MRT = {
     "e496014da6497fad": "9f19eb31e3105346",
     "8eeb9185e1ab1c3d": "968a47ae7b139e4a",
     "26c052f6c13954c6": "107d8682cc1a4ba0",
+    "627575edc3053dea": "08fd6277f81850a8",
+    "92930bf0c7b1e435": "d428744610bf4a13",
+    "f987d7c120c7cab5": "79f964862da555f4",
+    "fcff55dc68ca74ce": "6a80f69fb5ec9384",
 }
 DEFERRED = "88d7f48d93663021"
 TEMPORAL = "a962521ff114dbd7"
+
+
+# Approved input translations for the offline expansion, grouped by transform.
+EXTRA_DEFERRED = {
+    "02b3b55f6d9e741d": "1b8d432ea6a70bab",
+    "0c9e789a31b5806d": "e1be6fc3b19b6066",
+    "0d8d04152be13d23": "ebaae7564f49c0fd",
+    "1cf7314948c01920": "01e2f6ae2ce955bd",
+    "1eb211a364c3cb36": "da167d552569d6cd",
+    "3612630a4b8c8340": "d61551cdb6c358c6",
+    "3cedf437611e5166": "f38913b886fe333b",
+    "449b25bb9b00124a": "c034484148ef0fd9",
+    "483e0c58e2da6484": "3cc703086d07e3cf",
+    "4de012592b396928": "a2299daf3d63bc3b",
+    "5223fb843ffc10f6": "7c80299bd3c64440",
+    "5d2e3e3ccfabc61b": "b9afc5f8134d4624",
+    "752aa77310a55d24": "06c7b3bfe6b1b25a",
+    "7b5d430024781f8b": "344dce59008333da",
+    "8e8b24cd2c3adc36": "c8487ace33c336d0",
+    "91f03b4327cd56e9": "26bd047faa10e42a",
+    "92be47cdff27073d": "4b4bc973b459368d",
+    "aeece719945fa076": "a7bc1669d34d7633",
+    "dabffe664b0422b2": "3fabf7b12f0d8a94",
+    "ddc25bcb67fbe487": "cbc81474521c170a",
+    "e3969752136117b4": "4185b716b5dde93c",
+    "f531eeb22a10de0c": "5ef85ed2e455da66",
+    "fb8341f479d09c0a": "6e4e4d962b2e2dc0",
+}
+EXTRA_FORWARD = {
+    "05aee3738d12f9a6": "3b034f6f51e582e5",
+    "0ec8a0fa5e184525": "799573019f63ddfe",
+    "121ce9f3bf808680": "48cce31b55c5cded",
+    "1e9532f71674cc6f": "0becc51fd258ad88",
+    "21b8e88a14f3cddd": "bc80ff52063f0654",
+    "24699b66de138d7d": "feec51a97758b952",
+    "2be9b9ae18c61df3": "aacc00acdf7c18fa",
+    "2c199db912000007": "f3d94d0e257ef8e7",
+    "2da2960aa8af49a5": "81a1bb9e0fca333c",
+    "30bb9ff1239165c3": "2d51bf146bea519b",
+    "448eb75023bcdd64": "34878530b012fc1e",
+    "52e82d702676a142": "c32db45e1d407ea3",
+    "64b2e105893f7957": "73d62221963cbf1d",
+    "67b0c9f35cc41cef": "9bfefff8a1e633a8",
+    "6f81a3c385b06385": "ea19f4257bba3f2d",
+    "72daafc48311f12e": "591ab6530c72a2af",
+    "78407ac43f84f138": "fb8f19be6be0eec7",
+    "79c48e9271e0d021": "9cf3a65724bb30db",
+    "7e652bbcf81700c5": "865c67be21cf4614",
+    "7fa48d78680a43df": "dba087c6d23a2a07",
+    "8869d05d79897d9b": "ebdad61e7f741c5e",
+    "89e147e3d5c1c7b6": "c414acfeba1c462f",
+    "8ada3de5228949d5": "0bbee7492611264b",
+    "8b75b73df44e43ab": "3e4aa6a34a7578d3",
+    "91cfdc8ca04ef7a6": "7079f903c7b9c1fc",
+    "938f32241e72ff47": "22f2c770a32d2c75",
+    "9910617e18de306c": "2dd61b24ada0f2f0",
+    "996c04eebfc2b76d": "cdf935f4cd297472",
+    "999561bfaa6fb7a9": "2e717e8c337fd414",
+    "9d2140939b90f96c": "29d0c007919f9a36",
+    "9d2b8bfb5e508dea": "700d941b95a1e09d",
+    "a308a42aefb1f89a": "33cc46da0b6cf536",
+    "aa26247dcf763fa1": "dd38216c6f48be46",
+    "b09de2867532bb4c": "f5f5c3b07ccdc6d3",
+    "bba93839bca5544e": "5c89262706998473",
+    "bd87892a84b93a85": "10d6e2fbe40abd68",
+    "c681b47869222f43": "9c68823c77604dce",
+    "c695d8b6435d5e8f": "74b424cd6a3e3f1b",
+    "c94416280842b49d": "6022e7e6fd4ad128",
+    "c953d0fdf174c780": "f75435200006017a",
+    "d65c7ba41be4484e": "7bc64b76236a8caa",
+    "d6d03328e7bf4099": "17665e2ee0837281",
+    "d9add3f9997d9133": "1d4d5bf6f629b155",
+    "db904c5028896338": "56868e7d8e889207",
+    "e24582bb52a83e04": "458a61c819ce055a",
+    "e4428231ce43e616": "63e6221c85e356b4",
+    "ebfea7314ef872c8": "1e3634a791019ca4",
+    "edb80487bd3ffafc": "61365ad2702a313e",
+    "ee8dbf76da432296": "a0fd963c64a149ab",
+    "f0b62b263d02fc24": "492131d052e7b467",
+    "f67768000f2763b2": "e16a4333c554bfc6",
+    "f68b999ed97265f5": "b2d9646eecd78b1d",
+}
+EXTRA_THREE_MRT = {
+    "10f9da812b46b192": "4a7963f2f59fbaa2",
+    "21d81e8364887eab": "0472dda5693fa9c8",
+    "8d5ae7dde91e8ef1": "366bc691e1b1b5cd",
+    "a61f7fb79108e0f5": "7a68cf049725e682",
+    "a659d64c3f806c82": "f2b9e1ff5d8a128e",
+    "d553fb5218b7ef65": "21bcf9a97cc45a93",
+}
+EXTRA_GBUFFER = {
+    "2e75e61bd7b85342": "4b1eed31596d4527",
+    "31716a816784c897": "e64d2cfb86e012ca",
+    "89613ae44dd8047a": "a58a3ad3990e63c0",
+    "da789f64a650a111": "da7e996495e8c7e5",
+}
 
 
 def digest(text):
@@ -81,11 +194,11 @@ def geometric_normal(text, components, sign=""):
     return text
 
 
-def lighting(text, ultra, *, keep_probes=False, forward_probes=False):
+def lighting(text, ultra, *, keep_probes=False, forward_probes=False, indent="    "):
     # Use the existing empty-list branches, including their accumulator
     # initialization. Keep global environment, directional light and emission.
     lines = text.splitlines()
-    loops = [i for i, line in enumerate(lines) if line.rstrip() == "        do"]
+    loops = [i for i, line in enumerate(lines) if line.rstrip() == indent + "    do"]
     if len(loops) != 2:
         raise ValueError("Expected probe and light lists")
     if keep_probes:
@@ -98,9 +211,9 @@ def lighting(text, ultra, *, keep_probes=False, forward_probes=False):
         if any("samplerCube" in line for line in lines[loops[0]:end]):
             raise ValueError("Unexpected probe in local light loop")
     for i in reversed(loops):
-        start = max(j for j in range(i) if lines[j].startswith("    if ("))
-        end = lines.index("    }", i)
-        if lines[end + 1] != "    else":
+        start = max(j for j in range(i) if lines[j].startswith(indent + "if ("))
+        end = lines.index(indent + "}", i)
+        if lines[end + 1] != indent + "else":
             raise ValueError("Missing empty-list path")
         if ultra or any("samplerCube" in line for line in lines[i:end]):
             del lines[start:end + 2]
@@ -206,13 +319,12 @@ def collapse_cascades(text):
 
 
 def ultra_forward(text):
-    # Mode zero bypasses the optional mode 1 and 3/4 lighting branches.
-    # Keep both global environment maps and the directional shadow paths.
-    text = lighting(text, True)
+    # Keep local probes and character lighting modes. Drop only the light list.
+    text = lighting(text, True, forward_probes=True)
     mode = "floatBitsToInt(fp_c6.data[19].w)"
     if mode not in text:
         raise ValueError("Missing forward lighting selector")
-    return text.replace(mode, "0")
+    return text
 
 
 def ao_off(text):
@@ -327,6 +439,31 @@ def schedule_deferred(text):
     return text
 
 
+def deferred_shadows(lines, clusters, visibility):
+    for first, ref, end, x, y in reversed(clusters):
+        start = next(i for i, line in enumerate(lines) if f"temp_{first} = texture(" in line)
+        depth = next(i for i, line in enumerate(lines) if f"temp_{ref} = clamp(" in line)
+        lookup = lines[start].split(", vec2(")[0] + f", vec2(temp_{x}, temp_{y})).x;"
+        indent = " " * (len(lookup) - len(lookup.lstrip()))
+        compare = f"{indent}temp_{visibility} = temp_{first} >= temp_{ref} ? 1.0 : 0.0;"
+        lines[start:end] = [lookup, lines[depth], compare]
+    text = shadow_bias("\n".join(lines), "fp_c7.data[3].z")
+    return lighting(text, True, keep_probes=True)
+
+
+def deferred_four_cascades(text):
+    # Three 25-tap clusters and one 5-tap cluster. The selected visibility
+    # is the only value carried past the blend once local lights are off.
+    # Leave the original probe mask, box projection and IBL order intact.
+    clusters = [
+        (196, 222, 2280, 193, 195), (296, 322, 2493, 293, 295),
+        (386, 412, 2696, 383, 385), (476, 481, 2744, 475, 473),
+    ]
+    lines = text.splitlines()
+    lines[2747:2898] = ["    temp_571 = temp_279;"]
+    return deferred_shadows(lines, clusters, 279)
+
+
 def deferred(text):
     # (first sample, reference, last accumulation line, center x/y).
     # Keep cascade selection. Use only the selected map in transition bands.
@@ -339,15 +476,7 @@ def deferred(text):
     # Bypass the second cluster and its rotation state. temp_304 already
     # holds the selected cascade's visibility in [0, 1].
     lines[2950:3165] = ["    temp_672 = temp_304;"]
-    for first, ref, end, x, y in reversed(clusters):
-        start = next(i for i, line in enumerate(lines) if f"temp_{first} = texture(" in line)
-        depth = next(i for i, line in enumerate(lines) if f"temp_{ref} = clamp(" in line)
-        lookup = lines[start].split(", vec2(")[0] + f", vec2(temp_{x}, temp_{y})).x;"
-        indent = " " * (len(lookup) - len(lookup.lstrip()))
-        compare = f"{indent}temp_304 = temp_{first} >= temp_{ref} ? 1.0 : 0.0;"
-        lines[start:end] = [lookup, lines[depth], compare]
-    text = shadow_bias("\n".join(lines), "fp_c7.data[3].z")
-    text = lighting(text, True, keep_probes=True)
+    text = deferred_shadows(lines, clusters, 304)
     # Evaluate probes just after roughness squared is available. Otherwise
     # the directional BRDF stays live across the loop and raises GPR usage.
     start = text.index("    temp_1511 =")
@@ -485,7 +614,102 @@ def stock_overrides(folder):
             yield key, transform(text)
 
 
+def centered_deferred(text):
+    # Keep the cascade selector, transition blend and probe loop. Replace
+    # each integer tap count before its original normalization. Some maps
+    # have 25 taps throughout, others switch to five for distant cascades.
+    lines = text.splitlines()
+    taps = {}
+    pattern = re.compile(r" = texture\(sampler2D\(uvec2\(floatBitsToUint\("
+                         r"fp_c7\.data\[(3\]\.z|[45]\]\.[xz])\), 0u\)\), vec2\(")
+    for i, line in enumerate(lines):
+        match = pattern.search(line)
+        if match:
+            taps.setdefault(match[1], []).append(i)
+    if list(taps) not in (["3].z", "4].x", "4].z", "5].x"],
+                          ["3].z", "4].x", "4].z", "5].x", "5].z"]):
+        raise ValueError("Unexpected cascade handles")
+    clusters = []
+    for indices in taps.values():
+        # A second group of five belongs to the transition band.
+        if len(indices) in (10, 30):
+            clusters.append(indices[-5:])
+            indices = indices[:-5]
+        if len(indices) not in (5, 25):
+            raise ValueError("Unexpected deferred tap count")
+        clusters.append(indices)
+    for group in sorted(clusters, reverse=True):
+        start = group[0]
+        # The translator sometimes hoists one axis. Require an intact
+        # two-axis offset elsewhere in the same cluster.
+        centers = set()
+        for i in group:
+            coords = lines[i].split(", vec2(")[1]
+            pair = re.findall(r", temp_\d+, (temp_\d+)\)(?=, fma\(|\)\)\.x;)", coords)
+            if len(pair) == 2:
+                centers.add(tuple(pair))
+        if len(centers) != 1:
+            raise ValueError("Ambiguous cascade center")
+        x, y = centers.pop()
+        sample = lines[start].split()[0]
+        lines[start] = lines[start].split(", vec2(")[0] + f", vec2({x}, {y})).x;"
+        ref = next(i for i in range(group[-1] + 1, group[-1] + 6)
+                   if " = clamp(" in lines[i])
+        depth = lines[ref].split()[0]
+        branch = next(i for i in range(ref, ref + 32) if lines[i].strip().startswith("if ("))
+        tests = [i for i in range(ref, ref + 210) if f" >= {depth})" in lines[i]]
+        if len(tests) != len(group) - 1 or f" >= {depth};" not in lines[ref + 1]:
+            raise ValueError("Unexpected cascade depth comparisons")
+        last = tests[-1]
+        extra = int(lines[last - 1].endswith(" = undef;"))
+        target = lines[last - 1 - extra].split()[0]
+        if not lines[last - 1 - extra].endswith(" + 1;") or lines[last + 2].split()[0] != target:
+            raise ValueError("Unexpected final tap accumulator")
+        indent = lines[start][:len(lines[start]) - len(lines[start].lstrip())]
+        end = last + 4 + extra
+        if lines[end - 1].strip() != "}" or (extra and lines[last - 1] != lines[last + 3][4:]):
+            raise ValueError("Unexpected cascade merge")
+        lines[branch:end] = lines[last - extra:last] + [
+            f"{indent}{target} = {sample} >= {depth} ? {len(group)} : 0;"
+        ]
+        for i in group[1:]:
+            lines[i] = lines[i].split(" = ")[0] + f" = {sample};"
+    text = shadow_bias("\n".join(lines), "fp_c7.data[3].z")
+    return lighting(text, True, keep_probes=True, indent="        " if "        do" not in lines else "    ")
+
+
+def normal_variant(text):
+    # Match XYZ in the denominator of the octahedral projection.
+    matches = re.findall(r"1\.0 / \(abs\(temp_(\d+)\) \+ \(abs\(temp_(\d+)\) \+ abs\(temp_(\d+)\)\)\)", text)
+    if "out vec4 out_attr4;" not in text or len(matches) != 1 or "gl_FrontFacing" in text:
+        raise ValueError("Unexpected octahedral projection")
+    z, x, y = matches[0]
+    if not all(re.search(rf"^    temp_{v} = (?:fma\(|temp_\d+ \* temp_\d+;)", text, re.M)
+               for v in (x, y, z)):
+        raise ValueError("Expected tangent basis")
+    return geometric_normal(text, (x, y, z))
+
+
+def extra_variants(folder):
+    for table, transform, option in (
+        (EXTRA_DEFERRED, centered_deferred, "spcf:ultra"),
+        (EXTRA_FORWARD, lambda t: ultra_forward(forward(t)), "spcf:ultra"),
+        (EXTRA_THREE_MRT, lambda t: collapse_cascades(ultra_forward(three_mrt(t))), "spcf:ultra"),
+        (EXTRA_GBUFFER, normal_variant, "gbuf:fast"),
+    ):
+        for key, expected in table.items():
+            text = source(folder, key, expected)
+            if text is None:
+                continue
+            result = clean(transform(text))
+            outputs = r"out_attr\d+(?:\.\w+)? ="
+            if sorted(re.findall(outputs, text)) != sorted(re.findall(outputs, result)):
+                raise ValueError(f"Changed output writes for {key}")
+            yield option, key, result
+
+
 def variants(folder):
+    yield from extra_variants(folder)
     diffuse = "c683452aca957fc6"
     specular = "8f207704e19fce85"
     diffuse_text = source(folder, diffuse, "f53748e3b6d22b10")
@@ -500,7 +724,21 @@ def variants(folder):
         sign = "temp_20 * " if key == "4f9a3232e4e9a83c" else ""
         text = source(folder, key, expected)
         if text is not None:
+            if key == "cfab9b4d4164ed12":
+                # Both octahedral fold signs are overwritten before use on
+                # negative Z. Drop their dead tangent-space dependencies.
+                text = text.replace("temp_73 = temp_54;", "temp_73 = 0.0;")
+                text = text.replace("temp_74 = temp_61;", "temp_74 = 0.0;")
             yield "gbuf:fast", key, geometric_normal(text, components, sign)
+    # Like 5a58439ca7b47135, all four centered presets share the same
+    # forward taps. Only Ultra drops the probe and local light loops.
+    key = "d3ed7186284839cb"
+    text = source(folder, key, "09723651653b3838")
+    if text is not None:
+        text = forward(text)
+        for preset in ("fast", "sharp", "perf", "perf2"):
+            yield "spcf:" + preset, key, text
+        yield "spcf:ultra", key, ultra_forward(text)
     for key, expected in FORWARD.items():
         text = source(folder, key, expected)
         if text is None:
@@ -523,10 +761,14 @@ def variants(folder):
         text = source(folder, key, expected)
         if text is None:
             continue
-        if key == "4ec5340bf6475aa3":
+        if key in ("4ec5340bf6475aa3", "f1e07186714124c0"):
             # Inline the hoisted X offset of the fifth character tap.
             text = text.replace("vec2(temp_333, fma(temp_255,",
                                 "vec2(fma(temp_251, fp_c16.data[4].x, temp_331), fma(temp_255,")
+        elif key == "e11d687b5044e60a":
+            # This translation hoists Y instead of X.
+            text = text.replace("temp_333), temp_337)).x;",
+                                "temp_333), fma(temp_257, fp_c16.data[4].x, temp_334))).x;")
         yield "spcf:ultra", key, ultra_forward(forward(text))
     for key, expected in THREE_MRT.items():
         text = source(folder, key, expected)
@@ -555,6 +797,7 @@ def variants(folder):
     for option, key, expected, transform in (
         ("temporal:off", TEMPORAL, "f1fedb0fd2e15baf", temporal_off),
         ("ao:off", "b6726be4afc44691", "f5559948917c5d2f", ao_off),
+        ("spcf:ultra", "8ccdb928dc490123", "d9b80918cffe6b3c", deferred_four_cascades),
         ("spcf:ultra", DEFERRED, "86977950d47bc601", deferred),
     ):
         text = source(folder, key, expected)
@@ -566,27 +809,49 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("glsl", type=Path)
     parser.add_argument("--out", type=Path, default=PROFILE / "custom_shaders")
+    parser.add_argument("--delta-only", action="store_true",
+                        help="Generate only the offline expansion and print original/target TSV")
     args = parser.parse_args()
     out = args.out
     # A source change also requires updating the replacement keys in the
     # profile and reviewing any register caps before rebuilding the pack.
-    rules = set()
+    rules = []
     for patch in (PROFILE / "patches").glob("*.ini"):
         for line in patch.read_text(encoding="utf-8").splitlines():
             if line.startswith("shader_swap = "):
-                rules.add(tuple(line.split()[2:5]))
+                rules.append(tuple(line.split()[2:5]))
+    if len(rules) >= 384:  # O2N_SHADER_SWAP_MAX, leave room for local rules.
+        raise ValueError("Shader swap table has no headroom")
+    perf2 = {key for option, key, _ in rules if option == "@spcf:perf2"}
+    ultra = {key for option, key, _ in rules if option == "@spcf:ultra"}
+    if perf2 - ultra:
+        raise ValueError(f"Missing spcf:ultra swaps for {sorted(perf2 - ultra)}")
     replacements = {}
-    for option, key, text in variants(args.glsl):
-        text = clean(text)
+    generate = extra_variants if args.delta_only else variants
+    pairs = []
+    for option, key, text in generate(args.glsl):
+        if not args.delta_only:
+            text = clean(text)
         dest = digest(text)
         if ("@" + option, key, dest) not in rules:
             raise ValueError(f"Missing swap for {option} {key} {dest}")
         replacements[dest] = text
-    replacements.update(stock_overrides(args.glsl))
+        if args.delta_only:
+            pairs.append((key, dest))
+    if args.delta_only:
+        expected = len(EXTRA_DEFERRED) + len(EXTRA_FORWARD) + len(EXTRA_THREE_MRT) + len(EXTRA_GBUFFER)
+        if len(pairs) != expected:
+            raise ValueError("Incomplete shader delta")
+    else:
+        replacements.update(stock_overrides(args.glsl))
     out.mkdir(parents=True, exist_ok=True)
     for dest, text in replacements.items():
         (out / (dest + ".glsl")).write_bytes(text.encode())
-    print(f"Prepared {len(replacements)} local shaders")
+    if args.delta_only:
+        for key, dest in pairs:
+            print(key, dest, sep="\t")
+    else:
+        print(f"Prepared {len(replacements)} local shaders")
 
 
 if __name__ == "__main__":

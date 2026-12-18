@@ -194,6 +194,16 @@ int main(void)
 {
     check_paths();
     assert(!make_dir(ROOT) && !make_dir(GAMES) && !make_dir(GAME));
+    static O2nGameInfo gi;
+    write_file(MAIN, "shader_memory_compact = on\ntitle_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.shader_memory_compact && !gi.mem_bad_line);
+    write_file(MAIN, "shader_memory_compact = bad\ntitle_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.shader_memory_compact && gi.mem_bad_line == 1);
+    write_file(MAIN, "zram_store_mib = 64\ntitle_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.zram_store_mib == 64 && !gi.mem_bad_line);
+    write_file(MAIN, "zram_store_mib = 65\ntitle_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.zram_store_mib == 32 && gi.mem_bad_line == 1);
+    assert(!remove(MAIN));
     check_merge();
     check_modes();
     check_cleanup();

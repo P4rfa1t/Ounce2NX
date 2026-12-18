@@ -156,8 +156,8 @@ extents. A complete block-prefix write qualifies only when each nonempty
 row names a known GPU or CPU pool range. The resolver runs when a shader
 binds bank 24. Other clients use the default `off`.
 
-`bc5_block_views = on` allows a single-level 2D BC5 surface to be used as
-an RGBA32_UINT render or copy view. Each integer texel addresses one
+`bc5_block_views = on` allows a single-level 2D BC4 or BC5 UNORM surface to be used
+as an RGBA16_UINT or RGBA32_UINT render or copy view, respectively. Each integer texel addresses one
 complete 4×4 compressed block. The default is `off`.
 
 `tiled-uploads.txt` lists compute shaders using the raw copy-batch ABI.
@@ -168,6 +168,17 @@ ambiguous texture aliases keep their original bytes.
 With `memory = lazy`, the following profile keys are copied to `game.ini`.
 Both experimental switches default to `off`.
 
+- `shader_memory_compact = on | off` defaults to off. It compresses raw shader
+  prefetch entries in RAM, starts code storage at 512 KiB and uses the small
+  queue scratch allocation. Larger graphics shaders on the main queue request
+  a separate work area on demand. Compute uses the existing dispatch tiers.
+  If allocation fails the affected draw is skipped and logged. Disable this
+  option to restore the pack-sized queue at startup. No SD pack change is needed.
+- `zram_store_mib = 32 | 64` sets the lazy heap compression store limit (default 32 MiB).
+  Pages are backed as chunks compress. With early packing and hot backoff enabled,
+  the direct heap may also hold up to four chunks (256 KiB maximum) in the unused
+  tail for failed restore mappings. This leaves the physical mapping reserve and SD
+  swap sizes unchanged.
 - `memory_pack_early = on | off` starts background LZ4 packing of cold
   `MapPhysicalMemory` chunks below 2048 MiB free. The supervisor samples
   at most once per 500 ms. Urgent reclaim and pending card reads take

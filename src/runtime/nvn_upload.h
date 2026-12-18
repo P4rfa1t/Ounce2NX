@@ -31,3 +31,31 @@ static inline bool o2n_upload_tiled_copy(const O2nUploadRecord *r, uint32_t byte
     return bytes && bytes <= O2N_UPLOAD_MAX_BYTES && !(r->flags & 2u) &&
            r->src && !((r->src | r->dst | bytes) & (O2N_UPLOAD_SECTORS - 1u));
 }
+
+typedef struct {
+    uint32_t slot, serial;
+    uint64_t offset, length;
+} O2nUploadSpan;
+
+static inline bool o2n_upload_alias(uint64_t addr, uint64_t bytes, uint64_t base,
+                                    uint64_t size, uint64_t *off)
+{
+    if (!base || addr < base || !bytes || bytes > size || addr - base > size - bytes) {
+        return false;
+    }
+    *off = addr - base;
+    return true;
+}
+
+static inline bool o2n_upload_overlap(O2nUploadSpan a, O2nUploadSpan b)
+{
+    return a.slot == b.slot && a.serial == b.serial &&
+           a.offset < b.offset + b.length && b.offset < a.offset + a.length;
+}
+
+static inline bool o2n_upload_owner(O2nUploadSpan r, O2nUploadSpan image, bool tiled)
+{
+    return tiled && r.slot == image.slot && r.serial == image.serial &&
+           r.length <= image.length && r.offset >= image.offset &&
+           r.offset - image.offset <= image.length - r.length;
+}

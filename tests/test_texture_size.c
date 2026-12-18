@@ -16,11 +16,12 @@ static uint32_t bc_blocks(uint32_t pixels, uint32_t level)
 }
 
 static void check_npot_tail(uint32_t w, uint32_t h, uint32_t bytes_per_block, uint32_t cut,
+                            uint32_t levels,
                             uint64_t expected_lead, uint64_t expected_tail)
 {
     uint64_t lead = 0, full = 0, tail = 0;
     uint32_t cut_tile_h = o2n_bl_level_tile_h(4, bc_blocks(h, cut));
-    for (uint32_t level = 0; level < 13; level++) {
+    for (uint32_t level = 0; level < levels; level++) {
         uint32_t width_bytes = bc_blocks(w, level) * bytes_per_block;
         uint32_t rows = bc_blocks(h, level);
         uint32_t tile_h = o2n_bl_level_tile_h(4, rows);
@@ -43,14 +44,20 @@ static void check_npot_tail(uint32_t w, uint32_t h, uint32_t bytes_per_block, ui
 
 int main(int argc, char **argv)
 {
-    check_npot_tail(5150, 4840, 16, 1, 26378240, 9486336);
-    check_npot_tail(5150, 4840, 16, 2, 32972800, 2891776);
-    check_npot_tail(5150, 4840, 16, 5, 35807232, 57344);
-    check_npot_tail(5196, 2776, 16, 1, 15974400, 5804544);
-    check_npot_tail(5196, 2776, 16, 2, 19980288, 1798656);
-    check_npot_tail(5196, 2776, 16, 5, 21745664, 33280);
-    check_npot_tail(5150, 4840, 8, 1, 13189120, 4790784);
-    check_npot_tail(5196, 2776, 8, 1, 8011776, 2923008);
+    /* These chain totals also match the storage reported by the runtime.
+       That does not independently verify the source assets' layout. */
+    check_npot_tail(6544, 8048, 16, 5, 13, 71483392, 74752);
+    check_npot_tail(2904, 4088, 16, 4, 12, 15851520, 67584);
+    assert(o2n_texture_mip_cut(6544, 8048, 13, 256) == 0);
+    assert(o2n_texture_mip_cut(2904, 4088, 12, 256) == 0);
+    check_npot_tail(5150, 4840, 16, 1, 13, 26378240, 9486336);
+    check_npot_tail(5150, 4840, 16, 2, 13, 32972800, 2891776);
+    check_npot_tail(5150, 4840, 16, 5, 13, 35807232, 57344);
+    check_npot_tail(5196, 2776, 16, 1, 13, 15974400, 5804544);
+    check_npot_tail(5196, 2776, 16, 2, 13, 19980288, 1798656);
+    check_npot_tail(5196, 2776, 16, 5, 13, 21745664, 33280);
+    check_npot_tail(5150, 4840, 8, 1, 13, 13189120, 4790784);
+    check_npot_tail(5196, 2776, 8, 1, 13, 8011776, 2923008);
     /* 160x151 BC7 rounds to 40x38 blocks. A separately chosen 4-GOB
        height and the inherited 8-GOB height use equal total bytes. */
     assert(o2n_bl_size(640, 38, 2) == 40960 && o2n_bl_size(640, 38, 3) == 40960);

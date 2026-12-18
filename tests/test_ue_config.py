@@ -130,11 +130,26 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cfg.validate("r.streaming.boost", value)
 
+    def test_balanced_profile(self):
+        self.make()
+        values = {"r.CapsuleShadowsFullResolution": "0", "r.TranslucencyLightingVolumeDim": "24",
+                  "r.StaticMeshLODDistanceScale": "1.15"}
+        cfg.patch(self.src, self.dest, {PROFILE: {"Handheld DeviceProfile": values}}, self.key)
+        raw = cfg.read_pak(self.dest, None, self.key)[1][PROFILE].raw
+        for name, value in values.items():
+            self.assertIn(f"+CVars={name}={value}\n".encode(), raw)
+        for value in ("0.5", "2.0"):
+            cfg.validate("r.staticmeshloddistancescale", value)
+        for value in ("0.499", "2.001", "nan", "1.15\nfoo=1"):
+            with self.assertRaises(ValueError):
+                cfg.validate("r.staticmeshloddistancescale", value)
+
     def test_graphics_limits(self):
         for key, lo, hi in (
             ("r.DynamicRes.OperationMode", 0, 2),
             ("r.DynamicRes.MinScreenPercentage", 1, 100),
             ("r.DynamicRes.MaxScreenPercentage", 1, 100),
+            ("r.CapsuleShadowsFullResolution", 0, 1),
             ("r.TranslucencyLightingVolumeDim", 16, 64),
             ("sg.AntiAliasingQuality", 0, 3),
             ("r.PostProcessAAQuality", 0, 6),

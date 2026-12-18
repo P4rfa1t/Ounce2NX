@@ -1352,6 +1352,20 @@ static bool pkg_mapped(const PkgTrack *e)
     return true;
 }
 
+const char *o2n_nvn_unflushed(uint32_t slot, const NvnTexHost *t)
+{
+    for (uint32_t i = pkg_count(); i; i--) {
+        PkgTrack *e = pkg_entry(i - 1);
+        if (e && e->tex_slot == slot && e->pool_slot == t->pool &&
+            e->pool_serial == t->pool_serial && e->off == (uint64_t)t->poff && e->cpu) {
+            uint32_t s = __atomic_load_n(&e->state, __ATOMIC_RELAXED);
+            return (s & PKG_CHANGED) && !(s & (PKG_FLUSHED | PKG_COPIED | PKG_TEX_WRITE))
+                       ? "yes" : "not observed";
+        }
+    }
+    return "unknown";
+}
+
 static void pkg_summary(const char *why)
 {
     uint32_t n = pkg_count();
@@ -1369,18 +1383,26 @@ static void pkg_summary(const char *why)
         fl += !!(s & PKG_FLUSHED);
         cp += !!(s & PKG_COPIED);
         tw += !!(s & PKG_TEX_WRITE);
-        /* In a CPU-visible pool, data present at nvnTextureInitialize is
-           converted from the Switch 2's tiling there (raw_init), and what a
-           flush covers at the flush (raw_flush); a change without either is
-           drawn unconverted. */
+        /* This tracks writes, not the outcome of a later sampled bind. */
         unconv += e->cpu && (s & PKG_CHANGED) &&
                   !(s & (PKG_FLUSHED | PKG_COPIED | PKG_TEX_WRITE));
     }
     static bool unconv_said;
     if (unconv && !__atomic_exchange_n(&unconv_said, true, __ATOMIC_RELAXED)) {
-        O2N_ERR("NVN: %u packaged texture(s) in a CPU-visible pool changed after "
-                "nvnTextureInitialize without a flush: the new data is drawn in the Switch 2's "
-                "tiling, not converted",
+        for (uint32_t i = 0, logged = 0; i < n && logged < 16; i++) {
+            PkgTrack *e = pkg_entry(i);
+            if (!e || !e->cpu) {
+                continue;
+            }
+            uint32_t state = __atomic_load_n(&e->state, __ATOMIC_RELAXED);
+            if ((state & PKG_CHANGED) && !(state & (PKG_FLUSHED | PKG_COPIED | PKG_TEX_WRITE))) {
+                O2N_INFO("NVN: unflushed slot=%u pool=%u/%u+%lx bytes=%lu", e->tex_slot,
+                         e->pool_slot, e->pool_serial, (unsigned long)e->off, (unsigned long)e->size);
+                logged++;
+            }
+        }
+        O2N_INFO("NVN: %u watched CPU-visible textures changed after init without a flush "
+                 "(before accounting for bind conversion)",
                 unconv);
     }
     O2N_INFO("NVN: watched textures (%s): %u made, %u tracked; empty at init %u; registered "
@@ -2084,6 +2106,7 @@ static void raw_init(const NvnTex *t, uint64_t skip)
     {
         NvnTexHost *h = nvn_tex_host(t->slot);
         if (h) {
+            __atomic_store_n(&h->init_swap, again ? 2 : swapped, __ATOMIC_RELAXED);
             __atomic_store_n(&h->raw, NVN_RAW_INIT, __ATOMIC_RELAXED);
         }
     }
@@ -2306,7 +2329,13 @@ bool o2n_nvn_raw_bound(uint32_t slot, NvnTexHost *t, uint64_t n)
                 __atomic_store_n(&t->raw, NVN_RAW_INIT, __ATOMIC_RELAXED);
             } else {
                 bool had = e->bound;
+                uint64_t before = g_raw_bind_now, after = g_raw_bind_then;
                 done = raw_gob_pass(e, s);
+                if (done && first && n < 120 && g_raw_bind_n < 64) {
+                    O2N_INFO("NVN: bind slot=%u fmt=%x byte edge proxy=%lu/%lu", slot, t->format,
+                             (unsigned long)(g_raw_bind_now - before),
+                             (unsigned long)(g_raw_bind_then - after));
+                }
                 e->whole -= e->whole != 0;
                 e->probe = probe;
                 if (done) {
@@ -4149,10 +4178,16 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
         uint32_t retries;
         o2n_gpu_forecast(b->size);
         uint64_t addr = (uintptr_t)b->mem;
-        uint32_t rc = o2n_zram_prepare_pool(addr, b->size, pool_restore_wait, &retries);
+        O2nPoolStats stats = {0};
+        uint32_t rc = o2n_zram_prepare_pool(addr, b->size, pool_restore_wait, &retries, &stats);
         if (rc || retries) {
-            O2N_INFO("NVN: pool restore at 0x%lx size 0x%lx flags 0x%x: %u retries, rc 0x%x",
-                     (unsigned long)addr, (unsigned long)b->size, b->flags, retries, rc);
+            O2N_INFO("NVN: pool restore at 0x%lx size 0x%lx flags 0x%x: %u retries, rc 0x%x "
+                     "owner=%u info=%u reserve=%u card=%u pause=%u threads=%u restore=%u",
+                     (unsigned long)addr, (unsigned long)b->size, b->flags, retries, rc,
+                     stats.failures[O2N_POOL_OWNER], stats.failures[O2N_POOL_INFO],
+                     stats.failures[O2N_POOL_RESERVE], stats.failures[O2N_POOL_CARD],
+                     stats.failures[O2N_POOL_PAUSE], stats.failures[O2N_POOL_THREADS],
+                     stats.failures[O2N_POOL_RESTORE]);
         }
         if (rc) {
             return false;

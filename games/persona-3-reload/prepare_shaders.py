@@ -273,17 +273,23 @@ def irradiance(p, captures):
 
 
 def ao_fast(source):
-    # Drop the last two directions and renormalize the four surviving terms.
-    line = source[390]
-    direction = "fma((-(max("
-    terms = line.split(direction)
-    if len(terms) != 7:
-        raise ValueError("Expected six AO directions")
-    prefix = direction.join(terms[:5])
-    return (source[:288] + source[299:301] + source[302:314] + source[322:325]
-            + source[326:329] + source[332:337] + [source[338]] + source[341:349]
-            + source[350:390] + ["    // Four directions, two radii per direction. Keep the normal-aware resolve.",
-                                 prefix + "9.99999975E-05)))) * 0.24999375;"] + source[391:])
+    # Rotate the translated noise vector by quarter turns before applying
+    # the projection's separate X/Y scales. Sample one intermediate radius.
+    lines = source[:288] + [source[i] for i in (312, 313, 322, 328)]
+    lines.append("    precise float visibility = 0.0001;")
+    for dx, dy in ((52, 50), (49, -51), (-52, -50), (-49, 51)):
+        for result, axis, origin in ((67, dx, 47), (68, dy, 48)):
+            radius = "0.625" if axis > 0 else "-0.625"
+            lines.append(f"    temp_{result} = fma(temp_{abs(axis)}, {radius}, temp_{origin});")
+        lines.extend([source[306], *source[350:354]])
+        lines.extend([
+            "    temp_119 = 1.0 - clamp(fma(temp_93, temp_117, fma(temp_78, temp_118,",
+            "        temp_87 * temp_116)) / fma(temp_117, temp_117, fma(temp_118, temp_118,",
+            "        temp_116 * temp_116)), 0.0, 1.0);",
+            "    visibility = fma(temp_119, temp_119, visibility);",
+        ])
+    return (lines + source[358:361] + source[385:390]
+            + ["    temp_155 = visibility * 0.24999375;"] + source[391:])
 
 
 def ao_off(source):
@@ -421,8 +427,12 @@ def subsurface_alpha(p):
     p.add(1, '}')
 
 
-def finish_diffuse(p):
-    p.add(1, statement('if ({} == 7)', 25), '{')
+def finish_diffuse(p, *, skip_black=False):
+    # Non-coat BRDF has zero bias as well when the specular RGB is black.
+    guard = "temp_25 == 7"
+    if skip_black:
+        guard += " || (temp_84 && temp_128 == 0.0 && temp_129 == 0.0 && temp_130 == 0.0)"
+    p.add(1, f"if ({guard})", "{")
     p.add(2, statement('out_attr0 = vec4({}, {}, {}, intBitsToFloat({}));', 371, 372, 373, 374))
     p.keep((2240, 2242, 1))
     p.add(1, '{')
@@ -657,10 +667,81 @@ def capture_fast(source):
     return p.finish()
 
 
+def optimize_sky(lines, captures):
+    # Cube lookup uses component ratios at explicit LOD. Avoid a second
+    # normalization of the same direction for both sky probes.
+    scales = (663, 874) if captures else (541, 670)
+    for scale in scales:
+        lines = [line.replace(f" * temp_{scale};", ";") for line in lines
+                 if not line.strip().startswith(f"temp_{scale} = 1.0 / max(abs(")]
+    return lines
+
+
+def directional_filter(source):
+    # Luma is linear. Project the two RGB differences, retaining all six
+    # samples, the epsilon, UV clamps and the original sharpening weights.
+    lines = source.copy()
+    for index, high, low in ((23, 16, 12), (24, 20, 8)):
+        lines[index + 74] = statement(
+            "    {} = fma({} - {}, 0.0722, fma({} - {}, 0.2126, ({} - {}) * 0.7152));",
+            index, high + 2, low + 2, high, low, high + 1, low + 1)
+    return lines
+
+
+def material_filter(source):
+    # The integer material ID differs from 20 by at least one on a mismatch.
+    lines = source.copy()
+    lines[117] = lines[117].replace("abs(float(floatBitsToUint(temp_6)) + -20.0) > 9.99999975E-06",
+                                    "floatBitsToUint(temp_6) != 20u")
+    return lines
+
+
+def split_contact(source):
+    # Two taps defer the quarter-width bias to the next instruction.
+    lines = source.copy()
+    for setup, start, end, length in ((2635, 2637, 2826, 486), (2047, 2053, 2238, 187)):
+        if (sum("textureLod(" in line for line in lines[start:end]) != 10
+                or lines[end] != "            }"):
+            raise ValueError("Expected eight contact taps and two hit tests")
+        lines[setup] = f"            temp_{length} = 0;"
+        del lines[start:end + 1]
+    return fold_contact_tests(lines)
+
+
+def reflection_patch(source, shifts, captures):
+    # Native translations already contain shifted IDs and the load helper.
+    # Map their arithmetic back to the spans used by the storage-buffer version.
+    if "int LoadMultiNative(int a0, int a1);" not in source:
+        return Patch(source, shifts)
+    p = Patch(source)
+    if captures:
+        spans = ((852, 1092, 160), (1092, 1096, 184), (1097, 1181, 213),
+                 (1181, 1338, 268), (1353, 2242, 319))
+        loads = (1097, 1098, 1099, 1184, 1187, 1188, 1227, 1228, 1230)
+    else:
+        spans = ((655, 932, 160), (932, 935, 176), (935, 937, 184),
+                 (937, 1032, 213), (1032, 1047, 252), (1047, 1171, 266),
+                 (1171, 1172, 290), (1172, 1173, 305), (1174, 1743, 318))
+        loads = (936, 939, 940, 941, 1046, 1069, 1070, 1072, 1174, 1178, 1181)
+    for first, end, delta in spans:
+        p.lines[first:end] = source[first + delta:end + delta]
+    # Restore operands for the per-channel coefficient scheduler.
+    for index in loads:
+        p.lines[index] = re.sub(r"intBitsToFloat\(temp_\d+\)", "@", p.lines[index])
+    return p
+
+
 def environment_lite(source):
-    p = Patch(source, ((0, 1), (173, 17), (176, 25), (178, 54),
-                       (245, 93), (255, 107), (310, 131), (311, 146), (313, 159)))
-    p.keep(655, (658, 718), (720, 797), (799, 885))
+    p = reflection_patch(source, ((0, 1), (173, 17), (176, 25), (178, 54),
+                       (245, 93), (255, 107), (310, 131), (311, 146), (313, 159)), False)
+    # Unlit writes zero to all channels, including the subsurface mask.
+    p.keep((659, 692))
+    p.add(1, 'if (temp_28 == 0)', '{')
+    p.add(2, 'out_attr0 = vec4(0.0);', 'return;')
+    p.add(1, '}')
+    p.keep((692, 718), (720, 788))
+    p.add(1, 'temp_83 = true;')
+    p.keep((789, 797), (799, 885))
     p.add(1, 'precise float captureR = 0.0;')
     p.add(1, 'precise float captureG = 0.0;')
     p.add(1, 'precise float captureB = 0.0;')
@@ -706,7 +787,9 @@ def environment_lite(source):
     p.bind(1070, 2, 361, 321, 320, 318, 319, 355, 354, 352, 353)
     p.keep(1073)
     p.add(2, coefficient(p, 'B', False, 361, 355, 354, 352, 353, 321, 320, 318, 319))
-    p.keep((1074, 1084), (1087, 1121), (1122, 1129), (1131, 1145), (1148, 1158), (1159, 1171))
+    p.keep((1074, 1084), (1087, 1121), (1122, 1129), (1131, 1134))
+    p.add(1, 'if (temp_28 != 7)', '{')
+    p.keep(1149, (1151, 1158), (1159, 1171))
     p.add(4, irradiance(p, False))
     p.add(3, '}')
     p.keep(1186, 1189, (1193, 1213))
@@ -760,12 +843,12 @@ def environment_lite(source):
     p.add(5, statement('{} = stationary ? {} * sky.x : 0.0;', 665, 655))
     p.add(5, statement('{} = stationary ? {} * sky.y : 0.0;', 666, 655))
     p.add(5, statement('{} = stationary ? {} * sky.z : 0.0;', 667, 655))
-    p.keep((1711, 1743))
-    return p.finish()
+    p.keep((1711, 1733), (1734, 1743))
+    return optimize_sky(p.finish(), False)
 
 
 def capture_lite(source):
-    p = Patch(source, ((0, 1), (152, 25), (156, 54), (220, 109), (298, 133), (304, 160)))
+    p = reflection_patch(source, ((0, 1), (152, 25), (156, 54), (220, 109), (298, 133), (304, 160)), True)
     p.keep(852, 854, (861, 866), (884, 886))
     p.add(1, statement('if ({} == 0)', 25), '{')
     p.add(2, 'out_attr0 = vec4(0.0);')
@@ -799,7 +882,7 @@ def capture_lite(source):
     subsurface_alpha(p)
     p.keep((1282, 1287), (1291, 1294))
     p.add(1, '// With skylight, stop after captures cover most of the surface and specular weight.')
-    finish_diffuse(p)
+    finish_diffuse(p, skip_black=True)
     p.keep((1321, 1326, -1), (1327, 1338, -1))
     p.add(3, irradiance(p, True))
     p.add(2, '}')
@@ -812,7 +895,7 @@ def capture_lite(source):
     p.add(2, statement('{} = {} ? {} : fma({}, {}, {});', 526, 84, 510, 41, 394, 510))
     p.keep((1447, 1462, -1), (1465, 1470, -1), (1475, 1476, -1), (1479, 1484, -1))
     p.keep((1486, 1487, -1), (1489, 1491, -1))
-    p.add(4, statement('{} = {} < 0.00100000005 || (allowSkyTail && {} < 0.5 && {} < 0.5);', 562, 536, 541, 536))
+    p.add(4, statement('{} = {} < 0.00100000005 || (allowSkyTail && {} < 0.625 && {} < 0.625);', 562, 536, 541, 536))
     p.keep((1493, 1504, -1), (1507, 1511, -1))
     p.add(5, statement('if ({} >= 0.0)', 574), '{')
     p.add(0, '')
@@ -851,7 +934,8 @@ def capture_lite(source):
     p.add(2, statement('{} = {} ? {} : fma({}, -{}, {});', 489, 84, 392, 41, 392, 392))
     p.bind(1855, 2, replace={736: 'temp_737', 720: 'temp_721', 716: 'temp_718', 521: 'temp_489'})
     p.add(2, statement('{} = {} ? {} : fma({}, -{}, {});', 492, 84, 393, 41, 393, 393))
-    p.keep((1857, 1858, -1), (1374, 1376, -1))
+    p.keep((1857, 1858, -1))
+    p.add(2, 'if (temp_84 || temp_41 == 0.0)', '{')
     p.bind(1861, 3, replace={523: 'temp_743'})
     p.bind(1861, 3, replace={523: 'temp_744', 736: 'temp_737', 129: 'temp_128'})
     p.bind(1863, 3, replace={733: 'temp_745'})
@@ -867,7 +951,7 @@ def capture_lite(source):
                        738, 130, 624, 750, 749, 751))
     p.keep((1879, 1882, -1), (1884, 1885, -1), (1887, 1899, -1), (1904, 1909, -1))
     p.keep((1910, 1911, -1), (1913, 1922, -1))
-    p.add(5, statement('{} = {} < 0.00100000005 || (allowSkyTail && {} < 0.5 && {} < 0.5);', 790, 766, 773, 766))
+    p.add(5, statement('{} = {} < 0.00100000005 || (allowSkyTail && {} < 0.625 && {} < 0.625);', 790, 766, 773, 766))
     p.keep((1926, 1938, -1), (1944, 1949, -1))
     p.add(6, statement('if ({} >= 0.0)', 805), '{')
     p.add(0, '')
@@ -883,7 +967,75 @@ def capture_lite(source):
     p.add(3, statement('{} = fma(fma({}, {}, {} * {}), fp_c4.data[135].y, baseG);', 744, 936, 933, 847, 930))
     p.add(3, statement('{} = fma(fma({}, {}, {} * {}), fp_c4.data[135].y, baseB);', 745, 936, 934, 847, 931))
     p.keep((2223, 2231, -1), (2233, 2242))
-    return p.finish()
+    return optimize_sky(p.finish(), True)
+
+
+def fold_contact_tests(lines):
+    """Fuse runs of six or more tests while their predicate stays constant."""
+    i = 0
+    result = []
+    while i < len(lines):
+        m = re.fullmatch(r"( +)if \(!?(temp_\d+)\)", lines[i])
+        if not m:
+            result.append(lines[i])
+            i += 1
+            continue
+        pad, flag = m.groups()
+        j = end = i
+        count = 0
+        while j < len(lines):
+            if lines[j] in (pad + f"if ({flag})", pad + f"if (!{flag})"):
+                j = lines.index(pad + "}", j) + 1
+                end = j
+                count += 1
+            elif lines[j].startswith(pad + "temp_") and " = " in lines[j]:
+                j += 1
+            else:
+                break
+        if count >= 6 and not any(line.strip().startswith(flag + " = ") for line in lines[i:end]):
+            result.extend(fuse(lines, i, end))
+            i = end
+        else:
+            result.append(lines[i])
+            i += 1
+    return result
+
+
+def contact_variant(source):
+    """Take both zero-length paths, including their projected-mask setup."""
+    lines = source.copy()
+    taps = [i for i, line in enumerate(lines)
+            if "textureLod(" in line and "vec2(fma(" in line and "0.25" in line]
+    if len(taps) != 16:
+        raise ValueError("Expected two eight-tap contact rays")
+    for first in (8, 0):
+        start = next(i for i in range(taps[first], -1, -1)
+                     if lines[i].lstrip().startswith("if "))
+        indent = lines[start].split("if ")[0]
+        end = lines.index(indent + "}", start)
+        if lines[start + 1] != indent + "{" or taps[first + 7] >= end:
+            raise ValueError("Unexpected contact ray scope")
+
+        # Some variants materialize the predicate before a complementary
+        # no-hit block. Zero its input so that block still runs.
+        for index in range(start - 1, start - 24, -1):
+            match = re.fullmatch(indent + r"(temp_\d+) = temp_\d+ \? .+ : (0x3F000000|0\.5);",
+                                 lines[index])
+            if match:
+                break
+        else:
+            raise ValueError("Unexpected contact length")
+        zero = "0" if match[2] == "0x3F000000" else "0.0"
+        lines[index] = f"{indent}{match[1]} = {zero};"
+        del lines[start:end + 1]
+
+    # The xzw fetch already contains zw in its last two lanes.
+    for i, line in enumerate(lines[:-2]):
+        if "textureLod(" in line and line.endswith(".xzw;"):
+            result, sample = line.split(" = ")
+            if lines[i + 2].endswith(" = " + sample[:-5] + ".zw;"):
+                lines[i + 2] = lines[i + 2].split(" = ")[0] + " = " + result.strip() + ".yz;"
+    return fold_contact_tests(lines)
 
 
 def contact_off(source):
@@ -1567,6 +1719,21 @@ RULES = {
     ("da326343f500e654", "@reflect:lite"): ("93731ff1ad47f55e", environment_lite),
     ("b6e377d0c80a4e27", "@reflect:lite"): ("140eadf5fc613ac2", capture_lite),
     ("39b62a40972f6449", "@contact:off"): ("e0440485caa595cf", contact_off),
+    ("0f4eb97fa18bd7f8", "@contact:off"): ("6a70f3e72d83e5a1", contact_variant),
+    ("2a10b079b7993982", "@contact:off"): ("f908b2d206f40861", contact_variant),
+    ("2b4a127d92916a04", "@contact:off"): ("e40645f11afd5fbb", contact_variant),
+    ("2cdecf584f57de98", "@contact:off"): ("2adf069964b1e7c9", contact_variant),
+    ("2d2955146babacf2", "@contact:off"): ("43fc9748d5428664", contact_variant),
+    ("325664a1ad310a0e", "@contact:off"): ("a0843ea350f11a8f", contact_variant),
+    ("3416631a5fddd576", "@contact:off"): ("f5e9bcd33b727886", contact_variant),
+    ("35b39d32d9ca5e85", "@contact:off"): ("71621bbcf72f8fe7", contact_variant),
+    ("4ebcf1b0b0518298", "@contact:off"): ("ff22b22d5067eb60", contact_variant),
+    ("5b43238fdea5e91b", "@contact:off"): ("385320556238e44a", contact_variant),
+    ("8c0dea6fe0babb39", "@contact:off"): ("74b26f62cb1b3198", contact_variant),
+    ("c91244332ce2f3a7", "@contact:off"): ("f0b35286c5f32669", contact_variant),
+    ("e81df01b15b2f040", "@contact:off"): ("9b6fc1dfa24b4ee2", contact_variant),
+    ("ea242cda51c1b83d", "@contact:off"): ("6f4dc4b8e1b16035", contact_variant),
+    ("f0c165f6f127606a", "@contact:off"): ("ad26a8170d4a93fa", contact_variant),
     ("6bf33af0477f3794", "@gbuffer:fast"): ("9b800a33d6a715e2", volume),
     ("afd5f7755056f439", "@gbuffer:fast"): ("c64de765036cb070", decal_normal),
     ("63a2433aa3299044", "@gbuffer:fast"): ("2e036716996c6906", decal_volume),
@@ -1590,47 +1757,420 @@ RULES = {
 }
 
 
-def swaps():
+def alpha_dither(source):
+    """Keep the unsigned mod-9 pattern and the exact discard comparison."""
+    lines = source.copy()
+    remainder = re.compile(
+        r"uint\(\(int\((Helper_MultiplyHighU32\(uint\((temp_\d+)\), \w+\) >> 1)\)\)"
+        r" \* -9 \+ \2\)")
+    for i, line in enumerate(lines):
+        prefix = "    if (!(!("
+        if line.startswith(prefix) and line.endswith(")))"):
+            test, count = remainder.subn(r"uint(\2) - (\1) * 9u", line[len(prefix):-2])
+            if count == 1:
+                lines[i] = "    if (" + test
+                return lines
+    raise ValueError("Missing dither predicate")
+
+
+def fold_decal_mask(source):
+    """Inside the enabled arm the 0/7 selector sets all three bits."""
+    lines = source.copy()
+    for i, line in enumerate(lines):
+        selector = re.fullmatch(r"( +)(temp_\d+) = !(temp_\d+) \? 0 : 7;", line)
+        if not selector:
+            continue
+        pad, mask, flag = selector.groups()
+        guard = f"{pad}if (!(!{flag}))"
+        for j in range(i + 1, len(lines) - 4):
+            current = lines[j]
+            if current == guard and lines[j + 1] == pad + "{":
+                tests = lines[j + 2:j + 5]
+                for bit, test in zip((1, 2, 4), tests):
+                    if not re.fullmatch(pad + rf"    temp_\d+ = \({mask} & {bit}\) != 0;", test):
+                        break
+                else:
+                    lines[j + 2:j + 5] = [test.split(" = ")[0] + " = true;" for test in tests]
+                    return lines
+                break
+            if (current == pad[:-4] + "}" or
+                    current.strip().startswith((mask + " = ", flag + " = "))):
+                break
+    raise ValueError("Missing guarded decal mask")
+
+
+# Source digests for the v262144 expansion. Destinations stay in 40-gbuffer.ini.
+GBUFFER_DELTA = {
+    "ead9ea9fa89b940c": ("52142f25b9b6deff", alpha_dither),
+    "4bfb6e7c1f3af79d": ("d7e9490f9a3421d7", fold_decal_mask),
+    "a5ee0c0b75e644d7": ("9ab4fc84032d20b9", fold_decal_mask),
+    "2d1f65168f7d0ab7": ("9b685ca20be6aebb", fold_decal_mask),
+    "5cb71e010fb80786": ("2c6747d1db747b04", fold_decal_mask),
+    "5c15f940b5e0ebc3": ("df8614cfd33907b7", fold_decal_mask),
+    "9ba2364ff85fe175": ("debb96096a3a5cef", fold_decal_mask),
+    "339c2786efcde0f2": ("a480f7ed6ce9da89", fold_decal_mask),
+    "8a527e18ad1a4d69": ("a0a908d287c6c28a", fold_decal_mask),
+    "8c96d3c297395c08": ("619b8bd952f80e90", fold_decal_mask),
+    "ab8e6d60a8963b64": ("bc2c90e9c1368d42", fold_decal_mask),
+    "29c0c371638dd4bf": ("177e67e771dd7748", fold_decal_mask),
+    "682359437a2008e4": ("a0e4bf4d26db5470", fold_decal_mask),
+    "1ab4d6cc8d22a0f5": ("f00aae36e3750288", fold_decal_mask),
+    "811c17cf30ff1b18": ("4cda6309d7abc72d", fold_decal_mask),
+    "57ec50f87038c98b": ("301cb5c574986d54", fold_decal_mask),
+    "f6d6a66e2593624a": ("25e02586d91d8b61", fold_decal_mask),
+    "d8cc09ab4c389f3a": ("b83b2b95d2dfde27", fold_decal_mask),
+    "1a24ca0ac4575afa": ("c8fd65357ac5cef3", fold_decal_mask),
+    "9b5267b7250c91cc": ("39ea16cb288af8ca", fold_decal_mask),
+    "b12a7662e7c7177e": ("24a48edfccf4fb1a", fold_decal_mask),
+    "6b3d2e663c6c3e3c": ("73a4548bddc927e6", fold_decal_mask),
+    "db7b456481167f08": ("503f8d3ebea09317", fold_decal_mask),
+    "4fd824aabf1cd1d0": ("94d99606a604e61b", fold_decal_mask),
+    "941e346299fc55d9": ("923ddaf9cd39402f", fold_decal_mask),
+    "afe793a38a9772f0": ("99ba5557be38dc5a", fold_decal_mask),
+    "b14d44f4c33446ba": ("7f052ea3fe51da07", fold_decal_mask),
+    "33d6638263032fe6": ("e5d19dcae840a369", fold_decal_mask),
+    "015b674df86fbbbd": ("4acbcdaf051323b0", fold_decal_mask),
+    "c8b618f2a3bbe84c": ("9dce620fc0f6b9e3", fold_decal_mask),
+    "6d7241fc93da8a8d": ("6c50b099a4c14b15", fold_decal_mask),
+    "a544dd181229d2d7": ("0f46459c224651cd", fold_decal_mask),
+    "8d5e091e541f5414": ("04f566611f0733d7", fold_decal_mask),
+    "17ca266458f37e93": ("76fa4ef5839441e4", fold_decal_mask),
+    "e872885a2525b864": ("2a84cc50561351a2", fold_decal_mask),
+    "097ea8bc78c4534b": ("51fecc313975b64d", fold_decal_mask),
+    "95b7d0b5c486ad95": ("5a36e698e1230478", fold_decal_mask),
+    "a462d500bf439321": ("dc9e9602d06916c9", fold_decal_mask),
+    "386b9ad1a259e656": ("7dacd0af7f48787e", fold_decal_mask),
+    "55c45ad161442fbb": ("2ff4621c08e677c0", fold_decal_mask),
+    "0af5f55c67523312": ("327b3663751af82d", fold_decal_mask),
+    "d4faeec6bf7a9455": ("59f02d212a8bbae7", fold_decal_mask),
+    "8e9f3db5288cc3ef": ("4995e98ee068c641", fold_decal_mask),
+    "af14cf8145ee9216": ("45143e2284ff8004", fold_decal_mask),
+    "17aed3056fa73257": ("40b73b481b0000ae", fold_decal_mask),
+    "06dcaf802dc2a19b": ("7ccabf8e6b479b11", fold_decal_mask),
+    "a261e5c0f3b8ab2b": ("85708376c7d5da36", fold_decal_mask),
+    "381bd78b851987d4": ("8d1f157f8cce5a48", fold_decal_mask),
+    "fef8e519ff280027": ("4f7e491f9d0f9a62", fold_decal_mask),
+    "b2af54177feba31a": ("0a59e21df0cf3573", fold_decal_mask),
+    "0f27646d16129116": ("8fb237ad2c32c510", fold_decal_mask),
+    "ed4cc13342f9d2e2": ("f12cd763654bc76b", fold_decal_mask),
+    "44d218e448ccf21f": ("a2176558cdd9db88", fold_decal_mask),
+    "fb9d2009af4fbaa3": ("5fd08173454786b5", fold_decal_mask),
+    "dc9593016fc122ea": ("3be4ff4e28c06741", fold_decal_mask),
+    "7cb7a630976ffaaa": ("f3bc51b2d1f90a52", fold_decal_mask),
+    "cbfb8b49ef09a194": ("47fd004020ab77f4", fold_decal_mask),
+    "7e7bc26523c011ae": ("3e267c3aabe5ecaf", fold_decal_mask),
+    "901c1e8bf8efd7f9": ("a6dfebef1faf7f31", fold_decal_mask),
+    "1cb1290989195590": ("b8114b652301fe62", fold_decal_mask),
+    "b89765d802eafa6e": ("6a79f98678399372", fold_decal_mask),
+    "75f34b7b4bd8362b": ("33489edcc3cfed41", fold_decal_mask),
+    "118791ae87b8a822": ("ba2f715f0edb2875", fold_decal_mask),
+    "cfe7414caec62875": ("a88912275dedb7a1", fold_decal_mask),
+    "47ffb359c8fb6390": ("d00d0832c3ea733e", fold_decal_mask),
+    "1e93c97344861732": ("9640d3f3c43a73f6", fold_decal_mask),
+    "d6da72b0c36f2bc9": ("dbd9b71ca366aa65", fold_decal_mask),
+    "76ca309d38cf7972": ("efbda0cea40251af", fold_decal_mask),
+    "6a62deb84b52625f": ("9ecd1e35e5f6dba3", fold_decal_mask),
+    "2585526161ccec49": ("b04ab84b4aa0bd9e", fold_decal_mask),
+    "11e1d12c968c18a9": ("0544ae44b709d091", fold_decal_mask),
+    "43d4ae76bc21e2b5": ("e7ec20c53ded4818", fold_decal_mask),
+    "9ca47ca5b55b649c": ("8361e918af5a3caa", fold_decal_mask),
+    "eb1a13f1a6f7fda1": ("74883fcc7365879a", fold_decal_mask),
+    "8a8abda011b3413f": ("9e9b4897fa748e2b", fold_decal_mask),
+    "7e18b85e69c9560d": ("fb513edb65baed4c", fold_decal_mask),
+    "4df1c951bb99e38e": ("f4580443aa1a85fd", fold_decal_mask),
+    "35388e4e65277af7": ("151805e11867f404", fold_decal_mask),
+    "791dc8985ead78e7": ("e3e02211dd6e203f", fold_decal_mask),
+    "80e355030b5077b0": ("2ec42f16b7bdcfef", fold_decal_mask),
+    "7b6664edbd45294b": ("efeb32875745845a", fold_decal_mask),
+    "20a1d9a739e3fd41": ("c97064f3fcea70c2", fold_decal_mask),
+    "b03bd72241fc6ffa": ("f2f8cdf2555cc884", fold_decal_mask),
+    "ab8c401ab23c16a8": ("0d28bded31fe0f23", fold_decal_mask),
+    "25ee25c20accea4a": ("d826fb78778c34c1", fold_decal_mask),
+    "dc0785065f279dbe": ("25ea03574bad21d4", fold_decal_mask),
+    "9bc5b9dc54c9f668": ("bffc0f8cf8081fb8", fold_decal_mask),
+    "cf740e0f51225b0c": ("fff1d5bef4c55f84", fold_decal_mask),
+    "3938c6af0f564890": ("0559503b2bb48455", fold_decal_mask),
+    "2e8a12f9e61e8a66": ("1fa4413f8f781993", fold_decal_mask),
+    "eb2cf83e88f764a7": ("d2b732b523e6f313", fold_decal_mask),
+    "ff29b0501931b350": ("96a10049ce0bcb54", fold_decal_mask),
+    "56dadd441446935b": ("bfc65837e7c00824", fold_decal_mask),
+    "71b365fe77f7f41e": ("d460210e5f652d3e", fold_decal_mask),
+    "ecd66d815d7fe039": ("d60249ddedb03b5c", fold_decal_mask),
+    "4993d98c1065b109": ("550783142577b5ff", fold_decal_mask),
+    "a056fa64f8669a6d": ("d92a71f9db04e831", fold_decal_mask),
+    "953a9c566cf9047a": ("e662937f8db26393", fold_decal_mask),
+    "1422c4573f7be044": ("3af13e80603cf16c", fold_decal_mask),
+    "dadfe2a03ba49617": ("db4667dc7849b52a", fold_decal_mask),
+    "3f6871e3541f3e60": ("df28cda00d8f6312", fold_decal_mask),
+    "d668b30b59fffa7b": ("816b933d41e55c9e", fold_decal_mask),
+    "0630f131e04f3c9a": ("ced9a5f36c7e08ac", fold_decal_mask),
+    "79ced1d6f19c44c5": ("cb23d03e83d277c7", fold_decal_mask),
+    "223c37df791bde64": ("44d4ad7a923b7319", fold_decal_mask),
+    "ef04ec2593134720": ("18b2b21f1fd02cf9", fold_decal_mask),
+    "447402c5c5f91831": ("22b634e96d723662", fold_decal_mask),
+    "de719913f54983c3": ("157858bd1f5deea1", fold_decal_mask),
+    "5d8d7ea9d9070a87": ("d045fb1cb660ff9b", fold_decal_mask),
+    "2120d80036105bb3": ("9386f6678e97c30c", fold_decal_mask),
+    "151bd08d4e734327": ("90b2254a5762abc7", fold_decal_mask),
+    "fe5afc9817fe0d96": ("17c311115f5513fb", fold_decal_mask),
+    "74b8f3f0231afa93": ("5ef56f22e4bfa2cf", fold_decal_mask),
+    "ab688c0d49ca7a8f": ("064712b5c7e0695c", fold_decal_mask),
+    "22a8b8016cfd9748": ("0e95330c427c1e21", fold_decal_mask),
+    "ac382ae1a1d9993e": ("432ee7d5e7d7f2ce", fold_decal_mask),
+    "d7fd0fd43b013265": ("aedc5a7c377a219d", fold_decal_mask),
+    "6dc49372858fbc99": ("90a980ea0946f702", fold_decal_mask),
+    "553a3a6cf91af18d": ("0884be15c3238ecc", fold_decal_mask),
+    "9460b4e58b316a13": ("0336ad0a9fa4a667", fold_decal_mask),
+    "92f6619071a3ac8c": ("bc88e9678c3e8e18", fold_decal_mask),
+    "26ee326c249d727b": ("77988051e31ce160", fold_decal_mask),
+    "558e2cdc1a65527b": ("db651ba6a2f69929", fold_decal_mask),
+    "510bb69191ea379b": ("cdb57466a107f879", fold_decal_mask),
+    "5953c47656b1d35a": ("4a90960b62074ae3", fold_decal_mask),
+    "70a1b7301da0f8af": ("ffd5143ddafa18d8", fold_decal_mask),
+    "5809fdbbd3fc7045": ("36a29692035cd446", fold_decal_mask),
+    "3602d95fbabea535": ("8623fe045115a3f9", fold_decal_mask),
+    "1397ffd3351780bf": ("97e38acabc80b62a", fold_decal_mask),
+    "e1c0c23a0045a433": ("050c9c116123a87c", fold_decal_mask),
+    "1e46a5c945e98a8d": ("6d34bca0e8893a2e", fold_decal_mask),
+    "c0e19eb4a4c8593b": ("057a15bb809c2dd5", fold_decal_mask),
+    "603d13fd2aba9b53": ("eff3dab15ce3f938", fold_decal_mask),
+    "979076b65b2bf53f": ("8819d1452dbce09b", fold_decal_mask),
+    "a477976afe020fc8": ("eb55e6978a5fe6bb", fold_decal_mask),
+    "82fd03ec452dd7af": ("f45236628629cf61", fold_decal_mask),
+    "fc3cc5f1c4396d86": ("d96a0c4c7c8341d3", fold_decal_mask),
+    "660a4d72ade927ea": ("88562440ba009d59", fold_decal_mask),
+    "89fc1bd4096421eb": ("c28f1fe0eb1686c0", fold_decal_mask),
+    "dcb0bbc308524631": ("46ab35912c35b0ce", fold_decal_mask),
+    "c2b4abc936ccffc7": ("f28e061f68c1cc7e", fold_decal_mask),
+    "32f4e5f2c1df4d19": ("ce79ef3233f04df5", fold_decal_mask),
+    "8e13ffe95ad8a8db": ("8aced1a0dce53cca", fold_decal_mask),
+    "5a730ab3643325b3": ("6b2bd0efae9db974", fold_decal_mask),
+    "0dc1222e7360a076": ("838bbfe1ddc04e11", fold_decal_mask),
+    "4cdcc592f121e099": ("0f60b9b0d5af9fba", fold_decal_mask),
+    "80620efc7d8506ba": ("b93bab79ef06e90e", fold_decal_mask),
+    "6d5418ed3d31d5d5": ("a0bf5431f9d54617", fold_decal_mask),
+    "909ddf009abb9986": ("aa8b52f5a7409fed", fold_decal_mask),
+    "e16d951124b7a6e4": ("00a1176101599056", fold_decal_mask),
+    "f430ec5299ec2af4": ("f5c5235c6baf6d1a", fold_decal_mask),
+    "dc647acceacedee1": ("008e958148d6a894", fold_decal_mask),
+    "5120e789284993b3": ("1401fcb14a85b3b2", fold_decal_mask),
+    "fe6dba7d0dc8c89b": ("eb7fb8a2dc74f5f4", fold_decal_mask),
+    "915f2771e6ec9760": ("0a6cfde0339427e4", fold_decal_mask),
+    "5810d64c1c3cdec0": ("906219d8c9a35fdb", fold_decal_mask),
+    "53e6fa4c78573ece": ("b849360a6916112b", fold_decal_mask),
+    "5eea4c6b20f0ae7c": ("139f57b22b82b7fc", fold_decal_mask),
+    "17aac19724f14d7d": ("6145df406c9d9b93", fold_decal_mask),
+    "cf1cd19dabe77053": ("11efabc925833a3e", fold_decal_mask),
+    "b891020976f28d7c": ("16e8c114d6b1cae6", fold_decal_mask),
+    "752acfe888cc2bf2": ("abdbabc5a720c1b9", fold_decal_mask),
+    "04b9aa6c8422a553": ("accabf042b5e891e", fold_decal_mask),
+    "faf8dd4d5bd1f328": ("bead57e93fd2490a", fold_decal_mask),
+    "93fd3e9583c6626e": ("6dfda33694206783", fold_decal_mask),
+    "6bb67f993b7eb228": ("61b9753d6d7b919c", fold_decal_mask),
+    "9fff61c7f9363f12": ("321bc1468bafdc6e", fold_decal_mask),
+    "f7f1977c324f08bd": ("236d841e40eb6dc7", fold_decal_mask),
+    "5d7f6191e33bf3b5": ("92b85a914dfe2acb", fold_decal_mask),
+    "c43e78f23e218e67": ("0f6ae5a0da154a7f", fold_decal_mask),
+    "d7b5f784bcba000f": ("2e005e6aa2111d1e", fold_decal_mask),
+    "ac0aada5ab0be5b9": ("c92d9fdc03e3f70d", fold_decal_mask),
+    "4e38695672fbb706": ("8f6d1bba561eb344", fold_decal_mask),
+    "0017e04af36b5959": ("d3d11e1afedbeafa", fold_decal_mask),
+    "1f472505414e6a54": ("8cedc79e04a3de6b", fold_decal_mask),
+    "7b0265bb16a8c3ff": ("24afa7ba2e4847c1", fold_decal_mask),
+    "795ba7c871cfe9ca": ("ea3a3da543fe8bb1", fold_decal_mask),
+    "0df95ac845b2a896": ("b106f87a178e8663", fold_decal_mask),
+    "e1a2fdbacf3c9f2a": ("1de0939bd85b8ac7", fold_decal_mask),
+    "17460e9eda142215": ("217ab2c7cf980f34", fold_decal_mask),
+    "673a141fe4894677": ("0b884c8520b8127f", fold_decal_mask),
+    "3a0211310f53fcd2": ("4f87c30a30e4242a", fold_decal_mask),
+    "310c97033cbaa599": ("56bb4a8636163e62", fold_decal_mask),
+    "0a95fef9b8009082": ("75c1b2f9d8b56b9e", fold_decal_mask),
+    "84bd5061b29b37e5": ("8f3dddbeb54a5f64", fold_decal_mask),
+    "7aa8ba6f9a04e6f9": ("1ec122cc07d36ec3", fold_decal_mask),
+    "01b83f4af6e0b885": ("ae3f4110ed9b030f", fold_decal_mask),
+    "c606e5fc4f3093fb": ("32c2ca48a200fb3f", fold_decal_mask),
+    "c062200deac251ca": ("9532f43a7d28b8a0", fold_decal_mask),
+    "0b4e0569b6845563": ("02b6ce98969ddcb2", fold_decal_mask),
+    "ecedd51fa25ef4a6": ("9a65db5bdc9acff0", fold_decal_mask),
+    "eeac5e8b75829247": ("5319f24887ea870a", fold_decal_mask),
+    "5e62340db1b5c580": ("00c28f54323ed2f5", fold_decal_mask),
+    "1141695b3f32f235": ("c1706ee5fe72fcbb", fold_decal_mask),
+    "31f506a290639800": ("bdf74a437d7233a5", fold_decal_mask),
+    "1b9816ec883bb54d": ("de29addb82eec192", fold_decal_mask),
+    "3b51aa2e2c639f44": ("8575c2c35708d50f", fold_decal_mask),
+    "0495d5b1e0cc1dc1": ("f78829ec860742d5", fold_decal_mask),
+    "e412d3c07429f282": ("cd1f9d5370a321ca", fold_decal_mask),
+    "e3675d8ef589292d": ("764ff4dc3750a335", fold_decal_mask),
+    "3d85639aa83c9b39": ("224b6d65e2e595c0", fold_decal_mask),
+    "12f5e26a874a60ee": ("031350bdc2d863dd", fold_decal_mask),
+    "2937c97d9bd02282": ("059c2f9cbb63ed8d", fold_decal_mask),
+    "fc216c28b612065a": ("1a2f58a2ef0f833b", fold_decal_mask),
+    "e321dc1299837723": ("6c842eb79e2d26a4", fold_decal_mask),
+    "b7d9d69b54ffb730": ("3c1708c25727a398", fold_decal_mask),
+    "1dab27f8d8c47e4d": ("682bafaf61384a02", fold_decal_mask),
+    "820a6cc6afa8909c": ("840b3e78c0ae0af2", fold_decal_mask),
+    "7094fcf1d155cbde": ("d9e6fdccc7f1f324", fold_decal_mask),
+    "c3b76babe1cbf0c3": ("2bda8a0198341a1a", fold_decal_mask),
+    "674c6becfb88805c": ("13a3628bd08de099", fold_decal_mask),
+    "b7c1aa75fad9de49": ("2ab72f864acc3d95", fold_decal_mask),
+    "11d778b717b4dced": ("559d548a4390fa9c", fold_decal_mask),
+    "35bd1fe09576b462": ("4c55be069c81112d", fold_decal_mask),
+    "5b8b64831d3e88df": ("0ee5955c718da190", fold_decal_mask),
+    "944454dd20b70677": ("f9e9a797d49f1707", fold_decal_mask),
+    "aab1051a511ef01c": ("ab1adefc3d52b1ae", fold_decal_mask),
+    "a2e76e895bc81392": ("b4c88ff7deb6c120", fold_decal_mask),
+    "7c248a81439f0115": ("550c71a6f7feef7f", fold_decal_mask),
+    "f7e0d3307787e0cf": ("4e9b8a24a9d3a91a", fold_decal_mask),
+    "937a7f65c1f599f9": ("dee693dcd46f578e", fold_decal_mask),
+    "29ef83d783ac5b89": ("55ba37dfbdc6c40c", fold_decal_mask),
+    "09b673d34490764b": ("011460bb5bdb5e07", fold_decal_mask),
+    "24ab93911056a88b": ("5cde847706f38724", fold_decal_mask),
+    "8adc7bf3126f4706": ("63b3338bba9c3f53", fold_decal_mask),
+    "5e1cdb2d5d175a9e": ("307c7063c530802a", fold_decal_mask),
+    "8119b93e44cf16ee": ("05c90e5f4eb33043", fold_decal_mask),
+    "f519d24186e278ff": ("82f06b5969b0f34c", fold_decal_mask),
+    "907b9cff60bd501e": ("2a424fed9fec31c3", fold_decal_mask),
+    "26f0447acdad0f67": ("c5fcefbdf8ed1a28", fold_decal_mask),
+    "4bc037c444d70189": ("3bb77d0da4c46fe1", fold_decal_mask),
+    "f198970a9b33efe3": ("2cd8cef33456821c", fold_decal_mask),
+    "267c6700a72e5ea6": ("278a3847493ce8aa", fold_decal_mask),
+    "fd5fd47ed412f145": ("3b127945651339e5", fold_decal_mask),
+    "86b1c9ac79bd8dbf": ("4957577db29d930e", fold_decal_mask),
+    "d01ece7f893a7dd9": ("6f192a87348bda98", fold_decal_mask),
+    "19a362f8d3fae778": ("ac2e21c5f65e21d9", fold_decal_mask),
+    "dc56aa56dcadd716": ("495902da7f6514db", fold_decal_mask),
+    "fb592a0b54b35ff2": ("92c352112a9b568d", fold_decal_mask),
+    "e95272fa29c2da20": ("dd8cba5d15d6d119", fold_decal_mask),
+    "55cee3747dd42cd8": ("48a733a6dd0ed1e6", fold_decal_mask),
+    "e14ac37830c1dca2": ("72551350fea822cb", fold_decal_mask),
+    "e4e12dc338383350": ("14e79a4904bf8e7f", fold_decal_mask),
+    "914423e60a8d440d": ("a539d7a75eae6107", fold_decal_mask),
+    "07c2e49cbd2584dd": ("ba3e8c45a2103fc7", fold_decal_mask),
+    "d24de72d0d99dfee": ("411fd97d6051ed8f", fold_decal_mask),
+    "20be5d1c4a82398e": ("e2f465838e25a71d", fold_decal_mask),
+    "720b51680378e283": ("7f2261d7cabd0a20", fold_decal_mask),
+    "364e094ae316d26d": ("8a68b548564264c0", fold_decal_mask),
+    "721171142ee789d8": ("22df3591399f5df7", fold_decal_mask),
+    "90d48ea872c19e54": ("eb7b674b7b255f62", fold_decal_mask),
+    "6375eaeab74f5903": ("351c6f1c391a7ac8", fold_decal_mask),
+    "d2b9dbc233ab6bb5": ("21a439a9563334d0", fold_decal_mask),
+    "d00e76d89ce0b236": ("80c126b260c7fb8c", fold_decal_mask),
+    "ecba7360591b8ca2": ("bf5e34c4929a833d", fold_decal_mask),
+    "2d248ec4949690e1": ("edaaab25886441b2", fold_decal_mask),
+    "43fa817a25269ee5": ("d3dcce0d1d4885a2", fold_decal_mask),
+    "8983c81b51764c34": ("93a966ec60a373b7", fold_decal_mask),
+    "be53a54eb46996c3": ("760180d1b83e1fee", fold_decal_mask),
+    "3f6ea4eec442ff65": ("885796af0cf6be04", fold_decal_mask),
+    "fde9fc1fbbdcde63": ("f8479bbe0a4b40a9", fold_decal_mask),
+    "bb8e852c22911ab1": ("3e9a34a9901d6103", fold_decal_mask),
+    "9f21690d47cc5911": ("4dd73dfb72f8354a", fold_decal_mask),
+    "9003aa0b17e6c35c": ("cc078741288d3e3b", fold_decal_mask),
+    "e3a368c3124e5efd": ("a54ce191b7acce14", fold_decal_mask),
+    "0d0951709096c2bf": ("ffbb5ae11d2f6c36", fold_decal_mask),
+    "8ee546b67d3e4d83": ("a50b5612b2b7ec1b", fold_decal_mask),
+    "754e65f29921d226": ("bbe9edb2f7d21af6", fold_decal_mask),
+    "db8706c507892c2d": ("5c31777436e0a36a", fold_decal_mask),
+    "c1b85a126c53c240": ("8664590fb4b54e7f", fold_decal_mask),
+}
+
+
+RULES.update({
+    ("ff38f585d7516289", "@gbuffer:fast"): ("1f2fc42d53b64059", fold_decal_mask),
+    ("1a9b4e0c47a5b2be", "@gbuffer:fast"): ("eaba55832107c0b5", fold_decal_mask),
+    ("1d0189ca6055f8c3", "@contact:off"): ("474cee8ca8c3549d", split_contact),
+    ("5199e5f62b777c76", "@post:fast"): ("e282a6953481f48b", directional_filter),
+    ("0b0dcd934d3ee178", "@post:fast"): ("b7be2379afb9e107", material_filter),
+})
+
+BALANCED = {
+    ("df531fba14a47082", "@ao:fast"),
+    ("da326343f500e654", "@reflect:lite"),
+    ("b6e377d0c80a4e27", "@reflect:lite"),
+    ("ff38f585d7516289", "@gbuffer:fast"),
+    ("1a9b4e0c47a5b2be", "@gbuffer:fast"),
+    ("1d0189ca6055f8c3", "@contact:off"),
+    ("5199e5f62b777c76", "@post:fast"),
+    ("0b0dcd934d3ee178", "@post:fast"),
+}
+
+# Both reflection layouts produce the same pinned replacements.
+NATIVE_LITE = {
+    "da326343f500e654": "936579632b775f2b",
+    "b6e377d0c80a4e27": "120c438c613b403b",
+}
+
+
+def swaps(delta_only=False, balanced=False):
     """Use the profile as the sole authority for destination hashes."""
     for path in sorted((PROFILE / "patches").glob("*.ini")):
         if "37" <= path.name[:2] <= "42":
             for line in path.read_text(encoding="utf-8").splitlines():
                 if line.lstrip().startswith("shader_swap"):
                     option, key, destination = line.split("=", 1)[1].split()[:3]
-                    expected, transform = RULES[key, option]
+                    if balanced and (key, option) not in BALANCED:
+                        continue
+                    if option == "@gbuffer:fast" and key in GBUFFER_DELTA:
+                        expected, transform = GBUFFER_DELTA[key]
+                    elif delta_only:
+                        continue
+                    else:
+                        expected, transform = RULES[key, option]
                     yield key, expected, transform, destination
 
 
-def prepare(folder, out):
+def prepare(folder, out, delta_only=False, balanced=False):
+    pairs = []
     pending = {}
-    for key, expected, transform, destination in swaps():
+    for key, expected, transform, destination in swaps(delta_only, balanced):
         path = folder / (key + ".glsl.gz")
         try:
             data = gzip.decompress(path.read_bytes())
         except FileNotFoundError:
             print(f"Skipping missing translation {path.name}")
             continue
+        if transform in (environment_lite, capture_lite) and digest(data) == NATIVE_LITE[key]:
+            expected = NATIVE_LITE[key]
         if digest(data) != expected:
+            # A different translator revision may coexist with a previously
+            # generated replacement. Reuse only the exact pinned output.
+            cached = PROFILE / "custom_shaders" / (destination + ".glsl")
+            if cached.is_file() and digest(cached.read_bytes()) == destination:
+                print(f"Using verified local replacement {destination} for {key}")
+                continue
             raise ValueError(f"Unexpected translation for {key}, expected {expected}, got {digest(data)}")
         lines = transform(data.decode("utf-8").splitlines())
         result = ("\n".join(lines) + "\n").encode("utf-8")
         if digest(result) != destination:
             raise ValueError(f"{key} expected {destination}, got {digest(result)}")
         pending[destination] = result
+        pairs.append(f"{key}\t{destination}\n")
 
+    if balanced and len(pairs) != len(BALANCED):
+        raise ValueError("Incomplete balanced shader set")
     if pending:
         out.mkdir(parents=True, exist_ok=True)
         for destination, result in pending.items():
             (out / (destination + ".glsl")).write_bytes(result)
+    if delta_only or balanced:
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "delta.tsv").write_bytes("".join(pairs).encode("ascii"))
     print(f"Prepared {len(pending)} shaders in {out}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("glsl_dir", type=Path)
-    parser.add_argument("--out", type=Path, default=PROFILE / "custom_shaders")
+    parser.add_argument("--out", type=Path)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--balanced-only", action="store_true",
+                       help="Build the balanced v262144 delta and write delta.tsv in --out")
+    group.add_argument("--delta-only", action="store_true",
+                        help="Prepare only the v262144 G-buffer expansion and write "
+                             "delta.tsv (original and replacement keys, no header) in --out")
     args = parser.parse_args()
-    prepare(args.glsl_dir, args.out)
+    if (args.delta_only or args.balanced_only) and args.out is None:
+        parser.error("incremental builds require --out")
+    prepare(args.glsl_dir, args.out or PROFILE / "custom_shaders", args.delta_only, args.balanced_only)
 
 
 if __name__ == "__main__":

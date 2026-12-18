@@ -68,6 +68,10 @@
    the same keys without sending the whole pack again. */
 #define O2N_PACK_FIX_NAME "shaders.fix.pack"
 #define O2N_PACK_MAGIC "O2NSHPK1"
+/* Same index and scratch metadata. Each indexed span contains the LE32
+   decoded size followed by one raw LZ4 block. Keys may share a span. */
+#define O2N_PACK_LZ4_MAGIC "O2NSHPK2"
+#define O2N_PACK_LZ4_LIMIT (64u << 20)
 #define O2N_PACK_MAX (1u << 20)
 #define O2N_PACK_TEX_FROM_IMAGE 0x80u
 #define O2N_PACK_SBUF_FROM_UBO 0x40u

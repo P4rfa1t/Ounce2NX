@@ -16,6 +16,61 @@ enum {
     O2N_WAIT_PRESSURE = O2N_WAIT_MAP | O2N_WAIT_GPU,
 };
 
+/* Cover several 20 ms relief samples even if the fault loses its core.
+   A successful peer must never cancel another waiter's window. */
+#define O2N_RESTORE_WINDOW_TICKS (64ull * 19200ull)
+
+static inline void o2n_restore_mark(uint64_t *last, uint64_t tick)
+{
+    uint64_t old = __atomic_load_n(last, __ATOMIC_RELAXED);
+    while (tick > old && !__atomic_compare_exchange_n(last, &old, tick, false,
+                                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+}
+
+static inline bool o2n_restore_recent(uint64_t last, uint64_t now)
+{
+    return last && now - last < O2N_RESTORE_WINDOW_TICKS;
+}
+
+bool o2n_restore_lock_wanted(void);
+
+/* NPDM priority range is 24..59. Larger numbers run later. */
+#define O2N_RELIEF_PRIORITY 59
+
+typedef enum {
+    O2N_RELIEF_SKIP,
+    O2N_RELIEF_PAUSE,
+    O2N_RELIEF_DEMOTE,
+} O2nReliefMode;
+
+static inline O2nReliefMode o2n_relief_mode(uint32_t holds, bool wanted)
+{
+    return !holds ? O2N_RELIEF_SKIP : wanted ? O2N_RELIEF_DEMOTE : O2N_RELIEF_PAUSE;
+}
+
+static inline bool o2n_relief_can_demote(int32_t priority)
+{
+    return priority >= 0 && priority < O2N_RELIEF_PRIORITY;
+}
+
+static inline bool o2n_relief_can_restore(int32_t current)
+{
+    return current == O2N_RELIEF_PRIORITY;
+}
+
+/* Zero means leave the pause lock available for restore. */
+static inline int64_t o2n_relief_slice(int64_t remaining, bool wanted)
+{
+    return wanted || remaining <= 0 ? 0 : remaining < 1000000 ? remaining : 1000000;
+}
+
+static inline bool o2n_reclaim_yield(bool wanted, bool failed, uint32_t pending,
+                                     uint64_t left, uint64_t urgent)
+{
+    return wanted && !failed && !(pending & O2N_WAIT_PRESSURE) && left >= urgent;
+}
+
 static inline void o2n_wait_post(uint32_t *pending, uint32_t flags)
 {
     __atomic_fetch_or(pending, flags, __ATOMIC_RELEASE);

@@ -51,6 +51,7 @@ LIMITS = {
     "r.dynamicres.frametimebudget": (1, 100),
     "r.dynamicres.minscreenpercentage": (1, 100),
     "r.dynamicres.maxscreenpercentage": (1, 100),
+    "r.capsuleshadowsfullresolution": (0, 1),
     "r.translucencylightingvolumedim": (16, 64),
     "sg.antialiasingquality": (0, 3),
     "r.postprocessaaquality": (0, 6),
@@ -70,6 +71,9 @@ def validate(name, value):
             return
     elif name == "r.streaming.boost" and "." in value:
         if re.fullmatch(r"1[.][0-9]{1,3}|2[.]0{1,3}", value):
+            return
+    elif name == "r.staticmeshloddistancescale":
+        if re.fullmatch(r"[012](?:[.][0-9]{1,3})?", value) and 0.5 <= float(value) <= 2:
             return
     elif name == "r.shadow.distancescale":
         if re.fullmatch(r"(?:0(?:[.][0-9]{1,3})?|1(?:[.]0{1,3})?)", value):

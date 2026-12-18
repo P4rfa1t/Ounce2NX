@@ -51,6 +51,7 @@
 #include "o2n/arena.h"
 #include "o2n/boot.h"
 #include "o2n/codec.h"
+#include "shader_memory.h"
 #include "o2n/commit.h"
 #include "o2n/zram.h"
 #include "o2n/commit_boot.h"
@@ -183,6 +184,9 @@ _Static_assert(QUEUE_SCRATCH_CEIL % DK_PER_WARP_SCRATCH_MEM_ALIGNMENT == 0, "scr
 /* The first queue's scratch per warp: set by pack_open, before any queue
    is made (make_device opens the pack), and fixed from then on. */
 static uint32_t g_queue_scratch = QUEUE_SCRATCH_DEFAULT;
+static bool g_shader_compact;
+static DkMemBlock g_gfx_extra[NVN_MAX_QUEUES];
+extern void o2n_dk_gfx_scratch(DkCmdBuf cb, DkGpuAddr addr, uint64_t bytes);
 /* The largest graphics need, including the default for any legacy part.
    A part with scratch metadata can explicitly report zero. */
 static uint32_t g_pack_gfx_scratch;
@@ -743,6 +747,10 @@ void diagAbortWithResult(Result res)
    stall probe's thread once, on a queue of its own: the counts below are
    not exact then). */
 #define KICK_WAIT_NS 2000000000ull
+/* The watchdog samples the first outstanding busy kickoff, not the stall
+   probe's concurrent ioctl. No waits or channel queries on its thread. */
+static uint64_t g_busy_since, g_busy_record, g_busy_timeouts;
+static uint32_t g_busy_fd, g_busy_entries, g_busy_op, g_busy_retries;
 static uint32_t g_kick_rc, g_kick_status, g_kick_entries, g_kick_flags, g_kick_n, g_kick_logged;
 static uint32_t g_kick_busy;       /* submissions the driver did not take at once */
 static uint64_t g_kick_busy_ticks; /* and the time until it did, or until the runtime gave up */
@@ -776,7 +784,16 @@ Result __wrap_nvioctlChannel_KickoffPb(u32 fd, nvioctl_gpfifo_entry *entries, u3
     if (kick_busy(rc, d.flags)) {
         Result rc0 = rc;
         uint32_t status0 = d.flags, asked = 0;
-        uint64_t t0 = armGetSystemTick(), dt = 0;
+        uint64_t t0 = armGetSystemTick(), dt = 0, idle = 0;
+        bool tracked = __atomic_compare_exchange_n(&g_busy_since, &idle, t0, false,
+                                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        if (tracked) {
+            __atomic_store_n(&g_busy_fd, fd, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_busy_entries, num_entries, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_busy_record, g_rec_index, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_busy_op, g_rec_op, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_busy_retries, 0, __ATOMIC_RELAXED);
+        }
         do {
             svcSleepThread(100000);
             /* The retry request takes back what the driver answered, with
@@ -793,8 +810,18 @@ Result __wrap_nvioctlChannel_KickoffPb(u32 fd, nvioctl_gpfifo_entry *entries, u3
                 d = d0;
                 rc = nvIoctl2(fd, _NV_IOWR(0x48, 0x1B, d), &d, entries, size);
             }
+            if (tracked && !(asked & 63)) {
+                __atomic_store_n(&g_busy_retries, asked, __ATOMIC_RELAXED);
+            }
             dt = armGetSystemTick() - t0;
         } while (kick_busy(rc, d.flags) && armTicksToNs(dt) < KICK_WAIT_NS);
+        if (tracked) {
+            __atomic_store_n(&g_busy_retries, asked, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_busy_since, 0, __ATOMIC_RELEASE);
+        }
+        if (kick_busy(rc, d.flags)) {
+            __atomic_add_fetch(&g_busy_timeouts, 1, __ATOMIC_RELAXED);
+        }
         g_kick_busy_ticks += dt;
         uint32_t n = ++g_kick_busy;
         bool taken = R_SUCCEEDED(rc) && (d.flags < 1 || d.flags > 3);
@@ -1583,6 +1610,7 @@ uint32_t o2n_nvn_dk_errors(void)
 typedef struct {
     FILE *f;
     O2nPackIndex *index;
+    bool compressed;
     uint32_t count;
     char *path; /* for the prefetch thread's own handle */
 } PackPart;
@@ -1641,7 +1669,8 @@ static bool pack_open_part(const char *path, bool required, PackPart *pp)
     /* Unbuffered: each fread is one read of the SD card (open_unbuffered). */
     setvbuf(f, NULL, _IONBF, 0);
     O2nPackHeader h;
-    if (fread(&h, sizeof(h), 1, f) != 1 || memcmp(h.magic, O2N_PACK_MAGIC, 8) != 0 ||
+    if (fread(&h, sizeof(h), 1, f) != 1 ||
+        (memcmp(h.magic, O2N_PACK_MAGIC, 8) && memcmp(h.magic, O2N_PACK_LZ4_MAGIC, 8)) ||
         h.count == 0 || h.count > O2N_PACK_MAX) {
         O2N_ERR("NVN: %s is not a shader pack", path);
         fclose(f);
@@ -1655,6 +1684,22 @@ static bool pack_open_part(const char *path, bool required, PackPart *pp)
         return false;
     }
     pp->f = f;
+    pp->compressed = !memcmp(h.magic, O2N_PACK_LZ4_MAGIC, 8);
+    if (pp->compressed) {
+        uint64_t start = sizeof(h) + (uint64_t)h.count * sizeof(*index);
+        for (uint32_t i = 0; i < h.count; i++) {
+            const O2nPackIndex *e = &index[i];
+            if (e->off < start || (e->off & 7) || e->size <= 4 || e->size > O2N_PACK_LZ4_LIMIT ||
+                e->size > UINT32_MAX - e->off || (i && e->key <= index[i - 1].key)) {
+                O2N_ERR("NVN: invalid compressed shader index in %s at %u", path, i);
+                free(index);
+                fclose(f);
+                pp->f = NULL;
+                return false;
+            }
+        }
+        O2N_INFO("NVN: LZ4 shader pack active, %u keys, compressed prefetch", h.count);
+    }
     pp->index = index;
     pp->count = h.count;
     pp->path = strdup(path);
@@ -1948,9 +1993,10 @@ static bool code_alloc(uint32_t size, DkMemBlock *mb, uint32_t *off)
             ONCE("NVN: shader code memory full (%u blocks)", CODE_ARENAS);
             return false;
         }
-        bool own = need > CODE_BLOCK;
+        uint32_t block = o2n_shader_block_size(g_shader_compact, g_ncode, CODE_BLOCK);
+        bool own = need > block;
         uint32_t bs = own ? (need + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1)
-                          : CODE_BLOCK;
+                          : block;
         DkMemBlockMaker mm;
         dkMemBlockMakerDefaults(&mm, g_nvn.dev, bs);
         mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
@@ -2073,7 +2119,7 @@ static void missing_identity(uint64_t key, const uint8_t *ctl, uint32_t ctl_size
 {
     static uint64_t seen[256];
     static unsigned n;
-    if (n >= (g_o2n_gfx.diagnostics ? O2N_ARRAY_SIZE(seen) : 4u) ||
+    if (n >= (g_o2n_gfx.diagnostics ? O2N_ARRAY_SIZE(seen) : 16u) ||
         o2n_log_get_level() == O2N_LOG_OFF) {
         return;
     }
@@ -2217,7 +2263,7 @@ typedef struct {
     uint64_t seq;   /* the order of requests, then of finished reads */
     uint64_t asked; /* tick of the request */
     uint8_t *buf;
-    uint32_t size;
+    uint32_t size, original;
     uint32_t state;
 } PfEnt;
 
@@ -2232,6 +2278,7 @@ static struct {
     FILE *f[O2N_PACK_PARTS + 1];
     /* Since the start, under lock. */
     uint64_t asked, dropped, evicted, failed_reads, found, waited, wait_ticks, own;
+    uint64_t compressed, saved;
     uint64_t heap_skips; /* reads left out for the runtime heap's room (pf_heap_room) */
     uint64_t reads, queue_ticks, read_ticks; /* the thread's reads: request to start, the read */
 } g_pf;
@@ -2413,12 +2460,23 @@ static void pf_main(void *arg)
                 buf = NULL;
             }
         }
+        uint32_t original = size;
+        if (buf && g_shader_compact && !part->compressed && pf_heap_room(size)) {
+            static void *state; /* sole prefetch worker, independent of the small thread stack */
+            if (!state) {
+                state = malloc(LZ4_sizeofState());
+            }
+            buf = o2n_shader_pack_ram(state, buf, &size);
+        }
         mutexLock(&g_pf.lock);
         g_pf.reads++;
         g_pf.read_ticks += armGetSystemTick() - r0;
         if (buf) {
             e->buf = buf;
             e->size = size;
+            e->original = original;
+            g_pf.compressed += size < original;
+            g_pf.saved += original - size;
             e->seq = ++g_pf.seq;
             e->state = PF_READY;
             g_pf.bytes += size;
@@ -2524,6 +2582,7 @@ static uint8_t *pf_take(uint64_t key, uint32_t size)
         return NULL;
     }
     uint8_t *buf = NULL;
+    uint32_t stored = 0;
     bool waited = false;
     uint64_t t0 = armGetSystemTick();
     mutexLock(&g_pf.lock);
@@ -2552,7 +2611,8 @@ static uint8_t *pf_take(uint64_t key, uint32_t size)
             condvarWaitTimeout(&g_pf.done, &g_pf.lock, 10000000ull);
             continue;
         }
-        if (e->size == size) {
+        if (e->original == size) {
+            stored = e->size;
             buf = e->buf;
             g_pf.found++;
         } else {
@@ -2568,7 +2628,7 @@ static uint8_t *pf_take(uint64_t key, uint32_t size)
         g_pf.wait_ticks += armGetSystemTick() - t0;
     }
     mutexUnlock(&g_pf.lock);
-    return buf;
+    return o2n_shader_unpack_ram(buf, stored, size);
 }
 
 static void note_loaded(uint64_t key, const PackPart *part)
@@ -2961,16 +3021,42 @@ static NvnShader *load_shader(uint64_t key)
         free(buf);
         return NULL;
     }
+    /* Both synchronous reads and prefetch hold only the stored span until
+       a shader is requested. Decode on the graphics service thread. */
+    uint32_t entry_size = e->size;
+    if (part->compressed) {
+        memcpy(&entry_size, buf, sizeof(entry_size));
+        uint8_t *decoded = entry_size >= sizeof(O2nPackEntry) + sizeof(O2nDkshHeader) &&
+                           entry_size <= O2N_PACK_LZ4_LIMIT ? malloc(entry_size) : NULL;
+        if (!decoded || o2n_lz4_decompress(buf + 4, e->size - 4, decoded, entry_size) !=
+                            (long)entry_size) {
+            O2N_ERR("NVN: shader %016lx: LZ4 decode failed (%u to %u bytes)",
+                    (unsigned long)key, e->size, entry_size);
+            free(decoded);
+            free(buf);
+            return NULL;
+        }
+        free(buf);
+        buf = decoded;
+    }
+    if (entry_size < sizeof(O2nPackEntry)) {
+        free(buf);
+        return NULL;
+    }
     const O2nPackEntry *pe = (const O2nPackEntry *)buf;
     uint32_t nb = (uint32_t)pe->ncbuf + pe->ntex + pe->nimg + pe->nsbuf;
     uint32_t hdr = (uint32_t)((sizeof(O2nPackEntry) + nb * 2 + pe->nc2tex * sizeof(O2nPackC2Tex) +
                                7) &
                               ~7u);
+    if (entry_size < hdr + sizeof(O2nDkshHeader)) {
+        free(buf);
+        return NULL;
+    }
     const O2nDkshHeader *dh = (const O2nDkshHeader *)(buf + hdr);
-    if (e->size < hdr + sizeof(O2nDkshHeader) || pe->ncbuf > 16 || pe->ntex > NVN_SH_MAX_BIND ||
+    if (pe->ncbuf > 16 || pe->ntex > NVN_SH_MAX_BIND ||
         pe->nc2tex > NVN_SH_MAX_BIND || pe->nimg > 8 || pe->nsbuf > 16 ||
         dh->magic != O2N_DKSH_MAGIC ||
-        dh->program_count != 1 || (uint64_t)dh->control_size + dh->code_size > e->size - hdr) {
+        dh->program_count != 1 || (uint64_t)dh->control_size + dh->code_size > entry_size - hdr) {
         O2N_ERR("NVN: shader %016lx: bad pack entry", (unsigned long)key);
         free(buf);
         return NULL;
@@ -3058,6 +3144,9 @@ static NvnShader *load_shader(uint64_t key)
     s->push_buffers = pe->dk_stage == DkStage_Compute && pe->push_buffers < 0x80
                           ? pe->push_buffers : 0;
     s->tiled_upload = pe->dk_stage == DkStage_Compute && (pe->flags & O2N_PACK_TILED_UPLOAD);
+    if (s->tiled_upload) {
+        O2N_INFO("NVN: tiled upload enabled for %016lx", (unsigned long)s->key);
+    }
     for (uint32_t i = 0; i < s->ncbuf; i++, b += 2) {
         s->cbuf[i] = (NvnBind){b[0], b[1]};
     }
@@ -4084,7 +4173,7 @@ static uint32_t make_device(uint32_t origin, uint32_t depth)
     if (gc) {
         g_gpu_sms = gc->num_gpc * gc->num_tpc_per_gpc;
         g_gpu_warps = gc->sm_arch_warp_count;
-        O2N_INFO("NVN: GPU %u SMs x %u warps: %u KiB of scratch per queue (0x%x per warp)",
+        O2N_INFO("NVN: GPU %u SMs x %u warps: %u KiB maximum graphics scratch (0x%x per warp)",
                  g_gpu_sms, g_gpu_warps,
                  (unsigned)(((uint64_t)g_queue_scratch * g_gpu_sms * g_gpu_warps) >> 10),
                  g_queue_scratch);
@@ -4105,8 +4194,12 @@ static uint64_t g_map_headroom = 128ull << 20; /* gpu_map_headroom_mib */
 #define GPU_MAP_WAIT_EARLY 20u
 #define GPU_MAP_WAIT_KEEP (4ull << 20)
 
-void o2n_nvn_set_shader_prefetch(uint32_t mib)
+void o2n_nvn_set_shader_prefetch(uint32_t mib, bool compact)
 {
+    g_shader_compact = compact;
+    if (compact) {
+        O2N_INFO("NVN: compact shader RAM, compressed prefetch and demand graphics scratch");
+    }
     if (mib) {
         g_pf_bytes = mib << 20;
         g_pf_ents = PF_ENTS_MAX;
@@ -7133,11 +7226,16 @@ static uint32_t pool_block(uint32_t slot, bool destroy);
 /* Blocks came or went: raw global memory's table is out of date (raw_stage). */
 static uint32_t g_raw_gen = 1;
 
+void o2n_nvn_raw_changed(void)
+{
+    __atomic_add_fetch(&g_raw_gen, 1, __ATOMIC_RELEASE);
+}
+
 /* Service thread. A span the set refuses (no room, or an overlap that
    should not happen) makes every lookup walk the pools again. */
 void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size, uint64_t off)
 {
-    __atomic_add_fetch(&g_raw_gen, 1, __ATOMIC_RELEASE);
+    o2n_nvn_raw_changed();
     const uint32_t aux = (off & 0xFFF) || (off >> 12) >= NVN_SPAN_OFF_NONE
                              ? NVN_SPAN_OFF_NONE
                              : (uint32_t)(off >> 12);
@@ -7155,7 +7253,7 @@ void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size, uint64_t o
 
 void o2n_nvn_gpu_span_drop(uint32_t slot)
 {
-    __atomic_add_fetch(&g_raw_gen, 1, __ATOMIC_RELEASE);
+    o2n_nvn_raw_changed();
     (void)o2n_spanset_drop(&g_nvn_gpu_spans, slot);
 }
 
@@ -9200,8 +9298,10 @@ static uint32_t tex_init(NvnCall *c)
     NvnPoolHost *ph = &g_nvn.pools[h->pool - 1];
     h->pool_serial = ph->serial;
     const O2nNvnFormat *upload_format = o2n_nvn_format(h->format);
-    h->raw_upload = (ph->flags & NVN_POOL_VIRTUAL) && t->target == NVN_TARGET_2D &&
-                    !t->flags && !t->cut && h->samples == 1 && upload_format &&
+    h->sample_flags = t->flags;
+    h->raw_upload = !(ph->flags & NVN_POOL_SHADER_CODE) &&
+                    t->target == NVN_TARGET_2D && !(t->off & 127) &&
+                    !(t->flags & ~NVN_TEX_IMAGE) && !t->cut && h->samples == 1 && upload_format &&
                     upload_format->image && !(upload_format->flags & O2N_FMT_DEPTH);
     {
         uint32_t tk = top_add(t, c->a[1], h->pool, c->a[3], c->p[1]);
@@ -11011,7 +11111,7 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags, uint32_t request)
     cm.userData = q;
     cm.cbAddMem = cb_add_mem;
     q->cb = r->ring ? dkCmdBufCreate(&cm) : NULL;
-    uint32_t scratch = main_taken ? SMALL_SCRATCH_PER_WARP : g_queue_scratch;
+    uint32_t scratch = main_taken || g_shader_compact ? SMALL_SCRATCH_PER_WARP : g_queue_scratch;
     DkQueueMaker qm;
     dkQueueMakerDefaults(&qm, g_nvn.dev);
     qm.perWarpScratchMemorySize = scratch;
@@ -11029,7 +11129,7 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags, uint32_t request)
         O2N_INFO("NVN: deko3d queue %u: scratch 0x%x per warp (%lu KiB), command memory %u KiB, ring %u KiB%s",
                  slot, scratch, (unsigned long)(((uint64_t)scratch * sms * warps) >> 10),
                  qm.commandMemorySize >> 10, r->nslices * RING_SLICE >> 10,
-                 main_taken ? "; the first queue has scratch for every shader" : "");
+                 g_shader_compact ? "; compact" : main_taken ? "; main queue has full scratch" : "");
     }
     if (!q->q) {
         O2N_ERR("NVN: deko3d queue %u: failed", slot);
@@ -11092,6 +11192,10 @@ static uint32_t queue_fini(uint32_t slot)
         }
         g_cs_armed[slot - 1] = g_cs_readers[slot - 1] = false;
         dkQueueDestroy(q->q);
+        if (g_gfx_extra[slot - 1]) {
+            dkMemBlockDestroy(g_gfx_extra[slot - 1]);
+            g_gfx_extra[slot - 1] = NULL;
+        }
     }
     if (q->cb) {
         dkCmdBufDestroy(q->cb);
@@ -11143,7 +11247,7 @@ static uint32_t queue_fini(uint32_t slot)
 
 static void dd_kept(uint32_t slot, const NvnTexHost *h);
 
-extern bool o2n_dk_bc5_block_view(DkImage *dst, const DkImage *src);
+extern bool o2n_dk_bc_block_view(DkImage *dst, const DkImage *src);
 
 static bool g_bc5_block_views;
 
@@ -11152,19 +11256,20 @@ void o2n_nvn_set_bc5_block_views(bool on)
     g_bc5_block_views = on;
 }
 
-static bool bc5_block_view(const NvnTexHost *h, const NvnView *view)
+static bool bc_block_view(const NvnTexHost *h, const NvnView *view)
 {
-    return g_bc5_block_views && h && h->format == 0x4b && h->target == NVN_TARGET_2D &&
-           h->levels == 1 &&
+    return g_bc5_block_views && h && h->target == NVN_TARGET_2D && h->levels == 1 &&
            !h->cut && h->layers == 1 && h->samples == 1 && !h->pitch_linear &&
-           (view->set & NVN_VIEW_FORMAT) && view->format == 0x2f &&
+           (view->set & NVN_VIEW_FORMAT) &&
+           ((h->format == 0x49 && view->format == 0x2c) ||
+            (h->format == 0x4b && view->format == 0x2f)) &&
            (!(view->set & NVN_VIEW_TARGET) || view->target == NVN_TARGET_2D);
 }
 
-static bool bc5_region_fits(const RecTarget *target, const NvnCopyRegion *region)
+static bool bc_region_fits(const RecTarget *target, const NvnCopyRegion *region)
 {
     const NvnTexHost *h = nvn_tex_host(target->tex);
-    if (!bc5_block_view(h, &target->view)) {
+    if (!bc_block_view(h, &target->view)) {
         return true;
     }
     uint32_t w = (h->width + 3) / 4, hgt = (h->height + 3) / 4;
@@ -11173,7 +11278,7 @@ static bool bc5_region_fits(const RecTarget *target, const NvnCopyRegion *region
                 (uint64_t)region->x + region->width <= w &&
                 (uint64_t)region->y + region->height <= hgt;
     if (!fits) {
-        ONCE("NVN: copy or clear region outside a %ux%u BC5 integer block view", w, hgt);
+        ONCE("NVN: copy or clear region outside a %ux%u BC integer block view", w, hgt);
     }
     return fits;
 }
@@ -11195,7 +11300,7 @@ static bool view_fits(uint32_t slot, const NvnTexHost *h, const NvnView *view)
         uint32_t bw = 1, bh = 1, vbw = 1, vbh = 1;
         uint32_t b = tf && tf->image ? o2n_dk_format_block(tf->image, &bw, &bh) : 0;
         uint32_t vb = vf && vf->image ? o2n_dk_format_block(vf->image, &vbw, &vbh) : 0;
-        if (b && vb && (b != vb || bw != vbw || bh != vbh) && !bc5_block_view(h, view)) {
+        if (b && vb && (b != vb || bw != vbw || bh != vbh) && !bc_block_view(h, view)) {
             snprintf(why, sizeof(why), "format 0x%x (%u bytes a %ux%u block, the image's %u a %ux%u)",
                      view->format, vb, vbw, vbh, b, bw, bh);
         }
@@ -11265,17 +11370,22 @@ static bool target_view(const RecTarget *t, DkImageView *v)
     if (!o2n_nvn_view(t->tex, t->view.set ? &t->view : NULL, v)) {
         return false;
     }
-    if (bc5_block_view(h, &t->view)) {
+    if (bc_block_view(h, &t->view)) {
         if (!h->block_view) {
             h->block_view = malloc(sizeof(*h->block_view));
         }
-        if (!h->block_view || !o2n_dk_bc5_block_view(h->block_view, &h->img)) {
-            ONCE("NVN: BC5 integer block view could not alias the tiled image");
+        if (!h->block_view || !o2n_dk_bc_block_view(h->block_view, &h->img)) {
+            ONCE("NVN: BC integer block view could not alias the tiled image");
             return false;
         }
         v->pImage = h->block_view;
-        ONCE("NVN: BC5 integer block view: texture %u uses %ux%u RGBA32_UINT blocks",
-             t->tex, (h->width + 3) / 4, (h->height + 3) / 4);
+        if (h->format == 0x49) {
+            ONCE("NVN: BC4 integer block view: texture %u uses %ux%u RGBA16_UINT blocks",
+                 t->tex, (h->width + 3) / 4, (h->height + 3) / 4);
+        } else {
+            ONCE("NVN: BC5 integer block view: texture %u uses %ux%u RGBA32_UINT blocks",
+                 t->tex, (h->width + 3) / 4, (h->height + 3) / 4);
+        }
     }
     /* A 3D texture as a target or copy side is the whole volume, as 3D: for
        a 3D image deko3d's release build moves a target view's start by
@@ -12218,6 +12328,8 @@ static uint32_t *raw_table(uint32_t s)
     return (uint32_t *)((uint8_t *)dkMemBlockGetCpuAddr(g_raw_mb) + s * RAW_TABLE);
 }
 
+static uint32_t raw_find(uint32_t s, uint64_t a);
+
 static void raw_build(DkCmdBuf cb)
 {
     RawEnt *e = malloc(sizeof(RawEnt) * (RAW_ENTRIES - 1));
@@ -12225,6 +12337,25 @@ static void raw_build(DkCmdBuf cb)
         return;
     }
     uint32_t n = 0, lost = 0;
+    /* Admit CPU pointers before identity aliases at the table limit. */
+    for (uint32_t i = 0, top = nvn_pools_top(); i < top; i++) {
+        const NvnPoolHost *h = &g_nvn.pools[i];
+        uint64_t c = (uintptr_t)h->cpu;
+        if (!__atomic_load_n(&h->used, __ATOMIC_ACQUIRE) || !c ||
+            (h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_VIRTUAL))) {
+            continue;
+        }
+        if (h->state == 1 && h->gpu) {
+            raw_add(e, &n, &lost, c, c + h->size, h->gpu);
+        } else {
+            for (const NvnRange *r = h->ranges; r; r = r->next) {
+                if (!r->disp_only) {
+                    raw_add(e, &n, &lost, c + r->lo, c + r->hi, r->gpu);
+                }
+            }
+        }
+    }
+    uint32_t cpu_n = n;
     for (uint32_t i = 0, top = nvn_pools_top(); i < top; i++) {
         const NvnPoolHost *h = &g_nvn.pools[i];
         uint64_t c = (uint64_t)(uintptr_t)h->cpu;
@@ -12235,20 +12366,17 @@ static void raw_build(DkCmdBuf cb)
         if (whole) {
             raw_add(e, &n, &lost, h->gpu, h->gpu + h->size, h->gpu);
         }
+        if (whole && h->vp && g_nvn_raw_bind) {
+            uint64_t alias = o2n_nvn_upload_alias(h);
+            if (alias) {
+                raw_add(e, &n, &lost, alias, alias + h->size, h->gpu);
+            }
+        }
         if ((h->flags & NVN_POOL_VIRTUAL) || !c) {
             continue;
         }
         for (const NvnRange *r = h->ranges; r; r = r->next) {
             raw_add(e, &n, &lost, r->gpu, r->gpu + (r->hi - r->lo), r->gpu);
-        }
-        if (whole) {
-            raw_add(e, &n, &lost, c, c + h->size, h->gpu);
-            continue;
-        }
-        for (const NvnRange *r = h->ranges; r; r = r->next) {
-            if (!r->disp_only) {
-                raw_add(e, &n, &lost, c + r->lo, c + r->hi, r->gpu);
-            }
         }
     }
     uint64_t base = n ? ~0ull : 0;
@@ -12269,6 +12397,13 @@ static void raw_build(DkCmdBuf cb)
             m1 += e[k].win;
             e[m++] = e[k];
         } else {
+            static unsigned omitted;
+            if (omitted < 16) {
+                omitted++;
+                O2N_ERR("NVN: raw window miss cpu=%u addr=%lx gpu=%lx size=%lx bases=%lx/%lx", k < cpu_n,
+                        (unsigned long)e[k].lo, (unsigned long)e[k].gpu, (unsigned long)sz,
+                        (unsigned long)base, (unsigned long)base1);
+            }
             lost++;
         }
     }
@@ -12310,6 +12445,25 @@ static void raw_build(DkCmdBuf cb)
         O2N_ERR("NVN: raw global memory: %u block(s) left out of the pool table (past %u entries "
                 "or past both 4 GiB windows): shader accesses there do nothing",
                 lost, RAW_ENTRIES - 1);
+    }
+    /* Check the last page after resolving overlaps, including expansions
+       whose shorter predecessor had the same CPU base. */
+    static uint32_t checked_serial[NVN_MAX_POOLS], reports;
+    for (uint32_t i = 0, top = nvn_pools_top(); i < top && reports < 48; i++) {
+        const NvnPoolHost *h = &g_nvn.pools[i];
+        const NvnRange *r = h->ranges;
+        if (!h->used || !h->cpu || !r || !r->next || r->hi < h->size ||
+            (h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_VIRTUAL)) ||
+            checked_serial[i] == h->serial || h->size < 4096) {
+            continue;
+        }
+        uint64_t tail = (uintptr_t)h->cpu + h->size - 4096;
+        uint32_t row = raw_find(s, tail);
+        checked_serial[i] = h->serial;
+        reports++;
+        O2N_INFO("NVN: raw expanded pool %u serial=%u last page=%lx row=%u hit=%u gpu=%lx",
+                 i + 1, h->serial, (unsigned long)tail, row, row != 0,
+                 (unsigned long)(r->lo <= h->size - 4096 ? r->gpu + h->size - 4096 - r->lo : 0));
     }
     g_raw_slot = s;
     g_raw_base = base;
@@ -14571,19 +14725,133 @@ static uint32_t nvn_stage_mask_to_dk(uint32_t m)
 static DkMemBlock g_upload_code;
 static DkShader g_upload_shader;
 
+typedef enum {
+    UP_OK, UP_OVERLAP, UP_UNKNOWN, UP_BUFFER, UP_STALE, UP_FLAGS, UP_TARGET,
+    UP_PARTIAL, UP_MULTI, UP_PENDING, UP_SHADER, UP_NO_OWNER, UP_COUNT
+} UploadResult;
+
 typedef struct {
-    uint64_t lo, hi;
-    bool convert;
-    uint8_t images; /* saturates at two: an aliased range is ambiguous */
+    O2nUploadSpan back, view;
+    uint64_t gpu;
+    uint32_t owner;
+    UploadResult result;
+    bool eligible;
 } TiledUpload;
 
 static TiledUpload g_upload[2 * O2N_UPLOAD_BANK_RECORDS];
+static uint64_t g_up_count[UP_COUNT], g_up_bytes, g_up_late;
+static uint32_t g_pending_n;
+static NvnQueueHost *g_pending_q;
 _Static_assert(sizeof(O2nUploadRecord) == 32, "compute copy batch ABI");
 
 static int upload_cmp(const void *a, const void *b)
 {
-    uint64_t x = ((const TiledUpload *)a)->lo, y = ((const TiledUpload *)b)->lo;
-    return x < y ? -1 : x > y;
+    const O2nUploadSpan *x = &((const TiledUpload *)a)->back;
+    const O2nUploadSpan *y = &((const TiledUpload *)b)->back;
+    if (x->slot != y->slot) {
+        return x->slot < y->slot ? -1 : 1;
+    }
+    return x->offset < y->offset ? -1 : x->offset > y->offset;
+}
+
+static bool upload_resolve(TiledUpload *u, uint64_t addr, uint32_t bytes)
+{
+    uint64_t off;
+    bool cross;
+    uint32_t slot = o2n_nvn_cpu_pool(addr, bytes, &off, &cross);
+    if (slot) {
+        u->back = (O2nUploadSpan){slot, g_nvn.pools[slot - 1].serial, off, bytes};
+    } else if (!o2n_nvn_upload_virtual(addr, bytes, &u->back)) {
+        for (uint32_t i = 0, top = nvn_pools_top(); i < top; i++) {
+            const NvnPoolHost *p = &g_nvn.pools[i];
+            if (!p->used || p->vp) {
+                continue;
+            }
+            if (p->state == 1 && p->mb && o2n_upload_alias(addr, bytes, p->gpu, p->size, &off)) {
+                u->back = (O2nUploadSpan){i + 1, p->serial, off, bytes};
+                break;
+            }
+            for (const NvnRange *r = p->ranges; r; r = r->next) {
+                if (o2n_upload_alias(addr, bytes, r->gpu, r->hi - r->lo, &off)) {
+                    u->back = (O2nUploadSpan){i + 1, p->serial, r->lo + off, bytes};
+                    break;
+                }
+            }
+            if (u->back.slot) {
+                break;
+            }
+        }
+        if (!u->back.slot) {
+            for (uint32_t b = 0; b < NVN_TEX_BLOCKS && !u->back.slot; b++) {
+                const NvnTexHost *blk = g_nvn.tex[b];
+                for (uint32_t i = 0; blk && i < NVN_TEX_BLOCK; i++) {
+                    const NvnTexHost *t = &blk[i];
+                    if (t->used && t->ok && !t->fini && t->pool && t->poff >= 0 &&
+                        !g_nvn.pools[t->pool - 1].vp &&
+                        o2n_upload_alias(addr, bytes, dkImageGetGpuAddr(&t->img), t->ibytes, &off)) {
+                        u->back = (O2nUploadSpan){t->pool, t->pool_serial, t->poff + off, bytes};
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (!u->back.slot) {
+        return false;
+    }
+    const NvnPoolHost *p = &g_nvn.pools[u->back.slot - 1];
+    if (!p->used || p->serial != u->back.serial || u->back.offset + bytes > p->size) {
+        return false;
+    }
+    u->view = u->back;
+    if (p->flags & NVN_POOL_PHYSICAL) {
+        return o2n_nvn_upload_view(u->back, &u->view, &u->gpu);
+    }
+    if (p->state == 1 && p->mb) {
+        u->gpu = p->gpu + u->back.offset;
+    }
+    for (const NvnRange *r = p->ranges; r; r = r->next) {
+        if (u->back.offset < r->hi && u->back.offset + bytes > r->lo) {
+            if (r->users.has_buf || r->disp_only) {
+                u->result = UP_BUFFER;
+            }
+            if (u->back.offset >= r->lo && u->back.offset + bytes <= r->hi) {
+                u->gpu = r->gpu + u->back.offset - r->lo;
+            }
+        }
+    }
+    return u->gpu && u->gpu < (1ull << 40);
+}
+
+static UploadResult upload_match(TiledUpload *u)
+{
+    UploadResult result = UP_NO_OWNER;
+    u->owner = 0;
+    for (uint32_t b = 0; b < NVN_TEX_BLOCKS; b++) {
+        const NvnTexHost *blk = g_nvn.tex[b];
+        for (uint32_t i = 0; blk && i < NVN_TEX_BLOCK; i++) {
+            const NvnTexHost *t = &blk[i];
+            if (!t->used || t->fini || t->pool != u->view.slot || t->poff < 0) {
+                continue;
+            }
+            O2nUploadSpan image = {t->pool, t->pool_serial, t->poff, t->ibytes ? t->ibytes : t->bytes};
+            if (image.serial != u->view.serial) {
+                result = UP_STALE;
+                continue;
+            }
+            if (!o2n_upload_overlap(u->view, image)) {
+                continue;
+            }
+            if (u->owner) {
+                return UP_MULTI;
+            }
+            u->owner = b * NVN_TEX_BLOCK + i + 1;
+            result = !t->ok || t->target != NVN_TARGET_2D ? UP_TARGET :
+                     !t->raw_upload || t->pitch_linear || (u->gpu & 127) ? UP_FLAGS :
+                     !o2n_upload_owner(u->view, image, true) ? UP_PARTIAL : UP_OK;
+        }
+    }
+    return result;
 }
 
 static bool upload_shader(void)
@@ -14613,13 +14881,40 @@ static bool upload_shader(void)
     return dkShaderIsValid(&g_upload_shader);
 }
 
-/* The game's shader only copies or fills bytes. Convert full sector groups
-   written from CPU staging into single-owner, tiled virtual textures. The
-   compute command uses the same pitch address as the upload, so it works
-   across the physical runs backing a virtual texture. */
+static uint32_t g_upload_dispatches, g_upload_matched, g_upload_eligible;
+static uint32_t g_upload_converted, g_upload_unreadable;
+
+static void upload_report(void)
+{
+    O2N_INFO("NVN: tiled upload: dispatches=%u matched=%u eligible_records=%u "
+             "converted_batches=%u unreadable=%u",
+             __atomic_load_n(&g_upload_dispatches, __ATOMIC_RELAXED),
+             __atomic_load_n(&g_upload_matched, __ATOMIC_RELAXED),
+             __atomic_load_n(&g_upload_eligible, __ATOMIC_RELAXED),
+             __atomic_load_n(&g_upload_converted, __ATOMIC_RELAXED),
+             __atomic_load_n(&g_upload_unreadable, __ATOMIC_RELAXED));
+#define UP_READ(k) ((unsigned long)__atomic_load_n(&g_up_count[k], __ATOMIC_RELAXED))
+    O2N_INFO("NVN: tiled upload: overlapping_record=%lu dst_unresolved=%lu buffer_range=%lu no_owner=%lu "
+             "stale_serial=%lu unsupported_flags=%lu unsupported_target=%lu partial_image=%lu "
+             "multiple_images=%lu pending_queued=%lu shader_failed=%lu converted_records=%lu "
+             "converted_bytes=%lu late_records=%lu",
+             UP_READ(UP_OVERLAP), UP_READ(UP_UNKNOWN), UP_READ(UP_BUFFER), UP_READ(UP_NO_OWNER),
+             UP_READ(UP_STALE),
+             UP_READ(UP_FLAGS), UP_READ(UP_TARGET), UP_READ(UP_PARTIAL), UP_READ(UP_MULTI),
+             UP_READ(UP_PENDING), UP_READ(UP_SHADER), UP_READ(UP_OK),
+             (unsigned long)__atomic_load_n(&g_up_bytes, __ATOMIC_RELAXED),
+             (unsigned long)__atomic_load_n(&g_up_late, __ATOMIC_RELAXED));
+#undef UP_READ
+}
+
 static void tiled_upload(NvnQueueHost *q, const NvnShader *cs, const uint32_t groups[3])
 {
-    if (!cs || !cs->tiled_upload || groups[1] != 1 || groups[2] != 1 ||
+    __atomic_add_fetch(&g_upload_dispatches, 1, __ATOMIC_RELAXED);
+    if (!cs || !cs->tiled_upload) {
+        return;
+    }
+    __atomic_add_fetch(&g_upload_matched, 1, __ATOMIC_RELAXED);
+    if (groups[1] != 1 || groups[2] != 1 ||
         groups[0] > 2 * O2N_UPLOAD_BANK_RECORDS) {
         return;
     }
@@ -14632,6 +14927,9 @@ static void tiled_upload(NvnQueueHost *q, const NvnShader *cs, const uint32_t gr
             ? gpu_cpu_any(ubo[bank][0] + off, sizeof(O2nUploadRecord)) : NULL;
         O2nUploadRecord r;
         if (!data || o2n_safe_copy(&r, data, sizeof(r))) {
+            __atomic_add_fetch(&g_upload_unreadable, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_upload_eligible, eligible, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_up_count[UP_UNKNOWN], eligible, __ATOMIC_RELAXED);
             ONCE("NVN: tiled upload batch parameters could not be read");
             return;
         }
@@ -14647,85 +14945,198 @@ static void tiled_upload(NvnQueueHost *q, const NvnShader *cs, const uint32_t gr
         bool convert = o2n_upload_tiled_copy(&r, bytes) &&
             (gpu_cpu_any(r.src, bytes) || o2n_nvn_cpu_pool(r.src, bytes, &src_off, &cross));
         eligible += convert;
-        g_upload[n++] = (TiledUpload){r.dst, r.dst + bytes, convert, 0};
+        TiledUpload *u = &g_upload[n++];
+        *u = (TiledUpload){.eligible = convert};
+        if (!upload_resolve(u, r.dst, bytes) || !g_raw_mb ||
+            !raw_find(g_raw_slot, r.dst) ||
+            raw_find(g_raw_slot, r.dst) != raw_find(g_raw_slot, r.dst + bytes - 1)) {
+            u->result = UP_UNKNOWN;
+        }
+        static unsigned samples;
+        if (convert && samples < 16) {
+            samples++;
+            O2N_INFO("NVN: upload dst=%lx bytes=%u backing=%u/%u+%lx view=%u+%lx pitch=%lx",
+                     (unsigned long)r.dst, bytes, u->back.slot, u->back.serial,
+                     (unsigned long)u->back.offset, u->view.slot, (unsigned long)u->view.offset,
+                     (unsigned long)u->gpu);
+        }
     }
     if (!eligible) {
         return;
     }
+    __atomic_add_fetch(&g_upload_eligible, eligible, __ATOMIC_RELAXED);
     qsort(g_upload, n, sizeof(*g_upload), upload_cmp);
-    uint64_t prev_end = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        TiledUpload *r = &g_upload[i];
-        if (r->lo < prev_end || (i + 1 < n && r->hi > g_upload[i + 1].lo)) {
-            r->convert = false;
-        }
-        prev_end = prev_end > r->hi ? prev_end : r->hi;
-    }
-    for (uint32_t b = 0; b < NVN_TEX_BLOCKS; b++) {
-        const NvnTexHost *blk = g_nvn.tex[b];
-        for (uint32_t i = 0; blk && i < NVN_TEX_BLOCK; i++) {
-            const NvnTexHost *t = &blk[i];
-            if (!t->used || !t->ok || t->fini || !t->pool || !t->gpu || !t->ibytes ||
-                !(g_nvn.pools[t->pool - 1].flags & NVN_POOL_VIRTUAL) ||
-                t->pool_serial != g_nvn.pools[t->pool - 1].serial ||
-                t->gpu >= g_upload[n - 1].hi || t->gpu + t->ibytes <= g_upload[0].lo) {
-                continue;
-            }
-            uint32_t lo = 0, hi = n;
-            while (lo < hi) {
-                uint32_t mid = lo + (hi - lo) / 2;
-                if (g_upload[mid].lo + O2N_UPLOAD_MAX_BYTES <= t->gpu) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            for (; lo < n && g_upload[lo].lo < t->gpu + t->ibytes; lo++) {
-                TiledUpload *r = &g_upload[lo];
-                if (r->convert && r->hi > t->gpu) {
-                    r->convert = t->raw_upload && r->lo >= t->gpu && r->hi <= t->gpu + t->ibytes &&
-                                 !r->images;
-                    r->images++;
-                }
-            }
-        }
-    }
+    O2nUploadSpan prev = {0};
     bool bound = false;
-    uint32_t bytes = 0;
+    DkBufExtents storage = {0};
     for (uint32_t i = 0; i < n; i++) {
-        const TiledUpload *r = &g_upload[i];
-        if (!r->convert || !r->images) {
+        TiledUpload *u = &g_upload[i];
+        bool overlap = o2n_upload_overlap(prev, u->back) ||
+                       (i + 1 < n && o2n_upload_overlap(u->back, g_upload[i + 1].back));
+        if (prev.slot != u->back.slot || prev.offset + prev.length < u->back.offset + u->back.length) {
+            prev = u->back;
+        }
+        if (!u->eligible) {
+            continue;
+        }
+        if (overlap) {
+            u->result = UP_OVERLAP;
+        } else if (u->result == UP_OK) {
+            u->result = upload_match(u);
+            if (u->result == UP_NO_OWNER && !u->owner && !(u->gpu & 127)) {
+                u->result = UP_PENDING;
+                g_pending_n = n;
+                g_pending_q = q;
+            }
+        }
+        if (u->result == UP_OK && !bound && !upload_shader()) {
+            u->result = UP_SHADER;
+        }
+        /* A range can be much larger than the buffer it contains. Probe
+           ownership for diagnostics only, without authorizing any writes. */
+        if (u->result == UP_BUFFER && g_presents_seen < 120) {
+            static unsigned probes;
+            if (probes < 16) {
+                TiledUpload probe = *u;
+                UploadResult match = upload_match(&probe);
+                probes++;
+                O2N_INFO("NVN: upload buffer range pool=%u/%u+%lx bytes=%lu owner=%u match=%u",
+                         u->view.slot, u->view.serial, (unsigned long)u->view.offset,
+                         (unsigned long)u->view.length, probe.owner, match);
+            }
+        }
+        __atomic_add_fetch(&g_up_count[u->result], 1, __ATOMIC_RELAXED);
+        if (u->result != UP_OK) {
             continue;
         }
         if (!bound) {
-            if (!upload_shader()) {
-                ONCE("NVN: tiled upload conversion shader unavailable");
-                return;
-            }
             dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
             const DkShader *shader = &g_upload_shader;
             dkCmdBufBindShaders(q->cb, DkStageFlag_Compute, &shader, 1);
             bound = true;
         }
-        uint64_t begin = r->lo, end = r->hi;
-        while (i + 1 < n && g_upload[i + 1].convert && g_upload[i + 1].images &&
-               g_upload[i + 1].lo == end && g_upload[i + 1].hi - begin <= (4u << 20)) {
-            end = g_upload[++i].hi;
+        o2n_nvn_raw_image(u->owner, nvn_tex_host(u->owner));
+        if (storage.size && (storage.addr + storage.size != u->gpu ||
+                             storage.size + u->back.length > (4u << 20))) {
+            dkCmdBufBindStorageBuffers(q->cb, DkStage_Compute, 0, &storage, 1);
+            dkCmdBufDispatchCompute(q->cb, storage.size / O2N_UPLOAD_SECTORS, 1, 1);
+            storage.size = 0;
         }
-        DkBufExtents storage = {begin, (uint32_t)(end - begin)};
-        dkCmdBufBindStorageBuffers(q->cb, DkStage_Compute, 0, &storage, 1);
-        dkCmdBufDispatchCompute(q->cb, storage.size / O2N_UPLOAD_SECTORS, 1, 1);
-        bytes += storage.size;
+        if (!storage.size) {
+            storage.addr = u->gpu;
+        }
+        storage.size += (uint32_t)u->back.length;
+        __atomic_add_fetch(&g_up_bytes, u->back.length, __ATOMIC_RELAXED);
     }
     if (bound) {
+        dkCmdBufBindStorageBuffers(q->cb, DkStage_Compute, 0, &storage, 1);
+        dkCmdBufDispatchCompute(q->cb, storage.size / O2N_UPLOAD_SECTORS, 1, 1);
         dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_L2Cache |
                         DkInvalidateFlags_Image | DkInvalidateFlags_Shader);
         const DkShader *shader = &cs->shader;
         dkCmdBufBindShaders(q->cb, DkStageFlag_Compute, &shader, 1);
         q->rs.dirty |= NVN_DIRTY_COMPUTE;
-        ONCE("NVN: converted %u bytes of Switch 2 tiled compute uploads in the first batch",
-             bytes);
+        __atomic_add_fetch(&g_upload_converted, 1, __ATOMIC_RELAXED);
     }
+}
+
+/* Only the most recent dispatch can supply a pending image. Require
+   consecutive complete coverage and revalidate the physical mapping. */
+static void upload_late(NvnQueueHost *q, NvnTexHost *t, uint32_t slot)
+{
+    if (!g_pending_n || q != g_pending_q || !t->raw_upload || !t->ok || t->fini ||
+        t->poff < 0 || !t->ibytes || t->ibytes > (4u << 20) || !t->gpu) {
+        return;
+    }
+    uint64_t next = t->gpu;
+    uint32_t records = 0;
+    for (uint32_t i = 0; i < g_pending_n; i++) {
+        TiledUpload *u = &g_upload[i];
+        if (u->result != UP_PENDING || u->gpu != next) {
+            continue;
+        }
+        O2nUploadSpan view;
+        uint64_t gpu;
+        const NvnPoolHost *p = &g_nvn.pools[u->back.slot - 1];
+        if (u->back.slot == u->view.slot) {
+            if (!p->cpu || __atomic_load_n(&t->raw, __ATOMIC_RELAXED) != NVN_RAW_NO) {
+                return;
+            }
+            TiledUpload check = {0};
+            if (!upload_resolve(&check, (uintptr_t)p->cpu + u->back.offset, u->back.length) ||
+                check.result != UP_OK) {
+                return;
+            }
+            gpu = check.gpu;
+            view = check.view;
+        } else if (!o2n_nvn_upload_view(u->back, &view, &gpu)) {
+            return;
+        }
+        if (!p->used || p->serial != u->back.serial || gpu != next ||
+            !o2n_upload_owner(view, u->view, true) || upload_match(u) != UP_OK || u->owner != slot) {
+            return;
+        }
+        next += u->back.length;
+        records++;
+    }
+    if (next != t->gpu + t->ibytes || !upload_shader()) {
+        return;
+    }
+    NvnProgHost *prog = nvn_prog_host(q->rs.cprog);
+    const DkShader *restore = NULL;
+    for (uint32_t i = 0; prog && prog->state == 1 && i < prog->n; i++) {
+        if (prog->sh[i]->dk_stage == DkStage_Compute) {
+            restore = &prog->sh[i]->shader;
+        }
+    }
+    if (!restore) {
+        return;
+    }
+    g_pending_n = 0;
+    o2n_nvn_raw_image(slot, t);
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    const DkShader *shader = &g_upload_shader;
+    DkBufExtents storage = {t->gpu, (uint32_t)t->ibytes};
+    dkCmdBufBindShaders(q->cb, DkStageFlag_Compute, &shader, 1);
+    dkCmdBufBindStorageBuffers(q->cb, DkStage_Compute, 0, &storage, 1);
+    dkCmdBufDispatchCompute(q->cb, storage.size / O2N_UPLOAD_SECTORS, 1, 1);
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_L2Cache |
+                    DkInvalidateFlags_Image | DkInvalidateFlags_Shader);
+    dkCmdBufBindShaders(q->cb, DkStageFlag_Compute, &restore, 1);
+    q->rs.dirty |= NVN_DIRTY_COMPUTE;
+    __atomic_add_fetch(&g_up_late, records, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_up_bytes, storage.size, __ATOMIC_RELAXED);
+}
+
+/* Keep compute on the queue's original scratch. For larger graphics
+   programs change the 3D local-memory binding in command order, retaining
+   the new block until this queue has drained and been destroyed. */
+static bool ensure_graphics_scratch(NvnQueueHost *q, uint32_t need)
+{
+    if (!g_shader_compact || !q->main || need > g_queue_scratch || !g_gpu_sms || !g_gpu_warps) {
+        return false;
+    }
+    DkMemBlock *block = &g_gfx_extra[q - g_nvn.queues];
+    if (*block) {
+        return true;
+    }
+    uint64_t bytes = (uint64_t)g_queue_scratch * g_gpu_sms * g_gpu_warps;
+    if (bytes > UINT32_MAX || bytes % DK_MEMBLOCK_ALIGNMENT) {
+        return false;
+    }
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)bytes);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    *block = memblock_create(&mm);
+    if (!*block) {
+        ONCE("NVN: graphics scratch expansion failed for 0x%x per warp", need);
+        return false;
+    }
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+    o2n_dk_gfx_scratch(q->cb, dkMemBlockGetGpuAddr(*block), bytes);
+    O2N_INFO("NVN: expanded graphics scratch by %lu KiB for 0x%x per warp",
+             (unsigned long)(bytes >> 10), need);
+    return true;
 }
 
 static void bind_program(NvnQueueHost *q, const RecProgram *r)
@@ -14787,7 +15198,9 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
     uint32_t n = 0;
     for (uint32_t i = 0; i < p->n; i++) {
         if (mask & (1u << p->sh[i]->dk_stage)) {
-            if (p->sh[i]->scratch > q->scratch) {
+            bool graphics = p->sh[i]->dk_stage < DkStage_MaxGraphics;
+            if (p->sh[i]->scratch > q->scratch &&
+                !(graphics && ensure_graphics_scratch(q, p->sh[i]->scratch))) {
                 /* This queue's scratch is too small for it: a compute
                    shader is bound on the big-scratch queue at each
                    dispatch, draws with a graphics one are skipped. */
@@ -14958,7 +15371,7 @@ static DkImageRect rect(const NvnCopyRegion *r)
 static void copy_extent(const RecTarget *t, uint32_t *w, uint32_t *h)
 {
     const NvnTexHost *x = nvn_tex_host(t->tex);
-    if (bc5_block_view(x, &t->view)) {
+    if (bc_block_view(x, &t->view)) {
         *w = (x->width + 3) / 4;
         *h = (x->height + 3) / 4;
         return;
@@ -18451,6 +18864,10 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
 /* At every game present n: ends a summarized frame, starts the next one. */
 static void pass_present(uint64_t n, uint32_t presented)
 {
+    g_pending_n = 0;
+    if (g_upload_matched && (n == 1 || n == 30 || n == 120 || n == 300)) {
+        upload_report();
+    }
     g_presents_seen = n;
     if (g_black_capture) {
         g_black_capture = g_pass_on = false;
@@ -20698,7 +21115,7 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
         return;
     }
     RecTarget t = r->dst;
-    if (!bc5_region_fits(&t, &r->r)) {
+    if (!bc_region_fits(&t, &r->r)) {
         return;
     }
     if (th->target == NVN_TARGET_1D_ARRAY || th->target == NVN_TARGET_2D_ARRAY ||
@@ -22630,28 +23047,64 @@ static inline __attribute__((always_inline)) bool rec_tail(NvnQueueHost *q, uint
    in it in the Switch 2's order is converted now, before the GPU gets the
    command; what the GPU's caches hold of it goes. An image binding is a write
    by the GPU: its texture is no candidate any more. */
-static inline void raw_bind(NvnQueueHost *q, uint64_t h, bool image)
+static inline void raw_bind(NvnQueueHost *q, uint64_t h, bool image, uint32_t stage)
 {
-    if (!g_nvn_raw_bind || !h) {
+    if (!h || (!g_nvn_raw_bind && !image && !g_pending_n)) {
         return;
     }
     uint32_t id = (uint32_t)(h & 0xFFFFFu);
     const NvnRegEntry *e = image ? nvn_reg_find_image(id) : nvn_reg_find(false, id);
     NvnTexHost *t = e ? nvn_tex_host(e->slot) : NULL;
-    uint8_t raw = t ? __atomic_load_n(&t->raw, __ATOMIC_RELAXED) : NVN_RAW_NO;
-    if (raw == NVN_RAW_NO || (!image && raw == NVN_RAW_INIT)) {
+    if (!t) {
         return;
     }
+    uint8_t raw = __atomic_load_n(&t->raw, __ATOMIC_RELAXED);
     if (image) {
-        o2n_nvn_raw_image(e->slot, t);
-    } else if (raw == NVN_RAW_WAITS && o2n_nvn_raw_bound(e->slot, t, g_presents_seen)) {
+        t->raw_upload = false;
+        if (g_nvn_raw_bind && raw != NVN_RAW_NO) {
+            o2n_nvn_raw_image(e->slot, t);
+        }
+        return;
+    }
+    if (g_upload_matched) {
+        upload_late(q, t, e->slot);
+    }
+    bool converted = g_nvn_raw_bind && raw == NVN_RAW_WAITS &&
+                     o2n_nvn_raw_bound(e->slot, t, g_presents_seen);
+    if (converted) {
         dkCmdBufBarrier(q->cb, DkBarrier_None, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    }
+    /* Replay thread only. A slot can be recycled during the splash. */
+    static uint32_t seen[64], count;
+    if (g_nvn_raw_bind && stage == NVN_STAGE_FRAGMENT && g_presents_seen < 120 &&
+        t->width >= 64 && t->height >= 64 && count < 64) {
+        for (unsigned i = 0; i < count; i++) {
+            if (seen[i] == t->gen) {
+                return;
+            }
+        }
+        seen[count++] = t->gen;
+        const char *state = raw == NVN_RAW_WAITS ? "WAITS" : raw == NVN_RAW_INIT ? "INIT" :
+                            raw == NVN_RAW_ALIAS ? "ALIAS" : "NO";
+        uint32_t flags = t->pool && t->pool <= NVN_MAX_POOLS ? g_nvn.pools[t->pool - 1].flags : 0;
+        O2N_INFO("NVN: early sample slot=%u gen=%u pool=%u/%u+%lx pool_flags=%x %ux%u "
+                 "levels=%u format=%x tex_flags=%x target=%u gpu_addr=%lx linear=%u raw=%s "
+                 "init_swap=%u bind_converted=%u unflushed=%s present=%lu",
+                 e->slot, t->gen, t->pool, t->pool_serial, (unsigned long)t->poff, flags,
+                 t->width, t->height, t->levels, t->format, t->sample_flags, t->target,
+                 (unsigned long)t->gpu, t->pitch_linear, state,
+                 __atomic_load_n(&t->init_swap, __ATOMIC_RELAXED), converted,
+                 o2n_nvn_unflushed(e->slot, t), (unsigned long)g_presents_seen);
     }
 }
 
 static void heal_targets(NvnQueueHost *q, const RecRenderTargets *r)
 {
     for (unsigned i = 0; i < r->ncolor && i < 8; i++) {
+        NvnTexHost *target = nvn_tex_host(r->color[i].tex);
+        if (target) {
+            target->raw_upload = false;
+        }
         heal_image(q, r->color[i].tex, true, 0);
     }
     heal_image(q, r->depth.tex, true, 0);
@@ -23104,6 +23557,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     bool copy = op == OP_COPY_BUF || op == OP_COPY_B2T || op == OP_COPY_T2B ||
                 op == OP_COPY_T2T || op == OP_CLEAR_BUF;
+    if (g_pending_n && (copy || q != g_pending_q || op == OP_DISPATCH ||
+                        op == OP_DISPATCH_INDIRECT || op == OP_DRAW || op == OP_DRAW_IDX ||
+                        op == OP_DRAW_INDIRECT || op == OP_DRAW_IDX_INDIRECT)) {
+        g_pending_n = 0;
+    }
     if (__builtin_expect(rare, 0) && rs->target_checks) {
         target_checks(q, op, pl, copy);
     }
@@ -23453,11 +23911,12 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             for (uint32_t block = 1; block <= last; block++) {
                 uint8_t *row = compute ? &rs->push_cs_rows : &rs->push_gfx_rows[block - 1];
                 uint32_t first = block * O2N_PUSH_BUFFER_BLOCK;
-                uint32_t end = first + o2n_push_buffer_length(*row);
-                if (layout && r->offset == first) {
+                uint32_t start = *row ? o2n_push_buffer_start(*row) : first;
+                uint32_t end = start + o2n_push_buffer_length(*row);
+                if (layout && r->offset / O2N_PUSH_BUFFER_BLOCK == block) {
                     *row = o2n_push_buffer_packet(r->data, r->size, push_buffer_contains, NULL)
                                ? layout : 0;
-                } else if (*row && r->offset < end && r->offset + r->size > first) {
+                } else if (*row && r->offset < end && r->offset + r->size > start) {
                     *row = 0;
                 } else {
                     continue;
@@ -23489,7 +23948,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecHandle *r = pl;
         if (r->stage < NVN_STAGES) {
             if (op == OP_TEXTURE && r->slot < 32) {
-                raw_bind(q, r->handle, false);
+                raw_bind(q, r->handle, false, r->stage);
                 if (rs->tex[r->stage][r->slot] != r->handle) {
                     rs->pool_lifecycle_dirty |= (uint8_t)(1u << (r->stage == NVN_STAGE_COMPUTE));
                 }
@@ -23501,7 +23960,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                 }
                 c2_touch(rs, r->stage, O2N_PACK_C2_TEX + 8 * r->slot);
             } else if (op == OP_IMAGE && r->slot < 8) {
-                raw_bind(q, r->handle, true);
+                raw_bind(q, r->handle, true, r->stage);
                 if (rs->img[r->stage][r->slot] != r->handle) {
                     rs->pool_lifecycle_dirty |= (uint8_t)(1u << (r->stage == NVN_STAGE_COMPUTE));
                 }
@@ -23518,7 +23977,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecHandle *r = pl;
         if (r->stage < NVN_STAGES && r->slot < O2N_PACK_C2_SEP_SLOTS) {
             if (op == OP_SEP_TEXTURE) {
-                raw_bind(q, r->handle, false);
+                raw_bind(q, r->handle, false, r->stage);
                 if (rs->septex[r->stage][r->slot] != (uint32_t)r->handle) {
                     rs->pool_lifecycle_dirty |= (uint8_t)(1u << (r->stage == NVN_STAGE_COMPUTE));
                 }
@@ -24034,7 +24493,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_COPY_B2T: {
         const RecCopyB2T *r = pl;
-        if (!bc5_region_fits(&r->dst, &r->r)) {
+        if (!bc_region_fits(&r->dst, &r->r)) {
             break;
         }
         heal_image(q, r->dst.tex, false, 0);
@@ -24087,7 +24546,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         /* The reverse of OP_COPY_B2T: the game reads a texture region back
            into a buffer (copy strides 0: packed). */
         const RecCopyT2B *r = pl;
-        if (!bc5_region_fits(&r->src, &r->r)) {
+        if (!bc_region_fits(&r->src, &r->r)) {
             break;
         }
         heal_image(q, r->src.tex, false, 0);
@@ -24134,7 +24593,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_COPY_T2T: {
         const RecCopyT2T *r = pl;
-        if (!bc5_region_fits(&r->src, &r->sr) || !bc5_region_fits(&r->dst, &r->dr)) {
+        if (!bc_region_fits(&r->src, &r->sr) || !bc_region_fits(&r->dst, &r->dr)) {
             break;
         }
         heal_image(q, r->src.tex, false, 0);
@@ -30217,6 +30676,17 @@ static void fp_window_log(void)
              (unsigned long)(armTicksToNs(g_pf.wait_ticks) / 1000000ull),
              (unsigned long)g_pf.own, (unsigned long)g_pf.dropped, (unsigned long)g_pf.evicted,
              (unsigned long)g_pf.failed_reads, (unsigned long)g_pf.heap_skips);
+    if (g_shader_compact) {
+        uint64_t raw = 0;
+        for (unsigned i = 0; i < PF_ENTS; i++) {
+            if (g_pf.e[i].state == PF_READY) {
+                raw += g_pf.e[i].original;
+            }
+        }
+        O2N_INFO("NVN: shader RAM prefetch now %u KiB vs %lu KiB raw, %lu compressed, "
+                 "%lu KiB saved cumulatively", g_pf.bytes >> 10, (unsigned long)(raw >> 10),
+                 (unsigned long)g_pf.compressed, (unsigned long)(g_pf.saved >> 10));
+    }
     if (g_pf.reads) {
         const uint64_t q_us = armTicksToNs(g_pf.queue_ticks) / g_pf.reads / 1000u;
         const uint64_t r_us = armTicksToNs(g_pf.read_ticks) / g_pf.reads / 1000u;
@@ -31611,11 +32081,15 @@ static unsigned long freeze_age(uint64_t tick)
 void o2n_freeze_gpu(char *out, size_t n)
 {
 #define SNAP(v) ((unsigned long)__atomic_load_n(&(v), __ATOMIC_ACQUIRE))
+    uint64_t reads, bytes;
+    o2n_romfs_io_stats(&reads, &bytes);
     snprintf(out, n, "submit=%lu/%lu present=%lu/%lu queued_present=%lu/%lu post=%lu/%lu "
              "posted_submit=%lu posted_fence=%lu idle_fence=%lu sync_slot=%lu fence_round=%lu "
              "drained_submit=%lu fence_timeouts=%lu reclaim=%lu/%lu pending_seq=%lu "
              "post_empty_ms=%lu submit_age_ms=%lu present_age_ms=%lu fence_ok=%lu "
-             "fence_src=%lu fence_age_ms=%lu fence_errors=%lu",
+             "fence_src=%lu fence_age_ms=%lu fence_errors=%lu "
+             "kick_busy_ms=%lu last_busy_fd=%lu entries=%lu record=%lu op=%lu retries=%lu "
+             "kick_timeouts=%lu romfs_reads=%lu romfs_bytes=%lu romfs_read_ms=%lu",
              SNAP(g_wait_submit_done), SNAP(g_last_submit), SNAP(g_wait_present_end),
              SNAP(g_wait_present_start), SNAP(g_nvn_post.presents_run), SNAP(g_nvn_post.presents_posted),
              SNAP(g_nvn_post.tail), SNAP(g_nvn_post.head), SNAP(g_nvn_post.posts[0]),
@@ -31625,7 +32099,10 @@ void o2n_freeze_gpu(char *out, size_t n)
              SNAP(g_nvn_post.head) == SNAP(g_nvn_post.tail) ? freeze_age(SNAP(g_last_post_tick)) : 0,
              freeze_age(SNAP(g_last_submit_tick)), freeze_age(SNAP(g_last_present_tick)),
              SNAP(g_fence_success), SNAP(g_fence_source), freeze_age(SNAP(g_fence_tick)),
-             SNAP(g_fence_error));
+             SNAP(g_fence_error), freeze_age(SNAP(g_busy_since)), SNAP(g_busy_fd),
+             SNAP(g_busy_entries), SNAP(g_busy_record), SNAP(g_busy_op), SNAP(g_busy_retries),
+             SNAP(g_busy_timeouts), (unsigned long)reads, (unsigned long)bytes,
+             (unsigned long)(armTicksToNs(o2n_romfs_io_ticks()) / 1000000ull));
 #undef SNAP
 }
 
@@ -31681,6 +32158,7 @@ void o2n_nvn_channel_brief(char *out, size_t n)
    the service thread's next submit reads the channel. */
 void o2n_nvn_stop_gpu_report(void)
 {
+    upload_report();
     char ch[96];
     o2n_nvn_channel_brief(ch, sizeof(ch));
     O2N_INFO("NVN: at the stop, GPU channel errors (1 page fault, 2 method error, 4 timeout; "
@@ -32370,6 +32848,7 @@ static uint32_t final_channels(void *arg)
 
 void o2n_nvn_final_report(void)
 {
+    upload_report();
     gpu_cold_report();
     /* Only the service thread may inspect live queues or flush its files.
        Keep the counters available even if that thread can't answer. */
@@ -32403,6 +32882,7 @@ void o2n_nvn_fault_report_wait(uint32_t ms)
 
 uint32_t o2n_nvn_service(void *arg)
 {
+    uint32_t kicks_before = g_kick_n;
     NvnCall *c = arg;
     if (c->op < NC_OPS) {
         g_nc_calls[c->op]++;
@@ -32423,6 +32903,19 @@ uint32_t o2n_nvn_service(void *arg)
                 q->ce_run = q->ce_ordered = false;
             }
             DkQueue dq = qs && qs <= NVN_MAX_QUEUES ? g_nvn.queues[qs - 1].q : NULL;
+            if (g_kick_rc == MAKERESULT(Module_LibnxNvidia, LibnxNvidiaError_Timeout) &&
+                g_kick_n != kicks_before && (g_kick_n & (g_kick_n - 1)) == 0) {
+                uint64_t reads, bytes;
+                o2n_romfs_io_stats(&reads, &bytes);
+                O2N_INFO("GPU stall: queue=%u frame=%u submit_age_ms=%lu fence_age_ms=%lu "
+                         "post=%lu/%lu romfs_reads=%lu romfs_KiB=%lu",
+                         qs, __atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED),
+                         freeze_age(__atomic_load_n(&g_last_submit_tick, __ATOMIC_ACQUIRE)),
+                         freeze_age(__atomic_load_n(&g_fence_tick, __ATOMIC_ACQUIRE)),
+                         (unsigned long)__atomic_load_n(&g_nvn_post.tail, __ATOMIC_ACQUIRE),
+                         (unsigned long)__atomic_load_n(&g_nvn_post.head, __ATOMIC_ACQUIRE),
+                         (unsigned long)reads, (unsigned long)(bytes >> 10));
+            }
             O2N_ERR("NVN: ... at record %lu of queue %u (record op %u); the rest of this submit "
                     "is dropped; the GPU channel %s",
                     (unsigned long)g_rec_index, qs, g_rec_op,

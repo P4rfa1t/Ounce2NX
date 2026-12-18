@@ -460,11 +460,17 @@ static bool grow(O2nZram *z, unsigned i)
     return true;
 }
 
-/* With card spill, keep up to 2 MiB releasable during bursts. The
-   physical owner can drop these immediately on a fault. */
+/* Ordinary spill keeps up to two existing spares for the next store.
+   Faults can still release them immediately. */
+static unsigned card_spare_floor(const O2nZram *z)
+{
+    return z->card && !z->card->disabled ? O2N_ZRAM_SPARES : 0;
+}
+
+/* Replenishment can build a larger 2 MiB buffer during bursts. */
 static unsigned spare_target(const O2nZram *z)
 {
-    return z->card && !z->card->disabled ? 8u : O2N_ZRAM_SPARES;
+    return card_spare_floor(z) ? 8u : O2N_ZRAM_SPARES;
 }
 
 static void replenish(O2nZram *z)
@@ -611,15 +617,19 @@ static void drop_empty(O2nZram *z, unsigned i)
     z->slabs -= O2N_ZRAM_SLAB;
 }
 
-void o2n_zram_trim(O2nZram *z)
+static void trim_to(O2nZram *z, unsigned keep)
 {
-    z->freed_chunks = 0;
-    unsigned keep = z->chunks && z->spares ? z->spares - 1 : 0;
     for (unsigned i = 0; z->spares > keep && i < SLABS; i++) {
         if (z->mapped[i] && !z->used[i]) {
             drop_empty(z, i);
         }
     }
+}
+
+void o2n_zram_trim(O2nZram *z)
+{
+    z->freed_chunks = 0;
+    trim_to(z, z->payload && z->spares ? z->spares - 1 : 0);
 }
 
 static void release(O2nZram *z, O2nZramPage *p)
@@ -649,7 +659,9 @@ static void release(O2nZram *z, O2nZramPage *p)
             }
             __atomic_compare_exchange_n(&c->request, &id, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
             __atomic_sub_fetch(&c->card_bytes, p->bytes, __ATOMIC_RELAXED);
-            z->chunks--;
+            if (!--z->chunks) {
+                o2n_zram_trim(z);
+            }
             p->bytes = 0;
             return;
         }
@@ -861,17 +873,16 @@ void o2n_zram_card_finish(O2nZram *z, bool ok, uint32_t crc)
     }
     /* Compaction can move the original while writing. Release its current
        location, preserving the giveback bit, checksum and logical count. */
+    z->chunks++; /* Count the card copy before release tests for an empty pool. */
     release(z, p);
-    z->chunks++;
     p->bytes = c->bytes;
     p->slab = SLABS + c->slot / 256;
     p->offset = c->slot % 256;
     c->crc_or_next[c->slot] = crc;
     c->spilled_chunks++;
     __atomic_add_fetch(&c->card_bytes, c->bytes, __ATOMIC_RELAXED);
-    if (z->spares) {
-        o2n_zram_trim(z);
-    }
+    /* Spill spends no published returns. Keep working space for the next store. */
+    trim_to(z, card_spare_floor(z));
 }
 
 void o2n_zram_remove(O2nZram *z, uint64_t a, uint64_t n)
@@ -1006,6 +1017,7 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
         }
         p->tag = (uint16_t)before;
         if (!store(z, p, bytes)) {
+            z->store_failures++;
             /* Slab pressure says nothing about this chunk's temperature.
                Keep it eligible for the next pass after memory recovers. */
             z->failures++;

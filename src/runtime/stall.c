@@ -552,7 +552,7 @@ static void freeze_capture(O2nFreezeEvent e, bool backlog)
     svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     char mem[512] = "";
-    char gpu[640] = "";
+    char gpu[1152] = "";
     static char waits[8192];
     waits[0] = 0;
     if (!stale) {
@@ -1743,7 +1743,7 @@ static u64 g_rl_cpu[O2N_GATE_MAX_THREADS];
 static uint32_t g_rl_n, g_rl_lines, g_rl_run;
 static u64 g_rl_at; /* the end of the last look in this frame; 0: none yet */
 static bool g_rl_told;
-static uint64_t g_rl_pauses, g_rl_frames;
+static uint64_t g_rl_pauses, g_rl_frames, g_rl_demotes;
 
 static u64 relief_cpu(uint32_t h)
 {
@@ -1751,10 +1751,36 @@ static u64 relief_cpu(uint32_t h)
     return R_FAILED(svcGetInfo(&cpu, InfoType_ThreadTickCount, h, UINT64_MAX)) ? UINT64_MAX : cpu;
 }
 
+/* No activity changes here: a restore can stop these same threads while
+   we sleep. Only undo priority changes that still appear to be ours. */
+static void relief_demote(uint32_t *held, uint32_t holds, s64 pause_ns)
+{
+    static s32 original[O2N_GATE_MAX_THREADS];
+    uint32_t demoted = 0;
+    for (uint32_t i = 0; i < holds; i++) {
+        s32 priority;
+        if (!svcGetThreadPriority(&priority, held[i]) && o2n_relief_can_demote(priority) &&
+            !svcSetThreadPriority(held[i], O2N_RELIEF_PRIORITY)) {
+            original[demoted] = priority;
+            held[demoted++] = held[i];
+        }
+    }
+    if (!demoted) {
+        return;
+    }
+    __atomic_add_fetch(&g_rl_demotes, 1, __ATOMIC_RELAXED);
+    svcSleepThread(pause_ns);
+    for (uint32_t i = 0; i < demoted; i++) {
+        s32 current;
+        if (!svcGetThreadPriority(&current, held[i]) && o2n_relief_can_restore(current)) {
+            svcSetThreadPriority(held[i], original[i]);
+        }
+    }
+}
+
 /* One look at the threads h[0..n): those that ran three quarters or more of
-   the time since the last look ended are paused for `pause_ns`, and the CPU
-   times for the next look are read after it. Returns how many; the first
-   look only notes the CPU times. */
+   the time are paused or temporarily demoted. Count only actual pauses.
+   The first look only notes the CPU times. */
 static uint32_t relief_look(const uint32_t *h, uint32_t n, s64 pause_ns)
 {
     static uint32_t held[O2N_GATE_MAX_THREADS];
@@ -1773,8 +1799,10 @@ static uint32_t relief_look(const uint32_t *h, uint32_t n, s64 pause_ns)
             held[holds++] = h[i];
         }
     }
-    if (holds) {
-        o2n_pause_lock(); /* not while a memory reclaim has the game paused */
+    O2nReliefMode mode = o2n_relief_mode(holds, o2n_restore_lock_wanted());
+    if (mode == O2N_RELIEF_DEMOTE) {
+        relief_demote(held, holds, pause_ns);
+    } else if (mode == O2N_RELIEF_PAUSE && o2n_pause_try()) {
         for (uint32_t i = 0; i < holds; i++) {
             if (R_FAILED(svcSetThreadActivity(held[i], ThreadActivity_Paused))) {
                 held[i] = 0;
@@ -1782,13 +1810,22 @@ static uint32_t relief_look(const uint32_t *h, uint32_t n, s64 pause_ns)
                 paused++;
             }
         }
-        svcSleepThread(pause_ns);
+        while (paused && pause_ns > 0) {
+            s64 step = o2n_relief_slice(pause_ns, o2n_restore_lock_wanted());
+            if (!step) {
+                break;
+            }
+            svcSleepThread(step);
+            pause_ns -= step;
+        }
         for (uint32_t i = 0; i < holds; i++) {
             if (held[i]) {
                 svcSetThreadActivity(held[i], ThreadActivity_Runnable);
             }
         }
         o2n_pause_unlock();
+    }
+    if (holds) {
         /* The threads that ran in the pause are not the ones that keep a
            core: the next look counts from here. */
         for (uint32_t i = 0; i < n; i++) {
@@ -2217,9 +2254,11 @@ uint64_t o2n_stall_relief_pauses(void)
 
 void o2n_stall_final(void)
 {
-    if (g_rl_pauses) {
-        O2N_INFO("stall: starvation relief paused game threads %lu time(s) in %lu frame(s)",
-                 (unsigned long)g_rl_pauses, (unsigned long)g_rl_frames);
+    uint64_t demotes = __atomic_load_n(&g_rl_demotes, __ATOMIC_RELAXED);
+    if (g_rl_pauses || demotes) {
+        O2N_INFO("stall: starvation relief paused game threads %lu time(s) in %lu frame(s), "
+                 "demotes=%lu", (unsigned long)g_rl_pauses, (unsigned long)g_rl_frames,
+                 (unsigned long)demotes);
     }
     const uint64_t tests = __atomic_load_n(&g_sv_tests, __ATOMIC_RELAXED);
     if (tests) {
@@ -2485,8 +2524,9 @@ void o2n_stall_tick(void)
     uint64_t idle = armTicksToNs(now - g_last_change);
     uint64_t due = STALL_FIRST_NS + STALL_AGAIN_NS * g_reports_this_stall;
     if (idle >= due) {
-        O2N_INFO("stall: no frame presented for %lu s (%u frames since game entry); report %u",
-                 (unsigned long)(idle / 1000000000ull), f - g_base_frames, g_reports + 1);
+        O2N_INFO("stall: no frame presented for %lu s (%u frames since game entry); report %u "
+                 "demotes=%lu", (unsigned long)(idle / 1000000000ull), f - g_base_frames,
+                 g_reports + 1, (unsigned long)__atomic_load_n(&g_rl_demotes, __ATOMIC_RELAXED));
         report();
         g_reports_this_stall++;
         g_reports++;

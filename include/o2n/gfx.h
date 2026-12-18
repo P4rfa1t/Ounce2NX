@@ -395,7 +395,7 @@ uint32_t o2n_nvn_map_first_forced(void);
    in all, ms), and those refused for want of room. */
 void o2n_nvn_map_waits(uint32_t *slow, uint64_t *slow_ms, uint32_t *refused);
 /* shader_prefetch_mib (o2n/config.h): 0 keeps 512 entries and 8 MiB. */
-void o2n_nvn_set_shader_prefetch(uint32_t mib);
+void o2n_nvn_set_shader_prefetch(uint32_t mib, bool compact);
 
 /* gpu_ordered_dither (o2n/config.h, O2N_DITHER_*). Boot, before the game. */
 void o2n_nvn_set_dither(uint32_t mode);

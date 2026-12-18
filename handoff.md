@@ -1,6 +1,120 @@
 # Ounce2NX development handoff
 
-Snapshot as of 2026-12-18. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+Snapshot as of 2026-12-19. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+
+## December 19 Phase 20 PRAGMATA and Raiders
+
+Runtime v0.1.6 candidate `7efbb2ca781483df0e2c6f4d19a8645c66a9f200`. Reinstall both wrappers and update the SD fix pack for PRAGMATA. No device test yet. Keep personal settings.
+
+### PRAGMATA
+
+- The complete Round 19 journal covers q1 list 3787 and q2 list 9990. Dispatches 394016 and 394020 used `8ccc5ad89181ea36` and `9d5de89b049f5915`. The first unfinished dispatch 394030 used slot 98, `0be0e552f40caf19`, groups 128 by 1 by 1. The later dispatch 394039 uses `12a52b683eec95c1`. The patch keeps the 855 prior entries and the upload flag, adding 17 loaded compute programs translated in window mode. Verify the faulting key loads from fix.
+- The read used a CPU address at pool 300 offset 0x3f8000. Row zero means the last page was missing at table build even with the expanded GPU range. The first two omissions were CPU and identity aliases of one 2 MiB block beyond both windows. The entry count was not the cause. The shader can reject missing rows but cannot recover their data. Check the new hit and GPU address fields. Do not assume the first omitted block is pool 300.
+- The warning counts watched writes before bind conversion. Slots 45, 47, 48 and 39 converted at present 71. The byte edge proxy rose from 643661 to 728244 across mixed formats and cannot establish orientation. The 12 old sample reports repeated a single binding. Compare the new generation-deduplicated fragment bind records, unflushed slots, per-slot edge proxies and buffer range probes. Init swap 1 indicates exchange and 2 indicates reuse. The old 58285 non-texture records conflated shared buffer ranges and unmatched destinations. No speculative conversion of shared buffers. Splash correctness remains unverified.
+
+### Splatoon Raiders
+
+- Round 19 reached 2115 presents with eight failed maps. The aggregate 1988 failures tracked 2042 slab guard denials with zero slab SVC or card errors. A store needs RAM before FIFO spill. The card held 33003104 bytes after 2883 spills. Early packing now bypasses the FIFO age delay below 384 MiB and allows up to 12 writes per idle tick above or at 64 MiB within the existing 1.5 ms soft budget. Monitor failed stores separately, guard denials, staged reads, free memory and frame pacing. The 16 MiB remap reserve is unchanged.
+- With texture size 128, rejected storage totals were 2107 single-level textures (869950464 bytes), 33 shape rejects (215351296) and 25 NPOT (97668096). Pool 661 still owns a live 11000 by 8000 image despite no recorded draw. The 78-layer arrays and pool 320's two live BC chains have no verified safe cut. No new eviction or trimming. These counters measure creation traffic, not additional recoverable RAM.
+
+## December 18 Phase 19 PRAGMATA and Raiders
+
+Runtime v0.1.6 candidate `1900a2c8efdf6e70cd3cab813d7dd60e75741165`. Both wrappers need reinstalling. Keep the existing personal settings. The generated Raiders profile defaults remain 320x180 and texture 128. Hardware results are pending.
+
+### PRAGMATA
+
+- Dispatch 457978 named compute key `5318516d206dba46`. The fault address was a CPU pointer at pool 205 offset 0x3f4000. The two lost raw entries at line 1959 predate the replacement pool at 2006 and its 4 MiB GPU mapping at 2015. The old log cannot identify those entries. CPU aliases now enter the table first. Check raw window misses and the expanded pool last-page row. The two 4 GiB windows and once-per-present table rotation remain limits.
+- The 855-entry fix pack adds this compute key and the three nearby raw-load compute programs `251426e9d44fd558`, `b0b8f2f4bf044490` and `8c48c7ffd257c63d`. All 851 existing entries match, including the upload tag. Replace the SD patch pack as well as the wrapper.
+- The uploader checks backing spans before exchanging sectors through a pitch address. A pending upload may be consumed at a same-queue sampled bind only with complete coverage and revalidated ownership. It expires on intervening dispatch, copy, common draw operations or present. Check the early sample logs, terminal counts, late records, splash text and logos against Phase 18. A queued record alone does not prove conversion.
+
+### Splatoon Raiders
+
+- Eight failed maps requested 4, 32536, 16, 12, 28, 12, 72 and 32 KiB. The second saw 2 MiB free. The later null read at main+0x15a69b0 after 2557 presents does not prove which allocation failed. Two placeholders remained unhealed.
+- At the first failure ZRAM had 46 MiB of slabs, no spare slabs, 846 guard denials and no slab SVC errors. The final counts were 1158 denials, 1054 compression failures, 910 lazy restore failures and 839 lazy store failures. Card I/O had zero errors. With early packing the supervisor can write up to six records per tick below 512 MiB, checking a 1.5 ms soft limit between writes and yielding to demand. Compare free space and spills at the first failure with 1563 spilled chunks. Preserve the 16 MiB remap reserve.
+- Host BC layout tests reproduce the 71558144 and 15919104 byte chain totals in pool 320. The runtime supplies storage size from its own layout. No independent source mip offsets were available. NPOT trimming remains disabled. The 4096 bucket records traffic before filtering. The DSP peak 0x200bbbf covers only startup, so the 75 MiB audio heap remains unchanged. No measured memory saving or crash fix yet.
+
+## December 18 Phase 18 Raiders and PRAGMATA
+
+The v0.1.6 candidate on the current c429711 working tree is `add7c658767b92356429432b5ea6d57e6e629586` (boot prefix `add7c658767b9235`). The build history script describes the nearest Git tag. Both the runtime header and app version specify 0.1.6. Only the two requested wrappers were packed. No deployment, commit or push.
+
+### PRAGMATA
+
+- List 3054 wrote an eight-byte header at 0x100 and ten buffer rows at 0x108. Row six addressed the last 256 bytes of pool 81 on the fault page. The old prefix check missed every row. Replay now validates the shifted compute array, translates a private copy and preserves the header. All 22 push packets across both captured lists passed the host test with synthetic GPU mappings. Check the dispatch using `12a52b683eec95c1` and subsequent work on hardware.
+- The tagged uploader needs bank 4 only from group 2048 onward. The 19-group example fits bank 3 exactly. Its first record is a fill. The old capture gives no positive conversion evidence. The runtime now accepts the image access flag on otherwise eligible tiled virtual images and logs shader activation and upload counts. Verify the SD fix pack against SHA256SUMS because it takes priority over the embedded copy. The rebuilt 851-entry pack matches Phase 17. Check for matched dispatches, eligible records, converted batches and the actual splash picture.
+- Four missing keys have explicit mesh headers with SPH 000c0481. The other four occupy the mesh slot of stage mask 0x82. The old normal log stopped after four identities. The new limit is 16. Check the remaining headers on the next run. No recoverable ordinary stage was identified.
+
+### Splatoon Raiders
+
+- R6 logged one failed physical map versus eight previously. At frame 1427 submits and presents had drained. The supervisor sampled prescan at 300 ms and other work later in the two-second gap. Map and restore counts are cumulative wait notifications. One own-memory pass made 17615 queries for zero whole zero chunks. With card spill configured and less than 96 MiB free, supervisor scans now give the heap and physical ranges separate 8 and 4 ms soft budgets and retain the failed-map fallback.
+- Slab growth hit 3740 guard denials and zero slab SVC errors alongside 3652 ZRAM failures. Lazy compression separately counted 1381 restore and 402 store failures. Spill processes individual compressed records on supervisor ticks. There were 930 spills and no card errors. Check stall duration, failed maps, minimum free, spill progress and placeholder healing.
+- Pool 315 already returned 87232 KiB. Pool 320 lacks verified NPOT source offsets. Pool 661 is a single-level ASTC 4x4 sRGB texture with a live descriptor. Preserve both. The earlier creator run had 11 placeholders and no successful heals in 30 attempts. No draw trace ties these to the skin. Compare skin, eyes and silhouettes with the R6 personal settings preserved at 640x360 and texture 256. The generated profile defaults remain 320x180 and 128.
+- Both wrappers passed extracted NSO and NPDM reservation checks. Patched uam, link inventory, 29 general-register objects, 14 strict and sanitized C tests, and 260 Python tests passed. Hardware validation remains open.
+
+## December 18 FE and P3R candidate 16211dd9
+
+Keep this work separate from the Raiders changes in the main checkout. The tested source baseline for compilation was `71ad164908db971f` in `build/velvet-09589o0d/final`. The isolated candidate is `build/passes-zf_n9j97/final`, Build ID `16211dd95c762bdd`, NSO SHA256 `6a26ff641aa3be38cd4bc7d1310ea322729c60727e49e8553bc4319453f07da4`. Preserve the ignored build directories. To reconstruct in a separate clean checkout of `154583f`, apply `build/passes-zf_n9j97/passes-on-154583f.patch` alone. The smaller `passes-on-71ad1649.patch` applies to the isolated baseline only. Neither patch includes this handoff or the other ongoing work. No commit or push.
+
+### Deployment and evidence
+
+- Both installed wrappers were exported twice and all three NCA hashes per game matched `71ad1649`. The seven SD files matched both reads and the previously verified packaging inputs. The complete backup folder is `Ounce2NX-rollback-71ad1649-g9jpwf2g` in the local package output directory. Ignore the incomplete `j5roizcx` attempt. The candidate directory's `backup-path.txt` points to the completed backup.
+- Both ZIPs and the `titles` directory are in `build/passes-zf_n9j97/tmptrt5s9wu`. Both DBI SD installation uploads succeeded. The same session still listed the old sizes. On reconnect check FE 2689752 bytes and P3R 2673368 bytes, then verify both first log lines against the full new Build ID. Do not immediately export a just-uploaded NSP. Space MTP calls by three seconds. No SD settings were changed.
+- The latest logs downloaded before upload matched the old `1b81399073059037` runs byte for byte. No new hardware timing or visual validation is available. Prior P3R summaries ended at frame 7276, before the final slow frames. Neither the clock nor the Velvet Room has a verified frame marker. FE frame 483 mapped 1055 blocks in 634 ms and spent 889 ms on 304 reads. The 717 command exclusions belong to the whole window.
+
+### Changes and next hardware checks
+
+- `scene_stretch_find` now rejects partial writes, blending, clipping, discard, multisampling and shader image or storage buffer use before changing the viewport. Existing producer, depth, descriptor and format checks still apply. Local analysis found screen-coordinate dependencies in `0b0dcd934d3ee178`, `871b30ec40a639db` and `b52ef19d45f1e0f6`, with integer fetches in the first two. No new reduced-resolution pass, shader replacement or occluded draw removal was enabled. Do not infer UI ownership or safe scaling from target dimensions alone.
+- For a separate P3R capture use `draw_timing = on`, `log_level = info`, `diagnostics = off`, then restore timing to off. Record the clock and room separately with frame markers or timed captures. Correlate `GPU sample` top four intervals with `GPU coverage` top twelve fragment groups by frame, shader and pass where available. Group totals can span different states. Only the peak mark describes the logged slot, viewport, target, blend, depth attachment and display flag. A full candidate is a heuristic. Inspect text edges, portrait alpha, UI and transition alignment against baseline. Treat sampled frames as instrumented.
+- `5603441cee0facd1` transforms vertex color and passes alpha through. Inspect repeated blended coverage. `4ebcf1b0b0518298` has many texture reads. `f245be5abd12fc53` writes six outputs and the previous log already mapped it to `cb19468c38e70680` under the fast G-buffer option. Confirm the active replacement before tuning.
+- `o2n_gpu_pretrim` permits a CPU batch of at most 16 MiB with an 8 ms soft deadline, at least 64 ms after a previous batch or regular pass, on fresh burst hints with at least 96 MiB free. Compare `GPU pretrim`, minimum free, backing failures, placeholders and pause totals against frame 6998. GPU retirement and the 16 MiB fault reserve are unchanged.
+- `range_get` prunes impossible suffixes of the mapping list. This does not merge command memory. `o2n_heat_defer_hash` defers early hot revisits and requires a new comparison before saving. Check `range suffix skips`, `heat deferred hashes`, five-second refaults, nvmap creation, RomFS hits and visual integrity. Read-ahead remains 1 MiB.
+- Final verification passed 26 strict host programs, 20480 ZRAM cycles, 20480 range comparisons, 128 overwrite combinations, 31 caves, patched UAM and runtime link-map checks. Rebuild using the isolated source and the same external dependencies. The local `compile.sh` helper assumes the repository root and a log label.
+
+## December 18 Raiders shader RAM candidate R6
+
+The goal is lower resident RAM. Keep the original v1 `shaders.pack` (267642256 bytes) active. Leave `shaders.r5.tmp` inactive. The R5 disk compression experiment is superseded. No shader pack swap is pending.
+
+### Deployment checkpoint
+
+- After reconnect, the original DBI device listed 2635480 bytes, matching the R6 package. No repeat install. SD `game.ini` was staged, verified and activated. The 2699-byte readback differs from the old file only by `shader_memory_compact = on`. Both personal settings files matched their backups byte for byte (640x360, texture 256, Catmull-Rom Sharp). The original v1 shader pack stays in use.
+- Do not rerun activation. The prior INI is retained as `game.ini.before-de1aabf2.bak` on SD and the R5 wrapper and three INIs have verified double backups. Restore the previous INI to disable compact mode. Next, check the actual boot ID `de1aabf2965aa322` and runtime metrics after the user retests.
+- Source changes are uncommitted on main. As in R5 the isolated candidate uses 154583f plus `build/raid1218/r6/runtime.patch` applied to a clean archive, plus the two untracked runtime headers `src/runtime/lzram_review.h` and `src/runtime/shader_memory.h`. The local `tree` and `verified` marker under that build directory identify the exact build and external double backup. Neither the build directory nor private game data belongs in Git.
+
+### Evidence and next hardware check
+
+- Last measured boot `effade33aaeeae77` at 360p and texture 256 reached 3229 presents, 14 failed physical maps and the same null read at main+0x15a69b0. All four lazy restore buffer releases recovered a mapping. The 41 loaded keys matched 33 graphics modules with zero scratch and eight compute modules with 2048 bytes per warp. The original queue reserved 32 MiB for main and 2 MiB each for four secondary queues. The first code block was 4 MiB for 108800 bytes of code.
+- R6 uses a 2 MiB main scratch allocation and a 512 KiB initial code block. Expected initial reduction is 33.5 MiB for that workload. Large graphics programs can allocate a separate full 3D scratch block retained until queue teardown. This can cost 2 MiB above the original main allocation after expansion. Compute keeps its existing dispatch tiers. Allocation failure can skip draws. The expanded 3D binding and its synchronization have not been exercised on hardware.
+- The prefetch worker compresses eligible raw entries in RAM with LZ4. Loads decode outside the prefetch lock and fall back to reading the original pack. Host round trips matched all 27195 entries. The 41-key sample went from 119928 to 62797 payload bytes, unrelated to total resident savings. Four C suites, 260 Python tests, runtime build and license map passed.
+- Confirm the new boot ID, `compact shader RAM`, queue 1 at 2048 KiB and `shader code block 1` at 512 KiB. Check `shader RAM prefetch now`, `expanded graphics scratch`, allocation failures, skipped draws, GPU timeouts, physical map failures and whether the player instance is still null. Save the new screens and compare the character scene if reached. Hardware savings and crash recovery are pending.
+
+## December 18 Raiders player initialization
+
+Both 540p/128 crashes have a null first player resource at object offset +0x20. The first call at main+0x15a63f8 stores the result of main+0x2546ca0 there. Capacity checks, name selection and the downstream constructor are distinct possible failure points. Texture reads do not prove object construction. No game instructions changed.
+
+The direct heap now uses up to four unused tail slots for a bounded retry on failed restore mappings during early packing with hot backoff. A first restore stays protected through the following lap. Compare RAM restore buffer releases and recoveries, repeated restores, failed physical maps and the player initialization path with the previous run. Host checks covered nine C suites, a threaded restore test, simulated slot failures and 258 Python tests.
+
+Candidate `effade33aaeeae77` built on the same isolated baseline and passed the runtime map check. Double backup verified, SD install transfer completed and three configuration files matched. The later 360p boot confirmed this candidate. See the R6 checkpoint for current deployment state.
+
+## December 18 P3R profiling and FE read-ahead
+
+The isolated `71ad164908db971f` candidate protects active RomFS windows from one-off reads, responds to two consecutive severe overloads within the existing dynamic size bounds and logs the top four timed intervals per sample with viewport and target dimensions. The local delta is `build/velvet-09589o0d/velvet-on-1b813990.patch`. Both DBI uploads returned success after a busy error on the first P3R write. Listings retained old sizes. Check boot IDs before evaluating performance. Sampling was restored to off and verified.
+
+On `1b81399073059037`, 49 timed P3R frames were summarized through frame 7276. The log reached at least 7307. Frame 6998 had 16 MiB free and 187 ms of reclaim pauses. Frame 7281 had 56.1 ms GPU busy. Neither scene has a precise frame marker. Avoid assigning the final mixed window to one scene. FE log was unchanged.
+
+## December 18 Raiders memory retest
+
+At 540p and texture 128, `fd5fdccf19a7fc94` reached 2677 presents before a null read at main+0x15a69b0. Free memory hit zero at 1108 presents before the first lazy compression lap. Two of 32 failed pool restores were shader pools followed by invalid shader addresses. Causality for the final crash remains open.
+
+Candidate `5b1390842a10a015` uses the previous isolated 154583f baseline with the Raiders changes from main and `src/runtime/lzram_review.h`. Early packing revisits ordinary heap samples after 250 ms within the existing slice budget. Nonfault restores may trim one surplus empty slab for a small shortfall and recheck the 16 MiB reserve. Compare pool failure reasons and RAM compression detail on retest. Eight host C suites, 258 Python tests and the runtime map check passed. Double backup verified, transfer completed, three SD files unchanged. After reconnecting, DBI listed the expected 2633944 bytes instead of the old 2632920. All three SD files matched both backups. No reinstall needed. Boot confirmed `5b1390842a10a015` at 540p and texture 128. After 2825 presents the same null read recurred with matching first 12 main frames. Pool failures fell from 32 to 6, including two shader pools still failing. Of 2406 unsuccessful attempts in those six pools, 2394 hit the reserve guard. Failed physical maps rose from 9 to 19. Lazy compression reported 6905 restore failures and 653 store mapping failures, no store exhaustion. At frame 1290 present age exceeded 10 s with static RomFS reads, active reclaim and no recorded kick or fence timeout. Check restore pressure and allocation failures before attributing the null object to any one pool. Screens still show the loading background.
+
+## December 18 isolated runtime testing
+
+Both games booted `e8f4ecc3032b0649` on hardware. FE averaged 22.05 FPS with six stalls over one second. P3R averaged 28.29 FPS with five unsuccessful backing retries and two recovered placeholders. These runs cover different scenes. Earlier hardware status below refers to the time of integration.
+
+The isolated candidate `1b81399073059037` adds resident range batching and rejection counters, range demand forecasting, bounded recovery for small deficits, emergency scan budgets, pressure-sensitive heat protection, historical wait sites and opt-in draw profiling. The source delta lives in `build/perf8-fpd2dyqf/perf8-on-e8f4ecc3.patch` locally, separate from main. Preserve it before clearing build output.
+
+The runtime build, 25 host checks, link map, patched UAM and 31 caves passed. Both DBI transfers returned success after verified backups. After reconnection both installed sizes matched and both logs confirmed `1b81399073059037`.
+
+FE averaged 19.92 FPS across 2395 summarized frames. Frame 483 still mapped 1055 blocks in 634 ms. P3R averaged 28.66 FPS across 6309 frames with three failed retry sequences and one healed placeholder. Its frames 3984–4509 reached a maximum reported viewport of 1920×1080, without a scene marker or per-draw timing to identify the clock background. The earlier sustained 17.83 FPS window on `a033ace6` reported 864×486 throughout. Enable draw timing only for separate profiling runs.
 
 ## December 18 upstream v0.1.6 integration
 

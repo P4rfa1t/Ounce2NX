@@ -28,7 +28,10 @@ static uint32_t map(uint64_t a, uint64_t n)
     if (a >= ARENA && a < ARENA + sizeof(storage)) {
         assert(n == O2N_ZRAM_SLAB);
         if (ceiling) {
-            assert(o2n_zram_slab_fits(&z, available));
+            if (!o2n_zram_slab_fits(&z, available)) {
+                z.slab_denied++;
+                return O2N_COMMIT_RC_LIMIT;
+            }
             available -= n;
         }
         if (slab_fail) {
@@ -275,8 +278,9 @@ static uint32_t pool_back(uint64_t a, bool fault)
     return a == BASE + C && injected ? injected : back(a, fault);
 }
 
-uint32_t o2n_zram_before(uint64_t a, uint64_t n)
+uint32_t o2n_zram_before_stats(uint64_t a, uint64_t n, O2nPoolStats *stats)
 {
+    assert(stats);
     assert(!owner);
     owner = true;
     o2n_zram_pin(&z, a, n);
@@ -299,21 +303,27 @@ static void pool_wait(uint32_t rc)
 
 static void pool_retry(void)
 {
+    O2nPoolStats stats = {0};
+    uint64_t need = O2N_GB_FAULT_RESERVE + C;
+    assert(!o2n_zram_can_trim(need - 1, 2));
+    assert(!o2n_zram_can_trim(need, 3));
+    assert(o2n_zram_can_trim(need - O2N_ZRAM_SLAB, 3));
+    assert(!o2n_zram_can_trim(need - O2N_ZRAM_SLAB - 1, 3));
     pattern(17, 0);
     save(0);
     save(1);
     uint32_t before = restores, retries;
     injected = UINT32_MAX;
-    assert(o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries) == injected);
+    assert(o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries, &stats) == injected);
     assert(!waits && !retries && restores == before + 1);
     injected = O2N_COMMIT_RC_NOMEM;
-    assert(o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries) == injected);
+    assert(o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries, &stats) == injected);
     assert(waits == O2N_COMMIT_OOM_TRIES && retries == waits);
     injected = O2N_COMMIT_RC_LIMIT;
     waits = 0;
-    assert(o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries) == O2N_COMMIT_RC_LIMIT);
+    assert(o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries, &stats) == O2N_COMMIT_RC_LIMIT);
     assert(waits == O2N_COMMIT_OOM_TRIES && retries == waits);
-    assert(!o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries));
+    assert(!o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries, &stats));
     assert(retries == 1 && restores == before + 2);
     assert(!memcmp(heap[0], expected, C) && !memcmp(heap[1], expected, C));
     assert(!o2n_zram_eligible(&z, BASE + C, now + 1000));
@@ -475,6 +485,46 @@ static void age_test(void)
     empty();
 }
 
+static void spill_pressure(void)
+{
+    static O2nZramCard card;
+    static O2nCardLink links[N];
+    o2n_zram_card_init(&z, &card, links, 1);
+    pattern(17, 0);
+    for (unsigned i = 0; i < 11; i++) {
+        save(i);
+    }
+    assert(z.spares == 2 && z.freed_chunks == 1);
+    for (unsigned i = 0; i < 11; i++) {
+        assert(o2n_zram_card_begin(&z, true));
+        o2n_zram_card_finish(&z, true, o2n_zram_card_crc(card.buffer, card.bytes));
+        assert(z.freed_chunks == 1 && z.spares == 2);
+    }
+    assert(!z.payload && mapped == 2 && card.spilled_chunks == 11);
+    available = O2N_GB_FAULT_RESERVE;
+    ceiling = available + 4 * O2N_ZRAM_SLAB;
+    assert(!o2n_zram_slab_fits(&z, available));
+    save(11);
+    assert(z.spares == 1 && mapped == 2 && z.freed_chunks == 2);
+    assert(o2n_zram_card_begin(&z, true));
+    o2n_zram_card_finish(&z, true, o2n_zram_card_crc(card.buffer, card.bytes));
+    assert(!z.payload && card.spilled_chunks == 12 && z.spares == 2);
+    assert(!z.slab_denied && z.freed_chunks == 2);
+    uint64_t before = available;
+    o2n_zram_trim(&z);
+    assert(!mapped && !z.spares && !z.freed_chunks && available == before + 2 * O2N_ZRAM_SLAB);
+    ceiling = 0;
+    discard(BASE, 12 * C);
+    empty();
+
+    save(0);
+    assert(o2n_zram_card_begin(&z, true));
+    o2n_zram_card_finish(&z, true, o2n_zram_card_crc(card.buffer, card.bytes));
+    assert(z.chunks == 1 && !z.payload && z.spares == 1 && z.freed_chunks == 1);
+    discard(BASE, C);
+    empty();
+}
+
 int main(void)
 {
     heap = (void *)(((uintptr_t)arena_bytes + C - 1) & ~(uintptr_t)(C - 1));
@@ -547,6 +597,7 @@ int main(void)
         }
         empty();
     }
-    puts("zram: 20480 stress cycles, rollback, pins, partial unmap and cooldown passed");
+    spill_pressure();
+    puts("zram: 20480 stress cycles, rollback, pins, partial unmap, cooldown and card pressure passed");
     return 0;
 }

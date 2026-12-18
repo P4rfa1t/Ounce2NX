@@ -194,6 +194,9 @@ int32_t o2n_gate_own_priority(uint64_t *tid);
    Only a restore may run on a game thread and leave that caller running. */
 uint32_t o2n_gate_pause_threads(const uint32_t *handles, uint32_t count, bool allow_self,
                                 uint32_t *stopped, uint32_t *n);
+/* failed_handle is zero for success or a failure before visiting peers. */
+uint32_t o2n_gate_pause_threads_detail(const uint32_t *handles, uint32_t count, bool allow_self,
+                                       uint32_t *stopped, uint32_t *n, uint32_t *failed_handle);
 
 /* A recent GPU event read can shorten the presenting thread's next short sleep. */
 #define O2N_EVENT_SLEEP_MAX_NS 2000000ull

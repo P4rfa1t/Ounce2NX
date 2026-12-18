@@ -2983,7 +2983,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("memory: a GPU map that waits for memory holds the game's own maps back until it "
                  "is made, at most half the time (gpu_map_first)");
     }
-    o2n_nvn_set_shader_prefetch(gi->shader_prefetch_mib);
+    o2n_nvn_set_shader_prefetch(gi->shader_prefetch_mib, gi->shader_memory_compact);
     if (gi->shader_prefetch_mib) {
         O2N_INFO("NVN: the shader prefetch keeps up to %u MiB read ahead (shader_prefetch_mib)",
                  gi->shader_prefetch_mib);
@@ -3304,7 +3304,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         while ((1u << (shift - 10)) < gi->lazy_chunk_kib) {
             shift++;
         }
-        o2n_lzram_configure(cfg->ram_compression, gi->gpu_cold, gi->zram_hot_backoff);
+        o2n_lzram_configure(cfg->ram_compression, gi->gpu_cold, gi->zram_hot_backoff,
+                            gi->zram_store_mib);
         o2n_nvn_gpu_pools_on(gi->gpu_cold);
         bool lazy = o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift, false);
         if (!o2n_reclaim_boot_ok()) {

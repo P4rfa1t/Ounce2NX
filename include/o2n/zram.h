@@ -54,6 +54,23 @@ __wrap___libnx_exception_entry:
 #define O2N_ZRAM_UNIT 1024u
 #define O2N_ZRAM_UNITS (O2N_ZRAM_SLAB / O2N_ZRAM_UNIT)
 #define O2N_ZRAM_SPARES 2u
+
+/* Card prefetch can keep extra empty slabs. Release one only if it can
+   cover the shortfall without dipping into the normal fault spares. */
+static inline bool o2n_zram_can_trim(uint64_t left, unsigned spares)
+{
+    const uint64_t need = O2N_GB_FAULT_RESERVE + O2N_GB_CHUNK;
+    return spares > O2N_ZRAM_SPARES && left < need && need - left <= O2N_ZRAM_SLAB;
+}
+
+typedef enum {
+    O2N_POOL_OWNER, O2N_POOL_INFO, O2N_POOL_RESERVE, O2N_POOL_CARD,
+    O2N_POOL_PAUSE, O2N_POOL_THREADS, O2N_POOL_RESTORE, O2N_POOL_CAUSES
+} O2nPoolCause;
+
+typedef struct {
+    uint32_t failures[O2N_POOL_CAUSES];
+} O2nPoolStats;
 #define O2N_ZRAM_LIMIT (48u << 10)
 #define O2N_ZRAM_MAX (1u << 20) /* GB_MAX_ALIAS / 64 KiB */
 
@@ -217,13 +234,16 @@ typedef struct {
     uint16_t used[O2N_ZRAM_SLABS];
     uint8_t mapped[O2N_ZRAM_SLABS];
     unsigned spares, freed_chunks;
-    uint64_t slab_denied, slab_errors;
+    uint64_t slab_denied, slab_errors, store_failures;
     uint64_t chunks, payload, slabs, faults, skips, races, failures;
     uint64_t repeats, cooldown_hits, compacted_slabs, moved_chunks, compacted_bytes;
     uint16_t (*seconds)(void);
     O2nHeat heat_stats; /* protected by physical owner */
     uint64_t age_skips, fast_refaults_5s, fast_refaults_30s;
+    O2nPoolCause last_failure; /* materialization only, protected by phys_owner */
     uint64_t wait_memory, wait_card, wait_busy, wait_exhausted;
+    uint64_t wait_pause_lock, wait_peer_pause, wait_phys_owner;
+    uint64_t last_peer; /* atomic pair: handle in high half, Result in low half */
     /* Recent compression times are advisory. Collisions drop samples. */
     struct {
         uint32_t index;
@@ -251,7 +271,9 @@ static inline bool o2n_zram_slab_fits(const O2nZram *z, uint64_t available)
             available >= O2N_GB_CHUNK + O2N_ZRAM_SLAB);
 }
 
-/* Physical owner required. Release one spare for a failed fault map. */
+/* Physical owner required. Faults may consume the card floor. Release
+   one spare while RAM holds data, otherwise return all remaining slabs.
+   This resets refill credit, unlike routine card spill cleanup. */
 void o2n_zram_trim(O2nZram *z);
 
 /* Physical owner required, compaction is never called by the fault path. */
@@ -303,7 +325,11 @@ void o2n_zram_card_finish(O2nZram *z, bool ok, uint32_t crc);
 
 /* Switch adapters. */
 bool o2n_zram_boot(void);
-uint32_t o2n_zram_before(uint64_t addr, uint64_t size);
+uint32_t o2n_zram_before_stats(uint64_t addr, uint64_t size, O2nPoolStats *stats);
+static inline uint32_t o2n_zram_before(uint64_t addr, uint64_t size)
+{
+    return o2n_zram_before_stats(addr, size, NULL);
+}
 
 static inline void o2n_zram_pool_request(uint32_t rc, uint32_t *want)
 {
@@ -316,14 +342,15 @@ static inline void o2n_zram_pool_request(uint32_t rc, uint32_t *want)
    releasing the physical owner. Already restored chunks are no longer out.
    Never wait inside the fault handler or publish a partially restored pool. */
 static inline uint32_t o2n_zram_prepare_pool(uint64_t addr, uint64_t size,
-                                             void (*wait_retry)(uint32_t), uint32_t *retries)
+                                             void (*wait_retry)(uint32_t), uint32_t *retries,
+                                             O2nPoolStats *stats)
 {
     *retries = 0;
-    uint32_t rc = o2n_zram_before(addr, size);
+    uint32_t rc = o2n_zram_before_stats(addr, size, stats);
     while (o2n_commit_rc_waits(rc) && *retries < O2N_COMMIT_OOM_TRIES) {
         ++*retries;
         wait_retry(rc);
-        rc = o2n_zram_before(addr, size);
+        rc = o2n_zram_before_stats(addr, size, stats);
     }
     return rc;
 }
@@ -341,15 +368,15 @@ static inline bool o2n_lzram_heap_ready(uint64_t limit)
     return limit >= O2N_LZRAM_MIN_HEAP_BYTES;
 }
 
-#define O2N_LZRAM_STORE_SIZE (32ull << 20)
+uint64_t o2n_lzram_store_size(void);
 void o2n_lzram_back_totals(uint64_t *n, uint64_t *ns);
 void o2n_lzram_set_hot_backoff(bool on);
-void o2n_lzram_configure(bool heap, bool gpu, bool backoff);
+void o2n_lzram_configure(bool heap, bool gpu, bool backoff, uint32_t store_mib);
 bool o2n_lzram_requested(void);
 void o2n_lzram_reserve(uint64_t base);
 uint64_t o2n_lzram_publish(uint64_t addr, uint32_t rec, uint64_t target);
 uint64_t o2n_reclaim_lazy_publish(uint64_t addr, uint32_t rec, uint64_t target);
-void o2n_lzram_tick(uint64_t left, bool urgent);
+void o2n_lzram_tick(uint64_t left, bool urgent, bool early);
 void o2n_lzram_log_status(bool final);
 void o2n_lzram_forget(uint32_t rec);
 uint32_t o2n_lzram_fault(uint64_t idx);

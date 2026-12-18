@@ -118,7 +118,8 @@ int main(int argc, char **argv)
     transfer(false);
     assert(o2n_zram_card_begin(&z, true) && card.active == 1);
     transfer(false);
-    assert(!z.slabs && !z.payload && z.chunks == 2 && card.spilled_chunks == 2);
+    assert(z.slabs == O2N_ZRAM_SLAB && z.spares == 1);
+    assert(!z.payload && z.chunks == 2 && card.spilled_chunks == 2);
     assert(card.card_bytes && o2n_gb_is_out(&g, b));
     assert(back(b, true) == O2N_COMMIT_RC_LIMIT);
     assert(o2n_zram_back(&z, &g, a, C, back) == O2N_COMMIT_RC_LIMIT);

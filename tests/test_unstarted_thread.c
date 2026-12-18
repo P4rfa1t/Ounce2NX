@@ -122,7 +122,10 @@ static void check_pause(bool start, Result second, bool signalled, bool allow_se
     concurrent_start = start;
     retry_rc = second;
     exited = signalled;
-    Result rc = o2n_gate_pause_threads(handles, allow_self ? 3 : 2, allow_self, stopped, &n);
+    uint32_t peer = UINT32_MAX;
+    Result rc = o2n_gate_pause_threads_detail(handles, allow_self ? 3 : 2, allow_self,
+                                              stopped, &n, &peer);
+    assert(peer == (rc ? 2u : 0u));
     assert(rc == (second == InvalidState && !signalled ? InvalidState : 0));
     assert(attempts == (start ? 2u : 1u));
     assert(n == (start && !second ? 2u : 1u));

@@ -1314,6 +1314,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
 {
     memset(gi, 0, sizeof(*gi));
     gi->memory_pack_card_below = 128;
+    gi->zram_store_mib = 32;
     gi->memory = O2N_MEMORY_LAZY;
     gi->lazy_heap_mib = O2N_LAZY_HEAP_MIB_DEFAULT;
     gi->lazy_chunk_kib = O2N_LAZY_CHUNK_KIB_DEFAULT;
@@ -1322,6 +1323,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->zram_pools = true;
     gi->map_headroom_mib = 128;
     gi->shader_prefetch_mib = 0;
+    gi->shader_memory_compact = false;
     gi->reclaim_urgent_below_mib = 0;
     gi->memory_wait_wake = false;
     gi->gs_fold = O2N_GS_FOLD_ON;
@@ -1603,9 +1605,21 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
+        } else if (strcmp(key, "shader_memory_compact") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            gi->shader_memory_compact = on == 1;
+            if (on < 0 && !gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
         } else if (strcmp(key, "shader_prefetch_mib") == 0) {
             if (parse_u64(val, &u) && u <= 64) {
                 gi->shader_prefetch_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "zram_store_mib") == 0) {
+            if (parse_u64(val, &u) && (u == 32 || u == 64)) {
+                gi->zram_store_mib = (uint32_t)u;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }

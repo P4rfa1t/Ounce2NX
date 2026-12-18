@@ -760,14 +760,17 @@ def cmd_ls(card, args):
 
 
 # Profile keys copied to game.ini as they are (the runtime checks them).
-MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "lazy_alias", "zram_pools", "zram_hot_backoff", "gpu_map_headroom_mib",
+MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "lazy_alias", "zram_pools", "zram_hot_backoff",
+               "zram_store_mib", "gpu_map_headroom_mib",
                "gpu_cold", "memory_pack_early",
                "ram_compression", "reclaim_urgent_below_mib", "memory_wait_wake", "gpu_map_quick",
-               "gpu_map_first", "gpu_map_buffer_headroom_mib", "shader_prefetch_mib") + o2n_profile.RUNTIME_KEYS
+               "gpu_map_first", "gpu_map_buffer_headroom_mib", "shader_prefetch_mib",
+               "shader_memory_compact") + o2n_profile.RUNTIME_KEYS
 PACK_NAME = "shaders.pack"  # O2N_PACK_NAME in include/o2n/nvn_pack.h
 PACK_PART_FMT = "shaders.%d.pack"  # O2N_PACK_PART_FMT
 PACK_PARTS = 8  # O2N_PACK_PARTS
 PACK_MAGIC = b"O2NSHPK1"
+PACK_MAGICS = (PACK_MAGIC, b"O2NSHPK2")
 SBUF_NAME = "shaders.sbuf"  # O2N_SBUF_NAME
 PACK_FIX_NAME = "shaders.fix.pack"  # O2N_PACK_FIX_NAME
 MOVIES_NAME = "movies.pack"  # O2N_ROVL_NAME
@@ -1975,6 +1978,8 @@ def ini_text(profile, exefs=None):
         info += ("# The game's own name of this version (docs/profile.md).\n"
                  "game_version = %s\n" % prof["game_version"])
         print("game.ini: game_version = %s" % prof["game_version"])
+    if prof.get("zram_store_mib", "32") not in ("32", "64"):
+        die("zram_store_mib must be 32 or 64")
     mem = [(k, prof[k]) for k in MEMORY_KEYS if prof.get(k)]
     if mem:
         info += "# Memory settings from the profile (docs/profile.md).\n"
@@ -2054,8 +2059,8 @@ def ini_text(profile, exefs=None):
                  "performance_profile = %s\n" % p)
         print("game.ini: performance_profile = %s" % p)
     else:
-        clocks = prof.get("handheld_clocks") or o2n_profile.CLOCKS[0]
-        if clocks != o2n_profile.CLOCKS[0]:
+        clocks = prof.get("handheld_clocks")
+        if clocks:
             info += "# Handheld clocks from local.ini.\nhandheld_clocks = %s\n" % clocks
             print("game.ini: handheld_clocks = %s" % clocks)
     lang = read_language(profile)
@@ -2344,7 +2349,7 @@ def pack_keys(path):
     """The keys in a shader pack's index (include/o2n/nvn_pack.h)."""
     with open(path, "rb") as f:
         head = f.read(16)
-        if len(head) < 16 or head[:8] != PACK_MAGIC:
+        if len(head) < 16 or head[:8] not in PACK_MAGICS:
             die("%s is not a shader pack (tools/host/o2n_shpack.py)" % path)
         count = struct.unpack_from("<I", head, 8)[0]
         index = f.read(16 * count)
@@ -2423,7 +2428,7 @@ def push_fix(card, prof, required):
             print("  removed stale %s" % PACK_FIX_NAME)
         return
     with open(src, "rb") as f:
-        if f.read(8) != PACK_MAGIC:
+        if f.read(8) not in PACK_MAGICS:
             die("%s is not a shader pack (tools/host/o2n_shpack.py)" % src)
     # Compared whole: a fix pack rebuilt with one module changed keeps its
     # size, and the sampled ranges may miss that module.
@@ -2498,7 +2503,7 @@ def push_pack(card, prof):
     parts = pack_parts(os.path.expanduser(prof["shader_pack"]))
     for n, part in enumerate(parts):
         with open(part, "rb") as f:
-            if f.read(8) != PACK_MAGIC:
+            if f.read(8) not in PACK_MAGICS:
                 die("%s is not a shader pack (tools/host/o2n_shpack.py)" % part)
         name = PACK_NAME if n == 0 else PACK_PART_FMT % n
         card.put(part, "%s/games/%s/%s" % (ROOT, prof["folder"], name))

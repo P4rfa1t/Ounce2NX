@@ -836,7 +836,7 @@ typedef struct NvnTexHost {
        (o2n/texkeep.h, nvn_dk.c NC_TEX_FINI). */
     uint8_t fini;
     DkImage img;
-    DkImage *block_view; /* service-owned BC5 integer alias, allocated on first use */
+    DkImage *block_view; /* service-owned BC4/BC5 integer alias, allocated on first use */
     uint64_t gpu, bytes; /* the storage's GPU address and size (GPU fault reports) */
     uint64_t ibytes;     /* size of the actual image */
     uint32_t disp_slim;  /* atomic: game threads request promotion before descriptor creation */
@@ -854,7 +854,9 @@ typedef struct NvnTexHost {
        faces for cube maps): target_view refuses a view past them. */
     uint8_t levels;
     bool pitch_linear; /* layout requested at creation, for copy diagnostics */
-    bool raw_upload; /* ordinary tiled 2D colour storage in a virtual pool */
+    uint32_t sample_flags;
+    uint8_t init_swap; /* 0 none, 1 swapped, 2 reused */
+    bool raw_upload; /* eligible until used as a GPU write target */
     uint32_t layers;
     /* Which texture this is: a number no other texture made in any slot
        has had (nvn_dk.c tex_init), so a record that names the slot can tell
@@ -871,6 +873,7 @@ typedef struct NvnTexHost {
 } NvnTexHost;
 
 extern bool g_nvn_raw_bind;
+const char *o2n_nvn_unflushed(uint32_t slot, const NvnTexHost *t);
 bool o2n_nvn_raw_bound(uint32_t slot, NvnTexHost *t, uint64_t n);
 void o2n_nvn_raw_image(uint32_t slot, NvnTexHost *t);
 
@@ -1566,6 +1569,11 @@ typedef struct {
 } NvnVmapReq;
 
 /* The GPU range of virtual pool slot (pool_block for a virtual pool). */
+#include "nvn_upload.h"
+void o2n_nvn_raw_changed(void);
+uint64_t o2n_nvn_upload_alias(const NvnPoolHost *h);
+bool o2n_nvn_upload_virtual(uint64_t addr, uint64_t bytes, O2nUploadSpan *back);
+bool o2n_nvn_upload_view(O2nUploadSpan back, O2nUploadSpan *view, uint64_t *gpu);
 uint32_t o2n_nvn_vpool_reserve(uint32_t slot);
 /* nvnMemoryPoolMapVirtual: n requests, in order. */
 uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n);

@@ -407,7 +407,7 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
         uint64_t extra = o2n_reclaim_reserve_target();
         /* Extend the hidden range, never overlap physical slabs, metadata
            or the emergency reserve. No lazy store pages are committed here. */
-        uint64_t lazy = o2n_lzram_requested() ? O2N_LZRAM_STORE_SIZE : 0;
+        uint64_t lazy = o2n_lzram_requested() ? o2n_lzram_store_size() : 0;
         uint64_t arena = reserve_side(side, alias, O2N_ZRAM_CAP + meta + extra + lazy);
         if (!arena && lazy) {
             lazy = 0;

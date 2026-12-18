@@ -1,5 +1,6 @@
 #include "o2n/commit.h"
 #include "o2n/zram.h"
+#include "lzram_review.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -22,6 +23,25 @@ static void *observe(void *arg)
 
 int main(void)
 {
+    assert(!o2n_restore_refill(0, (32ull << 20) - 1, false));
+    assert(!o2n_restore_refill(0, 64ull << 20, true));
+    assert(o2n_restore_refill(3, 32ull << 20, false));
+    assert(!o2n_restore_refill(4, 32ull << 20, false));
+    assert(!o2n_restore_take(0, O2N_COMMIT_RC_LIMIT));
+    assert(!o2n_restore_take(1, 0));
+    assert(!o2n_restore_take(1, UINT32_MAX));
+    assert(o2n_restore_take(1, O2N_COMMIT_RC_LIMIT));
+    assert(o2n_restore_take(4, O2N_COMMIT_RC_NOMEM));
+    O2nReview q = {0};
+    uint64_t idx;
+    for (unsigned i = 0; i <= O2N_REVIEW_CAP; i++) {
+        o2n_review_add(&q, i, UINT32_MAX - 100);
+    }
+    assert(!o2n_review_due(&q, 148, &idx));
+    for (unsigned i = 0; i < O2N_REVIEW_CAP; i++) {
+        assert(o2n_review_due(&q, 149, &idx) && idx == i);
+    }
+    assert(!o2n_review_due(&q, 149, &idx));
     assert(!o2n_lzram_heap_ready(0));
     assert(!o2n_lzram_heap_ready(6ull << 20));
     assert(!o2n_lzram_heap_ready((64ull << 20) - 1));

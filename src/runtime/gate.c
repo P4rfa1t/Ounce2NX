@@ -347,12 +347,13 @@ static Result pause_thread(Handle h, bool *unstarted, uint32_t *stopped, uint32_
 /* Only game threads start peers. Once the others are stopped, a skipped
    thread must still be unstarted or pass the normal pause checks. */
 static Result pause_unstarted(const uint32_t *handles, const bool *unstarted, uint32_t count,
-                              uint32_t *stopped, uint32_t *n)
+                              uint32_t *stopped, uint32_t *n, uint32_t *failed_handle)
 {
     for (uint32_t i = 0; i < count; i++) {
         if (unstarted[i] && !o2n_gate_thread_unstarted(handles[i])) {
             Result rc = pause_thread(handles[i], NULL, stopped, n);
             if (rc) {
+                *failed_handle = handles[i];
                 return rc;
             }
         }
@@ -363,6 +364,14 @@ static Result pause_unstarted(const uint32_t *handles, const bool *unstarted, ui
 uint32_t o2n_gate_pause_threads(const uint32_t *handles, uint32_t count, bool allow_self,
                                 uint32_t *stopped, uint32_t *n)
 {
+    uint32_t failed_handle;
+    return o2n_gate_pause_threads_detail(handles, count, allow_self, stopped, n, &failed_handle);
+}
+
+uint32_t o2n_gate_pause_threads_detail(const uint32_t *handles, uint32_t count, bool allow_self,
+                                       uint32_t *stopped, uint32_t *n, uint32_t *failed_handle)
+{
+    *failed_handle = 0;
     bool unstarted[O2N_GATE_MAX_THREADS];
     u64 self, tid;
     *n = 0;
@@ -373,16 +382,18 @@ uint32_t o2n_gate_pause_threads(const uint32_t *handles, uint32_t count, bool al
         unstarted[i] = false;
         if (!svcGetThreadId(&tid, handles[i]) && tid == self) {
             if (!allow_self) {
+                *failed_handle = handles[i];
                 return UINT32_MAX;
             }
             continue;
         }
         Result rc = pause_thread(handles[i], &unstarted[i], stopped, n);
         if (rc) {
+            *failed_handle = handles[i];
             return rc;
         }
     }
-    return pause_unstarted(handles, unstarted, count, stopped, n);
+    return pause_unstarted(handles, unstarted, count, stopped, n, failed_handle);
 }
 
 #ifndef O2N_THREAD_TEST
@@ -1183,7 +1194,7 @@ static bool own_process(uint32_t handle)
 
 /* Pin even before the first eviction. No deferred zero pages are
    committed merely because an NVN pool was declared. */
-uint32_t o2n_zram_before(uint64_t addr, uint64_t size)
+uint32_t o2n_zram_before_stats(uint64_t addr, uint64_t size, O2nPoolStats *stats)
 {
     O2nZram *z = &g_o2n_zram;
     if (!z->arena || !size || addr >= z->arena || size > UINT64_MAX - addr ||
@@ -1191,10 +1202,16 @@ uint32_t o2n_zram_before(uint64_t addr, uint64_t size)
         return 0;
     }
     if (!phys_lock(5000000)) {
+        if (stats) {
+            stats->failures[O2N_POOL_OWNER]++;
+        }
         return O2N_COMMIT_RC_LIMIT;
     }
     o2n_zram_pin(z, addr, size);
     uint32_t rc = o2n_zram_materialize(addr, size);
+    if (rc && stats) {
+        stats->failures[z->last_failure]++;
+    }
     phys_unlock();
     return rc;
 }

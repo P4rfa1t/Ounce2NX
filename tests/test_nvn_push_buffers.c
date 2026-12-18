@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -78,9 +79,76 @@ static void packet_shapes(void)
     assert(!o2n_push_buffer_layout(false, 0x600, 96));
 }
 
-int main(void)
+static uint64_t captured_resolve(void *ctx, uint64_t addr, uint64_t size)
 {
+    TestPool *p = ctx;
+    for (unsigned i = 0; i < 16 && p[i].size; i++) {
+        if (p[i].cpu == addr && p[i].size == size) {
+            return p[i].gpu;
+        }
+    }
+    return 0;
+}
+
+static bool captured_contains(void *ctx, uint64_t addr, uint64_t size)
+{
+    return captured_resolve(ctx, addr, size) != 0;
+}
+
+/* Optional private fixture: a sequence of {u16 compute, u16 offset,
+   u32 length}, packet bytes and a u64 expected address for each row.
+   Keep actual capture data and process addresses outside the tree. */
+static void replay(FILE *f)
+{
+    uint16_t compute, offset;
+    uint32_t length;
+    unsigned packets = 0, arrays = 0;
+    uint8_t bank[0x800] = {0}, expected[sizeof(bank)];
+    while (fread(&compute, sizeof(compute), 1, f)) {
+        assert(fread(&offset, sizeof(offset), 1, f));
+        assert(fread(&length, sizeof(length), 1, f));
+        assert(offset <= sizeof(bank) && length <= sizeof(bank) - offset);
+        assert(fread(bank + offset, 1, length, f) == length);
+        memcpy(expected, bank, sizeof(bank));
+        uint8_t layout = o2n_push_buffer_layout(compute, offset, length);
+        packets++;
+        if (length % O2N_PUSH_BUFFER_ROW) {
+            assert(!layout);
+            continue;
+        }
+        assert(layout && o2n_push_buffer_start(layout) == offset);
+        assert(o2n_push_buffer_length(layout) == length);
+        arrays++;
+        TestPool pools[16] = {0};
+        for (unsigned i = 0; i < length / 16; i++) {
+            uint8_t *row = bank + offset + 16 * i;
+            memcpy(&pools[i].cpu, row, 8);
+            memcpy(&pools[i].size, row + 8, 8);
+            assert(fread(&pools[i].gpu, 8, 1, f));
+            memcpy(expected + offset + 16 * i, &pools[i].gpu, 8);
+        }
+        assert(o2n_push_buffer_packet(bank + offset, length, captured_contains, pools));
+        assert(o2n_push_buffers(bank, sizeof(bank), layout, captured_resolve, pools));
+        assert(!memcmp(bank, expected, sizeof(bank)));
+    }
+    assert(feof(f) && packets == 22 && arrays == 12);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 3 && !strcmp(argv[1], "--capture")) {
+        FILE *f = fopen(argv[2], "rb");
+        assert(f);
+        replay(f);
+        fclose(f);
+    }
     packet_shapes();
+    uint8_t shifted = o2n_push_buffer_layout(true, 0x108, 160);
+    assert(shifted && o2n_push_buffer_start(shifted) == 0x108);
+    assert(o2n_push_buffer_length(shifted) == 160);
+    assert(!o2n_push_buffer_layout(true, 0x108, 256));
+    assert(!o2n_push_buffer_layout(false, 0x108, 160));
+    assert(!o2n_push_buffer_layout(true, 0x100, 8));
     TestPool pool = {0x1000000000, 0x500000000, 0x400000, 0};
     uint64_t input[0x800 / sizeof(uint64_t)] = {0};
     uint64_t push[sizeof(input) / sizeof(input[0])];

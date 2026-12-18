@@ -13,11 +13,16 @@
 typedef uint64_t (*O2nPushBufferResolve)(void *ctx, uint64_t addr, uint64_t size);
 typedef bool (*O2nPushBufferContains)(void *ctx, uint64_t addr, uint64_t size);
 
-/* In the opt-in ABI, the producer writes the descriptor array as a whole
-   block-prefix update. Check the whole packet before mapping any row. */
+/* Replay-only tag outside graphics blocks 1..5. The compute producer can
+   write an opaque 64-bit header separately, followed by a complete array. */
+#define O2N_PUSH_BUFFER_AFTER_HEADER 0x60u
 static inline uint8_t o2n_push_buffer_layout(bool compute, uint32_t offset, uint32_t size)
 {
     uint32_t block = offset / O2N_PUSH_BUFFER_BLOCK;
+    if (compute && offset == O2N_PUSH_BUFFER_BLOCK + 8 && size &&
+        size <= O2N_PUSH_BUFFER_BLOCK - 8 && !(size % O2N_PUSH_BUFFER_ROW)) {
+        return O2N_PUSH_BUFFER_AFTER_HEADER | (size / O2N_PUSH_BUFFER_ROW);
+    }
     if (offset % O2N_PUSH_BUFFER_BLOCK || !block ||
         block > (compute ? O2N_PUSH_BUFFER_COMPUTE : O2N_PUSH_BUFFER_GRAPHICS_LAST) ||
         !size || size > O2N_PUSH_BUFFER_BLOCK ||
@@ -30,6 +35,9 @@ static inline uint8_t o2n_push_buffer_layout(bool compute, uint32_t offset, uint
 
 static inline uint32_t o2n_push_buffer_start(uint8_t layout)
 {
+    if ((layout & 0xf0u) == O2N_PUSH_BUFFER_AFTER_HEADER) {
+        return O2N_PUSH_BUFFER_BLOCK + 8;
+    }
     return ((layout >> 4) & 7u) * O2N_PUSH_BUFFER_BLOCK;
 }
 
