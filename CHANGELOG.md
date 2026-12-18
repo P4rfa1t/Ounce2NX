@@ -3,6 +3,57 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## 0.1.6-r1
+
+### New
+
+- Persona 3 Reload (v262144): a balanced preset and new shadow options.
+  `scull:004` culls small dynamic shadow casters globally. All three paths
+  that read the radius threshold clamp it against device profile overrides.
+  `dshadow:128` and `dshadow:256` cap dynamic shadow resolution.
+- Persona 3 Reload: `camp_rt:540` scales down the Camp SceneCapture target.
+  `PostLoad`, `InitCustomFormat`, `InitAutoFormat` and `ResizeTarget` now
+  keep capped render targets from reverting to 1080p.
+- Persona 3 Reload: UE4 settings for half-resolution Capsule Shadows
+  (`r.CapsuleShadowsFullResolution=0`), `r.TranslucencyLightingVolumeDim=24`
+  and `r.StaticMeshLODDistanceScale=1.15`. Both mode commands are patched
+  to keep the lighting volume at 24.
+- Physical page restore diagnostics count waits on `pause_lock`,
+  `peer_pause` and `phys_owner`, report the last peer handle and result
+  and count priority demotions for starvation relief (`demotes`).
+- `scripts/sdftp.py` writes explicitly configured `handheld_clocks` to
+  `game.ini`, including the official `retail` profile (460.8 MHz).
+
+### Improved
+
+- Persona 3 Reload: offline optimization across the full shader library
+  brings `gbuffer:fast` to 288 variants. All 317 shader swaps fit within
+  the runtime limit and use no scratch memory.
+- Persona 3 Reload: 4-tap `ao:fast` uses 27.8% fewer instructions.
+  `reflect:lite` skips unnecessary work early in the second pass,
+  `contact:off` covers 17 variants and `post:fast` simplifies post-processing.
+- Fire Emblem: Fortune's Weave: `spcf:ultra` now covers all 25 deferred
+  shaders and more forward variants. With expanded `gbuf:fast` coverage,
+  the profile uses 380 of 384 shader swaps and no scratch memory.
+- Kept the fork's runtime memory, NVN upload, shader packing and game
+  profile extensions when merging upstream v0.1.6.
+
+### Fixed
+
+- Games could stall at 0% GPU usage when threads competed to restore
+  physical pages. Starvation relief now lowers thread priority to 59
+  within NPDM limits without taking a lock or sleeping with `g_pause_lock`
+  held.
+  Pauses use interruptible 1 ms slices and non-urgent background reclaim
+  yields. Other threads stay isolated throughout each ZRAM restore.
+- Games could run out of memory with ZRAM swap on the SD card. Normal
+  spills now keep 512 KiB of spare ZRAM slabs and preserve `freed_chunks`
+  so allocation guards cannot stall compression under memory pressure.
+  The 16 MiB fault-remap reserve stays intact.
+- Fire Emblem: Fortune's Weave: character faces looked too dark indoors.
+  All 89 `ultra_forward()` shaders now use local environment probes and
+  honor special character lighting modes (`fp_c6.data[19].w`) again.
+
 ## 0.1.6
 
 Build your games again with this version.
@@ -40,6 +91,7 @@ Build your games again with this version.
 
 - Desktop app: the Handheld clocks choice. Performance profile in the
   settings app replaces it.
+
 ## 0.1.5-r2
 
 ### New
