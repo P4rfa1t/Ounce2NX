@@ -37,6 +37,10 @@ Profile keys:
                    game's first EnsureSaveData, with the sizes of that time
   save_journal_size  its journal size in bytes, the most one commit may
                    write (default: nacptool's, 0x180000)
+  save_size_max, save_journal_size_max
+                   the most the game may grow the two to with
+                   nn::fs::ExtendSaveData (default: 4 GiB and 2 GiB, never
+                   less than the sizes above)
 """
 
 import hashlib
@@ -124,7 +128,7 @@ def read_profile(path):
     except ValueError:
         die("title_id is not a number: %r" % prof["title_id"])
     prof["version"] = int(prof.get("version", "0") or "0", 0)
-    for k in ("save_size", "save_journal_size"):
+    for k in SAVE_KEYS:
         if prof.get(k):
             try:
                 prof[k] = int(prof[k], 0)
@@ -145,11 +149,29 @@ NACP_ADDON_BASE = 0x3070
 NACP_SAVE_OWNER = 0x3078
 NACP_USER_SAVE = 0x3080
 NACP_USER_JOURNAL = 0x3088
+NACP_USER_SAVE_MAX = 0x3148
+NACP_USER_JOURNAL_MAX = 0x3150
+# Profile key -> NACP field. Each is a positive multiple of 0x4000 when set.
+SAVE_FIELDS = (("save_size", NACP_USER_SAVE), ("save_journal_size", NACP_USER_JOURNAL),
+               ("save_size_max", NACP_USER_SAVE_MAX),
+               ("save_journal_size_max", NACP_USER_JOURNAL_MAX))
+SAVE_KEYS = tuple(k for k, _ in SAVE_FIELDS)
+# The most a save and its journal may grow to when the profile names no
+# limit: room for any game that grows its save as it fills.
+SAVE_SIZE_MAX = 4 << 30
+SAVE_JOURNAL_SIZE_MAX = 2 << 30
 
 
 def fix_nacp(path, tid, prof):
     """Checks the title ID fields nacptool wrote, sets the save sizes, lists
     every language and allows video recording.
+
+    UserAccountSaveDataSizeMax and UserAccountSaveDataJournalSizeMax are the
+    most a game may grow its save and journal to with nn::fs::ExtendSaveData
+    (IApplicationFunctions 25); it reads them with nn::fs::GetSaveDataSizeMax
+    (28). nacptool writes 0 to both. A game that grows its save as it fills
+    then never grows it, and a save fails with "not enough free storage
+    space" once the save is full.
 
     The console hands the game its system language (IApplicationFunctions
     21) only when the NACP lists that language, else a listed one. nacptool
@@ -177,10 +199,16 @@ def fix_nacp(path, tid, prof):
         got = struct.unpack_from("<Q", nacp, off)[0]
         if got != tid:
             die("nacptool wrote %s %016x, not the title ID %016x" % (name, got, tid))
-    if prof.get("save_size"):
-        struct.pack_into("<q", nacp, NACP_USER_SAVE, prof["save_size"])
-    if prof.get("save_journal_size"):
-        struct.pack_into("<q", nacp, NACP_USER_JOURNAL, prof["save_journal_size"])
+    field = dict(SAVE_FIELDS)
+    for key, off in SAVE_FIELDS:
+        if prof.get(key):
+            struct.pack_into("<q", nacp, off, prof[key])
+    for key, default in (("save_size", SAVE_SIZE_MAX), ("save_journal_size", SAVE_JOURNAL_SIZE_MAX)):
+        size = struct.unpack_from("<q", nacp, field[key])[0]
+        top = prof.get(key + "_max") or max(default, size)
+        if top < size:
+            die("%s_max 0x%x is less than %s 0x%x" % (key, top, key, size))
+        struct.pack_into("<q", nacp, field[key + "_max"], top)
     struct.pack_into("<I", nacp, NACP_SUPPORTED_LANGUAGES, (1 << NACP_LANGUAGES) - 1)
     entry = bytes(nacp[:NACP_LANGUAGE_ENTRY])
     for i in range(1, NACP_LANGUAGES):
@@ -188,8 +216,7 @@ def fix_nacp(path, tid, prof):
     nacp[NACP_VIDEO_CAPTURE] = 1
     with open(path, "wb") as f:
         f.write(nacp)
-    return (struct.unpack_from("<q", nacp, NACP_USER_SAVE)[0],
-            struct.unpack_from("<q", nacp, NACP_USER_JOURNAL)[0])
+    return tuple(struct.unpack_from("<q", nacp, off)[0] for _, off in SAVE_FIELDS)
 
 
 def game_program_id(exefs):
@@ -452,8 +479,9 @@ def cmd_pack(args):
     dver = prof.get("display_version") or runtime_version()
     nacp = os.path.join(work, "control", "control.nacp")
     run([nacptool, "--create", prof["name"], author, dver, nacp, "--titleid=%016x" % tid])
-    save, journal = fix_nacp(nacp, tid, prof)
-    print("pack-game: account save data 0x%x bytes, journal 0x%x" % (save, journal))
+    save, journal, save_max, journal_max = fix_nacp(nacp, tid, prof)
+    print("pack-game: account save data 0x%x bytes, journal 0x%x; the game may grow them "
+          "to 0x%x and 0x%x" % (save, journal, save_max, journal_max))
     icon = prof.get("icon")
     if icon:
         if not os.path.isfile(icon):

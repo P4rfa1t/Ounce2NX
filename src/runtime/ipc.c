@@ -229,7 +229,7 @@ enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_AOC };
 /* Domain objects whose interface is known: roots of known services, the
    objects known getters returned, and the runtime's local objects. Keyed by
    domain token; local objects (unique IDs) by ID alone. */
-#define OBJ_MAX 128
+#define OBJ_MAX 256
 typedef struct {
     uint32_t domain; /* 0 = free */
     uint32_t id;
@@ -1780,6 +1780,62 @@ static void applet_end(const O2nIpcCall *c, uint32_t result)
     }
 }
 
+/* --- am and fsp-srv: the game's save data sizes ------------------------------
+   GetSaveDataSize (26) and GetSaveDataSizeMax (28) answer two s64: the
+   account save and its journal, the max from the title's control data.
+   ExtendSaveData (25) takes a u8 save data type, padding, the user (16
+   bytes), then the two new sizes. A game that grows its save asks for these
+   and for the free space in the save (IFileSystem GetFreeSpaceSize, 11)
+   around its saves. A line for each size the console answers (when it
+   changes), each growth the game asks for and its result, and the first
+   free space answers. */
+static uint64_t g_save_sizes[2][2];
+static uint8_t g_save_seen[2];
+static uint32_t g_free_lines;
+
+static void save_begin(const O2nIpcCall *c)
+{
+    const uint8_t *p = c->req.payload;
+    if (c->iface == O2N_IF_AM_APP_FUNCS && c->req.cmd == 25 && p && c->req.payload_size >= 40) {
+        O2N_INFO("save data: the game grows its save (type %u) to %lu KiB, its journal to %lu "
+                 "KiB (ExtendSaveData)",
+                 p[0], (unsigned long)(o2n_rd64(p + 24) >> 10),
+                 (unsigned long)(o2n_rd64(p + 32) >> 10));
+    }
+}
+
+static void save_end(const O2nIpcCall *c, uint32_t result, const uint8_t *p, size_t n)
+{
+    uint32_t cmd = c->req.cmd;
+    if (c->iface == O2N_IF_AM_APP_FUNCS && cmd == 25) {
+        O2N_INFO("save data: ExtendSaveData answered 0x%x", result);
+    } else if (c->iface == O2N_IF_AM_APP_FUNCS && (cmd == 26 || cmd == 28) && result == 0 && p &&
+               n >= 16) {
+        int k = cmd == 28;
+        uint64_t size = o2n_rd64(p), journal = o2n_rd64(p + 8);
+        if (g_save_seen[k] && g_save_sizes[k][0] == size && g_save_sizes[k][1] == journal) {
+            return;
+        }
+        g_save_seen[k] = 1;
+        g_save_sizes[k][0] = size;
+        g_save_sizes[k][1] = journal;
+        if (k) {
+            O2N_INFO("save data: the console lets the save grow to %lu KiB, its journal to %lu "
+                     "KiB (GetSaveDataSizeMax)",
+                     (unsigned long)(size >> 10), (unsigned long)(journal >> 10));
+        } else {
+            O2N_INFO("save data: the save is %lu KiB, its journal %lu KiB (GetSaveDataSize)",
+                     (unsigned long)(size >> 10), (unsigned long)(journal >> 10));
+        }
+    } else if (c->iface == O2N_IF_FS_FILESYSTEM && cmd == 11 && result == 0 && p && n >= 8) {
+        uint32_t k = __atomic_add_fetch(&g_free_lines, 1, __ATOMIC_RELAXED);
+        if (k <= 32 || (k & 63) == 0) {
+            O2N_INFO("ipc %s.%u IFileSystem GetFreeSpaceSize: %lu KiB free (answer %u)", c->name,
+                     c->req.object_id, (unsigned long)(o2n_rd64(p) >> 10), k);
+        }
+    }
+}
+
 void o2n_ipc_begin(O2nIpcCall *c, uint32_t handle, const void *msg, size_t cap)
 {
     o2n_memset(c, 0, sizeof(*c));
@@ -1816,6 +1872,9 @@ void o2n_ipc_begin(O2nIpcCall *c, uint32_t handle, const void *msg, size_t cap)
     }
     if (c->parsed && c->req.domain && c->req.domain_cmd == 1) {
         applet_begin(c, msg, cap);
+        if (c->req.cmif && !c->req.control) {
+            save_begin(c);
+        }
     }
     c->req.payload = NULL;
 }
@@ -2616,6 +2675,136 @@ static bool local_command(const O2nIpcCall *c, uint32_t cmd, const void *msg, si
     return false;
 }
 
+/* --- fsp-srv: an IFile Read into a buffer far larger than its file ---------
+   IFile Read (0): u32 option, u32 padding, s64 offset, s64 size and one B
+   buffer of size bytes; the reply's s64 is the bytes read, up to the end of
+   the file. The kernel maps the whole buffer for the service, so with lazy
+   memory the gate maps all of it first, also where the service writes
+   nothing. A game may read a small file into a fixed buffer of hundreds of
+   MiB (Pokopia reads a save file into 220 MiB): with the game's memory
+   nearly full, that map fails, the kernel refuses the request and the SDK
+   aborts. Only a request laid out as the SDK sends it is cut: a domain
+   request with that one buffer, no special header and 40 bytes of CMIF data
+   (header and arguments). Any other read of more than 16 MiB on an IFile is
+   left as it is, with a log line that says why. */
+#define FILE_READ_DATA 40u
+#define CLIP_MSG_MAX 0x100u
+
+static uint32_t g_clip_count, g_clip_kept;
+
+static bool clip_kept(uint32_t handle, uint32_t obj, uint64_t size, const char *why,
+                      uint32_t value)
+{
+    uint32_t n = __atomic_add_fetch(&g_clip_kept, 1, __ATOMIC_RELAXED);
+    if (n <= 8 || (n & 255) == 0) {
+        char name[O2N_IPC_NAME_MAX];
+        o2n_ipc_handle_name(handle, name, sizeof(name));
+        O2N_INFO("ipc %s.%u IFile Read into a buffer of %lu KiB not cut: %s (0x%x; %u such "
+                 "reads so far)",
+                 name, obj, (unsigned long)(size >> 10), why, value, n);
+    }
+    return false;
+}
+
+bool o2n_ipc_clip_file_read(uint32_t handle, void *msg, size_t cap, O2nIpcSendFn send,
+                            void *send_ctx)
+{
+    uint8_t *b = (uint8_t *)msg;
+    if (!send || cap < 0x50) {
+        return false;
+    }
+    uint32_t h0 = o2n_rd32(b), h1 = o2n_rd32(b + 4);
+    /* A Request (4; the Switch 2 SDK sends RequestWithContext, 6) with a B
+       buffer. */
+    uint32_t type = h0 & 0xFFFF;
+    if ((type != 4 && type != 6) || !((h0 >> 24) & 15)) {
+        return false;
+    }
+    O2nIpcMsg m;
+    uint8_t image = 0;
+    if (o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &m) != 0 || !m.cmif || !m.domain ||
+        m.control || m.domain_cmd != 1 || m.cmd != 0 || m.num_recv < 1 ||
+        m.recv_size <= O2N_IPC_CLIP_READ_MIN ||
+        obj_iface(handle, m.object_id, &image) != O2N_IF_FS_FILE) {
+        return false;
+    }
+    uint32_t obj = m.object_id;
+    uint64_t buf = m.recv_size;
+    /* One B buffer and no other descriptor, special header or receive list:
+       the B descriptor sits right after the header. */
+    if ((h0 >> 16) != (1u << 8)) {
+        return clip_kept(handle, obj, buf, "other buffers too", h0 >> 16);
+    }
+    if ((h1 >> 31) || ((h1 >> 10) & 15)) {
+        return clip_kept(handle, obj, buf, "a special header or receive list", h1);
+    }
+    if (m.num_in_objects || !m.payload || m.payload < b + 32 || m.payload_size < 24) {
+        return clip_kept(handle, obj, buf, "objects in the request or arguments too short",
+                         (uint32_t)m.payload_size);
+    }
+    const uint8_t *dom = m.payload - 32; /* the domain header, then the CMIF header */
+    uint32_t data = (uint32_t)dom[2] | ((uint32_t)dom[3] << 8);
+    if (data != FILE_READ_DATA) {
+        return clip_kept(handle, obj, buf, "CMIF data of another size", data);
+    }
+    size_t args = (size_t)(m.payload - b);
+    int64_t offset = (int64_t)o2n_rd64(b + args + 8);
+    uint64_t size = o2n_rd64(b + args + 16);
+    size_t len = 8 + 12 + 4 * (size_t)(h1 & 0x3FF);
+    if (offset < 0 || size != buf) {
+        return clip_kept(handle, obj, buf, "a negative offset or a size not the buffer's",
+                         (uint32_t)(size >> 10));
+    }
+    if (len > cap || len > CLIP_MSG_MAX) {
+        return clip_kept(handle, obj, buf, "a longer message", (uint32_t)len);
+    }
+    uint8_t keep[CLIP_MSG_MAX];
+    o2n_memcpy(keep, b, len);
+
+    /* GetSize (4) on the same object, then the game's request back. */
+    o2n_memset(b, 0, 0x50);
+    o2n_wr32(b, 4);
+    o2n_wr32(b + 4, 16);
+    b[16] = 1;  /* SendMessage */
+    b[18] = 16; /* data size: the CMIF header, no arguments */
+    o2n_wr32(b + 20, obj);
+    o2n_wr32(b + 32, MAGIC_SFCI);
+    o2n_wr32(b + 40, 4);
+    uint32_t rc = send(send_ctx, handle, msg, cap);
+    O2nIpcMsg r;
+    bool ok = rc == 0 && o2n_ipc_parse(msg, cap, O2N_IPC_RESPONSE_CMIF, &r) == 0 && r.cmif &&
+              r.domain && r.payload && r.payload_size >= 8;
+    uint32_t got = rc ? rc : ok ? r.result : 0;
+    ok = ok && r.result == 0;
+    int64_t file = ok ? (int64_t)o2n_rd64(r.payload) : -1;
+    o2n_memcpy(b, keep, len);
+    if (!ok || file < 0) {
+        return clip_kept(handle, obj, buf, "GetSize failed (kernel or result code)", got);
+    }
+    if (offset >= file || (uint64_t)(file - offset) >= size) {
+        return clip_kept(handle, obj, buf, "the file fills the buffer, or the read starts at "
+                         "its end (KiB in the file)", (uint32_t)((uint64_t)file >> 10));
+    }
+
+    /* The B descriptor right after the header: size bits 0-31 in its first
+       word, bits 32-35 in bits 24-27 of its third. */
+    uint64_t cut = (uint64_t)(file - offset);
+    uint32_t w2 = o2n_rd32(b + 16);
+    o2n_wr32(b + 8, (uint32_t)cut);
+    o2n_wr32(b + 16, (w2 & ~(0xFu << 24)) | (uint32_t)(((cut >> 32) & 0xF) << 24));
+    o2n_wr64(b + args + 16, cut);
+    uint32_t n = __atomic_add_fetch(&g_clip_count, 1, __ATOMIC_RELAXED);
+    if (n <= 8 || (n & 255) == 0) {
+        char name[O2N_IPC_NAME_MAX];
+        o2n_ipc_handle_name(handle, name, sizeof(name));
+        O2N_INFO("ipc %s.%u IFile Read at 0x%lx: buffer of %lu KiB cut to the %lu bytes the "
+                 "file holds from there (%u reads cut so far)",
+                 name, obj, (unsigned long)offset, (unsigned long)(size >> 10),
+                 (unsigned long)cut, n);
+    }
+    return true;
+}
+
 /* --- fsp-srv: the game's clones share its one session ------------------------
    Atmosphère's ams.mitm takes at most 61 fsp-srv sessions at once for every
    program it intercepts (all but the system modules: homebrew sysmodules,
@@ -2997,8 +3186,14 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
         O2nIface child = o2n_iface_child(c->iface, cmd);
         /* A real object never gets a local interface: the service answered
            a call the runtime could have answered (fsp-srv 200 without a
-           RomFS), so its object is the service's. */
-        if (!o2n_iface_local(child)) {
+           RomFS), so its object is the service's. fs getters return the
+           object and nothing else: one of no known interface (an IDirectory)
+           may take the ID of an IFile whose close was not seen, which then
+           loses its interface. */
+        bool fs_parent = c->iface == O2N_IF_FS_PROXY || c->iface == O2N_IF_FS_FILESYSTEM;
+        if (child == O2N_IF_NONE && fs_parent) {
+            obj_del(c->handle, o2n_rd32(resp.payload));
+        } else if (child != O2N_IF_NONE && !o2n_iface_local(child)) {
             obj_set(c->handle, o2n_rd32(resp.payload), child);
         }
     }
@@ -3009,6 +3204,12 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
         c->req.cmd == 21 && resp.payload && resp.payload_size >= 8 &&
         resp.payload >= (const uint8_t *)msg && resp.payload + 8 <= (const uint8_t *)msg + cap) {
         desired_language((uint8_t *)msg + (resp.payload - (const uint8_t *)msg));
+    }
+    if (have_resp && !c->local &&
+        (c->iface == O2N_IF_AM_APP_FUNCS || c->iface == O2N_IF_FS_FILESYSTEM)) {
+        bool inside = resp.payload && resp.payload >= (const uint8_t *)msg &&
+                      resp.payload + resp.payload_size <= (const uint8_t *)msg + cap;
+        save_end(c, result, inside ? resp.payload : NULL, inside ? resp.payload_size : 0);
     }
     if (c->dump) {
         dump_words("request", g_dump_req);

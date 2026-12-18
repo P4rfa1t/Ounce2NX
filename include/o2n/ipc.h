@@ -137,6 +137,17 @@ int o2n_ipc_translate(O2nIpcCall *c, void *msg, size_t cap);
    O2N_IPC_MAX_HANDLES; *n_close is their count) and calls o2n_ipc_end with
    kernel result 0. */
 bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, uint32_t *n_close);
+/* Before the gate maps a request's buffers for lazy memory: an IFile Read
+   whose receive buffer is larger than O2N_IPC_CLIP_READ_MIN and than what
+   the file holds from the read's offset is cut to that, its buffer and its
+   size both. The service writes only the bytes it reads, so the game gets
+   the same answer, and only those bytes need memory. The file's size comes
+   from a GetSize request sent on handle with send (from msg, which is
+   written back as it was before the cut). Any other request, or a GetSize
+   that fails, leaves msg as it was. Returns whether the read was cut. */
+#define O2N_IPC_CLIP_READ_MIN (16u << 20)
+bool o2n_ipc_clip_file_read(uint32_t handle, void *msg, size_t cap, O2nIpcSendFn send,
+                            void *send_ctx);
 /* CloseHandle of a game session: true if the handle was one of several game
    references to one session (a fsp-srv clone the runtime answered with the
    same handle) and only the reference was dropped; then the handle must not

@@ -19,7 +19,8 @@ The desktop app shows experimental games. To hide them, set
 
 ## What you need
 
-- A Switch 1 with Atmosphère, signature patches and an NSP installer
+- A Switch 1 on firmware 23.5.0 or newer, with Atmosphère, signature
+  patches and an NSP installer
 - Your own dump of the game: its `exefs` and `romfs` folders, or a `.nup`
   file
 - Optional: your own dumps of the game's DLC

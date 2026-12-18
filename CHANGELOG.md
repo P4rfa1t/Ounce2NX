@@ -3,6 +3,16 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## 0.1.6.1
+
+Build your games again with this version.
+
+### Fixed
+
+- Pokopia: saving in the DLC areas failed with "not enough free storage
+  space".
+- Pokopia: the game could crash right after saving.
+
 ## 0.1.6
 
 Build your games again with this version.

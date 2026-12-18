@@ -1092,14 +1092,20 @@ static void lazy_ipc_range(void *ctx, uint64_t addr, uint64_t size)
     own_pointers(addr, size, ((LazyIpc *)ctx)->svc);
 }
 
+/* A request's message when it is a user buffer. */
+static void lazy_msg(uint32_t svc, const void *msg, size_t cap)
+{
+    kept_ahead((uint64_t)(uintptr_t)msg, cap);
+    lazy_map((uint64_t)(uintptr_t)msg, cap, svc);
+}
+
 /* The buffers an IPC request names (X, A, B, W, C), and the message itself
    when it is a user buffer. */
 static void lazy_ipc(uint32_t svc, const void *msg, size_t cap, bool user_buffer)
 {
     LazyIpc ctx = {svc};
     if (user_buffer) {
-        kept_ahead((uint64_t)(uintptr_t)msg, cap);
-        lazy_map((uint64_t)(uintptr_t)msg, cap, svc);
+        lazy_msg(svc, msg, cap);
     }
     o2n_ipc_buffers(msg, cap, lazy_ipc_range, &ctx);
     own_pointers((uint64_t)(uintptr_t)msg, cap < INFLIGHT_SCAN_MAX ? cap : INFLIGHT_SCAN_MAX,
@@ -1646,7 +1652,13 @@ static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, 
                          uint64_t site, uint64_t game_fp)
 {
     if (g_o2n_gate.lazy) {
-        lazy_ipc(svc, msg, cap, svc == 0x22);
+        /* A file read into a buffer far larger than the file is cut to the
+           file before its buffer is mapped (o2n_ipc_clip_file_read). */
+        if (svc == 0x22) {
+            lazy_msg(svc, msg, cap);
+        }
+        (void)o2n_ipc_clip_file_read(handle, msg, cap, runtime_send, &svc);
+        lazy_ipc(svc, msg, cap, false);
     }
     O2nIpcCall c;
     o2n_ipc_begin(&c, handle, msg, cap);
