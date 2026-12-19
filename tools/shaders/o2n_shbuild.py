@@ -1386,17 +1386,21 @@ class Compiler:
         (UamChanges). uam reads the source unpacked to tmp/, deleted after."""
         return self.reused(job) or self.fresh(job)
 
-    def reused(self, job):
+    def reused(self, job, h=None):
         """compile()'s answer from the saved result, or None when the
-        source has to be compiled."""
+        source has to be compiled. h: the GLSL's SHA-1 when the caller has
+        it already (compile_all), so the source is not unpacked again; it
+        is read only when a newer uam's changes have to be checked."""
         key = job["key"]
         w = self.opts.work
         m = read_json(os.path.join(w, "comp", key + ".json"))
         if not isinstance(m, dict):
             return None
-        data = read_glsl(self.opts, key)
+        data = None
+        if h is None:
+            data = read_glsl(self.opts, key)
+            h = hashlib.sha1(data).hexdigest()
         dst = os.path.join(w, "dksh", key + ".dksh")
-        h = hashlib.sha1(data).hexdigest()
         cap = self.opts.maxregs.get(key, 0)
         # A result that cannot be read, or a shader file left empty, is
         # compiled again: a machine that stopped before they reached the
@@ -1404,6 +1408,8 @@ class Compiler:
         if m.get("glsl") == h and m.get("maxreg", 0) == cap and \
                 "rc" in m and (m["rc"] != 0 or nonempty(dst)):
             same = m.get("uam") == self.uam_hash
+            if not same and data is None:
+                data = read_glsl(self.opts, key)
             if same or self.changes.keeps(m, data, dst):
                 if not same:
                     with self.kept_lock:
@@ -1411,14 +1417,16 @@ class Compiler:
                 return key, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
         return None
 
-    def fresh(self, job):
-        """compile() running uam."""
+    def fresh(self, job, h=None):
+        """compile() running uam. h: the GLSL's SHA-1 when the caller has
+        it already."""
         key, st = job["key"], job["stage"]
         w = self.opts.work
         data = read_glsl(self.opts, key)
         dst = os.path.join(w, "dksh", key + ".dksh")
         memo = os.path.join(w, "comp", key + ".json")
-        h = hashlib.sha1(data).hexdigest()
+        if h is None:
+            h = hashlib.sha1(data).hexdigest()
         cap = self.opts.maxregs.get(key, 0)
         src = os.path.join(w, "tmp", key + ".glsl")
         with open(src, "wb") as f:
@@ -1465,11 +1473,19 @@ def compile_all(opts, comp, todo):
     c = Compiler(opts)
     os.makedirs(os.path.join(opts.work, "tmp"), exist_ok=True)
     groups = collections.defaultdict(list)
-    size = {}
-    for j in todo:
+    size, sha = {}, {}
+
+    def measure(j):
         data = read_glsl(opts, j["key"])
-        size[j["key"]] = len(data)
-        groups[(hashlib.sha1(data).hexdigest(), opts.maxregs.get(j["key"], 0))].append(j)
+        return len(data), hashlib.sha1(data).hexdigest()
+
+    # Each source unpacked and hashed once, on every thread (zlib and
+    # hashlib release the GIL): reused() and fresh() take the hash from here.
+    with cf.ThreadPoolExecutor(opts.j) as ex:
+        for j, (n, h) in zip(todo, ex.map(measure, todo)):
+            size[j["key"]], sha[j["key"]] = n, h
+    for j in todo:
+        groups[(sha[j["key"]], opts.maxregs.get(j["key"], 0))].append(j)
     reps = sorted((g[0] for g in groups.values()), key=lambda j: -size[j["key"]])
     lab = getattr(opts, "label", "")
     print("o2n_shbuild: %s%d shaders, %d distinct GLSL sources (compiled once each; earlier "
@@ -1484,7 +1500,7 @@ def compile_all(opts, comp, todo):
         # Saved results first: they take no time, so the time left is
         # judged by the sources uam really compiles.
         todo_c = []
-        for j, r in zip(reps, ex.map(c.reused, reps)):
+        for j, r in zip(reps, ex.map(lambda j: c.reused(j, sha[j["key"]]), reps)):
             if r:
                 comp[r[0]] = r[1:]
                 done += 1
@@ -1495,7 +1511,7 @@ def compile_all(opts, comp, todo):
             # largest) can take minutes.
             print("o2n_shbuild: %scompiled %d of %d" % (lab, done, len(reps)), flush=True)
         left = TimeLeft([compile_cost(size[j["key"]]) for j in todo_c])
-        for fu in cf.as_completed([ex.submit(c.fresh, j) for j in todo_c]):
+        for fu in cf.as_completed([ex.submit(c.fresh, j, sha[j["key"]]) for j in todo_c]):
             key, rc, err, secs, note = fu.result()
             comp[key] = (rc, err, secs, note)
             done += 1
