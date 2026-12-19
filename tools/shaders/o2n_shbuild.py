@@ -1232,9 +1232,9 @@ def layer_clamps(opts, jobs):
     """The jobs with a texture binding given a pitch-linear texture (the
     't<binding> pitch' lines of opts.image_lines) that samples it as an
     array: "layer_clamp" names those handles, whose array samples the
-    translator makes read layer 0 (the texture's one layer: Switch 2 hardware
-    clamps the layer; the Switch 1 does not and reads past it). Returns the jobs
-    changed (to translate again)."""
+    translator clamps to the bound texture's last layer, 0 for one that reports
+    no layers (Switch 2 hardware clamps the layer; the Switch 1 does not and
+    reads past it). Returns the jobs changed (to translate again)."""
     byk = {j["key"]: j for j in jobs}
     binds = collections.defaultdict(set)
     for line in opts.image_lines:

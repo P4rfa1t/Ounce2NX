@@ -1245,12 +1245,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     cbufSlot,
                     handle);
 
-                // Ounce2NX: layer 0 for a pitch-linear texture (one layer; IGpuAccessor.QueryTextureClampLayer).
-                // A size query does not do: the Switch 1 reports no layers for it, so layers - 1 clamps nothing.
+                // Ounce2NX: the layer clamped to the bound texture's last layer, as Switch 2 hardware does
+                // (IGpuAccessor.QueryTextureClampLayer). The last layer is max(layers - 1, 0): a texture that reports
+                // no layers (a 2D texture, such as a pitch-linear one) reads layer 0, an array texture bound at the same
+                // handle keeps the layer asked for.
                 if (arrayPos >= 0 && !bindless && cbufSlot == TextureOperation.DefaultCbufSlot &&
                     context.TranslatorContext.GpuAccessor.QueryTextureClampLayer(handle))
                 {
-                    sources[arrayPos] = Const(0);
+                    Operand layers = context.TextureQuerySize(type, TextureFlags.None, setAndBinding, 2, [Const(0)]);
+                    Operand last = context.IMaximumS32(context.ISubtract(layers, Const(1)), Const(0));
+                    sources[arrayPos] = context.IMinimumU32(sources[arrayPos], last);
                 }
 
                 context.TextureSample(type, flags, setAndBinding, mask, results, sources.ToArray());

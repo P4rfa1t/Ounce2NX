@@ -73,7 +73,8 @@ sealed class Accessor : IGpuAccessor
     public bool QueryComputeUniformTableAsConstant() => _job["ubo_table_cbuf"] is JsonNode n && (bool)n;
     // Raw global memory through the runtime's window binding (nvn_dk.c raw_stage): GLSL has no pointers.
     public bool QueryHostRawWindow() => true;
-    // Texture handles whose array samples read layer 0 (pitch-linear textures bound there): "layer_clamp": [8, ...].
+    // Texture handles whose array samples clamp the layer to the bound texture's last layer (pitch-linear textures
+    // bound there): "layer_clamp": [8, ...].
     public bool QueryTextureClampLayer(int handle) => _job["layer_clamp"] is JsonArray a && a.Any(v => (int)v == handle);
 
     public bool QueryHostSupportsBgraFormat() => H("QueryHostSupportsBgraFormat", true);
