@@ -949,7 +949,7 @@ def save_jobs(opts, jobs, old=None):
 
 # --- translation ------------------------------------------------------------------
 
-BATCH = 300  # jobs per translator process and batch
+BATCH = 300  # jobs per translator process
 
 
 DONE_NAME = "xlate_done.txt"  # a translator's pass over every shader, so far
@@ -998,64 +998,82 @@ def finish_translation(work, tools):
 
 
 def translate(opts, jobs, fails, log=False):
-    """Runs the translator on jobs, in batches of J processes: their inputs
-    are written first, their GLSL compressed and their inputs deleted after.
-    Fills fails with {key: (message, where)} and removes the keys it
-    translated. With log, each finished batch's keys are added to the work
-    dir's unfinished pass (translation_plan)."""
+    """Runs the translator on jobs, J processes at once, BATCH jobs each.
+    Each chunk is a task of its own: its inputs are written, the translator
+    run, its GLSL compressed and its inputs deleted, so the file work of one
+    chunk runs while the translators of the others do (no step waits for the
+    slowest translator of a batch, and the inputs are not written by one
+    thread while every translator waits). Fills fails with {key: (message,
+    where)} and removes the keys it translated. With log, each finished
+    chunk's keys are added to the work dir's unfinished pass
+    (translation_plan)."""
     if not jobs:
         return
-    step = BATCH * opts.j
-    # Batches take about the same time: the time left goes by the count,
-    # from the first.
-    left = TimeLeft([1] * len(jobs), after=0)
-    for b in range(0, len(jobs), step):
-        batch = jobs[b:b + step]
-        write_inputs(opts, batch)
-        try:
-            translate_batch(opts, batch, fails)
-        finally:
-            drop_inputs(batch)
-        pack_all_glsl(opts, [j["key"] for j in batch])
-        if log:
-            with open(os.path.join(opts.work, DONE_NAME), "a") as f:
-                f.write("".join(j["key"] + "\n" for j in batch))
-        left.done(len(batch))
-        if len(jobs) > step:
-            print("o2n_shbuild: %stranslated %d of %d%s" % (
-                getattr(opts, "label", ""), min(b + step, len(jobs)), len(jobs), left.text()),
-                flush=True)
-
-
-def translate_batch(opts, jobs, fails):
     gd = os.path.join(opts.work, "glsl")
     os.makedirs(gd, exist_ok=True)
-    n = min(opts.j, len(jobs))
-    chunks = [jobs[i::n] for i in range(n)]
+    chunks = [jobs[i:i + BATCH] for i in range(0, len(jobs), BATCH)]
+    # Chunks take about the same time: the time left goes by the count.
+    left = TimeLeft([1] * len(jobs), after=0)
+    show = len(jobs) > BATCH * opts.j
+    done, shown = 0, 0.0
 
     def run(i, chunk):
-        jp = os.path.join(opts.work, "xlate.%d.json" % i)
-        with open(jp, "w") as f:
-            json.dump(chunk, f)
-        r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
-                           ([opts.host] if opts.host else []), capture_output=True, text=True)
-        os.unlink(jp)
-        out = {}
-        for line in r.stderr.splitlines():
-            if line.startswith("FAIL\t"):
-                _f, key, _st, msg, where = (line.split("\t") + [""] * 5)[:5]
-                out[key] = (msg, where)
-        if r.returncode not in (0, 1) and not out:
-            die("the translator failed: %s" % r.stderr.strip()[-500:])
-        return out
+        write_inputs(opts, chunk)
+        try:
+            out = translate_chunk(opts, i, chunk)
+        finally:
+            drop_inputs(chunk)
+        for j in chunk:
+            pack_glsl(opts, j["key"])
+        return chunk, out
 
-    with cf.ThreadPoolExecutor(n) as ex:
-        new = {}
-        for out in ex.map(lambda a: run(*a), enumerate(chunks)):
-            new.update(out)
-    for j in jobs:
-        fails.pop(j["key"], None)
-    fails.update(new)
+    ex = cf.ThreadPoolExecutor(min(opts.j, len(chunks)))
+    try:
+        futs = [ex.submit(run, i, c) for i, c in enumerate(chunks)]
+        for fu in cf.as_completed(futs):
+            chunk, out = fu.result()
+            for j in chunk:
+                fails.pop(j["key"], None)
+            fails.update(out)
+            write_fails(opts, fails)
+            if log:
+                with open(os.path.join(opts.work, DONE_NAME), "a") as f:
+                    f.write("".join(j["key"] + "\n" for j in chunk))
+            done += len(chunk)
+            left.done(len(chunk))
+            now = time.monotonic()
+            if show and (done == len(jobs) or now - shown >= 2):
+                shown = now
+                print("o2n_shbuild: %stranslated %d of %d%s" % (
+                    getattr(opts, "label", ""), done, len(jobs), left.text()), flush=True)
+    except BaseException:
+        ex.shutdown(wait=True, cancel_futures=True)
+        raise
+    ex.shutdown(wait=True)
+
+
+def translate_chunk(opts, i, jobs):
+    """One translator process over jobs: {key: (message, where)} of those
+    that failed."""
+    gd = os.path.join(opts.work, "glsl")
+    jp = os.path.join(opts.work, "xlate.%d.json" % i)
+    with open(jp, "w") as f:
+        json.dump(jobs, f)
+    r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
+                       ([opts.host] if opts.host else []), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    os.unlink(jp)
+    out = {}
+    for line in r.stderr.splitlines():
+        if line.startswith("FAIL\t"):
+            _f, key, _st, msg, where = (line.split("\t") + [""] * 5)[:5]
+            out[key] = (msg, where)
+    if r.returncode not in (0, 1) and not out:
+        die("the translator failed: %s" % r.stderr.strip()[-500:])
+    return out
+
+
+def write_fails(opts, fails):
     with open(os.path.join(opts.work, "xlate_fails.tsv"), "w") as f:
         for key, (msg, where) in sorted(fails.items()):
             f.write("%s\t%s\t%s\n" % (key, msg.replace("\t", " "), where.replace("\t", " ")))
