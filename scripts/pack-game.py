@@ -30,7 +30,8 @@ Profile keys:
   module_id        <module> <hex>, one line per module the words are made
                    for: 'pack' refuses a dump with another build of it
   author           shown on the home screen (default: Ounce2NX)
-  display_version  shown in the title's details (default: the runtime version)
+  display_version  shown in the title's details, at most three numbers such
+                   as 1.2.3 (default: the runtime version's first three)
   icon             256x256 JPEG for the home screen (optional; local.ini)
   save_size        account save data size in bytes (default: nacptool's,
                    0x3e00000); the console creates the save once, at the
@@ -270,6 +271,29 @@ def runtime_version():
     return m.group(1) if m else "0.0.0"
 
 
+DISPLAY_VERSION_RE = re.compile(r"\d+(?:\.\d+){0,2}")
+
+
+def display_version(prof):
+    """The NACP display version: the profile's display_version, else the
+    first three numbers of the runtime version (0.1.6.2 gives 0.1.6).
+
+    A game reads it with nn::oe::GetDisplayVersion. Switch titles give it
+    three numbers, and a game may count on that: Donkey Kong Bananza splits
+    it at every character that is not a digit into three fixed buffers for
+    the version text of its menu, so a digit after a third separator writes
+    past them and crashes the game. The NACP field holds 16 bytes and the
+    game reads all of them, so the text also needs a terminating zero."""
+    v = prof.get("display_version")
+    if v:
+        if not DISPLAY_VERSION_RE.fullmatch(v) or len(v) > 15:
+            die("display_version %s: give at most three numbers with dots between them and "
+                "at most 15 characters, such as 1.2.3 (a game may read only three numbers)" % v)
+        return v
+    m = DISPLAY_VERSION_RE.match(runtime_version())
+    return m.group(0)[:15] if m else "0.0.0"
+
+
 def cmd_new(args):
     if len(args) < 3:
         die("usage: new <exefs dir> <name> <folder> [profile folder]")
@@ -476,7 +500,7 @@ def cmd_pack(args):
     runtime = sha256_of(os.path.join(work, "exefs", "main"))  # the copy it holds
 
     author = prof.get("author") or "Ounce2NX"
-    dver = prof.get("display_version") or runtime_version()
+    dver = display_version(prof)
     nacp = os.path.join(work, "control", "control.nacp")
     run([nacptool, "--create", prof["name"], author, dver, nacp, "--titleid=%016x" % tid])
     save, journal, save_max, journal_max = fix_nacp(nacp, tid, prof)
