@@ -1714,6 +1714,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->resilience_bad_line) {
                 gi->resilience_bad_line = lineno;
             }
+        } else if (!strcmp(key, "movie_h264_scale_1080p")) {
+            int on = lookup(val, k_onoff, 2);
+            if (on < 0 && !gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+            gi->movie_h264_scale_1080p = on == 1;
         } else if (!strcmp(key, "audio_output_stream")) {
             int on = lookup(val, k_onoff, 2);
             if (on < 0 && !gi->resilience_bad_line) {

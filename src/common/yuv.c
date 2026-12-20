@@ -140,6 +140,79 @@ void o2n_i420_to_nv12(const uint8_t *y, int ys, const uint8_t *u, int us, const 
     i420_to_nv12(y, ys, u, us, v, vs, pw, ph, dst, w, h, true);
 }
 
+/* Round the Q32 step up so exact integer boundaries stay exact. With at most
+   4096 samples the total error is below 1/4096, the smallest possible gap
+   to the next source index. Build the horizontal map just once per plane. */
+static void scale_plane(const uint8_t *p, int ps, const uint8_t *v, int vs, int pw, int ph,
+                        uint8_t *dst, int w, int h)
+{
+    uint16_t col[4096];
+    uint64_t dx = (((uint64_t)pw << 32) + w - 1) / w;
+    uint64_t dy = (((uint64_t)ph << 32) + h - 1) / h;
+    for (int x = 0; x < w; x++) {
+        col[x] = (uint16_t)((x * dx) >> 32);
+    }
+    int stride = v ? 2 * w : w;
+    int prev = -1;
+    for (int r = 0; r < h; r++, dst += stride) {
+        int row = (int)((r * dy) >> 32);
+        if (row == prev) {
+            memcpy(dst, dst - stride, (size_t)stride);
+            continue;
+        }
+        prev = row;
+        const uint8_t *a = p + (size_t)row * ps;
+        const uint8_t *b = v ? v + (size_t)row * vs : NULL;
+        int x = 0;
+#if YUV_NEON
+        /* For enlargement, 16 consecutive outputs span at most 16 inputs.
+           Leave the right edge to the scalar loop to avoid reading padding. */
+        if (pw <= w) {
+            for (; x + 16 <= w && col[x] + 16 <= pw; x += 16) {
+                int base = col[x];
+                uint8x16_t idx = vcombine_u8(vmovn_u16(vld1q_u16(col + x)),
+                                             vmovn_u16(vld1q_u16(col + x + 8)));
+                idx = vsubq_u8(idx, vdupq_n_u8((uint8_t)base));
+                uint8x16_t first = vqtbl1q_u8(vld1q_u8(a + base), idx);
+                if (b) {
+                    uint8x16x2_t uv = {{first, vqtbl1q_u8(vld1q_u8(b + base), idx)}};
+                    vst2q_u8(dst + 2 * x, uv);
+                } else {
+                    vst1q_u8(dst + x, first);
+                }
+            }
+        }
+#endif
+        if (b) {
+            for (; x < w; x++) {
+                dst[2 * x] = a[col[x]];
+                dst[2 * x + 1] = b[col[x]];
+            }
+        } else {
+            for (; x < w; x++) {
+                dst[x] = a[col[x]];
+            }
+        }
+    }
+}
+
+bool o2n_i420_to_nv12_scaled(const uint8_t *y, int ys, const uint8_t *u, int us,
+                             const uint8_t *v, int vs, int pw, int ph, uint8_t *dst, int w, int h)
+{
+    if (!y || !u || !v || !dst || pw <= 0 || ph <= 0 || w <= 0 || h <= 0 ||
+        pw > 4096 || ph > 2304 || w > 4096 || h > 2304 || ((pw | ph | w | h) & 1) ||
+        ys < pw || us < pw / 2 || vs < pw / 2) {
+        return false;
+    }
+    if (pw == w && ph == h) {
+        o2n_i420_to_nv12(y, ys, u, us, v, vs, pw, ph, dst, w, h);
+        return true;
+    }
+    scale_plane(y, ys, NULL, 0, pw, ph, dst, w, h);
+    scale_plane(u, us, v, vs, pw / 2, ph / 2, dst + (size_t)w * h, w / 2, h / 2);
+    return true;
+}
+
 void o2n_i420_to_nv12_c(const uint8_t *y, int ys, const uint8_t *u, int us, const uint8_t *v,
                         int vs, int pw, int ph, uint8_t *dst, int w, int h)
 {

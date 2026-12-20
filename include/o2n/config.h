@@ -477,6 +477,7 @@ typedef struct {
     bool push_buffer_rows;
     bool bc5_block_views;
     bool audio_output_stream;
+    bool movie_h264_scale_1080p; /* Restore fixed movie texture sizes for 1280-wide encodes. */
     uint32_t resilience_bad_line;
     /* lazy_alias = on | off (default on): the lazy heap as code-memory
        aliases (o2n/heapalias.h). */

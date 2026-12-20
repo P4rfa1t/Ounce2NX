@@ -1904,7 +1904,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     if (gi->resilience_bad_line) {
         FAIL("%s line %u: expected memory_reserve_mib 0..256, memory_oom_wait 0..120 seconds, "
-             "audio_output_stream, gpu_cold and memory_pack_early on/off, "
+             "audio_output_stream, movie_h264_scale_1080p, gpu_cold and memory_pack_early on/off, "
              "memory_pack_card_mib 0..1024, memory_pack_card_below 0..512, "
              "gpu_pool_share_kib 0 or power of two 128..4096, tex_bind_convert, "
              "push_buffer_rows or bc5_block_views on/off",
@@ -2782,7 +2782,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     /* Its worker thread: libnx's threadCreate takes virtmemLock, so after
        the block above. */
     if (movie_hooks > 0) {
-        o2n_movie_start();
+        o2n_movie_start(gi->movie_h264_scale_1080p);
     }
     if (vdec_hooks > 0) {
         o2n_vdec_defer();

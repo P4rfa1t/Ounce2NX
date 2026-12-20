@@ -46,4 +46,4 @@ extern const uint32_t g_o2n_movie_hook_count;
 void o2n_movie_set_sdk(const O2nMovieSdk *sdk);
 /* Boot, launcher thread, outside virtmemLock: starts the decoder's worker.
    Without it every decoder the game makes fails (logged). */
-bool o2n_movie_start(void);
+bool o2n_movie_start(bool h264_scale_1080p);

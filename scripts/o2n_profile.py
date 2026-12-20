@@ -58,7 +58,8 @@ MOVIE_MAX = (1280, 720)
 LOCAL_KEYS = PATH_KEYS + ("handheld_clocks", "movie_size", "movie_fps", "dlc_off")
 RUNTIME_KEYS = ("memory_budget", "memory_budget_shadow", "memory_oom_wait", "memory_reserve_mib",
                 "memory_pack_card_mib", "memory_pack_card_below", "gpu_pool_share_kib",
-                "tex_bind_convert", "audio_output_stream", "push_buffer_rows", "bc5_block_views")
+                "tex_bind_convert", "audio_output_stream", "movie_h264_scale_1080p",
+                "push_buffer_rows", "bc5_block_views")
 UNUSED_LOCAL_KEYS = ()
 # Profile keys that are gone, and what replaced them; a line with one is
 # refused. The runtime refuses those a game.ini could carry too (k_gone in

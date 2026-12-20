@@ -232,6 +232,7 @@ int o2n_avc_receive(O2nAvc *a, O2nAvcPicture *pic)
         return ret;
     }
     if ((f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) ||
+        f->width <= 0 || f->height <= 0 ||
         ((f->width | f->height) & 1) || f->width > 4096 || f->height > 2304) {
         return AVERROR_INVALIDDATA;
     }
@@ -239,6 +240,18 @@ int o2n_avc_receive(O2nAvc *a, O2nAvcPicture *pic)
         (f->colorspace == AVCOL_SPC_UNSPECIFIED && f->height >= 720),
         f->color_range == AVCOL_RANGE_JPEG, f->pts};
     return 1;
+}
+
+bool o2n_avc_copy_scaled(O2nAvc *a, uint8_t *dst, int w, int h)
+{
+    if (!a || !a->frame) {
+        return false;
+    }
+    AVFrame *f = a->frame;
+    bool ok = o2n_i420_to_nv12_scaled(f->data[0], f->linesize[0], f->data[1], f->linesize[1],
+                                      f->data[2], f->linesize[2], f->width, f->height, dst, w, h);
+    av_frame_unref(f);
+    return ok;
 }
 
 void o2n_avc_copy(O2nAvc *a, uint8_t *dst)

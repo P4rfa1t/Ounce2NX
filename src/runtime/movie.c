@@ -492,7 +492,12 @@ static uint32_t hk_configure(void **self, void *md)
         return O2N_MV_BAD_ARG;
     }
     o2n_spin_lock(&d->lk);
-    if (w > 0 && h > 0 && !d->fmt_sent) {
+    if (d->type == MV_TYPE_H264 && !d->fmt_sent) {
+        w = (w + 1) & ~1;
+        h = (h + 1) & ~1;
+        d->w = d->cfg_w = w && h ? w : 0;
+        d->h = d->cfg_h = w && h ? h : 0;
+    } else if (w > 0 && h > 0 && !d->fmt_sent) {
         d->w = w;
         d->h = h;
     }

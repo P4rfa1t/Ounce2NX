@@ -26,6 +26,13 @@ static void check_config(const char *path)
 {
     parse(path, "", 0);
     assert(!game.audio_output_stream);
+    assert(!game.movie_h264_scale_1080p);
+    parse(path, "movie_h264_scale_1080p=on\n", 0);
+    assert(game.movie_h264_scale_1080p);
+    parse(path, "movie_h264_scale_1080p=off\n", 0);
+    assert(!game.movie_h264_scale_1080p);
+    parse(path, "movie_h264_scale_1080p=maybe\n", 2);
+    assert(!game.movie_h264_scale_1080p);
     parse(path, "audio_output_stream=on\n", 0);
     assert(game.audio_output_stream);
     parse(path, "audio_output_stream=maybe\n", 2);

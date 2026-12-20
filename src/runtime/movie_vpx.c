@@ -42,6 +42,7 @@
 #define REPORT_PACKETS 300
 
 static Thread g_worker;
+static bool g_h264_scale_1080p;
 static vpx_codec_ctx_t g_vpx[MV_MAX_DEC];
 static bool g_vpx_on[MV_MAX_DEC];
 static O2nAvc *g_avc[MV_MAX_DEC];
@@ -522,11 +523,23 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
         return got;
     }
     o2n_spin_lock(&d->lk);
-    bool changed = d->fmt_sent && (d->w != pic.w || d->h != pic.h);
+    bool scale = d->cfg_w > 0 && d->cfg_h > 0 && (d->cfg_w > pic.w || d->cfg_h > pic.h);
+    int out_w = scale ? d->cfg_w : pic.w, out_h = scale ? d->cfg_h : pic.h;
+    /* Criware can configure from the SPS while the game keeps the original texture. */
+    if (g_h264_scale_1080p && pic.w == 1280 && out_w <= 1280) {
+        if (pic.h == 720 && out_h <= 720) {
+            out_w = 1920;
+            out_h = 1088;
+        } else if (pic.h == 640 && out_h <= 640) {
+            out_w = 2048;
+            out_h = 1024;
+        }
+    }
+    bool changed = d->fmt_sent && (d->w != out_w || d->h != out_h);
     *format = !d->fmt_sent;
     if (*format) {
-        d->w = pic.w;
-        d->h = pic.h;
+        d->w = out_w;
+        d->h = out_h;
         d->fmt_sent = true;
         d->bt709 = pic.bt709;
         d->full = pic.full;
@@ -536,7 +549,7 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
         /* Never reinterpret an already held client slot at a new size. */
         return -2;
     }
-    uint32_t need = (uint32_t)o2n_nv12_size(pic.w, pic.h);
+    uint32_t need = (uint32_t)o2n_nv12_size(out_w, out_h);
     if (d->frm_cap[s] < need) {
         o2n_vpx_free(d->frm[s]);
         d->frm[s] = o2n_video_mem_alloc(need);
@@ -545,12 +558,15 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
     if (!d->frm[s]) {
         return -3;
     }
-    o2n_avc_copy(a, d->frm[s]);
+    if (!o2n_avc_copy_scaled(a, d->frm[s], out_w, out_h)) {
+        return -4;
+    }
     pk->pts = pic.pts;
     d->cvt_ns += now_ns() - t1;
     if (*format || d->dec_n % REPORT_PACKETS == 0) {
-        O2N_INFO("movie: decoder %u: H.264 %dx%d NV12, pts %ld us, mean decode %lu us",
-                 k, pic.w, pic.h, (long)pic.pts, (unsigned long)(d->dec_ns / d->dec_n / 1000));
+        O2N_INFO("movie: decoder %u: H.264 %dx%d -> %dx%d NV12, pts %ld us, mean decode %lu us",
+                 k, pic.w, pic.h, out_w, out_h, (long)pic.pts,
+                 (unsigned long)(d->dec_ns / d->dec_n / 1000));
     }
     return 1;
 }
@@ -622,8 +638,11 @@ static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
                 d->avc_config = NULL;
                 d->avc_size = 0;
             }
+            o2n_spin_lock(&d->lk);
             d->fmt_sent = false;
             d->w = d->h = 0;
+            d->cfg_w = d->cfg_h = 0;
+            o2n_spin_unlock(&d->lk);
         }
         __atomic_store_n(&d->avc_error, 0, __ATOMIC_RELEASE);
     }
@@ -718,7 +737,8 @@ bool o2n_movie_worker_start(void)
     return true;
 }
 
-bool o2n_movie_start(void)
+bool o2n_movie_start(bool h264_scale_1080p)
 {
+    g_h264_scale_1080p = h264_scale_1080p;
     return o2n_movie_worker_start();
 }

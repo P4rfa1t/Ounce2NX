@@ -33,6 +33,12 @@ size_t o2n_nv12_size(int w, int h);
 void o2n_i420_to_nv12(const uint8_t *y, int ys, const uint8_t *u, int us, const uint8_t *v,
                       int vs, int pw, int ph, uint8_t *dst, int w, int h);
 
+/* Nearest-neighbor I420 to tightly packed NV12. Both pictures must have
+   positive even dimensions up to 4096 x 2304. Supply positive source strides
+   and o2n_nv12_size(w, h) destination bytes. Invalid arguments return false. */
+bool o2n_i420_to_nv12_scaled(const uint8_t *y, int ys, const uint8_t *u, int us,
+                             const uint8_t *v, int vs, int pw, int ph, uint8_t *dst, int w, int h);
+
 typedef enum {
     O2N_YUV_BT601 = 0,
     O2N_YUV_BT709 = 1,

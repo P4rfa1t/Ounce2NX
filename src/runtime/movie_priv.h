@@ -49,7 +49,8 @@ typedef struct {
     int32_t type, fmt, mode, prio;
     void **evc;  /* the client's DecoderEvents: read at signal time */
     void *ev[4]; /* the entries that were events at registration */
-    int32_t w, h; /* picture size, fixed by the first packet (lk) */
+    int32_t w, h; /* output size, fixed by the first picture (lk) */
+    int32_t cfg_w, cfg_h; /* H.264 Configure target, retained across Flush (lk) */
     bool fmt_sent; /* (lk) */
     uint8_t *avc_config; /* copy owned by the decoder until Close */
     size_t avc_size;
