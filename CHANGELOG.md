@@ -3,6 +3,55 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## 0.1.6.3-r1
+
+### New
+
+- H.264 playback adapts decoding speed across three tiers, `NORMAL`, `FAST`
+  and `TURBO`. `TURBO` uses `AVDISCARD_ALL`.
+- H.264 playback can scale 720p video to 1080p when the decoder configuration
+  or `movie_h264_scale_1080p` requests it. `o2n_i420_to_nv12_scaled` uses
+  AArch64 NEON to accelerate scaling and format conversion.
+- Stall diagnostics sample active game threads at 300 ms to help identify
+  the cause of half-second stalls.
+
+### Improved
+
+- Merged upstream releases v0.1.6.1 through v0.1.6.3 from `traumzip/Ounce2NX`
+  and ported the P0 runtime improvements from `arthur-moebios/Ounce2NX`
+  with additional null checks.
+- SD reads take priority over ZRAM pack-store writes. The runtime batches
+  log flushes and loads shader lists on a background thread.
+- `nvroom` keeps spare nvmap handles available and shares texture window
+  blocks. It checks the allocation category before sharing a block.
+- Shader code block allocation no longer blocks when free memory hits zero.
+- When memory is low, `MapPhysicalMemory` reduces the zero-page scan size
+  in stages from 64 to 32, 16 and 8 MiB. It still runs a full scan if
+  memory runs out or a mapping fails.
+- ZRAM throttles reclaim when free memory is plentiful and applies a
+  30-second cooldown when a reclaimed page faults back in quickly.
+- NVN caches mapping ranges to avoid repeated lookups.
+- Persona 3 Reload (v262144): optimized the Velvet Room's 6-MRT G-buffer
+  and shadow dithering. Reducing atomic operations in the compute shader
+  cuts instructions and waits by 38%.
+- Persona 3 Reload (v262144): `movie_h264_scale_1080p = on` is now the
+  default so offline 720p USM videos play fullscreen without stride or
+  UV artifacts.
+- Fire Emblem: Fortune's Weave: optimized multiple 5-MRT G-buffer passes
+  and `@spcf:ultra` deferred lighting shaders. The shaders use no scratch
+  memory and preserve local lighting in caves and character shading.
+
+### Fixed
+
+- Persona 3 Reload (v262144): added bounds checks when inline render lists
+  grow to accommodate more 40-byte entries.
+- H.264 playback could incorrectly drop from `TURBO` to `FAST` when packets
+  took 22–26 ms to decode.
+- Pokopia: saving in DLC areas could fail with a free storage error, and
+  the game could crash right after saving.
+- Donkey Kong Bananza: banana icons in text could appear as red balloons
+  or flat shapes. The game could also crash at the menu.
+
 ## 0.1.6.3
 
 Build your games again with this version.
