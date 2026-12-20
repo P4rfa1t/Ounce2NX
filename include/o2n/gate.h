@@ -86,6 +86,7 @@ typedef enum {
     O2N_STOP_UNIMPLEMENTED, /* game called a hooked function the runtime lacks */
     O2N_STOP_MEMORY,    /* lazy memory could not map a chunk the game touched */
     O2N_STOP_GPU_MEMORY, /* the GPU driver's memory for this process is used up */
+    O2N_STOP_RESUME,    /* a paused thread could not be made runnable */
 } O2nStopReason;
 
 typedef struct {
@@ -192,6 +193,7 @@ int32_t o2n_gate_own_priority(uint64_t *tid);
 
 /* Under the pause lock. Resume every stopped handle even on failure.
    Only a restore may run on a game thread and leave that caller running. */
+uint32_t o2n_gate_resume_threads(const uint32_t *stopped, uint32_t count);
 uint32_t o2n_gate_pause_threads(const uint32_t *handles, uint32_t count, bool allow_self,
                                 uint32_t *stopped, uint32_t *n);
 /* failed_handle is zero for success or a failure before visiting peers. */

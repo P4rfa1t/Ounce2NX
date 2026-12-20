@@ -107,6 +107,67 @@ static inline unsigned o2n_zram_attempts(uint64_t left)
     return left < (24ull << 20) ? O2N_ZRAM_ATTEMPTS : left < O2N_ZRAM_PRESSURE ? 6 : 2;
 }
 
+/* Only train on completed reads. Leave at least an eighth of the
+   rotating scan for rediscovery of both zeros and cold candidates. */
+typedef struct {
+    unsigned misses;
+    uint32_t budget;
+    uint64_t reduced;
+} O2nZeroFeedback;
+
+static inline uint32_t o2n_zero_budget(O2nZeroFeedback *f, uint32_t full, bool pressure)
+{
+    if (pressure) {
+        f->misses = 0;
+    }
+    unsigned shift = f->misses / 2;
+    f->reduced += shift != 0;
+    return f->budget = full >> shift;
+}
+
+static inline void o2n_zero_feedback(O2nZeroFeedback *f, uint64_t read, uint64_t zero)
+{
+    if (zero > read / 256) {
+        f->misses = 0;
+    } else if (read >= (8u << 20) && f->misses < 6) {
+        f->misses++;
+    }
+}
+
+/* A batch of eight known-age faults within 30 s. Only the physical
+   owner trains it. Publish the timestamp separately for the supervisor. */
+typedef struct {
+    uint16_t start;
+    uint8_t count, fast5, fast30;
+    uint32_t signal;
+} O2nPackFeedback;
+
+static inline void o2n_pack_feedback(O2nPackFeedback *f, uint16_t now, uint16_t age)
+{
+    if (!f->count || (uint16_t)(now - f->start) > 30) {
+        f->start = now;
+        f->count = f->fast5 = f->fast30 = 0;
+    }
+    f->fast5 += age <= 5;
+    f->fast30 += age <= 30;
+    if (++f->count == 8) {
+        uint32_t signal = f->fast5 >= 2 || f->fast30 >= 4 ? 0x10000u | now : 0;
+        __atomic_store_n(&f->signal, signal, __ATOMIC_RELAXED);
+        f->count = 0;
+    }
+}
+
+static inline bool o2n_pack_throttle(O2nPackFeedback *f, uint16_t now, uint64_t left)
+{
+    uint32_t signal = __atomic_load_n(&f->signal, __ATOMIC_RELAXED);
+    if (signal && (uint16_t)(now - signal) > 30) {
+        __atomic_compare_exchange_n(&f->signal, &signal, 0, false, __ATOMIC_RELAXED,
+                                    __ATOMIC_RELAXED);
+        return false;
+    }
+    return signal && left >= (512ull << 20);
+}
+
 /* One decision per region per pass. Only completed reads train the next
    interval. A hit anywhere in the region cancels the entire miss streak. */
 typedef struct {
@@ -142,6 +203,14 @@ static inline void o2n_zero_sample(O2nZeroRegion *r, bool hit)
         r->remaining = r->delay;
     }
     r->sampled = true;
+}
+
+static inline void o2n_own_zero_sample(O2nZeroRegion *r, bool hit, const O2nZeroFeedback *f)
+{
+    o2n_zero_sample(r, hit);
+    if (!r->hit && f->misses >= 2) {
+        r->remaining = r->delay * 2;
+    }
 }
 
 /* Supervisor only. A chunk observed resident shortly after a successful
@@ -206,7 +275,7 @@ typedef struct {
     uint64_t spilled_chunks, staged_back, card_bytes, card_io_errors;
     bool disabled;
 
-    /* One supervisor transaction. Release invalidates active even if the
+    /* One writer transaction. Release invalidates active even if the
        same page and slot are reused before completion. */
     uint32_t active, slot, bytes, crc;
     bool reading;
@@ -224,7 +293,54 @@ static inline uint64_t o2n_zram_card_bytes(uint64_t count)
 
 #include "o2n/zram_heat.h"
 
+/* Optional physical-chunk diagnostics. Owned by the physical owner, including
+   snapshots. No game pointers are followed when reading a completed check. */
+#define O2N_ZRAM_SAVED 16384u
+#define O2N_ZRAM_CHECKS 512u
+
+typedef enum {
+    O2N_CHECK_OK, O2N_CHECK_SOURCE, O2N_CHECK_DECODE, O2N_CHECK_TAG,
+    O2N_CHECK_COPY, O2N_CHECK_RESUME, O2N_CHECK_MAP
+} O2nCheckStage;
+
 typedef struct {
+    uint64_t addr, before, decoded, copied, resume;
+    uint32_t save_id, restore_id, rc;
+    O2nCheckStage stage;
+    bool full, fault, card;
+} O2nZramCheck;
+
+typedef struct {
+    uint64_t hash;
+    uint32_t page_id, event;
+} O2nSavedHash;
+
+/* Only the first two pointer fields of a registered record. Four entries
+   per bucket cover multiple inline arrays sharing a physical chunk. */
+#define O2N_WATCH_BUCKETS 256u
+#define O2N_WATCH_WAYS 4u
+typedef enum {
+    O2N_WATCH_PUT, O2N_WATCH_SAVE, O2N_WATCH_DECODE, O2N_WATCH_COPY, O2N_WATCH_RESUME,
+    O2N_WATCH_STAGES
+} O2nWatchStage;
+
+typedef struct {
+    uint64_t addr, source, serial;
+    uint64_t pair[O2N_WATCH_STAGES][2];
+    uint32_t valid, save_id, restore_id;
+} O2nRecordWatch;
+
+typedef struct {
+    O2nRecordWatch watch[O2N_WATCH_BUCKETS][O2N_WATCH_WAYS];
+    uint64_t serial;
+    O2nSavedHash saved[O2N_ZRAM_SAVED];
+    O2nZramCheck recent[O2N_ZRAM_CHECKS], first_bad, pending;
+    uint64_t count, mismatches, incomplete, maps_failed, held;
+    bool hold;
+} O2nZramAudit;
+
+typedef struct {
+    O2nZramAudit *audit;
     uint64_t base, arena;
     O2nZramCard *card;
     uint32_t count;
@@ -238,6 +354,7 @@ typedef struct {
     uint64_t chunks, payload, slabs, faults, skips, races, failures;
     uint64_t repeats, cooldown_hits, compacted_slabs, moved_chunks, compacted_bytes;
     uint16_t (*seconds)(void);
+    O2nPackFeedback pack_feedback;
     O2nHeat heat_stats; /* protected by physical owner */
     uint64_t age_skips, fast_refaults_5s, fast_refaults_30s;
     O2nPoolCause last_failure; /* materialization only, protected by phys_owner */
@@ -276,6 +393,10 @@ static inline bool o2n_zram_slab_fits(const O2nZram *z, uint64_t available)
    This resets refill credit, unlike routine card spill cleanup. */
 void o2n_zram_trim(O2nZram *z);
 
+/* Ordinary remap under the physical owner: never spend refill credit or
+   fault spares. True only if one slab was actually returned. */
+bool o2n_zram_trim_normal(O2nZram *z, uint64_t left);
+
 /* Physical owner required, compaction is never called by the fault path. */
 O2nZramStats o2n_zram_stats(const O2nZram *z);
 static inline bool o2n_zram_should_compact(const O2nZram *z, uint64_t available)
@@ -303,6 +424,12 @@ bool o2n_zram_out(O2nZram *z, uint64_t addr);
 bool o2n_zram_mature(O2nZram *z, uint64_t addr, uint16_t now, bool urgent);
 bool o2n_zram_eligible(O2nZram *z, uint64_t addr, uint16_t now);
 uint32_t o2n_zram_restore(O2nZram *z, uint64_t addr, uint16_t now, bool fault);
+/* Only after successful physical restore, before releasing the stopped peers. */
+void o2n_zram_before_resume(O2nZram *z, uint64_t addr);
+bool o2n_zram_watch(O2nZram *z, uint64_t addr, uint64_t source, const uint64_t pair[2]);
+bool o2n_zram_watch_get(const O2nZram *z, uint64_t addr, O2nRecordWatch *out);
+bool o2n_zram_last_check(const O2nZram *z, uint64_t addr, O2nZramCheck *out);
+const char *o2n_zram_stage(O2nCheckStage stage);
 O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t addr,
                                uint16_t now, const O2nReclaimOps *ops);
 
@@ -310,7 +437,7 @@ uint32_t o2n_zram_back(O2nZram *z, O2nGiveback *g, uint64_t addr, uint64_t size,
                        uint32_t (*back)(uint64_t, bool));
 
 /* Init before game entry with zeroed card and count links. Begin and finish
-   under the physical owner. Only the supervisor touches buffer during I/O. */
+   under the physical owner. Only the writer touches buffer during I/O. */
 void o2n_zram_card_init(O2nZram *z, O2nZramCard *card, O2nCardLink *links, uint32_t mib);
 bool o2n_zram_card_request(O2nZram *z, uint64_t addr);
 typedef struct {

@@ -145,6 +145,12 @@ bool o2n_hook_install_probe_at(uint8_t *img, uint64_t text_size, uint64_t img_ad
                                O2nRewriteTarget *t, uint64_t off, uint32_t index,
                                uint64_t target, char *err, size_t errsz);
 
+/* As above, but only enter the handler for zero in x[reg]. The common
+   nonzero case executes CBNZ, the original instruction and the return B. */
+bool o2n_hook_install_zero_probe(uint8_t *img, uint64_t text_size, uint64_t img_addr,
+                                 O2nRewriteTarget *t, uint64_t off, uint32_t index,
+                                 uint64_t target, uint32_t reg, char *err, size_t errsz);
+
 /* Installs every hook in defs that this module defines and that is not yet
  * installed (installed[i] is set for each one). img is the writable image,
  * img_addr its runtime address; veneers are taken from t's patch area.

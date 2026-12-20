@@ -3,6 +3,38 @@
 
 #include "o2n/reclaim.h"
 
+#define O2N_RECLAIM_BUDGET_TEST
+#include "../src/runtime/reclaim.c"
+
+static void own_scan_limits(void)
+{
+    O2nZeroFeedback f = {0};
+    uint64_t queries;
+    assert(own_scan_budget(&f, false, false, false, &queries) == 16384);
+    assert(queries == UINT64_MAX);
+
+    /* Even the first pressure pass bounds fragmented mappings. */
+    for (unsigned i = 0; i <= 6; i++) {
+        uint32_t chunks = own_scan_budget(&f, false, true, false, &queries);
+        assert(chunks == (1024u >> (i / 2)));
+        assert(queries == chunks / 4);
+        o2n_zero_feedback(&f, chunks * O2N_GB_CHUNK, 0);
+    }
+    assert(own_scan_budget(&f, false, true, true, &queries) == 16384);
+    assert(queries == UINT64_MAX && !f.misses);
+    o2n_zero_feedback(&f, 409ull << 20, 1ull << 20);
+    o2n_zero_feedback(&f, 442ull << 20, 0);
+    assert(own_scan_budget(&f, false, true, false, &queries) == 512);
+    assert(queries == 128);
+    o2n_zero_feedback(&f, 32ull << 20, 1ull << 20);
+    assert(own_scan_budget(&f, false, true, false, &queries) == 1024);
+    assert(queries == 256);
+    assert(own_scan_budget(&f, true, true, false, &queries) == 512);
+    assert(queries == 128);
+    assert(own_scan_budget(&f, true, true, true, &queries) == 512);
+    assert(queries == UINT64_MAX);
+}
+
 static void probe_fixup(void)
 {
     const uint64_t tls = 0x20000, pc = 0x10000, far = 0x40008;
@@ -34,6 +66,7 @@ int main(void)
     assert(!o2n_reclaim_slice_ns(true, true, 256 * mib));
     assert(!o2n_reclaim_slice_ns(false, false, 256 * mib));
     probe_fixup();
+    own_scan_limits();
     puts("reclaim: failed-map top-up and scoped boot probe fixup passed");
     return 0;
 }

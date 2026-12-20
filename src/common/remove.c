@@ -348,6 +348,20 @@ static bool has_dlc(const O2nRemoveItems *items, uint64_t id)
     return false;
 }
 
+/* A rollback could otherwise restore a file just removed by the plan. */
+static bool settings_pending(const char *root, const char *folder, char *err, size_t errsz)
+{
+    char path[O2N_PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/games/%s/%s", root, folder,
+                     O2N_SETTINGS_NAME O2N_SETTINGS_PENDING_SUFFIX);
+    if (n > 0 && (size_t)n < sizeof(path) &&
+        (!real_parents(root, path) || path_kind(path) == PATH_ERROR) && errno == ENOENT) {
+        return false;
+    }
+    snprintf(err, errsz, "Settings recovery pending. Open the game's settings before removing them.");
+    return true;
+}
+
 int o2n_remove_plan(const char *root, const char *folder, const char *title, uint32_t parts,
                     O2nRemovePlan *plan, char *err, size_t errsz)
 {
@@ -401,9 +415,13 @@ int o2n_remove_plan_items(const char *root, const char *folder, const char *titl
     if (parts & O2N_RM_BIT(O2N_RM_ROMFS)) {
         add(&b, O2N_RM_ROMFS, "%s/%s", game, "romfs");
         add(&b, O2N_RM_ROMFS, "%s/%s", game, O2N_ROMFS_IMG_DIR);
+        add(&b, O2N_RM_ROMFS, "%s/%s", game, O2N_ROMFS_DELTA_DIR);
+        add(&b, O2N_RM_ROMFS, "%s/%s", game, O2N_ROMFS_DELTA_MANIFEST);
         for (int v = 0; v < nv; v++) {
             add(&b, O2N_RM_ROMFS, "%s/%s", versions[v], "romfs");
             add(&b, O2N_RM_ROMFS, "%s/%s", versions[v], O2N_ROMFS_IMG_DIR);
+            add(&b, O2N_RM_ROMFS, "%s/%s", versions[v], O2N_ROMFS_DELTA_DIR);
+            add(&b, O2N_RM_ROMFS, "%s/%s", versions[v], O2N_ROMFS_DELTA_MANIFEST);
             add(&b, O2N_RM_ROMFS, "%s/%s", versions[v], "romfs" O2N_ROMFS_PACK_SUFFIX);
         }
     }
@@ -447,6 +465,7 @@ int o2n_remove_plan_items(const char *root, const char *folder, const char *titl
         add_file(&b, O2N_RM_PACK, game, O2N_PACK_FIX_NAME);
         add_file(&b, O2N_RM_PACK, game, O2N_SBUF_NAME);
         add_file(&b, O2N_RM_PACK, game, O2N_GSFOLD_NAME);
+        add_file(&b, O2N_RM_PACK, game, "shaders.id");
         add_file(&b, O2N_RM_PACK, game, O2N_WARM_NAME);
     }
     if (parts & O2N_RM_BIT(O2N_RM_FIX)) {
@@ -460,6 +479,9 @@ int o2n_remove_plan_items(const char *root, const char *folder, const char *titl
         add(&b, O2N_RM_LOGS, "%s/%s", game, O2N_DRAWDUMP_NAME);
     }
     if (parts & O2N_RM_BIT(O2N_RM_SETTINGS)) {
+        if (settings_pending(root, folder, err, errsz)) {
+            return -1;
+        }
         add(&b, O2N_RM_SETTINGS, "%s/%s", game, O2N_SETTINGS_EXT_NAME ".bak");
         add_file(&b, O2N_RM_SETTINGS, game, O2N_SETTINGS_EXT_NAME);
         add(&b, O2N_RM_SETTINGS, "%s/%s", game, O2N_SETTINGS_NAME ".bak");
@@ -649,6 +671,9 @@ int o2n_remove_run(const char *root, const char *folder, const char *title,
                 continue;
             }
             return fail(&r, t->path);
+        }
+        if (t->part == O2N_RM_SETTINGS && settings_pending(root, folder, err, errsz)) {
+            return -1;
         }
         if (remove_tree(&r, t->path) != 0) {
             return -1;

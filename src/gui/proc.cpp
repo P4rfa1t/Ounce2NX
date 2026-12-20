@@ -1,8 +1,10 @@
 #include "proc.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -12,6 +14,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
@@ -26,6 +29,25 @@ std::mutex& spawnLock()
     return m;
 }
 } // namespace
+
+bool Process::cancellationExpired()
+{
+    std::lock_guard<std::mutex> lock(lifecycle);
+    if (!stopRequested || std::chrono::steady_clock::now() - stopAt <
+                              std::chrono::milliseconds(500)) {
+        return false;
+    }
+#ifdef _WIN32
+    if (job) {
+        TerminateJobObject(job, 1);
+    }
+#else
+    if (pid > 0) {
+        kill(-pid, SIGKILL);
+    }
+#endif
+    return true;
+}
 
 #ifdef _WIN32
 namespace
@@ -231,8 +253,14 @@ bool Process::start(const std::vector<std::string>& argv, const EnvList& env, st
         return false;
     }
     CloseHandle(pi.hThread);
-    job = childJob;
-    process = pi.hProcess;
+    {
+        std::lock_guard<std::mutex> lock(lifecycle);
+        job = childJob;
+        process = pi.hProcess;
+        if (stopRequested && !TerminateJobObject(job, 1)) {
+            TerminateProcess(process, 1);
+        }
+    }
     out = rd;
     return true;
 }
@@ -240,6 +268,10 @@ bool Process::start(const std::vector<std::string>& argv, const EnvList& env, st
 bool Process::readLine(std::string& line)
 {
     for (;;) {
+        if (cancellationExpired()) {
+            buf.clear();
+            return false;
+        }
         size_t nl = buf.find('\n');
         if (nl != std::string::npos) {
             line = buf.substr(0, nl);
@@ -257,9 +289,18 @@ bool Process::readLine(std::string& line)
             buf.clear();
             return true;
         }
+        DWORD available = 0;
+        if (cancellationExpired() || !PeekNamedPipe(out, nullptr, 0, nullptr, &available, nullptr)) {
+            eof = true;
+            continue;
+        }
+        if (!available) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
         char chunk[4096];
         DWORD n = 0;
-        if (!ReadFile(out, chunk, sizeof(chunk), &n, nullptr) || n == 0) {
+        if (!ReadFile(out, chunk, std::min<DWORD>(sizeof(chunk), available), &n, nullptr) || n == 0) {
             eof = true;
             continue;
         }
@@ -282,6 +323,11 @@ int Process::wait()
 
 void Process::stop()
 {
+    std::lock_guard<std::mutex> lock(lifecycle);
+    if (!stopRequested) {
+        stopAt = std::chrono::steady_clock::now();
+    }
+    stopRequested = true;
     if (process && (!job || !TerminateJobObject(job, 1))) {
         TerminateProcess(process, 1);
     }
@@ -294,10 +340,8 @@ Process::~Process()
     if (fd >= 0) {
         close(fd);
     }
-    if (pid > 0) {
-        stop();
-        waitpid(pid, nullptr, 0);
-    }
+    stop();
+    wait();
 }
 
 bool Process::start(const std::vector<std::string>& argv, const EnvList& env, std::string& error,
@@ -376,7 +420,13 @@ bool Process::start(const std::vector<std::string>& argv, const EnvList& env, st
         error = "could not start " + argv[0] + ": " + std::strerror(rc);
         return false;
     }
-    pid = child;
+    {
+        std::lock_guard<std::mutex> lock(lifecycle);
+        pid = child;
+        if (stopRequested) {
+            kill(-pid, SIGTERM);
+        }
+    }
     fd = fds[0];
     return true;
 }
@@ -384,6 +434,10 @@ bool Process::start(const std::vector<std::string>& argv, const EnvList& env, st
 bool Process::readLine(std::string& line)
 {
     for (;;) {
+        if (cancellationExpired()) {
+            buf.clear();
+            return false;
+        }
         size_t nl = buf.find('\n');
         if (nl != std::string::npos) {
             line = buf.substr(0, nl);
@@ -397,6 +451,19 @@ bool Process::readLine(std::string& line)
             line.swap(buf);
             buf.clear();
             return true;
+        }
+        if (cancellationExpired()) {
+            eof = true;
+            continue;
+        }
+        struct pollfd ready = {fd, POLLIN, 0};
+        int polled = poll(&ready, 1, 10);
+        if (polled == 0 || (polled < 0 && errno == EINTR)) {
+            continue;
+        }
+        if (polled < 0) {
+            eof = true;
+            continue;
         }
         char chunk[4096];
         ssize_t n = read(fd, chunk, sizeof(chunk));
@@ -413,22 +480,41 @@ bool Process::readLine(std::string& line)
 
 int Process::wait()
 {
-    if (pid <= 0) {
-        return -1;
-    }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            pid = -1;
-            return -1;
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(lifecycle);
+            if (pid <= 0) {
+                return -1;
+            }
+            // Keep the group leader unreaped during the grace period so its
+            // process-group ID cannot be reused before escalation.
+            bool grace = stopRequested && std::chrono::steady_clock::now() - stopAt <
+                                              std::chrono::milliseconds(500);
+            if (stopRequested && !grace) {
+                kill(-pid, SIGKILL);
+            }
+            int status = 0;
+            pid_t result = grace ? 0 : waitpid(pid, &status, WNOHANG);
+            if (result == pid) {
+                pid = -1;
+                return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            }
+            if (result < 0 && errno != EINTR) {
+                pid = -1;
+                return -1;
+            }
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    pid = -1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
 void Process::stop()
 {
+    std::lock_guard<std::mutex> lock(lifecycle);
+    if (!stopRequested) {
+        stopAt = std::chrono::steady_clock::now();
+    }
+    stopRequested = true;
     if (pid > 0) {
         kill(-pid, SIGTERM);
     }

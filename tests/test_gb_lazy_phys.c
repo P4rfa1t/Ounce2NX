@@ -352,6 +352,39 @@ static int all_zero(const void *p, size_t n)
     return zero;
 }
 
+static uint64_t owner;
+
+static uint32_t interleaved_unmap(uint64_t addr, uint64_t size)
+{
+    /* Simulate a service request between out publication and kernel unmap. */
+    assert(o2n_gb_is_out(&gb, addr) && is_resident(addr));
+    uint64_t none = 0;
+    if (__atomic_compare_exchange_n(&owner, &none, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        assert(!o2n_gb_back(&gb, addr, size, &ops));
+        __atomic_store_n(&owner, 0, __ATOMIC_RELEASE);
+    }
+    return unmap(addr, size);
+}
+
+static void concurrent_back(void)
+{
+    const O2nReclaimOps reclaim = {plain, protect, interleaved_unmap, all_zero};
+    reset();
+    set_resident(BASE, CHUNK, true);
+    readonly = false;
+    zero = true;
+    owner = 1;
+    assert(!o2n_gb_try_reclaim(&owner) && owner == 1);
+    owner = 0;
+    assert(o2n_gb_try_reclaim(&owner));
+    assert(o2n_gb_reclaim(&gb, BASE, CHUNK, &reclaim) == O2N_RECLAIM_DONE);
+    assert(!is_resident(BASE) && o2n_gb_is_out(&gb, BASE) && gb.out == CHUNK && !maps);
+    __atomic_store_n(&owner, 0, __ATOMIC_RELEASE);
+    assert(!o2n_gb_back(&gb, BASE, CHUNK, &ops));
+    assert(is_resident(BASE) && !gb.out && maps == 1);
+    readonly = zero = false;
+}
+
 static void permission_rollback(void)
 {
     const O2nReclaimOps reclaim = {plain, protect, unmap, all_zero};
@@ -467,6 +500,7 @@ int main(void)
     assert(!o2n_gb_resident_pages(13 * PAGE, PAGE, residency_query, &pages));
     assert(!o2n_gb_resident_pages(UINT64_MAX - PAGE + 1, PAGE, residency_query, &pages));
     assert(pages == 5);
+    concurrent_back();
     reset();
     zero_backoff();
     plan_ranges();

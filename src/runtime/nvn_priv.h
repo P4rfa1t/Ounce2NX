@@ -584,6 +584,8 @@ typedef struct {
 #define NVN_RANGE_DATA 2u
 #define NVN_RANGE_NOTE_BUFFER 4u /* record buffer storage without mapping it */
 #define NVN_RANGE_FENCE_NS 2000000LL
+bool o2n_nvn_block_keep_attr(DkMemBlock mb, const void *cpu, uint64_t size);
+
 typedef struct NvnRange {
     uint64_t lo, hi;
     DkMemBlock mb;

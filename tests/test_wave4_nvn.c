@@ -112,17 +112,18 @@ static void load(const char *path, const char *body)
 
 static void swap_limit(const char *path)
 {
-    for (unsigned count = 384; count <= 385; count++) {
+    const unsigned limit = O2N_SHADER_SWAP_MAX;
+    for (unsigned count = limit; count <= limit + 1; count++) {
         FILE *f = fopen(path, "wb");
         assert(f);
         assert(fputs("title_id = 1\n", f) >= 0);
         for (unsigned i = 1; i <= count; i++) {
-            assert(fprintf(f, "shader_swap = %016x %016x\n", i, i + 384) > 0);
+            assert(fprintf(f, "shader_swap = %016x %016x\n", i, i + limit) > 0);
         }
         assert(!fclose(f));
         assert(o2n_game_info_load(&game, path));
-        assert(game.shader_swap_count == 384 && game.shader_swap[383].to == 768);
-        assert(game.shader_swap_bad_line == (count == 385 ? 386u : 0u));
+        assert(game.shader_swap_count == limit && game.shader_swap[limit - 1].to == limit * 2);
+        assert(game.shader_swap_bad_line == (count > limit ? limit + 2 : 0u));
     }
 }
 

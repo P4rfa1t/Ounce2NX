@@ -57,7 +57,14 @@ static struct {
 typedef struct {
     bool pending;
 } DkFence;
-enum { DkResult_Success, DkResult_Fail };
+typedef enum { DkResult_Success, DkResult_Fail, DkResult_Timeout } DkResult;
+enum { O2N_STOP_NONE };
+static struct { unsigned reason; } g_o2n_stop;
+static DkResult observe_fence(DkResult r, unsigned kind)
+{
+    assert(kind == 3);
+    return r;
+}
 static unsigned submits, signals, waits;
 static bool stalled;
 static uint32_t g_c0_ring_off;
@@ -93,7 +100,7 @@ static void dkQueueFlush(DkQueue q)
 
 static int dkFenceWait(DkFence *f, int64_t timeout)
 {
-    assert(timeout == -1);
+    assert(timeout == 100000000);
     if (stalled) {
         return DkResult_Fail;
     }
@@ -102,6 +109,7 @@ static int dkFenceWait(DkFence *f, int64_t timeout)
     return DkResult_Success;
 }
 
+#include "../src/runtime/nvn_wait_storage.h"
 #include "../src/runtime/nvn_dk.c"
 
 static void slots(void)

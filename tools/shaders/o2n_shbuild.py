@@ -993,6 +993,60 @@ def swap_bindings(gd, to, frms):
     return res[0]
 
 
+def compile_stock_overrides(opts, jobs, comp, fails):
+    """Keep original translation inputs intact. Return only this build's pack input."""
+    if not opts.profile:
+        return None
+    for base in swap_dirs(opts.profile):
+        path = os.path.join(base, 'stock.tsv')
+        if os.path.isfile(path):
+            break
+    else:
+        return None
+    caps = {}
+    with open(path, encoding='utf-8') as rows:
+        for line in rows:
+            key, cap = line.split()
+            if not KEY.fullmatch(key) or key in caps or not 0 <= int(cap) <= 255:
+                die('invalid stock override in ' + path)
+            caps[key] = int(cap)
+    todo = [j for j in jobs if j['key'] in caps and j['key'] not in fails]
+    if not todo:
+        return None
+    stock = Opts.__new__(Opts)
+    stock.__dict__.update(opts.__dict__)
+    stock.work = os.path.join(opts.work, 'stock')
+    stock.sources = SourceManifest(stock)
+    stock.maxregs = caps
+    stock.pool = None
+    stock.stock_pass = True
+    gd = os.path.join(opts.work, 'glsl')
+    for sub in ('glsl', 'dksh', 'comp'):
+        os.makedirs(os.path.join(stock.work, sub), exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=stock.work) as out:
+        subprocess.run([sys.executable, '-I', '-B', os.path.join(base, 'prepare_shaders.py'),
+                        gd, '--out', out, '--stock-only', *(j['key'] for j in todo)],
+                       check=True, creationflags=CREATE_NO_WINDOW)
+        for job in todo:
+            key = job['key']
+            if job['stage'] != 'ps' or comp.get(key, (1,))[0]:
+                die('invalid stock fragment shader ' + key)
+            with open(os.path.join(out, key + '.glsl'), 'rb') as f:
+                stock.sources.record(key, write_glsl(stock, key, f.read()))
+    results = {}
+    compile_all(stock, results, todo)
+    stock.sources.save()
+    # The persistent compiler cache may include keys omitted from a partial build.
+    selected = tempfile.TemporaryDirectory(dir=stock.work)
+    for job in todo:
+        key = job['key']
+        module = os.path.join(stock.work, 'dksh', key + '.dksh')
+        if results[key][0] or module_stage(module) != DKSH_PROGRAM_TYPE['ps']:
+            die('stock override failed for ' + key)
+        shutil.copyfile(module, os.path.join(selected.name, key + '.dksh'))
+    return selected
+
+
 def build_swaps(opts, jobs, comp, fails):
     """The profile's shader_swap replacements whose replaced shader is in
     this build: glsl/<key>.glsl.gz from the source, glsl/<key>.json from the
@@ -2066,9 +2120,9 @@ def layer_clamps(opts, jobs):
     """The jobs with a texture binding given a pitch-linear texture (the
     't<binding> pitch' lines of opts.image_lines) that samples it as an
     array: "layer_clamp" names those handles, whose array samples the
-    translator makes read layer 0 (the texture's one layer: Switch 2 hardware
-    clamps the layer; the Switch 1 does not and reads past it). Returns the jobs
-    changed (to translate again)."""
+    translator clamps to the bound texture's last layer, 0 for one that reports
+    no layers (Switch 2 hardware clamps the layer; the Switch 1 does not and
+    reads past it). Returns the jobs changed (to translate again)."""
     byk = {j["key"]: j for j in jobs}
     binds = collections.defaultdict(set)
     for line in opts.image_lines:
@@ -2325,6 +2379,8 @@ class Compiler:
         self.kept_lock = threading.Lock()
         self.env = dict(os.environ)
         self.env.setdefault("UAM_RA_RETRIES", "16")
+        if getattr(opts, "stock_pass", False):
+            self.env.pop("O2N_UAM_MAXREG", None)
         self.prefix = setarch_prefix()
         self.batch_argv = self.prefix + [self.opts.uam, "--batch"]
         self.pool = getattr(opts, "pool", None)
@@ -3148,6 +3204,7 @@ def build(opts):
         candidates = list(compute_candidates(opts, jobs, comp, fails))
         cbuf_picked = second_version(opts, candidates, comp, fails, redo | retried,
                                      cbuf=True, previous=picked)
+    stock = compile_stock_overrides(opts, jobs, comp, fails)
     jobs = jobs + build_swaps(opts, jobs, comp, fails)
 
     stat = collections.defaultdict(collections.Counter)
@@ -3255,6 +3312,8 @@ def build(opts):
         if opts.from_fix_pack:
             cmd += ["--swap-pack", opts.swap_pack, ",".join(opts.from_fix_pack)]
         cmd.append(opts.pack)
+        if stock:
+            cmd.append("%s:%s" % (stock.name, gd))
         if tuned:
             directory = os.path.join(opts.work, "tuned")
             cmd.append("%s:%s" % (directory, directory))

@@ -727,6 +727,33 @@ static uint64_t pool_gpu(const NvnPool *p)
    without a call to the service thread when one covers the range. A buffer
    (standin) whose range cannot get memory gets the service's stand-in block
    instead, so the GPU never reads at 0. */
+/* Do not carry a window, range or pin pointer across pool teardown. A busy
+   list falls back to the service call, never a blocking lock on a game thread. */
+static uint64_t window_address(NvnPoolHost *h, uint64_t off, uint64_t size, bool shader)
+{
+    if ((!shader && (h->flags & NVN_POOL_SHADER_CODE)) ||
+        !__atomic_load_n(&h->win, __ATOMIC_ACQUIRE) || !o2n_spin_trylock(&g_nvn.lock)) {
+        return 0;
+    }
+    uint64_t gpu = 0;
+    uint64_t w = off >> NVN_RANGE_SHIFT;
+    NvnRange **win = __atomic_load_n(&h->win, __ATOMIC_ACQUIRE);
+    if (win && w < h->nwin) {
+        if (!nvn_range_retire_pool(h)) {
+            NvnRange *e = __atomic_load_n(&win[w], __ATOMIC_ACQUIRE);
+            if (e && e->lo <= off && off < e->hi && size <= e->hi - off) {
+                gpu = e->gpu + (off - e->lo);
+            }
+        }
+        if (!shader && !gpu && h->pins) {
+            const O2nNvnWindowPins *pins = __atomic_load_n(&h->pins[w], __ATOMIC_ACQUIRE);
+            gpu = o2n_nvn_window_gpu(pins, off, size);
+        }
+    }
+    o2n_spin_unlock(&g_nvn.lock);
+    return gpu;
+}
+
 static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool standin,
                                 bool from_cpu)
 {
@@ -757,26 +784,9 @@ static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool 
        could not be keyed. The service thread gives the pool its address. */
     /* Never read a retireable block through the ordinary window. A
        service-pinned buffer stays live until the whole pool is destroyed. */
-    NvnRange **win = (h->flags & NVN_POOL_SHADER_CODE) ? NULL :
-                     __atomic_load_n(&h->win, __ATOMIC_ACQUIRE);
-    uint64_t w0 = (uint64_t)off >> NVN_RANGE_SHIFT;
-    if (win && w0 < h->nwin) {
-        if (!nvn_range_retire_pool(h)) {
-            NvnRange *e = __atomic_load_n(&win[w0], __ATOMIC_ACQUIRE);
-            if (e && e->lo <= (uint64_t)off && (uint64_t)off < e->hi &&
-                size <= e->hi - (uint64_t)off) {
-                return e->gpu + ((uint64_t)off - e->lo);
-            }
-        }
-        /* standin controls allocation failure only. Every pin names
-           real storage, including for descriptors and event words. */
-        if (h->pins) {
-            const O2nNvnWindowPins *pins = __atomic_load_n(&h->pins[w0], __ATOMIC_ACQUIRE);
-            uint64_t gpu = o2n_nvn_window_gpu(pins, off, size);
-            if (gpu) {
-                return gpu;
-            }
-        }
+    uint64_t cached = window_address(h, (uint64_t)off, size, false);
+    if (cached) {
+        return cached;
     }
     NvnCall c = {.op = NC_RANGE, .a = {slot, (uint64_t)off, size, 0, standin, from_cpu}};
     rpc(&c);
@@ -811,14 +821,9 @@ static uint64_t slot_data_addr(uint32_t slot, int64_t off, uint64_t size, bool s
     if (!size) {
         size = 1;
     }
-    NvnRange **win = __atomic_load_n(&h->win, __ATOMIC_ACQUIRE);
-    uint64_t w0 = (uint64_t)off >> NVN_RANGE_SHIFT;
-    if (win && w0 < h->nwin) {
-        NvnRange *e = __atomic_load_n(&win[w0], __ATOMIC_ACQUIRE);
-        if (e && e->lo <= (uint64_t)off && (uint64_t)off < e->hi &&
-            size <= e->hi - (uint64_t)off) {
-            return e->gpu + ((uint64_t)off - e->lo);
-        }
+    uint64_t cached = window_address(h, (uint64_t)off, size, true);
+    if (cached) {
+        return cached;
     }
     NvnCall c = {.op = NC_RANGE,
                  .a = {slot, (uint64_t)off, size, 0,

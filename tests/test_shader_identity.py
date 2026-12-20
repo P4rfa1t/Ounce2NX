@@ -5,7 +5,6 @@ import struct
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "tools/host"), str(ROOT / "scripts")]
@@ -36,13 +35,14 @@ class ShaderIdentity(unittest.TestCase):
             file = root / sdftp.IDENTITY_NAME
             file.write_bytes(table)
             pack = root / "shaders.pack"
-            pack.write_bytes(sdftp.PACK_MAGIC)
-            card = Mock()
-            card.remove.return_value = False
+            pack.write_bytes(sdftp.PACK_MAGIC + struct.pack("<IIQII", 1, 0, int(key, 16), 32, 4) + b"test")
+            storage = root / "card"
+            storage.mkdir()
+            card = sdftp.o2n_card.LocalCard(str(storage))
             prof = {"folder": "sample", "shader_pack": str(pack)}
             sdftp.push_pack(card, prof)
             dest = sdftp.ROOT + "/games/sample/shaders.id"
-            card.put_bytes.assert_called_once_with(table, dest)
+            self.assertEqual(card.read(dest), table)
             file.unlink()
             sdftp.push_pack(card, prof)
-            card.remove.assert_any_call(dest)
+            self.assertFalse(card.exists(dest))

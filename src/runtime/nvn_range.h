@@ -412,6 +412,37 @@ static inline unsigned o2n_nvn_pin(O2nPremapPins *p, uint64_t addr, uint64_t siz
     return O2N_NVN_PREMAP_COUNT;
 }
 
+/* Local to one resident walk. The seed may be device mapped, while
+   padding never may. Keep both edge results, including negative ones. */
+typedef struct {
+    O2nNvnRangeBounds first, last;
+    bool first_device, last_device;
+} O2nNvnSeedEdges;
+
+static inline void o2n_nvn_seed_note(O2nNvnSeedEdges *edges, O2nNvnRangeBounds run, bool device)
+{
+    if (!edges->first.hi) {
+        edges->first = run;
+        edges->first_device = device;
+    }
+    edges->last = run;
+    edges->last_device = device;
+}
+
+static inline bool o2n_nvn_padding_cached(const O2nNvnSeedEdges *edges, uint64_t off,
+                                          O2nNvnRangeBounds *out)
+{
+    if (off >= edges->last.lo && off < edges->last.hi) {
+        *out = edges->last_device ? (O2nNvnRangeBounds){0} : edges->last;
+        return true;
+    }
+    if (off >= edges->first.lo && off < edges->first.hi) {
+        *out = edges->first_device ? (O2nNvnRangeBounds){0} : edges->first;
+        return true;
+    }
+    return false;
+}
+
 static inline bool o2n_nvn_premap_backed(uint64_t size, O2nNvnRangeQuery query, void *ctx)
 {
     for (uint64_t off = 0; off < size;) {

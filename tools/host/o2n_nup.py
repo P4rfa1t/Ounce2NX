@@ -891,8 +891,6 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
         try:
             if os.path.islink(p) or os.path.getsize(p) != nup.files[i][1]:
                 return False
-            if not resume:
-                return True
             record = checkpoint["completed"].get(os.path.relpath(p, out))
             expected = nup.files[i][2]
             if expected:
@@ -906,8 +904,7 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
                     h.update(block)
             if h.hexdigest() != record.get("sha256"):
                 return False
-            checkpoint["completed"][os.path.relpath(p, out)] = record
-            return True
+            return os.path.relpath(p, out), record
         except OSError:
             return False
 
@@ -915,19 +912,41 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
            for _rel, _a, jfiles, _dirs in tasks for parts, _ in jfiles for part in parts):
         raise Error("bad_name", "unsafe output name or reserved partial file suffix")
     left = 0
+    pending_by_task = {}
+    dirty = set()
     for jrel, _a, jfiles, _d in tasks:
         top = os.path.join(out, jrel)
         if jrel in started:
+            for parts in [(), *_d]:
+                d = os.path.join(top, *(x.decode("utf-8", "surrogateescape") for x in parts))
+                if os.path.islink(d):
+                    raise Error("exists", "%s is a symbolic link" % d)
             drop_parts(top)
-        left += sum(nup.files[i][1] for p, i in jfiles
-                    if not (jrel in started and done_already(top, p, i)))
+            # Overlap independent reads and hashes, bounding read buffers and
+            # futures. Publish checkpoint entries only on the planning thread.
+            pending = []
+            with ThreadPoolExecutor(max_workers=min(jobs, 4)) as readers:
+                for start in range(0, len(jfiles), 256):
+                    batch = jfiles[start:start + 256]
+                    checked = readers.map(lambda item: done_already(top, *item), batch)
+                    for item, result in zip(batch, checked):
+                        if not result:
+                            pending.append(item)
+                        elif resume:
+                            path, record = result
+                            checkpoint["completed"][path] = record
+        else:
+            pending = jfiles
+        pending_by_task[jrel] = pending
+        dirty.update(jrel + "/" + p[0].decode() for p, _i in pending)
+        left += sum(nup.files[i][1] for _, i in pending)
     room = free_room(out)
     if left + ROOM_MARGIN > room:
         raise Error("no_room", "it needs %s in %s, %s is free" % (gib(left), out, gib(room)))
     os.makedirs(out, exist_ok=True)
-    if not started >= {j[0] for j in tasks}:
+    if not started >= {j[0] for j in tasks} or dirty.intersection(marker.get("done", [])):
         marker = {"nup": ident, "started": sorted(started | {j[0] for j in tasks}),
-                  "done": marker.get("done", []) if started else []}
+                  "done": [d for d in marker.get("done", []) if d not in dirty] if started else []}
         save_marker(out, marker)
     marker.setdefault("done", [])
     done, last, written = total - left, 0.0, 0
@@ -936,7 +955,6 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
     def write(jrel, a, jfiles, jdirs):
         nonlocal done, last, written
         top = os.path.join(out, jrel)
-        mine = jrel in started
         say("%s, %s: %d files, %s -> %s" % (os.path.basename(nup.path), what(a),
                                             len(jfiles), gib(sum(nup.files[i][1] for _, i in jfiles)), top))
         for parts in jdirs:
@@ -944,7 +962,7 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
             if os.path.lexists(d) and (not os.path.isdir(d) or os.path.islink(d)):
                 raise Error("exists", "%s is there and is no folder" % d)
             os.makedirs(d, exist_ok=True)
-        pending = [(parts, i) for parts, i in jfiles if not (mine and done_already(top, parts, i))]
+        pending = pending_by_task.pop(jrel)
 
         def unpack(item):
             nonlocal done, last, written

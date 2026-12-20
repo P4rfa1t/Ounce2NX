@@ -309,6 +309,25 @@ def fog(source):
             + source[122:140] + [source[162]] + source[140:162] + source[163:])
 
 
+def tile_depth(source):
+    """Reduce depth bits directly into the four shared tile bounds."""
+    # Unsigned min/max commute and the old atomic results are unused.
+    # Keep the original active-lane predicates (including both midpoint
+    # ties), empty-set sentinels, fences and workgroup barriers.
+    p = Patch(source)
+    p.keep((841, 874))
+    p.add(2, "atomicMin(shared_memory[3], floatBitsToUint(temp_23));",
+          "dmsh_tg_fence();",
+          "atomicMax(shared_memory[2], floatBitsToUint(temp_23));")
+    p.keep((1009, 1023))
+    p.add(3, "atomicMin(shared_memory[1], floatBitsToUint(temp_23));")
+    p.keep((1092, 1095))
+    p.add(3, "dmsh_tg_fence();",
+          "atomicMax(shared_memory[0], floatBitsToUint(temp_23));")
+    p.keep((1165, len(source)))
+    return p.finish()
+
+
 def radial(source):
     """Build a bounded box filter with the translated interface and radial falloff."""
     lines = source[:50]
@@ -1751,6 +1770,7 @@ RULES = {
     ("2d765114092d72c5", "@gbuffer:fast"): ("d8853cce23616611", decals_b),
     ("da8c17ddd43b565e", "@gbuffer:fast"): ("cd451ebbd700341f", decals_c),
     ("33ee9bcf486c6486", "@post:fast"): ("3417dc8b47aa1395", radial),
+    ("84791510b7baadb9", "@post:fast"): ("23d67db198f7d90a", tile_depth),
     ("dacb8f20ed83dced", "@trans:fast"): ("f51e787762c123fb", fog),
     ("15a98045e53ece7a", "@trans:fast"): ("5571ed8c66309cf2", forward),
     ("58d85cfb7568f846", "@trans:fast"): ("46225dc122fafad7", forward_variant),
@@ -2075,6 +2095,9 @@ GBUFFER_DELTA = {
 
 
 RULES.update({
+    # Same translated shadow predicate as ead9ea9fa89b940c.
+    ("98931373c64727e7", "@gbuffer:fast"): ("52142f25b9b6deff", alpha_dither),
+    ("f8654d46a64ecb17", "@gbuffer:fast"): ("149321daaa8de6a6", fold_decal_mask),
     ("ff38f585d7516289", "@gbuffer:fast"): ("1f2fc42d53b64059", fold_decal_mask),
     ("1a9b4e0c47a5b2be", "@gbuffer:fast"): ("eaba55832107c0b5", fold_decal_mask),
     ("1d0189ca6055f8c3", "@contact:off"): ("474cee8ca8c3549d", split_contact),
@@ -2134,12 +2157,15 @@ def prepare(folder, out, delta_only=False, balanced=False):
             # A different translator revision may coexist with a previously
             # generated replacement. Reuse only the exact pinned output.
             cached = PROFILE / "custom_shaders" / (destination + ".glsl")
-            if cached.is_file() and digest(cached.read_bytes()) == destination:
-                print(f"Using verified local replacement {destination} for {key}")
-                continue
-            raise ValueError(f"Unexpected translation for {key}, expected {expected}, got {digest(data)}")
-        lines = transform(data.decode("utf-8").splitlines())
-        result = ("\n".join(lines) + "\n").encode("utf-8")
+            if not cached.is_file():
+                raise ValueError(f"Unexpected translation for {key}, expected {expected}, got {digest(data)}")
+            result = cached.read_bytes()
+            if digest(result) != destination:
+                raise ValueError(f"Corrupt local replacement {destination} for {key}")
+            print(f"Using verified local replacement {destination} for {key}")
+        else:
+            lines = transform(data.decode("utf-8").splitlines())
+            result = ("\n".join(lines) + "\n").encode("utf-8")
         if digest(result) != destination:
             raise ValueError(f"{key} expected {destination}, got {digest(result)}")
         pending[destination] = result
@@ -2150,7 +2176,10 @@ def prepare(folder, out, delta_only=False, balanced=False):
     if pending:
         out.mkdir(parents=True, exist_ok=True)
         for destination, result in pending.items():
-            (out / (destination + ".glsl")).write_bytes(result)
+            target = out / (destination + ".glsl")
+            if target.is_file() and target.read_bytes() == result:
+                continue
+            target.write_bytes(result)
     if delta_only or balanced:
         out.mkdir(parents=True, exist_ok=True)
         (out / "delta.tsv").write_bytes("".join(pairs).encode("ascii"))

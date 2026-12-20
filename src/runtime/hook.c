@@ -289,6 +289,31 @@ bool o2n_hook_install_probe_at(uint8_t *img, uint64_t text_size, uint64_t img_ad
     return true;
 }
 
+bool o2n_hook_install_zero_probe(uint8_t *img, uint64_t text_size, uint64_t img_addr,
+                                 O2nRewriteTarget *t, uint64_t off, uint32_t index,
+                                 uint64_t target, uint32_t reg, char *err, size_t errsz)
+{
+    uint64_t start = O2N_ALIGN_UP(t->patch_used, 2);
+    uint32_t branch;
+    if (reg > 30 || off > text_size || text_size - off < 4 ||
+        start + 2 + O2N_PROBE_VENEER_WORDS > t->patch_cap ||
+        !branch26(img_addr + off, t->patch_addr + start * 4, 0x14000000u, &branch)) {
+        o2n_snprintf(err, errsz, "invalid filtered probe or no reachable space");
+        return false;
+    }
+    uint64_t used = t->patch_used;
+    t->patch_used = start + 2;
+    if (!o2n_hook_install_probe_at(img, text_size, img_addr, t, off, index, target, err, errsz)) {
+        t->patch_used = used;
+        return false;
+    }
+    /* CBNZ preserves flags. Word 9 is word 7 in the unmodified probe. */
+    t->patch[start] = 0xb5000000u | (9u << 5) | reg;
+    t->patch[start + 1] = 0xd503201fu;
+    o2n_wr32(img + off, branch);
+    return true;
+}
+
 bool o2n_hook_install_at(uint8_t *img, uint64_t text_size, uint64_t img_addr, O2nRewriteTarget *t,
                          uint64_t off, uint32_t index, uint64_t target, char *err, size_t errsz)
 {

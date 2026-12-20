@@ -1,4 +1,6 @@
+#include "o2n/cardq.h"
 #include "o2n/boot.h"
+#include "shader_publication.h"
 
 #include <switch.h>
 
@@ -36,6 +38,7 @@
 #include "o2n/nvn_cmd.h"
 #include "o2n/nvn_fmt.h"
 #include "o2n/log.h"
+#include "o2n/logflush.h"
 #include "o2n/movie.h"
 #include "o2n/vdec.h"
 #include "o2n/npdm.h"
@@ -179,12 +182,13 @@ static Result init_pacga_key(void)
 static O2nPatch g_probes[O2N_PROBE_SLOTS];
 static uint32_t g_probe_n, g_gate_slot = O2N_PROBE_SLOTS, g_load_slot = O2N_PROBE_SLOTS;
 static uint32_t g_steps_slot = O2N_PROBE_SLOTS;
+static uint32_t g_record_slot = O2N_PROBE_SLOTS;
 static O2nGameBoot g_game_boot;
 
 static const char *const k_stop_names[] = {"none",       "exit",    "break",
                                            "crash",      "bad svc", "returned",
                                            "retry loop", "unimplemented", "out of memory",
-                                           "GPU driver out of memory"};
+                                           "GPU driver out of memory", "thread resume failed"};
 
 static FILE *open_input(const char *path, uint64_t *size)
 {
@@ -388,10 +392,19 @@ static int install_at_entry(const char *what, const O2nPatch *g, uint32_t index,
     }
     char why[112];
     O2nRewriteTarget *t = module_target(targets, ml);
-    bool ok = probe ? o2n_hook_install_probe_at(img, text, g_b.dst + ml->offset, t, g->offset,
-                                                index, target, why, sizeof(why))
-                    : o2n_hook_install_at(img, text, g_b.dst + ml->offset, t, g->offset, index,
-                                          target, why, sizeof(why));
+    bool ok;
+    if (probe && index - g_record_slot < 2) {
+        const O2nRecordTrace *trace = &gi->record_trace;
+        uint32_t reg = index == g_record_slot ? trace->index : trace->object;
+        ok = o2n_hook_install_zero_probe(img, text, g_b.dst + ml->offset, t, g->offset,
+                                         index, target, reg, why, sizeof(why));
+    } else if (probe) {
+        ok = o2n_hook_install_probe_at(img, text, g_b.dst + ml->offset, t, g->offset,
+                                         index, target, why, sizeof(why));
+    } else {
+        ok = o2n_hook_install_at(img, text, g_b.dst + ml->offset, t, g->offset, index,
+                                  target, why, sizeof(why));
+    }
     if (!ok) {
         o2n_snprintf(err, errsz, "%s %s+0x%x: %s", what, g->module, g->offset, why);
         return -1;
@@ -784,6 +797,17 @@ static void boot_step(const char *what)
     o2n_logfile_pump();
 }
 
+/* The supervisor itself may be suspended. In that case a stop request alone
+   would never be observed. Do not wait on the paused thread's log locks. */
+static void watchdog_resume(Handle h)
+{
+    Result rc = o2n_gate_resume_threads(&h, 1);
+    if (rc) {
+        svcOutputDebugString("watchdog: thread resume failed", sizeof("watchdog: thread resume failed") - 1);
+        svcExitProcess();
+    }
+}
+
 static void boot_wd_main(void *arg)
 {
     (void)arg;
@@ -807,7 +831,7 @@ static void boot_wd_main(void *arg)
                     g_boot_step, pc, lr);
             o2n_gate_log_backtrace(O2N_LOG_ERROR, ctx.fp);
         }
-        svcSetThreadActivity(h, ThreadActivity_Runnable);
+        watchdog_resume(h);
     }
     if (R_FAILED(rc)) {
         O2N_ERR("boot: the launcher's main thread is still at \"%s\" 5 s after the "
@@ -993,7 +1017,7 @@ static void wd_chain(const char *who, Handle h, char *brief, size_t bsz)
             O2N_ERR("watchdog: %s: pc %s, lr %s, call chain:", who, pc, lr);
             o2n_gate_log_backtrace(O2N_LOG_ERROR, ctx.fp);
         }
-        svcSetThreadActivity(h, ThreadActivity_Runnable);
+        watchdog_resume(h);
     }
     if (R_FAILED(rc)) {
         snprintf(brief, bsz, "not readable (0x%x)", rc);
@@ -1356,7 +1380,14 @@ static void supervise(Handle game_thread, bool soft_vibration)
             }
         }
         g_o2n_step = "log write";
-        o2n_logfile_pump();
+        bool wrote = o2n_logfile_tick();
+        static uint64_t last_lists;
+        uint64_t now_lists = armGetSystemTick();
+        bool due = armTicksToNs(now_lists - last_lists) >= 2000000000ULL;
+        o2n_nvn_lists_write(wrote || due);
+        if (due) {
+            last_lists = now_lists;
+        }
         g_o2n_step = "waiting";
     }
 
@@ -1418,6 +1449,7 @@ static void supervise(Handle game_thread, bool soft_vibration)
     o2n_reclaim_card_stop();
     o2n_reclaim_log_status(true);
     o2n_ipc_audio_status(true);
+    o2n_nvn_lists_write(true);
     o2n_nvn_mem_status(true);
     o2n_nvn_s2_report();
     o2n_nvn_pkg_status(true, o2n_commit_safe_reads() ? o2n_safe_copy : NULL);
@@ -1537,12 +1569,18 @@ static void focus_changed(int focus)
 {
     uint32_t op;
     if (focus != 3 || !o2n_gfx_service_handle() || o2n_gfx_busy(&op)) {
+        if (focus == 2 || focus == 3) {
+            o2n_logfile_request_sync();
+        }
         return;
     }
     uint32_t rc = o2n_gfx_run(o2n_nvn_window_flush, NULL, 20000);
     if (rc) {
         O2N_INFO("frame pacing: no summary of the last frames (0x%x)", rc);
     }
+    /* The supervisor's next round writes and flushes the log (o2n/logflush.h):
+       a run that is closed from HOME keeps its last lines. */
+    o2n_logfile_request_sync();
 }
 
 int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
@@ -1561,6 +1599,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     mkdir(O2N_SD_ROOT, 0777);
     mkdir(O2N_LOG_DIR, 0777);
     /* The game's own log folder; the shared one if it cannot be made. */
+    if (!cfg || !gi || gi->log_bad_line) {
+        snprintf(err, errsz, "invalid boot configuration or log timing (line %u)",
+                 gi ? gi->log_bad_line : 0);
+        return -1;
+    }
+    o2n_logfile_set_rule(gi->log_write_ms, gi->log_sync_ms);
+    o2n_nvn_set_code_ahead(gi->shader_code_ahead, gi->shader_code_small);
+    o2n_nvn_set_queue_scratch(gi->queue_scratch_kib);
     o2n_log_set_dir(game);
     snprintf(log_path, sizeof(log_path), "%s/last.log", o2n_log_dir());
     /* log_level off: no last.log (the earlier logs stay as they are); the
@@ -1738,6 +1784,21 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
        time hook and the frame steps hook. */
     memcpy(g_probes, gi->probe, gi->probe_count * sizeof(g_probes[0]));
     g_probe_n = gi->probe_count;
+    g_record_slot = O2N_PROBE_SLOTS;
+    if (gi->record_trace_bad_line) {
+        FAIL("invalid or duplicate record_trace at line %u", gi->record_trace_bad_line);
+    }
+    const O2nRecordTrace *trace = &gi->record_trace;
+    if (trace->build[0] && cfg->diagnostics) {
+        if (g_probe_n + 2 > O2N_PROBE_MAX) {
+            FAIL("record_trace needs two unused probes");
+        }
+        g_record_slot = g_probe_n;
+        g_probes[g_probe_n++] = (O2nPatch){.module = "main", .offset = trace->put,
+            .old_word = trace->put_word, .note = "record_trace first publication"};
+        g_probes[g_probe_n++] = (O2nPatch){.module = "main", .offset = trace->read,
+            .old_word = trace->read_word, .note = "record_trace null object"};
+    }
     g_gate_slot = O2N_PROBE_SLOTS;
     g_load_slot = O2N_PROBE_SLOTS;
     g_steps_slot = O2N_PROBE_SLOTS;
@@ -1984,14 +2045,19 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "(include/o2n/peek.h), at most %u lines",
              O2N_GAME_INFO_NAME, gi->stall_dump_bad_line, O2N_PEEK_MAX);
     }
-    snprintf(path, sizeof(path), "%s/%s", O2N_GAMES_DIR, game);
+    int game_dir_len = snprintf(path, sizeof(path), "%s/%s", O2N_GAMES_DIR, game);
+    if (game_dir_len < 0 || game_dir_len >= (int)sizeof(path) ||
+        !o2n_shader_publication_ready(path)) {
+        FAIL("Shader update incomplete or inaccessible. Reconnect and push the shader pack again.");
+    }
     o2n_nvn_set_pool_share_kib(gi->gpu_pool_share_kib);
     o2n_nvn_set_tex_bind_convert(gi->tex_bind_convert);
     o2n_nvn_set_push_buffer_rows(gi->push_buffer_rows);
     o2n_nvn_set_bc5_block_views(gi->bc5_block_views);
     o2n_reclaim_set_reserve_mib(gi->memory_reserve_mib);
     o2n_reclaim_pack_early(gi->memory_pack_early);
-    o2n_reclaim_card_setup(path, gi->memory_pack_card_mib, gi->memory_pack_card_below);
+    o2n_reclaim_card_setup(path, gi->memory_pack_card_mib, gi->memory_pack_card_below,
+                           gi->memory_pack_card_piece_kib);
     o2n_nvn_set_game_dir(path); /* the shader pack is read from here */
     if (o2n_dump_discover(path, &g_b.dump, err, errsz) != 0) {
         O2N_ERR("boot failed: %s", err);
@@ -2122,6 +2188,18 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_logfile_pump();
     }
 
+    if (g_record_slot < O2N_PROBE_SLOTS) {
+        uint8_t *image;
+        char why[128];
+        const O2nModuleLayout *ml = hook_place("record_trace", &g_probes[g_record_slot],
+                                              &image, why, sizeof(why));
+        if (!ml || g_b.dump.exefs_version != trace->version ||
+            !o2n_record_matches(trace, ml->hdr.module_id, image, ml->hdr.seg[0].size)) {
+            FAIL("record_trace refused: version, main ID or instruction signature mismatch");
+        }
+        O2N_INFO("record_trace: verified main %s and all three signatures", trace->build);
+    }
+
     /* Resolve active options and scene words without baking ASLR into
        the key. The normal patch pass resolves live addresses again. */
     static O2nPatch use[O2N_PATCH_USE_MAX];
@@ -2213,6 +2291,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     hook_words += o2n_hook_reserve_words(g_o2n_vdec_hook_count);
     hook_words += o2n_hook_reserve_words(O2N_GAME_LOG_MAX);
     hook_words += o2n_probe_reserve_words(O2N_PROBE_SLOTS);
+    if (g_record_slot < O2N_PROBE_SLOTS) {
+        hook_words += 4; /* two CBNZ filters with alignment */
+    }
     hook_words += o2n_hook_reserve_words(1); /* memset (o2n/zerofill.h) */
     hook_words += o2n_hook_wrap_reserve_words(1); /* heap_free (o2n/heapfree.h) */
     hook_words += o2n_hook_reserve_words(1); /* StandardAllocator::Free (o2n/freedrop.h) */
@@ -2767,6 +2848,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_game_log_set_peeks(gi->stall_dump, gi->stall_dump_count);
     o2n_probe_set(g_probes, g_probe_n, gi->probe_if, gi->probe_if_count);
     o2n_probe_set_values(gi->probe_values, gi->probe_values_count);
+    o2n_probe_set_records(g_record_slot, trace);
     o2n_probe_set_gate(g_gate_slot, gi->present_gate_reg);
     o2n_probe_set_load(g_load_slot, gi->scene_gpu_time_reg);
     o2n_probe_set_steps(g_steps_slot, gi->frame_steps_reg);
@@ -3383,6 +3465,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "scene stretch", o2n_aa_label(g_o2n_gfx.scene_aa));
     }
     g_o2n_gfx.diagnostics = cfg->diagnostics;
+    o2n_reclaim_audit_enable(cfg->diagnostics, g_record_slot < O2N_PROBE_SLOTS && trace->hold);
     g_o2n_gfx.diag_ui_bisect = cfg->diagnostics && gi->diag_ui_bisect;
     g_o2n_gfx.diag_hold_frame = gi->has_hold_frame ? gi->diag_hold_frame : cfg->diag_hold_frame;
     g_o2n_gfx.diag_ui_dst_alpha_bypass = gi->has_ui_bypass ? gi->diag_ui_dst_alpha_bypass
@@ -3438,6 +3521,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_ERR("start game main thread: 0x%x", rc);
         o2n_summary_write("Could not start the game thread; see last.log.");
         leave();
+    }
+    if (gi->memory_pack_card_mib) {
+        (void)o2n_logfile_move(fsdevGetDeviceFileSystem("sdmc"));
     }
     o2n_logfile_start();
     supervise(th, cfg->vibration == O2N_VIB_SOFT);

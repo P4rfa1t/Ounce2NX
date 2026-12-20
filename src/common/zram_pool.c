@@ -114,7 +114,7 @@ bool o2n_zram_mature(O2nZram *z, uint64_t a, uint16_t now, bool urgent)
     if (p->flags & FAST_REFAULT) {
         int16_t elapsed = (int16_t)(uint16_t)(now - p->tag);
         unsigned density = o2n_heat_density(&z->heat_stats, (uint32_t)(p - z->pages), now);
-        if (elapsed < (density >= 6 ? 90 : p->heat > 1 ? 60 : 30)) {
+        if (elapsed < (density >= 6 ? 120 : p->heat > 1 ? 90 : 60)) {
             z->age_skips += !urgent;
             return urgent;
         }
@@ -130,11 +130,22 @@ bool o2n_zram_mature(O2nZram *z, uint64_t a, uint16_t now, bool urgent)
     return true;
 }
 
+static O2nRecordWatch *watch_bucket(const O2nZram *z, uint64_t a);
+
 bool o2n_zram_eligible(O2nZram *z, uint64_t a, uint16_t now)
 {
     O2nZramPage *p = page(z, a);
     if (z->disabled || !p || p->bytes || (p->flags & (OWN | PIN)) != OWN) {
         return false;
+    }
+    if (z->audit && z->audit->hold) {
+        const O2nRecordWatch *bucket = watch_bucket(z, a);
+        for (unsigned i = 0; i < O2N_WATCH_WAYS; i++) {
+            if (bucket[i].addr && bucket[i].addr - a < CHUNK) {
+                z->audit->held++;
+                return false;
+            }
+        }
     }
     if ((p->flags & COOL) && (int16_t)(now - p->tag) < 0) {
         z->cooldown_hits += !!(p->flags & REJECT);
@@ -626,6 +637,16 @@ static void trim_to(O2nZram *z, unsigned keep)
     }
 }
 
+bool o2n_zram_trim_normal(O2nZram *z, uint64_t left)
+{
+    unsigned before = z->spares;
+    if (!o2n_zram_can_trim(left, before)) {
+        return false;
+    }
+    trim_to(z, before - 1);
+    return z->spares < before;
+}
+
 void o2n_zram_trim(O2nZram *z)
 {
     z->freed_chunks = 0;
@@ -704,29 +725,43 @@ uint32_t o2n_zram_card_crc(const uint8_t *data, uint32_t bytes)
     return ~crc;
 }
 
-/* Only the FIFO head is inspected, never scan the alias on a tick.
-   A pending read bypasses this write policy in card_begin. */
+/* A hot head should not strand cold pages behind it. Promote just the
+   selected page, leaving the skipped pages in their original order. */
 bool o2n_zram_spill_ready(O2nZram *z, uint16_t now, bool urgent)
 {
-    if (!z->hot_backoff || !z->card || !z->card->first || urgent) {
+    O2nZramCard *c = z->card;
+    if (!z->hot_backoff || !c || !c->first || urgent) {
         return true;
     }
-    uint32_t idx = z->card->first - 1;
-    if (idx >= z->count || (z->pages[idx].flags & PIN)) {
+    if (c->disabled || z->disabled || c->free_slot >= c->capacity) {
         return false;
     }
-    unsigned slot = idx % O2N_ZRAM_RECENT;
-    /* A missing timestamp must not indefinitely block the FIFO. */
-    uint16_t age = z->recent[slot].index == idx + 1 ?
-                   (uint16_t)(now - z->recent[slot].stamp) : 15;
     O2nHeat *h = &z->heat_stats;
-    O2nHeatClass state = o2n_heat_class(false, false, true, o2n_heat_density(h, idx, now), age, false);
-    h->samples[state]++;
-    if (state != O2N_HEAT_FROZEN) {
-        h->card_deferred++;
-        return false;
+    uint32_t id = c->first;
+    for (unsigned n = 0; id && n < 8; n++) {
+        uint32_t idx = id - 1;
+        if (idx >= z->count || (z->pages[idx].flags & PIN)) {
+            return false;
+        }
+        unsigned slot = idx % O2N_ZRAM_RECENT;
+        uint16_t age = z->recent[slot].index == id ?
+                       (uint16_t)(now - z->recent[slot].stamp) : 15;
+        unsigned density = o2n_heat_density(h, idx, now);
+        O2nHeatClass state = o2n_heat_class(false, false, true, density, age, false);
+        h->samples[state]++;
+        if (state == O2N_HEAT_FROZEN) {
+            if (id != c->first) {
+                unlink_page(c, id);
+                c->links[idx] = (O2nCardLink){0, c->first};
+                c->links[c->first - 1].prev = id;
+                c->first = id;
+            }
+            return true;
+        }
+        id = c->links[idx].next;
     }
-    return true;
+    h->card_deferred++;
+    return false;
 }
 
 bool o2n_card_read_begin(O2nZram *z, O2nCardRead *r, uint32_t ahead)
@@ -866,7 +901,7 @@ void o2n_zram_card_finish(O2nZram *z, bool ok, uint32_t crc)
         return;
     }
     O2nZramPage *p = id ? z->pages + (id - 1) : NULL;
-    if (!ok || !p || z->disabled || (p->flags & PIN)) {
+    if (!ok || !p || c->disabled || z->disabled || (p->flags & PIN)) {
         c->crc_or_next[c->slot] = c->free_slot;
         c->free_slot = c->slot;
         return;
@@ -879,10 +914,78 @@ void o2n_zram_card_finish(O2nZram *z, bool ok, uint32_t crc)
     p->slab = SLABS + c->slot / 256;
     p->offset = c->slot % 256;
     c->crc_or_next[c->slot] = crc;
-    c->spilled_chunks++;
+    __atomic_add_fetch(&c->spilled_chunks, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&c->card_bytes, c->bytes, __ATOMIC_RELAXED);
     /* Spill spends no published returns. Keep working space for the next store. */
     trim_to(z, card_spare_floor(z));
+}
+
+static O2nRecordWatch *watch_bucket(const O2nZram *z, uint64_t a)
+{
+    return z->audit->watch[(a >> O2N_GB_SHIFT) % O2N_WATCH_BUCKETS];
+}
+
+bool o2n_zram_watch(O2nZram *z, uint64_t addr, uint64_t source, const uint64_t pair[2])
+{
+    if (!z->audit || !addr || (addr & 7) || !page(z, addr) || o2n_zram_out(z, addr) ||
+        (addr & (CHUNK - 1)) > CHUNK - 16) {
+        return false;
+    }
+    O2nRecordWatch *bucket = watch_bucket(z, addr), *slot = bucket;
+    for (unsigned i = 0; i < O2N_WATCH_WAYS; ++i) {
+        if (bucket[i].addr == addr) {
+            slot = &bucket[i];
+            break;
+        }
+        if (bucket[i].serial < slot->serial) {
+            slot = &bucket[i];
+        }
+    }
+    o2n_memset(slot, 0, sizeof(*slot));
+    slot->addr = addr;
+    slot->source = source;
+    slot->serial = ++z->audit->serial;
+    slot->pair[O2N_WATCH_PUT][0] = pair[0];
+    slot->pair[O2N_WATCH_PUT][1] = pair[1];
+    slot->valid = 1;
+    return true;
+}
+
+bool o2n_zram_watch_get(const O2nZram *z, uint64_t addr, O2nRecordWatch *out)
+{
+    if (z->audit && addr) {
+        const O2nRecordWatch *bucket = watch_bucket(z, addr);
+        for (unsigned i = 0; i < O2N_WATCH_WAYS; ++i) {
+            if (bucket[i].addr == addr) {
+                *out = bucket[i];
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Only inspect the already resident source, private decoded buffer or just
+   mapped destination. Never dereference a saved guest pointer. */
+static void watch_sample(O2nZram *z, uint64_t a, const void *chunk, O2nWatchStage stage,
+                         uint32_t event)
+{
+    O2nRecordWatch *bucket = watch_bucket(z, a);
+    for (unsigned i = 0; i < O2N_WATCH_WAYS; ++i) {
+        O2nRecordWatch *w = bucket + i;
+        uint64_t off = w->addr - a;
+        if (!w->addr || off > CHUNK - 16) {
+            continue;
+        }
+        if (stage == O2N_WATCH_SAVE) {
+            w->valid = 1;
+            w->save_id = w->restore_id = 0;
+        } else if (stage == O2N_WATCH_RESUME) {
+            w->restore_id = event;
+        }
+        o2n_memcpy(w->pair[stage], (const uint8_t *)chunk + off, 16);
+        w->valid |= 1u << stage;
+    }
 }
 
 void o2n_zram_remove(O2nZram *z, uint64_t a, uint64_t n)
@@ -897,6 +1000,14 @@ void o2n_zram_remove(O2nZram *z, uint64_t a, uint64_t n)
         if (!p) {
             break;
         }
+        if (z->audit) {
+            O2nRecordWatch *bucket = watch_bucket(z, c);
+            for (unsigned i = 0; i < O2N_WATCH_WAYS; ++i) {
+                if (bucket[i].addr && bucket[i].addr < end && bucket[i].addr + 16 > a) {
+                    o2n_memset(&bucket[i], 0, sizeof(bucket[i]));
+                }
+            }
+        }
         if (a <= c && end - c >= CHUNK) {
             if (p->bytes) {
                 release(z, p);
@@ -906,6 +1017,81 @@ void o2n_zram_remove(O2nZram *z, uint64_t a, uint64_t n)
             p->flags &= ~OWN;
         }
     }
+}
+
+const char *o2n_zram_stage(O2nCheckStage stage)
+{
+    switch (stage) {
+    case O2N_CHECK_OK: return "ok";
+    case O2N_CHECK_SOURCE: return "source";
+    case O2N_CHECK_DECODE: return "decode";
+    case O2N_CHECK_TAG: return "decoded-hash";
+    case O2N_CHECK_COPY: return "copy";
+    case O2N_CHECK_RESUME: return "before-resume";
+    case O2N_CHECK_MAP: return "map";
+    default: return "unknown";
+    }
+}
+
+/* A bounded cache of full hashes. The tag in page metadata remains mandatory
+   on a miss. Never compare chunks that collide or outlive their allocation. */
+static O2nSavedHash *saved_hash(O2nZramAudit *audit, uint32_t index)
+{
+    return &audit->saved[index % O2N_ZRAM_SAVED];
+}
+
+static void finish_check(O2nZramAudit *audit, O2nZramCheck *c)
+{
+    audit->recent[audit->count++ % O2N_ZRAM_CHECKS] = *c;
+    if (!c->full) {
+        audit->incomplete++;
+    }
+    if (c->stage == O2N_CHECK_MAP) {
+        audit->maps_failed++;
+    } else if (c->stage != O2N_CHECK_OK) {
+        if (!audit->mismatches) {
+            audit->first_bad = *c;
+        }
+        audit->mismatches++;
+    }
+}
+
+bool o2n_zram_last_check(const O2nZram *z, uint64_t addr, O2nZramCheck *out)
+{
+    const O2nZramAudit *audit = z->audit;
+    if (!audit) {
+        return false;
+    }
+    addr &= ~(CHUNK - 1);
+    for (uint64_t i = 0; i < O2N_ZRAM_CHECKS && i < audit->count; i++) {
+        const O2nZramCheck *c = &audit->recent[(audit->count - 1 - i) % O2N_ZRAM_CHECKS];
+        if (c->addr == addr) {
+            *out = *c;
+            return true;
+        }
+    }
+    return false;
+}
+
+void o2n_zram_before_resume(O2nZram *z, uint64_t a)
+{
+    if (!z->audit) {
+        return;
+    }
+    O2nZramCheck *c = &z->audit->pending;
+    if (!c->restore_id || c->addr != a) {
+        return;
+    }
+    /* This is the just-mapped destination, under the same owner and pause.
+       Diagnostic mismatches must never turn a successful map into a retry. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    c->resume = o2n_gb_hash((const void *)(uintptr_t)a, CHUNK);
+    watch_sample(z, a, (const void *)(uintptr_t)a, O2N_WATCH_RESUME, c->restore_id);
+    if (c->stage == O2N_CHECK_OK && c->resume != c->copied) {
+        c->stage = O2N_CHECK_RESUME;
+    }
+    finish_check(z->audit, c);
+    c->restore_id = 0;
 }
 
 uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
@@ -930,9 +1116,36 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
         src = z->mapped[p->slab] && p->offset * O2N_ZRAM_UNIT + p->bytes <= O2N_ZRAM_SLAB
                   ? data(z, p) : NULL;
     }
-    if (!src || p->bytes > O2N_ZRAM_LIMIT ||
-        o2n_lz4_decompress(src, p->bytes, decoded, CHUNK) != (long)CHUNK ||
-        (uint16_t)o2n_gb_hash(decoded, CHUNK) != p->tag) {
+    uint32_t index = (uint32_t)(p - z->pages);
+    O2nZramCheck *audit = NULL;
+    if (z->audit) {
+        O2nSavedHash *saved = saved_hash(z->audit, index);
+        audit = &z->audit->pending;
+        o2n_memset(audit, 0, sizeof(*audit));
+        audit->addr = a;
+        audit->fault = fault;
+        audit->card = p->slab >= SLABS;
+        audit->full = saved->page_id == index + 1;
+        audit->before = audit->full ? saved->hash : p->tag;
+        audit->save_id = audit->full ? saved->event : 0;
+    }
+    bool valid = src && p->bytes <= O2N_ZRAM_LIMIT &&
+                 o2n_lz4_decompress(src, p->bytes, decoded, CHUNK) == (long)CHUNK;
+    uint64_t hash = valid ? o2n_gb_hash(decoded, CHUNK) : 0;
+    if (audit) {
+        audit->decoded = hash;
+        if (valid) {
+            watch_sample(z, a, decoded, O2N_WATCH_DECODE, 0);
+        }
+        if (!valid || (uint16_t)hash != p->tag || (audit->full && hash != audit->before)) {
+            audit->stage = valid ? O2N_CHECK_TAG : O2N_CHECK_DECODE;
+        }
+    }
+    if (!valid || (uint16_t)hash != p->tag) {
+        if (audit) {
+            audit->rc = UINT32_MAX;
+            finish_check(z->audit, audit);
+        }
         z->failures++;
         return UINT32_MAX;
     }
@@ -942,13 +1155,27 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
         rc = z->map(a, CHUNK);
     }
     if (rc) {
+        if (audit) {
+            if (audit->stage == O2N_CHECK_OK) {
+                audit->stage = O2N_CHECK_MAP;
+            }
+            audit->rc = rc;
+            finish_check(z->audit, audit);
+        }
         return rc;
     }
     o2n_memcpy((void *)(uintptr_t)a, decoded, CHUNK);
+    if (audit) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        audit->copied = o2n_gb_hash((const void *)(uintptr_t)a, CHUNK);
+        watch_sample(z, a, (const void *)(uintptr_t)a, O2N_WATCH_COPY, 0);
+        if (audit->copied != hash && audit->stage == O2N_CHECK_OK) {
+            audit->stage = O2N_CHECK_COPY;
+        }
+    }
     if (z->freed_chunks) {
         z->freed_chunks--;
     }
-    uint32_t index = (uint32_t)(p - z->pages);
     unsigned slot = index % O2N_ZRAM_RECENT;
     bool from_card = p->slab >= SLABS;
     if (z->hot_backoff && (fault || from_card)) {
@@ -966,9 +1193,12 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
         if (z->hot_backoff) {
             o2n_heat_feedback(&z->heat_stats, age <= 5);
         }
-        if (age <= 5 && z->hot_backoff) {
+        o2n_pack_feedback(&z->pack_feedback, now, age);
+        if (age <= 30) {
             p->flags |= FAST_REFAULT;
-            o2n_heat_touch(&z->heat_stats, index, now, p->heat >= 2 ? 6 : 4);
+        }
+        if (age <= 30 && z->hot_backoff) {
+            o2n_heat_touch(&z->heat_stats, index, now, age > 5 ? 2 : p->heat >= 2 ? 6 : 4);
         }
         z->fast_refaults_5s += age <= 5;
         z->fast_refaults_30s += age <= 30;
@@ -976,7 +1206,10 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
     release(z, p);
     p->flags &= ~TIER;
     cool(p, now);
-    o2n_gb_event(a, CHUNK, O2N_GB_RESTORE);
+    uint32_t event = o2n_gb_event(a, CHUNK, O2N_GB_RESTORE);
+    if (audit) {
+        audit->restore_id = event;
+    }
     z->faults += fault;
     return 0;
 }
@@ -996,8 +1229,13 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
         cool(p, now);
         return O2N_RECLAIM_BUSY;
     }
+    if (z->audit) {
+        watch_sample(z, a, src, O2N_WATCH_SAVE, 0);
+    }
     int zero = ops->all_zero(src, CHUNK);
-    if (zero < 0 || before != o2n_gb_hash(src, CHUNK)) {
+    O2nCheckStage stage = O2N_CHECK_SOURCE;
+    uint64_t verified = zero < 0 ? 0 : o2n_gb_hash(src, CHUNK);
+    if (zero < 0 || before != verified) {
         goto race;
     }
     if (!zero) {
@@ -1011,8 +1249,10 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
             p->flags = (p->flags & ~TIER) | COOL | REJECT | ((tier < 2 ? tier + 1 : 2) << 3);
             return ops->protect(a, CHUNK, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_NOT_ZERO;
         }
-        if (LZ4_decompress_safe((const char *)scratch, (char *)check, bytes, CHUNK) != CHUNK ||
-            o2n_gb_hash(check, CHUNK) != before) {
+        bool valid = LZ4_decompress_safe((const char *)scratch, (char *)check, bytes, CHUNK) == CHUNK;
+        verified = valid ? o2n_gb_hash(check, CHUNK) : 0;
+        if (!valid || verified != before) {
+            stage = O2N_CHECK_DECODE;
             goto race;
         }
         p->tag = (uint16_t)before;
@@ -1026,7 +1266,8 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
     }
     /* Check after slab growth as well. A change here violates the RO
        contract, so keep the source and discard the private copy. */
-    if (o2n_gb_hash(src, CHUNK) != before) {
+    verified = o2n_gb_hash(src, CHUNK);
+    if (verified != before) {
         if (p->bytes) {
             release(z, p);
         }
@@ -1042,7 +1283,19 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
             z->recent[index % O2N_ZRAM_RECENT].stamp = now;
         }
         replenish(z);
-        o2n_gb_event(a, CHUNK, zero ? O2N_GB_ZERO : O2N_GB_COMPRESS);
+        uint32_t event = o2n_gb_event(a, CHUNK, zero ? O2N_GB_ZERO : O2N_GB_COMPRESS);
+        if (z->audit) {
+            O2nRecordWatch *bucket = watch_bucket(z, a);
+            for (unsigned i = 0; i < O2N_WATCH_WAYS; ++i) {
+                if (bucket[i].addr && bucket[i].addr - a < CHUNK) {
+                    bucket[i].save_id = event;
+                }
+            }
+        }
+        if (!zero && z->audit) {
+            uint32_t index = (uint32_t)(p - z->pages);
+            *saved_hash(z->audit, index) = (O2nSavedHash){before, index + 1, event};
+        }
         p->flags &= ~TIER;
     } else {
         if (p->bytes) {
@@ -1053,6 +1306,16 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
     return result;
 
 race:
+    if (z->audit) {
+        O2nZramCheck failed;
+        o2n_memset(&failed, 0, sizeof(failed));
+        failed.addr = a;
+        failed.full = true;
+        failed.stage = stage;
+        failed.before = before;
+        failed.decoded = verified;
+        finish_check(z->audit, &failed);
+    }
     z->races++;
     cool(p, now);
     return ops->protect(a, CHUNK, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_NOT_ZERO;

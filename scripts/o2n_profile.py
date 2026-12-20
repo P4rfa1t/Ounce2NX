@@ -43,7 +43,7 @@ NACP_LANGUAGES = ("en-US", "en-GB", "ja", "fr", "de", "es-419", "es", "it",
                   "nl", "fr-CA", "pt", "ru", "ko", "zh-Hant", "zh-Hans", "pt-BR")
 # Only in profile.ini of a profile folder: make game reads them.
 TITLE_KEYS = ("name", "folder", "title_id", "version", "author", "display_version",
-              "save_size", "save_journal_size", "module_id", "game_version", "experimental",
+              "save_size", "save_journal_size", "save_size_max", "save_journal_size_max", "module_id", "game_version", "experimental",
               "overclocking") + tuple("name." + lang for lang in NACP_LANGUAGES)
 # overclocking = required: the game needs the console overclocked to play
 # well (the desktop app lists such games apart); the default not_required.

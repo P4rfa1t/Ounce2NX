@@ -17,7 +17,9 @@
 #include <stdint.h>
 
 #include "o2n/commit.h"
-void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below);
+/* Configure once before starting the game. */
+void o2n_reclaim_audit_enable(bool enabled, bool hold);
+void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below, uint32_t piece_kib);
 uint64_t o2n_reclaim_card_space(uint64_t count);
 void o2n_reclaim_card_start(void);
 void o2n_reclaim_card_stop(void);

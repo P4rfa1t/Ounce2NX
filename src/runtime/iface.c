@@ -116,7 +116,18 @@ static const uint16_t gfx_cmds[] = {10, 1000, 1010, 1020, 1030, 1040, 1050};
    installed NSP does not carry (fs answers 2-1001, partition not found).
    The runtime serves the dump's RomFS instead. */
 static const uint16_t fs_rt[] = {200};
-static const Child fs_child[] = {{200, O2N_IF_FS_ROM_STORAGE}};
+/* The file systems a game opens: 7 OpenFileSystemWithPatch, 8
+   OpenFileSystemWithId, 18 OpenSdCardFileSystem, 31 OpenGameCardFileSystem,
+   51 OpenSaveDataFileSystem (account and device saves), 52
+   OpenSaveDataFileSystemBySystemSaveDataId, 53
+   OpenReadOnlySaveDataFileSystem, 130 OpenCustomStorageFileSystem. */
+static const Child fs_child[] = {{7, O2N_IF_FS_FILESYSTEM},  {8, O2N_IF_FS_FILESYSTEM},
+                                 {18, O2N_IF_FS_FILESYSTEM}, {31, O2N_IF_FS_FILESYSTEM},
+                                 {51, O2N_IF_FS_FILESYSTEM}, {52, O2N_IF_FS_FILESYSTEM},
+                                 {53, O2N_IF_FS_FILESYSTEM}, {130, O2N_IF_FS_FILESYSTEM},
+                                 {200, O2N_IF_FS_ROM_STORAGE}};
+/* IFileSystem 8 OpenFile. Followed for IFile Read (o2n_ipc_clip_file_read). */
+static const Child filesystem_child[] = {{8, O2N_IF_FS_FILE}};
 /* IStorage: 0 Read, 1 Write, 2 Flush, 3 SetSize, 4 GetSize, 5 OperateRange. */
 static const uint16_t storage_cmds[] = {0, 1, 2, 3, 4, 5};
 
@@ -149,6 +160,9 @@ static const Iface k_ifaces[O2N_IF_COUNT] = {
                            LIST(am_storage_child)},
     [O2N_IF_AM_STORAGE_ACCESSOR] = {"IStorageAccessor", false, LIST(am_storage_acc_s1), NOLIST,
                                     NOLIST},
+    /* Not classified command by command either (as IFileSystemProxy). */
+    [O2N_IF_FS_FILESYSTEM] = {"IFileSystem", false, NOLIST, NOLIST, LIST(filesystem_child)},
+    [O2N_IF_FS_FILE] = {"IFile", false, NOLIST, NOLIST, NOLIST},
 };
 
 static const Iface *get(O2nIface k)

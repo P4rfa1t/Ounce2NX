@@ -546,6 +546,15 @@ void o2n_nv_status_text(char *buf, size_t cap);
    carrying on makes the GPU driver's own process stop, which takes the
    whole system down. */
 bool o2n_nv_out_of_memory(const char *what);
+/* True while the GPU driver's memory for this process was short at the
+   last GetStatus (o2n/nvroom.h O2N_NV_LOW_BYTES or less free): make fewer
+   nvmap handles (textures share their window's block). Any thread. */
+bool o2n_nv_room_low(void);
+/* What the calling thread's next nvmap handles and GPU mappings are for
+   (o2n/nvroom.h O2N_NV_FOR_*: a texture's are refused first, the graphics
+   service's own last); returns what it was, for the caller to set back.
+   One thread at a time (the graphics service). */
+int o2n_nv_for(int what);
 /* True while a caller holds the service mailbox, queued NVN work has not
    all run (a request now would wait for it), or the service is stuck; *op
    is the last operation posted. Any thread. */
@@ -569,3 +578,8 @@ void o2n_hook_missing_entry(void);
 #define O2N_NVN_STUBS 1024
 #define O2N_NVN_STUB_BYTES 8
 extern const uint8_t o2n_nvn_missing_stubs[];
+
+void o2n_nvn_set_code_ahead(uint32_t mode, bool small);
+void o2n_nvn_set_queue_scratch(uint32_t kib);
+void o2n_nvn_lists_write(bool all);
+void o2n_nvn_lists_stats(uint64_t *bytes, uint64_t *writes, uint64_t *ticks);

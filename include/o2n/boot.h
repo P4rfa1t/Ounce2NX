@@ -51,7 +51,25 @@ void o2n_logfile_start(void);
 void o2n_logfile_flush(void);
 void o2n_boot_build_id(char *hex, size_t hexsz);
 uint32_t o2n_logfile_errors(void);
+bool o2n_logfile_tick(void);
+/* log_write_ms and log_sync_ms (o2n/logflush.h). */
+void o2n_logfile_set_rule(uint32_t write_ms, uint32_t sync_ms);
+/* The next round writes and fsyncs everything (the game went to the
+   background: the run may end there). Any thread. */
+void o2n_logfile_request_sync(void);
+/* From here on the file is written through fs, an FsFileSystem of a fsp-srv
+   session of the runtime's own (the pack store's). False if it stays where it
+   was. */
+bool o2n_logfile_move(void *fs);
+typedef struct {
+    uint64_t bytes, writes, failed, syncs, forced; /* forced: rounds that wrote at once */
+    uint64_t write_ticks, write_max, sync_ticks, sync_max;
+} O2nLogFileStats;
+void o2n_logfile_stats(O2nLogFileStats *out);
 void o2n_logfile_close(void);
+/* All n bytes at p to descriptor fd, in as few write() calls as it takes. */
+bool o2n_write_all(int fd, const void *p, size_t n);
+
 void o2n_logfile_set_mirror(void (*print)(const char *line, size_t len));
 
 /* One-line summary of the last run, kept next to the log. */

@@ -3,7 +3,8 @@
 // Linux and macOS, its job object on Windows.
 #pragma once
 
-#include <atomic>
+#include <chrono>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,18 +31,24 @@ class Process
     bool readLine(std::string& line);
     // Waits for the end; the exit code (-1 if it did not exit normally).
     int wait();
-    // Asks it and its children to stop (safe from another thread).
+    // Asks it and its children to stop (safe from another thread, including
+    // before or during start). A Process represents one start attempt; its
+    // owner must join other callers before destruction.
     void stop();
 
   private:
     std::string buf;
     bool eof = false;
+    std::mutex lifecycle;
+    bool stopRequested = false;
+    std::chrono::steady_clock::time_point stopAt;
+    bool cancellationExpired();
 #ifdef _WIN32
     void* process = nullptr;
     void* job = nullptr;
     void* out = nullptr;
 #else
-    std::atomic<int> pid{-1}; // read by stop() on another thread
+    int pid = -1; // protected until reaped by lifecycle
     int fd = -1;
 #endif
 };

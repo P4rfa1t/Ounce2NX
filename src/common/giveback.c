@@ -9,12 +9,13 @@
 static uint64_t history[EVENTS];
 static uint32_t sequence;
 
-void o2n_gb_event(uint64_t addr, uint64_t size, unsigned kind)
+uint32_t o2n_gb_event(uint64_t addr, uint64_t size, unsigned kind)
 {
     uint32_t seq = __atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED);
     uint64_t word = ((addr >> 16) & 0xffffff) | (((size >> 16) & 0xffffff) << 24) |
                     ((uint64_t)kind << 48) | ((uint64_t)(seq / EVENTS) << 56);
     __atomic_store_n(&history[seq % EVENTS], word, __ATOMIC_RELEASE);
+    return seq;
 }
 
 unsigned o2n_gb_history(uint64_t addr, uint8_t *events, unsigned cap)

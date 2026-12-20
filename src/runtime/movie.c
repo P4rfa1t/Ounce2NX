@@ -175,9 +175,13 @@ static void deliver(O2nMovieDec *d, int32_t i)
     }
 }
 
-void o2n_movie_post(O2nMovieDec *d, int32_t ev, uint64_t due)
+void o2n_movie_post(O2nMovieDec *d, uint32_t epoch, int32_t ev, uint64_t due)
 {
     o2n_spin_lock(&g_dq_lk);
+    if (!(epoch & 1) || epoch != d->epoch) {
+        o2n_spin_unlock(&g_dq_lk);
+        return;
+    }
     bool ok = o2n_mv_defer_add(&g_dq, d->key, ev, due);
     g_dq_seq++;
     o2n_spin_unlock(&g_dq_lk);
@@ -202,7 +206,7 @@ static void notifier_main(void *arg)
             O2nMovieDec *d = k < MV_MAX_DEC ? &g_o2n_movie.dec[k] : NULL;
             /* Stop clears started under g_dq_lk: checked here, nothing is
                raised after it. */
-            bool go = d && d->key == key && d->c.started;
+            bool go = d && (d->epoch & 1) && d->key == key;
             if (go) {
                 __atomic_store_n(&g_sig_dec, d, __ATOMIC_RELEASE);
             }
@@ -252,11 +256,14 @@ static bool notifier_up(void)
 }
 
 /* No event of d after this returns (Stop, destructor). */
-static void events_off(O2nMovieDec *d)
+static void events_mute(O2nMovieDec *d, bool stop)
 {
     o2n_spin_lock(&g_dq_lk);
     o2n_spin_lock(&d->lk);
-    d->c.started = false;
+    d->epoch = (d->epoch | 1u) + 1u;
+    if (stop) {
+        d->c.started = false;
+    }
     o2n_spin_unlock(&d->lk);
     o2n_mv_defer_drop(&g_dq, d->key);
     o2n_spin_unlock(&g_dq_lk);
@@ -380,7 +387,7 @@ static void hk_dtor(void **self)
     if (!d) {
         return;
     }
-    events_off(d);
+    events_mute(d, true);
     request(d, MV_REQ_FREE);
     uint64_t dn = d->dec_n ? d->dec_n : 1, tn = d->tex_n ? d->tex_n : 1;
     O2N_INFO("movie: decoder %u destroyed: %u packets in, %u pictures out, most held %d; "
@@ -524,20 +531,24 @@ static uint32_t hk_start(void **self)
     if (!d) {
         return 0x2002;
     }
+    o2n_spin_lock(&g_dq_lk);
     o2n_spin_lock(&d->lk);
+    d->epoch |= 1u;
+    uint32_t epoch = d->epoch;
     o2n_mv_start(&d->c);
     if (d->type == MV_TYPE_H264) {
         g_start_ns[dec_index(d)] = o2n_movie_now();
         g_input_ns[dec_index(d)] = 0;
     }
     o2n_spin_unlock(&d->lk);
+    o2n_spin_unlock(&g_dq_lk);
     if (d->type == MV_TYPE_H264) {
         o2n_movie_wake_worker();
     }
     if (trace(d, C_START)) {
         O2N_INFO("movie: decoder %u: Start", dec_index(d));
     }
-    o2n_movie_post(d, O2N_MV_EV_INPUT, o2n_movie_now() + DEFER_INPUT_NS);
+    o2n_movie_post(d, epoch, O2N_MV_EV_INPUT, o2n_movie_now() + DEFER_INPUT_NS);
     return 0;
 }
 
@@ -550,7 +561,7 @@ static uint32_t hk_stop(void **self)
     if (trace(d, C_STOP)) {
         O2N_INFO("movie: decoder %u: Stop", dec_index(d));
     }
-    events_off(d);
+    events_mute(d, true);
     request(d, MV_REQ_CLOSE);
     events_drop(d);
     return 0;
@@ -565,11 +576,7 @@ static uint32_t hk_reset(void **self)
     if (trace(d, C_RESET)) {
         O2N_INFO("movie: decoder %u: Reset", dec_index(d));
     }
-    if (d->type == MV_TYPE_H264) {
-        events_off(d);
-    } else {
-        events_drop(d);
-    }
+    events_mute(d, d->type == MV_TYPE_H264);
     request(d, MV_REQ_CLOSE);
     events_drop(d);
     o2n_spin_lock(&d->lk);
@@ -589,9 +596,8 @@ static uint32_t hk_flush(void **self)
     if (trace(d, C_FLUSH)) {
         O2N_INFO("movie: decoder %u: Flush", dec_index(d));
     }
-    events_drop(d);
+    events_mute(d, false);
     request(d, MV_REQ_FLUSH);
-    events_drop(d);
     return 0;
 }
 
@@ -608,10 +614,11 @@ static uint32_t hk_acquire_input(void **self, int32_t *idx, int32_t *left)
     }
     uint64_t wake;
     o2n_spin_lock(&d->lk);
+    uint32_t epoch = d->epoch;
     uint32_t r = o2n_mv_acquire_input(&d->c, o2n_movie_now(), idx, left, &wake);
     o2n_spin_unlock(&d->lk);
     if (wake) {
-        o2n_movie_post(d, O2N_MV_EV_INPUT, wake);
+        o2n_movie_post(d, epoch, O2N_MV_EV_INPUT, wake);
     }
     if (trace(d, C_ACQ_IN)) {
         O2N_INFO("movie: decoder %u: AcquireInputBufferIndex -> 0x%x, index %d, %d left",
@@ -644,6 +651,7 @@ static uint32_t hk_send_input(void **self, int32_t i, int32_t off, int32_t size,
     bool sized = false, first = false;
     uint32_t what = 0;
     o2n_spin_lock(&d->lk);
+    uint32_t epoch = d->epoch;
     bool in_range = i >= 0 && i < O2N_MV_NIN && off >= 0 && size > 0 &&
                     (uint64_t)(uint32_t)off + (uint32_t)size <= MV_INCAP;
     if (!d->w && in_range && d->type != MV_TYPE_H264) {
@@ -683,7 +691,7 @@ static uint32_t hk_send_input(void **self, int32_t i, int32_t off, int32_t size,
     }
     if (first) {
         O2N_INFO("movie: decoder %u: output %d x %d, format changed", dec_index(d), w, h);
-        deliver(d, O2N_MV_EV_FORMAT);
+        o2n_movie_post(d, epoch, O2N_MV_EV_FORMAT, o2n_movie_now());
     }
     if (what & O2N_MV_SENT_QUEUED) {
         o2n_movie_wake_worker();
@@ -711,6 +719,7 @@ static uint32_t hk_acquire_output(void **self, int32_t *idx, int64_t *pts, uint3
     }
     bool next;
     o2n_spin_lock(&d->lk);
+    uint32_t epoch = d->epoch;
     uint32_t r = o2n_mv_acquire_output(&d->c, idx, pts, flags, left, &next);
     uint32_t k = dec_index(d);
     uint64_t start = g_start_ns[k], input = g_input_ns[k];
@@ -729,7 +738,7 @@ static uint32_t hk_acquire_output(void **self, int32_t *idx, int64_t *pts, uint3
                  (unsigned long)((o2n_movie_now() - input) / 1000));
     }
     if (next) {
-        o2n_movie_post(d, O2N_MV_EV_OUTPUT, o2n_movie_now() + DEFER_INPUT_NS);
+        o2n_movie_post(d, epoch, O2N_MV_EV_OUTPUT, o2n_movie_now() + DEFER_INPUT_NS);
     }
     if (trace(d, C_ACQ_OUT)) {
         O2N_INFO("movie: decoder %u: AcquireOutputBufferIndex -> index %d time %ld us flags "

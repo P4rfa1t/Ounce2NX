@@ -29,6 +29,19 @@ static void config(const char *path)
 {
     parse(path, "", 0);
     assert(!game.memory_pack_card_mib);
+    assert(game.memory_pack_card_piece_kib == 512 && game.shader_code_ahead == 2 &&
+           game.shader_code_small && !game.queue_scratch_kib);
+    assert(game.log_write_ms == 2000 && game.log_sync_ms == 5000);
+    parse(path, "memory_pack_card_piece_kib = 64\nshader_code_ahead = half\n"
+                "shader_code_small = off\ngpu_queue_scratch_kib = 8\n"
+                "log_write_ms = 0\nlog_sync_ms = 120000\n", 0);
+    assert(game.memory_pack_card_piece_kib == 64 && game.shader_code_ahead == 1 &&
+           !game.shader_code_small && game.queue_scratch_kib == 8 && !game.mem_bad_line);
+    assert(!game.log_write_ms && game.log_sync_ms == 120000 && !game.log_bad_line);
+    parse(path, "memory_pack_card_piece_kib = 65\nlog_sync_ms = 120001\n", 0);
+    assert(game.mem_bad_line == 2 && game.log_bad_line == 3);
+    parse(path, "gpu_queue_scratch_kib = 7\nlog_write_ms = 30001\n", 0);
+    assert(game.mem_bad_line == 2 && game.log_bad_line == 3);
     parse(path, "memory_pack_card_mib = 1024\n", 0);
     assert(game.memory_pack_card_mib == 1024 && game.memory_pack_card_below == 128);
     uint64_t below = game.memory_pack_card_below * MIB;
@@ -94,6 +107,68 @@ static void transfer(bool corrupt)
     o2n_zram_card_finish(&z, true, o2n_zram_card_crc(card.buffer, card.bytes));
 }
 
+#ifdef O2N_TEST_THREADS
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+static O2nZram *const test_pool = &z;
+#define g_o2n_zram (*test_pool)
+#define R_SUCCEEDED(x) ((x) == 0)
+typedef uint64_t u64;
+typedef int64_t s64;
+enum { FsWriteOption_Flush = 1, FsReadOption_None = 0 };
+static struct { bool open; int file; uint64_t below; } g_card = {true, 0, MIB};
+static bool g_writer_live = true, g_reader_live = true, g_writer_stop, g_pack_early;
+static uint32_t g_writer_busy, g_card_io;
+static uint64_t g_card_start, g_card_last_ns, g_card_done;
+static atomic_int blocked, resume_io, owner;
+static bool card_owner(void) { return !atomic_exchange(&owner, 1); }
+static void o2n_phys_released(void) { atomic_store(&owner, 0); }
+static void svcSleepThread(int n) { (void)n; sched_yield(); }
+#define armGetSystemTick() 1ull
+#define armTicksToNs(x) (x)
+#define o2n_zram_seconds() 1
+static int fsFileWrite(int *f, s64 pos, void *buf, unsigned n, int opt)
+{
+    assert(f && !pos && opt == 1 && !atomic_load(&owner));
+    atomic_store(&blocked, 1);
+    while (!atomic_load(&resume_io)) sched_yield();
+    memcpy(disk[0], buf, n);
+    return 0;
+}
+static int fsFileRead(int *f, s64 pos, void *buf, unsigned n, int opt, u64 *got)
+{
+    assert(f && !pos && !opt);
+    memcpy(buf, disk[0], n);
+    *got = n;
+    return 0;
+}
+#include "o2n/cardq.h"
+O2nCardQ g_o2n_cardq;
+static uint32_t g_card_piece;
+static bool g_card_urgent;
+static struct { uint32_t oom_want; } test_commit;
+#define g_o2n_commit test_commit
+#include "../src/runtime/card_writer.inc"
+static void *write_thread(void *p) { card_writer(p); return NULL; }
+static void slow_io(void)
+{
+    pthread_t thread;
+    assert(!card_tick(true, 0) && g_writer_busy);
+    assert(!pthread_create(&thread, NULL, write_thread, NULL));
+    while (!atomic_load(&blocked)) sched_yield();
+    for (int i = 0; i < 10000; i++) assert(!card_tick(true, 0));
+    assert(z.payload && !card.spilled_chunks && card.free_slot == 1);
+    __atomic_store_n(&card.request, 1, __ATOMIC_RELEASE);
+    assert(card_tick(true, 0));
+    __atomic_store_n(&card.request, 0, __ATOMIC_RELEASE);
+    atomic_store(&resume_io, 1);
+    while (__atomic_load_n(&g_writer_busy, __ATOMIC_ACQUIRE)) sched_yield();
+    __atomic_store_n(&g_writer_stop, true, __ATOMIC_RELEASE);
+    assert(!pthread_join(thread, NULL) && card.spilled_chunks == 1);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -106,16 +181,29 @@ int main(int argc, char **argv)
     z = (O2nZram){.base = a, .arena = (uintptr_t)arena, .pages = pages,
                   .count = 4, .map = clear, .unmap = clear};
     assert(o2n_gb_init(&g, a, 4 * C, &bits));
+    static O2nZramAudit audit;
+    z.audit = &audit;
     o2n_zram_card_init(&z, &card, links, 1);
     save(b);
     save(a);
     z.hot_backoff = true;
     assert(!o2n_zram_spill_ready(&z, 15, false));
     assert(o2n_zram_spill_ready(&z, 15, true));
+    z.recent[1].stamp = 10;
     assert(o2n_zram_spill_ready(&z, 16, false));
+    assert(card.first == 1 && card.last == 2 && links[0].next == 2 && links[1].prev == 1);
+    z.recent[1].stamp = 1;
+    z.recent[0].stamp = 10;
+    assert(o2n_zram_spill_ready(&z, 16, false));
+    assert(card.first == 2 && card.last == 1 && links[1].next == 1 && links[0].prev == 2);
+    z.recent[0].stamp = 1;
     assert(!o2n_zram_card_begin(&z, false));
+#ifdef O2N_TEST_THREADS
+    slow_io();
+#else
     assert(o2n_zram_card_begin(&z, true) && card.active == 2);
     transfer(false);
+#endif
     assert(o2n_zram_card_begin(&z, true) && card.active == 1);
     transfer(false);
     assert(z.slabs == O2N_ZRAM_SLAB && z.spares == 1);
@@ -129,7 +217,13 @@ int main(int argc, char **argv)
     memcpy(card.input, disk[r.slot], r.bytes);
     o2n_card_read_finish(&z, &r, true);
     assert(!card.request && !card.read_id);
-    assert(!back(b, true) && o2n_gb_forget(&g, b, C) == C);
+    assert(!audit.count && !back(b, true));
+    o2n_zram_before_resume(&z, b);
+    O2nZramCheck check;
+    assert(o2n_zram_last_check(&z, b, &check) && check.full && check.card && check.fault);
+    assert(check.stage == O2N_CHECK_OK && check.before == check.resume && audit.count == 1);
+    z.audit = NULL;
+    assert(o2n_gb_forget(&g, b, C) == C);
     assert(!memcmp((void *)(uintptr_t)b, original, C));
     assert(z.heat_stats.card_back == 1 && z.heat_stats.card_deferred == 1);
     assert(!o2n_zram_eligible(&z, b, 61));

@@ -289,15 +289,21 @@ void reader(std::shared_ptr<Job> job, std::vector<std::string> argv, EnvList env
 
 void reap()
 {
-    std::lock_guard<std::mutex> lock(g_jobsLock);
-    for (auto it = g_jobs.begin(); it != g_jobs.end();) {
-        if ((*it)->finished) {
-            if ((*it)->thread.joinable()) {
-                (*it)->thread.join();
+    std::vector<std::shared_ptr<Job>> finished;
+    {
+        std::lock_guard<std::mutex> lock(g_jobsLock);
+        for (auto it = g_jobs.begin(); it != g_jobs.end();) {
+            if ((*it)->finished) {
+                finished.push_back(*it);
+                it = g_jobs.erase(it);
+            } else {
+                ++it;
             }
-            it = g_jobs.erase(it);
-        } else {
-            ++it;
+        }
+    }
+    for (auto& job : finished) {
+        if (job->thread.joinable()) {
+            job->thread.join();
         }
     }
 }
@@ -871,13 +877,16 @@ void shutdown()
 {
     forgetViews();
     stopAll();
-    std::lock_guard<std::mutex> lock(g_jobsLock);
-    for (auto& j : g_jobs) {
+    std::vector<std::shared_ptr<Job>> jobs;
+    {
+        std::lock_guard<std::mutex> lock(g_jobsLock);
+        jobs.swap(g_jobs);
+    }
+    for (auto& j : jobs) {
         if (j->thread.joinable()) {
             j->thread.join();
         }
     }
-    g_jobs.clear();
 }
 
 void forgetHello()

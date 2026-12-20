@@ -38,6 +38,8 @@ jobs:
           for p in deko3d uam switch-glm; do dkp-pacman -Q "$p" >/dev/null 2>&1 || need="$need $p"; done
           if [ -n "$need" ]; then dkp-pacman -Sy --noconfirm $need; fi
       - uses: actions/checkout@v7
+      - name: Check cave assembly
+        run: make check-cave
       - name: Build
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -61,14 +63,46 @@ jobs:
           mkdir -p out/build out/external/bin
           cp build/o2n-game.nso build/o2n-game.npdm build/Ounce2NX.nro out/build/
           cp "$DEVKITPRO/tools/bin/npdmtool" "$DEVKITPRO/tools/bin/nacptool" out/external/bin/
+          mkdir -p out/host-include
+          deko_header=$(find "$DEVKITPRO" -name deko3d.h -print -quit)
+          test -n "$deko_header"
+          cp "$deko_header" out/host-include/
       - uses: actions/upload-artifact@v7
         with:
           name: switch
           path: out/
           if-no-files-found: error
 
-  linux:
+  host-tests:
     needs: switch
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Public tree check
+        run: make check-public
+      - uses: actions/download-artifact@v8
+        with:
+          name: switch
+          path: .
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc make clang python3-pip pkg-config ffmpeg libgl1-mesa-dri \
+            liblz4-dev libegl1-mesa-dev libgl1-mesa-dev libavcodec-dev libavutil-dev
+          python3 -m pip install unicorn
+      - name: Python regression tests
+        run: python3 -I -B -m unittest discover -s tests
+      - name: C11 regression tests
+        env:
+          DEKO3D_INCLUDE: ${{ github.workspace }}/host-include
+        run: python3 -I -B scripts/test-host-c11.py
+
+  linux:
+    needs: [switch, host-tests]
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
@@ -193,8 +227,7 @@ jobs:
         run: |
           set -euo pipefail
           source scripts/env.sh
-          python3 -I -B -m unittest discover -s tests -p test_win_mtp.py
-          python3 -I -B -m unittest discover -s tests -p test_zbic_preparation.py
+          python3 -I -B -m unittest discover -s tests
           python3 -I scripts/build-toolkit.py --out dist
           python3 -I scripts/build-windows-bundle.py --toolkit dist --out out
           python3 -I scripts/test-windows-bundle.py out/Ounce2NX-windows-x86_64.zip
@@ -212,7 +245,7 @@ jobs:
   release:
     # Only for a tag, and only as a draft.
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [switch, linux, appimage, windows]
+    needs: [switch, host-tests, linux, appimage, windows]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:

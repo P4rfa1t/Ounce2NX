@@ -44,6 +44,7 @@ typedef struct {
     O2nSpin lk;
     uint32_t key; /* 0 free, else index + 1 | generation << 8 (lk) */
     uint32_t gen;
+    uint32_t epoch; /* event generation, even while muted, protected by lk */
     void *self;
     int32_t type, fmt, mode, prio;
     void **evc;  /* the client's DecoderEvents: read at signal time */
@@ -85,7 +86,7 @@ extern O2nMovieState g_o2n_movie;
 
 /* movie.c, any thread. */
 uint64_t o2n_movie_now(void);
-void o2n_movie_post(O2nMovieDec *d, int32_t ev, uint64_t due);
+void o2n_movie_post(O2nMovieDec *d, uint32_t epoch, int32_t ev, uint64_t due);
 void o2n_movie_wake_worker(void);
 /* movie_vpx.c, launcher thread at boot. */
 bool o2n_movie_worker_start(void);

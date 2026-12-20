@@ -465,6 +465,8 @@ static void age_test(void)
         save(0);
         now += i == 0 ? 5 : i == 1 ? 30 : 31;
         fault_in(BASE);
+        assert(o2n_zram_mature(&z, BASE, now + 30, false) == (i == 2));
+        assert(o2n_zram_mature(&z, BASE, now + 30, true));
         assert(!o2n_zram_eligible(&z, BASE, now + 29));
         discard(BASE, C);
     }
@@ -478,10 +480,64 @@ static void age_test(void)
     assert(o2n_zram_eligible(&z, BASE, now + 30));
     assert(!o2n_zram_mature(&z, BASE, now + 30, false));
     assert(o2n_zram_mature(&z, BASE, now + 30, true));
-    assert(o2n_zram_mature(&z, BASE, now + 60, false));
+    assert(!o2n_zram_mature(&z, BASE, now + 89, false));
+    assert(o2n_zram_mature(&z, BASE, now + 90, false));
     discard(BASE, C);
     z.hot_backoff = false;
     z.seconds = NULL;
+    empty();
+}
+
+static uint32_t normal_restore(uint64_t a, bool fault)
+{
+    assert(!fault && !o2n_zram_card_request(&z, a));
+    assert(o2n_zram_trim_normal(&z, available));
+    assert(z.freed_chunks == 1); /* trim spends nothing; the remap itself costs one */
+    assert(o2n_gb_phys_fits(available, C));
+    return o2n_zram_restore(&z, a, now, false);
+}
+
+static void normal_card_read(void)
+{
+    static O2nZramCard card;
+    static O2nCardLink links[N];
+    o2n_zram_card_init(&z, &card, links, 1);
+    pattern(17, 0);
+    for (unsigned i = 0; i < 11; i++) {
+        save(i);
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        assert(o2n_zram_card_begin(&z, true));
+        if (!i) {
+            memcpy(card.input, card.buffer, card.bytes);
+        }
+        o2n_zram_card_finish(&z, true, o2n_zram_card_crc(card.buffer, card.bytes));
+    }
+    discard(BASE + 2 * C, 9 * C);
+    assert(!z.payload && z.chunks == 2 && z.spares == 3 && z.freed_chunks == 1);
+    assert(o2n_zram_card_request(&z, BASE));
+    O2nCardRead r;
+    assert(o2n_card_read_begin(&z, &r, 0));
+    assert(o2n_zram_card_crc(card.input, r.bytes) == r.crc);
+    o2n_card_read_finish(&z, &r, true);
+    available = O2N_GB_FAULT_RESERVE;
+    ceiling = available + 4 * O2N_ZRAM_SLAB;
+    assert(!o2n_zram_trim_normal(&z, available + C));
+    assert(!o2n_zram_trim_normal(&z, available + C - O2N_ZRAM_SLAB - 1));
+    slab_unmap_fail = true;
+    assert(!o2n_zram_trim_normal(&z, available));
+    assert(mapped == 3 && z.spares == 3 && z.freed_chunks == 1);
+    slab_unmap_fail = false;
+    assert(!o2n_zram_back(&z, &g, BASE, C, normal_restore));
+    assert(!memcmp(heap[0], expected, C));
+    assert(z.chunks == 1 && mapped == 2 && z.spares == 2 && !z.freed_chunks);
+    assert(available == O2N_GB_FAULT_RESERVE + O2N_ZRAM_SLAB);
+    available = O2N_GB_FAULT_RESERVE;
+    assert(!o2n_zram_trim_normal(&z, available));
+    save(2);
+    assert(z.spares == 1 && mapped == 2 && z.freed_chunks == 1);
+    ceiling = 0;
+    discard(BASE, 3 * C);
     empty();
 }
 
@@ -525,8 +581,145 @@ static void spill_pressure(void)
     empty();
 }
 
+#ifdef O2N_TEST_COPY_FAULT
+/* Link with -Wl,--wrap=o2n_memcpy to inject damage only into the final copy. */
+static uint64_t damage_at;
+void __real_o2n_memcpy(void *dst, const void *src, size_t n);
+void __wrap_o2n_memcpy(void *dst, const void *src, size_t n)
+{
+    __real_o2n_memcpy(dst, src, n);
+    if (damage_at && (uintptr_t)dst == damage_at && n == C) {
+        ((unsigned char *)dst)[n - 1] ^= 1;
+    }
+}
+#endif
+
+static void restore_checks(void)
+{
+    static O2nZramAudit audit;
+    O2nZramCheck c;
+    const unsigned slot = 7;
+    uint64_t a = BASE + slot * C;
+    assert(!o2n_zram_last_check(&z, a, &c));
+    z.audit = &audit;
+    pattern(23, 128);
+    uint64_t before = o2n_gb_hash(expected, C);
+    O2nRecordWatch w;
+    uint64_t pair[2];
+    memcpy(pair, expected + 0xc070, sizeof(pair));
+    assert(!o2n_zram_watch(&z, a + C - 8, 0, pair));
+    assert(o2n_zram_watch(&z, a + 0xc070, 42, pair));
+    o2n_zram_track(&z, a, 2 * C);
+    audit.hold = true;
+    assert(!o2n_zram_eligible(&z, a, now) && audit.held == 1);
+    assert(o2n_zram_eligible(&z, a + C, now));
+    audit.hold = false;
+    save(slot);
+    map_fail = true;
+    assert(back(a, false) && o2n_zram_out(&z, a));
+    assert(o2n_zram_last_check(&z, a, &c) && c.stage == O2N_CHECK_MAP && c.rc);
+    assert(audit.maps_failed == 1 && !audit.mismatches && !c.restore_id);
+    map_fail = false;
+    uint16_t bytes = pages[slot].bytes;
+    pages[slot].bytes = 1;
+    assert(back(a, true) == UINT32_MAX && o2n_zram_out(&z, a));
+    assert(o2n_zram_last_check(&z, a, &c) && c.stage == O2N_CHECK_DECODE);
+    pages[slot].bytes = bytes;
+    pages[slot].tag ^= 1;
+    assert(back(a, true) == UINT32_MAX && o2n_zram_out(&z, a));
+    assert(o2n_zram_last_check(&z, a, &c) && c.stage == O2N_CHECK_TAG);
+    pages[slot].tag ^= 1;
+    assert(!back(a, true));
+    o2n_zram_before_resume(&z, a);
+    assert(o2n_zram_last_check(&z, a + 0xc078, &c) && c.stage == O2N_CHECK_OK);
+    assert(c.fault && c.full && c.addr == a && c.save_id < c.restore_id);
+    assert(c.before == before && c.decoded == before && c.copied == before && c.resume == before);
+    assert(o2n_zram_watch_get(&z, a + 0xc070, &w) && w.source == 42 && w.valid == 31);
+    assert(w.save_id == c.save_id && w.restore_id == c.restore_id);
+    for (unsigned i = 0; i < O2N_WATCH_STAGES; i++) {
+        assert(!memcmp(w.pair[i], pair, sizeof(pair)));
+    }
+    o2n_zram_before_resume(&z, a);
+    assert(audit.count == 4 && audit.mismatches == 2);
+    assert(o2n_gb_forget(&g, a, C) == C);
+    discard(a, C);
+    assert(!o2n_zram_watch_get(&z, a + 0xc070, &w));
+    assert(o2n_zram_watch(&z, a + 0xc070, 43, pair));
+    save(slot);
+    audit.saved[slot].page_id++; /* simulate a colliding sample */
+    assert(!back(a, false));
+    heap[slot][0xc078] ^= 1;
+    o2n_zram_before_resume(&z, a);
+    assert(o2n_zram_last_check(&z, a, &c) && c.stage == O2N_CHECK_RESUME);
+    assert(!c.fault && !c.full && !c.save_id && c.decoded == c.copied && c.copied != c.resume);
+    assert(audit.incomplete == 1 && audit.mismatches == 3 && !o2n_zram_out(&z, a));
+    assert(o2n_zram_watch_get(&z, a + 0xc070, &w));
+    assert(w.pair[O2N_WATCH_COPY][1] != w.pair[O2N_WATCH_RESUME][1]);
+    assert(audit.first_bad.stage == O2N_CHECK_DECODE);
+    assert(o2n_gb_forget(&g, a, C) == C);
+    discard(a, C);
+#ifdef O2N_TEST_COPY_FAULT
+    save(slot);
+    damage_at = a;
+    assert(!back(a, false));
+    damage_at = 0;
+    o2n_zram_before_resume(&z, a);
+    assert(o2n_zram_last_check(&z, a, &c) && c.stage == O2N_CHECK_COPY);
+    assert(c.copied != c.decoded && c.copied == c.resume && !o2n_zram_out(&z, a));
+    assert(o2n_gb_forget(&g, a, C) == C);
+    discard(a, C);
+#endif
+    o2n_zram_track(&z, a, C);
+    memcpy(heap[slot], expected, C);
+    race = true;
+    assert(o2n_zram_save(&z, &g, a, now, &ops) == O2N_RECLAIM_NOT_ZERO);
+    race = false;
+    assert(o2n_zram_last_check(&z, a, &c) && c.stage == O2N_CHECK_SOURCE);
+    assert(!o2n_gb_is_out(&g, a) && !ro);
+    discard(a, C);
+    z.audit = NULL;
+    empty();
+}
+
+static void feedback(void)
+{
+    O2nZeroFeedback scan = {0};
+    o2n_zero_feedback(&scan, 1u << 20, 0);
+    assert(!scan.misses);
+    for (unsigned i = 0; i < 8; i++) {
+        o2n_zero_feedback(&scan, 508u << 20, i & 1 ? 65536 : 0);
+        unsigned shift = i < 6 ? (i + 1) / 2 : 3;
+        assert(o2n_zero_budget(&scan, 16384, false) == (16384u >> shift));
+    }
+    O2nZeroRegion region = {0};
+    assert(!o2n_zero_skip(&region, 1, 42, false));
+    o2n_own_zero_sample(&region, false, &scan);
+    assert(region.remaining == 4);
+    assert(o2n_zero_skip(&region, 2, 42, false));
+    assert(!o2n_zero_skip(&region, 2, 42, true));
+    o2n_own_zero_sample(&region, true, &scan);
+    assert(!region.remaining && !region.delay);
+    assert(scan.reduced == 7 && o2n_zero_budget(&scan, 512, true) == 512);
+    assert(!scan.misses);
+    o2n_zero_feedback(&scan, 32u << 20, 0);
+    o2n_zero_feedback(&scan, 32u << 20, 1u << 20);
+    assert(!scan.misses);
+
+    O2nPackFeedback f = {0};
+    for (unsigned k = 0; k < 3; k++) {
+        for (unsigned i = 0; i < 8; i++) {
+            unsigned age = k == 0 && i < 2 ? 5 : k == 1 && i < 4 ? 30 : 31;
+            o2n_pack_feedback(&f, 65530, age);
+        }
+        assert(!o2n_pack_throttle(&f, 1, 511u << 20));
+        assert(o2n_pack_throttle(&f, 1, 1091u << 20) == (k < 2));
+        assert(!o2n_pack_throttle(&f, 25, 1091u << 20));
+    }
+}
+
 int main(void)
 {
+    feedback();
     heap = (void *)(((uintptr_t)arena_bytes + C - 1) & ~(uintptr_t)(C - 1));
     z = (O2nZram){.base = BASE, .arena = ARENA, .pages = pages, .count = N,
                   .map = map, .unmap = unmap};
@@ -534,6 +727,7 @@ int main(void)
     g.removed = removed;
     g.materialize = materialize;
     failures();
+    restore_checks();
     ranges();
     pool_retry();
     reject_test();
@@ -598,6 +792,7 @@ int main(void)
         empty();
     }
     spill_pressure();
+    normal_card_read();
     puts("zram: 20480 stress cycles, rollback, pins, partial unmap, cooldown and card pressure passed");
     return 0;
 }

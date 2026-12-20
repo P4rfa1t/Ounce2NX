@@ -12,11 +12,11 @@ Paths are the card's, from its root (/switch/ounce2nx/...). Every way lists,
 reads and writes the same. A file is written to <name>.part, checked, and
 then replaces <name>; one that is already there with the same bytes is left
 alone. The checks: size plus SHA-256 of sampled 1 MiB ranges (FTP and a
-mounted card), size only over MTP (its app serves whole files only); full=True
-compares the SHA-256 of the whole file (over MTP by reading it back into a
-temporary file). Only FTP resumes a .part that a stopped copy left. Over gio,
-a file whose name starts with '-' is written in place and then checked
-(gio rename reads such a name as an option).
+mounted card); MTP reads the whole file back for SHA-256. full=True compares
+the SHA-256 of the whole file on every backend. Only FTP resumes a .part that
+a stopped copy left. Over gio, a file whose name starts with '-' can be
+created in place but cannot be safely replaced (gio rename treats its name as
+an option).
 """
 import hashlib
 import json
@@ -157,10 +157,33 @@ class Card:
     def rename(self, src, dst):
         raise NotImplementedError
 
-    def promote(self, src, dst):
+    def recover_promotion(self, dst):
+        backup = dst + ".o2n-backup"
+        if self.size(backup) is None:
+            return
         if self.size(dst) is not None:
-            self.remove(dst)
-        self.rename(src, dst)
+            raise CardError("both %s and its recovery copy %s exist; resolve them before "
+                            "retrying" % (dst, backup))
+        self.rename(backup, dst)
+
+    def promote(self, src, dst):
+        backup = dst + ".o2n-backup"
+        self.recover_promotion(dst)
+        had_old = self.size(dst) is not None
+        if had_old:
+            self.rename(dst, backup)
+        try:
+            self.rename(src, dst)
+        except Exception:
+            if had_old:
+                try:
+                    self.recover_promotion(dst)
+                except Exception:
+                    pass  # Keep the backup for recovery after reconnecting.
+            raise
+        if had_old and not self.remove(backup):
+            raise CardError("published %s but could not remove recovery copy %s" %
+                            (dst, backup))
 
     def send(self, local, base, size, part, progress):
         """size bytes of local from base into the file part."""
@@ -199,6 +222,7 @@ class Card:
         path.part, checked; nothing when path holds them already. Returns the
         size."""
         path = owned(path)
+        self.recover_promotion(path)
         size = os.path.getsize(local) - base if size is None else size
         check = self.checks[1 if full else 0]
         if self.same(local, base, size, path, full):
@@ -211,6 +235,8 @@ class Card:
             return size
         self.mkdirs(posixpath.dirname(path))
         part = self.part_of(path)
+        if part == path and self.size(path) is not None:
+            raise CardError("cannot safely replace %s through gio; use another card backend" % path)
         t0 = time.time()
         have = self.send(local, base, size, part,
                          Progress(posixpath.basename(path), size, done_before,
@@ -575,7 +601,7 @@ def mtp_card():
 
 
 class MtpCard(Card):
-    checks = ("size", "sha256")
+    checks = ("sha256", "sha256")
 
     def room(self, size, what):
         free = shutil.disk_usage(self.tmpdir).free
@@ -585,8 +611,6 @@ class MtpCard(Card):
                                                  size / (1 << 30), what))
 
     def holds(self, local, base, size, path, full):
-        if not full:
-            return True
         self.room(size, "reading %s back" % posixpath.basename(path))
         with tempfile.TemporaryDirectory(prefix="o2n-readback-", dir=self.tmpdir,
                                          ignore_cleanup_errors=True) as d:

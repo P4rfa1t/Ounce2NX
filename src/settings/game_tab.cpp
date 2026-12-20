@@ -115,6 +115,7 @@ class GameTab : public Page
             o2n_config_prune_options(&cfg, gi);
         }
         nrows = g.hasInfo ? o2n_option_rows(gi, rows, O2N_OPTION_MAX) : 0;
+        saved = cfg;
         build(g);
         refreshAll();
     }
@@ -154,7 +155,7 @@ class GameTab : public Page
     brls::View* versionCell = nullptr;
     brls::View* removeFiles = nullptr;
     std::string path;
-    O2nConfig cfg;
+    O2nConfig cfg, saved;
     const O2nGameInfo* gi;
     const O2nGameInfo* giLoaded = nullptr; // gi when its game.ini loaded
     O2nOptionRow rows[O2N_OPTION_MAX];
@@ -171,7 +172,18 @@ class GameTab : public Page
 
     void save()
     {
-        if (!o2n_config_save(&cfg, path.c_str())) {
+        if (o2n_config_save(&cfg, path.c_str())) {
+            saved = cfg;
+        } else {
+            if (!o2n_config_load(&cfg, path.c_str())) {
+                cfg = saved;
+            } else {
+                if (giLoaded) {
+                    o2n_config_game_defaults(&cfg, giLoaded);
+                    o2n_config_prune_options(&cfg, giLoaded);
+                }
+                saved = cfg;
+            }
             alert(tr("o2n/game/save_failed"), trf("o2n/system/write_failed", path));
         }
         refreshAll();
@@ -827,6 +839,7 @@ class GameTab : public Page
                         alert(tr("o2n/game/reset_failed"), trf("o2n/game/reset_delete_failed", path));
                         return;
                     }
+                    saved = cfg;
                     refreshAll();
                     toast(tr("o2n/game/reset_done"));
                 },

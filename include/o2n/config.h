@@ -17,6 +17,7 @@
 #include "o2n/patch.h"
 #include "o2n/peek.h"
 #include "o2n/pgate.h"
+#include "o2n/record_trace.h"
 #include "o2n/upscale.h"
 
 #define O2N_PATH_MAX 512
@@ -60,6 +61,7 @@
 #define O2N_DRAWDUMP_FILE O2N_SD_ROOT "/drawdump.txt"
 #define O2N_SETTINGS_NAME "settings.ini"
 #define O2N_SETTINGS_EXT_NAME "settings.ext.ini"
+#define O2N_SETTINGS_PENDING_SUFFIX ".o2n-pending"
 #define O2N_GAME_INFO_NAME "game.ini"
 /* In a game's folder: the shaders earlier boots loaded (nvn_dk.c). */
 #define O2N_WARM_NAME "shaders-warm.txt"
@@ -198,7 +200,7 @@ void o2n_config_defaults(O2nConfig *cfg);
 bool o2n_config_ext_path(const char *path, char *out, size_t cap);
 /* Missing files give defaults. An unmarked primary can recover fork settings. */
 bool o2n_config_load(O2nConfig *cfg, const char *path);
-/* Both files are replaced individually. False if either write failed. */
+/* Publish both files together. Retry interrupted rollback before load, save or reset. */
 bool o2n_config_save(const O2nConfig *cfg, const char *path);
 /* Sets the player's choice for option `name` (adds it if new; false when the
    table is full or the name is invalid). */
@@ -393,7 +395,7 @@ enum { O2N_TS_NS = 0, O2N_TS_RAW = 1 };
    game, with the same bindings, built into the pack (or the fix pack) under
    its own key. Which shaders and what replaces them are per game (the
    profile); the mechanism is not. */
-#define O2N_SHADER_SWAP_MAX 384
+#define O2N_SHADER_SWAP_MAX 400
 typedef struct {
     uint64_t from, to;
     uint8_t option; /* index into option + 1; 0: always */
@@ -461,6 +463,11 @@ typedef struct {
     uint32_t memory_budget_bad_line;
     bool gpu_cold;          /* opt in to cold texture backing reclaim */
     bool memory_pack_early; /* start packing below 2048 MiB */
+    uint32_t memory_pack_card_piece_kib;
+    uint32_t log_write_ms, log_sync_ms, log_bad_line;
+    uint32_t queue_scratch_kib;
+    uint8_t shader_code_ahead;
+    bool shader_code_small;
     uint32_t memory_pack_card_mib;   /* 0..1024, zero disables SD spill */
     uint32_t memory_pack_card_below; /* 0..512 MiB, default 128 */
     uint32_t memory_reserve_mib; /* 0..256, held only after the first frame */
@@ -922,6 +929,8 @@ typedef struct {
     O2nPatch probe[O2N_PROBE_SLOTS]; /* the boot appends the present gate */
     uint32_t probe_count;
     uint32_t probe_bad_line;
+    O2nRecordTrace record_trace;
+    uint32_t record_trace_bad_line;
     /* present_gate = <module>+0x<offset> 0x<word there> w<n> [max<k>] [note]:
        the instruction that stores the game's decision whether this frame is
        shown, from register w<n>, w0..w15 (o2n/pgate.h). The runtime sets that

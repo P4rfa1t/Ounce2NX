@@ -89,7 +89,17 @@ typedef struct {
     int (*all_zero)(const void *p, size_t n);
 } O2nGbOps;
 
-/* Publish a validated read-only span with rollback on unmap failure. */
+/* Serialize physical reclaim with fault and explicit remaps. Try only,
+   before acquiring pause. Lazy-heap-only work needs no physical owner. */
+static inline bool o2n_gb_try_reclaim(uint64_t *owner)
+{
+    uint64_t none = 0;
+    return __atomic_compare_exchange_n(owner, &none, UINT64_MAX, false,
+                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+/* Publish a validated read-only span with rollback on unmap failure.
+   Hold the physical owner across setting the bits and unmapping. */
 O2nReclaimResult o2n_gb_publish(O2nGiveback *g, uint64_t addr, uint64_t size,
                                 const O2nReclaimOps *ops);
 
@@ -98,7 +108,8 @@ enum {
     O2N_GB_DEFER = 1, O2N_GB_GIVE, O2N_GB_DROP, O2N_GB_ZERO,
     O2N_GB_COMPRESS, O2N_GB_RESTORE, O2N_GB_REMAP
 };
-void o2n_gb_event(uint64_t addr, uint64_t size, unsigned kind);
+/* Return the same sequence number used by the chunk history ring. */
+uint32_t o2n_gb_event(uint64_t addr, uint64_t size, unsigned kind);
 unsigned o2n_gb_history(uint64_t addr, uint8_t *events, unsigned cap);
 
 size_t o2n_gb_words(uint64_t size);

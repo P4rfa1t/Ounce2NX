@@ -40,6 +40,7 @@ Environment (tests): O2N_GITHUB_API (default https://api.github.com) and
 O2N_GITHUB_CODELOAD (default https://codeload.github.com).
 """
 
+import contextlib
 import hashlib
 import http.client
 import json
@@ -343,6 +344,7 @@ def cmd_toolkit(args):
     if len(args) != 1:
         raise Failure("usage", "usage: toolkit <checkout>")
     checkout = os.path.abspath(os.path.expanduser(args[0]))
+    recover_toolkit(checkout)
     src = read_source(checkout)
     owner, name = check_repo_name("%s/%s" % (src["owner"], src["repo"]))
     try:
@@ -383,6 +385,158 @@ def cmd_toolkit(args):
     return {"installed": files, "commit": src["commit"], "ref": src["ref"]}
 
 
+TOOLKIT_JOURNAL = ".o2n-toolkit-transaction"
+
+
+@contextlib.contextmanager
+def toolkit_lock(checkout):
+    lock = open(os.path.join(checkout, ".o2n-toolkit.lock"), "a+b")
+    acquired = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0, os.SEEK_END)
+            if not lock.tell():
+                lock.write(b"0")
+                lock.flush()
+            while True:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            acquired = True
+        yield
+    finally:
+        if acquired:
+            if os.name == "nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        lock.close()
+
+
+def toolkit_destination(checkout, name):
+    parts = safe_name(name)
+    if (not parts or "/".join(parts) != name or any(":" in part for part in parts) or
+            not (name.startswith(TOOLKIT_DIRS) or name == TOOLKIT_FILE.replace(os.sep, "/"))):
+        raise Failure("bad_toolkit", "Invalid toolkit destination: %s" % name)
+    parent = checkout
+    for part in parts[:-1]:
+        parent = os.path.join(parent, part)
+        if os.path.islink(parent) or getattr(os.path, "isjunction", lambda p: False)(parent):
+            raise Failure("bad_toolkit", "Refusing to update a linked directory: %s" % parent)
+    return os.path.join(parent, parts[-1])
+
+
+def _recover_toolkit(checkout):
+    journal = os.path.join(checkout, TOOLKIT_JOURNAL)
+    if not os.path.isdir(journal):
+        return
+    with open(os.path.join(journal, "state.json"), encoding="utf-8") as f:
+        entries = json.load(f)
+    # Validate the entire recovery set before changing even the first file.
+    if not isinstance(entries, list) or not entries or os.path.islink(journal):
+        raise Failure("bad_toolkit", "Invalid toolkit recovery journal.")
+    for index, entry in enumerate(entries):
+        if (not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or
+                entry.get("kind") not in ("missing", "file", "link")):
+            raise Failure("bad_toolkit", "Invalid toolkit recovery entry.")
+        toolkit_destination(checkout, entry["name"])
+        if entry["kind"] == "file":
+            saved = os.path.join(journal, str(index))
+            if os.path.islink(saved) or file_sha256(saved) != entry.get("sha256"):
+                raise Failure("bad_toolkit", "Toolkit recovery copy damaged: %s" % entry["name"])
+    for index, entry in enumerate(entries):
+        dst = toolkit_destination(checkout, entry["name"])
+        kind = entry["kind"]
+        if kind == "missing":
+            if os.path.lexists(dst):
+                os.unlink(dst)
+            continue
+        if kind == "link":
+            if os.path.islink(dst) and os.readlink(dst) == entry["target"]:
+                continue
+        elif (os.path.isfile(dst) and not os.path.islink(dst) and
+              stat.S_IMODE(os.stat(dst).st_mode) == entry["mode"] and
+              file_sha256(dst) == entry["sha256"]):
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        fd, temp = tempfile.mkstemp(prefix=".o2n-restore-", dir=os.path.dirname(dst))
+        os.close(fd)
+        try:
+            if kind == "link":
+                os.unlink(temp)
+                os.symlink(entry["target"], temp)
+            else:
+                shutil.copy2(os.path.join(journal, str(index)), temp)
+            os.replace(temp, dst)
+        finally:
+            if os.path.lexists(temp):
+                os.unlink(temp)
+    retired = tempfile.mkdtemp(prefix=".o2n-toolkit-retired-", dir=checkout)
+    os.rmdir(retired)
+    os.replace(journal, retired)
+    shutil.rmtree(retired, ignore_errors=True)
+
+
+def recover_toolkit(checkout):
+    """Restore an interrupted toolkit transaction before using the checkout."""
+    with toolkit_lock(checkout):
+        _recover_toolkit(checkout)
+
+
+def _publish_toolkit(checkout, tree, files, record, work):
+    record_path = os.path.join(work, "toolkit.json")
+    with open(record_path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(record, f, indent=1)
+    with open(record_path, encoding="utf-8") as f:
+        if json.load(f) != record:
+            raise OSError("staged toolkit record failed verification")
+    names = sorted(files) + [TOOLKIT_FILE.replace(os.sep, "/")]
+    sources = [os.path.join(tree, *n.split("/")) for n in sorted(files)] + [record_path]
+    with toolkit_lock(checkout):
+        _recover_toolkit(checkout)
+        backup = os.path.join(work, "backup")
+        os.mkdir(backup)
+        entries = []
+        for index, name in enumerate(names):
+            dst = toolkit_destination(checkout, name)
+            if os.path.islink(dst):
+                entries.append({"name": name, "kind": "link", "target": os.readlink(dst)})
+            elif os.path.isfile(dst):
+                saved = os.path.join(backup, str(index))
+                shutil.copy2(dst, saved)
+                digest = file_sha256(saved)
+                if digest != file_sha256(dst):
+                    raise OSError("toolkit backup failed verification: %s" % dst)
+                entries.append({"name": name, "kind": "file", "sha256": digest,
+                                "mode": stat.S_IMODE(os.stat(saved).st_mode)})
+            elif os.path.lexists(dst):
+                raise Failure("exists", "%s is not a regular file." % dst)
+            else:
+                entries.append({"name": name, "kind": "missing"})
+        with open(os.path.join(backup, "state.json"), "w", encoding="utf-8") as f:
+            json.dump(entries, f)
+        journal = os.path.join(checkout, TOOLKIT_JOURNAL)
+        os.replace(backup, journal)
+        try:
+            for name, source in zip(names, sources):
+                dst = toolkit_destination(checkout, name)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                os.replace(source, dst)
+            os.replace(journal, os.path.join(work, "committed"))
+        except BaseException:
+            _recover_toolkit(checkout)
+            raise
+
+
 def install_toolkit(archive, want, digest, checkout, src, work):
     """Checks the toolkit archive against its manifest and the checkout's
     commit, and puts its files into the checkout; their names."""
@@ -421,20 +575,9 @@ def install_toolkit(archive, want, digest, checkout, src, work):
     for n, h in files.items():
         if file_sha256(os.path.join(tree, *n.split("/"))) != h:
             raise Failure("hash_mismatch", "%s in %s does not match its manifest." % (n, want))
-    # Into place, file by file (a checkout has its own files beside them).
-    for n in sorted(files):
-        dst = os.path.join(checkout, *n.split("/"))
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if os.path.isdir(dst) and not os.path.islink(dst):
-            raise Failure("exists", "%s is a folder." % dst)
-        os.replace(os.path.join(tree, *n.split("/")), dst)
     record = dict(manifest, asset=want, asset_sha256=digest, ref=src["ref"],
                   installed=time.strftime("%Y-%m-%dT%H:%M:%S"))
-    tk = os.path.join(checkout, TOOLKIT_FILE)
-    os.makedirs(os.path.dirname(tk), exist_ok=True)
-    with open(tk + ".tmp", "w") as f:
-        json.dump(record, f, indent=1)
-    os.replace(tk + ".tmp", tk)
+    _publish_toolkit(checkout, tree, files, record, work)
     return sorted(files)
 
 
@@ -503,21 +646,20 @@ def cmd_bundled(args):
 
 
 def toolkit_installed(target, sha, digest):
-    try:
-        with open(os.path.join(target, TOOLKIT_FILE), encoding="utf-8") as f:
-            tk = json.load(f)
-    except (OSError, ValueError):
-        return False
-    if not isinstance(tk, dict) or tk.get("commit") != sha or tk.get("asset_sha256") != digest:
-        return False
-    files = tk.get("files")
-    if not isinstance(files, dict):
-        return False
-    try:
-        return all(os.path.isfile(os.path.join(target, *safe_name(name)))
-                   for name in set(files) | set(TOOLKIT_CRITICAL))
-    except Failure:
-        return False
+    with toolkit_lock(target):
+        _recover_toolkit(target)
+        try:
+            with open(os.path.join(target, TOOLKIT_FILE), encoding="utf-8") as f:
+                tk = json.load(f)
+            if not isinstance(tk, dict) or tk.get("commit") != sha or tk.get("asset_sha256") != digest:
+                return False
+            files = tk.get("files")
+            if not isinstance(files, dict) or not set(TOOLKIT_CRITICAL).issubset(files):
+                return False
+            return all(file_sha256(os.path.join(target, *safe_name(name))) == digest
+                       for name, digest in files.items())
+        except (OSError, ValueError, Failure):
+            return False
 
 
 def install_python(payload, parent, name):

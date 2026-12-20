@@ -1,6 +1,7 @@
 #pragma once
 
 #include "o2n/commit.h"
+#include "o2n/commit_boot.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -46,4 +47,20 @@ static inline bool o2n_restore_refill(unsigned held, uint64_t free_bytes, bool u
 static inline bool o2n_restore_take(unsigned held, uint32_t rc)
 {
     return held && o2n_commit_rc_waits(rc);
+}
+
+/* Store allocations are charged before any rollback. A failed unmap
+   quarantines the run until process exit: keep both its bits and charge.
+   Reserve pages have a permanent mapping, but only active copies count. */
+static inline void o2n_store_release(uint64_t *bits, uint64_t *charged, uint64_t *quarantined,
+                                     uint64_t store, uint32_t reserve, uint32_t p, uint32_t n)
+{
+    if (p < reserve && o2n_commit_svc_unmap(store + (uint64_t)p * 4096, (uint64_t)n * 4096)) {
+        __atomic_add_fetch(quarantined, n, __ATOMIC_RELAXED);
+        return;
+    }
+    for (uint32_t k = 0; k < n; k++) {
+        __atomic_fetch_and(&bits[(p + k) / 64], ~(1ull << ((p + k) % 64)), __ATOMIC_ACQ_REL);
+    }
+    __atomic_sub_fetch(charged, n, __ATOMIC_RELAXED);
 }

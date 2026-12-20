@@ -237,11 +237,9 @@ uint32_t o2n_rewrite_inplace(uint32_t i)
         return ((i >> 21) & 1 ? 0xD63F0000u : 0xD61F0000u) | (rn << 5);
     }
     if ((i & 0xFFE0FC00u) == 0x9AC03000u) {
-        /* PACGA's code is data the SDK stores beside saved registers
-           (setjmp, fiber contexts) and compares with a code made again from
-           the same registers later. Every code zero keeps each such pair
-           equal. */
-        return 0xD2800000u | (i & 31);
+        /* XZR discards the result and PACGA has no flag effects. Live
+           destinations require the authenticated trampoline in apply. */
+        return (i & 31) == REG_ZR ? A64_NOP : i;
     }
     if (is_lse_amo(i)) { /* LDAPR{,B,H} -> LDAR{,B,H} */
         unsigned sz = i >> 30, rn = (i >> 5) & 31, rt = i & 31;

@@ -143,21 +143,23 @@ class TextureSizeTests(TemporaryTreeTests):
 
 
 class ShaderSwapTests(TemporaryTreeTests):
-    def test_game_ini_accepts_384_swaps_and_rejects_385(self):
+    def test_game_ini_swap_boundary(self):
         profile = self.root / "profile.ini"
         profile.write_text("name = Test game\nfolder = test-game\ntitle_id = 1\n",
                            encoding="utf-8")
         patches = self.root / "patches"
         patches.mkdir()
         swap_file = patches / "shadow.ini"
-        swaps = [f"shader_swap = {i:016x} {i + 384:016x}" for i in range(1, 386)]
         sdftp = o2n_engine.script("sdftp", "sdftp.py")
+        limit = sdftp.SHADER_SWAP_MAX
+        self.assertEqual(limit, 400)
+        swaps = [f"shader_swap = {i:016x} {i + limit:016x}" for i in range(1, limit + 2)]
 
-        swap_file.write_text("\n".join(swaps[:384]) + "\n", encoding="utf-8")
+        swap_file.write_text("\n".join(swaps[:limit]) + "\n", encoding="utf-8")
         with redirect_stdout(StringIO()):
             _, game_ini = sdftp.ini_text(str(profile))
         self.assertEqual([line.decode() for line in game_ini.splitlines()
-                          if line.startswith(b"shader_swap = ")], swaps[:384])
+                          if line.startswith(b"shader_swap = ")], swaps[:limit])
 
         swap_file.write_text("\n".join(swaps) + "\n", encoding="utf-8")
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()), \

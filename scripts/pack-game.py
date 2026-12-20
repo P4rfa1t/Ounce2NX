@@ -30,16 +30,22 @@ Profile keys:
   module_id        <module> <hex>, one line per module the words are made
                    for: 'pack' refuses a dump with another build of it
   author           shown on the home screen (default: Ounce2NX)
-  display_version  shown in the title's details (default: the runtime version)
+  display_version  shown in the title's details, at most three numbers such
+                   as 1.2.3 (default: the runtime version's first three)
   icon             256x256 JPEG for the home screen (optional; local.ini)
   save_size        account save data size in bytes (default: nacptool's,
                    0x3e00000); the console creates the save once, at the
                    game's first EnsureSaveData, with the sizes of that time
   save_journal_size  its journal size in bytes, the most one commit may
                    write (default: nacptool's, 0x180000)
+  save_size_max, save_journal_size_max
+                   the most the game may grow the two to with
+                   nn::fs::ExtendSaveData (default: 4 GiB and 2 GiB, never
+                   less than the sizes above)
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -50,6 +56,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -125,7 +132,7 @@ def read_profile(path):
     except ValueError:
         die("title_id is not a number: %r" % prof["title_id"])
     prof["version"] = int(prof.get("version", "0") or "0", 0)
-    for k in ("save_size", "save_journal_size"):
+    for k in SAVE_KEYS:
         if prof.get(k):
             try:
                 prof[k] = int(prof[k], 0)
@@ -147,6 +154,17 @@ NACP_ADDON_BASE = 0x3070
 NACP_SAVE_OWNER = 0x3078
 NACP_USER_SAVE = 0x3080
 NACP_USER_JOURNAL = 0x3088
+NACP_USER_SAVE_MAX = 0x3148
+NACP_USER_JOURNAL_MAX = 0x3150
+# Profile key -> NACP field. Each is a positive multiple of 0x4000 when set.
+SAVE_FIELDS = (("save_size", NACP_USER_SAVE), ("save_journal_size", NACP_USER_JOURNAL),
+               ("save_size_max", NACP_USER_SAVE_MAX),
+               ("save_journal_size_max", NACP_USER_JOURNAL_MAX))
+SAVE_KEYS = tuple(k for k, _ in SAVE_FIELDS)
+# The most a save and its journal may grow to when the profile names no
+# limit: room for any game that grows its save as it fills.
+SAVE_SIZE_MAX = 4 << 30
+SAVE_JOURNAL_SIZE_MAX = 2 << 30
 
 
 def fix_nacp(path, tid, prof):
@@ -192,15 +210,20 @@ def fix_nacp(path, tid, prof):
             start = i * NACP_LANG_ENTRY_SIZE
             nacp[start:start + 0x200] = title.ljust(0x200, b"\0")
     struct.pack_into("<I", nacp, NACP_SUPPORTED_LANG, NACP_ALL_LANGUAGES)
-    if prof.get("save_size"):
-        struct.pack_into("<q", nacp, NACP_USER_SAVE, prof["save_size"])
-    if prof.get("save_journal_size"):
-        struct.pack_into("<q", nacp, NACP_USER_JOURNAL, prof["save_journal_size"])
+    field = dict(SAVE_FIELDS)
+    for key, off in SAVE_FIELDS:
+        if prof.get(key):
+            struct.pack_into("<q", nacp, off, prof[key])
+    for key, default in (("save_size", SAVE_SIZE_MAX), ("save_journal_size", SAVE_JOURNAL_SIZE_MAX)):
+        size = struct.unpack_from("<q", nacp, field[key])[0]
+        top = prof.get(key + "_max") or max(default, size)
+        if top < size:
+            die("%s_max 0x%x is less than %s 0x%x" % (key, top, key, size))
+        struct.pack_into("<q", nacp, field[key + "_max"], top)
     nacp[NACP_VIDEO_CAPTURE] = 1
     with open(path, "wb") as f:
         f.write(nacp)
-    return (struct.unpack_from("<q", nacp, NACP_USER_SAVE)[0],
-            struct.unpack_from("<q", nacp, NACP_USER_JOURNAL)[0])
+    return tuple(struct.unpack_from("<q", nacp, off)[0] for _, off in SAVE_FIELDS)
 
 
 def game_program_id(exefs):
@@ -258,6 +281,29 @@ def runtime_version():
 def version_from_exefs(exefs):
     m = re.search(r"(?:^|[/\\])updates[/\\](\d+)[/\\]exefs[/\\]*$", exefs or "")
     return int(m.group(1)) if m else 0
+
+
+DISPLAY_VERSION_RE = re.compile(r"\d+(?:\.\d+){0,2}")
+
+
+def display_version(prof):
+    """The NACP display version: the profile's display_version, else the
+    first three numbers of the runtime version (0.1.6.2 gives 0.1.6).
+
+    A game reads it with nn::oe::GetDisplayVersion. Switch titles give it
+    three numbers, and a game may count on that: Donkey Kong Bananza splits
+    it at every character that is not a digit into three fixed buffers for
+    the version text of its menu, so a digit after a third separator writes
+    past them and crashes the game. The NACP field holds 16 bytes and the
+    game reads all of them, so the text also needs a terminating zero."""
+    v = prof.get("display_version")
+    if v:
+        if not DISPLAY_VERSION_RE.fullmatch(v) or len(v) > 15:
+            die("display_version %s: give at most three numbers with dots between them and "
+                "at most 15 characters, such as 1.2.3 (a game may read only three numbers)" % v)
+        return v
+    m = DISPLAY_VERSION_RE.match(runtime_version())
+    return m.group(0)[:15] if m else "0.0.0"
 
 
 def cmd_new(args):
@@ -405,15 +451,151 @@ def hbp_keyset(keys, tmp):
 def sha256_of(path):
     """A file's SHA-256 (hex), or "unreadable"."""
     try:
+        digest = hashlib.sha256()
         with open(path, "rb") as f:
-            return hashlib.sha256(f.read()).hexdigest()
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
     except OSError:
         return "unreadable"
+
+
+@contextlib.contextmanager
+def publication_lock(dest):
+    """Serialize publishers and readers across processes on Windows and Unix."""
+    lock = open(dest + ".lock", "a+b")
+    acquired = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0, os.SEEK_END)
+            if lock.tell() == 0:
+                lock.write(b"0")
+                lock.flush()
+            while True:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        acquired = True
+        yield
+    finally:
+        if acquired and os.name == "nt":
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        elif acquired:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        lock.close()
+
+
+def recover_publication(dest):
+    """Restore the previous pair after an interrupted publication, under lock."""
+    journal = dest + ".publication"
+    if not os.path.isdir(journal):
+        return
+    with open(os.path.join(journal, "state.json"), encoding="utf-8") as f:
+        state = json.load(f)
+    if not isinstance(state, list) or len(state) != 2 or any(type(x) is not bool for x in state):
+        raise OSError("invalid NSP recovery journal")
+    for index, target in enumerate((dest, dest + ".json")):
+        if state[index]:
+            # Keep the backup intact so recovery itself can be interrupted.
+            fd, tmp = tempfile.mkstemp(prefix=".o2n-restore-", dir=os.path.dirname(dest))
+            os.close(fd)
+            try:
+                shutil.copyfile(os.path.join(journal, str(index)), tmp)
+                os.replace(tmp, target)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        elif os.path.exists(target):
+            os.unlink(target)
+    retired = tempfile.mkdtemp(prefix=".o2n-retired-", dir=os.path.dirname(dest))
+    os.rmdir(retired)
+    os.replace(journal, retired)
+    shutil.rmtree(retired, ignore_errors=True)
+
+
+def publish_nsp(source, dest, record):
+    """Stage and verify the NSP, then publish a recoverable pair."""
+    directory = os.path.dirname(dest)
+    with tempfile.TemporaryDirectory(prefix=".o2n-publish-", dir=directory) as stage:
+        staged = os.path.join(stage, "title.nsp")
+        shutil.copyfile(source, staged)
+        digest = sha256_of(source)
+        if digest == "unreadable" or sha256_of(staged) != digest or not os.path.getsize(staged):
+            raise OSError("staged NSP failed verification")
+        record = dict(record, nsp_sha256=digest)
+        meta = os.path.join(stage, "title.json")
+        with open(meta, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(record, f)
+        with open(meta, encoding="utf-8") as f:
+            if json.load(f) != record:
+                raise OSError("staged metadata failed verification")
+        with publication_lock(dest):
+            recover_publication(dest)
+            journal = dest + ".publication"
+            backup = os.path.join(stage, "backup")
+            os.mkdir(backup)
+            present = []
+            for index, target in enumerate((dest, dest + ".json")):
+                exists = os.path.exists(target)
+                present.append(exists)
+                if exists:
+                    shutil.copyfile(target, os.path.join(backup, str(index)))
+            with open(os.path.join(backup, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(present, f)
+            os.replace(backup, journal)
+            try:
+                os.replace(staged, dest)
+                os.replace(meta, dest + ".json")
+                os.replace(journal, os.path.join(stage, "committed"))
+            except BaseException:
+                recover_publication(dest)
+                raise
+
+
+def validated_nsp_record(dest):
+    """Return metadata only when it belongs to the current NSP."""
+    with publication_lock(dest):
+        recover_publication(dest)
+        try:
+            with open(dest + ".json", encoding="utf-8") as f:
+                record = json.load(f)
+            if (not isinstance(record, dict) or
+                    not re.fullmatch(r"[0-9a-f]{64}", str(record.get("nsp_sha256", ""))) or
+                    sha256_of(dest) != record["nsp_sha256"]):
+                return None
+            return record
+        except (OSError, ValueError):
+            return None
 
 
 def icon_stamp(path):
     """What <name>.nsp.json records of the icon: its SHA-256, or None."""
     return sha256_of(path) if path else None
+
+
+def wrapper_inputs(prof):
+    """Fingerprint the effective inputs used to construct the wrapper."""
+    fix = os.environ.get("O2N_WRAPPER_SHADER_FIX")
+    template = os.path.join(REPO, "config", "game.npdm.json")
+    fields = {k: prof.get(k) for k in ("name", "folder", "title_id", "author",
+                                         "display_version", "save_size",
+                                         "save_journal_size", "save_size_max", "save_journal_size_max", "gpu_mapped_buffers")}
+    fields["author"] = prof.get("author") or "Ounce2NX"
+    fields["display_version"] = prof.get("display_version") or runtime_version()
+    fields["gpu_mapped_buffers"] = prof.get("gpu_mapped_buffers") == "on"
+    fields["localized_names"] = {k: v for k, v in prof.items() if k.startswith("name.")}
+    fields["template"] = sha256_of(template)
+    fields["pack_script"] = sha256_of(__file__)
+    fields["shader_fix"] = sha256_of(fix) if fix else None
+    return fields
 
 
 def check_runtime_uam(nso):
@@ -458,8 +640,15 @@ def cmd_pack(args):
     dest = o2n_profile.nsp_path(REPO, prof["name"], prof["folder"])
     out_root = os.path.dirname(dest)
     os.makedirs(out_root, exist_ok=True)
-    work = os.path.join(out_root, "work-" + prof["folder"])
-    shutil.rmtree(work, ignore_errors=True)
+    work = tempfile.mkdtemp(prefix="work-" + prof["folder"] + "-", dir=out_root)
+    try:
+        _pack_in_work(prof, tid, nso, npdmtool, nacptool, hac, keys, dest, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _pack_in_work(prof, tid, nso, npdmtool, nacptool, hac, keys, dest, work):
+    inputs = wrapper_inputs(prof)
     for d in ("exefs", "control", "nsp", "tmp", "nca", "backup"):
         os.makedirs(os.path.join(work, d))
 
@@ -475,11 +664,12 @@ def cmd_pack(args):
     runtime = sha256_of(os.path.join(work, "exefs", "main"))  # the copy it holds
 
     author = prof.get("author") or "Ounce2NX"
-    dver = prof.get("display_version") or runtime_version()
+    dver = display_version(prof)
     nacp = os.path.join(work, "control", "control.nacp")
     run([nacptool, "--create", prof["name"], author, dver, nacp, "--titleid=%016x" % tid])
-    save, journal = fix_nacp(nacp, tid, prof)
-    print("pack-game: account save data 0x%x bytes, journal 0x%x" % (save, journal))
+    save, journal, save_max, journal_max = fix_nacp(nacp, tid, prof)
+    print("pack-game: account save data 0x%x bytes, journal 0x%x; the game may grow them "
+          "to 0x%x and 0x%x" % (save, journal, save_max, journal_max))
     icon = prof.get("icon")
     if icon:
         if not os.path.isfile(icon):
@@ -522,12 +712,10 @@ def cmd_pack(args):
         die("hacbrewpack produced %d NSPs" % len(made))
     if ("%016x" % tid) not in made[0].lower():
         die("hacbrewpack named its NSP %s, not after title %016x" % (made[0], tid))
-    shutil.copyfile(os.path.join(work, "nsp", made[0]), dest)
-    # The icon and runtime it holds, so that a changed one shows as needing a
-    # rebuild.
-    with open(dest + ".json", "w", encoding="utf-8", newline="\n") as f:
-        json.dump({"icon": icon_stamp(icon), "runtime": runtime}, f)
-    shutil.rmtree(work, ignore_errors=True)
+    if inputs != wrapper_inputs(prof):
+        die("wrapper inputs changed during the build; build it again")
+    publish_nsp(os.path.join(work, "nsp", made[0]), dest,
+                {"icon": icon_stamp(icon), "runtime": runtime, "inputs": inputs})
     print("pack-game: %s" % dest)
 
 

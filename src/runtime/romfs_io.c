@@ -1,3 +1,4 @@
+#include "o2n/cardq.h"
 /* RomFS reads on game threads (GAME_THREAD_OBJS: -mgeneral-regs-only, no
    libnx or libc state). See o2n/romfs_io.h. */
 
@@ -100,17 +101,24 @@ static O2nRomfsWindow o2n_romfs_window(O2nRomfsStreams *a, uint64_t key, uint64_
             continue;
         }
         if (off >= s->start && off - s->start < s->valid) {
-            match = i;
-            w.skip = (uint32_t)(off - s->start);
-            w.cached = s->valid - w.skip;
-            if (w.cached > size) {
-                w.cached = (uint32_t)size;
+            /* Interleaved streams can overlap. Prefer a full hit over
+               refilling the short tail of the first matching window. */
+            uint32_t skip = (uint32_t)(off - s->start);
+            uint32_t cached = s->valid - skip;
+            if (cached > w.cached) {
+                match = i;
+                w.skip = skip;
+                w.cached = cached;
+                if (cached >= size) {
+                    w.cached = (uint32_t)size;
+                    break;
+                }
             }
-            break;
+            continue;
         }
         /* Permit a wider stride only after a confirmed forward stream. */
         uint64_t limit = s->forward >= 2 ? 65536 : O2N_RA_GAP;
-        if (off >= s->next && off - s->next <= limit && off - s->next < gap) {
+        if (!w.cached && off >= s->next && off - s->next <= limit && off - s->next < gap) {
             gap = off - s->next;
             match = i;
         }
@@ -1180,15 +1188,17 @@ uint32_t o2n_romfs_io_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size
         return O2N_FS_RC_OUT_OF_RANGE;
     }
     const uint64_t t0 = armGetSystemTick();
+    uint32_t behind = o2n_cardq_begin(&g_o2n_cardq, t0);
     note_recent(s->image, off, addr, size);
     O2nAheadPeak request = {.size = size, .offset = off, .chunk = UINT32_MAX,
                             .reason = packed ? O2N_RA_OVERLAY : O2N_RA_LOOSE};
     uint32_t rc = packed ? packed_read(packed, off, addr, size, &request)
                          : loose_read(s, img, off, addr, size, &request);
+    uint64_t dt = armGetSystemTick() - t0;
+    o2n_cardq_end(&g_o2n_cardq, O2N_CARDQ_ROMFS, behind, dt);
     if (rc) {
         return rc;
     }
-    uint64_t dt = armGetSystemTick() - t0;
     if (o2n_spin_trylock(&g_peak_lock)) {
         if (dt > g_peak.ticks) {
             request.ticks = dt;

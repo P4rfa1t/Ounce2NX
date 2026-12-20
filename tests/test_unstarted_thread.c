@@ -9,6 +9,7 @@ typedef uint32_t Handle, Result, u32;
 typedef uint64_t u64;
 typedef int32_t s32;
 #define CUR_THREAD_HANDLE UINT32_MAX
+#define ThreadActivity_Runnable 0
 #define ThreadActivity_Paused 1
 #define InvalidHandle 0xe401u
 #define InvalidState 0xfa01u
@@ -24,6 +25,16 @@ static int32_t effective, change_on_restore;
 static unsigned steps, change_at, flushes, attempts;
 static uint32_t word, retry_rc, priority_rc;
 static bool concurrent_start, exited;
+static unsigned resumes[4], fail_count, stops;
+static Result resume_error;
+
+void o2n_gate_stop_what(int reason, uint64_t code, uint64_t peer, uint64_t site,
+                        const char *what)
+{
+    assert(reason == O2N_STOP_RESUME && code == resume_error && peer == 2 && !site && what);
+    assert(resumes[3] == 1); /* still visited after the live peer failed */
+    stops++;
+}
 
 static uint64_t tls_base(void) { return current; }
 static uint64_t armGetSystemTick(void) { return ticks; }
@@ -84,6 +95,10 @@ void o2n_svc_invoke(uint64_t r[8], uint32_t svc)
 
 static Result svcSetThreadActivity(Handle h, int activity)
 {
+    if (activity == ThreadActivity_Runnable) {
+        assert(h == 2 || h == 3);
+        return ++resumes[h] <= fail_count && h == 2 ? resume_error : 0;
+    }
     assert(activity == ThreadActivity_Paused);
     if (h == 2) {
         return ++attempts == 1 ? InvalidState : retry_rc;
@@ -132,6 +147,18 @@ static void check_pause(bool start, Result second, bool signalled, bool allow_se
     assert(stopped[0] == 3 && (n == 1 || stopped[1] == 2));
     forget_thread(2);
     assert(!o2n_gate_thread_unstarted(2));
+}
+
+static void check_resume(Result error, unsigned failures, bool ended, unsigned calls, bool fatal)
+{
+    uint32_t stopped[] = {3, 2};
+    resumes[2] = resumes[3] = stops = 0;
+    fail_count = failures;
+    resume_error = error;
+    exited = ended;
+    assert(!o2n_gate_resume_threads(NULL, 0));
+    assert(o2n_gate_resume_threads(stopped, 2) == (fatal ? error : 0));
+    assert(resumes[2] == calls && resumes[3] == 1 && stops == (unsigned)fatal);
 }
 
 static void check_priority(void)
@@ -214,6 +241,11 @@ int main(void)
     }
     uint32_t self = 1, stopped, n;
     assert(o2n_gate_pause_threads(&self, 1, false, &stopped, &n) && !n);
+    check_resume(0, 0, false, 1, false);
+    check_resume(InvalidHandle, 3, false, 1, false);
+    check_resume(InvalidState, 3, true, 1, false);
+    check_resume(InvalidState, 2, false, 3, false);
+    check_resume(InvalidState, 3, false, 3, true);
     check_priority();
     check_sleep();
     puts("thread pause, priority restoration and event sleep passed");

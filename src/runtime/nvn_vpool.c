@@ -1062,6 +1062,22 @@ static uint32_t block_nvmap_handle(DkMemBlock mb, const void *cpu, uint64_t size
     return m->has_init && m->size == size && m->cpu_addr == cpu ? m->handle : 0;
 }
 
+/* Before block mb over [cpu, cpu + size) is destroyed: libnx's nvMapClose
+   leaves the memory's CPU attribute alone (it would make a CPU-uncached
+   block's memory cached again, under any other block over it); the caller
+   makes the parts no other block maps cached itself (nvn_dk.c fine_free).
+   False when the block's nvmap object is not where deko3d 0.5.0 keeps it:
+   then nothing changed. */
+bool o2n_nvn_block_keep_attr(DkMemBlock mb, const void *cpu, uint64_t size)
+{
+    if (!block_nvmap_handle(mb, cpu, size)) {
+        return false;
+    }
+    NvMap *m = (NvMap *)(void *)((uint8_t *)mb + sizeof(void *));
+    m->is_cpu_cacheable = true;
+    return true;
+}
+
 static uint32_t g_ximg_made, g_ximg_depth, g_ximg_kinds2;
 uint8_t g_nvn_ximg_test;
 uint8_t g_nvn_ximg_offpage;

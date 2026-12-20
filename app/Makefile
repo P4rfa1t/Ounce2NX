@@ -17,7 +17,7 @@ FRONT       ?= game
 INCLUDES    := ../include
 DATA        :=
 APP_AUTHOR  := Ounce2NX contributors
-APP_VERSION := 0.1.6
+APP_VERSION := 0.1.6.3
 NO_ICON     := 1
 
 ifeq ($(FRONT),game)
@@ -38,7 +38,9 @@ APP_TITLE   := Ounce2NX game runtime
 # The default display open is wrapped to keep libnx's display: vi opens a
 # display once per client, and the game's vsync event needs it (gfx_service.c).
 # deko3d's 2D engine blit is wrapped to give it an image's true width
-# (third_party/deko3d/o2n_dk_blit.cpp).
+# (third_party/deko3d/o2n_dk_blit.cpp). libnx's nvmap handle and GPU mapping
+# calls are wrapped to count them and to refuse new ones before the GPU
+# driver's memory for the process runs out (gfx_service.c, o2n/nvroom.h).
 DK_BLIT2D     := _ZN2dk6detail12Blit2DEngineEPNS0_6CmdBufERKNS0_9ImageInfoES5_RKNS0_10BlitParamsEiijj
 # Keep libnx's VI session from startup and open its window only on demand.
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
@@ -46,7 +48,9 @@ FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_Ki
                  -Wl,--wrap=nwindowQueueBuffer \
                  -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=__nx_win_init -Wl,--wrap=__nx_win_exit \
                  -Wl,--wrap=avcodec_send_packet \
-                 -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D)
+                 -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D) \
+                 -Wl,--wrap=nvMapCreate -Wl,--wrap=nvMapClose -Wl,--wrap=nvAddressSpaceMap \
+                 -Wl,--wrap=nvAddressSpaceMapFixed -Wl,--wrap=nvAddressSpaceUnmap
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
 # graphics self-test's own shaders.

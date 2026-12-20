@@ -78,7 +78,7 @@ static struct {
     /* Counters. */
     uint32_t buffer_busy, buffer_held, buffer_fills, buffer_released, buffer_hits;
     uint64_t reviewed, review_saved, failed_restore, failed_store, failed_unmap, failed_other;
-    uint64_t now, store_pages, made, back, small, unread, changed, full, failed, bad;
+    uint64_t now, store_pages, quarantined, made, back, small, unread, changed, full, failed, bad;
     uint64_t saved, back_ns_max, back_ns_total, again, laps, touched, seen_far;
     /* Give-backs without a pause (o2n_lzram_commit_live): refused because an
        SVC in flight names the chunk, or the game could not be shown out of
@@ -235,18 +235,15 @@ static void pages_clear(uint32_t p, uint32_t n)
     }
 }
 
-/* Unmaps a copy's pages and frees them (any thread); the reserve's stay
-   mapped. */
+static void store_release(uint32_t p, uint32_t n)
+{
+    o2n_store_release(g_z.pages, &g_z.store_pages, &g_z.quarantined, g_z.store,
+                      g_z.npages - ZRAM_RESERVE_PAGES, p, n);
+}
+
 static void store_free(uint32_t rec)
 {
-    uint32_t n = rec_pages(rec), p = rec - 1;
-    if (p < g_z.npages - ZRAM_RESERVE_PAGES) {
-        o2n_commit_svc_unmap(g_z.store + (uint64_t)p * PAGE, (uint64_t)n * PAGE);
-    }
-    for (uint32_t k = 0; k < n; k++) {
-        __atomic_fetch_and(&g_z.pages[(p + k) / 64], ~(1ull << ((p + k) % 64)), __ATOMIC_ACQ_REL);
-    }
-    __atomic_sub_fetch(&g_z.store_pages, n, __ATOMIC_RELAXED);
+    store_release(rec - 1, rec_pages(rec));
 }
 
 static void skip_set(uint64_t idx)
@@ -841,13 +838,10 @@ uint64_t o2n_lzram_squeeze(uint64_t addr, bool fresh)
             return squeeze_undo(addr, size, idx);
         }
     }
+    /* Both a reserve claim and a freshly mapped run are now in use. */
+    __atomic_add_fetch(&g_z.store_pages, pages, __ATOMIC_RELAXED);
     if (o2n_commit_svc_unmap(b, size)) {
-        if (q != UINT32_MAX) {
-            pages_clear(q, pages);
-        } else {
-            o2n_commit_svc_unmap(g_z.store + (uint64_t)p * PAGE, (uint64_t)pages * PAGE);
-            pages_clear(p, pages);
-        }
+        store_release(q != UINT32_MAX ? q : p, pages);
         g_z.failed_other++;
         g_z.failed++;
         return squeeze_undo(addr, size, idx);
@@ -868,7 +862,6 @@ uint64_t o2n_lzram_squeeze(uint64_t addr, bool fresh)
             g_z.reserved++;
         }
     }
-    __atomic_add_fetch(&g_z.store_pages, pages, __ATOMIC_RELAXED);
     memcpy(store_at(p + 1), g_z.out, n + 2);
     __atomic_store_n(&c->zrec[idx], p + 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_z.now, 1, __ATOMIC_RELAXED);
@@ -1469,9 +1462,10 @@ void o2n_lzram_log_status(bool final)
                  __atomic_load_n(&g_z.buffer_hits, __ATOMIC_RELAXED));
     }
     O2N_INFO("RAM compression detail: reviewed=%lu saved=%lu failures restore=%lu store=%lu "
-             "unmap=%lu other=%lu", (unsigned long)g_z.reviewed, (unsigned long)g_z.review_saved,
+             "unmap=%lu other=%lu quarantined_pages=%lu", (unsigned long)g_z.reviewed, (unsigned long)g_z.review_saved,
              (unsigned long)g_z.failed_restore, (unsigned long)g_z.failed_store,
-             (unsigned long)g_z.failed_unmap, (unsigned long)g_z.failed_other);
+             (unsigned long)g_z.failed_unmap, (unsigned long)g_z.failed_other,
+             (unsigned long)__atomic_load_n(&g_z.quarantined, __ATOMIC_RELAXED));
     O2N_INFO_LONG("RAM compression: %lu chunks compressed now in %lu KiB of store; %lu made in all "
              "(%lu MiB saved at the time), %lu brought back (%lu of them not for the first time; "
              "longest %lu us, %lu us on average; about %lu touched by another thread "
@@ -1481,7 +1475,8 @@ void o2n_lzram_log_status(bool final)
              "named by SVCs, %lu held); %lu taken in NVN pools outside GPU blocks; probation: %lu put on it, %lu came back warm, %lu given "
              "back cold, %u on it now; restores at most %u a second, %u holds; squeezed for a "
              "thread waiting for memory %lu (%lu of them in the reserve, %lu moved out of it since)%s",
-             (unsigned long)g_z.now, (unsigned long)(g_z.store_pages * PAGE >> 10),
+             (unsigned long)g_z.now,
+             (unsigned long)(__atomic_load_n(&g_z.store_pages, __ATOMIC_RELAXED) * PAGE >> 10),
              (unsigned long)g_z.made, (unsigned long)(g_z.saved >> 20), (unsigned long)g_z.back,
              (unsigned long)g_z.again, (unsigned long)(g_z.back_ns_max / 1000),
              (unsigned long)(g_z.back ? g_z.back_ns_total / g_z.back / 1000 : 0),

@@ -1,3 +1,8 @@
+#include "o2n/cardq.h"
+#include "o2n/logflush.h"
+#if !defined(_WIN32) && !defined(__SWITCH__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
 #include "o2n/config.h"
 #include "o2n/vibration.h"
 #include "o2n/pgate.h"
@@ -10,10 +15,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <sys/stat.h>
 #ifdef _WIN32
 #include <windows.h>
-#elif defined(__SWITCH__)
-#include <sys/stat.h>
+#include <direct.h>
+#else
+#include <unistd.h>
+#ifndef __SWITCH__
+#include <fcntl.h>
+#include <sys/file.h>
+#endif
 #endif
 
 #include "o2n/log.h"
@@ -603,53 +614,189 @@ bool o2n_config_ext_path(const char *path, char *out, size_t cap)
     return true;
 }
 
-static char *config_ext_path(const char *path)
+/* Settings and its compatibility sidecar form one generation. All changes
+   are same-volume renames to empty destinations (also required by libnx).
+   A directory rename makes the undo record visible before the first move.
+   Renaming it back commits both files. A reset stages two empty placeholders
+   but never publishes them. Old .bak files participate in the same rollback. */
+#define PAIR_STAGE ".o2n-stage"
+#define PAIR_PENDING O2N_SETTINGS_PENDING_SUFFIX
+#define PAIR_VERSION "/o2n-settings-v1"
+typedef struct {
+    char path[4][O2N_PATH_MAX + 16];
+    char stage[O2N_PATH_MAX + 32], pending[O2N_PATH_MAX + 32];
+#ifdef _WIN32
+    HANDLE lock;
+#elif defined(__SWITCH__)
+    FILE *lock;
+    char lock_path[O2N_PATH_MAX + 16];
+#else
+    int lock;
+#endif
+} ConfigPair;
+
+/* 0 absent, 1 present, -1 unexpected type or I/O error. Never treat a
+   directory or a link to a directory as a settings file or undo record. */
+static int config_exists(const char *path, bool directory)
 {
-    size_t cap = strlen(path) + sizeof(EXT_SUFFIX);
-    char *out = malloc(cap);
-    if (!o2n_config_ext_path(path, out, cap)) {
-        free(out);
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? 0 : -1;
+    }
+    return !(attr & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           !!(attr & FILE_ATTRIBUTE_DIRECTORY) == directory ? 1 : -1;
+#else
+    struct stat st;
+#ifdef __SWITCH__
+    int rc = stat(path, &st);
+#else
+    int rc = lstat(path, &st);
+#endif
+    if (rc != 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    return (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode)) ? 1 : -1;
+#endif
+}
+
+static void config_unlock(ConfigPair *p)
+{
+#ifdef _WIN32
+    ReleaseMutex(p->lock);
+    CloseHandle(p->lock);
+#elif defined(__SWITCH__)
+    fclose(p->lock);
+    remove(p->lock_path);
+#else
+    close(p->lock);
+#endif
+    free(p);
+}
+
+static ConfigPair *config_lock(const char *path)
+{
+    if (!path || !*path || strlen(path) >= O2N_PATH_MAX) {
         return NULL;
     }
-    return out;
-}
-
-static char *config_backup_path(const char *path)
-{
-    size_t len = strlen(path);
-    char *backup = malloc(len + sizeof(".bak"));
-    if (backup) {
-        memcpy(backup, path, len);
-        memcpy(backup + len, ".bak", sizeof(".bak"));
+    ConfigPair *p = calloc(1, sizeof(*p));
+    if (!p || !o2n_config_ext_path(path, p->path[1], sizeof(p->path[1]))) {
+        free(p);
+        return NULL;
     }
-    return backup;
+    strcpy(p->path[0], path);
+    for (unsigned i = 0; i < 2; i++) {
+        strcpy(p->path[i + 2], p->path[i]);
+        strcat(p->path[i + 2], ".bak");
+    }
+    snprintf(p->stage, sizeof(p->stage), "%s" PAIR_STAGE, path);
+    snprintf(p->pending, sizeof(p->pending), "%s" PAIR_PENDING, path);
+#ifdef _WIN32
+    p->lock = CreateMutexA(NULL, FALSE, "Local\\Ounce2NX-SettingsWriter");
+    if (p->lock) {
+        DWORD rc = WaitForSingleObject(p->lock, INFINITE);
+        if (rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED) {
+            return p;
+        }
+        CloseHandle(p->lock);
+    }
+#elif defined(__SWITCH__)
+    /* Horizon refuses a second writable open. A stale empty file is fine. */
+    snprintf(p->lock_path, sizeof(p->lock_path), "%s.o2n-lock", path);
+    /* Check a stale lock before taking it. A path stat after opening can
+       itself require a second open on the Switch filesystem. */
+    struct stat st;
+    if (stat(p->lock_path, &st) == 0) {
+        if (S_ISREG(st.st_mode) && st.st_size == 0) {
+            p->lock = fopen(p->lock_path, "r+b");
+        }
+    } else if (errno == ENOENT) {
+        p->lock = fopen(p->lock_path, "wbx");
+    }
+    if (p->lock) {
+        return p;
+    }
+#else
+    char parent[O2N_PATH_MAX];
+    strcpy(parent, path);
+    char *sep = strrchr(parent, '/');
+    if (sep) {
+        *(sep == parent ? sep + 1 : sep) = 0;
+    }
+    p->lock = open(sep ? parent : ".", O_RDONLY);
+    if (p->lock >= 0) {
+        if (flock(p->lock, LOCK_EX) == 0) {
+            return p;
+        }
+        close(p->lock);
+    }
+#endif
+    free(p);
+    return NULL;
 }
 
-static bool config_delete(const char *path)
+static const char *const pair_names[] = {"/new0", "/new1", "/old0", "/old1", "/old2", "/old3", PAIR_VERSION};
+
+static bool config_discard(const char *dir)
 {
-    /* Drop the fallback first, so an interrupted reset cannot restore it
-       after the main settings file has gone. */
-    char *backup = config_backup_path(path);
-    if (!backup) {
+    int exists = config_exists(dir, true);
+    if (exists != 1) {
+        return exists == 0;
+    }
+    char name[O2N_PATH_MAX + 64];
+    snprintf(name, sizeof(name), "%s" PAIR_VERSION, dir);
+    int owned = config_exists(name, false);
+    if (owned < 0) {
         return false;
     }
-    bool ok = remove(backup) == 0 || errno == ENOENT;
-    free(backup);
-    return ok && (remove(path) == 0 || errno == ENOENT);
+    for (unsigned i = 0; owned && i < O2N_ARRAY_SIZE(pair_names); i++) {
+        snprintf(name, sizeof(name), "%s%s", dir, pair_names[i]);
+        int file = config_exists(name, false);
+        if (file < 0 || (file && remove(name) != 0)) {
+            return false;
+        }
+    }
+#ifdef _WIN32
+    return _rmdir(dir) == 0;
+#else
+    return rmdir(dir) == 0;
+#endif
 }
 
-bool o2n_config_reset(O2nConfig *cfg, const O2nGameInfo *gi, const char *path)
+static bool config_recover(ConfigPair *p)
 {
-    char *ext = config_ext_path(path);
-    bool ok = ext && config_delete(ext) && config_delete(path);
-    free(ext);
-    if (!ok) {
+    int pending = config_exists(p->pending, true);
+    if (pending != 1) {
+        return pending == 0;
+    }
+    char name[O2N_PATH_MAX + 64];
+    snprintf(name, sizeof(name), "%s" PAIR_VERSION, p->pending);
+    if (config_exists(name, false) != 1 || config_exists(p->stage, true) != 0) {
         return false;
     }
-    o2n_config_defaults(cfg);
-    if (gi) {
-        o2n_config_game_defaults(cfg, gi);
+    /* Undo published files first. Moving back to the staging slot records
+       progress even if recovery itself stops before restoring the originals. */
+    for (unsigned i = 0; i < 2; i++) {
+        snprintf(name, sizeof(name), "%s%s", p->pending, pair_names[i]);
+        int staged = config_exists(name, false);
+        if (staged < 0 || (!staged && (config_exists(p->path[i], false) != 1 ||
+                                      rename(p->path[i], name) != 0))) {
+            return false;
+        }
     }
+    for (unsigned i = 0; i < 4; i++) {
+        snprintf(name, sizeof(name), "%s%s", p->pending, pair_names[i + 2]);
+        int saved = config_exists(name, false);
+        if (saved < 0 || (saved && (config_exists(p->path[i], false) != 0 ||
+                                    rename(name, p->path[i]) != 0))) {
+            return false;
+        }
+    }
+    if (rename(p->pending, p->stage) != 0) {
+        return false;
+    }
+    config_discard(p->stage);
     return true;
 }
 
@@ -664,14 +811,9 @@ static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
     FILE *f = fopen(path, "r");
 #ifdef __SWITCH__
     if (!f && errno == ENOENT) {
-        char *backup = config_backup_path(path);
-        if (backup) {
-            f = fopen(backup, "r");
-            if (!f && errno == ENOENT) {
-                f = fopen(path, "r");
-            }
-            free(backup);
-        }
+        char backup[O2N_PATH_MAX + 16];
+        snprintf(backup, sizeof(backup), "%s.bak", path);
+        f = fopen(backup, "r");
     }
 #endif
     if (!f) {
@@ -889,20 +1031,17 @@ static bool merge_options(O2nConfig *cfg, const O2nConfig *ext)
     return true;
 }
 
-bool o2n_config_load(O2nConfig *cfg, const char *path)
+static bool config_load_pair(O2nConfig *cfg, const ConfigPair *p)
 {
     ConfigKeys main_keys = {0}, ext_keys = {0};
-    if (!config_read(cfg, path, &main_keys)) {
+    if (!config_read(cfg, p->path[0], &main_keys)) {
         return false;
     }
     if (main_keys.from_fork_writer) {
         return true;
     }
     O2nConfig ext;
-    char *sidecar = config_ext_path(path);
-    bool ok = sidecar && config_read(&ext, sidecar, &ext_keys);
-    free(sidecar);
-    if (!ok) {
+    if (!config_read(&ext, p->path[1], &ext_keys)) {
         return false;
     }
     if (cfg->vibration == O2N_VIB_ON && extended_vibration(ext.vibration)) {
@@ -1017,78 +1156,105 @@ static bool config_write(FILE *f, const O2nConfig *cfg)
     return ok;
 }
 
-static bool config_replace(const char *tmp, const char *path)
+bool o2n_config_load(O2nConfig *cfg, const char *path)
 {
-#ifdef _WIN32
-    return MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
-#elif defined(__SWITCH__)
-    /* libnx can reject a rename onto an existing file. Keep the previous
-       settings readable through the backup until the new file is in place. */
-    char *backup = config_backup_path(path);
-    if (!backup) {
-        return false;
-    }
-    bool ok = rename(tmp, path) == 0;
-    struct stat st;
-    if (!ok && errno == EEXIST && stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
-        (remove(backup) == 0 || errno == ENOENT) &&
-        rename(path, backup) == 0) {
-        ok = rename(tmp, path) == 0;
-        if (!ok) {
-            rename(backup, path);
-        }
-    }
-    if (ok) {
-        remove(backup);
-    }
-    free(backup);
-    return ok;
-#else
-    return rename(tmp, path) == 0;
-#endif
-}
-
-static bool config_save_file(const O2nConfig *cfg, const char *path, bool ext)
-{
-    size_t len = strlen(path);
-    const size_t suffix_size = sizeof(".tmp.") + sizeof(unsigned) * CHAR_BIT;
-    char *tmp = malloc(len + suffix_size);
-    if (!tmp) {
-        return false;
-    }
-    memcpy(tmp, path, len);
-    /* A stale temp file never blocks a retry. Exclusive creation keeps
-       simultaneous writers from truncating each other's staging files. */
-    FILE *f;
-    for (unsigned attempt = 0; ; attempt++) {
-        snprintf(tmp + len, suffix_size, ".tmp.%u", attempt);
-        f = fopen(tmp, "wbx");
-        if (f || errno != EEXIST || attempt == UINT_MAX) {
-            break;
-        }
-    }
-    if (!f) {
-        free(tmp);
-        return false;
-    }
-    bool ok = ext ? config_write_ext(f, cfg) : config_write(f, cfg);
-    ok &= fflush(f) == 0;
-    ok &= fclose(f) == 0;
-    if (ok) {
-        ok = config_replace(tmp, path);
+    ConfigPair *p = config_lock(path);
+    bool ok = p && config_recover(p) && config_load_pair(cfg, p);
+    bool locked = p != NULL;
+    if (locked) {
+        config_unlock(p);
     }
     if (!ok) {
-        remove(tmp);
+        o2n_config_defaults(cfg);
+        /* A missing parent cannot contain either settings file. */
+        if (!locked && path && *path && strlen(path) < O2N_PATH_MAX) {
+            char dir[O2N_PATH_MAX];
+            strcpy(dir, path);
+            char *slash = strrchr(dir, '/');
+            if (slash && slash != dir) {
+                *slash = 0;
+                return config_exists(dir, true) == 0;
+            }
+        }
     }
-    free(tmp);
     return ok;
+}
+
+static bool config_publish(ConfigPair *p, const O2nConfig *cfg)
+{
+    if (!config_recover(p) || !config_discard(p->stage)) {
+        return false;
+    }
+#ifdef _WIN32
+    if (_mkdir(p->stage) != 0) {
+#else
+    if (mkdir(p->stage, 0700) != 0) {
+#endif
+        return false;
+    }
+    char name[O2N_PATH_MAX + 64];
+    bool ok = true;
+    for (unsigned step = 0; ok && step < 3; step++) {
+        unsigned i = step == 0 ? 2 : step - 1;
+        snprintf(name, sizeof(name), "%s%s", p->stage, i == 2 ? PAIR_VERSION : pair_names[i]);
+        FILE *f = fopen(name, "wbx");
+        if (!f) {
+            ok = false;
+            break;
+        }
+        if (cfg && i < 2) {
+            ok = i ? config_write_ext(f, cfg) : config_write(f, cfg);
+        }
+        ok &= fflush(f) == 0;
+        ok &= fclose(f) == 0;
+    }
+    if (!ok || rename(p->stage, p->pending) != 0) {
+        config_discard(p->stage);
+        return false;
+    }
+    for (unsigned i = 0; ok && i < 4; i++) {
+        int exists = config_exists(p->path[i], false);
+        snprintf(name, sizeof(name), "%s%s", p->pending, pair_names[i + 2]);
+        ok = exists == 0 || (exists == 1 && rename(p->path[i], name) == 0);
+    }
+    for (unsigned i = 0; cfg && ok && i < 2; i++) {
+        snprintf(name, sizeof(name), "%s%s", p->pending, pair_names[i]);
+        ok = rename(name, p->path[i]) == 0;
+    }
+    if (!ok || rename(p->pending, p->stage) != 0) {
+        config_recover(p);
+        return false;
+    }
+    /* The pair is committed. Only obsolete undo files can remain here. */
+    config_discard(p->stage);
+    return true;
 }
 
 bool o2n_config_save(const O2nConfig *cfg, const char *path)
 {
-    char *ext = config_ext_path(path);
-    bool ok = ext && config_save_file(cfg, path, false) && config_save_file(cfg, ext, true);
-    free(ext);
+    ConfigPair *p = config_lock(path);
+    if (!p) {
+        return false;
+    }
+    bool ok = cfg && config_publish(p, cfg);
+    config_unlock(p);
+    return ok;
+}
+
+bool o2n_config_reset(O2nConfig *cfg, const O2nGameInfo *gi, const char *path)
+{
+    ConfigPair *p = config_lock(path);
+    if (!p) {
+        return false;
+    }
+    bool ok = config_publish(p, NULL);
+    config_unlock(p);
+    if (ok) {
+        o2n_config_defaults(cfg);
+        if (gi) {
+            o2n_config_game_defaults(cfg, gi);
+        }
+    }
     return ok;
 }
 
@@ -1310,9 +1476,58 @@ static bool romfs_hide_valid(const char *v)
     return true;
 }
 
+static bool parse_record_trace(const char *s, O2nRecordTrace *out)
+{
+    O2nRecordTrace t = {0};
+    if (out->build[0] || strspn(s, "0123456789abcdef") != 32 || s[32] != ' ') {
+        return false;
+    }
+    memcpy(t.build, s, 32);
+    s += 32;
+    uint32_t *fields[] = {&t.put, &t.put_word, &t.read, &t.read_word, &t.fault, &t.fault_word,
+                          &t.index, &t.dest, &t.source, &t.root, &t.data, &t.cursor, &t.bytes,
+                          &t.object, &t.table, &t.node_sp, &t.inline_bytes, &t.stride, &t.version};
+    for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        if (*s != ' ') {
+            return false;
+        }
+        while (*s == ' ') {
+            s++;
+        }
+        char *end;
+        if (*s < '0' || *s > '9') {
+            return false;
+        }
+        unsigned long long v = strtoull(s, &end, 0);
+        if (end == s || v > UINT32_MAX || (i >= 6 && i < 14 && v > 30)) {
+            return false;
+        }
+        *fields[i] = (uint32_t)v;
+        s = end;
+    }
+    if (strcmp(s, " hold") == 0) {
+        t.hold = true;
+        s += 5;
+    }
+    if (*s || !t.version || ((t.put | t.read | t.fault) & 3) || t.put == t.read || t.put == t.fault ||
+        t.read == t.fault || ((t.table | t.node_sp | t.inline_bytes | t.stride) & 7) ||
+        t.stride < 16 || t.stride > 4096 || t.inline_bytes < t.stride ||
+        t.inline_bytes > (1u << 20) || t.inline_bytes % t.stride ||
+        t.table > 65536 || t.node_sp > 4096) {
+        return false;
+    }
+    *out = t;
+    return true;
+}
+
 bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
 {
     memset(gi, 0, sizeof(*gi));
+    gi->memory_pack_card_piece_kib = O2N_CARDQ_PIECE_KIB;
+    gi->log_write_ms = O2N_LOG_WRITE_MS;
+    gi->log_sync_ms = O2N_LOG_SYNC_MS;
+    gi->shader_code_ahead = 2;
+    gi->shader_code_small = true;
     gi->memory_pack_card_below = 128;
     gi->zram_store_mib = 32;
     gi->memory = O2N_MEMORY_LAZY;
@@ -1456,6 +1671,19 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->gpu_cold = on == 1;
             } else {
                 gi->memory_pack_early = on == 1;
+            }
+        } else if (!strcmp(key, "memory_pack_card_piece_kib")) {
+            if (parse_u64(val, &u) && u <= O2N_CARDQ_PIECE_MAX_KIB && !(u % O2N_CARDQ_PIECE_MIN_KIB)) {
+                gi->memory_pack_card_piece_kib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "log_write_ms") == 0 || strcmp(key, "log_sync_ms") == 0) {
+            const bool w = key[4] == 'w';
+            if (parse_u64(val, &u) && u <= (w ? O2N_LOG_WRITE_MAX_MS : O2N_LOG_SYNC_MAX_MS)) {
+                *(w ? &gi->log_write_ms : &gi->log_sync_ms) = (uint32_t)u;
+            } else if (!gi->log_bad_line) {
+                gi->log_bad_line = lineno;
             }
         } else if (!strcmp(key, "memory_pack_card_mib") || !strcmp(key, "memory_pack_card_below")) {
             bool capacity = !strcmp(key, "memory_pack_card_mib");
@@ -1623,6 +1851,27 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
+        } else if (strcmp(key, "shader_code_ahead") == 0) {
+            static const char *const k_ca[] = {"off", "half", "on"};
+            int i2 = lookup(val, k_ca, 3);
+            if (i2 >= 0) {
+                gi->shader_code_ahead = (uint8_t)i2; /* O2N_CODE_AHEAD_* */
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_queue_scratch_kib") == 0) {
+            if (parse_u64(val, &u) && (u == 0 || (u >= 8 && u <= 128))) {
+                gi->queue_scratch_kib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "shader_code_small") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->shader_code_small = on == 1;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
         } else if (strcmp(key, "zram_hot_backoff") == 0) {
             int on = lookup(val, k_onoff, 2);
             gi->zram_hot_backoff = on == 1;
@@ -1682,6 +1931,10 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->game_log_count++;
             } else if (!gi->game_log_bad_line) {
                 gi->game_log_bad_line = lineno;
+            }
+        } else if (strcmp(key, "record_trace") == 0) {
+            if (!parse_record_trace(val, &gi->record_trace) && !gi->record_trace_bad_line) {
+                gi->record_trace_bad_line = lineno;
             }
         } else if (strcmp(key, "probe") == 0) {
             if (gi->probe_count < O2N_PROBE_MAX &&

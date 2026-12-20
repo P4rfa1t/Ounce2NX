@@ -186,6 +186,18 @@ static O2nNvnRangeBounds resident_run(void *ctx, uint64_t off, bool padding)
 
 static void captured_pool_1084(void)
 {
+    O2nNvnSeedEdges edges = {0};
+    O2nNvnRangeBounds cached;
+    assert(!o2n_nvn_padding_cached(&edges, 0, &cached));
+    o2n_nvn_seed_note(&edges, (O2nNvnRangeBounds){0, 4096}, false);
+    assert(o2n_nvn_padding_cached(&edges, 4095, &cached));
+    check(cached, 0, 4096);
+    o2n_nvn_seed_note(&edges, (O2nNvnRangeBounds){4096, 8192}, true);
+    assert(o2n_nvn_padding_cached(&edges, 4096, &cached));
+    check(cached, 0, 0);
+    assert(o2n_nvn_padding_cached(&edges, 0, &cached));
+    check(cached, 0, 4096);
+    assert(!o2n_nvn_padding_cached(&edges, 8192, &cached));
     const O2nNvnRangeBounds pool = {0, 0x6f000}, none = {0, 0};
     const O2nNvnRangeBounds first = {0x35000, 0x55000}, second = {0x40000, 0x6f000};
     const uint32_t flags = 0x21, texture = o2n_nvn_range_texture_class(flags, false, 0);

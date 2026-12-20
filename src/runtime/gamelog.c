@@ -8,6 +8,9 @@
 
 #include "o2n/alloc_probe.h"
 #include "o2n/codec.h"
+#include "o2n/commit_boot.h"
+#include "o2n/mem_wait.h"
+#include "o2n/zram.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
 #include "o2n/log.h"
@@ -300,9 +303,114 @@ void o2n_probe_name(uint32_t i, char *out, size_t size)
     }
 }
 
+static uint32_t g_record_slot = O2N_PROBE_SLOTS, g_record_missed, g_record_nulls;
+static O2nRecordTrace g_record;
+
+void o2n_probe_set_records(uint32_t first, const O2nRecordTrace *trace)
+{
+    g_record_slot = first;
+    g_record = *trace;
+}
+
+/* Ordinary game-thread context only. The exception reporter never runs a
+   probe. Query first, then use the tested load fix-up for an intervening hole. */
+static bool record_read(uint64_t addr, void *out, uint32_t bytes)
+{
+    return addr >= 0x10000 && !(addr & 7) && bytes <= UINT64_MAX - addr &&
+           o2n_commit_safe_reads() && o2n_gate_readable(addr, bytes) &&
+           !o2n_safe_copy(out, (const void *)(uintptr_t)addr, bytes);
+}
+
+static void record_first(const uint64_t *r)
+{
+    uint64_t dest = r[g_record.dest], pair[2];
+    if (r[g_record.index] || !record_read(dest, pair, sizeof(pair)) ||
+        !o2n_gb_try_reclaim(&g_o2n_phys_owner)) {
+        __atomic_add_fetch(&g_record_missed, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    bool saved = o2n_zram_watch(&g_o2n_zram, dest, r[g_record.source], pair);
+    o2n_phys_released();
+    if (!saved) {
+        __atomic_add_fetch(&g_record_missed, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void record_fields(const char *label, uint64_t addr)
+{
+    uint64_t pair[2];
+    if (record_read(addr, pair, sizeof(pair))) {
+        O2N_INFO("record_trace %s=%lx pointers=%lx/%lx", label, (unsigned long)addr,
+                 (unsigned long)pair[0], (unsigned long)pair[1]);
+    } else {
+        O2N_INFO("record_trace %s=%lx unreadable", label, (unsigned long)addr);
+    }
+}
+
+static void record_null(const uint64_t *r)
+{
+    if (r[g_record.object] || __atomic_add_fetch(&g_record_nulls, 1, __ATOMIC_RELAXED) >
+                               O2N_PROBE_SHOWN) {
+        return;
+    }
+    O2nRecordView v = o2n_record_view(&g_record, r, record_read);
+    O2N_INFO("record_trace null: root=%lx data=%lx offset=%lx bytes=%lx valid=%u missed=%u",
+             (unsigned long)v.root, (unsigned long)v.data, (unsigned long)r[g_record.cursor],
+             (unsigned long)r[g_record.bytes], (unsigned)v.valid,
+             __atomic_load_n(&g_record_missed, __ATOMIC_RELAXED));
+    if (!v.valid) {
+        return;
+    }
+    O2N_INFO("record_trace block=%lx node=%lu container=%lx index=%u count=%u header=%u "
+             "external=%lx num=%u capacity=%u consistent=%u",
+             (unsigned long)(v.current & ~(O2N_GB_CHUNK - 1)), (unsigned long)v.node,
+             (unsigned long)v.container, v.index, v.count, (unsigned)v.header,
+             (unsigned long)v.external, v.num, v.capacity, (unsigned)v.consistent);
+    record_fields("current", v.current);
+    if (v.index) {
+        record_fields("previous", v.current - g_record.stride);
+    }
+    if (v.index + 1 < v.count) {
+        record_fields("next", v.current + g_record.stride);
+    }
+    uint8_t history[4] = {0};
+    unsigned n = o2n_gb_history(v.current, history, 4);
+    O2N_INFO("record_trace newest-first n=%u events=%u/%u/%u/%u", n, history[0], history[1],
+             history[2], history[3]);
+    if (!o2n_gb_try_reclaim(&g_o2n_phys_owner)) {
+        O2N_INFO("record_trace history busy");
+        return;
+    }
+    O2nRecordWatch watch;
+    bool found = o2n_zram_watch_get(&g_o2n_zram, v.data, &watch);
+    o2n_phys_released();
+    if (!found) {
+        O2N_INFO("record_trace no retained first publication");
+        return;
+    }
+    O2N_INFO("record_trace first=%lx source=%lx serial=%lu seq=%u/%u valid=%x",
+             (unsigned long)watch.addr, (unsigned long)watch.source, (unsigned long)watch.serial,
+             watch.save_id, watch.restore_id, watch.valid);
+    static const char *const names[] = {"put", "save", "decode", "copy", "resume"};
+    for (unsigned i = 0; i < O2N_WATCH_STAGES; i++) {
+        if (watch.valid & (1u << i)) {
+            O2N_INFO("record_trace first %s=%lx/%lx", names[i], (unsigned long)watch.pair[i][0],
+                     (unsigned long)watch.pair[i][1]);
+        }
+    }
+}
+
 void o2n_probe_frame(uint32_t index, uint64_t *regs)
 {
     if (index >= __atomic_load_n(&g_nprobes, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    if (index == g_record_slot) {
+        record_first(regs);
+        return;
+    }
+    if (index == g_record_slot + 1) {
+        record_null(regs);
         return;
     }
     if (index == __atomic_load_n(&g_gate_slot, __ATOMIC_ACQUIRE)) {
@@ -357,6 +465,9 @@ void o2n_probe_frame(uint32_t index, uint64_t *regs)
         }
     }
     show_peeks(at, regs, 0, 32, shown == 1);
+    if (g_o2n_gfx.diagnostics && g_cond_of[index] >= 0) {
+        o2n_gate_log_backtrace(O2N_LOG_INFO, regs[29]);
+    }
 }
 
 /* AAPCS64 va_list as GCC lays it out. */

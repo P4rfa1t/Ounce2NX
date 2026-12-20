@@ -3,6 +3,34 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## 0.1.6.3
+
+Build your games again with this version.
+
+### Fixed
+
+- Donkey Kong Bananza: the game crashed at its menu with 0.1.6.1 and
+  0.1.6.2.
+
+## 0.1.6.2
+
+Build your games and their shader packs again with this version.
+
+### Fixed
+
+- Donkey Kong Bananza: banana icons in text showed as red balloons or flat
+  shapes.
+
+## 0.1.6.1
+
+Build your games again with this version.
+
+### Fixed
+
+- Pokopia: saving in the DLC areas failed with "not enough free storage
+  space".
+- Pokopia: the game could crash right after saving.
+
 ## 0.1.6-r1
 
 ### New

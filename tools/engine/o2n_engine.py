@@ -549,6 +549,52 @@ except ImportError:
 """
 
 
+def shader_tools_current(uam, xlate):
+    """Check an installed toolkit manifest or the source build stamp."""
+    manifest = os.path.join(REPO, "external", "toolkit.json")
+    try:
+        if os.path.isfile(manifest):
+            with open(manifest, encoding="utf-8") as f:
+                files = json.load(f)["files"]
+            names = [n for n in files if n.startswith("external/xlate/")]
+            compiler = os.path.relpath(uam, REPO).replace(os.sep, "/")
+            if not names or "external/xlate/o2n_xlate.dll" not in names or compiler not in files:
+                return False, "Toolkit manifest is incomplete; reinstall the toolkit."
+            for name in names + [compiler]:
+                if any(part in ("", ".", "..") for part in name.split("/")):
+                    return False, "Toolkit manifest has an invalid path; reinstall the toolkit."
+                path = os.path.join(REPO, *name.split("/"))
+                with open(path, "rb") as f:
+                    digest = hashlib.file_digest(f, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else hashlib.sha256(f.read()).hexdigest()
+                if digest != files[name]:
+                    return False, "Shader tools differ from the toolkit manifest; reinstall the toolkit."
+            return True, "Shader tools match the toolkit manifest."
+        roots = ("tools/shaders/xlate", "third_party/ryujinx-shader")
+        if not all(os.path.isdir(os.path.join(REPO, p)) for p in roots):
+            return False, "Shader tool build information is missing; rebuild or reinstall the toolkit."
+        build_script = os.path.join(REPO, "scripts", "build-shader-tools.sh")
+        with open(build_script, encoding="utf-8") as f:
+            commit = re.search(r"^UAM_COMMIT=([0-9a-f]+)$", f.read(), re.M).group(1)
+        paths = []
+        for root in roots:
+            for base, dirs, names in os.walk(os.path.join(REPO, root)):
+                dirs[:] = [d for d in dirs if d not in ("bin", "obj")]
+                paths.extend(os.path.relpath(os.path.join(base, n), REPO).replace(os.sep, "/")
+                             for n in names if not n.endswith(".pyc"))
+        h = hashlib.sha256((commit + "\n").encode())
+        for name in sorted(paths, key=lambda s: s.encode("utf-8")):
+            with open(os.path.join(REPO, *name.split("/")), "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            h.update((digest + "  " + name + "\n").encode("utf-8"))
+        with open(os.path.join(os.path.dirname(xlate), ".o2n-stamp"), encoding="utf-8") as f:
+            stamp = f.read().strip()
+        if not re.fullmatch(re.escape(h.hexdigest()[:16]) + r"-sc[01]-map-nolink(?:-win-x64)?", stamp):
+            return False, "Shader translator is out of date; rebuild shader tools."
+        return True, "Shader translator matches its source build stamp."
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False, "Cannot verify shader tools; rebuild or reinstall the toolkit."
+
+
 def doctor_checks():
     out = []
     v = sys.version_info
@@ -608,9 +654,10 @@ def doctor_checks():
     xlate = os.path.join(REPO, "external", "xlate", "o2n_xlate.dll")
     has_uam, has_xlate = os.path.isfile(uam), os.path.isfile(xlate)
     # The one that is missing is named: a found compiler alone reads as done.
+    tools_ok, tools_detail = shader_tools_current(uam, xlate) if has_xlate and has_uam else (False, "")
     out.append(check("shader_tools", "Shader translator and compiler", ["shaders"],
-                     has_xlate and has_uam,
-                     ", ".join((uam, xlate)) if has_xlate and has_uam
+                     tools_ok,
+                     tools_detail if has_xlate and has_uam
                      else "the translator is not built yet" if has_uam
                      else "the compiler is not built yet" if has_xlate
                      else "not built yet"))
@@ -1243,37 +1290,36 @@ def cmd_state(args):
     ok, detail = dump_check(info)
     step("dump", "Choose your dump", ok, detail)
     nsp = nsp_path(info)
-    built = os.path.isfile(nsp)
     nso = os.path.join(REPO, "build", "o2n-game.nso")
-    # The runtime and icon it was built with: pack-game.py records their
-    # SHA-256 next to the NSP. A title from before the runtime's record goes
-    # by the files' dates; one from before the icon's may lack a chosen icon.
-    try:
-        with open(nsp + ".json") as f:
-            record = json.load(f)
-        record = record if isinstance(record, dict) else None
-    except (OSError, ValueError):
-        record = None
+    # Reject incomplete or mismatched NSP/metadata pairs and recover an
+    # interrupted publication before displaying the build as usable.
     pack_game = script("pack_game", "pack-game.py")
+    record = pack_game.validated_nsp_record(nsp) if (os.path.isfile(nsp) or
+                                                    os.path.isdir(nsp + ".publication")) else None
+    built = record is not None
     stale = False
     if built and os.path.isfile(nso):
-        if record is not None and "runtime" in record:
+        if "runtime" in record:
             stale = record["runtime"] != pack_game.sha256_of(nso)
         else:
             stale = os.path.getmtime(nso) > os.path.getmtime(nsp)
     icon = info["local"].get("icon", "")
     icon_stale = ""
     if built and not stale:
-        if record is not None:
-            if record.get("icon") != pack_game.icon_stamp(icon):
-                icon_stale = "The icon changed since the last build: build it again."
-        elif icon:
-            icon_stale = ("Built before the icon was recorded, so it may lack it: "
-                          "build it again.")
-    step("nsp", "Build the game's title (NSP)", built and not stale and not icon_stale,
-         (nsp if built and not stale and not icon_stale else
+        if record.get("icon") != pack_game.icon_stamp(icon):
+            icon_stale = "The icon changed since the last build: build it again."
+    inputs_stale = ""
+    if built and not stale and not icon_stale:
+        try:
+            prof = pack_game.read_profile(profile_dir(args[0]))
+            if record.get("inputs") != pack_game.wrapper_inputs(prof):
+                inputs_stale = "The wrapper inputs changed or were not recorded: build it again."
+        except (OSError, ValueError, SystemExit):
+            inputs_stale = "The wrapper inputs cannot be checked: build it again."
+    step("nsp", "Build the game's title (NSP)", built and not stale and not icon_stale and not inputs_stale,
+         (nsp if built and not stale and not icon_stale and not inputs_stale else
           "The runtime changed since the last build: build it again." if stale else
-          icon_stale if icon_stale else
+          icon_stale if icon_stale else inputs_stale if inputs_stale else
           "Not built yet.") +
          ("\nIcon: " + icon if icon else ""),
          needs=("keys", "runtime", "hacbrewpack", "switch_tools"))
@@ -1295,6 +1341,10 @@ def cmd_state(args):
     # What the game needs to run that is not there yet: the front end says
     # so on the game's page and before a copy (it does not stop either).
     warnings = []
+    clocks = info["local"].get("handheld_clocks", "").split(" #", 1)[0].strip()
+    if clocks and clocks not in profile_mod().CLOCKS:
+        warnings.append({"id": "handheld_clocks", "text":
+                         "Invalid handheld_clocks in the profile; choose a valid clock setting before generating game.ini."})
     # A pack to build again (another dump, a new compiler) is the step's
     # own message: the game still has one.
     spack = os.path.expanduser(info["local"].get("shader_pack") or "")
@@ -1360,8 +1410,15 @@ def cmd_set_local(args):
             except ValueError as e:
                 raise Failure("bad_value", "dlc_off: %s" % e)
             continue
-        v = pm.user_path(v)
-        want[k] = os.path.abspath(v) if v else ""
+        if k == "handheld_clocks":
+            if v and v not in pm.CLOCKS:
+                raise Failure("bad_value", "handheld_clocks must be one of: " + ", ".join(pm.CLOCKS))
+            want[k] = v
+        elif k in pm.PATH_KEYS:
+            v = pm.user_path(v)
+            want[k] = os.path.abspath(v) if v else ""
+        else:
+            want[k] = v
     if want.get("icon"):
         # The same rule as make game (pack-game.py), told now rather than at
         # the build.
@@ -1763,11 +1820,22 @@ def cmd_slim_assets(args):
 
 def push_asset_image(sd, card, profile, folder, flags, stamp):
     work = job_dir(folder)
-    if not isinstance(stamp, list):
-        return sd.cmd_push_romfs(card, [profile, *flags], work_dir=work)
+    if isinstance(stamp, list) and len(stamp) == 2:
+        root, generation = stamp
+    elif isinstance(stamp, dict) and "root" in stamp:
+        root = stamp["root"]
+        active = asset_override(folder, root)
+        if romfs_source_stamp(root, active) != stamp:
+            raise Failure("slim_changed", "RomFS changed. Retry the copy.")
+        if not active:
+            result = sd.cmd_push_romfs(card, [profile, *flags], work_dir=work)
+            return romfs_copy_layout(sd, card, folder, result)
+        generation = os.path.basename(active)
+    else:
+        result = sd.cmd_push_romfs(card, [profile, *flags], work_dir=work)
+        return romfs_copy_layout(sd, card, folder, result)
     if "--loose-romfs" in flags:
         raise Failure("usage", "Choose packed RomFS to include the verified texture overrides.")
-    root, generation = stamp
     overlay = asset_override(folder, root)
     if not overlay or os.path.basename(overlay) != generation:
         raise Failure("slim_changed", "Texture overrides changed. Retry the copy.")
@@ -1790,7 +1858,8 @@ def push_asset_image(sd, card, profile, folder, flags, stamp):
 
     pack.packed_image = packed
     try:
-        return sd.cmd_push_romfs(card, [profile, "--pack-romfs"], work_dir=work)
+        return romfs_copy_layout(sd, card, folder,
+                                 sd.cmd_push_romfs(card, [profile, "--pack-romfs"], work_dir=work))
     finally:
         pack.packed_image = original
 
@@ -3236,6 +3305,24 @@ def game_ini_hash(folder):
     return h.hexdigest()
 
 
+def romfs_source_stamp(root, overlay):
+    """Fingerprint the files actually selected by the overlay."""
+    files = {rel.replace(os.sep, "/"): os.path.join(root, rel)
+             for rel, _ in asset_files(root)}
+    if overlay:
+        files.update({rel.replace(os.sep, "/"): os.path.join(overlay, rel)
+                      for rel, _ in asset_files(overlay)})
+    digest = hashlib.sha256()
+    for rel, path in sorted(files.items()):
+        digest.update(rel.encode("utf-8") + b"\0")
+        content = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                content.update(block)
+        digest.update(content.digest())
+    return {"root": root, "digest": digest.hexdigest()}
+
+
 def copy_now(info, folder):
     """Each part as push would copy it now; None: nothing to copy."""
     sd = script("sdftp", "sdftp.py")
@@ -3259,8 +3346,8 @@ def copy_now(info, folder):
         "pack": None, "movies": None,
     }
     overlay = asset_override(folder, now["romfs"])
-    if overlay:
-        now["romfs"] = [romfs, os.path.basename(overlay)]
+    if now["romfs"]:
+        now["romfs"] = romfs_source_stamp(romfs, overlay)
     pack = os.path.expanduser(info["local"].get("shader_pack") or "")
     if pack and os.path.isfile(pack):
         pdir = os.path.dirname(os.path.abspath(pack))
@@ -3848,6 +3935,38 @@ def cmd_card(args, via):
     return with_card(via, fn)
 
 
+def romfs_copy_layout(sd, card, folder, result):
+    if not isinstance(result, dict) or not isinstance(result.get("version"), int):
+        return result
+    result = dict(result)
+    if result.get("image_id") is not None:
+        result["layout"] = "image"
+    else:
+        dest = sd.romfs_destination(folder, result["version"])
+        index = dest + "/" + sd.ROMFS_PACK_DIR + "/" + sd.ROMFS_PACK_INDEX
+        result["layout"] = "indexed" if card.size(index) is not None else "loose"
+    return result
+
+
+def romfs_index_complete(sd, card, directory):
+    index = directory + "/" + sd.ROMFS_PACK_INDEX
+    size = card.size(index)
+    if not size or size > 64 * 1024 * 1024:
+        return False
+    data = card.read(index)
+    if data is None or len(data) != size:
+        return False
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "index")
+            with open(path, "wb") as f:
+                f.write(data)
+            sizes, _ = sd.o2n_romfs_pack.read_index(path)
+        return all(card.size(directory + "/" + str(i)) == n for i, n in enumerate(sizes))
+    except (OSError, ValueError, UnicodeError, sd.o2n_romfs_pack.Error):
+        return False
+
+
 def romfs_copy_present(sd, card, folder, record, targets):
     pack = sd.o2n_romfs_pack
     version = record.get("version")
@@ -3857,7 +3976,20 @@ def romfs_copy_present(sd, card, folder, record, targets):
         image_id = record["image_id"]
         if image_id is not None:
             return sd.image_complete(card, image, image_id)
-        return card.is_dir(dest + "/romfs") and card.size(image + "/" + pack.MANIFEST) is None
+        if card.size(image + "/" + pack.MANIFEST) is not None:
+            return False
+        indexed = dest + "/" + sd.ROMFS_PACK_DIR
+        layout = record.get("layout")
+        if layout == "indexed":
+            return romfs_index_complete(sd, card, indexed)
+        if layout == "loose":
+            return (card.size(indexed + "/" + sd.ROMFS_PACK_INDEX) is None and
+                    card.is_dir(dest + "/romfs"))
+        if layout is not None:
+            return False
+        if card.size(indexed + "/" + sd.ROMFS_PACK_INDEX) is not None:
+            return romfs_index_complete(sd, card, indexed)
+        return card.is_dir(dest + "/romfs")
     # Older records only stored the source path. Check the representations
     # the card has, and require a complete image wherever it takes precedence.
     for part, path in targets:
@@ -3866,9 +3998,16 @@ def romfs_copy_present(sd, card, folder, record, targets):
         if path.endswith("/" + pack.IMAGE_DIR):
             if sd.image_complete(card, path):
                 return True
+        elif path.endswith("/" + sd.ROMFS_PACK_DIR):
+            image = path.rsplit("/", 1)[0] + "/" + pack.IMAGE_DIR
+            if (card.size(image + "/" + pack.MANIFEST) is None and
+                    romfs_index_complete(sd, card, path)):
+                return True
         else:
             image = path.rsplit("/", 1)[0] + "/" + pack.IMAGE_DIR
-            if card.is_dir(path) and card.size(image + "/" + pack.MANIFEST) is None:
+            indexed = path.rsplit("/", 1)[0] + "/" + sd.ROMFS_PACK_DIR
+            if (card.is_dir(path) and card.size(image + "/" + pack.MANIFEST) is None and
+                    card.size(indexed + "/" + sd.ROMFS_PACK_INDEX) is None):
                 return True
     return False
 
@@ -4059,8 +4198,13 @@ def copied_version(sd, part, pid):
         v = next((e[1] for e in stamp if isinstance(e, list) and len(e) == 2 and
                   e[0] == "version"), None)
         return v if isinstance(v, int) else None
-    if pid == "romfs" and isinstance(stamp, str):
-        return sd.o2n_profile.dump_version(os.path.join(os.path.dirname(stamp), "exefs"))
+    if pid == "romfs":
+        if isinstance(part, dict) and isinstance(part.get("version"), int):
+            return part["version"]
+        if isinstance(stamp, dict):
+            stamp = stamp.get("root")
+        if isinstance(stamp, str):
+            return sd.o2n_profile.dump_version(os.path.join(os.path.dirname(stamp), "exefs"))
     return None
 
 
@@ -4769,6 +4913,12 @@ def main(argv):
         # As from scripts/env.sh in the checkout: relative paths in .env and
         # the scripts' own defaults are the checkout's.
         os.chdir(REPO)
+        if os.path.isdir(os.path.join(REPO, ".o2n-toolkit-transaction")):
+            spec = importlib.util.spec_from_file_location("o2n_fetch_recovery",
+                                                          os.path.join(HERE, "o2n_fetch.py"))
+            fetch = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(fetch)
+            fetch.recover_toolkit(REPO)
         os.environ.setdefault("O2N_ROOT", REPO)
         load_env_file(REPO)
         if via:

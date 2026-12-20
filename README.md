@@ -143,7 +143,8 @@ compiled with the patched `o2n-uam` without register spills.
 
 ## Getting started (Windows, Linux & Switch)
 
-You need a Switch 1 with Atmosphère, signature patches and an NSP installer,
+You need a Switch 1 on firmware 23.5.0 or newer with Atmosphère, signature
+patches and an NSP installer,
 your console's `prod.keys`, and your own game dump (`exefs` and `romfs`
 folders or a `.nup` file). Install FFmpeg on the PC for movie re-encoding.
 

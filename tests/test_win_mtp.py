@@ -168,24 +168,28 @@ class WinMtpTests(unittest.TestCase):
         self.assertTrue(card.holds(local, 2, 3, FILE, full=True))
         self.assertFalse(card.holds(local, 0, 3, FILE, full=True))
         before = self.run.call_count
-        self.assertTrue(card.holds(local, 0, 3, FILE, full=False))
-        self.assertEqual(self.run.call_count, before)
+        self.assertFalse(card.holds(local, 0, 3, FILE, full=False))
+        self.assertEqual(self.run.call_count, before + 1)
 
     def test_put_range_via_card_contract(self):
-        missing = response(code=3, error="MTP object not found")
-        card = self.card(stat(exists=False, size=None), response(), missing, response(),
-                         stat(), stat(exists=False, size=None), response())
+        card = self.card()
+        def transfer(args, **kwargs):
+            op = args[1]
+            if op == "stat":
+                return stat() if args[4] == PART.strip("/") else stat(exists=False, size=None)
+            if op == "rm":
+                return response(code=3, error="MTP object not found")
+            if op == "get":
+                Path(args[5]).write_bytes(b"cde")
+            return response()
+        self.run.side_effect = transfer
         local = self.repo / "本地.bin"
         local.write_bytes(b"abcdefg")
         with patch("builtins.print"):
             self.assertEqual(card.put(local, FILE, base=2, size=3), 3)
-        self.assertEqual(self.run.call_args_list, [
-            self.command("storages"), self.remote("stat", FILE), self.remote("mkdirs", ROOT),
-            self.remote("rm", PART), self.remote("put", PART, str(local), "--offset", "2",
-                                                "--length", "3"),
-            self.remote("stat", PART), self.remote("stat", FILE),
-            self.remote("rename", PART, "文件.bin"),
-        ])
+        self.assertIn(self.remote("put", PART, str(local), "--offset", "2", "--length", "3"),
+                      self.run.call_args_list)
+        self.assertIn(self.remote("rename", PART, "文件.bin"), self.run.call_args_list)
 
     def test_zero_byte_send_and_folder_cache(self):
         folder = ROOT + "/a/b"

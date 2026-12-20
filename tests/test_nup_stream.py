@@ -118,6 +118,30 @@ class Stream(unittest.TestCase):
         self.assertIn("shaders: 0", (out / "summary.txt").read_text())
         self.assertFalse((self.root / "romfs").exists())
 
+    def test_default_rechecks_same_size_once(self):
+        out = self.root / "dump"
+        with nup.Nup(self.src) as archive:
+            nup.extract(archive, out)
+            asset = out / "base/romfs/asset.bin"
+            asset.write_bytes(b"xxxx")
+            blocks = archive.blocks
+
+            def interrupt(i):
+                if archive.files[i][0] == b"asset.bin":
+                    raise InterruptedError()
+                return blocks(i)
+
+            with patch.object(archive, "blocks", interrupt), self.assertRaises(InterruptedError):
+                nup.extract(archive, out)
+            self.assertNotIn("base/romfs", nup.load_marker(out)["done"])
+            self.assertEqual(nup.extract(archive, out)["written"], 1)
+            self.assertEqual(asset.read_bytes(), b"data")
+            for resume in (False, True):
+                with patch.object(nup, "open", wraps=open, create=True) as opened:
+                    self.assertEqual(nup.extract(archive, out, resume=resume)["written"], 0)
+                reads = [a for a, _ in opened.call_args_list if Path(a[0]) == asset]
+                self.assertEqual(len(reads), 1)
+
     def test_interrupted_and_same_size_damage(self):
         out = self.root / "dump"
         with nup.Nup(self.src) as archive:

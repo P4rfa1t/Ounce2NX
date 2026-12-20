@@ -62,8 +62,7 @@ static uint32_t restore(uint64_t a, bool fault, bool lazy, RestoreReason *why)
             z->last_failure = O2N_POOL_INFO;
             return O2N_COMMIT_RC_LIMIT;
         }
-        if (used < total && o2n_zram_can_trim(total - used, z->spares)) {
-            o2n_zram_trim(z);
+        if (used < total && o2n_zram_trim_normal(z, total - used)) {
             if (svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) {
                 z->last_failure = O2N_POOL_INFO;
                 return O2N_COMMIT_RC_LIMIT;
@@ -110,10 +109,13 @@ static uint32_t restore(uint64_t a, bool fault, bool lazy, RestoreReason *why)
     if (ok) {
         rc = lazy ? o2n_lzram_resume(a)
                   : o2n_zram_restore(&g_o2n_zram, a, o2n_zram_seconds(), fault);
+        if (!rc && !lazy && g_o2n_zram.audit) {
+            o2n_zram_before_resume(&g_o2n_zram, a);
+        }
     }
-    while (n) {
-        svcSetThreadActivity(stopped[--n], ThreadActivity_Runnable);
-    }
+    /* A resume failure requests a fatal stop, not another map. Preserve
+       the actual result so the caller can finish physical accounting. */
+    o2n_gate_resume_threads(stopped, n);
     o2n_pause_unlock();
     return rc;
 }

@@ -12,8 +12,8 @@ Every command works every way (scripts/o2n_card.py):
 O2N_VIA sets the way when --via is not given. Writes are confined to
 /switch/ounce2nx/; nothing else on the card is touched. Every file goes to
 <name>.part, is checked (size and SHA-256 of sampled ranges; small files and
---full: the whole file; over USB the size, --full reads it back into a
-temporary file in --tmp DIR) and only then replaces <name>. A file that is
+--full: the whole file; over USB the whole file is read back into a temporary
+file in --tmp DIR) and only then replaces <name>. A file that is
 there already with the same bytes is left alone. Over FTP an interrupted
 copy resumes where it stopped; over USB a file is copied whole again.
 
@@ -174,6 +174,7 @@ import contextlib
 import glob
 import hashlib
 import io
+import json
 import os
 import posixpath
 import re
@@ -405,6 +406,33 @@ def image_complete(card, image_dir, image_id=None):
             all(card.size(image_dir + "/" + name) == size for name, size in manifest.chunks()))
 
 
+def recover_image_cleanup(card, image_dir):
+    """Finish cleanup only after the published replacement is complete."""
+    journal = image_dir + "/manifest.previous.o2n"
+    size = card.size(journal)
+    if size is None:
+        return
+    if not size or size > o2n_romfs_pack.MAX_MANIFEST:
+        raise o2n_card.CardError("invalid RomFS cleanup journal: %s" % journal)
+    try:
+        previous = o2n_romfs_pack.parse_manifest(card.read(journal))
+    except (ValueError, TypeError) as e:
+        raise o2n_card.CardError("invalid RomFS cleanup journal: %s" % journal) from e
+    current = read_image_manifest(card, image_dir)
+    if current is None or not image_complete(card, image_dir, current.id):
+        raise o2n_card.CardError("cannot recover RomFS cleanup without a complete published image")
+    if current.id == previous.id:
+        return
+    keep = {name for name, _ in current.chunks()}
+    for name, _ in previous.chunks():
+        path = image_dir + "/" + name
+        if name not in keep and card.size(path) is not None:
+            if not card.remove(path) and card.size(path) is not None:
+                raise o2n_card.CardError("cannot remove old RomFS chunk %s" % path)
+    if not card.remove(journal) and card.size(journal) is not None:
+        raise o2n_card.CardError("cannot remove RomFS cleanup journal %s" % journal)
+
+
 def push_romfs(card, prof, full, *, profile, mode=None, work_dir=None):
     src = romfs_source(prof)
     if not os.path.isdir(src):
@@ -413,8 +441,12 @@ def push_romfs(card, prof, full, *, profile, mode=None, work_dir=None):
     image_dir = dest + "/" + o2n_romfs_pack.IMAGE_DIR
     marker = image_dir + "/" + o2n_romfs_pack.MANIFEST
     index = dest + "/" + ROMFS_PACK_DIR + "/" + ROMFS_PACK_INDEX
+    recover_image_cleanup(card, image_dir)
     if mode == "indexed" or (mode is None and romfs_entries(src) > ROMFS_FOLDER_MAX):
         push_romfs_pack(card, src, dest + "/romfs", full)
+        journal = image_dir + "/manifest.previous.o2n"
+        if card.size(journal) is not None and not card.remove(journal):
+            raise o2n_card.CardError("cannot remove RomFS cleanup journal %s" % journal)
         if card.size(marker) is not None:
             card.remove(marker)
         return {"version": prof["version"], "image_id": None}
@@ -429,6 +461,9 @@ def push_romfs(card, prof, full, *, profile, mode=None, work_dir=None):
             card.remove(index)
         # Switch to loose data only after it is ready. The old chunks can
         # still be reused by another packed push or removed with Game data.
+        journal = image_dir + "/manifest.previous.o2n"
+        if card.size(journal) is not None and not card.remove(journal):
+            raise o2n_card.CardError("cannot remove RomFS cleanup journal %s" % journal)
         if (card.size(marker) is not None and not card.remove(marker) and
                 card.size(marker) is not None):
             raise o2n_card.CardError("cannot unpublish packed RomFS at %s" % marker)
@@ -439,6 +474,7 @@ def push_romfs(card, prof, full, *, profile, mode=None, work_dir=None):
         version = o2n_profile.chosen_version(profile)
         if version is not None:
             work_dir = os.path.join(work_dir, str(version))
+    previous = read_image_manifest(card, image_dir)
     out = os.path.join(work_dir, "romfs-img")
     hide = read_romfs_hide(profile, prof)
     try:
@@ -446,7 +482,10 @@ def push_romfs(card, prof, full, *, profile, mode=None, work_dir=None):
                                         progress=lambda line: print(line, flush=True)) as manifest:
             units = [(os.path.join(out, name), name, 0, size) for name, size in manifest.chunks()]
             push_romfs_units(card, image_dir, units, full)
+            if previous is not None and previous.id != manifest.id:
+                card.put_bytes(previous.encode(), image_dir + "/manifest.previous.o2n")
             card.put_bytes(manifest.encode(), marker)
+            recover_image_cleanup(card, image_dir)
             if card.size(index) is not None:
                 card.remove(index)
             return {"version": prof["version"], "image_id": manifest.id}
@@ -1562,7 +1601,7 @@ def read_patches(path):
 
 
 SWAP_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16}) ([0-9a-fA-F]{16})(?: .*)?")
-SHADER_SWAP_MAX = 384  # O2N_SHADER_SWAP_MAX
+SHADER_SWAP_MAX = 400  # O2N_SHADER_SWAP_MAX
 DEPTH_OFF_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16})(?: .*)?")
 SHADER_DEPTH_OFF_MAX = 64  # O2N_SHADER_DEPTH_OFF_MAX
 
@@ -2018,7 +2057,7 @@ def ini_text(profile, exefs=None):
                  "(include/o2n/patch.h).\n")
         info += "".join("code = %s\n" % v for v in code)
         print("game.ini: %d code line(s)" % len(code))
-    swaps = read_shader_swaps(profile, options)
+    swaps = available_swaps(profile, prof, read_shader_swaps(profile, options))
     if swaps:
         info += ("# Shaders loaded as replacements from the pack while their option is on\n"
                  "# (include/o2n/config.h).\n")
@@ -2060,6 +2099,8 @@ def ini_text(profile, exefs=None):
         print("game.ini: performance_profile = %s" % p)
     else:
         clocks = prof.get("handheld_clocks")
+        if clocks and clocks not in o2n_profile.CLOCKS:
+            die("invalid handheld_clocks in local.ini, expected one of " + ", ".join(o2n_profile.CLOCKS))
         if clocks:
             info += "# Handheld clocks from local.ini.\nhandheld_clocks = %s\n" % clocks
             print("game.ini: handheld_clocks = %s" % clocks)
@@ -2078,6 +2119,26 @@ def ini_text(profile, exefs=None):
         info += "heap_free = %s\n" % heap
         print("game.ini: heap_free = %s" % heap.split()[0])
     probes, tests, values = read_probes(profile)
+    trace = read_key_lines(profile, "record_trace")
+    if trace:
+        if len(trace) != 1 or len(probes) + 2 > PROBE_MAX:
+            die("record_trace requires one descriptor and two unused probe slots")
+        at, line = trace[0]
+        fields = line.split()
+        if fields and fields[-1] == "hold":
+            fields.pop()
+        if (len(fields) != 20 or not re.fullmatch(r"[0-9a-f]{32}", fields[0]) or
+                any(not re.fullmatch(r"(?:0x[0-9A-Fa-f]{1,8}|0|[1-9][0-9]{0,9})", field)
+                    for field in fields[1:])):
+            die("%s: malformed record_trace" % at)
+        nums = [int(field, 0) for field in fields[1:]]
+        table, stack, inline, stride, version = nums[-5:]
+        if (max(nums) > 0xffffffff or max(nums[6:14]) > 30 or
+                len(set(nums[:6:2])) != 3 or any(n % 4 for n in nums[:6:2]) or
+                not version or any(n % 8 for n in nums[-5:-1]) or table > 65536 or stack > 4096 or
+                not 16 <= stride <= 4096 or not stride <= inline <= 1 << 20 or inline % stride):
+            die("%s: invalid record_trace layout" % at)
+        info += "record_trace = %s\n" % line
     if probes:
         info += "# Probes and their tests (include/o2n/gamelog.h).\n"
         info += "".join("probe = %s\n" % v for v in probes)
@@ -2352,23 +2413,37 @@ def pack_keys(path):
         if len(head) < 16 or head[:8] not in PACK_MAGICS:
             die("%s is not a shader pack (tools/host/o2n_shpack.py)" % path)
         count = struct.unpack_from("<I", head, 8)[0]
+        if not 0 < count <= (1 << 20):
+            die("%s: invalid shader count" % path)
         index = f.read(16 * count)
     if len(index) < 16 * count:
         die("%s: its index is cut short" % path)
-    return {struct.unpack_from("<Q", index, 16 * i)[0] for i in range(count)}
+    length = os.path.getsize(path)
+    previous = -1
+    keys = set()
+    for i in range(count):
+        key, offset, size = struct.unpack_from("<QII", index, 16 * i)
+        if (key <= previous or offset < 16 + 16 * count or offset + size > length or not size or
+                (head[:8] == b"O2NSHPK2" and (offset % 8 or not 4 < size <= (64 << 20) or
+                                              offset + size > 0xffffffff))):
+            die("%s: invalid shader index entry %d" % (path, i))
+        keys.add(key)
+        previous = key
+    return keys
 
 
-def check_swap_targets(profile):
-    """Every shader_swap replacement must be in the packs the console gets
-    from the profile's shader_pack folder (its parts and shaders.fix.pack),
-    or its option silently runs the game's own shader. Stops otherwise;
-    without the pack on this machine there is nothing to check."""
+def check_swap_targets(profile, strict=False):
     prof = read_profile(profile)
     options, _ = read_patches(profile)
-    swaps = [SWAP_RE.fullmatch(v) for v in read_shader_swaps(profile, options)]
+    return available_swaps(profile, prof, read_shader_swaps(profile, options), strict)
+
+
+def available_swaps(profile, prof, swaps, strict=False):
+    """Keep offline config generation possible when the local pack is absent."""
+    strict = strict or os.environ.get('O2N_STRICT_SWAPS') == '1'
     pack = os.path.expanduser(prof.get("shader_pack") or "")
     if not swaps or not pack or not os.path.isfile(pack):
-        return
+        return swaps
     files = pack_parts(pack)
     fix = os.path.join(os.path.dirname(pack), PACK_FIX_NAME)
     if os.path.isfile(fix):
@@ -2376,12 +2451,24 @@ def check_swap_targets(profile):
     have = set()
     for f in files:
         have |= pack_keys(f)
-    missing = ["%s (%s)" % (m.group(3).lower(), "@" + m.group(1) if m.group(1) else "always")
-               for m in swaps if int(m.group(3), 16) not in have]
+    kept, missing, optional = [], [], set()
+    for row in swaps:
+        match = SWAP_RE.fullmatch(row)
+        target = match[3].lower()
+        if int(target, 16) in have:
+            kept.append(row)
+        elif strict or not match[1]:
+            missing.append(target)
+        else:
+            optional.add(target)
     if missing:
         die("shader_swap replacement(s) %s are in neither the shader pack nor %s in %s; "
             "build the pack with tools/shaders/o2n_shbuild.py --profile %s (docs/usage.md)" %
             (", ".join(sorted(set(missing))), PACK_FIX_NAME, os.path.dirname(pack), profile))
+    if optional:
+        print('sdftp: warning: skipping missing optional shader_swap targets ' +
+              ', '.join(sorted(optional)), file=sys.stderr)
+    return kept
 
 
 def push_sbuf(card, prof, required):
@@ -2396,6 +2483,7 @@ def push_sbuf(card, prof, required):
         data = f.read()
     if data[:8] != SBUF_MAGIC or len(data) < 16 or (len(data) - 16) % 48:
         die("%s is not a storage slot table (tools/host/o2n_shpack.py --sbuf-table)" % src)
+    recover_shader_publication(card, "%s/games/%s" % (ROOT, prof["folder"]))
     card.put_bytes(data, "%s/games/%s/%s" % (ROOT, prof["folder"], SBUF_NAME))
 
 
@@ -2411,6 +2499,7 @@ def push_gsfold(card, prof, required):
         data = f.read()
     if data[:8] != GSFOLD_MAGIC or len(data) < 16 or (len(data) - 16) % 128:
         die("%s is not a geometry shader fold table (tools/shaders/o2n_gsfold.py)" % src)
+    recover_shader_publication(card, "%s/games/%s" % (ROOT, prof["folder"]))
     card.put_bytes(data, "%s/games/%s/%s" % (ROOT, prof["folder"], GSFOLD_NAME))
 
 
@@ -2421,6 +2510,7 @@ def push_fix(card, prof, required):
     src = os.path.join(os.path.dirname(os.path.expanduser(prof.get("shader_pack", ""))),
                        PACK_FIX_NAME)
     remote = "%s/games/%s/%s" % (ROOT, prof["folder"], PACK_FIX_NAME)
+    recover_shader_publication(card, "%s/games/%s" % (ROOT, prof["folder"]))
     if not os.path.isfile(src):
         if required:
             die("no %s next to the profile's shader_pack" % src)
@@ -2497,34 +2587,120 @@ def cmd_push_game(card, args):
     push_settings_app(card)
 
 
-def push_pack(card, prof):
-    """The shader pack, its parts, its storage and fold tables and its fix
-    pack."""
-    parts = pack_parts(os.path.expanduser(prof["shader_pack"]))
+def shader_names():
+    return ([PACK_NAME] + [PACK_PART_FMT % n for n in range(1, PACK_PARTS)] +
+            [PACK_FIX_NAME, IDENTITY_NAME, SBUF_NAME, GSFOLD_NAME])
+
+
+def shader_remove(card, path):
+    if card.size(path) is not None and not card.remove(path):
+        raise o2n_card.CardError("cannot remove %s" % path)
+
+
+def recover_shader_publication(card, directory):
+    """Roll back an interrupted transaction while its boot guard stays present."""
+    marker = directory + "/shaders.publish.pending"
+    raw = card.read(marker)
+    if raw is None:
+        return
+    try:
+        state = json.loads(raw.decode("utf-8"))
+        old = state["old"]
+        if (state.get("version") != 1 or not isinstance(old, dict) or
+                set(old) != set(shader_names()) or
+                any(type(value) is not bool for value in old.values())):
+            raise ValueError("invalid journal")
+    except (ValueError, KeyError, TypeError, UnicodeError) as e:
+        raise o2n_card.CardError("invalid shader recovery marker %s: %s" % (marker, e)) from e
+    for name in shader_names():
+        path = directory + "/" + name
+        backup = path + ".o2n-shader-backup"
+        if card.size(backup) is not None:
+            shader_remove(card, path)
+            card.rename(backup, path)
+        elif old[name]:
+            if card.size(path) is None:
+                raise o2n_card.CardError("missing shader recovery copy for %s" % path)
+        else:
+            shader_remove(card, path)
+    shader_remove(card, marker)
+
+
+def shader_preflight(prof):
+    pack = os.path.expanduser(prof["shader_pack"])
+    parts = pack_parts(pack)
+    base = pack[:-5] if pack.endswith(".pack") else pack
+    for n in range(len(parts), PACK_PARTS):
+        if os.path.isfile("%s.%d.pack" % (base, n)):
+            die("shader pack parts are not consecutive: %s.%d.pack" % (base, n))
+    files = {}
     for n, part in enumerate(parts):
-        with open(part, "rb") as f:
-            if f.read(8) not in PACK_MAGICS:
-                die("%s is not a shader pack (tools/host/o2n_shpack.py)" % part)
-        name = PACK_NAME if n == 0 else PACK_PART_FMT % n
-        card.put(part, "%s/games/%s/%s" % (ROOT, prof["folder"], name))
-    push_sbuf(card, prof, False)
-    push_gsfold(card, prof, False)
-    push_fix(card, prof, False)
-    table = os.path.join(os.path.dirname(parts[0]), IDENTITY_NAME)
-    remote = "%s/games/%s/%s" % (ROOT, prof["folder"], IDENTITY_NAME)
+        keys = pack_keys(part)
+        if not keys:
+            die("%s is an empty shader pack" % part)
+        files[PACK_NAME if n == 0 else PACK_PART_FMT % n] = part
+    folder = os.path.dirname(pack)
+    fix = os.path.join(folder, PACK_FIX_NAME)
+    if os.path.isfile(fix):
+        if not pack_keys(fix):
+            die("%s is an empty shader pack" % fix)
+        files[PACK_FIX_NAME] = fix
+    for name, magic, entry_size, maximum in ((SBUF_NAME, SBUF_MAGIC, 48, 16384),
+                                               (GSFOLD_NAME, GSFOLD_MAGIC, 128, 4096)):
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                data = f.read(17 + entry_size * maximum)
+            if (len(data) < 16 or data[:8] != magic or
+                    struct.unpack_from("<I", data, 8)[0] > maximum or
+                    len(data) != 16 + entry_size * struct.unpack_from("<I", data, 8)[0]):
+                die("invalid shader table %s" % path)
+            files[name] = path
+    table = os.path.join(folder, IDENTITY_NAME)
     if os.path.isfile(table):
         with open(table, "rb") as f:
             data = f.read((4 << 20) + 41)
         if (not 40 < len(data) <= (4 << 20) + 40 or len(data) % 40 or
                 data[:8] != b"O2NSID01" or hashlib.sha256(data[40:]).digest() != data[8:40]):
             die("invalid shader identity table %s" % table)
-        card.put_bytes(data, remote)
-    elif card.remove(remote):
-        print("  removed stale %s" % IDENTITY_NAME)
-    # Higher parts left from an earlier, larger pack would still be read.
-    for n in range(len(parts), PACK_PARTS):
-        if card.remove("%s/games/%s/%s" % (ROOT, prof["folder"], PACK_PART_FMT % n)):
-            print("  removed stale %s" % (PACK_PART_FMT % n))
+        files[IDENTITY_NAME] = table
+    return files
+
+
+def push_pack(card, prof):
+    """Stage and verify the whole shader set, then switch it behind a boot guard."""
+    files = shader_preflight(prof)
+    directory = "%s/games/%s" % (ROOT, prof["folder"])
+    marker = directory + "/shaders.publish.pending"
+    recover_shader_publication(card, directory)
+    card.mkdirs(directory)
+    names = shader_names()
+    # Backups without a marker belong to a transaction that already committed.
+    for name in names:
+        shader_remove(card, directory + "/" + name + ".o2n-shader-backup")
+    for name, local in files.items():
+        card.put(local, directory + "/" + name + ".o2n-shader-stage", full=True)
+    old = {name: card.size(directory + "/" + name) is not None for name in names}
+    card.put_bytes(json.dumps({"version": 1, "old": old}, sort_keys=True).encode("utf-8"), marker)
+    try:
+        # The guard is already visible; keep every previous file until commit.
+        for name in names:
+            path = directory + "/" + name
+            if old[name]:
+                card.rename(path, path + ".o2n-shader-backup")
+            if name in files:
+                card.rename(path + ".o2n-shader-stage", path)
+        shader_remove(card, marker)
+    except Exception:
+        # Disconnects can prevent rollback. The marker and backups remain for
+        # the next push, and the runtime must refuse to load while it exists.
+        try:
+            recover_shader_publication(card, directory)
+        except Exception:
+            pass
+        raise
+    for name in names:
+        shader_remove(card, directory + "/" + name + ".o2n-shader-backup")
 
 
 def cmd_push_pack(card, args):
@@ -2550,6 +2726,8 @@ def nsp_of(profile):
     prof = read_profile(profile)
     safe = o2n_profile.title_name(prof["name"], prof["folder"])
     nsp = o2n_profile.nsp_path(REPO, prof["name"], prof["folder"])
+    if os.path.exists(nsp + ".publication"):
+        die("NSP publication incomplete; reopen the game in the desktop app or rebuild first")
     if not os.path.isfile(nsp):
         die("%s not found; run 'make game PROFILE=%s'" % (nsp, profile))
     return nsp, safe
@@ -2708,7 +2886,8 @@ def rm_targets(card, folder, title, parts):
         if part not in parts:
             continue
         if part in ("romfs", "code"):
-            data_names = ["romfs", ROMFS_PACK_DIR, o2n_romfs_pack.IMAGE_DIR]
+            data_names = ["romfs", ROMFS_PACK_DIR, o2n_romfs_pack.IMAGE_DIR,
+                          "romfs.overlay.o2n-img", "overlay-manifest.ini"]
             if part == "romfs":
                 add(part, game, data_names, top)
             for v in folders:
@@ -2733,6 +2912,8 @@ def rm_targets(card, folder, title, parts):
         elif part == "logs":
             add(part, game, ["logs", DRAWDUMP_NAME], top)
         elif part == "settings":
+            if "settings.ini.o2n-pending" in top:
+                die("Settings recovery pending. Open the game's settings before removing them.")
             for name in ("settings.ext.ini", "settings.ini"):
                 add(part, game, [name + ".bak", *with_parts(name)], top)
         elif part == "title":

@@ -92,6 +92,9 @@ static void record_dump(unsigned reg, uint64_t addr)
         o2n_pause_unlock();
         return;
     }
+    O2nZramCheck check;
+    bool audited = g_o2n_zram.audit != NULL;
+    bool found = o2n_zram_last_check(&g_o2n_zram, addr, &check);
     bool pinned = o2n_zram_pinned(&g_o2n_zram, addr);
     bool compressed = o2n_zram_out(&g_o2n_zram, addr);
     unsigned long words[10];
@@ -111,6 +114,16 @@ static void record_dump(unsigned reg, uint64_t addr)
     }
     __atomic_store_n(&g_o2n_phys_owner, 0, __ATOMIC_RELEASE);
     o2n_pause_unlock();
+    if (found) {
+        O2N_ERR("  zram audit: block=%lx seq=%u/%u stage=%s rc=%x full=%u fault=%u card=%u "
+                "before=%lx decoded=%lx copy=%lx resume=%lx",
+                (unsigned long)check.addr, check.save_id, check.restore_id, o2n_zram_stage(check.stage),
+                check.rc, (unsigned)check.full, (unsigned)check.fault, (unsigned)check.card,
+                (unsigned long)check.before, (unsigned long)check.decoded, (unsigned long)check.copied,
+                (unsigned long)check.resume);
+    } else if (audited) {
+        O2N_ERR("  zram audit: block=%lx no retained check", (unsigned long)(addr & ~(O2N_GB_CHUNK - 1)));
+    }
     O2N_ERR("  zram %u pinned %u words %u", compressed, pinned, n);
     if (n == 10) {
         O2N_ERR("  preceding %016lx %016lx", words[0], words[1]);

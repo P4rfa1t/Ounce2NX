@@ -56,6 +56,8 @@ bool o2n_gate_writable(uint64_t addr, uint64_t size) { return addr && size && wr
 void o2n_log(int level, const char *fmt, ...) { (void)level; (void)fmt; }
 void o2n_log_long(int level, const char *fmt, ...) { (void)level; (void)fmt; }
 
+#include "o2n/cardq.h"
+O2nCardQ g_o2n_cardq;
 #define O2N_ROMFS_HOST_TEST
 #include "../src/runtime/romfs_io.c"
 
@@ -74,6 +76,11 @@ static void read_at(uint64_t off, uint64_t size)
 
 int main(void)
 {
+    O2nRomfsStreams overlap = {0};
+    overlap.stream[0] = (O2nRomfsStream){.key = 7, .stamp = 1, .valid = 4096};
+    overlap.stream[1] = (O2nRomfsStream){.key = 7, .stamp = 2, .start = 2048, .valid = 8192};
+    O2nRomfsWindow hit = o2n_romfs_window(&overlap, 7, 3072, 16384, 4096, 4096);
+    assert(hit.slot == 1 && hit.skip == 1024 && hit.cached == 4096 && !hit.fetch);
     assert(sizeof(g_ahead_bytes) == 1u << 20);
     o2n_romfs_io_init_image(&file, 4096 * K);
     read_at(0, 4 * K);
@@ -124,6 +131,7 @@ int main(void)
     read_at(4088 * K, 8 * K);
     assert(last_size == 12 * K);
     assert(o2n_romfs_io_read(o2n_romfs_io_base(), 4096 * K, (uintptr_t)buf, 1) == O2N_FS_RC_OUT_OF_RANGE);
+    assert(!g_o2n_cardq.readers && g_o2n_cardq.reads[O2N_CARDQ_ROMFS]);
 
     o2n_romfs_io_init_image(&file, 4096 * K);
     for (unsigned i = 0; i < 4; i++) read_at(i * 512 * K, 4 * K);

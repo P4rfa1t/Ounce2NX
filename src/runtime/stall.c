@@ -16,6 +16,8 @@
 
 #include "o2n/boot.h"
 #include "o2n/config.h"
+#include "o2n/commit.h"
+#include "o2n/commit_boot.h"
 #include "o2n/cpuload.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
@@ -441,7 +443,7 @@ static void snap_thread(Snap *s, bool details)
             fp = next;
         }
     }
-    svcSetThreadActivity(s->handle, ThreadActivity_Runnable);
+    o2n_gate_resume_threads(&s->handle, 1);
 }
 
 /* Freeze reports use a separate worker: storage or a diagnostic provider may
@@ -473,6 +475,71 @@ typedef struct {
 } FreezeThread;
 
 static FreezeThread g_freeze_threads[O2N_GATE_MAX_THREADS + 2];
+
+typedef struct {
+    uint64_t tid, delta, addr[10]; /* PC, LR, then up to eight callers */
+    unsigned count;
+} FreezeChain;
+
+/* The 300 ms tier fires once per gap. Measure a short interval here so
+   even a frame that finishes before the 500 ms tier can be attributed.
+   Only this diagnostic worker sleeps, with no locks or pauses held. */
+static void freeze_chain(O2nFreezeEvent e, unsigned first, unsigned n, FreezeChain *out)
+{
+    if (first >= n) {
+        return;
+    }
+    u64 start = armGetSystemTick();
+    svcSleepThread(16000000);
+    u64 elapsed = armGetSystemTick() - start;
+    if (armTicksToNs(elapsed) < 8000000 || armTicksToNs(elapsed) > 50000000) {
+        return;
+    }
+    FreezeThread *best = NULL;
+    for (unsigned i = first; i < n; i++) {
+        FreezeThread *s = &g_freeze_threads[i];
+        u64 cpu;
+        if (s->tid && s->cpu != UINT64_MAX &&
+            R_SUCCEEDED(svcGetInfo(&cpu, InfoType_ThreadTickCount, s->handle, UINT64_MAX)) &&
+            cpu > s->cpu && cpu - s->cpu >= elapsed / 2 && cpu - s->cpu > out->delta) {
+            best = s;
+            out->delta = cpu - s->cpu;
+        }
+    }
+    if (!best || !o2n_pause_try()) {
+        return;
+    }
+    Handle h = best->handle;
+    u64 tid = 0;
+    if (__atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED) == e.frame &&
+        __atomic_load_n(&g_o2n_resume_ms, __ATOMIC_ACQUIRE) == e.resume &&
+        R_SUCCEEDED(svcGetThreadId(&tid, h)) && tid == best->tid &&
+        R_SUCCEEDED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
+        ThreadContext ctx;
+        if (R_SUCCEEDED(svcGetThreadContext3(&ctx, h))) {
+            out->tid = tid;
+            out->addr[out->count++] = ctx.pc.x;
+            out->addr[out->count++] = ctx.lr;
+            uint64_t game_fp = ctx.fp;
+            while (out->count < 10 && game_fp && !(game_fp & 15) && game_fp >= ctx.sp &&
+                   game_fp <= UINT64_MAX - 16 && o2n_commit_safe_reads() &&
+                   o2n_gate_readable(game_fp, 16)) {
+                uint64_t pair[2];
+                if (o2n_safe_copy(pair, (const void *)(uintptr_t)game_fp, sizeof(pair)) ||
+                    !pair[1] || (pair[1] & 3)) {
+                    break;
+                }
+                out->addr[out->count++] = pair[1];
+                if (pair[0] <= game_fp) {
+                    break;
+                }
+                game_fp = pair[0];
+            }
+        }
+        o2n_gate_resume_threads(&h, 1);
+    }
+    o2n_pause_unlock();
+}
 
 static FILE *freeze_open(const char *name, unsigned index)
 {
@@ -525,6 +592,10 @@ static void freeze_capture(O2nFreezeEvent e, bool backlog)
         }
     }
     bool advanced = __atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED) != frame;
+    FreezeChain chain = {0};
+    if (!stale && !advanced && (ms == 300 || (ms == 500 && e.skipped))) {
+        freeze_chain(e, n - count, n, &chain);
+    }
     bool locked = !stale && !advanced && ms >= 1000 && o2n_pause_try();
     if (locked) {
         for (uint32_t i = 0; i < n; i++) {
@@ -543,7 +614,7 @@ static void freeze_capture(O2nFreezeEvent e, bool backlog)
                     s->lr = ctx.lr;
                     s->sp = ctx.sp;
                 }
-                svcSetThreadActivity(s->handle, ThreadActivity_Runnable);
+                o2n_gate_resume_threads(&s->handle, 1);
             }
         }
         o2n_pause_unlock();
@@ -570,8 +641,19 @@ static void freeze_capture(O2nFreezeEvent e, bool backlog)
     f = freeze_open("freeze-threads.txt", 1);
     if (f) {
         fprintf(f, "%u ms frame=%u at=%llu %s %s\n", ms, frame, (unsigned long long)tick_ms, tag,
-                locked ? "snapshot" : stale ? "expired" : advanced ? "advanced" :
-                ms < 1000 ? "deferred" : "busy: pause lock held");
+                chain.count ? "sample" : locked ? "snapshot" : stale ? "expired" :
+                advanced ? "advanced" : ms < 1000 ? "deferred" : "busy: pause lock held");
+        if (chain.count) {
+            fprintf(f, "busy-game frame=%u tid=%llu delta_ticks=%llu", frame,
+                    (unsigned long long)chain.tid, (unsigned long long)chain.delta);
+            for (unsigned i = 0; i < chain.count; i++) {
+                char name[96];
+                o2n_gate_describe(chain.addr[i], name, sizeof(name));
+                fprintf(f, " %s=%llx(%s)", i == 0 ? "pc" : i == 1 ? "lr" : "caller",
+                        (unsigned long long)chain.addr[i], name);
+            }
+            fputc('\n', f);
+        }
         fputs(waits, f);
         if (!stale && !locked) {
             for (uint32_t i = 0; i < n; i++) {
@@ -1140,7 +1222,7 @@ static void prof_sample(uint32_t t)
         ret[nret++] = ctx.lr;
         nret += frame_walk(ctx.fp, ret + nret, PROF_DEPTH - nret);
     }
-    svcSetThreadActivity(h, ThreadActivity_Runnable);
+    o2n_gate_resume_threads(&h, 1);
     if (!pc) {
         g_prof_failed++;
         return;
@@ -1208,7 +1290,7 @@ static void prof_start(uint32_t frame, uint64_t ms)
                 }
             }
         }
-        svcSetThreadActivity(s.handle, ThreadActivity_Runnable);
+        o2n_gate_resume_threads(&s.handle, 1);
     }
     o2n_pause_unlock();
     /* Sampling starts once a thread is busy at a look. */
@@ -1424,7 +1506,7 @@ static void play_sample(uint8_t t, Handle h)
         ret[nret++] = ctx.lr;
         nret += frame_walk(ctx.fp, ret + nret, PROF_DEPTH - nret);
     }
-    svcSetThreadActivity(h, ThreadActivity_Runnable);
+    o2n_gate_resume_threads(&h, 1);
     if (!pc) {
         g_play_failed++;
         return;
@@ -1820,7 +1902,7 @@ static uint32_t relief_look(const uint32_t *h, uint32_t n, s64 pause_ns)
         }
         for (uint32_t i = 0; i < holds; i++) {
             if (held[i]) {
-                svcSetThreadActivity(held[i], ThreadActivity_Runnable);
+                o2n_gate_resume_threads(&held[i], 1);
             }
         }
         o2n_pause_unlock();
@@ -1947,7 +2029,7 @@ static uint32_t sv_pause(const uint64_t *k, uint32_t n, const uint64_t *c, uint3
         svcSleepThread(ns);
     }
     for (uint32_t i = 0; i < m; i++) {
-        svcSetThreadActivity(held[i], ThreadActivity_Runnable);
+        o2n_gate_resume_threads(&held[i], 1);
     }
     o2n_pause_unlock();
     for (uint32_t i = 0; i < nc; i++) {
@@ -2451,7 +2533,7 @@ static void busy_workers(uint32_t frames)
         }
         for (unsigned i = 0; i < 2; i++) {
             if (paused & (1u << i)) {
-                svcSetThreadActivity(top[i].h, ThreadActivity_Runnable);
+                o2n_gate_resume_threads(&top[i].h, 1);
             }
         }
         o2n_pause_unlock();

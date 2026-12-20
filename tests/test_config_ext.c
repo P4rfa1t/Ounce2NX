@@ -174,7 +174,8 @@ static void check_cleanup(void)
     gone(EXT ".bak");
 
     assert(!make_dir(EXT));
-    assert(!o2n_config_save(&cfg, MAIN) && contains(MAIN, MARKER));
+    assert(!o2n_config_save(&cfg, MAIN));
+    gone(MAIN);
     assert(!drop_dir(EXT));
     assert(o2n_config_save(&cfg, MAIN));
     write_file(MAIN ".bak", "");
@@ -183,6 +184,12 @@ static void check_cleanup(void)
     char err[512];
     assert(!o2n_remove_plan(ROOT, "sample", NULL, O2N_RM_BIT(O2N_RM_SETTINGS), &plan, err, sizeof(err)));
     assert(plan.count == 4);
+    assert(!make_dir(MAIN O2N_SETTINGS_PENDING_SUFFIX));
+    assert(o2n_remove_run(ROOT, "sample", NULL, &plan, NULL, NULL, err, sizeof(err)) < 0);
+    assert(contains(MAIN, MARKER) && contains(EXT, "version = "));
+    assert(o2n_remove_plan(ROOT, "sample", NULL, O2N_RM_BIT(O2N_RM_SETTINGS), &plan, err, sizeof(err)) < 0);
+    assert(!drop_dir(MAIN O2N_SETTINGS_PENDING_SUFFIX));
+    assert(!o2n_remove_plan(ROOT, "sample", NULL, O2N_RM_BIT(O2N_RM_SETTINGS), &plan, err, sizeof(err)));
     assert(!o2n_remove_run(ROOT, "sample", NULL, &plan, NULL, NULL, err, sizeof(err)));
     gone(MAIN);
     gone(EXT);
@@ -190,9 +197,37 @@ static void check_cleanup(void)
     gone(EXT ".bak");
 }
 
+static void check_category_removal(void)
+{
+    static O2nRemovePlan plan;
+    char err[512];
+    for (int pass = 0; pass < 2; pass++) {
+        assert(!make_dir(GAME "/base"));
+        assert(!make_dir(GAME "/romfs.overlay.o2n-img"));
+        assert(!make_dir(GAME "/base/romfs.overlay.o2n-img"));
+        write_file(GAME "/overlay-manifest.ini", "overlay");
+        write_file(GAME "/base/overlay-manifest.ini", "overlay");
+        write_file(GAME "/shaders.id", "identity");
+        write_file(GAME "/shaders.id.part", "partial");
+        assert(!o2n_remove_plan(ROOT, "sample", NULL, O2N_RM_BIT(O2N_RM_ROMFS),
+                                &plan, err, sizeof(err)) && plan.count == 4);
+        assert(!o2n_remove_run(ROOT, "sample", NULL, &plan, NULL, NULL, err, sizeof(err)));
+        gone(GAME "/overlay-manifest.ini");
+        gone(GAME "/base/overlay-manifest.ini");
+        assert(contains(GAME "/shaders.id", "identity"));
+        assert(!o2n_remove_plan(ROOT, "sample", NULL, O2N_RM_BIT(O2N_RM_PACK),
+                                &plan, err, sizeof(err)) && plan.count == 2);
+        assert(!o2n_remove_run(ROOT, "sample", NULL, &plan, NULL, NULL, err, sizeof(err)));
+        gone(GAME "/shaders.id");
+        gone(GAME "/shaders.id.part");
+    }
+}
+
 int main(void)
 {
     check_paths();
+    O2nConfig defaults;
+    assert(o2n_config_load(&defaults, MAIN) && defaults.selftest_cache);
     assert(!make_dir(ROOT) && !make_dir(GAMES) && !make_dir(GAME));
     static O2nGameInfo gi;
     write_file(MAIN, "shader_memory_compact = on\ntitle_id = 1\n");
@@ -207,6 +242,7 @@ int main(void)
     check_merge();
     check_modes();
     check_cleanup();
+    check_category_removal();
     assert(!drop_dir(GAME) && !drop_dir(GAMES) && !drop_dir(ROOT));
     puts("config sidecar tests passed");
     return 0;

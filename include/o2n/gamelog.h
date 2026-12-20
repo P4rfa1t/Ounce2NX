@@ -86,6 +86,7 @@ void o2n_probe_name(uint32_t i, char *out, size_t size);
    them. */
 void o2n_probe_entry(void);
 void o2n_probe_frame(uint32_t index, uint64_t *regs);
+void o2n_probe_set_records(uint32_t first, const O2nRecordTrace *trace);
 /* Boot: the probes (index = their veneer index) and the probe_if tests. */
 void o2n_probe_set(const O2nPatch *p, uint32_t n, const O2nPeekCond *c, uint32_t nc);
 /* Boot, after o2n_probe_set: the probe_values lines. */

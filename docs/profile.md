@@ -287,6 +287,36 @@ For a scene-size patch, `display.w` and `display.h` select the maximum output se
 `docked_output`. They give 1280×720 at `720` and 1920×1080 at `1080`. Use them for
 allocation ceilings that must stay large enough for the display across render choices.
 
+### Record diagnostics
+
+`record_trace` is optional and version-specific. With Diagnostics on, the
+runtime checks the ExeFS update version, the first 16 bytes of the `main` module ID and all three
+instruction signatures before rewriting. Two spare probe slots are required.
+An older runtime can ignore this key. Confirm both installation lines and the
+`zram audit` startup message before using the results.
+
+```
+record_trace = <main-id-32hex> <put-offset> <word> <read-offset> <word> <fault-offset> <word> <index> <dest> <source> <root> <data> <cursor> <bytes> <object> <table-offset> <node-sp-offset> <inline-bytes> <stride> <exefs-version> [hold]
+```
+
+The eight register numbers denote X0 through X30. Offsets are in bytes.
+The put site follows the record stores and captures index zero. The read site
+follows the object load and reports a zero object. The fault site is checked
+and left intact. The node array at root + table-offset has a pointer and
+32-bit length. Each node ends in an external pointer, count and capacity.
+Samples use the original SP. A missing header, a busy owner, an evicted sample
+or a moved array can leave an incomplete history. The first publication is
+keyed by address, so it cannot prove object identity across a move or reuse.
+
+For a paired run keep Diagnostics on in both runs. The optional final `hold`
+excludes chunks with retained first records from physical compression only.
+`hold_skips` counts eligibility checks, not distinct chunks. Zero-page reclaim
+and ordinary release still apply. Remove `hold` after the comparison. A changed
+failure rate alone cannot establish data loss, since the control changes memory
+pressure. Compare the publication pair, save, decode, copy, resume and current
+values at matching block and event IDs. `full=0` retains only the original
+16-bit check. The bounded history may no longer contain a matching restore.
+
 ## Options
 
 An option is a row in the settings app that turns patches on or off:
