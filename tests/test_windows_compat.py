@@ -120,9 +120,12 @@ class RemoveGameTests(TemporaryTreeTests):
 
     def test_linked_profile_refused(self):
         target = self.root / "other"
+        target.parent.mkdir(parents=True, exist_ok=True)
         self.profile.rename(target)
+        self.profile.parent.mkdir(parents=True, exist_ok=True)
         if os.name == "nt":
-            subprocess.run(["cmd", "/c", "mklink", "/J", self.profile, target],
+            subprocess.run(["cmd", "/c", "mklink", "/J", os.path.normpath(str(self.profile)),
+                            os.path.normpath(str(target))],
                            capture_output=True, check=True)
         else:
             self.profile.symlink_to(target, target_is_directory=True)

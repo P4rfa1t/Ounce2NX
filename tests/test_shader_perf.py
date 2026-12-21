@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -304,7 +305,8 @@ class ShaderBuildTests(unittest.TestCase):
         @contextlib.contextmanager
         def legacy():
             with mock.patch.object(sb.subprocess, "run", side_effect=run), \
-                    mock.patch.object(sb, "worker_supported", return_value=False):
+                    mock.patch.object(sb, "worker_supported", return_value=False), \
+                    mock.patch.object(sb, "setarch_prefix", return_value=[]):
                 yield
 
         return called, legacy()
@@ -1800,10 +1802,12 @@ class ShaderExtractionTests(unittest.TestCase):
             mod = root / "test.nro"
             mod.write_bytes(nro)
             (romfs / "archive").write_bytes(archive)
+            # The scanner compares enumerated paths with paths built by os.path.join.
+            romfs_path = os.path.normpath(str(romfs))
 
             def run(name, cutoff, options=()):
                 output = root / name
-                cli = ["extract", "-j", "2", *options, str(exefs), str(romfs), str(output)]
+                cli = ["extract", "-j", "2", *options, str(exefs), romfs_path, str(output)]
                 with mock.patch.object(sys, "argv", cli), \
                         mock.patch.object(sx, "CRA_SPLIT_MIN_BYTES", cutoff), \
                         mock.patch.object(sx.cf, "ProcessPoolExecutor", cf.ThreadPoolExecutor), \
@@ -1816,7 +1820,7 @@ class ShaderExtractionTests(unittest.TestCase):
             self.assertIn("no module holds its file table", warning)
             self.assertIn(sx.CRA_NO_MODULE, (missing / "summary.txt").read_text())
             self.assertEqual(set(sb.load_extract(missing)), {shared, linked})
-            jobs = list(sx.romfs_jobs(sx.romfs_files(romfs), (), 2, sx.collections.Counter()))
+            jobs = list(sx.romfs_jobs(sx.romfs_files(romfs_path), (), 2, sx.collections.Counter()))
             self.assertEqual({job.label for job in jobs}, {"/archive", "/loose", "/DATA1.bin"})
             self.assertFalse(next(job.batch for job in jobs if job.label == "/DATA1.bin"))
             self.assertTrue(next(job.batch for job in jobs if job.label == "/archive"))
@@ -1951,6 +1955,8 @@ class ShaderWorkerIntegrationTests(unittest.TestCase):
     @unittest.skipUnless(XLATE.is_file(), "build the translator to test the worker")
     def test_real_translator_slices_and_gzip_match_legacy_output(self):
         argv = sb.xlate_argv(XLATE)
+        if argv[0] == "dotnet" and shutil.which("dotnet") is None:
+            self.skipTest("the framework-dependent translator requires dotnet")
         # One unpredicated Ampere EXIT instruction, with a separate c1 slice.
         code = struct.pack("<QQ", 0x794d, 0)
         with tempfile.TemporaryDirectory() as tmp:
@@ -1975,7 +1981,7 @@ class ShaderWorkerIntegrationTests(unittest.TestCase):
                     line, _ = worker.exchange((json.dumps(request).encode() + b"\n",), 15)
                     response = json.loads(line)
                     if fields.get("c1_len") == 9:
-                        self.assertIn("EndOfStreamException", response["error"])
+                        self.assertIn("JsonException: Invalid range for c1", response["error"])
                         continue
                     raw = (folder / "test.glsl").read_bytes()
                     self.assertEqual(gzip.decompress(gz.read_bytes()), raw)
