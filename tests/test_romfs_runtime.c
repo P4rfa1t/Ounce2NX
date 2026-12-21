@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "o2n/cardq.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
 #include "o2n/romfs_io.h"
@@ -81,6 +82,7 @@ bool o2n_gate_writable(uint64_t addr, uint64_t size) { return addr && size && wr
 void o2n_log(int level, const char *fmt, ...) { (void)level; (void)fmt; }
 void o2n_log_long(int level, const char *fmt, ...) { (void)level; (void)fmt; }
 
+O2nCardQ g_o2n_cardq;
 #define O2N_ROMFS_HOST_TEST
 #include "../src/runtime/romfs_io.c"
 

@@ -7,24 +7,26 @@
 static void test_movie(void)
 {
     O2nMovieSpeed s = {0};
-    o2n_movie_sample(&s, 20000000);
-    assert(!s.fast);
-    o2n_movie_sample(&s, 20000001);
-    assert(s.fast);
-    for (int i = 0; i < 59; i++) {
-        o2n_movie_sample(&s, 17000000);
-    }
-    assert(s.fast && s.cheap == 59);
     o2n_movie_sample(&s, 18000000);
-    assert(s.fast && !s.cheap);
-    for (int i = 0; i < 60; i++) {
-        o2n_movie_sample(&s, 17999999);
+    assert(s.level == O2N_MV_SPEED_NORMAL);
+    o2n_movie_sample(&s, 18000001);
+    assert(s.level == O2N_MV_SPEED_FAST);
+    for (int i = 0; i < 59; i++) {
+        o2n_movie_sample(&s, 13999999);
     }
-    assert(!s.fast && !s.cheap);
+    assert(s.level == O2N_MV_SPEED_FAST && s.cheap == 59);
+    o2n_movie_sample(&s, 16000000);
+    assert(s.level == O2N_MV_SPEED_FAST && !s.cheap);
+    for (int i = 0; i < 60; i++) {
+        o2n_movie_sample(&s, 13999999);
+    }
+    assert(s.level == O2N_MV_SPEED_NORMAL && !s.cheap);
     o2n_movie_sample(&s, 30000000);
+    assert(s.level == O2N_MV_SPEED_TURBO);
     o2n_movie_sample(&s, 10000000);
+    assert(s.level == O2N_MV_SPEED_TURBO && s.cheap == 1);
     o2n_movie_speed_reset(&s);
-    assert(!s.fast && !s.cheap);
+    assert(s.level == O2N_MV_SPEED_NORMAL && !s.cheap && !s.slow);
 }
 
 static void test_bits(void)

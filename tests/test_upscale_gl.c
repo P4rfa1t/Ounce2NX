@@ -1,5 +1,5 @@
 /* Software regression test for the actual fragment shaders. Run from the
-   repository root after building the runtime (for the generated variants).
+   repository root.
    gcc -std=c11 -Wall -Wextra -Werror -Iinclude tests/test_upscale_gl.c \
        src/common/upscale.c -lEGL -lGL -o /tmp/upscale-gl
    LIBGL_ALWAYS_SOFTWARE=1 /tmp/upscale-gl */
@@ -44,10 +44,23 @@ static void draw_rect(const char *name, bool hdr, GLuint src, GLuint weights, GL
                       unsigned width, unsigned height, O2nUpRect crop, O2nUpRect rect)
 {
     char path[128], code[16384] = "#version 450\n";
-    bool generated = hdr || !strcmp(name, "catroms") || !strcmp(name, "smaawfast");
-    snprintf(path, sizeof(path), "%s/up%s%s_fsh.glsl",
-             generated ? "app/build/game" : "src/runtime/shaders", name, hdr ? "tm" : "");
+    const char *base = name;
+    /* Keep the variant defines in sync with app/Makefile. */
+    if (hdr) {
+        strcat(code, "#define O2N_TM\n");
+    }
+    if (!strcmp(name, "catroms")) {
+        base = "catrom";
+        strcat(code, "#define O2N_CATROM_SHARP\n");
+    } else if (!strcmp(name, "smaawfast")) {
+        base = "smaaw";
+        strcat(code, "#define O2N_SMAA_FAST\n");
+    }
+    snprintf(path, sizeof(path), "src/runtime/shaders/up%s_fsh.glsl", base);
     FILE *f = fopen(path, "r");
+    if (!f) {
+        perror(path);
+    }
     char version[64];
     assert(f && fgets(version, sizeof(version), f));
     size_t start = strlen(code);

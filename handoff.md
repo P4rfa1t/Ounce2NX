@@ -2,6 +2,11 @@
 
 Snapshot as of 2026-12-20. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
 
+## December 21 host C11 regression fixes
+
+- Updated the movie speed assertions for three levels and supplied the RomFS runtime fixture with shared card queue state. The stall sampler recognizes both current SWPAL stub layouts and samples only the exclusive loop, where aliased result registers still hold the address or source. The GL check loads tracked shader sources and applies the runtime variant defines in memory.
+- Native Windows GCC with strict C11 warnings passed 78 of 80 tests through a local adaptation of the CI runner. The two remaining executions need compatible FFmpeg development libraries (`movie_avc`) and Mesa EGL/GL (`upscale_gl`). `upscale_gl` compiled separately, and its GLSL loader produced all 32 checked source and define combinations. WSL, Docker and the Bash public-tree check were blocked in the sandbox. The public-tree fallback passed. The Linux CI command remains unverified.
+
 ## December 21 NVN wait and draw replay
 
 - `OP_WAIT` records a deko3d GPU semaphore acquire in the current command list. The early producer prefix still flushes every in-list signal before the next record, and the original submit handles a trailing signal. Keep cross-queue waits unless the actual baked semaphore passed or the consumer already acquired an equal or later publication of that producer's live semaphore. The acquisition cache includes queue lifetime and publication serial. Abandoned recordings discard their proof. A same-queue full game barrier can certify an earlier signal after other replay records and across list splits.
