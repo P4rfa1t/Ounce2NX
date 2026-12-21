@@ -1,0 +1,4 @@
+# All P3R replacements are generated locally from the user's translated dump.
+/*.glsl
+/*.dksh
+/shaders.fix.pack

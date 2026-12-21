@@ -40,6 +40,7 @@
 #include "o2n/log.h"
 #include "o2n/nvn_cmd.h"
 #include "o2n/nvn_fmt.h"
+#include "o2n/nvn_pack.h"
 #include "o2n/nvn_state.h"
 #include "o2n/nvn_vmap.h"
 #include "o2n/gate.h"
@@ -466,9 +467,12 @@ void o2n_nvn_set_present_wait(bool game)
 
 static uint32_t rpc(NvnCall *c)
 {
+    if (!c) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
     uint64_t t0 = armGetSystemTick();
     uint32_t op = c->op;
-    uint32_t rc = o2n_gfx_run(o2n_nvn_service, c, NVN_RPC_MS);
+    uint32_t rc = o2n_gfx_run_scoped(o2n_nvn_service, c, NVN_RPC_MS);
     uint64_t dt = armGetSystemTick() - t0;
     bool gpu = op == NC_SYNC_POLL || op == NC_QUEUE_FINISH || op == NC_PRESENT;
     __atomic_fetch_add(&g_nvn_wait_ticks[gpu ? 0 : 1], dt, __ATOMIC_RELAXED);
@@ -755,7 +759,7 @@ static uint64_t window_address(NvnPoolHost *h, uint64_t off, uint64_t size, bool
 }
 
 static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool standin,
-                                bool from_cpu)
+                                bool from_cpu, bool replay)
 {
     NvnPoolHost *h = slot && slot <= NVN_MAX_POOLS ? &g_nvn.pools[slot - 1] : NULL;
     if (!h || off < 0) {
@@ -789,14 +793,18 @@ static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool 
         return cached;
     }
     NvnCall c = {.op = NC_RANGE, .a = {slot, (uint64_t)off, size, 0, standin, from_cpu}};
-    rpc(&c);
+    if (replay) {
+        o2n_nvn_service(&c);
+    } else {
+        rpc(&c);
+    }
     return c.a[3];
 }
 
 /* The same for the game's pool object p. */
 static uint64_t range_addr(const NvnPool *p, int64_t off, uint64_t size, bool standin)
 {
-    return pool_host(p) ? slot_range_addr(p->slot, off, size, standin, false) : 0;
+    return pool_host(p) ? slot_range_addr(p->slot, off, size, standin, false, false) : 0;
 }
 
 static void range_note_buffer(const NvnPool *p, int64_t off, uint64_t size)
@@ -812,11 +820,11 @@ static void range_note_buffer(const NvnPool *p, int64_t off, uint64_t size)
    code pool its partial blocks instead of the made-up address that names its
    shaders (nvn_priv.h NVN_SHADER_POOL_GPU). */
 static uint64_t slot_data_addr(uint32_t slot, int64_t off, uint64_t size, bool standin,
-                                bool from_cpu)
+                                bool from_cpu, bool replay)
 {
     NvnPoolHost *h = slot && slot <= NVN_MAX_POOLS ? &g_nvn.pools[slot - 1] : NULL;
     if (!h || off < 0 || !(h->flags & NVN_POOL_SHADER_CODE)) {
-        return slot_range_addr(slot, off, size, standin, from_cpu);
+        return slot_range_addr(slot, off, size, standin, from_cpu, replay);
     }
     if (!size) {
         size = 1;
@@ -828,31 +836,35 @@ static uint64_t slot_data_addr(uint32_t slot, int64_t off, uint64_t size, bool s
     NvnCall c = {.op = NC_RANGE,
                  .a = {slot, (uint64_t)off, size, 0,
                        NVN_RANGE_DATA | (standin ? NVN_RANGE_STANDIN : 0u), from_cpu}};
-    rpc(&c);
+    if (replay) {
+        o2n_nvn_service(&c);
+    } else {
+        rpc(&c);
+    }
     return c.a[3];
 }
 
 static uint64_t data_addr(const NvnPool *p, int64_t off, uint64_t size, bool standin)
 {
-    return pool_host(p) ? slot_data_addr(p->slot, off, size, standin, false) : 0;
+    return pool_host(p) ? slot_data_addr(p->slot, off, size, standin, false, false) : 0;
 }
 
 /* A made-up shader code pool address in a buffer address the game gives a
    command (a buffer of that pool, nvnBufferGetAddress): the GPU memory of
    those bytes. Returns a unchanged if it names no such pool's memory. */
-static uint64_t shader_pool_data(uint64_t a, uint64_t n, const char *what)
+static uint64_t shader_pool_data(uint64_t a, uint64_t n, const char *what, bool replay)
 {
     uint64_t slot = (a - (1ull << 40)) >> 32, off = a & 0xFFFFFFFFull;
     const NvnPoolHost *h = slot && slot <= NVN_MAX_POOLS ? &g_nvn.pools[slot - 1] : NULL;
     if (!h || !__atomic_load_n(&h->used, __ATOMIC_ACQUIRE) ||
         !(h->flags & NVN_POOL_SHADER_CODE) || __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) != 1 ||
-        h->gpu != NVN_SHADER_POOL_GPU(slot) || off + (n ? n : 1) > h->size) {
+        h->gpu != NVN_SHADER_POOL_GPU(slot) || off >= h->size || n > h->size - off) {
         ONCE("NVN: %s: address 0x%lx lies where shader code pools are named but in none of "
              "them; the address is left as it is",
              what, (unsigned long)a);
         return a;
     }
-    uint64_t g = slot_data_addr((uint32_t)slot, (int64_t)off, n, true, false);
+    uint64_t g = slot_data_addr((uint32_t)slot, (int64_t)off, n, true, false, replay);
     static bool noted;
     if (!__atomic_exchange_n(&noted, true, __ATOMIC_RELAXED)) {
         O2N_INFO("NVN: %s: address 0x%lx is data in shader code pool %u (+ 0x%lx); used as its "
@@ -992,18 +1004,19 @@ uint32_t o2n_nvn_cpu_pool(uint64_t a, uint64_t n, uint64_t *off, bool *cross)
    first byte instead of not at all (index buffers: what the GPU reads past
    the pool's end is wrong either way, the rest is right). */
 static uint64_t game_buf_addr_slow(uint64_t a, uint64_t n, const char *what, bool *noted,
-                                   bool shrink);
+                                   bool shrink, bool replay);
 
-static uint64_t buf_addr(uint64_t a, uint64_t n, const char *what, bool *noted, bool shrink)
+static uint64_t buf_addr(uint64_t a, uint64_t n, const char *what, bool *noted, bool shrink,
+                         bool replay)
 {
     if (a - NVN_SHADER_POOL_LO < NVN_SHADER_POOL_HI - NVN_SHADER_POOL_LO) {
-        return shader_pool_data(a, n, what); /* above the GPU's 40 bits: never a GPU address */
+        return shader_pool_data(a, n, what, replay); /* above the GPU's 40 bits */
     }
     if (!cpu_grain_hit(a)) {
         return a; /* no pool memory in its 2 MiB: one bit test */
     }
     uint64_t t0 = armGetSystemTick();
-    uint64_t r = game_buf_addr_slow(a, n, what, noted, shrink);
+    uint64_t r = game_buf_addr_slow(a, n, what, noted, shrink, replay);
     __atomic_add_fetch(&g_nvn_addr_slow, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_nvn_addr_ticks, armGetSystemTick() - t0, __ATOMIC_RELAXED);
     return r;
@@ -1011,18 +1024,18 @@ static uint64_t buf_addr(uint64_t a, uint64_t n, const char *what, bool *noted, 
 
 static uint64_t game_buf_addr(uint64_t a, uint64_t n, const char *what, bool *noted)
 {
-    return buf_addr(a, n, what, noted, false);
+    return buf_addr(a, n, what, noted, false, false);
 }
 
 static uint64_t game_idx_addr(uint64_t a, uint64_t n, const char *what, bool *noted)
 {
-    return buf_addr(a, n, what, noted, true);
+    return buf_addr(a, n, what, noted, true, false);
 }
 
 /* A GPU address the runtime gave stays as it is, whether or not pool memory
    lies at the same number; only the rest is looked up in the pools' memory. */
 static uint64_t game_buf_addr_slow(uint64_t a, uint64_t n, const char *what, bool *noted,
-                                   bool shrink)
+                                   bool shrink, bool replay)
 {
     uint64_t off = 0;
     bool cross;
@@ -1053,14 +1066,17 @@ static uint64_t game_buf_addr_slow(uint64_t a, uint64_t n, const char *what, boo
              what, (unsigned long)n, (unsigned long)a);
         return a;
     }
-    uint64_t g = slot_data_addr(slot, (int64_t)off, n, true, true);
+    uint64_t g = slot_data_addr(slot, (int64_t)off, n, true, true, replay);
     if (!__atomic_exchange_n(noted, true, __ATOMIC_RELAXED)) {
         /* What the CPU sees in the middle of the bytes now: a movie player
            may fill its source just before the copy, so a GPU result that
            differs from it means the GPU reads other memory. A pool the
            CPU may not touch is not read (its pages may be given back). */
-        if (!(g_nvn.pools[slot - 1].flags & NVN_POOL_CPU_NO_ACCESS)) {
+        if (n >= sizeof(uint32_t) && !(g_nvn.pools[slot - 1].flags & NVN_POOL_CPU_NO_ACCESS)) {
             uint64_t m = (a + n / 2) & ~3ull;
+            if (m < a || m - a > n - sizeof(uint32_t)) {
+                return g ? g : a;
+            }
             O2N_INFO("NVN: %s: address 0x%lx is pool %u's memory + 0x%lx (a Switch 2 maps the "
                      "pool there on the GPU too); used as its GPU address 0x%lx (0x%lx bytes; "
                      "the word at +0x%lx reads %08x now)",
@@ -1198,7 +1214,7 @@ static void cache_flush(const NvnPool *p, int64_t off, size_t n)
     if (!h || !h->cpu || !cached || off < 0 || (uint64_t)off >= h->size || !n) {
         return; /* no CPU memory (a virtual pool) or nothing cached */
     }
-    if ((uint64_t)off + n > h->size) {
+    if (n > h->size - (uint64_t)off) {
         n = (size_t)(h->size - (uint64_t)off);
     }
     /* Lazy memory not mapped yet holds nothing to clean, and dc civac there
@@ -1656,6 +1672,7 @@ typedef struct {
     uint32_t whole;
     uint64_t probe, cpu;
     bool bound;
+    uint32_t pool_serial;
 } RawTex;
 
 /* Storage converted whole, at init (raw_init) or by the game's flushes
@@ -1930,6 +1947,9 @@ static uint32_t raw_gobs(const RawTex *e)
    that data. Lock held. */
 static uint64_t raw_covered(const uint8_t *s, uint64_t room)
 {
+    if (!s) {
+        return 0;
+    }
     uint64_t covered = 0;
     uint32_t h0 = raw_init_hash((uint64_t)(uintptr_t)s);
     for (uint32_t k = 0; k < RAW_INIT_WAYS; k++) {
@@ -1942,8 +1962,61 @@ static uint64_t raw_covered(const uint8_t *s, uint64_t room)
     return covered;
 }
 
-/* Removes candidate i. Lock held. */
-static void raw_remove(uint32_t i)
+/* Published after pool setup and cleared before teardown under g_raw_lock.
+   The host slot stays used during the finalization RPC, so used alone cannot
+   prevent a delayed texture init from registering after raw_pool_gone. */
+static uint32_t g_raw_serial[NVN_MAX_POOLS + 1];
+
+static bool raw_live(const RawTex *e)
+{
+    if (!e || !e->pool_slot || e->pool_slot > NVN_MAX_POOLS || !e->pool_serial ||
+        g_raw_serial[e->pool_slot] != e->pool_serial) {
+        return false;
+    }
+    const NvnPoolHost *h = &g_nvn.pools[e->pool_slot - 1];
+    return h->serial == e->pool_serial && e->base <= e->off && e->off < e->end &&
+           e->end <= h->size;
+}
+
+static bool raw_matches(const RawTex *e, const NvnPool *p)
+{
+    return p && p->mem && raw_live(e) && e->pool_slot == p->slot && e->end <= p->size &&
+           g_nvn.pools[p->slot - 1].cpu == p->mem;
+}
+
+static bool raw_storage(const NvnTex *t, const NvnTexHost *h)
+{
+    if (!t || !h || (t->generation && t->generation != h->gen)) {
+        return false;
+    }
+    const NvnPool *p = t->pool;
+    uint64_t off = (uint64_t)t->off;
+    if (!p || !p->slot || p->slot > NVN_MAX_POOLS || !h->pool_serial ||
+        h->pool != p->slot || g_raw_serial[p->slot] != h->pool_serial) {
+        return false;
+    }
+    const NvnPoolHost *pool = &g_nvn.pools[p->slot - 1];
+    if (pool->serial != h->pool_serial || !p->mem || pool->cpu != p->mem) {
+        return false;
+    }
+    uint64_t size = p->size < pool->size ? p->size : pool->size;
+    if (off > size || t->storage_size > size - off) {
+        ONCE("NVN: raw outside pool=%u serial=%u off=0x%lx storage_size=0x%lx pool_size=0x%lx",
+             p->slot, pool->serial, (unsigned long)off, (unsigned long)t->storage_size,
+             (unsigned long)size);
+        return false;
+    }
+    return p->size == pool->size;
+}
+
+/* Writers hold g_raw_lock. Only the empty-list fast paths read without it. */
+static uint32_t raw_count_locked(void)
+{
+    return __atomic_load_n(&g_raw_n, __ATOMIC_RELAXED);
+}
+
+/* Removes candidate i and returns the remaining count. Lock held. */
+static uint32_t raw_remove(uint32_t i)
 {
     NvnTexHost *h = nvn_tex_host(g_raw[i].slot);
     if (h) {
@@ -1952,15 +2025,20 @@ static void raw_remove(uint32_t i)
     if (g_raw[i].gob >= 0) {
         const RawTex *e = &g_raw[i];
         o2n_rawgob_free(g_raw_gob_used, e->gob, raw_gobs(e));
-        if (e->bound && e->sig) {
+        if (e->bound && e->sig && raw_live(e)) {
             raw_init_note(e->cpu, e->end - e->base, e->off - e->base, &e->mark, true);
         }
     }
     __atomic_fetch_sub(&g_raw_in_pool[raw_pool_ix(g_raw[i].pool_slot)], 1, __ATOMIC_RELAXED);
-    g_raw[i] = g_raw[--g_raw_n];
-    if (i < g_raw_n && (h = nvn_tex_host(g_raw[i].slot)) != NULL) {
-        h->raw_i = i;
+    uint32_t last = raw_count_locked() - 1;
+    if (i < last) {
+        g_raw[i] = g_raw[last];
+        if ((h = nvn_tex_host(g_raw[i].slot)) != NULL) {
+            h->raw_i = i;
+        }
     }
+    __atomic_store_n(&g_raw_n, last, __ATOMIC_RELEASE);
+    return last;
 }
 
 /* Whether candidate o, converted at its init, still holds what it was left
@@ -1975,6 +2053,9 @@ static bool raw_intact(const NvnPool *p, const RawTex *o)
    levels left out at the storage's start (tex_cut), never read. */
 static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
 {
+    if (!t) {
+        return false;
+    }
     const NvnPool *p = t->pool;
     if (t->target == NVN_TARGET_BUFFER || !p || p->magic != NVN_POOL_MAGIC || !p->mem ||
         (p->flags & NVN_POOL_CPU_NO_ACCESS) || t->off < 0 || (t->off & 127) ||
@@ -1990,18 +2071,23 @@ static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
     }
     uint64_t off = (uint64_t)t->off;
     o2n_spin_lock(&g_raw_lock);
-    for (uint32_t i = 0; i < g_raw_n; i++) {
+    if (!raw_storage(t, h)) {
+        o2n_spin_unlock(&g_raw_lock);
+        return false;
+    }
+    uint32_t count = raw_count_locked();
+    for (uint32_t i = 0; i < count; i++) {
         /* A second texture over the same storage: the first one converts it.
            Unless the first was converted at its init and the game has written
            other data there since, or the second reaches further: then the
            second takes its place, and raw_init converts what the first did
            not cover (only if raw_init runs for it: else a later flush would
            convert the first one's part again). */
-        if (g_raw[i].pool_slot == p->slot && g_raw[i].base == off) {
+        if (g_raw[i].base == off && raw_matches(&g_raw[i], p)) {
             if (at_init && g_raw[i].at_init &&
                 (off + t->storage_size > g_raw[i].end || !raw_intact(p, &g_raw[i]))) {
                 g_raw_taken++;
-                raw_remove(i);
+                count = raw_remove(i);
                 break;
             }
             g_raw_alias++;
@@ -2012,7 +2098,7 @@ static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
             return false;
         }
     }
-    if (g_raw_n == RAW_MAX && g_nvn_raw_bind) {
+    if (count == RAW_MAX && g_nvn_raw_bind) {
         /* One converted at its init goes first: it only waits for the game to
            flush other data over it. */
         static uint32_t at;
@@ -2021,25 +2107,26 @@ static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
             k++;
         }
         g_raw_full++;
-        raw_remove(k < RAW_MAX ? (at + k) % RAW_MAX : 0);
+        count = raw_remove(k < RAW_MAX ? (at + k) % RAW_MAX : 0);
         at = (at + k + 1) % RAW_MAX;
-    }
-    if (g_raw_n == RAW_MAX) {
+    } else if (count == RAW_MAX) {
         g_raw_full++;
-        raw_remove(0);
+        count = raw_remove(0);
     }
-    g_raw[g_raw_n++] = (RawTex){.slot = t->slot,
-                                .pool_slot = p->slot,
-                                .off = off + skip,
-                                .end = off + t->storage_size,
-                                .gpu = t->gpu,
-                                .base = off,
-                                .gob = -1};
+    g_raw[count] = (RawTex){.slot = t->slot,
+                            .pool_slot = p->slot,
+                            .pool_serial = h->pool_serial,
+                            .off = off + skip,
+                            .end = off + t->storage_size,
+                            .gpu = t->gpu,
+                            .base = off,
+                            .gob = -1};
     __atomic_fetch_add(&g_raw_in_pool[raw_pool_ix(p->slot)], 1, __ATOMIC_RELAXED);
     g_raw_made++;
-    h->raw_i = g_raw_n - 1;
+    h->raw_i = count;
     __atomic_store_n(&h->raw_seen, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&h->raw, NVN_RAW_WAITS, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_raw_n, count + 1, __ATOMIC_RELEASE);
     o2n_spin_unlock(&g_raw_lock);
     return true;
 }
@@ -2056,29 +2143,36 @@ static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
    exchange would map them again). Game thread. */
 static void raw_init(const NvnTex *t, uint64_t skip)
 {
-    const NvnPool *p = t->pool;
-    uint8_t *s = p->mem + t->off;
-    uint64_t n = t->storage_size;
-    if (skip >= n) {
+    if (!t || !t->pool) {
         return;
     }
-    uint64_t kn = n - skip;
-    if (!pkg_sig(s + skip, kn < PKG_SAMPLE ? kn : PKG_SAMPLE)) {
-        return; /* empty: the game fills it later, a flush converts it */
-    }
-    uint64_t cpu = (uint64_t)(uintptr_t)s, room = p->size - (uint64_t)t->off;
-    bool swapped = false;
-    uint64_t covered = 0;
-    RawMark mark;
+    const NvnPool *p = t->pool;
+    uint64_t n = t->storage_size;
     o2n_spin_lock(&g_raw_lock);
-    RawTex *e = NULL;
-    for (uint32_t i = 0; i < g_raw_n && !e; i++) {
-        e = g_raw[i].slot == t->slot ? &g_raw[i] : NULL;
-    }
-    if (!e) {
+    if (skip >= n || !raw_storage(t, nvn_tex_host(t->slot))) {
         o2n_spin_unlock(&g_raw_lock);
         return;
     }
+    RawTex *e = NULL;
+    uint32_t count = raw_count_locked();
+    for (uint32_t i = 0; i < count && !e; i++) {
+        e = g_raw[i].slot == t->slot ? &g_raw[i] : NULL;
+    }
+    if (!e || !raw_matches(e, p) || e->base != (uint64_t)t->off ||
+        e->off != e->base + skip || e->end != e->base + n) {
+        o2n_spin_unlock(&g_raw_lock);
+        return;
+    }
+    uint8_t *s = p->mem + e->base;
+    uint64_t kn = n - skip;
+    if (!pkg_sig(s + skip, kn < PKG_SAMPLE ? kn : PKG_SAMPLE)) {
+        o2n_spin_unlock(&g_raw_lock);
+        return; /* empty: the game fills it later, a flush converts it */
+    }
+    uint64_t cpu = (uint64_t)(uintptr_t)s, room = p->size - e->base;
+    bool swapped = false;
+    uint64_t covered = 0;
+    RawMark mark;
     bool by_flush = false; /* the entry that covered it: converted by flushes */
     for (uint32_t k = 0, h0 = raw_init_hash(cpu); k < RAW_INIT_WAYS; k++) {
         const RawInit *r = &g_raw_init[(h0 + k) & (RAW_INIT_MAX - 1)];
@@ -2119,9 +2213,9 @@ static void raw_init(const NvnTex *t, uint64_t skip)
     /* Overlap with a candidate converted at its init that starts elsewhere. */
     uint32_t o_slot = 0;
     uint64_t o_off = 0, o_end = 0;
-    for (uint32_t i = 0; i < g_raw_n && !o_slot; i++) {
+    for (uint32_t i = 0; i < count && !o_slot; i++) {
         const RawTex *o = &g_raw[i];
-        if (o != e && o->pool_slot == e->pool_slot && o->at_init && o->off != e->off &&
+        if (o != e && raw_matches(o, p) && o->at_init && o->off != e->off &&
             o->off < e->end && o->end > e->off) {
             o_slot = o->slot;
             o_off = o->off;
@@ -2164,8 +2258,9 @@ static void raw_drop_locked(uint32_t slot, NvnTexHost *h, uint8_t raw, bool gpu_
     if (raw == NVN_RAW_ALIAS && !gpu_write) {
         return;
     }
-    for (uint32_t i = 0; i < g_raw_n; i++) {
+    for (uint32_t i = 0, count = raw_count_locked(); i < count; i++) {
         if (raw == NVN_RAW_ALIAS ? g_raw[i].pool_slot == h->pool &&
+                                       g_raw[i].pool_serial == h->pool_serial &&
                                        (int64_t)g_raw[i].base == h->poff
                                  : g_raw[i].slot == slot) {
             g_raw_gone += gpu_write;
@@ -2186,28 +2281,28 @@ static void raw_drop(const NvnTex *t, bool gpu_write)
     }
     NvnTexHost *h = nvn_tex_host(t->slot);
     uint8_t raw = h ? __atomic_load_n(&h->raw, __ATOMIC_RELAXED) : NVN_RAW_NO;
-    if (raw == NVN_RAW_NO) {
+    if (raw == NVN_RAW_NO || h->gen != t->generation) {
         return;
     }
     o2n_spin_lock(&g_raw_lock);
-    raw_drop_locked(t->slot, h, raw, gpu_write);
+    if (h->gen == t->generation) {
+        raw_drop_locked(t->slot, h, raw, gpu_write);
+    }
     o2n_spin_unlock(&g_raw_lock);
 }
 
 /* nvnMemoryPoolFinalize: nothing of the pool is looked at any more. */
 static void raw_pool_gone(uint32_t pool_slot)
 {
-    if (!__atomic_load_n(&g_nvn_raw_bind, __ATOMIC_RELAXED)) {
-        return;
-    }
     o2n_spin_lock(&g_raw_lock);
-    for (uint32_t i = 0; i < g_raw_n;) {
+    for (uint32_t i = 0, count = raw_count_locked(); i < count;) {
         if (g_raw[i].pool_slot == pool_slot) {
-            raw_remove(i);
+            count = raw_remove(i);
         } else {
             i++;
         }
     }
+    g_raw_serial[pool_slot] = 0;
     o2n_spin_unlock(&g_raw_lock);
 }
 
@@ -2218,6 +2313,9 @@ void o2n_nvn_set_tex_bind_convert(bool on)
 
 void o2n_nvn_raw_image(uint32_t slot, NvnTexHost *t)
 {
+    if (!t) {
+        return;
+    }
     uint8_t raw = __atomic_load_n(&t->raw, __ATOMIC_RELAXED);
     if (raw == NVN_RAW_NO) {
         return;
@@ -2294,14 +2392,16 @@ bool o2n_nvn_raw_bound(uint32_t slot, NvnTexHost *t, uint64_t n)
     }
     uint32_t done = 0;
     uint32_t i = t->raw_i;
-    if (t->raw == NVN_RAW_WAITS && i < g_raw_n && g_raw[i].slot == slot) {
+    if (t->raw == NVN_RAW_WAITS && i < raw_count_locked() && g_raw[i].slot == slot) {
         __atomic_store_n(&t->raw_seen, (uint32_t)n + 1, __ATOMIC_RELAXED);
         RawTex *e = &g_raw[i];
         const NvnPoolHost *h = e->pool_slot && e->pool_slot <= NVN_MAX_POOLS
                                    ? &g_nvn.pools[e->pool_slot - 1]
                                    : NULL;
         uint8_t *s = h && __atomic_load_n(&h->used, __ATOMIC_ACQUIRE) && h->cpu &&
-                             e->end <= h->size && !(((uintptr_t)h->cpu + e->off) & (O2N_RAWGOB - 1))
+                             raw_live(e) && t->pool == e->pool_slot &&
+                             t->pool_serial == e->pool_serial &&
+                             !(((uintptr_t)h->cpu + e->off) & (O2N_RAWGOB - 1))
                          ? h->cpu + e->off
                          : NULL;
         uint64_t size = e->end - e->off;
@@ -2375,16 +2475,16 @@ bool o2n_nvn_raw_bound(uint32_t slot, NvnTexHost *t, uint64_t n)
    candidate's storage, before the flush itself. */
 static void raw_flush(const NvnPool *p, int64_t off, size_t n)
 {
-    if (!__atomic_load_n(&g_raw_n, __ATOMIC_RELAXED) || !p || p->magic != NVN_POOL_MAGIC ||
-        !p->mem || off < 0 || !n ||
+    if (!__atomic_load_n(&g_raw_n, __ATOMIC_ACQUIRE) || !p || p->magic != NVN_POOL_MAGIC ||
+        !p->mem || off < 0 || !n || (uint64_t)off > p->size || n > p->size - (uint64_t)off ||
         !__atomic_load_n(&g_raw_in_pool[raw_pool_ix(p->slot)], __ATOMIC_RELAXED)) {
         return;
     }
     uint64_t f0 = (uint64_t)off, f1 = f0 + n;
     o2n_spin_lock(&g_raw_lock);
-    for (uint32_t i = 0; i < g_raw_n;) {
+    for (uint32_t i = 0, count = raw_count_locked(); i < count;) {
         RawTex *e = &g_raw[i];
-        if (e->pool_slot != p->slot || f0 >= e->end || f1 <= e->off) {
+        if (f0 >= e->end || f1 <= e->off || !raw_matches(e, p)) {
             i++;
             continue;
         }
@@ -2402,7 +2502,7 @@ static void raw_flush(const NvnPool *p, int64_t off, size_t n)
                              (unsigned long)(e->end - e->base),
                              e->again ? " (found converted there)" : "");
                 }
-                raw_remove(i);
+                count = raw_remove(i);
                 continue;
             }
             g_raw_init_rewritten++;
@@ -2492,7 +2592,7 @@ static void raw_flush(const NvnPool *p, int64_t off, size_t n)
                           e->off - e->base, &mk, true);
             g_raw_init_noted_flush++;
             g_raw_done++;
-            raw_remove(i);
+            count = raw_remove(i);
             continue;
         }
         if (changed && g_raw_partial++ < RAW_LOG_FIRST) {
@@ -2510,13 +2610,14 @@ static void raw_flush(const NvnPool *p, int64_t off, size_t n)
    tiled image data. Distinguish uploads from readbacks and buffer clears. */
 static void raw_copy(uint64_t dst, size_t n, const char *op)
 {
-    if (!__atomic_load_n(&g_raw_n, __ATOMIC_RELAXED)) {
+    if (!__atomic_load_n(&g_raw_n, __ATOMIC_ACQUIRE)) {
         return;
     }
     o2n_spin_lock(&g_raw_lock);
-    for (uint32_t i = 0; i < g_raw_n; i++) {
+    for (uint32_t i = 0, count = raw_count_locked(); i < count; i++) {
         const RawTex *e = &g_raw[i];
-        if (e->gpu && dst < e->gpu + (e->end - e->off) && dst + n > e->gpu) {
+        if (e->gpu && n && raw_live(e) &&
+            (dst < e->gpu ? e->gpu - dst < n : dst - e->gpu < e->end - e->off)) {
             uint64_t k = ++g_raw_copies;
             if (g_o2n_gfx.diagnostics && (k <= RAW_LOG_FIRST ||
                 (k <= 65536 && !(k & (k - 1))))) {
@@ -2542,7 +2643,7 @@ static void raw_summary(bool final)
              iflushed = g_raw_init_flushed, irewritten = g_raw_init_rewritten,
              ioverlaps = g_raw_init_overlaps, igrown = g_raw_init_grown, taken = g_raw_taken,
              noted = g_raw_init_noted_flush;
-    uint32_t left = g_raw_n;
+    uint32_t left = raw_count_locked();
     show = show || (!final && idone + iagain != g_raw_init_logged);
     g_raw_logged = done;
     g_raw_init_logged = idone + iagain;
@@ -3535,8 +3636,6 @@ static void nvnQueueFinalize(NvnQueue *q)
 }
 
 static uint64_t pgate_submit_flags(void);
-static bool g_defer_used; /* the game recorded a deferred bind or push */
-static void defer_snapshot(uint64_t handle);
 
 /* The frame trace's calls (below, "frame trace"). */
 enum {
@@ -3587,14 +3686,14 @@ static void nvnQueueSubmitCommands(NvnQueue *q, int n, const uint64_t *h)
                     (unsigned long)(uintptr_t)__builtin_return_address(0));
         }
     }
-    if (__atomic_load_n(&g_defer_used, __ATOMIC_RELAXED)) {
-        for (int i = 0; i < n; i++) {
-            defer_snapshot(h[i]);
-        }
+    bool deferred = false;
+    for (int i = 0; i < n && !deferred; i++) {
+        deferred = o2n_nvn_cmd_has_deferred(h[i]);
     }
-    NvnCall c = {.op = NC_SUBMIT, .a = {q->slot, (uint64_t)n, pgate_submit_flags()}, .p = {h}};
+    uint64_t flags = pgate_submit_flags() | (deferred ? NVN_SUBMIT_DEFERRED : 0);
+    NvnCall c = {.op = NC_SUBMIT, .a = {q->slot, (uint64_t)n, flags}, .p = {h}};
     ft_ev(FT_SUBMIT, (uint32_t)n, (uint32_t)c.a[2]);
-    bool posted = post(&c, h, (uint32_t)n, 0);
+    bool posted = !deferred && post(&c, h, (uint32_t)n, 0);
     if (!posted) {
         rpc(&c);
     }
@@ -4179,6 +4278,9 @@ static void pool_restore_wait(uint32_t rc)
 static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
 {
     FIRST("nvnMemoryPoolInitialize");
+    if (!p || !b) {
+        return false;
+    }
     if (!(b->flags & NVN_POOL_VIRTUAL)) {
         uint32_t retries;
         o2n_gpu_forecast(b->size);
@@ -4242,6 +4344,9 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
     p->mem = b->mem;
     p->size = b->size;
     p->slot = slot;
+    o2n_spin_lock(&g_raw_lock);
+    g_raw_serial[slot] = h->serial;
+    o2n_spin_unlock(&g_raw_lock);
     cpu_span_note(slot, (b->flags & NVN_POOL_VIRTUAL) ? NULL : b->mem, b->size);
     O2N_INFO("NVN: memory pool %u: 0x%lx bytes at 0x%lx, flags 0x%x%s", slot,
              (unsigned long)b->size, (unsigned long)(uintptr_t)b->mem, b->flags,
@@ -4299,6 +4404,9 @@ static void pending_forget(const NvnDescPool *owner, uint8_t *address, uint32_t 
     o2n_spin_unlock(&g_pending_lock);
 }
 
+static void descriptor_changed(void);
+static void descriptor_pool_gone(const NvnPool *p);
+
 static void nvnMemoryPoolFinalize(NvnPool *p)
 {
     FIRST("nvnMemoryPoolFinalize");
@@ -4307,6 +4415,7 @@ static void nvnMemoryPoolFinalize(NvnPool *p)
         return;
     }
     raw_pool_gone(p->slot);
+    descriptor_pool_gone(p);
     pending_forget(NULL, NULL, p->slot, h->serial);
     /* Also with mapped virtual pool pages anywhere: this pool's may be among
        them, and they must be unmapped before the game frees its memory. The
@@ -4330,6 +4439,7 @@ static void nvnMemoryPoolFinalize(NvnPool *p)
     o2n_free_keep_note(&g_o2n_free_keep, (uint64_t)(uintptr_t)h->cpu, h->size);
     __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
     p->magic = 0;
+    descriptor_changed();
 }
 
 static void *nvnMemoryPoolMap(const NvnPool *p)
@@ -4342,6 +4452,11 @@ static void nvnMemoryPoolFlushMappedRange(const NvnPool *p, int64_t off, size_t 
     pkg_flush(p, off, n);
     raw_flush(p, off, n);
     cache_flush(p, off, n);
+    const NvnPoolHost *h = pool_host(p);
+    if (h && n && off >= 0 && (uint64_t)off < h->size &&
+        n <= h->size - (uint64_t)off && __atomic_load_n(&h->descriptors, __ATOMIC_ACQUIRE)) {
+        descriptor_changed();
+    }
 }
 
 static void nvnMemoryPoolInvalidateMappedRange(const NvnPool *p, int64_t off, size_t n)
@@ -4364,7 +4479,7 @@ static uint64_t nvnMemoryPoolGetBufferAddress(const NvnPool *p)
     if (h && (h->flags & NVN_POOL_VIRTUAL)) {
         /* Any address in a virtual pool may follow: every run is mapped,
            now and from now on. */
-        a = slot_range_addr(p->slot, 0, h->size, false, false);
+        a = slot_range_addr(p->slot, 0, h->size, false, false, false);
     }
     if (!a && p && p->magic != NVN_POOL_MAGIC) {
         /* A game engine may ask this of a pool object it has not
@@ -4735,9 +4850,9 @@ static bool mixed_cut_unshared(const NvnTex *t, uint64_t size, uint64_t skip)
     }
     uint64_t off = (uint64_t)t->off, cpu = (uintptr_t)(t->pool->mem + off);
     bool clear = true;
-    for (uint32_t i = 0; clear && i < g_raw_n; i++) {
+    for (uint32_t i = 0, count = raw_count_locked(); clear && i < count; i++) {
         const RawTex *r = &g_raw[i];
-        clear = r->pool_slot != t->pool->slot || r->base >= off + size || r->end <= off;
+        clear = !raw_matches(r, t->pool) || r->base >= off + size || r->end <= off;
     }
     for (uint32_t k = 0, h = raw_init_hash(cpu); clear && k < RAW_INIT_WAYS; k++) {
         const RawInit *r = &g_raw_init[(h + k) & (RAW_INIT_MAX - 1)];
@@ -4849,6 +4964,9 @@ static void game_callers(const void *fp, uint64_t *out, uint32_t n)
 static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
 {
     FIRST("nvnTextureInitialize");
+    if (!t || !b) {
+        return false;
+    }
     ensure_device();
     NvnTex rec;
     tex_from_builder(&rec, b);
@@ -4903,6 +5021,7 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     }
     rec.magic = NVN_TEX_MAGIC;
     rec.slot = (uint32_t)c.a[0];
+    rec.generation = (uint32_t)c.a[4];
     nocpu_pend_bind(pend, rec.slot);
     rec.storage_size = c.a[1];
     o2n_cut_record(g_o2n_cut_rejected, reason, rec.storage_size);
@@ -4917,7 +5036,7 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     if (raw_add(&rec, watched, skip) && watched) {
         raw_init(&rec, skip);
     }
-    if (pkg_watched(&rec)) {
+    if (watched && rec.storage_size) {
         pkg_init(&rec, skip);
     }
     return true;
@@ -4991,16 +5110,18 @@ bool o2n_nvn_texture_initialize_from_native_image(NvnTex *t, NvnNativeImage *ima
     rec.slot = (uint32_t)c.a[0];
     rec.storage_size = c.a[1];
     rec.gpu = c.a[2];
+    rec.generation = (uint32_t)c.a[3];
     o2n_memcpy(t, &rec, sizeof(rec));
     return true;
 }
 
-/* Shared with service-thread destruction when both finalize requests fail. */
-extern void o2n_nvn_tex_release(uint32_t slot);
-
 static void nvnTextureFinalize(NvnTex *t)
 {
-    if (t->magic == NVN_TEX_MAGIC) {
+    if (!t) {
+        return;
+    }
+    NvnTexHost *h = t->magic == NVN_TEX_MAGIC ? nvn_tex_host(t->slot) : NULL;
+    if (h && __atomic_load_n(&h->used, __ATOMIC_ACQUIRE) && h->gen == t->generation) {
         raw_drop(t, false);
         nocpu_pend_tex_gone(t, false);
         if (t->pool) {
@@ -5008,7 +5129,6 @@ static void nvnTextureFinalize(NvnTex *t)
             __atomic_fetch_add(&k->tex_freed, 1, __ATOMIC_RELAXED);
             __atomic_fetch_add(&k->tex_freed_bytes, t->storage_size, __ATOMIC_RELAXED);
         }
-        NvnTexHost *h = nvn_tex_host(t->slot);
         if (h && h->top_kind && h->top_kind <= NVN_TOP_KINDS &&
             __atomic_load_n(&g_nvn_top_gen[h->top_kind - 1], __ATOMIC_RELAXED) == h->top_gen) {
             __atomic_fetch_add(&g_nvn_top_freed[h->top_kind - 1], 1, __ATOMIC_RELAXED);
@@ -5017,11 +5137,11 @@ static void nvnTextureFinalize(NvnTex *t)
         }
         /* Finalize in queue order. The service keeps pool-backed images for
            commands recorded earlier and frees native image storage after GPU use. */
-        NvnCall c = {.op = NC_TEX_FINI, .a = {t->slot}};
-        bool native = h && h->native_mb;
-        bool counted = h && t->pool && nvn_range_retire_pool(pool_host(t->pool));
-        if (h && !post(&c, NULL, 0, 4) && rpc(&c) != 0 && !native && !counted) {
-            o2n_nvn_tex_release(t->slot);
+        NvnCall c = {.op = NC_TEX_FINI, .a = {t->slot, t->generation}};
+        /* Slot allocation and release belong to the service thread. On a
+           failed RPC the slot must stay reserved until service teardown. */
+        if (!post(&c, NULL, 0, 4)) {
+            rpc(&c);
         }
     }
     t->magic = 0;
@@ -5463,11 +5583,32 @@ static void nvnTextureViewSetDepthStencilMode(NvnView *v, int m)
 /* --- texture and sampler pools ------------------------------------------------------- */
 
 static uint8_t *desc_slot(const NvnDescPool *dp, int id);
+static bool desc_write_live(const NvnDescPool *dp, int id, const uint8_t *dst);
+static O2nSpin g_tex_pools_lock = O2N_SPIN_INIT;
+uint64_t g_nvn_descriptor_epoch = 1;
+
+static void descriptor_changed(void)
+{
+    __atomic_add_fetch(&g_nvn_descriptor_epoch, 1, __ATOMIC_RELEASE);
+}
+
+static NvnPoolHost *desc_storage(const NvnDescPool *dp)
+{
+    NvnPoolHost *h = dp && dp->pool_serial ? pool_host(dp->pool) : NULL;
+    return h && __atomic_load_n(&h->used, __ATOMIC_ACQUIRE) &&
+                   h->serial == dp->pool_serial ? h : NULL;
+}
+
+static bool desc_range(const NvnPool *p, int64_t off, int n)
+{
+    return p && off >= 0 && n >= 0 && (uint64_t)off <= p->size &&
+           (uint64_t)n * 32 <= p->size - (uint64_t)off;
+}
 
 /* The driver-reserved descriptors get the placeholders. */
 static void fill_reserved(NvnDescPool *dp, const void *desc)
 {
-    if (!g_nvn_dummy_ok) {
+    if (!dp || !desc || !g_nvn_dummy_ok || dp->n <= 0) {
         return;
     }
     int n = dp->n < NVN_RESERVED_DESCRIPTORS ? dp->n : NVN_RESERVED_DESCRIPTORS;
@@ -5475,25 +5616,49 @@ static void fill_reserved(NvnDescPool *dp, const void *desc)
         uint8_t *d = desc_slot(dp, i);
         if (d) {
             pending_forget(NULL, d, 0, 0);
-            o2n_memcpy(d, desc, 32);
+            o2n_spin_lock(&g_raw_lock);
+            if (desc_write_live(dp, i, d)) {
+                o2n_memcpy(d, desc, 32);
+                cache_flush(dp->pool, (uint64_t)dp->off + (uint64_t)i * 32, 32);
+            }
+            o2n_spin_unlock(&g_raw_lock);
         }
     }
-    cache_flush(dp->pool, dp->off, (size_t)n * 32);
 }
 
 /* The texture pools in use (a game has one or two), for tex_skip. */
 static NvnDescPool *g_tex_pools[8];
 
+static void descriptor_pool_gone(const NvnPool *p)
+{
+    o2n_spin_lock(&g_tex_pools_lock);
+    for (uint32_t i = 0; i < O2N_ARRAY_SIZE(g_tex_pools); i++) {
+        NvnDescPool *dp = g_tex_pools[i];
+        if (dp && dp->pool == p) {
+            dp->pool_serial = 0;
+            g_tex_pools[i] = NULL;
+        }
+    }
+    o2n_spin_unlock(&g_tex_pools_lock);
+}
+
 static bool nvnTexturePoolInitialize(NvnDescPool *tp, const NvnPool *p, int64_t off, int n)
 {
     FIRST("nvnTexturePoolInitialize");
+    NvnPoolHost *h = pool_host(p);
+    if (!tp || !h || !desc_range(p, off, n)) {
+        return false;
+    }
     pending_forget(tp, NULL, 0, 0);
     ensure_device();
+    o2n_spin_lock(&g_tex_pools_lock);
     tp->pool = p;
     tp->off = off;
     tp->n = n;
-    tp->magic = NVN_DPOOL_MAGIC;
+    tp->pool_serial = h->serial;
+    __atomic_store_n(&h->descriptors, true, __ATOMIC_RELEASE);
     fill_reserved(tp, &g_nvn_dummy_tex);
+    descriptor_changed();
     for (uint32_t i = 0; i < 8; i++) {
         NvnDescPool *none = NULL;
         if (__atomic_load_n(&g_tex_pools[i], __ATOMIC_ACQUIRE) == tp ||
@@ -5502,6 +5667,7 @@ static bool nvnTexturePoolInitialize(NvnDescPool *tp, const NvnPool *p, int64_t 
             break;
         }
     }
+    o2n_spin_unlock(&g_tex_pools_lock);
     return true;
 }
 
@@ -5525,19 +5691,28 @@ static void descriptor_target(uintptr_t owner, uint8_t *dst, const NvnTexHost *h
 
 static void nvnSamplerPoolFinalize(NvnDescPool *sp)
 {
-    sp->magic = 0;
+    if (sp) {
+        sp->pool_serial = 0;
+        descriptor_changed();
+    }
 }
 
 static void nvnTexturePoolFinalize(NvnDescPool *tp)
 {
+    if (!tp) {
+        return;
+    }
     pending_forget(tp, NULL, 0, 0);
     o2n_gpu_cold_finalize(&g_o2n_gpu_cold_table, (uintptr_t)tp);
+    o2n_spin_lock(&g_tex_pools_lock);
     for (uint32_t i = 0; i < 8; i++) {
         NvnDescPool *own = tp;
         __atomic_compare_exchange_n(&g_tex_pools[i], &own, NULL, false, __ATOMIC_ACQ_REL,
                                     __ATOMIC_ACQUIRE);
     }
-    tp->magic = 0;
+    tp->pool_serial = 0;
+    o2n_spin_unlock(&g_tex_pools_lock);
+    descriptor_changed();
 }
 
 static const NvnPool *nvnTexturePoolGetMemoryPool(const NvnDescPool *tp)
@@ -5557,14 +5732,26 @@ static int nvnTexturePoolGetSize(const NvnDescPool *tp)
 
 static uint8_t *desc_slot(const NvnDescPool *dp, int id)
 {
-    if (!dp || !dp->pool || id < 0 || id >= dp->n) {
-        return 0;
+    const NvnPoolHost *h = desc_storage(dp);
+    if (!h || dp->off < 0 ||
+        id < 0 || id >= dp->n) {
+        return NULL;
     }
+    const NvnPool *pool = dp->pool;
     uint64_t off = (uint64_t)dp->off + (uint64_t)id * 32u;
-    if (off + 32 > dp->pool->size) {
-        return 0;
+    if (pool->magic != NVN_POOL_MAGIC || !pool->mem || pool->mem != h->cpu ||
+        off > (uint64_t)INT64_MAX - 31 || off > h->size || h->size - off < 32 ||
+        off > pool->size || pool->size - off < 32) {
+        return NULL;
     }
-    return dp->pool->mem + off;
+    return pool->mem + off;
+}
+
+/* The raw lock also serializes CPU writes with memory-pool retirement. */
+static bool desc_write_live(const NvnDescPool *dp, int id, const uint8_t *dst)
+{
+    return dst && desc_slot(dp, id) == dst &&
+           g_raw_serial[dp->pool->slot] == dp->pool_serial;
 }
 
 NvnRegEntry g_nvn_reg_tex[NVN_REG_TEX_PAGES * NVN_REG_PAGE];
@@ -5575,11 +5762,14 @@ static uint32_t g_reg_tex_pages, g_reg_img_pages;
 /* High descriptor IDs may exhaust the diagnostic registry. Preserve a
    bounded hint for the scene upscaler. A hit still requires an exact
    descriptor match against the active pool on the service thread. */
-static uint32_t g_reg_hint[2][1024];
+static uint64_t g_reg_hint[2][1024];
 
 uint32_t o2n_nvn_reg_hint(bool image, uint32_t id)
 {
-    return __atomic_load_n(&g_reg_hint[image][id & 1023u], __ATOMIC_ACQUIRE);
+    uint64_t key = __atomic_load_n(&g_reg_hint[image][id & 1023u], __ATOMIC_ACQUIRE);
+    uint32_t slot = (uint32_t)key;
+    const NvnTexHost *h = nvn_tex_host(slot);
+    return h && __atomic_load_n(&h->used, __ATOMIC_ACQUIRE) && h->gen == key >> 32 ? slot : 0;
 }
 
 /* The table entry of a texture or image id (nvn_priv.h), its range's page
@@ -5612,6 +5802,22 @@ static NvnRegEntry *reg_entry(bool image, uint32_t id)
     }
     return &(image ? g_nvn_reg_img : g_nvn_reg_tex)[(pg - 1) * NVN_REG_PAGE +
                                                     (id & (NVN_REG_PAGE - 1))];
+}
+
+/* A null or placeholder descriptor must not retain the previous texture. */
+static void reg_clear(bool image, uint32_t id)
+{
+    if (id >= NVN_REG_IDS) {
+        return;
+    }
+    uint16_t *dir = image ? g_nvn_reg_img_dir : g_nvn_reg_tex_dir;
+    uint32_t pg = __atomic_load_n(&dir[id >> NVN_REG_PAGE_BITS], __ATOMIC_ACQUIRE);
+    if (pg && pg <= (image ? NVN_REG_IMG_PAGES : NVN_REG_TEX_PAGES)) {
+        NvnRegEntry *e = &(image ? g_nvn_reg_img : g_nvn_reg_tex)[(pg - 1) * NVN_REG_PAGE +
+                                                                (id & (NVN_REG_PAGE - 1))];
+        __atomic_store_n(&e->slot, 0, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_reg_hint[image][id & 1023u], 0, __ATOMIC_RELEASE);
 }
 
 /* A registered view that deko3d would make reach past its texture's
@@ -5703,10 +5909,16 @@ static O2nSpin g_desc_lock = O2N_SPIN_INIT;
    the table names (the table is by id, whatever the pool). */
 static void tex_skip(const NvnTex *t, uint32_t n)
 {
+    if (!t || t->magic != NVN_TEX_MAGIC) {
+        return;
+    }
     NvnTexHost *h = nvn_tex_host(t->slot);
     n = n > t->cut ? n - t->cut : 0; /* levels texture_size left out hold none anyway */
+    o2n_spin_lock(&g_tex_pools_lock);
     uint32_t was = h ? __atomic_load_n(&h->skip, __ATOMIC_ACQUIRE) : 0;
-    if (!h || n <= was) {
+    if (!h || !__atomic_load_n(&h->used, __ATOMIC_ACQUIRE) || h->gen != t->generation ||
+        n <= was || n >= h->levels) {
+        o2n_spin_unlock(&g_tex_pools_lock);
         return;
     }
     __atomic_store_n(&h->skip, (uint8_t)n, __ATOMIC_RELEASE);
@@ -5719,12 +5931,12 @@ static void tex_skip(const NvnTex *t, uint32_t n)
     }
     for (uint32_t i = 0; i < 8; i++) {
         const NvnDescPool *tp = __atomic_load_n(&g_tex_pools[i], __ATOMIC_ACQUIRE);
-        for (int id = 0; tp && tp->magic == NVN_DPOOL_MAGIC && id < tp->n; id++) {
+        for (int id = 0; tp && tp->pool_serial && id < tp->n && (uint32_t)id < NVN_REG_IDS; id++) {
             uint32_t pg = (uint32_t)id < NVN_REG_IDS
                               ? __atomic_load_n(&g_nvn_reg_tex_dir[id >> NVN_REG_PAGE_BITS],
                                                 __ATOMIC_ACQUIRE)
                               : 0;
-            if (!pg) {
+            if (!pg || pg > NVN_REG_TEX_PAGES) {
                 id |= (int)(NVN_REG_PAGE - 1); /* a range with no registration */
                 continue;
             }
@@ -5733,11 +5945,15 @@ static void tex_skip(const NvnTex *t, uint32_t n)
             uint8_t *dst = desc_slot(tp, id);
             DkImageView view;
             DkImageDescriptor d;
-            if (!dst || __atomic_load_n(&e->slot, __ATOMIC_ACQUIRE) != t->slot) {
+            if (!dst || __atomic_load_n(&e->slot, __ATOMIC_ACQUIRE) != t->slot ||
+                __atomic_load_n(&e->generation, __ATOMIC_RELAXED) != t->generation) {
                 continue;
             }
+            o2n_spin_lock(&g_raw_lock);
             o2n_spin_lock(&g_desc_lock);
-            bool put = __atomic_load_n(&e->slot, __ATOMIC_ACQUIRE) == t->slot &&
+            bool put = desc_write_live(tp, id, dst) && h->gen == t->generation &&
+                       __atomic_load_n(&e->slot, __ATOMIC_ACQUIRE) == t->slot &&
+                       __atomic_load_n(&e->generation, __ATOMIC_RELAXED) == t->generation &&
                        o2n_nvn_view(t->slot, &e->view, &view);
             if (put) {
                 desc_make(t, &e->view, &view, false, was, &d);
@@ -5750,15 +5966,21 @@ static void tex_skip(const NvnTex *t, uint32_t n)
             }
             o2n_spin_unlock(&g_desc_lock);
             if (put) {
-                cache_flush(tp->pool, tp->off + (int64_t)id * 32, 32);
+                cache_flush(tp->pool, (uint64_t)tp->off + (uint64_t)id * 32, 32);
+                descriptor_changed();
             }
+            o2n_spin_unlock(&g_raw_lock);
         }
     }
+    o2n_spin_unlock(&g_tex_pools_lock);
 }
 
 static void write_descriptor(uintptr_t owner, NvnPoolHost *storage, uint8_t *dst, uint32_t slot,
                              const NvnTexHost *h, const NvnView *v, bool image, DkImageView view)
 {
+    if (!dst || !h || !view.pImage) {
+        return;
+    }
     DkImageDescriptor d;
     dkImageDescriptorInitialize(&d, &view, image, false);
     if (view.format) {
@@ -5785,6 +6007,7 @@ static void write_descriptor(uintptr_t owner, NvnPoolHost *storage, uint8_t *dst
         __atomic_add_fetch(&pool->descriptor_writes[image], 1, __ATOMIC_RELAXED);
     }
     descriptor_target(owner, dst, h);
+    descriptor_changed();
 }
 
 /* Detach one record at a time. No allocation, RPC or waits under the lock.
@@ -5793,7 +6016,8 @@ O2nNvnPending *o2n_nvn_pending_take(const O2nRtHeal *h, bool refresh, unsigned *
 {
     o2n_spin_lock(&g_pending_lock);
     O2nNvnPending *d = o2n_nvn_pending_pop(&g_pending, h);
-    if (refresh && d && d->key.address) {
+    if (refresh && h && count && d && d->key.address &&
+        d->key.pool && d->key.pool <= NVN_MAX_POOLS) {
         /* The guest may copy the descriptor pool object by value. Its
            address is an ownership cookie only, never dereference it. */
         NvnPoolHost *p = &g_nvn.pools[d->key.pool - 1];
@@ -5816,13 +6040,21 @@ static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const N
     uint8_t *dst = desc_slot(tp, id);
     if (dst && !t) {
         pending_forget(NULL, dst, 0, 0);
+        o2n_spin_lock(&g_raw_lock);
+        if (!desc_write_live(tp, id, dst)) {
+            o2n_spin_unlock(&g_raw_lock);
+            return;
+        }
         if (g_nvn_dummy_ok) {
             o2n_memcpy(dst, &g_nvn_dummy_tex, 32);
         } else {
             o2n_memset(dst, 0, 32);
         }
-        cache_flush(tp->pool, tp->off + (int64_t)id * 32, 32);
+        reg_clear(image, (uint32_t)id);
+        cache_flush(tp->pool, (uint64_t)tp->off + (uint64_t)id * 32, 32);
+        descriptor_changed();
         descriptor_target((uintptr_t)tp, dst, NULL);
+        o2n_spin_unlock(&g_raw_lock);
         return;
     }
     if (!dst || !t || t->magic != NVN_TEX_MAGIC) {
@@ -5831,32 +6063,40 @@ static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const N
         return;
     }
     const NvnTexHost *h = nvn_tex_host(t->slot);
+    if (!h || !__atomic_load_n(&h->used, __ATOMIC_ACQUIRE) || h->gen != t->generation || h->fini) {
+        return;
+    }
     bool ready = true;
     if (h && __atomic_load_n(&h->disp_slim, __ATOMIC_ACQUIRE)) {
-        NvnCall c = {.op = NC_TEX_PROMOTE, .a = {t->slot}};
+        NvnCall c = {.op = NC_TEX_PROMOTE, .a = {t->slot, 0, t->generation}};
         ready = rpc(&c) == 0;
     }
     pending_forget(NULL, dst, 0, 0);
     DkImageView view;
     if (!ready || !o2n_nvn_view(t->slot, v, &view)) {
-        NvnRegEntry *old = reg_entry(image, (uint32_t)id);
-        if (old) {
-            __atomic_store_n(&old->slot, 0, __ATOMIC_RELEASE);
-        }
         if (!g_nvn_dummy_ok) {
             return;
         }
         ONCE("NVN: texture %u has no image (format 0x%x); registering a white placeholder",
              t->slot, t->format);
+        o2n_spin_lock(&g_raw_lock);
+        if (!desc_write_live(tp, id, dst) || h->gen != t->generation) {
+            o2n_spin_unlock(&g_raw_lock);
+            return;
+        }
         o2n_memcpy(dst, &g_nvn_dummy_tex, 32);
+        reg_clear(image, (uint32_t)id);
         descriptor_target((uintptr_t)tp, dst, NULL);
-        cache_flush(tp->pool, tp->off + (int64_t)id * 32, 32);
+        cache_flush(tp->pool, (uint64_t)tp->off + (uint64_t)id * 32, 32);
+        descriptor_changed();
         NvnPoolHost *p = pool_host(tp->pool);
-        if (!h || !p || !ready) {
+        if (!p || !ready) {
+            o2n_spin_unlock(&g_raw_lock);
             return;
         }
         if (!o2n_rt_degraded(g_failed_tex, t->slot) &&
             !__atomic_load_n(&h->ok, __ATOMIC_ACQUIRE)) {
+            o2n_spin_unlock(&g_raw_lock);
             return;
         }
         /* Serialize failed registrations with image publication. The service
@@ -5868,6 +6108,7 @@ static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const N
         if (v) {
             o2n_memcpy(&d.view, v, sizeof(d.view));
         }
+        o2n_spin_unlock(&g_raw_lock);
         NvnCall c = {.op = NC_TEX_PROMOTE, .a = {t->slot}, .p = {&d}};
         if (rpc(&c) != 0) {
             return;
@@ -5878,6 +6119,12 @@ static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const N
     }
     DkImageDescriptor d;
     NvnRegEntry *e = reg_entry(image, (uint32_t)id);
+    o2n_spin_lock(&g_raw_lock);
+    if (!desc_write_live(tp, id, dst) || h->gen != t->generation || !h->used || h->fini ||
+        !o2n_nvn_view(t->slot, v, &view)) {
+        o2n_spin_unlock(&g_raw_lock);
+        return;
+    }
     o2n_spin_lock(&g_desc_lock);
     desc_make(t, v, &view, image, h && !image ? __atomic_load_n(&h->skip, __ATOMIC_ACQUIRE) : 0,
               &d);
@@ -5888,16 +6135,20 @@ static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const N
         } else {
             o2n_memset(&e->view, 0, sizeof(e->view));
         }
+        __atomic_store_n(&e->generation, t->generation, __ATOMIC_RELAXED);
         __atomic_store_n(&e->slot, t->slot, __ATOMIC_RELEASE);
     } else {
-        __atomic_store_n(&g_reg_hint[image][(uint32_t)id & 1023u], t->slot, __ATOMIC_RELEASE);
+        uint64_t key = (uint64_t)t->generation << 32 | t->slot;
+        __atomic_store_n(&g_reg_hint[image][(uint32_t)id & 1023u], key, __ATOMIC_RELEASE);
     }
     o2n_spin_unlock(&g_desc_lock);
-    cache_flush(tp->pool, tp->off + (int64_t)id * 32, 32);
+    cache_flush(tp->pool, (uint64_t)tp->off + (uint64_t)id * 32, 32);
+    descriptor_changed();
     if (h && h->pool && h->pool <= NVN_MAX_POOLS) {
         __atomic_add_fetch(&g_nvn.pools[h->pool - 1].descriptor_writes[image], 1, __ATOMIC_RELAXED);
     }
     descriptor_target((uintptr_t)tp, dst, h);
+    o2n_spin_unlock(&g_raw_lock);
     if (t->has_layout) {
         pkg_register(t->slot);
     }
@@ -5926,43 +6177,123 @@ static void nvnTexturePoolRegisterImage(const NvnDescPool *tp, int id, const Nvn
 static bool nvnSamplerPoolInitialize(NvnDescPool *sp, const NvnPool *p, int64_t off, int n)
 {
     FIRST("nvnSamplerPoolInitialize");
+    NvnPoolHost *h = pool_host(p);
+    if (!sp || !h || !desc_range(p, off, n)) {
+        return false;
+    }
     ensure_device();
     sp->pool = p;
     sp->off = off;
     sp->n = n;
-    sp->magic = NVN_DPOOL_MAGIC;
+    sp->pool_serial = h->serial;
+    __atomic_store_n(&h->descriptors, true, __ATOMIC_RELEASE);
     fill_reserved(sp, &g_nvn_dummy_samp);
+    descriptor_changed();
+    return true;
+}
+
+#define SAMPLER_CACHE_SIZE 256u
+_Static_assert(sizeof(DkSamplerDescriptor) == 32, "TSC descriptor size");
+static struct {
+    NvnSamplerParams params;
+    DkSamplerDescriptor descriptor;
+    uint32_t cap;
+    bool used;
+} g_sampler_cache[SAMPLER_CACHE_SIZE];
+static O2nSpin g_sampler_cache_lock = O2N_SPIN_INIT;
+
+static bool sampler_cached(const NvnSamplerParams *input, DkSamplerDescriptor *out)
+{
+    if (!input || !out) {
+        return false;
+    }
+    NvnSamplerParams params, p;
+    o2n_memcpy(&params, input, sizeof(params));
+    o2n_memcpy(&p, &params, sizeof(p));
+    p.min_filter = p.min_filter < 5 ? p.min_filter : 5;
+    p.mag_filter = p.mag_filter != 0;
+    p.wrap_s &= 7;
+    p.wrap_t &= 7;
+    p.wrap_r &= 7;
+    p.compare_mode = p.compare_mode != 0;
+    p.compare_func = p.compare_func >= 1 && p.compare_func <= 8 ? p.compare_func : DkCompareOp_Less;
+    p.reduction = p.reduction <= 2 ? p.reduction : 0;
+    p.aniso = p.aniso < 1.0f ? 1.0f : p.aniso;
+    uint32_t cap = __atomic_load_n(&g_nvn_sampler_aniso_cap, __ATOMIC_ACQUIRE);
+    if (cap && p.aniso > (float)cap) {
+        p.aniso = (float)cap;
+    }
+    uint32_t hash = cap;
+    const uint8_t *bytes = (const uint8_t *)&p;
+    for (size_t i = 0; i < sizeof(p); i++) {
+        hash = (hash ^ bytes[i]) * 16777619u;
+    }
+    unsigned i = (hash ^ (hash >> 16)) % SAMPLER_CACHE_SIZE;
+    o2n_spin_lock(&g_sampler_cache_lock);
+    bool hit = g_sampler_cache[i].used && g_sampler_cache[i].cap == cap &&
+               !o2n_memcmp(&g_sampler_cache[i].params, &p, sizeof(p));
+    if (hit) {
+        o2n_memcpy(out, &g_sampler_cache[i].descriptor, sizeof(*out));
+    }
+    o2n_spin_unlock(&g_sampler_cache_lock);
+    if (hit) {
+        return true;
+    }
+    NvnCall c = {.op = NC_SAMPLER_DESC, .a = {cap}, .p = {&params}, .out = {out}};
+    if (rpc(&c) != 0) {
+        return false;
+    }
+    if (cap == __atomic_load_n(&g_nvn_sampler_aniso_cap, __ATOMIC_ACQUIRE)) {
+        o2n_spin_lock(&g_sampler_cache_lock);
+        o2n_memcpy(&g_sampler_cache[i].params, &p, sizeof(p));
+        o2n_memcpy(&g_sampler_cache[i].descriptor, out, sizeof(*out));
+        g_sampler_cache[i].cap = cap;
+        g_sampler_cache[i].used = true;
+        o2n_spin_unlock(&g_sampler_cache_lock);
+    }
     return true;
 }
 
 static void register_params(const NvnDescPool *sp, int id, const NvnSamplerParams *pp)
 {
     uint8_t *dst = desc_slot(sp, id);
-    if (!dst) {
-        ONCE("NVN: sampler registration %d outside its pool", id);
+    if (!dst || !pp) {
+        ONCE("NVN: sampler registration %d outside its pool or missing parameters", id);
         return;
     }
+    const NvnPool *pool = sp->pool;
+    const NvnPoolHost *h = pool_host(pool);
+    if (!h) {
+        return;
+    }
+    uint32_t serial = h->serial;
+    uint32_t slot = pool->slot;
     DkSamplerDescriptor d;
-    NvnCall c = {.op = NC_SAMPLER_DESC, .p = {pp}, .out = {&d}};
-    if (rpc(&c) != 0) {
+    if (!sampler_cached(pp, &d)) {
         return;
     }
     pending_forget(NULL, dst, 0, 0);
-    o2n_memcpy(dst, &d, sizeof(d));
-    cache_flush(sp->pool, sp->off + (int64_t)id * 32, 32);
+    o2n_spin_lock(&g_raw_lock);
+    if (slot && slot <= NVN_MAX_POOLS && g_raw_serial[slot] == serial &&
+        sp->pool == pool && desc_slot(sp, id) == dst) {
+        o2n_memcpy(dst, &d, sizeof(d));
+        cache_flush(pool, (uint64_t)sp->off + (uint64_t)id * 32, 32);
+        descriptor_changed();
+    }
+    o2n_spin_unlock(&g_raw_lock);
 }
 
 static void nvnSamplerPoolRegisterSampler(const NvnDescPool *sp, int id, const NvnSampler *s)
 {
     FIRST("nvnSamplerPoolRegisterSampler");
-    register_params(sp, id, &s->p);
+    register_params(sp, id, s ? &s->p : NULL);
 }
 
 static void nvnSamplerPoolRegisterSamplerBuilder(const NvnDescPool *sp, int id,
                                                  const NvnSamplerBuilder *b)
 {
     FIRST("nvnSamplerPoolRegisterSamplerBuilder");
-    register_params(sp, id, &b->p);
+    register_params(sp, id, b ? &b->p : NULL);
 }
 
 /* --- samplers ------------------------------------------------------------------------- */
@@ -6039,31 +6370,42 @@ static bool nvnProgramInitialize(NvnProg *p, void *d)
 {
     (void)d;
     FIRST("nvnProgramInitialize");
+    if (!p) {
+        return false;
+    }
     o2n_memset(p, 0, sizeof(*p));
     p->magic = NVN_PROG_MAGIC;
     return true;
+}
+
+uint64_t o2n_nvn_program_identity(void)
+{
+    static uint64_t next;
+    return __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
 }
 
 static uint32_t take_prog_slot(void)
 {
     o2n_spin_lock(&g_nvn.lock);
     for (uint32_t b = 0; b < NVN_PROG_BLOCKS; b++) {
-        NvnProgHost *blk = g_nvn.prog[b];
+        NvnProgHost *blk = __atomic_load_n(&g_nvn.prog[b], __ATOMIC_ACQUIRE);
         if (!blk) {
             o2n_spin_unlock(&g_nvn.lock);
             /* A new block of the table: made on the service thread. */
             NvnCall c = {.op = NC_PROG_BLOCK, .a = {b}};
             rpc(&c);
             o2n_spin_lock(&g_nvn.lock);
-            blk = g_nvn.prog[b];
+            blk = __atomic_load_n(&g_nvn.prog[b], __ATOMIC_ACQUIRE);
             if (!blk) {
                 break;
             }
         }
         for (uint32_t i = 0; i < NVN_PROG_BLOCK; i++) {
-            if (!blk[i].used) {
-                o2n_memset(&blk[i], 0, sizeof(blk[i]));
-                blk[i].used = 1;
+            if (!__atomic_load_n(&blk[i].used, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&blk[i].used, 2, __ATOMIC_RELAXED);
+                __atomic_store_n(&blk[i].max_scratch, 0, __ATOMIC_RELAXED);
+                const size_t reset = offsetof(NvnProgHost, n);
+                o2n_memset((uint8_t *)&blk[i] + reset, 0, sizeof(blk[i]) - reset);
                 o2n_spin_unlock(&g_nvn.lock);
                 return b * NVN_PROG_BLOCK + i + 1;
             }
@@ -6084,7 +6426,9 @@ static struct {
     O2nShaderCacheEntry id;
     uint64_t same;
     bool pre;
+    uint32_t cpu_next;
 } g_shader_cache[1u << SHADER_CACHE_BITS];
+static uint32_t g_shader_cpu_index[1u << SHADER_CACHE_BITS];
 static O2nSpin g_shader_cache_lock = O2N_SPIN_INIT;
 static uint32_t g_shader_cache_used, g_shader_cache_full;
 
@@ -6103,6 +6447,36 @@ static uint64_t fnv1a(const uint8_t *p, size_t n)
     return h;
 }
 
+/* Stable primary indices preserve the original lowest-slot lookup when
+   different keys for an address share the same control header. Lock held. */
+static uint32_t shader_cpu_bucket(uint64_t cpu, uint32_t ncode, uint64_t same)
+{
+    uint64_t h = (cpu ^ (cpu >> 27) ^ same ^ ncode) * 0x9e3779b97f4a7c15ull;
+    return (uint32_t)(h >> (64 - SHADER_CACHE_BITS));
+}
+
+static void shader_cpu_link(uint32_t i, bool add)
+{
+    const O2nShaderCacheEntry *e = &g_shader_cache[i].id;
+    if (!e->cpu || !e->serial) {
+        return;
+    }
+    uint32_t *link = &g_shader_cpu_index[shader_cpu_bucket(e->cpu, e->ncode,
+                                                         g_shader_cache[i].same)];
+    uint32_t previous = 0;
+    while (*link > previous && *link < i + 1) {
+        previous = *link;
+        link = &g_shader_cache[*link - 1].cpu_next;
+    }
+    if (add) {
+        g_shader_cache[i].cpu_next = *link;
+        *link = i + 1;
+    } else if (*link == i + 1) {
+        *link = g_shader_cache[i].cpu_next;
+        g_shader_cache[i].cpu_next = 0;
+    }
+}
+
 /* Looks (data, ncode, head) up; inserts key (and cpu) if insert and it is
    missing. True if found (*key set) or inserted. */
 static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t *key, uint32_t serial,
@@ -6116,9 +6490,13 @@ static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t 
         O2nShaderCacheEntry *e = &g_shader_cache[i].id;
         if (o2n_shader_matches(e, data, ncode, head, serial)) {
             if (insert) {
+                if (e->cpu != cpu || g_shader_cache[i].same != same) {
+                    shader_cpu_link(i, false);
+                    e->cpu = cpu;
+                    g_shader_cache[i].same = same;
+                    shader_cpu_link(i, true);
+                }
                 e->key = *key;
-                e->cpu = cpu;
-                g_shader_cache[i].same = same;
             } else {
                 *key = e->key;
                 if (pre && g_shader_cache[i].pre) {
@@ -6137,14 +6515,15 @@ static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t 
                 e->serial = serial;
                 g_shader_cache[i].same = same;
                 g_shader_cache[i].pre = insert == 2;
-                g_shader_cache_used++;
+                shader_cpu_link(i, true);
+                __atomic_add_fetch(&g_shader_cache_used, 1, __ATOMIC_RELAXED);
                 done = true;
             }
             break;
         }
     }
     if (insert && !done) {
-        g_shader_cache_full++;
+        __atomic_add_fetch(&g_shader_cache_full, 1, __ATOMIC_RELAXED);
     }
     o2n_spin_unlock(&g_shader_cache_lock);
     return done;
@@ -6154,13 +6533,20 @@ static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t 
    pool made again over the same memory names it by a new GPU address, and an
    archive's variants of one shader share its code, their control sections
    differing only in bytes 0x20..0x2f (an ID). Nothing wrote the code since, so
-   it is that entry's code: same compares the control without the ID. Scans the
-   table, which happens only then. */
+   it is that entry's code: same compares the control without the ID. */
 static bool shader_cache_by_cpu(uint64_t cpu, uint32_t ncode, uint64_t same, uint64_t *key)
 {
+    if (!cpu || !key) {
+        return false;
+    }
     bool found = false;
     o2n_spin_lock(&g_shader_cache_lock);
-    for (uint32_t i = 0; i < (1u << SHADER_CACHE_BITS) && !found; i++) {
+    uint32_t previous = 0;
+    for (uint32_t link = g_shader_cpu_index[shader_cpu_bucket(cpu, ncode, same)];
+         link > previous && link <= (1u << SHADER_CACHE_BITS) && !found;
+         link = g_shader_cache[link - 1].cpu_next) {
+        uint32_t i = link - 1;
+        previous = link;
         const O2nShaderCacheEntry *e = &g_shader_cache[i].id;
         if (e->serial && e->cpu == cpu && e->ncode == ncode && g_shader_cache[i].same == same) {
             *key = e->key;
@@ -6541,6 +6927,9 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
    g_shader_cache_lock across the synchronous service call. */
 bool o2n_nvn_publish_shader(const NvnCall *c, uint64_t key, bool may_drop)
 {
+    if (!c || !c->p[2]) {
+        return false;
+    }
     uint8_t head[0x48];
     uint64_t hh, same;
     ctl_hashes(c->p[2], head, &hh, &same);
@@ -6551,16 +6940,20 @@ bool o2n_nvn_publish_shader(const NvnCall *c, uint64_t key, bool may_drop)
 
 static void free_prog(NvnProg *p)
 {
-    if (p->slot) {
-        NvnCall c = {.op = NC_PROG_FREE, .a = {p->slot, 0}};
+    if (p && p->magic == NVN_PROG_MAGIC && p->slot) {
+        NvnCall c = {.op = NC_PROG_FREE, .a = {p->slot, p->identity}};
         rpc(&c);
         p->slot = 0;
+        p->identity = 0;
     }
 }
 
 static bool nvnProgramSetShaders(NvnProg *p, int n, const NvnShaderData *sd)
 {
     FIRST("nvnProgramSetShaders");
+    if (!p || (n > 0 && !sd)) {
+        return false;
+    }
     if (n < 0 || n > NVN_STAGES) {
         O2N_ERR("NVN: nvnProgramSetShaders with %d stages", n);
         return false;
@@ -6572,6 +6965,11 @@ static bool nvnProgramSetShaders(NvnProg *p, int n, const NvnShaderData *sd)
         return false;
     }
     NvnProgHost *h = nvn_prog_host(slot);
+    if (!h) {
+        return false;
+    }
+    uint64_t identity = o2n_nvn_program_identity();
+    __atomic_store_n(&h->identity, identity, __ATOMIC_RELAXED);
     h->n = (uint32_t)n;
     for (int i = 0; i < n; i++) {
         h->keyed[i] = shader_key(&sd[i], &h->key[i], &h->c1[i], &h->c1n[i]);
@@ -6598,7 +6996,9 @@ static bool nvnProgramSetShaders(NvnProg *p, int n, const NvnShaderData *sd)
     p->magic = NVN_PROG_MAGIC;
     p->slot = slot;
     p->nstage = (uint32_t)n;
-    if (g_nvn.programs <= 4) {
+    p->identity = identity;
+    __atomic_store_n(&h->used, 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g_nvn.programs, __ATOMIC_RELAXED) <= 4) {
         O2N_INFO("NVN: program %u: %d stage(s), first key %016lx", slot, n,
                  n && h->keyed[0] ? (unsigned long)h->key[0] : 0ul);
     }
@@ -6607,8 +7007,10 @@ static bool nvnProgramSetShaders(NvnProg *p, int n, const NvnShaderData *sd)
 
 static void nvnProgramFinalize(NvnProg *p)
 {
-    free_prog(p);
-    p->magic = 0;
+    if (p) {
+        free_prog(p);
+        p->magic = 0;
+    }
 }
 
 /* --- windows ------------------------------------------------------------------------------ */
@@ -7754,6 +8156,9 @@ static void nvnQueuePresentTexture(NvnQueue *q, NvnWin *w, int idx)
 
 static bool nvnCommandBufferInitialize(O2nNvnCmd *c, void *d)
 {
+    if (!c) {
+        return false;
+    }
     FIRST("nvnCommandBufferInitialize");
     o2n_nvn_cmd_init(c, d);
     return true;
@@ -7761,6 +8166,9 @@ static bool nvnCommandBufferInitialize(O2nNvnCmd *c, void *d)
 
 static void nvnCommandBufferFinalize(O2nNvnCmd *c)
 {
+    if (!c) {
+        return;
+    }
     if (c->drops) {
         O2N_ERR("NVN: a command buffer dropped %u record(s) for lack of memory", c->drops);
     }
@@ -7785,7 +8193,10 @@ static void nvnCommandBufferSetMemoryCallbackData(O2nNvnCmd *c, void *d)
 static void nvnCommandBufferAddCommandMemory(O2nNvnCmd *c, const NvnPool *p, int64_t off,
                                              size_t n)
 {
-    if (p && off >= 0 && (uint64_t)off < p->size && (uint64_t)off + n > p->size) {
+    if (!c) {
+        return;
+    }
+    if (p && off >= 0 && (uint64_t)off < p->size && n > p->size - (uint64_t)off) {
         /* A chunk that runs past the pool's end: a game engine may round
            every chunk up to 0x200 bytes, the pool's last one too (0x1c0
            bytes at 0x1e40 of 0x2000 added as 0x200), and the Switch 2
@@ -7800,7 +8211,7 @@ static void nvnCommandBufferAddCommandMemory(O2nNvnCmd *c, const NvnPool *p, int
         }
         n = (size_t)(p->size - (uint64_t)off);
     }
-    if (!p || off < 0 || (uint64_t)off + n > p->size) {
+    if (!p || !p->mem || off < 0 || (uint64_t)off > p->size || n > p->size - (uint64_t)off) {
         static uint32_t told;
         if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 4) {
             O2N_ERR("NVN: command memory outside its pool (pool %u of 0x%lx bytes, %s; offset "
@@ -7838,7 +8249,7 @@ static uint64_t nvnCommandBufferEndRecording(O2nNvnCmd *c)
     if (!h) {
         ONCE("NVN: a recording ended with no control memory for its end; handle 0");
     }
-    return h;
+    return o2n_nvn_cmd_tag_deferred(c, h);
 }
 
 static size_t nvnCommandBufferGetCommandMemoryUsed(const O2nNvnCmd *c)
@@ -7897,7 +8308,7 @@ static void nvnCommandBufferSetCopyImageStride(O2nNvnCmd *c, int64_t s)
 static void target(RecTarget *t, const NvnTex *tex, const NvnView *v)
 {
     t->tex = tex && tex->magic == NVN_TEX_MAGIC ? tex->slot : 0;
-    t->reserved = 0;
+    t->generation = t->tex ? tex->generation : 0;
     if (v) {
         o2n_memcpy(&t->view, v, sizeof(t->view));
     } else {
@@ -7930,7 +8341,7 @@ static void nvnCommandBufferSetRenderTargets(O2nNvnCmd *c, int n, const NvnTex *
 
 static void put_floats(O2nNvnCmd *c, uint32_t op, int first, int n, const float *v, int per)
 {
-    if (n <= 0 || first < 0 || first + n > 16 || !v) {
+    if (n <= 0 || first < 0 || first >= 16 || n > 16 - first || !v) {
         return;
     }
     RecFloats *r = o2n_nvn_cmd_put(c, op, 8 + (uint32_t)(n * per) * 4);
@@ -7950,10 +8361,13 @@ static void put_floats(O2nNvnCmd *c, uint32_t op, int first, int n, const float 
 static void viewport_seen(const float *v, uint64_t lr, const void *fp)
 {
     static uint32_t seen[16], nseen;
+    if (!v || !g_o2n_gfx.diagnostics) {
+        return;
+    }
     uint32_t key = (uint32_t)v[2] << 16 | ((uint32_t)v[3] & 0xffff);
     uint32_t n = __atomic_load_n(&nseen, __ATOMIC_RELAXED);
     float d = v[2] * 9.0f - v[3] * 16.0f;
-    if (!g_o2n_gfx.diagnostics || v[2] < 320.0f || n >= 16 || d * d > v[2] * v[2] * 2.0f) {
+    if (v[2] < 320.0f || n >= 16 || d * d > v[2] * v[2] * 2.0f) {
         return;
     }
     for (uint32_t i = 0; i < n; i++) {
@@ -7977,7 +8391,7 @@ static void viewport_seen(const float *v, uint64_t lr, const void *fp)
 
 static void nvnCommandBufferSetViewports(O2nNvnCmd *c, int first, int n, const float *v)
 {
-    if (first == 0 && n > 0) {
+    if (v && first == 0 && n > 0 && n <= 16) {
         viewport_seen(v, (uint64_t)(uintptr_t)__builtin_return_address(0),
                       __builtin_frame_address(0));
     }
@@ -8016,6 +8430,9 @@ static void nvnCommandBufferSetScissor(O2nNvnCmd *c, int x, int y, int w, int h)
 
 static void nvnCommandBufferClearColor(O2nNvnCmd *c, int index, const float *rgba, int mask)
 {
+    if (!rgba || index < 0 || index >= 8) {
+        return;
+    }
     RecClearColor *r = PUT(c, OP_CLEAR_COLOR, RecClearColor);
     if (!r) {
         return;
@@ -8046,6 +8463,7 @@ static void nvnCommandBufferBindProgram(O2nNvnCmd *c, const NvnProg *p, int stag
     }
     r->prog = p && p->magic == NVN_PROG_MAGIC ? p->slot : 0;
     r->stages = (uint32_t)stages;
+    r->identity = r->prog ? p->identity : 0;
 }
 
 static void put_buffer(O2nNvnCmd *c, uint32_t op, int st, int i, uint64_t a, size_t n)
@@ -8102,7 +8520,7 @@ static void nvnCommandBufferBindImage(O2nNvnCmd *c, int st, int i, uint64_t h)
 
 static void put_words(O2nNvnCmd *c, uint32_t op, int n, const void *w, uint32_t per)
 {
-    if (n < 0 || n > 32) {
+    if (!c || n < 0 || n > 32 || (n && !w)) {
         return;
     }
     RecWords *r = o2n_nvn_cmd_put(c, op, 8 + (uint32_t)n * per * 4);
@@ -8219,7 +8637,7 @@ static void nvnCommandBufferBindMultisampleState(O2nNvnCmd *c, const NvnMultisam
 
 static void put_pool(O2nNvnCmd *c, uint32_t op, const NvnDescPool *dp)
 {
-    if (!dp || dp->magic != NVN_DPOOL_MAGIC) {
+    if (!desc_storage(dp)) {
         ONCE("NVN: binding an uninitialized texture or sampler pool");
         return;
     }
@@ -8232,7 +8650,8 @@ static void put_pool(O2nNvnCmd *c, uint32_t op, const NvnDescPool *dp)
     }
     r->addr = gpu;
     r->n = (uint32_t)dp->n;
-    r->reserved = 0;
+    r->slot = dp->pool->slot;
+    r->serial = dp->pool_serial;
 }
 
 static void nvnCommandBufferSetTexturePool(O2nNvnCmd *c, const NvnDescPool *p)
@@ -8831,9 +9250,19 @@ typedef struct {
 
 #define NB(x) (((uint32_t)(x) & 0xFFu) != 0)
 
+static int bind_count(int st, int first, int n, uint32_t limit)
+{
+    if ((unsigned)st >= NVN_STAGES || (unsigned)first >= limit || n <= 0) {
+        return 0;
+    }
+    uint32_t room = limit - (uint32_t)first;
+    return (uint32_t)n > room ? (int)room : n;
+}
+
 static void nvnCommandBufferBindUniformBuffers(O2nNvnCmd *c, int st, int first, int n,
                                                const NvnBufferRange *r)
 {
+    n = bind_count(st, first, n, 16);
     for (int i = 0; r && i < n; i++) {
         put_buffer(c, OP_UBO, st, first + i, r[i].addr, (size_t)r[i].size);
     }
@@ -8842,6 +9271,7 @@ static void nvnCommandBufferBindUniformBuffers(O2nNvnCmd *c, int st, int first, 
 static void nvnCommandBufferBindStorageBuffers(O2nNvnCmd *c, int st, int first, int n,
                                                const NvnBufferRange *r)
 {
+    n = bind_count(st, first, n, 16);
     for (int i = 0; r && i < n; i++) {
         put_buffer(c, OP_SSBO, st, first + i, r[i].addr, (size_t)r[i].size);
     }
@@ -8850,6 +9280,7 @@ static void nvnCommandBufferBindStorageBuffers(O2nNvnCmd *c, int st, int first, 
 static void nvnCommandBufferBindVertexBuffers(O2nNvnCmd *c, int first, int n,
                                               const NvnBufferRange *r)
 {
+    n = bind_count(0, first, n, 16);
     for (int i = 0; r && i < n; i++) {
         put_buffer(c, OP_VBUF, 0, first + i, r[i].addr, (size_t)r[i].size);
     }
@@ -8857,6 +9288,7 @@ static void nvnCommandBufferBindVertexBuffers(O2nNvnCmd *c, int first, int n,
 
 static void nvnCommandBufferBindTextures(O2nNvnCmd *c, int st, int first, int n, const uint64_t *h)
 {
+    n = bind_count(st, first, n, 32);
     for (int i = 0; h && i < n; i++) {
         put_handle(c, OP_TEXTURE, st, first + i, h[i]);
     }
@@ -8866,12 +9298,15 @@ static void nvnCommandBufferBindTextures(O2nNvnCmd *c, int st, int first, int n,
    handles, buffer ranges or constants are read at submit, not when they are
    recorded. The Switch 2 driver reads them in nvnQueueSubmitCommands, so a
    game may rewrite them right after a submit. Each record keeps the game's
-   address (RecDefer) and the records of one call begin a piece, where
-   defer_snapshot finds them. */
+   address (RecDefer) and the records of one call begin a piece. A submit
+   containing them completes replay before the caller can change the data. */
 static void *put_defer(O2nNvnCmd *c, uint32_t op, size_t payload, size_t at, size_t n,
                        const void *src)
 {
-    __atomic_store_n(&g_defer_used, true, __ATOMIC_RELAXED);
+    if (!c || !src || !n || at > UINT16_MAX || n > UINT16_MAX || at > payload || n > payload - at ||
+        payload > O2N_NVN_REC_MAX - 8 - sizeof(RecDefer)) {
+        return NULL;
+    }
     RecDefer *d = o2n_nvn_cmd_put(c, OP_DEFER, (uint32_t)(sizeof(RecDefer) + payload));
     if (!d) {
         return NULL;
@@ -8887,6 +9322,11 @@ static void *put_defer(O2nNvnCmd *c, uint32_t op, size_t payload, size_t at, siz
 static void bind_handles_deferred(O2nNvnCmd *c, uint32_t op, int st, int first, int n,
                                   const uint64_t *h)
 {
+    uint32_t limit = op == OP_TEXTURE ? 32u : op == OP_IMAGE ? 8u : O2N_PACK_C2_SEP_SLOTS;
+    n = bind_count(st, first, n, limit);
+    if (!c || !h || !n) {
+        return;
+    }
     o2n_nvn_cmd_split(c);
     for (int i = 0; h && i < n; i++) {
         RecHandle *r = put_defer(c, op, sizeof(RecHandle), 8, 8, &h[i]);
@@ -8901,6 +9341,10 @@ static void bind_handles_deferred(O2nNvnCmd *c, uint32_t op, int st, int first, 
 static void bind_buffers_deferred(O2nNvnCmd *c, uint32_t op, int st, int first, int n,
                                   const NvnBufferRange *b)
 {
+    n = bind_count(st, first, n, 16);
+    if (!c || !b || !n) {
+        return;
+    }
     o2n_nvn_cmd_split(c);
     for (int i = 0; b && i < n; i++) {
         RecBuffer *r = put_defer(c, op, sizeof(RecBuffer), 8, 16, &b[i]); /* addr, size */
@@ -8948,49 +9392,17 @@ static void nvnCommandBufferBindStorageBuffersDeferred(O2nNvnCmd *c, int st, int
     bind_buffers_deferred(c, OP_SSBO, st, first, n, b);
 }
 
-/* At submit, on the game's thread: the game's values as they are now. Only
-   the first records of each piece are read. */
-static void defer_snapshot(uint64_t handle)
+uint64_t o2n_nvn_deferred_buffer_addr(uint64_t addr, uint64_t size, bool storage)
 {
     static bool noted[2];
-    const uint64_t *e = (const uint64_t *)(uintptr_t)handle;
-    for (uint32_t steps = 0; e && !((uintptr_t)e & 7) && steps < O2N_NVN_WALK_MAX_ENTRIES;
-         steps++) {
-        uint64_t v = *e;
-        uint8_t *p = (uint8_t *)(uintptr_t)((v & O2N_NVN_CTL_ADDR_MASK) << 3);
-        if (v >> 62 == O2N_NVN_CTL_LINK) {
-            e = (const uint64_t *)p;
-            continue;
-        }
-        if (v >> 62 != O2N_NVN_CTL_PIECE) {
-            return; /* the end */
-        }
-        const uint8_t *end = p + (((v >> 44) & O2N_NVN_CTL_LEN_MASK) << 3);
-        while (p + 8 + sizeof(RecDefer) <= end) {
-            const uint32_t *rh = (const uint32_t *)p;
-            RecDefer *d = (RecDefer *)(p + 8);
-            if (rh[0] != OP_DEFER || rh[1] > (size_t)(end - p) ||
-                rh[1] < 8 + sizeof(RecDefer) + d->at + d->n) {
-                break;
-            }
-            uint8_t *pl = (uint8_t *)(d + 1);
-            o2n_memcpy(pl + d->at, (const void *)(uintptr_t)d->src, d->n);
-            if (d->op == OP_UBO || d->op == OP_SSBO) {
-                RecBuffer *b = (RecBuffer *)pl;
-                uint32_t k = d->op == OP_SSBO;
-                b->addr = game_buf_addr(b->addr, b->size,
-                                        k ? "deferred storage buffer bind"
-                                          : "deferred uniform buffer bind",
-                                        &noted[k]);
-            }
-            p += rh[1];
-        }
-        e++;
-    }
+    return buf_addr(addr, size, storage ? "deferred storage buffer bind" :
+                                         "deferred uniform buffer bind",
+                    &noted[storage], false, true);
 }
 
 static void nvnCommandBufferBindImages(O2nNvnCmd *c, int st, int first, int n, const uint64_t *h)
 {
+    n = bind_count(st, first, n, 8);
     for (int i = 0; h && i < n; i++) {
         put_handle(c, OP_IMAGE, st, first + i, h[i]);
     }
@@ -9033,6 +9445,7 @@ static void nvnCommandBufferBindSeparateSampler(O2nNvnCmd *c, int st, int i, uin
 static void nvnCommandBufferBindSeparateTextures(O2nNvnCmd *c, int st, int first, int n,
                                                  const uint64_t *h)
 {
+    n = bind_count(st, first, n, O2N_PACK_C2_SEP_SLOTS);
     for (int i = 0; h && i < n; i++) {
         put_handle(c, OP_SEP_TEXTURE, st, first + i, h[i]);
     }
@@ -9041,6 +9454,7 @@ static void nvnCommandBufferBindSeparateTextures(O2nNvnCmd *c, int st, int first
 static void nvnCommandBufferBindSeparateSamplers(O2nNvnCmd *c, int st, int first, int n,
                                                  const uint64_t *h)
 {
+    n = bind_count(st, first, n, O2N_PACK_C2_SEP_SLOTS);
     for (int i = 0; h && i < n; i++) {
         put_handle(c, OP_SEP_SAMPLER, st, first + i, h[i]);
     }
@@ -9790,6 +10204,7 @@ static bool nvnMemoryPoolMapVirtual(NvnPool *p, int n, const void *req)
         if (rpc(&c) != 0) {
             return false;
         }
+        descriptor_changed();
     }
     return true;
 }
@@ -10104,16 +10519,11 @@ static void nvnProgramSetSampleShading(NvnProg *p, int s)
 static size_t nvnProgramGetScratchBytesPerWarp(const NvnProg *p)
 {
     NvnProgHost *h = p && p->magic == NVN_PROG_MAGIC ? nvn_prog_host(p->slot) : NULL;
-    if (!h || __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) != 1) {
+    if (!h || __atomic_load_n(&h->used, __ATOMIC_ACQUIRE) != 1) {
         return 0;
     }
-    uint32_t m = 0;
-    for (uint32_t i = 0; i < h->n && i < NVN_STAGES; i++) {
-        if (h->sh[i] && h->sh[i]->scratch > m) {
-            m = h->sh[i]->scratch;
-        }
-    }
-    return m;
+    uint32_t m = __atomic_load_n(&h->max_scratch, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&h->identity, __ATOMIC_ACQUIRE) == p->identity ? m : 0;
 }
 
 /* NVN2 (no prototype known): fewer textures in the acquire rotation. */

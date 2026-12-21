@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,6 +24,33 @@ def load(name, path):
 
 sb = load("o2n_shbuild", "tools/shaders/o2n_shbuild.py")
 sp = load("o2n_shpack", "tools/host/o2n_shpack.py")
+
+
+class P3RHotspotSwapTests(unittest.TestCase):
+    def test_profile_hotspot_keys_match_generation_and_caps(self):
+        prepare = load("p3r_prepare_swaps", "games/persona-3-reload/prepare_shaders.py")
+        expected = {
+            ("b6e377d0c80a4e27", "@reflect:lite"): ("0c051d42a89f5e8d", 52),
+            ("da326343f500e654", "@reflect:lite"): ("cf1b1a6ea8c2e857", 64),
+            ("41eca7f508872a91", "@gbuffer:fast"): ("9bfef14838263319", 48),
+            ("d8cae68d225424eb", "@gbuffer:fast"): ("2b8a1d10002e854f", 48),
+        }
+        rules = {}
+        for name in ("38-reflections.ini", "40-gbuffer.ini"):
+            for line in (prepare.PROFILE / "patches" / name).read_text(encoding="utf-8").splitlines():
+                if line.startswith("shader_swap = "):
+                    option, key, dest = line.split()[2:5]
+                    self.assertNotIn((key, option), rules)
+                    rules[key, option] = dest
+        generated = {dest for _, _, _, dest in prepare.swaps()}
+        balanced = {dest for _, _, _, dest in prepare.swaps(balanced=True)}
+        caps = sb.read_maxregs(prepare.PROFILE / "maxregs.txt")
+        for pair, (dest, cap) in expected.items():
+            with self.subTest(pair=pair):
+                self.assertEqual(rules[pair], dest)
+                self.assertIn(dest, generated)
+                self.assertIn(dest, balanced)
+                self.assertEqual(caps[dest], cap)
 
 
 class SwapTests(unittest.TestCase):
@@ -57,6 +85,74 @@ class SwapTests(unittest.TestCase):
             opts = self.options(rules)
             with self.assertRaisesRegex(SystemExit, TO):
                 sb.prepare_swaps(opts, self.glsl)
+
+    def test_fe_gbuffer_swap_requires_the_current_replacement(self):
+        patches = ROOT / "games/fire-emblem-fortune-s-weave/patches/26-gbuffer.ini"
+        rules = patches.read_text(encoding="utf-8").splitlines()
+        generated = self.root / "custom_shaders"
+        generated.mkdir()
+        (generated / "4fe4aa5840558f63.glsl").touch()
+        (generated / "24a47cea3aefaffc.glsl").touch()
+        for source, stage in (("205fa2418b443bb4", "ps"), ("4667d1ae128f4173", "ps"),
+                              ("445a848a654aa02a", "ps"), ("7da63118050d544d", "vs"),
+                              ("442fa9b224505bfb", "vs")):
+            with self.subTest(source=source):
+                rule = next(line for line in rules
+                            if line.startswith(f"shader_swap = @gbuf:fast {source} "))
+                dest = rule.split()[4]
+                opts = self.options(rule + "\n", strict=True)
+                with self.assertRaisesRegex(SystemExit, dest):
+                    sb.prepare_swaps(opts, self.glsl)
+
+                replacement = generated / (dest + ".glsl")
+                replacement.write_bytes(b"fixture")
+                opts.load_swaps()
+                self.assertEqual(opts.swaps, {dest: ([source], str(replacement))})
+                (self.glsl / (source + ".json")).write_text("{}", encoding="utf-8")
+                with mock.patch.object(sb, "compile_all") as compile_all:
+                    compiled = {source: (0,)}
+                    jobs = sb.build_swaps(opts, [{"key": source, "stage": stage}], compiled, {})
+                    self.assertEqual(jobs, [{"key": dest, "stage": stage, "swap_of": source}])
+                    compile_all.assert_called_once_with(opts, compiled, jobs)
+
+    def test_fe_compute_swaps_share_bindings_and_compile_once(self):
+        profile = ROOT / "games/fire-emblem-fortune-s-weave"
+        rules = [line for line in (profile / "patches/27-ibl.ini").read_text().splitlines()
+                 if line.startswith("shader_swap = ")]
+        rules += [line for line in (profile / "patches/21-shadow-filter.ini").read_text().splitlines()
+                  if line.startswith("shader_swap = @spcf:ultra a0c632d8b5fa925b ")]
+        pairs = {line.split()[4]: line.split()[3] for line in rules}
+        generated = self.root / "custom_shaders"
+        generated.mkdir()
+        for old in ("57c41c208a12ad39", "21bd93a2056a1dc1", "53955bef3f1daf71"):
+            (generated / (old + ".glsl")).touch()
+        (self.profile / "maxregs.txt").write_bytes((profile / "maxregs.txt").read_bytes())
+        opts = self.options("\n".join(rules) + "\n", strict=True)
+        with self.assertRaisesRegex(SystemExit, "475adac16f7e5c8a"):
+            sb.prepare_swaps(opts, self.glsl)
+        for dest, source in pairs.items():
+            (generated / (dest + ".glsl")).write_bytes(b"fixture")
+            bindings = {"key": source, "stage": "cs",
+                        "textures": [{"binding": 0, "type": "Texture2D"}],
+                        "images": [{"binding": 1, "format": "R8G8B8A8Unorm"}]}
+            (self.glsl / (source + ".json")).write_text(json.dumps(bindings), encoding="utf-8")
+        opts.load_swaps()
+        self.assertEqual(set(opts.swaps), set(pairs))
+        self.assertEqual(opts.maxregs["b9f2dc1e535a5ba7"], 32)
+        for dest, source in pairs.items():
+            self.assertEqual(opts.swaps[dest][0], [source])
+        sources = set(pairs.values())
+        compiled = {source: (0,) for source in sources}
+        with mock.patch.object(sb, "compile_all") as compile_all:
+            jobs = sb.build_swaps(opts, [{"key": source, "stage": "cs"} for source in sources],
+                                  compiled, {})
+            self.assertCountEqual(jobs, [{"key": dest, "stage": "cs", "swap_of": source}
+                                         for dest, source in pairs.items()])
+            compile_all.assert_called_once_with(opts, compiled, jobs)
+        for dest, source in pairs.items():
+            original = json.loads((self.glsl / (source + ".json")).read_text())
+            replacement = json.loads((self.glsl / (dest + ".json")).read_text())
+            self.assertEqual(replacement, dict(original, key=dest))
 
     def test_version_script_generates_in_gui_work_directory(self):
         version = self.profile / "versions" / "1"

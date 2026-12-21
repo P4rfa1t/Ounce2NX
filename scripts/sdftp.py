@@ -2009,6 +2009,8 @@ def ini_text(profile, exefs=None):
     info = ("# Written by scripts/sdftp.py push-game. The installed title with this\n"
             "# title_id boots this folder.\nname = %s\ntitle_id = 0x%016x\n" %
             (prof["name"], prof["title_id"]))
+    if prof.get("name.zh-Hans"):
+        info += "name.zh-Hans = %s\n" % prof["name.zh-Hans"]
     for key in ("memory_pack_early", "gpu_cold"):
         if key in prof and prof[key] not in ("on", "off"):
             die("%s must be on or off" % key)
@@ -2024,6 +2026,34 @@ def ini_text(profile, exefs=None):
         info += "# Memory settings from the profile (docs/profile.md).\n"
         info += "".join("%s = %s\n" % kv for kv in mem)
         print("game.ini: %s" % ", ".join("%s = %s" % kv for kv in mem))
+    for key, choices in (
+        ("memory_pack_card_layout", ("scatter", "log")),
+        ("memory_pack_card_read", ("blob", "page")),
+        ("memory_pack_card_warm", ("off", "on")),
+        ("memory_pack_burst", ("off", "on", "urgent", "auto")),
+    ):
+        value = read_choice(profile, key, choices)
+        if value is not None:
+            info += "%s = %s\n" % (key, value)
+            print("game.ini: %s = %s" % (key, value))
+    for key, maximum in (("memory_pack_card_readahead", 15),
+                         ("log_write_ms", 30000), ("log_sync_ms", 120000)):
+        entries = read_key_lines(profile, key)
+        if entries:
+            at, value = entries[-1]
+            number = -1
+            if re.fullmatch(r"\+?(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)", value):
+                digits = value.lstrip("+")
+                # Match the C parser's base-0 syntax, including leading-zero octal.
+                base = 16 if digits.lower().startswith("0x") else 8 if digits.startswith("0") else 10
+                try:
+                    number = int(digits, base)
+                except ValueError:
+                    pass
+            if not 0 <= number <= maximum:
+                die("%s: %s must be an integer from 0 to %d" % (at, key, maximum))
+            info += "%s = %d\n" % (key, number)
+            print("game.ini: %s = %d" % (key, number))
     if options:
         info += ("# Option sets from the profile (include/o2n/config.h); the settings app\n"
                  "# turns them on or off.\n")
@@ -2347,7 +2377,7 @@ def ini_text(profile, exefs=None):
         info += "# Memory the stall report shows (include/o2n/peek.h).\n"
         info += "".join("stall_dump = %s\n" % v for v in dumps)
         print("game.ini: %d stall_dump line(s)" % len(dumps))
-    for key in ("selftest_cache", "docked_as_handheld",
+    for key in ("selftest_cache", "docked_as_handheld", "hide_dlc_settings",
                 "diag_ui_dst_alpha_bypass", "diag_hold_frame", "diag_ui_bisect"):
         entries = read_key_lines(profile, key)
         if entries:

@@ -6,7 +6,6 @@
 
 _Static_assert((O2N_SPIN_TRIES & (O2N_SPIN_TRIES - 1)) == 0, "a power of two");
 
-#define STUB_STEPS 12u /* from the stub's call of the counter to its branch */
 #define LOOP_STEPS 48u /* one round of a wait loop */
 #define N_BIT (1u << 31)
 #define Z_BIT (1u << 30)
@@ -137,6 +136,11 @@ static uint64_t load(uint64_t addr, uint32_t size)
     }
 }
 
+static bool load_range(uint64_t addr, uint32_t bytes)
+{
+    return addr && addr <= UINTPTR_MAX - (bytes - 1);
+}
+
 static int64_t sext(uint32_t v, uint32_t bits)
 {
     return (int64_t)((uint64_t)v << (64 - bits)) >> (64 - bits);
@@ -241,22 +245,33 @@ static bool compute(O2nSpinRegs *r, uint32_t i)
 static bool load_regs(O2nSpinRegs *r, uint32_t i)
 {
     const uint32_t rt = i & 31, rn = (i >> 5) & 31, size = i >> 30;
+    uint64_t base = get_sp(r, rn);
     if ((i & 0x3FC00000) == 0x39400000) { /* LDR, LDRB, LDRH (unsigned offset) */
-        set(r, rt, load(get_sp(r, rn) + (((uint64_t)(i >> 10) & 0xFFF) << size), size), true);
+        uint64_t off = ((uint64_t)(i >> 10) & 0xFFF) << size;
+        if (!base || base > UINT64_MAX - off || !load_range(base + off, 1u << size)) {
+            return false;
+        }
+        set(r, rt, load(base + off, size), true);
         return true;
     }
     if ((i & 0x3FFFFC00) == 0x08DFFC00) { /* LDAR, LDARB, LDARH */
-        set(r, rt, load(get_sp(r, rn), size), true);
+        if (!load_range(base, 1u << size)) {
+            return false;
+        }
+        set(r, rt, load(base, size), true);
         return true;
     }
-    uint64_t base = get_sp(r, rn);
     if ((i & 0x3FE00000) == 0x38400000) { /* LDUR and LDR with a new base */
         const uint32_t how = (i >> 10) & 3;
         const uint64_t off = (uint64_t)sext((i >> 12) & 0x1FF, 9);
         if (how == 2 || (how && rn == rt && rn != 31)) {
             return false;
         }
-        set(r, rt, load(how == 1 ? base : base + off, size), true);
+        const uint64_t at = how == 1 ? base : base + off;
+        if (!base || !load_range(at, 1u << size)) {
+            return false;
+        }
+        set(r, rt, load(at, size), true);
         if (how) {
             set_sp(r, rn, base + off, true);
         }
@@ -269,6 +284,9 @@ static bool load_regs(O2nSpinRegs *r, uint32_t i)
             return false;
         }
         const uint64_t at = how == 1 ? base : base + off;
+        if (!base || !load_range(at, 16)) {
+            return false;
+        }
         const uint64_t a = load(at, 3), b = load(at + 8, 3);
         set(r, rt, a, true);
         set(r, rt2, b, true);
@@ -282,6 +300,9 @@ static bool load_regs(O2nSpinRegs *r, uint32_t i)
 
 bool o2n_spin_step(O2nSpinRegs *r)
 {
+    if (!r || !load_range(r->pc, 4) || (r->pc & 3)) {
+        return false;
+    }
     const uint32_t i = (uint32_t)load(r->pc, 2), rt = i & 31;
     uint64_t next = r->pc + 4;
     if ((i & 0xFFFFF01F) == 0xD503201F || (i & 0xFFFFF01F) == 0xD503301F) {
@@ -322,30 +343,50 @@ static bool same(const O2nSpinRegs *a, const O2nSpinRegs *b)
 
 bool o2n_spin_waits(const O2nSpinRegs *at, uint64_t *site)
 {
+    if (!site) {
+        return false;
+    }
+    *site = 0;
+    if (!at || !at->pc || (at->pc & 3) || at->pc > UINT64_MAX - 20 ||
+        !at->sp || (at->sp & 15) || at->sp > UINT64_MAX - 64) {
+        return false;
+    }
     O2nSpinRegs r, at_try;
     o2n_memcpy(&r, at, sizeof(r));
-    *site = 0;
 
-    /* The stub's end: its one MOV puts the value found where the expected
-       one was, then it gives back what it saved and branches to the game. */
+    /* The flagless CAS and counter leave NZCV as it was in the game.
+       Decode the exact failure tail: pop LR, optional MOV to Rs, optional
+       third scratch reload (SP base), pair pop, then branch to site+4. */
+    if (load(r.pc, 2) != 0xF84207FEu || !o2n_spin_step(&r)) {
+        return false;
+    }
     uint32_t rs = 31;
     uint64_t expects = 0;
-    bool back = false;
-    for (uint32_t k = 0; k < STUB_STEPS && !back; k++) {
-        const uint32_t i = (uint32_t)load(r.pc, 2);
-        if ((i & 0x7FE0FFE0) == 0x2A0003E0) {
-            rs = i & 31;
-            expects = get(&r, rs);
-        }
-        back = (i & 0xFC000000) == 0x14000000;
+    uint32_t i = (uint32_t)load(r.pc, 2);
+    if ((i & 0x7FE0FFE0u) == 0x2A0003E0u) {
+        rs = i & 31;
+        expects = get(&r, rs);
         if (!o2n_spin_step(&r)) {
             return false;
         }
+        i = (uint32_t)load(r.pc, 2);
     }
-    if (!back) {
+    uint32_t pop = 0xA8C103E0u; /* ldp ..., [sp], #16 */
+    if ((i & 0xFFFFFFE0u) == 0xF9400BE0u) { /* ldr ..., [sp, #16] */
+        if (!o2n_spin_step(&r)) {
+            return false;
+        }
+        i = (uint32_t)load(r.pc, 2);
+        pop = 0xA8C203E0u; /* ldp ..., [sp], #32 */
+    }
+    if ((i & 0xFFFF83E0u) != pop || !o2n_spin_step(&r) ||
+        (load(r.pc, 2) & 0xFC000000u) != 0x14000000u || !o2n_spin_step(&r)) {
         return false;
     }
 
+    if (r.pc <= 4) {
+        return false;
+    }
     /* At the try the registers were these, but for the expected value. */
     o2n_memcpy(&at_try, &r, sizeof(at_try));
     at_try.pc = r.pc - 4;

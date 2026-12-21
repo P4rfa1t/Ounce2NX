@@ -1,5 +1,6 @@
 """Exercise the native ZBIC decoder and its ExeFS consumers with synthetic data."""
 
+from contextlib import ExitStack
 import hashlib
 import os
 from pathlib import Path
@@ -99,9 +100,10 @@ class DecoderTests(unittest.TestCase):
         zbic.decoder()
 
     def setUp(self):
-        work = self.enterContext(tempfile.TemporaryDirectory())
-        self.work = Path(work)
-        self.enterContext(patch.dict(os.environ, {"O2N_WORK": str(self.work / "work")}))
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.dict(os.environ, {"O2N_WORK": str(self.work / "work")}))
         self.data, self.contents = module()
         self.path = self.work / "main"
         self.path.write_bytes(self.data)

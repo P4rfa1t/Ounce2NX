@@ -81,9 +81,8 @@ static inline uint32_t o2n_wait_take(uint32_t *pending)
     return __atomic_exchange_n(pending, 0, __ATOMIC_ACQ_REL);
 }
 
-/* The card request is level-triggered in the card metadata. The supervisor
-   polls that state every 5 ms even in synchronous fallback. Reposting CARD
-   here would immediately wake the same supervisor until the reader finishes.
+/* Card demand is level-triggered in the card metadata. The reader has its
+   own wakeup. Reposting CARD here would wake the supervisor repeatedly.
    Service an independent pressure request in this round, never discard it. */
 static inline bool o2n_wait_yield_to_card(uint32_t taken, bool card_work)
 {

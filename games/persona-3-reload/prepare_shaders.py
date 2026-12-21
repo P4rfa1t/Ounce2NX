@@ -5,6 +5,7 @@ digest pins both that layout and the translator's temporary allocation.
 """
 
 import argparse
+import ast
 import gzip
 import hashlib
 from pathlib import Path
@@ -724,7 +725,7 @@ def split_contact(source):
             raise ValueError("Expected eight contact taps and two hit tests")
         lines[setup] = f"            temp_{length} = 0;"
         del lines[start:end + 1]
-    return fold_contact_tests(lines)
+    return merge_deferred_lighting(fold_contact_tests(lines))
 
 
 def reflection_patch(source, shifts, captures):
@@ -900,7 +901,6 @@ def capture_lite(source):
     p.keep((1229, 1230, -1), (1231, 1232, -1), (1234, 1237, -1))
     subsurface_alpha(p)
     p.keep((1282, 1287), (1291, 1294))
-    p.add(1, '// With skylight, stop after captures cover most of the surface and specular weight.')
     finish_diffuse(p, skip_black=True)
     p.keep((1321, 1326, -1), (1327, 1338, -1))
     p.add(3, irradiance(p, True))
@@ -908,13 +908,15 @@ def capture_lite(source):
     p.keep((1361, 1362, -1), (1364, 1366, -1))
     capture_offset(p)
     p.keep((1379, 1380, -1), (1397, 1398, -1))
-    p.add(2, '// Keep the full capture list when the sky is disabled or has no tint.')
-    p.add(2, statement('bool allowSkyTail = {} && any(greaterThan(fp_c4.data[187].xyz, vec3(0.0)));', 493))
+    # Share the limit across the base and clear coat loops. Without a tinted
+    # sky, only the original specular exhaustion test can end either loop early.
+    p.add(2, statement('float skyTailLimit = ({} && any(greaterThan(fp_c4.data[187].xyz, '
+                       'vec3(0.0)))) ? 0.6875 : 0.0;', 493))
     p.keep((1398, 1416, -1), (1434, 1435, -1))
     p.add(2, statement('{} = {} ? {} : fma({}, {}, {});', 526, 84, 510, 41, 394, 510))
     p.keep((1447, 1462, -1), (1465, 1470, -1), (1475, 1476, -1), (1479, 1484, -1))
     p.keep((1486, 1487, -1), (1489, 1491, -1))
-    p.add(4, statement('{} = {} < 0.00100000005 || (allowSkyTail && {} < 0.625 && {} < 0.625);', 562, 536, 541, 536))
+    p.add(4, statement('{} = {} < 0.00100000005 || max({}, {}) < skyTailLimit;', 562, 536, 541, 536))
     p.keep((1493, 1504, -1), (1507, 1511, -1))
     p.add(5, statement('if ({} >= 0.0)', 574), '{')
     p.add(0, '')
@@ -970,7 +972,7 @@ def capture_lite(source):
                        738, 130, 624, 750, 749, 751))
     p.keep((1879, 1882, -1), (1884, 1885, -1), (1887, 1899, -1), (1904, 1909, -1))
     p.keep((1910, 1911, -1), (1913, 1922, -1))
-    p.add(5, statement('{} = {} < 0.00100000005 || (allowSkyTail && {} < 0.625 && {} < 0.625);', 790, 766, 773, 766))
+    p.add(5, statement('{} = {} < 0.00100000005 || max({}, {}) < skyTailLimit;', 790, 766, 773, 766))
     p.keep((1926, 1938, -1), (1944, 1949, -1))
     p.add(6, statement('if ({} >= 0.0)', 805), '{')
     p.add(0, '')
@@ -987,6 +989,260 @@ def capture_lite(source):
     p.add(3, statement('{} = fma(fma({}, {}, {} * {}), fp_c4.data[135].y, baseB);', 745, 936, 934, 847, 931))
     p.keep((2223, 2231, -1), (2233, 2242))
     return optimize_sky(p.finish(), True)
+
+
+def constant_irradiance_words(lines):
+    """Express constant SH coefficient addresses through the descriptor helper."""
+    lines = lines.copy()
+    for i, line in enumerate(lines):
+        match = re.fullmatch(r"( +)(temp_\d+) = floatBitsToInt\(fp_c16\.data\[4\]\.x\) \+ (\d+);", line)
+        if match:
+            pad, addr, offset = match.groups()
+            for j in range(i + 1, len(lines)):
+                if re.fullmatch(pad + rf"temp_\d+ = LoadMultiNative\({addr}, .*\);", lines[j]):
+                    if any(re.search(rf"\b{addr}\b", other) for other in lines[j + 1:]):
+                        raise ValueError(f"Unexpected reuse of irradiance address {addr}")
+                    lines[j] = lines[j].split(" = ")[0] + f" = int(materialWord(fp_c16.data[4].xy, {offset}));"
+                    lines[i] = ""
+                    break
+        elif re.fullmatch(r" +temp_\d+ = LoadMultiNative\(floatBitsToInt\(fp_c16.data\[4\].x\), floatBitsToInt\(fp_c16.data\[4\].y\)\);", line):
+            lines[i] = line.split(" = ")[0] + " = int(materialWord(fp_c16.data[4].xy, 0));"
+    main = lines.index("void main()")
+    return lines[:main] + material_helper() + [""] + lines[main:]
+
+
+def share_capture_quadratic(lines):
+    """The quadratic SH terms are even under reversal of the diffuse normal."""
+    # The forward and reversed normal use identical quadratic FMA trees,
+    # with the operands of each multiplication commuted. Keep the linear
+    # terms separate and preserve the original addition and clamp order.
+    word = r"intBitsToFloat\(temp_\d+\)"
+    forward = rf"fma\({word}, temp_334, fma\({word}, temp_333, fma\({word}, temp_331, {word} \* temp_330\)\)\)"
+    reverse = rf"fma\(temp_334, {word}, fma\(temp_333, {word}, fma\(temp_331, {word}, temp_330 \* {word}\)\)\)"
+    result = []
+    for i, line in enumerate(lines):
+        match = re.match(r"    precise float (capture[RGB]) = ", line)
+        if match:
+            quad = re.search(forward + r"|\btemp_336\b", line)
+            if not quad:
+                raise ValueError("Missing capture quadratic")
+            name = match[1] + "Quad"
+            result.append(f"    precise float {name} = {quad[0]};")
+            line = line.replace(quad[0], name)
+            # The model-6 branch immediately follows the forward evaluation.
+            j = next(j for j in range(i + 1, i + 5) if re.search(reverse, lines[j]))
+            forward_quad = quad[0]
+            if forward_quad == "temp_336":
+                # The green channel was already materialized as three FMAs.
+                forward_quad = " ".join(lines[i - 3:i])
+                coefficients = re.findall(word, forward_quad)[::-1]
+                coefficients[-2:] = coefficients[-2:][::-1]
+            else:
+                coefficients = re.findall(word, forward_quad)
+            if coefficients != re.findall(word, re.search(reverse, lines[j])[0]):
+                raise ValueError("Different forward and reversed irradiance coefficients")
+            lines[j] = re.sub(reverse, name, lines[j])
+        result.append(line)
+    return result
+
+
+def environment_hot(source):
+    return constant_irradiance_words(environment_lite(source))
+
+
+def capture_hot(source):
+    lines = constant_irradiance_words(capture_lite(source))
+    for i, line in enumerate(lines):
+        # Explicit cube-array LOD uses direction ratios, just like the sky
+        # samples. The extra max-component normalization is redundant.
+        if "textureLod(samplerCubeArray" in line:
+            line = re.sub(r"temp_(?:590|822) \* ", "", line)
+        # The grid shift is already masked to 0..31.
+        if re.match(r"    temp_(387|388) = ", line):
+            line = line.replace("min(uint(temp_386), 32u)", "uint(temp_386)")
+        if line.startswith("    temp_389 = "):
+            line = re.sub(r"temp_(387|388) < 32u \? (int\(uint\(max\(trunc\(temp_\d+\), 0\.0\)\) >> int\(temp_\1\)\)) : 0", r"\2", line)
+        if line.strip().startswith("temp_665 = "):
+            line = re.sub(r"fma\(log2\(max\(temp_7, 0\.00100000005\)\), -1\.20000005, 1\.0\)", "temp_511", line)
+        lines[i] = line
+    lines = share_capture_quadratic(lines)
+    # Only models 2..9 consume the custom G-buffer sample. Keep all of its
+    # original channel selects and the explicit LOD on the eligible path.
+    i = next(i for i, line in enumerate(lines) if line.startswith("    temp_14 = textureLod("))
+    lines[i:i + 1] = ["    temp_14 = vec4(0.0);", "    if (temp_25 >= 2 && temp_25 <= 9)",
+                      "    {", "    " + lines[i], "    }"]
+    return lines
+
+
+# Half-open body ranges in shading model order (1 through 9, then default).
+# Models 10 and 11 take model 1. The digest pins the pre-optimization layout.
+LIGHT_DISPATCH = {
+    "94442ffbcf17b62e": (2292, 4273, 27,
+                         ((2294, 2485), (2488, 2674), (2677, 2854), (2857, 3254), (3257, 3583),
+                          (3586, 3771), (3774, 3842), (3845, 4052), (4055, 4260), (4263, 4272))),
+    "fedad35817d034f1": (2679, 4653, 27,
+                         ((4296, 4472), (4477, 4650), (4092, 4258), (3699, 4087), (3386, 3695),
+                          (3184, 3368), (3113, 3179), (2904, 3109), (2695, 2897), (4282, 4291))),
+    "1c8b7633fa0004ca": (2681, 4655, 28,
+                         ((4298, 4474), (4479, 4652), (4094, 4260), (3701, 4089), (3388, 3697),
+                          (3186, 3370), (3115, 3181), (2906, 3111), (2697, 2899), (4284, 4293))),
+    "a43cd305c3018c54": (2658, 4671, 30,
+                         ((4303, 4475), (4480, 4668), (4095, 4265), (3694, 4090), (3374, 3690),
+                          (3168, 3356), (3095, 3163), (2884, 3091), (2674, 2877), (4289, 4298))),
+    "8eaf9f4633695e7d": (2756, 4752, 28,
+                         ((4391, 4569), (4574, 4749), (4182, 4350), (3788, 4177), (3474, 3784),
+                          (3270, 3456), (3197, 3265), (2986, 3193), (2773, 2979), (4375, 4386))),
+    "66ba10573a573eaf": (2881, 4863, 59,
+                         ((4499, 4675), (4680, 4860), (4295, 4461), (3908, 4290), (3592, 3904),
+                          (3391, 3574), (3320, 3386), (3113, 3316), (2897, 3106), (4485, 4494))),
+    "6f14266aa60f2176": (2902, 4871, 58,
+                         ((4512, 4688), (4693, 4868), (4305, 4474), (3928, 4300), (3613, 3924),
+                          (3416, 3595), (3345, 3411), (3136, 3341), (2918, 3129), (4498, 4507))),
+    "7651b096a750a688": (2651, 4647, 32,
+                         ((4276, 4452), (4457, 4644), (4074, 4238), (3682, 4069), (3370, 3678),
+                          (3162, 3352), (3091, 3157), (2879, 3087), (2667, 2872), (4262, 4271))),
+    "027c12102746aa5d": (2622, 4631, 30,
+                         ((4249, 4435), (4440, 4628), (4042, 4211), (3660, 4037), (3337, 3656),
+                          (3129, 3319), (3058, 3124), (2848, 3054), (2638, 2841), (4235, 4244))),
+    "4698bb69bc02d856": (2676, 4689, 29,
+                         ((4321, 4493), (4498, 4686), (4113, 4283), (3712, 4108), (3392, 3708),
+                          (3186, 3374), (3113, 3181), (2902, 3109), (2692, 2895), (4307, 4316))),
+    "2006cc871a6b3341": (2655, 4651, 29,
+                         ((4280, 4456), (4461, 4648), (4078, 4242), (3686, 4073), (3374, 3682),
+                          (3166, 3356), (3095, 3161), (2883, 3091), (2671, 2876), (4266, 4275))),
+    "5fbb3af543503413": (2766, 4762, 28,
+                         ((4401, 4579), (4584, 4759), (4192, 4360), (3798, 4187), (3484, 3794),
+                          (3280, 3466), (3207, 3275), (2996, 3203), (2783, 2989), (4385, 4396))),
+    "066660ae26d956a7": (2732, 4706, 27,
+                         ((4349, 4525), (4530, 4703), (4145, 4311), (3752, 4140), (3439, 3748),
+                          (3237, 3421), (3166, 3232), (2957, 3162), (2748, 2950), (4335, 4344))),
+    "6b7e133a21e254e2": (2649, 4638, 26,
+                         ((4252, 4439), (4444, 4635), (4040, 4214), (3671, 4035), (3360, 3667),
+                          (3151, 3342), (3078, 3146), (2870, 3074), (2665, 2863), (4238, 4247))),
+    "954dcfb4ef931eb7": (2647, 4659, 29,
+                         ((4279, 4460), (4465, 4656), (4072, 4241), (3682, 4067), (3356, 3678),
+                          (3154, 3338), (3083, 3149), (2872, 3079), (2663, 2865), (4265, 4274))),
+    "6d03015d326fbe2d": (2742, 4716, 27,
+                         ((4359, 4535), (4540, 4713), (4155, 4321), (3762, 4150), (3449, 3758),
+                          (3247, 3431), (3176, 3242), (2967, 3172), (2758, 2960), (4345, 4354))),
+    "8d4396593ae9eeaa": (2648, 4645, 26,
+                         ((4267, 4452), (4457, 4642), (4055, 4229), (3678, 4050), (3355, 3674),
+                          (3153, 3337), (3080, 3148), (2874, 3076), (2664, 2867), (4253, 4262))),
+}
+
+
+def light_geometry(lines, first, last):
+    """Split the common sphere-light calculation into its four straight-line runs."""
+    pad = lines[first][:-len(lines[first].lstrip())]
+    outer = next(i for i in range(first, last) if lines[i].startswith(pad + "if ("))
+    end = lines.index(pad + "}", outer)
+    inner_pad = pad + "    "
+    inner = next(i for i in range(outer + 2, end) if lines[i].startswith(inner_pad + "if ("))
+    yes_end = lines.index(inner_pad + "}", inner)
+    if (lines[outer + 1] != pad + "{" or lines[inner + 1] != inner_pad + "{"
+            or lines[yes_end + 1:yes_end + 3] != [inner_pad + "else", inner_pad + "{"]
+            or lines[end - 1] != inner_pad + "}"):
+        raise ValueError("Unexpected sphere-light geometry scope")
+    stages = (lines[first:outer], lines[outer + 2:inner],
+              lines[inner + 2:yes_end], lines[yes_end + 3:end - 1])
+    # The two predicates must have identical dataflow in all grouped models.
+    # Expand only the assignments that precede each predicate.
+    values = {}
+    tests = []
+    writes = set()
+    pure_functions = {"sqrt", "clamp", "fma", "inversesqrt", "abs"}
+    for i, stage in enumerate(stages):
+        for line in stage:
+            match = re.fullmatch(r" *(temp_\d+) = (.*);", line)
+            if not match or set(re.findall(r"\b([A-Za-z_]\w*)\(", match[2])) - pure_functions:
+                raise ValueError("Unexpected sphere-light geometry operation")
+            writes.add(match[1])
+            if i < 2:
+                expression = re.sub(r"temp_\d+", lambda m: values.get(m[0], m[0]), match[2])
+                values[match[1]] = "(" + expression + ")"
+        if i < 2:
+            test = lines[outer if i == 0 else inner].strip()
+            expanded = re.sub(r"temp_\d+", lambda m: values.get(m[0], m[0]), test[3:])
+            tests.append(ast.dump(ast.parse(re.sub(r"!(?!=)", "not ", expanded), mode="eval")))
+    return stages, (lines[outer].strip(), lines[inner].strip()), tests, writes, end + 1
+
+
+def merge_deferred_lighting(lines):
+    # Each shared model computes the same sphere-light geometry with disjoint
+    # temporary names. Merge the two control levels so uam can CSE the math
+    # across the material cases. Keep the original precise expressions.
+    baseline = digest(("\n".join(lines) + "\n").encode("utf-8"))
+    if baseline not in LIGHT_DISPATCH:
+        raise ValueError(f"Unexpected deferred lighting layout {baseline}")
+    first, last, model, bodies = LIGHT_DISPATCH[baseline]
+    # The two layouts with extra light data retain more warps when model 2
+    # keeps its own geometry computation.
+    shared = (1, 2, 3, 5, 6, 8)
+    if baseline in ("66ba10573a573eaf", "6f14266aa60f2176"):
+        shared = (1, 3, 5, 6, 8)
+    pad = len(lines[first]) - len(lines[first].lstrip())
+    geometry = {i: light_geometry(lines, *bodies[i - 1]) for i in shared}
+    tests = geometry[shared[0]][2]
+    for i, (_, _, signature, writes, _) in geometry.items():
+        others = [lines[a:b] for j, (a, b) in enumerate(bodies, 1) if j in shared and i != j]
+        others.append(lines[last:])
+        if signature != tests or any(writes.intersection(re.findall(r"temp_\d+", "\n".join(body)))
+                                     for body in others):
+            raise ValueError("Incompatible sphere-light geometry")
+
+    def indent(block, spaces):
+        if not block:
+            return []
+        width = len(block[0]) - len(block[0].lstrip())
+        return [" " * spaces + line[width:] if line else "" for line in block]
+
+    def test(i):
+        return (f"temp_{model} == 1 || temp_{model} == 10 || temp_{model} == 11" if i == 1
+                else f"temp_{model} == {i}")
+
+    def branch(condition, body, spaces, first_branch):
+        prefix = " " * spaces
+        head = "if" if first_branch else "else if"
+        guard = f"{head} ({condition})" if condition else "else"
+        return [prefix + guard, prefix + "{"] + indent(body, spaces + 4) + [prefix + "}"]
+
+    mask = sum(1 << i for i in (*shared, 10, 11))
+    replacement = [" " * pad + f"if (({mask:#x} & (1 << temp_{model})) != 0)", " " * pad + "{"]
+    predicates = geometry[shared[0]][1]
+    for i, spaces in enumerate((pad + 4, pad + 8, pad + 12, pad + 12)):
+        if i in (1, 2):
+            replacement.extend([" " * (spaces - 4) + predicates[i - 1], " " * (spaces - 4) + "{"])
+        if i == 3:
+            replacement.extend(" " * (spaces - 4) + line for line in ("}", "else", "{"))
+        for j in shared:
+            replacement.extend(indent(geometry[j][0][i], spaces))
+    replacement.extend([" " * (pad + 8) + "}", " " * (pad + 4) + "}"])
+    for i, j in enumerate(shared):
+        a = geometry[j][4]
+        b = bodies[j - 1][1]
+        replacement.extend(branch(test(j) if i != len(shared) - 1 else None, lines[a:b], pad + 4, i == 0))
+    replacement.append(" " * pad + "}")
+    for j, (a, b) in enumerate(bodies, 1):
+        if j not in shared:
+            replacement.extend(branch(test(j) if j <= 9 else None, lines[a:b], pad, False))
+    before, after = lines[:first], lines[last:]
+    if baseline == "4698bb69bc02d856":
+        # Decode the material first. The constant shadow factor bypasses its
+        # texture, and only models 2-9 and 12 read the custom G-buffer data.
+        before[1860:1876] = ["    if (temp_29 == 5 || temp_29 == 9)"]
+        before[1828:1828] = ["    temp_19 = vec4(0.0);", "    if (temp_47 || temp_29 == 12)",
+                             "    {", "    " + before[1799], "    }"] + before[1800:1804]
+        for i in (1818, 1820, 1822, 1823):
+            before[i] = before[i].replace("!temp_31 ? ", "").replace(" : intBitsToFloat(temp_36);", ";")
+        before[1817:1817] = ["    temp_14 = vec4(intBitsToFloat(temp_36));", "    if (!temp_31)",
+                             "    {", "    " + before[1794], "    }"]
+        del before[1799:1804]
+        del before[1794]
+        # The two alpha terms are enabled for exactly models 5 and 9.
+        after[4750 - last:4774 - last] = [" " * 20 + "if (temp_29 == 5 || temp_29 == 9)", " " * 20 + "{"] + [
+            line[8:] for line in lines[4767:4772]] + [" " * 20 + "}"]
+        after[4707 - last:4723 - last] = [" " * 20 + "if (temp_29 == 5 || temp_29 == 9)"]
+    return before + replacement + after
 
 
 def fold_contact_tests(lines):
@@ -1054,7 +1310,7 @@ def contact_variant(source):
             result, sample = line.split(" = ")
             if lines[i + 2].endswith(" = " + sample[:-5] + ".zw;"):
                 lines[i + 2] = lines[i + 2].split(" = ")[0] + " = " + result.strip() + ".yz;"
-    return fold_contact_tests(lines)
+    return merge_deferred_lighting(fold_contact_tests(lines))
 
 
 def contact_off(source):
@@ -1219,7 +1475,7 @@ def contact_off(source):
     p.keep((5092, 5108), (5109, 5117))
     p.add(4, statement('if ({} == 5 || {} == 9)', 27, 27), '{')
     p.keep((5134, 5140, -1), (5142, 5174))
-    return p.finish()
+    return merge_deferred_lighting(p.finish())
 
 
 def decal_normal(source):
@@ -1326,6 +1582,75 @@ def lightmap(source):
     p.add(2, statement('if ({})', 107), '{')
     p.keep((459, 772))
     return p.finish()
+
+
+def unsigned_fraction(lines):
+    """Drop the sign selection only when every use immediately takes abs."""
+    for i, line in enumerate(lines):
+        match = re.fullmatch(r"    (temp_\d+) = !\(!\((temp_\d+) < 0\.0\)\) \? \(-\((temp_\d+)\)\) : \3;", line)
+        if not match:
+            continue
+        result, _, fraction = match.groups()
+        symbol = re.compile(rf"\b{result}\b")
+        users = [j for j in range(i + 1, len(lines)) if symbol.search(lines[j])]
+        if all(not symbol.search(lines[j].replace(f"abs({result})", "")) for j in users):
+            for j in users:
+                lines[j] = lines[j].replace(f"abs({result})", fraction)
+            lines[i] = ""
+    return lines
+
+
+def native_lightmap(source):
+    """Schedule native lightmap and material words at their sole consumers.
+
+    The pinned layouts use aligned row offsets (0x250-byte material records
+    and 16-byte lightmap rows). Lane offsets are at most 12 bytes, so their
+    unsigned sum cannot wrap before addition to the descriptor base. One
+    carry against that base is sufficient, including across a 4 GiB boundary.
+    """
+    layout = digest(("\n".join(source) + "\n").encode("utf-8"))
+    if layout == "5862d636dc572afb":
+        first, last = 523, 762
+        groups = ((2, 40, 3, 34, 0), (2, 52, 2, 43, 0),
+                  (3, 236, 4, 229, 0), (3, 247, 4, 232, 0),
+                  (3, 262, 4, 254, 0), (3, 273, 4, 253, 0))
+        final, material = 297, 21
+    elif layout == "ffd83f312dae477d":
+        first, last = 557, 810
+        groups = ((2, 22, 1, 19, 76), (2, 29, 3, 23, 0), (2, 36, 2, 32, 0),
+                  (3, 253, 4, 241, 0), (3, 260, 4, 239, 0),
+                  (3, 273, 4, 264, 0), (3, 284, 4, 265, 0))
+        final, material = 289, 18
+    else:
+        raise ValueError(f"Unexpected native lightmap layout {layout}")
+
+    lines = source.copy()
+    block = lines[first:last]
+    decals(block)
+    lines[first:last] = block
+    loads = {}
+    for slot, start, count, offset, lane in groups:
+        for i in range(count):
+            extra = lane + i * 4
+            address = temp(offset) + (f" + {extra}" if extra else "")
+            loads[temp(start + i)] = f"materialWord(fp_c16.data[{slot}].xy, {address})"
+    loads[temp(final)] = f"materialWord(fp_c16.data[2].xy, floatBitsToInt({temp(material)}) * 0x250 + 0x1B0)"
+    for result, expression in loads.items():
+        start = next(i for i, line in enumerate(lines) if line.startswith(f"    {result} = LoadMultiNative("))
+        symbol = re.compile(rf"\b{result}\b")
+        users = [i for i in range(start + 1, len(lines)) if symbol.search(lines[i])]
+        if len(users) != 1 or len(symbol.findall(lines[users[0]])) != 1:
+            raise ValueError(f"Expected one lightmap word consumer for {result}")
+        i = users[0]
+        lines[i] = lines[i].replace(f"intBitsToFloat({result})", f"uintBitsToFloat({expression})")
+        lines[i] = symbol.sub(f"int({expression})", lines[i])
+        lines[start] = ""
+    unsigned_fraction(lines)
+    for i, line in enumerate(lines):
+        # The shifted index minus itself is the original 15-row stride.
+        lines[i] = re.sub(r"\((floatBitsToInt\(temp_\d+\)) << 4\) \+ ~\1 \+ 1", r"\1 * 15", line)
+    main = lines.index("void main()")
+    return lines[:main] + material_helper() + [""] + lines[main:]
 
 
 def lightmap_variant(source):
@@ -1735,8 +2060,8 @@ RULES = {
     ("df531fba14a47082", "@ao:off"): ("5eba2c5a2ccf1b5c", ao_off),
     ("da326343f500e654", "@reflect:fast"): ("93731ff1ad47f55e", environment_fast),
     ("b6e377d0c80a4e27", "@reflect:fast"): ("140eadf5fc613ac2", capture_fast),
-    ("da326343f500e654", "@reflect:lite"): ("93731ff1ad47f55e", environment_lite),
-    ("b6e377d0c80a4e27", "@reflect:lite"): ("140eadf5fc613ac2", capture_lite),
+    ("da326343f500e654", "@reflect:lite"): ("93731ff1ad47f55e", environment_hot),
+    ("b6e377d0c80a4e27", "@reflect:lite"): ("140eadf5fc613ac2", capture_hot),
     ("39b62a40972f6449", "@contact:off"): ("e0440485caa595cf", contact_off),
     ("0f4eb97fa18bd7f8", "@contact:off"): ("6a70f3e72d83e5a1", contact_variant),
     ("2a10b079b7993982", "@contact:off"): ("f908b2d206f40861", contact_variant),
@@ -1756,7 +2081,8 @@ RULES = {
     ("6bf33af0477f3794", "@gbuffer:fast"): ("9b800a33d6a715e2", volume),
     ("afd5f7755056f439", "@gbuffer:fast"): ("c64de765036cb070", decal_normal),
     ("63a2433aa3299044", "@gbuffer:fast"): ("2e036716996c6906", decal_volume),
-    ("41eca7f508872a91", "@gbuffer:fast"): ("771b38a755055b3d", lightmap),
+    ("41eca7f508872a91", "@gbuffer:fast"): ("5f4a4001858329b4", native_lightmap),
+    ("d8cae68d225424eb", "@gbuffer:fast"): ("3a86beeddae55f3f", native_lightmap),
     ("1fee3621379f1074", "@gbuffer:fast"): ("b73843d6f11bb9f4", lightmap_variant),
     ("37de5f8398d4ac8d", "@gbuffer:fast"): ("d3d8b1b54afad7c4", lightmap_a),
     ("3c04dd85381b16e2", "@gbuffer:fast"): ("bb39e7f7307dc65c", lightmap_b),
@@ -1817,6 +2143,88 @@ def fold_decal_mask(source):
                     current.strip().startswith((mask + " = ", flag + " = "))):
                 break
     raise ValueError("Missing guarded decal mask")
+
+
+def shared_shadow_filter(source):
+    """Reuse projected depth gathers and bilinear weights in the transmission pass.
+
+    The first filter is skipped only for a matching model-12 object. The
+    transmission filter uses models 2, 3, 5, 6, 7 and 9, so its original
+    four gathers always have valid identical samples from the first filter.
+    The larger layouts also have an independent model-5 path, which is kept.
+    """
+    layout = digest(("\n".join(source) + "\n").encode("utf-8"))
+    layouts = {
+        # First/second gather, second fractional weights, first weight IDs.
+        "2a4e8caf8dfb7fe4": (160, 191, (212, 214, 215), (36, 38, 39), None),
+        "52344f4cf4aa3763": (159, 189, (210, 213, 211), (36, 38, 39), None),
+        "063c3002094acab3": (256, 314, (335, 338, 337), (44, 47, 46), 15),
+        "f38ac0a838cb3da9": (257, 315, (336, 339, 338), (44, 47, 46), 20),
+    }
+    first, second, weights, originals, model = layouts[layout]
+    lines = source.copy()
+    for a, b in zip(range(first, first + 4), range(second, second + 20, 5)):
+        target, sample = source[b].split(" = ")
+        previous, original_sample = source[a].split(" = ")
+        # Both pinned address calculations use the same descriptor, UV
+        # projection and gather offsets. The depth comparisons stay intact.
+        if ("textureGatherOffset(" not in sample
+                or sample.split("ivec2(")[1] != original_sample.split("ivec2(")[1]):
+            raise ValueError("Different projected shadow gather offsets")
+        lines[b] = f"{target} = {previous.strip()};"
+    for index, original in zip(weights, originals):
+        lines[index] = lines[index].split(" = ")[0] + f" = {temp(original)};"
+    if model is not None:
+        # The nested flag dispatch is exactly the same six-model predicate.
+        start, end = first + 13, second - 11
+        material = temp(model)
+        lines[start:end + 1] = [
+            f"    if ({material} == 9 || uint({material} - 5) < 3u || uint({material} - 2) < 2u)",
+            *([""] * (end - start)),
+        ]
+    return lines
+
+
+def scheduled_volume_material(source):
+    """Fold the enabled decal mask and load each SH coefficient at its RGB use."""
+    layout = digest(("\n".join(source) + "\n").encode("utf-8"))
+    layouts = {
+        "9d7c0a7a074292f6": (970, 1027, (1034, 1035, 1036)),
+        "46f6ca48f8a27e5c": (1318, 1373, (1382, 1383, 1384)),
+    }
+    first, last, channels = layouts[layout]
+    lines = fold_decal_mask(source)
+    loads = {}
+    for index in range(first, last):
+        match = re.match(r"    (temp_\d+) = LoadMultiNative\(", lines[index])
+        if match:
+            loads[match[1]] = index
+    if len(loads) != 27:
+        raise ValueError("Expected 27 native SH coefficients")
+
+    for channel in channels:
+        selected = [index for name, index in loads.items()
+                    if re.search(rf"\b{name}\b", lines[channel])]
+        if len(selected) != 9:
+            raise ValueError("Expected nine SH coefficients per channel")
+        lines[channel] = "\n".join([lines[index] for index in selected] + [lines[channel]])
+        for index in selected:
+            lines[index] = ""
+
+    # Move only the descriptor address additions belonging to these loads.
+    # Every word and its original two-word carry computation are preserved.
+    for index in range(first, last):
+        match = re.fullmatch(r"    (temp_\d+) = floatBitsToInt\(fp_c16.data\[2\].x\) \+ \d+;",
+                             lines[index])
+        if match:
+            users = [channel for channel in channels
+                     if re.search(rf"\b{match[1]}\b", lines[channel])]
+            if len(users) != 1:
+                raise ValueError("Expected one SH address consumer")
+            channel = users[0]
+            lines[channel] = lines[index] + "\n" + lines[channel]
+            lines[index] = ""
+    return [part for line in lines for part in line.split("\n")]
 
 
 # Source digests for the v262144 expansion. Destinations stay in 40-gbuffer.ini.
@@ -2095,6 +2503,12 @@ GBUFFER_DELTA = {
 
 
 RULES.update({
+    ("73850d6671499cea", "@sfilter:fast"): ("a1baea3eac65be96", shared_shadow_filter),
+    ("c58b92d765b17873", "@sfilter:fast"): ("930943996f7bf843", shared_shadow_filter),
+    ("65b5d4cd8a4ac5c1", "@sfilter:fast"): ("3e32a70c21017fd3", shared_shadow_filter),
+    ("c7138bfac2562cb8", "@sfilter:fast"): ("5230cb214c3cb80b", shared_shadow_filter),
+    ("d95fb16baaed931d", "@gbuffer:fast"): ("8528488f1dc8f07b", scheduled_volume_material),
+    ("3dcbc93e7e5ca0d5", "@gbuffer:fast"): ("73f5a2f38cd64de0", scheduled_volume_material),
     # Same translated shadow predicate as ead9ea9fa89b940c.
     ("98931373c64727e7", "@gbuffer:fast"): ("52142f25b9b6deff", alpha_dither),
     ("f8654d46a64ecb17", "@gbuffer:fast"): ("149321daaa8de6a6", fold_decal_mask),
@@ -2109,6 +2523,8 @@ BALANCED = {
     ("df531fba14a47082", "@ao:fast"),
     ("da326343f500e654", "@reflect:lite"),
     ("b6e377d0c80a4e27", "@reflect:lite"),
+    ("41eca7f508872a91", "@gbuffer:fast"),
+    ("d8cae68d225424eb", "@gbuffer:fast"),
     ("ff38f585d7516289", "@gbuffer:fast"),
     ("1a9b4e0c47a5b2be", "@gbuffer:fast"),
     ("1d0189ca6055f8c3", "@contact:off"),
@@ -2151,7 +2567,7 @@ def prepare(folder, out, delta_only=False, balanced=False):
         except FileNotFoundError:
             print(f"Skipping missing translation {path.name}")
             continue
-        if transform in (environment_lite, capture_lite) and digest(data) == NATIVE_LITE[key]:
+        if transform in (environment_lite, capture_lite, environment_hot, capture_hot) and digest(data) == NATIVE_LITE[key]:
             expected = NATIVE_LITE[key]
         if digest(data) != expected:
             # A different translator revision may coexist with a previously

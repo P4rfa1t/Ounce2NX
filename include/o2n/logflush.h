@@ -17,8 +17,7 @@
  *
  * Portable (tested on the host, tests/logflush.c).
  */
-#ifndef O2N_LOGFLUSH_H
-#define O2N_LOGFLUSH_H
+#pragma once
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -62,5 +61,3 @@ static inline uint32_t o2n_logflush_due(const O2nLogFlushRule *r, uint32_t pendi
     }
     return d;
 }
-
-#endif

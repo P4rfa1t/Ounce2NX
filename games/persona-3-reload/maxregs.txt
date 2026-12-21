@@ -1,0 +1,18 @@
+# UAM 6cb043dd33bf0018, native-load translations. All caps have zero scratch.
+# Capture and sky: 50 GPRs, 36 estimated warps. A cap of 48 spills.
+0c051d42a89f5e8d 52
+# Reflection environment: 55 GPRs, 36 estimated warps. A cap of 54 spills.
+cf1b1a6ea8c2e857 64
+# Lightmapped decals: 39 GPRs, 48 estimated warps.
+9bfef14838263319 48
+# Alpha-tested decals: 42 GPRs, 40 estimated warps. A cap of 40 spills.
+2b8a1d10002e854f 48
+# Shared projected depth gathers: 32 GPRs, 64 estimated warps.
+cd421f959352d9e4 32
+ba8998514707b392 32
+# Projected depth gathers with the model-5 path: 37 GPRs, 48 estimated warps.
+01d25c38c4a247c0 40
+ae4cb48a46d25728 56
+# Scheduled light volume coefficients: 69 GPRs, 28 estimated warps. A cap of 64 spills.
+e84e4d4c8e2d65f0 72
+a002912294c42838 72

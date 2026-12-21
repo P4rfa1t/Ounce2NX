@@ -4,7 +4,6 @@
 #include "i18n.hpp"
 
 #include <cstdio>
-#include <cstring>
 #include <deque>
 #include <iterator>
 #include <vector>
@@ -25,8 +24,39 @@ namespace o2n::ui
 {
 namespace
 {
-// Localize the fixed text from settings_model.c. Profile-provided notes
-// and labels pass through with their original text.
+// Use the displayed English text: different games can use the same option
+// name (e.g. ao:off) for different labels or notes. Keep unknown text intact.
+std::string trOpt(const char* kind, std::string_view fallback)
+{
+    if (!kind || !*kind || fallback.empty()) {
+        return std::string(fallback);
+    }
+    std::string key = std::string("o2n/opt/") + kind + '/';
+    bool separator = false;
+    for (char ch : fallback) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch += 'a' - 'A';
+        }
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+            if (separator) {
+                key += '_';
+                separator = false;
+            }
+            key += ch;
+        } else if (static_cast<unsigned char>(ch) >= 128) {
+            return std::string(fallback);
+        } else {
+            separator = key.back() != '/';
+        }
+    }
+    if (key.back() == '/') {
+        return std::string(fallback);
+    }
+    std::string text = tr(key.c_str());
+    return text.empty() || text == key ? std::string(fallback) : text;
+}
+
+// Localize the fixed text from settings_model.c.
 std::string modelNote(std::string_view note)
 {
     const std::pair<std::string_view, std::string (*)()> fixed[] = {
@@ -52,7 +82,7 @@ std::string modelNote(std::string_view note)
             return translate();
         }
     }
-    return std::string(note);
+    return trOpt("note", note);
 }
 
 std::string renderSizeNote(const char* note)
@@ -74,9 +104,6 @@ std::string renderSizeNote(const char* note)
 }
 
 const uint32_t FOURTH_CORE_VALUE[] = {0, 2, 1};
-// The console mode row, in the order of console_mode's values
-// (O2nConsoleMode).
-const std::vector<std::string> CONSOLE_MODES = {"Auto", "Handheld", "Docked"};
 
 class GameTab;
 // The game tab on screen (the tab frame shows one at a time).
@@ -104,17 +131,18 @@ class GameTab : public Page
         }
         path = g.settingsPath();
         o2n_config_load(&cfg, path.c_str());
-        gi = g.info.get();
-        giLoaded = g.hasInfo ? gi : nullptr;
-        if (g.hasInfo) {
+        static const O2nGameInfo emptyInfo{};
+        giLoaded = g.hasInfo ? g.info.get() : nullptr;
+        gi = g.info ? g.info.get() : &emptyInfo;
+        if (giLoaded) {
             o2n_config_game_defaults(&cfg, gi);
         }
         // Choices for options the game no longer declares are dropped (only
         // when its game.ini loaded, so a missing file loses nothing).
-        if (g.hasInfo) {
+        if (giLoaded) {
             o2n_config_prune_options(&cfg, gi);
         }
-        nrows = g.hasInfo ? o2n_option_rows(gi, rows, O2N_OPTION_MAX) : 0;
+        nrows = giLoaded ? o2n_option_rows(giLoaded, rows, O2N_OPTION_MAX) : 0;
         saved = cfg;
         build(g);
         refreshAll();
@@ -211,7 +239,7 @@ class GameTab : public Page
         // screen, the FPS limit, dynamic resolution and its floor, the
         // texture size, then the game's other shader swaps.
         content->addView(section(tr("o2n/game/graphics")));
-        bool sized = g.hasInfo && o2n_graphics_rows(gi);
+        bool sized = giLoaded && o2n_graphics_rows(giLoaded);
         if (sized) {
             addRenderRow();
             addUpscaleRow();
@@ -251,7 +279,7 @@ class GameTab : public Page
             }
         }
 
-        content->addView(section("Console"));
+        content->addView(section(tr("o2n/game/console_section")));
         addConsoleMode();
         addPerfProfile();
 
@@ -299,14 +327,14 @@ class GameTab : public Page
         name->setSingleLine(true);
         name->setShrink(1);
         top->addView(name);
-        brls::Box* state = !g.hasInfo              ? pill(tr("o2n/game/not_set_up"), color::bad())
+        brls::Box* state = !giLoaded              ? pill(tr("o2n/game/not_set_up"), color::bad())
                            : runningGame() == index ? pill(tr("o2n/game/running"), color::warn())
                                                     : pill(tr("o2n/game/installed"), color::good());
         state->setShrink(0);
         state->setMarginLeft(16);
         top->addView(state);
         c->addView(top);
-        auto s = note(g.hasInfo ? trf("o2n/game/title_id", hex16(g.info->title_id))
+        auto s = note(giLoaded ? trf("o2n/game/title_id", hex16(giLoaded->title_id))
                                 : tr("o2n/game/missing_ini"),
                       17);
         s->setMarginTop(4);
@@ -314,21 +342,20 @@ class GameTab : public Page
         return c;
     }
 
-    bool antiAliasing(const O2nOptionRow* row) const
-    {
-        return row->group && std::string_view(gi->option[row->member[0]].name).rfind("aa:", 0) == 0;
-    }
-
     void addOptionRow(uint32_t r)
     {
+        if (!giLoaded || r >= nrows || r >= O2N_OPTION_MAX) {
+            return;
+        }
         settings.emplace_back();
         Setting& s = settings.back();
-        char title[96];
+        char title[96] = {};
         o2n_option_row_title(gi, &rows[r], title, sizeof(title));
         const O2nOptionRow* row = &rows[r];
+        auto label = trOpt(row->group ? "group" : "label", title);
         if (!row->group) {
             auto cell = new brls::BooleanCell();
-            cell->init(title, o2n_option_row_choice(gi, &cfg, row) != 0, [this, row](bool on) {
+            cell->init(label, o2n_option_row_choice(gi, &cfg, row) != 0, [this, row](bool on) {
                 if (!o2n_option_row_set(gi, &cfg, row, on ? 1 : 0)) {
                     noRoom();
                 }
@@ -339,23 +366,24 @@ class GameTab : public Page
                 cell->setOn(o2n_option_row_choice(gi, &cfg, row) != 0, false);
                 char n[256];
                 o2n_option_row_note(gi, &cfg, row, n, sizeof(n));
-                setNote(s, n);
+                setNote(s, trOpt("note", n));
             };
         } else {
             auto cell = new brls::SelectorCell();
-            cell->init(antiAliasing(row) ? tr("o2n/game/anti_aliasing") : title, choices(row), o2n_option_row_choice(gi, &cfg, row), [this, row](int c) {
-                if (!o2n_option_row_set(gi, &cfg, row, c)) {
-                    noRoom();
-                }
-                save();
-            });
+            cell->init(label, choices(row), o2n_option_row_choice(gi, &cfg, row),
+                       [this, row](int c) {
+                           if (!o2n_option_row_set(gi, &cfg, row, c)) {
+                               noRoom();
+                           }
+                           save();
+                       });
             s.cell = cell;
             s.refresh = [this, row, cell, &s] {
                 cell->setData(choices(row));
                 cell->setSelection(o2n_option_row_choice(gi, &cfg, row), true);
                 char n[256];
                 o2n_option_row_note(gi, &cfg, row, n, sizeof(n));
-                setNote(s, n);
+                setNote(s, trOpt("note", n));
             };
         }
         addSetting(content, s);
@@ -369,20 +397,8 @@ class GameTab : public Page
             o2n_option_row_value(gi, &cfg, row, (int)c, t, sizeof(t));
             if (c == 0 && row->none_member < 0) {
                 v.push_back(tr("o2n/game/default"));
-            } else if (antiAliasing(row) && std::strcmp(t, "Forced SMAA 1x") == 0) {
-                v.push_back(tr("o2n/game/forced_smaa"));
-            } else if (antiAliasing(row) && std::strcmp(t, "Forced SMAA 1x Fast") == 0) {
-                v.push_back(tr("o2n/game/forced_smaa_fast"));
-            } else if (antiAliasing(row) && std::strcmp(t, "Forced FXAA") == 0) {
-                v.push_back(tr("o2n/game/forced_fxaa"));
-            } else if (antiAliasing(row) && std::strcmp(t, "FXAA 3.11 Console") == 0) {
-                v.push_back(tr("o2n/game/fxaa_console"));
-            } else if (antiAliasing(row) && std::strcmp(t, "Game's choice") == 0) {
-                v.push_back(tr("o2n/game/game_antialiasing"));
-            } else if (antiAliasing(row) && std::strcmp(t, "Off") == 0) {
-                v.push_back(tr("o2n/game/off"));
             } else {
-                v.push_back(t);
+                v.push_back(trOpt("label", t));
             }
         }
         return v;
@@ -466,22 +482,8 @@ class GameTab : public Page
             o2n_upscale_value(gi, i, t, sizeof(t));
             if (!i) {
                 v.push_back(gi->upscale_group[0] ? tr("o2n/game/none") : tr("o2n/game/bilinear"));
-            } else if (std::strcmp(t, "Bilinear") == 0) {
-                v.push_back(tr("o2n/game/bilinear"));
-            } else if (std::strcmp(t, "Bilinear + sharpening") == 0) {
-                v.push_back(tr("o2n/game/bilinear_sharp"));
-            } else if (std::strcmp(t, "Bicubic") == 0) {
-                v.push_back(tr("o2n/game/bicubic"));
-            } else if (std::strcmp(t, "FSR 1 (EASU-only)") == 0) {
-                v.push_back(tr("o2n/game/easu"));
-            } else if (std::strcmp(t, "5-Tap Catmull-Rom") == 0) {
-                v.push_back(tr("o2n/game/catmull_rom"));
-            } else if (std::strcmp(t, "5-Tap Catmull-Rom + Sharp") == 0) {
-                v.push_back(tr("o2n/game/catrom_sharp"));
-            } else if (std::strcmp(t, "AMD CAS") == 0) {
-                v.push_back(tr("o2n/game/cas"));
             } else {
-                v.push_back(t);
+                v.push_back(trOpt("label", t));
             }
         }
         addGraphicsRow(
@@ -597,7 +599,8 @@ class GameTab : public Page
     // Handheld and Docked hold at all times (console_mode).
     void addConsoleMode()
     {
-        addSelector("Console mode", CONSOLE_MODES,
+        addSelector(tr("o2n/game/console_mode"),
+                    {tr("o2n/common/auto"), tr("o2n/game/handheld"), tr("o2n/game/docked")},
                     [this] { return cfg.console_mode < 3 ? (int)cfg.console_mode : 0; },
                     [this](int i) { cfg.console_mode = (uint32_t)i; },
                     [] { return std::string(); });
@@ -615,7 +618,7 @@ class GameTab : public Page
                           (unsigned)o2n_perf_profiles[i].id);
             v.push_back(t);
         }
-        addSelector("Performance profile", v,
+        addSelector(tr("o2n/game/performance_profile"), v,
                     [this] {
                         int i = o2n_perf_profile_index(cfg.perf_profile);
                         return i >= 0 ? i : 0;
@@ -683,16 +686,20 @@ class GameTab : public Page
         if (o2n_content_read(root().c_str(), g.folder.c_str(), &onCard, err, sizeof(err)) != 0) {
             return;
         }
-        bool versions = onCard.switchable >= 2;
-        if (!versions && onCard.dlc_count == 0) {
+        const bool versions = onCard.switchable >= 2;
+        const bool showDlc = !(giLoaded && giLoaded->hide_dlc_settings) && onCard.dlc_count != 0;
+        if (!versions && !showDlc) {
             return;
         }
-        content->addView(section("Version and DLC"));
+        content->addView(section(showDlc ? tr("o2n/game/version_dlc")
+                                         : tr("o2n/game/version_section")));
         if (versions) {
             addVersionRow(g);
         }
-        for (uint32_t k = 0; k < onCard.dlc_count; k++) {
-            addDlcRow(g, onCard.dlc[k]);
+        if (showDlc) {
+            for (uint32_t k = 0; k < onCard.dlc_count && k < O2N_CONTENT_DLC_MAX; k++) {
+                addDlcRow(g, onCard.dlc[k]);
+            }
         }
     }
 
@@ -703,7 +710,7 @@ class GameTab : public Page
     {
         std::vector<std::string> labels, shortLabels, dirs;
         int current = -1;
-        for (uint32_t k = 0; k < onCard.count; k++) {
+        for (uint32_t k = 0; k < onCard.count && k < O2N_CONTENT_VERSION_MAX; k++) {
             const O2nContentVersion& v = onCard.v[k];
             if (!v.switchable) {
                 continue;
@@ -734,20 +741,19 @@ class GameTab : public Page
         versionCell = cell;
         // The choice is handled once the list has closed (dismissCb): a
         // dialog opened while it closes would close with it.
-        cell->init("Game version", labels, current < 0 ? 0 : current, [](int) {},
+        cell->init(tr("o2n/game/game_version"), labels, current < 0 ? 0 : current, [](int) {},
                    [=](int i) {
-                       if (i == current) {
+                       if (i == current || i < 0 || static_cast<size_t>(i) >= dirs.size() ||
+                           static_cast<size_t>(i) >= shortLabels.size()) {
                            return;
                        }
                        // The row shows the version that boots until a switch.
                        showCurrent();
                        std::string dir = dirs[i];
                        float y = getContentOffsetY();
-                       confirm("Switch to " + shortLabels[i] +
-                                   "?\n\nA save played on a newer version may not load on an "
-                                   "older one. Back up your save first, with JKSV for example.",
-                               "Switch", [folder, dir, at, y] {
-                                   char e[256];
+                       confirm(trf("o2n/game/switch_confirm", shortLabels[i]),
+                               tr("o2n/game/switch_btn"), [folder, dir, at, y] {
+                                   char e[256] = {};
                                    bool ok = o2n_content_switch(root().c_str(), folder.c_str(),
                                                                 dir.c_str(), e, sizeof(e)) == 0;
                                    std::string why = e;
@@ -758,7 +764,7 @@ class GameTab : public Page
                                        reloadTabs(at);
                                        backToVersionRow(at, y);
                                        if (!ok) {
-                                           alert("Couldn't switch", why);
+                                           alert(tr("o2n/game/switch_error"), why);
                                        }
                                    });
                                });
@@ -777,12 +783,12 @@ class GameTab : public Page
         auto cell = new brls::BooleanCell();
         std::string folder = g.folder;
         uint64_t id = d.id;
-        cell->init("DLC " + std::to_string(d.index), d.on, [cell, folder, id](bool on) {
-            char err[256];
+        cell->init(trf("o2n/game/dlc_item", d.index), d.on, [cell, folder, id](bool on) {
+            char err[256] = {};
             if (o2n_content_dlc_set(root().c_str(), folder.c_str(), id, on, err, sizeof(err)) !=
                 0) {
                 cell->setOn(!on, false);
-                alert("Couldn't change the DLC", err);
+                alert(tr("o2n/game/dlc_error"), err);
             }
         });
         s.cell = cell;

@@ -230,6 +230,31 @@ static void check_sleep(void)
     assert(event_sleep(r) && ticks - start == 250000 && flushes == 3);
 }
 
+static void check_svc_counts(void)
+{
+    assert(o2n_gate_svc_calls_total() == 0);
+    for (unsigned i = 0; i < O2N_GATE_SVC_SHARDS; i++) {
+        note_svc_call(0x10000 + 0x200 * i, 0);
+        note_svc_call(0x10000 + 0x1000 * i, O2N_GATE_SVC_COUNT - 1);
+    }
+    for (unsigned i = 0; i < O2N_GATE_SVC_SHARDS; i++) {
+        assert((uintptr_t)&g_svc_counts[i] % 64 == 0);
+        assert(g_svc_counts[i].calls == 2);
+    }
+    note_svc_call(0, O2N_GATE_SVC_COUNT);
+    note_svc_call(0, UINT32_MAX);
+    assert(o2n_gate_svc_calls_total() == 2 * O2N_GATE_SVC_SHARDS + 2);
+    assert(o2n_gate_svc_by_num_total(0) == O2N_GATE_SVC_SHARDS);
+    assert(o2n_gate_svc_by_num_total(O2N_GATE_SVC_COUNT - 1) == O2N_GATE_SVC_SHARDS);
+    assert(o2n_gate_svc_by_num_total(O2N_GATE_SVC_COUNT) == 0);
+    assert(o2n_gate_svc_by_num_total(UINT32_MAX) == 0);
+    reset_svc_counts();
+    assert(o2n_gate_svc_calls_total() == 0);
+    for (unsigned n = 0; n < O2N_GATE_SVC_COUNT; n++) {
+        assert(o2n_gate_svc_by_num_total(n) == 0);
+    }
+}
+
 int main(void)
 {
     for (int self = 0; self <= 1; self++) {
@@ -248,6 +273,7 @@ int main(void)
     check_resume(InvalidState, 3, false, 3, true);
     check_priority();
     check_sleep();
-    puts("thread pause, priority restoration and event sleep passed");
+    check_svc_counts();
+    puts("thread pause, priority restoration, event sleep and SVC counts passed");
     return 0;
 }

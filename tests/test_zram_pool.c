@@ -122,7 +122,7 @@ static uint32_t query(uint64_t a, uint64_t *end, bool *resident)
 
 static const O2nReclaimOps ops = {plain, protect, unmap, zero};
 static const O2nGbOps gb_ops = {unmap, map, zero};
-static uint16_t now;
+static uint32_t now;
 
 static uint32_t back(uint64_t a, bool fault)
 {
@@ -442,7 +442,7 @@ static void reject_test(void)
     empty();
 }
 
-static uint16_t seconds(void)
+static uint32_t seconds(void)
 {
     return now;
 }
@@ -497,6 +497,15 @@ static uint32_t normal_restore(uint64_t a, bool fault)
     return o2n_zram_restore(&z, a, now, false);
 }
 
+static void finish_spill(O2nZramCard *card)
+{
+    for (unsigned i = 0; i < card->write_count; i++) {
+        O2nCardWrite *w = &card->writes[i];
+        w->crc = o2n_zram_card_crc(card->buffer + i * card->slot_bytes, w->bytes);
+    }
+    o2n_zram_card_finish(&z, true);
+}
+
 static void normal_card_read(void)
 {
     static O2nZramCard card;
@@ -507,11 +516,11 @@ static void normal_card_read(void)
         save(i);
     }
     for (unsigned i = 0; i < 2; i++) {
-        assert(o2n_zram_card_begin(&z, true));
+        assert(o2n_zram_card_begin(&z, now, true, 1));
         if (!i) {
-            memcpy(card.input, card.buffer, card.bytes);
+            memcpy(card.input, card.buffer, card.writes[0].bytes);
         }
-        o2n_zram_card_finish(&z, true, o2n_zram_card_crc(card.buffer, card.bytes));
+        finish_spill(&card);
     }
     discard(BASE + 2 * C, 9 * C);
     assert(!z.payload && z.chunks == 2 && z.spares == 3 && z.freed_chunks == 1);
@@ -551,19 +560,22 @@ static void spill_pressure(void)
         save(i);
     }
     assert(z.spares == 2 && z.freed_chunks == 1);
-    for (unsigned i = 0; i < 11; i++) {
-        assert(o2n_zram_card_begin(&z, true));
-        o2n_zram_card_finish(&z, true, o2n_zram_card_crc(card.buffer, card.bytes));
-        assert(z.freed_chunks == 1 && z.spares == 2);
-    }
+    assert(o2n_zram_card_begin(&z, now, true, O2N_CARD_BATCH));
+    assert(card.write_count == O2N_CARD_BATCH);
+    finish_spill(&card);
+    assert(z.freed_chunks == 1 && z.spares == 2);
+    assert(o2n_zram_card_begin(&z, now, true, O2N_CARD_BATCH));
+    assert(card.write_count == 11 - O2N_CARD_BATCH);
+    finish_spill(&card);
+    assert(z.freed_chunks == 1 && z.spares == 2);
     assert(!z.payload && mapped == 2 && card.spilled_chunks == 11);
     available = O2N_GB_FAULT_RESERVE;
     ceiling = available + 4 * O2N_ZRAM_SLAB;
     assert(!o2n_zram_slab_fits(&z, available));
     save(11);
     assert(z.spares == 1 && mapped == 2 && z.freed_chunks == 2);
-    assert(o2n_zram_card_begin(&z, true));
-    o2n_zram_card_finish(&z, true, o2n_zram_card_crc(card.buffer, card.bytes));
+    assert(o2n_zram_card_begin(&z, now, true, 1));
+    finish_spill(&card);
     assert(!z.payload && card.spilled_chunks == 12 && z.spares == 2);
     assert(!z.slab_denied && z.freed_chunks == 2);
     uint64_t before = available;
@@ -574,8 +586,8 @@ static void spill_pressure(void)
     empty();
 
     save(0);
-    assert(o2n_zram_card_begin(&z, true));
-    o2n_zram_card_finish(&z, true, o2n_zram_card_crc(card.buffer, card.bytes));
+    assert(o2n_zram_card_begin(&z, now, true, 1));
+    finish_spill(&card);
     assert(z.chunks == 1 && !z.payload && z.spares == 1 && z.freed_chunks == 1);
     discard(BASE, C);
     empty();
@@ -717,8 +729,38 @@ static void feedback(void)
     }
 }
 
+static void missing_storage(void)
+{
+    static O2nZram unready;
+    static O2nZramCard card;
+    O2nCardRead read = {0};
+    o2n_zram_track(NULL, 1, C);
+    o2n_zram_pin(NULL, 1, C);
+    o2n_zram_remove(NULL, 1, C);
+    o2n_zram_before_resume(NULL, 1);
+    o2n_zram_trim(NULL);
+    assert(!o2n_zram_trim_normal(NULL, 0));
+    assert(!o2n_zram_stats(NULL).allocated);
+    assert(!o2n_zram_watch(NULL, 1, 2, NULL));
+    assert(!o2n_zram_watch_get(NULL, 1, NULL));
+    assert(!o2n_zram_last_check(NULL, 1, NULL));
+    assert(o2n_zram_save(NULL, NULL, C, 0, NULL) == O2N_RECLAIM_BUSY);
+    assert(o2n_zram_restore(&unready, C, 0, false) == UINT32_MAX);
+    unready.card = &card;
+    assert(!o2n_zram_card_request(&unready, C));
+    assert(!o2n_card_read_begin(&unready, &read, 1));
+    assert(!o2n_card_read_finish(&unready, NULL, true));
+    assert(!o2n_zram_card_begin(&unready, 0, false, 1));
+    assert(!o2n_zram_card_crc(NULL, 1));
+    o2n_card_signal(&card, NULL);
+    o2n_card_signal(NULL, &card.work_seq);
+    o2n_card_result(NULL);
+    assert(!card.work_seq && !card.result_seq);
+}
+
 int main(void)
 {
+    missing_storage();
     feedback();
     heap = (void *)(((uintptr_t)arena_bytes + C - 1) & ~(uintptr_t)(C - 1));
     z = (O2nZram){.base = BASE, .arena = ARENA, .pages = pages, .count = N,

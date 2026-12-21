@@ -44,29 +44,37 @@ int o2n_selftest(char *err, size_t errsz);
 const char *o2n_log_dir(void);
 void o2n_log_set_dir(const char *game);
 
-/* Log file: boot pumps it, then a dedicated writer owns it during play. */
+/* Log file: boot pumps it, then a dedicated writer handles periodic rounds. */
 bool o2n_logfile_open(const char *path);
+/* Boot/self-test pump. During play this requests a forced writer round. */
 void o2n_logfile_pump(void);
 void o2n_logfile_start(void);
+/* Stop the writer and force a final write and sync, leaving the file open. */
 void o2n_logfile_flush(void);
+/* Launcher, crash or watchdog thread: drain one ring snapshot, write it and
+   fsync (or FsFileFlush). True when an open log completed the flush. If another
+   round owns the file, queue a forced round and return false immediately. */
+bool o2n_logfile_flush_now(void);
 void o2n_boot_build_id(char *hex, size_t hexsz);
 uint32_t o2n_logfile_errors(void);
 bool o2n_logfile_tick(void);
 /* log_write_ms and log_sync_ms (o2n/logflush.h). */
 void o2n_logfile_set_rule(uint32_t write_ms, uint32_t sync_ms);
-/* The next round writes and fsyncs everything (the game went to the
-   background: the run may end there). Any thread. */
+/* The next writer or supervisor round forces write and sync. Use from any
+   thread, including a HOME focus notification. */
 void o2n_logfile_request_sync(void);
-/* From here on the file is written through fs, an FsFileSystem of a fsp-srv
-   session of the runtime's own (the pack store's). False if it stays where it
-   was. */
+/* Before start, switch to an FsFileSystem on the caller's independent SD
+   write session. Keep that session valid until close. Returns true on switch. */
 bool o2n_logfile_move(void *fs);
 typedef struct {
-    uint64_t bytes, writes, failed, syncs, forced; /* forced: rounds that wrote at once */
+    uint64_t bytes, writes, failed, syncs, forced; /* forced: rounds with immediate I/O due */
     uint64_t write_ticks, write_max, sync_ticks, sync_max;
 } O2nLogFileStats;
+/* Counters can advance while the snapshot is taken. */
 void o2n_logfile_stats(O2nLogFileStats *out);
-void o2n_logfile_close(void);
+/* True once the writer has stopped and the file is closed. The caller may
+   then release the session borrowed by o2n_logfile_move. */
+bool o2n_logfile_close(void);
 /* All n bytes at p to descriptor fd, in as few write() calls as it takes. */
 bool o2n_write_all(int fd, const void *p, size_t n);
 

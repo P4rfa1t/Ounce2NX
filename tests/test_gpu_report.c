@@ -1,8 +1,11 @@
 #include <assert.h>
+#include <stddef.h>
 #include "o2n/passtime.h"
 
 int main(void)
 {
+    assert(!o2n_gpu_report_ns(384, NULL));
+    assert(!o2n_gpu_report_retire(NULL, 1));
     uint64_t report = 0;
     uint64_t snapshot = report;
     report = 384; /* GPU publishes after the CPU sampled a cleared slot. */

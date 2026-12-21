@@ -2208,6 +2208,9 @@ typedef struct {
 static uint32_t disp_test_setup(void *ctx)
 {
     DispTestProgram *test = ctx;
+    if (!test) {
+        return 1;
+    }
     NvnCall block = {.op = NC_PROG_BLOCK};
     if (!g_nvn.prog[0] && (o2n_nvn_service(&block) || block.result)) {
         return 1;
@@ -2217,7 +2220,7 @@ static uint32_t disp_test_setup(void *ctx)
         return 1;
     }
     uint32_t i = 0;
-    while (i < NVN_PROG_BLOCK && slots[i].used) {
+    while (i < NVN_PROG_BLOCK && __atomic_load_n(&slots[i].used, __ATOMIC_ACQUIRE)) {
         i++;
     }
     if (i == NVN_PROG_BLOCK) {
@@ -2226,8 +2229,10 @@ static uint32_t disp_test_setup(void *ctx)
     uint32_t slot = i + 1;
     NvnProgHost *p = &slots[i];
     memset(p, 0, sizeof(*p));
-    p->used = 1;
-    test->prog = (NvnProg){.magic = NVN_PROG_MAGIC, .slot = slot};
+    uint64_t identity = o2n_nvn_program_identity();
+    __atomic_store_n(&p->identity, identity, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->used, 1, __ATOMIC_RELEASE);
+    test->prog = (NvnProg){.magic = NVN_PROG_MAGIC, .slot = slot, .identity = identity};
     static const uint8_t *const data[] = {upscale_vsh_dksh, benchconst_fsh_dksh};
     const uint32_t lengths[] = {upscale_vsh_dksh_size, benchconst_fsh_dksh_size};
     uint32_t header[2][4], offsets[2], size = 0;
@@ -2253,6 +2258,9 @@ static uint32_t disp_test_setup(void *ctx)
         return 1;
     }
     uint8_t *code = dkMemBlockGetCpuAddr(test->code);
+    if (!code) {
+        return 1;
+    }
     for (uint32_t i = 0; i < 2; i++) {
         NvnShader *shader = calloc(1, sizeof(*shader));
         if (!shader) {
@@ -2260,6 +2268,7 @@ static uint32_t disp_test_setup(void *ctx)
         }
         p->sh[p->n++] = shader;
         shader->dk_stage = i == 0 ? DkStage_Vertex : DkStage_Fragment;
+        p->stage_index[shader->dk_stage] = (uint8_t)(i + 1);
         memcpy(code + offsets[i], data[i] + header[i][2], header[i][3]);
         DkShaderMaker sm;
         dkShaderMakerDefaults(&sm, test->code, offsets[i]);
@@ -2270,6 +2279,7 @@ static uint32_t disp_test_setup(void *ctx)
         }
     }
     p->dk_mask = DkStageFlag_Vertex | DkStageFlag_Fragment;
+    p->generation = identity;
     p->state = 1;
     return 0;
 }
@@ -2277,7 +2287,10 @@ static uint32_t disp_test_setup(void *ctx)
 static uint32_t disp_test_free(void *ctx)
 {
     DispTestProgram *test = ctx;
-    dkMemBlockDestroy(test->code);
+    if (test && test->code) {
+        dkMemBlockDestroy(test->code);
+        test->code = NULL;
+    }
     return 0;
 }
 

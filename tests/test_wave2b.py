@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from test_bntx_trim import BIG, fixture, romfs
-from test_shader_perf import engine, module, sb
+from test_shader_perf import engine, module, sb, shader_key
 
 
 class Wave2B(unittest.TestCase):
@@ -41,28 +41,31 @@ class Wave2B(unittest.TestCase):
         self.assertEqual(sb.tune_winner(variants), "better")
 
     def test_links_and_cache(self):
-        opts = SimpleNamespace(extract=self.root, rows={}, j=1)
-        rows = {"v": ("vs",), "a": ("ps", "a", 0, 0, 80), "b": ("ps", "b", 0, 0, 80)}
-        opts.rows = rows
+        vs, ps, ps2, missing = (shader_key(i) for i in range(4))
+        rows = {vs: ("vs", "v", 0, 0, 80), ps: ("ps", "a", 0, 0, 80), ps2: ("ps", "b", 0, 0, 80)}
+        opts = SimpleNamespace(extract=self.root, rows=rows, j=1)
         (self.root / "parts").mkdir()
-        for name, index in (("a", 0), ("b", 31)):
+        for name, stage, index in (("v", 1, None), ("a", 5, 0), ("b", 5, 31)):
             data = bytearray(80)
-            data[24 + index] = 1
+            struct.pack_into("<I", data, 0, stage << 10)
+            if index is not None:
+                data[0x18 + index] = 1
             (self.root / "parts" / name).write_bytes(data)
         table = self.root / "programs.tsv"
         self.assertEqual(sb.linked_outputs(opts, rows), {})
-        links = "vs hs ds gs ps\nv - - - a\nv - - - b\n"
+        links = f"vs\ths\tds\tgs\tps\n{vs}\t-\t-\t-\t{ps}\n{vs}\t-\t-\t-\t{ps2}\n"
         table.write_text(links)
         opts.vs_masks = sb.linked_outputs(opts, rows)
-        self.assertEqual(opts.vs_masks, {"v": 0x80000001})
+        self.assertEqual(opts.vs_masks, {vs: 0x80000001})
         with patch.object(sb, "base_translator_identity", return_value={"xlate": "original"}):
             stamp = sb.translator_identity(opts)
             opts.j = 8
             self.assertEqual(sb.translator_identity(opts), stamp)
             opts.vs_masks = {}
             self.assertNotEqual(sb.translator_identity(opts), stamp)
-        for suffix in ("v - - gs a", "v hs ds - a", "v - - - missing", "v - - - -", "v - - - b xfb"):
-            table.write_text(links + suffix)
+        for suffix in (f"-\t-\t{missing}\t{ps}", f"{missing}\t{missing}\t-\t{ps}",
+                       f"-\t-\t-\t{missing}", "-\t-\t-\t-", f"-\t-\t-\t{ps2}\txfb"):
+            table.write_text(f"{links}{vs}\t{suffix}\n")
             self.assertEqual(sb.linked_outputs(opts, rows), {})
 
     def test_pool_lifetime(self):
@@ -75,7 +78,8 @@ class Wave2B(unittest.TestCase):
 
     def test_hot_list_and_winning_bindings(self):
         opts = SimpleNamespace(work=self.root, hot_list=self.root / "hot", host_answers={},
-                               c1_fold=False, licm=False)
+                               c1_fold=False, licm=False, packed_fp16=False, merge_u16_triples=False,
+                               relax_frag_precise=False)
         opts.hot_list.write_text("a 12\n")
         (self.root / "dksh").mkdir()
         (self.root / "dksh/a.dksh").write_bytes(module("cs", struct.pack("<4Q", 0, 1, 2, 3)))
@@ -94,7 +98,8 @@ class Wave2B(unittest.TestCase):
         with patch.object(sb, "second_version", variant), patch.object(sb, "read_json", return_value={
                 "ubo_table_candidate": True}):
             self.assertEqual(sb.tune_shaders(opts, jobs, {"a": (0,)}, {}, set()), {"a": "licm"})
-        self.assertEqual(calls, ["no-conditional-hoist", "compute-cbuf-opt", "c1-fold", "licm"])
+        self.assertEqual(calls, ["no-conditional-hoist", "compute-cbuf-opt", "c1-fold", "licm",
+                                 "packed-fp16", "merge-u16-triples"])
         for name in ("a.json", "a.dksh"):
             self.assertEqual((self.root / "tuned" / name).read_text(), "licm")
 

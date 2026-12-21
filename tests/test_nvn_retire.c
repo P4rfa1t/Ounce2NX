@@ -192,6 +192,36 @@ static void remove_one_gpu_span(void)
     assert(o2n_spanset_find_span(&spans, 35, &span) == 1);
     assert(span.lo == 30 && span.hi == 40 && span.tag == 5 && span.aux == 8);
     assert(!o2n_spanset_remove(&spans, 20, 4));
+    assert(spans.hint == 2);
+    assert(o2n_spanset_add(&spans, 0, 10, 6, 9));
+    assert(!spans.hint);
+    /* A racing reader may publish an old hint after an insertion. */
+    spans.hint = 2;
+    assert(o2n_spanset_find_span(&spans, 35, &span) == 1 && span.aux == 8);
+    assert(spans.hint == 3);
+    assert(o2n_spanset_drop(&spans, 5) == 1 && !spans.hint);
+    assert(o2n_spanset_find_span(&spans, 35, &span) == 0);
+    assert(o2n_spanset_add(&spans, 30, 40, 7, 123));
+    assert(o2n_spanset_find_span(&spans, 30, &span) == 1 && span.tag == 7 && span.aux == 123);
+    assert(o2n_spanset_find_span(&spans, 40, &span) == 0);
+    assert(!o2n_spanset_add(&spans, 32, 36, 8, 0));
+    assert(!spans.hint && o2n_spanset_find_span(&spans, 30, &span) == -1);
+    o2n_spanset_clear(&spans);
+    assert(!spans.n && !spans.lost && !spans.hint);
+    assert(o2n_spanset_find_span(&spans, 30, &span) == 0);
+    assert(o2n_spanset_find_span(NULL, 0, &span) == -1);
+    assert(o2n_spanset_find_span(&spans, 0, NULL) == -1);
+    assert(o2n_spanset_find(&spans, 0, NULL) == -1);
+    assert(!o2n_spanset_add(NULL, 1, 2, 3, 4));
+    assert(!o2n_spanset_remove(NULL, 1, 3));
+    assert(!o2n_spanset_drop(NULL, 3));
+    o2n_spanset_clear(NULL);
+    spans.n = O2N_SPANSET_CAP + 1;
+    assert(o2n_spanset_find_span(&spans, 0, &span) == -1);
+    assert(!o2n_spanset_add(&spans, 1, 2, 3, 4));
+    assert(!o2n_spanset_remove(&spans, 1, 3));
+    assert(!o2n_spanset_drop(&spans, 3));
+    o2n_spanset_clear(&spans);
 }
 
 static void keep_neighboring_cut_chunks_free(void)

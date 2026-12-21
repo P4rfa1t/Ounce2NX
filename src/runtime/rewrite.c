@@ -14,7 +14,6 @@
 #define REG_SP 31
 
 #define COND_EQ 0x0
-#define COND_NE 0x1
 #define COND_LO 0x3
 #define COND_HI 0x8
 #define COND_LT 0xB
@@ -119,9 +118,19 @@ static uint32_t e_mul(unsigned rd, unsigned rn, unsigned rm)
     return 0x9B007C00u | (rm << 16) | (rn << 5) | rd;
 }
 
-static uint32_t e_udiv(unsigned rd, unsigned rn, unsigned rm)
+static uint32_t e_umulh(unsigned rd, unsigned rn, unsigned rm)
 {
-    return 0x9AC00800u | (rm << 16) | (rn << 5) | rd;
+    return 0x9BC07C00u | (rm << 16) | (rn << 5) | rd;
+}
+
+static uint32_t e_lsr(unsigned rd, unsigned rn, unsigned shift)
+{
+    return 0xD340FC00u | (shift << 16) | (rn << 5) | rd;
+}
+
+static uint32_t e_madd(unsigned rd, unsigned rn, unsigned rm, unsigned ra, bool sub)
+{
+    return 0x9B000000u | (sub ? 0x8000u : 0) | (rm << 16) | (ra << 10) | (rn << 5) | rd;
 }
 
 #define E_MRS_NZCV(rt) (0xD53B4200u | (rt))
@@ -315,12 +324,6 @@ static void put_cbnz_w(Asm *a, unsigned rt, uint64_t target)
     put(a, 0x35000000u | (((uint32_t)(d >> 2) & 0x7FFFFu) << 5) | rt);
 }
 
-static void put_bcond(Asm *a, unsigned cond, uint64_t target)
-{
-    int64_t d = (int64_t)(target - pc(a));
-    put(a, 0x54000000u | (((uint32_t)(d >> 2) & 0x7FFFFu) << 5) | cond);
-}
-
 /* Scratch registers: caller-saved ones that are not the instruction's
  * operands. Every scratch is saved and restored by the stub. */
 static int pick_scratch(unsigned *out, int count, uint32_t avoid)
@@ -377,13 +380,21 @@ static bool emit_lse_amo(Asm *a, uint32_t i, uint64_t ret)
     bool sf = sz == 3;
     bool narrow = sz < 2;
 
+    /* Keep the address and source intact until STXR succeeds. LDXR already
+       zero-extends B/H/W loads, and the narrow stores truncate the ALU result. */
+    bool copy_old = rt != REG_ZR && (minmax || rt == rn || rt == rs);
+    bool save_old = copy_old || (rt == REG_ZR && !swp);
+    bool separate_new = !swp && (minmax || rt != REG_ZR);
     unsigned r[8];
-    int count = 3 + (rn == REG_SP) + (minmax ? 1 : 0) + (minmax && narrow ? 2 : 0);
+    int count = 1 + save_old + separate_new + (rn == REG_SP) + minmax +
+                (minmax && narrow ? 2 : 0);
     if (pick_scratch(r, count, (1u << rs) | (1u << rt) | (1u << rn)) != 0) {
         return false;
     }
-    unsigned t_old = r[0], t_new = r[1], t_st = r[2];
-    int k = 3;
+    int k = 0;
+    unsigned t_old = save_old ? r[k++] : rt;
+    unsigned t_new = separate_new ? r[k++] : t_old;
+    unsigned t_st = r[k++];
     unsigned t_addr = rn == REG_SP ? r[k++] : rn;
     unsigned t_flags = minmax ? r[k++] : 0;
     unsigned t_ca = minmax && narrow ? r[k++] : 0;
@@ -397,7 +408,8 @@ static bool emit_lse_amo(Asm *a, uint32_t i, uint64_t ret)
         put(a, E_MRS_NZCV(t_flags));
     }
     uint64_t loop = pc(a);
-    put(a, e_ldxr(sz, acq, t_old, t_addr));
+    /* An LSE load to ZR has no acquire semantics, even with A set. */
+    put(a, e_ldxr(sz, acq && rt != REG_ZR, t_old, t_addr));
     unsigned src = t_new;
     if (swp) {
         src = rs;
@@ -436,7 +448,7 @@ static bool emit_lse_amo(Asm *a, uint32_t i, uint64_t ret)
     }
     put(a, e_stxr(sz, rel, t_st, src, t_addr));
     put_cbnz_w(a, t_st, loop);
-    if (rt != REG_ZR) {
+    if (copy_old) {
         put(a, e_mov(sf, rt, t_old));
     }
     if (minmax) {
@@ -451,29 +463,35 @@ static bool emit_lse_amo(Asm *a, uint32_t i, uint64_t ret)
  * stack pointer, the game's x30, the address and the value found. The
  * counter's state (O2nSpinState) lies below the stack pointer: nothing
  * there is the game's (AAPCS64 has no red zone), a call the game makes
- * between two tries overwrites it, and then the count starts again. */
+ * between two tries overwrites it, and then the count starts again.
+ * Like the CAS stub, this counter leaves NZCV alone. Only spin_asm.s,
+ * invoked once per O2N_SPIN_TRIES, saves the flags across its C call. */
 static const uint32_t k_spin_count[] = {
     0xA9BE07E0u, /*     stp   x0, x1, [sp, #-32]! */
     0xA9010FE2u, /*     stp   x2, x3, [sp, #16] */
     0xA94287E0u, /*     ldp   x0, x1, [sp, #40]    the address, the value found */
     0xA97E0FE2u, /*     ldp   x2, x3, [sp, #-32]   the last failed try's */
-    0xEB02001Fu, /*     cmp   x0, x2 */
-    0xFA430020u, /*     ccmp  x1, x3, #0, eq */
+    0xCA020002u, /*     eor   x2, x0, x2 */
+    0xCA030023u, /*     eor   x3, x1, x3 */
+    0xAA030043u, /*     orr   x3, x2, x3 */
+    0xB5000083u, /*     cbnz  x3, reset */
     0xF85F03E2u, /*     ldur  x2, [sp, #-16]       the tries before it */
-    0x9A8217E2u, /*     csinc x2, xzr, x2, ne      one more, or none */
-    0xA93E07E0u, /*     stp   x0, x1, [sp, #-32] */
+    0x91000442u, /*     add   x2, x2, #1 */
+    0x14000002u, /*     b     record */
+    0xAA1F03E2u, /* reset: mov x2, xzr */
+    0xA93E07E0u, /* record: stp x0, x1, [sp, #-32] */
     0xF81F03E2u, /*     stur  x2, [sp, #-16] */
     0xB40000A2u, /*     cbz   x2, 1f */
-    0xF2401C5Fu, /*     tst   x2, #O2N_SPIN_TRIES - 1 */
-    0x54000061u, /*     b.ne  1f */
-    0x58FFFE23u, /*     ldr   x3, the literal before the counter */
+    0x92401C43u, /*     and   x3, x2, #O2N_SPIN_TRIES - 1 */
+    0xB5000063u, /*     cbnz  x3, 1f */
+    0x58FFFDA3u, /*     ldr   x3, the literal before the counter */
     0xD61F0060u, /*     br    x3                   o2n_spin_entry */
     0xA9410FE2u, /* 1:  ldp   x2, x3, [sp, #16] */
     0xA8C207E0u, /*     ldp   x0, x1, [sp], #32 */
     0xD65F03C0u, /*     ret */
 };
 #define SPIN_LIT_WORDS 2u
-_Static_assert(O2N_SPIN_TRIES == 256, "the tst above");
+_Static_assert(O2N_SPIN_TRIES == 256, "the and above");
 _Static_assert(O2N_ARRAY_SIZE(k_spin_count) + SPIN_LIT_WORDS + 1 == O2N_REWRITE_SPIN_WORDS,
                "the counter, its literal and the literal's alignment");
 
@@ -486,6 +504,13 @@ _Static_assert(O2N_ARRAY_SIZE(k_spin_count) + SPIN_LIT_WORDS + 1 == O2N_REWRITE_
 uint64_t o2n_rewrite_spin_count(uint64_t addr, const O2nRewriteOptions *opt, uint32_t *out,
                                 size_t cap, size_t *used)
 {
+    if (!used) {
+        return 0;
+    }
+    if (!opt || !opt->spin_entry || (!out && cap)) {
+        *used = 0;
+        return 0;
+    }
     Asm a = {out, cap, 0, addr, false};
     if (pc(&a) & 7) {
         put(&a, A64_UDF);
@@ -509,29 +534,31 @@ static bool emit_cas(Asm *a, uint32_t i, uint64_t ret, uint64_t spin)
     bool sf = sz == 3;
     bool narrow = sz < 2;
 
-    unsigned r[8];
-    int count = 3 + (rn == REG_SP) + (narrow ? 1 : 0);
+    /* Keep all operands live until the last exclusive store. The loaded
+       value is separate even when Rs aliases Rt or Rn. The comparison
+       result and the store status can share a register. */
+    unsigned r[3];
+    int count = 2 + (rn == REG_SP);
     if (pick_scratch(r, count, (1u << rs) | (1u << rt) | (1u << rn)) != 0) {
         return false;
     }
-    unsigned t_old = r[0], t_st = r[1], t_flags = r[2];
-    int k = 3;
-    unsigned t_addr = rn == REG_SP ? r[k++] : rn;
-    unsigned t_cmp = narrow ? r[k++] : rs;
+    unsigned t_old = r[0], t_st = r[1];
+    unsigned t_addr = rn == REG_SP ? r[2] : rn;
 
     int frame = save_scratch(a, r, count);
     if (rn == REG_SP) {
         put(a, e_add_imm(t_addr, REG_SP, (unsigned)frame));
     }
-    put(a, E_MRS_NZCV(t_flags));
-    if (narrow) {
-        put(a, e_ext(false, sz, t_cmp, rs));
-    }
     uint64_t loop = pc(a);
+    /* Retain the existing conservative acquire semantics for Rs == ZR. */
     put(a, e_ldxr(sz, acq, t_old, t_addr));
-    put(a, e_cmp(sf, t_old, t_cmp));
+    put(a, e_alu(OP_EOR, sf, t_st, t_old, rs));
+    if (narrow) {
+        /* Only the low byte/halfword of Rs participates in CASB/CASH. */
+        put(a, e_ext(false, sz, t_st, t_st));
+    }
     uint64_t bne_at = pc(a);
-    put(a, 0); /* b.ne fail, patched below */
+    put(a, 0); /* cbnz tmp, fail, patched below */
     put(a, e_stxr(sz, rel, t_st, rt, t_addr));
     put_cbnz_w(a, t_st, loop);
     if (spin) {
@@ -553,7 +580,6 @@ static bool emit_cas(Asm *a, uint32_t i, uint64_t ret, uint64_t spin)
     if (rs != REG_ZR) {
         put(a, e_mov(sf, rs, t_old));
     }
-    put(a, E_MSR_NZCV(t_flags));
     restore_scratch(a, r, count, frame);
     bool ok = put_b(a, ret);
 
@@ -561,13 +587,12 @@ static bool emit_cas(Asm *a, uint32_t i, uint64_t ret, uint64_t spin)
     size_t bne_idx = (size_t)((bne_at - a->base) / 4);
     size_t bd_idx = (size_t)((b_done_at - a->base) / 4);
     if (bne_idx < a->cap) {
-        a->out[bne_idx] = 0x54000000u | ((((uint32_t)((fail - bne_at) >> 2)) & 0x7FFFFu) << 5) |
-                          COND_NE;
+        a->out[bne_idx] = (sf ? 0xB5000000u : 0x35000000u) |
+                          (((uint32_t)((fail - bne_at) >> 2) & 0x7FFFFu) << 5) | t_st;
     }
     if (bd_idx < a->cap) {
         a->out[bd_idx] = 0x14000000u | ((uint32_t)((done - b_done_at) >> 2) & 0x3FFFFFFu);
     }
-    (void)put_bcond;
     return ok;
 }
 
@@ -615,6 +640,19 @@ static bool emit_lse(Asm *a, uint32_t i, uint64_t ret, uint64_t spin)
     return is_cas(i) ? emit_cas(a, i, ret, spin) : emit_lse_amo(a, i, ret);
 }
 
+/* floor(n / 384) = UMULH(n, 0xAAAAAAAAAAAAAAAB) >> 8.
+ * The multiplier is (2^65 + 1) / 3. Its high product is
+ * floor(2*n/3 + n/(3*2^64)). For any uint64_t n the added term is
+ * less than 1/3, so it cannot change floor(2*n/3). Dividing that
+ * integer by 256 gives floor(n/384). */
+static void put_div384(Asm *a, unsigned rd, unsigned rn, unsigned tmp)
+{
+    put(a, 0xB201F3E0u | tmp); /* mov tmp, #0xaaaaaaaaaaaaaaaa */
+    put(a, e_add_imm(tmp, tmp, 1));
+    put(a, e_umulh(rd, rn, tmp));
+    put(a, e_lsr(rd, rd, 8));
+}
+
 static bool emit_tick(Asm *a, uint32_t i, uint64_t ret)
 {
     unsigned rd = i & 31;
@@ -624,10 +662,21 @@ static bool emit_tick(Asm *a, uint32_t i, uint64_t ret)
     }
     put(a, i); /* the original counter read */
     put(a, e_stp_pre(r[0], r[1], -16));
-    put(a, e_movz(true, r[0], 625));
-    put(a, e_mul(rd, rd, r[0]));
+    /* As in gate.c, form q*625 + floor(r*625/384), where r < 384.
+       For r < 384, 106667/65536 = 625/384 + 1/196608.
+       The error r/196608 is less than 1/384, the smallest nonzero
+       distance of r*625/384 to the next integer. Hence the short
+       reciprocal gives the exact remainder term. Its product fits in
+       26 bits. Only the final scaled tick can wrap, as in the gate. */
+    put_div384(a, r[1], rd, r[0]);
     put(a, e_movz(true, r[0], 384));
-    put(a, e_udiv(rd, rd, r[0]));
+    put(a, e_madd(rd, r[1], r[0], rd, true));
+    put(a, e_movz(true, r[0], 0xA0AB));
+    put(a, 0xF2A00000u | (1u << 5) | r[0]); /* movk tmp, #1, lsl #16 */
+    put(a, e_mul(rd, rd, r[0]));
+    put(a, e_lsr(rd, rd, 16));
+    put(a, e_movz(true, r[0], 625));
+    put(a, e_madd(rd, r[1], r[0], rd, false));
     put(a, e_ldp_post(r[0], r[1], 16));
     return put_b(a, ret);
 }
@@ -682,8 +731,11 @@ static size_t stub_words(uint32_t insn, int kind, bool spin)
     }
     case O2N_SITE_SVC:
         return 9 + 1; /* + alignment pad */
-    case O2N_SITE_TICK:
-        return 8;
+    case O2N_SITE_TICK: {
+        Asm count = {0};
+        emit_tick(&count, insn, 4);
+        return count.n;
+    }
     case O2N_SITE_PACGA:
         if ((insn & 31) == REG_ZR) {
             return 0;
@@ -696,11 +748,14 @@ static size_t stub_words(uint32_t insn, int kind, bool spin)
 
 size_t o2n_rewrite_stub_words(uint32_t insn, const O2nRewriteOptions *opt)
 {
-    return stub_words(insn, o2n_rewrite_classify(insn, opt), opt && opt->spin_entry);
+    return stub_words(insn, o2n_rewrite_classify(insn, opt), opt && (opt->spin_entry || opt->spin_count));
 }
 
 void o2n_rewrite_account(O2nRewriteStats *st, uint32_t i, int kind)
 {
+    if (!st || kind < 0 || (unsigned)kind >= O2N_ARRAY_SIZE(st->sites)) {
+        return;
+    }
     st->sites[kind]++;
     st->cas += kind == O2N_SITE_LSE && is_cas(i);
     st->patch_words += stub_words(i, kind, false);
@@ -713,6 +768,13 @@ void o2n_rewrite_account(O2nRewriteStats *st, uint32_t i, int kind)
 long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
                       const O2nRewriteOptions *opt, uint32_t *out, size_t cap, size_t *used)
 {
+    if (!used) {
+        return -1;
+    }
+    if (!out && cap) {
+        *used = 0;
+        return -1;
+    }
     Asm a = {out, cap, 0, stub_addr, false};
     uint64_t ret = site_addr + 4;
     long entry = 0;
@@ -762,7 +824,13 @@ void o2n_rewrite_scan(const uint32_t *text, size_t words, const O2nRewriteOption
 void o2n_rewrite_collect(const uint32_t *text, size_t words, const O2nRewriteOptions *opt,
                          O2nRewriteStats *st, O2nCollectSite collect, void *ctx)
 {
+    if (!st) {
+        return;
+    }
     o2n_memset(st, 0, sizeof(*st));
+    if (!text) {
+        return;
+    }
     for (size_t k = 0; k < words; k++) {
         uint32_t i = text[k];
         int kind = o2n_rewrite_classify(i, opt);
@@ -787,9 +855,12 @@ void o2n_rewrite_collect(const uint32_t *text, size_t words, const O2nRewriteOpt
 
 void o2n_rewrite_spin_budget(O2nRewriteStats *st, const O2nRewriteOptions *opt)
 {
-    if (st->cas && opt && opt->spin_entry) {
+    if (st && st->cas && opt && opt->spin_entry) {
         /* Count the additional instructions from the same emitter used
-           for a real CAS. There is one shared counter per module. */
+           for a real CAS. There is one shared counter per module. Keep it
+           reachable from every CAS: a bounded scan near a site cannot
+           rule out indirect or multi-block wait loops. The slow path
+           checks the actual execution before allowing a sleep. */
         const uint32_t cas = 0xc8a07c22u;
         size_t extra = stub_words(cas, O2N_SITE_LSE, true) - stub_words(cas, O2N_SITE_LSE, false);
         st->patch_words += O2N_REWRITE_SPIN_WORDS + st->cas * extra;

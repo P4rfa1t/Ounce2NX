@@ -131,7 +131,7 @@ long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
 /* Writes the counter the CAS stubs of one module call (at most
  * O2N_REWRITE_SPIN_WORDS words) at addr, for opt->spin_entry. Returns its
  * address for opt->spin_count, or 0 if it does not fit. Exposed for tests. */
-#define O2N_REWRITE_SPIN_WORDS 21u
+#define O2N_REWRITE_SPIN_WORDS 25u
 uint64_t o2n_rewrite_spin_count(uint64_t addr, const O2nRewriteOptions *opt, uint32_t *out,
                                 size_t cap, size_t *used);
 

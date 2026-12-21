@@ -10,6 +10,14 @@ static void own_scan_limits(void)
 {
     O2nZeroFeedback f = {0};
     uint64_t queries;
+    const uint64_t bits = UINT64_C(1) << 63;
+    assert(reclaim_skipped(NULL, 1, 0));
+    assert(reclaim_skipped(&bits, 0, 0));
+    assert(reclaim_skipped(&bits, 1, 64));
+    assert(reclaim_skipped(&bits, 1, 63));
+    assert(!reclaim_skipped(&bits, 1, 62));
+    assert(!own_scan_budget(NULL, false, false, false, &queries));
+    assert(!own_scan_budget(&f, false, false, false, NULL));
     assert(own_scan_budget(&f, false, false, false, &queries) == 16384);
     assert(queries == UINT64_MAX);
 
@@ -65,6 +73,11 @@ int main(void)
     assert(!o2n_reclaim_slice_ns(true, false, 128 * mib - 1));
     assert(!o2n_reclaim_slice_ns(true, true, 256 * mib));
     assert(!o2n_reclaim_slice_ns(false, false, 256 * mib));
+    assert(o2n_reclaim_pause_budget(4000000, true, false, false) == 2000000);
+    assert(o2n_reclaim_pause_budget(1500000, true, false, false) == 1500000);
+    assert(o2n_reclaim_pause_budget(8000000, false, false, false) == 8000000);
+    assert(o2n_reclaim_pause_budget(8000000, true, true, false) == 8000000);
+    assert(o2n_reclaim_pause_budget(8000000, true, false, true) == 8000000);
     probe_fixup();
     own_scan_limits();
     puts("reclaim: failed-map top-up and scoped boot probe fixup passed");

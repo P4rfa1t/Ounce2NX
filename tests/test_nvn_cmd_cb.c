@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "o2n/nvn_cmd.h"
+#include "o2n/nvn_ops.h"
 
 typedef struct {
     int cmd_calls;
@@ -64,8 +65,99 @@ static void test_disabled_callbacks_with_spills(void)
     assert(spills_freed == 2 && c.game10 == 0x1234);
 }
 
+static uint64_t read_entry(uint64_t handle, unsigned at)
+{
+    assert(handle);
+    return ((const uint64_t *)(uintptr_t)handle)[at];
+}
+
+static uint64_t finish_tagged(O2nNvnCmd *c)
+{
+    return o2n_nvn_cmd_tag_deferred(c, o2n_nvn_cmd_end(c));
+}
+
+static void test_deferred_lists(void)
+{
+    _Alignas(8) uint64_t cmd[512], ctl[256], tiny_ctl[2];
+    O2nNvnCmd c = {0};
+    o2n_nvn_cmd_init(&c, NULL);
+    o2n_nvn_cmd_add_command(&c, cmd, sizeof(cmd));
+    o2n_nvn_cmd_add_control(&c, ctl, sizeof(ctl));
+
+    o2n_nvn_cmd_begin(&c);
+    assert(o2n_nvn_cmd_put(&c, OP_DRAW, 8));
+    uint64_t plain = finish_tagged(&c);
+    assert(!o2n_nvn_cmd_has_deferred(plain));
+    assert(o2n_nvn_cmd_pieces(plain, 16) == 1);
+
+    o2n_nvn_cmd_begin(&c);
+    assert(o2n_nvn_cmd_call(&c, plain));
+    o2n_nvn_cmd_split(&c);
+    assert(o2n_nvn_cmd_put(&c, OP_DEFER, 32));
+    assert(o2n_nvn_cmd_put(&c, OP_DEFER, 32));
+    assert(o2n_nvn_cmd_put(&c, OP_DRAW, 8));
+    o2n_nvn_cmd_split(&c);
+    assert(o2n_nvn_cmd_put(&c, OP_DEFER, 32));
+    uint64_t deferred = finish_tagged(&c);
+    assert(o2n_nvn_cmd_has_deferred(deferred));
+    assert(o2n_nvn_cmd_pieces(deferred, 16) == 3);
+    assert(read_entry(deferred, 0) >> 62 == O2N_NVN_CTL_LINK);
+
+    o2n_nvn_cmd_begin(&c);
+    assert(o2n_nvn_cmd_call(&c, deferred));
+    uint64_t called = finish_tagged(&c);
+    assert(o2n_nvn_cmd_has_deferred(called));
+
+    o2n_nvn_cmd_begin(&c);
+    assert(o2n_nvn_cmd_call(&c, called));
+    assert(o2n_nvn_cmd_has_deferred(finish_tagged(&c)));
+
+    o2n_nvn_cmd_begin(&c);
+    assert(o2n_nvn_cmd_copy(&c, deferred, OP_DEFER));
+    uint64_t copied = finish_tagged(&c);
+    assert(o2n_nvn_cmd_has_deferred(copied));
+
+    o2n_nvn_cmd_add_control(&c, tiny_ctl, sizeof(tiny_ctl));
+    o2n_nvn_cmd_begin(&c);
+    assert(o2n_nvn_cmd_put(&c, OP_DRAW, 8));
+    assert(o2n_nvn_cmd_put(&c, OP_DEFER, 8));
+    uint64_t tight = finish_tagged(&c);
+    assert(read_entry(tight, 0) >> 62 == O2N_NVN_CTL_PIECE);
+    assert(o2n_nvn_cmd_has_deferred(tight));
+    assert(o2n_nvn_cmd_pieces(tight, 16) == 1);
+    assert(!o2n_nvn_cmd_has_deferred(0));
+    assert(!o2n_nvn_cmd_put(NULL, OP_DRAW, 8));
+
+    uint64_t bad[] = {(uint64_t)O2N_NVN_CTL_PIECE << 62 | 1ull << 44, 0};
+    O2nNvnWalk w;
+    uint8_t window[16];
+    intptr_t delta;
+    o2n_nvn_cmd_walk((uintptr_t)bad, NULL, NULL, &w);
+    assert(w.bad == 1 && w.records == 0);
+    o2n_nvn_cmd_walk_win_inline((uintptr_t)bad, NULL, NULL, window, sizeof(window), &delta, &w);
+    assert(w.bad == 1 && w.records == 0 && delta == 0);
+    assert(o2n_nvn_cmd_pieces((uintptr_t)bad, 8) < 0);
+    uint64_t flat[2] = {1, 1};
+    o2n_nvn_cmd_flatten((uintptr_t)bad, flat, 1);
+    assert(!flat[0] && flat[1] == 1);
+    uint64_t null_tag[] = {UINT64_C(2) << 62 | (uint64_t)(O2N_NVN_DEFER_LINK_TAG + 1) << 44, 0};
+    assert(!o2n_nvn_cmd_has_deferred((uintptr_t)null_tag));
+    o2n_nvn_cmd_walk_win_inline(plain, NULL, NULL, window, 1, NULL, &w);
+    assert(!w.bad && w.records == 1);
+}
+
 int main(void)
 {
+    o2n_nvn_cmd_init(NULL, NULL);
+    o2n_nvn_cmd_fini(NULL);
+    o2n_nvn_cmd_add_command(NULL, NULL, 32);
+    o2n_nvn_cmd_add_control(NULL, NULL, 32);
+    o2n_nvn_cmd_set_callback(NULL, mem_cb);
+    o2n_nvn_cmd_set_callback_data(NULL, NULL);
+    o2n_nvn_cmd_set_callback_enabled(NULL, O2N_NVN_OUT_OF_COMMAND_MEMORY, true);
+    assert(!o2n_nvn_cmd_command_free(NULL));
+    assert(!o2n_nvn_cmd_control_free(NULL));
+    test_deferred_lists();
     O2nNvnCmd c = {0};
     CbState st = {0};
     uint8_t ctl_small[16];
@@ -76,6 +168,10 @@ int main(void)
     o2n_nvn_cmd_set_callback_data(&c, &st);
     o2n_nvn_cmd_add_control(&c, ctl_small, sizeof(ctl_small));
     o2n_nvn_cmd_add_command(&c, cmd_small, sizeof(cmd_small));
+    o2n_nvn_cmd_add_command(&c, NULL, SIZE_MAX);
+    o2n_nvn_cmd_add_control(&c, NULL, SIZE_MAX);
+    assert(o2n_nvn_cmd_command_free(&c) >= 8);
+    assert(o2n_nvn_cmd_control_free(&c) >= 8);
     o2n_nvn_cmd_begin(&c);
 
     /* Turn off command-memory callback only: oversized record must drop without calling mem_cb. */

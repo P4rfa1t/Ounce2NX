@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+from _c_sanitizers import can_link_sanitizer
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -17,10 +19,12 @@ def body(text, head):
 class CodeBlocks(unittest.TestCase):
     @unittest.skipUnless(shutil.which('cc'), 'host C compiler required')
     def test_policy(self):
+        flag = '-fsanitize=address,undefined'
+        sanitizer_flags = [flag] if can_link_sanitizer('cc', flag) else []
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / 'codeblk'
             subprocess.run(['cc', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
-                            '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                            *sanitizer_flags, '-fno-omit-frame-pointer',
                             '-I', str(ROOT / 'include'), str(ROOT / 'tests/codeblk.c'),
                             '-o', str(binary)], check=True)
             r = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)

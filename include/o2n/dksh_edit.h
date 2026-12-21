@@ -25,3 +25,7 @@
  * false, with nothing changed, unless the module holds one pixel shader
  * that writes depth exactly as uam builds one. */
 bool o2n_dksh_drop_depth(uint8_t *ctl, uint32_t ctl_size, uint8_t *code, uint32_t code_size);
+
+/* True for a graphics module that may write through an image or a global
+ * address. Unrecognized DKSH layouts keep the conservative writeback. */
+bool o2n_dksh_graphics_may_store(const uint8_t *module, uint32_t size);

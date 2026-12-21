@@ -62,6 +62,7 @@ typedef struct {
     uint16_t spill_ctl : 1;  /* current control memory is a spill block */
     uint16_t cb_off : 2;     /* bit (1 << event): game disabled this callback */
     uint16_t spill_used : 9;
+    uint16_t has_deferred : 1;
     uint16_t cb_depth;      /* 0x06 inside the game's memory callback */
     uint8_t *cur;        /* 0x08 write position in the current command memory */
     uint64_t game10;     /* 0x10 left to the game: SDK code inlined into games writes here
@@ -193,6 +194,12 @@ void o2n_nvn_cmd_add_control(O2nNvnCmd *c, void *mem, size_t size);
 void o2n_nvn_cmd_begin(O2nNvnCmd *c);
 /* The handle, or 0 when there was no control memory for the end entry. */
 uint64_t o2n_nvn_cmd_end(O2nNvnCmd *c);
+
+/* Optional deferred flag in a leading control link. An untagged list
+   must be checked normally. No extra piece pointers are stored. */
+#define O2N_NVN_DEFER_LINK_TAG 0x2a300u
+uint64_t o2n_nvn_cmd_tag_deferred(O2nNvnCmd *c, uint64_t handle);
+bool o2n_nvn_cmd_has_deferred(uint64_t handle);
 /* Room for a record of op with payload bytes; returns the payload (8-byte
    aligned) or NULL (not recording, or no memory: counted in drops). */
 void *o2n_nvn_cmd_put(O2nNvnCmd *c, uint32_t op, uint32_t payload);
@@ -205,9 +212,7 @@ bool o2n_nvn_cmd_call(O2nNvnCmd *c, uint64_t handle);
    this recording's command memory (its own memory may be reused after).
    A run of head_op records starts a new piece, as o2n_nvn_cmd_split. */
 bool o2n_nvn_cmd_copy(O2nNvnCmd *c, uint64_t handle, uint32_t head_op);
-/* The next record starts a new piece. The submit finds records that must
-   be read then (deferred binds) by the first record of each piece, without
-   walking the others. */
+/* The next record starts a new piece. */
 void o2n_nvn_cmd_split(O2nNvnCmd *c);
 /* Bytes left in the current command and control memory. */
 size_t o2n_nvn_cmd_command_free(const O2nNvnCmd *c);
@@ -264,6 +269,11 @@ o2n_nvn_cmd_walk_inline(uint64_t handle, O2nNvnRecFn fn, void *ctx, O2nNvnWalk *
         }
         uint64_t kind = v >> 62;
         const uint8_t *addr = (const uint8_t *)(uintptr_t)((v & O2N_NVN_CTL_ADDR_MASK) << 3);
+        if (!addr) {
+            w.bad = 1;
+            w.bad_at = (uint64_t)(uintptr_t)e;
+            break;
+        }
         if (kind == O2N_NVN_CTL_LINK) {
             w.links++;
             e = (const uint64_t *)addr;
@@ -318,6 +328,13 @@ static inline __attribute__((always_inline)) void
 o2n_nvn_cmd_walk_win_inline(uint64_t handle, O2nNvnRecFn fn, void *ctx, uint8_t *win,
                             size_t winsize, intptr_t *delta, O2nNvnWalk *out)
 {
+    intptr_t ignored;
+    if (!delta) {
+        delta = &ignored;
+    }
+    if (winsize < 8 || (winsize & 7)) {
+        win = NULL;
+    }
     O2nNvnWalk w = {0};
     const uint64_t *e = (const uint64_t *)(uintptr_t)handle;
     uint32_t steps = 0;
@@ -333,6 +350,11 @@ o2n_nvn_cmd_walk_win_inline(uint64_t handle, O2nNvnRecFn fn, void *ctx, uint8_t 
         }
         uint64_t kind = v >> 62;
         const uint8_t *addr = (const uint8_t *)(uintptr_t)((v & O2N_NVN_CTL_ADDR_MASK) << 3);
+        if (!addr) {
+            w.bad = 1;
+            w.bad_at = (uint64_t)(uintptr_t)e;
+            break;
+        }
         if (kind == O2N_NVN_CTL_LINK) {
             w.links++;
             e = (const uint64_t *)addr;

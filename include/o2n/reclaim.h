@@ -19,7 +19,8 @@
 #include "o2n/commit.h"
 /* Configure once before starting the game. */
 void o2n_reclaim_audit_enable(bool enabled, bool hold);
-void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below, uint32_t piece_kib);
+void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below, uint32_t piece_kib,
+                           uint32_t layout, bool warm);
 uint64_t o2n_reclaim_card_space(uint64_t count);
 void o2n_reclaim_card_start(void);
 void o2n_reclaim_card_stop(void);
@@ -125,6 +126,16 @@ static inline uint64_t o2n_reclaim_slice_ns(bool failed, bool service, uint64_t 
     return failed && !service && available >= (128ull << 20) ? 16000000ull : 0;
 }
 
+/* Regular supervisor pauses share the budget with their setup. A single
+   protect/scan/unmap operation must still finish before threads resume. */
+#define O2N_RECLAIM_BG_PAUSE_NS 2000000ull
+static inline uint64_t o2n_reclaim_pause_budget(uint64_t requested, bool background,
+                                               bool failed, bool service)
+{
+    return background && !failed && !service && requested > O2N_RECLAIM_BG_PAUSE_NS
+               ? O2N_RECLAIM_BG_PAUSE_NS : requested;
+}
+
 /* A failed allocation can use zeroed finalized data after a complete zero-page scan
    even when that scan found some, but fewer than the target bytes. */
 static inline bool o2n_reclaim_kept_needed(bool failed, bool stopped, uint64_t got,
@@ -162,7 +173,7 @@ static inline bool o2n_gpu_cold_allowed(uint64_t size, uint32_t idle, int live,
     return size >= (32ull << 20) && idle >= 300 && live == 0 && !writable && fenced;
 }
 
-void o2n_reclaim_pack_early(bool enabled);
+void o2n_reclaim_pack_setup(bool early, uint32_t burst_mode);
 
 /* Opt-in loading bursts may consume the slab reserve before a new page
    reaches normal age. Still require two stable samples and all pin checks. */

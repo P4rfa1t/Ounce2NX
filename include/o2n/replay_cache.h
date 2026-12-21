@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "o2n/nvn_ops.h"
+#include "o2n/nvn_pack.h"
 
 /* Time one occurrence per group of 16 for each opcode. Vary the position
    to avoid always measuring the same binding in a repeating sequence.
@@ -23,7 +24,6 @@ static inline bool o2n_copy_state(uint32_t op)
 static inline bool o2n_bind_boundary(uint32_t op)
 {
     switch (op) {
-    case OP_PROGRAM:
     case OP_TEX_POOL:
     case OP_SAMP_POOL:
     case OP_DISPATCH:
@@ -50,13 +50,49 @@ static inline bool o2n_bind_same(uint64_t addr, uint32_t size, uint64_t prev, ui
     return addr == prev && size == prev_size;
 }
 
+/* Pending vertex binds can be replaced, even by the last emitted extent.
+   An invalid hardware slot must be sent before it can be compared again. */
+static inline bool o2n_vbuf_bind_needed(uint32_t valid, uint32_t bit, uint64_t addr,
+                                         uint32_t size, uint64_t sent, uint32_t sent_size)
+{
+    return !(valid & bit) || !o2n_bind_same(addr, size, sent, sent_size);
+}
+
+/* One producer's internal semaphore, acquired earlier in this consumer's
+   command stream. The monotonically published signal serial prevents a
+   wrapped semaphore value or a recycled queue from certifying newer work. */
+typedef struct {
+    uintptr_t semaphore;
+    uint64_t serial;
+    uint32_t epoch, value;
+} O2nFenceAcquire;
+
+static inline bool o2n_fence_acquired(const O2nFenceAcquire *a, O2nFenceAcquire want)
+{
+    return a && want.semaphore && want.serial && a->semaphore == want.semaphore &&
+           a->epoch == want.epoch && a->serial >= want.serial &&
+           (int32_t)(a->value - want.value) >= 0;
+}
+
 typedef struct {
     uint32_t ubo, sbuf, tex, img;
 } O2nBindMasks;
 
 static inline void o2n_bind_forget(O2nBindMasks *m)
 {
-    *m = (O2nBindMasks){0};
+    if (m) {
+        *m = (O2nBindMasks){0};
+    }
+}
+
+/* Changing a descriptor set or invalidating caches does not change the
+   graphics constant/storage buffer register bindings. Revalidate extents
+   on the next draw, but retain their emitted values for comparison. */
+static inline void o2n_bind_forget_descriptors(O2nBindMasks *m)
+{
+    if (m) {
+        m->tex = m->img = 0;
+    }
 }
 
 typedef struct {
@@ -68,6 +104,9 @@ typedef struct {
 static inline void o2n_rt_count(O2nRtStats *s, bool empty, bool prev_empty, bool attachmentless,
                                 bool fold, bool gs, bool hidden, bool capture, bool eligible)
 {
+    if (!s) {
+        return;
+    }
     s->empty += empty;
     s->prev_empty += prev_empty;
     s->attachmentless += attachmentless;
@@ -100,7 +139,7 @@ typedef void (*O2nRtEmit)(void *, uint32_t, const void *, uint32_t);
 
 static inline void o2n_rt_flush(O2nPendingRt *pending, O2nRtEmit emit, void *ctx)
 {
-    if (pending->record) {
+    if (pending && emit && pending->record) {
         O2nPendingRt prev = *pending;
         *pending = (O2nPendingRt){0};
         emit(ctx, OP_RENDER_TARGETS, prev.record, prev.size);
@@ -112,8 +151,11 @@ static inline void o2n_rt_step(O2nPendingRt *pending, uint32_t op, const void *r
                                uint32_t size, bool defer, uint64_t *skipped,
                                O2nRtEmit emit, void *ctx)
 {
-    if (op == OP_RENDER_TARGETS && defer) {
-        if (pending->record) {
+    if (!emit) {
+        return;
+    }
+    if (pending && record && op == OP_RENDER_TARGETS && defer) {
+        if (pending->record && skipped) {
             (*skipped)++;
         }
         *pending = (O2nPendingRt){record, size};
@@ -121,4 +163,11 @@ static inline void o2n_rt_step(O2nPendingRt *pending, uint32_t op, const void *r
     }
     o2n_rt_flush(pending, emit, ctx);
     emit(ctx, op, record, size);
+}
+
+/* RecWords starts with a count and a reserved word. Some records pack
+   two words per item, such as vertex stream descriptors. */
+static inline bool o2n_replay_words_fit(uint32_t size, uint32_t count, uint32_t stride)
+{
+    return size >= 8 && stride && count <= (size - 8) / stride;
 }

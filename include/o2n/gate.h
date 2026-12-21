@@ -158,10 +158,14 @@ typedef struct {
 extern O2nGateConfig g_o2n_gate;
 extern O2nStopInfo g_o2n_stop;
 
-/* Counters, for the periodic status line. */
+/* SVC counters for diagnostics. Each shard is sampled independently.
+   An SVC number outside [0, O2N_GATE_SVC_COUNT) reads as zero. */
+#define O2N_GATE_SVC_COUNT 0x100u
+uint64_t o2n_gate_svc_calls_total(void);
+uint64_t o2n_gate_svc_by_num_total(uint32_t n);
+
+/* Other counters, for the periodic status line. */
 typedef struct {
-    uint64_t svc_calls;
-    uint64_t svc_by_num[0x100];
     uint64_t threads_created;
     uint64_t fast_lock, fast_unlock, fast_wait, fast_signal;
     /* The lock spin (game.ini lock_spin, o2n/lockspin.h): the lock waits it

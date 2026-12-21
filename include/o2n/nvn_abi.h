@@ -249,12 +249,11 @@ static_assert(offsetof(NvnBuf, dev) == 0x08 && offsetof(NvnBuf, pool) == 0x10 &&
 static_assert(sizeof(NvnBuf) == 48, "NVNbuffer");
 
 /* Texture and sampler pools: descriptor memory in a memory pool. */
-#define NVN_DPOOL_MAGIC NVN_MAGIC('O', 'D', 'P', 'L')
 typedef struct {
     const NvnPool *pool;
     int64_t off;
     int32_t n;
-    uint32_t magic;
+    uint32_t pool_serial; /* zero after finalize */
 } NvnDescPool;
 static_assert(sizeof(NvnDescPool) <= 24, "NVNtexturePool / NVNsamplerPool");
 
@@ -326,6 +325,7 @@ typedef struct NvnTex {
        its first size; 0 when it is not smaller (nvnTextureInitialize). */
     uint16_t full_w, full_h;
     uint8_t reserved2[2];
+    uint32_t generation;
 } NvnTex;
 static_assert(sizeof(NvnTex) <= 0x80, "NVNtexture");
 
@@ -379,6 +379,7 @@ typedef struct {
     uint32_t slot; /* 1-based index into the program table (0: no shaders set) */
     uint32_t nstage;
     uint32_t reserved;
+    uint64_t identity;
 } NvnProg;
 static_assert(sizeof(NvnProg) <= 112, "NVNprogram");
 

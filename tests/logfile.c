@@ -19,6 +19,7 @@
 #define TEST_DEVICE "sdmc:"
 #endif
 #define TEST_LOG TEST_DEVICE "/last.log"
+#define SAVED_LOG TEST_DEVICE "/saved.log"
 
 #include "o2n/boot.h"
 #include "o2n/cardq.h"
@@ -60,12 +61,17 @@ void fsSetPriority(FsPriority p)
 /* The pack store's session: a file in memory. */
 static char g_own[1 << 22];
 static s64 g_own_size;
-static int g_own_writes, g_own_flushes, g_own_opens;
+static int g_own_writes, g_own_flushes, g_own_opens, g_own_closes;
 static bool g_own_refuses;
+static bool g_block_fallback;
+static bool g_fail_write, g_fail_flush, g_fail_size;
 Result fsFsOpenFile(FsFileSystem *fs, const char *path, u32 mode, FsFile *out)
 {
     CHECK(fs && !strcmp(path, "/last.log") && mode == (FsOpenMode_Write | FsOpenMode_Append));
     if (g_own_refuses) {
+        if (g_block_fallback) {
+            CHECK(rename(TEST_LOG, SAVED_LOG) == 0 && mkdir(TEST_LOG, 0777) == 0);
+        }
         return 0x202;
     }
     g_own_opens++;
@@ -79,6 +85,9 @@ Result fsFsOpenFile(FsFileSystem *fs, const char *path, u32 mode, FsFile *out)
 Result fsFileGetSize(FsFile *f, s64 *out)
 {
     CHECK(f->s.session == 9);
+    if (g_fail_size) {
+        return 0x203;
+    }
     *out = g_own_size;
     return 0;
 }
@@ -87,6 +96,9 @@ Result fsFileWrite(FsFile *f, s64 off, const void *buf, u64 size, u32 option)
     CHECK(f->s.session == 9 && option == FsWriteOption_None && off == g_own_size);
     CHECK(g_prio == FsPriority_Low && g_o2n_cardq.file_writing);
     CHECK((u64)off + size <= sizeof(g_own));
+    if (g_fail_write) {
+        return 0x204;
+    }
     memcpy(g_own + off, buf, size);
     g_own_size += (s64)size;
     g_own_writes++;
@@ -94,13 +106,17 @@ Result fsFileWrite(FsFile *f, s64 off, const void *buf, u64 size, u32 option)
 }
 Result fsFileFlush(FsFile *f)
 {
-    CHECK(f->s.session == 9 && g_prio == FsPriority_Low);
+    CHECK(f->s.session == 9 && g_prio == FsPriority_Low && g_o2n_cardq.file_writing);
+    if (g_fail_flush) {
+        return 0x205;
+    }
     g_own_flushes++;
     return 0;
 }
 void fsFileClose(FsFile *f)
 {
     CHECK(f->s.session == 9);
+    g_own_closes++;
 }
 
 /* The ring: lines the test queued, handed out by o2n_log_drain. */
@@ -149,11 +165,21 @@ static long file_size(void)
 }
 
 static int g_mirrored;
+static bool g_flush_during_drain;
+static bool g_close_during_drain;
 static void mirror(const char *line, size_t len)
 {
     (void)line;
     (void)len;
     g_mirrored++;
+    if (g_flush_during_drain) {
+        g_flush_during_drain = false;
+        CHECK(!o2n_logfile_flush_now());
+    }
+    if (g_close_during_drain) {
+        g_close_during_drain = false;
+        CHECK(!o2n_logfile_close() && g_own_closes == 0);
+    }
 }
 
 /* Lines n0 to n1 - 1 appear in order in text, each once and whole. */
@@ -195,6 +221,13 @@ int main(int argc, char **argv)
 {
     CHECK(argc == 2 && chdir(argv[1]) == 0);
     CHECK(mkdir(TEST_DEVICE, 0777) == 0);
+    CHECK(!o2n_logfile_open(NULL) && !o2n_logfile_open(""));
+    CHECK(!o2n_logfile_move(NULL) && !o2n_logfile_flush_now());
+    CHECK(!o2n_write_all(-1, "x", 1) && !o2n_write_all(0, NULL, 1));
+    CHECK(o2n_logfile_close());
+    CHECK(!o2n_summary_read(NULL, 1));
+    o2n_summary_write(NULL);
+    o2n_logfile_stats(NULL);
     CHECK(o2n_logfile_open(TEST_LOG));
     o2n_logfile_set_mirror(mirror);
     O2nLogFileStats st;
@@ -239,7 +272,7 @@ int main(int argc, char **argv)
 
     /* A forced pump (a stop, a crash): everything written and flushed. */
     put(4020, 4030);
-    o2n_logfile_pump();
+    CHECK(o2n_logfile_flush_now());
     lines_in(g_text, read_all(), 0, 4030);
     o2n_logfile_stats(&st);
     const uint64_t syncs = st.syncs;
@@ -258,8 +291,9 @@ int main(int argc, char **argv)
     const long before = file_size();
     static FsFileSystem own = {{9, 1}};
     put(4031, 4040);
+    CHECK(!o2n_logfile_move(NULL) && g_own_opens == 0);
     CHECK(o2n_logfile_move(&own) && g_own_opens == 1);
-    CHECK(g_own_size >= before && strstr(g_said, "pack store's fsp-srv session"));
+    CHECK(g_own_size >= before && strstr(g_said, "using the SD write session"));
     lines_in(g_own, (size_t)g_own_size, 0, 4040);
     put(4040, 4100);
     wait_ms(2000);
@@ -267,17 +301,98 @@ int main(int argc, char **argv)
     o2n_logfile_pump();
     CHECK(g_own_flushes >= 1);
     lines_in(g_own, (size_t)g_own_size, 0, 4100);
-    o2n_logfile_close();
+
+    /* A force request raised mid-drain is serviced on the next snapshot. */
+    g_flush_during_drain = true;
+    put(4100, 4101);
+    CHECK(!o2n_logfile_tick());
+    put(4101, 4102);
+    CHECK(o2n_logfile_tick());
+    lines_in(g_own, (size_t)g_own_size, 4099, 4102);
+
+    /* Retry the same bytes after a failed write, and only flush after a failed sync. */
+    put(4102, 4110);
+    g_fail_write = true;
+    int writes = g_own_writes, flushes = g_own_flushes;
+    const uint32_t errors = o2n_logfile_errors();
+    CHECK(!o2n_logfile_flush_now() && g_own_writes == writes && g_own_flushes == flushes);
+    g_fail_write = false;
+    g_fail_flush = true;
+    CHECK(!o2n_logfile_flush_now() && g_own_writes == writes + 1 && g_own_flushes == flushes);
+    g_fail_flush = false;
+    CHECK(o2n_logfile_flush_now() && g_own_writes == writes + 1 && g_own_flushes == flushes + 1);
+    CHECK(o2n_logfile_errors() == errors + 2);
+    lines_in(g_own, (size_t)g_own_size, 4102, 4110);
+    g_close_during_drain = true;
+    put(4110, 4111);
+    o2n_logfile_flush();
+    CHECK(!g_close_during_drain && g_own_closes == 0);
+    put(4111, 4112);
+    CHECK(o2n_logfile_close() && g_own_closes == 1);
+    lines_in(g_own, (size_t)g_own_size, 4110, 4112);
+    CHECK(o2n_logfile_close() && g_own_closes == 1);
+
+    /* Failure as the buffer fills leaves later lines in the ring. Repeated
+       failures must not advance it, and recovery appends every line once. */
+    CHECK(o2n_logfile_open(TEST_LOG));
+    CHECK(o2n_logfile_move(&own));
+    CHECK(o2n_logfile_flush_now());
+    const s64 before_failure = g_own_size;
+    put(4200, 6800);
+    g_fail_write = true;
+    CHECK(!o2n_logfile_flush_now() && g_qtaken < g_qn && g_own_size == before_failure);
+    const size_t after_failure = g_qtaken;
+    const uint32_t write_errors = o2n_logfile_errors();
+    (void)o2n_logfile_tick();
+    CHECK(g_qtaken == after_failure && g_own_size == before_failure);
+    CHECK(o2n_logfile_errors() == write_errors + 1);
+    g_fail_write = false;
+    CHECK(o2n_logfile_flush_now() && g_qtaken == g_qn);
+    lines_in(g_own + before_failure, (size_t)(g_own_size - before_failure), 4200, 6800);
+    const s64 line_bytes = (s64)strlen(g_q[(g_qn - 1) % 4096]) + 1;
+    CHECK(g_own_size - before_failure == (6800 - 4200) * line_bytes);
+
+    /* Closing releases the session even when the last bytes cannot be synced. */
+    put(6800, 6801);
+    g_fail_flush = true;
+    const uint32_t before_close_errors = o2n_logfile_errors();
+    CHECK(o2n_logfile_close() && g_own_closes == 2);
+    CHECK(o2n_logfile_errors() > before_close_errors && !o2n_logfile_flush_now());
+    g_fail_flush = false;
 
     /* A session that refuses: the log stays on fsdev, appended. */
     CHECK(o2n_logfile_open(TEST_LOG));
     g_own_refuses = true;
     put(5000, 5010);
     CHECK(!o2n_logfile_move(&own) && strstr(g_said, "not moved"));
+    g_own_refuses = false;
+    g_fail_size = true;
+    CHECK(!o2n_logfile_move(&own) && strstr(g_said, "not moved"));
     put(5010, 5020);
     o2n_logfile_pump();
     lines_in(g_text, read_all(), 5000, 5020);
-    o2n_logfile_close();
+    CHECK(o2n_logfile_close());
+
+    /* Both opens fail. Keep the ring and retry in append mode when fsdev
+       comes back, even if the independent session is already gone. */
+    CHECK(o2n_logfile_open(TEST_LOG));
+    put(5020, 5030);
+    g_own_refuses = g_block_fallback = true;
+    CHECK(!o2n_logfile_move(&own) && strstr(g_said, "fsdev unavailable"));
+    const uint32_t unavailable_errors = o2n_logfile_errors();
+    const size_t unavailable_taken = g_qtaken;
+    put(5030, 5040);
+    CHECK(!o2n_logfile_flush_now() && !o2n_logfile_tick());
+    CHECK(o2n_logfile_errors() == unavailable_errors && g_qtaken == unavailable_taken);
+    wait_ms(1000);
+    CHECK(!o2n_logfile_tick() && o2n_logfile_errors() == unavailable_errors + 1);
+    CHECK(rmdir(TEST_LOG) == 0 && rename(SAVED_LOG, TEST_LOG) == 0);
+    wait_ms(999);
+    CHECK(!o2n_logfile_flush_now() && g_qtaken == unavailable_taken);
+    wait_ms(1);
+    CHECK(o2n_logfile_flush_now() && g_qtaken == g_qn);
+    lines_in(g_text, read_all(), 5020, 5040);
+    CHECK(o2n_logfile_close());
     printf("logfile: ok\n");
     return 0;
 }

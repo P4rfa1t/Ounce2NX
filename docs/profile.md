@@ -124,6 +124,9 @@ new title needed). A key `sdftp.py` does not know stops the write, so none
 is left out:
 
 - memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`;
+- `hide_dlc_settings = on | off` (default `off`) hides the DLC switches in
+  Settings. Version selection remains available when multiple versions are
+  switchable. This leaves installed DLC and its enabled state unchanged.
 - settings defaults: `performance_profile`, `render`, `dynamic_floor` and
   `texture_size = full | 2048 | 1024 | 512 | 256`. Dynamic resolution and the
   FPS limit have runtime defaults and can be set in the player's
@@ -206,6 +209,11 @@ unpin trampoline. The log reports startup or fallback. Physical-memory
 compression keeps its independent store, compaction below 48 MiB and
 optional SD spill (`memory_pack_card_mib`, default 0, threshold
 `memory_pack_card_below`, default 128 MiB).
+
+With SD spill enabled, Diagnostics flushes and reads back each spill to
+verify its compressed bytes. Normal runs batch flushes, check the
+compressed CRC on read, and check the decoded contents before restoring
+the page.
 
 With `memory = lazy`, `memory_budget` and `memory_budget_shadow` each accept
 `0` (default, disabled) or 512–16384 MiB. Once the game has mapped 256 MiB

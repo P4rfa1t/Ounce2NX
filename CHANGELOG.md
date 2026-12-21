@@ -3,6 +3,67 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## 0.1.6.3-r2
+
+### New
+
+- SD swap can use a sequential log layout (`cardlog`) with configurable
+  read granularity, read-ahead and warm-page ordering.
+- `memory_pack_burst = auto` adapts packing bursts to compression,
+  recent refaults and SD read time. Fire Emblem: Fortune's Weave and
+  Persona 3 Reload enable it by default.
+- Persona 3 Reload: `@sfilter:fast` shares depth samples and weights
+  between the projected shadow and transmission filters. The v262144
+  profile also offers an optional 64-pixel dynamic shadow cap.
+
+### Improved
+
+- NVN classifies potential image and global-memory writes once when it
+  loads a Maxwell shader (`dksh_edit.c`). Read-only SSBOs and attachmentless
+  draws without stores no longer trigger unnecessary `img_barrier` waits.
+- NVN batches eligible 2D `Tex2Tex` copies across scissor and depth-range
+  changes. Copy-engine-only runs can skip the full exit wait, and depth copies
+  and 2D batches can reuse synchronization already covered by `copy_barrier`.
+- NVN defers and deduplicates `rt_bind`. During `OP_WAIT` and `OP_FENCE`
+  replay, producer prefixes flush early and consumers skip redundant
+  cross-queue waits when completion or a prior acquire covers the signal.
+- NVN throttles Queue 2 `oq_end()` probes, breaks down time spent outside
+  draws, and reports cross-queue waits by producer and consumer.
+- NVN reduces CPU replay work for direct and indexed draws, uniform
+  buffers, program and vertex buffer binds, and caches recent mapping
+  lookups in `o2n_spanset_find_span`.
+- Shortened the emulated compare-and-swap and tick-scaling stubs. SVC
+  diagnostics use sharded counters to reduce contention.
+- SD swap batches dirty-slot flushes and merges duplicate demand reads
+  ahead of prefetches. Runtime logging batches SD writes and syncs
+  (`logflush`) and uses a dedicated session when available. Regular
+  reclaim limits peer pauses to 2 ms slices.
+- Fire Emblem: Fortune's Weave: optimized Queue 2 async compute shaders
+  for diffuse and specular IBL, spherical occlusion masks, cubemap
+  relighting and the auto-exposure histogram under `@ibl:full`,
+  `@ibl:fast` and `@spcf:ultra`.
+- Fire Emblem: Fortune's Weave: added an `@ao:off` stub and optimized
+  `@gbuf:fast` G-buffer and vertex passes and `@spcf:ultra` forward and
+  full-screen deferred lighting hotspots. The new replacements use no
+  scratch memory, including the Queue 2 compute shaders.
+- Persona 3 Reload: enabled `gpu_cold = on` and expanded `@reflect:lite`,
+  `@gbuffer:fast` and `@contact:off` hotspot coverage. The updated
+  shaders and the new `@sfilter:fast` replacements use no scratch memory.
+- Settings localizes option groups, labels and notes for Fire Emblem:
+  Fortune's Weave and Persona 3 Reload in English and Simplified Chinese.
+  Persona 3 Reload hides its DLC switches.
+- Shader builds account for translation options and program links in
+  incremental work and validate shader headers and translator job inputs.
+
+### Fixed
+
+- Added null and bounds checks across runtime, NVN, memory management
+  and Settings. NVN validates replay records, checks texture generations
+  before reusing slots, and keeps borrowed service arguments alive until
+  timed-out requests finish.
+- Persona 3 Reload (v262144): hardened render-list growth by checking
+  both resize paths and recomputing reserve counts from worker headers.
+
 ## 0.1.6.3-r1
 
 ### New

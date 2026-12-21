@@ -4,3 +4,29 @@
 be7b41f4b15661d2 128
 # Ultra forward lighting, zero scratch with the scheduled GLSL.
 d3f1504ca8b93890 64
+# Global forward replacements use 36-89 GPRs without caps or scratch.
+# 78705beae9eab308: 80 GPRs, 24 warps, zero scratch, uncapped.
+# b4f373eb561cb373: 84 GPRs, 20 warps, zero scratch, uncapped.
+# A cap of 80 on the latter still spills.
+# The new close-up variants 7fc61c49fa15b302 and 5d249c0252d5d691
+# also spill at 80. The dielectric variant 81169d92a0ac7f37 uses 70 GPRs.
+# Ultra deferred lighting: shared cascade projection, 1909 instructions,
+# 93 GPRs, 20 register-limited warps, zero scratch.
+a7feff117c9cdd5a 112
+# Four-layer depth deinterleave: 13 GPRs, 62 instructions, zero scratch.
+c283b5dd97822fe2 24
+# Fast two-sided G-buffer: 20 GPRs, 64 warps, zero scratch.
+bac09c1dc7901d0f 24
+# Fast two-sided cutout: 20 GPRs, 105 instructions, zero scratch.
+022819457eb526bf 20
+# Dithered cutout G-buffer: 131 instructions, 20 GPRs, zero scratch.
+21e36dd2890213f5 24
+# Vertex scheduling preserves all normal, tangent and motion exports.
+910472880e965eb3 26
+92c8ebc4304bbc06 32
+# Cubemap relighting: 33 -> 29 GPRs after scheduling, 48 -> 64 warps.
+# A cap of 32 on the original module spills; on the replacement it does not.
+b9f2dc1e535a5ba7 32
+# IBL, spherical mask and exposure compute modules already fit within
+# 32 GPRs uncapped. The 2048 B/warp compute CRS reservation is fixed by uam;
+# local memory is zero. Lower caps can introduce real spill traffic.

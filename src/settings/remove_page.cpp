@@ -25,7 +25,8 @@ namespace
 std::string partName(unsigned part)
 {
     const std::string names[] = {
-        tr("o2n/remove/part_data"), tr("o2n/remove/part_code"), tr("o2n/remove/part_pack"),
+        tr("o2n/remove/part_data"), tr("o2n/remove/part_versions"), tr("o2n/remove/part_dlc"),
+        tr("o2n/remove/part_code"), tr("o2n/remove/part_pack"),
         tr("o2n/remove/part_fix"), tr("o2n/remove/part_movies"), tr("o2n/remove/part_logs"),
         tr("o2n/remove/part_settings"), tr("o2n/remove/part_title"),
     };
@@ -34,7 +35,7 @@ std::string partName(unsigned part)
 
 std::string titleOf(const Game& g)
 {
-    if (!g.hasInfo) {
+    if (!g.hasInfo || !g.info) {
         return "";
     }
     char t[O2N_NAME_MAX];
@@ -188,7 +189,7 @@ class RemovePage : public Page
                     });
                 } else if (part == O2N_RM_DLC) {
                     uint64_t id = items.dlc[k];
-                    dlcLabels[id] = "DLC " + std::to_string(o2n_dlc_index(id));
+                    dlcLabels[id] = trf("o2n/game/dlc_item", o2n_dlc_index(id));
                     addItemRow(dlcLabels[id], names(plan), [this, id](bool on) {
                         on ? (void)dlcs.insert(id) : (void)dlcs.erase(id);
                     });
@@ -223,7 +224,7 @@ class RemovePage : public Page
 
     void addRow(unsigned part, const std::vector<std::string>& names)
     {
-        addItemRow(o2n_remove_title(part), names, [this, part](bool on) {
+        addItemRow(partName(part), names, [this, part](bool on) {
             parts = on ? parts | O2N_RM_BIT(part) : parts & ~O2N_RM_BIT(part);
         });
     }
@@ -265,7 +266,7 @@ class RemovePage : public Page
                     names.push_back(dlcLabels[d]);
                 }
             } else if (parts & O2N_RM_BIT(part)) {
-                names.push_back(o2n_remove_title(part));
+                names.push_back(partName(part));
             }
         }
         // Seven lines at most: the dialog holds about ten below a long game
@@ -276,7 +277,7 @@ class RemovePage : public Page
             list += "\n" + names[k];
         }
         if (shown < names.size()) {
-            list += "\nand " + std::to_string(names.size() - shown) + " more";
+            list += "\n" + trf("o2n/remove/remaining", names.size() - shown);
         }
         // Each version and each DLC by name, even when every row is ticked:
         // the rows list O2N_RM_ITEM_MAX at most, and the card may hold more.
@@ -297,7 +298,7 @@ class RemovePage : public Page
         }
         int at = index;
         float y = tabY;
-        confirm("Remove from " + g.displayName() + "?\n" + list, "Remove",
+        confirm(trf("o2n/remove/confirm_msg", g.displayName(), list), tr("o2n/remove/confirm_btn"),
                 [at, all, only, y] { removeParts(at, all, only, y); }, true);
     }
 

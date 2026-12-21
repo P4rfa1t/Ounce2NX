@@ -28,7 +28,16 @@ int g_appGame = -1;
 
 std::string Game::displayName() const
 {
-    return hasInfo && info->name[0] ? std::string(info->name) : folder;
+    if (!hasInfo || !info) {
+        return folder;
+    }
+    std::string name = simplifiedChinese() && info->name_zh_hans[0] ? info->name_zh_hans : info->name;
+    // Older game.ini files can contain the Windows-safe modifier colon (U+A789).
+    constexpr std::string_view colon = u8"\uA789";
+    for (size_t i = 0; (i = name.find(colon, i)) != std::string::npos; ++i) {
+        name.replace(i, colon.size(), ":");
+    }
+    return name.empty() ? folder : name;
 }
 
 std::string Game::dir() const

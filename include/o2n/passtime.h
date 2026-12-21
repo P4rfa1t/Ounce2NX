@@ -183,6 +183,9 @@ enum {
 static inline uint64_t o2n_pt_scene_ticks(const uint64_t *ts, const uint8_t *kind,
                                           const uint8_t *from, uint32_t n)
 {
+    if (!ts || !kind || !from) {
+        return 0;
+    }
     uint64_t ticks = 0;
     for (uint32_t i = 1; i < n; i++) {
         if (from[i] == O2N_PT_FROM_SCENE && kind[i] == O2N_PT_SUBMIT_START &&
@@ -197,12 +200,13 @@ static inline uint64_t o2n_pt_scene_ticks(const uint64_t *ts, const uint8_t *kin
    timestamps (ts, kind, n as for o2n_pt_charge; from[k] an O2N_PT_FROM_*
    for each start): gaps before an early list's start add to *split (and
    to *split_unshown too in a frame not shown), gaps before a game submit's
-   start to *submit; a gap before a resumed list adds to neither. A gap
+   start to *submit; a gap before a resumed list adds to *resume. A gap
    counts only between two written timestamps in order. *first is the
    frame's first written submit start (0: none). The gaps also hold what
    the GPU ran outside these timed submits. */
 void o2n_pt_gaps(const uint64_t *ts, const uint8_t *kind, const uint8_t *from, uint32_t n,
-                 uint64_t *split, uint64_t *split_unshown, uint64_t *submit, uint64_t *first);
+                 uint64_t *split, uint64_t *split_unshown, uint64_t *submit, uint64_t *resume,
+                 uint64_t *first);
 
 /* Entries with ticks since the last report, most ticks first: up to max of
    them in order[]; returns how many. */
@@ -211,19 +215,93 @@ uint32_t o2n_pt_order(const O2nPassTable *t, uint16_t *order, uint32_t max);
 /* Clears the counts since the last report (the shapes stay). */
 void o2n_pt_reset(O2nPassTable *t);
 
+/* Game barrier order and invalidation are independent. These values match
+   deko3d's wire to the command recorder, checked by the runtime. */
+typedef enum {
+    O2N_BARRIER_NONE, O2N_BARRIER_TILES, O2N_BARRIER_FRAGMENTS,
+    O2N_BARRIER_PRIMITIVES, O2N_BARRIER_FULL
+} O2nBarrierOrder;
+
+enum {
+    O2N_BARRIER_INV_IMAGE = 1u << 0,
+    O2N_BARRIER_INV_SHADER = 1u << 1,
+    O2N_BARRIER_INV_DESCRIPTORS = 1u << 2,
+    O2N_BARRIER_INV_ZCULL = 1u << 3,
+    O2N_BARRIER_INV_L2 = 1u << 4
+};
+
+typedef struct {
+    O2nBarrierOrder order;
+    uint32_t inv;
+} O2nGameBarrier;
+
+O2nGameBarrier o2n_game_barrier(uint32_t bits, bool extra_l2);
+
+/* A replay record that only changes CPU shadows or GPU registers. */
+bool o2n_game_barrier_keeps(uint32_t op, bool state_sets);
+
+/* Compute what still needs recording and advance coverage. The caller
+   supplies zeroed coverage at each work or command-list boundary, and
+   passes false for pending writes or cross-engine/tiled synchronization.
+   Full, tiled and L2 barriers always keep their original commands. */
+O2nGameBarrier o2n_game_barrier_delta(O2nGameBarrier *covered, O2nGameBarrier request,
+                                    bool reusable);
+
 /*
  * GPU time by draw (the draw_timing setting): in a sampled frame the service
- * thread asks for a timestamp and two counters before every draw on the
- * queue that presents, and at the other marks (submit start and end, binds,
- * dispatches, clears and copies). The time and counter growth from a draw's
+ * thread asks for timestamps on the queue that presents, and two invocation
+ * counters at both ends of draw and dispatch intervals. Other marks need
+ * only timestamps. The time and counter growth from a draw's
  * mark to the next one are charged to that draw's entry: its pass (a pass
  * table entry) and its vertex and pixel shaders; a dispatch is charged the
  * same way to its compute shader's pass entry (no vertex shader, the compute
- * shader as ps). Marks between other work start no entry (O2N_DT_NONE), so
- * only draws and dispatches are charged.
+ * shader as ps). Reserved entry IDs classify intervals outside draws.
  */
 #define O2N_DT_ENTRIES 512u
 #define O2N_DT_NONE 0xFFFFu
+#define O2N_DT_CLEAR 0xFFFEu
+#define O2N_DT_COPY 0xFFFDu
+#define O2N_DT_BARRIER 0xFFFCu
+
+/* Mark ID is O2N_DT_BARRIER minus the barrier source. */
+enum {
+    O2N_DT_BARRIER_RUNTIME, O2N_DT_BARRIER_GAME, O2N_DT_BARRIER_RT,
+    O2N_DT_BARRIER_IMAGE, O2N_DT_BARRIER_COMPUTE, O2N_DT_BARRIER_COPY,
+    O2N_DT_BARRIER_SHADER,
+    O2N_DT_BARRIER_SOURCES
+};
+
+enum {
+    O2N_DT_QUEUE_WAIT = O2N_DT_BARRIER - O2N_DT_BARRIER_SOURCES,
+    O2N_DT_OP_WAIT = O2N_DT_QUEUE_WAIT - 1,
+    O2N_DT_BIG_SCRATCH_WAIT = O2N_DT_OP_WAIT - 1,
+    O2N_DT_UPSCALE_WAIT = O2N_DT_BIG_SCRATCH_WAIT - 1,
+    O2N_DT_RT_BIND = O2N_DT_UPSCALE_WAIT - 1,
+    O2N_DT_VIEW_STATE = O2N_DT_RT_BIND - 1,
+    O2N_DT_QUERY = O2N_DT_VIEW_STATE - 1
+};
+
+/* Queue IDs are one based; zero is an unknown producer. Pair marks use
+   the same two reports as an ordinary OP_WAIT. */
+#define O2N_DT_WAIT_QUEUES 9u
+#define O2N_DT_WAIT_PAIRS (O2N_DT_WAIT_QUEUES * O2N_DT_WAIT_QUEUES)
+#define O2N_DT_WAIT_BASE (O2N_DT_QUERY - O2N_DT_WAIT_PAIRS)
+
+static inline uint16_t o2n_dt_wait_pair(uint32_t producer, uint32_t consumer)
+{
+    if (producer >= O2N_DT_WAIT_QUEUES || consumer >= O2N_DT_WAIT_QUEUES) {
+        return O2N_DT_OP_WAIT;
+    }
+    return (uint16_t)(O2N_DT_WAIT_BASE + producer * O2N_DT_WAIT_QUEUES + consumer);
+}
+
+enum {
+    O2N_DT_OUT_CLEAR, O2N_DT_OUT_COPY, O2N_DT_OUT_BARRIER,
+    O2N_DT_OUT_QUEUE_WAIT, O2N_DT_OUT_OP_WAIT, O2N_DT_OUT_BIG_SCRATCH_WAIT,
+    O2N_DT_OUT_UPSCALE_WAIT,
+    O2N_DT_OUT_RT_BIND, O2N_DT_OUT_VIEW_STATE, O2N_DT_OUT_QUERY, O2N_DT_OUT_OTHER,
+    O2N_DT_OUT_COUNT
+};
 
 enum {
     O2N_DT_CTR_VS, /* vertex shader invocations */
@@ -244,6 +322,15 @@ typedef struct {
     O2nDrawEnt e[O2N_DT_ENTRIES];
     uint64_t frames, busy; /* sampled frames charged since the last report, their GPU busy ticks */
     uint64_t lost;         /* draws in sampled frames that got no entry or no mark */
+    uint64_t outside[O2N_DT_OUT_COUNT]; /* GPU intervals outside draws */
+    uint64_t outside_count[O2N_DT_OUT_COUNT];
+    uint64_t pass_outside[O2N_PT_SHAPES][O2N_DT_OUT_COUNT];
+    struct {
+        uint64_t ticks, count; /* complete sampled barrier intervals */
+    } barrier[O2N_DT_BARRIER_SOURCES];
+    struct {
+        uint64_t ticks, count;
+    } wait[O2N_DT_WAIT_PAIRS];
 } O2nDrawTable;
 
 /* Shift a collision one frame forward; never instrument a control frame. */
@@ -278,8 +365,9 @@ uint16_t o2n_dt_find(O2nDrawTable *t, uint16_t pass, uint64_t vs, uint64_t ps, u
    before) with both timestamps written and in order. False when the last
    timestamp is missing (the GPU is not past the frame; nothing charged).
    *busy: the sum of the submits' spans. */
+/* Optional pass[k] identifies the set at the start of interval k. */
 bool o2n_dt_charge(O2nDrawTable *t, const uint64_t *ts, const uint16_t *ent, const bool *start,
-                   uint32_t n, const uint64_t *const *ctr, uint64_t *busy);
+                   const uint16_t *pass, uint32_t n, const uint64_t *const *ctr, uint64_t *busy);
 
 /* Entries with ticks since the last report, most first: up to max of them
    in order[]; returns how many. */
@@ -300,8 +388,8 @@ typedef struct {
 
 /* Fills out[] (room for O2N_PT_SHAPES, one per pass entry) with the passes whose
    draws have ticks, most first; returns how many. *all: the ticks of every
-   entry, so the busy time past it is work outside draws and dispatches
-   (clears, copies). */
+   entry. The remainder of busy time is classified in t->outside, including
+   unattributed intervals (missing marks and the timestamp capacity tail). */
 uint32_t o2n_dt_by_pass(const O2nDrawTable *t, O2nDrawPassSum out[O2N_PT_SHAPES], uint64_t *all);
 
 /* A Switch 1 GPU timestamp in nanoseconds. Its counter reports count 614.4
@@ -317,7 +405,7 @@ static inline uint64_t o2n_gpu_ticks_to_ns(uint64_t t)
    zero over a GPU write arriving between the load and the store. */
 static inline bool o2n_gpu_report_ns(uint64_t ticks, uint64_t *out)
 {
-    if (!ticks) {
+    if (!ticks || !out) {
         return false;
     }
     *out = o2n_gpu_ticks_to_ns(ticks);
@@ -345,7 +433,7 @@ static inline O2nReportState o2n_gpu_report_check(uint64_t sample, uint64_t curr
    This also covers a counter of a different type reusing the report. */
 static inline bool o2n_gpu_report_retire(uint64_t *pending, uint64_t replacement)
 {
-    if (!replacement || *pending != replacement) {
+    if (!pending || !replacement || *pending != replacement) {
         return false;
     }
     *pending = 0;

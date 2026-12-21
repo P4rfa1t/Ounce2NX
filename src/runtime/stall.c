@@ -95,8 +95,8 @@ static uint32_t g_base_frames, g_last_frames;
 static u64 g_last_change, g_armed_tick;
 static uint32_t g_reports_this_stall, g_reports, g_samples;
 static u64 g_first_frame;
-static uint64_t g_prev_svc[0x100];
-static uint64_t g_delta_svc[0x100];
+static uint64_t g_prev_svc[O2N_GATE_SVC_COUNT];
+static uint64_t g_delta_svc[O2N_GATE_SVC_COUNT];
 static Snap g_snaps[STALL_THREADS];
 static Dump g_dumps[STALL_DUMPS];
 static uint32_t g_ndumps;
@@ -333,8 +333,8 @@ static void dump_regs(const Snap *s, Dump *d)
 
 static void snap_svc(void)
 {
-    for (unsigned n = 0; n < 0x100; n++) {
-        uint64_t c = __atomic_load_n(&g_o2n_gate_stats.svc_by_num[n], __ATOMIC_RELAXED);
+    for (unsigned n = 0; n < O2N_GATE_SVC_COUNT; n++) {
+        uint64_t c = o2n_gate_svc_by_num_total(n);
         g_delta_svc[n] = c - g_prev_svc[n];
         g_prev_svc[n] = c;
     }
@@ -809,10 +809,10 @@ static void report(void)
     /* The SVCs of the last status interval, largest first. */
     char line[200];
     size_t len = 0;
-    bool taken[0x100] = {false};
+    bool taken[O2N_GATE_SVC_COUNT] = {false};
     for (int k = 0; k < 10; k++) {
         int best = -1;
-        for (int n = 0; n < 0x100; n++) {
+        for (int n = 0; n < (int)O2N_GATE_SVC_COUNT; n++) {
             if (!taken[n] && g_delta_svc[n] && (best < 0 || g_delta_svc[n] > g_delta_svc[best])) {
                 best = n;
             }

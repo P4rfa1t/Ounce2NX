@@ -45,6 +45,7 @@ static void dkCmdBufBindRasterizerState(DkCmdBuf cb, const DkRasterizerState *s)
 typedef unsigned *DkQueue;
 typedef struct {
     DkQueue q;
+    DkCmdBuf cb;
     NvnReplayState rs;
 } NvnQueueHost;
 static struct {
@@ -67,6 +68,7 @@ static DkResult observe_fence(DkResult r, unsigned kind)
 }
 static unsigned submits, signals, waits;
 static bool stalled;
+static void *g_c0_ring;
 static uint32_t g_c0_ring_off;
 static uint64_t g_c0_cs_slot, g_c2_cs_slot, g_push_cs_slot;
 
@@ -79,6 +81,14 @@ static void ring_submit(NvnQueueHost *q)
 static void ring_begin(NvnQueueHost *q)
 {
     assert(q->q);
+}
+
+static NvnQueueHost *prefix_queue;
+static void list_split(NvnQueueHost *q)
+{
+    ring_submit(q);
+    ring_begin(q);
+    prefix_queue = q;
 }
 
 static bool dkQueueIsInErrorState(DkQueue q)
@@ -146,11 +156,16 @@ static void slots(void)
 static void constants(void)
 {
     unsigned channels[4] = {0};
+    DkRasterizerState cmd = {0};
     NvnQueueHost *q = g_nvn.queues;
     q[0].q = &channels[0];
     q[1].q = &channels[1];
     g_big[0].q = &channels[2];
     q[2].q = &channels[3]; /* no dispatches, no fence */
+    assert(!cs_ring_reserve(NULL) && !cs_ring_reserve(q));
+    q[0].cb = &cmd;
+    assert(!cs_ring_reserve(q));
+    g_c0_ring = &cmd;
     g_cs_readers[0] = g_cs_readers[1] = g_cs_readers[NVN_MAX_QUEUES] = true;
     uint64_t *ages[] = {&g_c0_cs_at, &g_c2_cs_at, &g_push_cs_at};
     uint32_t sizes[] = {C0_CS_SIZE, C2_SIZE, PUSH_SIZE};
@@ -245,12 +260,78 @@ static void swaps(void)
     check_swap(sizeof(data));
 }
 
+static void copy_blit_batches(void)
+{
+    CopyBlitBatch batch = {0}, other = {0};
+    CopyAccess first = {{100, 200}, {400, 500}};
+    CopyAccess second = {{100, 200}, {500, 600}};
+    CopyAccess third = {{200, 300}, {600, 700}};
+    assert(!copy_blit_can_append(NULL, first));
+    assert(!copy_blit_can_append(&batch, (CopyAccess){{200, 100}, {400, 500}}));
+    assert(!copy_blit_can_append(&batch, (CopyAccess){{100, 200}, {150, 250}}));
+    assert(copy_blit_can_append(&batch, first));
+    batch.access[batch.count++] = first;
+    /* Adjacent allocations and a shared read-only source are independent. */
+    assert(copy_blit_can_append(&batch, second));
+    batch.access[batch.count++] = second;
+    assert(copy_blit_can_append(&batch, third));
+    batch.access[batch.count++] = third;
+    /* Check dependencies against the entire batch, including its first copy. */
+    assert(!copy_blit_can_append(&batch, (CopyAccess){{450, 451}, {800, 900}}));
+    assert(!copy_blit_can_append(&batch, (CopyAccess){{800, 900}, {199, 201}}));
+    assert(!copy_blit_can_append(&batch, (CopyAccess){{800, 900}, {499, 501}}));
+    assert(copy_blit_can_append(&other, (CopyAccess){{450, 451}, {800, 900}}));
+    for (uint32_t i = batch.count; i < COPY_BLIT_BATCH; i++) {
+        CopyAccess next = {{100, 200}, {1000 + 100 * i, 1100 + 100 * i}};
+        assert(copy_blit_can_append(&batch, next));
+        batch.access[batch.count++] = next;
+    }
+    assert(!copy_blit_can_append(&batch, (CopyAccess){{100, 200}, {3000, 3100}}));
+    batch.count = 0; /* after a dependency, list split or consumer */
+    assert(copy_blit_can_append(&batch, (CopyAccess){{450, 451}, {800, 900}}));
+    /* Only a pure CE run with a completed return acquire can use a
+       cache-only exit barrier. A graphics write or failed acquire cannot. */
+    for (unsigned i = 0; i < 8; i++) {
+        assert(copy_exit_full(i & 1, i & 2, i & 4) == (i != 3));
+    }
+    for (uint32_t op = 0; op < NVN_OP_COUNT; op++) {
+        bool indirect = op == OP_DRAW_INDIRECT || op == OP_DRAW_IDX_INDIRECT ||
+                        op == OP_DISPATCH_INDIRECT || op == OP_MULTI_DRAW_COUNT;
+        assert(copy_indirect_consumer(op) == indirect);
+    }
+    assert(!copy_indirect_consumer(UINT32_MAX));
+}
+
+static void fence_prefixes(void)
+{
+    unsigned channels[2] = {0};
+    DkRasterizerState cmds[2] = {0};
+    NvnQueueHost producers[] = {{.q = &channels[0], .cb = &cmds[0]},
+                                {.q = &channels[1], .cb = &cmds[1]}};
+    NvnQueueHost missing = {0};
+    unsigned before = submits;
+    assert(!replay_fence_prefix(NULL, 1));
+    assert(!replay_fence_prefix(&missing, 1));
+    missing.q = &channels[0];
+    assert(!replay_fence_prefix(&missing, 1));
+    assert(!replay_fence_prefix(&producers[0], 0));
+    assert(submits == before);
+    /* A later record on queue 2 sends its own pending signal before replay
+       continues. Queue 1 is untouched. A cleared bitmap means no extra cut. */
+    assert(replay_fence_prefix(&producers[1], UINT64_C(1) << 63));
+    assert(prefix_queue == &producers[1] && submits == before + 1);
+    assert(!replay_fence_prefix(&producers[1], 0));
+    assert(submits == before + 1);
+}
+
 int main(void)
 {
     slots();
     constants();
     rasterizer();
     swaps();
-    puts("NVN slotmap, compute ring, rasterizer and raw swap passed");
+    copy_blit_batches();
+    fence_prefixes();
+    puts("NVN slotmap, compute ring, rasterizer, raw swap, copy batches and fence prefixes passed");
     return 0;
 }

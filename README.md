@@ -110,7 +110,7 @@ for re-encoded clips. The wrapper lets the game follow the console language.
 | Upscaling and AA | `upscaling = catrom_sharp`, `aa:fxaa_console` | |
 | Textures and audio | `texture_size = 256`, `audiopool:192` | |
 | Shadow map | `shadow:256` | `shadow:768` |
-| Shadows and lighting | `spcf:ultra` (experimental) | `spcf:perf` |
+| Shadows and lighting | `spcf:ultra` (experimental) | `spcf:perf2` |
 | Character shadows | `env:quarter` (512) | `env:half` (1024) |
 | G-buffer and environment lighting | `gbuf:fast`, `ibl:fast` | |
 | Ambient occlusion, temporal filter and contact shadows | `ao:off`, `temporal:off`, `cshadow:off` | |

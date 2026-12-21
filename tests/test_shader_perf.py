@@ -538,14 +538,124 @@ class ShaderBuildTests(unittest.TestCase):
         tool = self.root / "tool.exe"
         tool.touch()
         stamps = []
-        for flags in ([], ["--compute-cbuf-opt"], ["--packed-fp16"],
-                      ["--compute-cbuf-opt", "--packed-fp16"]):
+        for flags in ([], ["--compute-cbuf-opt"], ["--packed-fp16"], ["--merge-u16-triples"],
+                      ["--relax-frag-precise"],
+                      ["--compute-cbuf-opt", "--packed-fp16", "--merge-u16-triples", "--relax-frag-precise"]):
             opts = sb.Opts(["--no-profile", "--uam", str(tool), "--xlate", str(tool),
                             *flags, str(self.extract), str(self.work)])
-            self.assertEqual(sb.translator_args(opts), [f for f in flags if f == "--packed-fp16"])
+            self.assertEqual(sb.translator_args(opts), [f for f in flags if f != "--compute-cbuf-opt"])
             stamp = sb.translator_identity(opts)
             self.assertFalse(any(sb.same_translator(old, stamp) for old in stamps))
             stamps.append(stamp)
+
+    def test_prune_varyings_requires_complete_direct_links(self):
+        def sph(stage, inputs=(), stream_out=False):
+            header = bytearray(0x50)
+            struct.pack_into("<I", header, 0, (1 if stage == "vs" else 5) << 10 | stream_out << 28)
+            for loc in inputs:
+                header[0x18 + loc] = 1
+            return bytes(header)
+
+        jobs = self.extraction_jobs([("vs", sph("vs"), b""), ("ps", sph("ps", [2]), b""),
+                                     ("ps", sph("ps", [31]), b""), ("ps", sph("ps"), b""),
+                                     ("vs", sph("vs"), b""), ("ps", sph("ps")[:0x4f], b""),
+                                     ("vs", sph("vs", stream_out=True), b"")])
+        vs, ps, ps2, ps_empty, vs_empty, short_ps, xfb = (job["key"] for job in jobs)
+        table = self.extract / "programs.tsv"
+        header = "vs\ths\tds\tgs\tps\n"
+        direct = f"{vs}\t-\t-\t-\t{ps}\n"
+        rows = self.opts.rows
+        self.assertEqual(sb.linked_outputs(self.opts, rows), {})
+        self.assertEqual(sb.linked_outputs(SimpleNamespace(extract=None), rows), {})
+        self.assertEqual(sb.gs_programs(SimpleNamespace(extract=None), rows), ({}, None))
+        table.write_text(header + direct + f"{vs}\t-\t-\t-\t{ps2}\n"
+                         f"{vs_empty}\t-\t-\t-\t{ps_empty}\n", encoding="utf-8")
+        self.opts.vs_masks = sb.linked_outputs(self.opts, rows)
+        self.assertEqual(self.opts.vs_masks, {vs: (1 << 31) | (1 << 2), vs_empty: 0})
+        self.assertEqual(sb.linked_outputs(self.opts, None), {})
+        built = sb.make_jobs(self.opts, rows, list(rows))
+        self.assertEqual(built[0]["used_outputs_mask"], (1 << 31) | (1 << 2))
+        self.assertEqual(built[4]["used_outputs_mask"], 0)
+        for bad in (f"{vs}\t-\t-\t-\t{shader_key(99)}\n", f"{vs}\t-\t-\t-\t-\n",
+                    f"{vs}\t-\t-\t{shader_key(99)}\t{ps}\n", f"{vs}\t-\t-\t-\t{short_ps}\n",
+                    f"{vs}\t-\t-\t-\t{ps2}", f"{vs}\t-\t-\t-\n"):
+            with self.subTest(bad=bad):
+                table.write_text(header + direct + bad, encoding="utf-8")
+                self.assertEqual(sb.linked_outputs(self.opts, rows), {})
+        table.write_text(header + f"{xfb}\t-\t-\t-\t{ps}\n", encoding="utf-8")
+        self.assertEqual(sb.linked_outputs(self.opts, rows), {})
+        table.write_text(header + direct, encoding="utf-8")
+        bad_rows = dict(rows)
+        st, part, _off, nctl, ncode = rows[ps]
+        bad_rows[ps] = (st, part, 1 << 80, nctl, ncode)
+        self.assertEqual(sb.linked_outputs(self.opts, bad_rows), {})
+        (self.extract / "summary.txt").write_text(
+            "graphics programs of two or more stages in the containers: 2\n", encoding="utf-8")
+        self.assertEqual(sb.linked_outputs(self.opts, rows), {})
+        self.assertEqual(sb.gs_programs(self.opts, rows), ({}, None))
+        self.opts.vs_masks = None
+        self.assertTrue(all("used_outputs_mask" not in job for job in sb.make_jobs(self.opts, rows, list(rows))))
+
+    def test_pruning_cannot_resume_a_legacy_unmasked_checkpoint(self):
+        job, = self.extraction_jobs([("vs", b"shader", b"")])
+        key = job["key"]
+        self.opts.vs_masks = {key: 0}
+        self.opts.tools = {"xlate_output": "masked"}
+        (self.work / sb.DONE_NAME).write_text(f"legacy\n{key}\n", encoding="ascii")
+        for suffix in (".json", ".glsl"):
+            (self.work / "glsl" / (key + suffix)).write_text("old", encoding="ascii")
+        with mock.patch.object(sb, "legacy_xlate_hash", return_value="legacy"):
+            pending, _fails, _journal, resumed = sb.translation_plan(self.opts, [job], {}, {})
+        self.assertEqual((pending, resumed), ([job], 0))
+
+    def test_tune_dispatches_new_rounds_for_successful_hot_shaders(self):
+        self.opts.hot_list = self.root / "hot.txt"
+        self.opts.c1_fold = self.opts.licm = True
+        self.opts.packed_fp16 = self.opts.merge_u16_triples = self.opts.relax_frag_precise = False
+        self.opts.host_answers[sb.HOIST_OFF] = False
+        jobs = [{"key": shader_key(i), "stage": stage} for i, stage in
+                enumerate(("vs", "ps", "cs", "ps", "ps", "ps"))]
+        vs, ps, cs, failed, unavailable, _cold = (j["key"] for j in jobs)
+        self.opts.hot_list.write_text("\n".join(j["key"] for j in jobs[:-1]), encoding="utf-8")
+        comp = {j["key"]: (0,) for j in jobs if j["key"] != unavailable}
+
+        def dispatch():
+            with mock.patch.object(sb, "second_version") as build, \
+                    mock.patch.object(sb, "dksh_metrics", return_value=sb.Metrics(0, 32, 8, 0, 0, 8)):
+                sb.tune_shaders(self.opts, jobs, comp, {failed: ("error", "")}, set())
+            return {call.kwargs["tuning"]: [j["key"] for j in call.args[1]] for call in build.call_args_list}
+
+        self.assertEqual(dispatch(), {"packed-fp16": [vs, ps, cs], "merge-u16-triples": [vs, ps, cs],
+                                      "relax-frag-precise": [ps]})
+        self.opts.packed_fp16 = self.opts.relax_frag_precise = True
+        self.opts.host_answers[sb.MERGE_U16] = True
+        self.assertEqual(dispatch(), {})
+
+    def test_tune_variant_flags_reach_both_translation_transports(self):
+        jobs = self.extraction_jobs([("ps", b"shader", b"")])
+        self.opts.host_answers[sb.HOIST_OFF] = True
+
+        def hashes(variant):
+            return {**self.opts.tools, **sb.translator_identity(variant)}
+
+        def check(variant, flag):
+            self.assertEqual(sb.translator_args(variant), [variant.host, flag])
+            self.assertEqual(variant.host_answers, self.opts.host_answers)
+            self.assertTrue(sb.read_json(variant.host)[sb.HOIST_OFF])
+
+        with mock.patch.object(sb, "base_translator_identity", return_value={"xlate": "original"}), \
+                mock.patch.object(sb, "tool_hashes", side_effect=hashes), \
+                mock.patch.object(sb, "translate_work") as worker, mock.patch.object(sb, "translate_legacy") as legacy:
+            for name in ("packed-fp16", "merge-u16-triples", "relax-frag-precise"):
+                flag = "--" + name
+                self.opts.xlate_worker = True
+                sb.second_version(self.opts, jobs, {}, {}, set(), tuning=name, scores={})
+                variant, _, _, _, argv, *_ = worker.call_args.args
+                check(variant, flag)
+                self.assertEqual(argv[-3:], ["worker", variant.host, flag])
+                self.opts.xlate_worker = False
+                sb.second_version(self.opts, jobs, {}, {}, {jobs[0]["key"]}, tuning=name, scores={})
+                check(legacy.call_args.args[0], flag)
 
     def test_compute_cbuf_selection_and_resume(self):
         jobs = self.extraction_jobs([("cs", code, b"") for code in
@@ -1211,6 +1321,133 @@ UAM = ROOT / "external" / "bin" / ("o2n-uam" + EXE)
 XLATE = ROOT / "external" / "xlate" / "o2n_xlate.dll"
 
 
+class P3RHotspotTests(unittest.TestCase):
+    HEAVY_SCENE = {
+        "73850d6671499cea": ("cd421f959352d9e4", 32, "@sfilter:fast"),
+        "c58b92d765b17873": ("ba8998514707b392", 32, "@sfilter:fast"),
+        "65b5d4cd8a4ac5c1": ("01d25c38c4a247c0", 40, "@sfilter:fast"),
+        "c7138bfac2562cb8": ("ae4cb48a46d25728", 56, "@sfilter:fast"),
+        "d95fb16baaed931d": ("e84e4d4c8e2d65f0", 72, "@gbuffer:fast"),
+        "3dcbc93e7e5ca0d5": ("a002912294c42838", 72, "@gbuffer:fast"),
+        "4ebcf1b0b0518298": ("caddc52f08db1685", None, "@contact:off"),
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.prepare = load("p3r_hotspots", "games/persona-3-reload/prepare_shaders.py")
+
+    def test_unsigned_fraction_only_folds_absolute_consumers(self):
+        select = "    temp_2 = !(!(temp_0 < 0.0)) ? (-(temp_1)) : temp_1;"
+        abs_use = "    temp_3 = abs(temp_2) * 2.0;"
+        self.assertEqual(self.prepare.unsigned_fraction([select, abs_use]),
+                         ["", "    temp_3 = temp_1 * 2.0;"])
+        signed_use = "    out_attr0.x = temp_2;"
+        self.assertEqual(self.prepare.unsigned_fraction([select, abs_use, signed_use]),
+                         [select, abs_use, signed_use])
+
+    def test_aligned_lightmap_lane_carry(self):
+        for base in (0, 1, 0xfffffff0, 0xffffffff, 0x80000007):
+            for offset in (0, 16, 0x250, 0xfffffff0, 0x80000000):
+                for lane in (0, 4, 8, 12):
+                    row = (base + offset) & 0xffffffff
+                    address = (row + lane) & 0xffffffff
+                    split_carry = int(row < base) + int(address < row)
+                    self.assertEqual(split_carry, int(address < base))
+
+    def test_shared_irradiance_keeps_only_equal_quadratics(self):
+        forward = "fma(intBitsToFloat(temp_1), temp_334, fma(intBitsToFloat(temp_2), temp_333, " \
+                  "fma(intBitsToFloat(temp_3), temp_331, intBitsToFloat(temp_4) * temp_330)))"
+        reverse = "fma(temp_334, intBitsToFloat(temp_1), fma(temp_333, intBitsToFloat(temp_2), " \
+                  "fma(temp_331, intBitsToFloat(temp_3), temp_330 * intBitsToFloat(temp_4))))"
+        lines = [f"    precise float captureR = max(0.0, linear + {forward});",
+                 "    if (model == 6)", "    {", f"        opposite = {reverse};", "    }"]
+        result = self.prepare.share_capture_quadratic(lines.copy())
+        self.assertEqual(result[0], f"    precise float captureRQuad = {forward};")
+        self.assertIn("        opposite = captureRQuad;", result)
+        lines[3] = lines[3].replace("temp_4)", "temp_5)")
+        with self.assertRaisesRegex(ValueError, "Different forward and reversed"):
+            self.prepare.share_capture_quadratic(lines)
+
+    def test_heavy_scene_profile_swaps_and_caps(self):
+        profile = self.prepare.PROFILE
+        self.assertIn("gpu_cold = on", (profile / "profile.ini").read_text(encoding="utf-8").splitlines())
+        caps = sb.read_maxregs(profile / "maxregs.txt")
+        pairs = {(key, dest) for key, _, _, dest in self.prepare.swaps()}
+        rules = set()
+        for name in ("39-contact-shadows.ini", "40-gbuffer.ini"):
+            for line in (profile / "patches" / name).read_text(encoding="utf-8").splitlines():
+                if line.startswith("shader_swap = "):
+                    rules.add(tuple(line.split()[2:5]))
+        for key, (dest, cap, option) in self.HEAVY_SCENE.items():
+            with self.subTest(key=key):
+                self.assertIn((option, key, dest), rules)
+                self.assertIn((key, dest), pairs)
+                self.assertEqual(caps.get(dest), cap)
+
+    @unittest.skipUnless(UAM.is_file() and os.environ.get("O2N_P3R_GLSL"),
+                         "set O2N_P3R_GLSL to a local translated P3R dump")
+    def test_real_p3r_hotspots(self):
+        folder = Path(os.environ["O2N_P3R_GLSL"])
+        caps = sb.read_maxregs(self.prepare.PROFILE / "maxregs.txt")
+        keys = {"b6e377d0c80a4e27", "da326343f500e654", "41eca7f508872a91", "d8cae68d225424eb"}
+        pairs = [(key, expected, transform, dest) for key, expected, transform, dest
+                 in self.prepare.swaps(balanced=True) if key in keys]
+        self.assertEqual(len(pairs), 4)
+        heavy = [(key, expected, transform, dest) for key, expected, transform, dest
+                 in self.prepare.swaps() if key in self.HEAVY_SCENE]
+        self.assertEqual(len(heavy), len(self.HEAVY_SCENE))
+        pairs += heavy
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for key, expected, transform, dest in pairs:
+                with self.subTest(key=key):
+                    raw = gzip.decompress((folder / (key + ".glsl.gz")).read_bytes())
+                    self.assertIn(self.prepare.digest(raw), (expected, self.prepare.NATIVE_LITE.get(key)))
+                    original = raw.decode("utf-8").splitlines()
+                    replacement = transform(original)
+                    self.assertEqual(replacement, transform(original))
+                    self.assertEqual(self.prepare.digest(("\n".join(replacement) + "\n").encode()), dest)
+                    self.assertEqual([line for line in original if line.startswith("layout (location")],
+                                     [line for line in replacement if line.startswith("layout (location")])
+                    self.assertEqual([line for line in original if "discard;" in line],
+                                     [line for line in replacement if "discard;" in line])
+                    if transform is self.prepare.shared_shadow_filter:
+                        self.assertEqual(sum("textureGatherOffset(" in line for line in original), 8)
+                        self.assertEqual(sum("textureGatherOffset(" in line for line in replacement), 4)
+                        self.assertEqual([line for line in original if "exp2(" in line],
+                                         [line for line in replacement if "exp2(" in line])
+                    if transform is self.prepare.scheduled_volume_material:
+                        for operation in ("LoadMultiNative(", "texture(", "textureLod(", "out_attr"):
+                            self.assertEqual(sorted(line for line in original if operation in line),
+                                             sorted(line for line in replacement if operation in line))
+                    if key == "d8cae68d225424eb":
+                        discard = original.index("        discard;")
+                        self.assertEqual(original[discard - 2:discard + 2],
+                                         replacement[replacement.index("        discard;") - 2:
+                                                     replacement.index("        discard;") + 2])
+                    metrics = []
+                    for name, lines, cap in ((key, original, None), (dest, replacement, caps.get(dest))):
+                        source = out / (name + ".glsl")
+                        module_path = out / (name + ".dksh")
+                        source.write_bytes(("\n".join(lines) + "\n").encode())
+                        env = dict(os.environ)
+                        env.pop("O2N_UAM_MAXREG", None)
+                        if cap is not None:
+                            env["O2N_UAM_MAXREG"] = str(cap)
+                        result = subprocess.run([str(UAM), "-s", "frag", "-o", str(module_path), str(source)],
+                                                env=env, capture_output=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        metrics.append(sb.dksh_metrics(module_path))
+                    before, after = metrics
+                    self.assertEqual(after.scratch, 0)
+                    self.assertGreaterEqual(after.warps, before.warps)
+                    self.assertLess(after.instructions, before.instructions)
+                    self.assertLessEqual(after.textures, before.textures)
+                    if key in self.HEAVY_SCENE:
+                        self.assertLess(after.waits, before.waits)
+                        self.assertLess(after.gprs, before.gprs)
+
+
 class ShaderCacheTests(unittest.TestCase):
     def test_extraction_stamp_migrates_only_known_compatible_output(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1293,6 +1530,17 @@ class ShaderCacheTests(unittest.TestCase):
                 opts.host.write_bytes(b'{"answer": false}')
                 self.assertFalse(sb.same_translator(with_host, sb.translator_identity(opts)))
                 opts.host = None
+                opts.vs_masks = None
+                self.assertEqual(current, sb.translator_identity(opts))
+                a, b = shader_key(1), shader_key(2)
+                opts.vs_masks = {a: 0, b: 4}
+                masked = sb.translator_identity(opts)
+                self.assertFalse(sb.same_translator(current, masked))
+                opts.vs_masks = {b: 4, a: 0}
+                self.assertEqual(masked, sb.translator_identity(opts))
+                opts.vs_masks.pop(a)
+                self.assertFalse(sb.same_translator(masked, sb.translator_identity(opts)))
+                opts.vs_masks = None
                 for name in sb.XLATE_LIBRARIES:
                     lib = root / name
                     lib.write_bytes(b"changed")
@@ -1659,6 +1907,45 @@ class ShaderExtractionTests(unittest.TestCase):
 
 
 class ShaderWorkerIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(XLATE.is_file(), "build the translator to test the merge switch")
+    def test_real_merge_u16_triples_matches_host_override(self):
+        if (sb.xlate_output_version(XLATE) or 0) < 11:
+            self.skipTest("rebuild the translator with the merge switch")
+        argv = sb.xlate_argv(XLATE)
+        # Load a storage buffer pointer from c0 and issue three STG.U16 at offsets 0, 2 and 4.
+        ops = [(0xa02 | (2 << 16) | (0x210 << 38), 0xf00),
+               (0xa02 | (3 << 16) | (0x214 << 38), 0xf00),
+               (0x802 | (4 << 16) | (0xcafe << 32), 0xf00)]
+        ops += [(0x386 | (2 << 24) | (4 << 32) | (offset << 40), 0x500 | (1 << 52))
+                for offset in (0, 2, 4)]
+        ops.append((0x94d, 7 << 23))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            code, jobs, host = (root / name for name in ("code", "jobs.json", "host.json"))
+            code.write_bytes(b"".join(struct.pack("<QQ", lo | (7 << 12), hi | (7 << 46)) for lo, hi in ops))
+            job = {"key": "triple", "stage": "cs", "code": str(code)}
+            jobs.write_text(json.dumps([job]), encoding="utf-8")
+
+            def translate(folder, args):
+                out = root / folder
+                subprocess.run(argv + ["glsl", str(jobs), str(out), *args],
+                               capture_output=True, check=True, timeout=30)
+                return (out / "triple.glsl").read_bytes()
+
+            host.write_text(json.dumps({sb.MERGE_U16: True}), encoding="utf-8")
+            expected = translate("host", [str(host)])
+            self.assertIn(b"StoreU16x3_", expected)
+            host.write_text(json.dumps({sb.MERGE_U16: False}), encoding="utf-8")
+            args = [str(host), "--merge-u16-triples"]
+            self.assertNotIn(b"StoreU16x3_", translate("baseline", [str(host)]))
+            self.assertEqual(translate("flag", args), expected)
+            gz = root / "worker.glsl.gz"
+            request = dict(job, glsl_gz=str(gz), bindings=str(root / "worker.json"))
+            with sb.FramedWorker(argv + ["worker", *args], sb.XLATE_READY) as worker:
+                line, _ = worker.exchange((json.dumps(request).encode() + b"\n",), 15)
+            self.assertIn("raw_len", json.loads(line))
+            self.assertEqual(gzip.decompress(gz.read_bytes()), expected)
+
     @unittest.skipUnless(XLATE.is_file(), "build the translator to test the worker")
     def test_real_translator_slices_and_gzip_match_legacy_output(self):
         argv = sb.xlate_argv(XLATE)

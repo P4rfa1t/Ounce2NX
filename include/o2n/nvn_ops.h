@@ -57,5 +57,7 @@ enum {
     OP_SEP_TEXTURE, /* nvnCommandBufferBindSeparateTexture(s): RecHandle */
     OP_SEP_SAMPLER, /* nvnCommandBufferBindSeparateSampler(s): RecHandle */
     OP_PUSH_CONST,  /* nvnCommandBufferPush{Graphics,Compute}Constants: RecPushConst */
-    OP_COUNT
+    OP_COUNT,
+    OP_DEFER = OP_COUNT, /* runtime wrapper around a submit-time operand */
+    NVN_OP_COUNT
 };

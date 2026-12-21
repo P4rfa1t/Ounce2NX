@@ -33,7 +33,7 @@
 typedef struct {
     uint64_t addr, value; /* the last try that failed: where, and what it found */
     uint64_t tries;       /* how many in a row before it failed the same way */
-    uint64_t pad;
+    uint64_t nzcv;        /* slow path only: incoming game flags */
 } O2nSpinState;
 
 /* A thread's registers before the instruction at pc. */

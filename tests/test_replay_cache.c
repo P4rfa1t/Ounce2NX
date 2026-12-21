@@ -93,11 +93,28 @@ static void test_rt_guards(void)
         step(&t, OP_RENDER_TARGETS, &b);
         assert(t.count == 2 && !t.skipped && !t.attachmentless[1]);
     }
+    Trace t = {.policy.enabled = true};
+    o2n_rt_count(NULL, false, false, false, false, false, false, false, false);
+    o2n_rt_flush(NULL, emit, &t);
+    o2n_rt_step(NULL, OP_DRAW, NULL, 0, false, NULL, emit, &t);
+    assert(t.count == 1);
+    step(&t, OP_RENDER_TARGETS, &a);
+    o2n_rt_flush(&t.pending, NULL, &t);
+    assert(t.pending.record == &a && t.count == 1);
+    o2n_rt_step(&t.pending, OP_RENDER_TARGETS, &b, sizeof(b), true, NULL, emit, &t);
+    o2n_rt_flush(&t.pending, emit, &t);
+    assert(t.count == 2 && t.records[1] == &b);
+    assert(!o2n_replay_words_fit(0, 0, 4));
+    assert(!o2n_replay_words_fit(8, 1, 4));
+    assert(!o2n_replay_words_fit(16, 2, 8));
+    assert(!o2n_replay_words_fit(16, 1, 0));
+    assert(!o2n_replay_words_fit(16, UINT32_MAX, 4));
+    assert(o2n_replay_words_fit(16, 2, 4));
 }
 
 int main(void)
 {
-    const uint32_t edges[] = {OP_PROGRAM, OP_TEX_POOL, OP_SAMP_POOL, OP_DISPATCH,
+    const uint32_t edges[] = {OP_TEX_POOL, OP_SAMP_POOL, OP_DISPATCH,
                               OP_DISPATCH_INDIRECT, OP_BARRIER, OP_WAIT, OP_EVENT,
                               OP_UPDATE_UBO, OP_PUSH_CONST, OP_COPY_BUF, OP_COPY_T2T,
                               OP_COPY_B2T, OP_COPY_T2B};
@@ -108,10 +125,35 @@ int main(void)
         assert(!(m.ubo | m.sbuf | m.tex | m.img));
     }
     assert(!o2n_bind_boundary(OP_DRAW));
+    assert(!o2n_bind_boundary(OP_PROGRAM));
     assert(o2n_bind_same(256, 16, 256, 16));
     assert(!o2n_bind_same(256, 16, 256, 32));
     assert(!o2n_bind_same(256, 16, 512, 16));
-
+    /* Same address with a new size needs a bind; returning to the emitted
+       extent cancels a pending bind. A submit/held-state reset loses proof. */
+    assert(o2n_vbuf_bind_needed(0, 4, 256, 16, 256, 16));
+    assert(!o2n_vbuf_bind_needed(4, 4, 256, 16, 256, 16));
+    assert(o2n_vbuf_bind_needed(4, 4, 256, 32, 256, 16));
+    assert(o2n_vbuf_bind_needed(4, 4, 512, 16, 256, 16));
+    assert(!o2n_vbuf_bind_needed(4, 4, 0, 0, 0, 0));
+    assert(o2n_vbuf_bind_needed(0, 4, 0, 0, 0, 0));
+    /* An earlier acquire only proves signals of that semaphore and queue
+       lifetime, including older publications around 32-bit wrap. */
+    const O2nFenceAcquire acquired = {1, 10, 2, 1};
+    assert(o2n_fence_acquired(&acquired, acquired));
+    assert(o2n_fence_acquired(&acquired, (O2nFenceAcquire){1, 9, 2, UINT32_MAX}));
+    assert(!o2n_fence_acquired(&acquired, (O2nFenceAcquire){1, 11, 2, 1}));
+    assert(!o2n_fence_acquired(&acquired, (O2nFenceAcquire){1, 9, 2, 2}));
+    assert(!o2n_fence_acquired(&acquired, (O2nFenceAcquire){2, 9, 2, 1}));
+    assert(!o2n_fence_acquired(&acquired, (O2nFenceAcquire){1, 9, 3, 1}));
+    assert(!o2n_fence_acquired(&acquired, (O2nFenceAcquire){0}));
+    assert(!o2n_fence_acquired(NULL, acquired));
+    O2nBindMasks descriptor_change = {1, 2, 4, 8};
+    o2n_bind_forget_descriptors(&descriptor_change);
+    assert(descriptor_change.ubo == 1 && descriptor_change.sbuf == 2);
+    assert(!descriptor_change.tex && !descriptor_change.img);
+    o2n_bind_forget_descriptors(NULL);
+    o2n_bind_forget(NULL);
     O2nRtStats stats = {0};
     o2n_rt_count(&stats, false, true, true, false, false, false, false, false);
     o2n_rt_count(&stats, false, false, false, false, false, false, false, true);

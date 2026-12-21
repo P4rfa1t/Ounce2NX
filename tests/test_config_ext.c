@@ -1,4 +1,4 @@
-/* Link with src/common/{config,remove,util,patch,peek,pgate,bisect,upscale,codec,log}.c.
+/* Link with src/common/{config,remove,dlc,util,patch,peek,pgate,bisect,upscale,codec,log}.c.
    Run in a writable directory. The fixture must not exist before the test. */
 #include "o2n/config.h"
 #include "o2n/remove.h"
@@ -230,6 +230,28 @@ int main(void)
     assert(o2n_config_load(&defaults, MAIN) && defaults.selftest_cache);
     assert(!make_dir(ROOT) && !make_dir(GAMES) && !make_dir(GAME));
     static O2nGameInfo gi;
+    assert(!o2n_game_info_load(NULL, MAIN));
+    assert(!o2n_game_info_load(&gi, NULL));
+    write_file(MAIN, "name = Test: Hero's Path\nname.zh-Hans = 测试 英雄之路\ntitle_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN));
+    assert(gi.log_write_ms == 2000 && gi.log_sync_ms == 5000 && !gi.log_bad_line);
+    assert(gi.memory_pack_card_layout == 1 && gi.memory_pack_card_warm);
+    assert(!gi.memory_pack_card_read && !gi.memory_pack_card_readahead &&
+           !gi.memory_pack_burst && !gi.resilience_bad_line);
+    assert(!strcmp(gi.name, "Test: Hero's Path") && !strcmp(gi.name_zh_hans, "测试 英雄之路"));
+    char title[O2N_NAME_MAX];
+    o2n_title_file_name(gi.name, "sample", title, sizeof(title));
+    assert(!strcmp(title, "Test Heros Path"));
+    write_file(MAIN, "name = Test\uA789 Hero's Path\ntitle_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.name_zh_hans[0]);
+    o2n_title_file_name(gi.name, "sample", title, sizeof(title));
+    assert(!strcmp(title, "Test Heros Path"));
+    write_file(MAIN, "hide_dlc_settings = on\ntitle_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.hide_dlc_settings);
+    write_file(MAIN, "hide_dlc_settings = off\ntitle_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.hide_dlc_settings);
+    write_file(MAIN, "title_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.hide_dlc_settings);
     write_file(MAIN, "shader_memory_compact = on\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && gi.shader_memory_compact && !gi.mem_bad_line);
     write_file(MAIN, "shader_memory_compact = bad\ntitle_id = 1\n");
@@ -238,6 +260,20 @@ int main(void)
     assert(o2n_game_info_load(&gi, MAIN) && gi.zram_store_mib == 64 && !gi.mem_bad_line);
     write_file(MAIN, "zram_store_mib = 65\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && gi.zram_store_mib == 32 && gi.mem_bad_line == 1);
+    char long_line[768];
+    snprintf(long_line, sizeof(long_line), "title_id = 1\n%-639s%s\nlog_sync_ms = invalid\n",
+             "log_write_ms = 0", "log_sync_ms = 1");
+    write_file(MAIN, long_line);
+    assert(o2n_game_info_load(&gi, MAIN) && gi.resilience_bad_line == 2 && gi.log_bad_line == 3);
+    assert(gi.log_write_ms == 2000 && gi.log_sync_ms == 5000);
+    snprintf(long_line, sizeof(long_line), "title_id = 1\n%-640s", "log_write_ms = 0");
+    write_file(MAIN, long_line);
+    assert(o2n_game_info_load(&gi, MAIN) && gi.resilience_bad_line == 2 && gi.log_write_ms == 2000);
+    snprintf(long_line, sizeof(long_line), "title_id = 1\n%-639s\r\nlog_sync_ms = 1",
+             "log_write_ms = 0");
+    write_file(MAIN, long_line);
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.resilience_bad_line && !gi.log_bad_line);
+    assert(gi.log_write_ms == 0 && gi.log_sync_ms == 1);
     assert(!remove(MAIN));
     check_merge();
     check_modes();

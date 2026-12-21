@@ -14,6 +14,40 @@
  */
 
 #include "nvn_range.h"
+#include "o2n/nvn_ops.h"
+
+/* Same-channel FIFO order alone does not drain work still in an engine. */
+static inline bool o2n_nvn_replay_wait_needed(bool baked, bool passed, bool same_queue,
+                                               bool ordered)
+{
+    return !(baked && passed) && !(same_queue && ordered);
+}
+
+/* Other records can use 3D copies, internal draws or a scene upscale. */
+static inline bool o2n_nvn_rt_can_wait(uint32_t op, bool empty, bool upscale)
+{
+    switch (op) {
+    case OP_RENDER_TARGETS:
+    case OP_VIEWPORTS:
+    case OP_PROGRAM:
+    case OP_SCISSORS:
+    case OP_DEPTH_RANGES:
+    case OP_UBO:
+    case OP_SSBO:
+        return true;
+    case OP_COPY_BUF:
+    case OP_COPY_B2T:
+    case OP_COPY_T2B:
+    case OP_CLEAR_BUF:
+    case OP_BARRIER:
+        return empty;
+    case OP_DISPATCH:
+    case OP_DISPATCH_INDIRECT:
+        return empty && !upscale;
+    default:
+        return false;
+    }
+}
 
 /* Before heap sizing, extra queue memory would reduce the game's heap. */
 #define O2N_QUEUE_CMDMEM (2u << 20)
@@ -124,12 +158,17 @@ typedef struct {
 
 static inline bool o2n_rt_pending(const O2nDirtyTargets *d)
 {
-    return d->count || d->overflow;
+    return d && (d->count || d->overflow);
 }
 
 static inline bool o2n_rt_hazard(const O2nDirtyTargets *d, uint64_t base, uint64_t size)
 {
-    if (d->overflow || !base || !size || size > UINT64_MAX - base) {
+    if (!d) {
+        return false;
+    }
+    const unsigned cap = sizeof(d->range) / sizeof(d->range[0]);
+    if (d->overflow || d->count > cap ||
+        !base || !size || size > UINT64_MAX - base) {
         return o2n_rt_pending(d);
     }
     for (unsigned i = 0; i < d->count; i++) {
@@ -142,16 +181,21 @@ static inline bool o2n_rt_hazard(const O2nDirtyTargets *d, uint64_t base, uint64
 
 static inline void o2n_rt_write(O2nDirtyTargets *d, uint64_t base, uint64_t size)
 {
+    if (!d) {
+        return;
+    }
     if (!base || !size || size > UINT64_MAX - base) {
         d->overflow = true;
         return;
     }
-    for (unsigned i = 0; i < d->count; i++) {
+    const unsigned cap = sizeof(d->range) / sizeof(d->range[0]);
+    unsigned count = d->count < cap ? d->count : cap;
+    for (unsigned i = 0; i < count; i++) {
         if (d->range[i].base <= base && base + size <= d->range[i].end) {
             return;
         }
     }
-    if (d->count == 32) {
+    if (d->count >= cap) {
         d->overflow = true;
         return;
     }
@@ -171,6 +215,9 @@ static inline bool o2n_rt_switch(O2nDirtyTargets *d, bool written, bool overlap)
 /* One delayed barrier still costs one wait unless a game barrier covered it. */
 static inline uint32_t o2n_rt_retire(O2nDirtyTargets *d, bool game)
 {
+    if (!d) {
+        return 0;
+    }
     uint32_t saved = d->deferred - (!game && d->deferred);
     d->count = d->deferred = 0;
     d->overflow = false;
@@ -181,10 +228,13 @@ static inline uint32_t o2n_rt_retire(O2nDirtyTargets *d, bool game)
    A flush for an older pass does not end the current pass. */
 static inline bool o2n_rt_consume(O2nDirtyTargets *d, uint64_t *saved)
 {
-    if (!d->deferred) {
+    if (!d || !d->deferred) {
         return false;
     }
-    *saved += o2n_rt_retire(d, false);
+    uint32_t n = o2n_rt_retire(d, false);
+    if (saved) {
+        *saved += n;
+    }
     return true;
 }
 
@@ -208,13 +258,28 @@ typedef struct {
     bool valid, full;
 } O2nBarrierCoverage;
 
+/* A graphics copy's Full + Image boundary also covers older RT writes. */
+static inline uint32_t o2n_copy_full_complete(O2nBarrierCoverage *last, O2nDirtyTargets *targets,
+                                              uint8_t *rt_written, uint32_t inv, bool reusable)
+{
+    if (!last || !targets || !rt_written) {
+        return 0;
+    }
+    *last = (O2nBarrierCoverage){inv, reusable, true};
+    if (!reusable) {
+        return 0;
+    }
+    *rt_written = 0;
+    return o2n_rt_retire(targets, true);
+}
+
 /* Carry an existing full wait across register-only records while the
    queue's duplicate-barrier tracker still certifies no producer intervened.
    This never replaces either engine semaphore or a cache invalidation. */
 static inline bool o2n_copy_keep_order(bool uninterrupted, const O2nBarrierCoverage *last,
                                        bool ordinary, bool compute, bool tiled)
 {
-    return uninterrupted && last->valid && last->full && ordinary && !compute && !tiled;
+    return uninterrupted && last && last->valid && last->full && ordinary && !compute && !tiled;
 }
 
 static inline bool o2n_copy_marks_valid(uint64_t start, uint64_t ready, uint64_t joined,
@@ -226,6 +291,9 @@ static inline bool o2n_copy_marks_valid(uint64_t start, uint64_t ready, uint64_t
 static inline bool o2n_barrier_covered(O2nBarrierCoverage *last, bool eligible, bool full,
                                        uint32_t inv)
 {
+    if (!last) {
+        return false;
+    }
     if (eligible && last->valid && (!full || last->full) && !(inv & ~last->inv)) {
         return true;
     }
@@ -268,15 +336,13 @@ static inline bool o2n_barrier_covered(O2nBarrierCoverage *last, bool eligible, 
 
 /* --- recorded commands (nvn_cmd.h records) -------------------------------- */
 
-#include "o2n/nvn_ops.h"
-enum { OP_DEFER = OP_COUNT, NVN_OP_COUNT };
 
 /* gpu_timestamps (O2N_TS_*), for nvnDeviceGetTimestampInNanoseconds. */
 uint32_t o2n_nvn_ts_mode(void);
 
 typedef struct {
     uint32_t tex; /* texture slot, 0 none */
-    uint32_t reserved;
+    uint32_t generation;
     NvnView view;
 } RecTarget;
 
@@ -310,6 +376,7 @@ typedef struct {
 typedef struct {
     uint32_t prog; /* program slot */
     uint32_t stages;
+    uint64_t identity;
 } RecProgram;
 
 typedef struct {
@@ -323,15 +390,15 @@ typedef struct {
     uint64_t handle;
 } RecHandle;
 
-/* A deferred bind or push (NVN2 Bind*Deferred, Push*ConstantsDeferred):
-   the plain record it becomes follows (op, its payload). At each submit,
-   defer_snapshot copies n bytes from the game's src into that payload at
-   at. */
+/* The plain record follows this header. Replay fills its own copy of the
+   operand from the game's source during the synchronous submit. */
 typedef struct {
     uint32_t op;
     uint16_t at, n;
     uint64_t src;
 } RecDefer;
+
+uint64_t o2n_nvn_deferred_buffer_addr(uint64_t addr, uint64_t size, bool storage);
 
 /* NVN2 push constants: a group of 8 blocks of 0x100 bytes for the graphics
    stages and one for compute, which their shaders read as constant bank 24
@@ -429,7 +496,7 @@ typedef struct {
 
 typedef struct {
     uint64_t addr;
-    uint32_t n, reserved;
+    uint32_t n, slot, serial;
 } RecPool;
 
 typedef struct {
@@ -649,6 +716,7 @@ typedef struct {
     uint8_t vraw;       /* virtual pools: an address into it was handed out, so every
                            later run is mapped at once (nvn_vpool.c) */
     bool warned; /* a "no room" error was logged for this pool */
+    bool descriptors; /* CPU descriptor writes may use FlushMappedRange */
     bool cmdmem; /* the game gave part of it as command memory (game threads set it) */
     /* Virtual pools (nvn_vpool.c): the GPU range and its mapped runs, or,
        when the boot self-test found no working page mapping, the physical
@@ -687,8 +755,8 @@ extern NvnCensus g_nvn_census[NVN_CENSUS_POOLS];
    NVN_REG_PAGE entries is taken for each range of ids the game registers
    in (a game may register its loaded textures at low ids and its frame
    targets in a ring at high ids, so a table hashed by id would lose some).
-   A handle's id has 20 bits. 20 bytes an entry: 2.5 MiB for textures,
-   640 KiB for images. */
+   A handle's id has 20 bits. Each entry also records the texture generation
+   so a retired slot cannot name an unrelated texture after reuse. */
 #define NVN_REG_IDS (1u << 20)
 #define NVN_REG_PAGE_BITS 8u
 #define NVN_REG_PAGE (1u << NVN_REG_PAGE_BITS)
@@ -696,6 +764,7 @@ extern NvnCensus g_nvn_census[NVN_CENSUS_POOLS];
 #define NVN_REG_IMG_PAGES 128u /* 32768 image ids */
 typedef struct {
     uint32_t slot; /* texture slot, 0 none */
+    uint32_t generation;
     NvnView view;
 } NvnRegEntry;
 uint32_t o2n_nvn_reg_hint(bool image, uint32_t id);
@@ -704,30 +773,6 @@ extern NvnRegEntry g_nvn_reg_img[NVN_REG_IMG_PAGES * NVN_REG_PAGE];
 /* Each id range's page in the table above, plus one; 0 none. */
 extern uint16_t g_nvn_reg_tex_dir[NVN_REG_IDS >> NVN_REG_PAGE_BITS];
 extern uint16_t g_nvn_reg_img_dir[NVN_REG_IDS >> NVN_REG_PAGE_BITS];
-/* The texture last registered at a texture or image id, or NULL. */
-static inline const NvnRegEntry *nvn_reg_find(bool image, uint32_t id)
-{
-    if (id >= NVN_REG_IDS) {
-        return NULL;
-    }
-    uint32_t pg = __atomic_load_n(&(image ? g_nvn_reg_img_dir : g_nvn_reg_tex_dir)[id >>
-                                                                                  NVN_REG_PAGE_BITS],
-                                  __ATOMIC_ACQUIRE);
-    if (!pg) {
-        return NULL;
-    }
-    const NvnRegEntry *e = &(image ? g_nvn_reg_img : g_nvn_reg_tex)[(pg - 1) * NVN_REG_PAGE +
-                                                                    (id & (NVN_REG_PAGE - 1))];
-    return __atomic_load_n(&e->slot, __ATOMIC_ACQUIRE) ? e : NULL;
-}
-/* An image handle's registration. A game may never register an image
-   (nvnTexturePoolRegisterImage) and name texture registrations in its
-   image handles, so those are the fallback. */
-static inline const NvnRegEntry *nvn_reg_find_image(uint32_t id)
-{
-    const NvnRegEntry *e = nvn_reg_find(true, id);
-    return e ? e : nvn_reg_find(false, id);
-}
 /* Set by the game's first image registration (nvnTexturePoolRegisterImage):
    the frame capture follows the compute work after it. */
 extern volatile uint32_t g_nvn_first_image;
@@ -951,6 +996,7 @@ typedef struct {
     uint64_t key;
     uint8_t ncbuf, ntex, nimg, nsbuf, nc2tex, push_buffers;
     bool tiled_upload;
+    uint16_t ubo_slots; /* game UBO slots used as constants or storage */
     NvnBind cbuf[16], tex[NVN_SH_MAX_BIND], img[8], sbuf[16];
     uint64_t c1_gpu; /* its own constants (bank 1), copied at load; 0 none */
     uint32_t c1_size;
@@ -976,6 +1022,8 @@ typedef struct {
        logged that a program needs more than it forwards. */
     uint32_t attr_in, attr_out;
     uint8_t gs_pt, gs_short;
+    bool gfx_stores;
+    bool raw_buffers; /* shader reads the raw global-memory tables */
     /* The hardware header's system values: a pixel shader's inputs (byte
        0x17: bit 0 primitive id, 1 layer, 2 viewport index); another
        stage's outputs (byte 0x35: the same bits, 3 point size) and clip
@@ -989,12 +1037,16 @@ typedef struct {
 } NvnShader;
 
 typedef struct {
-    uint32_t used;
+    uint32_t used; /* 0 free, 1 published, 2 reserved for setup */
+    uint32_t max_scratch; /* published without exposing shader pointers to game threads */
+    uint64_t identity;
     uint32_t n;
     uint64_t key[NVN_STAGES];
     uint8_t keyed[NVN_STAGES];
+    uint8_t stage_index[NVN_STAGES]; /* shader index plus one, zero absent */
     uint32_t state;   /* 0 not loaded, 1 loaded, 2 incomplete (a stage missing) */
     uint32_t dk_mask; /* DkStageFlag mask of the loaded stages */
+    uint64_t generation; /* assigned on each successful load */
     NvnShader *sh[NVN_STAGES];
     /* Each stage's own constants in the game's code (the c1 segment, control
        +0x40..+0x44): CPU address and size, set by nvnProgramSetShaders. Valid
@@ -1008,19 +1060,39 @@ typedef struct {
     uint8_t pg_keep;
 } NvnProgHost;
 
+uint64_t o2n_nvn_program_identity(void);
+
 #define NVN_DIRTY_GFX 1u
 #define NVN_DIRTY_COMPUTE 2u
 #define NVN_VSTATE_NONE 0xFFu
 
+typedef struct {
+    DkViewport vp[16];
+    DkScissor sc[16];
+    uint16_t vp_valid, sc_valid;
+    uint32_t blend[8], write, depth_stencil[2], color;
+    DkGpuAddr index_addr;
+    DkIdxFormat index_type;
+    uint8_t blend_valid, pool_valid;
+    bool write_valid, ds_valid, index_valid, rt_valid, color_valid;
+    uint32_t rt_format[9];
+    DkImageView rt_view[9];
+    bool support_valid;
+    float support_w, support_h;
+} NvnHardwareState;
+
 /* Replay state of one queue: NVN state persists across command buffers. */
 typedef struct {
     O2nDirtyTargets targets;
+    NvnHardwareState hw;
     uint32_t vbo_dirty, vbo_valid;
     DkBufExtents vbo_sent[16];
     uint64_t ubo[6][16][2];  /* per NVN stage: game slot -> addr, size */
     uint64_t ssbo[6][16][2];
     uint64_t tex[6][32];
     uint64_t img[6][8];
+    uint32_t lifecycle_tex[NVN_STAGES], lifecycle_img[NVN_STAGES];
+    uint32_t lifecycle_sep[NVN_STAGES][4]; /* nonzero separate texture handles */
     /* Per NVN stage: separate texture and sampler handles
        (nvnCommandBufferBindSeparateTexture/Sampler), which the driver keeps
        in bank 2 (nvn_dk.c c2_word). */
@@ -1035,9 +1107,15 @@ typedef struct {
     uint32_t gprog[DkStage_MaxGraphics];
     /* Actual emitted bindings survive partial, missing and over-budget programs. */
     const DkShader *bound_graphics[DkStage_MaxGraphics];
+    const DkShader *bound_compute;
+    uint64_t program_generation[NVN_STAGES];
+    uint8_t program_valid;
+    uint64_t descriptor_epoch[2]; /* CPU writes seen by graphics and compute */
+    uint64_t descriptor_barrier_epoch, descriptor_barrier_seen[2];
+    uint32_t descriptor_pool_slot[2], descriptor_pool_serial[2];
     DkResHandle frag_tex0;
     uint32_t pending_queries;
-    uint32_t gfx_image_stages; /* bound graphics stages with load/store images */
+    uint32_t gfx_image_stages; /* graphics stages with possible image/SSBO writes */
     uint32_t cprog;          /* bound compute program slot (its own bind point) */
     uint32_t dirty;          /* NVN_DIRTY_*: bindings to redo before the next draw/dispatch */
     uint8_t pool_lifecycle_dirty; /* target and texture changes since the last observation */
@@ -1172,6 +1250,9 @@ typedef struct {
        clear (nvn_dk.c clear_texture). */
     uint8_t have_rt, have_sc0;
     bool attachmentless;
+    bool rt_bind_pending; /* last_rt and hw.rt_view hold a complete deferred bind */
+    uint8_t disp_targets; /* bound color targets that may still be slim */
+    uint64_t disp_target_epoch;
     RecRenderTargets last_rt;
     /* Last origin-aligned color producer, before a bindless scene stretch. */
     uint32_t scene_gen, scene_w, scene_h;
@@ -1205,6 +1286,7 @@ typedef struct {
     /* Set by nvn_dk.c emit_bindings: a bound shader reads a storage buffer
        the game bound no address for (bit 0 graphics, bit 1 compute). */
     uint8_t sbuf_missing;
+    bool ubo_compute_missing;
     /* A draw or render-target clear since the last game barrier that waits
        for them and invalidates the texture cache (nvn_dk.c
        OP_RENDER_TARGETS: gpu_target_barrier). */
@@ -1231,7 +1313,8 @@ typedef struct {
     bool ce_run, ce_ordered, ce_intervening;
     bool cs_open; /* compute work since the last ordering barrier */
     bool cs_img_open; /* image dispatch pending a compute wait on this queue */
-    bool gfx_img_open; /* graphics image accesses pending a producer writeback */
+    bool gfx_img_open; /* potential graphics image/SSBO writes pending writeback */
+    DkFence *big_return; /* submitted side queue, joined before the next consumer */
     uint8_t pool4_pass; /* pending depth pass telemetry, bucket + 1 */
     uint32_t cs_bits;
     uint64_t cs_keys[8]; /* the open stretch's distinct compute shaders (the first 8) */
@@ -1307,6 +1390,8 @@ static inline uint32_t nvn_pools_top(void)
 extern DkImageDescriptor g_nvn_dummy_tex;
 extern DkSamplerDescriptor g_nvn_dummy_samp;
 extern bool g_nvn_dummy_ok;
+extern uint64_t g_nvn_descriptor_epoch;
+extern uint32_t g_nvn_sampler_aniso_cap;
 #define NVN_RESERVED_DESCRIPTORS 256 /* device info 0x11 / 0x12 */
 
 static inline NvnTexHost *nvn_tex_host(uint32_t slot)
@@ -1316,6 +1401,32 @@ static inline NvnTexHost *nvn_tex_host(uint32_t slot)
     }
     NvnTexHost *b = __atomic_load_n(&g_nvn.tex[(slot - 1) / NVN_TEX_BLOCK], __ATOMIC_ACQUIRE);
     return b ? &b[(slot - 1) % NVN_TEX_BLOCK] : 0;
+}
+
+/* The texture last registered at an ID, while that generation is live. */
+static inline const NvnRegEntry *nvn_reg_find(bool image, uint32_t id)
+{
+    if (id >= NVN_REG_IDS) {
+        return NULL;
+    }
+    uint16_t *dir = image ? g_nvn_reg_img_dir : g_nvn_reg_tex_dir;
+    uint32_t pg = __atomic_load_n(&dir[id >> NVN_REG_PAGE_BITS], __ATOMIC_ACQUIRE);
+    if (!pg || pg > (image ? NVN_REG_IMG_PAGES : NVN_REG_TEX_PAGES)) {
+        return NULL;
+    }
+    const NvnRegEntry *e = &(image ? g_nvn_reg_img : g_nvn_reg_tex)[(pg - 1) * NVN_REG_PAGE +
+                                                                    (id & (NVN_REG_PAGE - 1))];
+    uint32_t slot = __atomic_load_n(&e->slot, __ATOMIC_ACQUIRE);
+    const NvnTexHost *h = nvn_tex_host(slot);
+    return h && __atomic_load_n(&h->used, __ATOMIC_ACQUIRE) &&
+                   h->gen == __atomic_load_n(&e->generation, __ATOMIC_RELAXED) ? e : NULL;
+}
+
+/* Some games use texture registrations for image handles as well. */
+static inline const NvnRegEntry *nvn_reg_find_image(uint32_t id)
+{
+    const NvnRegEntry *e = nvn_reg_find(true, id);
+    return e ? e : nvn_reg_find(false, id);
 }
 
 static inline NvnProgHost *nvn_prog_host(uint32_t slot)
@@ -1333,6 +1444,7 @@ static inline NvnProgHost *nvn_prog_host(uint32_t slot)
    does not show (nvn.c): its replay leaves out the drawing (nvn_dk.c
    unshown_drops). */
 #define NVN_SUBMIT_UNSHOWN 0x1u
+#define NVN_SUBMIT_DEFERRED 0x2u
 
 /* The present gate (nvn.c): frames per shown frame, which the service
    thread sets from the shown frames' timing; whether game.ini has one; the
@@ -1521,13 +1633,13 @@ enum {
     NC_TEX_INIT,        /* p[0] NvnTex (filled by the caller), a[3] the game's return
                            address; out: slot in a[0] */
     NC_TEX_INIT_NATIVE, /* p[0] NvnTex, a[3..5] decoder pool, slot, BGR;
-                           out: texture slot, size, GPU address in a[0..2] */
-    NC_TEX_FINI,        /* a[0] slot */
-    NC_SAMPLER_DESC,    /* p[0] NvnSamplerParams, out[0] DkSamplerDescriptor */
+                           out: texture slot, size, GPU address, generation in a[0..3] */
+    NC_TEX_FINI,        /* a[0] slot, a[1] generation */
+    NC_SAMPLER_DESC,    /* a[0] anisotropy cap, p[0] NvnSamplerParams, out[0] descriptor */
     NC_WIN_INIT,        /* a[0] window slot */
     NC_WIN_FINI,
     NC_PRESENT,         /* a[0] queue, a[1] window, a[2] index */
-    NC_PROG_FREE,       /* a[0] program slot */
+    NC_PROG_FREE,       /* a[0] program slot, a[1] identity */
     NC_PROG_BLOCK,      /* a[0] block of the program table to make */
     NC_DEVICE_RESET,    /* close the device if no queue, window or pool block is left */
     NC_GUARD_TEST,      /* self-test: provoke a deko3d error; result 0 if the guard caught it */

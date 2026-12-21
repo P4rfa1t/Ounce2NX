@@ -13,7 +13,7 @@
 // every register as the stub had it, the vector ones too: the stub stands for
 // one instruction, so the game may hold something in each of them. The kernel
 // keeps only q8..q15 of those over an SVC, and the C code uses none of them.
-// The flags may change (the stub has the game's).
+// The counter is flagless. Save the game's NZCV across the slow path.
     .global o2n_spin_entry
     .type o2n_spin_entry, %function
     .balign 16
@@ -31,6 +31,8 @@ o2n_spin_entry:
     stp  x25, x26, [sp, #0xD0]
     stp  x27, x28, [sp, #0xE0]
     stp  x29, x30, [sp, #0xF0]      // a frame record, for the reports
+    mrs  x3, nzcv
+    str  x3, [sp, #0x138]          // O2nSpinState.nzcv
     stp  x4, x5, [sp, #0x100]
     stp  x6, x7, [sp, #0x110]
     add  x29, sp, #0xF0
@@ -71,6 +73,8 @@ o2n_spin_entry:
     ldp  x12, x13, [sp, #0x60]
     ldp  x10, x11, [sp, #0x50]
     ldp  x8, x9, [sp, #0x40]
+    ldr  x3, [sp, #0x138]
+    msr  nzcv, x3
     add  sp, sp, #0x140
     ldp  x2, x3, [sp, #16]          // the counter's own end
     ldp  x0, x1, [sp], #32

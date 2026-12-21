@@ -47,7 +47,7 @@ static uint32_t restore(uint64_t a, bool fault, bool lazy, RestoreReason *why)
         *why = RESTORE_MEMORY;
     }
     /* Publish before the reserve check and before stopping any peers.
-       fault_wait / aside_map and gb_ahead retry after dropping phys_owner. */
+       The caller must drop phys_owner before waiting for the reader. */
     if (!lazy && o2n_zram_card_request(&g_o2n_zram, a)) {
         if (why) {
             *why = RESTORE_CARD;
@@ -180,10 +180,16 @@ static uint32_t aside_map(uint64_t far, uint64_t tls, RestoreReason *why)
         *why = RESTORE_MEMORY;
     }
     O2nCommit *c = &g_o2n_commit;
+    if (!far || !tls) {
+        return UINT32_MAX;
+    }
     if (far - c->base < __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE)) {
         uint64_t idx = (far - c->base) >> c->shift;
         if (o2n_commit_zrec(c, idx)) {
             return restore(idx, true, true, why);
+        }
+        if (!c->map || !c->bitmap) {
+            return UINT32_MAX;
         }
         uint32_t rc = c->map(c->base + (idx << c->shift), 1ull << c->shift);
         if (!rc && o2n_commit_mark(c, idx)) {
@@ -243,16 +249,43 @@ bool o2n_commit_aside_fault(uint64_t far, uint32_t reason)
         svcSleepThread(1000000);
     } else {
         RestoreReason why;
+        O2nZramCard *card = g_o2n_zram.card;
+        uint32_t seq = card ? __atomic_load_n(&card->result_seq, __ATOMIC_ACQUIRE) : 0;
+        uint64_t card_started = 0;
+        uint64_t card_budget = 0;
         rc = aside_map(far, tls, &why);
         if (o2n_commit_rc_waits(rc) && why == RESTORE_MEMORY &&
             o2n_reclaim_release_reserve(0)) {
             rc = aside_map(far, tls, &why);
         }
-        for (uint32_t i = 0; o2n_commit_rc_waits(rc) && i < c->oom_tries; i++) {
+        for (uint32_t tries = 0; o2n_commit_rc_waits(rc) && tries < c->oom_tries;) {
+            uint64_t now = armGetSystemTick();
+            bool wait_card = why == RESTORE_CARD && card;
+            if (wait_card && !card_started) {
+                card_started = now;
+                card_budget = armNsToTicks((uint64_t)(c->oom_tries - tries) * O2N_COMMIT_OOM_WAIT_NS);
+            }
+            uint64_t elapsed = card_started ? now - card_started : 0;
+            if ((card_started && elapsed >= card_budget) ||
+                __atomic_load_n(&g_o2n_phys_owner, __ATOMIC_RELAXED) == tls) {
+                break;
+            }
             note_retry(why);
             o2n_mem_request(why | O2N_WAIT_RESTORE);
             __atomic_add_fetch(&c->oom_waits, 1, __ATOMIC_RELAXED);
-            svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
+            /* Snapshot before the attempt to cover a result that arrives
+               after submission but before WaitForAddress parks this thread. */
+            if (wait_card) {
+                uint64_t left = armTicksToNs(card_budget - elapsed);
+                svcWaitForAddress(&card->result_seq, ArbitrationType_WaitIfEqual, (s32)seq,
+                                  left < O2N_COMMIT_OOM_WAIT_NS ? left : O2N_COMMIT_OOM_WAIT_NS);
+            } else {
+                svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
+                tries++;
+            }
+            if (card) {
+                seq = __atomic_load_n(&card->result_seq, __ATOMIC_ACQUIRE);
+            }
             rc = aside_map(far, tls, &why);
         }
         if (o2n_commit_rc_waits(rc)) {

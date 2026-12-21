@@ -26,7 +26,7 @@ typedef struct {
     uint32_t seq;  /* odd while the writer changes the spans */
     uint32_t n;
     uint32_t lost; /* an add found no room or overlapped a span: finds give up */
-    uint32_t pad;
+    uint32_t hint; /* last matching index + 1; advisory, checked under seq */
     O2nSpan e[O2N_SPANSET_CAP];
 } O2nSpanSet;
 
@@ -40,9 +40,11 @@ uint32_t o2n_spanset_drop(O2nSpanSet *s, uint32_t tag);
 bool o2n_spanset_remove(O2nSpanSet *s, uint64_t lo, uint32_t tag);
 /* Any thread. 1: a span holds a (*tag its tag), 0: none does, -1: no answer
    (the writer was at work for every try, or lost is set). */
-int o2n_spanset_find(const O2nSpanSet *s, uint64_t a, uint32_t *tag);
+int o2n_spanset_find(O2nSpanSet *s, uint64_t a, uint32_t *tag);
 /* Any thread. As o2n_spanset_find, with the whole span (lo, hi, tag, aux)
    in *out when one holds a. */
-int o2n_spanset_find_span(const O2nSpanSet *s, uint64_t a, O2nSpan *out);
+int o2n_spanset_find_span(O2nSpanSet *s, uint64_t a, O2nSpan *out);
+/* Writer: discard all spans, including a previous lost state. */
+void o2n_spanset_clear(O2nSpanSet *s);
 
 #endif

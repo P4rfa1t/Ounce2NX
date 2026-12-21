@@ -22,11 +22,10 @@
  * run shows whether the card's slow reads follow its writes.
  *
  * Portable (tested on the host, tests/cardq.c); the counters are in
- * src/runtime/packcard_io.c, read and written with atomics only (general
+ * src/runtime/reclaim.c, read and written with atomics only (general
  * registers: the exception entry counts its reads too).
  */
-#ifndef O2N_CARDQ_H
-#define O2N_CARDQ_H
+#pragma once
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -88,7 +87,7 @@ typedef struct {
     uint64_t near_max[O2N_CARDQ_NEARS];
 } O2nCardQ;
 
-/* The run's counters (src/runtime/packcard_io.c). */
+/* The run's counters (src/runtime/reclaim.c). */
 extern O2nCardQ g_o2n_cardq;
 
 /* A read begins at tick now: O2N_CARDQ_IN_STORE and the other bits above. */
@@ -152,7 +151,7 @@ static inline void o2n_cardq_file_begin(O2nCardQ *q)
 
 static inline void o2n_cardq_file_end(O2nCardQ *q, uint64_t now)
 {
-    __atomic_store_n(&q->file_end, now, __ATOMIC_RELAXED);
+    o2n_cardq_max(&q->file_end, now);
     __atomic_sub_fetch(&q->file_writing, 1u, __ATOMIC_ACQ_REL);
 }
 
@@ -174,5 +173,3 @@ static inline uint64_t o2n_cardq_pause(uint32_t readers, bool urgent, uint64_t p
     }
     return O2N_CARDQ_STEP_NS;
 }
-
-#endif

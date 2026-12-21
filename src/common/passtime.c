@@ -2,11 +2,16 @@
    NVN service thread. */
 
 #include "o2n/passtime.h"
+#include "o2n/nvn_abi.h"
+#include "o2n/replay_cache.h"
 
 #include <string.h>
 
 void o2n_pt_init(O2nPassTable *t)
 {
+    if (!t) {
+        return;
+    }
     memset(t, 0, sizeof(*t));
     t->e[O2N_PT_NONE].used = true;
     t->e[O2N_PT_OTHER].used = true;
@@ -16,6 +21,9 @@ void o2n_pt_init(O2nPassTable *t)
 bool o2n_pt_runs(O2nPassTable *t, const volatile O2nPassReport *m, const uint16_t *pass,
                  const bool *copy, uint32_t n)
 {
+    if (!t || !m || !pass || !copy || n > UINT32_MAX / 2) {
+        return false;
+    }
     uint64_t prev = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint64_t start = m[2 * i].ts, end = m[2 * i + 1].ts;
@@ -218,6 +226,9 @@ static uint32_t sibling(const O2nPassTable *t, uint32_t i)
 uint32_t o2n_pt_find(O2nPassTable *t, const O2nPassShape *s, uint64_t frame,
                      uint64_t keep_after)
 {
+    if (!t || !s) {
+        return O2N_PT_OTHER;
+    }
     /* The hashes first: 8 bytes an entry, where an entry is some 470 and
        the table more than the CPU's first cache holds. A find runs at
        every render-target bind. */
@@ -332,7 +343,7 @@ static void heavy_add(uint64_t *keys, uint64_t *n, uint64_t key, uint8_t *hint)
 
 void o2n_pt_draw(O2nPassTable *t, uint32_t i, uint64_t key)
 {
-    if (i >= O2N_PT_SHAPES) {
+    if (!t || i >= O2N_PT_SHAPES) {
         return;
     }
     O2nPassEnt *e = &t->e[i];
@@ -342,7 +353,7 @@ void o2n_pt_draw(O2nPassTable *t, uint32_t i, uint64_t key)
 
 void o2n_pt_draw_vs(O2nPassTable *t, uint32_t i, uint64_t key)
 {
-    if (i >= O2N_PT_SHAPES) {
+    if (!t || i >= O2N_PT_SHAPES) {
         return;
     }
     heavy_add(t->e[i].vs_key, t->e[i].vs_n, key, &t->e[i].vs_hint);
@@ -350,7 +361,7 @@ void o2n_pt_draw_vs(O2nPassTable *t, uint32_t i, uint64_t key)
 
 void o2n_pt_dispatch(O2nPassTable *t, uint32_t i, uint64_t groups)
 {
-    if (i >= O2N_PT_SHAPES) {
+    if (!t || i >= O2N_PT_SHAPES) {
         return;
     }
     t->e[i].dispatches++;
@@ -359,7 +370,7 @@ void o2n_pt_dispatch(O2nPassTable *t, uint32_t i, uint64_t groups)
 
 void o2n_pt_draw_vp(O2nPassTable *t, uint32_t i, uint32_t w, uint32_t h)
 {
-    if (i >= O2N_PT_SHAPES || !w || !h) {
+    if (!t || i >= O2N_PT_SHAPES || !w || !h) {
         return;
     }
     O2nPassEnt *e = &t->e[i];
@@ -374,6 +385,9 @@ bool o2n_pt_charge(O2nPassTable *t, const uint64_t *ts, const uint8_t *kind,
                    const uint16_t *shape, uint32_t n, const uint64_t *const *ctr,
                    uint64_t *busy, uint64_t *end, uint32_t *timed)
 {
+    if (!t || !busy || !end || !timed || (n && (!ts || !kind || !shape))) {
+        return false;
+    }
     *busy = *end = 0;
     *timed = 0;
     if (n && !ts[n - 1]) {
@@ -435,9 +449,16 @@ bool o2n_pt_charge(O2nPassTable *t, const uint64_t *ts, const uint8_t *kind,
 }
 
 void o2n_pt_gaps(const uint64_t *ts, const uint8_t *kind, const uint8_t *from, uint32_t n,
-                 uint64_t *split, uint64_t *split_unshown, uint64_t *submit, uint64_t *first)
+                 uint64_t *split, uint64_t *split_unshown, uint64_t *submit, uint64_t *resume,
+                 uint64_t *first)
 {
-    *split = *split_unshown = *submit = *first = 0;
+    if (!split || !split_unshown || !submit || !resume || !first) {
+        return;
+    }
+    *split = *split_unshown = *submit = *resume = *first = 0;
+    if (!ts || !kind || !from) {
+        return;
+    }
     for (uint32_t k = 0; k < n; k++) {
         if (kind[k] != O2N_PT_SUBMIT_START || !ts[k]) {
             continue;
@@ -456,12 +477,17 @@ void o2n_pt_gaps(const uint64_t *ts, const uint8_t *kind, const uint8_t *from, u
             }
         } else if (f == O2N_PT_FROM_SUBMIT) {
             *submit += ts[k] - ts[k - 1];
+        } else if (f == O2N_PT_FROM_RESUME || f == O2N_PT_FROM_SCENE) {
+            *resume += ts[k] - ts[k - 1];
         }
     }
 }
 
 uint32_t o2n_pt_merge_sizes(O2nPassTable *t, uint64_t keep_after)
 {
+    if (!t) {
+        return 0;
+    }
     uint32_t n = 0;
     for (uint32_t i = O2N_PT_FIRST; i < O2N_PT_SHAPES; i++) {
         O2nPassEnt *e = &t->e[i];
@@ -481,6 +507,9 @@ uint32_t o2n_pt_merge_sizes(O2nPassTable *t, uint64_t keep_after)
 
 uint32_t o2n_pt_order(const O2nPassTable *t, uint16_t *order, uint32_t max)
 {
+    if (!t || !order || !max) {
+        return 0;
+    }
     uint32_t n = 0;
     for (uint32_t i = 0; i < O2N_PT_SHAPES; i++) {
         if (!t->e[i].used || !t->e[i].ticks) {
@@ -506,6 +535,9 @@ uint32_t o2n_pt_order(const O2nPassTable *t, uint16_t *order, uint32_t max)
 
 void o2n_pt_reset(O2nPassTable *t)
 {
+    if (!t) {
+        return;
+    }
     for (uint32_t i = 0; i < O2N_PT_SHAPES; i++) {
         O2nPassEnt *e = &t->e[i];
         e->copy_ticks = e->draw_ticks = 0;
@@ -529,6 +561,9 @@ void o2n_pt_reset(O2nPassTable *t)
 
 uint32_t o2n_dt_groups(const O2nDrawTable *t, bool vertex, O2nDrawGroup *top, uint32_t cap)
 {
+    if (!t || !top || !cap) {
+        return 0;
+    }
     /* Run once per reporting window, only for opt-in draw timing. */
     bool seen[O2N_DT_ENTRIES] = {false};
     uint32_t n = 0;
@@ -564,11 +599,16 @@ uint32_t o2n_dt_groups(const O2nDrawTable *t, bool vertex, O2nDrawGroup *top, ui
 
 void o2n_dt_init(O2nDrawTable *t)
 {
-    memset(t, 0, sizeof(*t));
+    if (t) {
+        memset(t, 0, sizeof(*t));
+    }
 }
 
 uint16_t o2n_dt_find(O2nDrawTable *t, uint16_t pass, uint64_t vs, uint64_t ps, uint64_t frame)
 {
+    if (!t || pass >= O2N_PT_SHAPES) {
+        return O2N_DT_NONE;
+    }
     uint32_t free_i = O2N_DT_NONE;
     for (uint32_t i = 0; i < O2N_DT_ENTRIES; i++) {
         O2nDrawEnt *e = &t->e[i];
@@ -596,44 +636,171 @@ uint16_t o2n_dt_find(O2nDrawTable *t, uint16_t pass, uint64_t vs, uint64_t ps, u
     return (uint16_t)free_i;
 }
 
-bool o2n_dt_charge(O2nDrawTable *t, const uint64_t *ts, const uint16_t *ent, const bool *start,
-                   uint32_t n, const uint64_t *const *ctr, uint64_t *busy)
+O2nGameBarrier o2n_game_barrier(uint32_t bits, bool extra_l2)
 {
+    O2nGameBarrier b = {0};
+    if (bits & NVN_BARRIER_ORDER_INDIRECT_DATA) {
+        b.order = O2N_BARRIER_FULL;
+    } else if (bits & NVN_BARRIER_ORDER_PRIMITIVES) {
+        b.order = O2N_BARRIER_PRIMITIVES;
+    } else if (bits & NVN_BARRIER_ORDER_FRAGMENTS) {
+        b.order = O2N_BARRIER_FRAGMENTS;
+    } else if (bits & NVN_BARRIER_ORDER_FRAGMENTS_TILED) {
+        b.order = O2N_BARRIER_TILES;
+    }
+    if (bits & NVN_BARRIER_INVALIDATE_TEXTURE) {
+        b.inv |= O2N_BARRIER_INV_IMAGE;
+    }
+    if (bits & NVN_BARRIER_INVALIDATE_SHADER) {
+        b.inv |= O2N_BARRIER_INV_SHADER;
+    }
+    if (bits & NVN_BARRIER_INVALIDATE_TEXTURE_DESCRIPTOR) {
+        b.inv |= O2N_BARRIER_INV_DESCRIPTORS;
+    }
+    if (bits & NVN_BARRIER_INVALIDATE_ZCULL) {
+        b.inv |= O2N_BARRIER_INV_ZCULL;
+    }
+    if ((bits & NVN_BARRIER_INVALIDATE_L2_CACHE) ||
+        (extra_l2 && (b.inv & (O2N_BARRIER_INV_IMAGE | O2N_BARRIER_INV_SHADER)))) {
+        b.inv |= O2N_BARRIER_INV_L2;
+    }
+    return b;
+}
+
+bool o2n_game_barrier_keeps(uint32_t op, bool state_sets)
+{
+    if (o2n_copy_state(op)) {
+        return true;
+    }
+    switch (op) {
+    case OP_BARRIER:
+    case OP_BLEND:
+    case OP_COLOR:
+    case OP_CHMASK:
+    case OP_DEPTH_STENCIL:
+    case OP_POLYGON:
+    case OP_POLY_OFFSET:
+    case OP_STENCIL:
+    case OP_RAST_DISCARD:
+    case OP_MULTISAMPLE:
+    case OP_VATTRIB:
+    case OP_VSTREAM:
+    case OP_PRIM_RESTART:
+    case OP_PATCH_SIZE:
+    case OP_DEPTH_BOUNDS:
+        return true;
+    case OP_STATE:
+        return state_sets;
+    default:
+        return false;
+    }
+}
+
+O2nGameBarrier o2n_game_barrier_delta(O2nGameBarrier *covered, O2nGameBarrier request,
+                                    bool reusable)
+{
+    if (!covered) {
+        return request;
+    }
+    if (!reusable || request.order == O2N_BARRIER_FULL ||
+        request.order == O2N_BARRIER_TILES || (request.inv & O2N_BARRIER_INV_L2)) {
+        *covered = (O2nGameBarrier){0};
+        return request;
+    }
+    if (request.order > covered->order) {
+        /* A previous invalidation may have run before these producers
+           completed. Repeat the requested flags after the stronger wait. */
+        *covered = request;
+        return request;
+    }
+    uint32_t added = request.inv & ~covered->inv;
+    covered->inv |= added;
+    return (O2nGameBarrier){O2N_BARRIER_NONE, added};
+}
+
+bool o2n_dt_charge(O2nDrawTable *t, const uint64_t *ts, const uint16_t *ent, const bool *start,
+                   const uint16_t *pass, uint32_t n, const uint64_t *const *ctr, uint64_t *busy)
+{
+    if (!t || !ts || !ent || !start || !busy) {
+        return false;
+    }
     *busy = 0;
     if (!n || !ts[n - 1]) {
         return false;
     }
     uint64_t b = 0;
-    uint32_t from = 0;
-    for (uint32_t k = 0; k + 1 < n; k++) {
-        if (start[k]) {
-            from = k;
+    for (uint32_t from = 0; from < n;) {
+        uint32_t to = from + 1;
+        while (to < n && !start[to]) {
+            to++;
         }
-        if (start[k + 1]) {
-            if (ts[k] && ts[from] && ts[k] >= ts[from]) {
-                b += ts[k] - ts[from]; /* the submit that ends at mark k */
-            }
-            continue; /* the gap between two submits */
-        }
-        uint16_t i = ent[k];
-        if (i == O2N_DT_NONE || i >= O2N_DT_ENTRIES || !t->e[i].used) {
-            continue;
-        }
-        if (!ts[k] || !ts[k + 1] || ts[k + 1] < ts[k]) {
-            t->lost++;
-            continue;
-        }
-        O2nDrawEnt *e = &t->e[i];
-        e->ticks += ts[k + 1] - ts[k];
-        e->draws++;
-        for (uint32_t c = 0; ctr && c < O2N_DT_CTRS; c++) {
-            if (ctr[c] && ctr[c][k + 1] >= ctr[c][k]) {
-                e->ctr[c] += ctr[c][k + 1] - ctr[c][k];
+        uint32_t end = to - 1;
+        /* A missing interior mark leaves an unattributed gap. An incomplete
+           or unordered submit cannot contribute a consistent busy interval. */
+        uint64_t prev = ts[from];
+        bool valid = prev && ts[end];
+        for (uint32_t k = from + 1; valid && k <= end; k++) {
+            if (ts[k]) {
+                valid = ts[k] >= prev;
+                prev = ts[k];
             }
         }
-    }
-    if (ts[n - 1] && ts[from] && ts[n - 1] >= ts[from]) {
-        b += ts[n - 1] - ts[from];
+        if (!valid) {
+            for (uint32_t k = from; k < end; k++) {
+                t->lost += ent[k] < O2N_DT_ENTRIES && t->e[ent[k]].used;
+            }
+            from = to;
+            continue;
+        }
+        uint64_t classified = 0;
+        for (uint32_t k = from; k < end; k++) {
+            uint16_t i = ent[k];
+            bool draw = i < O2N_DT_ENTRIES && t->e[i].used;
+            if (!ts[k] || !ts[k + 1]) {
+                t->lost += draw;
+                continue;
+            }
+            uint64_t ticks = ts[k + 1] - ts[k];
+            classified += ticks;
+            if (!draw) {
+                unsigned source = O2N_DT_BARRIER - (unsigned)i;
+                unsigned bucket = O2N_DT_OUT_OTHER;
+                if (source < O2N_DT_BARRIER_SOURCES) {
+                    t->barrier[source].ticks += ticks;
+                    t->barrier[source].count++;
+                    bucket = O2N_DT_OUT_BARRIER;
+                } else if (i == O2N_DT_CLEAR) {
+                    bucket = O2N_DT_OUT_CLEAR;
+                } else if (i == O2N_DT_COPY) {
+                    bucket = O2N_DT_OUT_COPY;
+                } else if (i >= O2N_DT_WAIT_BASE && i < O2N_DT_QUERY) {
+                    uint32_t pair = i - O2N_DT_WAIT_BASE;
+                    t->wait[pair].ticks += ticks;
+                    t->wait[pair].count++;
+                    bucket = O2N_DT_OUT_OP_WAIT;
+                } else if (i <= O2N_DT_QUEUE_WAIT && i >= O2N_DT_QUERY) {
+                    bucket = O2N_DT_OUT_QUEUE_WAIT + (O2N_DT_QUEUE_WAIT - i);
+                }
+                t->outside[bucket] += ticks;
+                t->outside_count[bucket]++;
+                if (pass && pass[k] < O2N_PT_SHAPES) {
+                    t->pass_outside[pass[k]][bucket] += ticks;
+                }
+                continue;
+            }
+            O2nDrawEnt *e = &t->e[i];
+            e->ticks += ticks;
+            e->draws++;
+            for (uint32_t c = 0; ctr && c < O2N_DT_CTRS; c++) {
+                if (ctr[c] && ctr[c][k + 1] >= ctr[c][k]) {
+                    e->ctr[c] += ctr[c][k + 1] - ctr[c][k];
+                }
+            }
+        }
+        uint64_t span = ts[end] - ts[from];
+        b += span;
+        t->outside[O2N_DT_OUT_OTHER] += span - classified;
+        from = to;
     }
     t->frames++;
     t->busy += b;
@@ -643,6 +810,9 @@ bool o2n_dt_charge(O2nDrawTable *t, const uint64_t *ts, const uint16_t *ent, con
 
 uint32_t o2n_dt_order(const O2nDrawTable *t, uint16_t *order, uint32_t max)
 {
+    if (!t || !order || !max) {
+        return 0;
+    }
     uint32_t n = 0;
     for (uint32_t i = 0; i < O2N_DT_ENTRIES; i++) {
         if (!t->e[i].used || !t->e[i].ticks) {
@@ -667,6 +837,9 @@ uint32_t o2n_dt_order(const O2nDrawTable *t, uint16_t *order, uint32_t max)
 
 uint32_t o2n_dt_by_pass(const O2nDrawTable *t, O2nDrawPassSum out[O2N_PT_SHAPES], uint64_t *all)
 {
+    if (!t || !out || !all) {
+        return 0;
+    }
     uint32_t n = 0;
     *all = 0;
     for (uint32_t i = 0; i < O2N_DT_ENTRIES; i++) {
@@ -704,6 +877,9 @@ uint32_t o2n_dt_by_pass(const O2nDrawTable *t, O2nDrawPassSum out[O2N_PT_SHAPES]
 
 void o2n_dt_reset(O2nDrawTable *t, uint64_t keep_after)
 {
+    if (!t) {
+        return;
+    }
     for (uint32_t i = 0; i < O2N_DT_ENTRIES; i++) {
         O2nDrawEnt *e = &t->e[i];
         e->ticks = e->draws = 0;
@@ -713,4 +889,9 @@ void o2n_dt_reset(O2nDrawTable *t, uint64_t keep_after)
         }
     }
     t->frames = t->busy = t->lost = 0;
+    memset(t->outside, 0, sizeof(t->outside));
+    memset(t->outside_count, 0, sizeof(t->outside_count));
+    memset(t->pass_outside, 0, sizeof(t->pass_outside));
+    memset(t->barrier, 0, sizeof(t->barrier));
+    memset(t->wait, 0, sizeof(t->wait));
 }

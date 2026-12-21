@@ -1,6 +1,7 @@
 #include "o2n/nvn_cmd.h"
 
 #include "o2n/util.h"
+#include "o2n/nvn_ops.h"
 
 #define ADDR_MASK O2N_NVN_CTL_ADDR_MASK
 #define LEN_MASK O2N_NVN_CTL_LEN_MASK
@@ -132,6 +133,9 @@ static void spill_give_back(O2nNvnCmd *c)
 
 void o2n_nvn_cmd_init(O2nNvnCmd *c, void *dev)
 {
+    if (!c) {
+        return;
+    }
     uint64_t game10 = c->game10;
     uint32_t magic = c->magic;
     /* Set up before: what the last round wrote stays for the next round's
@@ -162,7 +166,7 @@ void o2n_nvn_cmd_init(O2nNvnCmd *c, void *dev)
 
 void o2n_nvn_cmd_fini(O2nNvnCmd *c)
 {
-    if (c->magic != O2N_NVN_CMD_MAGIC) {
+    if (!c || c->magic != O2N_NVN_CMD_MAGIC) {
         return;
     }
     spill_give_back(c);
@@ -172,25 +176,33 @@ void o2n_nvn_cmd_fini(O2nNvnCmd *c)
 
 void o2n_nvn_cmd_set_callback(O2nNvnCmd *c, O2nNvnMemCb cb)
 {
-    c->cb = cb;
+    if (c) {
+        c->cb = cb;
+    }
 }
 
 void o2n_nvn_cmd_set_callback_data(O2nNvnCmd *c, void *data)
 {
-    c->cb_data = data;
+    if (c) {
+        c->cb_data = data;
+    }
 }
 
 uint32_t g_o2n_nvn_cb_skipped;
 
 void o2n_nvn_cmd_set_callback_enabled(O2nNvnCmd *c, int event, bool on)
 {
+    if (!c) {
+        return;
+    }
     uint32_t bit = 1u << (event & 1);
     c->cb_off = on ? c->cb_off & ~bit : c->cb_off | bit;
 }
 
 static bool ctl_room(const O2nNvnCmd *c, size_t n)
 {
-    return c->ctl && (size_t)(c->ctl_end - c->ctl) >= n;
+    return c->ctl && c->ctl_end && c->ctl_end >= c->ctl &&
+           (size_t)(c->ctl_end - c->ctl) >= n;
 }
 
 /* The least the Switch 2 driver asks the game's memory callback for (read in
@@ -274,6 +286,11 @@ static void close_piece(O2nNvnCmd *c, bool defer)
     if (!c->piece) {
         return;
     }
+    if (!c->cur || !c->end || c->cur < c->piece || c->cur > c->end) {
+        c->piece = NULL;
+        c->drops++;
+        return;
+    }
     uint64_t len = (uint64_t)(c->cur - c->piece);
     uint64_t e = piece_entry(c->piece, len);
     c->piece = NULL;
@@ -300,6 +317,10 @@ static void flush_pending(O2nNvnCmd *c)
 
 void o2n_nvn_cmd_add_command(O2nNvnCmd *c, void *mem, size_t size)
 {
+    if (!c || !mem || size > UINTPTR_MAX - (uintptr_t)mem ||
+        (uintptr_t)mem > UINTPTR_MAX - 7) {
+        return;
+    }
     /* Inside a game call: the control entry of the piece this ends is
        written at the next record, not here, so that the game's
        control-memory callback never runs inside this call. */
@@ -323,6 +344,10 @@ void o2n_nvn_cmd_add_command(O2nNvnCmd *c, void *mem, size_t size)
 
 void o2n_nvn_cmd_add_control(O2nNvnCmd *c, void *mem, size_t size)
 {
+    if (!c || !mem || size > UINTPTR_MAX - (uintptr_t)mem ||
+        (uintptr_t)mem > UINTPTR_MAX - 7) {
+        return;
+    }
     uint8_t *m = (uint8_t *)mem;
     uintptr_t a = ((uintptr_t)m + 7) & ~(uintptr_t)7;
     size_t skip = (size_t)(a - (uintptr_t)m);
@@ -341,7 +366,11 @@ void o2n_nvn_cmd_add_control(O2nNvnCmd *c, void *mem, size_t size)
 
 void o2n_nvn_cmd_begin(O2nNvnCmd *c)
 {
+    if (!c) {
+        return;
+    }
     c->recording = 1;
+    c->has_deferred = 0;
     c->handle = NULL;
     c->piece = NULL;
     c->pending = 0;
@@ -349,7 +378,7 @@ void o2n_nvn_cmd_begin(O2nNvnCmd *c)
 
 uint64_t o2n_nvn_cmd_end(O2nNvnCmd *c)
 {
-    if (!c->recording) {
+    if (!c || !c->recording) {
         return 0;
     }
     flush_pending(c);
@@ -378,25 +407,40 @@ uint64_t o2n_nvn_cmd_end(O2nNvnCmd *c)
     return h;
 }
 
+/* Memory callbacks may replace both buffers and leave a pending piece.
+   Keep that uncommon recovery out of the record-writing path. */
+static __attribute__((noinline)) bool put_refill(O2nNvnCmd *c, size_t n)
+{
+    if (!c) {
+        return false;
+    }
+    close_piece(c, false);
+    if (!spill_command(c, n)) {
+        call_cb(c, O2N_NVN_OUT_OF_COMMAND_MEMORY, n);
+        flush_pending(c);
+    }
+    return c->cur && c->end && c->end >= c->cur && (size_t)(c->end - c->cur) >= n;
+}
+
 void *o2n_nvn_cmd_put(O2nNvnCmd *c, uint32_t op, uint32_t payload)
 {
+    if (!c) {
+        return NULL;
+    }
     if (!c->recording) {
         c->drops++;
         return NULL;
     }
-    size_t n = ((size_t)payload + 8 + 7) & ~(size_t)7;
-    if (n > O2N_NVN_REC_MAX) {
+    if (payload > O2N_NVN_REC_MAX - 8) {
         c->drops++;
         return NULL;
     }
-    flush_pending(c);
-    if ((size_t)(c->end - c->cur) < n || !c->cur) {
-        close_piece(c, false);
-        if (!spill_command(c, n)) {
-            call_cb(c, O2N_NVN_OUT_OF_COMMAND_MEMORY, n);
-            flush_pending(c);
-        }
-        if (!c->cur || (size_t)(c->end - c->cur) < n) {
+    size_t n = ((size_t)payload + 8 + 7) & ~(size_t)7;
+    if (__builtin_expect(c->pending != 0, 0)) {
+        flush_pending(c);
+    }
+    if (!c->cur || !c->end || c->end < c->cur || (size_t)(c->end - c->cur) < n) {
+        if (!put_refill(c, n)) {
             c->drops++;
             return NULL;
         }
@@ -410,6 +454,7 @@ void *o2n_nvn_cmd_put(O2nNvnCmd *c, uint32_t op, uint32_t payload)
     uint32_t *h = (uint32_t *)c->cur;
     h[0] = op;
     h[1] = (uint32_t)n;
+    c->has_deferred |= op == OP_DEFER;
     c->cur += n;
     if (!c->spill_cmd) {
         c->cmd_used += n;
@@ -430,14 +475,82 @@ static bool call_counted(bool ok, uint64_t handle)
     return ok;
 }
 
+static int deferred_flag(uint64_t link)
+{
+    uint32_t tag = (uint32_t)((link >> 44) & LEN_MASK);
+    return link >> 62 == O2N_NVN_CTL_LINK && tag >= O2N_NVN_DEFER_LINK_TAG &&
+                   tag <= O2N_NVN_DEFER_LINK_TAG + 1
+               ? (int)(tag - O2N_NVN_DEFER_LINK_TAG)
+               : -1;
+}
+
+uint64_t o2n_nvn_cmd_tag_deferred(O2nNvnCmd *c, uint64_t handle)
+{
+    if (!c || !handle || (handle & 7) || !ctl_room(c, sizeof(uint64_t))) {
+        return handle;
+    }
+    uint64_t *tag = (uint64_t *)c->ctl;
+    *tag = link_entry((const uint8_t *)(uintptr_t)handle) |
+           (uint64_t)(O2N_NVN_DEFER_LINK_TAG + c->has_deferred) << 44;
+    c->ctl += sizeof(*tag);
+    if (!c->spill_ctl) {
+        c->ctl_used += sizeof(*tag);
+    }
+    return (uint64_t)(uintptr_t)tag;
+}
+
+bool o2n_nvn_cmd_has_deferred(uint64_t handle)
+{
+    const uint64_t *e = (const uint64_t *)(uintptr_t)handle;
+    if (!e || (handle & 7)) {
+        return false;
+    }
+    uint64_t first = *e;
+    if (!(first & ADDR_MASK)) {
+        return false;
+    }
+    int flag = deferred_flag(first);
+    if (flag >= 0) {
+        return flag != 0;
+    }
+    for (uint32_t steps = 0; e && steps < O2N_NVN_WALK_MAX_ENTRIES; steps++) {
+        uint64_t v = *e;
+        const uint32_t *p = (const uint32_t *)(uintptr_t)((v & ADDR_MASK) << 3);
+        if (!p) {
+            return false;
+        }
+        if (v >> 62 == O2N_NVN_CTL_LINK) {
+            e = (const uint64_t *)p;
+        } else if (v >> 62 != O2N_NVN_CTL_PIECE || !((v >> 44) & LEN_MASK)) {
+            return false;
+        } else {
+            uint64_t left = ((v >> 44) & LEN_MASK) << 3;
+            while (left) {
+                uint32_t size = p[1];
+                if (size < 8 || (size & 7) || size > left || size > O2N_NVN_REC_MAX) {
+                    return false;
+                }
+                if (p[0] == OP_DEFER) {
+                    return true;
+                }
+                p += size / sizeof(*p);
+                left -= size;
+            }
+            e++;
+        }
+    }
+    return false;
+}
+
 static bool call_one(O2nNvnCmd *c, uint64_t handle)
 {
-    if (!c->recording || !handle || (handle & 7)) {
+    if (!c || !c->recording || !handle || (handle & 7)) {
         return false;
     }
     flush_pending(c);
     close_piece(c, false);
     const uint64_t *e = (const uint64_t *)(uintptr_t)handle;
+    c->has_deferred |= o2n_nvn_cmd_has_deferred(handle);
     for (uint32_t steps = 0; e && ((uintptr_t)e & 7) == 0; steps++) {
         if (steps > O2N_NVN_WALK_MAX_ENTRIES) {
             return false;
@@ -447,6 +560,9 @@ static bool call_one(O2nNvnCmd *c, uint64_t handle)
             return true;
         }
         uint64_t kind = v >> 62;
+        if (!(v & ADDR_MASK)) {
+            return false;
+        }
         if (kind == O2N_NVN_CTL_LINK) {
             e = (const uint64_t *)(uintptr_t)((v & ADDR_MASK) << 3);
             continue;
@@ -465,7 +581,7 @@ static bool call_one(O2nNvnCmd *c, uint64_t handle)
 
 void o2n_nvn_cmd_split(O2nNvnCmd *c)
 {
-    if (c->recording) {
+    if (c && c->recording) {
         flush_pending(c);
         close_piece(c, false);
     }
@@ -500,7 +616,7 @@ bool o2n_nvn_cmd_call(O2nNvnCmd *c, uint64_t handle)
 bool o2n_nvn_cmd_copy(O2nNvnCmd *c, uint64_t handle, uint32_t head_op)
 {
     bool ok = false;
-    if (c->recording && handle && !(handle & 7)) {
+    if (c && c->recording && handle && !(handle & 7)) {
         CopyCtx k = {c, true, head_op, ~head_op};
         O2nNvnWalk w;
         o2n_nvn_cmd_walk(handle, copy_rec, &k, &w);
@@ -511,12 +627,12 @@ bool o2n_nvn_cmd_copy(O2nNvnCmd *c, uint64_t handle, uint32_t head_op)
 
 size_t o2n_nvn_cmd_command_free(const O2nNvnCmd *c)
 {
-    return c->cur && c->end > c->cur ? (size_t)(c->end - c->cur) : 0;
+    return c && c->cur && c->end && c->end > c->cur ? (size_t)(c->end - c->cur) : 0;
 }
 
 size_t o2n_nvn_cmd_control_free(const O2nNvnCmd *c)
 {
-    return c->ctl && c->ctl_end > c->ctl ? (size_t)(c->ctl_end - c->ctl) : 0;
+    return c && c->ctl && c->ctl_end && c->ctl_end > c->ctl ? (size_t)(c->ctl_end - c->ctl) : 0;
 }
 
 void o2n_nvn_cmd_walk(uint64_t handle, O2nNvnRecFn fn, void *ctx, O2nNvnWalk *out)
@@ -536,6 +652,9 @@ int32_t o2n_nvn_cmd_pieces(uint64_t handle, uint32_t max)
         if (!v) {
             return n;
         }
+        if (!(v & ADDR_MASK)) {
+            return -1;
+        }
         if (v >> 62 == O2N_NVN_CTL_LINK) {
             e = (const uint64_t *)(uintptr_t)((v & O2N_NVN_CTL_ADDR_MASK) << 3);
             continue;
@@ -551,9 +670,17 @@ int32_t o2n_nvn_cmd_pieces(uint64_t handle, uint32_t max)
 
 void o2n_nvn_cmd_flatten(uint64_t handle, uint64_t *out, int32_t n)
 {
+    if (!out) {
+        return;
+    }
     const uint64_t *e = (const uint64_t *)(uintptr_t)handle;
-    for (int32_t k = 0; k < n && e && !((uintptr_t)e & 7);) {
+    int32_t k = 0;
+    for (uint32_t steps = 0; k < n && e && !((uintptr_t)e & 7) &&
+                             steps < O2N_NVN_WALK_MAX_ENTRIES; steps++) {
         uint64_t v = *e;
+        if (!(v & ADDR_MASK)) {
+            break;
+        }
         if (v >> 62 == O2N_NVN_CTL_LINK) {
             e = (const uint64_t *)(uintptr_t)((v & O2N_NVN_CTL_ADDR_MASK) << 3);
             continue;

@@ -103,9 +103,12 @@ uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeou
 /* Configure before launch. Restore the game's own priority by default. */
 void o2n_gfx_set_caller_priority(bool own);
 
-/* o2n_gfx_call(O2N_GFX_OP_RUN, fn, ctx). ctx must stay valid until it
-   returns; after a timeout the service thread may still use it. */
+/* o2n_gfx_call(O2N_GFX_OP_RUN, fn, ctx). A non-null ctx is borrowed until
+   the service finishes, including after a timeout. */
 uint32_t o2n_gfx_run(O2nGfxFn fn, void *ctx, uint32_t timeout_ms);
+/* Keep borrowed arguments live until the service finishes, even if the
+   timeout marks the service stuck while it still owns the request. */
+uint32_t o2n_gfx_run_scoped(O2nGfxFn fn, void *ctx, uint32_t timeout_ms);
 /* Service thread (O2nGfxFn): the display's vsync event handle to *(uint32_t
    *)out, got once from vi (gfx_service.c). */
 uint32_t o2n_gfx_vsync_handle(void *out);

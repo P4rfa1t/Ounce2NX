@@ -62,8 +62,8 @@ static void lock(uint32_t *l)
     }
 }
 
-/* Set when a service operation overran its deadline. Its caller left the
-   mailbox locked and the service thread is still inside libnx. */
+/* Set when a service operation overran its deadline. The mailbox is then
+   permanently closed (lock value 2). */
 static bool g_stuck;
 
 static bool stuck(void)
@@ -240,8 +240,12 @@ static void note_slow_call(uint32_t op, u64 t0, u64 t_locked, u64 t_done, int32_
              (unsigned long)tid, (int)prio, boosted >= 0 ? ", raised while waiting" : "");
 }
 
-uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeout_ms)
+static uint32_t gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeout_ms,
+                         bool scoped)
 {
+    if (op == O2N_GFX_OP_RUN && !arg0) {
+        return RC_BAD_INPUT;
+    }
     if (!__atomic_load_n(&g_o2n_gfx.ready, __ATOMIC_ACQUIRE)) {
         return RC_NOT_INITIALIZED;
     }
@@ -261,20 +265,27 @@ uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeou
     u64 deadline = start + armNsToTicks((u64)timeout_ms * 1000000ULL);
     u64 spin_end = start + armNsToTicks(CALL_SPIN_NS);
     bool blocked = boosted.before >= 0;
+    bool timed_out = false;
     uint32_t s;
     while ((s = __atomic_load_n(&g_mb.state, __ATOMIC_ACQUIRE)) != MB_DONE) {
         u64 now = armGetSystemTick();
-        if (now >= deadline) {
+        if (!timed_out && now >= deadline) {
             /* The mailbox stays locked; waiters see the flag and give up. */
             __atomic_store_n(&g_stuck, true, __ATOMIC_RELEASE);
+            /* Change the wait word before waking: a contender may not yet
+               have entered WaitForAddress when the timeout is published. */
+            __atomic_store_n(&g_mb.lock, 2, __ATOMIC_RELEASE);
             wake(&g_mb.lock, -1);
-            unboost_caller(boosted);
             O2N_ERR("gfx: operation %u did not finish in %u ms (%u frames presented so far); "
                     "presenting is stuck, later graphics service calls fail",
                     op, timeout_ms, __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED));
-            return RC_TIMED_OUT;
+            if (!scoped) {
+                unboost_caller(boosted);
+                return RC_TIMED_OUT;
+            }
+            timed_out = true;
         }
-        if (now < spin_end) {
+        if (!timed_out && now < spin_end) {
             __asm__ volatile("yield");
             continue;
         }
@@ -283,14 +294,21 @@ uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeou
             boosted = boost_caller();
         }
         svcWaitForAddress(&g_mb.state, ArbitrationType_WaitIfEqual, (s32)s,
-                          (s64)armTicksToNs(deadline - now));
+                          timed_out ? -1 : (s64)armTicksToNs(deadline - now));
     }
     uint32_t rc = g_mb.result;
     __atomic_store_n(&g_mb.state, MB_IDLE, __ATOMIC_RELAXED);
-    unlock(&g_mb.lock);
+    if (!timed_out) {
+        unlock(&g_mb.lock);
+    }
     unboost_caller(boosted);
     note_slow_call(op, t0, start, armGetSystemTick(), boosted.before);
-    return rc;
+    return timed_out ? RC_TIMED_OUT : rc;
+}
+
+uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeout_ms)
+{
+    return gfx_call(op, arg0, arg1, timeout_ms, op == O2N_GFX_OP_RUN && arg1 != 0);
 }
 
 bool o2n_gfx_stuck(void)
@@ -320,8 +338,14 @@ bool o2n_gfx_busy(uint32_t *op)
 
 uint32_t o2n_gfx_run(O2nGfxFn fn, void *ctx, uint32_t timeout_ms)
 {
-    return o2n_gfx_call(O2N_GFX_OP_RUN, (uint64_t)(uintptr_t)fn, (uint64_t)(uintptr_t)ctx,
-                        timeout_ms);
+    return gfx_call(O2N_GFX_OP_RUN, (uint64_t)(uintptr_t)fn, (uint64_t)(uintptr_t)ctx,
+                    timeout_ms, ctx != NULL);
+}
+
+uint32_t o2n_gfx_run_scoped(O2nGfxFn fn, void *ctx, uint32_t timeout_ms)
+{
+    return gfx_call(O2N_GFX_OP_RUN, (uint64_t)(uintptr_t)fn, (uint64_t)(uintptr_t)ctx,
+                    timeout_ms, true);
 }
 
 void o2n_gfx_kick(void)
@@ -346,7 +370,7 @@ bool o2n_gfx_wait_bell(uint32_t seen, uint64_t timeout_ns)
 
 uint32_t o2n_gfx_peek(uint64_t arg[2], uint32_t *seq)
 {
-    if (__atomic_load_n(&g_mb.state, __ATOMIC_ACQUIRE) != MB_REQUEST) {
+    if (!arg || !seq || __atomic_load_n(&g_mb.state, __ATOMIC_ACQUIRE) != MB_REQUEST) {
         return O2N_GFX_OP_NONE;
     }
     arg[0] = g_mb.arg[0];

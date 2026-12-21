@@ -22,6 +22,9 @@ static LZ4_stream_t stream;
 
 static O2nZramPage *page(O2nZram *z, uint64_t a)
 {
+    if (!z || !z->pages || z->count > O2N_ZRAM_MAX || a < z->base) {
+        return NULL;
+    }
     uint64_t i = (a - z->base) >> O2N_GB_SHIFT;
     return i < z->count ? z->pages + i : NULL;
 }
@@ -30,7 +33,7 @@ static void unlink_page(O2nZramCard *c, uint32_t id);
 
 static void mark(O2nZram *z, uint64_t a, uint64_t n, unsigned flag)
 {
-    if (!n || n > UINT64_MAX - a) {
+    if (!z || !z->pages || !n || n > UINT64_MAX - a) {
         return;
     }
     uint16_t now = flag == OWN && z->seconds ? z->seconds() : 0;
@@ -57,7 +60,8 @@ static void mark(O2nZram *z, uint64_t a, uint64_t n, unsigned flag)
         }
         /* A pending pin must not block the cold queue or be spilled
            while waiting for the memory needed to materialize it. */
-        if (flag == PIN && !(p->flags & PIN) && z->card && p->bytes && p->slab < SLABS) {
+        if (flag == PIN && !(p->flags & PIN) && z->card && z->card->links && p->bytes &&
+            p->slab < SLABS) {
             unlink_page(z->card, (uint32_t)(p - z->pages) + 1);
         }
         p->flags |= flag;
@@ -68,7 +72,7 @@ static void mark(O2nZram *z, uint64_t a, uint64_t n, unsigned flag)
    including a same-address unmap/map between two samples. */
 static void mapping_changed(O2nZram *z, uint64_t a, uint64_t n)
 {
-    if (!n || n > UINT64_MAX - a) {
+    if (!z || !n || n > UINT64_MAX - a) {
         return;
     }
     uint64_t first = a >> O2N_ZERO_REGION_SHIFT;
@@ -252,6 +256,9 @@ static uint8_t *data(O2nZram *z, O2nZramPage *p)
 O2nZramStats o2n_zram_stats(const O2nZram *z)
 {
     O2nZramStats s = {0};
+    if (!z) {
+        return s;
+    }
     for (unsigned i = 0; i < SLABS; i++) {
         if (z->mapped[i]) {
             unsigned slots = z->used[i];
@@ -373,6 +380,9 @@ rollback:
 
 uint64_t o2n_zram_compact(O2nZram *z, unsigned limit, O2nZramExpired expired, uint64_t deadline)
 {
+    if (!z || !z->pages || z->count > O2N_ZRAM_MAX || (z->scanning && z->source >= SLABS)) {
+        return 0;
+    }
     uint64_t before = z->slabs;
     if (!expired || !z->unmap || z->disabled || before < 2 * O2N_ZRAM_SLAB) {
         return 0;
@@ -505,49 +515,105 @@ static void replenish(O2nZram *z)
 }
 
 _Static_assert(SLABS + (O2N_CARD_SLOTS + 255) / 256 <= 1024, "card slot encoding");
+_Static_assert(O2N_ZRAM_MAX < (1u << 21) && sizeof(O2nCardLink) == 12, "card link encoding");
 
 void o2n_zram_card_init(O2nZram *z, O2nZramCard *c, O2nCardLink *links, uint32_t mib)
 {
-    if (!mib || mib > 1024 || !links || z->chunks) {
+    o2n_zram_card_init_layout(z, c, links, mib, O2N_CARD_LAYOUT_LOG);
+}
+
+void o2n_zram_card_init_layout(O2nZram *z, O2nZramCard *c, O2nCardLink *links,
+                               uint32_t mib, O2nCardLayout layout)
+{
+    if (!z || !c || !z->pages || !z->count || z->count > O2N_ZRAM_MAX ||
+        !mib || mib > 1024 || !links || z->chunks ||
+        (layout != O2N_CARD_LAYOUT_LOG && layout != O2N_CARD_LAYOUT_SCATTER)) {
         return;
     }
     c->links = links;
-    c->capacity = (mib << 20) / O2N_ZRAM_LIMIT;
-    for (unsigned i = 0; i < c->capacity; i++) {
-        c->crc_or_next[i] = i + 1;
+    o2n_memset(links, 0, z->count * sizeof(*links));
+    c->slot_bytes = layout == O2N_CARD_LAYOUT_LOG ? O2N_CARDLOG_SLOT : O2N_ZRAM_LIMIT;
+    c->capacity = (mib << 20) / c->slot_bytes;
+    if (layout == O2N_CARD_LAYOUT_LOG) {
+        o2n_cardlog_init(&c->log, c->capacity, c->log_bits, c->log_used);
+    } else {
+        for (unsigned i = 0; i < c->capacity; i++) {
+            c->crc_or_next[i] = i + 1;
+        }
     }
     z->card = c;
 }
 
-static void enqueue(O2nZramCard *c, uint32_t id)
+static uint32_t monotonic_seconds(const O2nZram *z, uint16_t now)
 {
-    if (c->last) {
-        c->links[c->last - 1].next = id;
+    return z->seconds ? z->seconds() : now;
+}
+
+static uint16_t recent_age(uint32_t now, uint32_t stamp)
+{
+    uint32_t age = now - stamp;
+    return age < UINT16_MAX ? age : UINT16_MAX;
+}
+
+static void enqueue(O2nZramCard *c, uint32_t id, uint32_t now)
+{
+    O2nCardLink *link = &c->links[id - 1];
+    /* A refault within 30 s can still be warm after the mandatory restore
+       cooldown. Match the upstream two-minute window for the next save. */
+    uint32_t age = now - link->stamp;
+    link->warm = !c->warm_off && link->restored && (age <= 30 || (link->refault && age < 120));
+    O2nCardQueue *q = &c->spill[link->warm];
+    if (q->last) {
+        c->links[q->last - 1].next = id;
     } else {
-        c->first = id;
+        q->first = id;
     }
-    c->links[id - 1] = (O2nCardLink){c->last, 0};
-    c->last = id;
+    link->prev = q->last;
+    link->next = 0;
+    q->last = id;
 }
 
 static void unlink_page(O2nZramCard *c, uint32_t id)
 {
-    O2nCardLink link = c->links[id - 1];
-    if (link.prev) {
-        c->links[link.prev - 1].next = link.next;
+    O2nCardLink *link = &c->links[id - 1];
+    O2nCardQueue *q = &c->spill[link->warm];
+    if (link->prev) {
+        c->links[link->prev - 1].next = link->next;
     } else {
-        c->first = link.next;
+        q->first = link->next;
     }
-    if (link.next) {
-        c->links[link.next - 1].prev = link.prev;
+    if (link->next) {
+        c->links[link->next - 1].prev = link->prev;
     } else {
-        c->last = link.prev;
+        q->last = link->prev;
+    }
+    link->prev = link->next = 0;
+}
+
+static void free_card_slot(O2nZramCard *c, uint32_t slot)
+{
+    if (slot >= c->capacity) {
+        return;
+    }
+    if (c->log.nslots) {
+        o2n_cardlog_free(&c->log, slot, 1);
+    } else {
+        c->crc_or_next[slot] = c->free_slot;
+        c->free_slot = slot;
     }
 }
 
 static unsigned card_slot(const O2nZramPage *p)
 {
     return (p->slab - SLABS) * 256u + p->offset;
+}
+
+static bool card_page(const O2nZramPage *p, const O2nZramCard *c)
+{
+    return c && c->capacity <= O2N_CARD_SLOTS && p && p->bytes &&
+           p->bytes <= O2N_ZRAM_LIMIT && p->bytes <= c->slot_bytes &&
+           p->slab >= SLABS &&
+           card_slot(p) < c->capacity;
 }
 
 static uint8_t *staged(O2nZramCard *c, uint32_t id)
@@ -560,11 +626,28 @@ static uint8_t *staged(O2nZramCard *c, uint32_t id)
     return NULL;
 }
 
+static unsigned find_demand(const O2nZramCard *c, uint32_t id, unsigned count)
+{
+    unsigned i = 0;
+    while (i < count && c->demands[i].id != id) {
+        i++;
+    }
+    return i;
+}
+
+static void remove_demand(O2nZramCard *c, unsigned index, unsigned count)
+{
+    for (unsigned i = index + 1; i < count; i++) {
+        o2n_memcpy(&c->demands[i - 1], &c->demands[i], sizeof(c->demands[i]));
+    }
+    __atomic_store_n(&c->demand_count, count - 1, __ATOMIC_RELEASE);
+}
+
 bool o2n_zram_card_request(O2nZram *z, uint64_t addr)
 {
-    O2nZramCard *c = z->card;
-    O2nZramPage *p = c ? page(z, addr) : NULL;
-    if (!p || !p->bytes || p->slab < SLABS || card_slot(p) >= c->capacity) {
+    O2nZramCard *c = z ? z->card : NULL;
+    O2nZramPage *p = c && z->pages ? page(z, addr) : NULL;
+    if (!card_page(p, c)) {
         return false;
     }
     uint32_t id = (uint32_t)(p - z->pages) + 1;
@@ -575,19 +658,24 @@ bool o2n_zram_card_request(O2nZram *z, uint64_t addr)
         }
         return false;
     }
-    /* Do not overwrite a different waiter's request. It retries in 5 ms. */
-    uint32_t empty = 0;
-    if (__atomic_compare_exchange_n(&c->request, &empty, id, false,
-                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-        /* The consumer also takes the physical owner before reading this stamp. */
-        c->queued_at = c->read_clock ? c->read_clock() : 0;
-    } else if (empty == id) {
+    unsigned count = __atomic_load_n(&c->demand_count, __ATOMIC_RELAXED);
+    if (count > O2N_CARD_DEMANDS) {
+        return false;
+    }
+    if (find_demand(c, id, count) < count) {
         c->merged++;
+    } else if (count == O2N_CARD_DEMANDS) {
+        c->full++; /* Completion wakes the caller to retry admission. */
+    } else {
+        c->demands[count].id = id;
+        c->demands[count].queued_at = c->read_clock ? c->read_clock() : 0;
+        __atomic_store_n(&c->demand_count, count + 1, __ATOMIC_RELEASE);
+        o2n_card_signal(c, &c->work_seq);
     }
     return true;
 }
 
-static bool store(O2nZram *z, O2nZramPage *p, unsigned bytes)
+static bool store(O2nZram *z, O2nZramPage *p, unsigned bytes, uint32_t now)
 {
     unsigned n = units(bytes), off = 0;
     unsigned i = placement(z, n, SLABS, &off, NULL, 0);
@@ -609,7 +697,7 @@ static bool store(O2nZram *z, O2nZramPage *p, unsigned bytes)
     p->bytes = bytes;
     index_add(z, i, (uint32_t)(p - z->pages));
     if (z->card) {
-        enqueue(z->card, (uint32_t)(p - z->pages) + 1);
+        enqueue(z->card, (uint32_t)(p - z->pages) + 1, now);
     }
     z->chunks++;
     z->payload += bytes;
@@ -630,6 +718,9 @@ static void drop_empty(O2nZram *z, unsigned i)
 
 static void trim_to(O2nZram *z, unsigned keep)
 {
+    if (!z->unmap) {
+        return;
+    }
     for (unsigned i = 0; z->spares > keep && i < SLABS; i++) {
         if (z->mapped[i] && !z->used[i]) {
             drop_empty(z, i);
@@ -639,6 +730,9 @@ static void trim_to(O2nZram *z, unsigned keep)
 
 bool o2n_zram_trim_normal(O2nZram *z, uint64_t left)
 {
+    if (!z) {
+        return false;
+    }
     unsigned before = z->spares;
     if (!o2n_zram_can_trim(left, before)) {
         return false;
@@ -649,6 +743,9 @@ bool o2n_zram_trim_normal(O2nZram *z, uint64_t left)
 
 void o2n_zram_trim(O2nZram *z)
 {
+    if (!z) {
+        return;
+    }
     z->freed_chunks = 0;
     trim_to(z, z->payload && z->spares ? z->spares - 1 : 0);
 }
@@ -664,21 +761,28 @@ static void release(O2nZram *z, O2nZramPage *p)
         if (c->read_id == id) {
             c->read_id = 0; /* Cancel even if a new mapping reuses the same id and slot. */
         }
-        if (c->active == id) {
-            c->active = 0;
+        for (unsigned j = 0; j < c->write_count && j < O2N_CARD_BATCH; j++) {
+            if (c->writes[j].id == id) {
+                c->writes[j].id = 0;
+                break;
+            }
         }
         if (p->slab >= SLABS) {
-            unsigned slot = card_slot(p);
-            if (slot < c->capacity) {
-                c->crc_or_next[slot] = c->free_slot;
-                c->free_slot = slot;
-            }
+            free_card_slot(c, card_slot(p));
             for (unsigned j = 0; j < O2N_CARD_STAGES; j++) {
                 if (c->staged[j] == id) {
                     c->staged[j] = 0;
                 }
             }
-            __atomic_compare_exchange_n(&c->request, &id, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            unsigned count = __atomic_load_n(&c->demand_count, __ATOMIC_RELAXED);
+            if (count > O2N_CARD_DEMANDS) {
+                count = O2N_CARD_DEMANDS;
+            }
+            unsigned i = find_demand(c, id, count);
+            if (i < count) {
+                remove_demand(c, i, count);
+                o2n_card_result(c);
+            }
             __atomic_sub_fetch(&c->card_bytes, p->bytes, __ATOMIC_RELAXED);
             if (!--z->chunks) {
                 o2n_zram_trim(z);
@@ -686,7 +790,7 @@ static void release(O2nZram *z, O2nZramPage *p)
             p->bytes = 0;
             return;
         }
-        if (!(p->flags & PIN)) {
+        if (c->links && !(p->flags & PIN)) {
             unlink_page(c, id);
         }
     }
@@ -712,6 +816,9 @@ static void release(O2nZram *z, O2nZramPage *p)
 /* CRC-32/ISO-HDLC, computed outside the physical owner. */
 uint32_t o2n_zram_card_crc(const uint8_t *data, uint32_t bytes)
 {
+    if (!data) {
+        return 0;
+    }
     static const uint32_t table[16] = {
         0, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
         0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c
@@ -725,50 +832,27 @@ uint32_t o2n_zram_card_crc(const uint8_t *data, uint32_t bytes)
     return ~crc;
 }
 
-/* A hot head should not strand cold pages behind it. Promote just the
-   selected page, leaving the skipped pages in their original order. */
-bool o2n_zram_spill_ready(O2nZram *z, uint16_t now, bool urgent)
-{
-    O2nZramCard *c = z->card;
-    if (!z->hot_backoff || !c || !c->first || urgent) {
-        return true;
-    }
-    if (c->disabled || z->disabled || c->free_slot >= c->capacity) {
-        return false;
-    }
-    O2nHeat *h = &z->heat_stats;
-    uint32_t id = c->first;
-    for (unsigned n = 0; id && n < 8; n++) {
-        uint32_t idx = id - 1;
-        if (idx >= z->count || (z->pages[idx].flags & PIN)) {
-            return false;
-        }
-        unsigned slot = idx % O2N_ZRAM_RECENT;
-        uint16_t age = z->recent[slot].index == id ?
-                       (uint16_t)(now - z->recent[slot].stamp) : 15;
-        unsigned density = o2n_heat_density(h, idx, now);
-        O2nHeatClass state = o2n_heat_class(false, false, true, density, age, false);
-        h->samples[state]++;
-        if (state == O2N_HEAT_FROZEN) {
-            if (id != c->first) {
-                unlink_page(c, id);
-                c->links[idx] = (O2nCardLink){0, c->first};
-                c->links[c->first - 1].prev = id;
-                c->first = id;
-            }
-            return true;
-        }
-        id = c->links[idx].next;
-    }
-    h->card_deferred++;
-    return false;
-}
-
 bool o2n_card_read_begin(O2nZram *z, O2nCardRead *r, uint32_t ahead)
 {
-    O2nZramCard *c = z->card;
-    uint32_t id = __atomic_load_n(&c->request, __ATOMIC_ACQUIRE);
-    if (!id) {
+    O2nZramCard *c = z ? z->card : NULL;
+    if (!c || !r || !z->pages || z->count > O2N_ZRAM_MAX || c->read_id) {
+        return false;
+    }
+    O2nCardDemand next = {0};
+    unsigned count = __atomic_load_n(&c->demand_count, __ATOMIC_RELAXED);
+    if (count > O2N_CARD_DEMANDS) {
+        return false;
+    }
+    while (count) {
+        next = c->demands[0];
+        if (next.id && next.id <= z->count && !staged(c, next.id) &&
+            card_page(&z->pages[next.id - 1], c)) {
+            break;
+        }
+        remove_demand(c, 0, count--);
+        o2n_card_result(c);
+    }
+    if (!count) {
         /* Leave room for two demand results, never chain speculation. */
         unsigned used = 0;
         for (unsigned i = 0; i < O2N_CARD_STAGES; i++) {
@@ -777,34 +861,40 @@ bool o2n_card_read_begin(O2nZram *z, O2nCardRead *r, uint32_t ahead)
         if (used >= O2N_CARD_STAGES - 2 || c->disabled || c->speculative) {
             return false;
         }
-        id = ahead;
+        next = (O2nCardDemand){.id = ahead};
     }
-    if (!id || id > z->count || c->read_id || staged(c, id)) {
+    uint32_t id = next.id;
+    if (!id || id > z->count || staged(c, id)) {
         return false;
     }
     O2nZramPage *p = &z->pages[id - 1];
-    if (!p->bytes || p->bytes > O2N_ZRAM_LIMIT || p->slab < SLABS || card_slot(p) >= c->capacity) {
+    if (!card_page(p, c)) {
         return false;
     }
     c->read_id = id;
     uint32_t slot = card_slot(p);
-    *r = (O2nCardRead){id, slot, p->bytes, c->crc_or_next[slot]};
+    *r = (O2nCardRead){id, slot, p->bytes, c->crc_or_next[slot], next.queued_at, count != 0};
     return true;
 }
 
-void o2n_card_read_finish(O2nZram *z, const O2nCardRead *r, bool ok)
+bool o2n_card_read_finish(O2nZram *z, const O2nCardRead *r, bool ok)
 {
-    O2nZramCard *c = z->card;
-    if (c->read_id != r->id) {
-        return;
+    O2nZramCard *c = z ? z->card : NULL;
+    if (!c || !r || !r->id || c->read_id != r->id) {
+        return false;
     }
     c->read_id = 0;
     uint32_t id = r->id;
-    uint32_t demand = __atomic_load_n(&c->request, __ATOMIC_ACQUIRE);
-    if (id != demand) {
-        if (!ok || demand) {
+    unsigned count = __atomic_load_n(&c->demand_count, __ATOMIC_RELAXED);
+    if (count > O2N_CARD_DEMANDS) {
+        return false;
+    }
+    unsigned demand = find_demand(c, id, count);
+    ok = ok && r->bytes && r->bytes <= sizeof(c->input);
+    if (demand == count) {
+        if (!ok || count) {
             c->rejected++;
-            return;
+            return false;
         }
         c->speculative = id;
         c->prefetched++;
@@ -832,92 +922,131 @@ void o2n_card_read_finish(O2nZram *z, const O2nCardRead *r, bool ok)
         c->disabled = true;
         __atomic_add_fetch(&c->card_io_errors, 1, __ATOMIC_RELAXED);
     }
-    __atomic_compare_exchange_n(&c->request, &id, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    if (demand < count) {
+        remove_demand(c, demand, count);
+        return true;
+    }
+    return false;
 }
 
-bool o2n_zram_card_begin(O2nZram *z, bool spill)
+static bool spill_candidate(O2nZram *z, uint32_t idx, uint32_t now, bool urgent)
 {
-    O2nZramCard *c = z->card;
-    uint32_t id = __atomic_load_n(&c->request, __ATOMIC_ACQUIRE);
-    c->reading = id != 0;
-    if (!id) {
-        if (!spill || z->disabled || c->disabled || !c->first || c->free_slot >= c->capacity) {
-            return false;
-        }
-        id = c->first;
+    if (!z->hot_backoff || urgent) {
+        return true;
     }
-    O2nZramPage *p = z->pages + (id - 1);
-    if (!p->bytes || p->bytes > O2N_ZRAM_LIMIT) {
+    O2nHeat *h = &z->heat_stats;
+    unsigned slot = idx % O2N_ZRAM_RECENT;
+    uint16_t age = z->recent[slot].index == idx + 1 ?
+                   recent_age(now, z->recent[slot].stamp) : 15;
+    unsigned density = o2n_heat_density(h, idx, now);
+    O2nHeatClass state = o2n_heat_class(false, false, true, density, age, false);
+    h->samples[state]++;
+    return state == O2N_HEAT_FROZEN;
+}
+
+bool o2n_zram_card_begin(O2nZram *z, uint16_t now, bool urgent, unsigned limit)
+{
+    O2nZramCard *c = z ? z->card : NULL;
+    if (!limit || !c || !c->links || !z->pages || z->count > O2N_ZRAM_MAX || !z->arena ||
+        !c->slot_bytes || c->slot_bytes > sizeof(c->buffer) / O2N_CARD_BATCH ||
+        c->capacity > O2N_CARD_SLOTS || z->disabled || c->disabled ||
+        c->write_count || o2n_card_pending(c)) {
         return false;
     }
-    if (c->reading) {
-        c->slot = card_slot(p);
-        if (c->slot >= c->capacity) {
+    bool log = c->log.nslots != 0;
+    if (log ? c->log.taken >= c->capacity : c->free_slot >= c->capacity) {
+        return false;
+    }
+    if (!log) {
+        limit = 1;
+    } else if (limit > O2N_CARD_BATCH) {
+        limit = O2N_CARD_BATCH;
+    }
+    /* Keep the existing bounded heat scan. Exhaust the cold queue before
+       looking at warm pages, including during urgent reclaim. */
+    uint32_t id = c->spill[0].first ? c->spill[0].first : c->spill[1].first;
+    bool queued = id != 0;
+    unsigned count = 0;
+    uint32_t stamp = monotonic_seconds(z, now);
+    for (unsigned scan = 0; id && count < limit && scan < O2N_CARD_BATCH; scan++) {
+        if (id > z->count) {
             return false;
         }
-        c->crc = c->crc_or_next[c->slot];
-    } else {
-        if (p->slab >= SLABS || !z->mapped[p->slab] ||
+        O2nZramPage *p = &z->pages[id - 1];
+        if (!p->bytes || p->bytes > O2N_ZRAM_LIMIT || p->bytes > c->slot_bytes || p->slab >= SLABS ||
+            (p->flags & PIN) || !z->mapped[p->slab] ||
             p->offset * O2N_ZRAM_UNIT + p->bytes > O2N_ZRAM_SLAB) {
             return false;
         }
-        c->slot = c->free_slot;
-        c->free_slot = c->crc_or_next[c->slot];
-        o2n_memcpy(c->buffer, data(z, p), p->bytes);
+        if (spill_candidate(z, id - 1, stamp, urgent)) {
+            c->writes[count++].id = id;
+        }
+        id = c->links[id - 1].next;
     }
-    c->bytes = p->bytes;
-    c->active = id;
-    return true;
+    if (!count) {
+        z->heat_stats.card_deferred += queued;
+        return false;
+    }
+    uint32_t first = c->free_slot;
+    if (log) {
+        count = o2n_cardlog_take(&c->log, count, &first);
+    } else {
+        c->free_slot = c->crc_or_next[first];
+    }
+    for (unsigned i = 0; i < count; i++) {
+        O2nCardWrite *w = &c->writes[i];
+        O2nZramPage *p = &z->pages[w->id - 1];
+        w->slot = first + i;
+        w->bytes = p->bytes;
+        uint8_t *dst = c->buffer + i * c->slot_bytes;
+        o2n_memcpy(dst, data(z, p), w->bytes);
+        if (i + 1 < count) {
+            o2n_memset(dst + w->bytes, 0, c->slot_bytes - w->bytes);
+        }
+    }
+    c->write_count = count;
+    return count != 0;
 }
 
-void o2n_zram_card_finish(O2nZram *z, bool ok, uint32_t crc)
+void o2n_zram_card_finish(O2nZram *z, bool durable)
 {
-    O2nZramCard *c = z->card;
-    uint32_t id = c->active;
-    c->active = 0;
-    if (!ok || (c->reading && crc != c->crc)) {
+    O2nZramCard *c = z ? z->card : NULL;
+    if (!c || !c->write_count) {
+        return;
+    }
+    if (!durable) {
         c->disabled = true;
         __atomic_add_fetch(&c->card_io_errors, 1, __ATOMIC_RELAXED);
-        ok = false;
     }
-    if (c->reading) {
-        if (id) {
-            if (ok) {
-                /* Keep the slot until successful restore or full removal.
-                   A displaced or abandoned request can always be reread. */
-                unsigned i = 0;
-                while (i < O2N_CARD_STAGES && c->staged[i]) {
-                    i++;
-                }
-                if (i == O2N_CARD_STAGES) {
-                    i = c->victim++ % O2N_CARD_STAGES;
-                }
-                o2n_memcpy(c->cache[i], c->buffer, c->bytes);
-                c->staged[i] = id;
-                __atomic_add_fetch(&c->staged_back, 1, __ATOMIC_RELAXED);
-            }
-            __atomic_store_n(&c->request, 0, __ATOMIC_RELEASE);
+    bool published = false;
+    for (unsigned i = 0; i < c->write_count && i < O2N_CARD_BATCH; i++) {
+        O2nCardWrite *w = &c->writes[i];
+        uint32_t id = w->id;
+        w->id = 0;
+        O2nZramPage *p = id && id <= z->count && z->pages ? &z->pages[id - 1] : NULL;
+        if (c->disabled || z->disabled || !p || (p->flags & PIN) ||
+            !p->bytes || p->bytes != w->bytes || p->slab >= SLABS ||
+            w->slot >= c->capacity) {
+            free_card_slot(c, w->slot);
+            continue;
         }
-        return;
+        /* Compaction can move the original while I/O runs. Release its
+           current location, preserving the giveback bit and checksum. */
+        z->chunks++;
+        release(z, p);
+        p->bytes = w->bytes;
+        p->slab = SLABS + w->slot / 256;
+        p->offset = w->slot % 256;
+        c->crc_or_next[w->slot] = w->crc;
+        __atomic_add_fetch(&c->spilled_chunks, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&c->card_bytes, w->bytes, __ATOMIC_RELAXED);
+        published = true;
     }
-    O2nZramPage *p = id ? z->pages + (id - 1) : NULL;
-    if (!ok || !p || c->disabled || z->disabled || (p->flags & PIN)) {
-        c->crc_or_next[c->slot] = c->free_slot;
-        c->free_slot = c->slot;
-        return;
+    c->write_count = 0;
+    if (published) {
+        /* Keep working space for the next store. */
+        trim_to(z, card_spare_floor(z));
     }
-    /* Compaction can move the original while writing. Release its current
-       location, preserving the giveback bit, checksum and logical count. */
-    z->chunks++; /* Count the card copy before release tests for an empty pool. */
-    release(z, p);
-    p->bytes = c->bytes;
-    p->slab = SLABS + c->slot / 256;
-    p->offset = c->slot % 256;
-    c->crc_or_next[c->slot] = crc;
-    __atomic_add_fetch(&c->spilled_chunks, 1, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&c->card_bytes, c->bytes, __ATOMIC_RELAXED);
-    /* Spill spends no published returns. Keep working space for the next store. */
-    trim_to(z, card_spare_floor(z));
 }
 
 static O2nRecordWatch *watch_bucket(const O2nZram *z, uint64_t a)
@@ -927,7 +1056,7 @@ static O2nRecordWatch *watch_bucket(const O2nZram *z, uint64_t a)
 
 bool o2n_zram_watch(O2nZram *z, uint64_t addr, uint64_t source, const uint64_t pair[2])
 {
-    if (!z->audit || !addr || (addr & 7) || !page(z, addr) || o2n_zram_out(z, addr) ||
+    if (!z || !z->audit || !pair || !addr || (addr & 7) || !page(z, addr) || o2n_zram_out(z, addr) ||
         (addr & (CHUNK - 1)) > CHUNK - 16) {
         return false;
     }
@@ -953,7 +1082,7 @@ bool o2n_zram_watch(O2nZram *z, uint64_t addr, uint64_t source, const uint64_t p
 
 bool o2n_zram_watch_get(const O2nZram *z, uint64_t addr, O2nRecordWatch *out)
 {
-    if (z->audit && addr) {
+    if (z && z->audit && addr && out) {
         const O2nRecordWatch *bucket = watch_bucket(z, addr);
         for (unsigned i = 0; i < O2N_WATCH_WAYS; ++i) {
             if (bucket[i].addr == addr) {
@@ -1013,6 +1142,9 @@ void o2n_zram_remove(O2nZram *z, uint64_t a, uint64_t n)
                 release(z, p);
             }
             *p = (O2nZramPage){0};
+            if (z->card && z->card->links) {
+                z->card->links[p - z->pages] = (O2nCardLink){0};
+            }
         } else {
             p->flags &= ~OWN;
         }
@@ -1058,8 +1190,8 @@ static void finish_check(O2nZramAudit *audit, O2nZramCheck *c)
 
 bool o2n_zram_last_check(const O2nZram *z, uint64_t addr, O2nZramCheck *out)
 {
-    const O2nZramAudit *audit = z->audit;
-    if (!audit) {
+    const O2nZramAudit *audit = z ? z->audit : NULL;
+    if (!audit || !out) {
         return false;
     }
     addr &= ~(CHUNK - 1);
@@ -1075,7 +1207,7 @@ bool o2n_zram_last_check(const O2nZram *z, uint64_t addr, O2nZramCheck *out)
 
 void o2n_zram_before_resume(O2nZram *z, uint64_t a)
 {
-    if (!z->audit) {
+    if (!z || !z->audit || !a) {
         return;
     }
     O2nZramCheck *c = &z->audit->pending;
@@ -1097,7 +1229,7 @@ void o2n_zram_before_resume(O2nZram *z, uint64_t a)
 uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
 {
     O2nZramPage *p = page(z, a);
-    if (!p || !p->bytes || (a & (CHUNK - 1))) {
+    if (!p || !p->bytes || !z->map || !a || (a & (CHUNK - 1))) {
         return UINT32_MAX;
     }
     /* Decode privately first. The runtime's bounded raw LZ4 decoder uses
@@ -1113,7 +1245,7 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
         }
         src = staged(z->card, (uint32_t)(p - z->pages) + 1);
     } else {
-        src = z->mapped[p->slab] && p->offset * O2N_ZRAM_UNIT + p->bytes <= O2N_ZRAM_SLAB
+        src = z->arena && z->mapped[p->slab] && p->offset * O2N_ZRAM_UNIT + p->bytes <= O2N_ZRAM_SLAB
                   ? data(z, p) : NULL;
     }
     uint32_t index = (uint32_t)(p - z->pages);
@@ -1177,6 +1309,7 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
         z->freed_chunks--;
     }
     unsigned slot = index % O2N_ZRAM_RECENT;
+    uint32_t stamp = monotonic_seconds(z, now);
     bool from_card = p->slab >= SLABS;
     if (z->hot_backoff && (fault || from_card)) {
         o2n_heat_touch(&z->heat_stats, index, now, from_card ? 4 : 2);
@@ -1189,7 +1322,7 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
         }
     }
     if (fault && z->recent[slot].index == index + 1) {
-        uint16_t age = now - z->recent[slot].stamp;
+        uint16_t age = recent_age(stamp, z->recent[slot].stamp);
         if (z->hot_backoff) {
             o2n_heat_feedback(&z->heat_stats, age <= 5);
         }
@@ -1202,6 +1335,12 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
         }
         z->fast_refaults_5s += age <= 5;
         z->fast_refaults_30s += age <= 30;
+    }
+    if (z->card && z->card->links) {
+        O2nCardLink *link = &z->card->links[index];
+        link->restored = true;
+        link->refault = stamp - link->stamp <= 30;
+        link->stamp = stamp;
     }
     release(z, p);
     p->flags &= ~TIER;
@@ -1217,11 +1356,16 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
 O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
                                uint16_t now, const O2nReclaimOps *ops)
 {
-    if ((a & (CHUNK - 1)) || !g->bits || a - g->base >= g->size ||
+    if (!z || !z->arena || !z->map || (z->card && !z->card->links) || !g || !g->bits ||
+        !ops || !ops->plain || !ops->protect || !ops->all_zero || !ops->unmap ||
+        !a || (a & (CHUNK - 1)) || a - g->base >= g->size ||
         !o2n_zram_eligible(z, a, now) || o2n_gb_is_out(g, a) || !ops->plain(a, CHUNK)) {
         return O2N_RECLAIM_BUSY;
     }
     O2nZramPage *p = page(z, a);
+    if (!p) {
+        return O2N_RECLAIM_BUSY;
+    }
     p->flags &= ~(NEW_PAGE | FAST_REFAULT);
     const uint8_t *src = (const uint8_t *)(uintptr_t)a;
     uint64_t before = o2n_gb_hash(src, CHUNK);
@@ -1238,6 +1382,7 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
     if (zero < 0 || before != verified) {
         goto race;
     }
+    uint32_t stamp = monotonic_seconds(z, now);
     if (!zero) {
         int bytes = LZ4_compress_fast_extState(&stream, (const char *)src, (char *)scratch,
                                                CHUNK, sizeof(scratch), 2);
@@ -1256,7 +1401,7 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
             goto race;
         }
         p->tag = (uint16_t)before;
-        if (!store(z, p, bytes)) {
+        if (!store(z, p, bytes, stamp)) {
             z->store_failures++;
             /* Slab pressure says nothing about this chunk's temperature.
                Keep it eligible for the next pass after memory recovers. */
@@ -1280,7 +1425,12 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
             z->heat_stats.cold_saves++;
             z->heat_stats.cold_bytes += p->bytes;
             z->recent[index % O2N_ZRAM_RECENT].index = index + 1;
-            z->recent[index % O2N_ZRAM_RECENT].stamp = now;
+            z->recent[index % O2N_ZRAM_RECENT].stamp = stamp;
+        }
+        if (z->card) {
+            O2nCardLink *link = &z->card->links[p - z->pages];
+            link->restored = false;
+            link->stamp = stamp;
         }
         replenish(z);
         uint32_t event = o2n_gb_event(a, CHUNK, zero ? O2N_GB_ZERO : O2N_GB_COMPRESS);
@@ -1324,8 +1474,11 @@ race:
 uint32_t o2n_zram_back(O2nZram *z, O2nGiveback *g, uint64_t addr, uint64_t size,
                        uint32_t (*back)(uint64_t, bool))
 {
-    if (!z->chunks || !size || size > UINT64_MAX - addr) {
+    if (!z || !z->chunks || !size || size > UINT64_MAX - addr) {
         return 0;
+    }
+    if (!g || !back) {
+        return UINT32_MAX;
     }
     uint64_t lo = addr < z->base ? z->base : addr;
     uint64_t hi = z->base + (uint64_t)z->count * O2N_GB_CHUNK;

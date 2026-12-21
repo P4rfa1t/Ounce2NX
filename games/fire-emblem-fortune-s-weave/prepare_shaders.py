@@ -17,16 +17,24 @@ import re
 PROFILE = Path(__file__).resolve().parent
 # Source key and SHA-256 prefix of the decompressed translation.
 GBUFFER = {
+    "41b4df634989248b": ("cc677c74c665ab6b", (33, 34, 35)),
+    "52843aad17b9608c": ("d67a6ddb6aa86f21", (32, 33, 34)),
     "cfab9b4d4164ed12": ("9564f6626f6a2bc5", (63, 64, 65)),
     "bac3a5c69efb397c": ("704888277e6e166f", (31, 32, 33)),
     "4667d1ae128f4173": ("3cfcbca49efab97b", (35, 36, 37)),
+    "445a848a654aa02a": ("a4a20209d6ea110b", (40, 41, 42)),
     "c8e34c6099b71072": ("686079b6cbf6bfe4", (43, 44, 45)),
     "6125d3ebdbf8ca8b": ("a7105559fbe30d78", (56, 57, 58)),
+    "517a48c05d196125": ("d8cf3658642a58ca", (64, 65, 66)),
     "4f9a3232e4e9a83c": ("6a6efc5bf010b6dc", (37, 38, 39)),
     "205fa2418b443bb4": ("085b8c525560ba27", (64, 65, 66)),
     "81ed74584d939b60": ("bcf9b5cf56cbedc0", (32, 33, 34)),
     "c87d5ab8a0f2ae0b": ("00b03e500ab4a90b", (37, 38, 39)),
     "37c155eb6ca935c9": ("649155c62220cb20", (30, 31, 32)),
+}
+GBUFFER_VERTEX = {
+    "7da63118050d544d": "6e4a0a27085ced16",
+    "442fa9b224505bfb": "4c6ac291ca9211f6",
 }
 FORWARD = {
     "57293ab4de10f6a9": "720a88beb743f3a2",
@@ -75,6 +83,30 @@ THREE_MRT = {
     "f987d7c120c7cab5": "79f964862da555f4",
     "fcff55dc68ca74ce": "6a80f69fb5ec9384",
 }
+# Number of capped GGX terms in the profiled forward layouts after
+# removing their local light and probe lists.
+FORWARD_SPECULAR_LOBES = {
+    "173d95cb07426281": 9,
+    "1ae0f907dbcbb074": 3,
+    "2a22cc163c50de12": 9,
+    "4ec5340bf6475aa3": 1,
+    "520058c892824bfe": 3,
+    "57293ab4de10f6a9": 15,
+    "5743b0078253f3ed": 9,
+    "6172203ad9ef33ed": 1,
+    "6f77f88c9d78a858": 1,
+    "9ceda86357e4e889": 1,
+    "a2b5a2a920de8ca2": 3,
+    "a84dfa51840e36a2": 3,
+    "b5e78c44aefa26bc": 1,
+    "ca7d120d3d11bacc": 3,
+    "d3ed7186284839cb": 9,
+    "d5437dda17e458c8": 3,
+    "e11d687b5044e60a": 1,
+    "f1e07186714124c0": 1,
+    "fbd426582a7325d6": 3,
+}
+GLOBAL_FORWARD_KEYS = FORWARD.keys() | THREE_MRT.keys() | FORWARD_SPECULAR_LOBES.keys()
 DEFERRED = "88d7f48d93663021"
 TEMPORAL = "a962521ff114dbd7"
 
@@ -475,6 +507,37 @@ def hot_lighting(text, key):
     return result
 
 
+def compact_hot_forward(text, key):
+    # Both four-target materials have the same three bit scans and light
+    # record layout. Preserve the -1 sentinel, selected probe bit and
+    # traversal order. The record stride is converted to words once.
+    layouts = {
+        "5743b0078253f3ed": ("8d77337e6c7ba1f8", 398, 1318),
+        "57293ab4de10f6a9": ("ccc42ca8db938964", 386, 1285),
+    }
+    expected, first, second = layouts[key]
+    if digest(text) != expected:
+        raise ValueError(f"Unexpected hot forward layout for {key}")
+    # The unconditional constant-coordinate sample dominates the later
+    # material branch. Both the bindless handle and coordinates match.
+    read, duplicate = (re.search(rf"temp_{n} = (texture\(.*);", text)[1]
+                       for n in (first, second))
+    if read != duplicate:
+        raise ValueError("Expected identical material samples")
+    text = text.replace(f"temp_{second} = {duplicate};", f"temp_{second} = temp_{first};")
+    text, scans = re.subn(
+        r"(temp_\d+) = findMSB\(uint\(bitfieldReverse\((temp_\d+)\)\)\);\n"
+        r"( +temp_\d+ = )\1 != -1 \? \1 \^ 31 : \1;",
+        r"\1 = findLSB(uint(\2));\n\3\1;", text)
+    text, masks = re.subn(
+        r"uint\((temp_\d+)\) < 32u \? \(intBitsToFloat\(\1 == 0 \? 1 : 1 << \1 \| "
+        r"int\(0u >> 32 - \1\)\)\) : \(intBitsToFloat\(uint\((temp_\d+)\) < 32u \? 0 << \2 : 0\)\)",
+        r"uintBitsToFloat(1u << \1)", text)
+    if scans != 3 or masks != 1:
+        raise ValueError("Unexpected forward light or probe scans")
+    return light_records(clean(text))
+
+
 def compact_deferred_lighting(text):
     # All ranges and channel mappings below refer to the cleaned ultra layout.
     if digest(text) != "d96bd0cf9fa11dc8":
@@ -603,6 +666,243 @@ def compact_deferred_lighting(text):
     return clean("\n".join(lines))
 
 
+def compact_hot_deferred(text):
+    # Pin the already reduced ultra shader, including its temporary layout.
+    # All light types and both probe reads remain available indoors.
+    if digest(text) != "41ca6605419873b9":
+        raise ValueError("Unexpected hot deferred lighting layout")
+    lines = light_records(text).splitlines()
+
+    def pos(n, start=0):
+        return next(i for i in range(start, len(lines))
+                    if lines[i].lstrip().startswith(f"temp_{n} = "))
+
+    def span(first, last):
+        start = pos(first)
+        return [line.strip() for line in lines[start:pos(last, start) + 1]]
+
+    def block(body):
+        return ["{", *("    " + line for line in body), "}"]
+
+    def rename(line, mapping):
+        return re.sub(r"\btemp_(\d+)\b",
+                      lambda m: f"temp_{mapping.get(int(m[1]), int(m[1]))}", line)
+
+    # Clear each mask bit before processing its record. Retain the record
+    # order and the two RGB sums (the first has B and G reversed in the
+    # translated register order). Empty lists leave all six sums at zero.
+    outputs = (942, 944, 943, 1501, 1502, 1503)
+    accum = {old: out for i, out in enumerate(outputs)
+             for old in (1001 + i, 981 + i)}
+
+    def accumulate(body):
+        return [rename(line, accum) for line in body]
+
+    # Point and spot use the same direction, falloff, N.L and second lobe.
+    # Keep the separate attenuation products, including the spot cone.
+    # The squared range falloff is zero beyond its radius. Reject only
+    # those lights, before computing directions or evaluating the lobes.
+    point = (span(1088, 1092) + span(1104, 1104) +
+             ["if (temp_1104 >= 1.0) continue;"] + span(1093, 1096) +
+             span(1097, 1099) + span(1103, 1103) + span(1106, 1107))
+    spot = rename(span(1208, 1208)[0], {
+        1208: 1111, 1204: 1104, 1201: 1093, 1196: 1096, 1194: 1094, 1195: 1095,
+    })
+    point += ["if (kind == 0x8390)", *block(span(1111, 1111)), "else",
+              *block([spot, rename(span(1213, 1213)[0], {1213: 1111, 1208: 1111})])]
+    # The ultra preset has already set local shadow occlusion to zero.
+    point += span(1171, 1171) + span(1173, 1174) + span(1181, 1006)
+    point = [rename(line, {1177: 1173, 1178: 1174, 1172: 1171}) for line in point]
+
+    # Area lights retain their original facing test and solid-angle
+    # integral. Compute their range before the expensive angle evaluation.
+    area_body = span(1260, 1001)
+    range_lines = span(1373, 1373) + span(1386, 1386)
+    area_body = [line for line in area_body if line not in range_lines]
+    area = span(1253, 1257) + ["if (temp_1257 > 0.0)", *block([
+        *range_lines, "if (temp_1386 >= 1.0) continue;", *area_body,
+    ])]
+    # Volume-light fields are only fetched by the volume-light path.
+    volume = span(1039, 1049) + span(1391, 1006)
+    body = [
+        "temp_991 = findLSB(uint(temp_956));",
+        "temp_956 = int(uint(temp_956) & (uint(temp_956) - 1u));",
+        *span(1009, 1038), *span(1050, 1051),
+        "int kind = floatBitsToInt(temp_1051);",
+        "if (kind == 0x8390 || kind == 0x9220)", *block(accumulate(point)),
+        "else if (kind == 0x9E00)", *block(accumulate(area)),
+        "else if (floatBitsToInt(temp_1013) == 4)", *block(accumulate(volume)),
+    ]
+    loop = [
+        *(f"temp_{n} = 0.0;" for n in outputs),
+        "while (temp_818 != 0)", *block([
+            "temp_877 = findLSB(uint(temp_818));",
+            "temp_818 = int(uint(temp_818) & (uint(temp_818) - 1u));",
+            *span(946, 946), "temp_956 = floatBitsToInt(temp_946);",
+            "while (temp_956 != 0)", *block(body),
+        ]),
+    ]
+    lines[pos(821):pos(1592, pos(821))] = ["    " + line for line in loop]
+
+    # Preserve all seven probe accumulators and both explicit-LOD reads.
+    # A zero blend weight contributes nothing, so no cube read is needed.
+    probe = [
+        "temp_1538 = findLSB(uint(temp_1517));",
+        "temp_1517 = int(uint(temp_1517) & (uint(temp_1517) - 1u));",
+        *span(1542, 1551), *span(1557, 1557), *span(1559, 1559),
+        "if (temp_1559 == 0.0) continue;",
+        "temp_1565 = temp_1559 + temp_1522;",
+        "temp_1562 = temp_1514;", "temp_1566 = temp_1515;", "temp_1567 = temp_1516;",
+        "if (temp_1548)", *block(span(1568, 1567)), *span(1572, 1586),
+    ]
+    probe = [rename(line, {1530 + i: 1522 + i for i in range(7)}) for line in probe]
+    probe += [f"temp_{dst} = temp_{src};" for dst, src in
+              zip(range(1522, 1529), (1565, 1581, 1582, 1583, 1584, 1585, 1586))]
+    loop = span(1518, 1528) + ["while (temp_1517 != 0)", *block(probe)]
+    loop += [f"temp_{n} = temp_{v};" for n, v in
+             zip(range(1593, 1600), (1522, 1527, 1528, 1524, 1523, 1526, 1525))]
+    lines[pos(1517) + 1:pos(1600)] = ["    " + line for line in loop]
+
+    # Cube sampling already projects nonzero vectors by their major axis.
+    # Keep their orientation, explicit LOD and the fallback environment.
+    for n in (718, 1521, 1578, 1616, 1617):
+        i = pos(n)
+        lines[i] = lines[i].split(" = ")[0] + " = 1.0;"
+
+    # Flatten the shadow dispatch while preserving both selector tables,
+    # centered comparisons, and cascade blend.
+    for selector, tags, starts, dest, stop in (
+        (306, ("2320", "3630", "4940"), (310, 406, 502, 528), 304, 557),
+        (581, ("5580", "5A60", "5F40"), (585, 608, 630, 651), 607, 670),
+    ):
+        branches = []
+        for i, first in enumerate(starts):
+            guard = "else" if i else ""
+            if i < len(tags):
+                guard = (guard + f" if (floatBitsToInt(temp_{selector}) == 0x{tags[i]})").strip()
+            branches.extend([guard, *block(span(first, dest))])
+        end = pos(stop) - (1 if selector == 306 else 0)
+        lines[pos(selector) + 1:end] = ["        " + line for line in branches]
+
+    # Only calculate the later sphere distances when their parent cascade
+    # is reached. The next sphere rejects blending with >, including its
+    # original boundary behavior. Preserve the fade and map indices.
+    cascades = ["else", *block(["temp_118 = 4;", "temp_126 = 4;"])]
+    for i in reversed(range(4)):
+        distance = (82, 83, 133, 157)[i]
+        fade = [f"temp_130 = clamp(fma(-(-sqrt(temp_{distance}) + fp_c5.data[{24+i}].w),"
+                " fp_c5.data[20].x, 1.0), 0.0, 1.0);"]
+        if i < 3:
+            reject = (116, 139, 165)[i]
+            fade = span(reject, reject) + [f"if (!temp_{reject})", *block(fade)]
+        guard = ("else " if i == 3 else "") + f"if (temp_{distance} < fp_c5.data[28].{'xyzw'[i]})"
+        cascades = [guard, *block([f"temp_118 = {i};", f"temp_126 = {i + 1};", *fade]), *cascades]
+        if i in (1, 2):
+            distances = span(131, 133) if i == 1 else span(154, 157)
+            cascades = ["else", *block(distances + cascades)]
+    lines[pos(108):pos(193)] = ["    temp_130 = 0.0;", *("    " + line for line in cascades)]
+    return clean("\n".join(lines))
+
+
+def shared_deferred_cascades(text):
+    # The centered cascade comparisons differ only in matrix, handle and
+    # bias. Preserve the two selector tables, their default fifth matrix,
+    # and the optional second comparison at the original blend factor.
+    if digest(text) != "9db5424322b48273":
+        raise ValueError("Unexpected ultra deferred cascade layout")
+    begin = text.index("    temp_193 =")
+    end = text.index("    temp_672 =", begin)
+    project = text[text.index("        temp_198 =", begin):
+                   text.index("        temp_302 =", begin)]
+    project = re.sub(r"fp_c5.data\[([0-3])\]", r"fp_c5.data[shadowRow + \1]", project)
+    project = re.sub(r"(fp_c5.data\[2[23]\])\.x", r"\1[min(shadowIndex, 3)]", project)
+    project = project.replace("floatBitsToUint(fp_c7.data[3].z)",
+                              "floatBitsToUint(shadowHandle)")
+    body = [
+        "    temp_569 = 0.0;",
+        "    for (int shadowPass = 0; shadowPass < 2; ++shadowPass)",
+        "    {",
+        "        if (shadowPass == 1 && !(temp_130 > 0.0)) break;",
+        "        int shadowIndex = 0;",
+        "        if (shadowPass != 0 || temp_118 != 0)",
+        "        {",
+        "            int table = shadowPass == 0 ? 13 : 14;",
+        "            int index = shadowPass == 0 ? temp_118 : temp_126;",
+        "            int tag = floatBitsToInt(fp_c1.data[table][int(min(uint(index - 1), 3u))]);",
+        "            shadowIndex = tag == (shadowPass == 0 ? 0x2320 : 0x5580) ? 1 :",
+        "                (tag == (shadowPass == 0 ? 0x3630 : 0x5A60) ? 2 :",
+        "                (tag == (shadowPass == 0 ? 0x4940 : 0x5F40) ? 3 : 4));",
+        "        }",
+        "        int shadowRow = shadowIndex * 4;",
+        "        precise float shadowHandle = fp_c7.data[3 + (shadowIndex + 1) / 2]"
+        "[(shadowIndex & 1) == 0 ? 2 : 0];",
+        project.rstrip(),
+        # Both original integer comparison results scale to exactly 1.0.
+        "        float visible = temp_213 >= temp_240 ? 1.0 : 0.0;",
+        "        temp_569 = shadowPass == 0 ? visible : fma(visible - temp_569, temp_130, temp_569);",
+        "    }",
+    ]
+    return clean(text[:begin] + "\n".join(body) + "\n" + text[end:])
+
+
+def compact_global_forward(text, key):
+    # The ultra variant has already selected the empty local probe list.
+    # Its global weight is one, so the remaining phi chain reduces to two
+    # cube reads and six logarithms. Cube sampling projects by the major
+    # axis, including the third, independently sampled environment mask.
+    layouts = {
+        "57293ab4de10f6a9": (
+            "d74fbef3b14a4dd8", 590, 732, (424, 425, 426, 108), (76, 75, 77),
+            (712, 723), 725, (726, 727, 728, 729, 730, 731), 1273,
+            (391, 389, 388, 396, 393, 415),
+        ),
+        "5743b0078253f3ed": (
+            "d6e7029f51498563", 606, 746, (443, 444, 445, 119), (79, 78, 80),
+            (729, 739), 740, (741, 742, 743, 744, 745, 746), 1303,
+            (410, 421, 419, 417, 427, 425, 432),
+        ),
+    }
+    (expected, first, last, reflection, normal, (spec, diffuse), weight,
+     outputs, scale, normal_export) = layouts[key]
+    if digest(text) != expected:
+        raise ValueError(f"Unexpected ultra global environment layout for {key}")
+    begin = text.index(f"    temp_{first} =")
+    end = text.index("\n", text.index(f"    temp_{last} =", begin)) + 1
+    block = []
+    for dest, direction, lod in ((spec, reflection[:3], f"temp_{reflection[3]} * 3.0"),
+                                 (diffuse, normal, "0.0")):
+        # Extract the original bindless handle and result swizzle.
+        sample = re.search(rf"temp_{dest} = (textureLod\(samplerCube\(uvec2\(.*?\)\), )"
+                           r"vec3\(.*\), .*?(\)\.xyz;)", text[begin:end])
+        x, y, z = direction
+        block.append(f"    temp_{dest} = {sample[1]}vec3(temp_{x}, temp_{y}, -temp_{z}), {lod}{sample[2]}")
+    block.append(f"    temp_{weight} = 1.0;")
+    for dest, src, axis in zip(outputs, (diffuse,) * 3 + (spec,) * 3, "xyzxyz"):
+        block.append(f"    temp_{dest} = log2(max(temp_{src}.{axis}, 0.00100000005));")
+    if last != outputs[-1]:
+        block.append(f"    temp_{last} = temp_{outputs[2]};")
+    text = text[:begin] + "\n".join(block) + "\n" + text[end:]
+    text = re.sub(rf"(temp_{scale} = )1\.0 / max\(.*;", r"\g<1>1.0;", text)
+
+    # The normal MRT transform is independent of the color lighting. Sink
+    # its single-use calculations beside the export to free live registers.
+    lines = text.splitlines()
+    names = {f"temp_{n}" for n in normal_export}
+    moved = [line for line in lines if line.startswith("    temp_") and line.split()[0] in names]
+    if len(moved) != len(names):
+        raise ValueError("Unexpected forward normal export layout")
+    lines = [line for line in lines if line not in moved]
+    end = next(i for i, line in enumerate(lines) if line.startswith("    out_attr1.x ="))
+    if any(names.intersection(re.findall(r"\btemp_\d+\b", line))
+           for line in lines[:end] if not re.fullmatch(r"    (?:precise )?\w+ temp_\d+;", line)):
+        raise ValueError("Forward normal export has an earlier use")
+    lines[end:end] = moved
+    text = clean("\n".join(lines))
+    if key == "57293ab4de10f6a9":
+        text = schedule_forward(text, 349, 552, 0)
+    return clean(text)
+
+
 def hot_material(text):
     # Material flags are 0 or 2. Bit 4 and emissive scale share one predicate.
     text, count = re.subn(r"    temp_64 = temp_62;.*?    temp_69 = temp_65;",
@@ -610,7 +910,108 @@ def hot_material(text):
                   "    temp_69 = temp_59 ? temp_61 : exp2(fp_c8.data[3].y);", text, flags=re.S)
     if count != 1:
         raise ValueError("Expected material scale branches")
-    return clean(text)
+    text = clean(text)
+    if digest(text) != "a1df52c602174864":
+        raise ValueError("Unexpected hot material layout")
+    # The two signed octahedral folds can select the subtraction order.
+    # All four material flag combinations are exactly representable in FP32.
+    text, count = re.subn(
+        r"\((temp_\d+) >= 0.0 \? 1.0 : -1.0\) \* \(1.0 - abs\((temp_\d+)\)\)",
+        r"(\1 >= 0.0 ? 1.0 - abs(\2) : abs(\2) - 1.0)", text)
+    if count != 2:
+        raise ValueError("Unexpected hot material fold")
+    text, count = re.subn(r"temp_62 = uint\((.*?) \? 0 : 2\);",
+                         r"precise float flags = \1 ? 0.0 : 2.0;", text)
+    if count != 1:
+        raise ValueError("Unexpected hot material flags")
+    text = text.replace("temp_66 = temp_62 | (temp_59 ? 0u : 16u);",
+                        "precise float bits = flags + (temp_59 ? 0.0 : 16.0);")
+    text = clean(text.replace("float(temp_66)", "bits"))
+    if digest(text) != "24a47cea3aefaffc":
+        raise ValueError("Unexpected hot geometric normal layout")
+
+    # Both folded coordinates use the same hemisphere predicate. Group
+    # their selects so UAM needs only one conditional region.
+    text, count = re.subn(
+        r"^    (temp_55) = temp_38 \? (temp_41) : \((.*)\);\n"
+        r"    (temp_58) = temp_38 \? (temp_42) : \((.*)\);$",
+        r"    \1 = \2;\n    \4 = \5;\n    if (!temp_38)\n    {\n"
+        r"        \1 = \3;\n        \4 = \6;\n    }", text, flags=re.M)
+    if count != 1:
+        raise ValueError("Unexpected hot normal fold")
+
+    # The two flag bits' UNORM contributions sum to exactly the old
+    # FP32 values for 0, 2, 16 and 18, including their combined value.
+    text = text.replace("0.0 : 2.0;", "0.0 : 0.00784313772;")
+    text = text.replace("0.0 : 16.0);", "0.0 : 0.06274510176);")
+    text = text.replace("bits * 0.00392156886", "bits")
+    # Write the independent albedo export before the geometric normal.
+    lines = text.splitlines()
+    albedo = [line for line in lines if line.startswith("    out_attr0.")]
+    lines = [line for line in lines if line not in albedo]
+    pos = next(i for i, line in enumerate(lines) if line.startswith("    temp_28 ="))
+    lines[pos:pos] = albedo
+    return "\n".join(lines) + "\n"
+
+
+def compact_cutout_normal(text):
+    # Preserve both the distance-based dither and texture alpha cutout.
+    # Their duplicated undefined exports cannot execute after discard.
+    text, count = re.subn(
+        r"    if \((temp_9|!temp_13)\)\n    \{\n"
+        r"(?:        out_attr\d\.\w = intBitsToFloat\(undef\);\n)+"
+        r"        return;\n    \}\n", "", text)
+    if count != 2:
+        raise ValueError("Unexpected G-buffer cutout exports")
+
+    # Retain the L1 projection and the <= 0 hemisphere boundary. The
+    # same branch handles both coordinates, with the original zero sign.
+    text, count = re.subn(
+        r"^    temp_46 = .*?\n    temp_49 = .*?;\n",
+        "    temp_48 = temp_45;\n"
+        "    temp_49 = temp_44;\n"
+        "    if (temp_42 <= 0.0)\n    {\n"
+        "        temp_48 = temp_45 >= 0.0 ? 1.0 - abs(temp_44) : abs(temp_44) - 1.0;\n"
+        "        temp_49 = temp_44 >= 0.0 ? 1.0 - abs(temp_45) : abs(temp_45) - 1.0;\n"
+        "    }\n", text, flags=re.M | re.S)
+    if count != 1:
+        raise ValueError("Unexpected G-buffer cutout fold")
+
+    # The 4x4 matrix takes coordinate bits 1..2 in each dimension.
+    # Extract those bits directly, keeping the same dither comparison.
+    return clean(text.replace("fp_c1.data[int(temp_4 >> 2)][int(temp_4) & 3]",
+                              "fp_c1.data[(int(gl_FragCoord.y) >> 1) & 3]"
+                              "[(int(gl_FragCoord.x) >> 1) & 3]"))
+
+
+def schedule_gbuffer_vertex(text, key):
+    # Keep all output expressions, including the normal and tangent
+    # transforms. Their values are also consumed by full-material PSs.
+    lines = text.splitlines()
+    basis = [line for line in lines if re.match(r"^    out_attr[12]\.[xyz] = fma", line)]
+    if len(basis) != 6:
+        raise ValueError("Unexpected vertex tangent basis")
+    lines = [line for line in lines if line not in basis]
+    if key == "442fa9b224505bfb":
+        # Finish loading the instance's basis before its transforms.
+        pos = next(i for i, line in enumerate(lines) if line.startswith("    temp_19 = fma"))
+        row = next(line for line in lines if line.startswith("    temp_20 ="))
+        lines.remove(row)
+        lines.insert(pos, row)
+        pos += 1
+    else:
+        pos = next(i for i, line in enumerate(lines) if line.startswith("    temp_13 = fma"))
+    lines[pos:pos] = basis
+    text = "\n".join(lines) + "\n"
+    if key == "442fa9b224505bfb":
+        # (48 * index mod 2^32) >> 4 equals (3 * index mod 2^28).
+        # This retains the original wrap and unsigned shift even at
+        # the ends of the 32-bit instance-index range.
+        text = text.replace("(gl_InstanceID + floatBitsToInt(vp_c0.data[100].y)) * 48",
+                            "int(((uint(gl_InstanceID) + floatBitsToUint(vp_c0.data[100].y))"
+                            " * 3u) & 0x0fffffffu)")
+        text = text.replace("int(uint(temp_7) >> 4)", "temp_7")
+    return text
 
 
 def compact_five_mrt(text, key):
@@ -664,6 +1065,30 @@ def compact_five_mrt(text, key):
     return clean(text.replace(f"out_attr2.w = float(temp_{packed})", "out_attr2.w = bits"))
 
 
+def compact_layered_material(text):
+    # The normal fold no longer needs its translated TBN branch defaults.
+    text = clean(text)
+    if digest(text) != "470f956d33ea88fc":
+        raise ValueError("Unexpected three-layer G-buffer layout")
+    text = re.sub(
+        r"\((temp_\d+) >= 0.0 \? 1.0 : -1.0\) \* \(1.0 - abs\((temp_\d+)\)\)",
+        r"(\1 >= 0.0 ? 1.0 - abs(\2) : abs(\2) - 1.0)", text)
+    # Share the reciprocal above a unit total. Carry through the exact
+    # base layer weight and the original unscaled weights on the other path.
+    text = re.sub(r"^    temp_26 = .*?(^    temp_31 = [^\n]+;).*?^    temp_34 = [^\n]+;$",
+                  r"\1" "\n    precise float layerScale = temp_25 ? 1.0 / temp_24 : 1.0;\n"
+                  "    temp_33 = temp_25 ? temp_18 * layerScale : temp_18;\n"
+                  "    temp_34 = temp_25 ? temp_19 * layerScale : temp_19;", text, flags=re.M | re.S)
+    # Keep the emissive modes and material bits. All four flag values are
+    # exactly representable as floats before the UNORM scale.
+    text = re.sub(r"^    temp_93 = (.*?);\n.*?^        temp_94 = (.*?);\n"
+                  r".*?^    temp_97 = uint\((.*?) \? 0 : 2\);\n.*?^    temp_100 = [^\n]+;$",
+                  r"    precise float flags = \3 ? 0.0 : 2.0;" "\n"
+                  "    precise float bits = flags + (temp_90 ? 0.0 : 16.0);\n"
+                  r"    temp_100 = temp_90 ? \1 : \2;", text, flags=re.M | re.S)
+    return text.replace("float(temp_99)", "bits")
+
+
 def compact_normal(text, key):
     # The original fold spreads the two selects across several branches.
     # Keep the precise L1 projection, zero sign, quantization and motion.
@@ -673,6 +1098,11 @@ def compact_normal(text, key):
         "cfab9b4d4164ed12": (66, 68, 69, 83, 87),
         "c8e34c6099b71072": (46, 48, 49, 56, 55),
         "4667d1ae128f4173": (38, 42, 41, 58, 55),
+        # Terrain folds reuse TBN temporaries as branch defaults. Replacing
+        # the fold also removes those dependencies on the normal-map path.
+        "6125d3ebdbf8ca8b": (60, 62, 63, 81, 78),
+        "205fa2418b443bb4": (68, 70, 71, 89, 86),
+        "517a48c05d196125": (67, 70, 69, 87, 84),
         "89613ae44dd8047a": (74, 77, 76, 91, 90),
     }
     if key not in layouts:
@@ -691,6 +1121,31 @@ def compact_normal(text, key):
                   r"    if \(temp_9\)\n    {\n(?:        out_attr\d\.\w = intBitsToFloat\(undef\);\n)+"
                   r"        return;\n    }\n", r"\1", text)
     return compact_five_mrt(text, key)
+
+
+def compact_two_sided_normal(text, key):
+    # The geometric normal is already face-corrected. Both materials pack
+    # Y then X; preserve the <= 0 fold, quantization and motion reciprocals.
+    layouts = {
+        "41b4df634989248b": (41, 57, 48, 37, 48, 40, 57, 56),
+        "52843aad17b9608c": (39, 55, 54, 35, 38, 37, 55, 51),
+    }
+    first, last, keep, flag, x, y, px, py = layouts[key]
+    start = text.index(f"    temp_{first} = ")
+    end = text.index("\n", text.index(f"    temp_{last} = ", start))
+    assignment, = re.findall(rf"^    temp_{keep} = .*;$", text[start:end], re.M)
+    fold = [assignment]
+    for dest, a, b in ((px, x, y), (py, y, x)):
+        fold.append(f"    temp_{dest} = temp_{flag} ? temp_{a} : "
+                    f"(temp_{a} >= 0.0 ? 1.0 : -1.0) * (1.0 - abs(temp_{b}));")
+    text = text[:start] + "\n".join(fold) + text[end:]
+    if key == "52843aad17b9608c":
+        # The same alpha predicate already discards before any export.
+        text, count = re.subn(r"    if \(!temp_3\)\n    \{\n(?:        out_attr\d\.\w = intBitsToFloat\(undef\);\n)+"
+                              r"        return;\n    \}\n", "", text)
+        if count != 1:
+            raise ValueError("Unexpected cutout export guard")
+    return text
 
 
 def shadow_bias(text, handle, normal="fp_c5.data[23]", depth="fp_c5.data[22]"):
@@ -801,12 +1256,156 @@ def ultra_forward(text):
     return text
 
 
+def forward_global_environment(text):
+    # Select the game's empty local lists. The remaining probe weight
+    # selects the global diffuse/specular environment at full weight.
+    # Keep the main light, material evaluation and all fragment exports.
+    lines = text.splitlines()
+    probes, lights = lighting_lists(text)
+    for body, count, anchor in ((lights, 3, "fp_s2.data"), (probes, 7, "samplerCube")):
+        loop = next(i for i, line in enumerate(lines) if line == body[0]
+                    and lines[i:i + len(body)] == body)
+        start = max(i for i in range(loop) if lines[i].startswith("    if ("))
+        end = loop + len(body)
+        block = "\n".join(lines[start:end])
+        if anchor not in block or re.search(r"imageStore|atomic\w*\(|discard|out_attr", block):
+            raise ValueError("Unexpected forward lighting side effect")
+        zeros = lines[end + 3:end + 3 + count]
+        if (lines[end:end + 3] != ["    }", "    else", "    {"] or
+                lines[end + 3 + count] != "    }" or
+                not all(re.fullmatch(r"        temp_\d+ = 0\.0;", line) for line in zeros)):
+            raise ValueError("Expected empty forward lighting list")
+        lines[start:end + 4 + count] = [line[4:] for line in zeros]
+    return clean(prune_cycles("\n".join(lines)))
+
+
+def shared_forward_cascade(text):
+    # All four cascades use the same projection and centered depth test.
+    # Retain the translated selector table and choose the matching matrix,
+    # bias and bindless handle before doing the projection once.
+    lines = text.splitlines()
+    taps = [i for i, line in enumerate(lines)
+            if re.search(r"= texture\(sampler2D.*fp_c6.data\[[12]\]\.[xz]", line)]
+    if len(taps) != 4:
+        raise ValueError("Expected four forward cascades")
+    start = max(i for i in range(taps[0]) if lines[i].startswith("    if ("))
+    end = lines.index("    }", taps[-1])
+    selector = re.fullmatch(r"    if \(!\((temp_\d+) != 0\)\)", lines[start])
+    if selector is None:
+        raise ValueError("Unexpected cascade selector")
+    index = selector[1]
+    dispatch = "\n".join(lines[start:end])
+    tags = re.search(r"(temp_\d+) = fp_c1.data.*;\n *if \(!\(floatBitsToInt\(\1\) == "
+                     r"(0x\w+)\)\)\n *\{\n *temp_\d+ = floatBitsToInt\(\1\) == (0x\w+);",
+                     dispatch)
+    if tags is None:
+        raise ValueError("Unexpected cascade dispatch")
+    selected, first_tag, second_tag = tags.groups()
+    select = [line.strip() for line in lines[start:taps[-1]]
+              if " = fp_c1.data" in line or f"int(min(uint({index}" in line]
+    if len(select) != 2:
+        raise ValueError("Unexpected cascade table read")
+
+    projections = []
+    comparisons = []
+    for i, tap in enumerate(taps):
+        block = [line.strip() for line in lines[tap - 6:tap + 3]]
+        if (not all(re.fullmatch(r"temp_\d+ = .*;", line) for line in block) or
+                sum(f"fp_c5.data[23].{'xyzw'[i]}" in line for line in block) != 3 or
+                f"fp_c5.data[22].{'xyzw'[i]}" not in block[-2] or
+                not block[-1].endswith(" ? 5 : 0;") or
+                f"fp_c6.data[{1 + i // 2}].{'xz'[i % 2]}" not in block[6]):
+            raise ValueError("Unexpected centered cascade projection")
+        projections.append(block)
+        # Normalize each matrix and bias back to cascade zero, then expand
+        # the single-assignment temporaries. This also checks the actual
+        # arithmetic and coordinate order across the four projections.
+        expressions = {}
+        for line in block:
+            name, expr = line[:-1].split(" = ")
+            expr = re.sub(r"fp_c5.data\[(\d+)\]",
+                          lambda m: f"fp_c5.data[{int(m[1]) - 4 * i}]"
+                          if int(m[1]) < 16 else m[0], expr)
+            expr = re.sub(r"(fp_c5.data\[2[23]\])\." + "xyzw"[i], r"\1.x", expr)
+            expr = expr.replace(f"fp_c6.data[{1 + i // 2}].{'xz'[i % 2]}", "fp_c6.data[1].x")
+            expr = re.sub(r"\btemp_\d+\b", lambda m: expressions.get(m[0], m[0]), expr)
+            expressions[name] = f"({expr})"
+        comparisons.append(expressions[name])
+    if len({block[-1].split()[0] for block in projections}) != 1:
+        raise ValueError("Expected shared cascade visibility")
+    if len(set(comparisons)) != 1:
+        raise ValueError("Forward cascade projections differ")
+
+    body = [
+        "    int cascadeIndex = 0;",
+        f"    if ({index} != 0)",
+        "    {",
+        *("        " + line for line in select),
+        f"        cascadeIndex = floatBitsToInt({selected}) == {first_tag} ? 1 : "
+        f"(floatBitsToInt({selected}) == {second_tag} ? 2 : 3);",
+        "    }",
+        "    int cascadeRow = cascadeIndex * 4;",
+        "    precise float cascadeHandle = cascadeIndex < 2 ? "
+        "(cascadeIndex == 0 ? fp_c6.data[1].x : fp_c6.data[1].z) : "
+        "(cascadeIndex == 2 ? fp_c6.data[2].x : fp_c6.data[2].z);",
+    ]
+    for line in projections[0]:
+        line = re.sub(r"fp_c5.data\[([0-3])\]", r"fp_c5.data[cascadeRow + \1]", line)
+        line = re.sub(r"(fp_c5.data\[2[23]\])\.x", r"\1[cascadeIndex]", line)
+        line = line.replace("floatBitsToUint(fp_c6.data[1].x)", "floatBitsToUint(cascadeHandle)")
+        body.append("    " + line)
+    return clean(prune_cycles("\n".join(lines[:start] + body + lines[end + 1:])))
+
+
+def broad_forward_specular(text, count):
+    # Approximate the capped GGX lobes with a broad F0/pi response.
+    # Keep RGB material tint, the diffuse term and illumination weights.
+    definitions = dict(re.findall(r"(temp_\d+) = (.*);", text))
+
+    def lobe(match):
+        factor = match[1]
+        fresnel = definitions.get(factor, factor)
+        tint = re.fullmatch(r"fma\([^,]+, temp_\d+, (temp_\d+)\)", fresnel)
+        if tint is None:
+            raise ValueError("Unexpected forward Fresnel term")
+        return f"({tint[1]} * 0.318309963)"
+
+    result, changed = re.subn(
+        r"min\((fma\([^,]+, temp_\d+, temp_\d+\)|temp_\d+) \* temp_\d+, 16\.0\)",
+        lobe, text)
+    # The scalar lobe uses dielectric F0 and inlines the GGX factors.
+    result, dielectric = re.subn(
+        r"min\(fma\([^,\n]+, 0\.959999979, (0\.0399999991)\) \* [^;\n]+?, 16\.0\)",
+        r"(\1 * 0.318309963)", result)
+    if changed + dielectric != count:
+        raise ValueError("Unexpected forward specular lobe count")
+    return clean(prune_cycles(result))
+
+
+def slim_forward(text, key):
+    result = forward_global_environment(text)
+    if key in THREE_MRT:
+        result = clean(collapse_cascades(result))
+    result = shared_forward_cascade(result)
+    if key in FORWARD_SPECULAR_LOBES:
+        result = broad_forward_specular(result, FORWARD_SPECULAR_LOBES[key])
+    return result
+
+
 def ao_off(text):
-    # Keep the interleaved depth fetch and image coordinates intact.
-    # Only R is visibility. G is depth for the subsequent filter.
-    end = text.index("\n", text.index("    temp_9 = textureLod(sampler2DArray"))
+    # With uniform visibility the AO filter has no depth discontinuities
+    # to preserve. Supply a finite uniform depth in G and keep the image
+    # coordinates, including the primitive-selected layer.
+    end = text.index("\n", text.index("    temp_2 = gl_FragCoord.y;"))
     store = text[text.index("    imageStore("):]
-    return text[:end] + "\n" + store.replace("vec4(temp_104,", "vec4(1.0,")
+    return text[:end] + "\n" + store.replace("vec4(temp_104, temp_9,", "vec4(1.0, 1.0,")
+
+
+def deinterleave_off(text):
+    # AO Off never reads the four deinterleaved depth layers.
+    if text.count("textureGather(") != 1 or text.count("imageStore(") != 4:
+        raise ValueError("Unexpected depth deinterleave")
+    return text[:text.index("void main()")] + "void main()\n{\n    discard;\n}\n"
 
 
 def temporal_off(text):
@@ -893,18 +1492,24 @@ def diffuse_ibl(text, samples):
     # stock mip footprint so changing quality only changes quadrature.
     angle = "0.0490873754" if samples == 128 else "0.0981747508"
     start = text.index("    temp_20 = 0;")
-    direction = text[text.index("        temp_34 ="):text.index("        temp_49 =")]
+    # The face normal and its tangent frame are orthonormal. The cosine
+    # used by the PDF is the sampled hemisphere Z. Cube coordinates are
+    # already divided by their maximum component, so normalizing the
+    # rotated direction by its length first cancels out.
+    direction = text[text.index("        temp_34 ="):text.index("        temp_41 =")]
+    direction = direction.replace("sqrt(temp_33)", "sampleCos")
     return text[:start] + f"""    precise vec3 total = vec3(0.0);
     for (uint i = 0u; i < {samples}u; ++i)
     {{
         temp_29 = float(i) * {angle} * 0.159154937;
         temp_33 = fma(float(bitfieldReverse(i)), -2.32830644E-10, 1.0);
-{direction}        if (temp_48)
+        precise float sampleCos = sqrt(temp_33);
+{direction}        if (sampleCos > 0.0)
         {{
-            precise float scale = 1.0 / max(abs(temp_44), max(abs(temp_43), abs(temp_42)));
-            precise vec3 coord = vec3(temp_43, temp_42, -temp_44) * scale;
+            precise float scale = 1.0 / max(abs(temp_40), max(abs(temp_39), abs(temp_38)));
+            precise vec3 coord = vec3(temp_39, temp_38, -temp_40) * scale;
             precise float area = (1.0 / (cp_c3.data[1].w * cp_c3.data[1].w)) * 2.09439468;
-            precise float pdf = fma(temp_47, 40.7436752, 9.99999975E-05);
+            precise float pdf = fma(sampleCos, 40.7436752, 9.99999975E-05);
             precise float lod = fma(log2(1.0 / (pdf * area)), 0.5, 1.0);
             total = textureLod(cp_t_tcb_8, coord, lod).xyz + total;
         }}
@@ -915,10 +1520,110 @@ def diffuse_ibl(text, samples):
 
 
 def specular_ibl(text):
-    # Replace the five mask/shift swaps with the equivalent Maxwell BREV.
-    return (text[:text.index("temp_31 =")] +
-            "temp_35 = float(bitfieldReverse(uint(temp_26))) * 2.32830644E-10;\n            " +
-            text[text.index("temp_36 ="):])
+    # Keep all 128 weighted GGX samples, their LOD and the zero-roughness
+    # lookup. Replace the five mask/shift swaps with BREV and collapse
+    # the translated loop-carried copies to four accumulators.
+    start = text.index("        temp_21 = 0;")
+    direction = text[text.index("            temp_37 ="):text.index("            temp_21 = temp_36;")]
+    direction = direction.replace("uint(temp_26)", "i")
+    sample = re.search(r"^ +temp_67 = (.*);$", text, re.M)[1]
+    end = text.index("    else\n", text.index("        temp_75 = temp_70;"))
+    return text[:start] + f"""        precise float weight = 0.0;
+        precise vec3 total = vec3(0.0);
+        for (uint i = 0u; i < 128u; ++i)
+        {{
+            temp_35 = float(bitfieldReverse(i)) * 2.32830644E-10;
+{direction}            if ((abs(temp_60) < 1.17549435E-38 ? 0.0 : temp_60) > 0.0)
+            {{
+                temp_65 = temp_7 * temp_7;
+                temp_66 = 1.0 / max(abs(temp_59), max(abs(temp_58), abs(temp_57)));
+                temp_67 = {sample};
+                weight += temp_60;
+                total = fma(vec3(temp_60), temp_67, total);
+            }}
+        }}
+        temp_72 = weight;
+        temp_74 = total.x;
+        temp_75 = total.y;
+        temp_73 = total.z;
+    }}
+""" + text[end:]
+
+
+def spherical_mask(text):
+    # Four directional samples of a spherical 2D mask. Preserve the
+    # original atan polynomial, quadrant, channel weights and recurrence.
+    # The normalized direction has finite components in [-1,1], so the
+    # translated large/infinite-argument library paths are redundant.
+    start = text.index("void fun1(")
+    text = text[:start] + text[text.index("void main()", start):]
+    start = text.index("        temp_65 =")
+    end = text.index("        temp_96 =", start)
+    polynomial = re.search(r"^ +temp_90 = (.*);$", text, re.M)[1]
+    text = text[:start] + f"""        temp_76 = sqrt(max(0.0, temp_61));
+        precise float ax = abs(temp_63);
+        precise float ay = abs(temp_64);
+        precise float hi = max(ax, ay);
+        temp_87 = hi > 0.0 ? min(ax, ay) / hi : 0.0;
+        temp_89 = temp_87 * temp_87;
+        temp_90 = {polynomial};
+        precise float azimuth = ay > ax ? 1.57079637 - temp_90 : temp_90;
+        azimuth = floatBitsToInt(temp_63) < 0 ? 3.14159274 - azimuth : azimuth;
+        temp_95 = intBitsToFloat(floatBitsToInt(azimuth) | (floatBitsToInt(temp_64) & 0x80000000));
+""" + text[end:]
+    start = text.index("    temp_51 = 1;")
+    text = text[:start] + """    precise float distance = sqrt(temp_47);
+    precise vec3 delta = vec3(temp_39, temp_44, temp_45) * inversesqrt(temp_47);
+""" + text[start:]
+    text = text.replace("min(sqrt(temp_47),", "min(distance,")
+    for index, axis in zip((39, 44, 45), "xyz"):
+        text = text.replace(f"temp_{index} * inversesqrt(temp_47)", f"delta.{axis}")
+    return text
+
+
+def schedule_environment(text):
+    # Delay the second material color and packed material flags until
+    # their first use. All six cubemap samples and arithmetic stay intact.
+    for first, last, consumer in ((27, 30, 60), (31, 31, 64)):
+        start = text.index(f"    temp_{first} =")
+        end = text.index("\n", text.index(f"    temp_{last} =", start)) + 1
+        block = text[start:end]
+        text = text[:start] + text[end:]
+        start = text.index(f"    temp_{consumer} =")
+        text = text[:start] + block + text[start:]
+    return text
+
+
+def exposure_histogram(text):
+    # The first group barrier has initialized the shared count and bin
+    # bounds. Bin zero is excluded, as in the stock reduction. Broadcast
+    # from fully participating lanes with zero as the sum identity.
+    # On the 32-lane Maxwell subgroup, consecutive local X IDs are bins
+    # in increasing order. First/last set bits give the extrema.
+    start = text.index("    if (!(!temp_89))")
+    end = text.index("    barrier();", start)
+    reduction = """    uint index = gl_LocalInvocationID.x;
+    uint count = index != 0u ? cp_s0.data[index] : 0u;
+    uint valid = unpackUint2x32(ballotARB(count != 0u)).x;
+    if (valid != 0u)
+    {
+        uint low = readInvocationARB(index, uint(findLSB(valid)));
+        uint high = readInvocationARB(index, uint(findMSB(valid)));
+        uint total = 0u;
+"""
+    # Constant, subgroup-uniform broadcast indices. Only a single lane
+    # publishes the three integer reductions; the next group barrier and
+    # the percentile scan, adaptation and image stores remain unchanged.
+    for lane in range(32):
+        reduction += f"        total += readInvocationARB(count, {lane}u);\n"
+    return text[:start] + reduction + """        if (gl_SubGroupInvocationARB == 0u)
+        {
+            atomicMin(shared_memory[2], low);
+            atomicMax(shared_memory[1], high);
+            atomicAdd(shared_memory[0], total);
+        }
+    }
+""" + text[end:]
 
 
 def post_mask_loop(text):
@@ -982,11 +1687,25 @@ def post_accumulator_inputs(text):
     return text
 
 
+def projected_mask(text):
+    # The first discard terminates the invocation. The following translated
+    # guard cannot write any surviving fragment, so remove its dead export.
+    pattern = (r"(    if \(temp_12\)\n    \{\n        discard;\n    \}\n)"
+               r"    if \(temp_12\)\n    \{\n"
+               r"(?:        out_attr0\.\w = intBitsToFloat\(undef\);\n){4}"
+               r"        return;\n    \}\n")
+    text, count = re.subn(pattern, r"\1", text)
+    if count != 1:
+        raise ValueError("Unexpected projected mask discard")
+    return text
+
+
 def stock_overrides(folder, selected=None):
     for key, expected, transform in (
         ("b379732fd2d58b51", "91bb130598b42f7d", post_mask_loop),
         ("56298d779c82cf9f", "3609e598f6c3834d", post_neighbor_minimum),
         ("e8c6740ddc1bbd9e", "be7cc71045bcfa17", post_accumulator_inputs),
+        ("ab3eb3a6cadd4881", "387e0f8e94ee88fe", projected_mask),
     ):
         if selected is not None and key not in selected:
             continue
@@ -1300,38 +2019,14 @@ def performance_two(text):
     return shadow_bias('\n'.join(lines), 'fp_c7.data[3].z')
 
 
-def temporal_motion(text, gather):
+def temporal_motion(text):
     lines = text.splitlines()
     fetch = re.compile(r'    temp_(\d+) = texture\(fp_t_tcb_([E8]), (vec2\(.*\))\)\.x;')
     samples = {int(m[1]): (i, m[2], m[3]) for i, line in enumerate(lines) if (m := fetch.fullmatch(line))}
     if list(samples) != [5, 8, 10, 11, 12, 20, 21, 22, 23, 24]:
         raise ValueError('Unexpected temporal footprint')
-    if not gather:
-        motion = next(i for i, line in enumerate(lines) if 'temp_17 = texture(fp_t_tcb_C,' in line)
-        lines[motion] = f'    temp_17 = texture(fp_t_tcb_C, {samples[5][2]}).xy;'
-        return '\n'.join(lines)
-    # Gather only on coincident texel centers at base LOD. Outside that
-    # footprint keep individual samples with derivatives computed uniformly.
-    code = ['    vec2 uv = vec2(temp_3, temp_2);', '    vec2 stepUV = fp_c5.data[0].xy;',
-            '    vec2 dims = vec2(textureSize(fp_t_tcb_E, 0));',
-            '    vec2 gx = dFdx(uv), gy = dFdy(uv);', '    vec2 mid = floor(uv * dims) + 0.5;',
-            '    if (all(equal(dims, vec2(textureSize(fp_t_tcb_8, 0))))',
-            '        && all(equal(1.0 / dims, stepUV)) && all(equal(uv * dims, mid))',
-            '        && all(equal(vec2(temp_6, temp_9) * dims, mid - 1.0))',
-            '        && all(equal(vec2(temp_7, temp_4) * dims, mid + 1.0))',
-            '        && max(dot(gx * dims, gx * dims), dot(gy * dims, gy * dims)) <= 1.0)', '    {']
-    for tex in ('E', '8'):
-        for corner, sign in (('lo', '-'), ('hi', '+')):
-            code.append(f'        vec4 {corner}{tex} = textureGather(fp_t_tcb_{tex}, (mid {sign} 0.5) * stepUV);')
-    # GLSL gather order is upper left, upper right, lower right, lower left.
-    for n, lane in zip(samples, ['loE.y', 'hiE.x', 'loE.x', 'hiE.z', 'loE.z',
-                                 'hi8.x', 'lo8.x', 'lo8.z', 'hi8.z', 'lo8.y']):
-        code.append(f'        temp_{n} = {lane};')
-    code.extend(['    }', '    else', '    {'])
-    for n, (i, tex, uv) in samples.items():
-        code.append(f'        temp_{n} = textureGrad(fp_t_tcb_{tex}, {uv}, gx, gy).x;')
-        lines[i] = ''
-    lines[samples[12][0]] = '\n'.join(code + ['    }'])
+    motion = next(i for i, line in enumerate(lines) if 'temp_17 = texture(fp_t_tcb_C,' in line)
+    lines[motion] = f'    temp_17 = texture(fp_t_tcb_C, {samples[5][2]}).xy;'
     return '\n'.join(lines)
 
 
@@ -1364,8 +2059,6 @@ def centered_variants(folder):
             sharp = centered_filter(lines, groups, False, deferred)
             perf = global_lighting(sharp) if deferred else sharp
             yield 'spcf:fast', key, fast
-            yield 'spcf:sharp', key, sharp
-            yield 'spcf:perf', key, perf
             yield 'spcf:perf2', key, performance_two(sharp) if key == DEFERRED else perf
     for key, expected in (('50461cd65da128e6', 'd583ead0d86ec259'), ('1488323d7dc360f7', '25d39c3cd530fa05')):
         text = source(folder, key, expected)
@@ -1376,8 +2069,7 @@ def centered_variants(folder):
             yield 'cshadow:off', key, '#version 450\n\n' + output[0] + '\n\nvoid main()\n{\n    out_attr0 = vec4(1.0);\n}\n'
     text = source(folder, TEMPORAL, 'f1fedb0fd2e15baf')
     if text is not None:
-        yield 'temporal:fast', TEMPORAL, temporal_motion(text, False)
-        yield 'temporal:gather', TEMPORAL, temporal_motion(text, True)
+        yield 'temporal:fast', TEMPORAL, temporal_motion(text)
     key = 'b6726be4afc44691'
     text = source(folder, key, 'f5559948917c5d2f')
     if text is not None:
@@ -1387,13 +2079,28 @@ def centered_variants(folder):
 def variants(folder):
     yield from centered_variants(folder)
     yield from extra_variants(folder)
+    yield from compute_variants(folder)
     for option, key, text in standard_variants(folder):
         if option == "spcf:ultra":
             text = local_specular(clean(text), key)
+            if key == DEFERRED:
+                text = shared_deferred_cascades(compact_hot_deferred(clean(text)))
+            elif key in ("5743b0078253f3ed", "57293ab4de10f6a9"):
+                text = compact_hot_forward(clean(text), key)
+            if key in GLOBAL_FORWARD_KEYS:
+                text = slim_forward(clean(text), key)
+            if key in ("5743b0078253f3ed", "57293ab4de10f6a9"):
+                text = compact_global_forward(clean(text), key)
         elif option == "gbuf:fast":
             text = compact_normal(text, key)
             if key == "4667d1ae128f4173":
                 text = hot_material(text)
+            elif key == "445a848a654aa02a":
+                text = compact_cutout_normal(text)
+            elif key == "205fa2418b443bb4":
+                text = compact_layered_material(text)
+            elif key in ("41b4df634989248b", "52843aad17b9608c"):
+                text = compact_two_sided_normal(text, key)
         yield option, key, text
 
     # This translucent material has one nested light list and no probe
@@ -1417,19 +2124,34 @@ def variants(folder):
             yield "spcf:ultra", key, translucent_lights(text, view, vectors)
 
 
-def standard_variants(folder):
+def compute_variants(folder):
     diffuse = "c683452aca957fc6"
-    specular = "8f207704e19fce85"
     diffuse_text = source(folder, diffuse, "f53748e3b6d22b10")
-    specular_text = source(folder, specular, "70b1fa0201c88fd3")
     for option, samples in (("ibl:full", 128), ("ibl:fast", 64)):
         if diffuse_text is not None:
             yield option, diffuse, diffuse_ibl(diffuse_text, samples)
-        if specular_text is not None:
-            yield option, specular, specular_ibl(specular_text)
+    for key, expected, transform in (
+        ("8f207704e19fce85", "70b1fa0201c88fd3", specular_ibl),
+        ("201664085efbfcce", "77e840ddf0e124c9", spherical_mask),
+        ("ee2444c53652b5a0", "13f081962a6080b0", schedule_environment),
+    ):
+        text = source(folder, key, expected)
+        if text is not None:
+            replacement = transform(text)
+            for option in ("ibl:full", "ibl:fast"):
+                yield option, key, replacement
+    key = "a0c632d8b5fa925b"
+    text = source(folder, key, "74d23cb4c222a15d")
+    if text is not None:
+        yield "spcf:ultra", key, exposure_histogram(text)
+
+
+def standard_variants(folder):
     for key, (expected, components) in GBUFFER.items():
         # Two-sided cutouts flip the normal on the back face.
-        sign = "temp_20 * " if key == "4f9a3232e4e9a83c" else ""
+        sign = {"4f9a3232e4e9a83c": "temp_20 * ",
+                "41b4df634989248b": "temp_15 * ",
+                "52843aad17b9608c": "temp_17 * "}.get(key, "")
         text = source(folder, key, expected)
         if text is not None:
             if key == "cfab9b4d4164ed12":
@@ -1438,12 +2160,16 @@ def standard_variants(folder):
                 text = text.replace("temp_73 = temp_54;", "temp_73 = 0.0;")
                 text = text.replace("temp_74 = temp_61;", "temp_74 = 0.0;")
             yield "gbuf:fast", key, geometric_normal(text, components, sign)
+    for key, expected in GBUFFER_VERTEX.items():
+        text = source(folder, key, expected)
+        if text is not None:
+            yield "gbuf:fast", key, schedule_gbuffer_vertex(text, key)
     # The remaining centered presets share the same forward taps for this shader.
     key = "d3ed7186284839cb"
     text = source(folder, key, "09723651653b3838")
     if text is not None:
         text = forward(text)
-        for preset in ("fast", "sharp", "perf", "perf2"):
+        for preset in ("fast", "perf2"):
             yield "spcf:" + preset, key, text
         yield "spcf:ultra", key, ultra_forward(text)
     for key, expected in FORWARD.items():
@@ -1501,6 +2227,7 @@ def standard_variants(folder):
     for option, key, expected, transform in (
         ("temporal:off", TEMPORAL, "f1fedb0fd2e15baf", temporal_off),
         ("ao:off", "b6726be4afc44691", "f5559948917c5d2f", ao_off),
+        ("ao:off", "c283b5dd97822fe2", "08a11c642dca22b1", deinterleave_off),
         ("spcf:ultra", "8ccdb928dc490123", "d9b80918cffe6b3c", centered_deferred),
         ("spcf:ultra", DEFERRED, "86977950d47bc601", centered_deferred),
     ):

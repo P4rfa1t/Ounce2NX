@@ -420,6 +420,7 @@ typedef struct {
 typedef struct {
     uint64_t title_id; /* the installed title that boots this folder */
     char name[O2N_NAME_MAX];
+    char name_zh_hans[O2N_NAME_MAX]; /* optional display name for Settings */
     /* Option sets, in file order. A malformed, duplicate or excess option
        line, or a patch naming a set not declared above it, sets
        option_bad_line (1-based); the boot then refuses. */
@@ -464,12 +465,20 @@ typedef struct {
     bool gpu_cold;          /* opt in to cold texture backing reclaim */
     bool memory_pack_early; /* start packing below 2048 MiB */
     uint32_t memory_pack_card_piece_kib;
+    /* Log write/sync intervals in ms, default 2000/5000. Zero writes each
+       supervisor round or syncs each write, respectively (o2n/logflush.h). */
     uint32_t log_write_ms, log_sync_ms, log_bad_line;
     uint32_t queue_scratch_kib;
     uint8_t shader_code_ahead;
     bool shader_code_small;
     uint32_t memory_pack_card_mib;   /* 0..1024, zero disables SD spill */
     uint32_t memory_pack_card_below; /* 0..512 MiB, default 128 */
+    /* Invalid card policy or burst values set resilience_bad_line. */
+    uint32_t memory_pack_card_layout;    /* scatter (0), log (1, default) */
+    uint32_t memory_pack_card_read;      /* blob (0, default), page (1) */
+    uint32_t memory_pack_card_readahead; /* extra pages in page mode, 0..15, default 0 */
+    bool memory_pack_card_warm;          /* keep recently restored chunks in warm pages, default on */
+    uint32_t memory_pack_burst;         /* off (default), on, urgent, auto (o2n/packpolicy.h) */
     uint32_t memory_reserve_mib; /* 0..256, held only after the first frame */
     uint32_t memory_oom_wait_s;  /* 0: original exception path, 1..120: wait outside */
     uint32_t gpu_pool_share_kib; /* 0 or a power of two in 128..4096 */
@@ -540,6 +549,7 @@ typedef struct {
     uint32_t diag_hold_frame;
     bool has_hold_frame;
     bool diag_ui_dst_alpha_bypass, has_ui_bypass;
+    bool hide_dlc_settings; /* Settings UI only. Does not change DLC state. */
     bool disable_selftest_cache;
     bool docked_as_handheld;
     bool diag_ui_bisect; /* Per-game only. Requires diagnostics. */

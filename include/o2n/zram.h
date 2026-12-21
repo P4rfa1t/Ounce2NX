@@ -48,6 +48,7 @@ __wrap___libnx_exception_entry:
 #else
 
 #include "o2n/giveback.h"
+#include "o2n/cardlog.h"
 
 #define O2N_ZRAM_CAP (192ull << 20)
 #define O2N_ZRAM_SLAB (256u << 10)
@@ -251,35 +252,64 @@ static inline bool o2n_zero_cooling(O2nZeroHeat *h, uint32_t chunk, uint16_t now
     return h->heat && (uint16_t)(now - h->stamp) < (15u << h->heat);
 }
 
-/* Physical owner protects the FIFO, slots and staging cache. Page numbers
-   in the FIFO and request are one-based. Non-RAM slab numbers encode the
+/* Physical owner protects the FIFOs, slots and staging cache. Page numbers
+   in the FIFOs are one-based. Non-RAM slab numbers encode the
    card slot, keeping the alias page table at eight bytes per chunk. */
 #define O2N_CARD_SLOTS ((1024u << 20) / O2N_ZRAM_LIMIT)
-#define O2N_CARD_STAGES 4u
+#define O2N_CARD_LOG_SLOTS ((1024u << 20) / O2N_CARDLOG_SLOT)
+#define O2N_CARD_DEMANDS 8u
+#define O2N_CARD_STAGES (O2N_CARD_DEMANDS + 1u)
+#define O2N_CARD_BATCH 8u
+
+typedef enum {
+    O2N_CARD_LAYOUT_SCATTER = 0,
+    O2N_CARD_LAYOUT_LOG = 1
+} O2nCardLayout;
 
 typedef struct {
-    uint32_t prev, next;
+    uint32_t prev : 21, warm : 1, restored : 1, refault : 1;
+    uint32_t next;
+    uint32_t stamp; /* Monotonic seconds of the last save or restore. */
 } O2nCardLink;
 
 typedef struct {
-    uint32_t request, first, last, free_slot, capacity;
-    uint32_t read_id, speculative;
-    uint64_t (*read_clock)(void);
+    uint32_t first, last;
+} O2nCardQueue;
+
+typedef struct {
+    uint32_t id, slot, bytes, crc;
+} O2nCardWrite;
+
+typedef struct {
+    uint32_t id;
     uint64_t queued_at;
-    uint64_t merged, prefetched, hits, rejected;
+} O2nCardDemand;
+
+typedef struct {
+    uint32_t demand_count, work_seq, result_seq;
+    O2nCardDemand demands[O2N_CARD_DEMANDS];
+    O2nCardQueue spill[2]; /* cold, then warm */
+    uint32_t free_slot, capacity, slot_bytes;
+    uint32_t read_id, speculative;
+    void (*signal)(uint32_t *);
+    uint64_t (*read_clock)(void);
+    uint64_t merged, full, prefetched, hits, rejected;
     uint8_t input[O2N_ZRAM_LIMIT];
     O2nCardLink *links;
     uint32_t crc_or_next[O2N_CARD_SLOTS];
     uint32_t staged[O2N_CARD_STAGES], victim;
     uint8_t cache[O2N_CARD_STAGES][O2N_ZRAM_LIMIT];
     uint64_t spilled_chunks, staged_back, card_bytes, card_io_errors;
-    bool disabled;
+    bool disabled, warm_off; /* set warm_off at startup before any saves */
+    O2nCardLog log; /* physical owner required to inspect or change */
+    uint64_t log_bits[O2N_CARDLOG_WORDS(O2N_CARD_LOG_SLOTS)];
+    uint8_t log_used[O2N_CARDLOG_SEGS(O2N_CARD_LOG_SLOTS)];
 
-    /* One writer transaction. Release invalidates active even if the
-       same page and slot are reused before completion. */
-    uint32_t active, slot, bytes, crc;
-    bool reading;
-    uint8_t buffer[O2N_ZRAM_LIMIT];
+    /* A batch reserves slots until finish. Only the physical owner touches
+       each id. During I/O the writer owns the CRCs and gather buffer. */
+    uint32_t write_count;
+    O2nCardWrite writes[O2N_CARD_BATCH];
+    uint8_t buffer[O2N_CARD_BATCH * O2N_CARDLOG_SLOT];
 } O2nZramCard;
 
 /* The link index covers the entire alias, including uncommitted chunks.
@@ -353,7 +383,7 @@ typedef struct {
     uint64_t slab_denied, slab_errors, store_failures;
     uint64_t chunks, payload, slabs, faults, skips, races, failures;
     uint64_t repeats, cooldown_hits, compacted_slabs, moved_chunks, compacted_bytes;
-    uint16_t (*seconds)(void);
+    uint32_t (*seconds)(void); /* Monotonic clock for saved and restored ages. */
     O2nPackFeedback pack_feedback;
     O2nHeat heat_stats; /* protected by physical owner */
     uint64_t age_skips, fast_refaults_5s, fast_refaults_30s;
@@ -364,7 +394,7 @@ typedef struct {
     /* Recent compression times are advisory. Collisions drop samples. */
     struct {
         uint32_t index;
-        uint16_t stamp;
+        uint32_t stamp;
     } recent[O2N_ZRAM_RECENT];
     /* Logical map changes can leave identical QueryMemory boundaries. */
     uint32_t generation[O2N_ZERO_REGIONS];
@@ -436,19 +466,54 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t addr,
 uint32_t o2n_zram_back(O2nZram *z, O2nGiveback *g, uint64_t addr, uint64_t size,
                        uint32_t (*back)(uint64_t, bool));
 
-/* Init before game entry with zeroed card and count links. Begin and finish
-   under the physical owner. Only the writer touches buffer during I/O. */
+/* Init before game entry with zeroed card and count links. The default uses
+   sequential 64 KiB slots. Use init_layout for the legacy 48 KiB free list. */
 void o2n_zram_card_init(O2nZram *z, O2nZramCard *card, O2nCardLink *links, uint32_t mib);
+void o2n_zram_card_init_layout(O2nZram *z, O2nZramCard *card, O2nCardLink *links,
+                               uint32_t mib, O2nCardLayout layout);
+/* Submission and cancellation require the physical owner. Workers may
+   inspect the count without it. The active demand stays queued until done. */
+static inline bool o2n_card_pending(const O2nZramCard *c)
+{
+    return c && __atomic_load_n(&c->demand_count, __ATOMIC_ACQUIRE) != 0;
+}
+
+static inline void o2n_card_signal(const O2nZramCard *c, uint32_t *seq)
+{
+    if (!c || !seq) {
+        return;
+    }
+    __atomic_add_fetch(seq, 1, __ATOMIC_RELEASE);
+    if (c->signal) {
+        c->signal(seq);
+    }
+}
+
+static inline void o2n_card_result(O2nZramCard *c)
+{
+    if (!c) {
+        return;
+    }
+    o2n_card_signal(c, &c->result_seq);
+    o2n_card_signal(c, &c->work_seq);
+}
+
 bool o2n_zram_card_request(O2nZram *z, uint64_t addr);
 typedef struct {
     uint32_t id, slot, bytes, crc;
+    uint64_t queued_at;
+    bool demand;
 } O2nCardRead;
 bool o2n_card_read_begin(O2nZram *z, O2nCardRead *r, uint32_t ahead);
-void o2n_card_read_finish(O2nZram *z, const O2nCardRead *r, bool ok);
-bool o2n_zram_card_begin(O2nZram *z, bool spill);
-bool o2n_zram_spill_ready(O2nZram *z, uint16_t now, bool urgent);
+/* True means a demand completed. Signal the result after releasing ownership. */
+bool o2n_card_read_finish(O2nZram *z, const O2nCardRead *r, bool ok);
+/* Reserve and gather a contiguous run under the physical owner. The writer
+   computes writes[i].crc, performs I/O without the owner, then reacquires
+   it to finish. Success requires a successful flush. Any failed command
+   leaves the entire batch in RAM. */
+bool o2n_zram_card_begin(O2nZram *z, uint16_t now, bool urgent, unsigned limit);
 uint32_t o2n_zram_card_crc(const uint8_t *data, uint32_t bytes);
-void o2n_zram_card_finish(O2nZram *z, bool ok, uint32_t crc);
+void o2n_zram_card_finish(O2nZram *z, bool durable);
 
 /* Switch adapters. */
 bool o2n_zram_boot(void);

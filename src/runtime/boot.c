@@ -68,6 +68,9 @@ extern const u8 __relro_start[] __attribute__((visibility("hidden")));
 
 void o2n_boot_build_id(char *hex, size_t hexsz)
 {
+    if (!hex || !hexsz) {
+        return;
+    }
     static const u8 head[16] = { 4, 0, 0, 0, 20, 0, 0, 0, 3, 0, 0, 0, 'G', 'N', 'U', 0 };
     static const char digits[] = "0123456789abcdef";
     // As a number: the search reads before the symbol, in the rodata.
@@ -680,6 +683,50 @@ static void log_limits(const char *when)
    through ISelfController Exit; 2 = close it when appletExit is called. */
 extern u32 __nx_applet_exit_mode;
 
+static Service g_log_proxy;
+static FsFileSystem g_log_sd;
+static Result boot_wd_stop(u64 timeout_ns);
+
+/* Open before smExit. Swap and RomFS keep their existing sessions. */
+static void boot_log_move(void)
+{
+    Result rc = smGetService(&g_log_proxy, "fsp-srv");
+    if (R_SUCCEEDED(rc)) {
+        rc = serviceConvertToDomain(&g_log_proxy);
+        if (R_SUCCEEDED(rc)) {
+            const u64 pid = 0;
+            rc = serviceDispatchIn(&g_log_proxy, 1, pid, .in_send_pid = true);
+        }
+        if (R_SUCCEEDED(rc)) {
+            rc = serviceDispatch(&g_log_proxy, 18, .out_num_objects = 1,
+                                 .out_objects = &g_log_sd.s);
+            if (R_SUCCEEDED(rc) && o2n_logfile_move(&g_log_sd)) {
+                return;
+            }
+            if (R_SUCCEEDED(rc)) {
+                fsFsClose(&g_log_sd);
+            }
+        }
+        serviceClose(&g_log_proxy);
+    }
+    if (R_FAILED(rc)) {
+        O2N_ERR("log file: cannot open an independent SD write session (0x%x)", rc);
+    }
+}
+
+/* A watchdog or writer still using the log retains its session until a
+   later close or kernel process teardown. */
+static void boot_log_close(void)
+{
+    const bool watchdog_done = R_SUCCEEDED(boot_wd_stop(0));
+    if (o2n_logfile_close() && watchdog_done && serviceIsActive(&g_log_proxy)) {
+        if (serviceIsActive(&g_log_sd.s)) {
+            fsFsClose(&g_log_sd);
+        }
+        serviceClose(&g_log_proxy);
+    }
+}
+
 /* Sends ISelfController Exit; am then ends the process. Returns only if it
    could not be sent, or if the process is still alive 5 s later. */
 static Result send_exit(Service *self, const char *via)
@@ -687,14 +734,16 @@ static Result send_exit(Service *self, const char *via)
     O2N_INFO("sending ISelfController Exit (%s)", via);
     o2n_logfile_flush();
     Result rc = serviceDispatch(self, 0);
-    O2N_INFO("ISelfController Exit -> 0x%x; waiting for am to end the process", rc);
-    o2n_logfile_flush();
     if (R_SUCCEEDED(rc)) {
+        O2N_INFO("ISelfController Exit succeeded; waiting for am to end the process");
         for (int i = 0; i < 50; i++) {
             svcSleepThread(100000000ULL);
         }
         O2N_ERR("am did not end the process within 5 s of Exit");
+    } else {
+        O2N_ERR("ISelfController Exit failed (0x%x)", rc);
     }
+    o2n_logfile_flush();
     return rc;
 }
 
@@ -774,7 +823,7 @@ static void NX_NORETURN leave(void)
         rc = exit_through_new_session();
     }
     O2N_ERR("exit through am failed (0x%x); exiting directly", rc);
-    o2n_logfile_close();
+    boot_log_close();
     svcExitProcess();
     __builtin_unreachable();
 }
@@ -786,14 +835,15 @@ static void NX_NORETURN leave(void)
    game 5 s after the self-tests, this thread logs the step it is in, its
    registers and call chain (paused only to copy them) and writes the
    log. It changes nothing else. */
-static const char *volatile g_boot_step = "the self-tests";
-static volatile bool g_boot_started;
+#define BOOT_WD_JOIN_NS 2000000000ULL
+static const char *g_boot_step = "the self-tests";
+static bool g_boot_started;
 static Thread g_boot_wd;
 static bool g_boot_wd_on;
 
 static void boot_step(const char *what)
 {
-    g_boot_step = what;
+    __atomic_store_n(&g_boot_step, what ? what : "an unknown step", __ATOMIC_RELEASE);
     o2n_logfile_pump();
 }
 
@@ -811,10 +861,10 @@ static void watchdog_resume(Handle h)
 static void boot_wd_main(void *arg)
 {
     (void)arg;
-    for (int i = 0; i < 50 && !g_boot_started; i++) {
+    for (int i = 0; i < 50 && !__atomic_load_n(&g_boot_started, __ATOMIC_ACQUIRE); i++) {
         svcSleepThread(100000000LL);
     }
-    if (g_boot_started) {
+    if (__atomic_load_n(&g_boot_started, __ATOMIC_ACQUIRE)) {
         return;
     }
     Handle h = envGetMainThreadHandle();
@@ -828,7 +878,7 @@ static void boot_wd_main(void *arg)
             o2n_gate_describe(ctx.lr, lr, sizeof(lr));
             O2N_ERR("boot: the launcher's main thread is still at \"%s\" 5 s after the "
                     "self-tests: pc %s, lr %s, call chain:",
-                    g_boot_step, pc, lr);
+                    __atomic_load_n(&g_boot_step, __ATOMIC_ACQUIRE), pc, lr);
             o2n_gate_log_backtrace(O2N_LOG_ERROR, ctx.fp);
         }
         watchdog_resume(h);
@@ -836,26 +886,37 @@ static void boot_wd_main(void *arg)
     if (R_FAILED(rc)) {
         O2N_ERR("boot: the launcher's main thread is still at \"%s\" 5 s after the "
                 "self-tests (its registers could not be read: 0x%x)",
-                g_boot_step, rc);
+                __atomic_load_n(&g_boot_step, __ATOMIC_ACQUIRE), rc);
     }
-    o2n_logfile_pump();
+    (void)o2n_logfile_flush_now();
 }
 
 static void boot_wd_start(void)
 {
-    g_boot_wd_on = R_SUCCEEDED(threadCreate(&g_boot_wd, boot_wd_main, NULL, NULL, 0x4000, 0x2C,
-                                            -2)) &&
-                   R_SUCCEEDED(threadStart(&g_boot_wd));
+    if (R_FAILED(boot_wd_stop(0))) {
+        return;
+    }
+    __atomic_store_n(&g_boot_started, false, __ATOMIC_RELEASE);
+    if (R_SUCCEEDED(threadCreate(&g_boot_wd, boot_wd_main, NULL, NULL, 0x4000, 0x2C, -2))) {
+        g_boot_wd_on = R_SUCCEEDED(threadStart(&g_boot_wd));
+        if (!g_boot_wd_on) {
+            threadClose(&g_boot_wd);
+        }
+    }
 }
 
-static void boot_wd_stop(void)
+static Result boot_wd_stop(u64 timeout_ns)
 {
-    g_boot_started = true;
+    __atomic_store_n(&g_boot_started, true, __ATOMIC_RELEASE);
     if (g_boot_wd_on) {
-        threadWaitForExit(&g_boot_wd);
+        Result rc = svcWaitSynchronizationSingle(g_boot_wd.handle, timeout_ns);
+        if (R_FAILED(rc)) {
+            return rc;
+        }
         threadClose(&g_boot_wd);
         g_boot_wd_on = false;
     }
+    return 0;
 }
 
 /* After the launcher's applet is closed: check, and log, that appletOE has a
@@ -1312,7 +1373,7 @@ static void supervise(Handle game_thread, bool soft_vibration)
             o2n_ipc_stats(&keys, &calls, &fails);
             O2N_INFO("status: %lu svc calls, %lu ipc calls (%lu failed, %u distinct), %lu "
                      "threads created",
-                     (unsigned long)g_o2n_gate_stats.svc_calls, (unsigned long)calls,
+                     (unsigned long)o2n_gate_svc_calls_total(), (unsigned long)calls,
                      (unsigned long)fails, keys,
                      (unsigned long)g_o2n_gate_stats.threads_created);
             o2n_ipc_log_busiest();
@@ -1407,6 +1468,7 @@ static void supervise(Handle game_thread, bool soft_vibration)
     O2N_INFO("game stopped: %s%s%s (code 0x%lx, 0x%lx, 0x%lx) at %s on thread %lu", rname,
              s->what[0] ? ": " : "", s->what, (unsigned long)s->code, (unsigned long)s->arg0,
              (unsigned long)s->arg1, site, (unsigned long)s->thread_id);
+    o2n_logfile_request_sync();
     o2n_nvn_stop_gpu_report();
 
     O2N_INFO("svc fast paths: lock %lu unlock %lu wait %lu signal %lu",
@@ -1415,8 +1477,8 @@ static void supervise(Handle game_thread, bool soft_vibration)
     O2N_INFO("svc counts:");
     char line[200];
     size_t len = 0;
-    for (unsigned n = 0; n < 0x100; n++) {
-        uint64_t c = g_o2n_gate_stats.svc_by_num[n];
+    for (unsigned n = 0; n < O2N_GATE_SVC_COUNT; n++) {
+        uint64_t c = o2n_gate_svc_by_num_total(n);
         if (!c) {
             continue;
         }
@@ -1464,7 +1526,7 @@ static void supervise(Handle game_thread, bool soft_vibration)
              "Game ran and stopped: %s%s%s at %s (code 0x%lx, 0x%lx). %lu SVCs, %lu IPC calls.%s",
              rname, s->what[0] ? " " : "", s->what, site, (unsigned long)s->code,
              (unsigned long)s->arg0,
-             (unsigned long)g_o2n_gate_stats.svc_calls, (unsigned long)calls, mem);
+             (unsigned long)o2n_gate_svc_calls_total(), (unsigned long)calls, mem);
     o2n_summary_write(summary);
     O2N_INFO("report written");
     leave();
@@ -1568,10 +1630,10 @@ static uint64_t uptime_ms(void)
 static void focus_changed(int focus)
 {
     uint32_t op;
+    if (focus == 2 || focus == 3) {
+        o2n_logfile_request_sync();
+    }
     if (focus != 3 || !o2n_gfx_service_handle() || o2n_gfx_busy(&op)) {
-        if (focus == 2 || focus == 3) {
-            o2n_logfile_request_sync();
-        }
         return;
     }
     uint32_t rc = o2n_gfx_run(o2n_nvn_window_flush, NULL, 20000);
@@ -1588,6 +1650,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
 {
     char path[O2N_PATH_MAX + 32], log_path[O2N_PATH_MAX];
     uint32_t rc;
+    if (!err || !errsz) {
+        return -1;
+    }
     memset(&g_b, 0, sizeof(g_b));
     err[0] = 0;
     if (!envIsNso()) {
@@ -1599,9 +1664,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     mkdir(O2N_SD_ROOT, 0777);
     mkdir(O2N_LOG_DIR, 0777);
     /* The game's own log folder; the shared one if it cannot be made. */
-    if (!cfg || !gi || gi->log_bad_line) {
-        snprintf(err, errsz, "invalid boot configuration or log timing (line %u)",
-                 gi ? gi->log_bad_line : 0);
+    if (!cfg || !gi || !game || !*game) {
+        snprintf(err, errsz, "missing boot configuration or game directory");
+        return -1;
+    }
+    if (gi->log_bad_line) {
+        snprintf(err, errsz, "%s line %u: log_write_ms must be 0..%u and log_sync_ms 0..%u",
+                 O2N_GAME_INFO_NAME, gi->log_bad_line, O2N_LOG_WRITE_MAX_MS, O2N_LOG_SYNC_MAX_MS);
         return -1;
     }
     o2n_logfile_set_rule(gi->log_write_ms, gi->log_sync_ms);
@@ -1628,12 +1697,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     if (o2n_selftest(err, errsz) != 0) {
         o2n_summary_write("Self-test failed; see last.log.");
-        o2n_logfile_close();
+        boot_log_close();
         return -1;
     }
     if (cfg->boot_stop == O2N_STOP_SELFTEST) {
         o2n_summary_write("Self-test passed (boot_stop = selftest).");
-        o2n_logfile_close();
+        boot_log_close();
         return 0;
     }
 
@@ -1903,11 +1972,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->cached_pools_bad_line);
     }
     if (gi->resilience_bad_line) {
-        FAIL("%s line %u: expected memory_reserve_mib 0..256, memory_oom_wait 0..120 seconds, "
-             "audio_output_stream, movie_h264_scale_1080p, gpu_cold and memory_pack_early on/off, "
-             "memory_pack_card_mib 0..1024, memory_pack_card_below 0..512, "
-             "gpu_pool_share_kib 0 or power of two 128..4096, tex_bind_convert, "
-             "push_buffer_rows or bc5_block_views on/off",
+        O2N_ERR("SD policy: memory_pack_card_mib 0..1024, memory_pack_card_below 0..512, "
+                "memory_pack_card_layout scatter/log, memory_pack_card_warm on/off, "
+                "memory_pack_burst off/on/urgent/auto");
+        O2N_ERR("Other settings: memory_reserve_mib 0..256, memory_oom_wait 0..120 seconds, "
+                "gpu_pool_share_kib 0 or power of two 128..4096");
+        O2N_ERR("On/off settings: audio_output_stream, movie_h264_scale_1080p, gpu_cold, "
+                "memory_pack_early, tex_bind_convert, push_buffer_rows, bc5_block_views");
+        FAIL("%s line %u: line too long (max 639 bytes) or invalid setting. "
+             "SD reads support memory_pack_card_read = blob and memory_pack_card_readahead = 0 only",
              O2N_GAME_INFO_NAME, gi->resilience_bad_line);
     }
     if (gi->buffer_headroom_bad_line) {
@@ -2055,9 +2128,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_nvn_set_push_buffer_rows(gi->push_buffer_rows);
     o2n_nvn_set_bc5_block_views(gi->bc5_block_views);
     o2n_reclaim_set_reserve_mib(gi->memory_reserve_mib);
-    o2n_reclaim_pack_early(gi->memory_pack_early);
+    o2n_reclaim_pack_setup(gi->memory_pack_early, gi->memory_pack_burst);
     o2n_reclaim_card_setup(path, gi->memory_pack_card_mib, gi->memory_pack_card_below,
-                           gi->memory_pack_card_piece_kib);
+                           gi->memory_pack_card_piece_kib, gi->memory_pack_card_layout,
+                           gi->memory_pack_card_warm);
     o2n_nvn_set_game_dir(path); /* the shader pack is read from here */
     if (o2n_dump_discover(path, &g_b.dump, err, errsz) != 0) {
         O2N_ERR("boot failed: %s", err);
@@ -3356,7 +3430,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         cleanup();
         log_memory("after unmap");
         o2n_summary_write("Map test passed (boot_stop = map).");
-        o2n_logfile_close();
+        boot_log_close();
         return 0;
     }
 
@@ -3493,6 +3567,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_saltynx_find();
     perf_profile(cfg, gi); /* needs sm, which closes below */
     o2n_nvn_clocks_open(); /* needs sm, which closes below */
+    if (gi->memory_pack_card_mib && cfg->log_level != O2N_LOG_OFF) {
+        boot_step("opening the SD log write session");
+        boot_log_move();
+    }
     boot_step("closing the launcher's applet");
     __nx_applet_exit_mode = 2;
     appletExit();
@@ -3515,15 +3593,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_stall_arm();
     o2n_reclaim_card_start();
     rc = svcStartThread(th);
-    boot_wd_stop();
+    Result wd_rc = boot_wd_stop(BOOT_WD_JOIN_NS);
+    if (R_FAILED(wd_rc)) {
+        O2N_ERR("boot watchdog: wait did not complete (0x%x); continuing without joining", wd_rc);
+    }
     if (R_FAILED(rc)) {
         o2n_reclaim_card_stop();
         O2N_ERR("start game main thread: 0x%x", rc);
         o2n_summary_write("Could not start the game thread; see last.log.");
         leave();
-    }
-    if (gi->memory_pack_card_mib) {
-        (void)o2n_logfile_move(fsdevGetDeviceFileSystem("sdmc"));
     }
     o2n_logfile_start();
     supervise(th, cfg->vibration == O2N_VIB_SOFT);
@@ -3534,7 +3612,7 @@ fail: {
     snprintf(summary, sizeof(summary), "Boot failed: %s", err);
     cleanup();
     o2n_summary_write(summary);
-    o2n_logfile_close();
+    boot_log_close();
     return -1;
 }
 }
@@ -3542,5 +3620,5 @@ fail: {
 void o2n_on_launcher_crash(void)
 {
     o2n_summary_write("The Ounce2NX runtime itself crashed; see last.log.");
-    o2n_logfile_close();
+    boot_log_close();
 }

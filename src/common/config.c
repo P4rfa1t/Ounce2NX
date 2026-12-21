@@ -4,6 +4,7 @@
 #define _DEFAULT_SOURCE
 #endif
 #include "o2n/config.h"
+#include "o2n/packpolicy.h"
 #include "o2n/vibration.h"
 #include "o2n/pgate.h"
 #include "o2n/upscale.h"
@@ -1522,6 +1523,9 @@ static bool parse_record_trace(const char *s, O2nRecordTrace *out)
 
 bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
 {
+    if (!gi || !path) {
+        return false;
+    }
     memset(gi, 0, sizeof(*gi));
     gi->memory_pack_card_piece_kib = O2N_CARDQ_PIECE_KIB;
     gi->log_write_ms = O2N_LOG_WRITE_MS;
@@ -1529,6 +1533,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->shader_code_ahead = 2;
     gi->shader_code_small = true;
     gi->memory_pack_card_below = 128;
+    gi->memory_pack_card_layout = 1; /* log */
+    gi->memory_pack_card_warm = true;
     gi->zram_store_mib = 32;
     gi->memory = O2N_MEMORY_LAZY;
     gi->lazy_heap_mib = O2N_LAZY_HEAP_MIB_DEFAULT;
@@ -1550,8 +1556,29 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     }
     char line[640];
     uint32_t lineno = 0, keep_line = 0;
-    while (fgets(line, sizeof(line), f)) {
+    for (;;) {
+        memset(line, 0, sizeof(line));
+        if (!fgets(line, sizeof(line), f)) {
+            break;
+        }
         lineno++;
+        if (!memchr(line, '\n', sizeof(line))) {
+            /* A full buffer can be followed by a line ending or EOF. */
+            int c = fgetc(f);
+            const bool at_eof = c == EOF;
+            if (c == '\r') {
+                c = fgetc(f);
+            }
+            if (!at_eof && c != '\n') {
+                while (c != '\n' && c != EOF) {
+                    c = fgetc(f);
+                }
+                if (!gi->resilience_bad_line) {
+                    gi->resilience_bad_line = lineno;
+                }
+                continue;
+            }
+        }
         char *s = trim(line);
         if (!*s || *s == '#' || *s == ';') {
             continue;
@@ -1568,6 +1595,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             gi->title_id = u;
         } else if (strcmp(key, "name") == 0) {
             o2n_strlcpy(gi->name, val, sizeof(gi->name));
+        } else if (strcmp(key, "name.zh-Hans") == 0) {
+            o2n_strlcpy(gi->name_zh_hans, val, sizeof(gi->name_zh_hans));
         } else if (strcmp(key, "option") == 0) {
             /* option = <name> on|off <label> */
             size_t n = word_len(val);
@@ -1678,12 +1707,47 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
-        } else if (strcmp(key, "log_write_ms") == 0 || strcmp(key, "log_sync_ms") == 0) {
-            const bool w = key[4] == 'w';
-            if (parse_u64(val, &u) && u <= (w ? O2N_LOG_WRITE_MAX_MS : O2N_LOG_SYNC_MAX_MS)) {
-                *(w ? &gi->log_write_ms : &gi->log_sync_ms) = (uint32_t)u;
+        } else if (!strcmp(key, "log_write_ms") || !strcmp(key, "log_sync_ms")) {
+            const bool write = !strcmp(key, "log_write_ms");
+            if (parse_u64(val, &u) && u <= (write ? O2N_LOG_WRITE_MAX_MS : O2N_LOG_SYNC_MAX_MS)) {
+                *(write ? &gi->log_write_ms : &gi->log_sync_ms) = (uint32_t)u;
             } else if (!gi->log_bad_line) {
                 gi->log_bad_line = lineno;
+            }
+        } else if (!strcmp(key, "memory_pack_card_layout")) {
+            static const char *const layouts[] = {"scatter", "log"};
+            const int choice = lookup(val, layouts, 2);
+            if (choice >= 0) {
+                gi->memory_pack_card_layout = (uint32_t)choice;
+            } else if (!gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+        } else if (!strcmp(key, "memory_pack_card_read")) {
+            /* The runtime currently reads whole blobs. */
+            if (strcmp(val, "blob") && !gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+        } else if (!strcmp(key, "memory_pack_card_readahead")) {
+            if ((!parse_u64(val, &u) || u != 0) && !gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+        } else if (!strcmp(key, "memory_pack_card_warm")) {
+            const int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->memory_pack_card_warm = on == 1;
+            } else if (!gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+        } else if (!strcmp(key, "memory_pack_burst")) {
+            static const char *const modes[] = {
+                [O2N_PACK_BURST_OFF] = "off", [O2N_PACK_BURST_ON] = "on",
+                [O2N_PACK_BURST_URGENT] = "urgent", [O2N_PACK_BURST_AUTO] = "auto",
+            };
+            const int mode = lookup(val, modes, sizeof(modes) / sizeof(modes[0]));
+            if (mode >= 0) {
+                gi->memory_pack_burst = (uint32_t)mode;
+            } else if (!gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
             }
         } else if (!strcmp(key, "memory_pack_card_mib") || !strcmp(key, "memory_pack_card_below")) {
             bool capacity = !strcmp(key, "memory_pack_card_mib");
@@ -1771,6 +1835,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             gi->has_hold_frame = true;
         } else if (strcmp(key, "selftest_cache") == 0) {
             gi->disable_selftest_cache = lookup(val, k_onoff, 2) == 0;
+        } else if (strcmp(key, "hide_dlc_settings") == 0) {
+            gi->hide_dlc_settings = lookup(val, k_onoff, 2) == 1;
         } else if (strcmp(key, "docked_as_handheld") == 0) {
             gi->docked_as_handheld = lookup(val, k_onoff, 2) == 1;
         } else if (strcmp(key, "diag_ui_bisect") == 0) {

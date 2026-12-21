@@ -21,6 +21,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 sealed class Accessor : IGpuAccessor
@@ -110,8 +111,8 @@ sealed class Accessor : IGpuAccessor
     // turns it on with --host.
     public bool QueryHostGeometryShaderPassthroughPragma() => H("QueryHostGeometryShaderPassthroughPragma", false);
     // True: three 16-bit stores at c, c + 2 and c + 4 from one offset become one plain store and one
-    // atomic and/or pair (GlobalToStorage), not three pairs. Off until a console run shows a merged
-    // culling shader draws the same; an A/B pack turns it on with --host.
+    // atomic and/or pair (GlobalToStorage), not three pairs. Opt in with
+    // --merge-u16-triples or the host file.
     public bool QueryHostMergeU16Triples() => H("QueryHostMergeU16Triples", false);
 
     // A geometry shader's input primitive. The shader code does not name it (the draw's primitive decides
@@ -280,10 +281,11 @@ static class Program
     };
 
     // Bump when the front end changes generated code or binding metadata.
-    const int XLATE_FORMAT_VERSION = 10;
+    const int XLATE_FORMAT_VERSION = 11;
 
     static int Main(string[] args)
     {
+        args ??= Array.Empty<string>();
         bool relaxFragmentPrecise = args.Contains("--relax-frag-precise");
         bool packedFp16 = args.Contains("--packed-fp16");
         var overrides = new JsonObject();
@@ -293,6 +295,7 @@ static class Program
             ("--licm", "QueryHostLoopInvariantMotion", true),
             ("--no-conditional-hoist", "QueryHostConditionalHoist", false),
             ("--compute-cbuf-opt", "QueryComputeUniformTableAsConstant", true),
+            ("--merge-u16-triples", "QueryHostMergeU16Triples", true),
         })
         {
             if (args.Contains(flag))
@@ -304,21 +307,16 @@ static class Program
         int mask = Array.IndexOf(args, "--used-outputs-mask");
         if (mask >= 0)
         {
-            if (mask + 1 >= args.Length || !uint.TryParse(
-                args[mask + 1].StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? args[mask + 1][2..] : args[mask + 1],
-                System.Globalization.NumberStyles.HexNumber, null, out uint used))
+            string maskValue = mask + 1 < args.Length ? args[mask + 1] : null;
+            if (maskValue?.StartsWith("0x", StringComparison.OrdinalIgnoreCase) == true)
+                maskValue = maskValue[2..];
+            if (!uint.TryParse(maskValue, System.Globalization.NumberStyles.HexNumber, null, out uint used))
             {
                 Console.Error.WriteLine("--used-outputs-mask requires a 32-bit hex value");
                 return 2;
             }
             overrides["used_outputs_mask"] = used;
             args = args.Where((_, i) => i != mask && i != mask + 1).ToArray();
-        }
-        JsonObject ReadHost(string path)
-        {
-            var result = path == null ? new JsonObject() : JsonNode.Parse(File.ReadAllText(path)).AsObject();
-            foreach (var pair in overrides) result[pair.Key] = pair.Value.DeepClone();
-            return result;
         }
         if (relaxFragmentPrecise || packedFp16 || overrides.Count != 0)
         {
@@ -342,30 +340,52 @@ static class Program
                    FragmentPrecisionTest.Run() | GlobalMemoryTest.Run() | PackedHalfTest.Run() | PipelineTest.Run() | ResourceLimitTest.Run();
         }
 
-        if (args.Length is 1 or 2 && args[0] == "worker")
-        {
-            return Worker(ReadHost(args.Length == 2 ? args[1] : null), relaxFragmentPrecise, packedFp16);
-        }
-
-        if (args.Length is < 3 or > 4)
+        bool worker = args.Length is 1 or 2 && args[0] == "worker";
+        if (!worker && (args.Length is < 3 or > 4))
         {
             Console.Error.WriteLine("Usage: o2n_xlate glsl|spv <jobs.json> <output> [host.json] [--relax-frag-precise] [--packed-fp16] " +
-                "[--c1-fold] [--licm] [--no-conditional-hoist] [--compute-cbuf-opt] [--used-outputs-mask HEX]");
+                "[--merge-u16-triples] [--c1-fold] [--licm] [--no-conditional-hoist] [--compute-cbuf-opt] [--used-outputs-mask HEX]");
             return 2;
         }
 
-        bool glsl = args[0] == "glsl";
-        var jobs = JsonNode.Parse(File.ReadAllText(args[1])).AsArray();
-        JsonObject host = ReadHost(args.Length > 3 ? args[3] : null);
-        string outDir = args[2];
-        Directory.CreateDirectory(outDir);
-        int ok = 0, bad = 0;
-        foreach (JsonObject job in jobs)
+        int hostIndex = worker ? 1 : 3;
+        string hostPath = hostIndex < args.Length ? args[hostIndex] : null;
+        JsonObject host;
+        JsonArray jobs = null;
+        string outDir = worker ? null : args[2];
+        try
         {
-            string key = (string)job["key"], stage = (string)job["stage"];
+            host = string.IsNullOrWhiteSpace(hostPath) ? new JsonObject() :
+                JsonNode.Parse(File.ReadAllText(hostPath)) as JsonObject ?? throw new JsonException("Expected a JSON object.");
+            foreach (var pair in overrides) host[pair.Key] = pair.Value?.DeepClone();
+            if (!worker)
+            {
+                if (args[0] is not ("glsl" or "spv")) throw new ArgumentException("Expected glsl or spv.");
+                jobs = JsonNode.Parse(File.ReadAllText(args[1])) as JsonArray ??
+                    throw new JsonException("Expected a jobs array.");
+                Directory.CreateDirectory(outDir);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or JsonException or InvalidOperationException)
+        {
+            Console.Error.WriteLine($"Invalid translator input: {e.Message}");
+            return 2;
+        }
+        if (worker) return Worker(host, relaxFragmentPrecise, packedFp16);
+
+        bool glsl = args[0] == "glsl";
+        int ok = 0, bad = 0;
+        foreach (JsonNode item in jobs)
+        {
+            string key = "", stage = "";
             try
             {
-                byte[] code = File.ReadAllBytes((string)job["code"]);
+                var job = item as JsonObject ?? throw new JsonException("Expected a job object.");
+                key = RequiredString(job, "key");
+                stage = RequiredString(job, "stage");
+                if (Path.GetFileName(key) != key || key.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                    throw new JsonException("Invalid job key.");
+                byte[] code = File.ReadAllBytes(RequiredString(job, "code"));
                 byte[] c1 = job["c1"] is JsonNode c ? File.ReadAllBytes((string)c) : Array.Empty<byte>();
                 var (program, bindings) = Translate(code, c1, job, host, glsl, relaxFragmentPrecise, packedFp16);
                 if (glsl) File.WriteAllText(Path.Combine(outDir, key + ".glsl"), program.Code);
@@ -382,6 +402,13 @@ static class Program
         }
         Console.WriteLine($"translated: {ok} ok, {bad} failed");
         return bad == 0 ? 0 : 1;
+    }
+
+    static string RequiredString(JsonObject job, string name)
+    {
+        if (job?[name] is JsonValue value && value.TryGetValue<string>(out string text) &&
+            !string.IsNullOrWhiteSpace(text)) return text;
+        throw new JsonException($"Expected a non-empty string for {name}.");
     }
 
     internal static bool NeedsPoolSamplers(IEnumerable<TextureDescriptor> textures) =>
@@ -448,13 +475,13 @@ static class Program
 
     static byte[] ReadInput(JsonObject job, string name, Dictionary<string, FileStream> parts)
     {
-        if (job[name + "_part"] is not JsonNode part)
+        if (job[name + "_part"] == null)
         {
             var file = job[name + "_file"] ?? job[name];
             return file == null ? Array.Empty<byte>() : File.ReadAllBytes((string)file);
         }
 
-        string path = (string)part;
+        string path = RequiredString(job, name + "_part");
         if (!parts.TryGetValue(path, out FileStream stream))
         {
             if (parts.Count >= 64)
@@ -464,8 +491,12 @@ static class Program
             }
             parts.Add(path, stream = File.OpenRead(path));
         }
-        byte[] data = new byte[(int)job[name + "_len"]];
-        stream.Position = (long)job[name + "_off"];
+        long offset = (long)job[name + "_off"];
+        int length = (int)job[name + "_len"];
+        if (offset < 0 || length < 0 || offset > stream.Length || length > stream.Length - offset)
+            throw new JsonException($"Invalid range for {name}.");
+        byte[] data = new byte[length];
+        stream.Position = offset;
         stream.ReadExactly(data);
         return data;
     }
@@ -485,8 +516,10 @@ static class Program
                 JsonObject result;
                 try
                 {
-                    var job = JsonNode.Parse(line).AsObject();
-                    string gzPath = (string)job["glsl_gz"], jsonPath = (string)job["bindings"];
+                    var job = JsonNode.Parse(line) as JsonObject ?? throw new JsonException("Expected a job object.");
+                    RequiredString(job, "key");
+                    RequiredString(job, "stage");
+                    string gzPath = RequiredString(job, "glsl_gz"), jsonPath = RequiredString(job, "bindings");
                     byte[] code = ReadInput(job, "code", parts), c1 = ReadInput(job, "c1", parts);
                     var (program, bindings) = Translate(code, c1, job, host, true, relaxFragmentPrecise, packedFp16);
                     byte[] glsl = utf8.GetBytes(program.Code);

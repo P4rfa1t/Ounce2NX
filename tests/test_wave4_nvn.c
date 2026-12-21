@@ -3,6 +3,7 @@
 #define O2N_NVN_HOST_TEST
 #include "../src/runtime/nvn_priv.h"
 #include "o2n/config.h"
+#include "o2n/passtime.h"
 #include "o2n/replay_cache.h"
 #include <assert.h>
 #include <inttypes.h>
@@ -10,8 +11,41 @@
 
 static O2nGameInfo game;
 
+static void replay_wait_and_bind(void)
+{
+    /* A fence left in the slot by an older submit cannot prove completion. */
+    assert(o2n_nvn_replay_wait_needed(false, true, false, false));
+    assert(!o2n_nvn_replay_wait_needed(true, true, false, false));
+    assert(o2n_nvn_replay_wait_needed(true, false, false, true));
+    assert(o2n_nvn_replay_wait_needed(true, false, true, false));
+    assert(!o2n_nvn_replay_wait_needed(false, false, true, true));
+
+    assert(o2n_nvn_rt_can_wait(OP_RENDER_TARGETS, false, false));
+    assert(o2n_nvn_rt_can_wait(OP_VIEWPORTS, false, false));
+    assert(o2n_nvn_rt_can_wait(OP_SCISSORS, false, false));
+    assert(o2n_nvn_rt_can_wait(OP_COPY_BUF, true, false));
+    assert(!o2n_nvn_rt_can_wait(OP_COPY_BUF, false, false));
+    assert(o2n_nvn_rt_can_wait(OP_DISPATCH, true, false));
+    assert(!o2n_nvn_rt_can_wait(OP_DISPATCH, true, true));
+    assert(!o2n_nvn_rt_can_wait(OP_DISPATCH_INDIRECT, false, false));
+    assert(!o2n_nvn_rt_can_wait(OP_COPY_T2T, true, false));
+    assert(!o2n_nvn_rt_can_wait(OP_DRAW, true, false));
+    assert(!o2n_nvn_rt_can_wait(OP_MULTI_DRAW_COUNT, false, false));
+    assert(!o2n_nvn_rt_can_wait(OP_CLEAR_COLOR, true, false));
+    assert(!o2n_nvn_rt_can_wait(OP_CLEAR_DS, false, false));
+    assert(!o2n_nvn_rt_can_wait(OP_FENCE, true, false));
+    assert(!o2n_nvn_rt_can_wait(OP_WAIT, true, false));
+    assert(o2n_nvn_rt_can_wait(OP_BARRIER, true, false));
+    assert(!o2n_nvn_rt_can_wait(OP_BARRIER, false, false));
+    assert(!o2n_nvn_rt_can_wait(UINT32_MAX, true, false));
+}
+
 static void ranges(void)
 {
+    assert(!o2n_rt_pending(NULL) && !o2n_rt_hazard(NULL, 100, 50));
+    assert(!o2n_rt_switch(NULL, true, true) && !o2n_rt_retire(NULL, true));
+    assert(!o2n_rt_consume(NULL, NULL));
+    o2n_rt_write(NULL, 100, 50);
     O2nDirtyTargets d = {0};
     assert(!o2n_rt_hazard(&d, 0, 0));
     o2n_rt_write(&d, 100, 50);
@@ -211,6 +245,8 @@ static void copy_runs(void)
 
 static void barriers(void)
 {
+    assert(!o2n_barrier_covered(NULL, true, true, 11));
+    assert(!o2n_copy_keep_order(true, NULL, true, false, false));
     O2nBarrierCoverage a = {0}, b = {0};
     /* A CE join with image, shader and Zcull covers the next primitive
        barrier with image and shader, but not another queue or a new flag. */
@@ -225,6 +261,37 @@ static void barriers(void)
     assert(o2n_barrier_covered(&a, true, false, 3));
     assert(!o2n_barrier_covered(&a, false, false, 3));
     assert(!o2n_barrier_covered(&a, true, false, 3));
+}
+
+static void copy_full_coverage(void)
+{
+    const uint32_t inv = O2N_BARRIER_INV_IMAGE | O2N_BARRIER_INV_ZCULL;
+    O2nBarrierCoverage coverage = {0};
+    O2nDirtyTargets targets = {0};
+    uint8_t written = 1;
+    o2n_rt_write(&targets, 0x1000, 0x1000);
+    assert(!o2n_rt_switch(&targets, true, false));
+    assert(!o2n_copy_full_complete(NULL, &targets, &written, inv, true));
+    assert(!o2n_copy_full_complete(&coverage, NULL, &written, inv, true));
+    assert(!o2n_copy_full_complete(&coverage, &targets, NULL, inv, true));
+    assert(!coverage.valid && written && targets.deferred == 1);
+
+    /* Tiled and special replay paths keep their own target ordering. */
+    assert(!o2n_copy_full_complete(&coverage, &targets, &written, inv, false));
+    assert(written && o2n_rt_pending(&targets));
+    assert(!o2n_copy_keep_order(true, &coverage, true, false, false));
+
+    assert(o2n_copy_full_complete(&coverage, &targets, &written, inv, true) == 1);
+    assert(!written && !o2n_rt_pending(&targets) && !targets.deferred);
+    assert(coverage.inv == inv);
+    assert(o2n_copy_keep_order(true, &coverage, true, false, false));
+    assert(o2n_barrier_covered(&coverage, true, false, O2N_BARRIER_INV_IMAGE));
+    assert(!o2n_barrier_covered(&coverage, true, false, O2N_BARRIER_INV_DESCRIPTORS));
+
+    /* A new producer needs a fresh wait. */
+    assert(!o2n_copy_keep_order(true, &coverage, true, false, false));
+    o2n_rt_write(&targets, 0x2000, 0x1000);
+    assert(o2n_rt_hazard(&targets, 0x2000, 0x100));
 }
 
 static void vertex_warnings(void)
@@ -250,11 +317,13 @@ int main(int argc, char **argv)
     vertex_warnings();
     assert(argc == 2 || argc == 3);
     barriers();
+    copy_full_coverage();
     copy_runs();
     if (argc == 3) {
         assert(o2n_game_info_load(&game, argv[2]));
         assert(game.swapchain_images == 3 && !game.swapchain_images_bad_line);
     }
+    replay_wait_and_bind();
     ranges();
     passes();
     const char *path = argv[1];

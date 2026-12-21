@@ -130,6 +130,24 @@ class RemoveGameTests(TemporaryTreeTests):
         self.assertTrue((target / "profile.ini").exists())
 
 
+class GameTitleTests(TemporaryTreeTests):
+    def test_localized_display_name_and_safe_filename(self):
+        profile = self.root / "profile.ini"
+        sdftp = o2n_engine.script("sdftp", "sdftp.py")
+        for localized in ("", "测试 英雄之路"):
+            profile.write_text("name = Test: Hero's Path\nfolder = sample\ntitle_id = 1\n"
+                               f"name.zh-Hans = {localized}\n", encoding="utf-8")
+            with redirect_stdout(StringIO()):
+                folder, game_ini = sdftp.ini_text(str(profile))
+            lines = game_ini.decode("utf-8").splitlines()
+            self.assertIn("name = Test: Hero's Path", lines)
+            self.assertEqual([line for line in lines if line.startswith("name.zh-Hans")],
+                             [f"name.zh-Hans = {localized}"] if localized else [])
+        for colon in (":", "\uA789"):
+            nsp = sdftp.o2n_profile.nsp_path(REPO, f"Test{colon} Hero's Path", folder)
+            self.assertEqual(Path(nsp).name, "Test Heros Path.nsp")
+
+
 class TextureSizeTests(TemporaryTreeTests):
     def test_game_ini_includes_256_texture_size(self):
         profile = self.root / "profile.ini"
@@ -193,6 +211,7 @@ class PackNacpTests(TemporaryTreeTests):
         localized_entry = bytearray(default_entry)
         localized_entry[:5] = b"Titre"
         sizes = (0x3E00000, 0x180000)
+        limits = (4 << 30, 2 << 30)
 
         for localized in (False, True):
             with self.subTest(localized=localized):
@@ -205,7 +224,7 @@ class PackNacpTests(TemporaryTreeTests):
                 struct.pack_into("<Qqq", nacp, 0x3078, tid, *sizes)
                 path.write_bytes(nacp)
 
-                self.assertEqual(packer.fix_nacp(path, tid, {}), sizes)
+                self.assertEqual(packer.fix_nacp(path, tid, {}), sizes + limits)
 
                 result = path.read_bytes()
                 self.assertEqual(len(result), 0x4000)
@@ -216,6 +235,7 @@ class PackNacpTests(TemporaryTreeTests):
                         self.assertEqual(result[i * 0x300:(i + 1) * 0x300], expected)
                 self.assertEqual(result[0x3035], 1)
                 self.assertEqual(struct.unpack_from("<qq", result, 0x3080), sizes)
+                self.assertEqual(struct.unpack_from("<qq", result, 0x3148), limits)
 
     def test_localized_titles_use_nacp_order_and_preserve_publisher(self):
         packer = o2n_engine.script("pack_game", "pack-game.py")

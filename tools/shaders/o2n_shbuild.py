@@ -63,15 +63,20 @@ options:
                   changed cap compiles again. The profile's maxregs.txt is
                   loaded first if present. Later --maxregs files win per key.
   --workers N     same bounded memory-aware pool as -j N
-  --tune          compare up to four alternatives against the baseline
+  --tune          compare up to seven alternatives against the baseline
   --hot-list FILE restrict --tune to keys in shaders-loaded.txt
   --c1-fold       fold profitable fixed shader constants
   --licm          move safe invariant expressions to loop preheaders
-  --prune-varyings  restrict VS generic outputs to linked PS inputs
+  --prune-varyings  restrict VS generic outputs using complete, direct VS-to-PS links
+                    in programs.tsv (also applies to the --tune baseline)
   --compute-cbuf-opt
                   compare eligible compute uniform reads as constant buffers
                   against the normal build, keeping the original on ties
   --packed-fp16   emit packed half arithmetic (requires matching o2n-uam)
+  --merge-u16-triples
+                  merge eligible triples of 16-bit storage writes
+  --relax-frag-precise
+                  relax precise on eligible fragment arithmetic
   --best-of-two   also build each shader a second way and keep the better
                   module (see "Second version"); off by default
   --one-version   build each shader one way only (the default)
@@ -168,6 +173,8 @@ NVN2_STAGE_INDEX = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4}
 NVN2_STAGE_BANK = 25
 PRECISE = re.compile(r"\bprecise\s+")
 HOIST_OFF = "QueryHostConditionalHoist"  # the step the second version is built without
+MERGE_U16 = "QueryHostMergeU16Triples"
+TUNE_XLATE_FLAGS = ("packed-fp16", "merge-u16-triples", "relax-frag-precise")
 TXQ_NAME = re.compile(r"textureSize\((\w+_t_tcb_([0-9A-Fa-f]+))")
 KEY = re.compile(r"[0-9a-f]{16}")
 
@@ -278,15 +285,20 @@ def legacy_xlate_hash(opts):
 
 
 def optimization_flags(opts):
-    return tuple(flag for flag in ("--compute-cbuf-opt", "--packed-fp16", "--c1-fold", "--licm")
-                 if getattr(opts, flag[2:].replace("-", "_"), False))
+    return tuple("--" + name for name in ("compute-cbuf-opt", *TUNE_XLATE_FLAGS, "c1-fold", "licm")
+                 if getattr(opts, name.replace("-", "_"), False))
+
+
+def translation_options(opts):
+    flags = optimization_flags(opts)
+    if getattr(opts, "vs_masks", None):
+        flags += (sorted(opts.vs_masks.items()),)
+    return flags
 
 
 def translator_identity(opts):
     stamp = base_translator_identity(opts)
-    flags = optimization_flags(opts)
-    if getattr(opts, "vs_masks", None):
-        flags += (sorted(opts.vs_masks.items()),)
+    flags = translation_options(opts)
     if not flags:
         return stamp
     key, digest = next(iter(stamp.items()))
@@ -707,7 +719,7 @@ class Opts:
         self.tune = self.c1_fold = self.licm = self.prune_varyings = False
         self.hot_list = None
         self.second = False
-        self.compute_cbuf_opt = self.packed_fp16 = False
+        self.compute_cbuf_opt = self.packed_fp16 = self.merge_u16_triples = self.relax_frag_precise = False
         self.label = ""  # in the progress lines: "second version: " for that build
         self.maxregs = {}
         self.j = default_jobs()
@@ -717,7 +729,8 @@ class Opts:
         pos = []
         it = iter(argv)
         for a in it:
-            if a in ("--tune", "--c1-fold", "--licm", "--prune-varyings", "--strict-swaps"):
+            if a in ("--tune", "--c1-fold", "--licm", "--prune-varyings", "--strict-swaps",
+                     "--packed-fp16", "--merge-u16-triples", "--relax-frag-precise"):
                 setattr(self, a[2:].replace("-", "_"), True)
             elif a == "--hot-list":
                 self.hot_list = next(it, None)
@@ -727,8 +740,6 @@ class Opts:
                 self.no_profile = True
             elif a == "--compute-cbuf-opt":
                 self.compute_cbuf_opt = True
-            elif a == "--packed-fp16":
-                self.packed_fp16 = True
             elif a == "--best-of-two":
                 self.second = True
             elif a == "--one-version":
@@ -1187,10 +1198,11 @@ def make_jobs(opts, rows, keys):
         jobs.append(job)
     for f in files.values():
         f.close()
+    vs_masks = getattr(opts, "vs_masks", None) or {}
     for job in jobs:
         job.pop("used_outputs_mask", None)
-        if job["key"] in getattr(opts, "vs_masks", {}):
-            job["used_outputs_mask"] = opts.vs_masks[job["key"]]
+        if job["stage"] == "vs" and job["key"] in vs_masks:
+            job["used_outputs_mask"] = vs_masks[job["key"]]
     save_jobs(opts, jobs, old)
     return jobs
 
@@ -1743,7 +1755,7 @@ def translation_plan(opts, jobs, before, fails, redo=()):
     # identifies generated code independently of transport, and tracks debug mode.
     token = "o2n:%s:%s" % (int(opts.tools.get("xlate_debug", False)), identity)
     if marker != token:
-        legacy = marker and not optimization_flags(opts) and not opts.tools.get("xlate_debug", False) and (
+        legacy = marker and not translation_options(opts) and not opts.tools.get("xlate_debug", False) and (
             marker == opts.tools.get("xlate") or
             (not marker.startswith("o2n:") and marker == legacy_xlate_hash(opts)))
         if not legacy:
@@ -1806,9 +1818,10 @@ def translate(opts, jobs, fails, journal=None):
                 f.writelines(key + "\n" for key in completed)
             completed.clear()
 
-    # A worker accepts a per-request tuning choice, so every round can
-    # reuse the baseline processes. Legacy glsl batches use the variant host.
-    argv = xlate_argv(opts.xlate) + ["worker"] + translator_args(getattr(opts, "baseline", opts))
+    # Job-driven alternatives share the baseline worker. CLI-driven alternatives
+    # use their own argv, just as they do with legacy glsl batches.
+    baseline = getattr(opts, "baseline", None) or opts
+    argv = xlate_argv(opts.xlate) + ["worker"] + translator_args(baseline)
     if not hasattr(opts, "xlate_worker"):
         opts.xlate_worker = worker_supported(argv, XLATE_READY)
     jobs = unique_jobs(jobs)
@@ -1977,45 +1990,92 @@ def known_images(opts, rows):
     return sorted(have | new | prof), len(new)
 
 
-def sph_masks(opts, k):
+def program_links(opts):
+    """Read a complete programs.tsv, or return None when it cannot be trusted."""
+    extract = getattr(opts, "extract", None)
+    if not extract:
+        return None
+    try:
+        with open(os.path.join(extract, "programs.tsv"), encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeError):
+        return None
+    lines = text.splitlines()
+    if not lines or not text.endswith("\n") or lines[0].split() != list(NVN2_STAGE_INDEX):
+        return None
+    links = [line.split() for line in lines[1:]]
+    if any(len(row) != 5 or any(k != "-" and not KEY.fullmatch(k) for k in row) for row in links):
+        return None
+    # An interrupted copy may end on a row boundary. The extractor reports
+    # the full count in summary.txt when it records program links.
+    try:
+        with open(os.path.join(extract, "summary.txt"), "rb") as f:
+            for line in f:
+                if line.startswith(b"graphics programs of two or more stages in the containers:"):
+                    if line.split(b":", 1)[1].strip() != str(len(links)).encode("ascii"):
+                        return None
+                    break
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    return links
+
+
+def sph_header(opts, row):
+    _st, part, off, nctl, ncode = row
+    if not part or off < 0 or nctl < 0 or ncode < 0x50:
+        raise ValueError("missing or short SPH")
+    with open(os.path.join(opts.extract, "parts", part), "rb") as f:
+        start = off + nctl
+        if start > os.fstat(f.fileno()).st_size - 0x50:
+            raise ValueError("SPH outside its part")
+        f.seek(start)
+        header = f.read(0x50)
+    if len(header) != 0x50:
+        raise ValueError("short SPH")
+    return header
+
+
+def sph_mask(st, h):
     """The generic attributes (bit = location) a Switch 2 shader's header says
     it writes (vertex, domain, geometry: output map at +0x36, 4 bits each) or
     reads (pixel: input map at +0x18, one byte each). Its code area starts
     with the 0x50-byte header."""
-    st, part, off, nctl, _ncode = opts.rows[k]
-    with open(os.path.join(opts.extract, "parts", part), "rb") as f:
-        f.seek(off + nctl)
-        h = f.read(0x50)
     if st == "ps":
         return sum(1 << i for i in range(32) if h[0x18 + i])
     return sum(1 << i for i in range(32) if (h[0x36 + i // 2] >> (i & 1) * 4) & 15)
 
 
 def linked_outputs(opts, rows):
-    """Any incomplete, tessellated or geometry link vetoes pruning for that VS."""
-    path = os.path.join(opts.extract, "programs.tsv")
-    if not os.path.isfile(path):
+    """Union direct PS inputs. Any unsafe link vetoes pruning for that VS."""
+    links = program_links(opts)
+    if not rows or not links:
         return {}
     masks, blocked, inputs = {}, set(), {}
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            fields = line.split()
-            if not fields or fields[0] == "vs":
-                continue
-            vs = fields[0]
-            if (len(fields) != 5 or fields[1:4] != ["-"] * 3 or
-                    rows.get(vs, (None,))[0] != "vs" or rows.get(fields[-1], (None,))[0] != "ps"):
-                blocked.add(vs)
-                continue
-            ps = fields[-1]
-            try:
-                if ps not in inputs:
-                    if rows[ps][4] < 0x50:
-                        raise ValueError("short SPH")
-                    inputs[ps] = sph_masks(opts, ps)
-                masks[vs] = masks.get(vs, 0) | inputs[ps]
-            except (OSError, ValueError, IndexError, struct.error):
-                blocked.add(vs)
+    for vs, hs, ds, gs, ps in links:
+        vs_row, ps_row = rows.get(vs), rows.get(ps)
+        if vs == "-" or not vs_row or vs_row[0] != "vs" or vs in blocked:
+            continue
+        if (hs, ds, gs) != ("-", "-", "-") or ps == "-" or not ps_row or ps_row[0] != "ps":
+            blocked.add(vs)
+            continue
+        try:
+            if vs not in masks:
+                word, = struct.unpack_from("<I", sph_header(opts, vs_row))
+                stage = word >> 10 & 15
+                # SPH stream-out mask and the older GLSLC vertex header encoding.
+                if word >> 28 or not (stage == 1 or (stage == 0 and word & 31 == 1)):
+                    blocked.add(vs)
+                    continue
+            if ps not in inputs:
+                header = sph_header(opts, ps_row)
+                if (struct.unpack_from("<I", header)[0] >> 10 & 15) != 5:
+                    raise ValueError("invalid fragment SPH stage")
+                inputs[ps] = sph_mask("ps", header)
+            masks[vs] = masks.get(vs, 0) | inputs[ps]
+        except (OSError, ValueError):
+            blocked.add(vs)
     return {k: v for k, v in masks.items() if k not in blocked}
 
 
@@ -2026,34 +2086,34 @@ def gs_programs(opts, rows):
     hardware forwards what the program links; the translator, which sees one
     shader, copies all 32 attributes without this, which costs GPU time.
     One not in any program keeps all 32. Returns ({}, None) without
-    programs.tsv (an extraction made before it was written)."""
-    path = os.path.join(opts.extract, "programs.tsv")
-    if not os.path.exists(path):
+    usable programs.tsv."""
+    links = program_links(opts)
+    if links is None or rows is None:
         return {}, None
-    masks, cache = {}, {}
+    masks, cache, blocked = {}, {}, set()
 
-    def m(k):
-        if k == "-" or k not in rows:
-            return 0
+    def m(k, stage):
+        row = rows.get(k)
+        if not row or row[0] != stage:
+            raise ValueError("missing or mismatched linked shader")
         if k not in cache:
-            cache[k] = sph_masks(opts, k)
+            cache[k] = sph_mask(stage, sph_header(opts, row))
         return cache[k]
 
     n = 0
-    with open(path) as f:
-        for line in f:
-            w = line.split()
-            if len(w) != 5 or w[0] == "vs" or w[3] == "-" or w[3] not in rows:
+    for vs, _hs, ds, gs, ps in links:
+        row = rows.get(gs)
+        if gs == "-" or not row or row[0] != "gs" or gs in blocked:
+            continue
+        try:
+            if not sph_header(opts, row)[3] & 1:
                 continue
-            st, part, off, nctl, _ncode = rows[w[3]]
-            with open(os.path.join(opts.extract, "parts", part), "rb") as g:
-                g.seek(off + nctl)
-                if not struct.unpack("<I", g.read(4))[0] >> 24 & 1:
-                    continue
+            before = ds if ds != "-" else vs
+            masks[gs] = masks.get(gs, 0) | (m(before, "ds" if ds != "-" else "vs") & m(ps, "ps"))
             n += 1
-            before = w[2] if w[2] != "-" else w[0]
-            masks[w[3]] = masks.get(w[3], 0) | (m(before) & m(w[4]))
-    return masks, n
+        except (OSError, ValueError):
+            blocked.add(gs)
+    return {k: v for k, v in masks.items() if k not in blocked}, n
 
 
 def gs_stale(opts, jobs):
@@ -2917,17 +2977,23 @@ def tune_shaders(opts, jobs, comp, fails, redo):
     scores = {}
     for job in jobs:
         k = job["key"]
-        if (hot is not None and k not in hot) or k in fails or comp[k][0]:
+        result = comp.get(k)
+        if (hot is not None and k not in hot) or k in fails or not result or result[0]:
             continue
         try:
             scores[k] = {"baseline": dksh_metrics(os.path.join(opts.work, "dksh", k + ".dksh"))}
         except (OSError, ValueError, struct.error):
             continue
     focus = [j for j in jobs if j["key"] in scores]
+    merge_u16 = opts.merge_u16_triples or opts.host_answers.get(MERGE_U16) is True
     rounds = {"no-conditional-hoist": focus if opts.host_answers.get(HOIST_OFF, True) else [],
               "compute-cbuf-opt": list(compute_candidates(opts, focus, comp, fails)),
               "c1-fold": [j for j in focus if "c1" in j and not opts.c1_fold],
-              "licm": focus if not opts.licm else []}
+              "licm": focus if not opts.licm else [],
+              "packed-fp16": focus if not opts.packed_fp16 else [],
+              "merge-u16-triples": focus if not merge_u16 else [],
+              "relax-frag-precise": [j for j in focus if j["stage"] == "ps" and
+                                     not opts.relax_frag_precise]}
     for name, subset in rounds.items():
         if subset:
             second_version(opts, subset, comp, fails, redo, tuning=name, scores=scores)
@@ -2954,10 +3020,11 @@ def compute_candidates(opts, jobs, comp, fails):
     """Only compare successful baselines with a proven uniform-table load."""
     for job in jobs:
         k = job["key"]
+        result = comp.get(k)
         if (job["stage"] == "cs" and not job.get("ubo_table_cbuf") and
-                k not in fails and comp.get(k, (1,))[0] == 0):
+                k not in fails and result and result[0] == 0):
             meta = read_json(os.path.join(opts.work, "glsl", k + ".json"))
-            if meta and meta.get("ubo_table_candidate"):
+            if isinstance(meta, dict) and meta.get("ubo_table_candidate"):
                 yield dict(job, ubo_table_cbuf=True)
 
 
@@ -2979,10 +3046,11 @@ def second_version(opts, jobs, comp, fails, redo, *, cbuf=False, previous=(), tu
     host = dict(opts.host_answers)
     if tuning:
         bo.label = tuning + ": "
-        bo.baseline = opts
-    if tuning in ("c1-fold", "licm"):
+        if tuning not in TUNE_XLATE_FLAGS:
+            bo.baseline = opts
+    if tuning in ("c1-fold", "licm", *TUNE_XLATE_FLAGS):
         setattr(bo, tuning.replace("-", "_"), True)
-    elif not cbuf:
+    elif tuning == "no-conditional-hoist" or (tuning is None and not cbuf):
         host[HOIST_OFF] = False
     bo.host = os.path.join(bo.work, "host.json")
     bo.host_answers = host
@@ -3129,8 +3197,8 @@ def build(opts):
     opts.vs_masks = linked_outputs(opts, rows) if opts.prune_varyings else {}
     opts.gs_masks, nprog = gs_programs(opts, rows)
     if nprog is None:
-        print("o2n_shbuild: no programs.tsv in the extraction (made before it was written): "
-              "pass-through geometry shaders copy all 32 attributes; extract again",
+        print("o2n_shbuild: no usable programs.tsv in the extraction: "
+              "pass-through geometry shaders copy all 32 attributes",
               flush=True)
     elif opts.gs_masks:
         print("o2n_shbuild: %d pass-through geometry shader(s) forward what %d program(s) of "

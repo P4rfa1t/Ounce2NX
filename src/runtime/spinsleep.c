@@ -24,7 +24,8 @@ typedef struct {
 _Static_assert(offsetof(O2nSpinFrame, x29) == 0xF0 && offsetof(O2nSpinFrame, x4) == 0x100 &&
                    offsetof(O2nSpinFrame, x0) == 0x140,
                "the frame layout is shared with spin_asm.s");
-_Static_assert(offsetof(O2nSpinFrame, x0) - offsetof(O2nSpinFrame, st) == 32 &&
+_Static_assert(offsetof(O2nSpinFrame, st) + offsetof(O2nSpinState, nzcv) == 0x138 &&
+                   offsetof(O2nSpinFrame, x0) - offsetof(O2nSpinFrame, st) == 32 &&
                    offsetof(O2nSpinFrame, x30) - offsetof(O2nSpinFrame, x0) == 32 &&
                    offsetof(O2nSpinFrame, addr) - offsetof(O2nSpinFrame, x0) == 40,
                "the frame layout is shared with rewrite.c");
@@ -32,6 +33,9 @@ _Static_assert(offsetof(O2nSpinFrame, x0) - offsetof(O2nSpinFrame, st) == 32 &&
 void o2n_spin_wait(O2nSpinFrame *f);
 void o2n_spin_wait(O2nSpinFrame *f)
 {
+    if (!f) {
+        return;
+    }
     /* The registers where the counter returns to in the stub. */
     O2nSpinRegs r;
     for (uint32_t i = 0; i < 4; i++) {
@@ -51,7 +55,7 @@ void o2n_spin_wait(O2nSpinFrame *f)
     r.x[30] = f->g.lr;
     r.sp = (uint64_t)(uintptr_t)&f->x30;
     r.pc = f->g.lr;
-    r.nzcv = 0; /* the stub sets the game's */
+    r.nzcv = f->st.nzcv; /* preserved by the flagless CAS and counter */
 
     uint64_t site;
     if (!o2n_spin_waits(&r, &site)) {

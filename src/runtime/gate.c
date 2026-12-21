@@ -146,6 +146,58 @@ static void flush_event(volatile uint32_t *p)
 static inline uint64_t tls_base(void);
 #endif
 
+#define O2N_GATE_SVC_SHARDS 4u
+
+typedef struct {
+    _Alignas(64) uint64_t calls;
+    uint64_t by_num[O2N_GATE_SVC_COUNT];
+} O2nSvcCountShard;
+
+static O2nSvcCountShard g_svc_counts[O2N_GATE_SVC_SHARDS];
+
+static inline void note_svc_call(uint64_t tls, uint32_t n)
+{
+    /* Fold the TLS slot within a page and the page number. Threads can
+       migrate or share a shard, so both increments are atomic. */
+    unsigned slot = ((tls >> 9) ^ (tls >> 12)) % O2N_GATE_SVC_SHARDS;
+    O2nSvcCountShard *shard = &g_svc_counts[slot];
+    __atomic_fetch_add(&shard->calls, 1, __ATOMIC_RELAXED);
+    if (n < O2N_GATE_SVC_COUNT) {
+        __atomic_fetch_add(&shard->by_num[n], 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void reset_svc_counts(void)
+{
+    for (unsigned i = 0; i < O2N_GATE_SVC_SHARDS; i++) {
+        __atomic_store_n(&g_svc_counts[i].calls, 0, __ATOMIC_RELAXED);
+        for (unsigned n = 0; n < O2N_GATE_SVC_COUNT; n++) {
+            __atomic_store_n(&g_svc_counts[i].by_num[n], 0, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+uint64_t o2n_gate_svc_calls_total(void)
+{
+    uint64_t total = 0;
+    for (unsigned i = 0; i < O2N_GATE_SVC_SHARDS; i++) {
+        total += __atomic_load_n(&g_svc_counts[i].calls, __ATOMIC_RELAXED);
+    }
+    return total;
+}
+
+uint64_t o2n_gate_svc_by_num_total(uint32_t n)
+{
+    if (n >= O2N_GATE_SVC_COUNT) {
+        return 0;
+    }
+    uint64_t total = 0;
+    for (unsigned i = 0; i < O2N_GATE_SVC_SHARDS; i++) {
+        total += __atomic_load_n(&g_svc_counts[i].by_num[n], __ATOMIC_RELAXED);
+    }
+    return total;
+}
+
 /* A presenter can change between the read and the sleep. Never wait for
    another presenter or poll its word. */
 static struct {
@@ -460,6 +512,7 @@ void o2n_gate_reset(void)
     o2n_memset(&g_o2n_gate, 0, sizeof(g_o2n_gate));
     o2n_memset(&g_o2n_stop, 0, sizeof(g_o2n_stop));
     o2n_memset(&g_o2n_gate_stats, 0, sizeof(g_o2n_gate_stats));
+    reset_svc_counts();
     o2n_memset(g_svc_logged, 0, sizeof(g_svc_logged));
     o2n_memset(g_unimpl_logged, 0, sizeof(g_unimpl_logged));
     o2n_memset(g_threads, 0, sizeof(g_threads));
@@ -705,7 +758,8 @@ static uint64_t caller_of(const O2nGateFrame *f)
 
 static uint64_t scale_tick(uint64_t t)
 {
-    /* 19.2 MHz -> 31.25 MHz. Overflows only after ~48 years of uptime. */
+    /* 19.2 MHz -> 31.25 MHz. Match the MRS rewrite in rewrite.c for
+       every uint64_t input, including wrap of the scaled result. */
     return t / 384 * 625 + (t % 384) * 625 / 384;
 }
 
@@ -939,6 +993,21 @@ static void copy_name(char *dst, size_t dstsz, uint64_t src, size_t max)
     dst[k] = 0;
 }
 
+static bool take_log_slot(uint32_t *count, uint32_t limit)
+{
+    if (!count) {
+        return false;
+    }
+    uint32_t seen = __atomic_load_n(count, __ATOMIC_RELAXED);
+    while (seen < limit) {
+        if (__atomic_compare_exchange_n(count, &seen, seen + 1, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void trace(uint32_t n, const uint64_t *in, const uint64_t *out, uint64_t site,
                   const char *note)
 {
@@ -946,8 +1015,7 @@ static void trace(uint32_t n, const uint64_t *in, const uint64_t *out, uint64_t 
     if (mode == O2N_TRACE_OFF) {
         return;
     }
-    uint32_t seen = __atomic_fetch_add(&g_svc_logged[n & 0xFF], 1, __ATOMIC_RELAXED);
-    if (mode == O2N_TRACE_FIRST && seen >= 4) {
+    if (mode == O2N_TRACE_FIRST && !take_log_slot(&g_svc_logged[n & 0xFF], 4)) {
         return;
     }
     char where[48];
@@ -1335,7 +1403,7 @@ static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
             (void)map_wait();
         }
     }
-    if (rc && __atomic_fetch_add(&g_gb_fail_logged, 1, __ATOMIC_RELAXED) == 0) {
+    if (rc && take_log_slot(&g_gb_fail_logged, 1)) {
         O2N_ERR("game memory: backing physical memory in [0x%lx, +0x%lx) before "
                 "svc 0x%x failed: 0x%x",
                 (unsigned long)addr, (unsigned long)size, svc, rc);
@@ -1366,7 +1434,7 @@ static uint32_t lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
     if (rc) {
         o2n_commit_note_fail(&g_o2n_commit, chunk, rc);
     }
-    if (rc && __atomic_fetch_add(&g_lazy_fail_logged, 1, __ATOMIC_RELAXED) == 0) {
+    if (rc && take_log_slot(&g_lazy_fail_logged, 1)) {
         O2N_ERR("lazy memory: mapping [0x%lx, +0x%lx) before svc 0x%x failed: 0x%x, %lu MiB "
                 "mapped",
                 (unsigned long)addr, (unsigned long)size, svc, rc,
@@ -1826,7 +1894,7 @@ static void lazy_check(uint32_t n, const uint64_t *in, const uint64_t *out)
     }
     for (int k = 0; k < 6; k++) {
         if (own_inside(in[k]) && o2n_gb_is_out(&g_o2n_gb, in[k])) {
-            if (n < 0x80 && __atomic_fetch_add(&g_lazy_missed_logged[n], 1, __ATOMIC_RELAXED) == 0) {
+            if (n < 0x80 && take_log_slot(&g_lazy_missed_logged[n], 1)) {
                 O2N_ERR("game memory: svc 0x%x (%s) failed with 0x%x and x%d = 0x%lx is in a chunk "
                         "own-memory reclaims gave back; nothing mapped it before the call",
                         n, svc_name(n), rc, k, (unsigned long)in[k]);
@@ -1834,7 +1902,7 @@ static void lazy_check(uint32_t n, const uint64_t *in, const uint64_t *out)
             return;
         }
         if (o2n_commit_inside(&g_o2n_commit, in[k]) && !o2n_commit_mapped(&g_o2n_commit, in[k])) {
-            if (n < 0x80 && __atomic_fetch_add(&g_lazy_missed_logged[n], 1, __ATOMIC_RELAXED) == 0) {
+            if (n < 0x80 && take_log_slot(&g_lazy_missed_logged[n], 1)) {
                 O2N_ERR("lazy memory: svc 0x%x (%s) failed with 0x%x and x%d = 0x%lx is an "
                         "unmapped heap chunk; nothing mapped it before the call",
                         n, svc_name(n), rc, k, (unsigned long)in[k]);
@@ -2060,12 +2128,13 @@ static void phys_trace(const uint64_t *in, const PhysChange *change, uint64_t no
                        uint32_t rc, uint64_t caller, uint64_t game_fp)
 {
     /* Reserve a separate sample for later size transitions. */
-    static uint64_t last_size, calls, transitions;
+    static uint64_t last_size;
+    static uint32_t calls, transitions;
     bool sample = false;
-    if (in[1] >= PHYS_TRACE_MIN) {
+    if (in[1] >= PHYS_TRACE_MIN && __atomic_load_n(&transitions, __ATOMIC_RELAXED) < 24) {
         uint64_t prev = __atomic_exchange_n(&last_size, in[1], __ATOMIC_RELAXED);
-        sample = __atomic_fetch_add(&calls, 1, __ATOMIC_RELAXED) < 24 ||
-                 (prev != in[1] && __atomic_fetch_add(&transitions, 1, __ATOMIC_RELAXED) < 24);
+        sample = take_log_slot(&calls, 24) ||
+                 (prev != in[1] && take_log_slot(&transitions, 24));
     }
     if (!sample && !change->crossings) {
         return;
@@ -2130,7 +2199,7 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
     }
     if (tries && n == 0x2C) {
         __atomic_add_fetch(rc ? &p->oom_failed : &p->oom_waited, 1, __ATOMIC_RELAXED);
-        if (__atomic_fetch_add(&g_phys_oom_logged, 1, __ATOMIC_RELAXED) < PHYS_FAIL_LOGGED) {
+        if (take_log_slot(&g_phys_oom_logged, PHYS_FAIL_LOGGED)) {
             char where_oom[48];
             o2n_gate_describe(site, where_oom, sizeof(where_oom));
             O2N_INFO("game memory: MapPhysicalMemory(0x%lx, %lu KiB) at %s %s after %u waits "
@@ -2150,7 +2219,7 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
         __atomic_compare_exchange_n(&p->first_rc, &zero, rc, false, __ATOMIC_RELAXED,
                                     __ATOMIC_RELAXED);
         uint32_t again = __atomic_exchange_n(&p->pending, 1, __ATOMIC_RELAXED);
-        if (__atomic_fetch_add(&g_phys_fail_logged, 1, __ATOMIC_RELAXED) < PHYS_FAIL_LOGGED ||
+        if (take_log_slot(&g_phys_fail_logged, PHYS_FAIL_LOGGED) ||
             (k & 63) == 0) {
             o2n_gate_describe(site, where, sizeof(where));
             O2N_ERR("game memory: MapPhysicalMemory(0x%lx, %lu KiB) at %s failed with 0x%x "
@@ -2167,7 +2236,7 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
     }
     bool after_fail = n == 0x2C && __atomic_exchange_n(&p->pending, 0, __ATOMIC_RELAXED) != 0;
     if (after_fail || (change.changed >= PHYS_BIG_MAP &&
-                      __atomic_fetch_add(&g_phys_big_logged, 1, __ATOMIC_RELAXED) < PHYS_BIG_LOGGED)) {
+                       take_log_slot(&g_phys_big_logged, PHYS_BIG_LOGGED))) {
         o2n_gate_describe(site, where, sizeof(where));
         if (n == 0x2C) {
             O2N_INFO("game memory: %s%lu KiB mapped at 0x%lx by %s (%lu KiB deferred); "
@@ -2262,8 +2331,7 @@ static void log_memory_info(const uint64_t *in, const uint64_t *out, const char 
 {
     static const uint32_t ids[4] = {6, 7, 21, 22};
     for (int k = 0; k < 4; k++) {
-        if ((uint32_t)in[1] == ids[k] &&
-            __atomic_fetch_add(&g_meminfo_logged[k], 1, __ATOMIC_RELAXED) == 0) {
+        if ((uint32_t)in[1] == ids[k] && take_log_slot(&g_meminfo_logged[k], 1)) {
             O2N_INFO("game GetInfo %u (handle 0x%lx, sub %lu) -> 0x%x, 0x%lx (%lu MiB) %s; first "
                      "use of this ID",
                      ids[k], (unsigned long)in[2], (unsigned long)in[3], (uint32_t)out[0],
@@ -2510,6 +2578,7 @@ void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
         __atomic_store_n(&w->result, 0, __ATOMIC_RELAXED);
         __atomic_add_fetch(&w->sequence, 1, __ATOMIC_RELEASE);
     }
+    note_svc_call(me, n);
     dispatch(f, game_fp, in, e);
     if (w) {
         __atomic_add_fetch(&w->sequence, 1, __ATOMIC_ACQ_REL);
@@ -2532,10 +2601,6 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
     uint32_t n = (uint32_t)f->num & 0xFFFF;
     uint64_t *r = f->x;
     const char *note = "";
-    __atomic_fetch_add(&g_o2n_gate_stats.svc_calls, 1, __ATOMIC_RELAXED);
-    if (n < 0x100) {
-        __atomic_fetch_add(&g_o2n_gate_stats.svc_by_num[n], 1, __ATOMIC_RELAXED);
-    }
 
     if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
         /* The game is stopped. The runtime closes the game's sessions and
@@ -3066,7 +3131,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         if ((uint32_t)r[0] == RC_INVALID_MEMORY_REGION && in_untold_region(in[1], in[2])) {
             r[0] = RC_INVALID_CURRENT_MEMORY;
             note = "(in a region the game is not told of: answered as in use)";
-            if (__atomic_fetch_add(&g_untold_logged, 1, __ATOMIC_RELAXED) < 4) {
+            if (take_log_slot(&g_untold_logged, 4)) {
                 O2N_INFO("svc 0x%x at 0x%lx+0x%lx: in the kernel's heap or alias region, which "
                          "the game is not told of; answered InvalidCurrentMemory so that it "
                          "picks another address",
@@ -3105,7 +3170,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         break;
     default:
         if (n >= 0x80) {
-            if (__atomic_fetch_add(&g_unimpl_logged[n - 0x80], 1, __ATOMIC_RELAXED) == 0) {
+            if (n < 0x100 && take_log_slot(&g_unimpl_logged[n - 0x80], 1)) {
                 char where[48];
                 o2n_gate_describe(site_of(f), where, sizeof(where));
                 O2N_ERR("svc 0x%x at %s has no Switch 1 equivalent; returning 0x%x "

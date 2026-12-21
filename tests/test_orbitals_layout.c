@@ -61,6 +61,60 @@ static void check_lse(void)
     assert(used == 18 && !memcmp(buf + 4, loop, sizeof(loop)));
 }
 
+static void check_tick_value(uint64_t t)
+{
+    uint64_t q = (uint64_t)(((__uint128_t)t * 0xaaaaaaaaaaaaaaabull) >> 72);
+    assert(q == t / 384);
+    uint64_t r = t - q * 384;
+    assert(r < 384 && ((r * 106667) >> 16) == (r * 625) / 384);
+    uint64_t result = q * 625 + ((r * 106667) >> 16);
+    assert(result == t / 384 * 625 + (t % 384) * 625 / 384);
+    assert(result == (uint64_t)((__uint128_t)t * 625 / 384));
+    if (t && (__uint128_t)t * 625 / 384 <= UINT64_MAX) {
+        assert(result > (uint64_t)((__uint128_t)(t - 1) * 625 / 384));
+    }
+}
+
+static void check_ticks(void)
+{
+    O2nRewriteOptions opt = {.scale_ticks = true};
+    for (unsigned rd = 0; rd < 31; rd++) {
+        for (unsigned v = 0; v < 2; v++) {
+            uint32_t insn = (v ? 0xd53be040u : 0xd53be020u) | rd;
+            uint32_t code[17] = {0};
+            size_t used;
+            assert(o2n_rewrite_stub_words(insn, &opt) == 16);
+            assert(o2n_rewrite_emit(insn, 0x2000, 0x1000, &opt, code, 15, &used) < 0);
+            assert(used == 16 && !code[15]);
+            assert(o2n_rewrite_emit(insn, 0x2000, 0x1000, &opt, code, 16, &used) == 0);
+            assert(used == 16 && code[0] == insn && !code[16]);
+            unsigned a = code[1] & 31, b = (code[1] >> 10) & 31;
+            assert(a != rd && b != rd && a != b);
+            assert(code[1] == (0xa9bf03e0u | b << 10 | a));
+            assert(code[14] == (0xa8c103e0u | b << 10 | a));
+            assert(code[4] == (0x9bc07c00u | a << 16 | rd << 5 | b));
+            for (size_t i = 0; i < used; i++) {
+                assert((code[i] & 0xffe0fc00u) != 0x9ac00800u);
+            }
+        }
+    }
+    assert(o2n_rewrite_classify(0xd53be03fu, &opt) == O2N_SITE_NONE);
+    const uint64_t bases[] = {0, 384, 1ull << 54, 1ull << 63,
+                             UINT64_MAX / 625 * 384, UINT64_MAX - 767};
+    for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+        for (uint64_t r = 0; r < 768; r++) {
+            check_tick_value(bases[i] + r);
+        }
+    }
+    uint64_t n = 0x123456789abcdef0ull;
+    for (unsigned i = 0; i < 100000; i++) {
+        n ^= n << 13;
+        n ^= n >> 7;
+        n ^= n << 17;
+        check_tick_value(n);
+    }
+}
+
 static void add(O2nArenaLayout *l, const char *name, uint32_t text, uint32_t bss)
 {
     O2nNsoHeader h = {0};
@@ -73,6 +127,7 @@ static void add(O2nArenaLayout *l, const char *name, uint32_t text, uint32_t bss
 int main(void)
 {
     check_lse();
+    check_ticks();
     O2nArenaLayout l = {0};
     add(&l, "rtld", 0x2740, 0x1d000);
     add(&l, "main", 0x70c5b20, 32u << 20);
@@ -80,7 +135,7 @@ int main(void)
     add(&l, "sdk", 0x879b50, 0);
 
     /* Synthetic mix and non-text sizes. Match the measured site count
-       and page-rounded prefix while forcing a separate suffix area. */
+       and force a separate suffix area. */
     O2nRewriteStats st = {0};
     for (unsigned k = 0; k < 187116; k++) {
         uint32_t i = k % 38 ? 0xb8210043u : 0xc8a17c43u;
@@ -93,7 +148,7 @@ int main(void)
     l.mod[1].patch_words = st.patch_words;
     assert(o2n_layout_finish(&l, 1290, 32));
     assert(l.patch_count == 2 && l.cave_area == 1 && l.mod[1].patch_area == 0);
-    assert(l.patch[0].size == 0x741000);
+    assert(l.patch[0].size == 0x518000);
     for (unsigned j = 0; j < l.count; j++) {
         O2nModuleLayout *m = &l.mod[j];
         O2nPatchArea *p = &l.patch[m->patch_area];

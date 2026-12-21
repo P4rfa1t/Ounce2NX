@@ -120,12 +120,31 @@ static void nears(void)
     CHECK(q.behind[O2N_CARDQ_ROMFS] == 1 && q.behind_max == 60);
 }
 
+static void overlapping_writes(void)
+{
+    O2nCardQ q = {0};
+    o2n_cardq_file_begin(&q);
+    o2n_cardq_file_begin(&q);
+    CHECK(q.file_writing == 2);
+    /* The earlier completion can publish its timestamp second. */
+    o2n_cardq_file_end(&q, 200);
+    uint32_t b = o2n_cardq_begin(&q, 210);
+    CHECK(q.file_writing == 1 && o2n_cardq_near(b) == O2N_CARDQ_NEAR_FILE);
+    o2n_cardq_end(&q, O2N_CARDQ_PACK, b, 1);
+    o2n_cardq_file_end(&q, 190);
+    CHECK(!q.file_writing && q.file_end == 200);
+    b = o2n_cardq_begin(&q, 190 + O2N_CARDQ_AFTER_TICKS);
+    CHECK(o2n_cardq_near(b) == O2N_CARDQ_NEAR_AFTER_FILE);
+    o2n_cardq_end(&q, O2N_CARDQ_PACK, b, 1);
+}
+
 int main(void)
 {
     pieces();
     pauses();
     reads();
     nears();
+    overlapping_writes();
     printf("cardq: ok\n");
     return 0;
 }
