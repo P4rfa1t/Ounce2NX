@@ -377,7 +377,8 @@ class ShaderBuildTests(unittest.TestCase):
         index = self.extract / "shaders.tsv"
         index.write_text("".join("\t".join(map(str, (key, *row))) + "\n"
                                  for key, row in self.opts.rows.items()))
-        argv = ["o2n_shbuild.py", "--no-profile", "-j", "2", str(self.extract), str(self.work)]
+        argv = ["o2n_shbuild.py", "--no-profile", "--uam", __file__, "--xlate", __file__,
+                "-j", "2", str(self.extract), str(self.work)]
         called, translate = self.translator(lambda *_: b"GLSL", bad_keys=[shader_key(3)])
         compiled, uam = self.compiler()
         with translate, uam, mock.patch.object(sys, "argv", argv), \
@@ -399,7 +400,8 @@ class ShaderBuildTests(unittest.TestCase):
         index = self.extract / "shaders.tsv"
         index.write_text("".join("\t".join(map(str, (key, *row))) + "\n"
                                  for key, row in self.opts.rows.items()))
-        argv = ["o2n_shbuild.py", "--no-profile", "-j", "2", str(self.extract), str(self.work)]
+        argv = ["o2n_shbuild.py", "--no-profile", "--uam", __file__, "--xlate", __file__,
+                "-j", "2", str(self.extract), str(self.work)]
         keys = self.root / "keys.txt"
         keys.write_text(shader_key(1) + "\n")
         called, translate = self.translator(lambda job, *_: job["key"].encode())
