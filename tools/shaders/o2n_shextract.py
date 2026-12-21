@@ -82,6 +82,7 @@ import functools
 import hashlib
 import mmap
 import os
+import posixpath
 import re
 import shutil
 import struct
@@ -1629,7 +1630,9 @@ def kt_gz(d):
 
 
 def linkdata_index(path):
-    name = os.path.basename(path)
+    virtual = isinstance(path, _VirtualPath)
+    paths = posixpath if virtual else os.path
+    name = paths.basename(path)
     if name == "DATA1.bin":
         idx = "DATA0.bin"
     elif name == "LINKDATA.BIN":
@@ -1638,9 +1641,8 @@ def linkdata_index(path):
         idx = "LI_" + name[3:-4] + ".IDX"
     else:
         return None
-    idx = os.path.join(os.path.dirname(path), idx)
-    if isinstance(path, _VirtualPath):
-        idx = idx.replace(os.sep, "/")
+    idx = paths.join(paths.dirname(path), idx)
+    if virtual:
         return _VirtualPath(idx, *path.source) if idx in _reader(*path.source).index else None
     return idx if os.path.exists(idx) else None
 
@@ -2288,13 +2290,20 @@ def romfs_files(root, report_progress=False):
     return files
 
 
+def _linkdata_path_key(path):
+    if isinstance(path, _VirtualPath):
+        return path.source, str(path)
+    # Windows scandir and path joins can spell the same path with different separators.
+    return path.replace("\\", "/") if os.name == "nt" else path
+
+
 def romfs_jobs(files, nros, workers, skipped, key_file=None):
     links = {path: idx for path, _, _ in files if (idx := linkdata_index(path))}
-    indexes = set(links.values())
+    indexes = {_linkdata_path_key(idx) for idx in links.values()}
     ucas = {os.path.normcase(path[:-5]): (path, size) for path, _, size in files
             if path.lower().endswith(".ucas")}
     for order, (path, label, size) in enumerate(files, len(nros) + 1):
-        if path in indexes:
+        if indexes and _linkdata_path_key(path) in indexes:
             continue  # LINKDATA reads its own index.
         if path.lower().endswith(".ucas"):
             continue  # Read through the associated TOC.

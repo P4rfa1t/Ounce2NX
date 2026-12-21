@@ -50,7 +50,7 @@ For the desktop build commands on either platform, see
      choose the one to build. **Extract a NUP…** writes a dump folder out
      of a `.nup` file, with the game's DLC in it.
   2. **Title (NSP)**: builds the title with the runtime. It needs building
-     again only when the runtime's code changed. **Choose an icon…** takes
+     again when the runtime or another packaging input changes. **Choose an icon…** takes
      any picture and converts it.
   3. **Game modules**: only for games that load code at run time. Copy the
      game, install the title, let it run for a minute (without a shader pack
@@ -68,7 +68,8 @@ For the desktop build commands on either platform, see
   **DLC** (after the game dump) lists the game's DLC found in the dump
   folder's `dlc/`, or in a folder chosen with **Browse…**. Ticked DLC are
   copied with the game. The shader pack covers every DLC, ticked or not, so
-  turning one on later needs no new pack.
+  turning one on later needs no new pack. Some profiles, including Persona
+  3 Reload, hide the DLC controls in Switch Settings.
 
   **Handheld clocks** (before the title) picks the clocks the game asks for
   in handheld mode. **Movie pack** (after the shader pack) re-encodes the
@@ -98,8 +99,6 @@ For the desktop build commands on either platform, see
 - **Activity**: what the tools printed. IP addresses, console serials and
   title IDs are hidden, so it can be shared.
 - **Settings**: how shader packs are built, and which games are listed.
-  - **Experimental** shows experimental games by default. Choose **Hidden**
-    to hide them.
   - **Language** offers **Auto**, **English** and **简体中文**. Restart the
     app after changing it. **Auto** uses the system locale and accepts an
     `O2N_LANG=en-US` or `O2N_LANG=zh-Hans` environment override.
@@ -113,7 +112,8 @@ For the desktop build commands on either platform, see
   - **Rebuilds**: what happens when a pack is built again, for example
     after an update of the tools.
     - **Full pack** (default): the whole pack is written and copied again.
-      Uses less space on the SD card.
+      Uses less space on the SD card. A successful full-pack transfer
+      removes the obsolete fix pack when the local build has no fix pack.
     - **Fix pack**: only the changed shaders go into a small extra file,
       `shaders.fix.pack`, and only that file is copied. Copies faster, uses
       more space on the card.

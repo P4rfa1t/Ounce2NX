@@ -124,8 +124,8 @@ class RemoveGameTests(TemporaryTreeTests):
         self.profile.rename(target)
         self.profile.parent.mkdir(parents=True, exist_ok=True)
         if os.name == "nt":
-            subprocess.run(["cmd", "/c", "mklink", "/J", os.path.normpath(str(self.profile)),
-                            os.path.normpath(str(target))],
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(self.profile).replace("/", "\\"),
+                            str(target).replace("/", "\\")],
                            capture_output=True, check=True)
         else:
             self.profile.symlink_to(target, target_is_directory=True)

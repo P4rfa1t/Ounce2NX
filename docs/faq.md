@@ -10,8 +10,9 @@ calls and services, and the graphics.
 
 The [public profiles](../games/) include Pokopia, Mario Tennis Fever,
 Fast Fusion, Mewgenics (experimental), Donkey Kong Bananza (experimental, requires overclocking)
-and Fire Emblem: Fortune's Weave. Persona 3 Reload has also
-run on Switch 1 with a local profile. See the [hardware results](../README.md#switch-1-hardware-results)
+and the fork's Fire Emblem: Fortune's Weave (Update 1.1.1) and Persona
+3 Reload (Update 262144) profiles. The fork also includes experimental
+profiles listed in the [README](../README.md#games). See the [hardware results](../README.md#switch-1-hardware-results)
 for tested scenes, frame rates and the current stopping point.
 
 ### Does it work on stock firmware?
@@ -33,8 +34,9 @@ and your PC. A build that stops continues where it stopped.
 
 ### The screen stays black.
 
-The console has no shader pack for the game yet. Build it and copy it to the
-console.
+Check that the console has the shader pack for the selected game update.
+Rebuild it with the current tools and copy it to the console if needed.
+An old `shaders.fix.pack` takes precedence over the main pack.
 
 ### The game shows the wrong icon, name or version on the home screen.
 
@@ -55,7 +57,10 @@ from the home screen as its own title.
 
 ### Does it run on Windows?
 
-In WSL2 with Ubuntu: see the [README](../README.md#windows-wsl2).
+The desktop app and host tools run natively on Windows x64. The
+[desktop guide](gui.md#windows-portable-zip) covers the portable ZIP,
+and the [build guide](building.md#windows-msys2-ucrt64) covers MSYS2.
+The Switch runtime and Settings NRO build under Linux or WSL2.
 
 ### How do I report a problem?
 

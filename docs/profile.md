@@ -43,6 +43,15 @@ failed. By default it warns on script failure and skips unresolved optional
 swaps, keeping the original shaders. Missing required keys always stop the
 build. Pass `--strict-swaps` to fail on script errors or any missing key.
 
+The Fire Emblem profile uses `ibl:full` and `ibl:fast` for alternate
+Queue 2 IBL compute variants. `spcf:ultra` also selects optimized
+lighting and compute passes, and `ao:off` selects the ambient
+occlusion stub. These are opt-in choices. Persona 3 Reload enables
+`sfilter:fast`, `reflect:lite` and `gbuffer:fast` by default.
+`sfilter:fast` reuses projected depth samples and weights in the
+shadow and transmission filters. `dshadow:64` is an opt-in
+dynamic shadow cap for Update 262144.
+
 ## A new profile
 
 The desktop app makes no profiles: a game needs patches made for it. By
@@ -193,7 +202,9 @@ Both experimental switches default to `off`.
   are excluded. A `backing` diagnostic alone does not establish eligibility.
   The next CPU access or GPU window map restores the needed chunks.
   Direct physical pools remain pinned. Check the periodic `gpu_cold:`
-  counts and maximum chunk restore time on hardware before enabling it.
+  counts and maximum chunk restore time on hardware. The runtime
+  default is `off`. Fire Emblem and Persona 3 Reload set `on`
+  explicitly.
 
 With `memory_pack_early = on`, setting `reclaim_urgent_below_mib` also
 allows recent physical pages below that free-memory threshold to enter
@@ -210,7 +221,16 @@ compression keeps its independent store, compaction below 48 MiB and
 optional SD spill (`memory_pack_card_mib`, default 0, threshold
 `memory_pack_card_below`, default 128 MiB).
 
-With SD spill enabled, Diagnostics flushes and reads back each spill to
+`memory_pack_burst = auto` uses recent refault and SD-read costs to
+moderate low-memory packing. Failed maps and rapid drops in free memory
+still allow urgent bursts. The runtime default is `off`, and the
+Fire Emblem and Persona 3 Reload profiles set `auto`. See
+[SD writes and memory packing](engine-switches.md) for the other modes,
+swap layout and read options, and log write/sync intervals.
+
+With SD spill enabled, the runtime accepts only
+`memory_pack_card_read = blob` and `memory_pack_card_readahead = 0`.
+The runtime schedules its own prefetch. Diagnostics flushes and reads back each spill to
 verify its compressed bytes. Normal runs batch flushes, check the
 compressed CRC on read, and check the decoded contents before restoring
 the page.

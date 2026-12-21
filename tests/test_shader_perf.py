@@ -1802,8 +1802,7 @@ class ShaderExtractionTests(unittest.TestCase):
             mod = root / "test.nro"
             mod.write_bytes(nro)
             (romfs / "archive").write_bytes(archive)
-            # The scanner compares enumerated paths with paths built by os.path.join.
-            romfs_path = os.path.normpath(str(romfs))
+            romfs_path = str(romfs)
 
             def run(name, cutoff, options=()):
                 output = root / name
@@ -1820,10 +1819,17 @@ class ShaderExtractionTests(unittest.TestCase):
             self.assertIn("no module holds its file table", warning)
             self.assertIn(sx.CRA_NO_MODULE, (missing / "summary.txt").read_text())
             self.assertEqual(set(sb.load_extract(missing)), {shared, linked})
-            jobs = list(sx.romfs_jobs(sx.romfs_files(romfs_path), (), 2, sx.collections.Counter()))
+            files = sx.romfs_files(romfs_path)
+            jobs = list(sx.romfs_jobs(files, (), 2, sx.collections.Counter()))
             self.assertEqual({job.label for job in jobs}, {"/archive", "/loose", "/DATA1.bin"})
             self.assertFalse(next(job.batch for job in jobs if job.label == "/DATA1.bin"))
             self.assertTrue(next(job.batch for job in jobs if job.label == "/archive"))
+            if os.name == "nt":
+                # The Windows directory iterator and path join can use different separators.
+                for old, new in (("\\", "/"), ("/", "\\")):
+                    mixed = [(path.replace(old, new) if label == "/DATA0.bin" else path, label, size)
+                             for path, label, size in files]
+                    self.assertEqual(list(sx.romfs_jobs(mixed, (), 2, sx.collections.Counter())), jobs)
 
             def payloads(out):
                 lines = (out / "shaders.tsv").read_text().splitlines()[1:]

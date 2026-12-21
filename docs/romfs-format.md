@@ -1,8 +1,9 @@
 # Host RomFS images and overlays
 
-Only uncompressed v1 images work with the current runtime. Locality ordering
-and virtual input keep that format. Compressed images and overlays require
-a new reader. Keep them separate from deployed v1 images.
+The runtime mounts uncompressed v1 images and LZ4-compressed v2 images.
+It can merge a matching sparse overlay at boot. Locality ordering and
+virtual input work with either image format. The default pack output is
+uncompressed v1.
 
 ## Building images
 
@@ -25,7 +26,7 @@ the next chunk if necessary. Cold paths follow in bytewise lexical order.
 Directory, file and hash tables follow the data. Normal overrides replace
 matching files only. The last override for a path wins.
 
-## Physical layout for a Wave 3B reader
+## Physical layout
 
 The ASCII LF manifest contains one `key = value` per line. Numeric values
 are decimal. The 16 lowercase hex digits in `id` name the chunk generation.
@@ -80,8 +81,11 @@ id = <overlay image id>
 image = romfs.overlay.o2n-img
 ```
 
-Validate both generation IDs before mounting. The image directory contains
-its own manifest.ini and chunks in the layout above. It is a complete
+Place the descriptor and `romfs.overlay.o2n-img/` alongside the base
+`romfs.o2n-img/` on the SD card. The runtime validates both generation
+IDs and falls back to the base when the overlay is invalid or mismatched.
+The overlay image directory contains its own `manifest.ini` and chunks in
+the layout above. It is a complete
 Horizon filesystem containing only new or changed files and their parent
 directories. Same-sized candidates are byte-compared with the base.
 Merge by exact relative path, with overlay files first and base files as
@@ -101,8 +105,10 @@ python3 -I tools/shaders/o2n_shextract.py --nup GAME.nca --keys KEYS EXEFS SHADE
 Use `StreamingNupReader(path, keys=None)` as a context manager.
 `iter_files()` yields (relative POSIX path, size) pairs. `read(path, offset,
 size)` returns bytes and `iter_bytes` streams the same range. Raw reads seek
-directly. A zstd range restarts decoding at the member start. Only a full
-NUP stream verifies its SHA-256. NUP itself needs no keys. Shader workers
+directly. LZ4B reads decode the needed blocks. Raw and LZ4B work with
+Python alone, and `lz4.block` can accelerate the latter. A zstd range
+restarts decoding at the member start. Only a full NUP stream verifies
+its SHA-256. NUP itself needs no keys. Shader workers
 read members directly and use the selected NUP main when present. Provide
 an explicit ExeFS directory to include main with a RomFS-only input.
 

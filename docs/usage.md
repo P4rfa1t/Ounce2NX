@@ -50,7 +50,8 @@ python3 -I tools/host/o2n_nup.py extract <game>.nup <dump> [--version <version>]
 `<dump>/dlc/<id>/<version>/romfs`. A file with two programs gives the
 Switch 2 one; `--title-id` picks another. zstd needs Python 3.14 or the
 `backports.zstd` package (the extractor's Python from `make shader-tools`
-has it).
+has it). Raw and LZ4B members work without zstd. The optional Python
+`lz4` module speeds up LZ4B decoding.
 
 ### DLC
 
@@ -63,8 +64,9 @@ python3 -I scripts/sdftp.py push-dlc games/<folder>
 ```
 
 The IDs in `local.ini`'s `dlc_off` (separated by spaces) are not copied.
-The settings app turns each DLC on or off. Use only DLC you own, dumped
-from your console.
+The settings app turns each DLC on or off when the profile exposes its
+DLC rows. Persona 3 Reload hides them. Use DLC dumped from your own
+console.
 
 ## Shader pack
 
@@ -227,6 +229,11 @@ mkdir "<name>.o2n-parts"
 split -b 4294901760 -d -a 1 "<name>" "<name>.o2n-parts/"
 ```
 
+For a packed image, place `romfs.o2n-img/` in the update directory
+alongside `exefs/`. Keep its manifest and chunks together. See
+[RomFS images and overlays](romfs-format.md) for optional compressed
+images and the matching overlay layout.
+
 Then install `/switch/ounce2nx/install/<Name>.nsp` with your NSP installer.
 
 The other direction, also by hand:
@@ -258,15 +265,17 @@ system's name and number, such as
 **Version and DLC** shows when the SD card holds more than one version of
 the game, or a DLC. **Game version** picks the version that starts. Back up
 your save first: a save played on a newer version may not load on an older
-one. Each DLC row turns that DLC on or off.
+one. Each visible DLC row turns that DLC on or off. Profiles can hide
+DLC controls and still show the version picker when multiple versions
+are present.
 
 **System** shows the last run's result and **HOME menu cache**: after a new
 icon, name or version, press **Check cache**, empty the cache and restart
 the console. **Delete logs** deletes the logs of every game.
 
 **Reset to defaults** on a game's page sets all of its settings back to
-their defaults: it deletes the game's `settings.ini`, so the game starts as
-after a fresh install.
+their defaults. Reset clears the stored overrides for both the main
+settings file and the fork sidecar, then reapplies the game defaults.
 
 **Remove** at the bottom of a game's page deletes the game's files on the
 SD card. **Remove files** lets you pick parts: game data, each version of
@@ -308,4 +317,6 @@ python3 -I scripts/sdftp.py pull-logs --game <profile>
 ```
 
 Each game keeps its logs in `games/<folder>/logs/` on the SD card.
-`last.log` is the latest start, `prev.log` the one before.
+`last.log` is the latest start, `prev.log` the one before. Runtime log
+writes and SD syncs are batched. Profile overrides and defaults are
+listed in [SD writes and memory packing](engine-switches.md).

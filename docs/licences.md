@@ -21,7 +21,8 @@ Texts that no fetched source carries as a file of its own are in
 ## What the builds contain
 
 - The runtime: libnx (ISC), newlib (BSD-style), deko3d (zlib), libgcc (GCC
-  Runtime Library Exception), LZ4 (BSD-2-Clause), libvpx (BSD-3-Clause), FFmpeg's H.264 decoder
+  Runtime Library Exception), LZ4 (BSD-2-Clause), libvpx 1.17.0
+  (BSD-3-Clause, with Google's patent grant), FFmpeg 7.1.3's H.264 decoder
   and libavutil (LGPL-2.1-or-later), the FSR 1 shaders (MIT)
   and nxnative's decoder protocol (MIT).
 - The settings app: libnx, newlib, deko3d, libstdc++ and borealis
@@ -35,7 +36,8 @@ Texts that no fetched source carries as a file of its own are in
   (MIT).
 - The AppImage adds SDL2 (zlib), Python 3.12 (PSF-2.0) with its libraries,
   lz4, backports.zstd, and the AppImage runtime (MIT) with libfuse
-  (LGPL-2.1).
+  (LGPL-2.1). The Windows bundle includes its own Python with lz4 and
+  backports.zstd and carries the corresponding notices.
 
 ## Source that goes with them
 

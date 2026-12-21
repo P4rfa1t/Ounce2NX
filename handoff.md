@@ -1,11 +1,54 @@
 # Ounce2NX development handoff
 
-Snapshot as of 2026-12-20. Read [AGENTS.md](AGENTS.md) for development rules and run commands from the repository root.
+Snapshot for `v0.1.6.3-r2` as of 2026-12-21. Read
+[AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
+the remaining checks.
+
+## v0.1.6.3-r2 status
+
+The fork tag points to `dbd9806`. The runtime version in
+`include/o2n/version.h` is `0.1.6.3`. Switch, Linux toolkit and AppImage
+jobs passed, including the AppImage distribution smoke tests. The Linux
+`host-tests` job passed Python discovery (368 cases, 31 skipped) and all
+80 strict C11 tests. Python discovery on Windows ran 368 cases and reported
+one shader archive comparison failure and one junction setup error
+(`test_linked_profile_refused`), with 27 skips. The Windows job stopped
+before bundle verification and the release job was skipped. GitHub
+Releases had no `v0.1.6.3-r2` entry at this check.
+[Tag workflow and job logs](https://github.com/P4rfa1t/Ounce2NX/actions/runs/50826794492)
+
+- **SD and memory.** `cardlog.h` supports sequential slot allocation
+  and warm-page ordering. The deployed read path uses blobs, merges
+  same-page demand reads, and can issue its own prefetch. The runtime
+  accepts only `memory_pack_card_read = blob` and
+  `memory_pack_card_readahead = 0` from profiles. `logflush.h` batches
+  writes and syncs, with a dedicated SD session when available.
+  `packpolicy.h` adapts background bursts. Both profiles set
+  `memory_pack_burst = auto` and `gpu_cold = on`.
+- **NVN and CPU.** `dksh_edit` identifies possible Maxwell stores at
+  load time, so read-only SSBOs and attachmentless draws without stores
+  avoid false `img_barrier` waits. Eligible copies share an exit barrier
+  and reuse `copy_barrier` synchronization when it covers the next
+  operation. Replay reduces redundant target and buffer binds, descriptor
+  work and mapping lookups. CAS and tick stubs are shorter.
+- **Fire Emblem 1.1.1.** Queue 2 compute changes cover IBL, spherical
+  occlusion, cubemap relighting and auto-exposure. Rebuild the main
+  shader pack for `@ibl:full`, `@ibl:fast`, `@spcf:ultra`, `@gbuf:fast`
+  and `@ao:off`, then remove any stale patch pack.
+- **Persona 3 Reload 262144.** The profile enables `@sfilter:fast`,
+  `@reflect:lite`, `@gbuffer:fast` and `@contact:off`. The optional
+  `dshadow:64` cap remains off by default. Retest large allocations and
+  both protected render-list growth paths on hardware.
+
+Console validation of the combined tag remains open. Compare wait pairs,
+barrier and replay time, SD demand-read delay and visual output under
+matched settings. The dated records below describe individual changes
+and earlier hardware builds.
 
 ## December 21 host C11 regression fixes
 
 - Updated the movie speed assertions for three levels and supplied the RomFS runtime fixture with shared card queue state. The stall sampler recognizes both current SWPAL stub layouts and samples only the exclusive loop, where aliased result registers still hold the address or source. The GL check loads tracked shader sources and applies the runtime variant defines in memory.
-- Native Windows GCC with strict C11 warnings passed 78 of 80 tests through a local adaptation of the CI runner. The two remaining executions need compatible FFmpeg development libraries (`movie_avc`) and Mesa EGL/GL (`upscale_gl`). `upscale_gl` compiled separately, and its GLSL loader produced all 32 checked source and define combinations. WSL, Docker and the Bash public-tree check were blocked in the sandbox. The public-tree fallback passed. The Linux CI command remains unverified.
+- Native Windows GCC with strict C11 warnings passed 78 of 80 tests through a local adaptation of the CI runner. The two remaining executions need compatible FFmpeg development libraries (`movie_avc`) and Mesa EGL/GL (`upscale_gl`). `upscale_gl` compiled separately, and its GLSL loader produced all 32 checked source and define combinations. WSL, Docker and the Bash public-tree check were blocked in the sandbox. The public-tree fallback passed. The tagged Linux CI execution subsequently passed all 80 C11 programs.
 
 ## December 21 NVN wait and draw replay
 
@@ -269,11 +312,11 @@ No merged build has run on hardware yet. Check DLC reads alongside the base imag
 
 ## December 17 follow-up 8a2f4271
 
-Both games ran 135fdf8d. FE frame 1751 showed 37051 supervisor iterations in 691 ms with no new GPU submissions. The previous card path reposted its own wake bit. Candidate `8a2f427172ecf08b` removes that loop, adds conditional refault protection and collects CPU ticks even when register capture is busy. See [hardware report](Runtime-135fdf8d-hardware.md). Offline checks passed. No device run of this fix yet. Historical notes below predate the latest tests.
+Both games ran 135fdf8d. FE frame 1751 showed 37051 supervisor iterations in 691 ms with no new GPU submissions. The previous card path reposted its own wake bit. Candidate `8a2f427172ecf08b` removes that loop, adds conditional refault protection and collects CPU ticks even when register capture is busy. Offline checks passed. No device run of this fix yet. Historical notes below predate the latest tests.
 
 ## December 17 candidate 135fdf8d
 
-Build `135fdf8dc0c062b7` supersedes the tested `c2e40008` for the next hardware run only. Both versioned archives are under `build/dec17b/tmpuzncl071/`. Prior ZIPs and installed settings were left alone. See [implementation and validation](Runtime-135fdf8d.md) and [open checks](TODO.md). The clean devkitA64 game build, patched uam marker, runtime library map, 27 host programs and both archives passed offline checks. No console run yet.
+Build `135fdf8dc0c062b7` supersedes the tested `c2e40008` for the next hardware run only. The clean devkitA64 game build, patched uam marker, runtime library map, 27 host programs and both archives passed offline checks. No console run yet.
 
 Watch for the asynchronous card reader startup line and CRC or cancellation failures. Keep the 640 MiB P3R texture pool. Test FE resume, queue starvation, loading and audio separately. A successful fence sample covers only its observed wait. Renderer replies do not carry mixed output PCM. Neither the final FE freeze nor the reported volume loss has a confirmed cause.
 
@@ -281,7 +324,7 @@ Watch for the asynchronous card reader startup line and CRC or cancellation fail
 
 Both games ran build `c2e40008f9731502` on firmware 23.5.0. Neither wrote a final report. FE reached a complete window ending at 6027. Frames 566 and 3627 ended within 2 and 26 ms of resume messages. At 1905 submissions stopped temporarily while supervisor and card work progressed. Fast refaults within five seconds reached 638/1012, above the target. P3R reached frame 31813 with a 640 MiB texture pool and 183 MiB minimum headroom. The earlier allocation failure chain was absent in this run. Matched-route validation remains open.
 
-See [hardware analysis](FE-P3R-runtime-c2e40008-analysis.md), [translation costs](Ounce2NX-translation-overhead.md) and [priorities](TODO.md). The candidate notes below describe the earlier pre-test state.
+Use the [current retest checklist](TODO.md) for matched-route comparisons.
 
 ## December 17 dual-game freeze and thermal sampling candidate
 
@@ -2575,13 +2618,13 @@ when the cached shader index has only its header or is empty.
 
 ## Verification and CI
 
-The matrix records the latest reported local checks and the earlier release CI run where applicable. Re-run affected checks after code changes.
+This matrix records pre-r2 checks. See [tag status](#v0163-r2-status) for the current CI results.
 
 | Check | Coverage | Status at handoff |
 | --- | --- | --- |
 | `make check-public` and `git diff --check` | Scan the public tree and check patch whitespace | `git diff --check` and a fallback scan of 1,097 Git-visible paths passed. The Windows sandbox blocks Git Bash, MSYS2 Bash and WSL. |
 | `py -3 -I -B scripts/check-i18n.py` / `make check-i18n` | Check translation keys, placeholders and literal lookup calls | Both UIs passed with both languages. Earlier desktop checks also matched the copied Borealis resources and project JSON to their sources |
-| `py -3 -I -B -m unittest discover -s tests` | Ten modules covering Windows host tools, MTP, shader extraction and compilation, movies, NUP, ZBIC, BNTX and split RomFS | All 145 passed during Plan B validation. The release-prep Windows sandbox blocks temporary-directory and process operations needed by the full suite. All 11 BNTX and RomFS tests passed with inherited permissions on temporary test directories. |
+| `py -3 -I -B -m unittest discover -s tests` | Host tools, MTP, shader extraction and compilation, movies, NUP, ZBIC, BNTX and split RomFS | All 145 passed during Plan B validation. The release-prep Windows sandbox blocks temporary-directory and process operations needed by the full suite. All 11 BNTX and RomFS tests passed with inherited permissions on temporary test directories. |
 | Standalone host C11 tests | Build with `gcc -std=c11 -Wall -Wextra -Werror` and run with the needed project sources | The lazy physical memory, reclaim and gate affinity tests passed in release preparation. The RomFS C fixture passed in the Windows Python suite. |
 | `make -C app FRONT=game` and `scripts/check-build-id.py` | Build the runtime and verify the ID the boot log reads | Plan A built in devkitA64 Docker with `uam-kind = o2n`. The release rebuild follows the version bump. The earlier v11 build-ID check passed for `0917e44f347e3e63`. |
 | `scripts/build-settings.sh switch` | Build the Settings NRO | Passed for v11 in devkitA64 Docker. The embedded build ID matches the linked ELF and the installed SD readback matches the local SHA-256. |
@@ -2700,6 +2743,6 @@ The texture allocation floor now covers lazy generic and depth mappings on exist
 
 Pending moebios work
 
-- Evaluate `memory_pack_burst = auto`.
+- Compare the now-enabled `memory_pack_burst = auto` policy on hardware.
 - Reduce core mask logging in `gate.c` (`c855703562`).
 - Review BC alias handling (`121e92bacb`).

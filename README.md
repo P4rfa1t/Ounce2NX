@@ -4,14 +4,16 @@ Ounce2NX runs AArch64 code from your own Switch 2 game dumps natively on a
 Switch 1. The PC tools convert shaders offline, re-encode video as needed
 and build a separate installable NSP wrapper for each game.
 
-**[P4rfa1t/Ounce2NX](https://github.com/P4rfa1t/Ounce2NX) · v0.1.5-r2**
-is the last fork release. The development branch integrates upstream `v0.1.6` with graphics, memory, shader and usability
-improvements tested on Switch 1 hardware. Both the desktop app and the
-Switch Settings app have full English and Simplified Chinese interfaces.
+This checkout documents fork tag `v0.1.6.3-r2`, based on upstream
+`v0.1.6.3`. The tag adds NVN replay and synchronization optimizations,
+adaptive memory packing, and Fire Emblem and Persona 3 Reload shader
+updates. See the [changelog](CHANGELOG.md#0163-r2) and
+[release verification](handoff.md#v0163-r2-status). The desktop app and
+Switch Settings support English and Simplified Chinese.
 
 Ounce2NX 可在 Switch 1 上原生运行你自行转储的 Switch 2 游戏的 AArch64 代码。
 电脑端可离线转换着色器、按需转码视频，并为每款游戏生成独立的 NSP 安装包。
-本分支已合并上游 `v0.1.6`，在 Switch 1 实机上验证了图形、内存、着色器和易用性改进。
+当前文档对应基于上游 `v0.1.6.3` 的分支标签 `v0.1.6.3-r2`。实机数据请参照下方所列测试版本。
 电脑端和 Switch 设置应用均完整支持简体中文和英文。
 
 [Quick start / 快速上手](#getting-started-windows-linux--switch) ·
@@ -20,7 +22,7 @@ Ounce2NX 可在 Switch 1 上原生运行你自行转储的 Switch 2 游戏的 AA
 
 ## Games
 
-For DLC from your own dump, see the [desktop guide](docs/gui.md). Rebuild wrappers when moving to 0.1.6.
+For DLC from your own dump, see the [desktop guide](docs/gui.md). Rebuild wrappers when upgrading to this runtime.
 
 | Profile group | Games |
 | --- | --- |
@@ -42,7 +44,13 @@ The desktop app shows experimental profiles by default. To hide them, choose
   bypass the copy engine (CE).
 - **Fewer GPU waits.** `gpu_target_barrier = smart` skips redundant
   render-target barriers. `O2nNvnWindowPins` pins pool ranges without
-  locks to avoid contention during lookups.
+  locks to avoid contention during lookups. Maxwell shader write detection
+  avoids unnecessary image barriers. Eligible 2D copies share an exit
+  barrier, and queue waits can reuse an earlier acquire of the same
+  producer publication.
+- **Less CPU replay work.** The service defers target binds and reuses
+  unchanged vertex buffer, program and descriptor state. Mapping lookups
+  cache recent ranges, and the rewritten CAS and tick stubs are shorter.
 - **Local shader preparation.** After translation, `o2n_shbuild.py`
   automatically runs the game's `prepare_shaders.py` with
   `--out <work_dir>/custom_shaders` for unresolved swaps. It generates
@@ -61,7 +69,10 @@ The desktop app shows experimental profiles by default. To hide them, choose
   `vibration = soft`.
 - **Memory savings.** The runtime allocates physical backing on demand
   and uses LZ4 compression on the CPU to reclaim RAM. The desktop app
-  can trim BNTX texture mip levels offline.
+  can trim BNTX texture mip levels offline. Optional SD swap supports
+  sequential logging, demand-read merging and read-ahead. Fire Emblem and
+  Persona 3 Reload enable adaptive packing and cold GPU backing reclaim.
+  See [SD writes and memory packing](docs/engine-switches.md).
 
 ## Switch 1 hardware results
 
@@ -99,7 +110,10 @@ for re-encoded clips. The wrapper lets the game follow the console language.
 - **Shaders.** Rebuild with the fork's patched `o2n-uam` and let
   `prepare_shaders.py` generate the replacements locally. When replacing
   `shaders.pack`, update or remove any stale `shaders.fix.pack` on the SD
-  card. The runtime checks the fix pack first.
+  card. The runtime checks the fix pack first. `ibl:full` and `ibl:fast`
+  select optimized Queue 2 IBL compute shaders. `spcf:ultra` also covers
+  deferred and forward lighting and Queue 2 work, while `ao:off` uses a
+  stub for the disabled pass.
 
 ### Recommended settings
 
@@ -124,8 +138,10 @@ You can try running Persona 3 Reload on the switch 1: https://drive.google.com/d
 Use [the Persona 3 Reload profile](games/persona-3-reload/) with Update
 262144. Extract the Unreal PAK and IoStore archives using a local key file.
 Keep it outside the repository. After translation, `prepare_shaders.py`
-automatically generates all 27 Wave 1 and Wave 2 replacements. All 27
-compiled with the patched `o2n-uam` without register spills.
+generates the configured replacements locally. `sfilter:fast` shares
+projected shadow samples and weights with the transmission filter.
+`reflect:lite`, `gbuffer:fast` and `contact:off` cover additional hotspots.
+The optional `dshadow:64` cap applies to Update 262144.
 
 ### Recommended settings
 
@@ -134,7 +150,7 @@ compiled with the patched `o2n-uam` without register spills.
 | Render, output and frame rate | `render = 1280x720`, `output:720`, `fps_limit = 30` |
 | Dynamic resolution | `dynamic = on`, `dynamic_floor = 864x486` |
 | Texture pool | `texpool:640` or `texpool:600` for extra RAM headroom |
-| Shadows and reflections | `shadow:1024`, `reflect:lite`, `contact:off` |
+| Shadows and reflections | `shadow:1024`, `sfilter:fast`, `reflect:lite`, `contact:off` |
 | G-buffer and post-processing | `gbuffer:fast`, `post:fast` |
 | Translucency and ambient occlusion | `trans:fast`, `ao:fast` |
 | HD Rumble | `vibration = soft` |
@@ -150,7 +166,9 @@ folders or a `.nup` file). Install FFmpeg on the PC for movie re-encoding.
 
 ### Downloads / 下载
 
-Choose your PC package from [Releases](https://github.com/P4rfa1t/Ounce2NX/releases).
+Choose a published PC package from [Releases](https://github.com/P4rfa1t/Ounce2NX/releases).
+For the status of the `v0.1.6.3-r2` packages, see the
+[handoff](handoff.md#v0163-r2-status).
 Both desktop packages include the toolkit.
 
 | Platform | Release asset | How to use it |
@@ -245,6 +263,8 @@ See [docs/building.md](docs/building.md) for both build environments and
 - [docs/usage.md](docs/usage.md): the command line tools
 - [docs/building.md](docs/building.md): building from source
 - [docs/profile.md](docs/profile.md): game profiles
+- [docs/engine-switches.md](docs/engine-switches.md): SD writes and memory packing
+- [docs/romfs-format.md](docs/romfs-format.md): RomFS images and overlays
 - [docs/faq.md](docs/faq.md): questions and answers
 - [docs/licences.md](docs/licences.md): third-party licences
 

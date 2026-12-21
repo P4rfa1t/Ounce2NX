@@ -8,12 +8,12 @@ Ounce2NX runs AArch64 code from your own Switch 2 game dumps natively on a Switc
 | --- | --- |
 | `src/game/` | Entry point for installed titles. `main.c` looks up the game configuration by Program ID and calls `o2n_boot` |
 | `src/runtime/` | Loads, rewrites and starts games. Adapts system services, memory, graphics and decoding, and provides diagnostics |
-| `src/common/` | Portable C for configuration, the settings model, file formats, patches and memory management |
+| `src/common/` | Portable C for configuration, the settings model, file formats, DKSH inspection, patches and memory management |
 | `src/settings/` | Borealis Settings NRO, desktop test build and Switch service adapters |
 | `src/gui/` | Borealis/SDL2 desktop app that runs the Python backend as a subprocess |
 | `src/mtp/` | Windows Portable Devices helper for USB MTP transfers |
 | `src/borealis_notify/` | MIT-licensed replacement notification manager shared by both UIs |
-| `include/o2n/` | C interfaces, ABI, data structures, file formats, configuration and version information |
+| `include/o2n/` | C interfaces and ABI, including SD swap layout (`cardlog.h`), packing policy (`packpolicy.h`), DKSH inspection (`dksh_edit.h`) and log flush scheduling (`logflush.h`) |
 | `app/` | devkitA64/libnx runtime Makefile |
 | `config/` | NPDM template and example user settings |
 | `games/` | Game profiles, options, patches, cave assembly and custom GLSL |
@@ -21,7 +21,7 @@ Ounce2NX runs AArch64 code from your own Switch 2 game dumps natively on a Switc
 | `tools/shaders/` | NVN2 extraction, the C# translator, patched uam and incremental compilation |
 | `tools/host/` | NUP unpacking (`o2n_nup.py`), shader packs (`o2n_shpack.py`), video overlays (`o2n_movies.py`), offline BNTX mip trimming (`o2n_bntx_trim.py`), split RomFS packing with `--override` (`o2n_romfs_pack.py`) and standalone host ZBIC decoding (`o2n_zbic.c` / `o2n_zbic.py`) |
 | `tools/engine/` | Desktop workflow backend and download and payload installation helpers |
-| `tests/` | Eleven Python unittest modules (`test_bntx_trim.py`, `test_kpka_extract.py`, `test_movies.py`, `test_nup.py`, `test_romfs_pack.py`, `test_shader_perf.py`, `test_shbuild_swaps.py`, `test_ue_pak_extract.py`, `test_win_mtp.py`, `test_windows_compat.py` and `test_zbic_preparation.py`) and standalone host C11 tests, including `test_gb_lazy_phys.c` |
+| `tests/` | 44 Python unittest modules and 80 standalone `test_*.c` programs run by `scripts/test-host-c11.py`. The release workflow runs both suites on Linux and Python discovery on Windows. |
 | `third_party/` | Tracked third-party source, patches and licenses |
 | `docs/` | Build, usage, profile, GUI, FAQ and license documentation |
 
@@ -30,7 +30,7 @@ Ounce2NX runs AArch64 code from your own Switch 2 game dumps natively on a Switc
 - Use Linux x86-64 or WSL2 Ubuntu for the Switch runtime, Settings NRO and Linux releases. Use native MSYS2 UCRT64 for the Windows desktop app, host tools and portable bundle. In each new shell, run `source scripts/env.sh` from the repository root.
 - When local Linux or WSL2 lacks devkitPro, use a devkitA64 Docker container with the patched `external/bin/o2n-uam` on `PATH`. Run `make -C app FRONT=game` to build `build/o2n-game.nso` and the template NPDM.
 - In Windows shells with legacy code pages such as GBK, use Python's `-X utf8` for scripts that print Unicode game titles, for example `py -3 -I -X utf8 scripts/pack-game.py pack ...`.
-- Use UTF-8 without a BOM, LF line endings, a final newline and no trailing whitespace. Indent by four spaces by default and two spaces in Markdown, JSON, YAML, TSV and TOML. Use tabs in `Makefile`. On Windows, `core.autocrlf=true` can leave new files or files saved by an editor with CRLF line endings. Follow `eol=lf` in `.gitattributes` and the rules in `.editorconfig`, and check the bytes on disk.
+- Use UTF-8 without a BOM, LF line endings, a final newline and no trailing whitespace. Indent by four spaces by default and two spaces in Markdown, JSON, YAML, TSV and TOML. End files with one LF and no trailing blank lines. Use tabs in `Makefile`. On Windows, `core.autocrlf=true` can leave new files or files saved by an editor with CRLF line endings. Follow `eol=lf` in `.gitattributes` and the rules in `.editorconfig`, and check the bytes on disk.
 - During setup, run `git config core.hooksPath .githooks` so `.githooks/pre-commit` runs the public-tree check.
 - Keep large dumps, output packages and large intermediate files outside the repository. Set `O2N_OUTPUT` for package output and `O2N_WORK` for shader work. Builds that write to fixed locations such as `build/`, `app/build/` or `external/` can run in a separate checkout. In WSL2, keep large files and work directories on the Linux file system to reduce cross-drive I/O.
 
@@ -86,6 +86,12 @@ If the toolchain or hardware is unavailable, report the blocked commands, the re
 
 ## Engineering invariants
 
+- **SD swap and logging.** Keep the demand queue ahead of prefetch. Flush
+  dirty slots before reading them and during shutdown. Keep the log
+  session alive through file close. Fire Emblem and Persona 3 Reload
+  opt in to `gpu_cold = on` and `memory_pack_burst = auto`. Preserve
+  urgent reclaim for failed maps and rapid drops in free memory.
+
 - **Large modules (v0.1.4.1).** Keep the launcher heap at 48 MiB and the NPDM system reservation at 24 MiB. Stream NSO input through 64 KiB and keep the decoded arena as LZ4 history. Test both ends of each text span against its assigned executable area, including return branches. Keep hooks, alias cleanup, RX permissions and hidden ranges in sync with the layout.
 - **Profile checks.** Exercise FXAA 3.11 Console, 5-Tap Catmull-Rom, FSR 1 (EASU-only) and the 250/192/160/128 MiB Fire Emblem audio pools when editing presets. For Persona 3 Reload, cover Unreal archive extraction and the TXQ `.b` depth query in translator self-tests. Keep local key files outside the tree.
 - **Public tree.** Never commit keys, game code or data, game icons, logs, `.env`, `private/`, `data/`, `external/`, `games/*/local.ini`, `games/*/copied.json`, files larger than 4 MiB or machine-specific user paths. Game `title_id` values may appear only in `games/` and in unmodified upstream files under `third_party/`. See `scripts/check-public-tree.sh` for the checks. Keep hard-coded `title_id` values, fixed game addresses and game-specific parameters out of `src/runtime/` and `src/game/`.
@@ -97,7 +103,7 @@ If the toolchain or hardware is unavailable, report the blocked commands, the re
 - **Internationalization.** Keep the keys and format placeholders in the `en-US` and `zh-Hans` JSON files in sync for both UIs. Keep translation lookups and formatting in the C++ UI layer so `src/common/` remains portable C, free of Borealis and C++ internationalization dependencies. In desktop `zh-Hans` mode, try the system Simplified Chinese fonts first, then other CJK fonts and the Borealis fonts. On Switch, prefer the system Simplified Chinese fonts and their extensions in `zh-Hans` mode.
 - **Shaders.** When changing `tools/shaders/uam/o2n-uam.patch`, update the last entry in `tools/shaders/uam/changes.json` and its rules for which shaders are affected. Compare old and new compiler output with `o2n_uamcheck.py`. Keep the all-module cache invalidation for the Maxwell `ISCADD.PO` signed-product fix (`43e3240feb0a9a98`), since optimization can introduce the affected multiply. The runtime checks `shaders.fix.pack` first. When updating the main pack, verify that the old patch pack has been removed.
   - For every `shader_swap` or `shaders.fix.pack` optimization, provide a deterministic `prepare_shaders.py <glsl_dir> [--out <dir>]` with no copyrighted game GLSL. Generate replacements locally from the user's own translated dump. Keep generated files private. After translation, `o2n_shbuild.py` runs the script for unresolved replacements and writes to the work directory. Missing `@option` swaps warn and skip unless `--strict-swaps` is set. Missing unconditional swaps always fail.
-- **Attachmentless image stores.** Keep the patched deko3d null color target for draws without color or depth attachments. Preserve graphics image-store cache writeback before dependent work. The NVN boot checks cover array-layer stores and sampling, primitive IDs and the signed vertex remainder used by HBAO.
+- **Attachmentless image stores.** Keep the patched deko3d null color target for draws without color or depth attachments. Preserve graphics image-store cache writeback before dependent work. Use `dksh_edit` to classify possible Maxwell image and global stores at shader load. Reuse `copy_barrier` synchronization only when its completion and cache effects cover the next operation. The NVN boot checks cover array-layer stores and sampling, primitive IDs and the signed vertex remainder used by HBAO.
 - **Game profiles and caves.** Follow `docs/profile.md` when adding keys to `profile.ini`, `patches/*.ini` or an ignored `local.ini`. Put version-specific changes in `versions/<version>/`. After editing `asm/*.s`, regenerate the matching INI with `python3 -I scripts/o2n_cave.py <source.s>` and run `make check-cave`.
 - **Releases.** Before tagging a `v*` release, add the matching `## <version>` section to `CHANGELOG.md` and run `scripts/release-notes.sh v<version>`. Linux x86-64 releases target Ubuntu 22.04, with symbol version ceilings of glibc 2.35 and `GLIBCXX_3.4.30`. `o2n-uam` must never link against `jemalloc`. You can use `--allow-libs` for local packaging tests on newer distributions.
 
