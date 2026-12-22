@@ -161,6 +161,10 @@ void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
         cfg->texture_size_set = true;
         cfg->texture_size = gi->texture_size;
     }
+    if (!cfg->vibration_set) {
+        cfg->vibration_set = true;
+        cfg->vibration = gi->vibration < O2N_ARRAY_SIZE(k_vibration) ? gi->vibration : 0;
+    }
     if (!cfg->ram_compression_set) {
         cfg->ram_compression_set = true;
         cfg->ram_compression = gi->ram_compression;
@@ -860,6 +864,7 @@ static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
         } else if (strcmp(key, "vibration") == 0 &&
                    (i = lookup(val, k_vibration, O2N_ARRAY_SIZE(k_vibration))) >= 0) {
             cfg->vibration = (uint32_t)i;
+            cfg->vibration_set = true;
         } else if (strcmp(key, "ram_compression") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->ram_compression = i == 1;
             cfg->ram_compression_set = true;
@@ -1814,6 +1819,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->zram_pools = on == 1;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "vibration") == 0) {
+            int v = lookup(val, k_vibration, O2N_ARRAY_SIZE(k_vibration));
+            if (v >= 0) {
+                gi->vibration = (uint32_t)v;
+            } else if (!gi->vibration_bad_line) {
+                gi->vibration_bad_line = lineno;
             }
         } else if (strcmp(key, "ram_compression") == 0) {
             int on = lookup(val, k_onoff, 2);

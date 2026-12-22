@@ -4362,6 +4362,14 @@ static bool hid_command(O2nIpcCall *c, void *msg, size_t cap)
         c->local_kernel_rc = ok ? 0 : 0xd001;
         return true;
     }
+    /* Vibration off: the Nx commands (200, 201, 206) are native to a
+       Switch 1 hid, and the filter would zero them anyway. Forward
+       them instead of decoding the input pointers here, so a batch
+       the readability probe cannot see never becomes a local 0xd001
+       the game latches and reports with svcBreak. */
+    if (g_vib_mode == O2N_VIB_OFF) {
+        return false;
+    }
     unsigned cmd = o2n_vib_command(r->cmd, words, h0 >> 16, r->send_pid, r->domain);
     if (cmd && !r->num_copy && !r->num_move && !r->num_in_objects &&
         (h1 >> 31) == r->send_pid && r->payload_size >= (cmd == O2N_VIB_SINGLE ? 32u : 8u)) {
