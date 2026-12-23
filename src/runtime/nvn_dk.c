@@ -134,6 +134,7 @@ static inline bool copy_indirect_consumer(uint32_t op)
 #include "o2n/clearskip.h"
 #include "o2n/diagfile.h"
 #include "o2n/romfs_io.h"
+#include "o2n/samples_shown.h"
 #include "romfs_ahead.h"
 #include "o2n/slab.h"
 #include "o2n/slotmap.h"
@@ -368,6 +369,9 @@ static uint64_t g_arena_phys;
 /* emulator_compat (o2n/config.h, set at boot): off on a Switch, where the
    heap and the shaders stay as they are. */
 static bool g_emulator;
+/* emulator_compat: the last count a samples-passed report wrote
+   (o2n/samples_shown.h). Service thread. */
+static uint64_t g_samples_shown;
 
 static uint64_t arena_phys_range(void)
 {
@@ -26841,7 +26845,16 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
         } else if (r->stage < 17) {
             wlog_buf(q, W_REPORT, r->addr, 16);
-            dkCmdBufReportCounter(cb, (DkCounter)map[r->stage], r->addr);
+            if (g_emulator && r->stage == TS_TYPE_SAMPLES) {
+                /* emulator_compat: a count that says "in view", then a
+                   timestamp (o2n/samples_shown.h), instead of a count the
+                   emulator writes late or drops. */
+                const uint64_t w[2] = {o2n_samples_shown_next(&g_samples_shown),
+                                       armGetSystemTick()};
+                dkCmdBufPushData(cb, r->addr, w, sizeof w);
+            } else {
+                dkCmdBufReportCounter(cb, (DkCounter)map[r->stage], r->addr);
+            }
             rs->pending_queries &= ~(1u << r->stage);
             ts_note(q, r->addr, r->stage);
         } else {

@@ -183,6 +183,12 @@ memory, at a free binding, so that a recompiler which traces an address to
 a constant bank binds the buffer it points at. Without lazy memory, which an
 emulator may not support, the runtime also keeps a range at the top of the
 alias region for its GPU arena and video memory and hides it from the game.
+The runtime does not read the GPU driver's memory status (nvdrv GetStatus),
+which an emulator may not fill in. A samples-passed counter report writes a
+count that says "in view", each one larger than the one before, instead of
+the GPU's count: Eden on Qualcomm, ARM and Turnip drivers writes these
+counts late or drops them, and objects in view then flash. No object is then
+culled by an occlusion query.
 The default is `off`. Leave it off on a Switch.
 
 `tiled-uploads.txt` lists compute shaders using the raw copy-batch ABI.
