@@ -29,6 +29,7 @@
 #include "o2n/nvn_fmt.h"
 #include "o2n/nvn_pack.h"
 #include "o2n/nvn_vmap.h"
+#include "o2n/selftest_device.h"
 
 /* Service thread, once per device. The two 64 KiB image slots are disjoint
    even for depth mappings. Both CE transfers run in separate submissions
@@ -3039,7 +3040,9 @@ out:
     return ok;
 }
 
-static bool run(uint32_t *pixel, bool layers_only)
+/* cached: O2N_SELFTEST_DEVICE_NONE for the full test; for a cached pass,
+   what o2n_selftest_cached_device asks for (o2n/selftest_device.h). */
+static bool run(uint32_t *pixel, int cached)
 {
     FN(nvnDeviceBuilderSetDefaults, void, void *);
     FN(nvnDeviceInitialize, bool, void *, const void *);
@@ -3093,15 +3096,18 @@ static bool run(uint32_t *pixel, bool layers_only)
          have_tex = false, have_cmd = false;
     uint8_t *mem = NULL;
     void *ctl = NULL;
-    if (layers_only) {
+    if (cached != O2N_SELFTEST_DEVICE_NONE) {
         nvnDeviceBuilderSetDefaults(&devb);
         if ((have_dev = nvnDeviceInitialize(&dev, &devb))) {
             /* DeviceInitialize alone is lazy. No pool creates the device
-               on this path, so create it explicitly before the probes. */
+               on this path, so create it explicitly: for the probes, and
+               for the checks made once on the first device. */
             NvnCall dc = {.op = NC_DEVICE, .a = {g_nvn.origin, g_nvn.depth}};
-            NvnCall bc = {.op = NC_GPU_BENCH, .a = {1}};
-            ok = !o2n_gfx_run(o2n_nvn_service, &dc, NVN_RPC_MS) && !dc.result &&
-                 !o2n_gfx_run(o2n_nvn_service, &bc, CSTEST_RPC_MS) && !bc.result;
+            ok = !o2n_gfx_run(o2n_nvn_service, &dc, NVN_RPC_MS) && !dc.result;
+            if (ok && cached == O2N_SELFTEST_DEVICE_LAYERS) {
+                NvnCall bc = {.op = NC_GPU_BENCH, .a = {1}};
+                ok = !o2n_gfx_run(o2n_nvn_service, &bc, CSTEST_RPC_MS) && !bc.result;
+            }
         }
         goto out;
     }
@@ -3630,16 +3636,22 @@ void o2n_nvn_selftest(const char *build_id, bool cache)
     cache = cache && strlen(build_id) == 40 && n > 0 && (size_t)n + VERDICTS < sizeof(key);
     uint32_t pixel = 0;
     if (cache && !g_o2n_gfx.diagnostics && !o2n_nvn_passthrough_test() && restore_stamp(key, n)) {
-        /* nvn_bench owns private per-process state for the fold. */
-        if (o2n_nvn_gs_fold_wanted() && !run(&pixel, true)) {
-            O2N_ERR("NVN self-test: layer probes unavailable");
+        /* nvn_bench owns private per-process state for the fold. With
+           emulator_compat, a device of its own either way: the game's is
+           then not the first (o2n/selftest_device.h). */
+        int device = o2n_selftest_cached_device(o2n_nvn_gs_fold_wanted(),
+                                                o2n_nvn_emulator_compat());
+        if (device != O2N_SELFTEST_DEVICE_NONE && !run(&pixel, device)) {
+            O2N_ERR("NVN self-test: %s", device == O2N_SELFTEST_DEVICE_LAYERS
+                                             ? "layer probes unavailable"
+                                             : "the device of a cached pass was not made");
         }
         O2N_INFO("NVN self-test: cached pass for build %s, skipping", build_id);
         return;
     }
     remove(STAMP_PATH);
     u64 t0 = armGetSystemTick();
-    bool ok = run(&pixel, false);
+    bool ok = run(&pixel, O2N_SELFTEST_DEVICE_NONE);
     O2N_INFO("NVN self-test: %s (%lu ms)",
              ok ? "PASSED: record -> deko3d replay -> GPU clear -> sync -> CPU read back"
                 : "FAILED (see above)",

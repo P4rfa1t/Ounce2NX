@@ -188,7 +188,10 @@ which an emulator may not fill in. A samples-passed counter report writes a
 count that says "in view", each one larger than the one before, instead of
 the GPU's count: Eden on Qualcomm, ARM and Turnip drivers writes these
 counts late or drops them, and objects in view then flash. No object is then
-culled by an occlusion query.
+culled by an occlusion query. A cached boot GPU test (`selftest_cache`)
+still opens and closes a graphics device of its own, as a full test does:
+on Eden with a Qualcomm driver, a game whose device was the first of the
+process lost it some seconds into its first frames.
 The default is `off`. Leave it off on a Switch.
 
 `tiled-uploads.txt` lists compute shaders using the raw copy-batch ABI.
@@ -294,8 +297,9 @@ the GPU and timing keys:
   saves its capability results in `sdmc:/switch/ounce2nx/selftest-ok.txt`.
   The full runtime build ID, firmware, output and scaling settings must
   match. Diagnostics and explicit passthrough tests always run. Geometry
-  folding still runs its layer probes. Set this to `off` in either
-  `settings.ini` or the profile to force a fresh test.
+  folding still runs its layer probes, and with `emulator_compat = on` a
+  cached test still opens and closes a graphics device. Set this to `off`
+  in either `settings.ini` or the profile to force a fresh test.
 - `docked_as_handheld = on|off` defaults to `off`. Enabling it in either
   file gives the game handheld operation mode and normal performance mode
   through appletOE. The runtime still uses the real mode for output and
