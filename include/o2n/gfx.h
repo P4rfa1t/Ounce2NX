@@ -204,6 +204,10 @@ void o2n_nvn_set_pool_share_kib(uint32_t kib);
 void o2n_nvn_set_tex_bind_convert(bool on);
 void o2n_nvn_set_push_buffer_rows(bool on);
 void o2n_nvn_set_bc5_block_views(bool on);
+/* emulator_compat (o2n/config.h): the shader edits and the GPU arena
+   without lazy memory that emulators need. Off on a Switch. */
+void o2n_nvn_set_emulator_compat(bool on);
+bool o2n_nvn_emulator_compat(void);
 /* The game's folder on the card (for the shader pack); boot, before entry. */
 void o2n_nvn_set_game_dir(const char *dir);
 /* Launcher thread, once per run after selecting the log directory and at stop. */

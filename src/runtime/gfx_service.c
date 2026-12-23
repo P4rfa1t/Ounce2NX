@@ -643,6 +643,9 @@ static void drop_kept(void)
     }
 }
 
+/* o2n_nv_status with emulator_compat: not read (see there). */
+#define NV_STATUS_UNREPORTED MAKERESULT(Module_Libnx, LibnxError_NotFound)
+
 uint32_t o2n_nv_status(uint32_t sizes[4], uint32_t *nv_error)
 {
     /* As the Switch 1 SDK reads it: 0x20 bytes of status, of which
@@ -653,8 +656,13 @@ uint32_t o2n_nv_status(uint32_t sizes[4], uint32_t *nv_error)
         uint32_t error;
     } out = {0};
     Service *s = nvGetServiceSession();
-    Result rc = s && serviceIsActive(s) ? serviceDispatchOut(s, 6, out)
-                                        : MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    /* emulator_compat: an emulator's nvdrv answers GetStatus with the result
+       and one word (Eden), so the status words would be whatever the IPC
+       buffer held. No reading then, as when GetStatus fails: nothing is
+       refused or stopped for it. */
+    Result rc = o2n_nvn_emulator_compat() ? NV_STATUS_UNREPORTED
+                : s && serviceIsActive(s) ? serviceDispatchOut(s, 6, out)
+                                          : MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
     for (int i = 0; i < 4; i++) {
         sizes[i] = R_SUCCEEDED(rc) ? out.sizes[i] : 0;
     }
@@ -845,6 +853,11 @@ void o2n_nv_status_text(char *buf, size_t cap)
 {
     uint32_t sz[4], err;
     uint32_t rc = o2n_nv_status(sz, &err);
+    if (rc == NV_STATUS_UNREPORTED) {
+        snprintf(buf, cap, "%u MiB, GetStatus not read (emulator_compat)",
+                 __nx_nv_transfermem_size >> 20);
+        return;
+    }
     if (rc) {
         snprintf(buf, cap, "nvdrv GetStatus failed: 0x%x", rc);
         return;

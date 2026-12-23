@@ -16,3 +16,19 @@ static inline uint64_t o2n_alias_extra(uint64_t size, uint64_t visible, uint64_t
     uint64_t normal = extra < size ? size - extra : 0;
     return visible > normal ? visible - normal : 0;
 }
+
+/* Without lazy memory: the start of the range at the top of the alias region
+ * [alias, alias + size) that the runtime keeps for its own svcMapPhysicalMemory
+ * mappings (its GPU arena and video memory), `keep` bytes ending at the
+ * region's end rounded down to `step` (a power of two). The alias region the
+ * game sees then ends at the returned start (gate.c). 0 when there is no
+ * region, keep is 0, or the range would take more than half the region. */
+static inline uint64_t o2n_alias_keep_start(uint64_t alias, uint64_t size, uint64_t step,
+                                            uint64_t keep)
+{
+    uint64_t end = (alias + size) & ~(step - 1);
+    if (!size || !keep || end <= alias || end - alias < 2 * keep) {
+        return 0;
+    }
+    return end - keep;
+}

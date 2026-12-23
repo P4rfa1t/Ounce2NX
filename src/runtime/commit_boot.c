@@ -313,6 +313,41 @@ static uint64_t reserve_side(uint64_t base, uint64_t alias, uint64_t size)
     return sv ? side : 0;
 }
 
+bool o2n_commit_keep_top(void)
+{
+    uint64_t alias = info(InfoType_AliasRegionAddress);
+    uint64_t alias_size = info(InfoType_AliasRegionSize);
+    if (!info(InfoType_SystemResourceSizeTotal)) {
+        O2N_ERR("kept range: the title has no system resource, which svcMapPhysicalMemory "
+                "needs; no video memory or GPU arena without lazy memory");
+        return false;
+    }
+    uint64_t start = o2n_alias_keep_start(alias, alias_size, O2N_KEEP_STEP, O2N_KEEP_SIZE);
+    uint64_t end = start + O2N_KEEP_SIZE;
+    MemoryInfo mi;
+    if (!start || !query(start, &mi) || mi.type != MemType_Unmapped || mi.addr + mi.size < end) {
+        O2N_ERR("kept range: %lu MiB at the top of the alias region 0x%lx+0x%lx is not free; no "
+                "video memory or GPU arena without lazy memory",
+                (unsigned long)(O2N_KEEP_SIZE >> 20), (unsigned long)alias,
+                (unsigned long)alias_size);
+        return false;
+    }
+    /* Keep libnx's own address-space allocator out of it too: its unmapped
+       part looks free to it. */
+    virtmemLock();
+    VirtmemReservation *rv = virtmemAddReservation((void *)(uintptr_t)start, O2N_KEEP_SIZE);
+    virtmemUnlock();
+    if (!rv || !o2n_video_mem_init(start)) {
+        O2N_ERR("kept range: reservation or video memory set-up failed");
+        return false;
+    }
+    g_o2n_gate.alias_keep = start;
+    O2N_INFO("kept range: no lazy memory; [0x%lx, 0x%lx) of the alias region is the runtime's "
+             "(video memory, then the GPU arena), hidden from the game",
+             (unsigned long)start, (unsigned long)end);
+    return true;
+}
+
 bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
 {
     if (aliased) {

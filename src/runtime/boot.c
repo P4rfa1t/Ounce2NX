@@ -1983,7 +1983,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_ERR("Other settings: memory_reserve_mib 0..256, memory_oom_wait 0..120 seconds, "
                 "gpu_pool_share_kib 0 or power of two 128..4096");
         O2N_ERR("On/off settings: audio_output_stream, movie_h264_scale_1080p, gpu_cold, "
-                "memory_pack_early, tex_bind_convert, push_buffer_rows, bc5_block_views");
+                "memory_pack_early, tex_bind_convert, push_buffer_rows, bc5_block_views, "
+                "emulator_compat");
         FAIL("%s line %u: line too long (max 639 bytes) or invalid setting. "
              "SD reads support memory_pack_card_read = blob and memory_pack_card_readahead = 0 only",
              O2N_GAME_INFO_NAME, gi->resilience_bad_line);
@@ -2132,6 +2133,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_nvn_set_tex_bind_convert(gi->tex_bind_convert);
     o2n_nvn_set_push_buffer_rows(gi->push_buffer_rows);
     o2n_nvn_set_bc5_block_views(gi->bc5_block_views);
+    o2n_nvn_set_emulator_compat(gi->emulator_compat);
+    if (gi->emulator_compat) {
+        O2N_INFO("emulator_compat = on: shaders and memory as emulators take them");
+    }
     o2n_reclaim_set_reserve_mib(gi->memory_reserve_mib);
     o2n_reclaim_pack_setup(gi->memory_pack_early, gi->memory_pack_burst);
     o2n_reclaim_card_setup(path, gi->memory_pack_card_mib, gi->memory_pack_card_below,
@@ -3494,6 +3499,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             if (o2n_lzram_requested()) {
                 O2N_ERR("ram_compression: fallback, no lazy memory");
             }
+            if (gi->emulator_compat) {
+                o2n_commit_keep_top();
+            }
         } else if (!o2n_reclaim_own() || !o2n_zram_boot()) {
             FAIL("%s", o2n_reclaim_boot_status());
         } else if (!o2n_commit_wait_boot(gi->memory_oom_wait_s)) {
@@ -3501,6 +3509,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
     } else {
         O2N_INFO("memory = real: the game gets the real heap");
+        if (gi->emulator_compat) {
+            o2n_commit_keep_top();
+        }
     }
     o2n_logfile_pump();
 

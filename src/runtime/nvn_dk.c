@@ -242,6 +242,8 @@ static inline void replay_barrier(DkCmdBuf cb, DkBarrier barrier, uint32_t inv)
    steps (heap memory is committed: a large step is memory the game cannot
    have). */
 #define GPU_ARENA_MAX (512ull << 20)
+_Static_assert(GPU_ARENA_MAX == O2N_KEEP_GPU && GPU_ARENA_STEP == O2N_KEEP_STEP,
+               "the GPU arena fills the kept range above video memory");
 #define BIG_ALLOC (256u << 10)
 /* GPU local memory ("scratch") per warp that each queue reserves. A shader's
    module states what it needs (per_warp_scratch_sz: local memory per thread
@@ -354,30 +356,126 @@ static void gpu_error_poll(NvnQueueHost *q);
 static bool g_gpu_err_logged[NVN_MAX_QUEUES];
 static uint64_t g_gpu_err_submit[NVN_MAX_QUEUES], g_gpu_err_recs[NVN_MAX_QUEUES][2];
 
+/* Without lazy memory (memory = real, or lazy memory's self-test failed, as
+   on an emulator that does not hand memory faults back to the process) the
+   game's heap is the real heap, and the game owns its end: the arena cannot
+   be the heap's end there. It is physical memory mapped into a range of the
+   alias region instead (svcMapPhysicalMemory, as the big-scratch queue
+   memory below), grown and trimmed at its top in the same steps. The range
+   is chosen once, at the arena's first growth; 0 = the arena is the heap's
+   end. */
+static uint64_t g_arena_phys;
+/* emulator_compat (o2n/config.h, set at boot): off on a Switch, where the
+   heap and the shaders stay as they are. */
+static bool g_emulator;
+
+static uint64_t arena_phys_range(void)
+{
+    if (g_arena_phys) {
+        return g_arena_phys;
+    }
+    uint64_t alias = 0, alias_size = 0, sr_total = 0;
+    if (R_FAILED(svcGetInfo(&alias, InfoType_AliasRegionAddress, CUR_PROCESS_HANDLE, 0)) ||
+        R_FAILED(svcGetInfo(&alias_size, InfoType_AliasRegionSize, CUR_PROCESS_HANDLE, 0)) ||
+        R_FAILED(svcGetInfo(&sr_total, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE,
+                            0))) {
+        O2N_ERR("NVN: GPU arena: the alias region is unknown; no arena without lazy memory");
+        return 0;
+    }
+    if (!sr_total) {
+        O2N_ERR("NVN: GPU arena: the title has no system resource, which svcMapPhysicalMemory "
+                "needs; no arena without lazy memory");
+        return 0;
+    }
+    /* The top of the range the runtime keeps there (o2n_commit_keep_top),
+       above its video memory; the game does not see it. */
+    if (g_o2n_gate.alias_keep) {
+        g_arena_phys = g_o2n_gate.alias_keep + O2N_VIDEO_SIDE_SIZE;
+        O2N_INFO("NVN: GPU arena: no lazy memory; the arena is physical memory mapped in "
+                 "[0x%lx, 0x%lx) of the runtime's kept range",
+                 (unsigned long)g_arena_phys, (unsigned long)(g_arena_phys + GPU_ARENA_MAX));
+        return g_arena_phys;
+    }
+    /* The top of the alias region, where lazy memory would have put the
+       game's heap: nothing else maps there without it. */
+    uint64_t end = (alias + alias_size) & ~(GPU_ARENA_STEP - 1);
+    uint64_t base = end - GPU_ARENA_MAX;
+    MemoryInfo mi;
+    u32 pi;
+    if (alias_size < 2 * GPU_ARENA_MAX || base < alias ||
+        R_FAILED(svcQueryMemory(&mi, &pi, base)) || mi.type != MemType_Unmapped ||
+        mi.addr + mi.size < end) {
+        O2N_ERR("NVN: GPU arena: [0x%lx, 0x%lx) in the alias region is not free; no arena "
+                "without lazy memory",
+                (unsigned long)base, (unsigned long)end);
+        return 0;
+    }
+    /* Keep libnx's own address-space allocator out of the range: its
+       unmapped part looks free to it. */
+    virtmemLock();
+    VirtmemReservation *rv = virtmemAddReservation((void *)(uintptr_t)base, GPU_ARENA_MAX);
+    virtmemUnlock();
+    if (!rv) {
+        O2N_ERR("NVN: GPU arena: libnx virtmem reservation failed; no arena without lazy "
+                "memory");
+        return 0;
+    }
+    O2N_INFO("NVN: GPU arena: no lazy memory; the arena is physical memory mapped in "
+             "[0x%lx, 0x%lx) of the alias region",
+             (unsigned long)base, (unsigned long)end);
+    g_arena_phys = base;
+    return base;
+}
+
 static bool arena_grow(size_t need)
 {
-    if (!__atomic_load_n(&g_o2n_gate.lazy, __ATOMIC_ACQUIRE)) {
-        return false; /* the game owns the heap's end */
+    /* The backing is chosen at the arena's first growth and kept. */
+    uint64_t phys = g_arena_phys;
+    if (!g_arena_up && !__atomic_load_n(&g_o2n_gate.lazy, __ATOMIC_ACQUIRE)) {
+        if (!g_emulator) {
+            return false; /* the game owns the heap's end */
+        }
+        phys = arena_phys_range();
+        if (!phys) {
+            return false;
+        }
     }
     uint64_t add = need > GPU_ARENA_STEP ? (need + GPU_ARENA_STEP - 1) & ~(GPU_ARENA_STEP - 1)
                                          : GPU_ARENA_STEP;
     if (g_arena_size + add > GPU_ARENA_MAX) {
         return false;
     }
-    void *base = NULL;
-    Result rc = svcSetHeapSize(&base, g_o2n_gate.heap_reserve + g_arena_size + add);
-    if (R_FAILED(rc)) {
-        O2N_ERR("NVN: GPU arena: SetHeapSize(0x%lx) failed: 0x%x",
-                (unsigned long)(g_o2n_gate.heap_reserve + g_arena_size + add), rc);
-        return false;
+    uint8_t *start;
+    if (phys) {
+        uint32_t rc = o2n_commit_svc_map(phys + g_arena_size, add);
+        if (rc) {
+            O2N_ERR("NVN: GPU arena: svcMapPhysicalMemory(0x%lx, 0x%lx) failed: 0x%x",
+                    (unsigned long)(phys + g_arena_size), (unsigned long)add, rc);
+            return false;
+        }
+        start = (uint8_t *)(uintptr_t)phys;
+    } else {
+        void *base = NULL;
+        Result rc = svcSetHeapSize(&base, g_o2n_gate.heap_reserve + g_arena_size + add);
+        if (R_FAILED(rc)) {
+            O2N_ERR("NVN: GPU arena: SetHeapSize(0x%lx) failed: 0x%x",
+                    (unsigned long)(g_o2n_gate.heap_reserve + g_arena_size + add), rc);
+            return false;
+        }
+        start = (uint8_t *)base + g_o2n_gate.heap_reserve;
     }
-    uint8_t *start = (uint8_t *)base + g_o2n_gate.heap_reserve;
     if (!g_arena_up) {
         if (!o2n_slab_init(&g_arena, start, add)) {
+            if (phys) {
+                o2n_commit_svc_unmap(phys, add);
+            }
             return false;
         }
         __atomic_store_n(&g_arena_up, true, __ATOMIC_RELEASE);
     } else if (!o2n_slab_grow(&g_arena, g_arena_size + add)) {
+        if (phys) {
+            o2n_commit_svc_unmap(phys + g_arena_size, add);
+        }
         return false;
     }
     g_arena_size += add;
@@ -432,7 +530,17 @@ static void arena_trim(bool after_video)
     o2n_spin_lock(&g_arena_lock);
     uint64_t was = g_arena_size;
     size_t keep = o2n_slab_trim(&g_arena, GPU_ARENA_STEP);
-    if (keep < was) {
+    if (keep < was && g_arena_phys) {
+        uint32_t rc = o2n_commit_svc_unmap(g_arena_phys + keep, was - keep);
+        if (rc) {
+            o2n_slab_grow(&g_arena, was);
+            O2N_ERR("NVN: GPU arena: svcUnmapPhysicalMemory(0x%lx, 0x%lx) to give back its end "
+                    "failed: 0x%x",
+                    (unsigned long)(g_arena_phys + keep), (unsigned long)(was - keep), rc);
+        } else {
+            g_arena_size = keep;
+        }
+    } else if (keep < was) {
         void *base = NULL;
         Result rc = svcSetHeapSize(&base, g_o2n_gate.heap_reserve + keep);
         if (R_FAILED(rc)) {
@@ -2192,6 +2300,103 @@ static uint64_t swap_key(uint64_t key)
    without their depth output, set at boot before the game makes a device. */
 static uint64_t g_depth_off[O2N_SHADER_DEPTH_OFF_MAX];
 static uint32_t g_ndepth_off, g_depth_off_done;
+static uint32_t g_branch_returns_done;
+static uint32_t g_cache_hints_done;
+
+/* Switch 2 compute shaders read their uniform buffers through global memory:
+   a storage pair (nvn_pack.h O2N_PACK_SBUF_FROM_UBO) whose address uam loads
+   from the storage descriptor, and, as deko3d binds only uniform bindings
+   below O2N_DK_COMPUTE_CBUF_BINDINGS of a compute job as constant banks,
+   game buffers at bindings 6 and 7, whose address it loads from deko3d's
+   table in bank 0 (o2n/dksh_edit.h). Each 32-bit read at a fixed offset
+   becomes a constant bank read of the same buffer, at a binding that reads
+   it already or a free one (a pair added; o2n_compute_cbuf_binding,
+   o2n_dksh_ubo_loads), for the buffers whose words it uses as addresses
+   (o2n_dksh_ubo_pointer_uses), most uses first. The values are the same. A buffer address the shader
+   loads there is then one Eden's recompiler traces to a constant bank and
+   binds as a storage buffer; loaded through global memory, Eden traced the
+   access through it to the uniform buffer itself and dropped the store as
+   out of that buffer's bounds (in an Unreal Engine 4 game, the scene's
+   per-object data, written by such a shader, stayed zero and no static
+   mesh was drawn). Buffers past the free bindings stay as they are. Only
+   with emulator_compat. */
+static uint32_t g_ubo_cbuf_shaders, g_ubo_cbuf_loads;
+
+static void compute_ubo_cbufs(NvnShader *s, const uint8_t *ctl, uint32_t ctl_size,
+                              uint8_t *code, uint32_t code_size)
+{
+    struct UboWant {
+        uint32_t desc, bank, uses;
+    } want[32];
+    uint32_t nwant = 0;
+    for (uint32_t k = 0; k < s->nsbuf; k++) {
+        uint32_t slot = s->sbuf[k].slot, sb = s->sbuf[k].binding;
+        if (slot != O2N_SBUF_NONE && (slot & ~15u) == O2N_PACK_SBUF_FROM_UBO &&
+            sb < DK_NUM_STORAGE_BUFS) {
+            want[nwant].desc = O2N_DK_SBUF_DESC(sb);
+            want[nwant++].bank = O2N_PACK_CBUF_GAME + (slot & 15u);
+        }
+    }
+    for (uint32_t i = 0; i < s->ncbuf && nwant < 32; i++) {
+        uint32_t b = s->cbuf[i].binding, bank = s->cbuf[i].slot;
+        if (b >= O2N_DK_COMPUTE_CBUF_BINDINGS && b < DK_NUM_UNIFORM_BUFS &&
+            (bank == O2N_PACK_CBUF_OWN || (bank >= O2N_PACK_CBUF_GAME &&
+                                           bank < O2N_PACK_CBUF_GAME + 16u))) {
+            want[nwant].desc = O2N_DK_COMPUTE_UBO_ADDR(b);
+            want[nwant++].bank = bank;
+        }
+    }
+    /* Only buffers whose words the program uses as addresses, most uses
+       first: the free bindings are few. */
+    uint32_t keep = 0;
+    for (uint32_t w = 0; w < nwant; w++) {
+        struct UboWant it = want[w];
+        it.uses = o2n_dksh_ubo_pointer_uses(ctl, ctl_size, code, code_size, it.desc);
+        if (it.uses) {
+            uint32_t i = keep++;
+            for (; i && want[i - 1].uses < it.uses; i--) {
+                want[i] = want[i - 1];
+            }
+            want[i] = it;
+        }
+    }
+    nwant = keep;
+    uint32_t done = 0;
+    for (uint32_t w = 0; w < nwant; w++) {
+        uint8_t pairs[32];
+        for (uint32_t i = 0; i < s->ncbuf; i++) {
+            pairs[2 * i] = s->cbuf[i].binding;
+            pairs[2 * i + 1] = s->cbuf[i].slot;
+        }
+        bool add;
+        uint32_t binding = o2n_compute_cbuf_binding(pairs, s->ncbuf, want[w].bank, &add);
+        if (!binding || (add && s->ncbuf >= 16)) {
+            continue;
+        }
+        uint32_t n = o2n_dksh_ubo_loads(ctl, ctl_size, code, code_size, want[w].desc,
+                                        O2N_DK_CBUF_BANK(binding));
+        if (!n) {
+            continue;
+        }
+        if (add) {
+            s->cbuf[s->ncbuf++] = (NvnBind){(uint8_t)binding, (uint8_t)want[w].bank};
+        }
+        done += n;
+        if (g_ubo_cbuf_shaders < 4) {
+            O2N_INFO("NVN: compute shader %016lx: %u reads of the uniform buffer at bank 0 "
+                     "+0x%x (pack bank %u) read constant bank %u (binding %u%s)",
+                     (unsigned long)s->key, n, want[w].desc, want[w].bank,
+                     O2N_DK_CBUF_BANK(binding), binding, add ? ", added" : "");
+        }
+    }
+    if (done) {
+        g_ubo_cbuf_loads += done;
+        if (++g_ubo_cbuf_shaders <= 4 || !(g_ubo_cbuf_shaders & (g_ubo_cbuf_shaders - 1))) {
+            O2N_INFO("NVN: %u compute shaders read %u words of their uniform buffers from "
+                     "constant banks", g_ubo_cbuf_shaders, g_ubo_cbuf_loads);
+        }
+    }
+}
 
 void o2n_nvn_set_shader_depth_off(const uint64_t *keys, uint32_t n)
 {
@@ -3528,6 +3733,33 @@ static NvnShader *load_shader(uint64_t key)
                      g_depth_off_done == 8 ? "; later ones are not logged" : "");
         }
     }
+    /* emulator_compat: forms of the same program that emulators' shader
+       recompilers take. */
+    if (g_emulator) {
+        /* uam's early returns from main (PRET, then RET) as branches to the
+           epilogue: Eden's shader recompiler has no PRET, and a graphics
+           pipeline with one aborts it. The GPU runs either the same. */
+        if (o2n_dksh_branch_returns(buf + hdr, dh->control_size, buf + hdr + dh->control_size,
+                                    dh->code_size) &&
+            ++g_branch_returns_done <= 4) {
+            O2N_INFO("NVN: shader %016lx: its early returns are branches to its end (no PRET)%s",
+                     (unsigned long)key,
+                     g_branch_returns_done == 4 ? "; later ones are not logged" : "");
+        }
+        /* Surface loads and stores with cache hints Eden's recompiler refuses
+           (.CV / .WT, most of uam's compute shaders): .CG, L2 only. */
+        /* Barriers with the zero register where Eden takes only immediates
+           (uam's BAR.SYNC RZ, RZ in about 550 compute shaders): the same 0. */
+        o2n_dksh_barrier_zero(buf + hdr, dh->control_size, buf + hdr + dh->control_size,
+                              dh->code_size);
+        if (o2n_dksh_cache_hints(buf + hdr, dh->control_size, buf + hdr + dh->control_size,
+                                 dh->code_size) &&
+            ++g_cache_hints_done <= 4) {
+            O2N_INFO("NVN: shader %016lx: its surface loads and stores cache at L2 only (.CG)%s",
+                     (unsigned long)key,
+                     g_cache_hints_done == 4 ? "; later ones are not logged" : "");
+        }
+    }
     NvnShader *s = calloc(1, sizeof(*s) + pe->nc2tex * sizeof(NvnC2Tex));
     DkMemBlock mb;
     uint32_t off;
@@ -3536,43 +3768,7 @@ static NvnShader *load_shader(uint64_t key)
         free(buf);
         return NULL;
     }
-    uint8_t *cpu = mb ? dkMemBlockGetCpuAddr(mb) : NULL;
-    if (!cpu || off > dkMemBlockGetSize(mb) || dh->code_size > dkMemBlockGetSize(mb) - off) {
-        free(s);
-        free(buf);
-        return NULL;
-    }
-    memcpy(cpu + off, buf + hdr + dh->control_size, dh->code_size);
-    DkShaderMaker sm;
-    dkShaderMakerDefaults(&sm, mb, off);
-    sm.control = buf + hdr;
-    uint32_t err0 = g_dk_errors;
-    dkShaderInitialize(&s->shader, &sm);
-    if (g_dk_errors != err0 || !dkShaderIsValid(&s->shader)) {
-        O2N_ERR("NVN: shader %016lx: deko3d refused it", (unsigned long)key);
-        free(s);
-        free(buf);
-        return NULL;
-    }
-    s->dk_stage = pe->dk_stage;
-    s->scratch = scratch;
     s->key = key;
-    s->gfx_stores = s->dk_stage < DkStage_MaxGraphics &&
-                    o2n_dksh_graphics_may_store(buf + hdr, entry_size - hdr);
-    s->gs_pt = pe->dk_stage == DkStage_Geometry && (pe->flags & O2N_PACK_GS_PASSTHROUGH);
-    sh_attrs(s, buf + hdr, dh);
-    s->fold = s->gs_pt && g_gsf_n ? o2n_gsfold_find(g_gsf, g_gsf_n, key) : NULL;
-    if (pe->dk_stage == DkStage_Compute && scratch > g_cs_scratch_max) {
-        g_cs_scratch_max = scratch;
-    }
-    if (pe->dk_stage != DkStage_Compute && scratch > g_gfx_scratch_max) {
-        g_gfx_scratch_max = scratch;
-        if (scratch >= GFX_SCRATCH_NOTE) {
-            O2N_INFO("NVN: shader %016lx (stage %u) needs 0x%x bytes of scratch per warp, the "
-                     "most of any graphics shader loaded so far (the first queue has 0x%x)",
-                     (unsigned long)key, pe->dk_stage, scratch, g_queue_scratch);
-        }
-    }
     const uint8_t *b = pe->bind;
     s->ncbuf = pe->ncbuf;
     s->ntex = pe->ntex;
@@ -3610,6 +3806,46 @@ static NvnShader *load_shader(uint64_t key)
         s->ubo_slots |= o2n_ubo_slot_bit(s->sbuf[i].slot, O2N_PACK_SBUF_FROM_UBO);
         s->raw_buffers |= s->sbuf[i].slot >= O2N_PACK_SBUF_POOLS &&
                           s->sbuf[i].slot <= O2N_PACK_SBUF_RAW2;
+    }
+    if (pe->dk_stage == DkStage_Compute && g_emulator) {
+        compute_ubo_cbufs(s, buf + hdr, dh->control_size, buf + hdr + dh->control_size,
+                          dh->code_size);
+    }
+    uint8_t *cpu = mb ? dkMemBlockGetCpuAddr(mb) : NULL;
+    if (!cpu || off > dkMemBlockGetSize(mb) || dh->code_size > dkMemBlockGetSize(mb) - off) {
+        free(s);
+        free(buf);
+        return NULL;
+    }
+    memcpy(cpu + off, buf + hdr + dh->control_size, dh->code_size);
+    DkShaderMaker sm;
+    dkShaderMakerDefaults(&sm, mb, off);
+    sm.control = buf + hdr;
+    uint32_t err0 = g_dk_errors;
+    dkShaderInitialize(&s->shader, &sm);
+    if (g_dk_errors != err0 || !dkShaderIsValid(&s->shader)) {
+        O2N_ERR("NVN: shader %016lx: deko3d refused it", (unsigned long)key);
+        free(s);
+        free(buf);
+        return NULL;
+    }
+    s->dk_stage = pe->dk_stage;
+    s->scratch = scratch;
+    s->gfx_stores = s->dk_stage < DkStage_MaxGraphics &&
+                    o2n_dksh_graphics_may_store(buf + hdr, entry_size - hdr);
+    s->gs_pt = pe->dk_stage == DkStage_Geometry && (pe->flags & O2N_PACK_GS_PASSTHROUGH);
+    sh_attrs(s, buf + hdr, dh);
+    s->fold = s->gs_pt && g_gsf_n ? o2n_gsfold_find(g_gsf, g_gsf_n, key) : NULL;
+    if (pe->dk_stage == DkStage_Compute && scratch > g_cs_scratch_max) {
+        g_cs_scratch_max = scratch;
+    }
+    if (pe->dk_stage != DkStage_Compute && scratch > g_gfx_scratch_max) {
+        g_gfx_scratch_max = scratch;
+        if (scratch >= GFX_SCRATCH_NOTE) {
+            O2N_INFO("NVN: shader %016lx (stage %u) needs 0x%x bytes of scratch per warp, the "
+                     "most of any graphics shader loaded so far (the first queue has 0x%x)",
+                     (unsigned long)key, pe->dk_stage, scratch, g_queue_scratch);
+        }
     }
     free(buf);
     g_shaders_loaded++;
@@ -12006,6 +12242,16 @@ static void dd_kept(uint32_t slot, const NvnTexHost *h);
 extern bool o2n_dk_bc_block_view(DkImage *dst, const DkImage *src);
 
 static bool g_bc5_block_views;
+
+void o2n_nvn_set_emulator_compat(bool on)
+{
+    g_emulator = on;
+}
+
+bool o2n_nvn_emulator_compat(void)
+{
+    return g_emulator;
+}
 
 void o2n_nvn_set_bc5_block_views(bool on)
 {

@@ -37,6 +37,7 @@
 #include <string.h>
 
 #include "nvn_priv.h"
+#include "o2n/dksh_edit.h"
 #include "o2n/gfx.h"
 #include "o2n/log.h"
 #include "o2n/upscale.h"
@@ -941,6 +942,12 @@ static bool up_setup(uint32_t mode, O2nAaMode aa)
     uint32_t e0 = o2n_nvn_dk_errors();
     for (uint32_t i = 0; i < SH_COUNT; i++) {
         memcpy(code + off[i], k_mods[i].data + ctl[i], csz[i]);
+        if (o2n_nvn_emulator_compat()) {
+            /* FXAA's and SMAA's early returns, as nvn_dk.c does for the pack. */
+            o2n_dksh_branch_returns(k_mods[i].data, ctl[i], code + off[i], csz[i]);
+            o2n_dksh_cache_hints(k_mods[i].data, ctl[i], code + off[i], csz[i]);
+            o2n_dksh_barrier_zero(k_mods[i].data, ctl[i], code + off[i], csz[i]);
+        }
         DkShaderMaker sm;
         dkShaderMakerDefaults(&sm, g_up.code, off[i]);
         sm.control = k_mods[i].data;

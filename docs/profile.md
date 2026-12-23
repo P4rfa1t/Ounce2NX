@@ -172,6 +172,19 @@ binds bank 24. Other clients use the default `off`.
 as an RGBA16_UINT or RGBA32_UINT render or copy view, respectively. Each integer texel addresses one
 complete 4×4 compressed block. The default is `off`.
 
+`emulator_compat = on` is for playing a title on an emulator instead of a
+Switch, for example Eden on Android. The runtime then loads shader programs
+in forms that emulators' shader recompilers take: early returns from main
+become branches to the epilogue (no `PRET`), surface loads and stores get the
+`.CG` cache hint, and a barrier's zero register becomes the immediate 0. In a
+compute shader, the uniform-buffer words that its global memory accesses
+use as addresses are read from a constant bank instead of through global
+memory, at a free binding, so that a recompiler which traces an address to
+a constant bank binds the buffer it points at. Without lazy memory, which an
+emulator may not support, the runtime also keeps a range at the top of the
+alias region for its GPU arena and video memory and hides it from the game.
+The default is `off`. Leave it off on a Switch.
+
 `tiled-uploads.txt` lists compute shaders using the raw copy-batch ABI.
 The shader pack marks these modules so replay can convert aligned writes
 from CPU staging to block-linear virtual textures. Fills, buffers and

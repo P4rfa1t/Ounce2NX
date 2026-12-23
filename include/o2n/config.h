@@ -488,6 +488,10 @@ typedef struct {
     bool tex_bind_convert;
     bool push_buffer_rows;
     bool bc5_block_views;
+    /* emulator_compat = on | off (default off): shader and memory changes
+       for emulators that run the runtime (docs/profile.md); a Switch keeps
+       everything as it is. */
+    bool emulator_compat;
     bool audio_output_stream;
     bool movie_h264_scale_1080p; /* Restore fixed movie texture sizes for 1280-wide encodes. */
     uint32_t resilience_bad_line;

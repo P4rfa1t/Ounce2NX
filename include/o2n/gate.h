@@ -134,6 +134,11 @@ typedef struct {
        lazy_side). */
     uint64_t lazy_b;
     uint64_t lazy_side;   /* 0: no side range */
+    /* Without lazy memory: the start of the range at the top of the alias
+       region the runtime keeps for its own svcMapPhysicalMemory mappings
+       (its GPU arena and video memory; o2n_commit_keep_top). The alias
+       region the game sees ends there. 0: none. */
+    uint64_t alias_keep;
     /* RAM compression's store (o2n/zram.h), below the side range: the alias
        region the game sees ends there instead (0: no store). */
     uint64_t lazy_store;

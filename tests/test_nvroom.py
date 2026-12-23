@@ -44,6 +44,15 @@ class NvRoom(unittest.TestCase):
         self.assertIn('nv_room(false,', body(svc, 'Result __wrap_nvAddressSpaceMap('))
         self.assertIn('nv_room(false,', body(svc, 'Result __wrap_nvAddressSpaceMapFixed('))
 
+    def test_emulator_compat_reads_no_get_status(self):
+        # Eden's nvdrv answers GetStatus with the result and one word; the
+        # status words would be whatever the IPC buffer held.
+        svc = (ROOT / 'src/runtime/gfx_service.c').read_text(encoding='utf-8')
+        status = body(svc, 'uint32_t o2n_nv_status(')
+        self.assertIn('o2n_nvn_emulator_compat()', status)
+        self.assertLess(status.index('o2n_nvn_emulator_compat()'),
+                        status.index('serviceDispatchOut('))
+
     def test_texture_floor_covers_lazy_mappings_on_existing_handles(self):
         dk = (ROOT / 'src/runtime/nvn_dk.c').read_text(encoding='utf-8')
         for head, guard in [('static bool disp_range_image(', 'if (!e->ximg)'),

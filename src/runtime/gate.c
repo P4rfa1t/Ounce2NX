@@ -1083,11 +1083,53 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
     return true;
 }
 
+/* Without lazy memory, with a kept range (alias_keep): the alias region the
+   game sees ends where the range starts, as lazy_info's does at lazy_side,
+   so the game's own address allocator never maps into it. Returns false
+   for other IDs. */
+static bool keep_info(uint32_t id, uint64_t *r, const char **note)
+{
+    uint64_t keep = g_o2n_gate.alias_keep;
+    if (id != 3 && id != 28 && id != 29) {
+        return false;
+    }
+    uint64_t a[8], s[8];
+    o2n_memset(a, 0, sizeof(a));
+    o2n_memset(s, 0, sizeof(s));
+    a[1] = 2; /* AliasRegionAddress */
+    a[2] = CUR_PROCESS_HANDLE;
+    s[1] = 3; /* AliasRegionSize */
+    s[2] = CUR_PROCESS_HANDLE;
+    o2n_svc_invoke(a, 0x29);
+    o2n_svc_invoke(s, 0x29);
+    if ((uint32_t)a[0] || (uint32_t)s[0] || keep <= a[1] || keep > a[1] + s[1]) {
+        return false;
+    }
+    uint64_t v = keep - a[1];
+    if (id == 29) {
+        v = keep;
+    } else if (id == 28) {
+        o2n_svc_invoke(r, 0x29);
+        if ((uint32_t)r[0]) {
+            return true;
+        }
+        v = o2n_alias_extra(s[1], v, r[1]);
+    }
+    r[0] = 0;
+    r[1] = v;
+    *note = "(runtime's kept range hidden)";
+    return true;
+}
+
 static void svc_get_info(uint64_t *r, const char **note)
 {
     uint32_t id0 = (uint32_t)r[1];
     if (g_o2n_gate.lazy && r[2] == CUR_PROCESS_HANDLE && r[3] == 0 &&
         lazy_info(id0, r, note)) {
+        return;
+    }
+    if (!g_o2n_gate.lazy && g_o2n_gate.alias_keep && r[2] == CUR_PROCESS_HANDLE &&
+        r[3] == 0 && keep_info(id0, r, note)) {
         return;
     }
     switch (id0) {

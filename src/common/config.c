@@ -1791,15 +1791,18 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->resilience_bad_line = lineno;
             }
             gi->audio_output_stream = on == 1;
-        } else if (!strcmp(key, "push_buffer_rows") || !strcmp(key, "bc5_block_views")) {
+        } else if (!strcmp(key, "push_buffer_rows") || !strcmp(key, "bc5_block_views") ||
+                   !strcmp(key, "emulator_compat")) {
             int on = lookup(val, k_onoff, 2);
             if (on < 0 && !gi->resilience_bad_line) {
                 gi->resilience_bad_line = lineno;
             }
             if (!strcmp(key, "push_buffer_rows")) {
                 gi->push_buffer_rows = on == 1;
-            } else {
+            } else if (!strcmp(key, "bc5_block_views")) {
                 gi->bc5_block_views = on == 1;
+            } else {
+                gi->emulator_compat = on == 1;
             }
         } else if (strcmp(key, "tex_bind_convert") == 0) {
             if (!strcmp(val, "on") || !strcmp(val, "true") || !strcmp(val, "1")) {

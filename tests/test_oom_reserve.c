@@ -36,6 +36,14 @@ static void check_config(const char *path)
     parse(path, "audio_output_stream=on\n", 0);
     assert(game.audio_output_stream);
     parse(path, "audio_output_stream=maybe\n", 2);
+    parse(path, "", 0);
+    assert(!game.emulator_compat);
+    parse(path, "emulator_compat=on\n", 0);
+    assert(game.emulator_compat);
+    parse(path, "emulator_compat=off\n", 0);
+    assert(!game.emulator_compat);
+    parse(path, "emulator_compat=maybe\n", 2);
+    assert(!game.emulator_compat);
     assert(!game.buffer_headroom_mib && !game.buffer_headroom_bad_line);
     parse(path, "gpu_map_buffer_headroom_mib=1024\ngpu_map_headroom_mib=96\n", 0);
     assert(game.buffer_headroom_mib == 1024 && game.map_headroom_mib == 96);
