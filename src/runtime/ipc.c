@@ -4365,6 +4365,19 @@ static bool hid_command(O2nIpcCall *c, void *msg, size_t cap)
     unsigned cmd = o2n_vib_command(r->cmd, words, h0 >> 16, r->send_pid, r->domain);
     if (cmd && !r->num_copy && !r->num_move && !r->num_in_objects &&
         (h1 >> 31) == r->send_pid && r->payload_size >= (cmd == O2N_VIB_SINGLE ? 32u : 8u)) {
+        /* Vibration off: answer the Nx commands (200, 201, 206) locally
+           with 0 instead of decoding the input pointers, so a batch the
+           readability probe cannot see never becomes a local 0xd001 the
+           game latches and reports with svcBreak. The filter would zero
+           the values anyway, so this keeps vibration off genuinely silent
+           across all games and preserves the hid cmd 220 guard below. */
+        if (g_vib_mode == O2N_VIB_OFF) {
+            bool ok = r->domain ? write_reply(msg, cap, 0, NULL, 0, NULL, 0)
+                                : write_plain_reply(msg, cap, 0, NULL, 0, NULL, 0);
+            c->local = true;
+            c->local_kernel_rc = ok ? 0 : 0xd001;
+            return true;
+        }
         if (vib_prepare(c, msg, cmd)) {
             return false;
         }

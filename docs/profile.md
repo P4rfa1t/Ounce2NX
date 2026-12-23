@@ -211,6 +211,11 @@ allows recent physical pages below that free-memory threshold to enter
 the two-sample compression check. The supervisor revisits candidates
 every 250 ms under pressure. Live pool and SVC exclusions still apply.
 
+`vibration = on | half | low | soft | off` supplies the player's default for
+the Vibration setting (on without the line). With vibration off, the Nx hid
+commands (200, 201, 206) go straight to the kernel instead of the runtime's
+vibration filter.
+
 `ram_compression = on | off` supplies the player's default for ordinary
 lazy-heap compression. The supervisor waits for a nonempty heap, then
 uses a separate 32 MiB address range with 8–64 KiB chunks. It packs

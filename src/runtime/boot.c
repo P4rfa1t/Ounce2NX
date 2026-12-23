@@ -1892,6 +1892,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: nvn_discard_pool must be a pool slot, 1 to 7",
              O2N_GAME_INFO_NAME, gi->nvn_discard_bad_line);
     }
+    if (gi->vibration_bad_line) {
+        FAIL("%s line %u: vibration must be on, half, low, soft or off", O2N_GAME_INFO_NAME,
+             gi->vibration_bad_line);
+    }
     if (gi->texture_size_bad_line) {
         FAIL("%s line %u: texture_size must be full, 2048, 1024, 512, 256 or 128",
              O2N_GAME_INFO_NAME, gi->texture_size_bad_line);

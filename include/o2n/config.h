@@ -143,7 +143,12 @@ typedef struct {
        profile's (O2nGameInfo texture_size). */
     uint32_t texture_size;
     bool texture_size_set;
-    uint32_t vibration; /* on (0), half, low, soft, off */
+    /* vibration = on|half|low|soft|off: the Vibration setting (on (0) by
+       default). vibration_set: it came from the file (or the settings
+       app); until then o2n_config_game_defaults takes the profile's
+       (O2nGameInfo vibration). */
+    uint32_t vibration;
+    bool vibration_set;
     /* ram_compression = on|off: compress cold heap memory when the process
        runs short (o2n/zram.h). ram_compression_set: it came from the file
        (or the settings app); until then the profile's (O2nGameInfo). */
@@ -771,6 +776,11 @@ typedef struct {
        texture_size_bad_line; the boot refuses. */
     uint32_t texture_size;
     uint32_t texture_size_bad_line;
+    /* vibration = on | half | low | soft | off: the Vibration setting's
+       default for this game (on without the line; an invalid one counts
+       as on and sets vibration_bad_line). */
+    uint32_t vibration;
+    uint32_t vibration_bad_line;
     /* ram_compression = on | off: the RAM compression setting's default for
        this game (off without the line; an invalid one counts as off and
        sets mem_bad_line). */
