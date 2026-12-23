@@ -568,7 +568,7 @@ bool o2n_lzram_requested(void);
 void o2n_lzram_reserve(uint64_t base);
 uint64_t o2n_lzram_publish(uint64_t addr, uint32_t rec, uint64_t target);
 uint64_t o2n_reclaim_lazy_publish(uint64_t addr, uint32_t rec, uint64_t target);
-void o2n_lzram_tick(uint64_t left, bool urgent, bool early);
+uint64_t o2n_lzram_tick(uint64_t left, bool urgent, bool early, bool runway, bool topup);
 void o2n_lzram_log_status(bool final);
 void o2n_lzram_forget(uint32_t rec);
 uint32_t o2n_lzram_fault(uint64_t idx);

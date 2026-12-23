@@ -3,6 +3,7 @@
    immediately, so peers must stay stopped through the entire copy. */
 #include <switch.h>
 #include "o2n/gate.h"
+#include "o2n/commit_boot.h"
 #include "o2n/mem_wait.h"
 #include "o2n/commit.h"
 #include "o2n/reclaim.h"
@@ -161,10 +162,14 @@ static uint32_t fault_map(uint64_t a, RestoreReason *why)
 
 /* The assembly caller clears the out bit and updates fault accounting.
    A failed pause is also retryable, but only after releasing phys_owner. */
-uint32_t o2n_zram_fault(uint64_t a)
+static const O2nGbOps fragment_ops = {.map = o2n_commit_svc_map};
+
+uint32_t o2n_zram_fault(uint64_t far)
 {
-    RestoreReason why;
-    uint32_t rc = fault_map(a, &why);
+    uint64_t a = far & ~(O2N_GB_CHUNK - 1);
+    RestoreReason why = RESTORE_MEMORY;
+    uint32_t rc = o2n_gb_full_out(&g_o2n_gb, a) ? fault_map(a, &why) :
+                  o2n_gb_fragment_fault(&g_o2n_gb, far, &fragment_ops);
     if (o2n_commit_rc_waits(rc)) {
         note_retry(why);
         o2n_mem_request(why | (o2n_zram_out(&g_o2n_zram, a) ? O2N_WAIT_RESTORE : 0));
@@ -210,13 +215,15 @@ static uint32_t aside_map(uint64_t far, uint64_t tls, RestoreReason *why)
         return O2N_COMMIT_RC_LIMIT;
     }
     uint32_t rc = 0;
-    if (o2n_gb_is_out(&g_o2n_gb, a)) {
+    if (o2n_gb_full_out(&g_o2n_gb, a)) {
         rc = fault_map(a, why);
         if (!rc) {
             uint64_t bytes = o2n_gb_forget(&g_o2n_gb, a, O2N_GB_CHUNK);
             __atomic_add_fetch(&g_o2n_gb.taken, bytes, __ATOMIC_RELAXED);
             __atomic_add_fetch(&g_o2n_gb.faults, 1, __ATOMIC_RELAXED);
         }
+    } else if (o2n_gb_is_out(&g_o2n_gb, far)) {
+        rc = o2n_gb_fragment_fault(&g_o2n_gb, far, &fragment_ops);
     }
     if (acquired) {
         o2n_phys_released();

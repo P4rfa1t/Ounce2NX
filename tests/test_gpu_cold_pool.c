@@ -1,5 +1,6 @@
 /* Link with src/common/gpu_cold_pool.c and -llz4. */
 #include "o2n/gpu_cold_pool.h"
+#include "o2n/reclaim.h"
 
 #include <assert.h>
 #include <string.h>
@@ -76,6 +77,18 @@ static uint64_t milliseconds(void *ctx)
 
 int main(void)
 {
+    assert(!o2n_gpu_cold_partial(0x21, 144ull << 20, 16, 0, false));
+    assert(!o2n_gpu_cold_partial(0x21, 86ull << 20, 22016, 86ull << 20, false));
+    assert(!o2n_gpu_cold_partial(0x64, SIZE, 16, SIZE, true));
+    assert(!o2n_gpu_cold_partial(0x21, SIZE, 16, 0, true));
+    assert(!o2n_gpu_cold_partial(0x21, SIZE, SIZE / 4096, SIZE, true));
+    assert(o2n_gpu_cold_partial(0x21, SIZE, 16, SIZE, true));
+    assert(o2n_gpu_cold_allowed(SIZE, 300, 0, false, true));
+    assert(!o2n_gpu_cold_allowed(SIZE, 299, 0, false, true));
+    assert(!o2n_gpu_cold_allowed(SIZE, 300, -1, false, true));
+    assert(!o2n_gpu_cold_allowed(SIZE, 300, 1, false, true));
+    assert(!o2n_gpu_cold_allowed(SIZE, 300, 0, true, true));
+    assert(!o2n_gpu_cold_allowed(SIZE, 300, 0, false, false));
     o2n_gpu_cold_begin(&table, 1, 1);
     o2n_gpu_cold_begin(&table, 2, 2);
     uint64_t a = o2n_gpu_cold_target(1, 1), b = o2n_gpu_cold_target(2, 2);

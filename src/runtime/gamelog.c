@@ -400,6 +400,203 @@ static void record_null(const uint64_t *r)
     }
 }
 
+/* Single-use slots keep observations distinct even when the game reuses a handle.
+   Only the initiating thread binds/closes it. Map observers never follow it. */
+typedef struct {
+    uint64_t tid, handle, resource;
+} ProbeScope;
+
+static ProbeScope g_scope[64];
+static uint32_t g_active_scopes, g_work_count;
+
+/* Frame keys also distinguish nested work on the same thread. Only the
+   owning thread reads resource after claiming the slot. No dynamic storage. */
+static struct {
+    uint64_t fp, resource, tid;
+} g_work[64];
+
+static void scope_worker(bool enter, uint64_t tid, const uint64_t *r, bool init)
+{
+    uint64_t fp = r[29], resource = r[19];
+    if (!fp || !resource) {
+        return;
+    }
+    if (enter && !__atomic_load_n(&g_active_scopes, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    for (unsigned i = 0; i < 64; i++) {
+        uint64_t expected = enter ? 0 : fp;
+        if (__atomic_load_n(&g_work[i].fp, __ATOMIC_RELAXED) == expected &&
+            __atomic_compare_exchange_n(&g_work[i].fp, &expected, enter ? UINT64_MAX : 0, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            if (enter) {
+                __atomic_store_n(&g_work[i].resource, resource, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_work[i].tid, tid, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_work[i].fp, fp, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&g_work_count, 1, __ATOMIC_RELEASE);
+            } else {
+                __atomic_sub_fetch(&g_work_count, 1, __ATOMIC_RELEASE);
+            }
+            break;
+        }
+    }
+    for (unsigned i = 0; i < 64; i++) {
+        if (__atomic_load_n(&g_scope[i].tid, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&g_scope[i].resource, __ATOMIC_ACQUIRE) == resource) {
+            if (init && enter) {
+                uint64_t pair[2];
+                char target[48] = "unknown";
+                if (r[8] <= UINT64_MAX - 0x60 && record_read(r[8] + 0x50, pair, sizeof(pair))) {
+                    o2n_gate_describe(pair[1], target, sizeof(target));
+                }
+                O2N_INFO("diag init-call id=%u tid=%lu object=%lx vtable=%lx target=%s",
+                         i + 1, (unsigned long)tid, (unsigned long)r[20], (unsigned long)r[8], target);
+            } else if (init) {
+                O2N_INFO("diag init-return id=%u tid=%lu object=%lx result=%x state=%u",
+                         i + 1, (unsigned long)tid, (unsigned long)r[20], (unsigned)r[0],
+                         (unsigned)r[9]);
+            }
+            O2N_INFO("diag worker id=%u tid=%lu enter=%u resource=%lx fp=%lx", i + 1,
+                     (unsigned long)tid, (unsigned)enter, (unsigned long)resource, (unsigned long)fp);
+        }
+    }
+}
+
+static uint32_t scope_hit(const char *label, uint64_t tid, const uint64_t *r, uint32_t *hits)
+{
+    if (!tid) {
+        return 0;
+    }
+    if (!o2n_strncmp(label, "begin21", 8)) {
+        uint32_t id = __atomic_add_fetch(hits, 1, __ATOMIC_RELAXED);
+        if (!id || id > 64) {
+            return 0;
+        }
+        char path[96];
+        uint64_t a = r[21];
+        bool ok = a >= 0x10000 && a <= UINT64_MAX - sizeof(path) && o2n_commit_safe_reads() &&
+                  o2n_gate_readable(a, sizeof(path)) &&
+                  !o2n_safe_copy(path, (const void *)(uintptr_t)a, sizeof(path));
+        if (ok) {
+            path[sizeof(path) - 1] = 0;
+            for (unsigned i = 0; path[i]; i++) {
+                if ((unsigned char)path[i] < 32 || (unsigned char)path[i] > 126) {
+                    path[i] = '?';
+                }
+            }
+        }
+        __atomic_store_n(&g_scope[id - 1].tid, tid, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&g_active_scopes, 1, __ATOMIC_RELEASE);
+        O2N_INFO("diag request id=%u tid=%lu path=%s", id, (unsigned long)tid, ok ? path : "<unreadable>");
+        return id;
+    }
+    for (unsigned i = 0; i < 64; i++) {
+        ProbeScope *s = &g_scope[i];
+        if (__atomic_load_n(&s->tid, __ATOMIC_ACQUIRE) != tid) {
+            continue;
+        }
+        uint64_t h = __atomic_load_n(&s->handle, __ATOMIC_ACQUIRE);
+        if (!o2n_strncmp(label, "bind21", 7)) {
+            if (h || !r[21]) {
+                return 0;
+            }
+            __atomic_store_n(&s->handle, r[21], __ATOMIC_RELEASE);
+        } else if (!o2n_strncmp(label, "end21", 6)) {
+            if (h && h != r[21]) {
+                return 0;
+            }
+            __atomic_store_n(&s->tid, 0, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&g_active_scopes, 1, __ATOMIC_RELEASE);
+        } else {
+            if (!h || h != r[19]) {
+                return 0;
+            }
+            uint64_t w[4];
+            if (record_read(h, w, sizeof(w))) {
+                if (!o2n_strncmp(label, "watch19-dispatch", 17) && w[1]) {
+                    __atomic_store_n(&s->resource, w[1], __ATOMIC_RELEASE);
+                }
+                if (!o2n_strncmp(label, "watch19-decide", 15)) {
+                    uint64_t data[4];
+                    bool ok = record_read(w[1], data, sizeof(data));
+                    O2N_INFO("diag decision id=%u resource=%lx state=%u flags_valid=%u flags=%x",
+                             i + 1, (unsigned long)w[1], (unsigned)r[9], (unsigned)ok,
+                             ok ? (unsigned)(data[1] >> 32) : 0u);
+                }
+                O2N_INFO("diag words id=%u site=%s handle=%lx data=%lx,%lx,%lx,%lx", i + 1,
+                         label, (unsigned long)h, (unsigned long)w[0], (unsigned long)w[1],
+                         (unsigned long)w[2], (unsigned long)w[3]);
+            }
+        }
+        __atomic_add_fetch(hits, 1, __ATOMIC_RELAXED);
+        return i + 1;
+    }
+    return 0;
+}
+
+void o2n_probe_map(uint64_t tid, uint64_t fp, uint64_t addr, uint64_t bytes, uint32_t rc)
+{
+    if (!__atomic_load_n(&g_active_scopes, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    /* The same thread cannot leave its synchronous call until this SVC
+       returns. A frame walk can miss it when the compiler omits x29. */
+    for (unsigned k = 0; tid && k < 64; k++) {
+        uint64_t active = __atomic_load_n(&g_work[k].fp, __ATOMIC_ACQUIRE);
+        if (active && active != UINT64_MAX &&
+            __atomic_load_n(&g_work[k].tid, __ATOMIC_ACQUIRE) == tid) {
+            uint64_t resource = __atomic_load_n(&g_work[k].resource, __ATOMIC_ACQUIRE);
+            O2N_INFO("diag map-active tid=%lu addr=%lx rc=%x resource=%lx fp=%lx",
+                     (unsigned long)tid, (unsigned long)addr, rc, (unsigned long)resource,
+                     (unsigned long)active);
+        }
+    }
+    unsigned depth = 0, matches = 0;
+    while (depth < 12) {
+        uint64_t words[12];
+        if (!record_read(fp, words, sizeof(words)) || words[0] <= fp ||
+            words[0] - fp > (1u << 20) || (words[0] & 7)) {
+            break;
+        }
+        for (unsigned k = 0; k < 64; k++) {
+            if (__atomic_load_n(&g_work[k].fp, __ATOMIC_ACQUIRE) == fp) {
+                uint64_t resource = __atomic_load_n(&g_work[k].resource, __ATOMIC_ACQUIRE);
+                O2N_INFO("diag map-worker tid=%lu addr=%lx rc=%x resource=%lx fp=%lx depth=%u",
+                         (unsigned long)tid, (unsigned long)addr, rc, (unsigned long)resource,
+                         (unsigned long)fp, depth);
+                break;
+            }
+        }
+        for (unsigned i = 0; i < 64; i++) {
+            uint64_t owner = __atomic_load_n(&g_scope[i].tid, __ATOMIC_ACQUIRE);
+            if (!owner) {
+                continue;
+            }
+            uint64_t h = __atomic_load_n(&g_scope[i].handle, __ATOMIC_ACQUIRE);
+            uint64_t resource = __atomic_load_n(&g_scope[i].resource, __ATOMIC_ACQUIRE);
+            for (unsigned j = 2; h && j < 12 && fp + j * 8 < words[0]; j++) {
+                if (resource && words[j] == resource) {
+                    O2N_INFO("diag resource-match id=%u tid=%lu addr=%lx resource=%lx depth=%u",
+                             i + 1, (unsigned long)tid, (unsigned long)addr,
+                             (unsigned long)resource, depth);
+                    matches++;
+                }
+                if (words[j] == h) {
+                    O2N_INFO("diag stack-match id=%u owner=%lu tid=%lu addr=%lx handle=%lx depth=%u",
+                             i + 1, (unsigned long)owner, (unsigned long)tid, (unsigned long)addr,
+                             (unsigned long)h, depth);
+                    matches++;
+                    break;
+                }
+            }
+        }
+        depth++;
+        fp = words[0];
+    }
+    O2N_INFO("diag map-scan tid=%lu addr=%lx bytes=%lu rc=%x depth=%u matches=%u",
+             (unsigned long)tid, (unsigned long)addr, (unsigned long)bytes, rc, depth, matches);
+}
+
 void o2n_probe_frame(uint32_t index, uint64_t *regs)
 {
     if (index >= __atomic_load_n(&g_nprobes, __ATOMIC_ACQUIRE)) {
@@ -427,8 +624,52 @@ void o2n_probe_frame(uint32_t index, uint64_t *regs)
         o2n_nvn_frame_steps(&regs[g_steps_reg]);
         return;
     }
-    uint32_t hit = __atomic_add_fetch(&g_probe_hits[index], 1, __ATOMIC_RELAXED);
     const O2nPatch *p = &g_probe[index];
+    bool diag = !o2n_strncmp(p->note, "diag:", 5);
+    const char *label = diag ? p->note + 38 : "";
+    bool init = diag && (!o2n_strncmp(label, "init19-in", 10) || !o2n_strncmp(label, "init19-out", 11));
+    if (init || (diag && (!o2n_strncmp(label, "work19-in", 10) ||
+                          !o2n_strncmp(label, "work19-out", 11)))) {
+        bool enter = label[7] == 'i';
+        if (g_o2n_gfx.diagnostics &&
+            __atomic_load_n(enter ? &g_active_scopes : &g_work_count, __ATOMIC_ACQUIRE)) {
+            __atomic_add_fetch(&g_probe_hits[index], 1, __ATOMIC_RELAXED);
+            uint64_t tid = 0;
+            o2n_gate_own_priority(&tid);
+            scope_worker(enter, tid, regs, init);
+        }
+        return;
+    }
+    bool scoped = diag && (!o2n_strncmp(label, "begin21", 8) || !o2n_strncmp(label, "bind21", 7) ||
+                           !o2n_strncmp(label, "watch19-", 8) || !o2n_strncmp(label, "end21", 6));
+    if (scoped && o2n_strncmp(label, "begin21", 8) &&
+        !__atomic_load_n(&g_active_scopes, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint32_t hit = scoped ? 0 : __atomic_add_fetch(&g_probe_hits[index], 1, __ATOMIC_RELAXED);
+    if (diag) {
+        if (!g_o2n_gfx.diagnostics || hit > 256) {
+            return;
+        }
+        char caller[48];
+        uint64_t tid = 0;
+        o2n_gate_own_priority(&tid);
+        if (scoped) {
+            hit = scope_hit(label, tid, regs, &g_probe_hits[index]);
+            if (!hit) {
+                return;
+            }
+        }
+        o2n_gate_describe(regs[30], caller, sizeof(caller));
+        O2N_INFO("diag %s hit=%u tid=%lu frame=%u lr=%s x0=%lx x8=%lx x9=%lx x10=%lx "
+                 "x19=%lx x20=%lx x21=%lx x24=%lx",
+                 p->note + 38, hit, (unsigned long)tid,
+                 __atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED), caller,
+                 (unsigned long)regs[0], (unsigned long)regs[8], (unsigned long)regs[9],
+                 (unsigned long)regs[10], (unsigned long)regs[19], (unsigned long)regs[20],
+                 (unsigned long)regs[21], (unsigned long)regs[24]);
+        return;
+    }
     if (g_cond_of[index] >= 0) {
         const O2nPeekCond *c = &g_cond[index];
         bool yes = false;

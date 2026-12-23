@@ -77,11 +77,16 @@ static void arena_tail(void)
     assert(decode == g_gpu_backing + 72 * MIB);
     assert(o2n_slab_alloc(&g_gpu, PAGE, 4 * MIB) == g_gpu_backing + 104 * MIB);
     assert(o2n_slab_grow(&g_gpu, 120 * MIB));
+    assert(!o2n_slab_owns(&g_gpu, (void *)((uintptr_t)g_gpu_backing - 1)));
+    assert(o2n_slab_owns(&g_gpu, g_gpu_backing));
+    assert(o2n_slab_owns(&g_gpu, g_gpu_backing + 120 * MIB - 1));
+    assert(!o2n_slab_owns(&g_gpu, g_gpu_backing + 120 * MIB));
     void *frames = o2n_slab_alloc(&g_gpu, PAGE, 8 * MIB);
     assert(frames);
     o2n_slab_free(&g_gpu, decode);
     o2n_slab_free(&g_gpu, frames);
     assert(o2n_slab_trim(&g_gpu, 8 * MIB) == 112 * MIB);
+    assert(!o2n_slab_owns(&g_gpu, g_gpu_backing + 112 * MIB));
 
     /* With isolated decode buffers, a GPU allocation made mid-playback fits
        below 80 MiB. One decoder can close while another retains frames. */

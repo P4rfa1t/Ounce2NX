@@ -36,6 +36,7 @@
 
 #define O2N_GB_SHIFT 16 /* 64 KiB chunks */
 #define O2N_GB_CHUNK (1ull << O2N_GB_SHIFT)
+#define O2N_GB_FRAGMENTS 256u
 #define O2N_GB_LAZY_MIN (1ull << 20)
 #define O2N_GB_FAULT_RESERVE (16ull << 20)
 #define O2N_GB_RECLAIM_BELOW (64ull << 20)
@@ -67,9 +68,13 @@ typedef struct {
     uint64_t deferred; /* newly allocated bytes whose backing was deferred */
     uint64_t fail_addr; /* first fault remap handed to the crash handler */
     uint32_t fail_rc;
+    uint32_t fragments; /* number of active page masks, read by commit_asm */
     /* Optional compressed backing. Called only under the physical owner. */
     uint32_t (*materialize)(uint64_t addr, uint64_t size);
     void (*removed)(uint64_t addr, uint64_t size);
+    /* Sparse zero backing for fresh maps under reserve pressure. Each word
+       holds a chunk address and a 16-bit page mask. Never overlaps bits. */
+    uint64_t fragment[O2N_GB_FRAGMENTS];
 } O2nGiveback;
 
 /* The exception entry (src/runtime/commit_asm.s) reads these offsets. */
@@ -78,7 +83,8 @@ static_assert(offsetof(O2nGiveback, base) == 0x00 && offsetof(O2nGiveback, size)
                    offsetof(O2nGiveback, taken) == 0x30 && offsetof(O2nGiveback, faults) == 0x38 &&
                    offsetof(O2nGiveback, own) == 0x40 &&
                    offsetof(O2nGiveback, fail_addr) == 0x68 &&
-                   offsetof(O2nGiveback, fail_rc) == 0x70,
+                   offsetof(O2nGiveback, fail_rc) == 0x70 &&
+                   offsetof(O2nGiveback, fragments) == 0x74,
                "O2nGiveback layout");
 static_assert(O2N_GB_SHIFT == 16, "the exception entry maps 64 KiB chunks");
 
@@ -118,7 +124,14 @@ size_t o2n_gb_words(uint64_t size);
    holds o2n_gb_words(size) zeroed words. False if not. */
 bool o2n_gb_init(O2nGiveback *g, uint64_t base, uint64_t size, uint64_t *bits);
 
-/* True if the chunk at addr is given back now. */
+/* Caller holds the physical owner and verified a fresh, empty alias range.
+   Only defer fragments that cannot fit above the fault reserve. On a
+   slot collision, leave the entire map untouched and retry through reclaim. */
+bool o2n_gb_defer_fresh(O2nGiveback *g, uint64_t addr, uint64_t size, uint64_t free);
+/* Fault only the addressed page. UINT32_MAX means it is no longer deferred. */
+uint32_t o2n_gb_fragment_fault(O2nGiveback *g, uint64_t far, const O2nGbOps *ops);
+bool o2n_gb_full_out(const O2nGiveback *g, uint64_t addr);
+/* True if the page at addr is given back now. */
 bool o2n_gb_is_out(const O2nGiveback *g, uint64_t addr);
 
 /* Bytes of the whole chunks inside [addr, addr + size) given back now (the

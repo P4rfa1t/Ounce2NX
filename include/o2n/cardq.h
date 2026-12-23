@@ -6,7 +6,7 @@
  * writes waits for the write in flight: EVT216's console log has single reads of
  * 0.5 to 1 s while the store was written in runs of 2 MiB during a scene's load,
  * and shader loads of 371 and 484 ms that were all reading. So a run is written
- * in pieces (memory_pack_card_piece_kib), and before each piece after the first
+ * in pieces (memory_pack_card_piece_kib), and before each piece, including the first,
  * the writer waits while reads are in flight, a short time at most: a read then
  * waits behind one piece, not behind the whole run.
  *
@@ -33,14 +33,14 @@
 enum { O2N_CARDQ_PACK, O2N_CARDQ_SHADER, O2N_CARDQ_ROMFS, O2N_CARDQ_KINDS };
 
 /* memory_pack_card_piece_kib: its default, and the limits of the switch. */
-#define O2N_CARDQ_PIECE_KIB 512u
+#define O2N_CARDQ_PIECE_KIB 128u
 #define O2N_CARDQ_PIECE_MIN_KIB 64u
 #define O2N_CARDQ_PIECE_MAX_KIB 2048u
-/* Between two pieces the writer looks at the readers every STEP, waits at most
+/* Before each piece the writer looks at the readers every STEP, waits at most
    PAUSE, and at most RUN_PAUSE in all for one run. A run of 2 MiB takes some
    100 ms on a card that keeps up; the pauses add at most 3/4 of that. */
-#define O2N_CARDQ_STEP_NS 1000000ull
-#define O2N_CARDQ_PAUSE_NS 25000000ull
+#define O2N_CARDQ_STEP_NS 250000ull
+#define O2N_CARDQ_PAUSE_NS 2000000ull
 #define O2N_CARDQ_RUN_PAUSE_NS 75000000ull
 
 /* Where a read stood against the runtime's SD writes when it began (the bits
@@ -171,5 +171,9 @@ static inline uint64_t o2n_cardq_pause(uint32_t readers, bool urgent, uint64_t p
         run_ns >= O2N_CARDQ_RUN_PAUSE_NS) {
         return 0;
     }
-    return O2N_CARDQ_STEP_NS;
+    uint64_t left = O2N_CARDQ_PAUSE_NS - paused_ns;
+    if (left > O2N_CARDQ_RUN_PAUSE_NS - run_ns) {
+        left = O2N_CARDQ_RUN_PAUSE_NS - run_ns;
+    }
+    return left < O2N_CARDQ_STEP_NS ? left : O2N_CARDQ_STEP_NS;
 }

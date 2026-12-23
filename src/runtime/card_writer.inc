@@ -52,22 +52,26 @@ static bool card_read_slot(O2nZramCard *c, uint32_t slot, uint8_t *data,
     return ok && o2n_zram_card_crc(data, bytes) == crc;
 }
 
-static void card_yield_to_reads(void)
+static void card_yield_to_reads(uint64_t *run_ns)
 {
-    /* Bound each pause so sustained streaming cannot starve reclamation.
-       Under pressure, give waiting readers a shorter head start. */
-    uint64_t start = armGetSystemTick();
-    while (__atomic_load_n(&g_o2n_cardq.readers, __ATOMIC_ACQUIRE) &&
+    uint64_t paused = 0;
+    uint32_t readers;
+    while ((readers = __atomic_load_n(&g_o2n_cardq.readers, __ATOMIC_ACQUIRE)) &&
            !__atomic_load_n(&g_writer_stop, __ATOMIC_ACQUIRE)) {
         bool urgent = __atomic_load_n(&g_card_urgent, __ATOMIC_ACQUIRE) ||
                       (__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) & O2N_WAIT_PRESSURE);
-        uint64_t tick = armGetSystemTick();
-        if (armTicksToNs(tick - start) >= (urgent ? 250000u : 2000000u)) {
+        uint64_t delay = o2n_cardq_pause(readers, urgent, paused, *run_ns);
+        if (!delay) {
             __atomic_add_fetch(&g_o2n_cardq.pause_cut, 1, __ATOMIC_RELAXED);
             break;
         }
-        svcSleepThread(urgent ? 125000 : 250000);
-        __atomic_add_fetch(&g_o2n_cardq.pause_ticks, armGetSystemTick() - tick, __ATOMIC_RELAXED);
+        uint64_t tick = armGetSystemTick();
+        svcSleepThread(delay);
+        uint64_t elapsed = armGetSystemTick() - tick;
+        uint64_t ns = armTicksToNs(elapsed);
+        paused += ns;
+        *run_ns += ns;
+        __atomic_add_fetch(&g_o2n_cardq.pause_ticks, elapsed, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_o2n_cardq.pauses, 1, __ATOMIC_RELAXED);
     }
 }
@@ -80,8 +84,9 @@ static bool card_write_pieces(const O2nZramCard *c, uint32_t slot, const uint8_t
         (bytes - 1) / c->slot_bytes >= c->capacity - slot) {
         return false;
     }
+    uint64_t run_ns = 0;
     for (uint32_t done = 0; done < bytes;) {
-        card_yield_to_reads();
+        card_yield_to_reads(&run_ns);
         if (__atomic_load_n(&g_writer_stop, __ATOMIC_ACQUIRE)) {
             return false;
         }

@@ -73,6 +73,18 @@ int main(void)
     assert(!o2n_reclaim_slice_ns(true, false, 128 * mib - 1));
     assert(!o2n_reclaim_slice_ns(true, true, 256 * mib));
     assert(!o2n_reclaim_slice_ns(false, false, 256 * mib));
+    assert(o2n_reclaim_paced(false, false, false, 48ull << 20));
+    assert(!o2n_reclaim_paced(false, false, false, 32ull << 20));
+    assert(!o2n_reclaim_paced(false, false, true, 96ull << 20));
+    assert(!o2n_reclaim_paced(true, false, false, 96ull << 20));
+    assert(!o2n_reclaim_paced(false, true, false, 96ull << 20));
+    uint64_t pause_ns = 8000000, gap_ns = 2000000;
+    o2n_reclaim_pace(&pause_ns, &gap_ns);
+    assert(pause_ns == 4000000 && gap_ns == 16000000);
+    pause_ns = 2000000;
+    gap_ns = 25000000;
+    o2n_reclaim_pace(&pause_ns, &gap_ns);
+    assert(pause_ns == 2000000 && gap_ns == 25000000);
     assert(o2n_reclaim_pause_budget(4000000, true, false, false) == 2000000);
     assert(o2n_reclaim_pause_budget(1500000, true, false, false) == 1500000);
     assert(o2n_reclaim_pause_budget(8000000, false, false, false) == 8000000);

@@ -483,8 +483,84 @@ static void zero_backoff(void)
     assert(!o2n_zero_cooling(&h, 7, 125) && !h.heat);
 }
 
+static void pressure_edges(void)
+{
+    const uint64_t size = 32536ull << 10, tail = BASE + 508 * CHUNK;
+    assert(size == 0x1fc6000 && tail + 6 * PAGE == BASE + size);
+    reset();
+    O2nGbLazyMap plan;
+    uint64_t deferred = 0;
+    uint32_t undo = 0;
+    assert(o2n_gb_lazy_plan(&gb, BASE, size, RESERVE + 6 * PAGE, &plan));
+    assert(!o2n_gb_apply_lazy(&gb, &plan, &ops, &deferred, &undo));
+    assert(deferred == 508 * CHUNK && is_resident(tail) && !is_resident(tail + 6 * PAGE));
+    assert(!o2n_gb_back(&gb, tail - 1, 1, &ops) && is_resident(tail - CHUNK));
+    assert(phys_unmap(tail - PAGE, 3 * PAGE).removed == 3 * PAGE);
+    assert(is_resident(tail - 2 * PAGE) && !is_resident(tail) && is_resident(tail + 2 * PAGE));
+
+    reset();
+    assert(!o2n_gb_phys_fits(4042752, 6 * PAGE));
+    assert(!o2n_gb_defer_fresh(&gb, BASE, size, RESERVE + 6 * PAGE));
+    assert(!o2n_gb_defer_fresh(&gb, BASE, CHUNK, 0));
+    assert(o2n_gb_defer_fresh(&gb, BASE, size, 4042752));
+    assert(!maps && gb.out == size && gb.deferred == size && gb.fragments == 1);
+    assert(o2n_gb_out(&gb, BASE, size + CHUNK) == size);
+    assert(o2n_gb_coverage(&gb, tail - 7, 10 * PAGE) == 6 * PAGE + 7);
+    assert(!o2n_gb_defer_fresh(&gb, tail, PAGE, 0));
+    assert(!o2n_gb_lazy_plan(&gb, tail, 32 * CHUNK, UINT64_MAX, &plan));
+    uint64_t lo = BASE, hi = BASE + SIZE;
+    assert(o2n_gb_query(&gb, tail + 1, &lo, &hi) && lo == tail && hi == BASE + size);
+    lo = BASE;
+    hi = BASE + SIZE;
+    assert(!o2n_gb_query(&gb, tail + 6 * PAGE, &lo, &hi) && lo == BASE + size);
+    fail_map_at = 1;
+    assert(o2n_gb_fragment_fault(&gb, tail + 5 * PAGE, &ops) == O2N_COMMIT_RC_LIMIT);
+    assert(!gb.faults && gb.out == size);
+    assert(!o2n_gb_fragment_fault(&gb, tail + 5 * PAGE + 42, &ops));
+    assert(is_resident(tail + 5 * PAGE) && !is_resident(tail + 4 * PAGE));
+    assert(gb.faults == 1 && gb.taken == PAGE && gb.out == size - PAGE);
+    assert(o2n_gb_fragment_fault(&gb, tail + 6 * PAGE, &ops) == UINT32_MAX);
+    O2nGbUnmapResult result = phys_unmap(tail - PAGE, 3 * PAGE);
+    assert(!result.rc && result.removed == 3 * PAGE);
+    assert(is_resident(tail - 2 * PAGE) && !is_resident(tail - 1));
+    assert(!o2n_gb_is_out(&gb, tail) && o2n_gb_is_out(&gb, tail + 2 * PAGE));
+    assert(phys_unmap(tail + 3 * PAGE, PAGE).removed == PAGE);
+    lo = BASE;
+    hi = BASE + SIZE;
+    assert(!o2n_gb_query(&gb, tail + 3 * PAGE, &lo, &hi));
+    assert(lo == tail + 3 * PAGE && hi == tail + 4 * PAGE);
+    assert(!o2n_gb_back(&gb, tail, CHUNK, &ops));
+    assert(!gb.fragments && !is_resident(tail) && is_resident(tail + 2 * PAGE));
+    assert(!is_resident(tail + 3 * PAGE) && is_resident(tail + 4 * PAGE));
+    assert(phys_unmap(BASE, size).removed == size - 4 * PAGE && !gb.out);
+
+    reset();
+    assert(!o2n_gb_defer_fresh(&gb, BASE + 1, PAGE, 0));
+    assert(!o2n_gb_defer_fresh(&gb, BASE + SIZE, PAGE, 0));
+    assert(!o2n_gb_defer_fresh(&gb, BASE + PAGE, PAGE, RESERVE + PAGE));
+    assert(o2n_gb_defer_fresh(&gb, BASE + PAGE, PAGE, 40960));
+    assert(o2n_gb_defer_fresh(&gb, BASE + 3 * PAGE, PAGE, 0));
+    assert(!o2n_gb_is_out(&gb, BASE) && gb.out == 2 * PAGE);
+    assert(!o2n_gb_defer_fresh(&gb, BASE + O2N_GB_FRAGMENTS * CHUNK, PAGE, 0));
+    assert(gb.out == 2 * PAGE);
+    reset();
+    assert(o2n_gb_defer_fresh(&gb, BASE + CHUNK + PAGE, PAGE, 0));
+    uint64_t conflict = BASE + (O2N_GB_FRAGMENTS - 1) * CHUNK + PAGE;
+    assert(!o2n_gb_defer_fresh(&gb, conflict, 2 * CHUNK, 0));
+    assert(gb.out == PAGE && gb.fragments == 1 && !o2n_gb_is_out(&gb, conflict));
+    assert(o2n_gb_defer_fresh(&gb, BASE + 4 * CHUNK + PAGE, 2 * CHUNK, 0));
+    assert(gb.out == PAGE + 2 * CHUNK && gb.fragments == 3);
+}
+
 int main(void)
 {
+    reset();
+    O2nGbLazyMap edges;
+    assert(o2n_gb_lazy_plan(&gb, BASE, 32536ull << 10, UINT64_MAX, &edges));
+    assert(!edges.head && edges.tail == 24 * 1024);
+    assert(!o2n_gb_phys_fits(RESERVE + edges.tail - 1, edges.tail));
+    assert(o2n_gb_phys_fits(RESERVE + edges.tail, edges.tail));
+    assert(!maps && !gb.out);
     assert(o2n_gb_shortfall((O2nGbAttempt){0x10e0000, 24ull << 20}) == 0xce0000);
     assert(!o2n_gb_shortfall((O2nGbAttempt){8ull << 20, 24ull << 20}));
     assert(o2n_gb_shortfall((O2nGbAttempt){CHUNK, RESERVE}) == CHUNK + (4ull << 20));
@@ -500,6 +576,8 @@ int main(void)
     assert(!o2n_gb_resident_pages(13 * PAGE, PAGE, residency_query, &pages));
     assert(!o2n_gb_resident_pages(UINT64_MAX - PAGE + 1, PAGE, residency_query, &pages));
     assert(pages == 5);
+    pressure_edges();
+    reset();
     concurrent_back();
     reset();
     zero_backoff();

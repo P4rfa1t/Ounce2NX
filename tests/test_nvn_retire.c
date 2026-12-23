@@ -182,6 +182,12 @@ static void remove_one_gpu_span(void)
     assert(o2n_spanset_add(&spans, 10, 20, 4, 0));
     assert(o2n_spanset_add(&spans, 20, 30, 4, 0));
     assert(o2n_spanset_add(&spans, 30, 40, 5, 8));
+    assert(o2n_spanset_add(&spans, 60, 70, 9, 0));
+    assert(o2n_spanset_add(&spans, 40, 50, 9, 1));
+    assert(o2n_spanset_add(&spans, 50, 60, 10, 2));
+    assert(o2n_spanset_drop(&spans, 9) == 2);
+    assert(spans.n == 4 && spans.e[3].lo == 50 && spans.e[3].aux == 2);
+    assert(o2n_spanset_drop(&spans, 10) == 1);
     assert(!o2n_spanset_remove(&spans, 20, 5));
     assert(!o2n_spanset_remove(&spans, 21, 4));
     assert(o2n_spanset_remove(&spans, 20, 4));

@@ -51,6 +51,10 @@ bool o2n_gb_init(O2nGiveback *g, uint64_t base, uint64_t size, uint64_t *bits)
     g->drop_bytes = g->deferred = 0;
     g->fail_addr = 0;
     g->fail_rc = 0;
+    g->fragments = 0;
+    for (unsigned i = 0; i < O2N_GB_FRAGMENTS; i++) {
+        __atomic_store_n(&g->fragment[i], 0, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&g->bits, bits, __ATOMIC_RELEASE);
     return true;
 }
@@ -79,6 +83,15 @@ static void set_bits(O2nGiveback *g, uint64_t first, uint64_t n)
     }
 }
 
+static uint64_t subtract_out(O2nGiveback *g, uint64_t bytes)
+{
+    uint64_t cur = __atomic_load_n(&g->out, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&g->out, &cur, cur > bytes ? cur - bytes : 0, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+    return bytes;
+}
+
 /* Clears the set bits of [first, first + n); returns the bytes they cover. */
 static uint64_t clear_bits(O2nGiveback *g, uint64_t first, uint64_t n)
 {
@@ -88,11 +101,7 @@ static uint64_t clear_bits(O2nGiveback *g, uint64_t first, uint64_t n)
         was += (__atomic_fetch_and(&g->bits[i / 64], ~m, __ATOMIC_ACQ_REL) & m) != 0;
     }
     uint64_t bytes = was << O2N_GB_SHIFT;
-    uint64_t cur = __atomic_load_n(&g->out, __ATOMIC_RELAXED);
-    while (!__atomic_compare_exchange_n(&g->out, &cur, cur > bytes ? cur - bytes : 0, true,
-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-    }
-    return bytes;
+    return subtract_out(g, bytes);
 }
 
 /* Sets or clears the dropped notes of [first, first + n). */
@@ -143,7 +152,58 @@ static bool span(const O2nGiveback *g, uint64_t addr, uint64_t size, bool outer,
     return true;
 }
 
+#define CHUNK_MASK (O2N_GB_CHUNK - 1)
+
+static unsigned fragment_slot(uint64_t addr)
+{
+    return (addr >> O2N_GB_SHIFT) % O2N_GB_FRAGMENTS;
+}
+
+static uint32_t page_mask(const O2nGiveback *g, uint64_t addr)
+{
+    if (!__atomic_load_n(&g->fragments, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    uint64_t w = __atomic_load_n(&g->fragment[fragment_slot(addr)], __ATOMIC_ACQUIRE);
+    return ((w ^ addr) & ~CHUNK_MASK) ? 0 : (uint16_t)w;
+}
+
+static bool occupied(const O2nGiveback *g, uint64_t i)
+{
+    return bit(g, i) || page_mask(g, g->base + (i << O2N_GB_SHIFT));
+}
+
+/* Count only the intersection, including non-page-aligned queries. */
+static uint64_t fragment_bytes(const O2nGiveback *g, uint64_t addr, uint64_t end)
+{
+    if (!__atomic_load_n(&g->fragments, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    uint64_t bytes = 0;
+    for (unsigned i = 0; i < O2N_GB_FRAGMENTS; i++) {
+        uint64_t w = __atomic_load_n(&g->fragment[i], __ATOMIC_ACQUIRE);
+        uint64_t base = w & ~CHUNK_MASK;
+        if (!w || base >= end || base + O2N_GB_CHUNK <= addr) {
+            continue;
+        }
+        for (uint32_t m = (uint16_t)w; m; m &= m - 1) {
+            uint64_t a = base + (uint64_t)__builtin_ctz(m) * O2N_COMMIT_PAGE;
+            uint64_t b = a + O2N_COMMIT_PAGE;
+            if (a < end && b > addr) {
+                bytes += (b < end ? b : end) - (a > addr ? a : addr);
+            }
+        }
+    }
+    return bytes;
+}
+
 bool o2n_gb_is_out(const O2nGiveback *g, uint64_t addr)
+{
+    return o2n_gb_full_out(g, addr) ||
+           (g && (page_mask(g, addr) & (1u << ((addr & CHUNK_MASK) / O2N_COMMIT_PAGE))));
+}
+
+bool o2n_gb_full_out(const O2nGiveback *g, uint64_t addr)
 {
     uint64_t a, b;
     return span(g, addr, 1, true, &a, &b) && bit(g, a);
@@ -158,7 +218,8 @@ uint64_t o2n_gb_out(const O2nGiveback *g, uint64_t addr, uint64_t size)
     for (uint64_t i = a; i < b; i++) {
         n += bit(g, i);
     }
-    return n << O2N_GB_SHIFT;
+    return (n << O2N_GB_SHIFT) + fragment_bytes(g, g->base + (a << O2N_GB_SHIFT),
+                                                g->base + (b << O2N_GB_SHIFT));
 }
 
 uint64_t o2n_gb_coverage(const O2nGiveback *g, uint64_t addr, uint64_t size)
@@ -173,7 +234,7 @@ uint64_t o2n_gb_coverage(const O2nGiveback *g, uint64_t addr, uint64_t size)
             bytes += (hi < addr + size ? hi : addr + size) - (lo > addr ? lo : addr);
         }
     }
-    return bytes;
+    return bytes + fragment_bytes(g, addr, addr + size);
 }
 
 bool o2n_gb_resident_pages(uint64_t addr, uint64_t size, O2nGbQueryFn query, uint64_t *pages)
@@ -206,7 +267,7 @@ bool o2n_gb_query(const O2nGiveback *g, uint64_t addr, uint64_t *lo, uint64_t *h
     if (!span(g, *lo, *hi - *lo, true, &a, &b)) {
         return false;
     }
-    bool out = o2n_gb_is_out(g, addr);
+    bool out = o2n_gb_full_out(g, addr);
     uint64_t idx = addr < g->base ? a : (addr - g->base) >> O2N_GB_SHIFT;
     uint64_t left = idx < b ? idx : b, right = idx < b ? idx + 1 : b;
     if (addr < g->base) {
@@ -241,6 +302,37 @@ bool o2n_gb_query(const O2nGiveback *g, uint64_t addr, uint64_t *lo, uint64_t *h
         uint64_t end = g->base + ((right < b ? right : b) << O2N_GB_SHIFT);
         *hi = end < *hi ? end : *hi;
     }
+    /* The full-bit scan sees sparse chunks as free. Split that free
+       block at page transitions without ever reporting a hole as heap. */
+    if (!out && __atomic_load_n(&g->fragments, __ATOMIC_ACQUIRE)) {
+        for (unsigned i = 0; i < O2N_GB_FRAGMENTS; i++) {
+            uint64_t w = __atomic_load_n(&g->fragment[i], __ATOMIC_ACQUIRE);
+            uint64_t base = w & ~CHUNK_MASK;
+            if (!w || base >= *hi || base + O2N_GB_CHUNK <= *lo) {
+                continue;
+            }
+            for (uint32_t m = (uint16_t)w; m;) {
+                uint64_t start = base + (uint64_t)__builtin_ctz(m) * O2N_COMMIT_PAGE;
+                uint64_t stop = start;
+                do {
+                    m &= m - 1;
+                    stop += O2N_COMMIT_PAGE;
+                } while (stop < base + O2N_GB_CHUNK &&
+                         (m & (1u << ((stop - base) / O2N_COMMIT_PAGE))));
+                if (addr >= start && addr < stop) {
+                    *lo = start > *lo ? start : *lo;
+                    *hi = stop < *hi ? stop : *hi;
+                    return true;
+                }
+                if (stop <= addr && stop > *lo) {
+                    *lo = stop;
+                }
+                if (start > addr && start < *hi) {
+                    *hi = start;
+                }
+            }
+        }
+    }
     return out;
 }
 
@@ -255,7 +347,8 @@ bool o2n_gb_lazy_plan(const O2nGiveback *g, uint64_t addr, uint64_t size, uint64
     }
     uint64_t end = addr + size;
     uint64_t lo = addr + ((0 - addr) & mask), hi = end & ~mask;
-    if (lo >= hi || (size < O2N_GB_LAZY_MIN && o2n_gb_phys_fits(free, size))) {
+    if (lo >= hi || fragment_bytes(g, addr, end) ||
+        (size < O2N_GB_LAZY_MIN && o2n_gb_phys_fits(free, size))) {
         return false;
     }
     uint64_t head = lo == addr || o2n_gb_is_out(g, addr) ? 0 : lo - addr;
@@ -286,6 +379,57 @@ uint64_t o2n_gb_defer(O2nGiveback *g, const O2nGbLazyMap *plan)
     return bytes;
 }
 
+/* Fresh maps only. Preflight both edge slots before publishing either
+   mask. The aligned interior still uses the ordinary fault bitmap. */
+bool o2n_gb_defer_fresh(O2nGiveback *g, uint64_t addr, uint64_t size, uint64_t free)
+{
+    if (!g || !g->bits || !__atomic_load_n(&g->own, __ATOMIC_ACQUIRE) ||
+        !size || ((addr | size) & (O2N_COMMIT_PAGE - 1)) || addr < g->base ||
+        addr - g->base >= g->size || size > g->size - (addr - g->base)) {
+        return false;
+    }
+    uint64_t end = addr + size, lo = (addr + CHUNK_MASK) & ~CHUNK_MASK;
+    uint64_t hi = end & ~CHUNK_MASK;
+    uint64_t edges = size - (hi > lo ? hi - lo : 0);
+    if (o2n_gb_phys_fits(free, edges) || o2n_gb_coverage(g, addr, size)) {
+        return false;
+    }
+    uint64_t start[2] = {addr, hi}, stop[2] = {lo < end ? lo : end, end};
+    if (hi < lo) {
+        stop[1] = hi; /* contained in the first fragment */
+    }
+    if (start[0] < stop[0] && start[1] < stop[1] &&
+        fragment_slot(addr) == fragment_slot(hi)) {
+        return false;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        if (start[i] < stop[i]) {
+            uint64_t w = __atomic_load_n(&g->fragment[fragment_slot(start[i])], __ATOMIC_ACQUIRE);
+            if (w && ((w ^ start[i]) & ~CHUNK_MASK)) {
+                return false;
+            }
+        }
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        if (start[i] >= stop[i]) {
+            continue;
+        }
+        uint64_t base = start[i] & ~CHUNK_MASK;
+        uint32_t mask = (1u << ((stop[i] - base) / O2N_COMMIT_PAGE)) -
+                        (1u << ((start[i] - base) / O2N_COMMIT_PAGE));
+        uint64_t bytes = stop[i] - start[i];
+        add_out(g, bytes);
+        __atomic_add_fetch(&g->deferred, bytes, __ATOMIC_RELAXED);
+        if (!__atomic_fetch_or(&g->fragment[fragment_slot(base)], base | mask, __ATOMIC_RELEASE)) {
+            __atomic_add_fetch(&g->fragments, 1, __ATOMIC_RELEASE);
+        }
+    }
+    if (lo < hi) {
+        o2n_gb_defer(g, &(O2nGbLazyMap){lo, hi, 0, 0});
+    }
+    return true;
+}
+
 uint32_t o2n_gb_apply_lazy(O2nGiveback *g, const O2nGbLazyMap *plan, const O2nGbOps *ops,
                            uint64_t *deferred, uint32_t *undo_rc)
 {
@@ -313,7 +457,7 @@ uint64_t o2n_gb_give(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
     uint64_t run = 0, n = 0;
     for (uint64_t i = a; i <= b; i++) {
         bool take = false;
-        if (i < b && !bit(g, i)) {
+        if (i < b && !occupied(g, i)) {
             const void *p = (const void *)(uintptr_t)(g->base + (i << O2N_GB_SHIFT));
             take = ops->all_zero(p, (size_t)O2N_GB_CHUNK) == 1;
         }
@@ -346,7 +490,7 @@ uint64_t o2n_gb_drop(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
     }
     uint64_t run = 0, n = 0;
     for (uint64_t i = a; i <= b; i++) {
-        if (i < b && !bit(g, i)) {
+        if (i < b && !occupied(g, i)) {
             if (!n) {
                 run = i;
             }
@@ -383,6 +527,59 @@ uint64_t o2n_gb_drop_check(const O2nGiveback *g, uint64_t addr, uint64_t size)
     return n << O2N_GB_SHIFT;
 }
 
+/* Physical owner held. Never expand a sparse edge into its neighbors.
+   A failed map leaves that page and all remaining pages deferred. */
+static uint32_t fragments_apply(O2nGiveback *g, uint64_t addr, uint64_t end,
+                                const O2nGbOps *ops, uint64_t *removed)
+{
+    if (!__atomic_load_n(&g->fragments, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    for (unsigned i = 0; i < O2N_GB_FRAGMENTS; i++) {
+        uint64_t w = __atomic_load_n(&g->fragment[i], __ATOMIC_ACQUIRE);
+        uint64_t base = w & ~CHUNK_MASK;
+        if (!w || base >= end || base + O2N_GB_CHUNK <= addr) {
+            continue;
+        }
+        for (uint32_t m = (uint16_t)w; m; m &= m - 1) {
+            unsigned page = __builtin_ctz(m);
+            uint64_t a = base + page * O2N_COMMIT_PAGE;
+            if (a < addr || a + O2N_COMMIT_PAGE > end) {
+                continue;
+            }
+            if (ops) {
+                uint32_t rc = ops->map(a, O2N_COMMIT_PAGE);
+                if (rc) {
+                    return rc;
+                }
+                __atomic_add_fetch(&g->taken, O2N_COMMIT_PAGE, __ATOMIC_RELAXED);
+            } else {
+                *removed += O2N_COMMIT_PAGE;
+            }
+            w &= ~(1ull << page);
+            __atomic_store_n(&g->fragment[i], (uint16_t)w ? w : 0, __ATOMIC_RELEASE);
+            if (!(uint16_t)w) {
+                __atomic_sub_fetch(&g->fragments, 1, __ATOMIC_RELEASE);
+            }
+            subtract_out(g, O2N_COMMIT_PAGE);
+        }
+    }
+    return 0;
+}
+
+uint32_t o2n_gb_fragment_fault(O2nGiveback *g, uint64_t far, const O2nGbOps *ops)
+{
+    uint64_t a = far & ~(O2N_COMMIT_PAGE - 1);
+    if (!ops || !(page_mask(g, a) & (1u << ((a & CHUNK_MASK) / O2N_COMMIT_PAGE)))) {
+        return UINT32_MAX;
+    }
+    uint32_t rc = fragments_apply(g, a, a + O2N_COMMIT_PAGE, ops, NULL);
+    if (!rc) {
+        __atomic_add_fetch(&g->faults, 1, __ATOMIC_RELAXED);
+    }
+    return rc;
+}
+
 uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOps *ops)
 {
     uint64_t a, b;
@@ -416,7 +613,8 @@ uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
             n = 0;
         }
     }
-    return 0;
+    return fragments_apply(g, g->base + (a << O2N_GB_SHIFT),
+                           g->base + (b << O2N_GB_SHIFT), ops, NULL);
 }
 
 O2nReclaimResult o2n_gb_reclaim(O2nGiveback *g, uint64_t addr, uint64_t size,
@@ -428,7 +626,7 @@ O2nReclaimResult o2n_gb_reclaim(O2nGiveback *g, uint64_t addr, uint64_t size,
         return O2N_RECLAIM_BUSY;
     }
     for (uint64_t i = a; i < b; i++) {
-        if (bit(g, i)) {
+        if (occupied(g, i)) {
             return O2N_RECLAIM_BUSY;
         }
     }
@@ -464,12 +662,15 @@ O2nReclaimResult o2n_gb_publish(O2nGiveback *g, uint64_t addr, uint64_t size,
 
 uint64_t o2n_gb_forget(O2nGiveback *g, uint64_t addr, uint64_t size)
 {
-    uint64_t a, b;
+    uint64_t a, b, removed = 0;
+    if (g && size && addr + size > addr) {
+        fragments_apply(g, addr, addr + size, NULL, &removed);
+    }
     if (!span(g, addr, size, false, &a, &b)) {
-        return 0;
+        return removed;
     }
     note_drops(g, a, b - a, false);
-    return clear_bits(g, a, b - a);
+    return removed + clear_bits(g, a, b - a);
 }
 
 O2nGbUnmapResult o2n_gb_phys_unmap(O2nGiveback *g, O2nGbKeep *keep, uint64_t addr, uint64_t size,
@@ -477,10 +678,11 @@ O2nGbUnmapResult o2n_gb_phys_unmap(O2nGiveback *g, O2nGbKeep *keep, uint64_t add
 {
     const uint64_t end = addr + size, mask = O2N_GB_CHUNK - 1;
     O2nGbUnmapResult result = {0};
-    if (addr & mask) {
+    if ((addr & mask) && (!g || !page_mask(g, addr))) {
         result.rc = o2n_gb_back(g, addr, 1, ops);
     }
-    if (!result.rc && (end & mask) && (!(addr & mask) || ((addr ^ end) & ~mask))) {
+    if (!result.rc && (end & mask) && (!g || !page_mask(g, end - 1)) &&
+        (!(addr & mask) || ((addr ^ end) & ~mask))) {
         result.rc = o2n_gb_back(g, end - 1, 1, ops);
     }
     if (result.rc) {
@@ -712,12 +914,12 @@ uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t
     }
     const uint64_t most = O2N_GB_KEEP_RUN >> O2N_GB_SHIFT;
     for (uint64_t i = a; i < b;) {
-        if (bit(g, i) || map_bit(k->reused, i)) {
+        if (occupied(g, i) || map_bit(k->reused, i)) {
             i++;
             continue;
         }
         uint64_t j = i;
-        while (j < b && j - i < most && !bit(g, j) && !map_bit(k->reused, j)) {
+        while (j < b && j - i < most && !occupied(g, j) && !map_bit(k->reused, j)) {
             j++;
         }
         if (k->n == O2N_GB_KEEP_MAX) {
@@ -743,7 +945,7 @@ O2nReclaimResult o2n_gb_reclaim_kept(O2nGbKeep *k, O2nGiveback *g, const O2nGbKe
         return O2N_RECLAIM_BUSY;
     }
     for (uint64_t i = a; i < b; i++) {
-        if (bit(g, i)) {
+        if (occupied(g, i)) {
             return O2N_RECLAIM_BUSY;
         }
     }

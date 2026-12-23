@@ -101,6 +101,7 @@
 #define GB_OWN    0x40
 #define GB_FAIL_ADDR 0x68
 #define GB_FAIL_RC   0x70
+#define GB_FRAGMENTS 0x74
 
     .macro load_state reg
     adrp    \reg, g_o2n_commit
@@ -691,6 +692,8 @@ __wrap___libnx_exception_entry:
     ldr     x6, [x5, x6, lsl #3]
     lsr     x6, x6, x8
     tbnz    x6, #0, 92f
+    ldr     w6, [x4, #GB_FRAGMENTS]
+    cbnz    w6, 92f                 /* C checks the exact page under the owner */
     ldr     w6, [x4, #GB_OWN]       /* bit clear: mapped again meanwhile, or a fault of its own */
     cbz     w6, 99f
     load_state x4
@@ -728,8 +731,12 @@ __wrap___libnx_exception_entry:
     lsr     x6, x8, #6
     ldr     x6, [x5, x6, lsl #3]
     lsr     x6, x6, x8
-    tbz     x6, #0, .Lgb_retry
-    ldr     x0, [sp, #0x60]
+    tbnz    x6, #0, .Lgb_map
+    ldr     w6, [x4, #GB_FRAGMENTS]
+    cbz     w6, .Lgb_retry
+.Lgb_map:
+    ldr     x0, [sp, #0x08]
+    ldr     x0, [x0, #F_FAR]       /* retain the page offset for sparse maps */
     /* Kernel stack has only 0x140 bytes. One exception at a time owns
        this private stack. Preserve the platform register and entry LR. */
     mov     x2, sp
@@ -742,6 +749,8 @@ __wrap___libnx_exception_entry:
     ldr     x30, [sp, #16]
     ldp     x2, x18, [sp]
     mov     sp, x2
+    cmn     w0, #1
+    b.eq    .Lgb_retry              /* no deferred page at FAR */
     cbz     w0, 95f
     ldp     x5, x6, [sp, #0x70]
     cbz     x6, 98f

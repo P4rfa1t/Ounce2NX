@@ -4,6 +4,36 @@
 
 static void check_relief(void)
 {
+    uint32_t restore = O2N_WAIT_MAP | O2N_WAIT_RESTORE;
+    assert(o2n_wait_repost_pressure(restore | O2N_WAIT_CARD | O2N_WAIT_LOCK) == restore);
+    assert(!o2n_wait_repost_pressure(O2N_WAIT_RESTORE | O2N_WAIT_CARD));
+    assert(o2n_wait_repost_pressure(O2N_WAIT_GPU) == O2N_WAIT_GPU);
+    assert(o2n_restore_short_poll(restore, false, 0, 4096));
+    assert(o2n_restore_short_poll(restore, false, 65536, 0));
+    assert(!o2n_restore_short_poll(restore, false, 0, 0));
+    assert(o2n_restore_short_poll(restore, true, 0, 0));
+    assert(!o2n_restore_short_poll(restore | O2N_WAIT_GPU, true, 65536, 4096));
+    assert(!o2n_restore_short_poll(O2N_WAIT_MAP, true, 65536, 0));
+    assert(!o2n_restore_short_poll(O2N_WAIT_RESTORE | O2N_WAIT_CARD, true, 65536, 0));
+    const uint64_t threshold = 768ull << 20;
+    assert(o2n_heap_topup(true, true, false, 20ull << 20));
+    assert(o2n_heap_topup(true, true, false, (96ull << 20) - 1));
+    assert(!o2n_heap_topup(true, true, false, 96ull << 20));
+    assert(!o2n_heap_topup(true, true, false, (20ull << 20) - 1));
+    assert(!o2n_heap_topup(true, true, true, 32ull << 20));
+    assert(!o2n_heap_topup(true, false, false, 32ull << 20));
+    assert(!o2n_heap_topup(false, true, false, 32ull << 20));
+    assert(!o2n_heap_extra_due(4999999, 10000000));
+    assert(o2n_heap_extra_due(5000000, 10000000));
+    assert(!o2n_heap_extra_due(9999999, 9999999));
+    assert(!o2n_heap_extra_due(10000000, 10000000));
+    assert(o2n_heap_runway(true, threshold, threshold, false));
+    assert(o2n_heap_runway(true, threshold, (1280ull << 20) - 1, false));
+    assert(!o2n_heap_runway(true, threshold, 1280ull << 20, false));
+    assert(!o2n_heap_runway(true, threshold, threshold - 1, false));
+    assert(!o2n_heap_runway(true, threshold, threshold, true));
+    assert(!o2n_heap_runway(false, threshold, threshold, false));
+    assert(!o2n_heap_runway(true, 0, 0, false));
     uint64_t last = 0;
     assert(!o2n_restore_recent(last, 1));
     assert(o2n_relief_mode(0, true) == O2N_RELIEF_SKIP);
@@ -39,6 +69,12 @@ static void check_relief(void)
 
 int main(void)
 {
+    const uint64_t mib = 1ull << 20;
+    assert(o2n_map_lookahead(true, 768 * mib, 700 * mib, true, 0));
+    assert(o2n_map_lookahead(true, 768 * mib, 700 * mib, false, o2n_pool_margin(32536 * 1024)));
+    assert(!o2n_map_lookahead(true, 768 * mib, 768 * mib, true, 64 * mib));
+    assert(!o2n_map_lookahead(false, 768 * mib, 700 * mib, true, 0));
+    assert(!o2n_map_lookahead(true, 768 * mib, 700 * mib, false, mib));
     check_relief();
     assert(!o2n_pool_margin(1024));
     assert(o2n_pool_margin(0x780000) == (15ull << 20));

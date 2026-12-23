@@ -69,6 +69,52 @@ static void check_paths(void)
     assert(!o2n_config_ext_path("foo.ini", path, sizeof("foo.ext.ini") - 1));
 }
 
+static void check_fps_high(void)
+{
+    static O2nGameInfo gi;
+    const char *game_ini = GAME "/" O2N_GAME_INFO_NAME;
+    write_file(game_ini, "title_id = 1\n"
+                         "option = ordinary on Ordinary patch\n"
+                         "patch = main+0x0 0x1 0x2 Unconditional\n"
+                         "patch = @ordinary main+0x4 0x1 0x2 Ordinary\n"
+                         "patch = @fps_high main+0x8 0x1 0x2 High FPS\n");
+    assert(o2n_game_info_load(&gi, game_ini));
+    assert(gi.option_count == 1 && !gi.option_bad_line && !gi.patch_bad && gi.patch_count == 3);
+    const struct {
+        const char *settings;
+        uint32_t fps;
+        bool high;
+    } cases[] = {
+        {NULL, 30, false},
+        {"fps_limit = 25\n", 25, false},
+        {"fps_limit = 30\noption = fps_high on\n", 30, false},
+        {"fps_limit = 40\n", 40, true},
+        {"fps_limit = 60\noption = fps_high off\n", 60, true},
+        {"fps_limit = off\n", 0, true},
+        {"fps_limit = 0\n", 0, true},
+    };
+    O2nConfig cfg;
+    O2nSceneChoice scene;
+    O2nPatch plan[3];
+    uint32_t scene_words;
+    char err[128];
+    assert(!o2n_option_on(NULL, NULL, O2N_OPTION_FPS_HIGH, NULL));
+    assert(o2n_patch_plan(&gi, NULL, &scene, plan, 3, &scene_words, err, sizeof(err)) == 2);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (cases[i].settings) {
+            write_file(MAIN, cases[i].settings);
+        }
+        assert(o2n_config_load(&cfg, MAIN));
+        o2n_config_game_defaults(&cfg, &gi);
+        assert(cfg.fps_limit == cases[i].fps);
+        int n = o2n_patch_plan(&gi, &cfg, &scene, plan, 3, &scene_words, err, sizeof(err));
+        assert(n == 2 + cases[i].high && !scene_words);
+        assert(plan[0].offset == 0 && plan[1].offset == 4);
+        assert(!cases[i].high || plan[2].offset == 8);
+    }
+    assert(!remove(MAIN) && !remove(game_ini));
+}
+
 static void check_merge(void)
 {
     O2nConfig cfg;
@@ -275,6 +321,7 @@ int main(void)
     assert(o2n_game_info_load(&gi, MAIN) && !gi.resilience_bad_line && !gi.log_bad_line);
     assert(gi.log_write_ms == 0 && gi.log_sync_ms == 1);
     assert(!remove(MAIN));
+    check_fps_high();
     check_merge();
     check_modes();
     check_cleanup();

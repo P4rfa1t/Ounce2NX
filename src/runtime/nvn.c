@@ -38,6 +38,7 @@
 #include "o2n/gfx.h"
 #include "o2n/fpsblock.h"
 #include "o2n/log.h"
+#include "nvn_query_log.h"
 #include "o2n/nvn_cmd.h"
 #include "o2n/nvn_fmt.h"
 #include "o2n/nvn_pack.h"
@@ -1271,7 +1272,7 @@ static void cache_flush(const NvnPool *p, int64_t off, size_t n)
 
 typedef struct {
     const NvnPool *pool; /* the game's object: read only on the game thread at init */
-    uint32_t tex_slot;
+    uint32_t tex_slot, generation;
     uint32_t pool_slot;
     uint32_t pool_serial; /* the runtime's pool record's serial at init */
     const uint8_t *cpu;   /* NULL: not CPU-visible */
@@ -1377,7 +1378,7 @@ const char *o2n_nvn_unflushed(uint32_t slot, const NvnTexHost *t)
 {
     for (uint32_t i = pkg_count(); i; i--) {
         PkgTrack *e = pkg_entry(i - 1);
-        if (e && e->tex_slot == slot && e->pool_slot == t->pool &&
+        if (e && e->tex_slot == slot && e->generation == t->gen && e->pool_slot == t->pool &&
             e->pool_serial == t->pool_serial && e->off == (uint64_t)t->poff && e->cpu) {
             uint32_t s = __atomic_load_n(&e->state, __ATOMIC_RELAXED);
             return (s & PKG_CHANGED) && !(s & (PKG_FLUSHED | PKG_COPIED | PKG_TEX_WRITE))
@@ -1453,6 +1454,8 @@ static void pkg_init(const NvnTex *t, uint64_t skip)
     PkgTrack *e = &g_pkg[i];
     e->pool = p;
     e->tex_slot = t->slot;
+    const NvnTexHost *host = nvn_tex_host(t->slot);
+    e->generation = host ? host->gen : 0;
     e->pool_slot = p->slot;
     e->pool_serial = p->slot && p->slot <= NVN_MAX_POOLS
                          ? __atomic_load_n(&g_nvn.pools[p->slot - 1].serial, __ATOMIC_RELAXED)
@@ -1695,7 +1698,7 @@ static uint64_t g_raw_init_done, g_raw_init_bytes, g_raw_init_again, g_raw_init_
     g_raw_init_noted_flush, g_raw_init_big_logged, g_raw_init_again_rewritten;
 
 bool g_nvn_raw_bind;
-static uint32_t g_raw_gob[RAW_GOBS];
+static uint32_t g_raw_gob[RAW_GOBS][O2N_RAWGOB_UNITS];
 static uint64_t g_raw_gob_used[RAW_GOBS / O2N_RAWGOB_RUN / 64u];
 /* Under g_raw_lock, for the log: textures converted at a bind, GOBs exchanged
    for them, looks that found newly written GOBs in one already converted,
@@ -2350,7 +2353,7 @@ static void raw_bind_swap(uint8_t *p, uint32_t len)
    its data is away: it is looked at again). Lock held. */
 static uint32_t raw_gob_pass(RawTex *e, uint8_t *s)
 {
-    uint32_t *have = g_raw_gob + e->gob;
+    uint32_t (*have)[O2N_RAWGOB_UNITS] = g_raw_gob + e->gob;
     uint64_t n = e->end - e->off;
     uint32_t done = 0;
     for (uint64_t at = 0; at < n; at += O2N_RAWGOB) {
@@ -2364,7 +2367,7 @@ static uint32_t raw_gob_pass(RawTex *e, uint8_t *s)
         uint64_t start = e->off + at;
         uint32_t lo = e->lo <= start ? 0 : e->lo >= start + len ? len : (uint32_t)(e->lo - start);
         uint32_t hi = e->hi <= start ? 0 : e->hi >= start + len ? len : (uint32_t)(e->hi - start);
-        if (o2n_rawgob_convert(p, len, &have[at / O2N_RAWGOB], lo, hi, raw_bind_swap)) {
+        if (o2n_rawgob_convert(p, len, have[at / O2N_RAWGOB], lo, hi, raw_bind_swap)) {
             dcache_flush(p, len);
             done++;
         }
@@ -2488,6 +2491,7 @@ static void raw_flush(const NvnPool *p, int64_t off, size_t n)
             i++;
             continue;
         }
+        nvn_note_writer(nvn_tex_host(e->slot), NVN_WRITE_FLUSH);
         if (e->at_init) {
             /* Converted at init (raw_init): the same data flushed converts
                nothing; data the game wrote again since is converted. */
@@ -3260,8 +3264,11 @@ static uint32_t nocpu_convert(const NvnTex *t, uint64_t skip, uint64_t size)
 
 /* A texture-targeted write (CopyBufferToTexture, CopyTextureToTexture,
    WriteTexels): the GPU or the runtime tiles that data itself. */
-static void pkg_tex_write(const NvnTex *t, const char *how)
+static void pkg_tex_write(const NvnTex *t, const char *how, uint8_t writer)
 {
+    if (t && t->magic == NVN_TEX_MAGIC) {
+        nvn_note_writer(nvn_tex_host(t->slot), writer);
+    }
     raw_drop(t, true);
     nocpu_pend_tex_gone(t, true);
     if (!t || !pkg_watched(t)) {
@@ -3500,7 +3507,13 @@ static void nvnDeviceGetInteger(const NvnDev *d, int what, int *out)
         } else if (what == 0x7c) {
             NOTE_ONCE("NVN: device item 0x7c queried, returning %d", v);
         }
-        O2N_DEBUG("NVN: nvnDeviceGetInteger 0x%x -> %d", what, v);
+        if (o2n_log_get_level() >= O2N_LOG_DEBUG) {
+            static O2nQueryLog queries[256];
+            uint32_t calls = (unsigned)what < 256 ? o2n_query_note(&queries[what], v) : 1;
+            if (calls) {
+                O2N_DEBUG("NVN: nvnDeviceGetInteger 0x%x -> %d calls=%u", what, v, calls);
+            }
+        }
     }
     if (out) {
         *out = v;
@@ -4288,6 +4301,13 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
         O2nPoolStats stats = {0};
         uint32_t rc = o2n_zram_prepare_pool(addr, b->size, pool_restore_wait, &retries, &stats);
         if (rc || retries) {
+            if (rc && g_o2n_gfx.diagnostics) {
+                uint64_t tid = 0;
+                o2n_gate_own_priority(&tid);
+                O2N_INFO("diag pool tid=%lu frame=%u addr=%lx bytes=%lu rc=%x", (unsigned long)tid,
+                         __atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED),
+                         (unsigned long)addr, (unsigned long)b->size, rc);
+            }
             O2N_INFO("NVN: pool restore at 0x%lx size 0x%lx flags 0x%x: %u retries, rc 0x%x "
                      "owner=%u info=%u reserve=%u card=%u pause=%u threads=%u restore=%u",
                      (unsigned long)addr, (unsigned long)b->size, b->flags, retries, rc,
@@ -5462,7 +5482,7 @@ static void nvnTextureWriteTexels(const NvnTex *t, const NvnView *v, const NvnCo
                                   const void *src)
 {
     const uint64_t t0 = armGetSystemTick(), lr = (uint64_t)(uintptr_t)__builtin_return_address(0);
-    pkg_tex_write(t, "nvnTextureWriteTexels");
+    pkg_tex_write(t, "nvnTextureWriteTexels", NVN_WRITE_TEXELS);
     size_t row, bytes;
     uint8_t *dst = texel_base(t, r, &row, &bytes);
     if (!dst) {
@@ -8998,7 +9018,7 @@ static void nvnCommandBufferCopyBufferToTexture(O2nNvnCmd *c, uint64_t src, cons
     static bool noted;
     const uint64_t game = src, n = t2b_bytes(t, rg, c->copy_row, c->copy_image);
     src = game_buf_addr(game, n, "CopyBufferToTexture source", &noted);
-    pkg_tex_write(t, "a GPU buffer-to-texture copy");
+    pkg_tex_write(t, "a GPU buffer-to-texture copy", NVN_WRITE_B2T);
     RecCopyB2T *r = PUT(c, OP_COPY_B2T, RecCopyB2T);
     if (!r) {
         return;
@@ -9067,7 +9087,7 @@ static void t2t_put(O2nNvnCmd *c, const NvnTex *s, const NvnView *sv, const NvnC
     if (mark == REC_T2T_COPY && !t2t_level(s, &st, sr, d, &dt, &dreg)) {
         return;
     }
-    pkg_tex_write(d, "a GPU texture-to-texture copy");
+    pkg_tex_write(d, "a GPU texture-to-texture copy", NVN_WRITE_T2T);
     RecCopyT2T *r = PUT(c, OP_COPY_T2T, RecCopyT2T);
     if (!r) {
         return;
@@ -9693,7 +9713,7 @@ static void clear_tex(O2nNvnCmd *c, const NvnTex *t, const NvnView *v, const Nvn
     if (!rg || !rgba) {
         return;
     }
-    pkg_tex_write(t, "a texture clear");
+    pkg_tex_write(t, "a texture clear", NVN_WRITE_CLEAR);
     RecClearTex *r = PUT(c, OP_CLEAR_TEX, RecClearTex);
     if (!r) {
         return;
@@ -9795,7 +9815,7 @@ static void nvnCommandBufferUpdateUniformBuffer(O2nNvnCmd *c, uint64_t ubo, size
 static void resolve(O2nNvnCmd *c, const NvnTex *s, const NvnView *sv, const NvnTex *d,
                     const NvnView *dv)
 {
-    pkg_tex_write(d, "a multisample resolve");
+    pkg_tex_write(d, "a multisample resolve", NVN_WRITE_RESOLVE);
     RecResolve *r = PUT(c, OP_RESOLVE, RecResolve);
     if (r) {
         target(&r->src, s, sv);

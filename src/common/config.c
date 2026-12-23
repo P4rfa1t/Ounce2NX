@@ -39,6 +39,7 @@ static const char *const k_stop[] = {"selftest", "map", "run"};
 static const char *const k_level[] = {"error", "info", "debug", "trace"};
 static const char *const k_vibration[] = {"on", "half", "low", "soft", "off"};
 static const char *const k_onoff[] = {"off", "on"};
+static const char k_fps_high[] = "fps_high";
 /* fourth_core, in both files: 0 off, 1 on, 2 service. */
 static const char *const k_fourth_core[] = {"off", "on", "service"};
 /* console_mode, by O2nConsoleMode. */
@@ -925,7 +926,8 @@ static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
             uint64_t n;
             if (strcmp(val, "off") == 0) {
                 cfg->fps_limit = 0;
-            } else if (parse_u64(val, &n) && n >= O2N_FPS_LIMIT_MIN && n <= O2N_FPS_LIMIT_MAX) {
+            } else if (parse_u64(val, &n) &&
+                       (n == 0 || (n >= O2N_FPS_LIMIT_MIN && n <= O2N_FPS_LIMIT_MAX))) {
                 cfg->fps_limit = (uint32_t)n;
             }
         } else if (strcmp(key, "option") == 0) {
@@ -1619,7 +1621,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                        o2n_option_same_group(gi->option[k].name, name);
             }
             if (gi->option_count < O2N_OPTION_MAX && option_name_valid(val, n) && on >= 0 &&
-                *label && strlen(label) < O2N_OPTION_LABEL_MAX && !dup) {
+                *label && strlen(label) < O2N_OPTION_LABEL_MAX && !dup &&
+                strcmp(name, k_fps_high) != 0) {
                 O2nOption *o = &gi->option[gi->option_count++];
                 memcpy(o->name, val, n);
                 o->name[n] = 0;
@@ -1629,19 +1632,17 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->option_bad_line = lineno;
             }
         } else if (strcmp(key, "patch") == 0) {
-            /* An "@<option> " prefix: the set, declared by an option line above. */
+            /* An @ prefix names a declared option or the built-in @fps_high. */
             uint32_t set = 0;
             bool set_ok = true;
             if (*val == '@') {
                 size_t n = word_len(val + 1);
-                set_ok = false;
-                for (uint32_t k = 0; k < gi->option_count; k++) {
-                    if (strlen(gi->option[k].name) == n &&
-                        strncmp(gi->option[k].name, val + 1, n) == 0) {
-                        set = k + 1;
-                        set_ok = true;
-                    }
+                if (n == sizeof(k_fps_high) - 1 && strncmp(val + 1, k_fps_high, n) == 0) {
+                    set = O2N_OPTION_FPS_HIGH + 1u;
+                } else {
+                    set = option_ref(gi, val + 1, n);
                 }
+                set_ok = set != 0;
                 val = trim(val + 1 + n);
                 if (!set_ok && !gi->option_bad_line) {
                     gi->option_bad_line = lineno;
@@ -2598,6 +2599,12 @@ bool o2n_option_on(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t k, bool
 {
     if (chosen) {
         *chosen = false;
+    }
+    if (!gi) {
+        return false;
+    }
+    if (k == O2N_OPTION_FPS_HIGH) {
+        return cfg && (cfg->fps_limit == 0 || cfg->fps_limit > 30);
     }
     if (k >= gi->option_count) {
         return false;

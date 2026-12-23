@@ -865,6 +865,7 @@ PATCH_RE = re.compile(r"[A-Za-z0-9]{1,15}\+0x([0-9a-fA-F]{1,8}) 0x[0-9a-fA-F]{1,
                       r"(?:0x[0-9a-fA-F]{1,8}|bl?:[A-Za-z0-9]{1,15}\+0x[0-9a-fA-F]{0,7}[048cC])"
                       r"( [ -~]{1,63})?")
 PATCH_MAX = 512  # O2N_PATCH_MAX in include/o2n/patch.h
+PATCH_FPS_HIGH = "fps_high"  # O2N_OPTION_FPS_HIGH in include/o2n/config.h
 # Option sets (include/o2n/config.h): option = <name> on|off <label>; a name
 # "<group>:<value>" is one choice of a group (at most one on by default).
 OPTION_RE = re.compile(r"((?=[A-Za-z0-9_:]{1,15} )[A-Za-z0-9_]+(?::[A-Za-z0-9_]+)?) (on|off) ([ -~]{1,63})")
@@ -1558,7 +1559,7 @@ def read_scene_gpu_time(path):
 def read_patches(path):
     """The profile's option sets and 'patch = ...' lines, in order (see
     include/o2n/patch.h and include/o2n/config.h): (options, patches). A
-    patch's '@<option>' must be declared by an option line above it."""
+    patch can use the built-in @fps_high or an option declared above it."""
     out, opts = [], []
     for at, line in profile_lines(path):
         k, v = line.split("=", 1)
@@ -1570,6 +1571,8 @@ def read_patches(path):
                 die("%s: option must be '<name> on|off <label>' (name: letters, "
                     "digits, '_', one ':' between a group and a value, at most 15; label at "
                     "most 63 characters)" % at)
+            if m.group(1) == PATCH_FPS_HIGH:
+                die("%s: %s is a built-in patch condition" % (at, PATCH_FPS_HIGH))
             if m.group(1) in [o.split()[0] for o in opts]:
                 die("%s: option %s is declared twice" % (at, m.group(1)))
             grp = m.group(1).partition(":")[0] if ":" in m.group(1) else None
@@ -1584,7 +1587,7 @@ def read_patches(path):
         body = v
         if v.startswith("@"):
             name, _, body = v[1:].partition(" ")
-            if name not in [o.split()[0] for o in opts]:
+            if name != PATCH_FPS_HIGH and name not in [o.split()[0] for o in opts]:
                 die("%s: patch names option %s, which no option line above "
                     "declares" % (at, name))
         m = PATCH_RE.fullmatch(body)

@@ -903,6 +903,7 @@ typedef struct NvnTexHost {
     bool pitch_linear; /* layout requested at creation, for copy diagnostics */
     uint32_t sample_flags;
     uint8_t init_swap; /* 0 none, 1 swapped, 2 reused */
+    uint8_t sample_writer; /* last observed upload path for this generation */
     bool raw_upload; /* eligible until used as a GPU write target */
     uint32_t layers;
     /* Which texture this is: a number no other texture made in any slot
@@ -920,6 +921,19 @@ typedef struct NvnTexHost {
 } NvnTexHost;
 
 extern bool g_nvn_raw_bind;
+enum {
+    NVN_WRITE_UNKNOWN, NVN_WRITE_FLUSH, NVN_WRITE_TEXELS, NVN_WRITE_B2T,
+    NVN_WRITE_T2T, NVN_WRITE_CLEAR, NVN_WRITE_RESOLVE, NVN_WRITE_IMAGE,
+    NVN_WRITE_TILED, NVN_WRITE_BIND, NVN_WRITE_TARGET
+};
+
+static inline void nvn_note_writer(NvnTexHost *t, uint8_t writer)
+{
+    if (t) {
+        __atomic_store_n(&t->sample_writer, writer, __ATOMIC_RELAXED);
+    }
+}
+
 const char *o2n_nvn_unflushed(uint32_t slot, const NvnTexHost *t);
 bool o2n_nvn_raw_bound(uint32_t slot, NvnTexHost *t, uint64_t n);
 void o2n_nvn_raw_image(uint32_t slot, NvnTexHost *t);

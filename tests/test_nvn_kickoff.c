@@ -2,6 +2,8 @@
 #include <stddef.h>
 
 #include "nvn_kickoff.h"
+#include "nvn_query_log.h"
+#include "o2n/nvn_ops.h"
 
 typedef struct {
     uint32_t offset, count, flags;
@@ -101,6 +103,16 @@ static void retry(void)
 
 int main(void)
 {
+    assert(OP_EVENT == 50);
+    O2nQueryLog log = {0};
+    unsigned lines = 0;
+    for (unsigned i = 0; i < 157033; i++) {
+        lines += o2n_query_note(&log, 256) != 0;
+    }
+    assert(lines == 39 && log.calls == 157033);
+    assert(o2n_query_note(&log, 0) == 157034);
+    assert(!o2n_query_note(&log, 0));
+    assert(o2n_query_note(&log, -1) == 157036);
     chunk_flags();
     retry();
     return 0;

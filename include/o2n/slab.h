@@ -56,4 +56,11 @@ void *o2n_slab_alloc(O2nSlab *s, size_t align, size_t size);
 void o2n_slab_free(O2nSlab *s, void *p);
 /* Usable size of a block from o2n_slab_alloc (0 if p is not one). */
 size_t o2n_slab_size(O2nSlab *s, const void *p);
-bool o2n_slab_owns(const O2nSlab *s, const void *p);
+/* Base is immutable after publication. Grow and trim publish the extent
+   atomically for lock-free address classification, without pinning pages. */
+static inline bool o2n_slab_owns(const O2nSlab *s, const void *p)
+{
+    uintptr_t offset = (uintptr_t)p - (uintptr_t)s->base;
+    return s->base && (offset >> O2N_SLAB_PAGE_SHIFT) <
+                          __atomic_load_n(&s->pages, __ATOMIC_RELAXED);
+}

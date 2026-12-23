@@ -18,6 +18,8 @@ O2nCardQ g_o2n_cardq;
 
 static void pieces(void)
 {
+    CHECK(O2N_CARDQ_PIECE_KIB == 128u);
+    CHECK(o2n_cardq_piece(0x200000, O2N_CARDQ_PIECE_KIB << 10) == 0x20000);
     CHECK(o2n_cardq_piece(0x200000, 0x80000) == 0x80000);
     CHECK(o2n_cardq_piece(0x80000, 0x80000) == 0x80000);
     CHECK(o2n_cardq_piece(0x10000, 0x80000) == 0x10000);
@@ -31,16 +33,17 @@ static void pauses(void)
     CHECK(o2n_cardq_pause(3, true, 0, 0) == 0);
     /* Readers: look again a step later, up to the pause's and the run's limits. */
     CHECK(o2n_cardq_pause(1, false, 0, 0) == O2N_CARDQ_STEP_NS);
-    CHECK(o2n_cardq_pause(1, false, O2N_CARDQ_PAUSE_NS - 1, 0) == O2N_CARDQ_STEP_NS);
+    CHECK(o2n_cardq_pause(1, false, O2N_CARDQ_PAUSE_NS - 1, 0) == 1);
     CHECK(o2n_cardq_pause(1, false, O2N_CARDQ_PAUSE_NS, 0) == 0);
     CHECK(o2n_cardq_pause(1, false, 0, O2N_CARDQ_RUN_PAUSE_NS) == 0);
-    /* A run of 2 MiB in pieces of 512 KiB pauses three times: at most the run's limit. */
+    CHECK(o2n_cardq_pause(1, false, 0, O2N_CARDQ_RUN_PAUSE_NS - 1) == 1);
     uint64_t run = 0;
-    for (int p = 0; p < 3; p++) {
+    for (int p = 0; p < 64; p++) {
         uint64_t waited = 0;
         while (o2n_cardq_pause(1, false, waited, run + waited)) {
             waited += O2N_CARDQ_STEP_NS;
         }
+        CHECK(p || waited == O2N_CARDQ_PAUSE_NS);
         run += waited;
     }
     CHECK(run == O2N_CARDQ_RUN_PAUSE_NS);

@@ -4,6 +4,467 @@ Snapshot for `v0.1.6.3-r2` as of 2026-12-21. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
 
+## December 23 Persona 3 Reload frame pacing (hardware retest pending)
+
+The default spill piece is 128 KiB. The writer already checked readers
+before the first piece. It now skips urgent waits and accounts for the
+whole run. Supervisor passes above 32 MiB free without a rapid drop use
+at most a 4 ms budget and at least a 16 ms gap unless a map failed.
+The GPU arena range check, span updates and texture slot search changed.
+Queue fences and decoder cache invalidation are unchanged.
+
+Six focused host C11 tests passed. Docker and Bash access was blocked.
+Rebuild the NSO, check its link map and run check-public before deployment.
+Compare SD read tails, reclaim totals per frame and service waits on hardware.
+
+## December 23 Phase 22 PRAGMATA and Raiders (hardware retest pending)
+
+Runtime 0.1.6.3, module ID `0e2dafb3d7ed82e45c49131461320580b262a9d3`.
+The archive `phase22-0e2dafb3` contains only the two requested wrappers,
+matching Phase 21 INIs, PRAGMATA overlay, runtime artifacts, decoded
+journal, shader audit and checksum manifest. Install both wrappers and
+replace the SD PRAGMATA fix pack too, since it takes precedence. Keep
+personal settings and the Raiders D4 configuration.
+
+- Round 21 q1 list 7180 contains 24 records in 1,200 bytes after the
+  tag and header. First incomplete draw 769460 uses GPU addresses
+  0x71c18e870, 0x574ed03d4 and 0x505793000 for indices, arguments and
+  count. Entry has a depth target and no ordinary texture or SSBO
+  bindings. The faulting read at pool 6 CPU + 0x3af000 would translate
+  to 0x5d1cdf000 using the earlier expanded mapping. No instruction
+  trace or complete bindless descriptor snapshot was captured.
+- The per-key loaded file marks VS `9dcf51e5897a95af` and FS
+  `7dfbd89743f4e339` as main. The four preceding fixes account for
+  the increase to 73. Both shaders use native raw loads without window
+  bindings. All 35 affected main-pack shaders loaded in this run were
+  rebuilt locally with the profile's raw-window host settings.
+  The 911-entry fix pack preserves all 876 old entries and the tiled
+  upload flag for `9d5de89b049f5915`. Confirm the new keys load from
+  fix. On another fault compare the latest raw table row and address
+  with the checkpoint, allowing for newer submissions.
+- The first 120 presents included non-target slots 44 and 47. Neither
+  can be tied to the broken frame from those logs. With bind conversion
+  on, collect `NVN: UI` entries through present 2399. Compare bound and
+  bank-2 handles with UBO and pool candidates, writer, generation and
+  screenshot timing. Candidate matches alone never trigger conversion.
+- Raiders frame 1487 already planned 508 deferred chunks. Only the
+  24 KiB tail failed admission with 4,042,752 bytes free. The three
+  4 KiB requests also exhausted 1,000 waits under the 16 MiB reserve.
+  Fresh kernel-free maps can now defer their edge pages under pressure
+  using 256 sparse masks. Collisions retain the ordinary retry path.
+  Faults back the addressed page and unmaps preserve neighboring pages.
+  Check `map admission: deferred fragments`, subsequent restore pressure,
+  and whether the crash at main+0x15a69b0 (FAR 0x78, frame 2060) recurs.
+  The crash occurred on another thread and causality remains open.
+
+The patched-UAM Docker build, module ID, runtime license map, 29
+general-register objects and both packaged payloads passed verification.
+Current-source translator self-tests passed and all 35 new translations
+and bindings matched. Python discovery with that translator ran 369 tests
+with 12 skipped. The older local translator failed the worker's invalid
+slice diagnostic. All 33 selected C11 tests passed in regular and
+ASan/UBSan builds. A sanitized host replay passed 765 page-range cases
+and reproduced the expected raw address translation.
+
+## December 22 live cheats and P3R HP hooks
+
+The overlay uses Atmosphère's `ForceOpenCheatProcess` command and verifies
+the application PID when `pm:dmnt` is available. The fallback scan reads
+up to 16 chunks per poll after the tail-page probe.
+
+The P3R v262144 profile hooks `AddUnitHP` at main+0xdf9ee8 and the
+`SetUnitHP` store at main+0xdf98d8. Both preserve healing and construction
+and clamp scaled damage. The cave bounds and live control layout match the
+previous profile. All patch words matched the decoded NSO and zero-filled
+text padding. Unicorn covered 100 cases across both hooks, and the host
+INI suite and AArch64 `live.c` compile passed. The portable public-tree
+scan and Clang cave check passed. Console behavior and scan timing remain
+unverified.
+
+## December 22 Phase 21 PRAGMATA and Raiders (hardware retest pending)
+
+Runtime 0.1.6.3, module ID `70181248f47c8ac5746b2d73734749073279cca8`.
+The two wrappers, staged configurations, PRAGMATA overlay, runtime artifacts
+and checksum manifest are in the archive named `phase21-70181248`. Use the
+matching PRAGMATA SD fix pack because it takes precedence over the embedded
+copy. The Raiders configuration matches the Round 20 D4 setup, including
+GPU cold on, auto packing and the eight existing probes. Keep personal
+settings.
+
+- Both PRAGMATA replay lists decoded, covering 90 records and 4,280 bytes.
+  The first incomplete q1 checkpoint is list 8460 record 892638, indexed
+  indirect count. Index, arguments and count are 0x71e291970, 0x574ed03c0
+  and 0x6127904fc. The journal also reports a list-end timestamp, and
+  later draw 892656 reuses all three addresses. The MMU read at 0xbba6ef000
+  is pool 6's CPU address plus 0x2ef000. The pool mapping reported earlier
+  in the run translates it to 0x5d1c1f000. No texture descriptor at the
+  fault address was recorded. The packet snapshots do not identify the
+  precise shader instruction.
+- The checkpoint's vertex and fragment keys are `77a64dd00ad67b51` and
+  `81daab1000d48a32`. Both and the next pair, `5c732960735967eb` and
+  `c4fd6f4bb3104646`, contain raw global accesses and came from the main
+  pack without raw-window bindings. Retranslate those four locally from
+  the NVN2 extraction using the profile's raw-window host settings.
+  The updated 876-entry overlay preserves all 872 previous entries and
+  the `9d5de89b049f5915` upload flag. Verify the four new keys load from
+  fix and collect any new raw-window miss or GPU fault. All 17 captures
+  matched their keys and report control stage 7 and SPH 000c0481 (mesh).
+  The archive contains their classification and the decoded fault journal.
+- The 15 changed textures are counted before bind conversion. Slot 46 had
+  all 128 GOBs converted before its sampled-bind diagnostic. The logged
+  buffer-range examples were in pool 99 and had no texture owner. Across
+  the run 113,997 records overlapped registered buffer ranges and the
+  other eligible record was queued for a later bind, with zero converted
+  batches. The CPU bind path now hashes 128-byte units so a partial GOB
+  rewrite leaves its already-swizzled neighbors intact. Compare the same
+  600-present splash crop and early texture binds after reinstall.
+- All eight logged Raiders 0x10801 map failures requested 4 to 48 KiB
+  below the 16 MiB reserve. At frame 5629 submissions and presents had
+  drained, with 8 to 32 KiB free in the late freeze samples. Restore waits
+  continued with no GPU fence or SD I/O errors recorded. With early/auto
+  packing, map pressure qualified by restore may poll a pending GPU reclaim
+  ticket for one 5 ms interval at or below the fault reserve even when the
+  current CPU pass freed nothing. Explicit GPU pressure keeps its original
+  wait. Compaction savings also count when pacing retries and deciding
+  whether a pass was empty. Compare map failures, restore short polls,
+  published compaction savings, end-of-stall free bytes and whether frame
+  5629 is passed. The 16 MiB reserve and saved settings are preserved.
+
+The isolated Docker build used the current working tree at `a0986c0` and
+patched UAM. The runtime map, 29 general-register objects, archive hashes
+and both wrappers' embedded payloads passed. All 32 selected host C11
+tests passed in both regular and ASan/UBSan runs. Current-source translator
+self-tests passed and reproduced the four shaders byte for byte. Windows
+Python discovery ran 368 tests with 12 skipped. The public-tree, diff
+and byte checks passed.
+
+## December 22 Raiders D4 (transferred, boot pending)
+
+Runtime `af0f21179aefb984`, local pointer `build/raid1222work/d4-outdir`.
+Wrapper 2774744 bytes, D config 3453 bytes. Non-probe settings match D3.
+Patched UAM build, license map, runtime digest, three content hashes, eight
+probe signatures and returns, nested virtual-call simulation with UBSan and
+nine C11 suites passed. DBI accepted the D4 wrapper once. Rename timed out
+again after removing D3 config. The directory showed only the staged config.
+Direct upload to `game.ini` succeeded and the temporary file was removed.
+No file readback. Confirm the build and `init19` probes in the next run.
+
+- D4 moves the two worker probes to main+0x351d874 (x8 vtable, x20 object,
+  x19 resource) and 0x351d88c (w0 raw return, w9 selected state before store).
+  The former reads the +0x58 slot with the guarded copy. Compare `init-call`
+  and `init-return` by ID against `decision`, status and end21. The return's
+  low bit selects 14 if set or 15 if clear. A snapshot of the slot precedes
+  the game's own load. Missing probes may indicate another writer or a race
+  with dispatch. Keep the full log even if request order changes.
+- `map-active` tracks open calls on the mapping thread independently of x29
+  walking. `map-worker` additionally checks the frame chain. Compare resource
+  and frame to `worker`, and size/address to `map-scan`. Nested calls do not
+  prove which allocation was required. Check the 32536 KiB map and the pool
+  failures before inferring a dependency. No forced game return or retry.
+- The ordinary heap tick now returns its published net bytes. These count for
+  pressure pacing and prevent a productive pass from advancing `oom_empty`.
+  Pressure reposts retain the restore bit. Early/auto profiles with map and
+  restore bits, no GPU pressure bit and some CPU or heap progress poll a
+  pending range ticket for one 5 ms interval instead of up to 150 ms. Bits
+  may be coalesced across threads. This changes supervisor scheduling only.
+  Check `restore pressure` counters, admission free/need, pool reserve denials,
+  card and GPU errors, restore churn and long frames versus D3. No changes to
+  fault reserve, fence semantics, cold eligibility or retry ceilings.
+
+## December 22 Raiders D3 (hardware confirmed)
+
+`build/raidD3-sxnx0evu` contains 14 size-checked files, boot `10550118fc`.
+`last.log` confirms `c36dd56c376634ae`, debug, diagnostics, cold on, 360p,
+texture 128 and 30 FPS. `prev.log` matches D2 byte for byte.
+
+- Lines 20663–20667 and 23500–23528 show Player00 request 1 on thread
+  1102, resource e440742c8, with its model read inside the 1075 worker.
+  That worker exited before thread 1074 failed the 32536 KiB map at frame
+  1547 (32066–32070), 4783442 us, 3801088 free, short 12.398 MiB. None
+  of six 10-frame scans matched. No map-worker evidence of nested loading.
+- Lines 32071–32076 confirm resource state 15 with flags 0x630000, handle
+  still 4 with +8 present, then handle 9 with +8 cleared, end21 zero.
+  This selects 0x34f5298 -> 0x34f57d0, store 0x34f57e8, clear 0x34f585c.
+  A candidate upstream writer at 0x351d88c selects 14/15 from bit 0 of
+  the virtual +0x58 call at 0x351d878. Trace target, return and resource
+  there before concluding why it failed. Requests 2/3/5/6 have the same
+  flags but 14 -> 1. Second Player00 (4, lines 33908–33942) has worker exit
+  but no final decision or result. The successful scan at 34095 lacks size.
+  Same crash on 1102 at 38984, FAR 0x78, 2111 presents, loading captures.
+- Lines 39095–39112 show five failed maps, 34023 ms total retries, 670
+  restore failures, 16408 KiB early plus only 560 KiB topup (25 slices,
+  11 attempts). Six pools exhausted retries before frame 1547, including
+  0x64 at 23042. Reserve accounted for 2363/2406 attempts. One placeholder
+  unhealed at 38841. Two >=1 s frames (1416/1547), 2192/1484 ms and
+  3068 ms backing combined. No recorded GPU timeout, SD errors or cold
+  savings. No device writes during collection.
+
+### D3 build and probe reference
+
+Runtime `c36dd56c376634ae`, local pointer `build/raid1222work/d3-outdir`.
+Wrapper 2773720 bytes, D config 3453 bytes. Non-probe settings match D2.
+Patched UAM build, runtime license map, three content hashes, runtime digest,
+eight probe words and returns, nested worker simulation with UBSan and nine
+C11 suites (D2 set plus zheat) passed. DBI accepted the package once. Config rename
+timed out after removal of D2. Once the device returned, directory metadata
+showed only the staged file. Direct upload to `game.ini` succeeded and the
+staged file was removed. No config readback. D3 confirmed by the next boot log.
+
+- On main 65536, handle +4 = 9 is ambiguous. At main+0x34f5230 w9 is
+  resource +0x10, w10 is the prior handle state. Resource state 9 enters
+  0x34f5600 where flags +0xc bit 10 (without higher priority bits 8/9)
+  selects handle 9 at 0x34f56a4, then +8 can clear at 0x34f5718. States
+  12 and 15 directly write 9 at 0x34f5748 and 0x34f57e8 and can clear +8
+  at 0x34f57bc and 0x34f585c. A failed 0x351d6f0 check can write 9 at
+  0x34f5a10 then clear at 0x34f5ad0. Prior handle errors can bypass the
+  decision and clear at 0x34f5204. D2 alone cannot select the branch.
+- D3 replaces wait, raw result and publish probes. Join `diag decision`
+  (state decimal, flags hex only if valid) to dispatch, status and end21.
+  `work19-in/out` bracket 0x351ec60. Compare `diag map-worker` resource
+  and frame to the active worker and dispatch +8. A resource-match alone
+  is weaker. Absence can mean a different loader, dropped sample, dispatch
+  race or shallow stack. Check both Player00 requests and both large maps.
+- Under early/auto packing with a 64 MiB store, pressure below 64 MiB until
+  recovery to 96 MiB allows extra CPU reviews with at least 20 MiB free.
+  Extra slices check a 500 us budget between candidates, at most two attempts
+  every 10 ms. No changes to reserve, GPU eligibility, SD priorities or map
+  retry limits. Compare `RAM heap topup`, failures, restore pressure and free
+  bytes at admission against D2. No guarantee that savings persist.
+
+## December 22 Raiders D run 2 (BFRES, hardware confirmed)
+
+`build/raidD2-6hv_a3g9/last.log` confirms `011a2806b77813e0`, debug,
+diagnostics, 360p, texture 128 and GPU cold on. All 14 files copied and
+size checked. `prev.log` matches D run 1 byte for byte. Freeze boot 353070b6.
+
+- Lines 20689–20693, 23732, 31975–31986. Request 1 on thread 696 for
+  `Model/Player00.Player00.bfres` starts at frame 1114 with handle +4 = 4
+  and nonzero +8. Dispatch and wait both return 1. At frame 1510 status
+  is 9, +8 is zero, raw result already null before conversion, parent
+  3301e32790 gets zero. No readable wait word snapshot for this request.
+  Same thread and parent crash at main+0x15a69b0, FAR 0x78, lines 39050–39070.
+- Lines 33948–33952, 38649–38655. Same path request 3 on thread 688 at
+  frames 1710–2089 has a different handle. Dispatch and wait also return 1,
+  status becomes 1 with +8 retained and nonzero raw and final objects.
+  Five of six requests returned status 1. Trace writes of handle +4 = 9
+  and clearing +8 next. Do not conflate it with the resource's +0x10 enum.
+- Thread 667 failed a 32536 KiB map at 1510 after 1000 waits, 4699225 us,
+  4001792 free, 24576 needed plus reserve, short 12.207 MiB. Another map
+  of that size at a different address succeeded during request 3 after 9
+  waits, 35971 us, 17199104 free (388 KiB above threshold), lines 34112–34113.
+  All seven scans reached ten frames without a match. Association remains
+  unproved. Trace worker-side resource identity at assignment and completion.
+- Lines 11814, 39149–39182. Early heap published 16408 KiB in 218 slices.
+  Six map failures, 35182 ms summed retries, 1038 restore failures. No diag
+  pool exhaustion but GPU mapping errors at 24224, 24273, 31881 and two
+  placeholders, none healed in last sample. Cold candidates 0/16, net 0.
+  Three recorded frames >=1 s (1433, 1434, 1500), 6556 ms total, 6394 ms
+  backing, worst 2504 ms. No recorded GPU timeout or SD errors. 2118 presents,
+  all three captures show loading. No device writes during this log read.
+
+### December 22 Raiders BFRES follow-up build
+
+Runtime `011a2806b77813e0` and matching D settings are staged outside the
+repo (local pointer `build/raid1222work/request-outdir`, `titles/` and
+`game.ini`). DBI accepted the 2771672-byte wrapper via SD Card install.
+The 3453-byte D configuration was uploaded and renamed to `game.ini`.
+No backup or readback. D run 2 confirmed installation. Keep the D run 1
+package and configuration separate. New probes require both new files. No change to
+shader memory, GPU eligibility, SD ordering or the 16 MiB fault reserve.
+
+- Main 65536 builds `Model/%s.%s.bfres` at main+0x2546eec. The D log at
+  23487 shows a read of `Model/Player00.Player00.bfres.zs`, followed by a
+  separate animation file. File access alone cannot identify the task.
+  The caller sets mode 1 and passes a null status destination, so 0x10941c0
+  uses a local status and calls 0x34f4eb0. That path can reject the result
+  before the virtual type check or return an empty payload after it.
+- Replaced the old eight probes. Join `diag request id` with `hit` on
+  scoped sites and `diag words id`. Compare the two Player00 paths, x23's
+  handle passed through x21 at bind, dispatch and wait return x0, low w8
+  at status (handle +4), x0 at result, x19 at end21, then publish x0 by
+  thread and order. The normal path goes through 0x3500b40, 0x34f5430,
+  0x34f5020 and readiness test 0x34f4d60. A nonzero raw result followed by
+  zero at end narrows it to type conversion or payload. Do not assign error
+  meanings without evidence. A missing status can indicate a different exit.
+  Handle words include +8 resource pointer, +0x10 state and +0x18 task field.
+  Map scans sample up to 12 frames for an exact live handle, including on
+  successful large maps. Stack matches may be stale. Missing matches are
+  inconclusive. D lines 31539–31544 still establish timing only.
+- With early packing, auto burst and a 64 MiB heap store, begin reviewing
+  ordinary stable CPU pages at 1280 to 768 MiB free for this profile. Up to
+  four attempts per 1 ms slice, stop extra work at 16 MiB cumulative savings.
+  `RAM early heap` measures savings at publication, not retained headroom.
+  Compare map admission free/need, waits, failures, restores, placeholders and
+  long frames against D. D line 628 already trimmed 40 MiB from the GPU arena,
+  line 21315 showed 6 MiB free internally. Keep driver transfer memory live.
+- Patched UAM build and license map, all eight original words and veneer
+  returns, local simulated concurrent scopes, reuse and stack matching,
+  C11 mem_wait, gb_lazy_phys, lzram_restore, zram_pool, zram_card, zram_burst,
+  reclaim and gpu_cold_pool passed. Wrapper 2771672 bytes, runtime digest and
+  three PFS0 entries verified. See D run 2 above for the first
+  hardware results.
+
+## December 22 Raiders candidate and hardware test matrix
+
+The local baseline is `a0986c0` plus uncommitted changes, including the new
+`games/splatoon-raiders/versions/65536/patches/player.ini` and
+`src/runtime/nvn_query_log.h`. The four isolated runtime builds were
+`f6ffa3ec97eb81dd`, `c0974fcc05fdc86b`, `f5fd6b1fa1657a6d` and finally
+`742cf232d665a183`. Only the final build is the test candidate. The previous
+hardware baseline remains `39c9a0647257d4c0`. The user selected D first.
+Pre-transfer logs in `build/raidD-eonqp8hw` matched both December 22 baseline
+logs byte for byte and showed `gpu_cold=0`. DBI accepted the 2770648-byte
+candidate via SD Card install and the 3440-byte `on/game.ini` was promoted.
+No post-transfer readback or change to personal settings. D was subsequently
+confirmed on hardware. A same-build C run remains outstanding.
+
+### D run 1, December 22
+
+Local `build/raidD-run-21u8144y/last.log` confirms `742cf232d665a183`, 360p,
+texture 128, 30 FPS, no upscale, service core, diagnostics and debug on,
+`gpu_cold=1`. The previous log matches the older baseline byte for byte.
+
+- Lines 20628–20630 show thread 2632 selecting Player00 with capacity 2/10
+  and a nonempty name. At 31539–31544 (frame 1473) thread 2605 failed a
+  32536 KiB lazy map after 1000 retries (4792970 us). Its 24 KiB tail plus
+  the 16 MiB reserve exceeded the 3694592 bytes free by 12.5 MiB. Thread
+  2632 then logged `lookup-null` with LR main+0x2546fb4 and x0 zero. The
+  call at main+0x2546fb0 to main+0x10941c0 had returned null before object
+  construction. `publish` stored zero at parent 0x7c18439790 + 0x20. The same
+  parent and thread faulted at main+0x15a69b0 (lines 38896–38916, FAR 0x78).
+  A separate Player00 request by 2626 succeeded (33190–33192, 37316–37322).
+  Next trace the return paths of main+0x10941c0 and match the request identity
+  to the allocator thread. The same frame does not prove shared ownership.
+- 2062 presents, six failed physical maps, two exhausted 0x21 pools. Six logged
+  frames over one second took 10853 ms, 10671 ms in backing, maximum 2187 ms.
+  Ahead attempts 20 yielded 5544 KiB. 618 pressure requests, 683 passes.
+  The last placeholder report showed two created and none healed. All 41
+  shaders loaded. No kickoff or fence timeout. Queue 4 reached submit 2048.
+- All 14 pool snapshots had zero eligible candidates. No cold saves or restores,
+  net zero KiB. Pool 5 lacked texture history, 661 retained a live descriptor.
+  Compare against C on the same route before attributing timing differences.
+
+### Verification on host
+
+- All four stages linked with patched uam and passed runtime map checks. The
+  final NSP SHA-256 is `d27d224caa64252edfdab643b253174e4c4069ed42455c8df223a1dbecb5d5a4`.
+  PFS0 entries and runtime digest verified. Both config variants parsed in C,
+  all eight signatures matched the local main, and all veneers retained their
+  instruction and returned to the following word. No hardware probes run yet.
+- Strict C11 tests passed for mem_wait, gb_lazy_phys, zram_pool (20480 cycles),
+  zram_card, zram_burst, lzram_restore, reclaim, gpu_cold_pool, nvn_event,
+  freeze_tiers and nvn_kickoff. Replaying 157033 identical alignment queries
+  produced 39 logging decisions. Device timing effects remain unmeasured.
+- The existing local translator returned EndOfStreamException instead of
+  JsonException for invalid c1 range (one failure, five skips). Isolated rebuild
+  from this checkout passed translator selftest and Python discovery (368 tests,
+  11 skipped). The installed translator was not replaced. All 33 cave sources
+  matched under devkitA64. WSL lacks the assembler. Public tree, diff and text
+  format checks passed.
+
+### What changed and what to look for
+
+1. The 65536 main ID is `663c2e087a083f05307f229dfc4042d5`. At `last.log:196070`
+   the faulting load uses zero x21 plus 0x78. `main+0x15a685c` resumes a loop
+   after an indirect call. `main+0x15a68f0` or `main+0x15a6998` loads x21 from
+   `[x19+0x20]`. `main+0x15a63f8` calls `main+0x2546ca0` and the next instruction
+   stores x0 there. `last.log:160202` reads the Player00 model. Pools 6318 and
+   6319 fail backing at lines 160617–160653, texture 5955 gets a white substitute
+   at 160656 and the 32536 KiB request fails at 181241–181242. These are different
+   addresses. Their ownership by this call has not been established.
+
+   Diagnostics on installs eight signature-checked probes. Group `diag` lines by
+   tid and frame, from `capacity` through `publish` for the first form. Registers
+   are hexadecimal before execution. Compare signed low 32 bits of x8 (x21 used
+   plus x0 requested in internal units) and x9 (limit). Greater followed by
+   `rejected-null` means capacity. Otherwise `selector` x8 indexes Player00–03
+   for x10=0. `name` x9 is the address, low byte of x8 zero means empty name.
+   `lookup-null` means lookup or validation rejected the resource, before the
+   return register is cleared. `construct` and `finalize` report x0 after the
+   downstream calls. The final zero at `main+0x254755c` also selects null.
+   `publish` x0 is the first object result, x19 the parent. A nonzero publication
+   followed by a null field requires investigating later writes or reuse.
+   Match `diag map` / `diag pool` tid, frame, address, requested bytes and rc.
+   Time proximity alone does not establish which allocation belongs to a player.
+2. Early pack now receives large physical map hints and can start short background
+   passes during a rapid fall or large burst below the configured 768 MiB mark.
+   Auto burst retains priority for urgent maps. The aligned 32536 KiB example
+   has a 24 KiB tail if eligible for lazy mapping. `map admission` distinguishes
+   edges, eager mapping and restore/lock retries. The 16 MiB reserve still applies.
+   `map pressure` gives aggregate retry time across callers. `GPU forecast` reports
+   ahead attempts, CPU yield and elapsed time. The old 602/643 pressure statistic
+   includes requests after successful low-headroom maps. It is not a failure count.
+3. Keep `gpu_cold = off` as the control. Eight periodic samples per pool showed
+   pool 5 with 16 resident pages, no texture history or completed fence, and pool
+   661 with one live descriptor and active texture. Neither is eligible. The on
+   case uses the FE/P3R path below 192 MiB, restricted to partially resident,
+   chunk-aligned 0x21 lazy pools of at least 32 MiB with texture history, idle for
+   300 frames, fenced, drained and read-only. Pins, aliases, ambiguous descriptors,
+   stale generations and GPU-held chunks must stay excluded. Compare `gpu_cold
+   eligibility` snapshots and candidates with actual saves, restores and net KiB.
+4. `prev.log:4142–4144` shows queue 4 spilling while list 4 waits for exact value
+   4. CPU and the last queue 1 signal showed 19. This suggests a missed equality
+   but does not identify the stalled command at `prev.log:11143`. Records 453–490
+   were OP_EVENT. Both logs have ordered signals. Info enables the flight recorder
+   even without diagnostics. Diagnostics adds captures, profiling and probes.
+   On sampled timeouts collect `event timeout` and `event replay` (epoch, list,
+   completion, wait/signal, address, pool generation). Passed -1 is unknown.
+   A replayed signal need not have reached the GPU. No forced completion or change
+   to equality semantics. Debug device queries log first, changes and every 4096th.
+
+### Run the same save through the loading transition
+
+`build/raid1222work/outdir` points to the local output directory. Use its
+`titles/Splatoon Raiders.nsp` (2770648 bytes) and the row's `game.ini` in the
+Raiders SD folder. Keep existing personal settings files, original shaders.pack,
+no stale shader fix pack, game update 65536, same clocks, save and input sequence.
+Check the first log line, actual scene size and switches per run. Use 640x360,
+texture 128, upscaling none, 30 FPS, dynamic off, fourth core service, overlay off,
+RAM compression on, 64 MiB store, SD swap 512 MiB, compact shaders on,
+`memory_pack_burst = auto`, ordered events and draw timing off.
+
+| Run | Diagnostics | Log | Config | Purpose |
+| --- | --- | --- | --- | --- |
+| A | off | info | `off/game.ini` | Match early queue failure conditions |
+| B | on | info | `off/game.ini` | Isolate diagnostics and trace player creation |
+| C | on | debug | `off/game.ini` | Match prior pressure log and check query rate |
+| D | on | debug | `on/game.ini` | Compare cold eligibility and net savings with C |
+| E | off | info | `on/game.ini` | Compare early event progress with A |
+
+Cold launch twice per row, fully closing between runs. Check queue 4 near frames
+430–520, then the same Player00 loading transition (historically frames 1370–1827).
+If frozen, allow at least 15 seconds. If playable, stay in the scene for 60 seconds
+and revisit once to exercise restoration. Capture the hands and body. Before another
+launch save each run separately with actual boot ID, settings, first bad frame,
+`last.log`, `last-summary.txt`, `prev.log`, `heartbeat.txt`, `shaders-loaded.txt`,
+`shader-images.txt` and, when produced, `freeze-{report,threads,memory,gpu}.txt`,
+`play-profile.txt` and `screen-{1,2,3}.bmp`. Match freeze boot IDs, never carry
+old captures into a diagnostics-off row.
+
+- Player acceptance requires a visible working player and nonzero first publication
+  in traced rows. On failure retain the entire probe sequence, nearby pool and map
+  failures, fault PC, FAR, register dump and stack.
+- Pressure target is zero failed physical maps and pool recoveries exhausted, no
+  multi-second backing waits and longest logged gameplay frame below 1000 ms
+  versus 6091 ms. Compare the four historical backing times (2157, 3710, 1295,
+  2202 ms), total waits, elapsed retry time, pressure passes and SD I/O counters.
+  Do not sum overlapping GPU and service times. Missing timings are unmeasured.
+- Require zero kickoff/fence timeouts, dropped submits and deko3d errors. Save
+  first busy result, status flags, queue, record, replay lines and spill history.
+- Require no unhealed placeholders, skipped draws, invalid pools or missing body
+  textures. Keep texture ID, pool generation, format, healing counters and screens.
+  Require zero bad copies, swap read/write or flush errors. A cold benefit requires
+  positive measured net KiB under pressure, restored content on reuse and no new
+  faults or stalls. Zero candidates is inconclusive for savings. Leave cold off.
+
+## December 22 Raiders hardware diagnostics
+
+Both runs in local `build/raid1222-z45ehu4q` used 0.1.6.3 `39c9a0647257d4c0`, 640x360, texture 128, no upscale, 30 FPS and fourth core service. This supersedes the older Raiders test instructions. No device writes.
+
+- `prev.log` (info, diagnostics off) first timed out near frame 452 with about 943 MiB free in the preceding sample. Queue 4 op 50 dropped the remainder of 38 submissions (76564 ms cumulative). The log ends there without a crash report.
+- `last.log` (debug, diagnostics on) reached 2173 presents. Frames 1494, 1495, 1513 and 1520 totalled 11812 ms, including 9364 ms of GPU block backing. Frame 1495 took 6091 ms with no RomFS reads or shader loads. No kick or fence timeouts were recorded. Seven physical maps failed. Two 0x21 pools exhausted retries, with 800 reserve denials and two owner waits. One white placeholder survived three repair attempts.
+- Compact mode was active (2 MiB main scratch, 512 KiB code block). All six logged 0x64 restore retries eventually succeeded. All 41 requested shader loads succeeded. The same null player resource at object offset +0x20 still led to main+0x15a69b0, FAR 0x78. Trace the first player constructor return and its capacity and lookup checks before assigning causality to a failed allocation. The debug log includes 157033 identical device queries for parameter 0x4. Timing impact is unmeasured.
+
 ## v0.1.6.3-r2 status
 
 The fork tag points to `dbd9806`. The runtime version in

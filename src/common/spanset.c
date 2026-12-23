@@ -52,7 +52,8 @@ bool o2n_spanset_add(O2nSpanSet *s, uint64_t lo, uint64_t hi, uint32_t tag, uint
     if (n > O2N_SPANSET_CAP) {
         return false;
     }
-    uint32_t at = upper(s->e, n, lo);
+    /* The sole writer can append ascending GPU allocations directly. */
+    uint32_t at = n && lo < s->e[n - 1].hi ? upper(s->e, n, lo) : n;
     bool overlap = (at > 0 && s->e[at - 1].hi > lo) || (at < n && s->e[at].lo < hi);
     if (overlap || n >= O2N_SPANSET_CAP) {
         w_begin(s);
@@ -76,24 +77,20 @@ uint32_t o2n_spanset_drop(O2nSpanSet *s, uint32_t tag)
     if (!s) {
         return 0;
     }
-    uint32_t n = s->n, k = 0;
+    uint32_t n = s->n, out = 0;
     if (n > O2N_SPANSET_CAP) {
         return 0;
     }
-    for (uint32_t i = 0; i < n && !k; i++) {
-        k = s->e[i].tag == tag;
+    while (out < n && s->e[out].tag != tag) {
+        out++;
     }
-    if (!k) {
+    if (out == n) {
         return 0;
     }
     w_begin(s);
-    uint32_t out = 0;
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = out + 1; i < n; i++) {
         if (s->e[i].tag != tag) {
-            if (out != i) {
-                put(&s->e[out], &s->e[i]);
-            }
-            out++;
+            put(&s->e[out++], &s->e[i]);
         }
     }
     ST(&s->n, out);

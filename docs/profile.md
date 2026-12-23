@@ -317,6 +317,27 @@ allocation ceilings that must stay large enough for the display across render ch
 
 ### Record diagnostics
 
+A main-module `probe` note of `diag:<32 lowercase hex module ID> <label>`
+selects a diagnostics-only register snapshot. Boot checks the module ID and
+instruction before installing the probe. The first 256 hits per site log
+thread, frame, caller and selected registers before the original instruction.
+Use these standalone, without `probe_if` or `probe_values`.
+For a bounded, non-nested request trace, `begin21` samples a printable path
+at x21 and `bind21` associates x21 as the handle on that thread. Labels
+starting with `watch19-` sample four words only when x19 matches the bound
+handle. `end21` closes the matching x21 scope. The first 64 requests get
+unique slots. Unrelated hits do not consume the watch limit. Large or failed
+maps sample saved stack words for exact handle or resource matches.
+`watch19-dispatch` captures the pointer at handle +8. `watch19-decide` logs
+w9 and samples the flags at resource +12 before cleanup. `work19-in` and
+`work19-out` bracket a function with x19 as resource and x29 as a stable
+frame pointer. `map-worker` identifies an active frame on the mapping stack.
+`init19-in/out` additionally sample the virtual target at [x8 + 0x58] on
+entry and w0/w9 on exit, with x20 as object. `map-active` records the same
+thread's open calls even if the frame walk is incomplete. Map scans include
+request size. Compare the resource with the dispatch snapshot. A saved word alone is a clue,
+not proof of ownership, and a missing match does not exclude a dependency.
+
 `record_trace` is optional and version-specific. With Diagnostics on, the
 runtime checks the ExeFS update version, the first 16 bytes of the `main` module ID and all three
 instruction signatures before rewriting. Two spare probe slots are required.

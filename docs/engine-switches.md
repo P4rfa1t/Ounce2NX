@@ -19,7 +19,7 @@ backing eligibility and SD spill capacity.
 | `memory_pack_burst` | `off`, `on`, `urgent`, `auto` | `off` | `on` allows a full burst after a failed map, during a fast drop in free memory, or below 96 MiB free. `urgent` uses the first two triggers. `auto` uses recent packing and card-read costs when low free memory is the only trigger. |
 
 `cardlog.h` defines sequential swap slot allocation and host-tested read
-planning. The runtime splits swap writes into 512 KiB pieces by default.
+planning. The runtime splits swap writes into 128 KiB pieces by default.
 It merges same-page demand requests ahead of prefetch,
 batches dirty-slot flushes,
 and flushes before reading a dirty slot or closing the file. `logflush.h`

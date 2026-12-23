@@ -122,32 +122,90 @@ static int dkFenceWait(DkFence *f, int64_t timeout)
 #include "../src/runtime/nvn_wait_storage.h"
 #include "../src/runtime/nvn_dk.c"
 
+#ifdef O2N_TEST_THREADS
+#include <pthread.h>
+
+enum { SLOT_COUNT = 65536 };
+static uint64_t concurrent_map[SLOT_COUNT / 64];
+static uint32_t first_word;
+
+static void *release_slots(void *arg)
+{
+    for (uint32_t i = *(uint32_t *)arg; i < SLOT_COUNT; i += 2) {
+        o2n_slotmap_free(concurrent_map, i);
+        o2n_slotmap_note(&first_word, i);
+    }
+    return NULL;
+}
+
+static void concurrent_slots(void)
+{
+    pthread_t threads[2];
+    uint32_t starts[] = {0, 1};
+    static bool taken[SLOT_COUNT];
+    memset(concurrent_map, 0xff, sizeof(concurrent_map));
+    first_word = SLOT_COUNT / 64;
+    for (unsigned i = 0; i < 2; i++) {
+        assert(!pthread_create(&threads[i], NULL, release_slots, &starts[i]));
+    }
+    /* Refill while both producers clear adjacent bits in the same words.
+       Join on a full scan, then require every remaining hole to be found. */
+    uint32_t count = 0;
+    for (unsigned pass = 0; pass < 2; pass++) {
+        uint32_t slot;
+        while ((slot = o2n_slotmap_next(concurrent_map, SLOT_COUNT, &first_word)) < SLOT_COUNT) {
+            assert(!taken[slot]);
+            taken[slot] = true;
+            o2n_slotmap_take(concurrent_map, slot);
+            count++;
+        }
+        if (!pass) {
+            assert(!pthread_join(threads[0], NULL));
+            assert(!pthread_join(threads[1], NULL));
+        }
+    }
+    assert(count == SLOT_COUNT);
+}
+#endif
+
 static void slots(void)
 {
     enum { N = 65536 };
     uint64_t map[N / 64] = {0};
+    uint32_t word = 0;
     assert(sizeof(map) == 8192 && o2n_slotmap_first(map, 0) == 0);
     for (uint32_t pass = 0; pass < 2; pass++) {
         for (uint32_t i = 0; i < N; i++) {
-            assert(o2n_slotmap_first(map, N) == i);
+            assert(o2n_slotmap_next(map, N, &word) == i);
             o2n_slotmap_take(map, i);
             o2n_slotmap_take(map, i);
         }
-        assert(o2n_slotmap_first(map, N) == N);
+        assert(o2n_slotmap_next(map, N, &word) == N);
         const uint32_t holes[] = {0, 63, 64, 1023, 1024, N - 1};
         for (unsigned i = 0; i < sizeof(holes) / sizeof(*holes); i++) {
             o2n_slotmap_free(map, holes[i]);
+            o2n_slotmap_note(&word, holes[i]);
             o2n_slotmap_free(map, holes[i]);
+            o2n_slotmap_note(&word, holes[i]);
         }
         for (unsigned i = 0; i < sizeof(holes) / sizeof(*holes); i++) {
-            assert(o2n_slotmap_first(map, N) == holes[i]);
+            assert(o2n_slotmap_next(map, N, &word) == holes[i]);
+            /* Allocation failed before take. The slot stays available. */
+            assert(o2n_slotmap_next(map, N, &word) == holes[i]);
             o2n_slotmap_take(map, holes[i]);
         }
-        assert(o2n_slotmap_first(map, N) == N);
+        assert(o2n_slotmap_next(map, N, &word) == N);
         for (uint32_t i = N; i-- > 0;) {
             o2n_slotmap_free(map, i);
+            o2n_slotmap_note(&word, i);
         }
     }
+    /* Simulate a release between the allocator's exchange and its
+       publication of a later candidate. The earlier hole wins. */
+    word = N / 64;
+    o2n_slotmap_note(&word, 63);
+    o2n_slotmap_note(&word, N - 1);
+    assert(word == 0);
     map[0] = UINT64_MAX;
     map[1] = 3;
     assert(o2n_slotmap_first(map, 65) == 65);
@@ -327,6 +385,9 @@ static void fence_prefixes(void)
 int main(void)
 {
     slots();
+#ifdef O2N_TEST_THREADS
+    concurrent_slots();
+#endif
     constants();
     rasterizer();
     swaps();

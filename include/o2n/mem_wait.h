@@ -89,6 +89,19 @@ static inline bool o2n_wait_yield_to_card(uint32_t taken, bool card_work)
     return card_work && !(taken & O2N_WAIT_PRESSURE);
 }
 
+/* Keep the restore qualifier across pacing without replaying card work. */
+static inline uint32_t o2n_wait_repost_pressure(uint32_t taken)
+{
+    uint32_t pressure = taken & O2N_WAIT_PRESSURE;
+    return pressure ? pressure | (taken & O2N_WAIT_RESTORE) : 0;
+}
+
+static inline bool o2n_restore_short_poll(uint32_t taken, bool critical, uint64_t cpu, uint64_t heap)
+{
+    return (taken & (O2N_WAIT_MAP | O2N_WAIT_RESTORE | O2N_WAIT_GPU)) ==
+               (O2N_WAIT_MAP | O2N_WAIT_RESTORE) && (critical || cpu || heap);
+}
+
 /* A changed owner or release sequence restarts the no-progress timer,
    never the absolute deadline. */
 typedef struct {
@@ -119,4 +132,32 @@ static inline uint64_t o2n_pool_margin(uint64_t bytes)
     }
     return bytes >= (32ull << 20) ? 64ull << 20 : bytes * 2;
 }
+/* An extra 512 MiB of runway for sampling stable CPU pages. Only the
+   ordinary supervisor may use it, never ahead of demand or a restore. */
+static inline bool o2n_heap_runway(bool enabled, uint64_t threshold, uint64_t left, bool busy)
+{
+    return enabled && !busy && threshold && left >= threshold && left >= (512ull << 20) &&
+           left - threshold < (512ull << 20);
+}
+
+/* Fill the gap between regular heap ticks only while real headroom is low.
+   Leave the fault reserve plus scratch space untouched by this extra work. */
+static inline bool o2n_heap_topup(bool enabled, bool pressure, bool busy, uint64_t left)
+{
+    return enabled && pressure && !busy && left >= (20ull << 20) && left < (96ull << 20);
+}
+
+static inline bool o2n_heap_extra_due(uint64_t elapsed_ns, uint64_t since_extra_ns)
+{
+    return elapsed_ns >= 5000000 && elapsed_ns < 10000000 && since_extra_ns >= 10000000;
+}
+
+/* Extra background work only during an observed drop or a large burst.
+   A hint is not a failed mapping and must not set the OOM request bit. */
+static inline bool o2n_map_lookahead(bool early, uint64_t threshold, uint64_t left,
+                                     bool falling, uint64_t margin)
+{
+    return early && left < threshold && (falling || margin >= (32ull << 20));
+}
+
 extern uint64_t g_o2n_phys_progress;

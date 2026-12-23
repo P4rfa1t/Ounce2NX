@@ -11,6 +11,20 @@ import sdftp
 
 
 class Deployment(unittest.TestCase):
+    def test_fps_high_patch_condition(self):
+        lines = [('profile', 'patch = @fps_high main+0x0 0x1 0x2')]
+        with patch.object(sdftp, 'profile_lines', return_value=lines):
+            self.assertEqual(sdftp.read_patches('.'), ([], ['@fps_high main+0x0 0x1 0x2']))
+        for line, message in (
+            ('patch = @fps_higher main+0x0 0x1 0x2', 'no option line above declares'),
+            ('option = fps_high on High FPS', 'fps_high is a built-in patch condition'),
+        ):
+            lines = [('profile', line)]
+            with self.subTest(line=line), patch.object(sdftp, 'profile_lines', return_value=lines):
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                    sdftp.read_patches('.')
+                self.assertIn(message, err.getvalue())
+
     def test_optional_and_required(self):
         prof = {'shader_pack': __file__}
         optional = '@fx:on 0000000000000001 0000000000000002'

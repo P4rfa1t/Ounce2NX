@@ -36,6 +36,8 @@
 #define O2N_OPTION_NAME_MAX 16
 #define O2N_OPTION_LABEL_MAX 64
 #define O2N_OPTION_NOTE_MAX 96
+/* Built-in patch condition index (stored as index + 1 in O2nPatch.option). */
+#define O2N_OPTION_FPS_HIGH (UINT8_MAX - 1u)
 #define O2N_ROMFS_HIDE_LEN 160
 /* exefs_hide lines in game.ini: at most one per subsdk module. */
 #define O2N_EXEFS_HIDE_MAX 10
@@ -422,12 +424,13 @@ typedef struct {
     char name[O2N_NAME_MAX];
     char name_zh_hans[O2N_NAME_MAX]; /* optional display name for Settings */
     /* Option sets, in file order. A malformed, duplicate or excess option
-       line, or a patch naming a set not declared above it, sets
-       option_bad_line (1-based); the boot then refuses. */
+       line, or a patch with an unknown condition, sets option_bad_line
+       (1-based); the boot then refuses. */
     O2nOption option[O2N_OPTION_MAX];
     uint32_t option_count;
     uint32_t option_bad_line;
-    /* Word patches from the game profile (o2n/patch.h). */
+    /* Word patches from the game profile (o2n/patch.h). A patch can also
+       use @fps_high, enabled when fps_limit is off or above 30. */
     O2nPatch patch[O2N_PATCH_MAX];
     uint32_t patch_count;
     /* Patch lines that did not parse or did not fit: the boot refuses. */
@@ -1078,7 +1081,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path);
    member of a group, a choice for any member decides: the first member
    chosen on is on, the others are off. A member of the upscale group
    follows cfg's upscaling instead (o2n_upscaling_member; with none, the
-   plain member), and *chosen says whether upscaling is set. */
+   plain member), and *chosen says whether upscaling is set. The built-in
+   O2N_OPTION_FPS_HIGH requires cfg and leaves *chosen false. */
 bool o2n_option_on(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t k, bool *chosen);
 /* The length of name's group ("res" in "res:720"), 0 if it has none. */
 size_t o2n_option_group_len(const char *name);

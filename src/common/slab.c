@@ -48,7 +48,7 @@ bool o2n_slab_grow(O2nSlab *s, size_t size)
         return false;
     }
     o2n_spin_lock(&s->lock);
-    s->pages = (uint32_t)pages;
+    __atomic_store_n(&s->pages, (uint32_t)pages, __ATOMIC_RELAXED);
     o2n_spin_unlock(&s->lock);
     return true;
 }
@@ -67,17 +67,11 @@ size_t o2n_slab_trim(O2nSlab *s, size_t step)
     }
     size_t keep = (used + sp - 1) / sp * sp;
     if (keep < s->pages) {
-        s->pages = (uint32_t)keep;
+        __atomic_store_n(&s->pages, (uint32_t)keep, __ATOMIC_RELAXED);
     }
     size_t out = (size_t)s->pages << O2N_SLAB_PAGE_SHIFT;
     o2n_spin_unlock(&s->lock);
     return out;
-}
-
-bool o2n_slab_owns(const O2nSlab *s, const void *p)
-{
-    const uint8_t *b = (const uint8_t *)p;
-    return s->base && b >= s->base && b < s->base + ((size_t)s->pages << O2N_SLAB_PAGE_SHIFT);
 }
 
 /* First run of n free pages; -1 if none. Lock held. */

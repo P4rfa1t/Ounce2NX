@@ -5,6 +5,7 @@
  */
 
 #include "o2n/gate.h"
+#include "o2n/gamelog.h"
 #ifndef O2N_THREAD_TEST
 #include "o2n/zram.h"
 #include "o2n/mem_wait.h"
@@ -1981,7 +1982,8 @@ static uint64_t phys_free(void)
 
 typedef struct {
     uint64_t changed, deferred;
-    uint64_t unbacked, available;
+    uint64_t unbacked, available, admission_need, admission_free;
+    bool lazy_edges, sparse;
     uint32_t crossings;
     uint32_t undo_rc;
     bool retry_restore;
@@ -2036,18 +2038,39 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
     if (have_alias && v.known && !v.resident && v.out == size) {
         return 0; /* Every requested page is already logically mapped. */
     }
-    if (have_alias && v.known && !v.resident && end <= side &&
-        o2n_gb_lazy_plan(&g_o2n_gb, addr, size, free, &plan)) {
+    /* A short head or tail can be the only admission cost of a large
+       request. Defer fresh pages too when paying it would eat the reserve.
+       Never reinterpret compressed or already resident pages as zeros. */
+    if (have_alias && v.known && !v.resident && !v.out && end <= side &&
+        o2n_gb_defer_fresh(&g_o2n_gb, addr, size, free)) {
+        change->sparse = true;
+        change->admission_free = free;
+        change->deferred = size;
+        need = 0;
+        rc = 0;
+    } else if (have_alias && v.known && !v.resident && end <= side &&
+        o2n_gb_lazy_plan(&g_o2n_gb, addr, size,
+                         size >= O2N_GB_LAZY_MIN ? UINT64_MAX : free, &plan)) {
+        /* Plan large maps independently of current headroom. If only the
+           edges are short, report those instead of an eager full-map need. */
+        change->lazy_edges = true;
+        change->admission_free = free;
+        change->admission_need = plan.head + plan.tail;
+        if (!o2n_gb_phys_fits(free, change->admission_need)) {
+            return O2N_COMMIT_RC_LIMIT;
+        }
         need = plan.head + plan.tail;
         rc = o2n_gb_apply_lazy(&g_o2n_gb, &plan, &k_gate_gb_ops,
                                &change->deferred, &change->undo_rc);
     } else {
         /* Preserve the granularity of the out bitmap. If an eager map hits
            part of an out chunk, back the rest too in the same kernel call. */
-        uint64_t lo = o2n_gb_is_out(&g_o2n_gb, addr) ? addr & ~mask : addr;
-        uint64_t hi = (end & mask) && o2n_gb_is_out(&g_o2n_gb, end - 1)
+        uint64_t lo = o2n_gb_full_out(&g_o2n_gb, addr) ? addr & ~mask : addr;
+        uint64_t hi = (end & mask) && o2n_gb_full_out(&g_o2n_gb, end - 1)
                           ? (end | mask) + 1 : end;
         need = v.known ? hi - lo - v.resident : hi - lo;
+        change->admission_free = free;
+        change->admission_need = need;
         if (!o2n_gb_phys_fits(free, need)) {
             return O2N_COMMIT_RC_LIMIT;
         }
@@ -2165,6 +2188,8 @@ static void phys_trace(const uint64_t *in, const PhysChange *change, uint64_t no
 }
 
 /* MapPhysicalMemory (0x2C) or UnmapPhysicalMemory (0x2D). */
+static uint64_t g_map_wait_ticks, g_map_rounds, g_map_large_failed;
+
 static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site,
                       uint64_t caller, uint64_t game_fp)
 {
@@ -2173,7 +2198,12 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
     uint64_t now = 0;
     uint32_t tries = 0;
     uint32_t empty0 = __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE);
+    bool large = n == 0x2C && in[1] >= (16ull << 20);
+    if (large) {
+        o2n_gpu_forecast(in[1]);
+    }
     uint32_t rc = phys_try(n, in, &change, &now);
+    uint64_t wait_start = o2n_commit_rc_waits(rc) ? armGetSystemTick() : 0;
     uint32_t limit = o2n_commit_tries(&g_o2n_commit, tls_base());
     uint32_t empty_max = g_o2n_commit.oom_tries ? 10u : 2u;
     while (!change.undo_rc && o2n_commit_rc_waits(rc) && tries < limit &&
@@ -2193,11 +2223,38 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
     if (n == 0x2C && (change.crossings || in[1] >= PHYS_TRACE_MIN)) {
         phys_trace(in, &change, now, rc, caller, game_fp);
     }
+    if (change.sparse && g_o2n_gfx.diagnostics) {
+        static uint32_t logged;
+        if (large || take_log_slot(&logged, 16)) {
+            O2N_INFO("map admission: deferred fragments addr=%lx bytes=%lu free=%lu waits=%u",
+                     (unsigned long)in[0], (unsigned long)in[1],
+                     (unsigned long)change.admission_free, tries);
+        }
+    }
     if (change.undo_rc) {
         O2N_ERR("game memory: could not undo the leading fragment of a failed deferred map "
                 "at 0x%lx (map 0x%x, rollback 0x%x)", (unsigned long)in[0], rc, change.undo_rc);
     }
+    if (n == 0x2C && (large || rc) && g_o2n_gfx.diagnostics) {
+        uint64_t tid = 0;
+        o2n_gate_own_priority(&tid);
+        o2n_probe_map(tid, game_fp, in[0], in[1], rc);
+    }
+    if (large && rc) {
+        __atomic_add_fetch(&g_map_large_failed, 1, __ATOMIC_RELAXED);
+    }
     if (tries && n == 0x2C) {
+        uint64_t ticks = armGetSystemTick() - wait_start;
+        __atomic_add_fetch(&g_map_wait_ticks, ticks, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_map_rounds, tries, __ATOMIC_RELAXED);
+        if (g_o2n_gfx.diagnostics && (large || rc)) {
+            O2N_INFO("map admission: bytes=%lu mode=%s need=%lu free=%lu waits=%u us=%lu rc=%x",
+                     (unsigned long)in[1], change.retry_restore ? "restore/lock" :
+                     change.sparse ? "sparse" : change.lazy_edges ? "edges" : "eager",
+                     (unsigned long)change.admission_need,
+                     (unsigned long)change.admission_free, tries,
+                     (unsigned long)(armTicksToNs(ticks) / 1000), rc);
+        }
         __atomic_add_fetch(rc ? &p->oom_failed : &p->oom_waited, 1, __ATOMIC_RELAXED);
         if (take_log_slot(&g_phys_oom_logged, PHYS_FAIL_LOGGED)) {
             char where_oom[48];
@@ -2222,6 +2279,13 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
         if (take_log_slot(&g_phys_fail_logged, PHYS_FAIL_LOGGED) ||
             (k & 63) == 0) {
             o2n_gate_describe(site, where, sizeof(where));
+            if (rc && g_o2n_gfx.diagnostics) {
+                uint64_t tid = 0;
+                o2n_gate_own_priority(&tid);
+                O2N_INFO("diag map tid=%lu frame=%u addr=%lx bytes=%lu rc=%x", (unsigned long)tid,
+                         __atomic_load_n(&g_o2n_gfx.game_frames, __ATOMIC_RELAXED),
+                         (unsigned long)in[0], (unsigned long)in[1], rc);
+            }
             O2N_ERR("game memory: MapPhysicalMemory(0x%lx, %lu KiB) at %s failed with 0x%x "
                     "(failure %lu%s); %lu MiB logically mapped by the game (%lu MiB without "
                     "backing), lazy heap %lu MiB; %lu MiB free in the process",
@@ -2286,6 +2350,14 @@ void o2n_gate_phys_status(bool final)
              unmaps = __atomic_load_n(&p->unmaps, __ATOMIC_RELAXED),
              failed = __atomic_load_n(&p->failed, __ATOMIC_RELAXED);
     uint64_t calls = maps + unmaps + failed;
+    if (final || (g_o2n_gfx.diagnostics && calls != last)) {
+        O2N_INFO("map pressure: waits=%lu retry_ms=%lu failures=%lu large_failed=%lu",
+                 (unsigned long)__atomic_load_n(&g_map_rounds, __ATOMIC_RELAXED),
+                 (unsigned long)(armTicksToNs(__atomic_load_n(&g_map_wait_ticks,
+                                                              __ATOMIC_RELAXED)) / 1000000),
+                 (unsigned long)failed,
+                 (unsigned long)__atomic_load_n(&g_map_large_failed, __ATOMIC_RELAXED));
+    }
     if (g_o2n_gfx.diagnostics) {
         static int64_t prev_logical, prev_backing;
         int64_t logical = (int64_t)__atomic_load_n(&p->mapped, __ATOMIC_RELAXED);
@@ -2756,7 +2828,11 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
                 if (mi.type == MemType_Heap) {
                     low = mi.addr;
                 } else if (mi.type == MemType_Unmapped && o2n_gb_is_out(&g_o2n_gb, low - 1)) {
-                    low = (low - 1) & ~(O2N_GB_CHUNK - 1);
+                    uint64_t start = mi.addr, end = low;
+                    if (!o2n_gb_query(&g_o2n_gb, low - 1, &start, &end)) {
+                        break;
+                    }
+                    low = start;
                 } else {
                     break;
                 }

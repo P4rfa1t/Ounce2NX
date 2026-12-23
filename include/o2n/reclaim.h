@@ -136,6 +136,23 @@ static inline uint64_t o2n_reclaim_pause_budget(uint64_t requested, bool backgro
                ? O2N_RECLAIM_BG_PAUSE_NS : requested;
 }
 
+/* Keep the fast path for a rapid fall or the last 32 MiB, even inside
+   the hurry band. Service requests and failed maps retain their deadlines. */
+static inline bool o2n_reclaim_paced(bool failed, bool service, bool falling, uint64_t available)
+{
+    return !failed && !service && !falling && available > (32ull << 20);
+}
+
+static inline void o2n_reclaim_pace(uint64_t *pause_ns, uint64_t *gap_ns)
+{
+    if (*pause_ns > 4000000ull) {
+        *pause_ns = 4000000ull;
+    }
+    if (*gap_ns < 16000000ull) {
+        *gap_ns = 16000000ull;
+    }
+}
+
 /* A failed allocation can use zeroed finalized data after a complete zero-page scan
    even when that scan found some, but fewer than the target bytes. */
 static inline bool o2n_reclaim_kept_needed(bool failed, bool stopped, uint64_t got,
@@ -171,6 +188,14 @@ static inline bool o2n_gpu_cold_allowed(uint64_t size, uint32_t idle, int live,
                                         bool writable, bool fenced)
 {
     return size >= (32ull << 20) && idle >= 300 && live == 0 && !writable && fenced;
+}
+
+/* Partial backing alone is not evidence of a drained texture pool. */
+static inline bool o2n_gpu_cold_partial(uint32_t flags, uint64_t size, uint64_t pages,
+                                        uint64_t texture_bytes, bool drained)
+{
+    return flags == 0x21 && !(size & 65535u) && pages && pages < size / 4096 &&
+           texture_bytes && drained;
 }
 
 void o2n_reclaim_pack_setup(bool early, uint32_t burst_mode);

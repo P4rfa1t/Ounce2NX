@@ -9,28 +9,34 @@
 static void conversion(void)
 {
     _Alignas(8) uint8_t data[2 * O2N_RAWGOB] = {0};
-    uint32_t hash[2] = {0};
-    assert(!o2n_rawgob_convert(data, 512, hash, 0, 0, o2n_rawgob_swap));
+    uint32_t hash[2][O2N_RAWGOB_UNITS] = {0};
+    assert(!o2n_rawgob_convert(data, 512, hash[0], 0, 0, o2n_rawgob_swap));
     for (unsigned i = 0; i < sizeof(data); i++) {
         data[i] = (uint8_t)(i / 32);
     }
     /* The CPU flush converted one 128-byte unit before the first bind. */
     o2n_rawgob_swap(data + 128, 128);
-    assert(o2n_rawgob_convert(data, 512, hash, 128, 256, o2n_rawgob_swap));
-    assert(o2n_rawgob_convert(data + 512, 512, hash + 1, 0, 0, o2n_rawgob_swap));
+    assert(o2n_rawgob_convert(data, 512, hash[0], 128, 256, o2n_rawgob_swap));
+    assert(o2n_rawgob_convert(data + 512, 512, hash[1], 0, 0, o2n_rawgob_swap));
     for (unsigned i = 0; i < sizeof(data); i++) {
         unsigned chunk = i / 32;
         unsigned lane = chunk % 4;
         assert(data[i] == (lane == 1 ? chunk + 1 : lane == 2 ? chunk - 1 : chunk));
     }
+    uint8_t unchanged[O2N_RAWGOB - O2N_RAWGOB_UNIT];
+    memcpy(unchanged, data + 512 + O2N_RAWGOB_UNIT, sizeof(unchanged));
     data[512 + 32] = 99;
     data[512 + 64] = 42;
-    assert(!o2n_rawgob_convert(data, 512, hash, 0, 0, o2n_rawgob_swap));
-    assert(o2n_rawgob_convert(data + 512, 512, hash + 1, 0, 0, o2n_rawgob_swap));
+    assert(!o2n_rawgob_convert(data, 512, hash[0], 0, 0, o2n_rawgob_swap));
+    assert(o2n_rawgob_convert(data + 512, 512, hash[1], 0, 0, o2n_rawgob_swap));
     assert(data[544] == 42 && data[576] == 99);
-    assert(!o2n_rawgob_convert(data + 512, 512, hash + 1, 0, 0, o2n_rawgob_swap));
+    assert(!memcmp(unchanged, data + 512 + O2N_RAWGOB_UNIT, sizeof(unchanged)));
+    assert(!o2n_rawgob_convert(data + 512, 512, hash[1], 0, 0, o2n_rawgob_swap));
     memset(data, 0, 512);
-    assert(!o2n_rawgob_convert(data, 512, hash, 0, 0, o2n_rawgob_swap) && !hash[0]);
+    assert(!o2n_rawgob_convert(data, 512, hash[0], 0, 0, o2n_rawgob_swap));
+    for (unsigned i = 0; i < O2N_RAWGOB_UNITS; i++) {
+        assert(!hash[0][i]);
+    }
 
     uint64_t used = 0;
     assert(o2n_rawgob_take(&used, 1, 65) == 0);

@@ -84,6 +84,7 @@ void o2n_probe_name(uint32_t i, char *out, size_t size);
 /* The probe veneers' target (hook_asm.s): saves x0..x30, sp and the flags,
    calls o2n_probe_frame(w17, regs) with regs[31] the game's sp, restores
    them. */
+void o2n_probe_map(uint64_t tid, uint64_t fp, uint64_t addr, uint64_t bytes, uint32_t rc);
 void o2n_probe_entry(void);
 void o2n_probe_frame(uint32_t index, uint64_t *regs);
 void o2n_probe_set_records(uint32_t first, const O2nRecordTrace *trace);

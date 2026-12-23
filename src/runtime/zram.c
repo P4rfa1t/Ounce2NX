@@ -12,6 +12,7 @@
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
 #include "o2n/log.h"
+#include "o2n/mem_wait.h"
 #include "o2n/reclaim.h"
 #include "o2n/zram.h"
 #include "lzram_review.h"
@@ -1272,23 +1273,41 @@ uint64_t o2n_lzram_publish(uint64_t addr, uint32_t rec, uint64_t target)
 
 /* One bounded supervisor slice. The process system resource is page-table
    accounting, separate from the store's physical pages. Keep 4 MiB spare. */
-void o2n_lzram_tick(uint64_t left, bool urgent, bool early)
+static uint64_t g_runway_saved, g_runway_slices;
+static uint64_t g_extra_slices, g_extra_saved, g_extra_attempts;
+
+uint64_t o2n_lzram_tick(uint64_t left, bool urgent, bool early, bool runway, bool topup)
 {
     static O2nReview queue;
-    early = early && g_heap_requested;
+    /* One bounded extra pass budget per launch. Published savings are not
+       a reservation: later faults may consume them again. */
+    runway = runway && !early && g_heap_requested && g_store_bytes == (64ull << 20) &&
+             g_runway_saved < (16ull << 20);
+    early = (early || runway) && g_heap_requested;
     static uint64_t cursor, last;
     O2nCommit *c = &g_o2n_commit;
     uint64_t limit = __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE);
     /* SetHeapSize can grow later. Do not consume the one start attempt. */
     if (!lazy_heap_ready(limit) || (g_attempted && !g_z.on)) {
-        return;
+        return 0;
     }
     uint64_t count = limit >> c->shift;
     u64 now = armGetSystemTick();
-    if (last && armTicksToNs(now - last) < 10000000ull) {
-        return;
+    static uint64_t last_extra;
+    uint64_t elapsed = armTicksToNs(now - last);
+    bool extra = last && elapsed < 10000000ull;
+    if (extra) {
+        /* Never postpone the regular scan. Extra slices only drain already
+           mature CPU samples and cannot advance a lap or select a GPU page. */
+        if (!topup || urgent || !early || !g_z.on || g_store_bytes != (64ull << 20) ||
+            queue.read == queue.write || !o2n_lzram_may_give(false) ||
+            !o2n_heap_extra_due(elapsed, armTicksToNs(now - last_extra))) {
+            return 0;
+        }
+        last_extra = now;
+    } else {
+        last = now;
     }
-    last = now;
     u64 total, used;
     if (svcGetInfo(&total, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0) ||
         svcGetInfo(&used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0) ||
@@ -1297,36 +1316,46 @@ void o2n_lzram_tick(uint64_t left, bool urgent, bool early)
             O2N_ERR("ram_compression: fallback, insufficient system resource");
             g_attempted = true;
         }
-        return;
+        return 0;
     }
     if (!g_attempted) {
         if ((c->cap >> c->shift) > (1ull << 20) || !o2n_lzram_start()) {
             /* The game can shrink the heap between the two limit reads. */
             if (!o2n_lzram_heap_ready(__atomic_load_n(&c->limit, __ATOMIC_ACQUIRE))) {
-                return;
+                return 0;
             }
             g_attempted = true;
             O2N_ERR("ram_compression: fallback to physical track only");
-            return;
+            return 0;
         }
         g_attempted = true;
         O2N_INFO("ram_compression: lazy track active, direct heap, %lu MiB store",
                  (unsigned long)(g_store_bytes >> 20));
     }
-    if (early && o2n_restore_refill(__atomic_load_n(&g_z.buffer_held, __ATOMIC_ACQUIRE),
+    if (early && !runway && !extra && o2n_restore_refill(__atomic_load_n(&g_z.buffer_held, __ATOMIC_ACQUIRE),
                                     left, urgent)) {
         restore_buffer(true, 1ull << c->shift);
     }
     if ((!early && left >= (512ull << 20)) || (!g_heap_requested && left >= (192ull << 20)) ||
         !o2n_lzram_may_give(urgent)) {
-        return;
+        return 0;
     }
     uint64_t size = 1ull << c->shift;
-    for (unsigned i = 0, attempts = 0; i < 512 && attempts < 8 &&
-         armTicksToNs(armGetSystemTick() - now) < 2000000; i++) {
+    if (runway) {
+        g_runway_slices++;
+    }
+    uint64_t published = 0;
+    g_extra_slices += extra;
+    unsigned max_attempts = extra ? 2u : runway ? 4u : 8u;
+    unsigned budget_ns = extra ? 500000u : runway ? 1000000u : 2000000u;
+    for (unsigned i = 0, attempts = 0; i < 512 && attempts < max_attempts &&
+         armTicksToNs(armGetSystemTick() - now) < budget_ns; i++) {
         uint64_t idx;
         uint32_t ms = (uint32_t)(now / 19200ull);
-        bool review = early && !(i & 1) && o2n_review_due(&queue, ms, &idx);
+        bool review = early && (extra || !(i & 1)) && o2n_review_due(&queue, ms, &idx);
+        if (extra && !review) {
+            break;
+        }
         if (review) {
             if (idx >= count || !g_z.sample[idx]) {
                 continue;
@@ -1377,11 +1406,24 @@ void o2n_lzram_tick(uint64_t left, bool urgent, bool early)
         }
         attempts++;
         uint32_t rec = pack(idx);
-        if (rec && o2n_reclaim_lazy_publish(addr, rec, target)) {
+        uint64_t saved = rec ? o2n_reclaim_lazy_publish(addr, rec, target) : 0;
+        if (extra) {
+            g_extra_attempts++;
+            g_extra_saved += saved;
+        }
+        if (saved) {
+            published += saved;
             g_z.review_saved += review;
             o2n_commit_oom_freed(c);
+            if (runway) {
+                g_runway_saved += saved;
+                if (g_runway_saved >= (16ull << 20)) {
+                    break;
+                }
+            }
         }
     }
+    return published;
 }
 
 static uint64_t pattern(uint64_t i)
@@ -1461,6 +1503,11 @@ void o2n_lzram_log_status(bool final)
                  __atomic_load_n(&g_z.buffer_released, __ATOMIC_RELAXED),
                  __atomic_load_n(&g_z.buffer_hits, __ATOMIC_RELAXED));
     }
+    O2N_INFO("RAM heap topup: slices=%lu attempts=%lu published_KiB=%lu",
+             (unsigned long)g_extra_slices, (unsigned long)g_extra_attempts,
+             (unsigned long)(g_extra_saved >> 10));
+    O2N_INFO("RAM early heap: slices=%lu published_KiB=%lu", (unsigned long)g_runway_slices,
+             (unsigned long)(g_runway_saved >> 10));
     O2N_INFO("RAM compression detail: reviewed=%lu saved=%lu failures restore=%lu store=%lu "
              "unmap=%lu other=%lu quarantined_pages=%lu", (unsigned long)g_z.reviewed, (unsigned long)g_z.review_saved,
              (unsigned long)g_z.failed_restore, (unsigned long)g_z.failed_store,

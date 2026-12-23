@@ -275,8 +275,8 @@ static void cleanup(void)
 /* One game.ini entry hook (game_log, probe) at g's module offset, as veneer
    `index` to target: the module must exist, the offset be in its text and
    the word there (as rewritten) be g's. Returns 0, or -1 with err set. */
-/* The runtime address of a module's text, or of the profile's code cave
-   (cave_addr), and its size in bytes; 0 if there is no such module. */
+/* The runtime address and branchable span of a module's text (including its
+   last RX page's padding) or the profile's code cave; 0 for a missing module. */
 static uint64_t module_text(const char *name, uint64_t cave_addr, uint32_t cave_bytes,
                             uint32_t *size)
 {
@@ -290,7 +290,12 @@ static uint64_t module_text(const char *name, uint64_t cave_addr, uint32_t cave_
         const O2nModuleLayout *ml = &g_b.lay.mod[m];
         if (strcmp(ml->name, name) == 0) {
             if (size) {
-                *size = ml->hdr.seg[0].size;
+                uint32_t text = ml->hdr.seg[0].size;
+                uint32_t ro = ml->hdr.seg[1].mem_off;
+                uint64_t page_end = O2N_ALIGN_UP((uint64_t)text, 0x1000);
+                uint32_t end = ro < page_end ? ro : (uint32_t)page_end;
+                end &= ~3u;
+                *size = end > text ? end : text;
             }
             return g_b.dst + ml->offset;
         }
@@ -2671,6 +2676,23 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             const O2nPatch *g = &g_probes[i];
             if (o2n_patch_is_nro(g->module)) {
                 continue;
+            }
+            if (i < gi->probe_count && !strncmp(g->note, "diag:", 5)) {
+                if (!cfg->diagnostics) {
+                    continue;
+                }
+                uint8_t *image;
+                char id[33];
+                const O2nModuleLayout *ml = hook_place("diag", g, &image, rerr, sizeof(rerr));
+                if (!ml) {
+                    FAIL("diag probe: %s", rerr);
+                }
+                o2n_build_id_hex(ml->hdr.module_id, id);
+                if (strncmp(g->note + 5, id, 32) || g->note[37] != ' ' ||
+                    o2n_rd32(image + g->offset) != g->old_word) {
+                    FAIL("diag probe refused: module ID or instruction mismatch at %s+0x%x",
+                         g->module, g->offset);
+                }
             }
             const char *what = i == g_gate_slot    ? "present_gate"
                                : i == g_load_slot  ? "scene_gpu_time"

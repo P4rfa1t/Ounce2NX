@@ -273,12 +273,22 @@ int o2n_patch_apply(uint8_t *image, size_t text_size, size_t ro_off, size_t ro_s
             continue;
         }
         size_t o = p->offset;
-        if (o + 4 > text_size && (o < ro_off || o + 4 > ro_off + ro_size)) {
+        /* Only whole, aligned words in the last text page are padding. */
+        size_t page_tail = (0 - text_size) & 0xfffu;
+        bool padding = !(o & 3) && o >= text_size && o - text_size < page_tail &&
+                       o < ro_off && ro_off - o >= 4;
+        if ((o > text_size || text_size - o < 4) && !padding &&
+            (o < ro_off || o - ro_off > ro_size || ro_size - (o - ro_off) < 4)) {
             o2n_snprintf(err, errsz,
                          "patch %s+0x%x is outside its text (0x%lx bytes) and read-only data "
                          "(0x%lx..0x%lx)",
                          p->module, p->offset, (unsigned long)text_size, (unsigned long)ro_off,
                          (unsigned long)(ro_off + ro_size));
+            return -1;
+        }
+        if (padding && p->old_word != 0) {
+            o2n_snprintf(err, errsz, "patch %s+0x%x: text padding requires an old word of zero",
+                         p->module, p->offset);
             return -1;
         }
         uint32_t w;

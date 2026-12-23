@@ -30,7 +30,7 @@ static void config(const char *path)
 {
     parse(path, "", 0);
     assert(!game.memory_pack_card_mib);
-    assert(game.memory_pack_card_piece_kib == 512 && game.shader_code_ahead == 2 &&
+    assert(game.memory_pack_card_piece_kib == 128 && game.shader_code_ahead == 2 &&
            game.shader_code_small && !game.queue_scratch_kib);
     assert(game.log_write_ms == 2000 && game.log_sync_ms == 5000);
     parse(path, "memory_pack_card_piece_kib = 64\nshader_code_ahead = half\n"
@@ -535,13 +535,24 @@ static void yield_to_reads(void)
     g_writer_stop = false;
     g_o2n_cardq.readers = 1;
     uint64_t before = g_o2n_cardq.pause_ticks;
-    card_yield_to_reads();
-    assert(armTicksToNs(g_o2n_cardq.pause_ticks - before) == 250000);
-    before = g_o2n_cardq.pause_ticks;
+    uint64_t run_ns = 0;
+    g_card_urgent = true;
+    card_yield_to_reads(&run_ns);
     g_card_urgent = false;
-    card_yield_to_reads();
-    assert(armTicksToNs(g_o2n_cardq.pause_ticks - before) == 2000000);
-    assert(g_o2n_cardq.pause_cut == 2);
+    test_commit.oom_want = O2N_WAIT_PRESSURE;
+    card_yield_to_reads(&run_ns);
+    test_commit.oom_want = 0;
+    g_writer_stop = true;
+    card_yield_to_reads(&run_ns);
+    assert(!run_ns && g_o2n_cardq.pause_ticks == before);
+    g_writer_stop = false;
+    card_yield_to_reads(&run_ns);
+    assert(run_ns == O2N_CARDQ_PAUSE_NS);
+    assert(armTicksToNs(g_o2n_cardq.pause_ticks - before) == run_ns);
+    before = g_o2n_cardq.pause_ticks;
+    run_ns = O2N_CARDQ_RUN_PAUSE_NS;
+    card_yield_to_reads(&run_ns);
+    assert(g_o2n_cardq.pause_ticks == before && g_o2n_cardq.pause_cut == 4);
 }
 #endif
 

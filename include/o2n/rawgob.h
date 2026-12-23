@@ -3,13 +3,9 @@
  *
  * Every 128 bytes the two consoles' GOBs hold the 32-byte chunks at +32 and
  * +64 in each other's place. The exchange undoes itself, so each GOB must be
- * exchanged exactly once for each time the game writes it, also when the game
- * fills a texture in parts, or writes over some of it later. So a hash of
- * each GOB is kept as the runtime left it: a GOB whose bytes still give that
- * hash is done, any other was written since and is exchanged. A GOB of zeros
- * has hash 0, the same as one never looked at: the exchange changes nothing
- * there. The hashes have 32 bits: with 16, the test's model met two GOBs with
- * the same one.
+ * exchanged exactly once for each time the game writes it. Keep a hash per
+ * 128-byte unit so a partial GOB update leaves the other units in X1 order.
+ * An all-zero unit has hash 0 because the exchange does nothing to it.
  *
  * No allocation and no locks here: the caller keeps the hashes and serializes.
  */
@@ -18,6 +14,8 @@
 #include <stdint.h>
 
 #define O2N_RAWGOB 512u
+#define O2N_RAWGOB_UNIT 128u
+#define O2N_RAWGOB_UNITS (O2N_RAWGOB / O2N_RAWGOB_UNIT)
 #define O2N_RAWGOB_RUN 64u /* hashes are handed out in runs of this many */
 
 static inline uint32_t o2n_rawgob_hash(const uint8_t *p, uint32_t n)
@@ -46,28 +44,23 @@ static inline void o2n_rawgob_swap(uint8_t *p, uint32_t n)
     }
 }
 
-/* Remember the post-swap hash. The first scan may overlap a range
+/* Remember the post-swap hashes. The first scan may overlap a range
    already converted by a CPU flush, in 128-byte units. */
 static inline bool o2n_rawgob_convert(uint8_t *p, uint32_t len, uint32_t *last,
                                       uint32_t lo, uint32_t hi,
                                       void (*swap)(uint8_t *, uint32_t))
 {
-    uint32_t hash = o2n_rawgob_hash(p, len);
-    if (hash == *last) {
-        return false;
-    }
-    if (!hash || (!lo && hi == len)) {
+    bool changed = false;
+    for (uint32_t at = 0; at < len; at += O2N_RAWGOB_UNIT, last++) {
+        uint32_t hash = o2n_rawgob_hash(p + at, O2N_RAWGOB_UNIT);
+        if (hash && hash != *last && (at < lo || at >= hi)) {
+            swap(p + at, O2N_RAWGOB_UNIT);
+            hash = o2n_rawgob_hash(p + at, O2N_RAWGOB_UNIT);
+            changed = true;
+        }
         *last = hash;
-        return false;
     }
-    if (lo) {
-        swap(p, lo);
-    }
-    if (hi < len) {
-        swap(p + hi, len - hi);
-    }
-    *last = o2n_rawgob_hash(p, len);
-    return true;
+    return changed;
 }
 
 /* How far the texels at the two sides of a chunk's right edge lie apart, in
