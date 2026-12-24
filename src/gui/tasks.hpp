@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "engine.hpp"
+#include "json.hpp"
 
 namespace o2n::gui
 {
@@ -19,8 +19,12 @@ struct Task
     bool ok = false;   // the last run succeeded
     unsigned long long started = 0;  // order of the last start, on the count of `finished`
     unsigned long long finished = 0; // order of the last ends, across tasks
-    Progress progress;
     unsigned long long answered = 0; // `started` of the run that gave `result`
+    double done = 0;   // progress of the running command
+    double total = 0;
+    std::string unit;
+    std::string text;
+    std::string left;  // the time left, when the engine judges it ("about 1 h left")
     bool stopAsked = false; // Stop was pressed: its end is no failure
     std::string code;  // the last failure ("stopped" after a Stop)
     std::string error;
@@ -39,10 +43,12 @@ void startTask(const std::string& key, const std::vector<std::string>& args,
 void startFetchTask(const std::string& key, const std::vector<std::string>& args,
                     std::function<void(const Task&)> then = {});
 // Work the app does itself (an icon's conversion), shown as task `key` like
-// an engine command, with `text` as its progress: 0 when that task runs
-// already, else the run to end. endLocalTask ends it, failed when `code` is
-// given; false when the run was forgotten meanwhile (resetTasks).
-unsigned long long beginLocalTask(const std::string& key, const std::string& text);
+// an engine command, with `text` as its progress and `name` as its line in
+// Activity: 0 when that task runs already, else the run to end. endLocalTask
+// ends it, failed when `code` is given; false when the run was forgotten
+// meanwhile (resetTasks).
+unsigned long long beginLocalTask(const std::string& key, const std::string& text,
+                                  const std::string& name);
 bool endLocalTask(const std::string& key, unsigned long long run, const std::string& code = "",
                   const std::string& error = "", const std::string& fix = "");
 void stopTask(const std::string& key);
@@ -57,6 +63,9 @@ bool anyRunning(const std::string& prefix);
 bool isCardTask(const std::string& key);
 // Forgets every answer (another checkout was chosen).
 void resetTasks();
+// Forgets how the tasks whose key starts with `prefix` ended; one that runs
+// goes on.
+void forgetTasks(const std::string& prefix);
 
 // Calls `f` with the task's key whenever a task changed, while it lives.
 class TaskListener
@@ -77,7 +86,6 @@ void refreshGames(); // also each game's state
 void refreshGame(const std::string& folder);
 // The game's shader pack: built in the background by the engine; it goes on
 // when the app closes, and the app follows it again when it starts.
-void runAssets(const std::string& folder, int maxSize = 0);
 void buildShaders(const std::string& folder);
 void watchShaders(const std::string& folder);
 }

@@ -29,6 +29,11 @@ esac
 "$ROOT/scripts/fetch-borealis.sh" "${fetch_args[@]}" >/dev/null
 "$ROOT/scripts/fetch-pfd.sh" >/dev/null
 "$ROOT/scripts/fetch-fonts.sh" >/dev/null
+# Elsewhere than Linux the app builds borealis's own SDL2 (src/gui/
+# CMakeLists.txt): a submodule of its checkout, at the commit borealis names.
+if [ "$(uname -s)" != Linux ] && [ ! -f external/borealis/library/lib/extern/SDL/CMakeLists.txt ]; then
+    git -C external/borealis submodule update --init --depth 1 library/lib/extern/SDL
+fi
 out=build/gui
 build_type=Release
 cmake_args=()

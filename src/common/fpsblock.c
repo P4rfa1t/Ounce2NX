@@ -17,7 +17,7 @@ long o2n_fps_find(const uint8_t *mem, size_t len)
     return -1;
 }
 
-void o2n_fps_frame(uint8_t *block, O2nFpsState *st, uint64_t tick, uint64_t hz)
+void o2n_fps_shown(uint8_t *block, O2nFpsState *st, uint64_t tick, uint64_t hz)
 {
     st->frame++;
     memcpy(block + O2N_FPS_OFF_FRAME, &st->frame, sizeof(st->frame));
@@ -31,9 +31,9 @@ void o2n_fps_frame(uint8_t *block, O2nFpsState *st, uint64_t tick, uint64_t hz)
         memcpy(block + O2N_FPS_OFF_AVG, &avg, sizeof(avg));
     }
     st->last = tick;
-    /* Presents in each whole second: this present closes a window that is
-       a second old and opens the next one. After a pause of two seconds
-       or more the next window starts here. */
+    /* Pictures in each whole second: this one closes a window that is a
+       second old and opens the next one. After a pause of two seconds or
+       more the next window starts here. */
     if (!st->window) {
         st->window = tick;
     }
@@ -46,8 +46,12 @@ void o2n_fps_frame(uint8_t *block, O2nFpsState *st, uint64_t tick, uint64_t hz)
     }
     block[O2N_FPS_OFF_API] = O2N_FPS_API_NVN;
     block[O2N_FPS_OFF_ACTIVE] = 1;
-    /* Resolutions. The present that sees the request clears it and
-       publishes empty tables: nothing was counted before. */
+}
+
+void o2n_fps_res(uint8_t *block, O2nFpsState *st)
+{
+    /* The present that sees the request clears it and publishes empty
+       tables: nothing was counted before. */
     st->last_vp_w = st->last_vp_h = 0;
     uint16_t ask;
     memcpy(&ask, block + O2N_FPS_OFF_DEPTHS + 4, sizeof(ask));
@@ -67,6 +71,12 @@ void o2n_fps_frame(uint8_t *block, O2nFpsState *st, uint64_t tick, uint64_t hz)
         memset(st->depths, 0, sizeof(st->depths));
         memset(st->views, 0, sizeof(st->views));
     }
+}
+
+void o2n_fps_frame(uint8_t *block, O2nFpsState *st, uint64_t tick, uint64_t hz)
+{
+    o2n_fps_shown(block, st, tick, hz);
+    o2n_fps_res(block, st);
 }
 
 /* One more call of size w x h in table t, with NX-FPS's filter: a height

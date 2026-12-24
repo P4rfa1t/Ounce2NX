@@ -28,8 +28,8 @@ enum {
     O2N_RM_DLC,      /* DLC: dlc/, every DLC in it, turned off ones too, or only
                         the DLC chosen (dlc/<id> and dlc/<id>.off) */
     O2N_RM_CODE,     /* Game code: every version's exefs/ and its own game.ini, modules/ */
-    O2N_RM_PACK,     /* Shader pack: its parts, the fix pack, shaders.sbuf, shaders.gsfold,
-                        the warm list */
+    O2N_RM_PACK,     /* Shader pack: its parts, the fix pack, shaders.alt.pack, shaders.sbuf,
+                        shaders.gsfold, the warm list */
     O2N_RM_FIX,      /* Shader fix pack: shaders.fix.pack only */
     O2N_RM_MOVIES,   /* Movie pack */
     O2N_RM_LOGS,     /* Logs: the game's logs/ and drawdump.txt */
@@ -107,7 +107,8 @@ int o2n_remove_items(const char *root, const char *folder, O2nRemoveItems *out, 
 typedef void (*O2nRemoveProgress)(void *ctx, uint32_t removed);
 
 /* Deletes the plan's targets in order, then the version folders, updates/
-   and dlc/ that are left empty. Stops at the first file it cannot
+   and dlc/ that are left empty. Each target leaves its folder's file list
+   (o2n_files_forget). Stops at the first file it cannot
    delete: -1 with "<path>: <reason>"; running it again goes on from there.
    A target already gone counts as done. */
 int o2n_remove_run(const char *root, const char *folder, const char *title,
@@ -115,7 +116,8 @@ int o2n_remove_run(const char *root, const char *folder, const char *title,
                    size_t errsz);
 
 /* Deletes one file or folder inside root/games/<folder> (o2n_remove_allowed),
-   a folder with everything in it. Gone already: done. Returns 0, or -1 with
+   a folder with everything in it, and takes it out of its folder's file
+   list (o2n_files_forget). Gone already: done. Returns 0, or -1 with
    "<path>: <reason>". */
 int o2n_remove_path(const char *root, const char *folder, const char *path, char *err,
                     size_t errsz);

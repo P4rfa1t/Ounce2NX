@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* The lock spin (game.ini lock_spin; docs/architecture.md, Lock spin).
+/* The lock spin (game.ini lock_spin).
 
    A game lock is a 32-bit word: 0 free, else the owner thread's handle, with
    O2N_LOCK_WAIT_BIT set once a thread waits for it. The SDK's lock loop sets

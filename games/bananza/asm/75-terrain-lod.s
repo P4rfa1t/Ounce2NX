@@ -46,8 +46,7 @@
 // (main+0x26350c, scale read at main+0x2636a4) and when the game's LOD
 // scale changes (main+0x38ee8c, at main+0x38f084). It is left alone: the
 // same scale also makes a last value (at +0x60 of the model's LOD set, for
-// some models) whose use is not known, and a model may be hidden past it
-// (docs/game-options.md, Level of detail, step 3).
+// some models) whose use is not known, and a model may be hidden past it.
 
 // With Lower, the second scan (main+0x511e00) switches chunk levels by
 // distance; the first (main+0x511660) finds no object with LOD on.
@@ -79,4 +78,3 @@ terrain:
     str     s0, [x19, #0x11c]
     ldp     w8, w9, [x19, #0x58]    // the replaced instruction
     b       main_1730e0
-

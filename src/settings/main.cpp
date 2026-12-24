@@ -1,57 +1,38 @@
+#include "i18n.hpp"
 // Ounce2NX settings app (homebrew NRO). Lists the games under
 // sdmc:/switch/ounce2nx/games and edits each one's settings.ini. It does not
-// start games: every game is its own installed title on the home screen.
+// start games: every game is its own installed title on the home screen. A
+// packed title opens it for its own game ("--title <folder>") and starts
+// the game when it closes.
 #include <borealis.hpp>
 
 #ifdef _WIN32
-#include <SDL_main.h>
+// A Windows program (no console) starts in WinMain: SDL's calls this main.
+#include <SDL2/SDL_main.h>
 #endif
 
 #include <cstdlib>
 #include <cstring>
 
 #include "games.hpp"
-#include "i18n.hpp"
 #include "kit.hpp"
 #include "screens.hpp"
 #include "script.hpp"
 
 #ifdef __SWITCH__
 #include <switch.h>
-#include <sys/stat.h>
 
-#include <cerrno>
-#include <cstdarg>
-#include <cstdio>
+#include "o2n/one_nro.h"
+
 #include <vector>
 
 namespace
 {
-// Start a fresh trace on the first call. Never keep a stream across startup steps.
-void bootLog(const char* format, ...) __attribute__((format(printf, 1, 2)));
-void bootLog(const char* format, ...)
-{
-    static bool started = false;
-    int savedErrno = errno;
-    if (!started) {
-        mkdir("sdmc:/switch", 0777);
-        mkdir(O2N_SD_ROOT, 0777);
-        mkdir(O2N_LOG_DIR, 0777);
-    }
-    if (FILE* file = std::fopen(O2N_LOG_DIR "/settings-boot.log", started ? "a" : "w")) {
-        started = true;
-        va_list args;
-        va_start(args, format);
-        std::vfprintf(file, format, args);
-        va_end(args);
-        std::fputc('\n', file);
-        std::fflush(file);
-        std::fclose(file);
-    }
-    errno = savedErrno;
-}
-
-// Borealis uses the Simplified Chinese face as its default text font.
+// borealis draws labels in its default font, which on the console is the
+// Simplified Chinese system font; its punctuation and accented letters are
+// the wide CJK forms. The default name is given the Standard system font
+// instead, with the other system fonts as fallbacks. Before the first label:
+// borealis keeps the default font from its first use.
 void useStandardFont()
 {
     using namespace o2n::ui;
@@ -89,63 +70,63 @@ void useStandardFont()
     }
 }
 }
-#else
-#define bootLog(...) ((void)0)
 #endif
 
 int main(int argc, char* argv[])
 {
-    using o2n::ui::tr;
-#ifdef __SWITCH__
-    bootLog("main_enter applet=%d hos=0x%08x argc=%d argv[0]=%.512s",
-            static_cast<int>(appletGetAppletType()), static_cast<unsigned>(hosversionGet()),
-            argc, argc > 0 && argv && argv[0] ? argv[0] : "(none)");
-#endif
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "-d") == 0) {
             brls::Logger::setLogLevel(brls::LogLevel::LOG_DEBUG);
         }
     }
-    bootLog("load_games_begin");
+    o2n::ui::setStart(argc, argv);
+#ifdef __SWITCH__
+    // The app's own file has to be closed for this: borealis opened its RomFS
+    // before main (userAppInit). A packed title has done this already, and
+    // there is no loader to hand over to.
+    if (!o2n::ui::startedByTitle() && argc > 0 && envHasNextLoad()) {
+        const char* home = "sdmc:/switch/ounce2nx/Ounce2NX.nro";
+        romfsExit();
+        bool replaced = o2n_one_nro(home, argv[0]);
+        if (o2n_one_nro_hand_over(home, argv[0], replaced)) {
+            envSetNextLoad(home, home);
+            return EXIT_SUCCESS;
+        }
+        romfsInit();
+    }
+#endif
     o2n::ui::loadGames();
-    bootLog("load_games_ok (count=%u)", static_cast<unsigned>(o2n::ui::games().size()));
 
-    bootLog("i18n_begin");
     o2n::ui::initLocale(o2n::ui::loadUiLanguage());
-    bootLog("i18n_ok");
-    bootLog("brls_init_begin");
     if (!brls::Application::init()) {
-        bootLog("brls_init_fail");
         brls::Logger::error("borealis did not start");
-        bootLog("main_exit");
         return EXIT_FAILURE;
     }
-    bootLog("brls_init_ok");
-    bootLog("create_window_begin");
-    brls::Application::createWindow(tr("o2n/common/title"));
-    bootLog("create_window_ok");
+    brls::Application::createWindow(o2n::ui::tr("o2n/common/title"));
 #ifdef __SWITCH__
-    bootLog("standard_font_begin");
     useStandardFont();
-    bootLog("standard_font_ok");
 #else
     o2n::ui::addDesktopFontFallbacks(brls::Application::getFont(brls::FONT_REGULAR));
 #endif
     o2n::ui::applyStyle();
     brls::Application::getPlatform()->setThemeVariant(brls::ThemeVariant::DARK);
     brls::Application::setGlobalQuit(true); // + exits, as in other homebrew
+    // Every way out (+, B at the top, HOME) fires this before the screens
+    // go: a file check or an install still running stops, and its thread
+    // ends first.
+    brls::Application::getExitEvent()->subscribe([] {
+        o2n::ui::stopFileCheck();
+        o2n::ui::stopInstall();
+        o2n::ui::stopTransfer();
+    });
 
-    bootLog("push_activity_begin");
-    brls::Application::pushActivity(o2n::ui::mainActivity());
-    bootLog("push_activity_ok");
+    o2n::ui::openFirstScreen();
     o2n::ui::script::start();
 
-    bootLog("first_frame_begin");
-    if (brls::Application::mainLoop()) {
-        bootLog("first_frame_ok");
-        while (brls::Application::mainLoop()) {
-        }
+    while (brls::Application::mainLoop()) {
     }
-    bootLog("main_exit");
+    o2n::ui::stopFileCheck();
+    o2n::ui::stopInstall();
+    o2n::ui::stopTransfer();
     return EXIT_SUCCESS;
 }

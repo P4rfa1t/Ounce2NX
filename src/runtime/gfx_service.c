@@ -7,12 +7,14 @@
 
 #include "o2n/arena.h"
 #include "o2n/config.h"
+#include "o2n/dumpmode.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
 #include "o2n/iface.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
 #include "o2n/nvroom.h"
+#include "o2n/sched.h"
 #include "o2n/reclaim.h"
 
 /*
@@ -227,8 +229,8 @@ static void record_start(void)
         O2N_ERR("video_capture: am refused the recording buffer (InitializeGamePlayRecording on "
                 "the game's object %u: 0x%x); recording is off. Likely causes: the installed NSP "
                 "was packed before VideoCapture was enabled (rebuild and reinstall it), or the "
-                "system still has the old NSP's cached data (settings app: System, Home screen "
-                "icons, then reboot)",
+                "system still has the old NSP's cached data (settings app: System, Refresh HOME "
+                "menu icons, then reboot)",
                 object, rc);
         return;
     }
@@ -244,10 +246,11 @@ static void record_start(void)
 }
 
 /* The game's layer: am creates it for the game's applet, vi opens it for the
-   runtime's window. Once NVN presents on it, it stays open: a game that
-   closes its NVN window and makes another (SDL's GPU device does at start)
-   gets the same layer's window again, whose buffers the swapchain's
-   destruction released. A second layer for the applet is refused (vi). */
+   runtime's window. It stays open: a game that closes its NVN window and
+   makes another (SDL's GPU device does at start) gets the same layer's
+   window again, whose buffers the swapchain's destruction released. A second
+   layer for the applet is refused (vi), so what fails after the open must
+   not lose the window. */
 static Result open_game_layer(void)
 {
     if (g_display_closed) {
@@ -498,6 +501,16 @@ static Result serve(uint32_t op, const uint64_t a[2])
     }
 }
 
+static bool wait_bell(uint32_t bell, uint64_t ns)
+{
+    O2nSchedEv *e = __atomic_load_n(&g_o2n_sched_on, __ATOMIC_RELAXED)
+                        ? o2n_sched_call(O2N_SCHED_IDLE, NULL, 0, 0)
+                        : NULL;
+    const bool rang = o2n_gfx_wait_bell(bell, ns);
+    o2n_sched_done(e);
+    return rang;
+}
+
 /* Requests and queued NVN work (o2n/gfx.h): a request is served once the
    work queued before it has run, so it sees every submit, fence and present
    the game made before it, but not later work; only a call whose answer
@@ -530,12 +543,14 @@ static void service_main(void *arg)
             /* one queued call ran */
         } else if (op != O2N_GFX_OP_NONE) {
             o2n_gfx_serve_done(serve(op, a)); /* the queue ran dry meanwhile */
-        } else if (o2n_nvn_presents_pending()) {
-            (void)o2n_gfx_wait_bell(bell, pinned ? NVN_PP_SLICE_NS / 2 : NVN_PP_SLICE_NS);
+        } else if (o2n_nvn_presents_pending() || o2n_fg_watch()) {
+            /* A present waits for an image, or a picture of frame
+               generation for its GPU work: look again soon. */
+            (void)wait_bell(bell, pinned ? NVN_PP_SLICE_NS / 2 : NVN_PP_SLICE_NS);
             continue;
         } else {
             bool ranges = o2n_nvn_range_reclaim_tick();
-            if (!o2n_gfx_wait_bell(bell, overlay || ranges ? NVN_IDLE_NS : UINT64_MAX) && overlay) {
+            if (!wait_bell(bell, overlay || ranges ? NVN_IDLE_NS : UINT64_MAX) && overlay) {
                 o2n_nvn_idle();
             }
             continue;

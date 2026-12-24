@@ -1,36 +1,22 @@
-// Settings for the app language, shader pack builds and movie encodes.
 #include "i18n.hpp"
-
+// Settings: where files go, how shader packs are built, which games show,
+// and the Ounce2NX source in use.
 #include <algorithm>
-#include <string>
+#include <memory>
 #include <thread>
 
 #include "desk.hpp"
 #include "engine.hpp"
+#include "paths.hpp"
+#include "pick.hpp"
 #include "screens.hpp"
 #include "widgets.hpp"
 
 namespace o2n::gui
 {
-using ui::tr;
-using ui::trf;
 namespace
 {
 using namespace o2n::desk;
-
-const float LABEL_W = 152;
-
-brls::Box* formRow(const std::string& label, brls::View* v)
-{
-    auto r = hbox();
-    r->setMarginTop(gap::m);
-    auto l = text(label, size::body, color::text2());
-    l->setWidth(LABEL_W);
-    l->setShrink(0);
-    r->addView(l);
-    r->addView(v);
-    return r;
-}
 
 int cpuThreads()
 {
@@ -57,157 +43,275 @@ int number(const std::string& v, int lo, int hi)
 class SettingsTab : public brls::Box
 {
   public:
+    // A file dialog answers on its own time: after a tab change this page
+    // is gone, and only the settings change.
+    std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+    ~SettingsTab() override { *alive = false; }
+
     SettingsTab()
         : Box(brls::Axis::COLUMN)
+        , listener([this](const std::string& key) {
+            if (key.empty() || key == "doctor" || key == "games" || key == "bundled" ||
+                key == "build-app" || key.rfind("nsp:", 0) == 0) {
+                fill();
+            }
+        })
     {
         Page p = page();
         p.root->setGrow(1);
         addView(p.root);
-        pageHead(p.header, tr("gui/app/settings"));
+        pageHead(p.header, o2n::ui::tr("gui/remove/part_settings"));
+        col = p.column;
 
-        auto languagePanel = panel();
-        auto languageNote = body(tr("gui/settings/language_restart"));
-        languageNote->setMarginTop(gap::s);
-        language = new Segmented(
-            {tr("gui/settings/auto"), tr("gui/settings/english"), tr("gui/settings/chinese")},
-            ui::languageIndex(settings().language), [this, languageNote](int i) {
-                auto previous = settings().language;
-                settings().language = ui::LANGUAGES[i];
-                if (saveSettings()) {
-                    languageNote->setText(tr("gui/settings/language_restart"));
-                } else {
-                    settings().language = previous;
-                    language->setChosen(ui::languageIndex(previous));
-                    languageNote->setText(tr("gui/settings/save_failed"));
-                }
-            });
-        auto languageRow = formRow(tr("gui/settings/language"), language);
-        languageRow->setMarginTop(0);
-        languagePanel->addView(languageRow);
-        languagePanel->addView(languageNote);
-        p.column->addView(languagePanel);
+        auto l = group(ui::tr("gui/settings/language"));
+        l->addView((new ListRow(ui::tr("gui/settings/language_restart")))
+                       ->add(new Segmented({ui::tr("gui/settings/auto"), ui::tr("gui/settings/english"),
+                                            ui::tr("gui/settings/chinese")},
+                                           ui::languageIndex(settings().language), [](int i) {
+                                               settings().language = ui::LANGUAGES[i];
+                                               saveSettings();
+                                           })));
+        l = group(o2n::ui::tr("gui/release/files"));
+        keys   = pathRow(l, o2n::ui::tr("gui/release/console_keys"), [](auto done) {
+            pickFile(o2n::ui::tr("gui/release/your_console_s_prod_keys"), settings().keys, { o2n::ui::tr("gui/release/keys"), "*.keys" }, done);
+        }, &settings().keys);
+        titles = folderRow(l, o2n::ui::tr("gui/release/titles"), &settings().titles);
+        packs  = folderRow(l, o2n::ui::tr("gui/settings/shader_packs"), &settings().output);
+        work   = folderRow(l, o2n::ui::tr("gui/release/work_files"), &settings().work);
 
-        auto t = heading(tr("gui/settings/shader_packs"));
-        t->setMarginTop(gap::xxl);
-        t->setMarginBottom(gap::m);
-        p.column->addView(t);
-        auto c = panel();
-
+        l        = group(o2n::ui::tr("gui/release/shader_builds"));
         int most = cpuThreads();
-        threads  = numberRow(c, tr("gui/settings/threads"), std::to_string(defaultThreads()), "", &settings().threads,
-                             1, most, trf("gui/settings/threads_range", most));
-        memory   = numberRow(c, tr("gui/settings/memory"), tr("gui/settings/auto"), "GiB", &settings().memory, 1, 4096, tr("gui/settings/whole_gib"));
-
-        bestOfTwo = new Segmented({ tr("gui/settings/on"), tr("gui/settings/off") }, settings().bestOfTwo == "on" ? 0 : 1, [](int i) {
-            settings().bestOfTwo = i == 0 ? "on" : "";
-            saveSettings();
-        });
-        c->addView(formRow(tr("gui/settings/best_of_two"), bestOfTwo));
-
+        numberRow(l, o2n::ui::tr("gui/settings/threads"), std::to_string(defaultThreads()), &settings().threads, 1, most,
+                  o2n::ui::tr("gui/release/from_1_to") + std::to_string(most));
+        numberRow(l, o2n::ui::tr("gui/release/memory_gib"), o2n::ui::tr("gui/games/encoder_auto"), &settings().memory, 1, 4096, o2n::ui::tr("gui/release/whole_gib_only"));
+        l->addView((new ListRow(o2n::ui::tr("gui/settings/best_of_two")))
+                       ->add(new Toggle(settings().bestOfTwo == "on", [](bool on) {
+                           settings().bestOfTwo = on ? "on" : "";
+                           saveSettings();
+                       })));
         // Full pack: a rebuild writes the whole pack again (less room on the
         // card, a longer copy). Fix pack: only the changed shaders, in a
         // file beside the pack that alone is copied.
-        rebuilds = new Segmented({ tr("gui/settings/full_pack"), tr("gui/settings/fix_pack") }, settings().fixPack == "on" ? 1 : 0,
-                                 [](int i) {
-                                     settings().fixPack = i == 1 ? "on" : "";
-                                     saveSettings();
-                                 });
-        c->addView(formRow(tr("gui/settings/rebuilds"), rebuilds));
-        p.column->addView(c);
+        l->addView((new ListRow(o2n::ui::tr("gui/settings/rebuilds")))
+                       ->add(new Segmented({ o2n::ui::tr("gui/settings/full_pack"), o2n::ui::tr("gui/settings/fix_pack") },
+                                           settings().fixPack == "on" ? 1 : 0, [](int i) {
+                                               settings().fixPack = i == 1 ? "on" : "";
+                                               saveSettings();
+                                           })));
 
-        auto movieTitle = heading(tr("gui/settings/movie_pack"));
-        movieTitle->setMarginTop(gap::xxl);
-        movieTitle->setMarginBottom(gap::m);
-        p.column->addView(movieTitle);
+        l = group(o2n::ui::tr("gui/release/movies"));
+        auto* speedRow = new ListRow(o2n::ui::tr("gui/settings/movie_speed"));
+        speedRow->setNote(o2n::ui::tr("gui/settings/movie_speed_note"));
+        int speedIdx = settings().movieSpeed == 4 ? 2 : (settings().movieSpeed == 3 ? 1 : 0);
+        speedRow->add(new Segmented({ o2n::ui::tr("gui/settings/movie_speed_quality"),
+                                      o2n::ui::tr("gui/settings/movie_speed_balanced"),
+                                      o2n::ui::tr("gui/settings/movie_speed_fast") },
+                                    speedIdx, [](int i) {
+                                        settings().movieSpeed = i == 2 ? 4 : (i == 1 ? 3 : 2);
+                                        saveSettings();
+                                    }));
+        l->addView(speedRow);
+        auto* encRow = new ListRow(o2n::ui::tr("gui/games/movie_encoder"));
+        int encIdx = 0;
+        const auto& encs = movieEncoders();
+        for (size_t i = 0; i < encs.size(); ++i) {
+            if (encs[i] == settings().movieEncoder) {
+                encIdx = (int)i;
+            }
+        }
+        encRow->add(new Segmented({ o2n::ui::tr("gui/games/encoder_auto"), "NVENC", "QSV", "AMF", "CPU" },
+                                  encIdx, [](int i) {
+                                      settings().movieEncoder = movieEncoders()[i];
+                                      saveSettings();
+                                  }));
+        l->addView(encRow);
 
-        auto moviePanel = panel();
-        auto speedNote = body(tr("gui/settings/movie_speed_note"));
-        speedNote->setMarginTop(gap::s);
-        movieSpeed = new Segmented(
-            {tr("gui/settings/movie_speed_quality"), tr("gui/settings/movie_speed_balanced"),
-             tr("gui/settings/movie_speed_fast")},
-            settings().movieSpeed - 2, [this, speedNote](int i) {
-                int previous = settings().movieSpeed;
-                settings().movieSpeed = i + 2;
-                if (saveSettings()) {
-                    speedNote->setText(tr("gui/settings/movie_speed_note"));
-                } else {
-                    settings().movieSpeed = previous;
-                    movieSpeed->setChosen(previous - 2);
-                    speedNote->setText(tr("gui/settings/movie_speed_save_failed"));
-                }
-            });
-        auto speedRow = formRow(tr("gui/settings/movie_speed"), movieSpeed);
-        speedRow->setMarginTop(0);
-        moviePanel->addView(speedRow);
-        moviePanel->addView(speedNote);
-        p.column->addView(moviePanel);
+        // Games whose profile is still being made.
+        l = group(o2n::ui::tr("gui/app/games"));
+        l->addView((new ListRow(o2n::ui::tr("gui/release/show_experimental_games")))
+                       ->add(new Toggle(settings().experimental != "off", [](bool on) {
+                           settings().experimental = on ? "on" : "off";
+                           saveSettings();
+                           gamesChanged();
+                       })));
 
-        // Experimental profiles are visible by default.
-        auto g = heading(tr("gui/app/games"));
-        g->setMarginTop(gap::xl);
-        g->setMarginBottom(gap::m);
-        p.column->addView(g);
-        auto gp = panel();
-        experimental = new Segmented({ tr("gui/settings/hidden"), tr("gui/settings/shown") }, settings().experimental == "off" ? 0 : 1,
-                                     [](int i) {
-                                         settings().experimental = i == 1 ? "on" : "off";
-                                         saveSettings();
-                                         gamesChanged();
-                                     });
-        auto er = formRow(tr("gui/settings/experimental"), experimental);
-        er->setMarginTop(0);
-        gp->addView(er);
-        p.column->addView(gp);
+        l      = group("Ounce2NX");
+        source = pathRow(
+            l, o2n::ui::tr("gui/release/source_folder"),
+            [](auto done) { pickFolder(o2n::ui::tr("gui/setup/checkout_picker"), settings().repo, done); }, nullptr);
+        carried = new ListRow(o2n::ui::tr("gui/release/this_app_s_version"));
+        carried->setNote(o2n::ui::tr("gui/release/commit") + payloadCommit().substr(0, 12));
+        use = button(o2n::ui::tr("gui/release/use"), Kind::Secondary, [] {
+            goTo(Screen::Setup); // it shows how far it is
+            useBundled();
+        });
+        carried->add(use);
+        l->addView(carried);
+        build = new ListRow(o2n::ui::tr("gui/release/build_from_source"));
+        start = button(o2n::ui::tr("gui/release/build"), Kind::Secondary, [] { startBuildApp(); });
+        stop  = button(o2n::ui::tr("gui/setup/stop"), Kind::Danger, [] { stopTask("build-app"); });
+        build->add(start);
+        build->add(stop);
+        stop->setMarginLeft(0);
+        l->addView(build);
+        problem = new Problem();
+        problem->setMarginTop(gap::m);
+        col->addView(problem);
+        fill();
     }
 
   private:
-    Segmented* language;
-    TextField* threads;
-    TextField* memory;
-    Segmented* bestOfTwo;
-    Segmented* rebuilds;
-    Segmented* movieSpeed;
-    Segmented* experimental;
+    struct PathRow
+    {
+        PathField f;
+        ListRow* row; // its note: what is wrong with it, or which version it is
+    };
+    TaskListener listener;
+    brls::Box* col;
+    PathRow keys, titles, packs, work, source;
+    ListRow* carried;
+    ListRow* build;
+    Button* use;
+    Button* start;
+    Button* stop;
+    Problem* problem;
 
-    // A row with a number field (empty: the default the placeholder shows),
-    // an optional unit, and beside them what a refused value should be.
-    TextField* numberRow(brls::Box* panel, const std::string& label, const std::string& placeholder,
-                         const std::string& unit, std::string* value, int lo, int hi,
-                         const std::string& rule)
+    List* group(const std::string& title)
+    {
+        col->addView(groupTitle(title, col->getChildren().empty()));
+        auto l = new List();
+        col->addView(l);
+        return l;
+    }
+
+    // A path to type or to pick; empty is the default, which the field
+    // shows. `value` is null for the source, which is checked first.
+    PathRow pathRow(List* l, const std::string& title,
+                    std::function<void(std::function<void(const std::string&)>)> pick,
+                    std::string* value)
+    {
+        PathRow r;
+        r.f = pathField("", std::move(pick), [this, value, a = alive](const std::string& typed) {
+            // Quoted, as Windows' Copy as path gives it, or with ~.
+            std::string p = typedPath(typed);
+            if (value) {
+                *value = p;
+                saveSettings();
+                afterTools();
+                return;
+            }
+            std::string why;
+            bool ok = p.empty() || useRepo(p, why);
+            if (*a) {
+                fill(); // the field shows the source in use
+                if (!ok) {
+                    say(source, tidy(why), color::bad());
+                }
+            }
+        });
+        r.row = (new ListRow(title))->fill(r.f.box);
+        l->addView(r.row);
+        return r;
+    }
+
+    PathRow folderRow(List* l, const std::string& title, std::string* value)
+    {
+        return pathRow(l, title, [title, value](auto done) {
+            pickFolder(title, *value, [done](const std::string& p) {
+                if (!p.empty()) {
+                    done(p);
+                }
+            });
+        }, value);
+    }
+
+    static void say(PathRow& r, const std::string& what, NVGcolor c)
+    {
+        r.row->setNote(what, c);
+    }
+
+    void numberRow(List* l, const std::string& title, const std::string& placeholder,
+                   std::string* value, int lo, int hi, const std::string& rule)
     {
         auto f = new TextField(placeholder);
         f->setGrow(0);
-        f->setWidth(FIELD_WIDTH_SMALL);
+        f->setWidth(BUTTON_WIDTH);
         f->setText(*value);
-        auto row = hbox();
-        row->addView(f);
-        if (!unit.empty()) {
-            auto u = text(unit, size::body, color::text2());
-            u->setMarginLeft(gap::s);
-            u->setShrink(0);
-            row->addView(u);
-        }
-        auto why = text("", size::body, color::bad());
-        why->setMarginLeft(gap::m);
-        why->setShrink(0);
-        row->addView(why);
-        f->onCommit([f, why, value, lo, hi, rule](const std::string& v) {
-            if (!v.empty() && number(v, lo, hi) < 0) {
-                why->setText(rule);
+        auto row = new ListRow(title);
+        row->add(f);
+        f->onCommit([f, row, value, lo, hi, rule](const std::string& v) {
+            bool ok = v.empty() || number(v, lo, hi) >= 0;
+            row->setNote(ok ? "" : rule, color::bad());
+            if (ok) {
+                *value = v;
+                saveSettings();
+            } else {
                 f->setText(*value);
-                return;
             }
-            why->setText("");
-            *value = v;
-            saveSettings();
         });
-        auto r = formRow(label, row);
-        if (panel->getChildren().empty()) {
-            r->setMarginTop(0);
+        l->addView(row);
+    }
+
+    static void fillPath(PathRow& r, const std::string& value, const std::string& check)
+    {
+        const json::Value& c = doctorCheck(check);
+        r.f.field->setText(value);
+        std::string path = c["path"].str();
+        r.f.field->setPlaceholder(path.empty() ? o2n::ui::tr("gui/release/default") : homeShort(path));
+        std::string st = c["status"].str();
+        say(r, st.empty() || st == "ok" ? "" : tidy(capital(c["detail"].str())),
+            st == "warn" ? color::warn() : color::bad());
+    }
+
+    void fill()
+    {
+        fillPath(keys, settings().keys, "keys");
+        fillPath(titles, settings().titles, "titles");
+        fillPath(packs, settings().output, "output");
+        fillPath(work, settings().work, "work");
+
+        source.f.field->setText(settings().repo);
+        source.f.field->setPlaceholder(o2n::ui::tr("gui/release/an_ounce2nx_clone"));
+        const json::Value& h   = hello();
+        const json::Value& src = h["source"];
+        std::string s;
+        if (!h["repo"].str().empty()) {
+            std::string commit = src.isNull() ? h["commit"].str() : src["commit"].str();
+            s = o2n::ui::tr("gui/release/version") + h["version"].str("?") +
+                (commit.empty() ? "" : ", commit " + commit.substr(0, 12));
+            if (!src.isNull() && src["origin"].str() != "app") {
+                s += ", from " + src["owner"].str("?") + "/" + src["repo"].str("?");
+            }
         }
-        panel->addView(r);
-        return f;
+        say(source, s, color::text2());
+        showIf(carried, !payloadCommit().empty() && !usingBundled());
+        enable(use, !running("bundled"));
+
+        const Task& t = task("build-app");
+        // A title build reads the runtime that this build rewrites.
+        bool titleBuild = anyRunning("nsp:");
+        bool can        = canBuildApp();
+        std::string lacks;
+        for (const char* id : { "devkitpro", "make", "cmake", "ninja" }) {
+            const json::Value& c = doctorCheck(id);
+            if (!c["status"].str().empty() && c["status"].str() != "ok") {
+                lacks += (lacks.empty() ? "" : ", ") + c["title"].str();
+            }
+        }
+        showIf(build, protocolMinor() >= 3 && h["platform"].str() != "windows");
+        build->setNote(t.running            ? (progressText(t).empty() ? o2n::ui::tr("gui/release/starting") : progressText(t))
+                       : !lacks.empty()     ? o2n::ui::tr("gui/release/missing") + lacks
+                       : titleBuild         ? o2n::ui::tr("gui/release/waits_for_the_title_build")
+                       : t.ran && t.ok      ? o2n::ui::tr("gui/release/built")
+                       : t.code == "stopped" ? o2n::ui::tr("gui/release/stopped")
+                                            : "",
+                       t.ran && t.ok && !t.running ? color::ok() : color::text2());
+        enable(start, can && !titleBuild);
+        showIf(start, !t.running);
+        showIf(stop, t.running);
+        if (!t.running) { // a failure stays until the next result
+            problem->set(t.ran && !t.ok && t.code != "stopped" ? &t : nullptr);
+        }
     }
 };
 } // namespace

@@ -1,15 +1,14 @@
 #include "i18n.hpp"
-
 #include "tasks.hpp"
 
 #include <map>
 #include <memory>
 #include <set>
 
+#include "engine.hpp"
+
 namespace o2n::gui
 {
-using ui::tr;
-using ui::trf;
 namespace
 {
 std::map<std::string, Task> g_tasks;
@@ -48,8 +47,10 @@ bool running(const std::string& key)
 
 bool isCardTask(const std::string& k)
 {
+    // An install from this computer holds the console as a copy does: the
+    // installer is open on it, not the FTP or USB file transfer app.
     return k == "card" || k == "pull-logs" || k == "push-settings" || k.rfind("push:", 0) == 0 ||
-           k.rfind("pull:", 0) == 0 || k.rfind("remove:", 0) == 0;
+           k.rfind("pull:", 0) == 0 || k.rfind("install:", 0) == 0;
 }
 
 bool cardBusy()
@@ -66,21 +67,21 @@ std::vector<std::string> runningWork()
 {
     // Key prefixes and what they do; a shader pack job runs on its own.
     static const std::pair<const char*, std::string> names[] = {
-        { "push:", tr("gui/work/copy") },
-        { "pull:", tr("gui/work/fetch_modules") },
-        { "remove:", tr("gui/work/remove_card") },
-        { "remove-local:", tr("gui/work/remove_local") },
-        { "nsp:", tr("gui/work/build_title") },
-        { "assets:", tr("gui/games/assets") },
-        { "movies:", tr("gui/work/movies") },
-        { "nup:", tr("gui/work/nup") },
-        { "build-app", tr("gui/work/build_app") },
-        { "pull-logs", tr("gui/work/logs") },
-        { "push-settings", tr("gui/work/copy_settings") },
-        { "card", tr("gui/work/test_connection") },
-        { "setup-python", tr("gui/work/python") },
-        { "bundled", tr("gui/work/bundled") },
-        { "adopt-local", tr("gui/work/adopt") },
+        { "push:", o2n::ui::tr("gui/work/copy") },
+        { "install:", o2n::ui::tr("gui/release/an_install_on_the_console") },
+        { "pull:", o2n::ui::tr("gui/work/fetch_modules") },
+        { "remove-local:", o2n::ui::tr("gui/release/removing_files") },
+        { "nsp:", o2n::ui::tr("gui/work/build_title") },
+        { "movies:", o2n::ui::tr("gui/work/movies") },
+        { "nup:", o2n::ui::tr("gui/work/nup") },
+        { "build-app", o2n::ui::tr("gui/work/build_app") },
+        { "pull-logs", o2n::ui::tr("gui/work/logs") },
+        { "push-settings", o2n::ui::tr("gui/work/copy_settings") },
+        { "card", o2n::ui::tr("gui/work/test_connection") },
+        { "setup-python", o2n::ui::tr("gui/release/setting_up_the_shader_extractor") },
+        { "bundled", o2n::ui::tr("gui/work/bundled") },
+        { "adopt-local", o2n::ui::tr("gui/work/adopt") },
+        { "fg-pack", o2n::ui::tr("gui/release/making_the_frame_generation_shaders") },
     };
     std::vector<std::string> out;
     for (const auto& n : names) {
@@ -121,7 +122,10 @@ void begin(Task& t)
     t.running = true;
     t.started = ++g_order;
     t.stopAsked = false;
-    t.progress = {};
+    t.done = t.total = 0;
+    t.unit.clear();
+    t.text.clear();
+    t.left.clear();
     t.code.clear();
     t.error.clear();
     t.fix.clear();
@@ -140,11 +144,16 @@ void startWith(const std::string& key, const std::vector<std::string>& args,
     begin(t);
     int epoch = g_epoch;
     Call call;
-    call.progress = [key, epoch](const Progress& progress) {
+    call.progress = [key, epoch](const json::Value& v) {
         if (epoch != g_epoch) {
             return;
         }
-        g_tasks[key].progress = progress;
+        Task& t = g_tasks[key];
+        t.done = v["done"].num();
+        t.total = v["total"].num();
+        t.unit = v["unit"].str();
+        t.text = v["text"].str();
+        t.left = v["left"].str();
         changed(key);
     };
     call.result = [key, epoch](const json::Value& data) {
@@ -163,7 +172,7 @@ void startWith(const std::string& key, const std::vector<std::string>& args,
         if (t.stopAsked) {
             // However the engine ended, the user stopped it.
             t.code  = "stopped";
-            t.error = tr("gui/console/stopped");
+            t.error = o2n::ui::tr("gui/console/stopped");
             t.fix.clear();
             return;
         }
@@ -206,16 +215,18 @@ void startFetchTask(const std::string& key, const std::vector<std::string>& args
     startWith(key, args, std::move(then), true);
 }
 
-unsigned long long beginLocalTask(const std::string& key, const std::string& text)
+unsigned long long beginLocalTask(const std::string& key, const std::string& text,
+                                  const std::string& name)
 {
     Task& t = g_tasks[key];
     if (t.running) {
         return 0;
     }
     begin(t);
-    t.progress.text = text;
+    t.text = text;
     unsigned long long run = g_nextLocal++;
     g_local[key] = run;
+    addLog(LogLevel::Command, name);
     changed(key);
     return run;
 }
@@ -236,6 +247,14 @@ bool endLocalTask(const std::string& key, unsigned long long run, const std::str
     t.error = error;
     t.fix = fix;
     t.finished = ++g_order;
+    if (t.ok || code == "stopped") {
+        addLog(LogLevel::Info, t.ok ? o2n::ui::tr("gui/release/done") : o2n::ui::tr("gui/console/stopped"));
+    } else {
+        addLog(LogLevel::Error, error);
+        if (!fix.empty()) {
+            addLog(LogLevel::Fix, fix);
+        }
+    }
     changed(key);
     return true;
 }
@@ -260,6 +279,20 @@ void resetTasks()
     changed("");
 }
 
+void forgetTasks(const std::string& prefix)
+{
+    std::vector<std::string> keys;
+    for (auto& kv : g_tasks) {
+        if (kv.first.rfind(prefix, 0) == 0 && kv.second.ran && !kv.second.running) {
+            kv.second = Task();
+            keys.push_back(kv.first);
+        }
+    }
+    for (const auto& key : keys) {
+        changed(key);
+    }
+}
+
 TaskListener::TaskListener(std::function<void(const std::string& key)> f)
 {
     id = g_nextListener++;
@@ -274,19 +307,6 @@ TaskListener::~TaskListener()
 void refreshDoctor()
 {
     startWith("doctor", {"doctor"}, nullptr, false, true);
-}
-
-void runAssets(const std::string& folder, int maxSize)
-{
-    std::vector<std::string> args = { "audit-assets", folder };
-    if (maxSize) {
-        args = { "slim-assets", folder, "--max-size", std::to_string(maxSize) };
-    }
-    startTask("assets:" + folder, args, [folder](const Task& t) {
-        if (t.ok && t.result.has("override")) {
-            refreshGame(folder);
-        }
-    });
 }
 
 void refreshGames()

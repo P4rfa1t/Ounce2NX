@@ -12,7 +12,7 @@
 // cuts the chain (main+0x18ddeb4). w0 (the levels left out so far), x1 and
 // x4 stay; w8..w14 are free there.
 //
-// The cap is the Texture detail row's: 128 (the default), 256 or 512 on
+// The cap is the Texture detail row's: 128, 256 (the default) or 512 on
 // the longest side, or Full, the game's own code (no cap). A world scene's
 // textures with levels take about 100 MiB at 128 and about three times
 // that at 256. 512 (about 900 MiB) and Full (about 2.9 GB) may not fit in
@@ -41,9 +41,9 @@
 //! option = texcap:full off Texture detail: Full
 //! option = texcap:512 off Texture detail: 512
 //! option = texcap:512c off Texture detail: 512 colour
-//! option = texcap:256 off Texture detail: 256
+//! option = texcap:256 on Texture detail: 256
 //! option = texcap:256c off Texture detail: 256 colour
-//! option = texcap:128 on Texture detail: 128
+//! option = texcap:128 off Texture detail: 128
 //! note = texcap:full The game's own sizes, most memory
 //! note = texcap:512 Sharper, much more memory
 //! note = texcap:512c Colour textures at 512, the rest at 256

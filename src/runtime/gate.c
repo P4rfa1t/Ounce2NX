@@ -30,10 +30,12 @@
 #include "o2n/giveback.h"
 #include "o2n/spin.h"
 #include "o2n/lockspin.h"
+#include "o2n/sched.h"
 #include "o2n/util.h"
 
 #define RC_NOT_IMPLEMENTED 0x4201u /* kernel NotImplemented */
 #define RC_INVALID_SIZE 0xCA01u    /* kernel InvalidSize */
+#define RC_OUT_OF_RESOURCE 0xCE01u /* kernel OutOfResource */
 #define RC_OUT_OF_MEMORY 0xD001u   /* kernel OutOfMemory */
 #define RC_INVALID_CURRENT_MEMORY 0xD401u /* kernel InvalidCurrentMemory: range in use */
 #define RC_INVALID_MEMORY_REGION 0xDC01u  /* kernel InvalidMemoryRegion */
@@ -1971,6 +1973,58 @@ static PhysView phys_view(uint64_t addr, uint64_t size)
     return v;
 }
 
+/* CreateThread (0x08) or CreateTransferMemory (0x15) with arguments args (r
+   holds a copy). Both count against limits of the whole process, which boot
+   raises (O2N_GATE_THREAD_LIMIT). The SDK takes the kernel's LimitReached for
+   a program error and stops the game at once (its result 0x1a03); after an
+   OutOfResource it tries a thread again and then tells its caller. So a call
+   that meets the limit waits up to LIMIT_WAIT_NS for another thread or
+   transfer memory to go, and is then answered OutOfResource. After a wait in
+   vain the next calls of that kind get the answer at once for LIMIT_VAIN_NS. */
+#define LIMIT_WAIT_NS 3000000000ull
+#define LIMIT_VAIN_NS 10000000000ull
+#define LIMIT_STEP_NS 10000000ull
+#define LIMIT_LOGGED 16u
+O2nGateLimits g_o2n_gate_limits;
+static uint64_t g_limit_vain_at[2]; /* by kind: tick of the last wait in vain, 0: none */
+static uint32_t g_limit_logged;
+
+static void limited_call(uint32_t n, const uint64_t *args, uint64_t *r)
+{
+    o2n_svc_invoke(r, n);
+    if ((uint32_t)r[0] != O2N_COMMIT_RC_LIMIT) {
+        return;
+    }
+    const uint64_t t0 = armGetSystemTick();
+    uint64_t *const vain_at = &g_limit_vain_at[n == 0x15];
+    const uint64_t vain = __atomic_load_n(vain_at, __ATOMIC_RELAXED);
+    const bool wait = !vain || armTicksToNs(t0 - vain) >= LIMIT_VAIN_NS;
+    uint64_t ns = 0;
+    while (wait && ns < LIMIT_WAIT_NS && (uint32_t)r[0] == O2N_COMMIT_RC_LIMIT) {
+        svcSleepThread((s64)LIMIT_STEP_NS);
+        for (int i = 0; i < 8; i++) {
+            r[i] = args[i];
+        }
+        o2n_svc_invoke(r, n);
+        ns = armTicksToNs(armGetSystemTick() - t0);
+    }
+    const bool refused = (uint32_t)r[0] == O2N_COMMIT_RC_LIMIT;
+    __atomic_add_fetch(refused ? &g_o2n_gate_limits.refused : &g_o2n_gate_limits.waited, 1,
+                       __ATOMIC_RELAXED);
+    if (refused) {
+        if (wait) {
+            __atomic_store_n(vain_at, armGetSystemTick(), __ATOMIC_RELAXED);
+        }
+        r[0] = RC_OUT_OF_RESOURCE;
+    }
+    if (__atomic_fetch_add(&g_limit_logged, 1, __ATOMIC_RELAXED) < LIMIT_LOGGED) {
+        O2N_ERR("limits: the process has as many %s as the kernel allows it; %s after %lu ms",
+                n == 0x08 ? "threads" : "transfer memories",
+                refused ? "the game is told so" : "one went and the game got its own",
+                (unsigned long)(ns / 1000000ull));
+    }
+}
+
 static uint64_t phys_free(void)
 {
     uint64_t total = raw_info(6), used = 0;
@@ -2642,6 +2696,9 @@ void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
                                   ? &g_o2n_feed_waits
                                   : NULL;
     const uint64_t t0 = tw ? armGetSystemTick() : 0;
+    O2nSchedEv *const se = __atomic_load_n(&g_o2n_sched_on, __ATOMIC_RELAXED)
+                               ? o2n_sched_call(n, in, caller_of(f), game_fp)
+                               : NULL;
     GateWait *w = e && (n == 0x0b || n == 0x18 || n == 0x1a || n == 0x1c ||
                         n == 0x21 || n == 0x34) ? &g_waits[e - g_inflight] : NULL;
     if (w) {
@@ -2662,6 +2719,10 @@ void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
         __atomic_store_n(&w->active, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&w->result, (uint32_t)f->x[0], __ATOMIC_RELAXED);
         __atomic_add_fetch(&w->sequence, 1, __ATOMIC_RELEASE);
+
+    }
+    if (se) {
+        o2n_sched_done(se);
     }
     if (tw) {
         frame_svc_time(tw, n, armGetSystemTick() - t0, in[0], f, game_fp);
@@ -3016,7 +3077,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         break;
     }
     case 0x15: /* CreateTransferMemory */
-        o2n_svc_invoke(r, n);
+        limited_call(n, in, r);
         if (!r[0] && in[3] == 3) {
             o2n_opus_transfer((uint32_t)r[1], in[1], in[2]);
         }

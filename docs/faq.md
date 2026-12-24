@@ -8,12 +8,8 @@ calls and services, and the graphics.
 
 ### Which games work?
 
-The [public profiles](../games/) include Pokopia, Mario Tennis Fever,
-Fast Fusion, Mewgenics (experimental), Donkey Kong Bananza (experimental, requires overclocking)
-and the fork's Fire Emblem: Fortune's Weave (Update 1.1.1) and Persona
-3 Reload (Update 262144) profiles. The fork also includes experimental
-profiles listed in the [README](../README.md#games). See the [hardware results](../README.md#switch-1-hardware-results)
-for tested scenes, frame rates and the current stopping point.
+Those with a profile in [`games/`](../games/): Pokopia, Mario Tennis
+Fever, Fast Fusion, Mewgenics and Donkey Kong Bananza (experimental).
 
 ### Does it work on stock firmware?
 
@@ -34,15 +30,45 @@ and your PC. A build that stops continues where it stopped.
 
 ### The screen stays black.
 
-Check that the console has the shader pack for the selected game update.
-Rebuild it with the current tools and copy it to the console if needed.
-An old `shaders.fix.pack` takes precedence over the main pack.
+The game has no shader pack. Build it, then build and install the title
+again. For a **Runtime only** title, copy the changes instead.
+
+### Why is the title so big?
+
+It holds the whole game: code, data, DLC and shaders. To keep the game's files
+on the SD card instead, set **Contents** in the **Title** step to **Runtime
+only**.
+
+### Can I install the title with Awoo, DBI or another installer?
+
+Yes, the full title's `.nsp` is all it needs. These installers can leave an
+older version's data behind, so remove it with **Delete Software** first. With
+**Install a title** in the **Ounce2NX** app you don't need to: it removes the
+old version itself. More in [The NSP file](gui.md#the-nsp-file).
+
+### Can I turn DLC on and off?
+
+Yes, in the **Ounce2NX** app on the Switch: open the game, then **Game**. To
+add a DLC, tick it in the desktop app, then build and install the title again.
 
 ### The game shows the wrong icon, name or version on the home screen.
 
-The home screen caches them, even across a reinstall. Open the **Ounce2NX**
-app from the homebrew menu, go to **System**, **HOME menu cache**, press
-**Check cache**, empty the cache and restart the console.
+The home screen keeps the old one. In the **Ounce2NX** app, choose **System**,
+then **Refresh HOME menu icons**.
+
+### How do I get frame generation?
+
+It makes extra frames between the game's own, so motion looks smoother. It
+is optional, and only Donkey Kong Bananza has it so far. You need Lossless
+Scaling 3.2.2 or 3.3:
+
+1. In the desktop app, open the game and choose your `Lossless.dll` in the
+   **Frame generation** step.
+2. Build and install the title again. For a **Runtime only** title, copy the
+   changes instead.
+
+It is then on. To change it or turn it off, open the game in the **Ounce2NX**
+app on the Switch, then **Graphics**, **Frame generation**.
 
 ### Does it run docked?
 
@@ -55,20 +81,16 @@ The **Console mode** setting selects the mode reported to the game.
 It changes each game's settings. It does not start games: each game starts
 from the home screen as its own title.
 
-### Does it run on Windows?
+### Is there a version for Windows or Mac?
 
-The desktop app and host tools run natively on Windows x64. The
-[desktop guide](gui.md#windows-portable-zip) covers the portable ZIP,
-and the [build guide](building.md#windows-msys2-ucrt64) covers MSYS2.
-The Switch runtime and Settings NRO build under Linux or WSL2.
+Yes, for Windows 10 and 11 and for Macs with Apple silicon. See
+[Start the app](gui.md#start-the-app).
 
 ### How do I report a problem?
 
-Logs are on by default. If **Log detail** in the game's
-**Troubleshooting** settings says **Off**, set it to **Normal** (settings
-saved by an older version keep it off). Play until the problem shows, then
-fetch the logs (**Console**, fetch logs in the desktop app, or
-`sdftp.py pull-logs`). Share `last.log`, never game files.
+Play until the problem shows. Then open **Console** in the desktop app and
+fetch the logs. Share `last.log`, never game files. If there is no log, set
+**Advanced**, **Log detail** to **Normal** in the game's settings.
 
 ### Does it support piracy?
 

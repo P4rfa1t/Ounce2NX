@@ -6,9 +6,11 @@ usage: python3 -I scripts/pacing.py [--from FRAME] <log> [...]
 For each summary window (600 frames): the frames, ms between presents, the
 frames of 34 ms or more, presents at interval 2 and 3 (30 and 20 fps), GPU
 busy and the GPU's gap from a frame's end to the next one's first submit (ms
-a frame), window texture waits (ms a frame), the game threads' other waits for the GPU
-("fence", the display's wait taken out) and what is left of the frame
-("path": ms - window - fence, the CPU side), and, when the log has them,
+a frame), window texture waits (ms a frame), the game threads' other waits
+for the GPU ("fence", the display's wait taken out) and what is left of the
+frame ("path": ms - window - fence, the CPU side), and, when the log has
+them, gpu_present_wait ("until": game or display), the game's own frame times
+(ms from the end of its waits to the end of its CPU part / to the GPU's end),
 gpu_frame_ahead's state (on/off), its early answers and the service calls
 that waited for the GPU first (a frame), compressed chunks brought back (ms a
 frame), starvation relief pauses, the GPU clock against the CPU clock
@@ -32,7 +34,11 @@ FIELDS = {
     "gap": re.compile(r"([\d.]+) from a frame's end to the next one's first submit"),
     "gw": re.compile(r"game threads waited [\d.]+ ms a frame in service calls, ([\d.]+) ms for the "
                      r"GPU or the display"),
-    "win": re.compile(r"waits for a window texture \(gpu_present_wait game\): ([\d.]+) ms a frame"),
+    "win": re.compile(r"waits for a window texture \(gpu_present_wait (?:game|display)\): "
+                      r"([\d.]+) ms a frame"),
+    "pw": re.compile(r"waits for a window texture \(gpu_present_wait (game|display)\)"),
+    "own": re.compile(r"the game's own frame times.*?: ([\d.]+) ms to the end of its CPU part, "
+                      r"([\d.]+) to the GPU's end"),
     "fa": re.compile(r"frame fence waits answered before the GPU had passed their fence ([\d.]+) a "
                      r"frame \(sync (\d+)\).*?; ([\d.]+) service\s+calls a frame waited for that GPU "
                      r"work first.*?it was (on|off) in these frames"),
@@ -72,9 +78,10 @@ def read(path, first):
 
 def show(path, rows):
     print(path)
-    print("%-13s %6s %5s %5s %5s %6s %6s %6s %6s %6s %4s %6s %6s %6s %6s %15s %9s" %
-          ("frames", "ms", "34+", "30fps", "20fps", "GPU", "gap", "win", "fence", "path", "fa",
-           "early", "settle", "restor", "relief", "GPU clock", "lock spin"))
+    row = "%-13s %6s %5s %5s %5s %6s %6s %6s %6s %6s %7s %9s %4s %6s %6s %6s %6s %15s %9s"
+    print(row % ("frames", "ms", "34+", "30fps", "20fps", "GPU", "gap", "win", "fence", "path",
+                 "until", "own times", "fa", "early", "settle", "restor", "relief", "GPU clock",
+                 "lock spin"))
     for r in rows:
         i = r.get("int")
         fa = r.get("fa")
@@ -86,11 +93,12 @@ def show(path, rows):
             fw = float(r["gw"][0]) - float(r["win"][0])
             fence = "%.1f" % fw
             path = "%.1f" % (float(r["ms"]) - float(r["win"][0]) - fw)
-        print("%-13s %6s %5d %5s %5s %6s %6s %6s %6s %6s %4s %6s %6s %6s %6s %15s %9s" % (
+        print(row % (
             "%d-%d" % (r["from"], r["to"]), r["ms"], r["slow"],
             i[1] if i else "-", i[2] if i else "-",
             r["gpu"][0] if "gpu" in r else "-", r["gap"][0] if "gap" in r else "-",
             r["win"][0] if "win" in r else "-", fence, path,
+            r["pw"][0] if "pw" in r else "-", "%s/%s" % r["own"] if "own" in r else "-",
             fa[3] if fa else "-", fa[0] if fa else "-", fa[2] if fa else "-",
             zr[0] if zr else "-", zr[1] if zr else "-",
             "%s..%s" % ck if ck else "-", "%s %s" % (ls[1], ls[0]) if ls else "-"))

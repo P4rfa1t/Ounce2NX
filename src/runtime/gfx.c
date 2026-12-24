@@ -107,6 +107,7 @@ typedef struct {
     uint32_t result;
     uint64_t arg[2];
     uint32_t seq; /* requests so far (o2n_gfx_peek) */
+    u64 deadline; /* the tick the caller gives up at */
 } Mailbox;
 
 static Mailbox g_mb __attribute__((aligned(64)));
@@ -133,6 +134,10 @@ static void ring_bell(void)
 
 /* How long a caller polls for the service thread's answer before it blocks. */
 #define CALL_SPIN_NS 20000ULL
+/* Then it waits in slices of this, and a gap between two looks longer than
+   a slice and this was a pause of the whole process (not counted). */
+#define CALL_WAIT_SLICE_NS 500000000ULL
+#define CALL_PAUSED_GAP_NS 1000000000ULL
 
 /*
  * A caller that blocks in o2n_gfx_call gives up its core, which the console
@@ -267,16 +272,26 @@ static uint32_t gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t tim
     g_mb.arg[0] = arg0;
     g_mb.arg[1] = arg1;
     g_mb.seq++;
-    __atomic_store_n(&g_mb.state, MB_REQUEST, __ATOMIC_RELEASE);
-    ring_bell();
     u64 start = armGetSystemTick();
     u64 deadline = start + armNsToTicks((u64)timeout_ms * 1000000ULL);
+    g_mb.deadline = deadline;
+    __atomic_store_n(&g_mb.state, MB_REQUEST, __ATOMIC_RELEASE);
+    ring_bell();
     u64 spin_end = start + armNsToTicks(CALL_SPIN_NS);
+    u64 slice = armNsToTicks(CALL_WAIT_SLICE_NS);
+    u64 last = start;
     bool blocked = boosted.before >= 0;
     bool timed_out = false;
     uint32_t s;
     while ((s = __atomic_load_n(&g_mb.state, __ATOMIC_ACQUIRE)) != MB_DONE) {
         u64 now = armGetSystemTick();
+        /* A wait lasts one slice at most: a much longer gap is time the
+           process did not run (paused at the HOME menu or in sleep mode),
+           which does not count against the timeout. */
+        if (now - last > slice + armNsToTicks(CALL_PAUSED_GAP_NS)) {
+            deadline += now - last;
+        }
+        last = now;
         if (!timed_out && now >= deadline) {
             /* The mailbox stays locked; waiters see the flag and give up. */
             o2n_gfx_mark_stuck();
@@ -297,8 +312,9 @@ static uint32_t gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t tim
             blocked = true;
             boosted = boost_caller();
         }
+        u64 left = deadline - now;
         svcWaitForAddress(&g_mb.state, ArbitrationType_WaitIfEqual, (s32)s,
-                          timed_out ? -1 : (s64)armTicksToNs(deadline - now));
+                          timed_out ? -1 : (s64)armTicksToNs(left < slice ? left : slice));
     }
     uint32_t rc = g_mb.result;
     __atomic_store_n(&g_mb.state, MB_IDLE, __ATOMIC_RELAXED);
@@ -381,6 +397,15 @@ uint32_t o2n_gfx_peek(uint64_t arg[2], uint32_t *seq)
     arg[1] = g_mb.arg[1];
     *seq = g_mb.seq;
     return g_mb.op;
+}
+
+uint64_t o2n_gfx_call_left_ns(void)
+{
+    if (__atomic_load_n(&g_mb.state, __ATOMIC_ACQUIRE) != MB_REQUEST) {
+        return UINT64_MAX;
+    }
+    const u64 now = armGetSystemTick();
+    return now < g_mb.deadline ? armTicksToNs(g_mb.deadline - now) : 0;
 }
 
 void o2n_gfx_serve_done(uint32_t result)

@@ -1,38 +1,72 @@
 #!/usr/bin/env bash
-# Build just the two host tools used by pack-game.py. The upstream makefile
-# builds nacptool from one C file and npdmtool with its vendored cJSON.
+# Build npdmtool and nacptool (switchbrew's switch-tools, ISC) into
+# external/bin/, from a pinned release. Linux takes devkitPro's
+# (/opt/devkitpro/tools/bin); this is for Windows and macOS, where the
+# release's toolkit carries its own (scripts/build-toolkit.py takes
+# external/bin's first). Built from the release devkitPro packages, they write the same
+# files as devkitPro's. Needs git, autoconf, automake, pkg-config, make and a
+# C compiler.
 set -euo pipefail
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) exec bash "$(dirname "$0")/build-switch-tools-msys.sh" "$@" ;;
+esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-URL=https://github.com/switchbrew/switch-tools
-COMMIT=22756068dd0ed6ff9734c59cb4f99ebd3f62555b
+# shellcheck source=windows/env.sh
+. "$ROOT/scripts/windows/env.sh"
+
+ST_URL=https://github.com/switchbrew/switch-tools
+ST_TAG=v1.13.1
+ST_COMMIT=22756068dd0ed6ff9734c59cb4f99ebd3f62555b
 SRC="$ROOT/external/switch-tools-src"
 BIN="$ROOT/external/bin"
+# Its version, as the licence index names it (scripts/collect-licenses.py).
+VERSION_FILE="$BIN/switch-tools.version"
+WANT="${ST_TAG#v} (commit ${ST_COMMIT:0:12}, built from source)"
 
-if [[ "${MSYSTEM:-}" != UCRT64 || "$(gcc -dumpmachine)" != x86_64-w64-mingw32 ]]; then
-    echo "build-switch-tools: run in MSYS2 UCRT64 with its GCC installed" >&2
-    exit 1
+if [ -x "$BIN/npdmtool$EXE" ] && [ -x "$BIN/nacptool$EXE" ] \
+        && [ "$(cat "$VERSION_FILE" 2>/dev/null)" = "$WANT" ]; then
+    echo "switch-tools: already built in $BIN"
+    exit 0
 fi
+
+for t in git autoreconf pkg-config make "${CC:-cc}"; do
+    command -v "$t" >/dev/null || { echo "switch-tools: $t is required" >&2; exit 1; }
+done
 
 mkdir -p "$BIN"
 if [ ! -d "$SRC/.git" ]; then
+    echo "switch-tools: fetching into external/switch-tools-src"
     git init --quiet "$SRC"
-    git -C "$SRC" remote add origin "$URL"
+    git -C "$SRC" remote add origin "$ST_URL"
 fi
-if ! git -C "$SRC" cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
-    git -C "$SRC" fetch --quiet --depth 1 origin "$COMMIT"
+if [ "$(git -C "$SRC" rev-parse -q --verify HEAD 2>/dev/null)" != "$ST_COMMIT" ]; then
+    git -C "$SRC" fetch --quiet --depth 1 origin "$ST_COMMIT"
+    git -C "$SRC" checkout --quiet --force FETCH_HEAD
 fi
-git -C "$SRC" checkout --quiet --force --detach "$COMMIT"
-export SOURCE_DATE_EPOCH="$(git -C "$SRC" show -s --format=%ct "$COMMIT")"
+git -C "$SRC" clean --quiet -fdx
 
-work="$(mktemp -d "$BIN/.switch-tools.XXXXXX")"
-trap 'rm -f "$work/npdmtool.exe" "$work/nacptool.exe"; rmdir "$work"' EXIT
-flags=(-std=gnu11 -O2 -static -s -Wl,--no-insert-timestamp)
-gcc "${flags[@]}" "$SRC/src/npdmtool.c" "$SRC/src/cJSON.c" -o "$work/npdmtool.exe"
-gcc "${flags[@]}" "$SRC/src/nacptool.c" -o "$work/nacptool.exe"
-for tool in npdmtool nacptool; do
-    mv -f "$work/$tool.exe" "$BIN/$tool.exe"
-    printf '%s\n' "$COMMIT" > "$BIN/$tool.exe.commit"
-    echo "build-switch-tools: built $BIN/$tool.exe (${COMMIT:0:12})"
+link=""
+if [ "$O2N_WINDOWS" = 1 ]; then
+    # Static, so they need no MinGW DLL, and the manifest, so they take and
+    # open paths (and nacptool the title's name) in UTF-8.
+    link="-static $(o2n_manifest_obj "$ROOT/external/win-res/o2n-manifest.o")"
+fi
+# lz4 and zlib are for its other programs: named here as empty, so configure
+# does not look for them. Their output only when they fail.
+if ! out="$(cd "$SRC" && ./autogen.sh 2>&1 && ./configure ${O2N_CONFIGURE[@]+"${O2N_CONFIGURE[@]}"} LDFLAGS="$link" \
+        LZ4_CFLAGS=" " LZ4_LIBS=" " ZLIB_CFLAGS=" " ZLIB_LIBS=" " 2>&1)"; then
+    echo "$out" >&2
+    echo "switch-tools: configure failed" >&2
+    exit 1
+fi
+make -C "$SRC" -j"$(nproc)" "npdmtool$EXE" "nacptool$EXE" >/dev/null
+for t in npdmtool nacptool; do
+    cp "$SRC/$t$EXE" "$BIN/$t$EXE.tmp"
+    chmod +x "$BIN/$t$EXE.tmp"
+    o2n_sign "$BIN/$t$EXE.tmp"
+    mv -f "$BIN/$t$EXE.tmp" "$BIN/$t$EXE"
 done
+echo "$WANT" > "$VERSION_FILE"
+echo "switch-tools: built $BIN/npdmtool$EXE and $BIN/nacptool$EXE ($WANT)"

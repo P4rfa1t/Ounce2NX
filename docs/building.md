@@ -54,7 +54,7 @@ without it they stay off. Then edit `.env`:
 | `make` | `build/o2n-game.nso` (the runtime) and `build/Ounce2NX.nro` (the settings app). The runtime's log names it by its build ID, so titles need building again only when its code changed |
 | `make shader-tools` | uam with Ounce2NX's patch, the shader translator and the extractor's Python, under `external/` |
 | `make gui` | the desktop app, `build/gui/ounce2nx-gui` |
-| `make game PROFILE=games/<folder>` | one game's title, `build/games/<Name>.nsp` or `<O2N_OUTPUT>/titles/<Name>.nsp` |
+| `make game PROFILE=games/<folder>` | one game's title, `build/games/<Name>.nsp` (needs its shader pack) |
 | `make check-cave` | checks that a profile's cave code (`games/*/asm`) matches its patch files |
 | `make check-i18n` | checks translation keys, format placeholders and UI string lookups |
 | `make check-public` | checks the tree for keys, game files and local paths |
@@ -63,8 +63,8 @@ without it they stay off. Then edit `.env`:
 Downloads, all into `external/`: borealis and hacBrewPack at fixed commits,
 Mbed TLS 2.16.12, portable-file-dialogs and the IBM Plex fonts (checked
 against their hashes), the uam source, the translator's NuGet packages, and
-the Python packages in `tools/shaders/requirements.txt`. No game data, keys
-or firmware.
+the Python packages in `tools/shaders/requirements.txt`. Release builds also
+fetch FFmpeg, libvpx and astc-encoder. No game data, keys or firmware.
 
 ## Selective fragment precision experiments
 
@@ -134,8 +134,9 @@ For the Linux toolkit and AppImage:
 
 ```bash
 O2N_XLATE_SELF_CONTAINED=1 make shader-tools
-make
-python3 -I scripts/build-toolkit.py --out dist
+scripts/build-ffmpeg.sh
+scripts/build-astc.sh
+python3 scripts/build-toolkit.py --out dist
 scripts/build-appimage.sh
 scripts/test-appimage.sh dist/Ounce2NX-x86_64.AppImage
 ```
@@ -145,20 +146,20 @@ AppImage, and `test-appimage.sh` checks it with no tools on the PATH.
 `build-appimage.sh` also needs `mksquashfs` and the development files SDL2
 needs for X11, Wayland and OpenGL (its header lists them).
 
-A release must be built on a system as old as Ubuntu 22.04: newer glibc
-versions are refused. The GitHub Actions workflow
-(`.github/workflows/release.yml`) builds the Linux toolkit and AppImage
-and the Windows toolkit and portable ZIP. `host-tests` runs Python
-discovery and `scripts/test-host-c11.py` on Linux with the Switch
-headers, FFmpeg and Mesa dependencies. The Windows job runs Python
-discovery before testing the portable ZIP. The tag workflow creates a
-draft after the required jobs pass. For a local test on a newer Linux
-system, add `--allow-libs` to `build-toolkit.py` and `build-appimage.sh`.
+The Windows zip is built on Linux (`O2N_TARGET=windows`,
+`scripts/build-windows.sh`), the macOS app on a Mac with Apple silicon
+(`scripts/build-macapp.sh`). The
+[release workflow](../.github/workflows/release.yml) shows every step for all
+three.
+
+Build the Linux files on a system as old as Ubuntu 22.04: newer glibc versions are
+refused. For your own use on a newer system, add `--allow-libs` to
+`build-toolkit.py` and `build-appimage.sh`.
 
 Release builds need a git checkout (a clone, not a downloaded archive):
-the toolkit and the AppImage are made for the commit checked out. Without
-a GitHub `origin` remote, set `O2N_APPIMAGE_REPO=<owner>/<repo>` first: the
-AppImage records it as the repository its source comes from.
+they are made for the commit checked out. Without a GitHub `origin` remote,
+set `O2N_APPIMAGE_REPO=<owner>/<repo>` first (`O2N_APP_REPO` for Windows and
+macOS).
 
 ## Troubleshooting
 

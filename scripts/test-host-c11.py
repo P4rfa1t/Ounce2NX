@@ -33,7 +33,7 @@ def main():
         return 1
     flags = [os.environ.get("CC", "gcc"), "-std=c11", "-Wall", "-Wextra",
              "-Werror", "-ffunction-sections", "-fdata-sections", "-pthread",
-             "-I" + deko, "-Iinclude", "-Isrc/runtime"]
+             "-I" + deko, "-Iinclude", "-Isrc/runtime", "-Ithird_party/stb"]
     if os.environ.get("LZ4_INCLUDE"):
         flags.append("-I" + os.environ["LZ4_INCLUDE"])
     ffmpeg = os.environ.get("FFMPEG_ROOT")
@@ -67,7 +67,10 @@ def main():
         objects = []
         for source in sources:
             obj = out / (source.parent.name + "-" + source.stem + ".o")
-            extra = ["-D_DEFAULT_SOURCE"] if source.name in ("content.c", "remove.c", "config.c") else []
+            extra = ["-D_DEFAULT_SOURCE"] if source.name in (
+                "content.c", "remove.c", "config.c", "filecheck.c", "packed.c",
+                "splash.c", "nsp_link.c", "mtp.c", "nsp_install.c",
+            ) else []
             error = run(flags + extra + ["-c", source, "-o", obj], ROOT)
             if error:
                 print(f"FAIL compiling {source.relative_to(ROOT)}\n{error}", flush=True)

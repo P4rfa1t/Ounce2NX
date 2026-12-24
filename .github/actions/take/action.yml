@@ -1,0 +1,34 @@
+# Takes the files that .github/actions/keep handed on in an earlier job.
+name: Take files
+description: Takes files of a job before this one
+inputs:
+  name: {description: What they are called, required: true}
+  path: {description: The folder to put them into, required: true}
+  test: {description: "true: from the cache", default: ""}
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      if: ${{ inputs.test != 'true' }}
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+    - uses: actions/cache/restore@v6
+      if: ${{ inputs.test == 'true' }}
+      with:
+        path: handed/${{ inputs.name }}
+        key: ${{ inputs.name }}-${{ github.run_id }}
+        enableCrossOsArchive: true
+        fail-on-cache-miss: true
+    # An artifact's files come without the right to run them: here too, so
+    # that a test finds what a release would.
+    - if: ${{ inputs.test == 'true' }}
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        TO: ${{ inputs.path }}
+      run: |
+        find "handed/$NAME" -type f -exec chmod 644 {} +
+        mkdir -p "$TO"
+        cp -R "handed/$NAME/." "$TO/"
+        rm -r "handed/$NAME"

@@ -1,20 +1,25 @@
-#include "games.hpp"
 #include "i18n.hpp"
-
-#include <dirent.h>
-#include <sys/stat.h>
+#include <filesystem>
 #ifdef _WIN32
 #include <direct.h>
 #endif
+#include <fstream>
+#include "games.hpp"
+
+#include <dirent.h>
+#include <sys/stat.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
-#include <filesystem>
-#include <fstream>
+#include <iterator>
 #include <utility>
 
 extern "C" {
+#include "o2n/content.h"
 #include "o2n/dump.h"
+#include "o2n/settings_start.h"
 }
 
 namespace o2n::ui
@@ -24,20 +29,14 @@ namespace
 std::vector<Game> g_games;
 O2nUiApp g_app;
 int g_appGame = -1;
+O2nSettingsStart g_start;
+int g_titleGame = -1;
+bool g_changed = false; // the card may hold something else than g_games
 }
 
 std::string Game::displayName() const
 {
-    if (!hasInfo || !info) {
-        return folder;
-    }
-    std::string name = simplifiedChinese() && info->name_zh_hans[0] ? info->name_zh_hans : info->name;
-    // Older game.ini files can contain the Windows-safe modifier colon (U+A789).
-    constexpr std::string_view colon = u8"\uA789";
-    for (size_t i = 0; (i = name.find(colon, i)) != std::string::npos; ++i) {
-        name.replace(i, colon.size(), ":");
-    }
-    return name.empty() ? folder : name;
+    return hasInfo && info->name[0] ? std::string(info->name) : folder;
 }
 
 std::string Game::dir() const
@@ -53,16 +52,6 @@ std::string Game::settingsPath() const
 std::string root()
 {
     return o2n_ui_root();
-}
-
-std::string Game::logDir() const
-{
-    return dir() + "/" + O2N_GAME_LOG_DIR;
-}
-
-std::string logDir()
-{
-    return root() + "/logs";
 }
 
 std::string loadUiLanguage()
@@ -133,6 +122,16 @@ bool saveUiLanguage(const std::string& language)
     return false;
 }
 
+std::string Game::logDir() const
+{
+    return dir() + "/" + O2N_GAME_LOG_DIR;
+}
+
+std::string logDir()
+{
+    return root() + "/logs";
+}
+
 bool lastRun(std::string& summary, std::string& dir, std::string& game)
 {
     std::vector<std::pair<std::string, std::string>> dirs = { { logDir(), "" } };
@@ -187,6 +186,63 @@ int deleteLogs()
     return left;
 }
 
+void setStart(int argc, char* argv[])
+{
+    o2n_settings_start(argc, argv, &g_start);
+}
+
+bool startedByTitle()
+{
+    return g_start.title;
+}
+
+int titleGame()
+{
+    return g_titleGame;
+}
+
+namespace
+{
+// Reads the game's game.ini and whether the card holds what a start needs:
+// the program and the game's data. A packed game has them in its title.
+void readGame(Game& g)
+{
+    static O2nDump d;
+    char err[160] = "";
+    g.hasInfo = o2n_game_info_load(g.info.get(), (g.dir() + "/" + O2N_GAME_INFO_NAME).c_str());
+    g.problem.clear();
+    if (!g.hasInfo) {
+        g.problem = o2n::ui::tr("o2n/release/no_valid_game_ini");
+    } else if (!g.packed) {
+        bool starts = o2n_dump_discover(g.dir().c_str(), &d, err, sizeof(err)) == 0;
+        if (!d.module_count) {
+            g.problem = o2n::ui::tr("o2n/release/no_game_code_exefs");
+        } else if (!starts) {
+            g.problem = d.has_npdm ? o2n::ui::tr("o2n/release/no_rtld_in_exefs") : o2n::ui::tr("o2n/release/no_main_npdm_in_exefs");
+        } else if (!d.romfs[0]) {
+            g.problem = o2n::ui::tr("o2n/release/no_game_data_romfs");
+        }
+    }
+    g.complete = g.problem.empty();
+}
+
+// Whether the running application is this game's title.
+bool runs(const Game& g)
+{
+    return g_app.tid && g.hasInfo && g.info->title_id == g_app.tid;
+}
+
+void findRunning()
+{
+    g_appGame = -1;
+    for (size_t k = 0; k < g_games.size(); k++) {
+        if (runs(g_games[k])) {
+            g_appGame = (int)k;
+        }
+    }
+}
+}
+
 void loadGames()
 {
     std::string games = root() + "/games";
@@ -197,23 +253,78 @@ void loadGames()
     mkdir(root().c_str(), 0777);
     mkdir(games.c_str(), 0777);
 #endif
-    static char names[32][O2N_NAME_MAX];
-    int n = o2n_dump_list(games.c_str(), names, 32);
+    static char names[128][O2N_NAME_MAX];
+    int n = o2n_dump_list(games.c_str(), names, (int)std::size(names));
     g_games.clear();
+    g_titleGame = -1;
+    g_changed = false;
+    o2n_ui_running_app(&g_app);
     for (int k = 0; k < n; k++) {
         Game g;
         g.folder = names[k];
-        g.info = std::make_unique<O2nGameInfo>();
-        std::string p = g.dir() + "/" + O2N_GAME_INFO_NAME;
-        g.hasInfo = o2n_game_info_load(g.info.get(), p.c_str());
+        g.info = std::make_shared<O2nGameInfo>();
+        g.packed = o2n_settings_packed(root().c_str(), g.folder.c_str());
+        readGame(g);
+        repairGame(g, runs(g) && !g_app.self);
+        g.installed = g.hasInfo ? o2n_ui_title_installed(g.info->title_id) : -1;
+        if (g_start.folder[0] && g.folder == g_start.folder) {
+            g_titleGame = k;
+        }
         g_games.push_back(std::move(g));
     }
-    refreshApp();
+    findRunning();
+}
+
+void gamesChanged()
+{
+    g_changed = true;
+}
+
+void updateGames()
+{
+    if (g_changed) {
+        loadGames();
+    }
+}
+
+void repairGame(Game& g, bool running)
+{
+    bool changed = false;
+    char err[256];
+    if (!running && !g.packed &&
+        o2n_content_repair(root().c_str(), g.folder.c_str(), &changed, err, sizeof(err)) == 0 &&
+        changed) {
+        readGame(g);
+    }
 }
 
 std::vector<Game>& games()
 {
     return g_games;
+}
+
+int gameIndex(const std::string& folder)
+{
+    for (size_t k = 0; k < g_games.size(); k++) {
+        if (g_games[k].folder == folder) {
+            return (int)k;
+        }
+    }
+    return -1;
+}
+
+GameState gameState(int index)
+{
+    const Game& g = g_games[index];
+    if (runningGame() == index) {
+        return GameState::Running;
+    }
+    if (!g.complete) {
+        return GameState::FilesMissing;
+    }
+    return g.installed < 0    ? GameState::Unknown
+           : g.installed == 0 ? GameState::NotInstalled
+                              : GameState::Installed;
 }
 
 const O2nUiApp& runningApp()
@@ -224,17 +335,18 @@ const O2nUiApp& runningApp()
 void refreshApp()
 {
     o2n_ui_running_app(&g_app);
-    g_appGame = -1;
-    for (size_t k = 0; k < g_games.size(); k++) {
-        if (g_app.tid && g_games[k].hasInfo && g_games[k].info->title_id == g_app.tid) {
-            g_appGame = (int)k;
-        }
-    }
+    findRunning();
 }
 
 int runningGame()
 {
     return g_app.self ? -1 : g_appGame;
+}
+
+std::string cardPath(const std::string& path)
+{
+    size_t at = path.find("/switch/");
+    return at == std::string::npos ? path : path.substr(at);
 }
 
 std::string readText(const std::string& path, size_t limit)
@@ -259,4 +371,5 @@ std::string hex16(uint64_t v)
     std::snprintf(b, sizeof(b), "%016llX", (unsigned long long)v);
     return b;
 }
+
 }

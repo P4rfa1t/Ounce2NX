@@ -1,8 +1,22 @@
 # Ounce2NX development handoff
 
-Snapshot for `v0.1.6.3-r2` as of 2026-12-21. Read
+Integration review for `v0.1.7` as of 2026-12-25. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
+
+## December 25 upstream integration (uncommitted)
+
+- The integration checkout merges upstream 86e591e into fork 20f6346.
+  Keep the fork reclaim, raw spill and restore logic together. Retest
+  low-memory restores while frame generation is active on hardware.
+- Language catalogs and literal lookups pass. Review dynamic labels and
+  the console installation workflow in both desktop and Switch builds.
+- Windows host tests passed with inherited temporary directory permissions
+  (358 passed, 12 skipped). The native C11 run passed 80 of 82 tests.
+  Repeat on Linux with FFmpeg, EGL and POSIX headers, then check the
+  release bundles, runtime link map and hardware before release.
+- The patched compiler was compared on 50 public runtime shaders.
+  Recheck private game packs locally and remove stale shader fix packs.
 
 ## December 25 shader code give-back (hardware retest pending)
 

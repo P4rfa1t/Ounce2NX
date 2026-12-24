@@ -1,5 +1,4 @@
 #include "i18n.hpp"
-
 #include "pick.hpp"
 
 #include <borealis.hpp>
@@ -8,6 +7,7 @@
 #include "paths.hpp"
 
 #include <atomic>
+#include <filesystem>
 #include <thread>
 
 #ifdef _WIN32
@@ -25,8 +25,6 @@ extern char** environ;
 
 namespace o2n::gui
 {
-using ui::tr;
-using ui::trf;
 namespace
 {
 std::atomic<bool> g_open{false};
@@ -38,7 +36,7 @@ void runPicker(const std::string& title, const std::string& start,
     // typed instead, and made usable the way the engine does (typedPath:
     // quotes, ~, a Windows path in WSL).
     if (!pickersAvailable()) {
-        desk::ask(title, "", start, tr("gui/picker/choose"),
+        desk::ask(title, "", start, o2n::ui::tr("gui/picker/choose"),
                   [done](const std::string& text) { done(typedPath(text)); });
         return;
     }
@@ -52,6 +50,29 @@ void runPicker(const std::string& title, const std::string& start,
         brls::sync([done, path] { done(path); });
     }).detach();
 }
+
+// `path` itself, the folder a file is in, or the nearest one above a folder
+// that is not there yet.
+std::string folderFor(const std::string& path)
+{
+    std::error_code ec;
+    std::filesystem::path p = std::filesystem::u8path(path);
+    while (!std::filesystem::is_directory(p, ec) && p.has_relative_path()) {
+        p = p.parent_path();
+    }
+    return p.u8string();
+}
+
+// Where a picker opens. macOS's needs a folder that is there; the others
+// take a file's name too.
+std::string startIn(const std::string& start)
+{
+#ifdef __APPLE__
+    return start.empty() ? start : folderFor(start);
+#else
+    return start;
+#endif
+}
 }
 
 bool pickersAvailable()
@@ -63,7 +84,8 @@ bool pickersAvailable()
 void pickFolder(const std::string& title, const std::string& start,
                 std::function<void(const std::string&)> done)
 {
-    runPicker(title, start, [title, start] { return pfd::select_folder(title, start).result(); },
+    std::string from = startIn(start);
+    runPicker(title, start, [title, from] { return pfd::select_folder(title, from).result(); },
               done);
 }
 
@@ -71,13 +93,14 @@ void pickFile(const std::string& title, const std::string& start,
               const std::vector<std::string>& filters,
               std::function<void(const std::string&)> done)
 {
+    std::string from = startIn(start);
     runPicker(
         title, start,
-        [title, start, filters, all = tr("gui/picker/all_files")] {
+        [title, from, filters] {
             std::vector<std::string> f = filters;
-            f.push_back(all);
+            f.push_back(o2n::ui::tr("gui/picker/all_files"));
             f.push_back("*");
-            auto r = pfd::open_file(title, start, f, pfd::opt::none).result();
+            auto r = pfd::open_file(title, from, f, pfd::opt::none).result();
             return r.empty() ? std::string() : r[0];
         },
         done);
@@ -89,8 +112,9 @@ void pickSaveFile(const std::string& title, const std::string& start,
     runPicker(title, start, [title, start] { return pfd::save_file(title, start).result(); }, done);
 }
 
-void openFolder(const std::string& path)
+void openFolder(const std::string& at)
 {
+    std::string path = folderFor(at);
 #ifdef _WIN32
     int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
     std::wstring w(n > 0 ? n - 1 : 0, L'\0');

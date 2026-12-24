@@ -1,13 +1,8 @@
+#include "i18n.hpp"
 // Activity: what the engine commands printed, newest last. Addresses,
 // serials and title IDs are already replaced, so it can be shared as it is.
-#include "i18n.hpp"
-
 #include <fstream>
 #include <memory>
-
-#ifdef _WIN32
-#include <filesystem>
-#endif
 
 #include "desk.hpp"
 #include "engine.hpp"
@@ -16,8 +11,6 @@
 
 namespace o2n::gui
 {
-using ui::tr;
-using ui::trf;
 namespace
 {
 using namespace o2n::desk;
@@ -30,11 +23,11 @@ std::string prefix(LogLevel l)
     case LogLevel::Command:
         return "> ";
     case LogLevel::Error:
-        return tr("gui/activity/error");
+        return "error: ";
     case LogLevel::Warn:
-        return tr("gui/activity/warning");
+        return "warning: ";
     case LogLevel::Fix:
-        return tr("gui/activity/fix");
+        return "fix: ";
     default:
         return "";
     }
@@ -49,48 +42,37 @@ class LogTab : public brls::Box
         Page p = page(true);
         p.root->setGrow(1);
         addView(p.root);
-        PageHead h = pageHead(p.header, tr("gui/app/activity"));
+        PageHead h = pageHead(p.header, o2n::ui::tr("gui/app/activity"));
         // Where the log went, beside the buttons (nothing moves).
-        saved = new StatusLine();
-        saved->setWidth(320);
-        saved->setShrink(1); // a narrow window cuts the path, not the buttons
-        saved->setMinWidth(0);
-        saved->setMarginRight(gap::m);
-        h.actions->setShrink(1);
-        h.actions->setMinWidth(0);
-        h.title->setShrink(0);
+        saved = new StatusLine(true);
+        saved->setWidth(272); // what the smallest window has room for
+        saved->setMarginRight(gap::l);
         h.actions->addView(saved);
-        auto save = button(tr("gui/activity/save"), Kind::Secondary, [this] {
-            pickSaveFile(tr("gui/activity/save_title"), "ounce2nx-activity.txt", [this, a = alive](const std::string& f) {
+        auto save = button(o2n::ui::tr("gui/activity/save"), Kind::Secondary, [this] {
+            pickSaveFile(o2n::ui::tr("gui/activity/save_title"), "ounce2nx-activity.txt", [this, a = alive](const std::string& f) {
                 if (f.empty()) {
                     return;
                 }
-#ifdef _WIN32
-                std::ofstream out(std::filesystem::u8path(f));
-#else
                 std::ofstream out(f);
-#endif
                 for (const auto& l : logLines()) {
                     out << (l.level == LogLevel::Command ? l.when + " " : "") << prefix(l.level)
                         << l.text << "\n";
                 }
+                out.close(); // a full disk shows only now
                 if (*a) { // the page may be gone (a tab change while the dialog was open)
-                    saved->setText(out ? trf("gui/activity/saved_to", homeShort(f))
-                                       : trf("gui/activity/write_failed", homeShort(f)),
+                    saved->setText(out ? o2n::ui::tr("gui/release/saved_to") + homeShort(f) : o2n::ui::tr("gui/release/could_not_write") + homeShort(f),
                                    out ? color::text3() : color::bad());
                 }
             });
         });
         h.actions->addView(save);
-        auto clr = button(tr("gui/activity/clear"), Kind::Secondary, [] { clearLog(); });
+        auto clr = button(o2n::ui::tr("gui/activity/clear"), Kind::Secondary, [] { clearLog(); });
         clr->setMarginLeft(gap::s);
         h.actions->addView(clr);
-        auto box = panel();
-        empty = text(tr("gui/activity/empty"), size::body, color::text3());
-        box->addView(empty);
+        empty = text(o2n::ui::tr("gui/release/nothing_yet"), size::body, color::text3());
+        p.column->addView(empty);
         lines = vbox();
-        box->addView(lines);
-        p.column->addView(box);
+        p.column->addView(lines);
         for (const auto& l : logLines()) {
             addLine(l);
         }

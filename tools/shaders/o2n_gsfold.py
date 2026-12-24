@@ -3,7 +3,7 @@ shader's recipe for its viewport mask and layer, read from its translated
 GLSL, and the table the runtime reads next to the shader pack.
 
 usage: o2n_gsfold.py <out shaders.gsfold> <glsl dir> [<glsl dir> ...]
-       o2n_gsfold.py --update <shaders.gsfold> <glsl dir> [...]
+       o2n_gsfold.py --update <shaders.gsfold> [--keys <file>] <glsl dir> [...]
        o2n_gsfold.py --show <key>.glsl[.gz] [...]
 
 Each <glsl dir> is the glsl/ folder of a pack build (o2n_shbuild.py). Every
@@ -12,7 +12,8 @@ Each <glsl dir> is the glsl/ folder of a pack build (o2n_shbuild.py). Every
 others keep their geometry stage on the console; a line on stderr says why
 for each. --update keeps the entries of a table there already for shaders
 the folders do not have (o2n_shbuild.py --pack, whose work dir may hold only
-some of the game's shaders). --show prints each file's recipe, or why it has
+some of the game's shaders); with --keys, only the shaders of that list (a
+key a line) are looked at. --show prints each file's recipe, or why it has
 none.
 
 A recipe is found when the shader, as the translator wrote it, does only
@@ -638,14 +639,16 @@ def read_text(path):
     return data.decode("utf-8", errors="replace")
 
 
-def folds(dirs, log=sys.stderr, seen=None):
+def folds(dirs, log=sys.stderr, seen=None, keys=None):
     """{key: entry bytes} for the pass-through geometry shaders in the
     glsl/ folders; a line to log for each without a recipe. The keys of all
-    of them, with a recipe or not, go into the set seen."""
+    of them, with a recipe or not, go into the set seen. keys: only these
+    shaders' files are read, where the caller knows the geometry shaders."""
     out = {}
     for d in dirs:
-        for name in sorted(os.listdir(d)):
-            if not name.endswith(".json"):
+        names = sorted(os.listdir(d)) if keys is None else [k + ".json" for k in sorted(keys)]
+        for name in names:
+            if not name.endswith(".json") or not os.path.isfile(os.path.join(d, name)):
                 continue
             with open(os.path.join(d, name)) as f:
                 meta = json.load(f)
@@ -690,11 +693,11 @@ def read_entries(data):
             data[16 + i * ENTRY.size:16 + (i + 1) * ENTRY.size] for i in range(n)}
 
 
-def update_table(path, dirs, log=sys.stderr):
+def update_table(path, dirs, log=sys.stderr, keys=None):
     """The table at path from the folders, keeping its entries for shaders
-    they do not have; the number of entries written."""
+    they do not have; the number of entries written. keys: see folds."""
     seen = set()
-    entries = folds(dirs, log, seen)
+    entries = folds(dirs, log, seen, keys)
     if os.path.isfile(path):
         with open(path, "rb") as f:
             old = read_entries(f.read())
@@ -729,7 +732,12 @@ def main(argv):
                 print("%s: no recipe: %s" % (path, e))
         return 0
     if argv[:1] == ["--update"] and len(argv) > 2:
-        n = update_table(argv[1], argv[2:])
+        dirs, keys = argv[2:], None
+        if dirs[0] == "--keys" and len(dirs) > 2:
+            with open(dirs[1]) as f:
+                keys = f.read().split()
+            dirs = dirs[2:]
+        n = update_table(argv[1], dirs, keys=keys)
         print("gsfold: %d shader(s) in %s" % (n, argv[1]))
         return 0
     if len(argv) < 2 or argv[0].startswith("-"):

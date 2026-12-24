@@ -1,0 +1,4 @@
+// The manifest of every Windows tool Ounce2NX builds (resource 1 of type 24,
+// RT_MANIFEST), compiled by scripts/windows/env.sh. The desktop app's
+// src/gui/CMakeLists.txt writes the same line with the manifest's full path.
+1 24 "o2n.manifest"
