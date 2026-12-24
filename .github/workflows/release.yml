@@ -283,10 +283,12 @@ jobs:
         run: ./scripts/test-windows.sh out/Ounce2NX-windows-x86_64.zip
 
   macos:
-    # The toolkit and the desktop app for Macs with Apple silicon.
+    # The toolkit and the desktop app for Macs with Apple silicon (optional:
+    # runner capacity or macOS build failures do not block the draft release).
     if: ${{ !inputs.system || inputs.system == 'all' || inputs.system == 'macos' }}
     needs: switch
     runs-on: macos-15
+    continue-on-error: true
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -376,8 +378,9 @@ jobs:
 
   release:
     # Only for a tag, and only as a draft. A test of all systems puts the
-    # files together too, and ends there.
-    if: ${{ startsWith(github.ref, 'refs/tags/') || (inputs.test && inputs.system == 'all') }}
+    # files together too, and ends there. macOS is optional so Apple Silicon
+    # runner capacity issues do not block Linux, Windows and Switch releases.
+    if: ${{ !cancelled() && needs.switch.result == 'success' && needs.host-tests.result == 'success' && needs.linux.result == 'success' && needs.appimage.result == 'success' && needs.windows.result == 'success' && needs.windows-test.result == 'success' && (startsWith(github.ref, 'refs/tags/') || (inputs.test && inputs.system == 'all')) }}
     needs: [switch, host-tests, linux, appimage, windows, windows-test, macos]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
@@ -408,11 +411,13 @@ jobs:
           path: parts/app-windows
           test: ${{ inputs.test }}
       - uses: ./.github/actions/take
+        if: ${{ needs.macos.result == 'success' }}
         with:
           name: toolkit-macos-arm64
           path: parts/macos
           test: ${{ inputs.test }}
       - uses: ./.github/actions/take
+        if: ${{ needs.macos.result == 'success' }}
         with:
           name: app-macos-arm64
           path: parts/app-macos

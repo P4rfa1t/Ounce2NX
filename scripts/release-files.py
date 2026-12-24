@@ -24,6 +24,7 @@ PARTS = {
     "app-macos": ["Ounce2NX-macos-arm64-beta.zip"],
     "switch": ["build/Ounce2NX.nro"],  # the settings app alone
 }
+OPTIONAL_PARTS = {"macos", "app-macos"}
 
 
 def die(text):
@@ -52,7 +53,12 @@ def main():
         sys.exit(__doc__)
     parts, out = sys.argv[1:]
     os.makedirs(out)
+    active = {}
     for part, patterns in PARTS.items():
+        if part in OPTIONAL_PARTS and not os.path.isdir(os.path.join(parts, part)):
+            print("release-files: skipping optional part %s (not built)" % part)
+            continue
+        active[part] = patterns
         for pattern in patterns:
             path = find(parts, part, pattern)
             to = os.path.join(out, os.path.basename(path))
@@ -62,7 +68,7 @@ def main():
                 die("%s of %s is not the one of the system before" % (os.path.basename(to), part))
     names = sorted(os.listdir(out))
     # Another version of a source beside the first would have another name.
-    for pattern in sorted({p for ps in PARTS.values() for p in ps}):
+    for pattern in sorted({p for ps in active.values() for p in ps}):
         got = fnmatch.filter(names, os.path.basename(pattern))
         if len(got) != 1:
             die("two versions: %s" % ", ".join(got))
