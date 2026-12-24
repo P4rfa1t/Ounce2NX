@@ -4,16 +4,19 @@ Ounce2NX runs AArch64 code from your own Switch 2 game dumps natively on a
 Switch 1. The PC tools convert shaders offline, re-encode video as needed
 and build a separate installable NSP wrapper for each game.
 
-This checkout documents fork tag `v0.1.6.3-r2`, based on upstream
-`v0.1.6.3`. The tag adds NVN replay and synchronization optimizations,
-adaptive memory packing, and Fire Emblem and Persona 3 Reload shader
-updates. See the [changelog](CHANGELOG.md#0163-r2) and
-[release verification](handoff.md#v0163-r2-status). The desktop app and
-Switch Settings support English and Simplified Chinese.
+This checkout documents fork tag `v0.1.7-r1`, based on upstream
+`v0.1.7`. The tag integrates upstream `v0.1.7` (including `limitlessNX`
+frame generation and the updated desktop/settings layout) while keeping
+the fork's NVN replay and synchronization optimizations, adaptive memory
+packing, raw SD swap spill, shader code give-back guard, and Fire Emblem
+and Persona 3 Reload shader updates. See the
+[changelog](CHANGELOG.md#017-r1) and
+[release verification](handoff.md#december-25-v017-r1-release). The
+desktop app and Switch Settings support English and Simplified Chinese.
 
 Ounce2NX 可在 Switch 1 上原生运行你自行转储的 Switch 2 游戏的 AArch64 代码。
 电脑端可离线转换着色器、按需转码视频，并为每款游戏生成独立的 NSP 安装包。
-当前文档对应基于上游 `v0.1.6.3` 的分支标签 `v0.1.6.3-r2`。实机数据请参照下方所列测试版本。
+当前文档对应基于上游 `v0.1.7` 的分支标签 `v0.1.7-r1`。实机数据请参照下方所列测试版本。
 电脑端和 Switch 设置应用均完整支持简体中文和英文。
 
 - Pokopia
@@ -38,7 +41,8 @@ For DLC from your own dump, see the [desktop guide](docs/gui.md). Rebuild wrappe
   console the first time
 - Optional: a USB cable, for installs and copies
 - Optional: `Lossless.dll` from your own copy of Lossless Scaling 3.2.2 or
-  3.3, for frame generation in Donkey Kong Bananza
+  3.3, for opt-in frame generation in Donkey Kong Bananza, Persona 3 Reload,
+  Fire Emblem: Fortune's Weave, PRAGMATA, and Splatoon Raiders
 
 ## Getting started
 

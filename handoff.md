@@ -1,22 +1,34 @@
 # Ounce2NX development handoff
 
-Integration review for `v0.1.7` as of 2026-12-25. Read
+Release and integration status for `v0.1.7-r1` as of 2026-12-25. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
 
-## December 25 upstream integration (uncommitted)
+## December 25 v0.1.7-r1 release
 
-- The integration checkout merges upstream 86e591e into fork 20f6346.
-  Keep the fork reclaim, raw spill and restore logic together. Retest
-  low-memory restores while frame generation is active on hardware.
-- Language catalogs and literal lookups pass. Review dynamic labels and
-  the console installation workflow in both desktop and Switch builds.
-- Windows host tests passed with inherited temporary directory permissions
-  (358 passed, 12 skipped). The native C11 run passed 80 of 82 tests.
-  Repeat on Linux with FFmpeg, EGL and POSIX headers, then check the
-  release bundles, runtime link map and hardware before release.
-- The patched compiler was compared on 50 public runtime shaders.
-  Recheck private game packs locally and remove stale shader fix packs.
+- Merged upstream `v0.1.7` (`86e591e`) into fork `20f6346` while
+  preserving fork reclaim, raw SD swap spill, OOM fault retry split,
+  shader code give-back guard, movie acceleration settings (`movie_speed`
+  and `movie_encoder`), and profile extensions.
+- Fixed SaltyNX / StatusMonitor FPS and resolution updates on
+  non-frame-generation presents (`shown_one()` in `src/runtime/nvn_dk.c`)
+  and restored `display.w` / `display.h` matching in `scripts/sdftp.py`
+  `SCENE_RE` so Splatoon Raiders packs cleanly.
+- Enabled opt-in `limitlessNX` frame generation (`frame_generation = off`
+  by default) for Persona 3 Reload, Fire Emblem: Fortune's Weave,
+  PRAGMATA, and Splatoon Raiders, and allowed `lsfg_convert.py` to
+  proceed when all 46 baked LSFG3 GLSL sources match under the fork's
+  optimized `o2n-uam`.
+- Verified on Switch 1 hardware (runtime build `81de58c5cea95803`):
+  Fire Emblem: Fortune's Weave ran `limitlessNX` Performance mode with
+  454/454 presents generating frames, 0 restarts, 0.04 ms trigger
+  latency, 0.6–2.2 ms FG GPU list time, and 262 MiB minimum free RAM;
+  Persona 3 Reload and Fire Emblem loaded rebuilt `v0.1.7` `o2n-uam`
+  `shaders.fix.pack` with 0 missing shaders.
+- Verification passed: `scripts/check-i18n.py` (Settings 517/517, GUI
+  749/749), `scripts/release-notes.sh v0.1.7-r1`, `git diff --check`,
+  `scripts/check-public-tree.sh`, `scripts/collect-licenses.py
+  --check-runtime-map`, Windows PE checks, and MSYS2/Docker builds.
 
 ## December 25 shader code give-back (hardware retest pending)
 

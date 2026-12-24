@@ -44,6 +44,12 @@ typedef struct {
     int (*write)(void *ctx, const void *buf, size_t n, unsigned ms);
 } O2nLinkPipe;
 
+#ifdef _WIN32
+typedef intptr_t O2nSocket;
+#else
+typedef int O2nSocket;
+#endif
+
 /* True once the person stops: a wait for the computer ends then. */
 typedef bool (*O2nLinkStop)(void *ctx);
 
@@ -52,7 +58,7 @@ typedef struct {
     O2nLinkPipe pipe;
     O2nLinkStop stop;
     void *ctx;
-    int listener;                       /* LAN: the port's socket, or -1 */
+    O2nSocket listener;                 /* LAN: the port's socket, or -1 */
     char list[O2N_LINK_LIST + 1];       /* the titles' names, or their addresses */
     const char *title[O2N_LINK_TITLES]; /* each one's line */
     uint32_t titles;
@@ -60,7 +66,7 @@ typedef struct {
     char name[256];
     const char *line;
     uint64_t at, left;
-    int sock;
+    O2nSocket sock;
     /* What the computer has not heard yet of the bytes the console has. */
     uint32_t place;
     uint64_t had, had_len;
