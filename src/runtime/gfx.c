@@ -62,9 +62,12 @@ static void lock(uint32_t *l)
     }
 }
 
-/* Set when a service operation overran its deadline. The mailbox is then
-   permanently closed (lock value 2). */
+/* Set when a service operation overran its deadline or a hard GPU fault
+   occurred. Hard faults (g_stuck_hard) close the mailbox permanently; a
+   scoped caller timeout clears g_stuck if the service thread subsequently
+   completes (for example, after returning from sleep mode). */
 static bool g_stuck;
+static bool g_stuck_hard;
 
 static bool stuck(void)
 {
@@ -112,12 +115,18 @@ typedef struct {
 
 static Mailbox g_mb __attribute__((aligned(64)));
 
-void o2n_gfx_mark_stuck(void)
+static void mark_stuck_soft(void)
 {
     __atomic_store_n(&g_stuck, true, __ATOMIC_RELEASE);
     /* Change the wait word before waking a contender about to sleep. */
     __atomic_store_n(&g_mb.lock, 2, __ATOMIC_RELEASE);
     wake(&g_mb.lock, -1);
+}
+
+void o2n_gfx_mark_stuck(void)
+{
+    __atomic_store_n(&g_stuck_hard, true, __ATOMIC_RELEASE);
+    mark_stuck_soft();
 }
 
 /* The service thread's doorbell: every request and every piece of queued
@@ -294,7 +303,7 @@ static uint32_t gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t tim
         last = now;
         if (!timed_out && now >= deadline) {
             /* The mailbox stays locked; waiters see the flag and give up. */
-            o2n_gfx_mark_stuck();
+            mark_stuck_soft();
             O2N_ERR("gfx: operation %u did not finish in %u ms (%u frames presented so far); "
                     "presenting is stuck, later graphics service calls fail",
                     op, timeout_ms, __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED));
@@ -318,7 +327,15 @@ static uint32_t gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t tim
     }
     uint32_t rc = g_mb.result;
     __atomic_store_n(&g_mb.state, MB_IDLE, __ATOMIC_RELAXED);
-    if (!stuck()) {
+    if (timed_out && !__atomic_load_n(&g_stuck_hard, __ATOMIC_ACQUIRE)) {
+        /* The service thread completed cleanly (e.g. after waking from sleep
+           mode) with no hard GPU fault: reopen the mailbox. */
+        __atomic_store_n(&g_stuck, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_mb.lock, 0, __ATOMIC_RELEASE);
+        wake(&g_mb.lock, -1);
+        O2N_INFO("gfx: operation %u completed after timeout; graphics service recovered", op);
+        timed_out = false;
+    } else if (!stuck()) {
         unlock(&g_mb.lock);
     }
     unboost_caller(boosted);

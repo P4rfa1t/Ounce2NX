@@ -26,6 +26,9 @@ Build your games and their shader packs again with this version.
 
 - Restored SaltyNX / StatusMonitor FPS and resolution overlay updates on
   non-frame-generation presents (`shown_one()` in `src/runtime/nvn_dk.c`).
+- Fixed wake-from-sleep crashes where a 20 s scoped graphics service timeout
+  permanently latched the mailbox stuck (`src/runtime/gfx.c`), even when the
+  operation completed cleanly on resume with no GPU fault.
 - Restored `display.w` and `display.h` support in `scripts/sdftp.py`
   `SCENE_RE` so Splatoon Raiders packs cleanly.
 - Fixed `movie_options()` argument handling in `tools/engine/o2n_engine.py`,
