@@ -1,0 +1,375 @@
+diff -ru -x '*.o' -x hacbrewpack -x 'onepass.*' -x config.mk -x make.log a/src/cnmt.c b/src/cnmt.c
+--- a/src/cnmt.c	2026-12-24 10:33:52.953448396 +0100
++++ b/src/cnmt.c	2026-12-24 10:34:59.851963207 +0100
+@@ -20,6 +20,18 @@
+     if (settings->legalinfo_romfs_dir.valid == VALIDITY_VALID)
+         cnmt_ctx->cnmt_header.content_entry_count += 0x1;
+     cnmt_ext_header.patch_title_id = cnmt_ctx->cnmt_header.title_id + 0x800;
++    cnmt_ctx->cnmt_header.title_version = settings->title_version;
++    // An update names its title; the last 8 bytes, the start of that title's
++    // program NCA ID, are not read by the console
++    uint8_t reserved[0x8] = {0};
++    int update = settings->updatebase.valid == VALIDITY_VALID;
++    if (update)
++    {
++        cnmt_ctx->cnmt_header.type = 0x81; // Patch
++        cnmt_ctx->cnmt_header.extended_header_size = 0x18;
++        cnmt_ext_header.patch_title_id = cnmt_ctx->cnmt_header.title_id - 0x800;
++        memcpy(reserved, settings->updateid, sizeof(reserved));
++    }
+ 
+     // Set content record types
+     cnmt_ctx->cnmt_content_records[0].type = 0x1;   // Program
+@@ -35,6 +47,8 @@
+     {
+         fwrite(&cnmt_ctx->cnmt_header, 1, sizeof(cnmt_header_t), cnmt_file);
+         fwrite(&cnmt_ext_header, 1, sizeof(cnmt_extended_application_header_t), cnmt_file);
++        if (update)
++            fwrite(reserved, 1, sizeof(reserved), cnmt_file);
+     }
+     else
+     {
+diff -ru -x '*.o' -x hacbrewpack -x 'onepass.*' -x config.mk -x make.log a/src/main.c b/src/main.c
+--- a/src/main.c	2026-12-24 10:33:52.995263788 +0100
++++ b/src/main.c	2026-12-24 10:34:35.223064384 +0100
+@@ -8,6 +8,7 @@
+ #include "pki.h"
+ #include "extkeys.h"
+ #include "version.h"
++#include "onepass.h"
+ #include "nacp.h"
+ #include "npdm.h"
+ #include "cnmt.h"
+@@ -40,6 +41,11 @@
+             "--sdkversion             Set SDK version in hex, default SDK version is 000C1100\n"
+             "--plaintext              Skip encrypting sections and set section header block crypto type to plaintext\n"
+             "--keepncadir             Keep NCA directory\n"
++            "--onepass                Write the program nca straight into the nsp (needs --nologo and a romfs)\n"
++            "--titleversion           Set the title's version, default is 0\n"
++            "--savelayout             With --onepass: write the layout file an update of this title needs\n"
++            "--updatebase             With --onepass: make an update of the title this layout file is of;\n"
++            "                         empty files of the romfs directory stand for the title's own\n"
+             "--nosignncasig2          Skip patching acid public key in npdm and signing nca header with acid public key\n"
+             "Overriding options:\n"
+             "--titleid                Use specified titleid for creating ncas and patch titleid in npdm and nacp\n"
+@@ -133,6 +139,10 @@
+                 {"nosignncasig2", 0, NULL, 20},
+                 {"legalinfodir", 1, NULL, 21},
+                 {"backupdir", 1, NULL, 22},
++                {"onepass", 0, NULL, 23},
++                {"savelayout", 1, NULL, 24},
++                {"updatebase", 1, NULL, 25},
++                {"titleversion", 1, NULL, 26},
+                 {NULL, 0, NULL, 0},
+             };
+ 
+@@ -235,6 +245,18 @@
+         case 20:
+             settings.nosignncasig2 = 1;
+             break;
++        case 23:
++            settings.onepass = 1;
++            break;
++        case 24:
++            filepath_set(&settings.savelayout, optarg);
++            break;
++        case 25:
++            filepath_set(&settings.updatebase, optarg);
++            break;
++        case 26:
++            settings.title_version = (uint32_t)strtoul(optarg, NULL, 10);
++            break;
+         case 21:
+             filepath_init(&settings.legalinfo_romfs_dir);
+             filepath_set(&settings.legalinfo_romfs_dir, optarg);
+@@ -357,9 +379,36 @@
+     printf("\n");
+ 
+     // Create NCAs
+-    nca_create_program(&settings, &cnmt_ctx);
++    // --onepass: the program NCA goes straight into the NSP
++    int update = settings.updatebase.valid == VALIDITY_VALID;
++    if ((update || settings.savelayout.valid == VALIDITY_VALID) &&
++        (settings.onepass == 0 || settings.noromfs == 1 || settings.nologo == 0))
++    {
++        fprintf(stderr, "Error: --savelayout and --updatebase need --onepass, --nologo and a romfs\n");
++        exit(EXIT_FAILURE);
++    }
++    FILE *nsp_file = NULL;
++    int nsp_ncas = 3 + (settings.htmldoc_romfs_dir.valid == VALIDITY_VALID) + (settings.legalinfo_romfs_dir.valid == VALIDITY_VALID);
++    filepath_t nsp_file_path;
++    filepath_init(&nsp_file_path);
++    filepath_copy(&nsp_file_path, &settings.nsp_dir);
++    filepath_append(&nsp_file_path, "%016" PRIx64 ".nsp", cnmt_ctx.cnmt_header.title_id + (update ? 0x800 : 0));
++    if (settings.onepass == 1 && settings.noromfs == 0 && settings.nologo == 1)
++    {
++        nsp_file = os_fopen(nsp_file_path.os_path, OS_MODE_WRITE_EDIT);
++        if (nsp_file == NULL)
++        {
++            fprintf(stderr, "Failed to create %s!\n", nsp_file_path.char_path);
++            exit(EXIT_FAILURE);
++        }
++        onepass_create_program(&settings, &cnmt_ctx, nsp_file, onepass_header_size(nsp_ncas));
++    }
++    else
++        nca_create_program(&settings, &cnmt_ctx);
+     printf("\n");
+     nca_create_control(&settings, &cnmt_ctx);
++    if (update) // the update's own ID, for its list only
++        cnmt_ctx.cnmt_header.title_id += 0x800;
+     printf("\n");
+     if (settings.htmldoc_romfs_dir.valid == VALIDITY_VALID)
+     {
+@@ -376,12 +425,20 @@
+ 
+     // Create NSP
+     printf("----> Creating NSP:\n");
+-    filepath_t nsp_file_path;
+-    filepath_init(&nsp_file_path);
+-    filepath_copy(&nsp_file_path, &settings.nsp_dir);
+-    filepath_append(&nsp_file_path, "%016" PRIx64 ".nsp", cnmt_ctx.cnmt_header.title_id);
+-    uint64_t pfs0_size;
+-    pfs0_build(&settings.nca_dir, &nsp_file_path, &pfs0_size);
++    if (nsp_file != NULL)
++    {
++        onepass_finish_nsp(&settings, &cnmt_ctx, nsp_file, nsp_ncas);
++        if (fclose(nsp_file) != 0)
++        {
++            fprintf(stderr, "Failed to write %s!\n", nsp_file_path.char_path);
++            exit(EXIT_FAILURE);
++        }
++    }
++    else
++    {
++        uint64_t pfs0_size;
++        pfs0_build(&settings.nca_dir, &nsp_file_path, &pfs0_size);
++    }
+     printf("\n----> Created NSP: %s\n", nsp_file_path.char_path);
+ 
+     // Remove temp and nca directories
+diff -ru -x '*.o' -x hacbrewpack -x 'onepass.*' -x config.mk -x make.log a/src/Makefile b/src/Makefile
+--- a/src/Makefile	2026-12-24 10:33:52.995556850 +0100
++++ b/src/Makefile	2026-12-24 10:33:52.921585884 +0100
+@@ -13,7 +13,7 @@
+ .c.o:
+ 	$(CC) $(INCLUDE) -c $(CFLAGS) -o $@ $<
+ 
+-hacbrewpack: sha.o aes.o extkeys.o pki.o utils.o main.o filepath.o ConvertUTF.o nca.o romfs.o pfs0.o ivfc.o nacp.o npdm.o cnmt.o rsa.o
++hacbrewpack: sha.o aes.o extkeys.o pki.o utils.o main.o filepath.o ConvertUTF.o nca.o romfs.o pfs0.o ivfc.o nacp.o npdm.o cnmt.o rsa.o onepass.o
+ 	$(CC) -o $@ $^ $(LDFLAGS) -L $(LIBDIR)
+ 
+ aes.o: aes.h types.h
+diff -ru -x '*.o' -x hacbrewpack -x 'onepass.*' -x config.mk -x make.log a/src/nca.c b/src/nca.c
+--- a/src/nca.c	2026-12-24 10:33:52.988421602 +0100
++++ b/src/nca.c	2026-12-24 10:34:47.248196626 +0100
+@@ -734,7 +734,7 @@
+     // Create cnmt directory if required
+     os_makedir(cnmt_dir_path.os_path);
+     // Cnmt filename = Application_tid.cnmt
+-    filepath_append(&cnmt_path, "Application_%016" PRIx64 ".cnmt", cnmt_ctx->cnmt_header.title_id);
++    filepath_append(&cnmt_path, "%s_%016" PRIx64 ".cnmt", settings->updatebase.valid == VALIDITY_VALID ? "Patch" : "Application", cnmt_ctx->cnmt_header.title_id);
+     printf("\n===> Creating Metadata file\n");
+     cnmt_create(cnmt_ctx, &cnmt_path, settings);
+ 
+diff -ru -x '*.o' -x hacbrewpack -x 'onepass.*' -x config.mk -x make.log a/src/romfs.c b/src/romfs.c
+--- a/src/romfs.c	2026-12-24 10:33:52.995780881 +0100
++++ b/src/romfs.c	2026-12-24 10:36:35.988216768 +0100
+@@ -252,6 +252,26 @@
+     }
+ }
+ 
++static const romfs_sink_t *romfs_sink; /* set by romfs_build_to */
++static uint64_t romfs_sink_at;
++
++static void image_seek(FILE *f_out, uint64_t ofs)
++{
++    if (romfs_sink != NULL)
++        romfs_sink_at = ofs;
++    else
++        fseeko64(f_out, ofs, SEEK_SET);
++}
++
++static size_t image_write(const void *data, size_t n, FILE *f_out)
++{
++    if (romfs_sink == NULL)
++        return fwrite(data, 1, n, f_out);
++    romfs_sink->write(romfs_sink->write_ctx, romfs_sink_at, data, n);
++    romfs_sink_at += n;
++    return n;
++}
++
+ size_t build_romfs_into_file(filepath_t *in_dirpath, FILE *f_out, off_t base_offset, filepath_t *out_romfspath)
+ {
+     romfs_dirent_ctx_t *root_ctx = calloc(1, sizeof(romfs_dirent_ctx_t));
+@@ -328,11 +348,18 @@
+     /* Determine file offsets. */
+     cur_file = romfs_ctx.files;
+     entry_offset = 0;
++    if (romfs_sink != NULL)
++        romfs_ctx.file_partition_size = romfs_sink->start;
+     while (cur_file != NULL)
+     {
+-        romfs_ctx.file_partition_size = align64(romfs_ctx.file_partition_size, 0x10);
+-        cur_file->offset = romfs_ctx.file_partition_size;
+-        romfs_ctx.file_partition_size += cur_file->size;
++        if (romfs_sink != NULL && romfs_sink->place != NULL)
++            cur_file->placed = romfs_sink->place(romfs_sink->begin_ctx, cur_file);
++        if (!cur_file->placed)
++        {
++            romfs_ctx.file_partition_size = align64(romfs_ctx.file_partition_size, 0x10);
++            cur_file->offset = romfs_ctx.file_partition_size;
++            romfs_ctx.file_partition_size += cur_file->size;
++        }
+         cur_file->entry_offset = entry_offset;
+         entry_offset += 0x20 + align(strlen(cur_file->cur_path.char_path) - 1, 4);
+         cur_file = cur_file->next;
+@@ -417,8 +444,10 @@
+     header.file_hash_table_ofs = le_dword(header.file_hash_table_ofs);
+     header.file_table_ofs = le_dword(header.file_table_ofs);
+ 
+-    fseeko64(f_out, base_offset, SEEK_SET);
+-    fwrite(&header, 1, sizeof(header), f_out);
++    if (romfs_sink != NULL)
++        romfs_sink->begin(romfs_sink->begin_ctx, dir_hash_table_ofs + romfs_ctx.dir_hash_table_size + romfs_ctx.dir_table_size + romfs_ctx.file_hash_table_size + romfs_ctx.file_table_size);
++    image_seek(f_out, base_offset);
++    image_write(&header, sizeof(header), f_out);
+ 
+     /* Write files. */
+     uint64_t read_size = 0x61A8000;            // 100 MB
+@@ -431,6 +460,13 @@
+     cur_file = romfs_ctx.files;
+     while (cur_file != NULL)
+     {
++        if (cur_file->placed)
++        {
++            romfs_fent_ctx_t *kept = cur_file;
++            cur_file = cur_file->next;
++            free(kept);
++            continue;
++        }
+         FILE *f_in = os_fopen(cur_file->sum_path.os_path, OS_MODE_READ);
+         if (f_in == NULL)
+         {
+@@ -439,8 +475,11 @@
+         }
+ 
+         printf("Writing %s to %s\n", cur_file->sum_path.char_path, out_romfspath->char_path);
+-        fseeko64(f_out, base_offset + cur_file->offset + ROMFS_FILEPARTITION_OFS, SEEK_SET);
++        if (romfs_sink != NULL && romfs_sink->file != NULL)
++            romfs_sink->file(romfs_sink->begin_ctx, cur_file);
++        image_seek(f_out, base_offset + cur_file->offset + ROMFS_FILEPARTITION_OFS);
+         uint64_t offset = 0;
++        read_size = 0x61A8000; // not the last file's, which can be a few bytes
+         while (offset < cur_file->size)
+         {
+             if (cur_file->size - offset < read_size)
+@@ -454,7 +493,7 @@
+                 exit(EXIT_FAILURE);
+             }
+ 
+-            if (fwrite(buffer, 1, read_size, f_out) != read_size)
++            if (image_write(buffer, read_size, f_out) != read_size)
+             {
+                 fprintf(stderr, "Failed to write to output!\n");
+                 exit(EXIT_FAILURE);
+@@ -471,29 +510,29 @@
+     }
+     free(buffer);
+ 
+-    fseeko64(f_out, base_offset + dir_hash_table_ofs, SEEK_SET);
+-    if (fwrite(dir_hash_table, 1, romfs_ctx.dir_hash_table_size, f_out) != romfs_ctx.dir_hash_table_size)
++    image_seek(f_out, base_offset + dir_hash_table_ofs);
++    if (image_write(dir_hash_table, romfs_ctx.dir_hash_table_size, f_out) != romfs_ctx.dir_hash_table_size)
+     {
+         fprintf(stderr, "Failed to write dir hash table!\n");
+         exit(EXIT_FAILURE);
+     }
+     free(dir_hash_table);
+ 
+-    if (fwrite(dir_table, 1, romfs_ctx.dir_table_size, f_out) != romfs_ctx.dir_table_size)
++    if (image_write(dir_table, romfs_ctx.dir_table_size, f_out) != romfs_ctx.dir_table_size)
+     {
+         fprintf(stderr, "Failed to write dir table!\n");
+         exit(EXIT_FAILURE);
+     }
+     free(dir_table);
+ 
+-    if (fwrite(file_hash_table, 1, romfs_ctx.file_hash_table_size, f_out) != romfs_ctx.file_hash_table_size)
++    if (image_write(file_hash_table, romfs_ctx.file_hash_table_size, f_out) != romfs_ctx.file_hash_table_size)
+     {
+         fprintf(stderr, "Failed to write file hash table!\n");
+         exit(EXIT_FAILURE);
+     }
+     free(file_hash_table);
+ 
+-    if (fwrite(file_table, 1, romfs_ctx.file_table_size, f_out) != romfs_ctx.file_table_size)
++    if (image_write(file_table, romfs_ctx.file_table_size, f_out) != romfs_ctx.file_table_size)
+     {
+         fprintf(stderr, "Failed to write file table!\n");
+         exit(EXIT_FAILURE);
+@@ -503,6 +542,16 @@
+     return dir_hash_table_ofs + romfs_ctx.dir_hash_table_size + romfs_ctx.dir_table_size + romfs_ctx.file_hash_table_size + romfs_ctx.file_table_size;
+ }
+ 
++void romfs_build_to(filepath_t *in_dirpath, const romfs_sink_t *sink)
++{
++    filepath_t name;
++    filepath_init(&name);
++    filepath_set(&name, "the NSP");
++    romfs_sink = sink;
++    build_romfs_into_file(in_dirpath, NULL, 0, &name);
++    romfs_sink = NULL;
++}
++
+ size_t romfs_build(filepath_t *in_dirpath, filepath_t *out_romfspath, uint64_t *out_size)
+ {
+     FILE *f_out = NULL;
+diff -ru -x '*.o' -x hacbrewpack -x 'onepass.*' -x config.mk -x make.log a/src/romfs.h b/src/romfs.h
+--- a/src/romfs.h	2026-12-24 10:33:52.996072019 +0100
++++ b/src/romfs.h	2026-12-24 10:34:35.222799243 +0100
+@@ -22,6 +22,7 @@
+     uint32_t entry_offset;
+     uint64_t offset;
+     uint64_t size;
++    int placed; /* by the sink */
+     romfs_dirent_ctx_t *parent; /* Parent dir */
+     struct romfs_fent_ctx *sibling; /* Sibling file */
+     struct romfs_fent_ctx *next; /* Logical next file */
+@@ -84,6 +85,21 @@
+ } romfs_superblock_t;
+ #pragma pack(pop)
+ 
++/* Where an image goes instead of a file: begin hears its size, then write
++   gets its parts in order, ofs from its start (zeros in between). */
++typedef struct {
++    void *begin_ctx, *write_ctx;
++    void (*begin)(void *ctx, uint64_t size);
++    void (*write)(void *ctx, uint64_t ofs, const void *data, uint64_t n);
++    /* These two can be NULL. place gives a file its place, or 0 to have it
++       placed after the others, from start on; one it placed is not written.
++       file: write gets this file's bytes next. */
++    int (*place)(void *ctx, romfs_fent_ctx_t *f);
++    void (*file)(void *ctx, const romfs_fent_ctx_t *f);
++    uint64_t start;
++} romfs_sink_t;
++
++void romfs_build_to(filepath_t *in_dirpath, const romfs_sink_t *sink);
+ size_t romfs_build(filepath_t *in_dirpath, filepath_t *out_romfspath, uint64_t *out_size);
+ 
+ #endif
+\ No newline at end of file
+diff -ru -x '*.o' -x hacbrewpack -x 'onepass.*' -x config.mk -x make.log a/src/settings.h b/src/settings.h
+--- a/src/settings.h	2026-12-24 10:33:52.996223064 +0100
++++ b/src/settings.h	2026-12-24 10:34:35.222948916 +0100
+@@ -70,6 +70,11 @@
+     uint8_t keepncadir;
+     uint8_t nopatchnacplogo;
+     uint8_t nosignncasig2;
++    uint8_t onepass;
++    filepath_t savelayout; /* the layout file to write */
++    filepath_t updatebase; /* the one of the title this updates */
++    uint8_t updateid[0x20]; /* that title's program NCA */
++    uint32_t title_version;
+     uint64_t title_id;
+     char titlename[0x200];
+     char titlepublisher[0x200];

@@ -2,9 +2,28 @@
 """Build one game's installable title: <Name>.nsp, booting straight into the game.
 
 The NSP holds the Ounce2NX runtime (build/o2n-game.nso), an npdm and a NACP
-with the game's own title ID and name, and optionally an icon. It holds no
+with the game's own title ID and name, and optionally an icon. A title of
+the runtime only (--runtime-only, or packed = off in local.ini) holds no
 game code or data. Those stay on the SD card under
 /switch/ounce2nx/games/<folder>/, uploaded with scripts/sdftp.py push-game.
+
+A packed title (the default: --packed, or packed unset or on in local.ini)
+carries them in its own RomFS instead (include/o2n/packed.h): the game's folder as the card
+would hold it (game.ini, the chosen version's exefs, its RomFS always as
+romfs.o2n-pack with the converted movies and menu pictures in place of the
+originals, the DLC that are on, the shader pack files) under ounce2nx/game/, the settings app (build/Ounce2NX.nro) and
+ounce2nx/packed.ini (folder, title_id, stamp: the first 16 hex digits of
+the SHA-256 of that game.ini, runtime: O2N_VERSION). At each start the
+title installs game.ini, packed.ini and the settings app into the card's
+folder when they are missing there or came from another pack. The RomFS
+packs are made next to the dump's romfs folders (as push-romfs --pack
+makes them); the tree is staged with links to the files, in
+O2N_WORK/<folder>/title when O2N_WORK is set (else in the work folder
+beside the title). The title needs its size free beside it, and the game
+files' size in the work folder where links do not reach them (Windows, on
+another drive). A hacbrewpack without --onepass also keeps a RomFS image
+and the NCA in the work folder, twice the title's size. The room is
+checked first.
 
 Everything per game comes from a game profile (docs/profile.md): a folder
 games/<folder>/ with profile.ini, patches/*.ini and the git-ignored
@@ -15,9 +34,19 @@ Commands:
   new <exefs dir> <name> <folder> [profile folder]
         write a new profile with a freshly generated title ID
         (default folder: games/<folder>)
-  pack <profile folder or .ini>
+  pack <profile folder or .ini> [--packed | --runtime-only]
+       [--module-dump | --update] [--network <limitlessnx-network.pack>]
         build build/games/<name>.nsp (needs 'make' and O2N_KEYS); with
-        O2N_OUTPUT set, <O2N_OUTPUT>/titles/<name>.nsp instead
+        O2N_TITLES set, <O2N_TITLES>/<name>.nsp instead, else with
+        O2N_OUTPUT set, <O2N_OUTPUT>/titles/<name>.nsp.
+        --packed: with the game's files (above); it needs the dump (exefs
+        and the romfs folder next to it), the shader pack and the settings
+        app. --runtime-only: without them. No flag: as local.ini's packed
+        (unset: with the game's files). --module-dump: the module dump NSP, <name> (module
+        dump).nsp beside the title, for the first run of a game whose
+        modules the console saves; with the game's files (--packed, or
+        module_dump_packed = on; unset: as packed) it holds no shader pack
+        (the pack needs the modules)
 
 Profile keys:
   name             home-screen name (required)
@@ -31,8 +60,12 @@ Profile keys:
                    for: 'pack' refuses a dump with another build of it
   author           shown on the home screen (default: Ounce2NX)
   display_version  shown in the title's details, at most three numbers such
-                   as 1.2.3 (default: the runtime version's first three)
+                   as 1.2.3 (default: the game's version, game_version, up
+                   to its third number; without one the runtime version's
+                   first three)
   icon             256x256 JPEG for the home screen (optional; local.ini)
+  packed           off: 'pack' builds a title of the runtime only (local.ini;
+                   default on, a packed title)
   save_size        account save data size in bytes (default: nacptool's,
                    0x3e00000); the console creates the save once, at the
                    game's first EnsureSaveData, with the sizes of that time
@@ -44,9 +77,12 @@ Profile keys:
                    less than the sizes above)
 """
 
+import contextlib
 import hashlib
+import io
 import json
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -54,9 +90,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import o2n_card  # noqa: E402 (scripts/o2n_card.py)
 import o2n_profile  # noqa: E402 (scripts/o2n_profile.py)
 import o2n_nso  # noqa: E402 (scripts/o2n_nso.py)
 APP_MIN = 0x0100000000010000
@@ -265,9 +303,9 @@ def check_dump(path, prof):
             (o2n_profile.wrong_update(prof["version"]), bad))
 
 
-def runtime_version():
+def runtime_version(repo=None):
     m = re.search(r'O2N_VERSION\s+"([^"]+)"',
-                  open(os.path.join(REPO, "include", "o2n", "version.h")).read())
+                  open(os.path.join(repo or REPO, "include", "o2n", "version.h")).read())
     return m.group(1) if m else "0.0.0"
 
 
@@ -276,7 +314,9 @@ DISPLAY_VERSION_RE = re.compile(r"\d+(?:\.\d+){0,2}")
 
 def display_version(prof):
     """The NACP display version: the profile's display_version, else the
-    first three numbers of the runtime version (0.1.6.2 gives 0.1.6).
+    numbers the game's version (game_version) starts with, at most three
+    (2.0.1a gives 2.0.1), else the first three numbers of the runtime version
+    (0.1.6.2 gives 0.1.6).
 
     A game reads it with nn::oe::GetDisplayVersion. Switch titles give it
     three numbers, and a game may count on that: Donkey Kong Bananza splits
@@ -290,6 +330,9 @@ def display_version(prof):
             die("display_version %s: give at most three numbers with dots between them and "
                 "at most 15 characters, such as 1.2.3 (a game may read only three numbers)" % v)
         return v
+    m = DISPLAY_VERSION_RE.match((prof.get("game_version") or "").strip())
+    if m and len(m.group(0)) <= 15:
+        return m.group(0)
     m = DISPLAY_VERSION_RE.match(runtime_version())
     return m.group(0)[:15] if m else "0.0.0"
 
@@ -335,12 +378,78 @@ def cmd_new(args):
     print("pack-game: wrote %s and %s (title_id %016x)" % (path, local, tid))
 
 
-def run(argv):
-    r = subprocess.run(argv, capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.stderr.write(r.stdout + r.stderr)
-        die("%s failed (exit %d)" % (os.path.basename(argv[0]), r.returncode))
-    return r.stdout
+def run(argv, hear=None):
+    """Runs a tool; hear(line), when given, is told each line it prints."""
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    said = []
+    try:
+        for line in p.stdout:
+            said.append(line)
+            if hear:
+                hear(line)
+    except BaseException:
+        p.kill()
+        raise
+    finally:
+        p.stdout.close()
+        p.wait()
+    if p.returncode != 0:
+        sys.stderr.write("".join(said))
+        die("%s failed (exit %d)" % (os.path.basename(argv[0]), p.returncode))
+    return "".join(said)
+
+
+def has_onepass(hac):
+    """Whether hacbrewpack is Ounce2NX's own (scripts/build-hacbrewpack.sh),
+    which writes a title straight into the NSP (--onepass)."""
+    with open(hac, "rb") as f:
+        return b"onepass" in f.read()
+
+
+def has_update(hac):
+    """Whether it also makes updates (--updatebase)."""
+    with open(hac, "rb") as f:
+        return b"updatebase" in f.read()
+
+
+# The part of a packed title's build that packing the game's files takes, in
+# percent: each byte is read, written and hashed there, and read twice and
+# written once for the title.
+STAGE_PERCENT = 35
+
+
+def seconds_left(t0, percent):
+    """The seconds left at percent of what began at t0; None while it is too
+    early to say."""
+    return (time.monotonic() - t0) * (100 - percent) / percent if percent >= 5 else None
+
+
+def stage_watch(progress, size):
+    """hear(n) for the bytes that packing the game's files (size bytes, each
+    written and hashed once) goes through."""
+    done, last, t0 = [0], [-1], time.monotonic()
+
+    def hear(n):
+        done[0] += n
+        percent = min(int(STAGE_PERCENT * done[0] / max(2 * size, 1)), STAGE_PERCENT)
+        if percent != last[0]:
+            last[0] = percent
+            progress("Packing the game's files", percent, seconds_left(t0, percent))
+    return hear
+
+
+def write_watch(progress):
+    """hear(line) for hacbrewpack --onepass, which says how far it is."""
+    t0 = time.monotonic()
+
+    def hear(line):
+        m = re.match(r"onepass: (\d+)%", line)
+        if m:
+            n = int(m.group(1))
+            progress("Writing the title", STAGE_PERCENT + (99 - STAGE_PERCENT) * n // 100,
+                     seconds_left(t0, n))
+    return hear
 
 
 def host_tool(name, devkitpro=True):
@@ -429,6 +538,22 @@ def hbp_keyset(keys, tmp):
     return copy
 
 
+KEYS_PREFIX = "o2n-keys-"
+
+
+def drop_old_keysets():
+    """Deletes the copies of a keyset (hbp_keyset) that killed builds left
+    in the temporary folder. One of the last hour may be in use."""
+    top = tempfile.gettempdir()
+    for n in os.listdir(top):
+        d = os.path.join(top, n)
+        try:
+            if n.startswith(KEYS_PREFIX) and time.time() - os.lstat(d).st_mtime > 3600:
+                shutil.rmtree(d)
+        except OSError:
+            pass  # another user's
+
+
 def sha256_of(path):
     """A file's SHA-256 (hex), or "unreadable"."""
     try:
@@ -457,13 +582,663 @@ def check_runtime_uam(nso):
             "'make' again (O2N_STOCK_UAM=1 packs it anyway)" % nso)
 
 
-def cmd_pack(args):
-    if len(args) != 1:
-        die("usage: pack <profile>")
+# --- a packed title ---------------------------------------------------------
+# include/o2n/packed.h: the title's RomFS holds ounce2nx/packed.ini,
+# ounce2nx/Ounce2NX.nro and the read-only part of the game's folder in
+# ounce2nx/game/, laid out as on the card.
+PACKED_DIR = "ounce2nx"          # O2N_PACKED_ROOT without romfs:/
+PACKED_GAME = "game"             # O2N_PACKED_GAME_DIR's last name
+PACKED_NAME = "packed.ini"       # O2N_PACKED_NAME
+PACKED_NRO = "Ounce2NX.nro"      # O2N_PACKED_NRO
+PACKED_BUILD = "build"           # O2N_PACKED_BUILD
+PACKED_NETWORK = "limitlessnx-network.pack"  # O2N_PACKED_FG_PACK's last name
+DUMP_MARK = "module-dump"        # O2N_DUMP_MARK: the module dump title's mark
+PACKED_STAMP_LEN = 16            # O2N_PACKED_STAMP_LEN
+# Free room hacbrewpack needs beyond its copies of the game.
+PACKED_SLACK = 256 << 20
+# The parts of <name>.nsp.json's "packed" record, and what each is called
+# when it changed since the build (the desktop app's engine).
+PACKED_PARTS = (("version", "the game's version"), ("stamp", "the game's patches"),
+                ("code", "the game code"), ("romfs", "the game data"), ("dlc", "the DLC"),
+                ("shaders", "the shader pack"), ("movies", "the movie pack"),
+                ("network", "frame generation"),
+                ("settings_app", "the settings app"), ("runtime_version", "the runtime"))
+
+
+def sdftp_mod():
+    import sdftp  # noqa: E402 (scripts/sdftp.py: its copies, made into the title)
+    return sdftp
+
+
+def packed_choice(prof):
+    """Whether local.ini asks for a packed title (packed; unset: on)."""
+    return o2n_profile.packed(prof)
+
+
+def ini_stamp(data):
+    """packed.ini's stamp of a game.ini: the first 16 hex digits of its SHA-256."""
+    return hashlib.sha256(data).hexdigest()[:PACKED_STAMP_LEN]
+
+
+def file_stamp(path):
+    """[size, date in ns] of a file, or None."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return [st.st_size, st.st_mtime_ns]
+
+
+def offers_frame_generation(profile):
+    """Whether the profile has a frame_generation line: the game's settings
+    then have the row (docs/profile.md)."""
+    return bool(sdftp_mod().read_choice(profile, "frame_generation",
+                                        ("off", "quality", "performance")))
+
+
+def packed_record(profile, repo=None, without_shaders=False, strict=True, network=None):
+    """What a packed title made from the profile now holds, for the "packed"
+    part of <name>.nsp.json: the game's version, the stamp of its game.ini,
+    the code files, the RomFS folder (by its path, as copy records keep the
+    game data), the DLC that are on, the shader and movie packs (sizes and
+    dates), frame generation's network (network: its file, "" for none, None
+    when not known; only for a game that offers it), the settings app's
+    SHA-256 and the runtime version. A part that
+    cannot be read now is None (no dump connected, no pack chosen); strict
+    stops on it instead, with the reason."""
+    repo = repo or REPO
+    sd = sdftp_mod()
+
+    def part(fn):
+        if strict:
+            return fn()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                return fn()
+        except SystemExit:
+            return None
+
+    prof = part(lambda: sd.read_profile(profile))
+    if prof is None:
+        return None
+    exefs = os.path.expanduser(prof.get("exefs") or "")
+    have = bool(exefs) and os.path.isdir(exefs)
+
+    def ini():
+        with contextlib.redirect_stdout(io.StringIO()):
+            return ini_stamp(sd.ini_text(profile)[1])
+
+    def code():
+        hide = sd.read_exefs_hide(profile)
+        return [[m] + file_stamp(os.path.join(exefs, m)) for m in sd.MODULES
+                if m not in hide and os.path.isfile(os.path.join(exefs, m))]
+
+    def dlc():
+        return [[d["id"], d["version"], d["files"], d["bytes"], d["newest"]]
+                for d in sd.profile_dlc(prof)[1] if d["on"]]
+
+    pack = os.path.expanduser(prof.get("shader_pack") or "")
+    shaders = None
+    if pack and os.path.isfile(pack) and not without_shaders:
+        pdir = os.path.dirname(os.path.abspath(pack))
+        shaders = [os.path.abspath(pack)] + [file_stamp(p) for p in sd.pack_parts(pack)]
+        shaders += [file_stamp(os.path.join(pdir, n)) for n in
+                    (sd.PACK_FIX_NAME, sd.SBUF_NAME, sd.GSFOLD_NAME)]
+    movies = [os.path.expanduser(prof.get(k) or "") for k in ("movie_pack", "pictures")]
+    movies = [x for m in movies if m and os.path.isfile(m)
+              for x in (os.path.abspath(m), file_stamp(m))]
+    if part(lambda: sd.placeholders_on(prof)):
+        movies.append("placeholders")
+    romfs = os.path.join(os.path.dirname(os.path.normpath(exefs)), "romfs") if have else ""
+    nro = os.path.join(repo, "build", PACKED_NRO)
+    return {
+        "version": prof["version"],
+        "stamp": part(ini),
+        "code": part(code) if have else None,
+        "romfs": os.path.abspath(romfs) if romfs and os.path.isdir(romfs) else None,
+        "dlc": part(dlc) if have else None,
+        "shaders": shaders,
+        "movies": movies or None,
+        "network": None if network is None or not part(lambda: offers_frame_generation(profile))
+        else sha256_of(network) if network else "",
+        "settings_app": sha256_of(nro) if os.path.isfile(nro) else None,
+        "runtime_version": runtime_version(repo),
+    }
+
+
+def packed_changes(old, new):
+    """The names (PACKED_PARTS) of the parts of a packed record `new` (now)
+    that differ from `old` (built); a part not there now (None) does not
+    count: the title keeps what it holds."""
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return []
+    return [name for key, name in PACKED_PARTS
+            if new.get(key) is not None and new.get(key) != old.get(key)
+            and (new.get(key) or old.get(key))]
+
+
+# --- An update of a packed title ------------------------------------------
+#
+# A second title (kind Patch) that the console puts over the installed one:
+# the runtime, and those files of the title's RomFS that are small and change
+# without the game's files. The rest stays the installed title's, so an update
+# belongs to one build of it. <name>.nsp.base (hacbrewpack --savelayout,
+# written with each packed title) holds what the update has to know of it; the
+# title's NSP and earlier updates are not needed.
+BASE_EXT = ".base"
+BASE_MAGIC = b"O2NBASE1"
+# The parts (packed_record) that only a full title can change. Of the shader
+# files, the fix pack and the two tables go into an update, the packs do not.
+FULL_PARTS = ("version", "code", "romfs", "dlc", "movies")
+SMALL_SHADER_FILES = 3  # the last ones of the record's "shaders"
+
+
+def read_base(path):
+    """(the title's ID as in <name>.nsp.json, {path in its RomFS: size}) of a
+    layout file, or None when it is not there or not whole."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(0x40)
+            if len(head) != 0x40 or head[:8] != BASE_MAGIC:
+                return None
+            image, count, names_len = struct.unpack_from("<QII", head, 0x30)
+            rows, names = f.read(0x38 * count), f.read(names_len)
+            if len(rows) != 0x38 * count or len(names) != names_len:
+                return None
+            blocks = image // 0x4000 + 1
+            if os.path.getsize(path) != 0x40 + len(rows) + len(names) + 0x4000 + 0x20 * blocks:
+                return None
+    except OSError:
+        return None
+    files = {}
+    for i in range(count):
+        _at, size = struct.unpack_from("<QQ", rows, 0x38 * i)
+        n = struct.unpack_from("<I", rows, 0x38 * i + 0x30)[0]
+        files[names[n:names.index(b"\0", n)].decode("utf-8")] = size
+    return head[0x10:0x20].hex(), files
+
+
+def fix_only_keys(sd, prof):
+    """The shaders only the fix pack has, as hex: with placeholders in the
+    game data, an update's fix pack must have them too."""
+    pack = os.path.expanduser(prof.get("shader_pack") or "")
+    fix = os.path.join(os.path.dirname(pack), sd.PACK_FIX_NAME)
+    if not pack or not os.path.isfile(fix) or not sd.placeholders_on(prof):
+        return []
+    have = set()
+    for p in sd.pack_parts(pack):
+        have |= sd.pack_keys(p)
+    return ["%016x" % k for k in sorted(sd.pack_keys(fix) - have)]
+
+
+def update_blockers(old, new):
+    """The names (PACKED_PARTS) of the changes since the title was built
+    (packed_record then and now) that need a full title."""
+    out = []
+    for key, name in PACKED_PARTS:
+        a, b = old.get(key), new.get(key)
+        if key == "shaders" and a and b:
+            a, b = a[:-SMALL_SHADER_FILES], b[:-SMALL_SHADER_FILES]
+        elif key not in FULL_PARTS and key != "shaders":
+            continue
+        if b is not None and a != b and (a or b):
+            out.append(name)
+    return out
+
+
+def update_problem(profile, base, now):
+    """Why the title of this record (update_base) cannot be brought to what
+    the profile holds now (packed_record) with an update, or ""."""
+    why = update_blockers(base[0]["packed"], now)
+    if why:
+        return "%s changed" % ", ".join(why)
+    if now["shaders"] and base[0].get("fix_only"):
+        sd = sdftp_mod()
+        if set(base[0]["fix_only"]) - set(fix_only_keys(sd, sd.read_profile(profile))):
+            return "the shader fix pack lost shaders the title needs"
+    return ""
+
+
+def title_info(dest):
+    """<name>.nsp.json, or None."""
+    try:
+        with open(dest + ".json") as f:
+            info = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return info if isinstance(info, dict) else None
+
+
+def update_base(dest):
+    """(the full title's record, its files) when an update can be made of the
+    title at dest, else None. The NSP itself may be gone."""
+    info, base = title_info(dest), read_base(dest + BASE_EXT)
+    if not info or not base or not isinstance(info.get("packed"), dict) or \
+            not info.get("build") or info.get("id") != base[0]:
+        return None
+    return info, base[1]
+
+
+def update_version():
+    """Higher with every update: days since 2026, then the day's time."""
+    t = max(0, int(time.time()) - 1767225600)
+    return t // 86400 << 16 | t % 86400 // 2
+
+
+def stage_update(profile, sd_prof, root, info, files, network, shaders):
+    """Lays out an update's RomFS in root, for a title with this record and
+    these files: the new files, and an empty one for each that stays.
+    shaders: whether the shader pack's folder can be read; without it the
+    title's fix pack and tables stay."""
+    sd = sdftp_mod()
+    folder = sd_prof["folder"]
+    game = "%s/%s" % (PACKED_DIR, PACKED_GAME)
+    small = [sd.PACK_FIX_NAME, sd.SBUF_NAME, sd.GSFOLD_NAME] if shaders else []
+    listed = "%s/%s" % (game, o2n_card.FILES_NAME)
+    new = {listed, "%s/game.ini" % game, "%s/%s" % (PACKED_DIR, PACKED_NAME),
+           "%s/%s" % (PACKED_DIR, PACKED_NRO), "%s/%s" % (PACKED_DIR, PACKED_NETWORK)}
+    new |= {"%s/%s" % (game, n) for n in small}
+    for path in files:
+        if path not in new:
+            p = os.path.join(root, *path.split("/"))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb"):
+                pass
+    card = StageCard(root, folder)
+    with contextlib.redirect_stdout(io.StringIO()):
+        ini = sd.ini_text(profile)[1]
+    card.put_bytes(ini, card.game + "/game.ini")
+    if shaders:
+        for push in (sd.push_sbuf, sd.push_gsfold, sd.push_fix):
+            push(card, sd_prof, False)
+    # The list of the game's top files: as it was, but for these.
+    rows = o2n_card.parse_files(info.get("files", "").encode("utf-8"))
+    if rows is not None:
+        for n in small:
+            rows.pop(n, None)
+            p = card.at("%s/%s" % (card.game, n))
+            if os.path.isfile(p):
+                rows[n] = (sha256_of(p), os.path.getsize(p))
+        with open(card.at("%s/%s" % (card.game, o2n_card.FILES_NAME)), "wb") as f:
+            f.write(o2n_card.files_text(rows))
+    top = os.path.join(root, PACKED_DIR)
+    write_packed_ini(top, sd_prof, ini, [d[0] for d in info["packed"].get("dlc") or []], network,
+                     info["build"])
+    put_own_files(top, network)
+
+
+def write_packed_ini(top, sd_prof, ini, dlc, network, update=""):
+    with open(os.path.join(top, PACKED_NAME), "w", newline="\n") as f:
+        f.write("folder = %s\ntitle_id = 0x%016x\nstamp = %s\nruntime = %s\n" %
+                (sd_prof["folder"], sd_prof["title_id"], ini_stamp(ini), runtime_version()))
+        # The settings app shows these (include/o2n/packed.h).
+        for i in sorted(dlc):
+            f.write("dlc = %s\n" % i)
+        if network:
+            f.write("network = on\n")
+        if update:
+            f.write("update = %s\n" % update)
+
+
+def put_own_files(top, network):
+    """The settings app and frame generation's network (its file, or "")."""
+    if network:
+        shutil.copyfile(network, os.path.join(top, PACKED_NETWORK))
+    nro = os.path.join(REPO, "build", PACKED_NRO)
+    if not link_file(nro, os.path.join(top, PACKED_NRO)):
+        shutil.copyfile(nro, os.path.join(top, PACKED_NRO))
+
+
+class StageCard(o2n_card.LocalCard):
+    """The title's RomFS while it is made: sdftp's copies write the game's
+    card folder (/switch/ounce2nx/games/<folder>/...) into
+    <root>/ounce2nx/game/. A whole file becomes a link to its source
+    (link_file), else a copy.
+    The file lists go into the same folders as on the card (finish_lists);
+    the SHA-256 of a linked file comes from the cache of local files'."""
+
+    verb = "staged"
+    lasting = False
+
+    def __init__(self, root, folder, hear=None):
+        os.makedirs(root, exist_ok=True)
+        super().__init__(root)
+        self.hear = hear  # told each n bytes of packed game data written
+        self.game = "%s/games/%s" % (o2n_card.ROOT, folder)
+        self.label = "the title's RomFS"
+
+    def at(self, path):
+        p = posixpath.normpath(path)
+        if p != self.game and not p.startswith(self.game + "/"):
+            raise o2n_card.CardError("a packed title holds only the game's folder, not %s" % p)
+        rest = [n for n in p[len(self.game):].split("/") if n]
+        return os.path.join(self.root, PACKED_DIR, PACKED_GAME, *rest)
+
+    def send(self, local, base, size, part, progress):
+        dst = self.at(o2n_card.owned(part))
+        # One that a stopped build left may be a link into the dump: never
+        # written over.
+        if os.path.lexists(dst):
+            os.remove(dst)
+        if base == 0 and size == os.path.getsize(local):
+            if link_file(local, dst):
+                return 0
+        with open(dst, "xb"):
+            pass
+        o2n_card.copy_range(local, base, size, dst, progress)
+        return 0
+
+    def put_bytes(self, data, path, quiet=False):
+        """Written in place: a link to a temporary file would not outlive it."""
+        path = o2n_card.owned(path)
+        hit = self.lists.hit(path)
+        if hit:
+            self.lists.cut(hit[0])
+        dst = self.at(path)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "wb") as f:
+            f.write(data)
+        if hit:
+            self.lists.seen(path, hashlib.sha256(data).hexdigest(), len(data))
+
+
+# hacbrewpack puts a file behind a symbolic link into the title as an empty
+# one there.
+WINDOWS = os.name == "nt"
+# A test's stand-in for a system that makes no links (Windows with the dump
+# on another drive).
+NO_LINKS_ENV = "O2N_TEST_NO_LINKS"
+
+
+def link_file(src, dst):
+    """dst as a hard link to src, else, but on Windows, a symbolic link to it;
+    False when the system makes neither (then the caller copies)."""
+    if os.environ.get(NO_LINKS_ENV):
+        return False
+    src = os.path.realpath(src)
+    for make in (os.link,) if WINDOWS else (os.link, os.symlink):
+        try:
+            make(src, dst)
+            return True
+        except (OSError, NotImplementedError, AttributeError):
+            continue
+    return False
+
+
+def links_reach(src, folder):
+    """Whether a file on src's drive can be linked into folder (link_file: a
+    hard link needs the same drive). Without, staging copies its files."""
+    os.makedirs(folder, exist_ok=True)
+    probe = os.path.join(folder, ".o2n-link-probe")
+    if os.path.lexists(probe):
+        os.remove(probe)
+    if not link_file(src, probe):
+        return False
+    os.remove(probe)
+    return True
+
+
+def first_file(top):
+    """A file under top (its first by name), or None."""
+    for dirpath, dirs, names in os.walk(top):
+        dirs.sort()
+        for n in sorted(names):
+            p = os.path.join(dirpath, n)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def source_bytes(sd_prof, without_shaders):
+    """The bytes a packed title takes from this computer: the ExeFS, the
+    RomFS, the DLC that are on and the packs, as a staged copy would hold
+    them (a little more: every file of those folders)."""
+    sd = sdftp_mod()
+    exefs = os.path.normpath(os.path.expanduser(sd_prof["exefs"]))
+    tops = [exefs, os.path.join(os.path.dirname(exefs), "romfs")]
+    tops += [d["romfs"] for d in sd.profile_dlc(sd_prof)[1] if d["on"]]
+    n = sum(tree_bytes(t) for t in tops if os.path.isdir(t))
+    keys = ["movie_pack", "pictures"] + ([] if without_shaders else ["shader_pack"])
+    for key in keys:
+        p = sd_prof.get(key)
+        if p and os.path.isfile(os.path.expanduser(p)):
+            d, base = os.path.split(os.path.expanduser(p))
+            stem = base.split(".")[0]
+            n += sum(os.path.getsize(os.path.join(d, x)) for x in os.listdir(d)
+                     if x.startswith(stem + ".") and os.path.isfile(os.path.join(d, x)))
+    return n
+
+
+def copied_bytes(sd_prof, without_shaders, stage):
+    """The bytes of a packed title that staging copies, as links from their
+    drive do not reach stage. The packed game data and a compressed copy of
+    the shader pack lie in the work folder, the program files in the dump."""
+    sd = sdftp_mod()
+    exefs = os.path.normpath(os.path.expanduser(sd_prof["exefs"]))
+    probe = first_file(exefs)
+    code = tree_bytes(exefs)
+    n = code if probe and not links_reach(probe, stage) else 0
+    own = os.path.expanduser(sd_prof.get("shader_pack") or "")
+    pack = 0
+    if own and not without_shaders and os.path.isfile(own):
+        with open(own, "rb") as f:
+            if f.read(8) == sd.PACK_MAGIC_Z and not links_reach(own, stage):
+                pack = sum(os.path.getsize(p) for p in sd.pack_parts(own))
+    place = os.path.join(o2n_profile.work_root(), sd_prof["folder"], sd.PACKED_WORK)
+    os.makedirs(place, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".o2n-probe-", dir=place)
+    os.close(fd)
+    try:
+        if not links_reach(name, stage):
+            return source_bytes(sd_prof, without_shaders) - code + n
+    finally:
+        os.remove(name)
+    return n + pack
+
+
+def tree_bytes(top):
+    """The bytes of the files under top, links followed."""
+    n = 0
+    for dirpath, _dirs, names in os.walk(top):
+        for name in names:
+            n += os.path.getsize(os.path.join(dirpath, name))
+    return n
+
+
+def free_room(path):
+    """(free bytes, device) of the drive path is on (or would be made on)."""
+    p = os.path.abspath(path)
+    while not os.path.exists(p) and os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+    return shutil.disk_usage(p).free, os.stat(p).st_dev
+
+
+def room_problem(size, work, out, copied=0, onepass=False):
+    """Why the drives cannot hold the title of a RomFS of `size` bytes, or
+    None. The NSP goes beside the output. Without onepass hacbrewpack also
+    keeps a RomFS image and an NCA in the work folder until its end. copied:
+    the bytes still to be copied into the work folder too (no links)."""
+    (wfree, wdev), (ofree, odev) = free_room(work), free_room(out)
+    if onepass:
+        want = [(work, wfree, copied + PACKED_SLACK), (out, ofree, size + PACKED_SLACK)]
+        if wdev == odev:
+            want = [(work, wfree, size + copied + PACKED_SLACK)]
+        for path, free, need in want:
+            if free < need:
+                return ("the packed title needs %.1f GiB free on the drive of %s%s; it has %.1f GiB" %
+                        (need / (1 << 30), path, " (with a copy of the game's files, as links do "
+                         "not reach them)" if copied else "", free / (1 << 30)))
+        return None
+    want = [(work, wfree, 2 * size + copied + PACKED_SLACK), (out, ofree, size + PACKED_SLACK)]
+    if wdev == odev:
+        want = [(work, wfree, 3 * size + copied + PACKED_SLACK)]
+    for path, free, need in want:
+        if free < need:
+            return ("the packed title needs %.1f GiB free on the drive of %s (%shacbrewpack keeps "
+                    "a RomFS image, the NCA and the NSP of %.1f GiB until it ends); it has "
+                    "%.1f GiB" % (need / (1 << 30), path,
+                                  "a copy of the game's files, as links do not reach them, and "
+                                  if copied else "", size / (1 << 30), free / (1 << 30)))
+    return None
+
+
+def packed_work(folder, work, name="title"):
+    """Where a packed title's RomFS, hacbrewpack's RomFS image and its NCA
+    are made: O2N_WORK/<folder>/<name> (title, or dump for the module dump
+    NSP) when O2N_WORK is set, else the work folder beside the title."""
+    root = o2n_profile.user_path(os.environ.get("O2N_WORK", ""))
+    return os.path.join(os.path.abspath(root), folder, name) if root else work
+
+
+# What a build makes in packed_work.
+PACKED_WORK_DIRS = ("romfs", "tmp", "nca", "backup")
+
+
+def not_a_builds(big):
+    """The first name in packed_work, or in the RomFS there, that no build
+    makes; None when there is none. The work folder is the user's choice, so
+    a dump can lie at that path."""
+    for d, made in ((big, PACKED_WORK_DIRS), (os.path.join(big, "romfs"), (PACKED_DIR,))):
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue  # not there
+        for n in names:
+            if n not in made and not o2n_card.mac_name(n):
+                return n
+    return None
+
+
+def check_packable(profile, prof, sd_prof, without_shaders):
+    """Stops with the reason when the profile cannot be packed into its
+    title: what the title must carry is not there."""
+    exefs = os.path.expanduser(prof.get("exefs") or "")
+    if not exefs:
+        die("a packed title carries the game: put 'exefs = <path>' (your dump) in %s" %
+            prof["local_ini"])
+    if not os.path.isfile(os.path.join(exefs, "main")) or \
+            not os.path.isfile(os.path.join(exefs, "main.npdm")):
+        die("%s holds no main and main.npdm: is the dump there?" % exefs)
+    romfs = os.path.join(os.path.dirname(os.path.normpath(exefs)), "romfs")
+    if not os.path.isdir(romfs):
+        die("no romfs folder next to the exefs (%s): a packed title carries the game data" %
+            romfs)
+    nro = os.path.join(REPO, "build", PACKED_NRO)
+    if not os.path.isfile(nro):
+        die("%s is missing; run 'make' first: a packed title carries the settings app" % nro)
+    pack = os.path.expanduser(prof.get("shader_pack") or "")
+    if not without_shaders:
+        if not pack:
+            die("no shader pack: build it first (a packed title carries it), or put "
+                "'shader_pack = <path>' in %s" % prof["local_ini"])
+        if not os.path.isfile(pack):
+            die("the shader pack %s is not there (shader_pack in %s)" % (pack, prof["local_ini"]))
+    movies = os.path.expanduser(prof.get("movie_pack") or "")
+    if movies and not os.path.isfile(movies):
+        die("the movie pack %s is not there (movie_pack in %s)" % (movies, prof["local_ini"]))
+    pictures = os.path.expanduser(prof.get("pictures") or "")
+    if pictures and not os.path.isfile(pictures):
+        die("the menu pictures %s are not there (pictures in %s)" % (pictures, prof["local_ini"]))
+    sd = sdftp_mod()
+    sd.check_dump(profile, sd_prof)
+    if pack and not without_shaders:
+        sd.check_swap_targets(profile)
+
+
+def stage_dump_mark(root):
+    """The module dump title's mark (include/o2n/dumpscreen.h), in the
+    RomFS laid out in root: the title shows the modules the game saves in
+    place of its picture."""
+    top = os.path.join(root, PACKED_DIR)
+    os.makedirs(top, exist_ok=True)
+    with open(os.path.join(top, DUMP_MARK), "w", newline="\n") as f:
+        f.write("The module dump title: the game's first run, before its modules are fetched.\n")
+
+
+def stage_packed(profile, sd_prof, root, without_shaders, network="", hear=None):
+    """Lays out the title's RomFS in root and returns its game.ini: the game's
+    files as sdftp.py copies them to the card (each RomFS packed), then
+    game.ini, packed.ini, the settings app and frame generation's network
+    (network: its file, or ""). hear(n), when given, is told each n bytes
+    packed or hashed."""
+    sd = sdftp_mod()
+    folder = sd_prof["folder"]
+    card = StageCard(root, folder, hear)
+    game = card.game
+    with contextlib.redirect_stdout(io.StringIO()):
+        ini = sd.ini_text(profile)[1]
+    sd.push_exefs(card, os.path.expanduser(sd_prof["exefs"]), folder, sd_prof["version"],
+                  sd.read_exefs_hide(profile))
+    sd.push_romfs(card, sd_prof, False, pack=True)
+    _root, items = sd.profile_dlc(sd_prof)
+    dlc = []
+    for d in items:
+        if not d["on"]:
+            print("pack-game: %s: %s; not packed" % (sd.dlc_name(d), d["why"] or "turned off"))
+            continue
+        sd.push_romfs_tree(card, d["romfs"], "%s/%s/%s/romfs" % (game, sd.DLC_DIR, d["id"]),
+                           False, pack=True, skip=sd.DUMP_TOOL_FILES, what="DLC %d" % d["index"])
+        dlc.append(d["id"])
+    if sd_prof.get("shader_pack") and not without_shaders:
+        sd.push_pack(card, sd_prof)
+    card.put_bytes(ini, game + "/game.ini")
+    card.finish_lists()
+    top = os.path.join(root, PACKED_DIR)
+    write_packed_ini(top, sd_prof, ini, dlc, network)
+    put_own_files(top, network)
+    with open(os.path.join(top, PACKED_BUILD), "w", newline="\n") as f:
+        f.write(secrets.token_hex(PACKED_STAMP_LEN // 2) + "\n")
+    return ini
+
+
+def take_flag(args, flag):
+    """(args without flag, whether it was there)."""
+    return [a for a in args if a != flag], flag in args
+
+
+def network_file(profile, path):
+    """--network's file for a packed title, checked: "" without one, or for a
+    game whose profile offers no frame generation."""
+    if not path or not offers_frame_generation(profile):
+        return ""
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(8)
+    except OSError as e:
+        die("%s: %s" % (path, e.strerror))
+    if magic != b"LNXNPACK":
+        die("%s is not frame generation's network (make one with "
+            "third_party/limitlessnx/tools/lsfg_convert.py)" % path)
+    return path
+
+
+def cmd_pack(args, progress=None):
+    """progress(text, percent, seconds left or None), when given, hears how
+    far a packed title is."""
+    network = ""
+    if "--network" in args[:-1]:
+        i = args.index("--network")
+        network, args = args[i + 1], args[:i] + args[i + 2:]
+    args, packed = take_flag(args, "--packed")
+    args, runtime_only = take_flag(args, "--runtime-only")
+    args, dump = take_flag(args, "--module-dump")
+    args, update = take_flag(args, "--update")
+    if len(args) != 1 or (packed and runtime_only) or (update and (dump or runtime_only)):
+        die("usage: pack <profile> [--packed | --runtime-only] [--module-dump | --update] "
+            "[--network <limitlessnx-network.pack>]")
     prof = read_profile(args[0])
+    packed = packed or update
+    # Without a flag, local.ini says: packed (unset: on); the module dump NSP
+    # has a choice of its own (module_dump_packed; unset: as the title).
+    if not packed and not runtime_only:
+        packed = o2n_profile.module_dump_packed(prof) if dump else packed_choice(prof)
+    # The module dump NSP: a packed one goes without the shader pack.
+    without_shaders = dump and packed
     tid = prof["title_id"]
     check_title_id(tid, prof.get("exefs"), prof["local_ini"])
-    check_dump(args[0], prof)
+    if not update:
+        check_dump(args[0], prof)
     nso = os.path.join(REPO, "build", "o2n-game.nso")
     if not os.path.isfile(nso):
         die("%s is missing; run 'make' first" % nso)
@@ -480,14 +1255,100 @@ def cmd_pack(args):
     if not os.path.isfile(keys):
         die("keyset not found at %s; set O2N_KEYS to a keyset from your own console" % keys)
 
-    dest = o2n_profile.nsp_path(REPO, prof["name"], prof["folder"])
+    dest = (o2n_profile.module_dump_path if dump else o2n_profile.nsp_path)(
+        REPO, prof["name"], prof["folder"])
+    record = base = None
+    if update:
+        network = network_file(args[0], network)
+        base = update_base(dest)
+        if not base:
+            die("no title with the game's files to update: build it first")
+        if not has_update(hac):
+            die("this hacbrewpack makes no updates; run scripts/build-hacbrewpack.sh")
+        if not os.path.isfile(os.path.join(REPO, "build", PACKED_NRO)):
+            die("build/%s is missing; run 'make' first" % PACKED_NRO)
+        old = base[0]["packed"]
+        now = packed_record(args[0], strict=False, network=network)
+        if now is None:
+            die("%s cannot be read" % args[0])
+        why = update_problem(args[0], base, now)
+        if why:
+            die("%s: build the full title" % why)
+        # What it holds once the update is on it.
+        shaders = bool(now["shaders"])
+        record = dict(old, **{k: v for k, v in now.items() if v is not None})
+    elif packed:
+        sd_prof = sdftp_mod().read_profile(args[0])
+        check_packable(args[0], prof, sd_prof, without_shaders)
+        # Taken before the files are read: one that changes during the
+        # build then shows as changed since it.
+        # The module dump title makes no frames.
+        network = "" if dump else network_file(args[0], network)
+        record = packed_record(args[0], without_shaders=without_shaders, network=network)
+
+    full = dest
+    if update:
+        dest = o2n_profile.update_path(REPO, prof["name"], prof["folder"])
     out_root = os.path.dirname(dest)
     os.makedirs(out_root, exist_ok=True)
-    work = os.path.join(out_root, "work-" + prof["folder"])
+    # The module dump NSP has work folders of its own: it never empties
+    # the title's.
+    work = os.path.join(out_root, "work-" + prof["folder"] +
+                        ("-dump" if dump else "-update" if update else ""))
     shutil.rmtree(work, ignore_errors=True)
+    # A packed title's big files: its RomFS and, without --onepass,
+    # hacbrewpack's RomFS image and NCA. The NSP is made beside the title, so
+    # it is moved, not copied.
+    big = packed_work(prof["folder"], work, "dump" if dump else "title") \
+        if packed and not update else work
+    if big != work:
+        other = not_a_builds(big)
+        if other:
+            die("the title is made in %s, which holds other files (%s). Move them to another "
+                "folder" % (big, other))
+        shutil.rmtree(big, ignore_errors=True)
     for d in ("exefs", "control", "nsp", "tmp", "nca", "backup"):
-        os.makedirs(os.path.join(work, d))
+        os.makedirs(os.path.join(work if d in ("exefs", "control", "nsp") else big, d))
+    try:
+        pack_title(args[0], prof, tid, nso, (npdmtool, nacptool, hac), keys, dest, work, big,
+                   record, without_shaders, progress, dump, network,
+                   (full + BASE_EXT,) + base + (shaders,) if update else None)
+    finally:
+        if packed:
+            # The staged tree holds links into the dump: removed, never followed.
+            shutil.rmtree(big, ignore_errors=True)
+            shutil.rmtree(work, ignore_errors=True)
 
+
+def text_in(stage, *names):
+    """The text of a file in a stage's folder PACKED_DIR, or ""."""
+    try:
+        with open(os.path.join(stage, PACKED_DIR, *names), encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def stage_entry(stage, control):
+    """What the settings app lists the game with, copied from a packed title's
+    RomFS stage to its Control part, beside the icon: the console opens that
+    part of any installed title (include/o2n/packed.h, o2n_packed_enter)."""
+    for rel in ((PACKED_NAME,), (PACKED_GAME, "game.ini")):
+        to = os.path.join(control, PACKED_DIR, *rel)
+        os.makedirs(os.path.dirname(to), exist_ok=True)
+        shutil.copyfile(os.path.join(stage, PACKED_DIR, *rel), to)
+
+
+def pack_title(profile, prof, tid, nso, tools, keys, dest, work, big, record, without_shaders,
+               progress, dump=False, network="", update=None):
+    """Builds the NSP in work (a packed title's big files in big) and puts it
+    at dest; record: what a packed title holds (packed_record), or None for
+    the runtime alone. dump: the module dump title, with its mark. network:
+    frame generation's network for a packed title, or "". update: for an
+    update, the layout file, the record and the files of the title it is for
+    (update_base), and whether the shader pack is there; record: what the
+    title holds then."""
+    npdmtool, nacptool, hac = tools
     with open(os.path.join(REPO, "config", "game.npdm.json")) as f:
         npdm = json.load(f)
     npdm["name"] = re.sub(r"[^A-Za-z0-9._\-]", "", prof["folder"])[:15] or "o2n-game"
@@ -517,29 +1378,117 @@ def cmd_pack(args):
                 "center -extent 256x256 -strip -interlace none -quality 92 <out>.jpg" % (icon, why))
         shutil.copyfile(icon, os.path.join(work, "control", "icon_AmericanEnglish.dat"))
 
+    romfs, watch, onepass = ["--noromfs"], None, has_onepass(hac)
+    layout, version = "", update_version()
+    if update:
+        stage = os.path.join(big, "romfs")
+        stage_update(profile, sdftp_mod().read_profile(profile), stage, update[1], update[2],
+                     network, update[3])
+        romfs = ["--romfsdir", stage, "--onepass", "--updatebase", update[0],
+                 "--titleversion", str(version)]
+    elif record is not None:
+        stage = os.path.join(big, "romfs")
+        if progress:
+            progress("Packing the game's files", 0)
+        sd_prof = sdftp_mod().read_profile(profile)
+        copied = copied_bytes(sd_prof, without_shaders, stage)
+        if copied:
+            # Room for the copies first.
+            print("pack-game: links from another drive into %s do not work here: %.2f GiB of "
+                  "the game's files are copied" % (stage, copied / (1 << 30)))
+            why = room_problem(source_bytes(sd_prof, without_shaders), big,
+                               os.path.join(work, "nsp"), copied=copied, onepass=onepass)
+            if why:
+                die(why + ". Put the work folder on the dump's drive, or free room.")
+        print("pack-game: staging the game's files in %s" % stage)
+        hear = stage_watch(progress, source_bytes(sd_prof, without_shaders)) if progress else None
+        hashes = o2n_card.hash_cache()
+        hashes.hear = hear
+        try:
+            stage_packed(profile, sd_prof, stage, without_shaders, network, hear)
+        finally:
+            hashes.hear = None
+        if dump:
+            stage_dump_mark(stage)
+        size = tree_bytes(stage)
+        print("pack-game: the title's RomFS holds %.2f GiB" % (size / (1 << 30)))
+        why = room_problem(size, big, os.path.join(work, "nsp"), onepass=onepass)
+        if why:
+            die(why)
+        romfs = ["--romfsdir", stage] + (["--onepass"] if onepass else [])
+        if onepass and not dump and has_update(hac):
+            layout = os.path.join(work, "layout")
+            romfs += ["--savelayout", layout]
+        if progress:
+            progress("Writing the title", STAGE_PERCENT)
+            watch = write_watch(progress)
+    elif dump:
+        # The runtime only: a RomFS of the mark alone.
+        stage = os.path.join(work, "romfs")
+        shutil.rmtree(stage, ignore_errors=True)
+        stage_dump_mark(stage)
+        romfs = ["--romfsdir", stage]
+    if record is not None:
+        stage_entry(stage, os.path.join(work, "control"))
     print("pack-game: packing %s (title %016x)" % (prof["name"], tid))
-    keydir = tempfile.mkdtemp(prefix="o2n-keys-")
+    drop_old_keysets()
+    keydir = tempfile.mkdtemp(prefix=KEYS_PREFIX)
     try:
         run([hac, "-k", hbp_keyset(keys, keydir), "--titleid", "%016x" % tid,
              "--exefsdir", os.path.join(work, "exefs"),
-             "--controldir", os.path.join(work, "control"),
-             "--noromfs", "--nologo",
+             "--controldir", os.path.join(work, "control")] + romfs +
+            ["--nologo",
              "--nspdir", os.path.join(work, "nsp"),
-             "--tempdir", os.path.join(work, "tmp"),
-             "--ncadir", os.path.join(work, "nca"),
-             "--backupdir", os.path.join(work, "backup")])
+             "--tempdir", os.path.join(big, "tmp"),
+             "--ncadir", os.path.join(big, "nca"),
+             "--backupdir", os.path.join(big, "backup")], watch)
     finally:
         shutil.rmtree(keydir, ignore_errors=True)
     made = [n for n in os.listdir(os.path.join(work, "nsp")) if n.endswith(".nsp")]
     if len(made) != 1:
         die("hacbrewpack produced %d NSPs" % len(made))
-    if ("%016x" % tid) not in made[0].lower():
-        die("hacbrewpack named its NSP %s, not after title %016x" % (made[0], tid))
-    shutil.copyfile(os.path.join(work, "nsp", made[0]), dest)
-    # The icon and runtime it holds, so that a changed one shows as needing a
-    # rebuild.
+    own = tid + 0x800 if update else tid
+    if ("%016x" % own) not in made[0].lower():
+        die("hacbrewpack named its NSP %s, not after title %016x" % (made[0], own))
+    if record is not None and not update:
+        # The RomFS and its hashes (32 bytes for each 16 KiB) lie in it as they
+        # are, the program too.
+        got = os.path.getsize(os.path.join(work, "nsp", made[0]))
+        want = size + size // 512 + os.path.getsize(nso)
+        if got < want:
+            die("the title is broken: %.1f MiB of its files are missing in it" %
+                ((want - got) / (1 << 20)))
+    # The icon, runtime and version it holds, so that a changed one shows as
+    # needing a rebuild; for a packed title also what it carries.
+    info = {"icon": icon_stamp(icon), "runtime": runtime, "display_version": dver}
+    if record is not None:
+        if progress:
+            progress("Writing the title", 99)
+        info["packed"] = record
+    if update:
+        info["id"], info["version"] = update[1]["id"], version
+    elif not dump:
+        # Nothing here belongs to the new title: what an update needs of the
+        # one before, and its update.
+        old_update = o2n_profile.update_path(REPO, prof["name"], prof["folder"])
+        for p in (dest + BASE_EXT, old_update, old_update + ".json"):
+            if os.path.isfile(p):
+                os.remove(p)
+        base = read_base(layout) if layout else None
+        if base:
+            sd = sdftp_mod()
+            info["id"], info["fix_only"] = base[0], fix_only_keys(sd, sd.read_profile(profile))
+            info["files"] = text_in(stage, PACKED_GAME, o2n_card.FILES_NAME)
+            info["build"] = text_in(stage, PACKED_BUILD).strip()
+            os.replace(layout, dest + BASE_EXT)
+    # Beside dest: a rename, also over the title from before. A copy that
+    # stopped would leave a cut title that counts as built.
+    try:
+        os.replace(os.path.join(work, "nsp", made[0]), dest)
+    except OSError as e:
+        die("cannot replace %s (%s). Is another program reading it?" % (dest, e.strerror))
     with open(dest + ".json", "w") as f:
-        json.dump({"icon": icon_stamp(icon), "runtime": runtime}, f)
+        json.dump(info, f)
     shutil.rmtree(work, ignore_errors=True)
     print("pack-game: %s" % dest)
 

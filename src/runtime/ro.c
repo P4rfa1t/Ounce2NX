@@ -15,6 +15,7 @@
 
 #include "o2n/heapalias.h"
 #include "o2n/config.h"
+#include "o2n/dumpmode.h"
 #include "o2n/gamelog.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
@@ -191,15 +192,18 @@ static void op_save(void *ctx, const void *img, uint64_t size, const uint8_t bui
         snprintf(part, sizeof(part), "%s.part", path) >= (int)sizeof(part)) {
         O2N_ERR("ldr:ro: %s (build %s) is not saved: no game folder, or its path is too long",
                 name, bid);
+        o2n_dump_note_module(build_id, size, O2N_DUMP_FAILED);
         return;
     }
     if (stat(path, &st) == 0 && (uint64_t)st.st_size == size) {
+        o2n_dump_note_module(build_id, size, O2N_DUMP_HAD);
         return;
     }
     u64 t0 = armGetSystemTick();
     if (mkdir(dir, 0777) != 0 && errno != EEXIST) {
         O2N_ERR("ldr:ro: %s (build %s) is not saved: making %s failed (errno %d)", name, bid,
                 dir, errno);
+        o2n_dump_note_module(build_id, size, O2N_DUMP_FAILED);
         return;
     }
     const uint8_t *p = img;
@@ -234,8 +238,10 @@ static void op_save(void *ctx, const void *img, uint64_t size, const uint8_t bui
         O2N_ERR("ldr:ro: %s (build %s) is not saved: writing %s stopped after %lu of %lu bytes "
                 "(errno %d); the PC shader extractor reads it (sdftp.py pull-modules)",
                 name, bid, path, (unsigned long)done, (unsigned long)size, e);
+        o2n_dump_note_module(build_id, size, O2N_DUMP_FAILED);
         return;
     }
+    o2n_dump_note_module(build_id, size, O2N_DUMP_SAVED);
     unsigned long ms = (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000);
     O2N_INFO("module saved: %s build %s, %lu.%lu MiB in %lu ms -> %s (sdftp.py pull-modules "
              "copies it to the PC for the shader extractor)",
@@ -366,11 +372,20 @@ static uint32_t serve(void *ctx)
         } else {
             O2N_INFO("ldr:ro: NRR at 0x%lx (0x%lx bytes) registered: %s",
                      (unsigned long)q->arg[0], (unsigned long)q->arg[1], err);
+            uint32_t table, count;
+            if (o2n_dump_mode() &&
+                o2n_nrr_parse((const uint8_t *)(uintptr_t)q->arg[0], q->arg[1], &table, &count,
+                              err, sizeof(err)) == 0) {
+                o2n_dump_note_nrr(q->arg[0], count, true);
+            }
         }
         return rc;
     case 3:
         rc = o2n_ro_unregister(&g_ro, q->arg[0]);
         O2N_INFO("ldr:ro: unregistering the NRR at 0x%lx -> 0x%x", (unsigned long)q->arg[0], rc);
+        if (!rc) {
+            o2n_dump_note_nrr(q->arg[0], 0, false);
+        }
         return rc;
     default:
         return O2N_IPC_RC_UNKNOWN_COMMAND;

@@ -79,6 +79,16 @@ uint64_t o2n_loader_find(uint64_t size, uint64_t guard, uint64_t lo, uint64_t hi
     return (uint64_t)(uintptr_t)p;
 }
 
+uint64_t o2n_loader_find_for(uint64_t src, uint64_t size, uint64_t guard)
+{
+    const uint64_t mask = O2N_HEAP_ALIGN - 1;
+    uint64_t p = o2n_loader_find(size + O2N_HEAP_ALIGN, guard, 0, 0);
+    if (p) {
+        return p + ((src - p) & mask);
+    }
+    return o2n_loader_find(size, guard, 0, 0);
+}
+
 uint32_t o2n_loader_self(uint32_t *out_rc)
 {
     if (g_self) {

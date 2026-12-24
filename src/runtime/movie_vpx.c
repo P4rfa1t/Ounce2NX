@@ -8,6 +8,8 @@
 #include "movie_priv.h"
 #include "vpx_glue.h"
 #include "o2n/arena.h"
+#include "o2n/commit.h"
+#include "o2n/loader.h"
 #include "o2n/log.h"
 #include "o2n/yuv.h"
 
@@ -43,6 +45,16 @@ static bool g_vpx_on[MV_MAX_DEC];
 
 /* --- vpx_malloc's heap: big blocks from the GPU arena -------------------------- */
 
+/* What a movie leaves of the runtime heap: shader loads and the rest of the
+   runtime take from it while the movie plays. */
+#define HEAP_SPARE (4ull << 20)
+
+void *o2n_vpx_heap_alloc(size_t n)
+{
+    const struct mallinfo mi = mallinfo();
+    return (uint64_t)mi.uordblks + n + HEAP_SPARE <= O2N_LAUNCHER_HEAP ? malloc(n) : NULL;
+}
+
 /* vpx_mem.c is built with malloc / free renamed to these. */
 void *o2n_vpx_malloc(size_t n);
 void o2n_vpx_free(void *p);
@@ -54,6 +66,7 @@ void *o2n_vpx_malloc(size_t n)
         if (p) {
             return p;
         }
+        return o2n_vpx_heap_alloc(n);
     }
     return malloc(n);
 }
@@ -83,7 +96,12 @@ long sysconf(int name)
 static O2nVpxFbSet g_fb[MV_MAX_DEC];
 static O2nSpin g_fb_lk = O2N_SPIN_INIT;
 
-int o2n_vpx_get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *fb)
+/* Why take_fb gave no buffer: all are in use, or no memory for one. */
+#define FB_NO_ENTRY (-1)
+#define FB_NO_MEMORY (-2)
+#define FB_WAITS 200u /* of O2N_COMMIT_OOM_WAIT_NS */
+
+static int take_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *fb)
 {
     O2nVpxFbSet *set = priv;
     O2nVpxFb *pool = set->fb;
@@ -126,11 +144,25 @@ int o2n_vpx_get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *fb)
         fb->size = e->size;
         fb->priv = e;
     }
-    size_t total = set->bytes;
     o2n_spin_unlock(&g_fb_lk);
-    if (!ok) {
-        O2N_ERR("%s: decoder %u: no frame buffer of %lu bytes (%lu MiB in frame buffers)",
-                set->who, set->k, (unsigned long)min, (unsigned long)(total >> 20));
+    return ok ? 0 : e ? FB_NO_MEMORY : FB_NO_ENTRY;
+}
+
+int o2n_vpx_get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *fb)
+{
+    /* One picture that fails costs all up to the next key frame, so the
+       decoder waits for memory as a game thread does, for a second at most. */
+    O2nOomWaits w = {0};
+    int rc = take_fb(priv, min, fb);
+    while (rc == FB_NO_MEMORY && g_o2n_commit.enabled && w.waits < FB_WAITS &&
+           o2n_commit_oom_more(&g_o2n_commit, &w)) {
+        rc = take_fb(priv, min, fb);
+    }
+    if (rc) {
+        const O2nVpxFbSet *set = priv;
+        O2N_ERR("%s: decoder %u: no frame buffer of %lu bytes (%lu MiB in frame buffers, %u "
+                "waits for memory)",
+                set->who, set->k, (unsigned long)min, (unsigned long)(set->bytes >> 20), w.waits);
         return -1;
     }
     return 0;

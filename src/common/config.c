@@ -3,9 +3,13 @@
 #include "o2n/upscale.h"
 #include "o2n/bisect.h"
 
+#include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "o2n/log.h"
 #include "o2n/util.h"
@@ -19,6 +23,8 @@ static const char *const k_level[] = {"error", "info", "debug", "trace"};
 static const char *const k_onoff[] = {"off", "on"};
 /* fourth_core, in both files: 0 off, 1 on, 2 service. */
 static const char *const k_fourth_core[] = {"off", "on", "service"};
+/* frame_generation, in both files, by O2nFrameGen. */
+static const char *const k_frame_gen[] = {"off", "quality", "performance"};
 /* console_mode, by O2nConsoleMode. */
 static const char *const k_console[] = {"auto", "handheld", "docked"};
 
@@ -77,11 +83,13 @@ void o2n_config_defaults(O2nConfig *cfg)
     cfg->floor_w = 640;
     cfg->floor_h = 360;
     cfg->fps_limit = 30;
+    cfg->frame_generation_target = 60;
     cfg->svc_trace = O2N_TRACE_FIRST;
     cfg->ipc_trace = O2N_TRACE_FIRST;
     cfg->boot_stop = O2N_STOP_RUN;
     cfg->retry_stop = O2N_RETRY_STOP_DEFAULT;
     cfg->overlay = false;
+    cfg->start_screen = true;
     cfg->video_capture = false;
 }
 
@@ -151,6 +159,11 @@ bool o2n_config_reset(O2nConfig *cfg, const O2nGameInfo *gi, const char *path)
     return true;
 }
 
+uint32_t o2n_config_framegen(const O2nConfig *cfg, bool network)
+{
+    return cfg->frame_generation_set || network ? cfg->frame_generation : (uint32_t)O2N_FG_OFF;
+}
+
 void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
 {
     if (!cfg->texture_size_set) {
@@ -164,6 +177,18 @@ void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
     if (!cfg->fourth_core_set) {
         cfg->fourth_core_set = true;
         cfg->fourth_core = gi->fourth_core;
+    }
+    /* frame_generation_set stays: it counts only where the network is
+       (o2n_config_framegen), and is not saved as the player's choice. */
+    if (!cfg->frame_generation_set) {
+        cfg->frame_generation = gi->frame_generation;
+    }
+    if (!cfg->frame_generation_target_set) {
+        cfg->frame_generation_target_set = true;
+        if (gi->frame_generation_target == 30 || gi->frame_generation_target == 60 ||
+            gi->frame_generation_target == O2N_FG_TARGET_AUTO) {
+            cfg->frame_generation_target = gi->frame_generation_target;
+        }
     }
     if (!cfg->perf_profile_set) {
         cfg->perf_profile_set = true;
@@ -189,6 +214,10 @@ void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
             cfg->floor_w = gi->floor_w;
             cfg->floor_h = gi->floor_h;
         }
+    }
+    if (!cfg->language_set) {
+        cfg->language_set = true;
+        o2n_strlcpy(cfg->language, gi->language, sizeof(cfg->language));
     }
     if (cfg->upscaling_set) {
         return;
@@ -240,6 +269,24 @@ static char *trim(char *s)
         s[--n] = 0;
     }
     return s;
+}
+
+/* A language code as the system writes them ("en-US", "ja", "zh-Hans"):
+   letters, digits and '-', starting with a letter, at most 7 bytes. */
+static bool language_valid(const char *v)
+{
+    size_t n = strlen(v);
+    if (n == 0 || n > 7 || !((v[0] >= 'a' && v[0] <= 'z') || (v[0] >= 'A' && v[0] <= 'Z'))) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = v[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '-')) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* An option name: letters, digits and '_', 1..O2N_OPTION_NAME_MAX - 1 bytes. */
@@ -507,6 +554,10 @@ static bool parse_scene_site(const char *val, O2nSceneSite *out)
         out->mode = O2N_SCENE_INTERVAL;
         found = true;
     }
+    if (!found && n == 5 && strncmp(value, "limit", 5) == 0) {
+        out->mode = O2N_SCENE_LIMIT;
+        found = true;
+    }
     if (!found && n == 7 && (strcmp(value, "live.lo") == 0 || strcmp(value, "live.hi") == 0)) {
         out->mode = O2N_SCENE_LIVE;
         out->half = value[6] == 'i';
@@ -626,12 +677,33 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
         } else if (strcmp(key, "fourth_core") == 0 && (i = lookup(val, k_fourth_core, 3)) >= 0) {
             cfg->fourth_core = (uint32_t)i;
             cfg->fourth_core_set = true;
+        } else if (strcmp(key, "frame_generation") == 0 &&
+                   (i = lookup(val, k_frame_gen, 3)) >= 0) {
+            cfg->frame_generation = (uint32_t)i;
+            cfg->frame_generation_set = true;
+        } else if (strcmp(key, "frame_generation_target") == 0) {
+            if (strcmp(val, "60") == 0 || strcmp(val, "30") == 0) {
+                cfg->frame_generation_target = val[0] == '6' ? 60u : 30u;
+                cfg->frame_generation_target_set = true;
+            } else if (strcmp(val, "auto") == 0) {
+                cfg->frame_generation_target = O2N_FG_TARGET_AUTO;
+                cfg->frame_generation_target_set = true;
+            }
         } else if (strcmp(key, "console_mode") == 0 && (i = lookup(val, k_console, 3)) >= 0) {
             cfg->console_mode = (uint32_t)i;
         } else if (strcmp(key, "performance_profile") == 0 && parse_u64(val, &u) &&
                    u <= UINT32_MAX && o2n_perf_profile_index((uint32_t)u) >= 0) {
             cfg->perf_profile = (uint32_t)u;
             cfg->perf_profile_set = true;
+        } else if (strcmp(key, "language") == 0) {
+            /* console, or a language code. */
+            if (strcmp(val, "console") == 0) {
+                cfg->language[0] = 0;
+                cfg->language_set = true;
+            } else if (language_valid(val)) {
+                o2n_strlcpy(cfg->language, val, sizeof(cfg->language));
+                cfg->language_set = true;
+            }
         } else if (strcmp(key, "upscaling") == 0) {
             /* none, or the value part of an upscale group member's name. */
             size_t n = strlen(val);
@@ -660,6 +732,8 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
             cfg->boot_stop = (O2nBootStop)i;
         } else if (strcmp(key, "overlay") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->overlay = i == 1;
+        } else if (strcmp(key, "start_screen") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
+            cfg->start_screen = i == 1;
         } else if (strcmp(key, "video_capture") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->video_capture = i == 1;
         } else if (strcmp(key, "diagnostics") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
@@ -692,61 +766,239 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
     return true;
 }
 
+/* The settings, a line each: "key = value", or "key =" for a key the file
+   gets no line of. */
+typedef struct {
+    char text[4096];
+    size_t len;
+} Lines;
+
+_Static_assert(2048 + O2N_OPTION_MAX * (O2N_OPTION_NAME_MAX + 16) <= sizeof(((Lines *)0)->text),
+               "room for every key and option");
+
+__attribute__((format(printf, 4, 5))) static void put(Lines *l, bool set, const char *key,
+                                                      const char *fmt, ...)
+{
+    l->len += (size_t)snprintf(l->text + l->len, sizeof(l->text) - l->len, "%s =%s", key,
+                               set ? " " : "\n");
+    if (set) {
+        va_list ap;
+        va_start(ap, fmt);
+        l->len += (size_t)vsnprintf(l->text + l->len, sizeof(l->text) - l->len, fmt, ap);
+        va_end(ap);
+        l->text[l->len++] = '\n';
+        l->text[l->len] = 0;
+    }
+}
+
+static bool is_key(const char *line, const char *key)
+{
+    size_t n = strlen(key);
+    return n && strncmp(line, key, n) == 0 && line[n] == ' ';
+}
+
+static bool has_key(const Lines *l, const char *key)
+{
+    for (const char *s = l->text; *s; s = strchr(s, '\n') + 1) {
+        if (is_key(s, key)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Takes the lines with this key (NULL: all) out of l and writes them to f. */
+static void take(Lines *l, const char *key, FILE *f)
+{
+    char *kept = l->text;
+    for (char *s = l->text, *next; *s; s = next) {
+        next = strchr(s, '\n') + 1;
+        size_t n = (size_t)(next - s);
+        if (key && !is_key(s, key)) {
+            memmove(kept, s, n);
+            kept += n;
+        } else if (next[-2] != '=') {
+            fwrite(s, 1, n, f);
+        }
+    }
+    *kept = 0;
+}
+
+/* The key of a line of the file; false for a comment and for what is no
+   "key = value". */
+static bool line_key(const char *line, char *key, size_t size)
+{
+    char copy[640];
+    o2n_strlcpy(copy, line, sizeof(copy));
+    char *s = trim(copy);
+    char *eq = strchr(s, '=');
+    if (*s == '#' || *s == ';' || !eq) {
+        return false;
+    }
+    *eq = 0;
+    return o2n_strlcpy(key, trim(s), size) < size;
+}
+
+static void config_lines(const O2nConfig *cfg, Lines *l)
+{
+    l->text[0] = 0;
+    l->len = 0;
+    put(l, true, "version", "%d", O2N_CONFIG_VERSION);
+    put(l, true, "log_level", "%s", o2n_level_name(cfg->log_level));
+    put(l, true, "svc_trace", "%s", o2n_trace_name(cfg->svc_trace));
+    put(l, true, "ipc_trace", "%s", o2n_trace_name(cfg->ipc_trace));
+    put(l, true, "boot_stop", "%s", o2n_stop_name(cfg->boot_stop));
+    if (cfg->retry_stop) {
+        put(l, true, "retry_stop", "%u", cfg->retry_stop);
+    } else {
+        put(l, true, "retry_stop", "off");
+    }
+    put(l, true, "overlay", "%s", k_onoff[cfg->overlay ? 1 : 0]);
+    put(l, true, "start_screen", "%s", k_onoff[cfg->start_screen ? 1 : 0]);
+    put(l, true, "video_capture", "%s", k_onoff[cfg->video_capture ? 1 : 0]);
+    /* What the game's profile decides has a line only when it is set. */
+    put(l, cfg->render_set, "render", "%ux%u", cfg->render_w, cfg->render_h);
+    put(l, cfg->upscaling_set, "upscaling", "%s", cfg->upscaling[0] ? cfg->upscaling : "none");
+    put(l, cfg->dynamic_set, "dynamic", "%s", k_onoff[cfg->dynamic ? 1 : 0]);
+    put(l, cfg->floor_set, "dynamic_floor", "%ux%u", cfg->floor_w, cfg->floor_h);
+    if (cfg->texture_size) {
+        put(l, cfg->texture_size_set, "texture_size", "%u", cfg->texture_size);
+    } else {
+        put(l, cfg->texture_size_set, "texture_size", "full");
+    }
+    put(l, cfg->ram_compression_set, "ram_compression", "%s",
+        k_onoff[cfg->ram_compression ? 1 : 0]);
+    put(l, cfg->fourth_core_set, "fourth_core", "%s",
+        k_fourth_core[cfg->fourth_core < 3 ? cfg->fourth_core : 0]);
+    put(l, cfg->frame_generation_set, "frame_generation", "%s",
+        k_frame_gen[cfg->frame_generation < 3 ? cfg->frame_generation : 0]);
+    put(l, cfg->frame_generation_target_set, "frame_generation_target", "%s",
+        cfg->frame_generation_target == 30                   ? "30"
+        : cfg->frame_generation_target == O2N_FG_TARGET_AUTO ? "auto"
+                                                             : "60");
+    put(l, true, "console_mode", "%s", k_console[cfg->console_mode < 3 ? cfg->console_mode : 0]);
+    put(l, cfg->perf_profile_set, "performance_profile", "0x%08x",
+        o2n_perf_profile_index(cfg->perf_profile) >= 0 ? cfg->perf_profile
+                                                       : o2n_perf_profiles[0].id);
+    put(l, cfg->language_set, "language", "%s", cfg->language[0] ? cfg->language : "console");
+    /* Not in the settings app: written only when set by hand. */
+    put(l, cfg->docked_output == 1080, "docked_output", "1080");
+    if (cfg->fps_limit) {
+        put(l, true, "fps_limit", "%u", cfg->fps_limit);
+    } else {
+        put(l, true, "fps_limit", "off");
+    }
+    put(l, true, "diagnostics", "%s", k_onoff[cfg->diagnostics ? 1 : 0]);
+    put(l, true, "draw_timing", "%s", k_onoff[cfg->draw_timing ? 1 : 0]);
+    put(l, true, "draw_dump_sticks", "%s", k_onoff[cfg->draw_dump_sticks ? 1 : 0]);
+    put(l, false, "option", " "); /* the key, also without a choice */
+    for (uint32_t k = 0; k < cfg->option_count; k++) {
+        put(l, true, "option", "%s %s", cfg->option_name[k], k_onoff[cfg->option_on[k] ? 1 : 0]);
+    }
+}
+
+/* Where a save writes the new file: beside the one at path. */
+static bool part_of(const char *path, char *next, size_t size)
+{
+    return snprintf(next, size, "%s.part", path) < (int)size;
+}
+
+void o2n_config_repair(const char *path)
+{
+    char next[O2N_PATH_MAX + 8];
+    struct stat st;
+    FILE *f = part_of(path, next, sizeof(next)) ? fopen(next, "r") : NULL;
+    if (!f) {
+        return;
+    }
+    /* A save ends its file with a line's end: without one it is not whole. */
+    bool whole = fseek(f, -1, SEEK_END) == 0 && fgetc(f) == '\n';
+    fclose(f);
+    if (whole && stat(path, &st) != 0) {
+        rename(next, path);
+    } else {
+        remove(next);
+    }
+}
+
+/* Takes the lines out of l that def has too: what is as the defaults. */
+static void drop_same(Lines *l, const Lines *def)
+{
+    char *kept = l->text;
+    for (char *s = l->text, *next; *s; s = next) {
+        next = strchr(s, '\n') + 1;
+        size_t n = (size_t)(next - s);
+        bool same = false;
+        for (const char *d = def->text; *d && !same; d = strchr(d, '\n') + 1) {
+            same = strncmp(d, s, n) == 0;
+        }
+        if (!same || is_key(s, "version")) {
+            memmove(kept, s, n);
+            kept += n;
+        }
+    }
+    *kept = 0;
+}
+
 bool o2n_config_save(const O2nConfig *cfg, const char *path)
 {
-    FILE *f = fopen(path, "w");
+    return o2n_config_save_changed(cfg, NULL, path);
+}
+
+bool o2n_config_save_changed(const O2nConfig *cfg, const O2nConfig *def, const char *path)
+{
+    Lines all, left;
+    config_lines(cfg, &all);
+    left = all;
+    /* Written beside the file and then put in its place: a full card or a
+       power cut in the middle leaves the settings there were. */
+    char next[O2N_PATH_MAX + 8], line[640], key[32];
+    if (!part_of(path, next, sizeof(next))) {
+        return false;
+    }
+    FILE *f = fopen(next, "w");
     if (!f) {
         return false;
     }
-    fprintf(f, "# Ounce2NX game settings. Written by the settings app.\n");
-    fprintf(f, "version = %d\n", O2N_CONFIG_VERSION);
-    fprintf(f, "log_level = %s\n", o2n_level_name(cfg->log_level));
-    fprintf(f, "svc_trace = %s\n", o2n_trace_name(cfg->svc_trace));
-    fprintf(f, "ipc_trace = %s\n", o2n_trace_name(cfg->ipc_trace));
-    fprintf(f, "boot_stop = %s\n", o2n_stop_name(cfg->boot_stop));
-    if (cfg->retry_stop) {
-        fprintf(f, "retry_stop = %u\n", cfg->retry_stop);
-    } else {
-        fprintf(f, "retry_stop = off\n");
+    FILE *old = fopen(path, "r");
+    bool ok = old || errno == ENOENT;
+    if (!old) {
+        fprintf(f, "# Ounce2NX game settings. Written by the settings app.\n");
     }
-    fprintf(f, "overlay = %s\n", k_onoff[cfg->overlay ? 1 : 0]);
-    fprintf(f, "video_capture = %s\n", k_onoff[cfg->video_capture ? 1 : 0]);
-    fprintf(f, "render = %ux%u\n", cfg->render_w, cfg->render_h);
-    fprintf(f, "upscaling = %s\n", cfg->upscaling[0] ? cfg->upscaling : "none");
-    fprintf(f, "dynamic = %s\n", k_onoff[cfg->dynamic ? 1 : 0]);
-    fprintf(f, "dynamic_floor = %ux%u\n", cfg->floor_w, cfg->floor_h);
-    if (cfg->texture_size) {
-        fprintf(f, "texture_size = %u\n", cfg->texture_size);
-    } else {
-        fprintf(f, "texture_size = full\n");
+    /* Comments and keys the app does not know stay where they are. */
+    bool more = false; /* the line before goes on: longer than one read */
+    while (old && fgets(line, sizeof(line), old)) {
+        if (!more && line_key(line, key, sizeof(key)) && has_key(&all, key)) {
+            take(&left, key, f);
+            continue;
+        }
+        fputs(line, f);
+        more = !strchr(line, '\n');
     }
-    fprintf(f, "ram_compression = %s\n", k_onoff[cfg->ram_compression ? 1 : 0]);
-    fprintf(f, "fourth_core = %s\n", k_fourth_core[cfg->fourth_core < 3 ? cfg->fourth_core : 0]);
-    fprintf(f, "console_mode = %s\n", k_console[cfg->console_mode < 3 ? cfg->console_mode : 0]);
-    fprintf(f, "performance_profile = 0x%08x\n",
-            o2n_perf_profile_index(cfg->perf_profile) >= 0 ? cfg->perf_profile
-                                                           : o2n_perf_profiles[0].id);
-    if (cfg->docked_output == 1080) {
-        /* Not in the settings app: written only when set by hand. */
-        fprintf(f, "docked_output = 1080\n");
+    if (old) {
+        ok = !ferror(old); /* what it cannot read is not lost either */
+        fclose(old);
     }
-    if (cfg->fps_limit) {
-        fprintf(f, "fps_limit = %u\n", cfg->fps_limit);
-    } else {
-        fprintf(f, "fps_limit = off\n");
+    if (more) {
+        fputc('\n', f);
     }
-    fprintf(f, "diagnostics = %s\n", k_onoff[cfg->diagnostics ? 1 : 0]);
-    fprintf(f, "draw_timing = %s\n", k_onoff[cfg->draw_timing ? 1 : 0]);
-    fprintf(f, "draw_dump_sticks = %s\n", k_onoff[cfg->draw_dump_sticks ? 1 : 0]);
-    for (uint32_t k = 0; k < cfg->option_count; k++) {
-        fprintf(f, "option = %s %s\n", cfg->option_name[k], k_onoff[cfg->option_on[k] ? 1 : 0]);
+    if (def) {
+        config_lines(def, &all);
+        drop_same(&left, &all);
     }
-    bool ok = fflush(f) == 0;
-    return fclose(f) == 0 && ok;
+    take(&left, NULL, f);
+    ok = ok && !ferror(f) && fflush(f) == 0 && fsync(fileno(f)) == 0;
+    ok = fclose(f) == 0 && ok;
+    if (!ok) {
+        remove(next);
+        return false;
+    }
+    remove(path); /* a FAT rename does not replace */
+    /* When this fails, the new file is the only one left: it stays for
+       o2n_config_repair. */
+    return rename(next, path) == 0;
 }
 
-/* A language code as the system writes them ("en-US", "ja", "zh-Hans"):
-   letters, digits and '-', starting with a letter, at most 7 bytes. */
 /* present_gate = <module>+0x<offset> 0x<word there> w<n> [max<k>] [note]: the entry
    form of a patch line, then the register (w0..w15, or x0..x15: the ones the
    probe veneer puts back from what the runtime wrote) at the start of what
@@ -927,22 +1179,6 @@ static bool scene_gpu_time_parse(const char *val, O2nGameInfo *gi)
     return true;
 }
 
-static bool language_valid(const char *v)
-{
-    size_t n = strlen(v);
-    if (n == 0 || n > 7 || !((v[0] >= 'a' && v[0] <= 'z') || (v[0] >= 'A' && v[0] <= 'Z'))) {
-        return false;
-    }
-    for (size_t i = 0; i < n; i++) {
-        char c = v[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-              c == '-')) {
-            return false;
-        }
-    }
-    return true;
-}
-
 /* A romfs_hide value: a relative path with non-empty components, no "." or
    "..", that fits. */
 static bool romfs_hide_valid(const char *v)
@@ -972,6 +1208,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->perf_profile = o2n_perf_profiles[0].id;
     gi->lazy_alias = true;
     gi->zram_pools = true;
+    gi->zram_parallel = true;
     gi->map_headroom_mib = 128;
     gi->shader_prefetch_mib = 0;
     gi->reclaim_urgent_below_mib = 0;
@@ -1159,6 +1396,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
+        } else if (strcmp(key, "zram_parallel") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            gi->zram_parallel = on != 0;
+            if (on < 0 && !gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
         } else if (strcmp(key, "zram_hot_backoff") == 0) {
             int on = lookup(val, k_onoff, 2);
             gi->zram_hot_backoff = on == 1;
@@ -1309,6 +1552,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->gs_fold_bad_line) {
                 gi->gs_fold_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_subtiling") == 0) {
+            if (strcmp(val, "shader") == 0) {
+                gi->subtiling = 0;
+            } else if (strncmp(val, "0x", 2) == 0 && parse_u64(val, &u) && u && u <= UINT32_MAX) {
+                gi->subtiling = (uint32_t)u;
+            } else if (!gi->subtiling_bad_line) {
+                gi->subtiling_bad_line = lineno;
+            }
         } else if (strcmp(key, "lock_spin") == 0) {
             static const char *const k_ls[] = {"off", "on", "alternate"};
             int i2 = lookup(val, k_ls, 3);
@@ -1449,6 +1700,80 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->fourth_core_bad_line) {
                 gi->fourth_core_bad_line = lineno;
             }
+        } else if (strcmp(key, "frame_generation") == 0) {
+            int i2 = lookup(val, k_frame_gen, 3);
+            if (i2 >= 0) {
+                gi->frame_generation = (uint32_t)i2;
+                gi->frame_generation_offered = true;
+            } else if (!gi->frame_generation_bad_line) {
+                gi->frame_generation_bad_line = lineno;
+            }
+        } else if (strcmp(key, "frame_generation_flow") == 0) {
+            char *end = NULL;
+            unsigned long v = strtoul(val, &end, 10);
+            if (end && end != val && !*end && v >= 25 && v <= 100) {
+                gi->frame_generation_flow = (uint32_t)v;
+            } else if (!gi->frame_generation_flow_bad_line) {
+                gi->frame_generation_flow_bad_line = lineno;
+            }
+        } else if (strcmp(key, "frame_generation_target") == 0) {
+            if (strcmp(val, "60") == 0 || strcmp(val, "30") == 0) {
+                gi->frame_generation_target = val[0] == '6' ? 60u : 30u;
+            } else if (strcmp(val, "auto") == 0) {
+                gi->frame_generation_target = O2N_FG_TARGET_AUTO;
+            } else if (!gi->frame_generation_target_bad_line) {
+                gi->frame_generation_target_bad_line = lineno;
+            }
+        } else if (strcmp(key, "frame_generation_ahead") == 0) {
+            static const char *const k_fga[] = {"off", "on", "alternate"};
+            int i2 = lookup(val, k_fga, 3);
+            if (i2 >= 0) {
+                gi->frame_generation_ahead = (uint32_t)i2;
+            } else if (!gi->frame_generation_ahead_bad_line) {
+                gi->frame_generation_ahead_bad_line = lineno;
+            }
+        } else if (strcmp(key, "frame_generation_delay") == 0) {
+            static const char *const k_fgd[] = {"off", "on"};
+            int i2 = lookup(val, k_fgd, 2);
+            if (i2 >= 0) {
+                gi->frame_generation_delay = i2 == 1;
+            } else if (!gi->frame_generation_delay_bad_line) {
+                gi->frame_generation_delay_bad_line = lineno;
+            }
+        } else if (strcmp(key, "frame_generation_pace") == 0) {
+            static const char *const k_fgp[] = {"off", "on", "alternate"};
+            int i2 = lookup(val, k_fgp, 3);
+            if (i2 >= 0) {
+                gi->frame_generation_pace = (uint32_t)i2;
+            } else if (!gi->frame_generation_pace_bad_line) {
+                gi->frame_generation_pace_bad_line = lineno;
+            }
+        } else if (strcmp(key, "frame_generation_ui") == 0) {
+            static const char *const k_fgu[] = {"off", "on", "alternate"};
+            int i2 = lookup(val, k_fgu, 3);
+            if (i2 >= 0) {
+                gi->frame_generation_ui = (uint32_t)i2;
+            } else if (!gi->frame_generation_ui_bad_line) {
+                gi->frame_generation_ui_bad_line = lineno;
+            }
+        } else if (strcmp(key, "frame_generation_ui_shader") == 0) {
+            uint64_t k = 0;
+            const char *e;
+            if (gi->frame_generation_ui_shader_count < O2N_FG_UI_SHADERS &&
+                parse_key16(val, &k, &e) && *e == 0) {
+                gi->frame_generation_ui_shader[gi->frame_generation_ui_shader_count++] = k;
+            } else if (!gi->frame_generation_ui_shader_bad_line) {
+                gi->frame_generation_ui_shader_bad_line = lineno;
+            }
+        } else if (strcmp(key, "frame_generation_ui_draw") == 0) {
+            uint64_t k = 0;
+            const char *e;
+            if (gi->frame_generation_ui_draw_count < O2N_FG_UI_DRAWS &&
+                parse_key16(val, &k, &e) && *e == 0) {
+                gi->frame_generation_ui_draw[gi->frame_generation_ui_draw_count++] = k;
+            } else if (!gi->frame_generation_ui_draw_bad_line) {
+                gi->frame_generation_ui_draw_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_passthrough_test") == 0) {
             static const char *const k_pt[] = {"off", "on"};
             int i2 = lookup(val, k_pt, 2);
@@ -1466,12 +1791,20 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->zalias_probe_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_present_wait") == 0) {
-            static const char *const k_pw[] = {"service", "game"};
-            int i2 = lookup(val, k_pw, 2);
+            static const char *const k_pw[] = {"service", "game", "display", "alternate"};
+            int i2 = lookup(val, k_pw, 4);
             if (i2 >= 0) {
                 gi->present_wait = (uint32_t)i2;
             } else if (!gi->present_wait_bad_line) {
                 gi->present_wait_bad_line = lineno;
+            }
+        } else if (strcmp(key, "picture_pack") == 0) {
+            static const char *const k_pp[] = {"off", "on"};
+            int i2 = lookup(val, k_pp, 2);
+            if (i2 >= 0) {
+                gi->picture_pack = (uint32_t)i2;
+            } else if (!gi->picture_pack_bad_line) {
+                gi->picture_pack_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_readback") == 0) {
             static const char *const k_rb[] = {"off", "on"};
@@ -1760,6 +2093,18 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     return gi->title_id != 0;
 }
 
+bool o2n_option_choice_gone(const O2nGameInfo *gi, const O2nConfig *cfg, const char *name)
+{
+    for (uint32_t i = 0; cfg && i < cfg->option_count; i++) {
+        const char *c = cfg->option_name[i];
+        if (cfg->option_on[i] && o2n_option_same_group(c, name) &&
+            !option_ref(gi, c, strlen(c))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool o2n_option_on(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t k, bool *chosen)
 {
     if (chosen) {
@@ -1785,10 +2130,11 @@ bool o2n_option_on(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t k, bool
     if (o2n_option_group_len(name)) {
         /* A group: the player's choice for any member decides the group (the
            first member chosen on, in game.ini order; none: the game's own
-           code); without one, the member that is on by default. */
-        bool decided = false;
+           code); without one, or with one the game no longer has, the
+           member that is on by default. */
+        bool decided = false, gone = o2n_option_choice_gone(gi, cfg, name);
         int on = -1;
-        for (uint32_t m = 0; m < gi->option_count; m++) {
+        for (uint32_t m = 0; !gone && m < gi->option_count; m++) {
             if (m != k && !o2n_option_same_group(gi->option[m].name, name)) {
                 continue;
             }
@@ -1913,6 +2259,16 @@ bool o2n_scene_interval(const O2nGameInfo *gi)
 {
     for (uint32_t i = 0; i < gi->scene_site_count; i++) {
         if (gi->scene_site[i].mode == O2N_SCENE_INTERVAL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool o2n_scene_limit(const O2nGameInfo *gi)
+{
+    for (uint32_t i = 0; i < gi->scene_site_count; i++) {
+        if (gi->scene_site[i].mode == O2N_SCENE_LIMIT) {
             return true;
         }
     }
@@ -2058,6 +2414,8 @@ int o2n_scene_patches(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoic
                 v = choice->fps;
             } else if (st->mode == O2N_SCENE_INTERVAL) {
                 v = choice->fps ? (60u + choice->fps - 1u) / choice->fps : 1u;
+            } else if (st->mode == O2N_SCENE_LIMIT) {
+                v = choice->fps ? choice->fps : 60u;
             } else {
                 /* Handheld and docked sites both take the picture. */
                 v = st->height ? choice->ph : choice->pw;

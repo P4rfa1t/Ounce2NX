@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -27,7 +28,7 @@ namespace o2n::desk
 namespace color
 {
 NVGcolor window(); // the window behind everything
-NVGcolor panel();  // panels and the sidebar
+NVGcolor panel();  // dialogs
 NVGcolor field();  // text fields, secondary buttons
 NVGcolor hover();  // a hovered row or button
 NVGcolor line();   // borders and dividers
@@ -51,30 +52,33 @@ constexpr float xs = 4, s = 8, m = 12, l = 16, xl = 24, xxl = 32;
 // Type sizes.
 namespace size
 {
-constexpr float caption = 12, body = 14, lead = 16, title = 22;
+constexpr float caption = 12, note = 13, body = 14, lead = 16, pane = 18, title = 22;
 }
-constexpr float RADIUS         = 8; // panels
+constexpr float RADIUS         = 8; // dialogs, a chosen step
 constexpr float CONTROL_RADIUS = 6; // buttons, fields
 // Every button, field and choice control is this tall.
 constexpr float CONTROL_HEIGHT = 34;
-// Every button is this wide (its label centred), so buttons line up in
-// rows and columns; a label that does not fit takes two widths and the gap
-// between them, so it stays on the same grid.
-constexpr float BUTTON_PAD        = gap::m;
-constexpr float BUTTON_WIDTH      = 192;
-constexpr float BUTTON_WIDTH_WIDE = 2 * BUTTON_WIDTH + gap::s;
-// Every choice in a row of options (Segmented) is this wide; a row with a
-// label that does not fit has all its choices one wider size, a button's
-// width. A label too long for that is cut short: a row never leaves the
-// grid.
-constexpr float TAB_WIDTH      = 120;
-constexpr float TAB_WIDTH_WIDE = BUTTON_WIDTH;
-// A text field: one choice wide (a number), or three (an address, a name),
-// so its edges line up with a row of three choices above or below.
-constexpr float FIELD_WIDTH_SMALL = TAB_WIDTH;
-constexpr float FIELD_WIDTH       = 3 * TAB_WIDTH + 2 * gap::s;
-// One line of body text.
+// Every button is this wide (its label centred); a label that does not fit
+// takes two widths and the gap between them.
+constexpr float BUTTON_PAD   = gap::m;
+constexpr float BUTTON_WIDTH = 160;
+constexpr float HEAD_HEIGHT  = 48; // a page header's row
+// The grid of every page: columns of a button's width, gap::s apart,
+// counted from the right edge; what is left beside them holds the labels.
+// A field spans whole columns and a row of options one for each choice, so
+// their edges are those of the buttons above and below.
+constexpr float columns(int n) { return n * BUTTON_WIDTH + (n - 1) * gap::s; }
+constexpr float BUTTON_WIDTH_WIDE = columns(2);
+constexpr float PAGE_WIDTH        = 880; // the labels and four columns
+constexpr float PAGE_WIDTH_SMALL  = 712; // and three, in a small window
+constexpr float LABEL_WIDTH       = PAGE_WIDTH - columns(4);
+// Icons and texts stand on the page's edges: what is drawn behind a row
+// under the pointer reaches this far past them, on both sides.
+constexpr float OUTSET = gap::m;
+// One line of body text, and where a text (it is as tall as its size) stands
+// in it.
 constexpr float LINE_HEIGHT = 20;
+constexpr float LINE_INSET  = (LINE_HEIGHT - size::body) / 2;
 // A tick box (Check): its square, and where its label starts.
 constexpr float CHECK_SIZE   = 18;
 constexpr float CHECK_INDENT = CHECK_SIZE + gap::s + 2;
@@ -88,12 +92,15 @@ void setCloseGuard(std::function<bool()> guard);
 // Closes the window, past the guard.
 void closeWindow();
 // A dialog is open.
-bool dialogOpen();
+bool dialogOpen(); // a question; a menu is none
 // Escape with no dialog open and no field edited (going back a level).
 void setEscapeHandler(std::function<void()> f);
 
 // The focus ring shows only after keyboard navigation (Tab, the arrows).
 bool focusVisible();
+// No control takes a click for a moment: what a second click of a double one
+// would hit on the page the first one opened.
+void holdClicks(double seconds = 0.4);
 // The pointer is over `v`, in the top activity (call it while drawing).
 bool hovered(brls::View* v);
 // Each root view (the window's, a dialog's) calls it first in its draw:
@@ -107,6 +114,20 @@ void drawOverlay(NVGcontext* vg, brls::View* root);
 void setParkingFocus(brls::View* v);
 // Draws the keyboard focus ring around a control.
 void drawFocusRing(NVGcontext* vg, float x, float y, float w, float h, float radius);
+// The same inside a row, for rows that stand close together.
+void drawRowRing(NVGcontext* vg, float x, float y, float w, float h, float radius);
+
+// A column of controls beside the page's own (the sidebar, a game's steps):
+// the up and down arrow keys stay in it.
+class Pane : public brls::Box
+{
+  public:
+    Pane()
+        : Box(brls::Axis::COLUMN)
+    {
+        setAlignItems(brls::AlignItems::STRETCH);
+    }
+};
 
 // A view with a tooltip: the text shows when the pointer rests on it.
 struct Tipped
@@ -134,17 +155,22 @@ class Text : public brls::Label
   public:
     Text(const std::string& value, float size, NVGcolor c, Face face);
     void setFace(Face face);
+    // The same text again does not lay the page out again.
+    void setText(const std::string& value) override;
 };
 
 Text* text(const std::string& value, float size = size::body, NVGcolor c = color::text(),
            Face face = Face::Regular);
+// The width of a line of text, in whole pixels: a text of this width leaves
+// what stands beside it on the grid.
+float textWidth(const std::string& value, float size = size::body);
 Text* pageTitle(const std::string& value); // 22, semibold
 Text* heading(const std::string& value);   // 16, semibold
 Text* body(const std::string& value);      // 14, secondary, wraps
 Text* caption(const std::string& value);   // 12, tertiary
 
 // "~/…/updates/655360/exefs": one line, the home folder as ~, the middle cut
-// to fit; the whole path in a tooltip.
+// to fit; the whole path in a tooltip where that shortened it.
 class PathText : public brls::View, public Tipped
 {
   public:
@@ -171,9 +197,7 @@ constexpr uint32_t WARN  = 0xe002;  // warning
 constexpr uint32_t TODO  = 0xe836;  // radio_button_unchecked
 constexpr uint32_t NEXT  = 0xe837;  // radio_button_checked
 constexpr uint32_t BUSY  = 0xe627;  // sync
-constexpr uint32_t FOLDER = 0xe2c7;
 constexpr uint32_t BACK  = 0xe5c4;  // arrow_back
-constexpr uint32_t CHEVRON = 0xe5cc; // chevron_right
 constexpr uint32_t EXPAND = 0xe5cf;  // expand_more
 constexpr uint32_t COLLAPSE = 0xe5ce; // expand_less
 constexpr uint32_t GAMES = 0xe338;  // videogame_asset
@@ -181,10 +205,13 @@ constexpr uint32_t SETUP = 0xe869;  // build
 constexpr uint32_t CONSOLE = 0xe1e0; // usb
 constexpr uint32_t ACTIVITY = 0xe896; // list
 constexpr uint32_t SETTINGS = 0xe8b8; // settings
-constexpr uint32_t DOWNLOAD = 0xf090; // download
+constexpr uint32_t DOWNLOAD = 0xe2c4; // file_download (the font has no 0xf090)
 constexpr uint32_t TICK = 0xe5ca;    // check
 constexpr uint32_t BANG = 0xe645;    // priority_high
 constexpr uint32_t REFRESH = 0xe5d5; // refresh
+constexpr uint32_t MORE = 0xe5d4;    // more_vert
+constexpr uint32_t CLOSE = 0xe5cd;   // close
+constexpr uint32_t OPEN  = 0xe89e;   // open_in_new
 } // namespace glyph
 
 class Icon : public brls::View, public Tipped
@@ -213,7 +240,6 @@ class Pressable : public brls::Box, public Tipped
     void setOnClick(std::function<void()> f) { onClick = std::move(f); }
     virtual void setEnabled(bool on);
     bool isEnabled() const { return enabled; }
-    bool isPressed() const { return pressed; }
     void click();
     // Ignores clicks for a moment: a button that just took another's place
     // (Stop where Start was) does not catch the second click of a double
@@ -262,25 +288,68 @@ class Button : public Pressable
     bool fixed    = true; // false in a Segmented: the row sets the width
 };
 
-// A row of buttons, gap::s apart, wrapping onto more lines in a narrow
-// window. It keeps the height of `cells` buttons laid out at its width, so
-// a button appearing or hiding never changes the lines below.
-class ButtonRow : public brls::Box
+Button* button(const std::string& label, Kind kind, std::function<void()> onClick);
+// Disables (or enables) a button; null is allowed.
+void enable(Pressable* b, bool on);
+// Shown, or gone with its room; null does nothing.
+void showIf(brls::View* v, bool on);
+
+// A square button with a glyph instead of a label; its tooltip names it.
+// Its glyph is this far inside it: moved out by as much, the glyph stands on
+// the page's edge.
+constexpr float ICON_INSET = (CONTROL_HEIGHT - 20) / 2;
+class IconButton : public Pressable
 {
   public:
-    explicit ButtonRow(int cells = 0);
-    void add(brls::View* b);
+    IconButton(uint32_t glyph, const std::string& tip, std::function<void()> onClick);
+    void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
+              brls::FrameContext* ctx) override;
+};
+
+struct MenuItem
+{
+    std::string label;
+    std::function<void()> act;
+    bool enabled = true;
+    bool danger  = false;
+    bool checked = false; // the chosen one of a Select
+};
+// A menu at `anchor`: under it, above it where the window ends, their right
+// edges in line (or the menu's `inset` further in). A click beside it and
+// Escape close it.
+void openMenu(brls::View* anchor, const std::vector<MenuItem>& items, float width = 0,
+              float inset = 0);
+
+// One choice of several with long names: shows the chosen one, a press
+// opens the others.
+class Select : public Pressable
+{
+  public:
+    Select(const std::vector<std::string>& labels, int chosen, std::function<void(int)> onChange);
+    void setChosen(int i);
     void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
               brls::FrameContext* ctx) override;
 
   private:
-    int cells;
-    float laidFor = -1;
-    void reserve(float width);
+    std::vector<std::string> labels;
+    int chosen;
+    std::function<void(int)> onChange;
+    std::shared_ptr<int> self = std::make_shared<int>(0); // gone with it
+    Text* shown;
 };
-Button* button(const std::string& label, Kind kind, std::function<void()> onClick);
-// Disables (or enables) a button; null is allowed.
-void enable(Button* b, bool on);
+
+// On or off. A click, Enter or Space turns it over.
+class Toggle : public Pressable
+{
+  public:
+    Toggle(bool on, std::function<void(bool)> onChange = {});
+    void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
+              brls::FrameContext* ctx) override;
+
+  private:
+    bool on;
+    std::function<void(bool)> onChange;
+};
 
 // A choice that is on or off: a box with a tick, then its label. A click,
 // Enter or Space turns it over.
@@ -302,9 +371,14 @@ class Check : public Pressable
 class Row : public Pressable
 {
   public:
-    explicit Row(std::function<void()> onClick);
+    // outset: how far the background reaches past the row (OUTSET on a
+    // page).
+    explicit Row(std::function<void()> onClick, float outset = 0);
     void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
               brls::FrameContext* ctx) override;
+
+  private:
+    float outset;
 };
 
 // A line of text edited in place: click it (or Enter on it) and type. Enter
@@ -357,34 +431,12 @@ PathField pathField(const std::string& placeholder,
                     std::function<void(std::function<void(const std::string&)>)> pick,
                     std::function<void(const std::string&)> commit);
 
-class ProgressBar : public brls::View
-{
-  public:
-    ProgressBar();
-    // 0..1; below 0 for a step of unknown length.
-    void setFraction(float f);
-    void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
-              brls::FrameContext* ctx) override;
-
-  private:
-    float fraction = 0;
-};
-
-// How a Segmented lays out its choices.
-enum class Layout
-{
-    Row,     // side by side
-    Stacked, // one under the other, as wide as two buttons
-};
-
-// Choices of which one is chosen. In a row, every choice is TAB_WIDTH or
-// TAB_WIDTH_WIDE, and the row spans whole columns of that width (gap::s
-// apart), so it lines up with the controls above and below.
+// Choices side by side, one of them chosen: a column of the grid for each.
 class Segmented : public brls::Box
 {
   public:
     Segmented(const std::vector<std::string>& labels, int chosen,
-              std::function<void(int)> onChange, Layout layout = Layout::Row);
+              std::function<void(int)> onChange);
     void setChosen(int i);
     void setEnabled(bool on);
     void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
@@ -401,19 +453,79 @@ class Segmented : public brls::Box
 brls::Box* vbox();
 brls::Box* hbox(); // items centred vertically
 brls::View* spacer(); // takes the free room in a row or column
-brls::Box* panel(); // a raised area with padding
-brls::View* divider();
+
+// Rows, a hairline over each one that shows. The first line can show how far
+// a job is.
+class List : public brls::Box
+{
+  public:
+    List();
+    // on: the first line is a bar, `fraction` of it filled (below 0: a step
+    // of unknown length).
+    void setProgress(bool on, float fraction = 0);
+    void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
+              brls::FrameContext* ctx) override;
+
+  private:
+    bool progress  = false;
+    float fraction = 0;
+};
+
+// A path that opens where it leads.
+class PathLink : public Pressable
+{
+  public:
+    explicit PathLink(std::function<void(const std::string&)> open);
+    void setPath(const std::string& path);
+    void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
+              brls::FrameContext* ctx) override;
+
+  private:
+    std::string path;
+    PathText* shown;
+    Icon* icon;
+};
+
+// A row of a List on the page's grid: the title in the label column, then
+// its value (a field, a path, a text), then the controls in the last
+// columns.
+class ListRow : public brls::Box
+{
+  public:
+    // label: the label column's width; 0: the title takes all of the room
+    // the controls leave.
+    explicit ListRow(const std::string& title, float label = LABEL_WIDTH);
+    ListRow* add(brls::View* control);
+    ListRow* fill(brls::View* value);
+    // A text as the value, or under it.
+    void setNote(const std::string& text, NVGcolor c = color::text2());
+    // A path as the value; a click calls `open`.
+    void setPath(const std::string& path, std::function<void(const std::string&)> open);
+    void setMark(uint32_t glyph, NVGcolor c);
+    Text* title;
+
+  private:
+    void place();
+    float label;
+    brls::Box* name;
+    brls::Box* value;
+    brls::Box* controls = nullptr;
+    Text* note     = nullptr;
+    bool noteUnder = false; // under a value, else on the title's line
+    PathLink* path = nullptr;
+    Icon* mark     = nullptr;
+};
+// The heading over a List.
+Text* groupTitle(const std::string& value, bool first = false);
 // Adds `v` to `box` after a gap (none before the first child).
 void add(brls::Box* box, brls::View* v, float before = 0);
 // Removes a box's children; the focus moves to `keep` first if it is
 // inside (null: to the parking view, setParkingFocus).
 void clear(brls::Box* box, brls::View* keep = nullptr);
-
-// How wide a page's content gets at most, its header too: a step's icon,
-// buttons and states stay near their text. A wider window gets margins, the
-// same on both sides (the content stays centred), so the header's title and
-// actions stay in the same place on every page.
-constexpr float PAGE_MAX_WIDTH = 880;
+// Adds a page that was filled before it stood in the window. Its texts are
+// measured again there: the layout keeps their sizes from before, when the
+// page had no width yet, and would show them cut off.
+void addPage(brls::Box* box, brls::View* page);
 
 // A page: a header that stays (title, actions) above the part that
 // scrolls. Both keep the same left edge and width on every page.
@@ -427,12 +539,23 @@ struct Page
 // stickToEnd: opens at the end and follows what is added there (a log).
 Page page(bool stickToEnd = false);
 
+// A game's icon: a plain tile with a symbol, and the picture over it, hidden
+// until there is one.
+struct GameIcon
+{
+    brls::Box* tile;
+    brls::Image* picture;
+};
+GameIcon gameIcon();
+
 // The header's line: an optional back button, the title, the actions at
-// the right; with a meta line under it, that line keeps its height from
-// the start (it fills when the page's data comes).
+// the right; with a meta line under the title and a picture beside both,
+// these keep their room from the start (they fill when the page's data
+// comes).
 struct PageHead
 {
     brls::View* back;   // null without one
+    brls::Image* icon;  // null without a meta line
     Text* title;
     brls::Box* actions; // add buttons here, left to right
     Text* meta;         // null without one
@@ -440,43 +563,21 @@ struct PageHead
 PageHead pageHead(brls::Box* header, const std::string& title, bool withMeta = false,
                   std::function<void()> back = {}, const std::string& backTip = "");
 
-// Views on top of each other, one shown at a time. The box is as tall as
-// the first one (add the tallest first), so switching between them never
-// moves what is around it. The hidden ones take no clicks and no keyboard
-// focus.
-class Stack : public brls::Box
-{
-  public:
-    Stack();
-    void addPage(brls::View* v);
-    void showPage(size_t i);
-
-  private:
-    std::vector<brls::View*> pages;
-};
-
-// One line (or `lines` lines) that says how something went: a note in a
-// colour, or a progress bar with its text. It keeps its height while
-// empty, so nothing below it moves when it fills. A text too long ends in
-// "…" and shows whole in a tooltip.
+// One line that says how something stands. It keeps its height whatever it
+// says, so nothing below it moves. A text too long ends in "…" and shows
+// whole in a tooltip.
 class StatusLine : public brls::View, public Tipped
 {
   public:
-    explicit StatusLine(int lines = 1);
-    void clear();
+    explicit StatusLine(bool right = false); // right: the text ends at its edge
     void setText(const std::string& text, NVGcolor c);
-    // fraction 0..1, below 0 for a step of unknown length.
-    void setProgress(float fraction, const std::string& text);
-    bool isEmpty() const { return value.empty() && !progress; }
     void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
               brls::FrameContext* ctx) override;
 
   private:
-    int lines;
+    bool right;
     std::string value;
     NVGcolor textColor{};
-    bool progress  = false;
-    float fraction = 0;
 };
 
 // --- dialogs ----------------------------------------------------------------------

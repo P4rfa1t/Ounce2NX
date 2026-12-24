@@ -93,6 +93,16 @@
         {"module": "neg_add"},
         {"module": "branch_to_start"}
       ]
+    },
+    {
+      "id": "5eeb1dc744e109c9",
+      "what": "faster code for every shader: instructions in an order that leaves fewer waits, barriers handed out over the whole function, shorter stalls after plain arithmetic, registers of one instruction in different banks, choices between two values without a branch, byte loads, large immediates in the shader's constant buffer; and the cache instruction after a compare-and-swap keeps its address until it is read (docs/building.md)",
+      "rule": [{"glsl": "main"}]
+    },
+    {
+      "id": "13b20c7d8c849f8f",
+      "what": "compiles faster and in less memory: which values are needed where as sets of bits, the interference graph as lists of numbers, lookups in place of searches, and no more GLSL passes once a round of them changed nothing. The modules are the same (6461 shaders of three games)",
+      "rule": []
     }
   ]
 }

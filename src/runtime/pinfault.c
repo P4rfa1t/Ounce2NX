@@ -35,21 +35,53 @@ static Thread g_helpers[O2N_PIN_HELPERS];
 static uint64_t g_rep_far;
 static uint32_t g_rep_run;
 #define PIN_REPEAT_MAX 500u
-#define PIN_WAIT_NS 3000000000ull   /* longer than a map's 2 s of memory waits */
+#define PIN_WAIT_NS 3000000000ull   /* longer than one visit's waits for memory */
 #define PIN_REPORT_NS 1000000000ull /* for the report's line to reach the card */
 
-/* c->map with the entry's waits for memory: a reclaim pass asked for, up
-   to 5 ms, up to O2N_COMMIT_OOM_TRIES timed-out waits (o2n/commit.h).
-   O2N_COMMIT_RC_AGAIN (RAM compression has the chunk now, nothing mapped)
-   is no failure: the caller retries. */
+/* The supervisor makes the memory a map waits for, and it cannot run on a
+   core with a pinned thread: it goes to this helper's core, which has none.
+   It takes its own cores back itself (o2n_pin_supervisor_home). */
+static uint32_t g_waiting; /* a map of a helper waits for memory now */
+static uint32_t g_moved;   /* the supervisor is away */
+
+static void supervisor_here(void)
+{
+    const u32 core = svcGetCurrentProcessorNumber();
+    __atomic_store_n(&g_moved, 1, __ATOMIC_RELEASE);
+    svcSetThreadCoreMask(envGetMainThreadHandle(), (s32)core, 1u << core);
+}
+
+bool o2n_pin_supervisor_home(void)
+{
+    return !__atomic_load_n(&g_waiting, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&g_moved, __ATOMIC_ACQUIRE) &&
+           __atomic_exchange_n(&g_moved, 0, __ATOMIC_ACQ_REL);
+}
+
+/* c->map with the entry's waits for memory (o2n_commit_entry_wait).
+   O2N_COMMIT_RC_AGAIN is no failure, the caller retries: RAM compression has
+   the chunk now, or the visit's waits are over; nothing is mapped. */
 static uint32_t map_wait(O2nCommit *c, uint64_t chunk, uint64_t size)
 {
-    uint32_t rc, tries = 0;
-    while ((rc = c->map(chunk, size)) && o2n_commit_rc_waits(rc) &&
-           tries < O2N_COMMIT_OOM_TRIES) {
-        tries += o2n_commit_oom_wait(c);
+    uint32_t rc, visit = 0;
+    while ((rc = c->map(chunk, size)) && o2n_commit_rc_waits(rc)) {
+        /* Each time: a background pass puts the supervisor's cores back as
+           it found them when it ends. */
+        __atomic_store_n(&g_waiting, 1, __ATOMIC_RELEASE);
+        supervisor_here();
+        O2nOomNext next = o2n_commit_entry_wait(c, &visit);
+        if (next == O2N_OOM_LEAVE) {
+            rc = O2N_COMMIT_RC_AGAIN;
+            break;
+        }
+        if (next == O2N_OOM_SPENT) {
+            break;
+        }
     }
-    if (rc && rc != O2N_COMMIT_RC_AGAIN) {
+    __atomic_store_n(&g_waiting, 0, __ATOMIC_RELEASE);
+    if (!rc) {
+        o2n_commit_entry_mapped(c);
+    } else if (rc != O2N_COMMIT_RC_AGAIN) {
         o2n_commit_note_fail(c, chunk, rc);
     }
     return rc;

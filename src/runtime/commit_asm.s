@@ -45,7 +45,15 @@
  * runtime's locks.
  */
 
+/* O2nZramOut (o2n/zram.h; offsets asserted there). */
+#define ZO_RC    0x04
+#define ZO_IDX   0x08
+#define ZO_STACK 0x10
+#define ZO_FRAME 0x20
+#define ZO_SIZE  0xa0
+
 #define F_LR  0x48
+#define F_SP  0x50
 #define F_PC  0x58
 #define F_ESR 0x6c
 #define F_FAR 0x70
@@ -70,7 +78,15 @@
 #define C_OOM_GEN    0x864
 #define C_OOM_WAITS  0x868
 #define C_ZREC       0x870
+#define C_OOM_EMPTY  0x878
+#define C_OOM_LIVE   0x87c
+#define C_OOM_RUN    0x880
+#define C_OOM_EMPTY0 0x884
+#define C_OOM_LEFT   0x888
 #define OOM_TRIES    400             /* O2N_COMMIT_OOM_TRIES */
+#define OOM_EMPTY    2               /* O2N_COMMIT_OOM_EMPTY */
+#define OOM_MAX      4000            /* O2N_COMMIT_OOM_MAX */
+#define OOM_VISIT    20              /* O2N_COMMIT_OOM_VISIT */
 #define RC_NOMEM     0xd001          /* O2N_COMMIT_RC_NOMEM; RC_LIMIT is 0x10801 */
 #define RC_AGAIN     0x3ff           /* O2N_COMMIT_RC_AGAIN */
 #define REPEAT_FAST  8               /* resumed at once */
@@ -91,19 +107,58 @@
     add     \reg, \reg, :lo12:g_o2n_commit
     .endm
 
+    /* A map failed for want of memory: whether this thread waits once more
+       (o2n/commit.h O2N_COMMIT_OOM_TRIES). To \out when the entry's waits are
+       spent; to \leave after OOM_VISIT waits since the thread came in (counted
+       at [sp + \visit]), so that other threads' faults get in. Else it counts
+       the wait and asks for a reclaim pass; oom_wait must follow. x4 the
+       state, w0 (the map's result) kept; clobbers x5..x7. */
+    .macro oom_more visit, out, leave
+    ldr     w5, [x4, #C_OOM_RUN]
+    ldr     w6, [x4, #C_OOM_EMPTY]
+    cbnz    w5, .Lmore_run\@
+    str     w6, [x4, #C_OOM_EMPTY0] /* the first wait since a map went through */
+.Lmore_run\@:
+    cmp     w5, #OOM_MAX
+    b.hs    \out
+    cmp     w5, #OOM_TRIES
+    b.lo    .Lmore_go\@
+    dmb     ishld                   /* oom_live is not older than oom_empty here */
+    ldr     w7, [x4, #C_OOM_LIVE]
+    sub     w7, w6, w7              /* passes in a row that found nothing; under 0: one gave now */
+    cmp     w7, #OOM_EMPTY
+    b.lt    .Lmore_go\@
+    ldr     w7, [x4, #C_OOM_EMPTY0]
+    sub     w7, w6, w7              /* and those since the first wait */
+    cmp     w7, #OOM_EMPTY
+    b.hs    \out
+.Lmore_go\@:
+    ldr     x6, [sp, #\visit]
+    cmp     x6, #OOM_VISIT
+    b.lo    .Lmore_wait\@
+    add     x5, x4, #C_OOM_LEFT
+    atomic_inc x5
+    b       \leave
+.Lmore_wait\@:
+    add     x6, x6, #1
+    str     x6, [sp, #\visit]
+    mov     w6, #1
+    str     w6, [x4, #C_OOM_WANT]
+    add     x5, x4, #C_OOM_WAITS
+    atomic_inc x5
+    .endm
+
     /* Wait up to 5 ms for memory: WaitForAddress on oom_gen while it holds
        its value now; with memory_wait_wake on, a reclaim that gives memory
        back raises it and wakes the thread (o2n/commit.h). A wait that ends
        so (success, or InvalidState: oom_gen moved before the wait) does not
-       count as a try (the count at [sp + tries], already raised for this
-       one) and counts in g_o2n_oom_woken: the thread may find the memory
-       taken by another, and the tries must still add up to 2 s before the
-       crash path. Any other result counts, so the thread never loops
-       without a wait. With memory_wait_wake on it first signals oom_want,
-       which the caller set, to wake the supervisor (boot.c supervise). x4
-       the state (loaded again after the signal); clobbers x0..x3, x5..x7
-       and, across the SVCs, x8..x17. */
-    .macro oom_wait tries
+       count in the run (oom_run) but in g_o2n_oom_woken: the thread may find
+       the memory taken by another, and the run must still add up to 2 s
+       before the crash path. Any other result counts, so the thread never
+       loops without a wait. It first signals oom_want, which oom_more set,
+       to wake the supervisor (boot.c supervise). x4 the state, loaded again
+       at the end; clobbers x0..x3, x5..x7 and, across the SVCs, x8..x17. */
+    .macro oom_wait
     dmb     ish                     /* oom_waits counted before oom_gen is read (o2n_commit_oom_freed) */
     /* oom_gen before the signal: the supervisor, woken on this core at a
        higher priority, may give memory back before this thread waits. One
@@ -111,16 +166,12 @@
     ldr     w2, [x4, #C_OOM_GEN]
     adrp    x5, g_o2n_oom_gen_seen
     str     w2, [x5, :lo12:g_o2n_oom_gen_seen]
-    adrp    x5, g_o2n_oom_wake
-    ldrb    w5, [x5, :lo12:g_o2n_oom_wake]
-    cbz     w5, .Loom_nosig\@
     add     x0, x4, #C_OOM_WANT
     mov     w1, #0                  /* SignalType_Signal */
     mov     w2, #0
     mov     w3, #1                  /* the supervisor (boot.c supervise sleeps on oom_want) */
     svc     #0x35                   /* SignalToAddress: x1..x17 lost */
     load_state x4
-.Loom_nosig\@:
     add     x0, x4, #C_OOM_GEN
     mov     w1, #2                  /* ArbitrationType_WaitIfEqual */
     adrp    x5, g_o2n_oom_gen_seen
@@ -128,14 +179,16 @@
     movz    x3, #0x4b40
     movk    x3, #0x4c, lsl #16      /* 5000000 ns */
     svc     #0x34                   /* WaitForAddress: clears x8..x17 */
+    load_state x4
     cbz     w0, .Loom_woken\@
     mov     w6, #0xfa01             /* InvalidState */
     cmp     w0, w6
-    b.ne    .Loom_timed\@
+    b.eq    .Loom_woken\@
+    ldr     w6, [x4, #C_OOM_RUN]
+    add     w6, w6, #1
+    str     w6, [x4, #C_OOM_RUN]
+    b       .Loom_timed\@
 .Loom_woken\@:
-    ldr     x6, [sp, #\tries]
-    sub     x6, x6, #1
-    str     x6, [sp, #\tries]
     adrp    x5, g_o2n_oom_woken
     add     x5, x5, :lo12:g_o2n_oom_woken
     atomic_inc x5
@@ -222,7 +275,11 @@ __wrap___libnx_exception_entry:
     mov     w0, #0
     svc     #0x28                   /* ReturnFromException(0) */
     brk     #0
-2:  mrs     x5, tpidrro_el0
+2:  adrp    x7, o2n_zram_out_back
+    add     x7, x7, :lo12:o2n_zram_out_back
+    cmp     x5, x7
+    b.eq    85f                     /* a restore outside this entry is done */
+    mrs     x5, tpidrro_el0
     ldrh    w5, [x5, #0x100]        /* the SDK's disable counter (o2n/pinfault.h) */
     cbnz    w5, 80f
     and     w3, w2, #0x3c           /* DFSC[5:2] == 0b0001: translation fault, any level */
@@ -285,7 +342,42 @@ __wrap___libnx_exception_entry:
     cbz     x5, 12f
     ldr     w6, [x5, x8, lsl #2]
     cbz     w6, 12f
-    cmn     w6, #1
+    /* Outside the entry, where other threads' restores run beside it
+       (o2n/zram.h O2nZramOut): the frame is kept in a free slot, and the
+       thread resumes in o2n_zram_out on the slot's stack. One thread at a
+       time is in here, so taking a slot needs no exclusive access. A chunk on
+       probation is shown again in here: that takes no longer. */
+    cmn     w6, #2                  /* O2N_ZREC_PROBE */
+    b.eq    14f
+    adrp    x5, g_o2n_zout_n
+    ldr     w7, [x5, :lo12:g_o2n_zout_n]
+    adrp    x5, g_o2n_zout
+    add     x5, x5, :lo12:g_o2n_zout
+13: cbz     w7, 14f                 /* off, or no slot is free: in here */
+    ldar    w3, [x5]
+    cbz     w3, 15f
+    add     x5, x5, #ZO_SIZE
+    sub     w7, w7, #1
+    b       13b
+15: mov     w3, #1
+    str     w3, [x5]
+    str     x8, [x5, #ZO_IDX]
+    .irp o, 0x00,0x10,0x20,0x30,0x40,0x50,0x60
+    ldp     x2, x3, [x1, #\o]
+    stp     x2, x3, [x5, #(ZO_FRAME + \o)]
+    .endr
+    ldr     x2, [x1, #0x70]
+    str     x2, [x5, #(ZO_FRAME + 0x70)]
+    str     x5, [x1, #0x00]         /* x0 */
+    ldr     x2, [x5, #ZO_STACK]
+    str     x2, [x1, #F_SP]
+    adrp    x2, o2n_zram_out
+    add     x2, x2, :lo12:o2n_zram_out
+    str     x2, [x1, #F_PC]
+    mov     w0, #0
+    svc     #0x28                   /* ReturnFromException(0): to o2n_zram_out */
+    brk     #0
+14: cmn     w6, #1
     b.eq    4f
     adrp    x5, o2n_zsave
     add     x5, x5, :lo12:o2n_zsave
@@ -372,7 +464,7 @@ __wrap___libnx_exception_entry:
     mov     x5, #1
     lsl     x5, x5, x7              /* chunk size */
     sub     sp, sp, #0x80           /* x0 (the exception type, for the crash path), x1, x2,
-                                       x9..x17, the chunk, its size, failed maps so far */
+                                       x9..x17, the chunk, its size, waits of this visit */
     stp     x0, x1, [sp, #0x00]
     stp     x2, x9, [sp, #0x10]
     stp     x10, x11, [sp, #0x20]
@@ -380,36 +472,31 @@ __wrap___libnx_exception_entry:
     stp     x14, x15, [sp, #0x40]
     stp     x16, x17, [sp, #0x50]
     stp     x6, x5, [sp, #0x60]
-    str     xzr, [sp, #0x70]
+    str     xzr, [sp, #0x70]        /* waits of this visit */
 17: ldp     x0, x1, [sp, #0x60]
     heap_map_svc                    /* MapPhysicalMemory(chunk, size), or the alias */
-    cbz     w0, 19f
+    load_state x4
+    cbnz    w0, 38f
+    str     wzr, [x4, #C_OOM_RUN]
+    b       19f
     /* Out of memory (as at 30 below; a page given back by a reclaim and
        written again lands here): ask for a reclaim pass, wait up to 5 ms
-       (oom_wait) and map again, up to OOM_TRIES timed-out waits. Then record
+       (oom_wait) and map again, for as long as oom_more says. Then record
        it and go to the crash path at once (the repeats below would wait
        again for every retry). */
-    mov     w6, #0x0801
+38: mov     w6, #0x0801
     movk    w6, #0x1, lsl #16       /* RC_LIMIT */
     cmp     w0, w6
     b.eq    18f
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    19f
-18: ldr     x6, [sp, #0x70]
-    cmp     x6, #OOM_TRIES
-    b.hs    34f
-    add     x6, x6, #1
-    str     x6, [sp, #0x70]
-    load_state x4
-    mov     w6, #1
-    str     w6, [x4, #C_OOM_WANT]
-    add     x5, x4, #C_OOM_WAITS
-    atomic_inc x5
-    oom_wait 0x70
+18: oom_more 0x70, 34f, 39f
+    oom_wait
     b       17b
-34: load_state x4
-    ldr     w6, [x4, #C_FAIL_RC]
+39: mov     w6, #2                  /* restored below, then resumed: the fault comes again */
+    b       36f
+34: ldr     w6, [x4, #C_FAIL_RC]
     cbnz    w6, 35f
     str     w0, [x4, #C_FAIL_RC]
     ldr     x6, [sp, #0x60]
@@ -427,7 +514,9 @@ __wrap___libnx_exception_entry:
     ldp     x14, x15, [sp, #0x40]
     ldp     x16, x17, [sp, #0x50]
     add     sp, sp, #0x80
-    cbnz    w6, 90f
+    cmp     w6, #1
+    b.eq    90f
+    b.hi    7f
     load_state x4
 
 4:  ldr     x5, [x4, #C_REP_FAR]
@@ -480,7 +569,7 @@ __wrap___libnx_exception_entry:
     stp     x9, x10, [sp, #0x30]
     stp     x11, x12, [sp, #0x40]
     stp     x13, x14, [sp, #0x50]
-    stp     x15, xzr, [sp, #0x60]   /* 0x68: failed maps of this fault so far */
+    stp     x15, xzr, [sp, #0x60]   /* 0x68: waits of this visit */
     mov     x0, x2
     mov     x1, x3
 16:
@@ -492,6 +581,7 @@ __wrap___libnx_exception_entry:
     ldp     x2, x8, [sp, #0x20]
     load_state x4
     cbnz    w0, 30f
+    str     wzr, [x4, #C_OOM_RUN]
 
     /* Mark it: bitmap[idx / 64] |= 1 << (idx % 64). */
     ldr     x5, [x4, #C_BITMAP]
@@ -560,12 +650,13 @@ __wrap___libnx_exception_entry:
 
     /* The map failed (w0). Out of memory (LimitReached or OutOfMemory, see
        o2n_commit_rc_waits): ask the supervisor for a reclaim pass
-       (oom_want), wait up to 5 ms (oom_wait) and try again, up to OOM_TRIES
-       timed-out waits (2 s).
-       Other faulting threads wait to enter meanwhile; the supervisor's
-       prescan reads only what QueryMemory shows readable, so it never
-       waits here (reclaim.c). Then, or for any other result, record it and
-       let the crash path report it. */
+       (oom_want), wait up to 5 ms (oom_wait) and try again, for as long as
+       oom_more says (2 s at least, 20 s at most). Other faulting threads
+       wait to enter meanwhile, so after OOM_VISIT waits this one resumes
+       with nothing mapped, and its fault comes again behind one of theirs
+       (the kernel lets the one of the highest priority in). When the waits
+       are spent, or for any other result, record it and let the crash path
+       report it. */
 30: cmp     w0, #RC_AGAIN
     b.ne    37f
     /* RAM compression has the chunk now (o2n_commit_map_owned): it was
@@ -583,18 +674,9 @@ __wrap___libnx_exception_entry:
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    33f
-32: ldr     x6, [sp, #0x68]
-    cmp     x6, #OOM_TRIES
-    b.hs    33f
-    add     x6, x6, #1
-    str     x6, [sp, #0x68]
-    mov     w6, #1
-    str     w6, [x4, #C_OOM_WANT]
-    add     x5, x4, #C_OOM_WAITS
-    atomic_inc x5
-    oom_wait 0x68
+32: oom_more 0x68, 33f, 20b         /* 20: resumed */
+    oom_wait
     ldp     x2, x8, [sp, #0x20]
-    load_state x4
     ldr     w7, [x4, #C_SHIFT]
     mov     x1, #1
     lsl     x1, x1, x7              /* chunk size */
@@ -613,13 +695,14 @@ __wrap___libnx_exception_entry:
     /* Not lazy memory's. A fault in the range the give-back covers
        (o2n/giveback.h): a translation fault in a chunk given back maps it
        again (64 KiB), clears its bit and resumes; out of memory, it asks for
-       a reclaim pass and waits up to 5 ms between maps (oom_wait), up to
-       OOM_TRIES timed-out waits.
-       With `own` set, a permission fault there and a translation fault in a
-       chunk whose bit is clear go to the repeats above (x4 the lazy state,
-       x2 the address), which resume until the access goes through and give
-       up to the crash path after about half a second. Anything else goes to
-       the crash path, with x0, x1, x9..x30 and sp as the kernel left them. */
+       a reclaim pass and waits up to 5 ms between maps, as a new chunk does.
+       A translation fault in a chunk whose bit is clear (another thread, the
+       graphics service or the gate mapped it while this one waited to enter)
+       and, with `own` set, a permission fault there go to the repeats above
+       (x4 the lazy state, x2 the address), which resume until the access
+       goes through and give up to the crash path after about half a second.
+       Anything else goes to the crash path, with x0, x1, x9..x30 and sp as
+       the kernel left them. */
 90: cbz     x1, 99f
     ldr     w2, [x1, #F_ESR]
     lsr     w3, w2, #26
@@ -649,9 +732,8 @@ __wrap___libnx_exception_entry:
     ldr     x6, [x5, x6, lsl #3]
     lsr     x6, x6, x8
     tbnz    x6, #0, 92f
-    ldr     w6, [x4, #GB_OWN]       /* bit clear: mapped again meanwhile, or a fault of its own */
-    cbz     w6, 99f
-    load_state x4
+    load_state x4                   /* bit clear: mapped again meanwhile, or a fault of its own */
+    str     wzr, [x4, #C_OOM_RUN]   /* a wait for this chunk is over */
     b       4b
 92: and     x2, x2, #0xffffffffffff0000
     sub     sp, sp, #0x70           /* x0, x1, x9..x17, the chunk index, the chunk, waits */
@@ -661,30 +743,25 @@ __wrap___libnx_exception_entry:
     stp     x13, x14, [sp, #0x30]
     stp     x15, x16, [sp, #0x40]
     stp     x17, x8, [sp, #0x50]
-    stp     x2, xzr, [sp, #0x60]
+    stp     x2, xzr, [sp, #0x60]    /* 0x68: waits of this visit */
 93: ldr     x0, [sp, #0x60]
     mov     x1, #0x10000
     svc     #0x2C                   /* MapPhysicalMemory(chunk, 64 KiB): clears x8..x17 */
-    cbz     w0, 95f
-    mov     w6, #0x0801
+    load_state x4
+    cbnz    w0, 89f
+    str     wzr, [x4, #C_OOM_RUN]
+    b       95f
+89: mov     w6, #0x0801
     movk    w6, #0x1, lsl #16       /* RC_LIMIT */
     cmp     w0, w6
     b.eq    94f
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    95f
-94: ldr     x6, [sp, #0x68]
-    cmp     x6, #OOM_TRIES
-    b.hs    95f
-    add     x6, x6, #1
-    str     x6, [sp, #0x68]
-    load_state x4
-    mov     w6, #1
-    str     w6, [x4, #C_OOM_WANT]
-    add     x5, x4, #C_OOM_WAITS
-    atomic_inc x5
-    oom_wait 0x68
+94: oom_more 0x68, 95f, 88f
+    oom_wait
     b       93b
+88: mov     w0, #-1                 /* resumed below with nothing mapped */
 95: mov     w6, w0
     ldp     x9, x10, [sp, #0x10]    /* the SVC return cleared x8..x17 */
     ldp     x11, x12, [sp, #0x20]
@@ -693,6 +770,8 @@ __wrap___libnx_exception_entry:
     ldp     x17, x8, [sp, #0x50]
     ldp     x0, x1, [sp, #0x00]
     add     sp, sp, #0x70
+    cmn     w6, #1
+    b.eq    43f
     cbnz    w6, 99f
     adrp    x4, g_o2n_gb
     add     x4, x4, :lo12:g_o2n_gb
@@ -754,6 +833,24 @@ __wrap___libnx_exception_entry:
     svc     #0x28                   /* ReturnFromException(0): allowed while pinned */
     brk     #0
 
+    /* o2n_zram_out is done: x0 of the frame is its slot. The thread gets the
+       frame of its own fault back and touches the chunk again; a chunk that
+       could not be brought back goes to the crash path with that frame. */
+85: ldr     x5, [x1, #0x00]
+    .irp o, 0x00,0x10,0x20,0x30,0x40,0x50,0x60
+    ldp     x2, x3, [x5, #(ZO_FRAME + \o)]
+    stp     x2, x3, [x1, #\o]
+    .endr
+    ldr     x2, [x5, #(ZO_FRAME + 0x70)]
+    str     x2, [x1, #0x70]
+    ldr     x30, [x5, #(ZO_FRAME + F_LR)]
+    ldr     w8, [x5, #ZO_RC]
+    stlr    wzr, [x5]               /* the slot is free */
+    cbnz    w8, 99f
+    mov     w0, #0
+    svc     #0x28                   /* ReturnFromException(0): resume */
+    brk     #0
+
     /* The crash path. libnx's entry leaves the user exception
        (svcReturnFromException) before its handler runs, and the handler
        runs on one exception stack with one register dump for every thread,
@@ -794,6 +891,48 @@ __wrap___libnx_exception_entry:
     cbnz    w5, 98b
 96: b       __real___libnx_exception_entry
     .size   __wrap___libnx_exception_entry, . - __wrap___libnx_exception_entry
+
+    /* A restore outside the exception entry: x0 the slot, sp its stack. Every
+       register the C code may change is kept here, x0..x8, x30, sp and pstate
+       in the slot's frame. No register is free to jump back to the game with
+       all of them restored, so the thread reads address 0, which is never
+       mapped, and the entry above puts the frame back (label 85). */
+    .global o2n_zram_out
+    .type   o2n_zram_out, %function
+    .balign 4
+o2n_zram_out:
+    sub     sp, sp, #0x270
+    stp     x9, x10, [sp, #0x00]
+    stp     x11, x12, [sp, #0x10]
+    stp     x13, x14, [sp, #0x20]
+    stp     x15, x16, [sp, #0x30]
+    stp     x17, x18, [sp, #0x40]
+    mrs     x9, fpsr
+    mrs     x10, fpcr
+    stp     x9, x10, [sp, #0x50]
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str     q\n, [sp, #(0x60 + \n * 16)]
+    .endr
+    str     x0, [sp, #0x260]
+    bl      o2n_zram_outside
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    ldr     q\n, [sp, #(0x60 + \n * 16)]
+    .endr
+    ldp     x9, x10, [sp, #0x50]
+    msr     fpsr, x9
+    msr     fpcr, x10
+    ldp     x9, x10, [sp, #0x00]
+    ldp     x11, x12, [sp, #0x10]
+    ldp     x13, x14, [sp, #0x20]
+    ldp     x15, x16, [sp, #0x30]
+    ldp     x17, x18, [sp, #0x40]
+    ldr     x0, [sp, #0x260]
+    mov     x1, #0
+    .global o2n_zram_out_back
+o2n_zram_out_back:
+    ldr     w1, [x1]
+    brk     #0
+    .size   o2n_zram_out, . - o2n_zram_out
 
     /* A thread that faulted inside an SDK critical section may be pinned:
        the kernel then allows it no SleepThread, and runs no other thread of

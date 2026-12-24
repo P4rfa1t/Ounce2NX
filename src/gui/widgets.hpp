@@ -1,6 +1,8 @@
 // Text the pages make from the tasks (the controls are in desk.hpp).
 #pragma once
 
+#include <functional>
+#include <memory>
 #include <string>
 
 #include "desk.hpp"
@@ -36,5 +38,28 @@ class Problem : public brls::Box
   private:
     o2n::desk::Text* what;
     o2n::desk::Text* fix;
+};
+
+// The command that sets up or removes USB access in a terminal, where the app
+// could not do it itself (usbByHand): with Copy beside it. Hidden without one.
+// While it shows it looks every two seconds whether that was done; `done` then.
+class ByHand : public brls::Box
+{
+  public:
+    explicit ByHand(std::function<void()> done);
+    ~ByHand() override;
+    void set(const std::string& command, bool remove = false);
+
+  private:
+    void look();
+
+    std::string command; // as it is copied (the text shown is broken into lines)
+    bool remove = false;
+    std::function<void()> done;
+    o2n::desk::Text* shown;
+    o2n::desk::Button* copy;
+    brls::RepeatingTimer timer;
+    bool looking                = false;
+    std::shared_ptr<bool> alive = std::make_shared<bool>(true);
 };
 }

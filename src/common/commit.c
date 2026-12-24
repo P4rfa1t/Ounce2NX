@@ -50,7 +50,9 @@ bool o2n_commit_init(O2nCommit *c, uint64_t base, uint64_t cap, uint32_t shift,
     c->pre = c->dropped = c->reclaimed = 0;
     c->map = map;
     c->holes = 0;
-    c->oom_gen = c->oom_empty = 0;
+    c->oom_gen = c->oom_empty = c->oom_live = 0;
+    c->oom_run = c->oom_empty0 = c->oom_answers = 0;
+    c->oom_left = 0;
     c->zrec = 0;
     c->zin = 0;
     c->zdrop = 0;
@@ -121,6 +123,20 @@ void o2n_commit_note_fail(O2nCommit *c, uint64_t chunk, uint32_t rc)
         c->fail_addr = chunk;
     }
     __atomic_fetch_add(&c->fail_count, 1, __ATOMIC_RELAXED);
+}
+
+bool o2n_commit_oom_spent(const O2nCommit *c, uint32_t waits, uint32_t empty0)
+{
+    if (waits < O2N_COMMIT_OOM_TRIES) {
+        return false;
+    }
+    /* oom_live second, so it is not older: a pass that gives something back
+       meanwhile makes the difference less, never more. */
+    uint32_t empty = __atomic_load_n(&c->oom_empty, __ATOMIC_ACQUIRE);
+    uint32_t live = __atomic_load_n(&c->oom_live, __ATOMIC_ACQUIRE);
+    return waits >= O2N_COMMIT_OOM_MAX ||
+           (empty - empty0 >= O2N_COMMIT_OOM_EMPTY &&
+            (int32_t)(empty - live) >= (int32_t)O2N_COMMIT_OOM_EMPTY);
 }
 
 uint32_t o2n_commit_range(O2nCommit *c, uint64_t addr, uint64_t size)

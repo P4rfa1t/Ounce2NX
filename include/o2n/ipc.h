@@ -180,6 +180,14 @@ typedef struct {
 
 /* Before game entry. NULL (the default): command 200 goes to the service. */
 void o2n_ipc_set_rom_storage(const O2nIpcRomStorage *rs);
+/* A packed title (o2n/packed.h): its own RomFS holds the game's files, not
+   the game's RomFS. With on, the fsp-srv commands that open the title's
+   own data are never sent to the service: 200 OpenDataStorageByCurrentProcess
+   while no image is served, 2 OpenDataFileSystemByCurrentProcess, 210 and
+   212 (the batch-read forms of 200 and of the program index one). They are
+   answered with O2N_FS_RC_PARTITION_NOT_FOUND, as for a title without a
+   RomFS, each logged once. Off (the default): as before. Before game entry. */
+void o2n_ipc_set_title_romfs(bool on);
 /* The DLC served (o2n/dlc.h), each item's data an O2nIpcRomStorage. With
    at least one, the game's aoc:u session gets the local answers o2n_dlc_aoc
    names and fsp-srv 202 for a served data ID gets a local IStorage of that
@@ -211,7 +219,8 @@ void o2n_ipc_set_ro(O2nIpcFn serve, O2nIpcRunFn run, uint32_t timeout_ms);
 
 /* Boot, before the game runs: the language code (at most 7 bytes) the game
    gets from IApplicationFunctions 21 (GetDesiredLanguage) in place of the
-   console's answer (game.ini language). NULL or "": the console's answer.
+   console's answer (the language setting, else game.ini's). NULL or "": the
+   console's answer.
    The console's answer is logged once either way. */
 void o2n_ipc_set_language(const char *code);
 
@@ -257,11 +266,19 @@ void o2n_ipc_set_clock(uint64_t (*ms)(void));
    default: nothing is called. */
 void o2n_ipc_set_focus_hook(void (*fn)(int focus));
 
+/* Called with true each time the game asks for its CPU boost
+   (ICommonStateGetter SetCpuBoostMode FastLoad: on a Switch 1 the system
+   then runs the CPU at 1785 MHz and the GPU at 77 MHz), false when it asks
+   for it off. NULL, the default: nothing is called. */
+void o2n_ipc_set_boost_hook(void (*fn)(bool on));
+
 /* fs results (module 2) the RomFS storage answers with. */
 #define O2N_FS_RC(desc) (2u | ((uint32_t)(desc) << 9))
 #define O2N_FS_RC_OUT_OF_RANGE O2N_FS_RC(3005)
 #define O2N_FS_RC_INVALID_OFFSET O2N_FS_RC(6061)
 #define O2N_FS_RC_NULLPTR_ARGUMENT O2N_FS_RC(6063)
+/* What fs answers fsp-srv 200 of a title without a RomFS (iface.c). */
+#define O2N_FS_RC_PARTITION_NOT_FOUND O2N_FS_RC(1001)
 
 /* Finds a real (not local) domain object of the given interface that the
    game holds, e.g. its ISelfController. Returns false if there is none. */

@@ -1,7 +1,7 @@
 #pragma once
 
 /*
- * Spin sleep (game.ini spin_sleep; docs/architecture.md, Spin sleep).
+ * Spin sleep (game.ini spin_sleep).
  *
  * A game waits for its spinlocks in a loop around one compare-and-swap that
  * fails until the lock is free. On the Switch 2 the thread that holds the

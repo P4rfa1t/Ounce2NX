@@ -1,10 +1,10 @@
-// Remove: a game's files on the SD card by part (Remove files), or all of
-// them (Uninstall game). What may go and in which order is o2n/remove.h;
-// this file only draws it. The deletes run off the UI thread.
+// Remove files: a game's files on the SD card, by part. Uninstall game, or
+// Remove all for a packed game, whose game stays in its installed title:
+// all of them. What may go and in which order is o2n/remove.h; this file
+// only draws it. The deletes run off the UI thread.
 #include <atomic>
+#include <cstring>
 #include <deque>
-#include <map>
-#include <set>
 #include <memory>
 
 #include "games.hpp"
@@ -21,6 +21,48 @@ namespace o2n::ui
 {
 namespace
 {
+// A packed game: what an earlier install without the game's files left on
+// the card. Everything those parts hold but modules/ and the warm list,
+// which the runtime writes for a packed title too.
+const uint32_t UNPACKED_PARTS = O2N_RM_BIT(O2N_RM_ROMFS) | O2N_RM_BIT(O2N_RM_OTHER) |
+                                O2N_RM_BIT(O2N_RM_DLC) | O2N_RM_BIT(O2N_RM_CODE) |
+                                O2N_RM_BIT(O2N_RM_PACK) | O2N_RM_BIT(O2N_RM_FIX) |
+                                O2N_RM_BIT(O2N_RM_MOVIES);
+
+// Takes modules/ and shaders-warm.txt of the game's folder out of a plan,
+// each only when asked.
+void keepRuntimeFiles(O2nRemovePlan& p, const std::string& dir, bool modules, bool warm)
+{
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < p.count; k++) {
+        std::string path = p.t[k].path;
+        if ((modules && path == dir + "/modules") || (warm && path == dir + "/shaders-warm.txt")) {
+            continue;
+        }
+        p.t[n++] = p.t[k];
+    }
+    p.count = n;
+}
+
+std::string fileName(const std::string& path)
+{
+    size_t slash = path.rfind('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// Whether a plan holds this one file or folder of the game's, and nothing
+// else.
+bool only(const O2nRemovePlan& p, const char* name)
+{
+    for (uint32_t k = 0; k < p.count; k++) {
+        if (fileName(p.t[k].path) != name) {
+            return false;
+        }
+    }
+    return p.count > 0;
+}
+
+// The file name of the game's title in install/, "" when not known.
 std::string titleOf(const Game& g)
 {
     if (!g.hasInfo) {
@@ -31,20 +73,7 @@ std::string titleOf(const Game& g)
     return t;
 }
 
-// A target's path as the player reads it: from the game's folder, or
-// install/<file>.
-std::string shortPath(const Game& g, const std::string& path)
-{
-    std::string game = g.dir() + "/";
-    std::string install = root() + "/";
-    if (path.rfind(game, 0) == 0) {
-        return path.substr(game.size());
-    }
-    if (path.rfind(install, 0) == 0) {
-        return path.substr(install.size());
-    }
-    return path;
-}
+// --- The deletes -------------------------------------------------------------
 
 struct Job
 {
@@ -56,24 +85,37 @@ struct Job
     char err[O2N_PATH_MAX + 64] = "";
 };
 
-void tick(std::shared_ptr<Job> job, brls::Label* line);
+// The count, every 200 ms while the job runs (delays run on the UI thread,
+// so the label is still there while `finished` is false).
+void tick(std::shared_ptr<Job> job, brls::Label* count)
+{
+    brls::delay(200, [job, count] {
+        if (job->finished) {
+            return;
+        }
+        uint32_t n = job->removed;
+        count->setText(std::to_string(n) + (n == 1 ? " file" : " files"));
+        tick(job, count);
+    });
+}
 
 // Runs the job with a dialog that counts the files, then `after` on the UI
 // thread once the dialog has closed.
 void runJob(std::shared_ptr<Job> job, std::function<void(Job&)> after)
 {
     auto box = column();
-    box->setPadding(40, 40, 40, 40);
-    auto line = text("Removing", 22);
-    box->addView(line);
-    auto d = new brls::Dialog(box);
-    d->setCancelable(false);
+    box->setAlignItems(brls::AlignItems::CENTER);
+    box->addView(text("Removing", 24));
+    auto count = text("0 files", 18, color::secondary());
+    count->setMarginTop(14);
+    box->addView(count);
+    auto d = workDialog(box, "", nullptr);
     // No input until the files are gone: a button could close the screens
     // under the dialog while the count still writes to it. Muted: borealis
     // plays its refusal sound each frame input is blocked.
     brls::Application::blockInputs(true);
     d->open();
-    brls::async([job, line, d, after] {
+    brls::async([job, d, after] {
         job->ok = o2n_remove_run(
                       root().c_str(), job->folder.c_str(), job->title.c_str(), &job->plan,
                       [](void* ctx, uint32_t n) {
@@ -87,24 +129,66 @@ void runJob(std::shared_ptr<Job> job, std::function<void(Job&)> after)
             d->close([job, after] { after(*job); });
         });
     });
-    tick(job, line);
+    tick(job, count);
 }
 
-// The count, every 200 ms while the job runs (delays run on the UI thread,
-// so the label is still there while `finished` is false).
-void tick(std::shared_ptr<Job> job, brls::Label* line)
+// The job stopped at a file: its message is "<path>: <reason>".
+void tellStopped(const Job& j)
 {
-    brls::delay(200, [job, line] {
-        if (job->finished) {
-            return;
-        }
-        line->setText("Removing (" + std::to_string(job->removed.load()) + ")");
-        tick(job, line);
-    });
+    std::string err = j.err;
+    size_t at = err.rfind(": ");
+    alert(at == std::string::npos ? std::string("Couldn't remove everything")
+                                  : "Couldn't remove " + fileName(err.substr(0, at)) + " (" +
+                                        err.substr(at + 2) + ")",
+          "Check the SD card, then remove again.");
 }
 
-// A parked version as the game's Version row names it: "Version 2.0.1a",
-// else "Update 131072" or "Base game".
+// --- Remove files ------------------------------------------------------------
+
+// One line of the page: a part, a parked version, a DLC, or a packed game's
+// files from before it was packed.
+struct Item
+{
+    enum Kind { Part, Version, Dlc, Unpacked } kind;
+    uint64_t id; // the part (O2N_RM_*), the version's number or the DLC's ID
+    std::string label;
+    bool ticked = false;
+};
+
+// What the line's title does not say. A packed game has its code, data and
+// shader pack in its title: on the card they are what the runtime wrote
+// (named for that), or from before.
+std::string itemHelp(const Item& i, bool packed, bool runtimeFile)
+{
+    if (runtimeFile) {
+        return "Made again when the game runs";
+    }
+    if (i.kind == Item::Unpacked) {
+        return "From before the game was packed";
+    }
+    if (i.kind == Item::Version) {
+        return "Not in use";
+    }
+    if (i.kind == Item::Dlc) {
+        return "";
+    }
+    switch (i.id) {
+    case O2N_RM_ROMFS:
+    case O2N_RM_CODE:
+    case O2N_RM_PACK:
+        return packed ? "From before the game was packed" : "Needed to play";
+    case O2N_RM_LOGS:
+        return "Logs and glitch captures";
+    case O2N_RM_SETTINGS:
+        return "The game starts with its defaults";
+    case O2N_RM_TITLE:
+        return "The file to install, not the installed game";
+    }
+    return "";
+}
+
+// A parked version as the Game version row names it: "Version 2.0.1a", else
+// "Update 131072" or "Base game".
 std::string versionName(const O2nContent& c, uint32_t number)
 {
     O2nContentVersion v = {};
@@ -121,258 +205,229 @@ std::string versionName(const O2nContent& c, uint32_t number)
     return t;
 }
 
-class RemovePage : public Page
+class RemovePage : public Pane
 {
   public:
-    // y: where the game's tab was scrolled to; it opens there again after a
-    // removal.
-    RemovePage(int index, float y) : index(index), tabY(y)
+    explicit RemovePage(int index) : folder(games()[index].folder)
     {
-        Game& g = games()[index];
-        title = titleOf(g);
-        content->addView(section("On the SD card"));
-        // A plan for each part: the shader pack's list holds the fix pack
-        // too, and the fix pack still gets its own row. Other versions and
-        // DLC: a row and a plan for each version and each DLC.
-        static O2nRemovePlan plan;
-        static O2nContent onCard;
-        char err[256];
-        if (o2n_remove_items(root().c_str(), g.folder.c_str(), &items, err, sizeof(err)) != 0) {
-            content->addView(text(err, 19));
+        std::string why;
+        if (!list(games()[index], why)) {
+            addResult("Couldn't read the game's folder", color::bad(), why);
             return;
         }
-        if (o2n_content_read(root().c_str(), g.folder.c_str(), &onCard, err, sizeof(err)) != 0) {
-            onCard = {};
-        }
-        auto names = [&g](const O2nRemovePlan& p) {
-            std::vector<std::string> out;
-            for (uint32_t k = 0; k < p.count; k++) {
-                out.push_back(shortPath(g, p.t[k].path));
-            }
-            return out;
-        };
-        for (unsigned part = 0; part < O2N_RM_PARTS; part++) {
-            uint32_t n = part == O2N_RM_OTHER ? items.versions : part == O2N_RM_DLC ? items.dlcs : 1;
-            for (uint32_t k = 0; k < n; k++) {
-                O2nRemoveItems only = {};
-                if (part == O2N_RM_OTHER) {
-                    only.version[only.versions++] = items.version[k];
-                } else if (part == O2N_RM_DLC) {
-                    only.dlc[only.dlcs++] = items.dlc[k];
-                }
-                if (o2n_remove_plan_items(root().c_str(), g.folder.c_str(), title.c_str(),
-                                          O2N_RM_BIT(part), &only, &plan, err,
-                                          sizeof(err)) != 0) {
-                    content->addView(text(err, 19));
-                    return;
-                }
-                if (plan.count == 0) {
-                    continue;
-                }
-                if (part == O2N_RM_OTHER) {
-                    uint32_t v = items.version[k];
-                    versionLabels[v] = versionName(onCard, v);
-                    addItemRow(versionLabels[v], names(plan), [this, v](bool on) {
-                        on ? (void)versions.insert(v) : (void)versions.erase(v);
-                    });
-                } else if (part == O2N_RM_DLC) {
-                    uint64_t id = items.dlc[k];
-                    dlcLabels[id] = "DLC " + std::to_string(o2n_dlc_index(id));
-                    addItemRow(dlcLabels[id], names(plan), [this, id](bool on) {
-                        on ? (void)dlcs.insert(id) : (void)dlcs.erase(id);
-                    });
-                } else {
-                    addRow(part, names(plan));
-                }
-            }
-        }
-        if (settings.empty()) {
-            content->addView(note("Nothing to remove", 17));
+        if (items.empty()) {
+            addResult("Nothing to remove", color::text());
             return;
         }
-        auto buttons = row();
-        buttons->setMarginTop(24);
-        auto b = button("Remove", ButtonKind::Danger, [this] { ask(); });
-        b->setWidth(240);
-        buttons->addView(b);
-        content->addView(buttons);
+        group("");
+        remove = new Row("Remove", Row::Kind::Danger);
+        remove->onPress([this] { ask(); });
+        add(remove);
+        count();
     }
 
   private:
-    int index;
-    float tabY;
-    std::string title;
-    uint32_t parts = 0;   // the parts ticked, but single versions and DLC
-    O2nRemoveItems items; // the parked versions and DLC on the card
-    std::set<uint32_t> versions; // ticked
-    std::set<uint64_t> dlcs;
-    std::map<uint32_t, std::string> versionLabels;
-    std::map<uint64_t, std::string> dlcLabels;
-    std::deque<Setting> settings;
+    std::string folder;
+    std::deque<Item> items; // a deque: presses keep references
+    Row* remove = nullptr;
 
-    void addRow(unsigned part, const std::vector<std::string>& names)
+    // The lines are what the card holds. A plan for each part: the shader
+    // pack's list holds the fix pack too, and the fix pack still gets its
+    // own line. False when the card cannot be read, and why.
+    bool list(const Game& g, std::string& why)
     {
-        addItemRow(o2n_remove_title(part), names, [this, part](bool on) {
-            parts = on ? parts | O2N_RM_BIT(part) : parts & ~O2N_RM_BIT(part);
-        });
+        static O2nRemovePlan plan;
+        static O2nContent onCard;
+        O2nRemoveItems all;
+        char err[256];
+        std::string title = titleOf(g);
+        if (g.packed && o2n_remove_plan(root().c_str(), folder.c_str(), title.c_str(),
+                                        UNPACKED_PARTS, &plan, err, sizeof(err)) == 0) {
+            keepRuntimeFiles(plan, g.dir(), true, true);
+            if (plan.count) {
+                addItem({Item::Unpacked, 0, "Unpacked data"}, true, false);
+            }
+        }
+        if (o2n_remove_items(root().c_str(), folder.c_str(), &all, err, sizeof(err)) != 0) {
+            why = asSentence(err);
+            return false;
+        }
+        if (o2n_content_read(root().c_str(), folder.c_str(), &onCard, err, sizeof(err)) != 0) {
+            onCard = {};
+        }
+        for (unsigned part = 0; part < O2N_RM_PARTS; part++) {
+            uint32_t n = part == O2N_RM_OTHER ? all.versions : part == O2N_RM_DLC ? all.dlcs : 1;
+            for (uint32_t k = 0; k < n; k++) {
+                O2nRemoveItems one = {};
+                Item item = {Item::Part, part, o2n_remove_title(part)};
+                if (part == O2N_RM_OTHER) {
+                    uint32_t v = one.version[one.versions++] = all.version[k];
+                    item = {Item::Version, v, versionName(onCard, v)};
+                } else if (part == O2N_RM_DLC) {
+                    uint64_t id = one.dlc[one.dlcs++] = all.dlc[k];
+                    item = {Item::Dlc, id, "DLC " + std::to_string(o2n_dlc_index(id))};
+                } else if (all.versions && (part == O2N_RM_ROMFS || part == O2N_RM_CODE)) {
+                    item.label += " (all versions)"; // of the ones not in use too
+                }
+                if (o2n_remove_plan_items(root().c_str(), folder.c_str(), title.c_str(),
+                                          O2N_RM_BIT(part), &one, &plan, err, sizeof(err)) != 0) {
+                    why = asSentence(err);
+                    return false;
+                }
+                bool modules = part == O2N_RM_CODE && only(plan, "modules");
+                bool warm = part == O2N_RM_PACK && only(plan, "shaders-warm.txt");
+                if (modules || warm) {
+                    item.label = modules ? "Saved modules" : "Shader warm-up list";
+                }
+                if (plan.count) {
+                    addItem(item, g.packed, modules || warm);
+                }
+            }
+        }
+        return true;
     }
 
-    void addItemRow(const std::string& label, const std::vector<std::string>& names,
-                    std::function<void(bool)> toggle)
+    void addItem(const Item& item, bool packed, bool runtimeFile)
     {
-        settings.emplace_back();
-        Setting& s = settings.back();
-        auto cell = new brls::BooleanCell();
-        cell->init(label, false, toggle);
-        s.cell = cell;
-        addSetting(content, s);
-        std::string n;
-        for (size_t k = 0; k < names.size() && k < 4; k++) {
-            n += (k ? ", " : "") + names[k];
+        items.push_back(item);
+        Item& i = items.back();
+        auto r = new Row(i.label, Row::Kind::Check);
+        r->setHelp(itemHelp(i, packed, runtimeFile));
+        r->onPress([this, r, &i] {
+            i.ticked = !i.ticked;
+            r->setTicked(i.ticked);
+            count();
+        });
+        add(r);
+    }
+
+    void count()
+    {
+        int n = 0;
+        for (const Item& i : items) {
+            n += i.ticked;
         }
-        if (names.size() > 4) {
-            n += " and " + std::to_string(names.size() - 4) + " more";
-        }
-        setNote(s, n);
+        remove->setValue(n ? std::to_string(n) + " selected" : "");
+        remove->setLocked(n ? "" : "Choose what to remove first");
     }
 
     void ask()
     {
-        if (!parts && versions.empty() && dlcs.empty()) {
-            toast("Choose what to remove");
-            return;
-        }
-        Game& g = games()[index];
-        std::vector<std::string> names;
-        for (unsigned part = 0; part < O2N_RM_PARTS; part++) {
-            if (part == O2N_RM_OTHER) {
-                for (uint32_t v : versions) {
-                    names.push_back(versionLabels[v]);
-                }
-            } else if (part == O2N_RM_DLC) {
-                for (uint64_t d : dlcs) {
-                    names.push_back(dlcLabels[d]);
-                }
-            } else if (parts & O2N_RM_BIT(part)) {
-                names.push_back(o2n_remove_title(part));
-            }
-        }
-        // Seven lines at most: the dialog holds about ten below a long game
-        // name, and a text taller than it shows as one cut line.
-        std::string list;
-        size_t shown = names.size() > 7 ? 6 : names.size();
-        for (size_t k = 0; k < shown; k++) {
-            list += "\n" + names[k];
-        }
-        if (shown < names.size()) {
-            list += "\nand " + std::to_string(names.size() - shown) + " more";
-        }
-        // Each version and each DLC by name, even when every row is ticked:
-        // the rows list O2N_RM_ITEM_MAX at most, and the card may hold more.
+        // Each version and each DLC by name, even when every line is ticked:
+        // the page lists O2N_RM_ITEM_MAX at most, and the card may hold more.
         // The dlc folder goes once it is empty.
-        uint32_t all = parts;
-        O2nRemoveItems only = {};
-        if (!versions.empty()) {
-            all |= O2N_RM_BIT(O2N_RM_OTHER);
-            for (uint32_t v : versions) {
-                only.version[only.versions++] = v;
+        std::vector<std::string> names;
+        uint32_t parts = 0;
+        O2nRemoveItems some = {};
+        bool unpacked = false;
+        for (const Item& i : items) {
+            if (!i.ticked) {
+                continue;
+            }
+            names.push_back(i.label);
+            if (i.kind == Item::Unpacked) {
+                unpacked = true;
+            } else if (i.kind == Item::Version) {
+                parts |= O2N_RM_BIT(O2N_RM_OTHER);
+                some.version[some.versions++] = (uint32_t)i.id;
+            } else if (i.kind == Item::Dlc) {
+                parts |= O2N_RM_BIT(O2N_RM_DLC);
+                some.dlc[some.dlcs++] = i.id;
+            } else {
+                parts |= O2N_RM_BIT((unsigned)i.id);
             }
         }
-        if (!dlcs.empty()) {
-            all |= O2N_RM_BIT(O2N_RM_DLC);
-            for (uint64_t d : dlcs) {
-                only.dlc[only.dlcs++] = d;
-            }
-        }
-        int at = index;
-        float y = tabY;
-        confirm("Remove from " + g.displayName() + "?\n" + list, "Remove",
-                [at, all, only, y] { removeParts(at, all, only, y); }, true);
+        bool one = names.size() == 1;
+        confirm(one ? "Remove " + inSentence(names[0]) + "?"
+                    : "Remove " + std::to_string(names.size()) + " items?",
+                one ? "" : dialogList("", names), "Remove",
+                [folder = folder, parts, some, unpacked] {
+                    removeParts(folder, parts, some, unpacked);
+                },
+                true);
     }
 
-    static void removeParts(int index, uint32_t parts, const O2nRemoveItems& only, float y)
+    // unpacked: what a packed game has from before it was packed too, every
+    // version and DLC with it; modules/ and the warm list go only with their
+    // own lines.
+    static void removeParts(const std::string& folder, uint32_t parts, const O2nRemoveItems& some,
+                            bool unpacked)
     {
-        Game& g = games()[index];
+        const Game& g = games()[gameIndex(folder)];
         auto job = std::make_shared<Job>();
-        job->folder = g.folder;
+        job->folder = folder;
         job->title = titleOf(g);
-        if (o2n_remove_plan_items(root().c_str(), job->folder.c_str(), job->title.c_str(), parts,
-                                  &only, &job->plan, job->err, sizeof(job->err)) != 0) {
-            alert("Couldn't remove", job->err);
+        static const O2nRemoveItems every = {};
+        if (o2n_remove_plan_items(root().c_str(), folder.c_str(), job->title.c_str(),
+                                  parts | (unpacked ? UNPACKED_PARTS : 0), unpacked ? &every : &some,
+                                  &job->plan, job->err, sizeof(job->err)) != 0) {
+            alert("Couldn't remove the files", asSentence(job->err) + ".");
             return;
         }
-        runJob(job, [index, y](Job& j) {
-            bool ok = j.ok;
-            std::string err = j.err;
-            // Back to the game's tab, read again from the card, where it was.
-            brls::Application::popActivity(brls::TransitionAnimation::FADE, [index, ok, err, y] {
-                reloadTabs(index);
-                backToRemoveFiles(index, y);
-                if (ok) {
+        if (unpacked) {
+            keepRuntimeFiles(job->plan, g.dir(), !(parts & O2N_RM_BIT(O2N_RM_CODE)),
+                             !(parts & O2N_RM_BIT(O2N_RM_PACK)));
+        }
+        runJob(job, [job](Job&) {
+            // Back to the game's screen, read again from the card.
+            brls::Application::popActivity(brls::TransitionAnimation::FADE, [job] {
+                reloadGame(job->folder, CATEGORY_FILES, ROW_REMOVE_FILES);
+                if (job->ok) {
                     toast("Removed");
                 } else {
-                    alert("Couldn't remove everything", err + "\n\nRemove again to go on.");
+                    tellStopped(*job);
                 }
             });
         });
     }
 };
+}
 
-void uninstall(int index)
+void openRemoveFiles(int index)
 {
-    Game& g = games()[index];
+    openGamePage(index, "Remove files", new RemovePage(index));
+}
+
+const char* uninstallTitle(const Game& game)
+{
+    return game.packed ? "Remove all" : "Uninstall game";
+}
+
+void uninstallGame(int index)
+{
+    const Game& g = games()[index];
     auto job = std::make_shared<Job>();
     job->folder = g.folder;
     job->title = titleOf(g);
     if (o2n_remove_plan(root().c_str(), job->folder.c_str(), job->title.c_str(),
                         O2N_RM_BIT(O2N_RM_GAME), &job->plan, job->err, sizeof(job->err)) != 0) {
-        alert("Couldn't uninstall", job->err);
+        alert("Couldn't remove the files", asSentence(job->err) + ".");
         return;
     }
-    std::string what;
-    for (uint32_t k = 0; k < job->plan.count; k++) {
-        what += (k ? " and " : "") + shortPath(g, job->plan.t[k].path);
+    // A packed game's title stays installed and puts its game.ini back at
+    // its next start: the game itself goes only with Delete Software.
+    bool packed = g.packed, installed = g.installed != 0;
+    std::string row = uninstallTitle(g);
+    auto run = [job, packed, installed, row] {
+        runJob(job, [job, packed, installed, row](Job&) {
+            reloadGame(job->folder, CATEGORY_FILES, row);
+            if (!job->ok) {
+                tellStopped(*job);
+            } else if (packed) {
+                alert("All files removed", "The game stays on the HOME menu. Delete it there.");
+            } else if (installed) {
+                alert("Uninstalled", "Its icon stays on the HOME menu. Delete it there.");
+            } else {
+                toast("Uninstalled");
+            }
+        });
+    };
+    if (packed) {
+        confirm(question("Remove all files of ", g.displayName()),
+                "Its settings and logs too. The game stays installed.", "Remove all", run, true);
+    } else {
+        confirm(question("Uninstall ", g.displayName()), "Deletes all its files on the SD card.",
+                "Uninstall", run, true);
     }
-    if (what == "") {
-        what = "games/" + g.folder;
-    }
-    confirm("Uninstall " + g.displayName() + "?\n\nDeletes " + what + " on the SD card.",
-            "Uninstall", [index, job] {
-                runJob(job, [index](Job& j) {
-                    reloadTabs(index);
-                    if (j.ok) {
-                        alert("Uninstalled",
-                              "Delete the title in System Settings > Data Management.");
-                    } else {
-                        alert("Couldn't uninstall everything",
-                              std::string(j.err) + "\n\nUninstall again to go on.");
-                    }
-                });
-            },
-            true);
-}
-}
-
-brls::View* removeCard(int index, brls::View** filesButton)
-{
-    auto c = card();
-    c->addView(note("Delete this game's files on the SD card", 17));
-    auto buttons = row();
-    buttons->setMarginTop(14);
-    auto files = button("Remove files", ButtonKind::Plain, [index] {
-        auto page = new RemovePage(index, shownGameOffset());
-        auto frame = new brls::AppletFrame(page);
-        frame->setTitle("Remove from " + games()[index].displayName());
-        brls::Application::pushActivity(new brls::Activity(frame));
-    });
-    files->setWidth(240);
-    buttons->addView(files);
-    *filesButton = files;
-    auto all = button("Uninstall game", ButtonKind::Danger, [index] { uninstall(index); });
-    all->setWidth(240);
-    all->setMarginLeft(16);
-    buttons->addView(all);
-    c->addView(buttons);
-    return c;
 }
 }

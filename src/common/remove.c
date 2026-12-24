@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "o2n/dlc.h"
+#include "o2n/filecheck.h"
 #include "o2n/gsfold.h"
 #include "o2n/nvn_pack.h"
 #include "o2n/romfs.h"
@@ -370,6 +371,10 @@ int o2n_remove_plan_items(const char *root, const char *folder, const char *titl
             add_file(&b, O2N_RM_PACK, game, name);
         }
         add_file(&b, O2N_RM_PACK, game, O2N_PACK_FIX_NAME);
+        static const char *const k_alt[O2N_PACK_ALTS] = O2N_PACK_ALT_NAMES;
+        for (unsigned k = 0; k < O2N_PACK_ALTS; k++) {
+            add_file(&b, O2N_RM_PACK, game, k_alt[k]);
+        }
         add_file(&b, O2N_RM_PACK, game, O2N_SBUF_NAME);
         add_file(&b, O2N_RM_PACK, game, O2N_GSFOLD_NAME);
         add_file(&b, O2N_RM_PACK, game, O2N_WARM_NAME);
@@ -379,10 +384,12 @@ int o2n_remove_plan_items(const char *root, const char *folder, const char *titl
     }
     if (parts & O2N_RM_BIT(O2N_RM_MOVIES)) {
         add_file(&b, O2N_RM_MOVIES, game, O2N_ROVL_NAME);
+        add_file(&b, O2N_RM_MOVIES, game, O2N_RFIL_NAME);
     }
     if (parts & O2N_RM_BIT(O2N_RM_LOGS)) {
         add(&b, O2N_RM_LOGS, "%s/%s", game, O2N_GAME_LOG_DIR);
         add(&b, O2N_RM_LOGS, "%s/%s", game, O2N_DRAWDUMP_NAME);
+        add(&b, O2N_RM_LOGS, "%s/%s", game, O2N_FRAMEBENCH_NAME);
     }
     if (parts & O2N_RM_BIT(O2N_RM_SETTINGS)) {
         add_file(&b, O2N_RM_SETTINGS, game, O2N_SETTINGS_NAME);
@@ -558,6 +565,8 @@ int o2n_remove_run(const char *root, const char *folder, const char *title,
 {
     Runner r = {progress, ctx, 0, err, errsz};
     bool versions = false, dlc = false;
+    char game[O2N_PATH_MAX], path[O2N_PATH_MAX + 16];
+    snprintf(game, sizeof(game), "%s/games/%s", root, folder);
     err[0] = 0;
     for (uint32_t k = 0; k < plan->count; k++) {
         const O2nRemoveTarget *t = &plan->t[k];
@@ -565,15 +574,17 @@ int o2n_remove_run(const char *root, const char *folder, const char *title,
             snprintf(err, errsz, "%s: not a file of this game", t->path);
             return -1;
         }
-        if (remove_tree(&r, t->path) != 0) {
+        /* Gone from the folder's file list too, so a file check does not
+           report it missing (before the empty folders go: a list left
+           without lines is deleted). */
+        if (remove_tree(&r, t->path) != 0 ||
+            o2n_files_forget(game, t->path, t->dir, err, errsz) != 0) {
             return -1;
         }
         versions |=
             t->part == O2N_RM_ROMFS || t->part == O2N_RM_CODE || t->part == O2N_RM_OTHER;
         dlc |= t->part == O2N_RM_DLC;
     }
-    char game[O2N_PATH_MAX], path[O2N_PATH_MAX + 16];
-    snprintf(game, sizeof(game), "%s/games/%s", root, folder);
     if (dlc) {
         /* The last DLC chosen one by one. */
         snprintf(path, sizeof(path), "%s/dlc", game);
@@ -600,5 +611,12 @@ int o2n_remove_path(const char *root, const char *folder, const char *path, char
         snprintf(err, errsz, "%s: not a file of this game", path ? path : "");
         return -1;
     }
-    return remove_tree(&r, path);
+    struct stat st;
+    bool dir = lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    char game[O2N_PATH_MAX];
+    snprintf(game, sizeof(game), "%s/games/%s", root, folder);
+    if (remove_tree(&r, path) != 0) {
+        return -1;
+    }
+    return o2n_files_forget(game, path, dir, err, errsz);
 }

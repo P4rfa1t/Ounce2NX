@@ -10,9 +10,9 @@
  * the floor all along.
  *
  * A block small next to the headroom (at most a quarter of it) that fits
- * above the floor is mapped at once: the same memory the wait would take
- * 100 ms later. A larger block, or one that does not fit above the floor,
- * still waits.
+ * above a lower floor (1 MiB) is mapped at once: the same memory the wait
+ * would take 100 ms later. One that does not fit waits for its own memory and
+ * that floor, not for the headroom. A larger block waits as before.
  */
 #ifndef O2N_GPUMAP_H
 #define O2N_GPUMAP_H
@@ -20,13 +20,17 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* A block small next to the headroom (at most a quarter of it): it waits only
+   for its own memory and the floor, not for the headroom. */
+static inline bool o2n_gpu_map_small(uint64_t need, uint64_t headroom)
+{
+    return need && need <= headroom / 4;
+}
+
 static inline bool o2n_gpu_map_now(uint64_t used, uint64_t total, uint64_t need,
                                    uint64_t headroom, uint64_t floor)
 {
-    if (!need || used > total || need > total - used) {
-        return false;
-    }
-    if (need > headroom / 4) {
+    if (!o2n_gpu_map_small(need, headroom) || used > total || need > total - used) {
         return false;
     }
     return total - used - need >= floor;
@@ -73,9 +77,11 @@ static inline bool o2n_gpu_first_holding(uint64_t now);
 
 /* Runtime only: the open window's end (a system tick; 0 or past: none) and
    the 1 ms sleeps of the game's maps held in windows. Read by
-   commit_asm.s. */
+   commit_asm.s. The TLS of the thread that opens holds: its map brings back
+   the block's compressed chunks through a fault too, which is not held. */
 extern uint64_t g_o2n_gpu_first;
 extern uint64_t g_o2n_gpu_first_held;
+extern const void *g_o2n_gpu_first_tls;
 
 static inline bool o2n_gpu_first_holding(uint64_t now)
 {

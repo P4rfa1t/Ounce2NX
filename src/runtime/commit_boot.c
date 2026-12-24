@@ -18,6 +18,7 @@
 #include "o2n/pinfault.h"
 #include "o2n/loader.h"
 #include "o2n/log.h"
+#include "o2n/pagewalk.h"
 #include "o2n/reclaim.h"
 #include "o2n/util.h"
 #include "o2n/zerofill.h"
@@ -564,6 +565,55 @@ static bool start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
     return true;
 }
 
+#define PROBE_AT (1ull << 30) /* into the heap, 2 MiB aligned */
+#define PROBE_SIZE (128ull << 20)
+
+/* Maps the probe's range in parts of one size, reads it and gives it back:
+   tenths of ns a read of cached lines, and of lines from memory in *cold;
+   0 when a map failed. */
+static uint32_t probe_part(uint64_t part, uint32_t *cold)
+{
+    const uint64_t at = g_o2n_commit.base + PROBE_AT;
+    uint64_t done = 0;
+    uint32_t rc = 0, warm = 0;
+    *cold = 0;
+    while (done < PROBE_SIZE && !(rc = o2n_heap_map(at + done, part))) {
+        done += part;
+    }
+    if (!rc) {
+        warm = o2n_page_walk_ns10(at, PROBE_SIZE, 0x10000, 1);
+        *cold = o2n_page_walk_ns10(at, PROBE_SIZE, 0x10000, 64);
+    }
+    for (uint64_t a = 0; a < done; a += part) {
+        const uint32_t urc = o2n_heap_unmap(at + a, part);
+        rc = rc ? rc : urc;
+    }
+    if (rc) {
+        O2N_ERR("lazy memory: page size probe: 0x%x with parts of %lu KiB", rc,
+                (unsigned long)(part >> 10));
+    }
+    return warm;
+}
+
+void o2n_commit_page_probe(void)
+{
+    if (!g_o2n_commit.bitmap || g_o2n_commit.cap < PROBE_AT + PROBE_SIZE) {
+        return;
+    }
+    const uint64_t t0 = armGetSystemTick();
+    const __typeof__(g_o2n_heap_stat) was = g_o2n_heap_stat; /* the game's counts */
+    uint32_t cs, cb;
+    const uint32_t ws = probe_part(1ull << g_o2n_commit.shift, &cs);
+    const uint32_t wb = probe_part(HEAP_ALIGN, &cb);
+    g_o2n_heap_stat = was;
+    O2N_INFO("lazy memory: a read somewhere in 128 MiB of heap takes %u.%u ns in chunks of %lu "
+             "KiB and %u.%u in pages of 2 MiB from the cache, %u.%u and %u.%u from memory "
+             "(measured in %lu ms)",
+             ws / 10, ws % 10, (unsigned long)((1ull << g_o2n_commit.shift) >> 10), wb / 10,
+             wb % 10, cs / 10, cs % 10, cb / 10, cb % 10,
+             (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+}
+
 bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
 {
     return start(heap_size, chunk_shift, aliased);
@@ -577,6 +627,10 @@ static const char *const k_mem_state[] = {
     "insecure"};
 #define MEM_STATES (sizeof(k_mem_state) / sizeof(k_mem_state[0]))
 
+/* The most blocks the list walks: the store of RAM compression alone has
+   thousands. A list that stops there says so. */
+#define OUTSIDE_BLOCKS 32768
+
 /* The process's memory outside the lazy range, by state: logged when its total
    moved by 4 MiB or more since the last time (always when final). */
 static void log_outside(const O2nCommit *c, bool final)
@@ -587,7 +641,8 @@ static void log_outside(const O2nCommit *c, bool final)
     MemoryInfo mi;
     /* the memory behind an aliased heap (o2n/heapalias.h): lazy too */
     uint64_t b_lo = o2n_heap_b(lazy_lo), b_hi = b_lo + c->cap;
-    for (int guard = 0; guard < 8192; guard++) {
+    int guard = 0;
+    for (; guard < OUTSIDE_BLOCKS; guard++) {
         if (addr >= lazy_lo && addr < lazy_hi) {
             addr = lazy_hi; /* chunks are blocks of their own: not walked */
             continue;
@@ -636,8 +691,9 @@ static void log_outside(const O2nCommit *c, bool final)
         snprintf(line + len, sizeof(line) - len, ", other %lu", (unsigned long)(other >> 20));
     }
     O2N_INFO("memory: outside lazy memory %lu MiB mapped (MiB by state%s; io and reserved "
-             "not counted)",
-             (unsigned long)(total >> 20), len ? line : ": none");
+             "not counted%s)",
+             (unsigned long)(total >> 20), len ? line : ": none",
+             guard < OUTSIDE_BLOCKS ? "" : "; the list was cut");
 }
 
 /* Tenths of a MiB in n chunks. */
@@ -761,9 +817,13 @@ void o2n_commit_log_status(bool final)
         woken = woken < waits ? woken : waits;
         O2N_INFO("lazy memory: game threads waited %lu times for memory after a failed map "
                  "(each wait asks for a reclaim pass): %lu ran the full %lu ms, %lu ended early "
-                 "when memory was given back",
+                 "when memory was given back; %u passes for them found nothing; %lu times a "
+                 "thread let other faults through after %u waits",
                  (unsigned long)waits, (unsigned long)(waits - woken),
-                 (unsigned long)(O2N_COMMIT_OOM_WAIT_NS / 1000000ull), (unsigned long)woken);
+                 (unsigned long)(O2N_COMMIT_OOM_WAIT_NS / 1000000ull), (unsigned long)woken,
+                 __atomic_load_n(&c->oom_empty, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&c->oom_left, __ATOMIC_RELAXED),
+                 O2N_COMMIT_OOM_VISIT);
     }
     if (c->fail_count) {
         O2N_ERR("lazy memory: %u map(s) failed, the first for the chunk at 0x%lx: 0x%x",
@@ -810,18 +870,11 @@ uint64_t g_o2n_oom_woken;
 /* oom_gen as commit_asm.s's oom_wait read it before its signal (the
    exception entry: one thread at a time). */
 uint32_t g_o2n_oom_gen_seen;
-/* memory_wait_wake; a byte commit_asm.s reads too (oom_wait). */
-uint8_t g_o2n_oom_wake;
-#define g_oom_wake g_o2n_oom_wake
+static bool g_oom_wake; /* memory_wait_wake */
 
 void o2n_commit_set_oom_wake(bool on)
 {
     g_oom_wake = on;
-}
-
-bool o2n_commit_oom_wake(void)
-{
-    return g_oom_wake;
 }
 
 bool o2n_commit_oom_wait(O2nCommit *c)
@@ -830,10 +883,8 @@ bool o2n_commit_oom_wait(O2nCommit *c)
     __atomic_store_n(&c->oom_want, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&c->oom_waits, 1, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (g_oom_wake) {
-        /* The supervisor sleeps on oom_want (boot.c supervise). */
-        svcSignalToAddress(&c->oom_want, SignalType_Signal, 0, 1);
-    }
+    /* The supervisor sleeps on oom_want (boot.c supervise). */
+    svcSignalToAddress(&c->oom_want, SignalType_Signal, 0, 1);
     Result rc = svcWaitForAddress(&c->oom_gen, ArbitrationType_WaitIfEqual, (s32)g,
                                   (s64)O2N_COMMIT_OOM_WAIT_NS);
     /* Woken by a give-back, or oom_gen moved before the wait: not a try.
@@ -844,6 +895,46 @@ bool o2n_commit_oom_wait(O2nCommit *c)
         return false;
     }
     return true;
+}
+
+bool o2n_commit_oom_more(O2nCommit *c, O2nOomWaits *w)
+{
+    if (!w->on) {
+        w->on = true;
+        w->empty0 = __atomic_load_n(&c->oom_empty, __ATOMIC_ACQUIRE);
+    }
+    if (o2n_commit_oom_spent(c, w->waits, w->empty0)) {
+        return false;
+    }
+    w->waits += o2n_commit_oom_wait(c);
+    return true;
+}
+
+/* As commit_asm.s's oom_more and oom_wait. */
+O2nOomNext o2n_commit_entry_wait(O2nCommit *c, uint32_t *visit)
+{
+    uint32_t run = __atomic_load_n(&c->oom_run, __ATOMIC_RELAXED);
+    if (!run) {
+        __atomic_store_n(&c->oom_empty0, __atomic_load_n(&c->oom_empty, __ATOMIC_ACQUIRE),
+                         __ATOMIC_RELAXED);
+    }
+    if (o2n_commit_oom_spent(c, run, __atomic_load_n(&c->oom_empty0, __ATOMIC_RELAXED))) {
+        return O2N_OOM_SPENT;
+    }
+    if (*visit >= O2N_COMMIT_OOM_VISIT) {
+        __atomic_add_fetch(&c->oom_left, 1, __ATOMIC_RELAXED);
+        return O2N_OOM_LEAVE;
+    }
+    (*visit)++;
+    if (o2n_commit_oom_wait(c)) {
+        __atomic_store_n(&c->oom_run, run + 1, __ATOMIC_RELAXED);
+    }
+    return O2N_OOM_AGAIN;
+}
+
+void o2n_commit_entry_mapped(O2nCommit *c)
+{
+    __atomic_store_n(&c->oom_run, 0, __ATOMIC_RELAXED);
 }
 
 /* oom_waits at the last signal: a thread counts its wait before it reads

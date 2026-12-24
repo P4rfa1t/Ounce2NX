@@ -39,6 +39,18 @@
 
 #define O2N_SD_ROOT "sdmc:/switch/ounce2nx"
 #define O2N_GAMES_DIR O2N_SD_ROOT "/games"
+/* Frame generation's network: made on a PC from the player's own
+   Lossless.dll (third_party/limitlessnx/tools/lsfg_convert.py). */
+#define O2N_FG_PACK_PATH O2N_SD_ROOT "/limitlessnx-network.pack"
+/* Larger than any pack (one is about 475 KiB): read no more of a file. */
+#define O2N_FG_PACK_MAX (4u << 20)
+/* frame_generation_target = auto, as O2nConfig and O2nGameInfo hold it (60
+   and 30 are held as they are). */
+#define O2N_FG_TARGET_AUTO 1u
+/* frame_generation_ui_shader lines a game.ini may have. */
+#define O2N_FG_UI_SHADERS 8u
+/* frame_generation_ui_draw lines a game.ini may have. */
+#define O2N_FG_UI_DRAWS 8u
 /* Shared logs: a title that did not find its folder, and titles built
    before each game had its own (O2N_GAME_LOG_DIR). */
 #define O2N_LOG_DIR O2N_SD_ROOT "/logs"
@@ -47,6 +59,8 @@
 /* In a game's folder: starts the draw dump when present ("after M frames
    N", nvn_dk.c). */
 #define O2N_DRAWDUMP_NAME "drawdump.txt"
+/* In a game's folder: a frame bench's request (o2n/framebench.h). */
+#define O2N_FRAMEBENCH_NAME "framebench.txt"
 /* In a game's folder: each module the game loads with nn::ro, kept once as
    <build ID>.nro for the PC shader extractor (src/runtime/ro.c,
    scripts/sdftp.py pull-modules). */
@@ -98,6 +112,9 @@ typedef struct {
     O2nBootStop boot_stop;
     uint32_t retry_stop;  /* 0 = never stop a retry loop */
     bool overlay;         /* status strip over the game's picture (frames, activity, log) */
+    /* The title's start screen before the game, where + or - opens the
+       settings app (src/game/main.c). */
+    bool start_screen;
     /* Video recording (holding Capture): the runtime gives am
        O2N_VIDEO_CAPTURE_BYTES of transfer memory at boot. Needs the title's
        NACP VideoCapture = 1, which pack-game writes. */
@@ -147,6 +164,27 @@ typedef struct {
        settings app); until then the profile's (O2nGameInfo). */
     uint32_t fourth_core;
     bool fourth_core_set;
+    /* frame_generation = off|quality|performance (O2nFrameGen): frames made
+       between the game's own, for a game whose game.ini offers it
+       (O2nGameInfo frame_generation_offered). frame_generation_set: it came
+       from the file (or the settings app); until then the profile's, where
+       the network is there (o2n_config_framegen), and the file gets no
+       line. */
+    uint32_t frame_generation;
+    bool frame_generation_set;
+    /* frame_generation_target = 60|30|auto: the frames a second frame
+       generation shows (o2n/fgsched.h). 60 (the default): presents of
+       interval 2 to 4 get frames made, a new picture at every refresh. 30:
+       presents of interval 3 and 4 get them, a new picture every second
+       refresh; those of interval 2 are shown as they are. auto
+       (O2N_FG_TARGET_AUTO): each present by its interval, 60 for interval
+       2 (a game at 30), 30 for 3 and 4 (at 20 or 15). Another value is
+       ignored.
+       frame_generation_target_set: it came from the file (or the settings
+       app); until then the profile's (O2nGameInfo frame_generation_target),
+       60 without one. */
+    uint32_t frame_generation_target;
+    bool frame_generation_target_set;
     /* console_mode = auto|handheld|docked (O2nConsoleMode): the console mode
        the game is told, by am's GetOperationMode, GetPerformanceMode and
        GetDefaultDisplayResolution answers (ipc.c). handheld and docked hold
@@ -160,6 +198,13 @@ typedef struct {
        perf_profile). */
     uint32_t perf_profile;
     bool perf_profile_set;
+    /* language = console|<code>: the language the game is told
+       (GetDesiredLanguage, ipc.c), a language code such as pt-BR; empty
+       (console) passes the console's answer. language_set: it came from the
+       file (or the settings app); until then o2n_config_game_defaults takes
+       game.ini's (O2nGameInfo language). */
+    char language[8];
+    bool language_set;
     /* The picture sent when docked: 720 (the default; the console scales
        1280x720 to the TV) or 1080 (the runtime stretches it to
        O2N_OUTPUT_DOCKED_WIDTH x HEIGHT). Handheld is always 1280x720. Not
@@ -188,7 +233,16 @@ typedef struct {
 void o2n_config_defaults(O2nConfig *cfg);
 /* Missing file: defaults, returns true. Unknown keys are ignored. */
 bool o2n_config_load(O2nConfig *cfg, const char *path);
+/* Writes cfg into the file at path. Its comments and unknown keys stay, and
+   a key with a _set flag has a line only when that is set. False when it
+   cannot be read or written: the file is then as it was. */
 bool o2n_config_save(const O2nConfig *cfg, const char *path);
+/* The same, but a key the file does not have gets a line only when it differs
+   from def: a default that changes later then reaches the player. */
+bool o2n_config_save_changed(const O2nConfig *cfg, const O2nConfig *def, const char *path);
+/* A save cut off between its last two steps leaves only the new file, beside
+   path: puts it in its place. One left over beside the file is deleted. */
+void o2n_config_repair(const char *path);
 /* Sets the player's choice for option `name` (adds it if new; false when the
    table is full or the name is invalid). */
 bool o2n_config_set_option(O2nConfig *cfg, const char *name, bool on);
@@ -197,6 +251,15 @@ typedef enum {
     O2N_MEMORY_LAZY = 0, /* heap mapped on first touch (o2n/commit.h); default */
     O2N_MEMORY_REAL = 1, /* the game gets real heap memory, as much as is free */
 } O2nMemoryMode;
+
+/* frame_generation (the settings file and game.ini): frames made between
+   the game's own, with limitlessNX's quality or performance network (the
+   runtime's nvn_fg.c). */
+typedef enum {
+    O2N_FG_OFF = 0,
+    O2N_FG_QUALITY = 1,
+    O2N_FG_PERFORMANCE = 2,
+} O2nFrameGen;
 
 /* console_mode (the settings file): the console mode the game is told. */
 typedef enum {
@@ -304,6 +367,7 @@ enum {
     O2N_SCENE_INTERVAL = 7, /* the least present interval the fps limit asks for
                                (60 / fps_limit rounded up, 1 without a limit),
                                always */
+    O2N_SCENE_LIMIT = 8,    /* the fps limit itself (60 without one), always */
 };
 typedef struct {
     O2nPatch site;    /* new_word: the word, the movz to fill in, or 0: a data word */
@@ -341,6 +405,12 @@ typedef struct {
 
 enum { O2N_BARRIER_L2_OFF = 0, O2N_BARRIER_L2_ON = 1, O2N_BARRIER_L2_ALTERNATE = 2 };
 enum { O2N_BIND_CACHE_OFF = 0, O2N_BIND_CACHE_ON = 1, O2N_BIND_CACHE_ALTERNATE = 2 };
+enum {
+    O2N_PRESENT_WAIT_SERVICE = 0,
+    O2N_PRESENT_WAIT_GAME = 1,
+    O2N_PRESENT_WAIT_DISPLAY = 2,
+    O2N_PRESENT_WAIT_ALTERNATE = 3,
+};
 enum { O2N_GS_FOLD_OFF = 0, O2N_GS_FOLD_ON = 1, O2N_GS_FOLD_ALTERNATE = 2 };
 enum { O2N_LOCK_SPIN_OFF = 0, O2N_LOCK_SPIN_ON = 1, O2N_LOCK_SPIN_ALTERNATE = 2 };
 enum {
@@ -456,6 +526,11 @@ typedef struct {
        chunk (o2n/zheat.h), instead of letting every hot chunk go again
        together each ZRAM_HOT_LAPS laps. A bad value sets mem_bad_line. */
     bool zram_hot_backoff;
+    /* zram_parallel = on | off (default on): with the heap as aliases, chunks
+       RAM compression took are brought back outside the exception entry, on
+       several threads at a time (o2n/zram.h O2nZramOut). A bad value sets
+       mem_bad_line. */
+    bool zram_parallel;
     /* shader_prefetch_mib (0..64, default 0): how much the shader prefetch
        keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
        entries. */
@@ -467,9 +542,8 @@ typedef struct {
     uint32_t reclaim_urgent_below_mib;
     /* memory_wait_wake = off | on (default off): a game thread whose map
        failed for want of memory is woken as soon as a reclaim gives memory
-       back, instead of sleeping 5 ms between tries, and it wakes the
-       supervisor for a reclaim pass at once instead of at its round (100 ms
-       without diagnostics). A bad value sets mem_bad_line. */
+       back, instead of sleeping 5 ms between tries. A bad value sets
+       mem_bad_line. */
     bool memory_wait_wake;
     /* The first line of a key the runtime no longer takes (1-based, 0 if
        none) and which key it is (o2n_config_gone names it and says why):
@@ -505,7 +579,8 @@ typedef struct {
     uint32_t exefs_hide_bad_line;
     /* The language the game is told it is to use (IApplicationFunctions
        21, GetDesiredLanguage), in place of the console's: a language code
-       such as "en-US". Empty: the console's answer. An invalid value sets
+       such as "en-US". Empty: the console's answer. The default of the
+       settings' language (O2nConfig language). An invalid value sets
        language_bad_line; the boot then refuses. */
     char language[8];
     uint32_t language_bad_line;
@@ -556,6 +631,13 @@ typedef struct {
        gs_fold_bad_line; the boot refuses. */
     uint32_t gs_fold;
     uint32_t gs_fold_bad_line;
+    /* gpu_subtiling = shader | 0xNNNNNNNN: the GPU's
+       SET_SUBTILING_PERF_KNOB_A for every pixel shader (o2n/dksh_edit.h),
+       how much of its memory one subtile of pixel work may take. 0, shader
+       (the default): the value each module has. An invalid line sets
+       subtiling_bad_line; the boot refuses. */
+    uint32_t subtiling;
+    uint32_t subtiling_bad_line;
     /* lock_spin = off | on | alternate: whether the call gate, before the
        kernel's wait for a game lock (svcArbitrateLock), checks the lock word
        for a few microseconds in case its owner frees it (O2N_LOCK_SPIN_*,
@@ -602,7 +684,8 @@ typedef struct {
     /* gpu_clear_skip = on | off | alternate: whether a clear that repeats
        the last one exactly (same targets, values and masks, a scissor
        inside the earlier one, nothing that writes memory in between, one
-       submit) is left out (O2N_CLEAR_SKIP_*, o2n/clearskip.h). On by
+       submit) is left out (O2N_CLEAR_SKIP_*, o2n/clearskip.h), and one that
+       an earlier submit sent, when nothing wrote the target since. On by
        default. alternate switches with every frame pacing summary, like
        gpu_barrier_l2. An invalid line sets clear_skip_bad_line; the boot
        refuses. */
@@ -622,8 +705,7 @@ typedef struct {
        fence, before the GPU has passed it (O2N_SYNC_AHEAD_*): the game
        prepares the frame that is not shown while the GPU still draws the
        shown one. Only for a game whose frames that are not shown write
-       nothing the GPU still reads (docs/architecture.md, "Sync waits
-       answered ahead"). Off by default. alternate switches with every
+       nothing the GPU still reads. Off by default. alternate switches with every
        frame pacing summary, like gpu_barrier_l2. An invalid line sets
        sync_ahead_bad_line; the boot refuses. */
     uint32_t sync_ahead;
@@ -634,8 +716,7 @@ typedef struct {
        handed that frame's work to the GPU and the GPU has passed the
        frame before (O2N_FRAME_AHEAD_*): the game builds its next frame
        while the GPU draws this one, never more than one frame ahead. Only
-       for a game that keeps the data of two frames apart
-       (docs/architecture.md, "Frame ahead"). Off by default. alternate
+       for a game that keeps the data of two frames apart. Off by default. alternate
        switches with every frame pacing summary. An invalid line sets
        frame_ahead_bad_line; the boot refuses. */
     uint32_t frame_ahead;
@@ -750,6 +831,91 @@ typedef struct {
        refuses. */
     uint32_t fourth_core;
     uint32_t fourth_core_bad_line;
+    /* frame_generation = off | quality | performance (O2nFrameGen): the
+       line offers frame generation for this game (the settings app's Frame
+       generation row, O2nConfig frame_generation) and is its default until
+       the player picks one, where its network is in the title or on the
+       card (o2n_config_framegen). On, it runs in gpu_present_wait = game's
+       pending presents, which the boot turns on for that run. A bad value
+       sets frame_generation_bad_line; the boot refuses. */
+    uint32_t frame_generation;
+    bool frame_generation_offered;
+    uint32_t frame_generation_bad_line;
+    /* frame_generation_flow = 25 to 100: the generator's flow scale in
+       percent, its motion grid against the picture (0: none given, the
+       generator's 25). A bad value sets frame_generation_flow_bad_line;
+       the boot refuses. */
+    uint32_t frame_generation_flow;
+    uint32_t frame_generation_flow_bad_line;
+    /* frame_generation_target = 60 | 30 | auto: the default of the Frame
+       generation target row (O2nConfig frame_generation_target) until the
+       player picks one (0: none given, 60). A bad value sets
+       frame_generation_target_bad_line; the boot refuses. */
+    uint32_t frame_generation_target;
+    uint32_t frame_generation_target_bad_line;
+    /* frame_generation_ahead = off | on | alternate (default off, 0; on
+       1; alternate 2): a present's later made frames are generated right
+       after its first picture is presented, in a command list of their
+       own, and their stages only copy them (nvn_fg.c o2n_fg_ahead).
+       alternate switches it with every frame pacing summary. A bad value sets
+       frame_generation_ahead_bad_line; the boot refuses. */
+    uint32_t frame_generation_ahead;
+    uint32_t frame_generation_ahead_bad_line;
+    /* frame_generation_delay = off | on (default off): every shown picture
+       is one refresh later (16.7 ms more lag). Slot j of a present of
+       interval k shows the frame at j / k: slot 0 the game's frame before,
+       copied in a list of its own that waits for nothing, so the first
+       made frame that needs the game's new frame is due a refresh or more
+       after the refresh that frame would have used (nvn_dk.c present_fg).
+       Not at target 30 for an even interval, whose slot 0 shows nothing.
+       frame_generation_ahead does nothing with it. A bad value sets
+       frame_generation_delay_bad_line; the boot refuses. */
+    bool frame_generation_delay;
+    uint32_t frame_generation_delay_bad_line;
+    /* frame_generation_pace = off | on | alternate (default off, 0; on 1;
+       alternate 2): the pictures follow the game's real frame time instead
+       of its present interval (o2n/fgpace.h): a game frame that takes
+       longer gets more made frames, evenly spaced, not the last picture
+       again. Slot 0 shows the game's frame before, as with
+       frame_generation_delay; that and frame_generation_ahead do nothing
+       with it. alternate switches it with every frame pacing summary. A
+       bad value sets frame_generation_pace_bad_line; the boot refuses. */
+    uint32_t frame_generation_pace;
+    uint32_t frame_generation_pace_bad_line;
+    /* frame_generation_ui = off | on | alternate (default off, 0; on 1;
+       alternate 2): the game's UI stays still in made frames. After each
+       dispatch of a frame_generation_ui_shader the picture (its image 0) is
+       copied; where the present's window texture differs from that copy,
+       the game drew over it (its UI), and limitlessNX keeps those pixels as
+       drawn (its UI masks, nvn_fg.c o2n_fg_ui_clean). alternate switches it
+       with every frame pacing summary. A bad value sets
+       frame_generation_ui_bad_line; the boot refuses. */
+    uint32_t frame_generation_ui;
+    uint32_t frame_generation_ui_bad_line;
+    /* frame_generation_ui_shader = <key> (at most O2N_FG_UI_SHADERS lines):
+       a compute shader, by its key in the shader pack (a shader_swap
+       replacement's own key), whose image 0 is the finished scene before
+       the game draws its UI over it. A bad or excess line sets
+       frame_generation_ui_shader_bad_line; the boot refuses. */
+    uint64_t frame_generation_ui_shader[O2N_FG_UI_SHADERS];
+    uint32_t frame_generation_ui_shader_count;
+    uint32_t frame_generation_ui_shader_bad_line;
+    /* frame_generation_ui_draw = <key> (at most O2N_FG_UI_DRAWS lines): a
+       pixel shader, by its key, whose draw puts the last layer of the scene
+       over the picture before the UI (a screen drawn another way, such as a
+       map, or a full-screen layer over it): the bound picture is copied just
+       after its draw on a target the copies' size and format, in a frame
+       with a copy already only if nothing else was drawn onto that picture
+       since. A bad or excess line sets frame_generation_ui_draw_bad_line;
+       the boot refuses. */
+    uint64_t frame_generation_ui_draw[O2N_FG_UI_DRAWS];
+    uint32_t frame_generation_ui_draw_count;
+    uint32_t frame_generation_ui_draw_bad_line;
+    /* picture_pack = on | off (default off): the files of pictures.pack
+       (o2n/romfs.h) in place of the RomFS's own. A bad value sets
+       picture_pack_bad_line; the boot refuses. */
+    uint32_t picture_pack;
+    uint32_t picture_pack_bad_line;
     /* gpu_readback = on | off (default off): with diagnostics, the pass
        readback and the periodic diagnostic frames. A bad value sets
        readback_bad_line; the boot refuses. */
@@ -782,14 +948,19 @@ typedef struct {
        A bad value sets zalias_probe_bad_line; the boot refuses. */
     uint32_t zalias_probe;
     uint32_t zalias_probe_bad_line;
-    /* gpu_present_wait = service | game (default service): who waits for
-       the display. service (0): the graphics service thread waits for a
-       swapchain image at each present, and the work queued after it waits
-       with it; the game's window textures are free at once. game (1): a
-       present without a free image waits while later work runs, and the
-       game waits for its window texture (nvnWindowAcquireTexture's sync),
-       as on the console. A bad value sets present_wait_bad_line; the boot
-       refuses. */
+    /* gpu_present_wait = service | game | display | alternate (default
+       service; O2N_PRESENT_WAIT_*): who waits for the display. service: the
+       graphics service thread waits for a swapchain image at each present,
+       and the work queued after it waits with it; the game's window
+       textures are free at once. game: a present without a free image waits
+       while later work runs, and the game waits for its window texture
+       (nvnWindowAcquireTexture's sync), as on the console. display: as
+       game, and that wait lasts until the GPU has finished the frame of
+       the game's last present and the display has let go of the image it
+       goes into, so the GPU never waits for the display behind the next
+       frame's work. alternate switches between game and display at each
+       frame pacing summary. A bad value sets present_wait_bad_line; the
+       boot refuses. */
     uint32_t present_wait;
     uint32_t present_wait_bad_line;
     /* gpu_serialize = off | lists | calls | queues | kick | own (a
@@ -998,10 +1169,15 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path);
 /* Whether option k (0-based index into gi->option) is on: the player's
    choice in cfg if there is one (*chosen = true), else the default. For a
    member of a group, a choice for any member decides: the first member
-   chosen on is on, the others are off. A member of the upscale group
+   chosen on is on, the others are off. A choice of a member the game no
+   longer has decides nothing (o2n_option_choice_gone): the default holds.
+   A member of the upscale group
    follows cfg's upscaling instead (o2n_upscaling_member; with none, the
    plain member), and *chosen says whether upscaling is set. */
 bool o2n_option_on(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t k, bool *chosen);
+/* The player chose a member of name's group that gi no longer declares: the
+   choices saved with it for the group's other members count no more. */
+bool o2n_option_choice_gone(const O2nGameInfo *gi, const O2nConfig *cfg, const char *name);
 /* The length of name's group ("res" in "res:720"), 0 if it has none. */
 size_t o2n_option_group_len(const char *name);
 /* True if a and b are members of the same group. */
@@ -1041,6 +1217,9 @@ bool o2n_scene_live(const O2nGameInfo *gi);
    the game steps its own frame rate, which the fps limit sets in whole
    refreshes. */
 bool o2n_scene_interval(const O2nGameInfo *gi);
+/* Whether the profile reads the fps limit itself (scene_size limit): the game
+   can run at any limit, not only at 60 over a whole number. */
+bool o2n_scene_limit(const O2nGameInfo *gi);
 /* The address live.lo and live.hi sites get (boot: the runtime's live
    scene size, o2n/gfx.h; 0 until set, as in the host tools). */
 void o2n_scene_set_live_addr(uint64_t addr);
@@ -1055,7 +1234,12 @@ bool o2n_scene_choice(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoic
    ("option = up:fsr1 on ..."), else none. Boot and the settings app call
    it after loading both files. */
 void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi);
-/* Reset to defaults: deletes the settings file at path (a game without one
+/* The frame_generation in effect after o2n_config_game_defaults: the
+   player's choice, else the profile's when network (the title holds frame
+   generation's network, or the card does), else off. The network is
+   optional: a game without it starts with frame generation off. */
+uint32_t o2n_config_framegen(const O2nConfig *cfg, bool network);
+/* Reset all settings: deletes the settings file at path (a game without one
    starts with the defaults, as after a fresh install, and follows its
    profile's defaults when they change), then sets cfg to what loading would
    give now: the defaults, and gi's (NULL: none) on top. False, and cfg left

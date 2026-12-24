@@ -25,6 +25,7 @@ holding all of it is a profile too.
 import os
 import re
 import struct
+import sys
 
 PROFILE_NAME = "profile.ini"
 LOCAL_NAME = "local.ini"
@@ -32,7 +33,7 @@ PATCH_DIR = "patches"
 VERSIONS_DIR = "versions"  # versions/<version>/ of a profile of several updates
 VERSION_NAME = "version.ini"
 # The title keys a version's version.ini may hold (the others are shared).
-VERSION_TITLE_KEYS = ("module_id", "game_version")
+VERSION_TITLE_KEYS = ("module_id", "game_version", "dump")
 # games/local.ini.template: what local.ini holds, with comments; copied by
 # hand for a game already in games/, filled in by pack-game.py new.
 TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -40,25 +41,32 @@ TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 # Only in profile.ini of a profile folder: make game reads them.
 TITLE_KEYS = ("name", "folder", "title_id", "version", "author", "display_version",
               "save_size", "save_journal_size", "save_size_max", "save_journal_size_max",
-              "module_id", "game_version", "experimental", "overclocking")
+              "module_id", "game_version", "experimental", "overclocking", "dump")
+# dump = v1 <part> files=<n> bytes=<n> sha256=<hex>: the dump the profile was
+# made with (scripts/o2n_dumprec.py), a line per part; never in game.ini.
 # overclocking = required: the game needs the console overclocked to play
 # well (the desktop app lists such games apart); the default not_required.
 OVERCLOCKING = ("not_required", "required")
 # Read only by the shader pack build (tools/shaders/o2n_shbuild.py), never
 # written to the console's game.ini.
-SHADER_BUILD_KEYS = ("shader_host", "shader_image")
+SHADER_BUILD_KEYS = ("shader_host", "shader_image", "shader_trim")
 # performance_profile = 0x<configuration> (game.ini): the default of the
 # game's Performance profile row in the settings app, the apm configuration
 # the runtime asks for in handheld mode (o2n_perf_profiles in
 # src/common/config.c). The first is the default, without the line.
 PERF_PROFILES = ("0x92220007", "0x92220008", "0x00020004", "0x00010000")
 # Only in local.ini of a profile folder: paths on this machine, how the
-# movies are re-encoded (the desktop app's Movies row) and the DLC the
-# player turned off (dlc_off: their IDs; scripts/sdftp.py push-dlc).
-PATH_KEYS = ("exefs", "icon", "shader_pack", "movie_pack", "dlc")
+# movies are re-encoded (the desktop app's Movies row), the DLC the
+# player turned off (dlc_off: their IDs; scripts/sdftp.py push-dlc) and
+# whether the title carries the game's files (packed: on or off; unset:
+# on; scripts/pack-game.py pack --packed or --runtime-only) and whether the
+# module dump NSP does (module_dump_packed: on or off; unset: as the title).
+PATH_KEYS = ("exefs", "icon", "shader_pack", "movie_pack", "pictures", "dlc")
 MOVIE_DEFAULTS = {"movie_size": "1280x720", "movie_fps": "30"}
 MOVIE_MAX = (1280, 720)  # the largest movie_size (o2n_movies.py --max)
-LOCAL_KEYS = PATH_KEYS + ("handheld_clocks", "movie_size", "movie_fps", "dlc_off")
+LOCAL_KEYS = PATH_KEYS + ("handheld_clocks", "movie_size", "movie_fps", "dlc_off", "packed",
+                          "module_dump_packed")
+PACKED_VALUES = ("on", "off")  # packed = off: the runtime only; unset: on
 # Local keys older desktop apps wrote: still taken, no longer read (the app
 # always re-encodes to MOVIE_DEFAULTS; the settings app's Performance
 # profile row took the place of handheld_clocks).
@@ -295,6 +303,10 @@ def lines(path, version=None):
                 v = line.split("=", 1)[1].split(" #", 1)[0].strip().lower()
                 if v not in ("0", "1", "yes", "no", "true", "false", "on", "off"):
                     raise ProfileError("%s: experimental must be 1 or 0" % at)
+            if k in ("packed", "module_dump_packed"):
+                v = line.split("=", 1)[1].split(" #", 1)[0].strip()
+                if v not in PACKED_VALUES:
+                    raise ProfileError("%s: %s must be on or off" % (at, k))
             if k == "overclocking":
                 v = line.split("=", 1)[1].split(" #", 1)[0].strip()
                 if v not in OVERCLOCKING:
@@ -322,6 +334,24 @@ def lines(path, version=None):
     return out
 
 
+def pictures(path):
+    """What the game's smaller menu pictures are made of, when its profile
+    has picture_pack = on: {"files": the picture_files patterns, "table": the
+    picture_table path or ""} (paths in the RomFS; tools/host/o2n_pictures.py
+    --files and --table); else None."""
+    on, globs, table = False, [], ""
+    for _at, line in lines(path):
+        k, _, v = line.partition("=")
+        k, v = k.strip(), v.split(" #", 1)[0].strip()
+        if k == "picture_pack":
+            on = v == "on"
+        elif k == "picture_files":
+            globs += v.split()
+        elif k == "picture_table":
+            table = v
+    return {"files": globs, "table": table} if on and globs else None
+
+
 def local_from_template(exefs):
     """local.ini's text: the template with its exefs line filled in."""
     with open(TEMPLATE) as f:
@@ -346,9 +376,13 @@ def where_local(path):
 # titles/<name>.nsp and the shader packs the desktop app builds in
 # packs/<folder>/shaders.pack (a folder each: the fix pack and the storage
 # table sit beside a pack under fixed names). Unset, titles go to
-# <repo>/build/games and packs stay where they are built. The runtime and
-# the settings app are Ounce2NX's own and stay in <repo>/build.
+# <repo>/build/games (default_titles) and packs stay where they are built.
+# O2N_TITLES, when set, is the titles' own folder (<name>.nsp in it),
+# wherever the packs go.
+# The runtime and the settings app are Ounce2NX's own and stay in
+# <repo>/build.
 OUTPUT_ENV = "O2N_OUTPUT"
+TITLES_ENV = "O2N_TITLES"
 
 
 def in_wsl():
@@ -364,6 +398,24 @@ def in_wsl():
 
 WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):(?:[\\/](.*))?$")
 WSL_SHARE_RE = re.compile(r"^[\\/]{2}wsl(?:\$|\.localhost)[\\/][^\\/]+(?:[\\/](.*))?$", re.I)
+
+
+def default_work_root():
+    """A per-user data folder, outside the checkout (make clean removes build/)."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+        return os.path.join(base, "Ounce2NX", "work")
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Ounce2NX/work")
+    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(base, "ounce2nx", "work")
+
+
+def work_root():
+    """Where big files are made: shader packs, movies, packed game data
+    (O2N_WORK, else default_work_root())."""
+    return os.path.abspath(os.path.expanduser(
+        user_path(os.environ.get("O2N_WORK", "")) or default_work_root()))
 
 
 def user_path(text, wsl=None):
@@ -398,15 +450,74 @@ def output_root():
     return os.path.abspath(o) if o else None
 
 
+def titles_root():
+    """The titles' own folder, or None (then they go into the output
+    folder's titles/, or default_titles)."""
+    t = user_path(os.environ.get(TITLES_ENV, ""))
+    return os.path.abspath(t) if t else None
+
+
+def installed_in(repo):
+    """The desktop app's data folder, when the app installed this checkout
+    there (checkouts/<name>-<commit>, tools/engine/o2n_fetch.py), else None."""
+    parent = os.path.dirname(os.path.abspath(repo))
+    if os.path.basename(parent) == "checkouts" and \
+            os.path.isfile(os.path.join(repo, ".o2n-source.json")):
+        return os.path.dirname(parent)
+    return None
+
+
+def default_titles(repo):
+    """Where titles go when no folder is chosen: build/games of a source
+    checkout. The versions the desktop app installs share titles/ in its
+    data folder, so a new version finds what an earlier one built."""
+    data = installed_in(repo)
+    return os.path.join(data, "titles") if data else os.path.join(repo, "build", "games")
+
+
+def titles_dir(repo):
+    """The folder titles are built into."""
+    root = output_root()
+    return titles_root() or (os.path.join(root, "titles") if root else default_titles(repo))
+
+
 def title_name(name, folder):
     """The title's file name (without .nsp) from the profile's name."""
     return re.sub(r"[^A-Za-z0-9 ._()\-]", "", name).strip() or folder
 
 
 def nsp_path(repo, name, folder):
-    root = output_root()
-    d = os.path.join(root, "titles") if root else os.path.join(repo, "build", "games")
-    return os.path.join(d, title_name(name, folder) + ".nsp")
+    return os.path.join(titles_dir(repo), title_name(name, folder) + ".nsp")
+
+
+def update_path(repo, name, folder):
+    """The update of the title that carries the game's files, beside it
+    (pack-game.py --update)."""
+    return os.path.join(titles_dir(repo), title_name(name, folder) + " Update.nsp")
+
+
+def packed(local):
+    """Whether the title carries the game's files: local.ini packed, on
+    unless it is off. local: the profile's keys."""
+    return (local.get("packed") or "").split(" #", 1)[0].strip() != "off"
+
+
+def module_dump_packed(local):
+    """Whether the module dump NSP carries the game's files: local.ini
+    module_dump_packed (on or off), else as the title (packed). local: the
+    profile's keys."""
+    v = (local.get("module_dump_packed") or "").split(" #", 1)[0].strip()
+    if v in PACKED_VALUES:
+        return v == "on"
+    return packed(local)
+
+
+def module_dump_path(repo, name, folder):
+    """The module dump NSP, beside the title: the title made for the first
+    run of a game that loads modules (they are fetched after it); a packed
+    one without the shader pack, which needs them."""
+    p = nsp_path(repo, name, folder)
+    return p[:-len(".nsp")] + " (module dump).nsp"
 
 
 def pack_path(folder, version=None):

@@ -18,18 +18,18 @@ using brls::Application;
 
 namespace color
 {
-NVGcolor window() { return nvgRGB(20, 25, 28); }
-NVGcolor panel() { return nvgRGB(27, 33, 37); }
+NVGcolor window() { return nvgRGB(18, 23, 26); }
+NVGcolor panel() { return nvgRGB(26, 32, 36); }
 NVGcolor field() { return nvgRGB(35, 43, 48); }
 NVGcolor hover() { return nvgRGBA(255, 255, 255, 12); }
-NVGcolor line() { return nvgRGB(46, 55, 60); }
+NVGcolor line() { return nvgRGB(42, 51, 56); }
 NVGcolor text() { return nvgRGB(230, 235, 237); }
 NVGcolor text2() { return nvgRGB(160, 171, 177); }
-NVGcolor text3() { return nvgRGB(110, 121, 128); }
+NVGcolor text3() { return nvgRGB(127, 139, 146); }
 NVGcolor accent() { return nvgRGB(60, 207, 171); }
 NVGcolor accentHover() { return nvgRGB(92, 222, 190); }
 NVGcolor onAccent() { return nvgRGB(6, 35, 28); }
-NVGcolor ok() { return nvgRGB(92, 191, 133); }
+NVGcolor ok() { return accent(); }
 NVGcolor warn() { return nvgRGB(227, 174, 74); }
 NVGcolor bad() { return nvgRGB(238, 106, 100); }
 NVGcolor alpha(NVGcolor c, float a)
@@ -55,6 +55,8 @@ std::set<SDL_Scancode> g_swallowed; // keys whose KEYDOWN borealis did not see
 std::set<Pressable*> g_live;
 SDL_Cursor* g_cursors[3] = {};
 brls::View* g_parking = nullptr; // setParkingFocus
+bool g_parked = false;           // the focus waits there: its control was cleared away
+brls::Rect g_focusAt;            // where the focus was last seen
 int g_cursor = 0;
 
 struct Dialog
@@ -64,6 +66,8 @@ struct Dialog
     std::function<void()> no;
     std::function<void()> other; // a third answer (choose)
     bool enterYes = true; // Enter says yes; false: Cancel is the default
+    brls::View* from = nullptr; // what opened it: the keyboard goes back there
+    bool menu = false;
 };
 std::vector<Dialog> g_dialogs;
 
@@ -120,6 +124,17 @@ bool inside(brls::View* v, brls::View* outer)
     return false;
 }
 
+// A control that has not been deleted.
+bool alive(brls::View* v)
+{
+    for (Pressable* p : g_live) {
+        if (static_cast<brls::View*>(p) == v) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void scaleFix()
 {
     // One unit is one point: a larger window shows more, it does not
@@ -141,9 +156,6 @@ brls::Point logical(int x, int y)
 {
     // The same as borealis's mouse position.
     float sf = Application::getPlatform()->getVideoContext()->getScaleFactor();
-#ifdef __APPLE__
-    sf = 1.0f;
-#endif
     return { x * sf / Application::windowScale, y * sf / Application::windowScale };
 }
 
@@ -153,7 +165,9 @@ void focusables(brls::View* v, std::vector<brls::View*>& out)
         return;
     }
     if (auto p = dynamic_cast<Pressable*>(v)) {
-        if (p->isEnabled()) {
+        // The current one too when it went inactive (Build after Enter):
+        // the next key goes on from it.
+        if (p->isEnabled() || v == Application::getCurrentFocus()) {
             out.push_back(v);
         }
         return;
@@ -204,6 +218,175 @@ void moveFocus(int dir)
     int next = at < 0 ? (dir > 0 ? 0 : n - 1) : ((at + dir) % n + n) % n;
     Application::giveFocus(list[next]);
     scrollIntoView(list[next]);
+}
+
+Pane* paneOf(brls::View* v)
+{
+    for (; v; v = v->getParent()) {
+        if (auto p = dynamic_cast<Pane*>(v)) {
+            return p;
+        }
+    }
+    return nullptr;
+}
+
+// The last arrow key's move: the opposite arrow leads back.
+struct
+{
+    brls::View* from = nullptr;
+    brls::View* to   = nullptr;
+    SDL_Keycode key  = 0;
+} g_arrow;
+
+SDL_Keycode opposite(SDL_Keycode k)
+{
+    return k == SDLK_LEFT ? SDLK_RIGHT : k == SDLK_RIGHT ? SDLK_LEFT : k == SDLK_UP ? SDLK_DOWN
+                                                                                    : SDLK_UP;
+}
+
+struct Span
+{
+    float lo, hi;
+
+    // How far apart two are, 0 where they overlap.
+    float off(const Span& o) const { return std::max({ 0.0f, lo - o.hi, o.lo - hi }); }
+};
+
+Span spanOf(brls::View* v, bool horizontal)
+{
+    brls::Rect r = v->getFrame();
+    return horizontal ? Span{ r.getMinX(), r.getMaxX() } : Span{ r.getMinY(), r.getMaxY() };
+}
+
+// An arrow key. Up and down: the next row of the pane, there the control
+// closest to the current one. Left and right: the next control of the row,
+// from its last one the next pane.
+void moveFocusBy(SDL_Keycode k)
+{
+    std::vector<brls::View*> list;
+    focusables(topRoot(), list);
+    brls::View* cur = Application::getCurrentFocus();
+    brls::View* at  = nullptr;
+    for (brls::View* v : list) {
+        if (inside(cur, v)) {
+            at = v;
+        }
+    }
+    bool across = k == SDLK_LEFT || k == SDLK_RIGHT;
+    bool ahead  = k == SDLK_RIGHT || k == SDLK_DOWN;
+    if (!at) {
+        moveFocus(ahead ? 1 : -1);
+        return;
+    }
+    brls::View* to = nullptr;
+    if (at == g_arrow.to && k == opposite(g_arrow.key) &&
+        std::find(list.begin(), list.end(), g_arrow.from) != list.end()) {
+        to = g_arrow.from;
+    } else {
+        const Span way = spanOf(at, across), line = spanOf(at, !across);
+        const Pane* pane = paneOf(at);
+        // The gap to `v`, below 0 where it is not in the key's direction.
+        auto gapTo = [&](brls::View* v) {
+            Span a    = spanOf(v, across);
+            float gap = ahead ? a.lo - way.hi : way.lo - a.hi;
+            return v == at || gap < -4 ? -1.0f : std::max(0.0f, gap);
+        };
+        auto pick = [&](auto cost) {
+            float best = -1;
+            for (brls::View* v : list) {
+                float c = gapTo(v) < 0 ? -1.0f : cost(v);
+                if (c >= 0 && (best < 0 || c < best)) {
+                    best = c;
+                    to   = v;
+                }
+            }
+        };
+        if (across) {
+            pick([&](brls::View* v) {
+                return paneOf(v) == pane && spanOf(v, false).off(line) <= 0 ? gapTo(v) : -1.0f;
+            });
+            if (!to) {
+                pick([&](brls::View* v) {
+                    return paneOf(v) != pane ? gapTo(v) + 3 * spanOf(v, false).off(line) : -1.0f;
+                });
+            }
+        } else {
+            auto here = [&](brls::View* v) {
+                return paneOf(v) == pane || spanOf(v, true).off(line) <= 0;
+            };
+            pick([&](brls::View* v) { return here(v) ? gapTo(v) : -1.0f; });
+            if (to) {
+                const Span row = spanOf(to, false);
+                const float mid = line.lo + line.hi;
+                pick([&](brls::View* v) {
+                    Span x = spanOf(v, true);
+                    return here(v) && spanOf(v, false).off(row) <= 0
+                               ? x.off(line) + 0.01f * std::fabs(x.lo + x.hi - mid)
+                               : -1.0f;
+                });
+            }
+        }
+    }
+    if (to) {
+        g_arrow.from = at;
+        g_arrow.to   = to;
+        g_arrow.key  = k;
+        Application::giveFocus(to);
+        scrollIntoView(to);
+    }
+}
+
+// The focus is on a control that shows.
+bool focusHere()
+{
+    brls::View* cur = Application::getCurrentFocus();
+    if (!cur || (g_parked && cur == g_parking) || !inside(cur, topRoot())) {
+        return false;
+    }
+    for (brls::View* v = cur; v; v = v->getParent()) {
+        if (v->getVisibility() != brls::Visibility::VISIBLE) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The control nearest to where the focus was: its own went away (another
+// step was shown, the page was built again).
+void refocus()
+{
+    std::vector<brls::View*> list;
+    focusables(topRoot(), list);
+    const Span x{ g_focusAt.getMinX(), g_focusAt.getMaxX() };
+    const Span y{ g_focusAt.getMinY(), g_focusAt.getMaxY() };
+    brls::View* to = nullptr;
+    float best     = 0;
+    for (brls::View* v : list) {
+        Span a = spanOf(v, true), b = spanOf(v, false);
+        float far = std::hypot(a.off(x), b.off(y)) +
+                    0.01f * (std::fabs(a.lo + a.hi - x.lo - x.hi) +
+                             std::fabs(b.lo + b.hi - y.lo - y.hi));
+        if (!to || far < best) {
+            to   = v;
+            best = far;
+        }
+    }
+    if (to) {
+        g_parked = false;
+        Application::giveFocus(to);
+        scrollIntoView(to);
+    }
+}
+
+// Every frame: the keyboard never loses its place.
+void keepFocus()
+{
+    if (focusHere()) {
+        g_parked  = false;
+        g_focusAt = Application::getCurrentFocus()->getFrame();
+    } else if (g_keyboard) {
+        refocus();
+    }
 }
 
 // Enter or Space on the keyboard focus.
@@ -285,11 +468,13 @@ int eventFilter(void*, SDL_Event* e)
         case SDLK_DOWN:
         case SDLK_LEFT:
         case SDLK_RIGHT: {
-            int dir = (k == SDLK_TAB && !shift) || k == SDLK_DOWN || k == SDLK_RIGHT ? 1 : -1;
             // The first key shows where the focus is.
-            brls::View* cur = Application::getCurrentFocus();
-            if (g_keyboard || !cur || !inside(cur, topRoot())) {
-                moveFocus(dir);
+            if (!focusHere()) {
+                refocus();
+            } else if (g_keyboard && k == SDLK_TAB) {
+                moveFocus(shift ? -1 : 1);
+            } else if (g_keyboard) {
+                moveFocusBy(k);
             }
             g_keyboard = true;
             break;
@@ -297,6 +482,9 @@ int eventFilter(void*, SDL_Event* e)
         case SDLK_RETURN:
         case SDLK_KP_ENTER:
         case SDLK_SPACE: {
+            if (e->key.repeat) {
+                break; // held down: one press
+            }
             bool done = g_keyboard && activateFocus();
             if (!done && k != SDLK_SPACE && !g_dialogs.empty()) {
                 bool yes = g_dialogs.back().enterYes;
@@ -386,6 +574,7 @@ std::string systemCjkFont()
 
 void everyFrame()
 {
+    keepFocus();
     if (g_editing || g_tipFor) {
         Application::setActiveEvent(true); // caret blink, tooltip delay
     }
@@ -411,8 +600,8 @@ void install()
         g_mono = g_regular;
     }
     NVGcontext* vg = Application::getNVGContext();
-    if (Application::getFont(brls::FONT_CHINESE_SIMPLIFIED) < 0 &&
-        Application::getFont(brls::FONT_KOREAN_REGULAR) < 0) {
+    // borealis's Korean font (macOS) has few Chinese and Japanese characters.
+    if (Application::getFont(brls::FONT_CHINESE_SIMPLIFIED) < 0) {
         std::string cjk = systemCjkFont();
         if (!cjk.empty() && Application::loadFontFromFile("o2n-cjk", cjk)) {
             nvgAddFallbackFontId(vg, g_regular, Application::getFont("o2n-cjk"));
@@ -465,7 +654,7 @@ void closeWindow()
 
 void setEscapeHandler(std::function<void()> f) { g_escape = std::move(f); }
 
-bool dialogOpen() { return !g_dialogs.empty(); }
+bool dialogOpen() { return !g_dialogs.empty() && !g_dialogs.back().menu; }
 
 bool hovered(brls::View* v)
 {
@@ -533,6 +722,11 @@ void drawFocusRing(NVGcontext* vg, float x, float y, float w, float h, float rad
     nvgStroke(vg);
 }
 
+void drawRowRing(NVGcontext* vg, float x, float y, float w, float h, float radius)
+{
+    drawFocusRing(vg, x + 4, y + 4, w - 8, h - 8, radius - 3);
+}
+
 void drawOverlay(NVGcontext* vg, brls::View* root)
 {
     if (!g_tipFor || root != topRoot() || now() - g_tipSince < 0.6) {
@@ -597,6 +791,13 @@ Text::Text(const std::string& value, float size, NVGcolor c, Face f)
     setLineHeight(1.45f);
     setAutoAnimate(false);
     setFace(f);
+}
+
+void Text::setText(const std::string& value)
+{
+    if (value != fullText) {
+        Label::setText(value);
+    }
 }
 
 void Text::setFace(Face f)
@@ -720,11 +921,23 @@ std::string fitEnd(NVGcontext* vg, const std::string& s, float width)
 }
 } // namespace
 
+float textWidth(const std::string& value, float size)
+{
+    NVGcontext* vg = Application::getNVGContext();
+    nvgFontFaceId(vg, g_regular);
+    nvgFontSize(vg, size);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
+    float box[4]; // the glyphs' box, which is what a label asks for
+    nvgTextBounds(vg, 0, 0, value.c_str(), nullptr, box);
+    return std::ceil(box[2] - box[0]);
+}
+
 PathText::PathText(const std::string& p, float sz, NVGcolor c)
     : fontSize(sz)
     , textColor(c)
 {
-    setHeight(std::ceil(sz * 1.45f));
+    // Even, as the rows are: half a pixel would put it below its label.
+    setHeight(2 * std::ceil(sz * 0.725f));
     setGrow(1);
     setShrink(1);
     setMinWidth(0);
@@ -734,7 +947,6 @@ PathText::PathText(const std::string& p, float sz, NVGcolor c)
 void PathText::setPath(const std::string& p)
 {
     path = p;
-    tip  = p;
 }
 
 void PathText::setColor(NVGcolor c) { textColor = c; }
@@ -746,6 +958,7 @@ void PathText::draw(NVGcontext* vg, float x, float y, float width, float height,
     nvgFontSize(vg, fontSize);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     std::string s = fitMiddle(vg, homeShort(path), width);
+    tip           = s != path ? path : "";
     nvgFillColor(vg, a(textColor));
     nvgText(vg, x, y + height / 2, s.c_str(), nullptr);
 }
@@ -788,10 +1001,13 @@ Pressable::Pressable(std::function<void()> f)
                                   s.state == brls::GestureState::START ||
                                   s.state == brls::GestureState::STAY);
             if (s.state == brls::GestureState::END && enabled) {
-                // After the gesture: the click may rebuild the page.
+                // After the gesture: the click may rebuild the page. The
+                // keyboard goes on from what was clicked.
                 Pressable* self = this;
                 brls::sync([self] {
                     if (g_live.count(self)) {
+                        g_parked = false;
+                        Application::giveFocus(self);
                         self->click();
                     }
                 });
@@ -828,9 +1044,16 @@ void Pressable::setEnabled(bool on)
 
 void Pressable::hold(double seconds) { heldUntil = now() + seconds; }
 
+namespace
+{
+double g_heldUntil = 0;
+}
+
+void holdClicks(double seconds) { g_heldUntil = now() + seconds; }
+
 void Pressable::click()
 {
-    if (!enabled || !onClick || now() < heldUntil) {
+    if (!enabled || !onClick || now() < heldUntil || now() < g_heldUntil) {
         return;
     }
     auto f = onClick; // the view may go away while it runs
@@ -979,45 +1202,143 @@ Button* button(const std::string& label, Kind kind, std::function<void()> onClic
     return new Button(label, kind, std::move(onClick));
 }
 
-ButtonRow::ButtonRow(int c)
-    : Box(brls::Axis::ROW)
-    , cells(c)
+void showIf(brls::View* v, bool on)
 {
-    setAlignItems(brls::AlignItems::FLEX_START);
-    YGNodeStyleSetFlexWrap(getYGNode(), YGWrapWrap);
-    YGNodeStyleSetGap(getYGNode(), YGGutterAll, gap::s);
-    setMinHeight(cells > 0 ? CONTROL_HEIGHT : 0);
-}
-
-void ButtonRow::add(brls::View* b) { addView(b); }
-
-// The lines `cells` buttons take at `width` (each BUTTON_WIDTH, gap::s
-// apart).
-void ButtonRow::reserve(float width)
-{
-    if (cells <= 0) {
-        return;
+    auto want = on ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
+    // Only a change lays the page out again.
+    if (v && v->getVisibility() != want) {
+        v->setVisibility(want);
     }
-    int perLine = std::max(1, (int)std::floor((width + gap::s) / (BUTTON_WIDTH + gap::s)));
-    int lines   = (cells + perLine - 1) / perLine;
-    setMinHeight(lines * CONTROL_HEIGHT + (lines - 1) * gap::s);
 }
 
-void ButtonRow::draw(NVGcontext* vg, float x, float y, float width, float height,
-                     brls::Style style, brls::FrameContext* ctx)
-{
-    // Not in onLayout: a height set there lays the page out again.
-    if (width != laidFor) {
-        laidFor = width;
-        reserve(width);
-    }
-    Box::draw(vg, x, y, width, height, style, ctx);
-}
-
-void enable(Button* b, bool on)
+void enable(Pressable* b, bool on)
 {
     if (b) {
         b->setEnabled(on);
+    }
+}
+
+IconButton::IconButton(uint32_t glyph, const std::string& tip_, std::function<void()> f)
+    : Pressable(std::move(f))
+{
+    tip = tip_;
+    setAlignItems(brls::AlignItems::CENTER);
+    setJustifyContent(brls::JustifyContent::CENTER);
+    setWidth(CONTROL_HEIGHT);
+    setHeight(CONTROL_HEIGHT);
+    setShrink(0);
+    addView(new Icon(glyph, CONTROL_HEIGHT - 2 * ICON_INSET, color::text2()));
+}
+
+void IconButton::draw(NVGcontext* vg, float x, float y, float width, float height,
+                      brls::Style style, brls::FrameContext* ctx)
+{
+    if (enabled && (hovered(this) || pressed)) {
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, x, y, width, height, CONTROL_RADIUS);
+        nvgFillColor(vg, a(pressed ? nvgRGBA(255, 255, 255, 22) : nvgRGBA(255, 255, 255, 14)));
+        nvgFill(vg);
+    }
+    Box::draw(vg, x, y, width, height, style, ctx);
+    if (isFocused() && focusVisible()) {
+        drawFocusRing(vg, x, y, width, height, CONTROL_RADIUS);
+    }
+}
+
+Toggle::Toggle(bool on_, std::function<void(bool)> f)
+    : on(on_)
+    , onChange(std::move(f))
+{
+    setWidth(40);
+    setHeight(22);
+    setShrink(0);
+    setOnClick([this] {
+        on = !on;
+        if (onChange) {
+            auto g = onChange; // the view may go away while it runs
+            g(on);
+        }
+    });
+}
+
+void Toggle::draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style,
+                  brls::FrameContext*)
+{
+    bool hov = enabled && hovered(this);
+    nvgBeginPath(vg);
+    nvgRoundedRect(vg, x, y, width, height, height / 2);
+    nvgFillColor(vg, a(on ? (hov ? color::accentHover() : color::accent())
+                          : (hov ? nvgRGB(78, 91, 99) : nvgRGB(62, 73, 80))));
+    nvgFill(vg);
+    float r = height / 2 - 3;
+    nvgBeginPath(vg);
+    nvgCircle(vg, on ? x + width - r - 3 : x + r + 3, y + height / 2, r);
+    nvgFillColor(vg, a(on ? color::onAccent() : color::text()));
+    nvgFill(vg);
+    if (isFocused() && focusVisible()) {
+        drawFocusRing(vg, x - 3, y - 3, width + 6, height + 6, height / 2 + 3);
+    }
+}
+
+Select::Select(const std::vector<std::string>& l, int c, std::function<void(int)> f)
+    : labels(l)
+    , chosen(c)
+    , onChange(std::move(f))
+{
+    setAxis(brls::Axis::ROW);
+    setAlignItems(brls::AlignItems::CENTER);
+    setWidth(BUTTON_WIDTH_WIDE);
+    setHeight(CONTROL_HEIGHT);
+    setShrink(1);
+    setMinWidth(0);
+    setPadding(0, gap::s, 0, gap::m);
+    shown = text(" ", size::body, color::text());
+    shown->setSingleLine(true);
+    shown->setGrow(1);
+    shown->setShrink(1);
+    addView(shown);
+    addView(new Icon(glyph::EXPAND, 20, color::text2()));
+    setChosen(c);
+    setOnClick([this] {
+        std::vector<MenuItem> items;
+        for (size_t i = 0; i < labels.size(); i++) {
+            MenuItem m;
+            m.label   = labels[i];
+            m.checked = (int)i == chosen;
+            m.act     = [this, i, here = std::weak_ptr<int>(self)] {
+                // The page may have been made anew behind the menu.
+                if (!here.expired() && (int)i != chosen) {
+                    setChosen((int)i);
+                    auto g = onChange; // the view may go away while it runs
+                    g((int)i);
+                }
+            };
+            items.push_back(m);
+        }
+        openMenu(this, items, getWidth());
+    });
+}
+
+void Select::setChosen(int i)
+{
+    chosen = i;
+    shown->setText(i >= 0 && i < (int)labels.size() ? labels[i] : "Choose");
+}
+
+void Select::draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
+                  brls::FrameContext* ctx)
+{
+    bool hov = enabled && hovered(this);
+    nvgBeginPath(vg);
+    nvgRoundedRect(vg, x + 0.5f, y + 0.5f, width - 1, height - 1, CONTROL_RADIUS);
+    nvgFillColor(vg, a(hov ? nvgRGB(48, 58, 64) : color::field()));
+    nvgFill(vg);
+    nvgStrokeColor(vg, a(hov ? nvgRGB(62, 73, 80) : color::line()));
+    nvgStrokeWidth(vg, 1);
+    nvgStroke(vg);
+    Box::draw(vg, x, y, width, height, style, ctx);
+    if (isFocused() && focusVisible()) {
+        drawFocusRing(vg, x, y, width, height, CONTROL_RADIUS);
     }
 }
 
@@ -1049,15 +1370,17 @@ void Check::draw(NVGcontext* vg, float x, float y, float width, float height, br
                  brls::FrameContext* ctx)
 {
     bool hov = enabled && hovered(this);
-    float bx = x + 1, by = y + std::floor((height - CHECK_SIZE) / 2);
+    float bx = x, by = y + std::floor((height - CHECK_SIZE) / 2);
     nvgBeginPath(vg);
-    nvgRoundedRect(vg, bx + 0.5f, by + 0.5f, CHECK_SIZE - 1, CHECK_SIZE - 1, 4);
+    nvgRoundedRect(vg, bx, by, CHECK_SIZE, CHECK_SIZE, 4);
     if (checked) {
         nvgFillColor(vg, a(hov ? color::accentHover() : color::accent()));
         nvgFill(vg);
     } else {
         nvgFillColor(vg, a(hov ? nvgRGB(48, 58, 64) : color::field()));
         nvgFill(vg);
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, bx + 0.5f, by + 0.5f, CHECK_SIZE - 1, CHECK_SIZE - 1, 3.5f);
         nvgStrokeColor(vg, a(hov ? nvgRGB(86, 98, 106) : nvgRGB(70, 82, 90)));
         nvgStrokeWidth(vg, 1);
         nvgStroke(vg);
@@ -1072,8 +1395,9 @@ void Check::draw(NVGcontext* vg, float x, float y, float width, float height, br
     }
 }
 
-Row::Row(std::function<void()> f)
+Row::Row(std::function<void()> f, float o)
     : Pressable(std::move(f))
+    , outset(o)
 {
     setAxis(brls::Axis::ROW);
     setAlignItems(brls::AlignItems::CENTER);
@@ -1082,15 +1406,16 @@ Row::Row(std::function<void()> f)
 void Row::draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
                brls::FrameContext* ctx)
 {
+    float hx = x - outset, hw = width + 2 * outset;
     if (enabled && (hovered(this) || pressed)) {
         nvgBeginPath(vg);
-        nvgRoundedRect(vg, x, y, width, height, CONTROL_RADIUS);
+        nvgRoundedRect(vg, hx, y, hw, height, CONTROL_RADIUS);
         nvgFillColor(vg, a(pressed ? nvgRGBA(255, 255, 255, 18) : color::hover()));
         nvgFill(vg);
     }
     Box::draw(vg, x, y, width, height, style, ctx);
     if (isFocused() && focusVisible()) {
-        drawFocusRing(vg, x + 1, y + 1, width - 2, height - 2, CONTROL_RADIUS);
+        drawRowRing(vg, hx, y, hw, height, CONTROL_RADIUS);
     }
 }
 
@@ -1265,8 +1590,12 @@ size_t TextField::caretFromX(float x)
 bool TextField::handleKey(const SDL_Event& e)
 {
     SDL_Keycode k = e.key.keysym.sym;
-    bool cmd      = (e.key.keysym.mod & (KMOD_CTRL | KMOD_GUI)) != 0;
+    // Not AltGr, which Windows reports as Ctrl+Alt: it types letters.
+    bool cmd      = (e.key.keysym.mod & (KMOD_CTRL | KMOD_GUI)) != 0 &&
+               (e.key.keysym.mod & (KMOD_ALT | KMOD_MODE)) == 0;
     bool shift    = (e.key.keysym.mod & KMOD_SHIFT) != 0;
+    // Command with an arrow or Backspace: to the start or the end (macOS).
+    bool line     = (e.key.keysym.mod & KMOD_GUI) != 0;
     g_blink       = now();
     auto eraseAll = [this] {
         value.clear();
@@ -1294,6 +1623,9 @@ bool TextField::handleKey(const SDL_Event& e)
     case SDLK_BACKSPACE:
         if (selectAll) {
             eraseAll();
+        } else if (line) {
+            value.erase(0, caret);
+            caret = 0;
         } else if (caret > 0) {
             size_t p = prevCp(value, caret);
             value.erase(p, caret - p);
@@ -1308,11 +1640,11 @@ bool TextField::handleKey(const SDL_Event& e)
         }
         return true;
     case SDLK_LEFT:
-        caret     = selectAll ? 0 : prevCp(value, caret);
+        caret     = selectAll || line ? 0 : prevCp(value, caret);
         selectAll = false;
         return true;
     case SDLK_RIGHT:
-        caret     = selectAll ? value.size() : nextCp(value, caret);
+        caret     = selectAll || line ? value.size() : nextCp(value, caret);
         selectAll = false;
         return true;
     case SDLK_HOME:
@@ -1392,7 +1724,7 @@ void TextField::draw(NVGcontext* vg, float x, float y, float width, float height
         nvgText(vg, lastX, mid, s.c_str(), nullptr);
     } else if (s.empty() && !editing) {
         nvgFillColor(vg, a(color::text3()));
-        nvgText(vg, lastX, mid, placeholder.c_str(), nullptr);
+        nvgText(vg, lastX, mid, fitMiddle(vg, placeholder, inner).c_str(), nullptr);
     } else {
         size_t so = shownOffset(value, caret, secret);
         float cx  = nvgTextBounds(vg, 0, 0, s.c_str(), s.c_str() + std::min(so, s.size()), nullptr);
@@ -1453,205 +1785,46 @@ PathField pathField(const std::string& placeholder,
 
 // --- progress, choices ------------------------------------------------------------
 
-ProgressBar::ProgressBar()
+StatusLine::StatusLine(bool r)
+    : right(r)
 {
-    setHeight(6);
-    setGrow(1);
-}
-
-void ProgressBar::setFraction(float f) { fraction = f; }
-
-void ProgressBar::draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style,
-                       brls::FrameContext*)
-{
-    nvgBeginPath(vg);
-    nvgRoundedRect(vg, x, y, width, height, height / 2);
-    nvgFillColor(vg, a(color::field()));
-    nvgFill(vg);
-    float x0 = x, w = width * std::clamp(fraction, 0.0f, 1.0f);
-    if (fraction < 0) {
-        // Unknown length: a piece that sweeps across.
-        double t = std::fmod(now(), 1.6) / 1.6;
-        w        = width * 0.28f;
-        x0       = x - w + (float)t * (width + w);
-        Application::setActiveEvent(true);
-    }
-    nvgSave(vg);
-    nvgIntersectScissor(vg, x, y, width, height);
-    nvgBeginPath(vg);
-    nvgRoundedRect(vg, x0, y, w, height, height / 2);
-    nvgFillColor(vg, a(color::accent()));
-    nvgFill(vg);
-    nvgRestore(vg);
-}
-
-Stack::Stack()
-    : Box(brls::Axis::COLUMN)
-{
-    setAlignItems(brls::AlignItems::STRETCH);
-}
-
-void Stack::addPage(brls::View* v)
-{
-    // The first page is laid out as usual and gives the box its height;
-    // the others lie over it, from its top, as wide as the box.
-    if (!pages.empty()) {
-        v->setPositionType(brls::PositionType::ABSOLUTE);
-        v->setPositionTop(0);
-        v->setPositionLeft(0);
-        v->setPositionRight(0);
-        v->setVisibility(brls::Visibility::INVISIBLE);
-    }
-    pages.push_back(v);
-    addView(v);
-}
-
-void Stack::showPage(size_t i)
-{
-    for (size_t k = 0; k < pages.size(); k++) {
-        pages[k]->setVisibility(k == i ? brls::Visibility::VISIBLE : brls::Visibility::INVISIBLE);
-    }
-}
-
-StatusLine::StatusLine(int n)
-    : lines(std::max(1, n))
-{
-    setHeight(LINE_HEIGHT * lines);
-    setShrink(0);
-    setMinWidth(0);
-}
-
-void StatusLine::clear()
-{
-    value.clear();
-    progress = false;
+    setHeight(LINE_HEIGHT);
 }
 
 void StatusLine::setText(const std::string& t, NVGcolor c)
 {
-    // Line breaks become spaces: the text wraps by itself.
-    value = t;
-    for (char& ch : value) {
-        if (ch == '\n') {
-            ch = ' ';
-        }
-    }
+    value     = t;
     textColor = c;
-    progress  = false;
-}
-
-void StatusLine::setProgress(float f, const std::string& t)
-{
-    setText(t, color::text2());
-    progress = true;
-    fraction = f;
 }
 
 void StatusLine::draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style,
                       brls::FrameContext*)
 {
-    float tx = x;
-    if (progress) {
-        // The bar first, at most a third of the first line; the text after
-        // it on that line.
-        float bw = std::min(200.0f, std::floor(width / 3));
-        float bh = 6;
-        float by = y + std::floor((LINE_HEIGHT - bh) / 2);
-        nvgBeginPath(vg);
-        nvgRoundedRect(vg, x, by, bw, bh, bh / 2);
-        nvgFillColor(vg, a(color::field()));
-        nvgFill(vg);
-        float x0 = x, w = bw * std::clamp(fraction, 0.0f, 1.0f);
-        if (fraction < 0) {
-            double t = std::fmod(now(), 1.6) / 1.6;
-            w        = bw * 0.28f;
-            x0       = x - w + (float)t * (bw + w);
-            Application::setActiveEvent(true);
-        }
-        nvgSave(vg);
-        nvgIntersectScissor(vg, x, by, bw, bh);
-        nvgBeginPath(vg);
-        nvgRoundedRect(vg, x0, by, w, bh, bh / 2);
-        nvgFillColor(vg, a(color::accent()));
-        nvgFill(vg);
-        nvgRestore(vg);
-        tx = x + bw + gap::m;
-    }
-    if (value.empty()) {
-        tip.clear();
-        return;
-    }
     nvgFontFaceId(vg, g_regular);
     nvgFontSize(vg, size::body);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    std::string s = fitEnd(vg, value, width);
+    tip           = s != value ? value : "";
     nvgFillColor(vg, a(textColor));
-    float room = std::max(0.0f, x + width - tx);
-    // The rows the text wraps into (beside a bar, one row); the last row
-    // shown takes the rest of the text, cut to fit.
-    int rowsShown = progress ? 1 : lines;
-    std::vector<std::string> rows;
-    if (rowsShown > 1 && room > 0) {
-        const char* start = value.c_str();
-        const char* end   = start + value.size();
-        NVGtextRow r[8];
-        int n = nvgTextBreakLines(vg, start, end, room, r, std::min(rowsShown, 8));
-        for (int i = 0; i < n; i++) {
-            bool last = i + 1 == rowsShown;
-            rows.push_back(last ? std::string(r[i].start, end) : std::string(r[i].start, r[i].end));
-        }
-    } else {
-        rows.push_back(value);
-    }
-    bool cut = false;
-    for (size_t i = 0; i < rows.size(); i++) {
-        std::string s = rows[i];
-        if (i + 1 == rows.size()) {
-            s   = fitEnd(vg, rows[i], room);
-            cut = s != rows[i];
-        }
-        nvgText(vg, tx, y + LINE_HEIGHT * (i + 0.5f), s.c_str(), nullptr);
-    }
-    tip = cut ? value : "";
+    float in = right ? std::floor(width - advance(vg, s)) : 0;
+    nvgText(vg, x + in, y + height / 2, s.c_str(), nullptr);
 }
 
-Segmented::Segmented(const std::vector<std::string>& labels, int c, std::function<void(int)> f,
-                     Layout layout)
+Segmented::Segmented(const std::vector<std::string>& labels, int c, std::function<void(int)> f)
     : chosen(c)
     , onChange(std::move(f))
 {
-    const bool stacked = layout == Layout::Stacked;
     // The frame: 3 points inside it.
     constexpr float PAD = 3;
-    setAxis(stacked ? brls::Axis::COLUMN : brls::Axis::ROW);
-    setAlignItems(stacked ? brls::AlignItems::STRETCH : brls::AlignItems::CENTER);
+    setAxis(brls::Axis::ROW);
+    setAlignItems(brls::AlignItems::CENTER);
     setAlignSelf(brls::AlignSelf::FLEX_START);
     setPadding(PAD, PAD, PAD, PAD);
-    // All choices one width: TAB_WIDTH, or TAB_WIDTH_WIDE when a label does
-    // not fit; a label too long for that is cut short.
-    float widest   = 0;
-    NVGcontext* vg = Application::getNVGContext();
-    if (vg && g_regular >= 0) {
-        nvgSave(vg);
-        nvgFontFaceId(vg, g_regular);
-        nvgFontSize(vg, size::body);
-        for (const auto& l : labels) {
-            widest = std::max(widest, advance(vg, l));
-        }
-        nvgRestore(vg);
-    }
-    // (+2: a label measured right at the limit was still cut short.)
-    float need = std::ceil(widest) + 2 * gap::m + 2;
-    float tab  = need <= TAB_WIDTH ? TAB_WIDTH : TAB_WIDTH_WIDE;
-    // Between choices: what is left when the row spans n columns of the
-    // choice's width, gap::s apart (2 points for two choices).
+    setShrink(0);
     float n   = (float)std::max<size_t>(labels.size(), 1);
-    float sep = n > 1 ? gap::s - 2 * PAD / (n - 1) : 0;
-    if (stacked) {
-        // One under the other, as wide as two buttons.
-        setWidth(BUTTON_WIDTH_WIDE);
-        tab = BUTTON_WIDTH_WIDE - 2 * PAD;
-        sep = 2;
-    }
+    float sep = 2;
+    float tab = std::floor((columns((int)n) - 2 * PAD - (n - 1) * sep) / n);
+    setWidth(columns((int)n));
     for (size_t i = 0; i < labels.size(); i++) {
         int idx = (int)i;
         auto b  = button(labels[i], Kind::Ghost, [this, idx] {
@@ -1672,12 +1845,7 @@ Segmented::Segmented(const std::vector<std::string>& labels, int c, std::functio
         b->label->setFace(Face::Regular);
         b->label->setShrink(1);
         b->label->setMinWidth(0);
-        if (stacked) {
-            b->setJustifyContent(brls::JustifyContent::FLEX_START);
-        }
-        if (i && stacked) {
-            b->setMarginTop(sep);
-        } else if (i) {
+        if (i) {
             b->setMarginLeft(sep);
         }
         addView(b);
@@ -1743,23 +1911,219 @@ brls::View* spacer()
     return b;
 }
 
-brls::Box* panel()
+List::List()
+    : Box(brls::Axis::COLUMN)
 {
-    auto b = vbox();
-    b->setBackgroundColor(color::panel());
-    b->setBorderColor(color::line());
-    b->setBorderThickness(1);
-    b->setCornerRadius(RADIUS);
-    b->setPadding(gap::l, gap::xl, gap::l, gap::xl);
-    return b;
+    setAlignItems(brls::AlignItems::STRETCH);
 }
 
-brls::View* divider()
+void List::setProgress(bool on, float f)
 {
-    auto b = new brls::Box();
-    b->setHeight(1);
-    b->setBackgroundColor(color::line());
-    return b;
+    progress = on;
+    fraction = f;
+}
+
+void List::draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
+                brls::FrameContext* ctx)
+{
+    Box::draw(vg, x, y, width, height, style, ctx);
+    bool first = true;
+    for (brls::View* v : getChildren()) {
+        if (v->getVisibility() != brls::Visibility::VISIBLE) {
+            continue;
+        }
+        float top = std::floor(v->getY());
+        bool bar  = first && progress;
+        first     = false;
+        nvgBeginPath(vg);
+        nvgRect(vg, x, bar ? top - 1 : top, width, bar ? 3 : 1);
+        nvgFillColor(vg, a(color::line()));
+        nvgFill(vg);
+        if (!bar) {
+            continue;
+        }
+        float x0 = x, w = width * std::clamp(fraction, 0.0f, 1.0f);
+        if (fraction < 0) {
+            double t = std::fmod(now(), 1.6) / 1.6;
+            w        = width * 0.28f;
+            x0       = x - w + (float)t * (width + w);
+            Application::setActiveEvent(true);
+        }
+        nvgSave(vg);
+        nvgIntersectScissor(vg, x, top - 1, width, 3);
+        nvgBeginPath(vg);
+        nvgRect(vg, x0, top - 1, w, 3);
+        nvgFillColor(vg, a(color::accent()));
+        nvgFill(vg);
+        nvgRestore(vg);
+    }
+}
+
+PathLink::PathLink(std::function<void(const std::string&)> open)
+    : Pressable([this, open] {
+        if (!path.empty() && open) {
+            open(path);
+        }
+    })
+{
+    setAxis(brls::Axis::ROW);
+    setAlignItems(brls::AlignItems::CENTER);
+    setHeight(CONTROL_HEIGHT);
+    setGrow(1);
+    setShrink(1);
+    setMinWidth(0);
+    shown = new PathText("", size::body, color::text2());
+    addView(shown);
+    icon = new Icon(glyph::OPEN, 14, color::text3());
+    icon->setMarginLeft(gap::s);
+    addView(icon);
+}
+
+void PathLink::setPath(const std::string& p)
+{
+    path = p;
+    shown->setPath(p);
+}
+
+void PathLink::draw(NVGcontext* vg, float x, float y, float width, float height,
+                    brls::Style style, brls::FrameContext* ctx)
+{
+    bool over = hovered(this);
+    shown->setColor(over ? color::accent() : color::text2());
+    icon->setIcon(glyph::OPEN, over ? color::accent() : color::text3());
+    Box::draw(vg, x, y, width, height, style, ctx);
+    if (isFocused() && focusVisible()) {
+        drawFocusRing(vg, x - gap::xs, y, width + 2 * gap::xs, height, CONTROL_RADIUS);
+    }
+}
+
+namespace
+{
+// Where a text in a row stands on the title's line, also when it wraps.
+constexpr float TEXT_INSET = (CONTROL_HEIGHT - size::body) / 2;
+constexpr float MARK_SIZE  = 18;
+} // namespace
+
+ListRow::ListRow(const std::string& t, float l)
+    : Box(brls::Axis::ROW)
+    , label(l)
+{
+    setAlignItems(brls::AlignItems::FLEX_START);
+    setPadding(9, 0, 9, 0);
+    name = hbox();
+    name->setMinHeight(CONTROL_HEIGHT);
+    title = text(t, size::body, color::text());
+    if (label > 0) {
+        name->setWidth(label);
+        name->setShrink(0);
+        title->setSingleLine(true);
+        title->setMarginRight(gap::m);
+    } else {
+        name->setGrow(1);
+        name->setShrink(1);
+        name->setMinWidth(0);
+        name->setMarginRight(gap::l);
+    }
+    // The whole width: a text in just its own is cut when that is rounded.
+    title->setGrow(1);
+    title->setShrink(1);
+    name->addView(title);
+    addView(name);
+    value = vbox();
+    value->setGrow(label > 0 ? 1 : 0);
+    value->setShrink(1);
+    value->setMinWidth(0);
+    addView(value);
+}
+
+ListRow* ListRow::add(brls::View* control)
+{
+    if (!controls) {
+        controls = hbox();
+        controls->setHeight(CONTROL_HEIGHT);
+        controls->setShrink(0);
+        addView(controls);
+        place();
+    }
+    if (!controls->getChildren().empty()) {
+        control->setMarginLeft(gap::s);
+    }
+    controls->addView(control);
+    return this;
+}
+
+ListRow* ListRow::fill(brls::View* control)
+{
+    control->setMinWidth(0);
+    value->addView(control);
+    return this;
+}
+
+void ListRow::setNote(const std::string& what, NVGcolor c)
+{
+    if (!note) {
+        note = text(" ", size::body, c);
+        note->setMarginTop(TEXT_INSET);
+        note->setMarginBottom(TEXT_INSET);
+        value->addView(note);
+    }
+    note->setText(what);
+    note->setTextColor(c);
+    showIf(note, !what.empty());
+    place();
+}
+
+// The note stands on the title's line, or under the value there is. It and
+// a path keep off the controls; without controls they end at the row's edge.
+void ListRow::place()
+{
+    float off = controls ? gap::l : 0;
+    for (brls::View* v : { (brls::View*)path, (brls::View*)note }) {
+        if (v && v->getMarginRight() != off) {
+            v->setMarginRight(off);
+        }
+    }
+    bool under = false;
+    for (brls::View* v : value->getChildren()) {
+        if (v == note) {
+            break;
+        }
+        under = under || v->getVisibility() == brls::Visibility::VISIBLE;
+    }
+    if (note && under != noteUnder) {
+        noteUnder = under;
+        note->setMarginTop(under ? gap::xs : TEXT_INSET);
+        note->setMarginBottom(under ? gap::xs : TEXT_INSET);
+    }
+}
+
+void ListRow::setPath(const std::string& where, std::function<void(const std::string&)> open)
+{
+    if (!path) {
+        path = new PathLink(std::move(open));
+        value->addView(path);
+    }
+    path->setPath(where);
+    showIf(path, !where.empty());
+    place();
+}
+
+void ListRow::setMark(uint32_t glyph, NVGcolor c)
+{
+    if (!mark) {
+        mark = new Icon(glyph, MARK_SIZE, c);
+        mark->setMarginRight(gap::m);
+        name->addView(mark, 0);
+    }
+    mark->setIcon(glyph, c);
+}
+
+Text* groupTitle(const std::string& what, bool first)
+{
+    auto t = text(what, size::lead, color::text(), Face::SemiBold);
+    t->setMarginTop(first ? 0 : gap::xxl + gap::xs);
+    t->setMarginBottom(gap::m);
+    return t;
 }
 
 void add(brls::Box* box, brls::View* v, float before)
@@ -1777,6 +2141,7 @@ void add(brls::Box* box, brls::View* v, float before)
 void clear(brls::Box* box, brls::View* keep)
 {
     if (inside(Application::getCurrentFocus(), box)) {
+        g_parked = !keep;
         Application::giveFocus(keep ? keep : g_parking);
     }
     if (g_editing && inside(g_editing, box)) {
@@ -1786,14 +2151,36 @@ void clear(brls::Box* box, brls::View* keep)
     g_tipFor = nullptr;
 }
 
+static void measureAgain(brls::View* v)
+{
+    if (YGNodeHasMeasureFunc(v->getYGNode())) {
+        YGNodeMarkDirty(v->getYGNode());
+    }
+    if (auto box = dynamic_cast<brls::Box*>(v)) {
+        for (brls::View* child : box->getChildren()) {
+            measureAgain(child);
+        }
+    }
+    if (v->isDetached()) {
+        v->invalidate(); // a layout of its own (what a page scrolls)
+    }
+}
+
+void addPage(brls::Box* box, brls::View* page)
+{
+    box->addView(page);
+    measureAgain(page);
+    page->invalidate();
+}
+
 namespace
 {
-// The side padding that keeps a page's content at most `most` wide,
-// centred (the same for the header and the body, so both share one left
-// edge).
-float pageSide(float width, float most)
+// The width of a page's content: PAGE_WIDTH, or PAGE_WIDTH_SMALL where that
+// does not fit. No width between them, which would leave the grid. The
+// header has the same, so both share their edges.
+float pageWidth(float width)
 {
-    return std::max((float)gap::xxl, std::floor((width - most) / 2));
+    return width >= PAGE_WIDTH + 2 * gap::xl ? PAGE_WIDTH : PAGE_WIDTH_SMALL;
 }
 
 // A page's header or body. (Yoga keeps a child at 100% width with a max
@@ -1802,10 +2189,9 @@ float pageSide(float width, float most)
 class PageBody : public brls::Box
 {
   public:
-    PageBody(float top, float bottom, bool rule, float most)
+    PageBody(float top, float bottom, bool rule)
         : Box(brls::Axis::COLUMN)
         , rule(rule)
-        , most(most)
     {
         setAlignItems(brls::AlignItems::STRETCH);
         setPadding(top, gap::xxl, bottom, gap::xxl);
@@ -1813,11 +2199,12 @@ class PageBody : public brls::Box
     void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
               brls::FrameContext* ctx) override
     {
-        float s = pageSide(width, most);
-        if (std::fabs(s - side) >= 1) {
-            side = s;
-            setPaddingLeft(s);
-            setPaddingRight(s);
+        if (width != laidOut) {
+            laidOut    = width;
+            float room = std::max(2.0f * gap::l, width - pageWidth(width));
+            float left = std::floor(room / 2);
+            setPaddingLeft(left);
+            setPaddingRight(room - left);
         }
         Box::draw(vg, x, y, width, height, style, ctx);
         if (rule) {
@@ -1831,8 +2218,7 @@ class PageBody : public brls::Box
 
   private:
     bool rule;
-    float most;
-    float side = gap::xxl;
+    float laidOut = 0; // the width the padding is for
 };
 } // namespace
 
@@ -1876,7 +2262,7 @@ Page page(bool stickToEnd)
     auto root = vbox();
     root->setGrow(1);
     root->setAlignSelf(brls::AlignSelf::STRETCH);
-    auto head = new PageBody(gap::xl, gap::l, true, PAGE_MAX_WIDTH);
+    auto head = new PageBody(gap::xl, gap::l, true);
     head->setShrink(0);
     root->addView(head);
     auto sf = new PageScroller(stickToEnd);
@@ -1885,10 +2271,33 @@ Page page(bool stickToEnd)
     sf->setShrink(1);
     sf->setAlignSelf(brls::AlignSelf::STRETCH);
     sf->setFocusable(false);
-    auto col = new PageBody(gap::xl, 48, false, PAGE_MAX_WIDTH);
+    auto col = new PageBody(gap::xl, gap::xxl, false);
     sf->setContentView(col);
     root->addView(sf);
     return { root, head, col, sf };
+}
+
+GameIcon gameIcon()
+{
+    auto tile = new brls::Box(brls::Axis::ROW);
+    tile->setWidth(HEAD_HEIGHT);
+    tile->setHeight(HEAD_HEIGHT);
+    tile->setShrink(0);
+    tile->setJustifyContent(brls::JustifyContent::CENTER);
+    tile->setAlignItems(brls::AlignItems::CENTER);
+    tile->setBackgroundColor(color::field());
+    tile->setCornerRadius(CONTROL_RADIUS);
+    tile->addView(new Icon(glyph::GAMES, 24, color::text3()));
+    auto picture = new brls::Image();
+    picture->setPositionType(brls::PositionType::ABSOLUTE);
+    picture->setPositionTop(0);
+    picture->setPositionLeft(0);
+    picture->setWidth(HEAD_HEIGHT);
+    picture->setHeight(HEAD_HEIGHT);
+    picture->setCornerRadius(CONTROL_RADIUS);
+    picture->setVisibility(brls::Visibility::INVISIBLE);
+    tile->addView(picture);
+    return { tile, picture };
 }
 
 PageHead pageHead(brls::Box* header, const std::string& title, bool withMeta,
@@ -1896,15 +2305,15 @@ PageHead pageHead(brls::Box* header, const std::string& title, bool withMeta,
 {
     PageHead h{};
     auto row = hbox();
-    // As tall as a button, so actions never change the header's height.
-    row->setHeight(CONTROL_HEIGHT);
+    // The same height on every page, whatever it holds.
+    row->setHeight(HEAD_HEIGHT);
     if (back) {
         auto b = new Row(std::move(back));
         b->setWidth(CONTROL_HEIGHT);
         b->setHeight(CONTROL_HEIGHT);
         b->setJustifyContent(brls::JustifyContent::CENTER);
         b->setAlignItems(brls::AlignItems::CENTER);
-        b->setMarginLeft(-gap::s);
+        b->setMarginLeft(-ICON_INSET);
         b->setMarginRight(gap::xs);
         b->tip = backTip;
         b->addView(new Icon(glyph::BACK, 20, color::text2()));
@@ -1914,19 +2323,29 @@ PageHead pageHead(brls::Box* header, const std::string& title, bool withMeta,
     h.title = pageTitle(title);
     h.title->setSingleLine(true);
     h.title->setShrink(1);
-    row->addView(h.title);
+    if (withMeta) {
+        GameIcon game = gameIcon();
+        game.tile->setMarginRight(gap::m);
+        row->addView(game.tile);
+        h.icon = game.picture;
+        auto names = vbox();
+        names->setShrink(1);
+        names->setMinWidth(0);
+        names->addView(h.title);
+        // A space, not "": borealis lays out an empty label badly.
+        h.meta = text(" ", size::note, color::text2());
+        h.meta->setSingleLine(true);
+        h.meta->setMarginTop(2);
+        names->addView(h.meta);
+        row->addView(names);
+    } else {
+        row->addView(h.title);
+    }
     row->addView(spacer());
     h.actions = hbox();
     h.actions->setShrink(0);
     row->addView(h.actions);
     header->addView(row);
-    if (withMeta) {
-        // A space, not "": borealis lays out an empty label badly.
-        h.meta = caption(" ");
-        h.meta->setSingleLine(true);
-        h.meta->setMarginTop(gap::xs);
-        header->addView(h.meta);
-    }
     return h;
 }
 
@@ -1977,6 +2396,10 @@ void closeDialogWith(int answer)
         g_editing->endEdit(false);
     }
     Application::popActivity(brls::TransitionAnimation::NONE, [d, answer] {
+        // The page may have been made anew behind it.
+        if (alive(d.from) && inside(d.from, topRoot())) {
+            Application::giveFocus(d.from);
+        }
         const std::function<void()>& f = answer == 1 ? d.yes : answer == 2 ? d.other : d.no;
         if (f) {
             f();
@@ -1993,6 +2416,9 @@ void openDialog(const std::string& title, const std::string& message, brls::View
                 const std::string& yes, Kind yesKind, const std::string& no, Dialog d,
                 const std::string& other = "", float width = 0)
 {
+    if (!g_dialogs.empty() && g_dialogs.back().menu) {
+        closeDialog(false); // a menu goes first
+    }
     auto root = new DialogRoot();
     auto box  = vbox();
     // Three buttons need the room of three.
@@ -2032,6 +2458,7 @@ void openDialog(const std::string& title, const std::string& message, brls::View
     buttons->addView(ok);
     box->addView(buttons);
     root->addView(box);
+    d.from = Application::getCurrentFocus();
     g_dialogs.push_back(d);
     // borealis keeps the focused view while the dialog is open and gives
     // the focus back to it: park it on a view that stays.
@@ -2050,6 +2477,79 @@ void openDialog(const std::string& title, const std::string& message, brls::View
     }
 }
 } // namespace
+
+void openMenu(brls::View* anchor, const std::vector<MenuItem>& items, float width, float inset)
+{
+    // The whole window takes the click that closes it; the menu lies on it.
+    auto root = new DialogRoot();
+    root->setBackgroundColor(nvgRGBA(0, 0, 0, 0));
+    auto outside = new Pressable([] { closeDialog(false); });
+    outside->setFocusable(false);
+    outside->setPositionType(brls::PositionType::ABSOLUTE);
+    outside->setPositionTop(0);
+    outside->setPositionLeft(0);
+    outside->setWidthPercentage(100);
+    outside->setHeightPercentage(100);
+    root->addView(outside);
+    auto box = vbox();
+    float w  = width > 0 ? width : 220;
+    float h  = items.size() * (float)CONTROL_HEIGHT + 2 * gap::xs + 2;
+    box->setPositionType(brls::PositionType::ABSOLUTE);
+    box->setWidth(w);
+    box->setPadding(gap::xs, gap::xs, gap::xs, gap::xs);
+    box->setBackgroundColor(nvgRGB(35, 43, 48));
+    box->setBorderColor(nvgRGB(58, 68, 74));
+    box->setBorderThickness(1);
+    box->setCornerRadius(RADIUS);
+    brls::Rect at = anchor->getFrame();
+    float left    = std::max((float)gap::s, at.getMaxX() - inset - w);
+    float top     = at.getMaxY() + gap::xs;
+    if (top + h > Application::contentHeight - gap::s) {
+        top = std::max((float)gap::s, at.getMinY() - gap::xs - h);
+    }
+    box->setPositionLeft(left);
+    box->setPositionTop(top);
+    Pressable* start = nullptr;
+    for (const auto& it : items) {
+        auto r = new Row([act = it.act] {
+            Dialog d = g_dialogs.back();
+            d.no     = act; // after the menu is gone
+            g_dialogs.back() = d;
+            closeDialog(false);
+        });
+        r->setHeight(CONTROL_HEIGHT);
+        r->setPadding(0, gap::s, 0, gap::m - gap::xs);
+        auto l = text(it.label, size::body, it.danger ? color::bad() : color::text());
+        l->setSingleLine(true);
+        l->setGrow(1);
+        l->setShrink(1);
+        r->addView(l);
+        if (it.checked) {
+            r->addView(new Icon(glyph::TICK, 18, color::accent()));
+        }
+        r->setEnabled(it.enabled);
+        box->addView(r);
+        if (it.enabled && (!start || it.checked)) {
+            start = r;
+        }
+    }
+    root->addView(box);
+    Dialog d;
+    d.enterYes = false;
+    d.from     = anchor;
+    d.menu     = true;
+    g_dialogs.push_back(d);
+    if (g_parking) {
+        Application::giveFocus(g_parking);
+    }
+    if (g_editing) {
+        g_editing->endEdit(true);
+    }
+    Application::pushActivity(new DialogActivity(root), brls::TransitionAnimation::NONE);
+    if (start) {
+        Application::giveFocus(start);
+    }
+}
 
 void setParkingFocus(brls::View* v) { g_parking = v; }
 

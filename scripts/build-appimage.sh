@@ -15,6 +15,7 @@
 #     ounce2nx-toolkit-linux-x86_64.zip            its prebuilt tools
 #                                                  (scripts/build-toolkit.py)
 #     hacbrewpack-source-<commit>.zip              hacBrewPack's source (GPL-2.0)
+#     ffmpeg-source-<version>.zip                  ffmpeg's source (LGPL-2.1)
 #     python/                                      Python with the extractor's
 #                                                  packages (without dbm and
 #                                                  tkinter)
@@ -88,13 +89,18 @@ REF="${O2N_APPIMAGE_REF:-$(git symbolic-ref --quiet --short HEAD 2>/dev/null || 
 
 TK="$TOOLKIT_DIR/ounce2nx-toolkit-linux-x86_64.zip"
 [ -f "$TK" ] || fail "$TK is missing (scripts/build-toolkit.py)"
-HBP="$(ls "$TOOLKIT_DIR"/hacbrewpack-source-*.zip 2>/dev/null | head -n 1)"
-[ -n "$HBP" ] || fail "no hacbrewpack-source-*.zip in $TOOLKIT_DIR (scripts/build-toolkit.py)"
-python3 -I - "$TK" "$COMMIT" <<'EOF' || fail "the toolkit is not of commit ${COMMIT:0:12}"
+# The source zips that go with it, as its manifest names them.
+SOURCES="$(python3 -I - "$TK" "$COMMIT" <<'EOF'
 import json, sys, zipfile
 m = json.loads(zipfile.ZipFile(sys.argv[1]).read("manifest.json"))
-sys.exit(0 if m.get("commit") == sys.argv[2] and m.get("os") == "linux" else 1)
+if m.get("commit") != sys.argv[2] or m.get("os") != "linux":
+    sys.exit(1)
+print("\n".join(s["source"] for s in m["sources"].values()))
 EOF
+)" || fail "the toolkit is not of commit ${COMMIT:0:12}"
+for s in $SOURCES; do
+    [ -f "$TOOLKIT_DIR/$s" ] || fail "$TOOLKIT_DIR/$s is missing (scripts/build-toolkit.py)"
+done
 
 WORK="$ROOT/build/appimage"
 CACHE="$ROOT/build/appimage-cache"
@@ -198,10 +204,10 @@ EOF
 
 git archive --format=zip --prefix="${REPO_NAME#*/}-$COMMIT/" -o "$PAY/source.zip" "$COMMIT"
 cp "$TK" "$PAY/"
-cp "$HBP" "$PAY/"
-python3 -I - "$PAY" "$REPO_NAME" "$REF" "$COMMIT" "$PY_NAME" "$(basename "$TK")" "$(basename "$HBP")" <<'EOF'
-import hashlib, json, os, sys
-pay, repo, ref, commit, py, tk, hbp = sys.argv[1:8]
+for s in $SOURCES; do cp "$TOOLKIT_DIR/$s" "$PAY/"; done
+python3 -I - "$PAY" "$REPO_NAME" "$REF" "$COMMIT" "$PY_NAME" "$(basename "$TK")" <<'EOF'
+import hashlib, json, os, sys, zipfile
+pay, repo, ref, commit, py, tk = sys.argv[1:7]
 def sha(n):
     h = hashlib.sha256()
     with open(os.path.join(pay, n), "rb") as f:
@@ -211,8 +217,11 @@ def sha(n):
 owner, name = repo.split("/")
 doc = {"owner": owner, "repo": name, "ref": ref, "commit": commit, "python": py,
        "source": "source.zip", "source_sha256": sha("source.zip"),
-       "toolkit": tk, "toolkit_sha256": sha(tk),
-       "hacbrewpack_source": hbp, "hacbrewpack_source_sha256": sha(hbp)}
+       "toolkit": tk, "toolkit_sha256": sha(tk)}
+sources = json.loads(zipfile.ZipFile(os.path.join(pay, tk)).read("manifest.json"))["sources"]
+for part, s in sources.items():
+    doc[part + "_source"] = s["source"]
+    doc[part + "_source_sha256"] = sha(s["source"])
 with open(os.path.join(pay, "payload.json"), "w") as f:
     json.dump(doc, f, indent=1)
 EOF
@@ -220,8 +229,8 @@ EOF
 # --- the AppImage -------------------------------------------------------------
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
-# Starts the app. No library path is set: the programs it starts (zenity,
-# gio, ffmpeg) are the system's own.
+# Starts the app. No library path is set: the system's programs it starts
+# (zenity, gio) load their own.
 HERE="$(dirname "$(readlink -f "$0")")"
 exec "$HERE/usr/bin/ounce2nx-gui" "$@"
 EOF

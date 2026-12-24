@@ -1,0 +1,36 @@
+# Hands files to the jobs after this one (.github/actions/take): as a
+# workflow artifact, which can be downloaded; in a test through the cache,
+# which cannot, and needs no storage of the artifacts.
+name: Keep files
+description: Hands files to the jobs after this one
+inputs:
+  name: {description: What to call them, required: true}
+  path: {description: A file or a folder whose contents they are, required: true}
+  test: {description: "true: through the cache", default: ""}
+runs:
+  using: composite
+  steps:
+    - uses: actions/upload-artifact@v7
+      if: ${{ inputs.test != 'true' }}
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+    # As an artifact has them: a folder's contents, or the file alone.
+    - if: ${{ inputs.test == 'true' }}
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        FROM: ${{ inputs.path }}
+      run: |
+        mkdir -p "handed/$NAME"
+        if [ -d "$FROM" ]; then cp -R "$FROM/." "handed/$NAME/"; else cp "$FROM" "handed/$NAME/"; fi
+        test -n "$(ls "handed/$NAME")"
+    # A cache is found again only with the same path and the same compression
+    # (zstd: the container needs it), and on Windows only across systems.
+    - uses: actions/cache/save@v6
+      if: ${{ inputs.test == 'true' }}
+      with:
+        path: handed/${{ inputs.name }}
+        key: ${{ inputs.name }}-${{ github.run_id }}
+        enableCrossOsArchive: true

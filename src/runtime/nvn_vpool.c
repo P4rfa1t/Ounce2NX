@@ -432,6 +432,7 @@ static NvnPoolHost *phys_pool(uint32_t vslot, uint32_t pslot)
              vslot, pslot, p ? p->flags : 0);
         return NULL;
     }
+    nvn_pool_mixed(p); /* the virtual pool's addresses reach it too */
     return p;
 }
 

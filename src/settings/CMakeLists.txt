@@ -66,7 +66,7 @@ add_subdirectory("${BOREALIS_LIBRARY}" borealis EXCLUDE_FROM_ALL)
 # Our notification manager in place of borealis's GPL-3.0 one.
 include("${O2N_ROOT}/src/borealis_notify/notification_manager.cmake")
 
-# --- the shared C code (settings, game.ini, dump discovery) ----------------
+# --- the shared C code (settings, game.ini, dump discovery, file check) ----
 add_library(o2n_common STATIC
     ${O2N_ROOT}/src/common/config.c
     ${O2N_ROOT}/src/common/settings_model.c
@@ -81,7 +81,18 @@ add_library(o2n_common STATIC
     ${O2N_ROOT}/src/common/npdm.c
     ${O2N_ROOT}/src/common/remove.c
     ${O2N_ROOT}/src/common/dlc.c
-    ${O2N_ROOT}/src/common/content.c)
+    ${O2N_ROOT}/src/common/content.c
+    ${O2N_ROOT}/src/common/settings_start.c
+    ${O2N_ROOT}/src/common/codec.c
+    ${O2N_ROOT}/src/common/nso.c
+    ${O2N_ROOT}/src/common/romfs.c
+    ${O2N_ROOT}/src/common/packed.c
+    ${O2N_ROOT}/src/common/hbnro.c
+    ${O2N_ROOT}/src/common/one_nro.c
+    ${O2N_ROOT}/src/common/filecheck.c
+    ${O2N_ROOT}/src/common/nsp_install.c
+    ${O2N_ROOT}/src/common/nsp_link.c
+    ${O2N_ROOT}/src/common/mtp.c)
 target_include_directories(o2n_common PUBLIC ${O2N_ROOT}/include)
 target_compile_definitions(o2n_common PRIVATE _GNU_SOURCE _FILE_OFFSET_BITS=64)
 target_compile_options(o2n_common PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
@@ -127,17 +138,39 @@ set(O2N_UI_SOURCES
     main.cpp
     kit.cpp
     games.cpp
+    game_icon.cpp
+    home.cpp
     game_tab.cpp
     console_tab.cpp
     remove_page.cpp
+    check_page.cpp
+    install_page.cpp
+    transfer_page.cpp
     script.cpp)
 if(PLATFORM_SWITCH)
-    list(APPEND O2N_UI_SOURCES platform_switch.c
+    list(APPEND O2N_UI_SOURCES platform_switch.c install_switch.c usb_switch.c
         "${BOREALIS_LIBRARY}/lib/platforms/switch/switch_wrapper.c")
 else()
     list(APPEND O2N_UI_SOURCES platform_desktop.c)
 endif()
+# The network pack version the runtime accepts, for the Frame generation
+# row (third_party/limitlessnx).
+set(O2N_LFG_CONVERT "${O2N_ROOT}/third_party/limitlessnx/tools/lsfg_convert")
+if(EXISTS "${O2N_LFG_CONVERT}/abi.py")
+    file(GLOB O2N_LFG_CONVERT_PY CONFIGURE_DEPENDS "${O2N_LFG_CONVERT}/*.py")
+    set(O2N_LFG_ABI "${CMAKE_BINARY_DIR}/lfg/limitless_network_abi.h")
+    add_custom_command(OUTPUT "${O2N_LFG_ABI}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/lfg"
+        COMMAND "${Python3_EXECUTABLE}" -I "${O2N_LFG_CONVERT}/abi.py" --header "${O2N_LFG_ABI}"
+        COMMAND ${CMAKE_COMMAND} -E touch "${O2N_LFG_ABI}"
+        DEPENDS ${O2N_LFG_CONVERT_PY} VERBATIM)
+    list(APPEND O2N_UI_SOURCES "${O2N_LFG_ABI}")
+endif()
 add_executable(o2n-settings ${O2N_UI_SOURCES})
+if(O2N_LFG_ABI)
+    target_include_directories(o2n-settings PRIVATE "${CMAKE_BINARY_DIR}/lfg")
+    target_compile_definitions(o2n-settings PRIVATE O2N_FG_ABI=1)
+endif()
 add_dependencies(o2n-settings o2n_settings_resources)
 target_compile_definitions(o2n-settings PRIVATE O2N_UI_VERSION="${O2N_VERSION}")
 target_compile_options(o2n-settings PRIVATE -ffunction-sections -fdata-sections -Wall
@@ -150,6 +183,8 @@ else()
     add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/Ounce2NX.nro"
         COMMAND ${NX_NACPTOOL_EXE} --create "Ounce2NX settings" "Ounce2NX contributors"
                 "${O2N_VERSION}" o2n-settings.nacp
+        COMMAND "${Python3_EXECUTABLE}" -I "${O2N_ROOT}/scripts/stamp-nacp.py" "${O2N_ROOT}"
+                o2n-settings.nacp
         COMMAND ${NX_ELF2NRO_EXE} o2n-settings.elf Ounce2NX.nro --icon=${O2N_ICON}
                 --nacp=o2n-settings.nacp --romfsdir=${O2N_RES}
         DEPENDS o2n-settings "${O2N_RES_STAMP}" "${O2N_ICON}"

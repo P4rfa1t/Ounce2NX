@@ -12,6 +12,10 @@
  * copied while it runs), with a shorter probation, more chunks put on it
  * and passes closer together the less is free. Only a thread waiting for
  * memory (or a failed map) gets the urgent form.
+ *
+ * A look for zero pages reads up to 1 GiB of the heap and asks the kernel
+ * for thousands of memory blocks: 40 to 60 ms of a core. It has a pace of
+ * its own (scan_ns), so passes close together do not each make one.
  */
 #ifndef O2N_RPACE_H
 #define O2N_RPACE_H
@@ -23,6 +27,7 @@
 #define O2N_RPACE_LIGHT (384ull << 20)  /* light pauses at or above this */
 #define O2N_RPACE_SHORT (256ull << 20)  /* shorter probation under this */
 #define O2N_RPACE_LOW (128ull << 20)    /* shortest probation under this */
+#define O2N_RPACE_MUCH (32ull << 20)    /* a pass or a look that gave this much: go on */
 
 typedef struct {
     bool light;          /* the light pauses (zero pages) */
@@ -37,14 +42,18 @@ typedef struct {
        with the heap as aliases (no pause). */
     uint32_t zram_rounds;
     uint64_t zram_gap_ns;
+    uint64_t scan_ns; /* looks for zero pages at least this far apart (o2n_rpace_scan) */
 } O2nRpace;
 
-/* left: free memory now. probing: chunks on probation now. last_got: what
-   the last pass gave back. */
+/* left: free memory now. probing: chunks on probation now that a pass may
+   give back (0 while a restore hold keeps RAM compression from it, or passes
+   that can do nothing for them would follow each other for the whole hold).
+   last_got: what the last pass gave back. */
 static inline O2nRpace o2n_rpace(uint64_t left, uint32_t probing, uint64_t last_got)
 {
     const uint64_t ms = 1000000ull;
-    O2nRpace p = {left >= O2N_RPACE_LIGHT, false, false, 4000 * ms, 1024, 2000 * ms, 32, 25 * ms};
+    O2nRpace p = {left >= O2N_RPACE_LIGHT, false, false, 4000 * ms, 1024, 2000 * ms,
+                  32, 25 * ms, 2000 * ms};
     if (left < O2N_RPACE_SHORT) {
         p.short_laps = true;
         p.probe_ns = 2000 * ms;
@@ -54,7 +63,7 @@ static inline O2nRpace o2n_rpace(uint64_t left, uint32_t probing, uint64_t last_
         /* Close together while a pass gives back something or chunks wait
            out their probation (a pass puts them on it, a later one gives
            them back). */
-        if (probing || last_got >= (32ull << 20)) {
+        if (probing || last_got >= O2N_RPACE_MUCH) {
             p.every_ns = 250 * ms;
         }
     }
@@ -65,8 +74,19 @@ static inline O2nRpace o2n_rpace(uint64_t left, uint32_t probing, uint64_t last_
         p.every_ns = 250 * ms;
         p.zram_rounds = 128;
         p.zram_gap_ns = 2 * ms;
+        p.scan_ns = 1000 * ms;
     }
     return p;
+}
+
+/* Whether a pass no thread waits for looks for zero pages first, since_ns
+   after the last such look began. One that gave back much is followed by
+   another at once: the game just freed or cleared a lot, and the next look
+   goes on where that one stopped. A pass without a look serves RAM
+   compression only. */
+static inline bool o2n_rpace_scan(const O2nRpace *p, uint64_t since_ns, uint64_t last_gave)
+{
+    return since_ns >= p->scan_ns || last_gave >= O2N_RPACE_MUCH;
 }
 
 /* The most a steady run of passes at pace p can give back a second (a

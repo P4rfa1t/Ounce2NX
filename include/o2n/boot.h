@@ -35,6 +35,12 @@ typedef struct {
 int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              const O2nBootHooks *hooks, char *err, size_t errsz);
 
+/* Where o2n_boot reads the game's read-only files (ExeFS, RomFS, DLC, shader
+   pack, movies.pack): a packed title's O2N_PACKED_GAME_DIR (o2n/packed.h).
+   NULL or "" (the default): the game's card folder. Written files always go
+   to the card folder. Call before o2n_boot. */
+void o2n_boot_set_files(const char *dir);
+
 /* Synthetic-code self-test through the real map/permission/gate path. */
 int o2n_selftest(char *err, size_t errsz);
 

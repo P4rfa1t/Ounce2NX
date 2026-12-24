@@ -1,11 +1,15 @@
-// Console: how files reach the console's SD card (FTP, USB or a card
-// folder), a connection test, the logs, and copying the settings app.
+// Console: how this computer reaches the console's SD card, and what goes
+// over: the settings app there, the logs back.
+#include <memory>
 #include <vector>
 
 #include "desk.hpp"
 #include "engine.hpp"
+#include "install.hpp"
+#include "paths.hpp"
 #include "pick.hpp"
 #include "screens.hpp"
+#include "usb_driver.hpp"
 #include "widgets.hpp"
 
 namespace o2n::gui
@@ -18,24 +22,20 @@ struct Way
 {
     const char* id;
     const char* label;
-    const char* about;
 };
 
 const std::vector<Way>& ways()
 {
     static const std::vector<Way> w = {
-        { "ftp", "Wi-Fi (FTP)",
-          "Start an FTP app on the console (for example ftpd) and enter the address it shows." },
-#ifdef __linux__
-        { "usb", "USB cable",
-          "Start a USB file transfer app (MTP) on the console and plug the cable in. Needs gio "
-          "(glib2 and gvfs-mtp)." },
-#endif
-        { "folder", "SD card folder",
-          "The SD card in a card reader, or any folder that stands in for it." },
+        { "ftp", "Wi-Fi (FTP)" },
+        { "usb", "USB cable" },
+        { "folder", "SD card" },
     };
     return w;
 }
+
+// The way "SD card" while no folder is chosen: the engine copies nowhere.
+const char* const NO_FOLDER = "folder";
 
 std::string wayId()
 {
@@ -56,7 +56,7 @@ std::string g_testedFor;
 std::string connection()
 {
     const auto& s = settings();
-    return s.via + "\n" + s.host + "\n" + s.port + "\n" + s.user;
+    return s.via + "\n" + s.host + "\n" + s.port + "\n" + s.user + "\n" + s.pass;
 }
 
 void saveAndCheck()
@@ -65,72 +65,41 @@ void saveAndCheck()
     refreshDoctor();
 }
 
-// The checkout's .env (as for the scripts) counts while no address is set here.
-bool addressFromEnv()
+// The file to install and the way it goes, while the app runs.
+std::string g_nsp;
+bool g_nspLan = false;
+// What a result shown is for: a result for another file or way is not.
+std::string g_sent;
+
+std::string nspWay() { return g_nspLan ? "lan" : "usb"; }
+
+// Its title is being built just now, over it.
+bool building(const std::string& nsp)
 {
-    if (!settings().host.empty()) {
-        return false;
-    }
-    const json::Value& c = task("doctor").result["checks"];
-    for (size_t i = 0; i < c.size(); i++) {
-        if (c[i]["id"].str() == "console") {
-            return c[i]["detail"].str().find(".env") != std::string::npos;
+    const json::Value& games = task("games").result["games"];
+    for (size_t i = 0; i < games.size(); i++) {
+        std::string folder = games[i]["folder"].str();
+        if (isTitleOf(folder, nsp) &&
+            (running("nsp:" + folder) || running("nsp:" + folder + ":dump"))) {
+            return true;
         }
     }
     return false;
 }
 
-// A doctor check's status, empty before the first answer.
-std::string checkStatus(const std::string& id)
+// A pasted address often has a space at its end.
+std::string trimmed(const std::string& v)
 {
-    const json::Value& c = task("doctor").result["checks"];
-    for (size_t i = 0; i < c.size(); i++) {
-        if (c[i]["id"].str() == id) {
-            return c[i]["status"].str();
-        }
-    }
-    return "";
+    size_t a = v.find_first_not_of(" \t");
+    return a == std::string::npos ? "" : v.substr(a, v.find_last_not_of(" \t") - a + 1);
 }
 
-const float LABEL_W = 112;
-
-brls::Box* formRow(const std::string& label, brls::View* v)
+// The source folder's .env (as for the scripts) counts while no address is
+// set here.
+bool addressFromEnv()
 {
-    auto r = hbox();
-    r->setMarginTop(gap::m);
-    auto l = text(label, size::body, color::text2());
-    l->setWidth(LABEL_W);
-    l->setShrink(0);
-    r->addView(l);
-    r->addView(v);
-    return r;
-}
-
-// "Copied.", an error, or progress, in the line under a button.
-void taskNote(StatusLine* note, Problem* problem, const Task& t, const std::string& okText)
-{
-    // A failure stays while the task runs again, until its result: the
-    // lines under it do not jump up and down.
-    if (!t.running) {
-        problem->set(t.ran && !t.ok && t.code != "stopped" ? &t : nullptr);
-    }
-    if (t.running) {
-        note->setProgress(progressFraction(t), progressText(t));
-    } else if (t.ran && !t.ok && t.code == "stopped") {
-        note->setText("Stopped.", color::text2());
-    } else if (t.ran && t.ok) {
-        note->setText(okText, color::ok());
-    } else {
-        note->clear();
-    }
-}
-
-Text* sectionTitle(const std::string& s)
-{
-    auto t = heading(s);
-    t->setMarginTop(gap::xxl);
-    t->setMarginBottom(gap::m);
-    return t;
+    return settings().host.empty() &&
+           doctorCheck("console")["detail"].str().find(".env") != std::string::npos;
 }
 
 class ConsoleTab : public brls::Box
@@ -145,7 +114,9 @@ class ConsoleTab : public brls::Box
         : Box(brls::Axis::COLUMN)
         , listener([this](const std::string& key) {
             // A game's copy counts too: the card takes one task at a time.
-            if (key.empty() || key == "doctor" || key == "build-app" || isCardTask(key)) {
+            // Nor is a title sent while it is built, or without the USB driver.
+            if (key.empty() || key == "doctor" || key == "build-app" || isCardTask(key) ||
+                key.rfind("nsp:", 0) == 0 || key.rfind(SETUP_DRIVER, 0) == 0) {
                 fill();
             }
         })
@@ -156,12 +127,10 @@ class ConsoleTab : public brls::Box
         pageHead(p.header, "Console");
         brls::Box* col = p.column;
 
-        auto t1 = sectionTitle("Connection");
-        t1->setMarginTop(0);
-        col->addView(t1);
-        auto c = panel();
+        col->addView(groupTitle("Connection", true));
+        auto l     = new List();
         current    = wayId();
-        folderPath = current == "folder" ? settings().via : "";
+        folderPath = current == "folder" && settings().via != NO_FOLDER ? settings().via : "";
         int sel    = 0;
         std::vector<std::string> labels;
         for (size_t i = 0; i < ways().size(); i++) {
@@ -172,60 +141,31 @@ class ConsoleTab : public brls::Box
         }
         way = new Segmented(labels, sel, [this](int i) {
             current = ways()[i].id;
-            // Until a card folder is chosen, copies still go over FTP.
-            settings().via = current == "usb" ? "usb" : current == "folder" ? folderPath : "";
+            settings().via = current == "usb"      ? "usb"
+                             : current != "folder" ? ""
+                             : folderPath.empty()  ? NO_FOLDER
+                                                   : folderPath;
             saveAndCheck();
             fill();
         });
-        auto wayRow = formRow("Copy over", way);
-        wayRow->setMarginTop(0);
-        c->addView(wayRow);
+        l->addView((new ListRow("Copy over"))->add(way));
 
-        // What each way needs, one shown at a time in a box as tall as
-        // the tallest (FTP's form): the test button under it stays put.
-        wayBox = new Stack();
-        c->addView(wayBox);
-        auto about = [](const Way& w) {
-            auto a = body(w.about);
-            a->setFontSize(13);
-            a->setMarginLeft(LABEL_W);
-            a->setMarginTop(gap::s);
-            return a;
-        };
-
-        ftpBox = vbox();
-        ftpBox->addView(about(ways()[0]));
-        host = field("", [](const std::string& v) { settings().host = v; });
-        ftpBox->addView(formRow("Address", host));
-        port = field("5000", [](const std::string& v) { settings().port = v; });
-        port->setGrow(0);
-        port->setWidth(FIELD_WIDTH_SMALL);
-        ftpBox->addView(formRow("Port", port));
-        user = field("anonymous", [](const std::string& v) { settings().user = v; });
-        ftpBox->addView(formRow("User", user));
-        pass = field("None", [](const std::string& v) { settings().pass = v; });
+        host   = field("", [](const std::string& v) { settings().host = trimmed(v); });
+        port   = field("5000", [](const std::string& v) { settings().port = trimmed(v); });
+        user   = field("anonymous", [](const std::string& v) { settings().user = trimmed(v); });
+        pass   = field("None", [](const std::string& v) { settings().pass = v; });
         pass->setSecret(true);
-        ftpBox->addView(formRow("Password", pass));
-        for (const auto& w : ways()) {
-            if (std::string(w.id) == "ftp") {
-                wayBox->addPage(ftpBox);
-                wayPages.push_back("ftp");
-            } else if (std::string(w.id) == "usb") {
-                auto u = vbox();
-                u->addView(about(w));
-                wayBox->addPage(u);
-                wayPages.push_back("usb");
-            }
-        }
-
-        auto folderBox = vbox();
-        folderBox->addView(about(ways().back()));
+        address = pair("Address", host, "Port", port);
+        login   = pair("User", user, "Password", pass);
+        l->addView(address);
+        l->addView(login);
         folder = pathField(
-            "The SD card, or a folder that stands in for it",
+            "The SD card in a card reader",
             [this](std::function<void(const std::string&)> done) {
                 pickFolder("The SD card", folderPath, done);
             },
-            [this, a = alive](const std::string& p) {
+            [this, a = alive](const std::string& typed) {
+                std::string p = typedPath(typed);
                 if (p.empty()) {
                     return;
                 }
@@ -236,19 +176,11 @@ class ConsoleTab : public brls::Box
                     fill();
                 }
             });
-        folder.box->setGrow(1);
-        folderBox->addView(formRow("Card folder", folder.box));
-        folderNote = new StatusLine();
-        folderNote->setMarginLeft(LABEL_W);
-        folderNote->setMarginTop(gap::s);
-        folderBox->addView(folderNote);
-        wayBox->addPage(folderBox);
-        wayPages.push_back("folder");
+        card = (new ListRow("Folder"))->fill(folder.box);
+        l->addView(card);
 
-        auto actions = hbox();
-        actions->setMarginTop(gap::m);
-        actions->setMarginLeft(LABEL_W);
-        test = button("Test the connection", Kind::Primary, [] {
+        result = new ListRow(" ");
+        test   = button("Test", Kind::Primary, [] {
             g_testedFor = connection();
             startTask("card", { "card" }, [](const Task& t) {
                 // Games with parts removed on the console since the copy,
@@ -262,64 +194,70 @@ class ConsoleTab : public brls::Box
                 }
             });
         });
-        actions->addView(test);
-        c->addView(actions);
-        result = new StatusLine();
-        result->setMarginLeft(LABEL_W);
-        result->setMarginTop(gap::s);
-        c->addView(result);
-        resultProblem = new Problem();
-        resultProblem->setMarginLeft(LABEL_W);
-        resultProblem->setMarginTop(gap::s);
-        c->addView(resultProblem);
-        col->addView(c);
+        result->add(test);
+        l->addView(result);
+        // Copies need none on these ways, an install over LAN does.
+        lanHost = field("For Install over LAN",
+                        [](const std::string& v) { settings().host = trimmed(v); });
+        lan     = (new ListRow("Address"))->fill(lanHost);
+        l->addView(lan);
+        col->addView(l);
 
-        brls::Box* side = p.column;
-        side->addView(sectionTitle("Logs"));
-        auto lc = panel();
-        lc->addView(body("Runtime logs and crash reports (with addresses and serials)."));
-        auto r3 = hbox();
-        r3->setMarginTop(gap::m);
-        fetchLogs = button("Fetch logs", Kind::Secondary,
-                           [] { startTask("pull-logs", { "pull-logs" }); });
-        r3->addView(fetchLogs);
-        openLogs = button("Show in folder", Kind::Secondary, [] {
-            const Task& t = task("pull-logs");
-            if (t.ok) {
-                openFolder(t.result["dir"].str());
-            }
-        });
-        openLogs->setMarginLeft(gap::s);
-        r3->addView(openLogs);
-        lc->addView(r3);
-        logsResult = new StatusLine();
-        logsResult->setMarginTop(gap::s);
-        lc->addView(logsResult);
-        logsProblem = new Problem();
-        logsProblem->setMarginTop(gap::s);
-        lc->addView(logsProblem);
-        side->addView(lc);
-
-        side->addView(sectionTitle("Settings app"));
-        auto sc = panel();
-        sc->addView(body("Starts from the homebrew menu."));
-        auto r4 = hbox();
-        r4->setMarginTop(gap::m);
-        copyApp = button("Copy the settings app", Kind::Secondary,
-                         [] { startTask("push-settings", { "push-settings" }); });
-        r4->addView(copyApp);
+        col->addView(groupTitle("On the console"));
+        l   = new List();
+        app = new ListRow("Settings app");
         // Not built yet: Setup builds it.
-        buildApp = button("Open Setup", Kind::Secondary, [] { goTo(Screen::Setup); });
-        buildApp->setMarginLeft(gap::s);
-        r4->addView(buildApp);
-        sc->addView(r4);
-        appResult = new StatusLine();
-        appResult->setMarginTop(gap::s);
-        sc->addView(appResult);
-        appProblem = new Problem();
-        appProblem->setMarginTop(gap::s);
-        sc->addView(appProblem);
-        side->addView(sc);
+        openSetup = button("Open Setup", Kind::Secondary, [] { goTo(Screen::Setup); });
+        copyApp   = button("Copy", Kind::Secondary,
+                           [] { startTask("push-settings", { "push-settings" }); });
+        app->add(openSetup);
+        app->add(copyApp);
+        copyApp->setMarginLeft(0);
+        l->addView(app);
+        logs      = new ListRow("Logs and crash reports");
+        fetchLogs = button("Fetch", Kind::Secondary,
+                           [] { startTask("pull-logs", { "pull-logs" }); });
+        logs->add(fetchLogs);
+        l->addView(logs);
+        col->addView(l);
+
+        nspTitle = groupTitle("Install an NSP file");
+        col->addView(nspTitle);
+        nspList = new List();
+        nsp     = pathField(
+            "A game, an update or DLC",
+            [](std::function<void(const std::string&)> done) {
+                pickFile("NSP file", g_nsp, { "NSP file", "*.nsp" }, done);
+            },
+            [this, a = alive](const std::string& typed) {
+                g_nsp = typedPath(typed);
+                if (*a) {
+                    fill();
+                }
+            });
+        nspList->addView((new ListRow("File"))->fill(nsp.box));
+        nspOver = new Segmented({ "USB", "LAN" }, g_nspLan, [this](int i) {
+            g_nspLan = i == 1;
+            fill();
+        });
+        nspList->addView((new ListRow("Install over"))->add(nspOver));
+        nspResult = new ListRow(" ");
+        nspStart  = button("Install", Kind::Secondary, [] {
+            if (!g_nspLan && wantsDriver(FILE_INSTALL, "file")) {
+                installDriver(FILE_INSTALL, "file");
+                return;
+            }
+            g_sent = g_nsp + "\n" + nspWay();
+            installFile(g_nsp, nspWay());
+        });
+        nspStop   = button("Stop", Kind::Danger, [] { stopTask(fileInstallKey(nspWay())); });
+        nspResult->add(nspStart);
+        nspResult->add(nspStop);
+        nspStop->setMarginLeft(0);
+        nspList->addView(nspResult);
+        nspByHand = new ByHand([] { driverDone(FILE_INSTALL, "file"); });
+        nspList->addView(nspByHand);
+        col->addView(nspList);
         fill();
     }
 
@@ -327,32 +265,51 @@ class ConsoleTab : public brls::Box
     TaskListener listener;
     std::string current; // the way chosen here
     std::string folderPath;
-    Stack* wayBox;
-    std::vector<std::string> wayPages; // the way each page of wayBox is for
-    brls::Box* ftpBox;
+    Segmented* way;
+    ListRow* address; // FTP
+    ListRow* login;
+    ListRow* card;    // a card folder
+    ListRow* lan;     // the other ways: the address alone
+    TextField* lanHost;
     TextField* host;
     TextField* port;
     TextField* user;
     TextField* pass;
     PathField folder;
-    StatusLine* folderNote;
+    ListRow* result; // how the connection stands
     Button* test;
-    Segmented* way = nullptr;
-    StatusLine* result;
-    Problem* resultProblem;
-    Button* fetchLogs;
-    Button* openLogs;
-    StatusLine* logsResult;
-    Problem* logsProblem;
+    ListRow* app;
+    Button* openSetup;
     Button* copyApp;
-    Button* buildApp;
-    StatusLine* appResult;
-    Problem* appProblem;
+    ListRow* logs;
+    Button* fetchLogs;
+    Text* nspTitle; // any NSP file into the console
+    List* nspList;
+    PathField nsp;
+    Segmented* nspOver;
+    ListRow* nspResult;
+    Button* nspStart;
+    Button* nspStop;
+    ByHand* nspByHand;
+
+    // Two fields in a row, the second with its label before it, each in a
+    // column of the grid.
+    static ListRow* pair(const std::string& title, TextField* a, const std::string& second,
+                         TextField* b)
+    {
+        auto t = text(second, size::body, color::text());
+        t->setSingleLine(true);
+        t->setWidth(BUTTON_WIDTH - gap::s);
+        t->setMarginLeft(gap::s);
+        a->setMarginRight(gap::s);
+        b->setGrow(0);
+        b->setWidth(BUTTON_WIDTH);
+        return (new ListRow(title))->fill(a)->add(t)->add(b);
+    }
 
     TextField* field(const std::string& placeholder, std::function<void(const std::string&)> set)
     {
         auto f = new TextField(placeholder);
-        f->setMaxWidth(FIELD_WIDTH);
         f->onCommit([this, set](const std::string& v) {
             set(v);
             saveAndCheck();
@@ -361,24 +318,32 @@ class ConsoleTab : public brls::Box
         return f;
     }
 
+    // A task's progress, result or failure in the note of its row.
+    static void taskNote(ListRow* row, const Task& t, const std::string& idle,
+                         const std::string& done)
+    {
+        bool failed = t.ran && !t.ok && !t.running && t.code != "stopped";
+        row->setNote(t.running      ? (progressText(t).empty() ? "Copying" : progressText(t))
+                     : failed       ? errorText(t)
+                     : t.ran && t.ok ? done
+                                    : idle,
+                     failed                          ? color::bad()
+                     : t.ran && t.ok && !t.running ? color::ok()
+                                                   : color::text2());
+    }
+
     void fill()
     {
-        for (size_t i = 0; i < wayPages.size(); i++) {
-            if (current == wayPages[i]) {
-                wayBox->showPage(i);
-            }
-        }
-        bool ftp  = current == "ftp";
-        bool card = current == "folder";
-        if (folderPath.empty()) {
-            folderNote->setText("Choose it: until then copies go over FTP.", color::warn());
-        } else {
-            folderNote->clear();
-        }
+        bool ftp    = current == "ftp";
+        bool reader = current == "folder";
+        showIf(address, ftp);
+        showIf(login, ftp);
+        showIf(card, reader);
+        showIf(lan, !ftp && protocolMinor() >= 18);
         folder.field->setText(folderPath);
         host->setText(settings().host);
-        host->setPlaceholder(addressFromEnv() ? "From .env in the checkout"
-                                              : "The address the FTP app shows");
+        lanHost->setText(settings().host);
+        host->setPlaceholder(addressFromEnv() ? "From .env" : "192.168.1.20");
         port->setText(settings().port);
         user->setText(settings().user);
         pass->setText(settings().pass);
@@ -387,75 +352,143 @@ class ConsoleTab : public brls::Box
         bool busy     = cardBusy();
         // While a copy runs, its connection stays as it is.
         way->setEnabled(!busy);
-        for (TextField* f : { host, port, user, pass, folder.field }) {
+        for (TextField* f : { host, port, user, pass, lanHost, folder.field }) {
             f->setEnabled(!busy);
         }
         enable(folder.browse, !busy);
         bool tested = t.ran && g_testedFor == connection();
+        bool noRepo = settings().repo.empty();
         // What the connection still needs (every card action waits for it).
-        std::string why = settings().repo.empty()
-                              ? "Choose a checkout under Setup first."
-                          : ftp && settings().host.empty() && !addressFromEnv()
-                              ? "Enter the address the console's FTP app shows."
-                          : card && folderPath.empty() ? "Choose the folder first."
-                                                       : "";
-        bool ready = why.empty();
+        std::string lacks = noRepo                                                 ? "Finish Setup first"
+                            : ftp && settings().host.empty() && !addressFromEnv() ? "Enter the address"
+                            : reader && folderPath.empty()                         ? "Choose the folder"
+                                                                                   : "";
+        bool ready = lacks.empty();
         enable(test, !busy && ready);
-        if (!t.running) { // a failure stays until the next result
-            resultProblem->set(tested && !t.ok && ready ? &t : nullptr);
-        }
+        std::string how = noRepo || reader ? ""
+                          : ftp            ? "The FTP app on the console shows it"
+                                           : "On the console, open Transfer files in Ounce2NX";
+        auto say = [this](uint32_t glyph, NVGcolor c, const std::string& title,
+                          const std::string& note, NVGcolor nc) {
+            result->setMark(glyph, c);
+            result->title->setText(title);
+            result->setNote(note, nc);
+        };
         if (t.running) {
-            result->setProgress(-1, "Connecting…");
+            say(glyph::BUSY, color::accent(), "Connecting", "", color::text2());
         } else if (busy) {
-            result->setText("SD card busy.", color::text2());
+            say(glyph::BUSY, color::accent(), anyRunning("install:") ? "Installing" : "Copying", "",
+                color::text2());
         } else if (!ready) {
-            result->setText(why, color::text2());
+            say(glyph::TODO, color::text3(), lacks, how, color::text2());
         } else if (tested && !t.ok) {
-            result->clear();
+            say(glyph::ERROR, color::bad(), "Not connected", errorText(t), color::bad());
         } else if (tested) {
             const json::Value& games = t.result["games"];
-            std::string s            = "Reached the SD card. ";
-            if (!t.result["ounce2nx"].truthy()) {
-                s += "Nothing of Ounce2NX on it yet.";
-            } else if (games.size() == 0) {
-                s += "No games on it yet.";
-            } else {
-                s += "Games on it: ";
-                for (size_t i = 0; i < games.size(); i++) {
-                    s += (i ? ", " : "") + games[i].str();
-                }
-                s += ".";
+            std::string s;
+            for (size_t i = 0; i < games.size(); i++) {
+                s += (i ? ", " : "") + games[i].str();
             }
-            result->setText(s, color::ok());
+            say(glyph::CHECK, color::ok(), "Connected",
+                s.empty() ? "No games on the SD card yet" : "Games: " + s, color::text2());
         } else {
-            result->clear();
+            say(glyph::TODO, color::text3(), "Not tested", ftp ? "" : how, color::text2());
         }
 
         const Task& l = task("pull-logs");
+        size_t n      = l.result["files"].size();
         enable(fetchLogs, !busy && ready);
-        openLogs->setVisibility(l.ok ? brls::Visibility::VISIBLE : brls::Visibility::INVISIBLE);
-        size_t n = l.result["files"].size();
-        taskNote(logsResult, logsProblem, l,
-                 std::to_string(n) + (n == 1 ? " file in " : " files in ") +
-                     homeShort(l.result["dir"].str()) + ".");
+        // Where they are now; none is said.
+        logs->setPath(l.ok && !l.running && n > 0 ? l.result["dir"].str() : "", openFolder);
+        taskNote(logs, l, "", n > 0 ? "" : "No logs on the console");
 
         const Task& a = task("push-settings");
-        bool noRepo   = settings().repo.empty();
-        bool built    = !noRepo && checkStatus("settings_app") != "missing";
+        bool built    = !noRepo && doctorCheck("settings_app")["status"].str() != "missing";
         bool building = task("build-app").running;
         enable(copyApp, !busy && built && !building && ready);
-        buildApp->setVisibility(built ? brls::Visibility::INVISIBLE : brls::Visibility::VISIBLE);
-        taskNote(appResult, appProblem, a, "Copied.");
+        showIf(copyApp, built);
+        showIf(openSetup, !built);
         if (!built || building) {
-            // What it waits for takes the line.
-            appResult->setText(noRepo     ? "Choose a checkout under Setup first."
-                               : building ? "Being built under Setup."
-                                          : "Not built yet.",
-                               color::text2());
+            app->setNote(building ? "Being built" : "Not built");
+        } else {
+            taskNote(app, a, "", "Copied, start it from the homebrew menu");
         }
+        fillNsp();
+    }
+
+    void fillNsp()
+    {
+        bool known = protocolMinor() >= 28;
+        showIf(nspTitle, known);
+        showIf(nspList, known);
+        const Task& t      = task(fileInstallKey(nspWay()));
+        const Task& driver = task(driverKey(FILE_INSTALL, "file"));
+        bool on            = !installingFile().empty();
+        bool wants         = !g_nspLan && wantsDriver(FILE_INSTALL, "file");
+        bool allowed       = !g_nspLan && !wants && driver.ran && driver.ok && driver.finished > t.finished;
+        bool ours          = t.ran && g_sent == g_nsp + "\n" + nspWay();
+        bool made          = building(g_nsp);
+        nsp.field->setText(g_nsp);
+        nsp.field->setEnabled(!on);
+        enable(nsp.browse, !on);
+        nspOver->setChosen(g_nspLan);
+        nspOver->setEnabled(!on);
+        nspList->setProgress(on, progressFraction(t));
+
+        std::string lacks = settings().repo.empty()       ? "Finish Setup first"
+                            : g_nsp.empty()               ? "Choose the file"
+                            : g_nspLan && !hasAddress() ? "Enter the address"
+                                                          : "";
+        auto say = [this](uint32_t glyph, NVGcolor c, const std::string& title,
+                          const std::string& note, NVGcolor nc = color::text2()) {
+            nspResult->setMark(glyph, c);
+            nspResult->title->setText(title);
+            nspResult->setNote(note, nc);
+        };
+        const std::string how = "On the console, open Ounce2NX, System, Install a title";
+        const json::Value& r  = t.result;
+        if (on) {
+            say(glyph::BUSY, color::accent(), "Installing", progressText(t));
+        } else if (driver.running) {
+            say(glyph::BUSY, color::accent(), driverWords().row, progressText(driver));
+        } else if (!lacks.empty()) {
+            say(glyph::TODO, color::text3(), lacks, how);
+        } else if (made) {
+            say(glyph::TODO, color::text3(), "Being built", "");
+        } else if (cardBusy()) {
+            say(glyph::TODO, color::text3(), "Not installed", "The console is busy");
+        } else if (wants) {
+            bool failed = driver.ran && !driver.ok && driver.finished > t.finished;
+            bool no     = driver.code == "stopped";
+            say(failed && !no ? glyph::ERROR : glyph::WARN, failed && !no ? color::bad() : color::warn(),
+                driverWords().row,
+                !failed ? driverWords().needed : no ? driverWords().refused : errorText(driver),
+                failed && !no ? color::bad() : color::text2());
+        } else if (allowed) {
+            say(glyph::CHECK, color::ok(), driverWords().row, driverWords().done);
+        } else if (ours && !t.ok && t.code != "stopped") {
+            say(glyph::ERROR, color::bad(), "Not installed", errorText(t), color::bad());
+        } else if (ours && t.ok && r["ended"].str() == "exit") {
+            say(glyph::CHECK, color::ok(), "Installed", "");
+        } else if (ours && t.ok) {
+            // An installer that does not say how it went.
+            bool all = r["complete"].truthy();
+            say(all ? glyph::CHECK : glyph::WARN, all ? color::ok() : color::warn(),
+                all ? "Sent" : "Stopped early",
+                all ? "The console shows the result" : "The console shows why");
+        } else {
+            say(glyph::TODO, color::text3(), "Not installed", how);
+        }
+        nspStart->setLabel(wants ? driverWords().install : "Install");
+        showIf(nspStart, !on);
+        showIf(nspStop, on);
+        enable(nspStart, lacks.empty() && !made && !cardBusy() && !driver.running);
+        nspByHand->set(wants ? driverByHand(FILE_INSTALL, "file") : "");
     }
 };
 } // namespace
+
+bool hasAddress() { return !settings().host.empty() || addressFromEnv(); }
 
 brls::View* makeConsoleTab()
 {

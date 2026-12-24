@@ -1,7 +1,11 @@
 #include "widgets.hpp"
 
+#include <SDL2/SDL_clipboard.h>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
+
+#include "usb_driver.hpp"
 
 namespace o2n::gui
 {
@@ -26,6 +30,10 @@ std::string progressText(const Task& t)
         std::string n;
         if (t.unit == "bytes") {
             n = sizeText(t.done) + " of " + sizeText(t.total);
+        } else if (t.unit == "%") {
+            char b[16];
+            std::snprintf(b, sizeof(b), "%.0f %%", 100 * t.done / t.total);
+            n = b;
         } else {
             char b[64];
             std::snprintf(b, sizeof(b), "%.0f of %.0f", t.done, t.total);
@@ -39,7 +47,7 @@ std::string progressText(const Task& t)
     if (!t.left.empty() && !s.empty()) {
         s += ", " + t.left;
     }
-    return s.empty() ? "Working…" : s;
+    return s;
 }
 
 float progressFraction(const Task& t)
@@ -93,9 +101,9 @@ std::string sentence(const std::string& in)
     if (s[0] >= 'a' && s[0] <= 'z') {
         s[0] = (char)(s[0] - 'a' + 'A');
     }
-    char e = s.back();
-    if (e != '.' && e != '?' && e != '!' && e != ':' && e != ')') {
-        s += ".";
+    // No full stop at the end of a line, as on every label.
+    if (s.back() == '.' && (s.size() < 2 || s[s.size() - 2] != '.')) {
+        s.pop_back();
     }
     return s;
 }
@@ -123,7 +131,7 @@ Problem::Problem()
     addView(what);
     fix = body("");
     fix->setTextColor(color::text());
-    fix->setMarginTop(gap::xs);
+    fix->setMarginTop(gap::s);
     addView(fix);
     setVisibility(brls::Visibility::GONE);
 }
@@ -143,5 +151,69 @@ void Problem::setText(const std::string& w, const std::string& f)
     fix->setText(tidy(sentence(f)));
     fix->setVisibility(f.empty() ? brls::Visibility::GONE : brls::Visibility::VISIBLE);
     setVisibility(w.empty() && f.empty() ? brls::Visibility::GONE : brls::Visibility::VISIBLE);
+}
+
+ByHand::ByHand(std::function<void()> d)
+    : Box(brls::Axis::COLUMN)
+    , done(std::move(d))
+{
+    timer.setCallback([this] { look(); });
+    using namespace o2n::desk;
+    auto head = new ListRow("Run this in a terminal, then connect the cable again", 0);
+    head->setMark(glyph::TODO, color::text3()); // in line with the rows around it
+    copy = button("Copy command", Kind::Secondary, [this] {
+        if (SDL_SetClipboardText(command.c_str()) == 0) {
+            copy->setLabel("Copied");
+        }
+    });
+    head->add(copy);
+    addView(head);
+    shown = text(" ", size::note, color::text2());
+    shown->setMarginLeft(18 + gap::m); // under the text, past the mark
+    shown->setMarginBottom(gap::m);
+    addView(shown);
+    setVisibility(brls::Visibility::GONE);
+}
+
+ByHand::~ByHand()
+{
+    *alive = false;
+    timer.stop();
+}
+
+void ByHand::look()
+{
+    if (looking) {
+        return;
+    }
+    looking = true;
+    std::thread([this, a = alive] {
+        bool there = usbDriverThere();
+        brls::sync([this, a, there] {
+            if (!*a) { // the page is gone
+                return;
+            }
+            looking = false;
+            if (!command.empty() && there != remove) {
+                done();
+            }
+        });
+    }).detach();
+}
+
+void ByHand::set(const std::string& c, bool r)
+{
+    if (c.empty() != command.empty()) {
+        c.empty() ? timer.stop() : timer.start(2000);
+    }
+    remove = r;
+    if (c != command) {
+        command = c;
+        copy->setLabel("Copy command");
+        if (!c.empty()) {
+            shown->setText(c);
+        }
+    }
+    o2n::desk::showIf(this, !c.empty());
 }
 }

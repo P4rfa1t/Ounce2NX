@@ -9,7 +9,9 @@ usage: o2n_engine.py [--repo DIR] [--via WAY] <command> [args]
 Commands:
   hello                       the protocol and this checkout
   doctor                      the tools and inputs each step needs, with how
-                              to get a missing one on this system
+                              to get a missing one on this system ("path":
+                              the file or folder a check is about, also while
+                              it is missing: the default place)
   games                       the game profiles in games/
   state <folder>              what is done for one game and the next step
   set-local <folder> key=value ...
@@ -17,17 +19,45 @@ Commands:
                               (games/<folder>/local.ini: exefs, icon,
                               shader_pack, movie_pack, dlc) and the
                               player's choices (dlc_off: the IDs of the
-                              DLC not to copy, separated by spaces); an
-                              empty value removes the key
+                              DLC not to copy, separated by spaces;
+                              packed: on for a title that carries the
+                              game's files, off or empty for the runtime
+                              alone); an empty value removes the key
   movies <folder>             re-encode the game's movies larger than
                               1280x720 or faster than 30 fps into its movie
-                              pack (tools/host/o2n_movies.py)
+                              pack (tools/host/o2n_movies.py), and make its
+                              menu pictures smaller where its profile names
+                              them (picture_files; tools/host/
+                              o2n_pictures.py)
   movies-check <folder>       whether the game's movie pack holds every
                               movie that needs re-encoding (state's
                               "movies" keeps the answer until the pack,
                               the dump or the tool changes)
-  build-nsp <folder>          build/games/<name>.nsp (scripts/pack-game.py), or
-                              <O2N_OUTPUT>/titles/<name>.nsp
+  build-nsp <folder> [module-dump | update] [--anyway]
+                              build/games/<name>.nsp (scripts/pack-game.py), or
+                              <O2N_TITLES>/<name>.nsp, or
+                              <O2N_OUTPUT>/titles/<name>.nsp; with packed
+                              = on, the title with the game's files (its
+                              RomFS staged in O2N_WORK/<folder>/title),
+                              after the shader pack. module-dump: the
+                              module dump NSP, <name> (module dump).nsp
+                              beside it, for the first run of a game that
+                              loads modules before they are fetched. update:
+                              <name> Update.nsp beside the title with the
+                              game's files, a small one with the runtime and
+                              what else changed, for the title built last
+                              (state's "update" of the title step: "can",
+                              and "path" and "size" of the one there). The
+                              module dump NSP again (with
+                              the game's files, without the shader pack;
+                              module_dump_packed, else as packed, which it
+                              then writes as module_dump_packed). One with
+                              the game's files checks the dump against the
+                              profile's record first (dump-check; the cache
+                              of the files' SHA-256s in O2N_WORK spares
+                              reading files whose size and date are those
+                              of their last read): one that differs stops
+                              it (error dump_differs) without --anyway
   build-app                   the runtime and the settings app from source
                               (scripts/bootstrap.sh: its checks, borealis,
                               then make app): needs devkitPro; Linux and macOS
@@ -49,14 +79,49 @@ Commands:
                               computer: nsp, pack (its own, never one chosen
                               by hand), work (the shader work files), movies
                               (its movie pack); never the dump or the profile
-  push <folder> <what>        copy to the card: game, code, ini, nsp, pack,
+  push <folder> <what> [--anyway]
+                              copy to the card: game, code, ini, nsp, pack,
                               fix, movies, romfs, dlc (scripts/sdftp.py), or
                               changed: each part
                               that is not on the card as it is here now (see
                               "copied" below; parts removed on the console
-                              count as not copied)
+                              count as not copied); module-dump: changed but
+                              the title, and the module dump NSP in the
+                              title's place in install/ (a title of the
+                              runtime only, before the modules are fetched).
+                              The dump's parts a copy takes (code, romfs,
+                              DLC) are checked against the profile's record
+                              first, as for build-nsp
+  install <folder> usb|lan [module-dump | full]
+                              install a packed game's title (packed, built
+                              and up to date; its update alone when the
+                              console got this build of the title before,
+                              full: both anyway) straight into the console,
+                              open at Install a title in the settings app (or
+                              at Install over USB or Install over LAN in Awoo
+                              Installer or Tinfoil)
+                              (scripts/o2n_nspinstall.py): nothing goes to
+                              the SD card, so a title of 4 GiB or more can
+                              go too. lan sends to the console's address
+                              (O2N_FTP_HOST, as for FTP copies). A USB
+                              install that the installer says worked (its
+                              exit), or a LAN one after which it said it
+                              is done (its DROP) having read every byte,
+                              is recorded as the title's copy ("installed":
+                              usb or lan); neither proves the install: the
+                              installer shows on the console whether it
+                              worked. module-dump: the module dump NSP
+                              instead (the modules step's dump_nsp records
+                              it; the copy parts do not change)
+  install-file <file.nsp> usb|lan
+                              install any NSP in the same way: one from
+                              another computer needs nothing beside it. The
+                              title of a game here is recorded as with
+                              install, whether it is up to date or not
   pull <folder> modules       the modules the game saved on the card, next
-                              to its dump (scripts/sdftp.py pull-modules)
+                              to its dump (scripts/sdftp.py pull-modules);
+                              then the module dump NSP is deleted
+                              (result's removed)
   pull-logs                   each game's logs and crash reports, into
                               private/logs/<time> (scripts/sdftp.py pull-logs)
   push-settings               the settings app, build/Ounce2NX.nro
@@ -82,6 +147,23 @@ Commands:
                               base folder picked means the folder it is in
                               (base, updates/<n> or their exefs of a profile
                               of several updates: that update)
+  dump-check <folder>         read every file of the chosen dump again and
+                              check each part (exefs, romfs, each DLC that
+                              is on) against the profile's record of that
+                              version (scripts/o2n_dumprec.py: dump lines
+                              with the number of files, the bytes and one
+                              SHA-256 of a part; no file names): parts
+                              [{part, status ok|differs|missing|unrecorded,
+                              text}], differs, checked; error no_record
+                              without one. state's dump step has "record":
+                              {parts recorded, error}
+  dump-record <folder>        write the record of the chosen dump's parts
+                              that have none (a DLC added later too) into
+                              the profile (profile.ini, or versions/
+                              <version>/version.ini); its lines stay as they
+                              are (error recorded: every part has one). For
+                              whoever makes the profile: the desktop app
+                              does not run it
   new-game                    gone (error "gone"): a game needs its own
                               patches, which a front end cannot make; a
                               profile comes with Ounce2NX (docs/profile.md)
@@ -107,9 +189,39 @@ Commands:
                               unset: its defaults
   job-watch <folder>          follow that build until it ends
   job-status <folder>         its state; job-stop <folder> stops it
+  fg-state                    frame generation's network, opt-in: with
+                              O2N_FG_DLL naming the player's own
+                              Lossless.dll (Lossless Scaling's), whether
+                              limitlessnx-network.pack is made from it
+                              (state: off, no_dll, missing, stale, ready)
+  fg-pack [--forget]          make that pack on this computer
+                              (third_party/limitlessnx/tools/
+                              lsfg_convert.py) in <work>/framegen/ unless
+                              it is ready; --forget deletes it
 
 Every push also copies the settings app (build/Ounce2NX.nro) when it is
 built and the card's differs: it shows only the rows its own code knows.
+A packed game (local.ini packed on or unset) has one part, the title,
+which carries the rest: its pushes send only the title (game, changed and
+nsp; the others
+copy nothing), not the settings app (the title installs its own), and a
+title of 4 GiB or more is refused (FAT32 cannot hold it: state's copy
+part says "pc" until it is installed from this computer: install). A
+title installed with install counts as copied while it is the same file
+and as changed after (state's copy part "installed": usb or lan), also
+at 4 GiB or more, and
+a card read never takes it off the record for not being in install/;
+removing the card's title part keeps it (only all, the uninstall, takes
+it off). A push of a game that is
+not packed takes the card's packed.ini off it (the settings apps would
+take the game's files for being in its title), and dlc-off.ini, the
+packed title's DLC turned off on the console.
+For a game whose profile offers frame generation and whose title holds the
+runtime only, with O2N_FG_DLL set, it also copies frame generation's network
+pack, made first when it is missing or stale (a pack that cannot be made is
+left out, with a warning; the copy goes on). A title with the game's files
+gets it in build-nsp, the same way. Without O2N_FG_DLL nothing of
+Lossless.dll is read, made or copied.
 What push copied is recorded per part in games/<folder>/copied.json
 (git-ignored, like local.ini): the title, the game's code, its game.ini,
 the shader pack (with its fix pack and storage table), the movie pack, the
@@ -135,8 +247,9 @@ does not cover. A DLC that only unlocks is read by neither.
 
 --repo DIR reads games/ and build/ of another checkout (tests); the scripts
 are always this checkout's. --via is sdftp's: ftp (default, or O2N_VIA),
-usb, or the folder of a mounted card. The console's address and the keyset
-come from the environment, as for the scripts (O2N_FTP_HOST, O2N_KEYS, ...).
+usb, or the folder of a mounted card ("folder" while none is chosen: nothing
+is copied then). The console's address and the keyset come from the
+environment, as for the scripts (O2N_FTP_HOST, O2N_KEYS, ...).
 
 Every line is an object with "t", its type:
   hello     {"protocol": "1.0", "engine", "repo", "commit", "version",
@@ -144,9 +257,9 @@ Every line is an object with "t", its type:
              protocol whose major number it does not know.
   log       {"level": "info" | "warn", "text"}: what the scripts print
   progress  {"task", "done", "total", "unit", "text"}: a long step; a
-            shader translation or compile, and the movie re-encode, add
-            "eta" (seconds) and "left" ("about 1 h 35 min left") once the
-            tool can judge it
+            shader translation or compile, the movie re-encode and an
+            install add "eta" (seconds) and "left" ("about 1 h 35 min
+            left") once the tool can judge it
   result    {"data": {...}}: the command's answer
   error     {"code", "text", "fix"}: why the command failed
   end       {"ok": true | false}: always the last line
@@ -161,12 +274,15 @@ import json
 import os
 import re
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
-PROTOCOL = "1.16"
+PROTOCOL = "1.28"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OWN_REPO = os.path.dirname(os.path.dirname(HERE))
 SCRIPTS = os.path.join(OWN_REPO, "scripts")
@@ -180,10 +296,15 @@ except (AttributeError, ValueError):
 _OUT = sys.stdout
 
 
+_EMIT = threading.Lock()  # one line at a time: an install serves from threads
+
+
 def emit(kind, **fields):
     fields = dict({"t": kind}, **fields)
-    _OUT.write(json.dumps(fields, ensure_ascii=False) + "\n")
-    _OUT.flush()
+    line = json.dumps(fields, ensure_ascii=False) + "\n"
+    with _EMIT:
+        _OUT.write(line)
+        _OUT.flush()
 
 
 REDACT = [
@@ -265,6 +386,19 @@ def scripts_output():
         err.flush()
 
 
+@contextlib.contextmanager
+def stop_cleans_up():
+    """The front end's Stop (SIGTERM to the process group) as a
+    KeyboardInterrupt, so that a step removes what it keeps while it runs. For
+    a step whose threads end soon: it waits for them. Windows ends the
+    processes at once."""
+    was = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, was)
+
+
 _MODULES = {}
 
 
@@ -333,6 +467,36 @@ def runtime_version():
     return m.group(1) if m else None
 
 
+EXE = ".exe" if os.name == "nt" else ""
+
+
+def sync_disk():
+    """Writes what the system still holds of written files to the disk.
+    Windows has no os.sync; it keeps them when the app closes."""
+    if hasattr(os, "sync"):
+        os.sync()
+
+
+def replace_file(src, dst):
+    """os.replace. On Windows a file another program has open cannot be
+    replaced (several engines run at once and read each other's files): try
+    again for up to a second."""
+    for attempt in range(50):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 49:
+                raise
+            time.sleep(0.02)
+
+
+def uam_bin():
+    """This checkout's uam (scripts/build-shader-tools.sh, or a prebuilt
+    toolkit)."""
+    return os.path.join(REPO, "external", "bin", "o2n-uam" + EXE)
+
+
 def platform_name():
     if sys.platform.startswith("linux"):
         return "linux"
@@ -344,6 +508,14 @@ def platform_name():
 
 
 # --- doctor -------------------------------------------------------------
+
+# The .NET the translator is built for (o2n_xlate.csproj's TargetFramework).
+# .NET starts a program on that major version only: a newer one alone is not
+# enough.
+XLATE_DOTNET = 10
+# --via while a card reader is the way and no folder is chosen yet.
+NO_FOLDER = "folder"
+
 
 def which_any(*names):
     for n in names:
@@ -358,12 +530,17 @@ def devkitpro_dir():
     return d if os.path.isdir(d) else None
 
 
-def dkp_tool(name):
+def own_tool(name):
+    """external/bin's program (a toolkit's, or built there), or None."""
     for c in (name, name + ".exe"):
         own = os.path.join(REPO, "external", "bin", c)
         if os.path.isfile(own):
-            return own  # a prebuilt toolkit
-    p = shutil.which(name)
+            return own
+    return None
+
+
+def dkp_tool(name):
+    p = own_tool(name) or shutil.which(name)
     if p:
         return p
     d = devkitpro_dir()
@@ -392,6 +569,12 @@ def keys_names(path):
     return names
 
 
+# A shader pack build compiles as many shaders at once as the free memory
+# holds, the largest in about 1 GB each, and leaves 2 GB or half of it free:
+# on a computer with less memory than this it takes clearly longer.
+LOW_MEMORY = 6 << 30
+
+
 def total_memory():
     """Bytes of RAM, or None."""
     try:
@@ -414,7 +597,8 @@ def total_memory():
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
                 return m.total
         elif sys.platform == "darwin":
-            r = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True)
+            r = subprocess.run(["/usr/sbin/sysctl", "-n", "hw.memsize"], capture_output=True,
+                               text=True)
             return int(r.stdout.strip())
     except (OSError, ValueError, AttributeError):
         pass
@@ -424,91 +608,100 @@ def total_memory():
 # How to get each tool, by system. Short and concrete: a command or a page.
 FIX = {
     "python": {
-        "any": "Python 3.10 or newer: python.org, or your system's package manager",
+        "any": "Install Python 3.10 or newer",
     },
     "keys": {
-        "any": "Dump the keyset of your own console (Lockpick_RCM) and choose the file. "
-               "It never leaves this computer",
+        "any": "Dump them from your console with Lockpick_RCM, then choose prod.keys",
     },
     "devkitpro": {
-        "linux": "devkitPro pacman: devkitpro.org/wiki/Getting_Started, then "
-                 "'sudo dkp-pacman -S switch-dev deko3d uam'",
-        "windows": "The devkitPro installer from devkitpro.org/wiki/Getting_Started "
-                   "(select Switch development)",
-        "macos": "devkitPro pacman: devkitpro.org/wiki/Getting_Started, then "
-                 "'sudo dkp-pacman -S switch-dev deko3d uam'",
+        "linux": "Install switch-dev, deko3d and uam (devkitpro.org)",
+        "windows": "Install devkitPro with Switch development (devkitpro.org)",
+        "macos": "Install switch-dev, deko3d and uam (devkitpro.org)",
     },
-    # Shown on Setup, beside the Build Ounce2NX itself group.
+    "build_tool": {
+        "any": "Install it with your package manager",
+    },
     "runtime": {
-        "any": "Part of a release's prebuilt tools; or build it "
-               "from source: Build Ounce2NX itself, or 'make app' (needs "
-               "devkitPro, cmake and ninja)",
+        "any": "Included in releases. Building it needs devkitPro, CMake and Ninja",
     },
     "settings_app": {
-        "any": "Part of a release's prebuilt tools; or build it "
-               "from source: Build Ounce2NX itself, or 'make app' (needs "
-               "devkitPro, cmake and ninja)",
+        "any": "Included in releases. Building it needs devkitPro, CMake and Ninja",
     },
-    # The same, said on another page.
-    "settings_app_elsewhere": {
-        "any": "Part of a release's prebuilt tools; or build it "
-               "from source: Build Ounce2NX itself under Setup, or 'make app' (needs "
-               "devkitPro, cmake and ninja)",
+    "fg_dll": {
+        "any": "Choose your own Lossless.dll, from Lossless Scaling's folder",
+    },
+    "fg_convert": {
+        "any": "Details are on the Activity page",
     },
     "hacbrewpack": {
-        "linux": "Part of a release's prebuilt tools; or run scripts/build-hacbrewpack.sh "
-                 "(needs git, make and a C compiler)",
-        "any": "Part of a release's prebuilt tools; or build hacBrewPack and set "
-               "O2N_HACBREWPACK to it",
+        "linux": "Included in releases, or run scripts/build-hacbrewpack.sh",
+        "macos": "Included in releases, or run scripts/build-hacbrewpack.sh",
+        "any": "Included in releases, or set O2N_HACBREWPACK to your own",
     },
     "switch_tools": {
-        "any": "Part of a release's prebuilt tools; or devkitPro's switch-tools",
+        "any": "Included in releases, or install devkitPro's switch-tools",
     },
     "shader_tools": {
-        "any": "Part of a release's prebuilt tools; or build them with 'make shader-tools' "
-               "(needs meson, a C++ compiler, Python's mako and the .NET 10 SDK)",
+        "any": "Included in releases, or run 'make shader-tools'",
     },
     "dotnet": {
-        "linux": "The .NET 10 runtime: your package manager, or dot.net",
-        "windows": "The .NET 10 runtime from dot.net",
-        "macos": "The .NET 10 runtime from dot.net",
+        "linux": "Install .NET %d with your package manager" % XLATE_DOTNET,
+        "any": "Get .NET %d from dot.net" % XLATE_DOTNET,
     },
     "shader_python": {
-        "any": "Set it up: a Python of its own with the packages in "
-               "tools/shaders/requirements.txt (downloaded with pip)",
+        "any": "Reads the shaders of the game files",
     },
     "work": {
-        "any": "A game of 130,000 shaders needs about 25 GB while its pack is built: choose "
-               "a work folder on a larger drive",
+        "any": "A large game needs about 25 GB",
     },
     "output": {
-        "any": "Choose a folder outside the checkout, or its private folder",
+        "any": "Choose a folder outside the source folder",
     },
     "memory": {
-        "any": "Shader packs need 16 GB of memory; with less, build the shader pack on "
-               "another computer",
+        "any": "Shader packs take longer",
     },
     "ffmpeg": {
-        "linux": "ffmpeg with libvpx (VP9): your package manager",
-        "windows": "ffmpeg with libvpx (VP9) from ffmpeg.org, on the PATH",
-        "macos": "ffmpeg with libvpx (VP9): 'brew install ffmpeg'",
+        "linux": "For movies. Install ffmpeg with libvpx",
+        "windows": "For movies. Get ffmpeg from ffmpeg.org and add it to the PATH",
+        "macos": "For movies. Run 'brew install ffmpeg'",
+    },
+    "astc": {
+        "any": "Included in releases, or run scripts/build-astc.sh",
     },
     "usb": {
-        "linux": "Install glib2 and gvfs-mtp (gio) for copies over USB; FTP needs nothing",
-        "any": "USB copies work only on Linux so far; use FTP or a card reader",
+        "linux": "Install glib2 and gvfs-mtp",
+        "macos": "Included in releases, or run scripts/build-libusb.sh",
+        "windows": "Part of Windows. N editions need the Media Feature Pack",
+        "any": "Not on this system. Use FTP or a card reader",
     },
     "console": {
-        "any": "Start an FTP app on the console (for example ftpd) and enter the address "
-               "it shows",
+        "any": "Start an FTP app on the console and enter the address it shows",
     },
     # A card that cannot be reached over the other ways.
     "console_usb": {
-        "any": "Start a USB file transfer app (MTP) on the console and plug the cable in",
+        "any": "On the console, open Ounce2NX, System, Transfer files, and connect the cable",
     },
     "console_folder": {
-        "any": "Choose the SD card in a card reader, or the folder that stands in for it",
+        "any": "Choose the SD card in a card reader",
     },
 }
+
+
+def usb_library():
+    """What copies over USB go through: gio on Linux, libusb on macOS (as
+    scripts/o2n_nspinstall.py finds it), Windows' own MTP. None: not
+    there."""
+    if platform_name() == "linux":
+        return which_any("gio")
+    if platform_name() == "macos":
+        for name in script("o2n_nspinstall", "o2n_nspinstall.py").libusb_names():
+            if os.path.isfile(name):
+                return name
+    if platform_name() == "windows":
+        name = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32",
+                            "PortableDeviceApi.dll")
+        return name if os.path.isfile(name) else None
+    return None
 
 
 def fix_for(key):
@@ -516,7 +709,11 @@ def fix_for(key):
     return f.get(platform_name()) or f.get("any", "")
 
 
-def check(cid, title, needed_for, ok, detail, fix_key=None, warn=False, optional=False):
+def check(cid, title, needed_for, ok, detail, fix_key=None, warn=False, optional=False,
+          path=""):
+    """A line of the doctor. detail: what is wrong, when more than that it is
+    not there, or where it is; fix: how to get it; path: the file or folder
+    in use, chosen or not."""
     if ok:
         status = "ok"
     elif warn:
@@ -526,7 +723,7 @@ def check(cid, title, needed_for, ok, detail, fix_key=None, warn=False, optional
     else:
         status = "missing"
     return {"id": cid, "title": title, "for": needed_for, "status": status,
-            "detail": detail, "fix": "" if ok else fix_for(fix_key or cid)}
+            "detail": detail, "fix": "" if ok else fix_for(fix_key or cid), "path": path}
 
 
 SHADER_PYTHON_PROBE = """import lz4.block
@@ -553,15 +750,16 @@ def doctor_checks():
         except OSError as e:
             ok, detail = False, "%s cannot be read (%s)" % (kp, e)
     else:
-        ok, detail = False, "no keyset at %s" % kp
-    out.append(check("keys", "Console keyset", ["nsp"], ok, detail))
+        # A keyset chosen and gone is named; none yet needs no words.
+        ok, detail = False, "%s not found" % kp if os.environ.get("O2N_KEYS") else ""
+    out.append(check("keys", "Console keys", ["nsp"], ok, detail, path=kp))
 
     nso = os.path.join(REPO, "build", "o2n-game.nso")
-    out.append(check("runtime", "Ounce2NX runtime", ["nsp"], os.path.isfile(nso),
-                     nso if os.path.isfile(nso) else "not built yet (build/o2n-game.nso)"))
+    out.append(check("runtime", "Runtime", ["nsp"], os.path.isfile(nso),
+                     nso if os.path.isfile(nso) else "not built"))
     nro = os.path.join(REPO, "build", "Ounce2NX.nro")
     out.append(check("settings_app", "Settings app", ["push"], os.path.isfile(nro),
-                     nro if os.path.isfile(nro) else "not built yet (build/Ounce2NX.nro)"))
+                     nro if os.path.isfile(nro) else "not built"))
 
     hac = os.environ.get("O2N_HACBREWPACK") or os.path.join(REPO, "external", "bin",
                                                             "hacbrewpack")
@@ -571,10 +769,10 @@ def doctor_checks():
         hac = which_any("hacbrewpack") or ""
     hac = os.path.abspath(hac) if hac else ""  # .env names it from the checkout
     out.append(check("hacbrewpack", "hacBrewPack", ["nsp"], bool(hac),
-                     hac or "not found"))
+                     hac))
     tools = [(n, dkp_tool(n)) for n in ("npdmtool", "nacptool")]
     missing = [n for n, p in tools if not p]
-    out.append(check("switch_tools", "npdmtool and nacptool", ["nsp"], not missing,
+    out.append(check("switch_tools", "Switch tools", ["nsp"], not missing,
                      "found" if not missing else "missing: " + ", ".join(missing)))
 
     dkp = devkitpro_dir()
@@ -584,90 +782,102 @@ def doctor_checks():
             q = os.path.join(dkp, "devkitA64", "bin", c)
             if os.path.isfile(q):
                 gcc = q
-    out.append(check("devkitpro", "devkitPro (devkitA64)", ["source"], bool(gcc),
-                     gcc or ("no devkitA64 in %s" % dkp if dkp else "not installed"),
+    out.append(check("devkitpro", "devkitPro", ["source"], bool(gcc),
+                     gcc or ("no devkitA64 in %s" % dkp if dkp else ""),
                      optional=True))
-    for tool in ("make", "cmake", "ninja"):
+    for tool, title in (("make", "Make"), ("cmake", "CMake"), ("ninja", "Ninja")):
         p = which_any(tool)
-        out.append(check(tool, tool, ["source"], bool(p), p or "not found",
-                         fix_key="devkitpro", optional=True))
+        out.append(check(tool, title, ["source"], bool(p), p or "",
+                         fix_key="build_tool", optional=True))
 
-    uam = os.path.join(REPO, "external", "bin", "o2n-uam")
+    uam = uam_bin()
     xlate = os.path.join(REPO, "external", "xlate", "o2n_xlate.dll")
-    has_uam, has_xlate = os.path.isfile(uam) or os.path.isfile(uam + ".exe"), os.path.isfile(xlate)
-    have = [p for p in (uam, uam + ".exe", xlate) if os.path.isfile(p)]
+    has_uam, has_xlate = os.path.isfile(uam), os.path.isfile(xlate)
     # The one that is missing is named: a found compiler alone reads as done.
-    out.append(check("shader_tools", "Shader translator and compiler", ["shaders"],
+    out.append(check("shader_tools", "Shader tools", ["shaders"],
                      has_xlate and has_uam,
-                     ", ".join(have) if has_xlate and has_uam
-                     else "the translator is not built yet" if has_uam
-                     else "the compiler is not built yet" if has_xlate
-                     else "not built yet"))
+                     "found" if has_xlate and has_uam
+                     else "the translator is missing" if has_uam
+                     else "the compiler is missing" if has_xlate
+                     else ""))
     dotnet = which_any("dotnet")
-    dver = ""
+    vers = []
     if translator_has_runtime():
         dotnet = None  # the translator brings its own
     if dotnet:
         try:
             r = subprocess.run([dotnet, "--list-runtimes"], capture_output=True, text=True,
-                               timeout=20)
-            vers = re.findall(r"Microsoft\.NETCore\.App (\d+)\.", r.stdout)
-            dver = max(vers, key=int) if vers else ""
+                               errors="replace", timeout=20)
+            vers = sorted({int(v) for v in
+                           re.findall(r"Microsoft\.NETCore\.App (\d+)\.", r.stdout)})
         except (OSError, subprocess.SubprocessError):
             pass
     # Only a translator built without its own .NET (make shader-tools) needs
     # the system's; the prebuilt one carries it (the row is ready, bundled).
     if translator_has_runtime():
-        out.append(check("dotnet", ".NET runtime", ["shaders"], True, "bundled"))
+        detail = "bundled"
+    elif XLATE_DOTNET in vers:
+        detail = "version %d" % XLATE_DOTNET
+    elif vers:
+        detail = "found version %s, not %d" % (", ".join(map(str, vers)), XLATE_DOTNET)
     else:
-        out.append(check("dotnet", ".NET runtime", ["shaders"], bool(dver) and int(dver) >= 10,
-                         ("version %s" % dver) if dver else (dotnet or "not found")))
+        detail = dotnet or ""
+    out.append(check("dotnet", ".NET %d runtime" % XLATE_DOTNET, ["shaders"],
+                     translator_has_runtime() or XLATE_DOTNET in vers, detail))
     py = shader_python()
     py_ok, py_detail = os.path.isfile(py), py
     if not py_ok:
-        py_detail = "not set up yet"
+        py_detail = ""
     else:
         # What the extractor imports (o2n_shextract.py): lz4, and zstd.
         try:
             r = subprocess.run([py, "-I", "-c", SHADER_PYTHON_PROBE], capture_output=True,
-                               text=True, timeout=60)
+                               text=True, errors="replace", timeout=60)
             if r.returncode != 0:
                 py_ok = False
                 last = (r.stderr.strip().splitlines() or ["no output"])[-1]
                 py_detail = "%s lacks its packages (%s)" % (py, last)
         except (OSError, subprocess.TimeoutExpired) as e:
             py_ok, py_detail = False, "%s does not start (%s)" % (py, e)
-    out.append(check("shader_python", "Shader extractor's Python", ["shaders"], py_ok,
+    out.append(check("shader_python", "Shader extractor", ["shaders"], py_ok,
                      py_detail))
     mem = total_memory()
-    out.append(check("memory", "Memory", ["shaders"], bool(mem) and mem >= 16 << 30,
+    out.append(check("memory", "Memory", ["shaders"], bool(mem) and mem >= LOW_MEMORY,
                      ("%.0f GB" % (mem / (1 << 30))) if mem else "unknown",
-                     warn=bool(mem) and mem < 16 << 30))
+                     warn=bool(mem)))
     wfree = free_bytes(work_root())
-    out.append(check("work", "Room for shader work", ["shaders"],
+    out.append(check("work", "Space for shader builds", ["shaders"],
                      wfree is not None and wfree >= WORK_FREE,
-                     ("%.0f GB free in %s" % (wfree / (1 << 30), work_root())) if wfree is not None
-                     else "cannot read %s" % work_root(), warn=wfree is not None))
+                     ("%.0f GB free" % (wfree / (1 << 30))) if wfree is not None
+                     else "cannot read %s" % work_root(), warn=wfree is not None,
+                     path=work_root()))
     out_root = profile_mod().output_root()
+    titles = profile_mod().titles_root()
+    why = titles_problem()
+    folder = profile_mod().titles_dir(REPO)
+    out.append(check("titles", "Titles folder", ["nsp"], not why, why or folder, path=folder))
     why = output_problem()
-    out.append(check("output", "Output folder", ["nsp", "shaders"], not why,
-                     why or ("%s (titles in titles/, shader packs in packs/)" % out_root
-                             if out_root else
-                             "not chosen: titles go to %s, shader packs to the work folder" %
-                             os.path.join(REPO, "build", "games"))))
+    folder = os.path.join(out_root, "packs") if out_root else work_root()
+    out.append(check("output", "Shader pack folder", ["shaders"] if titles else ["nsp", "shaders"],
+                     not why, why or folder, path=out_root or work_root()))
     ffmpeg, ffmpeg_why = ffmpeg_check()
-    out.append(check("ffmpeg", "ffmpeg with VP9", ["movies"], not ffmpeg_why,
+    out.append(check("ffmpeg", "ffmpeg (VP9)", ["movies"], not ffmpeg_why,
                      ffmpeg_why or ffmpeg, optional=True))
-    gio = which_any("gio") if platform_name() == "linux" else None
-    out.append(check("usb", "USB copies (gio)", ["usb"], bool(gio),
-                     gio or ("not found" if platform_name() == "linux" else
-                             "not available on this system"), optional=True))
+    astc, astc_why = astc_check()
+    out.append(check("astc", "Picture converter", ["movies"], not astc_why, astc_why or astc,
+                     optional=True))
+    usb = usb_library()
+    out.append(check("usb", "USB copies", ["usb"], bool(usb),
+                     usb or "", optional=True))
     via = (os.environ.get("O2N_VIA") or "ftp").strip()
     if via == "ftp":
         host = os.environ.get("O2N_FTP_HOST") or os.environ.get("O2N_DEVICE_IP")
         out.append(check("console", "Console address", ["push"], bool(host),
                          ("set in the checkout's .env" if "O2N_FTP_HOST" in FROM_ENV_FILE else
                           "set") if host else "not set"))
+    elif via == NO_FOLDER:
+        out.append(check("console", "SD card folder", ["push"], False, "",
+                         fix_key="console_folder"))
     else:
         out.append(check("console", "Console address", ["push"], True,
                          "not needed: copies go over USB" if via in ("usb", "mtp") else
@@ -687,7 +897,7 @@ def profile_dir(folder):
     d = os.path.join(games_dir(), folder)
     if not os.path.isfile(os.path.join(d, "profile.ini")):
         raise Failure("no_profile", "games/%s has no profile.ini" % folder,
-                      "Pick a game from the list, or make a profile (docs/profile.md)")
+                      "Pick a game from the list")
     return d
 
 
@@ -696,7 +906,8 @@ def read_keys(d):
     keys, patches = {}, []
     try:
         for _at, line in profile_mod().lines(d):
-            k, v = [x.strip() for x in line.split("=", 1)]
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.split(" #", 1)[0].strip()  # as the scripts read it
             keys[k] = v
             if k in ("patch", "code", "present_gate", "frame_steps"):
                 patches.append(v)
@@ -734,11 +945,21 @@ def game_info(folder):
         # The game needs the console overclocked to play well
         # (overclocking = required): front ends list it apart.
         "overclocking": keys.get("overclocking", "").split(" #", 1)[0].strip() == "required",
+        # The profile offers frame generation: its network is a step of this
+        # game (fg_step).
+        "frame_generation": keys.get("frame_generation", "").split(" #", 1)[0].strip() in
+        ("off", "quality", "performance"),
         "local": local,
+        # The title carries the game's files (local.ini packed; unset: on).
+        "packed": profile_mod().packed(local),
+        # The module dump NSP does (module_dump_packed; unset: as the title).
+        "module_dump_packed": profile_mod().module_dump_packed(local),
         "has_local": os.path.isfile(os.path.join(d, profile_mod().LOCAL_NAME)),
         # What the chosen movie pack was made with, when the app made it.
         "movie_pack_made": movie_pack_made(os.path.expanduser(local["movie_pack"]))
         if local["movie_pack"] else None,
+        # What its smaller menu pictures are made of (picture_files), or None.
+        "pictures": profile_mod().pictures(d),
         # A game whose patches name a module it loads at run time (nro0+...)
         # needs those modules next to its dump before its shaders can be
         # extracted.
@@ -770,11 +991,32 @@ def nsp_path(info):
     return profile_mod().nsp_path(REPO, info["name"], info["folder"])
 
 
-def output_problem():
-    """Why the chosen output folder cannot hold titles and packs, or None.
-    Packs are private: inside the checkout only in private/, which git
-    ignores and make clean keeps (build/ is removed by make clean)."""
-    out = profile_mod().output_root()
+def update_path(info):
+    return profile_mod().update_path(REPO, info["name"], info["folder"])
+
+
+def module_dump_path(info):
+    """The module dump NSP: the title for the first run of a game that loads
+    modules (o2n_profile.module_dump_path)."""
+    return profile_mod().module_dump_path(REPO, info["name"], info["folder"])
+
+
+def name_problem(path):
+    """Why local.ini cannot hold path, or None: " #" starts a comment there,
+    and it is UTF-8."""
+    if " #" in path:
+        return "Names with \" #\" do not work: %s" % path
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return "Names that are not UTF-8 do not work: %s" % path
+    return None
+
+
+def folder_problem(out, what):
+    """Why the chosen folder out cannot hold `what` (titles, shader packs),
+    or None. They are private: inside the checkout only in private/, which
+    git ignores and make clean keeps (build/ is removed by make clean)."""
     if not out:
         return None
     try:
@@ -783,23 +1025,45 @@ def output_problem():
         return None
     if rel == "." or not (rel == ".." or rel.startswith(".." + os.sep)):
         if rel.split(os.sep)[0] != "private":
-            return ("%s is inside the checkout, where git would see the titles and shader "
-                    "packs (and make clean empties build): choose a folder outside it, or "
-                    "its private folder" % out)
+            return ("%s is inside the source folder, git would see the %s. Choose a folder "
+                    "outside it" %
+                    (out, what))
     return None
+
+
+def output_problem():
+    """Why the chosen output folder cannot hold what goes there, or None."""
+    pm = profile_mod()
+    return name_problem(pm.output_root() or work_root()) or folder_problem(
+        pm.output_root(), "shader packs" if pm.titles_root() else "titles and shader packs")
+
+
+def titles_problem():
+    """Why the chosen titles folder cannot hold titles, or None."""
+    return folder_problem(profile_mod().titles_root(), "titles")
 
 
 def check_output():
     why = output_problem()
     if why:
-        raise Failure("bad_output", why, "Choose another output folder under Setup.")
+        raise Failure("bad_output", why, "Choose another shader pack folder in Settings")
+
+
+def check_titles():
+    """The folder the title goes to: its own, else the output folder."""
+    if profile_mod().titles_root():
+        why = titles_problem()
+        if why:
+            raise Failure("bad_output", why, "Choose another titles folder in Settings")
+    else:
+        check_output()
 
 
 def dump_check(info):
     """(ok, detail) for the game's dump."""
     exefs = os.path.expanduser(info["local"].get("exefs") or "")
     if not exefs:
-        return False, "Not chosen yet: your dump's folder, with base and updates in it."
+        return False, "Choose the folder of your dump, with base and updates in it"
     return exefs_check(info, exefs)
 
 
@@ -818,16 +1082,15 @@ def exefs_check(info, exefs, version=None):
                 nup = f.read(3) == b"NUP"
         except OSError:
             nup = False
-        return False, ("%s is a NUP file: extract it first." % exefs if nup else
-                       "%s is a file: choose your dump's folder." % exefs)
+        return False, ("%s is a NUP file, extract it first" % exefs if nup else
+                       "%s is a file, choose your dump's folder" % exefs)
     if not os.path.isdir(exefs):
-        return False, ("%s is not there. If it is on another drive, connect it, then "
-                       "Refresh." % exefs)
+        return False, ("%s not found. Connect its drive, then refresh" % exefs)
     if not os.path.isfile(os.path.join(exefs, "main.npdm")):
-        return False, "%s has no main.npdm." % exefs
+        return False, "%s has no main.npdm" % exefs
     romfs = os.path.join(os.path.dirname(exefs.rstrip("/\\")), "romfs")
     if not os.path.isdir(romfs):
-        return False, "No romfs folder next to %s." % exefs
+        return False, "No romfs folder next to %s" % exefs
     # A copy that did not finish: its module IDs (in the header) still pass,
     # and the shader step fails much later.
     try:
@@ -837,13 +1100,13 @@ def exefs_check(info, exefs, version=None):
     for name in names:
         short = profile_mod().nso_cut_short(os.path.join(exefs, name))
         if short:
-            return False, ("%s in %s is cut short: %d of %d bytes. Copy the dump again." %
+            return False, ("%s in %s is cut short (%d of %d bytes). Copy the dump again" %
                            (name, exefs, short[0], short[1]))
     if info is None:
         return True, exefs
     m = re.search(r"[/\\]updates[/\\](\d+)[/\\]exefs[/\\]?$", exefs)
     if m and info["versions"] and int(m.group(1)) not in info["versions"]:
-        return False, ("This dump is update %s; the profile is made for %s." %
+        return False, ("This dump is update %s, but %s is needed" %
                        (m.group(1), made_for(info)))
     if version is None and info["several_versions"]:
         # Which of the profile's versions this dump is. None: it is another
@@ -858,7 +1121,7 @@ def exefs_check(info, exefs, version=None):
             except pm.ProfileError as e:
                 return False, str(e)
             if bad:
-                return False, "This dump is not %s, the ones the profile is made for." % (
+                return False, "This dump is not %s" % (
                     made_for(info))
             return True, exefs
     wrong = dump_wrong(info, exefs, version)
@@ -959,7 +1222,7 @@ def scan_dump(info, path):
                             os.path.isdir(os.path.join(d, "romfs"))):
             continue
         if sup and v not in sup:
-            ok, detail = False, "%s; the profile is made for %s." % (
+            ok, detail = False, "%s, but %s is needed" % (
                 version_name(v, info)[0].upper() + version_name(v, info)[1:], made_for(info))
         else:
             ok, detail = exefs_check(info, exefs,
@@ -994,8 +1257,7 @@ def cmd_dump_root(args):
         ok, detail = exefs_check(info, path)  # says what the file is
         raise Failure("no_dump", detail)
     if not os.path.isdir(path):
-        raise Failure("no_dump", "%s is not there. If it is on another drive, connect it, "
-                      "then try again." % path)
+        raise Failure("no_dump", "%s not found. Connect its drive, then try again" % path)
     root, cands, named = scan_dump(info, path)
     good = [c for c in cands if c["ok"]]
     pick = None
@@ -1027,18 +1289,18 @@ def cmd_dump_root(args):
     found = ", ".join(found[:-1]) + " and " + found[-1] if len(found) > 1 else "".join(found)
     if len(good) > 1:
         # Only a profile whose version cannot be read lets several pass.
-        raise Failure("several_versions", "%s holds %s; the profile does not say which one it "
-                      "is made for." % (root, found), "Set version in the game's profile.ini.")
+        raise Failure("several_versions", "%s holds %s, the profile does not say which one it "
+                      "needs" % (root, found), "Set version in the game's profile.ini")
     if not cands:
-        raise Failure("no_dump", "%s holds no dump." % root,
-                      "Choose the folder with base and updates in it.")
+        raise Failure("no_dump", "No dump in %s" % root,
+                      "Choose the folder with base and updates in it")
     want = [c for c in cands if c["version"] in info["versions"] or c["version"] is None or
             not info["versions"]]
     if want:
         raise Failure("bad_dump", want[-1]["detail"])
-    raise Failure("no_version", "%s holds %s; the profile is made for %s." % (
+    raise Failure("no_version", "%s holds %s, but %s is needed" % (
         root, found, made_for(info)),
-        "Choose a dump of %s, or extract it from a NUP." % made_for(info))
+        "Choose a dump of %s or extract its NUP" % made_for(info))
 
 
 # --- a new game ----------------------------------------------------------
@@ -1047,16 +1309,486 @@ def cmd_dump_root(args):
 def cmd_new_game(_args):
     """Gone: a game runs only with patches made for it, which no front end
     can make. A profile comes with Ounce2NX (or by hand, docs/profile.md)."""
-    raise Failure("gone", "Adding a game here is gone: every game needs its own patches, "
-                  "made by hand for it, so only games with a profile in the list can be "
-                  "made.", "Pick a game from the list (docs/profile.md has how a profile "
-                  "is made).")
+    raise Failure("gone", "Games cannot be added here, each one needs patches made for it",
+                  "Pick a game from the list")
 
 
 def refuse_wrong_dump(info):
     wrong = dump_wrong(info)
     if wrong:
-        raise Failure("wrong_update", wrong, "Choose a dump of that update.")
+        raise Failure("wrong_update", wrong, "Choose a dump of that update")
+
+
+# --- Dump records -------------------------------------------------------
+# The profile's dump lines (scripts/o2n_dumprec.py): the number of files,
+# the bytes and one SHA-256 of each part of the dump the profile was made
+# with, no file names. A title with the game's files and a copy of them
+# check the parts they take against it first.
+
+ANYWAY = "--anyway"  # build-nsp and push: go on with a dump that differs
+
+
+def dumprec_mod():
+    mod = script("o2n_dumprec", "o2n_dumprec.py")
+    # One cache of the files' SHA-256s with the copies and the title build.
+    mod.o2n_card.CACHE_DIR = work_root()
+    return mod
+
+
+def record_parts(info, kinds=("exefs", "romfs", "dlc")):
+    """[(part, folder)] of the chosen dump that kinds name: its exefs, its
+    romfs and the DLC that are on (one dumped without a version folder is
+    its version 0); none while no dump is chosen."""
+    if not info["local"].get("exefs"):
+        return []
+    exefs, romfs, _ = dump_paths(info)
+    out = [(k, p) for k, p in (("exefs", exefs), ("romfs", romfs)) if k in kinds]
+    if "dlc" in kinds:
+        out += [("dlc/%s/%d" % (d["id"], d["version"] or 0), d["romfs"])
+                for d in dlc_scan(info)[1] if d["on"]]
+    return out
+
+
+def read_records(info):
+    """The profile's dump record of the chosen version: {part: record}."""
+    dr = dumprec_mod()
+    try:
+        return dr.records(profile_dir(info["folder"]))
+    except (dr.RecordError, dr.o2n_profile.ProfileError) as e:
+        raise Failure("bad_record", str(e), "Fix or delete the profile's dump lines")
+
+
+def record_ticker(text):
+    """tick(done, total) for o2n_dumprec: progress lines, four a second."""
+    last = [0.0]
+
+    def tick(done, total):
+        now = time.time()
+        if now - last[0] >= 0.25 or done == total:
+            last[0] = now
+            emit("progress", task="dump", done=done, total=total, unit="bytes", text=text)
+    return tick
+
+
+def check_record(info, kinds, anyway=False):
+    """Checks the chosen dump's parts of kinds against the profile's record
+    before they are used: a part that differs stops (dump_differs) unless
+    anyway. A dump with no record goes on, unchecked."""
+    recs = read_records(info)
+    if not recs:
+        emit("log", level="info", text="No record of this dump, not checked")
+        return
+    dr = dumprec_mod()
+    results = dr.check(record_parts(info, kinds), recs,
+                       tick=record_ticker("Checking the dump against its record"))
+    for r in results:
+        emit("log", level="info", text=dr.text(r))
+    bad = [dr.text(r) for r in results if r["status"] in ("differs", "missing")]
+    if bad and not anyway:
+        raise Failure("dump_differs", ". ".join(bad),
+                      "Choose another dump or go on with this one")
+    if bad:
+        emit("log", level="warn", text="Going on with a dump that differs from its record.")
+
+
+def record_state(info):
+    """The dump step's record: {"parts": the parts recorded for the chosen
+    version, "error": why the lines cannot be read}."""
+    dr = dumprec_mod()
+    try:
+        return {"parts": len(dr.records(profile_dir(info["folder"]))), "error": ""}
+    except (dr.RecordError, dr.o2n_profile.ProfileError) as e:
+        return {"parts": 0, "error": str(e)}
+
+
+def chosen_dump(info):
+    """Stops unless the chosen dump is there and of the profile's update."""
+    ok, why = dump_check(info)
+    if not ok:
+        raise Failure("no_dump", why, "Choose the game files first")
+    refuse_wrong_dump(info)
+
+
+def cmd_dump_check(args):
+    """Reads every file of the chosen dump again and checks it against the
+    profile's record."""
+    if len(args) != 1:
+        raise Failure("usage", "usage: dump-check <folder>")
+    info = game_info(args[0])
+    chosen_dump(info)
+    recs = read_records(info)
+    if not recs:
+        raise Failure("no_record", "The profile has no record of this version",
+                      "Record a dump you know is good")
+    dr = dumprec_mod()
+    results = dr.check(record_parts(info), recs, full=True,
+                       tick=record_ticker("Reading the dump"))
+    parts = [{"part": r["part"], "status": r["status"], "text": dr.text(r)} for r in results]
+    differs = sum(r["status"] in ("differs", "missing") for r in results)
+    for p in parts:
+        emit("log", level="warn" if p["status"] in ("differs", "missing") else "info",
+             text=p["text"])
+    return {"parts": parts, "differs": differs,
+            "checked": sum(r["status"] != "unrecorded" for r in results)}
+
+
+def cmd_dump_record(args):
+    """Writes the record of the chosen dump's parts that have none into the
+    profile; the lines there stay as they are."""
+    if len(args) != 1:
+        raise Failure("usage", "usage: dump-record <folder>")
+    info = game_info(args[0])
+    chosen_dump(info)
+    dr = dumprec_mod()
+    d = profile_dir(args[0])
+    try:
+        path = dr.record_file(d)
+    except dr.RecordError as e:
+        raise Failure("bad_record", str(e))
+    recs = read_records(info)
+    parts = [(p, f) for p, f in record_parts(info) if p not in recs]
+    if not parts:
+        raise Failure("recorded", "Every part of this dump has a record already.",
+                      "To record another dump, delete the dump lines in %s first." % path)
+    total = sum(sum(f[2] for f in dr.part_files(p) or []) for _, p in parts)
+    done = [0]
+    lines = [dr.line(p, r) for p, r in recs.items()]
+    tick = record_ticker("Recording the dump")
+    for part, folder in parts:
+        rec = dr.measure(folder, full=True, tick=lambda n, _t: tick(done[0] + n, total))
+        if rec is None or not rec["files"]:
+            raise Failure("no_dump", "%s is empty or missing" % dr.part_name(part))
+        done[0] += rec["bytes"]
+        lines.append(dr.line(part, rec))
+    dr.write(path, lines)
+    emit("log", level="info", text="Recorded %d parts of the dump in %s." % (len(parts), path))
+    return {"file": path, "parts": len(parts)}
+
+
+# FAT32, the SD card's file system, holds no file of this size or more.
+FAT32_FILE_MAX = 4 << 30
+
+
+def modules_first(info):
+    """A game that loads modules whose modules are not fetched yet: its first
+    run comes before the shader pack (a title with the game's files is then
+    built without it)."""
+    return info["loads_modules"] and not (info["local"].get("exefs") and have_modules(info))
+
+
+def nsp_record(info, path=None):
+    """The title's <name>.nsp.json (pack-game.py), or None."""
+    try:
+        with open((path or nsp_path(info)) + ".json") as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def update_record(info):
+    """The record of the title's update (pack-game.py --update): what the
+    title holds with it. None without one, or when it is for another build
+    of the title than the one built last."""
+    if not info["packed"] or not os.path.isfile(update_path(info)):
+        return None
+    full, record = nsp_record(info) or {}, nsp_record(info, update_path(info))
+    return record if record and full.get("id") and record.get("id") == full["id"] else None
+
+
+def update_offer(info, folder):
+    """state's "update" of the title step: can: what changed since the full
+    title was built fits an update of it; path and size: the update that is
+    there, "" and 0 without one; alone: the next install sends it alone, and
+    could send the full title too. And what changed that needs a full title,
+    as a sentence, or ""."""
+    pg = script("pack_game", "pack-game.py")
+    base = pg.update_base(nsp_path(info)) if info["packed"] else None
+    can, full = False, ""
+    if base:
+        d = profile_dir(info["folder"])
+        now = pg.packed_record(d, repo=REPO, strict=False, network=fg_held(info))
+        if now is not None and pg.update_problem(d, base, now):
+            # Else the fix pack, whose shaders the title needs.
+            names = pg.update_blockers(base[0]["packed"], now) or ["the shader fix pack"]
+            # Another version of the game brings all the other changes.
+            full = changes_text([n for n in names if n == "the game's version"] or names)
+        # Without its NSP and with nothing changed, the title itself is due.
+        can = now is not None and not full and (
+            os.path.isfile(nsp_path(info)) or title_change(info, base[0], nsp_path(info)) != "")
+    path = update_path(info) if update_record(info) else ""
+    return {"can": can, "path": path, "size": os.path.getsize(path) if path else 0,
+            "alone": bool(path) and titles_to_send(info, folder) == [path] and
+            os.path.isfile(nsp_path(info))}, full
+
+
+def titles_to_send(info, folder, full=False):
+    """The NSPs that bring the console's title to what is here: the full
+    title, and its update when there is one; the update alone when the
+    console got this build of the title before (full: both anyway), or its
+    NSP is gone."""
+    nsp, record = nsp_path(info), update_record(info)
+    if record is None:
+        return [nsp]
+    done = read_copied(folder)
+    on = None if MODULE_DUMP in done else title_before(folder, done)
+    has = isinstance(on, dict) and on.get("id") == record["id"]
+    return [update_path(info)] if not os.path.isfile(nsp) or (has and not full) else \
+        [nsp, update_path(info)]
+
+
+def title_sent(info, nsp=None):
+    """What a copy record keeps of a title that went to the console: the
+    newest one here, or one NSP of it."""
+    build = (nsp_record(info, nsp) or {}).get("id")
+    icon = (nsp_record(info, nsp) or {}).get("icon") if nsp else title_icon(info)
+    return dict({"icon": icon}, **({"id": build} if build else {}))
+
+
+def title_too_big(info, folder):
+    """The size of the first NSP to send that a FAT32 card cannot take, or 0."""
+    for p in titles_to_send(info, folder):
+        if os.path.isfile(p) and os.path.getsize(p) >= FAT32_FILE_MAX:
+            return os.path.getsize(p)
+    return 0
+
+
+def nsp_size(info):
+    try:
+        return os.path.getsize(nsp_path(info))
+    except OSError:
+        return None
+
+
+def size_text(n):
+    return "%.1f GiB" % (n / (1 << 30)) if n >= 1 << 30 else "%d MB" % max(1, n // 1000000)
+
+
+def packed_changed(info, held):
+    """What a title with the game's files holds that is not as it would be
+    built now, as a sentence, or ""."""
+    if not isinstance(held, dict):
+        return "Built with the runtime only"
+    pg = script("pack_game", "pack-game.py")
+    now = pg.packed_record(profile_dir(info["folder"]), repo=REPO, strict=False,
+                           network=fg_held(info))
+    if held.get("shaders") is None:
+        # The title holds the shader pack (the module dump NSP does not).
+        return "Built without the shader pack"
+    names = pg.packed_changes(held, now)
+    shaders = "the shader pack"
+    if shaders in names and shaders not in pg.update_blockers(held, now):
+        names[names.index(shaders)] = "the shader fix pack"
+    return changes_text(names) if names else ""
+
+
+def title_version(pack_game, folder):
+    """The version the title gets now (pack-game.py display_version), or
+    None when the profile cannot say."""
+    try:
+        return pack_game.display_version(pack_game.read_profile(profile_dir(folder)))
+    except SystemExit:
+        return None
+
+
+def title_change(info, record, nsp):
+    """What changed since the title of this record was built, or "": the
+    runtime, the icon or the title's version (a record from before the
+    version's holds the runtime's), the choice of what it holds, and for a
+    title with the game's files one of them (pack-game.py packed_record)."""
+    nso = os.path.join(REPO, "build", "o2n-game.nso")
+    pack_game = script("pack_game", "pack-game.py")
+    if record is None and info["packed"] and os.path.isfile(nsp):
+        # An NSP that came here alone: what it holds is not known.
+        return "%s.json is missing" % os.path.basename(nsp)
+    # The runtime and icon it was built with: pack-game.py records their
+    # SHA-256 next to the NSP. A title from before the runtime's record goes
+    # by the files' dates; one from before the icon's may lack a chosen icon.
+    if os.path.isfile(nso):
+        if record is not None and "runtime" in record:
+            stale = record["runtime"] != pack_game.sha256_of(nso)
+        else:
+            stale = os.path.isfile(nsp) and os.path.getmtime(nso) > os.path.getmtime(nsp)
+        if stale:
+            return "The runtime has changed"
+    icon = info["local"].get("icon", "")
+    if record is not None:
+        want = title_version(pack_game, info["folder"])
+        if record.get("icon") != pack_game.icon_stamp(icon):
+            return "The icon has changed"
+        if want is not None and \
+                record.get("display_version", pack_game.display_version({})) != want:
+            return "The version is %s now" % want
+    elif icon:
+        return "The icon may be missing"
+    held = record.get("packed") if record is not None else None
+    if info["packed"]:
+        return packed_changed(info, held)
+    return "Built with the game files" if held is not None else ""
+
+
+def nsp_state(info, dump_ok, update=False, full=""):
+    """(done, detail, waits) of the title step. It is built again when
+    something changed since (title_change). An update of it (update_record)
+    counts as the title. waits: the steps a title with the game's files needs
+    first (dump, shaders); not said when an update can be made (update).
+    detail says what changed, and with update_offer's answer (update, full)
+    whether an update is enough for it."""
+    up = update_record(info)
+    nsp = update_path(info) if up else nsp_path(info)
+    # An update can be made without the title's NSP, by its record.
+    change = title_change(info, up or nsp_record(info), nsp) if update or os.path.isfile(nsp) else ""
+    again = change or ("" if os.path.isfile(nsp) else "Not built yet")
+    waits = []
+    pack = os.path.expanduser(info["local"].get("shader_pack") or "")
+    if info["packed"]:
+        if not dump_ok:
+            waits.append("dump")
+        if not (pack and os.path.isfile(pack)):
+            waits.append("shaders")
+    done = not again
+    if done:
+        detail = nsp
+        size = os.path.getsize(nsp)
+        if size >= FAT32_FILE_MAX:
+            detail += ("\n%s, install it from this computer" % size_text(size))
+    elif update and change:
+        detail = change + ". Fits a small update"
+    elif full and not waits:
+        detail = full + ". Needs a full build"
+    else:
+        detail = again
+    if not done and waits and not update:
+        what = {"dump": "the game files", "shaders": "the shader pack"}
+        detail += "\nNeeds %s first" % \
+            " and ".join(what[w] for w in waits)
+    return done, detail, waits
+
+
+# The copy record's entry of the module dump NSP (not a copy part: it is
+# only for the first run of a game that loads modules).
+MODULE_DUMP = "module_dump"
+
+
+def changes_text(names):
+    """'A, B and C have changed'"""
+    text = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    many = len(names) > 1 or names[0].endswith("patches")
+    return "%s%s %s changed" % (text[0].upper(), text[1:], "have" if many else "has")
+
+
+def dump_nsp_state(info, dump_ok, folder):
+    """The module dump NSP for the modules step, while a game that loads
+    modules has not saved them: {"path", "done", "detail", "waits",
+    "installed", "packed", "changed"}. It is built again when the runtime changed
+    since, when the choice of what it holds changed (packed: with the game's
+    files; module_dump_packed, else as the title), and with the game's files
+    when one of them changed (it holds no shader pack). installed: how it
+    went to the console while it is the same file (usb, lan, or copy: to
+    the SD card's install/), else None. changed: for one of the runtime
+    only, the titles of the game's parts to copy with it (copy_state)."""
+    path = module_dump_path(info)
+    built = os.path.isfile(path)
+    nso = os.path.join(REPO, "build", "o2n-game.nso")
+    pg = script("pack_game", "pack-game.py")
+    try:
+        with open(path + ".json") as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        record = None
+    packed = info["module_dump_packed"]
+    why = ""
+    if built and packed and not isinstance(record, dict):
+        why = "%s.json is missing" % os.path.basename(path)
+    record = record if isinstance(record, dict) else {}
+    if built and not why and os.path.isfile(nso) and record.get("runtime") != pg.sha256_of(nso):
+        why = "The runtime has changed"
+    held = record.get("packed")
+    if built and not why:
+        if packed and not isinstance(held, dict):
+            why = "Built with the runtime only"
+        elif packed:
+            now = pg.packed_record(profile_dir(info["folder"]), repo=REPO, strict=False,
+                                   without_shaders=True)
+            names = pg.packed_changes(held, now)
+            why = changes_text(names) if names else ""
+        elif held is not None:
+            why = "Built with the game files"
+    waits = ["dump"] if packed and not dump_ok else []
+    done = built and not why
+    detail = path if done else (why or "Not built yet")
+    if waits and not done:
+        detail += "\nNeeds the game files first"
+    rec = read_copied(folder).get(MODULE_DUMP)
+    installed = None
+    if done and isinstance(rec, dict) and rec.get("stamp") == file_stamp(path):
+        installed = rec.get("installed")
+    # Of the runtime only: the game's other parts not on the card as they
+    # are now (its copy sends them too), also when the title holds them.
+    changed = []
+    if not packed:
+        changed = [p["title"] for p in copy_state(dict(info, packed=False), folder)
+                   if p["id"] != "title" and p["status"] in ("never", "changed")]
+    return {"path": path, "done": done, "detail": detail, "waits": waits,
+            "installed": installed, "packed": packed, "changed": changed}
+
+
+def record_module_dump(folder, info, way, stamp):
+    """The module dump NSP went to the console: way usb, lan or copy;
+    stamp: its file's (file_stamp) from before it went. Its icon: the
+    title's after it (title_before) says whether the HOME menu shows an old
+    one."""
+    done = read_copied(folder)
+    done[MODULE_DUMP] = {"stamp": stamp, "time": int(time.time()), "installed": way,
+                         "icon": title_icon(info)}
+    save_copied(folder, done, read_copied_doc(folder).get("card"))
+
+
+def title_before(folder, done=None):
+    """What the console has of the title before a copy or install: the
+    title's record, the one from before its file was removed on the card,
+    else the module dump NSP's (the same title ID, installed for the game's
+    first run). None: nothing yet."""
+    done = read_copied(folder) if done is None else done
+    for rec in (done.get("title"), read_copied_doc(folder).get("removed_title"),
+                done.get(MODULE_DUMP)):
+        if isinstance(rec, dict):
+            return rec
+    return None
+
+
+def forget_module_dump(folder):
+    """The title went to the console: it replaces the module dump NSP."""
+    done = read_copied(folder)
+    if done.pop(MODULE_DUMP, None) is not None:
+        save_copied(folder, done, read_copied_doc(folder).get("card"))
+
+
+def forget_build(folder):
+    """Which build of the title the console has is not known any more
+    (titles_to_send)."""
+    doc = read_copied_doc(folder)
+    done, removed = read_copied(folder), doc.get("removed_title")
+    for rec in (done.get("title"), removed):
+        if isinstance(rec, dict):
+            rec.pop("id", None)
+    save_copied(folder, done, doc.get("card"), removed if isinstance(removed, dict) else True)
+
+
+def drop_module_dump(info):
+    """After the modules are fetched: the module dump NSP goes (it is of no
+    use then, and a packed one is as large as the game). Its record stays
+    until the title replaces it on the console (title_before). The paths
+    removed."""
+    gone = []
+    path = module_dump_path(info)
+    for p in (path, path + ".json"):
+        try:
+            os.remove(p)
+            gone.append(p)
+        except FileNotFoundError:
+            pass
+    return gone
 
 
 def cmd_state(args):
@@ -1073,55 +1805,37 @@ def cmd_state(args):
                       "detail": detail,
                       "needs": [checks[n]["title"] for n in blocked]})
 
-    ok, detail = dump_check(info)
-    step("dump", "Choose your dump", ok, detail)
-    nsp = nsp_path(info)
-    built = os.path.isfile(nsp)
-    nso = os.path.join(REPO, "build", "o2n-game.nso")
-    # The runtime and icon it was built with: pack-game.py records their
-    # SHA-256 next to the NSP. A title from before the runtime's record goes
-    # by the files' dates; one from before the icon's may lack a chosen icon.
-    try:
-        with open(nsp + ".json") as f:
-            record = json.load(f)
-        record = record if isinstance(record, dict) else None
-    except (OSError, ValueError):
-        record = None
-    pack_game = script("pack_game", "pack-game.py")
-    stale = False
-    if built and os.path.isfile(nso):
-        if record is not None and "runtime" in record:
-            stale = record["runtime"] != pack_game.sha256_of(nso)
-        else:
-            stale = os.path.getmtime(nso) > os.path.getmtime(nsp)
-    icon = info["local"].get("icon", "")
-    icon_stale = ""
-    if built and not stale:
-        if record is not None:
-            if record.get("icon") != pack_game.icon_stamp(icon):
-                icon_stale = "The icon changed since the last build: build it again."
-        elif icon:
-            icon_stale = ("Built before the icon was recorded, so it may lack it: "
-                          "build it again.")
-    step("nsp", "Build the game's title (NSP)", built and not stale and not icon_stale,
-         (nsp if built and not stale and not icon_stale else
-          "The runtime changed since the last build: build it again." if stale else
-          icon_stale if icon_stale else
-          "Not built yet.") +
-         ("\nIcon: " + icon if icon else ""),
-         needs=("keys", "runtime", "hacbrewpack", "switch_tools"))
+    dump_ok, detail = dump_check(info)
+    step("dump", "Game files", dump_ok, detail)
+    # The profile's record of the dump (dump-check, dump-record).
+    steps[-1]["record"] = record_state(info)
     if info["loads_modules"]:
         have = bool(info["local"].get("exefs")) and have_modules(info)
-        step("modules", "Start the game once, then fetch its modules", have,
-             dump_paths(info)[2] if have else "Not fetched yet.")
+        step("modules", "Modules", have,
+             dump_paths(info)[2] if have else "Not fetched yet")
+        if not have:
+            # The game's first run: from the module dump NSP, made and sent
+            # on this step (the title, the last step, carries the pack).
+            steps[-1]["dump_nsp"] = dump_nsp_state(info, dump_ok, args[0])
     job = read_job(args[0], job_version(args[0]))
-    ok, detail, failed = pack_state(info, args[0])
-    step("shaders", "Build the shader pack", ok, detail,
+    ok, detail = pack_state(info, args[0])
+    step("shaders", "Shader pack", ok, detail,
          needs=("shader_tools", "dotnet", "shader_python"))
-    steps[-1]["failed"] = failed
     # Steps it waits for (cmd_shaders refuses to start without them).
     steps[-1]["waits"] = (["modules"] if info["loads_modules"] and not
                           (info["local"].get("exefs") and have_modules(info)) else [])
+    # The title is the last step before the copy, whatever it holds (one
+    # with the game's files carries the shader pack); its place never
+    # changes.
+    offer, full = update_offer(info, args[0])
+    nsp_ok, nsp_detail, nsp_waits = nsp_state(info, dump_ok, offer["can"], full)
+    step("nsp", "Title", nsp_ok, nsp_detail,
+         needs=("keys", "runtime", "hacbrewpack", "switch_tools"))
+    # The steps it waits for: a title with the game's files carries the
+    # dump and the shader pack.
+    steps[-1]["waits"] = nsp_waits
+    steps[-1]["packed"] = info["packed"]
+    steps[-1]["update"] = offer
     nxt = next((s["id"] for s in steps if s["status"] != "done"), None)
     movies = movies_state(info, args[0])
     movies["unfinished"] = movies_unfinished(args[0], info)
@@ -1132,14 +1846,11 @@ def cmd_state(args):
     # own message: the game still has one.
     spack = os.path.expanduser(info["local"].get("shader_pack") or "")
     if not spack or not os.path.isfile(spack):
-        warnings.append({"id": "shaders", "text": "The game needs its shader pack: without it, "
-                         "it does not run."})
+        warnings.append({"id": "shaders", "text": "The game does not run without its shader pack"})
     if movies["status"] == "missing":
-        warnings.append({"id": "movies", "text": "The game needs its movie pack: " +
-                         movies["text"][:-1] + " to play right."})
+        warnings.append({"id": "movies", "text": movies["text"]})
     elif movies["status"] in ("incomplete", "no_file"):
-        warnings.append({"id": "movies", "text": movies["text"] +
-                         " The game needs its movie pack to play right."})
+        warnings.append({"id": "movies", "text": movies["text"]})
     con = checks.get("console", {})
     copy = {"parts": copy_state(info, args[0]),
             "needs": [con["title"]] if con.get("status") not in ("ok", None) else [],
@@ -1148,7 +1859,12 @@ def cmd_state(args):
             "card_version": card_version(info, args[0])}
     return {"game": info, "steps": steps, "next": nxt, "job": job,
             "movies": movies, "warnings": warnings,
+            # Optional, so not among the steps: nothing waits for it.
+            "frame_generation": fg_state() if info["frame_generation"] else None,
             "work": job_dir(args[0]), "copy": copy, "nsp": nsp_path(info),
+            # Its size in bytes (None: not built); a title of FAT32_FILE_MAX
+            # or more is installed from this computer.
+            "nsp_size": nsp_size(info),
             "dump_choices": dump_choices(info),
             "dlc": dlc_state(info),
             "pack_target": profile_mod().pack_path(args[0], work_version(args[0])) or
@@ -1192,8 +1908,20 @@ def cmd_set_local(args):
             except ValueError as e:
                 raise Failure("bad_value", "dlc_off: %s" % e)
             continue
+        if k == "packed":
+            if v not in ("on", "off", ""):
+                raise Failure("bad_value", "packed must be on or off")
+            want[k] = v  # empty: the default, on
+            continue
+        if k == "module_dump_packed":
+            if v not in ("on", "off", ""):
+                raise Failure("bad_value", "module_dump_packed must be on or off")
+            want[k] = v  # empty: as the title's choice
+            continue
         v = pm.user_path(v)
         want[k] = os.path.abspath(v) if v else ""
+        if name_problem(want[k]):
+            raise Failure("bad_value", name_problem(want[k]), "Rename the folder")
     if want.get("icon"):
         # The same rule as make game (pack-game.py), told now rather than at
         # the build.
@@ -1204,8 +1932,7 @@ def cmd_set_local(args):
             raise Failure("bad_icon", "cannot read %s (%s)" % (want["icon"], e.strerror))
         if problem:
             raise Failure("bad_icon", "%s: %s" % (want["icon"], problem),
-                          "The icon must be a 256x256 baseline JPEG of at most 128 KiB; "
-                          "an image editor exports one (not progressive).")
+                          "Use a 256x256 JPEG (baseline, up to 128 KiB)")
     # A profile of several versions keeps each version's packs: those of the
     # version chosen before stay with it (packs.json in its work folder),
     # the new one's come back.
@@ -1247,7 +1974,7 @@ def cmd_set_local(args):
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w") as f:
         f.write(text)
-    os.replace(tmp, path)
+    replace_file(tmp, path)
     if swap:
         write_kept(args[0], swap[0], swap[1])
         write_kept(args[0], swap[2], {})
@@ -1324,21 +2051,72 @@ def dlc_state(info):
 # --- building -----------------------------------------------------------
 
 def cmd_build_nsp(args):
-    if len(args) != 1:
-        raise Failure("usage", "usage: build-nsp <folder>")
+    anyway = ANYWAY in args
+    args = [a for a in args if a != ANYWAY]
+    if len(args) not in (1, 2) or (len(args) == 2 and args[1] not in ("module-dump", "update")):
+        raise Failure("usage", "usage: build-nsp <folder> [module-dump | update] [%s]" % ANYWAY)
     if REPO != OWN_REPO:
         raise Failure("other_repo", "build-nsp builds in this checkout only")
     d = profile_dir(args[0])
-    check_output()
-    refuse_wrong_dump(game_info(args[0]))
-    emit("progress", task="nsp", done=0, total=1, unit="steps", text="Packing the title")
+    check_titles()
+    info = game_info(args[0])
+    update, dump = args[1:] == ["update"], args[1:] == ["module-dump"]
+    if update:
+        # It takes nothing from the dump.
+        if not update_offer(info, args[0])[0]["can"]:
+            raise Failure("no_update", "This change needs a full title", "Build the full title")
+    else:
+        refuse_wrong_dump(info)
+    if dump and not modules_first(info):
+        raise Failure("no_module_dump", "This game needs no module dump", "Build the title")
+    argv, total = [d] + (["--module-dump"] if dump else []), 1
+    # The module dump NSP has its own choice of what it holds.
+    packed = info["module_dump_packed"] if dump else info["packed"]
+    if dump and not info["local"].get("module_dump_packed"):
+        # Built as the title's choice says: from now on its own, so a change
+        # of the title's choice leaves it as it is.
+        cmd_set_local([args[0], "module_dump_packed=" + ("on" if packed else "off")])
+    network = None
+    if update:
+        total = 100
+        if info["frame_generation"]:
+            network = fg_for_game("The title")
+    elif packed:
+        ok, why = dump_check(info)
+        if not ok:
+            raise Failure("no_dump", why, "Choose the game files first")
+        pack = os.path.expanduser(info["local"].get("shader_pack") or "")
+        have = bool(pack) and os.path.isfile(pack)
+        # The module dump NSP goes without the pack (it needs the modules).
+        if not have and not dump:
+            raise Failure("no_shader_pack", "The shader pack is not built",
+                          "Build the shader pack first")
+        check_record(info, ("exefs", "romfs", "dlc"), anyway)
+        total = 100
+        if info["frame_generation"] and not dump:
+            network = fg_for_game("The title")
+        # Its RomFS, hacbrewpack's RomFS image and NCA: in the work folder.
+        os.environ["O2N_WORK"] = work_root()
+
+    def progress(text, percent, secs=None):
+        extra = {} if secs is None else {"eta": int(secs), "left": time_left_text(secs)}
+        emit("progress", task="nsp", done=percent, total=total, unit="%", text=text, **extra)
+    # Said both ways: pack-game.py goes by local.ini only without a flag.
+    argv += ["--update" if update else "--packed" if packed else "--runtime-only"]
+    if network and network != "failed":
+        argv += ["--network", network]
+    unit = "%" if packed else "steps"
+    emit("progress", task="nsp", done=0, total=total, unit=unit, text="Packing the title")
     pg = script("pack_game", "pack-game.py")
-    with scripts_output():
-        pg.cmd_pack([d])
-    nsp = nsp_path(game_info(args[0]))
-    os.sync()  # on the disk before a push: WSL can stop right after the app closes
-    emit("progress", task="nsp", done=1, total=1, unit="steps", text="Packed")
-    return {"nsp": nsp, "size": os.path.getsize(nsp)}
+    with scripts_output(), stop_cleans_up():
+        pg.cmd_pack(argv, progress=progress if packed else None)
+    nsp = (module_dump_path if dump else update_path if update else nsp_path)(game_info(args[0]))
+    sync_disk()  # on the disk before a push: WSL can stop right after the app closes
+    emit("progress", task="nsp", done=total, total=total, unit=unit, text="Packed")
+    size = os.path.getsize(nsp)
+    return {"nsp": nsp, "size": size, "packed": packed, "module_dump": dump, "update": update,
+            "network_pack": "failed" if network == "failed" else "packed" if network else None,
+            "too_big": size >= FAT32_FILE_MAX}
 
 
 
@@ -1384,7 +2162,7 @@ def stream(argv, env, step):
                not re.match(r"\S*make(\[\d+\])?: \*\*\*", l)]
         why = first or (err or tail or ["exit %d" % rc])[-1]
         raise Failure("build_failed", "%s stopped: %s" % (step, why),
-                      "The Activity page has its output.")
+                      "See Activity for details")
 
 
 def cmd_build_app(args):
@@ -1393,34 +2171,43 @@ def cmd_build_app(args):
     if args:
         raise Failure("usage", "usage: build-app")
     if os.name == "nt":
-        raise Failure("not_supported", "The app builds Ounce2NX from source on Linux and macOS "
-                      "only.", "Build it by hand (docs/building.md).")
+        raise Failure("not_supported", "Building from source works on Linux and macOS only",
+                      "See docs/building.md")
+    if " " in REPO:
+        raise Failure("bad_folder", "make cannot build in a folder with a space in its path: %s" %
+                      REPO)
     checks = {c["id"]: c for c in doctor_checks()}
     missing = [checks[i]["title"] for i in ("devkitpro", "make", "cmake", "ninja")
                if checks.get(i, {}).get("status") != "ok"]
     if missing:
-        raise Failure("no_tools", "Missing: %s." % ", ".join(missing), fix_for("devkitpro"))
+        raise Failure("no_tools", "Missing: %s" % ", ".join(missing), fix_for("devkitpro"))
     env = build_env()
     stream(["bash", os.path.join("scripts", "bootstrap.sh")], env, "Building")
     made = {"runtime": os.path.join(REPO, "build", "o2n-game.nso"),
             "settings_app": os.path.join(REPO, "build", "Ounce2NX.nro")}
     gone = [p for p in made.values() if not os.path.isfile(p)]
     if gone:
-        raise Failure("build_failed", "The build ended without %s." % " and ".join(gone),
-                      "The Activity page has its output.")
+        raise Failure("build_failed", "The build made no %s" % " and ".join(gone),
+                      "See Activity for details")
     emit("progress", task="app", done=1, total=1, unit="steps", text="Built")
     return made
+
+
+def movie_program(name):
+    """ffmpeg or ffprobe, as tools/host/o2n_movies.py takes it: external/bin's,
+    else the system's."""
+    return own_tool(name) or which_any(name)
 
 
 def ffmpeg_check():
     """(ffmpeg's path, None) when ffmpeg and ffprobe are there and ffmpeg
     encodes VP9 (libvpx-vp9); else (None, why)."""
-    ffmpeg, ffprobe = which_any("ffmpeg"), which_any("ffprobe")
+    ffmpeg, ffprobe = movie_program("ffmpeg"), movie_program("ffprobe")
     if not ffmpeg or not ffprobe:
         return None, "not found" if not ffmpeg else "ffprobe not found"
     try:
         r = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True,
-                           timeout=20)
+                           errors="replace", timeout=20)
     except (OSError, subprocess.SubprocessError) as e:
         return None, "%s does not run (%s)" % (ffmpeg, e)
     if "libvpx-vp9" not in r.stdout:
@@ -1437,27 +2224,142 @@ def movie_target(folder):
     return os.path.join(job_dir(folder), "movies", "movies.pack")
 
 
+def astc_check():
+    """(o2n-astc's path, None), or (None, why)."""
+    exe = os.environ.get("O2N_ASTC") or os.path.join(
+        REPO, "external", "bin", "o2n-astc" + (".exe" if os.name == "nt" else ""))
+    if not os.path.isfile(exe):
+        return None, "not found"
+    return exe, None
+
+
+def pictures_tool():
+    return os.environ.get("O2N_PICTURES") or os.path.join(REPO, "tools", "host",
+                                                          "o2n_pictures.py")
+
+
+def pictures_key(info):
+    """What the menu pictures were made of: the dump's RomFS, the profile's
+    patterns and the tool with its modules for single games' files. Kept next
+    to the pack (.json)."""
+    want, tool = info["pictures"], pictures_tool()
+    parts = [tool] + [os.path.join(os.path.dirname(tool), n)
+                      for n in ("o2n_shntex.py", "o2n_g1t.py")]
+    return {"romfs": tree_stamp(dump_paths(info)[1])[:2], "files": want["files"],
+            "table": want["table"], "tool": [file_sum(p) for p in parts]}
+
+
+def pictures_state(info):
+    """The smaller menu pictures of a game whose profile has them, for state's
+    movies: {"status", "text"}, status complete, missing, incomplete (made of
+    another dump) or no_file; None for a game without. A pack without a
+    record was chosen by hand and is taken as it is."""
+    if not info.get("pictures"):
+        return None
+    pack = os.path.expanduser(info["local"].get("pictures") or "")
+    if not pack:
+        return {"status": "missing", "text": "Menu pictures not made yet"}
+    if not os.path.isfile(pack):
+        return {"status": "no_file",
+                "text": "%s not found. Connect its drive, then refresh" % pack}
+    try:
+        with open(pack + ".json") as f:
+            made = json.load(f)
+        if made["key"] != pictures_key(info):
+            return {"status": "incomplete", "text": "Menu pictures made from other game files"}
+        return {"status": "complete", "text": "%d menu pictures" % made["pictures"]}
+    except FileNotFoundError:
+        return {"status": "complete", "text": "Menu pictures ready"}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"status": "incomplete", "text": "Menu pictures not made yet"}
+
+
+def make_pictures(folder, info):
+    """The game's menu pictures at the console's picture size
+    (tools/host/o2n_pictures.py), chosen as its `pictures`. Returns how many
+    there are."""
+    astc, why = astc_check()
+    if why:
+        raise Failure("no_astc", "Picture converter: %s" % why, fix_for("astc"))
+    romfs = dump_paths(info)[1]
+    out = os.path.join(os.path.dirname(movie_target(folder)), "pictures.pack")
+    work = os.path.join(job_dir(folder), "movies")
+    os.makedirs(work, exist_ok=True)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    want, key = info["pictures"], pictures_key(info)
+    # Each job holds a picture's texels a few times over; o2n-astc itself
+    # runs on every core.
+    argv = [sys.executable, "-I", "-X", "utf8", "-u", pictures_tool(), "--astc", astc,
+            "--jobs", str(max(1, min(4, (os.cpu_count() or 2) // 4))), "--pack", out]
+    for g in want["files"]:
+        argv += ["--files", g]
+    argv += (["--table", want["table"]] if want["table"] else []) + [romfs, work]
+    emit("progress", task="movies", done=0, total=0, unit="pictures", text="Menu pictures")
+    p = subprocess.Popen(argv, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    last, count, start = None, 0, time.time()
+    for line in p.stdout:
+        line = redact(line.rstrip())
+        if not line:
+            continue
+        emit("log", level="info", text=line)
+        last = line
+        m = re.match(r"\[(\d+)/(\d+)\] .*?: (?:(\d+) pictures)?", line)
+        if m:
+            done, total = int(m.group(1)), int(m.group(2))
+            count += int(m.group(3) or 0)
+            extra = {}
+            if done >= 8:
+                eta = int((time.time() - start) / done * (total - done))
+                extra = {"eta": eta, "left": time_left_text(eta)}
+            emit("progress", task="movies", done=done, total=total, unit="files",
+                 text="Menu pictures", **extra)
+    if p.wait() or not os.path.isfile(out):
+        raise Failure("movies_failed", "The menu pictures failed: %s" % (
+            last or "exit %d" % p.returncode), "See Activity for details")
+    with open(out + ".json.tmp", "w") as f:
+        json.dump({"key": key, "pictures": count}, f)
+    replace_file(out + ".json.tmp", out + ".json")
+    choose_pack(folder, "pictures", out)
+    return count
+
+
 def cmd_movies(args):
-    """Re-encodes the game's movies larger than 1280x720 or faster than 30
-    fps (movie_options) with
-    tools/host/o2n_movies.py into a movie pack, chosen as the game's
-    movie_pack. The options it was made with go next to it (.json)."""
+    """The movie step: the game's movies (make_movies), then its smaller menu
+    pictures where its profile has them (make_pictures). What is there and
+    complete already is not made again when the other is not."""
     if len(args) != 1:
         raise Failure("usage", "usage: movies <folder>")
     folder = args[0]
     profile_dir(folder)
     pin_version(folder)
     info = game_info(folder)
+    pics = pictures_state(info) if dump_check(info)[0] else None
+    if not pics:
+        return make_movies(folder)
+    half = movies_only_state(info, folder)["status"] in ("complete", "not_needed")
+    whole = half and pics["status"] == "complete"
+    out = make_movies(folder) if whole or not half else {}
+    out["pictures"] = make_pictures(folder, info) if whole or pics["status"] != "complete" else 0
+    return out
+
+
+def make_movies(folder):
+    """Re-encodes the game's movies larger than 1280x720 or faster than 30
+    fps (movie_options) with
+    tools/host/o2n_movies.py into a movie pack, chosen as the game's
+    movie_pack. The options it was made with go next to it (.json)."""
+    info = game_info(folder)
     ok, detail = dump_check(info)
     if not ok:
-        raise Failure("no_dump", detail, "Choose the dump first.")
+        raise Failure("no_dump", detail, "Choose the game files first")
     if info["loads_modules"] and not have_modules(info):
         # Movies in an archive are found through the modules' file tables.
-        raise Failure("no_modules", "The game's modules are not fetched yet.",
-                      "Fetch them first (step 3).")
+        raise Failure("no_modules", "The modules are missing",
+                      "Fetch the modules first")
     ffmpeg, why = ffmpeg_check()
     if why:
-        raise Failure("no_ffmpeg", "ffmpeg with VP9: %s." % why, fix_for("ffmpeg"))
+        raise Failure("no_ffmpeg", "ffmpeg (VP9): %s" % why, fix_for("ffmpeg"))
     check_output()
     _exefs, romfs, _mods = dump_paths(info)
     work = os.path.join(job_dir(folder), "movies")
@@ -1471,41 +2373,46 @@ def cmd_movies(args):
     tool = movies_tool()
     jobs = max(1, min(2, (os.cpu_count() or 2) // 4))
     # -u: its lines as they come (the progress), not when it ends.
-    argv = [sys.executable, "-I", "-u", tool, "--jobs", str(jobs),
+    argv = [sys.executable, "-I", "-X", "utf8", "-u", tool, "--progress", "--jobs", str(jobs),
             "--threads", str(max(1, min(8, (os.cpu_count() or 2) // jobs)))] + opts + \
         ["--pack", out, romfs, work]
-    total, done, first, found = 0, 0, None, None
+    total, checked, first, found = 0, 0, None, None
     # Removed when the run ends well; a stop leaves it (movies_unfinished).
     run_mark = os.path.join(work, MOVIES_RUN_NAME)
     with open(run_mark + ".tmp", "w") as f:
         json.dump(movies_run_key(info), f)
-    os.replace(run_mark + ".tmp", run_mark)
+    replace_file(run_mark + ".tmp", run_mark)
     emit("progress", task="movies", done=0, total=0, unit="movies", text="Looking for movies")
     p = subprocess.Popen(argv, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace")
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     for line in p.stdout:
         line = redact(line.rstrip())
         if not line:
+            continue
+        at = re.match(r"  at (\d+)%(?:, about (\d+) s left)?$", line)
+        if at:
+            extra = {"eta": int(at.group(2)), "left": time_left_text(int(at.group(2)))} \
+                if at.group(2) else {}
+            emit("progress", task="movies", done=int(at.group(1)), total=100, unit="%",
+                 text="Re-encoding", **extra)
             continue
         emit("log", level="info", text=line)
         m = re.match(r"o2n_movies: (\d+) WebM movies, (\d+) larger", line)
         if m:
             found, total = int(m.group(1)), int(m.group(2))
-        extra = {}
-        if line.startswith("  encoded "):
-            done += 1
-            secs = re.search(r", about (\d+) s left$", line)
-            if secs:
-                extra = {"eta": int(secs.group(1)), "left": time_left_text(int(secs.group(1)))}
+            emit("progress", task="movies", done=0, total=100 if total else 0,
+                 unit="%" if total else "", text="Re-encoding" if total else "Looking for movies")
+        elif line.endswith(", checked"):
+            checked += 1
+            emit("progress", task="movies", done=checked, total=total, unit="movies",
+                 text="Checking")
         if first is None and line.startswith("o2n_movies: ") and not m and \
                 " range(s), " not in line:
             first = line[len("o2n_movies: "):]
-        emit("progress", task="movies", done=done, total=total, unit="movies",
-             text="Re-encoding" if total else "Looking for movies", **extra)
     rc = p.wait()
     if rc:
-        raise Failure("movies_failed", "Re-encoding stopped: %s" % (first or "exit %d" % rc),
-                      "The Activity page has its output.")
+        raise Failure("movies_failed", "Re-encoding failed: %s" % (first or "exit %d" % rc),
+                      "See Activity for details")
     if os.path.isfile(out) or not total:
         os.remove(run_mark)
     if not total:
@@ -1522,11 +2429,11 @@ def cmd_movies(args):
                           {"movies": found, "wanted": 0, "missing": [], "stale": []})
         return dict(made, count=0, movies=found, pack=None)
     if not os.path.isfile(out):
-        raise Failure("movies_failed", "The re-encode ended without %s." % out,
-                      "The Activity page has its output.")
+        raise Failure("movies_failed", "The re-encode made no %s" % out,
+                      "See Activity for details")
     with open(out + ".json.tmp", "w") as f:
         json.dump(made, f)
-    os.replace(out + ".json.tmp", out + ".json")
+    replace_file(out + ".json.tmp", out + ".json")
     choose_pack(folder, "movie_pack", out)
     # What it re-encoded is all that needs it (the same rule as the check).
     save_movies_check(folder, game_info(folder),
@@ -1591,9 +2498,16 @@ def movies_check_key(info):
     return key
 
 
+_trees = {}  # tree_stamp's answers: {folder: (when, answer)}
+
+
 def tree_stamp(top):
     """A folder's file count, total size and newest date: a RomFS put back
-    or extracted again at the same place is checked again."""
+    or extracted again at the same place is checked again. One look answers
+    for a few seconds: state asks for the same folder more than once."""
+    kept = _trees.get(top)
+    if kept and time.monotonic() - kept[0] < 5:
+        return kept[1]
     n = size = newest = 0
     for d, _, files in os.walk(top):
         for name in files:
@@ -1602,6 +2516,7 @@ def tree_stamp(top):
             except OSError:
                 continue
             n, size, newest = n + 1, size + st.st_size, max(newest, int(st.st_mtime))
+    _trees[top] = (time.monotonic(), [n, size, newest])
     return [n, size, newest]
 
 
@@ -1610,11 +2525,41 @@ def save_movies_check(folder, info, result):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path + ".tmp", "w") as f:
         json.dump({"key": movies_check_key(info), "result": result}, f)
-    os.replace(path + ".tmp", path)
+    replace_file(path + ".tmp", path)
 
 
 def movies_state(info, folder):
-    """The movie pack, for state: {"status", "text", "wanted", "missing"}.
+    """The movie step, for state: the movie pack (movies_only_state) and, for
+    a game with smaller menu pictures, those too ("pictures": pictures_state,
+    "movies_status": the movie pack's own). The step is as complete as the
+    less complete of the two; the text says what is left, else both."""
+    out = movies_only_state(info, folder)
+    pics = pictures_state(info) if dump_check(info)[0] else None
+    if not pics:
+        return out
+    out["pictures"] = pics
+    movies = out["movies_status"] = out["status"]
+    if movies in ("no_file", "unknown"):
+        return out
+    if pics["status"] == "no_file":
+        out["status"], out["text"] = "no_file", pics["text"]
+        return out
+    if pics["status"] != "complete" and movies in ("complete", "not_needed"):
+        out["status"] = "missing" if not info["local"].get("movie_pack") else "incomplete"
+    elif movies == "not_needed":
+        out["status"] = "complete"
+    left = [t for t, ok in ((out["text"], movies in ("complete", "not_needed")),
+                            (pics["text"], pics["status"] == "complete")) if not ok]
+    if left:
+        out["text"] = ". ".join(left)
+    else:
+        out["text"] = pics["text"] if movies == "not_needed" else \
+            "%s. %s" % (out["text"], pics["text"])
+    return out
+
+
+def movies_only_state(info, folder):
+    """The movie pack: {"status", "text", "wanted", "missing"}.
     status: complete, incomplete (it lacks movies, or was made for another
     dump), missing (movies need re-encoding and no pack is chosen),
     not_needed (no movie needs it), no_file (the chosen pack is not there),
@@ -1623,8 +2568,7 @@ def movies_state(info, folder):
     pack = os.path.expanduser(info["local"].get("movie_pack") or "")
     if pack and not os.path.isfile(pack):
         return {"status": "no_file", "wanted": None, "missing": None,
-                "text": "%s is not there. If it is on another drive, connect it, then "
-                        "Refresh." % pack}
+                "text": "%s not found. Connect its drive, then refresh" % pack}
     result, key = None, None
     if dump_check(info)[0]:
         key = movies_check_key(info)
@@ -1651,8 +2595,8 @@ def movies_state(info, folder):
     dlc = result.get("dlc_wanted")
     if isinstance(dlc, int) and dlc > 0:
         out["dlc_wanted"] = dlc
-        out["dlc_text"] = "%d DLC movie%s need%s re-encoding: the movie pack does not " \
-            "cover DLC." % (dlc, "" if dlc == 1 else "s", "s" if dlc == 1 else "")
+        out["dlc_text"] = "%d DLC movie%s need%s re-encoding, not supported yet" % (
+            dlc, "" if dlc == 1 else "s", "s" if dlc == 1 else "")
     return out
 
 
@@ -1661,26 +2605,25 @@ def movies_answer(info, pack, wanted, lack):
     lack of them are not in the pack."""
     if wanted == 0:
         return {"status": "not_needed", "wanted": 0, "missing": 0,
-                "text": "No movie of this game needs re-encoding."}
+                "text": "No movie needs re-encoding"}
     if not pack:
         return {"status": "missing", "wanted": wanted, "missing": wanted,
-                "text": "%d movie%s of this game need%s re-encoding." % (
+                "text": "%d movie%s need%s re-encoding" % (
                     wanted, "" if wanted == 1 else "s", "s" if wanted == 1 else "")}
     if lack:
         return {"status": "incomplete", "wanted": wanted, "missing": lack,
-                "text": "The movie pack lacks %d of the %d movies that need re-encoding: "
-                        "re-encode it." % (lack, wanted)}
+                "text": "%d of %d movies missing from the pack" % (lack, wanted)}
     # The check sees where the movies are, not how they were made: the
     # app's record beside the pack says that (an older app's 960x540, or
     # Original fps). A pack without a record is taken as it is.
     made = info.get("movie_pack_made")
     if made and made != movie_options():
         return {"status": "incomplete", "wanted": wanted, "missing": 0,
-                "text": "The movie pack was made at %s, %s: re-encode it (%s at 30 fps)." % (
+                "text": "Made at %s, %s instead of %s at 30 fps" % (
                     made["size"], "original frame rates" if made["fps"] == "original" else
                     made["fps"] + " fps", movie_options()["size"])}
     return {"status": "complete", "wanted": wanted, "missing": 0,
-            "text": "All %d movies that need re-encoding are in the pack." % wanted}
+            "text": "%d movie%s re-encoded" % (wanted, "" if wanted == 1 else "s")}
 
 
 def cmd_movies_check(args):
@@ -1696,12 +2639,12 @@ def cmd_movies_check(args):
     info = game_info(folder)
     ok, detail = dump_check(info)
     if not ok:
-        raise Failure("no_dump", detail, "Choose the dump first.")
+        raise Failure("no_dump", detail, "Choose the game files first")
     if info["loads_modules"] and not have_modules(info):
-        raise Failure("no_modules", "The game's modules are not fetched yet.",
-                      "Fetch them first (step 3).")
-    if not which_any("ffprobe"):
-        raise Failure("no_ffmpeg", "ffmpeg with VP9: ffprobe not found.", fix_for("ffmpeg"))
+        raise Failure("no_modules", "The modules are missing",
+                      "Fetch the modules first")
+    if not movie_program("ffprobe"):
+        raise Failure("no_ffmpeg", "ffprobe not found", fix_for("ffmpeg"))
     pack = os.path.expanduser(info["local"].get("movie_pack") or "")
     if pack and not os.path.isfile(pack):
         return movies_state(info, folder)
@@ -1709,12 +2652,12 @@ def cmd_movies_check(args):
     work = os.path.join(job_dir(folder), "movies", "check")
     os.makedirs(work, exist_ok=True)
     made = movie_options()
-    argv = [sys.executable, "-I", "-u", movies_tool(), "--max", made["size"],
+    argv = [sys.executable, "-I", "-X", "utf8", "-u", movies_tool(), "--max", made["size"],
             "--fps", made["fps"]] + (["--check", pack] if pack else ["--list"]) + [romfs, work]
     emit("progress", task="movies-check", done=0, total=0, unit="movies",
          text="Checking the movies")
     r = subprocess.run(argv, cwd=REPO, stdin=subprocess.DEVNULL, capture_output=True,
-                       text=True, errors="replace")
+                       text=True, encoding="utf-8", errors="replace")
     result, first = None, None
     for line in (r.stdout + "\n" + r.stderr).splitlines():
         if line.strip():
@@ -1732,8 +2675,8 @@ def cmd_movies_check(args):
                 not line.startswith("o2n_movies: check: "):
             first = line[len("o2n_movies: "):]
     if r.returncode or result is None:
-        raise Failure("movies_failed", "The movie check stopped: %s" % redact(
-            first or "exit %d" % r.returncode), "The Activity page has its output.")
+        raise Failure("movies_failed", "The movie check failed: %s" % redact(
+            first or "exit %d" % r.returncode), "See Activity for details")
     # The DLC that are on: how many of their movies need re-encoding (the
     # movie pack does not cover them; None when one could not be read).
     dlc = [d for d in dlc_scan(info)[1] if d["on"] and d["kind"] == "content"]
@@ -1742,10 +2685,11 @@ def cmd_movies_check(args):
     for d in dlc:
         dwork = os.path.join(job_dir(folder), "movies", "check-dlc-%d" % d["index"])
         os.makedirs(dwork, exist_ok=True)
-        r = subprocess.run([sys.executable, "-I", "-u", movies_tool(), "--max", made["size"],
-                            "--fps", made["fps"], "--list", d["romfs"], dwork], cwd=REPO,
+        r = subprocess.run([sys.executable, "-I", "-X", "utf8", "-u", movies_tool(),
+                            "--max", made["size"], "--fps", made["fps"], "--list", d["romfs"],
+                            dwork], cwd=REPO,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           errors="replace")
+                           encoding="utf-8", errors="replace")
         m = re.search(r"^o2n_movies: \d+ WebM movies, (\d+) larger", r.stdout, re.M)
         if r.returncode or not m:
             emit("log", level="warn", text="DLC %d: its movies could not be checked" %
@@ -1777,16 +2721,16 @@ except ImportError:
 
 # What to do about each error of tools/host/o2n_nup.py.
 NUP_FIX = {
-    "bad_nup": "The file is damaged or not a NUP: copy it again.",
-    "no_file": "Choose the NUP file again.",
-    "no_room": "Free room on that drive, or extract to another folder.",
-    "exists": "Extract to another folder.",
-    "no_write": "Extract to another folder.",
-    "no_package": "Choose a NUP of the update the profile is made for.",
-    "other_game": "Choose this game's NUP.",
-    "several_programs": "Extract it with tools/host/o2n_nup.py --title-id (docs/usage.md).",
-    "no_code": "Choose a NUP with the game's code.",
-    "no_romfs": "Choose a NUP with the game's data.",
+    "bad_nup": "The file is damaged or not a NUP. Copy it again",
+    "no_file": "Choose the NUP file again",
+    "no_room": "Free some space or extract to another folder",
+    "exists": "Extract to another folder",
+    "no_write": "Extract to another folder",
+    "no_package": "Choose a NUP of the version needed",
+    "other_game": "Choose this game's NUP",
+    "several_programs": "Extract it with tools/host/o2n_nup.py --title-id (docs/usage.md)",
+    "no_code": "Choose a NUP with the game's code",
+    "no_romfs": "Choose a NUP with the game's data",
 }
 
 
@@ -1814,13 +2758,12 @@ def nup_tool(argv, progress=None, need_zstd=True):
     """tools/host/o2n_nup.py's JSON result; its error as a Failure."""
     py = nup_python(need_zstd)
     if py is None:
-        raise Failure("no_zstd", "Reading a NUP needs Python's zstd module.",
-                      "Set up the shader extractor's Python under Setup (it has zstd), or "
-                      "use Python 3.14.")
+        raise Failure("no_zstd", "Python's zstd module is missing",
+                      "Set up the shader extractor in Setup")
     tool = os.environ.get("O2N_NUP") or os.path.join(OWN_REPO, "tools", "host", "o2n_nup.py")
-    p = subprocess.Popen([py, "-I", "-u", tool] + argv + ["--json"], cwd=REPO,
+    p = subprocess.Popen([py, "-I", "-X", "utf8", "-u", tool] + argv + ["--json"], cwd=REPO,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace")
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     result, error = None, None
     for line in p.stdout:
         line = line.rstrip()
@@ -1845,7 +2788,7 @@ def nup_tool(argv, progress=None, need_zstd=True):
     if rc or result is None:
         code, text = error or ("nup_failed", "o2n_nup.py ended with exit %d" % rc)
         raise Failure(code, text[:1].upper() + text[1:] + ".",
-                      NUP_FIX.get(code, "The Activity page has its output."))
+                      NUP_FIX.get(code, "See Activity for details"))
     return result
 
 
@@ -1878,9 +2821,9 @@ def cmd_nup(args):
     info = game_info(folder)
     nup = os.path.abspath(os.path.expanduser(args[1]))
     if os.path.isdir(nup):
-        raise Failure("no_file", "%s is a folder, not a NUP file." % nup, NUP_FIX["no_file"])
+        raise Failure("no_file", "%s is a folder, not a NUP file" % nup, NUP_FIX["no_file"])
     if not os.path.isfile(nup):
-        raise Failure("no_file", "%s is not there." % nup, NUP_FIX["no_file"])
+        raise Failure("no_file", "%s not found" % nup, NUP_FIX["no_file"])
     parent = os.path.abspath(os.path.expanduser(args[2])) if len(args) == 3 else \
         os.path.dirname(nup)
     out = os.path.join(parent, nup_folder_name(nup))
@@ -1903,8 +2846,8 @@ def cmd_nup(args):
             names = [version_name(v, info) for v in have]
             names = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else \
                 "".join(names) or "no game"
-            raise Failure("no_package", "This NUP holds %s; the profile is made for %s." % (
-                names, made_for(info)), "Choose a NUP of %s." % made_for(info))
+            raise Failure("no_package", "This NUP holds %s, but %s is needed" % (
+                names, made_for(info)), "Choose a NUP of %s" % made_for(info))
     else:
         vers = [info["version"]]
     made = {}  # version: the package folder this run made (removed on a wrong update)
@@ -1971,11 +2914,49 @@ def cmd_nup(args):
                     for x in r.get("dlc") or []]}
 
 
+def adopt_titles():
+    """Moves the titles earlier versions of the app built in their own
+    build/games to the folder all versions share (o2n_profile.default_titles),
+    each with its record: the newest of a name, never over one that is there.
+    One that cannot be moved stays. The names moved."""
+    pm = profile_mod()
+    data, to = pm.installed_in(REPO), pm.titles_dir(REPO)
+    if not data or to != pm.default_titles(REPO):
+        return []
+    newest = {}
+    for version in sorted(os.listdir(os.path.join(data, "checkouts"))):
+        repo = os.path.join(data, "checkouts", version)
+        games = os.path.join(repo, "build", "games")
+        if not pm.installed_in(repo) or not os.path.isdir(games):
+            continue
+        for name in os.listdir(games):
+            path = os.path.join(games, name)
+            if name.endswith(".nsp") and os.path.isfile(path) and (
+                    name not in newest or
+                    os.path.getmtime(path) > os.path.getmtime(newest[name])):
+                newest[name] = path
+    moved = []
+    for name, path in sorted(newest.items()):
+        dest = os.path.join(to, name)
+        if os.path.lexists(dest):
+            continue
+        try:
+            os.makedirs(to, exist_ok=True)
+            os.rename(path, dest)
+            moved.append(name)
+            if os.path.isfile(path + ".json"):
+                replace_file(path + ".json", dest + ".json")
+        except OSError as e:
+            emit("log", level="warn", text=redact("%s stays where it is: %s" % (path, e)))
+    return moved
+
+
 def cmd_adopt_local(args):
     """Copies each game's local.ini from another checkout where this one has
     none (the paths of a dump and a pack stay when the checkout changes),
     and each profile it lacks that was used there (one made by new-game,
-    which only that checkout has): its whole folder."""
+    which only that checkout has): its whole folder. The titles of the app's
+    earlier versions come along (adopt_titles)."""
     if len(args) != 1:
         raise Failure("usage", "usage: adopt-local <other checkout>")
     other = os.path.abspath(os.path.expanduser(args[0]))
@@ -1983,7 +2964,7 @@ def cmd_adopt_local(args):
         return {"copied": []}
     src_games = os.path.join(other, "games")
     if not os.path.isdir(src_games):
-        raise Failure("bad_folder", "%s has no games folder." % other)
+        raise Failure("bad_folder", "%s has no games folder" % other)
     copied = []
     for folder in sorted(os.listdir(os.path.join(REPO, "games"))):
         mine = os.path.join(REPO, "games", folder)
@@ -1991,7 +2972,7 @@ def cmd_adopt_local(args):
         if (os.path.isfile(os.path.join(mine, "profile.ini")) and os.path.isfile(theirs) and
                 not os.path.exists(os.path.join(mine, "local.ini"))):
             shutil.copyfile(theirs, os.path.join(mine, "local.ini.tmp"))
-            os.replace(os.path.join(mine, "local.ini.tmp"), os.path.join(mine, "local.ini"))
+            replace_file(os.path.join(mine, "local.ini.tmp"), os.path.join(mine, "local.ini"))
             # What was copied to the card from this computer comes along.
             rec = os.path.join(src_games, folder, COPIED_NAME)
             if os.path.isfile(rec) and not os.path.exists(os.path.join(mine, COPIED_NAME)):
@@ -2006,9 +2987,9 @@ def cmd_adopt_local(args):
             tmp = mine + ".tmp"
             shutil.rmtree(tmp, ignore_errors=True)
             shutil.copytree(theirs, tmp)
-            os.replace(tmp, mine)
+            replace_file(tmp, mine)
             profiles.append(folder)
-    return {"copied": copied, "profiles": profiles}
+    return {"copied": copied, "profiles": profiles, "titles": adopt_titles()}
 
 
 def cmd_setup_python(args):
@@ -2018,7 +2999,7 @@ def cmd_setup_python(args):
     venv = os.path.join(REPO, "external", "shader-venv")
     req = os.path.join(REPO, "tools", "shaders", "requirements.txt")
     if not os.path.isfile(req):
-        raise Failure("no_requirements", "%s is missing." % req)
+        raise Failure("no_requirements", "%s is missing" % req)
     py = os.path.join(venv, "Scripts", "python.exe") if os.name == "nt" else \
         os.path.join(venv, "bin", "python3")
     old = venv + ".old"
@@ -2027,9 +3008,9 @@ def cmd_setup_python(args):
     if os.path.isdir(venv):
         os.replace(venv, old)
     steps = [("venv", [sys.executable, "-m", "venv", venv],
-              "Install your system's venv package (python3-venv on Debian and Ubuntu)."),
+              "Install the venv package (python3-venv on Debian and Ubuntu)"),
              ("pip", [py, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
-                      "-r", req], "Check the network: pip downloads the packages.")]
+                      "-r", req], "Check the internet connection")]
     try:
         for name, argv, fix in steps:
             emit("log", level="info", text="%s: %s" % (name, " ".join(
@@ -2069,21 +3050,9 @@ LOG_KEEP = 20 << 20  # a longer job log is moved to job.log.1 at the next build
 WORK_FREE = 30 << 30
 
 
-def default_work_root():
-    """A per-user data folder, outside the checkout (make clean removes build/)."""
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
-        return os.path.join(base, "Ounce2NX", "work")
-    if sys.platform == "darwin":
-        return os.path.expanduser("~/Library/Application Support/Ounce2NX/work")
-    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-    return os.path.join(base, "ounce2nx", "work")
-
-
 def work_root():
-    """Where shader packs are built (O2N_WORK, else default_work_root())."""
-    w = profile_mod().user_path(os.environ.get("O2N_WORK", "")) or default_work_root()
-    return os.path.abspath(os.path.expanduser(w))
+    """Where shader packs are built (O2N_WORK, else a per-user data folder)."""
+    return profile_mod().work_root()
 
 
 def work_version(folder):
@@ -2125,6 +3094,12 @@ ROOT_VERSION_FILE = "version.json"
 _root_versions = {}
 
 
+# What a game's work folder holds of no version's builds: the note itself,
+# packed game data (sdftp.py PACKED_WORK, a folder for each version) and a
+# title being made (pack-game.py packed_work).
+NOT_BUILDS = (ROOT_VERSION_FILE, "packed", "title", "dump")
+
+
 def root_version(folder):
     """The update whose builds the game's work folder holds directly, for a
     profile made for several that was made for one before; else None."""
@@ -2145,7 +3120,7 @@ def root_version(folder):
         except pm.ProfileError:
             several = []
         loose = [n for n in (os.listdir(root) if several and os.path.isdir(root) else [])
-                 if not n.isdigit() and n != ROOT_VERSION_FILE]
+                 if not n.isdigit() and n not in NOT_BUILDS]
         if loose:
             exefs = pm.local_exefs(d)
             v = pm.matching_version(d, os.path.expanduser(exefs)) if exefs else None
@@ -2154,7 +3129,7 @@ def root_version(folder):
             tmp = "%s.%d.tmp" % (marker, os.getpid())
             with open(tmp, "w") as f:
                 json.dump({"version": v}, f)
-            os.replace(tmp, marker)
+            replace_file(tmp, marker)
     _root_versions[folder] = v
     return v
 
@@ -2199,7 +3174,7 @@ def job_version(folder):
     return now
 
 
-PACK_KEYS = ("shader_pack", "movie_pack")
+PACK_KEYS = ("shader_pack", "movie_pack", "pictures")
 # The dump a shader job builds from: the one chosen when it was started
 # (the choice may change before the job reads it).
 JOB_DUMP_ENV = "O2N_JOB_EXEFS"
@@ -2226,7 +3201,7 @@ def write_kept(folder, version, kept):
     tmp = path + ".%d.tmp" % os.getpid()
     with open(tmp, "w") as f:
         json.dump(kept, f, indent=1)
-    os.replace(tmp, path)
+    replace_file(tmp, path)
 
 
 def version_local(folder):
@@ -2243,7 +3218,7 @@ def version_local(folder):
 
 
 def choose_pack(folder, key, value):
-    """Makes `value` the game's `key` (shader_pack, movie_pack) at the end of
+    """Makes `value` the game's `key` (one of PACK_KEYS) at the end of
     a build: in local.ini, or, when the version the build ran for is no
     longer the chosen one, kept with that version until it is chosen
     again."""
@@ -2279,7 +3254,17 @@ class JobLock:
         self.path = os.path.join(d, JOB_LOCK)
         self.f = None
 
-    def acquire(self):
+    def acquire(self, wait=0.0):
+        """Whether the lock is ours now. Tried for `wait` seconds: an engine
+        that asks whether a job runs holds it for a moment."""
+        end = time.monotonic() + wait
+        while not self.take():
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.003)
+        return True
+
+    def take(self):
         try:
             f = open(self.path, "a+b")
         except OSError:
@@ -2317,18 +3302,25 @@ def job_running(folder, version=None):
     if not os.path.isfile(os.path.join(d, JOB_LOCK)):
         return False
     lock = JobLock(d)
-    if lock.acquire():
+    if lock.acquire(0.02):
         lock.release()
         return False
     return True
 
 
 def read_job_file(folder, version=None):
-    try:
-        with open(os.path.join(job_dir(folder, version), JOB_FILE)) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return None
+    path = os.path.join(job_dir(folder, version), JOB_FILE)
+    for attempt in range(50):
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except PermissionError:
+            # Windows: being replaced right now (replace_file); not "no job".
+            if os.name != "nt" or attempt == 49:
+                return None
+            time.sleep(0.02)
+        except (OSError, ValueError):
+            return None
 
 
 def read_job(folder, version=None):
@@ -2336,6 +3328,10 @@ def read_job(folder, version=None):
     running = job_running(folder, version)
     if job is None:
         return {"state": "running"} if running else None
+    if job.get("skipped") and "unsupported" not in job:
+        # From an engine before 1.27, which counted both as skipped.
+        job.update(count_skipped(summary_skipped(
+            os.path.join(job_dir(folder, version), "extract", "summary.txt"))))
     if running:
         job["state"] = "running"
     elif job.get("state") == "running":
@@ -2352,7 +3348,7 @@ def write_job(folder, version=None, **fields):
     tmp = path + ".%d.tmp" % os.getpid()
     with open(tmp, "w") as f:
         json.dump(job, f, indent=1)
-    os.replace(tmp, path)
+    replace_file(tmp, path)
     return job
 
 
@@ -2395,6 +3391,11 @@ def dump_paths(info):
     exefs = os.path.abspath(os.path.expanduser(info["local"].get("exefs") or ""))
     base = os.path.dirname(exefs.rstrip("/\\"))
     return exefs, os.path.join(base, "romfs"), os.path.join(base, "modules")
+
+
+def is_module(name):
+    """A module the runtime saved; ._<name> is macOS' own file beside one."""
+    return name.endswith(".nro") and not name.startswith("._")
 
 
 def file_stamp(path):
@@ -2454,7 +3455,7 @@ def file_sum(path):
         tmp = "%s.%d.tmp" % (cache, os.getpid())
         with open(tmp, "w") as f:
             json.dump(_hashes, f)
-        os.replace(tmp, cache)
+        replace_file(tmp, cache)
     except OSError:
         pass  # only a cache: read again next time
     return digest
@@ -2464,7 +3465,7 @@ def code_stamp(exefs, mdir):
     """What a pack is made from, by content: the dump's code and the modules
     in `mdir`, wherever they are (a moved or extracted copy is the same)."""
     mods = sorted([n, file_sum(os.path.join(mdir, n))]
-                  for n in (os.listdir(mdir) if os.path.isdir(mdir) else []) if n.endswith(".nro"))
+                  for n in (os.listdir(mdir) if os.path.isdir(mdir) else []) if is_module(n))
     return {"main": file_sum(os.path.join(exefs, "main")),
             "npdm": file_sum(os.path.join(exefs, "main.npdm")), "modules": mods}
 
@@ -2480,7 +3481,7 @@ def place_stamp(info):
     dates."""
     exefs, _, mdir = dump_paths(info)
     mods = sorted([n] + (file_stamp(os.path.join(mdir, n)) or [])
-                  for n in (os.listdir(mdir) if os.path.isdir(mdir) else []) if n.endswith(".nro"))
+                  for n in (os.listdir(mdir) if os.path.isdir(mdir) else []) if is_module(n))
     return {"exefs": exefs, "main": file_stamp(os.path.join(exefs, "main")),
             "npdm": file_stamp(os.path.join(exefs, "main.npdm")), "modules": mods}
 
@@ -2523,7 +3524,7 @@ def carry_modules(old, new):
     ndir = os.path.join(os.path.dirname(new), "modules")
     if old == new or odir == ndir or not os.path.isdir(odir):
         return
-    names = sorted(n for n in os.listdir(odir) if n.endswith(".nro"))
+    names = sorted(n for n in os.listdir(odir) if is_module(n))
     missing = [n for n in names if not os.path.exists(os.path.join(ndir, n))]
     if not missing:
         return
@@ -2536,7 +3537,7 @@ def carry_modules(old, new):
         for n in missing:
             part = os.path.join(ndir, n + ".part")
             shutil.copyfile(os.path.join(odir, n), part)
-            os.replace(part, os.path.join(ndir, n))
+            replace_file(part, os.path.join(ndir, n))
     except OSError as e:
         emit("log", level="warn", text="Modules not copied from %s: %s" % (
             odir, e.strerror or e))
@@ -2557,7 +3558,7 @@ def file_hash(path):
 
 def have_modules(info):
     _, _, mdir = dump_paths(info)
-    return os.path.isdir(mdir) and any(n.endswith(".nro") for n in os.listdir(mdir))
+    return os.path.isdir(mdir) and any(is_module(n) for n in os.listdir(mdir))
 
 
 def uam_changed(folder, built):
@@ -2565,7 +3566,7 @@ def uam_changed(folder, built):
     built differently (o2n_shbuild.py uam_reaches). A record from before
     the uam was recorded goes by the work dir's tools.json, which names the
     uam of its last build."""
-    uam = os.path.join(REPO, "external", "bin", "o2n-uam")
+    uam = uam_bin()
     old, old_id = built.get("uam"), built.get("uam_id")
     if not old:
         old, old_id = read_tools_stamp(os.path.join(job_dir(folder), "build"))
@@ -2609,13 +3610,13 @@ def chosen_pack_advice(folder, pack):
     shaders.uam.json (o2n_shbuild.py) names the uam that built it; a pack
     from before that record is checked for shaders a uam before the dFdy fix
     built (o2n_shpack.py old_dfdy_count), once per pack file."""
-    uam = os.path.join(REPO, "external", "bin", "o2n-uam")
+    uam = uam_bin()
     try:
         sb = shbuild_mod()
         old, old_id = sb.read_uam_record(pack)
         if old:
             if os.path.isfile(uam) and sb.uam_reaches(uam, old, old_id):
-                return "The shader compiler changed since this pack was built: build it again."
+                return "The shader compiler has changed"
             return None
         sig = []
         d = os.path.dirname(os.path.abspath(pack))
@@ -2641,54 +3642,50 @@ def chosen_pack_advice(folder, pack):
             os.makedirs(job_dir(folder), exist_ok=True)
             with open(check + ".tmp", "w") as f:
                 json.dump(doc, f)
-            os.replace(check + ".tmp", check)
+            replace_file(check + ".tmp", check)
     except Exception:  # an unreadable pack or a broken checkout: no advice
         return None
     if doc["old_dfdy"]:
         n = doc["old_dfdy"]
-        return ("Built before a shader compiler fix (%d shader%s): build it again." %
+        return ("A shader compiler fix changed %d shader%s" %
                 (n, "" if n == 1 else "s"))
     return None
 
 
 def pack_state(info, folder):
-    """(ok, detail, failed) of the game's shader pack: built by the app from
-    this dump and these modules, or chosen by hand."""
+    """(ok, detail) of the game's shader pack: built by the app from this
+    dump and these modules, or chosen by hand."""
     pack = os.path.expanduser(info["local"].get("shader_pack") or "")
     if not pack:
-        return False, "Not built yet.", 0
+        return False, "Not built yet"
     if not os.path.isfile(pack):
-        return False, ("%s is not there. If it is on another drive, connect it, then "
-                       "Refresh." % pack), 0
+        return False, "%s not found. Connect its drive, then refresh" % pack
     built = ((read_job_file(folder) or {}).get("built")) or {}
     if built.get("pack") and os.path.abspath(built["pack"]) == os.path.abspath(pack):
         if not same_dump(built.get("stamp"), info):
-            return False, ("%s was built from another dump or other modules: build it again." %
-                           pack), 0
+            return False, "%s was built from other game files" % pack
         if old_stamp(built.get("stamp")):
             upgrade_built_stamp(folder, info)
         have = built.get("dlc") or []
         if any(e not in have for e in dlc_built(dlc_scan(info)[1])):
             # A DLC added or changed since the build.
-            return False, "The DLC changed since the last build: build it again.", \
-                int(built.get("failed") or 0)
+            return False, "The DLC has changed"
         if uam_changed(folder, built):
             # A rebuild compiles only the shaders the new uam changes
             # (tools/shaders/uam/changes.json).
-            return False, ("The shader compiler changed since the last build: build it "
-                           "again."), int(built.get("failed") or 0)
-        return True, pack, int(built.get("failed") or 0)
+            return False, "The shader compiler has changed"
+        return True, pack
     advice = chosen_pack_advice(folder, pack)
     if advice:
-        return False, advice, 0
-    return True, pack, 0
+        return False, advice
+    return True, pack
 
 
 # --- what was copied to the card -------------------------------------------
 
 COPIED_NAME = "copied.json"
 COPY_PARTS = ("title", "code", "ini", "pack", "movies", "romfs", "dlc")
-COPY_TITLES = {"title": "Title (NSP)", "code": "Game code", "ini": "Game patches (game.ini)",
+COPY_TITLES = {"title": "Title", "code": "Game code", "ini": "Game patches",
                "pack": "Shader pack", "movies": "Movie pack", "romfs": "Game data",
                "dlc": "DLC"}
 
@@ -2740,7 +3737,26 @@ def save_copied(folder, parts, card, removed_title=True, card_version=True, card
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w") as f:
         json.dump(doc, f, indent=1, sort_keys=True)
-    os.replace(tmp, path)
+    replace_file(tmp, path)
+
+
+def installed_title(done):
+    """How the recorded title went in, when it was installed from this
+    computer (cmd_install): usb or lan; else None."""
+    rec = done.get("title")
+    way = rec.get("installed") if isinstance(rec, dict) else None
+    return way if way in INSTALL_WAYS else None
+
+
+def begin_copied(folder, parts):
+    """Marks `parts` as part way before their copy starts, until write_copied:
+    after a copy that stopped, the card holds neither what was copied before
+    nor what is here."""
+    done = read_copied(folder)
+    for p in parts:
+        if isinstance(done.get(p), dict):
+            done[p]["part_way"] = True
+    save_copied(folder, done, read_copied_doc(folder).get("card"))
 
 
 def write_copied(folder, now, parts, extra=None):
@@ -2750,6 +3766,8 @@ def write_copied(folder, now, parts, extra=None):
     for p in parts:
         if now.get(p) is not None:
             done[p] = dict({"stamp": now[p], "time": t}, **((extra or {}).get(p, {})))
+            if p == "romfs" and isinstance(now[p], list):
+                done.pop("movies", None)  # in the game data now
     save_copied(folder, done, read_copied_doc(folder).get("card"))
 
 
@@ -2788,7 +3806,7 @@ def game_ini_hash(folder):
     copied too: the settings app switches to that one."""
     sd = script("sdftp", "sdftp.py")
     try:
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             _, text = sd.ini_text(profile_dir(folder))
             others = sd.other_version_inis(profile_dir(folder))
     except BaseException:  # a profile it refuses: nothing to compare
@@ -2799,8 +3817,21 @@ def game_ini_hash(folder):
     return h.hexdigest()
 
 
+def profile_choice(sd, folder, key):
+    """The profile's off or on for key, as push reads it; None for a value it
+    refuses (the push says so)."""
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return sd.read_choice(profile_dir(folder), key, ("off", "on"))
+    except SystemExit:
+        return None
+
+
 def copy_now(info, folder):
-    """Each part as push would copy it now; None: nothing to copy."""
+    """Each part as push would copy it now; None: nothing to copy. A title
+    with the game's files is the one part of its game."""
+    if info["packed"]:
+        return {"title": file_stamp(update_path(info) if update_record(info) else nsp_path(info))}
     sd = script("sdftp", "sdftp.py")
     exefs, romfs, _ = dump_paths(info)
     # A dump of another update is not sent: the console would refuse it.
@@ -2830,9 +3861,20 @@ def copy_now(info, folder):
         # Only when it is there, so records made before the table stay equal.
         if os.path.isfile(os.path.join(pdir, sd.GSFOLD_NAME)):
             now["pack"].append(file_stamp(os.path.join(pdir, sd.GSFOLD_NAME)))
-    movies = os.path.expanduser(info["local"].get("movie_pack") or "")
-    if movies and os.path.isfile(movies):
-        now["movies"] = [os.path.abspath(movies), file_stamp(movies)]
+        # The card gets it compressed: one copied before that is copied again.
+        now["pack"].append("compressed")
+    # The converted files go into the game data (sdftp.py push_romfs).
+    packs = []
+    on = profile_choice(sd, folder, "picture_pack") == "on"
+    for key in ("movie_pack",) + (("pictures",) if on else ()):
+        movies = os.path.expanduser(info["local"].get(key) or "")
+        if movies and os.path.isfile(movies):
+            packs += [os.path.abspath(movies), file_stamp(movies)]
+    if sd.placeholders_on(dict(info["local"], shader_placeholders=profile_choice(
+            sd, folder, "shader_placeholders"))):
+        packs.append("placeholders")
+    if packs and now["romfs"]:
+        now["romfs"] = [now["romfs"]] + packs
     now["dlc"] = dlc_copy_stamp(info, folder, have_dump)
     return now
 
@@ -2853,11 +3895,7 @@ def dlc_copy_stamp(info, folder, have_dump):
 
 def title_icon(info):
     """The icon built into the title (pack-game.py's <name>.nsp.json)."""
-    try:
-        with open(nsp_path(info) + ".json") as f:
-            return json.load(f).get("icon")
-    except (OSError, ValueError, AttributeError):
-        return None
+    return (update_record(info) or nsp_record(info) or {}).get("icon")
 
 
 def copied_code_stamp(stamp, modules):
@@ -2881,16 +3919,31 @@ def copy_state(info, folder, now=None):
     now = now if now is not None else copy_now(info, folder)
     done = read_copied(folder)
     modules = script("sdftp", "sdftp.py").MODULES
+    data = now.get("romfs")
+    if isinstance(data, list) and [x.get("stamp") if isinstance(x, dict) else None for x in (
+            done.get("romfs"), done.get("movies"))] == [data[0], data[1:]]:
+        # Copied with the converted files beside the game data (movies.pack),
+        # where the runtime serves the same ones: up to date.
+        now = dict(now, romfs=data[0], movies=data[1:])
     # The console starts another version than the one chosen here (switched
     # in the settings app): the next copy switches it back, so the code and
     # game.ini count as changed (push-ini parks and restores the folders).
     cv = card_version(info, folder)
     switched = cv is not None and info["version"] is not None and cv != info["version"]
     parts = []
-    for pid in COPY_PARTS:
+    big = title_too_big(info, folder) != 0
+    for pid in ("title",) if info["packed"] else COPY_PARTS:
         cur, old = now.get(pid), done.get(pid)
+        installed = old.get("installed") if isinstance(old, dict) and pid == "title" else None
+        if pid == "title" and cur is not None and big and not installed:
+            # Not for the SD card (FAT32): installed from this computer. One
+            # installed from here is copied or changed, as a copy is.
+            parts.append({"id": pid, "title": COPY_TITLES[pid], "status": "pc",
+                          "time": old.get("time") if isinstance(old, dict) else None,
+                          "installed": installed})
+            continue
         if cur is None:
-            if pid == "movies" and isinstance(old, dict):
+            if pid == "movies" and isinstance(old, dict) and not isinstance(data, list):
                 status = "removed"  # copied before, none now: off the card
             elif pid in ("pack", "movies") or (
                     pid == "dlc" and not (isinstance(old, dict) and old.get("stamp"))):
@@ -2899,8 +3952,8 @@ def copy_state(info, folder, now=None):
                 status = "missing"
         elif not isinstance(old, dict):
             status = "never"
-        elif (copied_code_stamp(old.get("stamp"), modules) if pid == "code"
-              else old.get("stamp")) != cur:
+        elif old.get("part_way") or (copied_code_stamp(old.get("stamp"), modules)
+                                     if pid == "code" else old.get("stamp")) != cur:
             status = "changed"
         else:
             status = "copied"
@@ -2908,6 +3961,10 @@ def copy_state(info, folder, now=None):
             status = "changed"
         parts.append({"id": pid, "title": COPY_TITLES[pid], "status": status,
                       "time": old.get("time") if isinstance(old, dict) else None})
+        if pid == "title":
+            # How the title went: usb or lan (cmd_install), None for a copy
+            # to the card's install/.
+            parts[-1]["installed"] = installed
     return parts
 
 
@@ -2918,15 +3975,15 @@ def job_failure_from_log(log, start):
             f.seek(start)
             lines = f.read().decode("utf-8", "replace").splitlines()
     except OSError:
-        return "The build ended at once."
+        return "The build ended at once"
     for line in reversed(lines):
         try:
             o = json.loads(line)
         except ValueError:
             continue
         if o.get("t") == "error":
-            return o.get("text") or "The build ended at once."
-    return (lines[-1] if lines else "") or "The build ended at once."
+            return o.get("text") or "The build ended at once"
+    return (lines[-1] if lines else "") or "The build ended at once"
 
 
 def cmd_shaders(args):
@@ -2938,9 +3995,9 @@ def cmd_shaders(args):
     info = game_info(folder)
     ok, why = dump_check(info)
     if not ok:
-        raise Failure("no_dump", why, "Choose the dump first.")
+        raise Failure("no_dump", why, "Choose the game files first")
     if job_running(folder, job_version(folder)):
-        raise Failure("running", "The shader pack is being built already.")
+        raise Failure("running", "The shader pack is already being built")
     # The job (started below) keeps this dump and its version.
     exefs = info["local"].get("exefs") or ""
     pm = profile_mod()
@@ -2950,21 +4007,21 @@ def cmd_shaders(args):
     os.environ[JOB_DLC_ENV] = json.dumps(job_dlc(info))
     check_output()
     if info["loads_modules"] and not have_modules(info):
-        raise Failure("no_modules", "This game loads code at run time, and some of its shaders "
-                      "are in that code.", "Fetch the modules first (the step above).")
+        raise Failure("no_modules", "Some of this game's shaders are in its modules",
+                      "Fetch the modules first")
     if not os.environ.get("O2N_SHBUILD"):
         checks = {c["id"]: c for c in doctor_checks()}
         missing = [checks[i]["title"] for i in ("shader_tools", "dotnet", "shader_python")
                    if checks[i]["status"] != "ok"]
         if missing:
-            raise Failure("no_tools", "Missing: %s." % ", ".join(missing),
-                          "Set them up under Setup.")
+            raise Failure("no_tools", "Missing: %s" % ", ".join(missing),
+                          "Set them up in Setup")
     d = job_dir(folder)
     os.makedirs(d, exist_ok=True)
     free = free_bytes(d)
     log = os.path.join(d, JOB_LOG)
     if os.path.isfile(log) and os.path.getsize(log) > LOG_KEEP:
-        os.replace(log, log + ".1")
+        replace_file(log, log + ".1")
     start = os.path.getsize(log) if os.path.isfile(log) else 0
     run_id = "%x-%x" % (int(time.time() * 1000), os.getpid())
     argv = [sys.executable, "-I", "-X", "utf8", os.path.abspath(__file__), "--repo", REPO, "job-run",
@@ -2974,8 +4031,10 @@ def cmd_shaders(args):
           "cwd": REPO}
     if os.name == "nt":
         # Its own group, outside the front end's job object: it keeps
-        # running when the app closes.
-        kw["creationflags"] = 0x00000008 | 0x00000200 | 0x01000000
+        # running when the app closes. Its own console without a window
+        # (CREATE_NO_WINDOW), which the compilers it starts share: without
+        # a console (DETACHED_PROCESS) each of them would open a window.
+        kw["creationflags"] = 0x08000000 | 0x00000200 | 0x01000000
     else:
         kw["start_new_session"] = True
     try:
@@ -2994,29 +4053,32 @@ def cmd_shaders(args):
     while (read_job_file(folder) or {}).get("id") != run_id:
         if p.poll() is not None:
             raise Failure("job_failed", redact(job_failure_from_log(log, start)),
-                          "The Activity page has its output.")
+                          "See Activity for details")
         if time.time() > deadline:
-            raise Failure("job_failed", "The build did not start within 30 s.")
+            raise Failure("job_failed", "The build did not start")
         time.sleep(0.1)
     mem = total_memory()
     return {"started": True, "dir": d, "free": free,
             "low_space": free is not None and free < WORK_FREE,
-            "low_memory": bool(mem) and mem < 16 << 30}
+            "low_memory": bool(mem) and mem < LOW_MEMORY}
 
 
 PROGRESS = [
     (re.compile(r"o2n_shextract: (\d+)/(\d+) files"), "extract", "files",
-     "Part 1 of 3, finding the shaders"),
+     "Part 1 of 4, finding the shaders"),
     (re.compile(r"o2n_shbuild: translated (\d+) of (\d+)(?:, about (\d+) s left)?"), "translate",
-     "shaders", "Part 2 of 3, translating"),
+     "shaders", "Part 2 of 4, translating"),
     (re.compile(r"o2n_shbuild: compiled (\d+) of (\d+)(?:, about (\d+) s left)?"), "compile",
-     "sources", "Part 3 of 3, compiling"),
+     "sources", "Part 3 of 4, compiling"),
     # o2n_shbuild's second version of each shader (without one translator step)
     (re.compile(r"o2n_shbuild: second version: translated (\d+) of (\d+)(?:, about (\d+) s left)?"),
-     "translate", "shaders", "Part 3 of 3, second version: translating"),
+     "translate", "shaders", "Part 3 of 4, second version: translating"),
     (re.compile(r"o2n_shbuild: second version: compiled (\d+) of (\d+)(?:, about (\d+) s left)?"),
-     "compile", "sources", "Part 3 of 3, second version: compiling"),
+     "compile", "sources", "Part 3 of 4, second version: compiling"),
+    (re.compile(r"o2n_shpack: packed (\d+) of (\d+)"), "pack", "shaders",
+     "Part 4 of 4, writing the pack"),
 ]
+SHADERS_FAILED = 3  # o2n_shbuild.py: some shaders did not build
 
 
 def time_left_text(secs, this_part=False):
@@ -3034,12 +4096,15 @@ def time_left_text(secs, this_part=False):
     return t + " left" + (" in this part" if this_part else "")
 
 
-def run_tool(folder, step, argv):
+def run_tool(folder, step, argv, fine=(0,)):
+    """Runs a tool of the build, its progress and log lines passed on; its
+    exit status, a Failure for one that is not in fine."""
     write_job(folder, step=step)
     emit("log", level="info", text=redact("%s: %s" % (step, " ".join(
         os.path.basename(a) if os.path.isabs(a) and a.endswith(".py") else a for a in argv))))
     p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace", cwd=REPO)
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                         cwd=REPO)
     last = ""
     for line in p.stdout:
         line = line.rstrip()
@@ -3065,9 +4130,10 @@ def run_tool(folder, step, argv):
         else:
             emit("log", level="info", text=redact(line))
     rc = p.wait()
-    if rc != 0:
+    if rc not in fine:
         raise Failure("tool_failed", redact("%s stopped (exit %d): %s" % (step, rc, last)),
-                      "The Activity page has its output.")
+                      "See Activity for details")
+    return rc
 
 
 def summary_skipped(path):
@@ -3087,6 +4153,14 @@ def summary_skipped(path):
     except OSError:
         pass
     return out
+
+
+def count_skipped(rows):
+    """summary_skipped's rows as the job's counts: the shaders that could not
+    be read, and those of a stage the Switch 1's GPU does not have (task,
+    mesh, ray tracing)."""
+    none = sum(n for n, why in rows if re.match(r"stage (ts|ms|rt)\b", why))
+    return {"skipped": sum(n for n, _ in rows) - none, "unsupported": none}
 
 
 def build_options():
@@ -3119,14 +4193,14 @@ def cmd_job_run(args):
     d = job_dir(folder)
     os.makedirs(d, exist_ok=True)
     lock = JobLock(d)
-    if not lock.acquire():
-        raise Failure("running", "The shader pack is being built already.")
+    if not lock.acquire(1.0):
+        raise Failure("running", "The shader pack is already being built")
     try:
         log = os.path.join(d, JOB_LOG)
         write_job(folder, id=run_id, kind="shaders", state="running", pid=os.getpid(),
                   started=time.time(), ended=None,
                   log_from=os.path.getsize(log) if os.path.isfile(log) else 0,
-                  step="start", error="", fix=None, failed=None, skipped=0, pack="")
+                  step="start", error="", fix=None, failed=None, skipped=0, unsupported=0, pack="")
         info = game_info(folder)
         if os.environ.get(JOB_DUMP_ENV):
             info["local"]["exefs"] = os.environ[JOB_DUMP_ENV]
@@ -3166,50 +4240,50 @@ def cmd_job_run(args):
             # A record of the dump's place: by content from now on.
             with open(stamp_file + ".tmp", "w") as f:
                 json.dump(want, f)
-            os.replace(stamp_file + ".tmp", stamp_file)
+            replace_file(stamp_file + ".tmp", stamp_file)
         if kept:
             emit("log", level="info", text="extract: kept (the dump%s and the extractor are "
                  "the same as last time)" % (", its DLC" if dlc else ""))
         else:
             if os.path.isfile(stamp_file):
                 os.unlink(stamp_file)
-            run_tool(folder, "extract", [vpy, "-I", extract] +
+            run_tool(folder, "extract", [vpy, "-I", "-X", "utf8", extract] +
                      [x for i, r, _e in dlc for x in ("--romfs", "dlc%d=%s" % (i, r))] +
                      [exefs, romfs, extract_dir])
             with open(stamp_file + ".tmp", "w") as f:
                 json.dump(want, f)
-            os.replace(stamp_file + ".tmp", stamp_file)
+            replace_file(stamp_file + ".tmp", stamp_file)
         skipped = summary_skipped(os.path.join(extract_dir, "summary.txt"))
         for n, why in skipped:
             emit("log", level="warn", text="extract skipped %d: %s" % (n, why))
-        write_job(folder, skipped=sum(n for n, _ in skipped))
+        write_job(folder, **count_skipped(skipped))
         try:
             with open(os.path.join(extract_dir, "shaders.tsv")) as f:
                 found = sum(1 for _ in f) - 1  # the header line
         except OSError:
             found = 0
         if found <= 0:
-            raise Failure("no_shaders", "The extractor found no shaders in the dump.",
-                          "It does not read this game's shader files yet.")
-        run_tool(folder, "build", [sys.executable, "-I", build, "--profile",
-                                   profile_dir(folder), "--pack", pack] + build_options() +
-                 [extract_dir, build_dir])
-        failed = 0
-        try:
+            raise Failure("no_shaders", "No shaders found in the game files",
+                          "This game's shader files are not supported yet")
+        # A pack with a shader missing is none: the game would lack what
+        # that shader draws.
+        rc = run_tool(folder, "build", [sys.executable, "-I", "-X", "utf8", build, "--profile",
+                                        profile_dir(folder), "--whole", "--pack", pack] +
+                      build_options() + [extract_dir, build_dir], (0, SHADERS_FAILED))
+        if rc == SHADERS_FAILED:
             with open(os.path.join(build_dir, "failed.txt")) as f:
                 failed = sum(1 for l in f if l.strip())
-        except OSError:
-            pass
+            raise Failure("shaders_failed", "%d shader%s failed" % (failed, "" if failed == 1 else "s"),
+                          "Press Continue to try again")
         choose_pack(folder, "shader_pack", pack)
         ended = time.time()
-        built = {"pack": pack, "stamp": stamp, "failed": failed, "ended": ended}
+        built = {"pack": pack, "stamp": stamp, "ended": ended}
         if dlc:
             built["dlc"] = [e for _i, _r, e in dlc]
         uam, uam_id = read_tools_stamp(build_dir)  # the uam that built it
         built.update({k: v for k, v in (("uam", uam), ("uam_id", uam_id)) if v})
-        write_job(folder, state="done", step="done", failed=failed, pack=pack, ended=ended,
-                  built=built)
-        return {"pack": pack, "failed": failed}
+        write_job(folder, state="done", step="done", pack=pack, ended=ended, built=built)
+        return {"pack": pack}
     except Failure as e:
         write_job(folder, state="failed", error=e.text, fix=e.fix or None, ended=time.time())
         raise
@@ -3238,7 +4312,7 @@ def cmd_job_watch(args):
     pin_version(folder, job_version(folder))
     job = read_job(folder)
     if not job:
-        raise Failure("no_job", "No shader pack has been built here yet.")
+        raise Failure("no_job", "No shader pack built yet")
     log = os.path.join(job_dir(folder), JOB_LOG)
     pos = job.get("log_from", 0)
     buf = b""
@@ -3269,10 +4343,10 @@ def cmd_job_watch(args):
     job = read_job(folder)
     if job.get("state") == "failed":
         raise Failure("job_failed", job.get("error") or "The build stopped.",
-                      job.get("fix") or "The Activity page has its output.")
+                      job.get("fix") or "See Activity for details")
     if job.get("state") == "stopped":
-        raise Failure("job_stopped", "The build was stopped before it ended.",
-                      "Build again: it continues where it stopped.")
+        raise Failure("job_stopped", "The build was stopped",
+                      "Build again to continue")
     return {"job": job}
 
 
@@ -3313,7 +4387,7 @@ def cmd_job_stop(args):
     while job_running(folder) and time.time() < deadline:
         time.sleep(0.2)
     if job_running(folder):
-        raise Failure("stop_failed", "The build did not stop.")
+        raise Failure("stop_failed", "The build did not stop")
     write_job(folder, state="stopped", ended=time.time())
     return {"stopped": True}
 
@@ -3347,24 +4421,49 @@ def open_card(via):
     sd.REPO = REPO  # build/ and games/ of the checkout read (--repo)
     oc = sd.o2n_card
     oc.Progress = CardProgress
+    # The SHA-256s of the game's files for the lists: one cache with the
+    # packed title's build (O2N_WORK is the work folder there).
+    oc.CACHE_DIR = work_root()
     via = via or os.environ.get("O2N_VIA")
+    if (via or "").strip() == NO_FOLDER:
+        raise Failure("no_card", "No SD card folder is chosen", fix_for("console_folder"))
     try:
         return sd, oc.open_card(via)
     except oc.CardError as e:
         # What helps depends on the way: FTP, USB or a card folder.
         way = (via or "ftp").strip()
-        raise Failure("no_card", redact(str(e)),
+        raise Failure("no_card", redact(str(e)), e.fix or
                       fix_for("console" if way == "ftp" else
                               "console_usb" if way == "usb" else "console_folder"))
 
 
+def card_failure(sd, card, e):
+    """An error during a copy that o2n_card has no words for: a file here or
+    on the card (full, pulled out), the FTP app's answer, a lost connection."""
+    import traceback
+    emit("log", level="warn", text=redact(traceback.format_exc(limit=4)))
+    if isinstance(e, sd.FtpError):
+        return Failure("card_error", redact("The FTP app on the console answered: %s" % e))
+    if isinstance(e, OSError) and (e.filename or not isinstance(card, sd.o2n_card.FtpCard)):
+        return Failure("card_error", redact("%s: %s" % (e.filename or card.label,
+                                                        e.strerror or e)))
+    return Failure("card_error", "The connection to the console was lost",
+                   "Check the FTP app on the console, then try again")
+
+
 def with_card(via, fn):
+    """fn(sd, card) with the card open; the file lists of what it changed
+    are written when it went well (a step that stopped leaves them out)."""
     sd, card = open_card(via)
     try:
         with scripts_output():
-            return fn(sd, card)
+            res = fn(sd, card)
+            card.finish_lists()
+            return res
     except sd.o2n_card.CardError as e:
-        raise Failure("card_error", redact(str(e)))
+        raise Failure("card_error", redact(str(e)), e.fix)
+    except (OSError, EOFError, sd.FtpError) as e:
+        raise card_failure(sd, card, e)
     finally:
         try:
             card.close()
@@ -3449,7 +4548,10 @@ def reconcile_copied(sd, card, on_card, folders=None):
                 if v is not None and not version_holds(sd, card, prof["folder"], v,
                                                        ("game.ini",)):
                     have.discard("ini")
-        gone = [p for p in COPY_PARTS if p in done and p not in have]
+        # A title installed from this computer (cmd_install) never was in
+        # install/: the card does not tell whether it is still installed.
+        gone = [p for p in COPY_PARTS if p in done and p not in have and
+                not (p == "title" and installed_title(done))]
         if gone:
             drop_copied(folder, gone)
             out[folder] = gone
@@ -3458,7 +4560,9 @@ def reconcile_copied(sd, card, on_card, folders=None):
             {"parked": [], "dlc": []}
         if prof["folder"] in on_card:
             try:
-                got = follow_dlc(sd, card, folder, prof["folder"], game_info(folder))
+                info = game_info(folder)
+                # A packed title carries its DLC: the card's are not its own.
+                got = {} if info["packed"] else follow_dlc(sd, card, folder, prof["folder"], info)
             except Failure:
                 got = {}
             # A DLC removed on the console (neither <id> nor <id>.off left)
@@ -3564,6 +4668,8 @@ def copied_version(sd, part, pid):
         v = next((e[1] for e in stamp if isinstance(e, list) and len(e) == 2 and
                   e[0] == "version"), None)
         return v if isinstance(v, int) else None
+    if pid == "romfs" and isinstance(stamp, list) and stamp:
+        stamp = stamp[0]  # the folder, then the converted files' packs
     if pid == "romfs" and isinstance(stamp, str):
         return sd.o2n_profile.dump_version(os.path.join(os.path.dirname(stamp), "exefs"))
     return None
@@ -3628,17 +4734,20 @@ def posixpath_base(p):
     return p.rstrip("/").rsplit("/", 1)[-1]
 
 
+PACKED_MARK = "packed.ini"  # in a game's card folder, from its packed title
+PACKED_DLC_OFF = "dlc-off.ini"  # beside it: the title's DLC turned off on the console
+
 PUSH = {
     "game": "cmd_push_game", "ini": "cmd_push_ini", "nsp": "cmd_push_nsp",
-    "fix": "cmd_push_fix", "movies": "cmd_push_movies", "romfs": "cmd_push_romfs",
+    "fix": "cmd_push_fix", "romfs": "cmd_push_romfs",
     "pack": "cmd_push_pack", "code": "cmd_push_code", "dlc": "cmd_push_dlc",
 }
 
 
 # The parts each push copies (recorded in copied.json); fix alone records
 # nothing, since the pack's record holds the pack and its fix pack together.
-PUSH_RECORDS = {"game": ("title", "code", "ini", "pack", "movies"), "nsp": ("title",),
-                "ini": ("ini",), "movies": ("movies",), "romfs": ("romfs",), "fix": (),
+PUSH_RECORDS = {"game": ("title", "code", "ini", "pack"), "nsp": ("title",),
+                "ini": ("ini",), "romfs": ("romfs",), "fix": (),
                 "pack": ("pack",), "code": ("code",), "dlc": ("dlc",)}
 
 
@@ -3651,22 +4760,25 @@ def changed_pushes(parts):
     # Each part on its own: a new pack needs no new title on the console,
     # and goes while the title is not built.
     todo = [push for pid, push in (("code", "code"), ("title", "nsp"), ("ini", "ini"),
-                                   ("pack", "pack"), ("movies", "movies"), ("romfs", "romfs"),
-                                   ("dlc", "dlc"))
+                                   ("pack", "pack"), ("romfs", "romfs"), ("dlc", "dlc"))
             if st.get(pid) in stale]
+    if st.get("ini") == "missing":
+        # The scripts refuse the profile (game_ini_hash): its push says why.
+        todo.insert(0, "ini")
     if st.get("movies") == "removed":
         todo.append("unmovies")
     if not todo and st.get("title") == "missing":
-        raise Failure("no_nsp", "The title is not built yet.", "Build the title first.")
+        raise Failure("no_nsp", "The title is not built", "Build the title first")
     return todo
 
 
 def remove_movies(sd, card, d, folder):
-    """Takes the movie pack off the card (none is chosen any more) and out
-    of the copy record."""
-    path = "%s/games/%s/%s" % (sd.ROOT, read_keys(d)[0].get("folder", folder), sd.MOVIES_NAME)
-    if card.exists(path):
-        card.remove(path)
+    """Takes the movie pack and the pictures off the card (none is chosen
+    any more) and out of the copy record."""
+    for name in (sd.MOVIES_NAME, sd.PICTURES_NAME):
+        path = "%s/games/%s/%s" % (sd.ROOT, read_keys(d)[0].get("folder", folder), name)
+        if card.exists(path):
+            card.remove(path)
     done = read_copied(folder)
     done.pop("movies", None)
     save_copied(folder, done, read_copied_doc(folder).get("card"))
@@ -3686,7 +4798,7 @@ REMOVE_TITLES = (("romfs", "Game data"), ("other", "Other versions"), ("dlc", "D
                  ("code", "Game code"),
                  ("pack", "Shader pack"),
                  ("fix", "Shader fix pack"), ("movies", "Movie pack"), ("logs", "Logs"),
-                 ("settings", "Settings"), ("title", "Title (NSP)"))
+                 ("settings", "Settings"), ("title", "Title"))
 
 
 def remove_card_rows(info, folder):
@@ -3733,6 +4845,8 @@ def drop_copied(folder, parts, keep_title=True):
         title = title if keep_title else None
         for p in parts:
             done.pop(p, None)
+        if not keep_title:
+            done.pop(MODULE_DUMP, None)  # the same title ID, uninstalled
         save_copied(folder, done, read_copied_doc(folder).get("card"),
                     title if isinstance(title, dict) or title is None else True)
 
@@ -3779,6 +4893,10 @@ def cmd_remove(args, via):
             records = [r for p in parts if p in REMOVE_RECORDS for r in REMOVE_RECORDS[p]]
             if "code" in parts and sd.o2n_profile.versions(d):
                 records.append("ini")
+            if "all" not in parts and installed_title(read_copied(folder)):
+                # Installed from this computer: the title file in install/
+                # is not what was installed.
+                records = [r for r in records if r != "title"]
             drop_copied(folder, records, keep_title="all" not in parts)
             drop_copied_dlc(folder, [i for k, i in (sd.rm_item(p) or ("", "") for p in parts)
                                      if k == "dlc"])
@@ -3804,7 +4922,7 @@ def cmd_remove(args, via):
 # Parts on this computer: only what the app made. Never the dump, its
 # modules or the game's profile.
 LOCAL_PARTS = ("nsp", "pack", "work", "movies")
-LOCAL_TITLES = {"nsp": "Title (NSP)", "pack": "Shader pack", "work": "Shader work files",
+LOCAL_TITLES = {"nsp": "Title", "pack": "Shader pack", "work": "Work files",
                 "movies": "Movie pack"}
 PACK_FILES = (["shaders.pack"] + ["shaders.%d.pack" % k for k in range(1, 8)] +
               ["shaders.fix.pack", "shaders.sbuf", "shaders.gsfold", "shaders.uam.json"])
@@ -3824,10 +4942,26 @@ def game_versions(folder):
     return profile_mod().versions(os.path.join(games_dir(), folder)) or [None]
 
 
+def title_work(info):
+    """pack-game.py's work folders beside the title and the module dump NSP."""
+    return [os.path.join(os.path.dirname(nsp), "work-" + info["folder"] + end)
+            for nsp, end in ((nsp_path(info), ""), (module_dump_path(info), "-dump"),
+                             (update_path(info), "-update"))]
+
+
+def title_files(info):
+    """What builds of the title, its update and the module dump NSP leave."""
+    out = []
+    for nsp in (nsp_path(info), update_path(info), module_dump_path(info)):
+        out += [nsp, nsp + ".json"]
+    return out + [nsp_path(info) + script("pack_game", "pack-game.py").BASE_EXT]
+
+
 def local_targets(folder, info, parts):
     """[(part, path)] of the app's files for these parts that exist. Each
     path is checked to lie in the app's folders for the game (the title:
-    the title file and its .json), and outside the dump."""
+    the title file, the module dump NSP, their .json and work folders), and
+    outside the dump."""
     out = []
 
     def add(part, path):
@@ -3836,9 +4970,8 @@ def local_targets(folder, info, parts):
 
     versions = game_versions(folder)
     if "nsp" in parts:
-        nsp = nsp_path(info)
-        add("nsp", nsp)
-        add("nsp", nsp + ".json")
+        for path in title_files(info):
+            add("nsp", path)
     if "pack" in parts:
         for v in versions:
             built = ((read_job_file(folder, v) or {}).get("built") or {}).get("pack")
@@ -3870,16 +5003,26 @@ def local_targets(folder, info, parts):
                     add("work", os.path.join(jd, n))
             # The check of a pack chosen by hand, made again when needed.
             add("work", os.path.join(jd, PACK_CHECK_NAME))
+        # The game data and DLC packed for a copy or a title, and what a
+        # title build that was killed left (pack-game.py).
+        add("work", os.path.join(work_root(), folder, script("sdftp", "sdftp.py").PACKED_WORK))
+        for name in ("title", "dump"):
+            path = os.path.join(work_root(), folder, name)
+            if not script("pack_game", "pack-game.py").not_a_builds(path):
+                add("work", path)
+        for d in title_work(info):
+            add("work", d)
     if "movies" in parts:
         for v in versions:
             add("movies", os.path.join(job_dir(folder, v), "movies"))
             p = profile_mod().pack_path(folder, v)
             if p:
-                m = os.path.join(os.path.dirname(p), "movies.pack")
-                add("movies", m)
-                add("movies", m + ".json")
+                for name in ("movies.pack", "pictures.pack"):
+                    m = os.path.join(os.path.dirname(p), name)
+                    add("movies", m)
+                    add("movies", m + ".json")
     allowed = app_folders(folder)
-    nsp = os.path.realpath(nsp_path(info))
+    titles = [os.path.realpath(p) for p in title_files(info) + title_work(info)]
     # dump_paths gives the current folder when no dump is chosen.
     dump = [os.path.realpath(p) for p in dump_paths(info)] \
         if info["local"].get("exefs") else []
@@ -3887,10 +5030,10 @@ def local_targets(folder, info, parts):
         real = os.path.realpath(os.path.dirname(path))
         real = os.path.join(real, os.path.basename(path))
         inside = any(real.startswith(a + os.sep) for a in allowed) or \
-            (part == "nsp" and real in (nsp, nsp + ".json"))
+            (part in ("nsp", "work") and real in titles)
         if not inside or any(real == x or real.startswith(x + os.sep) or
                              x.startswith(real + os.sep) for x in dump):
-            raise Failure("not_ours", "%s is not a file the app made for this game." % path)
+            raise Failure("not_ours", "%s is not a file the app made for this game" % path)
     return out
 
 
@@ -3907,10 +5050,36 @@ def local_remove_state(folder, info):
 
 def remove_local_path(path):
     """A file, a link (never followed) or a folder."""
-    if os.path.isdir(path) and not os.path.islink(path):
-        shutil.rmtree(path)
-    else:
-        os.remove(path)
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+    except OSError as e:
+        raise Failure("not_removed", "Cannot delete %s (%s)" % (e.filename or path,
+                                                               e.strerror or e),
+                      "Close the program that uses it, then try again")
+
+
+def forget_packs(folder, paths):
+    """A pack or movie pack chosen that was deleted with these paths is chosen
+    no more. Its copy stays on the card: off the record, or the next copy
+    would take the movie pack off the card (copy_state "removed") or send the
+    game data again without the converted files."""
+    for key, record in (("shader_pack", "pack"), ("movie_pack", "movies"),
+                        ("pictures", "movies")):
+        chosen = version_local(folder).get(key) or ""
+        c = os.path.abspath(os.path.expanduser(chosen)) if chosen else ""
+        if c and not os.path.exists(c) and \
+                any(c == p or c.startswith(p + os.sep) for p in map(os.path.abspath, paths)):
+            choose_pack(folder, key, "")
+            drop_copied(folder, [record])
+            done = read_copied(folder)
+            data = done.get("romfs")
+            if record == "movies" and isinstance(data, dict) and \
+                    isinstance(data.get("stamp"), list):
+                data["stamp"] = data["stamp"][0]
+                save_copied(folder, done, read_copied_doc(folder).get("card"))
 
 
 def cmd_remove_local(args):
@@ -3930,14 +5099,17 @@ def cmd_remove_local(args):
     info = game_info(folder)
     if any(p in parts for p in ("pack", "work", "movies")) and \
             any(job_running(folder, v) for v in game_versions(folder)):
-        raise Failure("job_running", "A build of this game is running.", "Stop it first.")
+        raise Failure("job_running", "A build of this game is running", "Stop it first")
     targets = local_targets(folder, info, parts)
     if dry:
         return {"would": [{"part": p, "path": path} for p, path in targets], "game": folder}
     gone = []
-    for part, path in targets:
-        remove_local_path(path)
-        gone.append({"part": part, "path": path})
+    try:
+        for part, path in targets:
+            remove_local_path(path)
+            gone.append({"part": part, "path": path})
+    finally:
+        forget_packs(folder, [path for _, path in targets])
     if "work" in parts:
         # Nothing left to continue: the job keeps only what it built.
         for v in game_versions(folder):
@@ -3948,39 +5120,97 @@ def cmd_remove_local(args):
             if job.get("built"):
                 with open(path + ".tmp", "w") as f:
                     json.dump({"built": job["built"]}, f, indent=1)
-                os.replace(path + ".tmp", path)
+                replace_file(path + ".tmp", path)
             else:
                 os.remove(path)
-    # A pack or movie pack chosen from what went is chosen no more. Its copy
-    # stays on the card: off the record, or the next copy would take the
-    # movie pack off the card (copy_state "removed").
-    removed = [os.path.abspath(x["path"]) for x in gone]
-    for key, record in (("shader_pack", "pack"), ("movie_pack", "movies")):
-        chosen = version_local(folder).get(key) or ""
-        c = os.path.abspath(os.path.expanduser(chosen)) if chosen else ""
-        if c and any(c == r or c.startswith(r + os.sep) for r in removed):
-            choose_pack(folder, key, "")
-            drop_copied(folder, [record])
     return {"removed": gone, "game": folder}
 
 
+def module_dump_pushes(info, folder):
+    """A game's first run with a title of the runtime only: what changed of
+    the game but its title, then the module dump NSP in the title's place."""
+    try:
+        todo = changed_pushes(copy_state(info, folder))
+    except Failure:
+        todo = []  # nothing else to copy, no title built: the dump NSP alone
+    return [p for p in todo if p != "nsp"] + ["dump-nsp"]
+
+
+# The dump's parts each push takes (check_record).
+PUSH_PARTS = {"game": "exefs", "code": "exefs", "romfs": "romfs", "dlc": "dlc"}
+
+
+def push_check(info, todo, anyway, checked):
+    """Checks the dump's parts the pushes in todo take, but those in
+    checked, against the profile's record: the parts checked now."""
+    kinds = sorted({PUSH_PARTS[p] for p in todo if p in PUSH_PARTS} - set(checked))
+    if kinds:
+        check_record(info, kinds, anyway)
+    return set(checked) | set(kinds)
+
+
 def cmd_push(args, via):
-    if len(args) != 2 or (args[1] not in PUSH and args[1] != "changed"):
-        raise Failure("usage", "usage: push <folder> <%s|changed>" % "|".join(PUSH))
+    anyway = ANYWAY in args
+    args = [a for a in args if a != ANYWAY]
+    if len(args) != 2 or (args[1] not in PUSH and args[1] not in ("changed", "module-dump")):
+        raise Failure("usage", "usage: push <folder> <%s|changed|module-dump> [%s]" % (
+            "|".join(PUSH), ANYWAY))
     folder = args[0]
     d = profile_dir(folder)
-    info = game_info(folder)
+
+    def read_info():
+        # A module dump NSP of the runtime only: the game's files go to the
+        # card as for such a title, whatever the title itself holds.
+        i = game_info(folder)
+        return dict(i, packed=False) if args[1] == "module-dump" else i
+    info = read_info()
+    packed = info["packed"]
     before = read_copied(folder)
     # The title copied before its file was removed on the card.
     removed_title = read_copied_doc(folder).get("removed_title")
-    todo = changed_pushes(copy_state(info, folder)) if args[1] == "changed" else [args[1]]
-    if args[1] == "game" and any(p["id"] == "movies" and p["status"] == "removed"
-                                 for p in copy_state(info, folder)):
+    if args[1] == "module-dump":
+        # The first run of a game that loads modules, from its module dump
+        # NSP (one with the game's files is installed, not copied).
+        if info["module_dump_packed"]:
+            raise Failure("packed", "A module dump with the game files is installed, not copied",
+                          "Install it over USB or LAN")
+        if not modules_first(info):
+            raise Failure("no_module_dump", "This game needs no module dump", "Copy the game")
+        ok, why = dump_check(info)
+        if not ok:
+            raise Failure("no_dump", why, "Choose the game files first")
+        if not dump_nsp_state(info, ok, folder)["done"]:
+            raise Failure("no_nsp", "The module dump is missing or outdated",
+                          "Build the module dump first")
+    if args[1] == "module-dump":
+        todo = module_dump_pushes(info, folder)
+    elif args[1] == "changed":
+        todo = changed_pushes(copy_state(info, folder))
+    else:
+        todo = [args[1]]
+    if packed:
+        # The title carries the rest: the game goes as its title alone.
+        todo = ["nsp" if p == "game" else p for p in todo if p in ("game", "nsp")]
+        if args[1] not in ("changed", "game", "nsp"):
+            emit("log", level="info", text="The title carries this game's files: nothing to "
+                                           "copy for %s." % args[1])
+        size = title_too_big(info, folder)
+        if "nsp" in todo and size:
+            raise Failure("nsp_too_big",
+                          "The title is %s, too large for the SD card (4 GiB)" % size_text(size),
+                          "Install %s over USB or LAN" % nsp_path(info))
+    if args[1] == "game" and not packed and any(
+            p["id"] == "movies" and p["status"] == "removed" for p in copy_state(info, folder)):
         todo.append("unmovies")
     if any(p in ("game", "code", "romfs", "dlc") for p in todo):
         refuse_wrong_dump(info)
+    checked = push_check(info, todo, anyway, ())
 
     sent = []
+    # Frame generation's network (opt-in), made before the card is opened: a
+    # conversion takes a while. A title with the game's files holds its own.
+    fg_pack_file = fg_for_game("This copy") if info["frame_generation"] and not (
+        info["packed"] or args[1] == "module-dump") else None
 
     def fn(sd, card):
         nonlocal todo, before, removed_title, info
@@ -3993,15 +5223,21 @@ def cmd_push(args, via):
             removed_title = None
             if args[1] == "changed":
                 todo = changed_pushes(copy_state(info, folder))
+            elif args[1] == "module-dump":
+                todo = module_dump_pushes(info, folder)
         elif any(reconcile_copied(sd, card, card.list(sd.ROOT + "/games"), [folder])):
             # Parts removed on the console go again; DLC turned on or off
             # there are taken over, and another version started there is
             # switched back.
-            info = game_info(folder)
-            if args[1] == "changed":
-                todo = changed_pushes(copy_state(info, folder))
-                if any(p in ("code", "romfs", "dlc") for p in todo):
-                    refuse_wrong_dump(info)
+            info = read_info()
+            if args[1] in ("changed", "module-dump"):
+                todo = (changed_pushes(copy_state(info, folder)) if args[1] == "changed"
+                        else module_dump_pushes(info, folder))
+        # Parts that go now as well (to another card, or removed on the
+        # console): their dump checked too.
+        if any(p in ("game", "code", "romfs", "dlc") for p in todo):
+            refuse_wrong_dump(info)
+        push_check(info, todo, anyway, checked)
         # The parked versions and DLC change with the copy: until it has
         # ended, Remove offers them whole (a copy stopped half way).
         set_card_items(folder, None)
@@ -4016,33 +5252,77 @@ def cmd_push(args, via):
             if push == "unmovies":
                 remove_movies(sd, card, d, folder)
                 continue
+            if push == "dump-nsp":
+                # In the title's place on the card: the title replaces it
+                # later, and nothing is left over.
+                path = module_dump_path(info)
+                stamp = file_stamp(path)
+                card.put(path, "%s/install/%s.nsp" % (
+                    sd.ROOT, sd.o2n_profile.title_name(info["name"], game)), full=True)
+                record_module_dump(folder, info, "copy", stamp)
+                continue
             # What is here before the copy: a file that changes while it
             # goes (a build ending) then shows as changed since the copy.
             now = copy_now(info, folder)
-            icon = title_icon(info)
-            getattr(sd, PUSH[push])(card, [d])
-            write_copied(folder, now, PUSH_RECORDS[push], {"title": {"icon": icon}})
+            title = title_sent(info)
+            files = titles_to_send(info, folder) if push == "nsp" else []
+            begin_copied(folder, PUSH_RECORDS[push])
+            if files:
+                sd.push_titles(card, files, sd.o2n_profile.title_name(info["name"], game))
+            else:
+                getattr(sd, PUSH[push])(card, [d])
+            # Each part's lists as it ends: a later part that stops leaves
+            # only its own folders without one.
+            card.finish_lists()
+            write_copied(folder, now, PUSH_RECORDS[push], {"title": title})
         if info["several_versions"]:
             # The copy parks and restores version folders.
             set_card_version(folder, card_active_version(sd, card, game))
         set_card_items(folder, sd.rm_items(card, game))
         # The settings app goes with every copy (push-game sends it itself):
         # it shows only the rows its own code knows, so one older than the
-        # runtime hides new ones. The same file is left alone.
-        if "game" not in todo:
+        # runtime hides new ones. The same file is left alone. A title with
+        # the game's files installs its own.
+        if "game" not in todo and not packed:
             sd.push_settings_app(card)
+        if not packed:
+            # A packed title's mark (pack-game.py PACKED_NAME): the settings
+            # apps would take the game's files for being in its title.
+            for name in (PACKED_MARK, PACKED_DLC_OFF):
+                mark = "%s/games/%s/%s" % (sd.ROOT, game, name)
+                if card.size(mark) is not None and card.remove(mark):
+                    emit("log", level="info", text="Removed %s: the game's files are on the SD "
+                                                   "card now, not in its title." % mark)
+        if fg_pack_file and fg_pack_file != "failed":
+            sd.cmd_push_fg_pack(card, [fg_pack_file])
         return None
     with_card(via, fn)
     # A title that was sent is installed again on the console, unless it is
     # the one copied before (its file removed on the console since).
     title = any("/install/" in p for p in sent)
+    # Of the same title ID: the module dump NSP installed for the game's
+    # first run (title_before).
+    dump_rec = before.get(MODULE_DUMP) if isinstance(before.get(MODULE_DUMP), dict) else None
     old = before.get("title") if isinstance(before.get("title"), dict) else \
-        removed_title if isinstance(removed_title, dict) else None
-    same = old is not None and old.get("stamp") == copy_now(info, folder).get("title")
+        removed_title if isinstance(removed_title, dict) else dump_rec
+    if args[1] == "module-dump":
+        same = dump_rec is not None and \
+            dump_rec.get("stamp") == file_stamp(module_dump_path(info))
+    else:
+        same = old is not None and old.get("stamp") == copy_now(info, folder).get("title")
+        if title:
+            forget_module_dump(folder)
     left = [p["id"] for p in copy_state(info, folder) if p["status"] == "missing"]
     return {"pushed": todo, "game": folder, "missing": left, "reinstall": title and not same,
+            "module_dump": args[1] == "module-dump",
             "settings_app": any(p.rstrip("/").split("/")[-1].startswith("Ounce2NX.nro")
                                 for p in sent),
+            # Frame generation's network: None (no Lossless.dll chosen),
+            # "failed" (not made), "copied", "same" (the card had it).
+            "network_pack": None if fg_pack_file is None else "failed"
+            if fg_pack_file == "failed" else "copied"
+            if any(p.rstrip("/").split("/")[-1].startswith(FG_PACK_NAME) for p in sent)
+            else "same",
             "first_title": title and old is None,
             # The home menu keeps the old icon until its cache is emptied.
             "icon_changed": title and old is not None and old.get("icon") != title_icon(info)}
@@ -4073,40 +5353,455 @@ def cmd_pull(args, via):
     info = game_info(args[0])
     ok, why = dump_check(info) if args[1] == "modules" else (True, "")
     if not ok:
-        raise Failure("no_dump", why, "Choose the dump first: the modules go next to it.")
+        raise Failure("no_dump", why, "Choose the game files first")
 
     def fn(sd, card):
         count = None
         if args[1] == "modules":
             src = "%s/games/%s/%s" % (sd.ROOT, sd.read_profile(d)["folder"], sd.MODULE_DIR)
-            fix = ("Install the title on the console, start the game and let it run for a "
-                   "minute (without a shader pack it draws nothing), then fetch again. If it "
-                   "ran and none appear: turn on the log in the settings app "
-                   "(Troubleshooting), start the game again, then fetch the logs on the "
-                   "Console page.")
+            fix = ("Install the module dump and start the game. Fetch again once it says the "
+                   "modules are saved")
             if not any(n.endswith(".nro") for n in card.list(src)):
                 raise Failure("no_modules_yet",
-                              "The console has saved no modules for this game yet.", fix)
+                              "The console has no saved modules yet", fix)
             count = sd.pull_modules(card, d)
             if not count:  # a profile of several updates: another update's only
                 raise Failure("no_modules_yet",
-                              "The console has saved no modules for this update yet.", fix)
+                              "The console has no saved modules of this version yet", fix)
         else:
             getattr(sd, PULL[args[1]])(card, [d])
         return {"pulled": args[1], "game": args[0], "count": count,
                 "dir": dump_paths(info)[2] if args[1] == "modules" else None}
-    return with_card(via, fn)
+    res = with_card(via, fn)
+    if args[1] == "modules" and not modules_first(game_info(args[0])):
+        # The modules are here: the module dump NSP is of no more use (a
+        # packed one is as large as the game).
+        res["removed"] = drop_module_dump(info)
+        for p in res["removed"]:
+            emit("log", level="info", text="Deleted %s: the modules are fetched." % p)
+    return res
 
 
 def cmd_push_settings(_args, via):
     nro = os.path.join(REPO, "build", "Ounce2NX.nro")
     if not os.path.isfile(nro):
-        raise Failure("no_settings_app", "The settings app is not built yet (%s)." % nro,
-                      fix_for("settings_app_elsewhere"))
+        raise Failure("no_settings_app", "The settings app is not built (%s)" % nro,
+                      fix_for("settings_app"))
     def fn(sd, card):
         sd.cmd_push_settings(card, [])
         return {"pushed": "settings"}
     return with_card(via, fn)
+
+
+# --- installing from this computer ---------------------------------------
+# A packed title goes straight into the console, open at Ounce2NX's Install a
+# title or at Awoo Installer or Tinfoil (scripts/o2n_nspinstall.py), over USB
+# or the network, not through the SD card: no room taken there, and no FAT32 limit.
+
+INSTALL_WAYS = ("usb", "lan")
+
+
+class InstallProgress:
+    """o2n_nspinstall's progress as progress lines: at most four a second,
+    and every change of its text and the last byte at once. Once the bytes
+    have flowed for FIRST seconds, each line adds "eta" and "left": the
+    rest at the speed of the last WINDOW seconds (the console's install
+    sets it, and a network's can change)."""
+
+    FIRST = 5.0
+    WINDOW = 20.0
+
+    def __init__(self, clock=time.time):
+        self.last, self.text = 0.0, None
+        self.clock = clock
+        self.samples = []  # (time, bytes) of the last WINDOW seconds and one before
+
+    def eta(self, now, done, total):
+        """Seconds left, or None while it cannot be judged."""
+        if done <= 0 or done >= total:
+            return None
+        s = self.samples
+        if s and done < s[-1][1]:
+            s.clear()  # read again from an earlier byte: judged anew
+        if not s or now - s[-1][0] >= 0.25:  # at most four a second kept
+            s.append((now, done))
+            while len(s) > 2 and now - s[1][0] >= self.WINDOW:
+                s.pop(0)
+        t0, d0 = s[0]
+        if now - t0 < self.FIRST or done <= d0:
+            return None
+        return (total - done) * (now - t0) / (done - d0)
+
+    def __call__(self, done, total, text):
+        now = self.clock()
+        secs = self.eta(now, done, total)
+        if now - self.last < 0.25 and text == self.text and done < total:
+            return
+        self.last, self.text = now, text
+        extra = {} if secs is None else {"eta": int(secs), "left": time_left_text(secs)}
+        emit("progress", task="install", done=done, total=total, unit="bytes", text=text,
+             **extra)
+
+
+def cmd_install(args):
+    if len(args) not in (2, 3) or args[1] not in INSTALL_WAYS or (
+            len(args) == 3 and args[2] not in ("module-dump", "full")):
+        raise Failure("usage", "usage: install <folder> <%s> [module-dump | full]" %
+                      "|".join(INSTALL_WAYS))
+    folder, way = args[:2]
+    dump = args[2:] == ["module-dump"]
+    info = game_info(folder)
+    if not info["module_dump_packed" if dump else "packed"]:
+        raise Failure("not_packed", "This title holds the runtime only, it is copied, not "
+                                    "installed",
+                      "Copy it, or build it with the game files")
+    if dump:
+        if not modules_first(info):
+            raise Failure("no_module_dump", "This game needs no module dump", "Install the title")
+        nsps = [module_dump_path(info)]
+        if not os.path.isfile(nsps[0]):
+            raise Failure("no_nsp", "The module dump is not built",
+                          "Build the module dump first")
+        st = dump_nsp_state(info, dump_check(info)[0], folder)
+        if not st["done"]:
+            raise Failure("nsp_stale", st["detail"].split("\n", 1)[0],
+                          "Build the module dump again")
+    else:
+        nsps = titles_to_send(info, folder, args[2:] == ["full"])
+        if not os.path.isfile(nsps[0]):
+            raise Failure("no_nsp", "The title is not built", "Build the title first")
+        done, detail, _ = nsp_state(info, dump_check(info)[0])
+        if not done:
+            raise Failure("nsp_stale", detail.split("\n", 1)[0], "Build the title again")
+    host = install_host(way)
+    # What is here before it goes: a title rebuilt meanwhile shows as
+    # changed since.
+    now = copy_now(info, folder)
+    dump_stamp = file_stamp(nsps[0]) if dump else None
+    icon, title = title_icon(info), title_sent(info)
+    old = title_before(folder)
+    try:
+        res = send_nsps(nsps, way, host)
+    except Failure as e:
+        if e.code == "console" and nsps == [update_path(info)]:
+            # The console may not have the title the update is for any more:
+            # the next install brings both.
+            forget_build(folder)
+        raise
+    recorded = went(res)
+    if recorded and dump:
+        record_module_dump(folder, info, way, dump_stamp)
+    elif recorded:
+        write_copied(folder, now, ("title",), {"title": dict(title, installed=way)})
+        forget_module_dump(folder)
+    return dict(sent_result(res, way), game=folder, recorded=recorded, module_dump=dump,
+                first_title=recorded and not isinstance(old, dict),
+                # The home menu keeps the old icon until its cache is emptied.
+                icon_changed=recorded and isinstance(old, dict) and old.get("icon") != icon)
+
+
+def install_host(way):
+    """The console's address for an install over LAN; None over USB."""
+    if way != "lan":
+        return None
+    host = os.environ.get("O2N_FTP_HOST") or os.environ.get("O2N_DEVICE_IP")
+    if not host:
+        raise Failure("no_console_address", "The console's address is not set",
+                      "Enter it on the Console page")
+    return host
+
+
+def send_nsps(nsps, way, host):
+    """Sends the NSPs to the console, open at an installer, and says how it
+    ended: o2n_nspinstall's Result."""
+    ni = script("o2n_nspinstall", "o2n_nspinstall.py")
+    cancel = threading.Event()
+    # The front end's Stop (SIGTERM to the process group) ends the session
+    # cleanly: the console's USB interface released, the server closed.
+    caught = {}
+    for name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                caught[sig] = signal.signal(sig, lambda *_: cancel.set())
+            except (ValueError, OSError):  # not the main thread
+                pass
+
+    def log(text):
+        emit("log", level="info", text=redact(text))
+    try:
+        if way == "usb":
+            res = ni.install_usb(nsps, progress=InstallProgress(), log=log, cancel=cancel)
+        else:
+            res = ni.install_lan(nsps, host, progress=InstallProgress(), log=log, cancel=cancel)
+    except ni.InstallError as e:
+        raise Failure(e.code, redact(e.text), redact(e.fix))
+    finally:
+        for sig, h in caught.items():
+            signal.signal(sig, h if h is not None else signal.SIG_DFL)
+    if res.ended == "cancel":
+        raise Failure("stopped", "Stopped")
+    if res.ended == "exit":
+        emit("log", level="info", text="The console said the install worked.")
+    elif res.complete:
+        emit("log", level="info", text="The console read the whole title and said it is done: "
+                                       "it shows whether the install worked.")
+    else:
+        emit("log", level="warn", text="The console said it is done after reading %d %% of the "
+                                       "title: it shows why." % (100 * res.sent // res.size))
+    return res
+
+
+def went(res):
+    """Whether the console has the title now. USB: the installer's exit comes
+    only when every install worked. LAN: its DROP comes after a failure too; a
+    title it did not read whole was not installed."""
+    return res.ended == "exit" or res.complete
+
+
+def sent_result(res, way):
+    return {"installed": way, "ended": res.ended, "complete": res.complete, "sent": res.sent,
+            "size": res.size}
+
+
+def check_nsp(path):
+    """Refuses what no console can install before one waits for it: another
+    kind of file, and one that a copy cut short."""
+    if not os.path.isfile(path):
+        raise Failure("no_nsp", "The file is not there", "Choose it again")
+    bad = Failure("bad_nsp", "The file is not an NSP", "Choose another one")
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(16)
+            if len(head) < 16 or head[:4] != b"PFS0":
+                raise bad
+            count, names = struct.unpack_from("<II", head, 4)
+            if not 0 < count <= 4096 or not 0 < names <= 1 << 20:
+                raise bad
+            table = f.read(24 * count)
+    except OSError as e:
+        raise Failure("no_nsp", "The file cannot be read (%s)" % (e.strerror or e),
+                      "Choose it again")
+    if len(table) == 24 * count:
+        data = 16 + 24 * count + names
+        ends = [sum(struct.unpack_from("<QQ", table, 24 * i)) for i in range(count)]
+        if data + max(ends) <= size:
+            return
+    raise Failure("bad_nsp", "The file is not complete", "Copy it here again")
+
+
+def title_of(path):
+    """(the game, its NSP) when the file is a title built here (its update and
+    its module dump NSP too), or None."""
+    for info in cmd_games(())["games"]:
+        if "error" in info:
+            continue
+        for nsp in (nsp_path(info), update_path(info), module_dump_path(info)):
+            if os.path.isfile(nsp) and os.path.samefile(nsp, path):
+                return info, nsp
+    return None
+
+
+def cmd_install_file(args):
+    if len(args) != 2 or args[1] not in INSTALL_WAYS:
+        raise Failure("usage", "usage: install-file <file.nsp> <%s>" % "|".join(INSTALL_WAYS))
+    path, way = os.path.abspath(os.path.expanduser(args[0])), args[1]
+    check_nsp(path)
+    host = install_host(way)
+    # From before it goes, as in cmd_install.
+    own, stamp = title_of(path), file_stamp(path)
+    res = send_nsps([path], way, host)
+    recorded = bool(own) and went(res)
+    if recorded:
+        info, nsp = own
+        if nsp == module_dump_path(info):
+            record_module_dump(info["folder"], info, way, stamp)
+        else:
+            write_copied(info["folder"], {"title": stamp}, ("title",),
+                         {"title": dict(title_sent(info, nsp), installed=way)})
+            forget_module_dump(info["folder"])
+    return dict(sent_result(res, way), file=path, game=own[0]["folder"] if own else None,
+                recorded=recorded)
+
+
+# --- frame generation's network (opt-in) --------------------------------
+
+# Frame generation needs a network that only Lossless Scaling's Lossless.dll
+# holds; Ounce2NX carries nothing of it. A player who owns Lossless Scaling
+# names their own copy (O2N_FG_DLL; the desktop app's Frame generation step,
+# there for a game whose profile offers it). The engine then makes limitlessnx-network.pack from it on this
+# computer with the checkout's third_party/limitlessnx/tools/lsfg_convert.py
+# (O2N_FG_CONVERT in tests), in <work>/framegen/. A title with the game's
+# files holds it; for one of the runtime only the copy to the card takes it
+# along. Without O2N_FG_DLL nothing here runs.
+FG_PACK_NAME = "limitlessnx-network.pack"
+# The Lossless Scaling versions whose Lossless.dll the converter takes: one
+# for each shader set in third_party/limitlessnx/tools/lsfg_convert/known.py.
+FG_VERSIONS = ("3.2.2", "3.3")
+
+
+def fg_dll():
+    """The Lossless.dll the player named, or "" (no network wanted)."""
+    v = profile_mod().user_path(os.environ.get("O2N_FG_DLL", ""))
+    return os.path.abspath(v) if v else ""
+
+
+def fg_converter():
+    return os.environ.get("O2N_FG_CONVERT") or os.path.join(
+        REPO, "third_party", "limitlessnx", "tools", "lsfg_convert.py")
+
+
+def fg_pack():
+    return os.path.join(work_root(), "framegen", FG_PACK_NAME)
+
+
+def fg_record():
+    """What the pack was made from: {"dll_sha256": ...}."""
+    return os.path.join(work_root(), "framegen", "made.json")
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def fg_pack_current(pack):
+    """Whether this checkout's converter takes the pack as its own: the
+    runtime's network version and the very modules it makes (--info)."""
+    try:
+        r = subprocess.run([sys.executable, "-I", fg_converter(), "--info", pack], cwd=REPO,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           errors="replace", timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0
+
+
+def fg_state():
+    """Where frame generation's network stands. state: off (no Lossless.dll
+    named), no_dll (the file named is not there), missing (no pack made
+    yet), stale (made from another file, or for another runtime: an update
+    of Ounce2NX), ready. versions: the Lossless Scaling versions supported."""
+    dll = fg_dll()
+    out = {"dll": dll or None, "pack": None, "bytes": 0, "versions": list(FG_VERSIONS)}
+    if not dll:
+        out["state"] = "off"
+    elif not os.path.isfile(dll):
+        out["state"] = "no_dll"
+    elif not os.path.isfile(fg_pack()):
+        out["state"] = "missing"
+    else:
+        try:
+            with open(fg_record()) as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            rec = {}
+        out["pack"], out["bytes"] = fg_pack(), os.path.getsize(fg_pack())
+        same = isinstance(rec, dict) and rec.get("dll_sha256") == file_sha256(dll)
+        out["state"] = "ready" if same and fg_pack_current(fg_pack()) else "stale"
+    return out
+
+
+def fg_make():
+    """The pack made from the named Lossless.dll unless it is ready: the
+    state after, with made (True: made now)."""
+    st = fg_state()
+    if st["state"] == "off":
+        raise Failure("fg_off", "No Lossless.dll is chosen",
+                      fix_for("fg_dll"))
+    if st["state"] == "no_dll":
+        raise Failure("fg_no_dll", "Lossless.dll is not there any more: %s" % st["dll"],
+                      fix_for("fg_dll"))
+    if st["state"] == "ready":
+        st["made"] = False
+        return st
+    dll, pack = st["dll"], fg_pack()
+    os.makedirs(os.path.dirname(pack), exist_ok=True)
+    # A stale one goes first: when making it fails, nothing takes it along.
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(pack)
+    tmp = pack + ".new"
+    want = file_sha256(dll)
+    emit("progress", task="fg", done=0, total=0, unit="steps",
+         text="Making the frame generation shaders")
+    tail = []
+    try:
+        p = subprocess.Popen([sys.executable, "-I", "-u", fg_converter(), "--dll", dll,
+                              "--out", tmp], cwd=REPO, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             errors="replace")
+        for line in p.stdout:
+            line = redact(line.rstrip())
+            if line:
+                emit("log", level="info", text=line)
+                tail = (tail + [line])[-20:]
+        rc = p.wait()
+    except OSError as e:
+        rc, tail = 1, ["lsfg_convert: %s" % e]
+    if rc or not os.path.isfile(tmp) or not fg_pack_current(tmp):
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        why = next((l for l in reversed(tail) if l.startswith("lsfg_convert: ")), None)
+        why = why[len("lsfg_convert: "):] if why else (tail or ["exit %d" % rc])[-1]
+        # The converter's words for a file it cannot use: another version's
+        # Lossless.dll, or no Lossless.dll at all.
+        if any(w in why for w in ("shader set", "not a Windows DLL", "no resource")):
+            raise Failure("fg_version", "This Lossless.dll is not supported",
+                          "Choose the one from Lossless Scaling " + " or ".join(FG_VERSIONS))
+        raise Failure("fg_convert", "The frame generation shaders could not be made from %s: %s" %
+                      (os.path.basename(dll), why), fix_for("fg_convert"))
+    replace_file(tmp, pack)
+    with open(fg_record() + ".new", "w") as f:
+        json.dump({"dll_sha256": want}, f)
+    replace_file(fg_record() + ".new", fg_record())
+    st = fg_state()
+    st["made"] = True
+    return st
+
+
+def cmd_fg_state(args):
+    if args:
+        raise Failure("usage", "usage: fg-state")
+    return fg_state()
+
+
+def cmd_fg_pack(args):
+    if args == ["--forget"]:
+        for p in (fg_pack(), fg_pack() + ".new", fg_record()):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(p)
+        return fg_state()
+    if args:
+        raise Failure("usage", "usage: fg-pack [--forget]")
+    return fg_make()
+
+
+def fg_held(info):
+    """The network a title of the game gets now, for its record: the pack's
+    path, "" without a Lossless.dll named, None when that cannot be said (the
+    file named or the pack is not there: the title keeps what it holds)."""
+    dll = fg_dll()
+    if not info["frame_generation"] or not dll:
+        return "" if info["frame_generation"] else None
+    return fg_pack() if os.path.isfile(dll) and os.path.isfile(fg_pack()) else None
+
+
+def fg_for_game(what):
+    """Before a copy or a title (what): the pack to take along (made first
+    when it is missing or stale), None without a Lossless.dll named, or
+    "failed" (warned)."""
+    if not fg_dll():
+        return None
+    try:
+        return fg_make()["pack"]
+    except Failure as e:
+        emit("log", level="warn", text="%s: %s goes without frame generation" %
+             (e.text.rstrip("."), what[0].lower() + what[1:]))
+        return "failed"
 
 
 # --- main ---------------------------------------------------------------
@@ -4158,10 +5853,32 @@ COMMANDS = {
     "job-watch": cmd_job_watch,
     "job-stop": cmd_job_stop,
     "remove-local": cmd_remove_local,
+    "install": cmd_install,
+    "install-file": cmd_install_file,
+    "dump-check": cmd_dump_check,
+    "dump-record": cmd_dump_record,
+    "fg-state": cmd_fg_state,
+    "fg-pack": cmd_fg_pack,
 }
 CARD_COMMANDS = {"card": cmd_card, "push": cmd_push, "pull": cmd_pull,
                  "pull-logs": cmd_pull_logs, "push-settings": cmd_push_settings,
                  "remove": cmd_remove}
+
+
+# Work that may go on for long without a touch of the computer.
+LONG = {"build-nsp", "build-app", "movies", "nup", "job-run", "install", "dump-check", "push",
+        "pull", "remove"}
+
+
+def stay_awake():
+    """Keeps a Mac from going to sleep on its own while this process runs."""
+    if sys.platform == "darwin":
+        try:
+            subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
 
 
 def take(args, opt):
@@ -4195,6 +5912,8 @@ def main(argv):
              version=runtime_version(), platform=platform_name())
         if not args or (args[0] not in COMMANDS and args[0] not in CARD_COMMANDS):
             raise Failure("usage", "commands: " + ", ".join(list(COMMANDS) + list(CARD_COMMANDS)))
+        if args[0] in LONG:
+            stay_awake()
         if args[0] in COMMANDS:
             data = COMMANDS[args[0]](args[1:])
         else:
@@ -4205,6 +5924,9 @@ def main(argv):
         emit("error", code=e.code, text=e.text, fix=e.fix)
     except KeyboardInterrupt:
         emit("error", code="stopped", text="stopped", fix="")
+    except SystemExit as e:  # a script's die(): its words went to stderr
+        emit("error", code="step_failed", text="The step stopped (exit %s)" % e.code,
+             fix="See Activity for details")
     except Exception as e:  # a bug: say where, keep the protocol
         import traceback
         emit("error", code="internal", text=redact("%s: %s" % (type(e).__name__, e)),

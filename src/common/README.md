@@ -1,33 +1,22 @@
 # Common
 
-Portable code shared by the game title, the settings app, and the runtime.
-Everything here builds on the PC too.
+Code shared by the game title, the settings app and the runtime. It has no
+console dependencies, so it also builds on a PC.
 
-| File | Responsibility |
+| Area | Main files |
 |---|---|
-| `config.c` | INI load/save of `settings.ini` and `game.ini` (`include/o2n/config.h`) |
-| `patch.c` | Profile word patches: parse, check against the code, apply |
-| `peek.c` | `stall_dump` and probe expressions: parse and evaluate |
-| `dump.c` | Find the ExeFS/RomFS of a dump under `sdmc:/switch/ounce2nx/games` |
-| `remove.c` | What Remove deletes of a game on the SD card, the guard, the delete walk (settings app) |
-| `content.c` | A game's versions and DLC on the SD card: which version starts, switching it, DLC on and off, the repair after a stopped switch (settings app) |
-| `nso.c` | NSO0 header validation, segment decompression and hash checks |
-| `npdm.c` | META/ACI0/ACID parsing: thread info, permitted SVCs, Switch 1/2 layout |
-| `codec.c` | LZ4 block decoder; SHA-256 (hardware on the console) |
-| `romfs.c` | RomFS image metadata over the dump's `romfs` folder |
-| `dlc.c` | DLC on the card: folder names, which are served, the `aoc:u` answers, fsp-srv 202 |
-| `commit.c` | Lazy memory bookkeeping: mapped chunks, holes, zero scans |
-| `slab.c` | Small allocator over one fixed arena (deko3d's allocations) |
-| `nvn_cmd.c` | NVN command buffer records: write on game threads, walk at submit |
-| `nvn_fmt.c` | NVN formats as deko3d image and vertex formats |
-| `nvn_vmap.c` | NVN virtual pool rules: request checks, mapped runs, storage classes |
-| `fpsblock.c` | The NX-FPS block for frame rate overlays: find it, update it per present |
-| `textdraw.c` | Text on a pixel buffer, for the status strip |
-| `log.c` | Lock-free log ring: any thread writes, one thread drains |
-| `util.c` | Freestanding string/format helpers and the spinlock yield |
-| `movie_core.c` | The movie decoder's queues, slots and deferred events (no locks, no clock) |
-| `yuv.c` | VP8 / VP9 key frame size, I420 to NV12, NV12 to RGBA (NEON on the console) |
+| Settings and game profiles | `config.c`, `settings_model.c`, `patch.c` |
+| Dumps, versions and DLC on the SD card | `dump.c`, `content.c`, `dlc.c`, `romfs.c`, `remove.c` |
+| Game code files | `nso.c`, `nro.c`, `npdm.c`, `codec.c` |
+| Memory | `commit.c`, `slab.c`, `giveback.c`, `heapfree.c`, `ztail.c` |
+| Graphics commands, formats and memory pools | `nvn_cmd.c`, `nvn_fmt.c`, `nvn_vmap.c`, `nvn_state.c` |
+| Shaders and upscaling | `dksh_edit.c`, `gsfold.c`, `upscale.c` |
+| Frame generation and frame rate overlays | `fgpace.c`, `fgsched.c`, `fgfill.c`, `fpsblock.c` |
+| Movies | `movie_core.c`, `vdec_core.c`, `yuv.c` |
+| Packed titles and the start screen | `packed.c`, `hbnro.c`, `settings_start.c`, `splash.c` |
+| File check of a game on the SD card | `filecheck.c` |
+| Screen of the module dump title | `dumpscreen.c` |
+| Log and text | `log.c`, `util.c`, `textdraw.c` |
 
-`log.c`, `util.c`, `romfs.c`, `dlc.c`, `commit.c` and `nvn_cmd.c` also run on game
-threads. They must stay free of newlib calls and floating point (see
-`GAME_THREAD_OBJS` in `app/Makefile`).
+Files listed under `GAME_THREAD_OBJS` in `app/Makefile` also run on the
+game's threads. They use no C library calls and no floating point.

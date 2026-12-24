@@ -347,7 +347,20 @@ typedef struct {
     uint32_t seq, present;
     volatile uint32_t *sem;
     uint32_t val, pad;
+    uint64_t at; /* the tick it was published at */
 } NvnFrameFence;
+
+/* gpu_present_wait = display (o2n/config.h; now, as alternate switches it):
+   the presenting queue passes the fence of present n in g_nvn_rel (slot n %
+   NVN_FW_SLOTS, presents counted as in NvnPost.presents_run) once the
+   display has let go of the swapchain image that present goes into. The
+   game's wait for a window texture ends there (nvn.c present_sync_wait).
+   The waits for it after the present had run: how many, their ticks, and
+   those given up. */
+extern uint32_t g_nvn_present_display;
+extern bool g_nvn_present_alternate; /* gpu_present_wait = alternate */
+extern NvnFrameFence g_nvn_rel[NVN_FW_SLOTS];
+extern uint64_t g_nvn_release_waits, g_nvn_release_ticks, g_nvn_release_lost;
 
 typedef struct {
     uint64_t presents;     /* presents that checked the frame before */
@@ -463,6 +476,17 @@ typedef struct {
                            later run is mapped at once (nvn_vpool.c) */
     bool warned; /* a "no room" error was logged for this pool */
     bool cmdmem; /* the game gave part of it as command memory (game threads set it) */
+    /* More than the bound targets, copies and texel writes the replay sees
+       may write its memory (nvn_pool_mixed; nvn_dk.c ck_others): the game
+       made a buffer or an event in it, may store into one of its textures
+       as an image, has an address in it, mapped it into a virtual pool,
+       writes it on the CPU or had another pool over its memory. */
+    bool mixed;
+    /* Service thread: counts the textures made and freed in it; the serial
+       it is under watch with (NvnWatched); and whether a pool lies over its
+       memory: 0 not looked at yet, 1 none does, 2 one does. */
+    uint32_t tex_gen, watched;
+    uint8_t lone;
     /* Virtual pools (nvn_vpool.c): the GPU range and its mapped runs, or,
        when the boot self-test found no working page mapping, the physical
        pool this one is aliased onto (alias: its slot; flags then lack
@@ -533,6 +557,13 @@ static inline const NvnRegEntry *nvn_reg_find_image(uint32_t id)
     const NvnRegEntry *e = nvn_reg_find(true, id);
     return e ? e : nvn_reg_find(false, id);
 }
+/* The texture ids image handles have named so far (a bit for each id's low 16
+   bits, only ever set): a shader may store into the texture registered at
+   such an id, which makes its pool mixed. The replay notes the id and then
+   looks at the texture (nvn_dk.c OP_IMAGE); a registration puts its texture
+   there and then looks at the note (nvn.c register_tex). One of the two sees
+   the other. */
+extern uint32_t g_nvn_image_ids[(1u << 16) / 32];
 /* Set by the game's first image registration (nvnTexturePoolRegisterImage):
    the frame capture follows the compute work after it. */
 extern volatile uint32_t g_nvn_first_image;
@@ -556,19 +587,22 @@ typedef struct {
     /* Waits for a window texture (the sync nvnWindowAcquireTexture gave),
        by length in the same bins, their ticks, and the thread. */
     uint64_t win_bins[6], win_ticks, win_tid, win_tls;
-    /* The frame rate decision some games make: on the thread that waits
-       for window textures, the time from the end of such a wait to the end
-       of its next fence wait. A game may drop to 20 frames a second when it
-       passes 32.8 ms. Bins: under 25, 30, 32, 33, 34, 40, 50 ms, and 50 or
+    /* The game's frames as it times them itself, on the thread that waits
+       for window textures: a frame begins when that wait and the fence wait
+       after it are over. fr_cpu: to its next window wait (its CPU part);
+       fr_gpu: to the newest GPU time the thread reads after those waits (the
+       frame's end on the GPU; without one, to the end of the fence wait),
+       both in ns. A game may pick 20 or 30 frames a second by the later of
+       the two. fr_bins by that: under 30, 33.3, 36.7, 40, 50 ms, and 50 or
        more. */
-    uint64_t ctl_bins[8];
+    uint64_t fr_n, fr_cpu, fr_gpu, fr_bins[6];
 } NvnFeedStat;
 extern NvnFeedStat g_nvn_feed;
 /* Picks the sync waited on longest since the last call (the one the
    hand-off figures follow from now on); its wait ticks in *ticks, 0 none. */
 uint32_t o2n_nvn_feed_pick(uint64_t *ticks);
 
-/* gpu_frame_ahead (o2n/config.h; docs/architecture.md, "Frame ahead"): on
+/* gpu_frame_ahead (o2n/config.h): on
    now (with alternate, the service thread turns it on and off); the frame
    sync it answers waits on (0: none yet), latched from the hand-off figures
    when the thread that waits on it also waits for window textures; a sync
@@ -656,7 +690,24 @@ typedef struct {
        has had (nvn_dk.c tex_init), so a record that names the slot can tell
        when the slot has been given to another texture since. */
     uint32_t gen;
+    /* The queue that wrote it or bound it as a target (index + 1; 0 none
+       yet), NVN_WQ_SEVERAL after a second one did; and whether no other
+       texture of its pool lies over the same memory, found when the pool's
+       tex_gen was alone_gen (nvn_dk.c wlog_tex, ck_others). */
+    uint8_t wq;
+    bool alone;
+    uint32_t alone_gen;
 } NvnTexHost;
+#define NVN_WQ_SEVERAL 0xFFu
+
+/* Marks a pool as mixed (above), until the game makes another pool in its
+   slot. Any thread. */
+static inline void nvn_pool_mixed(NvnPoolHost *h)
+{
+    if (h && !__atomic_load_n(&h->mixed, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&h->mixed, true, __ATOMIC_RELEASE);
+    }
+}
 
 typedef struct {
     uint32_t used;
@@ -715,6 +766,7 @@ typedef struct {
 
 typedef struct {
     DkShader shader;
+    DkShader *alt; /* O2N_PACK_ALTS modules, NULL none (has_alt) */
     uint32_t dk_stage;
     uint32_t scratch; /* per_warp_scratch_sz of the module */
     uint64_t key;
@@ -729,15 +781,25 @@ typedef struct {
     /* Texture bindings (bit = binding & 31) noted as bound to a pitch-linear
        texture in logs/shader-images.txt (nvn_dk.c note_pitch). */
     uint32_t pitch_noted;
+    /* Uses whose bindings the diagnostics looked at, up to LOOK_FIRST
+       (nvn_dk.c look_shader). */
+    uint8_t looks;
     /* gpu_bisect (nvn_dk.c bisect_shader): 0 not looked up yet, 1 not
        listed, else 2 + its position in the list. */
     uint16_t bisect;
     /* gpu_skip (nvn_dk.c skip_shader): 0 not looked up yet, 1 not listed,
        2 listed. */
     uint8_t skip;
+    /* frame_generation_ui (nvn_dk.c ui_after_dispatch, ui_after_draw): 0
+       not looked up yet, 1 not listed, 2 a frame_generation_ui_shader, 3 a
+       frame_generation_ui_draw. */
+    uint8_t fg_ui;
     /* In the table of loaded shaders (nvn_dk.c sh_keep): programs with its
        key share it, and it is freed at a device reset only. */
     uint8_t kept;
+    /* Bit i: alt[i] holds the module of the i-th O2N_PACK_ALT_NAMES pack
+       open (nvn_dk.c alt_load). */
+    uint8_t has_alt;
     /* The generic attributes (bit = location) the module's hardware header
        says it reads and writes (nvn_dk.c sh_attrs); gs_pt: a pass-through
        geometry shader (O2N_PACK_GS_PASSTHROUGH); gs_short: nvn_dk.c gs_check
@@ -779,6 +841,10 @@ typedef struct {
 #define NVN_DIRTY_GFX 1u
 #define NVN_DIRTY_COMPUTE 2u
 #define NVN_VSTATE_NONE 0xFFu
+
+/* NvnReplayState.bench: a frame bench's run (nvn_dk.c fb_*), the frame it
+   will repeat being replayed, a run whose scissors are one pixel. */
+enum { NVN_BENCH_RUN = 1, NVN_BENCH_KEEP = 2, NVN_BENCH_SCISSOR = 4, NVN_BENCH_NEXT = 8 };
 
 /* Replay state of one queue: NVN state persists across command buffers. */
 typedef struct {
@@ -878,12 +944,13 @@ typedef struct {
        render / compute / copy off: SetRenderEnable and the NVN2 compute and
        copy enables disabled them (1: skip them). The others are described
        below: unshown and pgate before pass_drop, fold_live and gs_off with
-       the geometry shader fold's fields. rare_pad stays 0. */
+       the geometry shader fold's fields. bench: NVN_BENCH_*, a frame bench
+       (nvn_dk.c fb_rec looks at each record). */
     union {
         uint64_t rare;
         struct {
             uint8_t render_off, compute_off, copy_off, unshown, pgate, fold_live, gs_off;
-            uint8_t rare_pad;
+            uint8_t bench;
         };
     };
     /* Dynamic state the replay applies itself: depth clamp (ORed into each
@@ -947,6 +1014,17 @@ typedef struct {
        for them and invalidates the texture cache (nvn_dk.c
        OP_RENDER_TARGETS: gpu_target_barrier). */
     uint8_t rt_written;
+    /* A draw went into last_rt that nvn_dk.c ck_drawn has not seen yet. */
+    uint8_t rt_drawn;
+    /* The colour state's logic op and the channel masks (4 bits a target)
+       the queue's commands set last (nvn_dk.c ck_repeat). */
+    uint8_t logic_op;
+    uint32_t chmask;
+    /* Of last_rt, what is really bound (nvn_dk.c rt_bind): the first rt_n
+       colour targets, the depth target (rt_ds), and the common size of
+       these, past which the GPU writes nothing. */
+    uint8_t rt_n, rt_ds;
+    uint32_t clip_w, clip_h;
     /* State a frame not shown set and the GPU has not got yet (nvn_dk.c
        held_send): empty outside such a submit. */
     O2nHeld held;
@@ -1007,6 +1085,16 @@ typedef struct {
     int32_t shown_interval;
 } NvnWinHost;
 
+/* Pools with a texture that holds a clear the replay may leave out, and their
+   memory (nvn_dk.c pool_watch, on the service thread). A pool the game makes
+   or finalizes over one of them marks it as mixed (nvn.c pool_over): a walk
+   over every pool, thousands in some games, then finds the rest once. */
+#define NVN_WATCHED 64u
+typedef struct {
+    uint32_t slot, serial; /* the pool's; slot 0: a free entry */
+    uint64_t lo, hi;       /* [lo, hi) on the CPU */
+} NvnWatched;
+
 typedef struct {
     O2nSpin lock;
     bool device_up;             /* the deko3d device exists */
@@ -1015,6 +1103,7 @@ typedef struct {
     void *native_window;        /* the runtime's NWindow */
     NvnPoolHost pools[NVN_MAX_POOLS];
     uint32_t pools_top;         /* the highest pool slot taken so far */
+    NvnWatched watched[NVN_WATCHED];
     NvnQueueHost queues[NVN_MAX_QUEUES];
     NvnSyncHost syncs[NVN_MAX_SYNCS];
     NvnWinHost wins[NVN_MAX_WINDOWS];
@@ -1035,13 +1124,19 @@ static inline uint32_t nvn_pools_top(void)
     return __atomic_load_n(&g_nvn.pools_top, __ATOMIC_ACQUIRE);
 }
 
-/* A 1x1 white texture and a default sampler, made with the device: written
-   into the driver-reserved descriptors of every pool and in place of
-   textures that have no image, so the GPU never reads an empty descriptor. */
+/* A 1x1 white texture and a sampler (linear, clamped to the edge), made with
+   the device: written into the driver-reserved descriptors of every pool and
+   in place of textures that have no image, so the GPU never reads an empty
+   descriptor. A handle for texel fetches names sampler 0, one of them:
+   fetches ignore it, and a replacement shader may filter the texture. */
 extern DkImageDescriptor g_nvn_dummy_tex;
 extern DkSamplerDescriptor g_nvn_dummy_samp;
 extern bool g_nvn_dummy_ok;
 #define NVN_RESERVED_DESCRIPTORS 256 /* device info 0x11 / 0x12 */
+/* The support buffer (binding 0 of every stage), past the translator's part:
+   a word that is 1 when sampler 0 is that sampler (docs/profile.md, "Shader
+   swaps"). */
+#define NVN_SUPPORT_FILTERS 0x800u
 
 static inline NvnTexHost *nvn_tex_host(uint32_t slot)
 {
@@ -1117,7 +1212,10 @@ uint32_t nvn_steps_where_take(uint32_t *where, uint32_t *n, uint32_t max, uint32
    b: the GPU blocks it made), NVN_FT_SV_LOAD (a: its shader loads, b: their
    reads of the shader pack). NVN_FT_SV_FRAME: a presented frame's GPU
    timestamps were read (a: its GPU busy time, b: the time since its
-   present). nvn_ft_active: a round is being recorded. */
+   present). NVN_FT_SV_FENCE and NVN_FT_SV_QWAIT: queue b got the fence of
+   sync a, or a wait for it. nvn_ft_active: a round is being recorded;
+   nvn_ft_start: the round's number (from 1) and the tick its times count
+   from. */
 enum {
     NVN_FT_SV_ACQUIRE = 1,
     NVN_FT_SV_REPLAY = 2,
@@ -1125,11 +1223,14 @@ enum {
     NVN_FT_SV_GPU = 4,
     NVN_FT_SV_LOAD = 5,
     NVN_FT_SV_FRAME = 6,
+    NVN_FT_SV_FENCE = 7,
+    NVN_FT_SV_QWAIT = 8,
 };
 #define NVN_FT_NUS(n, us)                                                                    \
     ((uint32_t)((n) < 255u ? (n) : 255u) << 24 | (uint32_t)((us) < 0xFFFFFFu ? (us) : 0xFFFFFFu))
 void nvn_ft_service(uint32_t what, uint32_t a, uint32_t b);
 bool nvn_ft_active(void);
+uint32_t nvn_ft_start(uint64_t *tick);
 
 /* NC_TEX_INIT: the game's callers above the driver call it passes (p[1]). */
 #define NVN_TEX_CALLERS 4
@@ -1187,6 +1288,8 @@ typedef struct {
                                  texture and sync finalizes */
     uint32_t presents_posted; /* presents queued (game threads, under lock) */
     uint32_t presents_run;    /* presents run (service thread; waited on) */
+    uint32_t presents_made;   /* 1: the one queued last should get frames made
+                                 (o2n_fg_makes; game threads, under lock) */
     uint32_t presents_most;   /* most queued and not run at once since the last summary */
     uint64_t present_waits;   /* presents that waited for an earlier one to run */
     uint64_t sync_calls;      /* calls made synchronously that could have queued */
@@ -1203,14 +1306,18 @@ typedef struct {
                                    its pieces and an end entry (nvn.c post) */
 } NvnPost;
 extern NvnPost g_nvn_post;
-/* gpu_present_wait = game (nvn.c), and the game's waits for a window
-   texture so far (count, CPU ticks; the frame pacing report). */
+/* gpu_present_wait = game or display (nvn.c), and the game's waits for a
+   window texture so far (count, CPU ticks; the frame pacing report). */
 extern bool g_nvn_present_game;
 extern uint64_t g_nvn_acquire_waits, g_nvn_acquire_wait_ticks;
 /* GPU timestamp conversions asked for by game threads whose sync wait ended
    without a service call (nvn.c sync_wait_here): asks so far, and the
    newest ask the service thread has answered (o2n_nvn_ts_serve). */
 extern uint32_t g_nvn_ts_want, g_nvn_ts_done;
+
+/* 1 while the service thread runs a frame again (nvn_dk.c fb_run): no wait
+   for a sync ends, so the game leaves that frame's buffers as they are. */
+extern uint32_t g_nvn_sync_hold;
 /* The CPU address and value of the GPU semaphore a queue fence waits for
    (third_party/deko3d/o2n_dk_fence.cpp); false for other fences. */
 bool o2n_dk_fence_semaphore(const DkFence *f, volatile uint32_t **sem, uint32_t *value);
@@ -1386,6 +1493,11 @@ uint32_t o2n_nvn_cstest(DkDevice dev);
    (o2n_nvn_bench_layer_register_ok), no timing; for a boot without
    Diagnostics whose game folds draws (o2n_nvn_gs_fold_wanted). */
 void o2n_nvn_bench(DkDevice dev, bool layers_only);
+/* What a change between two draws costs while a long pixel shader runs
+   (nvn_drawbench.c): log lines only. */
+void o2n_nvn_draw_bench(DkDevice dev);
+/* What a vertex shader's inputs cost (nvn_vtxbench.c): log lines only. */
+void o2n_nvn_vertex_bench(DkDevice dev);
 /* Whether gpu_gs_fold is on or alternate in this boot and the pack's
    shaders.gsfold holds at least one recipe. */
 bool o2n_nvn_gs_fold_wanted(void);
@@ -1433,6 +1545,170 @@ static inline DkImageFormat nvn_window_raw_format(uint32_t nvn_format)
     }
 }
 void o2n_up_failed(void);
+/* Frame generation (frame_generation, nvn_fg.c), service thread; the
+   present path is nvn_dk.c's (present_fg). o2n_fg_on: set, and no error turned it off.
+   o2n_fg_ready: the generator exists, made for w x h frames at the first
+   call. o2n_fg_begin: takes a command list on the frame generation queue
+   (o2n_fg_queue) for one present, with room for calls generator calls
+   (push and generate); o2n_fg_end submits it. o2n_fg_push: waits for
+   *ready (the game queue's fence after the frame), copies the crop sr of
+   src into the generator's input, signals *copied and pushes the frame;
+   false while there is no pair of frames yet (the first after a start).
+   o2n_fg_step: the refreshes each shown picture of a present of interval
+   k stays up, by frame_generation_target (o2n/fgsched.h): 1 (60 fps) or 2
+   (30); with auto (o2n_fg_auto) by k, o2n_fgs_step_auto. o2n_fg_makes:
+   whether a present of this interval is expected to get frames made: one
+   above the step does, unless the last such present was shown without (a
+   map or a menu, the CPU boost), as o2n_fg_made (service thread) noted at
+   each present. Any thread.
+   o2n_fg_interval: the interval a present of this one counts as: for 1, a
+   game without a frame rate of its own, at target 60 or auto the refreshes
+   its presents fill now (o2n/fgfill.h; 1: no frames made); else itself.
+   Any thread. o2n_fg_fill: the same for the present that runs now, once
+   for each: it may fill one refresh more.
+   o2n_fg_plan (step 2, auto, frame_generation_delay or _pace only, before
+   the push and before a swapchain image is taken): the slots of this
+   present of interval k that show a picture (bit j: slot j), from the
+   refresh count since the generator's restart (o2n_fgs_slots), or with
+   frame_generation_pace from the game's frame time (o2n_fgp_plan); it
+   decides now whether the push starts the generator again, and the push
+   keeps that decision. Slot 0 alone when the
+   push will have no pair. o2n_fg_push_alone: a push whose present shows
+   no frame at slot 0 (step 2): the end of its timing, in place of the
+   first generate.
+   o2n_fg_generate: the frame at t between the last two (first: the first
+   of this game frame, timed with the push).
+   o2n_fg_ahead_on: frame_generation_ahead is set and frame generation on.
+   o2n_fg_ahead_alternate: it is alternate; o2n_fg_ahead_flip turns it on
+   or off (the frame pacing summary).
+   o2n_fg_ahead: the frames of stages (bit s: stage s, o2n_fgs_ahead) of
+   the present of interval k just pushed, at (s + 1) / k, or at the planned
+   places with frame_generation_pace (o2n_fg_at), each image held for its
+   stage; own: in a list of their own (after a picture of the present),
+   else in the push's list after o2n_fg_push_alone.
+   o2n_fg_ahead_image: the image held for stage s, which then holds none;
+   NULL when there is none or a generate since wrote over it (logged once).
+   o2n_fg_real: the game's frame of the last push. o2n_fg_failed: a deko3d error, off from now on.
+   o2n_fg_delay: frame_generation_delay is set and frame generation on (then
+   o2n_fg_plan runs at step 1 too). o2n_fg_delay_copy: with it or
+   frame_generation_pace, after o2n_fg_plan and before the push, slot 0
+   shows the game's frame of the last push (the plan has a pair and there
+   is that frame).
+   o2n_fg_pace: frame_generation_pace is in use and frame generation on:
+   o2n_fg_plan then gives the slots of o2n/fgpace.h.
+   o2n_fg_pace_alternate: it is alternate; o2n_fg_pace_flip turns it on or
+   off (the frame pacing summary), from the next o2n_fg_pace_latch, which
+   comes before a present's plan, once the present before is through.
+   o2n_fg_slots: the slots a present of interval k can have (k, or
+   O2N_FGP_SLOTS with the pace). o2n_fg_at: where slot s's picture stands
+   between the game's last two frames (0 to 1).
+   o2n_fg_worked: the part of a time span on the GPU (its ticks) in which
+   frame generation's last lists ran.
+   o2n_fg_plain: a game present shown without frame generation; the next
+   push starts again, so no frame is made between frames with that one
+   shown between them. o2n_fg_name: the network's name. o2n_fg_gpu_us:
+   the GPU span of its work per game frame (first timestamp to last, with
+   the game's work that ran between) since the last call, in us; 0 with
+   none timed.
+   o2n_fg_window_log: the frame pacing report's line, with the later
+   stages' counts from nvn_dk.c. o2n_fg_fini: with the device. The mode
+   comes from o2n_nvn_set_frame_generation (o2n/gfx.h). */
+bool o2n_fg_on(void);
+bool o2n_fg_ready(uint32_t w, uint32_t h);
+DkCmdBuf o2n_fg_begin(uint32_t calls);
+void o2n_fg_end(void);
+DkQueue o2n_fg_queue(void);
+uint32_t o2n_fg_step(uint32_t k);
+int32_t o2n_fg_interval(int32_t interval);
+int32_t o2n_fg_fill(int32_t interval);
+bool o2n_fg_makes(int32_t interval);
+void o2n_fg_made(int32_t interval, bool made);
+bool o2n_fg_auto(void);
+uint32_t o2n_fg_plan(uint32_t k);
+bool o2n_fg_push(DkCmdBuf cb, DkFence *ready, const DkImageView *src, const DkImageRect *sr,
+                 DkFence *copied, uint32_t ui, const NvnTexHost *win);
+void o2n_fg_push_alone(DkCmdBuf cb);
+const DkImage *o2n_fg_generate(DkCmdBuf cb, float t, bool first);
+bool o2n_fg_ahead_on(void);
+/* The game's CPU boost is on: no frames are generated (o2n_nvn_cpu_boost). */
+bool o2n_fg_paused(void);
+bool o2n_fg_ahead_alternate(void);
+void o2n_fg_ahead_flip(void);
+void o2n_fg_ahead(DkCmdBuf cb, uint32_t stages, uint32_t k, bool own);
+const DkImage *o2n_fg_ahead_image(uint32_t s);
+const DkImage *o2n_fg_real(void);
+bool o2n_fg_delay(void);
+bool o2n_fg_delay_copy(void);
+bool o2n_fg_pace(void);
+bool o2n_fg_pace_alternate(void);
+void o2n_fg_pace_flip(void);
+void o2n_fg_pace_latch(void);
+uint32_t o2n_fg_slots(uint32_t k);
+float o2n_fg_at(uint32_t s, uint32_t k, bool delay);
+uint64_t o2n_fg_worked(uint64_t a, uint64_t b);
+uint32_t o2n_fg_width(void);
+uint32_t o2n_fg_height(void);
+void o2n_fg_failed(void);
+void o2n_fg_plain(void);
+/* The display (o2n/fgdisplay.h). o2n_fg_sent: the list just ended presents
+   the picture of slot slot (after dkQueuePresentImage), up hold
+   refreshes, of kind O2N_FGD_*. o2n_fg_watch: pictures whose GPU work is done go to the
+   model; true while one is still on the GPU (the service thread then
+   looks again soon). o2n_fg_look: a look at the window's buffer event
+   that began at t0 (ns) found an image free or not; a look that waited,
+   or one under a millisecond after a look that found none, gives a
+   refresh time. o2n_fg_input_mark: an input slot for the next push (0:
+   none), and in *game the address where the game's queue writes a
+   timestamp before the fence that push waits for; o2n_fg_input: that slot
+   for the next push. A first picture after the push gets its input times
+   in the model (o2n_fgd_input). */
+void o2n_fg_sent(uint32_t hold, uint32_t kind, uint32_t slot);
+uint32_t o2n_fg_input_mark(DkGpuAddr *game);
+void o2n_fg_input(uint32_t in);
+void o2n_fg_look(bool free, uint64_t t0);
+const char *o2n_fg_name(void);
+uint32_t o2n_fg_gpu_us(void);
+void o2n_fg_window_log(uint64_t frames, uint64_t stages_flushed, uint64_t stage_wait_ticks,
+                       uint64_t stages);
+void o2n_fg_fini(void);
+/* frame_generation_ui (nvn_fg.c): UI masks for limitlessNX.
+   o2n_fg_ui_now: the masks are on now (frame generation running, not
+   paused). o2n_fg_ui_listed: a dispatch of compute shader key (its pack
+   key, after shader_swap) finishes the scene.
+   o2n_fg_ui_clean: after such a dispatch, in the game queue's list cb
+   (the dispatch done and its writes seen: the caller's barrier), copies
+   texture t, its image 0, into a copy of the picture before the UI; the
+   copy waits for the last compare that read the same copy. Each later
+   dispatch before the next present takes the same copy again.
+   o2n_fg_ui_take: at a present, in queue order: the copy since the last
+   present (its number, 0: none), which no later present gets;
+   o2n_fg_ui_peek the same without taking it.
+   o2n_fg_ui_clean with draw: just after a frame_generation_ui_draw's draw
+   (o2n_fg_ui_draw_listed: its pixel shader key), its colour target t,
+   into copies of its size and format; in a frame with a copy, only of the
+   same picture with no other draw onto it since (o2n_fg_ui_over: a draw
+   onto t while a copy is taken).
+   o2n_fg_ui_plain: a present with copy tag is shown without made frames:
+   the masks are on and it has no copy (none of the listed shaders ran in
+   its frame: a map or menu drawn another way, whose UI no mask finds);
+   count: count it for the frame pacing summary (once a present).
+   o2n_fg_push's ui is that number for its frame, win the window texture
+   it copies from: with both, after *copied it compares its copy of the
+   frame with the picture's into limitlessNX's mask (fgui_csh.glsl) and
+   pushes the frame with it, else without one.
+   o2n_fg_ui_alternate: frame_generation_ui = alternate; o2n_fg_ui_flip
+   turns the masks on or off (the frame pacing summary). */
+bool o2n_fg_ui_now(void);
+bool o2n_fg_ui_listed(uint64_t key);
+bool o2n_fg_ui_draw_listed(uint64_t key);
+void o2n_fg_ui_clean(DkCmdBuf cb, const NvnTexHost *t, bool draw);
+uint32_t o2n_fg_ui_take(void);
+uint32_t o2n_fg_ui_peek(void);
+void o2n_fg_ui_over(const NvnTexHost *t);
+bool o2n_fg_ui_plain(uint32_t tag, bool count);
+bool o2n_fg_ui_alternate(void);
+void o2n_fg_ui_flip(void);
+
 /* Scene upscaler (scene_upscale, nvn_dk.c scene_stretch) and FXAA
    (scene_fxaa: FXAA on the scene first, then the upscale, mode O2N_UP_NONE
    a bilinear pass), service thread. o2n_up_scene_ready: mode (with fxaa)

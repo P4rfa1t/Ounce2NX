@@ -1,13 +1,15 @@
 # Game title
 
-`main.c` is the main of every game's installed title (the ExeFS `main`, built as
-`build/o2n-game.nso`). It finds its game files and boots the game directly, as
-the game's own title would.
+`main.c` is the program inside every game's installed title. It finds the
+game's folder on the SD card by the title's ID, reads its settings and starts
+the game. When a game cannot start, it shows the reason and where the log is.
 
-- The title's program ID comes from `svcGetInfo(ProgramId)`. The folder under
-  `sdmc:/switch/ounce2nx/games/` whose `game.ini` names that ID is the game.
-- Settings come from that folder's `settings.ini` (`include/o2n/config.h`).
-- The boot is `o2n_boot` in `src/runtime/boot.c`. The screen is used only when
-  the game cannot start: the reason and the log path, then a normal exit.
-- No title IDs or game-specific values here. They come from the private game
-  profile through `scripts/pack-game.py` and `scripts/sdftp.py push-game`.
+It is the same for every game. What is specific to one game comes from its
+profile in [`games/`](../../games/).
+
+| File | Contents |
+|---|---|
+| `main.c` | start-up; a packed title also installs its settings files on the SD card |
+| `start_screen.c` | the start screen, where + or - opens the settings app |
+| `hbnro_launch.c`, `hbnro_entry.s` | run the settings app inside the title |
+| `title_log.c` | the log of a run that does not start the game |

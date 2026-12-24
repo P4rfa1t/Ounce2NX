@@ -30,6 +30,11 @@
 # "Movies"; the desktop app makes it). Uploaded by push-game and push-movies.
 # movie_pack = /path/to/movies.pack
 
+# Only for a game whose profile has picture_pack = on: its menu pictures at
+# the console's picture size, made by tools/host/o2n_pictures.py
+# (docs/usage.md, "Menu pictures"). Uploaded by push-game and push-pictures.
+# pictures = /path/to/pictures.pack
+
 # The game's DLC (add-on content): a folder holding their dumps, each
 # <id>/<version>/romfs (the folder dlc/ of a dump folder, or one DLC's own
 # folder). Unset: dlc/ in the dump folder of exefs, when there is one.
@@ -39,6 +44,18 @@
 # DLC not to copy: their IDs (16 hex digits), separated by spaces. push-dlc
 # renames them on the card to <id>.off, which the runtime skips.
 # dlc_off = <id> <id>
+
+# on (the default): make game builds the title with the game's files (its
+# code, data, DLC that are on, shader and movie packs, the settings app) in
+# it, one NSP to install; deleting the title takes them along. off: the
+# title holds the runtime only and the files go to the SD card.
+# packed = off
+
+# The same choice for the module dump NSP (the title for the first run of a
+# game that loads modules, before they are fetched): on, with the game's
+# files (no shader pack); off, the runtime only, the files on the SD card.
+# Unset: as packed.
+# module_dump_packed = off
 
 # movie_size and movie_fps lines of older desktop apps are not read: the app
 # always re-encodes to at most 1280x720 at 30 fps.

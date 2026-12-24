@@ -15,7 +15,7 @@
 typedef enum {
     O2N_ZLAP_CALM,    /* a background pass */
     O2N_ZLAP_SHORT,   /* below the urgent free memory */
-    O2N_ZLAP_WAITING, /* a game thread waits for memory (it gives up after 2 s) */
+    O2N_ZLAP_WAITING, /* a game thread waits for memory */
 } O2nZlapLevel;
 
 typedef struct {

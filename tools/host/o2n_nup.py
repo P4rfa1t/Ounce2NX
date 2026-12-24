@@ -52,6 +52,7 @@ import shutil
 import struct
 import sys
 import time
+import unicodedata
 
 try:
     from compression import zstd
@@ -85,6 +86,13 @@ class Error(Exception):
     def __init__(self, code, text):
         super().__init__(text)
         self.code, self.text = code, text
+
+
+def mac_folded(name):
+    """Two names are one to macOS when these are the same: it ignores case in
+    every script, and whether an accent is a character of its own."""
+    text = unicodedata.normalize("NFD", name.decode("utf-8", "surrogateescape"))
+    return unicodedata.normalize("NFD", text.casefold())
 
 
 def is_image(v):
@@ -266,6 +274,7 @@ class Nup:
         total = self.ndirs + len(self.files)
         parent = [-1] * self.ndirs
         fold = os.name == "nt" or sys.platform == "darwin"  # names that differ in case collide
+        key_of = mac_folded if sys.platform == "darwin" else bytes.lower if fold else bytes
         for d, (dname, first, count) in enumerate(self.dirs):
             seen = set()
             for s in self.slots[first:first + count]:
@@ -276,7 +285,7 @@ class Nup:
                 if (not nm or nm in (b".", b"..") or b"/" in nm or b"\\" in nm or
                         b"\0" in nm):
                     raise Error("bad_nup", "%r in folder %r is not a plain name" % (nm, dname))
-                key = nm.lower() if fold else nm
+                key = key_of(nm)
                 if key in seen:
                     raise Error("bad_nup", "folder %r holds %r twice%s" %
                                 (dname, nm, " (as names that differ only in case, which "

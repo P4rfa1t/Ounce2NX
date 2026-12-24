@@ -53,6 +53,7 @@ typedef enum {
     O2N_STOP_UNIMPLEMENTED, /* game called a hooked function the runtime lacks */
     O2N_STOP_MEMORY,    /* lazy memory could not map a chunk the game touched */
     O2N_STOP_GPU_MEMORY, /* the GPU driver's memory for this process is used up */
+    O2N_STOP_MODULE_DUMP, /* the module dump is done and a button was pressed (o2n/dumpmode.h) */
 } O2nStopReason;
 
 typedef struct {
@@ -151,6 +152,19 @@ void o2n_gate_reset(void);
 void o2n_gate_note_thread(uint32_t handle);
 /* Copies up to max handles to out; returns how many. */
 uint32_t o2n_gate_threads(uint32_t *out, uint32_t max);
+/* What boot raises the process's kernel limits to: threads (the game's and
+   the runtime's together) and transfer memories. Not more threads than the
+   list above holds: with a game thread it cannot hold, no memory reclaim
+   runs. */
+#define O2N_GATE_THREAD_LIMIT O2N_GATE_MAX_THREADS
+#define O2N_GATE_TMEM_LIMIT 64
+/* CreateThread and CreateTransferMemory calls the kernel refused for one of
+   these limits: those that went through after a wait, and those that did
+   not. */
+typedef struct {
+    uint64_t waited, refused;
+} O2nGateLimits;
+extern O2nGateLimits g_o2n_gate_limits;
 /* A game thread's own priority: what CreateThread or the game's last
    SetThreadPriority gave it. svcGetThreadPriority answers the priority it
    runs at, which is a waiting thread's while it holds a mutex one waits for

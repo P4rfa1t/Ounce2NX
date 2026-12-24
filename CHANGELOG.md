@@ -1,7 +1,59 @@
 # Changes
 
-What each release fixes, adds, improves or removes. The release workflow puts
-a version's list into its release notes (`scripts/release-notes.sh`).
+What each release fixes, adds, improves or removes.
+
+## 0.1.7
+
+Build your games and their shader packs again with this version.
+
+### New
+
+- Donkey Kong Bananza: the frame rate mode "Unlocked", the new default. The
+  game runs at any frame rate up to the FPS limit, at the right speed.
+- Donkey Kong Bananza: the FPS limit can be any number from 20 to 60.
+- Donkey Kong Bananza: frame generation. Choose your own Lossless.dll from
+  Lossless Scaling 3.2.2 or 3.3 in the desktop app.
+- Desktop app: versions for Windows and for Macs with Apple silicon (beta).
+- Titles hold the game's files. "Runtime only" keeps them on the SD card, as
+  before.
+- Titles: when only Ounce2NX changed, the app builds a small update that
+  installs over the title on the console.
+- Desktop app: install a title over USB or the network. The Console page
+  features a standalone NSP installer for Ounce2NX titles and normal games.
+- Desktop app: checks your dump for missing files before a title is built or
+  copied.
+- Settings app: Install a title, from your computer or the SD card. It takes
+  Ounce2NX titles and normal games, updates and DLC, and removes the old
+  version completely.
+- Settings app: Transfer files shows the SD card on your computer over USB.
+- Settings app: a Language setting for each game.
+- Settings app: Check files finds missing and damaged files of a game.
+- Every title shows a start screen while the game loads. A setting turns it
+  off.
+
+### Improved
+
+- Desktop app and settings app: a new, clearer layout.
+- Desktop app: ffmpeg and .NET are included, so you no longer install them
+  yourself.
+- Shader packs build faster, especially on computers with little free memory.
+- Games take less space on the console: shader packs are compressed, and
+  converted movies, menu pictures and shaders replace the originals.
+- Donkey Kong Bananza: a higher and steadier frame rate.
+- Donkey Kong Bananza: fewer stutters when memory gets low.
+- Donkey Kong Bananza: the render resolution and upscaling settings also
+  apply to the map.
+
+### Fixed
+
+- Donkey Kong Bananza: the game stayed at 20 fps after a heavy scene.
+- Some crashes when a game ran out of memory or started too many threads.
+- Desktop app: titles you had built were missing after updating the app.
+
+### Removed
+
+- Donkey Kong Bananza: the frame rate mode "Hold 30 fps". "Unlocked" replaces
+  it.
 
 ## 0.1.6.3
 

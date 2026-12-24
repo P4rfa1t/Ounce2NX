@@ -21,10 +21,12 @@
 #include "o2n/giveback.h"
 #include "o2n/spin.h"
 #include "o2n/lockspin.h"
+#include "o2n/sched.h"
 #include "o2n/util.h"
 
 #define RC_NOT_IMPLEMENTED 0x4201u /* kernel NotImplemented */
 #define RC_INVALID_SIZE 0xCA01u    /* kernel InvalidSize */
+#define RC_OUT_OF_RESOURCE 0xCE01u /* kernel OutOfResource */
 #define RC_OUT_OF_MEMORY 0xD001u   /* kernel OutOfMemory */
 #define RC_INVALID_CURRENT_MEMORY 0xD401u /* kernel InvalidCurrentMemory: range in use */
 #define RC_INVALID_MEMORY_REGION 0xDC01u  /* kernel InvalidMemoryRegion */
@@ -962,8 +964,8 @@ static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
         return 0;
     }
     uint32_t rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gate_gb_ops);
-    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES;) {
-        t += o2n_commit_oom_wait(&g_o2n_commit);
+    O2nOomWaits w = {0};
+    while (o2n_commit_rc_waits(rc) && o2n_commit_oom_more(&g_o2n_commit, &w)) {
         rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gate_gb_ops);
     }
     if (rc && __atomic_fetch_add(&g_gb_fail_logged, 1, __ATOMIC_RELAXED) == 0) {
@@ -983,8 +985,8 @@ static void gb_edges(uint64_t addr, uint64_t size)
         return;
     }
     uint32_t rc = o2n_gb_back_edges(&g_o2n_gb, addr, size, &k_gate_gb_ops);
-    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES;) {
-        t += o2n_commit_oom_wait(&g_o2n_commit);
+    O2nOomWaits w = {0};
+    while (o2n_commit_rc_waits(rc) && o2n_commit_oom_more(&g_o2n_commit, &w)) {
         rc = o2n_gb_back_edges(&g_o2n_gb, addr, size, &k_gate_gb_ops);
     }
     if (rc && __atomic_fetch_add(&g_gb_fail_logged, 1, __ATOMIC_RELAXED) == 0) {
@@ -1002,8 +1004,8 @@ static void lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
     /* Out of memory: ask the supervisor for a reclaim pass and try again, as
        the exception entry does (o2n/commit.h). This thread holds its
        in-flight slot, so the pass leaves its arguments alone. */
-    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES;) {
-        t += o2n_commit_oom_wait(&g_o2n_commit);
+    O2nOomWaits w = {0};
+    while (o2n_commit_rc_waits(rc) && o2n_commit_oom_more(&g_o2n_commit, &w)) {
         rc = o2n_commit_try_range(&g_o2n_commit, addr, size, &chunk);
     }
     if (rc) {
@@ -1257,8 +1259,8 @@ uint32_t o2n_gate_commit(uint64_t addr, uint64_t size)
     }
     uint64_t chunk = 0;
     uint32_t rc = o2n_commit_try_range(&g_o2n_commit, addr, size, &chunk);
-    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES;) {
-        t += o2n_commit_oom_wait(&g_o2n_commit);
+    O2nOomWaits w = {0};
+    while (o2n_commit_rc_waits(rc) && o2n_commit_oom_more(&g_o2n_commit, &w)) {
         rc = o2n_commit_try_range(&g_o2n_commit, addr, size, &chunk);
     }
     if (rc) {
@@ -1455,6 +1457,58 @@ static void phys_free_mib(uint64_t *free_mib)
     *free_mib = (total > used ? total - used : 0) >> 20;
 }
 
+/* CreateThread (0x08) or CreateTransferMemory (0x15) with arguments args (r
+   holds a copy). Both count against limits of the whole process, which boot
+   raises (O2N_GATE_THREAD_LIMIT). The SDK takes the kernel's LimitReached for
+   a program error and stops the game at once (its result 0x1a03); after an
+   OutOfResource it tries a thread again and then tells its caller. So a call
+   that meets the limit waits up to LIMIT_WAIT_NS for another thread or
+   transfer memory to go, and is then answered OutOfResource. After a wait in
+   vain the next calls of that kind get the answer at once for LIMIT_VAIN_NS. */
+#define LIMIT_WAIT_NS 3000000000ull
+#define LIMIT_VAIN_NS 10000000000ull
+#define LIMIT_STEP_NS 10000000ull
+#define LIMIT_LOGGED 16u
+O2nGateLimits g_o2n_gate_limits;
+static uint64_t g_limit_vain_at[2]; /* by kind: tick of the last wait in vain, 0: none */
+static uint32_t g_limit_logged;
+
+static void limited_call(uint32_t n, const uint64_t *args, uint64_t *r)
+{
+    o2n_svc_invoke(r, n);
+    if ((uint32_t)r[0] != O2N_COMMIT_RC_LIMIT) {
+        return;
+    }
+    const uint64_t t0 = armGetSystemTick();
+    uint64_t *const vain_at = &g_limit_vain_at[n == 0x15];
+    const uint64_t vain = __atomic_load_n(vain_at, __ATOMIC_RELAXED);
+    const bool wait = !vain || armTicksToNs(t0 - vain) >= LIMIT_VAIN_NS;
+    uint64_t ns = 0;
+    while (wait && ns < LIMIT_WAIT_NS && (uint32_t)r[0] == O2N_COMMIT_RC_LIMIT) {
+        svcSleepThread((s64)LIMIT_STEP_NS);
+        for (int i = 0; i < 8; i++) {
+            r[i] = args[i];
+        }
+        o2n_svc_invoke(r, n);
+        ns = armTicksToNs(armGetSystemTick() - t0);
+    }
+    const bool refused = (uint32_t)r[0] == O2N_COMMIT_RC_LIMIT;
+    __atomic_add_fetch(refused ? &g_o2n_gate_limits.refused : &g_o2n_gate_limits.waited, 1,
+                       __ATOMIC_RELAXED);
+    if (refused) {
+        if (wait) {
+            __atomic_store_n(vain_at, armGetSystemTick(), __ATOMIC_RELAXED);
+        }
+        r[0] = RC_OUT_OF_RESOURCE;
+    }
+    if (__atomic_fetch_add(&g_limit_logged, 1, __ATOMIC_RELAXED) < LIMIT_LOGGED) {
+        O2N_ERR("limits: the process has as many %s as the kernel allows it; %s after %lu ms",
+                n == 0x08 ? "threads" : "transfer memories",
+                refused ? "the game is told so" : "one went and the game got its own",
+                (unsigned long)(ns / 1000000ull));
+    }
+}
+
 /* MapPhysicalMemory (0x2C) or UnmapPhysicalMemory (0x2D) with arguments in:
    sends it and counts what it did. */
 static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site)
@@ -1468,13 +1522,20 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
     uint32_t rc = (uint32_t)r[0];
     /* A map that fails for want of memory waits for reclaim passes, as the
        runtime's own maps do (o2n/commit.h): on the Switch 2 the game has
-       far more memory, and its own heap holds pages it never wrote. Once
-       two passes found nothing to give back, the failure goes to the game
-       (an SDK may map until a map fails and then trim its caches). */
+       far more memory, and its own heap holds pages it never wrote. The
+       failure goes to the game once two passes found nothing to give back,
+       or after O2N_COMMIT_OOM_TRIES waits (2 s) in which one said anything
+       (an SDK may map until a map fails and then trim its caches). With no
+       answer at all, the supervisor held up, it waits on, up to
+       O2N_COMMIT_OOM_MAX waits. */
     uint32_t tries = 0, timed = 0;
-    uint32_t empty0 = __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE);
-    for (; n == 0x2C && o2n_commit_rc_waits(rc) && timed < O2N_COMMIT_OOM_TRIES &&
-           __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE) - empty0 < 2;
+    const uint32_t empty0 = __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE);
+    const uint32_t answers0 = __atomic_load_n(&g_o2n_commit.oom_answers, __ATOMIC_ACQUIRE);
+    for (; n == 0x2C && o2n_commit_rc_waits(rc) && timed < O2N_COMMIT_OOM_MAX &&
+           __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE) - empty0 <
+               O2N_COMMIT_OOM_EMPTY &&
+           (timed < O2N_COMMIT_OOM_TRIES ||
+            __atomic_load_n(&g_o2n_commit.oom_answers, __ATOMIC_ACQUIRE) == answers0);
          tries++) {
         timed += o2n_commit_oom_wait(&g_o2n_commit);
         for (int i = 0; i < 8; i++) {
@@ -1751,7 +1812,13 @@ void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
                                   ? &g_o2n_feed_waits
                                   : NULL;
     const uint64_t t0 = tw ? armGetSystemTick() : 0;
+    O2nSchedEv *const se = __atomic_load_n(&g_o2n_sched_on, __ATOMIC_RELAXED)
+                               ? o2n_sched_call(n, in, caller_of(f), game_fp)
+                               : NULL;
     dispatch(f, game_fp, in);
+    if (se) {
+        o2n_sched_done(se);
+    }
     if (tw) {
         frame_svc_time(tw, n, armGetSystemTick() - t0, in[0], f, game_fp);
     }
@@ -1890,7 +1957,9 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         int32_t core = (int32_t)r[5];
         int32_t sent = core >= 3 ? fold_core(core, (int32_t)in[4]) : core;
         r[5] = (uint32_t)sent;
-        o2n_svc_invoke(r, 0x08);
+        uint64_t args[8];
+        o2n_memcpy(args, r, sizeof(args));
+        limited_call(0x08, args, r);
         __atomic_fetch_add(&g_o2n_gate_stats.threads_created, 1, __ATOMIC_RELAXED);
         char entry[48];
         o2n_gate_describe(in[1], entry, sizeof(entry));
@@ -2147,6 +2216,9 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
                          n, (unsigned long)in[1], (unsigned long)in[2]);
             }
         }
+        break;
+    case 0x15: /* CreateTransferMemory(-, addr, size, perm) */
+        limited_call(0x15, in, r);
         break;
     case 0x14: /* UnmapSharedMemory(handle, addr, size) */
         if (in[1] && __atomic_load_n(&g_o2n_hid_shmem, __ATOMIC_RELAXED) == in[1]) {

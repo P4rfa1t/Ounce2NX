@@ -129,11 +129,11 @@ def main():
                 items = items[:limit]
             count = collections.Counter()
             missed = []
-            with cf.ThreadPoolExecutor(jobs) as ex:
-                for key, what in ex.map(one, items):
-                    count[what] += 1
-                    if what == "missed":
-                        missed.append(key)
+            need = [(sb.compile_memory(len(i[1][1]), i[1][0]), i) for i in items]
+            for key, what in sb.run_in_memory(jobs, new.memory, sorted(need, key=lambda n: -n[0]), one):
+                count[what] += 1
+                if what == "missed":
+                    missed.append(key)
             print("%s: %d sources: %s" % (work, len(items), ", ".join(
                 "%s %d" % (w, count[w]) for w in ("kept, same", "picked, differs",
                                                    "picked, same", "old failed", "missed"))),

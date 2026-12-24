@@ -46,3 +46,24 @@ bool o2n_dksh_drop_depth(uint8_t *ctl, uint32_t ctl_size, uint8_t *code, uint32_
     memcpy(ph + 48, &zcull, 2);
     return true;
 }
+
+bool o2n_dksh_set_subtiling(uint8_t *ctl, uint32_t ctl_size, uint32_t value)
+{
+    O2nDkshHeader dh;
+    if (ctl_size < sizeof(dh)) {
+        return false;
+    }
+    memcpy(&dh, ctl, sizeof(dh));
+    if (dh.magic != O2N_DKSH_MAGIC || dh.program_count != 1 || dh.control_size > ctl_size ||
+        (uint64_t)dh.programs_offset + 64 > dh.control_size) {
+        return false;
+    }
+    uint8_t *ph = ctl + dh.programs_offset;
+    uint32_t type;
+    memcpy(&type, ph, 4);
+    if (type != 1) {
+        return false;
+    }
+    memcpy(ph + 44, &value, 4);
+    return true;
+}

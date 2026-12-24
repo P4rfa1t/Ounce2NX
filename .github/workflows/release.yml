@@ -1,18 +1,32 @@
-# The prebuilt tools and the AppImage for a release (docs/gui.md, "Prebuilt
-# tools" and "AppImage").
+# The prebuilt tools, the AppImage, the Windows zip, the macOS app and the
+# settings app for a release (docs/gui.md, "Prebuilt tools", "AppImage",
+# "Windows" and "macOS").
 #
-# Runs for a pushed tag v*, and by hand (Actions > release > Run workflow).
+# Runs for a pushed tag v*, and by hand (Actions > release > Run workflow),
+# there also for one system only.
 # Pushes to branches start nothing. The results go up as workflow
 # artifacts; only a tag's run makes a release, and that one is a DRAFT:
-# nothing is public until someone publishes it.
+# nothing is public until someone publishes it. A run by hand with "test"
+# does all the same up to that draft and keeps nothing to download: the jobs
+# hand their files on through the cache (.github/actions/keep and take).
 #
-# Linux only (Windows runs the AppImage in WSL2: docs/gui.md, "AppImage").
 # The Linux tools are built on Ubuntu 22.04, the oldest system they are for
-# (scripts/build-toolkit.py checks it).
+# (scripts/build-toolkit.py checks it). Windows' are built on Linux too and
+# checked on Windows. macOS' are built and checked on a Mac.
 name: release
 
 on:
   workflow_dispatch:
+    inputs:
+      system:
+        description: Build for
+        type: choice
+        options: [all, linux, windows, macos]
+        default: all
+      test:
+        description: Only a test (all of it, but no release and no files to download)
+        type: boolean
+        default: false
   push:
     tags: ["v*"]
 
@@ -35,11 +49,20 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends git make cmake ninja-build patch ca-certificates \
-            g++ meson python3-mako bison flex
+            g++ meson python3-mako bison flex zstd
           need=""
           for p in deko3d uam switch-glm; do dkp-pacman -Q "$p" >/dev/null 2>&1 || need="$need $p"; done
           if [ -n "$need" ]; then dkp-pacman -Sy --noconfirm $need; fi
       - uses: actions/checkout@v7
+      # Before an hour of builds: the tag, the version and its list fit.
+      - name: Check the version
+        run: |
+          ver="$(sed -n 's/.*O2N_VERSION "\(.*\)".*/\1/p' include/o2n/version.h)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$ver" ]; then
+            echo "the tag is $GITHUB_REF_NAME, the version $ver" >&2
+            exit 1
+          fi
+          ./scripts/release-notes.sh "$ver" > /dev/null
       - name: Build
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -60,16 +83,17 @@ jobs:
           grep -h "_NEWLIB_VERSION " "$DEVKITPRO/devkitA64/aarch64-none-elf/include/_newlib_version.h" || true
       - name: Collect
         run: |
-          mkdir -p out/build out/external/bin
-          cp build/o2n-game.nso build/Ounce2NX.nro out/build/
-          cp "$DEVKITPRO/tools/bin/npdmtool" "$DEVKITPRO/tools/bin/nacptool" out/external/bin/
-      - uses: actions/upload-artifact@v7
+          mkdir -p switch/build switch/external/bin
+          cp build/o2n-game.nso build/Ounce2NX.nro switch/build/
+          cp "$DEVKITPRO/tools/bin/npdmtool" "$DEVKITPRO/tools/bin/nacptool" switch/external/bin/
+      - uses: ./.github/actions/keep
         with:
           name: switch
-          path: out/
-          if-no-files-found: error
+          path: switch/
+          test: ${{ inputs.test }}
 
   linux:
+    if: ${{ !inputs.system || inputs.system == 'all' || inputs.system == 'linux' }}
     needs: switch
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -81,32 +105,37 @@ jobs:
       - name: Host tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends meson ninja-build python3-mako python3-venv
-          # No jemalloc: the toolkit's uam may link only the C and C++ runtimes.
-          if pkg-config --exists jemalloc; then
-            echo "jemalloc is installed; uam would link it" >&2
-            exit 1
-          fi
-      - uses: actions/download-artifact@v8
+          sudo apt-get install -y --no-install-recommends meson ninja-build python3-mako python3-venv nasm
+      - uses: ./.github/actions/take
         with:
           name: switch
-          path: .
+          path: switch
+          test: ${{ inputs.test }}
       - name: Build
         run: |
+          mkdir -p build external/bin
+          cp switch/build/* build/
+          cp switch/external/bin/* external/bin/
           chmod +x external/bin/npdmtool external/bin/nacptool
           ./scripts/build-hacbrewpack.sh
           # The translator with the .NET runtime beside it: users need no .NET.
           O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh
+          ./scripts/build-ffmpeg.sh
+          ./scripts/build-astc.sh
           # The settings app's licence texts come from borealis's checkout.
           ./scripts/fetch-borealis.sh
           python3 scripts/build-toolkit.py --out dist
       - name: Check the translator of the toolkit
         run: external/xlate/o2n_xlate selftest
-      - uses: actions/upload-artifact@v7
+      - name: Check the toolkit's ffmpeg
+        run: external/bin/ffmpeg -hide_banner -encoders | grep libvpx-vp9
+      - name: Check the toolkit's picture converter
+        run: (external/bin/o2n-astc < /dev/null 2>&1 || true) | grep "no jobs"
+      - uses: ./.github/actions/keep
         with:
           name: toolkit-linux-x86_64
           path: dist/
-          if-no-files-found: error
+          test: ${{ inputs.test }}
 
   appimage:
     # The desktop app with its Python and the toolkit of this commit; built
@@ -128,10 +157,11 @@ jobs:
             libxi-dev libxfixes-dev libxss-dev libxkbcommon-dev libwayland-dev \
             wayland-protocols libdecor-0-dev libegl1-mesa-dev libgl1-mesa-dev \
             libgles2-mesa-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/take
         with:
           name: toolkit-linux-x86_64
           path: dist
+          test: ${{ inputs.test }}
       - name: Build
         run: ./scripts/build-appimage.sh --toolkit dist --out out
       - name: Test on Ubuntu 22.04
@@ -142,45 +172,234 @@ jobs:
             docker run --rm -v "$PWD:/w:ro" -w /w "$img" \
               bash /w/scripts/test-appimage.sh /w/out/Ounce2NX-x86_64.AppImage
           done
-      - uses: actions/upload-artifact@v7
+      - uses: ./.github/actions/keep
         with:
           name: appimage-linux-x86_64
           path: out/Ounce2NX-x86_64.AppImage
-          if-no-files-found: error
+          test: ${{ inputs.test }}
+
+  windows:
+    # The toolkit and the desktop app for Windows, built with the MinGW-w64
+    # cross compiler. Ubuntu 24.04: 22.04's compiler is GCC 10.
+    if: ${{ !inputs.system || inputs.system == 'all' || inputs.system == 'windows' }}
+    needs: switch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      O2N_TARGET: windows
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+      - name: Host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ g++-mingw-w64-x86-64-posix \
+            make cmake ninja-build meson python3-mako python3-pip bison flex autoconf automake \
+            pkg-config nasm patch curl bzip2 xz-utils zip
+      # In a folder of its own: its npdmtool and nacptool are Linux's.
+      - uses: ./.github/actions/take
+        with:
+          name: switch
+          path: switch
+          test: ${{ inputs.test }}
+      - name: Build
+        run: |
+          mkdir -p build
+          cp switch/build/o2n-game.nso switch/build/Ounce2NX.nro build/
+          ./scripts/build-hacbrewpack.sh
+          ./scripts/build-switch-tools.sh
+          ./scripts/build-libusb.sh
+          O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh
+          ./scripts/build-ffmpeg.sh
+          ./scripts/build-astc.sh
+          ./scripts/fetch-borealis.sh
+          python3 scripts/build-toolkit.py --out dist
+          ./scripts/build-windows.sh --toolkit dist --out out
+      - uses: ./.github/actions/keep
+        with:
+          name: toolkit-windows-x86_64
+          path: dist/
+          test: ${{ inputs.test }}
+      - uses: ./.github/actions/keep
+        with:
+          name: app-windows-x86_64
+          path: out/Ounce2NX-windows-x86_64.zip
+          test: ${{ inputs.test }}
+
+  windows-test:
+    # On Windows itself, in Git's shell.
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/take
+        with:
+          name: app-windows-x86_64
+          path: out
+          test: ${{ inputs.test }}
+      - name: Test on Windows
+        run: ./scripts/test-windows.sh out/Ounce2NX-windows-x86_64.zip
+
+  macos:
+    # The toolkit and the desktop app for Macs with Apple silicon.
+    if: ${{ !inputs.system || inputs.system == 'all' || inputs.system == 'macos' }}
+    needs: switch
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+      - name: Host tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          need=""
+          for f in autoconf automake bison cmake ninja pkgconf; do
+            brew list --formula "$f" >/dev/null 2>&1 || need="$need $f"
+          done
+          if [ -n "$need" ]; then brew install --quiet $need; fi
+      # In a folder of its own: its npdmtool and nacptool are Linux's.
+      - uses: ./.github/actions/take
+        with:
+          name: switch
+          path: switch
+          test: ${{ inputs.test }}
+      # A Mac to look at a fault on is rare: a run names every tool that does
+      # not build, and the steps below go on after a failed test.
+      - name: Build the tools
+        id: tools
+        env:
+          O2N_XLATE_SELF_CONTAINED: "1"
+        run: |
+          mkdir -p build
+          cp switch/build/o2n-game.nso switch/build/Ounce2NX.nro build/
+          failed=""
+          for t in hacbrewpack switch-tools libusb shader-tools ffmpeg astc; do
+            "./scripts/build-$t.sh" || failed="$failed $t"
+          done
+          if [ -n "$failed" ]; then echo "::error::not built:$failed"; exit 1; fi
+          ./scripts/fetch-borealis.sh
+          python3 scripts/build-toolkit.py --out dist
+      - name: Compile the app without the tools
+        if: ${{ inputs.test && failure() && steps.tools.outcome == 'failure' }}
+        run: ./scripts/build-gui.sh
+      - name: Build the app
+        id: app
+        run: ./scripts/build-macapp.sh --toolkit dist --out out
+      - name: Test
+        run: ./scripts/test-macapp.sh out/Ounce2NX-macos-arm64-beta.zip
+      - name: Check the translator of the toolkit
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: external/xlate/o2n_xlate selftest
+      - name: Open its window
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        run: ./scripts/test-macapp.sh --window shots out/Ounce2NX-macos-arm64-beta.zip
+      # A test keeps no files: its pictures go into the log, as PNG in base64.
+      - name: Print the pictures of its window
+        if: ${{ inputs.test && !cancelled() && steps.app.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          python3 -I - shots/*.ppm <<'EOF'
+          import base64, struct, sys, zlib
+          def part(kind, data):
+              return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+          for path in sys.argv[1:]:
+              with open(path, "rb") as f:
+                  f.readline()
+                  w, h = map(int, f.readline().split())
+                  f.readline()
+                  px = f.read()
+              rows = b"".join(b"\0" + px[y * w * 3:(y + 1) * w * 3] for y in range(h))
+              png = (b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">2I5B", w, h, 8, 2, 0, 0, 0)) +
+                     part(b"IDAT", zlib.compress(rows, 9)) + part(b"IEND", b""))
+              print("picture %s, %d x %d" % (path, w, h))
+              text = base64.b64encode(png).decode()
+              for at in range(0, len(text), 4000):
+                  print(text[at:at + 4000])
+              print("picture end")
+          EOF
+      - uses: ./.github/actions/keep
+        with:
+          name: toolkit-macos-arm64
+          path: dist/
+          test: ${{ inputs.test }}
+      - uses: ./.github/actions/keep
+        with:
+          name: app-macos-arm64
+          path: out/Ounce2NX-macos-arm64-beta.zip
+          test: ${{ inputs.test }}
 
   release:
-    # Only for a tag, and only as a draft.
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [linux, appimage]
+    # Only for a tag, and only as a draft. A test of all systems puts the
+    # files together too, and ends there.
+    if: ${{ startsWith(github.ref, 'refs/tags/') || (inputs.test && inputs.system == 'all') }}
+    needs: [switch, linux, appimage, windows, windows-test, macos]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      # Every system's toolkit zip straight into parts/. Without
-      # merge-multiple, v8 puts a single match there too, but several in
-      # subfolders (v4 always used subfolders), so the path would depend on
-      # how many systems there are.
-      - uses: actions/download-artifact@v8
+      # Each into a folder of its own: the toolkits bring the source zips of
+      # hacBrewPack, ffmpeg and libusb under the same names.
+      - uses: ./.github/actions/take
         with:
-          pattern: toolkit-*
-          path: parts
-          merge-multiple: true
-      - uses: actions/download-artifact@v8
+          name: toolkit-linux-x86_64
+          path: parts/linux
+          test: ${{ inputs.test }}
+      - uses: ./.github/actions/take
+        with:
+          name: toolkit-windows-x86_64
+          path: parts/windows
+          test: ${{ inputs.test }}
+      - uses: ./.github/actions/take
         with:
           name: appimage-linux-x86_64
-          path: appimage
+          path: parts/appimage
+          test: ${{ inputs.test }}
+      - uses: ./.github/actions/take
+        with:
+          name: app-windows-x86_64
+          path: parts/app-windows
+          test: ${{ inputs.test }}
+      - uses: ./.github/actions/take
+        with:
+          name: toolkit-macos-arm64
+          path: parts/macos
+          test: ${{ inputs.test }}
+      - uses: ./.github/actions/take
+        with:
+          name: app-macos-arm64
+          path: parts/app-macos
+          test: ${{ inputs.test }}
+      - uses: ./.github/actions/take
+        with:
+          name: switch
+          path: parts/switch
+          test: ${{ inputs.test }}
+      - name: Put the files together
+        run: |
+          python3 -I scripts/release-files.py parts dist
+          (cd dist && sha256sum -c SHA256SUMS)
+          # The version's list in CHANGELOG.md; without one, no release.
+          ver="$(sed -n 's/.*O2N_VERSION "\(.*\)".*/\1/p' include/o2n/version.h)"
+          ./scripts/release-notes.sh "$ver" > notes.md
+          cat notes.md
       - name: Draft release
+        if: ${{ startsWith(github.ref, 'refs/tags/') && !inputs.test }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir dist
-          cp parts/*.zip dist/
-          cp appimage/*.AppImage dist/
-          # The sums of exactly these files (each system's job wrote its own).
-          (cd dist && sha256sum *.zip *.AppImage > SHA256SUMS)
-          # The version's list in CHANGELOG.md; without one, no release.
-          ./scripts/release-notes.sh "$GITHUB_REF_NAME" > notes.md
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
             --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md dist/*

@@ -15,6 +15,16 @@
  *   records (O2nPackC2Tex[nc2tex]), padding to 8, then one single-program
  *   DKSH module.
  *
+ * A compressed pack (O2N_PACK_MAGIC_Z) holds the same entries, each packed on
+ * its own: O2nPackIndex[count + 1], the last one only the end of the data
+ * (key ~0, size 0), then the entries one behind the other, so an entry's
+ * stored bytes end where the next one's start. off is where they start, size
+ * the entry's size unpacked. The stored form is a raw deflate stream of the
+ * entry with the code section of its module put in another order: of each
+ * full O2N_PACK_Z_GROUP bytes (a scheduling word, then three instructions)
+ * all the scheduling words first, then all the instructions, then what is
+ * left. o2n/packz.h unpacks it.
+ *
  * Pair slots: textures, images and storage buffers name the game's slot. A
  * uniform buffer pair names the hardware constant bank the shader reads:
  * banks O2N_PACK_CBUF_GAME and up are the game's uniform buffer slots (bank
@@ -66,7 +76,18 @@
    after the pack was made (a compiler fix) replace the parts' entries for
    the same keys without sending the whole pack again. */
 #define O2N_PACK_FIX_NAME "shaders.fix.pack"
+/* Optional, for measuring shader compiler changes: other builds of some of the
+   pack's shaders, up to O2N_PACK_ALTS packs of them. The runtime loads all
+   and draws with each in turn, O2N_PACK_ALT_FRAMES frames at a time from the
+   first to the last and back (A B B A), and the frame pacing log gives the
+   GPU time of each. A shader whose bindings differ from the pack's is left
+   out of its pack: the game's own stands in. */
+#define O2N_PACK_ALTS 3
+#define O2N_PACK_ALT_NAMES {"shaders.alt.pack", "shaders.alt2.pack", "shaders.alt3.pack"}
+#define O2N_PACK_ALT_FRAMES 8u
 #define O2N_PACK_MAGIC "O2NSHPK1"
+#define O2N_PACK_MAGIC_Z "O2NSHPK2" /* compressed */
+#define O2N_PACK_Z_GROUP 32u
 #define O2N_PACK_MAX (1u << 20)
 #define O2N_PACK_TEX_FROM_IMAGE 0x80u
 #define O2N_PACK_SBUF_FROM_UBO 0x40u
@@ -140,6 +161,15 @@ typedef struct {
     uint16_t samp; /* byte offset of the sampler word; the sampler ID for O2N_PACK_C2_SAMP_IMM */
 } O2nPackC2Tex;
 
+/* Where an entry's module starts: after its header, pairs and bank 2
+   records, at a multiple of 8. */
+static inline uint32_t o2n_pack_entry_header(const O2nPackEntry *pe)
+{
+    uint32_t nb = (uint32_t)pe->ncbuf + pe->ntex + pe->nimg + pe->nsbuf;
+    return (uint32_t)((sizeof(O2nPackEntry) + nb * 2 + pe->nc2tex * sizeof(O2nPackC2Tex) + 7) &
+                      ~7u);
+}
+
 _Static_assert(sizeof(O2nPackHeader) == 16, "pack header");
 _Static_assert(sizeof(O2nPackIndex) == 16, "pack index");
 _Static_assert(sizeof(O2nPackEntry) == 8, "pack entry");
@@ -161,6 +191,46 @@ typedef struct {
     uint8_t pairs[16][2];
 } O2nSbufEntry;
 _Static_assert(sizeof(O2nSbufEntry) == 48, "storage slot correction");
+
+/* A placeholder: what the game data on the card has in place of the code of
+   a shader the pack holds (tools/host/o2n_placeholders.py). The code area
+   keeps its length and the shader's own constants (from control +0x40 on);
+   before them stands O2N_PLACEHOLDER_MAGIC, u32 count, u32 0 and count times
+   {u64 hash, u64 key}, one for each control section that names this code,
+   then zeros. hash: FNV-1a (64 bits) of the control section's bytes the key
+   is made of; key: the key of the original. */
+#define O2N_PLACEHOLDER_MAGIC "O2NSHKEY"
+#define O2N_PLACEHOLDER_HEAD 16u
+#define O2N_PLACEHOLDER_ROW 16u
+
+/* The key a placeholder at code (room bytes before the constants) has for
+   the control section with this hash: 1 with *key set, 0 when there is no
+   placeholder, -1 when it does not name that control section. */
+static inline int o2n_placeholder_key(const uint8_t *code, uint32_t room, uint64_t hash,
+                                      uint64_t *key)
+{
+    uint64_t magic, want;
+    if (room < O2N_PLACEHOLDER_HEAD + O2N_PLACEHOLDER_ROW) {
+        return 0;
+    }
+    __builtin_memcpy(&magic, code, 8);
+    __builtin_memcpy(&want, O2N_PLACEHOLDER_MAGIC, 8);
+    if (magic != want) {
+        return 0;
+    }
+    uint32_t n;
+    __builtin_memcpy(&n, code + 8, 4);
+    for (uint32_t i = 0; i < n && i < (room - O2N_PLACEHOLDER_HEAD) / O2N_PLACEHOLDER_ROW; i++) {
+        const uint8_t *row = code + O2N_PLACEHOLDER_HEAD + O2N_PLACEHOLDER_ROW * i;
+        uint64_t h;
+        __builtin_memcpy(&h, row, 8);
+        if (h == hash) {
+            __builtin_memcpy(key, row + 8, 8);
+            return 1;
+        }
+    }
+    return -1;
+}
 
 #define O2N_DKSH_MAGIC 0x48534B44u /* "DKSH" */
 typedef struct {

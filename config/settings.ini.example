@@ -18,6 +18,9 @@ retry_stop = off
 # on: a status strip at the bottom of the screen over the game's picture
 # (frames, activity, the newest log lines); off: the game's picture only.
 overlay = off
+# on: the title's start screen before the game, where + or - opens the
+# settings app; off: the game starts at once.
+start_screen = on
 # on: holding Capture records video. The runtime sets 96 MiB of the game's
 # memory aside for the recording at every start; off: nothing is set aside.
 video_capture = off
@@ -32,12 +35,32 @@ render = 1280x720
 # on: lower the 3D scene, as far as dynamic_floor, to hold fps_limit.
 dynamic = on
 dynamic_floor = 640x360
+# full | 2048 | 1024 | 512 | 256 | 128: the longest side, in pixels, a texture
+# is drawn at. Without the line: the default of the game's profile.
+# texture_size = full
+# on: compress the game's heap memory when memory runs short. Without the
+# line: the default of the game's profile.
+# ram_compression = off
+# off | service | on: what runs on the console's 4th CPU core. service: the
+# runtime's graphics thread; on: the game's threads for it too. Without the
+# line: the default of the game's profile.
+# fourth_core = off
 # Not in the settings app. 720: the console scales the 1280x720 picture to
 # the TV when docked; 1080: the runtime stretches it to 1920x1080 itself.
 # docked_output = 720
 # off: the game's own frame rate; 20 to 60: at most that many frames a second.
 # Also the frame rate dynamic resolution aims for; with off, it stays off.
 fps_limit = 30
+# off | quality | performance: frames made between the game's own, so 30, 20
+# or 15 frames a second are shown at 60 (or at 30: frame_generation_target);
+# only for a game whose profile offers it. Without the line: the profile's
+# default.
+# frame_generation = off
+# 60 | 30 | auto: the frames a second frame generation shows. 30: a game at 20
+# or 15 frames a second is shown at 30, with fewer frames made; a game at 30
+# is shown as it is. auto: 60 for a game at 30, 30 for one at 20 or 15.
+# Without the line: the profile's default (60 without one).
+# frame_generation_target = 60
 # handheld | docked | auto: the mode the game is told. handheld: also in a
 # docked console, which scales the picture to the TV; auto: the console's own.
 console_mode = handheld
@@ -45,10 +68,19 @@ console_mode = handheld
 # 0x00010000. Without the line: the default of the game's profile (0x92220007
 # if it names none).
 # performance_profile = 0x92220007
+# The language the game is told: a language code such as en-US or pt-BR, or
+# console (the console's own). Without the line: the default of the game's
+# profile (the console's if it names none).
+# language = console
 # on: rendering diagnostics (pass summaries, command captures, readback and
 # screen dumps in the log folder) on fixed frames. Each stops the game for
 # seconds; off: none.
 diagnostics = off
+# on: time every draw in one frame of 150 for the log; those frames run
+# slower.
+draw_timing = off
+# on: pressing both sticks in at once saves a draw dump of the next 2 frames.
+draw_dump_sticks = off
 # The player's choice for one of the game's option sets (its game.ini option
 # lines), one line each: option = <name> on|off. Without a line, the game's
 # default applies.

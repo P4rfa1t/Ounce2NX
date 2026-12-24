@@ -12,17 +12,65 @@ namespace
 {
 using namespace o2n::desk;
 
+NVGcolor sideColor()
+{
+    return nvgRGB(23, 29, 32);
+}
+
+// The app's symbol, drawn: the icon's picture is too fine for this size.
+class Logo : public brls::View
+{
+  public:
+    static constexpr float WIDTH = 28;
+
+    Logo()
+    {
+        setDimensions(WIDTH, WIDTH);
+        setShrink(0);
+    }
+
+    void draw(NVGcontext* vg, float x, float y, float, float height, brls::Style,
+              brls::FrameContext*) override
+    {
+        y += (height - 21) / 2;
+        console(vg, x, y, "2", color::text());
+        console(vg, x + WIDTH - W, y + 21 - H, "1", color::accent());
+    }
+
+  private:
+    static constexpr float W = 18, H = 12, LINE = 1.5f;
+
+    void console(NVGcontext* vg, float x, float y, const char* digit, NVGcolor ink)
+    {
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, x + LINE / 2, y + LINE / 2, W - LINE, H - LINE, 2.5f);
+        nvgFillColor(vg, a(sideColor())); // covers the one behind it
+        nvgFill(vg);
+        nvgStrokeColor(vg, a(ink));
+        nvgStrokeWidth(vg, LINE);
+        nvgStroke(vg);
+        int face = brls::Application::getFont("o2n-semibold");
+        nvgFontFaceId(vg, face >= 0 ? face : brls::Application::getDefaultFont());
+        nvgFontSize(vg, 9);
+        nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+        nvgFillColor(vg, a(ink));
+        nvgText(vg, x + W / 2, y + H / 2, digit, nullptr);
+    }
+};
+
 class NavItem : public Pressable
 {
   public:
+    static constexpr float PADDING = 10, ICON = 18;
+
     NavItem(uint32_t glyph, const std::string& label, std::function<void()> f)
         : Pressable(std::move(f))
     {
         setAxis(brls::Axis::ROW);
         setAlignItems(brls::AlignItems::CENTER);
         setHeight(CONTROL_HEIGHT);
-        setPadding(0, 10, 0, 10);
-        icon = new Icon(glyph, 18, color::text3());
+        setPadding(0, PADDING, 0, PADDING);
+        icon = new Icon(glyph, ICON, color::text3());
         addView(icon);
         name = text(label, size::body, color::text2());
         name->setMarginLeft(gap::m);
@@ -60,7 +108,7 @@ class NavItem : public Pressable
             nvgFill(vg);
         }
         if (isFocused() && focusVisible()) {
-            drawFocusRing(vg, x + 1, y + 1, width - 2, height - 2, CONTROL_RADIUS);
+            drawRowRing(vg, x, y, width, height, CONTROL_RADIUS);
         }
     }
 
@@ -81,29 +129,26 @@ class Shell : public brls::Box
     Shell()
         : Box(brls::Axis::ROW)
         , listener([this](const std::string& key) {
-            if (key.empty() || key == "doctor" || key == "games") {
+            if (key.empty() || key == "doctor" || key == "games" || key == "bundled") {
                 fillSide();
             }
         })
     {
         setBackgroundColor(color::window());
-        auto side = vbox();
+        auto side = new Pane();
         // A button's width beside its padding.
         side->setWidth(BUTTON_WIDTH + 2 * gap::m);
         side->setShrink(0);
-        side->setBackgroundColor(nvgRGB(23, 29, 32));
+        side->setBackgroundColor(sideColor());
         side->setPadding(gap::l, gap::m, gap::l, gap::m);
 
-        auto brand = hbox();
-        brand->setPadding(gap::xs, gap::s, gap::l, gap::s);
-        auto logo = new brls::Image();
-        logo->setImageFromRes("img/o2n_icon.png");
-        logo->setWidth(28);
-        logo->setHeight(28);
-        logo->setCornerRadius(6);
-        brand->addView(logo);
+        // The symbol above the pages' icons, the name above their names.
+        auto brand       = hbox();
+        const float left = NavItem::PADDING + NavItem::ICON / 2 - Logo::WIDTH / 2;
+        brand->setPadding(gap::xs, gap::s, gap::l, left);
+        brand->addView(new Logo());
         auto name = text("Ounce2NX", 15, color::text(), Face::SemiBold);
-        name->setMarginLeft(gap::m - 2);
+        name->setMarginLeft(NavItem::PADDING + NavItem::ICON + gap::m - left - Logo::WIDTH);
         brand->addView(name);
         side->addView(brand);
 
@@ -128,14 +173,9 @@ class Shell : public brls::Box
             nav.push_back(n);
         }
         side->addView(spacer());
-        repoPath = new PathText("", size::caption, color::text3());
-        repoPath->setGrow(0);
-        repoPath->setMarginLeft(gap::s);
-        side->addView(repoPath);
-        repoNote = text("", size::caption, color::text3());
-        repoNote->setMarginLeft(gap::s);
-        repoNote->setMarginTop(2);
-        side->addView(repoNote);
+        version = text("", size::caption, color::text3());
+        version->setMarginLeft(NavItem::PADDING);
+        side->addView(version);
         addView(side);
 
         auto edge = new brls::Box();
@@ -186,7 +226,7 @@ class Shell : public brls::Box
             break;
         }
         page->setGrow(1);
-        content->addView(page);
+        addPage(content, page);
     }
 
     void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
@@ -201,25 +241,18 @@ class Shell : public brls::Box
     TaskListener listener;
     std::vector<NavItem*> nav;
     brls::Box* content;
-    PathText* repoPath;
-    Text* repoNote;
+    Text* version;
     int current = -1;
 
     void fillSide()
     {
-        const std::string& repo = settings().repo;
-        repoPath->setPath(repo);
-        const json::Value& h = hello();
-        if (repo.empty()) {
-            repoNote->setText("No checkout chosen");
-        } else if (!h["commit"].str().empty()) {
-            repoNote->setText("Commit " + h["commit"].str().substr(0, 12));
-        } else {
-            repoNote->setText("");
-        }
+        // The source in use; its folder and commit are under Settings.
+        std::string v = hello()["version"].str();
+        version->setText(v.empty() ? " " : "Version " + v);
         // Setup gets a dot while something is missing.
-        const Task& d = task("doctor");
-        bool missing = d.ran && !d.ok;
+        const Task& d   = task("doctor");
+        const Task& own = task("bundled");
+        bool missing    = (d.ran && !d.ok) || (own.ran && !own.running && !own.ok);
         const json::Value& checks = d.result["checks"];
         for (size_t i = 0; i < checks.size(); i++) {
             missing = missing || checks[i]["status"].str() == "missing";
@@ -318,8 +351,8 @@ void askTrust(const std::string& path, std::function<void()> then)
 {
     std::string from = checkoutSource(path);
     desk::confirm("Use this download?",
-                  from + "\n\nIts scripts run on this computer, with your keyset's path and "
-                         "your console's login. Use it only if you trust where it came from.",
+                  from + "\n\nIts scripts run on this computer and can read your console keys. "
+                         "Use it only if you trust it",
                   "Use it",
                   [path, then] {
                       trustCheckout(path);
@@ -349,7 +382,7 @@ std::string joinAnd(const std::vector<std::string>& items)
 bool useRepo(const std::string& path, std::string& why, std::function<void()> after)
 {
     if (enginePath(path).empty()) {
-        why = path + " is not an Ounce2NX checkout (it has no tools/engine/o2n_engine.py).";
+        why = "No tools/engine/o2n_engine.py in " + path;
         return false;
     }
     // The checkout in use already: nothing to switch, nothing to stop.
@@ -381,8 +414,8 @@ bool useRepo(const std::string& path, std::string& why, std::function<void()> af
     // Switching stops what runs for the checkout now: ask first.
     std::vector<std::string> work = runningWork();
     if (!work.empty()) {
-        desk::confirm("Switch the checkout?",
-                      joinAnd(work) + " would stop.",
+        desk::confirm("Switch the source folder?",
+                      joinAnd(work) + " would stop",
                       "Stop and switch", go, true);
         return true;
     }

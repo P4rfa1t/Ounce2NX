@@ -431,7 +431,8 @@ int o2n_romfs_pack_open(const uint8_t *d, size_t len, O2nRomfsPackIndex *ix, cha
                         size_t errsz)
 {
     o2n_memset(ix, 0, sizeof(*ix));
-    if (len < 0x18 || o2n_memcmp(d, O2N_ROMFS_PACK_MAGIC, 8) != 0) {
+    const bool holes = len >= 0x18 && o2n_memcmp(d, O2N_ROMFS_PACK_MAGIC_HOLES, 8) == 0;
+    if (len < 0x18 || (!holes && o2n_memcmp(d, O2N_ROMFS_PACK_MAGIC, 8) != 0)) {
         o2n_snprintf(err, errsz, "not a packed RomFS index (magic)");
         return -1;
     }
@@ -457,13 +458,68 @@ int o2n_romfs_pack_open(const uint8_t *d, size_t len, O2nRomfsPackIndex *ix, cha
         }
         sum += ix->sizes[k];
     }
+    ix->next = 0x18 + 8 * (size_t)ix->parts;
+    if (holes) {
+        ix->holes = len >= ix->next + 8 ? o2n_rd32(d + ix->next) : 0;
+        ix->holes_at = ix->next + 8;
+        if (ix->holes == 0 || ix->holes > O2N_ROMFS_PACK_HOLES_MAX ||
+            len < ix->holes_at + 16ull * ix->holes) {
+            o2n_snprintf(err, errsz, "%u holes (1 to %u)", ix->holes, O2N_ROMFS_PACK_HOLES_MAX);
+            return -1;
+        }
+        uint64_t end = 0;
+        for (uint32_t k = 0; k < ix->holes; k++) {
+            const uint8_t *h = d + ix->holes_at + 16 * (size_t)k;
+            uint64_t off = o2n_rd64(h), n = o2n_rd64(h + 8);
+            if ((k && off <= end) || n == 0 || off > ix->data_size || n > ix->data_size - off) {
+                o2n_snprintf(err, errsz, "hole %u at 0x%lx (0x%lx bytes) is out of place", k,
+                             (unsigned long)off, (unsigned long)n);
+                return -1;
+            }
+            end = off + n;
+            sum += n;
+        }
+        ix->next = ix->holes_at + 16 * (size_t)ix->holes;
+    }
     if (sum != ix->data_size) {
         o2n_snprintf(err, errsz, "the data parts add up to 0x%lx bytes, the index says 0x%lx",
                      (unsigned long)sum, (unsigned long)ix->data_size);
         return -1;
     }
-    ix->next = 0x18 + 8 * (size_t)ix->parts;
     return 0;
+}
+
+void o2n_romfs_pack_holes(const uint8_t *d, const O2nRomfsPackIndex *ix, O2nRomfsHole *out)
+{
+    uint64_t before = 0;
+    for (uint32_t k = 0; k < ix->holes; k++) {
+        const uint8_t *h = d + ix->holes_at + 16 * (size_t)k;
+        out[k] = (O2nRomfsHole){.offset = o2n_rd64(h), .length = o2n_rd64(h + 8), .before = before};
+        before += out[k].length;
+    }
+}
+
+bool o2n_romfs_hole_at(const O2nRomfsHole *h, uint32_t n, uint64_t off, uint64_t *stored,
+                       uint64_t *left)
+{
+    uint32_t lo = 0, hi = n; /* the first hole that starts after off */
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (h[mid].offset <= off) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    const O2nRomfsHole *p = lo ? &h[lo - 1] : NULL;
+    if (p && off - p->offset < p->length) {
+        *stored = 0;
+        *left = p->length - (off - p->offset);
+        return true;
+    }
+    *stored = off - (p ? p->before + p->length : 0);
+    *left = lo < n ? h[lo].offset - off : UINT64_MAX;
+    return false;
 }
 
 int o2n_romfs_pack_next(const uint8_t *d, size_t len, O2nRomfsPackIndex *ix,
@@ -568,6 +624,67 @@ int o2n_rovl_parse(const uint8_t *d, size_t n, uint64_t pack_size, O2nRovlEntry 
     return (int)count;
 }
 
+int o2n_rfil_parse(const uint8_t *d, size_t n, uint64_t pack_size, O2nRfilEntry *out, uint32_t max,
+                   char *err, size_t errsz)
+{
+    if (n < O2N_RFIL_HEADER || o2n_memcmp(d, O2N_RFIL_MAGIC, 8) != 0) {
+        return rovl_err(err, errsz, "not a pack of RomFS files", UINT32_MAX);
+    }
+    uint32_t count = o2n_rd32(d + 8);
+    if (o2n_rd32(d + 12) != O2N_RFIL_ENTRY) {
+        return rovl_err(err, errsz, "unknown entry size", UINT32_MAX);
+    }
+    if (count > max || count > O2N_RFIL_MAX) {
+        return rovl_err(err, errsz, "too many entries", UINT32_MAX);
+    }
+    uint64_t table_end = O2N_RFIL_HEADER + (uint64_t)count * O2N_RFIL_ENTRY;
+    if (table_end > n || table_end > pack_size) {
+        return rovl_err(err, errsz, "the entry table is cut short", UINT32_MAX);
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *e = d + O2N_RFIL_HEADER + (size_t)i * O2N_RFIL_ENTRY;
+        O2nRfilEntry *o = &out[i];
+        size_t pl = 0;
+        while (pl < O2N_RFIL_PATH && e[pl]) {
+            pl++;
+        }
+        if (pl == 0 || pl == O2N_RFIL_PATH || e[0] == '/') {
+            return rovl_err(err, errsz, "bad path", i);
+        }
+        o2n_memset(o->path, 0, sizeof(o->path));
+        o2n_memcpy(o->path, e, pl);
+        o->old_size = o2n_rd64(e + 0x100);
+        o->size = o2n_rd64(e + 0x108);
+        o->data = o2n_rd64(e + 0x110);
+        if (!o->size || o->data < table_end || o->data > pack_size ||
+            o->size > pack_size - o->data) {
+            return rovl_err(err, errsz, "a file's bytes outside the pack", i);
+        }
+        if (i && o2n_strcmp(out[i - 1].path, o->path) >= 0) {
+            return rovl_err(err, errsz, "entries not sorted", i);
+        }
+    }
+    return (int)count;
+}
+
+int o2n_rfil_find(const O2nRfilEntry *e, uint32_t n, const char *path)
+{
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        int c = o2n_strcmp(e[mid].path, path);
+        if (c == 0) {
+            return (int)mid;
+        }
+        if (c < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return -1;
+}
+
 uint64_t o2n_rovl_piece(const O2nRovl *ov, uint32_t n, uint32_t entry, uint64_t off, uint64_t len,
                         uint64_t *pack, uint32_t *index)
 {
@@ -590,4 +707,33 @@ uint64_t o2n_rovl_piece(const O2nRovl *ov, uint32_t n, uint32_t entry, uint64_t 
         return left < len ? left : len;
     }
     return len;
+}
+
+void o2n_romfs_storage_read_msg(uint8_t *m, uint32_t object, uint64_t off, uint64_t addr,
+                                uint64_t size)
+{
+    o2n_memset(m, 0, O2N_ROMFS_MSG_SIZE);
+    o2n_wr32(m, 4u | (1u << 24)); /* Request, one receive buffer */
+    /* Data words: 16 bytes of alignment slack, the domain header, the CMIF
+       header and 16 bytes of arguments. */
+    o2n_wr32(m + 4, object ? 16 : 12);
+    /* The B descriptor: size and address, then mode 1 (non-secure) with
+       the address bits 36..41, the size bits 32..35, the address bits
+       32..35. */
+    o2n_wr32(m + 8, (uint32_t)size);
+    o2n_wr32(m + 12, (uint32_t)addr);
+    o2n_wr32(m + 16, 1u | (uint32_t)(((addr >> 36) & 0x3FFFFF) << 2) |
+                         (uint32_t)(((size >> 32) & 0xF) << 24) |
+                         (uint32_t)(((addr >> 32) & 0xF) << 28));
+    uint8_t *p = m + 32; /* the data words start at 20; 16-byte aligned */
+    if (object) {
+        p[0] = 1;  /* SendMessage */
+        p[2] = 32; /* CMIF header and arguments */
+        o2n_wr32(p + 4, object);
+        p += 16;
+    }
+    o2n_wr32(p, 0x49434653u); /* "SFCI" */
+    o2n_wr32(p + 8, 0);       /* Read */
+    o2n_wr64(p + 16, off);
+    o2n_wr64(p + 24, size);
 }

@@ -46,8 +46,10 @@ bool running(const std::string& key)
 
 bool isCardTask(const std::string& k)
 {
+    // An install from this computer holds the console as a copy does: the
+    // installer is open on it, not the FTP or USB file transfer app.
     return k == "card" || k == "pull-logs" || k == "push-settings" || k.rfind("push:", 0) == 0 ||
-           k.rfind("pull:", 0) == 0 || k.rfind("remove:", 0) == 0;
+           k.rfind("pull:", 0) == 0 || k.rfind("install:", 0) == 0;
 }
 
 bool cardBusy()
@@ -65,8 +67,8 @@ std::vector<std::string> runningWork()
     // Key prefixes and what they do; a shader pack job runs on its own.
     static const std::pair<const char*, const char*> names[] = {
         { "push:", "A copy to the console" },
+        { "install:", "An install on the console" },
         { "pull:", "Fetching the modules" },
-        { "remove:", "Removing files from the console" },
         { "remove-local:", "Removing files" },
         { "nsp:", "A title build" },
         { "movies:", "Re-encoding movies" },
@@ -75,9 +77,10 @@ std::vector<std::string> runningWork()
         { "pull-logs", "Fetching the logs" },
         { "push-settings", "Copying the settings app" },
         { "card", "The connection test" },
-        { "setup-python", "Setting up the extractor's Python" },
+        { "setup-python", "Setting up the shader extractor" },
         { "bundled", "Setting up this app's version" },
         { "adopt-local", "Taking over the games' paths" },
+        { "fg-pack", "Making the frame generation shaders" },
     };
     std::vector<std::string> out;
     for (const auto& n : names) {
@@ -211,7 +214,8 @@ void startFetchTask(const std::string& key, const std::vector<std::string>& args
     startWith(key, args, std::move(then), true);
 }
 
-unsigned long long beginLocalTask(const std::string& key, const std::string& text)
+unsigned long long beginLocalTask(const std::string& key, const std::string& text,
+                                  const std::string& name)
 {
     Task& t = g_tasks[key];
     if (t.running) {
@@ -221,6 +225,7 @@ unsigned long long beginLocalTask(const std::string& key, const std::string& tex
     t.text = text;
     unsigned long long run = g_nextLocal++;
     g_local[key] = run;
+    addLog(LogLevel::Command, name);
     changed(key);
     return run;
 }
@@ -241,6 +246,14 @@ bool endLocalTask(const std::string& key, unsigned long long run, const std::str
     t.error = error;
     t.fix = fix;
     t.finished = ++g_order;
+    if (t.ok || code == "stopped") {
+        addLog(LogLevel::Info, t.ok ? "Done" : "Stopped.");
+    } else {
+        addLog(LogLevel::Error, error);
+        if (!fix.empty()) {
+            addLog(LogLevel::Fix, fix);
+        }
+    }
     changed(key);
     return true;
 }
@@ -263,6 +276,20 @@ void resetTasks()
     g_again.clear();
     g_local.clear();
     changed("");
+}
+
+void forgetTasks(const std::string& prefix)
+{
+    std::vector<std::string> keys;
+    for (auto& kv : g_tasks) {
+        if (kv.first.rfind(prefix, 0) == 0 && kv.second.ran && !kv.second.running) {
+            kv.second = Task();
+            keys.push_back(kv.first);
+        }
+    }
+    for (const auto& key : keys) {
+        changed(key);
+    }
 }
 
 TaskListener::TaskListener(std::function<void(const std::string& key)> f)

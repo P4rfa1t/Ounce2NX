@@ -14,6 +14,7 @@
 
 #define MAGIC_SFCI 0x49434653u
 #define IPC_BUFFER 0x100
+_Static_assert(IPC_BUFFER == O2N_ROMFS_MSG_SIZE, "one message buffer size");
 #define FS_PATH_BUF 0x301 /* FS_MAX_PATH: the path buffer IFileSystem takes */
 
 /* Unusual reads logged, each kind up to this many times. */
@@ -167,6 +168,12 @@ void o2n_romfs_io_set(const O2nRomfsImage *img, const O2nRomfsHandle *handles,
     __atomic_store_n(&g_base.img, img, __ATOMIC_RELEASE);
 }
 
+void o2n_romfs_io_set_holes(const O2nRomfsHole *holes, uint32_t n)
+{
+    g_base.holes = holes;
+    g_base.nholes = holes ? n : 0;
+}
+
 void o2n_romfs_io_add(O2nRomfsServe *s)
 {
     if (s->image > 0 && s->image < O2N_ROMFS_IMAGES) {
@@ -313,6 +320,23 @@ void o2n_romfs_io_report(void)
     }
 }
 
+/* One IStorage::Read on a packed title's own RomFS (o2n_romfs_storage_read_msg,
+   built in the thread's message buffer). */
+static uint32_t storage_read(const O2nRomfsHandle *h, uint64_t off, uint64_t addr, uint64_t size)
+{
+    uint8_t *m = (uint8_t *)armGetTls();
+    o2n_romfs_storage_read_msg(m, h->object, off, addr, size);
+    uint32_t rc = svcSendSyncRequest(h->session);
+    if (rc) {
+        return rc;
+    }
+    O2nIpcMsg r;
+    if (o2n_ipc_parse(m, IPC_BUFFER, O2N_IPC_RESPONSE_CMIF, &r) != 0 || !r.cmif) {
+        return O2N_FS_RC_OUT_OF_RANGE;
+    }
+    return r.result;
+}
+
 /* The request libnx's fsFileRead sends: IFile command 0 with (u32 option,
    u32 pad, s64 offset, s64 size) and one receive buffer (map alias,
    non-secure allowed), on the domain object if there is one. It is built in
@@ -320,6 +344,11 @@ void o2n_romfs_io_report(void)
 uint32_t o2n_romfs_file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t addr, uint64_t size,
                              uint64_t *got)
 {
+    if (h->storage) {
+        uint32_t rc = storage_read(h, h->base + off, addr, size);
+        *got = rc ? 0 : size;
+        return rc;
+    }
     uint8_t *m = (uint8_t *)armGetTls();
     bool domain = h->object != 0;
     o2n_memset(m, 0, IPC_BUFFER);
@@ -559,9 +588,22 @@ static uint32_t file_read(const O2nRomfsServe *s, const O2nRomfsHandle *h, uint6
                           uint64_t addr, uint64_t size, uint64_t *got, bool *open_failed)
 {
     *open_failed = false;
-    off += h->base;
     const O2nRomfsHandle *leaf = h;
     if (h->nparts) {
+        /* The base of a handle in parts is its start in the run of parts;
+           an IStorage handle's own base is added by o2n_romfs_file_read. */
+        off += h->base;
+        if (s->nholes) {
+            uint64_t stored, room;
+            bool hole = o2n_romfs_hole_at(s->holes, s->nholes, off, &stored, &room);
+            size = size < room ? size : room;
+            if (hole) {
+                o2n_memset((void *)(uintptr_t)addr, 0, size);
+                *got = size;
+                return 0;
+            }
+            off = stored;
+        }
         uint32_t k;
         uint64_t in, left;
         if (!o2n_romfs_part_at(h->part_sizes, h->nparts, off, &k, &in, &left)) {

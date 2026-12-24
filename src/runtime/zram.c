@@ -15,24 +15,39 @@
 #include "o2n/reclaim.h"
 #include "o2n/zram.h"
 #include "o2n/zheat.h"
+#include "o2n/ztail.h"
 #include "o2n/heapalias.h"
 
 #define PAGE 0x1000u
 #define ZSTACK 0x2000u
-/* A copy must save at least a quarter of its chunk (pages, with its 2-byte
-   size). */
-#define CAP(chunk) ((chunk) / 4 * 3 - 2)
+#define ZRAM_JOINS 4u /* one per core */
+/* A copy starts with its data's size (2 bytes) and the place of its tail
+   (4 bytes: the shared pages' unit + 1, o2n/ztail.h; 0 without one). It must
+   save at least a quarter of its chunk. */
+#define HEAD 6u
+#define CAP(chunk) ((chunk) / 4 * 3 - HEAD)
+/* A chunk's word (g_o2n_commit.zrec) names its copy's first page + 1, or
+   with this bit, for a copy of less than a page, its first unit. */
+#define REC_TAIL 0x80000000u
+/* The shared pages: the store's first 128 MiB. */
+#define TAIL_PAGES 0x8000u
 
 static struct {
     bool on;
     uint64_t store;    /* VA of the store */
     uint64_t store_size;
-    uint64_t *pages;   /* one bit per store page: in use */
+    uint64_t *pages;   /* one bit per store page: in use (not for the shared ones) */
     uint32_t npages, cursor;
+    O2nZtail tail;     /* the shared pages */
     uint64_t *skip;    /* one bit per chunk: not to be compressed this lap */
     uint64_t *was;     /* one bit per chunk: brought back before */
-    uint64_t *hot;     /* one bit per chunk: brought back twice, does not compress or could
-                          not be taken; kept out for ZRAM_HOT_LAPS */
+    uint64_t *hot;     /* one bit per chunk: brought back twice (with the backoff once),
+                          does not compress or could not be taken; kept out for
+                          ZRAM_HOT_LAPS or its backoff's laps */
+    uint64_t *hard;    /* one bit per chunk: did not compress when last tried */
+    uint64_t *nope;    /* one bit per chunk, with the backoff: in hot because it does not
+                          compress or could not be taken, not because the game uses it */
+    u64 nope_t;        /* when those last went again */
     /* zram_hot_backoff (o2n/zheat.h): per chunk its level and the lap it
        may go again (NULL when off); hot bits then end chunk by chunk. */
     bool backoff;
@@ -40,7 +55,13 @@ static struct {
     uint16_t *until;
     uint8_t *buf;      /* a decoded chunk (supervisor: the check before a give-back) */
     uint8_t *ibuf;     /* a decoded chunk (the exception entry: one thread at a time) */
-    uint8_t *out;      /* a copy being made (supervisor) */
+    uint8_t *out;      /* a copy being made, or one with a tail put together (supervisor) */
+    uint8_t *join[ZRAM_JOINS];     /* copies with a tail put together (faults) */
+    uint32_t join_busy[ZRAM_JOINS];
+    bool serial;       /* zram_parallel = off */
+    uint32_t waiters;  /* threads waiting in o2n_zram_outside for a busy chunk */
+    uint64_t outside, waited; /* restores and such waits outside the entry */
+    u64 back_t[4];     /* aliases, ticks: memory, decoded, shown, copy freed */
     uint16_t *tab;
     /* Counters. */
     uint64_t now, store_pages, made, back, small, unread, changed, full, failed, bad;
@@ -52,6 +73,8 @@ static struct {
     /* Chunks of NVN pool memory with no GPU block that passed may_take
        (zram_pools). */
     uint64_t pool_ok;
+    /* Chunks left because the SVCs in flight could not be read. */
+    uint64_t blind;
     /* Refusals for SVCs in flight since the last status line: with the list
        unreadable (and why), and named, with the widest naming among them. */
     uint64_t named_now, unread_now, wide_at, wide_size;
@@ -69,6 +92,10 @@ static struct {
        in the reserve because those pages could not be mapped; copies moved
        out of it later. */
     uint64_t squeezed, reserved, tidied;
+    /* Where the squeezes' time went, step by step (SqStep, ticks), and how
+       many of them took the chunk from the game (the others: off probation). */
+    u64 sq_t[6];
+    uint64_t sq_fresh;
     /* Restores per second (exception entry), and the hold they cause. */
     u64 win_t, hold_until, hold_ns;
     uint32_t win_n, rate_max, holds;
@@ -80,6 +107,10 @@ static struct {
 
 /* Kept out of compression for this many laps once brought back twice. */
 #define ZRAM_HOT_LAPS 8
+/* With the backoff: chunks that do not compress or could not be taken are
+   tried again this long after the last time at the earliest. */
+#define ZRAM_NOPE_NS 60000000000ull
+#define ZRAM_NOPE_LAST_NS 1000000000ull /* with nothing else left to take */
 /* More restores than this in one second hold compression back, first for
    ZRAM_HOLD_MIN_NS, twice as long each time it happens again within a
    hold, up to ZRAM_HOLD_MAX_NS. */
@@ -122,15 +153,87 @@ static void touched_check(void)
 
 uint64_t g_o2n_zstack_top; /* the exception entry's stack for o2n_zram_fault */
 
-static uint8_t *store_at(uint32_t rec)
+static uint8_t *page_at(uint32_t p)
 {
-    return (uint8_t *)(uintptr_t)(g_z.store + (uint64_t)(rec - 1) * PAGE);
+    return (uint8_t *)(uintptr_t)(g_z.store + (uint64_t)p * PAGE);
 }
 
-static uint32_t rec_pages(uint32_t rec)
+static uint8_t *unit_at(uint32_t u)
 {
-    const uint8_t *b = store_at(rec);
-    return ((uint32_t)b[0] + ((uint32_t)b[1] << 8) + 2 + PAGE - 1) / PAGE;
+    return (uint8_t *)(uintptr_t)(g_z.store + (uint64_t)u * O2N_ZTAIL_UNIT);
+}
+
+/* Where a copy lies: whole pages of its own, units of a shared page after
+   them, or only one of the two. */
+typedef struct {
+    uint32_t n; /* bytes of data after the head */
+    uint32_t page, pages;
+    uint32_t unit, units;
+} Copy;
+
+static Copy copy_of(uint32_t rec)
+{
+    const bool only = rec & REC_TAIL;
+    const uint8_t *b = only ? unit_at(rec & ~REC_TAIL) : page_at(rec - 1);
+    uint32_t tail;
+    memcpy(&tail, b + 2, sizeof(tail));
+    Copy k = {(uint32_t)b[0] | (uint32_t)b[1] << 8, 0, 0, 0, 0};
+    if (only || tail) {
+        o2n_ztail_split(k.n + HEAD, &k.pages, &k.units);
+        k.unit = only ? rec & ~REC_TAIL : tail - 1;
+    } else {
+        k.pages = (k.n + HEAD + PAGE - 1) / PAGE;
+    }
+    k.page = only ? 0 : rec - 1;
+    return k;
+}
+
+static uint64_t copy_room(const Copy *k)
+{
+    return (uint64_t)k->pages * PAGE + (uint64_t)k->units * O2N_ZTAIL_UNIT;
+}
+
+/* The copy's data in one piece: where it lies, or put together in buf. */
+static const uint8_t *copy_data(const Copy *k, uint8_t *buf)
+{
+    if (!k->units) {
+        return page_at(k->page) + HEAD;
+    }
+    if (!k->pages) {
+        return unit_at(k->unit) + HEAD;
+    }
+    uint32_t own = k->pages * PAGE - HEAD;
+    memcpy(buf, page_at(k->page) + HEAD, own);
+    memcpy(buf + own, unit_at(k->unit), k->n - own);
+    return buf;
+}
+
+/* A free one of the buffers for copies with a tail; waits while all are in
+   use. */
+static uint32_t join_take(void)
+{
+    for (;;) {
+        for (uint32_t i = 0; i < ZRAM_JOINS; i++) {
+            if (g_z.join[i] && !__atomic_exchange_n(&g_z.join_busy[i], 1, __ATOMIC_ACQUIRE)) {
+                return i;
+            }
+        }
+        svcSleepThread(20000);
+    }
+}
+
+/* Decodes the copy into size bytes at out (a fault, on any number of threads
+   at a time). */
+static bool fault_decode(uint32_t rec, uint8_t *out, uint64_t size)
+{
+    const Copy k = copy_of(rec);
+    const bool join = k.pages && k.units;
+    const uint32_t j = join ? join_take() : 0;
+    bool ok = o2n_lz4_decompress(copy_data(&k, g_z.join[j]), k.n, out, size) == (long)size;
+    if (join) {
+        __atomic_store_n(&g_z.join_busy[j], 0, __ATOMIC_RELEASE);
+    }
+    return ok;
 }
 
 static bool page_used(uint32_t p)
@@ -138,18 +241,18 @@ static bool page_used(uint32_t p)
     return (__atomic_load_n(&g_z.pages[p / 64], __ATOMIC_ACQUIRE) >> (p % 64)) & 1;
 }
 
-/* n free pages in a row from the cursor on (supervisor only: others only
-   free pages). UINT32_MAX if there are none. */
+/* n free pages in a row from the cursor on, after the shared ones
+   (supervisor only: others only free pages). UINT32_MAX if there are none. */
 static uint32_t store_alloc(uint32_t n)
 {
     const uint32_t top = g_z.npages - ZRAM_RESERVE_PAGES;
-    if (g_z.cursor >= top) {
-        g_z.cursor = 0;
+    if (g_z.cursor < TAIL_PAGES || g_z.cursor >= top) {
+        g_z.cursor = TAIL_PAGES;
     }
-    for (uint32_t tried = 0, p = g_z.cursor; tried < top;) {
+    for (uint32_t tried = TAIL_PAGES, p = g_z.cursor; tried < top;) {
         if (p + n > top) {
             tried += top - p;
-            p = 0;
+            p = TAIL_PAGES;
             continue;
         }
         uint32_t k = 0;
@@ -198,17 +301,85 @@ static void pages_clear(uint32_t p, uint32_t n)
 }
 
 /* Unmaps a copy's pages and frees them (any thread); the reserve's stay
-   mapped. */
+   mapped, and so do the shared ones (o2n_zram_tidy unmaps those left
+   empty). */
 static void store_free(uint32_t rec)
 {
-    uint32_t n = rec_pages(rec), p = rec - 1;
-    if (p < g_z.npages - ZRAM_RESERVE_PAGES) {
-        o2n_commit_svc_unmap(g_z.store + (uint64_t)p * PAGE, (uint64_t)n * PAGE);
+    const Copy k = copy_of(rec);
+    if (k.pages) {
+        if (k.page < g_z.npages - ZRAM_RESERVE_PAGES) {
+            o2n_commit_svc_unmap((uint64_t)(uintptr_t)page_at(k.page), (uint64_t)k.pages * PAGE);
+        }
+        pages_clear(k.page, k.pages);
+        __atomic_sub_fetch(&g_z.store_pages, k.pages, __ATOMIC_RELAXED);
     }
-    for (uint32_t k = 0; k < n; k++) {
-        __atomic_fetch_and(&g_z.pages[(p + k) / 64], ~(1ull << ((p + k) % 64)), __ATOMIC_ACQ_REL);
+    if (k.units) {
+        o2n_ztail_give(&g_z.tail, k.unit, k.units);
     }
-    __atomic_sub_fetch(&g_z.store_pages, n, __ATOMIC_RELAXED);
+}
+
+/* Room for a copy's tail: in a shared page, a fresh one if none has it. */
+static uint32_t tail_take(uint32_t units)
+{
+    uint32_t u = o2n_ztail_take(&g_z.tail, units);
+    if (u != O2N_ZTAIL_NONE) {
+        return u;
+    }
+    uint32_t p = o2n_ztail_unmapped(&g_z.tail);
+    if (p == O2N_ZTAIL_NONE) {
+        g_z.full++;
+        return O2N_ZTAIL_NONE;
+    }
+    if (o2n_commit_svc_map((uint64_t)(uintptr_t)page_at(p), PAGE)) {
+        g_z.failed++;
+        return O2N_ZTAIL_NONE;
+    }
+    return o2n_ztail_open(&g_z.tail, p, units);
+}
+
+static void head_put(uint8_t *b, uint32_t n, uint32_t tail)
+{
+    b[0] = (uint8_t)n;
+    b[1] = (uint8_t)(n >> 8);
+    memcpy(b + 2, &tail, sizeof(tail));
+}
+
+/* A copy (its head and n bytes of data at copy) into the store, its pages
+   mapped: its word, or 0 without room or memory. Supervisor only. */
+static uint32_t store_put(const uint8_t *copy, uint32_t n)
+{
+    uint32_t pages, units, p = 0, u = O2N_ZTAIL_NONE;
+    o2n_ztail_split(n + HEAD, &pages, &units);
+    if (units && (u = tail_take(units)) == O2N_ZTAIL_NONE) {
+        return 0;
+    }
+    if (pages) {
+        p = store_alloc(pages);
+        bool ok = p != UINT32_MAX;
+        if (!ok) {
+            g_z.full++;
+        } else if (o2n_commit_svc_map((uint64_t)(uintptr_t)page_at(p), (uint64_t)pages * PAGE)) {
+            pages_clear(p, pages);
+            g_z.failed++;
+            ok = false;
+        }
+        if (!ok) {
+            if (units) {
+                o2n_ztail_give(&g_z.tail, u, units);
+            }
+            return 0;
+        }
+        __atomic_add_fetch(&g_z.store_pages, pages, __ATOMIC_RELAXED);
+    }
+    uint32_t all = n + HEAD, own = all < pages * PAGE ? all : pages * PAGE;
+    if (pages) {
+        memcpy(page_at(p), copy, own);
+    }
+    if (units) {
+        memcpy(unit_at(u), copy + own, all - own);
+    }
+    head_put(pages ? page_at(p) : unit_at(u), n, pages && units ? u + 1 : 0);
+    return pages ? p + 1 : REC_TAIL | u;
 }
 
 static void skip_set(uint64_t idx)
@@ -218,21 +389,22 @@ static void skip_set(uint64_t idx)
 
 /* Does not compress, not plain memory, or could not be taken: out for
    ZRAM_HOT_LAPS laps, not one. Laps come every few seconds when memory is
-   short (o2n/zlap.h), and each would try these again for nothing. */
+   short (o2n/zlap.h), and each would try these again for nothing. With the
+   backoff they are marked (nope) and go again by the clock instead
+   (ZRAM_NOPE_NS): laps come close together while a thread waits. */
 static void keep_out(uint64_t idx)
 {
+    const uint64_t bit = 1ull << (idx % 64);
     if (g_z.heat) {
-        uint16_t now = (uint16_t)__atomic_load_n(&g_z.laps, __ATOMIC_RELAXED);
-        uint16_t end = (uint16_t)(now + ZRAM_HOT_LAPS);
-        uint16_t u = __atomic_load_n(&g_z.until[idx], __ATOMIC_RELAXED);
-        /* An end lap further ahead than the longest time out is one written
-           more than 32768 laps ago, read across the wrap: ended. */
-        if (!o2n_zheat_out(u, now) || (uint16_t)(u - now) > o2n_zheat_laps(O2N_ZHEAT_MAX) ||
-            o2n_zheat_out(end, u)) {
-            __atomic_store_n(&g_z.until[idx], end, __ATOMIC_RELAXED);
+        const uint16_t now = (uint16_t)__atomic_load_n(&g_z.laps, __ATOMIC_RELAXED);
+        const uint16_t left =
+            o2n_zheat_left(__atomic_load_n(&g_z.until[idx], __ATOMIC_RELAXED), now);
+        if (left < ZRAM_HOT_LAPS) {
+            __atomic_store_n(&g_z.until[idx], (uint16_t)(now + ZRAM_HOT_LAPS), __ATOMIC_RELAXED);
         }
+        __atomic_fetch_or(&g_z.nope[idx / 64], bit, __ATOMIC_RELAXED);
     }
-    __atomic_fetch_or(&g_z.hot[idx / 64], 1ull << (idx % 64), __ATOMIC_RELEASE);
+    __atomic_fetch_or(&g_z.hot[idx / 64], bit, __ATOMIC_RELEASE);
     skip_set(idx);
 }
 
@@ -254,6 +426,7 @@ static void hot_again(uint64_t idx)
         uint8_t l = g_z.heat[idx];
         uint16_t u = __atomic_load_n(&g_z.until[idx], __ATOMIC_RELAXED);
         o2n_zheat_back(&l, &u, now);
+        __atomic_fetch_and(&g_z.nope[idx / 64], ~(1ull << (idx % 64)), __ATOMIC_RELAXED);
         g_z.heat[idx] = l;
         __atomic_store_n(&g_z.until[idx], u, __ATOMIC_RELAXED);
     }
@@ -264,14 +437,15 @@ static void hot_again(uint64_t idx)
    second, compression holds (o2n_zram_may_give). Exception entry only. */
 static void rate_note(u64 now)
 {
-    if (armTicksToNs(now - g_z.win_t) >= 1000000000ull) {
-        g_z.win_t = now;
-        g_z.win_n = 0;
+    if (armTicksToNs(now - __atomic_load_n(&g_z.win_t, __ATOMIC_RELAXED)) >= 1000000000ull) {
+        __atomic_store_n(&g_z.win_t, now, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_z.win_n, 0, __ATOMIC_RELAXED);
     }
-    if (++g_z.win_n > g_z.rate_max) {
-        g_z.rate_max = g_z.win_n;
+    const uint32_t n = __atomic_add_fetch(&g_z.win_n, 1, __ATOMIC_RELAXED);
+    if (n > g_z.rate_max) {
+        g_z.rate_max = n;
     }
-    if (g_z.win_n == ZRAM_RATE_MAX + 1) {
+    if (n == ZRAM_RATE_MAX + 1) {
         u64 hold = __atomic_load_n(&g_z.hold_until, __ATOMIC_RELAXED) > now
                        ? g_z.hold_ns * 2
                        : ZRAM_HOLD_MIN_NS;
@@ -281,31 +455,81 @@ static void rate_note(u64 now)
     }
 }
 
+bool o2n_zram_calm(void)
+{
+    const u64 t = __atomic_load_n(&g_z.win_t, __ATOMIC_RELAXED);
+    return __atomic_load_n(&g_z.win_n, __ATOMIC_RELAXED) <= ZRAM_RATE_MAX ||
+           armTicksToNs(armGetSystemTick() - t) >= 1000000000ull;
+}
+
 bool o2n_zram_may_give(bool urgent)
 {
     return urgent || armGetSystemTick() >= __atomic_load_n(&g_z.hold_until, __ATOMIC_ACQUIRE);
+}
+
+/* The word of a chunk a restore had taken; wakes the threads that wait for it
+   (busy_wait). */
+static void word_put(uint64_t idx, uint32_t r)
+{
+    uint32_t *w = &g_o2n_commit.zrec[idx];
+    __atomic_store_n(w, r, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_z.waiters, __ATOMIC_SEQ_CST)) {
+        svcSignalToAddress(w, SignalType_Signal, 0, -1);
+    }
+}
+
+/* Until the chunk's word is no longer busy, 20 ms at most: the fault then
+   comes again. What the supervisor puts wakes no one, so each wait is
+   short. */
+static void busy_wait(uint64_t idx)
+{
+    uint32_t *w = &g_o2n_commit.zrec[idx];
+    __atomic_add_fetch(&g_z.waiters, 1, __ATOMIC_SEQ_CST);
+    for (uint32_t t = 0; t < 40 && __atomic_load_n(w, __ATOMIC_SEQ_CST) == O2N_ZREC_BUSY; t++) {
+        svcWaitForAddress(w, ArbitrationType_WaitIfEqual, (s32)O2N_ZREC_BUSY, 500000);
+    }
+    __atomic_sub_fetch(&g_z.waiters, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&g_z.waited, 1, __ATOMIC_RELAXED);
+}
+
+void o2n_zram_let_by(void)
+{
+    if (__atomic_load_n(&g_z.waiters, __ATOMIC_RELAXED)) {
+        svcSleepThread(100000);
+    }
+}
+
+void o2n_zram_set_parallel(bool on)
+{
+    g_z.serial = !on;
 }
 
 /* A chunk is back (shown, or mapped and filled): its copy is freed and the
    restore counted. */
 static void back_done(uint64_t idx, uint32_t r, uint64_t chunk, u64 t0, u64 t1)
 {
-    O2nCommit *c = &g_o2n_commit;
     store_free(r);
     skip_set(idx);
     __atomic_sub_fetch(&g_z.now, 1, __ATOMIC_RELAXED);
-    g_z.back++;
+    __atomic_add_fetch(&g_z.back, 1, __ATOMIC_RELAXED);
     if (back_before(idx)) {
-        g_z.again++;
+        __atomic_add_fetch(&g_z.again, 1, __ATOMIC_RELAXED);
         hot_again(idx);
+    } else if (g_z.heat) {
+        /* The game uses it now: with the backoff, out for level 0's laps. */
+        const uint16_t now = (uint16_t)__atomic_load_n(&g_z.laps, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_z.until[idx], (uint16_t)(now + o2n_zheat_laps(0)), __ATOMIC_RELAXED);
+        __atomic_fetch_and(&g_z.nope[idx / 64], ~(1ull << (idx % 64)), __ATOMIC_RELAXED);
+        __atomic_fetch_or(&g_z.hot[idx / 64], 1ull << (idx % 64), __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
+    word_put(idx, 0);
     u64 t2 = armGetSystemTick(), tid = 0;
     rate_note(t2);
     svcGetThreadId(&tid, CUR_THREAD_HANDLE);
-    g_recent[g_nrecent++ % RECENT] = (ZRecent){chunk, t1, t2, tid};
+    g_recent[__atomic_fetch_add(&g_nrecent, 1, __ATOMIC_RELAXED) % RECENT] =
+        (ZRecent){chunk, t1, t2, tid};
     uint64_t ns = armTicksToNs(t2 - t0);
-    g_z.back_ns_total += ns;
+    __atomic_add_fetch(&g_z.back_ns_total, ns, __ATOMIC_RELAXED);
     if (ns > g_z.back_ns_max) {
         g_z.back_ns_max = ns;
     }
@@ -316,38 +540,48 @@ static void back_done(uint64_t idx, uint32_t r, uint64_t chunk, u64 t0, u64 t1)
    at the game's address, whole. A thread that touches the chunk meanwhile
    faults and waits for this one to leave the exception entry: it never
    sees the chunk half filled. Out of memory, a reclaim pass is asked for
-   and the map tried again after each wait (o2n_commit_oom_wait), up to 2 s. */
-static uint32_t fault_alias(uint64_t idx, uint32_t r, uint64_t chunk, uint64_t size,
-                            const uint8_t *b, u64 t0)
+   and the map tried again after each wait (o2n_commit_entry_wait); after a
+   visit's waits the copy stays as it was and the fault comes again. */
+static uint32_t fault_alias(uint64_t idx, uint32_t r, uint64_t chunk, uint64_t size, u64 t0)
 {
     O2nCommit *c = &g_o2n_commit;
     uint64_t at = o2n_heap_b(chunk);
-    uint32_t rc, tries = 0;
-    while ((rc = o2n_commit_svc_map(at, size)) && o2n_commit_rc_waits(rc) &&
-           tries < O2N_COMMIT_OOM_TRIES) {
-        tries += o2n_commit_oom_wait(c);
+    uint32_t rc, visit = 0;
+    O2nOomNext next = O2N_OOM_AGAIN;
+    while (next == O2N_OOM_AGAIN && (rc = o2n_commit_svc_map(at, size)) &&
+           o2n_commit_rc_waits(rc)) {
+        next = o2n_commit_entry_wait(c, &visit);
     }
     if (rc) {
-        __atomic_store_n(&c->zrec[idx], r, __ATOMIC_RELEASE);
-        g_z.failed++;
+        word_put(idx, r);
+        if (next == O2N_OOM_LEAVE) {
+            return 0; /* the fault comes again and reads the chunk's state anew */
+        }
+        __atomic_add_fetch(&g_z.failed, 1, __ATOMIC_RELAXED);
         return rc; /* the crash path; the copy stays */
     }
+    o2n_commit_entry_mapped(c);
     u64 t1 = armGetSystemTick();
-    if (o2n_lz4_decompress(b + 2, (size_t)b[0] | (size_t)b[1] << 8, (uint8_t *)(uintptr_t)at,
-                           size) != (long)size) {
+    if (!fault_decode(r, (uint8_t *)(uintptr_t)at, size)) {
         o2n_commit_svc_unmap(at, size);
-        __atomic_store_n(&c->zrec[idx], r, __ATOMIC_RELEASE);
+        word_put(idx, r);
         g_z.bad++;
         return 0xdead;
     }
+    u64 t2 = armGetSystemTick();
     rc = o2n_heap_show(chunk, size);
     if (rc) {
         o2n_commit_svc_unmap(at, size);
-        __atomic_store_n(&c->zrec[idx], r, __ATOMIC_RELEASE);
-        g_z.failed++;
+        word_put(idx, r);
+        __atomic_add_fetch(&g_z.failed, 1, __ATOMIC_RELAXED);
         return rc;
     }
+    u64 t3 = armGetSystemTick();
     back_done(idx, r, chunk, t0, t1);
+    const u64 took[4] = {t1 - t0, t2 - t1, t3 - t2, armGetSystemTick() - t3};
+    for (uint32_t i = 0; i < 4; i++) {
+        __atomic_add_fetch(&g_z.back_t[i], took[i], __ATOMIC_RELAXED);
+    }
     return 0;
 }
 
@@ -361,8 +595,9 @@ static uint32_t zram_fault(uint64_t idx, bool hold)
     }
     /* gpu_map_first (o2n/gpumap.h): a chunk that needs new memory waits
        while a GPU map holds the game back, as a new chunk's map does (not
-       for a pinned thread, which spins meanwhile). */
-    if (hold && r != O2N_ZREC_PROBE && o2n_gpu_first_holding(armGetSystemTick())) {
+       for a pinned thread, which spins meanwhile, nor for that GPU map). */
+    if (hold && r != O2N_ZREC_PROBE && armGetTls() != g_o2n_gpu_first_tls &&
+        o2n_gpu_first_holding(armGetSystemTick())) {
         do {
             __atomic_add_fetch(&g_o2n_gpu_first_held, 1, __ATOMIC_RELAXED);
             svcSleepThread(1000000);
@@ -392,11 +627,10 @@ static uint32_t zram_fault(uint64_t idx, bool hold)
         __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
         return 0;
     }
-    const uint8_t *b = store_at(r);
     if (o2n_heap_inside(chunk, size)) {
-        return fault_alias(idx, r, chunk, size, b, t0);
+        return fault_alias(idx, r, chunk, size, t0);
     }
-    if (o2n_lz4_decompress(b + 2, (size_t)b[0] | (size_t)b[1] << 8, g_z.ibuf, size) != (long)size) {
+    if (!fault_decode(r, g_z.ibuf, size)) {
         __atomic_store_n(&c->zrec[idx], r, __ATOMIC_RELEASE);
         g_z.bad++;
         return 0xdead;
@@ -404,18 +638,30 @@ static uint32_t zram_fault(uint64_t idx, bool hold)
     /* A page at a time, each filled as soon as it is mapped: a thread that
        touches a page not mapped yet faults and waits for this one to leave
        the exception entry. Out of memory, a reclaim pass is asked for and the
-       page tried again after each wait (as commit_asm.s does), up to 2 s. */
+       page tried again after each wait. With the first page mapped the thread
+       stays until the chunk is whole: the game may write to the pages that
+       are back. */
     u64 t1 = armGetSystemTick();
     for (uint64_t off = 0; off < size; off += PAGE) {
-        uint32_t rc, tries = 0;
-        while ((rc = o2n_commit_svc_map(chunk + off, PAGE)) && o2n_commit_rc_waits(rc) &&
-               tries < O2N_COMMIT_OOM_TRIES) {
-            tries += o2n_commit_oom_wait(c);
+        uint32_t rc, visit = 0;
+        O2nOomNext next = O2N_OOM_AGAIN;
+        while (next == O2N_OOM_AGAIN && (rc = o2n_commit_svc_map(chunk + off, PAGE)) &&
+               o2n_commit_rc_waits(rc)) {
+            next = o2n_commit_entry_wait(c, &visit);
+            if (next == O2N_OOM_LEAVE && off) {
+                visit = 0;
+                next = O2N_OOM_AGAIN;
+            }
+        }
+        if (rc && next == O2N_OOM_LEAVE) {
+            __atomic_store_n(&c->zrec[idx], r, __ATOMIC_RELEASE);
+            return 0;
         }
         if (rc) {
             g_z.failed++;
             return rc; /* the crash path: the copy stays, the chunk half back */
         }
+        o2n_commit_entry_mapped(c);
         memcpy((void *)(uintptr_t)(chunk + off), g_z.ibuf + off, PAGE);
     }
     back_done(idx, r, chunk, t0, t1);
@@ -430,6 +676,25 @@ uint32_t o2n_zram_fault(uint64_t idx)
 uint32_t o2n_zram_fault_pinned(uint64_t idx)
 {
     return zram_fault(idx, false);
+}
+
+O2nZramOut g_o2n_zout[O2N_ZOUT_SLOTS];
+uint32_t g_o2n_zout_n;
+
+/* On the faulting thread, outside the entry: with SVCs, but without any lock
+   the thread may hold (it may be anywhere in the runtime's own code too). */
+void o2n_zram_outside(O2nZramOut *o)
+{
+    uint32_t rc = 1;
+    if (__atomic_load_n(&g_o2n_commit.zrec[o->idx], __ATOMIC_ACQUIRE) != O2N_ZREC_BUSY) {
+        rc = zram_fault(o->idx, true);
+        __atomic_add_fetch(&g_z.outside, 1, __ATOMIC_RELAXED);
+    }
+    if (rc == 1) { /* another thread has it */
+        busy_wait(o->idx);
+        rc = 0;
+    }
+    o->rc = rc;
 }
 
 /* Before o2n_commit_range hands the chunk on: touched, so that the exception
@@ -489,6 +754,7 @@ static void zfresh(uint64_t idx)
     __atomic_fetch_and(&g_z.hot[idx / 64], keep, __ATOMIC_RELEASE);
     if (g_z.heat) {
         g_z.heat[idx] = 0;
+        __atomic_fetch_and(&g_z.nope[idx / 64], keep, __ATOMIC_RELAXED);
         __atomic_store_n(&g_z.until[idx], (uint16_t)__atomic_load_n(&g_z.laps, __ATOMIC_RELAXED),
                          __ATOMIC_RELAXED);
     }
@@ -541,36 +807,45 @@ uint32_t o2n_zram_prepare(uint64_t addr)
     return pack((addr - c->base) >> c->shift);
 }
 
+/* g_z.buf (chunk idx) compressed into g_z.out after a head's room: its size,
+   or 0 when it does not compress enough (the chunk is kept out). */
+static uint32_t squash(uint64_t idx)
+{
+    const uint64_t size = 1ull << g_o2n_commit.shift, bit = 1ull << (idx % 64);
+    size_t n = o2n_lz4_compress(g_z.buf, size, g_z.out + HEAD, CAP(size), g_z.tab);
+    if (n) {
+        __atomic_fetch_and(&g_z.hard[idx / 64], ~bit, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_or(&g_z.hard[idx / 64], bit, __ATOMIC_RELAXED);
+        keep_out(idx);
+        g_z.small++;
+    }
+    return (uint32_t)n;
+}
+
 /* g_z.buf (chunk idx) compressed into the store: its word, or 0. */
 static uint32_t pack(uint64_t idx)
 {
-    uint64_t size = 1ull << g_o2n_commit.shift;
-    size_t n = o2n_lz4_compress(g_z.buf, size, g_z.out + 2, CAP(size), g_z.tab);
-    if (!n) {
-        keep_out(idx);
-        g_z.small++;
-        return 0;
-    }
-    g_z.out[0] = (uint8_t)n;
-    g_z.out[1] = (uint8_t)(n >> 8);
-    uint32_t pages = (uint32_t)(n + 2 + PAGE - 1) / PAGE;
-    uint32_t p = store_alloc(pages);
-    if (p == UINT32_MAX) {
-        g_z.full++;
-        return 0;
-    }
-    uint64_t at = g_z.store + (uint64_t)p * PAGE;
-    if (o2n_commit_svc_map(at, (uint64_t)pages * PAGE)) {
-        for (uint32_t k = 0; k < pages; k++) {
-            __atomic_fetch_and(&g_z.pages[(p + k) / 64], ~(1ull << ((p + k) % 64)),
-                               __ATOMIC_ACQ_REL);
-        }
-        g_z.failed++;
-        return 0;
-    }
-    __atomic_add_fetch(&g_z.store_pages, pages, __ATOMIC_RELAXED);
-    memcpy((void *)(uintptr_t)at, g_z.out, n + 2);
-    return p + 1;
+    uint32_t n = squash(idx);
+    return n ? store_put(g_z.out, n) : 0;
+}
+
+/* The supervisor's check before a chunk's memory goes: its copy decodes to
+   what is at `at` now. */
+static bool copy_right(uint32_t rec, uint64_t at, uint64_t size)
+{
+    const Copy k = copy_of(rec);
+    return o2n_lz4_decompress(copy_data(&k, g_z.out), k.n, g_z.buf, size) == (long)size &&
+           memcmp(g_z.buf, (const void *)(uintptr_t)at, size) == 0;
+}
+
+/* What a chunk's memory given back for its copy saves. */
+static uint64_t saved_by(uint32_t rec, uint64_t size)
+{
+    const Copy k = copy_of(rec);
+    uint64_t saved = size - copy_room(&k);
+    g_z.saved += saved;
+    return saved;
 }
 
 typedef struct {
@@ -611,6 +886,7 @@ static bool may_take(uint64_t addr, uint64_t size, uint64_t idx)
        (no slot, an IPC message), so the chunk stays a candidate. */
     if (!o2n_gate_inflight(named_fn, &n)) {
         g_z.named++;
+        g_z.blind++;
         g_z.unread_now++;
         g_z.unread_why |= o2n_gate_inflight_why();
         return false;
@@ -672,9 +948,7 @@ uint64_t o2n_zram_commit_live(uint64_t addr, uint32_t rec)
         return 0;
     }
     /* Nobody can write it now: the copy must decode to it exactly. */
-    const uint8_t *z = store_at(rec);
-    if (o2n_lz4_decompress(z + 2, (size_t)z[0] | (size_t)z[1] << 8, g_z.buf, size) != (long)size ||
-        memcmp(g_z.buf, (const void *)(uintptr_t)b, size) != 0) {
+    if (!copy_right(rec, b, size)) {
         o2n_heap_reshow(addr, size); /* written since its copy was made: in use */
         __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
         store_free(rec);
@@ -689,18 +963,22 @@ uint64_t o2n_zram_commit_live(uint64_t addr, uint32_t rec)
         g_z.failed++;
         return 0;
     }
+    uint64_t saved = saved_by(rec, size); /* before a touch may free it */
     __atomic_store_n(&c->zrec[idx], rec, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_z.now, 1, __ATOMIC_RELAXED);
     g_z.made++;
     g_z.live++;
-    uint64_t saved = size - (uint64_t)rec_pages(rec) * PAGE;
-    g_z.saved += saved;
     return saved;
 }
 
 /* Chunk index + 1 of the copy that starts at each reserve page (0: none,
    or one brought back since). Supervisor only. */
 static uint64_t g_res[ZRAM_RESERVE_PAGES];
+
+uint64_t o2n_zram_blind(void)
+{
+    return g_z.blind;
+}
 
 bool o2n_zram_in_store(uint64_t addr, uint64_t size)
 {
@@ -746,6 +1024,12 @@ static bool b_plain(uint64_t b, uint64_t size)
     return true;
 }
 
+/* The steps of a squeeze, for the log: the checks, the game shown out of the
+   chunk, the copy, the compression, the chunk's memory back to the kernel,
+   the copy into the store. */
+typedef enum { SQ_CHECK, SQ_TAKE, SQ_COPY, SQ_PACK, SQ_UNMAP, SQ_STORE, SQ_STEPS } SqStep;
+_Static_assert(SQ_STEPS == sizeof(g_z.sq_t) / sizeof(g_z.sq_t[0]), "one sum a step");
+
 uint64_t o2n_zram_squeeze(uint64_t addr, bool fresh)
 {
     O2nCommit *c = &g_o2n_commit;
@@ -753,6 +1037,8 @@ uint64_t o2n_zram_squeeze(uint64_t addr, bool fresh)
     uint32_t r = 0;
     uint64_t b;
     bool probe = false;
+    u64 t[SQ_STEPS + 1]; /* when each step began, and the end */
+    t[SQ_CHECK] = armGetSystemTick();
     if (o2n_commit_has_holes(c, addr)) {
         return 0;
     }
@@ -764,6 +1050,7 @@ uint64_t o2n_zram_squeeze(uint64_t addr, bool fresh)
             __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
             return 0;
         }
+        t[SQ_TAKE] = armGetSystemTick();
         if (!(b = o2n_heap_take(addr, size, &rc))) {
             __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
             keep_out(idx);
@@ -785,75 +1072,70 @@ uint64_t o2n_zram_squeeze(uint64_t addr, bool fresh)
             __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
             return 0;
         }
+        t[SQ_TAKE] = armGetSystemTick();
     }
     /* Nobody can write B now: the game is shown out of it. */
+    t[SQ_COPY] = armGetSystemTick();
     memcpy(g_z.buf, (const void *)(uintptr_t)b, size);
-    size_t n = o2n_lz4_compress(g_z.buf, size, g_z.out + 2, CAP(size), g_z.tab);
+    t[SQ_PACK] = armGetSystemTick();
+    const uint32_t n = squash(idx);
     if (!n) {
-        g_z.small++;
-        keep_out(idx);
         return squeeze_undo(addr, size, idx);
     }
-    g_z.out[0] = (uint8_t)n;
-    g_z.out[1] = (uint8_t)(n >> 8);
-    uint32_t pages = (uint32_t)(n + 2 + PAGE - 1) / PAGE, p = UINT32_MAX;
-    uint32_t q = reserve_alloc(pages);
-    if (q == UINT32_MAX) {
-        p = store_alloc(pages);
-        if (p == UINT32_MAX) {
-            g_z.full++;
-            return squeeze_undo(addr, size, idx);
-        }
-        if (o2n_commit_svc_map(g_z.store + (uint64_t)p * PAGE, (uint64_t)pages * PAGE)) {
-            pages_clear(p, pages);
-            g_z.failed++;
-            return squeeze_undo(addr, size, idx);
-        }
+    const uint32_t pages = (n + HEAD + PAGE - 1) / PAGE;
+    uint32_t q = reserve_alloc(pages), rec = 0;
+    if (q == UINT32_MAX && !(rec = store_put(g_z.out, n))) {
+        return squeeze_undo(addr, size, idx);
     }
+    t[SQ_UNMAP] = armGetSystemTick();
     if (o2n_commit_svc_unmap(b, size)) {
-        if (q != UINT32_MAX) {
-            pages_clear(q, pages);
+        if (rec) {
+            store_free(rec);
         } else {
-            o2n_commit_svc_unmap(g_z.store + (uint64_t)p * PAGE, (uint64_t)pages * PAGE);
-            pages_clear(p, pages);
+            pages_clear(q, pages);
         }
         g_z.failed++;
         return squeeze_undo(addr, size, idx);
     }
-    if (q != UINT32_MAX) {
-        /* The chunk's memory is free now: store pages of its own if they
-           can be had, else the reserve's. */
-        p = store_alloc(pages);
-        if (p != UINT32_MAX &&
-            !o2n_commit_svc_map(g_z.store + (uint64_t)p * PAGE, (uint64_t)pages * PAGE)) {
+    t[SQ_STORE] = armGetSystemTick();
+    if (!rec) {
+        /* The chunk's memory is free now: room in the store if it can be
+           had, else the reserve's pages. */
+        rec = store_put(g_z.out, n);
+        if (rec) {
             pages_clear(q, pages);
         } else {
-            if (p != UINT32_MAX) {
-                pages_clear(p, pages);
-            }
-            p = q;
+            head_put(g_z.out, n, 0);
+            memcpy(page_at(q), g_z.out, n + HEAD);
+            __atomic_add_fetch(&g_z.store_pages, pages, __ATOMIC_RELAXED);
             g_res[q - (g_z.npages - ZRAM_RESERVE_PAGES)] = idx + 1;
             g_z.reserved++;
+            rec = q + 1;
         }
     }
-    __atomic_add_fetch(&g_z.store_pages, pages, __ATOMIC_RELAXED);
-    memcpy(store_at(p + 1), g_z.out, n + 2);
-    __atomic_store_n(&c->zrec[idx], p + 1, __ATOMIC_RELEASE);
+    uint64_t saved = saved_by(rec, size); /* before a touch may free it */
+    __atomic_store_n(&c->zrec[idx], rec, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_z.now, 1, __ATOMIC_RELAXED);
     g_z.made++;
     g_z.squeezed++;
+    g_z.sq_fresh += !probe;
     o2n_commit_oom_freed(c); /* a thread may wait for this memory */
+    t[SQ_STEPS] = armGetSystemTick();
+    for (int k = 0; k < SQ_STEPS; k++) {
+        g_z.sq_t[k] += t[k + 1] - t[k];
+    }
     g_z.cold += probe;
-    uint64_t saved = size - (uint64_t)pages * PAGE;
-    g_z.saved += saved;
     return saved;
 }
 
-void o2n_zram_reserve_tidy(void)
+void o2n_zram_tidy(void)
 {
     O2nCommit *c = &g_o2n_commit;
     if (!g_z.on) {
         return;
+    }
+    for (uint32_t from = 0, p; (p = o2n_ztail_idle(&g_z.tail, &from)) != O2N_ZTAIL_NONE;) {
+        o2n_commit_svc_unmap((uint64_t)(uintptr_t)page_at(p), PAGE);
     }
     const uint32_t base = g_z.npages - ZRAM_RESERVE_PAGES;
     for (uint32_t k = 0; k < ZRAM_RESERVE_PAGES; k++) {
@@ -870,18 +1152,15 @@ void o2n_zram_reserve_tidy(void)
             }
             continue;
         }
-        uint32_t n = rec_pages(rec), p = store_alloc(n);
-        if (p == UINT32_MAX ||
-            o2n_commit_svc_map(g_z.store + (uint64_t)p * PAGE, (uint64_t)n * PAGE)) {
-            if (p != UINT32_MAX) {
-                pages_clear(p, n);
-            }
+        const Copy was = copy_of(rec);
+        uint32_t to = store_put(page_at(was.page), was.n);
+        if (!to) {
             __atomic_store_n(&c->zrec[idx], rec, __ATOMIC_RELEASE);
             return; /* no memory for it now */
         }
-        memcpy(store_at(p + 1), store_at(rec), (size_t)n * PAGE);
-        __atomic_store_n(&c->zrec[idx], p + 1, __ATOMIC_RELEASE);
-        pages_clear(base + k, n);
+        __atomic_store_n(&c->zrec[idx], to, __ATOMIC_RELEASE);
+        pages_clear(was.page, was.pages);
+        __atomic_sub_fetch(&g_z.store_pages, was.pages, __ATOMIC_RELAXED);
         g_res[k] = 0;
         g_z.tidied++;
     }
@@ -999,12 +1278,11 @@ uint64_t o2n_zram_evict(uint64_t addr, uint32_t rec)
         __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
         return 0;
     }
+    uint64_t saved = saved_by(rec, size); /* before a touch may free it */
     __atomic_store_n(&c->zrec[idx], rec, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_z.now, 1, __ATOMIC_RELAXED);
     g_z.made++;
     g_z.cold++;
-    uint64_t saved = size - (uint64_t)rec_pages(rec) * PAGE;
-    g_z.saved += saved;
     return saved;
 }
 
@@ -1032,9 +1310,7 @@ uint64_t o2n_zram_commit(uint64_t addr, uint32_t rec, const O2nReclaimOps *ops)
         store_free(rec);
         return 0;
     }
-    const uint8_t *b = store_at(rec);
-    if (o2n_lz4_decompress(b + 2, (size_t)b[0] | (size_t)b[1] << 8, g_z.buf, size) != (long)size ||
-        memcmp(g_z.buf, (const void *)(uintptr_t)addr, size) != 0) {
+    if (!copy_right(rec, addr, size)) {
         ops->protect(addr, size, true); /* written since its copy was made: in use */
         store_free(rec);
         skip_set(idx);
@@ -1055,11 +1331,10 @@ uint64_t o2n_zram_commit(uint64_t addr, uint32_t rec, const O2nReclaimOps *ops)
         g_z.failed++;
         return 0;
     }
+    uint64_t saved = saved_by(rec, size); /* before a touch may free it */
     __atomic_store_n(&c->zrec[idx], rec, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_z.now, 1, __ATOMIC_RELAXED);
     g_z.made++;
-    uint64_t saved = size - (uint64_t)rec_pages(rec) * PAGE;
-    g_z.saved += saved;
     return saved;
 }
 
@@ -1078,41 +1353,75 @@ void o2n_zram_log_recent(uint64_t now)
     }
 }
 
-void o2n_zram_lap(bool waiting)
+bool o2n_zram_hot_before(uint64_t idx)
+{
+    return g_z.heat && g_z.heat[idx];
+}
+
+/* The laps until the first chunk kept out because the game uses it may go
+   again (1 at least; 0: there is none). */
+static uint32_t laps_to_first(size_t words)
+{
+    const uint16_t now = (uint16_t)__atomic_load_n(&g_z.laps, __ATOMIC_RELAXED);
+    uint32_t first = UINT32_MAX;
+    for (size_t k = 0; k < words && first > 1; k++) {
+        for (uint64_t w = __atomic_load_n(&g_z.hot[k], __ATOMIC_ACQUIRE) &
+                          ~__atomic_load_n(&g_z.nope[k], __ATOMIC_RELAXED);
+             w; w &= w - 1) {
+            const uint32_t b = (uint32_t)__builtin_ctzll(w);
+            const uint16_t left =
+                o2n_zheat_left(__atomic_load_n(&g_z.until[k * 64 + b], __ATOMIC_RELAXED), now);
+            first = left < first ? left : first;
+        }
+    }
+    return first == UINT32_MAX ? 0 : first ? first : 1;
+}
+
+void o2n_zram_lap(bool waiting, bool next)
 {
     O2nCommit *c = &g_o2n_commit;
-    __atomic_add_fetch(&g_z.laps, 1, __ATOMIC_RELAXED);
     size_t words = o2n_commit_bitmap_words(c->cap, c->shift);
+    const uint32_t first = next && g_z.heat ? laps_to_first(words) : 1;
+    __atomic_add_fetch(&g_z.laps, first ? first : 1, __ATOMIC_RELAXED);
     if (g_z.heat) {
         /* Each hot chunk goes again at its own lap; bits set meanwhile by
-           the exception entry stay (only the ended ones are cleared). With a
-           game thread waiting for memory, no chunk stays out more than
-           ZRAM_HOT_LAPS laps from this one (as without the backoff). */
+           the exception entry stay (only the ended ones are cleared). Those
+           that do not compress or could not be taken go again by the clock,
+           and not for a waiting thread, unless nothing else is left (then
+           once a second at most: trying them all takes half of one). */
+        const u64 t = armGetSystemTick();
+        const uint64_t since = armTicksToNs(t - g_z.nope_t);
+        const bool nope = first ? !waiting && since >= ZRAM_NOPE_NS : since >= ZRAM_NOPE_LAST_NS;
+        if (nope) {
+            g_z.nope_t = t;
+        }
         uint16_t now = (uint16_t)g_z.laps;
         for (size_t k = 0; k < words; k++) {
             uint64_t w = __atomic_load_n(&g_z.hot[k], __ATOMIC_ACQUIRE), end = 0;
             while (w) {
                 uint32_t b = (uint32_t)__builtin_ctzll(w);
                 w &= w - 1;
+                if ((__atomic_load_n(&g_z.nope[k], __ATOMIC_RELAXED) >> b) & 1) {
+                    end |= (uint64_t)nope << b;
+                    continue;
+                }
                 uint16_t u = __atomic_load_n(&g_z.until[k * 64 + b], __ATOMIC_RELAXED);
-                if (!o2n_zheat_out(u, now) ||
-                    (uint16_t)(u - now) > o2n_zheat_laps(O2N_ZHEAT_MAX) ||
-                    (waiting && (uint16_t)(u - now) > ZRAM_HOT_LAPS)) {
+                if (!o2n_zheat_left(u, now)) {
                     end |= 1ull << b;
                 }
             }
             if (end) {
                 __atomic_fetch_and(&g_z.hot[k], ~end, __ATOMIC_ACQ_REL);
+                const uint64_t tried =
+                    __atomic_fetch_and(&g_z.nope[k], ~end, __ATOMIC_ACQ_REL) & end;
                 /* The exception entry may have given one of them a new time
                    out between the read above and the clear: set it again. */
                 uint64_t back = 0;
-                for (uint64_t e = end; e;) {
+                for (uint64_t e = end & ~tried; e;) {
                     uint32_t b = (uint32_t)__builtin_ctzll(e);
                     e &= e - 1;
                     uint16_t u = __atomic_load_n(&g_z.until[k * 64 + b], __ATOMIC_RELAXED);
-                    if (o2n_zheat_out(u, now) &&
-                        (uint16_t)(u - now) <= (waiting ? ZRAM_HOT_LAPS
-                                                        : o2n_zheat_laps(O2N_ZHEAT_MAX))) {
+                    if (o2n_zheat_left(u, now)) {
                         back |= 1ull << b;
                     }
                 }
@@ -1133,6 +1442,21 @@ void o2n_zram_lap(bool waiting)
         __atomic_store_n(&g_z.skip[k], __atomic_load_n(&g_z.hot[k], __ATOMIC_RELAXED),
                          __ATOMIC_RELAXED);
     }
+}
+
+/* The slots for restores outside the entry, as many as there is memory for. */
+static void out_start(void)
+{
+    uint32_t n = 0;
+    for (; n < O2N_ZOUT_SLOTS; n++) {
+        uint8_t *s = memalign(16, ZSTACK);
+        if (!s) {
+            break;
+        }
+        g_o2n_zout[n].stack = (uint64_t)(uintptr_t)s + ZSTACK;
+    }
+    __atomic_store_n(&g_o2n_zout_n, n, __ATOMIC_RELEASE);
+    O2N_INFO("RAM compression: up to %u threads bring chunks back at the same time", n);
 }
 
 bool o2n_zram_start(void)
@@ -1165,12 +1489,15 @@ bool o2n_zram_start(void)
     g_z.skip = calloc(words, sizeof(uint64_t));
     g_z.was = calloc(words, sizeof(uint64_t));
     g_z.hot = calloc(words, sizeof(uint64_t));
+    g_z.hard = calloc(words, sizeof(uint64_t));
     if (g_z.backoff) {
         g_z.heat = calloc(words * 64, sizeof(uint8_t));
         g_z.until = calloc(words * 64, sizeof(uint16_t));
-        if (!g_z.heat || !g_z.until) {
+        g_z.nope = calloc(words, sizeof(uint64_t));
+        if (!g_z.heat || !g_z.until || !g_z.nope) {
             free(g_z.heat);
             free(g_z.until);
+            free(g_z.nope);
             g_z.heat = NULL;
             g_z.until = NULL;
             O2N_ERR("RAM compression: no memory for the backoff's %lu KiB; zram_hot_backoff off",
@@ -1182,12 +1509,18 @@ bool o2n_zram_start(void)
     /* the decode buffer of the page-by-page restore (no aliases) */
     g_z.ibuf = o2n_heap_alias_on() ? NULL : malloc(size);
     g_z.out = malloc(size + 16);
+    for (uint32_t i = 0; i < ZRAM_JOINS; i++) {
+        g_z.join[i] = malloc(CAP(size));
+    }
+    uint8_t *used = malloc(TAIL_PAGES);
+    uint64_t *mapped = malloc(TAIL_PAGES / 8);
     g_z.tab = malloc(sizeof(uint16_t) << O2N_LZ4_HASH_LOG);
     uint8_t *stack = memalign(16, ZSTACK);
     virtmemLock();
     VirtmemReservation *rv = virtmemAddReservation((void *)(uintptr_t)base, store_size);
     virtmemUnlock();
-    if (!zrec || !g_z.skip || !g_z.was || !g_z.hot || !g_z.pages || !g_z.buf || (!g_z.ibuf && !o2n_heap_alias_on()) || !g_z.out ||
+    if (!zrec || !g_z.skip || !g_z.was || !g_z.hot || !g_z.hard || !g_z.pages || !g_z.buf ||
+        (!g_z.ibuf && !o2n_heap_alias_on()) || !g_z.out || !g_z.join[0] || !used || !mapped ||
         !g_z.tab || !stack || !rv) {
         O2N_ERR("RAM compression: off (no memory for its bookkeeping, or the store's range "
                 "could not be reserved)");
@@ -1196,6 +1529,7 @@ bool o2n_zram_start(void)
     g_z.store = base;
     g_z.store_size = store_size;
     g_o2n_gate.lazy_store = base;
+    o2n_ztail_init(&g_z.tail, used, mapped, TAIL_PAGES);
     uint32_t rp = g_z.npages - ZRAM_RESERVE_PAGES;
     uint32_t rrc = o2n_commit_svc_map(base + (uint64_t)rp * PAGE, (uint64_t)ZRAM_RESERVE_PAGES * PAGE);
     if (rrc) {
@@ -1203,6 +1537,9 @@ bool o2n_zram_start(void)
         return false;
     }
     g_o2n_zstack_top = (uint64_t)(uintptr_t)stack + ZSTACK;
+    if (!g_z.serial && o2n_heap_alias_on()) {
+        out_start();
+    }
     c->zin = zin;
     c->zdrop = zdrop;
     c->zfresh = zfresh;
@@ -1210,50 +1547,42 @@ bool o2n_zram_start(void)
     g_z.on = true;
     O2N_INFO("RAM compression: on; store 0x%lx+0x%lx, %lu KiB of bookkeeping", (unsigned long)base,
              (unsigned long)store_size,
-             (unsigned long)((chunks * 4 + words * 24 + g_z.npages / 8 + 3 * size + ZSTACK) >> 10));
+             (unsigned long)((chunks * 4 + words * 32 + g_z.npages / 8 + TAIL_PAGES / 8 * 9 +
+                              4 * size + ZSTACK) >> 10));
     return true;
 }
 
-static uint64_t pattern(uint64_t i)
+/* The self-test's contents: a pattern alone, whose copy is less than a page,
+   and one after 13 KiB that do not compress, whose copy has whole pages and a
+   tail. */
+static uint64_t pattern(uint64_t i, bool noise)
 {
-    return (i % 61) * 0x0101010101010101ull;
+    return noise && i < 1700 ? (i + 1) * 0x9e3779b97f4a7c15ull : (i % 61) * 0x0101010101010101ull;
 }
 
-/* Diagnostics, at boot with the heap still empty, on its first chunk: filled,
-   compressed and given back, then read (the exception entry brings it back);
-   compressed again after a write the check must catch (the chunk stays and
-   is writable); compressed again and released (its copy is freed).
-   Everything is undone; a failure turns compression off. A broken entry
-   stops the boot here (the summary says so). */
-void o2n_zram_self_test(void)
+/* The heap's first chunk filled, compressed and given back, then read (the
+   exception entry brings it back); compressed again after a write the check
+   must catch (the chunk stays and is writable); compressed again and
+   released (its copy is freed). */
+static bool self_test(bool noise)
 {
     O2nCommit *c = &g_o2n_commit;
-    uint64_t size = 1ull << c->shift, base = c->base, n = size / 8;
-    if (!g_z.on || c->limit) {
-        O2N_INFO("RAM compression self-test: skipped (limit 0x%lx)", (unsigned long)c->limit);
-        return;
-    }
     const O2nReclaimOps *ops = o2n_reclaim_ops();
-    o2n_summary_write("Stopped in the RAM compression self-test at boot (a read of a compressed "
-                      "chunk did not resume). See last.log.");
-    O2N_INFO("RAM compression self-test: on 0x%lx (if the log ends here, the exception entry "
-             "does not bring a compressed chunk back)",
-             (unsigned long)base);
-    o2n_logfile_pump();
-    __atomic_store_n(&c->limit, size, __ATOMIC_RELEASE);
+    uint64_t size = 1ull << c->shift, base = c->base, n = size / 8;
     volatile uint64_t *w = (volatile uint64_t *)(uintptr_t)base;
-    uint64_t saved = 0, again = 1, last = 1, bad = 0;
+    uint64_t saved = 0, again = 1, last = 1, bad = 0, back = g_z.back, changed = g_z.changed;
     MemoryInfo mi = {0};
     u32 pi;
+    __atomic_store_n(&c->limit, size, __ATOMIC_RELEASE);
     bool ok = o2n_commit_range(c, base, size) == 0;
     if (ok) {
         for (uint64_t i = 0; i < n; i++) {
-            w[i] = pattern(i);
+            w[i] = pattern(i, noise);
         }
         saved = o2n_zram_commit(base, o2n_zram_prepare(base), ops);
         svcQueryMemory(&mi, &pi, base);
         for (uint64_t i = 0; i < n; i++) {
-            bad += w[i] != pattern(i); /* the first read faults */
+            bad += w[i] != pattern(i, noise); /* the first read faults */
         }
         uint32_t rec = o2n_zram_prepare(base);
         w[7] = 1; /* after the copy: the check must see it */
@@ -1263,21 +1592,100 @@ void o2n_zram_self_test(void)
     }
     __atomic_store_n(&c->limit, 0, __ATOMIC_RELEASE);
     o2n_commit_release(c, o2n_heap_unmap);
-    ok = ok && saved && mi.type == MemType_Unmapped && !bad && g_z.back == 1 && !again &&
-         g_z.changed == 1 && last && g_z.now == 0 && g_z.store_pages == 0;
+    o2n_zram_tidy();
+    const uint64_t left = g_z.store_pages + g_z.tail.nmapped;
+    ok = ok && saved && mi.type == MemType_Unmapped && !bad && g_z.back == back + 1 && !again &&
+         g_z.changed == changed + 1 && last && g_z.now == 0 && !left;
     O2N_INFO("RAM compression self-test: given back %lu of %lu bytes (then state 0x%x), read back "
              "with %lu words wrong in %lu us; a write after the copy %s; released with %lu "
              "chunks and %lu store pages left -> %s",
              (unsigned long)saved, (unsigned long)size, mi.type, (unsigned long)bad,
              (unsigned long)(g_z.back_ns_max / 1000), again ? "MISSED" : "caught",
-             (unsigned long)g_z.now, (unsigned long)g_z.store_pages, ok ? "ok" : "FAILED");
-    g_z.on = ok;
+             (unsigned long)g_z.now, (unsigned long)left, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+/* Diagnostics, at boot with the heap still empty. Everything is undone; a
+   failure turns compression off. A broken entry stops the boot here (the
+   summary says so). */
+void o2n_zram_self_test(void)
+{
+    O2nCommit *c = &g_o2n_commit;
+    if (!g_z.on || c->limit) {
+        O2N_INFO("RAM compression self-test: skipped (limit 0x%lx)", (unsigned long)c->limit);
+        return;
+    }
+    o2n_summary_write("Stopped in the RAM compression self-test at boot (a read of a compressed "
+                      "chunk did not resume). See last.log.");
+    O2N_INFO("RAM compression self-test: on 0x%lx (if the log ends here, the exception entry "
+             "does not bring a compressed chunk back)",
+             (unsigned long)c->base);
+    o2n_logfile_pump();
+    g_z.on = self_test(false) && self_test(true);
     g_z.made = g_z.back = g_z.changed = g_z.saved = g_z.back_ns_max = g_z.back_ns_total = 0;
     g_z.cursor = 0;
-    o2n_zram_lap(false);
+    o2n_zram_lap(false, false);
+    g_z.outside = g_z.waited = 0;
+    memset(g_z.back_t, 0, sizeof(g_z.back_t));
     g_z.again = g_z.laps = g_z.touched = g_nrecent = 0;
     g_z.seen_far = g_o2n_commit.repeat_far;
     memset(g_z.was, 0, o2n_commit_bitmap_words(g_o2n_commit.cap, g_o2n_commit.shift) * 8);
+}
+
+static uint32_t taken_out(uint64_t *left, uint64_t these)
+{
+    these &= *left;
+    *left &= ~these;
+    return (uint32_t)__builtin_popcountll(these);
+}
+
+void o2n_zram_census(const uint64_t *gpu, O2nZramCensus *out)
+{
+    const O2nCommit *c = &g_o2n_commit;
+    const size_t words = o2n_commit_bitmap_words(c->cap, c->shift);
+    memset(out, 0, sizeof(*out));
+    for (size_t k = 0; g_z.on && k < words; k++) {
+        uint64_t w = __atomic_load_n(&c->bitmap[k], __ATOMIC_RELAXED), copy = 0, busy = 0;
+        out->all += (uint32_t)__builtin_popcountll(w);
+        for (uint64_t m = w; m; m &= m - 1) {
+            const uint32_t b = (uint32_t)__builtin_ctzll(m);
+            const uint32_t r = __atomic_load_n(&c->zrec[k * 64 + b], __ATOMIC_RELAXED);
+            const bool other = r == O2N_ZREC_BUSY || r == O2N_ZREC_PROBE;
+            copy |= (uint64_t)(r && !other) << b;
+            busy |= (uint64_t)other << b;
+        }
+        const uint64_t hot = __atomic_load_n(&g_z.hot[k], __ATOMIC_RELAXED);
+        out->packed += taken_out(&w, copy);
+        out->probing += taken_out(&w, busy);
+        out->gpu += taken_out(&w, gpu ? gpu[k] : 0);
+        out->holes += taken_out(&w, c->holes ? __atomic_load_n(&c->holes[k], __ATOMIC_RELAXED) : 0);
+        out->hard += taken_out(&w, hot & __atomic_load_n(&g_z.hard[k], __ATOMIC_RELAXED));
+        out->used += taken_out(&w, hot & __atomic_load_n(&g_z.was[k], __ATOMIC_RELAXED));
+        out->held += taken_out(&w, hot);
+        out->lap += taken_out(&w, __atomic_load_n(&g_z.skip[k], __ATOMIC_RELAXED));
+        out->left += (uint32_t)__builtin_popcountll(w);
+    }
+}
+
+void o2n_zram_each_held(const uint64_t *gpu, void (*fn)(void *ctx, uint64_t addr, uint64_t size),
+                        void *ctx)
+{
+    const O2nCommit *c = &g_o2n_commit;
+    const size_t words = o2n_commit_bitmap_words(c->cap, c->shift);
+    for (size_t k = 0; g_z.on && k < words; k++) {
+        /* As the census counts them. */
+        uint64_t w = __atomic_load_n(&c->bitmap[k], __ATOMIC_RELAXED) &
+                     __atomic_load_n(&g_z.hot[k], __ATOMIC_RELAXED) &
+                     ~__atomic_load_n(&g_z.hard[k], __ATOMIC_RELAXED) &
+                     ~__atomic_load_n(&g_z.was[k], __ATOMIC_RELAXED) & ~(gpu ? gpu[k] : 0) &
+                     ~(c->holes ? __atomic_load_n(&c->holes[k], __ATOMIC_RELAXED) : 0);
+        for (; w; w &= w - 1) {
+            const uint64_t idx = k * 64 + (uint64_t)__builtin_ctzll(w);
+            if (!__atomic_load_n(&c->zrec[idx], __ATOMIC_RELAXED)) {
+                fn(ctx, c->base + (idx << c->shift), 1ull << c->shift);
+            }
+        }
+    }
 }
 
 void o2n_zram_log_status(bool final)
@@ -1285,7 +1693,8 @@ void o2n_zram_log_status(bool final)
     if (!g_z.on || (!g_z.made && !g_z.unread && !final)) {
         return;
     }
-    O2N_INFO_LONG("RAM compression: %lu chunks compressed now in %lu KiB of store; %lu made in all "
+    O2N_INFO_LONG("RAM compression: %lu chunks compressed now in %lu KiB of store (%lu of it pages "
+             "that copies share); %lu made in all "
              "(%lu MiB saved at the time), %lu brought back (%lu of them not for the first time; "
              "longest %lu us, %lu us on average; about %lu touched by another thread "
              "meanwhile); %lu laps; "
@@ -1295,7 +1704,9 @@ void o2n_zram_log_status(bool final)
              "back cold, %u on it now, %lu shown again under it; maps left to RAM compression %lu; "
              "restores at most %u a second, %u holds; squeezed for a "
              "thread waiting for memory %lu (%lu of them in the reserve, %lu moved out of it since)%s",
-             (unsigned long)g_z.now, (unsigned long)(g_z.store_pages * PAGE >> 10),
+             (unsigned long)g_z.now,
+             (unsigned long)((g_z.store_pages + g_z.tail.nmapped) * PAGE >> 10),
+             (unsigned long)((uint64_t)g_z.tail.nmapped * PAGE >> 10),
              (unsigned long)g_z.made, (unsigned long)(g_z.saved >> 20), (unsigned long)g_z.back,
              (unsigned long)g_z.again, (unsigned long)(g_z.back_ns_max / 1000),
              (unsigned long)(g_z.back ? g_z.back_ns_total / g_z.back / 1000 : 0),
@@ -1309,9 +1720,36 @@ void o2n_zram_log_status(bool final)
              (unsigned long)__atomic_load_n(&g_o2n_commit.map_again, __ATOMIC_RELAXED),
              g_z.rate_max, g_z.holds, (unsigned long)g_z.squeezed,
              (unsigned long)g_z.reserved, (unsigned long)g_z.tidied, final ? "; final" : "");
+    if (g_z.back && g_z.back_t[1]) {
+        uint64_t us[4];
+        for (int k = 0; k < 4; k++) {
+            us[k] = armTicksToNs(g_z.back_t[k]) / g_z.back / 1000;
+        }
+        O2N_INFO("RAM compression: a chunk brought back took, us on average: memory %lu, decoded "
+                 "%lu, shown %lu, its copy freed %lu; %lu of %lu outside the exception entry, %lu "
+                 "waits for one another thread had",
+                 (unsigned long)us[0], (unsigned long)us[1], (unsigned long)us[2],
+                 (unsigned long)us[3], (unsigned long)g_z.outside, (unsigned long)g_z.back,
+                 (unsigned long)g_z.waited);
+    }
+    if (g_z.squeezed) {
+        uint64_t us[SQ_STEPS], all = 0;
+        for (int k = 0; k < SQ_STEPS; k++) {
+            us[k] = armTicksToNs(g_z.sq_t[k]) / g_z.squeezed / 1000;
+            all += armTicksToNs(g_z.sq_t[k]);
+        }
+        O2N_INFO("RAM compression: a chunk squeezed took %lu us on average: checks %lu, taken from "
+                 "the game %lu (%lu of %lu), copied %lu, compressed %lu, memory back %lu, stored "
+                 "%lu",
+                 (unsigned long)(all / g_z.squeezed / 1000), (unsigned long)us[SQ_CHECK],
+                 (unsigned long)us[SQ_TAKE], (unsigned long)g_z.sq_fresh,
+                 (unsigned long)g_z.squeezed, (unsigned long)us[SQ_COPY],
+                 (unsigned long)us[SQ_PACK], (unsigned long)us[SQ_UNMAP],
+                 (unsigned long)us[SQ_STORE]);
+    }
     if (g_z.heat) {
-        /* Chunks out now by level (o2n/zheat.h); kept out without a level
-           (does not compress, held, named) under 0. */
+        /* Chunks out now by level (o2n/zheat.h): 0 came back once, or does
+           not compress or could not be taken. */
         uint32_t by[O2N_ZHEAT_MAX + 1] = {0};
         uint16_t now = (uint16_t)__atomic_load_n(&g_z.laps, __ATOMIC_RELAXED);
         size_t words = o2n_commit_bitmap_words(g_o2n_commit.cap, g_o2n_commit.shift);
@@ -1327,7 +1765,7 @@ void o2n_zram_log_status(bool final)
             }
         }
         /* Short: the log cuts long lines. */
-        O2N_INFO("RAM compression: chunks out now by backoff level (0: never back again): "
+        O2N_INFO("RAM compression: chunks out now by backoff level (0: back once, or useless): "
                  "0 %u, 1 %u, 2 %u, 3 %u, 4 %u, 5 %u",
                  by[0], by[1], by[2], by[3], by[4], by[5]);
     }

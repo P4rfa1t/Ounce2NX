@@ -107,6 +107,18 @@ int o2n_content_switch_steps(const char *root, const char *folder, const char *d
 int o2n_content_dlc_set(const char *root, const char *folder, uint64_t id, bool on, char *err,
                         size_t errsz);
 
+/* A packed game (o2n/packed.h): no versions to switch; its DLC are those
+   its card packed.ini lists (the title's own), each on unless dlc-off.ini
+   in its card folder names it. Returns -1 with a message when the folder
+   is not a game's or its packed.ini cannot be read. */
+int o2n_content_read_packed(const char *root, const char *folder, O2nContent *c, char *err,
+                            size_t errsz);
+
+/* Turns a packed game's DLC `id` on or off: out of or into dlc-off.ini in
+   its card folder. Returns 0, or -1 with a message. */
+int o2n_content_packed_dlc_set(const char *root, const char *folder, uint64_t id, bool on,
+                               char *err, size_t errsz);
+
 /* Puts the top game.ini right: with no top game.ini, a game.ini.new left
    by a stopped switch takes its place; when the active version has its own
    game.ini with the top one's title_id and the top one differs from it, the

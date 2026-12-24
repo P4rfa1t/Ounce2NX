@@ -30,6 +30,14 @@ static inline bool o2n_zheat_out(uint16_t until, uint16_t now)
     return (int16_t)(uint16_t)(until - now) > 0;
 }
 
+/* Laps until it may go again; 0: now. An end further ahead than the longest
+   time out was written more than 32768 laps ago, read across the wrap. */
+static inline uint16_t o2n_zheat_left(uint16_t until, uint16_t now)
+{
+    const uint16_t left = (uint16_t)(until - now);
+    return o2n_zheat_out(until, now) && left <= o2n_zheat_laps(O2N_ZHEAT_MAX) ? left : 0;
+}
+
 /* Brought back again at lap now: the new level and until. A level of 0
    is a chunk never backed off. */
 static inline void o2n_zheat_back(uint8_t *level, uint16_t *until, uint16_t now)

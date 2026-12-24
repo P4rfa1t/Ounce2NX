@@ -21,6 +21,13 @@
  * buffer; a file opened when first read is opened and closed with raw
  * IFileSystem::OpenFile and domain Close requests. No libnx or libc call is
  * made there.
+ *
+ * A packed title (o2n/packed.h) carries the game's packed RomFS, its DLC's
+ * and movies.pack in its own RomFS. romfs_boot.c then opens the title's
+ * data storage once (fsp-srv 200 on the runtime's own session) and finds
+ * each data part's offset in it (o2n/romfs_find.h); game threads read a
+ * part with raw IStorage::Read requests on that one object, at the part's
+ * offset. Nothing is opened at a read.
  */
 
 #include <stdbool.h>
@@ -36,10 +43,16 @@ typedef struct O2nRomfsHandle {
     /* A file stored in parts (o2n/romfs.h): nparts file objects in parts and
        their sizes; session and object are then part 0's. 0 for one file. */
     uint32_t nparts;
+    /* 1: session and object are an IStorage, read with IStorage::Read at
+       base + the offset: a packed title's own RomFS (o2n/packed.h), where
+       each data part of a packed RomFS is a file at its own offset. Only on
+       a handle without parts. */
+    uint8_t storage;
     const struct O2nRomfsHandle *parts;
     const uint64_t *part_sizes;
-    /* Where the file's data starts in the file (or the run of parts): a
-       packed RomFS (o2n/romfs.h) keeps every file in its data parts. */
+    /* Where the file's data starts: for a file in parts, in the run of parts
+       (a packed RomFS, o2n/romfs.h, keeps every file in its data parts); for
+       an IStorage handle, in the storage. 0 otherwise. */
     uint64_t base;
     /* A file (or part) opened when first read: its state, and session and
        object are not used. NULL: opened at boot. */
@@ -85,6 +98,9 @@ typedef struct O2nRomfsServe {
        the card path its files opened when first read lie under. */
     uint32_t fs_session, fs_object;
     const char *root;
+    /* A packed RomFS's holes (o2n/romfs.h): read as zeros. */
+    const O2nRomfsHole *holes;
+    uint32_t nholes;
     uint32_t image;
     uint64_t id;           /* a DLC's title ID; 0 for the base game */
     uint64_t reads, bytes; /* reads served from it (any thread) */
@@ -96,6 +112,8 @@ typedef struct O2nRomfsServe {
 O2nRomfsServe *o2n_romfs_io_base(void);
 void o2n_romfs_io_set(const O2nRomfsImage *img, const O2nRomfsHandle *handles,
                       const char *const *names, O2nRomfsFileStat *stats);
+/* The base game's holes (O2nRomfsServe holes): before o2n_romfs_io_set. */
+void o2n_romfs_io_set_holes(const O2nRomfsHole *holes, uint32_t n);
 /* Lists image s (1 <= s->image < O2N_ROMFS_IMAGES, filled in) for the
    recent-read log and the read report. Launcher thread, before game
    entry; s stays. */
@@ -125,7 +143,9 @@ void o2n_romfs_io_lazy_counts(uint32_t *opens, uint32_t *closes);
 uint32_t o2n_romfs_io_read_file(uint32_t entry, uint64_t off, uint64_t addr, uint64_t size);
 uint32_t o2n_romfs_io_read_entry(const O2nRomfsServe *s, uint32_t entry, uint64_t off,
                                  uint64_t addr, uint64_t size);
-/* One IFile::Read of size bytes at off into addr. *got is the byte count. */
+/* One IFile::Read of size bytes at off into addr. *got is the byte count.
+   On an IStorage handle (storage set): one IStorage::Read at base + off,
+   which reads all size bytes or fails (*got is size then). */
 uint32_t o2n_romfs_file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t addr, uint64_t size,
                              uint64_t *got);
 /* The O2nIpcRomStorage read: [off, off + size) of image ctx (an
@@ -152,11 +172,16 @@ void o2n_romfs_io_report(void);
 #define O2N_ROMFS_RECENT 16384u
 void o2n_romfs_io_log_recent(uint64_t lo, uint64_t hi, uint32_t max, uint32_t latest);
 
-/* romfs_boot.c. dir is the dump's romfs folder ("sdmc:/..."), or empty.
-   hide: nhide paths relative to it (files or directories) left out of the
-   image, each logged (game.ini romfs_hide). Returns whether the RomFS is
-   served; logs why not. */
-bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide);
+/* romfs_boot.c. dir is the dump's romfs folder ("sdmc:/..."), a packed
+   title's ("romfs:/...": only its packed RomFS is served, a plain folder
+   is refused), or empty. hide: nhide paths relative to it (files or
+   directories) left out of the image, each logged (game.ini romfs_hide).
+   pics: the path of a pack of whole files served in place of the RomFS's own
+   (o2n/romfs.h, O2N_RFIL_NAME), or empty; one that does not fit this RomFS is
+   left out, with a log line. Returns whether the RomFS is served; logs why
+   not. The packs and the DLC below may lie in the title's RomFS the same
+   way. */
+bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide, const char *pics);
 /* After o2n_romfs_start: serves the overlay pack at path (o2n/romfs.h) if
    it is there; each range is checked against the file's size and original
    bytes and left out with a log line when they differ. */
@@ -164,5 +189,7 @@ void o2n_romfs_overlay_start(const char *path);
 /* After those: serves the DLC in game_dir's dlc folder (o2n/dlc.h), each
    as an image of its own whose files are opened when first read, and
    hands the set to ipc.c (o2n_ipc_set_dlc). Logs each DLC served or
-   refused, and why. */
-void o2n_dlc_start(const char *game_dir);
+   refused, and why. off: a packed title's off list (o2n/packed.h,
+   O2N_PACKED_DLC_OFF_NAME in its card folder), whose DLC are left out;
+   NULL for a game on the card, whose off DLC are dlc/<id>.off. */
+void o2n_dlc_start(const char *game_dir, const char *off);

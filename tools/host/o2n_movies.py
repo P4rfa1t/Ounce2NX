@@ -37,6 +37,10 @@ some. How the movies in it were made (size, frame rate) is not checked.
 The modules in the modules folder next to ROMFS (sdftp.py pull-modules)
 are read as if given with --nro.
 
+ffmpeg and ffprobe: external/bin's (scripts/build-ffmpeg.sh, a toolkit's),
+else the system's, which then needs libvpx. --remote and --hwdec always take
+that computer's own.
+
 writes WORK/movies.pack (or --pack). sdftp.py push-movies <profile> uploads
 it (the profile's movie_pack).
 """
@@ -44,13 +48,16 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import shlex
 import struct
 import subprocess
 import sys
+import threading
 import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shaders"))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools", "shaders"))
 import o2n_cra  # noqa: E402
 from o2n_shextract import saved_modules  # noqa: E402
 
@@ -191,7 +198,8 @@ def write_pack(out, ranges):
 
 
 def read_pack(path):
-    """A pack's ranges: [{path, file_size, offset, length, check}]."""
+    """A pack's ranges: [{path, file_size, offset, length, at (in the pack),
+    check}], sorted by path, then offset."""
     with open(path, "rb") as f:
         head = f.read(HEADER)
         if len(head) < HEADER or head[:8] != MAGIC:
@@ -205,9 +213,9 @@ def read_pack(path):
     out = []
     for i in range(n):
         e = table[i * ENTRY:(i + 1) * ENTRY]
-        fs, off, ln, _at, chk = struct.unpack_from("<QQQQQ", e, 0x100)
+        fs, off, ln, at, chk = struct.unpack_from("<QQQQQ", e, 0x100)
         out.append({"path": e[:PATH_MAX].split(b"\0", 1)[0].decode(errors="replace"),
-                    "file_size": fs, "offset": off, "length": ln, "check": chk})
+                    "file_size": fs, "offset": off, "length": ln, "at": at, "check": chk})
     return out
 
 
@@ -290,15 +298,39 @@ def find_movies(romfs, nros):
     return out
 
 
+def tool(name):
+    """ffmpeg or ffprobe: external/bin's, else the system's."""
+    own = os.path.join(ROOT, "external", "bin", name + (".exe" if os.name == "nt" else ""))
+    return own if os.path.isfile(own) else name
+
+
 def run(cmd, **kw):
     r = subprocess.run(cmd, capture_output=True, text=True, **kw)
     if r.returncode:
-        raise Error("%s failed (%d): %s" % (cmd[0], r.returncode, r.stderr.strip()[-600:]))
+        raise Error("%s failed (%d): %s" % (os.path.basename(cmd[0]), r.returncode,
+                                            r.stderr.strip()[-600:]))
     return r.stdout
 
 
+def run_ffmpeg(cmd, frames):
+    """run() for an encode; frames(n) hears how many it has written."""
+    p = subprocess.Popen(cmd[:1] + ["-stats", "-stats_period", "2"] + cmd[1:],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.PIPE, text=True, errors="replace")
+    said = ""
+    for line in p.stderr:  # its counter lines end in \r, a line end here too
+        m = re.match(r"frame=\s*(\d+)", line)
+        if m:
+            frames(int(m.group(1)))
+        else:
+            said += line
+    if p.wait():
+        raise Error("%s failed (%d): %s" % (os.path.basename(cmd[0]), p.returncode,
+                                            said.strip()[-600:]))
+
+
 def probe(path):
-    j = json.loads(run(["ffprobe", "-v", "error", "-show_entries",
+    j = json.loads(run([tool("ffprobe"), "-v", "error", "-show_entries",
                         "stream=index,codec_type,codec_name,width,height,r_frame_rate,pix_fmt,"
                         "color_range,color_space,color_primaries,color_transfer:"
                         "format=duration", "-of", "json", path]))
@@ -323,7 +355,7 @@ def head_info(romfs, m, scratch):
 
 def packets(path):
     """Video and audio packet counts, and key frame times of the video."""
-    out = run(["ffprobe", "-v", "error", "-show_entries", "packet=stream_index,pts_time,flags",
+    out = run([tool("ffprobe"), "-v", "error", "-show_entries", "packet=stream_index,pts_time,flags",
                "-of", "csv=p=0", path])
     info = probe(path)
     vi = info["video"]["index"]
@@ -448,41 +480,62 @@ def kept(a, m, src, dst):
         return False
 
 
-def encode(a, m, src, dst):
+def encode(a, m, src, dst, frames=lambda n: None):
     """src re-encoded to dst, here or on --remote; an earlier encode is kept
     when it was made from this src with the same options (dst + .json)."""
     if kept(a, m, src, dst):
         return
-    encode_now(a, m, src, dst)
+    encode_now(a, m, src, dst, frames)
     with open(dst + ".json", "w") as f:
         json.dump(encode_opts(a, m, src), f)
 
 
+def costs(a, movies):
+    """{id: how much work its encode is}: the new video's pixels over all its
+    frames, or the source sizes when a movie's length is not known. A source's
+    size alone says little: a short movie can be the largest file."""
+    out = {}
+    for m in movies:
+        v = m.info["video"]
+        w, h = target_size(v["width"], v["height"], a.max[0], a.max[1])
+        out[m.id] = m.info["duration"] * out_fps(a, v) * w * h
+    return out if all(out.values()) else {m.id: m.size for m in movies}
+
+
 class TimeLeft:
-    """The time left of encodes whose costs (the source sizes) are given,
-    from the time the finished ones took: shown once 1% of the work is done.
-    Encodes run side by side, so the first ones to end may make it short or
-    long; the largest start first, which keeps it on the long side."""
+    """How far encodes with these costs ({id: cost}) are, and the time left
+    from the time their work so far took: shown once 1% of it is done. Those
+    in old are kept from an earlier run: done, and no measure of the speed."""
 
-    def __init__(self, costs):
-        self.total, self.spent, self.t0 = float(sum(costs)), 0.0, time.monotonic()
+    def __init__(self, costs, old=()):
+        self.costs, self.t0 = costs, time.monotonic()
+        self.kept = sum(c for i, c in costs.items() if i in old)
+        self.total = sum(costs.values()) - self.kept
+        self.spent = {}
 
-    def done(self, cost):
-        self.spent += cost
+    def at(self, i, share=1.0):
+        """Encode i has done this share of its work."""
+        self.spent[i] = self.costs[i] * min(share, 1.0)
+
+    def percent(self):
+        whole = self.kept + self.total
+        return int(100 * (self.kept + sum(self.spent.values())) / whole) if whole else 0
 
     def text(self, now=None):
-        """", about N s left" for the encoded line, or ""."""
+        """", about N s left", or ""."""
         took = (now if now is not None else time.monotonic()) - self.t0
-        if self.total <= 0 or self.spent < 0.01 * self.total or self.spent >= self.total:
+        spent = sum(self.spent.values())
+        if self.total <= 0 or spent < 0.01 * self.total or spent >= self.total:
             return ""
-        return ", about %d s left" % round(took * (self.total - self.spent) / self.spent)
+        return ", about %d s left" % round(took * (self.total - spent) / spent)
 
 
-def encode_now(a, m, src, dst):
+def encode_now(a, m, src, dst, frames):
     _counts, keys, info = packets(src)
     if not a.remote:
         cmd, _ = ffmpeg_args(a, info, keys, src, dst + ".part")
-        run(cmd)
+        # external/bin's decodes on the CPU only.
+        run_ffmpeg([tool("ffmpeg") if a.hwdec == "none" else "ffmpeg"] + cmd[1:], frames)
         os.replace(dst + ".part", dst)
         return
     rdir = a.remote_dir.rstrip("/")
@@ -562,6 +615,8 @@ def main():
                          "frame rate above 30")
     ap.add_argument("--threads", type=int, default=8, help="threads per encode (default 8)")
     ap.add_argument("--jobs", type=int, default=2, help="encodes at once (default 2)")
+    ap.add_argument("--progress", action="store_true",
+                    help="also say how far the encodes are, every two seconds")
     ap.add_argument("--remote", help="ssh host to encode on")
     ap.add_argument("--remote-dir", default="o2n-movies",
                     help="its work folder (default ~/o2n-movies)")
@@ -620,22 +675,37 @@ def main():
              for m in big}
     for m in big:
         extract(a.romfs, m, paths[m.id][0])
-    # Encodes kept from an earlier run end at once and do not count toward
-    # the time left; the others go largest first.
+    # Encodes kept from an earlier run end at once; the others go longest
+    # first.
     old = {m.id for m in big if kept(a, m, *paths[m.id])}
     if old:
         print("o2n_movies: %d of %d kept from an earlier run" % (len(old), len(big)))
-    order = sorted(big, key=lambda m: (m.id not in old, -m.size))
-    left = TimeLeft([m.size for m in big if m.id not in old])
+    work = costs(a, big)
+    order = sorted(big, key=lambda m: (m.id not in old, -work[m.id]))
+    left, lock = TimeLeft(work, old), threading.Lock()
+
+    def one(m):
+        whole = m.info["duration"] * out_fps(a, m.info["video"])
+
+        def frames(n):
+            with lock:
+                if whole:
+                    left.at(m.id, n / whole)
+                if a.progress:
+                    print("  at %d%%%s" % (left.percent(), left.text()), flush=True)
+
+        encode(a, m, *paths[m.id], frames)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
-        jobs = {ex.submit(encode, a, m, *paths[m.id]): m for m in order}
+        jobs = {ex.submit(one, m): m for m in order}
         failed = 0
         for j in concurrent.futures.as_completed(jobs):
             try:
                 j.result()
-                if jobs[j].id not in old:
-                    left.done(jobs[j].size)
-                print("  encoded %s%s" % (jobs[j].path, left.text()))
+                with lock:
+                    if jobs[j].id not in old:
+                        left.at(jobs[j].id)
+                    print("  encoded %s%s" % (jobs[j].path, left.text()))
             except Error as e:
                 failed += 1
                 print("o2n_movies: %s: %s" % (jobs[j].path, e), file=sys.stderr)

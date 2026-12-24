@@ -278,6 +278,14 @@ void o2n_ipc_set_rom_storage(const O2nIpcRomStorage *rs)
     __atomic_store_n(&g_rom, rs, __ATOMIC_RELEASE);
 }
 
+/* A packed title (o2n_ipc_set_title_romfs). */
+static bool g_title_romfs;
+
+void o2n_ipc_set_title_romfs(bool on)
+{
+    __atomic_store_n(&g_title_romfs, on, __ATOMIC_RELEASE);
+}
+
 void o2n_ipc_set_dlc(const O2nDlcSet *s)
 {
     for (uint32_t k = 0; k < O2N_DLC_MAX; k++) {
@@ -305,8 +313,8 @@ void o2n_ipc_set_language(const char *code)
 }
 
 /* GetDesiredLanguage's reply: a LanguageCode, 8 bytes of text, NUL-padded.
-   The console's answer depends on its system language; game.ini's language
-   replaces it. */
+   The console's answer depends on its system language; the language setting
+   (the settings app's Language row, else game.ini's) replaces it. */
 static void desired_language(uint8_t *p)
 {
     char got[9];
@@ -324,7 +332,7 @@ static void desired_language(uint8_t *p)
     if (first) {
         if (g_lang[0]) {
             O2N_INFO("ipc: GetDesiredLanguage: the console answers \"%s\"; the game is told "
-                     "\"%s\" (game.ini language)",
+                     "\"%s\" (language)",
                      got, g_lang);
         } else {
             O2N_INFO("ipc: GetDesiredLanguage: the console answers \"%s\"", got);
@@ -688,6 +696,7 @@ static const Xarg k_xarg[] = {
 };
 
 static uint32_t g_xarg_logged; /* bit per k_xarg entry */
+static void (*g_boost_hook)(bool on); /* o2n_ipc_set_boost_hook */
 
 /* The Switch 2 audio entry. The Switch 2 SDK opens every audio interface
    through one service, "aud:u" (nn::audio::CreateUserClientSessionByHipc),
@@ -841,7 +850,13 @@ int o2n_ipc_translate(O2nIpcCall *c, void *msg, size_t cap)
             continue;
         }
         uint8_t *arg = (uint8_t *)msg + (m.payload - (const uint8_t *)msg) + x->offset;
-        if (o2n_rd32(arg) != x->from) {
+        uint32_t v = o2n_rd32(arg);
+        if (x->iface == O2N_IF_AM_COMMON_STATE && x->cmd == 66 && g_boost_hook) {
+            /* SetCpuBoostMode: 0 off, 2 FastLoad (the Switch 2 SDK sends
+               no other value). */
+            g_boost_hook(v != 0);
+        }
+        if (v != x->from) {
             continue;
         }
         o2n_wr32(arg, x->to);
@@ -1625,6 +1640,11 @@ void o2n_ipc_set_clock(uint64_t (*ms)(void))
 void o2n_ipc_set_focus_hook(void (*fn)(int focus))
 {
     g_focus_hook = fn;
+}
+
+void o2n_ipc_set_boost_hook(void (*fn)(bool on))
+{
+    g_boost_hook = fn;
 }
 
 static const char *am_message_name(uint32_t m)
@@ -2933,6 +2953,29 @@ void o2n_ipc_fs_stats(uint64_t *sent, uint64_t *waited, uint32_t *longest_us)
     *longest_us = __atomic_exchange_n(&g_fs_wait_max_us, 0, __ATOMIC_RELAXED);
 }
 
+/* With a packed title, whether IFileSystemProxy command cmd opens the
+   title's own data (o2n_ipc_set_title_romfs; the numbers are libnx's:
+   2 OpenDataFileSystemByCurrentProcess, 200 OpenDataStorageByCurrentProcess,
+   210 OpenDataStorageByCurrentProcessForBatchRead, 212
+   OpenDataStorageWithProgramIndexForBatchRead; a packed title is one
+   program) and is answered as for a title without a RomFS instead. 200 is
+   not while the runtime serves an image for it. Logs once per command. */
+static bool title_data_refused(const O2nIpcCall *c, uint32_t cmd)
+{
+    if (!__atomic_load_n(&g_title_romfs, __ATOMIC_ACQUIRE) ||
+        (cmd != 2 && cmd != 200 && cmd != 210 && cmd != 212) ||
+        (cmd == 200 && __atomic_load_n(&g_rom, __ATOMIC_ACQUIRE) != NULL)) {
+        return false;
+    }
+    if (first_seen(O2N_IF_FS_PROXY, cmd, 11)) {
+        O2N_INFO("ipc %s IFileSystemProxy command %u: the title's own RomFS holds the game's "
+                 "files (a packed title); not sent, answered with 0x%x as for a title without a "
+                 "RomFS",
+                 c->name, cmd, O2N_FS_RC_PARTITION_NOT_FOUND);
+    }
+    return true;
+}
+
 bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, uint32_t *n_close)
 {
     *n_close = 0;
@@ -2947,6 +2990,21 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     c->fs = kind == SESS_FS;
     if (kind == SESS_FS && c->req.control && (c->req.cmd == 2 || c->req.cmd == 4)) {
         return fs_clone(c, msg, cap);
+    }
+    /* A packed title's own data on fsp-srv before it is a domain (the domain
+       form is below): never sent. */
+    if (kind == SESS_FS && !c->req.control && !c->req.domain &&
+        title_data_refused(c, c->req.cmd)) {
+        if (!write_plain_reply(msg, cap, O2N_FS_RC_PARTITION_NOT_FOUND, NULL, 0, NULL, 0)) {
+            return false;
+        }
+        for (uint32_t k = c->req.num_copy; k < c->req.num_copy + c->req.num_move &&
+                                           k < O2N_IPC_MAX_HANDLES;
+             k++) {
+            close_out[(*n_close)++] = c->req.handles[k];
+        }
+        c->local = true;
+        return true;
     }
     if (kind == SESS_RO && !c->req.control && !c->req.domain) {
         return ro_command(c, msg, cap);
@@ -3052,6 +3110,12 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
                              c->name, id, o2n_iface_name(iface), storage, (unsigned long)data_id,
                              out_obj);
                 }
+                goto reply;
+            }
+            /* A packed title's own data is the game's files, not the game's
+               RomFS: never sent (o2n_ipc_set_title_romfs). */
+            if (iface == O2N_IF_FS_PROXY && title_data_refused(c, cmd)) {
+                result = O2N_FS_RC_PARTITION_NOT_FOUND;
                 goto reply;
             }
             O2nCmdClass cls = o2n_iface_classify(iface, cmd);

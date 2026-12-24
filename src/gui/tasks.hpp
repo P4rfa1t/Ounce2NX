@@ -43,10 +43,12 @@ void startTask(const std::string& key, const std::vector<std::string>& args,
 void startFetchTask(const std::string& key, const std::vector<std::string>& args,
                     std::function<void(const Task&)> then = {});
 // Work the app does itself (an icon's conversion), shown as task `key` like
-// an engine command, with `text` as its progress: 0 when that task runs
-// already, else the run to end. endLocalTask ends it, failed when `code` is
-// given; false when the run was forgotten meanwhile (resetTasks).
-unsigned long long beginLocalTask(const std::string& key, const std::string& text);
+// an engine command, with `text` as its progress and `name` as its line in
+// Activity: 0 when that task runs already, else the run to end. endLocalTask
+// ends it, failed when `code` is given; false when the run was forgotten
+// meanwhile (resetTasks).
+unsigned long long beginLocalTask(const std::string& key, const std::string& text,
+                                  const std::string& name);
 bool endLocalTask(const std::string& key, unsigned long long run, const std::string& code = "",
                   const std::string& error = "", const std::string& fix = "");
 void stopTask(const std::string& key);
@@ -61,6 +63,9 @@ bool anyRunning(const std::string& prefix);
 bool isCardTask(const std::string& key);
 // Forgets every answer (another checkout was chosen).
 void resetTasks();
+// Forgets how the tasks whose key starts with `prefix` ended; one that runs
+// goes on.
+void forgetTasks(const std::string& prefix);
 
 // Calls `f` with the task's key whenever a task changed, while it lives.
 class TaskListener

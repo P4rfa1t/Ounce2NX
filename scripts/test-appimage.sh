@@ -4,8 +4,9 @@
 # its payload installed into an empty data folder as the app's first start
 # does it, then the checkout's own checks (doctor), the extractor's
 # packages, a compute shader through the translator's self-test and the
-# compiler, and the libraries the app and the tools load. No window opens:
-# that part is checked by hand (docs/gui.md, "AppImage").
+# compiler, two small movies through ffmpeg, and the libraries the app and
+# the tools load. No window opens: that part is checked by hand (docs/gui.md,
+# "AppImage").
 #
 # usage: scripts/test-appimage.sh <Ounce2NX-x86_64.AppImage>
 set -euo pipefail
@@ -31,6 +32,9 @@ for f in AppRun ounce2nx.desktop usr/bin/ounce2nx-gui usr/bin/engine/o2n_fetch.p
          usr/share/ounce2nx/source/type2-runtime-20251108.tar.gz \
          usr/share/ounce2nx/payload/payload.json; do
     [ -e "$R/$f" ] || fail "$f is missing"
+done
+for f in hacbrewpack-source ffmpeg-source; do
+    [ -n "$(find "$PAY" -maxdepth 1 -name "$f-*.zip" -print)" ] || fail "$f-*.zip is missing"
 done
 [ -z "$(find "$PAY/python" \( -name '_dbm*' -o -name '_tkinter*' -o -name 'libtcl*' \) -print)" ] ||
     fail "the bundled Python still holds dbm or tkinter"
@@ -64,26 +68,29 @@ for l in open(sys.argv[1]):
 case "$PY$CO" in *squashfs-root*) fail "the install points into the AppImage" ;; esac
 # The toolkit's licence texts (scripts/build-toolkit.py).
 for f in README.txt libnx.txt newlib.txt libvpx-PATENTS.txt hacBrewPack.txt mbedtls.txt \
-         uam.txt switch-tools.txt Ryujinx.txt MsgPack-Cli.txt dotnet.txt; do
+         uam.txt switch-tools.txt Ryujinx.txt MsgPack-Cli.txt dotnet.txt FFmpeg.txt \
+         FFmpeg-LGPL-2.1.txt; do
     [ -f "$CO/build/licenses/$f" ] || fail "the toolkit lacks build/licenses/$f"
 done
 
 "$PY" -I -X utf8 "$CO/tools/engine/o2n_engine.py" --repo "$CO" doctor > "$T/doctor.jsonl" || true
-"$PY" -I - "$T/doctor.jsonl" <<'EOF' || fail "doctor"
-import json, sys
+"$PY" -I - "$T/doctor.jsonl" "$CO" <<'EOF' || fail "doctor"
+import json, os, sys
 checks = {}
 for l in open(sys.argv[1]):
     d = json.loads(l)
     if d["t"] == "result":
         checks = {c["id"]: c for c in d["data"]["checks"]}
 need = ("python", "runtime", "settings_app", "hacbrewpack", "switch_tools", "shader_tools",
-        "shader_python")
+        "shader_python", "ffmpeg", "astc")
 bad = ["%s: %s (%s)" % (n, checks.get(n, {}).get("status"), checks.get(n, {}).get("detail"))
        for n in need if checks.get(n, {}).get("status") != "ok"]
 # The translator carries its .NET: the row is ready, bundled.
 dn = checks.get("dotnet", {})
 if dn.get("status") != "ok" or dn.get("detail") != "bundled":
     bad.append("dotnet: %s (%s), not bundled" % (dn.get("status"), dn.get("detail")))
+if checks.get("ffmpeg", {}).get("detail") != os.path.join(sys.argv[2], "external", "bin", "ffmpeg"):
+    bad.append("ffmpeg: not the AppImage's")
 for n in sorted(checks):
     print("  %-14s %-8s %s" % (n, checks[n]["status"], checks[n].get("detail", "")[:90]))
 if bad:
@@ -114,6 +121,10 @@ print(json.load(open(sys.argv[1]))["changes"][-1]["id"])' "$CO/tools/shaders/uam
 got="$("$CO/external/bin/o2n-uam" --o2n-id)" || true
 [ "$got" = "$want" ] ||
     fail "the compiler prints source id '$got', changes.json's newest is $want"
+"$CO/external/bin/ffmpeg" -hide_banner -encoders 2>/dev/null | grep -q libvpx-vp9 ||
+    fail "the toolkit's ffmpeg has no VP9 encoder"
+("$CO/external/bin/o2n-astc" < /dev/null 2>&1 || true) | grep -q "no jobs" ||
+    fail "the picture converter does not start"
 for f in "$CO"/external/bin/* "$CO"/external/xlate/o2n_xlate "$CO"/external/xlate/*.so; do
     if ldd "$f" 2>/dev/null | grep -q "not found"; then
         ldd "$f" >&2

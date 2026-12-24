@@ -1,115 +1,118 @@
 # The desktop app
 
-The desktop app takes a game from your dump to a title on the console and
-copies everything to the SD card. It runs on Linux, and on Windows in WSL2.
+The desktop app turns your game dump into a title and puts it on the
+console. It brings everything it needs.
 
-## AppImage
+## Start the app
 
-`Ounce2NX-x86_64.AppImage` needs nothing else installed: it carries the
-source of its own version, that version's prebuilt tools and a Python for
-the shader extractor. At its first start it installs them into
-`~/.local/share/ounce2nx/` and runs from there.
+- **Linux**: make `Ounce2NX-x86_64.AppImage` executable
+  (`chmod +x Ounce2NX-x86_64.AppImage`) and start it. It needs Ubuntu 22.04
+  or something newer, and FUSE. Without FUSE, start it with
+  `--appimage-extract-and-run`.
+- **Windows 10 and 11**: unpack the whole zip and start `Ounce2NX.exe`. If
+  Windows warns you, click **More info**, then **Run anyway**.
+- **macOS 12 or newer, Apple silicon (beta)**: unpack the zip and move
+  `Ounce2NX.app` to Applications. macOS blocks the first start. Open
+  **System Settings**, **Privacy & Security** and click **Open Anyway**. On
+  macOS 14 and older, right-click the app and choose **Open**.
 
-It needs a graphics driver with OpenGL, glibc 2.35 or newer (Ubuntu 22.04
-and later) and FUSE. Without FUSE, start it with
-`--appimage-extract-and-run`. Optional: `ffmpeg` (movies), `gio` with
-gvfs-mtp (USB copies), and zenity or kdialog for file dialogs (without one,
-paths are typed; in WSL2 a Windows path works too).
+## Set it up once
 
-On Windows it runs in WSL2 with Ubuntu. See the
-[README](../README.md#windows-wsl2) for the packages and memory settings.
+- **Setup** shows what is missing and how to get it. Choose your console keys
+  here.
+- **Console** sets how the app reaches the console: Wi-Fi with an FTP app, a
+  USB cable, or the SD card in a card reader. **Test** checks the connection.
+- **Settings app** in **Console** copies the **Ounce2NX** app to the console.
+  Do this once, over Wi-Fi or with a card reader. Installs and USB copies need
+  it.
 
-To run a build from source instead: `make gui`, then
-`build/gui/ounce2nx-gui` ([building.md](building.md)).
+## A game's steps
 
-## The pages
+Open the game in **Games**. The app shows the step to do next.
 
-- **Setup**: what this PC has, and what is missing with how to get it. Choose
-  your keyset here. Without a choice, the app looks for
-  `~/.switch/prod.keys`. **Where files go** sets the output folder (titles and
-  packs) and the work folder (where shader packs are built).
-- **Games**: the games with a profile (every game needs patches made for
-  it, so the app adds none), each with the version its profile is made for
-  ("Version 1.1.1 (update 327680)"), under two headings: **Overclocking not
-  required** and **Overclocking required**. Experimental profiles are
-  listed only when **Settings** shows them. A game's page shows its steps:
-  1. **Game dump**: your dump folder, holding `base/` and/or
-     `updates/<version>/`, each with `exefs` and `romfs`. A dump of another
-     update than the profile's is refused. For a game made for several
-     updates, a list under the field shows the ones your dump holds:
-     choose the one to build. **Extract a NUP…** writes a dump folder out
-     of a `.nup` file, with the game's DLC in it.
-  2. **Title (NSP)**: builds the title with the runtime. It needs building
-     again only when the runtime's code changed. **Choose an icon…** takes
-     any picture and converts it.
-  3. **Game modules**: only for games that load code at run time. Copy the
-     game, install the title, let it run for a minute (without a shader pack
-     the screen stays black), then **Fetch the modules**.
-  4. **Shader pack**: extracts, translates and compiles the game's shaders.
-     While it translates and compiles, the progress line says about how long
-     is left.
-     **Stop** and **Continue** pick up where it stopped. After an app update
-     whose shader compiler changes some of the pack's shaders, the step
-     opens again: the new build compiles only those. A pack you picked
-     yourself gets the same check.
-  5. **Copy to the console**: what was copied, and what changed since.
-     **Copy what changed** sends only that.
+1. **Game files**: choose the folder of your dump. **Extract…** makes one from
+   a `.nup` file. Your DLC are listed here too: tick the ones you want.
+2. **Modules**: only for some games. Build the module dump, install it and
+   start it on the console. When the screen says it is done, fetch the
+   modules.
+3. **Shader pack**: converts the game's shaders. This can take a long time.
+   You can stop and continue it.
+4. **Movies and pictures**: makes the game's movies and menu pictures smaller,
+   so they run well and take less space. They replace the originals in the
+   title. Your dump stays as it is.
+5. **Frame generation**: optional, only for games that support it. Choose the
+   `Lossless.dll` from your own copy of Lossless Scaling 3.2.2 or 3.3.
+6. **Title**: builds the title.
+   - **With game files** (default): everything is inside the title. Building
+     needs free space of about the title's size.
+   - **Runtime only**: a small title. The game's files go on the SD card.
 
-  **DLC** (after the game dump) lists the game's DLC found in the dump
-  folder's `dlc/`, or in a folder chosen with **Browse…**. Ticked DLC are
-  copied with the game. The shader pack covers every DLC, ticked or not, so
-  turning one on later needs no new pack.
+   When only Ounce2NX changed since the last build, **Build update** makes a
+   small update instead of the whole title.
+7. **Install**: on the console, open **Ounce2NX** in the homebrew menu, then
+   **System**, **Install a title**. In the app, press **Install over USB** or
+   **Install over LAN**. On Windows, [assign the driver](#usb) for USB first. The
+   old version of the title is removed, your saves stay.
 
-  **Movie pack** (after the shader pack) re-encodes the movies larger than
-  1280x720 or faster than 30 fps (needs ffmpeg): to 1280x720 at most, at 30
-  fps. The step checks that the pack holds every movie that needs it and
-  says how many it lacks.
+   For a **Runtime only** title this step is **Copy**. When it is done, choose
+   the title on the same page of the console, under **On the SD card**.
 
-  The shader pack and the movie pack are needed for the game to run right:
-  while one is missing, the game's page and the list say so in amber.
+After an update of Ounce2NX, the app shows which steps to do again.
 
-  **Remove…** at the top of a game's page deletes parts of the game on the
-  SD card, such as one DLC or a version other than the one that starts, or
-  all of them (**Uninstall game**), and what the app made for it
-  on this PC: the title, its own shader pack, the shader work files and the
-  movie pack. Your dump and the game's profile are never deleted. Parts
-  removed from the card are sent again by the next copy.
-- **Console**: how files reach the SD card (Wi-Fi with an FTP app, USB, or a
-  card folder), a connection test, fetching logs, and copying the settings
-  app. To copy the files yourself: [usage.md](usage.md#copying-by-hand).
-- **Activity**: what the tools printed. IP addresses, console serials and
-  title IDs are hidden, so it can be shared.
-- **Settings**: how shader packs are built, and which games are listed.
-  - **Threads**: how many compiles run at once. Default: every CPU thread
-    but two.
-  - **Memory**: how many GiB the compiles may use. Default: the free memory
-    minus 2 GiB.
-  - **Best of two**: builds each shader two ways and keeps the faster one.
-    The build takes much longer and the game gets only a little faster.
-    Off by default.
-  - **Rebuilds**: what happens when a pack is built again, for example
-    after an update of the tools.
-    - **Full pack** (default): the whole pack is written and copied again.
-      Uses less space on the SD card.
-    - **Fix pack**: only the changed shaders go into a small extra file,
-      `shaders.fix.pack`, and only that file is copied. Copies faster, uses
-      more space on the card.
-  - **Experimental**: **Shown** (default) or **Hidden**: games whose
-    profile is still being made.
+**Remove files…** in a game's **⋮** menu deletes what the app made for it on
+your PC. Your dump stays.
 
-After copying, install `sdmc:/switch/ounce2nx/install/<Name>.nsp` with an
-NSP installer. A title with a new icon, name or version may keep the old
-one on the home screen until the HOME menu cache is emptied (the settings
-app, **System**).
+## The NSP file
 
-The app's settings are kept in `~/.config/ounce2nx/desktop.ini`.
+A title **With game files** is one file, `<Game>.nsp`. Installing needs nothing
+else.
 
-## Prebuilt tools
+- **From another computer**: copy the `.nsp` there. In its desktop app, open
+  **Console** and choose the file under **Install an NSP file**.
+- **With Ounce2NX**: **Install a title** removes the old version for you.
+- **With Awoo, DBI or another installer**: give it the same `.nsp`. These can
+  leave the old version's data behind, and you lose that space. So if an older
+  version is installed, remove it with **Delete Software** first. Your saves
+  stay.
+- **`<Game> Update.nsp`** only works on top of the full title it was made from.
+- **Your other Switch games** install the same way: full games, updates and DLC.
+  An update or DLC keeps the game that is installed. Compressed files (`.nsz`)
+  are not supported.
+- Keep the `.nsp.json` and `.nsp.base` files beside the title. They are small,
+  and the desktop app needs them to build updates.
 
-A release carries the AppImage and the prebuilt tools it contains: the
-runtime, the settings app, hacBrewPack, npdmtool, nacptool, uam and the
-shader translator with its own .NET runtime. The release workflow
-(`.github/workflows/release.yml`) builds them on Ubuntu 22.04 and tests the
-AppImage there and on Debian, Fedora and Arch Linux. It runs for a pushed
-`v*` tag (a draft release) and by hand. See
-[building.md](building.md#release-builds).
+## USB
+
+Installing over USB needs access to the console:
+
+- **Linux**: click **Allow access** in **Setup** once and enter your password.
+  If that does not work, run this in a terminal, then connect the cable again:
+
+  ```
+  echo 'SUBSYSTEM=="usb", ATTRS{idVendor}=="057e", ATTRS{idProduct}=="3000", MODE="0666"' | sudo tee /etc/udev/rules.d/70-ounce2nx.rules && sudo udevadm control --reload-rules
+  ```
+
+- **Windows**: open **Install a title** on the console, connect the cable,
+  click **Assign driver** in **Setup** and allow it when Windows asks. This
+  assigns Windows' own WinUSB driver to the console, once.
+- **macOS**: nothing to set up.
+
+To copy files over USB, open **Ounce2NX** on the console, then **System**,
+**Transfer files**. The SD card also shows up in your computer's file manager
+while that page is open. Windows needs no driver for this. Linux needs `gio` and
+gvfs-mtp. A Mac needs an app such as OpenMTP to show the card. Close it before
+you copy with the desktop app.
+
+## Settings
+
+- **Titles**, **Shader packs**, **Work files**: where the app puts things.
+- **Threads** and **Memory**: how much of your PC a shader pack build may use.
+  Lower **Memory** if a build runs out of it.
+- **Best of two**: builds every shader twice and keeps the faster one. Takes
+  much longer for a small gain.
+- **Rebuilds**: **Full pack** writes the whole shader pack again. **Fix pack**
+  writes only what changed, which copies faster.
+- **Show experimental games**: games whose support is not finished.
+
+**Activity** shows what the tools did. Addresses, serial numbers and title IDs
+are hidden, so you can share it.

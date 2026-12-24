@@ -13,7 +13,10 @@
 #include "o2n/config.h"
 #include "o2n/dlc.h"
 #include "o2n/dump.h"
+#include "o2n/packed.h"
 #include "o2n/remove.h"
+
+_Static_assert(O2N_CONTENT_DLC_MAX >= O2N_PACKED_DLC_MAX, "a row for each DLC packed.ini lists");
 #include "o2n/util.h"
 
 /* Parked names tried: .off, then .off-2 to .off-PARK_MAX. */
@@ -822,4 +825,64 @@ int o2n_content_dlc_set(const char *root, const char *folder, uint64_t id, bool 
         return -1;
     }
     return 0;
+}
+
+int o2n_content_read_packed(const char *root, const char *folder, O2nContent *c, char *err,
+                            size_t errsz)
+{
+    char game[O2N_PATH_MAX], path[O2N_PATH_MAX + 64];
+    memset(c, 0, sizeof(*c));
+    c->active = -1;
+    err[0] = 0;
+    if (!game_dir(root, folder, game, sizeof(game), err, errsz)) {
+        return -1;
+    }
+    Ini top;
+    if (join(path, sizeof(path), game, O2N_GAME_INFO_NAME) && read_ini(path, &top)) {
+        c->title_id = top.title_id;
+    }
+    O2nPacked pk;
+    if (!join(path, sizeof(path), game, O2N_PACKED_NAME) || !o2n_packed_read(path, &pk)) {
+        snprintf(err, errsz, "%s is missing or broken. Start the game to put it back",
+                 O2N_PACKED_NAME);
+        return -1;
+    }
+    uint64_t off[O2N_PACKED_DLC_MAX];
+    uint32_t noff = join(path, sizeof(path), game, O2N_PACKED_DLC_OFF_NAME)
+                        ? o2n_packed_dlc_off_read(path, off, O2N_PACKED_DLC_MAX)
+                        : 0;
+    for (uint32_t k = 0; k < pk.dlc_count; k++) {
+        O2nContentDlc *d = &c->dlc[c->dlc_count++];
+        d->id = pk.dlc[k];
+        d->index = o2n_dlc_index(pk.dlc[k]);
+        d->on = true;
+        for (uint32_t j = 0; j < noff; j++) {
+            d->on &= off[j] != pk.dlc[k];
+        }
+    }
+    /* By ID, as for a game on the card. */
+    for (uint32_t i = 1; i < c->dlc_count; i++) {
+        O2nContentDlc v = c->dlc[i];
+        uint32_t j = i;
+        for (; j > 0 && c->dlc[j - 1].id > v.id; j--) {
+            c->dlc[j] = c->dlc[j - 1];
+        }
+        c->dlc[j] = v;
+    }
+    return 0;
+}
+
+int o2n_content_packed_dlc_set(const char *root, const char *folder, uint64_t id, bool on,
+                               char *err, size_t errsz)
+{
+    char game[O2N_PATH_MAX], path[O2N_PATH_MAX + 64];
+    err[0] = 0;
+    if (!game_dir(root, folder, game, sizeof(game), err, errsz)) {
+        return -1;
+    }
+    if (!join(path, sizeof(path), game, O2N_PACKED_DLC_OFF_NAME)) {
+        snprintf(err, errsz, "the game's folder name is too long");
+        return -1;
+    }
+    return o2n_packed_dlc_off_set(path, id, on, err, errsz);
 }

@@ -17,6 +17,11 @@
    then gets the real heap. */
 bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased);
 
+/* Diagnostics at boot, before the game runs: maps 128 MiB of the heap in its
+   chunks, then in pages of 2 MiB, and logs what a read costs in each
+   (o2n/pagewalk.h). The range is given back. */
+void o2n_commit_page_probe(void);
+
 /* One status line (and, if final, the faulting pcs). Nothing if lazy memory
    is off. */
 void o2n_commit_log_status(bool final);
