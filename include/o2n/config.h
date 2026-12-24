@@ -479,6 +479,7 @@ typedef struct {
     uint32_t queue_scratch_kib;
     uint8_t shader_code_ahead;
     bool shader_code_small;
+    bool shader_code_giveback;
     uint32_t memory_pack_card_mib;   /* 0..1024, zero disables SD spill */
     uint32_t memory_pack_card_below; /* 0..512 MiB, default 128 */
     /* Invalid card policy or burst values set resilience_bad_line. */

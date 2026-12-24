@@ -1,3 +1,4 @@
 {
-  "QueryHostRawWindow": true
+  "QueryHostRawWindow": true,
+  "QueryHostThirdRawWindow": true
 }

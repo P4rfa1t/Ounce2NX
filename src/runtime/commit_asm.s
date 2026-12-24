@@ -47,6 +47,7 @@
  * returns from the exception before retrying if another thread owns it.
  */
 
+#include "../../include/o2n/commit.h"
 #define F_PSTATE 0x60
 #define UNPIN_SLOTS 64
 #define UNPIN_SLOT_SHIFT 10
@@ -88,7 +89,8 @@
 #define OOM_TRIES    400             /* O2N_COMMIT_OOM_TRIES */
 #define RC_NOMEM     0xd001          /* O2N_COMMIT_RC_NOMEM; RC_LIMIT is 0x10801 */
 #define REPEAT_FAST  8               /* resumed at once */
-#define REPEAT_MAX   520             /* then 1 ms waits: about half a second */
+#define C_RESTORE_GAVE_UP O2N_COMMIT_RESTORE_GAVE_UP_OFFSET
+#define C_RESTORE_FAR     O2N_COMMIT_RESTORE_FAR_OFFSET
 #define PC_PROBES    4
 
 /* O2nGiveback (o2n/giveback.h; offsets asserted there). */
@@ -129,10 +131,10 @@
 
     /* Before any mapping SVC, check both the disable count and pin flag.
        A thread can have a nonzero count without being pinned. */
-    .macro check_pin
+    .macro check_pin target=.Lpinned
     mrs     x5, tpidrro_el0
     ldr     w5, [x5, #0x100]
-    cbnz    w5, .Lpinned
+    cbnz    w5, \target
     .endm
 
     /* No reclaim pass can answer an OOM request before supervise(). */
@@ -426,7 +428,7 @@ __wrap___libnx_exception_entry:
     reclaim_unavailable 34f
     /* Out of memory (as at 30 below; a page given back by a reclaim and
        written again lands here): ask for a reclaim pass, wait 5 ms and map
-       again, up to OOM_TRIES times. Then record it and go to the crash
+       again, up to O2N_COMMIT_RESTORE_TRIES times. Then record it and go to the crash
        path at once (the repeats below would wait again for every retry). */
     mov     w6, #0x0801
     movk    w6, #0x1, lsl #16       /* RC_LIMIT */
@@ -437,7 +439,7 @@ __wrap___libnx_exception_entry:
     b.ne    19f
 18: fault_wait .Lhole_aside, 34f
     ldr     x6, [sp, #0x70]
-    cmp     x6, #OOM_TRIES
+    cmp     x6, #O2N_COMMIT_RESTORE_TRIES
     b.hs    34f
     add     x6, x6, #1
     str     x6, [sp, #0x70]
@@ -481,7 +483,9 @@ __wrap___libnx_exception_entry:
 37:
     load_state x4
 
-4:  ldr     x5, [x4, #C_REP_FAR]
+4:  mov     w7, #O2N_COMMIT_REPEAT_MAX
+.Lcount_repeat:
+    ldr     x5, [x4, #C_REP_FAR]
     cmp     x5, x2
     b.eq    5f
     str     x2, [x4, #C_REP_FAR]
@@ -489,7 +493,7 @@ __wrap___libnx_exception_entry:
 5:  ldr     w5, [x4, #C_REP_RUN]
     add     w5, w5, #1
     str     w5, [x4, #C_REP_RUN]
-    cmp     w5, #REPEAT_MAX
+    cmp     w5, w7
     b.hi    6f
     mov     w8, w5
     add     x5, x4, #C_REPEATS
@@ -521,10 +525,18 @@ __wrap___libnx_exception_entry:
 7:  mov     w0, #0
     svc     #0x28                   /* ReturnFromException(0): resume */
     brk     #0
-6:  ldr     w5, [x4, #C_GAVE_UP]
+6:  cmp     w7, #O2N_COMMIT_REPEAT_MAX
+    b.eq    .Lmapped_failed
+    ldr     w5, [x4, #C_RESTORE_GAVE_UP]
+    add     w5, w5, #1
+    str     w5, [x4, #C_RESTORE_GAVE_UP]
+    str     x2, [x4, #C_RESTORE_FAR]
+    b       99f
+.Lmapped_failed:
+    ldr     w5, [x4, #C_GAVE_UP]
     add     w5, w5, #1
     str     w5, [x4, #C_GAVE_UP]
-    b       99f                     /* given up (the give-back path below retries here too) */
+    b       99f
 
 10: lsl     x6, x8, x7
     add     x2, x3, x6              /* chunk address */
@@ -656,11 +668,11 @@ __wrap___libnx_exception_entry:
     /* Not lazy memory's. A fault in the range the give-back covers
        (o2n/giveback.h): a translation fault in a chunk given back maps it
        again (64 KiB), clears its bit and resumes; out of memory, it asks for
-       a reclaim pass and waits 5 ms between maps, up to OOM_TRIES times.
+       a reclaim pass and waits 5 ms between maps, up to O2N_COMMIT_RESTORE_TRIES times.
        With `own` set, a permission fault there and a translation fault in a
        chunk whose bit is clear go to the repeats above (x4 the lazy state,
        x2 the address), which resume until the access goes through and give
-       up to the crash path after about half a second. Anything else goes to
+       up after O2N_COMMIT_RESTORE_MAX retries. Anything else goes to
        the crash path, with x0, x1, x9..x30 and sp as the kernel left them. */
 90: cbz     x1, 99f
     ldr     w2, [x1, #F_ESR]
@@ -686,8 +698,7 @@ __wrap___libnx_exception_entry:
     b.ne    99f
     ldr     w6, [x4, #GB_OWN]       /* a permission fault: a reclaim's read-only moment */
     cbz     w6, 99f
-    load_state x4
-    b       4b
+    b       .Lgb_repeat
 91: lsr     x6, x8, #6
     ldr     x6, [x5, x6, lsl #3]
     lsr     x6, x6, x8
@@ -696,9 +707,8 @@ __wrap___libnx_exception_entry:
     cbnz    w6, 92f                 /* C checks the exact page under the owner */
     ldr     w6, [x4, #GB_OWN]       /* bit clear: mapped again meanwhile, or a fault of its own */
     cbz     w6, 99f
-    load_state x4
-    b       4b
-92: check_pin
+    b       .Lgb_repeat
+92: check_pin .Lrestore_pinned
     and     x2, x2, #0xffffffffffff0000
     sub     sp, sp, #0x80           /* saved registers, chunk/index, waits and lock ownership */
     stp     x0, x1, [sp, #0x00]
@@ -767,10 +777,10 @@ __wrap___libnx_exception_entry:
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    100f
-94: fault_wait .Lgb_aside, 100f
+94: fault_wait .Lgb_aside, .Lgb_exhausted
     ldr     x6, [sp, #0x68]
-    cmp     x6, #OOM_TRIES
-    b.hs    100f
+    cmp     x6, #O2N_COMMIT_RESTORE_TRIES
+    b.hs    .Lgb_exhausted
     add     x6, x6, #1
     str     x6, [sp, #0x68]
     load_state x4
@@ -836,8 +846,18 @@ __wrap___libnx_exception_entry:
     cmp     w8, w6
     b.eq    .Lwait
     ldr     x2, [x1, #F_FAR]
+.Lgb_repeat:
     load_state x4
-    b       4b
+    mov     w7, #O2N_COMMIT_RESTORE_MAX
+    b       .Lcount_repeat
+.Lgb_exhausted:
+    load_state x4
+    ldr     w5, [x4, #C_RESTORE_GAVE_UP]
+    add     w5, w5, #1
+    str     w5, [x4, #C_RESTORE_GAVE_UP]
+    ldr     x5, [sp, #0x08]
+    ldr     x5, [x5, #F_FAR]
+    str     x5, [x4, #C_RESTORE_FAR]
 100: adrp    x4, g_o2n_gb
     add     x4, x4, :lo12:g_o2n_gb
     ldr     x2, [sp, #0x60]
@@ -936,7 +956,12 @@ __wrap___libnx_exception_entry:
 .Lrepeat:
     mov     w2, #1
     b       .Lsave
+.Lrestore_pinned:
+    mov     w7, #O2N_COMMIT_RESTORE_MAX
+    b       .Lpin_count
 .Lpinned:
+    mov     w7, #O2N_COMMIT_REPEAT_MAX
+.Lpin_count:
     /* A mapped but inaccessible page (for example a live IPC buffer)
        must not loop forever with preemption disabled. */
     load_state x4
@@ -949,7 +974,7 @@ __wrap___libnx_exception_entry:
     ldr     w5, [x4, #C_REP_RUN]
     add     w5, w5, #1
     str     w5, [x4, #C_REP_RUN]
-    cmp     w5, #REPEAT_MAX
+    cmp     w5, w7
     b.hi    6b
     mov     w2, #0
     b       .Lsave

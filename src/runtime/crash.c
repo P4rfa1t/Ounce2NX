@@ -249,7 +249,11 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
             (unsigned long)ctx->far.x);
     /* A fault in the lazy heap that the exception entry passed on. */
     bool out_of_memory = false;
-    if (ec == 0x24 && (ctx->esr & 0x3c) == 0x04 && o2n_commit_inside(&g_o2n_commit, ctx->far.x)) {
+    if (ec == 0x24 && g_o2n_commit.restore_gave_up &&
+        ctx->far.x == g_o2n_commit.restore_fail_far) {
+        O2N_ERR("memory restore: exhausted retries for reclaimed memory at 0x%lx "
+                "while waiting for remap or SD swap", (unsigned long)ctx->far.x);
+    } else if (ec == 0x24 && (ctx->esr & 0x3c) == 0x04 && o2n_commit_inside(&g_o2n_commit, ctx->far.x)) {
         if (g_o2n_commit.fail_count) {
             out_of_memory = true;
             O2N_ERR("lazy memory: no memory for the chunk at 0x%lx (map result 0x%x) with %lu "

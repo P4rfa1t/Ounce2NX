@@ -95,6 +95,7 @@ sealed class Accessor : IGpuAccessor
         ((string)_job["stage"] == "cs" && H("QueryComputeUniformTableAsConstant", false));
     // Raw global memory through the runtime's window binding (nvn_dk.c raw_stage): GLSL has no pointers.
     public bool QueryHostRawWindow() => H("QueryHostRawWindow", false);
+    public bool QueryHostThirdRawWindow() => H("QueryHostThirdRawWindow", false);
     // Texture handles whose array samples clamp to the last layer (pitch-linear textures bound there): "layer_clamp": [8, ...].
     public bool QueryTextureClampLayer(int handle) => _job["layer_clamp"] is JsonArray a && a.Any(v => (int)v == handle);
 

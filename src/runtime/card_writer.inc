@@ -40,8 +40,8 @@ static bool card_flush(void)
 static bool card_read_slot(O2nZramCard *c, uint32_t slot, uint8_t *data,
                            uint32_t bytes, uint32_t crc)
 {
-    if (!g_card.open || !c || !data || slot >= c->capacity || !bytes ||
-        bytes > O2N_ZRAM_LIMIT || bytes > c->slot_bytes) {
+    if (!g_card.open || !c || !data || slot >= c->capacity ||
+        !o2n_card_payload_valid(bytes, c->slot_bytes)) {
         return false;
     }
     u64 got = 0;
@@ -132,7 +132,7 @@ static void card_write_loop(void)
         for (unsigned i = 0; ok && i < count; i++) {
             O2nCardWrite *w = &c->writes[i];
             if (w->slot >= c->capacity || w->slot != slot + i ||
-                !w->bytes || w->bytes > O2N_ZRAM_LIMIT || w->bytes > c->slot_bytes) {
+                !o2n_card_payload_valid(w->bytes, c->slot_bytes)) {
                 ok = false;
                 break;
             }
@@ -157,7 +157,8 @@ static void card_write_loop(void)
                 c->writes[i].id = 0;
             }
         }
-        o2n_zram_card_finish(z, ok);
+        uint64_t freed = o2n_zram_card_finish(z, ok);
+        __atomic_add_fetch(&g_card_freed, freed, __ATOMIC_RELAXED);
         o2n_phys_released();
         __atomic_add_fetch(&g_card_done, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&g_card_io, 0, __ATOMIC_RELEASE);
@@ -169,23 +170,26 @@ static void card_write_loop(void)
 }
 
 /* Queue one bounded write. RAM copies stay live until publication. */
-static bool card_tick(bool oom, uint64_t left, bool fast)
+static bool card_tick(bool oom, uint64_t left, bool fast, bool map_pressure)
 {
     O2nZram *z = &g_o2n_zram;
     O2nZramCard *c = z->card;
     if (!c) {
         return false;
     }
-    __atomic_store_n(&g_card_urgent, oom || (fast && left < (64ull << 20)), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_card_urgent, oom || map_pressure || (fast && left < (64ull << 20)),
+                     __ATOMIC_RELEASE);
     bool demand = o2n_card_pending(c);
     if (demand || __atomic_load_n(&g_writer_stop, __ATOMIC_ACQUIRE) ||
         !g_reader_live || !g_writer_live ||
         __atomic_load_n(&g_writer_busy, __ATOMIC_ACQUIRE) ||
-        !o2n_card_when(left, g_card.below, oom) || !card_owner()) {
+        (!map_pressure && !o2n_card_when(left, g_card.below, oom) &&
+         !__atomic_load_n(&c->raw_pending, __ATOMIC_RELAXED)) || !card_owner()) {
         return demand;
     }
-    bool urgent = oom || (fast && left < ((g_pack_early ? 384ull : 128ull) << 20));
-    bool run = o2n_zram_card_begin(z, o2n_zram_seconds(), urgent, O2N_CARD_BATCH);
+    bool urgent = oom || map_pressure || (fast && left < ((g_pack_early ? 384ull : 128ull) << 20));
+    bool reclaim = map_pressure || (left < O2N_GB_RECLAIM_BELOW && urgent);
+    bool run = o2n_zram_card_begin_mode(z, o2n_zram_seconds(), urgent, O2N_CARD_BATCH, reclaim);
     if (run) {
         __atomic_store_n(&g_writer_busy, 1, __ATOMIC_RELEASE);
     }

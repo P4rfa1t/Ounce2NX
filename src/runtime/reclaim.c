@@ -147,6 +147,7 @@ static void progress(void)
 static uint64_t g_pause_lock, g_pause_progress, g_wait_counts[6];
 uint64_t g_o2n_phys_progress;
 static uint64_t g_card_start, g_card_done, g_card_last_ns;
+static uint64_t g_card_freed;
 static uint32_t g_card_io;
 static uint32_t g_card_owner_seq, g_card_owner_waiters;
 static uint64_t g_read_start, g_read_done, g_read_ns, g_read_queue_ns, g_read_publish_ns;
@@ -1085,6 +1086,9 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
     /* A failed map can require immediate packing even above the free
        watermark. Keep eligibility (including mandatory cooldown) intact. */
     bool urgent = g_urgent || g_pass_failed;
+    if (z->card) {
+        z->card->raw_pressure = o2n_card_raw_pressure(free_bytes(), urgent);
+    }
     bool ok = true;
     while (!z->disabled && (g_old || (g_seen < g_candidates_n && g_count < g_cold_limit)) &&
            g_net < (int64_t)want && armTicksToNs(armGetSystemTick() - t0) < budget) {
@@ -1166,6 +1170,9 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
                 break;
             }
         }
+    }
+    if (z->card) {
+        z->card->raw_pressure = false;
     }
     return ok;
 }
@@ -2315,7 +2322,9 @@ void o2n_reclaim_tick(void)
     uint64_t card_fast_below = g_pack_mode == O2N_PACK_BURST_AUTO ? PACK_HURRY :
                                (g_pack_early ? 384ull : 128ull) << 20;
     bool fast = o2n_pack_card_fast(g_pack_mode, fall, left < card_fast_below, recent);
-    bool demand = card_tick(oom, left, fast);
+    uint64_t map_hint = __atomic_load_n(&g_pool_hint, __ATOMIC_ACQUIRE);
+    bool map_pressure = map_hint && !o2n_gb_phys_fits(left, map_hint);
+    bool demand = card_tick(oom, left, fast || map_pressure, map_pressure);
     if (o2n_wait_yield_to_card(requests, demand)) {
         return;
     }
@@ -2444,9 +2453,11 @@ void o2n_reclaim_tick(void)
     if (oom && cpu_got < RECLAIM_NOW_WORTH && !gpu_done) {
         /* At the fault reserve, let the supervisor service the next restore
            pressure pass while the graphics thread works on its ticket. */
-        bool short_poll = g_pack_early && g_pack_mode == O2N_PACK_BURST_AUTO &&
+        bool spill_active = __atomic_load_n(&g_writer_busy, __ATOMIC_ACQUIRE);
+        bool short_poll = (spill_active && left <= O2N_GB_FAULT_RESERVE) ||
+                          (g_pack_early && g_pack_mode == O2N_PACK_BURST_AUTO &&
                           o2n_restore_short_poll(requests, left <= O2N_GB_FAULT_RESERVE,
-                                                 cpu_got + compact_got, heap_got);
+                                                 cpu_got + compact_got, heap_got));
         g_restore_short_polls += short_poll;
         uint64_t budget = short_poll ? RECLAIM_GPU_POLL_NS : RECLAIM_GPU_WAIT_NS;
         uint64_t start = armGetSystemTick();
@@ -2656,13 +2667,15 @@ void o2n_reclaim_log_status(bool final)
     O2nZramCard *c = g_o2n_zram.card;
     if (c || g_card.failed) {
         O2N_INFO("zram card: spilled_chunks=%lu, staged_back=%lu, card_bytes=%lu, card_io_errors=%lu, "
-                 "flushes=%lu, flush_errors=%lu",
+                 "flushes=%lu, flush_errors=%lu, freed_KiB=%lu, raw_spilled=%lu",
                  (unsigned long)(c ? __atomic_load_n(&c->spilled_chunks, __ATOMIC_RELAXED) : 0),
                  (unsigned long)(c ? __atomic_load_n(&c->staged_back, __ATOMIC_RELAXED) : 0),
                  (unsigned long)(c ? __atomic_load_n(&c->card_bytes, __ATOMIC_RELAXED) : 0),
                  (unsigned long)(c ? __atomic_load_n(&c->card_io_errors, __ATOMIC_RELAXED) : 1),
                  (unsigned long)__atomic_load_n(&g_card_flushes, __ATOMIC_RELAXED),
-                 (unsigned long)__atomic_load_n(&g_card_flush_errors, __ATOMIC_RELAXED));
+                 (unsigned long)__atomic_load_n(&g_card_flush_errors, __ATOMIC_RELAXED),
+                 (unsigned long)(__atomic_load_n(&g_card_freed, __ATOMIC_RELAXED) >> 10),
+                 (unsigned long)(c ? __atomic_load_n(&c->raw_spilled, __ATOMIC_RELAXED) : 0));
     }
     if (g_reserve.target) {
         O2N_INFO("memory reserve: held %lu/%lu MiB, acquisitions %u, releases %u",
@@ -2749,7 +2762,7 @@ void o2n_reclaim_log_status(bool final)
                  (unsigned long)stats.holes, stats.sparse25, stats.sparse50);
         O2N_INFO("memory zram: compacted_slabs %lu, moved_chunks %lu, compacted_reclaimed_bytes %lu",
                  (unsigned long)compacted, (unsigned long)moved, (unsigned long)reclaimed);
-        O2N_INFO("memory zram: compressed %lu chunks (%lu MiB -> %lu MiB, net saved %ld MiB), "
+        O2N_INFO("memory zram: stored %lu chunks (%lu MiB -> %lu MiB, net saved %ld MiB), "
                  "faults %lu, incompressible skips %lu, write-race aborts %lu, slabs %lu MiB, "
                  "failures %lu", (unsigned long)n, (unsigned long)(n >> 4),
                  (unsigned long)(bytes >> 20), (long)(((int64_t)n * 65536 - (int64_t)slabs) >> 20),

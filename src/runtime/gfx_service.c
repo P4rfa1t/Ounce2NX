@@ -512,10 +512,16 @@ static void service_main(void *arg)
         bool overlay = __atomic_load_n(&g_o2n_gfx.nvn_window, __ATOMIC_RELAXED) &&
                        g_o2n_gfx.overlay;
         uint32_t bell = o2n_gfx_bell();
-        o2n_nvn_ts_serve(); /* after the bell: an ask that rings it is seen next round */
         uint64_t a[2];
         uint32_t seq;
         uint32_t op = o2n_gfx_peek(a, &seq);
+        if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) == O2N_STOP_GPU_WAIT) {
+            if (op != O2N_GFX_OP_NONE) {
+                o2n_gfx_serve_done(MAKERESULT(Module_Kernel, KernelError_TimedOut));
+            }
+            return;
+        }
+        o2n_nvn_ts_serve(); /* after the bell: an ask that rings it is seen next round */
         if (op != O2N_GFX_OP_NONE && o2n_nvn_request_ready()) {
             o2n_gfx_serve_done(serve(op, a));
         } else if (op != O2N_GFX_OP_NONE && o2n_nvn_serve_early()) {
@@ -532,6 +538,9 @@ static void service_main(void *arg)
             if (!o2n_gfx_wait_bell(bell, overlay || ranges ? NVN_IDLE_NS : UINT64_MAX) && overlay) {
                 o2n_nvn_idle();
             }
+            continue;
+        }
+        if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) == O2N_STOP_GPU_WAIT) {
             continue;
         }
         o2n_nvn_range_reclaim_tick();

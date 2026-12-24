@@ -45,6 +45,11 @@ def module(stage, payload=b"code!", scratch=0):
 
 
 class ShaderBuildTests(unittest.TestCase):
+    def test_raw_window_slots(self):
+        for offset in range(6):
+            slot = sp.sbuf_slot("cs", {"cb_slot": 255, "cb_offset": offset})
+            self.assertEqual(slot, 0x80 + offset if offset <= 4 else None)
+
     def test_tiled_upload_pack_flag(self):
         meta = {"stage": "cs", "tiled_upload": True, "cbufs": [
             {"binding": 1, "slot": 3}, {"binding": 2, "slot": 4}]}

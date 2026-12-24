@@ -260,17 +260,20 @@ bool o2n_commit_aside_fault(uint64_t far, uint32_t reason)
         uint32_t seq = card ? __atomic_load_n(&card->result_seq, __ATOMIC_ACQUIRE) : 0;
         uint64_t card_started = 0;
         uint64_t card_budget = 0;
+        bool restoring = far - c->base >= __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE) ||
+                         o2n_commit_zrec(c, (far - c->base) >> c->shift);
+        uint32_t budget = o2n_commit_aside_tries(c, restoring);
         rc = aside_map(far, tls, &why);
         if (o2n_commit_rc_waits(rc) && why == RESTORE_MEMORY &&
             o2n_reclaim_release_reserve(0)) {
             rc = aside_map(far, tls, &why);
         }
-        for (uint32_t tries = 0; o2n_commit_rc_waits(rc) && tries < c->oom_tries;) {
+        for (uint32_t tries = 0; o2n_commit_rc_waits(rc) && tries < budget;) {
             uint64_t now = armGetSystemTick();
             bool wait_card = why == RESTORE_CARD && card;
             if (wait_card && !card_started) {
                 card_started = now;
-                card_budget = armNsToTicks((uint64_t)(c->oom_tries - tries) * O2N_COMMIT_OOM_WAIT_NS);
+                card_budget = armNsToTicks((uint64_t)(budget - tries) * O2N_COMMIT_OOM_WAIT_NS);
             }
             uint64_t elapsed = card_started ? now - card_started : 0;
             if ((card_started && elapsed >= card_budget) ||
@@ -296,6 +299,12 @@ bool o2n_commit_aside_fault(uint64_t far, uint32_t reason)
             rc = aside_map(far, tls, &why);
         }
         if (o2n_commit_rc_waits(rc)) {
+            if (restoring && !c->oom_tries) {
+                /* Pinned restores have no in-exception sleep. Yield for
+                   reclaim between bounded single attempts. */
+                o2n_mem_request(why | O2N_WAIT_RESTORE);
+                svcSleepThread(1000000);
+            }
             __atomic_add_fetch(&g_o2n_zram.wait_exhausted, 1, __ATOMIC_RELAXED);
         }
         o2n_commit_arm_aside(c, !rc);

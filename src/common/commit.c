@@ -44,7 +44,8 @@ bool o2n_commit_init(O2nCommit *c, uint64_t base, uint64_t cap, uint32_t shift,
     c->fail_addr = 0;
     c->pc_other = 0;
     c->repeat_far = 0;
-    c->repeat_run = c->gave_up = 0;
+    c->repeat_run = c->gave_up = c->restore_gave_up = 0;
+    c->restore_fail_far = 0;
     clear_pcs(c);
     c->cap = cap;
     c->pre = 0;
@@ -605,7 +606,8 @@ uint32_t o2n_commit_release(O2nCommit *c, O2nCommitMapFn unmap)
     c->fail_addr = 0;
     c->pc_other = 0;
     c->repeat_far = 0;
-    c->repeat_run = c->gave_up = 0;
+    c->repeat_run = c->gave_up = c->restore_gave_up = 0;
+    c->restore_fail_far = 0;
     clear_pcs(c);
     return first_rc;
 }

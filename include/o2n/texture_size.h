@@ -92,6 +92,8 @@ static inline O2nCutReason o2n_cut_candidate(const NvnTex *t, uint32_t limit,
     if (t->levels < 2) {
         return O2N_CUT_SINGLE_MIP;
     }
+    /* The cut drops one contiguous prefix. Cube array faces each have
+       their own mip chain and retain the full face stride in views. */
     if (t->target != NVN_TARGET_2D || t->width <= 0 || t->height <= 0 ||
         t->depth != 1 || t->samples < 0 || t->samples > 1) {
         return O2N_CUT_SHAPE;

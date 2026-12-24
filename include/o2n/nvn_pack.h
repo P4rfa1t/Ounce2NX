@@ -28,10 +28,10 @@
  * game's uniform buffer slot (slot & 15) of the stage instead: Switch 2
  * compute shaders read uniform buffers through global memory, their
  * address from bank 0's uniform table (0x210 + 16 r once translated).
- * Slots O2N_PACK_SBUF_POOLS, _POOL_LOG, _RAW and _RAW2 are raw global
+ * Slots O2N_PACK_SBUF_POOLS, _POOL_LOG, _RAW, _RAW2 and _RAW3 are raw global
  * memory's (an address the shader loaded from memory): the runtime's memory
- * pool table, its write log and the two windows the table moves addresses
- * into (nvn_dk.c raw_stage; shaders built before _RAW2 have one).
+ * pool table, its write log and up to three windows the table moves addresses
+ * into (nvn_dk.c raw_stage; older shaders bind one or two).
  *
  * A texture pair whose slot has O2N_PACK_TEX_FROM_IMAGE set takes the game's
  * image slot (slot & 7) instead: the shader queries an image's size with a
@@ -79,6 +79,7 @@
 #define O2N_PACK_SBUF_POOL_LOG 0x81u
 #define O2N_PACK_SBUF_RAW 0x82u
 #define O2N_PACK_SBUF_RAW2 0x83u
+#define O2N_PACK_SBUF_RAW3 0x84u
 #define O2N_PACK_CBUF_OWN 1u
 #define O2N_PACK_CBUF_C2 2u
 #define O2N_PACK_CBUF_GAME 3u

@@ -34,6 +34,26 @@ int main(void)
     assert(ranges[0].hi > 0x13f4000);
     assert(ranges[0].gpu + 0x13f4000 - ranges[0].lo == 0x5003f4000);
 
+    RawEnt blocks[] = {
+        {0, 0x10000, 0x5000d0000, 0},
+        {0, 0x10000, 0x611d30000, 0},
+        {0x568fa00000, 0x568fe00000, 0x7216e0000, 0},
+        {0, 0x10000, 0x900000000, 0},
+    };
+    uint64_t bases[3];
+    o2n_raw_windows(blocks, 4, bases);
+    for (unsigned i = 0; i < 4; i++) {
+        assert(blocks[i].win == i);
+    }
+    RawEnt expanded = blocks[2];
+    assert(!o2n_raw_clip(&expanded, 2, 0));
+    assert(o2n_raw_clip(&expanded, 3, 0));
+    uint64_t delta = expanded.gpu - bases[2] - expanded.lo + (2ull << 32);
+    uint64_t offset = 0x568fd31000 + delta;
+    assert(offset >> 32 == 2 && bases[2] + (uint32_t)offset == 0x721a11000);
+    assert(!o2n_raw_fits((RawEnt){0, 8192, bases[1] - 4096, 0}, bases[1]));
+    assert(!o2n_raw_fits((RawEnt){0, 8192, bases[1] + 0xfffff000, 0}, bases[1]));
+
     uint64_t cpu, pitch, block;
     assert(o2n_upload_alias(0x100100, 512, 0x100000, 4096, &cpu));
     assert(o2n_upload_alias(0x200100, 512, 0x200000, 4096, &pitch));
@@ -51,6 +71,20 @@ int main(void)
     image.serial++;
     assert(!o2n_upload_owner(a, image, true));
     assert(!o2n_upload_overlap(a, image));
+
+    /* Physical pool order can be opposite to the contiguous view order. */
+    O2nUploadSpan virtual_image = {16, 35, 0x11450000, 0x20000};
+    O2nUploadSpan head = {16, 35, virtual_image.offset, 0x10000};
+    O2nUploadSpan tail = {16, 35, virtual_image.offset + head.length, 0x10000};
+    uint64_t end = virtual_image.offset;
+    assert(!o2n_upload_extend(virtual_image, tail, &end));
+    assert(o2n_upload_extend(virtual_image, head, &end));
+    assert(!o2n_upload_extend(virtual_image, head, &end));
+    tail.serial++;
+    assert(!o2n_upload_extend(virtual_image, tail, &end));
+    tail.serial--;
+    assert(o2n_upload_extend(virtual_image, tail, &end));
+    assert(end == virtual_image.offset + virtual_image.length);
 
     uint32_t storage[128], expected[128], via_cpu[128];
     for (uint32_t y = 0; y < 8; y++) {

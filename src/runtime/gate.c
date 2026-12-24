@@ -2069,6 +2069,9 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
         uint64_t hi = (end & mask) && o2n_gb_full_out(&g_o2n_gb, end - 1)
                           ? (end | mask) + 1 : end;
         need = v.known ? hi - lo - v.resident : hi - lo;
+        if (size >= O2N_GB_FAULT_RESERVE && o2n_zram_trim_for_map(&g_o2n_zram, free, need)) {
+            free = phys_free();
+        }
         change->admission_free = free;
         change->admission_need = need;
         if (!o2n_gb_phys_fits(free, need)) {

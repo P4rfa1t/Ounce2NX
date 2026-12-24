@@ -59,3 +59,14 @@ static inline bool o2n_upload_owner(O2nUploadSpan r, O2nUploadSpan image, bool t
            r.length <= image.length && r.offset >= image.offset &&
            r.offset - image.offset <= image.length - r.length;
 }
+
+/* Walk records sorted by virtual texture offset. The caller must still
+   verify that each record's current backing matches the recorded one. */
+static inline bool o2n_upload_extend(O2nUploadSpan image, O2nUploadSpan record, uint64_t *end)
+{
+    if (record.offset != *end || !o2n_upload_owner(record, image, true)) {
+        return false;
+    }
+    *end += record.length;
+    return true;
+}

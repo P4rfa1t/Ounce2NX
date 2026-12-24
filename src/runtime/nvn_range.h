@@ -111,6 +111,49 @@ typedef struct {
     uint32_t win;
 } RawEnt;
 
+/* Choose the lowest uncovered GPU block as the next base. Never split
+   a block across bindings, even when it straddles the 4 GiB boundary. */
+static inline bool o2n_raw_fits(RawEnt r, uint64_t base)
+{
+    return r.gpu >= base && r.gpu - base < (1ull << 32) &&
+           r.hi - r.lo <= (1ull << 32) - (r.gpu - base);
+}
+
+static inline void o2n_raw_windows(RawEnt *e, uint32_t n, uint64_t bases[3])
+{
+    for (uint32_t i = 0; i < n; i++) {
+        e[i].win = 3;
+    }
+    for (uint32_t w = 0; w < 3; w++) {
+        uint64_t base = UINT64_MAX;
+        for (uint32_t i = 0; i < n; i++) {
+            if (e[i].win == 3 && e[i].gpu < base && e[i].hi - e[i].lo <= (1ull << 32)) {
+                base = e[i].gpu;
+            }
+        }
+        bases[w] = base == UINT64_MAX ? 0 : base;
+        for (uint32_t i = 0; i < n; i++) {
+            if (e[i].win == 3 && o2n_raw_fits(e[i], base)) {
+                e[i].win = w;
+            }
+        }
+    }
+}
+
+/* Filter before trimming. An older shader can still use a shorter
+   mapping when the expanded alias needs a window it cannot address. */
+static inline bool o2n_raw_clip(RawEnt *r, uint32_t windows, uint64_t end)
+{
+    if (r->win >= windows || r->hi <= end) {
+        return false;
+    }
+    if (r->lo < end) {
+        r->gpu += end - r->lo;
+        r->lo = end;
+    }
+    return true;
+}
+
 /* Each lookup must find a unique interval. Keep uncovered suffixes when
    overlapping partial mappings share the same CPU backing. Input is sorted
    by start, longest first on ties. */
@@ -119,13 +162,8 @@ static inline uint32_t o2n_raw_disjoint(RawEnt *e, uint32_t n)
     uint32_t out = 0;
     for (uint32_t i = 0; i < n; i++) {
         RawEnt r = e[i];
-        if (out && r.lo < e[out - 1].hi) {
-            uint64_t end = e[out - 1].hi;
-            if (r.hi <= end) {
-                continue;
-            }
-            r.gpu += end - r.lo;
-            r.lo = end;
+        if (!o2n_raw_clip(&r, 3, out ? e[out - 1].hi : 0)) {
+            continue;
         }
         e[out++] = r;
     }

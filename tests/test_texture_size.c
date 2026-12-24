@@ -79,6 +79,10 @@ int main(int argc, char **argv)
     assert(o2n_texture_mip_cut(1024, 128, 11, 128) == 1);
     assert(o2n_texture_mip_cut(1024, 256, 11, 256) == 1);
     assert(o2n_texture_mip_cut(1024, 130, 11, 128) == 0);
+    NvnTex cubes = {.target = NVN_TARGET_CUBEMAP_ARRAY, .width = 256, .height = 256,
+                    .depth = 78, .levels = 6, .format = 0x3f};
+    uint32_t cut = 1;
+    assert(o2n_cut_candidate(&cubes, 128, false, &cut) == O2N_CUT_SHAPE && !cut);
     assert(argc == 3); /* temporary game.ini and settings.ini paths */
     static O2nGameInfo game;
     O2nConfig cfg;

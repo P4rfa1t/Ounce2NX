@@ -199,7 +199,7 @@ GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romf
 codec.o: $(TOPDIR)/Makefile
 # Prepend the lazy-record dispatch to the existing exception entry. Keep
 # the unpin trampoline, safe-reader fixups and physical fault ABI together.
-commit_asm.o: commit_asm.s $(TOPDIR)/../include/o2n/zram.h $(TOPDIR)/Makefile
+commit_asm.o: commit_asm.s $(TOPDIR)/../include/o2n/commit.h $(TOPDIR)/../include/o2n/zram.h $(TOPDIR)/Makefile
 	$(CC) $(ASFLAGS) -x assembler-with-cpp -include $(TOPDIR)/../include/o2n/zram.h -c $< -o $@
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 pacga.o: CFLAGS += -std=c11 -ffixed-x18

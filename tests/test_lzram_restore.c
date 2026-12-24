@@ -94,14 +94,14 @@ int main(void)
     for (unsigned i = 0; i < 3000; i++) {
         while (!o2n_commit_zrec(&c, 1)) {
         }
-        c.repeat_run = O2N_COMMIT_REPEAT_MAX - 1;
+        c.repeat_run = O2N_COMMIT_RESTORE_MAX - 1;
         o2n_commit_restored(&c, 1);
     }
     assert(!pthread_join(peer, NULL));
 #endif
-    c.repeat_run = O2N_COMMIT_REPEAT_MAX;
+    c.repeat_run = O2N_COMMIT_RESTORE_MAX;
     records[0] = O2N_ZREC_BUSY;
     o2n_commit_restored(&c, 0);
-    assert(c.repeat_run == O2N_COMMIT_REPEAT_MAX);
+    assert(c.repeat_run == O2N_COMMIT_RESTORE_MAX);
     puts("lazy restore tests passed");
 }

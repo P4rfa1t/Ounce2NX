@@ -87,6 +87,7 @@ typedef enum {
     O2N_STOP_MEMORY,    /* lazy memory could not map a chunk the game touched */
     O2N_STOP_GPU_MEMORY, /* the GPU driver's memory for this process is used up */
     O2N_STOP_RESUME,    /* a paused thread could not be made runnable */
+    O2N_STOP_GPU_WAIT,  /* a graphics service fence did not complete */
 } O2nStopReason;
 
 typedef struct {

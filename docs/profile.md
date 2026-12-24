@@ -195,6 +195,10 @@ Both experimental switches default to `off`.
   `MapPhysicalMemory` chunks below 2048 MiB free. The supervisor samples
   at most once per 500 ms. Urgent reclaim and pending card reads take
   priority. Use this for games with a long menu before a large allocation.
+- `shader_code_giveback = on | off` defaults to `on`. Set it to `off` to
+  keep the original shader bytes when a game reuses its code storage.
+  Even with `on`, pools cached by both CPU and GPU keep their contents if
+  larger than 64 MiB or once used for other data. Lossless reclaim still applies.
 - `gpu_cold = on | off` allows the supervisor to pack resident lazy-heap
   chunks in partially backed read-only texture pools below 192 MiB free.
   Pools must be at least 32 MiB and idle for 300 frames. Render targets,

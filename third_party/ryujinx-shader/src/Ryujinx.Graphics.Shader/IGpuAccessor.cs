@@ -68,6 +68,8 @@ namespace Ryujinx.Graphics.Shader
             return false;
         }
 
+        bool QueryHostThirdRawWindow() => false;
+
         /// <summary>
         /// Ounce2NX: array samples of the texture at this handle clamp the layer to the bound texture's last layer (0 for a texture that
         /// reports no layers): a pitch-linear texture (one layer) is bound there, and Switch 2 hardware clamps the layer; the Switch 1 does

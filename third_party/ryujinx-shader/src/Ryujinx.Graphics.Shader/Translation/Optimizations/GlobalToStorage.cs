@@ -1121,10 +1121,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
         }
 
-        // Ounce2NX: the windows (IGpuAccessor.QueryHostRawWindow), reserved under the same sentinel slot at offsets 2 and 3: storage buffers of 4 GiB the moved addresses
+        // Ounce2NX: the windows (IGpuAccessor.QueryHostRawWindow), reserved under the same sentinel slot at offsets 2 through 4: storage buffers of 4 GiB the moved addresses
         // index, the moved address's high word naming the window (the host's pools span more than 4 GiB)
         private const int GmemRawCbOffset = 2;
         private const int GmemRaw2CbOffset = 3;
+        private const int GmemRaw3CbOffset = 4;
 
         // nxnative: a global memory access whose address the search traced to no storage buffer, an address the shader loaded from memory (Donkey Kong Bananza: gsys's vertex
         // shader that resets the terrain's indirect draw records reads each record's address from a storage buffer). Ryujinx drops such an access (a load reads 0). Here it
@@ -1199,8 +1200,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             bool window = gpuAccessor.QueryHostRawWindow();
             int rawBinding = 0;
             int rawBinding2 = 0;
+            int rawBinding3 = 0;
+            bool third = window && gpuAccessor.QueryHostThirdRawWindow();
             if (window && (!resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, GmemRawCbOffset, write: writes, out rawBinding) ||
-                           !resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, GmemRaw2CbOffset, write: writes, out rawBinding2)))
+                           !resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, GmemRaw2CbOffset, write: writes, out rawBinding2) ||
+                           (third && !resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, GmemRaw3CbOffset, write: writes, out rawBinding3))))
             {
                 return false;
             }
@@ -1289,7 +1293,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand carry = context.ConditionalSelect(context.ICompareLessUnsigned(hostLow, wordLow), Const(1), Const(0));
             Operand hostHigh = context.IAdd(context.IAdd(addrHigh, MapWord(found, 5)), carry);
 
-            // Ounce2NX: in a window the moved address is an offset below 4 GiB plus the window's number in its high word (the host leaves blocks past both windows out of the
+            // Ounce2NX: in a window the moved address is an offset below 4 GiB plus the window's number in its high word (the host leaves blocks past the available windows out of the
             // table), so its low word indexes the window. The access is made once per window, the high word choosing which runs
             Operand rawIndex = window ? context.ShiftRightU32(hostLow, Const(2)) : null;
             int curBinding = rawBinding;
@@ -1320,6 +1324,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 EmitAccess();
                 context.MarkLabel(lblWindow1);
                 curBinding = rawBinding2;
+                if (third)
+                {
+                    Operand lblWindow2 = Label();
+                    context.BranchIfTrue(lblWindow2, context.ICompareNotEqual(hostHigh, Const(1)));
+                    EmitAccess();
+                    context.MarkLabel(lblWindow2);
+                    curBinding = rawBinding3;
+                }
             }
 
             EmitAccess();

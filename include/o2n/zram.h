@@ -41,7 +41,7 @@ __wrap___libnx_exception_entry:
     add x5, x5, x6, lsl #2
     ldar w5, [x5]
     cbz w5, o2n_normal_entry
-    b .Lpinned
+    b .Lrestore_pinned
     .size __wrap___libnx_exception_entry, . - __wrap___libnx_exception_entry
     .popsection
 #define __wrap___libnx_exception_entry o2n_normal_entry
@@ -77,7 +77,7 @@ typedef struct {
 
 typedef struct {
     uint16_t slab : 10, heat : 6;
-    uint16_t bytes;
+    uint16_t bytes; /* 0 resident, UINT16_MAX raw card chunk, otherwise LZ4 length */
     uint16_t tag; /* tracking time or cooldown deadline when resident, checksum when compressed */
     uint8_t offset, flags;
 } O2nZramPage;
@@ -294,11 +294,16 @@ typedef struct {
     void (*signal)(uint32_t *);
     uint64_t (*read_clock)(void);
     uint64_t merged, full, prefetched, hits, rejected;
-    uint8_t input[O2N_ZRAM_LIMIT];
+    /* Keep the original until durable publication, even at zero free RAM. */
+    bool raw_pressure;
+    uint32_t raw_id[O2N_CARD_BATCH], raw_pending;
+    uint64_t raw_spilled;
+    uint8_t raw[O2N_CARD_BATCH][O2N_CARDLOG_SLOT];
+    uint8_t input[O2N_CARDLOG_SLOT];
     O2nCardLink *links;
     uint32_t crc_or_next[O2N_CARD_SLOTS];
     uint32_t staged[O2N_CARD_STAGES], victim;
-    uint8_t cache[O2N_CARD_STAGES][O2N_ZRAM_LIMIT];
+    uint8_t cache[O2N_CARD_STAGES][O2N_CARDLOG_SLOT];
     uint64_t spilled_chunks, staged_back, card_bytes, card_io_errors;
     bool disabled, warm_off; /* set warm_off at startup before any saves */
     O2nCardLog log; /* physical owner required to inspect or change */
@@ -308,9 +313,20 @@ typedef struct {
     /* A batch reserves slots until finish. Only the physical owner touches
        each id. During I/O the writer owns the CRCs and gather buffer. */
     uint32_t write_count;
+    bool write_reclaim;
     O2nCardWrite writes[O2N_CARD_BATCH];
     uint8_t buffer[O2N_CARD_BATCH * O2N_CARDLOG_SLOT];
 } O2nZramCard;
+
+static inline bool o2n_card_payload_valid(uint32_t bytes, uint32_t slot_bytes)
+{
+    return bytes && bytes <= slot_bytes && (bytes <= O2N_ZRAM_LIMIT || bytes == O2N_CARDLOG_SLOT);
+}
+
+static inline bool o2n_card_raw_pressure(uint64_t left, bool urgent)
+{
+    return urgent || left < (64ull << 20);
+}
 
 /* The link index covers the entire alias, including uncommitted chunks.
    Keep it with zram metadata, outside the launcher heap. */
@@ -422,6 +438,7 @@ static inline bool o2n_zram_slab_fits(const O2nZram *z, uint64_t available)
    one spare while RAM holds data, otherwise return all remaining slabs.
    This resets refill credit, unlike routine card spill cleanup. */
 void o2n_zram_trim(O2nZram *z);
+uint64_t o2n_zram_trim_for_map(O2nZram *z, uint64_t available, uint64_t need);
 
 /* Ordinary remap under the physical owner: never spend refill credit or
    fault spares. True only if one slab was actually returned. */
@@ -511,9 +528,14 @@ bool o2n_card_read_finish(O2nZram *z, const O2nCardRead *r, bool ok);
    computes writes[i].crc, performs I/O without the owner, then reacquires
    it to finish. Success requires a successful flush. Any failed command
    leaves the entire batch in RAM. */
-bool o2n_zram_card_begin(O2nZram *z, uint16_t now, bool urgent, unsigned limit);
+bool o2n_zram_card_begin_mode(O2nZram *z, uint16_t now, bool urgent, unsigned limit,
+                             bool reclaim);
+static inline bool o2n_zram_card_begin(O2nZram *z, uint16_t now, bool urgent, unsigned limit)
+{
+    return o2n_zram_card_begin_mode(z, now, urgent, limit, false);
+}
 uint32_t o2n_zram_card_crc(const uint8_t *data, uint32_t bytes);
-void o2n_zram_card_finish(O2nZram *z, bool durable);
+uint64_t o2n_zram_card_finish(O2nZram *z, bool durable);
 
 /* Switch adapters. */
 bool o2n_zram_boot(void);
@@ -534,12 +556,12 @@ static inline void o2n_zram_pool_request(uint32_t rc, uint32_t *want)
    releasing the physical owner. Already restored chunks are no longer out.
    Never wait inside the fault handler or publish a partially restored pool. */
 static inline uint32_t o2n_zram_prepare_pool(uint64_t addr, uint64_t size,
-                                             void (*wait_retry)(uint32_t), uint32_t *retries,
-                                             O2nPoolStats *stats)
+                                            uint32_t limit, void (*wait_retry)(uint32_t),
+                                            uint32_t *retries, O2nPoolStats *stats)
 {
     *retries = 0;
     uint32_t rc = o2n_zram_before_stats(addr, size, stats);
-    while (o2n_commit_rc_waits(rc) && *retries < O2N_COMMIT_OOM_TRIES) {
+    while (o2n_commit_rc_waits(rc) && *retries < limit) {
         ++*retries;
         wait_retry(rc);
         rc = o2n_zram_before_stats(addr, size, stats);

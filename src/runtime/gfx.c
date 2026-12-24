@@ -111,6 +111,14 @@ typedef struct {
 
 static Mailbox g_mb __attribute__((aligned(64)));
 
+void o2n_gfx_mark_stuck(void)
+{
+    __atomic_store_n(&g_stuck, true, __ATOMIC_RELEASE);
+    /* Change the wait word before waking a contender about to sleep. */
+    __atomic_store_n(&g_mb.lock, 2, __ATOMIC_RELEASE);
+    wake(&g_mb.lock, -1);
+}
+
 /* The service thread's doorbell: every request and every piece of queued
    NVN work (nvn.c, posted queue work) adds one and wakes it. The service
    thread reads it before it looks for work and sleeps only while it is
@@ -271,11 +279,7 @@ static uint32_t gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t tim
         u64 now = armGetSystemTick();
         if (!timed_out && now >= deadline) {
             /* The mailbox stays locked; waiters see the flag and give up. */
-            __atomic_store_n(&g_stuck, true, __ATOMIC_RELEASE);
-            /* Change the wait word before waking: a contender may not yet
-               have entered WaitForAddress when the timeout is published. */
-            __atomic_store_n(&g_mb.lock, 2, __ATOMIC_RELEASE);
-            wake(&g_mb.lock, -1);
+            o2n_gfx_mark_stuck();
             O2N_ERR("gfx: operation %u did not finish in %u ms (%u frames presented so far); "
                     "presenting is stuck, later graphics service calls fail",
                     op, timeout_ms, __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED));
@@ -298,7 +302,7 @@ static uint32_t gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t tim
     }
     uint32_t rc = g_mb.result;
     __atomic_store_n(&g_mb.state, MB_IDLE, __ATOMIC_RELAXED);
-    if (!timed_out) {
+    if (!stuck()) {
         unlock(&g_mb.lock);
     }
     unboost_caller(boosted);

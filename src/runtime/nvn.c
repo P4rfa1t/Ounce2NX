@@ -712,6 +712,42 @@ static NvnPoolHost *pool_host(const NvnPool *p)
     return &g_nvn.pools[p->slot - 1];
 }
 
+static bool g_shader_code_giveback = true;
+
+void o2n_nvn_set_shader_code_giveback(bool enabled)
+{
+    g_shader_code_giveback = enabled;
+    if (!enabled) {
+        O2N_INFO("NVN: shader_code_giveback = off, keeping original shader code in all pools");
+    }
+}
+
+static void shader_pool_skip(const NvnPoolHost *h)
+{
+    O2N_INFO("NVN: mixed pool %u (%lu KiB, flags 0x%x), skipping shader code give-back "
+             "to preserve data under lossless reclaim",
+             (unsigned)(h - g_nvn.pools + 1), (unsigned long)(h->size >> 10), h->flags);
+}
+
+bool o2n_nvn_shader_pool_data(NvnPoolHost *h)
+{
+    if (!h || !o2n_nvn_shader_note_data(&h->shader_giveback, h->flags)) {
+        return false;
+    }
+    shader_pool_skip(h);
+    return true;
+}
+
+static void note_shader_pool_data(const NvnPool *p)
+{
+    NvnPoolHost *h = pool_host(p);
+    if (o2n_nvn_shader_pool_data(h) && __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1) {
+        /* Drain any drop already in progress and retire the service-owned bitmap. */
+        NvnCall c = {.op = NC_POOL_BLOCK, .a = {p->slot, NVN_POOL_BLOCK_FORGET_CODE}};
+        rpc(&c);
+    }
+}
+
 /* GPU address of a pool, making its memory block on first use. */
 static uint64_t pool_gpu(const NvnPool *p)
 {
@@ -4299,7 +4335,8 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
         o2n_gpu_forecast(b->size);
         uint64_t addr = (uintptr_t)b->mem;
         O2nPoolStats stats = {0};
-        uint32_t rc = o2n_zram_prepare_pool(addr, b->size, pool_restore_wait, &retries, &stats);
+        uint32_t limit = o2n_commit_tries(&g_o2n_commit, tls_self());
+        uint32_t rc = o2n_zram_prepare_pool(addr, b->size, limit, pool_restore_wait, &retries, &stats);
         if (rc || retries) {
             if (rc && g_o2n_gfx.diagnostics) {
                 uint64_t tid = 0;
@@ -4340,6 +4377,11 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
     h->flags = b->flags;
     h->cpu = b->mem;
     h->size = b->size;
+    bool giveback = o2n_nvn_shader_drop_allowed(g_shader_code_giveback, b->flags, b->size);
+    __atomic_store_n(&h->shader_giveback, giveback, __ATOMIC_RELEASE);
+    if (!giveback && g_shader_code_giveback && (b->flags & NVN_POOL_SHADER_CODE)) {
+        shader_pool_skip(h);
+    }
     h->mb = 0;
     h->gpu = 0;
     h->warned = false;
@@ -4541,6 +4583,7 @@ static void nvnBufferBuilderSetDevice(NvnBufBuilder *b, void *d)
 
 static void nvnBufferBuilderSetStorage(NvnBufBuilder *b, const NvnPool *p, int64_t off, size_t n)
 {
+    note_shader_pool_data(p);
     b->pool = p;
     b->off = off;
     b->size = n;
@@ -4549,6 +4592,7 @@ static void nvnBufferBuilderSetStorage(NvnBufBuilder *b, const NvnPool *p, int64
 static bool nvnBufferInitialize(NvnBuf *buf, const NvnBufBuilder *b)
 {
     FIRST("nvnBufferInitialize");
+    note_shader_pool_data(b->pool);
     o2n_memset(buf, 0, sizeof(*buf));
     buf->magic = NVN_BUF_MAGIC;
     buf->dev = b->dev;
@@ -4743,6 +4787,7 @@ static void nvnTextureBuilderSetStride(NvnTexBuilder *b, int64_t s)
 
 static void nvnTextureBuilderSetStorage(NvnTexBuilder *b, const NvnPool *p, int64_t off)
 {
+    note_shader_pool_data(p);
     b->pool = p;
     b->off = off;
 }
@@ -4987,6 +5032,7 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     if (!t || !b) {
         return false;
     }
+    note_shader_pool_data(b->pool);
     ensure_device();
     NvnTex rec;
     tex_from_builder(&rec, b);
@@ -5669,6 +5715,7 @@ static bool nvnTexturePoolInitialize(NvnDescPool *tp, const NvnPool *p, int64_t 
     if (!tp || !h || !desc_range(p, off, n)) {
         return false;
     }
+    note_shader_pool_data(p);
     pending_forget(tp, NULL, 0, 0);
     ensure_device();
     o2n_spin_lock(&g_tex_pools_lock);
@@ -6201,6 +6248,7 @@ static bool nvnSamplerPoolInitialize(NvnDescPool *sp, const NvnPool *p, int64_t 
     if (!sp || !h || !desc_range(p, off, n)) {
         return false;
     }
+    note_shader_pool_data(p);
     ensure_device();
     sp->pool = p;
     sp->off = off;
@@ -6706,20 +6754,12 @@ static const uint8_t *prekey_file(const O2nCommit *c, uint64_t ctl, uint64_t *fs
     return NULL;
 }
 
-static void code_pool_prekey(uint64_t cpu, const uint8_t *ctl)
+static void code_pool_prekey(uint32_t slot, uint32_t serial, uint64_t cpu, const uint8_t *ctl)
 {
-    NvnPoolHost *h = NULL;
-    uint32_t slot = 0;
-    for (uint32_t i = 0, ptop = nvn_pools_top(); i < ptop && !h; i++) {
-        NvnPoolHost *p = &g_nvn.pools[i];
-        uint64_t lo = (uint64_t)(uintptr_t)p->cpu;
-        if (p->used && lo && (p->flags & NVN_POOL_SHADER_CODE) &&
-            __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == 1 && cpu - lo < p->size) {
-            h = p;
-            slot = i + 1;
-        }
-    }
-    if (!h || __atomic_exchange_n(&h->prekeyed, 1, __ATOMIC_ACQ_REL)) {
+    NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    if (!nvn_shader_giveback(h) || h->serial != serial ||
+        __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) != 1 ||
+        __atomic_exchange_n(&h->prekeyed, 1, __ATOMIC_ACQ_REL)) {
         return;
     }
     const O2nCommit *c = &g_o2n_commit;
@@ -6749,6 +6789,9 @@ static void code_pool_prekey(uint64_t cpu, const uint8_t *ctl)
     bool mine = false;
     for (int pass = 0; f && pass < 2 && (pass == 0 || mine); pass++) {
         for (uint32_t i = 0; i < nvar; i++) {
+            if (!nvn_shader_giveback(h) || h->serial != serial) {
+                return;
+            }
             uint64_t prog = bn_off(fa, fsz, rd64(f + pvar + 0x40ull * i + 0x10));
             for (uint32_t st = 0; prog && bn_in(prog, 0x38, fsz) && st < 6; st++) {
                 uint64_t sc = bn_off(fa, fsz, rd64(f + prog + 8 + 8 * st));
@@ -6785,7 +6828,7 @@ static void code_pool_prekey(uint64_t cpu, const uint8_t *ctl)
                 uint8_t head[0x48];
                 uint64_t hh, same, k, data = h->gpu + (scpu - lo);
                 ctl_hashes(sctl, head, &hh, &same);
-                if (shader_cache(data, ncode, hh, &k, h->serial, 0, 0, 0, NULL)) {
+                if (shader_cache(data, ncode, hh, &k, serial, 0, 0, 0, NULL)) {
                     continue; /* keyed already (by the game, or another stage record) */
                 }
                 if (o2n_nvn_code_gone(scpu, ncode)) {
@@ -6800,7 +6843,7 @@ static void code_pool_prekey(uint64_t cpu, const uint8_t *ctl)
                 } else {
                     k = key_of(head, code, ncode);
                 }
-                if (!shader_cache(data, ncode, hh, &k, h->serial, 2, scpu, same, NULL)) {
+                if (!shader_cache(data, ncode, hh, &k, serial, 2, scpu, same, NULL)) {
                     skipped++; /* the table is full: its code stays */
                     continue;
                 }
@@ -6808,7 +6851,7 @@ static void code_pool_prekey(uint64_t cpu, const uint8_t *ctl)
                 v[n++] = (NvnPrekey){scpu, ncode, c1a < ncode ? c1a : ncode, k};
                 keyed++;
                 if (n == sizeof(v) / sizeof(v[0])) {
-                    NvnCall call = {.op = NC_SHADER_POOL, .a = {n, slot}, .p = {v}};
+                    NvnCall call = {.op = NC_SHADER_POOL, .a = {n, slot, 0, serial}, .p = {v}};
                     rpc(&call);
                     gave += call.a[2];
                     n = 0;
@@ -6817,7 +6860,7 @@ static void code_pool_prekey(uint64_t cpu, const uint8_t *ctl)
         }
     }
     if (n) {
-        NvnCall call = {.op = NC_SHADER_POOL, .a = {n, slot}, .p = {v}};
+        NvnCall call = {.op = NC_SHADER_POOL, .a = {n, slot, 0, serial}, .p = {v}};
         rpc(&call);
         gave += call.a[2];
     }
@@ -6937,8 +6980,8 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
         return false;
     }
     *key = c.a[3];
-    if (o2n_nvn_may_drop(cpu)) {
-        code_pool_prekey(cpu, ctl);
+    if (nvn_shader_giveback(pool) && o2n_nvn_may_drop(cpu)) {
+        code_pool_prekey(slot, serial, cpu, ctl);
     }
     return true;
 }
@@ -8245,6 +8288,7 @@ static void nvnCommandBufferAddCommandMemory(O2nNvnCmd *c, const NvnPool *p, int
     }
     NvnPoolHost *h = pool_host(p);
     if (h && !__atomic_load_n(&h->cmdmem, __ATOMIC_RELAXED)) {
+        note_shader_pool_data(p);
         range_note_buffer(p, off, n);
         __atomic_store_n(&h->cmdmem, true, __ATOMIC_RELAXED);
     }
@@ -10238,6 +10282,7 @@ static bool nvnEventInitialize(NvnEvent *e, const NvnEventBuilder *b)
         ONCE("NVN: an event without valid storage; not initialized");
         return false;
     }
+    note_shader_pool_data(b->pool);
     e->magic = NVN_EVENT_MAGIC;
     e->pool = b->pool;
     e->off = b->off;

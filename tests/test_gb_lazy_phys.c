@@ -4,7 +4,7 @@
 #include "o2n/giveback.h"
 #include "o2n/zram.h"
 
-#define BASE (64ull << 20)
+#define BASE 0x2fa0000000ull
 #define CHUNK O2N_GB_CHUNK
 #define PAGE O2N_COMMIT_PAGE
 #define RESERVE O2N_GB_FAULT_RESERVE
@@ -483,6 +483,34 @@ static void zero_backoff(void)
     assert(!o2n_zero_cooling(&h, 7, 125) && !h.heat);
 }
 
+/* A single mock page, accessible only after the physical map succeeds. */
+static uint8_t *sparse_byte(uint64_t addr)
+{
+    static uint8_t bytes[PAGE];
+    assert(is_resident(addr));
+    return &bytes[addr % PAGE];
+}
+
+static void sparse_write_fault(void)
+{
+    const uint64_t page = BASE + 0x62fe000, far = page + 0x10;
+    reset();
+    assert(o2n_gb_defer_fresh(&gb, page, PAGE, 3948544));
+    assert(o2n_gb_is_out(&gb, far) && !is_resident(far));
+    assert(!o2n_gb_fragment_fault(&gb, far, &ops));
+    assert(maps == 1 && is_resident(far) && !is_resident(page - PAGE) && !is_resident(page + PAGE));
+    assert(!gb.out && !gb.fragments && gb.taken == PAGE && gb.faults == 1);
+    assert(!o2n_gb_is_out(&gb, far));
+    *sparse_byte(far) = 0xa5;
+    assert(*sparse_byte(page + 16) == 0xa5);
+    assert(o2n_gb_fragment_fault(&gb, far, &ops) == UINT32_MAX);
+    O2nGbUnmapResult result = phys_unmap(page, PAGE);
+    assert(!result.rc && result.removed == PAGE && unmaps == 1 && !is_resident(far));
+    expect_run(0, page, PAGE);
+    assert(o2n_gb_defer_fresh(&gb, page, PAGE, 0));
+    assert(phys_unmap(page, PAGE).removed == PAGE && unmaps == 1 && !gb.out);
+}
+
 static void pressure_edges(void)
 {
     const uint64_t size = 32536ull << 10, tail = BASE + 508 * CHUNK;
@@ -576,6 +604,7 @@ int main(void)
     assert(!o2n_gb_resident_pages(13 * PAGE, PAGE, residency_query, &pages));
     assert(!o2n_gb_resident_pages(UINT64_MAX - PAGE + 1, PAGE, residency_query, &pages));
     assert(pages == 5);
+    sparse_write_fault();
     pressure_edges();
     reset();
     concurrent_back();

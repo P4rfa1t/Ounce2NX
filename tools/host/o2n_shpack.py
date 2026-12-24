@@ -174,7 +174,7 @@ SBUF_MAGIC = b"O2NSBUF1"
 def sbuf_slot(stage, b):
     """The game's storage buffer slot of a translator sbuf entry (SBUF_FROM_UBO | r
     for a compute uniform slot read through global memory), or None."""
-    if b.get("cb_slot", -1) == 255 and b.get("cb_offset", -1) in (0, 1, 2, 3):
+    if b.get("cb_slot", -1) == 255 and b.get("cb_offset", -1) in (0, 1, 2, 3, 4):
         return SBUF_RAW + b["cb_offset"]
     if b.get("cb_slot") != 0 or not isinstance(b.get("cb_offset"), int):
         return None

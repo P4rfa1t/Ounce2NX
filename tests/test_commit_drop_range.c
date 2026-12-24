@@ -29,6 +29,12 @@ int main(void)
     uint64_t bits[2] = {0}, holes[2] = {0, 1};
     uint32_t records[68] = {0};
     assert(o2n_commit_init(&c, BASE, 68 * CHUNK, 16, bits, map));
+    c.gave_up = 1;
+    c.restore_gave_up = 2;
+    c.restore_fail_far = BASE;
+    assert(c.gave_up == 1 && c.restore_gave_up == 2);
+    assert(!o2n_commit_release(&c, unmap));
+    assert(!c.gave_up && !c.restore_gave_up && !c.restore_fail_far);
     c.limit = c.cap;
     c.zrec = records;
     c.holes = holes;

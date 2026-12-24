@@ -312,6 +312,36 @@ static void vertex_warnings(void)
     assert(w.count == 16);
 }
 
+static void shader_giveback(const char *path)
+{
+    load(path, "");
+    assert(game.shader_code_giveback);
+    load(path, "shader_code_giveback = off\n");
+    assert(!game.shader_code_giveback && !game.resilience_bad_line);
+    load(path, "shader_code_giveback = on\n");
+    assert(game.shader_code_giveback && !game.resilience_bad_line);
+    load(path, "shader_code_giveback = invalid\n");
+    assert(game.resilience_bad_line == 2);
+
+    const uint32_t code = NVN_POOL_SHADER_CODE | NVN_POOL_CPU_CACHED | NVN_POOL_GPU_CACHED;
+    const uint64_t limit = 64u << 20;
+    assert(!o2n_nvn_shader_drop_allowed(false, code, 8u << 20));
+    assert(o2n_nvn_shader_drop_allowed(true, code, 8u << 20));
+    assert(o2n_nvn_shader_drop_allowed(true, code, limit));
+    bool allowed = o2n_nvn_shader_drop_allowed(true, code, limit);
+    assert(o2n_nvn_shader_note_data(&allowed, code) && !allowed);
+    assert(!o2n_nvn_shader_note_data(&allowed, code) && !allowed);
+    assert(!o2n_nvn_shader_drop_allowed(true, code, limit + 1));
+    assert(!o2n_nvn_shader_drop_allowed(true, code, 1280ull << 20));
+    assert(!o2n_nvn_shader_drop_allowed(true, code | NVN_POOL_COMPRESSIBLE, limit));
+    assert(!o2n_nvn_shader_drop_allowed(true, code & ~NVN_POOL_SHADER_CODE, limit));
+    assert(o2n_nvn_shader_drop_allowed(true, code & ~NVN_POOL_CPU_CACHED, limit + 1));
+    assert(o2n_nvn_shader_drop_allowed(true, code & ~NVN_POOL_GPU_CACHED, limit + 1));
+    allowed = true;
+    assert(!o2n_nvn_shader_note_data(&allowed, code & ~NVN_POOL_CPU_CACHED) && allowed);
+    assert(!o2n_nvn_shader_note_data(&allowed, code & ~NVN_POOL_GPU_CACHED) && allowed);
+}
+
 int main(int argc, char **argv)
 {
     vertex_warnings();
@@ -328,6 +358,7 @@ int main(int argc, char **argv)
     passes();
     const char *path = argv[1];
     swap_limit(path);
+    shader_giveback(path);
     const char *modes[] = {"on", "off", "alternate", "smart"};
     load(path, "");
     assert(game.target_barrier == O2N_TARGET_BARRIER_ON && !game.half_rate_n);

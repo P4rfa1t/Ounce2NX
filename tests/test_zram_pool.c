@@ -304,6 +304,10 @@ static void pool_wait(uint32_t rc)
 static void pool_retry(void)
 {
     O2nPoolStats stats = {0};
+    O2nCommit commit = {0};
+    o2n_commit_wait_setup(&commit, 5, 1);
+    uint32_t limit = o2n_commit_tries(&commit, 2);
+    assert(limit == 1000);
     uint64_t need = O2N_GB_FAULT_RESERVE + C;
     assert(!o2n_zram_can_trim(need - 1, 2));
     assert(!o2n_zram_can_trim(need, 3));
@@ -314,16 +318,17 @@ static void pool_retry(void)
     save(1);
     uint32_t before = restores, retries;
     injected = UINT32_MAX;
-    assert(o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries, &stats) == injected);
+    assert(o2n_zram_prepare_pool(BASE, 2 * C, limit, pool_wait, &retries, &stats) == injected);
     assert(!waits && !retries && restores == before + 1);
     injected = O2N_COMMIT_RC_NOMEM;
-    assert(o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries, &stats) == injected);
-    assert(waits == O2N_COMMIT_OOM_TRIES && retries == waits);
+    assert(o2n_zram_prepare_pool(BASE, 2 * C, limit, pool_wait, &retries, &stats) == injected);
+    assert(waits == limit && retries == waits);
     injected = O2N_COMMIT_RC_LIMIT;
     waits = 0;
-    assert(o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries, &stats) == O2N_COMMIT_RC_LIMIT);
+    assert(o2n_zram_prepare_pool(BASE, 2 * C, O2N_COMMIT_OOM_TRIES, pool_wait, &retries, &stats) ==
+           O2N_COMMIT_RC_LIMIT);
     assert(waits == O2N_COMMIT_OOM_TRIES && retries == waits);
-    assert(!o2n_zram_prepare_pool(BASE, 2 * C, pool_wait, &retries, &stats));
+    assert(!o2n_zram_prepare_pool(BASE, 2 * C, limit, pool_wait, &retries, &stats));
     assert(retries == 1 && restores == before + 2);
     assert(!memcmp(heap[0], expected, C) && !memcmp(heap[1], expected, C));
     assert(!o2n_zram_eligible(&z, BASE + C, now + 1000));
@@ -579,6 +584,17 @@ static void spill_pressure(void)
     assert(!z.payload && card.spilled_chunks == 12 && z.spares == 2);
     assert(!z.slab_denied && z.freed_chunks == 2);
     uint64_t before = available;
+    uint64_t reserve = O2N_GB_FAULT_RESERVE;
+    assert(!o2n_zram_trim_for_map(&z, reserve + C, C));
+    assert(!o2n_zram_trim_for_map(&z, reserve, UINT64_MAX));
+    slab_unmap_fail = true;
+    assert(!o2n_zram_trim_for_map(&z, reserve, C));
+    assert(z.spares == 2 && available == before);
+    slab_unmap_fail = false;
+    uint64_t released = o2n_zram_trim_for_map(&z, reserve, C);
+    assert(released == O2N_ZRAM_SLAB && z.spares == 1);
+    assert(o2n_gb_phys_fits(reserve + released, C));
+    assert(!o2n_gb_phys_fits(reserve - 1, C));
     o2n_zram_trim(&z);
     assert(!mapped && !z.spares && !z.freed_chunks && available == before + 2 * O2N_ZRAM_SLAB);
     ceiling = 0;

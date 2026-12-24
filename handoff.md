@@ -4,6 +4,180 @@ Snapshot for `v0.1.6.3-r2` as of 2026-12-21. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
 
+## December 25 shader code give-back (hardware retest pending)
+
+- `shader_code_giveback` defaults to `on`. Both shader paths keep CPU/GPU
+  cached pools larger than 64 MiB or used for other data. Mixed use
+  retires the coverage bitmap until the pool is recreated.
+- Retest Kirby Save/Continue with the default and with `off`. Check the
+  mixed-pool message and shader control headers. Compare dedicated pool
+  give-back in Persona 3 Reload, Fire Emblem and PRAGMATA. Host checks
+  loaded those profiles and tested synthetic pool sizes. AArch64 syntax
+  passed. MSYS2 could not start Bash or make. A portable tree scan passed.
+
+## December 24 SD swap and fault retries (hardware retest pending)
+
+- Cold incompressible chunks can use raw 64 KiB log slots below 64 MiB
+  free or on urgent reclaim. The 48 KiB scatter layout remains compressed
+  only. Swap metadata grows by about 672 KiB for staging and reads.
+  Check `raw_spilled`, free memory, card errors and refaults on the next
+  Persona 3 Reload Velvet Room transition.
+- Mapped repeats retain the 520 limit. Reclaimed faults allow 4,000
+  repeats and legacy restore maps allow 1,000 waits of up to 5 ms.
+  Check the separate restore exhaustion count and fault address.
+- Ten strict host C11 suites and AArch64 assembly passed. MSYS2 Bash
+  and WSL access failed. A portable public-tree scan passed. Switch
+  runtime build and hardware validation remain outstanding.
+
+## December 24 Phase 25 PRAGMATA and Raiders (hardware retest pending)
+
+Runtime 0.1.6.3, module ID `aa182223288e093a4eae883a4b840a708053454e`.
+Archive `phase25-aa182223` contains both wrappers, runtime artifacts,
+matching INIs, the 920-entry PRAGMATA overlay and checksums. The INIs
+and overlay match Phase 24 byte for byte. The patched-UAM Docker build,
+embedded build ID, license map, 29 game-thread objects, both NSP payloads
+and archived checksums passed verification.
+
+- Raiders Round 24 q2 and q4 driver refusals reported `0xd5c` and status
+  2. Four-entry batches grew to 164–166 entries after replay dropped
+  its tail while libnx retained the pending entries. The runtime now
+  seals one batch per channel through the retry deadline. It reports
+  accepted and completed lists and matching event producers and consumers.
+  Retries can retire completed work on other queues. Fresh producer
+  replay still waits behind an active replay stack. On exhaustion the
+  runtime clears libnx entries and unaccepted fence increments for an
+  explicit refusal and stops. It keeps command storage quarantined
+  because earlier entries or fences may already be in flight.
+- PRAGMATA can evaluate a single mapped indirect count on the GPU with
+  a per-queue predicate and barriers around the count copy. Unsupported
+  ranges, an active game predicate and larger counts use the bounded CPU
+  path. Verify both zero and nonzero counts and frame pacing on Switch 1.
+  Diagnostic MRT draws record the actual raw bindings, table generation,
+  descriptor pool, resolved handles, TICs and image generations. The
+  Round 24 previous-run Pool 6 fault came from texture unit 1. The latest
+  table had a translation for the CPU-form fault address, but its age
+  relative to the draw was unknown. Both recorded graphics modules have
+  native raw loads in the local translation. The capture does not tie the
+  fault to a particular descriptor or instruction.
+- In the last PRAGMATA run, q1 list 9339 entered dispatch 993277,
+  `a39d5e8748386dea`, at frame 2036 with 128 groups of 32 lanes. The
+  11,120-byte journal shows an incomplete dispatch checkpoint and no
+  channel error. The indirect count at record 993351 surfaced the stall.
+  The installed DKSH matches the three-window override. Its translated
+  source has six guarded loops, shared and global atomics and two
+  memory barriers. The journal lacks live table rows, loop counters and
+  the faulting instruction. The shader overlay was reused.
+- Raiders can return empty compressed slabs before eager physical
+  admission and favor slab-emptying SD spill on a map forecast under
+  pressure. Demand reads still take priority. The admission check keeps
+  the 16 MiB fault-remap reserve. Target 9 stays at full size. Its
+  256×256×78 RG11B10 cube arrays have a separate mip chain per face.
+  One contiguous cut would change the TIC face stride and misaddress
+  later faces and copies. The 256 px preset already fits these textures.
+
+## December 24 Phase 24 PRAGMATA and Raiders (hardware retest pending)
+
+Runtime 0.1.6.3, module ID `0a7ec1464f4806f0b4f47ad4fd5400c04ae1ba24`.
+Archive `phase24-0a7ec146` contains both wrappers, their matching INIs,
+the PRAGMATA 920-entry shader overlay, the runtime artifacts and checksums.
+Both INIs and the overlay match Phase 23 byte for byte. Install only the
+matching wrappers and keep the existing game data and personal settings.
+
+- PRAGMATA Round 23 reached 1,940 presents with zero channel errors on
+  all four queues. The 8,784-byte binary is identical to Round 22. It
+  decodes as 164 records from q1 list 10062 and q2 list 22411. The Round
+  23 ELF resolves the graphics thread to `multi_draw_count` waiting on
+  the queue's idle fence. The Round 23 flight recorder brackets the
+  stall to q1 list 9961, whose record 976084 is the count read. The list
+  has three indirect dispatches and no recorded semaphore or sync wait.
+  Other queues passed their latest submitted lists, and the supervisor
+  continued running while GPU reclaim requests accumulated. The capture
+  cannot identify which dispatch or GPU operation stalled. The count
+  read now uses a bounded fence and saves `gpu-timeout.bin` before
+  stopping replay if the fence fails. Check progress past list 9961 or
+  use the new capture to select the next GPU fix.
+- The log has 13 verified virtual BC texture samples with unknown writers,
+  including textures spanning several physical pool runs. The candidate
+  flag checks format and layout eligibility. Of 116,032 eligible copy
+  records, 115,980 were protected as buffer ranges, 51 were pending and
+  one had no resolved destination. Late conversion now checks actual
+  shader bindings, including bank 2, before discarding the pending batch.
+  It checks complete, non-overlapping coverage in virtual address order
+  and revalidates physical backing before exchanging sectors. Confirm
+  `tiled upload at sample` entries and compare the warning, logos and
+  autosave UI on hardware. The original captures do not prove that any
+  pending batch wrote those particular textures.
+- Raiders reached 1,487 presents with zero data aborts. The pool
+  restore `card=0` counts reads needed for those inputs. The writer
+  completed 165 flushes and spilled 1,296 chunks without SD I/O errors.
+  Pool restore hit the fault-reserve guard during a long period near
+  zero free bytes. The IPC range also needed physical backing before
+  `SendSyncRequest`, with the same reserve requirement. A FIFO spill
+  can release compressed bytes without returning a slab, and the pool
+  retry loop used 400 sleeps despite the configured five-second budget.
+  At low headroom, prefer a bounded spill batch that can empty a slab,
+  return empty slabs after a durable write, and use the short GPU poll
+  while the writer is active. Pool restore now honors the configured
+  budget. Check `freed_KiB`, restore retries and progress past frame 1487.
+
+The patched-UAM Docker runtime build, build ID, linker map license check,
+29 game-thread object checks, both wrapper payloads and checksums passed.
+All 19 selected host C11 tests passed. Python discovery with the
+current-source translator ran 370 tests with four skips and no failures.
+
+## December 24 Phase 23 PRAGMATA and Raiders (hardware retest pending)
+
+Runtime 0.1.6.3, module ID `13580269c4f56b4d6f2913ea69d8db174c42e5f2`.
+Archive `phase23-13580269` contains only these wrappers, both INIs, the
+PRAGMATA overlay, runtime files, journal, shader audit and SHA256SUMS.
+Install both wrappers and INIs together. Replace the SD PRAGMATA
+`shaders.fix.pack` too. It takes precedence over the embedded copy.
+Keep personal settings. The new three-window shaders need this runtime.
+
+- Round 22 Raiders had zero failed maps. The L3 write translation fault
+  at 0x2fa62fe010 hit a fresh 4 KiB page at +0x10. Complementing a 32-bit
+  page mask truncated the lookup to 0xa62fe000. The high-address test
+  failed before the fix. Alignment now preserves the full FAR. The
+  0xfffe diagnostic is the aside retry sentinel, not a kernel map result.
+  Retest first touch, unmap and subsequent pressure with the 16 MiB
+  reserve intact. Watch for a separate owner wait or retry exhaustion.
+- Both profiles use early packing, automatic bursts, compression, hot
+  backoff, GPU cold reclaim and the service core. Keep 512 MiB card swap,
+  256/512 MiB spill thresholds respectively, 768 MiB urgent reclaim,
+  wake and five-second waits. Raiders D4 already ran GPU cold with five
+  opaque skips and zero candidates. Keep pool 661 excluded while live.
+  PRAGMATA pool 307 is 0x24. Its 34 MiB 0x21 pool 2 generation 19 was
+  finalized at frame zero. Neither qualifies for cold reclaim.
+- PRAGMATA reached 1,997 presents. Both lists decoded (164 records,
+  8,784 bytes). First incomplete q1 dispatch 971159 in list 10062 used
+  CS `99c378c3a1ca4c9f`, 128 x 1 x 1, no texture or image bindings.
+  The main shader used native loads, stores and atomics. The CPU read
+  at 0x568fd31000 is pool 307 + 0x331000. Its expanded mapping implies
+  GPU 0x721a11000, beyond the two windows. The latest table had no row.
+  The checkpoint cannot identify an individual instruction or prove
+  the mapping was still current. Nine newly observed main shaders now
+  use three windows. All 911 prior overrides are unchanged. Check the
+  920-entry overlay loads, pool tail hits and progress past this dispatch.
+  Legacy shaders retain narrower tables. Raw tables cost 1 MiB more.
+- Handheld already logged render 1280x720 and API scale 10. The actual
+  DLSS substitute copied 640x360 to 1280x720. RE Engine separately
+  allocated 1920x1080 window images and used 1080p, 720p and 900p crops
+  from presents 1, 2 and 42. No verified scene size or UI layout patch
+  exists. Clamping the crop would cut the image without saving storage.
+- Of 225 UI records, 128 pool and 69 UBO candidates included 38 unknown
+  raw observations. All four raw bank-2 samples among 28 verified handles
+  already reported bind-swap (36, 43, 47, 48). Slot 44 was a candidate.
+  The warning, logos and autosave border remain unresolved. Compare
+  `UI backing` endpoints for unknown virtual samples with uploads and
+  presents. Keep buffer protection. Of 119,611 eligible records, 119,501
+  were buffer ranges, 109 pending and one unresolved. None converted.
+
+Patched-UAM Docker build, build ID, license map, 29 general-register
+objects and both wrapper payload checks passed. Translator self-tests,
+nine shader binding audits and Python discovery passed (370 run, 17
+skipped). The 32 regular and sanitized C11 tests passed, plus zram_burst
+with high-address sanitizer placement for its wide alias fixture.
+
 ## December 23 Persona 3 Reload frame pacing (hardware retest pending)
 
 The default spill piece is 128 KiB. The writer already checked readers

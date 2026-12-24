@@ -1,5 +1,13 @@
 #pragma once
 
+#define O2N_COMMIT_RESTORE_GAVE_UP_OFFSET 0x10e0
+#define O2N_COMMIT_RESTORE_FAR_OFFSET 0x10e8
+#define O2N_COMMIT_REPEAT_MAX 520
+#define O2N_COMMIT_RESTORE_MAX 4000
+#define O2N_COMMIT_RESTORE_TRIES 1000 /* 5 seconds at 5 ms per wait */
+
+#ifndef __ASSEMBLER__
+
 /*
  * Lazy memory: the game's heap is a range of the alias region with no memory
  * behind it, and memory is mapped (svcMapPhysicalMemory) one chunk at a time
@@ -30,7 +38,6 @@
 #define O2N_COMMIT_TOP_PCS 64
 #define O2N_COMMIT_MIN_SHIFT 12 /* 4 KiB */
 #define O2N_COMMIT_MAX_SHIFT 21 /* 2 MiB: heap sizes are 2 MiB multiples */
-#define O2N_COMMIT_REPEAT_MAX 520 /* REPEAT_MAX in commit_asm.s */
 /* Waits for memory after a failed map: 400 x 5 ms = 2 s (commit_asm.s
    has the same values). */
 #define O2N_COMMIT_OOM_WAIT_NS 5000000ull
@@ -111,7 +118,12 @@ typedef struct {
     uint32_t *zrec;
     uint32_t (*zin)(uint64_t addr);
     void (*zdrop)(uint64_t idx);
+    uint32_t restore_gave_up; /* 0x10e0 reclaimed or compressed chunk */
+    uint64_t restore_fail_far; /* 0x10e8 exact fault address */
 } O2nCommit;
+
+static_assert(offsetof(O2nCommit, restore_gave_up) == O2N_COMMIT_RESTORE_GAVE_UP_OFFSET, "commit_asm.s");
+static_assert(offsetof(O2nCommit, restore_fail_far) == O2N_COMMIT_RESTORE_FAR_OFFSET, "commit_asm.s");
 
 /* Pair with lazy startup publishing the table and its callbacks. */
 static inline uint32_t o2n_commit_zrec(const O2nCommit *c, uint64_t idx)
@@ -164,6 +176,14 @@ extern O2nCommit g_o2n_commit;
 static inline void o2n_commit_arm_aside(O2nCommit *c, bool success)
 {
     __atomic_store_n(&c->oom_aside, success && c->oom_tries, __ATOMIC_RELEASE);
+}
+
+/* A compressed lazy fault always enters the trampoline, even after a
+   configured wait has timed out. Do not restart that entire wait on each
+   refault. The assembly repeat cap still bounds single attempts. */
+static inline uint32_t o2n_commit_aside_tries(const O2nCommit *c, bool restore)
+{
+    return restore && !__atomic_load_n(&c->oom_aside, __ATOMIC_ACQUIRE) ? 0 : c->oom_tries;
 }
 
 static inline uint32_t o2n_commit_tries(const O2nCommit *c, uint64_t tls)
@@ -376,3 +396,5 @@ uint32_t o2n_commit_top_pcs(const O2nCommit *c, O2nCommitPc *out, uint32_t n, ui
    new ones. The exception entry may write the table meanwhile; a count can
    be lost or land on a cleared pair (diagnostics only). Supervisor only. */
 uint32_t o2n_commit_window_pcs(O2nCommit *c, O2nCommitPc *out, uint32_t n, uint64_t *other);
+
+#endif /* !__ASSEMBLER__ */

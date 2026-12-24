@@ -103,6 +103,12 @@ static void check_reserve(void)
 static void check_aside(void)
 {
     O2nCommit c = {0};
+    assert(offsetof(O2nCommit, gave_up) == 0x5c);
+    assert(offsetof(O2nCommit, restore_gave_up) == 0x10e0);
+    assert(offsetof(O2nCommit, restore_fail_far) == 0x10e8);
+    assert(O2N_COMMIT_REPEAT_MAX == 520);
+    assert(O2N_COMMIT_RESTORE_MAX > O2N_COMMIT_REPEAT_MAX && O2N_COMMIT_RESTORE_MAX <= 4095);
+    assert(O2N_COMMIT_RESTORE_TRIES * O2N_COMMIT_OOM_WAIT_NS == 5000000000ull);
     assert(offsetof(O2nCommit, oom_aside) == 0x864);
     assert(offsetof(O2nCommit, sup_tls) == 0x10b8);
     assert(O2N_COMMIT_ASIDE == 0xfffeu && !o2n_commit_rc_waits(O2N_COMMIT_ASIDE));
@@ -115,8 +121,10 @@ static void check_aside(void)
     assert(o2n_commit_tries(&c, 7) == O2N_COMMIT_OOM_TRIES);
     o2n_commit_arm_aside(&c, false);
     assert(!c.oom_aside && c.oom_tries == 24000);
+    assert(!o2n_commit_aside_tries(&c, true));
+    assert(o2n_commit_aside_tries(&c, false) == 24000);
     o2n_commit_arm_aside(&c, true);
-    assert(c.oom_aside == 1);
+    assert(c.oom_aside == 1 && o2n_commit_aside_tries(&c, true) == 24000);
 }
 
 int main(int argc, char **argv)

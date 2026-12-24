@@ -1539,6 +1539,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->log_sync_ms = O2N_LOG_SYNC_MS;
     gi->shader_code_ahead = 2;
     gi->shader_code_small = true;
+    gi->shader_code_giveback = true;
     gi->memory_pack_card_below = 128;
     gi->memory_pack_card_layout = 1; /* log */
     gi->memory_pack_card_warm = true;
@@ -1696,7 +1697,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
-        } else if (!strcmp(key, "memory_pack_early") || !strcmp(key, "gpu_cold")) {
+        } else if (!strcmp(key, "memory_pack_early") || !strcmp(key, "gpu_cold") ||
+                   !strcmp(key, "shader_code_giveback")) {
             int on = lookup(val, k_onoff, 2);
             if (on < 0) {
                 if (!gi->resilience_bad_line) {
@@ -1704,6 +1706,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 }
             } else if (!strcmp(key, "gpu_cold")) {
                 gi->gpu_cold = on == 1;
+            } else if (!strcmp(key, "shader_code_giveback")) {
+                gi->shader_code_giveback = on == 1;
             } else {
                 gi->memory_pack_early = on == 1;
             }

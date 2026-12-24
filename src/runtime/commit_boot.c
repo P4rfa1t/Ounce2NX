@@ -600,6 +600,10 @@ void o2n_commit_log_status(bool final)
         O2N_ERR("lazy memory: %u map(s) failed, the first for the chunk at 0x%lx: 0x%x",
                 c->fail_count, (unsigned long)c->fail_addr, c->fail_rc);
     }
+    if (c->restore_gave_up) {
+        O2N_ERR("memory restore: %u reclaimed chunk fault(s) exhausted retries, last FAR 0x%lx",
+                c->restore_gave_up, (unsigned long)c->restore_fail_far);
+    }
     if (c->gave_up) {
         O2N_ERR("lazy memory: %u fault(s) kept repeating on a chunk marked mapped",
                 c->gave_up);

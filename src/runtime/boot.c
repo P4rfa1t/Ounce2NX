@@ -1987,7 +1987,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_ERR("Other settings: memory_reserve_mib 0..256, memory_oom_wait 0..120 seconds, "
                 "gpu_pool_share_kib 0 or power of two 128..4096");
         O2N_ERR("On/off settings: audio_output_stream, movie_h264_scale_1080p, gpu_cold, "
-                "memory_pack_early, tex_bind_convert, push_buffer_rows, bc5_block_views");
+                "memory_pack_early, shader_code_giveback, tex_bind_convert, push_buffer_rows, "
+                "bc5_block_views");
         FAIL("%s line %u: line too long (max 639 bytes) or invalid setting. "
              "SD reads support memory_pack_card_read = blob and memory_pack_card_readahead = 0 only",
              O2N_GAME_INFO_NAME, gi->resilience_bad_line);
@@ -3142,6 +3143,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->tiled_cache == O2N_TILED_CACHE_ON ? "" : ", in turns (alternate)",
                  gi->tiled_cache == O2N_TILED_CACHE_ON ? "on" : "alternate");
     }
+    o2n_nvn_set_shader_code_giveback(gi->shader_code_giveback);
     o2n_nvn_set_cached_pools(gi->cached_pools);
     o2n_nvn_set_uncached_pools(gi->uncached_pools);
     if (gi->uncached_pools == O2N_CACHED_POOLS_CACHED) {

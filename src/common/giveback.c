@@ -569,7 +569,7 @@ static uint32_t fragments_apply(O2nGiveback *g, uint64_t addr, uint64_t end,
 
 uint32_t o2n_gb_fragment_fault(O2nGiveback *g, uint64_t far, const O2nGbOps *ops)
 {
-    uint64_t a = far & ~(O2N_COMMIT_PAGE - 1);
+    uint64_t a = far & ~(O2N_COMMIT_PAGE - 1ull);
     if (!ops || !(page_mask(g, a) & (1u << ((a & CHUNK_MASK) / O2N_COMMIT_PAGE)))) {
         return UINT32_MAX;
     }

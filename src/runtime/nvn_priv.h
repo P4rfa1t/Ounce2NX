@@ -16,6 +16,24 @@
 #include "nvn_range.h"
 #include "o2n/nvn_ops.h"
 
+/* A shader flag permits code but does not guarantee exclusive ownership.
+   Large cached heaps can recycle CPU objects before the first NVN data bind. */
+static inline bool o2n_nvn_shader_drop_allowed(bool enabled, uint32_t flags, uint64_t size)
+{
+    const uint32_t cached = NVN_POOL_CPU_CACHED | NVN_POOL_GPU_CACHED;
+    return enabled && (flags & NVN_POOL_SHADER_CODE) && !(flags & NVN_POOL_COMPRESSIBLE) &&
+           ((flags & cached) != cached || size <= (64u << 20));
+}
+
+/* Only the first data user retires the bitmap. Removing that data cannot
+   make old shader coverage valid again. Reset only on pool initialization. */
+static inline bool o2n_nvn_shader_note_data(bool *allowed, uint32_t flags)
+{
+    const uint32_t cached = NVN_POOL_CPU_CACHED | NVN_POOL_GPU_CACHED;
+    return (flags & cached) == cached && __atomic_load_n(allowed, __ATOMIC_ACQUIRE) &&
+           __atomic_exchange_n(allowed, false, __ATOMIC_ACQ_REL);
+}
+
 /* Same-channel FIFO order alone does not drain work still in an engine. */
 static inline bool o2n_nvn_replay_wait_needed(bool baked, bool passed, bool same_queue,
                                                bool ordered)
@@ -698,6 +716,7 @@ typedef struct {
     uint64_t range_bytes; /* bytes in partial GPU mappings, including any overlaps */
     uint64_t *seen;     /* shader code pools: 256-byte units of keyed code (NC_SHADER_SEEN) */
     uint64_t dropped;   /* bytes given back from it with their data (keyed shader code, discard pool) */
+    bool shader_giveback; /* cleared permanently on mixed use, until pool teardown */
     uint32_t prekeyed;  /* shader code pools: its shader file was looked for (nvn.c code_pool_prekey) */
     uint64_t lr;        /* the game's call that made it (memory status: the largest pools) */
     uint64_t vwin[2];   /* virtual pools: the 2 MiB windows asked for so far (first 128) */
@@ -726,6 +745,13 @@ typedef struct {
     uint32_t alias;
     uint64_t alias_off;
 } NvnPoolHost;
+
+static inline bool nvn_shader_giveback(const NvnPoolHost *h)
+{
+    return __atomic_load_n(&h->shader_giveback, __ATOMIC_ACQUIRE);
+}
+
+bool o2n_nvn_shader_pool_data(NvnPoolHost *h);
 
 static inline bool nvn_range_retire_pool(const NvnPoolHost *h)
 {
@@ -1037,7 +1063,7 @@ typedef struct {
     uint32_t attr_in, attr_out;
     uint8_t gs_pt, gs_short;
     bool gfx_stores;
-    bool raw_buffers; /* shader reads the raw global-memory tables */
+    uint8_t raw_windows; /* 0 for no raw bindings, otherwise 1..3 */
     /* The hardware header's system values: a pixel shader's inputs (byte
        0x17: bit 0 primitive id, 1 layer, 2 viewport index); another
        stage's outputs (byte 0x35: the same bits, 3 point size) and clip
@@ -1631,6 +1657,7 @@ enum {
     NVN_POOL_BLOCK_INIT,
     NVN_POOL_BLOCK_PREMAP,
     NVN_POOL_BLOCK_INVALIDATE,
+    NVN_POOL_BLOCK_FORGET_CODE,
 };
 
 enum {
@@ -1668,7 +1695,7 @@ enum {
     NC_SHADER_SEEN,     /* a[0] CPU address, a[1] size: shader code that is keyed (and its
                            key cached); a[4] 1: what only such code fills may be given
                            back (lazy memory; the game's own with own-memory reclaims) */
-    NC_SHADER_POOL,     /* a[0] n, a[1] pool slot, p[0] NvnPrekey[n]: shaders keyed ahead
+    NC_SHADER_POOL,     /* a[0] n, a[1] pool slot, a[3] serial, p[0] NvnPrekey[n]: shaders keyed ahead
                            (nvn.c code_pool_prekey): their constants kept, their code given
                            back as NC_SHADER_SEEN does; a[2] out: bytes given back */
     NC_CS_TEST,         /* self-test: run the compute shader tests on the card

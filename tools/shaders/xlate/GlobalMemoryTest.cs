@@ -46,6 +46,15 @@ static class GlobalMemoryTest
                 return 1;
             }
         }
+        host["QueryHostThirdRawWindow"] = true;
+        var third = new Accessor(code, Array.Empty<byte>(), job, host) { Glsl = true };
+        shader = Translator.CreateContext(0, third, options).Translate();
+        if (shader.Info.SBuffers.Count != 5 || shader.Code.Contains("o2nStore(") ||
+            shader.Code.Split("atomicCompSwap(").Length < 4)
+        {
+            Console.Error.WriteLine(shader.Code);
+            return 1;
+        }
         // A game UBO holds an address, not a driver SSBO descriptor.
         // The high word must survive the addition of the dynamic byte
         // offset and the second word of this 64-bit load.

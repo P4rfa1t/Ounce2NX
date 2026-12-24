@@ -377,6 +377,7 @@ void o2n_nvn_set_clear_skip(uint32_t mode);
 
 /* gpu_tiled_cache (o2n/config.h, O2N_TILED_CACHE_*). Boot, before the game. */
 void o2n_nvn_set_tiled_cache(uint32_t mode);
+void o2n_nvn_set_shader_code_giveback(bool enabled);
 /* gpu_cached_pools (o2n/config.h, O2N_CACHED_POOLS_*). Boot, before the game. */
 void o2n_nvn_set_cached_pools(uint32_t mode);
 /* gpu_uncached_pools (o2n/config.h, O2N_CACHED_POOLS_*). Boot, before the game. */
@@ -564,6 +565,7 @@ int o2n_nv_for(int what);
 bool o2n_gfx_busy(uint32_t *op);
 /* A service operation overran its deadline: graphics calls fail from now on. */
 bool o2n_gfx_stuck(void);
+void o2n_gfx_mark_stuck(void);
 /* Raises the calling thread one priority step while it waits, as a caller
    of the service thread does (gfx.c boost_caller): woken, it does not queue
    behind a busy thread of its own priority on its core. Returns the
