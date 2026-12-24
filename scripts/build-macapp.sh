@@ -119,7 +119,7 @@ python3 -I scripts/build-toolkit.py --check "$GUI/ounce2nx-gui"
 cp "$GUI/ounce2nx-gui" "$APP/Contents/MacOS/Ounce2NX"
 cp -R "$GUI/resources" "$GUI/engine" "$RES/"
 cp src/gui/ounce2nx.icns "$RES/Ounce2NX.icns"
-VERSION="$(sed -nE 's/.*O2N_VERSION[^"]*"([0-9.]+)".*/\1/p' include/o2n/version.h | head -n 1)"
+VERSION="$(sed -nE 's/.*O2N_VERSION[^"]*"([0-9.]+)[^"]*".*/\1/p' include/o2n/version.h | head -n 1)"
 [ -n "$VERSION" ] || fail "include/o2n/version.h names no version"
 cat > "$APP/Contents/Info.plist" <<EOP
 <?xml version="1.0" encoding="UTF-8"?>

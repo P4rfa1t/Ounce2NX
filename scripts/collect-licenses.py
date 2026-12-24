@@ -283,7 +283,7 @@ PARTS = [
      ("appimage", "windows", "macapp", "bundled-sdl2"),
      {}, "Its texts: pip-*.dist-info/licenses in the bundled Python's site-packages."),
     ("lz4 for Python, with the LZ4 library", "4.4.5", "BSD-3-Clause (the module), BSD-2-Clause (LZ4)",
-     "https://github.com/python-lz4/python-lz4", ("appimage", "windows-bundle"),
+     "https://github.com/python-lz4/python-lz4", ("appimage", "windows", "windows-bundle", "macapp"),
      {"lz4-library.txt": LIC + "lz4-library.txt"},
      "The module's notice is in the bundled Python's site-packages directory."),
     ("backports.zstd, with Zstandard", "1.8.1", "PSF-2.0, BSD-3-Clause (Zstandard)",
