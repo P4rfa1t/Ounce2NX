@@ -2698,7 +2698,7 @@ def asset_override(folder, root):
         with open(os.path.join(work, "slim.json"), encoding="utf-8") as f:
             state = json.load(f)
         name = state["directory"]
-        if state["root"] == os.path.realpath(root) and re.fullmatch(r"slim-[a-z0-9_]+", name):
+        if os.path.realpath(state["root"]) == os.path.realpath(root) and re.fullmatch(r"slim-[a-z0-9_]+", name):
             path = os.path.join(work, name)
             if (not linked(path) and os.path.isdir(path) and
                     os.path.dirname(os.path.realpath(path)) == os.path.realpath(work)):
@@ -2740,7 +2740,7 @@ def cmd_slim_assets(args):
         saved = sum(src[0] - dst[0] for src, dst in files.values())
         # Publish the verified generation in one rename. A failed run keeps the previous tree.
         with open(out + ".json", "w", encoding="utf-8") as f:
-            json.dump(dict(root=root, directory=os.path.basename(out), max_size=int(size), files=files), f)
+            json.dump(dict(root=os.path.realpath(root), directory=os.path.basename(out), max_size=int(size), files=files), f)
         os.replace(out + ".json", marker)
     except BaseException:
         shutil.rmtree(out, ignore_errors=True)

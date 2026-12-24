@@ -78,7 +78,7 @@ int asRoot(const std::string& script)
     return p.wait();
 }
 
-DriverEnd ended(int code, const char* failed)
+DriverEnd ended(int code, const std::string& failed)
 {
     if (code == 0) {
         return {};
