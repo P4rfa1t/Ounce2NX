@@ -179,13 +179,24 @@ static int32_t wait_floor(void)
 static CallerBoost boost_to(int32_t floor)
 {
     static bool told;
+    static int32_t g_boost_min;
     s32 prio = -1;
     if (R_FAILED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE)) || prio <= 0) {
         return (CallerBoost){-1, -1};
     }
     s32 to = prio - 1 < floor ? prio - 1 : floor;
+    int32_t min_prio = __atomic_load_n(&g_boost_min, __ATOMIC_RELAXED);
+    if (to < min_prio) {
+        to = min_prio;
+    }
+    if (to >= prio) {
+        return (CallerBoost){-1, -1};
+    }
     Result rc = svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)to);
     if (R_FAILED(rc)) {
+        if (rc == 0xe001u && to + 1 > min_prio) {
+            __atomic_store_n(&g_boost_min, to + 1, __ATOMIC_RELAXED);
+        }
         if (!__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) {
             O2N_INFO("gfx: a caller waiting for the service thread keeps priority %d (raising it "
                      "failed: 0x%x)", (int)prio, (unsigned)rc);

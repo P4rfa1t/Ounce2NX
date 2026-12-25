@@ -557,6 +557,160 @@ static void check_stage(uint32_t rev, unsigned shift)
     stage_reply(5, 0, 0);
 }
 
+static _Alignas(4096) uint8_t mp_guest1[10 * MIB], mp_guest2[16 * MIB];
+static _Alignas(4096) uint8_t mp_compact1[1 * MIB], mp_compact2[2 * MIB];
+static uint8_t mp_in[0x40 + 0x10 + 4 * 0x20 + 0x170];
+static uint8_t mp_out[0x40 + 0x10 + 4 * 0x10 + 0x20];
+static unsigned mp_alloc_1, mp_alloc_2, mp_alloc_12, mp_freed, mp_transient_commits, mp_pin_commits;
+
+static void *mp_alloc(size_t bytes)
+{
+    if (bytes == sizeof(mp_compact1)) {
+        mp_alloc_1++;
+        return mp_compact1;
+    }
+    if (bytes == sizeof(mp_compact2)) {
+        mp_alloc_2++;
+        return mp_compact2;
+    }
+    if (bytes == sizeof(compact)) {
+        mp_alloc_12++;
+        return compact;
+    }
+    return NULL;
+}
+
+static bool mp_free(void *p)
+{
+    assert(p == mp_compact1 || p == mp_compact2 || p == compact);
+    mp_freed++;
+    return true;
+}
+
+static bool mp_read(uint64_t addr, uint64_t size)
+{
+    uint64_t in = (uintptr_t)mp_in, out = (uintptr_t)mp_out;
+    return stage_read(addr, size) ||
+           (addr >= in && addr - in <= sizeof(mp_in) && size <= sizeof(mp_in) - (addr - in)) ||
+           (addr >= out && addr - out <= sizeof(mp_out) && size <= sizeof(mp_out) - (addr - out)) ||
+           (size <= sizeof(mp_guest1) && addr - (uintptr_t)mp_guest1 <= sizeof(mp_guest1) - size) ||
+           (size <= sizeof(mp_guest2) && addr - (uintptr_t)mp_guest2 <= sizeof(mp_guest2) - size);
+}
+
+static uint32_t mp_commit(uint64_t addr, uint64_t size)
+{
+    assert(mp_read(addr, size));
+    mp_pin_commits++;
+    return 0;
+}
+
+static uint32_t mp_commit_transient(uint64_t addr, uint64_t size)
+{
+    assert(mp_read(addr, size));
+    mp_transient_commits++;
+    return 0;
+}
+
+static uint64_t mp_missing(uint64_t addr, uint64_t size)
+{
+    (void)addr;
+    return size;
+}
+
+static void check_stage_multipool(void)
+{
+    o2n_ipc_reset();
+    o2n_ipc_name_handle(UNRELATED, "audren:u:0");
+    o2n_ipc_set_readable(mp_read);
+    o2n_ipc_set_writable(mp_read);
+    o2n_ipc_set_commit(mp_commit);
+    o2n_ipc_set_commit_transient(mp_commit_transient);
+    o2n_ipc_set_uncommitted(mp_missing);
+    o2n_ipc_audio_allocator(mp_alloc, mp_free);
+    mp_alloc_1 = mp_alloc_2 = mp_alloc_12 = mp_freed = mp_transient_commits = mp_pin_commits = 0;
+
+    memset(mp_in, 0, sizeof(mp_in));
+    memset(mp_out, 0, sizeof(mp_out));
+    o2n_wr32(mp_in, REV_6);
+    o2n_wr32(mp_in + 4, 16);
+    o2n_wr32(mp_in + 8, 4 * 0x20);
+    o2n_wr32(mp_in + 12, 0x170);
+    o2n_wr32(mp_in + 0x3c, sizeof(mp_in));
+    o2n_wr32(mp_in + 0x40, REV_6);
+    /* Pool 0: 10 MiB -> 1 MiB compact, Pool 1: 16 MiB -> 2 MiB compact,
+       Pool 2: 48 MiB -> 12 MiB compact. */
+    o2n_wr64(mp_in + 0x50, (uintptr_t)mp_guest1);
+    o2n_wr64(mp_in + 0x58, sizeof(mp_guest1));
+    o2n_wr32(mp_in + 0x60, 4);
+    o2n_wr64(mp_in + 0x70, (uintptr_t)mp_guest2);
+    o2n_wr64(mp_in + 0x78, sizeof(mp_guest2));
+    o2n_wr32(mp_in + 0x80, 4);
+    o2n_wr64(mp_in + 0x90, (uintptr_t)guest);
+    o2n_wr64(mp_in + 0x98, sizeof(guest));
+    o2n_wr32(mp_in + 0xa0, 4);
+    o2n_wr32(mp_out, REV_15);
+    o2n_wr32(mp_out + 8, 4 * 0x10);
+    o2n_wr32(mp_out + 12, 0x10);
+    o2n_wr32(mp_out + 0x3c, sizeof(mp_out));
+
+    /* Put a voice slice in pool 1 (16 MiB) and verify transient commit is used. */
+    uint8_t *v = mp_in + 0x50 + 4 * 0x20;
+    uint8_t *w = v + 0x60;
+    v[9] = 1;
+    v[11] = 2;
+    o2n_wr32(v + 0x3c, 1);
+    o2n_wr32(v + 0x40, 0);
+    o2n_wr64(w, (uintptr_t)mp_guest2 + 256);
+    o2n_wr64(w + 8, 512);
+    memset(mp_guest2 + 256, 0x5a, 512);
+
+    Message msg;
+    O2nIpcCall call;
+    request(msg, 4 | (1u << 20) | (1u << 24), 4, 0);
+    memmove(msg + 32, msg + 16, 16);
+    map_descriptor(msg + 8, (uintptr_t)mp_in, sizeof(mp_in));
+    map_descriptor(msg + 20, (uintptr_t)mp_out, sizeof(mp_out));
+    begin(&call, UNRELATED, msg, sizeof(msg));
+    assert(!call.aud_refused && call.aud_stage);
+    assert(mp_alloc_1 == 1 && mp_alloc_2 == 1 && mp_alloc_12 == 1);
+    assert(mp_transient_commits == 1 && mp_pin_commits == 0);
+    assert(o2n_rd64(mp_in + 0x50) == (uintptr_t)mp_compact1 && o2n_rd64(mp_in + 0x58) == sizeof(mp_compact1));
+    assert(o2n_rd64(mp_in + 0x70) == (uintptr_t)mp_compact2 && o2n_rd64(mp_in + 0x78) == sizeof(mp_compact2));
+    assert(o2n_rd64(mp_in + 0x90) == (uintptr_t)compact && o2n_rd64(mp_in + 0x98) == sizeof(compact));
+    uint64_t staged_wave = o2n_rd64(w);
+    assert(staged_wave >= (uintptr_t)mp_compact2 && staged_wave < (uintptr_t)mp_compact2 + 1024);
+    assert(*(uint8_t *)(uintptr_t)staged_wave == 0x5a);
+    o2n_wr32(mp_out + 0x40, 5);
+    o2n_wr32(mp_out + 0x50, 5);
+    o2n_wr32(mp_out + 0x60, 5);
+    handle_reply(msg, 0, false);
+    o2n_ipc_end(&call, 0, msg, sizeof(msg), O2N_TRACE_OFF);
+    /* Guest buffer restored cleanly. */
+    assert(o2n_rd64(mp_in + 0x50) == (uintptr_t)mp_guest1);
+    assert(o2n_rd64(mp_in + 0x70) == (uintptr_t)mp_guest2);
+    assert(o2n_rd64(mp_in + 0x90) == (uintptr_t)guest);
+    assert(o2n_rd64(w) == (uintptr_t)mp_guest2 + 256);
+
+    /* Detach all 3 pools and verify all 3 compact arenas are freed. */
+    v[9] = 0;
+    o2n_wr32(mp_in + 0x60, 2);
+    o2n_wr32(mp_in + 0x80, 2);
+    o2n_wr32(mp_in + 0xa0, 2);
+    request(msg, 4 | (1u << 20) | (1u << 24), 4, 0);
+    memmove(msg + 32, msg + 16, 16);
+    map_descriptor(msg + 8, (uintptr_t)mp_in, sizeof(mp_in));
+    map_descriptor(msg + 20, (uintptr_t)mp_out, sizeof(mp_out));
+    begin(&call, UNRELATED, msg, sizeof(msg));
+    assert(!call.aud_refused && call.aud_stage);
+    o2n_wr32(mp_out + 0x40, 3);
+    o2n_wr32(mp_out + 0x50, 3);
+    o2n_wr32(mp_out + 0x60, 3);
+    handle_reply(msg, 0, false);
+    o2n_ipc_end(&call, 0, msg, sizeof(msg), O2N_TRACE_OFF);
+    assert(mp_freed == 3);
+    o2n_ipc_set_commit_transient(NULL);
+}
+
 int main(void)
 {
     o2n_ipc_reset();
@@ -594,5 +748,6 @@ int main(void)
     check_dsp_pool(REv_AT, REV_15, 0x188);
     check_stage(REV_6, 0);
     check_stage(REv_AT, 0x18);
+    check_stage_multipool();
     return 0;
 }

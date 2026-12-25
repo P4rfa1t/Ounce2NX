@@ -1320,13 +1320,33 @@ uint32_t o2n_zram_before_stats(uint64_t addr, uint64_t size, O2nPoolStats *stats
     return rc;
 }
 
-uint32_t o2n_gate_gb_back(uint64_t addr, uint64_t size)
+/* Materialize compressed chunks for a transient kernel/CPU access without
+   permanently pinning them out of ZRAM/SD swap. In-flight SVCs are already
+   protected against concurrent reclaim by held_by_svc(). */
+static uint32_t zram_materialize_only(uint64_t addr, uint64_t size)
 {
-    return o2n_gate_gb_attempt(addr, size, NULL, 0);
+    O2nZram *z = &g_o2n_zram;
+    if (!z->arena || !size || addr >= z->arena || size > UINT64_MAX - addr ||
+        addr + size <= z->base) {
+        return 0;
+    }
+    if (!phys_lock(5000000)) {
+        return O2N_COMMIT_RC_LIMIT;
+    }
+    uint32_t rc = o2n_zram_materialize(addr, size);
+    phys_unlock();
+    return rc;
 }
 
-uint32_t o2n_gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snapshot,
-                             uint64_t deadline)
+/* SVCs whose kernel effect outlives the call (aliases, transfer/code memory,
+   persistent permissions or attributes) must permanently pin ZRAM chunks. */
+static bool svc_needs_pin(uint32_t svc)
+{
+    return svc == 0x02 || svc == 0x03 || svc == 0x04 || svc == 0x15 || svc == 0x4B;
+}
+
+static uint32_t gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snapshot,
+                                uint64_t deadline, bool allow_small_ipc)
 {
     if (!size || size > UINT64_MAX - addr ||
         !__atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED)) {
@@ -1361,7 +1381,9 @@ uint32_t o2n_gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snapsho
         snapshot->available = free;
     }
     uint32_t rc = O2N_COMMIT_RC_LIMIT;
-    if (o2n_gb_phys_fits(free, need)) {
+    bool fits = (!snapshot && allow_small_ipc) ? o2n_gb_ipc_fits(free, need)
+                                               : o2n_gb_phys_fits(free, need);
+    if (fits) {
         rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gate_gb_ops);
     }
     if (need && (o2n_commit_rc_waits(rc) || free < need || free - need < O2N_GB_RECLAIM_BELOW)) {
@@ -1369,6 +1391,17 @@ uint32_t o2n_gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snapsho
     }
     phys_unlock();
     return rc;
+}
+
+uint32_t o2n_gate_gb_back(uint64_t addr, uint64_t size)
+{
+    return gate_gb_attempt(addr, size, NULL, 0, false);
+}
+
+uint32_t o2n_gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snapshot,
+                             uint64_t deadline)
+{
+    return gate_gb_attempt(addr, size, snapshot, deadline, false);
 }
 
 static bool map_wait(void)
@@ -1379,7 +1412,8 @@ static bool map_wait(void)
     return o2n_commit_oom_wait(&g_o2n_commit);
 }
 
-static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
+static uint32_t gb_ahead_ex(uint64_t addr, uint64_t size, uint32_t svc, bool pin,
+                            bool allow_small_ipc)
 {
     if (!size || !__atomic_load_n(&g_o2n_gb.bits, __ATOMIC_ACQUIRE)) {
         return 0;
@@ -1389,10 +1423,10 @@ static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
     for (uint32_t t = 0;; t++) {
         /* Always restore compressed bytes before any zero-page backing.
            A retryable restore is not permission to skip the restore. */
-        rc = o2n_zram_before(addr, size);
+        rc = pin ? o2n_zram_before(addr, size) : zram_materialize_only(addr, size);
         bool restoring = rc != 0;
         if (!restoring) {
-            rc = o2n_gate_gb_back(addr, size);
+            rc = gate_gb_attempt(addr, size, NULL, 0, allow_small_ipc);
         }
         if (!o2n_commit_rc_waits(rc) || t >= limit) {
             if (!rc && t) {
@@ -1414,9 +1448,15 @@ static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
     return rc;
 }
 
-static uint32_t lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
+static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
 {
-    uint32_t gb_rc = gb_ahead(addr, size, svc);
+    return gb_ahead_ex(addr, size, svc, true, false);
+}
+
+static uint32_t lazy_map_ex(uint64_t addr, uint64_t size, uint32_t svc, bool pin,
+                            bool allow_small_ipc)
+{
+    uint32_t gb_rc = gb_ahead_ex(addr, size, svc, pin, allow_small_ipc);
     if (gb_rc) {
         return gb_rc;
     }
@@ -1444,6 +1484,11 @@ static uint32_t lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
                 (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20));
     }
     return rc;
+}
+
+static uint32_t lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
+{
+    return lazy_map_ex(addr, size, svc, true, false);
 }
 
 /* gpu_block_reuse (o2n/blockkeep.h): a GPU block kept over memory the
@@ -1475,7 +1520,8 @@ static uint32_t lazy_args(uint32_t n, const uint64_t *r)
                 (n == 0x44 && a->addr == 1)) {
                 kept_ahead(r[a->addr], count * a->unit);
             }
-            uint32_t rc = lazy_map(r[a->addr], count * a->unit, n);
+            bool pin = svc_needs_pin(n);
+            uint32_t rc = lazy_map_ex(r[a->addr], count * a->unit, n, pin, !pin);
             if (rc) {
                 return rc;
             }
@@ -1516,7 +1562,7 @@ static uint32_t own_pointers(uint64_t addr, uint64_t size, uint32_t svc)
     for (uint64_t p = addr; p + 8 <= addr + size; p += 8) {
         uint64_t v = o2n_rd64((const void *)(uintptr_t)p);
         if (own_inside(v)) {
-            uint32_t rc = gb_ahead(v & ~0xFFFull, INFLIGHT_POINTER_SPAN, svc);
+            uint32_t rc = gb_ahead_ex(v & ~0xFFFull, INFLIGHT_POINTER_SPAN, svc, true, true);
             if (rc) {
                 return rc;
             }
@@ -1530,7 +1576,9 @@ static void lazy_ipc_range(void *ctx, uint64_t addr, uint64_t size)
     LazyIpc *ipc = ctx;
     if (!ipc->rc) {
         kept_ahead(addr, size);
-        ipc->rc = lazy_map(addr, size, ipc->svc);
+        /* Horizon maps IPC A/B/C/X buffers into the server only for the
+           synchronous request; held_by_svc() protects them while in flight. */
+        ipc->rc = lazy_map_ex(addr, size, ipc->svc, false, true);
     }
     if (!ipc->rc) {
         ipc->rc = own_pointers(addr, size, ipc->svc);
@@ -1547,7 +1595,7 @@ static uint32_t lazy_ipc(uint32_t handle, uint32_t svc, const void *msg, size_t 
     LazyIpc ctx = {.svc = svc};
     if (user_buffer) {
         kept_ahead((uint64_t)(uintptr_t)msg, cap);
-        ctx.rc = lazy_map((uint64_t)(uintptr_t)msg, cap, svc);
+        ctx.rc = lazy_map_ex((uint64_t)(uintptr_t)msg, cap, svc, false, true);
         if (ctx.rc) {
             return ctx.rc;
         }
@@ -1730,6 +1778,12 @@ void o2n_gate_hold(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size)
 uint32_t o2n_gate_commit(uint64_t addr, uint64_t size)
 {
     return g_o2n_gate.lazy ? lazy_map(addr, size, 0) : gb_ahead(addr, size, 0);
+}
+
+uint32_t o2n_gate_commit_transient(uint64_t addr, uint64_t size)
+{
+    return g_o2n_gate.lazy ? lazy_map_ex(addr, size, 0, false, true)
+                           : gb_ahead_ex(addr, size, 0, false, true);
 }
 
 uint32_t o2n_gate_inflight_why(void)
@@ -2848,7 +2902,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
     case 0x76: { /* QueryProcessMemory */
         bool own = n == 0x06 || own_process((uint32_t)in[2]);
         if (own) {
-            uint32_t rc = o2n_zram_before(in[n == 0x06 ? 2 : 3], 1);
+            uint32_t rc = zram_materialize_only(in[n == 0x06 ? 2 : 3], 1);
             if (rc) {
                 r[0] = rc;
                 break;

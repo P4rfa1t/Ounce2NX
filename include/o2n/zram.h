@@ -473,6 +473,9 @@ extern uint64_t g_o2n_phys_owner;
 /* Serialized by the physical owner. Pinning is sticky through partial unmaps. */
 void o2n_zram_track(O2nZram *z, uint64_t addr, uint64_t size);
 void o2n_zram_pin(O2nZram *z, uint64_t addr, uint64_t size);
+/* Clear the permanent PIN flag on [addr, addr + size) once the caller has
+   verified no hardware/kernel user remains (e.g. drained fenced gpu_cold). */
+void o2n_zram_unpin(O2nZram *z, uint64_t addr, uint64_t size);
 void o2n_zram_remove(O2nZram *z, uint64_t addr, uint64_t size);
 bool o2n_zram_out(O2nZram *z, uint64_t addr);
 bool o2n_zram_mature(O2nZram *z, uint64_t addr, uint16_t now, bool urgent);
@@ -531,6 +534,34 @@ typedef struct {
 bool o2n_card_read_begin(O2nZram *z, O2nCardRead *r, uint32_t ahead);
 /* True means a demand completed. Signal the result after releasing ownership. */
 bool o2n_card_read_finish(O2nZram *z, const O2nCardRead *r, bool ok);
+
+/* Multi-stream sequential SD read-ahead tracker. Detects sequential chunk IDs
+   across up to 4 concurrent faulting threads and yields when another demand
+   read is already pending or free RAM is below the fault reserve. */
+typedef struct {
+    uint32_t recent[4];
+    uint8_t next;
+} O2nCardAhead;
+
+static inline uint32_t o2n_card_ahead_next(O2nCardAhead *s, uint32_t id, uint32_t count,
+                                           bool demand_pending, uint64_t free_bytes)
+{
+    if (!s || !id) {
+        return 0;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        if (s->recent[i] && s->recent[i] + 1 == id) {
+            s->recent[i] = id;
+            if (id < count && !demand_pending && free_bytes >= (16ull << 20)) {
+                return id + 1;
+            }
+            return 0;
+        }
+    }
+    s->recent[s->next & 3u] = id;
+    s->next++;
+    return 0;
+}
 /* Reserve and gather a contiguous run under the physical owner. The writer
    computes writes[i].crc, performs I/O without the owner, then reacquires
    it to finish. Success requires a successful flush. Any failed command

@@ -834,6 +834,16 @@ int main(int argc, char **argv)
     o2n_card_read_finish(&z, &r, true);
     assert(card.prefetched == 1 && !o2n_zram_back(&z, &g, a, C, back));
     assert(card.hits == 1 && !memcmp((void *)(uintptr_t)a, original, C));
+    {
+        O2nCardAhead tr = {0};
+        assert(o2n_card_ahead_next(&tr, 10, 100, false, 32ull << 20) == 0);
+        assert(o2n_card_ahead_next(&tr, 50, 100, false, 32ull << 20) == 0);
+        assert(o2n_card_ahead_next(&tr, 11, 100, false, 32ull << 20) == 12);
+        assert(o2n_card_ahead_next(&tr, 51, 100, false, 32ull << 20) == 52);
+        assert(o2n_card_ahead_next(&tr, 12, 100, true, 32ull << 20) == 0);
+        assert(o2n_card_ahead_next(&tr, 13, 100, false, 8ull << 20) == 0);
+        assert(o2n_card_ahead_next(&tr, 14, 100, false, 16ull << 20) == 15);
+    }
     queue_capacity();
     log_slots_and_warm_order();
     wrapped_timestamps();

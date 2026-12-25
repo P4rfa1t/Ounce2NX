@@ -314,6 +314,9 @@ bool o2n_gate_may_svc(void);
    reclaims when memory runs short as the exception entry does. 0, or the
    map's result. Without lazy memory: 0. Any thread. */
 uint32_t o2n_gate_commit(uint64_t addr, uint64_t size);
+/* Same as o2n_gate_commit for a transient CPU read: materializes ZRAM
+   chunks without permanently pinning them and allows small-IPC reserve. */
+uint32_t o2n_gate_commit_transient(uint64_t addr, uint64_t size);
 
 /* The game's own physical memory: svcMapPhysicalMemory and
    svcUnmapPhysicalMemory, which the SDK's virtual address memory uses (on

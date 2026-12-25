@@ -257,6 +257,10 @@ void o2n_ipc_set_scratch(void *(*alloc)(size_t align, size_t size), void (*relea
    audio memory pool to attach. Returns 0 or the map's result. NULL, the
    default and the host's: nothing is mapped. */
 void o2n_ipc_set_commit(uint32_t (*fn)(uint64_t addr, uint64_t size));
+/* Materializes and backs [addr, addr + size) for a transient CPU read
+   without permanently pinning the chunks in ZRAM. Falls back to commit
+   when NULL. */
+void o2n_ipc_set_commit_transient(uint32_t (*fn)(uint64_t addr, uint64_t size));
 void o2n_ipc_set_uncommitted(uint64_t (*fn)(uint64_t addr, uint64_t size));
 void o2n_ipc_audio_status(bool final);
 void o2n_ipc_audio_allocator(void *(*alloc)(size_t), bool (*release)(void *));

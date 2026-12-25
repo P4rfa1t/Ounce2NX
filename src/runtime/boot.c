@@ -3215,6 +3215,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_ipc_set_writable(o2n_gate_writable);
     o2n_ipc_set_scratch(o2n_gpu_arena_alloc, ipc_scratch_free);
     o2n_ipc_set_commit(o2n_gate_commit);
+    o2n_ipc_set_commit_transient(o2n_gate_commit_transient);
     o2n_ipc_set_uncommitted(o2n_nvn_uncommitted);
     o2n_ipc_set_clock(uptime_ms);
     o2n_ipc_set_vibration(cfg->vibration);

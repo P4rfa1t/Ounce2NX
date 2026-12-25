@@ -39,6 +39,8 @@
 #define O2N_GB_FRAGMENTS 256u
 #define O2N_GB_LAZY_MIN (1ull << 20)
 #define O2N_GB_FAULT_RESERVE (16ull << 20)
+#define O2N_GB_IPC_RESERVE (4ull << 20)
+#define O2N_GB_IPC_SMALL_MAX (2ull << 20)
 #define O2N_GB_RECLAIM_BELOW (64ull << 20)
 
 typedef struct {
@@ -148,6 +150,18 @@ bool o2n_gb_query(const O2nGiveback *g, uint64_t addr, uint64_t *lo, uint64_t *h
 static inline bool o2n_gb_phys_fits(uint64_t free, uint64_t need)
 {
     return !need || (free >= O2N_GB_FAULT_RESERVE && need <= free - O2N_GB_FAULT_RESERVE);
+}
+
+/* Small synchronous IPC/SVC pre-backing of already-mapped guest ranges may
+   dip below the 16 MiB GPU/allocation reserve while keeping 4 MiB for CPU
+   exception faults. */
+static inline bool o2n_gb_ipc_fits(uint64_t free, uint64_t need)
+{
+    if (o2n_gb_phys_fits(free, need)) {
+        return true;
+    }
+    return need <= O2N_GB_IPC_SMALL_MAX && free >= O2N_GB_IPC_RESERVE &&
+           need <= free - O2N_GB_IPC_RESERVE;
 }
 
 typedef struct {

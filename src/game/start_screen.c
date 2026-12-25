@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "o2n/dumpscreen.h"
+#include "o2n/gfx.h"
 #include "o2n/hbnro.h"
 #include "o2n/log.h"
 #include "o2n/splash.h"
@@ -69,6 +70,11 @@ static O2nStartChoice show(const char *game, bool settings, const char *line1,
 {
     static O2nSplash s;
     if (!prepare(&s, game, settings, line1, line2)) {
+        return O2N_START_GAME;
+    }
+    if (!o2n_gfx_ensure_boot_window()) {
+        O2N_ERR("start screen: boot window unavailable; the game starts without it");
+        o2n_splash_free(&s);
         return O2N_START_GAME;
     }
     Framebuffer fb;

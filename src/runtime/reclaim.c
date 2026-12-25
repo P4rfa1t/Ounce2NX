@@ -667,6 +667,12 @@ static uint64_t own_scan_part(uint64_t from, uint64_t to, uint32_t *budget, uint
                 (*budget)--;
                 if (in_spans(c, OWN_CHUNK)) {
                     g_own.pooled += OWN_CHUNK;
+                    if (o2n_gpu_cold_pressure(true, free_bytes()) &&
+                        !o2n_gb_is_out(&g_o2n_gb, c) &&
+                        o2n_nvn_gpu_cold_target(c, OWN_CHUNK) &&
+                        g_candidates_n < RECLAIM_SCAN_CHUNKS) {
+                        g_candidates[g_candidates_n++] = c;
+                    }
                     own_run_end();
                     continue;
                 }
@@ -1110,11 +1116,17 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
         if (a < g_own_lo || a >= g_own_hi || o2n_gb_is_out(&g_o2n_gb, a)) {
             continue;
         }
-        if (o2n_zram_pinned(z, a) || in_spans(a, OWN_CHUNK) || held_by_svc(a, OWN_CHUNK) ||
+        bool cold_gpu = o2n_gpu_cold_pressure(true, free_bytes()) &&
+                        o2n_nvn_gpu_cold_target(a, OWN_CHUNK) != 0;
+        if ((!cold_gpu && (o2n_zram_pinned(z, a) || in_spans(a, OWN_CHUNK))) ||
+            held_by_svc(a, OWN_CHUNK) ||
             o2n_gb_kept_check(&g_o2n_gb_keep, &g_o2n_gb, a, OWN_CHUNK) ||
             o2n_gb_kept_reused(&g_o2n_gb_keep, &g_o2n_gb, a, OWN_CHUNK)) {
             heat->samples[O2N_HEAT_PINNED]++;
             continue;
+        }
+        if (cold_gpu && o2n_zram_pinned(z, a)) {
+            o2n_zram_unpin(z, a, OWN_CHUNK);
         }
         if (!o2n_zram_eligible(z, a, now) || zero_cooling(a, now) ||
             !o2n_zram_mature(z, a, now, urgent ||
@@ -1608,10 +1620,18 @@ static void pack_asked(void)
         g_pack_last = now;
         g_o2n_reclaim_step = "graphics packing";
         left = free_bytes();
+        g_zero_pressure = left < g_urgent_below;
         g_urgent = left < O2N_ZRAM_PRESSURE;
         g_heat_safe = false; /* explicit graphics shortfall */
-        g_pack_burst = pack_early_recent(left);
+        g_pack_burst = o2n_pack_ask_burst(g_pack_mode, g_pack_early, left, g_urgent_below);
         g_allow_hint = false;
+        g_nruns = 0;
+        g_run_bytes = 0;
+        g_scan.want = 0;
+        g_scan_pass++;
+        g_scan_until = armGetSystemTick() + armNsToTicks(4000000);
+        own_scan();
+        g_scan_until = 0;
         pack_stage(ask, false, false, RECLAIM_PAUSE_NS, RECLAIM_GAP_NS, false, 0);
         uint64_t got = g_net > 0 ? (uint64_t)g_net : 0;
         __atomic_add_fetch(&g_stat.bytes, got, __ATOMIC_RELAXED);
@@ -2152,7 +2172,8 @@ static void card_reader(void *arg)
     if (!c) {
         return;
     }
-    uint32_t last = 0, ahead = 0;
+    O2nCardAhead tracker = {0};
+    uint32_t ahead = 0;
     while (!__atomic_load_n(&g_reader_stop, __ATOMIC_ACQUIRE)) {
         uint32_t seq = __atomic_load_n(&c->work_seq, __ATOMIC_ACQUIRE);
         if (!ahead && !o2n_card_pending(c)) {
@@ -2186,11 +2207,8 @@ static void card_reader(void *arg)
             return;
         }
         if (r.demand && ok && c->read_id == r.id) {
-            if (last && last + 1 == r.id && r.id < z->count &&
-                !(__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) & O2N_WAIT_PRESSURE)) {
-                ahead = r.id + 1;
-            }
-            last = r.id;
+            ahead = o2n_card_ahead_next(&tracker, r.id, z->count, o2n_card_pending(c),
+                                        free_bytes());
         }
         bool completed = o2n_card_read_finish(z, &r, ok);
         o2n_phys_released();

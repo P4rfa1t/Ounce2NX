@@ -8109,7 +8109,9 @@ static uint32_t g_native_tex_ver;
 static DkQueue g_texel_q;
 
 static bool range_queues_idle(void);
+static bool range_queues_idle_mode(bool wait);
 static bool queues_idle(int64_t timeout);
+static void idle_poll_reset(void);
 static bool tex_disp_promote(NvnTexHost *h, const char *why);
 static NvnTexHost *g_disp_textures;
 static uint64_t g_disp_target_epoch = 1;
@@ -8196,10 +8198,10 @@ typedef enum {
     RANGE_IDLE_FAILED,
 } RangeIdle;
 
-static bool range_wait_idle(RangeIdle *idle)
+static bool range_wait_idle(RangeIdle *idle, bool wait)
 {
     if (*idle == RANGE_IDLE_UNCHECKED) {
-        *idle = range_queues_idle() ? RANGE_IDLE_READY : RANGE_IDLE_FAILED;
+        *idle = range_queues_idle_mode(wait) ? RANGE_IDLE_READY : RANGE_IDLE_FAILED;
     }
     return *idle == RANGE_IDLE_READY;
 }
@@ -8262,7 +8264,7 @@ static uint32_t g_lifecycle_live;
 /* Service-owned. Use existing all-queue fence rounds without adding waits. */
 typedef struct {
     uint32_t histogram[256], other, max_width, max_height, retained;
-    uint64_t texture_bytes, completed_fence;
+    uint64_t texture_bytes, completed_fence, last_use_submit;
     bool writable;
 } PoolHistory;
 
@@ -8334,6 +8336,7 @@ uint64_t o2n_nvn_gpu_cold_target(uint64_t addr, uint64_t size)
         uint64_t token = __atomic_load_n(&p->candidate, __ATOMIC_ACQUIRE);
         if (target || !o2n_gpu_span_contains(base, h->size, addr, size) ||
             __atomic_load_n(&h->premap, __ATOMIC_ACQUIRE) ||
+            h->ranges || h->mb ||
             token != o2n_gpu_cold_target(h->serial, i + 1) ||
             o2n_gpu_cold_live(&g_o2n_gpu_cold_table, token) ||
             __atomic_load_n(&h->descriptor_writes[1], __ATOMIC_ACQUIRE) ||
@@ -8405,9 +8408,9 @@ static void pool_lifecycle_log(uint32_t slot, const NvnPoolHost *h, const char *
     uint32_t images = __atomic_load_n(&h->descriptor_writes[1], __ATOMIC_RELAXED);
     const O2nGpuColdCounts *counts = &g_o2n_gpu_cold_table.counts[slot - 1];
     int live = o2n_gpu_cold_live(&g_o2n_gpu_cold_table, o2n_gpu_cold_target(h->serial, slot));
-    bool fenced = p && p->completed_fence && g_completed_submit == g_last_submit;
+    bool fenced = p && g_fence_round && g_completed_submit >= p->last_use_submit;
     bool drained = !live && !h->active_textures && p && !p->retained && !h->alias &&
-                   !__atomic_load_n(&h->cmdmem, __ATOMIC_ACQUIRE) && fenced;
+                   !h->ranges && !__atomic_load_n(&h->cmdmem, __ATOMIC_ACQUIRE) && fenced;
     /* Even after tex_free, recorded buffers and copied descriptors can hold
        GPU addresses. mm.storage aliases pinned guest pages. An empty table
        proves neither exclusive ownership nor interception before submission. */
@@ -8423,10 +8426,15 @@ static void pool_lifecycle_log(uint32_t slot, const NvnPoolHost *h, const char *
        published until opt-in. Revalidate the token and exact GPU spans
        under the reclaim pause immediately before unmapping. */
     bool periodic = !strcmp(event, "periodic");
+    uint64_t cpu_addr = (uintptr_t)h->cpu;
+    bool tracked_mem = o2n_commit_inside(&g_o2n_commit, cpu_addr) ||
+                       (__atomic_load_n(&g_o2n_gb.bits, __ATOMIC_ACQUIRE) != NULL &&
+                        cpu_addr >= g_o2n_gb.base && h->size <= g_o2n_gb.size &&
+                        cpu_addr - g_o2n_gb.base <= g_o2n_gb.size - h->size);
     bool candidate = periodic && known && p &&
         o2n_gpu_cold_partial(h->flags, h->size, pages, p->texture_bytes, drained) &&
-        o2n_commit_inside(&g_o2n_commit, (uintptr_t)h->cpu) &&
-        !h->range_failed && !h->cut_hi && !h->dropped && !h->range_buf_all &&
+        tracked_mem &&
+        !h->ranges && !h->range_failed && !h->cut_hi && !h->dropped && !h->range_buf_all &&
         !h->premap && !h->ximg && !h->vp && !h->mb &&
         o2n_gpu_cold_allowed(gate.bytes, gate.idle_frames, live, gate.writable, fenced);
     if (periodic) {
@@ -8526,6 +8534,9 @@ static void pool_lifecycle_touch(const NvnTexHost *t, bool draw)
     NvnPoolHost *h = pool_lifecycle_texture(t);
     if (h) {
         gpu_cold_cancel(t->pool);
+        if (g_history[t->pool - 1]) {
+            g_history[t->pool - 1]->last_use_submit = g_last_submit;
+        }
         h->last_texture_frame = pool_frame();
         if (draw) {
             h->last_draw_frame = h->last_texture_frame;
@@ -8536,8 +8547,13 @@ static void pool_lifecycle_touch(const NvnTexHost *t, bool draw)
 static void pool_lifecycle_texture_end(const NvnTexHost *t)
 {
     NvnPoolHost *h = pool_lifecycle_texture(t);
-    if (h && h->active_textures) {
-        h->active_textures--;
+    if (h) {
+        if (g_history[t->pool - 1]) {
+            g_history[t->pool - 1]->last_use_submit = g_last_submit;
+        }
+        if (h->active_textures) {
+            h->active_textures--;
+        }
     }
 }
 
@@ -8582,7 +8598,7 @@ static bool range_prepare_release(NvnPoolHost *h, NvnRange *e, RangeOverlap *ove
     return true;
 }
 
-static uint64_t range_sweep(O2nNvnRangeBounds protect, RangeIdle *idle, u64 deadline)
+static uint64_t range_sweep(O2nNvnRangeBounds protect, RangeIdle *idle, bool urgent, u64 deadline)
 {
     if (!g_range_pending) {
         return 0;
@@ -8612,7 +8628,7 @@ static uint64_t range_sweep(O2nNvnRangeBounds protect, RangeIdle *idle, u64 dead
                 continue;
             }
             g_range_pending = true;
-            if ((deadline && armGetSystemTick() >= deadline) || !range_wait_idle(idle)) {
+            if ((deadline && armGetSystemTick() >= deadline) || !range_wait_idle(idle, urgent)) {
                 return got;
             }
             RangeOverlap overlap;
@@ -8867,7 +8883,7 @@ static bool range_drop_kept(uint32_t slot, void *arg)
             return false;
         }
     }
-    if (!range_wait_idle(ctx->idle) || o2n_nvn_post_busy()) {
+    if (!range_wait_idle(ctx->idle, ctx->urgent) || o2n_nvn_post_busy()) {
         return false;
     }
     tex_free(slot);
@@ -8925,10 +8941,10 @@ static uint64_t range_reclaim_until(uint64_t addr, uint64_t size, bool urgent, b
     O2nNvnRangeBounds protect = {addr, addr + size};
     RangeIdle idle = RANGE_IDLE_UNCHECKED;
     range_evict_kept(protect, urgent, false, &idle, deadline);
-    uint64_t got = range_sweep(protect, &idle, deadline);
+    uint64_t got = range_sweep(protect, &idle, urgent, deadline);
     if (oom && !got && (!deadline || armGetSystemTick() < deadline)) {
         range_evict_kept(protect, true, true, &idle, deadline);
-        got = range_sweep(protect, &idle, deadline);
+        got = range_sweep(protect, &idle, true, deadline);
     }
     return got;
 }
@@ -10408,6 +10424,7 @@ static void image_live(NvnTexHost *t)
                 p->max_height = t->height;
             }
             p->writable |= t->buffer;
+            p->last_use_submit = g_last_submit;
         }
         gpu_cold_cancel(t->pool);
         h->active_textures++;
@@ -12415,6 +12432,7 @@ static uint32_t queue_fini(uint32_t slot)
             O2N_ERR("NVN: queue %u is closed with its GPU channel failed (after %lu submits)",
                     slot, (unsigned long)q->submits);
         }
+        idle_poll_reset();
         g_cs_armed[slot - 1] = g_cs_readers[slot - 1] = false;
         dkQueueDestroy(q->q);
         if (g_gfx_extra[slot - 1]) {
@@ -14622,13 +14640,43 @@ static inline bool replay_fence_prefix(NvnQueueHost *q, uint64_t pending)
 }
 
 #ifndef O2N_NVN_HOST_TEST
-static bool queues_idle(int64_t timeout)
-{
+static struct {
     DkQueue queues[NVN_MAX_QUEUES + 3];
     DkFence fences[NVN_MAX_QUEUES + 3];
+    uint32_t count;
+    uint64_t submit;
+    bool armed;
+} g_idle_poll;
+
+static void idle_poll_reset(void)
+{
+    g_idle_poll.armed = false;
+    g_idle_poll.count = 0;
+}
+
+static void record_fence_completed(uint64_t submit)
+{
+    if (submit > g_completed_submit) {
+        __atomic_store_n(&g_completed_submit, submit, __ATOMIC_RELEASE);
+    }
+    __atomic_add_fetch(&g_fence_round, 1, __ATOMIC_RELEASE);
+    if (g_lifecycle_live) {
+        for (uint32_t i = 0, top = nvn_pools_top(); i < top; i++) {
+            if (g_history[i]) {
+                g_history[i]->completed_fence = g_fence_round;
+            }
+        }
+    }
+}
+
+static bool gather_live_queues(DkQueue *queues, uint32_t *out_n)
+{
     uint32_t n = 0;
     for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
         if (g_nvn.queues[i].q) {
+            if (dkQueueIsInErrorState(g_nvn.queues[i].q)) {
+                return false;
+            }
             queues[n++] = g_nvn.queues[i].q;
         }
     }
@@ -14637,17 +14685,32 @@ static bool queues_idle(int64_t timeout)
             return false;
         }
         if (g_big[i].q) {
+            if (dkQueueIsInErrorState(g_big[i].q)) {
+                return false;
+            }
             queues[n++] = g_big[i].q;
         }
     }
     if (g_texel_q) {
+        if (dkQueueIsInErrorState(g_texel_q)) {
+            return false;
+        }
         queues[n++] = g_texel_q;
+    }
+    *out_n = n;
+    return true;
+}
+
+static bool queues_idle(int64_t timeout)
+{
+    DkQueue queues[NVN_MAX_QUEUES + 3];
+    DkFence fences[NVN_MAX_QUEUES + 3];
+    uint32_t n = 0;
+    if (!gather_live_queues(queues, &n)) {
+        return false;
     }
     /* Signal and flush every queue before waiting. Some wait on each other. */
     for (uint32_t i = 0; i < n; i++) {
-        if (dkQueueIsInErrorState(queues[i])) {
-            return false;
-        }
         dkQueueSignalFence(queues[i], &fences[i], true);
         dkQueueFlush(queues[i]);
     }
@@ -14665,21 +14728,87 @@ static bool queues_idle(int64_t timeout)
     if (!o2n_up_range_idle()) {
         return false;
     }
-    __atomic_store_n(&g_completed_submit, g_last_submit, __ATOMIC_RELEASE);
-    __atomic_add_fetch(&g_fence_round, 1, __ATOMIC_RELEASE);
-    if (g_lifecycle_live) {
-        for (uint32_t i = 0, top = nvn_pools_top(); i < top; i++) {
-            if (g_history[i]) {
-                g_history[i]->completed_fence = g_fence_round;
+    idle_poll_reset();
+    record_fence_completed(g_last_submit);
+    return true;
+}
+
+static bool poll_armed_fences(int64_t timeout)
+{
+    for (uint32_t i = 0; i < g_idle_poll.count; i++) {
+        __atomic_store_n(&g_wait_idle_queue, i + 1, __ATOMIC_RELEASE);
+        DkResult waited = observe_fence(dkFenceWait(&g_idle_poll.fences[i], timeout), 1);
+        __atomic_store_n(&g_wait_idle_queue, 0, __ATOMIC_RELEASE);
+        if (waited == DkResult_Timeout) {
+            if (timeout > 0) {
+                __atomic_add_fetch(&g_wait_fence_timeouts, 1, __ATOMIC_RELAXED);
+            }
+            return false;
+        }
+        if (waited != DkResult_Success || dkQueueIsInErrorState(g_idle_poll.queues[i])) {
+            idle_poll_reset();
+            return false;
+        }
+    }
+    if (!o2n_up_range_idle()) {
+        return false;
+    }
+    uint64_t done_submit = g_idle_poll.submit;
+    idle_poll_reset();
+    record_fence_completed(done_submit);
+    return true;
+}
+
+/* Keep an armed fence across ticks instead of discarding a timed-out fence
+   every 125 ms. Background ticks poll with timeout=0 (zero service stall);
+   urgent passes wait up to NVN_RANGE_FENCE_NS on the existing fence. */
+static bool range_queues_idle_mode(bool wait)
+{
+    DkQueue queues[NVN_MAX_QUEUES + 3];
+    uint32_t n = 0;
+    if (!gather_live_queues(queues, &n)) {
+        idle_poll_reset();
+        return false;
+    }
+    if (g_idle_poll.armed) {
+        bool valid = true;
+        for (uint32_t i = 0; i < g_idle_poll.count && valid; i++) {
+            bool found = false;
+            for (uint32_t j = 0; j < n; j++) {
+                if (g_idle_poll.queues[i] == queues[j]) {
+                    found = true;
+                    break;
+                }
+            }
+            valid = found;
+        }
+        if (!valid) {
+            idle_poll_reset();
+        } else {
+            uint64_t armed_submit = g_idle_poll.submit;
+            int64_t poll_ns = (wait && armed_submit == g_last_submit) ? NVN_RANGE_FENCE_NS : 0;
+            if (!poll_armed_fences(poll_ns)) {
+                return false;
+            }
+            if (armed_submit == g_last_submit) {
+                return true;
             }
         }
     }
-    return true;
+    for (uint32_t i = 0; i < n; i++) {
+        g_idle_poll.queues[i] = queues[i];
+        dkQueueSignalFence(queues[i], &g_idle_poll.fences[i], true);
+        dkQueueFlush(queues[i]);
+    }
+    g_idle_poll.count = n;
+    g_idle_poll.submit = g_last_submit;
+    g_idle_poll.armed = true;
+    return poll_armed_fences(wait ? NVN_RANGE_FENCE_NS : 0);
 }
 
 static bool range_queues_idle(void)
 {
-    return queues_idle(NVN_RANGE_FENCE_NS);
+    return range_queues_idle_mode(true);
 }
 
 static BigQueue *big_tier(const NvnShader *cs)
@@ -14708,6 +14837,7 @@ static bool big_release(BigQueue *b)
         return false;
     }
     dkQueueWaitIdle(b->q);
+    idle_poll_reset();
     uint32_t index = NVN_MAX_QUEUES + (uint32_t)(b - g_big);
     g_cs_armed[index] = g_cs_readers[index] = false;
     dkQueueDestroy(b->q);
@@ -14747,6 +14877,7 @@ static void big_fini(void)
         BigQueue *b = &g_big[t];
         if (b->q) {
             dkQueueWaitIdle(b->q);
+            idle_poll_reset();
             dkQueueDestroy(b->q);
         }
         if (b->cb) {
@@ -15943,6 +16074,9 @@ static void pool_lifecycle_handle(uintptr_t base, uint64_t count, uint64_t handl
         NvnPoolHost *h = &g_nvn.pools[slot - 1];
         if (h->lifecycle && h->serial == target >> 32) {
             gpu_cold_cancel(slot);
+            if (g_history[slot - 1]) {
+                g_history[slot - 1]->last_use_submit = g_last_submit;
+            }
             h->last_texture_frame = h->last_draw_frame = pool_frame();
             if (image && g_history[slot - 1]) {
                 g_history[slot - 1]->writable = true;
@@ -30583,7 +30717,7 @@ static void fine_reap(void)
     }
     if (due && g_range_pending && (o2n_nv_room_low() || !(g_retire_frame & 63))) {
         RangeIdle idle = RANGE_IDLE_UNCHECKED;
-        range_sweep((O2nNvnRangeBounds){0}, &idle, 0);
+        range_sweep((O2nNvnRangeBounds){0}, &idle, o2n_nv_room_low(), 0);
         due = g_range_pending;
     }
     g_retire_overflow = due && g_range_pending;
@@ -39096,6 +39230,7 @@ static bool texel_queue(void)
 static void texel_fini(void)
 {
     if (g_texel_q) {
+        idle_poll_reset();
         dkQueueDestroy(g_texel_q);
         g_texel_q = NULL;
     }
@@ -39766,6 +39901,9 @@ static uint32_t service_call(NvnCall *c)
                         __atomic_store_n(&h->descriptor_writes[i], 0, __ATOMIC_RELAXED);
                     }
                     g_history[gs - 1] = calloc(1, sizeof(PoolHistory));
+                    if (g_history[gs - 1]) {
+                        g_history[gs - 1]->last_use_submit = g_last_submit;
+                    }
                     o2n_gpu_cold_begin(&g_o2n_gpu_cold_table, h->serial, gs);
                     h->lifecycle = true;
                     g_lifecycle_live++;

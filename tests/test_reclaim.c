@@ -95,6 +95,11 @@ int main(void)
     assert(!o2n_pack_ask_ready(4 * mib, true));
     assert(o2n_pack_ask_gap_ns(32 * mib) == 20000000ull);
     assert(o2n_pack_ask_gap_ns(64 * mib) == 100000000ull);
+    assert(o2n_pack_ask_burst(3, true, 16 * mib, 128 * mib));
+    assert(!o2n_pack_ask_burst(3, true, 128 * mib, 128 * mib));
+    assert(o2n_pack_ask_burst(1, false, 32 * mib, 128 * mib));
+    assert(o2n_pack_ask_burst(0, true, 32 * mib, 128 * mib));
+    assert(!o2n_pack_ask_burst(0, false, 32 * mib, 128 * mib));
     probe_fixup();
     own_scan_limits();
     puts("reclaim: failed-map top-up and scoped boot probe fixup passed");

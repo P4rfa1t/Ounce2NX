@@ -245,6 +245,10 @@ static void ranges(void)
         o2n_zram_pin(&z, start, 1);
         assert(!o2n_gb_back(&g, start, 1, &gb_ops));
         assert(!memcmp(heap[i], expected, C) && !o2n_gb_is_out(&g, a));
+        assert(o2n_zram_pinned(&z, a) && !o2n_zram_eligible(&z, a, now + 1000));
+        o2n_zram_unpin(&z, a, C);
+        assert(!o2n_zram_pinned(&z, a) && o2n_zram_eligible(&z, a, now + 1000));
+        o2n_zram_pin(&z, start, 1);
         assert(!o2n_zram_eligible(&z, a, now + 1000));
         discard(a, C);
     }

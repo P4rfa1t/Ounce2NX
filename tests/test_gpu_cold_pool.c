@@ -81,7 +81,9 @@ int main(void)
     assert(!o2n_gpu_cold_partial(0x21, 86ull << 20, 22016, 86ull << 20, false));
     assert(!o2n_gpu_cold_partial(0x64, SIZE, 16, SIZE, true));
     assert(!o2n_gpu_cold_partial(0x21, SIZE, 16, 0, true));
-    assert(!o2n_gpu_cold_partial(0x21, SIZE, SIZE / 4096, SIZE, true));
+    assert(!o2n_gpu_cold_partial(0x21, SIZE, 0, SIZE, true));
+    assert(o2n_gpu_cold_partial(0x21, SIZE, SIZE / 4096, SIZE, true));
+    assert(!o2n_gpu_cold_partial(0x21, SIZE, SIZE / 4096 + 1, SIZE, true));
     assert(o2n_gpu_cold_partial(0x21, SIZE, 16, SIZE, true));
     assert(o2n_gpu_cold_allowed(SIZE, 300, 0, false, true));
     assert(!o2n_gpu_cold_allowed(SIZE, 299, 0, false, true));

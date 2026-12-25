@@ -126,6 +126,21 @@ void o2n_zram_pin(O2nZram *z, uint64_t a, uint64_t n)
     mark(z, a, n, PIN);
 }
 
+void o2n_zram_unpin(O2nZram *z, uint64_t a, uint64_t n)
+{
+    uint64_t end = a + n;
+    if (!n || end <= a) {
+        return;
+    }
+    for (uint64_t c = a & ~(CHUNK - 1); c < end; c += CHUNK) {
+        O2nZramPage *p = page(z, c);
+        if (!p) {
+            break;
+        }
+        p->flags &= ~PIN;
+    }
+}
+
 bool o2n_zram_pinned(O2nZram *z, uint64_t a)
 {
     O2nZramPage *p = page(z, a);

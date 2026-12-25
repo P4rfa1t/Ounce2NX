@@ -190,11 +190,11 @@ static inline bool o2n_gpu_cold_allowed(uint64_t size, uint32_t idle, int live,
     return size >= (32ull << 20) && idle >= 300 && live == 0 && !writable && fenced;
 }
 
-/* Partial backing alone is not evidence of a drained texture pool. */
+/* Partial or full backing alone is not evidence of a drained texture pool. */
 static inline bool o2n_gpu_cold_partial(uint32_t flags, uint64_t size, uint64_t pages,
                                         uint64_t texture_bytes, bool drained)
 {
-    return flags == 0x21 && !(size & 65535u) && pages && pages < size / 4096 &&
+    return flags == 0x21 && !(size & 65535u) && pages && pages <= size / 4096 &&
            texture_bytes && drained;
 }
 
@@ -205,6 +205,15 @@ void o2n_reclaim_pack_setup(bool early, uint32_t burst_mode);
 static inline bool o2n_pack_burst(bool early, uint64_t left, uint64_t urgent_below)
 {
     return early && left < urgent_below;
+}
+
+/* Explicit graphics shortfall requests burst packing whenever a burst mode
+   is enabled below urgent_below, or via the early-packing fallback when off. */
+static inline bool o2n_pack_ask_burst(uint32_t mode, bool early, uint64_t left,
+                                      uint64_t urgent_below)
+{
+    return (mode != 0 && left < urgent_below) ||
+           (mode == 0 && o2n_pack_burst(early, left, urgent_below));
 }
 
 /* Explicit graphics backing requests bypass the normal 100 ms gap when free

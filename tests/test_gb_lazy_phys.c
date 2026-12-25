@@ -588,6 +588,11 @@ int main(void)
     assert(!edges.head && edges.tail == 24 * 1024);
     assert(!o2n_gb_phys_fits(RESERVE + edges.tail - 1, edges.tail));
     assert(o2n_gb_phys_fits(RESERVE + edges.tail, edges.tail));
+    assert(o2n_gb_ipc_fits(11ull << 20, 0x48000ull));
+    assert(o2n_gb_ipc_fits(6ull << 20, 2ull << 20));
+    assert(!o2n_gb_ipc_fits(5ull << 20, 2ull << 20));
+    assert(!o2n_gb_ipc_fits(11ull << 20, 3ull << 20));
+    assert(o2n_gb_ipc_fits(20ull << 20, 4ull << 20));
     assert(!maps && !gb.out);
     assert(o2n_gb_shortfall((O2nGbAttempt){0x10e0000, 24ull << 20}) == 0xce0000);
     assert(!o2n_gb_shortfall((O2nGbAttempt){8ull << 20, 24ull << 20}));
