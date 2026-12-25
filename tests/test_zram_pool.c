@@ -598,6 +598,14 @@ static void spill_pressure(void)
     assert(!o2n_gb_phys_fits(reserve - 1, C));
     o2n_zram_trim(&z);
     assert(!mapped && !z.spares && !z.freed_chunks && available == before + 2 * O2N_ZRAM_SLAB);
+    /* After a full trim with active SD swap room, allow one bootstrap slab
+       above the 2 MiB floor so compressible stores cannot deadlock below 16 MiB. */
+    assert(!o2n_zram_slab_fits(&z, (2ull << 20) + O2N_ZRAM_SLAB - 1));
+    assert(o2n_zram_slab_fits(&z, (2ull << 20) + O2N_ZRAM_SLAB));
+    assert(o2n_zram_slab_fits(&z, reserve));
+    card.disabled = true;
+    assert(!o2n_zram_slab_fits(&z, reserve));
+    card.disabled = false;
     ceiling = 0;
     discard(BASE, (SPILL_N + 1) * C);
     empty();

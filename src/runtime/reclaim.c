@@ -1598,7 +1598,8 @@ static void pack_early(uint64_t left)
 static void pack_asked(void)
 {
     uint64_t now = armGetSystemTick();
-    if ((g_pack_last && armTicksToNs(now - g_pack_last) < RECLAIM_NOW_EVERY_NS) ||
+    uint64_t left = free_bytes();
+    if ((g_pack_last && armTicksToNs(now - g_pack_last) < o2n_pack_ask_gap_ns(left)) ||
         __atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
         return;
     }
@@ -1606,7 +1607,7 @@ static void pack_asked(void)
     if (ask && g_ready && g_o2n_commit.enabled && g_own_on && g_o2n_zram.map) {
         g_pack_last = now;
         g_o2n_reclaim_step = "graphics packing";
-        uint64_t left = free_bytes();
+        left = free_bytes();
         g_urgent = left < O2N_ZRAM_PRESSURE;
         g_heat_safe = false; /* explicit graphics shortfall */
         g_pack_burst = pack_early_recent(left);
@@ -1752,6 +1753,7 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
             __atomic_store_n(&g_pack_ask, want - got, __ATOMIC_RELEASE);
         }
         __atomic_add_fetch(&g_pack_asks, 1, __ATOMIC_RELAXED);
+        o2n_mem_request(O2N_WAIT_GPU);
     }
     g_stat.passes++;
     __atomic_add_fetch(&g_stat.bytes, got, __ATOMIC_RELAXED);
@@ -1839,6 +1841,11 @@ uint64_t o2n_reclaim_emergency(uint64_t want, uint64_t deadline, bool *busy)
     *busy = false;
     uint64_t left = free_bytes();
     uint64_t got = want ? o2n_reclaim_release_reserve(0) : 0;
+    if (got < want && g_o2n_zram.map && !expired(deadline) &&
+        o2n_gb_try_reclaim(&g_o2n_phys_owner)) {
+        got += o2n_zram_trim_for_map(&g_o2n_zram, free_bytes(), want - got);
+        o2n_phys_released();
+    }
     if (got < want && left + got < (64ull << 20)) {
         got += compact(left + got, deadline);
     }
@@ -2329,6 +2336,9 @@ void o2n_reclaim_tick(void)
         return;
     }
     if (oom && o2n_commit_oom_wake() && !o2n_reclaim_oom_ready()) {
+        if (o2n_pack_ask_ready(__atomic_load_n(&g_pack_ask, __ATOMIC_ACQUIRE), demand)) {
+            pack_asked();
+        }
         o2n_wait_post(&g_o2n_commit.oom_want, o2n_wait_repost_pressure(requests));
         return;
     }
@@ -2354,7 +2364,7 @@ void o2n_reclaim_tick(void)
                  !o2n_restore_lock_wanted() &&
                  o2n_map_lookahead(g_pack_early, g_urgent_below, left, fall,
                                    __atomic_load_n(&g_pool_hint, __ATOMIC_ACQUIRE));
-    if (!oom && __atomic_load_n(&g_pack_ask, __ATOMIC_ACQUIRE)) {
+    if (o2n_pack_ask_ready(__atomic_load_n(&g_pack_ask, __ATOMIC_ACQUIRE), demand)) {
         ahead = false;
         pack_asked();
         left = free_bytes();

@@ -90,6 +90,11 @@ int main(void)
     assert(o2n_reclaim_pause_budget(8000000, false, false, false) == 8000000);
     assert(o2n_reclaim_pause_budget(8000000, true, true, false) == 8000000);
     assert(o2n_reclaim_pause_budget(8000000, true, false, true) == 8000000);
+    assert(o2n_pack_ask_ready(4 * mib, false));
+    assert(!o2n_pack_ask_ready(0, false));
+    assert(!o2n_pack_ask_ready(4 * mib, true));
+    assert(o2n_pack_ask_gap_ns(32 * mib) == 20000000ull);
+    assert(o2n_pack_ask_gap_ns(64 * mib) == 100000000ull);
     probe_fixup();
     own_scan_limits();
     puts("reclaim: failed-map top-up and scoped boot probe fixup passed");

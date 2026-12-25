@@ -207,6 +207,18 @@ static inline bool o2n_pack_burst(bool early, uint64_t left, uint64_t urgent_bel
     return early && left < urgent_below;
 }
 
+/* Explicit graphics backing requests bypass the normal 100 ms gap when free
+   memory is already low, while still yielding to active SD demand reads. */
+static inline bool o2n_pack_ask_ready(uint64_t ask, bool demand)
+{
+    return ask != 0 && !demand;
+}
+
+static inline uint64_t o2n_pack_ask_gap_ns(uint64_t available)
+{
+    return available < (64ull << 20) ? 20000000ull : 100000000ull;
+}
+
 static inline bool o2n_pack_early_due(bool enabled, uint64_t free_bytes, uint64_t elapsed_ns)
 {
     return enabled && free_bytes < (2048ull << 20) && elapsed_ns >= 500000000ull;

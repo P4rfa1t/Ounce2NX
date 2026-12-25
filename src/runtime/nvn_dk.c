@@ -5246,6 +5246,7 @@ static bool g_retire_overflow;
 static uint64_t range_reclaim(uint64_t addr, uint64_t size, bool urgent, bool oom);
 static uint64_t range_reclaim_until(uint64_t addr, uint64_t size, bool urgent, bool oom, u64 deadline);
 static void pool_lifecycle_snapshot(const char *reason);
+static void pool_lifecycle_snapshot_once_frame(const char *reason);
 static void pool_publish_block(uint32_t slot, NvnPoolHost *h, DkMemBlock mb, uint32_t flags);
 
 /* nvnMemoryPoolInitialize of such a pool (NC_POOL_BLOCK, a[1] = 2): gives
@@ -5319,7 +5320,8 @@ static uint32_t gb_back_wait(uint64_t addr, uint64_t size, uint32_t tries, uint6
                              BackMode mode)
 {
     const bool quick = mode & BACK_HEAL, critical = mode & BACK_CRITICAL;
-    const u64 start = armGetSystemTick(), deadline = start + 19200 * (quick ? 3 : 55);
+    const u64 start = armGetSystemTick();
+    const u64 deadline = start + 19200 * (quick ? 3 : critical ? 120 : 55);
     uint32_t rc = 0, calls = 0, passes = 0, waits = 0, first = 0;
     O2nGbAttempt a = {0}, last = {0};
     uint64_t cpu = 0, gpu = 0;
@@ -6132,12 +6134,16 @@ static uint32_t gpu_commit_as(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint
             }
         }
         /* Back only the requested block, keeping the fault reserve.
-           Bound polling to nine 5 ms waits. */
-        uint32_t tries = buffer || (mode & BACK_PRESENT) ? 1 : mode & BACK_HEAL ? 2 : 10;
+           Give critical render targets a longer window so supervisor packing
+           can finish before falling back to a placeholder. */
+        uint32_t tries = buffer || (mode & BACK_PRESENT) ? 1
+                         : mode & BACK_HEAL              ? 2
+                         : (mode & BACK_CRITICAL)        ? 20
+                                                         : 10;
         uint32_t rc = gb_back_wait(addr, size, tries, gb, mode);
         if (rc && !(mode & BACK_HEAL)) {
             if (rc == O2N_COMMIT_RC_LIMIT) {
-                pool_lifecycle_snapshot("map 0x10801");
+                pool_lifecycle_snapshot_once_frame("map 0x10801");
             }
             O2N_ERR("NVN: memory pool %u: mapping 0x%lx bytes it gave back again failed: 0x%x; "
                     "what uses them is not drawn",
@@ -6405,7 +6411,7 @@ static uint32_t gpu_commit_as(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint
     }
     if (rc) {
         if (rc == O2N_COMMIT_RC_LIMIT) {
-            pool_lifecycle_snapshot("map 0x10801");
+            pool_lifecycle_snapshot_once_frame("map 0x10801");
         }
         O2N_ERR("NVN: memory pool %u: mapping 0x%lx bytes of lazy memory failed: 0x%x", slot,
                 (unsigned long)size, rc);
@@ -8492,6 +8498,20 @@ static void pool_lifecycle_snapshot(const char *event)
     }
 }
 
+static void pool_lifecycle_snapshot_once_frame(const char *event)
+{
+    static uint32_t last_frame = UINT32_MAX;
+    uint32_t frame = pool_frame();
+    if (last_frame != frame) {
+        pool_lifecycle_snapshot(event);
+        last_frame = frame;
+    } else if (g_gpu_pools_on) {
+        for (unsigned i = 0; i < O2N_ARRAY_SIZE(g_cold_pools); i++) {
+            __atomic_store_n(&g_cold_pools[i].candidate, 0, __ATOMIC_RELEASE);
+        }
+    }
+}
+
 static NvnPoolHost *pool_lifecycle_texture(const NvnTexHost *t)
 {
     if (!g_lifecycle_live || !t || !t->ok || !t->pool) {
@@ -8665,6 +8685,15 @@ static void pending_append(PendingImage *p)
     p->next = NULL;
     *g_degraded_tail = p;
     g_degraded_tail = &p->next;
+}
+
+static void pending_prepend(PendingImage *p)
+{
+    p->next = g_degraded;
+    g_degraded = p;
+    if (!p->next) {
+        g_degraded_tail = &p->next;
+    }
 }
 
 static O2nRtBudget g_heal_budget;
@@ -10345,7 +10374,11 @@ static uint32_t tex_init(NvnCall *c)
         if (p) {
             p->plan = plan;
             p->retry = (O2nRtHeal){slot, h->gen, h->pool, ph->serial, pool_frame(), 0, critical};
-            pending_append(p);
+            if (critical) {
+                pending_prepend(p);
+            } else {
+                pending_append(p);
+            }
             o2n_nvn_degraded(slot, h->pool, true);
             g_heal_stats.created++;
         } else {
@@ -10444,7 +10477,7 @@ static void heal_image(NvnQueueHost *q, uint32_t slot, bool bind, uint64_t avail
 
 static void heal_present(uint32_t frame)
 {
-    if (!g_degraded || (frame & 3)) {
+    if (!g_degraded || (!g_degraded->retry.critical && (frame & 3))) {
         return;
     }
     u64 used, total;

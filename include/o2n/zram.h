@@ -425,13 +425,20 @@ typedef struct {
 } O2nZram;
 
 /* Only published unmaps can fund growth below the normal fault reserve.
-   Leave at least one whole chunk free. The spare itself is immediately
-   releasable if a fault needs more. */
+   Leave at least one whole chunk free. When RAM holds zero slabs and the
+   SD card swap is active with room, allow one bootstrap slab above a 2 MiB
+   floor so a prior trim cannot deadlock compressible stores below 16 MiB.
+   The spare itself is immediately releasable if a fault needs more. */
 static inline bool o2n_zram_slab_fits(const O2nZram *z, uint64_t available)
 {
-    return o2n_gb_phys_fits(available, O2N_ZRAM_SLAB) ||
-           (z->freed_chunks > O2N_ZRAM_SLAB / O2N_GB_CHUNK &&
-            available >= O2N_GB_CHUNK + O2N_ZRAM_SLAB);
+    if (o2n_gb_phys_fits(available, O2N_ZRAM_SLAB) ||
+        (z->freed_chunks > O2N_ZRAM_SLAB / O2N_GB_CHUNK &&
+         available >= O2N_GB_CHUNK + O2N_ZRAM_SLAB)) {
+        return true;
+    }
+    return !z->slabs && z->card && !z->card->disabled &&
+           z->card->log.taken < z->card->log.nslots &&
+           available >= (2ull << 20) + O2N_ZRAM_SLAB;
 }
 
 /* Physical owner required. Faults may consume the card floor. Release
