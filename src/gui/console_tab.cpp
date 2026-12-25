@@ -68,11 +68,20 @@ void saveAndCheck()
 
 // The file to install and the way it goes, while the app runs.
 std::string g_nsp;
-bool g_nspLan = false;
+int g_nspWay = 0; // 0: usb, 1: mtp (DBI), 2: lan
 // What a result shown is for: a result for another file or way is not.
 std::string g_sent;
 
-std::string nspWay() { return g_nspLan ? "lan" : "usb"; }
+std::string nspWay()
+{
+    if (g_nspWay == 1) {
+        return "mtp";
+    }
+    if (g_nspWay == 2) {
+        return "lan";
+    }
+    return "usb";
+}
 
 // Its title is being built just now, over it.
 bool building(const std::string& nsp)
@@ -237,14 +246,23 @@ class ConsoleTab : public brls::Box
                 }
             });
         nspList->addView((new ListRow(o2n::ui::tr("gui/release/file")))->fill(nsp.box));
-        nspOver = new Segmented({ "USB", o2n::ui::tr("gui/release/lan") }, g_nspLan, [this](int i) {
-            g_nspLan = i == 1;
+        nspHasMtp = protocolMinor() == 0 || protocolMinor() >= 29;
+        if (!nspHasMtp && g_nspWay == 1) {
+            g_nspWay = 0;
+        }
+        std::vector<std::string> nspLabels =
+            nspHasMtp ? std::vector<std::string>{ "USB", o2n::ui::tr("gui/release/mtp_dbi"),
+                                                  o2n::ui::tr("gui/release/lan") }
+                      : std::vector<std::string>{ "USB", o2n::ui::tr("gui/release/lan") };
+        int nspSel = nspHasMtp ? g_nspWay : (g_nspWay == 2 ? 1 : 0);
+        nspOver    = new Segmented(nspLabels, nspSel, [this](int i) {
+            g_nspWay = nspHasMtp ? i : (i == 1 ? 2 : 0);
             fill();
         });
         nspList->addView((new ListRow(o2n::ui::tr("gui/release/install_over")))->add(nspOver));
         nspResult = new ListRow(" ");
         nspStart  = button(o2n::ui::tr("gui/release/install"), Kind::Secondary, [] {
-            if (!g_nspLan && wantsDriver(FILE_INSTALL, "file")) {
+            if (nspWay() == "usb" && wantsDriver(FILE_INSTALL, "file")) {
                 installDriver(FILE_INSTALL, "file");
                 return;
             }
@@ -287,6 +305,7 @@ class ConsoleTab : public brls::Box
     Text* nspTitle; // any NSP file into the console
     List* nspList;
     PathField nsp;
+    bool nspHasMtp = false;
     Segmented* nspOver;
     ListRow* nspResult;
     Button* nspStart;
@@ -422,31 +441,39 @@ class ConsoleTab : public brls::Box
         bool known = protocolMinor() >= 28;
         showIf(nspTitle, known);
         showIf(nspList, known);
-        const Task& t      = task(fileInstallKey(nspWay()));
+        const std::string way = nspWay();
+        bool isUsb         = way == "usb";
+        bool isMtp         = way == "mtp";
+        bool isLan         = way == "lan";
+        const Task& t      = task(fileInstallKey(way));
         const Task& driver = task(driverKey(FILE_INSTALL, "file"));
         bool on            = !installingFile().empty();
-        bool wants         = !g_nspLan && wantsDriver(FILE_INSTALL, "file");
-        bool allowed       = !g_nspLan && !wants && driver.ran && driver.ok && driver.finished > t.finished;
-        bool ours          = t.ran && g_sent == g_nsp + "\n" + nspWay();
+        bool wants         = isUsb && wantsDriver(FILE_INSTALL, "file");
+        bool allowed       = isUsb && !wants && driver.ran && driver.ok && driver.finished > t.finished;
+        bool ours          = t.ran && g_sent == g_nsp + "\n" + way;
         bool made          = building(g_nsp);
         nsp.field->setText(g_nsp);
         nsp.field->setEnabled(!on);
         enable(nsp.browse, !on);
-        nspOver->setChosen(g_nspLan);
+        nspOver->setChosen(nspHasMtp ? g_nspWay : (isLan ? 1 : 0));
         nspOver->setEnabled(!on);
         nspList->setProgress(on, progressFraction(t));
 
-        std::string lacks = settings().repo.empty()       ? o2n::ui::tr("gui/release/finish_setup_first")
-                            : g_nsp.empty()               ? o2n::ui::tr("gui/release/choose_the_file")
-                            : g_nspLan && !hasAddress() ? o2n::ui::tr("gui/release/enter_the_address")
-                                                          : "";
+        std::string lacks = settings().repo.empty()    ? o2n::ui::tr("gui/release/finish_setup_first")
+                            : g_nsp.empty()            ? o2n::ui::tr("gui/release/choose_the_file")
+                            : isLan && !hasAddress()   ? o2n::ui::tr("gui/release/enter_the_address")
+                                                       : "";
         auto say = [this](uint32_t glyph, NVGcolor c, const std::string& title,
                           const std::string& note, NVGcolor nc = color::text2()) {
             nspResult->setMark(glyph, c);
             nspResult->title->setText(title);
             nspResult->setNote(note, nc);
         };
-        const std::string how = o2n::ui::tr("gui/release/on_the_console_open_ounce2nx_system_install_a_title");
+        const std::string how =
+            isMtp ? o2n::ui::tr("gui/release/on_the_console_open_dbi_run_mtp_responder")
+            : isUsb && nspHasMtp
+                ? o2n::ui::tr("gui/release/on_the_console_open_install_a_title_or_dbi_mtp")
+                : o2n::ui::tr("gui/release/on_the_console_open_ounce2nx_system_install_a_title");
         const json::Value& r  = t.result;
         if (on) {
             say(glyph::BUSY, color::accent(), o2n::ui::tr("gui/release/installing"), progressText(t));

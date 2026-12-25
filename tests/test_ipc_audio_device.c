@@ -343,7 +343,7 @@ static void check_dsp_pool(uint32_t revision, uint32_t output_revision, uint32_t
 }
 
 #define MIB (1u << 20)
-static _Alignas(4096) uint8_t guest[32 * MIB], compact[8 * MIB];
+static _Alignas(4096) uint8_t guest[48 * MIB], compact[12 * MIB];
 static unsigned allocated, released, direct;
 static Message staged_msg;
 static O2nIpcCall staged_call;
@@ -490,7 +490,7 @@ static void check_stage(uint32_t rev, unsigned shift)
         if (i == 1) {
             first = addr;
         }
-        if (i == 3) {
+        if (i == 4) {
             /* The older 1 KiB replacement abuts the first 3 MiB
                slice. First-fit coalesces the two holes on eviction. */
             assert(addr == replacement && addr + 1024 == first);
@@ -505,13 +505,22 @@ static void check_stage(uint32_t rev, unsigned shift)
     assert(direct == 1 && o2n_rd64(loop) == (uintptr_t)guest + 128);
     assert(o2n_rd64(update_in + 0x70) == (uintptr_t)guest && o2n_rd32(update_in + 0x80) == 4);
     stage_reply(0, 5, 0);
-    assert(!o2n_rd32(update_out + 0x50));
+    assert(!o2n_rd32(update_out + 0x50) && allocated > released);
+
+    /* Once the full pool is acknowledged, the next normal update retires the
+       compact slot and frees its memory while keeping the guest slot attached. */
+    stage_send();
+    assert(o2n_rd32(update_in + 0x60) == 2 && o2n_rd32(update_in + 0x80) == 5);
+    stage_reply(3, 0, 0);
+    assert(!o2n_rd32(update_out + 0x40) && allocated == released);
+    stage_send();
+    assert(!o2n_rd64(update_in + 0x50) && !o2n_rd64(update_in + 0x58) &&
+           o2n_rd32(update_in + 0x60) == 3 && o2n_rd32(update_in + 0x80) == 5);
+    stage_reply(0, 0, 0);
+
     o2n_wr32(update_in + 0x60, 2);
     stage_send();
     assert(o2n_rd32(update_in + 0x80) == 2);
-    stage_reply(3, 0, 0);
-    assert(!o2n_rd32(update_out + 0x40) && allocated > released);
-    stage_send();
     stage_reply(0, 3, 0);
     assert(o2n_rd32(update_out + 0x40) == 3 && allocated == released);
 

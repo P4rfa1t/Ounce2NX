@@ -25,10 +25,15 @@ static unsigned payload_bytes(const O2nZramPage *p)
 
 /* Only override the incompressible cooldown. Other heat and ownership
    checks still apply. The legacy scatter slots cannot hold a full chunk. */
+static bool raw_capable(const O2nZramCard *c)
+{
+    return c && c->raw_pressure && !c->disabled && c->slot_bytes == CHUNK &&
+           c->log.taken < c->log.nslots;
+}
+
 static unsigned raw_slot(const O2nZramCard *c)
 {
-    if (c && c->raw_pressure && !c->disabled && c->slot_bytes == CHUNK &&
-        c->log.taken < c->log.nslots) {
+    if (raw_capable(c)) {
         unsigned free = O2N_CARD_BATCH, pending = 0;
         for (unsigned i = 0; i < O2N_CARD_BATCH; i++) {
             if (c->raw_id[i]) {
@@ -1520,6 +1525,13 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
             p->tag = (uint16_t)before;
             z->chunks++;
         } else if (bytes <= 0) {
+            if (raw_capable(z->card)) {
+                /* The raw staging batch is temporarily full while the SD
+                   writer flushes. Keep the chunk eligible for the next pass
+                   without applying incompressible reject cooldowns. */
+                return ops->protect(a, CHUNK, true) ? O2N_RECLAIM_RESTORE_FAILED
+                                                    : O2N_RECLAIM_NOT_ZERO;
+            }
             unsigned tier = (p->flags & TIER) >> 3;
             z->skips++;
             z->repeats += tier != 0;

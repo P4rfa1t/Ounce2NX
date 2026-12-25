@@ -327,10 +327,11 @@ std::vector<std::string> copyKeys(const std::string& folder)
 
 // A packed title installed from this computer straight into the console, open
 // at Ounce2NX's Install a title or at another installer (engine protocol
-// 1.18, install): over USB, over the network.
+// 1.18, install; 1.29, mtp): over USB, MTP (DBI), or the network.
 std::vector<std::string> installKeys(const std::string& folder)
 {
-    return { "install:" + folder + ":usb", "install:" + folder + ":lan" };
+    return { "install:" + folder + ":usb", "install:" + folder + ":mtp",
+             "install:" + folder + ":lan" };
 }
 
 bool installing(const std::string& folder)
@@ -391,7 +392,7 @@ std::string dumpBuildKey(const std::string& folder)
 std::vector<std::string> dumpSendKeys(const std::string& folder)
 {
     return { "push:" + folder + ":module-dump", "install:" + folder + ":usb:dump",
-             "install:" + folder + ":lan:dump" };
+             "install:" + folder + ":mtp:dump", "install:" + folder + ":lan:dump" };
 }
 
 // Copies the module dump NSP and the game's files to the card.
@@ -1146,6 +1147,7 @@ struct StepView
     std::string partsFor;
     Button* all = nullptr; // Copy everything
     Button* usb = nullptr;
+    Button* mtp = nullptr; // also on the modules step's second line
     Button* lan = nullptr; // also on the modules step's second line
     ListRow* sendsRow = nullptr; // the install: the update alone, or the full title too
     Segmented* sends  = nullptr;
@@ -2210,6 +2212,12 @@ class GamesTab : public brls::Box
                     copyFroms()[folder] = "copy";
                     installTitle(folder, "lan");
                 });
+                if (protocolMinor() >= 29) {
+                    s.mtp = addAction(s, o2n::ui::tr("gui/release/install_over_mtp"), [this, folder] {
+                        copyFroms()[folder] = "copy";
+                        installTitle(folder, "mtp");
+                    });
+                }
                 s.usb = addAction(s, o2n::ui::tr("gui/release/install_over_usb"), [this, folder] {
                     if (wantsDriver(folder, "copy")) {
                         installDriver(folder, "copy");
@@ -2406,6 +2414,18 @@ class GamesTab : public brls::Box
         });
         s.lines[1].row->add(s.lan);
         showIf(s.lan, false);
+        if (protocolMinor() >= 29) {
+            s.mtp = button(o2n::ui::tr("gui/release/install_over_mtp"), Kind::Secondary, [folder] {
+                if (dumpNsp(task("state:" + folder).result)) {
+                    installDump(folder, "mtp");
+                    return;
+                }
+                copyFroms()[folder] = "modules";
+                installTitle(folder, "mtp");
+            });
+            s.lines[1].row->add(s.mtp);
+            showIf(s.mtp, false);
+        }
         for (int i : { 0, 1, 3 }) {
             ListLine& l = s.lines[i];
             l.stop      = button(o2n::ui::tr("gui/setup/stop"), Kind::Danger, stopFor(s.stopKey, folder));
@@ -2991,7 +3011,9 @@ class GamesTab : public brls::Box
             // FAT32 holds no file of 4 GiB or more.
             n.detail = o2n::ui::tr("gui/release/too_large_for_the_sd_card_4_gib_install") + nsp + o2n::ui::tr("gui/release/from_this_computer");
         } else if (installs) {
-            n.detail = o2n::ui::tr("gui/release/on_the_console_open_ounce2nx_system_install_a_title");
+            n.detail = protocolMinor() >= 29
+                           ? o2n::ui::tr("gui/release/on_the_console_open_install_a_title_or_dbi_mtp")
+                           : o2n::ui::tr("gui/release/on_the_console_open_ounce2nx_system_install_a_title");
         }
         if (card && !n.busy && !n.blocked) {
             n.waits = o2n::ui::tr("gui/release/the_console_is_busy");
@@ -3031,11 +3053,17 @@ class GamesTab : public brls::Box
             bool driver = wantsDriver(open, s.id);
             s.usb->setLabel(driver ? driverWords().install : o2n::ui::tr("gui/release/install_over_usb"));
             enable(s.usb, canCopy && !card);
+            if (s.mtp) {
+                enable(s.mtp, canCopy && !card);
+            }
             enable(s.lan, canCopy && !card);
             s.lan->tip = hasAddress() ? "" : o2n::ui::tr("gui/release/needs_the_console_s_address");
             n.primary = n.isNow && !n.done && canCopy ? s.usb : nullptr;
         } else {
             n.hide = { s.usb, s.lan };
+            if (s.mtp) {
+                n.hide.insert(s.mtp);
+            }
             n.hide.insert(!copy.known ? s.main : copy.any ? nullptr : s.all);
             n.primary = !n.isNow || n.done || n.blocked ? nullptr : copy.known ? s.main : s.all;
         }
@@ -3324,6 +3352,10 @@ class GamesTab : public brls::Box
         showIf(c.button, shown);
         showIf(s.lan, installs && shown);
         enable(s.lan, ready && !card && !busy);
+        if (s.mtp) {
+            showIf(s.mtp, installs && shown);
+            enable(s.mtp, ready && !card && !busy);
+        }
         s.lan->tip = hasAddress() ? "" : o2n::ui::tr("gui/release/needs_the_console_s_address");
         // The fetch reads the SD card: the console connection. A title
         // with the game's files installs without it, so it is said here.

@@ -1,8 +1,46 @@
 # Ounce2NX development handoff
 
-Release and integration status for `v0.1.7-r1` as of 2026-12-25. Read
+Release and integration status for `v0.1.7.1-r2` as of 2026-12-25. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
+
+## December 25 v0.1.7.1-r2 release
+
+- **Raw SD swap spill optimization** (`include/o2n/zram.h`,
+  `src/common/zram_pool.c`): expanded `O2N_CARD_BATCH` from 8 to 16
+  (1 MiB), raised `o2n_card_raw_pressure` to 128 MiB free, and stopped
+  penalizing incompressible chunks with `skips`/`repeats`/cooldown when
+  only the raw staging batch is temporarily full.
+- **Audio staging optimization** (`src/runtime/ipc.c`): expanded
+  `AUD_STAGE_SIZE` from 8 MiB to 12 MiB and added safe `AUD_DETACH` +
+  immediate `g_stage_free` retirement of the compact staging buffer after
+  a direct fallback `full_ack`.
+- **Fire Emblem `spcf:perf2` indoor lighting fix**
+  (`games/fire-emblem-fortune-s-weave/prepare_shaders.py`,
+  `patches/21-shadow-filter.ini`): switched the 24 secondary deferred
+  lighting shaders under `spcf:perf2` from `global_lighting` to
+  probe-preserving `local_specular(clean(centered_deferred(text)), key)`
+  so indoor rooms retain local probes and lights instead of falling back
+  to outdoor sky IBL.
+- **DBI MTP direct NSP install** (`src/mtp/main.cpp`,
+  `scripts/o2n_nspinstall.py`, `tools/engine/o2n_engine.py`, `src/gui/`):
+  added `Install over MTP (DBI)` with progress reporting and skipped
+  probing virtual install storages for `/switch`.
+- **Release CI** (`.github/workflows/release.yml`): restricted `macos` to
+  explicit `workflow_dispatch` runs so tag releases do not wait on Apple
+  Silicon runners.
+- Verified on Switch 1 hardware (runtime build `6f86f72c56db61d1`): Fire
+  Emblem ran 4,467 frames with 0 crashes/errors, `incompressible skips`
+  dropped from 19,967 to 20, `raw_spilled = 505`, `12 MiB` audio stage
+  held `4,780 KiB` active with `fallbacks = 0` (`503,753` hits), and the
+  previously overbright indoor cutscene room rendered at normal exposure
+  under `spcf:perf2`.
+- Host & repo checks passed: C11 tests (`zram_card`, `zram_pool`,
+  `ipc_audio_device`, `reclaim`, `oom_reserve`, `lzram_restore`,
+  `gb_lazy_phys`), Python tests (`test_fe_rebuild`, `test_fe_shadow_presets`,
+  `test_shbuild_swaps`, `test_mtp_install`), `check-i18n.py` (583/583
+  settings, 753/753 gui), `release-notes.sh v0.1.7.1-r2`, `make
+  check-public`, and Docker `o2n-game.nso` + runtime license map check.
 
 ## December 25 v0.1.7-r1 release
 

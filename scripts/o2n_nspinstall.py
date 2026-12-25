@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Installs a title (an NSP) from this computer straight into the console,
-over USB or the local network: nothing is copied to the SD card first. On
-the console Ounce2NX is open at System, Install a title (include/o2n/
-nsp_link.h), or Awoo Installer or Tinfoil at its Install over USB or LAN.
-DBI and Goldleaf speak other protocols.
+over USB, MTP (DBI) or the local network: nothing is copied to the SD card
+first. On the console Ounce2NX is open at System, Install a title
+(include/o2n/nsp_link.h), Awoo Installer or Tinfoil at its Install over USB
+or LAN, or DBI at Run MTP responder (SD Card install).
 
 usage: o2n_nspinstall.py usb <nsp>
+       o2n_nspinstall.py mtp <nsp>
        o2n_nspinstall.py lan <nsp> --console <ip> [--port N] [--host <pc ip>]
 
 USB (Tinfoil's USB protocol): the console in the installer's USB screen is
@@ -54,11 +55,14 @@ an install: it shows on the console whether it worked.
 import argparse
 import ctypes
 import ctypes.util
+import json
 import os
 import random
 import re
+import shutil
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -95,6 +99,13 @@ USB_BY_HAND = ("echo '%s' | sudo tee /etc/udev/rules.d/70-ounce2nx.rules && "
 
 # What the progress says.
 SENDING, CHECKING = "Sending", "Checking files on the console"
+INSTALLING = "Installing on the console"
+
+MTP_FIX = "On the console, open DBI and choose Run MTP responder, then connect the cable."
+USB_OR_MTP_FIX = ("On the console, open Ounce2NX, System, Install a title "
+                  "(or DBI, Run MTP responder), and connect the cable.")
+MTP_PAUSE = 2.0
+OP_SEND_OBJECT_PROP_LIST = 0x9808
 
 
 class InstallError(Exception):
@@ -281,18 +292,36 @@ def usb_reply(size):
             struct.pack("<Q", size), bytes(12)]
 
 
-def install_usb(path, progress=None, log=None, cancel=None, transport=None):
+def install_usb(path, progress=None, log=None, cancel=None, transport=None,
+                mtp_fallback=False, helper=None, repo=None):
     """Serves the NSP at `path` (or a list of them, in their order) to the
     installer over USB until it says it is done (cmdId 0) or `cancel` (a
-    threading.Event) is set. progress(done, total, text); log(text).
-    transport: a UsbTransport (default: the console through libusb). Returns
-    a Result; raises InstallError."""
+    threading.Event) is set. When `mtp_fallback` is true and no 057e:3000
+    USB installer is found, falls back to DBI's MTP SD Card install storage.
+    progress(done, total, text); log(text). transport: a UsbTransport
+    (default: the console through libusb). Returns a Result; raises
+    InstallError."""
     titles, size = _titles(path)
     results = 0
     cancel = cancel or threading.Event()
     rep = Reporter(size, progress, log)
     rep.status("Looking for the console")
-    t = transport if transport is not None else open_usb()
+    try:
+        t = transport if transport is not None else open_usb()
+    except InstallError as e:
+        if transport is None and mtp_fallback and e.code in ("no_device", "usb_missing"):
+            try:
+                return install_mtp(path, progress=progress, log=log, cancel=cancel,
+                                   helper=helper, repo=repo,
+                                   fallback_note="No USB installer (057e:3000) found; "
+                                                 "falling back to DBI MTP install.")
+            except InstallError as me:
+                if me.code in ("no_device", "no_mtp_install"):
+                    if e.code == "no_device":
+                        raise InstallError(e.code, e.text, USB_OR_MTP_FIX)
+                    raise e
+                raise
+        raise
     skipped, f = False, None
     try:
         rep.status("Waiting for the console")
@@ -982,15 +1011,406 @@ def install_lan(path, console, port=None, host=None, progress=None, log=None, ca
         thread.join(5)
 
 
+# --- MTP (DBI) --------------------------------------------------------------
+
+def mtp_install_rank(name):
+    """Priority rank for an MTP storage that installs NSPs to the SD card
+    (lower is preferred), or None if it is not an SD Card install storage."""
+    low = (name or "").strip().lower()
+    if not re.search(r"\binstall\b", low) or re.search(r"\bnand\b", low):
+        return None
+    if re.search(r"\b(micro)?sd\b", low) or "sd card" in low or "microsd" in low:
+        return 0
+    if low.startswith("5:") or low.endswith("install"):
+        return 1
+    return None
+
+
+def pick_mtp_install_storage(storages):
+    """Selects DBI's SD Card install storage from a list of storage dicts."""
+    if not storages:
+        raise InstallError("no_device", "No console found over MTP.", MTP_FIX)
+    ranked = {}
+    for s in storages:
+        rank = mtp_install_rank(s.get("storage_name", ""))
+        if rank is not None:
+            ranked.setdefault(rank, []).append(s)
+    if not ranked:
+        raise InstallError("no_mtp_install",
+                           "No MTP SD Card install storage found on the console.", MTP_FIX)
+    matches = ranked[min(ranked)]
+    if len(matches) > 1:
+        raise InstallError("mtp_ambiguous",
+                           "Multiple MTP install storages found; disconnect the other "
+                           "console and try again.", MTP_FIX)
+    return matches[0]
+
+
+def _win_mtp_helper(repo=None):
+    root = repo or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(root, "external", "bin", "o2n-mtp.exe")
+
+
+def _win_subproc_kwargs():
+    if sys.platform in ("win32", "cygwin"):
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
+def _win_helper_version(helper):
+    try:
+        r = subprocess.run([helper, "--version"], capture_output=True, encoding="utf-8",
+                           errors="replace", stdin=subprocess.DEVNULL, timeout=10,
+                           **_win_subproc_kwargs())
+    except (OSError, subprocess.SubprocessError):
+        return 1
+    m = re.search(r"\bo2n-mtp\s+(\d+)\b", r.stdout or "")
+    return int(m.group(1)) if m else 1
+
+
+def _win_helper_storages(helper):
+    try:
+        r = subprocess.run([helper, "storages"], capture_output=True, encoding="utf-8",
+                           errors="replace", stdin=subprocess.DEVNULL, timeout=30,
+                           **_win_subproc_kwargs())
+    except subprocess.TimeoutExpired:
+        raise InstallError("mtp_error", "Timed out waiting for MTP storages.", MTP_FIX)
+    except OSError as e:
+        raise InstallError("mtp_error", "Windows MTP helper could not start (%s)." % e, MTP_FIX)
+    if r.returncode == 5:
+        raise InstallError("no_device", "No console found over MTP.", MTP_FIX)
+    if r.returncode == 4:
+        raise InstallError("mtp_busy",
+                           "Another program uses the console's USB connection.",
+                           "Close File Explorer windows that show the console, then try again.")
+    if r.returncode != 0:
+        detail = (r.stderr or "").strip() or "exit %d" % r.returncode
+        raise InstallError("mtp_error", "MTP device check failed (%s)." % detail, MTP_FIX)
+    rows = []
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+            if isinstance(row, dict):
+                rows.append(row)
+        except ValueError as e:
+            raise InstallError("mtp_error", "Invalid MTP helper response (%s)." % e, MTP_FIX)
+    return rows
+
+
+def _install_mtp_win_helper(helper, titles, size, rep, cancel, fallback_note=None):
+    rows = _win_helper_storages(helper)
+    selected = pick_mtp_install_storage(rows)
+    if fallback_note:
+        rep.log(fallback_note)
+    has_progress = _win_helper_version(helper) >= 2
+    dev_name = selected.get("device_name") or selected.get("device_id") or "console"
+    store_name = selected.get("storage_name") or selected.get("storage_id")
+    rep.log("Found %s (%s) over MTP." % (dev_name, store_name))
+    for idx, (name, (file_path, file_size, before)) in enumerate(titles.items()):
+        if cancel.is_set():
+            return Result("mtp", "cancel", rep.sent, size)
+        if idx > 0:
+            if cancel.wait(MTP_PAUSE):
+                return Result("mtp", "cancel", rep.sent, size)
+        rep.status(SENDING)
+        rep.log("Sending %s to %s over MTP..." % (name, store_name))
+        cmd = [helper, "put", selected["device_id"], selected["storage_id"], name, file_path]
+        if has_progress:
+            cmd.append("--progress")
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                    errors="replace", **_win_subproc_kwargs())
+        except OSError as e:
+            raise InstallError("mtp_error", "Windows MTP helper could not start (%s)." % e,
+                               MTP_FIX)
+        finished = threading.Event()
+
+        def watch_cancel():
+            while not finished.is_set():
+                if cancel.wait(0.15):
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                    return
+
+        watcher = threading.Thread(target=watch_cancel, daemon=True)
+        watcher.start()
+        prev_done = 0
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    done = int(msg.get("done") or 0)
+                    done = max(0, min(done, file_size))
+                    if done > prev_done:
+                        rep.served(before + prev_done, done - prev_done)
+                        prev_done = done
+                    if msg.get("phase") == "commit":
+                        rep.status(INSTALLING)
+            err = proc.stderr.read().strip() if proc.stderr is not None else ""
+            rc = proc.wait()
+        finally:
+            finished.set()
+            watcher.join(2)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+        if cancel.is_set():
+            return Result("mtp", "cancel", rep.sent, size)
+        if rc != 0:
+            if rc == 4:
+                raise InstallError("mtp_busy",
+                                   "Another program uses the console's USB connection.",
+                                   "Close File Explorer windows that show the console, then try again.")
+            if rc == 5:
+                raise InstallError("no_device", "The console left the USB connection.", MTP_FIX)
+            raise InstallError("mtp_error",
+                               "MTP install failed (%s)." % (err or "exit %d" % rc), MTP_FIX)
+        if prev_done < file_size:
+            rep.served(before + prev_done, file_size - prev_done)
+        rep.log("Installed %s over MTP." % name)
+    return Result("mtp", "exit", rep.sent, size)
+
+
+def _session_commands(session, mtp):
+    try:
+        d = session.run("its description", mtp.OP_DEVICE_INFO)[0]
+        return set(mtp.get_array(d, 8 + 1 + 2 * d[8] + 2, "H"))
+    except Exception:
+        return set()
+
+
+def _install_mtp_session(titles, size, rep, cancel, session=None, fallback_note=None):
+    import o2n_card as oc
+    import o2n_mtp as mtp
+
+    owned_session = session is None
+    if owned_session:
+        try:
+            if sys.platform in ("win32", "cygwin"):
+                import o2n_wpd
+                session = o2n_wpd.open_session()
+            else:
+                transport = open_usb(pid=mtp.MTP_PID, says=mtp.SAYS)
+                session = mtp.Session(transport)
+        except oc.CardError as e:
+            text = str(e)
+            code = "no_device" if "No console found" in text else "mtp_error"
+            raise InstallError(code, text, MTP_FIX)
+        except InstallError as e:
+            if e.code == "no_device":
+                raise InstallError("no_device", "No console found over MTP.", MTP_FIX)
+            raise
+    try:
+        storages = []
+        try:
+            raw_ids = mtp.get_array(session.run("its storages", mtp.OP_STORAGES)[0], 0, "I")
+            for sid in raw_ids:
+                try:
+                    sname = mtp.get_string(session.run("a storage", mtp.OP_STORAGE_INFO, sid)[0], 26)
+                except mtp.Refused:
+                    continue
+                storages.append({"device_id": "mtp", "device_name": "console",
+                                 "storage_id": sid, "storage_name": sname})
+        except oc.CardError as e:
+            raise InstallError("mtp_error", str(e), MTP_FIX)
+        selected = pick_mtp_install_storage(storages)
+        if fallback_note:
+            rep.log(fallback_note)
+        sid = selected["storage_id"]
+        store_name = selected["storage_name"]
+        rep.log("Found %s over MTP." % store_name)
+        cmds = _session_commands(session, mtp)
+        for idx, (name, (file_path, file_size, before)) in enumerate(titles.items()):
+            if cancel.is_set():
+                return Result("mtp", "cancel", rep.sent, size)
+            if idx > 0 and cancel.wait(MTP_PAUSE):
+                return Result("mtp", "cancel", rep.sent, size)
+            rep.status(SENDING)
+            rep.log("Sending %s to %s over MTP..." % (name, store_name))
+            try:
+                if file_size >= mtp.UNKNOWN and OP_SEND_OBJECT_PROP_LIST in cmds:
+                    proplist = (struct.pack("<IIHH", 1, 0, mtp.PROP_NAME, 0xFFFF) +
+                                mtp.put_string(name))
+                    session.run("writing %s" % name, OP_SEND_OBJECT_PROP_LIST,
+                                sid, mtp.ROOT_HANDLE, mtp.FMT_FILE,
+                                file_size & 0xFFFFFFFF, file_size >> 32, data=proplist)
+                else:
+                    info = (struct.pack("<IHHI", sid, mtp.FMT_FILE, 0,
+                                        min(file_size, mtp.UNKNOWN)) +
+                            bytes(26) + struct.pack("<IHII", mtp.ROOT_HANDLE, 0, 0, 0) +
+                            mtp.put_string(name) + bytes(3))
+                    session.run("writing %s" % name, mtp.OP_SEND_INFO,
+                                sid, mtp.ROOT_HANDLE, data=info)
+                with open(file_path, "rb") as f:
+                    sent = 0
+
+                    def source(n):
+                        nonlocal sent
+                        if cancel.is_set():
+                            raise _Cancelled()
+                        chunk = f.read(n)
+                        if len(chunk) != n:
+                            raise InstallError("io", "%s ended early." % file_path)
+                        rep.served(before + sent, len(chunk))
+                        sent += len(chunk)
+                        if sent >= file_size:
+                            rep.status(INSTALLING)
+                        return chunk
+
+                    session.run("writing %s" % name, mtp.OP_SEND, source=source, size=file_size)
+            except _Cancelled:
+                session.dead = True
+                return Result("mtp", "cancel", rep.sent, size)
+            except oc.CardError as e:
+                raise InstallError("mtp_error", str(e), MTP_FIX)
+            rep.log("Installed %s over MTP." % name)
+        return Result("mtp", "exit", rep.sent, size)
+    finally:
+        if owned_session:
+            session.close()
+
+
+def _install_mtp_gio(titles, size, rep, cancel, fallback_note=None):
+    r = subprocess.run(["gio", "mount", "-li"], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        raise InstallError("no_device", "No console found over MTP.", MTP_FIX)
+    for root in {line.split("activation_root=", 1)[1].strip()
+                 for line in r.stdout.splitlines() if "activation_root=mtp://" in line}:
+        subprocess.run(["gio", "mount", root], capture_output=True, stdin=subprocess.DEVNULL)
+    r = subprocess.run(["gio", "mount", "-l"], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    mounts = [line.split("->", 1)[1].strip() for line in r.stdout.splitlines()
+              if line.strip().startswith("Mount(") and "mtp://" in line]
+    storages = []
+    for mount in mounts:
+        lr = subprocess.run(["gio", "list", mount], capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL)
+        if lr.returncode != 0:
+            continue
+        for entry in lr.stdout.splitlines():
+            entry = entry.strip()
+            if entry:
+                storages.append({"device_id": mount, "device_name": mount,
+                                 "storage_id": mount.rstrip("/") + "/" + urllib.parse.quote(entry),
+                                 "storage_name": entry})
+    selected = pick_mtp_install_storage(storages)
+    if fallback_note:
+        rep.log(fallback_note)
+    store_name = selected["storage_name"]
+    rep.log("Found %s over MTP." % store_name)
+    for idx, (name, (file_path, file_size, before)) in enumerate(titles.items()):
+        if cancel.is_set():
+            return Result("mtp", "cancel", rep.sent, size)
+        if idx > 0 and cancel.wait(MTP_PAUSE):
+            return Result("mtp", "cancel", rep.sent, size)
+        rep.status(SENDING)
+        rep.log("Sending %s to %s over MTP..." % (name, store_name))
+        dest = selected["storage_id"].rstrip("/") + "/" + urllib.parse.quote(name)
+        proc = subprocess.Popen(["gio", "copy", "--progress", file_path, dest],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, text=True, errors="replace")
+        finished = threading.Event()
+
+        def watch_cancel():
+            while not finished.is_set():
+                if cancel.wait(0.15):
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                    return
+
+        watcher = threading.Thread(target=watch_cancel, daemon=True)
+        watcher.start()
+        prev_done = 0
+        try:
+            if proc.stdout is not None:
+                buf = ""
+                while True:
+                    ch = proc.stdout.read(256)
+                    if not ch:
+                        break
+                    buf += ch
+                    for m in re.finditer(r"Transferred\s+(\d+)\s+out\s+of\s+(\d+)", buf):
+                        done = min(int(m.group(1)), file_size)
+                        if done > prev_done:
+                            rep.served(before + prev_done, done - prev_done)
+                            prev_done = done
+                    if "\r" in buf or "\n" in buf:
+                        buf = buf.rsplit("\r", 1)[-1].rsplit("\n", 1)[-1]
+            err = proc.stderr.read().strip() if proc.stderr is not None else ""
+            rc = proc.wait()
+        finally:
+            finished.set()
+            watcher.join(2)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+        if cancel.is_set():
+            return Result("mtp", "cancel", rep.sent, size)
+        if rc != 0:
+            raise InstallError("mtp_error",
+                               "MTP install failed (%s)." % (err or "exit %d" % rc), MTP_FIX)
+        if prev_done < file_size:
+            rep.served(before + prev_done, file_size - prev_done)
+        rep.log("Installed %s over MTP." % name)
+    return Result("mtp", "exit", rep.sent, size)
+
+
+def install_mtp(path, progress=None, log=None, cancel=None, *, helper=None, repo=None,
+                session=None, fallback_note=None):
+    """Installs the NSP at `path` (or a list of them, in their order) into
+    DBI's MTP SD Card install storage. Returns a Result; raises InstallError."""
+    titles, size = _titles(path)
+    cancel = cancel or threading.Event()
+    rep = Reporter(size, progress, log)
+    rep.status("Looking for the console")
+    if session is not None:
+        return _install_mtp_session(titles, size, rep, cancel, session=session,
+                                    fallback_note=fallback_note)
+    if sys.platform in ("win32", "cygwin"):
+        exe = helper or _win_mtp_helper(repo)
+        if exe and os.path.isfile(exe):
+            return _install_mtp_win_helper(exe, titles, size, rep, cancel,
+                                           fallback_note=fallback_note)
+        return _install_mtp_session(titles, size, rep, cancel, fallback_note=fallback_note)
+    if sys.platform.startswith("linux") and shutil.which("gio"):
+        return _install_mtp_gio(titles, size, rep, cancel, fallback_note=fallback_note)
+    return _install_mtp_session(titles, size, rep, cancel, fallback_note=fallback_note)
+
+
 # --- command line -----------------------------------------------------------
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="o2n_nspinstall.py",
-                                 description="Install an NSP into Awoo Installer or Tinfoil "
-                                             "over USB or the network.")
+                                 description="Install an NSP into Ounce2NX, Awoo Installer, "
+                                             "Tinfoil or DBI over USB, MTP or the network.")
     sub = ap.add_subparsers(dest="way", required=True)
-    u = sub.add_parser("usb", help="over USB (the installer's Install over USB)")
+    u = sub.add_parser("usb", help="over USB (Ounce2NX/Awoo/Tinfoil, or DBI MTP fallback)")
     u.add_argument("nsp")
+    u.add_argument("--no-mtp-fallback", action="store_true",
+                   help="do not fall back to DBI MTP when no 057e:3000 device is found")
+    m = sub.add_parser("mtp", help="over MTP (DBI's Run MTP responder, SD Card install)")
+    m.add_argument("nsp")
     n = sub.add_parser("lan", help="over the network (the installer's Install over LAN)")
     n.add_argument("nsp")
     n.add_argument("--console", required=True, help="the console's address")
@@ -1013,7 +1433,10 @@ def main(argv=None):
         print("\n" + text, file=sys.stderr, flush=True)
     try:
         if a.way == "usb":
-            res = install_usb(a.nsp, progress, log, cancel)
+            res = install_usb(a.nsp, progress, log, cancel,
+                              mtp_fallback=not a.no_mtp_fallback)
+        elif a.way == "mtp":
+            res = install_mtp(a.nsp, progress, log, cancel)
         else:
             res = install_lan(a.nsp, a.console, a.port, a.host, progress, log, cancel)
     except InstallError as e:

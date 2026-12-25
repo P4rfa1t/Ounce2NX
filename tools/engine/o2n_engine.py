@@ -92,28 +92,29 @@ Commands:
                               The dump's parts a copy takes (code, romfs,
                               DLC) are checked against the profile's record
                               first, as for build-nsp
-  install <folder> usb|lan [module-dump | full]
+  install <folder> usb|mtp|lan [module-dump | full]
                               install a packed game's title (packed, built
                               and up to date; its update alone when the
                               console got this build of the title before,
                               full: both anyway) straight into the console,
-                              open at Install a title in the settings app (or
+                              open at Install a title in the settings app,
                               at Install over USB or Install over LAN in Awoo
-                              Installer or Tinfoil)
-                              (scripts/o2n_nspinstall.py): nothing goes to
-                              the SD card, so a title of 4 GiB or more can
-                              go too. lan sends to the console's address
-                              (O2N_FTP_HOST, as for FTP copies). A USB
-                              install that the installer says worked (its
-                              exit), or a LAN one after which it said it
+                              Installer or Tinfoil, or at Run MTP responder
+                              in DBI (scripts/o2n_nspinstall.py): nothing goes
+                              to the SD card, so a title of 4 GiB or more can
+                              go too. usb automatically falls back to DBI MTP
+                              when no 057e:3000 USB installer is found. lan
+                              sends to the console's address (O2N_FTP_HOST,
+                              as for FTP copies). A USB or MTP install that
+                              completed, or a LAN one after which it said it
                               is done (its DROP) having read every byte,
                               is recorded as the title's copy ("installed":
-                              usb or lan); neither proves the install: the
-                              installer shows on the console whether it
+                              usb, mtp or lan); neither proves the install:
+                              the installer shows on the console whether it
                               worked. module-dump: the module dump NSP
                               instead (the modules step's dump_nsp records
                               it; the copy parts do not change)
-  install-file <file.nsp> usb|lan
+  install-file <file.nsp> usb|mtp|lan
                               install any NSP in the same way: one from
                               another computer needs nothing beside it. The
                               title of a game here is recorded as with
@@ -283,7 +284,7 @@ import tempfile
 import threading
 import time
 
-PROTOCOL = "1.28"
+PROTOCOL = "1.29"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OWN_REPO = os.path.dirname(os.path.dirname(HERE))
 SCRIPTS = os.path.join(OWN_REPO, "scripts")
@@ -5122,13 +5123,13 @@ def open_card(via):
     if (via or "").strip() == NO_FOLDER:
         raise Failure("no_card", "No SD card folder is chosen", fix_for("console_folder"))
     try:
-        return sd, oc.open_card(via)
+        return sd, oc.open_card(via, repo=REPO)
     except oc.CardError as e:
         # What helps depends on the way: FTP, USB or a card folder.
         way = (via or "ftp").strip()
         raise Failure("no_card", redact(str(e)), e.fix or
                       fix_for("console" if way == "ftp" else
-                              "console_usb" if way == "usb" else "console_folder"))
+                              "console_usb" if way in ("usb", "mtp") else "console_folder"))
 
 
 def card_failure(sd, card, e):
@@ -6231,7 +6232,7 @@ def cmd_push_settings(_args, via):
 # title or at Awoo Installer or Tinfoil (scripts/o2n_nspinstall.py), over USB
 # or the network, not through the SD card: no room taken there, and no FAT32 limit.
 
-INSTALL_WAYS = ("usb", "lan")
+INSTALL_WAYS = ("usb", "mtp", "lan")
 
 
 class InstallProgress:
@@ -6322,12 +6323,13 @@ def cmd_install(args):
             forget_build(folder)
         raise
     recorded = went(res)
+    used = res.way if res.way in INSTALL_WAYS else way
     if recorded and dump:
-        record_module_dump(folder, info, way, dump_stamp)
+        record_module_dump(folder, info, used, dump_stamp)
     elif recorded:
-        write_copied(folder, now, ("title",), {"title": dict(title, installed=way)})
+        write_copied(folder, now, ("title",), {"title": dict(title, installed=used)})
         forget_module_dump(folder)
-    return dict(sent_result(res, way), game=folder, recorded=recorded, module_dump=dump,
+    return dict(sent_result(res, used), game=folder, recorded=recorded, module_dump=dump,
                 first_title=recorded and not isinstance(old, dict),
                 # The home menu keeps the old icon until its cache is emptied.
                 icon_changed=recorded and isinstance(old, dict) and old.get("icon") != icon)
@@ -6364,7 +6366,11 @@ def send_nsps(nsps, way, host):
         emit("log", level="info", text=redact(text))
     try:
         if way == "usb":
-            res = ni.install_usb(nsps, progress=InstallProgress(), log=log, cancel=cancel)
+            res = ni.install_usb(nsps, progress=InstallProgress(), log=log, cancel=cancel,
+                                 mtp_fallback=True, repo=REPO)
+        elif way == "mtp":
+            res = ni.install_mtp(nsps, progress=InstallProgress(), log=log, cancel=cancel,
+                                 repo=REPO)
         else:
             res = ni.install_lan(nsps, host, progress=InstallProgress(), log=log, cancel=cancel)
     except ni.InstallError as e:
@@ -6446,15 +6452,16 @@ def cmd_install_file(args):
     own, stamp = title_of(path), file_stamp(path)
     res = send_nsps([path], way, host)
     recorded = bool(own) and went(res)
+    used = res.way if res.way in INSTALL_WAYS else way
     if recorded:
         info, nsp = own
         if nsp == module_dump_path(info):
-            record_module_dump(info["folder"], info, way, stamp)
+            record_module_dump(info["folder"], info, used, stamp)
         else:
             write_copied(info["folder"], {"title": stamp}, ("title",),
-                         {"title": dict(title_sent(info, nsp), installed=way)})
+                         {"title": dict(title_sent(info, nsp), installed=used)})
             forget_module_dump(info["folder"])
-    return dict(sent_result(res, way), file=path, game=own[0]["folder"] if own else None,
+    return dict(sent_result(res, used), file=path, game=own[0]["folder"] if own else None,
                 recorded=recorded)
 
 

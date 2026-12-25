@@ -2,6 +2,44 @@
 
 What each release fixes, adds, improves or removes.
 
+## 0.1.7.1-r2
+
+Build your games and their shader packs again if upgrading from `0.1.6.x`.
+
+### New
+
+- Desktop app & MTP helper: added direct NSP installation over DBI's MTP
+  responder (`Install over MTP (DBI)`) with live progress reporting in
+  `o2n-mtp`, `scripts/o2n_nspinstall.py`, `tools/engine/o2n_engine.py`, and
+  the desktop UI (`src/gui/`), plus unit coverage in
+  `tests/test_mtp_install.py`.
+
+### Improved
+
+- Memory / SD swap (`include/o2n/zram.h`, `src/common/zram_pool.c`):
+  doubled `O2N_CARD_BATCH` from 8 to 16 (1 MiB) and raised the raw SD swap
+  spill threshold from 64 MiB to 128 MiB free; incompressible chunks whose
+  staging batch is temporarily full are no longer penalized with skip
+  counters or 60–1800 s cooldowns, eliminating `incompressible skips`
+  avalanches under sustained pressure in Fire Emblem: Fortune's Weave and
+  Persona 3 Reload.
+- Audio staging (`src/runtime/ipc.c`): expanded `AUD_STAGE_SIZE` from 8 MiB
+  to 12 MiB so Fire Emblem's Pool 3 stays in compact staging with zero
+  direct fallbacks; if a direct fallback does occur, the runtime now safely
+  detaches the compact staging slot via `AUD_DETACH` after `full_ack` and
+  immediately returns the 12 MiB buffer via `g_stage_free`.
+- CI release workflow (`.github/workflows/release.yml`): restricted the
+  `macos` job to manual `workflow_dispatch` runs so tag releases publish
+  without waiting on Apple Silicon runners.
+
+### Fixed
+
+- Fire Emblem: Fortune's Weave (`games/fire-emblem-fortune-s-weave/`):
+  fixed overbright blown-out indoor rooms under `spcf:perf2` by updating
+  the 24 secondary deferred lighting shaders in `prepare_shaders.py` and
+  `patches/21-shadow-filter.ini` to preserve indoor reflection probes and
+  local lights instead of falling back to global sky IBL.
+
 ## 0.1.7.1-r1
 
 Build your games and their shader packs again if upgrading from `0.1.6.x`.

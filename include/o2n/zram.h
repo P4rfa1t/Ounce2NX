@@ -259,7 +259,7 @@ static inline bool o2n_zero_cooling(O2nZeroHeat *h, uint32_t chunk, uint16_t now
 #define O2N_CARD_LOG_SLOTS ((1024u << 20) / O2N_CARDLOG_SLOT)
 #define O2N_CARD_DEMANDS 8u
 #define O2N_CARD_STAGES (O2N_CARD_DEMANDS + 1u)
-#define O2N_CARD_BATCH 8u
+#define O2N_CARD_BATCH 16u
 
 typedef enum {
     O2N_CARD_LAYOUT_SCATTER = 0,
@@ -325,7 +325,7 @@ static inline bool o2n_card_payload_valid(uint32_t bytes, uint32_t slot_bytes)
 
 static inline bool o2n_card_raw_pressure(uint64_t left, bool urgent)
 {
-    return urgent || left < (64ull << 20);
+    return urgent || left < (128ull << 20);
 }
 
 /* The link index covers the entire alias, including uncommitted chunks.

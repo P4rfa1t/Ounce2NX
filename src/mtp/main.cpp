@@ -150,6 +150,19 @@ bool same_name(const std::wstring& a, const std::wstring& b)
     return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 
+bool skip_switch_probe(std::wstring_view name)
+{
+    // Virtual DBI storages such as "4: Installed games", "5: SD Card install"
+    // and "6: NAND install" never hold /switch and can be slow or write-only.
+    std::string lower = utf8(name);
+    for (char& c : lower) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return lower.find("install") != std::string::npos;
+}
+
 void validate_name(const std::wstring& name)
 {
     if (name.empty() || name == L"." || name == L".." ||
@@ -385,8 +398,17 @@ public:
                 throw Error("invalid WPD storage ID");
             }
             auto store = storage(value.value.pwszVal);
-            auto sw = child(store, L"switch");
-            auto root = sw && sw->dir ? child(*sw, L"ounce2nx") : std::nullopt;
+            std::optional<Object> sw;
+            std::optional<Object> root;
+            if (!skip_switch_probe(store.name)) {
+                try {
+                    sw = child(store, L"switch");
+                    root = sw && sw->dir ? child(*sw, L"ounce2nx") : std::nullopt;
+                } catch (const Error&) {
+                    sw = std::nullopt;
+                    root = std::nullopt;
+                }
+            }
             rows.push_back("{\"device_id\":" + json(id) + ",\"device_name\":" + json(friendly) +
                            ",\"storage_id\":" + json(store.id) + ",\"storage_name\":" +
                            json(store.name) + ",\"has_switch\":" + boolean(sw && sw->dir) +
@@ -466,7 +488,7 @@ public:
 
     void get(const Object& object, const wchar_t* path);
     void put(const Object& parent, const std::wstring& name, const wchar_t* path,
-             ULONGLONG offset, std::optional<ULONGLONG> length);
+             ULONGLONG offset, std::optional<ULONGLONG> length, bool progress = false);
 };
 
 struct File {
@@ -534,7 +556,7 @@ void Device::get(const Object& object, const wchar_t* path)
 }
 
 void Device::put(const Object& parent, const std::wstring& name, const wchar_t* path,
-                 ULONGLONG offset, std::optional<ULONGLONG> length)
+                 ULONGLONG offset, std::optional<ULONGLONG> length, bool progress)
 {
     File file(path, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING);
     LARGE_INTEGER size{};
@@ -544,6 +566,9 @@ void Device::put(const Object& parent, const std::wstring& name, const wchar_t* 
         throw Error("upload range exceeds local file size");
     }
     ULONGLONG left = length.value_or(end - offset);
+    const ULONGLONG total = left;
+    ULONGLONG sent = 0;
+    ULONGLONG last_tick = 0;
     LARGE_INTEGER start{};
     start.QuadPart = static_cast<LONGLONG>(offset);
     check_win32(SetFilePointerEx(file.handle, start, nullptr, FILE_BEGIN), "seek local file");
@@ -559,7 +584,16 @@ void Device::put(const Object& parent, const std::wstring& name, const wchar_t* 
     DWORD hint = 0;
     check(content->CreateObjectWithPropertiesAndData(props.get(), stream.out(), &hint, nullptr),
           "open WPD upload stream");
+    auto emit_progress = [&](const char* phase, ULONGLONG done) {
+        if (!progress) {
+            return;
+        }
+        std::cout << "{\"phase\":\"" << phase << "\",\"done\":" << done
+                  << ",\"total\":" << total << "}\n";
+        std::cout.flush();
+    };
     try {
+        emit_progress("send", 0);
         if (left) {
             auto buffer = transfer_buffer(hint);
             while (left) {
@@ -578,12 +612,22 @@ void Device::put(const Object& parent, const std::wstring& name, const wchar_t* 
                         throw Error("WPD upload stream stopped accepting data");
                     }
                     done += wrote;
+                    sent += wrote;
+                    if (progress) {
+                        ULONGLONG now = GetTickCount64();
+                        if (now - last_tick >= 200 || sent >= total) {
+                            last_tick = now;
+                            emit_progress("send", sent);
+                        }
+                    }
                 }
                 left -= got;
             }
         }
+        emit_progress("commit", total);
         // Commit also creates a zero-byte object, with no Write call.
         check(stream->Commit(STGC_DEFAULT), "commit WPD upload");
+        emit_progress("done", total);
     } catch (...) {
         stream->Revert();
         throw;
@@ -653,7 +697,7 @@ void run(int argc, wchar_t** argv)
 {
     const std::wstring_view cmd = argc > 1 ? argv[1] : L"";
     if (argc == 2 && cmd == L"--version") {
-        std::cout << "o2n-mtp 1\n";
+        std::cout << "o2n-mtp 2\n";
         return;
     }
     if (argc == 2 && cmd == L"storages") {
@@ -663,15 +707,21 @@ void run(int argc, wchar_t** argv)
     }
     ULONGLONG offset = 0;
     std::optional<ULONGLONG> length;
-    if (cmd == L"put" && argc >= 6 && argc <= 10 && argc % 2 == 0) {
+    bool progress = false;
+    if (cmd == L"put" && argc >= 6) {
         bool has_offset = false;
-        for (int i = 6; i < argc; i += 2) {
+        for (int i = 6; i < argc;) {
             std::wstring_view option = argv[i];
-            if (option == L"--offset" && !has_offset) {
+            if (option == L"--offset" && !has_offset && i + 1 < argc) {
                 offset = number(argv[i + 1]);
                 has_offset = true;
-            } else if (option == L"--length" && !length) {
+                i += 2;
+            } else if (option == L"--length" && !length && i + 1 < argc) {
                 length = number(argv[i + 1]);
+                i += 2;
+            } else if (option == L"--progress" && !progress) {
+                progress = true;
+                i += 1;
             } else {
                 throw Error("unexpected put option: " + utf8(option));
             }
@@ -702,7 +752,7 @@ void run(int argc, wchar_t** argv)
             throw Error("MTP parent folder not found", not_found);
         }
         if (cmd == L"put") {
-            device.put(*parent, name, argv[5], offset, length);
+            device.put(*parent, name, argv[5], offset, length, progress);
         } else {
             auto object = device.child(*parent, name);
             if (!object) {

@@ -1,3 +1,3 @@
 #pragma once
 
-#define O2N_VERSION "0.1.7.1-r1"
+#define O2N_VERSION "0.1.7.1-r2"

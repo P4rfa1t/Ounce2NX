@@ -557,32 +557,33 @@ static void normal_card_read(void)
 
 static void spill_pressure(void)
 {
+    enum { SPILL_N = O2N_CARD_BATCH + 1, SPARES0 = SPILL_N / 5, FREED0 = SPILL_N % 5 };
     static O2nZramCard card;
     static O2nCardLink links[N];
-    o2n_zram_card_init(&z, &card, links, 1);
+    o2n_zram_card_init(&z, &card, links, 2);
     pattern(17, 0);
-    for (unsigned i = 0; i < 11; i++) {
+    for (unsigned i = 0; i < SPILL_N; i++) {
         save(i);
     }
-    assert(z.spares == 2 && z.freed_chunks == 1);
+    assert(z.spares == SPARES0 && z.freed_chunks == FREED0);
     assert(o2n_zram_card_begin(&z, now, true, O2N_CARD_BATCH));
     assert(card.write_count == O2N_CARD_BATCH);
     finish_spill(&card);
-    assert(z.freed_chunks == 1 && z.spares == 2);
+    assert(z.freed_chunks == FREED0 && z.spares == 2);
     assert(o2n_zram_card_begin(&z, now, true, O2N_CARD_BATCH));
-    assert(card.write_count == 11 - O2N_CARD_BATCH);
+    assert(card.write_count == SPILL_N - O2N_CARD_BATCH);
     finish_spill(&card);
-    assert(z.freed_chunks == 1 && z.spares == 2);
-    assert(!z.payload && mapped == 2 && card.spilled_chunks == 11);
+    assert(z.freed_chunks == FREED0 && z.spares == 2);
+    assert(!z.payload && mapped == 2 && card.spilled_chunks == SPILL_N);
     available = O2N_GB_FAULT_RESERVE;
     ceiling = available + 4 * O2N_ZRAM_SLAB;
     assert(!o2n_zram_slab_fits(&z, available));
-    save(11);
-    assert(z.spares == 1 && mapped == 2 && z.freed_chunks == 2);
+    save(SPILL_N);
+    assert(z.spares == 1 && mapped == 2 && z.freed_chunks == FREED0 + 1);
     assert(o2n_zram_card_begin(&z, now, true, 1));
     finish_spill(&card);
-    assert(!z.payload && card.spilled_chunks == 12 && z.spares == 2);
-    assert(!z.slab_denied && z.freed_chunks == 2);
+    assert(!z.payload && card.spilled_chunks == SPILL_N + 1 && z.spares == 2);
+    assert(!z.slab_denied && z.freed_chunks == FREED0 + 1);
     uint64_t before = available;
     uint64_t reserve = O2N_GB_FAULT_RESERVE;
     assert(!o2n_zram_trim_for_map(&z, reserve + C, C));
@@ -598,7 +599,7 @@ static void spill_pressure(void)
     o2n_zram_trim(&z);
     assert(!mapped && !z.spares && !z.freed_chunks && available == before + 2 * O2N_ZRAM_SLAB);
     ceiling = 0;
-    discard(BASE, 12 * C);
+    discard(BASE, (SPILL_N + 1) * C);
     empty();
 
     save(0);

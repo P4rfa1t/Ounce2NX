@@ -1440,8 +1440,10 @@ static void aud_track_backing(uint32_t handle, uint32_t index, uint64_t base, ui
 /* A renderer can retain DMA addresses across updates. Never resize or
    replace a live attachment. Keep the guest-facing index for the compact
    mapping. If a later update needs the original pool, attach it alongside
-   that mapping in an unused slot and keep both until detached. */
-#define AUD_STAGE_SIZE (8u << 20)
+   that mapping in an unused slot; once the full pool is acknowledged,
+   detach and release the compact mapping while keeping the guest slot
+   appearing attached until the game detaches it. */
+#define AUD_STAGE_SIZE (12u << 20)
 #define AUD_STAGE_ENTRIES 1024u
 #define AUD_DETACH 2u
 
@@ -1454,7 +1456,7 @@ typedef struct {
     uint8_t *data;
     uint64_t base, size, epoch, copies, hits, active;
     uint32_t handle, index, count, spare, patches, fallbacks;
-    bool submitted, full, full_requested, detaching, compact_gone, full_gone;
+    bool submitted, full, full_requested, detaching, compact_retiring, compact_gone, full_gone;
     const char *reason;
     uint32_t failed_bytes, failed_rc, voice, pcm_peak, restores, refusals;
     uint32_t live[2];
@@ -1492,7 +1494,7 @@ static void stage_report(const AudStage *s, const char *event)
              s->pcm_peak, s->restores, s->refusals, s->full);
     O2N_INFO("audio stage: %s h%x pool %u, %u MiB, guest unbacked %llu KiB, "
              "active %llu KiB, copies %llu hits %llu fallbacks %u",
-             event, s->handle, s->index, AUD_STAGE_SIZE >> 20,
+             event, s->handle, s->index, s->data ? (AUD_STAGE_SIZE >> 20) : 0u,
              (unsigned long long)(untouched >> 10), (unsigned long long)(s->active >> 10),
              (unsigned long long)s->copies, (unsigned long long)s->hits, s->fallbacks);
 }
@@ -1501,7 +1503,9 @@ static void stage_release(AudStage *s, const char *event)
 {
     stage_report(s, event);
     __atomic_store_n(&g_stage_owner, 0, __ATOMIC_RELEASE);
-    g_stage_free(s->data);
+    if (s->data) {
+        g_stage_free(s->data);
+    }
     o2n_memset(s, 0, sizeof(*s));
 }
 
@@ -1518,9 +1522,9 @@ static void stage_status(uint32_t close_handle, bool final)
     if (!o2n_spin_trylock(&g_stage_lock)) {
         return;
     }
-    if (g_stage.data && g_stage.handle == close_handle) {
+    if (g_stage.handle && g_stage.handle == close_handle) {
         stage_release(&g_stage, "close");
-    } else if (g_stage.data && !close_handle) {
+    } else if (g_stage.handle && !close_handle) {
         stage_report(&g_stage, final ? "final" : "periodic");
     }
     o2n_spin_unlock(&g_stage_lock);
@@ -1740,7 +1744,7 @@ static bool stage_prepare(AudStage *s, O2nIpcCall *c)
     uint8_t *in = (uint8_t *)(uintptr_t)c->aud_in;
     if (!in || !c->aud_out || !g_readable || !g_writable || !g_commit || !g_uncommitted ||
         c->aud_in_size < AUD_UPDATE_HEADER || !g_readable(c->aud_in, AUD_UPDATE_HEADER)) {
-        return !s->data;
+        return !s->handle;
     }
     uint64_t at = AUD_UPDATE_HEADER + (uint64_t)o2n_rd32(in + 4);
     uint32_t bytes = o2n_rd32(in + 8), total = o2n_rd32(in + 0x3c);
@@ -1749,10 +1753,10 @@ static bool stage_prepare(AudStage *s, O2nIpcCall *c)
     if (bytes % AUD_POOL_BYTES || at + bytes > total || total > c->aud_in_size ||
         out_size > c->aud_out_size || !g_writable(c->aud_in, total) ||
         !g_writable(c->aud_out, out_size)) {
-        return !s->data;
+        return !s->handle;
     }
     uint8_t *pools = in + at;
-    if (!s->data) {
+    if (!s->handle) {
         for (uint32_t i = 0; i < count; i++) {
             uint8_t *p = pools + i * AUD_POOL_BYTES;
             uint64_t base = o2n_rd64(p), len = o2n_rd64(p + 8);
@@ -1780,7 +1784,7 @@ static bool stage_prepare(AudStage *s, O2nIpcCall *c)
             s->epoch = 1;
             break;
         }
-        if (!s->data) {
+        if (!s->handle) {
             return true;
         }
     }
@@ -1796,7 +1800,7 @@ static bool stage_prepare(AudStage *s, O2nIpcCall *c)
         return false;
     }
     s->detaching = state == AUD_DETACH;
-    if ((s->compact_gone || s->full_gone) && !s->detaching) {
+    if ((s->full_gone || (s->compact_gone && !s->full)) && !s->detaching) {
         return false;
     }
     if (s->spare == UINT32_MAX && !stage_voices(s, in, at + bytes, total)) {
@@ -1840,10 +1844,17 @@ static bool stage_prepare(AudStage *s, O2nIpcCall *c)
                         s->full ? AUD_POOL_ATTACHED : AUD_POOL_REQUEST_ATTACH);
         }
     }
-    stage_patch(s, p, (uintptr_t)s->data);
-    stage_patch(s, p + 8, AUD_STAGE_SIZE);
     if (s->compact_gone) {
+        stage_patch(s, p, 0);
+        stage_patch(s, p + 8, 0);
         stage_patch(s, p + 16, AUD_POOL_DETACHED);
+    } else {
+        stage_patch(s, p, (uintptr_t)s->data);
+        stage_patch(s, p + 8, AUD_STAGE_SIZE);
+        if (s->full && !s->detaching) {
+            s->compact_retiring = true;
+            stage_patch(s, p + 16, AUD_DETACH);
+        }
     }
     s->submitted = true;
     if (state == AUD_POOL_REQUEST_ATTACH) {
@@ -1871,10 +1882,10 @@ static void stage_begin(O2nIpcCall *c)
     AudStage *s = &g_stage;
     if (!s->handle || s->handle == c->handle) {
         c->aud_refused = !stage_prepare(s, c);
-        if (c->aud_refused && s->data && !s->refusals++) {
+        if (c->aud_refused && s->handle && !s->refusals++) {
             stage_report(s, "refused");
         }
-        if (s->data) {
+        if (s->handle) {
             c->aud_stage = true;
             return;
         }
@@ -1896,8 +1907,21 @@ static void stage_end(O2nIpcCall *c, bool success)
             total <= c->aud_out_size) {
             uint8_t *p = out + AUD_UPDATE_HEADER + s->index * AUD_POOL_OUT_BYTES;
             uint32_t state = o2n_rd32(p);
-            if (s->detaching && (state == AUD_POOL_DETACHED || state == AUD_POOL_RELEASED)) {
+            if ((s->detaching || s->compact_retiring) &&
+                (state == AUD_POOL_DETACHED || state == AUD_POOL_RELEASED)) {
                 s->compact_gone = true;
+                s->compact_retiring = false;
+                if (!s->detaching) {
+                    /* Mask the internal compact-slot detach so the guest
+                       keeps seeing its pool attached via the spare slot. */
+                    o2n_wr32(p, 0);
+                }
+                if (s->data) {
+                    g_stage_free(s->data);
+                    s->data = NULL;
+                    s->count = 0;
+                    stage_report(s, "compact freed");
+                }
             }
             if (s->spare != UINT32_MAX) {
                 uint8_t *q = out + AUD_UPDATE_HEADER + s->spare * AUD_POOL_OUT_BYTES;
@@ -1949,7 +1973,7 @@ static void aud_pools(const AudUpdate *u, uint64_t addr, uint64_t size)
         if (o2n_rd32(p + off + 16) != AUD_POOL_REQUEST_ATTACH || !len || base + len < base) {
             continue;
         }
-        if (u->c->aud_stage && (base == (uintptr_t)g_stage.data || base == g_stage.base)) {
+        if (u->c->aud_stage && ((g_stage.data && base == (uintptr_t)g_stage.data) || base == g_stage.base)) {
             continue;
         }
         uint64_t before = g_uncommitted ? g_uncommitted(base, len) : 0;

@@ -32,12 +32,16 @@ class RebuildTests(unittest.TestCase):
         rows = mappings()
         self.assertEqual(len(rows), 284)
         self.assertEqual(len({(o, k) for o, k, _ in rows}), len(rows))
-        self.assertEqual(len({v for _, _, v in rows}), 279)
+        self.assertEqual(len({v for _, _, v in rows}), 255)
         covered = set(fe.CENTERED_FORWARD) | set(fe.CENTERED_DEFERRED)
         self.assertEqual(len(covered), 55)
         for mode in ('fast', 'perf2'):
             self.assertEqual(covered, {k for o, k, _ in rows if o == 'spcf:' + mode and
                                        k != 'd3ed7186284839cb' and k not in set(fe.FORWARD) - {'5743b0078253f3ed'}})
+        by_opt = {(o, k): v for o, k, v in rows}
+        for key in fe.CENTERED_DEFERRED:
+            if key != fe.DEFERRED:
+                self.assertEqual(by_opt['spcf:perf2', key], by_opt['spcf:ultra', key])
 
     def test_separate_branches_and_reversed_radius(self):
         sampler = 'sampler2D(uvec2(floatBitsToUint(temp_1), 0u))'

@@ -2057,9 +2057,15 @@ def centered_variants(folder):
             groups = shadow_groups(lines, deferred)
             fast = centered_filter(lines, groups, True, deferred)
             sharp = centered_filter(lines, groups, False, deferred)
-            perf = global_lighting(sharp) if deferred else sharp
             yield 'spcf:fast', key, fast
-            yield 'spcf:perf2', key, performance_two(sharp) if key == DEFERRED else perf
+            if deferred:
+                # Preserve indoor reflection probes and local lights on secondary
+                # deferred shaders instead of folding both lists to global sky IBL.
+                perf = (performance_two(sharp) if key == DEFERRED
+                        else local_specular(clean(centered_deferred(text)), key))
+            else:
+                perf = sharp
+            yield 'spcf:perf2', key, perf
     for key, expected in (('50461cd65da128e6', 'd583ead0d86ec259'), ('1488323d7dc360f7', '25d39c3cd530fa05')):
         text = source(folder, key, expected)
         if text is not None:

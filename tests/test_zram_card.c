@@ -152,33 +152,34 @@ static void prepare_queue(void)
 
 static void pressure_spill(void)
 {
-    static O2nZramPage batch[11];
-    static O2nCardLink queue[11];
+    enum { SLAB0 = O2N_CARD_BATCH + 1, TOTAL = SLAB0 + 2 };
+    static O2nZramPage batch[TOTAL];
+    static O2nCardLink queue[TOTAL];
     memset(&card, 0, sizeof(card));
     memset(batch, 0, sizeof(batch));
-    z = (O2nZram){.arena = (uintptr_t)arena, .pages = batch, .count = 11, .unmap = clear};
-    o2n_zram_card_init(&z, &card, queue, 1);
-    z.chunks = 11;
-    z.payload = 11 * O2N_ZRAM_UNIT;
+    z = (O2nZram){.arena = (uintptr_t)arena, .pages = batch, .count = TOTAL, .unmap = clear};
+    o2n_zram_card_init(&z, &card, queue, 2);
+    z.chunks = TOTAL;
+    z.payload = TOTAL * O2N_ZRAM_UNIT;
     z.slabs = 2 * O2N_ZRAM_SLAB;
     z.mapped[0] = z.mapped[1] = 1;
-    z.used[0] = 9;
+    z.used[0] = SLAB0;
     z.used[1] = 2;
-    z.bitmap[0][0] = 0x1ff;
+    z.bitmap[0][0] = (1ull << SLAB0) - 1;
     z.bitmap[1][0] = 3;
-    card.spill[0] = (O2nCardQueue){1, 11};
+    card.spill[0] = (O2nCardQueue){1, TOTAL};
     for (unsigned i = 0; i < z.count; i++) {
-        batch[i] = (O2nZramPage){.slab = i >= 9, .offset = i < 9 ? i : i - 9,
+        batch[i] = (O2nZramPage){.slab = i >= SLAB0, .offset = i < SLAB0 ? i : i - SLAB0,
                                 .bytes = O2N_ZRAM_UNIT};
         queue[i].prev = i;
         queue[i].next = i + 1 < z.count ? i + 2 : 0;
     }
     assert(o2n_zram_card_begin_mode(&z, 1, true, O2N_CARD_BATCH, true));
-    assert(card.write_count == 2 && card.writes[0].id == 10 && card.writes[1].id == 11);
+    assert(card.write_count == 2 && card.writes[0].id == SLAB0 + 1 && card.writes[1].id == SLAB0 + 2);
     assert(z.mapped[1] && card.spilled_chunks == 0);
     assert(o2n_zram_card_finish(&z, true) == O2N_ZRAM_SLAB);
     assert(!z.mapped[1] && z.mapped[0] && z.spares == 0);
-    assert(card.spilled_chunks == 2 && card.spill[0].last == 9);
+    assert(card.spilled_chunks == 2 && card.spill[0].last == SLAB0);
     memset(&card, 0, sizeof(card));
 }
 
@@ -237,11 +238,11 @@ static void raw_round_trip(void)
     uint64_t a = reset_log_pool();
     memcpy((void *)(uintptr_t)a, original, C);
     o2n_zram_track(&z, a, C);
-    assert(!o2n_card_raw_pressure(64 * MIB, false));
+    assert(!o2n_card_raw_pressure(128 * MIB, false));
     assert(o2n_card_raw_pressure(128 * MIB, true));
     assert(o2n_zram_save(&z, &g, a, 1, &ops) == O2N_RECLAIM_NOT_ZERO);
     assert(z.skips == 1 && !z.chunks && !g.out);
-    card.raw_pressure = o2n_card_raw_pressure(64 * MIB - 1, false);
+    card.raw_pressure = o2n_card_raw_pressure(128 * MIB - 1, false);
     card.log.taken = card.capacity;
     assert(!o2n_zram_eligible(&z, a, 2));
     card.log.taken = 0;
@@ -265,6 +266,23 @@ static void raw_round_trip(void)
     assert(!o2n_zram_back(&z, &g, a, C, back));
     assert(!memcmp((void *)(uintptr_t)a, original, C));
     assert(!card.card_bytes && !card.log.taken && !z.chunks && !g.out);
+
+    /* When raw_pressure is active and only the raw staging batch is full,
+       an incompressible chunk must not be penalized with skips or cooldown. */
+    a = reset_log_pool();
+    memcpy((void *)(uintptr_t)a, original, C);
+    o2n_zram_track(&z, a, C);
+    card.raw_pressure = true;
+    for (unsigned i = 0; i < O2N_CARD_BATCH; i++) {
+        card.raw_id[i] = 4;
+    }
+    assert(o2n_zram_save(&z, &g, a, 2, &ops) == O2N_RECLAIM_NOT_ZERO);
+    assert(!z.skips && !z.repeats && o2n_zram_eligible(&z, a, 2));
+    for (unsigned i = 0; i < O2N_CARD_BATCH; i++) {
+        card.raw_id[i] = 0;
+    }
+    assert(o2n_zram_save(&z, &g, a, 2, &ops) == O2N_RECLAIM_DONE);
+    assert(z.chunks == 1 && pages[0].bytes == UINT16_MAX);
 
     a = reset_log_pool();
     card.raw_pressure = true;
