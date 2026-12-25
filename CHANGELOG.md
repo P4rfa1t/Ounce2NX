@@ -2,6 +2,52 @@
 
 What each release fixes, adds, improves or removes.
 
+## 0.1.7.1-r3
+
+Build your games and their shader packs again if upgrading from `0.1.6.x`.
+
+### Improved
+
+- Memory reclaim, ZRAM bootstrap & critical RT recovery (`include/o2n/reclaim.h`,
+  `include/o2n/zram.h`, `src/runtime/reclaim.c`, `src/runtime/nvn_dk.c`):
+  - Allowed one bootstrap ZRAM slab above a 2 MiB floor when RAM holds zero
+    slabs and SD card swap has room, preventing compressible-store deadlocks
+    below the 16 MiB fault reserve after a full trim.
+  - Shortened the graphics-requested packing interval from 100 ms to 20 ms
+    below 64 MiB free, immediately waking the supervisor while still yielding
+    to active SD demand reads, and trimming ZRAM slabs during emergency reclaim
+    before compaction.
+  - Expanded critical render-target backing retries (20 tries / 120 ms),
+    rate-limited `map 0x10801` lifecycle snapshots to once per frame, and
+    prioritized critical degraded textures at the head of the healing queue
+    with per-frame recovery.
+- Game profiles & configuration defaults (`include/o2n/config.h`,
+  `src/common/config.c`, `src/runtime/boot.c`, `scripts/sdftp.py`):
+  - Added `game.ini` default support for `log_level`, `console_mode`, and
+    `vibration`, and restored `gpu_event_release` and `gpu_mapped_buffers`
+    export in `sdftp.py` (with full tracked-profile regression coverage in
+    `tests/test_runtime_wiring.py`).
+  - Updated default settings and patch presets for Fire Emblem: Fortune's Weave
+    (`960x540`, `texture_size = 256`, `log_level = info`, `frame_generation =
+    performance`, `spcf:perf2`, `audiopool:192`, `aa:fxaa_console`,
+    `up:catmull_rom`) and Persona 3 Reload (`1280x720`, `dynamic = on`,
+    `dynamic_floor = 960x540`, `texture_size = 512`, `vibration = soft`,
+    `log_level = info`, `frame_generation = quality`, `texpool:640`,
+    `dshadow:128`, `aa:fxaa`, `up:catmull_rom`).
+- Desktop app & MTP installer (`src/gui/`, `tools/engine/`, `src/mtp/`):
+  defaulted newly built titles to SD card copy mode (`packed = off`) and fixed
+  Windows DBI MTP commit stalls.
+
+### Fixed
+
+- NVN replay (`src/runtime/nvn_dk.c`): added null GPU buffer-address skip
+  guards to `OP_DRAW_IDX`, `OP_DRAW_INDIRECT`, `OP_DRAW_IDX_INDIRECT`, and
+  `OP_MULTI_DRAW_COUNT` so a transient OOM pool backing failure skips the draw
+  instead of submitting `0x0` and faulting the GPU channel (`PROP 1`).
+- Settings app (`src/settings/game_tab.cpp`): restored the Controller vibration
+  (`手柄振动`) selector in Extras and the `hide_dlc_settings` behavior for
+  profiles that hide DLC toggles (such as Persona 3 Reload).
+
 ## 0.1.7.1-r2
 
 Build your games and their shader packs again if upgrading from `0.1.6.x`.
