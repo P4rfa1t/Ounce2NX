@@ -1319,6 +1319,12 @@ def refuse_wrong_dump(info):
         raise Failure("wrong_update", wrong, "Choose a dump of that update")
 
 
+def refuse_old_pictures(info):
+    if pictures_outdated(info):
+        raise Failure("old_pictures", "An older version made the menu pictures",
+                      "Run Movies and pictures first")
+
+
 # --- Dump records -------------------------------------------------------
 # The profile's dump lines (scripts/o2n_dumprec.py): the number of files,
 # the bytes and one SHA-256 of each part of the dump the profile was made
@@ -1513,6 +1519,8 @@ def update_offer(info, folder):
             names = pg.update_blockers(base[0]["packed"], now) or ["the shader fix pack"]
             # Another version of the game brings all the other changes.
             full = changes_text([n for n in names if n == "the game's version"] or names)
+        elif pictures_outdated(info):
+            full = changes_text(["the menu pictures"])
         # Without its NSP and with nothing changed, the title itself is due.
         can = now is not None and not full and (
             os.path.isfile(nsp_path(info)) or title_change(info, base[0], nsp_path(info)) != "")
@@ -1568,7 +1576,7 @@ def packed_changed(info, held):
     """What a title with the game's files holds that is not as it would be
     built now, as a sentence, or ""."""
     if not isinstance(held, dict):
-        return "Built with the runtime only"
+        return "Built without the game files"
     pg = script("pack_game", "pack-game.py")
     now = pg.packed_record(profile_dir(info["folder"]), repo=REPO, strict=False,
                            network=fg_held(info))
@@ -1610,7 +1618,7 @@ def title_change(info, record, nsp):
         else:
             stale = os.path.isfile(nsp) and os.path.getmtime(nso) > os.path.getmtime(nsp)
         if stale:
-            return "The runtime has changed"
+            return "Ounce2NX has changed"
     icon = info["local"].get("icon", "")
     if record is not None:
         want = title_version(pack_game, info["folder"])
@@ -1631,9 +1639,11 @@ def nsp_state(info, dump_ok, update=False, full=""):
     """(done, detail, waits) of the title step. It is built again when
     something changed since (title_change). An update of it (update_record)
     counts as the title. waits: the steps a title with the game's files needs
-    first (dump, shaders); not said when an update can be made (update).
+    first (dump, shaders, and movies when its menu pictures are to be made
+    again); not said when an update can be made (update).
     detail says what changed, and with update_offer's answer (update, full)
-    whether an update is enough for it."""
+    whether an update is enough for it: not for a title without its .base
+    file, whatever changed."""
     up = update_record(info)
     nsp = update_path(info) if up else nsp_path(info)
     # An update can be made without the title's NSP, by its record.
@@ -1646,6 +1656,8 @@ def nsp_state(info, dump_ok, update=False, full=""):
             waits.append("dump")
         if not (pack and os.path.isfile(pack)):
             waits.append("shaders")
+        if pictures_outdated(info):
+            waits.append("movies")
     done = not again
     if done:
         detail = nsp
@@ -1654,12 +1666,13 @@ def nsp_state(info, dump_ok, update=False, full=""):
             detail += ("\n%s, install it from this computer" % size_text(size))
     elif update and change:
         detail = change + ". Fits a small update"
-    elif full and not waits:
-        detail = full + ". Needs a full build"
+    elif (full or (change and info["packed"])) and not waits:
+        detail = (full or change) + ". Needs a full build"
     else:
         detail = again
     if not done and waits and not update:
-        what = {"dump": "the game files", "shaders": "the shader pack"}
+        what = {"dump": "the game files", "shaders": "the shader pack",
+                "movies": "new menu pictures"}
         detail += "\nNeeds %s first" % \
             " and ".join(what[w] for w in waits)
     return done, detail, waits
@@ -1702,11 +1715,11 @@ def dump_nsp_state(info, dump_ok, folder):
         why = "%s.json is missing" % os.path.basename(path)
     record = record if isinstance(record, dict) else {}
     if built and not why and os.path.isfile(nso) and record.get("runtime") != pg.sha256_of(nso):
-        why = "The runtime has changed"
+        why = "Ounce2NX has changed"
     held = record.get("packed")
     if built and not why:
         if packed and not isinstance(held, dict):
-            why = "Built with the runtime only"
+            why = "Built without the game files"
         elif packed:
             now = pg.packed_record(profile_dir(info["folder"]), repo=REPO, strict=False,
                                    without_shaders=True)
@@ -2061,6 +2074,8 @@ def cmd_build_nsp(args):
     check_titles()
     info = game_info(args[0])
     update, dump = args[1:] == ["update"], args[1:] == ["module-dump"]
+    if info["packed"] and not dump:
+        refuse_old_pictures(info)
     if update:
         # It takes nothing from the dump.
         if not update_offer(info, args[0])[0]["can"]:
@@ -2238,15 +2253,45 @@ def pictures_tool():
                                                           "o2n_pictures.py")
 
 
+# Raised when o2n_pictures.py makes a game's pictures otherwise than before,
+# so that the ones an older app made are made again: for games with a size
+# table (their packs' copies change too since 2), and for the others.
+PICTURES_MADE_TABLE, PICTURES_MADE = 2, 1
+
+
+def pictures_made(info):
+    return PICTURES_MADE_TABLE if info["pictures"]["table"] else PICTURES_MADE
+
+
 def pictures_key(info):
     """What the menu pictures were made of: the dump's RomFS, the profile's
-    patterns and the tool with its modules for single games' files. Kept next
-    to the pack (.json)."""
-    want, tool = info["pictures"], pictures_tool()
-    parts = [tool] + [os.path.join(os.path.dirname(tool), n)
-                      for n in ("o2n_shntex.py", "o2n_g1t.py")]
+    patterns and how the tool made them (pictures_made). Kept next to the
+    pack (.json)."""
+    want = info["pictures"]
     return {"romfs": tree_stamp(dump_paths(info)[1])[:2], "files": want["files"],
-            "table": want["table"], "tool": [file_sum(p) for p in parts]}
+            "table": want["table"], "made": pictures_made(info)}
+
+
+def pictures_record(pack):
+    """The record next to a picture pack: {"key", "pictures"}. One without
+    "made" is of the first version (it has the tool's checksums instead)."""
+    with open(pack + ".json") as f:
+        made = json.load(f)
+    made["key"].pop("tool", None)
+    made["key"].setdefault("made", 1)
+    return made
+
+
+def pictures_outdated(info):
+    """Whether an older version of the tool made the menu pictures chosen,
+    otherwise than this one: a title must not take them. Needs no dump."""
+    pack = os.path.expanduser(info["local"].get("pictures") or "")
+    if not info.get("pictures") or not os.path.isfile(pack):
+        return False
+    try:
+        return pictures_record(pack)["key"]["made"] != pictures_made(info)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def pictures_state(info):
@@ -2263,14 +2308,15 @@ def pictures_state(info):
         return {"status": "no_file",
                 "text": "%s not found. Connect its drive, then refresh" % pack}
     try:
-        with open(pack + ".json") as f:
-            made = json.load(f)
+        made = pictures_record(pack)
+        if pictures_outdated(info):
+            return {"status": "incomplete", "text": "Menu pictures made by an older version"}
         if made["key"] != pictures_key(info):
             return {"status": "incomplete", "text": "Menu pictures made from other game files"}
         return {"status": "complete", "text": "%d menu pictures" % made["pictures"]}
     except FileNotFoundError:
         return {"status": "complete", "text": "Menu pictures ready"}
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {"status": "incomplete", "text": "Menu pictures not made yet"}
 
 
@@ -5202,8 +5248,13 @@ def cmd_push(args, via):
     if args[1] == "game" and not packed and any(
             p["id"] == "movies" and p["status"] == "removed" for p in copy_state(info, folder)):
         todo.append("unmovies")
+    # The menu pictures go with the game data. The rest goes without new
+    # ones, and so does all for a module dump: its game has not run yet.
+    pics = () if args[1] == "module-dump" else ("game", "romfs")
     if any(p in ("game", "code", "romfs", "dlc") for p in todo):
         refuse_wrong_dump(info)
+    if any(p in pics for p in todo):
+        refuse_old_pictures(info)
     checked = push_check(info, todo, anyway, ())
 
     sent = []
@@ -5237,6 +5288,8 @@ def cmd_push(args, via):
         # console): their dump checked too.
         if any(p in ("game", "code", "romfs", "dlc") for p in todo):
             refuse_wrong_dump(info)
+        if any(p in pics for p in todo):
+            refuse_old_pictures(info)
         push_check(info, todo, anyway, checked)
         # The parked versions and DLC change with the copy: until it has
         # ended, Remove offers them whole (a copy stopped half way).
@@ -5452,8 +5505,8 @@ def cmd_install(args):
     dump = args[2:] == ["module-dump"]
     info = game_info(folder)
     if not info["module_dump_packed" if dump else "packed"]:
-        raise Failure("not_packed", "This title holds the runtime only, it is copied, not "
-                                    "installed",
+        raise Failure("not_packed", "This title's game files go to the SD card: it is copied, "
+                                    "not installed",
                       "Copy it, or build it with the game files")
     if dump:
         if not modules_first(info):

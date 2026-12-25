@@ -39,7 +39,9 @@ texture's header (BRTI +0x40 and +0x44), which the game's profile patches into
 the place that makes the texture.
 
 --table names the game's resource size table (RESTBL): its entries for the
-changed files get as much smaller as the files.
+changed files get as much smaller as the files. The game takes a file's memory
+by its entry, wherever it reads the file from, and its packs (SARC archives,
+*.pack.zs) can hold the same file again: that copy changes too.
 
   o2n_pictures.py --files GLOB [--files GLOB]... [--table PATH] [--screen 1280x720]
                   [--units 1920] [--min 256] [--list] ROMFS WORK
@@ -47,6 +49,9 @@ changed files get as much smaller as the files.
 writes WORK/pictures.pack (or --pack). Needs o2n-astc in external/bin
 (scripts/build-astc.sh) or --astc, and Python 3.14, the backports.zstd package
 or the zstd program.
+
+A change of what comes out raises PICTURES_MADE or PICTURES_MADE_TABLE in
+tools/engine/o2n_engine.py: the desktop app then makes older packs again.
 """
 import argparse
 import binascii
@@ -440,6 +445,49 @@ def shrink(args):
         raise Error("%s: %s" % (path, e))
 
 
+# --- the games' packs -------------------------------------------------------------------
+
+
+def find_packs(romfs):
+    """The game's packs."""
+    return sorted(os.path.relpath(os.path.join(folder, n), romfs).replace(os.sep, "/")
+                  for folder, _, files in os.walk(romfs) for n in files if n.endswith(".pack.zs"))
+
+
+def pack_names(args):
+    """The names a pack of the game holds that are among names."""
+    path, romfs, names = args
+    try:
+        with open(os.path.join(romfs, path), "rb") as f:
+            return path, [n for n, _, _ in sarc_files(unpack(f.read())) if n in names]
+    except (Error, struct.error, ValueError, IndexError) as e:
+        raise Error("%s: %s" % (path, e))
+
+
+def pack_again(path, romfs, names, files):
+    """shrink for a pack that holds changed files (main's files; names says
+    under which name each is) again: each gets its new bytes there too."""
+    with open(os.path.join(romfs, path), "rb") as f:
+        raw = f.read()
+    raw, new = unpack(raw), {}
+    held = sarc_files(raw)
+    for i, (n, a, b) in enumerate(held):
+        if n not in names:
+            continue
+        with open(os.path.join(romfs, names[n]), "rb") as f:
+            if unpack(f.read()) != raw[a:b]:
+                raise Error("%s: its %s is not the one outside" % (path, n))
+        new[i] = unpack(files[names[n]][1])
+    out = sarc_put(raw, new)
+    for i, ((n, a, b), (m, c, d)) in enumerate(zip(held, sarc_files(out), strict=True)):
+        if n != m or c % min(a & -a, PAGE) or out[c:d] != new.get(i, raw[a:b]):
+            raise Error("%s: %s is not right in the new pack" % (path, n))
+    z = pack(out)
+    if unpack(z) != out:
+        raise Error("%s: the packed file does not unpack to itself" % path)
+    return z, len(raw), len(out), len(new)
+
+
 # --- CRA archives -----------------------------------------------------------------------
 
 
@@ -748,6 +796,8 @@ def main():
     os.makedirs(o.work, exist_ok=True)
     if not inside and paths and all(p.endswith(".fdata") for p in paths):
         return archives(o, paths)
+    packs = find_packs(o.romfs) if o.table else []
+    total = len(paths) + bool(packs)
     print("o2n_pictures: %d files" % len(paths), flush=True)
     files, places, less, n, was, now, worst = {}, [], {}, 0, 0, 0, []
     with ProcessPoolExecutor(o.jobs) as ex:
@@ -761,7 +811,7 @@ def main():
         else:
             done = ex.map(shrink, [(q, o) for q in paths])
         for i, (path, z, a, b, rows) in enumerate(done):
-            print("[%d/%d] %s: %s" % (i + 1, len(paths), path, "%d pictures, %d -> %d KiB" % (
+            print("[%d/%d] %s: %s" % (i + 1, total, path, "%d pictures, %d -> %d KiB" % (
                 len(rows), a >> 10, b >> 10) if z else "as it is"), flush=True)
             if not z:
                 continue
@@ -777,6 +827,20 @@ def main():
                 for name, old, new, cut, db in rows:
                     print("  %s %dx%d -> %dx%d, %d KiB less, %.1f dB" % (
                         name, *old, *new, cut >> 10, db))
+        if packs:
+            names, again = {q.removesuffix(".zs"): q for q in files}, {}
+            for path, held in ex.map(pack_names, [(q, o.romfs, frozenset(names)) for q in packs],
+                                     chunksize=64):
+                if not held:
+                    continue
+                z, a, b, held = pack_again(path, o.romfs, names, files)
+                again[path] = (os.path.getsize(os.path.join(o.romfs, path)), z)
+                less[path[:-3]] = a - b
+                print("%s: %d of them again, %d -> %d KiB" % (path, held, a >> 10, b >> 10),
+                      flush=True)
+            files.update(again)
+            print("[%d/%d] the game's packs: %d of %d changed" % (
+                total, total, len(again), len(packs)), flush=True)
     if not files and not places:
         raise Error("no picture to shrink")
     if o.table:

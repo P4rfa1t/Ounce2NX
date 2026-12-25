@@ -2333,10 +2333,10 @@ class GamesTab : public brls::Box
         // unset: as the title): the runtime only, the game's files going to
         // the SD card (a later title of the runtime only uses them); or the
         // game's files too, installed from this computer.
-        s.dumpHolds = new Segmented({ "Runtime only", "With game files" }, 0, [folder](int i) {
+        s.dumpHolds = new Segmented({ "On the SD card", "In the title" }, 0, [folder](int i) {
             setLocal(folder, "module_dump_packed", i == 1 ? "on" : "off");
         });
-        s.dumpHoldsRow = stepRow("Contents")->add(s.dumpHolds);
+        s.dumpHoldsRow = stepRow("Game files")->add(s.dumpHolds);
         showIf(s.dumpHoldsRow, false);
         s.list->addView(s.dumpHoldsRow);
         for (int i = 0; i < 4; i++) {
@@ -2461,11 +2461,11 @@ class GamesTab : public brls::Box
             // What the title holds (local.ini packed, protocol 1.17): the
             // runtime alone, the game's files going to the SD card; or the
             // game's files too, one title to install.
-            s.holds = new Segmented({ "Runtime only", "With game files" }, 0, [folder](int i) {
+            s.holds = new Segmented({ "On the SD card", "In the title" }, 0, [folder](int i) {
                 // Written either way: unset is on.
                 setLocal(folder, "packed", i == 1 ? "on" : "off");
             });
-            s.list->addView(stepRow("Contents")->add(s.holds));
+            s.list->addView(stepRow("Game files")->add(s.holds));
         }
         // The HOME menu's picture of it, and what takes it off again.
         s.icon = new brls::Image();
@@ -3128,8 +3128,8 @@ class GamesTab : public brls::Box
         bool building = task("build-app").running;
         // The install reads the title's file (the Console page's too).
         bool sending = installing(open) || isTitleOf(open, installingFile());
-        // A title with the game's files waits for the dump and the shader
-        // pack (the step says so).
+        // A title with the game's files waits for the dump, the shader pack
+        // and menu pictures to make again (the step says so).
         bool waiting = (*n.step)["waits"].size() > 0;
         // So does a copy: Windows does not replace a file that is open.
         bool copying = false;

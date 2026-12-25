@@ -22,11 +22,14 @@
 // code took over are marked by bit 31 of the view mask cleared (no view
 // has that index); the play scene's, set by the controller, keep the bit
 // and are left alone. Only views at least 640 wide: a small 3D view (a UI
-// model) stays as the game draws it. A table the game has not filled yet
-// leaves the settings as they are.
+// model) stays as the game draws it. So does a layer with a picture of its
+// own (its byte +0x1fa): it may be see-through, which the upscaler does not
+// keep (56-view-images.s gives that picture its size). A table the game has
+// not filled yet leaves the settings as they are.
 //
 // Registers at main+0x422d9c: x0 the upscale pass, w3 the view, s9 and s8
-// the view's full width and height; x8, x9, w6, s0, s1 are read after.
+// the view's full width and height, x27 the layer (from the only caller,
+// main+0x422a80); x8, x9, w6, s0, s1 are read after.
 // x10..x14 and s2..s7 are free there (set again before they are read).
 
 //! base = 0x890
@@ -39,6 +42,8 @@
 scene:
     // Entered at cave+0x88c, which put the picture's width into w10.
     ldr     x0, [x0, #688]          // the replaced instruction: the settings
+    ldrb    w11, [x27, #0x1fa]
+    cbnz    w11, back               // a picture of its own: the game's own
     mov     w11, #0x44200000        // 640.0
     fmov    s2, w11
     fcmp    s9, s2

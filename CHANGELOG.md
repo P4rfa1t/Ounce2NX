@@ -2,6 +2,18 @@
 
 What each release fixes, adds, improves or removes.
 
+## 0.1.7.1
+
+Donkey Kong Bananza: make the menu pictures again with this version, then
+build the full title. Its shader pack and movies stay valid.
+
+### Fixed
+
+- Donkey Kong Bananza: the game no longer crashes in the closet and the
+  Status tab.
+- Windows app: no more "Access is denied" error after it was once started as
+  administrator.
+
 ## 0.1.7
 
 Build your games and their shader packs again with this version.

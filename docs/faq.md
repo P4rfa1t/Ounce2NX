@@ -30,13 +30,13 @@ and your PC. A build that stops continues where it stopped.
 ### The screen stays black.
 
 The game has no shader pack. Build it, then build and install the title
-again. For a **Runtime only** title, copy the changes instead.
+again. With the game files on the SD card, copy the changes instead.
 
 ### Why is the title so big?
 
 It holds the whole game: code, data, DLC and shaders. To keep the game's files
-on the SD card instead, set **Contents** in the **Title** step to **Runtime
-only**.
+on the SD card instead, set **Game files** in the **Title** step to **On the
+SD card**.
 
 ### Can I install the title with Awoo, DBI or another installer?
 
@@ -63,8 +63,8 @@ Scaling 3.2.2 or 3.3:
 
 1. In the desktop app, open the game and choose your `Lossless.dll` in the
    **Frame generation** step.
-2. Build and install the title again. For a **Runtime only** title, copy the
-   changes instead.
+2. Build and install the title again. With the game files on the SD card, copy
+   the changes instead.
 
 It is then on. To change it or turn it off, open the game in the **Ounce2NX**
 app on the Switch, then **Graphics**, **Frame generation**.
