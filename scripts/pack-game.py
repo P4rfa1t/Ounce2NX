@@ -753,7 +753,7 @@ PACKED_PARTS = (("version", "the game's version"), ("stamp", "the game's patches
                 ("code", "the game code"), ("romfs", "the game data"), ("dlc", "the DLC"),
                 ("shaders", "the shader pack"), ("movies", "the movie pack"),
                 ("network", "frame generation"),
-                ("settings_app", "the settings app"), ("runtime_version", "the runtime"))
+                ("settings_app", "the settings app"), ("runtime_version", "Ounce2NX"))
 
 
 def sdftp_mod():

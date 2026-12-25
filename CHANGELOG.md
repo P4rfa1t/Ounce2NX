@@ -2,6 +2,49 @@
 
 What each release fixes, adds, improves or removes.
 
+## 0.1.7.1-r1
+
+Build your games and their shader packs again if upgrading from `0.1.6.x`.
+
+### Improved
+
+- Completed Simplified Chinese (`zh-Hans`) localization across all Ounce2NX
+  Settings NRO pages and desktop settings screens (`583/583` keys in sync).
+- Persona 3 Reload: optimized G-buffer foliage/material fragment shaders
+  (`21c9106e641e10e9`, `e6c19d809ec7109b`, `7befb43a6ed4ebdc`) and velocity
+  skinning vertex shader (`44a60258fce4d0b2`) in `prepare_shaders.py` and
+  `patches/40-gbuffer.ini`, lifting Playground performance by 63%+ and
+  improving Monorail pacing on Switch 1.
+
+### Fixed
+
+- Merged upstream `v0.1.7.1` (Donkey Kong Bananza closet/Status tab crash
+  fix and Windows post-admin "Access is denied" fix).
+- Restored 7 fork startup setup calls dropped in `v0.1.7-r1`
+  (`o2n_reclaim_card_setup`, `o2n_reclaim_pack_setup`,
+  `o2n_reclaim_set_reserve_mib`, `o2n_nvn_set_pool_share_kib`,
+  `o2n_nvn_set_tex_bind_convert`, `o2n_nvn_set_push_buffer_rows`, and
+  `o2n_nvn_set_bc5_block_views` in `src/runtime/boot.c`), re-enabling
+  512 MiB SD swap and adaptive memory packing.
+- Rate-limited `mixed pool ... skipping shader code give-back` log lines
+  in `src/runtime/nvn.c` and added `tests/test_runtime_wiring.py` to guard
+  against silent merge wiring drops in CI.
+- Removed a duplicate `bind_ubo()` call before unaligned UBO staging in
+  `src/runtime/nvn_dk.c`, and restored `gpu_target_barrier = smart` support
+  in `scripts/sdftp.py`.
+
+## 0.1.7.1
+
+Donkey Kong Bananza: make the menu pictures again with this version, then
+build the full title. Its shader pack and movies stay valid.
+
+### Fixed
+
+- Donkey Kong Bananza: the game no longer crashes in the closet and the
+  Status tab.
+- Windows app: no more "Access is denied" error after it was once started as
+  administrator.
+
 ## 0.1.7-r1
 
 Build your games and their shader packs again with this version.

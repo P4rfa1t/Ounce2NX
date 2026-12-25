@@ -27,8 +27,6 @@ namespace o2n::ui
 {
 namespace
 {
-const char* const COPY_AGAIN = "Copy everything again with the desktop app";
-
 struct CheckJob
 {
     // Set before the thread starts, read by it.
@@ -190,10 +188,10 @@ std::string details(const O2nFilesProblem& p)
     }
     std::string is = sizeText(p.size), was = sizeText(p.expect);
     if (is == was) {
-        is = plural(p.size, "byte", "bytes");
-        was = plural(p.expect, "byte", "bytes");
+        is = o2n::ui::trf("o2n/release/bytes_count", p.size);
+        was = o2n::ui::trf("o2n/release/bytes_count", p.expect);
     }
-    return is + ", should be " + was;
+    return o2n::ui::trf("o2n/release/size_should_be", is, was);
 }
 
 // A path from the game's folder on one line: folders at its start give way
@@ -222,23 +220,23 @@ class ResultPage : public Pane
         bool cardOnly = j->packed && j->files.empty();
         // Every file could be compared with a list.
         bool all = r.units && r.listed_units == r.units && !r.unlisted;
-        char closed[64] = "";
+        std::string closed;
         if (cardOnly && j->own) {
-            std::snprintf(closed, sizeof(closed), "Couldn't open the installed title (0x%x)",
-                          (unsigned)j->mountRc);
+            char code[24];
+            std::snprintf(code, sizeof(code), "0x%x", (unsigned)j->mountRc);
+            closed = o2n::ui::trf("o2n/release/open_title_failed", code);
         }
-        std::string partly = closed[0]  ? std::string(closed) + ". Only the SD card was checked"
-                             : cardOnly ? o2n::ui::tr("o2n/release/only_the_sd_card_was_checked")
-                             : !all     ? o2n::ui::tr("o2n/release/only_some_files_could_be_checked")
-                                        : "";
+        std::string partly = !closed.empty() ? o2n::ui::trf("o2n/release/card_only_suffix", closed)
+                             : cardOnly      ? o2n::ui::tr("o2n/release/only_the_sd_card_was_checked")
+                             : !all          ? o2n::ui::tr("o2n/release/only_some_files_could_be_checked")
+                                             : "";
         if (!found) {
             addResult(o2n::ui::tr("o2n/release/no_problems_found"), all || cardOnly ? color::good() : color::text(),
-                      closed[0]  ? partly
-                      : cardOnly ? partly + ". For the rest, turn on Start screen and open the "
-                                            "settings there"
-                      : !all     ? partly + ". Copy everything again to check all"
-                                 : plural(r.files_hashed, "file", "files") + " checked, " +
-                                       sizeText(r.bytes_read));
+                      !closed.empty() ? partly
+                      : cardOnly      ? o2n::ui::trf("o2n/release/start_screen_tip", partly)
+                      : !all          ? o2n::ui::trf("o2n/release/copy_all_tip", partly)
+                                      : o2n::ui::trf("o2n/release/files_checked", r.files_hashed,
+                                                     sizeText(r.bytes_read)));
             return;
         }
         // Not damaged as the list has it, so Remove damaged files leaves them,
@@ -253,10 +251,10 @@ class ResultPage : public Pane
                 damaged.push_back(p.path);
             }
         }
-        addResult(plural(found, "problem", "problems") + " found", color::bad(),
+        addResult(o2n::ui::trf("o2n/release/problems_found", found), color::bad(),
                   j->packed ? packedAdvice(inTitle)
                   : damaged.empty()
-                      ? COPY_AGAIN
+                      ? o2n::ui::tr("o2n/release/copy_again")
                       : o2n::ui::tr("o2n/release/remove_the_damaged_files_then_copy_everything_again_wi"));
         bool both = inTitle && inTitle < r.count;
         for (bool title : {true, false}) {
@@ -347,10 +345,10 @@ class ResultPage : public Pane
         // being closed.
         brls::sync([ok, removed, folder = j->folder] {
             brls::Application::popActivity(brls::TransitionAnimation::FADE, [ok, removed, folder] {
-                reloadGame(folder, CATEGORY_FILES, o2n::ui::tr("o2n/release/check_files")); // what is missing now
+                reloadGame(folder, categoryFiles(), o2n::ui::tr("o2n/release/check_files")); // what is missing now
                 if (ok) {
-                    alert(plural(removed, "file", "files") + " removed",
-                          std::string(COPY_AGAIN) + ".");
+                    alert(o2n::ui::trf("o2n/release/files_removed", removed),
+                          o2n::ui::tr("o2n/release/copy_again"));
                 } else {
                     alert(o2n::ui::tr("o2n/release/couldn_t_remove_every_damaged_file"),
                           o2n::ui::tr("o2n/release/check_the_files_again_to_see_what_is_left"));

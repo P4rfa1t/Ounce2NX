@@ -269,12 +269,12 @@ class SettingsPage : public Pane
     }
 };
 
-// Text of a function that writes it into a buffer.
+// Text of a function that writes it into a buffer, translated via the UI layer.
 template <typename F> std::string words(F write)
 {
     char t[256] = "";
     write(t, sizeof(t));
-    return t;
+    return trModel(t);
 }
 
 // --- Graphics ----------------------------------------------------------------
@@ -457,13 +457,15 @@ class OptionsPage : public SettingsPage
     void addOption(const O2nOptionRow* row)
     {
         const O2nGameInfo* gi = m->gi;
-        std::string title = words([&](char* t, size_t n) { o2n_option_row_title(gi, row, t, n); });
+        std::string title = trOpt("group", words([&](char* t, size_t n) {
+            o2n_option_row_title(gi, row, t, n);
+        }));
         Setting s = {[this, gi, row] {
                          Choices v;
                          for (uint32_t c = 0; c < o2n_option_row_choices(row); c++) {
-                             v.push_back(words([&](char* t, size_t n) {
+                             v.push_back(trOpt("label", words([&](char* t, size_t n) {
                                  o2n_option_row_value(gi, &m->cfg, row, (int)c, t, n);
-                             }));
+                             })));
                          }
                          return v;
                      },
@@ -536,7 +538,7 @@ class OptionsPage : public SettingsPage
                     // The page this was asked on goes with the reload:
                     // nothing of it is used afterwards.
                     brls::sync([folder, ok, why] {
-                        reloadGame(folder, CATEGORY_GAME, o2n::ui::tr("o2n/game/game_version"));
+                        reloadGame(folder, categoryGame(), o2n::ui::tr("o2n/game/game_version"));
                         if (!ok) {
                             alert(o2n::ui::tr("o2n/release/couldn_t_switch_the_version"), asSentence(why) + ".");
                         }
@@ -783,10 +785,10 @@ Tabs* gameTabs(int index, bool first)
     auto m = std::make_shared<Model>(index);
     auto tabs = new Tabs();
     tabs->add(o2n::ui::tr("o2n/game/graphics"), [m] { return new GraphicsPage(m); });
-    tabs->add(CATEGORY_GAME, [m] { return new OptionsPage(m); });
+    tabs->add(categoryGame(), [m] { return new OptionsPage(m); });
     tabs->add(o2n::ui::tr("o2n/release/performance"), [m] { return new PerformancePage(m); });
     tabs->add(o2n::ui::tr("o2n/game/extras"), [m] { return new ExtrasPage(m); });
-    tabs->add(CATEGORY_FILES, [m] { return new FilesPage(m); });
+    tabs->add(categoryFiles(), [m] { return new FilesPage(m); });
     tabs->add(o2n::ui::tr("o2n/release/advanced"), [m] { return new AdvancedPage(m); });
     if (first) {
         tabs->separate();

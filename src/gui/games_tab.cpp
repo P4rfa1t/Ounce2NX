@@ -2337,7 +2337,7 @@ class GamesTab : public brls::Box
         s.dumpHolds = new Segmented({ o2n::ui::tr("gui/release/runtime_only"), o2n::ui::tr("gui/release/with_game_files") }, 0, [folder](int i) {
             setLocal(folder, "module_dump_packed", i == 1 ? "on" : "off");
         });
-        s.dumpHoldsRow = stepRow("Contents")->add(s.dumpHolds);
+        s.dumpHoldsRow = stepRow("Game files")->add(s.dumpHolds);
         showIf(s.dumpHoldsRow, false);
         s.list->addView(s.dumpHoldsRow);
         for (int i = 0; i < 4; i++) {
@@ -2466,7 +2466,7 @@ class GamesTab : public brls::Box
                 // Written either way: unset is on.
                 setLocal(folder, "packed", i == 1 ? "on" : "off");
             });
-            s.list->addView(stepRow("Contents")->add(s.holds));
+            s.list->addView(stepRow("Game files")->add(s.holds));
         }
         // The HOME menu's picture of it, and what takes it off again.
         s.icon = new brls::Image();
@@ -3129,8 +3129,8 @@ class GamesTab : public brls::Box
         bool building = task("build-app").running;
         // The install reads the title's file (the Console page's too).
         bool sending = installing(open) || isTitleOf(open, installingFile());
-        // A title with the game's files waits for the dump and the shader
-        // pack (the step says so).
+        // A title with the game's files waits for the dump, the shader pack
+        // and menu pictures to make again (the step says so).
         bool waiting = (*n.step)["waits"].size() > 0;
         // So does a copy: Windows does not replace a file that is open.
         bool copying = false;

@@ -248,6 +248,23 @@ def settle(move, src, dst, waits=(0.1, 0.2, 0.5, 1, 2, 3, 3), nt=os.name == "nt"
     return move(src, dst)
 
 
+def work_folder(prefix, parent, nt=os.name == "nt"):
+    """A new folder in `parent`, where files wait for their move into place.
+    On Windows a file keeps its rights in a move, and tempfile.mkdtemp's are
+    for the folder's owner alone: the administrators, when the app was started
+    as one, and the user's next start could not open what it installed. There
+    it gets the rights of `parent`."""
+    if not nt:
+        return tempfile.mkdtemp(prefix=prefix, dir=parent)
+    while True:
+        path = os.path.join(parent, prefix + os.urandom(6).hex())
+        try:
+            os.mkdir(path)
+            return path
+        except FileExistsError:
+            pass
+
+
 # --- commands -------------------------------------------------------------------
 
 def cmd_repo(args):
@@ -295,7 +312,7 @@ def cmd_source(args):
         raise Failure("exists", "%s exists already." % target,
                       "Choose it as a folder, or delete it first.")
     os.makedirs(parent, exist_ok=True)
-    work = tempfile.mkdtemp(prefix=".o2n-fetch-", dir=parent)
+    work = work_folder(".o2n-fetch-", parent)
     try:
         archive = os.path.join(work, "source.zip")
         size, digest = download("%s/%s/%s/zip/%s" % (codeload_base(), owner, name, sha), archive,
@@ -374,7 +391,7 @@ def cmd_toolkit(args):
     if want not in assets or "SHA256SUMS" not in assets:
         raise Failure("no_toolkit", "Release %s has no %s." % (src["ref"], want),
                       "Build the tools from source (Setup).")
-    work = tempfile.mkdtemp(prefix=".o2n-toolkit-", dir=checkout)
+    work = work_folder(".o2n-toolkit-", checkout)
     try:
         sums_path = os.path.join(work, "SHA256SUMS")
         download(assets["SHA256SUMS"]["browser_download_url"], sums_path, "toolkit", "SHA256SUMS")
@@ -652,7 +669,7 @@ def cmd_bundled(args):
             raise Failure("exists", "%s exists already." % target, "Delete it first.")
     else:
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        work = tempfile.mkdtemp(prefix=".o2n-app-", dir=os.path.dirname(target))
+        work = work_folder(".o2n-app-", os.path.dirname(target))
         try:
             emit("progress", task="source", done=0, total=0, unit="", text="Unpacking the source")
             install_source(source, sha, target, work,
@@ -662,7 +679,7 @@ def cmd_bundled(args):
         finally:
             shutil.rmtree(work, ignore_errors=True)
     if not toolkit_installed(target, sha, p["toolkit_sha256"]):
-        work = tempfile.mkdtemp(prefix=".o2n-toolkit-", dir=target)
+        work = work_folder(".o2n-toolkit-", target)
         try:
             emit("progress", task="toolkit", done=0, total=0, unit="",
                  text="Unpacking the tools")
@@ -703,7 +720,7 @@ def install_python(payload, parent, name):
     if not (os.path.isfile(os.path.join(dest, ".o2n-complete")) and
             os.path.isfile(os.path.join(dest, *exe))):
         os.makedirs(os.path.dirname(dest), exist_ok=True)
-        work = tempfile.mkdtemp(prefix=".o2n-python-", dir=os.path.dirname(dest))
+        work = work_folder(".o2n-python-", os.path.dirname(dest))
         try:
             total = sum(len(files) for _, _, files in os.walk(src))
             done = [0]

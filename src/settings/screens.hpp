@@ -60,12 +60,12 @@ void openRemoveFiles(int index);
 void uninstallGame(int index);
 std::string uninstallTitle(const Game& game);
 
-// The names of what comes back into focus after a change.
-inline const char* const CATEGORY_GAME = "Game";
-inline const char* const CATEGORY_FILES = "Files";
-inline const char* const ROW_INSTALL = "Install a title";
-inline const char* const ROW_TRANSFER = "Transfer files";
-inline const char* const ROW_VERSION = "Game version";
-inline const char* const ROW_CHECK_FILES = "Check files";
-inline const char* const ROW_REMOVE_FILES = "Remove files";
+// Localized names of categories that come back into focus after a change.
+std::string categoryGame();
+std::string categoryFiles();
+
+// Translates portable C model strings (settings_model.c, content.c,
+// nsp_install.c) and game.ini option groups/labels/notes in the UI layer.
+std::string trOpt(const char* kind, std::string_view fallback);
+std::string trModel(std::string_view text);
 }

@@ -2370,6 +2370,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              O2N_GAME_INFO_NAME, gi->stall_dump_bad_line, O2N_PEEK_MAX);
     }
     snprintf(path, sizeof(path), "%s/%s", O2N_GAMES_DIR, game);
+    o2n_nvn_set_pool_share_kib(gi->gpu_pool_share_kib);
+    o2n_nvn_set_tex_bind_convert(gi->tex_bind_convert);
+    o2n_nvn_set_push_buffer_rows(gi->push_buffer_rows);
+    o2n_nvn_set_bc5_block_views(gi->bc5_block_views);
+    o2n_reclaim_set_reserve_mib(gi->memory_reserve_mib);
+    o2n_reclaim_pack_setup(gi->memory_pack_early, gi->memory_pack_burst);
+    o2n_reclaim_card_setup(path, gi->memory_pack_card_mib, gi->memory_pack_card_below,
+                           gi->memory_pack_card_piece_kib, gi->memory_pack_card_layout,
+                           gi->memory_pack_card_warm);
     o2n_nvn_set_game_dir(path); /* its written files; the shader pack unless packed */
     /* A packed title's files (o2n/packed.h): the dump, the shader pack and
        movies.pack come from its own RomFS; what is written stays in the

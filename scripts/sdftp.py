@@ -1528,7 +1528,7 @@ CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "ow
                ("gpu_dry_fence", ("on", "off")),
                ("gpu_replay_rare", ("on", "off")),
                ("gpu_zcull", ("all", "main", "off")),
-               ("gpu_target_barrier", ("on", "off", "alternate")),
+               ("gpu_target_barrier", ("on", "off", "alternate", "smart")),
                ("gpu_swapchain_images", ("game", "2", "3", "4")),
                ("picture_pack", ("off", "on")),
                ("gpu_readback", ("off", "on")),

@@ -107,17 +107,18 @@ void showEnd(Stationed s, const std::string& title, const O2nNspEnd& end, const 
 {
     char what[128], todo[128];
     o2n_nsp_words(&end, what, sizeof(what), todo, sizeof(todo));
+    std::string whatTr = trModel(what), todoTr = trModel(todo);
     if (end.kind != O2N_NSP_OK) {
         if (end.kind == O2N_NSP_STOPPED && !end.old_gone) {
-            toast(what);
+            toast(whatTr);
         } else {
-            alert(what, todo);
+            alert(whatTr, todoTr);
         }
         return;
     }
-    std::string done = question("", title, " installed");
+    std::string done = question("", title, " " + o2n::ui::tr("o2n/release/nsp_installed"));
     if (file.empty()) {
-        alert(done, todo);
+        alert(done, todoTr);
         return;
     }
     confirm(done, o2n::ui::tr("o2n/release/the_nsp_on_the_sd_card_is_no_longer_needed"), o2n::ui::tr("o2n/release/delete_nsp"), [s, file] {
@@ -367,9 +368,10 @@ void openInstall()
     auto s = std::make_shared<Station>();
     uint32_t rc = o2n_ui_install_open(&s->target);
     if (rc) {
-        char t[64];
-        std::snprintf(t, sizeof(t), "The SD card doesn't take titles (0x%x)", (unsigned)rc);
-        alert(t, o2n::ui::tr("o2n/release/restart_the_console_then_try_again"));
+        char code[24];
+        std::snprintf(code, sizeof(code), "0x%x", (unsigned)rc);
+        alert(o2n::ui::trf("o2n/release/sd_no_titles", code),
+              o2n::ui::tr("o2n/release/restart_the_console_then_try_again"));
         return;
     }
     s->usb = o2n_ui_usb_open(O2N_USB_INSTALL, &s->port);

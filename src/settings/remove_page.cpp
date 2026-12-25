@@ -372,7 +372,7 @@ class RemovePage : public Pane
         runJob(job, [job](Job&) {
             // Back to the game's screen, read again from the card.
             brls::Application::popActivity(brls::TransitionAnimation::FADE, [job] {
-                reloadGame(job->folder, CATEGORY_FILES, o2n::ui::tr("o2n/remove/files"));
+                reloadGame(job->folder, categoryFiles(), o2n::ui::tr("o2n/remove/files"));
                 if (job->ok) {
                     toast(o2n::ui::tr("o2n/release/removed"));
                 } else {
@@ -411,7 +411,7 @@ void uninstallGame(int index)
     std::string row = uninstallTitle(g);
     auto run = [job, packed, installed, row] {
         runJob(job, [job, packed, installed, row](Job&) {
-            reloadGame(job->folder, CATEGORY_FILES, row);
+            reloadGame(job->folder, categoryFiles(), row);
             if (!job->ok) {
                 tellStopped(*job);
             } else if (packed) {

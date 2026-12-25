@@ -372,4 +372,171 @@ std::string hex16(uint64_t v)
     return b;
 }
 
+std::string categoryGame()
+{
+    return tr("o2n/release/category_game");
+}
+
+std::string categoryFiles()
+{
+    return tr("o2n/release/category_files");
+}
+
+std::string trOpt(const char* kind, std::string_view fallback)
+{
+    if (fallback.empty()) {
+        return "";
+    }
+    std::string key = std::string("o2n/opt/") + kind + '/';
+    bool sep = false;
+    for (char ch : fallback) {
+        if (ch >= 'A' && ch <= 'Z') {
+            key.push_back(static_cast<char>(ch + ('a' - 'A')));
+            sep = false;
+        } else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+            key.push_back(ch);
+            sep = false;
+        } else if (!sep && key.back() != '/') {
+            key.push_back('_');
+            sep = true;
+        }
+    }
+    while (!key.empty() && key.back() == '_') {
+        key.pop_back();
+    }
+    if (key.empty() || key.back() == '/') {
+        return std::string(fallback);
+    }
+    std::string got = tr(key.c_str());
+    return got == key ? std::string(fallback) : got;
+}
+
+std::string trModel(std::string_view text)
+{
+    if (text.empty()) {
+        return "";
+    }
+    struct Map {
+        std::string_view src;
+        const char* key;
+    };
+    static constexpr Map kFixed[] = {
+        {"Default", "o2n/game/default"},
+        {"None", "o2n/game/none"},
+        {"Full", "o2n/game/full"},
+        {"On", "o2n/opt/label/on"},
+        {"Off", "o2n/opt/label/off"},
+        {"Lower is faster and blurrier", "o2n/release/render_lower_v2"},
+        {"Lower: lighter, blurrier", "o2n/game/render_lower"},
+        {"Text stays sharp", "o2n/release/text_stays_sharp"},
+        {"Text gets blurrier too", "o2n/release/text_blurrier"},
+        {"Lighter than FSR 1", "o2n/game/scale_lighter"},
+        {"Sharpest, heaviest", "o2n/game/scale_sharpest"},
+        {"Stretches the picture", "o2n/release/upscale_stretches"},
+        {"Render resolution is already the lowest", "o2n/game/render_at_minimum"},
+        {"Must be below the render resolution", "o2n/game/floor_below_render"},
+        {"Lowers the resolution to hold the FPS limit", "o2n/game/dynamic_description"},
+        {"Lowers 3D resolution to hold the FPS limit", "o2n/game/dynamic_description"},
+        {"Needs an FPS limit", "o2n/game/dynamic_requires_fps"},
+        {"Dynamic resolution is off", "o2n/game/dynamic_off"},
+        {"Less memory, blurrier textures", "o2n/game/smaller_textures"},
+        {"Do the Frame generation step on the PC first", "o2n/release/fg_need_pc"},
+        {"Do the Frame generation step on the PC again", "o2n/release/fg_redo_pc"},
+        {"Its file is damaged: copy the game again", "o2n/release/fg_damaged"},
+        {"Adds frames: finer motion, more GPU time", "o2n/release/fg_quality_note"},
+        {"Adds frames: less GPU time than Quality", "o2n/release/fg_perf_note"},
+        {"Adds frames: 20 or 15 fps shown at 30", "o2n/release/fg_off_30"},
+        {"Adds frames: 30 fps at 60, 20 or 15 at 30", "o2n/release/fg_off_auto"},
+        {"Adds frames: 30 or 20 fps shown at 60", "o2n/release/fg_off_60"},
+        {"Frame generation is off", "o2n/release/fg_is_off"},
+        {"Frame generation stays off", "o2n/release/fg_stays_off"},
+        {"20 fps shown at 30, other rates unchanged", "o2n/release/fg_target_20_to_30"},
+        {"20 or 15 fps shown at 30, less GPU time", "o2n/release/fg_target_15_20_to_30"},
+        {"30 fps shown at 60, 20 or 15 at 30", "o2n/release/fg_target_auto"},
+        {"Any frame rate shown at 60", "o2n/release/fg_target_any_60"},
+        {"30, 20 or 15 fps shown at 60", "o2n/release/fg_target_30_20_15_60"},
+        {"Console", "o2n/release/console_lang"},
+        {"Base game", "o2n/release/base_game"},
+        {"Installed", "o2n/release/nsp_installed"},
+        {"Install stopped", "o2n/release/nsp_stopped"},
+        {"Not enough space on the SD card", "o2n/release/nsp_no_space"},
+        {"The game is running", "o2n/release/nsp_running"},
+        {"Close it, then install again.", "o2n/release/nsp_close_retry"},
+        {"The NSP is damaged", "o2n/release/nsp_damaged"},
+        {"Copy or build it again.", "o2n/release/nsp_copy_build_again"},
+        {"The connection was lost", "o2n/release/nsp_lost_conn"},
+        {"Check the cable or the network, then install again.", "o2n/release/nsp_check_cable"},
+        {"The game is not installed", "o2n/release/nsp_not_installed"},
+        {"Install the full title first.", "o2n/release/nsp_install_full_first"},
+        {"This update is for another build of the game", "o2n/release/nsp_other_build"},
+        {"Install the full title.", "o2n/release/nsp_install_full"},
+        {"This kind of NSP can't be installed here", "o2n/release/nsp_unsupported"},
+        {"The old version is already removed. Install again.", "o2n/release/nsp_old_gone_retry"},
+        {"ran out of memory", "o2n/release/run_oom"},
+        {"stopped after repeated errors", "o2n/release/run_retry_stop"},
+        {"crashed", "o2n/release/run_crashed"},
+        {"saved its modules", "o2n/release/run_modules_saved"},
+        {"did not start", "o2n/release/run_not_started"},
+        {"failed the self-test", "o2n/release/run_selftest_failed"},
+        {"passed the self-test", "o2n/release/run_selftest_passed"},
+        {"loaded without errors", "o2n/release/run_loaded_ok"},
+    };
+    for (const auto& entry : kFixed) {
+        if (text == entry.src) {
+            return tr(entry.key);
+        }
+    }
+    std::string s(text);
+    unsigned w = 0, h = 0, fps = 0, u = 0;
+    int end = 0;
+    if (std::sscanf(s.c_str(), "Only used below %ux%u%n", &w, &h, &end) == 2 && !s[end]) {
+        return trf("o2n/release/upscale_below", w, h);
+    }
+    if (std::sscanf(s.c_str(), "Lowest resolution must be below %ux%u%n", &w, &h, &end) == 2 &&
+        !s[end]) {
+        return trf("o2n/game/floor_below_dimensions", w, h);
+    }
+    if (std::sscanf(s.c_str(), "Down to %ux%u to hold %u fps%n", &w, &h, &fps, &end) == 3 &&
+        !s[end]) {
+        return trf("o2n/game/dynamic_target", w, h, fps);
+    }
+    if (std::sscanf(s.c_str(), "Update %u%n", &u, &end) == 1 && !s[end]) {
+        return trf("o2n/release/update_num", u);
+    }
+    if (s.rfind("Console: ", 0) == 0 && s.back() == ')') {
+        size_t lp = s.rfind(" (");
+        if (lp != std::string::npos && lp > 9) {
+            return trf("o2n/release/console_lang_both", s.substr(9, lp - 9),
+                       s.substr(lp + 2, s.size() - lp - 3));
+        }
+    }
+    if (s.rfind("Console (", 0) == 0 && s.back() == ')') {
+        return trf("o2n/release/console_lang_one", s.substr(9, s.size() - 10));
+    }
+    if (s.rfind("Version ", 0) == 0) {
+        if (s.back() == ')') {
+            size_t lp = s.rfind(" (");
+            if (lp != std::string::npos && lp > 8) {
+                return trf("o2n/release/version_str_sub", s.substr(8, lp - 8),
+                           s.substr(lp + 2, s.size() - lp - 3));
+            }
+        }
+        return trf("o2n/release/version_str", s.substr(8));
+    }
+    if (s.rfind("Old version removed (", 0) == 0 && s.back() == ')') {
+        return trf("o2n/release/nsp_old_removed", s.substr(21, s.size() - 22));
+    }
+    if (s.rfind("Free ", 0) == 0 && s.size() > 11 && s.compare(s.size() - 6, 6, " more.") == 0) {
+        return trf("o2n/release/nsp_free_more", s.substr(5, s.size() - 11));
+    }
+    if (s.rfind("The console refused the install (", 0) == 0 && s.back() == ')') {
+        return trf("o2n/release/nsp_refused", s.substr(33, s.size() - 34));
+    }
+    std::string optNote = trOpt("note", text);
+    if (optNote != text) {
+        return optNote;
+    }
+    return s;
+}
+
 }

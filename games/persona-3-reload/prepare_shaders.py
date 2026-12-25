@@ -2502,6 +2502,233 @@ GBUFFER_DELTA = {
 }
 
 
+def scheduled_native_material(source):
+    """Fold decal masks and sink single-use top-level native loads to consumers."""
+    out = fold_decal_mask(list(source))
+    addr_def = {}
+    for i, line in enumerate(out):
+        m = re.match(r"^    (temp_\d+) = floatBitsToInt\(fp_c16\.data\[(\d+)\]\.x\) \+ (.+);$", line)
+        if m:
+            addr_def[m.group(1)] = (int(m.group(2)), m.group(3), i)
+            continue
+        m = re.match(r"^    (temp_\d+) = (temp_\d+) \+ (\d+);$", line)
+        if m and m.group(2) in addr_def:
+            slot, base_expr, _ = addr_def[m.group(2)]
+            addr_def[m.group(1)] = (slot, f"({base_expr}) + {m.group(3)}", i)
+            continue
+        m = re.match(r"^    (temp_\d+) = floatBitsToInt\(fp_c16\.data\[(\d+)\]\.x\);$", line)
+        if m:
+            addr_def[m.group(1)] = (int(m.group(2)), "0", i)
+
+    sunk = 0
+    for i, line in enumerate(out):
+        m = re.match(r"^    (temp_\d+) = LoadMultiNative\((temp_\d+), floatBitsToInt\(fp_c16\.data\[(\d+)\]\.y\).*\);$", line)
+        if not m:
+            continue
+        res, ptr, slot = m.group(1), m.group(2), int(m.group(3))
+        if ptr not in addr_def or addr_def[ptr][0] != slot:
+            continue
+        sym = re.compile(rf"\b{res}\b")
+        users = [j for j in range(i + 1, len(out)) if sym.search(out[j])]
+        if len(users) != 1 or len(sym.findall(out[users[0]])) != 1:
+            continue
+        offset_expr = addr_def[ptr][1]
+        deps = set(re.findall(r"\btemp_\d+\b", offset_expr))
+        if any(re.match(rf"^\s*{d}\s*=", out[k]) for k in range(addr_def[ptr][2] + 1, users[0]) for d in deps):
+            continue
+        expr = f"materialWord(fp_c16.data[{slot}].xy, {offset_expr})"
+        u = users[0]
+        out[u] = out[u].replace(f"intBitsToFloat({res})", f"uintBitsToFloat({expr})")
+        out[u] = sym.sub(f"int({expr})", out[u])
+        out[i] = ""
+        sunk += 1
+
+    unsigned_fraction(out)
+    for i, line in enumerate(out):
+        out[i] = re.sub(r"\((floatBitsToInt\(temp_\d+\)) << 4\) \+ ~\1 \+ 1", r"\1 * 15", line)
+    if sunk:
+        main_i = out.index("void main()")
+        out = out[:main_i] + material_helper() + [""] + out[main_i:]
+    return out
+
+
+def velocity_skin_vs(source):
+    """Accumulate bone skinning sequentially for the velocity pass and drop unused outputs."""
+    main_i = source.index("void main()")
+    body = [
+        "vec3 skinBone(uint buf, int idx, float w, vec4 pos)",
+        "{",
+        "    int base = idx * 3;",
+        "    samplerBuffer sb = samplerBuffer(uvec2(buf, 0u));",
+        "    vec4 r0 = texelFetch(sb, base);",
+        "    vec4 r1 = texelFetch(sb, base + 1);",
+        "    vec4 r2 = texelFetch(sb, base + 2);",
+        "    return vec3(dot(r0, pos), dot(r1, pos), dot(r2, pos)) * w;",
+        "}",
+        "",
+        "vec3 skinPos(uint buf, vec4 pos, bool extra)",
+        "{",
+        "    vec3 p = skinBone(buf, floatBitsToInt(in_attr3.x), in_attr4.x, pos);",
+        "    p += skinBone(buf, floatBitsToInt(in_attr3.y), in_attr4.y, pos);",
+        "    p += skinBone(buf, floatBitsToInt(in_attr3.z), in_attr4.z, pos);",
+        "    p += skinBone(buf, floatBitsToInt(in_attr3.w), in_attr4.w, pos);",
+        "    if (extra)",
+        "    {",
+        "        p += skinBone(buf, floatBitsToInt(in_attr14.x), in_attr15.x, pos);",
+        "        p += skinBone(buf, floatBitsToInt(in_attr14.y), in_attr15.y, pos);",
+        "        p += skinBone(buf, floatBitsToInt(in_attr14.z), in_attr15.z, pos);",
+        "        p += skinBone(buf, floatBitsToInt(in_attr14.w), in_attr15.w, pos);",
+        "    }",
+        "    return p + in_attr12.xyz;",
+        "}",
+        "",
+        "void main()",
+        "{",
+        "    vec4 pos = vec4(in_attr0.xyz + in_attr11.xyz, 1.0);",
+        "    bool extra = floatBitsToUint(vp_c3.data[0].y) > 4u;",
+        "    bool hasPrev = floatBitsToInt(vp_c3.data[0].x) != 0;",
+        "    vec3 curLocal = skinPos(floatBitsToUint(vp_c16.data[2].x), pos, extra);",
+        "    vec3 curWorld = vec3(",
+        "        fma(curLocal.z, vp_c5.data[2].x, fma(curLocal.x, vp_c5.data[0].x, curLocal.y * vp_c5.data[1].x)) + (vp_c5.data[3].x + vp_c4.data[70].x),",
+        "        fma(curLocal.z, vp_c5.data[2].y, fma(curLocal.x, vp_c5.data[0].y, curLocal.y * vp_c5.data[1].y)) + (vp_c5.data[3].y + vp_c4.data[70].y),",
+        "        fma(curLocal.z, vp_c5.data[2].z, fma(curLocal.x, vp_c5.data[0].z, curLocal.y * vp_c5.data[1].z)) + (vp_c5.data[3].z + vp_c4.data[70].z));",
+        "    vec4 curClip = vec4(",
+        "        curWorld.x * vp_c4.data[0].x + curWorld.y * vp_c4.data[1].x + curWorld.z * vp_c4.data[2].x + vp_c4.data[3].x,",
+        "        curWorld.x * vp_c4.data[0].y + curWorld.y * vp_c4.data[1].y + curWorld.z * vp_c4.data[2].y + vp_c4.data[3].y,",
+        "        curWorld.x * vp_c4.data[0].z + curWorld.y * vp_c4.data[1].z + curWorld.z * vp_c4.data[2].z + vp_c4.data[3].z,",
+        "        curWorld.x * vp_c4.data[0].w + curWorld.y * vp_c4.data[1].w + curWorld.z * vp_c4.data[2].w + vp_c4.data[3].w);",
+        "    vec3 prevLocal = hasPrev ? skinPos(floatBitsToUint(vp_c16.data[3].x), pos, extra) : curLocal;",
+        "    vec3 prevWorld = vec3(",
+        "        fma(prevLocal.z, vp_c5.data[12].x, fma(prevLocal.x, vp_c5.data[10].x, prevLocal.y * vp_c5.data[11].x)) + (vp_c5.data[13].x + vp_c4.data[113].x),",
+        "        fma(prevLocal.z, vp_c5.data[12].y, fma(prevLocal.x, vp_c5.data[10].y, prevLocal.y * vp_c5.data[11].y)) + (vp_c5.data[13].y + vp_c4.data[113].y),",
+        "        fma(prevLocal.z, vp_c5.data[12].z, fma(prevLocal.x, vp_c5.data[10].z, prevLocal.y * vp_c5.data[11].z)) + (vp_c5.data[13].z + vp_c4.data[113].z));",
+        "    gl_Position = vec4(curClip.x, curClip.y, curClip.z + (floatBitsToInt(vp_c4.data[135].x) > 1 ? curClip.w * 0.00100000005 : 0.0), curClip.w);",
+        "    gl_ClipDistance[0] = fma(curWorld.z - vp_c4.data[70].z, vp_c4.data[127].z, fma(curWorld.x - vp_c4.data[70].x, vp_c4.data[127].x, (curWorld.y - vp_c4.data[70].y) * vp_c4.data[127].y)) + vp_c4.data[127].w;",
+        "    out_attr0 = curClip;",
+        "    out_attr1 = vec4(",
+        "        fma(prevWorld.z, vp_c4.data[93].x, fma(prevWorld.x, vp_c4.data[91].x, prevWorld.y * vp_c4.data[92].x)) + vp_c4.data[94].x,",
+        "        fma(prevWorld.z, vp_c4.data[93].y, fma(prevWorld.x, vp_c4.data[91].y, prevWorld.y * vp_c4.data[92].y)) + vp_c4.data[94].y,",
+        "        fma(prevWorld.z, vp_c4.data[93].z, fma(prevWorld.x, vp_c4.data[91].z, prevWorld.y * vp_c4.data[92].z)) + vp_c4.data[94].z,",
+        "        fma(prevWorld.z, vp_c4.data[93].w, fma(prevWorld.x, vp_c4.data[91].w, prevWorld.y * vp_c4.data[92].w)) + vp_c4.data[94].w);",
+        "    out_attr2 = vec4(0.0);",
+        "    out_attr3 = vec4(0.0);",
+        "    out_attr4 = vec4(0.0);",
+        "}",
+    ]
+    return source[:main_i] + body
+
+
+def foliage_material_fast(source):
+    """Skip foliage DBuffer decals and bent-normal/higher SH bands while preserving lightmaps."""
+    out = list(source)
+    decal_var = decal_load = None
+    for i, line in enumerate(out):
+        m = re.match(r"^    (temp_\d+) = intBitsToFloat\((temp_\d+)\) > 0\.0 && 0\.0 < fp_c3\.data\[195\]\.w;$", line)
+        if m:
+            decal_var, decal_load = m.group(1), m.group(2)
+            out[i] = f"    {decal_var} = false;"
+            break
+    if not decal_var:
+        raise ValueError("Missing decal predicate")
+    for i, line in enumerate(out):
+        if line.startswith(f"    {decal_load} = LoadMultiNative("):
+            out[i] = f"    {decal_load} = 0x3F800000;"
+            break
+    for i, line in enumerate(out):
+        if line == f"    if (!(!{decal_var}))":
+            end = out.index("    }", i + 1)
+            for j in range(i, end + 1):
+                out[j] = ""
+            break
+    bent_var = None
+    for i, line in enumerate(out):
+        m = re.match(r"^    (temp_\d+) = 0\.0 != fp_c3\.data\[186\]\.y;$", line)
+        if m:
+            bent_var = m.group(1)
+            out[i] = f"    {bent_var} = false;"
+            break
+    if not bent_var:
+        raise ValueError("Missing bent-normal predicate")
+
+    sq_used = False
+    for i, line in enumerate(out):
+        if line.startswith("    out_attr5."):
+            line = re.sub(
+                r"fma\((temp_\d+\.[xyzw]), intBitsToFloat\((temp_\d+)\), fma\(intBitsToFloat\(\2\), -0\.5, 0\.5\)\)",
+                r"fma(\1 - 0.5, intBitsToFloat(\2), 0.5)",
+                line,
+            )
+            m = re.search(r"\((clamp\(.+?, 0\.0, 1\.0\)) \* \1\)", line)
+            if m:
+                line = line[:m.start()] + f"sqSat({m.group(1)})" + line[m.end():]
+                sq_used = True
+            out[i] = line
+    if sq_used:
+        mi = out.index("void main()")
+        out = out[:mi] + ["float sqSat(float x) { return x * x; }", ""] + out[mi:]
+
+    addr_def = {}
+    for i, line in enumerate(out):
+        m = re.match(r"^    (temp_\d+) = floatBitsToInt\(fp_c16\.data\[(\d+)\]\.x\) \+ (.+);$", line)
+        if m:
+            addr_def[m.group(1)] = (int(m.group(2)), m.group(3), i)
+            continue
+        m = re.match(r"^    (temp_\d+) = (temp_\d+) \+ (\d+);$", line)
+        if m and m.group(2) in addr_def:
+            slot, base_expr, _ = addr_def[m.group(2)]
+            addr_def[m.group(1)] = (slot, f"({base_expr}) + {m.group(3)}", i)
+            continue
+        m = re.match(r"^    (temp_\d+) = floatBitsToInt\(fp_c16\.data\[(\d+)\]\.x\);$", line)
+        if m:
+            addr_def[m.group(1)] = (int(m.group(2)), "0", i)
+    sunk = 0
+    for i, line in enumerate(out):
+        m = re.match(r"^    (temp_\d+) = LoadMultiNative\((temp_\d+), floatBitsToInt\(fp_c16\.data\[(\d+)\]\.y\).*\);$", line)
+        if m:
+            res, ptr, slot = m.group(1), m.group(2), int(m.group(3))
+            if ptr not in addr_def or addr_def[ptr][0] != slot:
+                continue
+            offset_expr, def_line = addr_def[ptr][1], addr_def[ptr][2]
+        else:
+            m2 = re.match(r"^    (temp_\d+) = LoadMultiNative\(floatBitsToInt\(fp_c16\.data\[(\d+)\]\.x\), floatBitsToInt\(fp_c16\.data\[\2\]\.y\).*\);$", line)
+            if not m2:
+                continue
+            res, slot, offset_expr, def_line = m2.group(1), int(m2.group(2)), "0", i
+        sym = re.compile(rf"\b{res}\b")
+        users = [j for j in range(i + 1, len(out)) if sym.search(out[j])]
+        if len(users) != 1 or len(sym.findall(out[users[0]])) != 1:
+            continue
+        deps = set(re.findall(r"\btemp_\d+\b", offset_expr))
+        if any(re.match(rf"^\s*{d}\s*=", out[k]) for k in range(def_line + 1, users[0]) for d in deps):
+            continue
+        expr = f"materialWord(fp_c16.data[{slot}].xy, {offset_expr})"
+        u = users[0]
+        out[u] = out[u].replace(f"intBitsToFloat({res})", f"uintBitsToFloat({expr})")
+        out[u] = sym.sub(f"int({expr})", out[u])
+        out[i] = ""
+        sunk += 1
+    unsigned_fraction(out)
+    for i, line in enumerate(out):
+        out[i] = re.sub(r"\((floatBitsToInt\(temp_\d+\)) << 4\) \+ ~\1 \+ 1", r"\1 * 15", line)
+    if sunk:
+        mi = out.index("void main()")
+        out = out[:mi] + material_helper() + [""] + out[mi:]
+
+    hits = 0
+    for i, line in enumerate(out):
+        if "fp_c3.data[187]." not in line or "fp_c16.data[4].xy" not in line:
+            continue
+        m = re.search(r"max\(0\.0, fma\(temp_\d+, uintBitsToFloat\(materialWord\(fp_c16\.data\[4\]\.xy, (96|100|104)\)\), (.*?)\) \* fp_c3\.data\[187\]", line)
+        if not m:
+            raise ValueError("Missing SH band expression")
+        b0 = m.group(2).split(" + fma(", 1)[0]
+        out[i] = line[:m.start()] + f"max(0.0, {b0}) * fp_c3.data[187]" + line[m.end():]
+        hits += 1
+    if hits != 3:
+        raise ValueError(f"Expected 3 SH lines, got {hits}")
+    return out
+
+
 RULES.update({
     ("73850d6671499cea", "@sfilter:fast"): ("a1baea3eac65be96", shared_shadow_filter),
     ("c58b92d765b17873", "@sfilter:fast"): ("930943996f7bf843", shared_shadow_filter),
@@ -2509,6 +2736,10 @@ RULES.update({
     ("c7138bfac2562cb8", "@sfilter:fast"): ("5230cb214c3cb80b", shared_shadow_filter),
     ("d95fb16baaed931d", "@gbuffer:fast"): ("8528488f1dc8f07b", scheduled_volume_material),
     ("3dcbc93e7e5ca0d5", "@gbuffer:fast"): ("73f5a2f38cd64de0", scheduled_volume_material),
+    ("21c9106e641e10e9", "@gbuffer:fast"): ("946b56d044722267", foliage_material_fast),
+    ("e6c19d809ec7109b", "@gbuffer:fast"): ("ae7433d9e18eb777", foliage_material_fast),
+    ("7befb43a6ed4ebdc", "@gbuffer:fast"): ("dd46657dc6799249", scheduled_native_material),
+    ("44a60258fce4d0b2", "@gbuffer:fast"): ("7daa235bdcdf397d", velocity_skin_vs),
     # Same translated shadow predicate as ead9ea9fa89b940c.
     ("98931373c64727e7", "@gbuffer:fast"): ("52142f25b9b6deff", alpha_dither),
     ("f8654d46a64ecb17", "@gbuffer:fast"): ("149321daaa8de6a6", fold_decal_mask),

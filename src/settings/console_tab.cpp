@@ -89,7 +89,7 @@ class SystemPage : public Pane
         }
         char words[96], reason[256];
         o2n_run_words(summary.c_str(), words, sizeof(words), reason, sizeof(reason));
-        lastWords = words;
+        lastWords = trModel(words);
         lastReason = reason;
         last->setValue(fitName("", lastName, lastWords.empty() ? "" : ", " + lastWords, 20,
                                VALUE_WIDTH - 8));

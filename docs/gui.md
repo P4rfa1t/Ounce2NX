@@ -42,10 +42,11 @@ Open the game in **Games**. The app shows the step to do next.
    title. Your dump stays as it is.
 5. **Frame generation**: optional, only for games that support it. Choose the
    `Lossless.dll` from your own copy of Lossless Scaling 3.2.2 or 3.3.
-6. **Title**: builds the title.
-   - **With game files** (default): everything is inside the title. Building
+6. **Title**: builds the title. **Game files** chooses where they go:
+   - **In the title** (default): everything is inside the title. Building
      needs free space of about the title's size.
-   - **Runtime only**: a small title. The game's files go on the SD card.
+   - **On the SD card**: a small title. The game's files are copied to the
+     card.
 
    When only Ounce2NX changed since the last build, **Build update** makes a
    small update instead of the whole title.
@@ -54,8 +55,9 @@ Open the game in **Games**. The app shows the step to do next.
    **Install over LAN**. On Windows, [assign the driver](#usb) for USB first. The
    old version of the title is removed, your saves stay.
 
-   For a **Runtime only** title this step is **Copy**. When it is done, choose
-   the title on the same page of the console, under **On the SD card**.
+   With **Game files** set to **On the SD card** this step is **Copy**. When it
+   is done, choose the title on the same page of the console, under **On the SD
+   card**.
 
 After an update of Ounce2NX, the app shows which steps to do again.
 
@@ -64,8 +66,8 @@ your PC. Your dump stays.
 
 ## The NSP file
 
-A title **With game files** is one file, `<Game>.nsp`. Installing needs nothing
-else.
+A title with the game files in it is one file, `<Game>.nsp`. Installing needs
+nothing else.
 
 - **From another computer**: copy the `.nsp` there. In its desktop app, open
   **Console** and choose the file under **Install an NSP file**.

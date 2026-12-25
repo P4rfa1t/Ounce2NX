@@ -1,0 +1,56 @@
+"""Guard against silent wiring drops during upstream merges."""
+import os
+import re
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def read_repo(rel):
+    with open(os.path.join(REPO, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+class TestRuntimeWiring(unittest.TestCase):
+    def test_boot_calls_fork_setup_hooks(self):
+        boot = read_repo("src/runtime/boot.c")
+        required = [
+            "o2n_nvn_set_pool_share_kib",
+            "o2n_nvn_set_tex_bind_convert",
+            "o2n_nvn_set_push_buffer_rows",
+            "o2n_nvn_set_bc5_block_views",
+            "o2n_nvn_set_shader_code_giveback",
+            "o2n_reclaim_set_reserve_mib",
+            "o2n_reclaim_pack_setup",
+            "o2n_reclaim_card_setup",
+            "o2n_reclaim_card_start",
+            "o2n_reclaim_card_stop",
+        ]
+        for fn in required:
+            self.assertRegex(
+                boot,
+                r"\b" + re.escape(fn) + r"\s*\(",
+                f"{fn}() must remain wired in src/runtime/boot.c",
+            )
+
+    def test_nvn_dk_updates_saltynx_on_normal_present(self):
+        nvn_dk = read_repo("src/runtime/nvn_dk.c")
+        self.assertIn("if (stall_ms)", nvn_dk)
+        self.assertRegex(nvn_dk, r"if \(stall_ms\)\s*\{[^}]*\}\s*else\s*\{\s*shown_one\(\);")
+
+    def test_sdftp_scene_regex_supports_display(self):
+        sdftp = read_repo("scripts/sdftp.py")
+        self.assertIn("handheld|docked|display", sdftp)
+
+    def test_gui_preserves_movie_acceleration_settings(self):
+        engine_cpp = read_repo("src/gui/engine.cpp")
+        settings_tab = read_repo("src/gui/settings_tab.cpp")
+        games_tab = read_repo("src/gui/games_tab.cpp")
+        self.assertIn("O2N_MOVIE_SPEED", engine_cpp)
+        self.assertIn("movie_encoder", engine_cpp)
+        self.assertIn("gui/settings/movie_speed", settings_tab)
+        self.assertIn("--hwaccel", games_tab)
+
+
+if __name__ == "__main__":
+    unittest.main()

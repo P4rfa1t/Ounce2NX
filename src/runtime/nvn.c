@@ -796,9 +796,15 @@ void o2n_nvn_set_shader_code_giveback(bool enabled)
 
 static void shader_pool_skip(const NvnPoolHost *h)
 {
+    static uint32_t logged;
+    uint32_t n = __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED);
+    if (n >= 16) {
+        return;
+    }
     O2N_INFO("NVN: mixed pool %u (%lu KiB, flags 0x%x), skipping shader code give-back "
-             "to preserve data under lossless reclaim",
-             (unsigned)(h - g_nvn.pools + 1), (unsigned long)(h->size >> 10), h->flags);
+             "to preserve data under lossless reclaim%s",
+             (unsigned)(h - g_nvn.pools + 1), (unsigned long)(h->size >> 10), h->flags,
+             n == 15 ? " (further mixed-pool skips suppressed)" : "");
 }
 
 bool o2n_nvn_shader_pool_data(NvnPoolHost *h)

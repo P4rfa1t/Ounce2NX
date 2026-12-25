@@ -14263,15 +14263,7 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                          (unsigned long)s->key);
                 }
             }
-            if (e.addr && e.size) {
-                if (look && bank >= O2N_PACK_CBUF_GAME && bank < O2N_PACK_CBUF_GAME + 16) {
-                    note_uncached_buf(e.addr, 3, "uniform");
-                }
-                bind_ubo(cb, want, st, s->cbuf[k].binding, e);
-                if (!s->cbuf[k].binding) {
-                    rs->support_sent &= (uint8_t)~(1u << st); /* not the pack's layout */
-                }
-            } else if (bank && g_unbound_cbuf < 8) {
+            if (!(e.addr && e.size) && bank && g_unbound_cbuf < 8) {
                 g_unbound_cbuf++;
                 O2N_INFO("NVN: shader %016lx (deko3d stage %u) reads constant bank %u: %s",
                          (unsigned long)s->key, s->dk_stage, bank,
@@ -14282,7 +14274,7 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                                                        "slot (bank - 3)");
             }
             if (game && e.addr && e.size) {
-                if (g_o2n_gfx.diagnostics) {
+                if (look || g_o2n_gfx.diagnostics) {
                     note_uncached_buf(e.addr, 3, "uniform");
                 }
                 if (e.addr & (DK_UNIFORM_BUF_ALIGNMENT - 1)) {

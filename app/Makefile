@@ -18,7 +18,7 @@ FRONT       ?= game
 INCLUDES    := ../include ../third_party/stb
 DATA        :=
 APP_AUTHOR  := Ounce2NX contributors
-APP_VERSION := 0.1.7-r1
+APP_VERSION := 0.1.7.1-r1
 NO_ICON     := 1
 
 ifeq ($(FRONT),game)
