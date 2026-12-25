@@ -1,9 +1,16 @@
 """Guard against silent wiring drops during upstream merges."""
 import os
+import pathlib
 import re
+import shutil
+import sys
+import tempfile
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.path.join(REPO, "scripts") not in sys.path:
+    sys.path.insert(0, os.path.join(REPO, "scripts"))
+import sdftp
 
 
 def read_repo(rel):
@@ -50,6 +57,24 @@ class TestRuntimeWiring(unittest.TestCase):
         self.assertIn("movie_encoder", engine_cpp)
         self.assertIn("gui/settings/movie_speed", settings_tab)
         self.assertIn("--hwaccel", games_tab)
+
+    def test_sdftp_ini_text_writes_all_tracked_profiles(self):
+        games_dir = pathlib.Path(REPO) / "games"
+        outputs = {}
+        for prof in sorted(games_dir.glob("*/profile.ini")):
+            src = prof.parent
+            with tempfile.TemporaryDirectory() as td:
+                dst = pathlib.Path(td) / src.name
+                dst.mkdir()
+                shutil.copy2(prof, dst / "profile.ini")
+                if (src / "patches").is_dir():
+                    shutil.copytree(src / "patches", dst / "patches")
+                if (src / "versions").is_dir():
+                    shutil.copytree(src / "versions", dst / "versions")
+                _, data = sdftp.ini_text(str(dst))
+                outputs[src.name] = data.decode("utf-8")
+        self.assertIn("gpu_event_release = ordered\n", outputs["splatoon-raiders"])
+        self.assertIn("gpu_mapped_buffers = on\n", outputs["pragmata"])
 
 
 if __name__ == "__main__":

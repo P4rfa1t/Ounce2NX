@@ -1523,6 +1523,8 @@ def read_marks(path):
 CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "own")),
                ("gpu_async_submit", ("on", "off")),
                ("gpu_l2_wait", ("off", "barriers", "lists")),
+               ("gpu_event_release", ("native", "ordered")),
+               ("gpu_mapped_buffers", ("on", "off")),
                ("gpu_list_split", ("on", "off")),
                ("gpu_kick_split", ("on", "off")),
                ("gpu_dry_fence", ("on", "off")),
