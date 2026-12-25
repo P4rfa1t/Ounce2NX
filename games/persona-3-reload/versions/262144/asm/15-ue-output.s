@@ -14,8 +14,8 @@
 //! option = output:720 on Output target: 720p (Recommended, -100 MiB)
 //! note = output:720 Estimated memory saving. UI and scene composition use 1280x720.
 //! note = output:1080 Keep the game's original output and UI resolution.
-//! option = camp_rt:game on Camp capture: Follow output
-//! option = camp_rt:540 off Camp capture: 960x540
+//! option = camp_rt:game off Camp capture: Follow output
+//! option = camp_rt:540 on Camp capture: 960x540
 //! note = camp_rt:540 Only reduce RT_UI_CampSceneCapture2D. Other captures follow the output target.
 //! patch = @camp_rt:540 cave+0x10 0x0 0x1 Enable Camp capture override
 //! patch = @output:720 cave+0x8 0x0 0x500 Output width shared with the scene fraction

@@ -3,8 +3,8 @@
 // the Pool 3 free wrapper and the allocator's lifetime.
 
 //! base = 0x80
-//! option = audiopool:250 on Audio pool: 250 MiB (the game's)
-//! option = audiopool:192 off Audio pool: 192 MiB (-58 MiB, recommended low RAM)
+//! option = audiopool:250 off Audio pool: 250 MiB (the game's)
+//! option = audiopool:192 on Audio pool: 192 MiB (-58 MiB, recommended low RAM)
 //! option = audiopool:160 off Audio pool: 160 MiB (-90 MiB, experimental)
 //! option = audiopool:128 off Audio pool: 128 MiB (-122 MiB, experimental)
 //! note = audiopool:250 Original capacity

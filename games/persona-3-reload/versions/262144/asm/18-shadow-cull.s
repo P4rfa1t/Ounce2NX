@@ -3,8 +3,8 @@
 // (+0x78daab0/+0x78daab4) via bit 7 at +0x2b93054. Clamp after
 // selection so device profile writes cannot undo the floor.
 //! base = 0x260
-//! option = scull:game on Shadow caster radius: Game
-//! option = scull:004 off Shadow caster radius: At least 0.04
+//! option = scull:game off Shadow caster radius: Game
+//! option = scull:004 on Shadow caster radius: At least 0.04
 //! note = scull:004 Cull more small or distant shadow casters. Shadows may disappear or pop in.
 //! patch = @scull:004 main+0x2b50f80 0x1e230863 b:{square} Clamp before squaring
 //! patch = @scull:004 main+0x2b51714 0xbd4ab103 b:{direct} Clamp threshold
