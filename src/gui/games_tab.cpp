@@ -2483,7 +2483,7 @@ class GamesTab : public brls::Box
             // runtime alone, the game's files going to the SD card; or the
             // game's files too, one title to install.
             s.holds = new Segmented({ o2n::ui::tr("gui/release/runtime_only"), o2n::ui::tr("gui/release/with_game_files") }, 0, [folder](int i) {
-                // Written either way: unset is on.
+                // Written either way: unset is off.
                 setLocal(folder, "packed", i == 1 ? "on" : "off");
             });
             s.list->addView(stepRow("Game files")->add(s.holds));
@@ -3192,7 +3192,7 @@ class GamesTab : public brls::Box
             // Until it is built, the module dump NSP takes this choice
             // (unless chosen on its own).
             copying = copying || sending || sendingDump(open) || running(dumpBuildKey(open));
-            // The engine's answer (unset local.ini packed is on).
+            // The engine's answer (unset local.ini packed is off).
             std::string saved = st["game"]["packed"].truthy() ? "on" : "off";
             s.holds->setChosen(shownChoice(open, "packed", saved) == "on" ? 1 : 0);
             s.holds->setEnabled(!n.busy && !copying);

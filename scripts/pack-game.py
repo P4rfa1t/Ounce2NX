@@ -3,11 +3,11 @@
 
 The NSP holds the Ounce2NX runtime (build/o2n-game.nso), an npdm and a NACP
 with the game's own title ID and name, and optionally an icon. A title of
-the runtime only (--runtime-only, or packed = off in local.ini) holds no
-game code or data. Those stay on the SD card under
+the runtime only (the default: --runtime-only, or packed unset or off in
+local.ini) holds no game code or data. Those stay on the SD card under
 /switch/ounce2nx/games/<folder>/, uploaded with scripts/sdftp.py push-game.
 
-A packed title (the default: --packed, or packed unset or on in local.ini)
+A packed title (--packed, or packed = on in local.ini)
 carries them in its own RomFS instead (include/o2n/packed.h): the game's folder as the card
 would hold it (game.ini, the chosen version's exefs, its RomFS always as
 romfs.o2n-pack with the converted movies and menu pictures in place of the
@@ -64,8 +64,8 @@ Profile keys:
                    to its third number; without one the runtime version's
                    first three)
   icon             256x256 JPEG for the home screen (optional; local.ini)
-  packed           off: 'pack' builds a title of the runtime only (local.ini;
-                   default on, a packed title)
+  packed           on: 'pack' builds a packed title with the game's files
+                   (local.ini; default off, the runtime only)
   save_size        account save data size in bytes (default: nacptool's,
                    0x3e00000); the console creates the save once, at the
                    game's first EnsureSaveData, with the sizes of that time
@@ -762,7 +762,7 @@ def sdftp_mod():
 
 
 def packed_choice(prof):
-    """Whether local.ini asks for a packed title (packed; unset: on)."""
+    """Whether local.ini asks for a packed title (packed; unset: off)."""
     return o2n_profile.packed(prof)
 
 
@@ -1487,10 +1487,10 @@ def cmd_pack(args, progress=None):
         die("usage: pack <profile> [--packed | --runtime-only] [--module-dump | --update] "
             "[--network <limitlessnx-network.pack>]")
     prof = read_profile(args[0])
-    if not (packed or update or dump or network) and (runtime_only or prof.get("packed") == "off" or not prof.get("local_ini")):
+    if not (packed or update or dump or network) and (runtime_only or not packed_choice(prof) or not prof.get("local_ini")):
         return pack_runtime(args)
     packed = packed or update
-    # Without a flag, local.ini says: packed (unset: on); the module dump NSP
+    # Without a flag, local.ini says: packed (unset: off); the module dump NSP
     # has a choice of its own (module_dump_packed; unset: as the title).
     if not packed and not runtime_only:
         packed = o2n_profile.module_dump_packed(prof) if dump else packed_choice(prof)

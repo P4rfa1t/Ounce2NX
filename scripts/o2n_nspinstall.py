@@ -1247,9 +1247,10 @@ def _install_mtp_session(titles, size, rep, cancel, session=None, fallback_note=
                 if file_size >= mtp.UNKNOWN and OP_SEND_OBJECT_PROP_LIST in cmds:
                     proplist = (struct.pack("<IIHH", 1, 0, mtp.PROP_NAME, 0xFFFF) +
                                 mtp.put_string(name))
+                    # MTP 1.1 SendObjectPropList: param 4 = MSB, param 5 = LSB.
                     session.run("writing %s" % name, OP_SEND_OBJECT_PROP_LIST,
                                 sid, mtp.ROOT_HANDLE, mtp.FMT_FILE,
-                                file_size & 0xFFFFFFFF, file_size >> 32, data=proplist)
+                                file_size >> 32, file_size & 0xFFFFFFFF, data=proplist)
                 else:
                     info = (struct.pack("<IHHI", sid, mtp.FMT_FILE, 0,
                                         min(file_size, mtp.UNKNOWN)) +
@@ -1259,21 +1260,29 @@ def _install_mtp_session(titles, size, rep, cancel, session=None, fallback_note=
                                 sid, mtp.ROOT_HANDLE, data=info)
                 with open(file_path, "rb") as f:
                     sent = 0
+                    pending = 0
 
                     def source(n):
-                        nonlocal sent
+                        nonlocal sent, pending
+                        if pending:
+                            rep.served(before + sent, pending)
+                            sent += pending
+                            pending = 0
                         if cancel.is_set():
                             raise _Cancelled()
                         chunk = f.read(n)
                         if len(chunk) != n:
                             raise InstallError("io", "%s ended early." % file_path)
-                        rep.served(before + sent, len(chunk))
-                        sent += len(chunk)
-                        if sent >= file_size:
+                        pending = len(chunk)
+                        if sent + pending >= file_size:
                             rep.status(INSTALLING)
                         return chunk
 
                     session.run("writing %s" % name, mtp.OP_SEND, source=source, size=file_size)
+                    if pending:
+                        rep.served(before + sent, pending)
+                        sent += pending
+                        pending = 0
             except _Cancelled:
                 session.dead = True
                 return Result("mtp", "cancel", rep.sent, size)
@@ -1388,9 +1397,11 @@ def install_mtp(path, progress=None, log=None, cancel=None, *, helper=None, repo
         return _install_mtp_session(titles, size, rep, cancel, session=session,
                                     fallback_note=fallback_note)
     if sys.platform in ("win32", "cygwin"):
-        exe = helper or _win_mtp_helper(repo)
-        if exe and os.path.isfile(exe):
-            return _install_mtp_win_helper(exe, titles, size, rep, cancel,
+        # Prefer raw WPD MTP commands (o2n_wpd) on Windows: high-level WPD
+        # IStream::Commit() in o2n-mtp.exe can stall after >4 GiB installs on
+        # DBI's virtual "SD Card install" storage. Keep helper when requested.
+        if helper and os.path.isfile(helper):
+            return _install_mtp_win_helper(helper, titles, size, rep, cancel,
                                            fallback_note=fallback_note)
         return _install_mtp_session(titles, size, rep, cancel, fallback_note=fallback_note)
     if sys.platform.startswith("linux") and shutil.which("gio"):

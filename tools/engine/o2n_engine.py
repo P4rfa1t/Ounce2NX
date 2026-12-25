@@ -2005,7 +2005,7 @@ def cmd_set_local(args):
         if k == "packed":
             if v not in ("on", "off", ""):
                 raise Failure("bad_value", "packed must be on or off")
-            want[k] = v  # empty: the default, on
+            want[k] = v  # empty: the default, off
             continue
         if k == "module_dump_packed":
             if v not in ("on", "off", ""):

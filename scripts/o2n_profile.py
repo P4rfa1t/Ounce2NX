@@ -70,14 +70,14 @@ PERF_PROFILES = ("0x92220007", "0x92220008", "0x00020004", "0x00010000")
 # movies are re-encoded (the desktop app's Movies row), the DLC the
 # player turned off (dlc_off: their IDs; scripts/sdftp.py push-dlc) and
 # whether the title carries the game's files (packed: on or off; unset:
-# on; scripts/pack-game.py pack --packed or --runtime-only) and whether the
+# off; scripts/pack-game.py pack --packed or --runtime-only) and whether the
 # module dump NSP does (module_dump_packed: on or off; unset: as the title).
 PATH_KEYS = ("exefs", "icon", "shader_pack", "movie_pack", "pictures", "ue_aes_key_file", "dlc")
 MOVIE_DEFAULTS = {"movie_size": "1280x720", "movie_fps": "30"}
 MOVIE_MAX = (1280, 720)  # the largest movie_size (o2n_movies.py --max)
 LOCAL_KEYS = PATH_KEYS + ("handheld_clocks", "movie_size", "movie_fps", "dlc_off", "packed",
                           "module_dump_packed")
-PACKED_VALUES = ("on", "off")  # packed = off: the runtime only; unset: on
+PACKED_VALUES = ("on", "off")  # packed = on: with game files; unset: off (runtime only)
 # Local keys older desktop apps wrote: still taken, no longer read (the app
 # always re-encodes to MOVIE_DEFAULTS; the settings app's Performance
 # profile row took the place of handheld_clocks).
@@ -521,9 +521,9 @@ def update_path(repo, name, folder):
 
 
 def packed(local):
-    """Whether the title carries the game's files: local.ini packed, on
-    unless it is off. local: the profile's keys."""
-    return (local.get("packed") or "").split(" #", 1)[0].strip() != "off"
+    """Whether the title carries the game's files: local.ini packed, off
+    unless it is on. local: the profile's keys."""
+    return (local.get("packed") or "").split(" #", 1)[0].strip() == "on"
 
 
 def module_dump_packed(local):

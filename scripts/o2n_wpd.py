@@ -78,7 +78,10 @@ class WpdSession:
         return content, tuple(end.get(P_ANSWER_PARAMS) or ())
 
     def _write(self, start, data, source, size):
-        context = self._send(C_WRITE, {**start, P_TOTAL: size}).get(P_CONTEXT)
+        begun = self._send(C_WRITE, {**start, P_TOTAL: size})
+        context = begun.get(P_CONTEXT)
+        if context is None:
+            return begun  # refused before any data
         at = 0
         try:
             while at < size:
@@ -318,7 +321,7 @@ class Device:
                 out[P_DATA] = (res.data(EXT, P_DATA) or b"")[:n]
             if command == C_WRITE_DATA:
                 out[P_WRITTEN] = res.number(EXT, P_WRITTEN)
-            if command in (C_PLAIN, C_END, C_READ):
+            if command in (C_PLAIN, C_END, C_READ, C_WRITE):
                 out[P_ANSWER] = res.number(EXT, P_ANSWER)
             if command in (C_PLAIN, C_END):
                 out[P_ANSWER_PARAMS] = res.numbers(EXT, P_ANSWER_PARAMS)

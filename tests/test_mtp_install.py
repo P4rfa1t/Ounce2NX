@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "tools" / "engine"))
 
 import o2n_mtp
 import o2n_nspinstall as ni
+import o2n_profile
 import o2n_engine
 
 
@@ -301,12 +302,68 @@ class RawSessionMtpInstallTests(unittest.TestCase):
         self.assertEqual(bytes(sent_bytes), self.nsp.read_bytes())
         self.assertIn((o2n_mtp.OP_SEND_INFO, (5, o2n_mtp.ROOT_HANDLE)), calls)
 
+    def test_large_file_uses_send_object_prop_list_msb_then_lsb(self):
+        calls = []
+        big_size = (3 << 32) + 0x12345678
+
+        class FakeSession:
+            dead = False
+
+            def close(self):
+                pass
+
+            def run(self, what, code, *params, data=None, source=None, size=0, sink=None):
+                calls.append((code, params, data, size))
+                if code == o2n_mtp.OP_STORAGES:
+                    return struct.pack("<II", 1, 5), ()
+                if code == o2n_mtp.OP_STORAGE_INFO:
+                    return bytes(26) + o2n_mtp.put_string("5: SD Card install"), ()
+                if code == o2n_mtp.OP_DEVICE_INFO:
+                    return (bytes(8) + bytes([0]) + bytes(2) +
+                            struct.pack("<IH", 1, ni.OP_SEND_OBJECT_PROP_LIST)), ()
+                if code == ni.OP_SEND_OBJECT_PROP_LIST:
+                    return b"", (params[0], params[1], 7)
+                if code == o2n_mtp.OP_SEND:
+                    return b"", ()
+                raise AssertionError((what, code, params))
+
+        with patch("o2n_nspinstall._titles",
+                   return_value=({"Big.nsp": (str(self.nsp), big_size, 0)}, big_size)):
+            res = ni.install_mtp(str(self.nsp), session=FakeSession())
+
+        self.assertEqual(res.way, "mtp")
+        self.assertEqual(res.ended, "exit")
+        prop_calls = [c for c in calls if c[0] == ni.OP_SEND_OBJECT_PROP_LIST]
+        self.assertEqual(len(prop_calls), 1)
+        _, params, data, _ = prop_calls[0]
+        # Param 4 = MSB (3), Param 5 = LSB (0x12345678).
+        self.assertEqual(params, (5, o2n_mtp.ROOT_HANDLE, o2n_mtp.FMT_FILE, 3, 0x12345678))
+        self.assertEqual(data[:12], struct.pack("<IIHH", 1, 0, o2n_mtp.PROP_NAME, 0xFFFF))
+
+    def test_windows_default_uses_raw_wpd_session(self):
+        fake_session = MagicMock()
+        with patch.object(ni.sys, "platform", "win32"), \
+             patch("o2n_nspinstall._install_mtp_session",
+                   return_value=ni.Result("mtp", "exit", 256, 256)) as sess_mock, \
+             patch("o2n_nspinstall._install_mtp_win_helper") as helper_mock:
+            res = ni.install_mtp(str(self.nsp))
+
+        self.assertEqual(res.way, "mtp")
+        sess_mock.assert_called_once()
+        helper_mock.assert_not_called()
+
 
 class EngineMtpRoutingTests(unittest.TestCase):
     def test_engine_protocol_and_ways(self):
         self.assertEqual(o2n_engine.PROTOCOL, "1.29")
         self.assertIn("mtp", o2n_engine.INSTALL_WAYS)
         self.assertIsNone(o2n_engine.install_host("mtp"))
+        self.assertFalse(o2n_profile.packed({}))
+        self.assertFalse(o2n_profile.packed({"packed": "off"}))
+        self.assertTrue(o2n_profile.packed({"packed": "on"}))
+        self.assertFalse(o2n_profile.module_dump_packed({}))
+        self.assertTrue(o2n_profile.module_dump_packed({"packed": "on"}))
+        self.assertTrue(o2n_profile.module_dump_packed({"module_dump_packed": "on"}))
 
     def test_send_nsps_routes_mtp_and_usb_fallback(self):
         fake_ni = MagicMock()
