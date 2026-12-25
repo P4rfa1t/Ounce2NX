@@ -27005,6 +27005,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_DRAW_IDX: {
         const RecDrawIdx *r = pl;
+        if (!r->ib) {
+            ONCE("NVN: indexed draw with no GPU index buffer address; skipped");
+            break;
+        }
         rs->rt_written = rs->rt_drawn = 1;
         bool ready = draw_ready(q, r->prim);
         const bool diag = g_o2n_gfx.diagnostics;
@@ -27096,6 +27100,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_DRAW_INDIRECT: {
         const RecDrawIndirect *r = pl;
+        if (!r->indirect) {
+            ONCE("NVN: indirect draw with no GPU argument buffer address; skipped");
+            break;
+        }
         if (g_o2n_gfx.diagnostics) {
             g_fetch.indirect[0]++;
         }
@@ -27128,6 +27136,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_DRAW_IDX_INDIRECT: {
         const RecDrawIndirect *r = pl;
+        if (!r->ib || !r->indirect) {
+            ONCE("NVN: indexed indirect draw with no GPU buffer address; skipped");
+            break;
+        }
         if (g_o2n_gfx.diagnostics) {
             g_fetch.indirect[1]++;
         }
@@ -27874,12 +27886,18 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_EVENT:
         event_op(q, pl, trace);
         break;
-    case OP_MULTI_DRAW_COUNT:
+    case OP_MULTI_DRAW_COUNT: {
+        const RecMultiDraw *r = pl;
+        if (!r->indirect || !r->count || (r->type != ~0u && !r->ib)) {
+            ONCE("NVN: MultiDraw*IndirectCount with no GPU buffer address; skipped");
+            break;
+        }
         rs->rt_written = rs->rt_drawn = 1;
         if (!draw_count_gpu(q, pl, trace)) {
             multi_draw_count(q, pl, size);
         }
         break;
+    }
     case OP_UNSUPPORTED: {
         const RecWords *r = pl;
         uint32_t w = r->words[0] < U_COUNT ? r->words[0] : 0;

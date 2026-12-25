@@ -171,6 +171,14 @@ uint32_t o2n_config_framegen(const O2nConfig *cfg, bool network)
 
 void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
 {
+    if (!cfg->log_level_set && gi->log_level_set) {
+        cfg->log_level_set = true;
+        cfg->log_level = gi->log_level;
+    }
+    if (!cfg->console_mode_set && gi->console_mode_set) {
+        cfg->console_mode_set = true;
+        cfg->console_mode = gi->console_mode;
+    }
     if (!cfg->texture_size_set) {
         cfg->texture_size_set = true;
         cfg->texture_size = gi->texture_size;
@@ -937,6 +945,7 @@ static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
             }
         } else if (strcmp(key, "console_mode") == 0 && (i = lookup(val, k_console, 3)) >= 0) {
             cfg->console_mode = (uint32_t)i;
+            cfg->console_mode_set = true;
         } else if (strcmp(key, "performance_profile") == 0 && parse_u64(val, &u) &&
                    u <= UINT32_MAX && o2n_perf_profile_index((uint32_t)u) >= 0) {
             cfg->perf_profile = (uint32_t)u;
@@ -968,8 +977,10 @@ static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
             }
         } else if (strcmp(key, "log_level") == 0 && strcmp(val, "off") == 0) {
             cfg->log_level = O2N_LOG_OFF;
+            cfg->log_level_set = true;
         } else if (strcmp(key, "log_level") == 0 && (i = lookup(val, k_level, 4)) >= 0) {
             cfg->log_level = i;
+            cfg->log_level_set = true;
         } else if (strcmp(key, "svc_trace") == 0 && (i = lookup(val, k_trace, 3)) >= 0) {
             cfg->svc_trace = (O2nTraceMode)i;
         } else if (strcmp(key, "ipc_trace") == 0 && (i = lookup(val, k_trace, 3)) >= 0) {
@@ -1127,6 +1138,7 @@ static bool config_load_pair(O2nConfig *cfg, const ConfigPair *p)
     }
     if (cfg->vibration == O2N_VIB_ON && extended_vibration(ext.vibration)) {
         cfg->vibration = ext.vibration;
+        cfg->vibration_set = true;
     }
     if ((!cfg->texture_size_set || cfg->texture_size == 512) && extended_texture(&ext)) {
         cfg->texture_size = ext.texture_size;
@@ -2208,6 +2220,27 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->vibration = (uint32_t)v;
             } else if (!gi->vibration_bad_line) {
                 gi->vibration_bad_line = lineno;
+            }
+        } else if (strcmp(key, "log_level") == 0) {
+            if (strcmp(val, "off") == 0) {
+                gi->log_level = O2N_LOG_OFF;
+                gi->log_level_set = true;
+            } else {
+                int v = lookup(val, k_level, 4);
+                if (v >= 0) {
+                    gi->log_level = v;
+                    gi->log_level_set = true;
+                } else if (!gi->log_level_bad_line) {
+                    gi->log_level_bad_line = lineno;
+                }
+            }
+        } else if (strcmp(key, "console_mode") == 0) {
+            int v = lookup(val, k_console, 3);
+            if (v >= 0) {
+                gi->console_mode = (uint32_t)v;
+                gi->console_mode_set = true;
+            } else if (!gi->console_mode_bad_line) {
+                gi->console_mode_bad_line = lineno;
             }
         } else if (strcmp(key, "ram_compression") == 0) {
             int on = lookup(val, k_onoff, 2);

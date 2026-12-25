@@ -79,7 +79,8 @@ class DeferredLightingTests(unittest.TestCase):
     def test_dynamic_shadow_64_patch_bytes(self):
         path = PROFILE / "versions/262144/patches/17-dynamic-shadow.ini"
         lines = path.read_text(encoding="utf-8").splitlines()
-        self.assertIn("option = dshadow:game on Dynamic shadow cap: Game (512/1024)", lines)
+        self.assertIn("option = dshadow:game off Dynamic shadow cap: Game (512/1024)", lines)
+        self.assertIn("option = dshadow:128 on Dynamic shadow cap: 128", lines)
         self.assertIn("option = dshadow:64 off Dynamic shadow cap: 64", lines)
         patches = {}
         for line in lines:

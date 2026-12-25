@@ -2687,6 +2687,21 @@ def ini_text(profile, exefs=None):
         info += "# The Dynamic resolution setting's default (docs/profile.md).\n"
         info += "dynamic = %s\n" % dyn
         print("game.ini: dynamic = %s" % dyn)
+    vib = read_choice(profile, "vibration", ("on", "half", "low", "soft", "off"))
+    if vib:
+        info += "# The Vibration setting's default (docs/profile.md).\n"
+        info += "vibration = %s\n" % vib
+        print("game.ini: vibration = %s" % vib)
+    cmode = read_choice(profile, "console_mode", ("auto", "handheld", "docked"))
+    if cmode:
+        info += "# The Console mode setting's default (docs/profile.md).\n"
+        info += "console_mode = %s\n" % cmode
+        print("game.ini: console_mode = %s" % cmode)
+    llvl = read_choice(profile, "log_level", ("off", "error", "info", "debug", "trace"))
+    if llvl:
+        info += "# The Log level setting's default (docs/profile.md).\n"
+        info += "log_level = %s\n" % llvl
+        print("game.ini: log_level = %s" % llvl)
     aniso = read_max_aniso(profile, options)
     if aniso:
         info += ("# The most anisotropic filtering a sampler gets, some lines only while\n"

@@ -439,15 +439,17 @@ class OptionsPage : public SettingsPage
             addOption(&m->rows[r]);
         }
         refresh();
-        bool dlc = m->onCard.dlc_count != 0;
+        bool dlc = !(m->loaded && m->loaded->hide_dlc_settings) && m->onCard.dlc_count != 0;
         if (m->versions || dlc) {
             group(m->versions && dlc ? o2n::ui::tr("o2n/game/version_dlc") : dlc ? "DLC" : "");
         }
         if (m->versions) {
             addVersion();
         }
-        for (uint32_t k = 0; k < m->onCard.dlc_count; k++) {
-            addDlc(m->onCard.dlc[k]);
+        if (dlc) {
+            for (uint32_t k = 0; k < m->onCard.dlc_count; k++) {
+                addDlc(m->onCard.dlc[k]);
+            }
         }
     }
 
@@ -583,7 +585,10 @@ class PerformancePage : public SettingsPage
                    [](const O2nConfig& c) {
                        return c.console_mode < CONSOLE_MODES.size() ? (int)c.console_mode : 0;
                    },
-                   [this](int i) { m->cfg.console_mode = (uint32_t)i; }});
+                   [this](int i) {
+                       m->cfg.console_mode = (uint32_t)i;
+                       m->cfg.console_mode_set = true;
+                   }});
         // The handheld clocks, by the system's name and number of each
         // configuration.
         addChoice(o2n::ui::tr("o2n/game/performance_profile"),
@@ -638,6 +643,20 @@ class ExtrasPage : public SettingsPage
   public:
     explicit ExtrasPage(std::shared_ptr<Model> model) : SettingsPage(model)
     {
+        addChoice(o2n::ui::tr("o2n/game/vibration"),
+                  {[] {
+                       return Choices{o2n::ui::tr("o2n/game/vibration_on"),
+                                      o2n::ui::tr("o2n/game/vibration_half"),
+                                      o2n::ui::tr("o2n/game/vibration_low"),
+                                      o2n::ui::tr("o2n/game/vibration_soft"),
+                                      o2n::ui::tr("o2n/game/off")};
+                   },
+                   [](const O2nConfig& c) { return c.vibration < 5 ? (int)c.vibration : 0; },
+                   [this](int i) {
+                       m->cfg.vibration = (uint32_t)i;
+                       m->cfg.vibration_set = true;
+                   },
+                   [] { return o2n::ui::tr("o2n/game/vibration_help"); }});
         addToggle(o2n::ui::tr("o2n/release/start_screen"), &O2nConfig::start_screen,
                   o2n::ui::tr("o2n/release/press_or_on_it_to_open_the_settings"));
         addToggle(o2n::ui::tr("o2n/game/overlay"), &O2nConfig::overlay, o2n::ui::tr("o2n/release/fps_and_memory_on_screen"));
@@ -720,7 +739,10 @@ class AdvancedPage : public SettingsPage
         // The list starts with Off (O2N_LOG_OFF, -1).
         addChoice(o2n::ui::tr("o2n/game/log_detail"), {[] { return Choices{o2n::ui::tr("o2n/opt/label/off"), o2n::ui::tr("o2n/game/errors_only"), o2n::ui::tr("o2n/game/normal"), o2n::ui::tr("o2n/game/debug"), o2n::ui::tr("o2n/game/everything")}; },
                                  [](const O2nConfig& c) { return c.log_level + 1; },
-                                 [this](int i) { m->cfg.log_level = i - 1; }});
+                                 [this](int i) {
+                                     m->cfg.log_level = i - 1;
+                                     m->cfg.log_level_set = true;
+                                 }});
         addToggle(o2n::ui::tr("o2n/game/diagnostics"), &O2nConfig::diagnostics, o2n::ui::tr("o2n/release/tests_and_gpu_timings_in_the_log_slow"));
         addToggle(o2n::ui::tr("o2n/game/draw_timing"), &O2nConfig::draw_timing,
                   o2n::ui::tr("o2n/release/times_every_draw_now_and_then_slow"));

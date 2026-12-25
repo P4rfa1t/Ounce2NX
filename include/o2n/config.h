@@ -114,6 +114,7 @@ typedef enum {
 typedef struct {
     int version;
     int log_level;        /* O2nLogLevel */
+    bool log_level_set;
     O2nTraceMode svc_trace;
     O2nTraceMode ipc_trace;
     O2nBootStop boot_stop;
@@ -204,6 +205,7 @@ typedef struct {
        at all times, also after the console is docked or taken out; auto
        passes the console's own answers. Default handheld. */
     uint32_t console_mode;
+    bool console_mode_set;
     /* performance_profile = 0x<configuration>: one of o2n_perf_profiles,
        what the runtime asks apm for in handheld mode (boot.c).
        perf_profile_set: it came from the file (or the settings app); until
@@ -1250,6 +1252,16 @@ typedef struct {
     bool has_heap_free;
     bool heap_free_off;
     uint32_t heap_free_bad_line;
+    /* log_level = off | error | info | debug | trace: default for the Log
+       level setting (O2nConfig log_level) until the player picks one. */
+    int log_level;
+    bool log_level_set;
+    uint32_t log_level_bad_line;
+    /* console_mode = auto | handheld | docked: default for the Console mode
+       setting (O2nConfig console_mode) until the player picks one. */
+    uint32_t console_mode;
+    bool console_mode_set;
+    uint32_t console_mode_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */

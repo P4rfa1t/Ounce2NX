@@ -2086,6 +2086,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: vibration must be on, half, low, soft or off", O2N_GAME_INFO_NAME,
              gi->vibration_bad_line);
     }
+    if (gi->log_level_bad_line) {
+        FAIL("%s line %u: log_level must be off, error, info, debug or trace", O2N_GAME_INFO_NAME,
+             gi->log_level_bad_line);
+    }
+    if (gi->console_mode_bad_line) {
+        FAIL("%s line %u: console_mode must be auto, handheld or docked", O2N_GAME_INFO_NAME,
+             gi->console_mode_bad_line);
+    }
     if (gi->texture_size_bad_line) {
         FAIL("%s line %u: texture_size must be full, 2048, 1024, 512, 256 or 128",
              O2N_GAME_INFO_NAME, gi->texture_size_bad_line);

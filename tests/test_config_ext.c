@@ -1,6 +1,7 @@
 /* Link with src/common/{config,remove,dlc,util,patch,peek,pgate,bisect,upscale,codec,log}.c.
    Run in a writable directory. The fixture must not exist before the test. */
 #include "o2n/config.h"
+#include "o2n/log.h"
 #include "o2n/remove.h"
 #include "o2n/vibration.h"
 
@@ -269,6 +270,43 @@ static void check_category_removal(void)
     }
 }
 
+static void check_game_defaults(void)
+{
+    static O2nGameInfo gi;
+    const char *game_ini = GAME "/" O2N_GAME_INFO_NAME;
+    write_file(game_ini, "title_id = 1\n"
+                         "vibration = soft\n"
+                         "console_mode = docked\n"
+                         "log_level = info\n");
+    assert(o2n_game_info_load(&gi, game_ini));
+    assert(!gi.vibration_bad_line && gi.vibration == O2N_VIB_SOFT);
+    assert(!gi.console_mode_bad_line && gi.console_mode_set && gi.console_mode == O2N_CONSOLE_DOCKED);
+    assert(!gi.log_level_bad_line && gi.log_level_set && gi.log_level == O2N_LOG_INFO);
+
+    O2nConfig cfg;
+    assert(o2n_config_load(&cfg, MAIN));
+    o2n_config_game_defaults(&cfg, &gi);
+    assert(cfg.vibration == O2N_VIB_SOFT && cfg.vibration_set);
+    assert(cfg.console_mode == O2N_CONSOLE_DOCKED && cfg.console_mode_set);
+    assert(cfg.log_level == O2N_LOG_INFO && cfg.log_level_set);
+
+    write_file(MAIN, "vibration = off\nconsole_mode = handheld\nlog_level = off\n");
+    assert(o2n_config_load(&cfg, MAIN));
+    o2n_config_game_defaults(&cfg, &gi);
+    assert(cfg.vibration == O2N_VIB_OFF && cfg.vibration_set);
+    assert(cfg.console_mode == O2N_CONSOLE_HANDHELD && cfg.console_mode_set);
+    assert(cfg.log_level == O2N_LOG_OFF && cfg.log_level_set);
+    assert(!remove(MAIN));
+
+    write_file(game_ini, "title_id = 1\n"
+                         "log_level = invalid\n"
+                         "console_mode = tabletop\n");
+    assert(o2n_game_info_load(&gi, game_ini));
+    assert(gi.log_level_bad_line == 2 && !gi.log_level_set);
+    assert(gi.console_mode_bad_line == 3 && !gi.console_mode_set);
+    assert(!remove(game_ini));
+}
+
 int main(void)
 {
     check_paths();
@@ -322,6 +360,7 @@ int main(void)
     assert(gi.log_write_ms == 0 && gi.log_sync_ms == 1);
     assert(!remove(MAIN));
     check_fps_high();
+    check_game_defaults();
     check_merge();
     check_modes();
     check_cleanup();
