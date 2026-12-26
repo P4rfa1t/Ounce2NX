@@ -10,7 +10,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       if: ${{ inputs.test != 'true' }}
       with:
         name: ${{ inputs.name }}
@@ -28,9 +28,9 @@ runs:
         test -n "$(ls "handed/$NAME")"
     # A cache is found again only with the same path and the same compression
     # (zstd: the container needs it), and on Windows only across systems.
-    - uses: actions/cache/save@v6
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       if: ${{ inputs.test == 'true' }}
       with:
         path: handed/${{ inputs.name }}
-        key: ${{ inputs.name }}-${{ github.run_id }}
+        key: ${{ inputs.name }}-${{ github.run_id }}-${{ github.run_attempt }}
         enableCrossOsArchive: true

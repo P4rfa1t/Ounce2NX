@@ -25,6 +25,9 @@ It holds what a user would otherwise build with devkitPro, meson and the
   external/bin/o2n_ooz.dll                    optional Windows Oodle decoder
                                               (scripts/build-mtp.sh)
   external/bin/o2n-zbic[.exe]                 ExeFS ZBIC decoder (make zbic)
+  external/bin/ffmpeg.exe, ffprobe.exe        movie tools (scripts/build-ffmpeg.sh)
+  external/bin/o2n-astc.exe                    menu pictures (scripts/build-astc.sh)
+  external/bin/libusb-1.0.dll                  USB library (scripts/build-libusb.sh)
   build/zbic-source/                         corresponding decoder source
   external/xlate/                             the shader translator with the .NET
                                               runtime beside it (O2N_XLATE_SELF_
@@ -57,6 +60,7 @@ be inbox Windows DLLs or DLLs shipped in the same directory.
 
 import argparse
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -73,6 +77,7 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import o2n_nso  # noqa: E402
+import o2n_avc_source  # noqa: E402
 
 EXE = ".exe" if os.name == "nt" else ""
 # Libraries every Linux system has.
@@ -266,6 +271,10 @@ def collect(switch_build):
                 need("build/ooz-source/" + path, os.path.join(ROOT, path), "restore the decoder sources")
     need("external/bin/o2n-uam" + EXE, os.path.join(ROOT, "external", "bin", "o2n-uam" + EXE),
          "make shader-tools")
+    if EXE:
+        for name in ("ffmpeg.exe", "ffprobe.exe", "o2n-astc.exe", "libusb-1.0.dll"):
+            need("external/bin/" + name, os.path.join(ROOT, "external", "bin", name),
+                 "build the Windows host tools (see docs/building.md)")
     xlate = os.path.join(ROOT, "external", "xlate")
     if not os.path.isfile(os.path.join(xlate, "o2n_xlate.dll")):
         die("external/xlate/o2n_xlate.dll is missing (make shader-tools)")
@@ -342,7 +351,7 @@ def licences(files):
     if any(rel == "external/bin/o2n_ooz.dll" for rel, _ in files):
         parts.append("ooz")
     if EXE:
-        parts += ["windows-mingw", "windows-switch-tools", "windows-mtp"]
+        parts += ["windows-tools", "windows-mingw", "windows-switch-tools", "windows-mtp"]
     r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "scripts", "collect-licenses.py"),
                         *parts, "--out", tmp])
     if r.returncode:
@@ -352,6 +361,15 @@ def licences(files):
         for n in sorted(names):
             src = os.path.join(dirpath, n)
             files.append(("build/licenses/" + os.path.relpath(src, tmp).replace(os.sep, "/"), src))
+
+
+def shared_toolkit():
+    """Use the common toolkit's source archive builders on native Windows."""
+    spec = importlib.util.spec_from_file_location(
+        "o2n_toolkit_shared", os.path.join(ROOT, "scripts", "build-toolkit.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def main():
@@ -399,6 +417,11 @@ def main():
     if osn == "windows" and arch != "x86_64":
         die("the Windows toolkit targets x86_64")
     files = collect(a.switch_build)
+    try:
+        source = o2n_avc_source.verify(os.path.join(ROOT, "external", o2n_avc_source.NAME))
+    except ValueError as e:
+        die(str(e))
+    files.append(("build/runtime-source/" + o2n_avc_source.NAME, source))
     sources = {"switch_tools": windows_switch_tools()} if EXE else {}
     if osn == "linux" and not a.allow_libs:
         check_libs(files)
@@ -414,6 +437,12 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     hbp_name, hbp = hacbrewpack_source(a.out)
     sources["hacbrewpack"] = hbp
+    source_names = [hbp_name]
+    if EXE:
+        shared = shared_toolkit()
+        for part, write in (("ffmpeg", shared.ffmpeg_source), ("libusb", shared.libusb_source)):
+            name, sources[part] = write(a.out)
+            source_names.append(name)
     manifest = {"commit": commit, "os": osn, "arch": arch,
                 "built": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "files": {rel: sha256(src) for rel, src in files},
@@ -440,7 +469,8 @@ def main():
             if len(parts) == 2:
                 lines[parts[1]] = parts[0]
     lines[name] = sha256(path)
-    lines[hbp_name] = sha256(os.path.join(a.out, hbp_name))
+    for source_name in source_names:
+        lines[source_name] = sha256(os.path.join(a.out, source_name))
     with open(sums, "w", encoding="utf-8", newline="\n") as f:
         for n in sorted(lines):
             f.write("%s  %s\n" % (lines[n], n))

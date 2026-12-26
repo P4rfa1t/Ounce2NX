@@ -89,6 +89,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import o2n_macho  # noqa: E402
 import o2n_nso  # noqa: E402
+import o2n_avc_source  # noqa: E402
 
 # Windows' tools: on Windows, and on Linux where the build scripts made them.
 CROSS = os.name != "nt" and os.environ.get("O2N_TARGET") == "windows"
@@ -370,7 +371,10 @@ def collect():
     need("build/Ounce2NX.nro", os.path.join(ROOT, "build", "Ounce2NX.nro"), "make app")
     need("external/bin/hacbrewpack" + EXE,
          os.path.join(ROOT, "external", "bin", "hacbrewpack" + EXE), "scripts/build-hacbrewpack.sh")
-    if not WINDOWS and sys.platform.startswith("linux"):
+    if WINDOWS:
+        rel = "external/bin/o2n-mtp.exe"
+        need(rel, os.path.join(ROOT, rel), "scripts/build-mtp.sh")
+    if WINDOWS or sys.platform.startswith("linux"):
         rel = "external/bin/o2n-zbic" + EXE
         need(rel, os.path.join(ROOT, rel), "make zbic")
         for path in ("scripts/build-zbic.sh", "tools/host/o2n_zbic.c", "tools/host/o2n_zbic.py",
@@ -524,7 +528,7 @@ def licences(files):
     with their index (scripts/collect-licenses.py)."""
     tmp = os.path.join(ROOT, "build", "toolkit-licenses")
     shutil.rmtree(tmp, ignore_errors=True)
-    sets = ["settings", "runtime", "tools"] + (["windows-tools"] if WINDOWS else []) + \
+    sets = ["settings", "runtime", "tools"] + (["windows-tools", "windows-mtp"] if WINDOWS else []) + \
         (["macos-tools"] if MACOS else [])
     r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "scripts", "collect-licenses.py")]
                        + sets + ["--out", tmp])
@@ -561,6 +565,11 @@ def main():
         die("no commit (give --commit SHA)")
     osn, arch = system_tag()
     files = collect()
+    try:
+        source = o2n_avc_source.verify(os.path.join(ROOT, "external", o2n_avc_source.NAME))
+    except ValueError as e:
+        die(str(e))
+    files.append(("build/runtime-source/" + o2n_avc_source.NAME, source))
     if not a.allow_libs:
         check(files)
     licences(files)

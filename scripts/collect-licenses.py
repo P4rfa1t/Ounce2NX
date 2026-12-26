@@ -132,7 +132,8 @@ PARTS = [
     ("FFmpeg (H.264 decoder and libavutil)", "7.1.3", "LGPL-2.1-or-later",
      "https://ffmpeg.org/releases/ffmpeg-7.1.3.tar.xz", ("runtime",),
      {"ffmpeg-lgpl.txt": LIC + "ffmpeg-lgpl.txt", "build-avc.sh": "scripts/build-avc.sh"},
-     "Use scripts/build-avc.sh and the runtime sources to rebuild and relink the decoder."),
+     "The verified source archive is build/runtime-source/ffmpeg-7.1.3.tar.xz in the toolkit. "
+     "Use scripts/build-avc.sh and the matching runtime sources to rebuild and relink the decoder."),
     ("LZ4", "pacman:switch-lz4", "BSD-2-Clause", "https://github.com/lz4/lz4", ("runtime",),
      {"lz4-library.txt": LIC + "lz4-library.txt"}, ""),
     ("libvpx (VP8 and VP9 decoders)", "v1.17.0", "BSD-3-Clause, with Google's patent grant",

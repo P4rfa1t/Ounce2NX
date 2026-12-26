@@ -2,6 +2,18 @@
 
 What each release fixes, adds, improves or removes.
 
+## 0.1.7.1-r4-dev
+
+Development build after `v0.1.7.1-r3`. No release tag has been created.
+
+- Enable Performance frame generation for Fire Emblem and Quality for Persona
+  3 Reload. Both profiles shipped with frame generation off in r3.
+- Protect GPU copy ranges, cross-queue bindings and presentation command slots.
+  Rebuild shader packs when multiple control variants share the same code.
+- Include converted files in SD transfers and recover interrupted title builds.
+- Pair LAN installs and confirm each title. Update the PC and console together.
+- Include the matching Switch decoder source and Windows helper tools.
+
 ## 0.1.7.1-r3
 
 Build your games and their shader packs again if upgrading from `0.1.6.x`.
@@ -28,11 +40,10 @@ Build your games and their shader packs again if upgrading from `0.1.6.x`.
     export in `sdftp.py` (with full tracked-profile regression coverage in
     `tests/test_runtime_wiring.py`).
   - Updated default settings and patch presets for Fire Emblem: Fortune's Weave
-    (`960x540`, `texture_size = 256`, `log_level = info`, `frame_generation =
-    performance`, `spcf:perf2`, `audiopool:192`, `aa:fxaa_console`,
+    (`960x540`, `texture_size = 256`, `log_level = info`, `frame_generation = off`, `spcf:perf2`, `audiopool:192`, `aa:fxaa_console`,
     `up:catmull_rom`) and Persona 3 Reload (`1280x720`, `dynamic = on`,
     `dynamic_floor = 960x540`, `texture_size = 512`, `vibration = soft`,
-    `log_level = info`, `frame_generation = quality`, `texpool:640`,
+    `log_level = info`, `frame_generation = off`, `texpool:640`,
     `dshadow:128`, `aa:fxaa`, `up:catmull_rom`).
 - Desktop app & MTP installer (`src/gui/`, `tools/engine/`, `src/mtp/`):
   defaulted newly built titles to SD card copy mode (`packed = off`) and fixed

@@ -21,7 +21,7 @@ Ounce2NX runs AArch64 code from your own Switch 2 game dumps natively on a Switc
 | `tools/shaders/` | NVN2 extraction, the C# translator, patched uam and incremental compilation |
 | `tools/host/` | NUP unpacking (`o2n_nup.py`), shader packs (`o2n_shpack.py`), video overlays (`o2n_movies.py`), offline BNTX mip trimming (`o2n_bntx_trim.py`), split RomFS packing with `--override` (`o2n_romfs_pack.py`) and standalone host ZBIC decoding (`o2n_zbic.c` / `o2n_zbic.py`) |
 | `tools/engine/` | Desktop workflow backend and download and payload installation helpers |
-| `tests/` | 44 Python unittest modules and 80 standalone `test_*.c` programs run by `scripts/test-host-c11.py`. The release workflow runs both suites on Linux and Python discovery on Windows. |
+| `tests/` | Python unittest modules and standalone `test_*.c` programs run by `scripts/test-host-c11.py`. The release workflow runs both suites on Linux and Python discovery on Windows. |
 | `third_party/` | Tracked third-party source, patches and licenses |
 | `docs/` | Build, usage, profile, GUI, FAQ and license documentation |
 

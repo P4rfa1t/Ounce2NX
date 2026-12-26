@@ -4,20 +4,14 @@ Ounce2NX runs AArch64 code from your own Switch 2 game dumps natively on a
 Switch 1. The PC tools convert shaders offline, re-encode video as needed
 and build a separate installable NSP wrapper for each game.
 
-This checkout documents fork tag `v0.1.7-r1`, based on upstream
-`v0.1.7`. The tag integrates upstream `v0.1.7` (including `limitlessNX`
-frame generation, the redesigned desktop/settings UI, and standalone USB
-NSP installation) while preserving the fork's NVN replay and
-synchronization optimizations, adaptive memory packing, raw SD swap
-spill, shader code give-back guard, wake-from-sleep mailbox recovery,
-and Fire Emblem and Persona 3 Reload shader updates. See the
-[changelog](CHANGELOG.md#017-r1) and
-[release verification](handoff.md#december-25-v017-r1-release). The
-desktop app and Switch Settings support English and Simplified Chinese.
+This checkout tracks development after `v0.1.7.1-r3`. See the
+[changelog](CHANGELOG.md) for changes since that release and the
+[handoff](handoff.md) for hardware verification. The desktop app and
+Switch Settings support English and Simplified Chinese.
 
 Ounce2NX 可在 Switch 1 上原生运行你自行转储的 Switch 2 游戏的 AArch64 代码。
 电脑端可离线转换着色器、按需转码视频，并为每款游戏生成独立的 NSP 安装包。
-当前文档对应基于上游 `v0.1.7` 的分支标签 `v0.1.7-r1`（整合了内置 `limitlessNX` 帧生成、休眠唤醒防误熔断、内存与着色器优化）。实机数据请参照下方所列测试版本。
+当前工作区为 `v0.1.7.1-r3` 之后的开发版。请对照更新记录和交接文档查看各项实机验证结果。
 电脑端和 Switch 设置应用均完整支持简体中文和英文。
 
 [Quick start / 快速上手](#getting-started-windows-linux--switch) ·
@@ -186,13 +180,12 @@ folders or a `.nup` file). Install FFmpeg on the PC for movie re-encoding.
 ### Downloads / 下载
 
 Choose a published PC package from [Releases](https://github.com/P4rfa1t/Ounce2NX/releases).
-For the status of the `v0.1.7-r1` packages, see the
-[handoff](handoff.md#december-25-v017-r1-release).
+See the [handoff](handoff.md) for build and test status.
 Both desktop packages include the toolkit.
 
 | Platform | Release asset | How to use it |
 | --- | --- | --- |
-| Windows x64 | `Ounce2NX-windows-x86_64.zip` | Extract to an ASCII-only path and run `bin\ounce2nx-gui.exe`. |
+| Windows x64 | `Ounce2NX-windows-x86_64.zip` | Extract the ZIP. Run `Ounce2NX.exe` in release builds or `bin\ounce2nx-gui.exe` in native MSYS2 builds. |
 | Linux x86-64 | `Ounce2NX-x86_64.AppImage` | Run `chmod +x Ounce2NX-x86_64.AppImage`, then `./Ounce2NX-x86_64.AppImage`. |
 | Switch Settings app | `Ounce2NX.nro` | Copy this standalone app directly to `/switch/ounce2nx/Ounce2NX.nro` on the SD card. It automatically maintains `settings.ext.ini`. |
 | Prebuilt command-line toolkits | `ounce2nx-toolkit-windows-x86_64.zip`, `ounce2nx-toolkit-linux-x86_64.zip` | See the [command-line guide](docs/usage.md). |

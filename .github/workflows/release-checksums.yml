@@ -1,0 +1,48 @@
+name: Check release assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to verify
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Download existing assets into an empty directory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9][A-Za-z0-9.-]*$ ]]
+          mkdir "$RUNNER_TEMP/assets"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/assets"
+      - name: Verify coverage and prepare a local candidate
+        id: check
+        run: |
+          dir="$RUNNER_TEMP/assets"
+          if ! python3 -I scripts/release-files.py --check-sums "$dir"; then
+            python3 -I scripts/release-files.py --update-sums "$dir"
+            python3 -I scripts/release-files.py --check-sums "$dir"
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.check.outputs.changed == 'true'
+        with:
+          name: candidate-checksums
+          path: ${{ runner.temp }}/assets/SHA256SUMS
+      - name: Flag incomplete or changed assets for review
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          echo 'Review the candidate against trusted originals. The release has not changed.' >&2
+          exit 1

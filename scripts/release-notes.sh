@@ -21,4 +21,5 @@ echo "and Macs with Apple silicon (Ounce2NX-macos-arm64-beta.zip), the settings 
 echo "the console (Ounce2NX.nro), and the prebuilt tools."
 echo "hacBrewPack (GPL-2.0) is built from the source in hacbrewpack-source-*.zip,"
 echo "FFmpeg (LGPL-2.1) from the source in ffmpeg-source-*.zip, Windows' and macOS' libusb"
-echo "(LGPL-2.1) from the source in libusb-source-*.zip."
+echo "(LGPL-2.1) from the source in libusb-source-*.zip. The Switch runtime's"
+echo "FFmpeg source is ffmpeg-7.1.3.tar.xz; relinking instructions are in docs/licences.md."

@@ -53,6 +53,86 @@ def worker(checkout, archive, interrupt=True):
     install(Path(archive), Path(checkout), "new-digest")
 
 
+class NativeToolkitParityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        scripts = str(ROOT / "scripts")
+        sys.path.insert(0, scripts)
+        spec = importlib.util.spec_from_file_location("toolkit_msys_test", ROOT / "scripts/build-toolkit-msys.py")
+        cls.toolkit = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.toolkit)
+        sys.path.remove(scripts)
+
+    def test_windows_collect_requires_media_and_usb_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = ("build/o2n-game.nso", "build/Ounce2NX.nro", "external/bin/hacbrewpack.exe",
+                     "external/bin/o2n-zbic.exe", "external/bin/npdmtool.exe", "external/bin/nacptool.exe",
+                     "external/bin/o2n-mtp.exe", "external/bin/o2n-uam.exe", "external/xlate/o2n_xlate.dll",
+                     "external/xlate/coreclr.dll", "external/xlate/o2n_xlate.exe",
+                     "scripts/build-zbic.sh", "tools/host/o2n_zbic.c", "tools/host/o2n_zbic.py",
+                     "third_party/zbic/LICENSE", "third_party/zbic/PROVENANCE.md", "third_party/zbic/zstd.c",
+                     "third_party/zbic/zstd.h", "third_party/zbic/zstd_errors.h")
+            extra = ("ffmpeg.exe", "ffprobe.exe", "o2n-astc.exe", "libusb-1.0.dll")
+            for name in paths + tuple("external/bin/" + name for name in extra):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"test")
+            with mock.patch.object(self.toolkit, "ROOT", str(root)), \
+                    mock.patch.object(self.toolkit, "EXE", ".exe"), \
+                    mock.patch.object(self.toolkit.o2n_nso, "built_with_stock_uam", return_value=False):
+                files = dict(self.toolkit.collect(str(root / "build")))
+                for name in extra:
+                    self.assertIn("external/bin/" + name, files)
+                    path = root / "external/bin" / name
+                    path.unlink()
+                    with self.assertRaisesRegex(SystemExit, name.replace(".", r"\.")):
+                        self.toolkit.collect(str(root / "build"))
+                    path.write_bytes(b"test")
+
+    def test_source_archives_enter_manifest_and_checksums(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "runtime-source"
+            source.write_bytes(b"runtime")
+
+            def write_archive(name):
+                def write(out):
+                    (Path(out) / name).write_bytes(name.encode())
+                    return name, {"source": name}
+                return write
+
+            shared = mock.Mock()
+            shared.ffmpeg_source = write_archive("ffmpeg-source.zip")
+            shared.libusb_source = write_archive("libusb-source.zip")
+            with mock.patch.object(self.toolkit, "EXE", ".exe"), \
+                    mock.patch.object(self.toolkit, "system_tag", return_value=("windows", "x86_64")), \
+                    mock.patch.object(self.toolkit, "collect", return_value=[]), \
+                    mock.patch.object(self.toolkit, "windows_switch_tools", return_value={}), \
+                    mock.patch.object(self.toolkit, "licences"), \
+                    mock.patch.object(self.toolkit.o2n_avc_source, "verify", return_value=str(source)), \
+                    mock.patch.object(self.toolkit, "hacbrewpack_source", side_effect=write_archive("hacbrewpack-source.zip")), \
+                    mock.patch.object(self.toolkit, "shared_toolkit", return_value=shared), \
+                    mock.patch.object(sys, "argv", ["build-toolkit", "--commit", COMMIT,
+                                                   "--out", str(root), "--allow-libs"]):
+                self.toolkit.main()
+            with zipfile.ZipFile(root / "ounce2nx-toolkit-windows-x86_64.zip") as archive:
+                manifest = json.loads(archive.read("manifest.json"))
+            sums = (root / "SHA256SUMS").read_text(encoding="utf-8")
+            for part in ("ffmpeg", "libusb"):
+                name = manifest["sources"][part]["source"]
+                self.assertIn(hashlib.sha256((root / name).read_bytes()).hexdigest() + "  " + name, sums)
+
+    def test_windows_licences_include_libusb(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(self.toolkit, "ROOT", tmp), \
+                mock.patch.object(self.toolkit, "EXE", ".exe"), \
+                mock.patch.object(self.toolkit.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.toolkit.licences([])
+            self.assertIn("windows-tools", run.call_args.args[0])
+
+
 class ToolkitPublicationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

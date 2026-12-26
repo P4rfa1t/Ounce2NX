@@ -104,17 +104,25 @@ O2N_GUI_SYSTEM_SDL2=OFF ./scripts/build-gui.sh
 ./scripts/build-switch-tools.sh
 ./scripts/build-mtp.sh
 ./scripts/build-hacbrewpack.sh
+./scripts/build-ffmpeg.sh
+./scripts/build-astc.sh
+./scripts/build-libusb.sh
+make zbic
 O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh
 ```
 
 Run `build/gui/ounce2nx-gui.exe` or `build/settings-desktop/Ounce2NX.exe`.
 The host tools build Windows versions of `npdmtool`, `nacptool`,
 hacBrewPack, uam and the shader translator. The Windows toolkit also
-includes `external/bin/o2n-mtp.exe` for USB transfers.
+includes `external/bin/o2n-mtp.exe` for USB transfers, the ZBIC decoder,
+FFmpeg and ffprobe, the ASTC encoder and libusb. The FFmpeg and libusb
+source archives are written beside the toolkit with SHA-256 checksums.
 
 For release packaging, place `o2n-game.nso` and `Ounce2NX.nro` from the
 same revision in `build/`. Build them with devkitPro on Linux or WSL2, or
-use the workflow's `switch` artifact. Package from a Git checkout. The
+use the workflow's `switch` artifact. Also put its verified runtime decoder
+source archive at `external/ffmpeg-7.1.3.tar.xz`; packaging checks its SHA-256.
+Package from a Git checkout. The
 portable ZIP embeds the source at `HEAD` and uses the GitHub `origin` to
 identify it. Set `O2N_WINDOWS_REPO=<owner>/<repo>` to specify the source
 repository explicitly.
@@ -151,6 +159,24 @@ The Windows zip is built on Linux (`O2N_TARGET=windows`,
 (`scripts/build-macapp.sh`). The
 [release workflow](../.github/workflows/release.yml) shows every step for all
 three.
+
+For local release assembly, put any additional `*-Patch.zip` archives in
+`parts/patches/` before running `scripts/release-files.py parts dist`.
+They are copied into `dist` and included in `SHA256SUMS`.
+
+The **Check release assets** workflow accepts an existing release tag. It
+checks the full asset set and prepares a candidate checksum file if the
+published list differs. Verify any change against trusted originals before
+replacing checksums. The workflow cannot modify a release.
+
+When adding assets to a draft release, download all its existing assets into
+an empty directory, add the new files there, then run
+`python3 -I scripts/release-files.py --update-sums DIR`. Check the
+resulting `SHA256SUMS` with `python3 -I scripts/release-files.py --check-sums DIR`, then upload the new
+assets and replace the release's `SHA256SUMS` with this file. Repeat whenever
+assets change; coordinate uploads so no other assets change during the update.
+A published release needs the same process; earlier downloaded checksums will
+not cover files added later.
 
 Build the Linux files on a system as old as Ubuntu 22.04: newer glibc versions are
 refused. For your own use on a newer system, add `--allow-libs` to

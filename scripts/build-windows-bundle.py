@@ -102,7 +102,13 @@ def build(toolkit_dir, out, source_tree=None):
     sums = {name: digest for digest, name in
             (line.split(maxsplit=1) for line in
              (toolkit_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines() if line)}
-    for path in (tk, source):
+    companions = {}
+    for part in ("ffmpeg", "libusb"):
+        filename = manifest["sources"][part]["source"]
+        if not re.fullmatch(part + r"-source-[A-Za-z0-9._-]+\.zip", filename):
+            raise ValueError(f"invalid {part} source filename")
+        companions[part + "_source"] = toolkit_dir / filename
+    for path in (tk, source, *companions.values()):
         if sha256(path) != sums.get(path.name):
             raise ValueError(f"{path.name} does not match the toolkit's SHA256SUMS")
     with zipfile.ZipFile(tk) as archive:
@@ -133,7 +139,7 @@ def build(toolkit_dir, out, source_tree=None):
 
         python = bundle_python(payload)
         subprocess.run([sys.executable, "-I", ROOT / "scripts/collect-licenses.py",
-                        "gui", "tools", "windows-mingw", "bundled-sdl2", "windows-switch-tools",
+                        "gui", "tools", "windows-tools", "windows-mingw", "bundled-sdl2", "windows-switch-tools",
                         "windows-mtp", "windows-bundle",
                         *(["ooz"] if "external/bin/o2n_ooz.dll" in manifest["files"] else []),
                         "--python-dir", python,
@@ -148,12 +154,15 @@ def build(toolkit_dir, out, source_tree=None):
                 archive.comment = source_tree.encode("ascii")
         shutil.copy2(tk, payload / tk.name)
         shutil.copyfile(source, payload / source.name)
+        for companion in companions.values():
+            shutil.copyfile(companion, payload / companion.name)
         doc = {"owner": owner, "repo": name, "ref": ref, "commit": commit,
                "python": PY_NAME + "-win-x64"}
         if source_tree:
             doc.update(source_tree=source_tree, base_commit=base_commit)
         for key, filename in (("source", "source.zip"), ("toolkit", tk.name),
-                              ("hacbrewpack_source", source.name)):
+                              ("hacbrewpack_source", source.name),
+                              *((key, path.name) for key, path in companions.items())):
             doc[key] = filename
             doc[key + "_sha256"] = sha256(payload / filename)
         (payload / "payload.json").write_text(json.dumps(doc, indent=1) + "\n",
@@ -163,7 +172,7 @@ def build(toolkit_dir, out, source_tree=None):
             "First launch installs the included tools and Python into your user data folder "
             "if no usable checkout is configured.\n"
             "To switch from an existing checkout, open Setup and select Use bundled tools.\n"
-            "For portable mode, create portable.txt next to Ounce2NX.exe to keep settings "
+            "For portable mode, create portable.txt next to bin\\ounce2nx-gui.exe to keep settings "
             "and data in the data folder beside the executable. O2N_DATA_DIR can set another location.\n"
             "Licences are in bin\\resources\\licenses.\n",
             encoding="utf-8", newline="\n")

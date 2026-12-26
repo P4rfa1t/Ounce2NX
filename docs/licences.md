@@ -49,11 +49,14 @@ Texts that no fetched source carries as a file of its own are in
 
 ## Source that goes with them
 
-- For a runtime distribution include the matching runtime source, build
-  scripts and `external/ffmpeg-7.1.3.tar.xz`. The runtime links FFmpeg
-  statically. To relink with a modified library, build it with the flags
-  and allocator symbol changes in `scripts/build-avc.sh`, replace the two
-  archives under `external/avc/lib`, then run `make -C app FRONT=game`.
+- Each toolkit includes the verified `build/runtime-source/ffmpeg-7.1.3.tar.xz` used by
+  the Switch runtime. The same archive is a separate release asset. For a
+  runtime distribution include the matching runtime source and build scripts.
+  The runtime links FFmpeg statically. To relink with a modified library,
+  build it with the flags and allocator symbol changes in
+  `scripts/build-avc.sh`, replace the two archives under `external/avc/lib`,
+  then run `make -C app FRONT=game`. Use the source and build scripts from
+  the same release; rebuilding also requires the Switch build dependencies.
 - hacBrewPack (GPL-2.0): `hacbrewpack-source-<commit>.zip` in each release
   and in each app, with the Mbed TLS archive and the build script.
 - FFmpeg (LGPL-2.1-or-later): `ffmpeg-source-<version>.zip`, and libusb

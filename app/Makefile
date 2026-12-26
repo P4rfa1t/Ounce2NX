@@ -18,7 +18,7 @@ FRONT       ?= game
 INCLUDES    := ../include ../third_party/stb
 DATA        :=
 APP_AUTHOR  := Ounce2NX contributors
-APP_VERSION := 0.1.7.1-r1
+APP_VERSION := $(shell sed -n 's/^\#define O2N_VERSION "\(.*\)"/\1/p' $(TOPDIR)/../include/o2n/version.h)
 NO_ICON     := 1
 
 ifeq ($(FRONT),game)
@@ -202,6 +202,7 @@ codec.o: $(TOPDIR)/Makefile
 # the unpin trampoline, safe-reader fixups and physical fault ABI together.
 commit_asm.o: commit_asm.s $(TOPDIR)/../include/o2n/commit.h $(TOPDIR)/../include/o2n/zram.h $(TOPDIR)/Makefile
 	$(CC) $(ASFLAGS) -x assembler-with-cpp -include $(TOPDIR)/../include/o2n/zram.h -c $< -o $@
+$(GAME_THREAD_OBJS): $(TOPDIR)/Makefile
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 pacga.o: CFLAGS += -std=c11 -ffixed-x18
 # The NVN entry points (nvn.o, with the format table) run on game threads too,

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,7 @@ def test(archive):
                                "stb.txt", "portable-file-dialogs.txt", "MinGW-w64-runtime.txt",
                                "GCC-Runtime-Exception.txt", "winpthreads.txt", "hacBrewPack.txt",
                                "mbedtls.txt", "switch-tools.txt", "cJSON.txt", "lz4-library.txt",
+                               "libusb.txt", "astc-encoder.txt",
                                "python/LICENSE.cpython.txt", "python/LICENSE.openssl-3.txt"])
         for name in ("SDL2-wayland-protocols.txt", "type2-runtime.txt", "libfuse.txt"):
             if (licenses / name).exists():
@@ -59,7 +61,7 @@ def test(archive):
         print(f"test-windows-bundle: PE imports verified for {count} app and Python files")
 
         doc = json.loads((payload / "payload.json").read_text(encoding="utf-8"))
-        for key in ("source", "toolkit", "hacbrewpack_source"):
+        for key in ("source", "toolkit", "hacbrewpack_source", "ffmpeg_source", "libusb_source"):
             name = doc[key]
             o2n_fetch.safe_name(name)
             if not re.fullmatch(r"[\w.+-]+\.zip", name, re.ASCII):
@@ -88,9 +90,14 @@ def test(archive):
                 or not checkout.is_relative_to(data_dir) or not python.is_relative_to(data_dir)):
             raise ValueError("the first-run installer did not create an independent checkout")
         check_files(checkout / "build/licenses", [
-            "README.txt", "libnx.txt", "newlib.txt", "libvpx-PATENTS.txt", "hacBrewPack.txt",
+            "README.txt", "libusb.txt", "astc-encoder.txt", "libnx.txt", "newlib.txt", "libvpx-PATENTS.txt", "hacBrewPack.txt",
             "mbedtls.txt", "zbic.txt", "switch-tools.txt", "cJSON.txt", "uam.txt", "Ryujinx.txt",
             "dotnet.txt", "dotnet-ThirdPartyNotices.txt", "MinGW-w64-runtime.txt"])
+        for notice in ("libusb.txt", "astc-encoder.txt"):
+            if (licenses / notice).read_bytes() != (checkout / "build/licenses" / notice).read_bytes():
+                raise ValueError(f"toolkit licence differs from the app: {notice}")
+        import o2n_avc_source
+        o2n_avc_source.verify(checkout / "build/runtime-source" / o2n_avc_source.NAME)
         count = o2n_pe.validate(o2n_pe.tree_files(checkout))
         print(f"test-windows-bundle: PE imports verified for {count} installed toolkit files")
 
@@ -110,7 +117,7 @@ def test(archive):
         checks = {c["id"]: c for c in result(
             run(python, "-I", "-B", "-X", "utf8", doctor, "--repo", checkout, "doctor")[0])["checks"]}
         for name in ("python", "runtime", "settings_app", "hacbrewpack", "switch_tools",
-                     "shader_tools", "shader_python", "dotnet", "usb"):
+                     "shader_tools", "shader_python", "dotnet", "usb", "ffmpeg", "astc"):
             if checks.get(name, {}).get("status") != "ok":
                 raise ValueError(f"doctor: {name}: {checks.get(name, {})}")
         if checks["dotnet"]["detail"] != "bundled":
@@ -118,7 +125,17 @@ def test(archive):
 
         run(checkout / "external/xlate/o2n_xlate.exe", "selftest")
         bin_dir = checkout / "external/bin"
-        check_files(bin_dir, ["o2n-mtp.exe"])
+        check_files(bin_dir, ["o2n-mtp.exe", "ffmpeg.exe", "ffprobe.exe", "libusb-1.0.dll", "o2n-astc.exe"])
+        run(bin_dir / "ffprobe.exe", "-version")
+        # One 8x8 solid red ASTC texture in a 512-byte GOB, resized to 4x4.
+        red = bytes.fromhex("fcfdffffffffffff ffff00000000ffff")
+        job = struct.pack("<11I", 1, 4, 4, 8, 8, 0, 4, 4, 0, 0, 512) + red * 32
+        converted = subprocess.run([bin_dir / "o2n-astc.exe"], cwd=tmp, env=env, input=job,
+                                   capture_output=True, check=True, timeout=30).stdout
+        if len(converted) != 520 or struct.unpack_from("<I", converted)[0] != 512 or converted[8:24] != red:
+            raise ValueError("ASTC resize failed to preserve the solid red block")
+        run(python, "-I", "-B", "-c", "import ctypes,sys; ctypes.CDLL(sys.argv[1]).libusb_init",
+            bin_dir / "libusb-1.0.dll")
         o2n_pe.validate([("external/bin/o2n-mtp.exe", bin_dir / "o2n-mtp.exe")])
         run(bin_dir / "o2n-mtp.exe", "storages")
         print("test-windows-bundle: Windows USB helper initialized WPD")
