@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "o2n/codec.h"
+#include "o2n/nvn_pack.h"
 #include "o2n/util.h"
 
 typedef struct {
@@ -58,11 +59,26 @@ static inline uint64_t o2n_shader_variant(const uint8_t *ctl, uint32_t len, bool
     return tag;
 }
 
+/* Match the control header written by o2n_placeholders.py. */
+static inline void o2n_shader_head(uint8_t head[0x48], const uint8_t *ctl)
+{
+    o2n_memcpy(head, ctl, 0x48);
+    o2n_memset(head + 0x30, 0, 4);
+}
+
+static inline uint64_t o2n_nvn_control_hash(const uint8_t *p, size_t n)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++) {
+        h = (h ^ p[i]) * 0x100000001b3ull;
+    }
+    return h;
+}
+
 static inline uint64_t o2n_shader_hash(const uint8_t *ctl, const void *code, uint32_t size)
 {
-    uint8_t head[72], md[32];
-    o2n_memcpy(head, ctl, sizeof(head));
-    o2n_memset(head + 48, 0, 4);
+    uint8_t head[0x48], md[32];
+    o2n_shader_head(head, ctl);
     O2nSha256 h;
     o2n_sha256_init(&h);
     o2n_sha256_update(&h, head, sizeof(head));
@@ -73,6 +89,19 @@ static inline uint64_t o2n_shader_hash(const uint8_t *ctl, const void *code, uin
         key = key << 8 | md[i];
     }
     return key;
+}
+
+/* Registration receives the normalized snapshot from ctl_hashes. Resolve
+   the original key before the caller applies any stage variant tag. */
+static inline uint64_t o2n_shader_registration_key(const uint8_t head[0x48], const uint8_t *code,
+                                                   uint32_t size, uint32_t constants)
+{
+    uint64_t key;
+    uint32_t room = constants < size ? constants : size;
+    if (o2n_placeholder_key(code, room, o2n_nvn_control_hash(head, 0x48), &key) > 0) {
+        return key;
+    }
+    return o2n_shader_hash(head, code, size);
 }
 
 typedef struct {

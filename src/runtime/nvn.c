@@ -7003,15 +7003,6 @@ void o2n_nvn_shader_cache_stats(uint32_t *used, uint32_t *full)
     *full = __atomic_load_n(&g_shader_cache_full, __ATOMIC_RELAXED);
 }
 
-uint64_t o2n_nvn_control_hash(const uint8_t *p, size_t n)
-{
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (size_t i = 0; i < n; i++) {
-        h = (h ^ p[i]) * 0x100000001b3ull;
-    }
-    return h;
-}
-
 /* Stable primary indices preserve the original lowest-slot lookup when
    different keys for an address share the same control header. Lock held. */
 static uint32_t shader_cpu_bucket(uint64_t cpu, uint32_t ncode, uint64_t same)
@@ -7164,8 +7155,7 @@ static uint64_t code_key(const uint8_t *head, uint64_t hh, const uint8_t *code, 
 static void ctl_hashes(const uint8_t *ctl, uint8_t head[0x48], uint64_t *hh, uint64_t *same)
 {
     uint8_t idless[0x48];
-    o2n_memcpy(head, ctl, 0x48);
-    o2n_memset(head + 0x30, 0, 4);
+    o2n_shader_head(head, ctl);
     o2n_memcpy(idless, head, sizeof(idless));
     o2n_memset(idless + 0x20, 0, 0x10);
     *hh = o2n_nvn_control_hash(head, 0x48);

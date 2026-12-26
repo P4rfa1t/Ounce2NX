@@ -38,6 +38,35 @@ int main(void)
     assert(o2n_shader_hash(ctl, upload, sizeof(upload)) != key);
     assert(o2n_shader_hash(ctl, saved, sizeof(saved)) == key);
 
+    /* Two rows produced by o2n_placeholders.take_out for one code area. */
+    const uint8_t placeholder[128] = {
+        'O', '2', 'N', 'S', 'H', 'K', 'E', 'Y', 2, 0, 0, 0, 0, 0, 0, 0,
+        0xe4, 0xf4, 0x61, 0xbb, 0x84, 0xf1, 0x36, 0x5c,
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
+        0x85, 0x8f, 0x34, 0x2e, 0x4f, 0xfa, 0xd2, 0xfa,
+        0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12,
+    };
+    uint8_t head[0x48];
+    ctl[0x40] = 64;
+    ctl[0x44] = sizeof(placeholder);
+    o2n_shader_head(head, ctl);
+    assert(o2n_shader_registration_key(head, placeholder, sizeof(placeholder), 64) ==
+           0x123456789abcdef0ull);
+    assert(o2n_shader_registration_key(head, placeholder, 32, UINT32_MAX) ==
+           o2n_shader_hash(head, placeholder, 32));
+    assert(o2n_shader_registration_key(head, placeholder, sizeof(placeholder), 32) ==
+           o2n_shader_hash(head, placeholder, sizeof(placeholder)));
+    assert(o2n_shader_registration_key(head, saved, sizeof(saved), 64) ==
+           o2n_shader_hash(head, saved, sizeof(saved)));
+    ctl[0x20] = 1;
+    o2n_shader_head(head, ctl);
+    assert(o2n_shader_registration_key(head, placeholder, sizeof(placeholder), 64) ==
+           0xfedcba9876543210ull);
+    ctl[0x20] = 2;
+    o2n_shader_head(head, ctl);
+    assert(o2n_shader_registration_key(head, placeholder, sizeof(placeholder), 64) ==
+           o2n_shader_hash(head, placeholder, sizeof(placeholder)));
+
     O2nShaderIdentity index[3] = {0};
     o2n_sha256(ctl, sizeof(ctl), index[1].digest);
     index[1].key = key;
