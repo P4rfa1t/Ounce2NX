@@ -2,17 +2,61 @@
 
 What each release fixes, adds, improves or removes.
 
-## 0.1.7.1-r4-dev
+## 0.1.7.1-r4
 
-Development build after `v0.1.7.1-r3`. No release tag has been created.
+Rebuild shader packs when multiple control variants share the same code.
+Update the desktop app and console together for LAN installs.
 
-- Enable Performance frame generation for Fire Emblem and Quality for Persona
-  3 Reload. Both profiles shipped with frame generation off in r3.
-- Protect GPU copy ranges, cross-queue bindings and presentation command slots.
-  Rebuild shader packs when multiple control variants share the same code.
-- Include converted files in SD transfers and recover interrupted title builds.
-- Pair LAN installs and confirm each title. Update the PC and console together.
-- Include the matching Switch decoder source and Windows helper tools.
+### Added
+
+- Frame generation: added native frame generation and a 45 FPS target that
+  presents three frames every four refreshes on a 60 Hz display.
+- Game profiles: added memory and rendering options for The Adventures of
+  Elliot: The Millennium Tales, including texture streaming, GPU memory
+  trimming and 720p output.
+- Desktop app: paired LAN installations now require confirmation for each
+  title. Interrupted title builds can be recovered.
+
+### Improved
+
+- Game defaults: enabled Performance frame generation for Fire Emblem:
+  Fortune's Weave and Quality for Persona 3 Reload. Enabled RAM compression
+  (`ram_compression = on`) for Pokopia (PR #28).
+- Splatoon Raiders: tuned GPU mapping and reduced memory use for reflections
+  and collection pictures. Enabled Performance frame generation when the
+  local network pack is available.
+- Runtime memory & SD card reads:
+  - Staged audio from up to four pools using 1, 2 or 12 MiB buffers and
+    extended sequential read-ahead to four streams.
+  - Lowered the `gpu_cold` threshold to 16 MiB for pools with flags `0x21`.
+    Separated `oom_waits` from SD card restore waits and clarified the
+    `lazy-heap pools` log entry.
+- NVN & graphics: made GPU fence polling non-blocking, expanded the GPU
+  report timestamp ring from 256 to 1,024 entries and limited the fence
+  wait in `fg_free()` to 500 ms. Handled device queries `0x74` and `0x7a`
+  explicitly and shared shader control-header and registration-key helpers.
+- Video: reduced H.264 input slots to 1 MiB, saving 12 MiB. Added up to
+  16 retries for video memory mapping under memory pressure and a fallback
+  to the launcher heap for decoder output.
+- Logging: writes now default to every 1 s and SD card syncs to every 2 s.
+  GPU hang detection runs whenever logging is enabled.
+- Packaging & CI: included converted files in SD transfers, bundled the
+  matching Switch decoder source and Windows helper tools, and expanded
+  CI checks. Publication checks now inspect the exact staged Git blobs.
+
+### Fixed
+
+- Runtime memory: released leaked ZRAM pins so pages can be reclaimed.
+- NVN replay: guarded `OP_COPY_*` and `OP_CLEAR_BUF` against null or invalid
+  GPU addresses and protected cross-queue bindings and presentation command
+  slots. Fixed a GPU queue wait that could stall Splatoon Raiders.
+- Start screen: initialized the boot window before creating the framebuffer
+  to fix error `0x1759`.
+- Video decoder: handled backpressure and deferred resource retirement until
+  the decoder finished using the buffers.
+- Packed titles & RomFS: respected the `IStorage` base offset (PR #27),
+  fixed cache-key collisions between parts and clamped read-ahead to the
+  end of each part.
 
 ## 0.1.7.1-r3
 
