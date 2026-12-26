@@ -803,6 +803,23 @@ static void log_snap(const Snap *s, const char *who)
     }
 }
 
+/* A full report may wait briefly for an active reclaim. The frequent
+   profile samples below skip busy locks rather than spending a frame waiting. */
+static bool report_pause(void)
+{
+    const u64 start = armGetSystemTick(), budget = armNsToTicks(50000000ull);
+    if (o2n_pause_try()) {
+        return true;
+    }
+    do {
+        svcSleepThread(1000000);
+        if (armGetSystemTick() - start >= budget) {
+            return false;
+        }
+    } while (!o2n_pause_try());
+    return true;
+}
+
 /* The report's body; the caller logs its first line. */
 static void report(void)
 {
@@ -861,7 +878,11 @@ static void report(void)
     }
     g_ndumps = 0;
     memset(g_peek_out, 0, sizeof(g_peek_out));
-    o2n_pause_lock(); /* not while a memory reclaim has the game paused */
+    if (!report_pause()) {
+        O2N_INFO("stall: skipped thread snapshots: pause lock busy for 50 ms");
+        o2n_romfs_io_report();
+        return;
+    }
     for (uint32_t i = 0; i < total; i++) {
         snap_thread(&g_snaps[i], true);
     }
@@ -920,9 +941,12 @@ static void gap_sample(uint32_t gap, uint64_t ms, uint32_t frame)
     for (uint32_t i = 0; i < n && total < STALL_THREADS; i++) {
         g_snaps[total++].handle = handles[i];
     }
+    if (!o2n_pause_try()) {
+        O2N_INFO("stall: skipped freeze sample %u at frame %u: pause lock busy", gap, frame);
+        return;
+    }
     g_ndumps = STALL_DUMPS; /* no memory dumps in a short sample */
     const u64 t0 = armGetSystemTick();
-    o2n_pause_lock();
     for (uint32_t i = 0; i < total; i++) {
         snap_thread(&g_snaps[i], true);
     }
@@ -1261,7 +1285,9 @@ static void prof_start(uint32_t frame, uint64_t ms)
         g_prof_frame = frame;
     }
     uint32_t busy = 0;
-    o2n_pause_lock();
+    if (!o2n_pause_try()) {
+        return;
+    }
     for (uint32_t i = 0; i < n; i++) {
         Snap s;
         memset(&s, 0, sizeof(s));
@@ -1378,8 +1404,10 @@ static void prof_tick(void)
     if (g_prof_ticks >= PROF_MAX_SAMPLES) {
         return;
     }
+    if (!o2n_pause_try()) {
+        return;
+    }
     g_prof_ticks++;
-    o2n_pause_lock();
     for (uint32_t t = 0; t < g_prof_nthreads; t++) {
         prof_sample(t);
     }
@@ -1778,7 +1806,9 @@ static void play_tick(uint32_t f)
     }
     play_find_game();
     Handle hs = o2n_gfx_service_handle();
-    o2n_pause_lock();
+    if (!o2n_pause_try()) {
+        return;
+    }
     if (hs) {
         play_sample(0, hs);
     }

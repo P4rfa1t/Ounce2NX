@@ -68,6 +68,31 @@ static const char *ec_name(uint32_t ec)
     }
 }
 
+/* Snapshot the fault target before optional reports. Kernel metadata only:
+   don't take the pause lock or touch the faulting address. */
+static void fault_memory(const ThreadExceptionDump *ctx)
+{
+    const uint64_t far = ctx->far.x;
+    const bool write = (ctx->esr & 0x40) != 0;
+    MemoryInfo mem;
+    u32 page;
+    const Result rc = svcQueryMemory(&mem, &page, far);
+    if (R_SUCCEEDED(rc)) {
+        O2N_ERR("fault memory: %s 0x%lx in 0x%lx+0x%lx type 0x%x perm 0x%x attr 0x%x page 0x%x",
+                write ? "write" : "read", (unsigned long)far, (unsigned long)mem.addr,
+                (unsigned long)mem.size, mem.type, mem.perm, mem.attr, page);
+    } else {
+        O2N_ERR("fault memory: %s 0x%lx query failed (0x%x)", write ? "write" : "read",
+                (unsigned long)far, rc);
+    }
+    u64 used = 0, total = 0;
+    if (R_SUCCEEDED(svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) &&
+        R_SUCCEEDED(svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0))) {
+        O2N_ERR("fault memory: %lu KiB physical memory free",
+                (unsigned long)((total > used ? total - used : 0) >> 10));
+    }
+}
+
 /* First crash only. Never materialize an absent chunk, wait on an owner,
    follow untrusted pointers recursively or read across a region boundary. */
 static void record_dump(unsigned reg, uint64_t addr)
@@ -247,6 +272,9 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
     O2N_ERR("crash #%u on thread %lu: %s (desc 0x%x, esr 0x%x) at %s, lr %s, far 0x%lx", n,
             (unsigned long)tid, ec_name(ec), ctx->error_desc, ctx->esr, pc, lr,
             (unsigned long)ctx->far.x);
+    if (!n && (ec == 0x24 || ec == 0x25) && !(ctx->esr & 0x400)) { /* valid FAR */
+        fault_memory(ctx);
+    }
     /* A fault in the lazy heap that the exception entry passed on. */
     bool out_of_memory = false;
     if (ec == 0x24 && g_o2n_commit.restore_gave_up &&
