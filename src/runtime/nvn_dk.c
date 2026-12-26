@@ -39835,6 +39835,21 @@ static void replay_split(uint64_t v[8])
     v[7] = g_ld_read_ticks;
 }
 
+/* The control section hash o2n_placeholder_key() matches, as nvn.c
+   ctl_hashes() makes it: FNV-1a of the first 0x48 bytes, with the size word
+   at 0x30 zero. */
+static uint64_t shader_control_hash(const uint8_t *ctl)
+{
+    uint8_t head[0x48];
+    memcpy(head, ctl, sizeof(head));
+    memset(head + 0x30, 0, 4);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < sizeof(head); i++) {
+        h = (h ^ head[i]) * 0x100000001b3ull;
+    }
+    return h;
+}
+
 /* One immutable copy for the key, constants and diagnostic file. Never
    retire mixed upload memory: it also backs buffers consumed by LDG. */
 static uint32_t register_shader(NvnCall *c)
@@ -39856,7 +39871,11 @@ static uint32_t register_shader(NvnCall *c)
         code = copy;
     }
     const uint8_t *head = c->p[2];
-    uint64_t key = o2n_shader_hash(head, code, size);
+    uint64_t key = 0;
+    if (o2n_placeholder_key(code, constants < size ? constants : size,
+                            shader_control_hash(head), &key) <= 0) {
+        key = o2n_shader_hash(head, code, size);
+    }
     pack_open();
     PackPart *part;
     uint64_t alt = swap_key(key);
