@@ -1,8 +1,413 @@
 # Ounce2NX development handoff
 
-Release and integration status for `v0.1.7.1-r2` as of 2026-12-25. Read
+Integration status for `0.1.7.1-r4-dev` as of 2026-12-27. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
+
+## December 27 - Main integration
+
+The main tree adds 45 FPS frame generation, memory and GPU safety changes,
+and the remaining native Raiders diagnostics and localized wrapper icons.
+Raiders reflection, queue event and collection picture patches are scoped to
+update 65536. The A6 generator and regression checks remain separate tools
+for reproducing the reference build. These changes have not been deployed.
+
+## December 27 - Raiders native integration validation
+
+The focused native commit `e2c33d8` is on `origin/main` and credits the
+reference port. A6 remains the installed comparison build.
+
+The native candidate uses the existing P3R/FE-style reclaim, cold pools,
+512 MiB SD swap and shader RAM compaction. It bounds optional diagnostic
+pause acquisition and logs the first fault's mapping state without reading
+the fault address. The Raiders profile offers the native Performance
+frame generator with an automatic target when the local network pack is
+present. Explicit player choices are preserved. See
+[the runtime notes](docs/raiders-runtime.md) for reference-port credit.
+
+The isolated native build `00b81957a12742de` passed patched uam, ELF/NSO
+Build ID matching and runtime library checks. The native pause timeout
+and the existing main working-tree 45 FPS scheduling tests passed
+C11/UBSan. The candidate profile's network gate and the explicit off
+and target overrides passed a separate host test. All 26 Windows
+compatibility tests passed. This native candidate was not deployed;
+A6 `687979792fbf2a82` remains the hardware comparison build. The 45 FPS
+changes were tested in the main working tree separately and are not
+included in the focused native candidate build.
+
+## December 27 - Raiders A6 runtime and loading comparison
+
+A6 is generated from pinned reference `5bccd71` using
+`scripts/raiders-reference.py MIRROR OUT --a6` in the Raiders worktree.
+The generator's default still reproduces the A5 source. The A6 patch
+and generated `game.ini` reproduced byte for byte with a clean input.
+The Switch runtime build `687979792fbf2a82` uses patched uam, with matching
+ELF and NSO Build IDs and a passing runtime library inventory check. The
+local archive is `build/raiders-port/build/Raiders-A6-687979792fbf2a82-runtime.zip` relative
+to the main checkout. It includes the NSO, template NPDM, game.ini and
+checksums. The generated dynamic floor is 576x324. Keep the same effective
+settings in A5 and A6 for the loading comparison.
+
+A6 uses `zram_card_mib = 512`, `fourth_core = service`, 64 MiB launcher
+heap, 24 MiB NPDM system resource and the existing 96 MiB texture-extra
+budget. It retains A5's compression, cold pool, segmented audio and
+shader overlays. The later reference's 768 MiB card, 320 MiB texture
+reserve, accelerated cold scans and renewed SD aging were assessed and
+excluded from this build.
+
+- A5 first load touched 0 MiB free at frame 884 in `last.log:151944` and
+  frame 934 in `prev.log:147290`. Respective reclaim totals were 899 and
+  740 MiB by those samples. The runs recovered to 82 MiB at frame 1075
+  (`last.log:161863`) and 171 MiB at frame 1118 (`prev.log:171618-171621`).
+  The older log ends during resource reads. The latest run played through
+  more than ten minutes and ultimately stopped at 18172 frames.
+- The pinned fork reserves 48 MiB for kernel mapping metadata and
+  configures part of its segmented audio allocation to use menu memory.
+  The local variant uses a 24 MiB metadata reservation and keeps audio
+  in application RAM. The fork's actual menu memory grant at first load
+  is unknown. A5's late crash had 7864 KiB of mapping resource left, below
+  the 8 MiB gate used by several reclaim paths. Its first-load trough
+  still had 11660 KiB available. The published reference also had a
+  lower dynamic resolution floor (576x324 versus A5's 864x486), different
+  firmware and different runtime clocks. Compare the same route and
+  settings before attributing the loading difference to any one factor.
+- The A5 swap file had 573 of 768 blocks occupied at the late stop, with
+  zero no-free-block reports. A larger swap can hold more eligible cold
+  data. The first-load peak also includes live resources, which must
+  stay resident until safe to evict.
+- Ordinary covered maps preserve 16 MiB for real CPU fault recovery by
+  checking physical headroom before the map. Unrelated allocations can
+  race with this check. Restore decodes before a complete, guarded map
+  and writeback. Failed reads, decodes and maps keep the compressed
+  record. NVN stops on failed restoration immediately before resource
+  use, or a failed GPU teardown that would let the game reuse backing.
+  The watchdog checks progress independently of optional reports.
+- The FE/P3R-derived shader changes compress eligible prefetched modules
+  in RAM (up to 64 KiB with the pinned codec), with file-read fallback,
+  and start small shader code allocations at 512 KiB when the first
+  shader fits. Check the reported shader prefetch saved KiB during a
+  hardware run. SD writes flush and verify before publishing a copy.
+  Check restore times and stutter with SD I/O enabled.
+
+C11/UBSan checks exercised malformed RAM copies, failed card reads,
+failed holds, ordinary admission rejection, fault retry, successful
+restoration and bounded diagnostic pause. Python discovery on the
+worktree ran 391 tests (379 passed, 12 skipped) before the generator
+opt-in was added. A5/A6 generator replay covered the final opt-in.
+Neither first-load improvement nor long-run stability has been retested
+on hardware. The localized runtime-only NSP used the user's corrected
+JPEG in all 16 Control slots, retained the save owner and verified PFS0
+payload hashes. DBI accepted the NSP and, after reconnect, accepted the
+512 MiB game.ini at the existing Raiders path. No reread or second NSP
+upload. Shader data, personal settings and saves were left untouched.
+Verify runtime Build ID `687979792fbf2a82` before comparing first-load
+behavior and keep frame generation off for that comparison.
+
+## December 27 - Raiders A5 hardware results and A6 safety review
+
+Both A5 logs in `build/raid-review-tqq9k0wt` identify runtime
+`3b893f14efea1ef0`. Paths in this section refer to the main checkout's
+local build directory. Both runs requested 1280x720 with dynamic resolution
+(floor 864x486), no upscaling, texture limit 256, 30 FPS, debug logging
+and diagnostics off. The latest run used `fourth_core = service`, the
+previous run used `on`. The previous run has no conclusive termination
+record. The freeze files belong to the older boot 131d5c66292. The A5
+pause-lock fix still needs a diagnostics-on hardware retest.
+
+- `last.log:313221` records a write translation fault (ESR 0x92000047)
+  at `main+0x31c68e0`, FAR 0x6ac75a45a0. The instruction is
+  `stp xzr,xzr,[x9,#0x20]!`; the target matches x9+0x20. Lines
+  313211-313220 record repeated emergency reclaim passes saving zero MiB.
+  Lines 313295-313299 report zero free physical memory, 4281 MiB logically
+  mapped (4514 MiB peak), zero failed game maps, 18172 frames and launcher
+  heap peak 55860/65536 KiB. Terminal fault restoration and page state
+  are missing, so the direct cause is still unconfirmed.
+- The 30 complete 600-frame windows cover 18000 frames in 615.84 s,
+  averaging 29.228 FPS. Of these, 28 frames take at least 100 ms. Frame
+  2342 takes 994 ms, including 935 ms blocked on a pool (line 170135).
+  Frame 18141 spends 124 ms restoring 544 compressed chunks. The five
+  queues have no reported GPU channel error at stop (313268-313269).
+- Lines 313314-313342 record 2180 MiB currently given back from GPU-only
+  and own memory, 832 MiB of idle chunks, 810 MiB in 241 cold pools
+  (2 MiB mapped), and 675 hush attempts with 16 incomplete holds.
+  The SD store is 192 MiB with 573/768 occupied 256 KiB blocks and zero
+  lost/retried copies. Its largest write takes 164 ms and largest read
+  takes 58 ms. These memory totals overlap. Preserve the successful
+  compression and cold-pool mechanisms. Debug output also overflowed
+  the log ring (line 180469).
+
+Reference fork review: `bl3ff0/Ounce2NX` HEAD `a8ec308` (December 26)
+adds six commits since the pinned `5bccd71`. Runtime memory changes in
+`fa78733` and `5f13e7b` raise card spill from 192 to 768 MiB, raise the
+texture reserve from 200 to 320 MiB, accelerate cold scans below 350 MiB
+and allow sufficiently aged restored copies to spill again. The new
+large own-chunk spill has explicit card occupancy and write budgets.
+`1a4f589` adds experimental frame generation, disabled by default.
+The other commits concern documentation and build support. The fork
+reports 40/47-minute OOMs in older builds and 20/9-minute short runs in
+its latest tested variant. Long endurance, island floor artifacts, and
+online, full story, docked and packed-title modes remain open. Its
+hardware, clocks, launcher budget and menu lending differ from A5.
+No newer fork runtime code has been integrated in this review.
+
+Initial A6 proposals, superseded by the implementation above:
+
+1. Protect the 16 MiB fault-remap reserve across normal runtime and GPU
+   admission. Let actual fault recovery consume the reserve. Record the
+   full map/restore result, QueryMemory state, permissions, FAR, PC, free
+   memory and ownership in terminal diagnostics. Use bounded waits and
+   explicit outcomes for partial mappings.
+2. Make ownpack decode, SD reads, BUSY publication and restoration
+   transactional. Preserve the source copy and ownership on failure.
+   Track protection rollback and prevent exposure of unfilled pages when
+   hush holds are incomplete. Exercise injected decode/read/map failures.
+3. Move watchdog progress and the existing 15-second stop condition out
+   of the diagnostics-only branch. Bound optional report waits and keep
+   progressing slow loads alive. Default the reference profile to core
+   service mode, retain four-core NPDM and allow explicit overrides.
+4. Propagate NVN unmap failures through run splits, aliases and pool
+   finalization. Keep backing, handles and address reservations until
+   all relevant GPU fences and unmaps complete. Track partial success,
+   parent generations and retries, with a terminal safe stop if needed.
+5. Integrate the newer card aging and cold strategies after integrity
+   checks, preserving demand priority, dirty flush, write budgets and
+   actual reclaimed-byte accounting. Test 768 MiB spill and separately
+   compare texture_extra_mib 96 vs 48. Adapt FE/P3R shader RAM compaction,
+   CRC/restore checks, early reclaim, hot backoff and safe GPU healing to
+   the reference runtime. Preserve shader scratch compatibility and the
+   existing audio subdivision. Game-specific FE/P3R addresses, shaders,
+   audio sizes and FG masks are unsuitable for direct reuse.
+
+Keep native 30 FPS and current A5 graphics settings for the first A6
+comparison. Test diagnostics off/on in the same route, repeated menu,
+equipment and island transitions, then 20/45/60-minute sessions with
+memory pressure and actual Build IDs. Record minimum free memory,
+failed maps/restores, card-copy integrity, long frames, GPU errors and
+compression net savings. Reproduce the reported colored floor on a
+fixed island before changing shaders, with draw/texture format and
+shader-key diagnostics. The current A5 log shows unsupported VRS and
+shader scratch limitations but establishes no cause for the colored
+floor. Keep frame generation off during native stability tests.
+
+### Localized A5 wrapper
+
+`build/Raiders-A5-localized.nsp` is a runtime-only package (2046168 bytes,
+SHA-256 `bb980aae87d71b05579220f919733b830e5293e0fc667a9fae2b8e1fdf5a4bc7`).
+The archive pointer is `build/raid-a5-localized-out`. NSO, ELF, game.ini
+and the five-shader overlay match A5 byte for byte. Both game profiles
+now include Japanese, Korean, Traditional Chinese and Simplified Chinese
+names, with English fallback. The isolated worktree packer accepts local
+`icon_dir` for runtime-only wrappers; `scripts/raiders-icons.py` prepares
+five original Ounce2NX compatibility icons and
+`scripts/raiders-package-localized.py` reuses an existing reference build.
+Original game Control art was unavailable in the local dump. All 16 NACP
+names, 16 staged icons (five distinct hashes), language flags, save owner,
+PFS0/NCA content hashes and archive checksums passed. The produced wrapper
+has not been installed or checked on HOME hardware. Full Python discovery
+ran 391 tests (379 passed, 12 skipped); the final Windows compatibility
+suite passed all 27 tests after the runtime-only guard was added.
+
+## December 26 - Raiders A5 bounded diagnostic pause (build history)
+
+A4 (`cc6015ece1f12823`) reached full 3D play on the CampShip deck with
+254 MiB free, zero failed maps, a 55,232 / 65,536 KiB launcher heap peak,
+zero GPU errors across all five queues, matching cross-queue events and
+660 MiB in cold pools. At 99 seconds and frame 1,799, diagnostic sample 1
+blocked in `report()` waiting on the pause lock until the 15-second
+supervisor watchdog ended the game.
+
+A5 adds the bounded pause lock transformation to
+`scripts/raiders-reference.py` in the isolated Raiders worktree. The report,
+freeze sample and both freeze and play profiles wait up to 500 ms for
+that lock, log the current owner on timeout and skip the snapshot.
+Reclaim, starvation relief and `sv_pause` publish their owner tags.
+The A4 64 MiB heap, A3 on-demand framebuffer, A2 NSO streaming and all 75
+reference entries are retained. Only the reclaim header, reclaim runtime
+and stall runtime differ from the A4 generated source.
+
+Build `3b893f14efea1ef0` (full GNU ID
+`3b893f14efea1ef088f98468c7a3d9e0a9292e92`) is in `build/raid-ref08`.
+The `reference-out` file points to the archive containing the runtime-only
+`titles/Splatoon Raiders.nsp`, NSO, ELF, `game.ini`, `shaders.fix.pack` and
+`SHA256SUMS`. The configuration and shader overlay match A4 byte for byte.
+The NSP SHA-256 is
+`cb3eb88eee9736f559646d5d2eb2645e80f1c2bf814d10679f1abe02dff9da41`.
+
+The focused C11/UBSan test in `tests/check_raiders_pause_lock.py` passed
+against the generated source, covering timeout, owner tracking, immediate
+try, early release, deadline release and tick wraparound. Python syntax,
+UTF-8/LF, patched uam (`limitlessNX shaders: 8`), runtime license map,
+matching ELF/NSO build IDs, NSP PFS0/NCA hashes and archive SHA-256 checks
+passed. Subsequent diagnostics-off hardware results are recorded in the
+December 27 section above. Diagnostic sample skipping under contention
+still requires a diagnostics-on retest.
+
+## December 26 - Raiders A4 built and installed (64 MiB launcher heap)
+
+A3 (`261bedb8e06c990d`) booted cleanly with `framebuffer on demand`, zero
+`0x559`/`0x1159`, zero GPU channel errors across all five queues, zero
+failed game maps, 415 MiB managed by cold pools (2 MiB resident), ~30 FPS
+through frames 1–600 and 143 MiB free at stop. It stopped during CampShip
+loading when the 48 MiB launcher heap hit 49,136 / 49,152 KiB (24 MiB
+nvdrv transfermem + 17.2 MiB reference tables left <6 MiB headroom),
+causing `NVN: texture table full` then `NVN: program table full` and a
+NULL dereference at `main+0x7dbba4`.
+Build `cc6015ece1f12823` in `build/raid-ref07` (`reference-out` points to
+the package directory) raises the isolated reference launcher heap from
+48 MiB to 64 MiB (+16 MiB runtime headroom, still 16 MiB smaller than
+upstream's 80 MiB), built with patched `o2n-uam` (`limitlessNX shaders: 8`).
+License map, PFS0/NSP packaging and SHA-256 checksums passed; A4 NSP
+installed to Switch (`hr=0x00000000`). Same A3 `game.ini` and five-entry
+`shaders.fix.pack` retained. Verify CampShip loading, runtime heap peak
+and sustained play on hardware.
+
+## December 26 - Raiders A3 built, hardware boot pending
+
+Build 261bedb8e06c990d in build/raid-ref06 (reference-out points to the
+package directory) uses the raiders-port reference generator. A2 config,
+shader overlay, streaming NSO support and 48 MiB launcher heap unchanged.
+Graphics startup and DLC budgeting reserve driver transfer memory only.
+The game opens its layer without a synthetic black frame. Only explicit
+SHOW requests allocate a solid-colour framebuffer until NVN takes over.
+Host C11/UBSan mocks check-fb.c and check-start.c covered failure, retry,
+window handoff, reservation cleanup and thread fallback. NSO stream tests,
+Docker build, runtime map, PFS0 and checksum checks passed. No deployment.
+Verify the new build and 'framebuffer on demand' in the next device log,
+then NVN selftest, layer open and first game present. Check for recurrence
+of 0x559, 0x1159 and sdk+0x1a4540. Host mocks do not validate Switch VI.
+
+## December 26 - Raiders A2 stops before first present
+
+Both last.log and prev.log in build/raidA2-run-tsqkmp5a confirm build
+81d00a52711e6594 passed NSO loading. Line 341 shows default framebuffer
+creation failed with libnx OutOfMemory (0x559). The reference startup
+estimate is 7680 KiB for two padded 1280x720 RGBA buffers versus a largest
+block of 7360 KiB in the 48 MiB launcher heap. Each run then logged 274
+NVN service calls failing with NotInitialized (0x1159) and svcBreak at
+sdk+0x1a4540 on line 991. Lines 1028-1029 show 67 maps, zero failures,
+2807 MiB free and zero presents. Ignore stale freeze boot 131d5c66292.
+Next test local on-demand framebuffer creation in the reference generator.
+Keep the launcher heap unchanged. Confirm graphics startup and first present.
+
+## December 26 - Raiders A2 transfer history
+
+Reference generator in the raiders-port worktree now imports the local
+NSO/codec pair and streaming boot reader. Build 81d00a52711e6594 is in
+build/raid-ref05 (reference-out points to the separate package directory).
+The original A game.ini and shaders.fix.pack are byte-identical to A2.
+Host C11 stream tests passed. The actual update 65536 main decoded with
+flags 0x7f and segment hashes checked, peak read 65536 bytes. Unknown
+bits 7 through 31 were rejected individually. Runtime map, package entries
+and checksums passed. Python discovery in the port worktree ran 390 tests,
+377 passed and 13 skipped (build/raid-ref05-tests.log).
+DBI accepted the verified 1849048-byte A2 NSP via SD Card install (put
+returned zero). No device readback or changes to configuration or shaders.
+Both subsequent logs confirmed this build.
+
+## December 26 - Raiders reference blocked at NSO header
+
+The 22:03:20 screenshot and last.log in build/raidA-screen-bsz_vlji agree.
+Build 2bf1c1f73716bea0 passed selftest and read 52 profile patches for
+update 65536 before rejecting main flags 0x7f. The reference parser accepts
+only 0x3f. Port the local ExecuteOnlyMemory bit (0x40) handling into the
+reference generator and test unknown-bit rejection before rebuilding.
+Game execution and memory behavior remain untested. Device read only.
+
+## December 26 - Raiders reference transfer history
+
+DBI accepted reference 2bf1c1f73716bea0 and its 13488-byte shaders.fix.pack.
+After the initial config timeout, directory metadata on reconnect showed
+both shader packs and no game.ini. Direct upload of the 8536-byte reference
+configuration succeeded. No file readback, repeat installation or personal
+settings changes. Enhanced not transferred. Build confirmed in the later boot log.
+
+Isolated branch `feature/raiders-full-port`, worktree `build/raiders-port`,
+based on 1353fe3 without the main checkout's concurrent uncommitted changes.
+Do not clean build directories: the worktree holds uncommitted source.
+Local pointers `build/raid1226-6trz74xh/reference-out` and `enhanced-out`
+select separate directories with SHA256SUMS, NSO, ELF, wrapper and game.ini.
+Same local program ID, not two titles. Do not mix configurations.
+
+- Reference 2bf1c1f73716bea0: pinned bl3ff0/Ounce2NX 5bccd71, MIT, isolated
+  runtime, not merged into the shared engine. Generate via the worktree's
+  scripts/raiders-reference.py with the bare mirror and a new output path.
+  Use the local patched uam. The generated prepare_shaders.py takes the
+  local translation directory and --out; use the five-entry shaders.fix.pack
+  with this profile. Do not replace an existing overlay without checking its
+  keys. Alias heap, hush, audio parts, cold pools, late textures, dynamic
+  resolution, TAA and ink patches are in this variant. No menu borrowing or
+  additional process privileges. Local 48/24 MiB limits, 8 MiB prefetch,
+  4 MiB small-map floor, 1 MiB lazy threshold, 16 MiB admission reserve.
+  This is not identical to upstream. No local diagnostic probes in this mode.
+- Enhanced e08ae7d7f58bd769: local runtime with 32 MiB GPU headroom, quick
+  ordinary GPU mappings and watchdog pause target. Preserves local probes,
+  512 MiB swap, compact shaders and normal restore safeguards. No reference
+  overlay required. This does not include the alias runtime or ink changes.
+- Both builds passed map/license checks and runtime configuration parsing.
+  Checked 61 and 48 unique main sites against update 65536 respectively,
+  cave assembly, five shader round trips, enhanced nvn_range boundaries,
+  wrapper manifest and three PFS0 content hashes each. No Switch test, GUI
+  integration, or other-title end-to-end regression yet. Check active settings
+  overrides, shader overlay and SD data compatibility before first boot.
+  Compare frame 1799, pause progress, character hands, camp, ink interactions,
+  transitions, audio and sustained memory at 30/60 minutes.
+
+## December 26 - High audit follow-up (local verification)
+
+- Runtime `99bebfba4f965fc3` and Settings built locally. Runtime link inventory,
+  build ID, public tree, translation lookups and 46 caves passed. No deployment,
+  hardware run, remote CI run or release change. The earlier runs below predate
+  these edits.
+- Default Windows Python ran 426 tests with 422 passes and four skips (FE and
+  P3R local translations, ThreadSanitizer and Linux pthreads). The pthreads
+  movie test passed separately on Linux. All 83 Linux C11 tests passed.
+  The separate MSYS2 Python run failed the audio trim path comparison and
+  skipped 26 tests. The same audio test passed with default Windows Python.
+  All 23 selected real-tool regressions passed without skips. Native UCRT64
+  built MTP and ZBIC and both passed the Windows import check.
+- H1–H6 cover the encoder contract, movie ranges and archive lookup, download
+  paths, paired LAN installation, NUP output ancestry and converted RomFS.
+  Update both LAN endpoints together. Compare the displayed code on a trusted
+  network and confirm each title. USB keeps its existing flow. Exercise real
+  movie, picture and placeholder inputs on all three transfer layouts.
+- H7–H8 use journaled publication, checked readers and owned build directories.
+  Recovery tests use synthetic artifacts. A reader outside the lock can still
+  observe a transition. Allow space for staging and the previous generation.
+- H9–H13 and H15 retain the earlier GPU fixes. H14 bounds each presentation
+  fence wait to 500 ms and keeps an unconfirmed slot armed. Test cross-queue
+  changes, generation wrap, placeholder recovery and FG fallback on hardware.
+- H16 pins only successful persistent memory calls under the physical owner.
+  H17 can split deferred zero chunks into faultable page masks. Compressed
+  boundaries and fragment-slot collisions may still need backing. Test memory
+  pressure and retry after partial releases on hardware. H18 rolls back local
+  audio refusals and keeps uncertain submissions alive. H19 defers successful
+  close cleanup across attachment and updates. Retest renderer churn on device.
+- H20–H25 add push and PR checks, patch checksums, the verified runtime FFmpeg
+  source, real-tool integration tests, index checks and Windows packaging
+  changes. Historical release assets have not been replaced. A complete
+  portable build and hosted jobs still need verification.
+
+## December 26 - Review follow-up (pending hardware)
+
+- This worktree supersedes the 1 MiB H.264 experiment below. Input slots
+  are back to 4 MiB until the stream's maximum packet size is known. Retest
+  the P3R cut-in and flush during initial decode. Check Elliot's small maps
+  under pressure and compare SD demand latency with prefetch active.
+- Retest cached and cross-queue raw bindings (including large compute),
+  event waits, descriptor repair and texture uploads on hardware. Re-extract
+  and rebuild shader packs from original inputs for control variants; an
+  old pack cannot identify which variant it originally contained.
+- Twelve focused Linux C11 tests passed. The initial Python run had five
+  skips and two shader failures. Rebuilding the stale Windows translator
+  restored the expected range error and its selftest passed. Windows and
+  Linux uam `6db37bcd13193f45` produced identical DKSH on both sides of
+  the TGSI merge threshold and rejected the oversized case. The test now
+  checks both outputs with the current scheduler.
+- Windows Python discovery then passed 398 of 402 tests with zero failures.
+  Four skips require local FE or P3R translations, ThreadSanitizer or Linux
+  pthreads. Linux public-tree passed. Windows exceeded the command-line
+  limit inside the check despite its final clean message. No hardware run
+  or deployment was performed for this follow-up.
 
 ## December 26 - NVN copy GPU address guard and H.264 cut-in optimization (pending hardware)
 
@@ -28,6 +433,160 @@ the remaining checks.
   `check-public-tree.sh` checks passed. Switch hardware retest is pending,
   especially the Persona 3 Reload battle Persona-change cut-in under
   memory pressure.
+
+## December 26 - Raiders Phase 27 hardware and fork comparison
+
+- `build/raid1226-6trz74xh` has 11 size-checked files, no screen BMPs.
+  `last.log` boot 131d5c66292 is 2bab5517c175de35, not D4 or local HEAD.
+  Debug, diagnostics, fourth core on, 360p, texture 128, 30 FPS. Both
+  Player00 requests returned the same non-null object at frame 1523.
+  Last status at 38089 had zero failed maps. No final report. `prev.log`
+  is d4a779c33ac4ffca with a separate SDK abort at line 49473.
+- Lines 39256–39273: Phase 27 archived ELF Build ID matched. Supervisor in
+  svcSetThreadActivity via pause_thread, pause_game, o2n_reclaim_lazy_publish,
+  o2n_lzram_tick; graphics service in wait_bell. At frame 1799, event 29,
+  pause owner and sequence stayed fixed from 300 ms to 10 s, lock retries
+  979 to 1978, 74485/74485 submits complete, 1799/1799 queued presents,
+  no kick or fence timeout. Watchdog terminated after 15 s. Identify the
+  pause target and phase next; one PC sample cannot prove a kernel deadlock.
+- Compared bl3ff0/Ounce2NX 5bccd71. Prioritize its alias-backed ordinary
+  heap live publication, NOT skipping pauses on the current direct heap.
+  Physical restore hush is a separate path. Queue patches already present.
+  Local gpu_commit_as counts quick maps but does not reduce keep before the
+  slow branch. Of 48 logged slow maps (22604 ms), 40 meet size and room
+  conditions at 32 MiB headroom and a conservative 4 MiB floor (18428 ms
+  observed, not predicted savings). Keep virtual/buffer/window exclusions,
+  fallback, fault reserve and GPU ownership checks. No runtime or SD changes.
+
+## December 26 - Phase 27 PRAGMATA and Splatoon Raiders (build notes)
+
+- Raiders stopped at frame 1860, with queue 1 progress at 6071 of 6131
+  lists. Its oldest incomplete record range (917958-918144) starts with
+  an exact wait for 1 at 0x5be0b0000, before signaling 1866 at 0x550f4000c.
+  Queues 2 and 4 waited for that signal; queue 2 also waited for 1863 at
+  0x550f40000 and queue 1 for 1865 at 0x550f40008. All three frame
+  counters read four below the requested values. A private queue's flush
+  completed while these queues made no progress. The first wait's word
+  and producer were not captured, so its cause remains unconfirmed.
+- Both deko3d errors were failed 32 MiB scratch-block allocations at
+  essentially zero free memory, after a graphics shader needed 0x4200
+  scratch bytes per warp. Compact graphics scratch now grows to the
+  aligned shader requirement using the queue's fenced retirement path.
+  The compute scratch stays independent. Retest the expansion and
+  skipped draws under pressure.
+- Ported the fork's ten queue-event patches to accept a frame counter
+  equal to or later than the target. All ten original instructions match
+  update 65536 and all 48 patch, scene-size and probe addresses are
+  distinct. A ring with an outstanding event wait now spills after at
+  most 8 ms, using the existing quarantined command storage and refusing
+  unsafe reuse. The driver-kick rollback remains in place.
+- Status reports include current and peak simultaneous pool slots and
+  GPU span index entries, their capacities and the index's lost flag.
+  The span peak survives removal and clear; host coverage checks this.
+- Build 2bab5517c175de35 passed the devkitA64 Docker build with patched
+  uam, embedded build ID, license map and all 29 game-thread objects.
+  Host C11 checks passed 33/33. Python discovery ran 390 tests (383
+  passed, five skipped, the same two shader-tool failures as Phase 26).
+  Both runtime-only wrappers, matching game.ini snapshots, the unchanged
+  920-module PRAGMATA shader overlay and runtime artifacts are archived
+  in phase27-2bab5517. The embedded files and SHA256SUMS passed.
+  PRAGMATA's INI matches Phase 26 byte for byte. Deploy with each matching
+  SD game.ini. Confirm event progress and pool/span peaks on hardware.
+
+## December 26 - Phase 26 PRAGMATA and Splatoon Raiders
+
+- Splatoon Raiders update 65536 now offers 128x128 six-level reflection cube
+  arrays by default, with the original 256x256 size selectable. Six collection
+  picture writes reduce the three targets to 1280x720. The existing eight
+  captured-layer and customization writes retain their resolution settings.
+  All seven new words matched the dump, and the generated configuration has
+  10 word patches, 20 scene-size writes and eight probes at unique addresses.
+- Buffer finalization uses the census index recorded at initialization.
+  Texture finalization uses the generation-checked host texture's pool slot.
+  Both avoid reading an unmapped game pool object during scene destruction.
+- Raw-table generation and frame publication now follow successful construction.
+  Temporary allocation failures log once and retry; affected draws and
+  dispatches are skipped until a build succeeds. The four-slot, once-per-frame
+  rotation remains in place because earlier GPU work can still read a slot.
+- Runtime build `d4a779c33ac4ffca` passed the Docker build-ID check, patched
+  uam build, license map and 29 game-thread object checks. Both runtime-only
+  NSPs were rebuilt and their embedded runtimes and configuration snapshots
+  verified, along with the PRAGMATA 920-module shader fix pack and all archive
+  hashes. Set `O2N_WRAPPER_GAME_INI` to a generated game.ini to include its
+  snapshot in a runtime-only NSP. The runtime-only launcher still reads the
+  SD game.ini, so use the matching archived configuration when deploying.
+- Host C11 checks passed 33/33; ASan/UBSan passed 32/33 with a misaligned
+  uint64_t load in the existing giveback path under zram_card. Focused
+  finalizer and failed-build publication host harnesses passed both normal
+  and sanitized checks. Python discovery ran 390 tests (383 passed,
+  five skipped, two shader tool failures reproduced individually: translator
+  invalid-range exception mismatch and TGSI output hash mismatch).
+  No cave assembly was changed. Switch hardware verification remains pending.
+
+## December 26 - Runtime follow-up after round 15 (pending hardware)
+
+Round 15 exhausted physical memory before compression caught up. NVN
+now rejects unmapped offsets below the largest failed pool size. Check
+the per-kind skip counts, successful rebinds and queue errors on hardware.
+A logged pool is a candidate because offsets alone lose pool identity.
+
+Early packing primes eight releasable slabs (2 MiB). During a rapid fall
+below the configured urgent threshold, check the 100 ms cadence and
+compare first compression, guard denials and fast refaults. The pressure
+age is four seconds. Host tests passed. The Switch build and hardware
+transition still need verification.
+
+## December 26 - Elliot rounds 16-18 (hardware)
+
+- Round 18 confirmed a 30 s OOM budget and wake signals. A 4 KiB map
+  failed near 15 MiB free before recovery to 19 MiB. The log lacks the
+  failed call's wait count. Configured game-thread reserve retries now
+  use elapsed time across empty passes and early wakes. NVN signals the
+  supervisor after reserve refusal within existing retry limits. Rebuild
+  and retest the transition, checking map admission times and pool retries.
+
+- Round 17 recorded zero GPU page faults and zero deko3d errors. The GPU
+  pool fell to 1,086 MiB and DF Atlas usage dropped to zero. With
+  `zram_hot_backoff = on`, cold pages were reclassified as hot or warm
+  (`hot=57111`, `warm=14821`, `early_pack_skips=4986`), limiting net zram
+  savings to 248 MiB. A 4 KiB `MapPhysicalMemory` request failed with
+  14 MiB free.
+- Round 18 changes only `zram_hot_backoff` to `off`. Compare net zram
+  savings and minimum free memory against round 17.
+
+- Round 16 used runtime build `62d9e7f3c239cbee` and reached 2,857 frames
+  and 635 shaders. P0 skipped 945 times. The spare slab held for 22 cycles.
+- Round 17 keeps 720p, the 256 MiB streaming pool, memory tuning and the
+  16 MiB Pak cache. Binned3 requests 8 MiB once pending pages reach 16 MiB.
+- Patch 11 defaults to 512 x 512 Cascade simulation textures and a 32 MiB
+  whole-scene shadow cache. The third switch disables mesh distance fields
+  through the platform mask, support predicate and AO and shadow reads.
+  The atlas and upload paths share the guarded update. Patch 04 remains
+  independent for tests with distance fields enabled.
+- All 78 original words matched the base executable. The eight new switch
+  combinations have distinct active sites. On hardware check particle density,
+  lighting, shadow redraws, brick atlas and upload allocations and peak memory.
+
+## December 26 - Elliot round 15 (pending hardware)
+
+The streaming texture pool now defaults to 256 MiB. A 224 MiB option
+is available for tighter memory budgets. Binned3 requests an 8 MiB
+release as soon as pending bytes reach 8 MiB, down from 16 MiB.
+Watch for texture reloads and stalls on the same map transition.
+
+## December 26 - Elliot round 14 (hardware)
+
+With PakCache at 16 MiB (two blocks) and the Binned3 release threshold
+at 16 MiB, the run recorded 17,402 unmaps. Memory usage dropped by
+660 MiB in the palace. The game reached the new large map with 731 shaders.
+
+## December 26 - Elliot round 13 (pending hardware)
+
+The 320/480/640 MiB presets now also set the initial RHI budget and
+dynamic update value. Test 320 MiB first with gpu_cold off. Check the
+budget at the first map change and track free memory and map failures.
+Keep the round 12 texture hook until upload traces identify the source
+layout and written ranges for the opening and palace artifacts.
 
 ## December 25 v0.1.7.1-r2 release
 
