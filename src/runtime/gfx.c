@@ -62,16 +62,13 @@ static void lock(uint32_t *l)
     }
 }
 
-/* Set when a service operation overran its deadline or a hard GPU fault
-   occurred. Hard faults (g_stuck_hard) close the mailbox permanently; a
-   scoped caller timeout clears g_stuck if the service thread subsequently
-   completes (for example, after returning from sleep mode). */
-static bool g_stuck;
-static bool g_stuck_hard;
+/* A hard fault cannot be cleared by recovery from a scoped timeout. */
+enum { GFX_READY, GFX_STUCK_SOFT, GFX_STUCK_HARD };
+static uint32_t g_stuck;
 
 static bool stuck(void)
 {
-    return __atomic_load_n(&g_stuck, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_stuck, __ATOMIC_ACQUIRE) != GFX_READY;
 }
 
 static CallerBoost boost_caller(void);
@@ -117,7 +114,9 @@ static Mailbox g_mb __attribute__((aligned(64)));
 
 static void mark_stuck_soft(void)
 {
-    __atomic_store_n(&g_stuck, true, __ATOMIC_RELEASE);
+    uint32_t ready = GFX_READY;
+    __atomic_compare_exchange_n(&g_stuck, &ready, GFX_STUCK_SOFT, false,
+                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     /* Change the wait word before waking a contender about to sleep. */
     __atomic_store_n(&g_mb.lock, 2, __ATOMIC_RELEASE);
     wake(&g_mb.lock, -1);
@@ -125,7 +124,7 @@ static void mark_stuck_soft(void)
 
 void o2n_gfx_mark_stuck(void)
 {
-    __atomic_store_n(&g_stuck_hard, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_stuck, GFX_STUCK_HARD, __ATOMIC_RELEASE);
     mark_stuck_soft();
 }
 
@@ -338,10 +337,10 @@ static uint32_t gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t tim
     }
     uint32_t rc = g_mb.result;
     __atomic_store_n(&g_mb.state, MB_IDLE, __ATOMIC_RELAXED);
-    if (timed_out && !__atomic_load_n(&g_stuck_hard, __ATOMIC_ACQUIRE)) {
-        /* The service thread completed cleanly (e.g. after waking from sleep
-           mode) with no hard GPU fault: reopen the mailbox. */
-        __atomic_store_n(&g_stuck, false, __ATOMIC_RELEASE);
+    uint32_t soft = GFX_STUCK_SOFT;
+    if (timed_out && __atomic_compare_exchange_n(&g_stuck, &soft, GFX_READY, false,
+                                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        /* Only a soft timeout can be recovered. */
         __atomic_store_n(&g_mb.lock, 0, __ATOMIC_RELEASE);
         wake(&g_mb.lock, -1);
         O2N_INFO("gfx: operation %u completed after timeout; graphics service recovered", op);

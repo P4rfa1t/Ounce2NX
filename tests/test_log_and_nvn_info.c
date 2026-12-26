@@ -32,6 +32,9 @@ static void capture_sink(void *ctx, const char *line, size_t len)
 
 int main(void)
 {
+    assert(o2n_copy_extent(8, 8, 2, 4, 4, 16, 48, 128) == 208);
+    assert(!o2n_copy_extent(8, 8, 2, 4, 4, 16, INT64_MAX, 128));
+    assert(!o2n_copy_extent(4, INT32_MAX, INT32_MAX, 1, 1, 4, UINT32_MAX, 0));
     /* A hole, two adjacent requests, a split physical run and a new kind. */
     const uint8_t wanted[] = {0, 0xc3, 0xc3, 0x46, 0};
     assert(o2n_vmap_kind_end(wanted, 0, 5) == 1);

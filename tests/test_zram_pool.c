@@ -169,7 +169,10 @@ static void save(unsigned i)
     uint64_t a = BASE + i * C;
     o2n_zram_track(&z, a, C);
     memcpy(heap[i], expected, C);
-    assert(o2n_zram_save(&z, &g, a, now, &ops) == O2N_RECLAIM_DONE);
+    O2nReclaimResult result = i & 1 ?
+        o2n_zram_save_hashed(&z, &g, a, now, &ops, o2n_gb_hash(heap[i], C)) :
+        o2n_zram_save(&z, &g, a, now, &ops);
+    assert(result == O2N_RECLAIM_DONE);
     assert(o2n_zram_out(&z, a) && pages[i].bytes <= O2N_ZRAM_LIMIT);
     assert(o2n_gb_is_out(&g, a) && !ro);
 }
@@ -461,11 +464,15 @@ static void age_test(void)
     z.seconds = seconds;
     now = 65530;
     o2n_zram_track(&z, BASE, C);
+    assert(o2n_zram_mature_mode(&z, BASE, now, true, true));
+    assert(!o2n_zram_mature_mode(&z, BASE, now + 3, false, true));
+    assert(o2n_zram_mature_mode(&z, BASE, now + 4, false, true));
+    assert(!o2n_zram_mature(&z, BASE, now + 4, false));
     now += 14;
     o2n_zram_track(&z, BASE, C);
     assert(!o2n_zram_mature(&z, BASE, now, false));
     assert(o2n_zram_mature(&z, BASE, now, true));
-    assert(!o2n_zram_mature(&z, BASE, now, false) && z.age_skips == 2);
+    assert(!o2n_zram_mature(&z, BASE, now, false) && z.age_skips == 4);
     now++;
     assert(o2n_zram_mature(&z, BASE, now, false));
     uint64_t fast5 = z.fast_refaults_5s, fast30 = z.fast_refaults_30s;
@@ -489,6 +496,7 @@ static void age_test(void)
     assert(o2n_zram_eligible(&z, BASE, now + 30));
     assert(!o2n_zram_mature(&z, BASE, now + 30, false));
     assert(o2n_zram_mature(&z, BASE, now + 30, true));
+    assert(!o2n_zram_mature_mode(&z, BASE, now + 89, false, true));
     assert(!o2n_zram_mature(&z, BASE, now + 89, false));
     assert(o2n_zram_mature(&z, BASE, now + 90, false));
     discard(BASE, C);
@@ -538,6 +546,18 @@ static void normal_card_read(void)
     assert(o2n_card_read_begin(&z, &r, 0));
     assert(o2n_zram_card_crc(card.input, r.bytes) == r.crc);
     o2n_card_read_finish(&z, &r, true);
+    assert(o2n_zram_card_request(&z, BASE + C));
+    for (unsigned i = 1; i < O2N_CARD_STAGES; i++) {
+        card.staged[i] = N + i;
+    }
+    assert(!o2n_card_read_begin(&z, &r, 0));
+    card.staged[1] = 0;
+    assert(o2n_card_read_begin(&z, &r, 0));
+    assert(card.staged[0] == 1);
+    o2n_card_read_finish(&z, &r, true);
+    for (unsigned i = 2; i < O2N_CARD_STAGES; i++) {
+        card.staged[i] = 0;
+    }
     available = O2N_GB_FAULT_RESERVE;
     ceiling = available + 4 * O2N_ZRAM_SLAB;
     assert(!o2n_zram_trim_normal(&z, available + C));
@@ -606,7 +626,21 @@ static void spill_pressure(void)
        above the 2 MiB floor so compressible stores cannot deadlock below 16 MiB. */
     assert(!o2n_zram_slab_fits(&z, (2ull << 20) + O2N_ZRAM_SLAB - 1));
     assert(o2n_zram_slab_fits(&z, (2ull << 20) + O2N_ZRAM_SLAB));
+    uint32_t saved_log_slots = card.log.nslots;
+    uint32_t saved_free_slot = card.free_slot;
+    card.log.nslots = 0;
+    card.free_slot = 0;
+    assert(o2n_zram_slab_fits(&z, (2ull << 20) + O2N_ZRAM_SLAB));
+    card.free_slot = card.capacity;
+    assert(!o2n_zram_slab_fits(&z, (2ull << 20) + O2N_ZRAM_SLAB));
+    card.log.nslots = saved_log_slots;
+    card.free_slot = saved_free_slot;
     assert(o2n_zram_slab_fits(&z, reserve));
+    /* Simulate a fall between the supervisor sample and the map callback.
+       Even the card bootstrap exception must not fund a speculative slab. */
+    available = reserve;
+    assert(!o2n_zram_prime(&z, 64ull << 20));
+    assert(!z.priming && !z.spares && available == reserve);
     card.disabled = true;
     assert(!o2n_zram_slab_fits(&z, reserve));
     card.disabled = false;
@@ -758,6 +792,39 @@ static void feedback(void)
     }
 }
 
+static void prime_test(void)
+{
+    empty();
+    uint64_t denied = z.slab_denied;
+    ceiling = available = 66ull << 20;
+    z.disabled = true;
+    assert(!o2n_zram_prime(&z, available));
+    z.disabled = false;
+    assert(!o2n_zram_prime(&z, O2N_GB_FAULT_RESERVE));
+    assert(!o2n_zram_prime(&z, (64ull << 20) - 1));
+    for (unsigned i = 0; i < O2N_ZRAM_PRIME_SLABS; i++) {
+        assert(o2n_zram_prime(&z, available));
+    }
+    assert(!o2n_zram_prime(&z, available));
+    assert(available == (64ull << 20) && z.spares == 8 && mapped == 8);
+    available = O2N_GB_FAULT_RESERVE;
+    assert(!o2n_zram_slab_fits(&z, available));
+    pattern(17, 0);
+    save(0);
+    assert(mapped == 8 && z.spares == 7 && z.slab_denied == denied);
+    assert(available == O2N_GB_FAULT_RESERVE + C);
+    assert(o2n_zram_trim_for_map(&z, available, 2 * C) == O2N_ZRAM_SLAB);
+    assert(z.spares == 6 && o2n_gb_phys_fits(available, 2 * C));
+    fault_in(BASE);
+    discard(BASE, C);
+    empty();
+    available = ceiling;
+    assert(o2n_zram_prime(&z, available));
+    o2n_zram_trim(&z);
+    empty();
+    ceiling = available = 0;
+}
+
 static void missing_storage(void)
 {
     static O2nZram unready;
@@ -864,6 +931,7 @@ int main(void)
     }
     spill_pressure();
     normal_card_read();
+    prime_test();
     puts("zram: 20480 stress cycles, rollback, pins, partial unmap, cooldown and card pressure passed");
     return 0;
 }

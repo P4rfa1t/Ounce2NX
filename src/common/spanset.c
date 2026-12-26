@@ -68,6 +68,9 @@ bool o2n_spanset_add(O2nSpanSet *s, uint64_t lo, uint64_t hi, uint32_t tag, uint
     }
     put(&s->e[at], &v);
     ST(&s->n, n + 1);
+    if (n + 1 > s->peak) {
+        ST(&s->peak, n + 1);
+    }
     w_end(s);
     return true;
 }

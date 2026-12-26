@@ -36,6 +36,8 @@
 #define O2N_FGF_WINDOW 20u
 /* Base 1: a frame longer than this on average (48 a second). */
 #define O2N_FGF_SLOW_NS 20833333ull
+/* 45 fps target: avoid promoting a game already reaching the target. */
+#define O2N_FGF_SLOW_45_NS 22222223ull
 /* The most one frame counts for in that average (15 a second). */
 #define O2N_FGF_FRAME_MAX_NS 66666667ull
 /* A margin under SHORT is short, one over LONG long. */
@@ -77,3 +79,4 @@ void o2n_fgf_margin(O2nFgFill *f, int64_t margin);
    no frames made. cpu: the CPU part of the game's last frame (ns; 0: not
    known). f->base is the count without a short margin. */
 uint32_t o2n_fgf_next(O2nFgFill *f, uint64_t now, uint64_t cpu);
+uint32_t o2n_fgf_next_target(O2nFgFill *f, uint64_t now, uint64_t cpu, uint32_t target);

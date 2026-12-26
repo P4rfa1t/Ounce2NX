@@ -5,6 +5,14 @@
 
 int main(void)
 {
+    uint8_t cs[0xbc] = {0};
+    cs[0x56] = 5;
+    cs[0x58] = 8;
+    assert(o2n_shader_variant(cs, sizeof(cs), false) == 0xe698f50880b2a7adull);
+    assert(!o2n_shader_variant(cs, 0x58, false));
+    cs[0x56] = 0;
+    cs[0x5a] = 1;
+    assert(o2n_shader_variant(cs, sizeof(cs), true) == 0xc25b167fe09ee747ull);
     uint64_t off;
     assert(o2n_shader_offset(0x1100, 256, 0x1000, 512, 4096, 4608, &off));
     assert(off == 4352);

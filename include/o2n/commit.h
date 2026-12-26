@@ -106,8 +106,8 @@ typedef struct {
     uint64_t *holes;
     uint64_t reclaimed; /* pages given back by o2n_commit_reclaim */
     /* Reclaim ticks that answered oom_want and found nothing to give back
-       (no pass possible, or a pass that gave back nothing); the game's own
-       failed maps stop waiting after two (gate.c phys_call). */
+       (no pass possible, or a pass that gave back nothing). Configured
+       reserve waits ignore this counter (o2n_commit_phys_retry). */
     uint32_t oom_empty;
     uint32_t oom_tries; /* immutable after boot, zero keeps the original waits */
     uint64_t sup_tls;   /* never wait for a reclaim pass on the supervisor */
@@ -189,6 +189,17 @@ static inline uint32_t o2n_commit_aside_tries(const O2nCommit *c, bool restore)
 static inline uint32_t o2n_commit_tries(const O2nCommit *c, uint64_t tls)
 {
     return c->oom_tries && tls != c->sup_tls ? c->oom_tries : O2N_COMMIT_OOM_TRIES;
+}
+
+/* Once physical admission hits the fault reserve, empty supervisor passes
+   and early give-back signals cannot measure the remaining wait time. */
+static inline bool o2n_commit_phys_retry(const O2nCommit *c, uint64_t tls, bool reserve,
+                                         uint64_t elapsed_ns, uint32_t tries, uint32_t empty)
+{
+    if (reserve && c->oom_tries && tls != c->sup_tls) {
+        return elapsed_ns < c->oom_tries * O2N_COMMIT_OOM_WAIT_NS;
+    }
+    return tries < o2n_commit_tries(c, tls) && empty < (c->oom_tries ? 10u : 2u);
 }
 
 static inline void o2n_commit_wait_setup(O2nCommit *c, uint32_t seconds, uint64_t tls)

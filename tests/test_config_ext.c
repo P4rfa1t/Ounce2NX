@@ -3,6 +3,7 @@
 #include "o2n/config.h"
 #include "o2n/log.h"
 #include "o2n/remove.h"
+#include "o2n/settings_model.h"
 #include "o2n/vibration.h"
 
 #include <assert.h>
@@ -114,6 +115,47 @@ static void check_fps_high(void)
         assert(!cases[i].high || plan[2].offset == 8);
     }
     assert(!remove(MAIN) && !remove(game_ini));
+}
+
+static void check_fg_target(void)
+{
+    static O2nGameInfo gi;
+    const char *game_ini = GAME "/" O2N_GAME_INFO_NAME;
+    O2nConfig cfg, defaults;
+    assert(o2n_config_load(&defaults, MAIN));
+    assert(defaults.frame_generation_target == 60u);
+    write_file(game_ini, "title_id = 1\nframe_generation_target = 45\n");
+    assert(o2n_game_info_load(&gi, game_ini));
+    assert(gi.frame_generation_target == 45u && !gi.frame_generation_target_bad_line);
+    cfg = defaults;
+    o2n_config_game_defaults(&cfg, &gi);
+    assert(cfg.frame_generation_target == 45u);
+    assert(o2n_fg_target_choice(&cfg) == 1u);
+    const uint32_t targets[] = {60u, 45u, 30u, O2N_FG_TARGET_AUTO};
+    for (uint32_t i = 0; i < 4u; i++) {
+        o2n_fg_target_set(&cfg, i);
+        assert(cfg.frame_generation_target_set && cfg.frame_generation_target == targets[i]);
+        assert(o2n_fg_target_choice(&cfg) == i);
+    }
+    write_file(MAIN, "frame_generation_target = 45\n");
+    assert(o2n_config_load(&cfg, MAIN));
+    assert(cfg.frame_generation_target == 45u && cfg.frame_generation_target_set);
+    assert(o2n_config_save(&cfg, MAIN));
+    assert(contains(MAIN, "frame_generation_target = 45"));
+    assert(o2n_config_load(&cfg, MAIN) && cfg.frame_generation_target == 45u);
+    write_file(MAIN, "# keep this comment\nframe_generation_target = 30\n");
+    assert(o2n_config_save_changed(&cfg, &defaults, MAIN));
+    assert(contains(MAIN, "frame_generation_target = 45"));
+    assert(contains(MAIN, "# keep this comment"));
+    assert(o2n_config_load(&cfg, MAIN) && cfg.frame_generation_target == 45u);
+    write_file(MAIN, "frame_generation_target = 60\n");
+    assert(o2n_config_load(&cfg, MAIN));
+    o2n_config_game_defaults(&cfg, &gi);
+    assert(cfg.frame_generation_target == 60u);
+    assert(!remove(MAIN) && !remove(game_ini));
+    if (remove(EXT)) {
+        assert(errno == ENOENT);
+    }
 }
 
 static void check_merge(void)
@@ -360,6 +402,7 @@ int main(void)
     assert(gi.log_write_ms == 0 && gi.log_sync_ms == 1);
     assert(!remove(MAIN));
     check_fps_high();
+    check_fg_target();
     check_game_defaults();
     check_merge();
     check_modes();

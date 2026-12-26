@@ -155,7 +155,7 @@ bool o2n_zram_out(O2nZram *z, uint64_t a)
 
 /* Applied by the background sampler before hashing. The boot probe and
    explicit save operation bypass age, never the restore cooldown. */
-bool o2n_zram_mature(O2nZram *z, uint64_t a, uint16_t now, bool urgent)
+bool o2n_zram_mature_mode(O2nZram *z, uint64_t a, uint16_t now, bool urgent, bool pressure)
 {
     O2nZramPage *p = page(z, a);
     if (!p || p->bytes) {
@@ -173,9 +173,13 @@ bool o2n_zram_mature(O2nZram *z, uint64_t a, uint16_t now, bool urgent)
         p->flags &= ~FAST_REFAULT;
     }
     if (p->flags & NEW_PAGE) {
-        if ((uint16_t)(now - p->tag) < 15) {
-            z->age_skips += !urgent;
-            return urgent;
+        /* A pressure scan need not actually save the page. Keep its birth
+           stamp until normal scans would also consider it mature. */
+        uint16_t age = (uint16_t)(now - p->tag);
+        if (age < 15) {
+            bool ready = urgent || (pressure && age >= 4);
+            z->age_skips += !ready;
+            return ready;
         }
         p->flags &= ~NEW_PAGE;
     }
@@ -530,6 +534,26 @@ static bool grow(O2nZram *z, unsigned i)
     return true;
 }
 
+bool o2n_zram_prime(O2nZram *z, uint64_t available)
+{
+    /* Cold start only. Once stores begin, replenish uses published returns.
+       Never use the card bootstrap exception or refill credit here. */
+    if (!z || z->disabled || !z->map || !z->unmap || z->chunks ||
+        z->spares >= O2N_ZRAM_PRIME_SLABS ||
+        z->slabs >= O2N_ZRAM_CAP || available < (64ull << 20) ||
+        !o2n_gb_phys_fits(available, O2N_ZRAM_SLAB)) {
+        return false;
+    }
+    unsigned i = 0;
+    while (i < SLABS && z->mapped[i]) {
+        i++;
+    }
+    z->priming = true;
+    bool mapped = grow(z, i);
+    z->priming = false;
+    return mapped;
+}
+
 /* Ordinary spill keeps up to two existing spares for the next store.
    Faults can still release them immediately. */
 static unsigned card_spare_floor(const O2nZram *z)
@@ -540,7 +564,7 @@ static unsigned card_spare_floor(const O2nZram *z)
 /* Replenishment can build a larger 2 MiB buffer during bursts. */
 static unsigned spare_target(const O2nZram *z)
 {
-    return card_spare_floor(z) ? 8u : O2N_ZRAM_SPARES;
+    return card_spare_floor(z) ? O2N_ZRAM_PRIME_SLABS : O2N_ZRAM_SPARES;
 }
 
 static void replenish(O2nZram *z)
@@ -848,6 +872,7 @@ static void release(O2nZram *z, O2nZramPage *p)
             for (unsigned j = 0; j < O2N_CARD_STAGES; j++) {
                 if (c->staged[j] == id) {
                     c->staged[j] = 0;
+                    o2n_card_signal(c, &c->work_seq);
                 }
             }
             unsigned count = __atomic_load_n(&c->demand_count, __ATOMIC_RELAXED);
@@ -927,6 +952,15 @@ bool o2n_card_read_begin(O2nZram *z, O2nCardRead *r, uint32_t ahead)
         }
         remove_demand(c, 0, count--);
         o2n_card_result(c);
+    }
+    if (count) {
+        bool space = c->speculative != 0;
+        for (unsigned i = 0; i < O2N_CARD_STAGES; i++) {
+            space |= c->staged[i] == 0;
+        }
+        if (!space) {
+            return false;
+        }
     }
     if (!count) {
         /* Leave room for two demand results, never chain speculation. */
@@ -1491,8 +1525,9 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
     return 0;
 }
 
-O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
-                               uint16_t now, const O2nReclaimOps *ops)
+static O2nReclaimResult save_impl(O2nZram *z, O2nGiveback *g, uint64_t a,
+                                  uint16_t now, const O2nReclaimOps *ops,
+                                  bool hashed, uint64_t hash)
 {
     if (!z || !z->arena || !z->map || (z->card && !z->card->links) || !g || !g->bits ||
         !ops || !ops->plain || !ops->protect || !ops->all_zero || !ops->unmap ||
@@ -1506,7 +1541,7 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
     }
     p->flags &= ~(NEW_PAGE | FAST_REFAULT);
     const uint8_t *src = (const uint8_t *)(uintptr_t)a;
-    uint64_t before = o2n_gb_hash(src, CHUNK);
+    uint64_t before = hashed ? hash : o2n_gb_hash(src, CHUNK);
     if (ops->protect(a, CHUNK, false)) {
         cool(p, now);
         return O2N_RECLAIM_BUSY;
@@ -1630,6 +1665,18 @@ race:
     z->races++;
     cool(p, now);
     return ops->protect(a, CHUNK, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_NOT_ZERO;
+}
+
+O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
+                               uint16_t now, const O2nReclaimOps *ops)
+{
+    return save_impl(z, g, a, now, ops, false, 0);
+}
+
+O2nReclaimResult o2n_zram_save_hashed(O2nZram *z, O2nGiveback *g, uint64_t a,
+                                      uint16_t now, const O2nReclaimOps *ops, uint64_t hash)
+{
+    return save_impl(z, g, a, now, ops, true, hash);
 }
 
 uint32_t o2n_zram_back(O2nZram *z, O2nGiveback *g, uint64_t addr, uint64_t size,

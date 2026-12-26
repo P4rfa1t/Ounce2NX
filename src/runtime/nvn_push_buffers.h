@@ -85,6 +85,9 @@ static inline bool o2n_push_buffers(uint8_t *push, uint32_t size, uint8_t layout
         memcpy(&addr, row, sizeof(addr));
         memcpy(&extent, row + sizeof(addr), sizeof(extent));
         if (!addr) {
+            if (extent) {
+                return false; /* declared buffer with a missing base */
+            }
             continue;
         }
         if (!extent) {

@@ -563,8 +563,13 @@ static uint8_t mp_in[0x40 + 0x10 + 4 * 0x20 + 0x170];
 static uint8_t mp_out[0x40 + 0x10 + 4 * 0x10 + 0x20];
 static unsigned mp_alloc_1, mp_alloc_2, mp_alloc_12, mp_freed, mp_transient_commits, mp_pin_commits;
 
+static bool close_during_alloc;
 static void *mp_alloc(size_t bytes)
 {
+    if (close_during_alloc) {
+        close_during_alloc = false;
+        o2n_ipc_forget(UNRELATED);
+    }
     if (bytes == sizeof(mp_compact1)) {
         mp_alloc_1++;
         return mp_compact1;
@@ -660,6 +665,8 @@ static void check_stage_multipool(void)
     v[11] = 2;
     o2n_wr32(v + 0x3c, 1);
     o2n_wr32(v + 0x40, 0);
+    o2n_wr64(v + 0x48, (uintptr_t)mp_guest1 + 128);
+    o2n_wr64(v + 0x50, 64);
     o2n_wr64(w, (uintptr_t)mp_guest2 + 256);
     o2n_wr64(w + 8, 512);
     memset(mp_guest2 + 256, 0x5a, 512);
@@ -673,13 +680,27 @@ static void check_stage_multipool(void)
     begin(&call, UNRELATED, msg, sizeof(msg));
     assert(!call.aud_refused && call.aud_stage);
     assert(mp_alloc_1 == 1 && mp_alloc_2 == 1 && mp_alloc_12 == 1);
-    assert(mp_transient_commits == 1 && mp_pin_commits == 0);
+    assert(mp_transient_commits == 2 && mp_pin_commits == 0);
+    assert(o2n_rd64(v + 0x48) >= (uintptr_t)mp_compact1 &&
+           o2n_rd64(v + 0x48) < (uintptr_t)mp_compact1 + sizeof(mp_compact1));
     assert(o2n_rd64(mp_in + 0x50) == (uintptr_t)mp_compact1 && o2n_rd64(mp_in + 0x58) == sizeof(mp_compact1));
     assert(o2n_rd64(mp_in + 0x70) == (uintptr_t)mp_compact2 && o2n_rd64(mp_in + 0x78) == sizeof(mp_compact2));
     assert(o2n_rd64(mp_in + 0x90) == (uintptr_t)compact && o2n_rd64(mp_in + 0x98) == sizeof(compact));
     uint64_t staged_wave = o2n_rd64(w);
     assert(staged_wave >= (uintptr_t)mp_compact2 && staged_wave < (uintptr_t)mp_compact2 + 1024);
     assert(*(uint8_t *)(uintptr_t)staged_wave == 0x5a);
+    /* A transport failure can occur after the DSP has consumed the request.
+       Its arena must remain live and the guest addresses must be restored. */
+    handle_reply(msg, 0, false);
+    o2n_ipc_end(&call, 0xd001, msg, sizeof(msg), O2N_TRACE_OFF);
+    assert(mp_freed == 0 && o2n_rd64(w) == (uintptr_t)mp_guest2 + 256);
+    request(msg, 4 | (1u << 20) | (1u << 24), 4, 0);
+    memmove(msg + 32, msg + 16, 16);
+    map_descriptor(msg + 8, (uintptr_t)mp_in, sizeof(mp_in));
+    map_descriptor(msg + 20, (uintptr_t)mp_out, sizeof(mp_out));
+    begin(&call, UNRELATED, msg, sizeof(msg));
+    assert(!call.aud_refused && call.aud_stage && mp_freed == 0);
+    assert(o2n_rd64(w) == staged_wave);
     o2n_wr32(mp_out + 0x40, 5);
     o2n_wr32(mp_out + 0x50, 5);
     o2n_wr32(mp_out + 0x60, 5);
@@ -690,6 +711,31 @@ static void check_stage_multipool(void)
     assert(o2n_rd64(mp_in + 0x70) == (uintptr_t)mp_guest2);
     assert(o2n_rd64(mp_in + 0x90) == (uintptr_t)guest);
     assert(o2n_rd64(w) == (uintptr_t)mp_guest2 + 256);
+
+    /* A later pool fails after the earlier pool copied a new wave. Repeating
+       the refused update must not consume its compact arena or slice slots. */
+    o2n_wr64(mp_in + 0x90, (uintptr_t)guest + 4096);
+    for (unsigned i = 0; i < 1100; i++) {
+        memset(mp_guest2 + 256, 0x5a, 512);
+        o2n_wr32(mp_guest2 + 256, i);
+        request(msg, 4 | (1u << 20) | (1u << 24), 4, 0);
+        memmove(msg + 32, msg + 16, 16);
+        map_descriptor(msg + 8, (uintptr_t)mp_in, sizeof(mp_in));
+        map_descriptor(msg + 20, (uintptr_t)mp_out, sizeof(mp_out));
+        begin(&call, UNRELATED, msg, sizeof(msg));
+        assert(call.aud_refused && call.aud_stage);
+        assert(o2n_rd64(w) == (uintptr_t)mp_guest2 + 256);
+        o2n_ipc_end(&call, 0xd001, msg, sizeof(msg), O2N_TRACE_OFF);
+    }
+    o2n_wr64(mp_in + 0x90, (uintptr_t)guest);
+    request(msg, 4 | (1u << 20) | (1u << 24), 4, 0);
+    memmove(msg + 32, msg + 16, 16);
+    map_descriptor(msg + 8, (uintptr_t)mp_in, sizeof(mp_in));
+    map_descriptor(msg + 20, (uintptr_t)mp_out, sizeof(mp_out));
+    begin(&call, UNRELATED, msg, sizeof(msg));
+    assert(!call.aud_refused && call.aud_stage);
+    handle_reply(msg, 0, false);
+    o2n_ipc_end(&call, 0, msg, sizeof(msg), O2N_TRACE_OFF);
 
     /* Detach all 3 pools and verify all 3 compact arenas are freed. */
     v[9] = 0;
@@ -708,6 +754,72 @@ static void check_stage_multipool(void)
     handle_reply(msg, 0, false);
     o2n_ipc_end(&call, 0, msg, sizeof(msg), O2N_TRACE_OFF);
     assert(mp_freed == 3);
+
+    /* Model a successful close while the update owns the stage lock. */
+    o2n_wr32(mp_in + 0x60, 4);
+    o2n_wr32(mp_in + 0x80, 4);
+    o2n_wr32(mp_in + 0xa0, 4);
+    request(msg, 4 | (1u << 20) | (1u << 24), 4, 0);
+    memmove(msg + 32, msg + 16, 16);
+    map_descriptor(msg + 8, (uintptr_t)mp_in, sizeof(mp_in));
+    map_descriptor(msg + 20, (uintptr_t)mp_out, sizeof(mp_out));
+    begin(&call, UNRELATED, msg, sizeof(msg));
+    assert(call.aud_stage && !call.aud_refused);
+    o2n_ipc_forget(UNRELATED);
+    assert(mp_freed == 3);
+    handle_reply(msg, 0, false);
+    o2n_ipc_end(&call, 0, msg, sizeof(msg), O2N_TRACE_OFF);
+    assert(mp_freed == 6);
+
+    /* A close before the first allocation returns must also be remembered. */
+    o2n_ipc_name_handle(UNRELATED, "audren:u:0");
+    close_during_alloc = true;
+    request(msg, 4 | (1u << 20) | (1u << 24), 4, 0);
+    memmove(msg + 32, msg + 16, 16);
+    map_descriptor(msg + 8, (uintptr_t)mp_in, sizeof(mp_in));
+    map_descriptor(msg + 20, (uintptr_t)mp_out, sizeof(mp_out));
+    begin(&call, UNRELATED, msg, sizeof(msg));
+    assert(!close_during_alloc && mp_freed == 6);
+    o2n_ipc_end(&call, 0xd001, msg, sizeof(msg), O2N_TRACE_OFF);
+    assert(mp_freed == 9);
+
+    /* Repeated uncertain sends fill a compact pool. Fall back to a full
+       attachment rather than overwrite either buffer the DSP may still use. */
+    o2n_ipc_name_handle(UNRELATED, "audren:u:0");
+    o2n_wr32(mp_in + 0x80, 0);
+    o2n_wr64(mp_in + 0x70, 0);
+    o2n_wr64(mp_in + 0x78, 0);
+    o2n_wr32(mp_in + 0xa0, 0);
+    o2n_wr64(mp_in + 0x90, 0);
+    o2n_wr64(mp_in + 0x98, 0);
+    v[9] = 1;
+    o2n_wr64(v + 0x48, 0);
+    o2n_wr64(v + 0x50, 0);
+    o2n_wr64(w, (uintptr_t)mp_guest1);
+    o2n_wr64(w + 8, 600 * 1024);
+    mp_guest1[0] = 11;
+    request(msg, 4 | (1u << 20) | (1u << 24), 4, 0);
+    memmove(msg + 32, msg + 16, 16);
+    map_descriptor(msg + 8, (uintptr_t)mp_in, sizeof(mp_in));
+    map_descriptor(msg + 20, (uintptr_t)mp_out, sizeof(mp_out));
+    begin(&call, UNRELATED, msg, sizeof(msg));
+    assert(call.aud_stage && !call.aud_refused);
+    uint64_t uncertain = o2n_rd64(w);
+    o2n_ipc_end(&call, 0xd001, msg, sizeof(msg), O2N_TRACE_OFF);
+    assert(mp_freed == 9 && *(uint8_t *)(uintptr_t)uncertain == 11);
+    mp_guest1[0] = 22;
+    request(msg, 4 | (1u << 20) | (1u << 24), 4, 0);
+    memmove(msg + 32, msg + 16, 16);
+    map_descriptor(msg + 8, (uintptr_t)mp_in, sizeof(mp_in));
+    map_descriptor(msg + 20, (uintptr_t)mp_out, sizeof(mp_out));
+    begin(&call, UNRELATED, msg, sizeof(msg));
+    assert(!call.aud_refused && call.aud_stage);
+    assert(*(uint8_t *)(uintptr_t)uncertain == 11);
+    assert(o2n_rd64(w) == (uintptr_t)mp_guest1 && mp_pin_commits);
+    o2n_ipc_end(&call, 0xd001, msg, sizeof(msg), O2N_TRACE_OFF);
+    assert(mp_freed == 9 && *(uint8_t *)(uintptr_t)uncertain == 11);
+    o2n_ipc_forget(UNRELATED);
+    assert(mp_freed == 10);
     o2n_ipc_set_commit_transient(NULL);
 }
 

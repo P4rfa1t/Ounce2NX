@@ -1460,6 +1460,7 @@ static void aud_track_backing(uint32_t handle, uint32_t index, uint64_t base, ui
 typedef struct {
     uint64_t src, used;
     uint32_t off, len;
+    bool uncertain;
 } AudSlice;
 
 typedef struct {
@@ -1483,7 +1484,17 @@ typedef struct {
 } AudStage;
 
 static AudStage g_stages[AUD_STAGE_POOLS];
+/* Protected by g_stage_lock; a refused request never reaches the service. */
+static struct {
+    bool active;
+    struct {
+        uint32_t handle, count, spare;
+        bool submitted, full_requested, detaching, compact_retiring;
+        AudSlice slices[AUD_STAGE_ENTRIES];
+    } pool[AUD_STAGE_POOLS];
+} g_stage_before;
 static uint32_t g_stage_owner;
+static uint32_t g_stage_closed;
 static bool g_stage_periodic;
 static O2nSpin g_stage_lock = O2N_SPIN_INIT;
 static void *(*g_stage_alloc)(size_t);
@@ -1542,6 +1553,21 @@ static void stage_release(AudStage *s, const char *event)
     }
 }
 
+static void stage_closed_cleanup(void)
+{
+    if (!__atomic_load_n(&g_stage_closed, __ATOMIC_ACQUIRE) ||
+        !o2n_spin_trylock(&g_stage_lock)) {
+        return;
+    }
+    uint32_t handle = __atomic_exchange_n(&g_stage_closed, 0, __ATOMIC_ACQ_REL);
+    for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
+        if (handle && g_stages[k].handle == handle) {
+            stage_release(&g_stages[k], "close");
+        }
+    }
+    o2n_spin_unlock(&g_stage_lock);
+}
+
 static void stage_status(uint32_t close_handle, bool final)
 {
     if (!final) {
@@ -1549,7 +1575,11 @@ static void stage_status(uint32_t close_handle, bool final)
         __atomic_store_n(&g_stage_periodic, true, __ATOMIC_RELEASE);
         return;
     }
-    if (close_handle && close_handle != __atomic_load_n(&g_stage_owner, __ATOMIC_ACQUIRE)) {
+    if (close_handle) {
+        if (close_handle == __atomic_load_n(&g_stage_owner, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&g_stage_closed, close_handle, __ATOMIC_RELEASE);
+            stage_closed_cleanup();
+        }
         return;
     }
     if (!o2n_spin_trylock(&g_stage_lock)) {
@@ -1564,6 +1594,7 @@ static void stage_status(uint32_t close_handle, bool final)
         }
     }
     o2n_spin_unlock(&g_stage_lock);
+    stage_closed_cleanup();
 }
 
 /* At most nine address fields per voice plus two pool records. Undo
@@ -1610,7 +1641,7 @@ static AudSlice *stage_space(AudStage *s, uint32_t bytes)
                 break;
             }
             AudSlice *a = &s->slices[i];
-            if (a->used + 1 < s->epoch &&
+            if (!a->uncertain && a->used + 1 < s->epoch &&
                 (victim == UINT32_MAX || a->used < s->slices[victim].used)) {
                 victim = i;
             }
@@ -1651,9 +1682,19 @@ static bool stage_field(AudStage *s, uint8_t *field, uint32_t previous, uint32_t
     }
     const void *p = (const void *)(uintptr_t)src;
     if (previous) {
-        for (uint32_t i = 0; i < s->count; i++) {
-            AudSlice *a = &s->slices[i];
-            if (a->off + 1 == previous && a->src == src && a->len == len &&
+        /* Slices are sorted by offset, so a queued slot needs no linear scan. */
+        uint32_t lo = 0, hi = s->count, off = previous - 1;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (s->slices[mid].off < off) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < s->count) {
+            AudSlice *a = &s->slices[lo];
+            if (a->off == off && a->src == src && a->len == len &&
                 a->used + 1 >= s->epoch) {
                 a->used = s->epoch;
                 s->hits++;
@@ -1692,6 +1733,7 @@ static bool stage_field(AudStage *s, uint8_t *field, uint32_t previous, uint32_t
     a->src = src;
     a->len = (uint32_t)len;
     a->used = s->epoch;
+    a->uncertain = false;
     uint8_t *dst = s->data + a->off;
     o2n_memcpy(dst, p, len);
 #ifdef __aarch64__
@@ -1706,28 +1748,44 @@ static bool stage_field(AudStage *s, uint8_t *field, uint32_t previous, uint32_t
     return true;
 }
 
-static bool stage_voices(AudStage *s, uint8_t *in, uint64_t start, uint32_t total)
+static void stage_voices(uint8_t *in, uint64_t start, uint32_t total, bool ok[AUD_STAGE_POOLS])
 {
     uint32_t rev = o2n_rd32(in);
     uint32_t stride = (rev >> 24) >= AUD_VOICE_V2_REV ? AUD_VOICE_V2_BYTES : AUD_VOICE_BYTES;
     uint32_t shift = stride - AUD_VOICE_BYTES, bytes = o2n_rd32(in + 12);
     start += o2n_rd32(in + 16);
-    if ((rev & AUD_REV_MASK) != AUD_REV_S1 || (rev >> 24) < '1' || (rev >> 24) > '@' ||
-        bytes % stride || bytes / stride > AUD_TRACKED_VOICES || start + bytes > total ||
-        o2n_rd32(in + 36)) {
-        return stage_failed(s, "layout", bytes, 0);
-    }
-    /* Effects (including auxiliary send/return and work buffers) and
-       circular sinks can write guest storage. Never redirect such pointers
-       into a read-only snapshot. Inspect even the unrecognised tail fields. */
-    for (uint64_t at = start + bytes; at + 8 <= total; at += 4) {
-        if (o2n_rd64(in + at) - s->base < s->size) {
-            return stage_failed(s, "writable-tail", bytes, 0);
+    bool layout = (rev & AUD_REV_MASK) == AUD_REV_S1 && (rev >> 24) >= '1' &&
+                  (rev >> 24) <= '@' && !(bytes % stride) &&
+                  bytes / stride <= AUD_TRACKED_VOICES && start + bytes <= total &&
+                  !o2n_rd32(in + 36);
+    for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
+        AudStage *s = &g_stages[k];
+        ok[k] = s->handle && s->spare == UINT32_MAX;
+        if (ok[k] && !layout) {
+            ok[k] = stage_failed(s, "layout", bytes, 0);
         }
     }
-    uint32_t bank = s->epoch & 1;
-    s->live[bank] = bytes / stride;
-    o2n_memset(s->rings[bank], 0, bytes / stride * sizeof(s->rings[0][0]));
+    if (!layout) {
+        return;
+    }
+    /* Inspect writable tail fields once, checking each active pool. */
+    for (uint64_t at = start + bytes; at + 8 <= total; at += 4) {
+        uint64_t addr = o2n_rd64(in + at);
+        for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
+            AudStage *s = &g_stages[k];
+            if (ok[k] && addr - s->base < s->size) {
+                ok[k] = stage_failed(s, "writable-tail", bytes, 0);
+            }
+        }
+    }
+    for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
+        AudStage *s = &g_stages[k];
+        if (ok[k]) {
+            uint32_t bank = s->epoch & 1;
+            s->live[bank] = bytes / stride;
+            o2n_memset(s->rings[bank], 0, bytes / stride * sizeof(s->rings[0][0]));
+        }
+    }
     for (uint32_t i = 0; i < bytes; i += stride) {
         uint8_t *v = in + start + i;
         if (!v[9]) {
@@ -1738,43 +1796,52 @@ static bool stage_voices(AudStage *s, uint8_t *in, uint64_t start, uint32_t tota
         if (!shift) {
             head &= 0xffff;
         }
-        s->voice = i / stride;
-        if (v[9] != 1 || v[10] > 2 || (count && v[11] != 2 && v[11] != 6 && v[11] != 5) ||
-            count > 4 || (count && head >= 4)) {
-            return stage_failed(s, "voice-layout", count, v[11]);
-        }
-        if (!stage_field(s, v + 0x48 + shift, 0, NULL)) {
-            return false;
-        }
         uint32_t voice = i / stride, node = o2n_rd32(v + 4);
-        s->rings[bank][voice].node = node;
-        for (uint32_t j = 0; j < count; j++) {
-            uint32_t slot = (head + j) & 3;
-            uint8_t *wave = v + 0x60 + shift + slot * AUD_WAVE_BYTES;
-            bool sent = !v[8] && wave[0x1a] == 1 && voice < s->live[bank ^ 1] &&
-                        s->rings[bank ^ 1][voice].node == node;
-            uint32_t *old = &s->rings[bank ^ 1][voice].offsets[2 * slot];
-            uint32_t *next = &s->rings[bank][voice].offsets[2 * slot];
-            if (!stage_field(s, wave, sent ? old[0] : 0, next) ||
-                !stage_field(s, wave + 0x20, sent ? old[1] : 0, next + 1)) {
-                return false;
+        bool valid = v[9] == 1 && v[10] <= 2 &&
+                     (!count || v[11] == 2 || v[11] == 6 || v[11] == 5) &&
+                     count <= 4 && (!count || head < 4);
+        for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
+            AudStage *s = &g_stages[k];
+            if (!ok[k]) {
+                continue;
             }
-            /* Sample only private copies, never dereference a DMA address.
-               Format 2 is PCM16. ADPCM cannot be interpreted as PCM. */
-            if (v[11] == 2 && next[0] && !sent) {
-                const uint8_t *pcm = s->data + next[0] - 1;
-                uint64_t len = o2n_rd64(wave + 8);
-                for (unsigned k = 0; k + 1 < len && k < 128; k += 2) {
-                    int x = (int16_t)(pcm[k] | ((unsigned)pcm[k + 1] << 8));
-                    uint32_t mag = x < 0 ? (uint32_t)-x : (uint32_t)x;
-                    if (mag > s->pcm_peak) {
-                        s->pcm_peak = mag;
+            s->voice = voice;
+            if (!valid) {
+                ok[k] = stage_failed(s, "voice-layout", count, v[11]);
+                continue;
+            }
+            if (!stage_field(s, v + 0x48 + shift, 0, NULL)) {
+                ok[k] = false;
+                continue;
+            }
+            uint32_t bank = s->epoch & 1;
+            s->rings[bank][voice].node = node;
+            for (uint32_t j = 0; j < count; j++) {
+                uint32_t slot = (head + j) & 3;
+                uint8_t *wave = v + 0x60 + shift + slot * AUD_WAVE_BYTES;
+                bool sent = !v[8] && wave[0x1a] == 1 && voice < s->live[bank ^ 1] &&
+                            s->rings[bank ^ 1][voice].node == node;
+                uint32_t *old = &s->rings[bank ^ 1][voice].offsets[2 * slot];
+                uint32_t *next = &s->rings[bank][voice].offsets[2 * slot];
+                if (!stage_field(s, wave, sent ? old[0] : 0, next) ||
+                    !stage_field(s, wave + 0x20, sent ? old[1] : 0, next + 1)) {
+                    ok[k] = false;
+                    break;
+                }
+                if (v[11] == 2 && next[0] && !sent) {
+                    const uint8_t *pcm = s->data + next[0] - 1;
+                    uint64_t len = o2n_rd64(wave + 8);
+                    for (unsigned n = 0; n + 1 < len && n < 128; n += 2) {
+                        int x = (int16_t)(pcm[n] | ((unsigned)pcm[n + 1] << 8));
+                        uint32_t mag = x < 0 ? (uint32_t)-x : (uint32_t)x;
+                        if (mag > s->pcm_peak) {
+                            s->pcm_peak = mag;
+                        }
                     }
                 }
             }
         }
     }
-    return true;
 }
 static bool stage_spare(uint8_t *pool, uint32_t slot)
 {
@@ -1840,8 +1907,8 @@ static void stage_attach_new(O2nIpcCall *c, uint8_t *pools, uint32_t count)
     }
 }
 
-static bool stage_prepare_one(AudStage *s, O2nIpcCall *c, uint8_t *in, uint8_t *pools,
-                              uint32_t count, uint64_t at, uint32_t bytes, uint32_t total)
+static bool stage_prepare_one(AudStage *s, O2nIpcCall *c, uint8_t *pools,
+                              uint32_t count, bool voices_ok)
 {
     if (s->index >= count) {
         return false;
@@ -1858,7 +1925,7 @@ static bool stage_prepare_one(AudStage *s, O2nIpcCall *c, uint8_t *in, uint8_t *
     if ((s->full_gone || (s->compact_gone && !s->full)) && !s->detaching) {
         return false;
     }
-    if (s->spare == UINT32_MAX && !stage_voices(s, in, at + bytes, total)) {
+    if (s->spare == UINT32_MAX && !voices_ok) {
         stage_undo(s);
         s->fallbacks++;
         if (!s->submitted && state == AUD_POOL_REQUEST_ATTACH) {
@@ -1920,6 +1987,52 @@ static bool stage_prepare_one(AudStage *s, O2nIpcCall *c, uint8_t *in, uint8_t *
     return true;
 }
 
+static void stage_checkpoint(void)
+{
+    g_stage_before.active = true;
+    for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
+        AudStage *s = &g_stages[k];
+        g_stage_before.pool[k].handle = s->handle;
+        g_stage_before.pool[k].count = s->count;
+        g_stage_before.pool[k].spare = s->spare;
+        g_stage_before.pool[k].submitted = s->submitted;
+        g_stage_before.pool[k].full_requested = s->full_requested;
+        g_stage_before.pool[k].detaching = s->detaching;
+        g_stage_before.pool[k].compact_retiring = s->compact_retiring;
+        o2n_memcpy(g_stage_before.pool[k].slices, s->slices,
+                   s->count * sizeof(s->slices[0]));
+    }
+}
+
+static void stage_rollback(void)
+{
+    if (!g_stage_before.active) {
+        return;
+    }
+    stage_undo_all();
+    for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
+        AudStage *s = &g_stages[k];
+        if (!g_stage_before.pool[k].handle) {
+            if (s->handle) {
+                stage_release(s, "unsent");
+            }
+            continue;
+        }
+        if (s->handle != g_stage_before.pool[k].handle) {
+            continue;
+        }
+        s->count = g_stage_before.pool[k].count;
+        s->spare = g_stage_before.pool[k].spare;
+        s->submitted = g_stage_before.pool[k].submitted;
+        s->full_requested = g_stage_before.pool[k].full_requested;
+        s->detaching = g_stage_before.pool[k].detaching;
+        s->compact_retiring = g_stage_before.pool[k].compact_retiring;
+        o2n_memcpy(s->slices, g_stage_before.pool[k].slices,
+                   s->count * sizeof(s->slices[0]));
+    }
+    g_stage_before.active = false;
+}
+
 static bool stage_prepare(O2nIpcCall *c)
 {
     uint8_t *in = (uint8_t *)(uintptr_t)c->aud_in;
@@ -1938,17 +2051,20 @@ static bool stage_prepare(O2nIpcCall *c)
         return !active;
     }
     uint8_t *pools = in + at;
+    stage_checkpoint();
     stage_attach_new(c, pools, count);
     if (!stage_any_active()) {
         return true;
     }
+    bool voices_ok[AUD_STAGE_POOLS];
+    stage_voices(in, at + bytes, total, voices_ok);
     for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
         AudStage *s = &g_stages[k];
         if (!s->handle) {
             continue;
         }
-        if (!stage_prepare_one(s, c, in, pools, count, at, bytes, total)) {
-            stage_undo_all();
+        if (!stage_prepare_one(s, c, pools, count, voices_ok[k])) {
+            stage_rollback();
             return false;
         }
     }
@@ -1971,6 +2087,31 @@ static void stage_begin(O2nIpcCall *c)
         return;
     }
     owner = __atomic_load_n(&g_stage_owner, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_stage_closed, __ATOMIC_ACQUIRE)) {
+        c->aud_refused = true;
+        o2n_spin_unlock(&g_stage_lock);
+        stage_closed_cleanup();
+        return;
+    }
+    /* Register before allocation so a close racing the first attachment
+       cannot miss its owner. A close already processed removed the session. */
+    if (!owner) {
+        if (!o2n_spin_trylock(&g_lock)) {
+            c->aud_refused = true;
+            o2n_spin_unlock(&g_stage_lock);
+            return;
+        }
+        bool live = c->handle && find_locked(c->handle);
+        if (live) {
+            __atomic_store_n(&g_stage_owner, c->handle, __ATOMIC_RELEASE);
+        }
+        o2n_spin_unlock(&g_lock);
+        if (!live) {
+            c->aud_refused = true;
+            o2n_spin_unlock(&g_stage_lock);
+            return;
+        }
+    }
     if (!owner || owner == c->handle) {
         c->aud_refused = !stage_prepare(c);
         if (c->aud_refused) {
@@ -1985,13 +2126,23 @@ static void stage_begin(O2nIpcCall *c)
             return;
         }
     }
+    if (!stage_any_active()) {
+        __atomic_store_n(&g_stage_owner, 0, __ATOMIC_RELEASE);
+    }
+    g_stage_before.active = false;
     o2n_spin_unlock(&g_stage_lock);
+    stage_closed_cleanup();
 }
 
 static void stage_end(O2nIpcCall *c, bool success)
 {
+    if (c->aud_refused) {
+        stage_rollback();
+    }
     stage_undo_all();
+    g_stage_before.active = false;
     uint8_t *out = (uint8_t *)(uintptr_t)c->aud_out;
+    bool acknowledged[AUD_STAGE_POOLS] = {false};
     if (success && !c->aud_refused) {
         uint32_t bytes = o2n_rd32(out + 8);
         uint32_t total = o2n_rd32(out + 0x3c);
@@ -2008,6 +2159,7 @@ static void stage_end(O2nIpcCall *c, bool success)
                 if (out_count <= last) {
                     continue;
                 }
+                acknowledged[k] = true;
                 uint8_t *p = out + AUD_UPDATE_HEADER + s->index * AUD_POOL_OUT_BYTES;
                 uint32_t state = o2n_rd32(p);
                 if ((s->detaching || s->compact_retiring) &&
@@ -2058,7 +2210,22 @@ static void stage_end(O2nIpcCall *c, bool success)
             }
         }
     }
+    if (!c->aud_refused) {
+        /* A failed or incomplete reply cannot prove that the DSP rejected the
+           request. Keep every slice it may have seen until pool detach/close. */
+        for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
+            AudStage *s = &g_stages[k];
+            if (s->handle && !acknowledged[k]) {
+                for (uint32_t i = 0; i < s->count; i++) {
+                    if (s->slices[i].used == s->epoch) {
+                        s->slices[i].uncertain = true;
+                    }
+                }
+            }
+        }
+    }
     o2n_spin_unlock(&g_stage_lock);
+    stage_closed_cleanup();
 }
 
 static bool stage_owns_base(uint64_t base)
@@ -4108,7 +4275,7 @@ bool o2n_ipc_clip_file_read(uint32_t handle, void *msg, size_t cap, O2nIpcSendFn
 }
 
 /* --- fsp-srv: the game's clones share its one session ------------------------
-   Atmosphère's ams.mitm takes at most 61 fsp-srv sessions at once for every
+   Atmosph猫re's ams.mitm takes at most 61 fsp-srv sessions at once for every
    program it intercepts (all but the system modules: homebrew sysmodules,
    the HOME menu, applets, games). On hardware the Switch 2 SDK cloned its
    fsp-srv session 4 times (5 sessions); with the launcher's own, the game's

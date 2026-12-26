@@ -161,7 +161,7 @@ def code_areas(d):
             if shx.nvn2_ok(ctl, code):
                 head = ctl[:0x30] + bytes(4) + ctl[0x34:shx.KEY_CTL]
                 out[ko, kn].append((head, struct.unpack_from("<I", ctl, 0x40)[0],
-                                    shx.shader_key(ctl, code)))
+                                    shx.legacy_key(ctl, code)))
     return out
 
 
@@ -178,7 +178,7 @@ class Gather(shx.Found):
             ctl, code = bytes(ctl), bytes(code)
             head = ctl[:0x30] + bytes(4) + ctl[0x34:shx.KEY_CTL]
             self.codes[code][head] = (head, struct.unpack_from("<I", ctl, 0x40)[0],
-                                      shx.shader_key(ctl, code))
+                                      shx.legacy_key(ctl, code))
 
 
 def found_areas(d, found=None):

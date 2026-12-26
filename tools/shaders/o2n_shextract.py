@@ -206,9 +206,46 @@ def nvn2_ctl(ctl):
     return len(ctl) >= KEY_CTL and ctl[:8] == NVN2_CTL_MAGIC
 
 
-def shader_key(ctl, code):
+def variant_tag(ctl, stage):
+    # Exactly the compiler inputs beyond KEY_CTL (o2n_shbuild, nvn_shader_identity.h).
+    if stage == "cs" and len(ctl) >= 0xbc:
+        fields = b"C" + bytes(ctl[0x58:0x6c]) + bytes(ctl[0xa9:0xab]) + bytes(ctl[0xb1:0xb6]) + bytes(ctl[0xba:0xbc])
+    elif stage == "gs" and len(ctl) > 0x5a:
+        fields = b"G" + bytes([bool(ctl[0x5a])])
+    else:
+        return 0
+    return int.from_bytes(hashlib.sha256(fields).digest()[:8], "big")
+
+
+def legacy_key(ctl, code):
     head = bytes(ctl[:0x30]) + bytes(4) + bytes(ctl[0x34:KEY_CTL])
     return hashlib.sha256(head + bytes(code)).hexdigest()[:16]
+
+
+def shader_key(ctl, code):
+    key = int(legacy_key(ctl, code), 16)
+    return "%016x" % (key ^ variant_tag(ctl, nvn2_stage(ctl, code)))
+
+
+def preserve_singletons(keys, parts, programs):
+    """Use existing profile keys unless several variants actually share one."""
+    groups = collections.defaultdict(list)
+    for key, (_, stage, part, off, nctl, _, _) in keys.items():
+        if stage in ("cs", "gs"):
+            with open(os.path.join(parts, part), "rb") as f:
+                f.seek(off)
+                tag = variant_tag(f.read(nctl), stage)
+            groups["%016x" % (int(key, 16) ^ tag)].append(key)
+    rename = {}
+    for base, variants in groups.items():
+        if len(variants) > 1:
+            print("NVN2 control variants for %s: %s" % (base, ", ".join(variants)))
+        elif variants[0] != base:
+            if base in keys:
+                raise ValueError("ambiguous shader key " + base)
+            rename[variants[0]] = base
+            keys[base] = (base, *keys.pop(variants[0])[1:])
+    return {tuple(rename.get(k, k) for k in prog) for prog in programs}
 
 
 def sph_stage(code):
@@ -2363,7 +2400,7 @@ def read_capture(path, key):
     stage = nvn2_stage(ctl, code)
     if stage not in TAKEN or (stage == "cs" and size < 0xbc):
         raise ValueError("unsupported stage or short compute header")
-    if shader_key(ctl, code) != key:
+    if key not in (shader_key(ctl, code), legacy_key(ctl, code)):
         raise ValueError("shader key mismatch")
     return ctl, code
 
@@ -2512,6 +2549,7 @@ def main():
                 continue
             keys[k] = (k, st, part, off, nctl, ncode, where)
             per_src[label.split("[", 1)[0]] += 1
+    programs = preserve_singletons(keys, parts, programs)
     with open(os.path.join(out, "shaders.tsv"), "w") as f:
         f.write("key\tstage\tpart\toffset\tcontrol\tcode\tsource\n")
         for k in sorted(keys):

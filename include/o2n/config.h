@@ -49,7 +49,7 @@
 #define O2N_FG_PACK_PATH O2N_SD_ROOT "/limitlessnx-network.pack"
 /* Larger than any pack (one is about 475 KiB): read no more of a file. */
 #define O2N_FG_PACK_MAX (4u << 20)
-/* frame_generation_target = auto, as O2nConfig and O2nGameInfo hold it (60
+/* frame_generation_target = auto, as O2nConfig and O2nGameInfo hold it (60, 45
    and 30 are held as they are). */
 #define O2N_FG_TARGET_AUTO 1u
 /* frame_generation_ui_shader lines a game.ini may have. */
@@ -186,9 +186,10 @@ typedef struct {
        line. */
     uint32_t frame_generation;
     bool frame_generation_set;
-    /* frame_generation_target = 60|30|auto: the frames a second frame
+    /* frame_generation_target = 60|45|30|auto: the frames a second frame
        generation shows (o2n/fgsched.h). 60 (the default): presents of
-       interval 2 to 4 get frames made, a new picture at every refresh. 30:
+       interval 2 to 4 get frames made, a new picture at every refresh. 45:
+       three pictures per four refreshes, with holds of 1, 1, 2. 30:
        presents of interval 3 and 4 get them, a new picture every second
        refresh; those of interval 2 are shown as they are. auto
        (O2N_FG_TARGET_AUTO): each present by its interval, 60 for interval
@@ -936,7 +937,7 @@ typedef struct {
        the boot refuses. */
     uint32_t frame_generation_flow;
     uint32_t frame_generation_flow_bad_line;
-    /* frame_generation_target = 60 | 30 | auto: the default of the Frame
+    /* frame_generation_target = 60 | 45 | 30 | auto: the default of the Frame
        generation target row (O2nConfig frame_generation_target) until the
        player picks one (0: none given, 60). A bad value sets
        frame_generation_target_bad_line; the boot refuses. */

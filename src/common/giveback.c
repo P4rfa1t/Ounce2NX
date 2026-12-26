@@ -673,17 +673,76 @@ uint64_t o2n_gb_forget(O2nGiveback *g, uint64_t addr, uint64_t size)
     return removed + clear_bits(g, a, b - a);
 }
 
+/* The physical owner serializes the bitmap-to-mask handoff. Restore any
+   compressed payload first. A remaining full bit represents zero pages.
+   Preserve the byte counter until fragments_apply retires the requested pages. */
+static uint32_t split_zero_edge(O2nGiveback *g, uint64_t addr, const O2nGbOps *ops)
+{
+    if (!g || page_mask(g, addr)) {
+        return 0;
+    }
+    if (!o2n_gb_full_out(g, addr) || !__atomic_load_n(&g->own, __ATOMIC_ACQUIRE)) {
+        return o2n_gb_back(g, addr, 1, ops);
+    }
+    uint64_t base = addr & ~CHUNK_MASK;
+    unsigned slot = fragment_slot(base);
+    if (__atomic_load_n(&g->fragment[slot], __ATOMIC_ACQUIRE)) {
+        return o2n_gb_back(g, addr, 1, ops);
+    }
+    if (g->materialize) {
+        uint32_t rc = g->materialize(addr, 1);
+        if (rc || !o2n_gb_full_out(g, addr)) {
+            return rc;
+        }
+    }
+    uint64_t i = (base - g->base) >> O2N_GB_SHIFT;
+    __atomic_store_n(&g->fragment[slot], base | UINT16_MAX, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g->fragments, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_and(&g->bits[i / 64], ~(1ull << (i % 64)), __ATOMIC_ACQ_REL);
+    note_drops(g, i, 1, false);
+    return 0;
+}
+
 O2nGbUnmapResult o2n_gb_phys_unmap(O2nGiveback *g, O2nGbKeep *keep, uint64_t addr, uint64_t size,
                                   const O2nGbOps *ops, O2nGbQueryFn query)
 {
     const uint64_t end = addr + size, mask = O2N_GB_CHUNK - 1;
     O2nGbUnmapResult result = {0};
+    /* Validate the entire range before releasing its aligned interior. Doing
+       this first can provide room for compressed boundary restoration. */
+    uint64_t inner_lo = (addr + mask) & ~mask, inner_hi = end & ~mask;
+    if (size && end > addr && inner_lo >= addr && inner_lo < inner_hi &&
+        ((addr | end) & mask)) {
+        bool has_resident = false;
+        for (uint64_t at = addr; at < end;) {
+            uint64_t next;
+            bool resident;
+            result.rc = query(at, &next, &resident);
+            if (result.rc) {
+                return result;
+            }
+            if (next <= at || (next & (O2N_COMMIT_PAGE - 1))) {
+                result.rc = UINT32_MAX;
+                return result;
+            }
+            if (resident && at < inner_hi && next > inner_lo) {
+                has_resident = true;
+            }
+            at = next < end ? next : end;
+        }
+        if (has_resident) {
+            result = o2n_gb_phys_unmap(g, keep, inner_lo, inner_hi - inner_lo, ops, query);
+            if (result.rc) {
+                return result;
+            }
+        }
+    }
     if ((addr & mask) && (!g || !page_mask(g, addr))) {
-        result.rc = o2n_gb_back(g, addr, 1, ops);
+        result.rc = split_zero_edge(g, addr, ops);
     }
     if (!result.rc && (end & mask) && (!g || !page_mask(g, end - 1)) &&
         (!(addr & mask) || ((addr ^ end) & ~mask))) {
-        result.rc = o2n_gb_back(g, end - 1, 1, ops);
+        result.rc = split_zero_edge(g, end - 1, ops);
     }
     if (result.rc) {
         return result;
@@ -755,19 +814,23 @@ static inline uint64_t hash_round(uint64_t h, uint64_t w)
 
 uint64_t o2n_gb_hash(const void *p, size_t n)
 {
-    const uint64_t *w = (const uint64_t *)p;
+    const uint8_t *w = (const uint8_t *)p;
     const uint64_t k = 0x9E3779B97F4A7C15ull;
     uint64_t h0 = 0x243F6A8885A308D3ull, h1 = 0x13198A2E03707344ull, h2 = 0xA4093822299F31D0ull,
              h3 = 0x082EFA98EC4E6C89ull;
     size_t m = n / 8, i = 0;
     for (; i + 4 <= m; i += 4) {
-        h0 = hash_round(h0, w[i]);
-        h1 = hash_round(h1, w[i + 1]);
-        h2 = hash_round(h2, w[i + 2]);
-        h3 = hash_round(h3, w[i + 3]);
+        uint64_t words[4];
+        __builtin_memcpy(words, w + i * 8, sizeof(words));
+        h0 = hash_round(h0, words[0]);
+        h1 = hash_round(h1, words[1]);
+        h2 = hash_round(h2, words[2]);
+        h3 = hash_round(h3, words[3]);
     }
     for (; i < m; i++) {
-        h0 = hash_round(h0, w[i]);
+        uint64_t word;
+        __builtin_memcpy(&word, w + i * 8, sizeof(word));
+        h0 = hash_round(h0, word);
     }
     uint64_t h = h0 ^ ((h1 << 17) | (h1 >> 47)) ^ ((h2 << 31) | (h2 >> 33)) ^
                  ((h3 << 47) | (h3 >> 17)) ^ (uint64_t)n;

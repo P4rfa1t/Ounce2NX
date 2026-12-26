@@ -132,6 +132,50 @@ static inline uint64_t o2n_pool_margin(uint64_t bytes)
     }
     return bytes >= (32ull << 20) ? 64ull << 20 : bytes * 2;
 }
+
+/* Five 50 ms buckets retain 200-250 ms across bucket boundaries. Publish
+   the epoch and byte count together so a delayed writer cannot resurrect
+   an expired bucket. The supervisor only samples, never clears, the ring. */
+#define O2N_GPU_BUCKET_TICKS (50ull * 19200ull)
+#define O2N_GPU_BUCKETS 5
+#define O2N_GPU_DEMAND_CAP (96ull << 20)
+#define O2N_GPU_COUNT_MASK ((1ull << 28) - 1)
+
+typedef struct {
+    uint64_t buckets[O2N_GPU_BUCKETS];
+} O2nGpuDemand;
+
+static inline void o2n_gpu_demand_add(O2nGpuDemand *d, uint64_t tick, uint64_t bytes)
+{
+    uint64_t epoch = tick / O2N_GPU_BUCKET_TICKS;
+    uint64_t *slot = &d->buckets[epoch % O2N_GPU_BUCKETS];
+    uint64_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while ((old >> 28) <= epoch) {
+        uint64_t used = (old >> 28) == epoch ? old & O2N_GPU_COUNT_MASK : 0;
+        uint64_t sum = bytes >= O2N_GPU_DEMAND_CAP - used ? O2N_GPU_DEMAND_CAP : used + bytes;
+        uint64_t next = (epoch << 28) | sum;
+        if (__atomic_compare_exchange_n(slot, &old, next, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+}
+
+static inline uint64_t o2n_gpu_demand_margin(const O2nGpuDemand *d, uint64_t tick)
+{
+    uint64_t epoch = tick / O2N_GPU_BUCKET_TICKS, total = 0;
+    for (unsigned i = 0; i < O2N_GPU_BUCKETS; i++) {
+        uint64_t slot = __atomic_load_n(&d->buckets[i], __ATOMIC_RELAXED);
+        if (epoch - (slot >> 28) < O2N_GPU_BUCKETS) {
+            total += slot & O2N_GPU_COUNT_MASK;
+        }
+    }
+    if (total < (24ull << 20)) {
+        return 0;
+    }
+    return total >= O2N_GPU_DEMAND_CAP / 2 ? O2N_GPU_DEMAND_CAP : total * 2;
+}
+
 /* An extra 512 MiB of runway for sampling stable CPU pages. Only the
    ordinary supervisor may use it, never ahead of demand or a restore. */
 static inline bool o2n_heap_runway(bool enabled, uint64_t threshold, uint64_t left, bool busy)
@@ -158,6 +202,18 @@ static inline bool o2n_map_lookahead(bool early, uint64_t threshold, uint64_t le
                                      bool falling, uint64_t margin)
 {
     return early && left < threshold && (falling || margin >= (32ull << 20));
+}
+
+static inline bool o2n_gpu_lookahead(const O2nGpuDemand *d, uint64_t tick, bool early,
+                                     uint64_t threshold, uint64_t left, bool falling, uint64_t hint)
+{
+    if (early && left <= (768ull << 20)) {
+        uint64_t margin = o2n_gpu_demand_margin(d, tick);
+        if (margin) {
+            return o2n_map_lookahead(early, (768ull << 20) + 1, left, false, margin);
+        }
+    }
+    return o2n_map_lookahead(early, threshold, left, falling, hint);
 }
 
 extern uint64_t g_o2n_phys_progress;

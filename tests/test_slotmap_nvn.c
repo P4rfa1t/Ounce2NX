@@ -33,7 +33,7 @@ typedef DkRasterizerState *DkCmdBuf;
 enum { DkProvokingVertex_First, DkProvokingVertex_Last };
 typedef struct {
     DkRasterizerState rast;
-    unsigned dirty, provoking;
+    unsigned dirty, provoking, raw_compute_seen;
     bool rast_discard, depth_clamp;
 } NvnReplayState;
 
@@ -120,6 +120,12 @@ static int dkFenceWait(DkFence *f, int64_t timeout)
 }
 
 #include "../src/runtime/nvn_wait_storage.h"
+static bool raw_rebind(uint32_t seen, uint32_t qi)
+{
+    assert(qi < NVN_MAX_QUEUES);
+    return seen != 2;
+}
+
 #include "../src/runtime/nvn_dk.c"
 
 #ifdef O2N_TEST_THREADS
@@ -234,6 +240,11 @@ static void constants(void)
         uint64_t other;
         cs_ring_take((128u << 10) - 256, &other);
         assert(!cs_slot_old(*ages[i]) && !cs_binds_due(q));
+        q->rs.raw_compute_seen = 1;
+        assert(cs_binds_due(q));
+        q->rs.raw_compute_seen = 2;
+        assert(!cs_binds_due(q));
+        q->rs.raw_compute_seen = 0;
         cs_ring_take(256, &other);
         g_cs_bound_at[1] = g_c0_ring_total;
         assert(cs_slot_old(*ages[i]) && cs_binds_due(q) && !cs_binds_due(q + 1));

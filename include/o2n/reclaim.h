@@ -233,6 +233,16 @@ static inline bool o2n_pack_early_due(bool enabled, uint64_t free_bytes, uint64_
     return enabled && free_bytes < (2048ull << 20) && elapsed_ns >= 500000000ull;
 }
 
+/* Enter a falling low-water window immediately, then bound scan frequency. */
+static inline bool o2n_pack_scan_due(bool enabled, uint64_t left, uint64_t elapsed,
+                                     bool falling, uint64_t urgent, bool was_fast)
+{
+    if (enabled && falling && left < urgent && left < (2048ull << 20)) {
+        return !was_fast || elapsed >= 100000000ull;
+    }
+    return o2n_pack_early_due(enabled, left, elapsed);
+}
+
 /* reclaim_urgent_below_mib (o2n/config.h). */
 void o2n_reclaim_set_urgent_below(uint32_t mib);
 uint64_t o2n_reclaim_waited_passes(void);

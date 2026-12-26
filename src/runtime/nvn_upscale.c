@@ -218,8 +218,11 @@ typedef struct {
     DkShader sh[SH_COUNT];
     DkQueue q;
     DkCmdBuf cb;
+    DkFence idle_fence;
+    bool idle_armed;
     DkImage mid; /* FSR 1: EASU's result, the swapchain images' size */
     uint32_t mid_w, mid_h;
+    bool mid_has_scene, mid_has_analysis;
     DkImage ana; /* FSR 1: EASU's edge analysis (RGBA16F), mid's size and a ring */
     /* The DLSS stand-in's FSR 1: an RGBA16F intermediate (the output's
        size) and its analysis, in one block. */
@@ -260,6 +263,13 @@ typedef struct {
 
 static Up g_up;
 
+static void up_submit(DkCmdBuf cb)
+{
+    /* A previously armed idle fence does not cover this submission. */
+    g_up.idle_armed = false;
+    dkQueueSubmitCommands(g_up.q, dkCmdBufFinishList(cb));
+}
+
 static uint32_t up_align(uint32_t v, uint32_t a)
 {
     return (v + a - 1) & ~(a - 1);
@@ -291,8 +301,16 @@ static bool up_format_ok(uint32_t nvn_format)
 static uint32_t up_take(void)
 {
     uint32_t s = g_up.slice;
+    if (g_up.stuck) {
+        return UINT32_MAX;
+    }
     if (g_up.armed[s]) {
-        dkFenceWait(&g_up.fence[s], -1);
+        if (dkFenceWait(&g_up.fence[s], NVN_PRESENT_FENCE_NS) != DkResult_Success) {
+            g_up.stuck = true;
+            o2n_up_failed();
+            O2N_ERR("NVN: upscale disabled after fence wait failure");
+            return UINT32_MAX;
+        }
         g_up.armed[s] = false;
     }
     g_up.slice = (s + 1) % UP_SLICES;
@@ -582,6 +600,9 @@ static uint32_t up_test_once(const DkImageView *src, const DkImageView *dst, con
         read[i] = 0;
     }
     uint32_t s = up_take();
+    if (s == UINT32_MAX) {
+        return UINT32_MAX;
+    }
     up_cmd_mark(s);
     DkCmdBuf cb = g_up.cb;
     _Static_assert(O2N_UP_TEST_CROP + 2u <= O2N_UP_TEST_DST, "analysis ring");
@@ -603,10 +624,11 @@ static uint32_t up_test_once(const DkImageView *src, const DkImageView *dst, con
     dkCmdBufSignalFence(cb, &g_up.fence[s], true);
     g_up.armed[s] = true;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    dkQueueSubmitCommands(g_up.q, dkCmdBufFinishList(cb));
+    up_submit(cb);
     dkQueueFlush(g_up.q);
     up_cmd_measure(s);
     if (dkFenceWait(&g_up.fence[s], UP_TEST_WAIT_NS) != DkResult_Success) {
+        g_up.stuck = true;
         return UINT32_MAX;
     }
     g_up.armed[s] = false;
@@ -626,6 +648,9 @@ static uint32_t up_edge_once(const DkImageView *src, const DkImageView *mid, con
         read[i] = 0;
     }
     uint32_t s = up_take();
+    if (s == UINT32_MAX) {
+        return UINT32_MAX;
+    }
     up_cmd_mark(s);
     DkCmdBuf cb = g_up.cb;
     DkImageRect rs = {0, 0, 0, S, S, 1};
@@ -645,10 +670,11 @@ static uint32_t up_edge_once(const DkImageView *src, const DkImageView *mid, con
     dkCmdBufSignalFence(cb, &g_up.fence[s], true);
     g_up.armed[s] = true;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    dkQueueSubmitCommands(g_up.q, dkCmdBufFinishList(cb));
+    up_submit(cb);
     dkQueueFlush(g_up.q);
     up_cmd_measure(s);
     if (dkFenceWait(&g_up.fence[s], UP_TEST_WAIT_NS) != DkResult_Success) {
+        g_up.stuck = true;
         return UINT32_MAX;
     }
     g_up.armed[s] = false;
@@ -700,6 +726,9 @@ static uint32_t up_aa_once(bool fl, uint32_t *blended, uint32_t *first)
     }
     memset(read, 0, N * N * bytes);
     uint32_t s = up_take();
+    if (s == UINT32_MAX) {
+        return UINT32_MAX;
+    }
     up_cmd_mark(s);
     DkCmdBuf cb = g_up.cb;
     DkImageRect r = {0, 0, 0, N, N, 1};
@@ -719,7 +748,7 @@ static uint32_t up_aa_once(bool fl, uint32_t *blended, uint32_t *first)
     dkCmdBufSignalFence(cb, &g_up.fence[s], true);
     g_up.armed[s] = true;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    dkQueueSubmitCommands(g_up.q, dkCmdBufFinishList(cb));
+    up_submit(cb);
     dkQueueFlush(g_up.q);
     up_cmd_measure(s);
     if (dkFenceWait(&g_up.fence[s], UP_TEST_WAIT_NS) != DkResult_Success) {
@@ -974,10 +1003,11 @@ static bool up_setup(uint32_t mode, O2nAaMode aa)
 
 /* A scene-stretch target to avoid sampling the image being written.
    FSR 1 also needs its edge analysis, in the same memory block. */
-static bool up_mid(uint32_t w, uint32_t h, bool fsr)
+static bool up_mid(uint32_t w, uint32_t h, bool fsr, bool scene)
 {
     if (g_up.mid_mem) {
-        if (w <= g_up.mid_w && h <= g_up.mid_h) {
+        if (w <= g_up.mid_w && h <= g_up.mid_h &&
+            (!scene || g_up.mid_has_scene) && (!fsr || g_up.mid_has_analysis)) {
             return true;
         }
         /* A later map can replace the source allocation with a larger
@@ -988,19 +1018,21 @@ static bool up_mid(uint32_t w, uint32_t h, bool fsr)
         }
         w = w > g_up.mid_w ? w : g_up.mid_w;
         h = h > g_up.mid_h ? h : g_up.mid_h;
+        scene |= g_up.mid_has_scene;
+        fsr |= g_up.mid_has_analysis;
         dkMemBlockDestroy(g_up.mid_mem);
         g_up.mid_mem = NULL;
         g_up.mid_w = g_up.mid_h = 0;
     }
     DkImageLayout l, la;
     /* The 2D engine too: the scene upscaler copies the scene into it. */
-    if (!up_layout(w, h, DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine,
-                   DkImageFormat_RGBA8_Unorm, &l) ||
+    if ((scene && !up_layout(w, h, DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine,
+                             DkImageFormat_RGBA8_Unorm, &l)) ||
         (fsr && !up_layout(w + 2u, h + 2u, DkImageFlags_UsageRender,
                            DkImageFormat_RGBA16_Float, &la))) {
         return false;
     }
-    uint32_t o_ana = (uint32_t)dkImageLayoutGetSize(&l);
+    uint32_t o_ana = scene ? (uint32_t)dkImageLayoutGetSize(&l) : 0;
     uint32_t size = o_ana;
     if (fsr) {
         o_ana = up_align(o_ana, dkImageLayoutGetAlignment(&la));
@@ -1014,7 +1046,11 @@ static bool up_mid(uint32_t w, uint32_t h, bool fsr)
         O2N_ERR("NVN: upscale: no memory for the %ux%u scene intermediate", w, h);
         return false;
     }
-    dkImageInitialize(&g_up.mid, &l, g_up.mid_mem, 0);
+    if (scene) {
+        dkImageInitialize(&g_up.mid, &l, g_up.mid_mem, 0);
+    }
+    g_up.mid_has_scene = scene;
+    g_up.mid_has_analysis = fsr;
     if (fsr) {
         dkImageInitialize(&g_up.ana, &la, g_up.mid_mem, o_ana);
     }
@@ -1125,7 +1161,7 @@ void o2n_up_failed(void)
     g_up.ready = false;
 }
 
-bool o2n_up_range_idle(void)
+bool o2n_up_range_poll(int64_t timeout)
 {
     if (g_up.stuck) {
         return false;
@@ -1136,11 +1172,18 @@ bool o2n_up_range_idle(void)
     if (dkQueueIsInErrorState(g_up.q)) {
         return false;
     }
-    DkFence fence;
-    dkQueueSignalFence(g_up.q, &fence, true);
-    dkQueueFlush(g_up.q);
-    return dkFenceWait(&fence, NVN_RANGE_FENCE_NS) == DkResult_Success &&
+    if (!g_up.idle_armed) {
+        dkQueueSignalFence(g_up.q, &g_up.idle_fence, true);
+        dkQueueFlush(g_up.q);
+        g_up.idle_armed = true;
+    }
+    return dkFenceWait(&g_up.idle_fence, timeout) == DkResult_Success &&
            !dkQueueIsInErrorState(g_up.q);
+}
+
+bool o2n_up_range_idle(void)
+{
+    return o2n_up_range_poll(NVN_RANGE_FENCE_NS);
 }
 
 bool o2n_up_present(uint32_t mode, const DkFence *before, const DkImage *src,
@@ -1155,13 +1198,16 @@ bool o2n_up_present(uint32_t mode, const DkFence *before, const DkImage *src,
     if (!g_up.ready || mode != g_up.mode) {
         return false;
     }
-    if (up_uses_easu(mode) && !up_mid(target_w, target_h, true)) {
+    if (up_uses_easu(mode) && !up_mid(target_w, target_h, true, mode == O2N_UP_FSR1)) {
         return false;
     }
     if (dst.x + dst.w > target_w || dst.y + dst.h > target_h || !crop.w || !crop.h) {
         return false;
     }
     uint32_t s = up_take();
+    if (s == UINT32_MAX) {
+        return false;
+    }
     if (g_up.presents) {
         /* This slice's last present is done: its timing is known. */
         up_timing(s, crop, dst);
@@ -1193,7 +1239,7 @@ bool o2n_up_present(uint32_t mode, const DkFence *before, const DkImage *src,
     dkCmdBufSignalFence(cb, &g_up.fence[s], false);
     g_up.armed[s] = true;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    dkQueueSubmitCommands(g_up.q, dkCmdBufFinishList(cb));
+    up_submit(cb);
     dkQueueFlush(g_up.q);
     up_note(crop, dst);
     if (g_up.presents == 1) {
@@ -1243,7 +1289,7 @@ bool o2n_up_scene_ready(uint32_t mode, O2nAaMode aa, uint32_t nvn_format, uint32
        The one-pass filters can read AA's result straight from the intermediate. */
     bool fsr = mode == O2N_UP_FSR1;
     return g_up.ready && !g_up.stuck && up_same(mode, aa) &&
-           up_mid(fsr ? w : scene_w, fsr ? h : scene_h, up_uses_easu(mode)) &&
+           up_mid(fsr ? w : scene_w, fsr ? h : scene_h, up_uses_easu(mode), true) &&
            up_smaa_targets(scene_w, scene_h) && (!aa || !fsr || up_fx(scene_w, scene_h, false));
 }
 
@@ -1262,6 +1308,9 @@ bool o2n_up_scene(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkIm
     O2nUpRect crop = o2n_up_window_rect(vr, h, g_up.flip_window);
     O2nUpRect dst = {0, 0, w, h};
     uint32_t s = up_take();
+    if (s == UINT32_MAX) {
+        return false;
+    }
     if (g_up.presents) {
         up_timing(s, crop, dst);
     }
@@ -1320,7 +1369,7 @@ bool o2n_up_scene(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkIm
     dkCmdBufSignalFence(cb, &g_up.fence[s], false);
     g_up.armed[s] = true;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    dkQueueSubmitCommands(g_up.q, dkCmdBufFinishList(cb));
+    up_submit(cb);
     dkQueueFlush(g_up.q);
     up_note(crop, dst);
     if (!g_up.scene_measured) {
@@ -1496,6 +1545,9 @@ static uint32_t up_hdr_once(uint32_t *first)
         read[i] = 0;
     }
     uint32_t s = up_take();
+    if (s == UINT32_MAX) {
+        return UINT32_MAX;
+    }
     up_cmd_mark(s);
     DkCmdBuf cb = g_up.cb;
     DkImageRect rs = {0, 0, 0, O2N_UP_TEST_SRC, O2N_UP_TEST_SRC, 1};
@@ -1518,7 +1570,7 @@ static uint32_t up_hdr_once(uint32_t *first)
     dkCmdBufSignalFence(cb, &g_up.fence[s], true);
     g_up.armed[s] = true;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    dkQueueSubmitCommands(g_up.q, dkCmdBufFinishList(cb));
+    up_submit(cb);
     dkQueueFlush(g_up.q);
     up_cmd_measure(s);
     if (dkFenceWait(&g_up.fence[s], UP_TEST_WAIT_NS) != DkResult_Success) {
@@ -1626,6 +1678,9 @@ bool o2n_up_dlss(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkIma
         return false;
     }
     uint32_t s = up_take();
+    if (s == UINT32_MAX) {
+        return false;
+    }
     if (g_up.presents) {
         up_timing(s, crop, dst);
     }
@@ -1677,7 +1732,7 @@ bool o2n_up_dlss(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkIma
     dkCmdBufSignalFence(cb, &g_up.fence[s], false);
     g_up.armed[s] = true;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    dkQueueSubmitCommands(g_up.q, dkCmdBufFinishList(cb));
+    up_submit(cb);
     dkQueueFlush(g_up.q);
     up_note(crop, dst);
     if (measure) {

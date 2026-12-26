@@ -34,6 +34,30 @@ uint32_t o2n_fgs_slots(uint32_t r0, uint32_t k, uint32_t step)
     return slots;
 }
 
+uint8_t o2n_fgs_hold45(uint32_t *phase)
+{
+    uint8_t hold = *phase == 2u ? 2u : 1u;
+    *phase = (*phase + 1u) % 3u;
+    return hold;
+}
+
+uint32_t o2n_fgs_plan45(uint32_t *phase, uint32_t k, uint8_t holds[O2N_FGS_K_MAX])
+{
+    uint32_t slots = 0;
+    for (uint32_t j = 0; j < O2N_FGS_K_MAX; j++) {
+        holds[j] = 0;
+        if (j < k) {
+            uint32_t r = (*phase + j) % 4u;
+            if (r != 3u) {
+                slots |= 1u << j;
+                holds[j] = o2n_fgs_hold45(&r);
+            }
+        }
+    }
+    *phase = (*phase + k) % 4u;
+    return slots;
+}
+
 uint32_t o2n_fgs_next(uint32_t slots, uint32_t from, uint32_t k)
 {
     for (uint32_t j = from; j < k && j < 32u; j++) {

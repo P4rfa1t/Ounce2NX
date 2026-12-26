@@ -85,6 +85,12 @@ int main(int argc, char **argv)
     assert(!o2n_pack_early_due(true, 2048 * MIB, UINT64_MAX));
     assert(!o2n_pack_early_due(true, MIB, 499999999));
     assert(o2n_pack_early_due(true, 2048 * MIB - 1, 500000000));
+    assert(!o2n_pack_scan_due(false, MIB, 0, true, 512 * MIB, false));
+    assert(!o2n_pack_scan_due(true, 512 * MIB, 0, true, 512 * MIB, false));
+    assert(o2n_pack_scan_due(true, 511 * MIB, 0, true, 512 * MIB, false));
+    assert(!o2n_pack_scan_due(true, MIB, 99999999, true, 512 * MIB, true));
+    assert(o2n_pack_scan_due(true, MIB, 100000000, true, 512 * MIB, true));
+    assert(!o2n_pack_scan_due(true, MIB, 100000000, false, 512 * MIB, true));
     for (unsigned mask = 0; mask < 128; ++mask) {
         bool ok = o2n_gpu_cold_pressure(!(mask & 1), 192 * MIB - !(mask & 2)) &&
                   o2n_gpu_cold_allowed(32 * MIB - !!(mask & 4), 300 - !!(mask & 8),

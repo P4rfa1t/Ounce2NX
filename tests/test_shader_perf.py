@@ -2092,7 +2092,12 @@ void main() {
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "test.glsl"
             env = os.environ.copy()
-            env.pop("O2N_UAM_OLD_BARS", None)
+            # Whole-function scheduler (uam 6db37bcd13193f45). Pin both
+            # sides of the threshold; the old barrier switch was removed.
+            expected = {
+                65362: "b3b884ec1fe0d34617dd3157d3ce67420ce0cf9db01b173df455c75197ff5c14",
+                65363: "a31225628b08181e0c3e2515b25e70dd4f84d0d26cfac4a64d11756a7ce34ec8",
+            }
             for size in (65362, 65363, 65536):
                 src.write_text(shader % size, encoding="ascii")
                 dst = Path(tmp) / ("%d.dksh" % size)
@@ -2106,17 +2111,9 @@ void main() {
                     continue
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(dst.read_bytes().startswith(b"DKSH"))
+                self.assertEqual(hashlib.sha256(dst.read_bytes()).hexdigest(), expected[size])
                 if size == 65362:
                     self.assertNotIn("before merge", result.stderr)
-                    self.assertEqual(hashlib.sha256(dst.read_bytes()).hexdigest(),
-                                     "ec3a99b317c548ffe31dfa56ad63fb99a0087aed31b88d6685deab5ffd966f5f")
-                    legacy = Path(tmp) / "legacy.dksh"
-                    old = subprocess.run([str(UAM), "-s", "comp", "-o", str(legacy), str(src)],
-                                         env=dict(env, O2N_UAM_OLD_BARS="1"),
-                                         capture_output=True, text=True, timeout=60)
-                    self.assertEqual(old.returncode, 0, old.stderr)
-                    self.assertEqual(hashlib.sha256(legacy.read_bytes()).hexdigest(),
-                                     "61c0d6aa8e6d30c135bdafa9232aa1887ef44b03e326990519f3547f5ff78c97")
                 else:
                     self.assertIn("before merge: 65473, after merge: 65366", result.stderr)
 

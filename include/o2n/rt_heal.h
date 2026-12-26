@@ -103,6 +103,25 @@ static inline bool o2n_rt_attempt(O2nRtHeal *h, O2nRtBudget *b, uint32_t frame,
     return true;
 }
 
+#define O2N_RT_BACKING_MS 320u
+#define O2N_RT_PRESSURE_MS 1500u
+
+/* Absolute budgets from the first attempt. Only extend small requests
+   blocked by the reserve, never a lock timeout with enough memory or
+   an unrelated kernel refusal. Probes, healing and present have <= 2 tries. */
+static inline unsigned o2n_rt_backing_ms(bool enabled, bool limit, bool critical,
+                                         unsigned tries, uint64_t size, O2nGbAttempt a,
+                                         bool call_room)
+{
+    if (!enabled || !limit || tries <= 2 || (!critical && size > (64ull << 20))) {
+        return 0;
+    }
+    if (call_room && size <= (16ull << 20) && !o2n_gb_phys_fits(a.available, a.need)) {
+        return O2N_RT_PRESSURE_MS;
+    }
+    return O2N_RT_BACKING_MS;
+}
+
 /* The burst policy adds the cushion once. Use the full backing demand
    as the hint, even if only a small part is missing. */
 static inline bool o2n_rt_priority(bool critical, unsigned passes, unsigned calls, unsigned tries)

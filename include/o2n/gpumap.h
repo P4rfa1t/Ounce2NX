@@ -42,6 +42,15 @@ static inline bool o2n_gpu_map_now(uint64_t used, uint64_t total, uint64_t need,
     return total - used - need >= floor;
 }
 
+/* Reduce the admission threshold, not just the counter. A competing map
+   can still win; retries must go through the full headroom path. */
+static inline uint64_t o2n_gpu_map_admission(uint64_t used, uint64_t total, uint64_t need,
+                                             uint64_t keep, uint64_t floor, bool eligible)
+{
+    return eligible && keep > floor && o2n_gpu_map_now(used, total, need, keep, floor) &&
+           total - used - need < keep ? floor : keep;
+}
+
 /* gpu_map_first: a GPU map that must wait for memory holds the game's own
    maps of lazy memory back until it is made: until the tick in
    g_o2n_gpu_first, a fault's map in the exception entry, and a compressed

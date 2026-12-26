@@ -2,9 +2,34 @@
 #include <stdio.h>
 
 #include "o2n/reclaim.h"
+#include "o2n/mem_wait.h"
 
 #define O2N_RECLAIM_BUDGET_TEST
 #include "../src/runtime/reclaim.c"
+
+static void gpu_demand(void)
+{
+    const uint64_t mib = 1ull << 20, ms = 19200, pool = 15 * mib / 4;
+    const uint64_t hint = o2n_pool_margin(pool);
+    O2nGpuDemand d = {0};
+    o2n_gpu_demand_add(&d, 49 * ms, pool);
+    assert(hint == 2 * pool && !o2n_gpu_demand_margin(&d, 49 * ms));
+    assert(!o2n_gpu_lookahead(&d, 49 * ms, true, 512 * mib, 384 * mib, false, hint));
+    for (unsigned i = 1; i < 8; i++) {
+        o2n_gpu_demand_add(&d, (49 + i * 28) * ms, pool);
+    }
+    assert(o2n_gpu_demand_margin(&d, 245 * ms) == 60 * mib);
+    assert(o2n_gpu_lookahead(&d, 245 * ms, true, 512 * mib, 768 * mib, false, hint));
+    assert(!o2n_gpu_lookahead(&d, 245 * ms, true, 512 * mib, 768 * mib + 1, false, hint));
+    assert(!o2n_gpu_lookahead(&d, 245 * ms, false, 512 * mib, 384 * mib, false, hint));
+    assert(o2n_gpu_demand_margin(&d, 250 * ms) == 14 * pool);
+    assert(!o2n_gpu_demand_margin(&d, 496 * ms));
+    o2n_gpu_demand_add(&d, 496 * ms, pool);
+    o2n_gpu_demand_add(&d, 245 * ms, UINT64_MAX); /* late writer to reused slot */
+    assert(!o2n_gpu_lookahead(&d, 496 * ms, true, 512 * mib, 384 * mib, false, hint));
+    o2n_gpu_demand_add(&d, 497 * ms, UINT64_MAX);
+    assert(o2n_gpu_demand_margin(&d, 497 * ms) == 96 * mib);
+}
 
 static void own_scan_limits(void)
 {
@@ -102,6 +127,7 @@ int main(void)
     assert(!o2n_pack_ask_burst(0, false, 32 * mib, 128 * mib));
     probe_fixup();
     own_scan_limits();
+    gpu_demand();
     puts("reclaim: failed-map top-up and scoped boot probe fixup passed");
     return 0;
 }

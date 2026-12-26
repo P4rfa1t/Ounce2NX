@@ -1,5 +1,6 @@
 /* Frame generation's pace: see o2n/fgpace.h. */
 #include "o2n/fgpace.h"
+#include "o2n/fgsched.h"
 
 #include "o2n/fgdisplay.h" /* O2N_FGD_PERIOD_NS */
 
@@ -35,6 +36,7 @@ void o2n_fgp_start(O2nFgPace *p, uint64_t now)
 {
     p->last = now;
     p->place = 0;
+    p->phase45 = 0;
     p->lead = 0;
     p->lead_age = O2N_FGP_LEAD_OLD;
 }
@@ -62,7 +64,7 @@ void o2n_fgp_margin(O2nFgPace *p, int64_t margin, int32_t place)
 }
 
 /* The display time the next game frame gets. */
-static int64_t fgp_given(const O2nFgPace *p)
+static int64_t fgp_given(const O2nFgPace *p, bool fractional)
 {
     const int64_t base = (int64_t)(p->k * O2N_FGD_PERIOD_NS);
     int64_t g = p->frame;
@@ -71,12 +73,16 @@ static int64_t fgp_given(const O2nFgPace *p)
     } else {
         g += O2N_FGP_BLIND_NS;
     }
-    const int64_t most = (int64_t)(p->hold * (O2N_FGP_SLOTS - 1u) * O2N_FGD_PERIOD_NS);
+    /* Five successive fractional holds span at least six refreshes.
+       Keep room for every made picture, even when slot 0 is not used. */
+    const uint32_t refreshes = fractional ? (O2N_FGP_SLOTS - 1u) * 4u / 3u
+                                          : p->hold * (O2N_FGP_SLOTS - 1u);
+    const int64_t most = (int64_t)(refreshes * O2N_FGD_PERIOD_NS);
     return fgp_clamp(g, base, most > base ? most : base);
 }
 
-uint32_t o2n_fgp_plan(O2nFgPace *p, uint64_t now, uint32_t k, uint32_t hold,
-                      int32_t place[O2N_FGP_SLOTS])
+static uint32_t fgp_plan(O2nFgPace *p, uint64_t now, uint32_t k, uint32_t hold,
+                         int32_t place[O2N_FGP_SLOTS], uint8_t *holds)
 {
     k = k ? k : 1u;
     hold = hold ? hold : 1u;
@@ -102,7 +108,7 @@ uint32_t o2n_fgp_plan(O2nFgPace *p, uint64_t now, uint32_t k, uint32_t hold,
         p->lead_age++;
     }
 
-    const int64_t given = fgp_given(p);
+    const int64_t given = fgp_given(p, holds != NULL);
     int32_t step = (int32_t)((int64_t)(hold * O2N_FGD_PERIOD_NS) * O2N_FGP_ONE / given);
     if (given == base) {
         /* The interval's own pattern, of the fewest made frames when its
@@ -121,17 +127,29 @@ uint32_t o2n_fgp_plan(O2nFgPace *p, uint64_t now, uint32_t k, uint32_t hold,
     uint32_t slots = 0, made = 0;
     int32_t at = p->place;
     memset(place, 0, O2N_FGP_SLOTS * sizeof(place[0]));
+    if (holds) {
+        memset(holds, 0, O2N_FGP_SLOTS * sizeof(holds[0]));
+    }
     while (at < O2N_FGP_ONE - O2N_FGP_SNAP && made + 1u < O2N_FGP_SLOTS) {
+        uint32_t slot = 0;
         if (at < O2N_FGP_SNAP) {
             slots |= 1u;
             p->st.copies++;
         } else {
             made++;
+            slot = made;
             slots |= 1u << made;
             place[made] = at;
             p->st.made++;
         }
-        at += step;
+        if (holds) {
+            uint8_t h = o2n_fgs_hold45(&p->phase45);
+            holds[slot] = h;
+            /* Round the rational step once per picture, including at base. */
+            at += (int32_t)((h * O2N_FGD_PERIOD_NS * O2N_FGP_ONE + given / 2) / given);
+        } else {
+            at += step;
+        }
     }
     /* At most O2N_FGP_ONE on: pictures there was no slot for are left out. */
     p->place = at - O2N_FGP_ONE;
@@ -145,6 +163,18 @@ uint32_t o2n_fgp_plan(O2nFgPace *p, uint64_t now, uint32_t k, uint32_t hold,
     s->given += (uint64_t)given;
     s->frames++;
     return slots;
+}
+
+uint32_t o2n_fgp_plan(O2nFgPace *p, uint64_t now, uint32_t k, uint32_t hold,
+                      int32_t place[O2N_FGP_SLOTS])
+{
+    return fgp_plan(p, now, k, hold, place, NULL);
+}
+
+uint32_t o2n_fgp_plan45(O2nFgPace *p, uint64_t now, uint32_t k,
+                        int32_t place[O2N_FGP_SLOTS], uint8_t holds[O2N_FGP_SLOTS])
+{
+    return fgp_plan(p, now, k, 1u, place, holds);
 }
 
 void o2n_fgp_take(O2nFgPace *p, O2nFgPaceStats *out)

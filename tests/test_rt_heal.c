@@ -28,6 +28,15 @@ static void priority(uint64_t need)
 
 static void descriptors(void)
 {
+    uint64_t claim = 0;
+    uint64_t old = o2n_nvn_claim_next(&claim);
+    assert(o2n_nvn_claim_matches(old, claim));
+    uint64_t replacement = o2n_nvn_claim_next(&claim);
+    assert(!o2n_nvn_claim_matches(old, claim));
+    assert(o2n_nvn_claim_matches(replacement, claim));
+    claim = UINT64_MAX;
+    assert(o2n_nvn_claim_next(&claim) == 1);
+    assert(!o2n_nvn_claim_matches(0, 0));
     O2nRtHeal h = {.slot = 7, .gen = 11, .pool = 3, .serial = 18};
     O2nRtBudget budget = {0};
     O2nNvnPending slots[8] = {0}, *head = NULL;

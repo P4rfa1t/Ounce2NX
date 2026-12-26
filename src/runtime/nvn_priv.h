@@ -14,6 +14,7 @@
  */
 
 #include "nvn_range.h"
+#include "o2n/nvn_guard.h"
 #include "o2n/nvn_ops.h"
 
 /* A shader flag permits code but does not guarantee exclusive ownership.
@@ -551,8 +552,10 @@ typedef struct {
        copy. */
     uint32_t check_slot, check_serial;
     uint64_t check_cpu, check_n, check_hash, check_k;
-    uint32_t check_presents, check_pad;
+    uint32_t check_presents, has_layout;
 } RecCopyB2T;
+
+void o2n_nvn_upload_written(const RecCopyB2T *upload);
 
 /* gpu_copy_check (a diagnostic, o2n_nvn_set_copy_check): each
    buffer-to-texture copy's source is hashed when the game records the copy,
@@ -682,6 +685,7 @@ typedef struct {
 #define NVN_RANGE_DATA 2u
 #define NVN_RANGE_NOTE_BUFFER 4u /* record buffer storage without mapping it */
 #define NVN_RANGE_FENCE_NS 2000000LL
+#define NVN_PRESENT_FENCE_NS 500000000LL
 bool o2n_nvn_block_keep_attr(DkMemBlock mb, const void *cpu, uint64_t size);
 
 typedef struct NvnRange {
@@ -713,6 +717,7 @@ typedef struct {
     uint32_t active_textures; /* large 0x21 pools, excluding retained finalized textures */
     bool lifecycle;
     uint64_t gpu;
+    uint64_t retry_block_at; /* nonzero only for transient backing failures */
     uint32_t state;  /* 0 no block yet, 1 block (or a shader code pool's address), 2 failed */
     uint32_t serial;
     /* Partial blocks. win[i] caches the largest block touching window i.
@@ -815,6 +820,7 @@ extern NvnCensus g_nvn_census[NVN_CENSUS_POOLS];
 typedef struct {
     uint32_t slot; /* texture slot, 0 none */
     uint32_t generation;
+    uintptr_t address; /* descriptor storage that last published this entry */
     NvnView view;
 } NvnRegEntry;
 uint32_t o2n_nvn_reg_hint(bool image, uint32_t id);
@@ -1190,6 +1196,7 @@ enum { NVN_BENCH_RUN = 1, NVN_BENCH_KEEP = 2, NVN_BENCH_SCISSOR = 4, NVN_BENCH_N
 typedef struct {
     O2nDirtyTargets targets;
     NvnHardwareState hw;
+    O2nNvnInvalid invalid;
     uint32_t vbo_dirty, vbo_valid;
     DkBufExtents vbo_sent[16];
     uint64_t ubo[6][16][2];  /* per NVN stage: game slot -> addr, size */
@@ -1266,7 +1273,7 @@ typedef struct {
        binding follows the raw tables (nvn_dk.c raw_stage), found with gready;
        raw_seen: the tables' build those stages were last bound with. */
     uint8_t graw;
-    uint32_t raw_seen;
+    uint32_t raw_seen, raw_compute_seen; /* graphics and normal compute bindings */
     /* Per deko3d graphics stage: its shader reads a storage buffer the game
        bound no address for (sbuf_missing bit 0: any of them). */
     uint8_t gsbuf_miss;
@@ -1522,6 +1529,7 @@ extern DkImageDescriptor g_nvn_dummy_tex;
 extern DkSamplerDescriptor g_nvn_dummy_samp;
 extern bool g_nvn_dummy_ok;
 extern uint64_t g_nvn_descriptor_epoch;
+bool o2n_nvn_restore_tic(uint32_t slot, uint32_t serial, uint32_t id, const uint32_t *tic);
 extern uint32_t g_nvn_sampler_aniso_cap;
 #define NVN_RESERVED_DESCRIPTORS 256 /* device info 0x11 / 0x12 */
 /* The support buffer (binding 0 of every stage), past the translator's part:
@@ -1749,6 +1757,14 @@ bool o2n_dk_fence_semaphore(const DkFence *f, volatile uint32_t **sem, uint32_t 
    read it. */
 #define NVN_SPAN_OFF_NONE UINT32_MAX
 extern O2nSpanSet g_nvn_gpu_spans;
+extern uint32_t g_nvn_pools_live, g_nvn_pools_peak;
+extern uint64_t g_nvn_failed_size;
+typedef enum {
+    O2N_BAD_VERTEX, O2N_BAD_INDEX, O2N_BAD_UNIFORM, O2N_BAD_STORAGE, O2N_BAD_INDIRECT,
+    O2N_BAD_SHADER, O2N_BAD_TRANSFER, O2N_BAD_DRAW, O2N_BAD_DISPATCH, O2N_BAD_COUNT
+} O2nBadBuffer;
+bool o2n_nvn_bad_buffer(uint64_t addr, uint64_t limit, O2nBadBuffer kind);
+void o2n_nvn_bad_note(O2nBadBuffer kind, uint64_t offset);
 bool o2n_nvn_gpu_given(uint64_t addr);
 bool o2n_nvn_gpu_given_range(uint64_t addr, uint64_t size);
 uint32_t o2n_nvn_cpu_pool(uint64_t addr, uint64_t size, uint64_t *off, bool *cross);
@@ -2003,6 +2019,7 @@ static inline DkImageFormat nvn_window_raw_format(uint32_t nvn_format)
 void o2n_up_failed(void);
 /* A bounded drain for retirement of game-owned image storage. */
 bool o2n_up_range_idle(void);
+bool o2n_up_range_poll(int64_t timeout);
 /* Frame generation (frame_generation, nvn_fg.c), service thread; the
    present path is nvn_dk.c's (present_fg). o2n_fg_on: set, and no error turned it off.
    o2n_fg_ready: the generator exists, made for w x h frames at the first
@@ -2012,22 +2029,23 @@ bool o2n_up_range_idle(void);
    *ready (the game queue's fence after the frame), copies the crop sr of
    src into the generator's input, signals *copied and pushes the frame;
    false while there is no pair of frames yet (the first after a start).
-   o2n_fg_step: the refreshes each shown picture of a present of interval
-   k stays up, by frame_generation_target (o2n/fgsched.h): 1 (60 fps) or 2
-   (30); with auto (o2n_fg_auto) by k, o2n_fgs_step_auto. o2n_fg_makes:
+   o2n_fg_step: the minimum hold of a present of interval k, by target
+   (o2n/fgsched.h): 1 (60 or 45 fps) or 2 (30); with auto by k.
+   o2n_fg_hold: each selected slot's latched hold, variable at 45.
+   o2n_fg_makes:
    whether a present of this interval is expected to get frames made: one
    above the step does, unless the last such present was shown without (a
    map or a menu, the CPU boost), as o2n_fg_made (service thread) noted at
    each present. Any thread.
    o2n_fg_interval: the interval a present of this one counts as: for 1, a
-   game without a frame rate of its own, at target 60 or auto the refreshes
+   game without a frame rate of its own, at target 60, 45 or auto the refreshes
    its presents fill now (o2n/fgfill.h; 1: no frames made); else itself.
    Any thread. o2n_fg_fill: the same for the present that runs now, once
    for each: it may fill one refresh more.
-   o2n_fg_plan (step 2, auto, frame_generation_delay or _pace only, before
-   the push and before a swapchain image is taken): the slots of this
+   o2n_fg_plan (step 2, target 45, auto, delay or pace, before the push
+   and before a swapchain image is taken): the slots of this
    present of interval k that show a picture (bit j: slot j), from the
-   refresh count since the generator's restart (o2n_fgs_slots), or with
+   phase since the generator's restart (o2n/fgsched.h), or with
    frame_generation_pace from the game's frame time (o2n_fgp_plan); it
    decides now whether the push starts the generator again, and the push
    keeps that decision. Slot 0 alone when the
@@ -2077,6 +2095,9 @@ DkCmdBuf o2n_fg_begin(uint32_t calls);
 void o2n_fg_end(void);
 DkQueue o2n_fg_queue(void);
 uint32_t o2n_fg_step(uint32_t k);
+bool o2n_fg_fractional(void);
+/* Swap interval of a selected slot in the current, latched plan. */
+uint32_t o2n_fg_hold(uint32_t k, uint32_t slot);
 int32_t o2n_fg_interval(int32_t interval);
 int32_t o2n_fg_fill(int32_t interval);
 bool o2n_fg_makes(int32_t interval);
@@ -2228,6 +2249,7 @@ void o2n_nvn_nocpu_pool_gone(uint32_t slot);
 /* Whether the chunk at addr was given back (o2n/giveback.h; any thread,
    atomics only). */
 bool o2n_nvn_gb_out(uint64_t addr);
+uint64_t o2n_nvn_control_hash(const uint8_t *p, size_t n);
 bool o2n_nvn_publish_shader(const NvnCall *c, uint64_t key, bool may_drop);
 /* The CPU address of a GPU address inside a pool that has a memory block, or
    NULL (nvn.c; any thread). */

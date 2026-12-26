@@ -390,7 +390,7 @@ typedef struct {
     uint64_t base, arena;
     O2nZramCard *card;
     uint32_t count;
-    bool disabled, hot_backoff;
+    bool disabled, hot_backoff, priming;
     O2nZramPage *pages;
     uint64_t bitmap[O2N_ZRAM_SLABS][O2N_ZRAM_UNITS / 64];
     uint16_t used[O2N_ZRAM_SLABS];
@@ -431,13 +431,19 @@ typedef struct {
    The spare itself is immediately releasable if a fault needs more. */
 static inline bool o2n_zram_slab_fits(const O2nZram *z, uint64_t available)
 {
+    /* Speculative growth must also pass the map callback's fresh check.
+       Only demand and earned refills may use the exceptions below. */
+    if (z->priming) {
+        return o2n_gb_phys_fits(available, O2N_ZRAM_SLAB);
+    }
     if (o2n_gb_phys_fits(available, O2N_ZRAM_SLAB) ||
         (z->freed_chunks > O2N_ZRAM_SLAB / O2N_GB_CHUNK &&
          available >= O2N_GB_CHUNK + O2N_ZRAM_SLAB)) {
         return true;
     }
     return !z->slabs && z->card && !z->card->disabled &&
-           z->card->log.taken < z->card->log.nslots &&
+           (z->card->log.nslots ? z->card->log.taken < z->card->capacity :
+                                  z->card->free_slot < z->card->capacity) &&
            available >= (2ull << 20) + O2N_ZRAM_SLAB;
 }
 
@@ -445,6 +451,10 @@ static inline bool o2n_zram_slab_fits(const O2nZram *z, uint64_t available)
    one spare while RAM holds data, otherwise return all remaining slabs.
    This resets refill credit, unlike routine card spill cleanup. */
 void o2n_zram_trim(O2nZram *z);
+
+/* Physical owner required. Prime one empty slab per background tick. */
+#define O2N_ZRAM_PRIME_SLABS 8u
+bool o2n_zram_prime(O2nZram *z, uint64_t available);
 uint64_t o2n_zram_trim_for_map(O2nZram *z, uint64_t available, uint64_t need);
 
 /* Ordinary remap under the physical owner: never spend refill credit or
@@ -478,7 +488,11 @@ void o2n_zram_pin(O2nZram *z, uint64_t addr, uint64_t size);
 void o2n_zram_unpin(O2nZram *z, uint64_t addr, uint64_t size);
 void o2n_zram_remove(O2nZram *z, uint64_t addr, uint64_t size);
 bool o2n_zram_out(O2nZram *z, uint64_t addr);
-bool o2n_zram_mature(O2nZram *z, uint64_t addr, uint16_t now, bool urgent);
+bool o2n_zram_mature_mode(O2nZram *z, uint64_t addr, uint16_t now, bool urgent, bool pressure);
+static inline bool o2n_zram_mature(O2nZram *z, uint64_t addr, uint16_t now, bool urgent)
+{
+    return o2n_zram_mature_mode(z, addr, now, urgent, false);
+}
 bool o2n_zram_eligible(O2nZram *z, uint64_t addr, uint16_t now);
 uint32_t o2n_zram_restore(O2nZram *z, uint64_t addr, uint16_t now, bool fault);
 /* Only after successful physical restore, before releasing the stopped peers. */
@@ -489,6 +503,9 @@ bool o2n_zram_last_check(const O2nZram *z, uint64_t addr, O2nZramCheck *out);
 const char *o2n_zram_stage(O2nCheckStage stage);
 O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t addr,
                                uint16_t now, const O2nReclaimOps *ops);
+/* The caller must keep the source stable from hashing through this call. */
+O2nReclaimResult o2n_zram_save_hashed(O2nZram *z, O2nGiveback *g, uint64_t addr,
+                                      uint16_t now, const O2nReclaimOps *ops, uint64_t hash);
 
 uint32_t o2n_zram_back(O2nZram *z, O2nGiveback *g, uint64_t addr, uint64_t size,
                        uint32_t (*back)(uint64_t, bool));

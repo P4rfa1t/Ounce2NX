@@ -16,7 +16,8 @@
  * O2N_FGP_ONE the new one, which is place 0 of the next present. Pictures
  * stand one step apart, across presents:
  *     step = hold / refreshes a game frame gets
- * (hold: a picture's swap interval). At 20 frames a second and hold 2 that
+ * (hold: a picture's swap interval, cycling 1, 1, 2 at 45 fps). At 20
+ * frames a second and hold 2 that
  * is 2/3: places 0 and 2/3, then 1/3, two made frames for two of the
  * game's. A picture close to place 0 is the game's frame before itself,
  * copied, in slot 0; the others are made frames, in slots 1 and up.
@@ -43,7 +44,8 @@
 /* A game frame, in places. */
 #define O2N_FGP_ONE 65536
 /* Slot 0 (the game's frame before) and the made frames of one present. A
-   game frame gets at most hold * (O2N_FGP_SLOTS - 1) refreshes. */
+   game frame gets at most hold * (O2N_FGP_SLOTS - 1) refreshes, or six
+   for the fractional target. */
 #define O2N_FGP_SLOTS 6u
 /* A picture this close to a game frame is that frame. */
 #define O2N_FGP_SNAP (O2N_FGP_ONE / 16)
@@ -76,6 +78,7 @@ typedef struct {
     int64_t dev;       /* its mean deviation, smoothed */
     int64_t lead;      /* the last lead reported */
     uint32_t lead_age; /* presents planned since it; O2N_FGP_LEAD_OLD: not known */
+    uint32_t phase45; /* next picture in the 1, 1, 2 hold cycle */
     int32_t place;     /* the next picture's place in the next present */
     O2nFgPaceStats st;
 } O2nFgPace;
@@ -89,6 +92,11 @@ void o2n_fgp_start(O2nFgPace *p, uint64_t now);
    j: slot j) and their places (0 to O2N_FGP_ONE, growing with the slot). */
 uint32_t o2n_fgp_plan(O2nFgPace *p, uint64_t now, uint32_t k, uint32_t hold,
                       int32_t place[O2N_FGP_SLOTS]);
+
+/* The fractional 45 fps target, with each selected slot's hold (1 or 2).
+   The picture phase is carried across plans and reset by o2n_fgp_start. */
+uint32_t o2n_fgp_plan45(O2nFgPace *p, uint64_t now, uint32_t k,
+                        int32_t place[O2N_FGP_SLOTS], uint8_t holds[O2N_FGP_SLOTS]);
 
 /* The first made frame of a present, at this place, was done margin ns
    before the refresh it was due at (below 0: after it). */

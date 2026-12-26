@@ -461,6 +461,8 @@ void o2n_framegen_note(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pa
         o2n_strlcpy(out, "Adds frames: finer motion, more GPU time", outsz);
     } else if (cfg->frame_generation == O2N_FG_PERFORMANCE) {
         o2n_strlcpy(out, "Adds frames: less GPU time than Quality", outsz);
+    } else if (cfg->frame_generation_target == 45) {
+        o2n_strlcpy(out, "Adds frames: 30, 20 or 15 fps shown at 45", outsz);
     } else if (cfg->frame_generation_target == 30) {
         o2n_strlcpy(out, "Adds frames: 20 or 15 fps shown at 30", outsz);
     } else if (cfg->frame_generation_target == O2N_FG_TARGET_AUTO) {
@@ -472,15 +474,17 @@ void o2n_framegen_note(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pa
 
 uint32_t o2n_fg_target_choice(const O2nConfig *cfg)
 {
-    return cfg->frame_generation_target == 30                   ? 1u
-           : cfg->frame_generation_target == O2N_FG_TARGET_AUTO ? 2u
+    return cfg->frame_generation_target == 45                   ? 1u
+           : cfg->frame_generation_target == 30                   ? 2u
+           : cfg->frame_generation_target == O2N_FG_TARGET_AUTO ? 3u
                                                                 : 0u;
 }
 
 void o2n_fg_target_set(O2nConfig *cfg, uint32_t choice)
 {
-    cfg->frame_generation_target = choice == 1   ? 30u
-                                   : choice == 2 ? O2N_FG_TARGET_AUTO
+    cfg->frame_generation_target = choice == 1   ? 45u
+                                   : choice == 2 ? 30u
+                                   : choice == 3 ? O2N_FG_TARGET_AUTO
                                                  : 60u;
     cfg->frame_generation_target_set = true;
 }
@@ -497,6 +501,9 @@ void o2n_fg_target_note(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack p
         o2n_strlcpy(out, "Frame generation is off", outsz);
     } else if (o2n_framegen_inactive(gi, cfg, pack)) {
         o2n_strlcpy(out, "Frame generation stays off", outsz);
+    } else if (cfg->frame_generation_target == 45) {
+        o2n_strlcpy(out, o2n_scene_limit(gi) ? "Frame rates below 45 fps shown at 45"
+                                             : "30, 20 or 15 fps shown at 45", outsz);
     } else if (cfg->frame_generation_target == 30) {
         /* A game that can run at any rate keeps every one above 20 (fg_k). */
         o2n_strlcpy(out, o2n_scene_limit(gi) ? "20 fps shown at 30, other rates unchanged"

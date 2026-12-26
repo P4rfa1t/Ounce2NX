@@ -186,6 +186,7 @@ static void remove_one_gpu_span(void)
     assert(o2n_spanset_add(&spans, 40, 50, 9, 1));
     assert(o2n_spanset_add(&spans, 50, 60, 10, 2));
     assert(o2n_spanset_drop(&spans, 9) == 2);
+    assert(spans.peak == 6);
     assert(spans.n == 4 && spans.e[3].lo == 50 && spans.e[3].aux == 2);
     assert(o2n_spanset_drop(&spans, 10) == 1);
     assert(!o2n_spanset_remove(&spans, 20, 5));
@@ -213,7 +214,7 @@ static void remove_one_gpu_span(void)
     assert(!o2n_spanset_add(&spans, 32, 36, 8, 0));
     assert(!spans.hint && o2n_spanset_find_span(&spans, 30, &span) == -1);
     o2n_spanset_clear(&spans);
-    assert(!spans.n && !spans.lost && !spans.hint);
+    assert(!spans.n && !spans.lost && !spans.hint && spans.peak == 6);
     assert(o2n_spanset_find_span(&spans, 30, &span) == 0);
     assert(o2n_spanset_find_span(NULL, 0, &span) == -1);
     assert(o2n_spanset_find_span(&spans, 0, NULL) == -1);
@@ -258,7 +259,7 @@ static void index_many_gpu_spans(void)
         uint64_t lo = BASE + i * CHUNK;
         assert(o2n_spanset_add(&spans, lo, lo + CHUNK, i + 1, 0));
     }
-    assert(!spans.lost && spans.n == O2N_SPANSET_CAP);
+    assert(!spans.lost && spans.n == O2N_SPANSET_CAP && spans.peak == O2N_SPANSET_CAP);
     uint64_t last = BASE + (O2N_SPANSET_CAP - 1) * CHUNK;
     assert(o2n_spanset_find(&spans, last, &slot) == 1 && slot == O2N_SPANSET_CAP);
     assert(o2n_spanset_remove(&spans, last, slot));

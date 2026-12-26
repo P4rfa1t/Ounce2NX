@@ -25,6 +25,7 @@ typedef struct {
 typedef struct {
     uint32_t seq;  /* odd while the writer changes the spans */
     uint32_t n;
+    uint32_t peak; /* most simultaneously indexed spans, including before clear */
     uint32_t lost; /* an add found no room or overlapped a span: finds give up */
     uint32_t hint; /* last matching index + 1; advisory, checked under seq */
     O2nSpan e[O2N_SPANSET_CAP];

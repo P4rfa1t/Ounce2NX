@@ -16,7 +16,7 @@ static uint64_t bits[WORDS], dropped[WORDS], kept[WORDS], reused[WORDS], lost[WO
 static O2nGbKeep keep;
 static bool resident[SIZE / PAGE];
 static unsigned maps, unmaps, fail_map_at, fail_unmap_at;
-static bool fail_unmap;
+static bool fail_unmap, map_needs_unmap;
 static uint64_t query_split, fail_query_at;
 static struct {
     uint64_t addr, size;
@@ -38,7 +38,7 @@ static bool is_resident(uint64_t addr)
 
 static uint32_t map(uint64_t addr, uint64_t size)
 {
-    if (++maps == fail_map_at) {
+    if (++maps == fail_map_at || (map_needs_unmap && !unmaps)) {
         return O2N_COMMIT_RC_LIMIT;
     }
     set_resident(addr, size, true);
@@ -99,7 +99,7 @@ static void reset(void)
     keep = (O2nGbKeep){.bits = kept, .reused = reused, .lost = lost};
     gb.own = 1;
     maps = unmaps = fail_map_at = fail_unmap_at = 0;
-    fail_unmap = false;
+    fail_unmap = map_needs_unmap = false;
     query_split = fail_query_at = 0;
 }
 
@@ -199,6 +199,7 @@ static void query_and_unmap(void)
     assert(!o2n_gb_query(&gb, first, &lo, &hi) && hi == first + 2 * CHUNK);
 
     /* Only the live fragments of each boundary chunk survive a partial unmap. */
+    gb.own = 0; /* No sparse fault handler: exercise the eager fallback. */
     uint64_t partial = first + 2 * CHUNK + PAGE;
     fail_map_at = 1;
     result = phys_unmap(partial, CHUNK);
@@ -224,6 +225,47 @@ static uint64_t fake_hash(const void *p, size_t n)
     return (uintptr_t)p ^ n;
 }
 
+static void sparse_unmap_edges(void)
+{
+    assert(o2n_gb_defer(&gb, &(O2nGbLazyMap){BASE, BASE + 2 * CHUNK, 0, 0}) == 2 * CHUNK);
+    fail_map_at = 1;
+    O2nGbUnmapResult r = phys_unmap(BASE + PAGE, CHUNK);
+    assert(!r.rc && r.removed == CHUNK && !maps && !unmaps && gb.out == CHUNK);
+    assert(!phys_unmap(BASE + PAGE, CHUNK).removed && !maps);
+    assert(o2n_gb_is_out(&gb, BASE) && !o2n_gb_is_out(&gb, BASE + PAGE));
+    assert(!o2n_gb_is_out(&gb, BASE + CHUNK) && o2n_gb_is_out(&gb, BASE + CHUNK + PAGE));
+    assert(phys_unmap(BASE, 2 * CHUNK).removed == CHUNK && !gb.out && !gb.fragments);
+}
+
+static void release_before_boundary(void)
+{
+    O2nGbLazyMap plan = {.lo = BASE, .hi = BASE + CHUNK};
+    assert(o2n_gb_defer(&gb, &plan) == CHUNK);
+    set_resident(BASE + CHUNK, 4 * CHUNK, true);
+    gb.own = 0; /* Force restoration even for zero backing. */
+    map_needs_unmap = true;
+    fail_query_at = BASE + CHUNK;
+    O2nGbUnmapResult result = phys_unmap(BASE + PAGE, 5 * CHUNK - PAGE);
+    assert(result.rc == O2N_COMMIT_RC_LIMIT && !result.removed && !unmaps && !maps);
+    fail_query_at = 0;
+    fail_unmap_at = 1;
+    result = phys_unmap(BASE + PAGE, 5 * CHUNK - PAGE);
+    assert(result.rc == O2N_COMMIT_RC_NOMEM && !result.removed && !maps);
+    fail_unmap_at = 0;
+    unmaps = 0;
+    fail_map_at = 1;
+    result = phys_unmap(BASE + PAGE, 5 * CHUNK - PAGE);
+    assert(result.rc == O2N_COMMIT_RC_LIMIT && result.removed == 4 * CHUNK);
+    assert(unmaps == 1 && maps == 1);
+    expect_run(0, BASE + CHUNK, 4 * CHUNK);
+    fail_map_at = 0;
+    result = phys_unmap(BASE + PAGE, 5 * CHUNK - PAGE);
+    assert(!result.rc && result.removed == CHUNK - PAGE);
+    assert(unmaps == 2 && maps == 2);
+    expect_run(0, BASE + CHUNK, 4 * CHUNK);
+    assert(is_resident(BASE) && !is_resident(BASE + PAGE));
+}
+
 static void boot_probe_cleanup(void)
 {
     const uint64_t start = BASE + PAGE, size = 4 * CHUNK - 2 * PAGE;
@@ -236,20 +278,22 @@ static void boot_probe_cleanup(void)
     assert(deferred == 2 * CHUNK && !undo);
     assert(!o2n_gb_back(&gb, first, 1, &ops));
     O2nGbUnmapResult result = phys_unmap(second + PAGE, PAGE);
-    assert(!result.rc && result.removed == PAGE && gb.out == 0);
+    assert(!result.rc && result.removed == PAGE && gb.out == CHUNK - PAGE);
+    assert(o2n_gb_is_out(&gb, second) && !o2n_gb_is_out(&gb, second + PAGE));
+    assert(o2n_gb_is_out(&gb, second + 2 * PAGE));
+    assert(!o2n_gb_back(&gb, second, 1, &ops) && !gb.out);
     assert(is_resident(second) && !is_resident(second + PAGE) && is_resident(second + 2 * PAGE));
 
     /* Match the boot cleanup request, including both unmapped edges. */
     query_split = first; /* Split a resident run into adjacent query blocks. */
     result = phys_unmap(BASE, 4 * CHUNK);
-    assert(!result.rc && result.removed == size - PAGE && unmaps == 3);
-    expect_run(0, second + PAGE, PAGE);
-    expect_run(1, start, 2 * CHUNK);
-    expect_run(2, second + 2 * PAGE, 2 * CHUNK - 3 * PAGE);
+    assert(!result.rc && result.removed == size - PAGE && unmaps == 2);
+    expect_run(0, start, 2 * CHUNK);
+    expect_run(1, second + 2 * PAGE, 2 * CHUNK - 3 * PAGE);
     for (uint64_t addr = BASE; addr < BASE + 4 * CHUNK; addr += PAGE) {
         assert(!is_resident(addr));
     }
-    assert(!gb.out && !phys_unmap(BASE, 4 * CHUNK).removed && unmaps == 3);
+    assert(!gb.out && !phys_unmap(BASE, 4 * CHUNK).removed && unmaps == 2);
 }
 
 static void sparse_reuse(void)
@@ -432,6 +476,13 @@ static void finalized_pool(void)
     assert(!o2n_gb_kept_reused(&keep, &gb, BASE, CHUNK));
     assert(o2n_gb_keep(&keep, &gb, BASE, 2 * CHUNK, fake_hash) == 2 * CHUNK);
     assert(o2n_gb_keep_made_over(&keep, &gb, BASE, CHUNK, NULL) == CHUNK);
+    o2n_gb_keep_remove(&keep, &gb, 0);
+    assert(o2n_gb_kept_reused(&keep, &gb, BASE, CHUNK));
+    assert(!o2n_gb_kept_reused(&keep, &gb, BASE + CHUNK, CHUNK));
+    assert(!o2n_gb_kept_check(&keep, &gb, BASE + CHUNK, CHUNK));
+    o2n_gb_keep_forget(&keep, &gb, BASE, CHUNK);
+    assert(o2n_gb_keep(&keep, &gb, BASE, 2 * CHUNK, fake_hash) == 2 * CHUNK);
+    assert(o2n_gb_keep_made_over(&keep, &gb, BASE, CHUNK, NULL) == CHUNK);
     o2n_gb_keep_retire(&keep, &gb, 0);
     assert(o2n_gb_kept_reused(&keep, &gb, BASE + CHUNK, CHUNK));
     assert(!o2n_gb_keep(&keep, &gb, BASE, 2 * CHUNK, fake_hash));
@@ -550,7 +601,7 @@ static void pressure_edges(void)
     assert(o2n_gb_fragment_fault(&gb, tail + 6 * PAGE, &ops) == UINT32_MAX);
     O2nGbUnmapResult result = phys_unmap(tail - PAGE, 3 * PAGE);
     assert(!result.rc && result.removed == 3 * PAGE);
-    assert(is_resident(tail - 2 * PAGE) && !is_resident(tail - 1));
+    assert(o2n_gb_is_out(&gb, tail - 2 * PAGE) && !o2n_gb_is_out(&gb, tail - 1));
     assert(!o2n_gb_is_out(&gb, tail) && o2n_gb_is_out(&gb, tail + 2 * PAGE));
     assert(phys_unmap(tail + 3 * PAGE, PAGE).removed == PAGE);
     lo = BASE;
@@ -558,7 +609,7 @@ static void pressure_edges(void)
     assert(!o2n_gb_query(&gb, tail + 3 * PAGE, &lo, &hi));
     assert(lo == tail + 3 * PAGE && hi == tail + 4 * PAGE);
     assert(!o2n_gb_back(&gb, tail, CHUNK, &ops));
-    assert(!gb.fragments && !is_resident(tail) && is_resident(tail + 2 * PAGE));
+    assert(gb.fragments == 1 && !is_resident(tail) && is_resident(tail + 2 * PAGE));
     assert(!is_resident(tail + 3 * PAGE) && is_resident(tail + 4 * PAGE));
     assert(phys_unmap(BASE, size).removed == size - 4 * PAGE && !gb.out);
 
@@ -582,6 +633,16 @@ static void pressure_edges(void)
 
 int main(void)
 {
+    uint64_t aligned[9];
+    uint64_t unaligned_storage[10];
+    uint8_t *unaligned = (uint8_t *)unaligned_storage;
+    for (size_t i = 0; i < sizeof(aligned); i++) {
+        ((uint8_t *)aligned)[i] = (uint8_t)(i * 37u);
+        unaligned[i + 1] = ((uint8_t *)aligned)[i];
+    }
+    for (size_t n = 0; n <= sizeof(aligned); n++) {
+        assert(o2n_gb_hash(aligned, n) == o2n_gb_hash(unaligned + 1, n));
+    }
     reset();
     O2nGbLazyMap edges;
     assert(o2n_gb_lazy_plan(&gb, BASE, 32536ull << 10, UINT64_MAX, &edges));
@@ -622,6 +683,10 @@ int main(void)
     scene_spike();
     reset();
     query_and_unmap();
+    reset();
+    sparse_unmap_edges();
+    reset();
+    release_before_boundary();
     reset();
     boot_probe_cleanup();
     reset();

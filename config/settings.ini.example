@@ -60,11 +60,13 @@ vibration = on
 # Also the frame rate dynamic resolution aims for; with off, it stays off.
 fps_limit = 30
 # off | quality | performance: frames made between the game's own, so 30, 20
-# or 15 frames a second are shown at 60 (or at 30: frame_generation_target);
+# or 15 frames a second are shown at 60 (or at 45 or 30: frame_generation_target);
 # only for a game whose profile offers it. Without the line: the profile's
 # default.
 # frame_generation = off
-# 60 | 30 | auto: the frames a second frame generation shows. 30: a game at 20
+# 60 | 45 | 30 | auto: the frames a second frame generation shows.
+# 45: three pictures per four 60 Hz refreshes (holds of 1, 1, 2).
+# 30: a game at 20
 # or 15 frames a second is shown at 30, with fewer frames made; a game at 30
 # is shown as it is. auto: 60 for a game at 30, 30 for one at 20 or 15.
 # Without the line: the profile's default (60 without one).

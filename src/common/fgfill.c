@@ -34,7 +34,7 @@ static void fgf_base(O2nFgFill *f, uint32_t base)
     fgf_window(f);
 }
 
-uint32_t o2n_fgf_next(O2nFgFill *f, uint64_t now, uint64_t cpu)
+uint32_t o2n_fgf_next_target(O2nFgFill *f, uint64_t now, uint64_t cpu, uint32_t target)
 {
     if (!f->base) {
         f->base = 1u;
@@ -59,8 +59,10 @@ uint32_t o2n_fgf_next(O2nFgFill *f, uint64_t now, uint64_t cpu)
     bool more = f->base == 2u && known && !f->more && f->margin < O2N_FGF_SHORT_NS;
     f->extra += more;
     const uint32_t need = (f->base == 2u ? O2N_FGF_TRY_1 : O2N_FGF_TRY_2) * f->rarer[f->base];
+    const uint64_t slow = target == 45u ? O2N_FGF_SLOW_45_NS : O2N_FGF_SLOW_NS;
+    const uint64_t fast = target == 45u ? O2N_FGF_SLOW_45_NS : O2N_FGF_FAST_NS;
     const bool fewer = f->base == 2u
-                           ? f->margin >= O2N_FGF_SHORT_NS && f->cpu < O2N_FGF_FAST_NS
+                           ? f->margin >= O2N_FGF_SHORT_NS && f->cpu < fast
                            : f->margin > O2N_FGF_LONG_NS;
     if (known && fewer) {
         f->calm++;
@@ -71,7 +73,7 @@ uint32_t o2n_fgf_next(O2nFgFill *f, uint64_t now, uint64_t cpu)
         fgf_base(f, f->base - 1u);
         more = false;
     } else if (f->n >= O2N_FGF_WINDOW) {
-        if ((f->base == 1u && f->took > O2N_FGF_SLOW_NS * f->n) ||
+        if ((f->base == 1u && f->took > slow * f->n) ||
             (f->base == 2u && f->extra >= O2N_FGF_UP)) {
             fgf_base(f, f->base + 1u);
             more = false;
@@ -82,4 +84,9 @@ uint32_t o2n_fgf_next(O2nFgFill *f, uint64_t now, uint64_t cpu)
     f->more = more;
     f->w_n[more ? 0u : f->base]++;
     return f->base + more;
+}
+
+uint32_t o2n_fgf_next(O2nFgFill *f, uint64_t now, uint64_t cpu)
+{
+    return o2n_fgf_next_target(f, now, cpu, 60u);
 }

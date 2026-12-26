@@ -2,6 +2,8 @@
 #include <stdint.h>
 
 #include "nvn_range.h"
+#include "nvn_push_buffers.h"
+#include "o2n/nvn_guard.h"
 #include "o2n/giveback.h"
 #include "o2n/gpumap.h"
 
@@ -504,8 +506,157 @@ static void permanent_blocks(void)
     assert(o2n_nvn_window_gpu(&pins, off + 256, 64) == BASE * 2 + 4224);
 }
 
+static bool low_span(uint64_t addr)
+{
+    return addr >= WINDOW && addr < WINDOW + CHUNK;
+}
+
+static void failed_offsets(void)
+{
+    uint64_t limit = 4 * WINDOW;
+    /* After a failed pool, only ResetCounter may carry a dummy zero address. */
+    assert(!(o2n_nvn_report_writes(true, 1) && o2n_nvn_bad_offset(0, limit, low_span)));
+    assert(o2n_nvn_report_writes(true, 0) && o2n_nvn_bad_offset(0, limit, low_span));
+    assert(o2n_nvn_report_writes(false, 1) && o2n_nvn_bad_offset(0, limit, low_span));
+    assert(!o2n_nvn_bad_offset(17, 0, low_span));
+    assert(o2n_nvn_bad_offset(0, limit, low_span));
+    assert(o2n_nvn_bad_offset(limit - 1, limit, low_span));
+    assert(!o2n_nvn_bad_offset(limit, limit, low_span));
+    assert(!o2n_nvn_bad_offset(BASE, limit, low_span));
+    assert(!o2n_nvn_bad_offset(WINDOW, limit, low_span));
+    assert(!o2n_nvn_bad_offset(WINDOW + CHUNK - 1, limit, low_span));
+    assert(o2n_nvn_bad_offset(WINDOW + CHUNK, limit, low_span));
+
+    O2nNvnInvalid s = {0};
+    o2n_nvn_invalid_vertex(&s, 15, true);
+    assert(o2n_nvn_skip_work(&s, false, false));
+    assert(!o2n_nvn_skip_work(&s, true, false));
+    o2n_nvn_invalid_buffer(&s, 4, 15, true, true);
+    assert(!o2n_nvn_invalid_used(&s, 4, 1u << 16));
+    assert(o2n_nvn_invalid_used(&s, 4, 1u << 31));
+    o2n_nvn_invalid_buffer(&s, 4, 15, false, true);
+    o2n_nvn_invalid_vertex(&s, 15, false);
+    o2n_nvn_invalid_buffer(&s, 4, 15, false, false);
+    assert(o2n_nvn_skip_work(&s, false, false));
+    o2n_nvn_invalid_buffer(&s, 5, 0, false, true);
+    o2n_nvn_invalid_buffer(&s, 4, 15, true, o2n_nvn_bad_offset(BASE, limit, low_span));
+    assert(!o2n_nvn_skip_work(&s, false, false));
+    assert(o2n_nvn_skip_work(&s, true, false));
+    o2n_nvn_invalid_buffer(&s, 5, 0, false, false);
+    assert(!o2n_nvn_skip_work(&s, true, false));
+    assert(o2n_nvn_skip_work(&s, false, true));
+    assert(!o2n_nvn_skip_work(&s, false, false));
+}
+
+static void low_compute_reads(void)
+{
+    const uint64_t failed = 0x780000, dummy = BASE + 0x2000;
+    uint64_t binding[2] = {0, 0};
+    assert(!o2n_nvn_bad_compute_buffer(binding, failed, low_span));
+    binding[1] = 48;
+    assert(o2n_nvn_bad_compute_buffer(binding, 0, low_span));
+    binding[0] = 0x1000;
+    assert(!o2n_nvn_bad_compute_buffer(binding, 0, low_span));
+    assert(o2n_nvn_bad_compute_buffer(binding, failed, low_span));
+    binding[0] = WINDOW;
+    assert(!o2n_nvn_bad_compute_buffer(binding, failed, low_span));
+    binding[0] = BASE;
+    assert(!o2n_nvn_bad_compute_buffer(binding, failed, low_span));
+
+    /* Only declared rows have address semantics. A missing base with
+       nonzero size must fail without calling the resolver. */
+    uint64_t push[64] = {0};
+    push[1] = 48;
+    assert(o2n_push_buffers((uint8_t *)push, sizeof(push), 0x11, NULL, NULL));
+    push[O2N_PUSH_BUFFER_BLOCK / 8 + 1] = 48;
+    assert(!o2n_push_buffers((uint8_t *)push, sizeof(push), 0x11, NULL, NULL));
+    /* Buffer and layered TICs share the same address bits. */
+    for (unsigned image = 0; image < 2; image++) {
+        O2nNvnInvalid state = {0};
+        uint32_t tic[8] = {0, 0x1000, 0xffe00000u};
+        assert(o2n_nvn_tic_address(tic) == 0x1000);
+        assert(o2n_nvn_bad_binding(1, image, dummy, tic, 0, low_span));
+        bool bad = o2n_nvn_bad_binding(1, image, dummy, tic, failed, low_span);
+        assert(o2n_nvn_skip_work(&state, true, bad));
+        assert(o2n_nvn_skip_work(&state, false, bad));
+        tic[1] = failed - 1;
+        assert(o2n_nvn_bad_binding(1, image, dummy, tic, failed, low_span));
+        tic[1] = WINDOW + 0x1000;
+        assert(!o2n_nvn_bad_binding(1, image, dummy, tic, failed, low_span));
+        tic[1] = 0x1000;
+        tic[2] |= 1;
+        assert(!o2n_nvn_bad_binding(1, image, dummy, tic, failed, low_span));
+    }
+    for (unsigned storage = 0; storage < 2; storage++) {
+        O2nNvnInvalid state = {0};
+        o2n_nvn_invalid_buffer(&state, 5, 3, storage, o2n_nvn_bad_offset(0x1000, failed, low_span));
+        assert(o2n_nvn_skip_work(&state, true, false));
+        assert(!o2n_nvn_skip_work(&state, false, false));
+        o2n_nvn_invalid_buffer(&state, 5, 3, storage,
+                               o2n_nvn_bad_offset(BASE + 0x1000, failed, low_span));
+        assert(!o2n_nvn_skip_work(&state, true, false));
+    }
+}
+
+static void cleared_descriptors(void)
+{
+    const uint64_t dummy = BASE + 0x2000;
+    uint32_t tic[8] = {0};
+    assert(!o2n_nvn_tic_empty(NULL));
+    assert(o2n_nvn_tic_empty(tic));
+    assert(o2n_nvn_bad_binding(0, false, dummy, tic, 0, low_span));
+    for (unsigned i = 0; i < 8; i++) {
+        tic[i] = 1;
+        assert(!o2n_nvn_tic_empty(tic));
+        tic[i] = 0;
+    }
+    /* Restored slot zero may be sampled with any sampler, never stored to. */
+    tic[1] = (uint32_t)dummy;
+    tic[2] = (uint32_t)(dummy >> 32);
+    assert(!o2n_nvn_tic_empty(tic));
+    assert(!o2n_nvn_bad_binding(0, false, dummy, tic, 0, low_span));
+    assert(!o2n_nvn_bad_binding(7u << 20, false, dummy, tic, 0, low_span));
+    assert(o2n_nvn_bad_binding(0, true, dummy, tic, 0, low_span));
+    assert(o2n_nvn_bad_binding(524287, false, dummy, tic, 0, low_span));
+    /* A healed image with a zero low word is live. */
+    tic[1] = 0;
+    assert(!o2n_nvn_tic_empty(tic));
+    assert(!o2n_nvn_bad_binding(524287, true, dummy, tic, 0, low_span));
+}
+
+static void missing_images(void)
+{
+    O2nNvnInvalid state = {0};
+    const uint64_t dummy = BASE + 0x2000;
+    const uint64_t handle = (17u << 20) | 579u;
+    uint32_t tic[8] = {0};
+    assert(o2n_nvn_bad_binding(handle, true, dummy, NULL, 0, low_span));
+    assert(o2n_nvn_bad_binding(handle, true, dummy, tic, 0, low_span));
+    tic[1] = 0x2000;
+    tic[2] = 1;
+    assert(o2n_nvn_bad_binding(0, true, dummy, tic, 0, low_span));
+    assert(!o2n_nvn_bad_binding(0, false, dummy, tic, 0, low_span));
+    assert(o2n_nvn_bad_binding(handle, false, dummy, tic, 0, low_span));
+    /* Compute and fragment stores must both reject a placeholder. */
+    for (unsigned compute = 0; compute < 2; compute++) {
+        assert(o2n_nvn_skip_work(&state, compute, o2n_nvn_bad_binding(handle, true, dummy, tic, 0, low_span)));
+    }
+    /* Same handle, healed descriptor. Layout bits do not form an address. */
+    tic[1] = 0;
+    tic[2] = 0xffe00000u;
+    assert(o2n_nvn_bad_binding(handle, true, dummy, tic, 0, low_span));
+    tic[2] |= 1;
+    assert(o2n_nvn_tic_address(tic) == BASE);
+    assert(!o2n_nvn_bad_binding(handle, false, 0, tic, 0, low_span));
+    assert(!o2n_nvn_bad_binding(handle, true, dummy, tic, 0, low_span));
+    assert(!o2n_nvn_bad_binding(handle, false, dummy, tic, 0, low_span));
+    tic[1] = tic[2] = UINT32_MAX;
+    assert(o2n_nvn_bad_binding(handle, true, dummy, tic, 0, low_span));
+}
+
 int main(void)
 {
+    failed_offsets();
     assert(o2n_nvn_batch_cap(0, 32, 32, true, true) == 0);
     assert(o2n_nvn_batch_cap(524288, 32, 32, true, true) == 1048576);
     assert(o2n_nvn_batch_cap(524288, 32, 32, true, false) == 524288);
@@ -545,8 +696,18 @@ int main(void)
     pins = (O2nNvnWindowPins){0};
     o2n_nvn_window_pin(&pins, 0, 512, 0);
     assert(!o2n_nvn_window_gpu(&pins, 0, 1));
+    missing_images();
+    cleared_descriptors();
+    low_compute_reads();
     copy_and_buffer_ranges();
     const uint64_t mib = 1ull << 20;
+    assert(o2n_gpu_map_admission(0, 6304 * 1024, CHUNK, 32 * mib, 4 * mib, true) == 4 * mib);
+    assert(o2n_gpu_map_admission(0, 12 * mib, 8 * mib, 32 * mib, 4 * mib, true) == 4 * mib);
+    assert(o2n_gpu_map_admission(1, 12 * mib, 8 * mib, 32 * mib, 4 * mib, true) == 32 * mib);
+    assert(o2n_gpu_map_admission(0, 16 * mib, 9 * mib, 32 * mib, 4 * mib, true) == 32 * mib);
+    assert(o2n_gpu_map_admission(0, 16 * mib, CHUNK, 32 * mib, 4 * mib, false) == 32 * mib);
+    assert(o2n_gpu_map_admission(0, 40 * mib, CHUNK, 32 * mib, 4 * mib, true) == 32 * mib);
+    assert(o2n_gpu_map_admission(1, 0, CHUNK, 32 * mib, 4 * mib, true) == 32 * mib);
     assert(o2n_gpu_map_keep(128 * mib, 0, true) == 16 * mib);
     assert(o2n_gpu_map_keep(8 * mib, 0, true) == 8 * mib);
     assert(o2n_gpu_map_keep(128 * mib, 4 * mib, true) == 12 * mib);

@@ -480,8 +480,8 @@ void o2n_nvn_set_present_wait(uint32_t mode);
 /* frame_generation (O2nFrameGen, o2n/config.h): frames made between the
    game's own (nvn_fg.c), for presents of interval 2 to 4. Needs
    o2n_nvn_set_present_wait other than service. target:
-   frame_generation_target, the frames a second shown (60, or 30: presents of
-   interval 3 and 4 only, or O2N_FG_TARGET_AUTO: each present by its
+   frame_generation_target, the frames a second shown (60 or 45 for
+   interval 2 to 4, 30 for interval 3 and 4, or O2N_FG_TARGET_AUTO: each by its
    interval, o2n/fgsched.h; another value counts as 60). flow_pct: the flow scale in
    percent, 25 to 100 (0: the generator's default). pack: the network pack's bytes
    (NULL when it is missing), from malloc: the call takes it, keeps it while

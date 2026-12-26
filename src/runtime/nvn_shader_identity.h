@@ -31,6 +31,33 @@ static inline bool o2n_shader_offset(uint64_t gpu, uint64_t size, uint64_t base,
     return true;
 }
 
+/* Match variant_tag in o2n_shextract. The control snapshot outlives the RPC. */
+static inline uint64_t o2n_shader_variant(const uint8_t *ctl, uint32_t len, bool geometry)
+{
+    uint8_t fields[30], digest[32];
+    unsigned n;
+    if (len >= 0xbc && ctl[0x56] == 5) {
+        fields[0] = 'C';
+        o2n_memcpy(fields + 1, ctl + 0x58, 20);
+        o2n_memcpy(fields + 21, ctl + 0xa9, 2);
+        o2n_memcpy(fields + 23, ctl + 0xb1, 5);
+        o2n_memcpy(fields + 28, ctl + 0xba, 2);
+        n = 30;
+    } else if (geometry && len > 0x5a) {
+        fields[0] = 'G';
+        fields[1] = !!ctl[0x5a];
+        n = 2;
+    } else {
+        return 0;
+    }
+    o2n_sha256(fields, n, digest);
+    uint64_t tag = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        tag = tag << 8 | digest[i];
+    }
+    return tag;
+}
+
 static inline uint64_t o2n_shader_hash(const uint8_t *ctl, const void *code, uint32_t size)
 {
     uint8_t head[72], md[32];

@@ -23,6 +23,9 @@
  * interval (o2n_fgs_step_auto): 60 for a game at 30, 30 for one at 20 or
  * 15.
  *
+ * Target 45 selects three of every four refreshes, with holds cycling
+ * 1, 1, 2. Its phase is carried across presents, even at interval 4.
+ *
  * Portable: it builds on the PC as is. Service thread only.
  */
 #pragma once
@@ -33,7 +36,7 @@
 /* The longest present interval that gets frames made (15 frames a second). */
 #define O2N_FGS_K_MAX 4u
 
-/* The step for a target in frames a second: 2 for 30, else 1 (60). */
+/* Minimum hold for a target: 2 for 30, otherwise 1 (60 or 45). */
 uint32_t o2n_fgs_step(uint32_t target);
 
 /* k for a present of this interval that gets frames made at this step:
@@ -44,6 +47,15 @@ uint32_t o2n_fgs_k(int32_t interval, uint32_t step);
    picture, bit j for slot j, for its first refresh r0. Only r0 % step
    matters. A step of 0 counts as 1. */
 uint32_t o2n_fgs_slots(uint32_t r0, uint32_t k, uint32_t step);
+
+/* After warm-up, start at phase 1 so interval 4 includes the real endpoint.
+   A phase is the next refresh modulo 4, with phase 3 already covered by
+   the picture at phase 2. Holds are indexed by slot; omitted slots are 0. */
+#define O2N_FGS_45_START 1u
+uint32_t o2n_fgs_plan45(uint32_t *phase, uint32_t k, uint8_t holds[O2N_FGS_K_MAX]);
+
+/* The next hold in the 1, 1, 2 picture cycle, advancing picture phase. */
+uint8_t o2n_fgs_hold45(uint32_t *phase);
 
 /* The first slot of slots at or after from and below k; k when there is
    none. */

@@ -278,11 +278,13 @@ typedef struct {
     uint32_t rc;
 } O2nGbUnmapResult;
 
-/* Release a validated, page-aligned physical range. Back any partially
-   covered outstanding boundary chunks to preserve their surviving pages.
-   Unmap verified resident runs and retire the bookkeeping for each
-   completed span, including deferred chunks skipped by the kernel calls.
-   The caller serializes against backing and explicit maps. */
+/* Release a validated, page-aligned physical range. When an aligned interior
+   has resident pages, validate the range and release that interior first to
+   make room for boundary restoration. Preserve zero boundaries as sparse
+   page masks when possible, restoring compressed boundaries first. Unmap verified resident
+   runs and retire bookkeeping for each completed span, including deferred
+   chunks skipped by the kernel calls. The caller serializes against backing
+   and explicit maps. */
 O2nGbUnmapResult o2n_gb_phys_unmap(O2nGiveback *g, O2nGbKeep *keep, uint64_t addr, uint64_t size,
                                   const O2nGbOps *ops, O2nGbQueryFn query);
 

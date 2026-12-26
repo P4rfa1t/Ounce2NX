@@ -381,9 +381,20 @@ static void set_thread_priority(uint64_t *r)
     }
 }
 
+/* The pause owner serializes these calls, including the restore path.
+   Publish only a handle and a count; the watchdog must not take the lock. */
+static uint64_t g_pause_target;
+
+uint64_t o2n_gate_pause_target(void)
+{
+    return __atomic_load_n(&g_pause_target, __ATOMIC_ACQUIRE);
+}
+
 static Result pause_thread(Handle h, bool *unstarted, uint32_t *stopped, uint32_t *n)
 {
+    __atomic_store_n(&g_pause_target, ((uint64_t)*n << 32) | h, __ATOMIC_RELEASE);
     Result rc = svcSetThreadActivity(h, ThreadActivity_Paused);
+    __atomic_store_n(&g_pause_target, 0, __ATOMIC_RELEASE);
     if (!rc) {
         stopped[(*n)++] = h;
     } else if (rc != KERNELRESULT(InvalidHandle)) {
@@ -1311,8 +1322,10 @@ uint32_t o2n_zram_before_stats(uint64_t addr, uint64_t size, O2nPoolStats *stats
         }
         return O2N_COMMIT_RC_LIMIT;
     }
-    o2n_zram_pin(z, addr, size);
     uint32_t rc = o2n_zram_materialize(addr, size);
+    if (!rc) {
+        o2n_zram_pin(z, addr, size);
+    }
     if (rc && stats) {
         stats->failures[z->last_failure]++;
     }
@@ -1390,6 +1403,11 @@ static uint32_t gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snap
         o2n_mem_request(snapshot ? O2N_WAIT_GPU : O2N_WAIT_MAP);
     }
     phys_unlock();
+    /* NVN retries locally without entering the CPU wait. Wake the
+       supervisor for the GPU pressure posted above. */
+    if (snapshot && !fits && o2n_commit_oom_wake()) {
+        svcSignalToAddress(&g_o2n_commit.oom_want, SignalType_Signal, 0, 1);
+    }
     return rc;
 }
 
@@ -1521,7 +1539,7 @@ static uint32_t lazy_args(uint32_t n, const uint64_t *r)
                 kept_ahead(r[a->addr], count * a->unit);
             }
             bool pin = svc_needs_pin(n);
-            uint32_t rc = lazy_map_ex(r[a->addr], count * a->unit, n, pin, !pin);
+            uint32_t rc = lazy_map_ex(r[a->addr], count * a->unit, n, false, !pin);
             if (rc) {
                 return rc;
             }
@@ -2043,9 +2061,40 @@ O2nGateLimits g_o2n_gate_limits;
 static uint64_t g_limit_vain_at[2]; /* by kind: tick of the last wait in vain, 0: none */
 static uint32_t g_limit_logged;
 
+/* Inflight protects preparation. Hold the physical owner only around one
+   memory operation and its successful pin, never across a retry sleep. */
+static void invoke_memory_svc(uint32_t n, const uint64_t *args, uint64_t *r)
+{
+    O2nZram *z = &g_o2n_zram;
+    if (g_o2n_gate.lazy && z->arena && svc_needs_pin(n)) {
+        for (size_t k = 0; k < O2N_ARRAY_SIZE(k_lazy_args); k++) {
+            const LazyArg *a = &k_lazy_args[k];
+            if (a->svc != n) {
+                continue;
+            }
+            /* All persistent SVCs name one byte range. */
+            uint64_t addr = args[a->addr], size = args[a->size];
+            if (!size || addr >= z->arena || size > UINT64_MAX - addr || addr + size <= z->base) {
+                break;
+            }
+            if (!phys_lock(5000000)) {
+                r[0] = O2N_COMMIT_RC_LIMIT;
+                return;
+            }
+            o2n_svc_invoke(r, n);
+            if (!(uint32_t)r[0]) {
+                o2n_zram_pin(z, addr, size);
+            }
+            phys_unlock();
+            return;
+        }
+    }
+    o2n_svc_invoke(r, n);
+}
+
 static void limited_call(uint32_t n, const uint64_t *args, uint64_t *r)
 {
-    o2n_svc_invoke(r, n);
+    invoke_memory_svc(n, args, r);
     if ((uint32_t)r[0] != O2N_COMMIT_RC_LIMIT) {
         return;
     }
@@ -2059,7 +2108,7 @@ static void limited_call(uint32_t n, const uint64_t *args, uint64_t *r)
         for (int i = 0; i < 8; i++) {
             r[i] = args[i];
         }
-        o2n_svc_invoke(r, n);
+        invoke_memory_svc(n, args, r);
         ns = armTicksToNs(armGetSystemTick() - t0);
     }
     const bool refused = (uint32_t)r[0] == O2N_COMMIT_RC_LIMIT;
@@ -2162,8 +2211,11 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
         /* Plan large maps independently of current headroom. If only the
            edges are short, report those instead of an eager full-map need. */
         change->lazy_edges = true;
-        change->admission_free = free;
         change->admission_need = plan.head + plan.tail;
+        if (o2n_zram_trim_for_map(&g_o2n_zram, free, change->admission_need)) {
+            free = phys_free();
+        }
+        change->admission_free = free;
         if (!o2n_gb_phys_fits(free, change->admission_need)) {
             return O2N_COMMIT_RC_LIMIT;
         }
@@ -2177,7 +2229,7 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
         uint64_t hi = (end & mask) && o2n_gb_full_out(&g_o2n_gb, end - 1)
                           ? (end | mask) + 1 : end;
         need = v.known ? hi - lo - v.resident : hi - lo;
-        if (size >= O2N_GB_FAULT_RESERVE && o2n_zram_trim_for_map(&g_o2n_zram, free, need)) {
+        if (o2n_zram_trim_for_map(&g_o2n_zram, free, need)) {
             free = phys_free();
         }
         change->admission_free = free;
@@ -2315,13 +2367,23 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
     }
     uint32_t rc = phys_try(n, in, &change, &now);
     uint64_t wait_start = o2n_commit_rc_waits(rc) ? armGetSystemTick() : 0;
-    uint32_t limit = o2n_commit_tries(&g_o2n_commit, tls_base());
-    uint32_t empty_max = g_o2n_commit.oom_tries ? 10u : 2u;
-    while (!change.undo_rc && o2n_commit_rc_waits(rc) && tries < limit &&
-           __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE) - empty0 < empty_max) {
+    const uint64_t tls = tls_base();
+    bool reserve = false;
+    while (!change.undo_rc && o2n_commit_rc_waits(rc)) {
+        /* Keep one deadline even if a later attempt encounters a busy
+           physical owner or loses the newly freed memory to another map. */
+        reserve |= n == 0x2C && rc == O2N_COMMIT_RC_LIMIT &&
+                   !o2n_gb_phys_fits(change.admission_free, change.admission_need);
+        uint32_t empty = __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE) - empty0;
+        if (!o2n_commit_phys_retry(&g_o2n_commit, tls, reserve,
+                                   armTicksToNs(armGetSystemTick() - wait_start), tries, empty)) {
+            break;
+        }
         if (change.retry_restore) {
             svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
         } else {
+            /* Posts urgent MAP pressure and signals the supervisor after
+               unlocking. Revalidate the full range on every wake or timeout. */
             (void)map_wait();
         }
         tries++;
@@ -2358,7 +2420,7 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
         uint64_t ticks = armGetSystemTick() - wait_start;
         __atomic_add_fetch(&g_map_wait_ticks, ticks, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_map_rounds, tries, __ATOMIC_RELAXED);
-        if (g_o2n_gfx.diagnostics && (large || rc)) {
+        if ((g_o2n_gfx.diagnostics && (large || rc)) || (reserve && rc)) {
             O2N_INFO("map admission: bytes=%lu mode=%s need=%lu free=%lu waits=%u us=%lu rc=%x",
                      (unsigned long)in[1], change.retry_restore ? "restore/lock" :
                      change.sparse ? "sparse" : change.lazy_edges ? "edges" : "eager",
@@ -2667,8 +2729,9 @@ static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, 
     uint32_t n_close = 0;
     if (o2n_ipc_local(&c, msg, cap, closes, &n_close)) {
         for (uint32_t k = 0; k < n_close; k++) {
-            o2n_ipc_forget(closes[k]);
-            svcCloseHandle(closes[k]);
+            if (!svcCloseHandle(closes[k])) {
+                o2n_ipc_forget(closes[k]);
+            }
         }
         r[0] = c.local_kernel_rc;
     } else if (c.fs) {
@@ -3152,9 +3215,9 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
                 break;
             }
         }
-        o2n_ipc_forget(handle);
         o2n_svc_invoke(r, 0x16);
         if ((uint32_t)r[0] == 0) {
+            o2n_ipc_forget(handle);
             o2n_gate_core_update(&g_thread_cores, tid, 0, false, true);
             forget_thread(handle);
         }
@@ -3374,7 +3437,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
             r[0] = RC_NOT_IMPLEMENTED;
             note = "(not implemented)";
         } else {
-            o2n_svc_invoke(r, n);
+            invoke_memory_svc(n, in, r);
         }
         break;
     }

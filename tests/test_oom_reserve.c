@@ -5,7 +5,10 @@
 
 #include "o2n/commit.h"
 #include "o2n/config.h"
+#include "o2n/giveback.h"
+#include "o2n/mem_wait.h"
 #include "o2n/reclaim.h"
+#include "o2n/rt_heal.h"
 
 #define MIB (1ull << 20)
 
@@ -127,11 +130,65 @@ static void check_aside(void)
     assert(c.oom_aside == 1 && o2n_commit_aside_tries(&c, true) == 24000);
 }
 
+static void check_phys_retry(void)
+{
+    O2nCommit c = {0};
+    o2n_commit_wait_setup(&c, 30, 7);
+    const uint64_t need = 4096, deadline = 30000000000ull;
+    uint64_t available = 15 * MIB, elapsed = 0;
+    uint32_t rounds = 0, pending = 0;
+    while (!o2n_gb_phys_fits(available, need)) {
+        if (!o2n_commit_phys_retry(&c, 8, true, elapsed, rounds, rounds)) {
+            break;
+        }
+        o2n_wait_post(&pending, O2N_WAIT_MAP);
+        assert(o2n_wait_take(&pending) == O2N_WAIT_MAP);
+        elapsed += O2N_COMMIT_OOM_WAIT_NS;
+        if (++rounds == 40) {
+            available = 16 * MIB;
+        } else if (rounds == 41) {
+            available = 19 * MIB;
+        }
+    }
+    assert(rounds == 41 && o2n_gb_phys_fits(available, need));
+    assert(o2n_gb_phys_fits(16 * MIB + need, need));
+    /* Early signals can exhaust the nominal retry count before timeout. */
+    assert(o2n_commit_phys_retry(&c, 8, true, deadline - 1, 9000, 100));
+    assert(!o2n_commit_phys_retry(&c, 8, true, deadline, 10, 0));
+    assert(!o2n_commit_phys_retry(&c, 8, false, 0, 1, 10));
+    assert(!o2n_commit_phys_retry(&c, 7, true, 0, O2N_COMMIT_OOM_TRIES, 0));
+    o2n_commit_wait_setup(&c, 0, 7);
+    assert(!o2n_commit_phys_retry(&c, 8, true, 0, 1, 2));
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     check_config(argv[1]);
     check_reserve();
     check_aside();
+    check_phys_retry();
+    const uint64_t need = 0x3c0000;
+    const uint64_t sizes[] = {need, 0x780000, 0x6e0000, 2 * MIB, 16 * MIB};
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        O2nGbAttempt a = {.need = sizes[i], .available = 16 * MIB};
+        assert(!o2n_gb_phys_fits(a.available, a.need));
+        assert(o2n_rt_backing_ms(true, true, false, 10, a.need, a, true) == 1500);
+        assert(o2n_rt_backing_ms(true, true, true, 20, a.need, a, true) == 1500);
+        assert(o2n_rt_backing_ms(true, true, false, 10, a.need, a, false) == 320);
+        a.available += a.need;
+        assert(o2n_rt_backing_ms(true, true, true, 20, a.need, a, true) == 320);
+    }
+    O2nGbAttempt a = {.need = need, .available = 1 * MIB};
+    assert(o2n_rt_backing_ms(true, true, false, 10, 16 * MIB + 1, a, true) == 320);
+    assert(o2n_rt_backing_ms(true, true, false, 10, 64 * MIB, a, true) == 320);
+    assert(o2n_rt_backing_ms(true, true, true, 20, 128 * MIB, a, true) == 320);
+    assert(!o2n_rt_backing_ms(false, true, true, 20, need, a, true));
+    assert(!o2n_rt_backing_ms(true, false, false, 10, need, a, true));
+    assert(!o2n_rt_backing_ms(true, true, false, 10, 128 * MIB, a, true));
+    assert(!o2n_rt_backing_ms(true, true, true, 2, need, a, true));
+    assert(!o2n_rt_backing_ms(true, true, false, 1, need, a, true));
+    assert(!o2n_gb_phys_fits(16 * MIB + need - 1, need));
+    assert(o2n_gb_phys_fits(16 * MIB + need, need));
     return 0;
 }

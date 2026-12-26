@@ -7,7 +7,8 @@
  * 1/k, 2/k and so on, then the game's frame. The display then gets a new
  * picture at every refresh. With frame_generation_target = 30 only every
  * second refresh gets one, presented at interval 2, and presents of
- * interval 2 are shown as they are (o2n/fgsched.h). nvn_dk.c runs them as
+ * interval 2 are shown as they are. Target 45 uses three pictures per
+ * four refreshes with holds of 1, 1, 2 (o2n/fgsched.h). nvn_dk.c runs them as
  * the stages of the game present's pending present (gpu_present_wait =
  * game): the first where the present runs, each later one when the display
  * has an image free, before any later present. Each later stage generates
@@ -144,6 +145,7 @@ enum { FG_RESTART_NONE, FG_RESTART_STALE, FG_RESTART_GAP };
 
 static struct {
     uint32_t mode;     /* O2N_FG_*: off, quality, performance */
+    uint32_t target;   /* explicit frame generation target */
     uint32_t step;     /* frame_generation_target: refreshes a shown picture stays up (1, 2) */
     bool target_auto;  /* frame_generation_target = auto: the step by each present's interval */
     uint32_t flow_pct; /* frame_generation_flow (0: the generator's default) */
@@ -184,12 +186,13 @@ static struct {
        slots (o2n_fgp_plan). */
     O2nFgPace pace;
     int32_t place[O2N_FGP_SLOTS];
+    /* Latched until every stage of this present is sent, like place and ahead. */
+    uint8_t holds[O2N_FGP_SLOTS];
     uint64_t last_push;  /* ticks; 0: none since the start or a restart */
     /* A push since the generator was made or reset: the next push makes a
        pair unless it starts the generator again. */
     bool held;
-    /* Step 2: the refresh count at the next present's start, from the
-       generator's restart, kept below the step (o2n_fgs_after); o2n_fg_plan's
+    /* The phase of the next present (step 2, auto or target 45); o2n_fg_plan's
        decision for the next push (planned): its restart and its pair. */
     uint32_t refresh;
     bool planned, plan_pair;
@@ -269,7 +272,7 @@ static struct {
     /* The compares: the next entry, and each entry's fence, capture and
        mask size (texels). */
     uint32_t next;
-    bool armed[UI_RING];
+    bool armed[UI_RING], wait_failed;
     DkFence done[UI_RING];
     uint32_t rseq[UI_RING], rtexels[UI_RING];
     bool told_change; /* the picture's size or format changed (logged once) */
@@ -306,6 +309,7 @@ bool o2n_nvn_set_frame_generation(uint32_t mode, uint32_t target, uint32_t flow_
                                   size_t pack_size, const char *pack_path)
 {
     g_fg.mode = mode < 3 ? mode : 0;
+    g_fg.target = target;
     g_fg.step = o2n_fgs_step(target);
     g_fg.target_auto = target == O2N_FG_TARGET_AUTO;
     g_fg.flow_pct = flow_pct >= 25u && flow_pct <= 100u ? flow_pct : 0u;
@@ -410,8 +414,15 @@ void o2n_fg_pace_latch(void)
     }
     g_fg.pace_on = on;
     /* Either schedule goes on from the game's frame before, at slot 0. */
-    g_fg.refresh = 1u;
-    o2n_fgp_start(&g_fg.pace, armTicksToNs(armGetSystemTick()));
+    if (g_fg.target == 45u) {
+        uint32_t phase = on ? g_fg.refresh % 4u : g_fg.pace.phase45;
+        o2n_fgp_start(&g_fg.pace, armTicksToNs(armGetSystemTick()));
+        g_fg.pace.phase45 = phase % 3u;
+        g_fg.refresh = phase;
+    } else {
+        g_fg.refresh = 1u;
+        o2n_fgp_start(&g_fg.pace, armTicksToNs(armGetSystemTick()));
+    }
 }
 
 uint32_t o2n_fg_slots(uint32_t k)
@@ -668,12 +679,15 @@ static void fg_slice_done(uint32_t s)
     }
 }
 
-static void fg_slice_wait(uint32_t s)
+static bool fg_slice_wait(uint32_t s)
 {
     if (g_fg.armed[s]) {
-        dkFenceWait(&g_fg.fence[s], -1);
+        if (dkFenceWait(&g_fg.fence[s], NVN_PRESENT_FENCE_NS) != DkResult_Success) {
+            return false;
+        }
         fg_slice_done(s);
     }
+    return true;
 }
 
 DkCmdBuf o2n_fg_begin(uint32_t calls)
@@ -691,10 +705,14 @@ DkCmdBuf o2n_fg_begin(uint32_t calls)
         if (queued + calls <= FG_CALLS_MAX) {
             break;
         }
-        fg_slice_wait((g_fg.next + j) % FG_SLICES);
+        if (!fg_slice_wait((g_fg.next + j) % FG_SLICES)) {
+            return NULL;
+        }
     }
     uint32_t s = g_fg.next;
-    fg_slice_wait(s);
+    if (!fg_slice_wait(s)) {
+        return NULL;
+    }
     g_fg.next = (s + 1) % FG_SLICES;
     g_fg.cur = s;
     g_fg.calls[s] = (uint8_t)calls;
@@ -805,6 +823,8 @@ static void fg_free(void)
     g_fg.last_push = 0;
     g_fg.held = false;
     g_fg.refresh = 0;
+    g_fg.pace.phase45 = 0;
+    memset(g_fg.holds, 0, sizeof(g_fg.holds));
     g_fg.planned = false;
 }
 
@@ -864,6 +884,8 @@ static bool fg_init(uint32_t w, uint32_t h)
     g_fg.h = h;
     g_fg.held = false;
     g_fg.refresh = 0;
+    g_fg.pace.phase45 = 0;
+    memset(g_fg.holds, 0, sizeof(g_fg.holds));
     svcGetInfo(&used1, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     /* o2n_vsnprintf has no floating point: the flow scale as a percentage */
     O2N_INFO("NVN: frame generation: %s network, %ux%u frames, flow %ux%u (scale %u%%, %u levels); %lu KiB "
@@ -914,8 +936,20 @@ static uint32_t fg_restart(uint64_t now)
     return FG_RESTART_NONE;
 }
 
+bool o2n_fg_fractional(void)
+{
+    return g_fg.target == 45u;
+}
+
+uint32_t o2n_fg_hold(uint32_t k, uint32_t slot)
+{
+    return o2n_fg_fractional() && slot < O2N_FGP_SLOTS && g_fg.holds[slot]
+               ? g_fg.holds[slot] : o2n_fg_step(k);
+}
+
 uint32_t o2n_fg_step(uint32_t k)
 {
+    /* For 45 this is the minimum hold, used to decide eligible intervals. */
     if (g_fg.target_auto) {
         return o2n_fgs_step_auto(k);
     }
@@ -925,7 +959,7 @@ uint32_t o2n_fg_step(uint32_t k)
 static uint32_t g_fg_without; /* 1: the last present that could get frames made got none */
 
 /* Whether a present of interval 1 may get frames made: at target 60 and
-   auto (one refresh each, as the present's own). */
+   45 and auto (the minimum hold is one refresh, as the present's own). */
 static bool fill_on(int32_t interval)
 {
     return interval == 1 && (g_fg.target_auto || g_fg.step <= 1u);
@@ -950,11 +984,13 @@ int32_t o2n_fg_fill(int32_t interval)
     const uint64_t n = __atomic_load_n(&g_nvn_feed.fr_n, __ATOMIC_RELAXED);
     const uint64_t cpu = __atomic_load_n(&g_nvn_feed.fr_cpu, __ATOMIC_RELAXED);
     const uint64_t part = n > n0 && cpu > cpu0 ? (cpu - cpu0) / (n - n0) : 0;
-    uint32_t k = o2n_fgf_next(&g_fill, fg_now(), part);
+    uint32_t k = o2n_fgf_next_target(&g_fill, fg_now(), part, g_fg.target);
     n0 = n;
     cpu0 = cpu;
     uint32_t base = g_fill.base;
-    /* auto shows 3 refreshes at 30, and the pace has a count of its own. */
+    /* Auto shows 3 refreshes at 30, and the pace has a count of its own.
+       Target 45 uses the full fill count when fixed, and the adaptive
+       planner estimates the extra display time when paced. */
     if (g_fg.target_auto || g_fg.pace_on) {
         k = k > 2u ? 2u : k;
         base = base > 2u ? 2u : base;
@@ -965,6 +1001,7 @@ int32_t o2n_fg_fill(int32_t interval)
 
 static bool fg_above_step(int32_t interval)
 {
+    /* Fractional target 45 can make frames for every interval above 1. */
     interval = o2n_fg_interval(interval);
     return o2n_fg_on() &&
            o2n_fgs_k(interval, o2n_fg_step(interval > 0 ? (uint32_t)interval : 0u)) != 0;
@@ -1013,9 +1050,12 @@ uint32_t o2n_fg_plan(uint32_t k)
     if (g_fg.pace_on) {
         uint32_t slots = 1u;
         if (pair) {
-            slots = o2n_fgp_plan(&g_fg.pace, armTicksToNs(t0), k, o2n_fg_step(k), g_fg.place);
+            slots = o2n_fg_fractional()
+                        ? o2n_fgp_plan45(&g_fg.pace, armTicksToNs(t0), k, g_fg.place, g_fg.holds)
+                        : o2n_fgp_plan(&g_fg.pace, armTicksToNs(t0), k, o2n_fg_step(k), g_fg.place);
         } else {
             memset(g_fg.place, 0, sizeof(g_fg.place));
+            memset(g_fg.holds, 0, sizeof(g_fg.holds));
             o2n_fgp_start(&g_fg.pace, armTicksToNs(t0));
         }
         if (g_fg.target_auto) {
@@ -1030,6 +1070,17 @@ uint32_t o2n_fg_plan(uint32_t k)
         g_fg.refresh = 0;
     }
     uint32_t r0 = g_fg.refresh;
+    if (o2n_fg_fractional()) {
+        memset(g_fg.holds, 0, sizeof(g_fg.holds));
+        uint32_t slots = 1u;
+        if (pair) {
+            slots = o2n_fgs_plan45(&g_fg.refresh, k, g_fg.holds);
+        } else {
+            g_fg.refresh = O2N_FGS_45_START;
+        }
+        g_fg.w_cpu_ticks += armGetSystemTick() - t0;
+        return slots;
+    }
     if (g_fg.target_auto) {
         /* The count says whether slot 0 is free, at either step; a start
            (its frame alone, at interval k) leaves it free. */
@@ -1248,11 +1299,18 @@ static bool ui_mask(DkCmdBuf cb, uint32_t tag, const NvnTexHost *win, const DkIm
         return false;
     }
     const uint32_t r = g_ui.next;
-    g_ui.next = (r + 1u) % UI_RING;
+    if (g_ui.wait_failed) {
+        return false;
+    }
     if (g_ui.armed[r]) {
-        dkFenceWait(&g_ui.done[r], -1);
+        if (dkFenceWait(&g_ui.done[r], NVN_PRESENT_FENCE_NS) != DkResult_Success) {
+            g_ui.wait_failed = true;
+            O2N_ERR("NVN: UI mask disabled after fence wait failure");
+            return false;
+        }
         ui_entry_done(r);
     }
+    g_ui.next = (r + 1u) % UI_RING;
     /* The window texture's bytes as the game wrote them: linear light
        through an sRGB view, as the window texture's own would read. */
     DkImageView v;
@@ -1371,6 +1429,17 @@ void o2n_fg_ui_clean(DkCmdBuf cb, const NvnTexHost *t, bool draw)
     }
     if (!g_ui.hfmt) {
         if (!ui_setup() || !ui_copies(fmt, t->width, t->height)) {
+            /* No UI work has been submitted before the first successful setup. */
+            for (uint32_t i = 0; i < UI_HS; i++) {
+                if (g_ui.hmem[i]) {
+                    dkMemBlockDestroy(g_ui.hmem[i]);
+                    g_ui.hmem[i] = NULL;
+                }
+            }
+            if (g_ui.code) {
+                dkMemBlockDestroy(g_ui.code);
+                g_ui.code = NULL;
+            }
             g_ui.failed = true;
             O2N_ERR("NVN: frame generation: UI masks: no memory for the compare shader or the "
                     "copies of the picture (%ux%u); frames get no UI masks",
@@ -1647,6 +1716,8 @@ void o2n_fg_failed(void)
     g_fg.failed = true;
     g_fg.planned = false;
     g_fg.refresh = 0;
+    g_fg.pace.phase45 = 0;
+    memset(g_fg.holds, 0, sizeof(g_fg.holds));
     fg_ahead_clear();
 }
 
@@ -1667,6 +1738,8 @@ void o2n_fg_plain(void)
     if (g_fg.fg && !g_fg.failed) {
         g_fg.stale = true;
         g_fg.refresh = 0;
+        g_fg.pace.phase45 = 0;
+        memset(g_fg.holds, 0, sizeof(g_fg.holds));
         g_fg.w_plain++;
         g_fg.chain_break = true; /* that picture went to the screen another way */
     }
@@ -1796,7 +1869,7 @@ void o2n_fg_window_log(uint64_t frames, uint64_t stages_flushed, uint64_t stage_
     /* Step 2 (or auto), or any push alone (frame_generation_delay): the
        pushes alone have a figure of their own. */
     char alone[64] = "";
-    if (g_fg.step > 1u || g_fg.target_auto || g_fg.w_alone) {
+    if (g_fg.step > 1u || g_fg.target_auto || o2n_fg_fractional() || g_fg.w_alone) {
         uint64_t a_us = g_fg.w_alone_timed
                             ? g_fg.w_alone_ticks * 625u / 384u / 1000u / g_fg.w_alone_timed
                             : 0;
@@ -1826,6 +1899,8 @@ void o2n_fg_window_log(uint64_t frames, uint64_t stages_flushed, uint64_t stage_
                      " auto (%lu presents at 60 fps, %lu at 30, %lu switches)",
                      (unsigned long)g_fg.w_at60, (unsigned long)g_fg.w_at30,
                      (unsigned long)g_fg.w_switch);
+    } else if (o2n_fg_fractional()) {
+        o2n_strlcpy(target, " at 45 fps (1, 1, 2 refresh holds)", sizeof(target));
     } else if (g_fg.step > 1u) {
         o2n_strlcpy(target, " at 30 fps", sizeof(target));
     }
@@ -2028,6 +2103,18 @@ void o2n_fg_end(void)
 DkQueue o2n_fg_queue(void)
 {
     return NULL;
+}
+
+bool o2n_fg_fractional(void)
+{
+    return false;
+}
+
+uint32_t o2n_fg_hold(uint32_t k, uint32_t slot)
+{
+    (void)k;
+    (void)slot;
+    return 1u;
 }
 
 uint32_t o2n_fg_step(uint32_t k)

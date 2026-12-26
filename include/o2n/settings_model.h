@@ -141,7 +141,7 @@ void o2n_framegen_note(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pa
 bool o2n_framegen_inactive(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pack);
 /* Frame generation target (O2nConfig frame_generation_target), a row
    wherever the Frame generation row is (o2n_framegen_row): choice 0 is
-   60 fps, 1 is 30 fps, 2 is Auto (O2N_FG_TARGET_AUTO). Inactive (warning
+   60 fps, 1 is 45 fps, 2 is 30 fps, 3 is Auto (O2N_FG_TARGET_AUTO). Inactive (warning
    colour) while frame generation is off or cannot run
    (o2n_framegen_inactive), as Lowest resolution is while dynamic resolution
    is off. */

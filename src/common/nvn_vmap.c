@@ -90,9 +90,13 @@ uint64_t o2n_copy_extent(int32_t width, int32_t height, int32_t depth, uint32_t 
     uint64_t line = ((uint64_t)width + bw - 1) / bw * bpb;
     uint64_t rows = ((uint64_t)height + bh - 1) / bh;
     uint64_t r = row > 0 ? (uint64_t)row : line;
+    if (r > UINT32_MAX || image > UINT32_MAX || row < 0 || image < 0 || depth < 0) {
+        return 0;
+    }
     uint64_t im = image > 0 ? (uint64_t)image : r * rows;
     uint64_t d = depth > 0 ? (uint64_t)depth : 1;
-    return (d - 1) * im + (rows - 1) * r + line;
+    uint64_t plane = (rows - 1) * r + line;
+    return d - 1 > (UINT64_MAX - plane) / im ? 0 : (d - 1) * im + plane;
 }
 
 /* The newer GPUs' page kinds (NVIDIA's Turing MMU header dev_mmu.h,

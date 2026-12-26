@@ -202,7 +202,8 @@ void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
     }
     if (!cfg->frame_generation_target_set) {
         cfg->frame_generation_target_set = true;
-        if (gi->frame_generation_target == 30 || gi->frame_generation_target == 60 ||
+        if (gi->frame_generation_target == 30 || gi->frame_generation_target == 45 ||
+            gi->frame_generation_target == 60 ||
             gi->frame_generation_target == O2N_FG_TARGET_AUTO) {
             cfg->frame_generation_target = gi->frame_generation_target;
         }
@@ -936,8 +937,8 @@ static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
             cfg->frame_generation = (uint32_t)i;
             cfg->frame_generation_set = true;
         } else if (strcmp(key, "frame_generation_target") == 0) {
-            if (strcmp(val, "60") == 0 || strcmp(val, "30") == 0) {
-                cfg->frame_generation_target = val[0] == '6' ? 60u : 30u;
+            if (strcmp(val, "60") == 0 || strcmp(val, "45") == 0 || strcmp(val, "30") == 0) {
+                cfg->frame_generation_target = val[0] == '6' ? 60u : val[0] == '4' ? 45u : 30u;
                 cfg->frame_generation_target_set = true;
             } else if (strcmp(val, "auto") == 0) {
                 cfg->frame_generation_target = O2N_FG_TARGET_AUTO;
@@ -1244,6 +1245,7 @@ static bool config_write(FILE *f, const O2nConfig *cfg)
     }
     if (cfg->frame_generation_target_set) {
         ok &= fprintf(f, "frame_generation_target = %s\n", cfg->frame_generation_target == 30 ? "30" :
+                      cfg->frame_generation_target == 45 ? "45" :
                       cfg->frame_generation_target == O2N_FG_TARGET_AUTO ? "auto" : "60") >= 0;
     }
     if (cfg->language_set) {
@@ -1444,6 +1446,7 @@ static void config_lines(const O2nConfig *cfg, Lines *l)
         k_frame_gen[cfg->frame_generation < 3 ? cfg->frame_generation : 0]);
     put(l, cfg->frame_generation_target_set, "frame_generation_target", "%s",
         cfg->frame_generation_target == 30                   ? "30"
+        : cfg->frame_generation_target == 45                   ? "45"
         : cfg->frame_generation_target == O2N_FG_TARGET_AUTO ? "auto"
                                                              : "60");
     put(l, true, "console_mode", "%s", k_console[cfg->console_mode < 3 ? cfg->console_mode : 0]);
@@ -2635,8 +2638,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->frame_generation_flow_bad_line = lineno;
             }
         } else if (strcmp(key, "frame_generation_target") == 0) {
-            if (strcmp(val, "60") == 0 || strcmp(val, "30") == 0) {
-                gi->frame_generation_target = val[0] == '6' ? 60u : 30u;
+            if (strcmp(val, "60") == 0 || strcmp(val, "45") == 0 || strcmp(val, "30") == 0) {
+                gi->frame_generation_target = val[0] == '6' ? 60u : val[0] == '4' ? 45u : 30u;
             } else if (strcmp(val, "auto") == 0) {
                 gi->frame_generation_target = O2N_FG_TARGET_AUTO;
             } else if (!gi->frame_generation_target_bad_line) {

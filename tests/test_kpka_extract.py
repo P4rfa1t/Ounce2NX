@@ -104,6 +104,28 @@ def deflated(data, flags=0x51, size=None):
 
 
 class KpkaExtractionTests(unittest.TestCase):
+    def test_control_variants(self):
+        ctl, code = shader("cs", 41)
+        a = bytearray(ctl.ljust(0xbc, b"\0"))
+        struct.pack_into("<I", a, 0x30, len(a))
+        b = a.copy()
+        a[0x58], b[0x58] = 8, 16
+        self.assertEqual(sx.legacy_key(a, code), sx.legacy_key(b, code))
+        self.assertNotEqual(sx.shader_key(a, code), sx.shader_key(b, code))
+        self.assertNotEqual(sx.variant_tag(a, "gs"), sx.variant_tag(a[:0x5a] + b"\1", "gs"))
+        with tempfile.TemporaryDirectory() as tmp:
+            found = sx.Found(Path(tmp) / "0.bin")
+            found.add("first", a, code)
+            found.add("second", b, code)
+            found.close()
+            keys = {k: (k, st, "0.bin", *rest) for k, (st, *rest) in found.index.items()}
+            self.assertEqual(len(keys), 2)
+            sx.preserve_singletons(keys, tmp, set())
+            self.assertNotIn(sx.legacy_key(a, code), keys)
+            keys.pop(sx.shader_key(b, code))
+            sx.preserve_singletons(keys, tmp, set())
+            self.assertEqual(list(keys), [sx.legacy_key(a, code)])
+
     def scan(self, archive):
         with tempfile.TemporaryDirectory() as tmp:
             path, part = Path(tmp) / "test.pak", Path(tmp) / "part.bin"

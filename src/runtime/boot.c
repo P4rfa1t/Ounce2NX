@@ -1369,6 +1369,11 @@ static void run_wd_main(void *arg)
         O2N_ERR("watchdog: the supervisor ended no round for %u ms (step: %s); the GPU passed no "
                 "sent list for %u ms",
                 still * 500, g_o2n_step, gpu * 500);
+        uint64_t target = o2n_gate_pause_target();
+        if (target) {
+            O2N_ERR("watchdog: pause target handle=%x stopped=%u", (unsigned)target,
+                    (unsigned)(target >> 32));
+        }
         char sup[112] = "", svc[112] = "";
         wd_chain("the supervisor (the launcher's main thread)", envGetMainThreadHandle(), sup,
                  sizeof(sup));
@@ -2273,7 +2278,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              O2N_GAME_INFO_NAME, gi->frame_generation_bad_line);
     }
     if (gi->frame_generation_target_bad_line) {
-        FAIL("%s line %u: frame_generation_target must be 60 or 30", O2N_GAME_INFO_NAME,
+        FAIL("%s line %u: frame_generation_target must be 30, 45, 60, or auto", O2N_GAME_INFO_NAME,
              gi->frame_generation_target_bad_line);
     }
     if (gi->frame_generation_ahead_bad_line) {
@@ -3596,6 +3601,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      ? " (the default without its network)"
                      : "",
                  cfg->frame_generation_target == 30                   ? "30"
+                 : cfg->frame_generation_target == 45                   ? "45"
                  : cfg->frame_generation_target == O2N_FG_TARGET_AUTO ? "auto"
                                                                       : "60");
     }
@@ -3607,6 +3613,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         pack = read_file(pack_path, &pack_len, O2N_FG_PACK_MAX);
     }
     uint32_t fg_target = cfg->frame_generation_target == 30                   ? 30u
+                         : cfg->frame_generation_target == 45                   ? 45u
                          : cfg->frame_generation_target == O2N_FG_TARGET_AUTO ? O2N_FG_TARGET_AUTO
                                                                               : 60u;
     bool fg_on = o2n_nvn_set_frame_generation(fg, fg_target, gi->frame_generation_flow, pack,
@@ -3622,6 +3629,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                       "at 30 frames a second with frames made between the game's own, a new "
                       "picture every second refresh; presents of interval 2 as they are (flow "
                       "scale %u%%, network pack %lu KiB)",
+                      fg == O2N_FG_QUALITY ? "quality" : "performance",
+                      gi->frame_generation_flow ? gi->frame_generation_flow : 25u,
+                      (unsigned long)((pack_len + 1023) >> 10));
+    } else if (fg_on && fg_target == 45u) {
+        O2N_INFO_LONG("frame_generation %s, target 45: presents of interval 2 to 4 use "
+                      "three pictures per four 60 Hz refreshes (holds 1, 1, 2), with frames "
+                      "made between the game's own (flow scale %u%%, network pack %lu KiB)",
                       fg == O2N_FG_QUALITY ? "quality" : "performance",
                       gi->frame_generation_flow ? gi->frame_generation_flow : 25u,
                       (unsigned long)((pack_len + 1023) >> 10));
@@ -3643,7 +3657,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     if (gi->frame_generation_ahead) {
         o2n_nvn_set_frame_generation_ahead(fg_on, gi->frame_generation_ahead == 2u);
-        if (fg_on && fg_target != 60u) {
+        if (fg_on && (fg_target == 30u || fg_target == O2N_FG_TARGET_AUTO)) {
             O2N_INFO_LONG("%s: frame_generation_ahead: a present of interval 3 or 4 that shows "
                           "nothing at slot 0 generates its made frame in its push's command "
                           "list; its stage only copies and presents it (target 30 has no other "
@@ -3655,10 +3669,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                               : "");
         } else if (fg_on) {
             O2N_INFO_LONG("%s: frame_generation_ahead: the later made frames of a present of "
-                          "interval 3 or 4 are generated right after its first picture is "
-                          "presented, in a command list of their own; their stages only copy "
+                          "interval 3 or 4 are generated %s; their stages only copy "
                           "and present them (interval 2 has none)%s",
                           O2N_GAME_INFO_NAME,
+                          fg_target == 45u
+                              ? "in the push when slot 0 is omitted, or right after its first "
+                                "picture is presented"
+                              : "right after its first picture is presented, in a command list "
+                                "of their own",
                           gi->frame_generation_ahead == 2u
                               ? "; alternate: on and off at every frame pacing summary, which "
                                 "says which it was"
@@ -3690,9 +3708,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_nvn_set_frame_generation_pace(fg_on, alt);
         if (fg_on) {
             O2N_INFO_LONG("%s: frame_generation_pace: a game frame gets the display time it took "
-                          "and as many made frames as fill it, evenly spaced; slot 0 of a present "
+                          "and as many made frames as fill it, %s; slot 0 of a present "
                           "shows the game's frame before%s%s",
                           O2N_GAME_INFO_NAME,
+                          fg_target == 45u ? "with 1, 1, 2 refresh holds" : "evenly spaced",
                           gi->frame_generation_delay || gi->frame_generation_ahead
                               ? "; frame_generation_delay and frame_generation_ahead do nothing "
                                 "with it"
@@ -4081,7 +4100,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     o2n_gate_note_thread(th);
     o2n_stall_arm();
-    o2n_reclaim_card_start();
     rc = svcStartThread(th);
     Result wd_rc = boot_wd_stop(BOOT_WD_JOIN_NS);
     if (R_FAILED(wd_rc)) {
@@ -4099,6 +4117,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
 
 fail: {
     char summary[300];
+    o2n_reclaim_card_stop();
     snprintf(summary, sizeof(summary), "Boot failed: %s", err);
     cleanup();
     o2n_summary_write(summary);
