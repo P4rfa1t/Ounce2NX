@@ -6,6 +6,7 @@
  * frees all of the decoder's memory, for the game threads that ask
  * (requests): input slots, pictures, and everything at Finalize.
  */
+#include <errno.h>
 #include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
@@ -222,7 +223,7 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
     uint32_t pic = O2N_VD_NO_PIC;
     uint16_t pw = 0, ph = 0;
     int64_t pts = p->ts;
-    bool more = false;
+    bool more = false, retry = false, retry_ready = false;
     if (d->codec == VD_H264) {
         uint64_t start = now_ns();
         if (!g_avc[k]) {
@@ -231,12 +232,23 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
         O2nAvc *a = g_avc[k];
         O2nAvcPicture img;
         int rc = a ? 0 : -1;
-        if (a && !p->draining && (p->size || p->eos)) {
+        if (a && !p->draining && !p->size && p->eos) {
+            rc = o2n_avc_receive(a, &img);
+            retry = rc > 0;
+        }
+        if (a && !p->draining && !rc && (p->size || p->eos)) {
             rc = o2n_avc_send(a, d->in[slot], p->size, pts);
         }
-        if (!rc) {
+        if (rc == -EAGAIN) {
+            retry = true;
+            rc = o2n_avc_receive(a, &img);
+            if (!rc) {
+                rc = -EAGAIN;
+            }
+        } else if (!rc) {
             rc = o2n_avc_receive(a, &img);
         }
+        retry_ready = retry && rc > 0;
         uint64_t end = now_ns();
         d->dec_n++;
         d->dec_ns += end - start;
@@ -245,7 +257,7 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
         }
         /* A final data packet still needs a null send. After that, receive
            once per worker turn until all reordered pictures have emerged. */
-        more = p->eos && (p->size || rc > 0);
+        more = !retry && p->eos && (p->size || rc > 0);
         if (rc > 0) {
             int fi = frame_get(d, (uint32_t)o2n_nv12_size(img.w, img.h));
             if (fi >= 0) {
@@ -337,10 +349,12 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
     O2nVdDropped drop = {.n = 0};
     o2n_spin_lock(&g_vd.lk);
     uint64_t before = d->c.pictures;
-    if (more) {
+    if (retry_ready) {
+        vd_retry(&d->c, epoch, p);
+    } else if (more) {
         o2n_vd_drain(&d->c, epoch, !p->size);
     }
-    int ev = o2n_vd_done(&d->c, epoch, pic, pw, ph, pts, p->eos && !more, &f, &drop);
+    int ev = o2n_vd_done(&d->c, epoch, pic, pw, ph, pts, p->eos && !more && !retry, &f, &drop);
     bool post = vd_apply(d, &f, &drop, ev, false);
     bool first = !before && d->c.pictures;
     o2n_spin_unlock(&g_vd.lk);
@@ -351,7 +365,7 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
         O2N_INFO("vdec: %s decoder %u: first picture %ux%u", k_codec[d->codec], d->key & 0xff,
                  pw, ph);
     }
-    if (p->eos && !more) {
+    if (p->eos && !more && !retry) {
         O2N_INFO("vdec: %s decoder %u: end of stream after %lu packets", k_codec[d->codec],
                  d->key & 0xff, (unsigned long)d->dec_n);
     }
@@ -457,6 +471,26 @@ static void worker_main(void *arg)
     for (;;) {
         uint32_t seq = __atomic_load_n(&g_vd.work, __ATOMIC_ACQUIRE);
         bool did = false;
+        uint8_t *retired[VD_MAX_FRAMES];
+        uint32_t nretired = 0;
+        o2n_spin_lock(&g_vd.lk);
+        if (g_vd.trim_frames) {
+            g_vd.trim_frames = false;
+            if (!any_decoder()) {
+                for (int i = 0; i < VD_MAX_FRAMES; i++) {
+                    if (!g_vd.frm[i].refs && g_vd.frm[i].mem) {
+                        retired[nretired++] = g_vd.frm[i].mem;
+                        g_vd.frm[i].mem = NULL;
+                        g_vd.frm[i].cap = 0;
+                    }
+                }
+            }
+        }
+        o2n_spin_unlock(&g_vd.lk);
+        for (uint32_t i = 0; i < nretired; i++) {
+            o2n_vpx_free(retired[i]);
+        }
+        did = nretired != 0;
         /* Requests first, then one packet per decoder per round. */
         for (uint32_t k = 0; k < VD_MAX_DEC; k++) {
             VdDec *d = &g_vd.dec[k];

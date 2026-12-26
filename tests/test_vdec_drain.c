@@ -1,5 +1,6 @@
 /* Link with src/common/vdec_core.c. */
 #include "o2n/vdec_core.h"
+#include "vdec_priv.h"
 #include <assert.h>
 
 int main(void)
@@ -12,6 +13,18 @@ int main(void)
     bool reopen, full;
     int ev;
     o2n_vd_init(&c);
+    assert(!o2n_vd_submit(&c, 77, 1234, true, &slot, &ev));
+    uint32_t original_slot = slot;
+    assert(o2n_vd_take(&c, &slot, &p, &epoch, &reopen));
+    assert(vd_retry(&c, epoch, &p));
+    o2n_vd_done(&c, epoch, 9, 16, 16, 1000, false, &filled, &drop);
+    assert(o2n_vd_take(&c, &slot, &p, &epoch, &reopen));
+    assert(slot == original_slot && p.size == 77 && p.ts == 1234 && p.eos && !p.draining);
+    o2n_vd_reset(&c, &drop);
+    assert(!vd_retry(&c, epoch, &p));
+    o2n_vd_done(&c, epoch, O2N_VD_NO_PIC, 0, 0, 0, false, &filled, &drop);
+    o2n_vd_init(&c);
+    filled.n = drop.n = 0;
     assert(O2N_VD_RC_BAD_ARG == 0xfa86f);
     for (unsigned i = 0; i < 3; i++) {
         assert(!o2n_vd_register(&c, i, 1, i, &full, &filled, &drop, &ev));

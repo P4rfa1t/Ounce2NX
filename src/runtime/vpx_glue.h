@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "vpx/vpx_decoder.h"
+#include "o2n/spin.h"
 
 #define O2N_VPX_THREADS 3
 #define O2N_VPX_FB_MAX 24
@@ -24,6 +25,7 @@ typedef struct {
 } O2nVpxFb;
 
 typedef struct {
+    O2nSpin lk;
     O2nVpxFb fb[O2N_VPX_FB_MAX];
     size_t bytes;
     const char *who; /* for the log: "movie" or "vdec" */

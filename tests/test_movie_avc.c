@@ -4,6 +4,8 @@
 #include "movie_avc.h"
 #include "o2n/yuv.h"
 #include <assert.h>
+#include <errno.h>
+#include <libavutil/error.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -42,6 +44,61 @@ static void check(O2nAvc *a, const uint8_t *data, size_t len)
     assert(!a);
 }
 
+static void check_backpressure(const uint8_t *avcc, size_t n, const uint8_t *packet, size_t len)
+{
+    for (int eos = 0; eos < 2; eos++) {
+        O2nAvc *a = o2n_avc_open(avcc, n);
+        O2nAvcPicture pic;
+        uint8_t dst[16 * 16 * 3 / 2];
+        assert(a);
+        int sent = 0;
+        while (sent < 64) {
+            int rc = o2n_avc_send(a, packet, len, sent);
+            if (rc == AVERROR(EAGAIN)) {
+                break;
+            }
+            assert(!rc);
+            sent++;
+        }
+        assert(sent > 0 && sent < 64);
+        int got = 0;
+        /* Drain before NULL: some FFmpeg versions accept EOS with output pending. */
+        if (eos) {
+            while (o2n_avc_receive(a, &pic) == 1) {
+                assert(pic.pts == got++);
+                o2n_avc_copy(a, dst);
+            }
+        }
+        /* The blocked packet or EOS must remain pending until every prior frame is read. */
+        for (;;) {
+            int rc = o2n_avc_send(a, eos ? NULL : packet, eos ? 0 : len, sent);
+            if (rc != AVERROR(EAGAIN)) {
+                assert(!rc);
+                break;
+            }
+            assert(o2n_avc_receive(a, &pic) == 1);
+            assert(pic.pts == got++);
+            o2n_avc_copy(a, dst);
+        }
+        while (o2n_avc_receive(a, &pic) == 1) {
+            assert(pic.pts == got++);
+            o2n_avc_copy(a, dst);
+        }
+        if (!eos) {
+            assert(!o2n_avc_send(a, NULL, 0, 0));
+            while (o2n_avc_receive(a, &pic) == 1) {
+                assert(pic.pts == got++);
+                o2n_avc_copy(a, dst);
+            }
+        }
+        if (got != sent + !eos) {
+            fprintf(stderr, "backpressure: eos=%d sent=%d got=%d\n", eos, sent, got);
+        }
+        assert(got == sent + !eos);
+        o2n_avc_close(&a);
+    }
+}
+
 static void check_padded_nv12(void)
 {
     enum { W = 1920, H = 1088, VISIBLE = 1080, PITCH = 1984 };
@@ -72,6 +129,7 @@ int main(void)
     assert(!o2n_avc_open(avcc, n - 1));
     uint8_t packet[4 + sizeof(idr)] = {0, 0, 0, sizeof(idr)};
     memcpy(packet + 4, idr, sizeof(idr));
+    check_backpressure(avcc, n, packet, sizeof(packet));
     check(o2n_avc_open(avcc, n), packet, sizeof(packet));
     /* A single frame must survive the packet decoder's reorder delay. */
     O2nAvc *vdec = o2n_avc_open_vdec(avcc, n);

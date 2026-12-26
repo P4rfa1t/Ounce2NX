@@ -213,6 +213,11 @@ static void notifier_main(void *arg)
             o2n_spin_unlock(&g_dq_lk);
             if (go) {
                 deliver(d, ev);
+                if (ev == O2N_MV_EV_FORMAT) {
+                    o2n_spin_lock(&d->lk);
+                    d->fmt_delivered = true;
+                    o2n_spin_unlock(&d->lk);
+                }
                 __atomic_store_n(&g_sig_dec, NULL, __ATOMIC_RELEASE);
             }
             continue;
@@ -335,7 +340,8 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
        the worker skip it until the constructor's inputs are in place
        (o2n_mv_init leaves started false and no packet queued). */
     O2nMovieDec *d = NULL;
-    uint32_t incap = type == MV_TYPE_H264 ? MV_INCAP_H264 : MV_INCAP;
+    /* No maximum access-unit size is known at construction. */
+    const uint32_t incap = MV_INCAP;
     for (uint32_t i = 0; i < MV_MAX_DEC && !d; i++) {
         O2nMovieDec *e = &g_o2n_movie.dec[i];
         o2n_spin_lock(&e->lk);
@@ -901,9 +907,12 @@ static uint32_t out_texture(O2nMovieDec *d, int32_t i, void *buf)
         if (t2 - t1 > d->up_max) {
             d->up_max = t2 - t1;
         }
-        if (rc && once(d, 1u << 4)) {
-            O2N_ERR("movie: decoder %u: writing the frame into texture %p: 0x%x", dec_index(d),
-                    (void *)p, rc);
+        if (rc) {
+            if (once(d, 1u << 4)) {
+                O2N_ERR("movie: decoder %u: writing the frame into texture %p: 0x%x", dec_index(d),
+                        (void *)p, rc);
+            }
+            return O2N_MV_BAD_ARG;
         }
     }
     /* No picture (an end-of-stream output): the texture keeps its last

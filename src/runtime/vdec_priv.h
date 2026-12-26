@@ -124,6 +124,7 @@ typedef struct {
     VdFrame frm[VD_MAX_FRAMES];
     void *spt[VD_MAX_SPT]; /* armed sync point events */
     uint32_t work;         /* worker wake counter (address-waited) */
+    bool trim_frames;      /* last reader requests worker-side cleanup, under lk */
     uint32_t nseq;         /* notifier wake counter (address-waited) */
     uint32_t native_seq;   /* shared by all image pools, under lk */
     bool worker_up;
@@ -135,6 +136,18 @@ typedef struct {
     uint32_t reads, reads_black;
     bool read_noted;
 } VdState;
+
+/* Restore the busy input slot at the head after codec output backpressure. */
+static inline bool vd_retry(O2nVdCore *c, uint32_t epoch, const O2nVdPacket *p)
+{
+    if (!c->busy || c->epoch != epoch || c->qcount >= O2N_VD_HOLD) {
+        return false;
+    }
+    c->qhead = (c->qhead + O2N_VD_HOLD - 1) % O2N_VD_HOLD;
+    c->q[c->qhead] = *p;
+    c->qcount++;
+    return true;
+}
 
 extern VdState g_vd;
 

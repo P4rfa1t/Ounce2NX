@@ -1014,11 +1014,22 @@ static void frame_drop(int f)
     if (f < 0) {
         return;
     }
+    bool wake = false;
     o2n_spin_lock(&g_vd.lk);
-    if (g_vd.frm[f].refs) {
-        g_vd.frm[f].refs--;
+    if (g_vd.frm[f].refs && !--g_vd.frm[f].refs) {
+        bool any = false;
+        for (int i = 0; i < VD_MAX_DEC; i++) {
+            any |= g_vd.dec[i].key != 0;
+        }
+        if (!any && g_vd.frm[f].mem) {
+            g_vd.trim_frames = true;
+            wake = true;
+        }
     }
     o2n_spin_unlock(&g_vd.lk);
+    if (wake) {
+        vd_wake_worker();
+    }
 }
 
 /* A live native image slot, with g_vd.lk held. */

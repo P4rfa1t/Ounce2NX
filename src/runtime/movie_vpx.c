@@ -84,13 +84,12 @@ long sysconf(int name)
 /* --- frame buffers (vpx_glue.h) ------------------------------------------------------ */
 
 static O2nVpxFbSet g_fb[MV_MAX_DEC];
-static O2nSpin g_fb_lk = O2N_SPIN_INIT;
 
 int o2n_vpx_get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *fb)
 {
     O2nVpxFbSet *set = priv;
     O2nVpxFb *pool = set->fb;
-    o2n_spin_lock(&g_fb_lk);
+    o2n_spin_lock(&set->lk);
     O2nVpxFb *e = NULL;
     for (int i = 0; i < O2N_VPX_FB_MAX && !e; i++) {
         if (pool[i].p && !pool[i].used && pool[i].size >= min) {
@@ -100,25 +99,35 @@ int o2n_vpx_get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *fb)
     if (!e) {
         /* An empty entry, else a free one too small (made again). */
         for (int i = 0; i < O2N_VPX_FB_MAX && !e; i++) {
-            if (!pool[i].p) {
+            if (!pool[i].p && !pool[i].used) {
                 e = &pool[i];
             }
         }
+        uint8_t *old = NULL;
         for (int i = 0; i < O2N_VPX_FB_MAX && !e; i++) {
             if (!pool[i].used) {
                 e = &pool[i];
                 set->bytes -= e->size;
-                o2n_vpx_free(e->p);
+                old = e->p;
                 e->p = NULL;
+                e->size = 0;
             }
         }
         if (e) {
-            /* libvpx: the callback zeroes what it allocates. */
-            e->p = o2n_vpx_alloc_buffer(min);
-            e->size = e->p ? min : 0;
-            if (e->p) {
-                memset(e->p, 0, min);
-                set->bytes += min;
+            /* Reserve the entry while allocation and clearing run without the lock. */
+            e->used = true;
+            o2n_spin_unlock(&set->lk);
+            o2n_vpx_free(old);
+            uint8_t *p = o2n_vpx_alloc_buffer(min);
+            if (p) {
+                memset(p, 0, min);
+            }
+            o2n_spin_lock(&set->lk);
+            e->p = p;
+            e->size = p ? min : 0;
+            set->bytes += e->size;
+            if (!p) {
+                e->used = false;
             }
         }
     }
@@ -130,7 +139,7 @@ int o2n_vpx_get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *fb)
         fb->priv = e;
     }
     size_t total = set->bytes;
-    o2n_spin_unlock(&g_fb_lk);
+    o2n_spin_unlock(&set->lk);
     if (!ok) {
         O2N_ERR("%s: decoder %u: no frame buffer of %lu bytes (%lu MiB in frame buffers)",
                 set->who, set->k, (unsigned long)min, (unsigned long)(total >> 20));
@@ -141,34 +150,38 @@ int o2n_vpx_get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *fb)
 
 int o2n_vpx_release_fb(void *priv, vpx_codec_frame_buffer_t *fb)
 {
-    (void)priv;
+    O2nVpxFbSet *set = priv;
     O2nVpxFb *e = fb->priv;
     if (e) {
-        o2n_spin_lock(&g_fb_lk);
+        o2n_spin_lock(&set->lk);
         e->used = false;
-        o2n_spin_unlock(&g_fb_lk);
+        o2n_spin_unlock(&set->lk);
     }
     return 0;
 }
 
 void o2n_vpx_fb_unuse(O2nVpxFbSet *s)
 {
-    o2n_spin_lock(&g_fb_lk);
+    o2n_spin_lock(&s->lk);
     for (int i = 0; i < O2N_VPX_FB_MAX; i++) {
         s->fb[i].used = false;
     }
-    o2n_spin_unlock(&g_fb_lk);
+    o2n_spin_unlock(&s->lk);
 }
 
 void o2n_vpx_fb_free_all(O2nVpxFbSet *s)
 {
-    o2n_spin_lock(&g_fb_lk);
+    uint8_t *mem[O2N_VPX_FB_MAX];
+    o2n_spin_lock(&s->lk);
     for (int i = 0; i < O2N_VPX_FB_MAX; i++) {
-        o2n_vpx_free(s->fb[i].p);
+        mem[i] = s->fb[i].p;
         s->fb[i] = (O2nVpxFb){0};
     }
     s->bytes = 0;
-    o2n_spin_unlock(&g_fb_lk);
+    o2n_spin_unlock(&s->lk);
+    for (int i = 0; i < O2N_VPX_FB_MAX; i++) {
+        o2n_vpx_free(mem[i]);
+    }
 }
 
 uint32_t o2n_vpx_fb_count(const O2nVpxFbSet *s)
@@ -482,7 +495,8 @@ static void open_avc(O2nMovieDec *d, uint32_t k)
     }
 }
 
-static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *format)
+static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *format,
+                      bool *retry, uint32_t epoch)
 {
     if (!g_avc[k]) {
         open_avc(d, k);
@@ -493,18 +507,35 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
     O2nAvc *a = g_avc[k];
     uint64_t t0 = now_ns();
     g_speed_packet = g_speed[k].level;
-    if (pk->in != -2) {
+    O2nAvcPicture pic;
+    int got = 0;
+    /* Some FFmpeg versions accept NULL while an output is waiting; drain it
+       first so switching to EOF cannot discard an already buffered packet. */
+    if (pk->in != -2 && !pk->size && (pk->flags & O2N_MV_FLAG_EOS)) {
+        got = o2n_avc_receive(a, &pic);
+        if (got < 0) {
+            return got;
+        }
+        *retry = got > 0;
+    }
+    if (pk->in != -2 && !*retry) {
         if (!pk->size && !(pk->flags & O2N_MV_FLAG_EOS)) {
             return 0;
         }
         const uint8_t *src = pk->size ? d->in[pk->in] + pk->off : NULL;
         int rc = o2n_avc_send(a, src, pk->size, pk->pts);
-        if (rc < 0) {
+        if (rc == AVERROR(EAGAIN)) {
+            *retry = true;
+        } else if (rc < 0) {
             return rc;
         }
     }
-    O2nAvcPicture pic;
-    int got = o2n_avc_receive(a, &pic);
+    if (!got) {
+        got = o2n_avc_receive(a, &pic);
+    }
+    if (*retry && got == 0) {
+        return AVERROR(EAGAIN); /* The codec must make progress after send EAGAIN. */
+    }
     uint64_t t1 = now_ns();
     d->dec_n++;
     d->dec_ns += t1 - t0;
@@ -557,6 +588,11 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
     *format = first_format;
     if (first_format) {
         o2n_spin_lock(&d->lk);
+        if (epoch != d->epoch || !(epoch & 1)) {
+            o2n_spin_unlock(&d->lk);
+            *format = false;
+            return 0;
+        }
         d->w = out_w;
         d->h = out_h;
         d->fmt_sent = true;
@@ -595,10 +631,11 @@ static bool pump_one(O2nMovieDec *d, uint32_t k)
         }
         return false;
     }
-    bool format = false;
+    bool format = false, retry = false;
     bool avc = d->type == MV_TYPE_H264;
+    O2nMvPacket original = pk;
     int64_t eos_pts = pk.pts;
-    int got = avc ? decode_avc(d, k, &pk, s, &format)
+    int got = avc ? decode_avc(d, k, &pk, s, &format, &retry, epoch)
                   : pk.size > 0 && decode(d, k, d->in[pk.in] + pk.off, pk.size, s, w, h);
     if (got < 0 && !__atomic_exchange_n(&d->avc_error, O2N_MV_BAD_ARG, __ATOMIC_ACQ_REL)) {
         O2N_ERR("movie: decoder %u: H.264 error %d, packet %d bytes", k, got, pk.size);
@@ -608,12 +645,19 @@ static bool pump_one(O2nMovieDec *d, uint32_t k)
     /* EOS closes the input queue, so the consumed slot can be reused to
        send NULL once (-1), then receive delayed pictures (-2) under the
        normal output backpressure. Only the empty final output gets EOS. */
-    if (avc && (pk.flags & O2N_MV_FLAG_EOS) && got >= 0 && (pk.size || got)) {
+    bool requeued = retry && got > 0 && o2n_movie_retry(d, epoch, &original);
+    if (requeued) {
+        pk.in = -2; /* The original input remains owned by the pending packet. */
+        pk.flags &= ~O2N_MV_FLAG_EOS;
+    } else if (avc && (pk.flags & O2N_MV_FLAG_EOS) && got >= 0 && (pk.size || got)) {
         d->c.pend[d->c.npend++] = (O2nMvPacket){
             .in = pk.size ? -1 : -2, .flags = O2N_MV_FLAG_EOS, .pts = eos_pts};
         pk.flags &= ~O2N_MV_FLAG_EOS;
     }
     uint32_t ev = o2n_mv_done(&d->c, &pk, s, got > 0);
+    if (requeued) {
+        ev &= ~(1u << O2N_MV_EV_INPUT);
+    }
     o2n_spin_unlock(&d->lk);
     uint64_t now = o2n_movie_now();
     if (format && got > 0) {
@@ -634,6 +678,10 @@ static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
         o2n_movie_speed_reset(&g_speed[k]);
         if (req == MV_REQ_FLUSH) {
             o2n_avc_flush(g_avc[k]);
+            /* events_mute drained the notifier and cancelled queued events. */
+            o2n_spin_lock(&d->lk);
+            d->fmt_sent = d->fmt_delivered;
+            o2n_spin_unlock(&d->lk);
         } else {
             o2n_avc_close(&g_avc[k]);
             if (d->avc_config) {
@@ -642,7 +690,7 @@ static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
                 d->avc_size = 0;
             }
             o2n_spin_lock(&d->lk);
-            d->fmt_sent = false;
+            d->fmt_sent = d->fmt_delivered = false;
             d->w = d->h = 0;
             d->cfg_w = d->cfg_h = 0;
             o2n_spin_unlock(&d->lk);

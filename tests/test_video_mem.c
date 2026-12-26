@@ -6,7 +6,7 @@
 #include "o2n/slab.h"
 #include "o2n/video_mem.h"
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(O2N_TEST_VIDEO_RETRY)
 #include "o2n/reclaim.h"
 #endif
 
@@ -23,7 +23,7 @@ static bool g_fail_map, g_fail_unmap;
 static bool g_alloc_during_unmap;
 static void *g_concurrent_alloc;
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(O2N_TEST_VIDEO_RETRY)
 O2nCommit g_o2n_commit;
 static unsigned g_map_calls, g_oom_maps, g_reserve_calls, g_wait_calls;
 static uint32_t g_oom_rc;
@@ -76,7 +76,7 @@ static void set_mapping(uint64_t addr, uint64_t size, bool mapped)
 
 uint32_t o2n_commit_svc_map(uint64_t addr, uint64_t size)
 {
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(O2N_TEST_VIDEO_RETRY)
     g_map_calls++;
     if (g_oom_maps) {
         g_oom_maps--;
@@ -167,7 +167,7 @@ static void failures(void)
     assert(o2n_video_mem_free(next) && g_bytes == 2 * PAGE);
 }
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(O2N_TEST_VIDEO_RETRY)
 static void oom_retries(void)
 {
     g_map_calls = g_reserve_calls = g_wait_calls = 0;
@@ -204,7 +204,7 @@ int main(void)
     assert(!o2n_video_mem_alloc(PAGE));
     assert(o2n_video_mem_init((uintptr_t)g_video_backing));
     arena_tail();
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(O2N_TEST_VIDEO_RETRY)
     oom_retries();
 #endif
     failures();

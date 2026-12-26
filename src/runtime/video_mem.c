@@ -4,7 +4,7 @@
 #include "o2n/log.h"
 #include "o2n/slab.h"
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(O2N_TEST_VIDEO_RETRY)
 #include "o2n/reclaim.h"
 #endif
 
@@ -32,7 +32,7 @@ void *o2n_video_mem_alloc(size_t size)
     }
     size_t mapped = o2n_slab_size(&g_video, p);
     uint32_t rc = o2n_commit_svc_map((uintptr_t)p, mapped);
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(O2N_TEST_VIDEO_RETRY)
     /* The slab run stays reserved across retries. Like gate.c's map_wait,
        release reserve first, then ask the supervisor if more is needed. */
     for (unsigned t = 0; t < 16 && o2n_commit_rc_waits(rc); t++) {

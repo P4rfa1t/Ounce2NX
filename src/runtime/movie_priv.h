@@ -24,7 +24,6 @@
 #define MV_MAX_DEC 4
 /* An input buffer: a VP9 1080p packet is far smaller (nxnative's bound). */
 #define MV_INCAP (4u << 20)
-#define MV_INCAP_H264 (1u << 20)
 
 #define MV_TYPE_H264 1
 #define MV_TYPE_VP8 2
@@ -52,7 +51,7 @@ typedef struct {
     void *ev[4]; /* the entries that were events at registration */
     int32_t w, h; /* output size, fixed by the first picture (lk) */
     int32_t cfg_w, cfg_h; /* H.264 Configure target, retained across Flush (lk) */
-    bool fmt_sent; /* (lk) */
+    bool fmt_sent, fmt_delivered; /* (lk) */
     uint8_t *avc_config; /* copy owned by the decoder until Close */
     size_t avc_size;
     uint32_t avc_error;
@@ -76,6 +75,20 @@ typedef struct {
     uint32_t ncall[20];
     uint32_t once; /* errors logged once (bits) */
 } O2nMovieDec;
+
+/* Requeue a blocked access unit before later input, retaining its input slot. */
+static inline bool o2n_movie_retry(O2nMovieDec *d, uint32_t epoch, const O2nMvPacket *p)
+{
+    if (epoch != d->epoch || !(epoch & 1) || d->c.npend >= O2N_MV_NIN) {
+        return false;
+    }
+    for (int i = d->c.npend; i > 0; i--) {
+        d->c.pend[i] = d->c.pend[i - 1];
+    }
+    d->c.pend[0] = *p;
+    d->c.npend++;
+    return true;
+}
 
 typedef struct {
     O2nMovieSdk sdk;

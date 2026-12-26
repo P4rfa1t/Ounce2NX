@@ -45,7 +45,7 @@ PRE = r"""
 #define o2n_spin_unlock pthread_mutex_unlock
 #define o2n_movie_now() 100u
 typedef int32_t s32;
-typedef struct { unsigned key, epoch; pthread_mutex_t lk; O2nMvCore c; } O2nMovieDec;
+typedef struct { unsigned key, epoch; bool fmt_delivered; pthread_mutex_t lk; O2nMvCore c; } O2nMovieDec;
 static struct { O2nMovieDec dec[2]; } g_o2n_movie;
 static pthread_mutex_t g_dq_lk = PTHREAD_MUTEX_INITIALIZER;
 static O2nMvDefer g_dq;
