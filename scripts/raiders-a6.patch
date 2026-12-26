@@ -1,0 +1,1748 @@
+--- a/include/o2n/commit.h
++++ b/include/o2n/commit.h
+@@ -214,6 +214,10 @@
+    process's physical memory limit) and OutOfMemory (the memory manager).
+    Only these are worth waiting for a reclaim pass; any other result (a bad
+    range, the system resource) is not cured by one. */
++#define O2N_COMMIT_RESERVE (16ull << 20)
++bool o2n_commit_admits(uint64_t size);
++uint32_t o2n_commit_map_admitted(uint64_t addr, uint64_t size);
++
+ #define O2N_COMMIT_RC_LIMIT 0x10801u
+ #define O2N_COMMIT_RC_NOMEM 0xd001u
+ static inline bool o2n_commit_rc_waits(uint32_t rc)
+--- a/include/o2n/hush.h
++++ b/include/o2n/hush.h
+@@ -14,19 +14,19 @@
+  * threads, spins from the map to the last word filled (tens of microseconds),
+  * and the thread that fills goes above those of its own core.
+  *
+- * Bounded both ways: who asks waits O2N_HUSH_ASK_US at most for the helpers,
+- * and a helper gives its core back after O2N_HUSH_HOLD_US, whatever happens.
+- * No lock of the runtime may be taken between the two calls. */
++ * Helpers can give up before publication starts. Once armed they hold
++ * through the map, fill and cache writeback, or end the process at the
++ * emergency deadline to avoid exposing incomplete pages.
++ */
+ #define O2N_HUSH_ASK_US 150u
+ #define O2N_HUSH_HOLD_US 500u
+
+ bool o2n_hush_start(void);
+-void o2n_hush(void);      /* any thread, the exception entry too; not nested */
+-bool o2n_hush_held(void); /* between the two: every other core still waits */
++bool o2n_hush(void);      /* any thread, the exception entry too; not nested */
++bool o2n_hush_arm(void);  /* all cores held and publication armed */
+ void o2n_unhush(void);
+
+ /* Off and on again while the game does not run (the self-test's control). */
+-void o2n_hush_enable(bool on);
+
+ typedef struct {
+     uint64_t n, missed, again; /* times, those not all cores waited, tries made again */
+--- a/include/o2n/ownpack.h
++++ b/include/o2n/ownpack.h
+@@ -39,6 +39,7 @@
+ #define O2N_OWN_PAGE 0x1000u
+ /* map_wait: not now, the fault comes again (never a kernel result). */
+ #define O2N_OWN_RC_LATER 2u
++#define O2N_OWN_RC_DECODE 0xdead0010u
+ #define O2N_OWN_LEAF_SHIFT 10 /* chunks a leaf covers: 64 MiB */
+ #define O2N_OWN_LEAF (1u << O2N_OWN_LEAF_SHIFT)
+ /* A copy (its 2-byte size and the LZ4) takes at most three quarters of the
+@@ -48,8 +49,10 @@
+ typedef struct {
+     uint32_t (*map)(uint64_t addr, uint64_t size);   /* svcMapPhysicalMemory */
+     uint32_t (*unmap)(uint64_t addr, uint64_t size); /* svcUnmapPhysicalMemory */
+-    /* map for the exception entry: waits for memory when there is none. */
+-    uint32_t (*map_wait)(uint64_t addr, uint64_t size);
++    /* Raw map for fault recovery; only that path may consume the reserve. */
++    uint32_t (*fault_map)(uint64_t addr, uint64_t size);
++    uint32_t (*fault_retry)(uint32_t rc, uint32_t *visit);
++    void (*fatal)(const char *operation, uint64_t addr, uint32_t rc);
+     uint32_t (*protect)(uint64_t addr, uint64_t size, bool writable);
+     bool (*plain)(uint64_t addr, uint64_t size);
+     int (*copy)(void *dst, const void *src, size_t n); /* a safe read: 0, or -1 */
+@@ -67,11 +70,9 @@
+        dst; waits for the card. NULL: none goes there. */
+     bool (*load)(uint32_t word, uint8_t *dst);
+     void (*drop)(uint32_t word);         /* any thread */
+-    /* No other thread runs from hush to unhush (o2n/hush.h); held: that is still
+-       so. All NULL: a chunk other threads may use comes back with a moment in
+-       which each of its pages reads zero. */
+-    void (*hush)(void);
+-    bool (*held)(void);
++    /* Arm a hold before the page becomes visible, or leave it unmapped. */
++    bool (*hush)(void);
++    bool (*arm_hold)(void);
+     void (*unhush)(void);
+ } O2nOwnOps;
+
+@@ -101,9 +102,9 @@
+     uint64_t back;     /* brought back for the GPU, a texture or the runtime */
+     uint64_t touched;  /* brought back because a CPU thread touched them */
+     uint64_t dropped;  /* copies nobody needed any more */
+-    uint64_t bad;      /* copies that did not decode (their chunk reads zero) */
++    uint64_t bad;      /* copies that did not decode; source retained */
+     uint64_t back_fail; /* maps that failed for want of memory */
+-    uint64_t apart;     /* came back a page at a time, for want of memory */
++    uint64_t apart;     /* restores deferred because cores were not held */
+ } O2nOwnPack;
+
+ typedef enum {
+--- a/include/o2n/zram.h
++++ b/include/o2n/zram.h
+@@ -196,6 +196,7 @@
+ /* Service thread: waits while a chunk [addr, addr + size) touches moves. */
+ void o2n_zown_settle(uint64_t addr, uint64_t size);
+ void o2n_zown_log_status(bool final);
++void o2n_zown_log_fault(uint64_t addr);
+ /* o2n-local: compressed copies nobody asks for go on to a file of mib MiB in the
+    game's folder dir (o2n/cardstore.h, zram_card_mib; 0: none). Launcher thread,
+    after o2n_zown_start; its own self-test decides whether it stays on. */
+--- a/src/common/ownpack.c
++++ b/src/common/ownpack.c
+@@ -7,6 +7,7 @@
+
+ #include "o2n/codec.h"
+ #include "o2n/cardstore.h"
++#include "o2n/commit.h"
+
+ static void count(uint64_t *c)
+ {
+@@ -31,8 +32,8 @@
+     return p->g->base + (idx << O2N_GB_SHIFT);
+ }
+
+-/* The copy at word w decoded into dst; an undecodable one reads zero. */
+-static void decode(O2nOwnPack *p, uint32_t w, uint8_t *dst)
++/* Decode into private scratch before making the destination visible. */
++static bool decode(O2nOwnPack *p, uint32_t w, uint8_t *dst)
+ {
+     bool ok;
+     if (o2n_card_word(w)) {
+@@ -40,12 +41,13 @@
+     } else {
+         const uint8_t *z = p->ops->at(w);
+         size_t n = (size_t)z[0] | (size_t)z[1] << 8;
+-        ok = o2n_lz4_decompress(z + 2, n, dst, O2N_GB_CHUNK) == (long)O2N_GB_CHUNK;
++        ok = n && n <= O2N_OWN_CAP &&
++             o2n_lz4_decompress(z + 2, n, dst, O2N_GB_CHUNK) == (long)O2N_GB_CHUNK;
+     }
+     if (!ok) {
+-        memset(dst, 0, O2N_GB_CHUNK);
+         count(&p->bad);
+     }
++    return ok;
+ }
+
+ static bool all_zero(const uint8_t *b)
+@@ -110,7 +112,10 @@
+         }
+     }
+     if (r != O2N_OWN_PACKED) {
+-        o->protect(at, size, true);
++        uint32_t rc = o->protect(at, size, true);
++        if (rc) {
++            o->fatal("ownpack permission rollback", at, rc);
++        }
+         __atomic_store_n(w, 0, __ATOMIC_RELEASE);
+         return r;
+     }
+@@ -154,59 +159,35 @@
+     __atomic_store_n(w, 0, __ATOMIC_RELEASE);
+ }
+
+-/* A page that is mapped, from its copy. What another thread wrote to it stays:
+-   only zero words are filled. alone: no other thread runs. */
+-static void fill_page(uint64_t at, const uint8_t *s, bool alone)
+-{
+-    uint64_t *d = (uint64_t *)(uintptr_t)at;
+-    const uint64_t *v = (const uint64_t *)(const void *)s;
+-    if (alone) {
+-        for (size_t i = 0; i < O2N_OWN_PAGE / 8; i++) {
+-            d[i] = d[i] ? d[i] : v[i];
+-        }
+-        return;
+-    }
+-    for (size_t i = 0; i < O2N_OWN_PAGE / 8; i++) {
+-        uint64_t zero = 0;
+-        if (v[i]) {
+-            __atomic_compare_exchange_n(&d[i], &zero, v[i], false, __ATOMIC_RELAXED,
+-                                        __ATOMIC_RELAXED);
+-        }
+-    }
+-}
+-
+-/* The chunk from its decoded copy s, while other threads may use it. A page
+-   reads zero from its map on, and a thread that read it before it was filled
+-   would go on with zeros: no other thread runs meanwhile (o2n/hush.h). Without
+-   the memory for the whole chunk, a page at a time, with map's waits for
+-   memory and without that. 0, or the map's result: the pages before that one
+-   are there, and the next try finds them so. */
+-static uint32_t fill(O2nOwnPack *p, uint64_t at, const uint8_t *s,
+-                     uint32_t (*map)(uint64_t addr, uint64_t size))
++/* The kernel maps the whole chunk in one operation. Wait for reclaim with
++   the cores released; a failed attempt never publishes a partial chunk. */
++static uint32_t fill(O2nOwnPack *p, uint64_t at, const uint8_t *s, bool fault)
+ {
+     const O2nOwnOps *o = p->ops;
+-    if (o->hush) {
+-        o->hush();
+-        const uint32_t rc = o->map(at, O2N_GB_CHUNK);
+-        for (uint64_t off = 0; !rc && off < O2N_GB_CHUNK; off += O2N_OWN_PAGE) {
+-            fill_page(at + off, s + off, o->held());
++    uint32_t visit = 0;
++    for (;;) {
++        bool locked = o->hush();
++        if (!locked || !o->arm_hold()) {
++            if (locked) {
++                o->unhush();
++            }
++            count(&p->apart);
++            return fault ? O2N_OWN_RC_LATER : O2N_COMMIT_RC_LIMIT;
++        }
++        uint32_t rc = fault ? o->fault_map(at, O2N_GB_CHUNK) : o->map(at, O2N_GB_CHUNK);
++        if (!rc) {
++            memcpy((void *)(uintptr_t)at, s, O2N_GB_CHUNK);
++            o->flush(at, O2N_GB_CHUNK);
+         }
+         o->unhush();
+-        if (!rc) {
+-            o->flush(at, O2N_GB_CHUNK);
+-            return 0;
+-        }
+-        count(&p->apart);
+-    }
+-    for (uint64_t off = 0; off < O2N_GB_CHUNK; off += O2N_OWN_PAGE) {
+-        uint32_t rc = map(at + off, O2N_OWN_PAGE);
++        if (!fault || !o2n_commit_rc_waits(rc)) {
++            return rc;
++        }
++        rc = o->fault_retry(rc, &visit);
+         if (rc) {
+             return rc;
+         }
+-        fill_page(at + off, s + off, false);
+-        o->flush(at + off, O2N_OWN_PAGE);
+-    }
+-    return 0;
++    }
+ }
+
+ bool o2n_own_is_loose(const O2nOwnPack *p, uint64_t idx)
+@@ -253,8 +234,8 @@
+     while (__atomic_exchange_n(&p->sh_lock, 1, __ATOMIC_ACQUIRE)) {
+         p->ops->wait();
+     }
+-    decode(p, r, p->sh);
+-    uint32_t rc = fill(p, chunk_at(p, idx), p->sh, p->ops->map);
++    uint32_t rc = decode(p, r, p->sh) ? fill(p, chunk_at(p, idx), p->sh, false)
++                                         : O2N_OWN_RC_DECODE;
+     __atomic_store_n(&p->sh_lock, 0, __ATOMIC_RELEASE);
+     if (rc) {
+         count(&p->back_fail);
+@@ -267,25 +248,7 @@
+
+ uint32_t o2n_own_unpack(O2nOwnPack *p, uint64_t idx)
+ {
+-    if (p->sh && o2n_own_is_loose(p, idx)) {
+-        return o2n_own_unpack_shared(p, idx);
+-    }
+-    uint32_t *w = o2n_own_ref(p, idx);
+-    uint32_t r = w ? take(p, w) : 0;
+-    if (!r) {
+-        return 0;
+-    }
+-    const uint64_t at = chunk_at(p, idx);
+-    uint32_t rc = p->ops->map(at, O2N_GB_CHUNK);
+-    if (rc) {
+-        count(&p->back_fail);
+-        __atomic_store_n(w, r, __ATOMIC_RELEASE);
+-        return rc;
+-    }
+-    decode(p, r, (uint8_t *)(uintptr_t)at);
+-    p->ops->flush(at, O2N_GB_CHUNK); /* the GPU reads memory, not the CPU's cache */
+-    done(p, idx, w, r, &p->back);
+-    return 0;
++    return o2n_own_unpack_shared(p, idx);
+ }
+
+ uint32_t o2n_own_fault(O2nOwnPack *p, uint64_t idx)
+@@ -300,8 +263,8 @@
+                                      __ATOMIC_ACQUIRE)) {
+         return 2;
+     }
+-    decode(p, r, p->ent);
+-    uint32_t rc = fill(p, chunk_at(p, idx), p->ent, p->ops->map_wait);
++    uint32_t rc = decode(p, r, p->ent) ? fill(p, chunk_at(p, idx), p->ent, true)
++                                          : O2N_OWN_RC_DECODE;
+     if (rc) {
+         if (rc != O2N_OWN_RC_LATER) {
+             count(&p->back_fail);
+--- a/src/runtime/boot.c
++++ b/src/runtime/boot.c
+@@ -1094,32 +1094,74 @@
+     }
+ }
+
+-static void stall_probe_main(void *arg)
++enum { WD_REPORT_GPU = 1, WD_REPORT_STALL = 2, WD_REPORT_HEARTBEAT = 4 };
++static uint32_t g_wd_report;
++static Thread g_wd_report_thread;
++static bool g_wd_report_up;
++
++static void wd_report_main(void *arg)
+ {
+     (void)arg;
+-    o2n_nvn_stall_probe();
+-    o2n_logfile_pump();
++    if (g_o2n_gfx.diagnostics) {
++        hb_open();
++    }
++    for (;;) {
++        const uint32_t work = __atomic_exchange_n(&g_wd_report, 0, __ATOMIC_ACQ_REL);
++        if (!work) {
++            svcWaitForAddress(&g_wd_report, ArbitrationType_WaitIfEqual, 0, -1);
++            continue;
++        }
++        if ((work & WD_REPORT_HEARTBEAT) && g_hb_fd >= 0) {
++            char gq[384];
++            u64 used = 0, total = 0;
++            svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
++            svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
++            o2n_nvn_gpu_brief(gq, sizeof(gq));
++            hb_line("%lu ms: round %lu, frame %u (%s; reclaim: %s), %lu MiB free; %s",
++                    (unsigned long)(armTicksToNs(armGetSystemTick()) / 1000000),
++                    (unsigned long)__atomic_load_n(&g_sup_rounds, __ATOMIC_RELAXED),
++                    __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED), g_o2n_step,
++                    g_o2n_reclaim_step, (unsigned long)((total > used ? total - used : 0) >> 20), gq);
++        }
++        if (work & WD_REPORT_STALL) {
++            char sup[112] = "", gfx[112] = "";
++            wd_chain("the supervisor", envGetMainThreadHandle(), sup, sizeof(sup));
++            Handle sv = o2n_gfx_service_handle();
++            if (sv) {
++                wd_chain("the graphics service thread", sv, gfx, sizeof(gfx));
++            }
++            hb_line("stuck: supervisor %s; graphics service thread %s", sup, gfx);
++            o2n_nvn_hang_report();
++            o2n_logfile_pump();
++        }
++        if (work & WD_REPORT_GPU) {
++            o2n_nvn_stall_probe();
++            o2n_logfile_pump();
++        }
++    }
++}
++
++static void wd_request(uint32_t work)
++{
++    if (g_wd_report_up && work) {
++        __atomic_fetch_or(&g_wd_report, work, __ATOMIC_RELEASE);
++        svcSignalToAddress(&g_wd_report, SignalType_Signal, 0, 1);
++    }
+ }
+
+ static void run_wd_main(void *arg)
+ {
+     (void)arg;
+-    bool diag = g_o2n_gfx.diagnostics;
+-    if (diag) {
+-        hb_open();
+-    }
+-    uint64_t seen = g_sup_rounds;
+-    uint32_t still = 0;   /* 500 ms ticks in a row without a supervisor round */
+-    uint32_t starved = 0; /* looks in a row of a background pass without CPU */
+-    uint32_t look = 0;
++    uint64_t seen = __atomic_load_n(&g_sup_rounds, __ATOMIC_RELAXED);
++    uint32_t frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
++    uint32_t still = 0, no_frame = 0;
++    uint32_t starved = 0, look = 0;
+     u64 sup_cpu = 0;
+-    bool told = false, probed = false;
+-    bool hang_told = false; /* o2n-local */
+-    uint32_t told_frame = 0;
++    bool told = false, hang_told = false;
+     for (;;) {
+         svcSleepThread(WD_LOOK_NS);
+         if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
+-            return; /* the supervisor is ending the run */
++            return;
+         }
+         /* A background reclaim pass puts the supervisor below every game
+            thread, where busy game threads can starve it for many seconds
+@@ -1148,102 +1190,35 @@
+         if (++look % WD_LOOKS_A_TICK) {
+             continue;
+         }
+-        uint64_t r = g_sup_rounds;
++        uint64_t r = __atomic_load_n(&g_sup_rounds, __ATOMIC_RELAXED);
++        uint32_t f = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
+         still = r == seen ? still + 1 : 0;
++        no_frame = f == frame ? no_frame + 1 : 0;
+         seen = r;
++        frame = f;
++        uint32_t gpu = o2n_nvn_gpu_stall_ticks();
++        const uint32_t cpu_stall = still < no_frame ? still : no_frame;
++        uint32_t report = g_o2n_gfx.diagnostics ? WD_REPORT_HEARTBEAT : 0;
+         if (!hang_told && __atomic_load_n(&g_o2n_hang_ask, __ATOMIC_ACQUIRE)) {
+-            /* o2n-local: a graphics call of the game timed out (gfx.c). */
+             hang_told = true;
+-            char at[112] = "";
+-            Handle st = o2n_gfx_service_handle();
+-            if (st) {
+-                wd_chain("the graphics service thread", st, at, sizeof(at));
+-            }
+-            o2n_logfile_pump();
+-            o2n_nvn_hang_report();
+-            o2n_logfile_pump();
+-        }
+-        if (!diag) {
+-            continue;
+-        }
+-        uint32_t gpu = o2n_nvn_gpu_stall_ticks();
+-        if (g_hb_fd >= 0) {
+-            char gq[384];
+-            u64 used = 0, total = 0;
+-            svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+-            svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+-            o2n_nvn_gpu_brief(gq, sizeof(gq));
+-            hb_line("%lu ms: round %lu (%s; reclaim: %s), frame %u, %lu MiB free; %s",
+-                    (unsigned long)(armTicksToNs(armGetSystemTick()) / 1000000), (unsigned long)r,
+-                    g_o2n_step, g_o2n_reclaim_step,
+-                    __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED),
+-                    (unsigned long)((total > used ? total - used : 0) >> 20), gq);
+-        }
+-        if (still < 10 && gpu < 10) {
++            report |= WD_REPORT_STALL;
++        }
++        if (gpu >= 30 || cpu_stall >= 30) {
++            O2N_ERR("watchdog: %s for 15 s; ending the game process",
++                    gpu >= 30 ? "the GPU passed no sent list" : "no supervisor round or frame");
++            svcExitProcess();
++        }
++        if (gpu < 10 && cpu_stall < 10) {
+             told = false;
+-            continue;
+-        }
+-        if (told) {
+-            /* A GPU that passed nothing for 15 s will not: the game process
+-               ends, so its channels close and the console may get back to
+-               the HOME menu without a forced reboot. The same for a
+-               supervisor that ended no round for 15 s with no frame
+-               presented since: nothing it does (stall reports, memory for
+-               the game) runs any more. */
+-            bool frozen = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED) == told_frame;
+-            if (gpu >= 30 || (still >= 30 && frozen)) {
+-                const char *who = gpu >= 30 ? "the GPU passed no sent list"
+-                                            : "the supervisor ended no round";
+-                char ch[96];
+-                o2n_nvn_channel_brief(ch, sizeof(ch));
+-                hb_line("stuck for 15 s (%s): channels %s; ending the game process", who, ch);
+-                O2N_ERR("watchdog: %s for 15 s (channels: %s); ending the game process", who,
+-                        ch);
+-                o2n_logfile_pump();
+-                svcSleepThread(1000000000LL);
+-                svcExitProcess();
+-            }
+-            continue;
+-        }
+-        told = true;
+-        told_frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
+-        hb_line("stuck: no supervisor round for %u ms (step: %s; reclaim: %s), no GPU progress "
+-                "for %u ms",
+-                still * 500, g_o2n_step, g_o2n_reclaim_step, gpu * 500);
+-        O2N_ERR("watchdog: the supervisor ended no round for %u ms (step: %s); the GPU passed no "
+-                "sent list for %u ms",
+-                still * 500, g_o2n_step, gpu * 500);
+-        char sup[112] = "", svc[112] = "";
+-        wd_chain("the supervisor (the launcher's main thread)", envGetMainThreadHandle(), sup,
+-                 sizeof(sup));
+-        Handle sv = o2n_gfx_service_handle();
+-        if (sv) {
+-            wd_chain("the graphics service thread", sv, svc, sizeof(svc));
+-        }
+-        hb_line("stuck: supervisor %s; graphics service thread %s", sup, svc);
+-        char ch[96];
+-        o2n_nvn_channel_brief(ch, sizeof(ch));
+-        hb_line("stuck: GPU channel errors (1 page fault, 2 method error, 4 timeout; notification "
+-                "8 idle timeout, 31 MMU fault, 32 PBDMA error): %s",
+-                ch);
+-        o2n_nvn_hang_report();
+-        o2n_logfile_pump();
+-        if (gpu >= 10 && !probed) {
+-            /* On a thread of its own: a deko3d error there must not stop
+-               this one, which ends the game after 15 s. */
+-            static Thread probe;
+-            s32 prio = SUPERVISOR_PRIORITY;
+-            probed = true;
+-            svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+-            Result rc = threadCreate(&probe, stall_probe_main, NULL, NULL, 0x8000, prio, -2);
+-            if (R_SUCCEEDED(rc)) {
+-                svcSetThreadCoreMask(probe.handle, -3, 0x7); /* any core, as this thread */
+-                rc = threadStart(&probe);
+-            }
+-            if (R_FAILED(rc)) {
+-                O2N_ERR("watchdog: the stall probe's thread did not start (0x%x)", rc);
+-            }
+-        }
++        } else if (!told) {
++            told = true;
++            O2N_ERR("watchdog: no supervisor round for %u ms; no GPU progress for %u ms",
++                    still * 500, gpu * 500);
++            if (g_o2n_gfx.diagnostics) {
++                report |= WD_REPORT_STALL | (gpu >= 10 ? WD_REPORT_GPU : 0);
++            }
++        }
++        wd_request(report);
+     }
+ }
+
+@@ -1260,8 +1235,23 @@
+         O2N_ERR("watchdog: not started (0x%x)", rc);
+         return;
+     }
++    Result drc = threadCreate(&g_wd_report_thread, wd_report_main, NULL, NULL, 0x8000,
++                              SUPERVISOR_PRIORITY, -2);
++    if (R_SUCCEEDED(drc)) {
++        drc = threadStart(&g_wd_report_thread);
++        if (R_SUCCEEDED(drc)) {
++            g_wd_report_up = true;
++        } else {
++            threadClose(&g_wd_report_thread);
++        }
++    }
+     Result mrc = svcSetThreadCoreMask(g_run_wd.handle, -3, 0x7); /* any core; ideal kept */
+-    threadStart(&g_run_wd);
++    rc = threadStart(&g_run_wd);
++    if (R_FAILED(rc)) {
++        O2N_ERR("watchdog: start failed (0x%x)", rc);
++        threadClose(&g_run_wd);
++        return;
++    }
+     o2n_gate_note_own_thread("watchdog", g_run_wd.handle);
+     O2N_INFO("watchdog: started at priority %d, core mask 0x7 (0x%x); %s", prio, mrc,
+              g_o2n_gfx.diagnostics ? "heartbeat.txt every 500 ms" : "no heartbeat.txt");
+@@ -1384,7 +1374,7 @@
+                                   (s64)left);
+             }
+         }
+-        g_sup_rounds++;
++        __atomic_add_fetch(&g_sup_rounds, 1, __ATOMIC_RELAXED);
+         g_o2n_step = "memory reclaim";
+         if (o2n_reclaim_tick() &&
+             armTicksToNs(armGetSystemTick() - rested) < SUPERVISE_REST_NS) {
+--- a/src/runtime/commit_boot.c
++++ b/src/runtime/commit_boot.c
+@@ -79,9 +79,31 @@
+     return o2n_commit_map_owned(&g_o2n_commit, g, size, o2n_heap_map);
+ }
+
++bool o2n_commit_admits(uint64_t size)
++{
++    if (!size) {
++        return true;
++    }
++    u64 used = 0, total = 0;
++    return R_SUCCEEDED(svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
++           R_SUCCEEDED(svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) &&
++           used <= total && total - used >= O2N_COMMIT_RESERVE &&
++           size <= total - used - O2N_COMMIT_RESERVE;
++}
++
++uint32_t o2n_commit_map_admitted(uint64_t addr, uint64_t size)
++{
++    return o2n_commit_admits(size) ? o2n_commit_svc_map(addr, size) : O2N_COMMIT_RC_LIMIT;
++}
++
++static uint32_t heap_map_admitted(uint64_t addr, uint64_t size)
++{
++    return o2n_commit_admits(size) ? o2n_heap_map_owned(addr, size) : O2N_COMMIT_RC_LIMIT;
++}
++
+ static uint32_t svc_map_owned(uint64_t addr, uint64_t size)
+ {
+-    return o2n_commit_map_owned(&g_o2n_commit, addr, size, o2n_commit_svc_map);
++    return o2n_commit_map_owned(&g_o2n_commit, addr, size, o2n_commit_map_admitted);
+ }
+
+ static uint64_t info(uint32_t id)
+@@ -451,7 +473,7 @@
+     size_t words = o2n_commit_bitmap_words(cap, chunk_shift);
+     uint64_t *bitmap = (uint64_t *)calloc(words, sizeof(uint64_t));
+     if (!bitmap || !o2n_commit_init(&g_o2n_commit, base, cap, chunk_shift, bitmap,
+-                                    aliased ? o2n_heap_map_owned : svc_map_owned)) {
++                                    aliased ? heap_map_admitted : svc_map_owned)) {
+         O2N_ERR("lazy memory: set-up failed (bitmap of %zu words)", words);
+         free(bitmap);
+         if (aliased) {
+--- a/src/runtime/crash.c
++++ b/src/runtime/crash.c
+@@ -179,6 +179,20 @@
+     O2N_ERR("crash #%u on thread %lu: %s (desc 0x%x, esr 0x%x) at %s, lr %s, far 0x%lx", n,
+             (unsigned long)tid, ec_name(ec), ctx->error_desc, ctx->esr, pc, lr,
+             (unsigned long)ctx->far.x);
++    if (ec == 0x24) {
++        MemoryInfo m = {0};
++        u32 page = 0;
++        Result rc = svcQueryMemory(&m, &page, ctx->far.x);
++        u64 total = 0, used = 0;
++        Result trc = svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
++        Result urc = svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
++        O2N_ERR("fault page: %s, query 0x%x, range 0x%lx+0x%lx, type 0x%x, attr 0x%x, perm 0x%x, "
++                "page 0x%x, free %lu KiB (info 0x%x/0x%x)",
++                ctx->esr & 0x40 ? "write" : "read", rc, (unsigned long)m.addr,
++                (unsigned long)m.size, m.type, m.attr, m.perm, page,
++                (unsigned long)((total > used ? total - used : 0) >> 10), trc, urc);
++        o2n_zown_log_fault(ctx->far.x);
++    }
+     /* A fault in the lazy heap that the exception entry passed on. */
+     bool out_of_memory = false;
+     if (ec == 0x24 && (ctx->esr & 0x3c) == 0x04 && o2n_commit_inside(&g_o2n_commit, ctx->far.x)) {
+--- a/src/runtime/gate.c
++++ b/src/runtime/gate.c
+@@ -956,7 +956,7 @@
+    an IPC buffer: mapped again first, as lazy memory is, since the kernel
+    answers unmapped memory there with an error, not a fault. Raw SVCs and
+    atomics only. Returns the last map's result. */
+-static const O2nGbOps k_gate_gb_ops = {o2n_commit_svc_unmap, o2n_commit_svc_map,
++static const O2nGbOps k_gate_gb_ops = {o2n_commit_svc_unmap, o2n_commit_map_admitted,
+                                        o2n_safe_all_zero};
+ static uint32_t g_gb_fail_logged;
+
+@@ -1527,13 +1527,12 @@
+
+ static bool reference_fits(uint64_t bytes)
+ {
+-    const uint64_t total = raw_info(6), used = raw_info(7), reserve = 16ull << 20;
+-    return !bytes || (used < total && total - used >= reserve && bytes <= total - used - reserve);
++    return o2n_commit_admits(bytes);
+ }
+
+ static uint32_t reference_edge(uint64_t addr, uint64_t size)
+ {
+-    return reference_fits(size) ? o2n_commit_svc_map(addr, size) : O2N_COMMIT_RC_LIMIT;
++    return o2n_commit_map_admitted(addr, size);
+ }
+
+ static uint32_t phys_edge(uint64_t addr, uint64_t size)
+--- a/src/runtime/hush.c
++++ b/src/runtime/hush.c
+@@ -24,7 +24,11 @@
+ static Hand g_hand[CORES];
+ static _Alignas(64) uint32_t g_over; /* the last time that is over */
+ static _Alignas(64) uint32_t g_lock;
+-static uint32_t g_gen, g_cpu, g_on, g_use;
++/* The generation and publication state change atomically. An expired
++   helper from the previous round cannot cancel the current restore. */
++static uint64_t g_publish;
++enum { HOLD_OPEN, HOLD_ARMED, HOLD_EXPIRED };
++static uint32_t g_gen, g_cpu, g_on;
+ static int32_t g_prio; /* of the thread that asked, to be given back */
+ static uint64_t g_t0;
+ O2nHushStat g_o2n_hush_stat;
+@@ -47,6 +51,20 @@
+                armGetSystemTick() < end) {
+             __asm__ volatile("yield");
+         }
++        uint64_t open = (uint64_t)g << 32;
++        uint64_t armed = open | HOLD_ARMED;
++        if (!__atomic_compare_exchange_n(&g_publish, &open, (uint64_t)g << 32 | HOLD_EXPIRED,
++                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && open == armed) {
++            const uint64_t deadline = end + armNsToTicks(100000000ull);
++            while ((int32_t)(__atomic_load_n(&g_over, __ATOMIC_ACQUIRE) - g) < 0) {
++                if (armGetSystemTick() >= deadline) {
++                    /* The destination may already be mapped. Never resume
++                       game threads into it without a completed publication. */
++                    svcExitProcess();
++                }
++                __asm__ volatile("yield");
++            }
++        }
+         __atomic_store_n(&h->in, 0, __ATOMIC_SEQ_CST);
+     }
+ }
+@@ -68,14 +86,8 @@
+             return false; /* those that run wait for good */
+         }
+     }
+-    __atomic_store_n(&g_use, 1, __ATOMIC_RELEASE);
+     __atomic_store_n(&g_on, 1, __ATOMIC_RELEASE);
+     return true;
+-}
+-
+-void o2n_hush_enable(bool on)
+-{
+-    __atomic_store_n(&g_use, on, __ATOMIC_RELEASE);
+ }
+
+ static bool in_all(uint32_t cpu, uint32_t g)
+@@ -97,6 +109,7 @@
+     uint32_t g = g_gen + 1;
+     g += !g;
+     __atomic_store_n(&g_gen, g, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_publish, (uint64_t)g << 32, __ATOMIC_RELEASE);
+     for (uint32_t c = 0; c < CORES; c++) {
+         if (c != cpu) {
+             __atomic_store_n(&g_hand[c].go, g, __ATOMIC_SEQ_CST);
+@@ -113,22 +126,21 @@
+     return true;
+ }
+
+-void o2n_hush(void)
++bool o2n_hush(void)
+ {
+-    if (!__atomic_load_n(&g_on, __ATOMIC_ACQUIRE)) {
+-        return;
+-    }
+-    while (__atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) {
+-        svcSleepThread(20000);
++    if (!__atomic_load_n(&g_on, __ATOMIC_ACQUIRE) ||
++        __atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) {
++        return false;
+     }
+     g_cpu = CORES;
+-    if (!__atomic_load_n(&g_use, __ATOMIC_ACQUIRE)) {
+-        return;
+-    }
+     /* On this core no other thread of the game runs either: this one goes
+        above them. */
+-    if (R_FAILED(svcGetThreadPriority(&g_prio, CUR_THREAD_HANDLE)) || g_prio <= PRIO ||
+-        R_FAILED(svcSetThreadPriority(CUR_THREAD_HANDLE, PRIO))) {
++    if (R_FAILED(svcGetThreadPriority(&g_prio, CUR_THREAD_HANDLE)) ||
++        (g_prio > PRIO && R_FAILED(svcSetThreadPriority(CUR_THREAD_HANDLE, PRIO)))) {
++        __atomic_store_n(&g_lock, 0, __ATOMIC_RELEASE);
++        return false;
++    }
++    if (g_prio <= PRIO) {
+         g_prio = 0;
+     }
+     for (uint32_t n = 0;; n++) {
+@@ -141,7 +153,7 @@
+         }
+         if (all || n == 2) {
+             g_cpu = cpu;
+-            return;
++            return true;
+         }
+         __atomic_store_n(&g_over, g_gen, __ATOMIC_RELEASE);
+         g_o2n_hush_stat.again++;
+@@ -149,9 +161,17 @@
+     }
+ }
+
+-bool o2n_hush_held(void)
++static bool hush_held(void)
+ {
+     return g_cpu < CORES && svcGetCurrentProcessorNumber() == g_cpu && in_all(g_cpu, g_gen);
++}
++
++bool o2n_hush_arm(void)
++{
++    uint64_t open = (uint64_t)g_gen << 32;
++    return hush_held() &&
++           __atomic_compare_exchange_n(&g_publish, &open, open | HOLD_ARMED, false,
++                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+ }
+
+ void o2n_unhush(void)
+@@ -161,7 +181,7 @@
+     }
+     int32_t back = 0;
+     if (g_cpu < CORES) {
+-        const bool all = o2n_hush_held();
++        const bool all = hush_held();
+         __atomic_store_n(&g_over, g_gen, __ATOMIC_RELEASE);
+         const uint64_t ns = armTicksToNs(armGetSystemTick() - g_t0);
+         g_o2n_hush_stat.n++;
+--- a/src/runtime/nvn_cold.inc
++++ b/src/runtime/nvn_cold.inc
+@@ -136,7 +136,7 @@
+         }
+         const uint64_t a = side + O2N_COLD_TAILS_OFF + i * O2N_COLD_PAGE;
+         uint32_t t = 0;
+-        while ((*rc = o2n_commit_svc_map(a, O2N_COLD_PAGE)) && o2n_commit_rc_waits(*rc) &&
++        while ((*rc = o2n_commit_map_admitted(a, O2N_COLD_PAGE)) && o2n_commit_rc_waits(*rc) &&
+                t < tries) {
+             t += o2n_commit_oom_wait(&g_o2n_commit);
+         }
+@@ -232,7 +232,10 @@
+     uint32_t qs = 0;
+     for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+         DkQueue q = g_nvn.queues[i].q;
+-        if (q && !dkQueueIsInErrorState(q)) {
++        if (q && dkQueueIsInErrorState(q)) {
++            return false;
++        }
++        if (q) {
+             dkQueueSignalFence(q, &f[i], true);
+             queue_flush(q);
+             qs |= 1u << i;
+@@ -603,8 +606,13 @@
+         return;
+     }
+     if (u->hot) {
+-        const bool idle = submits_all() + 1 == g_cold.done;
+-        if (cold_queues_done() && !idle) {
++        const uint64_t sent = submits_all();
++        if (!o2n_nvn_mapping_idle()) {
++            o2n_nvn_mapping_stop("waiting for cold pool users", h->cold_gpu, k_fail);
++        }
++        if (sent + 1 != g_cold.done) {
++            g_cold.done = sent + 1;
++            svcSleepThread(COLD_JOBS_NS);
+             /* When a scene goes, its other pools come next: they need not wait
+                for the queues one by one. */
+             (void)cold_round(COLD_GONE_NS, COLD_GONE_PRESENTS, u);
+--- a/src/runtime/nvn_dk.c
++++ b/src/runtime/nvn_dk.c
+@@ -85,6 +85,7 @@
+    shader larger than that into a block of its own. Small blocks leave code
+    memory no shader needs to the game's pools. */
+ #define CODE_BLOCK (4u << 20)
++#define CODE_FIRST_BLOCK (512u << 10)
+ #define CODE_ARENAS 64
+ #define CODE_SHADER_MAX (64u << 20)
+ #define SUPPORT_SIZE 0x1000u
+@@ -376,7 +377,7 @@
+     if (sz > cap) {
+         return NULL;
+     }
+-    uint32_t rc = o2n_commit_svc_map(addr, sz);
++    uint32_t rc = o2n_commit_map_admitted(addr, sz);
+     if (rc) {
+         O2N_ERR("NVN: big-scratch memory: svcMapPhysicalMemory of %lu MiB failed (0x%x)",
+                 (unsigned long)(sz >> 20), rc);
+@@ -1282,7 +1283,7 @@
+         }
+         bool own = need > CODE_BLOCK;
+         uint32_t bs = own ? (need + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1)
+-                          : CODE_BLOCK;
++                          : !g_ncode && need <= CODE_FIRST_BLOCK ? CODE_FIRST_BLOCK : CODE_BLOCK;
+         DkMemBlockMaker mm;
+         dkMemBlockMakerDefaults(&mm, g_nvn.dev, bs);
+         mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
+@@ -1416,7 +1417,8 @@
+     uint64_t seq;   /* the order of requests, then of finished reads */
+     uint64_t asked; /* tick of the request */
+     uint8_t *buf;
+-    uint32_t size;
++    uint32_t size;     /* bytes held in RAM */
++    uint32_t original;
+     uint32_t state;
+ } PfEnt;
+
+@@ -1432,6 +1434,8 @@
+     /* Since the start, under lock. */
+     uint64_t asked, dropped, evicted, failed_reads, found, waited, wait_ticks, own;
+     uint64_t heap_skips; /* reads left out for the runtime heap's room (pf_heap_room) */
++    uint64_t compressed, saved, inflate_fail;
++    uint32_t raw_bytes;
+     uint64_t reads, queue_ticks, read_ticks; /* the thread's reads: request to start, the read */
+ } g_pf;
+
+@@ -1555,7 +1559,7 @@
+ /* Frees the oldest read entries (not keep) while more than PF_BYTES are kept. */
+ static void pf_evict_locked(const PfEnt *keep)
+ {
+-    while (g_pf.bytes > PF_BYTES) {
++    while (g_pf.raw_bytes > PF_BYTES) {
+         PfEnt *old = NULL;
+         for (uint32_t i = 0; i < PF_ENTS; i++) {
+             PfEnt *e = &g_pf.e[i];
+@@ -1569,6 +1573,7 @@
+         free(old->buf);
+         old->buf = NULL;
+         g_pf.bytes -= old->size;
++        g_pf.raw_bytes -= old->original;
+         old->state = PF_FREE;
+         g_pf.evicted++;
+     }
+@@ -1608,12 +1613,32 @@
+             static O2nInflate tables;
+             buf = g_pf.f[n] && !no_room ? entry_read(part, g_pf.f[n], ix, &tables) : NULL;
+         }
++        const uint32_t original = size;
++        if (buf && size >= 256 && size <= O2N_LZ4_MAX_IN) {
++            /* Raw entries over 64 KiB stay unchanged. Reuse the small LZ4
++               encoder already linked by the runtime, off the service thread. */
++            static uint8_t packed[O2N_LZ4_MAX_IN * 3 / 4];
++            static uint16_t table[1u << O2N_LZ4_HASH_LOG];
++            size_t n = o2n_lz4_compress(buf, size, packed, size * 3 / 4, table);
++            if (n) {
++                uint8_t *smaller = realloc(buf, n);
++                if (smaller) {
++                    memcpy(smaller, packed, n);
++                    buf = smaller;
++                    size = (uint32_t)n;
++                }
++            }
++        }
+         mutexLock(&g_pf.lock);
+         g_pf.reads++;
+         g_pf.read_ticks += armGetSystemTick() - r0;
+         if (buf) {
+             e->buf = buf;
+             e->size = size;
++            e->original = original;
++            g_pf.raw_bytes += original;
++            g_pf.compressed += size < original;
++            g_pf.saved += original - size;
+             e->seq = ++g_pf.seq;
+             e->state = PF_READY;
+             g_pf.bytes += size;
+@@ -1692,6 +1717,7 @@
+         free(old->buf);
+         old->buf = NULL;
+         g_pf.bytes -= old->size;
++        g_pf.raw_bytes -= old->original;
+         old->state = PF_FREE;
+         g_pf.evicted++;
+         slot = old;
+@@ -1719,6 +1745,7 @@
+         return NULL;
+     }
+     uint8_t *buf = NULL;
++    uint32_t stored = size;
+     bool waited = false;
+     uint64_t t0 = armGetSystemTick();
+     mutexLock(&g_pf.lock);
+@@ -1747,14 +1774,16 @@
+             condvarWaitTimeout(&g_pf.done, &g_pf.lock, 10000000ull);
+             continue;
+         }
+-        if (e->size == size) {
++        if (e->original == size) {
+             buf = e->buf;
++            stored = e->size;
+             g_pf.found++;
+         } else {
+             free(e->buf);
+         }
+         e->buf = NULL;
+         g_pf.bytes -= e->size;
++        g_pf.raw_bytes -= e->original;
+         e->state = PF_FREE;
+         break;
+     }
+@@ -1763,7 +1792,19 @@
+         g_pf.wait_ticks += armGetSystemTick() - t0;
+     }
+     mutexUnlock(&g_pf.lock);
+-    return buf;
++    if (buf && stored < size) {
++        uint8_t *out = malloc(size);
++        if (out && o2n_lz4_decompress(buf, stored, out, size) != (long)size) {
++            free(out);
++            out = NULL;
++        }
++        free(buf);
++        buf = out;
++        if (!buf) {
++            __atomic_add_fetch(&g_pf.inflate_fail, 1, __ATOMIC_RELAXED);
++        }
++    }
++    return buf; /* on decode/allocation failure, load the original entry */
+ }
+
+ static void note_loaded(uint64_t key, const PackPart *part)
+@@ -3502,7 +3543,7 @@
+ static bool g_gb_up, g_gb_tried;
+ uint8_t g_nvn_gb_test, g_nvn_force_noimage;
+ static uint32_t g_gb_pools, g_gb_take_fail;
+-static const O2nGbOps k_gb_ops = {o2n_commit_svc_unmap, o2n_commit_svc_map, o2n_safe_all_zero};
++static const O2nGbOps k_gb_ops = {o2n_commit_svc_unmap, o2n_commit_map_admitted, o2n_safe_all_zero};
+
+ bool o2n_nvn_own_images(void)
+ {
+@@ -3872,10 +3913,9 @@
+             rc = r ? r : rc;
+         }
+     }
+-    if (rc && __atomic_fetch_add(&g_o2n_loose_stat[3], 1, __ATOMIC_RELAXED) < 16) {
+-        O2N_ERR("NVN: memory pool %u (0x%lx bytes, flags 0x%x): bringing back what a finalized "
+-                "pool left compressed there failed: 0x%x",
+-                slot, (unsigned long)size, flags, rc);
++    if (rc) {
++        __atomic_add_fetch(&g_o2n_loose_stat[3], 1, __ATOMIC_RELAXED);
++        o2n_nvn_mapping_stop("restoring backing from a finalized pool", addr, rc);
+     }
+ }
+
+@@ -5779,22 +5819,17 @@
+         size = h->size - off;
+     }
+     o2n_nvn_idle_end(h);
+-    uint32_t rc = idle_back((uint64_t)(uintptr_t)h->cpu + off, size, O2N_COMMIT_OOM_TRIES);
+-    static uint32_t told;
+-    if (rc && __atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 16) {
+-        O2N_ERR("NVN: memory pool %u: bringing back 0x%lx bytes kept compressed failed: 0x%x",
+-                (unsigned)(h - g_nvn.pools) + 1, (unsigned long)size, rc);
+-    }
+-}
+-
+-/* nvnMemoryPoolFinalize: the CPU may use the memory again, from any thread
+-   and several at once, so nothing of it may stay packed: a copy decoded while
+-   another thread already writes there would undo what it wrote. It comes back
+-   now (the game may make a pool over the data again); what finds no memory
+-   loses its data instead, as reclaims do with the data finalized pools left
+-   (o2n/giveback.h O2nGbKeep), and reads zero. Waits for memory only while the
+-   last such pool did not wait in vain a moment ago: a scene may finalize
+-   thousands of them. */
++    const uint64_t addr = (uint64_t)(uintptr_t)h->cpu + off;
++    uint32_t rc = idle_back(addr, size, O2N_COMMIT_OOM_TRIES);
++    if (rc) {
++        o2n_nvn_mapping_stop("restoring backing for texture initialization", addr, rc);
++    }
++}
++
++/* Finalization hands the memory back to the game allocator. Keep tracked
++   whole chunks loose for the next CPU fault or pool initialization. When
++   background packing of finalized pools is off, try to bring the data back
++   now, retaining its record if there is no room. */
+ #define IDLE_GONE_TRIES 20u /* waits of 5 ms */
+ #define IDLE_GONE_PAUSE_NS (2000ull * 1000000ull)
+ static void idle_gone(uint32_t slot)
+@@ -5806,7 +5841,6 @@
+         return;
+     }
+     static u64 failed;
+-    static uint64_t lost;
+     const uint64_t at = (uint64_t)(uintptr_t)h->cpu;
+     /* It may stay compressed: every way back of a loose chunk keeps what other
+        threads write there meanwhile. The next pool over it brings it back or
+@@ -5819,13 +5853,11 @@
+     uint32_t rc = idle_back(at, h->size, wait ? IDLE_GONE_TRIES : 0);
+     if (rc) {
+         failed = armGetSystemTick();
+-        lost += o2n_gb_lose(&g_o2n_gb, at, h->size);
++        (void)o2n_zown_loose(at, h->size, true);
+         g_idle_left++;
+         if (g_idle_left <= 16 || !(g_idle_left & (g_idle_left - 1))) {
+-            O2N_INFO("NVN: memory pool %u is finalized while part of it is kept compressed, and "
+-                     "there is no memory to bring it back (0x%x): that part reads zero now (%lu "
+-                     "such pools, %lu MiB so far)",
+-                     slot, rc, (unsigned long)g_idle_left, (unsigned long)(lost >> 20));
++            O2N_INFO("NVN: memory pool %u finalized with backing still compressed (0x%x, "
++                     "%lu such pools)", slot, rc, (unsigned long)g_idle_left);
+         }
+     }
+ }
+@@ -5921,11 +5953,11 @@
+     }
+     NvnPoolHost *h = &g_nvn.pools[slot - 1];
+     if (destroy) {
++        o2n_nvn_vpool_destroy(slot);
+         idle_gone(slot); /* o2n-local: before its blocks go and its data is put back in order */
+         o2n_nvn_gpu_span_drop(slot); /* before its blocks go: their GPU ranges can be reused */
+         (void)o2n_tex_keep_drop(&g_tex_keep, tex_kept_in_pool, &slot);
+         cold_destroy(h); /* o2n-local */
+-        o2n_nvn_vpool_destroy(slot);
+         h->self_vp = 0;
+         ranges_destroy(h);
+         free(h->seen);
+@@ -25093,6 +25125,11 @@
+     if (g_pf.up) {
+         mutexLock(&g_pf.lock);
+     }
++    O2N_INFO("NVN: shader prefetch RAM %u KiB of %u KiB raw, %lu entries compressed, "
++             "%lu KiB saved over all loads, %lu fallback reads",
++             g_pf.bytes >> 10, g_pf.raw_bytes >> 10, (unsigned long)g_pf.compressed,
++             (unsigned long)(g_pf.saved >> 10),
++             (unsigned long)__atomic_load_n(&g_pf.inflate_fail, __ATOMIC_RELAXED));
+     O2N_INFO("frame pacing: shader prefetch since the start: %lu read ahead, %lu loads found "
+              "them read, %lu waited for the read (%lu ms in all), %lu read their own, %lu "
+              "dropped, %lu evicted unused, %lu reads failed, %lu left out for the runtime "
+--- a/src/runtime/nvn_priv.h
++++ b/src/runtime/nvn_priv.h
+@@ -1445,6 +1445,9 @@
+ /* Pool slot is finalized: its own mappings and its pages in other pools are
+    unmapped, its range freed. */
+ void o2n_nvn_vpool_destroy(uint32_t slot);
++bool o2n_nvn_mapping_idle(void);
++_Noreturn void o2n_nvn_mapping_stop(const char *operation, uint64_t addr, uint32_t rc);
++DkQueue o2n_nvn_upscale_queue(void);
+ /* A texture's image at offset off of virtual pool slot; false if it cannot
+    be made. */
+ bool o2n_nvn_vtex(DkImage *img, const DkImageLayout *l, uint32_t slot, uint64_t off);
+--- a/src/runtime/nvn_upscale.c
++++ b/src/runtime/nvn_upscale.c
+@@ -171,6 +171,11 @@
+
+ static Up g_up;
+
++DkQueue o2n_nvn_upscale_queue(void)
++{
++    return g_up.q;
++}
++
+ static uint32_t up_align(uint32_t v, uint32_t a)
+ {
+     return (v + a - 1) & ~(a - 1);
+--- a/src/runtime/nvn_vpool.c
++++ b/src/runtime/nvn_vpool.c
+@@ -43,6 +43,7 @@
+ #include "o2n/gfx.h"
+ #include "o2n/log.h"
+ #include "o2n/nvn_vmap.h"
++#include "o2n/util.h"
+
+ #define ONCE_AT(level, ...)                                                                        \
+     do {                                                                                           \
+@@ -137,12 +138,47 @@
+     return as;
+ }
+
+-static void idle_queues(void)
+-{
+-    for (int i = 0; i < NVN_MAX_QUEUES; i++) {
+-        if (g_nvn.queues[i].q) {
+-            dkQueueWaitIdle(g_nvn.queues[i].q);
+-        }
++_Noreturn void o2n_nvn_mapping_stop(const char *operation, uint64_t addr, uint32_t rc)
++{
++    O2N_ERR("NVN: %s at 0x%lx failed (0x%x); backing retained, ending the game",
++            operation, (unsigned long)addr, rc);
++    svcExitProcess();
++}
++
++bool o2n_nvn_mapping_idle(void)
++{
++    DkQueue queues[NVN_MAX_QUEUES + 2];
++    DkFence fences[NVN_MAX_QUEUES + 2];
++    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
++        queues[i] = g_nvn.queues[i].q;
++    }
++    queues[NVN_MAX_QUEUES] = o2n_fg_queue();
++    queues[NVN_MAX_QUEUES + 1] = o2n_nvn_upscale_queue();
++    const u64 start = armGetSystemTick();
++    for (uint32_t i = 0; i < O2N_ARRAY_SIZE(queues); i++) {
++        if (!queues[i]) {
++            continue;
++        }
++        if (dkQueueIsInErrorState(queues[i])) {
++            return false;
++        }
++        dkQueueSignalFence(queues[i], &fences[i], true);
++        dkQueueFlush(queues[i]);
++    }
++    for (uint32_t i = 0; i < O2N_ARRAY_SIZE(queues); i++) {
++        const int64_t left = 2000000000ll - (int64_t)armTicksToNs(armGetSystemTick() - start);
++        if (queues[i] && (dkFenceWait(&fences[i], left > 0 ? left : 0) != DkResult_Success ||
++                          dkQueueIsInErrorState(queues[i]))) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static void require_idle(uint64_t gpu)
++{
++    if (!o2n_nvn_mapping_idle()) {
++        o2n_nvn_mapping_stop("waiting for GPU mapping users", gpu, k_fail);
+     }
+ }
+
+@@ -233,9 +269,11 @@
+
+ static void unmap_at(uint64_t gpu)
+ {
+-    Result rc = nvAddressSpaceUnmap(g_as, gpu);
++    Result rc = g_as ? nvAddressSpaceUnmap(g_as, gpu) : k_fail;
+     if (R_FAILED(rc)) {
+-        O2N_ERR("NVN: unmapping GPU pages at 0x%lx failed: 0x%x", (unsigned long)gpu, rc);
++        /* Some aliases may already be unmapped. No caller can safely reuse
++           the backing or resume with the partially changed GPU range. */
++        o2n_nvn_mapping_stop("unmapping GPU pages", gpu, rc);
+     }
+ }
+
+@@ -250,12 +288,10 @@
+         __atomic_sub_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
+         return;
+     }
+-    if (g_as) {
+-        unmap_at(v->gpu + e->r.voff);
+-        for (int x = 0; x < XR_N; x++) {
+-            if (e->xmap[x]) {
+-                unmap_at(vp->xgpu[x] + e->r.voff);
+-            }
++    unmap_at(v->gpu + e->r.voff);
++    for (int x = 0; x < XR_N; x++) {
++        if (e->xmap[x]) {
++            unmap_at(vp->xgpu[x] + e->r.voff);
+         }
+     }
+     nvMapClose(&e->map);
+@@ -279,9 +315,9 @@
+     }
+ }
+
+-static bool run_room(struct NvnVPool *vp)
+-{
+-    if (vp->n < vp->cap) {
++static bool run_room(struct NvnVPool *vp, uint32_t extra)
++{
++    if (vp->cap - vp->n >= extra) {
+         return true;
+     }
+     uint32_t cap = vp->cap ? vp->cap * 2 : 8;
+@@ -297,7 +333,7 @@
+ /* Records run r as pending: nothing is committed or mapped yet. */
+ static uint32_t run_pending(NvnPoolHost *v, struct NvnVPool *vp, const O2nVmapRun *r)
+ {
+-    if (!run_room(vp)) {
++    if (!run_room(vp, 1)) {
+         return k_fail;
+     }
+     VpRun *e = &vp->run[vp->n];
+@@ -324,7 +360,7 @@
+              vslot, (unsigned long)r->size);
+         return k_fail;
+     }
+-    if (!run_room(vp)) {
++    if (!run_room(vp, 1)) {
+         return k_fail;
+     }
+     uint8_t *cpu = p->cpu + r->poff;
+@@ -367,9 +403,23 @@
+
+ /* Takes [lo, hi) out of the pool's runs; the parts of a run outside it are
+    mapped again (the GPU is idle first: they are unmapped for a moment). */
+-static void cut(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, uint64_t lo, uint64_t hi)
+-{
+-    bool idled = false;
++static uint32_t cut(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, uint64_t lo,
++                    uint64_t hi)
++{
++    for (uint32_t i = 0; i < vp->n; i++) {
++        const VpRun *e = &vp->run[i];
++        if (!e->pending && o2n_vmap_overlaps(&e->r, lo, hi)) {
++            if (!o2n_nvn_mapping_idle()) {
++                return k_fail; /* nothing has been changed */
++            }
++            break;
++        }
++    }
++    /* At most one disjoint run can split into two. Reserve bookkeeping
++       before unmapping either the range or its aliases. */
++    if (!run_room(vp, 1)) {
++        return k_fail;
++    }
+     /* The counters do not drop to 0 while runs are cut and put back. */
+     __atomic_add_fetch(&v->vpend, 1, __ATOMIC_ACQ_REL);
+     __atomic_add_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
+@@ -387,21 +437,25 @@
+             }
+             continue;
+         }
+-        if (k && !idled) {
+-            idle_queues();
+-            idled = true;
+-        }
+         run_unmap(v, vp, i);
+         for (uint32_t j = 0; j < k; j++) {
+-            if (run_map(vslot, v, vp, &keep[j])) {
+-                O2N_ERR("NVN: virtual memory pool %u: 0x%lx bytes at 0x%lx left unmapped by a "
+-                        "smaller request could not be mapped again",
+-                        vslot, (unsigned long)keep[j].size, (unsigned long)keep[j].voff);
++            uint32_t rc = run_map(vslot, v, vp, &keep[j]);
++            if (rc) {
++                o2n_nvn_mapping_stop("remapping the surviving part of a split run",
++                                     v->gpu + keep[j].voff, rc);
++            }
++            VpRun *restored = &vp->run[vp->n - 1];
++            for (uint32_t x = 0; x < XR_N; x++) {
++                if (vp->xgpu[x] && !restored->xmap[x]) {
++                    o2n_nvn_mapping_stop("remapping a split run image alias",
++                                         vp->xgpu[x] + keep[j].voff, k_fail);
++                }
+             }
+         }
+     }
+     __atomic_sub_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
+     __atomic_sub_fetch(&v->vpend, 1, __ATOMIC_RELEASE);
++    return 0;
+ }
+
+ static void note_request(uint32_t vslot, const NvnVmapReq *q)
+@@ -426,7 +480,7 @@
+ {
+     NvnPoolHost *p = pslot && pslot <= NVN_MAX_POOLS ? &g_nvn.pools[pslot - 1] : NULL;
+     if (!p || !p->used || !p->cpu || ((uintptr_t)p->cpu & 0xFFF) ||
+-        (p->flags & NVN_POOL_VIRTUAL) || pslot == vslot) {
++        (p->flags & NVN_POOL_VIRTUAL) || p->alias || pslot == vslot) {
+         ONCE("NVN: MapVirtual into pool %u names pool %u, which is no physical pool with memory "
+              "(flags 0x%x)",
+              vslot, pslot, p ? p->flags : 0);
+@@ -537,7 +591,10 @@
+                       slot);
+         }
+         uint64_t lo = (uint64_t)q[i].voff, hi = lo + q[i].size;
+-        cut(slot, v, vp, lo, hi);
++        uint32_t cut_rc = cut(slot, v, vp, lo, hi);
++        if (cut_rc) {
++            return cut_rc;
++        }
+         if (p) {
+             O2nVmapRun r = {.voff = lo,
+                             .size = q[i].size,
+@@ -572,6 +629,15 @@
+ void o2n_nvn_vpool_destroy(uint32_t slot)
+ {
+     NvnPoolHost *h = &g_nvn.pools[slot - 1];
++    if (g_nvn_vp_mode == 2) {
++        for (uint32_t s = 0, top = nvn_pools_top(); s < top; s++) {
++            const NvnPoolHost *v = &g_nvn.pools[s];
++            if (v->used && v->alias == slot) {
++                o2n_nvn_mapping_stop("finalizing a physical pool with a live whole-pool alias",
++                                     h->gpu, k_fail);
++            }
++        }
++    }
+     if (__atomic_load_n(&g_nvn_vp_runs, __ATOMIC_RELAXED)) {
+         /* The game finalizes a physical pool whose pages are still mapped:
+            they are unmapped, so its memory can go. */
+@@ -583,8 +649,8 @@
+                     i++;
+                     continue;
+                 }
+-                if (!idled) {
+-                    idle_queues();
++                if (!idled && !v->vp->run[i].pending) {
++                    require_idle(v->gpu);
+                     idled = true;
+                     O2N_INFO("NVN: memory pool %u is finalized while its pages are mapped into "
+                              "virtual memory pool %u; they are unmapped",
+@@ -596,25 +662,26 @@
+     }
+     struct NvnVPool *vp = h->vp;
+     if (vp) {
+-        if (vp->n) {
+-            idle_queues();
++        for (uint32_t i = 0; i < vp->n; i++) {
++            if (!vp->run[i].pending) {
++                require_idle(h->gpu);
++                break;
++            }
+         }
+         while (vp->n) {
+             run_unmap(h, vp, vp->n - 1);
+         }
+-        if (g_as) {
+-            Result rc = nvAddressSpaceFree(g_as, h->gpu, vp->span);
++        {
++            Result rc = g_as ? nvAddressSpaceFree(g_as, h->gpu, vp->span) : k_fail;
+             if (R_FAILED(rc)) {
+-                O2N_ERR("NVN: virtual memory pool %u: freeing its GPU range failed: 0x%x", slot,
+-                        rc);
++                o2n_nvn_mapping_stop("freeing a virtual GPU range", h->gpu, rc);
+             }
+         }
+         for (int x = 0; x < XR_N; x++) {
+             if (g_as && vp->xgpu[x]) {
+                 Result rc = nvAddressSpaceFree(g_as, vp->xgpu[x], vp->span);
+                 if (R_FAILED(rc)) {
+-                    O2N_ERR("NVN: virtual memory pool %u: freeing its %s range failed: 0x%x", slot,
+-                            k_xr_name[x], rc);
++                    o2n_nvn_mapping_stop("freeing a virtual GPU alias range", vp->xgpu[x], rc);
+                 }
+             }
+         }
+@@ -672,6 +739,9 @@
+         if (!vp->run[i].pending || !o2n_vmap_overlaps(&vp->run[i].r, lo, hi)) {
+             i++;
+             continue;
++        }
++        if (!run_room(vp, 2)) {
++            return k_fail;
+         }
+         O2nVmapRun r = vp->run[i].r;
+         run_unmap(v, vp, i); /* the last run moves to i: looked at next */
+@@ -963,12 +1033,11 @@
+
+ void o2n_nvn_cold_range_free(uint64_t gpu, uint64_t span)
+ {
++    Result rc = g_as ? nvAddressSpaceFree(g_as, gpu, span) : k_fail;
++    if (R_FAILED(rc)) {
++        o2n_nvn_mapping_stop("freeing a cold GPU range", gpu, rc);
++    }
+     o2n_nvn_gone_note(0, gpu, span);
+-    Result rc = g_as ? nvAddressSpaceFree(g_as, gpu, span) : 0;
+-    if (R_FAILED(rc)) {
+-        O2N_ERR("NVN: cold pools: freeing the GPU range 0x%lx (0x%lx bytes) failed: 0x%x",
+-                (unsigned long)gpu, (unsigned long)span, rc);
+-    }
+ }
+
+ /* Maps [cpu, cpu + size), whole GPU pages of committed memory, at gpu in a
+@@ -1007,9 +1076,7 @@
+
+ void o2n_nvn_cold_unmap(void *map, uint64_t gpu)
+ {
+-    if (g_as) {
+-        unmap_at(gpu);
+-    }
++    unmap_at(gpu);
+     nvMapClose(map);
+     free(map);
+ }
+@@ -1153,11 +1220,12 @@
+     if (!x) {
+         return;
+     }
++    require_idle(ximg_gpu(x, 0));
+     for (int i = 0; i < XIMG_MAPS; i++) {
+         uint64_t g = ximg_gpu(x, i);
+-        if (g && g_as) {
++        if (g) {
++            unmap_at(g);
+             o2n_nvn_gone_note(0, g, x->size);
+-            unmap_at(g);
+         }
+     }
+     if (x->own) {
+@@ -1379,6 +1447,5 @@
+     if (hi <= lo || hi > vp->span) {
+         return 0;
+     }
+-    cut(slot, h, vp, lo, hi);
+-    return hi - lo;
+-}
++    return cut(slot, h, vp, lo, hi) ? 0 : hi - lo;
++}
+--- a/src/runtime/pinfault.c
++++ b/src/runtime/pinfault.c
+@@ -7,6 +7,7 @@
+ #include "o2n/boot.h"
+ #include "o2n/commit.h"
+ #include "o2n/gate.h"
++#include "o2n/heapalias.h"
+ #include "o2n/log.h"
+ #include "o2n/pinfault.h"
+ #include "o2n/zram.h"
+@@ -58,13 +59,13 @@
+            __atomic_exchange_n(&g_moved, 0, __ATOMIC_ACQ_REL);
+ }
+
+-/* c->map with the entry's waits for memory (o2n_commit_entry_wait).
++/* The fault map can consume the reserve, with the entry's waits for memory.
+    O2N_COMMIT_RC_AGAIN is no failure, the caller retries: RAM compression has
+    the chunk now, or the visit's waits are over; nothing is mapped. */
+ static uint32_t map_wait(O2nCommit *c, uint64_t chunk, uint64_t size)
+ {
+     uint32_t rc, visit = 0;
+-    while ((rc = c->map(chunk, size)) && o2n_commit_rc_waits(rc)) {
++    while ((rc = o2n_heap_map_owned(chunk, size)) && o2n_commit_rc_waits(rc)) {
+         /* Each time: a background pass puts the supervisor's cores back as
+            it found them when it ends. */
+         __atomic_store_n(&g_waiting, 1, __ATOMIC_RELEASE);
+--- a/src/runtime/zram.c
++++ b/src/runtime/zram.c
+@@ -345,7 +345,7 @@
+         g_z.full++;
+         return O2N_ZTAIL_NONE;
+     }
+-    if (o2n_commit_svc_map((uint64_t)(uintptr_t)page_at(p), PAGE)) {
++    if (o2n_commit_map_admitted((uint64_t)(uintptr_t)page_at(p), PAGE)) {
+         g_z.failed++;
+         return O2N_ZTAIL_NONE;
+     }
+@@ -373,7 +373,7 @@
+         bool ok = p != UINT32_MAX;
+         if (!ok) {
+             g_z.full++;
+-        } else if (o2n_commit_svc_map((uint64_t)(uintptr_t)page_at(p), (uint64_t)pages * PAGE)) {
++        } else if (o2n_commit_map_admitted((uint64_t)(uintptr_t)page_at(p), (uint64_t)pages * PAGE)) {
+             pages_clear(p, pages);
+             g_z.failed++;
+             ok = false;
+@@ -1694,7 +1694,14 @@
+ {
+     const uint32_t n = own_pages(word), p = word - 1;
+     if (p < g_z.npages - ZRAM_RESERVE_PAGES) {
+-        o2n_commit_svc_unmap(g_z.store + (uint64_t)p * PAGE, (uint64_t)n * PAGE);
++        uint32_t rc = o2n_commit_svc_unmap(g_z.store + (uint64_t)p * PAGE, (uint64_t)n * PAGE);
++        if (rc) {
++            /* Quarantine the still-mapped store pages. They cannot be
++               allocated to another copy and do not count as reclaimed. */
++            __atomic_add_fetch(&g_z.failed, 1, __ATOMIC_RELAXED);
++            return;
++        }
++        o2n_commit_oom_freed(&g_o2n_commit);
+     }
+     pages_clear(p, n);
+     __atomic_sub_fetch(&g_z.store_pages, n, __ATOMIC_RELAXED);
+@@ -1709,7 +1716,7 @@
+     if (p == UINT32_MAX) {
+         return 0;
+     }
+-    if (o2n_commit_svc_map(g_z.store + (uint64_t)p * PAGE, (uint64_t)n * PAGE)) {
++    if (o2n_commit_map_admitted(g_z.store + (uint64_t)p * PAGE, (uint64_t)n * PAGE)) {
+         pages_clear(p, n);
+         return 0;
+     }
+@@ -1736,7 +1743,7 @@
+     if (p == UINT32_MAX) {
+         return false;
+     }
+-    if (o2n_commit_svc_map(g_z.store + (uint64_t)p * PAGE, (uint64_t)pages * PAGE)) {
++    if (o2n_commit_map_admitted(g_z.store + (uint64_t)p * PAGE, (uint64_t)pages * PAGE)) {
+         pages_clear(p, pages);
+         return false;
+     }
+@@ -1764,7 +1771,7 @@
+            be had, else the reserve's (moved out later). */
+         p = store_alloc(pages);
+         if (p != UINT32_MAX &&
+-            !o2n_commit_svc_map(g_z.store + (uint64_t)p * PAGE, (uint64_t)pages * PAGE)) {
++            !o2n_commit_map_admitted(g_z.store + (uint64_t)p * PAGE, (uint64_t)pages * PAGE)) {
+             pages_clear(q, pages);
+         } else {
+             if (p != UINT32_MAX) {
+@@ -1795,28 +1802,20 @@
+     }
+ }
+
+-/* In the exception entry, with its waits for memory: after a visit's the thread
+-   leaves (O2N_OWN_RC_LATER) and its fault comes again, but not once a page of
+-   the chunk is there: the game may write to it. */
+-static uint32_t own_map_wait(uint64_t addr, uint64_t size)
+-{
+-    uint32_t rc, visit = 0;
+-    while ((rc = o2n_commit_svc_map(addr, size)) && o2n_commit_rc_waits(rc)) {
+-        const O2nOomNext next = o2n_commit_entry_wait(&g_o2n_commit, &visit);
+-        if (next == O2N_OOM_SPENT) {
+-            return rc;
+-        }
+-        if (next == O2N_OOM_LEAVE) {
+-            if (!(addr & (O2N_GB_CHUNK - 1))) {
+-                return O2N_OWN_RC_LATER;
+-            }
+-            visit = 0;
+-        }
+-    }
+-    if (!rc) {
+-        o2n_commit_entry_mapped(&g_o2n_commit);
+-    }
+-    return rc;
++/* Called only after the cores have been released. */
++static uint32_t own_fault_retry(uint32_t rc, uint32_t *visit)
++{
++    switch (o2n_commit_entry_wait(&g_o2n_commit, visit)) {
++        case O2N_OOM_AGAIN: return 0;
++        case O2N_OOM_LEAVE: return O2N_OWN_RC_LATER;
++        default: return rc;
++    }
++}
++
++static void own_fatal(const char *operation, uint64_t addr, uint32_t rc)
++{
++    O2N_ERR("%s at 0x%lx failed (0x%x); ending the game", operation, (unsigned long)addr, rc);
++    svcExitProcess();
+ }
+
+ static uint32_t own_protect(uint64_t addr, uint64_t size, bool writable)
+@@ -1843,9 +1842,11 @@
+ }
+
+ static const O2nOwnOps k_own_ops = {
+-    .map = o2n_commit_svc_map,
++    .map = o2n_commit_map_admitted,
+     .unmap = o2n_commit_svc_unmap,
+-    .map_wait = own_map_wait,
++    .fault_map = o2n_commit_svc_map,
++    .fault_retry = own_fault_retry,
++    .fatal = own_fatal,
+     .protect = own_protect,
+     .plain = own_plain,
+     .copy = o2n_safe_copy,
+@@ -1858,7 +1859,7 @@
+     .load = card_load,
+     .drop = own_copy_drop,
+     .hush = o2n_hush,
+-    .held = o2n_hush_held,
++    .arm_hold = o2n_hush_arm,
+     .unhush = o2n_unhush,
+ };
+
+@@ -1918,11 +1919,31 @@
+     o2n_own_drop(&g_own, idx);
+ }
+
++static uint64_t g_own_fault_at;
++static uint32_t g_own_fault_rc;
++
++void o2n_zown_log_fault(uint64_t addr)
++{
++    const uint64_t off = addr - g_o2n_gb.base;
++    if (off >= g_o2n_gb.size) {
++        O2N_ERR("fault page: outside own-memory coverage");
++        return;
++    }
++    const uint64_t idx = off >> O2N_GB_SHIFT;
++    const uint32_t rc = __atomic_load_n(&g_own_fault_rc, __ATOMIC_ACQUIRE);
++    const bool recorded = __atomic_load_n(&g_own_fault_at, __ATOMIC_RELAXED) == idx + 1;
++    O2N_ERR("fault page: own chunk %lu, given-back %u, packed word 0x%x, restore result %s0x%x",
++            (unsigned long)idx, o2n_gb_is_out(&g_o2n_gb, addr), o2n_own_word(&g_own, idx),
++            recorded ? "" : "unrecorded/", recorded ? rc : 0);
++}
++
+ /* The exception entry, on the runtime's stack, for a chunk whose bit is set. */
+ uint32_t o2n_zown_fault(uint64_t idx)
+ {
+     u64 t0 = armGetSystemTick();
+     uint32_t r = o2n_own_fault(&g_own, idx);
++    __atomic_store_n(&g_own_fault_at, idx + 1, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_own_fault_rc, r, __ATOMIC_RELEASE);
+     if (!r) {
+         o2n_commit_entry_mapped(&g_o2n_commit);
+         own_back_note(t0);
+@@ -2139,12 +2160,8 @@
+     return ok;
+ }
+
+-/* At boot: whether a thread on another core that reads a chunk while it comes
+-   back sees zeros in it, without and with the other cores held. Two chunks as
+-   in own_test, READ_CYCLES times each way: this thread touches the first page,
+-   and the reader looks at the last word of every page, never zero in the
+-   pattern, from a moment within the next 80 us on. False: a word came back
+-   wrong. */
++/* At boot, exercise simultaneous CPU reads of a chunk as it is restored.
++   The reader must never observe a zero in the test pattern. */
+ #define READ_CYCLES 120u
+ static struct {
+     uint64_t at;
+@@ -2189,16 +2206,16 @@
+     for (uint64_t i = 0; i < words; i++) {
+         w[i] = own_pattern(i) | (i % 512 == 511);
+     }
+-    uint64_t zeros[2] = {0, 0}, reads[2] = {0, 0}, bad = 0;
++    uint64_t reads = 0, zeros = 0, bad = 0;
+     bool again = false, full = false;
+     const u64 t0 = armGetSystemTick();
+-    for (uint32_t k = 0; k < 2; k++) {
+-        o2n_hush_enable(k);
++    {
+         memset(&g_rd, 0, sizeof(g_rd));
+         Thread t;
+         if (R_FAILED(threadCreate(&t, rd_main, NULL, NULL, 0x4000, 0x2c,
+                                   svcGetCurrentProcessorNumber() == 1 ? 2 : 1))) {
+-            break;
++            (void)o2n_commit_svc_unmap(a, 2 * size);
++            return false;
+         }
+         const bool run = R_SUCCEEDED(threadStart(&t));
+         for (uint32_t n = 1; run && n <= READ_CYCLES; n++) {
+@@ -2216,10 +2233,9 @@
+             threadWaitForExit(&t);
+         }
+         threadClose(&t);
+-        reads[k] = g_rd.reads;
+-        zeros[k] = g_rd.zeros;
+-    }
+-    o2n_hush_enable(true);
++        reads = g_rd.reads;
++        zeros = g_rd.zeros;
++    }
+     for (uint64_t i = 0; i < words; i++) {
+         bad += w[i] != (own_pattern(i) | (i % 512 == 511));
+     }
+@@ -2230,19 +2246,12 @@
+     g->taken = taken;
+     g->faults = faults;
+     const O2nHushStat *h = &g_o2n_hush_stat;
+-    O2N_INFO("RAM compression: reads of chunks that come back, from another core: %lu of %lu saw "
+-             "zeros with the cores running, %lu of %lu with them held (%lu times, %lu us on "
+-             "average, %lu us at most, %lu without all cores); %lu words wrong; %lu ms -> %s",
+-             (unsigned long)zeros[0], (unsigned long)reads[0], (unsigned long)zeros[1],
+-             (unsigned long)reads[1], (unsigned long)h->n,
+-             (unsigned long)(h->n ? h->ns / h->n / 1000 : 0), (unsigned long)(h->longest / 1000),
+-             (unsigned long)h->missed, (unsigned long)bad,
+-             (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull),
+-             bad ? "FAILED" : zeros[1] ? "still some" : "ok");
+-    g_own.made = g_own.touched = g_own.back = g_own.dropped = g_own.zero = g_own.refused = 0;
+-    g_own_back_ns = g_own_back_max = 0;
+-    memset(&g_o2n_hush_stat, 0, sizeof(g_o2n_hush_stat));
+-    return !bad;
++    O2N_INFO("RAM compression: concurrent restore test: %lu zero reads out of %lu, %lu wrong "
++             "words, %lu holds (%lu incomplete), %lu ms",
++             (unsigned long)zeros, (unsigned long)reads, (unsigned long)bad,
++             (unsigned long)h->n, (unsigned long)h->missed,
++             (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
++    return reads && !zeros && !bad;
+ }
+
+ bool o2n_zown_start(void)
+@@ -2274,14 +2283,21 @@
+         g_own.loose = NULL;
+         return false;
+     }
++    if (!o2n_hush_start()) {
++        O2N_ERR("RAM compression: incomplete core hold setup; idle-pool compression stays off");
++        free(leaf);
++        free(g_own.cmp);
++        free(g_own.ent);
++        free(g_own.sh);
++        free(g_own.loose);
++        g_own.loose = NULL;
++        return false;
++    }
+     __atomic_store_n(&g_own.leaf, leaf, __ATOMIC_RELEASE);
+     g->unpack = own_hook_unpack;
+     g->unpack_drop = own_hook_drop;
+     __atomic_store_n(&g->packed, own_hook_packed, __ATOMIC_RELEASE);
+     __atomic_store_n(&g_o2n_own_on, 1, __ATOMIC_RELEASE);
+-    if (!o2n_hush_start()) {
+-        O2N_ERR("RAM compression: a thread may read zeros from a chunk that comes back");
+-    }
+     if (!own_test() || !own_read_test()) {
+         __atomic_store_n(&g_o2n_own_on, 0, __ATOMIC_RELEASE);
+         __atomic_store_n(&g->packed, NULL, __ATOMIC_RELEASE);
+--- a/src/runtime/zram_card.inc
++++ b/src/runtime/zram_card.inc
+@@ -51,7 +51,7 @@
+ static int card_write(uint64_t off, const void *src, size_t n)
+ {
+     u64 t0 = armGetSystemTick();
+-    Result rc = fsFileWrite(&g_cs.f, (s64)off, src, n, FsWriteOption_None);
++    Result rc = fsFileWrite(&g_cs.f, (s64)off, src, n, FsWriteOption_Flush);
+     card_note(&g_cs.write_ns, &g_cs.write_max, t0);
+     return R_FAILED(rc);
+ }
+@@ -196,8 +196,9 @@
+         O2nCardResult r = o2n_card_move(&g_card, &src[k], &g_cs.at[k], test ? 1 : CARD_LEAST,
+                                         &freed);
+         g_cs.kinds[k] += freed;
+-        if (freed) {
+-            o2n_commit_oom_freed(&g_o2n_commit); /* a thread may wait for this memory */
++        if (k == 1 && freed) {
++            /* own_free wakes waiters only after releasing mapped pages. */
++            o2n_commit_oom_freed(&g_o2n_commit);
+         }
+         if (r == O2N_CARD_MOVED) {
+             return true;
+@@ -398,11 +399,22 @@
+     if (R_SUCCEEDED(rc)) {
+         svcSetThreadCoreMask(g_cs.t.handle, -3, CARD_CORES);
+         rc = threadStart(&g_cs.t);
++        if (R_FAILED(rc)) {
++            threadClose(&g_cs.t);
++        }
+     }
+     if (R_FAILED(rc)) {
+         O2N_ERR("card store: its thread or its memory: 0x%x; copies stay in RAM", rc);
+         fsFileClose(&g_cs.f);
+-        return false; /* what was allocated stays: a few MiB, once */
++        free(g_card.live);
++        free(g_card.seq);
++        free(g_cs.prev);
++        free(g_cs.ripe);
++        free(g_card.batch);
++        for (uint32_t i = 0; i < O2N_CARD_CACHE; i++) {
++            free(g_card.cache[i]);
++        }
++        return false;
+     }
+     o2n_gate_note_own_thread("card store", g_cs.t.handle);
+     if (!card_test()) {
