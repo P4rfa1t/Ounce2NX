@@ -41,6 +41,29 @@ class Deployment(unittest.TestCase):
                 sdftp.available_swaps('.', prof, [optional, optional.split(' ', 1)[1]])
             self.assertEqual(sdftp.available_swaps('.', {}, [optional]), [optional])
 
+    def test_fourth_core_ini(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            folder = Path(tmp) / 'sample'
+            folder.mkdir()
+            for value in (None, 'off', 'on', 'service'):
+                line = f'fourth_core = {value}\n' if value else ''
+                (folder / 'profile.ini').write_text('name = Test\nfolder = sample\ntitle_id = 1\n' + line)
+                data = sdftp.ini_text(str(folder))[1]
+                self.assertEqual([s for s in data.splitlines() if s.startswith(b'fourth_core =')],
+                                 line.encode().splitlines())
+
+    def test_frame_generation_target_ini(self):
+        prof = {'name': 'Test', 'folder': 'sample', 'title_id': 1}
+        for value in ('60', '45', '30', 'auto'):
+            line = f'frame_generation_target = {value}'
+            with self.subTest(value=value), \
+                    patch.object(sdftp, 'read_profile', return_value=prof), \
+                    patch.object(sdftp, 'profile_lines', return_value=[('profile', line)]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                _, data = sdftp.ini_text('.')
+                self.assertIn(line.encode() + b'\n', data)
+                sdftp.check_all_written('.', data.decode())
+
     def test_clock_ini(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             folder = Path(tmp) / 'sample'

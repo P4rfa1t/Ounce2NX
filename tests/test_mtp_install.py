@@ -354,6 +354,30 @@ class RawSessionMtpInstallTests(unittest.TestCase):
 
 
 class EngineMtpRoutingTests(unittest.TestCase):
+    def test_drop_never_confirms_install_even_after_full_transfer(self):
+        self.assertFalse(o2n_engine.went(ni.Result("lan", "drop", 100, 100)))
+        self.assertFalse(o2n_engine.went(ni.Result("lan", "drop", 10, 100)))
+        self.assertTrue(o2n_engine.went(ni.Result("lan", "exit", 100, 100)))
+
+    def test_unconfirmed_install_forgets_previous_build(self):
+        info = {"packed": True}
+        result = ni.Result("lan", "drop", 100, 100)
+        with patch.multiple(o2n_engine, game_info=MagicMock(return_value=info),
+                            titles_to_send=MagicMock(return_value=["base.nsp"]),
+                            dump_check=MagicMock(return_value=(True, "")),
+                            nsp_state=MagicMock(return_value=(True, "", None)),
+                            install_host=MagicMock(return_value="console"),
+                            copy_now=MagicMock(return_value={}),
+                            title_icon=MagicMock(return_value=None),
+                            title_sent=MagicMock(return_value={}),
+                            title_before=MagicMock(return_value={}),
+                            send_nsps=MagicMock(return_value=result),
+                            forget_build=MagicMock()), \
+                patch.object(o2n_engine.os.path, "isfile", return_value=True):
+            response = o2n_engine.cmd_install(["game", "lan"])
+            o2n_engine.forget_build.assert_called_once_with("game")
+        self.assertFalse(response["recorded"])
+
     def test_engine_protocol_and_ways(self):
         self.assertEqual(o2n_engine.PROTOCOL, "1.29")
         self.assertIn("mtp", o2n_engine.INSTALL_WAYS)

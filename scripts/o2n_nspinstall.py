@@ -2,8 +2,9 @@
 """Installs a title (an NSP) from this computer straight into the console,
 over USB, MTP (DBI) or the local network: nothing is copied to the SD card
 first. On the console Ounce2NX is open at System, Install a title
-(include/o2n/nsp_link.h), Awoo Installer or Tinfoil at its Install over USB
-or LAN, or DBI at Run MTP responder (SD Card install).
+(include/o2n/nsp_link.h), Awoo Installer or Tinfoil at its Install over USB,
+or DBI at Run MTP responder (SD Card install). LAN requires an Ounce2NX
+console client that supports pairing.
 
 usage: o2n_nspinstall.py usb <nsp>
        o2n_nspinstall.py mtp <nsp>
@@ -28,8 +29,10 @@ again and again (a cancel is checked in between).
 LAN: a small HTTP server on this computer, on the address that reaches
 the console and a free port in 6000-6998 (or the one given). It connects
 to the console's port 2000 (again for a while, so the installer's screen
-can be opened after this starts) and sends a 4-byte big-endian length and
-"<pc ip>:<port>/<name, URL-encoded>" with a newline. The console then
+can be opened after this starts) and sends a 4-byte big-endian length, a
+pairing line and the URL-encoded title URLs. The console must support
+O2NPAIR1 and send the pairing token in X-O2N-Pair on every HTTP request.
+The console then
 fetches the file: a GET of bytes 256-259 (its XCI probe), a HEAD (200,
 Accept-Ranges and Content-Length) and GETs with a Range (206 with
 Content-Range and exactly those bytes; a range outside the file gets 416,
@@ -56,9 +59,11 @@ import argparse
 import ctypes
 import ctypes.util
 import json
+import ipaddress
 import os
 import random
 import re
+import secrets
 import shutil
 import socket
 import struct
@@ -780,9 +785,31 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # no lines with the console's address
 
+    def _authorized(self):
+        state = self.server.o2n
+        values = self.headers.get_all("X-O2N-Pair", [])
+        return (self.client_address[0] == state.console and len(values) == 1 and
+                secrets.compare_digest(values[0].encode("utf-8"), state.token.encode("ascii")))
+
+    def _reject_unpaired(self):
+        if self._authorized():
+            return False
+        self._empty(403)
+        self.close_connection = True
+        return True
+
+    def handle_expect_100(self):
+        if self._reject_unpaired():
+            return False
+        return super().handle_expect_100()
+
     def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self._reject_unpaired():
+            return False
         self.server.o2n.asked.set()
-        return super().parse_request()
+        return True
 
     def _asked(self):
         """The title of the URL (_titles), or None."""
@@ -891,8 +918,9 @@ class _Server(ThreadingHTTPServer):
 
 
 class _LanState:
-    def __init__(self, titles, rep, cancel):
+    def __init__(self, titles, rep, cancel, console, token):
         self.titles, self.rep, self.cancel = titles, rep, cancel
+        self.console, self.token = console, token
         self.dropped = threading.Event()
         self.result = None  # Ounce2NX's words on how the last title ended
         self.results = 0
@@ -919,10 +947,9 @@ def lan_server(host, port, state):
                        (last.strerror or last if last else "none"))
 
 
-def lan_list(urls):
-    """What goes to the console's port 2000: a 4-byte big-endian length,
-    then each URL and a newline."""
-    payload = "".join(u + "\n" for u in urls).encode("utf-8")
+def lan_list(urls, token):
+    """Length-prefixed pairing line followed by the URLs."""
+    payload = ("O2NPAIR1 " + token + "\n" + "".join(u + "\n" for u in urls)).encode("utf-8")
     if len(payload) > LAN_LIST_MAX:
         raise InstallError("bad_request", "The list is too long for the installer.")
     return struct.pack(">I", len(payload)) + payload
@@ -977,11 +1004,16 @@ def install_lan(path, console, port=None, host=None, progress=None, log=None, ca
     6000-6998); host: this computer's address (default the one that reaches
     the console); list_port: the console's (default LAN_LIST_PORT). Returns a
     Result; raises InstallError."""
+    try:
+        console = str(ipaddress.IPv4Address(console))
+    except ipaddress.AddressValueError:
+        raise InstallError("lan_address", "The console address must be an IPv4 address.")
     titles, size = _titles(path)
     cancel = cancel or threading.Event()
     rep = Reporter(size, progress, log)
     host = host or pc_address(console, list_port or LAN_LIST_PORT)
-    state = _LanState(titles, rep, cancel)
+    token = secrets.token_hex(16)
+    state = _LanState(titles, rep, cancel, console, token)
     srv = lan_server(host, port, state)
     thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.2},
                               daemon=True)
@@ -989,7 +1021,8 @@ def install_lan(path, console, port=None, host=None, progress=None, log=None, ca
     try:
         rep.status("Waiting for the console")
         urls = ["%s:%d/%s" % (host, srv.server_address[1], awoo_quote(n)) for n in titles]
-        if not send_list(console, list_port or LAN_LIST_PORT, lan_list(urls), cancel, wait, retry):
+        rep.log("LAN pairing code: %s. Confirm it on the console." % token[:8])
+        if not send_list(console, list_port or LAN_LIST_PORT, lan_list(urls, token), cancel, wait, retry):
             return Result("lan", "cancel", rep.sent, size)
         rep.log("Sent the title's name over the network: the console asks for its data now.")
         rep.status(SENDING)
@@ -1002,7 +1035,9 @@ def install_lan(path, console, port=None, host=None, progress=None, log=None, ca
                 rep.log(firewall_hint(srv.server_address[1]))
                 listed = None
         if state.result is not None:
-            return console_result(state.result, "lan", rep.sent, size)
+            result = console_result(state.result, "lan", rep.sent, size)
+            if state.results >= len(state.titles):
+                return result
         return Result("lan", "drop", rep.sent, size)
     finally:
         state.ended.set()
@@ -1413,8 +1448,7 @@ def install_mtp(path, progress=None, log=None, cancel=None, *, helper=None, repo
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="o2n_nspinstall.py",
-                                 description="Install an NSP into Ounce2NX, Awoo Installer, "
-                                             "Tinfoil or DBI over USB, MTP or the network.")
+                                 description="Install an NSP over USB, MTP or paired Ounce2NX LAN.")
     sub = ap.add_subparsers(dest="way", required=True)
     u = sub.add_parser("usb", help="over USB (Ounce2NX/Awoo/Tinfoil, or DBI MTP fallback)")
     u.add_argument("nsp")

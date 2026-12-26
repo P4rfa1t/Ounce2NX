@@ -154,9 +154,13 @@ Then set `pictures = <work dir>/pictures.pack` in `local.ini`.
 
 ## Frame generation
 
-Frame generation makes extra frames between a game's own. Only Donkey Kong
-Bananza has it so far. It needs a file made from the `Lossless.dll` of your
-own copy of Lossless Scaling 3.2.2 or 3.3 (needs `make shader-tools`):
+The target can be 60, 45, 30 or Auto. At 45 FPS, a 60 Hz display shows
+three pictures per four refreshes, with repeating holds of 1, 1 and 2
+refreshes (22.22 ms per picture on average).
+
+Frame generation makes extra frames between a game's own when its profile
+supports it. It needs a file made from the `Lossless.dll` of your own copy of
+Lossless Scaling 3.2.2 or 3.3 (needs `make shader-tools`):
 
 ```bash
 python3 third_party/limitlessnx/tools/lsfg_convert.py \
@@ -164,9 +168,9 @@ python3 third_party/limitlessnx/tools/lsfg_convert.py \
 ```
 
 Put it into the title with `--network` ([Title](#title)), or on the SD card with
-`sdftp.py push-fg-pack limitlessnx-network.pack`. Frame generation is then on.
-You can change it or turn it off in the [settings app](#settings-app). The tool
-refuses a `Lossless.dll` of any other version. After an update of Ounce2NX you
+`sdftp.py push-fg-pack limitlessnx-network.pack`. With the file available, the
+profile default applies unless you override it in the [settings app](#settings-app).
+The tool refuses a `Lossless.dll` of any other version. After an update of Ounce2NX you
 may have to make the file again. Do not share it.
 
 ## Title
@@ -331,7 +335,7 @@ The settings are saved per game in
 | `upscaling` | `none` or one of the game's methods | how a smaller picture is brought to 1280x720 |
 | `fps_limit` | `off`, `20` to `60` | the highest frame rate (default 30) |
 | `frame_generation` | `off`, `quality`, `performance` | make extra frames, for games that support it (default `quality` with the frame generation file, else `off`) |
-| `frame_generation_target` | `60`, `30`, `auto` | the frame rate frame generation shows (default `60`) |
+| `frame_generation_target` | `60`, `45`, `30`, `auto` | the frame rate frame generation shows (default `60`) |
 | `dynamic` | `off`, `on` | lower the resolution when the game cannot hold the limit |
 | `dynamic_floor` | a size below `render` | how far dynamic resolution may go |
 | `texture_size` | `full`, `2048`, `1024`, `512`, `256`, `128` | the longest side of eligible textures in pixels. Smaller limits save memory by dropping larger mip levels |

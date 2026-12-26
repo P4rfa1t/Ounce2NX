@@ -614,6 +614,11 @@ def publication_lock(dest):
         lock.close()
 
 
+def publication_extras(dest):
+    update = os.path.splitext(dest)[0] + " Update.nsp"
+    return {dest + BASE_EXT, update, update + ".json"}
+
+
 def recover_publication(dest):
     """Restore the previous pair after an interrupted publication, under lock."""
     journal = dest + ".publication"
@@ -621,10 +626,25 @@ def recover_publication(dest):
         return
     with open(os.path.join(journal, "state.json"), encoding="utf-8") as f:
         state = json.load(f)
-    if not isinstance(state, list) or len(state) != 2 or any(type(x) is not bool for x in state):
+    if isinstance(state, list):
+        targets, present = (dest, dest + ".json"), state
+    elif isinstance(state, dict) and isinstance(state.get("names"), list):
+        names, present = state["names"], state.get("present")
+        if any(not isinstance(n, str) or os.path.basename(n) != n or n in ("", ".", "..")
+               for n in names):
+            raise OSError("invalid NSP recovery journal")
+        targets = [os.path.join(os.path.dirname(dest), n) for n in names]
+        if (len(set(targets)) != len(targets) or targets[:2] != [dest, dest + ".json"] or
+                not set(targets[2:]).issubset(publication_extras(dest))):
+            raise OSError("invalid NSP recovery journal")
+    else:
         raise OSError("invalid NSP recovery journal")
-    for index, target in enumerate((dest, dest + ".json")):
-        if state[index]:
+    if not isinstance(present, list) or len(present) != len(targets) or any(type(x) is not bool for x in present):
+        raise OSError("invalid NSP recovery journal")
+    for index, target in enumerate(targets):
+        if present[index]:
+            if os.path.isfile(target) and sha256_of(target) == sha256_of(os.path.join(journal, str(index))):
+                continue
             # Keep the backup intact so recovery itself can be interrupted.
             fd, tmp = tempfile.mkstemp(prefix=".o2n-restore-", dir=os.path.dirname(dest))
             os.close(fd)
@@ -642,8 +662,8 @@ def recover_publication(dest):
     shutil.rmtree(retired, ignore_errors=True)
 
 
-def publish_nsp(source, dest, record):
-    """Stage and verify the NSP, then publish a recoverable pair."""
+def publish_nsp(source, dest, record, extra=None):
+    """Stage and verify all artifacts, then publish with rollback on failure."""
     directory = os.path.dirname(dest)
     with tempfile.TemporaryDirectory(prefix=".o2n-publish-", dir=directory) as stage:
         staged = os.path.join(stage, "title.nsp")
@@ -658,23 +678,37 @@ def publish_nsp(source, dest, record):
         with open(meta, encoding="utf-8") as f:
             if json.load(f) != record:
                 raise OSError("staged metadata failed verification")
+        changes = [(dest, staged), (dest + ".json", meta)]
+        for index, (target, src) in enumerate(extra or []):
+            if target not in publication_extras(dest) or target in [p for p, _ in changes]:
+                raise ValueError("invalid publication target")
+            staged_extra = None
+            if src is not None:
+                staged_extra = os.path.join(stage, "extra-%d" % index)
+                shutil.copyfile(src, staged_extra)
+                if sha256_of(src) != sha256_of(staged_extra):
+                    raise OSError("staged artifact failed verification")
+            changes.append((target, staged_extra))
         with publication_lock(dest):
             recover_publication(dest)
             journal = dest + ".publication"
             backup = os.path.join(stage, "backup")
             os.mkdir(backup)
             present = []
-            for index, target in enumerate((dest, dest + ".json")):
+            for index, (target, _) in enumerate(changes):
                 exists = os.path.exists(target)
                 present.append(exists)
                 if exists:
                     shutil.copyfile(target, os.path.join(backup, str(index)))
             with open(os.path.join(backup, "state.json"), "w", encoding="utf-8") as f:
-                json.dump(present, f)
+                json.dump({"names": [os.path.basename(p) for p, _ in changes], "present": present}, f)
             os.replace(backup, journal)
             try:
-                os.replace(staged, dest)
-                os.replace(meta, dest + ".json")
+                for target, src in changes:
+                    if src is not None:
+                        os.replace(src, target)
+                    elif os.path.exists(target):
+                        os.unlink(target)
                 os.replace(journal, os.path.join(stage, "committed"))
             except BaseException:
                 recover_publication(dest)
@@ -702,6 +736,51 @@ def icon_stamp(path):
     return sha256_of(path) if path else None
 
 
+# Control RomFS icon names, in the same order as the 16 NACP language slots.
+NACP_ICON_NAMES = ("AmericanEnglish", "BritishEnglish", "Japanese", "French", "German",
+                   "LatinAmericanSpanish", "Spanish", "Italian", "Dutch", "CanadianFrench",
+                   "Portuguese", "Russian", "Korean", "TraditionalChinese", "SimplifiedChinese",
+                   "BrazilianPortuguese")
+
+
+def control_icons(prof):
+    """Validated local icon bytes by Control RomFS filename; no network access."""
+    def read_icon(path):
+        try:
+            with open(path, "rb") as f:
+                data = f.read(ICON_MAX + 1)
+        except OSError as exc:
+            die("cannot read icon %s: %s" % (path, exc.strerror))
+        why = icon_problem(data)
+        if why:
+            die("icon %s is %s" % (path, why))
+        return data
+
+    fallback = read_icon(prof["icon"]) if prof.get("icon") else None
+    directory = prof.get("icon_dir")
+    if not directory:
+        return {"icon_AmericanEnglish.dat": fallback} if fallback else {}
+    if not os.path.isdir(directory):
+        die("icon_dir %s is not a directory" % directory)
+    icons = {}
+    for language in NACP_ICON_NAMES:
+        name = "icon_" + language + ".dat"
+        path = os.path.join(directory, name)
+        if os.path.isfile(path):
+            icons[name] = read_icon(path)
+    fallback = icons.get("icon_AmericanEnglish.dat", fallback)
+    if fallback is None:
+        die("icon_dir needs icon_AmericanEnglish.dat or a fallback icon")
+    return {"icon_" + lang + ".dat": icons.get("icon_" + lang + ".dat", fallback)
+            for lang in NACP_ICON_NAMES}
+
+
+def write_control_icons(prof, directory):
+    for name, data in control_icons(prof).items():
+        with open(os.path.join(directory, name), "xb") as f:
+            f.write(data)
+
+
 def wrapper_inputs(prof):
     """Fingerprint the effective inputs used to construct the wrapper."""
     fix = os.environ.get("O2N_WRAPPER_SHADER_FIX")
@@ -710,12 +789,18 @@ def wrapper_inputs(prof):
                                          "display_version", "save_size",
                                          "save_journal_size", "save_size_max", "save_journal_size_max", "gpu_mapped_buffers")}
     fields["author"] = prof.get("author") or "Ounce2NX"
-    fields["display_version"] = prof.get("display_version") or runtime_version()
+    fields["display_version"] = display_version(prof)
     fields["gpu_mapped_buffers"] = prof.get("gpu_mapped_buffers") == "on"
     fields["localized_names"] = {k: v for k, v in prof.items() if k.startswith("name.")}
+    if prof.get("icon_dir"):
+        fields["localized_icons"] = {name: hashlib.sha256(data).hexdigest()
+                                     for name, data in control_icons(prof).items()}
     fields["template"] = sha256_of(template)
     fields["pack_script"] = sha256_of(__file__)
     fields["shader_fix"] = sha256_of(fix) if fix else None
+    ini = os.environ.get("O2N_WRAPPER_GAME_INI")
+    if ini:
+        fields["game_ini"] = sha256_of(ini)
     return fields
 
 
@@ -951,14 +1036,33 @@ def update_problem(profile, base, now):
     return ""
 
 
+# The GUI asks repeatedly for the same multi-gigabyte title. Reuse only a
+# successful digest for an unchanged file identity and timestamps.
+_verified_titles = {}
+
+
 def title_info(dest):
     """<name>.nsp.json, or None."""
-    try:
-        with open(dest + ".json") as f:
-            info = json.load(f)
-    except (OSError, ValueError):
+    if not os.path.isdir(os.path.dirname(os.path.abspath(dest))):
         return None
-    return info if isinstance(info, dict) else None
+    with publication_lock(dest):
+        recover_publication(dest)
+        try:
+            with open(dest + ".json", encoding="utf-8") as f:
+                info = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(info, dict):
+            return None
+        if "nsp_sha256" in info and os.path.isfile(dest):
+            st = os.stat(dest)
+            identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+                        info["nsp_sha256"])
+            if _verified_titles.get(dest) != identity:
+                if sha256_of(dest) != info["nsp_sha256"] or info["nsp_sha256"] == "unreadable":
+                    return None
+                _verified_titles[dest] = identity
+        return info
 
 
 def update_base(dest):
@@ -1234,6 +1338,27 @@ def room_problem(size, work, out, copied=0, onepass=False):
     return None
 
 
+def owned_work(root, prefix):
+    os.makedirs(root, exist_ok=True)
+    path = tempfile.mkdtemp(prefix=prefix, dir=root)
+    token = os.urandom(32).hex()
+    with open(os.path.join(path, ".o2n-owner"), "x", encoding="ascii") as f:
+        f.write(token)
+    return path, token
+
+
+def remove_owned_work(path, token):
+    try:
+        if os.path.islink(path) or os.path.islink(os.path.join(path, ".o2n-owner")):
+            return
+        with open(os.path.join(path, ".o2n-owner"), encoding="ascii") as f:
+            if f.read() != token:
+                return
+        shutil.rmtree(path)
+    except OSError:
+        pass
+
+
 def packed_work(folder, work, name="title"):
     """Where a packed title's RomFS, hacbrewpack's RomFS image and its NCA
     are made: O2N_WORK/<folder>/<name> (title, or dump for the module dump
@@ -1388,20 +1513,13 @@ def _pack_in_work(prof, tid, nso, npdmtool, nacptool, hac, keys, dest, work):
     print("pack-game: account save data 0x%x bytes, journal 0x%x; the game may grow them "
           "to 0x%x and 0x%x" % (save, journal, save_max, journal_max))
     icon = prof.get("icon")
-    if icon:
-        if not os.path.isfile(icon):
-            die("icon %s not found" % icon)
-        with open(icon, "rb") as f:
-            why = icon_problem(f.read())
-        if why:
-            die("icon %s is %s; convert it, for example: magick <in> -resize 256x256^ -gravity "
-                "center -extent 256x256 -strip -interlace none -quality 92 <out>.jpg" % (icon, why))
-        shutil.copyfile(icon, os.path.join(work, "control", "icon_AmericanEnglish.dat"))
+    write_control_icons(prof, os.path.join(work, "control"))
 
     romfs = ["--noromfs"]
     fix = os.environ.get("O2N_WRAPPER_SHADER_FIX")
     mapped = prof.get("gpu_mapped_buffers") == "on"
-    if fix or mapped:
+    ini = os.environ.get("O2N_WRAPPER_GAME_INI")
+    if fix or mapped or ini:
         folder = os.path.join(work, "romfs")
         os.makedirs(folder, exist_ok=True)
         if mapped:
@@ -1410,6 +1528,9 @@ def _pack_in_work(prof, tid, nso, npdmtool, nacptool, hac, keys, dest, work):
                 marker.write(b"on\n")
         if fix:
             shutil.copyfile(fix, os.path.join(folder, "shaders.fix.pack"))
+        if ini:
+            # Archive the matching SD configuration with this runtime-only title.
+            shutil.copyfile(ini, os.path.join(folder, "game.ini"))
         romfs = ["--romfsdir", folder]
     print("pack-game: packing %s (title %016x)" % (prof["name"], tid))
     keydir = tempfile.mkdtemp(prefix="o2n-keys-")
@@ -1432,7 +1553,7 @@ def _pack_in_work(prof, tid, nso, npdmtool, nacptool, hac, keys, dest, work):
     if inputs != wrapper_inputs(prof):
         die("wrapper inputs changed during the build; build it again")
     publish_nsp(os.path.join(work, "nsp", made[0]), dest,
-                {"icon": icon_stamp(icon), "runtime": runtime, "inputs": inputs})
+                {"icon": icon_stamp(icon), "runtime": runtime, "display_version": dver, "inputs": inputs})
     print("pack-game: %s" % dest)
 
 
@@ -1473,6 +1594,24 @@ def pack_runtime(args):
 
 
 def cmd_pack(args, progress=None):
+    selected = list(args)
+    if "--network" in selected[:-1]:
+        i = selected.index("--network")
+        selected = selected[:i] + selected[i + 2:]
+    for flag in ("--packed", "--runtime-only", "--module-dump", "--update"):
+        selected, _ = take_flag(selected, flag)
+    if len(selected) != 1:
+        return _cmd_pack(args, progress)
+    prof = read_profile(selected[0])
+    dest = o2n_profile.nsp_path(REPO, prof["name"], prof["folder"])
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with publication_lock(dest + ".build"):
+        with publication_lock(dest):
+            recover_publication(dest)
+        return _cmd_pack(args, progress)
+
+
+def _cmd_pack(args, progress=None):
     """progress(text, percent, seconds left or None), when given, hears how
     far a packed title is."""
     network = ""
@@ -1489,6 +1628,8 @@ def cmd_pack(args, progress=None):
     prof = read_profile(args[0])
     if not (packed or update or dump or network) and (runtime_only or not packed_choice(prof) or not prof.get("local_ini")):
         return pack_runtime(args)
+    if prof.get("icon_dir"):
+        die("localized icon_dir is supported for runtime-only wrappers")
     packed = packed or update
     # Without a flag, local.ini says: packed (unset: off); the module dump NSP
     # has a choice of its own (module_dump_packed; unset: as the title).
@@ -1554,33 +1695,22 @@ def cmd_pack(args, progress=None):
         dest = o2n_profile.update_path(REPO, prof["name"], prof["folder"])
     out_root = os.path.dirname(dest)
     os.makedirs(out_root, exist_ok=True)
-    # The module dump NSP has work folders of its own: it never empties
-    # the title's.
-    work = os.path.join(out_root, "work-" + prof["folder"] +
-                        ("-dump" if dump else "-update" if update else ""))
-    shutil.rmtree(work, ignore_errors=True)
-    # A packed title's big files: its RomFS and, without --onepass,
-    # hacbrewpack's RomFS image and NCA. The NSP is made beside the title, so
-    # it is moved, not copied.
-    big = packed_work(prof["folder"], work, "dump" if dump else "title") \
-        if packed and not update else work
-    if big != work:
-        other = not_a_builds(big)
-        if other:
-            die("the title is made in %s, which holds other files (%s). Move them to another "
-                "folder" % (big, other))
-        shutil.rmtree(big, ignore_errors=True)
-    for d in ("exefs", "control", "nsp", "tmp", "nca", "backup"):
-        os.makedirs(os.path.join(work if d in ("exefs", "control", "nsp") else big, d))
+    work, work_token = owned_work(out_root, "work-" + prof["folder"] + "-")
+    big, big_token = work, work_token
     try:
+        root = o2n_profile.user_path(os.environ.get("O2N_WORK", ""))
+        if packed and not update and root:
+            big, big_token = owned_work(os.path.join(os.path.abspath(root), prof["folder"]),
+                                       "o2n-" + ("dump-" if dump else "title-"))
+        for d in ("exefs", "control", "nsp", "tmp", "nca", "backup"):
+            os.makedirs(os.path.join(work if d in ("exefs", "control", "nsp") else big, d))
         pack_title(args[0], prof, tid, nso, (npdmtool, nacptool, hac), keys, dest, work, big,
                    record, without_shaders, progress, dump, network,
                    (full + BASE_EXT,) + base + (shaders,) if update else None)
     finally:
-        if packed:
-            # The staged tree holds links into the dump: removed, never followed.
-            shutil.rmtree(big, ignore_errors=True)
-            shutil.rmtree(work, ignore_errors=True)
+        if big != work:
+            remove_owned_work(big, big_token)
+        remove_owned_work(work, work_token)
 
 
 def text_in(stage, *names):
@@ -1631,15 +1761,7 @@ def pack_title(profile, prof, tid, nso, tools, keys, dest, work, big, record, wi
     print("pack-game: account save data 0x%x bytes, journal 0x%x; the game may grow them "
           "to 0x%x and 0x%x" % (save, journal, save_max, journal_max))
     icon = prof.get("icon")
-    if icon:
-        if not os.path.isfile(icon):
-            die("icon %s not found" % icon)
-        with open(icon, "rb") as f:
-            why = icon_problem(f.read())
-        if why:
-            die("icon %s is %s; convert it, for example: magick <in> -resize 256x256^ -gravity "
-                "center -extent 256x256 -strip -interlace none -quality 92 <out>.jpg" % (icon, why))
-        shutil.copyfile(icon, os.path.join(work, "control", "icon_AmericanEnglish.dat"))
+    write_control_icons(prof, os.path.join(work, "control"))
 
     romfs, watch, onepass = ["--noromfs"], None, has_onepass(hac)
     layout, version = "", update_version()
@@ -1728,31 +1850,23 @@ def pack_title(profile, prof, tid, nso, tools, keys, dest, work, big, record, wi
         if progress:
             progress("Writing the title", 99)
         info["packed"] = record
+    extra = []
     if update:
         info["id"], info["version"] = update[1]["id"], version
     elif not dump:
-        # Nothing here belongs to the new title: what an update needs of the
-        # one before, and its update.
         old_update = o2n_profile.update_path(REPO, prof["name"], prof["folder"])
-        for p in (dest + BASE_EXT, old_update, old_update + ".json"):
-            if os.path.isfile(p):
-                os.remove(p)
         base = read_base(layout) if layout else None
         if base:
             sd = sdftp_mod()
             info["id"], info["fix_only"] = base[0], fix_only_keys(sd, sd.read_profile(profile))
             info["files"] = text_in(stage, PACKED_GAME, o2n_card.FILES_NAME)
             info["build"] = text_in(stage, PACKED_BUILD).strip()
-            os.replace(layout, dest + BASE_EXT)
-    # Beside dest: a rename, also over the title from before. A copy that
-    # stopped would leave a cut title that counts as built.
+        extra = [(dest + BASE_EXT, layout if base else None),
+                 (old_update, None), (old_update + ".json", None)]
     try:
-        os.replace(os.path.join(work, "nsp", made[0]), dest)
+        publish_nsp(os.path.join(work, "nsp", made[0]), dest, info, extra)
     except OSError as e:
-        die("cannot replace %s (%s). Is another program reading it?" % (dest, e.strerror))
-    with open(dest + ".json", "w") as f:
-        json.dump(info, f)
-    shutil.rmtree(work, ignore_errors=True)
+        die("cannot publish %s (%s). Is another program reading it?" % (dest, e))
     print("pack-game: %s" % dest)
 
 

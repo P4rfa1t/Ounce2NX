@@ -72,7 +72,7 @@ PERF_PROFILES = ("0x92220007", "0x92220008", "0x00020004", "0x00010000")
 # whether the title carries the game's files (packed: on or off; unset:
 # off; scripts/pack-game.py pack --packed or --runtime-only) and whether the
 # module dump NSP does (module_dump_packed: on or off; unset: as the title).
-PATH_KEYS = ("exefs", "icon", "shader_pack", "movie_pack", "pictures", "ue_aes_key_file", "dlc")
+PATH_KEYS = ("exefs", "icon", "icon_dir", "shader_pack", "movie_pack", "pictures", "ue_aes_key_file", "dlc")
 MOVIE_DEFAULTS = {"movie_size": "1280x720", "movie_fps": "30"}
 MOVIE_MAX = (1280, 720)  # the largest movie_size (o2n_movies.py --max)
 LOCAL_KEYS = PATH_KEYS + ("handheld_clocks", "movie_size", "movie_fps", "dlc_off", "packed",

@@ -862,7 +862,7 @@ def doctor_checks():
     folder = os.path.join(out_root, "packs") if out_root else work_root()
     out.append(check("output", "Shader pack folder", ["shaders"] if titles else ["nsp", "shaders"],
                      not why, why or folder, path=out_root or work_root()))
-    ffmpeg, ffmpeg_why = ffmpeg_check()
+    ffmpeg, _, ffmpeg_why = ffmpeg_check()
     out.append(check("ffmpeg", "ffmpeg (VP9)", ["movies"], not ffmpeg_why,
                      ffmpeg_why or ffmpeg, optional=True))
     astc, astc_why = astc_check()
@@ -1558,13 +1558,14 @@ def modules_first(info):
 
 
 def nsp_record(info, path=None):
-    """The title's <name>.nsp.json (pack-game.py), or None."""
+    """Read the same recovered and verified metadata as the packer."""
+    target = path or nsp_path(info)
+    if not (os.path.isfile(target + '.json') or os.path.isdir(target + '.publication')):
+        return None
     try:
-        with open((path or nsp_path(info)) + ".json") as f:
-            record = json.load(f)
+        return script('pack_game', 'pack-game.py').title_info(target)
     except (OSError, ValueError):
         return None
-    return record if isinstance(record, dict) else None
 
 
 def update_record(info):
@@ -2805,7 +2806,7 @@ def push_asset_image(sd, card, profile, folder, flags, stamp):
     def packed(source, out, **kwargs):
         if os.path.realpath(source) != os.path.realpath(root):
             raise Failure("wrong_dump", "Texture overrides belong to a different dump.")
-        return original(source, out, overrides=[overlay], **kwargs)
+        return original(source, out, overrides=[overlay, *kwargs.pop("overrides", ())], **kwargs)
 
     pack.packed_image = packed
     try:
@@ -2828,19 +2829,18 @@ def movie_program(name):
 
 
 def ffmpeg_check():
-    """(ffmpeg's path, None) when ffmpeg and ffprobe are there and ffmpeg
-    encodes VP9 (libvpx-vp9); else (None, why)."""
+    """Return (ffmpeg, ffprobe, error) after checking VP9 support."""
     ffmpeg, ffprobe = movie_program("ffmpeg"), movie_program("ffprobe")
     if not ffmpeg or not ffprobe:
-        return None, "not found" if not ffmpeg else "ffprobe not found"
+        return None, None, "not found" if not ffmpeg else "ffprobe not found"
     try:
         r = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True,
                            errors="replace", timeout=20)
     except (OSError, subprocess.SubprocessError) as e:
-        return None, "%s does not run (%s)" % (ffmpeg, e)
-    if "libvpx-vp9" not in r.stdout:
-        return None, "%s has no libvpx-vp9 encoder" % ffmpeg
-    return ffmpeg, None
+        return None, None, "%s does not run (%s)" % (ffmpeg, e)
+    if r.returncode or "libvpx-vp9" not in r.stdout:
+        return None, None, "%s has no libvpx-vp9 encoder" % ffmpeg
+    return ffmpeg, ffprobe, None
 
 
 def movie_target(folder):
@@ -4564,9 +4564,9 @@ def copy_now(info, folder):
             packs += [os.path.abspath(movies), file_stamp(movies)]
     if sd.placeholders_on(dict(info["local"], shader_placeholders=profile_choice(
             sd, folder, "shader_placeholders"))):
-        packs.append("placeholders")
+        packs.extend(["placeholders", now["pack"]])
     if packs and now["romfs"]:
-        now["romfs"] = [now["romfs"]] + packs
+        now["romfs"] = [now["romfs"], "embedded-v2", *packs]
     now["dlc"] = dlc_copy_stamp(info, folder, have_dump)
     return now
 
@@ -6317,12 +6317,13 @@ def cmd_install(args):
     try:
         res = send_nsps(nsps, way, host)
     except Failure as e:
-        if e.code == "console" and nsps == [update_path(info)]:
-            # The console may not have the title the update is for any more:
-            # the next install brings both.
+        if e.code == "console" and not dump:
+            # A failed install can leave the installed build uncertain.
             forget_build(folder)
         raise
     recorded = went(res)
+    if not recorded and not dump:
+        forget_build(folder)
     used = res.way if res.way in INSTALL_WAYS else way
     if recorded and dump:
         record_module_dump(folder, info, used, dump_stamp)
@@ -6392,10 +6393,8 @@ def send_nsps(nsps, way, host):
 
 
 def went(res):
-    """Whether the console has the title now. USB: the installer's exit comes
-    only when every install worked. LAN: its DROP comes after a failure too; a
-    title it did not read whole was not installed."""
-    return res.ended == "exit" or res.complete
+    """Only an explicit successful completion confirms installation."""
+    return res.ended == "exit"
 
 
 def sent_result(res, way):
@@ -6450,8 +6449,15 @@ def cmd_install_file(args):
     host = install_host(way)
     # From before it goes, as in cmd_install.
     own, stamp = title_of(path), file_stamp(path)
-    res = send_nsps([path], way, host)
+    try:
+        res = send_nsps([path], way, host)
+    except Failure as e:
+        if e.code == "console" and own and own[1] != module_dump_path(own[0]):
+            forget_build(own[0]["folder"])
+        raise
     recorded = bool(own) and went(res)
+    if own and not recorded and own[1] != module_dump_path(own[0]):
+        forget_build(own[0]["folder"])
     used = res.way if res.way in INSTALL_WAYS else way
     if recorded:
         info, nsp = own

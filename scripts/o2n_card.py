@@ -75,6 +75,16 @@ class CardError(Exception):
     fix = ""  # what helps, where it is known
 
 
+def card_component(name):
+    """Validate a single portable download name, independent of host OS."""
+    device = name.split('.', 1)[0].rstrip().upper()
+    if (not name or name.endswith((' ', '.')) or any(ord(c) < 32 or c in '/\\:<>"|?*' for c in name)
+            or device in ('CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$')
+            or (len(device) == 4 and device[:3] in ('COM', 'LPT') and device[3] in '0123456789¹²³')):
+        raise CardError('invalid download name: %r' % name)
+    return name
+
+
 def files_listed(rel, top):
     """Whether a file at rel (a path from a list's folder, '/' between
     names) may be listed, as o2n_files_listed says: never what the console
@@ -935,8 +945,8 @@ class FtpCard(Card):
 
     def list(self, path):
         try:
-            return sorted(posixpath.basename(n) for n in self.ftp.nlst(path)
-                          if posixpath.basename(n) not in (".", ".."))
+            return sorted(card_component(posixpath.basename(n)) for n in self.ftp.nlst(path)
+                          if posixpath.basename(n) not in ("", ".", ".."))
         except (error_perm, error_temp):
             return []
 

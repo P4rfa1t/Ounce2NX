@@ -53,6 +53,8 @@ import hashlib
 import json
 import mmap
 import os
+import stat
+import tempfile
 import shutil
 import struct
 import sys
@@ -823,15 +825,38 @@ def load_marker(out):
         return {}
 
 
+def check_output_path(root, target):
+    root = Path(root).absolute()
+    parts = Path(target).absolute().relative_to(root).parts
+    current = root
+    for part in ('', *parts):
+        if part == '..':
+            raise Error('bad_name', 'output outside extraction folder')
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISLNK(info.st_mode) or
+                getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise Error('exists', '%s is a link or reparse point' % current)
+
+
 def save_marker(out, d, name=MARKER):
     path = os.path.join(out, name)
-    with open(path + ".tmp", "w", encoding="utf-8") as f:
+    check_output_path(out, path)
+    with tempfile.NamedTemporaryFile('w', dir=out, delete=False, encoding='utf-8') as f:
         json.dump(d, f, indent=1, sort_keys=True)
-    os.replace(path + ".tmp", path)
+    try:
+        os.replace(f.name, path)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
 
 
 def drop_parts(folder):
     for top, _dirs, names in os.walk(folder):
+        for sub in _dirs:
+            check_output_path(folder, os.path.join(top, sub))
         for n in names:
             if n.endswith(PART):
                 os.remove(os.path.join(top, n))
@@ -865,6 +890,8 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
     rel = target_of(k)
     folder = os.path.join(out, rel)
     ident = {"size": len(nup.mm), "toc_sha256": nup.toc_sha}
+    for target in (folder, os.path.join(out, MARKER), os.path.join(out, RESUME)):
+        check_output_path(out, target)
     marker = load_marker(out)
     started = set(marker.get("started", [])) if marker.get("nup") == ident else set()
     if os.path.lexists(folder) and rel not in started:
@@ -874,6 +901,7 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
     tasks, dlc = [(rel, k, files, dirs)], []
     for a in addons(nup, k) if only is None and with_dlc and not isinstance(nup, Nca) else []:
         arel = target_of(a)
+        check_output_path(out, os.path.join(out, arel))
         if os.path.lexists(os.path.join(out, arel)) and arel not in started:
             say("%s: %s is there already and was not written from this NUP; left as it is" %
                 (what(a), os.path.join(out, arel)))
@@ -896,7 +924,8 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
     def done_already(top, parts, i):
         p = os.path.join(top, *(x.decode("utf-8", "surrogateescape") for x in parts))
         try:
-            if os.path.islink(p) or os.path.getsize(p) != nup.files[i][1]:
+            check_output_path(out, p)
+            if os.path.getsize(p) != nup.files[i][1]:
                 return False
             record = checkpoint["completed"].get(os.path.relpath(p, out))
             expected = nup.files[i][2]
@@ -926,8 +955,7 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
         if jrel in started:
             for parts in [(), *_d]:
                 d = os.path.join(top, *(x.decode("utf-8", "surrogateescape") for x in parts))
-                if os.path.islink(d):
-                    raise Error("exists", "%s is a symbolic link" % d)
+                check_output_path(out, d)
             drop_parts(top)
             # Overlap independent reads and hashes, bounding read buffers and
             # futures. Publish checkpoint entries only on the planning thread.
@@ -966,6 +994,7 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
                                             len(jfiles), gib(sum(nup.files[i][1] for _, i in jfiles)), top))
         for parts in jdirs:
             d = os.path.join(top, *(x.decode("utf-8", "surrogateescape") for x in parts))
+            check_output_path(out, d)
             if os.path.lexists(d) and (not os.path.isdir(d) or os.path.islink(d)):
                 raise Error("exists", "%s is there and is no folder" % d)
             os.makedirs(d, exist_ok=True)
@@ -975,6 +1004,7 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
             nonlocal done, last, written
             parts, i = item
             path = os.path.join(top, *(x.decode("utf-8", "surrogateescape") for x in parts))
+            check_output_path(out, path)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             digest = hashlib.sha256() if resume and nup.files[i][2] is None else None
             try:

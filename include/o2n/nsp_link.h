@@ -2,9 +2,9 @@
 
 /*
  * How a title comes from a computer to the console: Tinfoil's USB protocol,
- * and the network install of Awoo Installer (a list on TCP port 2000, then
- * HTTP). Ounce2NX's desktop app speaks both, as other programs do
- * (scripts/o2n_nspinstall.py has the computer's side in words). Between the
+ * and a paired LAN session (a list on TCP port 2000, then HTTP).
+ * Ounce2NX's desktop app speaks both (scripts/o2n_nspinstall.py has the
+ * computer's side in words). Between the
  * two Ounce2NX apps the console also says how each title ended, and which
  * bytes it checks as it has them already (o2n/nsp_install.h, have), so that
  * the computer shows how far it is:
@@ -55,6 +55,11 @@ typedef bool (*O2nLinkStop)(void *ctx);
 
 typedef struct {
     bool lan, ours; /* over the network; from Ounce2NX's desktop app */
+    uint32_t peer; /* network byte order */
+    char pairing[33];
+    char peer_name[16];
+    char used_pairs[128][33];
+    unsigned used_pair_count;
     O2nLinkPipe pipe;
     O2nLinkStop stop;
     void *ctx;

@@ -41,7 +41,7 @@ const Choices FOURTH_CORE = {"Off", "Runtime", "Runtime + game"};
 const uint32_t FOURTH_CORE_VALUE[] = {0, 2, 1};
 // Frame generation: O2nFrameGen; its target: o2n_fg_target_choice.
 const Choices FRAME_GEN = {"Off", "Quality", "Performance"};
-const Choices FRAME_GEN_TARGET = {"60 fps", "30 fps", "Auto"};
+const Choices FRAME_GEN_TARGET = {"60 fps", "45 fps", "30 fps", "Auto"};
 
 const char* const CLOSE_FIRST = "Close the game first";
 
@@ -60,6 +60,10 @@ struct Model
     // that fails, cfg is again what the game will read.
     bool save()
     {
+        if (!configLoaded) {
+            std::memcpy(&cfg, &saved, sizeof(cfg));
+            return false;
+        }
         if (std::memcmp(&cfg, &saved, sizeof(cfg)) == 0) {
             return true;
         }
@@ -73,7 +77,7 @@ struct Model
 
     int index;
     std::string folder, path; // of its settings.ini
-    bool packed, running, complete;
+    bool packed, running, complete, configLoaded;
     std::shared_ptr<O2nGameInfo> info;
     const O2nGameInfo* gi;     // zeroed without a game.ini
     const O2nGameInfo* loaded; // gi, or nullptr without a game.ini
@@ -126,7 +130,7 @@ Model::Model(int at) : index(at)
     gi = info.get();
     loaded = g.hasInfo ? gi : nullptr;
     o2n_config_repair(path.c_str());
-    o2n_config_load(&cfg, path.c_str());
+    configLoaded = o2n_config_load(&cfg, path.c_str());
     o2n_config_defaults(&def);
     if (loaded) {
         o2n_config_game_defaults(&cfg, gi);
@@ -168,6 +172,9 @@ class SettingsPage : public Pane
   public:
     explicit SettingsPage(std::shared_ptr<Model> model) : m(model)
     {
+        if (!m->configLoaded) {
+            addText(o2n::ui::tr("o2n/release/settings_read_failed"), color::warn());
+        }
         if (!m->complete) {
             // A packed title puts a missing game.ini back when it starts, but
             // leaves one that does not load.
@@ -263,7 +270,9 @@ class SettingsPage : public Pane
     void save()
     {
         if (!m->save()) {
-            trouble(o2n::ui::tr("o2n/release/couldn_t_save_the_settings"), o2n::ui::tr("o2n/release/check_the_free_space_on_the_sd_card"));
+            trouble(o2n::ui::tr("o2n/release/couldn_t_save_the_settings"),
+                    o2n::ui::tr(m->configLoaded ? "o2n/release/check_the_free_space_on_the_sd_card"
+                                                : "o2n/release/settings_read_failed"));
         }
         refresh();
     }
@@ -348,7 +357,8 @@ class GraphicsPage : public SettingsPage
                        },
                        [this, gi] { return o2n_framegen_inactive(gi, &m->cfg, m->network); }});
             addChoice(o2n::ui::tr("o2n/release/frame_generation_target"),
-                      {[] { return Choices{"60 fps", "30 fps", o2n::ui::tr("o2n/common/auto")}; },
+                      {[] { return Choices{"60 fps", o2n::ui::tr("o2n/release/fg_45_fps"),
+                                          "30 fps", o2n::ui::tr("o2n/common/auto")}; },
                        [](const O2nConfig& c) { return (int)o2n_fg_target_choice(&c); },
                        [this](int i) { o2n_fg_target_set(&m->cfg, (uint32_t)i); },
                        [this, gi] {

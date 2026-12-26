@@ -312,7 +312,7 @@ def write_pack(out, ranges):
 
 
 def read_pack(path):
-    """A pack's ranges: [{path, file_size, offset, length, check}]."""
+    """A pack's ranges: [{path, file_size, offset, length, at, check}]."""
     with open(path, "rb") as f:
         head = f.read(HEADER)
         if len(head) < HEADER or head[:8] != MAGIC:
@@ -320,15 +320,18 @@ def read_pack(path):
         n, esz = struct.unpack_from("<II", head, 8)
         if esz != ENTRY or n > 1 << 16:
             raise Error("%s: an unknown pack layout" % path)
+        size = os.fstat(f.fileno()).st_size
         table = f.read(ENTRY * n)
     if len(table) < ENTRY * n:
         raise Error("%s is cut short" % path)
     out = []
     for i in range(n):
         e = table[i * ENTRY:(i + 1) * ENTRY]
-        fs, off, ln, _at, chk = struct.unpack_from("<QQQQQ", e, 0x100)
+        fs, off, ln, at, chk = struct.unpack_from("<QQQQQ", e, 0x100)
+        if not ln or off + ln > fs or at < HEADER + len(table) or at + ln > size:
+            raise Error("%s: invalid movie range %d" % (path, i))
         out.append({"path": e[:PATH_MAX].split(b"\0", 1)[0].decode(errors="replace"),
-                    "file_size": fs, "offset": off, "length": ln, "check": chk})
+                    "file_size": fs, "offset": off, "length": ln, "at": at, "check": chk})
     return out
 
 

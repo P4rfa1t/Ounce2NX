@@ -213,6 +213,34 @@ void settle(Stationed s)
     }
 }
 
+bool approve(Stationed s, const O2nLink& l, const char* name)
+{
+    auto answer = std::make_shared<std::atomic<int>>(0);
+    std::string title = name;
+    std::string detail = std::string(l.peer_name) + "\n" + std::string(l.pairing, 8);
+    brls::sync([s, answer, title, detail] {
+        if (!s->shown || s->leave) {
+            *answer = -1;
+            return;
+        }
+        auto box = column();
+        box->setPadding(44, 40, 44, 40);
+        box->addView(text(o2n::ui::tr("o2n/release/confirm_install"), 24));
+        box->addView(text(fit(title, 20, 560), 20));
+        box->addView(text(o2n::ui::tr("o2n/release/compare_pairing"), 18));
+        box->addView(text(detail, 18));
+        auto d = new brls::Dialog(box);
+        d->setCancelable(false);
+        d->addButton(o2n::ui::tr("o2n/release/cancel"), [answer] { *answer = -1; });
+        d->addButton(o2n::ui::tr("o2n/release/confirm_install_button"), [answer] { *answer = 1; });
+        d->open();
+    });
+    while (!*answer && !s->leave) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return *answer == 1 && !s->leave;
+}
+
 void serve(Stationed s, O2nLink& l)
 {
     bool good = true;
@@ -226,6 +254,13 @@ void serve(Stationed s, O2nLink& l)
                 }
             });
             return;
+        }
+        if (l.lan && !approve(s, l, src.name)) {
+            O2nNspEnd end{};
+            end.kind = O2N_NSP_STOPPED;
+            o2n_link_result(&l, &end);
+            good = false;
+            break;
         }
         O2nNspEnd end = install(s, src, "");
         good = end.kind == O2N_NSP_OK;

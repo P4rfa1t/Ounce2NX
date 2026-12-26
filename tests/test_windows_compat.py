@@ -259,6 +259,33 @@ class PackNacpTests(TemporaryTreeTests):
             packer.fix_nacp(path, 0, {"name.ja": "空" * 171})
         self.assertEqual(path.read_bytes(), result)
 
+    def test_localized_icons_fill_missing_languages_and_reject_invalid(self):
+        packer = o2n_engine.script("pack_game", "pack-game.py")
+        directory = self.root / "icons"
+        directory.mkdir()
+        default = (REPO / "src/settings/icon.jpg").read_bytes()
+        # Add a valid JPEG comment segment to distinguish the localized icon.
+        localized = default[:2] + b"\xff\xfe\x00\x03x" + default[2:]
+        (directory / "icon_AmericanEnglish.dat").write_bytes(default)
+        chinese = directory / "icon_SimplifiedChinese.dat"
+        chinese.write_bytes(localized)
+        profile = {"icon_dir": str(directory)}
+        icons = packer.control_icons(profile)
+        self.assertEqual(len(icons), 16)
+        self.assertEqual(icons[chinese.name], localized)
+        self.assertEqual(icons["icon_Japanese.dat"], default)
+        output = self.root / "control"
+        output.mkdir()
+        packer.write_control_icons(profile, str(output))
+        self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, icons)
+        chinese.write_bytes(b"not a JPEG")
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            packer.control_icons(profile)
+        (directory / "icon_AmericanEnglish.dat").unlink()
+        chinese.unlink()
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            packer.control_icons(profile)
+
     def test_fix_nacp_rejects_truncated_file(self):
         packer = o2n_engine.script("pack_game", "pack-game.py")
         path = self.root / "control.nacp"

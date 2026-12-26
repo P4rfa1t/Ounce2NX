@@ -188,7 +188,7 @@ Commands:
                                     each game had its own) into <dir>; with
                                     --game, that game's into <dir> and the
                                     shared ones into <dir>/shared. Plus
-                                    Atmosphère crash/fatal reports of the
+                                    Atmosph閻氱幎e crash/fatal reports of the
                                     titles of the profiles in games/ (and
                                     private/games/*.ini; with --game, of that
                                     game) only
@@ -211,6 +211,7 @@ import os
 import posixpath
 import re
 import struct
+import tempfile
 import sys
 import time
 from ftplib import Error as FtpError, error_temp
@@ -706,32 +707,83 @@ def push_romfs_pack(card, src, dest, full, skip=(), packs=None):
           flush=True)
 
 
+def materialize_converted(src, packs, overlay):
+    """Stage only changed files for loose and image transfers."""
+    for rel, (size, pieces, _) in o2n_romfs_pack.replacements(src, **packs).items():
+        target = download_path(overlay, *rel.split('/'))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, 'xb') as out:
+            for path, offset, count in pieces:
+                if path is None:
+                    out.seek(count, os.SEEK_CUR)
+                elif callable(path):
+                    out.write(path())
+                else:
+                    with open(path, 'rb') as source:
+                        source.seek(offset)
+                        while count:
+                            block = source.read(min(count, 1 << 20))
+                            if not block:
+                                raise ValueError('short converted input for %s' % rel)
+                            out.write(block)
+                            count -= len(block)
+            if out.tell() != size:
+                raise ValueError('wrong converted size for %s' % rel)
+            out.truncate(size)
+
+
 def push_image_romfs(card, prof, full, *, profile, mode=None, work_dir=None):
     src = romfs_source(prof)
     if not os.path.isdir(src):
         die("no romfs folder next to the profile's exefs (%s)" % src)
     dest = romfs_destination(prof["folder"], prof["version"])
+    packs = converted_packs(prof)
+    own = placeholders(prof, src, dest + '/romfs')
+    if own:
+        packs['placeholders'] = own
+    if mode is None and romfs_entries(src) > ROMFS_FOLDER_MAX:
+        mode = 'indexed'
+    with contextlib.ExitStack() as stack:
+        overlay = None
+        if packs and mode != 'indexed':
+            parent = work_dir or o2n_profile.work_root()
+            os.makedirs(parent, exist_ok=True)
+            overlay = stack.enter_context(tempfile.TemporaryDirectory(dir=parent))
+            materialize_converted(src, packs, overlay)
+        result = transfer_romfs(card, prof, full, profile, mode, work_dir, src, dest, packs, overlay)
+    for key, name in (('movies', MOVIES_NAME), ('pictures', PICTURES_NAME)):
+        sidecar = '%s/games/%s/%s' % (ROOT, prof['folder'], name)
+        if key in packs and card.size(sidecar) is not None and not card.remove(sidecar):
+            raise o2n_card.CardError('cannot retire %s' % sidecar)
+    return result
+
+
+def transfer_romfs(card, prof, full, profile, mode, work_dir, src, dest, packs, overlay):
     image_dir = dest + "/" + o2n_romfs_pack.IMAGE_DIR
     marker = image_dir + "/" + o2n_romfs_pack.MANIFEST
     index = dest + "/" + ROMFS_PACK_DIR + "/" + ROMFS_PACK_INDEX
     recover_image_cleanup(card, image_dir)
-    if mode == "indexed" or (mode is None and romfs_entries(src) > ROMFS_FOLDER_MAX):
-        push_romfs_pack(card, src, dest + "/romfs", full)
+    if mode == "indexed":
+        push_romfs_pack(card, src, dest + "/romfs", full, packs=packs)
         journal = image_dir + "/manifest.previous.o2n"
         if card.size(journal) is not None and not card.remove(journal):
             raise o2n_card.CardError("cannot remove RomFS cleanup journal %s" % journal)
-        if card.size(marker) is not None:
-            card.remove(marker)
+        if card.size(marker) is not None and not card.remove(marker):
+            raise o2n_card.CardError("cannot retire %s" % marker)
         return {"version": prof["version"], "image_id": None}
     packed = mode == "pack" or (mode is None and
                                 o2n_romfs_pack.exceeds_file_count(src, ROMFS_PACK_THRESHOLD))
     if not packed:
         _, dest, units = romfs_units(prof)
+        if overlay:
+            units = [unit for unit in units if not os.path.isfile(
+                os.path.join(overlay, os.path.relpath(unit[0], src)))]
+            push_romfs_units(card, dest, tree_units(overlay), True, 'Converted RomFS')
         if not units:
             card.mkdirs(dest)
         push_romfs_units(card, dest, units, full)
-        if card.size(index) is not None:
-            card.remove(index)
+        if card.size(index) is not None and not card.remove(index) and card.size(index) is not None:
+            raise o2n_card.CardError("cannot retire %s" % index)
         # Switch to loose data only after it is ready. The old chunks can
         # still be reused by another packed push or removed with Game data.
         journal = image_dir + "/manifest.previous.o2n"
@@ -751,7 +803,8 @@ def push_image_romfs(card, prof, full, *, profile, mode=None, work_dir=None):
     out = os.path.join(work_dir, "romfs-img")
     hide = read_romfs_hide(profile, prof)
     try:
-        with o2n_romfs_pack.packed_image(src, out, hide=hide,
+        options = {"overrides": [overlay]} if overlay else {}
+        with o2n_romfs_pack.packed_image(src, out, hide=hide, **options,
                                         progress=lambda line: print(line, flush=True)) as manifest:
             units = [(os.path.join(out, name), name, 0, size) for name, size in manifest.chunks()]
             push_romfs_units(card, image_dir, units, full)
@@ -759,8 +812,8 @@ def push_image_romfs(card, prof, full, *, profile, mode=None, work_dir=None):
                 card.put_bytes(previous.encode(), image_dir + "/manifest.previous.o2n")
             card.put_bytes(manifest.encode(), marker)
             recover_image_cleanup(card, image_dir)
-            if card.size(index) is not None:
-                card.remove(index)
+            if card.size(index) is not None and not card.remove(index) and card.size(index) is not None:
+                raise o2n_card.CardError("cannot retire %s" % index)
             return {"version": prof["version"], "image_id": manifest.id}
     except (OSError, ValueError) as e:
         die(str(e))
@@ -1413,14 +1466,14 @@ def read_clear_skip(path):
 
 
 def read_tiled_cache(path):
-    """The profile's 'gpu_tiled_cache = off|on|alternate' value, or None."""
+    """The profile's 'gpu_tiled_cache = off|on|alternate|mrt' value, or None."""
     lines = read_key_lines(path, "gpu_tiled_cache")
     if not lines:
         return None
     at, v = lines[-1]
     v = v.strip()
-    if v not in ("off", "on", "alternate"):
-        die("%s: gpu_tiled_cache must be off, on or alternate" % at)
+    if v not in ("off", "on", "alternate", "mrt"):
+        die("%s: gpu_tiled_cache must be off, on, alternate or mrt" % at)
     return v
 
 
@@ -2756,7 +2809,7 @@ def ini_text(profile, exefs=None):
                 key, v)
             print("game.ini: %s = %s" % (key, v))
     fc = read_choice(profile, "fourth_core", ("off", "on", "service"))
-    if fc in ("on", "service"):
+    if fc is not None:
         info += ("# What of the game's process runs on the console's core 3\n"
                  "# (docs/profile.md).\nfourth_core = %s\n" % fc)
         print("game.ini: fourth_core = %s" % fc)
@@ -2765,7 +2818,7 @@ def ini_text(profile, exefs=None):
         info += ("# Frame generation is offered, with this default (docs/profile.md).\n"
                  "frame_generation = %s\n" % fg)
         print("game.ini: frame_generation = %s" % fg)
-    fg_target = read_choice(profile, "frame_generation_target", ("60", "30", "auto"))
+    fg_target = read_choice(profile, "frame_generation_target", ("60", "45", "30", "auto"))
     if fg_target:
         info += ("# The Frame generation target row's default (docs/profile.md).\n"
                  "frame_generation_target = %s\n" % fg_target)
@@ -3690,6 +3743,23 @@ def cmd_frame_bench(card, args):
     print("  wrote %s (it stays: take it off with rm)" % remote)
 
 
+def download_path(root, *names):
+    root = os.path.realpath(root)
+    path = root
+    for name in names:
+        path = os.path.join(path, o2n_card.card_component(name))
+        if os.path.realpath(path) != path or os.path.commonpath([root, path]) != root:
+            raise o2n_card.CardError('unsafe download destination: %s' % path)
+    return path
+
+
+def download_log(card, remote, local):
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(local)) as tmp:
+        part = os.path.join(tmp, 'download')
+        card.get(remote, part)
+        os.replace(part, local)
+
+
 def log_sources(card, game):
     """(card folder, local subfolder) pairs of the logs to fetch: the game's
     own (o2n_log_dir) and the shared logs/ of older titles, or every game's."""
@@ -3698,6 +3768,7 @@ def log_sources(card, game):
                 (ROOT + "/logs", "shared")]
     out = [(ROOT + "/logs", "")]
     for f in sorted(card.list(ROOT + "/games")):
+        o2n_card.card_component(f)
         out.append(("%s/games/%s/logs" % (ROOT, f), f))
     return out
 
@@ -3758,16 +3829,17 @@ def cmd_pull_logs(card, args):
         names = [n for n in card.list(src) if not n.endswith(".part")]
         if not names:
             continue
-        to = os.path.join(dest, sub) if sub else dest
+        to = download_path(dest, sub) if sub else dest
         os.makedirs(to, exist_ok=True)
         for n in names:
-            card.get("%s/%s" % (src, n), os.path.join(to, n))
+            local = download_path(dest, sub, n) if sub else download_path(dest, n)
+            download_log(card, "%s/%s" % (src, n), local)
             print("  %s/%s (%d bytes)" % (to, n, os.path.getsize(os.path.join(to, n))))
             got += 1
     if not got:
         print("  no logs on the card yet")
     os.makedirs(dest, exist_ok=True)
-    # Atmosphère's reports, newest three per directory: for the profiles'
+    # Atmosph閻氱幎e's reports, newest three per directory: for the profiles'
     # titles, and for system programs from the last two days (a GPU driver
     # that stops takes the whole system down, and its report names
     # nvservices, not the game). Report names start with the Unix time.
@@ -3787,8 +3859,8 @@ def cmd_pull_logs(card, args):
         ours = sorted(n for n in reports if any(t in n.lower() for t in ids))
         system = sorted(n for n in reports if system_recent(n))
         for n in ours[-3:] + system[-3:]:
-            local = os.path.join(dest, posixpath.basename(rdir) + "-" + n)
-            card.get("%s/%s" % (rdir, n), local)
+            local = download_path(dest, posixpath.basename(rdir) + "-" + o2n_card.card_component(n))
+            download_log(card, "%s/%s" % (rdir, n), local)
             print("  %s (%d bytes)" % (local, os.path.getsize(local)))
 
 

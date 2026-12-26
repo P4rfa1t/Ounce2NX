@@ -19,6 +19,15 @@ The files read as one: `profile.ini`, then `patches/*.ini` in name order,
 then `local.ini`. A key in the wrong file stops the tools with the file and
 line.
 
+## Frame generation target
+
+For a profile that offers frame generation, set `frame_generation_target` to
+`60` (default), `45`, `30` or `auto`. The 45 FPS target uses three pictures
+per four 60 Hz refreshes with a repeating 1, 1, 2 refresh hold cadence.
+The phase continues between game presents. The player's settings can override
+the profile default. It also supports `frame_generation_delay` and
+`frame_generation_pace`.
+
 ## Shader replacements
 
 Use `shader_swap = @<option> <from> <to> [note]` for an optional replacement
@@ -74,6 +83,7 @@ Your own paths, never committed. Copy `games/local.ini.template` to
 |---|---|
 | `exefs` | the dump's `exefs` folder; the `romfs` folder beside it is used too |
 | `icon` | the home-screen icon: a 256x256 baseline JPEG, at most 128 KiB |
+| `icon_dir` | optional local directory of `icon_<NACP language>.dat` JPEGs for runtime-only wrappers; missing languages use `icon_AmericanEnglish.dat` or `icon` |
 | `shader_pack` | the game's shader pack |
 | `movie_pack` | the game's movie pack |
 | `ue_aes_key_file` | optional file for Unreal PAK and IoStore shader extraction, absolute or relative to `local.ini` |

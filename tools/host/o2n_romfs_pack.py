@@ -751,7 +751,8 @@ def archive_movies(o2n_movies, src, log):
     modules, which hold the file table: those movies keep their old length
     in the data then."""
     try:
-        found = o2n_movies.find_movies(src, o2n_movies.saved_modules(src, []))
+        with tempfile.TemporaryDirectory() as work:
+            found, _ = o2n_movies.scan_movies(src, o2n_movies.saved_modules(src, []), work)
     except (o2n_movies.Error, o2n_movies.o2n_cra.Error) as e:
         log("romfs pack: the old movies' rest is kept: %s" % e)
         return {}

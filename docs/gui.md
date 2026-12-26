@@ -55,6 +55,12 @@ Open the game in **Games**. The app shows the step to do next.
    **Install over LAN**. On Windows, [assign the driver](#usb) for USB first. The
    old version of the title is removed, your saves stay.
 
+   For LAN, update both the desktop app and the console Settings app. Use a
+   trusted network because the connection is unencrypted. Check the sender's
+   address and compare the eight characters on the console with the pairing
+   code in the desktop activity log. Confirm each expected title on the
+   console. Cancel if the address, code or title differs.
+
    With **Game files** set to **On the SD card** this step is **Copy**. When it
    is done, choose the title on the same page of the console, under **On the SD
    card**.

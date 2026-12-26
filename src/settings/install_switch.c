@@ -428,8 +428,42 @@ static uint32_t record(void *c, const O2nNspKey *key, const void *data, size_t s
         return rc;
     }
     u64 size_before = 0;
-    /* A title of the same version has the same key. */
-    void *before = record_of(SD, &k, &size_before);
+    void *before = NULL;
+    NcmContentMetaKey keys[KEYS];
+    s32 count = 0;
+    bool exists = false;
+    /* Establish absence separately from failure to read an existing record. */
+    rc = keys_of(SD, key->app, key->title_id, key->type, keys, &count);
+    if (R_SUCCEEDED(rc) && count == KEYS) {
+        rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    }
+    for (s32 i = 0; R_SUCCEEDED(rc) && i < count; i++) {
+        if (keys[i].version == k.version && keys[i].install_type == k.install_type) {
+            exists = true;
+            break;
+        }
+    }
+    if (R_SUCCEEDED(rc) && exists) {
+        rc = ncmContentMetaDatabaseGetSize(&g_db[SD], &size_before, &k);
+        if (R_SUCCEEDED(rc)) {
+            before = size_before ? malloc(size_before) : NULL;
+            if (!before) {
+                rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+            } else {
+                u64 capacity = size_before;
+                rc = ncmContentMetaDatabaseGet(&g_db[SD], &k, &size_before, before, capacity);
+                if (R_SUCCEEDED(rc) && size_before != capacity) {
+                    rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+                }
+            }
+        }
+    }
+    if (R_FAILED(rc)) {
+        free(before);
+        serviceClose(&am);
+        nsExit();
+        return rc;
+    }
     rc = ncmContentMetaDatabaseSet(&g_db[SD], &k, data, size);
     if (R_SUCCEEDED(rc)) {
         rc = ncmContentMetaDatabaseCommit(&g_db[SD]);

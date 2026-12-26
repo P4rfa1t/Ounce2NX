@@ -1,5 +1,6 @@
 """Audio overrides must leave uncertain assets alone."""
 
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -40,6 +41,6 @@ class Audio(unittest.TestCase):
     def test_verified_output(self):
         (self.root / "skip.wem").write_bytes(self.src.read_bytes())
         audio.main(["trim-dir", str(self.root), "--out", str(self.out), "--verify"])
-        self.assertEqual(list(self.out.iterdir()), [self.out / self.src.name])
+        self.assertEqual(os.listdir(self.out), [self.src.name])
         with wave.open(str(self.out / self.src.name)) as f:
             self.assertEqual(f.getparams()[:4], (2, 2, 48000, 4800))

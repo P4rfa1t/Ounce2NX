@@ -71,7 +71,7 @@ class ReviewTests(unittest.TestCase):
         prof = {'name': 'Example', 'folder': 'example', 'title_id': 1}
         with patch.object(pack, 'REPO', str(self.root)), patch.object(pack, 'runtime_version', return_value='1'), patch.dict(os.environ, {'O2N_WRAPPER_SHADER_FIX': str(fix)}):
             initial = pack.wrapper_inputs(prof)
-            for key, value in (('author', 'New'), ('display_version', '2'),
+            for key, value in (('author', 'New'), ('display_version', '2'), ('game_version', '3.2.0'),
                                ('gpu_mapped_buffers', 'on'), ('name.ja', 'New'),
                                ('save_size', 16384)):
                 self.assertNotEqual(initial, pack.wrapper_inputs(dict(prof, **{key: value})))

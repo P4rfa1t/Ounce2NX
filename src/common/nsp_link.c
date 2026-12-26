@@ -223,6 +223,9 @@ static O2nSocket dial(O2nLink *l, const char *url, const char **path)
         port > 65535 || inet_pton(AF_INET, ip, &a.sin_addr) != 1) {
         return -1;
     }
+    if (l->lan && (!l->pairing[0] || a.sin_addr.s_addr != l->peer)) {
+        return -1;
+    }
     *path = url + used;
     a.sin_port = htons((uint16_t)port);
     O2nSocket fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -299,8 +302,8 @@ static int ask(O2nLink *l, const char *url, const char *how, const char *path, c
     int len = !q ? -1
                  : snprintf(q, cap,
                             "%s %s HTTP/1.1\r\nHost: console\r\nUser-Agent: " O2N_LINK_NAME
-                            "\r\n%s%s%sContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                            how, path ? path : own, range ? "Range: bytes=" : "",
+                            "\r\nX-O2N-Pair: %s\r\n%s%s%sContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                            how, path ? path : own, l->pairing, range ? "Range: bytes=" : "",
                             range ? range : "", range ? "\r\n" : "", n, body ? body : "");
     int status = -1;
     if (len > 0 && sock_all(l, fd, q, (size_t)len, true) == 0) {
@@ -369,7 +372,9 @@ static int lan_wait(O2nLink *l, unsigned ms)
     if (!wait_for(l->listener, POLLIN, ms)) {
         return 0;
     }
-    O2nSocket fd = accept(l->listener, NULL, NULL);
+    struct sockaddr_in peer;
+    socklen_t peer_len = sizeof(peer);
+    O2nSocket fd = accept(l->listener, (struct sockaddr *)&peer, &peer_len);
     if (fd < 0) {
         return -1;
     }
@@ -385,7 +390,56 @@ static int lan_wait(O2nLink *l, unsigned ms)
         return 0; /* something else knocked: the port stays open */
     }
     l->list[n] = 0;
-    return split(l) ? 1 : 0;
+    /* Pairing is mandatory: unpaired legacy lists cannot trigger an install. */
+    if (n < 43 || memcmp(l->list, "O2NPAIR1 ", 9) || l->list[41] != '\n') {
+        return 0;
+    }
+    for (int i = 9; i < 41; i++) {
+        if (!((l->list[i] >= '0' && l->list[i] <= '9') ||
+              (l->list[i] >= 'a' && l->list[i] <= 'f'))) {
+            return 0;
+        }
+    }
+    memcpy(l->pairing, l->list + 9, 32);
+    l->pairing[32] = 0;
+    if (l->used_pair_count == 128) {
+        l->pairing[0] = 0;
+        return 0;
+    }
+    for (unsigned i = 0; i < l->used_pair_count; i++) {
+        if (!strcmp(l->used_pairs[i], l->pairing)) {
+            l->pairing[0] = 0;
+            return 0;
+        }
+    }
+    memcpy(l->used_pairs[l->used_pair_count++], l->pairing, sizeof(l->pairing));
+    l->peer = peer.sin_addr.s_addr;
+    if (!inet_ntop(AF_INET, &peer.sin_addr, l->peer_name, sizeof(l->peer_name))) {
+        l->pairing[0] = 0;
+        return 0;
+    }
+    memmove(l->list, l->list + 42, n - 41);
+    if (!split(l)) {
+        l->pairing[0] = 0;
+        return 0;
+    }
+    /* Reject addresses to any host other than the list sender before UI or I/O. */
+    for (uint32_t i = 0; i < l->titles; i++) {
+        const char *url = l->title[i];
+        if (!strncasecmp(url, "http://", 7)) url += 7;
+        char ip[64];
+        int port, used = 0;
+        struct in_addr address;
+        if (sscanf(url, "%63[0-9.]:%d%n", ip, &port, &used) != 2 ||
+            url[used] != '/' || port < 1 || port > 65535 ||
+            inet_pton(AF_INET, ip, &address) != 1 || address.s_addr != l->peer) {
+            l->pairing[0] = 0;
+            l->titles = 0;
+            return 0;
+        }
+    }
+    l->ours = true;
+    return 1;
 }
 
 /* The name of the file at the end of an address. */
