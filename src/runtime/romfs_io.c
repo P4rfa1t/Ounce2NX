@@ -641,10 +641,10 @@ void o2n_romfs_ahead_take(O2nAheadPeak *peak)
    The SD domain is distinct from the game's forwarded fsp-srv session.
    Horizon queues simultaneous demand sends on the same session (ipc.c).
    No worker, extra session or outstanding speculative request. */
-static uint32_t file_read(const O2nRomfsHandle *h, uint32_t entry, uint64_t off, uint64_t addr,
-                          uint64_t size, uint64_t left, uint64_t *got, O2nAheadPeak *request)
+static uint32_t file_read(const O2nRomfsHandle *h, uint32_t entry, uint32_t chunk, uint64_t off,
+                          uint64_t addr, uint64_t size, uint64_t left, uint64_t *got,
+                          O2nAheadPeak *request)
 {
-    uint32_t chunk = 0;
     if (!h->storage) {
         off += h->base;
     }
@@ -933,6 +933,7 @@ static uint32_t loose_file_read(const O2nRomfsServe *s, const O2nRomfsHandle *h,
 {
     *open_failed = false;
     const O2nRomfsHandle *leaf = h;
+    uint32_t k = 0;
     if (h->nparts) {
         /* The base of a handle in parts is its start in the run of parts;
            an IStorage handle's own base is added by o2n_romfs_file_read. */
@@ -948,7 +949,6 @@ static uint32_t loose_file_read(const O2nRomfsServe *s, const O2nRomfsHandle *h,
             }
             off = stored;
         }
-        uint32_t k;
         uint64_t in, left;
         if (!o2n_romfs_part_at(h->part_sizes, h->nparts, off, &k, &in, &left)) {
             *got = 0;
@@ -956,10 +956,11 @@ static uint32_t loose_file_read(const O2nRomfsServe *s, const O2nRomfsHandle *h,
         }
         leaf = &h->parts[k];
         off = in;
-        size = size < left ? size : left;
+        /* Bound both the requested read and its read-ahead to this part. */
+        limit = limit < left ? limit : left;
     }
     if (!leaf->lazy) {
-        return file_read(leaf, entry, off, addr, size, limit, got, request);
+        return file_read(leaf, entry, k, off, addr, size, limit, got, request);
     }
     O2nRomfsHandle t;
     uint32_t rc = lazy_take(s, leaf->lazy, &t);
@@ -967,7 +968,7 @@ static uint32_t loose_file_read(const O2nRomfsServe *s, const O2nRomfsHandle *h,
         *open_failed = true; /* lazy_open logged it, a few times at most */
         return rc;
     }
-    rc = file_read(&t, entry, off, addr, size, limit, got, request);
+    rc = file_read(&t, entry, k, off, addr, size, limit, got, request);
     lazy_give(leaf->lazy);
     return rc;
 }
@@ -1054,7 +1055,7 @@ static uint32_t read_with(const O2nRomfsHandle *h, uint32_t entry, uint64_t off,
     uint64_t done = 0;
     while (done < size) {
         uint64_t got = 0;
-        uint32_t rc = file_read(h, entry, off + done, addr + done, size - done,
+        uint32_t rc = file_read(h, entry, 0, off + done, addr + done, size - done,
                                 limit - off - done, &got, request);
         if (rc || !got) {
             return rc ? rc : O2N_FS_RC_OUT_OF_RANGE;

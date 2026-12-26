@@ -23,8 +23,10 @@ static uint32_t svcSendSyncRequest(uint32_t session)
     uint64_t flags = o2n_rd32(tls + 16);
     uint64_t addr = o2n_rd32(tls + 12) | ((flags >> 28) << 32) |
                     (((flags >> 2) & 0x3fffff) << 36);
-    last_off = o2n_rd64(tls + 72);
-    last_size = o2n_rd64(tls + 80);
+    bool storage = o2n_rd32(tls + 4) == 16;
+    uint32_t object = o2n_rd32(tls + 36);
+    last_off = o2n_rd64(tls + (storage ? 64 : 72));
+    last_size = o2n_rd64(tls + (storage ? 72 : 80));
     assert(last_size == o2n_rd32(tls + 8));
     if (!writable) {
         /* A direct IPC fallback must see an untouched guest buffer. */
@@ -40,7 +42,8 @@ static uint32_t svcSendSyncRequest(uint32_t session)
     reply = last_size - short_once;
     short_once = false;
     for (uint64_t i = 0; i < reply; i++) {
-        ((uint8_t *)(uintptr_t)addr)[i] = (uint8_t)((last_off + i) / 4096);
+        /* Distinguish the second part and allow reads beyond either part. */
+        ((uint8_t *)(uintptr_t)addr)[i] = (uint8_t)((last_off + i) / 4096 + (object == 6 ? 8 : 0));
     }
     return 0;
 }
@@ -72,6 +75,59 @@ static void read_at(uint64_t off, uint64_t size)
     for (uint64_t i = 0; i < size; i++) {
         assert(buf[i] == (uint8_t)((off + i) / 4096));
     }
+}
+
+static void test_loose_parts(bool lazy)
+{
+    uint64_t sizes[] = {32 * K, 32 * K};
+    O2nRomfsLazy objects[] = {{.lazy = 1, .object = 5}, {.lazy = 1, .object = 6}};
+    O2nRomfsHandle parts[] = {file, {.session = 1, .object = 6}};
+    O2nRomfsHandle split = {.parts = parts, .part_sizes = sizes, .nparts = 2};
+    if (lazy) {
+        parts[0].lazy = &objects[0];
+        parts[1].lazy = &objects[1];
+        o2n_romfs_io_set_lazy(objects, 1, 2, "");
+    }
+    o2n_romfs_io_set(NULL, &split, NULL, NULL);
+    O2nAheadPeak request = {.size = 4 * K};
+    for (unsigned i = 5; i < 7; i++) {
+        assert(!own_read(&g_base, 0, i * 4 * K, (uintptr_t)buf, 4 * K, 64 * K, &request));
+    }
+    assert(last_off == 24 * K && last_size == 8 * K);
+
+    o2n_romfs_io_set(NULL, &split, NULL, NULL);
+    unsigned before = sends;
+    for (unsigned i = 0; i < 16; i++) {
+        assert(!own_read(&g_base, 0, i * 4 * K, (uintptr_t)buf, 4 * K, 64 * K, &request));
+        for (unsigned j = 0; j < 4 * K; j++) {
+            assert(buf[j] == i);
+        }
+        if (i % 8 == 1) {
+            assert(last_off == 4 * K && last_size == 28 * K);
+        }
+    }
+    assert(sends == before + 4 && g_ahead.prefetches == 2 && g_ahead.hits == 12);
+    assert(!objects[0].refs && !objects[1].refs);
+}
+
+static void test_storage_base(void)
+{
+    O2nRomfsHandle parts[] = {
+        {.session = 1, .object = 5, .storage = true, .base = 64 * K},
+        {.session = 1, .object = 5, .storage = true, .base = 128 * K},
+    };
+    uint64_t got;
+    assert(!o2n_romfs_file_read(&parts[0], 4 * K, (uintptr_t)buf, 4 * K, &got));
+    assert(got == 4 * K && last_off == 68 * K && buf[0] == 17);
+    o2n_romfs_io_init_image(&parts[0], 32 * K);
+    assert(!o2n_romfs_io_read(&g_base, 4 * K, (uintptr_t)buf, 4 * K));
+    assert(last_off == 68 * K && buf[0] == 17);
+
+    uint64_t sizes[] = {32 * K, 32 * K};
+    O2nRomfsHandle split = {.parts = parts, .part_sizes = sizes, .nparts = 2, .base = 28 * K};
+    o2n_romfs_io_set(NULL, &split, NULL, NULL);
+    assert(!o2n_romfs_io_read_file(0, 0, (uintptr_t)buf, 8 * K));
+    assert(buf[0] == 23 && buf[4 * K] == 32 && last_off == 128 * K && last_size == 4 * K);
 }
 
 int main(void)
@@ -156,6 +212,10 @@ int main(void)
     assert(last_size == 12 * K);
     assert(!o2n_romfs_io_read(o2n_romfs_io_base(), 28 * K, (uintptr_t)buf, 8 * K));
     assert(buf[0] == 7 && buf[4096] == 0 && last_off == 0);
+
+    test_storage_base();
+    test_loose_parts(false);
+    test_loose_parts(true);
 
     O2nRomfsLazy lazy = {.lazy = 1, .object = 5};
     file.lazy = &lazy;
