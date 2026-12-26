@@ -266,7 +266,7 @@ static void release_before_boundary(void)
     assert(is_resident(BASE) && !is_resident(BASE + PAGE));
 }
 
-static void boot_probe_cleanup(void)
+static void boot_probe_cleanup(bool fault_survivor)
 {
     const uint64_t start = BASE + PAGE, size = 4 * CHUNK - 2 * PAGE;
     const uint64_t first = BASE + CHUNK, second = first + CHUNK;
@@ -279,21 +279,41 @@ static void boot_probe_cleanup(void)
     assert(!o2n_gb_back(&gb, first, 1, &ops));
     O2nGbUnmapResult result = phys_unmap(second + PAGE, PAGE);
     assert(!result.rc && result.removed == PAGE && gb.out == CHUNK - PAGE);
-    assert(o2n_gb_is_out(&gb, second) && !o2n_gb_is_out(&gb, second + PAGE));
-    assert(o2n_gb_is_out(&gb, second + 2 * PAGE));
-    assert(!o2n_gb_back(&gb, second, 1, &ops) && !gb.out);
-    assert(is_resident(second) && !is_resident(second + PAGE) && is_resident(second + 2 * PAGE));
+    assert(maps == 3 && !unmaps && gb.fragments == 1);
+    assert(!o2n_gb_full_out(&gb, second));
+    for (uint64_t at = second; at < second + CHUNK; at += PAGE) {
+        assert(o2n_gb_is_out(&gb, at) == (at != second + PAGE));
+        assert(!is_resident(at));
+    }
+    uint64_t end;
+    bool backed;
+    assert(!query(second + PAGE, &end, &backed) && !backed);
+    if (fault_survivor) {
+        /* The boot probe now accesses the surviving sparse page before
+           expecting physical backing. The released page must stay a hole. */
+        uint64_t lo = second, hi = second + CHUNK;
+        assert(o2n_gb_query(&gb, second, &lo, &hi) && hi == second + PAGE);
+        assert(!o2n_gb_fragment_fault(&gb, second, &ops));
+        assert(maps == 4 && gb.faults == 1 && gb.out == CHUNK - 2 * PAGE);
+        assert(!o2n_gb_is_out(&gb, second));
+        assert(!query(second, &end, &backed) && backed && end == second + PAGE);
+        assert(!query(second + PAGE, &end, &backed) && !backed);
+        assert(!o2n_gb_is_out(&gb, second + PAGE));
+        assert(o2n_gb_fragment_fault(&gb, second + PAGE, &ops) == UINT32_MAX);
+        assert(o2n_gb_is_out(&gb, second + 2 * PAGE) && !is_resident(second + 2 * PAGE));
+    }
 
-    /* Match the boot cleanup request, including both unmapped edges. */
+    /* With no survivor fault, these are exactly the two cleanup runs in
+       the failed r4 boot log. Faulting the survivor extends the first run. */
     query_split = first; /* Split a resident run into adjacent query blocks. */
     result = phys_unmap(BASE, 4 * CHUNK);
     assert(!result.rc && result.removed == size - PAGE && unmaps == 2);
-    expect_run(0, start, 2 * CHUNK);
-    expect_run(1, second + 2 * PAGE, 2 * CHUNK - 3 * PAGE);
+    expect_run(0, start, second - start + (fault_survivor ? PAGE : 0));
+    expect_run(1, second + CHUNK, CHUNK - PAGE);
     for (uint64_t addr = BASE; addr < BASE + 4 * CHUNK; addr += PAGE) {
-        assert(!is_resident(addr));
+        assert(!is_resident(addr) && !o2n_gb_is_out(&gb, addr));
     }
-    assert(!gb.out && !phys_unmap(BASE, 4 * CHUNK).removed && unmaps == 2);
+    assert(!gb.out && !gb.fragments && !phys_unmap(BASE, 4 * CHUNK).removed && unmaps == 2);
 }
 
 static void sparse_reuse(void)
@@ -688,7 +708,9 @@ int main(void)
     reset();
     release_before_boundary();
     reset();
-    boot_probe_cleanup();
+    boot_probe_cleanup(false);
+    reset();
+    boot_probe_cleanup(true);
     reset();
     sparse_reuse();
     reset();

@@ -3212,10 +3212,19 @@ static bool own_self_test(void)
         }
         if (ok) {
             probe_stage("partially unmap second deferred chunk");
+            /* A partial unmap splits a deferred zero chunk into sparse
+               pages. The surviving pages stay deferred until accessed. */
             ok = !probe_release_own(second + page, page) &&
-                 !o2n_gb_is_out(g, second) &&
+                 !o2n_gb_full_out(g, second) && o2n_gb_is_out(g, second) &&
+                 !o2n_gb_is_out(g, second + page) &&
                  !probe_query(&mi, second + page) && mi.type == MemType_Unmapped &&
-                 !probe_query(&mi, second) && mi.type == MemType_Heap;
+                 !probe_query(&mi, second) && mi.type == MemType_Unmapped &&
+                 probe_read("fault in surviving deferred page", second, 0) &&
+                 !o2n_gb_is_out(g, second) &&
+                 !probe_query(&mi, second) && mi.type == MemType_Heap &&
+                 !o2n_gb_is_out(g, second + page) &&
+                 !probe_query(&mi, second + page) && mi.type == MemType_Unmapped &&
+                 o2n_gb_is_out(g, second + 2 * page);
         }
         if (undo_rc) {
             g_probe_last = undo_rc;

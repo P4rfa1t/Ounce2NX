@@ -4,6 +4,19 @@ Integration status for `0.1.7.1-r4-dev` as of 2026-12-27. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
 
+## December 27 - r4 own-memory boot hotfix
+
+The Switch 1 boot failure was caused by the stale eager-backing assertion in
+`own_self_test`. Commit `cb73aea` changed partial zero-chunk unmaps to preserve
+surviving pages as sparse deferred masks. The probe now checks the released
+page, faults in a survivor, verifies its physical backing, then cleans up.
+The host regression reproduces both cleanup runs from the failure trace and
+checks sparse fault and hole accounting.
+
+The four focused UCRT64 C11 suites passed at `-O2` with warnings as errors.
+The patched-uam Docker build `fcfaa79f86d2f29a` passed runtime map, public-tree
+and ELF/NSO Build ID checks. The rebuilt runtime awaits Switch 1 validation.
+
 ## December 27 - Issue 21 runtime checks
 
 The timestamp ring now holds 1024 entries. FG close retains GPU resources
