@@ -4,6 +4,31 @@ Release and integration status for `v0.1.7.1-r2` as of 2026-12-25. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
 
+## December 26 - NVN copy GPU address guard and H.264 cut-in optimization (pending hardware)
+
+- `src/runtime/nvn_dk.c` now guards `OP_COPY_BUF`, `OP_COPY_B2T`,
+  `OP_COPY_T2B` and `clear_buffer()` against null GPU addresses and unmapped
+  `0 + sub_offset` addresses from failed OOM pools. The copy checks include
+  texel-buffer addresses `dh->gpu` and `sh->gpu`. If `o2n_nvn_gpu_pool()`
+  returns `-1`, the guard scans live pools, including virtual reservations
+  and partial ranges. It also checks display, stand-in and native texture
+  ranges. The frame benchmark preserves `FP_NO_SET` and bounds pass IDs.
+- `src/runtime/movie_priv.h` and `src/runtime/movie.c` set `MV_INCAP_H264`
+  to 1 MiB per input buffer, down from 4 MiB, saving 12 MiB across four
+  slots. In `src/runtime/video_mem.c`, `o2n_video_mem_alloc()` retries OOM
+  maps up to 16 times using `o2n_reclaim_release_reserve()` and
+  `o2n_commit_oom_wait()`. The object passed the FP/SIMD check for
+  `GAME_THREAD_OBJS`. In `src/runtime/movie_vpx.c`, `decode_avc()` uses
+  `o2n_vpx_alloc_buffer()` for launcher-heap fallback and publishes the
+  first frame's `fmt_sent` only after allocation and conversion succeed.
+- All 25 UCRT64 C11 host tests passed, including `tests/test_movie_core.c`
+  and `tests/test_video_mem.c`. The focused copy-guard harness also passed.
+  The devkitA64 Docker build produced `o2n-game.nso` with build ID
+  `cc4f7fbf8f456515`. License map, build-ID, movie epoch regression and
+  `check-public-tree.sh` checks passed. Switch hardware retest is pending,
+  especially the Persona 3 Reload battle Persona-change cut-in under
+  memory pressure.
+
 ## December 25 v0.1.7.1-r2 release
 
 - **Raw SD swap spill optimization** (`include/o2n/zram.h`,

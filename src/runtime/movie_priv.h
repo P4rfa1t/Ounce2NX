@@ -24,6 +24,7 @@
 #define MV_MAX_DEC 4
 /* An input buffer: a VP9 1080p packet is far smaller (nxnative's bound). */
 #define MV_INCAP (4u << 20)
+#define MV_INCAP_H264 (1u << 20)
 
 #define MV_TYPE_H264 1
 #define MV_TYPE_VP8 2

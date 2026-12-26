@@ -23523,17 +23523,66 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
     ds_mark(q, O2N_DT_NONE, DS_MID);
 }
 
+/* Copy records carry translated pitch addresses. Whole pools, virtual pool
+   reservations and ordinary partial blocks are indexed. The stand-in and
+   private texture blocks can also be returned to the game. Internal staging
+   copies use their own deko3d blocks directly, outside these records. */
+static bool copy_gpu_addr_ok(uint64_t gpu)
+{
+    if (!gpu || gpu >= (1ull << 40)) { /* includes shader pool tokens and DK_GPU_ADDR_INVALID */
+        return false;
+    }
+    const int pool = o2n_nvn_gpu_pool(gpu);
+    if (pool > 0) {
+        return true;
+    }
+    if (g_standin && gpu - dkMemBlockGetGpuAddr(g_standin) < STANDIN_SIZE) {
+        return true;
+    }
+    for (uint32_t i = 0; i < g_native_tex_n; i++) {
+        const NvnTexHost *h = nvn_tex_host(g_native_tex[i]);
+        if (h && h->native_mb && gpu - h->gpu < h->ibytes) {
+            return true;
+        }
+    }
+    /* A lost index cannot prove membership. Walk the service thread's pool
+       blocks in that case, including virtual reservations with no memblock.
+       Also check display-only ranges, which are deliberately unindexed. */
+    for (uint32_t i = 0, top = nvn_pools_top(); i < top; i++) {
+        const NvnPoolHost *h = &g_nvn.pools[i];
+        if (!__atomic_load_n(&h->used, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        if (pool < 0 && __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 &&
+            h->gpu && gpu - h->gpu < h->size) {
+            return true;
+        }
+        for (const NvnRange *r = h->ranges; r; r = r->next) {
+            if ((pool < 0 || r->disp_only) && r->mb && r->gpu && gpu - r->gpu < r->hi - r->lo) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* nvnCommandBufferClearBuffer: 4 KiB of the value written inline, then
    doubled by copies inside the buffer (each after the one before it). */
 static void clear_buffer(NvnQueueHost *q, const RecClearBuf *r)
 {
     DkCmdBuf cb = q->cb;
-    if (!r->dst || !r->size || (r->dst & 3) || (r->size & 3) || r->size > 0xFFFFFFFFull) {
+    if (!copy_gpu_addr_ok(r->dst)) {
+        ONCE("NVN: OP_CLEAR_BUF invalid destination 0x%lx, 0x%lx bytes; skipped",
+             (unsigned long)r->dst, (unsigned long)r->size);
+        return;
+    }
+    if (!r->size || (r->dst & 3) || (r->size & 3) || r->size > 0xFFFFFFFFull) {
         ONCE("NVN: ClearBuffer of 0x%lx bytes at 0x%lx (not 4-byte aligned, or too large); "
              "skipped",
              (unsigned long)r->size, (unsigned long)r->dst);
         return;
     }
+    pool_lifecycle_buffer_write(r->dst);
     static uint32_t fill[1024];
     for (uint32_t i = 0; i < 1024; i++) {
         fill[i] = r->value;
@@ -27544,6 +27593,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_COPY_BUF: {
         const RecCopyBuf *r = pl;
+        if (!copy_gpu_addr_ok(r->src) || !copy_gpu_addr_ok(r->dst)) {
+            ONCE("NVN: OP_COPY_BUF invalid address, src 0x%lx, dst 0x%lx, 0x%lx bytes; skipped",
+                 (unsigned long)r->src, (unsigned long)r->dst, (unsigned long)r->size);
+            break;
+        }
         pool_lifecycle_buffer_write(r->dst);
         fp_note(q, true);
         if (r->size && r->size <= 0xFFFFFFFFull) {
@@ -27559,6 +27613,12 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_COPY_B2T: {
         const RecCopyB2T *r = pl;
+        if (!copy_gpu_addr_ok(r->src)) {
+            ONCE("NVN: OP_COPY_B2T invalid source 0x%lx, region %dx%dx%d, strides %ld/%ld; skipped",
+                 (unsigned long)r->src, r->r.width, r->r.height, r->r.depth,
+                 (long)r->row, (long)r->image);
+            break;
+        }
         if (!bc_region_fits(&r->dst, &r->r)) {
             break;
         }
@@ -27574,6 +27634,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (dh && dh->ok && dh->buffer && dh->tbuf_bpp) {
             /* A texel buffer: its texels are one line in memory, so the copy
                is a buffer copy. */
+            if (!copy_gpu_addr_ok(dh->gpu)) {
+                ONCE("NVN: OP_COPY_B2T invalid texel buffer 0x%lx, %d texels of %u bytes; skipped",
+                     (unsigned long)dh->gpu, r->r.width, dh->tbuf_bpp);
+                break;
+            }
             if (r->r.x >= 0 && r->r.width > 0 && r->r.height <= 1 && r->r.depth <= 1 &&
                 (uint64_t)r->r.x + (uint64_t)r->r.width <= dh->width) {
                 fp_transfer(q, O2N_PT_B2T, (uint64_t)r->r.width * dh->tbuf_bpp);
@@ -27612,6 +27677,12 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         /* The reverse of OP_COPY_B2T: the game reads a texture region back
            into a buffer (copy strides 0: packed). */
         const RecCopyT2B *r = pl;
+        if (!copy_gpu_addr_ok(r->dst)) {
+            ONCE("NVN: OP_COPY_T2B invalid destination 0x%lx, region %dx%dx%d, strides %ld/%ld; skipped",
+                 (unsigned long)r->dst, r->r.width, r->r.height, r->r.depth,
+                 (long)r->row, (long)r->image);
+            break;
+        }
         if (!bc_region_fits(&r->src, &r->r)) {
             break;
         }
@@ -27624,6 +27695,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         fp_note(q, true);
         const NvnTexHost *sh = r->src.tex ? nvn_tex_host(r->src.tex) : NULL;
         if (sh && sh->ok && sh->buffer && sh->tbuf_bpp) {
+            if (!copy_gpu_addr_ok(sh->gpu)) {
+                ONCE("NVN: OP_COPY_T2B invalid texel buffer 0x%lx, %d texels of %u bytes; skipped",
+                     (unsigned long)sh->gpu, r->r.width, sh->tbuf_bpp);
+                break;
+            }
             if (r->r.x >= 0 && r->r.width > 0 && r->r.height <= 1 && r->r.depth <= 1 &&
                 (uint64_t)r->r.x + (uint64_t)r->r.width <= sh->width) {
                 fp_transfer(q, O2N_PT_T2B, (uint64_t)r->r.width * sh->tbuf_bpp);
@@ -27914,7 +27990,6 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         clear_texture(q, pl);
         break;
     case OP_CLEAR_BUF:
-        pool_lifecycle_buffer_write(((const RecClearBuf *)pl)->dst);
         clear_buffer(q, pl);
         break;
     case OP_DISPATCH_INDIRECT: {
@@ -31977,7 +32052,7 @@ static void fp_run_read(uint64_t frame)
 }
 
 static bool fb_mark(NvnQueueHost *q, uint32_t kind);
-static void fb_own_mark(uint32_t at, uint8_t kind, uint8_t shape);
+static void fb_own_mark(uint32_t at, uint8_t kind, uint16_t shape);
 
 /* A timestamp of kind `kind` (O2N_PT_*) on the queue that presents: before
    and after a submit's commands, and at render-target binds inside a timed
@@ -33066,7 +33141,8 @@ typedef struct {
     /* The kept frame's own timestamps: their places in g_fp.cpu, kinds and
        passes. */
     uint32_t own_at[FB_MARKS];
-    uint8_t own_kind[FB_MARKS], own_shape[FB_MARKS];
+    uint8_t own_kind[FB_MARKS];
+    uint16_t own_shape[FB_MARKS];
     uint64_t own_ts[FB_MARKS]; /* for fb_order, with read */
     FbKeep keep[FB_KEEPS];
     uint16_t hash[FB_KEEP_HASH]; /* by address: 1 + keep's index, 0 none */
@@ -33132,7 +33208,8 @@ static struct {
     volatile FpMark *cpu;
     DkGpuAddr gpu;
     uint32_t marks;
-    uint8_t kind[FB_MARKS], shape[FB_MARKS];
+    uint8_t kind[FB_MARKS];
+    uint16_t shape[FB_MARKS];
     FbSet set[256];
     DkShader flat; /* ps=const */
     bool has_flat;
@@ -33201,7 +33278,7 @@ static bool fb_mark(NvnQueueHost *q, uint32_t kind)
                                                     DkCounter_FragmentShaderInvocations};
         const uint32_t k = g_fb.marks++;
         g_fb.kind[k] = (uint8_t)kind;
-        g_fb.shape[k] = (uint8_t)g_fp.cur;
+        g_fb.shape[k] = (uint16_t)g_fp.cur;
         for (uint32_t c = 0; c < FB_REPORTS; c++) {
             dkCmdBufReportCounter(q->cb, k_ctr[c],
                                   g_fb.gpu + (k * FB_REPORTS + c) * sizeof(FpMark));
@@ -33215,7 +33292,7 @@ static bool fb_mark(NvnQueueHost *q, uint32_t kind)
 
 /* A timestamp of the frame being kept (fp_mark): its place in g_fp.cpu, its
    kind, the pass that ended there. */
-static void fb_own_mark(uint32_t at, uint8_t kind, uint8_t shape)
+static void fb_own_mark(uint32_t at, uint8_t kind, uint16_t shape)
 {
     FbRoom *m = g_fb.room;
     if (g_fb.nown < FB_MARKS) {
@@ -33888,7 +33965,7 @@ static uint64_t fb_sum(bool own)
     const FbRoom *m = g_fb.room;
     const uint32_t n = own ? g_fb.nown : g_fb.marks;
     const uint8_t *kind = own ? m->own_kind : g_fb.kind;
-    const uint8_t *shape = own ? m->own_shape : g_fb.shape;
+    const uint16_t *shape = own ? m->own_shape : g_fb.shape;
     uint64_t all = 0;
     memset(g_fb.set, 0, sizeof(g_fb.set));
     for (uint32_t k = 1; k < n; k++) {
@@ -33898,9 +33975,12 @@ static uint64_t fb_sum(bool own)
         if (kind[k] == O2N_PT_SUBMIT_START || !a->ts || b->ts < a->ts) {
             continue;
         }
+        all += b->ts - a->ts;
+        if (shape[k] >= O2N_PT_SHAPES) {
+            continue;
+        }
         FbSet *s = &g_fb.set[shape[k]];
         s->ticks += b->ts - a->ts;
-        all += b->ts - a->ts;
         if (!own) {
             s->vs += b[1].value - a[1].value;
             s->fs += b[2].value - a[2].value;

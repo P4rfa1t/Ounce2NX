@@ -335,6 +335,7 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
        the worker skip it until the constructor's inputs are in place
        (o2n_mv_init leaves started false and no packet queued). */
     O2nMovieDec *d = NULL;
+    uint32_t incap = type == MV_TYPE_H264 ? MV_INCAP_H264 : MV_INCAP;
     for (uint32_t i = 0; i < MV_MAX_DEC && !d; i++) {
         O2nMovieDec *e = &g_o2n_movie.dec[i];
         o2n_spin_lock(&e->lk);
@@ -343,7 +344,7 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
             memset((uint8_t *)e + o, 0, sizeof(*e) - o);
             e->gen = (e->gen + 1) & 0xffffff;
             e->key = (i + 1) | (e->gen << 8);
-            o2n_mv_init(&e->c, MV_INCAP, O2N_MV_NOUT);
+            o2n_mv_init(&e->c, incap, O2N_MV_NOUT);
             d = e;
         }
         o2n_spin_unlock(&e->lk);
@@ -354,10 +355,10 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
         return;
     }
     for (int i = 0; i < O2N_MV_NIN; i++) {
-        uint8_t *p = o2n_video_mem_alloc(MV_INCAP);
+        uint8_t *p = o2n_video_mem_alloc(incap);
         if (!p) {
             O2N_ERR("movie: decoder %p: no video memory for its %u MiB of input buffers",
-                    (void *)self, (O2N_MV_NIN * MV_INCAP) >> 20);
+                    (void *)self, (O2N_MV_NIN * incap) >> 20);
             o2n_spin_lock(&d->lk);
             for (int k = 0; k < i; k++) {
                 o2n_video_mem_free(d->in[k]);
@@ -641,8 +642,8 @@ static uint32_t hk_get_input(void **self, int32_t i, void *buf)
     if (!buf || i < 0 || i >= O2N_MV_NIN) {
         return O2N_MV_BAD_ARG;
     }
-    SDK(FnSetData, buf_set_data)(buf, d->in[i], MV_INCAP);
-    SDK(FnSetRange, buf_set_range)(buf, 0, (int)MV_INCAP);
+    SDK(FnSetData, buf_set_data)(buf, d->in[i], d->c.in_cap);
+    SDK(FnSetRange, buf_set_range)(buf, 0, (int)d->c.in_cap);
     return 0;
 }
 
@@ -658,7 +659,7 @@ static uint32_t hk_send_input(void **self, int32_t i, int32_t off, int32_t size,
     o2n_spin_lock(&d->lk);
     uint32_t epoch = d->epoch;
     bool in_range = i >= 0 && i < O2N_MV_NIN && off >= 0 && size > 0 &&
-                    (uint64_t)(uint32_t)off + (uint32_t)size <= MV_INCAP;
+                    (uint64_t)(uint32_t)off + (uint32_t)size <= d->c.in_cap;
     if (!d->w && in_range && d->type != MV_TYPE_H264) {
         const uint8_t *p = d->in[i] + off;
         sized = d->type == MV_TYPE_VP9 ? o2n_vp9_frame_size(p, (size_t)size, &d->w, &d->h)

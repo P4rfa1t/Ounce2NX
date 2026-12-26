@@ -4,6 +4,10 @@
 #include "o2n/log.h"
 #include "o2n/slab.h"
 
+#ifdef __SWITCH__
+#include "o2n/reclaim.h"
+#endif
+
 /* The slab tracks virtual runs. Forcing whole pages keeps its metadata out of
    the unbacked range. A run stays reserved until its unmap succeeds, so an
    allocation on another decoder cannot reuse it during the SVC. */
@@ -28,6 +32,16 @@ void *o2n_video_mem_alloc(size_t size)
     }
     size_t mapped = o2n_slab_size(&g_video, p);
     uint32_t rc = o2n_commit_svc_map((uintptr_t)p, mapped);
+#ifdef __SWITCH__
+    /* The slab run stays reserved across retries. Like gate.c's map_wait,
+       release reserve first, then ask the supervisor if more is needed. */
+    for (unsigned t = 0; t < 16 && o2n_commit_rc_waits(rc); t++) {
+        if (!o2n_reclaim_release_reserve(0)) {
+            (void)o2n_commit_oom_wait(&g_o2n_commit);
+        }
+        rc = o2n_commit_svc_map((uintptr_t)p, mapped);
+    }
+#endif
     if (rc) {
         o2n_slab_free(&g_video, p);
         if (!__atomic_exchange_n(&g_map_failed, true, __ATOMIC_RELAXED)) {

@@ -535,15 +535,8 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
             out_h = 1024;
         }
     }
-    bool changed = d->fmt_sent && (d->w != out_w || d->h != out_h);
-    *format = !d->fmt_sent;
-    if (*format) {
-        d->w = out_w;
-        d->h = out_h;
-        d->fmt_sent = true;
-        d->bt709 = pic.bt709;
-        d->full = pic.full;
-    }
+    bool first_format = !d->fmt_sent;
+    bool changed = !first_format && (d->w != out_w || d->h != out_h);
     o2n_spin_unlock(&d->lk);
     if (changed) {
         /* Never reinterpret an already held client slot at a new size. */
@@ -552,7 +545,7 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
     uint32_t need = (uint32_t)o2n_nv12_size(out_w, out_h);
     if (d->frm_cap[s] < need) {
         o2n_vpx_free(d->frm[s]);
-        d->frm[s] = o2n_video_mem_alloc(need);
+        d->frm[s] = o2n_vpx_alloc_buffer(need);
         d->frm_cap[s] = d->frm[s] ? need : 0;
     }
     if (!d->frm[s]) {
@@ -560,6 +553,16 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
     }
     if (!o2n_avc_copy_scaled(a, d->frm[s], out_w, out_h)) {
         return -4;
+    }
+    *format = first_format;
+    if (first_format) {
+        o2n_spin_lock(&d->lk);
+        d->w = out_w;
+        d->h = out_h;
+        d->fmt_sent = true;
+        d->bt709 = pic.bt709;
+        d->full = pic.full;
+        o2n_spin_unlock(&d->lk);
     }
     pk->pts = pic.pts;
     d->cvt_ns += now_ns() - t1;
