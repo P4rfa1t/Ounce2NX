@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "o2n/commit.h"
+#include "o2n/gpu_cold_pool.h"
 /* Configure once before starting the game. */
 void o2n_reclaim_audit_enable(bool enabled, bool hold);
 void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below, uint32_t piece_kib,
@@ -187,7 +188,7 @@ static inline bool o2n_gpu_cold_pressure(bool enabled, uint64_t left)
 static inline bool o2n_gpu_cold_allowed(uint64_t size, uint32_t idle, int live,
                                         bool writable, bool fenced)
 {
-    return size >= (32ull << 20) && idle >= 300 && live == 0 && !writable && fenced;
+    return size >= O2N_GPU_COLD_MIN && idle >= 300 && live == 0 && !writable && fenced;
 }
 
 /* Partial or full backing alone is not evidence of a drained texture pool. */

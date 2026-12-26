@@ -82,6 +82,10 @@ int main(void)
     assert(((256u + alignment - 1) & -alignment) == 256u);
     assert(o2n_nvn_device_info(0x3a, &v));
     assert(v == (int32_t)O2N_VMAP_PAGE && v == 65536);
+    assert(o2n_nvn_device_info(0x74, &v) && v == 0);
+    v = -1;
+    assert(o2n_nvn_device_info(0x7a, &v) && v == 0);
+    assert(!o2n_nvn_device_info(UINT32_MAX, &v));
     assert(o2n_nvn_device_info(0x85, &v));
     assert(v == 32);
 

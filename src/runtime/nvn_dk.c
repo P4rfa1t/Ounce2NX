@@ -12064,7 +12064,7 @@ static void l2_wait_list(NvnQueueHost *q)
  * it where the game reads it, for the frame pacing summary (sc_done). A
  * count the game acts on cannot be seen in a picture; the line shows what it
  * was given. */
-#define TS_PENDING 256u
+#define TS_PENDING 1024u
 typedef struct {
     uint64_t gpu;   /* the report; 0: converted or given up */
     DkFence *fence; /* passed once its submit is done; NULL: not submitted yet */
@@ -29294,8 +29294,8 @@ static uint32_t win_fini(uint32_t slot)
             dkQueueWaitIdle(g_nvn.queues[i].q);
         }
     }
-    if (o2n_fg_queue()) {
-        dkQueueWaitIdle(o2n_fg_queue()); /* its presents to this window */
+    if (!o2n_fg_drain()) { /* keep the window backing its pending presents */
+        return k_fail;
     }
     if (w->sc) {
         g_sc_cache.interval = w->sc_interval;
@@ -29317,8 +29317,9 @@ bool o2n_nvn_close_windows(void)
         return false;
     }
     for (uint32_t i = 0; i < NVN_MAX_WINDOWS; i++) {
-        if (g_nvn.wins[i].sc) {
-            win_fini(i + 1);
+        if (g_nvn.wins[i].sc && win_fini(i + 1) != 0) {
+            GUARD_END(&guard);
+            return false;
         }
     }
     swapchain_cache_destroy();
@@ -31876,6 +31877,9 @@ static uint32_t device_reset(void)
         }
         g_nvn.pools[i].state = 0;
     }
+    if (!o2n_fg_fini()) { /* The queue still owns device and swapchain resources. */
+        return k_fail;
+    }
     swapchain_cache_destroy();
     big_fini();
     o2n_nvn_vpool_device_reset();
@@ -31946,7 +31950,6 @@ static uint32_t device_reset(void)
     g_ui_count = g_ui_keys = 0;
     ovl_fini();
     o2n_up_fini();
-    o2n_fg_fini();
     g_probe_failed = false;
     /* Every block and queue made on the device goes with it: the start-up
        self-test closes its device and the game's is a new one, so anything
@@ -40358,11 +40361,7 @@ static uint32_t register_shader(NvnCall *c)
         code = copy;
     }
     const uint8_t *head = c->p[2];
-    uint64_t key;
-    int placeholder = o2n_placeholder_key(code, constants, o2n_nvn_control_hash(head, 72), &key);
-    if (placeholder <= 0) {
-        key = o2n_shader_hash(head, code, size);
-    }
+    uint64_t key = o2n_shader_registration_key(head, code, size, constants);
     const uint8_t *control = c->p[3];
     bool geometry = size >= 4 && ((o2n_rd32(code) >> 10) & 15) == 4;
     uint64_t tag = o2n_shader_variant(control, o2n_rd32(control + 0x30), geometry);
@@ -41739,8 +41738,8 @@ void o2n_nvn_mem_status(bool final)
         }
     }
     uint64_t all = o2n_commit_bytes(c);
-    O2N_INFO("memory: %u pools hold %lu MiB mapped; %u of them shader code: %lu MiB, %lu MiB "
-             "mapped, %lu MiB given back",
+    O2N_INFO("memory: %u lazy-heap pools hold %lu MiB mapped; %u of them shader code: %lu MiB, "
+             "%lu MiB mapped, %lu MiB given back",
              npools, MIB(pooled), ncode, MIB(code_size), MIB(code_mapped), MIB(code_dropped));
     /* Virtual pools: how much of them their textures and buffers reach. A
        physical pool behind them is mapped where any of them is used. */

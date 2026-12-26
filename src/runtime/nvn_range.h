@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "o2n/gpu_cold_pool.h"
 #include "o2n/nvn_abi.h"
 
 /* Only formats with an independent exact readback test may opt in. */
@@ -187,7 +188,7 @@ static inline uint32_t o2n_raw_disjoint(RawEnt *e, uint32_t n)
 #endif
 #define O2N_NVN_PREMAP_COUNT 8u
 #define O2N_NVN_PREMAP_NS 2000000ull
-#define O2N_NVN_LARGE_POOL_MIN (32ull << 20)
+#define O2N_NVN_LARGE_POOL_MIN O2N_GPU_COLD_MIN
 #define O2N_NVN_PREMAP_FLAGS (NVN_POOL_CPU_CACHED | NVN_POOL_GPU_CACHED)
 #define O2N_NVN_LARGE_POOL_FLAGS (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_GPU_CACHED)
 

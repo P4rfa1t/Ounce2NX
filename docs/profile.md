@@ -210,7 +210,7 @@ Both experimental switches default to `off`.
   larger than 64 MiB or once used for other data. Lossless reclaim still applies.
 - `gpu_cold = on | off` allows the supervisor to pack resident lazy-heap
   chunks in partially backed read-only texture pools below 192 MiB free.
-  Pools must be at least 32 MiB and idle for 300 frames. Render targets,
+  Pools must be at least 16 MiB and idle for 300 frames. Render targets,
   retained textures, unknown or live descriptors, and GPU-visible windows
   are excluded. A `backing` diagnostic alone does not establish eligibility.
   The next CPU access or GPU window map restores the needed chunks.

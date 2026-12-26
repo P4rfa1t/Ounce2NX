@@ -773,10 +773,32 @@ static void fg_ahead_clear(void)
     memset(g_fg.ahead, 0, sizeof(g_fg.ahead));
 }
 
-static void fg_free(void)
+/* Include presents after the last slice. A failed drain pins the queue and
+   its backing for the rest of the process, even on a second close attempt. */
+bool o2n_fg_drain(void)
 {
-    if (g_fg.q) {
-        dkQueueWaitIdle(g_fg.q);
+    static bool abandoned;
+    if (abandoned || !g_fg.q) {
+        return !abandoned;
+    }
+    DkFence done;
+    if (!dkQueueIsInErrorState(g_fg.q)) {
+        dkQueueSignalFence(g_fg.q, &done, true);
+        dkQueueFlush(g_fg.q);
+        if (dkFenceWait(&done, NVN_PRESENT_FENCE_NS) == DkResult_Success &&
+            !dkQueueIsInErrorState(g_fg.q)) {
+            return true;
+        }
+    }
+    abandoned = g_fg.failed = true;
+    O2N_ERR("NVN: frame generation queue timed out or failed at close, retaining GPU resources");
+    return false;
+}
+
+static bool fg_free(void)
+{
+    if (!o2n_fg_drain()) {
+        return false;
     }
     memset(g_fg.pic, 0, sizeof(g_fg.pic));
     g_fg.chain_break = true;
@@ -826,6 +848,7 @@ static void fg_free(void)
     g_fg.pace.phase45 = 0;
     memset(g_fg.holds, 0, sizeof(g_fg.holds));
     g_fg.planned = false;
+    return true;
 }
 
 /* The queue, the command memory and the generator, for w x h frames. */
@@ -1988,10 +2011,13 @@ void o2n_fg_window_log(uint64_t frames, uint64_t stages_flushed, uint64_t stage_
     g_fg.w_cpu_ticks = 0;
 }
 
-void o2n_fg_fini(void)
+bool o2n_fg_fini(void)
 {
-    fg_free();
+    if (!fg_free()) {
+        return false;
+    }
     g_fg.tried = false;
+    return true;
 }
 
 #else /* !O2N_FG_BUILT */
@@ -2360,8 +2386,14 @@ void o2n_fg_window_log(uint64_t frames, uint64_t stages_flushed, uint64_t stage_
     (void)stages;
 }
 
-void o2n_fg_fini(void)
+bool o2n_fg_drain(void)
 {
+    return true;
+}
+
+bool o2n_fg_fini(void)
+{
+    return true;
 }
 
 #endif

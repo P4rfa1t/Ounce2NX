@@ -23,9 +23,9 @@
 #include <stdint.h>
 
 /* log_write_ms and log_sync_ms (game.ini): their defaults and limits. */
-#define O2N_LOG_WRITE_MS 2000u
+#define O2N_LOG_WRITE_MS 1000u
 #define O2N_LOG_WRITE_MAX_MS 30000u
-#define O2N_LOG_SYNC_MS 5000u
+#define O2N_LOG_SYNC_MS 2000u
 #define O2N_LOG_SYNC_MAX_MS 120000u
 /* The buffer in memory, and how full it may get before a write is due. */
 #define O2N_LOG_BUF_BYTES (128u << 10)

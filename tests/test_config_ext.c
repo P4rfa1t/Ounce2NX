@@ -360,7 +360,7 @@ int main(void)
     assert(!o2n_game_info_load(&gi, NULL));
     write_file(MAIN, "name = Test: Hero's Path\nname.zh-Hans = 测试 英雄之路\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN));
-    assert(gi.log_write_ms == 2000 && gi.log_sync_ms == 5000 && !gi.log_bad_line);
+    assert(gi.log_write_ms == 1000 && gi.log_sync_ms == 2000 && !gi.log_bad_line);
     assert(gi.memory_pack_card_layout == 1 && gi.memory_pack_card_warm);
     assert(!gi.memory_pack_card_read && !gi.memory_pack_card_readahead &&
            !gi.memory_pack_burst && !gi.resilience_bad_line);
@@ -391,10 +391,10 @@ int main(void)
              "log_write_ms = 0", "log_sync_ms = 1");
     write_file(MAIN, long_line);
     assert(o2n_game_info_load(&gi, MAIN) && gi.resilience_bad_line == 2 && gi.log_bad_line == 3);
-    assert(gi.log_write_ms == 2000 && gi.log_sync_ms == 5000);
+    assert(gi.log_write_ms == 1000 && gi.log_sync_ms == 2000);
     snprintf(long_line, sizeof(long_line), "title_id = 1\n%-640s", "log_write_ms = 0");
     write_file(MAIN, long_line);
-    assert(o2n_game_info_load(&gi, MAIN) && gi.resilience_bad_line == 2 && gi.log_write_ms == 2000);
+    assert(o2n_game_info_load(&gi, MAIN) && gi.resilience_bad_line == 2 && gi.log_write_ms == 1000);
     snprintf(long_line, sizeof(long_line), "title_id = 1\n%-639s\r\nlog_sync_ms = 1",
              "log_write_ms = 0");
     write_file(MAIN, long_line);

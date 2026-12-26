@@ -5,7 +5,7 @@
 #include <assert.h>
 #include <string.h>
 
-#define SIZE (32u << 20)
+#define SIZE (16u << 20)
 #define CHUNK O2N_GPU_COLD_CHUNK
 
 static O2nGpuColdCounts counts[2];
@@ -85,6 +85,8 @@ int main(void)
     assert(o2n_gpu_cold_partial(0x21, SIZE, SIZE / 4096, SIZE, true));
     assert(!o2n_gpu_cold_partial(0x21, SIZE, SIZE / 4096 + 1, SIZE, true));
     assert(o2n_gpu_cold_partial(0x21, SIZE, 16, SIZE, true));
+    assert(!o2n_gpu_cold_allowed(SIZE - 1, 300, 0, false, true));
+    assert(o2n_gpu_cold_allowed(32ull << 20, 300, 0, false, true));
     assert(o2n_gpu_cold_allowed(SIZE, 300, 0, false, true));
     assert(!o2n_gpu_cold_allowed(SIZE, 299, 0, false, true));
     assert(!o2n_gpu_cold_allowed(SIZE, 300, -1, false, true));
@@ -125,6 +127,16 @@ int main(void)
     gate.live = 0;
     assert(!o2n_gpu_cold_blocker(&gate));
     O2nGpuColdGate bad = gate;
+    bad.bytes -= CHUNK;
+    assert(o2n_gpu_cold_blocker(&bad));
+    const uint32_t excluded[] = {0xa1, 0xe2, 0x22, 0x24, 0x61};
+    for (unsigned i = 0; i < sizeof(excluded) / sizeof(excluded[0]); i++) {
+        bad = gate;
+        bad.flags = excluded[i];
+        assert(o2n_gpu_cold_blocker(&bad));
+        assert(!o2n_gpu_cold_partial(bad.flags, SIZE, 16, SIZE, true));
+    }
+    bad = gate;
     bad.idle_frames--;
     assert(o2n_gpu_cold_blocker(&bad));
     bad = gate;

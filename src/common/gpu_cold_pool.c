@@ -7,7 +7,7 @@
 
 const char *o2n_gpu_cold_blocker(const O2nGpuColdGate *g)
 {
-    if (g->flags != 0x21 || g->bytes < (32ull << 20) || g->bytes > SIZE_MAX ||
+    if (g->flags != 0x21 || g->bytes < O2N_GPU_COLD_MIN || g->bytes > SIZE_MAX ||
         g->bytes % CHUNK || !g->resident) {
         return "backing";
     }

@@ -23,7 +23,7 @@ static void load(const char *settings)
 int main(void)
 {
     load("");
-    assert(gi.log_write_ms == 2000 && gi.log_sync_ms == 5000 && !gi.log_bad_line);
+    assert(gi.log_write_ms == 1000 && gi.log_sync_ms == 2000 && !gi.log_bad_line);
     assert(gi.memory_pack_card_layout == 1 && gi.memory_pack_card_read == 0);
     assert(gi.memory_pack_card_warm && !gi.memory_pack_card_readahead);
     assert(gi.memory_pack_burst == O2N_PACK_BURST_OFF && !gi.resilience_bad_line);
@@ -52,7 +52,7 @@ int main(void)
     assert(gi.memory_pack_burst == O2N_PACK_BURST_OFF && !gi.resilience_bad_line);
 
     load("log_write_ms = 0x10\nlog_write_ms = 30001\nlog_sync_ms = 120001\n");
-    assert(gi.log_write_ms == 16 && gi.log_sync_ms == 5000 && gi.log_bad_line == 3);
+    assert(gi.log_write_ms == 16 && gi.log_sync_ms == 2000 && gi.log_bad_line == 3);
     load("log_sync_ms = 017\nlog_sync_ms = -1\n");
     assert(gi.log_sync_ms == 15 && gi.log_bad_line == 3 && !gi.resilience_bad_line);
 

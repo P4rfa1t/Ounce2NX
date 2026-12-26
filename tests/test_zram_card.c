@@ -32,7 +32,7 @@ static void config(const char *path)
     assert(!game.memory_pack_card_mib);
     assert(game.memory_pack_card_piece_kib == 128 && game.shader_code_ahead == 2 &&
            game.shader_code_small && !game.queue_scratch_kib);
-    assert(game.log_write_ms == 2000 && game.log_sync_ms == 5000);
+    assert(game.log_write_ms == 1000 && game.log_sync_ms == 2000);
     parse(path, "memory_pack_card_piece_kib = 64\nshader_code_ahead = half\n"
                 "shader_code_small = off\ngpu_queue_scratch_kib = 8\n"
                 "log_write_ms = 0\nlog_sync_ms = 120000\n", 0);

@@ -4,6 +4,38 @@ Integration status for `0.1.7.1-r4-dev` as of 2026-12-27. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
 
+## December 27 - Issue 21 runtime checks
+
+The timestamp ring now holds 1024 entries. FG close retains GPU resources
+if its 500 ms fence fails. Log defaults are 1 s for writes and 2 s for syncs,
+and logging alone enables the watchdog hang report. Restore waits count as
+failed maps only for memory pressure. H.264 uses 1 MiB input slots. Cold pool
+tracking starts at 16 MiB for flags `0x21` only. The unnamed NVN2 queries
+`0x74` and `0x7a` return zero pending identification.
+
+The 28 focused UCRT64 tests passed. Hardware checks remain for SD latency,
+GPU stalls, peak timestamp occupancy and any H.264 packets above 1 MiB.
+
+## December 27 - Packed titles (issue 26)
+
+The local changes keep the file offset in the logical run of parts and apply
+each title IStorage base once at the IPC boundary. Read-ahead stops at the end
+of the current part. Pokopia now defaults to RAM compression on. A generated
+`game.ini` and an explicit user override to off passed the configuration check.
+
+Shader registration on main already receives the normalized 0x48-byte header.
+The shared registration helper bounds placeholder lookup by the code size and
+resolves the original key before variant selection. The host test uses two rows
+from the packer and checks the constants boundary and ordinary hash fallback.
+Three RomFS suites and the shader identity test passed with C11 and UBSan.
+On `3419cb4` with only these changes, the patched-uam runtime built as
+`39695a5ae0ef06ca` and passed the link inventory check. Python discovery
+passed 420 tests and skipped 13.
+
+On hardware, check the packed boot probe for `same as stdio`, missing shader
+keys and rendering with placeholders enabled, then revisit the memory-heavy
+Pokopia save with the default settings. These changes await hardware testing.
+
 ## December 27 - Main integration
 
 The main tree adds 45 FPS frame generation, memory and GPU safety changes,

@@ -63,6 +63,8 @@ int main(void)
 {
     retry_input();
     assert(O2N_MV_NIN == 4 && MV_INCAP == 4u << 20);
+    assert(MV_INCAP_H264 == 1u << 20);
+    input_cap(MV_INCAP_H264);
     input_cap(1536u << 10);
     input_cap(MV_INCAP);
     return 0;

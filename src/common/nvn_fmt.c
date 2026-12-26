@@ -288,6 +288,9 @@ static const Info g_info[] = {
        Returning zero aliases all programs and can stall pool allocation. */
     {0x67, DK_SHADER_CODE_ALIGNMENT},
     {0x6F, 256},                             /* (NVN2 item, unnamed here) */
+    /* Unnamed NVN2 queries. Advertise no support on the Maxwell backend. */
+    {0x74, 0},
+    {0x7A, 0},
     {0x7C, 64},                              /* (NVN2 item, unnamed here) */
     {0x85, 32},                              /* DLSS builder texture ID count */
 };

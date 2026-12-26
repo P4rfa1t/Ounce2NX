@@ -340,8 +340,7 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
        the worker skip it until the constructor's inputs are in place
        (o2n_mv_init leaves started false and no packet queued). */
     O2nMovieDec *d = NULL;
-    /* No maximum access-unit size is known at construction. */
-    const uint32_t incap = MV_INCAP;
+    const uint32_t incap = type == MV_TYPE_H264 ? MV_INCAP_H264 : MV_INCAP;
     for (uint32_t i = 0; i < MV_MAX_DEC && !d; i++) {
         O2nMovieDec *e = &g_o2n_movie.dec[i];
         o2n_spin_lock(&e->lk);
@@ -361,10 +360,10 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
         return;
     }
     for (int i = 0; i < O2N_MV_NIN; i++) {
-        uint8_t *p = o2n_video_mem_alloc(incap);
+        uint8_t *p = o2n_video_mem_alloc(d->c.in_cap);
         if (!p) {
             O2N_ERR("movie: decoder %p: no video memory for its %u MiB of input buffers",
-                    (void *)self, (O2N_MV_NIN * incap) >> 20);
+                    (void *)self, (O2N_MV_NIN * d->c.in_cap) >> 20);
             o2n_spin_lock(&d->lk);
             for (int k = 0; k < i; k++) {
                 o2n_video_mem_free(d->in[k]);

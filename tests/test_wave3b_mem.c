@@ -93,11 +93,11 @@ int main(int argc, char **argv)
     assert(!o2n_pack_scan_due(true, MIB, 100000000, false, 512 * MIB, true));
     for (unsigned mask = 0; mask < 128; ++mask) {
         bool ok = o2n_gpu_cold_pressure(!(mask & 1), 192 * MIB - !(mask & 2)) &&
-                  o2n_gpu_cold_allowed(32 * MIB - !!(mask & 4), 300 - !!(mask & 8),
+                  o2n_gpu_cold_allowed(O2N_GPU_COLD_MIN - !!(mask & 4), 300 - !!(mask & 8),
                                        mask & 16, mask & 32, !(mask & 64));
         assert(ok == !mask);
     }
-    assert(!o2n_gpu_cold_allowed(32 * MIB, 300, -1, false, true));
+    assert(!o2n_gpu_cold_allowed(O2N_GPU_COLD_MIN, 300, -1, false, true));
     assert(O2N_ZRAM_PRESSURE == 48 * MIB && O2N_GB_FAULT_RESERVE == 16 * MIB);
     check_restore();
     puts("wave3b_mem: ok");

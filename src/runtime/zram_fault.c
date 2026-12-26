@@ -282,7 +282,9 @@ bool o2n_commit_aside_fault(uint64_t far, uint32_t reason)
             }
             note_retry(why);
             o2n_mem_request(why | O2N_WAIT_RESTORE);
-            __atomic_add_fetch(&c->oom_waits, 1, __ATOMIC_RELAXED);
+            if (why == RESTORE_MEMORY) {
+                __atomic_add_fetch(&c->oom_waits, 1, __ATOMIC_RELAXED);
+            }
             /* Snapshot before the attempt to cover a result that arrives
                after submission but before WaitForAddress parks this thread. */
             if (wait_card) {

@@ -2149,7 +2149,8 @@ const char *o2n_fg_name(void);
 uint32_t o2n_fg_gpu_us(void);
 void o2n_fg_window_log(uint64_t frames, uint64_t stages_flushed, uint64_t stage_wait_ticks,
                        uint64_t stages);
-void o2n_fg_fini(void);
+bool o2n_fg_drain(void);
+bool o2n_fg_fini(void);
 /* frame_generation_ui (nvn_fg.c): UI masks for limitlessNX.
    o2n_fg_ui_now: the masks are on now (frame generation running, not
    paused). o2n_fg_ui_listed: a dispatch of compute shader key (its pack
@@ -2249,7 +2250,6 @@ void o2n_nvn_nocpu_pool_gone(uint32_t slot);
 /* Whether the chunk at addr was given back (o2n/giveback.h; any thread,
    atomics only). */
 bool o2n_nvn_gb_out(uint64_t addr);
-uint64_t o2n_nvn_control_hash(const uint8_t *p, size_t n);
 bool o2n_nvn_publish_shader(const NvnCall *c, uint64_t key, bool may_drop);
 /* The CPU address of a GPU address inside a pool that has a memory block, or
    NULL (nvn.c; any thread). */

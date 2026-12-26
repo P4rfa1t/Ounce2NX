@@ -156,6 +156,7 @@ static inline int o2n_gpu_cold_live(const O2nGpuColdTable *t, uint64_t target)
     return (value >> 32) == (target >> 32) ? (int)(uint32_t)value : -1;
 }
 
+#define O2N_GPU_COLD_MIN (16ull << 20)
 #define O2N_GPU_COLD_CHUNK 65536u
 typedef struct {
     uint64_t bytes;

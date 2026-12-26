@@ -1319,7 +1319,8 @@ static void run_wd_main(void *arg)
         uint64_t r = __atomic_load_n(&g_sup_rounds, __ATOMIC_RELAXED);
         still = r == seen ? still + 1 : 0;
         seen = r;
-        if (!diag) {
+        /* Queue progress already exists for retirement. Sample it here only. */
+        if (!diag && o2n_log_get_level() == O2N_LOG_OFF) {
             continue;
         }
         uint32_t gpu = o2n_nvn_gpu_stall_ticks();
@@ -1347,7 +1348,7 @@ static void run_wd_main(void *arg)
                presented since: nothing it does (stall reports, memory for
                the game) runs any more. */
             bool frozen = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED) == told_frame;
-            if (gpu >= 30 || (still >= 30 && frozen)) {
+            if (diag && (gpu >= 30 || (still >= 30 && frozen))) {
                 const char *who = gpu >= 30 ? "the GPU passed no sent list"
                                             : "the supervisor ended no round";
                 char ch[96];
@@ -1389,7 +1390,7 @@ static void run_wd_main(void *arg)
                 ch);
         o2n_nvn_hang_report();
         o2n_logfile_pump();
-        if (gpu >= 10 && !probed) {
+        if (diag && gpu >= 10 && !probed) {
             /* On a thread of its own: a deko3d error there must not stop
                this one, which ends the game after 15 s. */
             static Thread probe;

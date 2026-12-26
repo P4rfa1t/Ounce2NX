@@ -25,14 +25,14 @@ static void single(void)
     /* Lines waiting, not long: they wait. */
     CHECK(o2n_logflush_due(&r, 300, 100 * MS, 0, 100 * MS, false) == 0);
     /* Their time came: a write, no fsync before its own time. */
-    CHECK(o2n_logflush_due(&r, 300, 2000 * MS, 0, 2000 * MS, false) == O2N_LOGF_WRITE);
-    CHECK(o2n_logflush_due(&r, 300, 2000 * MS, 900, 5000 * MS, false) ==
+    CHECK(o2n_logflush_due(&r, 300, r.write_ms * MS, 0, r.write_ms * MS, false) == O2N_LOGF_WRITE);
+    CHECK(o2n_logflush_due(&r, 300, r.write_ms * MS, 900, r.sync_ms * MS, false) ==
           (O2N_LOGF_WRITE | O2N_LOGF_SYNC));
     /* Many lines: written at once. */
     CHECK(o2n_logflush_due(&r, O2N_LOG_HIGH_BYTES, 0, 0, 0, false) == O2N_LOGF_WRITE);
     /* Written but unsynced, nothing new: the fsync at its time. */
-    CHECK(o2n_logflush_due(&r, 0, 0, 500, 4999 * MS, false) == 0);
-    CHECK(o2n_logflush_due(&r, 0, 0, 500, 5000 * MS, false) == O2N_LOGF_SYNC);
+    CHECK(o2n_logflush_due(&r, 0, 0, 500, (r.sync_ms - 1) * MS, false) == 0);
+    CHECK(o2n_logflush_due(&r, 0, 0, 500, r.sync_ms * MS, false) == O2N_LOGF_SYNC);
     /* Forced (a stop, a crash, HOME): everything now. */
     CHECK(o2n_logflush_due(&r, 1, 0, 0, 0, true) == (O2N_LOGF_WRITE | O2N_LOGF_SYNC));
     CHECK(o2n_logflush_due(&r, 0, 0, 1, 0, true) == O2N_LOGF_SYNC);
@@ -42,13 +42,13 @@ static void single(void)
     CHECK(o2n_logflush_due(&old, 0, 0, 0, 0, false) == 0);
     /* log_sync_ms 0: an fsync with each write. */
     const O2nLogFlushRule each = {O2N_LOG_WRITE_MS, 0, O2N_LOG_HIGH_BYTES};
-    CHECK(o2n_logflush_due(&each, 10, 2000 * MS, 0, 0, false) == (O2N_LOGF_WRITE | O2N_LOGF_SYNC));
+    CHECK(o2n_logflush_due(&each, 10, r.write_ms * MS, 0, 0, false) == (O2N_LOGF_WRITE | O2N_LOGF_SYNC));
     CHECK(o2n_logflush_due(&each, 10, 10 * MS, 0, 0, false) == 0);
 }
 
 /* Seven minutes of rounds every 100 ms with 1.8 KiB of lines each, and a burst of
    200 KiB at 60 s (EVT217: 7.5 MB of log in 414 s, rounds of 100 ms): the old
-   rule wrote and fsynced 4140 times; this one some 210 writes and 80 fsyncs,
+   rule wrote and fsynced 4140 times; this one some 415 writes and 207 fsyncs,
    and no line waits more than write_ms plus a round, nor goes unsynced more
    than sync_ms plus write_ms. */
 static void run(const O2nLogFlushRule *r, uint32_t *writes, uint32_t *syncs, uint64_t *wait_most,
@@ -108,7 +108,7 @@ static void rounds(void)
     run(&r, &w, &s, &wait, &uns);
     printf("logflush: %u writes, %u fsyncs, a line waited %llu ms at most, unsynced %llu ms\n", w,
            s, (unsigned long long)(wait / MS), (unsigned long long)(uns / MS));
-    CHECK(w >= 200 && w <= 230 && s >= 65 && s <= 90);
+    CHECK(w >= 410 && w <= 420 && s >= 205 && s <= 210);
     CHECK(wait <= (O2N_LOG_WRITE_MS + 100) * MS);
     CHECK(uns <= (O2N_LOG_SYNC_MS + O2N_LOG_WRITE_MS + 100) * MS);
 }

@@ -8,8 +8,8 @@ backing eligibility and SD spill capacity.
 
 | Key | Values | Default | Effect |
 | --- | --- | --- | --- |
-| `log_write_ms` | 0–30000 ms | 2000 | Interval for writing buffered log lines. A write is also due at 64 KiB pending. Zero writes and syncs each supervisor round when data is pending. |
-| `log_sync_ms` | 0–120000 ms | 5000 | Interval for syncing log writes to the card. Zero syncs each write. |
+| `log_write_ms` | 0–30000 ms | 1000 | Interval for writing buffered log lines. A write is also due at 64 KiB pending. Zero writes and syncs each supervisor round when data is pending. |
+| `log_sync_ms` | 0–120000 ms | 2000 | Interval for syncing log writes to the card. Zero syncs each write. |
 | `memory_pack_card_mib` | 0–1024 MiB | 0 | SD spill capacity. Zero disables SD spill. |
 | `memory_pack_card_below` | 0–512 MiB | 128 | Free-memory threshold for in-play SD spill. |
 | `memory_pack_card_layout` | `log`, `scatter` | `log` | `log` writes store pages to consecutive slots at the write head. `scatter` gives each page its own fixed offset. |
