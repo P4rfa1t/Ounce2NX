@@ -95,8 +95,11 @@ class HostChecks(unittest.TestCase):
         target.write_bytes(b'LNXNPACK')
         subprocess.run(['git', 'add', '--', target.name], cwd=self.root, env=env, check=True)
         target.write_bytes(b'clean')
-        result = subprocess.run(['bash', 'scripts/check-public-tree.sh', '--cached'],
+        # On Windows, a bare 'bash' can select System32's WSL launcher
+        # even when Git Bash is first on PATH.
+        bash = shutil.which('bash')
+        result = subprocess.run([bash, 'scripts/check-public-tree.sh', '--cached'],
                                 cwd=self.root, env=env, capture_output=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b'network pack', result.stderr)
-        subprocess.run(['bash', 'scripts/check-public-tree.sh'], cwd=self.root, env=env, check=True)
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertIn(b'network pack', result.stderr, result)
+        subprocess.run([bash, 'scripts/check-public-tree.sh'], cwd=self.root, env=env, check=True)
