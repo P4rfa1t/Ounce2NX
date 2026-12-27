@@ -53,6 +53,7 @@ typedef enum {
     O2N_STOP_UNIMPLEMENTED, /* game called a hooked function the runtime lacks */
     O2N_STOP_MEMORY,    /* lazy memory could not map a chunk the game touched */
     O2N_STOP_GPU_MEMORY, /* the GPU driver's memory for this process is used up */
+    O2N_STOP_MODULE_DUMP, /* the module dump is done and a button was pressed (o2n/dumpmode.h) */
 } O2nStopReason;
 
 typedef struct {
@@ -71,6 +72,9 @@ typedef struct {
     bool scale_ticks;
     int main_core; /* the core its main thread starts on (0..2) */
     int main_prio; /* its main thread's priority (NPDM) */
+    bool core3;    /* fourth_core on: the game's core 3 is the console's core 3 */
+    bool service3; /* fourth_core on or service: the graphics service thread
+                      prefers the console's core 3 (gfx_service.c) */
 
     /* Layout. */
     O2nGateModule modules[O2N_GATE_MAX_MODULES];
@@ -91,11 +95,23 @@ typedef struct {
        svcMapPhysicalMemory mappings (memory it can give back whole). */
     bool lazy;
     uint64_t lazy_base, lazy_cap;
+    /* Where the heap's memory is in the alias region: lazy_base itself, or
+       with the heap as code-memory aliases (o2n/heapalias.h) the range
+       behind it; the alias region the game sees ends there (or at
+       lazy_side). */
+    uint64_t lazy_b;
     uint64_t lazy_side;   /* 0: no side range */
+    /* RAM compression's store (o2n/zram.h), below the side range: the alias
+       region the game sees ends there instead (0: no store). */
+    uint64_t lazy_store;
     uint64_t lazy_alias;  /* alias region start */
     uint64_t lazy_heap;   /* heap size the reported memory totals allow */
     uint64_t lazy_used7;  /* UsedMemorySize when lazy memory started, + headroom */
     uint64_t lazy_used22; /* UsedNonSystemMemorySize likewise */
+    /* Memory the runtime holds for itself inside the process that the game
+       must not count as its own (the video recording buffer): left out of
+       UsedMemorySize and UsedNonSystemMemorySize. */
+    uint64_t own_bytes;
 
     int svc_trace; /* O2nTraceMode */
     int ipc_trace; /* O2nTraceMode */
@@ -136,6 +152,41 @@ void o2n_gate_reset(void);
 void o2n_gate_note_thread(uint32_t handle);
 /* Copies up to max handles to out; returns how many. */
 uint32_t o2n_gate_threads(uint32_t *out, uint32_t max);
+/* What boot raises the process's kernel limits to: threads (the game's and
+   the runtime's together) and transfer memories. Not more threads than the
+   list above holds: with a game thread it cannot hold, no memory reclaim
+   runs. */
+#define O2N_GATE_THREAD_LIMIT O2N_GATE_MAX_THREADS
+#define O2N_GATE_TMEM_LIMIT 64
+/* CreateThread and CreateTransferMemory calls the kernel refused for one of
+   these limits: those that went through after a wait, and those that did
+   not. */
+typedef struct {
+    uint64_t waited, refused;
+} O2nGateLimits;
+extern O2nGateLimits g_o2n_gate_limits;
+/* A game thread's own priority: what CreateThread or the game's last
+   SetThreadPriority gave it. svcGetThreadPriority answers the priority it
+   runs at, which is a waiting thread's while it holds a mutex one waits for
+   (the kernel's priority inheritance). -1: not known. The calling thread's;
+   *tid, if given, gets its id. */
+int32_t o2n_gate_own_priority(uint64_t *tid);
+/* The game core number a thread asked for when the gate folded it (3 and
+   up), or -1: its console cores are the ones it asked for. */
+int32_t o2n_gate_vcore_of(uint64_t tid);
+/* Game yields (SleepThread 0, -1, -2) and timed sleeps the gate passed on,
+   and the time the timed sleeps asked for, in ns; all only grow. */
+typedef struct {
+    uint64_t yields, sleeps, sleep_ns;
+} O2nGateSleeps;
+/* What a game yield becomes (gate.c, case 0x0B). */
+#define O2N_GATE_YIELD_SLEEP_NS 20000ULL
+extern O2nGateSleeps g_o2n_gate_sleeps;
+/* The runtime's own threads, for the frame pacing CPU line: a name (a
+   string literal) and a thread handle that stays open. */
+#define O2N_GATE_OWN_MAX 8u
+void o2n_gate_note_own_thread(const char *name, uint32_t handle);
+uint32_t o2n_gate_own_threads(const char **names, uint32_t *handles, uint32_t max);
 /* "WaitSynchronization" etc., or "?" */
 const char *o2n_gate_svc_name(uint32_t n);
 
@@ -144,6 +195,11 @@ const char *o2n_gate_svc_name(uint32_t n);
    up with plain tick reads and atomics (the frame pacing report). */
 extern uint64_t g_o2n_frame_tls;
 extern O2nFrameWaits g_o2n_frame_waits;
+/* The thread that feeds the presenting thread its frames (the one that
+   fences the sync the presenting thread last waited on), which nvn.c sets,
+   and its SVC time, added up the same way (the frame pacing report). */
+extern uint64_t g_o2n_feed_tls;
+extern O2nFrameWaits g_o2n_feed_waits;
 
 /* Where the game mapped its first shared memory of O2N_HID_SHMEM_SIZE bytes,
    the size of the HID service's (the controllers' states; libnx
@@ -155,8 +211,9 @@ extern uint64_t g_o2n_hid_shmem;
 /* For a memory reclaim, with the game's threads paused: calls fn(ctx, addr,
    size) for the memory each game thread's SVC in flight may still use (its
    arguments, IPC buffers, and the 256 KiB after each heap address in a short
-   message or buffer). Returns false if that is not known for every thread
-   (a reclaim must not run then). */
+   message or buffer) and the range of a MapPhysicalMemory or
+   UnmapPhysicalMemory in flight. Returns false if that is not known for
+   every thread (a reclaim must not run then). */
 typedef void (*O2nGateRangeFn)(void *ctx, uint64_t addr, uint64_t size);
 bool o2n_gate_inflight(O2nGateRangeFn fn, void *ctx);
 
@@ -166,12 +223,34 @@ bool o2n_gate_inflight(O2nGateRangeFn fn, void *ctx);
 #define O2N_GATE_REFUSED_IPC     4u /* an IPC message in flight it could not read */
 uint32_t o2n_gate_inflight_why(void);
 
+/* What o2n_gate_inflight was reporting at its latest call of fn: the SVC,
+   the thread (its TLS address; 0 for a hold) and the kind of range. Read
+   from inside fn (one walk at a time: the supervisor's). */
+#define O2N_GATE_NAMED_HOLD 0u /* o2n_gate_hold */
+#define O2N_GATE_NAMED_ARG  1u /* an SVC argument */
+#define O2N_GATE_NAMED_MSG  2u /* an IPC message in a user buffer */
+#define O2N_GATE_NAMED_BUF  3u /* a buffer an IPC message names */
+#define O2N_GATE_NAMED_PTR  4u /* the 256 KiB after a heap address in a message or buffer */
+typedef struct {
+    uint32_t svc, kind;
+    uint64_t owner;
+} O2nGateNamer;
+void o2n_gate_inflight_namer(O2nGateNamer *out);
+
+/* In-flight slots taken now, and game threads in the gate without one. */
+void o2n_gate_inflight_slots(uint32_t *taken, uint32_t *without);
+
 /* Adds two ranges (sizes 0: none) to what o2n_gate_inflight reports, for a
    runtime thread that is about to hand them to the kernel; replaces the
    previous pair. One caller at a time (ldr:ro, on the graphics service
    thread). A pass that started before the call may still take pages back:
    the caller tries its map again. */
 void o2n_gate_hold(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size);
+
+/* False while the calling game thread is in one of the SDK's critical
+   sections (its disable counter, o2n/pinfault.h): the kernel then refuses it
+   nearly every SVC, and a refused one ends the process. */
+bool o2n_gate_may_svc(void);
 
 /* Lazy memory: maps every unmapped chunk of the range now, waiting for
    reclaims when memory runs short as the exception entry does. 0, or the
@@ -181,8 +260,8 @@ uint32_t o2n_gate_commit(uint64_t addr, uint64_t size);
 /* The game's own physical memory: svcMapPhysicalMemory and
    svcUnmapPhysicalMemory, which the SDK's virtual address memory uses (on
    with a system resource in the npdm: StandardAllocator::Initialize(nullptr,
-   size) and nn::os::AllocateMemoryPages). The lazy heap's reclaim and
-   lazy heap never sees these pages, so they are counted: bytes the kernel
+   size) and nn::os::AllocateMemoryPages). Lazy memory and its reclaim
+   never see these pages, so they are counted here: bytes the kernel
    newly mapped or unmapped per call, measured with QueryMemory (both SVCs
    skip the parts already in the wanted state). A map that fails for want of
    memory waits for reclaim passes like the runtime's own maps (gate.c
@@ -202,7 +281,8 @@ extern O2nGatePhys g_o2n_gate_phys;
 void o2n_gate_phys_status(bool final);
 
 /* Switches the game's heap to lazy memory (launcher thread, before entry). */
-void o2n_gate_lazy_setup(uint64_t base, uint64_t cap, uint64_t heap, uint64_t alias);
+void o2n_gate_lazy_setup(uint64_t base, uint64_t b, uint64_t cap, uint64_t heap,
+                         uint64_t alias);
 
 /* Records the first stop and signals the supervisor. Safe on any thread. */
 void o2n_gate_stop(int reason, uint64_t code, uint64_t arg0, uint64_t arg1, uint64_t site);

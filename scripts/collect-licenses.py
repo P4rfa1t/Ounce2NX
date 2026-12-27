@@ -8,12 +8,20 @@ usage: scripts/collect-licenses.py PART... --out DIR [--gui-build DIR]
 
   settings   the settings app (Ounce2NX.nro)
   runtime    the game runtime (o2n-game.nso)
-  tools      the prebuilt tools: hacBrewPack, npdmtool, nacptool, uam and
-             the shader translator
+  tools      the prebuilt tools: hacBrewPack, npdmtool, nacptool, uam, the
+             shader translator, ffmpeg and ffprobe, o2n-astc
   gui        the desktop app
   appimage   what the AppImage adds: SDL2 built into the app (--gui-build:
              the app's build folder, for SDL2's Wayland code), Python and
              the AppImage runtime
+  windows    what the Windows zip adds: SDL2 built into the app, Python and
+             MinGW-w64's runtime
+  windows-tools
+             what a Windows toolkit adds: libusb-1.0.dll and MinGW-w64's
+             runtime
+  macapp     what the macOS app adds: SDL2 built into the app, and Python
+  macos-tools
+             what a macOS toolkit adds: libusb-1.0.dylib
 
 Fails when a text is missing. --check-runtime-map fails when the runtime's
 link map holds a library this table does not list.
@@ -32,15 +40,16 @@ EXTERN = BOREALIS + "library/lib/extern/"
 SDL = EXTERN + "SDL/"
 HBP = "external/hacBrewPack-src/"
 MBED = "external/mbedtls-src/"
+FF = "external/ffmpeg-src/ffmpeg/"
 RYU = "third_party/ryujinx-shader/"
-PY_SITE = "python/lib/python3.12/site-packages/"
 
 # Each part a build contains: (name, version, licence, source, builds,
 # {text in the folder: its file}, note). A version "git:DIR" is that
-# checkout's commit, "pacman:PKG" devkitPro's package, "newlib" the
-# toolchain's newlib.
+# checkout's commit, "pacman:PKG" devkitPro's package, "built:NAME" the
+# version a build script wrote to external/bin/NAME.version, "newlib" the
+# toolchain's newlib, "mingw" the MinGW-w64 compiler's runtime.
 PARTS = [
-    ("Ounce2NX", "git:.", "MIT", "", ("settings", "runtime", "tools", "gui", "appimage"),
+    ("Ounce2NX", "git:.", "MIT", "", ("settings", "runtime", "tools", "gui", "appimage", "macapp"),
      {"Ounce2NX.txt": "LICENSE"}, ""),
 
     # --- the settings app and the desktop app: borealis and what it carries
@@ -60,6 +69,9 @@ PARTS = [
     ("stb_image 2.34, stb_image_write 1.19 (the icon converter)", "commit 6b5799bae8a1",
      "MIT or public domain", "https://github.com/nothings/stb", ("gui",),
      {"stb.txt": LIC + "stb.txt"}, "Unmodified copies in third_party/stb."),
+    ("stb_truetype 1.28 (a packed title's start screen)", "commit 6b5799bae8a1",
+     "MIT or public domain", "https://github.com/nothings/stb", ("runtime",),
+     {"stb.txt": LIC + "stb.txt"}, "Unmodified copy in third_party/stb."),
     ("yoga", "borealis's copy", "MIT", "https://github.com/facebook/yoga", ("settings", "gui"),
      {"yoga.txt": EXTERN + "yoga/LICENSE"}, ""),
     ("{fmt}", "borealis's copy", "MIT", "https://github.com/fmtlib/fmt", ("settings", "gui"),
@@ -105,6 +117,9 @@ PARTS = [
      "https://chromium.googlesource.com/webm/libvpx", ("runtime",),
      {"libvpx.txt": "third_party/libvpx/LICENSE", "libvpx-PATENTS.txt": "third_party/libvpx/PATENTS",
       "libvpx-AUTHORS.txt": "third_party/libvpx/AUTHORS"}, ""),
+    ("limitlessNX (frame generation)", "2026-12-22", "MIT", "",
+     ("runtime",), {"limitlessNX.txt": "third_party/limitlessnx/LICENSE"},
+     "Its network is in no build: each player makes it from their own Lossless.dll."),
     ("AMD FidelityFX Super Resolution 1 (shaders ported to GLSL)", "", "MIT",
      "https://github.com/GPUOpen-Effects/FidelityFX-FSR", ("runtime",),
      {"FSR1.txt": "src/runtime/shaders/LICENSE-FSR1.txt"}, ""),
@@ -125,6 +140,11 @@ PARTS = [
       "mbedtls-gpl-2.0.txt": MBED + "gpl-2.0.txt"},
      "hacBrewPack is built against this release, not against the Apache-2.0-only Mbed TLS 2.6.1 "
      "in its own checkout (scripts/build-hacbrewpack.sh); it is in the same source zip."),
+    ("libusb (libusb-1.0.dll, libusb-1.0.dylib: the USB cable)", "built:libusb", "LGPL-2.1",
+     "https://github.com/libusb/libusb", ("windows-tools", "macos-tools"),
+     {"libusb.txt": "external/libusb-src/COPYING"},
+     "Its source: libusb-source-<version>.zip, beside the toolkit (scripts/build-libusb.sh "
+     "builds it). A separate file: another build of it can take its place."),
     ("switch-tools (npdmtool, nacptool)", "pacman:switch-tools", "ISC",
      "https://github.com/switchbrew/switch-tools", ("tools",),
      {"switch-tools.txt": LIC + "switch-tools.txt"}, ""),
@@ -133,6 +153,9 @@ PARTS = [
     ("uam, with Mesa's code (Ounce2NX's build: tools/shaders/uam/o2n-uam.patch)", "git:external/uam-src",
      "Zlib (uam), MIT (Mesa)", "https://github.com/devkitPro/uam", ("tools",),
      {"uam.txt": "external/uam-src/LICENSE"}, ""),
+    ("mimalloc (inside uam)", "git:external/mimalloc-src", "MIT",
+     "https://github.com/microsoft/mimalloc", ("tools",),
+     {"mimalloc.txt": "external/mimalloc-src/LICENSE"}, ""),
     ("Ryujinx shader translator (Ryujinx.Graphics.Shader, Ryujinx.Common, Spv.Generator)",
      "1.3.2, as nxnative 4258c22a carries it", "MIT", "", ("tools",),
      {"Ryujinx.txt": RYU + "LICENSE.txt", "Spv.Generator.txt": RYU + "src/Spv.Generator/LICENSE"}, ""),
@@ -150,43 +173,93 @@ PARTS = [
      {"dotnet.txt": "external/xlate/licenses/dotnet-LICENSE.txt",
       "dotnet-ThirdPartyNotices.txt": "external/xlate/licenses/dotnet-ThirdPartyNotices.txt"}, ""),
 
-    # --- the AppImage: SDL2 built into the app
-    ("SDL2", "git:" + SDL, "Zlib", "https://github.com/libsdl-org/SDL", ("appimage",),
+    ("FFmpeg (ffmpeg and ffprobe, for the movies)", "built:ffmpeg", "LGPL-2.1-or-later",
+     "https://ffmpeg.org/", ("tools",),
+     {"FFmpeg.txt": FF + "LICENSE.md", "FFmpeg-LGPL-2.1.txt": FF + "COPYING.LGPLv2.1"},
+     "Two programs of their own, without FFmpeg's GPL and non-free parts (scripts/build-ffmpeg.sh). "
+     "Their source: ffmpeg-source-<version>.zip, beside the toolkit and in the AppImage and the "
+     "Windows zip. Other builds of them can take their place in external/bin."),
+    ("Code in FFmpeg under licences of its own (Adler-32, sscanf, the Vorbis header reader, x86inc)",
+     "FFmpeg's copies", "Zlib, MIT, MIT, ISC", "https://ffmpeg.org/", ("tools",),
+     {"FFmpeg-%s.txt" % n: LIC + "FFmpeg-%s.txt" % n
+      for n in ("adler32", "avsscanf", "oggparsevorbis", "x86inc")}, ""),
+    ("libvpx (the VP9 encoder in ffmpeg and ffprobe)", "v1.17.0",
+     "BSD-3-Clause, with Google's patent grant", "https://chromium.googlesource.com/webm/libvpx",
+     ("tools",),
+     {"libvpx.txt": "third_party/libvpx/LICENSE", "libvpx-PATENTS.txt": "third_party/libvpx/PATENTS",
+      "libvpx-AUTHORS.txt": "third_party/libvpx/AUTHORS"},
+     "Its x86inc.asm has the notice of FFmpeg-x86inc.txt. In the same source zip."),
+    ("Arm's astc-encoder (inside o2n-astc, for the menu pictures)", "git:external/astcenc-src",
+     "Apache-2.0", "https://github.com/ARM-software/astc-encoder", ("tools",),
+     {"astc-encoder.txt": "external/astcenc-src/LICENSE.txt"}, ""),
+
+    # --- the AppImage, the Windows zip and the macOS app: SDL2 built into the app
+    ("SDL2", "git:" + SDL, "Zlib", "https://github.com/libsdl-org/SDL", ("appimage", "windows", "macapp"),
      {"SDL2.txt": SDL + "LICENSE.txt"}, ""),
     ("HIDAPI (inside SDL2)", "SDL2's copy", "BSD-3-Clause (one of its three licences)",
-     "https://github.com/libusb/hidapi", ("appimage",),
+     "https://github.com/libusb/hidapi", ("appimage", "windows", "macapp"),
      {"SDL2-hidapi.txt": SDL + "src/hidapi/LICENSE.txt",
       "SDL2-hidapi-bsd.txt": SDL + "src/hidapi/LICENSE-bsd.txt"}, ""),
     ("SDL2's math functions (Sun Microsystems' fdlibm)", "SDL2's copy", "fdlibm's notice", "",
-     ("appimage",), {"SDL2-libm.txt": LIC + "SDL2-libm.txt"}, ""),
+     ("appimage", "windows", "macapp"), {"SDL2-libm.txt": LIC + "SDL2-libm.txt"}, ""),
     ("yuv2rgb (inside SDL2)", "SDL2's copy", "BSD-3-Clause", "https://github.com/descampsa/yuv2rgb",
-     ("appimage",), {"SDL2-yuv2rgb.txt": SDL + "src/video/yuv2rgb/LICENSE"}, ""),
-    ("SDL2's qsort (Gareth McCaughan)", "SDL2's copy", "Zlib", "", ("appimage",),
+     ("appimage", "windows", "macapp"), {"SDL2-yuv2rgb.txt": SDL + "src/video/yuv2rgb/LICENSE"}, ""),
+    ("SDL2's qsort (Gareth McCaughan)", "SDL2's copy", "Zlib", "", ("appimage", "windows", "macapp"),
      {"SDL2-qsort.txt": LIC + "SDL2-qsort.txt"}, ""),
-    ("dlmalloc (inside SDL2)", "2.8.3", "public domain", "", ("appimage",), {},
+    ("dlmalloc (inside SDL2)", "2.8.3", "public domain", "", ("appimage", "windows", "macapp"), {},
      "Doug Lea released it to the public domain."),
     ("Wayland protocol code (generated into SDL2)", "SDL2's copies", "MIT", "https://gitlab.freedesktop.org/wayland",
      ("appimage",), {"SDL2-wayland-protocols.txt": "{wayland}"}, ""),
 
-    # --- the AppImage: Python
+    # --- the AppImage, the Windows zip and the macOS app: Python
     ("Python", "3.12.16 (python-build-standalone 20261026)", "PSF-2.0",
-     "https://github.com/astral-sh/python-build-standalone", ("appimage",),
+     "https://github.com/astral-sh/python-build-standalone", ("appimage", "windows", "macapp"),
      {"python/LICENSE.cpython.txt": LIC + "python/LICENSE.cpython.txt"},
-     "Without its dbm and tkinter modules (and Tcl/Tk)."),
+     "Without Berkeley DB's dbm module and without tkinter (Tcl/Tk)."),
     ("The libraries built into Python: bzip2, expat, libedit, libffi, liblzma, libuuid, mpdecimal, "
      "ncurses, OpenSSL 3, SQLite, zlib, zlib-ng", "python-build-standalone 20261026's", "see the texts",
      "https://github.com/astral-sh/python-build-standalone", ("appimage",),
      {"python/LICENSE.%s.txt" % n: LIC + "python/LICENSE.%s.txt" % n
       for n in ("bzip2", "expat", "libedit", "libffi", "liblzma", "libuuid", "mpdecimal", "ncurses",
                 "openssl-3", "sqlite", "zlib", "zlib-ng")}, ""),
-    ("pip", "Python's", "MIT, and the notices of its parts", "https://github.com/pypa/pip", ("appimage",),
-     {}, "Its texts: " + PY_SITE + "pip-*.dist-info/licenses in the bundled Python."),
+    ("The libraries built into Python: bzip2, expat, libffi, liblzma, mpdecimal, OpenSSL 3, SQLite, "
+     "zlib", "python-build-standalone 20261026's", "see the texts",
+     "https://github.com/astral-sh/python-build-standalone", ("windows",),
+     {"python/LICENSE.%s.txt" % n: LIC + "python/LICENSE.%s.txt" % n
+      for n in ("bzip2", "expat", "libffi", "liblzma", "mpdecimal", "openssl-3", "sqlite", "zlib")},
+     ""),
+    # macOS has its own libedit, ncurses and zlib.
+    ("The libraries built into Python: bzip2, expat, libffi, liblzma, libuuid, mpdecimal, "
+     "OpenSSL 3, SQLite", "python-build-standalone 20261026's", "see the texts",
+     "https://github.com/astral-sh/python-build-standalone", ("macapp",),
+     {"python/LICENSE.%s.txt" % n: LIC + "python/LICENSE.%s.txt" % n
+      for n in ("bzip2", "expat", "libffi", "liblzma", "libuuid", "mpdecimal", "openssl-3",
+                "sqlite")}, ""),
+    ("Microsoft's C runtime (vcruntime140.dll and vcruntime140_1.dll, beside Python)",
+     "python-build-standalone 20261026's", "Microsoft's terms for its Distributable Code",
+     "https://github.com/astral-sh/python-build-standalone", ("windows",), {},
+     "Its terms: at the end of LICENSE.txt in the bundled Python."),
+    ("pip", "Python's", "MIT, and the notices of its parts", "https://github.com/pypa/pip",
+     ("appimage", "windows", "macapp"),
+     {}, "Its texts: pip-*.dist-info/licenses in the bundled Python's site-packages."),
     ("lz4 for Python, with the LZ4 library", "4.4.5", "BSD-3-Clause (the module), BSD-2-Clause (LZ4)",
-     "https://github.com/python-lz4/python-lz4", ("appimage",), {"lz4-library.txt": LIC + "lz4-library.txt"},
-     "The module's text: " + PY_SITE + "lz4-4.4.5.dist-info/licenses in the bundled Python."),
+     "https://github.com/python-lz4/python-lz4", ("appimage", "windows", "macapp"),
+     {"lz4-library.txt": LIC + "lz4-library.txt"},
+     "The module's text: lz4-4.4.5.dist-info/licenses in the bundled Python's site-packages."),
     ("backports.zstd, with Zstandard", "1.8.1", "PSF-2.0, BSD-3-Clause (Zstandard)",
-     "https://github.com/rogdham/backports.zstd", ("appimage",), {},
-     "Its texts: " + PY_SITE + "backports_zstd-1.8.1.dist-info/licenses in the bundled Python."),
+     "https://github.com/rogdham/backports.zstd", ("appimage", "windows", "macapp"), {},
+     "Its texts: backports_zstd-1.8.1.dist-info/licenses in the bundled Python's site-packages."),
+
+    # --- Windows: what the MinGW-w64 compiler links into every program
+    ("MinGW-w64's C runtime", "mingw", "MinGW-w64's runtime licence (see the text)",
+     "https://www.mingw-w64.org/", ("windows", "windows-tools"),
+     {"mingw-w64-runtime.txt": LIC + "mingw-w64-runtime.txt"}, ""),
+    ("winpthreads (MinGW-w64)", "mingw", "MIT and BSD-3-Clause", "https://www.mingw-w64.org/",
+     ("windows", "windows-tools"), {"winpthreads.txt": LIC + "winpthreads.txt"}, ""),
+    ("GCC's runtime libraries (libgcc, libstdc++)", "the MinGW-w64 compiler's",
+     "GPL-3.0 with the GCC Runtime Library Exception", "https://gcc.gnu.org/",
+     ("windows", "windows-tools"), {},
+     "The exception lets programs built with them carry any licence."),
 
     # --- the AppImage runtime (the program in front of the AppImage)
     ("AppImage type2-runtime", "20251108", "MIT", "https://github.com/AppImage/type2-runtime",
@@ -204,12 +277,14 @@ PARTS = [
      {"zlib.txt": LIC + "zlib.txt"}, ""),
 ]
 
-BUILDS = ("settings", "runtime", "tools", "gui", "appimage")
+BUILDS = ("settings", "runtime", "tools", "gui", "appimage", "windows", "windows-tools",
+          "macapp", "macos-tools")
 
 # The libraries the runtime links (app/build/game/o2n-game.map): each one a
 # part above.
 RUNTIME_LIBS = {
-    "libo2nvpx.a": "libvpx", "libdeko3d.a": "deko3d", "libnx.a": "libnx",
+    "libo2nvpx.a": "libvpx", "libo2nlfg.a": "limitlessNX (frame generation)",
+    "libdeko3d.a": "deko3d", "libnx.a": "libnx",
     "libg.a": "newlib", "libc.a": "newlib", "libm.a": "newlib", "libsysbase.a": "newlib",
     "libgcc.a": "GCC", "libstdc++.a": "GCC", "libsupc++.a": "GCC",
 }
@@ -223,7 +298,7 @@ XLATE_OWN = {"o2n_xlate", "o2n_xlate.exe", "o2n_xlate.dll", "o2n_xlate.deps.json
              "MsgPack.dll", "dotnet-LICENSE.txt", "dotnet-ThirdPartyNotices.txt"}
 XLATE_DOTNET = re.compile(r"^(lib)?(System\.|Microsoft\.|mscorlib\.|netstandard\.|WindowsBase\.|"
                           r"coreclr\.|clrjit\.|clrgc|hostfxr\.|hostpolicy\.|mscordaccore|mscordbi\.|"
-                          r"createdump)")
+                          r"createdump|clretwrc\.|mscorrc\.)")
 
 
 # Texts in third_party/licenses cut from lines of a file the build has
@@ -234,11 +309,16 @@ EXTRACTS = {
     "libretro-common.txt": (EXTERN + "libretro-common/compat/compat_strl.c", 1, 21),
     "stb.txt": [(BOREALIS + "library/include/borealis/extern/nanovg/stb_image.h", 7945, 7984),
                 ("third_party/stb/stb_image.h", 7772, 7811),
-                ("third_party/stb/stb_image_write.h", 1892, 1931)],
+                ("third_party/stb/stb_image_write.h", 1892, 1931),
+                ("third_party/stb/stb_truetype.h", 5281, 5320)],
     "SDL2-libm.txt": (SDL + "src/libm/e_pow.c", 1, 9),
     "SDL2-qsort.txt": (SDL + "src/stdlib/SDL_qsort.c", 112, 133),
     "hacBrewPack-ConvertUTF.txt": (HBP + "src/ConvertUTF.c", 1, 21),
     "SPIRV-Khronos.txt": (RYU + "src/Spv.Generator/spirv.cs", 1, 23),
+    "FFmpeg-adler32.txt": (FF + "libavutil/adler32.c", 1, 22),
+    "FFmpeg-avsscanf.txt": (FF + "libavutil/avsscanf.c", 1, 22),
+    "FFmpeg-oggparsevorbis.txt": (FF + "libavformat/oggparsevorbis.c", 1, 23),
+    "FFmpeg-x86inc.txt": (FF + "libavutil/x86/x86inc.asm", 1, 22),
 }
 
 
@@ -289,7 +369,22 @@ def version(v):
     if v.startswith("git:"):
         c = run(["git", "-C", os.path.join(ROOT, v[4:]), "rev-parse", "HEAD"])
         return "commit " + c[:12] if c else "its checkout"
+    if v.startswith("built:"):
+        try:
+            with open(os.path.join(ROOT, "external", "bin", v[6:] + ".version")) as f:
+                return f.read().strip() or "not built"
+        except OSError:
+            return "not built"
     if v.startswith("pacman:"):
+        # Built from source instead (scripts/build-switch-tools.sh writes
+        # external/bin/switch-tools.version).
+        try:
+            with open(os.path.join(ROOT, "external", "bin", v[7:] + ".version")) as f:
+                built = f.read().strip()
+            if built:
+                return built
+        except OSError:
+            pass
         for pm in ("dkp-pacman", "pacman"):
             out = run([pm, "-Q", v[7:]])
             if out:
@@ -303,6 +398,15 @@ def version(v):
         except OSError:
             m = None
         return (m.group(1) if m else "devkitA64's") + " (devkitA64)"
+    if v == "mingw":
+        # On Linux the cross compiler; on Windows the shell's own.
+        for cc in ("x86_64-w64-mingw32-gcc", "gcc"):
+            out = run([cc, "-dM", "-E", "-include", "_mingw.h", "-x", "c", os.devnull])
+            n = [re.search(r"__MINGW64_VERSION_%s (\d+)" % p, out)
+                 for p in ("MAJOR", "MINOR", "BUGFIX")]
+            if all(n):
+                return ".".join(m.group(1) for m in n)
+        return "the compiler's"
     return v
 
 

@@ -13,7 +13,9 @@
 #include <switch.h>
 #include <sys/stat.h>
 
+#include "o2n/heapalias.h"
 #include "o2n/config.h"
+#include "o2n/dumpmode.h"
 #include "o2n/gamelog.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
@@ -46,15 +48,18 @@ static void op_hold(void *ctx, uint64_t a, uint64_t a_size, uint64_t b, uint64_t
 
 /* Memory state Normal (5: heap and MapPhysicalMemory memory), read-write,
    no attribute: what svcMapProcessCodeMemory takes as its source (kernel
-   source, KPageTableBase::MapCodeMemory). */
+   source, KPageTableBase::MapCodeMemory). In the heap as code-memory
+   aliases (o2n/heapalias.h) state 9 too: op_map maps the memory behind it. */
 static bool op_plain(void *ctx, uint64_t addr, uint64_t size)
 {
     (void)ctx;
     for (uint64_t at = addr; at < addr + size;) {
         MemoryInfo mi;
         u32 pi;
-        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || mi.type != 0x05 || mi.perm != Perm_Rw ||
-            mi.attr != 0) {
+        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) ||
+            (mi.type != 0x05 &&
+             !(mi.type == MemType_ModuleCodeMutable && o2n_heap_inside(at, 1))) ||
+            mi.perm != Perm_Rw || mi.attr != 0) {
             if (g_plain_logged++ < 4) {
                 O2N_ERR("ldr:ro: 0x%lx: memory 0x%lx..0x%lx has state 0x%x, perm %u, attr 0x%x; "
                         "a module's memory must be plain read-write (0x5, 3, 0)",
@@ -115,15 +120,31 @@ static void op_lock(void *ctx, bool on)
 static uint64_t op_find(void *ctx, uint64_t size)
 {
     (void)ctx;
-    return (uint64_t)(uintptr_t)virtmemFindCodeMemory(size, CODE_GUARD);
+    return o2n_loader_find(size, CODE_GUARD, 0, 0);
 }
 
+/* A source in the aliased heap is taken back from the game's address and
+   mapped from the memory behind it (o2n_heap_lend), which the kernel takes
+   as plain memory; on a failure, or when the module is unmapped, it is shown
+   at the game's address again. While the module is mapped the source cannot
+   be touched, as on the Switch. */
 static uint32_t op_map(void *ctx, uint64_t dst, uint64_t src, uint64_t size)
 {
     (void)ctx;
     uint32_t rc;
     Handle self = o2n_loader_self(&rc);
-    return self ? svcMapProcessCodeMemory(self, dst, src, size) : rc;
+    if (!self) {
+        return rc;
+    }
+    uint64_t from = o2n_heap_lend(src, size, &rc);
+    if (!from) {
+        return rc;
+    }
+    rc = svcMapProcessCodeMemory(self, dst, from, size);
+    if (rc && from != src) {
+        o2n_heap_reshow(src, size);
+    }
+    return rc;
 }
 
 static uint32_t op_unmap(void *ctx, uint64_t dst, uint64_t src, uint64_t size)
@@ -131,7 +152,17 @@ static uint32_t op_unmap(void *ctx, uint64_t dst, uint64_t src, uint64_t size)
     (void)ctx;
     uint32_t rc;
     Handle self = o2n_loader_self(&rc);
-    return self ? svcUnmapProcessCodeMemory(self, dst, src, size) : rc;
+    if (!self) {
+        return rc;
+    }
+    uint64_t from = o2n_heap_b(src);
+    rc = svcUnmapProcessCodeMemory(self, dst, from, size);
+    if (!rc && from != src) {
+        /* The module is gone either way: a failed show is counted
+           (o2n_heap_reshow) and healed by the next touch. */
+        o2n_heap_reshow(src, size);
+    }
+    return rc;
 }
 
 static uint32_t op_protect(void *ctx, uint64_t addr, uint64_t size, uint32_t perm)
@@ -161,15 +192,18 @@ static void op_save(void *ctx, const void *img, uint64_t size, const uint8_t bui
         snprintf(part, sizeof(part), "%s.part", path) >= (int)sizeof(part)) {
         O2N_ERR("ldr:ro: %s (build %s) is not saved: no game folder, or its path is too long",
                 name, bid);
+        o2n_dump_note_module(build_id, size, O2N_DUMP_FAILED);
         return;
     }
     if (stat(path, &st) == 0 && (uint64_t)st.st_size == size) {
+        o2n_dump_note_module(build_id, size, O2N_DUMP_HAD);
         return;
     }
     u64 t0 = armGetSystemTick();
     if (mkdir(dir, 0777) != 0 && errno != EEXIST) {
         O2N_ERR("ldr:ro: %s (build %s) is not saved: making %s failed (errno %d)", name, bid,
                 dir, errno);
+        o2n_dump_note_module(build_id, size, O2N_DUMP_FAILED);
         return;
     }
     const uint8_t *p = img;
@@ -204,8 +238,10 @@ static void op_save(void *ctx, const void *img, uint64_t size, const uint8_t bui
         O2N_ERR("ldr:ro: %s (build %s) is not saved: writing %s stopped after %lu of %lu bytes "
                 "(errno %d); the PC shader extractor reads it (sdftp.py pull-modules)",
                 name, bid, path, (unsigned long)done, (unsigned long)size, e);
+        o2n_dump_note_module(build_id, size, O2N_DUMP_FAILED);
         return;
     }
+    o2n_dump_note_module(build_id, size, O2N_DUMP_SAVED);
     unsigned long ms = (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000);
     O2N_INFO("module saved: %s build %s, %lu.%lu MiB in %lu ms -> %s (sdftp.py pull-modules "
              "copies it to the PC for the shader extractor)",
@@ -336,11 +372,20 @@ static uint32_t serve(void *ctx)
         } else {
             O2N_INFO("ldr:ro: NRR at 0x%lx (0x%lx bytes) registered: %s",
                      (unsigned long)q->arg[0], (unsigned long)q->arg[1], err);
+            uint32_t table, count;
+            if (o2n_dump_mode() &&
+                o2n_nrr_parse((const uint8_t *)(uintptr_t)q->arg[0], q->arg[1], &table, &count,
+                              err, sizeof(err)) == 0) {
+                o2n_dump_note_nrr(q->arg[0], count, true);
+            }
         }
         return rc;
     case 3:
         rc = o2n_ro_unregister(&g_ro, q->arg[0]);
         O2N_INFO("ldr:ro: unregistering the NRR at 0x%lx -> 0x%x", (unsigned long)q->arg[0], rc);
+        if (!rc) {
+            o2n_dump_note_nrr(q->arg[0], 0, false);
+        }
         return rc;
     default:
         return O2N_IPC_RC_UNKNOWN_COMMAND;

@@ -6,7 +6,8 @@ usage: sdftp.py [--via ftp|usb|<URI>|<card folder>] [--tmp DIR] <command> ...
 Every command works every way (scripts/o2n_card.py):
   ftp            the console's FTP app (for example ftpd); the default
   usb            the console's USB file transfer app (MTP), with gio (glib2,
-                 gvfs-mtp): faster for big files. Any gio URI (mtp://...,
+                 gvfs-mtp), on macOS with libusb (scripts/build-libusb.sh):
+                 faster for big files. On Linux any gio URI (mtp://...,
                  file:///...) works the same way.
   <card folder>  the SD card mounted on this computer (a card reader)
 O2N_VIA sets the way when --via is not given. Writes are confined to
@@ -15,7 +16,10 @@ O2N_VIA sets the way when --via is not given. Writes are confined to
 --full: the whole file; over USB the size, --full reads it back into a
 temporary file in --tmp DIR) and only then replaces <name>. A file that is
 there already with the same bytes is left alone. Over FTP an interrupted
-copy resumes where it stopped; over USB a file is copied whole again.
+copy resumes where it stopped; over USB a file is copied whole again. A
+command that writes into a game's folder keeps the folders' file lists
+(files.sha256, docs/usage.md File lists): one that stops leaves the folders
+it changed without one.
 
 Configuration comes from the environment (scripts/env.sh loads .env):
   O2N_VIA        the way, as --via (default ftp)
@@ -53,16 +57,34 @@ Commands:
                                     modules the runtime takes before the
                                     pack's (push-game sends it too, or removes
                                     the console's copy when there is none)
+  push-alt <profile> [<pack> ...]   upload up to 3 packs as shaders.alt.pack,
+                                    shaders.alt2.pack and shaders.alt3.pack:
+                                    other builds of some of the game's shaders,
+                                    which the runtime draws with in turn with
+                                    the pack's and compares by GPU time
+                                    (docs/usage.md, Shader pack). Those there
+                                    before go; without a pack that is all it
+                                    does, which ends the comparison
   push-movies <profile>             upload the profile's movie_pack as
                                     games/<folder>/movies.pack: movies
                                     re-encoded smaller (tools/host/
                                     o2n_movies.py), served over the RomFS's
-                                    own bytes (push-game sends it too)
+                                    own bytes, and its pictures, when it has
+                                    them: to try them with game data already
+                                    on the card (push-romfs puts them in it)
+  push-pictures <profile>           upload the profile's pictures alone as
+                                    games/<folder>/pictures.pack: menu
+                                    pictures at the console's picture size
+                                    (tools/host/o2n_pictures.py), served in
+                                    place of the RomFS's files
   push-nsp <profile>                upload only build/games/<name>.nsp (or
-                                    <O2N_OUTPUT>/titles/<name>.nsp) to install/
+                                    the one in O2N_TITLES or
+                                    <O2N_OUTPUT>/titles/) to install/
                                     (a runtime change; the pack and ExeFS stay)
   push-ini <profile>                upload only games/<folder>/game.ini (memory
-                                    settings, patches, romfs_hide from the profile)
+                                    settings, patches, romfs_hide from the profile;
+                                    game_version when the profile names the
+                                    version)
   write-ini <profile> <file>        write that game.ini to a local file only (no
                                     FTP), for checks on the PC
   pull-settings <profile> <dir>     download the game's settings.ini and game.ini
@@ -93,20 +115,40 @@ Commands:
                                     draws used last; kept, shader, size and
                                     sticks may end in 'after M': the event
                                     counts only from present M on
+  frame-bench <profile> <file>      send a frame bench's request
+                                    (include/o2n/framebench.h) as
+                                    framebench.txt in the game's folder: at
+                                    its trigger one frame runs again and again
+                                    with one change at a time, timed on the
+                                    GPU; the picture stands still meanwhile
   pull-album [dir] [--last N]       download captures (screenshots, recordings)
                                     from the console's Album that dir lacks, into
                                     private/album by default; --last N: only the
                                     newest N (read only)
   push-settings                     upload build/Ounce2NX.nro (settings app)
+  push-fg-pack <pack>               upload frame generation's network pack (made
+                                    from your own Lossless.dll by
+                                    third_party/limitlessnx/tools/lsfg_convert.py)
+                                    as limitlessnx-network.pack
   push-exefs <exefs> <game> [ver]   upload a dump's ExeFS modules to
                                     games/<game>/updates/<ver>/exefs
                                     (or games/<game>/base/exefs without ver)
-  push-romfs <profile> [--full]     copy the dump's RomFS (the romfs folder next
+  push-romfs <profile> [--full] [--pack]
+                                    copy the dump's RomFS (the romfs folder next
                                     to the profile's exefs) to
                                     games/<folder>/<base|updates/<ver>>/romfs,
                                     only what differs (--full: compare whole
-                                    files). A file of 4 GiB or more (FAT32
-                                    cannot store it) goes as
+                                    files). --pack, and on its own for a RomFS
+                                    of more than 4096 files and empty folders:
+                                    pack it first (in the work folder, O2N_WORK/
+                                    <folder>/packed: tools/host/o2n_romfs_pack.py)
+                                    and copy the pack, a few big files, to
+                                    romfs.o2n-pack beside the card's romfs
+                                    folder, which it replaces. The profile's
+                                    movie_pack and pictures take the
+                                    originals' place, which then are left out
+                                    (always packed). A file of 4 GiB or more
+                                    (FAT32 cannot store it) goes as
                                     <name>.o2n-parts/0, 1, ..., which the
                                     runtime reads as one file; over USB each
                                     part is written to a temporary file in
@@ -114,14 +156,29 @@ Commands:
                                     since an MTP copy sends a whole file
   stage-romfs <profile> <card folder | usb | URI> [--full] [--tmp DIR]
                                     the same as --via <...> push-romfs
+  push-dlc <profile> [--full]       copy the game's DLC (add-on content) to
+                                    games/<folder>/dlc/<id>/romfs as push-romfs
+                                    copies the RomFS (packed when large): those
+                                    in the folder local.ini's dlc names (unset:
+                                    dlc/ in the game's dump folder) that are
+                                    the game's own and are not in dlc_off,
+                                    also one that only unlocks content inside
+                                    the game. Every other DLC on the card gets
+                                    the ending .off (the runtime skips it);
+                                    one turned on again is renamed back. A DLC
+                                    of another game is never copied
   rm <remote>                       delete one file under /switch/ounce2nx
                                     (not Ounce2NX.nro or card-id)
   rm-game <profile> <part> [<part> ...] [--dry-run] [--yes]
                                     delete parts of the game on the card:
-                                    romfs code pack fix movies logs settings
-                                    title, or all (uninstall: the game's
+                                    romfs other dlc code pack fix movies logs
+                                    settings title, or all (uninstall: the game's
                                     folder and its title file; the installed
-                                    title stays). Lists only without --yes.
+                                    title stays; other: every parked version
+                                    folder, whole). One parked version:
+                                    other:base or other:<update number>, every
+                                    parked copy of it; one DLC: dlc:<DLC ID>,
+                                    on and off. Lists only without --yes.
                                     docs/usage.md, Removing a game
   pull-logs [dir] [--game <profile>]
                                     download the logs (default
@@ -136,13 +193,20 @@ Commands:
                                     private/games/*.ini; with --game, of that
                                     game) only
 
-A profile of several updates (docs/profile.md): before its code or data goes,
-the game's other update folders on the card get the ending .off, so the
-console boots the chosen one; choosing one again renames it back.
+A profile of several updates (docs/profile.md): before its code, data or
+game.ini goes, the game's other update folders on the card get the ending
+.off, so the console boots the chosen one; choosing one again renames it
+back. Each update folder on the card with code that the profile is made for
+gets its own game.ini with the top one, made for that update from its dump
+in the chosen dump's folder (the settings app switches to it); an update
+whose dump is not there is skipped.
 """
 
+import contextlib
 import glob
 import hashlib
+import io
+import json
 import os
 import posixpath
 import re
@@ -157,6 +221,8 @@ import o2n_profile  # noqa: E402 (scripts/o2n_profile.py)
 
 ROOT = "/switch/ounce2nx"
 DRAWDUMP_NAME = "drawdump.txt"  # in a game's folder (include/o2n/config.h O2N_DRAWDUMP_NAME)
+FRAMEBENCH_NAME = "framebench.txt"  # O2N_FRAMEBENCH_NAME there
+FRAMEBENCH_MAX = 16384  # bytes of it the runtime reads (nvn_dk.c FB_REQUEST_MAX)
 REPORT_DIRS = ["/atmosphere/crash_reports", "/atmosphere/fatal_reports"]
 MODULES = ["main.npdm", "rtld", "main"] + ["subsdk%d" % i for i in range(10)] + ["sdk"]
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -186,19 +252,39 @@ ROMFS_SPLIT = 4 << 30
 ROMFS_PART = 0xFFFF0000
 PARTS_SUFFIX = ".o2n-parts"
 PART_MAX = 64
+# A packed RomFS (include/o2n/romfs.h, tools/host/o2n_romfs_pack.py): the
+# folder beside the romfs folder's name, its index and its data parts. A
+# RomFS folder on the card holds at most ROMFS_FOLDER_MAX files and empty
+# folders (ROMFS_MAX_ENTRIES in src/runtime/romfs_boot.c). A RomFS of more
+# than ROMFS_PACK_ABOVE goes packed: each file costs a check and a copy of
+# its own, over USB a few gio calls, so thousands of small files take far
+# longer than the same bytes in a few big ones.
+ROMFS_PACK_SUFFIX = ".o2n-pack"
+ROMFS_PACK_DIR = "romfs" + ROMFS_PACK_SUFFIX
+PACKED_WORK = "packed"  # packed game data, in the game's work folder
+ROMFS_PACK_INDEX = "index"
+ROMFS_FOLDER_MAX = 32768
+ROMFS_PACK_ABOVE = 4096
 
 
 def romfs_units(prof):
     """The dump's RomFS folder, its folder on the card (under ROOT) and what
-    goes there: (local file, card path relative to the RomFS folder, offset,
-    size), a big file as its parts; smallest first."""
+    goes there (tree_units)."""
     src = os.path.join(os.path.dirname(os.path.normpath(local_path(prof, "exefs"))), "romfs")
     if not os.path.isdir(src):
         die("no romfs folder next to the profile's exefs (%s)" % src)
     sub = "updates/%d/romfs" % prof["version"] if prof["version"] else "base/romfs"
+    return src, "%s/games/%s/%s" % (ROOT, prof["folder"], sub), tree_units(src)
+
+
+def tree_units(src, skip=()):
+    """What goes to the card of the RomFS folder src: (local file, card path
+    relative to the RomFS folder, offset, size), a big file as its parts;
+    smallest first. Files named in skip and macOS' own are left out."""
     units = []
     for dirpath, dirs, names in os.walk(src):
         dirs.sort()
+        names = [n for n in names if n not in skip and not o2n_card.mac_file(dirpath, n)]
         for n in sorted(names + dirs):
             if n.endswith(PARTS_SUFFIX):
                 die("%s ends in %s, which the runtime reads as a file in parts" %
@@ -217,31 +303,220 @@ def romfs_units(prof):
                 units.append((path, "%s%s/%d" % (rel, PARTS_SUFFIX, k), off,
                               min(ROMFS_PART, size - off)))
     units.sort(key=lambda u: u[3])
-    return src, "%s/games/%s/%s" % (ROOT, prof["folder"], sub), units
+    return units
 
 
-def push_romfs(card, prof, full):
-    _src, dest, units = romfs_units(prof)
+def romfs_pack_mod():
+    d = os.path.join(REPO, "tools", "host")
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import o2n_romfs_pack  # noqa: E402 (tools/host/o2n_romfs_pack.py)
+    return o2n_romfs_pack
+
+
+def romfs_entries(src, skip=()):
+    """Files and empty folders of a RomFS folder: what the runtime's walk
+    counts against ROMFS_FOLDER_MAX."""
+    n = 0
+    for dirpath, dirs, names in os.walk(src):
+        names = [x for x in names if x not in skip and not o2n_card.mac_file(dirpath, x)]
+        n += len(names) + (0 if dirs or names or dirpath == src else 1)
+    return n
+
+
+def put_retrying(card, path, dest, full, base, size, done, total, what):
+    for attempt in range(1, 6):
+        try:
+            return card.put(path, dest, full, base, size, done, total)
+        except (OSError, EOFError, error_temp) as e:
+            if attempt == 5 or not card.resumes:
+                die("%s: %s; run again to resume (finished files are skipped)" % (what, e))
+            print("  connection problem (%s); reconnecting to resume" % e, flush=True)
+            time.sleep(10)
+            card.reconnect()
+    return 0
+
+
+def converted_packs(prof):
+    """The profile's packs of converted files, for o2n_romfs_pack.build:
+    {"movies": movie_pack, "pictures": pictures}, those chosen. The pictures
+    only with the profile's picture_pack, whose patch the game needs for
+    them."""
+    out = {}
+    if prof.get("movie_pack"):
+        out["movies"] = os.path.expanduser(prof["movie_pack"])
+    if prof.get("pictures") and prof.get("picture_pack") == "on":
+        out["pictures"] = os.path.expanduser(prof["pictures"])
+    for p in out.values():
+        if not os.path.isfile(p):
+            die("%s is not there (%s)" % (p, prof["local_ini"]))
+    return out
+
+
+def placeholders_on(prof):
+    """Whether the game data for the card gets placeholders for the game's
+    own shaders: the profile's shader_placeholders, with a shader pack."""
+    on = prof.get("shader_placeholders") or "off"
+    if on not in ("off", "on"):
+        die("shader_placeholders = %s: off or on" % on)
+    pack = os.path.expanduser(prof.get("shader_pack") or "")
+    return on == "on" and bool(pack) and os.path.isfile(pack)
+
+
+def placeholders(prof, src, dest):
+    """The placeholders for the RomFS folder src that goes to dest
+    (tools/host/o2n_placeholders.py), made in the work folder when they are
+    not there yet; None without any. src is only read."""
+    if not placeholders_on(prof):
+        return None
+    romfs_pack_mod()
+    import o2n_placeholders
+    packs = pack_parts(os.path.expanduser(prof["shader_pack"]))
+    fix = os.path.join(os.path.dirname(os.path.abspath(packs[0])), PACK_FIX_NAME)
+    if os.path.isfile(fix):
+        packs.append(fix)
+    out = os.path.join(pack_place(dest) + "-changes", "placeholders")
+    try:
+        made = o2n_placeholders.make(src, out, packs, log=lambda m: print(m, flush=True),
+                                     pictures=converted_packs(prof).get("pictures"))
+    except (o2n_placeholders.Error, OSError, ValueError) as e:
+        die("placeholders for %s: %s" % (src, e))
+    return out if made else None
+
+
+def pack_place(dest):
+    """Where the pack of the RomFS that goes to dest on the card
+    (.../games/<folder>/<base, updates/N or dlc/ID>/romfs) is made: in the
+    work folder, O2N_WORK/<folder>/packed/.... Never in the dump, which is
+    only read."""
+    folder, *sub = dest[len(ROOT + "/games/"):].split("/")[:-1]
+    return os.path.join(o2n_profile.work_root(), folder, PACKED_WORK, *sub)
+
+
+def clear_other_pack(card, local, sizes, pdest, tree, full):
+    """Takes what is not of the pack in the folder local off the card's pack
+    folder pdest, the index first when something is left to copy: the runtime
+    serves nothing without one. A part keeps its size when the data in it
+    changes, so its size says nothing. It stays when the card's list has its
+    SHA-256; without a list, beside a mark of this pack, or when the way to
+    the card reads samples of it. The mark, an empty file named after the
+    pack (tree), comes before its first part: a copy that goes on after a
+    stop takes the parts beside it for its own."""
+    mark = "%s.o2n-part" % tree[:16]
+    here = card.list(pdest)
+
+    def right(name):
+        path, mine = "%s/%s" % (pdest, name), os.path.join(local, name)
+        if name == ROMFS_PACK_INDEX:
+            return card.same(mine, 0, os.path.getsize(mine), path, True)
+        if name == mark or name.endswith(".part"):
+            return mark in here
+        if not name.isdigit() or int(name) >= len(sizes):
+            return False
+        size, sha = sizes[int(name)], card.listed_sha(path)
+        if sha is not None:
+            return card.size(path) == size and sha == o2n_card.hash_cache().sha256(mine, 0, size)
+        if mark in here:
+            return card.size(path) == size
+        return card.checks[0] != "size" and card.same(mine, 0, size, path, full)
+    stay = {n for n in here if right(n)}
+    whole = {ROMFS_PACK_INDEX, *map(str, range(len(sizes)))} <= stay
+    for name in sorted(here, key=lambda n: n != ROMFS_PACK_INDEX):
+        if name not in stay or (name == ROMFS_PACK_INDEX and not whole):
+            card.remove("%s/%s" % (pdest, name))
+    if not whole and mark not in here:
+        card.put_bytes(b"", "%s/%s" % (pdest, mark), quiet=True)
+
+
+def push_romfs_pack(card, src, dest, full, skip=(), packs=None):
+    """Packs the RomFS folder src into the work folder (made again only when
+    the folder or a pack of converted files changed) and copies the pack to
+    the card: its parts, then its index (a pack without one is never
+    served), then takes the folder form of this version off the card, which
+    it replaces."""
+    pk = romfs_pack_mod()
+    local = pack_place(dest)
+    try:
+        sizes, written = pk.build(src, local, log=lambda m: print(m, flush=True), skip=skip,
+                                  hear=getattr(card, "hear", None), **(packs or {}))
+    except (pk.Error, OSError) as e:
+        die("packing %s: %s" % (src, e))
+    if not written:
+        print("romfs pack: %s is up to date" % local, flush=True)
+    old = os.path.join(os.path.dirname(os.path.normpath(src)), ROMFS_PACK_DIR)
+    if os.path.isfile(os.path.join(old, ROMFS_PACK_INDEX)):
+        print("romfs pack: %s is from an earlier version and no longer used: it can be deleted" %
+              old, flush=True)
+    pdest = dest + ROMFS_PACK_SUFFIX
+    index = pdest + "/" + ROMFS_PACK_INDEX
+    local_index = os.path.join(local, ROMFS_PACK_INDEX)
+    if card.lasting:
+        with open(os.path.join(local, pk.RECORD)) as f:
+            clear_other_pack(card, local, sizes, pdest, json.load(f)["tree"], full)
+    total = sum(sizes)
+    print("RomFS -> %s on %s (packed: %d part%s, %.2f GiB)" %
+          (pdest, card.label, len(sizes), "" if len(sizes) == 1 else "s", total / (1 << 30)),
+          flush=True)
+    t_start = time.time()
+    done = 0
+    for k, size in enumerate(sizes):
+        done += put_retrying(card, os.path.join(local, str(k)), "%s/%d" % (pdest, k), full, 0,
+                             size, done, total, "part %d" % k)
+    card.put(local_index, index, full=True)
+    if card.is_dir(dest):
+        print("  removing the RomFS folder %s (the pack replaces it)" % dest, flush=True)
+        card.remove_tree(dest)
+    print("RomFS done: %.2f GiB in %d min" % (total / (1 << 30), (time.time() - t_start) / 60),
+          flush=True)
+
+
+def push_romfs(card, prof, full, pack=False):
+    src = os.path.join(os.path.dirname(os.path.normpath(local_path(prof, "exefs"))), "romfs")
+    if not os.path.isdir(src):
+        die("no romfs folder next to the profile's exefs (%s)" % src)
+    sub = "updates/%d/romfs" % prof["version"] if prof["version"] else "base/romfs"
+    packs = converted_packs(prof)
+    converted = bool(packs)
+    game = "%s/games/%s" % (ROOT, prof["folder"])
+    own = placeholders(prof, src, "%s/%s" % (game, sub))
+    if own:
+        packs["placeholders"] = own
+    push_romfs_tree(card, src, "%s/%s" % (game, sub), full, pack, packs=packs)
+    # Converted files beside the game data are for data without them.
+    for name in (MOVIES_NAME, PICTURES_NAME) if converted else ():
+        if card.exists("%s/%s" % (game, name)):
+            card.remove("%s/%s" % (game, name))
+
+
+def push_romfs_tree(card, src, dest, full, pack=False, skip=(), what="RomFS", packs=None):
+    """The RomFS folder src to dest on the card: as a folder, or packed
+    (--pack, more than ROMFS_PACK_ABOVE files and empty folders, or packs
+    whose files take the place of its own: converted_packs)."""
+    pack = pack or bool(packs)
+    n = romfs_entries(src, skip)
+    if not pack and n > min(ROMFS_PACK_ABOVE, ROMFS_FOLDER_MAX):
+        print("%s: %d files and empty folders, more than %d: packed (a few big files copy "
+              "far faster)" % (what, n, min(ROMFS_PACK_ABOVE, ROMFS_FOLDER_MAX)), flush=True)
+        pack = True
+    if pack:
+        push_romfs_pack(card, src, dest, full, skip, packs)
+        return
+    units = tree_units(src, skip)
+    pdest = dest + ROMFS_PACK_SUFFIX
+    if card.is_dir(pdest):
+        print("  removing the packed RomFS %s (the folder replaces it)" % pdest, flush=True)
+        card.remove_tree(pdest)
     total = sum(u[3] for u in units)
     parts = sum(1 for u in units if PARTS_SUFFIX + "/" in u[1])
-    print("RomFS -> %s on %s (%d files%s, %.2f GiB)" %
-          (dest, card.label, len(units),
+    print("%s -> %s on %s (%d files%s, %.2f GiB)" %
+          (what, dest, card.label, len(units),
            ", %d of them parts of big files" % parts if parts else "", total / (1 << 30)),
           flush=True)
     done = 0
     t_start = time.time()
     for path, rel, base, size in units:
-        for attempt in range(1, 6):
-            try:
-                done += card.put(path, dest + "/" + rel, full, base, size, done, total)
-                break
-            except (OSError, EOFError, error_temp) as e:
-                if attempt == 5 or not card.resumes:
-                    die("%s: %s; run again to resume (finished files are skipped)" % (rel, e))
-                print("  connection problem (%s); reconnecting to resume" % e, flush=True)
-                time.sleep(10)
-                card.reconnect()
-    print("RomFS done: %.2f GiB in %d min" % (total / (1 << 30), (time.time() - t_start) / 60),
+        done += put_retrying(card, path, dest + "/" + rel, full, base, size, done, total, rel)
+    print("%s done: %.2f GiB in %d min" % (what, total / (1 << 30), (time.time() - t_start) / 60),
           flush=True)
 
 
@@ -285,12 +560,13 @@ def check_dump(profile, prof):
 
 def cmd_push_romfs(card, args):
     args, full = take_flag(args, "--full")
+    args, pack = take_flag(args, "--pack")
     if len(args) != 1:
-        die("usage: push-romfs <profile> [--full]")
+        die("usage: push-romfs <profile> [--full] [--pack]")
     prof = read_profile(args[0])
     check_dump(args[0], prof)
     park_updates(card, args[0], prof)
-    push_romfs(card, prof, full)
+    push_romfs(card, prof, full, pack)
 
 
 def cmd_stage_romfs(_card, args):
@@ -311,11 +587,224 @@ def cmd_stage_romfs(_card, args):
     try:
         park_updates(card, args[0], prof)
         push_romfs(card, prof, full)
+        card.finish_lists()
     except o2n_card.CardError as e:
         die(str(e))
     finally:
         card.close()
 
+
+
+# --- DLC (add-on content) ---------------------------------------------------
+# A DLC's ID is the program's ID + 0x1000 + its index (1 to 0xfff); its dump
+# is a RomFS, <id>/<version>/romfs. On the card it is
+# games/<folder>/dlc/<id>/romfs (or romfs.o2n-pack); a DLC turned off there
+# is <id>.off, which the runtime skips. local.ini says which go: dlc, the
+# folder they are found in (unset: dlc/ in the game's dump folder), and
+# dlc_off, the IDs the player turned off.
+DLC_DIR = "dlc"
+DLC_OFF = ".off"
+# A DLC of fewer bytes has no data of its own: it only unlocks content
+# inside the game (kind "unlock"). It is copied and served like any other;
+# the shader and movie scans and the shader pack's DLC record leave it out,
+# as it holds nothing for them.
+DLC_MIN_BYTES = 64 << 10
+# Files dump tools add that are no game files (tools/host/o2n_nup.py
+# ARTIFACTS): never copied or counted of a DLC.
+DUMP_TOOL_FILES = (".listing",)
+DLC_ID_RE = re.compile(r"[0-9a-fA-F]{16}")
+DLC_WHY = {"other": "Another game's DLC",
+           "no_game": "Choose the game dump first: it says which DLC are this game's"}
+
+
+def npdm_program_id(exefs):
+    """The program ID in the dump's main.npdm (ACI0), or None."""
+    try:
+        with open(os.path.join(os.path.expanduser(exefs), "main.npdm"), "rb") as f:
+            data = f.read(0x10000)
+    except (OSError, TypeError):
+        return None
+    if data[:4] != b"META" or len(data) < 0x80:
+        return None
+    off = struct.unpack_from("<I", data, 0x70)[0]
+    if off + 0x18 > len(data) or data[off:off + 4] != b"ACI0":
+        return None
+    return struct.unpack_from("<Q", data, off + 0x10)[0]
+
+
+def dlc_default(exefs):
+    """dlc/ in the dump folder of the dump at exefs (<root>/base/exefs or
+    <root>/updates/<n>/exefs) when there is one, else ""."""
+    v = o2n_profile.dump_version(exefs) if exefs else None
+    if v is None:
+        return ""
+    e = os.path.abspath(os.path.expanduser(exefs)).rstrip("/\\")
+    root = os.path.dirname(os.path.dirname(e))
+    if v or os.path.basename(os.path.dirname(e)) != "base":
+        root = os.path.dirname(root)
+    d = os.path.join(root, DLC_DIR)
+    return d if os.path.isdir(d) else ""
+
+
+def dlc_found(path):
+    """[(id, version or None, romfs folder)] of the DLC at path: a dump
+    folder holding dlc/, a folder of DLC folders named by their IDs, one
+    DLC's folder (<version>/romfs or romfs), one of its versions, or its
+    romfs; of each DLC the newest version. [] when there are none."""
+    def newest(d):
+        try:
+            vs = [int(n) for n in os.listdir(d)
+                  if n.isdigit() and os.path.isdir(os.path.join(d, n, "romfs"))]
+        except OSError:
+            return None
+        if vs:
+            return max(vs), os.path.join(d, str(max(vs)), "romfs")
+        return (None, os.path.join(d, "romfs")) if os.path.isdir(os.path.join(d, "romfs")) \
+            else None
+
+    p = os.path.abspath(os.path.expanduser(path or "")).rstrip("/\\")
+    if not path or not os.path.isdir(p):
+        return []
+    name, up = os.path.basename(p), os.path.dirname(p)
+    if DLC_ID_RE.fullmatch(name):
+        one = newest(p)
+        return [(int(name, 16),) + one] if one else []
+    if name.isdigit() and os.path.isdir(os.path.join(p, "romfs")) and \
+            DLC_ID_RE.fullmatch(os.path.basename(up)):
+        return [(int(os.path.basename(up), 16), int(name), os.path.join(p, "romfs"))]
+    if name == "romfs":
+        if DLC_ID_RE.fullmatch(os.path.basename(up)):
+            return [(int(os.path.basename(up), 16), None, p)]
+        top = os.path.dirname(up)
+        if os.path.basename(up).isdigit() and DLC_ID_RE.fullmatch(os.path.basename(top)):
+            return [(int(os.path.basename(top), 16), int(os.path.basename(up)), p)]
+        return []
+    if os.path.isdir(os.path.join(p, DLC_DIR)):
+        p = os.path.join(p, DLC_DIR)
+    out = []
+    for n in sorted(os.listdir(p), key=str.lower):
+        if DLC_ID_RE.fullmatch(n) and os.path.isdir(os.path.join(p, n)):
+            one = newest(os.path.join(p, n))
+            if one:
+                out.append((int(n, 16),) + one)
+    return out
+
+
+def dlc_tree(romfs):
+    """(files, bytes, newest date in ns) of a DLC's RomFS, dump-tool files
+    and macOS' own left out."""
+    files = size = newest = 0
+    for dirpath, _dirs, names in os.walk(romfs):
+        for n in names:
+            if n in DUMP_TOOL_FILES or o2n_card.mac_file(dirpath, n):
+                continue
+            st = os.stat(os.path.join(dirpath, n))
+            files += 1
+            size += st.st_size
+            newest = max(newest, st.st_mtime_ns)
+    return files, size, newest
+
+
+def dlc_items(path, program_id, off=()):
+    """The DLC at path (dlc_found) for the game whose program ID is
+    program_id (None: unknown): [{id, index, version, romfs, files, bytes,
+    newest, kind, why, on}]. kind: content; unlock (fewer than DLC_MIN_BYTES:
+    only unlocks content inside the game); refused (another game's, or no
+    game to tell; why says which). on: the game's own DLC the player did
+    not turn off (off: their IDs)."""
+    off = {o.lower() for o in off}
+    items = []
+    for tid, version, romfs in dlc_found(path):
+        files, size, newest = dlc_tree(romfs)
+        kind, why = "content", ""
+        if program_id is None:
+            kind, why = "refused", DLC_WHY["no_game"]
+        elif tid & ~0xfff != (program_id & ~0xfff) + 0x1000 or not tid & 0xfff:
+            kind, why = "refused", DLC_WHY["other"]
+        elif size < DLC_MIN_BYTES:
+            kind = "unlock"
+        items.append({"id": "%016x" % tid, "index": tid & 0xfff, "version": version,
+                      "romfs": romfs, "files": files, "bytes": size, "newest": newest,
+                      "kind": kind, "why": why,
+                      "on": kind != "refused" and "%016x" % tid not in off})
+    return items
+
+
+def dlc_off_list(text):
+    """local.ini's dlc_off: the IDs, lower case; ValueError for a word that
+    is no ID."""
+    ids = []
+    for w in (text or "").replace(",", " ").split():
+        if not DLC_ID_RE.fullmatch(w):
+            raise ValueError("%s is no DLC ID (16 hex digits)" % w)
+        ids.append(w.lower())
+    return ids
+
+
+def profile_dlc(prof):
+    """(the folder the DLC are found in, dlc_items) for a profile."""
+    root = prof.get("dlc") or dlc_default(prof.get("exefs", ""))
+    if prof.get("dlc") and not os.path.isdir(os.path.expanduser(prof["dlc"])):
+        die("the DLC folder %s is not there (dlc in %s)" % (prof["dlc"], prof["local_ini"]))
+    try:
+        off = dlc_off_list(prof.get("dlc_off", ""))
+    except ValueError as e:
+        die("dlc_off in %s: %s" % (prof["local_ini"], e))
+    return root, dlc_items(root, npdm_program_id(prof.get("exefs", "")), off)
+
+
+def dlc_name(d):
+    """A DLC's name in a line: "DLC <index>" for the game's own, its ID for
+    one that is refused (another game's index says nothing)."""
+    return "DLC %s" % (d["id"].upper() if d["kind"] == "refused" else d["index"])
+
+
+def push_dlc(card, prof, items, full=False):
+    """Makes the card's dlc/ hold the DLC that are on, each as its RomFS;
+    every other DLC there is turned off (<id>.off), not deleted. A DLC
+    turned on again is renamed back first and then brought up to date."""
+    top = "%s/games/%s/%s" % (ROOT, prof["folder"], DLC_DIR)
+    want = [d for d in items if d["on"]]
+    for d in items:
+        if not d["on"]:
+            print("%s: %s; not copied" % (dlc_name(d), d["why"] or "turned off"), flush=True)
+    have = {n.lower(): n for n in card.list(top)}
+    ids = {d["id"] for d in want}
+    for low, n in sorted(have.items()):
+        if DLC_ID_RE.fullmatch(low) and low not in ids:
+            off = "%s/%s%s" % (top, low, DLC_OFF)
+            if low + DLC_OFF in have:
+                print("  removing %s (an older copy of a DLC turned off)" % off, flush=True)
+                card.remove_tree("%s/%s" % (top, have[low + DLC_OFF]))
+            card.rename("%s/%s" % (top, n), off)
+            print("  turned off %s/%s -> %s" % (top, n, off), flush=True)
+    for d in want:
+        dest = "%s/%s" % (top, d["id"])
+        if d["id"] + DLC_OFF in have:
+            old = "%s/%s" % (top, have[d["id"] + DLC_OFF])
+            if d["id"] in have:
+                print("  removing %s (an older copy of a DLC on the card)" % old, flush=True)
+                card.remove_tree(old)
+            else:
+                card.rename(old, dest)
+                print("  turned on %s -> %s" % (old, dest), flush=True)
+        push_romfs_tree(card, d["romfs"], dest + "/romfs", full, skip=DUMP_TOOL_FILES,
+                        what="DLC %d" % d["index"])
+    if not want:
+        print("DLC: none to copy", flush=True)
+
+
+def cmd_push_dlc(card, args):
+    args, full = take_flag(args, "--full")
+    if len(args) != 1:
+        die("usage: push-dlc <profile> [--full]")
+    prof = read_profile(args[0])
+    root, items = profile_dlc(prof)
+    if items and npdm_program_id(prof.get("exefs", "")) is None:
+        die("the DLC are checked against the game's dump: put exefs in %s" % prof["local_ini"])
+    if root:
+        print("DLC from %s: %d found" % (root, len(items)), flush=True)
+    push_dlc(card, prof, items, full)
 
 
 def cmd_ls(card, args):
@@ -325,15 +814,26 @@ def cmd_ls(card, args):
 
 
 # Profile keys copied to game.ini as they are (the runtime checks them).
-MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib")
+MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "lazy_alias", "zram_pools", "zram_hot_backoff", "zram_parallel", "gpu_map_headroom_mib",
+               "ram_compression", "reclaim_urgent_below_mib", "memory_wait_wake", "gpu_map_quick",
+               "gpu_map_first",
+               "shader_prefetch_mib")
 PACK_NAME = "shaders.pack"  # O2N_PACK_NAME in include/o2n/nvn_pack.h
 PACK_PART_FMT = "shaders.%d.pack"  # O2N_PACK_PART_FMT
 PACK_PARTS = 8  # O2N_PACK_PARTS
-PACK_MAGIC = b"O2NSHPK1"
+PACK_MAGIC = b"O2NSHPK1"  # shaders as they are
+PACK_MAGIC_Z = b"O2NSHPK2"  # each packed (include/o2n/nvn_pack.h)
+PACK_MAGICS = (PACK_MAGIC, PACK_MAGIC_Z)
+PACKED_SHADERS = "shaders"  # below PACKED_WORK: compressed copies of older packs
 SBUF_NAME = "shaders.sbuf"  # O2N_SBUF_NAME
 PACK_FIX_NAME = "shaders.fix.pack"  # O2N_PACK_FIX_NAME
+PACK_ALT_NAMES = ("shaders.alt.pack", "shaders.alt2.pack",
+                  "shaders.alt3.pack")  # O2N_PACK_ALT_NAMES
 MOVIES_NAME = "movies.pack"  # O2N_ROVL_NAME
 MOVIES_MAGIC = b"O2NROVL1"  # O2N_ROVL_MAGIC
+PICTURES_NAME = "pictures.pack"  # O2N_RFIL_NAME
+PICTURES_MAGIC = b"O2NRFIL1"  # O2N_RFIL_MAGIC
+PICTURES_PLACES_MAGIC = b"O2NRFIL2"  # tools/host/o2n_pictures.py MAGIC_PLACES
 SBUF_MAGIC = b"O2NSBUF1"  # O2N_SBUF_MAGIC
 GSFOLD_NAME = "shaders.gsfold"  # O2N_GSFOLD_NAME
 GSFOLD_MAGIC = b"O2NGSFD1"  # O2N_GSFOLD_MAGIC
@@ -390,14 +890,14 @@ OPTION_RE = re.compile(r"((?=[A-Za-z0-9_:]{1,15} )[A-Za-z0-9_]+(?::[A-Za-z0-9_]+
 OPTION_MAX = 48  # O2N_OPTION_MAX
 # Scene sizes (include/o2n/config.h): scene_size = a patch whose new word
 # the runtime builds from the player's render settings (value: fixed, dyn,
-# fps, floor.lo/floor.hi, live.lo/live.hi, or handheld/docked .w/.h, f for
-# a float);
+# fps, floor.lo/floor.hi, live.lo/live.hi, interval, limit, or handheld/docked
+# .w/.h, f for a float);
 # size_step = the grid of the
 # render sizes. The old "size" lines are refused: sizes are settings now.
 STEP_RE = re.compile(r"([0-9]{1,3})x([0-9]{1,3})")
 SCENE_RE = re.compile(r"[A-Za-z0-9]{1,15}\+0x([0-9a-fA-F]{1,8}) 0x[0-9a-fA-F]{1,8} "
                       r"(0x[0-9a-fA-F]{1,8}|bl?:[A-Za-z0-9]{1,15}\+0x[0-9a-fA-F]{0,7}[048cC]) "
-                      r"(fixed|dyn|fpsf?|floor\.lo|floor\.hi|live\.lo|live\.hi|"
+                      r"(fixed|dyn|fpsf?|floor\.lo|floor\.hi|live\.lo|live\.hi|interval|limit|"
                       r"(?:handheld|docked)\.[wh]f?)"
                       r"(?:-([0-9]{1,2})/([0-9]{1,2}))?( [ -~]{1,63})?")
 SCENE_SITE_MAX = 128  # O2N_SCENE_SITE_MAX
@@ -409,6 +909,7 @@ PEEK_RE = re.compile(r"[A-Za-z0-9]{1,15}\+0x[0-9a-fA-F]{1,8} " + PEEK_REG +
                      r":0x[0-9a-fA-F]{1,6}")
 PROBE_IF_RE = re.compile(r"[A-Za-z0-9]{1,15}\+0x([0-9a-fA-F]{1,8}) " + PEEK_REG +
                          r"(&0x[0-9a-fA-F]{1,16})? (==|!=|>=|<) 0x[0-9a-fA-F]{1,16}")
+PROBE_VALUES_RE = re.compile(r"[A-Za-z0-9]{1,15}\+0x([0-9a-fA-F]{1,8}) " + PEEK_REG)
 PEEK_MAX = 16  # O2N_PEEK_MAX
 PEEK_FILE_MAX = 0x100000  # O2N_PEEK_FILE_MAX
 LANG_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,6}")
@@ -502,6 +1003,18 @@ def read_gs_fold(path):
     return v
 
 
+def read_subtiling(path):
+    """The profile's 'gpu_subtiling = shader|0xNNNNNNNN' value, or None."""
+    lines = read_key_lines(path, "gpu_subtiling")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v != "shader" and (not re.fullmatch(r"0x[0-9a-fA-F]{1,8}", v) or not int(v, 16)):
+        die("%s: gpu_subtiling must be shader or a value like 0x20806080" % at)
+    return v
+
+
 def read_lock_spin(path):
     """The profile's 'lock_spin = off|on|alternate' value, or None."""
     lines = read_key_lines(path, "lock_spin")
@@ -524,40 +1037,6 @@ def read_command_ask(path):
     if v not in ("driver", "remember", "spill", "alternate"):
         die("%s: nvn_command_ask must be driver, remember, spill or alternate" % at)
     return v
-
-
-def read_swapchain_images(path):
-    """The profile's 'gpu_swapchain_images = game|2|3|4' value, or None."""
-    lines = read_key_lines(path, "gpu_swapchain_images")
-    if not lines:
-        return None
-    at, v = lines[-1]
-    v = v.strip()
-    if v not in ("game", "2", "3", "4"):
-        die("%s: gpu_swapchain_images must be game, 2, 3 or 4" % at)
-    return v
-
-
-def read_async_submit(path):
-    """The profile's 'gpu_async_submit = on|off' value, or None."""
-    lines = read_key_lines(path, "gpu_async_submit")
-    if len(lines) > 1:
-        die("%s: gpu_async_submit is given twice" % lines[1][0])
-    for at, v in lines:
-        if v not in ("on", "off"):
-            die("%s: gpu_async_submit must be on or off" % at)
-    return lines[0][1] if lines else None
-
-
-def read_scene_aim(path):
-    """The profile's 'scene_aim = <percent>' value (50 to 100), or None."""
-    lines = read_key_lines(path, "scene_aim")
-    if len(lines) > 1:
-        die("%s: scene_aim is given twice" % lines[1][0])
-    for at, v in lines:
-        if not re.fullmatch(r"[0-9]{2,3}", v) or not 50 <= int(v) <= 100:
-            die("%s: scene_aim must be a whole number from 50 to 100" % at)
-    return lines[0][1] if lines else None
 
 
 def read_present_pacing(path):
@@ -608,6 +1087,18 @@ def read_sync_ahead(path):
     return v
 
 
+def read_frame_ahead(path):
+    """The profile's 'gpu_frame_ahead = off|on|alternate' value, or None."""
+    lines = read_key_lines(path, "gpu_frame_ahead")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "alternate"):
+        die("%s: gpu_frame_ahead must be off, on or alternate" % at)
+    return v
+
+
 def read_clear_skip(path):
     """The profile's 'gpu_clear_skip = on|off|alternate' value, or None."""
     lines = read_key_lines(path, "gpu_clear_skip")
@@ -641,6 +1132,18 @@ def read_cached_pools(path):
     v = v.strip()
     if v not in ("uncached", "cached"):
         die("%s: gpu_cached_pools must be uncached or cached" % at)
+    return v
+
+
+def read_uncached_pools(path):
+    """The profile's 'gpu_uncached_pools = uncached|cached' value, or None."""
+    lines = read_key_lines(path, "gpu_uncached_pools")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("uncached", "cached"):
+        die("%s: gpu_uncached_pools must be uncached or cached" % at)
     return v
 
 
@@ -689,6 +1192,65 @@ def read_bisect(path):
     return keys, ms
 
 
+def read_skip(path):
+    """The profile's 'gpu_skip = <key> ...' keys (docs/profile.md); [] without."""
+    keys = []
+    for at, v in read_key_lines(path, "gpu_skip"):
+        for w in v.replace(",", " ").split():
+            if len(w) != 16 or any(c not in "0123456789abcdefABCDEF" for c in w):
+                die("%s: gpu_skip takes 16-digit shader keys" % at)
+            keys.append(w.lower())
+    if len(keys) > 64:
+        die("%s: gpu_skip lists %d keys (64 at most)" % (path, len(keys)))
+    return keys
+
+
+def read_marks(path):
+    """The profile's 'gpu_marks = on|off' value (docs/profile.md), or None."""
+    lines = read_key_lines(path, "gpu_marks")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off"):
+        die("%s: gpu_marks must be on or off" % at)
+    return v
+
+
+# Diagnostic keys game.ini gets as the profile gives them (docs/profile.md):
+# the last line's value, one of these.
+CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "own")),
+               ("gpu_async_submit", ("on", "off")),
+               ("gpu_l2_wait", ("off", "barriers", "lists")),
+               ("gpu_list_split", ("on", "off")),
+               ("gpu_kick_split", ("on", "off")),
+               ("gpu_dry_fence", ("on", "off")),
+               ("gpu_replay_rare", ("on", "off")),
+               ("gpu_zcull", ("all", "main", "off")),
+               ("gpu_target_barrier", ("on", "off", "alternate")),
+               ("gpu_swapchain_images", ("game", "2", "3", "4")),
+               ("picture_pack", ("off", "on")),
+               ("gpu_readback", ("off", "on")),
+               ("gpu_copy_check", ("off", "on")),
+               ("gpu_frame_wait", ("off", "count", "on")),
+               ("gpu_block_reuse", ("off", "on")),
+               ("gpu_passthrough_test", ("off", "on")),
+               ("zalias_probe", ("off", "on")),
+               ("gpu_present_wait", ("service", "game", "display", "alternate")))
+
+
+def read_choice(path, key, choices):
+    """The profile's last '<key> = <choice>' value, or None."""
+    lines = read_key_lines(path, key)
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in choices:
+        die("%s: %s must be %s" % (at, key, " or ".join(choices)))
+    return v
+
+
 def read_max_aniso(path, opts):
     """The profile's 'gpu_max_anisotropy = [@<option>] 1|2|4|8|16' lines for
     game.ini: the last plain value, then the last value of each option (an
@@ -710,6 +1272,30 @@ def read_max_aniso(path, opts):
         else:
             plain = v
     return ([plain] if plain else []) + ["@%s %s" % kv for kv in by_opt.items()]
+
+
+def read_caller_priority(path):
+    """The profile's 'caller_priority = current|own' value, or None."""
+    lines = read_key_lines(path, "caller_priority")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("current", "own"):
+        die("%s: caller_priority must be current or own" % at)
+    return v
+
+
+def read_spin_sleep(path):
+    """The profile's 'spin_sleep = on|off' value, or None."""
+    lines = read_key_lines(path, "spin_sleep")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off"):
+        die("%s: spin_sleep must be on or off" % at)
+    return v
 
 
 def read_scene_fxaa(path, opts):
@@ -740,6 +1326,19 @@ def read_size_default(path, key):
     m = re.fullmatch(r"([0-9]+)x([0-9]+)", v)
     if not m or not all(16 <= int(d) <= 4096 for d in m.groups()):
         die("%s: %s must be <width>x<height>, each 16 to 4096" % (at, key))
+    return v
+
+
+def read_dynamic(path):
+    """The profile's 'dynamic = on|off' value (the Dynamic resolution
+    setting's default for the game), or None."""
+    lines = read_key_lines(path, "dynamic")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off"):
+        die("%s: dynamic must be on or off" % at)
     return v
 
 
@@ -785,6 +1384,21 @@ def read_game_logs(path):
     return out
 
 
+def read_heap_free(path):
+    """The profile's 'heap_free = ...' line (see include/o2n/heapfree.h): off,
+    or where the function is. None without one."""
+    lines = read_key_lines(path, "heap_free")
+    if len(lines) > 1:
+        die("%s: a second heap_free line; the runtime takes one" % lines[1][0])
+    for at, v in lines:
+        m = GAME_LOG_RE.fullmatch(v)
+        if v != "off" and (not m or int(m.group(1), 16) % 4 or re.match(r"nro[0-9]+\+", v)):
+            die("%s: heap_free must be off or '<module>+0x<offset> 0x<first word> [note]' with a "
+                "4-aligned offset, in a module the game starts with" % at)
+        return v
+    return None
+
+
 PROBE_MAX = 8  # O2N_PROBE_MAX
 
 
@@ -820,9 +1434,9 @@ def read_code(path):
 
 
 def read_probes(path):
-    """The profile's 'probe = ...' and 'probe_if = ...' lines (see
-    include/o2n/gamelog.h), as two lists."""
-    probes, tests = [], []
+    """The profile's 'probe = ...', 'probe_if = ...' and 'probe_values = ...'
+    lines (see include/o2n/gamelog.h), as three lists."""
+    probes, tests, values = [], [], []
     for at, v in read_key_lines(path, "probe"):
         m = GAME_LOG_RE.fullmatch(v)
         if not m or int(m.group(1), 16) % 4:
@@ -839,11 +1453,18 @@ def read_probes(path):
             die("%s: probe_if %s has no probe line at that place" % (at,
                                                                              v.split()[0]))
         tests.append(v)
-    for what, lst in (("probe", probes), ("probe_if", tests)):
+    for at, v in read_key_lines(path, "probe_values"):
+        m = PROBE_VALUES_RE.fullmatch(v)
+        if not m or int(m.group(1), 16) % 4:
+            die("%s: probe_values must be '<module>+0x<offset> <register><steps>'" % at)
+        if v.split()[0] not in places:
+            die("%s: probe_values %s has no probe line at that place" % (at, v.split()[0]))
+        values.append(v)
+    for what, lst in (("probe", probes), ("probe_if", tests), ("probe_values", values)):
         if len(lst) > PROBE_MAX:
             die("%s has %d %s lines; the runtime takes at most %d" % (path, len(lst), what,
                                                                      PROBE_MAX))
-    return probes, tests
+    return probes, tests, values
 
 
 PRESENT_GATE_RE = re.compile(
@@ -917,6 +1538,60 @@ SCENE_GPU_TIME_RE = re.compile(
     HOLD_PCT + r")?(?!(?: (?:over|under|hold)\b))( .*)?")
 
 
+def read_scene_aim(path):
+    """The profile's 'scene_aim = <percent>' line (50 to 100; see
+    docs/profile.md), or None."""
+    lines = read_key_lines(path, "scene_aim")
+    if len(lines) > 1:
+        die("%s: a second scene_aim line; the runtime takes one" % lines[1][0])
+    for at, v in lines:
+        if not re.fullmatch(r"[0-9]{2,3}", v) or not 50 <= int(v) <= 100:
+            die("%s: scene_aim must be a percent from 50 to 100" % at)
+        return str(int(v))
+    return None
+
+
+def read_fg_flow(path):
+    """The profile's 'frame_generation_flow = <percent>' line (25 to 100;
+    see docs/profile.md), or None."""
+    lines = read_key_lines(path, "frame_generation_flow")
+    if len(lines) > 1:
+        die("%s: a second frame_generation_flow line; the runtime takes one" % lines[1][0])
+    for at, v in lines:
+        if not re.fullmatch(r"[0-9]{2,3}", v) or not 25 <= int(v) <= 100:
+            die("%s: frame_generation_flow must be a percent from 25 to 100" % at)
+        return str(int(v))
+    return None
+
+
+def read_fg_ui_shaders(path):
+    """The profile's 'frame_generation_ui_shader = <key>' lines (at most 8,
+    16 hex digits each; see docs/profile.md), in order."""
+    lines = read_key_lines(path, "frame_generation_ui_shader")
+    if len(lines) > 8:
+        die("%s: more than 8 frame_generation_ui_shader lines; the runtime takes 8" % lines[8][0])
+    out = []
+    for at, v in lines:
+        if not re.fullmatch(r"[0-9a-fA-F]{16}", v):
+            die("%s: frame_generation_ui_shader must be a shader key of 16 hex digits" % at)
+        out.append(v.lower())
+    return out
+
+
+def read_fg_ui_draws(path):
+    """The profile's 'frame_generation_ui_draw = <key>' lines (at most 8,
+    16 hex digits each; see docs/profile.md), in order."""
+    lines = read_key_lines(path, "frame_generation_ui_draw")
+    if len(lines) > 8:
+        die("%s: more than 8 frame_generation_ui_draw lines; the runtime takes 8" % lines[8][0])
+    out = []
+    for at, v in lines:
+        if not re.fullmatch(r"[0-9a-fA-F]{16}", v):
+            die("%s: frame_generation_ui_draw must be a shader key of 16 hex digits" % at)
+        out.append(v.lower())
+    return out
+
+
 def read_scene_gpu_time(path):
     """The profile's 'scene_gpu_time = ...' line (see include/o2n/config.h and
     include/o2n/gfx.h), or None."""
@@ -986,7 +1661,7 @@ def read_patches(path):
 
 
 SWAP_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16}) ([0-9a-fA-F]{16})(?: .*)?")
-SHADER_SWAP_MAX = 16  # O2N_SHADER_SWAP_MAX
+SHADER_SWAP_MAX = 128  # O2N_SHADER_SWAP_MAX
 DEPTH_OFF_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16})(?: .*)?")
 SHADER_DEPTH_OFF_MAX = 64  # O2N_SHADER_DEPTH_OFF_MAX
 
@@ -996,11 +1671,13 @@ OPTION_NOTE_MAX = 96  # O2N_OPTION_NOTE_MAX
 
 def read_option_extras(path, opts):
     """The profile's 'upscale = <group> [<value>]' line (or None), its
-    'note = <option> <text>' lines and whether it has 'scene_upscale = on'
+    'note = <option> <text>' lines and which of 'scene_upscale = on' (or
+    'window': "window_copy" too) and 'upscale_always = on' it has
     (include/o2n/config.h), checked as the runtime checks them: options and
     groups declared above, once each."""
-    upscale, notes, scene_up = None, [], False
+    upscale, notes, ons = None, [], []
     declared = []
+    window = False
     for at, line in profile_lines(path):
         k, v = line.split("=", 1)
         k = k.strip()
@@ -1028,11 +1705,18 @@ def read_option_extras(path, opts):
                     "<group>:<value> (used when upscaling is none)" % at)
             upscale = v
         elif k == "scene_upscale":
-            if v != "on" or scene_up:
-                die("%s: scene_upscale must be one 'scene_upscale = on' line"
-                    % at)
-            scene_up = True
-    return upscale, notes, scene_up
+            if v not in ("on", "window") or k in ons:
+                die("%s: scene_upscale must be one 'scene_upscale = on' or "
+                    "'scene_upscale = window' line" % at)
+            ons.append(k)
+            window = v == "window"
+        elif k == "upscale_always":
+            if v != "on" or k in ons:
+                die("%s: %s must be one '%s = on' line" % (at, k, k))
+            ons.append(k)
+    if window:
+        ons.append("window_copy")
+    return upscale, notes, ons
 
 
 def read_shader_swaps(path, opts):
@@ -1133,7 +1817,7 @@ def read_scene(path, opts):
                     (movk and not flt and m.group(3).startswith(("handheld", "docked")))
             if not ok:
                 die("%s: scene_size must be '<module>+0x<offset> 0x<old> 0x<new> "
-                    "fixed|dyn|fps[f]|floor.lo|floor.hi|live.lo|live.hi|handheld.w|"
+                    "fixed|dyn|fps[f]|floor.lo|floor.hi|live.lo|live.hi|interval|limit|handheld.w|"
                     "handheld.h|docked.w|docked.h[f][-<rank>/<ranks>] [note]' (4-aligned; "
                     "the new word a movz shifted by 0, or by 16 with f, a movk for a size, "
                     "or 0 for a data word; for floor.lo/hi a movz or movk shifted by 0/16; "
@@ -1190,11 +1874,13 @@ def park_updates(card, profile, prof):
         print("  restored %s" % want)
 
 
-def push_exefs(card, exefs, game, version):
+def push_exefs(card, exefs, game, version, hide=()):
+    """Copies the ExeFS modules, except those in hide (exefs_hide)."""
     if not re.fullmatch(r"[A-Za-z0-9 ._()\-]+", game) or game in (".", ".."):
         die("game name may only use letters, digits, space and ._()-")
     sub = "updates/%d/exefs" % version if version else "base/exefs"
-    files = [m for m in MODULES if os.path.isfile(os.path.join(exefs, m))]
+    files = [m for m in MODULES
+             if m not in hide and os.path.isfile(os.path.join(exefs, m))]
     if "main" not in files or "main.npdm" not in files:
         die("%s does not look like an ExeFS (main and main.npdm required)" % exefs)
     dest = "%s/games/%s/%s" % (ROOT, game, sub)
@@ -1240,20 +1926,146 @@ def read_romfs_hide(path, prof):
     return out
 
 
+def read_exefs_hide(path):
+    """The profile's 'exefs_hide = ...' lines (include/o2n/config.h): subsdk
+    modules the runtime leaves out of the load."""
+    out = []
+    for at, line in profile_lines(path):
+        k, v = line.split("=", 1)
+        if k.strip() != "exefs_hide":
+            continue
+        v = v.split(" #", 1)[0].strip()
+        if not re.fullmatch(r"subsdk[0-9]", v) or v in out:
+            die("%s: exefs_hide must name a module subsdk0..subsdk9, each once" % at)
+        out.append(v)
+    return out
+
+
+def check_hidden_modules(profile, hide, lines):
+    """Dies when a patch, code or scene line names a module exefs_hide leaves
+    out: the runtime would not find it."""
+    for v in lines:
+        m = re.search(r"\b(subsdk[0-9])\+0x", v)
+        if m and m.group(1) in hide:
+            die("%s: '%s' names %s, which exefs_hide leaves out" % (profile, v, m.group(1)))
+
+
 def push_ini(card, profile):
-    """Writes games/<folder>/game.ini from the profile."""
-    folder, text = ini_text(profile)
-    card.put_bytes(text, "%s/games/%s/game.ini" % (ROOT, folder))
-
-
-def ini_text(profile):
-    """The game.ini the console gets from the profile: (folder, bytes)."""
+    """Writes games/<folder>/game.ini from the profile. A profile of several
+    versions first parks the versions not chosen (park_updates: the chosen
+    version's game.ini must never go over another active version), and each
+    version folder on the card the profile is made for gets its own game.ini,
+    made for that version, which the settings app switches to. The version
+    folders' own go first: the settings app puts the active version's own
+    over the top one when they differ, so a copy stopped in between leaves
+    the new text."""
     prof = read_profile(profile)
+    folder, text = ini_text(profile)
+    top = "%s/games/%s" % (ROOT, folder)
+    if o2n_profile.versions(profile):
+        park_updates(card, profile, prof)
+        for sub, data in version_inis(card, profile, prof, top, text):
+            card.put_bytes(data, "%s/%s/game.ini" % (top, sub))
+    card.put_bytes(text, top + "/game.ini")
+
+
+def card_versions(card, top):
+    """[(version, folder)] of the version folders with code in the game's
+    folder on the card: base and updates/<n>, parked ones (.off, .off-2, ...)
+    too."""
+    out = [(0, n) for n in card.list(top) if n == "base" or n.startswith("base" + PARKED)]
+    for n in card.list(top + "/updates"):
+        m = re.fullmatch(r"([0-9]+)(\.off.*)?", n)
+        if m:
+            out.append((int(m.group(1)), "updates/" + n))
+    return [(v, sub) for v, sub in out if card.size("%s/%s/exefs/main" % (top, sub)) is not None]
+
+
+def version_dump(prof, version):
+    """(the exefs of `version` in the dump folder of the chosen dump, or None
+    when it is not there; that dump folder, or "")."""
+    exefs = os.path.expanduser(prof.get("exefs") or "")
+    if not exefs or o2n_profile.dump_version(exefs) is None:
+        return None, ""
+    up = os.path.dirname(os.path.abspath(exefs).rstrip("/\\"))
+    root = os.path.dirname(up) if os.path.basename(up) == "base" else \
+        os.path.dirname(os.path.dirname(up))
+    d = os.path.join(root, "base") if version == 0 else os.path.join(root, "updates",
+                                                                       str(version))
+    ok = os.path.isdir(os.path.join(d, "exefs")) and os.path.isdir(os.path.join(d, "romfs"))
+    return (os.path.join(d, "exefs") if ok else None), root
+
+
+def version_ini(profile, prof, v):
+    """(the game.ini of version `v`, another than the chosen one, or None;
+    why not). It is made through the version pin (o2n_profile.PIN_ENV) with
+    that version's own dump, for the romfs_hide checks."""
+    what = "the base game" if v == 0 else "update %d" % v
+    exefs, root = version_dump(prof, v)
+    if exefs is None:
+        return None, ("%s is not in %s" % (what, root) if root else
+                      "the chosen dump is in no dump folder, so %s is not there" % what)
+    name = os.path.basename(os.path.normpath(o2n_profile.profile_folder(profile)))
+    keep = os.environ.get(o2n_profile.PIN_ENV)
+    os.environ[o2n_profile.PIN_ENV] = "%s:%d" % (name, v)
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(said):
+            return ini_text(profile, exefs)[1], ""
+    except SystemExit:
+        why = (said.getvalue().strip().splitlines() or ["its profile cannot be read"])[-1]
+        return None, why[len("sdftp: "):] if why.startswith("sdftp: ") else why
+    finally:
+        if keep is None:
+            os.environ.pop(o2n_profile.PIN_ENV, None)
+        else:
+            os.environ[o2n_profile.PIN_ENV] = keep
+
+
+def other_version_inis(profile):
+    """[(version, bytes)]: the game.ini of each version the profile is made
+    for other than the chosen one that can be made now (version_ini), for the
+    copy record's stamp of game.ini."""
+    prof = read_profile(profile)
+    return [(v, data) for v in o2n_profile.versions(profile) if v != prof["version"]
+            for data in [version_ini(profile, prof, v)[0]] if data is not None]
+
+
+def version_inis(card, profile, prof, top, text):
+    """[(folder, bytes)]: each version folder on the card the profile is made
+    for, with that version's game.ini (the chosen version's is `text`, the top
+    one; another's is version_ini's). One whose dump is not there, or whose
+    game.ini cannot be made, is skipped with one line."""
+    vs = o2n_profile.versions(profile)
+    made, out = {prof["version"]: text}, []
+    for v, sub in card_versions(card, top):
+        if v not in vs:
+            continue
+        if v not in made:
+            made[v], why = version_ini(profile, prof, v)
+            if made[v] is None:
+                print("  skipped  %s/game.ini (%s)" % (sub, why), flush=True)
+        if made[v] is not None:
+            out.append((sub, made[v]))
+    return out
+
+
+def ini_text(profile, exefs=None):
+    """The game.ini the console gets from the profile: (folder, bytes).
+    exefs: the dump to check romfs_hide against (default: local.ini's)."""
+    prof = read_profile(profile)
+    if exefs:
+        prof["exefs"] = exefs
     options, patches = read_patches(profile)
     hide = read_romfs_hide(profile, prof)
     info = ("# Written by scripts/sdftp.py push-game. The installed title with this\n"
             "# title_id boots this folder.\nname = %s\ntitle_id = 0x%016x\n" %
             (prof["name"], prof["title_id"]))
+    if prof.get("game_version"):
+        # The settings app names the version by it.
+        info += ("# The game's own name of this version (docs/profile.md).\n"
+                 "game_version = %s\n" % prof["game_version"])
+        print("game.ini: game_version = %s" % prof["game_version"])
     mem = [(k, prof[k]) for k in MEMORY_KEYS if prof.get(k)]
     if mem:
         info += "# Memory settings from the profile (docs/profile.md).\n"
@@ -1265,14 +2077,19 @@ def ini_text(profile):
         info += "".join("option = %s\n" % v for v in options)
         print("game.ini: option(s) %s" % ", ".join(
             "%s (%s)" % tuple(v.split()[:2]) for v in options))
-        upscale, notes, scene_up = read_option_extras(profile, options)
+        upscale, notes, ons = read_option_extras(profile, options)
         if upscale:
-            info += ("# The option group that picks how the game upscales; it only matters\n"
-                     "# below the chosen size.\nupscale = %s\n" % upscale)
-        if scene_up:
+            info += ("# The option group that picks how the game upscales its scene.\n"
+                     "upscale = %s\n" % upscale)
+        if "scene_upscale" in ons:
+            sv = "window" if "window_copy" in ons else "on"
             info += ("# The runtime's upscalers replace the game's stretch of its scene.\n"
-                     "scene_upscale = on\n")
-            print("game.ini: scene_upscale = on")
+                     "scene_upscale = %s\n" % sv)
+            print("game.ini: scene_upscale = %s" % sv)
+        if "upscale_always" in ons:
+            info += ("# The game upscales its scene at every render size; the picture is\n"
+                     "# the render size.\nupscale_always = on\n")
+            print("game.ini: upscale_always = on")
         if notes:
             info += "# What the settings app says under a row for these choices.\n"
             info += "".join("note = %s\n" % v for v in notes)
@@ -1307,22 +2124,26 @@ def ini_text(profile):
             info += "size_step = %s\n" % step
         info += "".join("scene_size = %s\n" % v for v in sites)
         print("game.ini: size_step %s, %d scene_size line(s)" % (step, len(sites)))
-    aim = read_scene_aim(profile)
-    if aim:
-        info += ("# The share of the frame budget the game's resolution controller aims\n"
-                 "# for, in percent (docs/profile.md).\nscene_aim = %s\n" % aim)
-        print("game.ini: scene_aim = %s" % aim)
+    exefs_hide = read_exefs_hide(profile)
+    if exefs_hide:
+        check_hidden_modules(profile, exefs_hide, patches + code + sites)
+        info += "# ExeFS modules the runtime leaves out (include/o2n/config.h).\n"
+        info += "".join("exefs_hide = %s\n" % v for v in exefs_hide)
+        print("game.ini: exefs_hide %s" % ", ".join(exefs_hide))
     if hide:
         info += "# RomFS paths the runtime leaves out (include/o2n/config.h).\n"
         info += "".join("romfs_hide = %s\n" % v for v in hide)
         print("game.ini: romfs_hide %s" % ", ".join(hide))
-    clocks = prof.get("handheld_clocks") or o2n_profile.CLOCKS[0]
-    if clocks != o2n_profile.CLOCKS[0]:
-        # Only when it is not the default: a game.ini without the line asks
-        # for the retail maximum, as before the choice.
-        info += ("# The clocks the runtime asks for in handheld mode, from local.ini\n"
-                 "# (docs/profile.md).\nhandheld_clocks = %s\n" % clocks)
-        print("game.ini: handheld_clocks = %s" % clocks)
+    perf = read_key_lines(profile, "performance_profile")
+    if perf:
+        at, v = perf[-1]
+        p = o2n_profile.perf_profile_value(v.strip())
+        if not p:
+            die("%s: performance_profile must be %s" % (at, " or ".join(o2n_profile.PERF_PROFILES)))
+        info += ("# The default of the game's Performance profile row: the clocks the\n"
+                 "# runtime asks for in handheld mode (docs/profile.md).\n"
+                 "performance_profile = %s\n" % p)
+        print("game.ini: performance_profile = %s" % p)
     lang = read_language(profile)
     if lang:
         info += "# The language the game is told to use (docs/profile.md).\nlanguage = %s\n" % lang
@@ -1332,12 +2153,19 @@ def ini_text(profile):
         info += "# The game's debug print, sent to the log (include/o2n/gamelog.h).\n"
         info += "".join("game_log = %s\n" % v for v in logs)
         print("game.ini: %d game_log line(s)" % len(logs))
-    probes, tests = read_probes(profile)
+    heap = read_heap_free(profile)
+    if heap:
+        info += "# What the game's heaps free is given back or not (include/o2n/heapfree.h).\n"
+        info += "heap_free = %s\n" % heap
+        print("game.ini: heap_free = %s" % heap.split()[0])
+    probes, tests, values = read_probes(profile)
     if probes:
         info += "# Probes and their tests (include/o2n/gamelog.h).\n"
         info += "".join("probe = %s\n" % v for v in probes)
         info += "".join("probe_if = %s\n" % v for v in tests)
-        print("game.ini: %d probe line(s), %d probe_if line(s)" % (len(probes), len(tests)))
+        info += "".join("probe_values = %s\n" % v for v in values)
+        print("game.ini: %d probe line(s), %d probe_if line(s), %d probe_values line(s)" % (
+            len(probes), len(tests), len(values)))
     gate = read_present_gate(profile)
     if gate:
         info += "# The present gate (include/o2n/pgate.h): the runtime picks the frames shown.\n"
@@ -1348,6 +2176,12 @@ def ini_text(profile):
         info += "# The compute shaders frames not shown run (include/o2n/config.h).\n"
         info += "present_gate_keep = %s\n" % " ".join(keep)
         print("game.ini: frames not shown run %d compute shader(s)" % len(keep))
+    aim = read_scene_aim(profile)
+    if aim:
+        info += ("# The share of a frame the game's resolution controller aims for "
+                 "(docs/profile.md).\n")
+        info += "scene_aim = %s\n" % aim
+        print("game.ini: scene_aim = %s" % aim)
     steps = read_frame_steps(profile)
     if steps:
         info += ("# Frame steps (include/o2n/pgate.h): the runtime gives each such frame "
@@ -1386,6 +2220,11 @@ def ini_text(profile):
                  "with no geometry stage (docs/profile.md).\n")
         info += "gpu_gs_fold = %s\n" % gf
         print("game.ini: gpu_gs_fold = %s" % gf)
+    st = read_subtiling(profile)
+    if st:
+        info += "# How the GPU gathers pixel work, for every pixel shader (docs/profile.md).\n"
+        info += "gpu_subtiling = %s\n" % st
+        print("game.ini: gpu_subtiling = %s" % st)
     ls = read_lock_spin(profile)
     if ls:
         info += ("# Whether the call gate checks a game lock for a few microseconds before\n"
@@ -1404,23 +2243,12 @@ def ini_text(profile):
                  "# the game's callback for (docs/profile.md).\n")
         info += "nvn_command_min = %s\n" % nm
         print("game.ini: nvn_command_min = %s" % nm)
-    asub = read_async_submit(profile)
-    if asub:
-        info += ("# Whether the game's submits, fences, waits and presents return once\n"
-                 "# queued (docs/profile.md).\n")
-        info += "gpu_async_submit = %s\n" % asub
-        print("game.ini: gpu_async_submit = %s" % asub)
     pp = read_present_pacing(profile)
     if pp:
         info += ("# Whether the presenting thread sleeps after each present so the next\n"
                  "# frame begins later (docs/profile.md).\n")
         info += "present_pacing = %s\n" % pp
         print("game.ini: present_pacing = %s" % pp)
-    si = read_swapchain_images(profile)
-    if si:
-        info += "# How many screen images each game window gets (docs/profile.md).\n"
-        info += "gpu_swapchain_images = %s\n" % si
-        print("game.ini: gpu_swapchain_images = %s" % si)
     cs = read_clear_skip(profile)
     if cs:
         info += "# Whether a clear that repeats the last one is left out (docs/profile.md).\n"
@@ -1438,6 +2266,12 @@ def ini_text(profile):
                  "# the GPU is done (docs/profile.md).\n")
         info += "gpu_sync_ahead = %s\n" % sa
         print("game.ini: gpu_sync_ahead = %s" % sa)
+    fa = read_frame_ahead(profile)
+    if fa:
+        info += ("# Whether the game's frame fence wait is answered once the GPU has its\n"
+                 "# frame and passed the one before (docs/profile.md).\n")
+        info += "gpu_frame_ahead = %s\n" % fa
+        print("game.ini: gpu_frame_ahead = %s" % fa)
     tc = read_tiled_cache(profile)
     if tc:
         info += "# Whether the game's tiled cache actions reach the GPU (docs/profile.md).\n"
@@ -1448,6 +2282,11 @@ def ini_text(profile):
         info += "# How the game's CPU-cached memory pools are mapped for the CPU (docs/profile.md).\n"
         info += "gpu_cached_pools = %s\n" % cp
         print("game.ini: gpu_cached_pools = %s" % cp)
+    up = read_uncached_pools(profile)
+    if up:
+        info += "# How the GPU maps the game's GPU-uncached memory pools (docs/profile.md).\n"
+        info += "gpu_uncached_pools = %s\n" % up
+        print("game.ini: gpu_uncached_pools = %s" % up)
     ts = read_timestamps(profile)
     if ts:
         info += "# The unit of GPU counter report timestamps (docs/profile.md).\n"
@@ -1469,12 +2308,27 @@ def ini_text(profile):
             info += "# The %s setting's default (docs/profile.md).\n" % what
             info += "%s = %s\n" % (key, size)
             print("game.ini: %s = %s" % (key, size))
+    dyn = read_dynamic(profile)
+    if dyn:
+        info += "# The Dynamic resolution setting's default (docs/profile.md).\n"
+        info += "dynamic = %s\n" % dyn
+        print("game.ini: dynamic = %s" % dyn)
     aniso = read_max_aniso(profile, options)
     if aniso:
         info += ("# The most anisotropic filtering a sampler gets, some lines only while\n"
                  "# their option is on (docs/profile.md).\n")
         info += "".join("gpu_max_anisotropy = %s\n" % v for v in aniso)
         print("game.ini: gpu_max_anisotropy = %s" % ", ".join(aniso))
+    pr = read_caller_priority(profile)
+    if pr:
+        info += "# The priority a game thread gets back after a wait for the graphics service.\n"
+        info += "caller_priority = %s\n" % pr
+        print("game.ini: caller_priority = %s" % pr)
+    sl = read_spin_sleep(profile)
+    if sl:
+        info += "# Whether a game thread that only waits for a spinlock sleeps between its tries.\n"
+        info += "spin_sleep = %s\n" % sl
+        print("game.ini: spin_sleep = %s" % sl)
     fxaa = read_scene_fxaa(profile, options)
     if fxaa:
         info += ("# FXAA on the DLSS stand-in's input, with an option only while it is on\n"
@@ -1491,6 +2345,74 @@ def ini_text(profile):
             info += "gpu_bisect_ms = %d\n" % bms
         print("game.ini: gpu_bisect with %d shader(s)%s" %
               (len(bkeys), ", %d ms a phase" % bms if bms else ""))
+    skeys = read_skip(profile)
+    if skeys:
+        info += "# A diagnostic: shaders whose work is left out (docs/profile.md).\n"
+        info += "".join("gpu_skip = %s\n" % " ".join(skeys[i:i + 16])
+                        for i in range(0, len(skeys), 16))
+        print("game.ini: gpu_skip with %d shader(s)" % len(skeys))
+    marks = read_marks(profile)
+    if marks:
+        info += "# A diagnostic: a GPU timestamp before each draw and dispatch (docs/profile.md).\n"
+        info += "gpu_marks = %s\n" % marks
+        print("game.ini: gpu_marks = %s" % marks)
+    for key, choices in CHOICE_KEYS:
+        v = read_choice(profile, key, choices)
+        if v:
+            info += "# %s (docs/profile.md).\n%s = %s\n" % (
+                "Menu pictures from pictures.pack" if key == "picture_pack" else "A diagnostic",
+                key, v)
+            print("game.ini: %s = %s" % (key, v))
+    fc = read_choice(profile, "fourth_core", ("off", "on", "service"))
+    if fc in ("on", "service"):
+        info += ("# What of the game's process runs on the console's core 3\n"
+                 "# (docs/profile.md).\nfourth_core = %s\n" % fc)
+        print("game.ini: fourth_core = %s" % fc)
+    fg = read_choice(profile, "frame_generation", ("off", "quality", "performance"))
+    if fg:
+        info += ("# Frame generation is offered, with this default (docs/profile.md).\n"
+                 "frame_generation = %s\n" % fg)
+        print("game.ini: frame_generation = %s" % fg)
+    fg_target = read_choice(profile, "frame_generation_target", ("60", "30", "auto"))
+    if fg_target:
+        info += ("# The Frame generation target row's default (docs/profile.md).\n"
+                 "frame_generation_target = %s\n" % fg_target)
+        print("game.ini: frame_generation_target = %s" % fg_target)
+    fg_flow = read_fg_flow(profile)
+    if fg_flow:
+        info += "frame_generation_flow = %s\n" % fg_flow
+        print("game.ini: frame_generation_flow = %s%%" % fg_flow)
+    fg_ahead = read_choice(profile, "frame_generation_ahead", ("off", "on", "alternate"))
+    if fg_ahead:
+        info += ("# Later made frames generated right after a present's first picture\n"
+                 "# (docs/profile.md).\nframe_generation_ahead = %s\n" % fg_ahead)
+        print("game.ini: frame_generation_ahead = %s" % fg_ahead)
+    fg_delay = read_choice(profile, "frame_generation_delay", ("off", "on"))
+    if fg_delay:
+        info += ("# Every shown picture one refresh later (docs/profile.md).\n"
+                 "frame_generation_delay = %s\n" % fg_delay)
+        print("game.ini: frame_generation_delay = %s" % fg_delay)
+    fg_pace = read_choice(profile, "frame_generation_pace", ("off", "on", "alternate"))
+    if fg_pace:
+        info += ("# The pictures follow the game's real frame time (docs/profile.md).\n"
+                 "frame_generation_pace = %s\n" % fg_pace)
+        print("game.ini: frame_generation_pace = %s" % fg_pace)
+    fg_ui = read_choice(profile, "frame_generation_ui", ("off", "on", "alternate"))
+    fg_ui_shaders = read_fg_ui_shaders(profile)
+    if fg_ui in ("on", "alternate") and not fg_ui_shaders:
+        die("%s: frame_generation_ui = %s needs a frame_generation_ui_shader line (the pass "
+            "that finishes the scene)" % (profile, fg_ui))
+    if fg_ui:
+        info += ("# Made frames keep the game's UI as it drew it (docs/profile.md).\n"
+                 "frame_generation_ui = %s\n" % fg_ui)
+        print("game.ini: frame_generation_ui = %s" % fg_ui)
+    if fg_ui_shaders:
+        info += "".join("frame_generation_ui_shader = %s\n" % k for k in fg_ui_shaders)
+        print("game.ini: %d frame_generation_ui_shader line(s)" % len(fg_ui_shaders))
+    fg_ui_draws = read_fg_ui_draws(profile)
+    if fg_ui_draws:
+        info += "".join("frame_generation_ui_draw = %s\n" % k for k in fg_ui_draws)
+        print("game.ini: %d frame_generation_ui_draw line(s)" % len(fg_ui_draws))
     dumps = read_stall_dumps(profile)
     if dumps:
         info += "# Memory the stall report shows (include/o2n/peek.h).\n"
@@ -1500,14 +2422,17 @@ def ini_text(profile):
     return prof["folder"], info.encode()
 
 
-# Keys for the NSP build and this machine, not for the console's game.ini.
-BUILD_ONLY_KEYS = frozenset(o2n_profile.TITLE_KEYS + o2n_profile.LOCAL_KEYS)
+# Keys for the NSP and shader pack builds and this machine, not for the
+# console's game.ini.
+BUILD_ONLY_KEYS = frozenset(o2n_profile.TITLE_KEYS + o2n_profile.LOCAL_KEYS +
+                            ("picture_files", "picture_table", "shader_placeholders") +
+                            o2n_profile.SHADER_BUILD_KEYS)
 
 
 def check_all_written(profile, info):
     """Stops when a key of the profile has no line in the game.ini: each key
-    needs its own reader here, and one without was left out without a word
-    (scene_aim and gpu_async_submit were)."""
+    needs its own reader here, and one without would be left out without a
+    word."""
     written = {line.split("=", 1)[0].strip() for line in info.splitlines()
                if line and not line.startswith("#") and "=" in line}
     lost = {}
@@ -1543,13 +2468,58 @@ def pack_keys(path):
     """The keys in a shader pack's index (include/o2n/nvn_pack.h)."""
     with open(path, "rb") as f:
         head = f.read(16)
-        if len(head) < 16 or head[:8] != PACK_MAGIC:
+        if len(head) < 16 or head[:8] not in PACK_MAGICS:
             die("%s is not a shader pack (tools/host/o2n_shpack.py)" % path)
         count = struct.unpack_from("<I", head, 8)[0]
         index = f.read(16 * count)
     if len(index) < 16 * count:
         die("%s: its index is cut short" % path)
     return {struct.unpack_from("<Q", index, 16 * i)[0] for i in range(count)}
+
+
+def small_pack(prof, srcs):
+    """The pack files to copy for srcs (a pack and its later parts): srcs
+    when they are compressed, else a compressed copy in the work folder
+    (O2N_WORK/<folder>/packed/shaders), made again when one of srcs changed.
+    The copy is one file while it fits in one. srcs are only read."""
+    heads = []
+    for src in srcs:
+        with open(src, "rb") as f:
+            heads.append(f.read(16))
+        if heads[-1][:8] not in PACK_MAGICS:
+            die("%s is not a shader pack (tools/host/o2n_shpack.py)" % src)
+    place = os.path.join(o2n_profile.work_root(), prof["folder"], PACKED_WORK, PACKED_SHADERS)
+    out = os.path.join(place, os.path.basename(srcs[0]))
+    record = out + ".json"
+    if all(h[:8] == PACK_MAGIC_Z or not any(h[8:12]) for h in heads):
+        for p in pack_parts(out) + [record]:  # of an earlier pack
+            if os.path.isfile(p):
+                os.remove(p)
+        return srcs
+    want = [[os.path.abspath(p), os.stat(p).st_size, os.stat(p).st_mtime_ns] for p in srcs]
+    try:
+        with open(record) as f:
+            if json.load(f) == want and os.path.isfile(out):
+                return pack_parts(out)
+    except (OSError, ValueError):
+        pass
+    tools = os.path.join(REPO, "tools", "host")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import o2n_shpack
+    print("shader pack: compressing %s" % " and ".join(srcs), flush=True)
+    try:
+        os.makedirs(place, exist_ok=True)
+        if os.path.isfile(record):
+            os.remove(record)
+        before, files = o2n_shpack.compress(srcs, out)
+        with open(record, "w") as f:
+            json.dump(want, f)
+    except (OSError, ValueError) as e:
+        die("compressing %s: %s" % (srcs[0], e))
+    print("shader pack: %.1f -> %.1f MiB" % (
+        before / 2**20, sum(os.path.getsize(p) for p in files) / 2**20), flush=True)
+    return files
 
 
 def check_swap_targets(profile):
@@ -1621,10 +2591,9 @@ def push_fix(card, prof, required):
         if card.remove(remote):
             print("  removed stale %s" % PACK_FIX_NAME)
         return
-    with open(src, "rb") as f:
-        if f.read(8) != PACK_MAGIC:
-            die("%s is not a shader pack (tools/host/o2n_shpack.py)" % src)
-    card.put(src, remote)
+    # Compared whole: a fix pack rebuilt with one module changed keeps its
+    # size, and the sampled ranges may miss that module.
+    card.put(small_pack(prof, [src])[0], remote, full=True)
 
 
 def push_movies(card, prof):
@@ -1644,8 +2613,35 @@ def cmd_push_movies(card, args):
     if len(args) != 1:
         die("usage: push-movies <profile>")
     prof = read_profile(args[0])
-    local_path(prof, "movie_pack")
-    push_movies(card, prof)
+    if prof.get("movie_pack") or not prof.get("pictures"):
+        local_path(prof, "movie_pack")
+        push_movies(card, prof)
+    if prof.get("pictures"):
+        push_pictures(card, prof)
+
+
+def push_pictures(card, prof):
+    """The profile's pictures to games/<folder>/pictures.pack."""
+    src = os.path.expanduser(prof["pictures"])
+    try:
+        with open(src, "rb") as f:
+            magic = f.read(8)
+    except OSError as e:
+        die("cannot read the profile's pictures %s (%s)" % (src, e))
+    if magic == PICTURES_PLACES_MAGIC:
+        die("%s holds pictures inside an archive: they go to the card with the game data "
+            "(push-romfs)" % src)
+    if magic != PICTURES_MAGIC:
+        die("%s is not a pack of pictures (tools/host/o2n_pictures.py)" % src)
+    card.put(src, "%s/games/%s/%s" % (ROOT, prof["folder"], PICTURES_NAME))
+
+
+def cmd_push_pictures(card, args):
+    if len(args) != 1:
+        die("usage: push-pictures <profile>")
+    prof = read_profile(args[0])
+    local_path(prof, "pictures")
+    push_pictures(card, prof)
 
 
 def cmd_push_fix(card, args):
@@ -1655,6 +2651,27 @@ def cmd_push_fix(card, args):
     local_path(prof, "shader_pack")
     check_swap_targets(args[0])
     push_fix(card, prof, True)
+
+
+def cmd_push_alt(card, args):
+    if not 1 <= len(args) <= 1 + len(PACK_ALT_NAMES):
+        die("usage: push-alt <profile> [<pack> [<pack> [<pack>]]]")
+    prof = read_profile(args[0])
+    packs = [os.path.expanduser(a) for a in args[1:]]
+    for src in packs:
+        try:
+            with open(src, "rb") as f:
+                magic = f.read(8)
+        except OSError as e:
+            die("cannot read %s (%s)" % (src, e))
+        if magic not in PACK_MAGICS:
+            die("%s is not a shader pack (tools/host/o2n_shpack.py)" % src)
+    folder = "%s/games/%s/" % (ROOT, prof["folder"])
+    for name in PACK_ALT_NAMES[len(packs):]:
+        if card.remove(folder + name):
+            print("  removed  %s" % (folder + name))
+    for src, name in zip(packs, PACK_ALT_NAMES):
+        card.put(src, folder + name, full=True)
 
 
 def cmd_push_gsfold(card, args):
@@ -1679,12 +2696,11 @@ def cmd_push_game(card, args):
     check_swap_targets(args[0])
     check_dump(args[0], prof)
     park_updates(card, args[0], prof)
-    push_exefs(card, local_path(prof, "exefs"), prof["folder"], prof["version"])
+    push_exefs(card, local_path(prof, "exefs"), prof["folder"], prof["version"],
+               read_exefs_hide(args[0]))
     push_ini(card, args[0])
     if prof.get("shader_pack"):
         push_pack(card, prof)
-    if prof.get("movie_pack"):
-        push_movies(card, prof)
     card.put(nsp, "%s/install/%s.nsp" % (ROOT, safe), full=True)
     push_settings_app(card)
 
@@ -1692,11 +2708,8 @@ def cmd_push_game(card, args):
 def push_pack(card, prof):
     """The shader pack, its parts, its storage and fold tables and its fix
     pack."""
-    parts = pack_parts(os.path.expanduser(prof["shader_pack"]))
+    parts = small_pack(prof, pack_parts(os.path.expanduser(prof["shader_pack"])))
     for n, part in enumerate(parts):
-        with open(part, "rb") as f:
-            if f.read(8) != PACK_MAGIC:
-                die("%s is not a shader pack (tools/host/o2n_shpack.py)" % part)
         name = PACK_NAME if n == 0 else PACK_PART_FMT % n
         card.put(part, "%s/games/%s/%s" % (ROOT, prof["folder"], name))
     push_sbuf(card, prof, False)
@@ -1724,7 +2737,8 @@ def cmd_push_code(card, args):
     check_swap_targets(args[0])
     check_dump(args[0], prof)
     park_updates(card, args[0], prof)
-    push_exefs(card, local_path(prof, "exefs"), prof["folder"], prof["version"])
+    push_exefs(card, local_path(prof, "exefs"), prof["folder"], prof["version"],
+               read_exefs_hide(args[0]))
 
 
 def nsp_of(profile):
@@ -1736,16 +2750,48 @@ def nsp_of(profile):
     return nsp, safe
 
 
+UPDATE_NSP = " Update.nsp"  # after the title's name (o2n_profile.update_path)
+
+
+def push_titles(card, paths, safe):
+    """A title's NSP, its update, or both, to install/. An update of the
+    title that was there before goes with it."""
+    names = [safe + (UPDATE_NSP if p.endswith(UPDATE_NSP) else ".nsp") for p in paths]
+    for p, name in zip(paths, names):
+        card.put(p, "%s/install/%s" % (ROOT, name), full=True)
+    old = "%s/install/%s%s" % (ROOT, safe, UPDATE_NSP)
+    if safe + UPDATE_NSP not in names and card.size(old) is not None and card.remove(old):
+        print("  removed the old update")
+
+
 def cmd_push_nsp(card, args):
     if len(args) != 1:
         die("usage: push-nsp <profile>")
     nsp, safe = nsp_of(args[0])
-    card.put(nsp, "%s/install/%s.nsp" % (ROOT, safe), full=True)
+    update = nsp[:-len(".nsp")] + UPDATE_NSP
+    push_titles(card, [nsp] + ([update] if os.path.isfile(update) else []), safe)
 
 
 def cmd_push_settings(card, args):
     if not push_settings_app(card):
         die("%s not found; run 'make'" % os.path.join(REPO, "build", "Ounce2NX.nro"))
+
+
+FG_PACK = "limitlessnx-network.pack"
+
+
+def cmd_push_fg_pack(card, args):
+    if len(args) != 1:
+        die("usage: push-fg-pack <limitlessnx-network.pack>")
+    try:
+        with open(args[0], "rb") as f:
+            magic = f.read(8)
+    except OSError as e:
+        die("%s: %s" % (args[0], e.strerror))
+    if magic != b"LNXNPACK":
+        die("%s is not a limitlessNX network pack (make one with "
+            "third_party/limitlessnx/tools/lsfg_convert.py)" % args[0])
+    card.put(args[0], "%s/%s" % (ROOT, FG_PACK), full=True)
 
 
 def push_settings_app(card):
@@ -1776,8 +2822,10 @@ def cmd_rm(card, args):
 
 # Remove: a game's parts on the card, or all of it. The same parts, order and
 # guard as the settings app (include/o2n/remove.h, src/common/remove.c).
-RM_PARTS = ("romfs", "code", "pack", "fix", "movies", "logs", "settings", "title")
-RM_TITLES = {"romfs": "Game data", "code": "Game code", "pack": "Shader pack",
+RM_PARTS = ("romfs", "other", "dlc", "code", "pack", "fix", "movies", "logs", "settings",
+            "title")
+RM_TITLES = {"romfs": "Game data", "other": "Other versions", "dlc": "DLC", "code": "Game code",
+             "pack": "Shader pack",
              "fix": "Shader fix pack", "movies": "Movie pack", "logs": "Logs",
              "settings": "Settings", "title": "Title (NSP)", "all": "Uninstall game"}
 WARM_NAME = "shaders-warm.txt"  # O2N_WARM_NAME
@@ -1803,55 +2851,136 @@ def rm_allowed(folder, title, path):
     return path in (nsp, nsp + ".part")
 
 
+def rm_item(p):
+    """("other", version) for other:base or other:<update number> (0 the
+    base game), ("dlc", ID in lower case) for dlc:<DLC ID>; else None."""
+    m = re.fullmatch(r"other:(base|[0-9]{1,10})", p)
+    if m:
+        return ("other", 0 if m.group(1) == "base" else int(m.group(1)))
+    m = re.fullmatch(r"dlc:([0-9a-fA-F]{16})", p)
+    return ("dlc", m.group(1).lower()) if m else None
+
+
+def rm_title(p):
+    """A part or a single version or DLC, for lines."""
+    item = rm_item(p)
+    if item is None:
+        return RM_TITLES[p]
+    if item[0] == "dlc":
+        return "DLC %d" % (int(item[1], 16) & 0xFFF)
+    return "Other versions (%s)" % ("base game" if item[1] == 0 else "update %d" % item[1])
+
+
+def dlc_folder_id(name):
+    """The ID of a folder in dlc/: <id>, or <id>.off when turned off; in
+    lower case, else None."""
+    plain = name[:-len(DLC_OFF)] if name.endswith(DLC_OFF) else name
+    return plain.lower() if DLC_ID_RE.fullmatch(plain) else None
+
+
+def rm_items(card, folder):
+    """What of a game on the card can be removed one by one (o2n_remove_items):
+    {"parked": the parked versions (0 the base game, else the update's
+    number), "dlc": the DLC IDs, on or off}, each in ascending order."""
+    game = "%s/games/%s" % (ROOT, folder)
+    parked = {parked_number(v) for v in version_folders(card, game)} - {None}
+    dlc = {dlc_folder_id(n) for n in card.list(game + "/" + DLC_DIR)} - {None}
+    return {"parked": sorted(parked), "dlc": sorted(dlc)}
+
+
+def version_folders(card, game):
+    """base, base.off* and each folder in updates/."""
+    return ([game + "/" + n for n in card.list(game) if n == "base" or n.startswith("base.off")] +
+            ["%s/updates/%s" % (game, n) for n in card.list(game + "/updates")])
+
+
 def rm_targets(card, folder, title, parts):
     """[(part, path)] of the parts that are on the card, in the order they
-    go; 'all' is the title file and the whole folder."""
+    go; 'all' is the title file and the whole folder. A path inside a folder
+    already listed is not listed again (Other versions goes first). Single
+    versions and DLC (rm_item) list as their part, other and dlc."""
     game = "%s/games/%s" % (ROOT, folder)
     out = []
+    items = [x for x in (rm_item(p) for p in parts) if x]
+    versions = {v for k, v in items if k == "other"}
+    dlcs = {v for k, v in items if k == "dlc"}
+    whole = {p for p in parts if rm_item(p) is None}
+    parts = whole | ({"other"} if versions else set()) | ({"dlc"} if dlcs else set())
 
     def add(part, d, names, have):
         for n in names:
             p = d + "/" + n
-            if n in have and all(p != q for _, q in out):
+            if n in have and all(p != q and not p.startswith(q + "/") for _, q in out):
                 out.append((part, p))
 
     def with_parts(*names):
         return [x for n in names for x in (n, n + ".part")]
 
-    nsp = [title + ".nsp"] if title else []
+    nsp = [title + ".nsp", title + UPDATE_NSP] if title else []
     if "all" in parts:
         add("all", ROOT + "/install", with_parts(*nsp), card.list(ROOT + "/install"))
         add("all", ROOT + "/games", [folder], card.list(ROOT + "/games"))
         return out
     top = card.list(game)
-    versions = []
-    if "romfs" in parts or "code" in parts:
-        versions = ([game + "/" + n for n in top if n == "base" or n.startswith("base.off")] +
-                    ["%s/updates/%s" % (game, n) for n in card.list(game + "/updates")])
+    folders = []
+    if "romfs" in parts or "code" in parts or "other" in parts:
+        folders = version_folders(card, game)
+    if "other" in parts:
+        # First, so the parts below skip what is inside these folders.
+        for v in folders:
+            if parked_version(v) and ("other" in whole or parked_number(v) in versions):
+                d, n = v.rsplit("/", 1)
+                add("other", d, [n], [n])
     for part in RM_PARTS:
         if part not in parts:
             continue
         if part in ("romfs", "code"):
-            for v in versions:
-                add(part, v, ["romfs" if part == "romfs" else "exefs"], card.list(v))
+            for v in folders:
+                # A version's own game.ini (a profile of several) goes with
+                # its code.
+                add(part, v, ["romfs", ROMFS_PACK_DIR] if part == "romfs" else
+                    ["exefs", "game.ini"], card.list(v))
             if part == "code":
                 add(part, game, ["modules"], top)
+        elif part == "dlc" and "dlc" in whole:
+            add(part, game, [DLC_DIR], top)
+        elif part == "dlc":
+            names = card.list(game + "/" + DLC_DIR)
+            add(part, game + "/" + DLC_DIR, sorted(n for n in names if dlc_folder_id(n) in dlcs),
+                names)
         elif part == "pack":
             add(part, game, with_parts(PACK_NAME, *[PACK_PART_FMT % k
                                                     for k in range(1, PACK_PARTS)],
-                                       PACK_FIX_NAME, SBUF_NAME, GSFOLD_NAME, WARM_NAME),
+                                       PACK_FIX_NAME, *PACK_ALT_NAMES, SBUF_NAME, GSFOLD_NAME,
+                                       WARM_NAME),
                 top)
         elif part == "fix":
             add(part, game, with_parts(PACK_FIX_NAME), top)
         elif part == "movies":
-            add(part, game, with_parts(MOVIES_NAME), top)
+            add(part, game, with_parts(MOVIES_NAME, PICTURES_NAME), top)
         elif part == "logs":
-            add(part, game, ["logs", DRAWDUMP_NAME], top)
+            add(part, game, ["logs", DRAWDUMP_NAME, FRAMEBENCH_NAME], top)
         elif part == "settings":
             add(part, game, with_parts("settings.ini"), top)
         elif part == "title":
             add(part, ROOT + "/install", with_parts(*nsp), card.list(ROOT + "/install"))
     return out
+
+
+def parked_version(path):
+    """A parked version folder (park_updates): base.off*, or
+    updates/<digits>.off*."""
+    return parked_number(path) is not None
+
+
+def parked_number(path):
+    """The version of a parked version folder: 0 for base.off*, the number
+    of updates/<digits>.off*; None for any other folder."""
+    d, n = path.rsplit("/", 1)
+    if n.startswith("base" + PARKED):
+        return 0
+    m = re.fullmatch(r"(\d+)\.off.*", n) if d.endswith("/updates") else None
+    return int(m.group(1)) if m else None
 
 
 def remove_game(card, folder, title, parts, dry=False, done=None):
@@ -1866,13 +2995,19 @@ def remove_game(card, folder, title, parts, dry=False, done=None):
         return targets
     for _, path in targets:
         card.remove_tree(path, done)
-    if any(part in ("romfs", "code") for part, _ in targets):
-        # Version folders and updates/ left empty.
-        game = "%s/games/%s" % (ROOT, folder)
-        for v in ([game + "/" + n for n in card.list(game)
-                   if n == "base" or n.startswith("base.off")] +
-                  ["%s/updates/%s" % (game, n) for n in card.list(game + "/updates")]):
-            if not card.list(v):
+    game = "%s/games/%s" % (ROOT, folder)
+    if any(part == "dlc" for part, _ in targets) and card.exists(game + "/" + DLC_DIR) and \
+            not card.list(game + "/" + DLC_DIR):
+        # The last DLC removed one by one.
+        card.rmdir(game + "/" + DLC_DIR)
+    if any(part in ("romfs", "code", "other") for part, _ in targets):
+        # Version folders and updates/ left empty, or holding only their
+        # file list.
+        for v in version_folders(card, game):
+            names = card.list(v)
+            if set(names) <= {o2n_card.FILES_NAME, o2n_card.FILES_NEXT}:
+                for n in names:
+                    card.remove("%s/%s" % (v, n))
                 card.rmdir(v)
         if card.exists(game + "/updates") and not card.list(game + "/updates"):
             card.rmdir(game + "/updates")
@@ -1883,9 +3018,10 @@ def rm_parts(words):
     parts = []
     for w in words:
         for p in w.split(","):
-            if p not in RM_PARTS + ("all",):
-                die("%s: a part is one of %s, or all" % (p, " ".join(RM_PARTS)))
-            parts.append(p)
+            if p not in RM_PARTS + ("all",) and rm_item(p) is None:
+                die("%s: a part is one of %s, or all; other:<base or update number> and "
+                    "dlc:<DLC ID> a single version or DLC" % (p, " ".join(RM_PARTS)))
+            parts.append(p.lower() if p.startswith("dlc:") else p)
     if "all" in parts and len(parts) > 1:
         die("all is the whole game: give it alone")
     return parts
@@ -1907,7 +3043,7 @@ def cmd_rm_game(card, args):
     for part, path in targets:
         print("  %s %s  (%s)" % ("would remove" if dry else "removed ", path, RM_TITLES[part]))
     if not targets:
-        print("  nothing of %s on the card" % ", ".join(RM_TITLES[p] for p in parts))
+        print("  nothing of %s on the card" % ", ".join(rm_title(p) for p in parts))
     if "all" in parts and targets and not dry:
         print("  " + TITLE_NOTE)
 
@@ -1972,7 +3108,7 @@ def pull_modules(card, profile, dest=None):
         die("no modules in %s: the runtime saves each module the game loads with nn::ro "
             "there when the game starts; start it once on the console, then run this again "
             "(a game that loads none needs none). If it has run and this stays empty, turn on "
-            "the log (settings app, Troubleshooting) and look for 'is not saved' in "
+            "the log (settings app, Advanced) and look for 'is not saved' in "
             "pull-logs" % src)
     # A profile of several updates: the folder holds what each update that ran
     # saved; only this update's come (the SHA-256s its romfs .nrr lists,
@@ -2029,9 +3165,11 @@ def cmd_pull_modules(card, args):
 # The keys o2n_config_load reads (src/common/config.c); options are
 # "option = <name> on|off" lines.
 SETTINGS_KEYS = ("log_level", "svc_trace", "ipc_trace", "boot_stop", "retry_stop", "overlay",
-                 "video_capture", "render", "upscaling", "dynamic", "dynamic_floor",
-                 "docked_output", "fps_limit", "diagnostics", "draw_timing",
-                 "draw_dump_sticks")
+                 "start_screen", "video_capture", "render", "upscaling", "dynamic", "dynamic_floor",
+                 "texture_size", "ram_compression", "fourth_core", "frame_generation",
+                 "frame_generation_target", "console_mode",
+                 "performance_profile", "language", "docked_output", "fps_limit", "diagnostics",
+                 "draw_timing", "draw_dump_sticks")
 
 
 def cmd_set(card, args):
@@ -2116,6 +3254,20 @@ def cmd_draw_dump(card, args):
           "build the title again)" % (remote, ROOT, DRAWDUMP_NAME))
 
 
+def cmd_frame_bench(card, args):
+    if len(args) != 2:
+        die("usage: frame-bench <profile> <request file>")
+    with open(args[1], "rb") as f:
+        text = f.read()
+    if len(text) > FRAMEBENCH_MAX:
+        die("%s: %d bytes; the runtime reads %d" % (args[1], len(text), FRAMEBENCH_MAX))
+    if not re.search(rb"(?m)^\s*(on\s+sticks|after\s+[1-9][0-9]*)\s*(#|\r?$)", text):
+        die("%s: no line \"on sticks\" or \"after N\"" % args[1])
+    remote = "%s/games/%s/%s" % (ROOT, read_profile(args[0])["folder"], FRAMEBENCH_NAME)
+    card.put_bytes(text, remote)
+    print("  wrote %s (it stays: take it off with rm)" % remote)
+
+
 def log_sources(card, game):
     """(card folder, local subfolder) pairs of the logs to fetch: the game's
     own (o2n_log_dir) and the shared logs/ of older titles, or every game's."""
@@ -2193,10 +3345,10 @@ def cmd_pull_logs(card, args):
     if not got:
         print("  no logs on the card yet")
     os.makedirs(dest, exist_ok=True)
-    # Atmosphère's reports, newest three per directory: for our titles, and
-    # for system programs from the last two days (a GPU driver that stops
-    # takes the whole system down, and its report names nvservices, not the
-    # game). Report names start with the Unix time.
+    # Atmosphère's reports, newest three per directory: for the profiles'
+    # titles, and for system programs from the last two days (a GPU driver
+    # that stops takes the whole system down, and its report names
+    # nvservices, not the game). Report names start with the Unix time.
     ids = {"%016x" % read_profile(game)["title_id"]} if game else profile_title_ids()
     since = time.time() - 2 * 86400
 
@@ -2220,15 +3372,19 @@ def cmd_pull_logs(card, args):
 
 COMMANDS = {"ls": cmd_ls, "push-game": cmd_push_game, "push-nsp": cmd_push_nsp,
             "push-ini": cmd_push_ini, "push-sbuf": cmd_push_sbuf, "push-gsfold": cmd_push_gsfold,
-            "push-fix": cmd_push_fix,
-            "push-movies": cmd_push_movies, "push-pack": cmd_push_pack,
+            "push-fix": cmd_push_fix, "push-alt": cmd_push_alt,
+            "push-movies": cmd_push_movies, "push-pictures": cmd_push_pictures,
+            "push-pack": cmd_push_pack,
             "push-code": cmd_push_code,
             "push-settings": cmd_push_settings,
-            "push-exefs": cmd_push_exefs, "push-romfs": cmd_push_romfs, "rm": cmd_rm,
+            "push-fg-pack": cmd_push_fg_pack,
+            "push-exefs": cmd_push_exefs, "push-romfs": cmd_push_romfs,
+            "push-dlc": cmd_push_dlc, "rm": cmd_rm,
             "rm-game": cmd_rm_game,
             "pull-logs": cmd_pull_logs, "pull-modules": cmd_pull_modules,
             "write-ini": cmd_write_ini,
             "pull-settings": cmd_pull_settings, "set": cmd_set, "draw-dump": cmd_draw_dump,
+            "frame-bench": cmd_frame_bench,
             "pull-album": cmd_pull_album, "stage-romfs": cmd_stage_romfs}
 OFFLINE = ("write-ini", "stage-romfs")  # no card connection (stage-romfs opens its own)
 TMPDIR = None  # --tmp: room for whole-file copies over USB
@@ -2253,6 +3409,9 @@ def main():
         die(str(e))
     try:
         COMMANDS[args[0]](card, args[1:])
+        # Only after a command that went well (die() is SystemExit): one
+        # that stopped leaves the folders it changed without a list.
+        card.finish_lists()
     except o2n_card.CardError as e:
         die(str(e))
     finally:

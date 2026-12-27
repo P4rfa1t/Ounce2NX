@@ -1,13 +1,17 @@
 """Finds every NVN2 shader in a Switch 2 dump: the first step of a shader pack.
 
-usage: o2n_shextract.py [-j N] [--nro <file>]... <exefs dir> <romfs dir> <out dir>
+usage: o2n_shextract.py [-j N] [--nro <file>]... [--romfs <label>=<dir>]...
+                       <exefs dir> <romfs dir> <out dir>
 
 Every <build ID>.nro in the modules folder next to <exefs dir> (where
 scripts/sdftp.py pull-modules puts the modules the runtime saved on the
-console) is read as if given with --nro.
+console) is read as if given with --nro. --romfs adds another RomFS read
+like <romfs dir>, a DLC's: its files are named <label>:/<path> (a label of
+letters, digits, _ and -); files a dump tool adds (.listing) are left out.
 
 Writes into <out dir>:
-  parts/<n>.bin  the shaders found in one file (one part per file with any):
+  parts/<n>.bin  the shaders found in one file, a batch of small ones or a
+                 range of an archive (none for one without any):
                  each a control section followed by its code area
   shaders.tsv    key, stage, part, offset in it, control length, code length,
                  where the shader was first found
@@ -27,6 +31,11 @@ Where the shaders are looked for:
   - every RomFS file: GLSLC outputs and BNSH files in the file, after zstd
     decompression (magic 28 b5 2f fd) or Koei Tecmo's chunked zlib; SARC
     archives store members uncompressed, so their BNSH files are found too;
+  - agl's shader archives (.sharcb, magic BAHS: the agl and gsys resource
+    packs of Nintendo's engine) and agl's NDSR pack (its dynamic
+    super-resolution upscaler), loose or as SARC members; sead's primitive
+    drawer (primitive_drawer_nvn2_shader.bin): four offsets, then the two
+    control sections and code areas;
   - Koei Tecmo RDB data (.fdata / .rdb files: PDRK and IDRK entries): the
     G2S containers and system resources in the entries;
   - LINKDATA archives (LD_*.BIN beside LI_*.IDX, DATA1.bin beside DATA0.bin,
@@ -85,8 +94,12 @@ SDF_MAGIC = b"SDF\0"
 UE_PAK_MAGIC = b"\xe1\x12\x6f\x5a"
 UE_SHADER_ENTRY = struct.Struct("<QIIB")
 SHN_MAGIC = b"SHN!"
+IDRK_SPLIT_MIN_BYTES = 64 << 20
 KPKA_SPLIT_MIN_BYTES = 16 << 20
 UE_PAK_SPLIT_MIN_BYTES = 16 << 20
+SMALL = "small"  # a job's third field: a file that goes into a batch
+SMALL_BYTES = 2 << 20  # larger files may be archives to split
+BATCH_FILES, BATCH_BYTES = 256, 16 << 20
 NVN2_VERSION = 0xC9
 NVN2_CTL_MAGIC = CTL_MAGIC + struct.pack("<I", NVN2_VERSION)
 KEY_CTL = 0x48
@@ -145,6 +158,67 @@ try:
         return _lz4.decompress(bytes(src), uncompressed_size=size)
 except ImportError:
     lz4_block = _lz4_py
+
+
+def lz4_pack(d, tries=48):
+    """An LZ4 block of d. Its own packer, so that every computer gives the
+    same bytes. tries: how many earlier places it compares at each point."""
+    out, n = bytearray(), len(d)
+    last, before = {}, [-1] * 0x10000  # where four bytes were last, and before that
+
+    def long(v):
+        out.extend(b"\xff" * ((v - 15) // 255) + bytes([(v - 15) % 255]) if v >= 15 else b"")
+
+    def put(lit, dist, ln):
+        m = ln - 4 if dist else 0
+        out.append(min(len(lit), 15) << 4 | min(m, 15))
+        long(len(lit))
+        out.extend(lit)
+        if dist:
+            out.extend(struct.pack("<H", dist))
+            long(m)
+
+    def same(a, b, ln):
+        while b + ln < n - 5:  # the format ends with 5 literals or more
+            step = min(256, n - 5 - b - ln)
+            x, y = d[a + ln:a + ln + step], d[b + ln:b + ln + step]
+            if x != y:
+                return ln + next(k for k in range(step) if x[k] != y[k])
+            ln += step
+        return ln
+
+    i = start = 0
+    clean = 1 << 20
+    while i < n - 12:
+        if i > clean:  # forget what is out of reach
+            last = {k: v for k, v in last.items() if i - v <= 0xffff}
+            clean = i + (1 << 20)
+        word = d[i:i + 4]
+        at = last.get(word, -1)
+        last[word], before[i & 0xffff] = i, at
+        best = src = 0
+        for _ in range(tries):
+            if at < 0 or i - at > 0xffff:
+                break
+            if not best or d[at:at + best + 1] == d[i:i + best + 1]:
+                ln = same(at, i, 4)
+                if ln > best:
+                    best, src = ln, at
+                if best > 512:
+                    break
+            at = before[at & 0xffff]
+        if not best:
+            i += 1
+            continue
+        put(d[start:i], i - src, best)
+        for j in range(i + 1, min(i + best, i + 65, n - 12)):
+            word = d[j:j + 4]
+            before[j & 0xffff], last[word] = last.get(word, -1), j
+        i += best
+        start = i
+    put(d[start:], 0, 0)
+    return bytes(out)
+
 
 try:
     from compression import zstd as _zstd  # Python 3.14
@@ -242,8 +316,9 @@ class Found:
 
 # --- GLSLC outputs -------------------------------------------------------------
 
-def glslc_sections(d, h):
-    """The GPU code sections of the NVN2 GLSLC output at h: output +0x30 GPU
+def glslc_places(d, h):
+    """Where the GPU code sections of the NVN2 GLSLC output at h are, [(control
+    offset, length, code offset, length)]: output +0x30 GPU
     code version 0xc9 (+0x44 zero), +0x5c the output's length, +0x64 section
     count, section headers from +0xa8, 0x98 apart: {u32 size, u32 data offset,
     u32 type (0: GPU code)}, then +0x30 control offset, +0x34 code offset
@@ -267,8 +342,14 @@ def glslc_sections(d, h):
         if soff + ssz > size or co + cn > ssz or ko + kn > ssz:
             return None
         base = h + soff
-        secs.append((d[base + co:base + co + cn], d[base + ko:base + ko + kn]))
+        secs.append((base + co, cn, base + ko, kn))
     return secs
+
+
+def glslc_sections(d, h):
+    """glslc_places' (control section, code area) of each, or None."""
+    places = glslc_places(d, h)
+    return places and [(d[c:c + cn], d[k:k + kn]) for c, cn, k, kn in places]
 
 
 def glslc_shaders(d, label, found):
@@ -322,8 +403,236 @@ def bnsh_shaders(d, base, label, found):
         found.program(taken)
 
 
+# --- agl and sead (Nintendo's engine) -------------------------------------------
+
+def sarc_members(d):
+    """(name, data) of each member of a SARC archive: the header (+6 byte-order
+    mark, +0xc data start), SFAT (+6 count, 16-byte entries: hash, name
+    attribute, start, end), SFNT (the names), then the data. [] when a part
+    does not fit."""
+    if len(d) < 0x14 or d[:4] != b"SARC":
+        return []
+    order = {b"\xff\xfe": "<", b"\xfe\xff": ">"}.get(bytes(d[6:8]))
+    if order is None:
+        return []
+    hl, _, _, doff = struct.unpack_from(order + "HHII", d, 4)
+    if hl + 12 > len(d):
+        return []
+    n = struct.unpack_from(order + "H", d, hl + 6)[0]
+    names = hl + 12 + 16 * n + 8
+    if not names <= doff <= len(d):
+        return []
+    out = []
+    for i in range(n):
+        _, attr, a, b = struct.unpack_from(order + "IIII", d, hl + 12 + 16 * i)
+        if not a <= b <= len(d) - doff:
+            return []
+        if attr >> 24:
+            o = names + (attr & 0xFFFFFF) * 4
+            z = d.find(b"\0", o)
+            nm = bytes(d[o:z if z >= 0 else len(d)]).decode("utf-8", "replace")
+        else:
+            nm = "#%d" % i
+        out.append((nm, d[doff + a:doff + b]))
+    return out
+
+
+def bahs_records(d, region, entries):
+    """The binary array of a BAHS file, as [(entry offset, kind)], or None
+    when it does not read back. It ends right before the first entry's record:
+    u32 byte size, u32 count, then per binary {u32 record size, u32 kind
+    (0 vertex, 1 fragment, 3 compute), two u32, the 16-byte entry}. A stray
+    scan match or two (1 % in large arrays) may be no record."""
+    if not entries:
+        return None
+    arr = min(entries) - 0x18
+    if arr < 0x20:
+        return None
+    asz, acnt = struct.unpack_from("<II", d, arr)
+    end = arr + asz
+    strays = max(1, len(entries) // 100)
+    if not acnt or end > region or acnt < len(entries) - strays:
+        return None
+    o, recs = arr + 8, []
+    for _ in range(acnt):
+        if o + 0x20 > end:
+            return None
+        rs, kind = struct.unpack_from("<II", d, o)
+        if rs < 0x20:
+            return None
+        recs.append((o + 0x10, kind))
+        o += rs
+    if o != end or len(entries - {a for a, _ in recs}) > strays:
+        return None
+    return recs, end
+
+
+def bahs_programs(d, recs, o):
+    """The programs after a BAHS binary array: u32 byte size, u32 count, then
+    per program {u32 record size, u32 name length, u32 stage mask, u32 index
+    of its first binary, ...}. [(first, end)] binary ranges, or [] when the
+    array does not read back."""
+    if o + 8 > len(d):
+        return []
+    psz, pcnt = struct.unpack_from("<II", d, o)
+    if o + psz > len(d) or not pcnt:
+        return []
+    q, bases = o + 8, []
+    for _ in range(pcnt):
+        if q + 16 > o + psz:
+            return []
+        rs, _nl, _mask, base = struct.unpack_from("<IIII", d, q)
+        if rs < 16 or base > len(recs) or (bases and base < bases[-1]):
+            return []
+        bases.append(base)
+        q += rs
+    if q != o + psz:
+        return []
+    bases.append(len(recs))
+    return list(zip(bases, bases[1:]))
+
+
+def bahs_shaders(d, label, found):
+    """agl's shader archive (.sharcb, magic BAHS): +0x18 code region length,
+    +0x1c its start. Each binary has a 16-byte entry in the table area: {u32
+    code offset in the code region (0x100-aligned), u32 0, u32 control length,
+    s32 control offset from the entry}. Control sections are shared between
+    programs, so a shader is its entry, never a control section with the code
+    near it. An NVN2 control section's +0x38..+0x47 can read as an entry, so an
+    entry inside a control section's first 0x48 bytes does not count. A
+    program's n-th vertex and n-th fragment binary are one program for the
+    translator. Ported from nxnative's shader extractor (bahs_shaders)."""
+    if len(d) < 0x20:
+        return
+    rsz, region = struct.unpack_from("<II", d, 0x18)
+    if region < 0x20 or region + rsz > len(d):
+        found.skipped["agl shader archive with its code region outside the file"] += 1
+        return
+    cand = {}
+    for a in range(0, region - 16, 4):
+        off, z, csz, rel = struct.unpack_from("<IIIi", d, a)
+        c = a + rel
+        if z or off % 0x100 or not KEY_CTL <= csz < 0x10000 or c < 0 or c + csz > region:
+            continue
+        ctl = d[c:c + csz]
+        if not nvn2_ctl(ctl):
+            continue
+        n = struct.unpack_from("<I", ctl, 0x44)[0]
+        if off + n > rsz:
+            continue
+        code = d[region + off:region + off + n]
+        if nvn2_stage(ctl, code) is None:
+            continue
+        cand[a] = (c, ctl, code)
+    spans = [(c, c + KEY_CTL) for c, _, _ in cand.values()]
+    entries = {a for a in cand if not any(lo <= a < hi for lo, hi in spans)}
+    array = bahs_records(d, region, entries)
+    progs = []
+    if array is not None:
+        recs, end = array
+        entries &= {a for a, _ in recs}
+        progs = [(recs, r) for r in bahs_programs(d, recs, end)]
+    taken = {a: found.add("%s#BAHS@%#x" % (label, a), cand[a][1], cand[a][2])
+             for a in sorted(entries)}
+    for recs, (first, last) in progs:
+        var = collections.defaultdict(list)
+        seen = [0, 0]
+        for a, kind in recs[first:last]:
+            if kind > 1:
+                continue
+            if taken.get(a):
+                var[seen[kind]].append(taken[a])
+            seen[kind] += 1
+        for stages in var.values():
+            found.program(stages)
+
+
+def ndsr_shaders(d, label, found):
+    """agl's NDSR pack (agl_ndsr.pck: the dynamic super-resolution upscaler
+    that writes the frame's output): 'NDSR', then 16-byte records up to a zero
+    one: u32 control section offset, u32 control length << 4 | type, u32 code
+    area offset, u32 code length / 16 << 8 | type. A record whose first word
+    points at an NVN2 control section is a shader (a vertex record is followed
+    by its pixel record); the others hold constant data and are 8 bytes. The
+    records start at +0x10 or +0x14: where the first ones point at control
+    sections. Ported from nxnative's shader extractor (ndsr_shaders)."""
+    if d[:4] != b"NDSR" or len(d) < 0x20:
+        return
+
+    def ctl_at(c):
+        return c + KEY_CTL <= len(d) and nvn2_ctl(d[c:c + KEY_CTL])
+
+    def hits(o):
+        count = min(16, (len(d) - o) // 16)
+        return sum(1 for i in range(count) if ctl_at(struct.unpack_from("<I", d, o + 16 * i)[0]))
+
+    o = max((0x10, 0x14), key=hits)
+    vs = None
+    while o + 16 <= len(d):
+        c, cl, k, t = struct.unpack_from("<4I", d, o)
+        if not (c or cl or k or t):
+            break
+        if not ctl_at(c):
+            o += 8
+            continue
+        o += 16
+        ctl = d[c:c + max(cl >> 4, KEY_CTL)]
+        n = struct.unpack_from("<I", ctl, 0x44)[0]
+        code = d[k:k + n]
+        st = nvn2_stage(ctl, code) if len(code) == n else None
+        if st is None:
+            found.skipped["NDSR record with a code area outside the pack"] += 1
+            continue
+        got = found.add("%s#NDSR@%#x" % (label, c), ctl, code)
+        if st == "vs":
+            vs = got
+        elif st == "ps" and vs:
+            found.program([vs, got])
+            vs = None
+
+
+def sead_prim_shaders(d, label, found):
+    """sead's primitive drawer for NVN2 (primitive_drawer_nvn2_shader.bin):
+    four u32 offsets (vertex control section, pixel control section, vertex
+    code area, pixel code area); each control section names its own length
+    (+0x30) and its code area's (+0x44). True when d is one; then both
+    shaders are taken, as one program. Ported from nxnative's shader
+    extractor (sead_prim_shaders)."""
+    if len(d) < 0x10:
+        return False
+    offs = struct.unpack_from("<4I", d, 0)
+    shaders = []
+    for st, c, k in (("vs", offs[0], offs[2]), ("ps", offs[1], offs[3])):
+        if not (0x10 <= c and c + KEY_CTL <= len(d) and nvn2_ctl(d[c:c + KEY_CTL])):
+            return False
+        own = struct.unpack_from("<I", d, c + 0x30)[0]
+        ctl = d[c:c + max(own, KEY_CTL)]
+        n = struct.unpack_from("<I", ctl, 0x44)[0]
+        code = d[k:k + n]
+        if len(code) != n or nvn2_stage(ctl, code) != st:
+            return False
+        shaders.append(("%s#SEADPRIM@%#x" % (label, c), ctl, code))
+    found.program([found.add(*sh) for sh in shaders])
+    return True
+
+
 def scan_blob(d, label, found):
-    """GLSLC outputs and BNSH files anywhere in d."""
+    """GLSLC outputs and BNSH files anywhere in d; agl's and sead's
+    containers as the file or as SARC members."""
+    if d[:4] == b"BAHS":
+        bahs_shaders(d, label, found)
+        return
+    if d[:4] == b"NDSR":
+        ndsr_shaders(d, label, found)
+        return
+    if d[:4] == b"SARC":
+        for nm, m in sarc_members(d):
+            if m[:4] == b"BAHS":
+                bahs_shaders(m, "%s/%s" % (label, nm), found)
+            elif m[:4] == b"NDSR":
+                ndsr_shaders(m, "%s/%s" % (label, nm), found)
+    elif sead_prim_shaders(d, label, found):
+        return
     # find, not "in": on a file mapped with mmap, "in" compares single bytes
     # and never matches the 4-byte magic.
     if d.find(GLSLC_MAGIC) >= 0:
@@ -385,11 +694,30 @@ def idrk_data(d, a, b, flags, head=0):
     return b"".join(out)
 
 
-def idrk_shaders(path, label, found):
-    """KTGL keeps its shaders in G2S containers ('_S2G') and system resources
-    ('_DOK') of GLSLC outputs; only those entries are inflated."""
+def idrk_jobs(path, label, parts=12):
+    """Split a large RDB data file's entries into ranges of about equal stored
+    length; None for one that is read in one piece."""
+    if parts < 2 or os.path.getsize(path) < IDRK_SPLIT_MIN_BYTES:
+        return None
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-        for a, b, flags in idrk_entries(d):
+        entries = list(idrk_entries(d))
+    target = sum(b - a for a, b, _ in entries) // parts + 1
+    jobs, cur, weight = [], [], 0
+    for i, (a, b, flags) in enumerate(entries, 1):
+        cur.append((a, b, flags))
+        weight += b - a
+        if weight >= target or i == len(entries):
+            jobs.append((path, "%s[%d]" % (label, len(jobs)), ("idrk", tuple(cur)), weight))
+            cur, weight = [], 0
+    return jobs if len(jobs) > 1 else None
+
+
+def idrk_shaders(path, label, found, entries=None):
+    """KTGL keeps its shaders in G2S containers ('_S2G') and system resources
+    ('_DOK') of GLSLC outputs; only those entries are inflated. entries: a
+    range of them (idrk_jobs), else all."""
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+        for a, b, flags in idrk_entries(d) if entries is None else entries:
             if idrk_data(d, a, b, flags, 4) in (b"_S2G", b"_DOK"):
                 glslc_shaders(idrk_data(d, a, b, flags), "%s#IDRK@%#x" % (label, a), found)
 
@@ -492,15 +820,39 @@ def nso_image(path):
     return bytes(img)
 
 
-def scan_file(job):
-    """(label, part file name, {key: (stage, offset, ...)}, skipped, programs)
-    for one file, or a range of an archive's files; its shaders are in
-    <out>/parts/<part>."""
-    n, path, label, extra, out = job
+def scan_files(n, jobs, out, nros=()):
+    """([(label, part file name, {key: (stage, offset, ...)}, skipped) of each
+    job], programs) for a batch of files, or for one range of an archive's
+    files; their shaders are in <out>/parts/<part>."""
     part = "%d.bin" % n
     found = Found(os.path.join(out, "parts", part))
+    results = []
     try:
-        if isinstance(extra, tuple) and len(extra) == 2 and extra[0] == "kpka":
+        for path, label, extra, _size in jobs:
+            found.index, found.skipped = {}, collections.Counter()
+            scan_job(path, label, extra, found, nros)
+            results.append((label, part, found.index, found.skipped))
+    finally:
+        found.close()
+    return results, found.programs
+
+
+def scan_job(path, label, extra, found, nros=()):
+    """The shaders of one file, or of a range of an archive's files."""
+    try:
+        if extra == SMALL:
+            with open(path, "rb") as f:
+                cra = f.read(4) == o2n_cra.MAGIC
+            ranges = cra_jobs(path, label, nros) if cra else ()
+            if ranges is None:
+                no_cra_table(label, found.skipped)
+            for _path, _label, entries, _size in ranges or ():
+                cra_shaders(path, label, entries, found)
+            if not cra:
+                scan_one(path, label, found)
+        elif isinstance(extra, tuple) and len(extra) == 2 and extra[0] == "idrk":
+            idrk_shaders(path, label.split("[", 1)[0], found, extra[1])
+        elif isinstance(extra, tuple) and len(extra) == 2 and extra[0] == "kpka":
             with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
                 kpka_shaders(d, label.split("[", 1)[0], found, extra[1])
         elif isinstance(extra, tuple) and len(extra) == 3 and extra[0] == "ue":
@@ -513,11 +865,8 @@ def scan_file(job):
     except Exception as e:
         # The pool hands a worker's exception back pickled. Some cannot be
         # (lz4's LZ4BlockError: its module "_block" does not import), and a
-        # PicklingError took the real error's place (a WSL2 run, 12-03).
+        # PicklingError would take the real error's place.
         raise RuntimeError("%s: %s" % (label, e)) from None
-    finally:
-        found.close()
-    return label, part, found.index, found.skipped, found.programs
 
 
 # --- Shin'en's SHN! shader files ---------------------------------------------------
@@ -638,6 +987,13 @@ def cra_jobs(path, label, nros, parts=64):
     if cur:
         jobs.append((path, "%s[%d-%d]" % (label, cur[0][0], cur[-1][0]), tuple(cur), size))
     return jobs
+
+
+def no_cra_table(label, skipped):
+    skipped["CRA archive with no module that holds its file table"] += 1
+    print("o2n_shextract: %s: a CRA archive, and no module holds its file table: "
+          "start the game once on the console, then copy the modules it saved "
+          "with scripts/sdftp.py pull-modules <profile>" % label, file=sys.stderr)
 
 
 def kpka_entries(d):
@@ -1018,32 +1374,73 @@ def scan_one(path, label, found):
 
 
 MODULE_DIR = "modules"  # include/o2n/config.h O2N_MODULE_DIR
+DUMP_TOOL_FILES = (".listing",)  # no game files (tools/host/o2n_nup.py ARTIFACTS)
 
 
 def saved_modules(beside, given):
     """The .nro files of the modules folder next to a folder of the dump
-    (its exefs or romfs) that are not given already (the same file by path).
+    (its exefs or romfs) that are not given already (the same file by path);
+    ._<name> is macOS' own beside one.
     tools/host/o2n_movies.py reads them too."""
     d = os.path.join(os.path.dirname(os.path.normpath(beside)), MODULE_DIR)
     if not os.path.isdir(d):
         return []
     have = {os.path.realpath(n) for n in given}
     found = [os.path.join(d, n) for n in sorted(os.listdir(d))
-             if n.endswith(".nro") and os.path.realpath(os.path.join(d, n)) not in have]
+             if n.endswith(".nro") and not n.startswith("._") and os.path.realpath(os.path.join(d, n)) not in have]
     if found:
         print("o2n_shextract: %d module(s) from %s" % (len(found), d), flush=True)
     return found
 
 
+def folder_files(root, prefix, leave=()):
+    """(path, label, size) of every file under root, in path order."""
+    files, folders = [], [(root, prefix)]
+    while folders:
+        d, at = folders.pop()
+        with os.scandir(d) as entries:
+            for e in entries:
+                if e.is_dir():
+                    if not e.is_symlink():
+                        folders.append((e.path, at + e.name + "/"))
+                elif e.name not in leave:
+                    files.append((e.path, at + e.name, e.stat().st_size))
+    return sorted(files)
+
+
+def batches(jobs):
+    """The jobs in groups of one task each: small files together (a task per
+    file costs more than most files), everything else alone."""
+    group, size = [], 0
+    for job in jobs:
+        if job[2] != SMALL:
+            yield [job]
+            continue
+        if group and (len(group) == BATCH_FILES or size + job[3] > BATCH_BYTES):
+            yield group
+            group, size = [], 0
+        group.append(job)
+        size += job[3]
+    if group:
+        yield group
+
+
 def main():
     args = sys.argv[1:]
     jobs_n = os.cpu_count() or 4
-    nros = []
-    while len(args) >= 2 and args[0] in ("-j", "--nro"):
+    nros, extra = [], {}
+    while len(args) >= 2 and args[0] in ("-j", "--nro", "--romfs"):
         if args[0] == "-j":
             jobs_n = int(args[1])
-        else:
+        elif args[0] == "--nro":
             nros.append(args[1])
+        else:
+            label, eq, d = args[1].partition("=")
+            if not eq or not re.fullmatch(r"[A-Za-z0-9_-]+", label) or label in extra:
+                sys.exit("o2n_shextract: --romfs takes <label>=<dir>, each label once")
+            if not os.path.isdir(d):
+                sys.exit("o2n_shextract: no folder %s" % d)
+            extra[label] = d
         args = args[2:]
     if len(args) != 3:
         sys.exit(__doc__)
@@ -1052,40 +1449,37 @@ def main():
     if not os.path.isfile(main_nso):
         sys.exit("o2n_shextract: no main in %s" % exefs)
     nros += saved_modules(exefs, nros)
-    files = sorted((os.path.join(dp, f), "/" + os.path.relpath(os.path.join(dp, f), romfs))
-                   for dp, _, fs in os.walk(romfs) for f in fs)
+    files = folder_files(romfs, "/")
+    for label, d in sorted(extra.items()):
+        files += folder_files(d, label + ":/", DUMP_TOOL_FILES)
     # The indexes of LINKDATA archives are read with their archive.
-    indexes = {linkdata_index(p) for p, _ in files} - {None}
+    indexes = {linkdata_index(p) for p, _, _ in files} - {None}
     jobs = [(main_nso, "main", None, 0)]
     jobs += [(n, "nro:" + os.path.basename(n), None, os.path.getsize(n)) for n in nros]
     skipped = collections.Counter()
-    for p, r in files:
+    for p, r, sz in files:
         if p in indexes:
             continue
+        if sz < SMALL_BYTES:
+            jobs.append((p, r, SMALL, sz))
+            continue
         with open(p, "rb") as f:
-            head = f.read(4)
-        if head == o2n_cra.MAGIC:
+            head = f.read(8)
+        if head[:4] == o2n_cra.MAGIC:
             cj = cra_jobs(p, r, nros)
             if cj is None:
-                skipped["CRA archive with no module that holds its file table"] += 1
-                print("o2n_shextract: %s: a CRA archive, and no module holds its file table: "
-                      "start the game once on the console, then copy the modules it saved "
-                      "with scripts/sdftp.py pull-modules <profile>" % r, file=sys.stderr)
+                no_cra_table(r, skipped)
             else:
                 jobs += cj
             continue
-        if head == KPKA_MAGIC:
-            kj = kpka_jobs(p, r, max(jobs_n, 8))
-            if kj is not None:
-                jobs += kj
-                continue
-        sz = os.path.getsize(p)
-        if sz >= UE_PAK_SPLIT_MIN_BYTES:
-            uj = ue_pak_jobs(p, r, max(jobs_n, 8))
-            if uj is not None:
-                jobs += uj
-                continue
-        jobs.append((p, r, None, sz))
+        ranges = None
+        if head[:4] == KPKA_MAGIC:
+            ranges = kpka_jobs(p, r, max(jobs_n, 8))
+        elif head in (IDRK, PDRK):
+            ranges = idrk_jobs(p, r, max(jobs_n, 8))
+        if ranges is None and sz >= UE_PAK_SPLIT_MIN_BYTES:
+            ranges = ue_pak_jobs(p, r, max(jobs_n, 8))
+        jobs += ranges or [(p, r, None, sz)]
     # Largest first, so one long file does not run alone at the end.
     jobs[1:] = sorted(jobs[1:], key=lambda j: -j[3])
     parts = os.path.join(out, "parts")
@@ -1098,19 +1492,22 @@ def main():
     results = {}
     programs = set()
     with cf.ProcessPoolExecutor(jobs_n) as ex:
-        futures = [ex.submit(scan_file, (n, p, label, cra, out))
-                   for n, (p, label, cra, _size) in enumerate(jobs)]
-        for done, fu in enumerate(cf.as_completed(futures), 1):
+        futures = [ex.submit(scan_files, n, group, out, nros)
+                   for n, group in enumerate(batches(jobs))]
+        done = 0
+        for fu in cf.as_completed(futures):
             try:
-                label, part, index, sk, progs = fu.result()
+                res, progs = fu.result()
             except RuntimeError as e:
                 ex.shutdown(wait=False, cancel_futures=True)
                 sys.exit("o2n_shextract: %s" % e)
-            results[label] = (part, index)
-            skipped.update(sk)
+            for label, part, index, sk in res:
+                results[label] = (part, index)
+                skipped.update(sk)
             programs |= progs
-            print("o2n_shextract: %d/%d files, %s: %d shader(s)" % (done, len(jobs), label,
-                                                                   len(index)), flush=True)
+            done += len(res)
+            print("o2n_shextract: %d/%d files, %s: %d shader(s)" % (
+                done, len(jobs), res[-1][0], sum(len(r[2]) for r in res)), flush=True)
     # Keys in job order (main, then the RomFS by size), the first copy kept.
     for _p, label, _cra, _size in jobs:
         part, index = results[label]

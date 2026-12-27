@@ -53,7 +53,7 @@ if [ ! -f "$ROOT/.env" ]; then
     echo "  created .env from .env.example; edit O2N_KEYS and O2N_FTP_HOST"
 fi
 
-if [ "$(uname -s)" = "Linux" ]; then
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
     "$ROOT/scripts/build-hacbrewpack.sh" || \
         echo "  warning: hacBrewPack was not built; 'make game' will not work" >&2
 fi

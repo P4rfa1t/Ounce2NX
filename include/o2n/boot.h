@@ -35,6 +35,12 @@ typedef struct {
 int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              const O2nBootHooks *hooks, char *err, size_t errsz);
 
+/* Where o2n_boot reads the game's read-only files (ExeFS, RomFS, DLC, shader
+   pack, movies.pack): a packed title's O2N_PACKED_GAME_DIR (o2n/packed.h).
+   NULL or "" (the default): the game's card folder. Written files always go
+   to the card folder. Call before o2n_boot. */
+void o2n_boot_set_files(const char *dir);
+
 /* Synthetic-code self-test through the real map/permission/gate path. */
 int o2n_selftest(char *err, size_t errsz);
 
@@ -53,3 +59,12 @@ void o2n_logfile_set_mirror(void (*print)(const char *line, size_t len));
 /* One-line summary of the last run, kept next to the log. */
 void o2n_summary_write(const char *text);
 bool o2n_summary_read(char *out, size_t outsz);
+
+/* The launcher main thread's (supervisor's) step now, and a memory reclaim
+   pass's step (it runs on the supervisor or the graphics service thread),
+   constant strings: the run watchdog's heartbeat file names them (boot.c). */
+extern const char *volatile g_o2n_step;
+extern const char *volatile g_o2n_reclaim_step;
+/* 1 while a background reclaim pass has the supervisor below the game's
+   threads, 2 once the run watchdog gave it its priority back (reclaim.c). */
+extern volatile uint32_t g_o2n_reclaim_low;

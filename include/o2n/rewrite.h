@@ -9,7 +9,9 @@
  *   ret_pac  RETAA/RETAB -> RET; BRAA/BLRAA/... -> BR/BLR       in place
  *   nop      register forms of PAC, AUT and XPAC; STG (no writeback); SB -> NOP
  *   rcpc     LDAPR/LDAPRB/LDAPRH -> LDAR/LDARB/LDARH              in place
- *   lse      LD<op>/SWP/CAS (all sizes and orderings) -> LDXR/STXR stub
+ *   lse      LD<op>/SWP/CAS (all sizes and orderings) -> LDXR/STXR stub;
+ *            CASP (both sizes, all orderings) -> LDXP/STXP stub. With
+ *            spin_entry a CAS that fails counts its try (o2n/spinsleep.h)
  *   svc      SVC #imm -> stub that calls the runtime's SVC gate
  *   tick     MRS CNTPCT_EL0/CNTVCT_EL0 -> stub that rescales the counter
  *            (Switch 2 SDKs convert ticks at 31.25 MHz; the Switch 1
@@ -47,10 +49,15 @@ typedef enum {
 typedef struct {
     bool scale_ticks;    /* rewrite counter reads (Switch 2 modules) */
     uint64_t gate_entry; /* absolute address of o2n_svc_trampoline */
+    uint64_t spin_entry; /* absolute address of o2n_spin_entry: CAS stubs count
+                            the tries that fail the same way; 0: they do not */
+    uint64_t spin_count; /* for o2n_rewrite_emit: where o2n_rewrite_spin_count
+                            put the counter. o2n_rewrite_apply makes its own */
 } O2nRewriteOptions;
 
 typedef struct {
     uint32_t sites[O2N_SITE_KINDS];
+    uint32_t cas; /* the CAS sites among the LSE ones */
     uint32_t unsupported;
     uint32_t first_unsupported_off; /* byte offset into text */
     uint32_t first_unsupported_insn;
@@ -90,6 +97,13 @@ int o2n_rewrite_apply(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewr
  * Exposed for tests. */
 long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
                       const O2nRewriteOptions *opt, uint32_t *out, size_t cap, size_t *used);
+
+/* Writes the counter the CAS stubs of one module call (at most
+ * O2N_REWRITE_SPIN_WORDS words) at addr, for opt->spin_entry. Returns its
+ * address for opt->spin_count, or 0 if it does not fit. Exposed for tests. */
+#define O2N_REWRITE_SPIN_WORDS 21u
+uint64_t o2n_rewrite_spin_count(uint64_t addr, const O2nRewriteOptions *opt, uint32_t *out,
+                                size_t cap, size_t *used);
 
 /* In-place replacement for RET_PAC / NOP / RCPC sites. */
 uint32_t o2n_rewrite_inplace(uint32_t insn);

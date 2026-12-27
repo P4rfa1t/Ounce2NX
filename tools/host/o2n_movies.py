@@ -27,10 +27,19 @@ packets as the original and the same duration.
 
   o2n_movies.py [--nro NRO] [--max 1280x720] [--fps 30] [--max-rate 4]
                 [--crf 30] [--remote HOST]
-                [--hwdec vaapi] [--only PATH]... [--list] ROMFS WORK
+                [--hwdec vaapi] [--only PATH]... [--list] [--check PACK] ROMFS WORK
+
+--check PACK says whether an existing pack holds every movie the options
+re-encode, at its place in this dump (one JSON line): a pack made with a
+lower bar (larger size or higher frame rate) or for another update misses
+some. How the movies in it were made (size, frame rate) is not checked.
 
 The modules in the modules folder next to ROMFS (sdftp.py pull-modules)
 are read as if given with --nro.
+
+ffmpeg and ffprobe: external/bin's (scripts/build-ffmpeg.sh, a toolkit's),
+else the system's, which then needs libvpx. --remote and --hwdec always take
+that computer's own.
 
 writes WORK/movies.pack (or --pack). sdftp.py push-movies <profile> uploads
 it (the profile's movie_pack).
@@ -39,12 +48,16 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import shlex
 import struct
 import subprocess
 import sys
+import threading
+import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shaders"))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools", "shaders"))
 import o2n_cra  # noqa: E402
 from o2n_shextract import saved_modules  # noqa: E402
 
@@ -184,6 +197,48 @@ def write_pack(out, ranges):
     os.replace(tmp, out)
 
 
+def read_pack(path):
+    """A pack's ranges: [{path, file_size, offset, length, at (in the pack),
+    check}], sorted by path, then offset."""
+    with open(path, "rb") as f:
+        head = f.read(HEADER)
+        if len(head) < HEADER or head[:8] != MAGIC:
+            raise Error("%s is not a movie pack" % path)
+        n, esz = struct.unpack_from("<II", head, 8)
+        if esz != ENTRY or n > 1 << 16:
+            raise Error("%s: an unknown pack layout" % path)
+        table = f.read(ENTRY * n)
+    if len(table) < ENTRY * n:
+        raise Error("%s is cut short" % path)
+    out = []
+    for i in range(n):
+        e = table[i * ENTRY:(i + 1) * ENTRY]
+        fs, off, ln, at, chk = struct.unpack_from("<QQQQQ", e, 0x100)
+        out.append({"path": e[:PATH_MAX].split(b"\0", 1)[0].decode(errors="replace"),
+                    "file_size": fs, "offset": off, "length": ln, "at": at, "check": chk})
+    return out
+
+
+def check_pack(romfs, wanted_movies, pack):
+    """How a pack covers the movies to re-encode: each needs a range at its
+    place in this dump (file, size, offset, and the check of the original's
+    first bytes the runtime compares)."""
+    ranges = {(r["path"], r["offset"]): r for r in read_pack(pack)}
+    missing, stale = [], []
+    for m in wanted_movies:
+        r = ranges.get((m.romfs_file, m.offset))
+        if r is None:
+            missing.append(m.path)
+            continue
+        with open(os.path.join(romfs, m.romfs_file), "rb") as f:
+            f.seek(m.offset)
+            orig = f.read(min(r["length"], CHECK))
+        if r["file_size"] != m.file_size or r["check"] != fnv64(orig):
+            stale.append(m.path)
+    return {"wanted": len(wanted_movies), "ranges": len(ranges), "missing": missing,
+            "stale": stale}
+
+
 # --- finding the movies -----------------------------------------------------------------
 
 
@@ -200,6 +255,11 @@ class Movie:
 
 
 def find_movies(romfs, nros):
+    # A RomFS folder that is not there, or an archive whose file table no
+    # module holds, is an error: "no movies" from it would be a wrong answer
+    # (the app takes it as "no movie needs re-encoding").
+    if not os.path.isdir(romfs):
+        raise Error("%s is not a folder: no RomFS to look in" % romfs)
     out = []
     indexes = []
     for n in nros:
@@ -230,25 +290,47 @@ def find_movies(romfs, nros):
                             break
                         entries = None
                     if entries is None:
-                        print("o2n_movies: %s: a CRA archive and no module holds its file table "
-                              "(sdftp.py pull-modules)"
-                              % rel, file=sys.stderr)
-                        continue
+                        raise Error("%s: a CRA archive and no module holds its file table: fetch "
+                                    "the game's modules (sdftp.py pull-modules)" % rel)
                     for e in entries:
                         if o2n_cra.head(f, e)[:4] == EBML:
                             out.append(Movie("%s#%s" % (rel, e[1]), rel, size, e[3], e[2], e))
     return out
 
 
+def tool(name):
+    """ffmpeg or ffprobe: external/bin's, else the system's."""
+    own = os.path.join(ROOT, "external", "bin", name + (".exe" if os.name == "nt" else ""))
+    return own if os.path.isfile(own) else name
+
+
 def run(cmd, **kw):
     r = subprocess.run(cmd, capture_output=True, text=True, **kw)
     if r.returncode:
-        raise Error("%s failed (%d): %s" % (cmd[0], r.returncode, r.stderr.strip()[-600:]))
+        raise Error("%s failed (%d): %s" % (os.path.basename(cmd[0]), r.returncode,
+                                            r.stderr.strip()[-600:]))
     return r.stdout
 
 
+def run_ffmpeg(cmd, frames):
+    """run() for an encode; frames(n) hears how many it has written."""
+    p = subprocess.Popen(cmd[:1] + ["-stats", "-stats_period", "2"] + cmd[1:],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.PIPE, text=True, errors="replace")
+    said = ""
+    for line in p.stderr:  # its counter lines end in \r, a line end here too
+        m = re.match(r"frame=\s*(\d+)", line)
+        if m:
+            frames(int(m.group(1)))
+        else:
+            said += line
+    if p.wait():
+        raise Error("%s failed (%d): %s" % (os.path.basename(cmd[0]), p.returncode,
+                                            said.strip()[-600:]))
+
+
 def probe(path):
-    j = json.loads(run(["ffprobe", "-v", "error", "-show_entries",
+    j = json.loads(run([tool("ffprobe"), "-v", "error", "-show_entries",
                         "stream=index,codec_type,codec_name,width,height,r_frame_rate,pix_fmt,"
                         "color_range,color_space,color_primaries,color_transfer:"
                         "format=duration", "-of", "json", path]))
@@ -273,7 +355,7 @@ def head_info(romfs, m, scratch):
 
 def packets(path):
     """Video and audio packet counts, and key frame times of the video."""
-    out = run(["ffprobe", "-v", "error", "-show_entries", "packet=stream_index,pts_time,flags",
+    out = run([tool("ffprobe"), "-v", "error", "-show_entries", "packet=stream_index,pts_time,flags",
                "-of", "csv=p=0", path])
     info = probe(path)
     vi = info["video"]["index"]
@@ -307,13 +389,11 @@ def extract(romfs, m, src):
     os.replace(src + ".tmp", src)
 
 
-# The bitrate cap without --max-rate: 4 Mbit/s for a 1280x720 video at 30 fps
-# (one title's movies decoded on the console at 8 ms a packet with it), scaled
-# with the new video's pixels and, above 30, its frames a second, so every
-# size gets as many bits a pixel (the other sizes are unchecked).
+# The bitrate cap without --max-rate: 4 Mbit/s for a 1280x720 video at 30 fps,
+# scaled with the new video's pixels and, above 30, its frames a second, so
+# every size gets as many bits a pixel.
 AUTO_KBPS = 4000
-# The largest --max: larger movies were not checked on the console, and a
-# larger decode is unlikely to keep up there.
+# The largest --max: a larger decode is unlikely to keep up on the console.
 MAX_SIZE = (1280, 720)
 AUTO_PIXELS = 1280 * 720
 AUTO_FPS = 30
@@ -384,27 +464,78 @@ def ffmpeg_args(a, info, keys, src, dst):
     return cmd, (w, h)
 
 
-def encode(a, m, src, dst):
-    """src re-encoded to dst, here or on --remote; an earlier encode is kept
-    when it was made from this src with the same options (dst + .json)."""
-    opts = {"max": list(a.max), "crf": a.crf, "speed": a.speed, "fps": a.fps,
+def encode_opts(a, m, src):
+    """What an encode of src is made with: an earlier one is kept when its
+    dst + .json holds the same."""
+    return {"max": list(a.max), "crf": a.crf, "speed": a.speed, "fps": a.fps,
             "max_rate": cap_kbps(a, m.info["video"]) / 1000, "src": os.path.getsize(src)}
+
+
+def kept(a, m, src, dst):
+    """Whether an earlier encode of src to dst is kept (same options)."""
     try:
         with open(dst + ".json") as f:
-            if json.load(f) == opts and os.path.isfile(dst):
-                return
+            return json.load(f) == encode_opts(a, m, src) and os.path.isfile(dst)
     except (OSError, ValueError):
-        pass
-    encode_now(a, m, src, dst)
+        return False
+
+
+def encode(a, m, src, dst, frames=lambda n: None):
+    """src re-encoded to dst, here or on --remote; an earlier encode is kept
+    when it was made from this src with the same options (dst + .json)."""
+    if kept(a, m, src, dst):
+        return
+    encode_now(a, m, src, dst, frames)
     with open(dst + ".json", "w") as f:
-        json.dump(opts, f)
+        json.dump(encode_opts(a, m, src), f)
 
 
-def encode_now(a, m, src, dst):
+def costs(a, movies):
+    """{id: how much work its encode is}: the new video's pixels over all its
+    frames, or the source sizes when a movie's length is not known. A source's
+    size alone says little: a short movie can be the largest file."""
+    out = {}
+    for m in movies:
+        v = m.info["video"]
+        w, h = target_size(v["width"], v["height"], a.max[0], a.max[1])
+        out[m.id] = m.info["duration"] * out_fps(a, v) * w * h
+    return out if all(out.values()) else {m.id: m.size for m in movies}
+
+
+class TimeLeft:
+    """How far encodes with these costs ({id: cost}) are, and the time left
+    from the time their work so far took: shown once 1% of it is done. Those
+    in old are kept from an earlier run: done, and no measure of the speed."""
+
+    def __init__(self, costs, old=()):
+        self.costs, self.t0 = costs, time.monotonic()
+        self.kept = sum(c for i, c in costs.items() if i in old)
+        self.total = sum(costs.values()) - self.kept
+        self.spent = {}
+
+    def at(self, i, share=1.0):
+        """Encode i has done this share of its work."""
+        self.spent[i] = self.costs[i] * min(share, 1.0)
+
+    def percent(self):
+        whole = self.kept + self.total
+        return int(100 * (self.kept + sum(self.spent.values())) / whole) if whole else 0
+
+    def text(self, now=None):
+        """", about N s left", or ""."""
+        took = (now if now is not None else time.monotonic()) - self.t0
+        spent = sum(self.spent.values())
+        if self.total <= 0 or spent < 0.01 * self.total or spent >= self.total:
+            return ""
+        return ", about %d s left" % round(took * (self.total - spent) / spent)
+
+
+def encode_now(a, m, src, dst, frames):
     _counts, keys, info = packets(src)
     if not a.remote:
         cmd, _ = ffmpeg_args(a, info, keys, src, dst + ".part")
-        run(cmd)
+        # external/bin's decodes on the CPU only.
+        run_ffmpeg([tool("ffmpeg") if a.hwdec == "none" else "ffmpeg"] + cmd[1:], frames)
         os.replace(dst + ".part", dst)
         return
     rdir = a.remote_dir.rstrip("/")
@@ -484,6 +615,8 @@ def main():
                          "frame rate above 30")
     ap.add_argument("--threads", type=int, default=8, help="threads per encode (default 8)")
     ap.add_argument("--jobs", type=int, default=2, help="encodes at once (default 2)")
+    ap.add_argument("--progress", action="store_true",
+                    help="also say how far the encodes are, every two seconds")
     ap.add_argument("--remote", help="ssh host to encode on")
     ap.add_argument("--remote-dir", default="o2n-movies",
                     help="its work folder (default ~/o2n-movies)")
@@ -493,6 +626,9 @@ def main():
     ap.add_argument("--only", action="append", default=[], help="only this movie (repeatable)")
     ap.add_argument("--list", action="store_true", help="list the movies and stop")
     ap.add_argument("--pack", help="output (default WORK/movies.pack)")
+    ap.add_argument("--check", metavar="PACK",
+                    help="whether PACK holds every movie these options re-encode, for this "
+                         "dump; prints one line 'o2n_movies: check: {json}' and stops")
     a = ap.parse_args()
     try:
         a.max = tuple(int(x) for x in a.max.lower().split("x"))
@@ -524,19 +660,52 @@ def main():
         v = m.info["video"]
         print("  %-60s %4dx%-4d %s  %.1f MiB" % (m.path, v["width"], v["height"],
                                                 v["r_frame_rate"], m.size / 2**20))
+    if a.check:
+        try:
+            r = check_pack(a.romfs, big, a.check)
+        except (OSError, Error) as e:
+            print("o2n_movies: %s" % e, file=sys.stderr)
+            return 1
+        r["movies"] = len(movies)
+        print("o2n_movies: check: %s" % json.dumps(r, sort_keys=True))
+        return 0
     if a.list or not big:
         return 0
     paths = {m.id: (os.path.join(a.work, "src", m.id), os.path.join(a.work, "enc", m.id))
              for m in big}
     for m in big:
         extract(a.romfs, m, paths[m.id][0])
+    # Encodes kept from an earlier run end at once; the others go longest
+    # first.
+    old = {m.id for m in big if kept(a, m, *paths[m.id])}
+    if old:
+        print("o2n_movies: %d of %d kept from an earlier run" % (len(old), len(big)))
+    work = costs(a, big)
+    order = sorted(big, key=lambda m: (m.id not in old, -work[m.id]))
+    left, lock = TimeLeft(work, old), threading.Lock()
+
+    def one(m):
+        whole = m.info["duration"] * out_fps(a, m.info["video"])
+
+        def frames(n):
+            with lock:
+                if whole:
+                    left.at(m.id, n / whole)
+                if a.progress:
+                    print("  at %d%%%s" % (left.percent(), left.text()), flush=True)
+
+        encode(a, m, *paths[m.id], frames)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
-        jobs = {ex.submit(encode, a, m, *paths[m.id]): m for m in big}
+        jobs = {ex.submit(one, m): m for m in order}
         failed = 0
         for j in concurrent.futures.as_completed(jobs):
             try:
                 j.result()
-                print("  encoded %s" % jobs[j].path)
+                with lock:
+                    if jobs[j].id not in old:
+                        left.at(jobs[j].id)
+                    print("  encoded %s%s" % (jobs[j].path, left.text()))
             except Error as e:
                 failed += 1
                 print("o2n_movies: %s: %s" % (jobs[j].path, e), file=sys.stderr)

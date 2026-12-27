@@ -6,12 +6,25 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "o2n/romfs.h"
 #include "o2n/util.h"
 
 static bool is_dir(const char *p)
 {
     struct stat st;
     return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* A romfs folder, or the packed RomFS beside its name (o2n/romfs.h). */
+static bool has_sub(const char *cand, const char *sub)
+{
+    if (is_dir(cand)) {
+        return true;
+    }
+    char pack[O2N_PATH_MAX];
+    return strcmp(sub, "romfs") == 0 &&
+           snprintf(pack, sizeof(pack), "%s%s", cand, O2N_ROMFS_PACK_SUFFIX) < (int)sizeof(pack) &&
+           is_dir(pack);
 }
 
 static bool is_file(const char *p)
@@ -63,7 +76,7 @@ static bool best_update(const char *updates, const char *sub, char *out, size_t 
         }
         char base[O2N_PATH_MAX], cand[O2N_PATH_MAX];
         if (!o2n_path_join(base, sizeof(base), updates, e->d_name) ||
-            !o2n_path_join(cand, sizeof(cand), base, sub) || !is_dir(cand)) {
+            !o2n_path_join(cand, sizeof(cand), base, sub) || !has_sub(cand, sub)) {
             continue;
         }
         if (strcmp(sub, "exefs") == 0 && !child_file(cand, "main")) {
@@ -92,11 +105,11 @@ static bool pick(const char *game, const char *sub, char *out, size_t outsz, uin
         return true;
     }
     if (o2n_path_join(base, sizeof(base), game, "base") &&
-        o2n_path_join(cand, sizeof(cand), base, sub) && is_dir(cand)) {
+        o2n_path_join(cand, sizeof(cand), base, sub) && has_sub(cand, sub)) {
         o2n_strlcpy(out, cand, outsz);
         return true;
     }
-    if (o2n_path_join(cand, sizeof(cand), game, sub) && is_dir(cand)) {
+    if (o2n_path_join(cand, sizeof(cand), game, sub) && has_sub(cand, sub)) {
         o2n_strlcpy(out, cand, outsz);
         return true;
     }
@@ -136,6 +149,24 @@ int o2n_dump_discover(const char *game_dir, O2nDump *dump, char *err, size_t err
         return -1;
     }
     return 0;
+}
+
+uint32_t o2n_dump_hide(O2nDump *dump, const char (*names)[12], uint32_t count)
+{
+    uint32_t kept = 0, gone = 0;
+    for (uint32_t k = 0; k < dump->module_count; k++) {
+        bool hide = false;
+        for (uint32_t i = 0; i < count && !hide; i++) {
+            hide = strcmp(dump->modules[k], names[i]) == 0;
+        }
+        if (hide) {
+            gone++;
+        } else if (kept++ != k) {
+            o2n_strlcpy(dump->modules[kept - 1], dump->modules[k], sizeof(dump->modules[0]));
+        }
+    }
+    dump->module_count = kept;
+    return gone;
 }
 
 static int cmp_names(const void *a, const void *b)

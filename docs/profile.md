@@ -20,7 +20,8 @@ line.
 
 ## A new profile
 
-The desktop app's **New game…** makes one from a dump. By hand:
+The desktop app makes no profiles: a game needs patches made for it. By
+hand:
 
 ```bash
 python3 -I scripts/pack-game.py new <dump>/updates/<version>/exefs "<Name>" <folder>
@@ -41,8 +42,8 @@ Your own paths, never committed. Copy `games/local.ini.template` to
 | `icon` | the home-screen icon: a 256x256 baseline JPEG, at most 128 KiB |
 | `shader_pack` | the game's shader pack |
 | `movie_pack` | the game's movie pack |
-| `handheld_clocks` | `retail` (default), `memory_1600` or `system` |
-| `movie_size`, `movie_fps` | what the desktop app re-encodes movies to |
+| `dlc` | a folder with the game's DLC, when they are not in `dlc/` of the dump folder |
+| `dlc_off` | the IDs of the DLC not to copy, separated by spaces |
 
 The dump must be the update the profile is made for. Its modules are
 compared with the profile's `module_id` lines, and another update is
@@ -60,6 +61,8 @@ These go into the title (NSP). After a change, build and install it again.
 | `version` | the update the patches are made for (`0` for the base game) |
 | `module_id` | `<module> <build ID>`: the code the patches are made for |
 | `author`, `display_version` | shown in the title's details |
+| `game_version` | the game's own name of that update (`1.1.1`), shown in the desktop app |
+| `experimental = 1` | a profile still being made: the desktop app lists it only when asked |
 | `save_size`, `save_journal_size` | save data sizes in bytes |
 
 ## Game keys
@@ -69,8 +72,8 @@ new title needed). A key `sdftp.py` does not know stops the write, so none
 is left out:
 
 - memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`;
-- settings defaults: `render`, `dynamic_floor`, `texture_size` and the
-  like, as in `config/settings.ini.example`;
+- settings defaults: `render`, `dynamic_floor`, `texture_size`,
+  `performance_profile` and the like, as in `config/settings.ini.example`;
 - patches, options, scene sizes, shader swaps and GPU switches.
 
 The profiles in `games/` show them in use, each with a comment. Some of
@@ -83,7 +86,7 @@ the GPU and timing keys:
 | `present_pacing = on \| off` | the game starts its next frame later when it would only wait for the screen, so input shows up sooner (default `off`) |
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |
 | `nvn_command_min = 512 \| 1024 \| 2048 \| 4096 \| 8192` | the smallest piece of command memory the game asks for at a time (default `512`) |
-| `frame_steps = <module>+0x<offset> 0x<word> x<n> [max<k>]` | at a frame limit below the game's own rate, the game runs several steps of play in each frame instead of drawing frames nobody sees. It needs a hook in the game's code and changes the order of the game's logic, so it can stop a game mode; no profile uses it now (Mario Tennis Fever's is parked in its profile's `parked/` folder) |
+| `caller_priority = current` | after a wait for the graphics thread, a game thread keeps the priority it has then instead of getting back the one the game gave it. Only for a game that runs worse without this line |
 
 ## Patches
 

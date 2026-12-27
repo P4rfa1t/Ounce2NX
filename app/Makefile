@@ -14,10 +14,11 @@ TOPDIR ?= $(CURDIR)
 include $(DEVKITPRO)/libnx/switch_rules
 
 FRONT       ?= game
-INCLUDES    := ../include
+# third_party/stb: stb_truetype, for the packed title's start screen.
+INCLUDES    := ../include ../third_party/stb
 DATA        :=
 APP_AUTHOR  := Ounce2NX contributors
-APP_VERSION := 0.1.4.1
+APP_VERSION := 0.1.7.1
 NO_ICON     := 1
 
 ifeq ($(FRONT),game)
@@ -28,12 +29,21 @@ SOURCES     := ../src/game ../src/runtime ../src/common
 CONFIG_JSON := ../config/game.npdm.json
 APP_TITLE   := Ounce2NX game runtime
 # Lazy memory's exception entry runs before libnx's (src/runtime/commit_asm.s).
-# The GPU command submission ioctl is wrapped to keep the driver's result of
-# a refused submission (src/runtime/nvn_dk.c), which deko3d does not report.
+# The GPU command submission ioctl is wrapped to ask again while the driver
+# is busy, as the Switch 1 SDK does, and to keep the driver's result of a
+# refused submission (src/runtime/nvn_dk.c), which deko3d does not report.
+# The append of a submission entry is wrapped to hand the driver at most
+# KICK_ENTRIES at a time (nvn_dk.c), not libnx's 2040.
 # deko3d's memory block destroy is wrapped to note the GPU range that goes,
 # for the GPU fault report (nvn_dk.c).
+# The default display open is wrapped to keep libnx's display: vi opens a
+# display once per client, and the game's vsync event needs it (gfx_service.c).
+# deko3d's 2D engine blit is wrapped to give it an image's true width
+# (third_party/deko3d/o2n_dk_blit.cpp).
+DK_BLIT2D     := _ZN2dk6detail12Blit2DEngineEPNS0_6CmdBufERKNS0_9ImageInfoES5_RKNS0_10BlitParamsEiijj
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
-                 -Wl,--wrap=dkMemBlockDestroy
+                 -Wl,--wrap=nvGpuChannelAppendEntry \
+                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D)
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
 # graphics self-test's own shaders.
@@ -144,8 +154,9 @@ $(OFILES_SRC): $(HFILES_BIN)
 # helpers they call) must not touch SIMD/FP registers or call newlib. The RomFS
 # builder in romfs.o calls newlib, but only on the launcher thread at boot;
 # its span lookup runs on game threads.
-GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o \
-                    commit.o nvn_cmd.o s2only.o gamelog.o zerofill.o
+GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o dlc.o \
+                    commit.o nvn_cmd.o s2only.o gamelog.o zerofill.o spinsleep.o spinlook.o \
+                    heapfree.o freedrop.o freekeep.o
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 # The NVN entry points (nvn.o, with the format table) run on game threads too,
 # but take floats, so they keep FP registers. They call no libnx or newlib
@@ -214,6 +225,22 @@ o2n_dk_zcull.o: o2n_dk_zcull.cpp
 OFILES      += o2n_dk_zcull.o
 $(OUTPUT).elf: o2n_dk_zcull.o
 -include o2n_dk_zcull.d
+# deko3d's 2D engine blit with an image's true width (o2n_dk_blit.cpp, our
+# wrapper of the library's dk::detail::Blit2DEngine).
+o2n_dk_blit.o: $(DK_DIR)/o2n_dk_blit.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -I$(DK_DIR)/source/maxwell -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_blit.o
+$(OUTPUT).elf: o2n_dk_blit.o
+-include o2n_dk_blit.d
+# A queue fence's GPU semaphore (o2n_dk_fence.cpp, our own reader): the
+# service thread hands it to game threads that wait for a sync.
+o2n_dk_fence.o: $(DK_DIR)/o2n_dk_fence.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_fence.o
+$(OUTPUT).elf: o2n_dk_fence.o
+-include o2n_dk_fence.d
 endif
 
 %.bin.o %_bin.h : %.bin
@@ -229,20 +256,79 @@ endif
 O2N_UAM := $(abspath $(TOPDIR)/../external/bin/o2n-uam)
 UAM := $(DEVKITPRO)/tools/bin/uam
 up%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
+# The bench's hardware pass-through geometry shaders (benchfast*) need it
+# for their "#pragma o2n_gs_passthrough": built by the stock uam they are
+# plain shaders, and the bench leaves them out (nvn_bench.c).
+benchfast%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
+# The draw bench's shaders (benchdraw*, nvn_drawbench.c) stand for a game's
+# material shaders, which that uam compiles.
+benchdraw%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
+# Frame generation's own shaders (fg*, nvn_fg.c) too: frame generation is
+# built only with that uam (below), the uam limitlessNX's are built with.
+fg%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
 # Which uam that is ("o2n" or "stock") stays in the file uam-kind, written
-# only when it changes. The upscaler shaders and nvn_upscale.o (the one user
-# of O2N_UAM_PATCHED) depend on it: Ounce2NX's uam built after a first make
-# rebuilds them at the next make.
+# only when it changes. These shaders and nvn_upscale.o (the one user of
+# O2N_UAM_PATCHED) depend on it: Ounce2NX's uam built after a first make
+# rebuilds them at the next make. The shaders also depend on that uam itself:
+# built again (make shader-tools), it compiles them again.
 O2N_UAM_KIND := $(if $(wildcard $(O2N_UAM)),o2n,stock)
-ifneq ($(file < uam-kind),$(O2N_UAM_KIND))
-$(file > uam-kind,$(O2N_UAM_KIND))
+# (Not make's $(file): macOS's make 3.81 has none.)
+ifneq ($(shell cat uam-kind 2>/dev/null),$(O2N_UAM_KIND))
+$(shell echo $(O2N_UAM_KIND) > uam-kind)
 endif
 ifeq ($(O2N_UAM_KIND),stock)
 $(info Ounce2NX's uam is not built (make shader-tools): this runtime keeps its present upscalers off)
 endif
 UP_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*.glsl)))
 UP_DKSH += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*_fsh.glsl)))
-$(UP_DKSH) nvn_upscale.o: uam-kind
+O2N_GLSL := $(foreach p,fg benchfast benchdraw,$(wildcard $(TOPDIR)/../src/runtime/shaders/$(p)*.glsl))
+O2N_DKSH := $(UP_DKSH) $(patsubst %.glsl,%.dksh,$(notdir $(O2N_GLSL)))
+nvn_upscale.o: uam-kind
+$(O2N_DKSH): uam-kind $(wildcard $(O2N_UAM))
+# limitlessNX's frame generation (third_party/limitlessnx, unmodified) as
+# libo2nlfg.a, with the flags of limitlessNX's own build. Its own compute
+# shaders are compiled with Ounce2NX's uam, the uam limitlessNX is built and
+# tested with, and embedded by its own script; its network shaders are not
+# part of any build (the player's network pack, made from their own
+# Lossless.dll: docs/usage.md), and lfg/limitless_network_abi.h names the
+# pack version the library accepts. Without that uam the runtime is built
+# without frame generation (nvn_fg.c: O2N_FG_BUILT), as the present
+# upscalers are turned off.
+LFG_DIR      := $(TOPDIR)/../third_party/limitlessnx
+nvn_fg.o: CFLAGS += -I$(LFG_DIR)/include
+ifneq ($(and $(wildcard $(O2N_UAM)),$(wildcard $(LFG_DIR)/src/fg.cpp)),)
+LFG_GLSL     := $(wildcard $(LFG_DIR)/src/shaders/*.comp.glsl)
+LFG_DKSH     := $(patsubst $(LFG_DIR)/src/shaders/%.comp.glsl,lfg/dksh/%.dksh,$(LFG_GLSL))
+LFG_CXXFLAGS := -g -Wall -O2 -ffunction-sections -fdata-sections $(ARCH) -D__SWITCH__ \
+                -std=gnu++20 -fno-exceptions -fno-rtti -I$(LFG_DIR)/include -Ilfg \
+                $(foreach dir,$(LIBDIRS),-I$(dir)/include)
+lfg/dksh/%.dksh: $(LFG_DIR)/src/shaders/%.comp.glsl $(O2N_UAM)
+	@mkdir -p $(dir $@)
+	@$(O2N_UAM) -s comp -o $@ $<
+lfg/limitless_shader_blobs.cpp: $(LFG_DKSH) $(LFG_DIR)/tools/embed_shaders.py
+	@echo limitlessNX shaders: $(words $(LFG_DKSH))
+	@python3 -I $(LFG_DIR)/tools/embed_shaders.py --files $(LFG_DKSH) \
+	    --out-cpp $@ --out-hpp lfg/limitless_shader_blobs.hpp
+lfg/limitless_network_abi.h: $(LFG_DIR)/tools/lsfg_convert.py $(wildcard $(LFG_DIR)/tools/lsfg_convert/*.py)
+	@mkdir -p $(dir $@)
+	@python3 -I $(LFG_DIR)/tools/lsfg_convert/abi.py --header $@
+lfg/limitless_shader_blobs.hpp: lfg/limitless_shader_blobs.cpp
+	@:
+lfg/fg.o: $(LFG_DIR)/src/fg.cpp lfg/limitless_shader_blobs.hpp lfg/limitless_network_abi.h
+	@echo $(notdir $<)
+	@$(CXX) $(LFG_CXXFLAGS) -MMD -MP -c $< -o $@
+lfg/limitless_shader_blobs.o: lfg/limitless_shader_blobs.cpp
+	@$(CXX) $(LFG_CXXFLAGS) -c $< -o $@
+libo2nlfg.a: lfg/fg.o lfg/limitless_shader_blobs.o
+	@echo $(notdir $@)
+	@rm -f $@
+	@$(AR) rcs $@ $^
+$(OUTPUT).elf: libo2nlfg.a
+LIBS         := -lo2nlfg $(LIBS)
+nvn_fg.o: CFLAGS += -DO2N_FG_BUILT=1
+-include lfg/fg.d
+endif
+
 # A tone-mapped variant's source: the pass's, with O2N_TM defined after
 # its #version line. Kept in the build folder.
 .PRECIOUS: %tm_fsh.glsl

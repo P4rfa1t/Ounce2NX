@@ -1,6 +1,7 @@
 #include "o2n/ipc.h"
 
 #include "o2n/config.h"
+#include "o2n/dlc.h"
 #include "o2n/iface.h"
 #include "o2n/log.h"
 #include "o2n/spin.h"
@@ -206,15 +207,16 @@ typedef struct {
     uint32_t handle; /* 0 = free */
     char name[O2N_IPC_NAME_MAX];
     /* Domain token, 0 if the session is not a domain. A clone of a domain
-       session (CloneCurrentObject) shares its domain and object IDs: on
-       hardware the game cloned fsp-srv four times and used the root object
-       on the last clone (run 12). */
+       session (CloneCurrentObject) shares its domain and object IDs, so a
+       game may use the root object on any of the clones. */
     uint32_t domain;
     /* SESS_AUD: the game's "aud:u" session (and its clones), SESS_RO: its
        "ldr:ro" session (and clones). The runtime answers their CMIF
        commands (the aud:u bridge and ldr:ro, below). SESS_PL: its "pl:u"
        session (and clones), whose Switch 2 commands are answered here.
-       SESS_FS: its "fsp-srv" session, whose clones it shares (fs_clone). */
+       SESS_FS: its "fsp-srv" session, whose clones it shares (fs_clone).
+       SESS_AOC: its "aoc:u" session (and clones) while DLC is served
+       (aoc_command). */
     uint8_t kind;
     /* SESS_FS: game references to this session beyond the first, one per
        clone the runtime answered with the same handle. Closing one of them
@@ -222,16 +224,17 @@ typedef struct {
     uint16_t aliases;
 } Sess;
 
-enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS };
+enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_AOC };
 
 /* Domain objects whose interface is known: roots of known services, the
    objects known getters returned, and the runtime's local objects. Keyed by
    domain token; local objects (unique IDs) by ID alone. */
-#define OBJ_MAX 128
+#define OBJ_MAX 256
 typedef struct {
     uint32_t domain; /* 0 = free */
     uint32_t id;
     uint8_t iface;
+    uint8_t image; /* a local IStorage: the RomFS image it reads (O2nIpcCall.image) */
 } Obj;
 
 /* (interface, command) pairs whose local answer or classification was logged */
@@ -263,10 +266,38 @@ static uint8_t g_dump_req[64];
 static uint32_t g_gfx_notify; /* SetGraphicsScaleChangedNotificationEnabled */
 static const O2nIpcRomStorage *g_rom;
 static uint32_t g_rom_reads_logged;
+/* The DLC served (o2n_ipc_set_dlc), NULL while none is. Reads of each
+   DLC's image logged, and its 202 opens. */
+static const O2nDlcSet *g_dlc;
+static uint32_t g_dlc_reads_logged[O2N_DLC_MAX];
+static uint32_t g_dlc_opens_logged[O2N_DLC_MAX];
+#define DLC_LOGS 4u /* reads and opens logged per DLC */
 
 void o2n_ipc_set_rom_storage(const O2nIpcRomStorage *rs)
 {
     __atomic_store_n(&g_rom, rs, __ATOMIC_RELEASE);
+}
+
+/* A packed title (o2n_ipc_set_title_romfs). */
+static bool g_title_romfs;
+
+void o2n_ipc_set_title_romfs(bool on)
+{
+    __atomic_store_n(&g_title_romfs, on, __ATOMIC_RELEASE);
+}
+
+void o2n_ipc_set_dlc(const O2nDlcSet *s)
+{
+    for (uint32_t k = 0; k < O2N_DLC_MAX; k++) {
+        g_dlc_reads_logged[k] = 0;
+        g_dlc_opens_logged[k] = 0;
+    }
+    __atomic_store_n(&g_dlc, s && s->count ? s : NULL, __ATOMIC_RELEASE);
+}
+
+static const O2nDlcSet *dlc_served(void)
+{
+    return __atomic_load_n(&g_dlc, __ATOMIC_ACQUIRE);
 }
 
 static char g_lang[8];
@@ -282,8 +313,8 @@ void o2n_ipc_set_language(const char *code)
 }
 
 /* GetDesiredLanguage's reply: a LanguageCode, 8 bytes of text, NUL-padded.
-   The console's answer depends on its system language; game.ini's language
-   replaces it. */
+   The console's answer depends on its system language; the language setting
+   (the settings app's Language row, else game.ini's) replaces it. */
 static void desired_language(uint8_t *p)
 {
     char got[9];
@@ -301,7 +332,7 @@ static void desired_language(uint8_t *p)
     if (first) {
         if (g_lang[0]) {
             O2N_INFO("ipc: GetDesiredLanguage: the console answers \"%s\"; the game is told "
-                     "\"%s\" (game.ini language)",
+                     "\"%s\" (language)",
                      got, g_lang);
         } else {
             O2N_INFO("ipc: GetDesiredLanguage: the console answers \"%s\"", got);
@@ -482,6 +513,26 @@ static Obj *obj_find_locked(uint32_t domain, uint32_t id)
     return NULL;
 }
 
+/* A new ID for a local object. The count wraps after 0xFFFF IDs: one that
+   a live object still holds is passed over, so two objects never share an
+   ID (a game may keep its RomFS storage open while it opens and closes DLC
+   storages many times). */
+static uint32_t local_id_new(void)
+{
+    uint32_t id = 0;
+    for (uint32_t tries = 0; tries <= 0xFFFFu; tries++) {
+        uint32_t n = __atomic_add_fetch(&g_local_next, 1, __ATOMIC_RELAXED);
+        id = O2N_IPC_LOCAL_ID_BASE + (n & 0xFFFFu ? n & 0xFFFFu : 1);
+        o2n_spin_lock(&g_lock);
+        bool live = obj_find_locked(0, id) != NULL;
+        o2n_spin_unlock(&g_lock);
+        if (!live) {
+            break;
+        }
+    }
+    return id;
+}
+
 static Obj *obj_free_locked(void)
 {
     for (unsigned k = 0; k < OBJ_MAX; k++) {
@@ -492,8 +543,9 @@ static Obj *obj_free_locked(void)
     return NULL;
 }
 
-/* Records the interface of object id on the session's domain. */
-static void obj_set(uint32_t handle, uint32_t id, O2nIface iface)
+/* Records the interface of object id on the session's domain (and, for a
+   local IStorage, the image it reads). */
+static void obj_set_image(uint32_t handle, uint32_t id, O2nIface iface, uint8_t image)
 {
     if (!handle || iface == O2N_IF_NONE) {
         return;
@@ -508,6 +560,7 @@ static void obj_set(uint32_t handle, uint32_t id, O2nIface iface)
         o->domain = d;
         o->id = id;
         o->iface = (uint8_t)iface;
+        o->image = image;
     }
     o2n_spin_unlock(&g_lock);
     if (d && !o) {
@@ -516,11 +569,17 @@ static void obj_set(uint32_t handle, uint32_t id, O2nIface iface)
     }
 }
 
-static O2nIface obj_iface(uint32_t handle, uint32_t id)
+static void obj_set(uint32_t handle, uint32_t id, O2nIface iface)
+{
+    obj_set_image(handle, id, iface, 0);
+}
+
+static O2nIface obj_iface(uint32_t handle, uint32_t id, uint8_t *image)
 {
     o2n_spin_lock(&g_lock);
     Obj *o = obj_find_locked(domain_of_locked(handle), id);
     O2nIface k = o ? (O2nIface)o->iface : O2N_IF_NONE;
+    *image = o ? o->image : 0;
     o2n_spin_unlock(&g_lock);
     return k;
 }
@@ -612,8 +671,7 @@ static const Xlate k_xlate[] = {
     /* Switch 2 OpenApplicationProxy2 takes one more u32 (0) before the
        Switch 1 command 0's arguments (u64 reserved, pid, process handle):
        switchbrew, and the SDK's nn::am::InitializeApplicationInterfaces.
-       On hardware, Switch 1 command 0 accepted the longer argument block and
-       returned the proxy (run 7). */
+       Switch 1 command 0 accepts the longer argument block. */
     {O2N_IF_AM_SERVICE, 10, 0, "OpenApplicationProxy2"},
 };
 
@@ -630,14 +688,15 @@ typedef struct {
 static const Xarg k_xarg[] = {
     /* (Library applet IDs: applet_id_s1.) SetCpuBoostMode. The Switch 2
        SDK's nn::oe::SetCpuBoostMode(FastLoad) sends 2: its
-       nn::applet::SetCpuBoostMode accepts only 0 and 2. On
-       hardware, Switch 1 am rejected 2 with 128-506 and the SDK aborted on
-       it (run 10). Switch 1's FastLoad (boost the CPU) is 1, as libnx names
-       it (ApmCpuBoostMode_FastLoad); its 2 is a power-saving mode. */
+       nn::applet::SetCpuBoostMode accepts only 0 and 2. Switch 1 am rejects
+       2 with 128-506, and the SDK aborts on that. Switch 1's FastLoad (boost
+       the CPU) is 1, as libnx names it (ApmCpuBoostMode_FastLoad). Its 2 is
+       a power-saving mode. */
     {O2N_IF_AM_COMMON_STATE, 66, 0, 2, 1, "SetCpuBoostMode FastLoad"},
 };
 
 static uint32_t g_xarg_logged; /* bit per k_xarg entry */
+static void (*g_boost_hook)(bool on); /* o2n_ipc_set_boost_hook */
 
 /* The Switch 2 audio entry. The Switch 2 SDK opens every audio interface
    through one service, "aud:u" (nn::audio::CreateUserClientSessionByHipc),
@@ -653,11 +712,11 @@ static uint32_t g_xarg_logged; /* bit per k_xarg entry */
    The callers in the game's SDK show which command each uses. 0 to 2 are
    the roots of the Switch 1 services audin:u, audout:u and audren:u, which
    the runtime opens and hands out; the Switch 2 SDK then talks to them
-   directly. Eden's Switch 2 notes found 1 and 2 by trial on Switch 2 titles,
-   served by Switch 1 implementations. 3 has no Switch 1 service and is
-   answered with an error. The game's own aud:u handle is a real session
-   (sm is asked for audout:u in its place) that only ever carries control
-   requests; its CMIF commands are answered here. */
+   directly (Eden's Switch 2 notes serve 1 and 2 the same way). 3 has no
+   Switch 1 service and is answered with an error. The game's own aud:u
+   handle is a real session (sm is asked for audout:u in its place) that
+   only ever carries control requests; its CMIF commands are answered
+   here. */
 static const char *const k_aud_children[] = {"audin:u", "audout:u", "audren:u"};
 static uint32_t g_aud_logged; /* bit per command */
 
@@ -682,24 +741,25 @@ static void caps_save(O2nIpcCall *c, void *msg, size_t cap);
 /* Library applet IDs. The Switch 2 SDK asks for the Switch 1 library
    applets by new IDs: 0x01000000 plus the Switch 1 ID (libnx AppletId), and
    0x01020011 for the keyboard (nn::swkbd::ShowKeyboard; the modeless
-   keyboard asks for 0x01010011). Read in one title's SDK, each creator's
+   keyboard asks for 0x01010011). In the Switch 2 SDK, each creator's
    applet is the Switch 1 one of the same number: 0x0A parental
    authentication, 0x0B amiibo settings, 0x0C the controller applets, 0x0D
    data erase, 0x0E nn::err::ShowError, 0x10 the user selector, 0x12 the Mii
    editor, 0x13 the web page, 0x14 the shop, 0x15 the album, 0x17 the
    offline page, 0x18 the lobby page (Switch 1 login share, which libnx's
    lobby page uses too), 0x1A My Page. The user selector's modes 13 to 16
-   ask for 0x22, 0x50, 0x51 and 0x52, the IDs a 2025 Switch 1 SDK's selector
-   uses for those modes. Its other IDs go out unchanged: a Switch 1 SDK
+   ask for 0x22, 0x50, 0x51 and 0x52, the IDs a recent Switch 1 SDK's
+   selector uses for those modes. Its other IDs go out unchanged: a Switch 1 SDK
    creates something else for the same call (the share page 0x37 and the
    offline pages 0x32 and 0x33, which it opens as 0x18 and 0x17) or nothing
    at all (0x24, 0x25, 0x28, save data backup 0x01010025 and 0x01020025,
    the modeless keyboard 0x01010011, the chat applets 0x010X0065). The
-   reference HLE maps 0x01020011 and 0x0100000C (FromNx2AppletId). On hardware (firmware 23.5.0), am created
-   0x01020011, the applet then ended abnormally (GetResult 2128-0035) and the
-   SDK aborted; created as 0x11, the keyboard worked. That the other applets
-   accept the Switch 2 SDK's arguments is unverified (the error applet's
-   argument is the Switch 1 layout: a 0x20-byte header and result). */
+   reference HLE maps 0x01020011 and 0x0100000C (FromNx2AppletId). Switch 1
+   am creates 0x01020011, but the applet then ends abnormally (GetResult
+   2128-0035) and the SDK aborts. Created as 0x11, the keyboard works. The
+   other applets get the Switch 2 SDK's arguments unchanged (the error
+   applet's argument has the Switch 1 layout: a 0x20-byte header and
+   result). */
 static uint32_t applet_id_s1(uint32_t id)
 {
     if (id == 0x01020011u) {
@@ -790,7 +850,13 @@ int o2n_ipc_translate(O2nIpcCall *c, void *msg, size_t cap)
             continue;
         }
         uint8_t *arg = (uint8_t *)msg + (m.payload - (const uint8_t *)msg) + x->offset;
-        if (o2n_rd32(arg) != x->from) {
+        uint32_t v = o2n_rd32(arg);
+        if (x->iface == O2N_IF_AM_COMMON_STATE && x->cmd == 66 && g_boost_hook) {
+            /* SetCpuBoostMode: 0 off, 2 FastLoad (the Switch 2 SDK sends
+               no other value). */
+            g_boost_hook(v != 0);
+        }
+        if (v != x->from) {
             continue;
         }
         o2n_wr32(arg, x->to);
@@ -980,10 +1046,10 @@ void o2n_ipc_set_writable(bool (*fn)(uint64_t addr, uint64_t size))
    and a digit (nn::audio::common::GetCurrentRevision: 0x3f764552, "REv?"),
    and its own GetRevisionNumber and CheckValidRevision give "REv"+n and
    "REV"+n the same number n (1 to 15), so both gate the same features. A
-   Switch 1's audren:u knows only "REV"+n: on hardware (firmware 23.5.0)
-   GetWorkBufferSize with "REv?" returned 0xc0299 (audio, description 1537)
-   and the SDK aborted on it. The revision goes out in four words, each
-   rewritten here from "REv" to "REV" (only that form, the digit kept):
+   Switch 1's audren:u knows only "REV"+n: GetWorkBufferSize with "REv?"
+   returns 0xc0299 (audio, description 1537) and the SDK aborts on it. The
+   revision goes out in four words, each rewritten here from "REv" to "REV"
+   (only that form, the digit kept):
    - IAudioRendererManager (the audren:u root) commands 0, 1 and 3
      (OpenAudioRenderer, GetWorkBufferSize, OpenAudioRendererForManual-
      Execution) start with the 0x34-byte renderer parameter, its revision at
@@ -1037,14 +1103,12 @@ typedef struct {
    (KPageTableBase::LockForMapDeviceAddressSpace). Lazy memory the game has
    not touched is not mapped, so the attach fails and the pool stays
    unattached, with no error for the update. A game waiting for the pool's
-   state to read attached then sends updates forever (Fast Fusion: a 128 MiB
-   wave buffer, its sounds loaded at the start of it; seen on hardware).
-   So such a pool is mapped before the update goes out (with that, Fast
-   Fusion's pools attached at the first update, seen on hardware). Once attached, the
-   kernel marks it shared with a device, and reclaims leave it alone
-   (reclaim.c, plain). A reclaim that takes pages back before the service
-   maps them fails that one attach; the next update asks again and the pool
-   is mapped again. */
+   state to read attached then sends updates forever (for example a large
+   wave buffer with its sounds loaded only at its start). So such a pool is
+   mapped before the update goes out. Once attached, the kernel marks it
+   shared with a device, and reclaims leave it alone (reclaim.c, plain). A
+   reclaim that takes pages back before the service maps them fails that
+   one attach. The next update asks again and the pool is mapped again. */
 #define AUD_POOL_BYTES 0x20u
 #define AUD_POOL_REQUEST_ATTACH 4u
 #define AUD_POOL_LOGS 8u
@@ -1145,16 +1209,12 @@ static void aud_revision(O2nIpcCall *c, void *msg, size_t cap)
    Switch 2 SDK only, 1 for 1920x1080 (nn::album::GetImageWidth/Height); the
    Switch 2 default also sets the bytes at +0x30 and +0x31 to 1, which the
    Switch 1 default leaves 0 (their meaning is unknown). Every other field is
-   the same. A Switch 1 caps:su refused a Switch 2 1920x1080 save with 0x11ace
-   (seen on hardware, firmware 23.5.0; the request itself was not logged, so
-   the two bytes are as read in the SDK, and which difference the service
-   refuses is unknown). So the runtime sends the Switch 1
-   form: both bytes 0 and, for a 1920x1080 picture, a 1280x720 copy (each
-   output pixel the area average of the 1.5 x 1.5 input pixels it covers)
-   in runtime scratch memory, freed after the reply. The game's picture is
-   not changed. Confirmed on hardware: a 205 request as described (picture
-   0x7e9000 bytes, size 1, both bytes 1) saved after the conversion, as a
-   1280x720 picture. */
+   the same. A Switch 1 caps:su refuses a Switch 2 1920x1080 save with
+   0x11ace (which of the two differences it refuses is not known). So the
+   runtime sends the Switch 1 form: both bytes 0 and, for a 1920x1080
+   picture, a 1280x720 copy (each output pixel the area average of the
+   1.5 x 1.5 input pixels it covers) in runtime scratch memory, freed after
+   the reply. The game's picture is not changed. */
 #define CAPS_ATTR_SIZE 0x40u
 #define CAPS_S1_W 1280u
 #define CAPS_S1_H 720u
@@ -1355,12 +1415,12 @@ static bool applet_line(void)
      text grouping (8 x u32)      0x490      0x3d4
      cancel button disabled (u8)  0x48e      0x4b5
      trigger (u8)                 0x48f      0x4c3
-   On hardware the Switch 1 keyboard read the Switch 2 bytes in its own
-   places: the game had asked for UTF-8 (0x3aa = 1), the keyboard saw 0 at
-   0x3bd and returned UTF-16, and the game kept the first letter. Everything
-   in the table moves to its Switch 1 place, except the user dictionary, the
-   customized dictionary and the text check, which stay off: their Switch 2
-   formats (the entries, the check exchange) are not known. */
+   Unchanged, the Switch 1 keyboard reads the wrong bytes: a game that asks
+   for UTF-8 (0x3aa = 1) gets UTF-16 (0 at 0x3bd) and keeps only the first
+   letter. Everything in the table moves to its Switch 1 place, except the
+   user dictionary, the customized dictionary and the text check, which
+   stay off: their Switch 2 formats (the entries, the check exchange) are
+   not known. */
 bool o2n_ipc_kbd_config_fix(uint8_t *cfg, uint64_t size, O2nKbdFix *f)
 {
     if (size != O2N_KBD_GEN2_SIZE) {
@@ -1557,10 +1617,19 @@ static void (*g_focus_hook)(int focus);
 static uint32_t g_am_lines;
 static int g_focus = -1;
 static int g_op_mode = -1, g_perf_mode = -1;
+static int g_console_mode = O2N_CONSOLE_AUTO;
 
 int o2n_ipc_operation_mode(void)
 {
     return __atomic_load_n(&g_op_mode, __ATOMIC_RELAXED);
+}
+
+void o2n_ipc_set_console_mode(int mode)
+{
+    if (mode != O2N_CONSOLE_HANDHELD && mode != O2N_CONSOLE_DOCKED) {
+        mode = O2N_CONSOLE_AUTO;
+    }
+    __atomic_store_n(&g_console_mode, mode, __ATOMIC_RELAXED);
 }
 
 void o2n_ipc_set_clock(uint64_t (*ms)(void))
@@ -1571,6 +1640,11 @@ void o2n_ipc_set_clock(uint64_t (*ms)(void))
 void o2n_ipc_set_focus_hook(void (*fn)(int focus))
 {
     g_focus_hook = fn;
+}
+
+void o2n_ipc_set_boost_hook(void (*fn)(bool on))
+{
+    g_boost_hook = fn;
 }
 
 static const char *am_message_name(uint32_t m)
@@ -1596,6 +1670,64 @@ static const char *am_message_name(uint32_t m)
         return "recording saved";
     default:
         return "unknown";
+    }
+}
+
+/* console_mode handheld or docked: am's answers that tell the game the
+   console mode become that mode's, before the game reads them (and before
+   am_note records them): GetOperationMode (5, u8: 0 handheld, 1 docked),
+   GetPerformanceMode (6, u32: 0 normal, 1 boost) and
+   GetDefaultDisplayResolution (60, two s32: 1280x720 handheld, 1920x1080
+   docked). The messages that say the mode changed (30, 31) and the
+   resolution change event (61) still come: the game asks again and gets
+   the same answer. Each change of the console's own answer is logged. */
+static void am_force_mode(const O2nIpcCall *c, void *msg, size_t cap, const O2nIpcMsg *resp)
+{
+    int force = __atomic_load_n(&g_console_mode, __ATOMIC_RELAXED);
+    if (force == O2N_CONSOLE_AUTO || c->iface != O2N_IF_AM_COMMON_STATE || c->local ||
+        !c->req.cmif || c->req.control || resp->result || !resp->payload) {
+        return;
+    }
+    uint32_t cmd = c->req.cmd;
+    uint32_t need = cmd == 5 ? 1u : cmd == 6 ? 4u : cmd == 60 ? 8u : 0u;
+    const uint8_t *base = msg;
+    if (!need || resp->payload_size < need || resp->payload < base ||
+        resp->payload + need > base + cap) {
+        return;
+    }
+    uint8_t *p = (uint8_t *)msg + (resp->payload - base);
+    bool docked = force == O2N_CONSOLE_DOCKED;
+    char was[24], told[24];
+    int real;
+    const char *what;
+    if (cmd == 5) {
+        what = "GetOperationMode";
+        real = p[0];
+        o2n_snprintf(was, sizeof(was), "%d (%s)", real,
+                     real == 0 ? "handheld" : real == 1 ? "docked" : "unknown");
+        o2n_snprintf(told, sizeof(told), "%s", docked ? "1 (docked)" : "0 (handheld)");
+        p[0] = docked ? 1 : 0;
+    } else if (cmd == 6) {
+        what = "GetPerformanceMode";
+        real = (int)o2n_rd32(p);
+        o2n_snprintf(was, sizeof(was), "%d (%s)", real,
+                     real == 0 ? "normal" : real == 1 ? "boost" : "unknown");
+        o2n_snprintf(told, sizeof(told), "%s", docked ? "1 (boost)" : "0 (normal)");
+        o2n_wr32(p, docked ? 1u : 0u);
+    } else {
+        what = "GetDefaultDisplayResolution";
+        real = (int)o2n_rd32(p);
+        o2n_snprintf(was, sizeof(was), "%dx%d", real, (int)o2n_rd32(p + 4));
+        o2n_snprintf(told, sizeof(told), "%s", docked ? "1920x1080" : "1280x720");
+        o2n_wr32(p, docked ? 1920u : 1280u);
+        o2n_wr32(p + 4, docked ? 1080u : 720u);
+    }
+    static int last[3] = {-1, -1, -1};
+    int k = cmd == 5 ? 0 : cmd == 6 ? 1 : 2;
+    if (real != __atomic_exchange_n(&last[k], real, __ATOMIC_RELAXED) &&
+        __atomic_fetch_add(&g_am_lines, 1, __ATOMIC_RELAXED) < AM_LINES) {
+        O2N_INFO("am: %s: the console answers %s, the game is told %s (console_mode %s)", what,
+                 was, told, docked ? "docked" : "handheld");
     }
 }
 
@@ -1668,6 +1800,62 @@ static void applet_end(const O2nIpcCall *c, uint32_t result)
     }
 }
 
+/* --- am and fsp-srv: the game's save data sizes ------------------------------
+   GetSaveDataSize (26) and GetSaveDataSizeMax (28) answer two s64: the
+   account save and its journal, the max from the title's control data.
+   ExtendSaveData (25) takes a u8 save data type, padding, the user (16
+   bytes), then the two new sizes. A game that grows its save asks for these
+   and for the free space in the save (IFileSystem GetFreeSpaceSize, 11)
+   around its saves. A line for each size the console answers (when it
+   changes), each growth the game asks for and its result, and the first
+   free space answers. */
+static uint64_t g_save_sizes[2][2];
+static uint8_t g_save_seen[2];
+static uint32_t g_free_lines;
+
+static void save_begin(const O2nIpcCall *c)
+{
+    const uint8_t *p = c->req.payload;
+    if (c->iface == O2N_IF_AM_APP_FUNCS && c->req.cmd == 25 && p && c->req.payload_size >= 40) {
+        O2N_INFO("save data: the game grows its save (type %u) to %lu KiB, its journal to %lu "
+                 "KiB (ExtendSaveData)",
+                 p[0], (unsigned long)(o2n_rd64(p + 24) >> 10),
+                 (unsigned long)(o2n_rd64(p + 32) >> 10));
+    }
+}
+
+static void save_end(const O2nIpcCall *c, uint32_t result, const uint8_t *p, size_t n)
+{
+    uint32_t cmd = c->req.cmd;
+    if (c->iface == O2N_IF_AM_APP_FUNCS && cmd == 25) {
+        O2N_INFO("save data: ExtendSaveData answered 0x%x", result);
+    } else if (c->iface == O2N_IF_AM_APP_FUNCS && (cmd == 26 || cmd == 28) && result == 0 && p &&
+               n >= 16) {
+        int k = cmd == 28;
+        uint64_t size = o2n_rd64(p), journal = o2n_rd64(p + 8);
+        if (g_save_seen[k] && g_save_sizes[k][0] == size && g_save_sizes[k][1] == journal) {
+            return;
+        }
+        g_save_seen[k] = 1;
+        g_save_sizes[k][0] = size;
+        g_save_sizes[k][1] = journal;
+        if (k) {
+            O2N_INFO("save data: the console lets the save grow to %lu KiB, its journal to %lu "
+                     "KiB (GetSaveDataSizeMax)",
+                     (unsigned long)(size >> 10), (unsigned long)(journal >> 10));
+        } else {
+            O2N_INFO("save data: the save is %lu KiB, its journal %lu KiB (GetSaveDataSize)",
+                     (unsigned long)(size >> 10), (unsigned long)(journal >> 10));
+        }
+    } else if (c->iface == O2N_IF_FS_FILESYSTEM && cmd == 11 && result == 0 && p && n >= 8) {
+        uint32_t k = __atomic_add_fetch(&g_free_lines, 1, __ATOMIC_RELAXED);
+        if (k <= 32 || (k & 63) == 0) {
+            O2N_INFO("ipc %s.%u IFileSystem GetFreeSpaceSize: %lu KiB free (answer %u)", c->name,
+                     c->req.object_id, (unsigned long)(o2n_rd64(p) >> 10), k);
+        }
+    }
+}
+
 void o2n_ipc_begin(O2nIpcCall *c, uint32_t handle, const void *msg, size_t cap)
 {
     o2n_memset(c, 0, sizeof(*c));
@@ -1693,7 +1881,7 @@ void o2n_ipc_begin(O2nIpcCall *c, uint32_t handle, const void *msg, size_t cap)
     }
     /* Domain Close requests carry only the domain header (no CMIF header). */
     if (c->parsed && c->req.domain && !c->req.control) {
-        c->iface = obj_iface(handle, c->req.object_id);
+        c->iface = obj_iface(handle, c->req.object_id, &c->image);
     }
     /* One real getter exchange, raw, so a rejected local reply can be compared
        with what am sends: IApplicationProxy GetApplicationFunctions. */
@@ -1704,6 +1892,9 @@ void o2n_ipc_begin(O2nIpcCall *c, uint32_t handle, const void *msg, size_t cap)
     }
     if (c->parsed && c->req.domain && c->req.domain_cmd == 1) {
         applet_begin(c, msg, cap);
+        if (c->req.cmif && !c->req.control) {
+            save_begin(c);
+        }
     }
     c->req.payload = NULL;
 }
@@ -1777,9 +1968,9 @@ static bool write_plain_reply(void *msg, size_t cap, uint32_t result, const uint
 }
 
 /* sm GetServiceHandle(name) on the game's sm session, built in msg (the
-   game's request there has been read). TIPC, as sm speaks since 12.0.0 and
-   as the game's own requests went (run 17: "ipc sm: tipc 1"). Returns the
-   session in *out, or the kernel / sm result. */
+   game's request there has been read). TIPC, which sm speaks since 12.0.0
+   and the game's own requests use. Returns the session in *out, or the
+   kernel / sm result. */
 static uint32_t sm_get(const O2nIpcCall *c, void *msg, size_t cap, const char *name,
                        uint32_t *out)
 {
@@ -1853,9 +2044,9 @@ static bool aud_command(O2nIpcCall *c, void *msg, size_t cap)
    The Switch 2 SDK's pl:u proxy (nn::pl::sharedresource, the vtable that
    GetPlatformSharedResourceManager installs) keeps the Switch 1 commands 0
    to 6 and adds 2000, 2010, 2020 and 2100. A Switch 1 pl:u closes the
-   session on 2010 (on hardware, firmware 23.5.0: kernel 0xf601, and the SDK
-   aborted with 0x25a0b). The runtime answers the new ones from Switch 1
-   commands on the same session:
+   session on 2010 (kernel 0xf601, and the SDK then aborts with 0x25a0b).
+   The runtime answers the new ones from Switch 1 commands on the same
+   session:
      2000  (no arguments) -> copy handle: the font shared memory, u32 its
            size. nn::pl::GetBuiltInFontData maps it once, with that size.
            Switch 1 command 4 (GetSharedMemoryNativeHandle) gives the
@@ -1870,9 +2061,9 @@ static bool aud_command(O2nIpcCall *c, void *msg, size_t cap)
            (GetSharedMemoryAddressOffset) and 2 (GetSize) give the rest, for
            the same type number: types 0 to 5 are the Switch 1 shared font
            types in the same order (nxnative's notes, from a Switch 2 game's
-           font file table; unverified for every game). A type the Switch 1
-           service rejects gets its error. The flag argument is not used
-           and the flag bit is 0 (meaning unknown).
+           font file table). A type the Switch 1 service rejects gets its
+           error. The flag argument is not used and the flag bit is 0
+           (meaning unknown).
      2020  (A buffer: the font types, one byte each; u64 language code, u8
            flag) -> B buffer: one 12-byte entry (as 2010's) per font, u8
            loaded at 0, u32 entry count at 4 (GetBuiltInFontDataSet: at most
@@ -2105,6 +2296,198 @@ static bool pl_command(O2nIpcCall *c, void *msg, size_t cap)
     return true;
 }
 
+/* --- aoc:u while DLC is served (o2n_ipc_set_dlc) ---------------------------
+   The SDK's proxy keeps aoc:u a plain session. o2n_dlc_aoc (o2n/dlc.h)
+   names the commands answered here from the DLC served; the others go to
+   the service. Count and List add the DLC the console has installed for
+   the game: the runtime asks the service with ListAddOnContent on the
+   game's session first. */
+static uint32_t g_aoc_logged;     /* bit per answered command */
+static uint32_t g_aoc_err_logged; /* bit per command answered with an error */
+static uint32_t g_aoc_domain_logged;
+static uint32_t g_aoc_sys_logged; /* the console's list could not be read */
+
+/* Installed DLC asked for at most, and per request. */
+#define AOC_SYS_MAX 128u
+#define AOC_SYS_CHUNK 32u
+
+/* Switch 1 ListAddOnContent(u32 offset, u32 count, u64 pid placeholder),
+   the process ID in the special header, one B buffer of s32: count indices
+   from offset into out. Returns the result; *written is how many. */
+static uint32_t aoc_list_call(const O2nIpcCall *c, void *msg, size_t cap, uint32_t offset,
+                              int32_t *out, uint32_t count, uint32_t *written)
+{
+    *written = 0;
+    if (!c->send || cap < 0x50) {
+        return O2N_IPC_RC_UNKNOWN_COMMAND;
+    }
+    uint8_t *b = (uint8_t *)msg;
+    uint64_t a = (uint64_t)(uintptr_t)out, size = (uint64_t)count * 4;
+    o2n_memset(b, 0, 0x50);
+    o2n_wr32(b, 4 | (1u << 24));       /* Request, one B buffer */
+    o2n_wr32(b + 4, 12 | 0x80000000u); /* data words; a special header */
+    o2n_wr32(b + 8, 1);                /* send the process ID (at 12) */
+    o2n_wr32(b + 20, (uint32_t)size);
+    o2n_wr32(b + 24, (uint32_t)a);
+    o2n_wr32(b + 28, (uint32_t)(((a >> 36) & 0x3FFFFF) << 2) |
+                         (uint32_t)(((size >> 32) & 0xF) << 24) |
+                         (uint32_t)(((a >> 32) & 0xF) << 28));
+    o2n_wr32(b + 32, MAGIC_SFCI);
+    o2n_wr32(b + 40, 3);
+    o2n_wr32(b + 48, offset);
+    o2n_wr32(b + 52, count);
+    uint32_t rc = c->send(c->send_ctx, c->handle, msg, cap);
+    if (rc) {
+        return rc;
+    }
+    O2nIpcMsg r;
+    if (o2n_ipc_parse(msg, cap, O2N_IPC_RESPONSE_CMIF, &r) != 0 || !r.cmif) {
+        return O2N_IPC_RC_UNKNOWN_COMMAND;
+    }
+    if (r.result) {
+        return r.result;
+    }
+    if (!r.payload || r.payload_size < 4) {
+        return O2N_IPC_RC_UNKNOWN_COMMAND;
+    }
+    uint32_t n = o2n_rd32(r.payload);
+    *written = n < count ? n : count;
+    return 0;
+}
+
+/* The DLC the console has installed for the game, at most AOC_SYS_MAX
+   indices into sys; how many. A list that cannot be read is empty (logged
+   once): the game then sees the DLC served only. */
+static uint32_t aoc_installed(const O2nIpcCall *c, void *msg, size_t cap, int32_t *sys)
+{
+    uint32_t n = 0;
+    while (c->send && n < AOC_SYS_MAX) {
+        uint32_t want = AOC_SYS_MAX - n < AOC_SYS_CHUNK ? AOC_SYS_MAX - n : AOC_SYS_CHUNK;
+        uint32_t got = 0;
+        uint32_t rc = aoc_list_call(c, msg, cap, n, sys + n, want, &got);
+        if (rc) {
+            if (!__atomic_exchange_n(&g_aoc_sys_logged, 1, __ATOMIC_RELAXED)) {
+                O2N_ERR("ipc %s: the console's list of installed DLC could not be read "
+                        "(0x%x); the game sees the DLC served only",
+                        c->name, rc);
+            }
+            return 0;
+        }
+        n += got;
+        if (got < want) {
+            break;
+        }
+    }
+    return n;
+}
+
+static uint32_t aoc_bit(uint32_t cmd)
+{
+    return cmd < 31 ? 1u << cmd : 1u << 31;
+}
+
+static const char *aoc_name(uint32_t cmd)
+{
+    switch (cmd) {
+    case 2:
+        return "CountAddOnContent";
+    case 3:
+        return "ListAddOnContent";
+    case 5:
+        return "GetAddOnContentBaseId";
+    case 7:
+        return "PrepareAddOnContent";
+    case 11:
+        return "NotifyMountAddOnContent";
+    case 12:
+        return "NotifyUnmountAddOnContent";
+    case 50:
+        return "CheckAddOnContentMountStatus";
+    default:
+        return "?";
+    }
+}
+
+static bool aoc_command(O2nIpcCall *c, void *msg, size_t cap)
+{
+    const O2nDlcSet *s = dlc_served();
+    O2nIpcMsg m;
+    if (!s || o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &m) != 0 || !m.cmif) {
+        return false;
+    }
+    uint32_t cmd = c->req.cmd;
+    O2nAocReq r;
+    if (o2n_dlc_aoc(s, cmd, m.payload, m.payload ? m.payload_size : 0, &r) == O2N_AOC_FORWARD) {
+        return false;
+    }
+    uint8_t out[8];
+    uint32_t out_size = 0, result = 0;
+    uint32_t h0 = o2n_rd32(msg), h1 = o2n_rd32((const uint8_t *)msg + 4); /* for the error line */
+    char what[96];
+    what[0] = 0;
+    /* The game's B buffer, read before the service is asked on msg. */
+    uint64_t ba = 0, bs = 0;
+    bool have_b = r.answer == O2N_AOC_LIST && ab_desc(msg, cap, 1, 0, &ba, &bs);
+    int32_t sys[AOC_SYS_MAX];
+    uint32_t nsys = r.answer == O2N_AOC_COUNT || (r.answer == O2N_AOC_LIST && have_b)
+                        ? aoc_installed(c, msg, cap, sys)
+                        : 0;
+    if (r.answer == O2N_AOC_COUNT) {
+        uint32_t n = o2n_dlc_count(s, sys, nsys);
+        o2n_wr32(out, n);
+        out_size = 4;
+        o2n_snprintf(what, sizeof(what), "%u (%u served, %u installed on the console)", n,
+                     s->count, nsys);
+    } else if (r.answer == O2N_AOC_BASE) {
+        o2n_wr64(out, s->base);
+        out_size = 8;
+        o2n_snprintf(what, sizeof(what), "%016lx", (unsigned long)s->base);
+    } else if (r.answer == O2N_AOC_LIST) {
+        /* The indices go straight into the game's B buffer; at most every
+           served and installed one fits. */
+        bool ok = have_b;
+        uint64_t most = (uint64_t)O2N_DLC_MAX + AOC_SYS_MAX;
+        uint32_t room = !ok ? 0 : bs / 4 < most ? (uint32_t)(bs / 4) : (uint32_t)most;
+        uint32_t want = r.count < room ? r.count : room;
+        ok = ok && (!want || (g_writable && g_writable(ba, (uint64_t)want * 4)));
+        if (!ok) {
+            result = O2N_IPC_RC_UNKNOWN_COMMAND;
+        } else {
+            uint32_t n =
+                o2n_dlc_list(s, sys, nsys, r.offset, want, (uint8_t *)(uintptr_t)ba, want);
+            o2n_wr32(out, n);
+            out_size = 4;
+            o2n_snprintf(what, sizeof(what),
+                         "%u written from offset %u (%u asked, room for %u; %u installed on "
+                         "the console)",
+                         n, r.offset, r.count, room, nsys);
+        }
+    } else if (cmd == 7) {
+        o2n_snprintf(what, sizeof(what), "index %d served", (int)r.index);
+    } else if (cmd == 11 || cmd == 12) {
+        o2n_snprintf(what, sizeof(what), "%016lx served", (unsigned long)r.data_id);
+    } else {
+        o2n_snprintf(what, sizeof(what), "done");
+    }
+    if (!write_plain_reply(msg, cap, result, result ? NULL : out, result ? 0 : out_size, NULL,
+                           0)) {
+        return false;
+    }
+    uint32_t bit = aoc_bit(cmd);
+    if (result) {
+        if (!(__atomic_fetch_or(&g_aoc_err_logged, bit, __ATOMIC_RELAXED) & bit)) {
+            O2N_ERR("ipc %s command %u %s: its B buffer is missing or not writable (header "
+                    "0x%08x 0x%08x); answered with 0x%x",
+                    c->name, cmd, aoc_name(cmd), h0, h1, result);
+        }
+    } else if (!(__atomic_fetch_or(&g_aoc_logged, bit, __ATOMIC_RELAXED) & bit)) {
+        O2N_INFO("ipc %s command %u %s: answered by the runtime from the DLC served: %s", c->name,
+                 cmd, aoc_name(cmd), what);
+    }
+    c->local = true;
+    return true;
+}
+
 /* --- ldr:ro (o2n_ipc_set_ro) ---------------------------------------------
    The SDK's proxy (nn::ro) sends plain CMIF requests, each with the process
    ID (the kernel's special header) and a placeholder for it as the first
@@ -2205,13 +2588,20 @@ static bool ro_command(O2nIpcCall *c, void *msg, size_t cap)
     return true;
 }
 
-/* IStorage of the RomFS. Reads go to the image's read function, which may
-   use the thread's message buffer: everything needed from the request is
-   copied out first. */
+/* IStorage of a RomFS: the game's own (image 0) or a DLC's (image 1 +
+   slot). Reads go to the image's read function, which may use the thread's
+   message buffer: everything needed from the request is copied out first. */
 static bool rom_storage_command(const O2nIpcCall *c, uint32_t cmd, const O2nIpcMsg *m,
                                 uint8_t *out, uint32_t *out_size, uint32_t *result)
 {
-    const O2nIpcRomStorage *rs = __atomic_load_n(&g_rom, __ATOMIC_ACQUIRE);
+    const O2nIpcRomStorage *rs = NULL;
+    const O2nDlcSet *dlc = c->image ? dlc_served() : NULL;
+    uint32_t slot = c->image ? c->image - 1u : 0;
+    if (!c->image) {
+        rs = __atomic_load_n(&g_rom, __ATOMIC_ACQUIRE);
+    } else if (dlc && slot < dlc->count) {
+        rs = (const O2nIpcRomStorage *)dlc->items[slot].data;
+    }
     if (!rs) {
         return false;
     }
@@ -2240,13 +2630,22 @@ static bool rom_storage_command(const O2nIpcCall *c, uint32_t cmd, const O2nIpcM
     } else if (off > rs->size || size > rs->size - off) {
         *result = O2N_FS_RC_OUT_OF_RANGE;
     } else {
-        *result = size ? rs->read(off, addr, size) : 0;
+        *result = size ? rs->read(rs->ctx, off, addr, size) : 0;
     }
-    if (__atomic_fetch_add(&g_rom_reads_logged, 1, __ATOMIC_RELAXED) < 16 || *result) {
-        O2N_INFO("ipc %s.%u IStorage (RomFS) Read(0x%lx, 0x%lx) into 0x%lx (buffer 0x%lx, "
-                 "mode %u) -> 0x%x",
-                 c->name, c->req.object_id, (unsigned long)off, (unsigned long)size,
-                 (unsigned long)addr, (unsigned long)cap, m->recv_mode, *result);
+    if (!c->image) {
+        if (__atomic_fetch_add(&g_rom_reads_logged, 1, __ATOMIC_RELAXED) < 16 || *result) {
+            O2N_INFO("ipc %s.%u IStorage (RomFS) Read(0x%lx, 0x%lx) into 0x%lx (buffer 0x%lx, "
+                     "mode %u) -> 0x%x",
+                     c->name, c->req.object_id, (unsigned long)off, (unsigned long)size,
+                     (unsigned long)addr, (unsigned long)cap, m->recv_mode, *result);
+        }
+    } else if (__atomic_fetch_add(&g_dlc_reads_logged[slot], 1, __ATOMIC_RELAXED) < DLC_LOGS ||
+               *result) {
+        O2N_INFO("ipc %s.%u IStorage (DLC %016lx RomFS) Read(0x%lx, 0x%lx) into 0x%lx (buffer "
+                 "0x%lx) -> 0x%x",
+                 c->name, c->req.object_id, (unsigned long)dlc->items[slot].id,
+                 (unsigned long)off, (unsigned long)size, (unsigned long)addr,
+                 (unsigned long)cap, *result);
     }
     return true;
 }
@@ -2296,21 +2695,151 @@ static bool local_command(const O2nIpcCall *c, uint32_t cmd, const void *msg, si
     return false;
 }
 
+/* --- fsp-srv: an IFile Read into a buffer far larger than its file ---------
+   IFile Read (0): u32 option, u32 padding, s64 offset, s64 size and one B
+   buffer of size bytes; the reply's s64 is the bytes read, up to the end of
+   the file. The kernel maps the whole buffer for the service, so with lazy
+   memory the gate maps all of it first, also where the service writes
+   nothing. A game may read a small file into a fixed buffer of hundreds of
+   MiB (Pokopia reads a save file into 220 MiB): with the game's memory
+   nearly full, that map fails, the kernel refuses the request and the SDK
+   aborts. Only a request laid out as the SDK sends it is cut: a domain
+   request with that one buffer, no special header and 40 bytes of CMIF data
+   (header and arguments). Any other read of more than 16 MiB on an IFile is
+   left as it is, with a log line that says why. */
+#define FILE_READ_DATA 40u
+#define CLIP_MSG_MAX 0x100u
+
+static uint32_t g_clip_count, g_clip_kept;
+
+static bool clip_kept(uint32_t handle, uint32_t obj, uint64_t size, const char *why,
+                      uint32_t value)
+{
+    uint32_t n = __atomic_add_fetch(&g_clip_kept, 1, __ATOMIC_RELAXED);
+    if (n <= 8 || (n & 255) == 0) {
+        char name[O2N_IPC_NAME_MAX];
+        o2n_ipc_handle_name(handle, name, sizeof(name));
+        O2N_INFO("ipc %s.%u IFile Read into a buffer of %lu KiB not cut: %s (0x%x; %u such "
+                 "reads so far)",
+                 name, obj, (unsigned long)(size >> 10), why, value, n);
+    }
+    return false;
+}
+
+bool o2n_ipc_clip_file_read(uint32_t handle, void *msg, size_t cap, O2nIpcSendFn send,
+                            void *send_ctx)
+{
+    uint8_t *b = (uint8_t *)msg;
+    if (!send || cap < 0x50) {
+        return false;
+    }
+    uint32_t h0 = o2n_rd32(b), h1 = o2n_rd32(b + 4);
+    /* A Request (4; the Switch 2 SDK sends RequestWithContext, 6) with a B
+       buffer. */
+    uint32_t type = h0 & 0xFFFF;
+    if ((type != 4 && type != 6) || !((h0 >> 24) & 15)) {
+        return false;
+    }
+    O2nIpcMsg m;
+    uint8_t image = 0;
+    if (o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &m) != 0 || !m.cmif || !m.domain ||
+        m.control || m.domain_cmd != 1 || m.cmd != 0 || m.num_recv < 1 ||
+        m.recv_size <= O2N_IPC_CLIP_READ_MIN ||
+        obj_iface(handle, m.object_id, &image) != O2N_IF_FS_FILE) {
+        return false;
+    }
+    uint32_t obj = m.object_id;
+    uint64_t buf = m.recv_size;
+    /* One B buffer and no other descriptor, special header or receive list:
+       the B descriptor sits right after the header. */
+    if ((h0 >> 16) != (1u << 8)) {
+        return clip_kept(handle, obj, buf, "other buffers too", h0 >> 16);
+    }
+    if ((h1 >> 31) || ((h1 >> 10) & 15)) {
+        return clip_kept(handle, obj, buf, "a special header or receive list", h1);
+    }
+    if (m.num_in_objects || !m.payload || m.payload < b + 32 || m.payload_size < 24) {
+        return clip_kept(handle, obj, buf, "objects in the request or arguments too short",
+                         (uint32_t)m.payload_size);
+    }
+    const uint8_t *dom = m.payload - 32; /* the domain header, then the CMIF header */
+    uint32_t data = (uint32_t)dom[2] | ((uint32_t)dom[3] << 8);
+    if (data != FILE_READ_DATA) {
+        return clip_kept(handle, obj, buf, "CMIF data of another size", data);
+    }
+    size_t args = (size_t)(m.payload - b);
+    int64_t offset = (int64_t)o2n_rd64(b + args + 8);
+    uint64_t size = o2n_rd64(b + args + 16);
+    size_t len = 8 + 12 + 4 * (size_t)(h1 & 0x3FF);
+    if (offset < 0 || size != buf) {
+        return clip_kept(handle, obj, buf, "a negative offset or a size not the buffer's",
+                         (uint32_t)(size >> 10));
+    }
+    if (len > cap || len > CLIP_MSG_MAX) {
+        return clip_kept(handle, obj, buf, "a longer message", (uint32_t)len);
+    }
+    uint8_t keep[CLIP_MSG_MAX];
+    o2n_memcpy(keep, b, len);
+
+    /* GetSize (4) on the same object, then the game's request back. */
+    o2n_memset(b, 0, 0x50);
+    o2n_wr32(b, 4);
+    o2n_wr32(b + 4, 16);
+    b[16] = 1;  /* SendMessage */
+    b[18] = 16; /* data size: the CMIF header, no arguments */
+    o2n_wr32(b + 20, obj);
+    o2n_wr32(b + 32, MAGIC_SFCI);
+    o2n_wr32(b + 40, 4);
+    uint32_t rc = send(send_ctx, handle, msg, cap);
+    O2nIpcMsg r;
+    bool ok = rc == 0 && o2n_ipc_parse(msg, cap, O2N_IPC_RESPONSE_CMIF, &r) == 0 && r.cmif &&
+              r.domain && r.payload && r.payload_size >= 8;
+    uint32_t got = rc ? rc : ok ? r.result : 0;
+    ok = ok && r.result == 0;
+    int64_t file = ok ? (int64_t)o2n_rd64(r.payload) : -1;
+    o2n_memcpy(b, keep, len);
+    if (!ok || file < 0) {
+        return clip_kept(handle, obj, buf, "GetSize failed (kernel or result code)", got);
+    }
+    if (offset >= file || (uint64_t)(file - offset) >= size) {
+        return clip_kept(handle, obj, buf, "the file fills the buffer, or the read starts at "
+                         "its end (KiB in the file)", (uint32_t)((uint64_t)file >> 10));
+    }
+
+    /* The B descriptor right after the header: size bits 0-31 in its first
+       word, bits 32-35 in bits 24-27 of its third. */
+    uint64_t cut = (uint64_t)(file - offset);
+    uint32_t w2 = o2n_rd32(b + 16);
+    o2n_wr32(b + 8, (uint32_t)cut);
+    o2n_wr32(b + 16, (w2 & ~(0xFu << 24)) | (uint32_t)(((cut >> 32) & 0xF) << 24));
+    o2n_wr64(b + args + 16, cut);
+    uint32_t n = __atomic_add_fetch(&g_clip_count, 1, __ATOMIC_RELAXED);
+    if (n <= 8 || (n & 255) == 0) {
+        char name[O2N_IPC_NAME_MAX];
+        o2n_ipc_handle_name(handle, name, sizeof(name));
+        O2N_INFO("ipc %s.%u IFile Read at 0x%lx: buffer of %lu KiB cut to the %lu bytes the "
+                 "file holds from there (%u reads cut so far)",
+                 name, obj, (unsigned long)offset, (unsigned long)(size >> 10),
+                 (unsigned long)cut, n);
+    }
+    return true;
+}
+
 /* --- fsp-srv: the game's clones share its one session ------------------------
    Atmosphère's ams.mitm takes at most 61 fsp-srv sessions at once for every
    program it intercepts (all but the system modules: homebrew sysmodules,
-   the HOME menu, applets, games). On hardware the Switch 2 SDK cloned its
-   fsp-srv session 4 times (5 sessions); with the launcher's own, the game's
-   process held 8, the HOME menu's album could no longer start hbmenu over
-   it, and the console froze (ams.mitm aborts when it cannot take a session,
-   and sm then waits on it for ever). A probe without a game found 5 free.
-   So CloneCurrentObject (control 2) and CloneCurrentObjectEx (control 4)
-   on the game's fsp-srv session are answered here with the same handle:
-   the clones share the session's domain anyway, and the kernel queues
-   requests from several threads on one session. The game's RomFS does not
-   go through these sessions (the runtime serves fsp-srv 200). A close of a
-   shared session, the close request and the CloseHandle that follows,
-   drops one reference; the last one closes it for real. */
+   the HOME menu, applets, games). The Switch 2 SDK clones its fsp-srv
+   session 4 times (5 sessions). With the launcher's own, the game's
+   process holds 8, too many for the HOME menu's album to start hbmenu over
+   it: ams.mitm aborts when it cannot take a session, sm then waits on it
+   for ever, and the console freezes. So CloneCurrentObject (control 2) and
+   CloneCurrentObjectEx (control 4) on the game's fsp-srv session are
+   answered here with the same handle: the clones share the session's
+   domain anyway, and the kernel queues requests from several threads on
+   one session. The game's RomFS does not go through these sessions (the
+   runtime serves fsp-srv 200). A close of a shared session (the close
+   request and the CloseHandle that follows) drops one reference. The last
+   one closes it for real. */
 static bool fs_clone(O2nIpcCall *c, void *msg, size_t cap)
 {
     uint32_t h = c->handle, refs = 0;
@@ -2424,6 +2953,29 @@ void o2n_ipc_fs_stats(uint64_t *sent, uint64_t *waited, uint32_t *longest_us)
     *longest_us = __atomic_exchange_n(&g_fs_wait_max_us, 0, __ATOMIC_RELAXED);
 }
 
+/* With a packed title, whether IFileSystemProxy command cmd opens the
+   title's own data (o2n_ipc_set_title_romfs; the numbers are libnx's:
+   2 OpenDataFileSystemByCurrentProcess, 200 OpenDataStorageByCurrentProcess,
+   210 OpenDataStorageByCurrentProcessForBatchRead, 212
+   OpenDataStorageWithProgramIndexForBatchRead; a packed title is one
+   program) and is answered as for a title without a RomFS instead. 200 is
+   not while the runtime serves an image for it. Logs once per command. */
+static bool title_data_refused(const O2nIpcCall *c, uint32_t cmd)
+{
+    if (!__atomic_load_n(&g_title_romfs, __ATOMIC_ACQUIRE) ||
+        (cmd != 2 && cmd != 200 && cmd != 210 && cmd != 212) ||
+        (cmd == 200 && __atomic_load_n(&g_rom, __ATOMIC_ACQUIRE) != NULL)) {
+        return false;
+    }
+    if (first_seen(O2N_IF_FS_PROXY, cmd, 11)) {
+        O2N_INFO("ipc %s IFileSystemProxy command %u: the title's own RomFS holds the game's "
+                 "files (a packed title); not sent, answered with 0x%x as for a title without a "
+                 "RomFS",
+                 c->name, cmd, O2N_FS_RC_PARTITION_NOT_FOUND);
+    }
+    return true;
+}
+
 bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, uint32_t *n_close)
 {
     *n_close = 0;
@@ -2439,11 +2991,40 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     if (kind == SESS_FS && c->req.control && (c->req.cmd == 2 || c->req.cmd == 4)) {
         return fs_clone(c, msg, cap);
     }
+    /* A packed title's own data on fsp-srv before it is a domain (the domain
+       form is below): never sent. */
+    if (kind == SESS_FS && !c->req.control && !c->req.domain &&
+        title_data_refused(c, c->req.cmd)) {
+        if (!write_plain_reply(msg, cap, O2N_FS_RC_PARTITION_NOT_FOUND, NULL, 0, NULL, 0)) {
+            return false;
+        }
+        for (uint32_t k = c->req.num_copy; k < c->req.num_copy + c->req.num_move &&
+                                           k < O2N_IPC_MAX_HANDLES;
+             k++) {
+            close_out[(*n_close)++] = c->req.handles[k];
+        }
+        c->local = true;
+        return true;
+    }
     if (kind == SESS_RO && !c->req.control && !c->req.domain) {
         return ro_command(c, msg, cap);
     }
     if (kind == SESS_PL && !c->req.control && !c->req.domain && c->req.cmd >= 2000) {
         return pl_command(c, msg, cap);
+    }
+    if (kind == SESS_AOC) {
+        if (c->req.domain || (c->req.control && c->req.cmd == 0)) {
+            if (!__atomic_exchange_n(&g_aoc_domain_logged, 1, __ATOMIC_RELAXED)) {
+                O2N_ERR("ipc %s: a domain request on the game's aoc:u session, which the runtime "
+                        "answers on a plain session only (the SDK's proxy is plain); it goes to "
+                        "the service, which does not know the DLC served",
+                        c->name);
+            }
+            return false;
+        }
+        if (!c->req.control) {
+            return aoc_command(c, msg, cap);
+        }
     }
     if (kind == SESS_AUD) {
         if (c->req.control) {
@@ -2469,6 +3050,8 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     uint32_t cmd = c->sent_as >= 0 ? (uint32_t)c->sent_as : c->req.cmd;
     uint32_t result = O2N_IPC_RC_UNKNOWN_COMMAND;
     uint32_t out_obj = 0;
+    O2nIface out_iface = O2N_IF_NONE; /* NONE: the command's child interface */
+    uint8_t out_image = 0;
     uint8_t out_data[16];
     uint32_t out_size = 0;
 
@@ -2504,6 +3087,37 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
                          c->name, id, o2n_iface_name(iface), cmd, result);
             }
         } else {
+            /* fsp-srv 202 OpenDataStorageByDataId for a DLC served: a local
+               IStorage of its image. Any other data ID goes on as before. */
+            const O2nDlcSet *dlc = iface == O2N_IF_FS_PROXY && cmd == 202 ? dlc_served() : NULL;
+            O2nIpcMsg m;
+            uint64_t data_id = 0;
+            uint8_t storage = 0;
+            int slot = dlc && o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &m) == 0 && m.payload
+                           ? o2n_dlc_data_storage(dlc, m.payload, m.payload_size, &data_id,
+                                                  &storage)
+                           : -1;
+            if (slot >= 0) {
+                out_obj = local_id_new();
+                out_iface = O2N_IF_FS_ROM_STORAGE;
+                out_image = (uint8_t)(slot + 1);
+                result = 0;
+                if (__atomic_fetch_add(&g_dlc_opens_logged[slot], 1, __ATOMIC_RELAXED) <
+                    DLC_LOGS) {
+                    O2N_INFO("ipc %s.%u %s command 202 OpenDataStorageByDataId(storage %u, "
+                             "%016lx): answered by the runtime, local IStorage object 0x%x of "
+                             "the DLC's RomFS",
+                             c->name, id, o2n_iface_name(iface), storage, (unsigned long)data_id,
+                             out_obj);
+                }
+                goto reply;
+            }
+            /* A packed title's own data is the game's files, not the game's
+               RomFS: never sent (o2n_ipc_set_title_romfs). */
+            if (iface == O2N_IF_FS_PROXY && title_data_refused(c, cmd)) {
+                result = O2N_FS_RC_PARTITION_NOT_FOUND;
+                goto reply;
+            }
             O2nCmdClass cls = o2n_iface_classify(iface, cmd);
             if (iface == O2N_IF_NONE || cls == O2N_CMD_SWITCH1) {
                 return false;
@@ -2520,8 +3134,7 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
                     }
                     return false;
                 }
-                uint32_t n = __atomic_add_fetch(&g_local_next, 1, __ATOMIC_RELAXED);
-                out_obj = O2N_IPC_LOCAL_ID_BASE + (n & 0xFFFFu ? n & 0xFFFFu : 1);
+                out_obj = local_id_new();
                 result = 0;
                 O2N_INFO("ipc %s.%u %s command %u: answered by the runtime, local %s object 0x%x",
                          c->name, id, o2n_iface_name(iface), cmd, o2n_iface_name(child), out_obj);
@@ -2537,8 +3150,7 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
             }
             O2nIface child = o2n_iface_child(iface, cmd);
             if (child != O2N_IF_NONE && o2n_iface_local(child)) {
-                uint32_t n = __atomic_add_fetch(&g_local_next, 1, __ATOMIC_RELAXED);
-                out_obj = O2N_IPC_LOCAL_ID_BASE + (n & 0xFFFFu ? n & 0xFFFFu : 1);
+                out_obj = local_id_new();
                 result = 0;
                 O2N_INFO("ipc %s.%u %s command %u (Switch 2 only): local %s object 0x%x", c->name,
                          id, o2n_iface_name(iface), cmd, o2n_iface_name(child), out_obj);
@@ -2554,7 +3166,9 @@ reply:
         return false;
     }
     if (out_obj) {
-        obj_set(c->handle, out_obj, o2n_iface_child(c->iface, cmd));
+        obj_set_image(c->handle, out_obj,
+                      out_iface != O2N_IF_NONE ? out_iface : o2n_iface_child(c->iface, cmd),
+                      out_image);
     }
     /* A real send moves these handles to the service; here they are closed. */
     for (uint32_t k = c->req.num_copy; k < c->req.num_copy + c->req.num_move &&
@@ -2636,8 +3250,14 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
         O2nIface child = o2n_iface_child(c->iface, cmd);
         /* A real object never gets a local interface: the service answered
            a call the runtime could have answered (fsp-srv 200 without a
-           RomFS), so its object is the service's. */
-        if (!o2n_iface_local(child)) {
+           RomFS), so its object is the service's. fs getters return the
+           object and nothing else: one of no known interface (an IDirectory)
+           may take the ID of an IFile whose close was not seen, which then
+           loses its interface. */
+        bool fs_parent = c->iface == O2N_IF_FS_PROXY || c->iface == O2N_IF_FS_FILESYSTEM;
+        if (child == O2N_IF_NONE && fs_parent) {
+            obj_del(c->handle, o2n_rd32(resp.payload));
+        } else if (child != O2N_IF_NONE && !o2n_iface_local(child)) {
             obj_set(c->handle, o2n_rd32(resp.payload), child);
         }
     }
@@ -2648,6 +3268,12 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
         c->req.cmd == 21 && resp.payload && resp.payload_size >= 8 &&
         resp.payload >= (const uint8_t *)msg && resp.payload + 8 <= (const uint8_t *)msg + cap) {
         desired_language((uint8_t *)msg + (resp.payload - (const uint8_t *)msg));
+    }
+    if (have_resp && !c->local &&
+        (c->iface == O2N_IF_AM_APP_FUNCS || c->iface == O2N_IF_FS_FILESYSTEM)) {
+        bool inside = resp.payload && resp.payload >= (const uint8_t *)msg &&
+                      resp.payload + resp.payload_size <= (const uint8_t *)msg + cap;
+        save_end(c, result, inside ? resp.payload : NULL, inside ? resp.payload_size : 0);
     }
     if (c->dump) {
         dump_words("request", g_dump_req);
@@ -2669,6 +3295,8 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
                 sess_set_kind(h, SESS_PL);
             } else if (o2n_strcmp(c->sm_name, "fsp-srv") == 0) {
                 sess_set_kind(h, SESS_FS);
+            } else if (o2n_strcmp(c->sm_name, "aoc:u") == 0 && dlc_served()) {
+                sess_set_kind(h, SESS_AOC);
             }
         } else if (!resp.domain) {
             char sub[O2N_IPC_NAME_MAX];
@@ -2686,6 +3314,9 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
 
     if (kernel_rc == 0 && !closed) {
         applet_end(c, result);
+        if (have_resp) {
+            am_force_mode(c, msg, cap, &resp);
+        }
         am_note(c, have_resp ? &resp : NULL);
     }
     if (trace_mode == O2N_TRACE_OFF) {

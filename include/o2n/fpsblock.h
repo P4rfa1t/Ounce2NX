@@ -7,7 +7,13 @@
  * O2N_FPS_MAGIC. Its own frame hook never fires in an Ounce2NX title: at
  * process start only the runtime is mapped, not the game's modules, so the
  * core finds no graphics functions to hook. The runtime finds the block
- * instead (saltynx.c) and updates it at every present, as NX-FPS does.
+ * instead (saltynx.c) and updates it as NX-FPS does, with one difference:
+ * the frame rate counts every picture sent to the screen, so with frame
+ * generation the frames limitlessNX makes count too (the rate the player
+ * sees, such as 30 or 60 for a game at 20); the status overlay's stall
+ * banner, drawn over the last picture while the game sends none, does not
+ * count. The resolution tables stay the game's: one pair for each of its
+ * presents.
  *
  * The block is packed and little endian. Only the fields NX-FPS's frame code
  * writes are written here; SaltyNX and the overlays own the rest.
@@ -34,14 +40,14 @@
 
 /* Byte offsets in the block. */
 #define O2N_FPS_OFF_MAGIC 0u   /* u32 */
-#define O2N_FPS_OFF_FPS 4u     /* u8: presents in the last whole second */
-#define O2N_FPS_OFF_AVG 5u     /* f32: presents per second, moving average */
-#define O2N_FPS_OFF_ACTIVE 9u  /* u8: set at every present; overlays clear it to probe */
+#define O2N_FPS_OFF_FPS 4u     /* u8: pictures shown in the last whole second */
+#define O2N_FPS_OFF_AVG 5u     /* f32: pictures shown per second, moving average */
+#define O2N_FPS_OFF_ACTIVE 9u  /* u8: set at every picture; overlays clear it to probe */
 #define O2N_FPS_OFF_API 14u    /* u8: 1 = NVN */
-#define O2N_FPS_OFF_TICKS 15u  /* u32[10]: ticks between presents, a ring */
+#define O2N_FPS_OFF_TICKS 15u  /* u32[10]: ticks between pictures, a ring */
 #define O2N_FPS_OFF_DEPTHS 60u /* u16[8][3]: depth target sizes (width, height, calls) */
 #define O2N_FPS_OFF_VIEWS 108u /* u16[8][3]: viewport and scissor sizes */
-#define O2N_FPS_OFF_FRAME 165u /* u64: presents so far */
+#define O2N_FPS_OFF_FRAME 165u /* u64: pictures shown so far */
 
 #define O2N_FPS_RES_SLOTS 8u
 #define O2N_FPS_RES_ASK 0xFFFFu /* an overlay's request, in the first depth calls */
@@ -53,11 +59,11 @@ typedef struct {
 } O2nFpsRes;
 
 typedef struct {
-    uint64_t last;   /* tick of the previous present (0: none yet) */
+    uint64_t last;   /* tick of the previous picture shown (0: none yet) */
     uint64_t window; /* start of the current one-second window */
-    double avg;      /* moving average of the ticks between presents */
+    double avg;      /* moving average of the ticks between pictures */
     uint64_t frame;
-    uint32_t count;  /* presents in the current window */
+    uint32_t count;  /* pictures in the current window */
     uint32_t slot;   /* next O2N_FPS_OFF_TICKS entry */
     /* Resolutions: on once an overlay asked; the tables of this frame. */
     int res_on;
@@ -69,9 +75,14 @@ typedef struct {
    multiple of 4, as overlays search), or -1. */
 long o2n_fps_find(const uint8_t *mem, size_t len);
 
-/* One present at `tick`, a counter running at `hz` ticks a second. Also
-   answers an overlay's request for resolutions and publishes the frame's
-   tables. */
+/* One picture shown at `tick`, a counter running at `hz` ticks a second:
+   the frame number, the ticks between pictures, the rates and the active
+   flag. */
+void o2n_fps_shown(uint8_t *block, O2nFpsState *st, uint64_t tick, uint64_t hz);
+/* One game present: answers an overlay's request for resolutions and
+   publishes the frame's tables. */
+void o2n_fps_res(uint8_t *block, O2nFpsState *st);
+/* Both, for a present that is also the one picture shown for it. */
 void o2n_fps_frame(uint8_t *block, O2nFpsState *st, uint64_t tick, uint64_t hz);
 
 /* What the frame draws with, in command order; nothing until an overlay
@@ -182,8 +193,12 @@ static inline uint32_t o2n_pace_step(O2nPace *p, bool has_wait, uint64_t wait_us
 /* Runtime (src/runtime/saltynx.c). At boot, before game entry: logs whether
    SaltyNX's core is in this process and finds its NX-FPS block. */
 void o2n_saltynx_find(void);
-/* At every present, on the NVN service thread. */
+/* At every game present, on the NVN service thread: the resolution
+   tables. */
 void o2n_saltynx_present(void);
+/* At every picture sent to the screen (the game's own, or one frame
+   generation made), on the NVN service thread: the frame rate. */
+void o2n_saltynx_shown(void);
 /* The o2n_fps_bind/viewport/scissor of the block's state, on the NVN
    service thread as it sends the game's commands. Nothing without a block. */
 void o2n_saltynx_bind(int has_color, uint32_t depth_w, uint32_t depth_h);

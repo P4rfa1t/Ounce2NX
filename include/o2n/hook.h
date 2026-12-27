@@ -30,6 +30,9 @@
 #include "o2n/rewrite.h"
 
 #define O2N_HOOK_VENEER_WORDS 6
+/* Entries of a hook table at most (the graphics table's; arrays of this many
+   flags sit on the stack where a table is installed). */
+#define O2N_HOOK_TABLE_MAX 128u
 
 typedef struct {
     const char *name; /* mangled symbol name */
@@ -71,11 +74,29 @@ bool o2n_hook_encode(uint64_t entry_addr, uint64_t veneer_addr, uint32_t index, 
                      uint32_t veneer[O2N_HOOK_VENEER_WORDS], uint32_t *entry_insn);
 
 /* Installs one hook at text offset off of a module (a function the module
- * does not export, named by a private profile): veneer from t's patch area,
+ * does not export, named by a game profile): veneer from t's patch area,
  * hook index `index`. Returns false with err set when off is not in text,
  * the patch area is full or the veneer is out of branch range. */
 bool o2n_hook_install_at(uint8_t *img, uint64_t text_size, uint64_t img_addr, O2nRewriteTarget *t,
                          uint64_t off, uint32_t index, uint64_t target, char *err, size_t errsz);
+
+/* Wrap hooks: the function that takes the place of the original can run it
+ * too. The veneer above, and after it the original's first instruction, moved
+ * here, and a branch to its second:
+ *
+ *   <the instruction>     *body: the original runs from here
+ *   b    <its address + 4>
+ */
+#define O2N_HOOK_WRAP_WORDS (O2N_HOOK_VENEER_WORDS + 2)
+
+/* Patch area words to reserve for n wrap hooks. */
+uint64_t o2n_hook_wrap_reserve_words(uint32_t n);
+/* Installs one as o2n_hook_install_at does a hook, and puts the address the
+ * original runs from in *body. err also says when its first instruction
+ * cannot move (o2n_probe_unmovable). */
+bool o2n_hook_install_wrap_at(uint8_t *img, uint64_t text_size, uint64_t img_addr,
+                              O2nRewriteTarget *t, uint64_t off, uint64_t target, uint64_t *body,
+                              char *err, size_t errsz);
 
 /* Probes (game.ini probe, o2n/gamelog.h): the instruction at a text offset
  * moves into a veneer that calls target with w17 = index and every register

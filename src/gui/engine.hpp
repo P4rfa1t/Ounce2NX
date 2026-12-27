@@ -26,7 +26,8 @@ struct Settings
     std::string pass;   // its password
     std::string keys;   // the keyset file: only its path is kept
     std::string work;   // where shader packs are built; empty: the engine's default
-    std::string output; // titles and shader packs (O2N_OUTPUT); empty: the defaults
+    std::string output; // shader packs, and titles without their own (O2N_OUTPUT); empty: the defaults
+    std::string titles; // titles (O2N_TITLES); empty: in the output folder, or the default
     // Shader pack builds (Settings): processes at once and memory for
     // compiles in GiB (empty: the builder's defaults), and "on" for the
     // better of two versions of each shader (empty or "off": one version),
@@ -36,6 +37,13 @@ struct Settings
     std::string memory;
     std::string bestOfTwo;
     std::string fixPack;
+    // "off": the Games list hides experimental games (profiles still being
+    // made); anything else, empty included: it shows them (the default).
+    std::string experimental;
+    // Frame generation's network, opt-in: the player's own Lossless.dll
+    // (Lossless Scaling's), passed to the engine as O2N_FG_DLL. Empty: none,
+    // and the engine reads, makes and copies nothing of it.
+    std::string losslessDll;
     // Downloaded checkouts whose code was confirmed: "<path>|<commit>".
     std::vector<std::string> trusted;
 };
@@ -70,9 +78,10 @@ std::string fetcherPath();
 // The command that starts Python, from the settings.
 std::vector<std::string> pythonCommand();
 
-// The version this app carries (the AppImage): share/ounce2nx/payload next
-// to its bin folder with payload.json, else empty. o2n_fetch.py bundled
-// installs it; nothing runs from it after that.
+// The version this app carries, a folder with payload.json, else empty:
+// payload beside the app (the Windows zip) or share/ounce2nx/payload next to
+// its bin folder (the AppImage). o2n_fetch.py bundled installs it; nothing
+// runs from it after that.
 std::string payloadDir();
 // Its commit, or empty.
 std::string payloadCommit();
@@ -89,6 +98,9 @@ struct Call
     // A background query's command line: logged only before the first
     // thing it prints (set by run()).
     std::shared_ptr<std::string> header;
+    // The checkout it runs from (set by run()): only that checkout's hello
+    // is kept while it is the one in use.
+    std::string repo;
 };
 // Runs one engine command in the background; its id for stop(). The
 // callbacks run on the UI thread, unless forgetViews() was called after the
@@ -110,6 +122,9 @@ void forgetViews();
 void shutdown();
 // The last "hello" line: checkout, commit, version, platform.
 const json::Value& hello();
+// Another checkout: its engine says hello again (the old one's runtime and
+// protocol must not show meanwhile).
+void forgetHello();
 // Its protocol's minor version (1.3: 3), -1 before the first hello: newer
 // commands are offered only by an engine that has them.
 int protocolMinor();

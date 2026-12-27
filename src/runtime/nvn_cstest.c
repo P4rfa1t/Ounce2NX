@@ -229,7 +229,8 @@ static bool run_one(DkDevice dev, const char *name, const uint8_t *buf, size_t l
     smp.wrapMode[0] = smp.wrapMode[1] = smp.wrapMode[2] = DkWrapMode_ClampToEdge;
     dkSamplerDescriptorInitialize((DkSamplerDescriptor *)(data + o_samp), &smp);
     memcpy(data + o_ubo, ubo, h.ubo_size);
-    /* The support buffer as the runtime fills it (nvn_dk.c): render scale 1. */
+    /* The support buffer as the runtime fills it (nvn_dk.c): render scale 1,
+       and whether sampler 0 filters. */
     memset(data + o_sup, 0, 0x1000);
     for (unsigned i = 0; i < 73; i++) {
         float one = 1.0f;
@@ -238,6 +239,7 @@ static bool run_one(DkDevice dev, const char *name, const uint8_t *buf, size_t l
     float vp[8] = {2.0f / h.out_w, 2.0f / h.out_h, 1.0f, 0.0f, (float)h.out_w, (float)h.out_h,
                    1.0f, 0.0f};
     memcpy(data + o_sup + 0x90, vp, sizeof(vp));
+    memcpy(data + o_sup + NVN_SUPPORT_FILTERS, &h.filter, 4);
     memcpy(data + o_in, texels, in_bytes);
     for (uint64_t i = 0; i < out_bytes; i += 4) {
         memcpy(data + o_clr + i, &h.clear, 4);

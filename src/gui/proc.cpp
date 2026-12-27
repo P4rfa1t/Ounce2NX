@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -18,6 +19,14 @@ extern char** environ;
 
 namespace o2n::gui
 {
+namespace {
+std::mutex& spawnLock()
+{
+    static std::mutex m;
+    return m;
+}
+} // namespace
+
 #ifdef _WIN32
 namespace
 {
@@ -142,6 +151,10 @@ bool Process::start(const std::vector<std::string>& argv, const EnvList& env, st
         quote(cmd, wide(argv[i]));
     }
 
+    // One start at a time: the pipe's write end is inheritable until it is
+    // closed below, and a program another thread starts meanwhile would
+    // hold it, so this one's output would not end until that one does.
+    std::lock_guard<std::mutex> once(spawnLock());
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) {
@@ -181,8 +194,10 @@ bool Process::start(const std::vector<std::string>& argv, const EnvList& env, st
         error = "could not start " + argv[0] + ": " + why;
         return false;
     }
-    if (job) {
-        AssignProcessToJobObject(job, pi.hProcess);
+    if (job && !AssignProcessToJobObject(job, pi.hProcess)) {
+        // Not in the job: stop() ends the process itself.
+        CloseHandle(job);
+        job = nullptr;
     }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
@@ -286,11 +301,17 @@ bool Process::start(const std::vector<std::string>& argv, const EnvList& env, st
     }
     args.push_back(nullptr);
 
+    // One start at a time, and the pipe closed in every other program: a
+    // program another thread starts meanwhile would otherwise hold this
+    // one's write end, so its output would not end until that one does.
+    std::lock_guard<std::mutex> once(spawnLock());
     int fds[2];
     if (pipe(fds) != 0) {
         error = std::string("no pipe: ") + std::strerror(errno);
         return false;
     }
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addclose(&fa, fds[0]);
@@ -312,7 +333,13 @@ bool Process::start(const std::vector<std::string>& argv, const EnvList& env, st
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
     // Its own process group, so stop() reaches what it starts.
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    short flags = POSIX_SPAWN_SETPGROUP;
+#ifdef __APPLE__
+    // The files and pipes the rest of the app has open stay out of it (a
+    // file picker's: portable-file-dialogs starts osascript).
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+    posix_spawnattr_setflags(&attr, flags);
     posix_spawnattr_setpgroup(&attr, 0);
     pid_t child = -1;
     int rc = posix_spawnp(&child, args[0], &fa, &attr, args.data(), envp.data());

@@ -25,3 +25,12 @@
  * false, with nothing changed, unless the module holds one pixel shader
  * that writes depth exactly as uam builds one. */
 bool o2n_dksh_drop_depth(uint8_t *ctl, uint32_t ctl_size, uint8_t *code, uint32_t code_size);
+
+/* Sets the 0x0d8 parameter of a module that holds one pixel shader: the
+ * GPU's SET_SUBTILING_PERF_KNOB_A, which deko3d writes with each bind of a
+ * pixel shader (from byte 0: the share of the register file, of the pixel
+ * output buffer, of the triangle memory and of the quads one subtile may
+ * take). It changes how much pixel work the GPU gathers before it starts
+ * it, not what it draws. ctl and ctl_size as above. Returns false, with
+ * nothing changed, for any other module. */
+bool o2n_dksh_set_subtiling(uint8_t *ctl, uint32_t ctl_size, uint32_t value);

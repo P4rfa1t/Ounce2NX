@@ -3,8 +3,8 @@
 /*
  * Service interfaces the runtime knows command by command.
  *
- * On hardware, Switch 1 am answered a command it does not have by closing the
- * game's whole session (appletOE command 10, IApplicationProxy command 60),
+ * Switch 1 am answers a command it does not have by closing the game's
+ * whole session (appletOE command 10, IApplicationProxy command 60),
  * which takes every am object of the game with it. So for the interfaces
  * listed here, each command is classified:
  *
@@ -49,6 +49,8 @@ typedef enum {
     O2N_IF_AM_LA_ACCESSOR,    /* ILibraryAppletAccessor */
     O2N_IF_AM_STORAGE,        /* am IStorage: library applet arguments and results */
     O2N_IF_AM_STORAGE_ACCESSOR, /* am IStorageAccessor */
+    O2N_IF_FS_FILESYSTEM,     /* fsp-srv IFileSystem: a save, the SD card, ... */
+    O2N_IF_FS_FILE,           /* fsp-srv IFile */
     O2N_IF_COUNT
 } O2nIface;
 

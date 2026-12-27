@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "json.hpp"
+
 namespace o2n::gui
 {
 brls::View* makeSetupTab();
@@ -31,6 +33,8 @@ void goTo(Screen s);
 // The Games page goes back to its list (Escape, or Games in the sidebar
 // while a game is open).
 void gamesShowList();
+// The Settings page changed which games the list shows (experimental).
+void gamesChanged();
 // Another checkout: the Games page opens on its list, not the game of the
 // checkout before.
 void gamesForget();
@@ -50,4 +54,18 @@ void askTrust(const std::string& path, std::function<void()> then);
 void useBundled();
 // The checkout in use is the version this app carries.
 bool usingBundled();
+
+// A check of the engine's doctor; null before its answer.
+const json::Value& doctorCheck(const std::string& id);
+// The console's address is set: on the Console page, or in the source
+// folder's .env. An install over LAN needs it whatever way copies go.
+bool hasAddress();
+// The tools or folders changed: the checks and the games again.
+void afterTools();
+// The engine builds Ounce2NX from source (protocol 1.3, not on Windows), and
+// devkitPro and the build tools are here.
+bool canBuildApp();
+void startBuildApp();
+// Asks for the console's prod.keys; `then` after a choice.
+void pickKeys(std::function<void()> then);
 }

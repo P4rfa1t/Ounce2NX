@@ -1,0 +1,25 @@
+// The Windows program's icon, manifest and version (src/gui/CMakeLists.txt).
+1 ICON "@CMAKE_CURRENT_SOURCE_DIR@/ounce2nx.ico"
+1 24 "@O2N_ROOT@/scripts/windows/o2n.manifest"
+1 VERSIONINFO
+FILEVERSION @O2N_VERSION_NUMBERS@
+PRODUCTVERSION @O2N_VERSION_NUMBERS@
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Ounce2NX"
+            VALUE "FileVersion", "@O2N_VERSION@"
+            VALUE "OriginalFilename", "Ounce2NX.exe"
+            VALUE "ProductName", "Ounce2NX"
+            VALUE "ProductVersion", "@O2N_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
