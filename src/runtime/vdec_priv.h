@@ -21,6 +21,7 @@
 #include "o2n/vdec.h"
 #include "o2n/vdec_core.h"
 #include "o2n/vdec_native.h"
+#include "movie_avc.h"
 
 #define VD_MAX_DEC 8
 #define VD_MAX_POOL 64
@@ -42,6 +43,11 @@
 #define VD_SPT_OFF 0x40
 
 enum { VD_VP8, VD_VP9, VD_H264, VD_AV1 };
+
+static inline uint32_t vd_packet_limit(uint32_t codec)
+{
+    return codec == VD_H264 ? O2N_AVC_PACKET_MAX : (16u << 20);
+}
 
 enum {
     VD_REQ_NONE,

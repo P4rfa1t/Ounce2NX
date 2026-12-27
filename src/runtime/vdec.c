@@ -25,8 +25,6 @@ VdState g_vd = {.lk = O2N_SPIN_INIT};
 /* nn::os::EventClearMode_ManualClear (0, as in Atmosphère's stratosphere and
    nxnative's port): a look leaves the event signalled. */
 #define VD_CLEAR_MANUAL 0
-/* A packet larger than this is refused (a 4K key frame is far smaller). */
-#define VD_PACKET_MAX (16u << 20)
 #define VD_REQ_WAIT_NS 1000000000LL
 
 typedef uint32_t (*CreateEvFn)(void *ev, int mode, bool interprocess);
@@ -756,7 +754,7 @@ static void *hk_event_ret(void *t)
 static uint32_t hk_submit(uint64_t *out, void *t, const void *data, uint64_t size, int64_t ts,
                           bool eos)
 {
-    if (size > VD_PACKET_MAX || (size && !data)) {
+    if (size && !data) {
         O2N_ERR("vdec: a packet of %lu bytes: refused", (unsigned long)size);
         return O2N_VD_RC_BAD_ARG;
     }
@@ -765,6 +763,13 @@ static uint32_t hk_submit(uint64_t *out, void *t, const void *data, uint64_t siz
         VdDec *d = dec_of(t);
         if (!d) {
             o2n_spin_unlock(&g_vd.lk);
+            return O2N_VD_RC_BAD_ARG;
+        }
+        uint32_t limit = vd_packet_limit(d->codec);
+        if (size > limit) {
+            o2n_spin_unlock(&g_vd.lk);
+            O2N_ERR("vdec: a packet of %lu bytes exceeds the %u-byte codec limit: refused",
+                    (unsigned long)size, limit);
             return O2N_VD_RC_BAD_ARG;
         }
         uint32_t next = (d->c.qhead + d->c.qcount) % O2N_VD_HOLD;

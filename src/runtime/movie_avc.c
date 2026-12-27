@@ -198,7 +198,7 @@ int o2n_avc_send(O2nAvc *a, const uint8_t *p, size_t n, int64_t pts)
     if (!n) {
         return avcodec_send_packet(a->ctx, NULL);
     }
-    if (!p || n > (4u << 20)) {
+    if (!p || n > O2N_AVC_PACKET_MAX) {
         return AVERROR_INVALIDDATA;
     }
     unsigned bytes = a->length_bytes ? a->length_bytes : 4;

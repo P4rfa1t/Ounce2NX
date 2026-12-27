@@ -26,6 +26,11 @@ int main(void)
     o2n_vd_init(&c);
     filled.n = drop.n = 0;
     assert(O2N_VD_RC_BAD_ARG == 0xfa86f);
+    assert(vd_packet_limit(VD_H264) == (4u << 20));
+    assert(vd_packet_limit(VD_H264) == O2N_AVC_PACKET_MAX);
+    assert(vd_packet_limit(VD_VP8) == (16u << 20));
+    assert(vd_packet_limit(VD_VP9) == (16u << 20));
+    assert(vd_packet_limit(VD_AV1) == (16u << 20));
     for (unsigned i = 0; i < 3; i++) {
         assert(!o2n_vd_register(&c, i, 1, i, &full, &filled, &drop, &ev));
     }

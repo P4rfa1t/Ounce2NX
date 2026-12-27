@@ -4,6 +4,26 @@ Integration status for `0.1.7.1-r4-dev` as of 2026-12-27. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
 
+## December 27 - H.264 submission limit
+
+The `nn::codec` H.264 submission hook shares the AVC worker's 4 MiB
+input limit. Oversized packets now return bad argument before allocation
+or queuing. Other codecs still accept up to 16 MiB, and empty drain packets
+and the separate `movie` path are unchanged. Recent P3R logs exercised
+`movie`, not this submission hook; they did not reproduce the older
+video output allocation failure.
+
+## December 27 - RomFS transfer integrity and OOM waits
+
+RomFS scans now report unreadable paths. The loose DLC transfer keeps
+its existing packed data selected until the loose files are complete.
+The simulated card tests cover interrupted uploads and marker removal.
+
+Configured OOM waits use one deadline per fault, not a process-wide
+retry flag. The terminal fault retains the original exception context.
+The interleaving regression and Switch build pass. This does not identify
+the cause of the wait exhaustion in older Raiders logs without a retest.
+
 ## December 27 - r4 own-memory boot hotfix
 
 The Switch 1 boot failure was caused by the stale eager-backing assertion in

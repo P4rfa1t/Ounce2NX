@@ -4,6 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Maximum input access unit before Annex B conversion. */
+#define O2N_AVC_PACKET_MAX (4u << 20)
+
 /* One complete access unit per send. All calls run on the owning decoder worker. */
 typedef struct O2nAvc O2nAvc;
 typedef struct {
