@@ -181,6 +181,15 @@ typedef struct {
 int o2n_sgt_step(O2nSgtCount *c, uint64_t ns, uint64_t over, uint64_t under, uint32_t over_n,
                  uint32_t under_n);
 
+/* The part of a late frame the GPU does not run, for the scene GPU time
+   (nvn_dk.c sgt_note): the frame's time (took_us) less its GPU time and less
+   the service thread's time making memory for the game in it (GPU blocks,
+   pool ranges, textures: setup_us), at most half the budget. A smaller scene
+   does not shorten that set-up: counted, it stepped the scene down for
+   nothing, and each step makes a game that remakes its render targets at the
+   new size set up more. */
+uint64_t o2n_sgt_rest(uint64_t took_us, uint64_t gpu_us, uint64_t setup_us, uint64_t budget_us);
+
 /* What a frame the present gate does not show may leave out: the work every
    one of the last shown frames did too, which the next shown frame does
    again. Work the shown frames do not repeat (a cache filled once, such as

@@ -68,8 +68,9 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
-        /// Ounce2NX: array samples of the texture at this handle read layer 0: it is pitch-linear (one layer), and Switch 2 hardware clamps the
-        /// layer to it; the Switch 1 does not and reads past it.
+        /// Ounce2NX: array samples of the texture at this handle clamp the layer to the bound texture's last layer (0 for a texture that
+        /// reports no layers): a pitch-linear texture (one layer) is bound there, and Switch 2 hardware clamps the layer; the Switch 1 does
+        /// not and reads past it.
         /// </summary>
         bool QueryTextureClampLayer(int handle)
         {

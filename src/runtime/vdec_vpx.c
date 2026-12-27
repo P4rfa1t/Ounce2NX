@@ -50,7 +50,10 @@ static uint64_t now_ns(void)
 static void *mem_alloc(size_t n)
 {
     void *p = o2n_gpu_arena_alloc(64, n);
-    return p ? p : malloc(n);
+    if (p) {
+        return p;
+    }
+    return o2n_vpx_heap_alloc(n);
 }
 
 static void mem_free(void *p)

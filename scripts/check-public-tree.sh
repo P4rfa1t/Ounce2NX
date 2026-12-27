@@ -46,11 +46,43 @@ for f in "${files[@]}"; do
         games/*.jpg|games/*.jpeg|games/*.png|games/*.bmp|games/*.webp)
             fail "game art is tracked: $f" ;;
     esac
-    size=$(stat -c %s "$ROOT/$f" 2>/dev/null || echo 0)
+    # Frame generation's network: LSFG3's weights and Lossless Scaling's own
+    # files, under any case, and any SPIR-V or Direct3D bytecode (the DLL's
+    # shaders are SPIR-V in older builds and DXBC from Lossless Scaling 3.3
+    # on; Ounce2NX builds neither). Each player makes the network from their
+    # own Lossless.dll (third_party/limitlessnx/tools/lsfg_convert.py).
+    shopt -s nocasematch
+    case "$f" in
+        *__[qp]_*.glsl|*__[qp]_*.dksh|*.spv|*.dxbc|*.cso|*lref_*|weights/quality.bin|\
+        weights/perf.bin|*/weights/quality.bin|*/weights/perf.bin|*limitlessnx-network*|\
+        lossless.dll|*/lossless.dll)
+            fail "frame generation's network or Lossless Scaling's files are in the tree: $f" ;;
+        *.pack)
+            fail "a pack (shader pack or network pack) is in the tree: $f" ;;
+    esac
+    shopt -u nocasematch
+    size=0
+    [ ! -f "$ROOT/$f" ] || size=$(($(wc -c < "$ROOT/$f")))
     if [ "$size" -gt 4194304 ]; then
         fail "file larger than 4 MiB: $f ($size bytes)"
     fi
 done
+
+# A network pack under any name: its magic at the start of the file.
+while IFS= read -r f; do
+    fail "a limitlessNX network pack (LSFG3's weights) is in the tree: $f"
+done < <(python3 -I - "$ROOT" "${files[@]}" <<'PY'
+import sys
+root = sys.argv[1]
+for f in sys.argv[2:]:
+    try:
+        with open(root + '/' + f, 'rb') as fh:
+            if fh.read(8) == b'LNXNPACK':
+                print(f)
+    except OSError:
+        pass
+PY
+)
 
 # --- content rules ---------------------------------------------------------
 # Generic local-path patterns. They are split with '' so this script does not
@@ -86,7 +118,8 @@ for prof in "$ROOT"/games/*/profile.ini; do
     [ -f "$prof" ] || continue
     while IFS= read -r id; do
         # Either case: a hex letter matches as [aA].
-        title_patterns+=("$(printf '%s' "$id" | tr 'A-F' 'a-f' | sed -E 's/([a-f])/[\1\U\1]/g')")
+        title_patterns+=("$(printf '%s' "$id" | tr 'A-F' 'a-f' |
+            sed 's/a/[aA]/g; s/b/[bB]/g; s/c/[cC]/g; s/d/[dD]/g; s/e/[eE]/g; s/f/[fF]/g')")
     done < <(sed -nE 's/^[[:space:]]*title_id[[:space:]]*=[[:space:]]*(0[xX])?([0-9A-Fa-f]{16}).*/\2/p' "$prof")
 done
 
@@ -123,7 +156,7 @@ check_patterns() { # <message> <pattern file> <files...>
                 fail "$what '$p' in $f"
             fi
         done < "$pf"
-    done < <(cd "$ROOT" && printf '%s\0' "$@" | xargs -0 grep -IlZE -f "$pf" -- || true)
+    done < <(cd "$ROOT" && printf '%s\0' "$@" | xargs -0 grep -IlE --null -f "$pf" -- || true)
 }
 printf '%s\n' "${patterns[@]}" > "$TMP/path"
 : > "$TMP/title"

@@ -65,9 +65,6 @@ uint32_t o2n_option_rows(const O2nGameInfo *gi, O2nOptionRow *rows, uint32_t cap
                 continue;
             }
             r->member[r->count++] = m;
-            for (uint32_t i = 0; i < gi->shader_swap_count; i++) {
-                r->swaps |= gi->shader_swap[i].option == m + 1;
-            }
         }
         if (!r->count) { /* nothing but the game's own code: an ordinary member */
             r->member[r->count++] = (uint32_t)r->none_member;
@@ -236,13 +233,11 @@ void o2n_render_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, siz
     O2nSceneChoice sc;
     o2n_scene_choice(gi, cfg, &sc);
     if (sc.rw == O2N_OUTPUT_WIDTH && sc.rh == O2N_OUTPUT_HEIGHT) {
-        o2n_strlcpy(out, "Lower: lighter, blurrier", outsz);
+        o2n_strlcpy(out, "Lower is faster and blurrier", outsz);
     } else if (sc.pw != sc.rw) {
-        o2n_strlcpy(out, "3D only, text stays sharp", outsz);
-    } else if (runtime_upscalers(gi)) {
-        o2n_strlcpy(out, "Text gets stretched too", outsz);
+        o2n_strlcpy(out, "Text stays sharp", outsz);
     } else {
-        o2n_strlcpy(out, "Text gets stretched too", outsz);
+        o2n_strlcpy(out, "Text gets blurrier too", outsz);
     }
 }
 
@@ -337,36 +332,26 @@ void o2n_upscale_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, si
     O2nSceneChoice sc;
     o2n_scene_choice(gi, cfg, &sc);
     bool full = sc.rw == O2N_OUTPUT_WIDTH && sc.rh == O2N_OUTPUT_HEIGHT;
-    uint32_t rt = runtime_upscalers(gi) ? o2n_present_upscale(gi, cfg) : O2N_UP_NONE;
-    if (runtime_upscalers(gi) && full && sc.dyn) {
-        /* The picture stays 1280x720: the game stretches a lowered scene in
-           its own passes, before the runtime sees the picture. */
-        o2n_snprintf(out, outsz, "No effect at %ux%u", O2N_OUTPUT_WIDTH, O2N_OUTPUT_HEIGHT);
-    } else if (rt != O2N_UP_NONE && full) {
-        o2n_snprintf(out, outsz, "No effect at %ux%u", O2N_OUTPUT_WIDTH,
-                     O2N_OUTPUT_HEIGHT);
+    bool runtime = runtime_upscalers(gi);
+    uint32_t rt = runtime ? o2n_present_upscale(gi, cfg) : O2N_UP_NONE;
+    /* At the full size nothing is left to scale, but for a game's own
+       upscaler that always runs or that a lowered scene goes through. The
+       runtime's upscalers scale the picture, which dynamic resolution
+       leaves at the full size. */
+    if (full && (runtime || o2n_upscale_inactive(gi, cfg) ||
+                 (k < 0 && !sc.dyn && !gi->upscale_always))) {
+        o2n_snprintf(out, outsz, "Only used below %ux%u", O2N_OUTPUT_WIDTH, O2N_OUTPUT_HEIGHT);
     } else if (rt == O2N_UP_SHARP) {
         o2n_strlcpy(out, "Lighter than FSR 1", outsz);
     } else if (rt == O2N_UP_FSR1) {
         o2n_strlcpy(out, "Sharpest, heaviest", outsz);
-    } else if (k < 0 && full && sc.dyn) {
-        o2n_strlcpy(out, "Drops get a plain stretch", outsz);
-    } else if (k < 0 && full && gi->upscale_always) {
-        o2n_strlcpy(out, "Plain stretch", outsz);
-    } else if (k < 0 && full) {
-        o2n_snprintf(out, outsz, "No effect at %ux%u", O2N_OUTPUT_WIDTH,
-                     O2N_OUTPUT_HEIGHT);
     } else if (k < 0) {
-        o2n_strlcpy(out, "Plain stretch, text too", outsz);
-    } else if (o2n_upscale_inactive(gi, cfg)) {
-        o2n_snprintf(out, outsz, "No effect at %ux%u", O2N_OUTPUT_WIDTH,
-                     O2N_OUTPUT_HEIGHT);
+        o2n_strlcpy(out, "Stretches the picture", outsz);
     } else if (gi->option[k].note[0]) {
         o2n_strlcpy(out, gi->option[k].note, outsz);
-    } else if (gi->upscale_always) {
-        o2n_strlcpy(out, "Upscales the 3D", outsz);
     } else {
-        o2n_strlcpy(out, "3D only, text stays sharp", outsz);
+        /* With upscale_always the text is drawn at the render size too. */
+        o2n_strlcpy(out, gi->upscale_always ? "" : "Text stays sharp", outsz);
     }
 }
 
@@ -404,7 +389,7 @@ void o2n_dynamic_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, si
     O2nSceneChoice sc;
     int idle = dynamic_idle(gi, cfg, &sc);
     if (!cfg->dynamic) {
-        o2n_strlcpy(out, "Lowers 3D resolution to hold the FPS limit", outsz);
+        o2n_strlcpy(out, "Lowers the resolution to hold the FPS limit", outsz);
     } else if (idle == IDLE_FPS) {
         o2n_strlcpy(out, "Needs an FPS limit", outsz);
     } else if (idle) {
@@ -419,6 +404,106 @@ bool o2n_dynamic_inactive(const O2nGameInfo *gi, const O2nConfig *cfg)
 {
     O2nSceneChoice sc;
     return dynamic_idle(gi, cfg, &sc) != IDLE_NONE;
+}
+
+bool o2n_framegen_row(const O2nGameInfo *gi)
+{
+    return gi && gi->frame_generation_offered;
+}
+
+static uint32_t pack_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* The header limitlessNX's converter writes (128 bytes): "LNXNPACK", u32
+   format (1), header size (128), entry size (80), count, table offset,
+   total size, then the pack version (32 bytes). As limitlessNX's own
+   check reads them; the boot also refuses a file over O2N_FG_PACK_MAX. */
+O2nFgPack o2n_fg_pack_state(const uint8_t *head, size_t len, uint64_t size, const uint8_t *abi)
+{
+    if (!head || len == 0) {
+        return O2N_FG_PACK_MISSING;
+    }
+    if (len < O2N_FG_PACK_HEAD || memcmp(head, "LNXNPACK", 8) != 0) {
+        return O2N_FG_PACK_BAD;
+    }
+    if (pack_u32(head + 8) != 1u || pack_u32(head + 12) != 128u || pack_u32(head + 16) != 80u ||
+        (abi && memcmp(head + 32, abi, 32) != 0)) {
+        return O2N_FG_PACK_OTHER;
+    }
+    return pack_u32(head + 28) == size && size <= O2N_FG_PACK_MAX ? O2N_FG_PACK_OK
+                                                                  : O2N_FG_PACK_BAD;
+}
+
+bool o2n_framegen_inactive(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pack)
+{
+    return cfg->frame_generation != O2N_FG_OFF && (!gi || pack != O2N_FG_PACK_OK);
+}
+
+void o2n_framegen_note(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pack, char *out,
+                       size_t outsz)
+{
+    (void)gi; /* the row is there only with a game.ini (o2n_framegen_row) */
+    bool on = cfg->frame_generation != O2N_FG_OFF;
+    if (on && pack == O2N_FG_PACK_MISSING) {
+        o2n_strlcpy(out, "Do the Frame generation step on the PC first", outsz);
+    } else if (on && pack == O2N_FG_PACK_OTHER) {
+        o2n_strlcpy(out, "Do the Frame generation step on the PC again", outsz);
+    } else if (on && pack != O2N_FG_PACK_OK) {
+        o2n_strlcpy(out, "Its file is damaged: copy the game again", outsz);
+    } else if (cfg->frame_generation == O2N_FG_QUALITY) {
+        o2n_strlcpy(out, "Adds frames: finer motion, more GPU time", outsz);
+    } else if (cfg->frame_generation == O2N_FG_PERFORMANCE) {
+        o2n_strlcpy(out, "Adds frames: less GPU time than Quality", outsz);
+    } else if (cfg->frame_generation_target == 30) {
+        o2n_strlcpy(out, "Adds frames: 20 or 15 fps shown at 30", outsz);
+    } else if (cfg->frame_generation_target == O2N_FG_TARGET_AUTO) {
+        o2n_strlcpy(out, "Adds frames: 30 fps at 60, 20 or 15 at 30", outsz);
+    } else {
+        o2n_strlcpy(out, "Adds frames: 30 or 20 fps shown at 60", outsz);
+    }
+}
+
+uint32_t o2n_fg_target_choice(const O2nConfig *cfg)
+{
+    return cfg->frame_generation_target == 30                   ? 1u
+           : cfg->frame_generation_target == O2N_FG_TARGET_AUTO ? 2u
+                                                                : 0u;
+}
+
+void o2n_fg_target_set(O2nConfig *cfg, uint32_t choice)
+{
+    cfg->frame_generation_target = choice == 1   ? 30u
+                                   : choice == 2 ? O2N_FG_TARGET_AUTO
+                                                 : 60u;
+    cfg->frame_generation_target_set = true;
+}
+
+bool o2n_fg_target_inactive(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pack)
+{
+    return cfg->frame_generation == O2N_FG_OFF || o2n_framegen_inactive(gi, cfg, pack);
+}
+
+void o2n_fg_target_note(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pack, char *out,
+                        size_t outsz)
+{
+    if (cfg->frame_generation == O2N_FG_OFF) {
+        o2n_strlcpy(out, "Frame generation is off", outsz);
+    } else if (o2n_framegen_inactive(gi, cfg, pack)) {
+        o2n_strlcpy(out, "Frame generation stays off", outsz);
+    } else if (cfg->frame_generation_target == 30) {
+        /* A game that can run at any rate keeps every one above 20 (fg_k). */
+        o2n_strlcpy(out, o2n_scene_limit(gi) ? "20 fps shown at 30, other rates unchanged"
+                                             : "20 or 15 fps shown at 30, less GPU time",
+                    outsz);
+    } else if (cfg->frame_generation_target == O2N_FG_TARGET_AUTO) {
+        o2n_strlcpy(out, "30 fps shown at 60, 20 or 15 at 30", outsz);
+    } else if (o2n_scene_limit(gi)) {
+        o2n_strlcpy(out, "Any frame rate shown at 60", outsz);
+    } else {
+        o2n_strlcpy(out, "30, 20 or 15 fps shown at 60", outsz);
+    }
 }
 
 uint32_t o2n_floor_choices(const O2nGameInfo *gi)
@@ -455,7 +540,7 @@ void o2n_floor_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, size
     if (!cfg->dynamic) {
         o2n_strlcpy(out, "Dynamic resolution is off", outsz);
     } else if (idle == IDLE_FPS) {
-        o2n_strlcpy(out, "Dynamic resolution needs an FPS limit", outsz);
+        o2n_strlcpy(out, "Needs an FPS limit", outsz);
     } else if (idle) {
         idle_size_note(idle, &sc, false, out, outsz);
     } else {
@@ -468,16 +553,12 @@ bool o2n_dynamic_rows(const O2nGameInfo *gi)
     return o2n_graphics_rows(gi) && o2n_floor_choices(gi) > 0 && o2n_scene_dynamic(gi);
 }
 
-const char *o2n_fps_note(const O2nGameInfo *gi, const O2nConfig *cfg)
-{
-    if (!gi || !o2n_dynamic_rows(gi)) {
-        return "";
-    }
-    return cfg->fps_limit ? "Dynamic resolution aims for this" : "Dynamic resolution needs a limit";
-}
-
 void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi)
 {
+    bool gone[O2N_OPTION_MAX];
+    for (uint32_t i = 0; i < cfg->option_count; i++) {
+        gone[i] = o2n_option_choice_gone(gi, cfg, cfg->option_name[i]);
+    }
     uint32_t keep = 0;
     for (uint32_t i = 0; i < cfg->option_count; i++) {
         bool known = false;
@@ -485,7 +566,7 @@ void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi)
             known |= strcmp(cfg->option_name[i], gi->option[k].name) == 0 &&
                      !in_upscale_group(gi, k);
         }
-        if (known) {
+        if (known && !gone[i]) {
             if (keep != i) {
                 memmove(cfg->option_name[keep], cfg->option_name[i], O2N_OPTION_NAME_MAX);
             }
@@ -497,10 +578,12 @@ void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi)
 
 /* A game whose frames are shown for whole refreshes each: with a present
    gate, with frame steps alone, or with its own frame rate steps
-   (scene_size interval: 60, 30, as the gated games' max2). */
+   (scene_size interval: 60, 30, as the gated games' max2). Not one that can
+   run at any limit (scene_size limit). */
 static bool by_refresh(const O2nGameInfo *gi)
 {
-    return gi && (gi->has_present_gate || gi->has_frame_steps || o2n_scene_interval(gi));
+    return gi && (gi->has_present_gate || gi->has_frame_steps ||
+                  (o2n_scene_interval(gi) && !o2n_scene_limit(gi)));
 }
 
 /* For such a game: the largest k whose rate is a choice (the gate's most,
@@ -612,4 +695,161 @@ void o2n_texture_note(const O2nConfig *cfg, char *out, size_t outsz)
     o2n_strlcpy(out,
                 cfg->texture_size ? "Less memory, blurrier textures" : "",
                 outsz);
+}
+
+/* What the runtime's summaries start with, and the words for them. */
+static const struct {
+    const char *start;
+    const char *words;
+    bool reason; /* the rest of the summary says why */
+} RUN_ENDS[] = {
+    {"Game entered but", "", false}, /* closed from the HOME menu, or hung */
+    {"Game ran and stopped: exit", "", false},
+    {"Game ran and stopped: returned", "", false},
+    {"Game ran and stopped: out of memory", "ran out of memory", true},
+    {"Game ran and stopped: GPU driver out of memory", "ran out of memory", true},
+    {"Game ran and stopped: retry loop", "stopped after repeated errors", true},
+    {"Game ran and stopped: ", "crashed", true},
+    {"Module dump done: ", "saved its modules", true},
+    {"Boot failed: ", "did not start", true},
+    {"Could not start", "did not start", false},
+    {"Lazy memory ready", "did not start", false},
+    {"Self-test failed", "failed the self-test", false},
+    {"Self-test passed", "passed the self-test", false},
+    {"Map test passed", "loaded without errors", false},
+    {"Stopped in the ", "did not start", true},
+    {"The Ounce2NX runtime itself crashed", "crashed", false},
+};
+
+void o2n_run_words(const char *summary, char *words, size_t wordssz, char *reason,
+                   size_t reasonsz)
+{
+    o2n_strlcpy(words, "", wordssz);
+    o2n_strlcpy(reason, "", reasonsz);
+    if (strncmp(summary, "Ran ", 4) == 0) {
+        /* "Ran 41 min, 28.6 fps average, exit by HOME": the first two parts */
+        const char *from = summary + 4, *comma = strchr(from, ',');
+        const char *end = comma ? strchr(comma + 1, ',') : NULL;
+        size_t n = end ? (size_t)(end - from) : strcspn(from, "\n");
+        static const char AVERAGE[] = " average";
+        size_t tail = sizeof(AVERAGE) - 1;
+        if (n > tail && strncmp(from + n - tail, AVERAGE, tail) == 0) {
+            n -= tail;
+        }
+        o2n_snprintf(words, wordssz, "%.*s", (int)n, from);
+        return;
+    }
+    for (size_t k = 0; k < O2N_ARRAY_SIZE(RUN_ENDS); k++) {
+        if (strncmp(summary, RUN_ENDS[k].start, strlen(RUN_ENDS[k].start)) != 0) {
+            continue;
+        }
+        o2n_strlcpy(words, RUN_ENDS[k].words, wordssz);
+        if (RUN_ENDS[k].reason) {
+            /* Its first sentence, without "<start>: ", and without "crash"
+               before the kind of crash. */
+            const char *from = strstr(summary, ": ");
+            from = from ? from + 2 : summary;
+            if (strncmp(from, "crash ", 6) == 0 && strncmp(from, "crash at ", 9) != 0) {
+                from += 6;
+            }
+            const char *end = strstr(from, ". ");
+            size_t n = end ? (size_t)(end - from) : strcspn(from, "\n");
+            while (n && (from[n - 1] == '.' || from[n - 1] == ' ')) {
+                n--;
+            }
+            o2n_snprintf(reason, reasonsz, "%.*s", (int)n, from);
+            if (reasonsz && reason[0] >= 'a' && reason[0] <= 'z') {
+                reason[0] = (char)(reason[0] - 'a' + 'A');
+            }
+        }
+        return;
+    }
+}
+
+const O2nLanguage o2n_languages[O2N_LANGUAGE_COUNT] = {
+    {"ja", "Japanese"},
+    {"en-US", "American English"},
+    {"fr", "French"},
+    {"de", "German"},
+    {"it", "Italian"},
+    {"es", "Spanish"},
+    {"zh-CN", "Chinese"},
+    {"ko", "Korean"},
+    {"nl", "Dutch"},
+    {"pt", "Portuguese"},
+    {"ru", "Russian"},
+    {"zh-TW", "Taiwanese"},
+    {"en-GB", "British English"},
+    {"fr-CA", "Canadian French"},
+    {"es-419", "Latin American Spanish"},
+    {"zh-Hans", "Simplified Chinese"},
+    {"zh-Hant", "Traditional Chinese"},
+    {"pt-BR", "Brazilian Portuguese"},
+    {"pl", "Polish"},
+    {"th", "Thai"},
+};
+
+static int language_index(const char *code)
+{
+    for (uint32_t i = 0; code && i < O2N_LANGUAGE_COUNT; i++) {
+        if (strcmp(o2n_languages[i].code, code) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* cfg's language is a choice of its own: set, and none of o2n_languages. */
+static bool language_extra(const O2nConfig *cfg)
+{
+    return cfg->language[0] && language_index(cfg->language) < 0;
+}
+
+/* Choice 0 is the console's, 1..O2N_LANGUAGE_COUNT o2n_languages, then the
+   hand-written code. */
+uint32_t o2n_language_choices(const O2nConfig *cfg)
+{
+    return 1u + O2N_LANGUAGE_COUNT + (language_extra(cfg) ? 1u : 0u);
+}
+
+uint32_t o2n_language_choice(const O2nConfig *cfg)
+{
+    if (!cfg->language[0]) {
+        return 0;
+    }
+    if (language_extra(cfg)) {
+        return 1u + O2N_LANGUAGE_COUNT;
+    }
+    return 1u + (uint32_t)language_index(cfg->language);
+}
+
+void o2n_language_value(const O2nConfig *cfg, const char *console, uint32_t choice, char *out,
+                        size_t outsz)
+{
+    if (choice == 0) {
+        int i = language_index(console);
+        if (i >= 0) {
+            o2n_snprintf(out, outsz, "Console: %s (%s)", o2n_languages[i].name,
+                         o2n_languages[i].code);
+        } else if (console && console[0]) {
+            o2n_snprintf(out, outsz, "Console (%s)", console);
+        } else {
+            o2n_strlcpy(out, "Console", outsz);
+        }
+    } else if (choice <= O2N_LANGUAGE_COUNT) {
+        o2n_snprintf(out, outsz, "%s (%s)", o2n_languages[choice - 1].name,
+                     o2n_languages[choice - 1].code);
+    } else {
+        o2n_strlcpy(out, language_extra(cfg) ? cfg->language : "", outsz);
+    }
+}
+
+void o2n_language_set(O2nConfig *cfg, uint32_t choice)
+{
+    if (choice == 0) {
+        cfg->language[0] = 0;
+    } else if (choice <= O2N_LANGUAGE_COUNT) {
+        o2n_strlcpy(cfg->language, o2n_languages[choice - 1].code, sizeof(cfg->language));
+    }
+    cfg->language_set = true;
 }

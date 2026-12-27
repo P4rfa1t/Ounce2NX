@@ -47,6 +47,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import stat
 import sys
 import tempfile
@@ -130,12 +131,11 @@ def request(url, accept="application/vnd.github+json"):
             reset = e.headers.get("X-RateLimit-Reset")
             when = time.strftime("%H:%M", time.localtime(int(reset))) if reset and \
                 reset.isdigit() else "an hour"
-            raise Failure("rate_limited", "GitHub's limit for downloads without an account "
-                          "was reached.", "Try again after %s." % when)
+            raise Failure("rate_limited", "GitHub's download limit is reached.",
+                          "Try again after %s." % when)
         if e.code == 404:
             raise Failure("not_found", "Not found on GitHub: %s." % url.split("?")[0],
-                          "A private repository cannot be downloaded: choose a local folder "
-                          "with a clone instead.")
+                          "For a private repository, choose a local folder with a clone.")
         raise Failure("http_error", "GitHub answered %d for %s." % (e.code, url.split("?")[0]))
     except urllib.error.URLError as e:
         raise Failure("network", "GitHub could not be reached (%s)." % e.reason,
@@ -233,6 +233,36 @@ def unpack(zf, infos, into, strip=0):
             os.chmod(target, 0o755 if mode & 0o111 else 0o644)
 
 
+def settle(move, src, dst, waits=(0.1, 0.2, 0.5, 1, 2, 3, 3), nt=os.name == "nt"):
+    """move(src, dst), os.rename or os.replace. Windows refuses it while a
+    virus scanner still reads what was just written: tried again there."""
+    for wait in waits:
+        try:
+            return move(src, dst)
+        except PermissionError:
+            if not nt:
+                raise
+            time.sleep(wait)
+    return move(src, dst)
+
+
+def work_folder(prefix, parent, nt=os.name == "nt"):
+    """A new folder in `parent`, where files wait for their move into place.
+    On Windows a file keeps its rights in a move, and tempfile.mkdtemp's are
+    for the folder's owner alone: the administrators, when the app was started
+    as one, and the user's next start could not open what it installed. There
+    it gets the rights of `parent`."""
+    if not nt:
+        return tempfile.mkdtemp(prefix=prefix, dir=parent)
+    while True:
+        path = os.path.join(parent, prefix + os.urandom(6).hex())
+        try:
+            os.mkdir(path)
+            return path
+        except FileExistsError:
+            pass
+
+
 # --- commands -------------------------------------------------------------------
 
 def cmd_repo(args):
@@ -280,7 +310,7 @@ def cmd_source(args):
         raise Failure("exists", "%s exists already." % target,
                       "Choose it as a folder, or delete it first.")
     os.makedirs(parent, exist_ok=True)
-    work = tempfile.mkdtemp(prefix=".o2n-fetch-", dir=parent)
+    work = work_folder(".o2n-fetch-", parent)
     try:
         archive = os.path.join(work, "source.zip")
         size, digest = download("%s/%s/%s/zip/%s" % (codeload_base(), owner, name, sha), archive,
@@ -322,7 +352,7 @@ def install_source(archive, sha, target, work, record, what):
                       "tools/engine/o2n_engine.py)." % what)
     with open(os.path.join(tree, SOURCE_FILE), "w") as f:
         json.dump(dict(record, fetched=time.strftime("%Y-%m-%dT%H:%M:%S")), f, indent=1)
-    os.rename(tree, target)
+    settle(os.rename, tree, target)
 
 
 def read_source(checkout):
@@ -351,14 +381,14 @@ def cmd_toolkit(args):
     except Failure as e:
         if e.code != "not_found":
             raise
-        raise Failure("no_toolkit", "%s is not a release of %s/%s, so it has no prebuilt "
-                      "tools." % (src["ref"], owner, name), "Build the tools from source (Setup).")
+        raise Failure("no_toolkit", "%s is no release of %s/%s, so it has no prebuilt tools." % (
+            src["ref"], owner, name), "Build the tools from source (Setup).")
     assets = {a.get("name"): a for a in rel.get("assets") or []}
     want = toolkit_asset()
     if want not in assets or "SHA256SUMS" not in assets:
         raise Failure("no_toolkit", "Release %s has no %s." % (src["ref"], want),
                       "Build the tools from source (Setup).")
-    work = tempfile.mkdtemp(prefix=".o2n-toolkit-", dir=checkout)
+    work = work_folder(".o2n-toolkit-", checkout)
     try:
         sums_path = os.path.join(work, "SHA256SUMS")
         download(assets["SHA256SUMS"]["browser_download_url"], sums_path, "toolkit", "SHA256SUMS")
@@ -375,7 +405,7 @@ def cmd_toolkit(args):
                              "the prebuilt tools")
         if digest != sums[want]:
             raise Failure("hash_mismatch", "%s does not match its SHA256SUMS line." % want,
-                          "Try again; if it stays, the release is broken.")
+                          "Try again.")
         files = install_toolkit(archive, want, digest, checkout, src, work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -426,7 +456,7 @@ def install_toolkit(archive, want, digest, checkout, src, work):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if os.path.isdir(dst) and not os.path.islink(dst):
             raise Failure("exists", "%s is a folder." % dst)
-        os.replace(os.path.join(tree, *n.split("/")), dst)
+        settle(os.replace, os.path.join(tree, *n.split("/")), dst)
     record = dict(manifest, asset=want, asset_sha256=digest, ref=src["ref"],
                   installed=time.strftime("%Y-%m-%dT%H:%M:%S"))
     tk = os.path.join(checkout, TOOLKIT_FILE)
@@ -435,6 +465,19 @@ def install_toolkit(archive, want, digest, checkout, src, work):
         json.dump(record, f, indent=1)
     os.replace(tk + ".tmp", tk)
     return sorted(files)
+
+
+def drop_stale(folder):
+    """Deletes the temporary folders that killed runs left in folder. One of
+    the last hour may be another run's, at work."""
+    for n in os.listdir(folder) if os.path.isdir(folder) else []:
+        d = os.path.join(folder, n)
+        try:
+            if re.match(r"\.o2n-(python|app|toolkit)-", n) and \
+                    time.time() - os.stat(d).st_mtime > 3600:
+                shutil.rmtree(d)
+        except OSError:
+            pass  # another run deletes it, too
 
 
 def cmd_bundled(args):
@@ -449,7 +492,7 @@ def cmd_bundled(args):
         with open(os.path.join(payload, PAYLOAD_FILE), encoding="utf-8") as f:
             p = json.load(f)
     except (OSError, ValueError):
-        raise Failure("no_payload", "This app carries no version of its own.")
+        raise Failure("no_payload", "This app comes with no version of its own.")
     sha = p.get("commit") if isinstance(p, dict) else None
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise Failure("bad_payload", "%s names no commit." % PAYLOAD_FILE)
@@ -462,13 +505,15 @@ def cmd_bundled(args):
             raise Failure("bad_payload", "%s names no %s." % (PAYLOAD_FILE, key))
         path = os.path.join(payload, n)
         if not os.path.isfile(path) or file_sha256(path) != p.get(key + "_sha256"):
-            raise Failure("hash_mismatch", "%s does not match %s." % (n, PAYLOAD_FILE),
+            raise Failure("hash_mismatch", "The app's copy of %s is damaged." % n,
                           "Download the app again.")
         return path
     source, toolkit = item("source"), item("toolkit")
+    target = os.path.join(parent, "checkouts", "%s-%s" % (name, sha[:12]))
+    for folder in (os.path.join(parent, "python"), os.path.dirname(target), target):
+        drop_stale(folder)
     py = install_python(payload, parent, p.get("python"))
 
-    target = os.path.join(parent, "checkouts", "%s-%s" % (name, sha[:12]))
     existing = os.path.exists(target)
     if existing:
         try:
@@ -480,7 +525,7 @@ def cmd_bundled(args):
             raise Failure("exists", "%s exists already." % target, "Delete it first.")
     else:
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        work = tempfile.mkdtemp(prefix=".o2n-app-", dir=os.path.dirname(target))
+        work = work_folder(".o2n-app-", os.path.dirname(target))
         try:
             emit("progress", task="source", done=0, total=0, unit="", text="Unpacking the source")
             install_source(source, sha, target, work,
@@ -496,7 +541,7 @@ def cmd_bundled(args):
     except (OSError, ValueError):
         tk = {}
     if tk.get("commit") != sha or tk.get("asset_sha256") != p["toolkit_sha256"]:
-        work = tempfile.mkdtemp(prefix=".o2n-toolkit-", dir=target)
+        work = work_folder(".o2n-toolkit-", target)
         try:
             emit("progress", task="toolkit", done=0, total=0, unit="",
                  text="Unpacking the tools")
@@ -519,7 +564,7 @@ def install_python(payload, parent, name):
     dest = os.path.join(parent, "python", name)
     if not os.path.isfile(os.path.join(dest, ".o2n-complete")):
         os.makedirs(os.path.dirname(dest), exist_ok=True)
-        work = tempfile.mkdtemp(prefix=".o2n-python-", dir=os.path.dirname(dest))
+        work = work_folder(".o2n-python-", os.path.dirname(dest))
         try:
             total = sum(len(files) for _, _, files in os.walk(src))
             done = [0]
@@ -538,7 +583,7 @@ def install_python(payload, parent, name):
                 f.write(name + "\n")
             if os.path.exists(dest):  # a copy that did not finish
                 shutil.rmtree(dest)
-            os.rename(tree, dest)
+            settle(os.rename, tree, dest)
             emit("progress", task="python", done=total, total=total, unit="files",
                  text="Python copied")
         finally:
@@ -562,6 +607,9 @@ def main(argv):
     emit("hello", protocol=PROTOCOL, engine="o2n-fetch", version=VERSION,
          platform="-".join(system_tag()))
     ok = False
+    # The app's Stop (it is closed, too) as a KeyboardInterrupt: what is half
+    # unpacked goes. Windows ends the process at once.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         if not argv or argv[0] not in COMMANDS:
             raise Failure("usage", "commands: " + ", ".join(COMMANDS))
@@ -569,6 +617,8 @@ def main(argv):
         ok = True
     except Failure as e:
         emit("error", code=e.code, text=e.text, fix=e.fix)
+    except KeyboardInterrupt:
+        emit("error", code="stopped", text="Stopped.", fix="")
     except Exception as e:  # never a bare traceback on the protocol's stdout
         emit("error", code="internal", text="%s: %s" % (type(e).__name__, e), fix="")
     emit("end", ok=ok)

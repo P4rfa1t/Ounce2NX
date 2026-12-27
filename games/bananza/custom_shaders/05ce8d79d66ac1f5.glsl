@@ -35,34 +35,52 @@ const float k_edge_min = 0.0312;
 const float k_edge_rel = 0.125;
 // How much of the sub-pixel term (single-pixel detail) is used.
 const float k_subpix = 0.75;
-// The walk's steps along the edge, in pixels: fine near the pixel, longer
-// further away.
-const int k_steps = 12;
-const float k_step[k_steps] = float[](1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
 
-// The scene at pixel coordinate s (pixel centres at whole numbers + 0.5).
-vec4 colour(vec2 s)
+vec4 colour(vec2 uv)
 {
-    return textureLod(fp_t_tcb_8, s * fp_c24.data[0].xy, 0.0);
+    return textureLod(fp_t_tcb_8, uv, 0.0);
 }
 
-float luma(vec3 c)
+float luma(vec2 uv)
 {
-    return sqrt(dot(max(c, vec3(0.0)), vec3(0.299, 0.587, 0.114)));
+    return sqrt(max(dot(colour(uv).rgb, vec3(0.299, 0.587, 0.114)), 0.0));
+}
+
+// The linear luma at uv, less mid.
+float over(vec2 uv, float mid)
+{
+    vec3 c = colour(uv).rgb;
+    return c.r * 0.299 + (c.g * 0.587 + (c.b * 0.114 - mid));
+}
+
+// Where an edge ends one way: d how far, l the luma there (less mid), go
+// whether the walk still goes on.
+struct End {
+    float d, l;
+    bool go;
+};
+
+// Three looks of the walk, at pixels at along dir: the edge ends at the first
+// one whose luma is limit or more from the edge's, or else for now at the last.
+void look(vec2 on, vec2 dir, vec3 at, float mid, float limit, inout End end)
+{
+    vec3 l = vec3(over(on + dir * at.x, mid), over(on + dir * at.y, mid),
+                  over(on + dir * at.z, mid));
+    bool x = abs(l.x) >= limit, y = abs(l.y) >= limit, z = abs(l.z) >= limit;
+    end.d = mix(end.d, mix(mix(at.z, at.y, y), at.x, x), end.go);
+    end.l = mix(end.l, mix(mix(l.z, l.y, y), l.x, x), end.go);
+    end.go = end.go && !(x || y || z);
 }
 
 void main()
 {
-    vec2 s = in_attr0.xy / fp_c24.data[0].xy;
-    vec4 cm = colour(s);
+    vec2 uv = in_attr0.xy, px = fp_c24.data[0].xy;
+    vec4 cm = colour(uv);
     // The cross: the rows before and after (n, s) and the columns left and
     // right (w, e).
-    vec4 cn = colour(s + vec2(0.0, -1.0));
-    vec4 cs = colour(s + vec2(0.0, 1.0));
-    vec4 cw = colour(s + vec2(-1.0, 0.0));
-    vec4 ce = colour(s + vec2(1.0, 0.0));
-    float lm = luma(cm.rgb), ln = luma(cn.rgb), ls = luma(cs.rgb);
-    float lw = luma(cw.rgb), le = luma(ce.rgb);
+    float lm = sqrt(max(dot(cm.rgb, vec3(0.299, 0.587, 0.114)), 0.0));
+    float ln = luma(vec2(uv.x, uv.y - px.y)), ls = luma(vec2(uv.x, uv.y + px.y));
+    float lw = luma(vec2(uv.x - px.x, uv.y)), le = luma(vec2(uv.x + px.x, uv.y));
     float lo = min(lm, min(min(ln, ls), min(lw, le)));
     float hi = max(lm, max(max(ln, ls), max(lw, le)));
     float range = hi - lo;
@@ -70,10 +88,8 @@ void main()
         out_attr0 = cm; // no edge: the scene as it is
         return;
     }
-    float lnw = luma(colour(s + vec2(-1.0, -1.0)).rgb);
-    float lne = luma(colour(s + vec2(1.0, -1.0)).rgb);
-    float lsw = luma(colour(s + vec2(-1.0, 1.0)).rgb);
-    float lse = luma(colour(s + vec2(1.0, 1.0)).rgb);
+    float lnw = luma(uv - px), lse = luma(uv + px);
+    float lne = luma(vec2(uv.x + px.x, uv.y - px.y)), lsw = luma(vec2(uv.x - px.x, uv.y + px.y));
 
     // How much the luma bends across the rows (an edge along the rows) and
     // across the columns, the middle line counted twice.
@@ -86,42 +102,41 @@ void main()
     // The two neighbours across the edge; the steeper side is the one the
     // edge lies toward.
     float l1 = rows ? ln : lw, l2 = rows ? ls : le;
-    float g1 = l1 - lm, g2 = l2 - lm;
-    bool side1 = abs(g1) >= abs(g2);
-    float g_scaled = 0.25 * max(abs(g1), abs(g2));
+    float g1 = abs(l1 - lm), g2 = abs(l2 - lm);
+    bool side1 = g1 >= g2;
+    float g = 0.25 * max(g1, g2);
     float l_edge = 0.5 * (lm + (side1 ? l1 : l2));
-    vec4 c_side = side1 ? (rows ? cn : cw) : (rows ? cs : ce);
-    vec2 across = rows ? vec2(0.0, 1.0) : vec2(1.0, 0.0);
-    vec2 along = rows ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+    vec2 across = rows ? vec2(0.0, px.y) : vec2(px.x, 0.0);
+    across = side1 ? -across : across;
+    vec2 along = rows ? vec2(px.x, 0.0) : vec2(0.0, px.y);
 
     // The walk, on the line between the pixel and that neighbour (a
-    // bilinear tap there averages the two rows or columns).
-    vec2 on = s + across * (side1 ? -0.5 : 0.5);
-    vec2 p1 = on - along * k_step[0], p2 = on + along * k_step[0];
-    float d1 = luma(colour(p1).rgb) - l_edge, d2 = luma(colour(p2).rgb) - l_edge;
-    bool end1 = abs(d1) >= g_scaled, end2 = abs(d2) >= g_scaled;
-    for (int i = 1; i < k_steps; i++) {
-        if (end1 && end2) {
-            break;
-        }
-        if (!end1) {
-            p1 -= along * k_step[i];
-            d1 = luma(colour(p1).rgb) - l_edge;
-            end1 = abs(d1) >= g_scaled;
-        }
-        if (!end2) {
-            p2 += along * k_step[i];
-            d2 = luma(colour(p2).rgb) - l_edge;
-            end2 = abs(d2) >= g_scaled;
+    // bilinear tap there averages the two rows or columns). An end is where
+    // the luma is g or more from l_edge. Without the square root: where the
+    // linear luma is 2 * l_edge * g or more from l_edge^2 + g^2.
+    vec2 on = uv + 0.5 * across;
+    float mid = l_edge * l_edge + g * g, limit = 2.0 * l_edge * g;
+    // Fine near the pixel, wider apart further away; three looks each way at
+    // a time.
+    End e1 = End(0.0, 0.0, true), e2 = e1;
+    look(on, -along, vec3(1.0, 2.0, 3.0), mid, limit, e1);
+    look(on, along, vec3(1.0, 2.0, 3.0), mid, limit, e2);
+    if (e1.go || e2.go) {
+        look(on, -along, vec3(4.0, 5.0, 6.5), mid, limit, e1);
+        look(on, along, vec3(4.0, 5.0, 6.5), mid, limit, e2);
+        if (e1.go || e2.go) {
+            look(on, -along, vec3(8.5, 10.5, 12.5), mid, limit, e1);
+            look(on, along, vec3(8.5, 10.5, 12.5), mid, limit, e2);
+            if (e1.go || e2.go) {
+                look(on, -along, vec3(14.5, 18.5, 26.5), mid, limit, e1);
+                look(on, along, vec3(14.5, 18.5, 26.5), mid, limit, e2);
+            }
         }
     }
-    float dist1 = rows ? s.x - p1.x : s.y - p1.y;
-    float dist2 = rows ? p2.x - s.x : p2.y - s.y;
-    bool near1 = dist1 < dist2;
-    float offset = 0.5 - min(dist1, dist2) / (dist1 + dist2);
+    bool near1 = e1.d < e2.d;
+    float offset = 0.5 - min(e1.d, e2.d) / (e1.d + e2.d);
     // Blend only toward an end where the luma goes the other way than here.
-    bool below = lm < l_edge;
-    if (((near1 ? d1 : d2) < 0.0) == below) {
+    if (((near1 ? e1.l : e2.l) < -g * g) == (lm < l_edge)) {
         offset = 0.0;
     }
 
@@ -131,5 +146,6 @@ void main()
     sub = (-2.0 * sub + 3.0) * sub * sub;
     offset = max(offset, sub * sub * k_subpix);
 
-    out_attr0 = mix(cm, c_side, offset);
+    // A bilinear tap that far toward the neighbour blends the two.
+    out_attr0 = colour(uv + offset * across);
 }

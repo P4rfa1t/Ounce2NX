@@ -23,6 +23,7 @@
 #include "o2n/reclaim.h"
 #include "o2n/romfs_io.h"
 #include "o2n/stall.h"
+#include "o2n/starve.h"
 #include "o2n/util.h"
 
 #define STALL_FIRST_NS (15ull * 1000000000ull)
@@ -1631,6 +1632,242 @@ static void relief_tick(uint64_t ms)
     }
 }
 
+/* While frames come (o2n/starve.h). A thread that presents need not wait
+   for the spinning ones: a loading screen can go on at 30 fps while a job
+   worker keeps a console core that two game cores share, and the thread that
+   loads waits for the other game core's worker there (Donkey Kong Bananza).
+   So the relief's thread also looks at the game's threads every
+   SV_LOOK_WAKES wakes while frames come, and while the relief is on it
+   pauses the threads that keep the shared cores at every wake. A look reads
+   only CPU times; the cores and the game cores only when a thread kept its
+   core long enough. */
+#define SV_LOOK_WAKES 5u /* 100 ms */
+#define SV_LINES 12u
+
+static O2nStarve g_sv;
+static uint32_t g_sv_wakes, g_sv_lines;
+static u64 g_sv_at;     /* the last look; 0: none yet */
+static u64 g_sv_paused; /* ticks the threads were paused since the last look */
+static u64 g_sv_from;   /* this relief's start */
+static uint64_t g_sv_tests, g_sv_reliefs, g_sv_pauses, g_sv_pause_ms, g_sv_run_pauses;
+static char g_sv_who[96]; /* the threads this relief pauses, for its last line */
+
+/* The thread ids of handles k[0..n), as "8736 8734" (six at most). */
+static void sv_ids(const uint64_t *k, uint32_t n, char *out, size_t size)
+{
+    size_t o = 0;
+    out[0] = 0;
+    for (uint32_t i = 0; i < n && o + 24 < size; i++) {
+        if (i == 6) {
+            o2n_snprintf(out + o, size - o, " and %u more", n - i);
+            return;
+        }
+        u64 tid = 0;
+        if (R_FAILED(svcGetThreadId(&tid, (Handle)k[i]))) {
+            tid = 0;
+        }
+        o += (size_t)o2n_snprintf(out + o, size - o, "%s%lu", i ? " " : "", (unsigned long)tid);
+    }
+}
+
+/* Pauses the threads k[0..n) together for ns. gain[i] gets what c[i] ran
+   meanwhile (UINT64_MAX: not known; 0 when nothing was paused), and pc[i],
+   if pc is given, where k[i] was. Returns how many it paused. */
+static uint32_t sv_pause(const uint64_t *k, uint32_t n, const uint64_t *c, uint32_t nc, s64 ns,
+                         uint64_t *gain, uint64_t *pc)
+{
+    uint32_t held[O2N_STARVE_MAX], m = 0;
+    u64 before[O2N_STARVE_MAX];
+    o2n_pause_lock(); /* not while a memory reclaim has the game paused */
+    for (uint32_t i = 0; i < nc; i++) {
+        before[i] = relief_cpu((uint32_t)c[i]);
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (pc) {
+            pc[i] = 0;
+        }
+        if (R_FAILED(svcSetThreadActivity((Handle)k[i], ThreadActivity_Paused))) {
+            continue;
+        }
+        held[m++] = (uint32_t)k[i];
+        ThreadContext ctx;
+        if (pc && R_SUCCEEDED(svcGetThreadContext3(&ctx, (Handle)k[i]))) {
+            pc[i] = ctx.pc.x;
+        }
+    }
+    if (m) {
+        svcSleepThread(ns);
+    }
+    for (uint32_t i = 0; i < m; i++) {
+        svcSetThreadActivity(held[i], ThreadActivity_Runnable);
+    }
+    o2n_pause_unlock();
+    for (uint32_t i = 0; i < nc; i++) {
+        const u64 after = relief_cpu((uint32_t)c[i]);
+        gain[i] = !m ? 0
+                  : before[i] != UINT64_MAX && after != UINT64_MAX && after >= before[i]
+                      ? after - before[i]
+                      : UINT64_MAX;
+    }
+    return m;
+}
+
+static void sv_ended(const char *why)
+{
+    if (g_sv_lines < SV_LINES) {
+        g_sv_lines++;
+        O2N_INFO_LONG("stall: the pauses of game thread(s) %s ended after %lu ms and %lu pause(s): "
+                      "%s",
+                      g_sv_who,
+                      (unsigned long)(armTicksToNs(armGetSystemTick() - g_sv_from) / 1000000ull),
+                      (unsigned long)g_sv_run_pauses, why);
+    }
+}
+
+/* The relief's pause at a wake of its thread. */
+static void sv_relieve(void)
+{
+    const s64 pause = (s64)o2n_starve_pause(&g_sv, RELIEF_PAUSE_NS, RELIEF_PAUSE_MAX_NS);
+    uint64_t gain[O2N_STARVE_MAX], used = 0;
+    const uint32_t m = sv_pause(g_sv.hog, g_sv.nhog, g_sv.victim, g_sv.nvictim, pause, gain, NULL);
+    for (uint32_t i = 0; i < g_sv.nvictim; i++) {
+        used += gain[i] != UINT64_MAX ? gain[i] : 0;
+    }
+    const uint64_t ticks = armNsToTicks((u64)pause);
+    if (m) {
+        g_sv_paused += ticks;
+        g_sv_run_pauses++;
+        g_sv_pause_ms += (uint64_t)pause / 1000000ull;
+        __atomic_fetch_add(&g_sv_pauses, 1, __ATOMIC_RELAXED);
+    }
+    if (o2n_starve_paused(&g_sv, used, ticks) == O2N_STARVE_UNUSED) {
+        sv_ended("the threads beside them left the pauses unused");
+    }
+}
+
+/* A look at the game's threads, and a test pause when one kept a shared
+   core long enough. */
+static void sv_look(void)
+{
+    static uint32_t h[O2N_GATE_MAX_THREADS];
+    static O2nStarveThread t[O2N_STARVE_MAX];
+    uint32_t n = o2n_gate_threads(h, O2N_GATE_MAX_THREADS);
+    if (n > O2N_STARVE_MAX) {
+        n = O2N_STARVE_MAX;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        t[i].key = h[i];
+        t[i].cpu = relief_cpu(h[i]);
+        t[i].mask = 0;
+        t[i].game = -1;
+    }
+    const u64 now = armGetSystemTick();
+    const uint32_t r = o2n_starve_look(&g_sv, t, n, g_sv_at ? now - g_sv_at : 0, g_sv_paused);
+    g_sv_at = now;
+    g_sv_paused = 0;
+    if (r == O2N_STARVE_FREED) {
+        sv_ended("they no longer keep their cores");
+        return;
+    }
+    if (r != O2N_STARVE_DECIDE) {
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        u64 tid = 0, mask = 0;
+        s32 ideal = 0;
+        if (R_FAILED(svcGetThreadId(&tid, h[i])) ||
+            R_FAILED(svcGetThreadCoreMask(&ideal, &mask, h[i]))) {
+            continue;
+        }
+        const int32_t game = o2n_gate_vcore_of(tid);
+        t[i].mask = mask;
+        t[i].game = game >= 0                       ? game
+                    : mask && !(mask & (mask - 1)) ? (int32_t)__builtin_ctzll(mask)
+                                                   : -1;
+    }
+    if (o2n_starve_decide(&g_sv, t, n) != O2N_STARVE_TEST) {
+        return;
+    }
+    uint64_t gain[O2N_STARVE_MAX], pc[O2N_STARVE_MAX];
+    const uint32_t nc = g_sv.ncand, nh = g_sv.nhog;
+    const uint64_t cores = g_sv.cores;
+    const uint32_t m = sv_pause(g_sv.hog, nh, g_sv.cand, nc, RELIEF_PAUSE_NS, gain, pc);
+    const uint64_t ticks = armNsToTicks(RELIEF_PAUSE_NS);
+    if (m) {
+        g_sv_paused += ticks;
+    }
+    __atomic_fetch_add(&g_sv_tests, 1, __ATOMIC_RELAXED);
+    char hogs[96];
+    sv_ids(g_sv.hog, nh, hogs, sizeof(hogs));
+    uint64_t ran = 0;
+    for (uint32_t i = 0; i < nc; i++) {
+        ran += gain[i] != UINT64_MAX && gain[i] * 8 >= ticks ? gain[i] : 0;
+    }
+    const unsigned held_s = (unsigned)(O2N_STARVE_HOLD_LOOKS * SV_LOOK_WAKES *
+                                       (RELIEF_EVERY_NS / 1000000ull) / 1000ull);
+    /* Where the threads were in the pause: what they spin on. */
+    char at[200];
+    size_t o = 0;
+    at[0] = 0;
+    for (uint32_t i = 0; i < nh && i < 4 && o + 64 < sizeof(at); i++) {
+        u64 tid = 0;
+        char w[48] = "?";
+        if (R_FAILED(svcGetThreadId(&tid, (Handle)g_sv.hog[i]))) {
+            tid = 0;
+        }
+        if (pc[i]) {
+            o2n_gate_describe(pc[i], w, sizeof(w));
+        }
+        o += (size_t)o2n_snprintf(at + o, sizeof(at) - o, "%s%lu %s", i ? ", " : "",
+                                  (unsigned long)tid, w);
+    }
+    if (o2n_starve_tested(&g_sv, gain, ticks)) {
+        char who[96];
+        sv_ids(g_sv.victim, g_sv.nvictim, who, sizeof(who));
+        o2n_snprintf(g_sv_who, sizeof(g_sv_who), "%s", hogs);
+        g_sv_from = armGetSystemTick();
+        g_sv_run_pauses = 0;
+        __atomic_fetch_add(&g_sv_reliefs, 1, __ATOMIC_RELAXED);
+        if (g_sv_lines < SV_LINES) {
+            g_sv_lines++;
+            O2N_INFO_LONG(
+                "stall: game thread(s) %s kept console cores 0x%lx, which two game cores share, "
+                "for %u s or more while frames came, and thread(s) %s of the other game core ran "
+                "%lu us in a %u ms test pause there: from here on they are paused for %u ms after "
+                "every %u while they keep those cores (up to %u ms); they were at %s",
+                hogs, (unsigned long)cores, held_s, who,
+                (unsigned long)(armTicksToNs(ran) / 1000ull),
+                (unsigned)(RELIEF_PAUSE_NS / 1000000), (unsigned)(RELIEF_PAUSE_NS / 1000000),
+                (unsigned)(RELIEF_EVERY_NS / 1000000), (unsigned)(RELIEF_PAUSE_MAX_NS / 1000000),
+                at);
+        }
+        return;
+    }
+    if (g_sv_lines < SV_LINES) {
+        g_sv_lines++;
+        O2N_INFO_LONG("stall: game thread(s) %s kept console cores 0x%lx, which two game cores "
+                      "share, for %u s or more while frames came; no thread of the other game "
+                      "core ran in a %u ms test pause there (the next test comes %u s later or "
+                      "more); the threads were at %s",
+                      hogs, (unsigned long)cores, held_s, (unsigned)(RELIEF_PAUSE_NS / 1000000),
+                      (unsigned)(g_sv.wait * SV_LOOK_WAKES * (RELIEF_EVERY_NS / 1000000ull) /
+                                 1000ull),
+                      m ? at : "(not paused: exited?)");
+    }
+}
+
+/* A wake of the relief's thread while frames come. */
+static void sv_wake(void)
+{
+    if (g_sv.on) {
+        sv_relieve();
+    }
+    if (++g_sv_wakes >= SV_LOOK_WAKES) {
+        g_sv_wakes = 0;
+        sv_look();
+    }
+}
+
 /* The relief runs on a thread of its own, above the supervisor: the
    supervisor's rounds can take seconds (a light memory reclaim pass pauses
    the game 1.5 ms every 45 ms, many times over; a stall report writes
@@ -1659,17 +1896,23 @@ static void relief_main(void *arg)
             g_rl_at = 0;
             g_rl_run = 0;
             g_rl_told = false;
+            if (f != g_base_frames) {
+                sv_wake();
+            }
             continue;
         }
         uint64_t ms = armTicksToNs(now - since) / 1000000ull;
         if (ms >= RELIEF_FIRST_LOOK_MS) {
-            relief_tick(ms);
+            relief_tick(ms); /* a frame stall: the looks while frames come wait */
+        } else {
+            sv_wake();
         }
     }
 }
 
 void o2n_stall_relief_start(int prio)
 {
+    o2n_starve_init(&g_sv);
     Result rc = threadCreate(&g_rl_thread, relief_main, NULL, NULL, 0x4000, prio, -2);
     if (R_FAILED(rc)) { /* outside the title's priority range: the supervisor's */
         prio += 2;
@@ -1757,7 +2000,8 @@ void o2n_stall_relief_self_test(void)
 
 uint64_t o2n_stall_relief_pauses(void)
 {
-    return __atomic_load_n(&g_rl_pauses, __ATOMIC_RELAXED);
+    return __atomic_load_n(&g_rl_pauses, __ATOMIC_RELAXED) +
+           __atomic_load_n(&g_sv_pauses, __ATOMIC_RELAXED);
 }
 
 void o2n_stall_final(void)
@@ -1765,6 +2009,14 @@ void o2n_stall_final(void)
     if (g_rl_pauses) {
         O2N_INFO("stall: starvation relief paused game threads %lu time(s) in %lu frame(s)",
                  (unsigned long)g_rl_pauses, (unsigned long)g_rl_frames);
+    }
+    const uint64_t tests = __atomic_load_n(&g_sv_tests, __ATOMIC_RELAXED);
+    if (tests) {
+        O2N_INFO("stall: while frames came, %lu test pause(s), %lu of them found starved threads; "
+                 "%lu pause(s) for them, %lu ms in all",
+                 (unsigned long)tests, (unsigned long)__atomic_load_n(&g_sv_reliefs, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&g_sv_pauses, __ATOMIC_RELAXED),
+                 (unsigned long)g_sv_pause_ms);
     }
     if (g_prof_open) {
         if (g_prof_on) {

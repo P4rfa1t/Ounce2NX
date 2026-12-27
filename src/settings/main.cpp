@@ -1,6 +1,8 @@
 // Ounce2NX settings app (homebrew NRO). Lists the games under
 // sdmc:/switch/ounce2nx/games and edits each one's settings.ini. It does not
-// start games: every game is its own installed title on the home screen.
+// start games: every game is its own installed title on the home screen. A
+// packed title opens it for its own game ("--title <folder>") and starts
+// the game when it closes.
 #include <borealis.hpp>
 
 #include <cstdlib>
@@ -13,6 +15,8 @@
 
 #ifdef __SWITCH__
 #include <switch.h>
+
+#include "o2n/one_nro.h"
 
 #include <vector>
 
@@ -60,9 +64,28 @@ int main(int argc, char* argv[])
             brls::Logger::setLogLevel(brls::LogLevel::LOG_DEBUG);
         }
     }
+    o2n::ui::setStart(argc, argv);
+#ifdef __SWITCH__
+    // The app's own file has to be closed for this: borealis opened its RomFS
+    // before main (userAppInit). A packed title has done this already, and
+    // there is no loader to hand over to.
+    if (!o2n::ui::startedByTitle() && argc > 0 && envHasNextLoad()) {
+        const char* home = "sdmc:/switch/ounce2nx/Ounce2NX.nro";
+        romfsExit();
+        bool replaced = o2n_one_nro(home, argv[0]);
+        if (o2n_one_nro_hand_over(home, argv[0], replaced)) {
+            envSetNextLoad(home, home);
+            return EXIT_SUCCESS;
+        }
+        romfsInit();
+    }
+#endif
     o2n::ui::loadGames();
 
-    brls::Platform::APP_LOCALE_DEFAULT = brls::LOCALE_EN_US;
+    // The app's own hints (res/i18n) come before borealis's en-US ones,
+    // which fill the rest: the question B asks at the top and, opened by a
+    // packed title, "Start game" for +, which leaves for the game.
+    brls::Platform::APP_LOCALE_DEFAULT = o2n::ui::startedByTitle() ? "o2n-title" : "o2n";
     if (!brls::Application::init()) {
         brls::Logger::error("borealis did not start");
         return EXIT_FAILURE;
@@ -74,11 +97,22 @@ int main(int argc, char* argv[])
     o2n::ui::applyStyle();
     brls::Application::getPlatform()->setThemeVariant(brls::ThemeVariant::DARK);
     brls::Application::setGlobalQuit(true); // + exits, as in other homebrew
+    // Every way out (+, B at the top, HOME) fires this before the screens
+    // go: a file check or an install still running stops, and its thread
+    // ends first.
+    brls::Application::getExitEvent()->subscribe([] {
+        o2n::ui::stopFileCheck();
+        o2n::ui::stopInstall();
+        o2n::ui::stopTransfer();
+    });
 
-    brls::Application::pushActivity(o2n::ui::mainActivity());
+    o2n::ui::openFirstScreen();
     o2n::ui::script::start();
 
     while (brls::Application::mainLoop()) {
     }
+    o2n::ui::stopFileCheck();
+    o2n::ui::stopInstall();
+    o2n::ui::stopTransfer();
     return EXIT_SUCCESS;
 }

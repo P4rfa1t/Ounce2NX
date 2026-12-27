@@ -56,6 +56,10 @@ typedef struct {
        the DLSS stand-in (nvn_dk.c dlss_upscale) and in place of the game's
        stretch (nvn_dk.c scene_stretch). */
     bool scene_fxaa;
+    /* scene_upscale = window: the scene upscaler and scene_fxaa take the
+       game's own filtered copy of its picture into its window too
+       (nvn_dk.c window_stretch). */
+    bool window_copy;
     bool diagnostics;   /* diagnostics setting: rendering dumps on fixed frames */
     bool draw_timing;    /* draw_timing setting: GPU time by draw in sampled frames */
     bool draw_dump_sticks; /* draw_dump_sticks setting: both sticks start a draw dump */
@@ -113,6 +117,9 @@ void o2n_gfx_set_attach_event(uint64_t fn);
    (any thread, raw SVCs only). */
 uint32_t o2n_gfx_peek(uint64_t arg[2], uint32_t *seq);
 void o2n_gfx_serve_done(uint32_t result);
+/* How long the waiting request's caller still waits for its answer before it
+   takes presenting for stuck; UINT64_MAX when none waits. */
+uint64_t o2n_gfx_call_left_ns(void);
 uint32_t o2n_gfx_bell(void);
 bool o2n_gfx_wait_bell(uint32_t seen, uint64_t timeout_ns);
 void o2n_gfx_kick(void);
@@ -137,6 +144,9 @@ bool o2n_nvn_post_busy(void);
    while later work runs (nvn_dk.c); o2n_nvn_post_step runs it once one is
    free. Service thread. */
 bool o2n_nvn_presents_pending(void);
+/* Frame generation's pictures done on the GPU go to its display model;
+   true while one is still on the GPU (nvn_fg.c). */
+bool o2n_fg_watch(void);
 bool o2n_nvn_request_ready(void);
 /* Converts the GPU timestamps a game thread asked for after a sync wait
    that ended without a service call (nvn.c), and wakes it. Service thread:
@@ -150,6 +160,17 @@ void o2n_nvn_ts_serve(void);
    false (and logs) on failure; the game then runs without graphics and the
    hooks report errors. */
 bool o2n_gfx_service_start(void);
+/* The runtime heap the graphics start takes, in this order: the GPU
+   driver's transfer memory (*tmem), then the boot framebuffers in one
+   block (*fb, as libnx's framebufferCreate sizes them). Returns both. */
+uint64_t o2n_gfx_start_heap(uint64_t *tmem, uint64_t *fb);
+/* Takes both blocks of o2n_gfx_start_heap from the runtime heap now, while
+   one free block holds them, and keeps them for the graphics start: libnx
+   asks for each in one allocation, and later boot steps (a DLC's tables)
+   split the heap's free space. False when they do not fit now. */
+bool o2n_gfx_keep_heap(void);
+/* Whether o2n_gfx_keep_heap holds them. */
+bool o2n_gfx_heap_kept(void);
 
 /* Service thread: the game layer's NWindow for an NVN swapchain. Opens the
    layer if needed and closes the runtime's framebuffer on it (solid colour
@@ -162,6 +183,11 @@ unsigned o2n_nvn_implemented(void);
 void o2n_nvn_set_game_dir(const char *dir);
 /* That folder ("" before boot set it). */
 const char *o2n_nvn_game_dir(void);
+/* Where the shader pack, its fix pack and the sbuf and gsfold tables are
+   read from instead (a packed title's files, o2n_boot_set_files); NULL or
+   "": the game's folder. Written files (shaders-warm.txt, the draw dump's
+   request, modules) stay in the game's folder. Boot, before entry. */
+void o2n_nvn_set_assets_dir(const char *dir);
 /* The NVN layer's boot self-test (launcher thread, graphics service up). */
 void o2n_nvn_selftest(void);
 /* Opens the clock sessions the frame pacing summaries read (clkrst). At
@@ -186,6 +212,11 @@ uint32_t o2n_nvn_movie_signal(void *sync);
    NULL: the watched textures are not read (nvn.o runs on game threads and
    may not call it itself). */
 void o2n_nvn_pkg_status(bool final, int (*copy)(void *dst, const void *src, size_t n));
+
+/* With diagnostics on: the k-th place the game reads back what the GPU wrote
+   (nvnMemoryPoolInvalidateMappedRange): its address, how often, and how
+   often the first word was 0. False: no such place. Any thread. */
+bool o2n_nvn_readback(uint32_t k, uint64_t *site, uint64_t *calls, uint64_t *zero);
 
 /* Memory census (nvn_dk.c): per NVN pool in lazy memory, the mapped MiB, the
    GPU windows, the share of all-zero pages in a sample, and what the game
@@ -294,6 +325,9 @@ void o2n_nvn_set_bind_cache(uint32_t mode);
 
 /* gpu_gs_fold (o2n/config.h, O2N_GS_FOLD_*). Boot, before the game. */
 void o2n_nvn_set_gs_fold(uint32_t mode);
+/* gpu_subtiling (o2n/config.h): the value for every pixel shader loaded from
+   here on, 0: each module's own. Boot, before the game. */
+void o2n_nvn_set_subtiling(uint32_t value);
 
 
 /* gpu_async_submit (o2n/config.h): queued queue work on or off. Boot, before
@@ -323,6 +357,16 @@ void o2n_nvn_set_map_headroom(uint32_t mib);
 /* gpu_map_quick (o2n/gpumap.h): small GPU maps that fit above the 4 MiB
    floor are made at once instead of waiting for the headroom. */
 void o2n_nvn_set_map_quick(bool on);
+/* gpu_map_first (o2n/gpumap.h): a GPU map that waits for memory holds the
+   game's own maps back meanwhile, at most half the time. */
+void o2n_nvn_set_map_first(bool on);
+/* gpu_map_first holds opened so far, and of them those opened past the
+   hold time (o2n/gpumap.h o2n_gpu_first_force). */
+uint32_t o2n_nvn_map_first_windows(void);
+uint32_t o2n_nvn_map_first_forced(void);
+/* GPU maps of new memory so far that waited 20 ms or more (and their waits
+   in all, ms), and those refused for want of room. */
+void o2n_nvn_map_waits(uint32_t *slow, uint64_t *slow_ms, uint32_t *refused);
 /* shader_prefetch_mib (o2n/config.h): 0 keeps 512 entries and 8 MiB. */
 void o2n_nvn_set_shader_prefetch(uint32_t mib);
 
@@ -354,15 +398,79 @@ void o2n_nvn_set_marks(bool on);
    readback and the periodic diagnostic frames (texel copies of the
    runtime's own at the end of each pass, frame capture, screen dump). Boot. */
 void o2n_nvn_set_readback(bool on);
+/* gpu_copy_check (a diagnostic, default off): each buffer-to-texture copy's
+   source is hashed when the game records the copy, when the runtime replays
+   it and as the GPU reads it (nvn_priv.h NvnCopyCheck). Boot. */
+void o2n_nvn_set_copy_check(bool on);
+/* gpu_frame_wait (0 off, 1 count, 2 on; o2n/config.h): at each present the
+   service thread fences the frame's work; the game's next present checks
+   that fence and, with on, waits for it. Boot. */
+void o2n_nvn_set_frame_wait(uint32_t mode);
+/* gpu_block_reuse (o2n/blockkeep.h): the GPU blocks of finalized pools are
+   kept for a pool made again over the same memory. Boot. */
+void o2n_nvn_set_block_reuse(bool on);
+/* An O2nGfxFn for o2n_gfx_run, ctx a uint64_t[2] {address, size}: the kept
+   blocks over that memory go (the gate, before an SVC that names it). */
+uint32_t o2n_nvn_kept_drop(void *ctx);
+/* The memory reclaim needs memory urgently: every kept block goes at the
+   service thread's next present. Any thread. */
+void o2n_nvn_kept_flush_ask(void);
 /* gpu_passthrough_test (a diagnostic, default off): the boot GPU bench runs
    (also without diagnostics) and draws through a hardware pass-through
    geometry shader too (nvn_bench.c). Boot. */
 void o2n_nvn_set_passthrough_test(bool on);
-/* gpu_present_wait = game (default service): a present without a free
-   swapchain image waits while later work runs (nvn_dk.c pending presents),
-   and the game waits for its window texture instead (nvn.c
-   nvnWindowAcquireTexture). Boot. */
-void o2n_nvn_set_present_wait(bool game);
+/* gpu_present_wait (O2N_PRESENT_WAIT_*, o2n/config.h; default service).
+   game: a present without a free swapchain image waits while later work runs
+   (nvn_dk.c pending presents), and the game waits for its window texture
+   instead (nvn.c nvnWindowAcquireTexture). display: it waits there until the
+   GPU has finished the frame of its last present and the display has let go
+   of the image that goes into. alternate: the two in turn, a frame pacing
+   summary each. Boot. */
+void o2n_nvn_set_present_wait(uint32_t mode);
+/* frame_generation (O2nFrameGen, o2n/config.h): frames made between the
+   game's own (nvn_fg.c), for presents of interval 2 to 4. Needs
+   o2n_nvn_set_present_wait other than service. target:
+   frame_generation_target, the frames a second shown (60, or 30: presents of
+   interval 3 and 4 only, or O2N_FG_TARGET_AUTO: each present by its
+   interval, o2n/fgsched.h; another value counts as 60). flow_pct: the flow scale in
+   percent, 25 to 100 (0: the generator's default). pack: the network pack's bytes
+   (NULL when it is missing), from malloc: the call takes it, keeps it while
+   frame generation is on and frees it otherwise; pack_path: where it was
+   read, for the log (O2N_FG_PACK_PATH or O2N_PACKED_FG_PACK). Returns
+   whether frame generation is on; when it is not, it logged why. Boot. */
+bool o2n_nvn_set_frame_generation(uint32_t mode, uint32_t target, uint32_t flow_pct, void *pack,
+                                  size_t pack_size, const char *pack_path);
+/* frame_generation_ahead (o2n/config.h): a present's later made frames are
+   generated right after its first picture is presented, not each just
+   before its own present (nvn_fg.c o2n_fg_ahead); alternate: on and off
+   at every frame pacing summary, starting on. Boot, after
+   o2n_nvn_set_frame_generation. */
+void o2n_nvn_set_frame_generation_ahead(bool on, bool alternate);
+/* frame_generation_delay (o2n/config.h): every shown picture one refresh
+   later (nvn_dk.c present_fg). Boot, after o2n_nvn_set_frame_generation. */
+void o2n_nvn_set_frame_generation_delay(bool on);
+/* frame_generation_pace (o2n/config.h): the pictures follow the game's
+   real frame time (o2n/fgpace.h); alternate: on and off at every frame
+   pacing summary, starting on. Boot, after o2n_nvn_set_frame_generation. */
+void o2n_nvn_set_frame_generation_pace(bool on, bool alternate);
+/* frame_generation_ui (o2n/config.h): the picture is copied after each
+   dispatch of one of the n compute shaders keys (pack keys, a shader_swap
+   replacement's own), and limitlessNX gets a UI mask of each game frame
+   (nvn_fg.c o2n_fg_ui_clean); alternate: on and off at every frame pacing
+   summary, starting on. Boot, after o2n_nvn_set_frame_generation. */
+void o2n_nvn_set_frame_generation_ui(bool on, bool alternate, const uint64_t *keys, uint32_t n);
+/* frame_generation_ui_draw (o2n/config.h): the picture is copied just
+   after a draw of one of the n pixel shader keys on a target of the
+   copies' size and format, in a frame with a copy only if nothing else was
+   drawn onto it since (nvn_dk.c ui_after_draw). Boot, with
+   o2n_nvn_set_frame_generation_ui. */
+void o2n_nvn_set_frame_generation_ui_draws(const uint64_t *keys, uint32_t n);
+/* The game asked for its CPU boost (on: SetCpuBoostMode FastLoad, which on
+   a Switch 1 lowers the GPU to 77 MHz while it loads) or for it off
+   (o2n_ipc_set_boost_hook). Frame generation pauses while it is on: the
+   game's own frames are shown, and it starts again with a warm-up. Any
+   thread. */
+void o2n_nvn_cpu_boost(bool on);
 /* gpu_serialize (a diagnostic): 1 wait for the GPU after each list sent, 2
    before queued calls other than queue work, 3 before each list for the
    other queues, 4 as 3 with only a fence for an idle queue, 5 before each
@@ -415,6 +523,9 @@ void o2n_nvn_set_max_anisotropy(uint32_t max);
    queue's GPU progress and the syncs the GPU has not passed. Waits at most
    1 us per fence. */
 uint32_t o2n_nvn_health(void *ctx);
+/* At the game's stop: each NVN queue's GPU channel error state, and a
+   failed channel's fault. Any thread. */
+void o2n_nvn_stop_gpu_report(void);
 /* Frame pacing (nvn_dk.c), run on the graphics service thread through
    o2n_gfx_run when the game goes to the background: logs the summary of the
    frames since the last one (at least 60), which a game closed from HOME
@@ -455,6 +566,10 @@ bool o2n_gfx_stuck(void);
    priority o2n_gfx_unboost puts back, or -1. Game threads (raw SVCs). */
 int32_t o2n_gfx_boost(void);
 void o2n_gfx_unboost(int32_t prio);
+
+/* caller_priority (o2n/config.h): whether a game thread that waited for the
+   service thread gets its own priority back. Boot, before the game. */
+void o2n_gfx_set_caller_priority(bool own);
 
 /* asm (hook_asm.s): the shared entries of unimplemented hooks and NVN
    functions. Both take the index in w17. */

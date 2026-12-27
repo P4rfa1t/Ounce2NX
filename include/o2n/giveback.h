@@ -129,10 +129,17 @@ O2nReclaimResult o2n_gb_reclaim(O2nGiveback *g, uint64_t addr, uint64_t size,
                                 const O2nReclaimOps *ops);
 
 /* The game mapped or unmapped [addr, addr + size) itself: the whole chunks
-   inside are no longer given back (a chunk it covers in part stays, so the
-   rest of it is mapped again later). No kernel call; atomics only (game
-   threads). Returns the bytes forgotten. */
+   inside are no longer given back. A chunk it covers in part stays: after
+   a map, its first touch maps the rest of it; before an unmap,
+   o2n_gb_back_edges maps it. No kernel call; atomics only (game threads).
+   Returns the bytes forgotten. */
 uint64_t o2n_gb_forget(O2nGiveback *g, uint64_t addr, uint64_t size);
+
+/* Before the game unmaps [addr, addr + size) itself: the given-back chunks
+   it covers in part (its first and last) are mapped again, as a touch would
+   map them. Left given back, a later touch would map such a chunk whole,
+   the part the game unmapped too. Returns the last map's result. */
+uint32_t o2n_gb_back_edges(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOps *ops);
 
 /* Finalized pools keep their data. On the console a finalized pool's memory
    keeps its bytes, and a game may make a pool over them again and use them

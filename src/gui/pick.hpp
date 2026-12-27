@@ -20,6 +20,7 @@ void pickFile(const std::string& title, const std::string& start,
               std::function<void(const std::string&)> done);
 void pickSaveFile(const std::string& title, const std::string& start,
                   std::function<void(const std::string&)> done);
-// Shows a folder in the system's file manager.
+// Shows a folder in the system's file manager: `path`, the one a file is in, or
+// the nearest one above a folder that is not there yet.
 void openFolder(const std::string& path);
 }

@@ -115,10 +115,19 @@ bool o2n_romfs_part_at(const uint64_t *sizes, uint32_t n, uint64_t off, uint32_t
              data, u64 size, u16 flags (O2N_ROMFS_PACK_DIR: an empty
              directory, offset and size 0), u16 path length, the path
              (relative to the romfs folder, '/'-separated, no NUL)
-   The index ends with the last entry. */
+   The index ends with the last entry.
+
+   Holes: ranges of the data that are zero and not stored, such as what is
+   left of a movie after its smaller one took its place. An index with some
+   has the magic "O2NRPAK2" and, after the part sizes, a u32 count (1 to
+   O2N_ROMFS_PACK_HOLES_MAX), a u32 0 and for each hole a u64 offset in the
+   data and a u64 length, sorted, apart. The data size and the entries'
+   offsets count the holes; the parts hold the data without them. */
 #define O2N_ROMFS_PACK_SUFFIX ".o2n-pack"
 #define O2N_ROMFS_PACK_INDEX "index"
 #define O2N_ROMFS_PACK_MAGIC "O2NRPAK1"
+#define O2N_ROMFS_PACK_MAGIC_HOLES "O2NRPAK2"
+#define O2N_ROMFS_PACK_HOLES_MAX 16384u
 #define O2N_ROMFS_PACK_DIR 1u
 #define O2N_ROMFS_PACK_MAX_ENTRIES (1u << 20)
 
@@ -128,7 +137,14 @@ typedef struct {
     uint64_t sizes[O2N_ROMFS_PART_MAX];
     size_t next;    /* offset of the next entry */
     uint32_t taken; /* entries read */
+    uint32_t holes; /* their count, and where their list is in the index */
+    size_t holes_at;
 } O2nRomfsPackIndex;
+
+/* A hole, and the length of all those before it. */
+typedef struct {
+    uint64_t offset, length, before;
+} O2nRomfsHole;
 
 typedef struct {
     uint64_t offset, size;
@@ -141,6 +157,14 @@ typedef struct {
    add up to the data size). Returns 0, or -1 with err set. */
 int o2n_romfs_pack_open(const uint8_t *d, size_t len, O2nRomfsPackIndex *ix, char *err,
                         size_t errsz);
+/* The holes of an index that o2n_romfs_pack_open took, into out[ix->holes]. */
+void o2n_romfs_pack_holes(const uint8_t *d, const O2nRomfsPackIndex *ix, O2nRomfsHole *out);
+/* Where byte off of the data is, with its holes h[n]: true in a hole, else
+   false with *stored its offset in the parts. *left: the bytes from there to
+   the hole's end, or to the next hole (UINT64_MAX: none). Safe on game
+   threads. */
+bool o2n_romfs_hole_at(const O2nRomfsHole *h, uint32_t n, uint64_t off, uint64_t *stored,
+                       uint64_t *left);
 /* The next entry into *it: 1, 0 after the last (which must end the index),
    or -1 with err set (a range past the data, a bad path, a cut entry). */
 int o2n_romfs_pack_next(const uint8_t *d, size_t len, O2nRomfsPackIndex *ix,
@@ -200,3 +224,49 @@ int o2n_rovl_parse(const uint8_t *d, size_t n, uint64_t pack_size, O2nRovlEntry 
    entry, then offset. Safe on game threads. */
 uint64_t o2n_rovl_piece(const O2nRovl *ov, uint32_t n, uint32_t entry, uint64_t off, uint64_t len,
                         uint64_t *pack, uint32_t *index);
+
+/* Whole files of a RomFS replaced ahead of time (pictures.pack in the game's
+   folder; tools/host/o2n_pictures.py makes it with menu pictures at the
+   console's picture size). Unlike a range of the overlay pack above, a file
+   may have another size: it goes into the image's file table, so the pack is
+   read before the image is built.
+     0x00  magic "O2NRFIL1"
+     0x08  u32 count, u32 entry size (O2N_RFIL_ENTRY)
+     0x10  count entries, sorted by path, each path once:
+           +0x000 path relative to the romfs folder, NUL-terminated
+           +0x100 u64 size of the file it replaces
+           +0x108 u64 its own size (> 0)
+           +0x110 u64 offset of its bytes in the pack
+   The files belong together (a table of file sizes and the files it lists),
+   so the runtime takes all of them or none: every path must be there with
+   the size the pack was made for. */
+#define O2N_RFIL_NAME "pictures.pack"
+#define O2N_RFIL_MAGIC "O2NRFIL1"
+#define O2N_RFIL_HEADER 0x10u
+#define O2N_RFIL_ENTRY 0x118u
+#define O2N_RFIL_PATH 0x100u
+#define O2N_RFIL_MAX 1024u
+
+typedef struct {
+    char path[O2N_RFIL_PATH];
+    uint64_t old_size, size, data;
+} O2nRfilEntry;
+
+/* The pack's header and entry table (the first n bytes of a pack of
+   pack_size bytes) into out[max]. Returns the entry count, or -1 with err
+   set (bad magic, entry size, sorting, a file past the pack). */
+int o2n_rfil_parse(const uint8_t *d, size_t n, uint64_t pack_size, O2nRfilEntry *out, uint32_t max,
+                   char *err, size_t errsz);
+
+/* The entry of path in e[n] (as o2n_rfil_parse sorted them), or -1. */
+int o2n_rfil_find(const O2nRfilEntry *e, uint32_t n, const char *path);
+
+/* A read of a packed title's own RomFS on game threads (romfs_io.c): the
+   request libnx's fsStorageRead sends, IStorage command 0 with (s64 offset,
+   u64 size) and one receive buffer (map alias, non-secure allowed), built
+   into m (O2N_ROMFS_MSG_SIZE bytes, the thread's message buffer) for the
+   domain object `object` (0: a plain session). Its reply carries no data:
+   the read is whole or fails. Safe on game threads. */
+#define O2N_ROMFS_MSG_SIZE 0x100u
+void o2n_romfs_storage_read_msg(uint8_t *m, uint32_t object, uint64_t off, uint64_t addr,
+                                uint64_t size);

@@ -30,11 +30,13 @@ bool o2n_reclaim_init(void);
 void o2n_reclaim_own(void);
 
 /* Supervisor thread, every poll: a pass when the free memory is below the
-   reclaim mark (and the last pass is not too recent). */
-void o2n_reclaim_tick(void);
-/* Whether a pass for a failed map (oom_want, o2n/commit.h) may run now: the
-   last one was 20 ms ago and gave memory back, or 100 ms ago. With
-   memory_wait_wake the supervisor runs its tick at once when it may. */
+   reclaim mark (and the last pass is not too recent), or for a game thread
+   that waits for memory (oom_want, o2n/commit.h). True when one waited or
+   waits now. */
+bool o2n_reclaim_tick(void);
+/* Whether a pass for a waiting thread may run now: the last one ended 20 ms
+   ago and gave memory back, or 100 ms ago. The supervisor runs its tick at
+   once when it may. */
 bool o2n_reclaim_oom_ready(void);
 
 /* A pass now, for at least want bytes, from any runtime thread (the NVN
@@ -54,11 +56,27 @@ uint64_t o2n_reclaim_urgent_passes(void);
 /* reclaim_urgent_below_mib (o2n/config.h). */
 void o2n_reclaim_set_urgent_below(uint32_t mib);
 uint64_t o2n_reclaim_waited_passes(void);
+/* Whether the free memory has read under the reclaim mark at a tick since
+   boot. */
+bool o2n_reclaim_ran_short(void);
+/* Bytes the passes gave back so far (any thread; log figures). */
+uint64_t o2n_reclaim_bytes(void);
 
 /* The status line (supervisor). Also the least free memory seen at a tick
    since the last status line, when under the reclaim mark (always at the
    final one), and the least since boot. */
 void o2n_reclaim_log_status(bool final);
+
+/* The runtime heap (O2N_LAUNCHER_HEAP) for a log line: what it took from
+   the system, what is in use and free in it. With largest, also the
+   largest block one allocation gets now, found by taking blocks of the
+   heap's free size for a moment: for failure lines only, as another
+   thread's allocation can fail meanwhile. */
+void o2n_heap_text(char *buf, size_t cap, bool largest);
+/* Whether page-aligned blocks of a and b bytes, then margin bytes more,
+   can all be taken now, in that order (a size of 0 is skipped); nothing
+   is kept. */
+bool o2n_heap_room(uint64_t a, uint64_t b, uint64_t margin);
 
 /* The reclaim's checks for a give-back in a pause (RAM compression's
    self-test uses them too). */

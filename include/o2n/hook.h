@@ -80,6 +80,24 @@ bool o2n_hook_encode(uint64_t entry_addr, uint64_t veneer_addr, uint32_t index, 
 bool o2n_hook_install_at(uint8_t *img, uint64_t text_size, uint64_t img_addr, O2nRewriteTarget *t,
                          uint64_t off, uint32_t index, uint64_t target, char *err, size_t errsz);
 
+/* Wrap hooks: the function that takes the place of the original can run it
+ * too. The veneer above, and after it the original's first instruction, moved
+ * here, and a branch to its second:
+ *
+ *   <the instruction>     *body: the original runs from here
+ *   b    <its address + 4>
+ */
+#define O2N_HOOK_WRAP_WORDS (O2N_HOOK_VENEER_WORDS + 2)
+
+/* Patch area words to reserve for n wrap hooks. */
+uint64_t o2n_hook_wrap_reserve_words(uint32_t n);
+/* Installs one as o2n_hook_install_at does a hook, and puts the address the
+ * original runs from in *body. err also says when its first instruction
+ * cannot move (o2n_probe_unmovable). */
+bool o2n_hook_install_wrap_at(uint8_t *img, uint64_t text_size, uint64_t img_addr,
+                              O2nRewriteTarget *t, uint64_t off, uint64_t target, uint64_t *body,
+                              char *err, size_t errsz);
+
 /* Probes (game.ini probe, o2n/gamelog.h): the instruction at a text offset
  * moves into a veneer that calls target with w17 = index and every register
  * kept, runs the instruction and branches back after it:

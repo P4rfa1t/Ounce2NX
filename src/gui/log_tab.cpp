@@ -43,14 +43,9 @@ class LogTab : public brls::Box
         addView(p.root);
         PageHead h = pageHead(p.header, "Activity");
         // Where the log went, beside the buttons (nothing moves).
-        saved = new StatusLine();
-        saved->setWidth(320);
-        saved->setShrink(1); // a narrow window cuts the path, not the buttons
-        saved->setMinWidth(0);
-        saved->setMarginRight(gap::m);
-        h.actions->setShrink(1);
-        h.actions->setMinWidth(0);
-        h.title->setShrink(0);
+        saved = new StatusLine(true);
+        saved->setWidth(272); // what the smallest window has room for
+        saved->setMarginRight(gap::l);
         h.actions->addView(saved);
         auto save = button("Save…", Kind::Secondary, [this] {
             pickSaveFile("Save the activity", "ounce2nx-activity.txt", [this, a = alive](const std::string& f) {
@@ -62,6 +57,7 @@ class LogTab : public brls::Box
                     out << (l.level == LogLevel::Command ? l.when + " " : "") << prefix(l.level)
                         << l.text << "\n";
                 }
+                out.close(); // a full disk shows only now
                 if (*a) { // the page may be gone (a tab change while the dialog was open)
                     saved->setText(out ? "Saved to " + homeShort(f) : "Could not write " + homeShort(f),
                                    out ? color::text3() : color::bad());
@@ -72,12 +68,10 @@ class LogTab : public brls::Box
         auto clr = button("Clear", Kind::Secondary, [] { clearLog(); });
         clr->setMarginLeft(gap::s);
         h.actions->addView(clr);
-        auto box = panel();
-        empty = text("Nothing yet.", size::body, color::text3());
-        box->addView(empty);
+        empty = text("Nothing yet", size::body, color::text3());
+        p.column->addView(empty);
         lines = vbox();
-        box->addView(lines);
-        p.column->addView(box);
+        p.column->addView(lines);
         for (const auto& l : logLines()) {
             addLine(l);
         }

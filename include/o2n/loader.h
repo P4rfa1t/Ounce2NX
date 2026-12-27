@@ -35,6 +35,24 @@ uint32_t o2n_loader_self(uint32_t *out_rc);
    slot is still being freed. Returns the last result. */
 uint32_t o2n_sm_reopen(void);
 
+/* The end of the GPU's address space (its two regions, nvn_vpool.c). The
+   game's heap and modules go above it: a game gives commands a buffer's GPU
+   address or its memory's (nvn.c, game_buf_addr), and its shaders load both
+   from memory (nvn_dk.c, raw_build). Where one number is both, every bind
+   has to be looked up, and a shader may read the wrong memory. */
+#define O2N_GPU_ADDR_END (1ULL << 37)
+
+/* A random free place for size bytes of game memory in the code region (0:
+   none), with virtmemLock held: above the GPU's addresses and clear of
+   [lo, hi). Without room for both, clear of [lo, hi); without room for that,
+   any. */
+uint64_t o2n_loader_find(uint64_t size, uint64_t guard, uint64_t lo, uint64_t hi);
+/* The same for a mapping of the memory at src: a place as far into its 2 MiB
+   as src is into its own (any place if there is no room for that). The kernel
+   maps in pages of 2 MiB only where both addresses line up, and in pages of
+   4 KiB where they do not even line up to 64 KiB. */
+uint64_t o2n_loader_find_for(uint64_t src, uint64_t size, uint64_t guard);
+
 /* Resizes the heap to O2N_LAUNCHER_HEAP + extra (extra 2 MiB aligned) and
  * returns the address right after the launcher heap. */
 uint32_t o2n_heap_set_extra(uint64_t extra, uint64_t *extra_base);

@@ -23,7 +23,6 @@ typedef struct {
        names choice 0 instead of being a choice of its own ("Game's own" in
        place of "Default"). Not in member[]. */
     int none_member;
-    bool swaps; /* a member swaps shaders: the settings app shows it under Graphics */
 } O2nOptionRow;
 
 /* The rows of gi's options, in game.ini order of each row's first member.
@@ -57,8 +56,8 @@ void o2n_option_row_note(const O2nGameInfo *gi, const O2nConfig *cfg, const O2nO
  * The Graphics rows of a game with scene_size sites (o2n_scene_choice):
  * Render resolution, Upscaling, FPS limit (o2n_fps_choice_*), Dynamic
  * resolution (O2nConfig dynamic, off or on) and Lowest resolution. Each
- * note is one short sentence. An inactive row's choice does nothing now;
- * the app shows it in the warning colour.
+ * note is a few words for the app's help line. An inactive row's choice
+ * does nothing now, and its note says why.
  */
 /* Whether gi has these rows: it has scene_size sites. */
 bool o2n_graphics_rows(const O2nGameInfo *gi);
@@ -103,12 +102,59 @@ void o2n_texture_set(O2nConfig *cfg, uint32_t choice);
 void o2n_texture_value(uint32_t choice, char *out, size_t outsz);
 void o2n_texture_note(const O2nConfig *cfg, char *out, size_t outsz);
 
-/* The FPS limit row's note (gi may be NULL: a game without game.ini). */
-const char *o2n_fps_note(const O2nGameInfo *gi, const O2nConfig *cfg);
+/*
+ * The last run in a few words, from what the runtime wrote about it
+ * (last-summary.txt, o2n_summary_write).
+ *
+ * words: what the System page shows after the game's name: how long it ran
+ * and its frame rate when the summary has them ("41 min, 28.6 fps"), or how
+ * it ended ("crashed", "did not start"); "" for a run that was only closed,
+ * which looks the same as one that hung.
+ * reason: more about an end that was not the player's ("Data abort at
+ * main+0x1776e48 (code 0x101, 0x13f3997e48)"), or "".
+ */
+void o2n_run_words(const char *summary, char *words, size_t wordssz, char *reason,
+                   size_t reasonsz);
+/* The network pack on the card (O2N_FG_PACK_PATH) as far as its header
+   tells: head holds the file's first len bytes (len 0: no file), size is
+   its full size, and abi the pack version this build accepts (32 bytes;
+   NULL when the build does not know it: then any version passes). The
+   boot checks the whole pack (limitlessNX). */
+#define O2N_FG_PACK_HEAD 128u
+typedef enum {
+    O2N_FG_PACK_MISSING,
+    O2N_FG_PACK_BAD,   /* not a pack, not the size its header says, or over O2N_FG_PACK_MAX */
+    O2N_FG_PACK_OTHER, /* another pack format or converter version */
+    O2N_FG_PACK_OK,
+} O2nFgPack;
+O2nFgPack o2n_fg_pack_state(const uint8_t *head, size_t len, uint64_t size, const uint8_t *abi);
 
-/* Drops choices for options the game no longer declares, and for the
-   upscale group (the upscaling setting decides it). Only call it with a
-   game.ini that loaded, so a missing file loses nothing. */
+/* Frame generation (O2nConfig frame_generation, O2nFrameGen): a row for a
+   game whose game.ini offers it (o2n_framegen_row), with the choices Off,
+   Quality and Performance in that order. Inactive without a game.ini or
+   without a usable network pack (pack, o2n_fg_pack_state): the boot then
+   keeps it off. On, it brings gpu_present_wait = game for its run where
+   game.ini does not name it. */
+bool o2n_framegen_row(const O2nGameInfo *gi);
+void o2n_framegen_note(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pack, char *out,
+                       size_t outsz);
+bool o2n_framegen_inactive(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pack);
+/* Frame generation target (O2nConfig frame_generation_target), a row
+   wherever the Frame generation row is (o2n_framegen_row): choice 0 is
+   60 fps, 1 is 30 fps, 2 is Auto (O2N_FG_TARGET_AUTO). Inactive (warning
+   colour) while frame generation is off or cannot run
+   (o2n_framegen_inactive), as Lowest resolution is while dynamic resolution
+   is off. */
+uint32_t o2n_fg_target_choice(const O2nConfig *cfg);
+void o2n_fg_target_set(O2nConfig *cfg, uint32_t choice);
+void o2n_fg_target_note(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pack, char *out,
+                        size_t outsz);
+bool o2n_fg_target_inactive(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pack);
+
+/* Drops choices for options the game no longer declares, with a chosen
+   group member those for the rest of its group (o2n_option_choice_gone),
+   and for the upscale group (the upscaling setting decides it). Only call
+   it with a game.ini that loaded, so a missing file loses nothing. */
 void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi);
 
 /* fps_limit choices: 0 = off, then O2N_FPS_LIMIT_MIN .. O2N_FPS_LIMIT_MAX.
@@ -117,7 +163,9 @@ void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi);
    rates from O2N_FPS_LIMIT_MIN up (k up to 2: off, 30, 60), and a limit
    between them is the rate it gives (40: 30). The same for a game with
    frame steps and no gate (gi->has_frame_steps, k up to its
-   frame_steps_kmax). gi may be NULL. */
+   frame_steps_kmax), and for one with a scene_size interval line (60 and 30),
+   unless it also has a limit line: that game takes every limit. gi may be
+   NULL. */
 uint32_t o2n_fps_choice_count(const O2nGameInfo *gi);
 uint32_t o2n_fps_choice_value(const O2nGameInfo *gi, uint32_t index);
 uint32_t o2n_fps_choice_index(const O2nGameInfo *gi, uint32_t fps_limit);
@@ -127,3 +175,30 @@ uint32_t o2n_fps_choice_index(const O2nGameInfo *gi, uint32_t fps_limit);
 uint32_t o2n_retry_choice_count(void);
 uint32_t o2n_retry_choice_value(uint32_t index);
 uint32_t o2n_retry_choice_index(uint32_t retry_stop);
+
+/*
+ * The Language row: the languages a Switch 2 game knows, in the order of
+ * nn::settings::Language (switchbrew, Settings services: Language and
+ * LanguageCode; pl and th are Switch 2 only). A choice shows as
+ * "<name> (<code>)", the enum's name with spaces, such as "American English
+ * (en-US)". The first choice is the console's language ("Console: <name>
+ * (<code>)"): O2nConfig language empty, the console's answer passes.
+ */
+typedef struct {
+    const char *code; /* LanguageCode */
+    const char *name; /* Language, with spaces */
+} O2nLanguage;
+#define O2N_LANGUAGE_COUNT 20u
+extern const O2nLanguage o2n_languages[O2N_LANGUAGE_COUNT];
+/* The choices: the console's, then o2n_languages, then cfg's language when
+   it is none of them (a code written by hand). */
+uint32_t o2n_language_choices(const O2nConfig *cfg);
+/* 0 (the console's) with cfg's language empty, else its choice. */
+uint32_t o2n_language_choice(const O2nConfig *cfg);
+/* console: the console's language code, for choice 0; empty or unknown
+   shows as it is. */
+void o2n_language_value(const O2nConfig *cfg, const char *console, uint32_t choice, char *out,
+                        size_t outsz);
+/* Choice 0 keeps the language empty (language = console in the file), the
+   others their code. */
+void o2n_language_set(O2nConfig *cfg, uint32_t choice);

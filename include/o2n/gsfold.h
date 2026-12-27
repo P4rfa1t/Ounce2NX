@@ -1,8 +1,8 @@
 #pragma once
 
 /*
- * Pass-through geometry shaders folded into plain draws (nvn_dk.c fold_*,
- * docs/architecture.md "Geometry shader fold"). Portable.
+ * Pass-through geometry shaders folded into plain draws (nvn_dk.c fold_*).
+ * Portable.
  *
  * A Switch 2 pass-through geometry shader only picks, for each primitive,
  * the viewports its copies go to (the viewport mask) and their layer. The

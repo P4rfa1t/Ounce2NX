@@ -1,0 +1,4 @@
+# For uam's build where Python has no mako (scripts/build-shader-tools.sh, on
+# macOS): both go into external/uam-venv.
+meson==1.13.0
+mako==1.4.3

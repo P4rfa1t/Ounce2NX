@@ -160,6 +160,7 @@
         "svcWaitForAddress": "0x34",
         "svcSignalToAddress": "0x35",
         "svcSynchronizePreemptionState": "0x36",
+        "svcGetResourceLimitPeakValue": "0x37",
         "svcDumpInfo": "0x3C",
         "svcDumpInfoNew": "0x3D",
         "svcCreateSession": "0x40",
@@ -188,7 +189,8 @@
         "svcUnmapProcessMemory": "0x75",
         "svcQueryProcessMemory": "0x76",
         "svcMapProcessCodeMemory": "0x77",
-        "svcUnmapProcessCodeMemory": "0x78"
+        "svcUnmapProcessCodeMemory": "0x78",
+        "svcSetResourceLimitLimitValue": "0x7E"
       }
     },
     {

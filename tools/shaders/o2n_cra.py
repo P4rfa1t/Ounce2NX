@@ -25,6 +25,7 @@ constants and the first 4 characters of its last path element (up to a '.'
 or '_'); the mask's low 3 bits pick one of 8 variants. Most files are NARC containers (BTAF offsets,
 GMIF data); each member is packed by the kind in its first byte (undo).
 """
+import functools
 import struct
 import zlib
 
@@ -85,36 +86,69 @@ def mask(path):
     return (a ^ _crc64(CRC32, k, _le(b"lls4G00d")) ^ 0x02052636) & 0xffffffff
 
 
+@functools.lru_cache(maxsize=256)
+def _crc_columns(w):
+    """[k][j]: the byte table that turns byte k of a 64-bit word, xored with
+    the mask w, into its part of byte j of the CRC the mask's variant uses."""
+    t = CRC32C if w & 4 else CRC32
+    return [[bytes(t[7 - k][x ^ (w >> 8 * k & 0xff)] >> 8 * j & 0xff for x in range(256))
+             for j in range(4)] for k in range(8)]
+
+
+BLOCKS = 16384  # unscrambled at once: what a processor's cache holds
+
+
 def unscramble(path, raw):
     """The file's blocks unscrambled, and the sum its checksum comes from. A
     variant takes a block's low (bit 1 clear) or high word, uses CRC-32 (bit
     2 clear) or CRC-32C, and writes its two results low word first (bit 0
     clear) or high word first."""
     w = mask(path)
-    v = w & 7
-    t0, t1, t2, t3, t4, t5, t6, t7 = CRC32C if v & 4 else CRC32
-    mul = (w & 0xfffffffe ^ VARIANT_MASK[v]) << 32 | 1
-    n = len(raw) // 16
-    q = struct.unpack("<%dQ" % (2 * n), raw[:n * 16])
-    out = [0] * (2 * n)
-    total = 0
-    src, oth = (1, 0) if v & 2 else (0, 1)
-    a, b = (1, 0) if v & 1 else (0, 1)
-    for i in range(0, 2 * n, 2):
-        s = q[i + src]
-        x = s ^ w
-        m = (t7[x & 0xff] ^ t6[x >> 8 & 0xff] ^ t5[x >> 16 & 0xff] ^ t4[x >> 24 & 0xff] ^
-             t3[x >> 32 & 0xff] ^ t2[x >> 40 & 0xff] ^ t1[x >> 48 & 0xff] ^ t0[x >> 56]) * mul & M64
-        e = q[i + oth] ^ (m >> 3)
-        out[i + a] = ~(m ^ (s << 32)) & M64
-        out[i + b] = e
-        total += e
-    return struct.pack("<%dQ" % (2 * n), *out), total & M64
+    size = len(raw) & ~15
+    out, total = [], 0
+    for at in range(0, size, BLOCKS * 16):
+        plain, part = _unscramble_blocks(raw[at:min(at + BLOCKS * 16, size)], w)
+        out.append(plain)
+        total += part
+    return b"".join(out), total & M64
+
+
+def _unscramble_blocks(raw, w):
+    """unscramble for a run of blocks at once, with no loop over them: a word
+    of every block is a 64-bit lane of one long number, and byte k of every
+    lane a slice. For each block, with s its source word and o the other:
+        m = CRC(s ^ w) * (1 + (K << 32)), modulo 2^64
+        ~(m ^ s << 32) and o ^ m >> 3"""
+    v, n = w & 7, len(raw) // 16
+    tables = _crc_columns(w)
+    src, oth = (8, 0) if v & 2 else (0, 8)
+    ones = _le(b"\1\0\0\0\0\0\0\0" * n)  # 1 in every lane
+    low = ones * 0xffffffff
+    source = [raw[src + k::16] for k in range(8)]
+    crc, s, o = bytearray(8 * n), bytearray(8 * n), bytearray(8 * n)
+    for j in range(4):
+        x = 0
+        for k in range(8):
+            x ^= _le(source[k].translate(tables[k][j]))
+        crc[j::8] = x.to_bytes(n, "little")
+        s[j::8] = source[j]
+    for k in range(8):
+        o[k::8] = raw[oth + k::16]
+    m = _le(crc)
+    # 32 by 32 bits: a product stays in its lane.
+    m |= (m * (w & 0xfffffffe ^ VARIANT_MASK[v]) & low) << 32
+    first = (m ^ _le(s) << 32 ^ ones * M64).to_bytes(8 * n, "little")
+    second = (_le(o) ^ m >> 3 & ones * (M64 >> 3)).to_bytes(8 * n, "little")
+    out = bytearray(16 * n)
+    a, b = (8, 0) if v & 1 else (0, 8)
+    for k in range(8):
+        out[a + k::16] = first[k::8]
+        out[b + k::16] = second[k::8]
+    return bytes(out), sum(struct.unpack("<%dQ" % n, second))
 
 
 def _crc_raw(t, x):
-    """The table expression unscramble uses: the CRC of the 8 bytes of x,
-    linear in x."""
+    """The CRC of the 8 bytes of x, linear in x."""
     return (t[7][x & 0xff] ^ t[6][x >> 8 & 0xff] ^ t[5][x >> 16 & 0xff] ^ t[4][x >> 24 & 0xff] ^
             t[3][x >> 32 & 0xff] ^ t[2][x >> 40 & 0xff] ^ t[1][x >> 48 & 0xff] ^ t[0][x >> 56])
 
@@ -346,6 +380,123 @@ def narc_members(d, where="NARC"):
     return out
 
 
+def narc_places(d):
+    """Where a NARC's members are: [(offset of its table entry, start, end)]."""
+    o, n = struct.unpack_from("<HH", d, 0xc)
+    secs = {}
+    for _ in range(n):
+        secs[d[o:o + 4]] = o
+        o += struct.unpack_from("<I", d, o + 4)[0]
+    fat, image = secs[b"BTAF"] + 12, secs[b"GMIF"] + 8
+    return [(fat + 8 * i, *(image + x for x in struct.unpack_from("<II", d, fat + 8 * i)))
+            for i in range(len(narc_members(d)))]
+
+
+def narc_put(d, new):
+    """The NARC d with other bytes for the members of new ({index: bytes})."""
+    members = narc_members(d)
+    o, n = struct.unpack_from("<HH", d, 0xc)
+    fat = image = None
+    for i in range(n):
+        if d[o:o + 4] == b"BTAF":
+            fat = o + 12
+        elif d[o:o + 4] == b"GMIF":
+            image = o
+            if i + 1 != n:
+                raise Error("a NARC with sections after its data")
+        o += struct.unpack_from("<I", d, o + 4)[0]
+    out = bytearray(d[:image + 8])
+    for i, m in enumerate(members):
+        out += b"\xff" * (-len(out) % 16)
+        at = len(out) - image - 8
+        out += new.get(i, m)
+        struct.pack_into("<II", out, fat + 8 * i, at, len(out) - image - 8)
+    out += b"\xff" * (-len(out) % 16)
+    struct.pack_into("<I", out, image + 4, len(out) - image)
+    struct.pack_into("<I", out, 8, len(out))
+    return bytes(out)
+
+
+def last_block(entry, total, zeros, path):
+    """The stored block that keeps a file's checksum when its place in the
+    archive at path starts with other bytes and ends with stored zeros: total
+    is the sum of the blocks before this one (unscramble), zeros the number of
+    zero blocks after it, up to the file's last whole block."""
+    _i, name, size, off, want = entry
+    total += unscramble(name, bytes(16))[1] * zeros
+    if size % 16:
+        with open(path, "rb") as f:
+            f.seek(off + size // 16 * 16)
+            total += unscramble(name, f.read(16))[1]
+    # The checksum is the sum's two halves xored: a sum below 2^32 is its own.
+    block = bytearray(16)
+    struct.pack_into("<Q", block, 8 * sum_word(name), (want - total) & M64)
+    return scramble(name, bytes(block))
+
+
+def places(entry, d, changes):
+    """The stored bytes for changes inside a file (its bytes: d), in the order
+    given: changes is [(start, end, new bytes)], whole blocks of d that do not
+    meet, the new bytes at most as long; zeros are to follow the shorter ones.
+    A block after the first shorter one keeps the file's checksum."""
+    name = entry[1]
+    zero, w = unscramble(name, bytes(16))[1], sum_word(name)
+    out, rest, free = [], 0, None
+    for start, end, new in changes:
+        new += bytes(-len(new) % 16)
+        blocks = (end - start - len(new)) // 16
+        if start % 16 or end % 16 or end > len(d) or blocks < 0:
+            raise Error("%s: a change that does not fit" % name)
+        if blocks and free is None:
+            free = len(out)
+            blocks -= 1
+        rest += sum(struct.unpack("<%dQ" % ((end - start) // 8), d[start:end])[w::2])
+        rest -= sum(struct.unpack("<%dQ" % (len(new) // 8), new)[w::2]) + zero * blocks
+        out.append(scramble(name, bytes(new)))
+    if free is None:
+        raise Error("%s: no change is shorter" % name)
+    block = bytearray(16)
+    struct.pack_into("<Q", block, 8 * w, rest & M64)
+    out[free] += scramble(name, bytes(block))
+    return out
+
+
+def shorter(entry, data, path):
+    """The stored bytes for shorter data in a file's place, zeros to follow:
+    the data, then last_block. None when it is not shorter."""
+    name, size = entry[1], entry[2]
+    data += bytes(-len(data) % 16)
+    zeros = size // 16 - len(data) // 16 - 1
+    if zeros < 0:
+        return None
+    body = scramble(name, data)
+    plain, total = unscramble(name, body)
+    if plain != data:
+        raise Error("%s does not unscramble to itself" % name)
+    return body + last_block(entry, total, zeros, path)
+
+
+CHUNK = 0x40000  # of a member packed in chunks (the game's own reach 0x6c000)
+
+
+def pack_member(d, zstd_compress, chunks=False):
+    """A member packed the way undo reads it: one zstd frame, or, with chunks,
+    several, which the game unpacks side by side."""
+
+    def one(part):
+        return b"Z\0\0\0" + struct.pack("<I", len(part)) + zstd_compress(part)
+
+    if not chunks:
+        return one(d)
+    cuts = [0] + list(range(0x1000, len(d), CHUNK)) + [len(d)]
+    parts = [one(d[a:b]) for a, b in zip(cuts, cuts[1:]) if b > a]
+    out = bytearray(b"MMMM" + struct.pack("<%dI" % (2 + len(parts)), len(d), len(parts),
+                                          *map(len, parts)))
+    for part in parts:
+        out += bytes(-len(out) % 16) + part
+    return bytes(out) + bytes(-len(out) % 16)
+
+
 def lz_undo(d, at):
     """Kinds 0x50 and 0x60: flag bytes, each negated and read from its high
     bit (1 a match, 0 a literal); a flag byte 0 is 8 literals; a distance 0
@@ -404,8 +555,9 @@ def undo(d, zstd_decompress):
         return b"".join(out)
     if k == 0x94 and len(d) >= 8:
         size = struct.unpack_from("<I", d, 4)[0]
-        if _lz4 is None:
-            raise Error("an LZ4 member and no lz4 module")
+        if _lz4 is None:  # without the module: slower, the same bytes
+            from o2n_shextract import lz4_block
+            return lz4_block(d[8:], size)
         return _lz4.decompress(d[8:], uncompressed_size=size)
     if k == 0x5a and d[:4] == b"Z\0\0\0":
         z = zstd_decompress(d[8:])

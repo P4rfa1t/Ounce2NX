@@ -48,7 +48,8 @@ SLOW_WAIT = re.compile(r"memory pool (\d+): a GPU map of new memory waited (\d+)
                        r"then (\d+) waits; (\d+) pieces mapped meanwhile; (mapped|still no room)")
 SLOW_MAP = re.compile(r"memory pool (\d+): mapping (\d+) KiB of new memory for the GPU itself "
                       r"took (\d+) ms \((\d+) KiB free at the start(, made at once)?")
-PASS = re.compile(r"memory reclaim: an urgent pass (.+?) took (\d+) ms: scan (\d+) ms \((\d+) "
+PASS = re.compile(r"memory reclaim: an urgent pass (.+?) took (\d+) ms: (?:first RAM compression "
+                  r"(?P<first_ms>\d+) ms \((?P<first_kib>\d+) KiB\), )?scan (\d+) ms \((\d+) "
                   r"chunks, (\d+) memory queries, (\d+) runs of zero pages\), zero pages (\d+) ms "
                   r"\((\d+) MiB\), finalized pools' data (\d+) ms \((\d+) MiB\), RAM compression "
                   r"(\d+) ms \((\d+) MiB\)(; stopped early)?")
@@ -83,11 +84,13 @@ def report(path, first=1):
         m = PASS.search(t)
         if m:
             g = m.groups()
-            p = passes.setdefault(g[0], [0] * 10)
+            p = passes.setdefault(g[0], [0] * 12)
             p[0] += 1
-            for k, i in enumerate((1, 2, 6, 7, 8, 9, 10, 11), start=1):
+            for k, i in enumerate((1, 4, 8, 9, 10, 11, 12, 13), start=1):
                 p[k] += int(g[i])
-            p[9] += 1 if g[12] else 0
+            p[9] += 1 if g[14] else 0
+            p[10] += int(m.group("first_ms") or 0)
+            p[11] += int(m.group("first_kib") or 0)
             continue
         m = LEAST.search(t)
         if m:
@@ -136,6 +139,9 @@ def report(path, first=1):
                    "(%d%%, %d MiB), compression %d ms (%d%%, %d MiB)" %
                    (p[2], 100 * p[2] // tot, p[3], 100 * p[3] // tot, p[4], p[5],
                     100 * p[5] // tot, p[6], p[7], 100 * p[7] // tot, p[8]))
+        if p[10] or p[11]:
+            out.append("  before the scan, compression for the waiting thread: %d ms (%d%%, %d "
+                       "KiB)" % (p[10], 100 * p[10] // tot, p[11]))
     if least:
         lo = min(least)
         out.append("least free: %d MiB (status line at frame %d)" % lo)

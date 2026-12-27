@@ -222,19 +222,25 @@ typedef struct {
 } NvnBufBuilder;
 _Static_assert(sizeof(NvnBufBuilder) <= 32, "NVNbufferBuilder");
 
-/* Offset and size at +0x18 and +0x20: engines with their own ring allocators
-   retarget an initialized buffer by storing there directly. */
+/* Device, pool, offset and size at +0x08, +0x10, +0x18 and +0x20, where the
+   Switch 2 driver keeps them (its nvnBufferGetAddress adds the offset at
+   +0x18 to the GPU address of the pool at +0x10), so that a game that
+   changes an initialized buffer itself changes the right fields. */
 #define NVN_BUF_MAGIC NVN_MAGIC('O', 'B', 'U', 'F')
 typedef struct {
     uint32_t magic;
     uint32_t reserved0;
+    void *dev;
     const NvnPool *pool;
-    uint8_t reserved[8];
     int64_t off;
     uint64_t size;
+    uint64_t reserved1;
 } NvnBuf;
-_Static_assert(offsetof(NvnBuf, off) == 0x18 && offsetof(NvnBuf, size) == 0x20, "NVNbuffer");
-_Static_assert(sizeof(NvnBuf) <= 40, "NVNbuffer");
+_Static_assert(offsetof(NvnBuf, dev) == 0x08 && offsetof(NvnBuf, pool) == 0x10 &&
+                   offsetof(NvnBuf, off) == 0x18 && offsetof(NvnBuf, size) == 0x20,
+               "NVNbuffer");
+/* What the Switch 2 driver's nvnBufferInitialize clears. */
+_Static_assert(sizeof(NvnBuf) == 48, "NVNbuffer");
 
 /* Texture and sampler pools: descriptor memory in a memory pool. */
 #define NVN_DPOOL_MAGIC NVN_MAGIC('O', 'D', 'P', 'L')

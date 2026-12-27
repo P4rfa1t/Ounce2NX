@@ -35,7 +35,7 @@
 // job, main+0x1a58214: as many levels as the array has, whatever the
 // source's count). With a loaded texture cut, the runtime records each of
 // those copies to the level of the source's size and draws the array from
-// there on (docs/architecture.md, Texture size).
+// there on.
 //
 // A texture keeps its full size unless it is 2D, one layer, block-linear
 // with a packaged layout, with two or more levels, in BC1 to BC5, BC7 or

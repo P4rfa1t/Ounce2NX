@@ -34,6 +34,9 @@ typedef struct {
 int o2n_vpx_get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *fb);
 int o2n_vpx_release_fb(void *priv, vpx_codec_frame_buffer_t *fb);
 /* After the codec is destroyed: no buffer is in use (kept for the next). */
+/* A big block from the newlib heap; NULL when little of it would be left. */
+void *o2n_vpx_heap_alloc(size_t n);
+
 void o2n_vpx_fb_unuse(O2nVpxFbSet *s);
 void o2n_vpx_fb_free_all(O2nVpxFbSet *s);
 uint32_t o2n_vpx_fb_count(const O2nVpxFbSet *s);

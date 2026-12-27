@@ -1,9 +1,11 @@
 /*
  * The frame rate for SaltyNX overlays (o2n/fpsblock.h). Boot: the launcher
  * thread looks for the NX-FPS block that SaltyNX's core put in a shared
- * memory page at process start. Presents: the NVN service thread updates it,
- * and as it sends the game's commands notes their render target, viewport
- * and scissor sizes for the resolution tables.
+ * memory page at process start. Presents: the NVN service thread updates it
+ * at every picture it sends to the screen (with frame generation the made
+ * ones too), and as it sends the game's commands notes their render target,
+ * viewport and scissor sizes for the resolution tables, published at each of
+ * the game's presents.
  *
  * The boot log shows three things:
  *  - the first word of libnx's svcSetHeapSize. SaltyNX's core patches the
@@ -72,7 +74,14 @@ void o2n_saltynx_find(void)
 void o2n_saltynx_present(void)
 {
     if (g_block) {
-        o2n_fps_frame(g_block, &g_state, armGetSystemTick(), armGetSystemTickFreq());
+        o2n_fps_res(g_block, &g_state);
+    }
+}
+
+void o2n_saltynx_shown(void)
+{
+    if (g_block) {
+        o2n_fps_shown(g_block, &g_state, armGetSystemTick(), armGetSystemTickFreq());
     }
 }
 
