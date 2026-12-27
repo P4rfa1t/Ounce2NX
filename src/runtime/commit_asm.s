@@ -53,12 +53,13 @@
 #define UNPIN_SLOT_SHIFT 10
 #define UNPIN_SLOT (1 << UNPIN_SLOT_SHIFT)
 #define UNPIN_STACK_SHIFT 13
+#define UNPIN_EXCEPTION 0x68
 #define UNPIN_FPCR 0xd0
+#define UNPIN_FAULT_STATUS 0xe0
+#define UNPIN_FAILURE 0xf0
 #define UNPIN_SIMD 0x100
-#define C_OOM_ASIDE 0x864
 #define C_OOM_GEN   0x10c0
 #define C_OOM_TRIES 0x10b4
-#define RC_ASIDE 0xfffe
 
 #if UNPIN_SIMD + 32 * 16 > UNPIN_SLOT
 #error SIMD state does not fit in the unpin slot
@@ -110,23 +111,12 @@
     add     \reg, \reg, :lo12:g_o2n_commit
     .endm
 
-    /* A configured wait which timed out must reach the crash path on
-       the next failed map. Only zero configuration uses the legacy loop. */
-    .macro fault_wait aside, fail
+    /* Configured waits own a private trampoline slot and release the
+       kernel's shared exception slot before waiting. */
+    .macro configured_wait aside
     load_state x4
-    ldr     w6, [x4, #C_OOM_ASIDE]
-    cbnz    w6, \aside
     ldr     w6, [x4, #C_OOM_TRIES]
-    cbnz    w6, \fail
-    .endm
-
-    .macro map_success
-    load_state x4
-    ldr     w5, [x4, #C_OOM_TRIES]
-    cbz     w5, .Ldone\@
-    mov     w5, #1
-    str     w5, [x4, #C_OOM_ASIDE]
-.Ldone\@:
+    cbnz    w6, \aside
     .endm
 
     /* Before any mapping SVC, check both the disable count and pin flag.
@@ -315,8 +305,10 @@ __wrap___libnx_exception_entry:
     stp     x2, x3, [x1, #0x40]
     ldp     x2, x3, [x4, #0x58]
     stp     x2, x3, [x1, #0x50]
-    ldr     w2, [x4, #0x68]
-    str     w2, [x1, #F_PSTATE]
+    ldp     x2, x3, [x4, #UNPIN_FAULT_STATUS]
+    stp     x2, x3, [x1, #F_PSTATE] /* include AFSR0/1 and ESR for a terminal fault */
+    ldr     x2, [x4, #0xb8]
+    str     x2, [x1, #F_FAR]
     ldp     x9, x10, [x4, #0x70]    /* the kernel keeps x9..x17 as they are now */
     ldp     x11, x12, [x4, #0x80]
     ldp     x13, x14, [x4, #0x90]
@@ -328,10 +320,17 @@ __wrap___libnx_exception_entry:
     msr     fpcr, x2
     msr     fpsr, x3
     unpin_simd ldp
+    ldr     w8, [x4, #UNPIN_FAILURE]
+    ldr     x0, [x4, #UNPIN_EXCEPTION]
     stlr    xzr, [x4]
+    cbnz    w8, .Lunpin_failed
     mov     w0, #0
     svc     #0x28                   /* ReturnFromException(0) */
     brk     #0
+.Lunpin_failed:
+    /* Report the original access without re-entering the map path. */
+    ldr     x30, [x1, #F_LR]
+    b       .Lprobe_fault
 60: ldr     w2, [x1, #F_ESR]
     lsr     w3, w2, #26
     cmp     w3, #0x24               /* data abort from EL0 */
@@ -437,7 +436,7 @@ __wrap___libnx_exception_entry:
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    19f
-18: fault_wait .Lhole_aside, 34f
+18: configured_wait .Lhole_aside
     ldr     x6, [sp, #0x70]
     cmp     x6, #O2N_COMMIT_RESTORE_TRIES
     b.hs    34f
@@ -463,10 +462,7 @@ __wrap___libnx_exception_entry:
 .Lhole_aside:
     mov     w6, #2
     b       36f
-19: cbnz    w0, .Lhole_done
-    map_success
-.Lhole_done:
-    mov     w6, #0
+19: mov     w6, #0
 36: mov     w8, w0                  /* map result for the boot probe */
     ldp     x0, x1, [sp, #0x00]     /* the SVC return cleared x8..x17 */
     ldp     x2, x9, [sp, #0x10]
@@ -560,7 +556,6 @@ __wrap___libnx_exception_entry:
     ldp     x2, x8, [sp, #0x20]
     load_state x4
     cbnz    w0, 30f
-    map_success
 
     /* Mark it: bitmap[idx / 64] |= 1 << (idx % 64). */
     ldr     x5, [x4, #C_BITMAP]
@@ -632,7 +627,7 @@ __wrap___libnx_exception_entry:
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    33f
-32: fault_wait .Llazy_aside, 33f
+32: configured_wait .Llazy_aside
     ldr     x6, [sp, #0x68]
     cmp     x6, #OOM_TRIES
     b.hs    33f
@@ -767,9 +762,6 @@ __wrap___libnx_exception_entry:
     stlr    xzr, [x5]
     str     xzr, [sp, #0x78]        /* 44 must not unlock a subsequent owner */
 98: reclaim_unavailable 100f
-    mov     w6, #RC_ASIDE
-    cmp     w0, w6
-    b.eq    .Lgb_aside
     mov     w6, #0x0801
     movk    w6, #0x1, lsl #16       /* RC_LIMIT */
     cmp     w0, w6
@@ -777,7 +769,7 @@ __wrap___libnx_exception_entry:
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    100f
-94: fault_wait .Lgb_aside, .Lgb_exhausted
+94: configured_wait .Lgb_aside
     ldr     x6, [sp, #0x68]
     cmp     x6, #O2N_COMMIT_RESTORE_TRIES
     b.hs    .Lgb_exhausted
@@ -789,8 +781,7 @@ __wrap___libnx_exception_entry:
     atomic_inc x5
     oom_wait
     b       93b
-95: map_success
-    adrp    x4, g_o2n_gb
+95: adrp    x4, g_o2n_gb
     add     x4, x4, :lo12:g_o2n_gb
     ldr     x8, [sp, #0x58]
     ldr     x5, [x4, #GB_BITS]
@@ -823,15 +814,12 @@ __wrap___libnx_exception_entry:
 43: mov     w8, #0                  /* success */
     b       44f
 96: clrex
-    fault_wait .Lgb_aside, .Lgb_stuck
+    configured_wait .Lgb_aside
 .Lgb_retry:
     mov     w8, #1                  /* retry the access with the exception released */
     b       44f
-.Lgb_stuck:
-    mov     w0, #RC_ASIDE
-    b       100f
 .Lgb_aside:
-    mov     w8, #RC_ASIDE
+    mov     w8, #O2N_COMMIT_ASIDE
 44: ldp     x5, x6, [sp, #0x70]
     cbz     x6, 45f
     stlr    xzr, [x5]
@@ -842,7 +830,7 @@ __wrap___libnx_exception_entry:
     ldr     x17, [sp, #0x50]
     ldp     x0, x1, [sp], #0x80
     cbz     w8, 7b
-    mov     w6, #RC_ASIDE
+    mov     w6, #O2N_COMMIT_ASIDE
     cmp     w8, w6
     b.eq    .Lwait
     ldr     x2, [x1, #F_FAR]
@@ -951,10 +939,10 @@ __wrap___libnx_exception_entry:
     /* One shot: if the probe map fails the normal fault path takes over. */
     adrp    x5, g_o2n_aside_probe
     str     xzr, [x5, :lo12:g_o2n_aside_probe]
-    mov     w2, #2
+    mov     w2, #O2N_COMMIT_ASIDE_PROBE
     b       .Lsave
 .Lrepeat:
-    mov     w2, #1
+    mov     w2, #O2N_COMMIT_ASIDE_REPEAT
     b       .Lsave
 .Lrestore_pinned:
     mov     w7, #O2N_COMMIT_RESTORE_MAX
@@ -976,10 +964,10 @@ __wrap___libnx_exception_entry:
     str     w5, [x4, #C_REP_RUN]
     cmp     w5, w7
     b.hi    6b
-    mov     w2, #0
+    mov     w2, #O2N_COMMIT_ASIDE_PINNED
     b       .Lsave
 .Lwait:
-    mov     w2, #RC_ASIDE
+    mov     w2, #O2N_COMMIT_ASIDE
 .Lsave:
     mrs     x6, tpidrro_el0
     adrp    x4, g_o2n_unpin_slots
@@ -1026,8 +1014,10 @@ __wrap___libnx_exception_entry:
     stp     x2, x3, [x4, #0x48]
     ldp     x2, x3, [x1, #0x50]
     stp     x2, x3, [x4, #0x58]
-    ldr     w2, [x1, #F_PSTATE]
-    str     w2, [x4, #0x68]
+    str     x0, [x4, #UNPIN_EXCEPTION]
+    ldp     x2, x3, [x1, #F_PSTATE]
+    stp     x2, x3, [x4, #UNPIN_FAULT_STATUS]
+    str     wzr, [x4, #UNPIN_FAILURE]
     ldr     x2, [x1, #F_FAR]
     str     x2, [x4, #0xb8]
     mrs     x6, tpidrro_el0
@@ -1075,9 +1065,10 @@ o2n_unpin_tramp:
     ldr     x3, [sp]
     ldr     w1, [x3, #0xcc]
     ldr     x0, [x3, #0xb8]
+    add     x2, x3, #UNPIN_FAILURE
     bl      o2n_commit_aside_fault
     cbnz    w0, .Lrestore_count
-    /* A terminal failure must refault without being pinned again. */
+    /* Report a terminal failure or let a legacy fault retry unpinned. */
     ldr     x0, [sp]
     str     wzr, [x0, #0xc8]
     b       .Lrestore_count

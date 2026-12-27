@@ -174,9 +174,7 @@ uint32_t o2n_zram_fault(uint64_t far)
         note_retry(why);
         o2n_mem_request(why | (o2n_zram_out(&g_o2n_zram, a) ? O2N_WAIT_RESTORE : 0));
     }
-    return o2n_commit_rc_waits(rc) &&
-           __atomic_load_n(&g_o2n_commit.oom_aside, __ATOMIC_ACQUIRE) ?
-           O2N_COMMIT_ASIDE : rc;
+    return rc;
 }
 
 static uint32_t aside_map(uint64_t far, uint64_t tls, RestoreReason *why)
@@ -231,18 +229,35 @@ static uint32_t aside_map(uint64_t far, uint64_t tls, RestoreReason *why)
     return rc;
 }
 
+/* Publish the same failure details the in-exception map paths report. */
+static void note_aside_failure(O2nCommit *c, uint64_t far, bool lazy, bool restoring, uint32_t rc)
+{
+    if (restoring && o2n_commit_rc_waits(rc)) {
+        __atomic_store_n(&c->restore_fail_far, far, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&c->restore_gave_up, 1, __ATOMIC_RELAXED);
+    }
+    if (!lazy) {
+        __atomic_store_n(&g_o2n_gb.fail_addr, far & ~(O2N_GB_CHUNK - 1), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_o2n_gb.fail_rc, rc, __ATOMIC_RELAXED);
+    } else if (!restoring) {
+        uint64_t chunk = c->base + (((far - c->base) >> c->shift) << c->shift);
+        o2n_commit_note_fail(c, chunk, rc);
+    }
+}
+
 /* Called on a private stack after ReturnFromException, with preemption
-   enabled. Priority 25 sits between the supervisor and graphics service. */
-bool o2n_commit_aside_fault(uint64_t far, uint32_t reason)
+   enabled. Priority 25 sits between the supervisor and graphics service.
+   The terminal result belongs to the current slot until its return trap. */
+bool o2n_commit_aside_fault(uint64_t far, uint32_t reason, uint32_t *terminal_rc)
 {
     O2nCommit *c = &g_o2n_commit;
     uint64_t tls = (uint64_t)(uintptr_t)armGetTls();
-    if (reason == 2) { /* Boot probe, before any supervisor or game threads. */
+    if (reason == O2N_COMMIT_ASIDE_PROBE) { /* Before supervision and game threads. */
         svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
         return !aside_map(far, tls, NULL);
     }
     if (tls == c->sup_tls || !__atomic_load_n(&g_o2n_reclaim_supervised, __ATOMIC_ACQUIRE)) {
-        o2n_commit_arm_aside(c, false);
+        *terminal_rc = o2n_commit_aside_terminal_rc(c, reason, UINT32_MAX);
         return false;
     }
     int32_t own = o2n_gate_own_priority(NULL);
@@ -252,32 +267,24 @@ bool o2n_commit_aside_fault(uint64_t far, uint32_t reason)
     /* A preemption-disabled access has not attempted its map yet. A repeat
        needs only a delay (a transient permission change or IPC mapping). */
     uint32_t rc = 0;
-    if (reason == 1) {
+    if (reason == O2N_COMMIT_ASIDE_REPEAT) {
         svcSleepThread(1000000);
     } else {
         RestoreReason why;
         O2nZramCard *card = g_o2n_zram.card;
         uint32_t seq = card ? __atomic_load_n(&card->result_seq, __ATOMIC_ACQUIRE) : 0;
-        uint64_t card_started = 0;
-        uint64_t card_budget = 0;
-        bool restoring = far - c->base >= __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE) ||
-                         o2n_commit_zrec(c, (far - c->base) >> c->shift);
-        uint32_t budget = o2n_commit_aside_tries(c, restoring);
+        bool lazy = o2n_commit_inside(c, far);
+        bool restoring = !lazy || o2n_commit_zrec(c, (far - c->base) >> c->shift);
+        uint64_t started = armGetSystemTick();
         rc = aside_map(far, tls, &why);
         if (o2n_commit_rc_waits(rc) && why == RESTORE_MEMORY &&
             o2n_reclaim_release_reserve(0)) {
             rc = aside_map(far, tls, &why);
         }
-        for (uint32_t tries = 0; o2n_commit_rc_waits(rc) && tries < budget;) {
-            uint64_t now = armGetSystemTick();
-            bool wait_card = why == RESTORE_CARD && card;
-            if (wait_card && !card_started) {
-                card_started = now;
-                card_budget = armNsToTicks((uint64_t)(budget - tries) * O2N_COMMIT_OOM_WAIT_NS);
-            }
-            uint64_t elapsed = card_started ? now - card_started : 0;
-            if ((card_started && elapsed >= card_budget) ||
-                __atomic_load_n(&g_o2n_phys_owner, __ATOMIC_RELAXED) == tls) {
+        while (o2n_commit_rc_waits(rc)) {
+            uint64_t elapsed = armTicksToNs(armGetSystemTick() - started);
+            uint64_t wait_ns = o2n_commit_aside_wait_ns(c, elapsed);
+            if (!wait_ns || __atomic_load_n(&g_o2n_phys_owner, __ATOMIC_RELAXED) == tls) {
                 break;
             }
             note_retry(why);
@@ -287,13 +294,10 @@ bool o2n_commit_aside_fault(uint64_t far, uint32_t reason)
             }
             /* Snapshot before the attempt to cover a result that arrives
                after submission but before WaitForAddress parks this thread. */
-            if (wait_card) {
-                uint64_t left = armTicksToNs(card_budget - elapsed);
-                svcWaitForAddress(&card->result_seq, ArbitrationType_WaitIfEqual, (s32)seq,
-                                  left < O2N_COMMIT_OOM_WAIT_NS ? left : O2N_COMMIT_OOM_WAIT_NS);
+            if (why == RESTORE_CARD && card) {
+                svcWaitForAddress(&card->result_seq, ArbitrationType_WaitIfEqual, (s32)seq, wait_ns);
             } else {
-                svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
-                tries++;
+                svcSleepThread(wait_ns);
             }
             if (card) {
                 seq = __atomic_load_n(&card->result_seq, __ATOMIC_ACQUIRE);
@@ -309,7 +313,10 @@ bool o2n_commit_aside_fault(uint64_t far, uint32_t reason)
             }
             __atomic_add_fetch(&g_o2n_zram.wait_exhausted, 1, __ATOMIC_RELAXED);
         }
-        o2n_commit_arm_aside(c, !rc);
+        *terminal_rc = o2n_commit_aside_terminal_rc(c, reason, rc);
+        if (*terminal_rc) {
+            note_aside_failure(c, far, lazy, restoring, rc);
+        }
     }
     if (raised) {
         for (unsigned i = 0; i < 4 && own >= 0; i++) {

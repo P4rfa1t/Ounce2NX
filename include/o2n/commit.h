@@ -5,6 +5,10 @@
 #define O2N_COMMIT_REPEAT_MAX 520
 #define O2N_COMMIT_RESTORE_MAX 4000
 #define O2N_COMMIT_RESTORE_TRIES 1000 /* 5 seconds at 5 ms per wait */
+#define O2N_COMMIT_ASIDE_PINNED 0
+#define O2N_COMMIT_ASIDE_REPEAT 1
+#define O2N_COMMIT_ASIDE_PROBE 2
+#define O2N_COMMIT_ASIDE 0xfffe /* retry outside the kernel exception slot */
 
 #ifndef __ASSEMBLER__
 
@@ -41,7 +45,6 @@
 /* Waits for memory after a failed map: 400 x 5 ms = 2 s (commit_asm.s
    has the same values). */
 #define O2N_COMMIT_OOM_WAIT_NS 5000000ull
-#define O2N_COMMIT_ASIDE 0xfffeu /* retry outside the kernel exception slot */
 #define O2N_COMMIT_OOM_TRIES 400u
 
 /* A faulting pc and the lr at the fault: a fault in a shared routine (a
@@ -89,7 +92,6 @@ typedef struct {
        is memory; a wait woken so does not count as a try and is counted in
        g_o2n_oom_woken. Off, oom_gen never moves and every wait is 5 ms. */
     uint32_t oom_want;  /* 0x860 */
-    uint32_t oom_aside; /* 0x864 */
     uint64_t oom_waits; /* 0x868 */
     /* C only through oom_empty. */
     /* Pairs taken out of pcs by o2n_commit_window_pcs (no fault in a window),
@@ -111,7 +113,7 @@ typedef struct {
     uint32_t oom_empty;
     uint32_t oom_tries; /* immutable after boot, zero keeps the original waits */
     uint64_t sup_tls;   /* never wait for a reclaim pass on the supervisor */
-    uint32_t oom_gen;   /* wake generation, separate from the aside flag */
+    uint32_t oom_gen;   /* wake generation */
     uint32_t filling;
     /* Common commit code checks this optional table. It stays NULL for
        direct physical maps. Keep the fault entry offsets above unchanged. */
@@ -166,24 +168,28 @@ static_assert(offsetof(O2nCommit, gave_up) == 0x5c, "commit_asm.s");
 static_assert(offsetof(O2nCommit, pcs) == 0x60, "commit_asm.s");
 static_assert(sizeof(O2nCommitPc) == 32, "commit_asm.s");
 static_assert(offsetof(O2nCommit, oom_want) == 0x860, "commit_asm.s");
-static_assert(offsetof(O2nCommit, oom_aside) == 0x864, "commit_asm.s");
 static_assert(offsetof(O2nCommit, oom_waits) == 0x868, "commit_asm.s");
 static_assert(offsetof(O2nCommit, oom_gen) == 0x10c0, "commit_asm.s");
 static_assert(offsetof(O2nCommit, oom_tries) == 0x10b4, "commit_asm.s");
 
 extern O2nCommit g_o2n_commit;
 
-static inline void o2n_commit_arm_aside(O2nCommit *c, bool success)
+/* The trampoline owns one deadline from the start of this fault's wait.
+   A card signal or a change of retry reason still uses that deadline. */
+static inline uint64_t o2n_commit_aside_wait_ns(const O2nCommit *c, uint64_t elapsed_ns)
 {
-    __atomic_store_n(&c->oom_aside, success && c->oom_tries, __ATOMIC_RELEASE);
+    uint64_t budget = c->oom_tries * O2N_COMMIT_OOM_WAIT_NS;
+    uint64_t left = elapsed_ns < budget ? budget - elapsed_ns : 0;
+    return left < O2N_COMMIT_OOM_WAIT_NS ? left : O2N_COMMIT_OOM_WAIT_NS;
 }
 
-/* A compressed lazy fault always enters the trampoline, even after a
-   configured wait has timed out. Do not restart that entire wait on each
-   refault. The assembly repeat cap still bounds single attempts. */
-static inline uint32_t o2n_commit_aside_tries(const O2nCommit *c, bool restore)
+/* A configured map/restore failure ends on this fault's return trap.
+   Legacy retries, permission repeats and the boot probe can refault. */
+static inline uint32_t o2n_commit_aside_terminal_rc(const O2nCommit *c, uint32_t reason,
+                                                    uint32_t rc)
 {
-    return restore && !__atomic_load_n(&c->oom_aside, __ATOMIC_ACQUIRE) ? 0 : c->oom_tries;
+    return c->oom_tries && (reason == O2N_COMMIT_ASIDE || reason == O2N_COMMIT_ASIDE_PINNED)
+               ? rc : 0;
 }
 
 static inline uint32_t o2n_commit_tries(const O2nCommit *c, uint64_t tls)
@@ -206,7 +212,6 @@ static inline void o2n_commit_wait_setup(O2nCommit *c, uint32_t seconds, uint64_
 {
     c->sup_tls = tls;
     c->oom_tries = (uint32_t)(seconds * 1000000000ull / O2N_COMMIT_OOM_WAIT_NS);
-    o2n_commit_arm_aside(c, true);
 }
 
 /* Words of bitmap needed for cap bytes at 1 << shift per chunk. */

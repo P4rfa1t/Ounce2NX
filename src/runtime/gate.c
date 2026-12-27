@@ -1447,9 +1447,6 @@ static uint32_t gb_ahead_ex(uint64_t addr, uint64_t size, uint32_t svc, bool pin
             rc = gate_gb_attempt(addr, size, NULL, 0, allow_small_ipc);
         }
         if (!o2n_commit_rc_waits(rc) || t >= limit) {
-            if (!rc && t) {
-                o2n_commit_arm_aside(&g_o2n_commit, true);
-            }
             break;
         }
         if (restoring) {
@@ -1488,9 +1485,6 @@ static uint32_t lazy_map_ex(uint64_t addr, uint64_t size, uint32_t svc, bool pin
         (void)map_wait();
         t++;
         rc = o2n_commit_try_range(&g_o2n_commit, addr, size, &chunk);
-        if (!rc) {
-            o2n_commit_arm_aside(&g_o2n_commit, true);
-        }
     }
     if (rc) {
         o2n_commit_note_fail(&g_o2n_commit, chunk, rc);
@@ -2388,9 +2382,6 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
         }
         tries++;
         rc = phys_try(n, in, &change, &now);
-    }
-    if (!rc && n == 0x2C && g_o2n_commit.oom_tries) {
-        o2n_commit_arm_aside(&g_o2n_commit, true);
     }
     r[0] = rc;
     if (n == 0x2C && (change.crossings || in[1] >= PHYS_TRACE_MIN)) {

@@ -99,7 +99,7 @@ def main():
                 extra += avflags
             if name in ("config_ext", "upscale", "slotmap_nvn"):
                 extra += ["-D_DEFAULT_SOURCE"]
-            if name in ("lzram_restore", "zram_card"):
+            if name in ("lzram_restore", "oom_reserve", "zram_card"):
                 extra += ["-DO2N_TEST_THREADS"]
             if name in "membudget oom_reserve rewrite_plan_cache wave3a_config wave3b_mem wave4_nvn zram_card".split():
                 args = [directory / "trial.ini"]

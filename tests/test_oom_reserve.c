@@ -1,7 +1,13 @@
+#define _POSIX_C_SOURCE 200809L
+
 /* Link with src/common/{config,util,patch,peek,log,upscale,bisect}.c.
    Pass a temporary game.ini path as the sole argument. */
 #include <assert.h>
 #include <stdio.h>
+
+#ifdef O2N_TEST_THREADS
+#include <pthread.h>
+#endif
 
 #include "o2n/commit.h"
 #include "o2n/config.h"
@@ -112,23 +118,70 @@ static void check_aside(void)
     assert(O2N_COMMIT_REPEAT_MAX == 520);
     assert(O2N_COMMIT_RESTORE_MAX > O2N_COMMIT_REPEAT_MAX && O2N_COMMIT_RESTORE_MAX <= 4095);
     assert(O2N_COMMIT_RESTORE_TRIES * O2N_COMMIT_OOM_WAIT_NS == 5000000000ull);
-    assert(offsetof(O2nCommit, oom_aside) == 0x864);
+    assert(offsetof(O2nCommit, oom_waits) == 0x868);
     assert(offsetof(O2nCommit, sup_tls) == 0x10b8);
     assert(O2N_COMMIT_ASIDE == 0xfffeu && !o2n_commit_rc_waits(O2N_COMMIT_ASIDE));
     assert(o2n_commit_rc_waits(O2N_COMMIT_RC_LIMIT));
     assert(o2n_commit_rc_waits(O2N_COMMIT_RC_NOMEM));
     o2n_commit_wait_setup(&c, 0, 7);
-    assert(!c.oom_aside && o2n_commit_tries(&c, 8) == O2N_COMMIT_OOM_TRIES);
+    assert(o2n_commit_tries(&c, 8) == O2N_COMMIT_OOM_TRIES);
+    assert(!o2n_commit_aside_wait_ns(&c, 0));
+    assert(!o2n_commit_aside_terminal_rc(&c, O2N_COMMIT_ASIDE_PINNED, O2N_COMMIT_RC_LIMIT));
+    assert(!o2n_commit_aside_terminal_rc(&c, O2N_COMMIT_ASIDE, O2N_COMMIT_RC_NOMEM));
+
     o2n_commit_wait_setup(&c, 120, 7);
-    assert(c.oom_aside && o2n_commit_tries(&c, 8) == 24000);
+    assert(o2n_commit_tries(&c, 8) == 24000);
     assert(o2n_commit_tries(&c, 7) == O2N_COMMIT_OOM_TRIES);
-    o2n_commit_arm_aside(&c, false);
-    assert(!c.oom_aside && c.oom_tries == 24000);
-    assert(!o2n_commit_aside_tries(&c, true));
-    assert(o2n_commit_aside_tries(&c, false) == 24000);
-    o2n_commit_arm_aside(&c, true);
-    assert(c.oom_aside == 1 && o2n_commit_aside_tries(&c, true) == 24000);
+    assert(o2n_commit_aside_terminal_rc(&c, O2N_COMMIT_ASIDE_PINNED, O2N_COMMIT_RC_LIMIT) ==
+           O2N_COMMIT_RC_LIMIT);
+    assert(!o2n_commit_aside_terminal_rc(&c, O2N_COMMIT_ASIDE_PINNED, 0));
+    assert(!o2n_commit_aside_terminal_rc(&c, O2N_COMMIT_ASIDE_REPEAT, O2N_COMMIT_RC_LIMIT));
+    assert(!o2n_commit_aside_terminal_rc(&c, O2N_COMMIT_ASIDE_PROBE, O2N_COMMIT_RC_LIMIT));
+    const uint64_t deadline = 120000000000ull;
+    assert(o2n_commit_aside_wait_ns(&c, 0) == O2N_COMMIT_OOM_WAIT_NS);
+    assert(o2n_commit_aside_wait_ns(&c, deadline - 1500000) == 1500000);
+    assert(!o2n_commit_aside_wait_ns(&c, deadline));
+    assert(!o2n_commit_aside_wait_ns(&c, deadline + 1));
 }
+
+#ifdef O2N_TEST_THREADS
+typedef struct {
+    O2nCommit commit;
+    pthread_barrier_t step;
+} AsideInterleave;
+
+static void *exhaust_aside(void *arg)
+{
+    AsideInterleave *test = arg;
+    const uint64_t deadline = 1000000000ull;
+    assert(!o2n_commit_aside_wait_ns(&test->commit, deadline));
+    uint32_t failure = o2n_commit_aside_terminal_rc(&test->commit, O2N_COMMIT_ASIDE,
+                                                   O2N_COMMIT_RC_LIMIT);
+    pthread_barrier_wait(&test->step);
+    pthread_barrier_wait(&test->step);
+    /* The original slot still reports the original error after the peer
+       maps successfully, and cannot spend another budget on this fault. */
+    assert(failure == O2N_COMMIT_RC_LIMIT);
+    assert(!o2n_commit_aside_wait_ns(&test->commit, deadline));
+    return NULL;
+}
+
+static void check_aside_interleave(void)
+{
+    AsideInterleave test = {0};
+    pthread_t fault;
+    o2n_commit_wait_setup(&test.commit, 1, 7);
+    assert(!pthread_barrier_init(&test.step, NULL, 2));
+    assert(!pthread_create(&fault, NULL, exhaust_aside, &test));
+    pthread_barrier_wait(&test.step);
+    /* A separate fault starts after the first one has exhausted its wait. */
+    assert(o2n_commit_aside_wait_ns(&test.commit, 0) == O2N_COMMIT_OOM_WAIT_NS);
+    assert(!o2n_commit_aside_terminal_rc(&test.commit, O2N_COMMIT_ASIDE, 0));
+    pthread_barrier_wait(&test.step);
+    assert(!pthread_join(fault, NULL));
+    assert(!pthread_barrier_destroy(&test.step));
+}
+#endif
 
 static void check_phys_retry(void)
 {
@@ -167,6 +220,9 @@ int main(int argc, char **argv)
     check_config(argv[1]);
     check_reserve();
     check_aside();
+#ifdef O2N_TEST_THREADS
+    check_aside_interleave();
+#endif
     check_phys_retry();
     const uint64_t need = 0x3c0000;
     const uint64_t sizes[] = {need, 0x780000, 0x6e0000, 2 * MIB, 16 * MIB};
