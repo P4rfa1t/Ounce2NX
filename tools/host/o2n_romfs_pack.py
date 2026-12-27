@@ -705,12 +705,19 @@ class Error(Exception):
     pass
 
 
+def walk_romfs(src):
+    def fail(error):
+        raise error
+
+    return os.walk(src, onerror=fail)
+
+
 def tree(src, skip=()):
     """The files and empty folders of src in the runtime's order: [(path
     relative to src, size, date in ns, is a folder)]; files named in skip
     and macOS' own left out (a folder with nothing else counts as empty)."""
     out = []
-    for dirpath, dirs, names in os.walk(src):
+    for dirpath, dirs, names in walk_romfs(src):
         dirs.sort()
         names = [n for n in names if n not in skip and not mac_file(dirpath, n)]
         rel_dir = os.path.relpath(dirpath, src).replace(os.sep, "/")

@@ -288,7 +288,7 @@ def tree_units(src, skip=()):
     relative to the RomFS folder, offset, size), a big file as its parts;
     smallest first. Files named in skip and macOS' own are left out."""
     units = []
-    for dirpath, dirs, names in os.walk(src):
+    for dirpath, dirs, names in o2n_romfs_pack.walk_romfs(src):
         dirs.sort()
         names = [n for n in names if n not in skip and not o2n_card.mac_file(dirpath, n)]
         for n in sorted(names + dirs):
@@ -324,7 +324,7 @@ def romfs_entries(src, skip=()):
     """Files and empty folders of a RomFS folder: what the runtime's walk
     counts against ROMFS_FOLDER_MAX."""
     n = 0
-    for dirpath, dirs, names in os.walk(src):
+    for dirpath, dirs, names in o2n_romfs_pack.walk_romfs(src):
         names = [x for x in names if x not in skip and not o2n_card.mac_file(dirpath, x)]
         n += len(names) + (0 if dirs or names or dirpath == src else 1)
     return n
@@ -445,6 +445,37 @@ def romfs_source(prof):
 def romfs_destination(folder, version):
     sub = "updates/%d" % version if version else "base"
     return "%s/games/%s/%s" % (ROOT, folder, sub)
+
+
+def check_loose_romfs_space(card, dest, units):
+    """Check known space needs without counting the active pack as free space."""
+    free = card.free_bytes(dest)
+    if free is None or free >= sum(size for _, _, _, size in units):
+        return
+    available = free
+    for _, rel, _, size in units:
+        path = dest + "/" + rel
+        old_size = card.size(path)
+        if old_size == size:
+            continue  # The copy's content check decides whether this file can be reused.
+        part = card.part_of(path)
+        if part != path:
+            available += card.size(part) or 0
+        if size > available:
+            raise o2n_card.CardError("not enough free space for loose RomFS at %s: "
+                                     "%d bytes free, at least %d bytes needed" %
+                                     (dest, free, free - available + size))
+        # A replacement takes its full size before the existing file is removed.
+        available += (old_size or 0) - size
+
+
+def retire_romfs_marker(card, path):
+    """Remove a runtime selection marker before touching the data it selects."""
+    if card.remove(path):
+        return True
+    if card.exists(path):
+        raise o2n_card.CardError("cannot retire %s" % path)
+    return False
 
 
 def push_romfs_units(card, dest, units, full, what="RomFS"):
@@ -762,10 +793,10 @@ def transfer_romfs(card, prof, full, profile, mode, work_dir, src, dest, packs, 
     image_dir = dest + "/" + o2n_romfs_pack.IMAGE_DIR
     marker = image_dir + "/" + o2n_romfs_pack.MANIFEST
     index = dest + "/" + ROMFS_PACK_DIR + "/" + ROMFS_PACK_INDEX
-    recover_image_cleanup(card, image_dir)
+    journal = image_dir + "/manifest.previous.o2n"
     if mode == "indexed":
+        recover_image_cleanup(card, image_dir)
         push_romfs_pack(card, src, dest + "/romfs", full, packs=packs)
-        journal = image_dir + "/manifest.previous.o2n"
         if card.size(journal) is not None and not card.remove(journal):
             raise o2n_card.CardError("cannot remove RomFS cleanup journal %s" % journal)
         if card.size(marker) is not None and not card.remove(marker):
@@ -774,26 +805,31 @@ def transfer_romfs(card, prof, full, profile, mode, work_dir, src, dest, packs, 
     packed = mode == "pack" or (mode is None and
                                 o2n_romfs_pack.exceeds_file_count(src, ROMFS_PACK_THRESHOLD))
     if not packed:
-        _, dest, units = romfs_units(prof)
-        if overlay:
-            units = [unit for unit in units if not os.path.isfile(
-                os.path.join(overlay, os.path.relpath(unit[0], src)))]
-            push_romfs_units(card, dest, tree_units(overlay), True, 'Converted RomFS')
-        if not units:
-            card.mkdirs(dest)
-        push_romfs_units(card, dest, units, full)
-        if card.size(index) is not None and not card.remove(index) and card.size(index) is not None:
-            raise o2n_card.CardError("cannot retire %s" % index)
-        # Switch to loose data only after it is ready. The old chunks can
-        # still be reused by another packed push or removed with Game data.
-        journal = image_dir + "/manifest.previous.o2n"
+        _, loose, units = romfs_units(prof)
+        converted = tree_units(overlay) if overlay else []
+        if converted:
+            replaced = {os.path.normcase(os.path.relpath(path, overlay))
+                        for path, _, _, _ in converted}
+            units = [unit for unit in units
+                     if os.path.normcase(os.path.relpath(unit[0], src)) not in replaced]
+        check_loose_romfs_space(card, loose, converted + units)
+        recover_image_cleanup(card, image_dir)
+        if converted:
+            push_romfs_units(card, loose, converted, True, "Converted RomFS")
+        if not units and not converted:
+            card.mkdirs(loose)
+        push_romfs_units(card, loose, units, full)
+        # Retire the index first so the loose tree takes over when the
+        # higher-priority image marker goes.
+        if card.exists(index):
+            retire_romfs_marker(card, index)
         if card.size(journal) is not None and not card.remove(journal):
             raise o2n_card.CardError("cannot remove RomFS cleanup journal %s" % journal)
-        if (card.size(marker) is not None and not card.remove(marker) and
-                card.size(marker) is not None):
-            raise o2n_card.CardError("cannot unpublish packed RomFS at %s" % marker)
+        if card.exists(marker):
+            retire_romfs_marker(card, marker)
         return {"version": prof["version"], "image_id": None}
 
+    recover_image_cleanup(card, image_dir)
     if work_dir is None:
         work_dir = os.path.join(o2n_profile.work_root(), prof["folder"])
         version = o2n_profile.chosen_version(profile)
@@ -854,22 +890,16 @@ def push_romfs_tree(card, src, dest, full, pack=False, skip=(), what="RomFS", pa
         push_romfs_pack(card, src, dest, full, skip, packs)
         return
     units = tree_units(src, skip)
+    check_loose_romfs_space(card, dest, units)
+    if not units:
+        card.mkdirs(dest)
+    push_romfs_units(card, dest, units, full, what)
     pdest = dest + ROMFS_PACK_SUFFIX
-    if card.is_dir(pdest):
-        print("  removing the packed RomFS %s (the folder replaces it)" % pdest, flush=True)
+    # The runtime selects the pack as long as its index exists. Delete
+    # its parts only after removing the index has published the loose tree.
+    if card.is_dir(pdest) and retire_romfs_marker(card, pdest + "/" + ROMFS_PACK_INDEX):
+        print("  removing the superseded packed RomFS %s" % pdest, flush=True)
         card.remove_tree(pdest)
-    total = sum(u[3] for u in units)
-    parts = sum(1 for u in units if PARTS_SUFFIX + "/" in u[1])
-    print("%s -> %s on %s (%d files%s, %.2f GiB)" %
-          (what, dest, card.label, len(units),
-           ", %d of them parts of big files" % parts if parts else "", total / (1 << 30)),
-          flush=True)
-    done = 0
-    t_start = time.time()
-    for path, rel, base, size in units:
-        done += put_retrying(card, path, dest + "/" + rel, full, base, size, done, total, rel)
-    print("%s done: %.2f GiB in %d min" % (what, total / (1 << 30), (time.time() - t_start) / 60),
-          flush=True)
 
 
 def take_flag(args, flag):
@@ -940,7 +970,7 @@ def cmd_stage_romfs(_card, args):
         park_updates(card, args[0], prof)
         push_romfs(card, prof, full)
         card.finish_lists()
-    except o2n_card.CardError as e:
+    except (o2n_card.CardError, OSError, EOFError, FtpError) as e:
         die(str(e))
     finally:
         card.close()
@@ -1004,11 +1034,8 @@ def dlc_found(path):
     DLC's folder (<version>/romfs or romfs), one of its versions, or its
     romfs; of each DLC the newest version. [] when there are none."""
     def newest(d):
-        try:
-            vs = [int(n) for n in os.listdir(d)
-                  if n.isdigit() and os.path.isdir(os.path.join(d, n, "romfs"))]
-        except OSError:
-            return None
+        vs = [int(n) for n in os.listdir(d)
+              if n.isdigit() and os.path.isdir(os.path.join(d, n, "romfs"))]
         if vs:
             return max(vs), os.path.join(d, str(max(vs)), "romfs")
         return (None, os.path.join(d, "romfs")) if os.path.isdir(os.path.join(d, "romfs")) \
@@ -1046,7 +1073,7 @@ def dlc_tree(romfs):
     """(files, bytes, newest date in ns) of a DLC's RomFS, dump-tool files
     and macOS' own left out."""
     files = size = newest = 0
-    for dirpath, _dirs, names in os.walk(romfs):
+    for dirpath, _dirs, names in o2n_romfs_pack.walk_romfs(romfs):
         for n in names:
             if n in DUMP_TOOL_FILES or o2n_card.mac_file(dirpath, n):
                 continue
@@ -3906,7 +3933,7 @@ def main():
         # Only after a command that went well (die() is SystemExit): one
         # that stopped leaves the folders it changed without a list.
         card.finish_lists()
-    except o2n_card.CardError as e:
+    except (o2n_card.CardError, OSError, EOFError, FtpError) as e:
         die(str(e))
     finally:
         card.close()

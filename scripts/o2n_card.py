@@ -660,6 +660,10 @@ class Card:
     def exists(self, path):
         raise NotImplementedError
 
+    def free_bytes(self, path):
+        """Bytes available at a destination, or None if the backend cannot tell."""
+        return None
+
     def get(self, path, local):
         """Copies a file to the local path."""
         raise NotImplementedError
@@ -1158,6 +1162,12 @@ class LocalCard(Card):
 
     def exists(self, path):
         return os.path.exists(self.at(path))
+
+    def free_bytes(self, path):
+        folder = self.at(path)
+        while not os.path.isdir(folder) and folder != self.root:
+            folder = os.path.dirname(folder)
+        return shutil.disk_usage(folder).free
 
     def size(self, path):
         p = self.at(path)

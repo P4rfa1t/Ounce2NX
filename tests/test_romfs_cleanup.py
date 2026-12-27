@@ -1,4 +1,6 @@
-"""RomFS image cleanup survives interruptions and preserves active data."""
+"""RomFS transfers preserve active data through interrupted copies and cleanup."""
+import errno
+import os
 import sys
 import tempfile
 import unittest
@@ -67,6 +69,144 @@ class ImageCleanupTests(unittest.TestCase):
             sdftp.recover_image_cleanup(self.card, self.directory)
         self.assertTrue(self.card.exists(self.old_chunk))
         self.assertTrue(self.card.exists(self.journal))
+
+
+class LooseRomfsTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.src = root / "romfs"
+        self.src.mkdir()
+        (self.src / "first").write_bytes(b"new")
+        nested = self.src / "nested"
+        nested.mkdir()
+        (nested / "second").write_bytes(b"new contents")
+        mount = root / "card"
+        mount.mkdir()
+        self.card = sdftp.o2n_card.LocalCard(str(mount))
+        self.prof = {"folder": "sample", "version": 0, "exefs": str(root / "exefs")}
+        self.game = sdftp.romfs_destination("sample", 0)
+        dlc_id = "%016x" % 0x1001
+        self.dlc = {"id": dlc_id, "index": 1, "on": True, "romfs": str(self.src)}
+        self.loose = "%s/games/sample/dlc/%s/romfs" % (sdftp.ROOT, dlc_id)
+        self.packed = self.loose + sdftp.ROMFS_PACK_SUFFIX
+        self.index = self.packed + "/" + sdftp.ROMFS_PACK_INDEX
+        self.part = self.packed + "/0"
+        previous = root / "previous"
+        previous.mkdir()
+        (previous / "first").write_bytes(b"old")
+        built = root / "built"
+        pack.build(str(previous), str(built), log=lambda line: None)
+        self.old_index = (built / "index").read_bytes()
+        self.old_part = (built / "0").read_bytes()
+        self.card.put_bytes(self.old_index, self.index, quiet=True)
+        self.card.put_bytes(self.old_part, self.part, quiet=True)
+
+    def push_dlc(self):
+        sdftp.push_dlc(self.card, self.prof, [self.dlc], full=True)
+
+    def assert_pack_active(self):
+        self.assertEqual(self.card.read(self.index), self.old_index)
+        self.assertEqual(self.card.read(self.part), self.old_part)
+
+    def test_disconnect_then_retry(self):
+        send = self.card.send
+
+        def disconnect(local, base, size, part, progress):
+            self.assert_pack_active()
+            if part.endswith("/second.part"):
+                Path(self.card.at(part)).write_bytes(b"new")
+                raise ConnectionError("simulated disconnect")
+            return send(local, base, size, part, progress)
+
+        with patch.object(self.card, "send", side_effect=disconnect):
+            with self.assertRaises(SystemExit):
+                self.push_dlc()
+        self.assert_pack_active()
+        self.assertEqual(self.card.read(self.loose + "/first"), b"new")
+        self.assertFalse(self.card.exists(self.loose + "/nested/second"))
+        # The remaining file can reuse the space occupied by its partial copy.
+        with patch.object(self.card, "free_bytes", return_value=len(b" contents")):
+            self.push_dlc()
+        self.assertFalse(self.card.exists(self.packed))
+        self.assertEqual(self.card.read(self.loose + "/nested/second"), b"new contents")
+
+    def test_insufficient_space_before_and_during_copy(self):
+        with patch.object(self.card, "free_bytes", return_value=3), \
+                patch.object(self.card, "put", wraps=self.card.put) as put:
+            with self.assertRaisesRegex(sdftp.o2n_card.CardError, "not enough free space"):
+                self.push_dlc()
+            put.assert_not_called()
+        self.assert_pack_active()
+        self.assertFalse(self.card.exists(self.loose))
+
+        with patch.object(self.card, "free_bytes", return_value=None), \
+                patch.object(self.card, "send", side_effect=OSError(errno.ENOSPC, "card is full")):
+            with self.assertRaises(SystemExit):
+                self.push_dlc()
+        self.assert_pack_active()
+
+    def test_cannot_remove_index_keeps_pack(self):
+        remove = self.card._remove
+        with patch.object(self.card, "_remove", side_effect=lambda path: path != self.index and remove(path)):
+            with self.assertRaisesRegex(sdftp.o2n_card.CardError, "cannot retire"):
+                self.push_dlc()
+        self.assert_pack_active()
+        self.assertEqual(self.card.read(self.loose + "/nested/second"), b"new contents")
+
+    def test_unreadable_subdirectory_aborts_inventory_and_transfers(self):
+        scan = os.scandir
+
+        def unreadable(path):
+            if Path(path) == self.src / "nested":
+                raise PermissionError(errno.EACCES, "cannot scan", path)
+            return scan(path)
+
+        def transfer():
+            sdftp.transfer_romfs(self.card, self.prof, True, "unused", "loose", None,
+                                 str(self.src), self.game, {}, None)
+
+        with patch.object(os, "scandir", side_effect=unreadable), \
+                patch.object(self.card, "put", wraps=self.card.put) as put:
+            for operation in (self.push_dlc, transfer, lambda: sdftp.dlc_tree(self.src),
+                              lambda: pack.tree(self.src)):
+                with self.subTest(operation=operation), self.assertRaisesRegex(PermissionError, "nested"):
+                    operation()
+            put.assert_not_called()
+        self.assert_pack_active()
+
+    def test_base_retires_higher_priority_image_marker_last(self):
+        index = self.game + "/" + sdftp.ROMFS_PACK_DIR + "/index"
+        image = self.game + "/" + pack.IMAGE_DIR
+        marker = image + "/" + pack.MANIFEST
+        manifest = pack.Manifest("0123456789abcdef", 5, 5, (5,))
+        chunk = image + "/" + next(manifest.chunks())[0]
+        self.card.put_bytes(self.old_index, index, quiet=True)
+        self.card.put_bytes(self.old_part, index.rsplit("/", 1)[0] + "/0", quiet=True)
+        self.card.put_bytes(b"old!!", chunk, quiet=True)
+        self.card.put_bytes(manifest.encode(), marker, quiet=True)
+        overlay = self.src.parent / "overlay"
+        overlay.mkdir()
+        (overlay / "first").write_bytes(b"converted")
+        remove = self.card._remove
+
+        def check_publication(path):
+            if path == index or path == marker:
+                self.assertEqual(self.card.read(self.game + "/romfs/first"), b"converted")
+                self.assertEqual(self.card.read(self.game + "/romfs/nested/second"), b"new contents")
+            if path == index:
+                self.assertEqual(self.card.read(marker), manifest.encode())
+            if path == marker:
+                self.assertFalse(self.card.exists(index))
+            return remove(path)
+
+        with patch.object(self.card, "_remove", side_effect=check_publication):
+            sdftp.transfer_romfs(self.card, self.prof, True, "unused", "loose", None,
+                                 str(self.src), self.game, {}, str(overlay))
+        self.assertFalse(self.card.exists(marker))
+        self.assertFalse(self.card.exists(index))
+        self.assertEqual(self.card.read(chunk), b"old!!")
 
 
 if __name__ == "__main__":
