@@ -280,6 +280,10 @@ extern O2nGatePhys g_o2n_gate_phys;
    last one or final; nothing before the game's first map. */
 void o2n_gate_phys_status(bool final);
 
+/* memory_hide_runtime = on (o2n/config.h). Boot, before the game's modules
+   are loaded: notes the runtime's own used memory, which lazy memory then
+   leaves out of what the game is told (gate.c). */
+void o2n_gate_note_own_use(void);
 /* Switches the game's heap to lazy memory (launcher thread, before entry). */
 void o2n_gate_lazy_setup(uint64_t base, uint64_t b, uint64_t cap, uint64_t heap,
                          uint64_t alias);

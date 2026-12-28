@@ -1905,6 +1905,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_tiled_cache must be off, on or alternate", O2N_GAME_INFO_NAME,
              gi->tiled_cache_bad_line);
     }
+    if (gi->memory_hide_runtime_bad_line) {
+        FAIL("%s line %u: memory_hide_runtime must be on or off", O2N_GAME_INFO_NAME,
+             gi->memory_hide_runtime_bad_line);
+    }
     if (gi->cached_pools_bad_line) {
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
@@ -2160,6 +2164,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     const O2nModuleLayout *last = &g_b.lay.mod[g_b.lay.count - 1];
     uint64_t modules_end = last->offset + last->size;
+    /* Before anything of the game is in memory: what is used now is the
+       runtime's own (memory_hide_runtime, gate.c). */
+    if (gi->memory_hide_runtime && gi->memory == O2N_MEMORY_LAZY) {
+        o2n_gate_note_own_use();
+    }
     log_memory("before load");
     o2n_logfile_pump();
 

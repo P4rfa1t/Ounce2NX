@@ -540,6 +540,15 @@ typedef struct {
        pass for a thread waiting for memory or a failed map does
        (o2n/rpace.h). */
     uint32_t reclaim_urgent_below_mib;
+    /* memory_hide_runtime = off | on (off, the default): with lazy memory,
+       the runtime's own used memory before the game loads is left out of
+       the used and total memory the game is told of (GetInfo 6, 7, 21, 22),
+       so the free memory it sees stays the same (gate.c
+       o2n_gate_note_own_use). For a game that checks its used memory
+       against a limit at boot. An invalid line sets
+       memory_hide_runtime_bad_line; the boot refuses. */
+    bool memory_hide_runtime;
+    uint32_t memory_hide_runtime_bad_line;
     /* memory_wait_wake = off | on (default off): a game thread whose map
        failed for want of memory is woken as soon as a reclaim gives memory
        back, instead of sleeping 5 ms between tries. A bad value sets

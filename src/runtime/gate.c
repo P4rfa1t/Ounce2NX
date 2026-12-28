@@ -227,6 +227,34 @@ void o2n_gate_reset(void)
 
 static uint64_t raw_info(uint32_t id);
 
+/* memory_hide_runtime: the runtime's own use (its image, heap and set-up)
+   before the game's modules are loaded, UsedMemorySize and
+   UsedNonSystemMemorySize then. With lazy memory it is left out of the used
+   and the total memory the game is told (lazy_info), so the game sees what
+   it uses itself, as on a Switch 2 where there is no runtime; total minus
+   used, which games size their heaps from, stays the same. A game that
+   checks its used memory against a limit at boot stops otherwise: Zelda:
+   Ocarina of Time stops past about 250 MiB, and a title WhiteCoreWebUI ran
+   compared 294 MiB, 176 of them the runtime's, against 137. The idea and
+   this code are WhiteCoreWebUI's, from the switch1-4gb fork of Ounce2NX
+   (commit 2e96055). 0 while the key is off. Not reset with the gate. */
+static uint64_t g_own_used7, g_own_used22;
+
+void o2n_gate_note_own_use(void)
+{
+    g_own_used7 = raw_info(7);
+    g_own_used22 = raw_info(22);
+    O2N_INFO("lazy memory: the runtime's own use before the game loads, %lu MiB (%lu MiB "
+             "non-system), is left out of the used and total memory the game is told "
+             "(memory_hide_runtime)",
+             (unsigned long)(g_own_used7 >> 20), (unsigned long)(g_own_used22 >> 20));
+}
+
+static uint64_t less_own(uint64_t v, uint64_t own)
+{
+    return v > own ? v - own : 0;
+}
+
 void o2n_gate_lazy_setup(uint64_t base, uint64_t b, uint64_t cap, uint64_t heap,
                          uint64_t alias)
 {
@@ -787,16 +815,18 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
         v = g->lazy_cap;
         break;
     case 6: /* TotalMemorySize */
-        v = g->lazy_used7 + g->lazy_heap;
+        v = less_own(g->lazy_used7 + g->lazy_heap, g_own_used7);
         break;
     case 21: /* TotalNonSystemMemorySize */
-        v = g->lazy_used22 + g->lazy_heap;
+        v = less_own(g->lazy_used22 + g->lazy_heap, g_own_used22);
         break;
     case 7:    /* UsedMemorySize */
     case 22: { /* UsedNonSystemMemorySize */
         uint64_t raw = raw_info(id), mapped = o2n_commit_bytes(&g_o2n_commit);
         v = (raw > mapped ? raw - mapped : 0) + HEAP_HEADROOM +
             __atomic_load_n(&g_o2n_commit.limit, __ATOMIC_ACQUIRE);
+        /* As for the totals above: the free memory told stays the same. */
+        v = less_own(v, id == 7 ? g_own_used7 : g_own_used22);
         break;
     }
     default:
