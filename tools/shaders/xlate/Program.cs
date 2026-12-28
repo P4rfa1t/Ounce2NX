@@ -170,6 +170,10 @@ sealed class Accessor : IGpuAccessor
     public bool QueryHostSupportsNonConstantTextureOffset() => H("QueryHostSupportsNonConstantTextureOffset", true);
     // GLSL (and so uam) takes textureGatherOffsets' four offsets as constants only; one offset may be a register
     public bool QueryHostSupportsNonConstantTextureGatherOffsets() => H("QueryHostSupportsNonConstantTextureGatherOffsets", false);
+    // GLSL takes one register offset on textureGatherOffset only: a texelFetchOffset, textureOffset and the like with
+    // one gets it added to the coordinates instead (exact for texelFetch; for the others offset / textureSize, at the
+    // LOD textureQueryLod gives in pixel shaders and the base level elsewhere). uam refused those shaders before.
+    public bool QueryHostSupportsNonConstantSampleOffset() => H("QueryHostSupportsNonConstantSampleOffset", !Glsl);
     public bool QueryHostSupportsScaledVertexFormats() => H("QueryHostSupportsScaledVertexFormats", true);
     public bool QueryHostSupportsSeparateSampler() => H("QueryHostSupportsSeparateSampler", true);
     public bool QueryHostSupportsShaderBallot() => H("QueryHostSupportsShaderBallot", true);

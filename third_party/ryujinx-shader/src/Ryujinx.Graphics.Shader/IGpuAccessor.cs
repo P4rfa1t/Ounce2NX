@@ -474,6 +474,16 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// Queries host support for a single offset that is not a constant on a lookup other than a gather
+        /// (texelFetchOffset, textureOffset, textureLodOffset, textureGradOffset).
+        /// </summary>
+        /// <returns>True if the host takes it from a register, false if only a constant one (GLSL, where only textureGatherOffset takes a register)</returns>
+        bool QueryHostSupportsNonConstantSampleOffset()
+        {
+            return QueryHostSupportsNonConstantTextureOffset();
+        }
+
+        /// <summary>
         /// Queries host support scaled vertex formats, where a integer value is converted to floating-point.
         /// </summary>
         /// <returns>True if the host support scaled vertex formats, false otherwise</returns>

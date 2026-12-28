@@ -301,11 +301,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
 
             bool needsOffsetsEmulation = hasOffsets && !gpuAccessor.QueryHostSupportsTextureGatherOffsets();
 
+            bool isGather = (texOp.Flags & TextureFlags.Gather) != 0;
+
             // Ounce2NX (from nxnative): per-texel gather offsets (TLD4.PTP) from registers have their own query: GLSL's
             // textureGatherOffsets takes constant offsets only, while one offset may come from a register.
+            // Ounce2NX: so does one offset on a lookup other than a gather: GLSL's texelFetchOffset, textureOffset and the
+            // like take a constant only (uam: "parameter `in offset' must be a constant expression"), while
+            // textureGatherOffset takes a register.
             bool supportsRuntimeOffset = hasOffsets
                 ? gpuAccessor.QueryHostSupportsNonConstantTextureGatherOffsets()
-                : gpuAccessor.QueryHostSupportsNonConstantTextureOffset();
+                : isGather
+                    ? gpuAccessor.QueryHostSupportsNonConstantTextureOffset()
+                    : gpuAccessor.QueryHostSupportsNonConstantSampleOffset();
 
             bool hasInvalidOffset = needsOffsetsEmulation || ((hasOffset || hasOffsets) && !supportsRuntimeOffset);
 
@@ -316,7 +323,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 return node;
             }
 
-            bool isGather = (texOp.Flags & TextureFlags.Gather) != 0;
             bool hasDerivatives = (texOp.Flags & TextureFlags.Derivatives) != 0;
             bool intCoords = (texOp.Flags & TextureFlags.IntCoords) != 0;
             bool hasLodBias = (texOp.Flags & TextureFlags.LodBias) != 0;
