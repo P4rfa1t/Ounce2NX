@@ -89,6 +89,11 @@ this takes depend on the game. Keep the outputs outside the checkout.
    before the folders for each one (`dlc2` for an ID ending in `002`), so a
    DLC turned on later needs no new pack.
 
+   Some games compress RomFS files with Zstandard dictionaries. Keep their
+   `romfs/Pack/ZsDic.pack.zs` with the rest of RomFS (a DLC's too, if it has
+   one): the extractor loads those dictionaries and picks the one each file
+   names.
+
 3. Translate, compile and pack them:
 
    ```bash

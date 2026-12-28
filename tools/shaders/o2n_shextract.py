@@ -29,7 +29,8 @@ digits of SHA-256 over the control section's first 0x48 bytes, with +0x30..
 Where the shaders are looked for:
   - ExeFS main (NSO): GLSLC outputs (magic 0x19866891) and BNSH files;
   - every RomFS file: GLSLC outputs and BNSH files in the file, after zstd
-    decompression (magic 28 b5 2f fd) or Koei Tecmo's chunked zlib; SARC
+    decompression (magic 28 b5 2f fd, with the game's own dictionaries from
+    romfs/Pack/ZsDic.pack.zs when its frames name one) or Koei Tecmo's chunked zlib; SARC
     archives store members uncompressed, so their BNSH files are found too;
   - agl's shader archives (.sharcb, magic BAHS: the agl and gsys resource
     packs of Nintendo's engine) and agl's NDSR pack (its dynamic
@@ -233,8 +234,79 @@ except ImportError:
         _zstd = None
 
 
+# Some games (Nintendo's engine titles among them) compress their RomFS files
+# with Zstandard dictionaries. The dictionaries are in one SARC archive,
+# romfs/Pack/ZsDic.pack.zs, and each frame's header names the one it needs by
+# ID. Without it, such a frame does not decompress at all.
+_ZSTD_DICTS = {}
+
+
+def set_zstd_dictionaries(contents):
+    """Worker initializer: dictionary objects cannot be sent through a process pool."""
+    global _ZSTD_DICTS
+    _ZSTD_DICTS = {}
+    if _zstd is not None:
+        for raw in contents:
+            dictionary = _zstd.ZstdDict(raw)
+            previous = _ZSTD_DICTS.get(dictionary.dict_id)
+            if previous is not None and previous.dict_content != raw:
+                raise ValueError("conflicting Zstandard dictionary ID %d" % dictionary.dict_id)
+            _ZSTD_DICTS[dictionary.dict_id] = dictionary
+
+
+def load_zstd_dictionaries(romfs, *more):
+    """The game's own dictionaries (romfs/Pack/ZsDic.pack.zs, then the same
+    archive in each of the RomFS folders `more`, a DLC's), set for this
+    process; [] when the game has none. No outside dictionary and no
+    game-specific ID is used."""
+    contents = []
+    if _zstd is not None:  # else every zstd file is skipped, and the summary says so
+        for d in (romfs,) + more:
+            path = os.path.join(d, "Pack", "ZsDic.pack.zs")
+            if os.path.isfile(path):
+                contents += [raw for raw in read_zstd_dictionaries(path) if raw not in contents]
+    set_zstd_dictionaries(contents)
+    return contents
+
+
+def read_zstd_dictionaries(path):
+    """The Zstandard dictionaries in one ZsDic.pack.zs archive."""
+    with open(path, "rb") as f:
+        data = _zstd.decompress(f.read())  # the dictionary archive needs no dictionary
+    if len(data) < 0x20 or data[:4] != b"SARC":
+        raise ValueError("%s is not a SARC dictionary archive" % path)
+    endian = {b"\xff\xfe": "<", b"\xfe\xff": ">"}.get(data[6:8])
+    if endian is None:
+        raise ValueError("%s has an invalid SARC byte order" % path)
+    header_size = struct.unpack_from(endian + "H", data, 4)[0]
+    start = struct.unpack_from(endian + "I", data, 12)[0]
+    if header_size + 12 > len(data) or data[header_size:header_size + 4] != b"SFAT":
+        raise ValueError("%s has no valid SFAT" % path)
+    fat_size, count = struct.unpack_from(endian + "HH", data, header_size + 4)
+    table = header_size + fat_size
+    if fat_size < 12 or table + count * 16 > start or start > len(data):
+        raise ValueError("%s has an invalid SARC file table" % path)
+    contents = []
+    for i in range(count):
+        a, b = struct.unpack_from(endian + "II", data, table + i * 16 + 8)
+        if a > b or start + b > len(data):
+            raise ValueError("%s has a dictionary outside its archive" % path)
+        raw = data[start + a:start + b]
+        if raw[:4] == b"\x37\xa4\x30\xec":  # Zstandard dictionary magic
+            contents.append(raw)
+    return contents
+
+
 def zstd_decompress(d):
-    return None if _zstd is None else _zstd.decompress(bytes(d))
+    if _zstd is None:
+        return None
+    d = bytes(d)
+    dictionary_id = _zstd.get_frame_info(d).dictionary_id
+    dictionary = _ZSTD_DICTS.get(dictionary_id)
+    if dictionary_id and dictionary is None:
+        raise RuntimeError("Zstandard dictionary %d is missing; keep Pack/ZsDic.pack.zs "
+                           "in the dump's romfs folder (and a DLC's in its own)" % dictionary_id)
+    return _zstd.decompress(d, zstd_dict=dictionary)
 
 
 # --- control sections and keys ------------------------------------------------
@@ -1809,6 +1881,10 @@ def main():
     if len(args) != 3:
         sys.exit(__doc__)
     exefs, romfs, out = args
+    try:
+        dictionaries = load_zstd_dictionaries(romfs, *(d for _, d in sorted(extra.items())))
+    except (RuntimeError, ValueError) as e:
+        sys.exit("o2n_shextract: %s" % e)
     main_nso = os.path.join(exefs, "main")
     if not os.path.isfile(main_nso):
         sys.exit("o2n_shextract: no main in %s" % exefs)
@@ -1855,7 +1931,8 @@ def main():
     conflicts = []
     results = {}
     programs = set()
-    with cf.ProcessPoolExecutor(jobs_n) as ex:
+    with cf.ProcessPoolExecutor(jobs_n, initializer=set_zstd_dictionaries,
+                                initargs=(dictionaries,)) as ex:
         futures = [ex.submit(scan_files, n, group, out, nros)
                    for n, group in enumerate(batches(jobs))]
         done = 0
