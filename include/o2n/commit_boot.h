@@ -12,15 +12,21 @@
    register checked, the cost of a fault, mapping ahead of an SVC), reserves
    the ranges from libnx and switches the gate to it. If the aliases cannot
    be set up or fail the self-test, the heap is the alias region range
-   itself, as without aliased. chunk_shift: log2 of the chunk size. Returns
+   itself, as without aliased. chunk_shift: log2 of the chunk size.
+   diagnostics: also tests atomics on misaligned addresses. Returns
    false, with the reason logged, if lazy memory cannot be used; the game
    then gets the real heap. */
-bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased);
+bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased, bool diagnostics);
 
 /* Diagnostics at boot, before the game runs: maps 128 MiB of the heap in its
    chunks, then in pages of 2 MiB, and logs what a read costs in each
    (o2n/pagewalk.h). The range is given back. */
 void o2n_commit_page_probe(void);
+
+/* Turns the maps of whole 2 MiB on (o2n/commit.h, Blocks). free_mib:
+   lazy_block_free_mib (o2n/config.h). At the end of the boot, after the
+   self-tests, which look at single chunks. */
+void o2n_commit_large_pages(uint32_t free_mib);
 
 /* One status line (and, if final, the faulting pcs). Nothing if lazy memory
    is off. */

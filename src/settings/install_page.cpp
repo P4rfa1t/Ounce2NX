@@ -19,7 +19,6 @@
 #include "games.hpp"
 #include "install.h"
 #include "kit.hpp"
-#include "o2n/packed.h"
 #include "screens.hpp"
 #include "usb.h"
 
@@ -147,25 +146,6 @@ bool stopped(void* ctx)
     return s->cancel || s->leave;
 }
 
-// The games list has a title that holds its game from now on, not only after
-// its first start. That does the same, so a failure is only logged.
-void enter(uint64_t tid)
-{
-    char dir[512] = "", err[512] = ""; // the desktop build's stand-in folder can be long
-    O2nPacked p;
-    struct stat st;
-    uint32_t rc = o2n_ui_entry_open(tid, dir, sizeof(dir));
-    if (rc) {
-        brls::Logger::error("install: the title's entry did not open (0x{:x})", rc);
-        return;
-    }
-    if (stat((std::string(dir) + "/" + O2N_PACKED_NAME).c_str(), &st) == 0 &&
-        o2n_packed_enter(dir, root().c_str(), &p, err, sizeof(err)) != 0) {
-        brls::Logger::error("install: the title's entry: {}", err);
-    }
-    o2n_ui_entry_close();
-}
-
 O2nNspEnd install(Stationed s, const O2nNspSource& src, const std::string& file)
 {
     char name[256];
@@ -181,7 +161,7 @@ O2nNspEnd install(Stationed s, const O2nNspSource& src, const std::string& file)
     });
     O2nNspEnd end;
     if (o2n_nsp_install(&src, &s->target, go, s.get(), &end) == O2N_NSP_OK) {
-        enter(end.title_id);
+        enterTitle(end.title_id);
     }
     o2n_ui_stay_awake(false);
     brls::sync([s, title, end, file] {
@@ -252,7 +232,8 @@ void fromCard(Stationed s, const std::string& path)
         return;
     }
     std::setvbuf(f, nullptr, _IONBF, 0); // else newlib reads it 1 KiB at a time
-    O2nNspSource src = {f, path.c_str(), (uint64_t)st.st_size, fileOpen, fileRead, nullptr};
+    O2nNspSource src = {f, path.c_str(), (uint64_t)st.st_size, fileOpen, fileRead, nullptr,
+                        false};
     install(s, src, path);
     std::fclose(f);
     settle(s);
@@ -311,7 +292,6 @@ class InstallPage : public Pane
                 }
                 auto r = new Row(fit(name.substr(0, name.size() - 4), 20, 900), Row::Kind::Action);
                 r->setValue(sizeText((uint64_t)st.st_size));
-                r->setHelp("Installs it");
                 r->onPress([this, path] {
                     if (!s->running) {
                         std::lock_guard<std::mutex> hold(s->lock);

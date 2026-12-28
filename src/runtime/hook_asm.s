@@ -141,27 +141,90 @@ o2n_probe_entry:
     .size o2n_probe_entry, . - o2n_probe_entry
 
 // The SDK's memset, from its hook veneer (include/o2n/zerofill.h): zero fills
-// of at least 0x20000 bytes go to o2n_zero_fill while it is on; every other
-// call runs the original from its second instruction (its first, cbz x2, is
-// done here). x16 and x17 are free at a function entry.
+// of at least 0x20000 bytes go to o2n_zero_fill while it is on; o2n_memset_fill
+// does every other call in the SDK's place.
     .global o2n_memset_entry
     .type o2n_memset_entry, %function
     .balign 16
 o2n_memset_entry:
-    cbz  x2, 1f
-    adrp x16, g_o2n_zero_fill
-    add  x16, x16, :lo12:g_o2n_zero_fill
-    ldr  x17, [x16]             // body
-    tst  w1, #0xff
-    b.ne 2f
     cmp  x2, #0x20, lsl #12     // O2N_ZERO_FILL_MIN
-    b.lo 2f
-    ldr  w16, [x16, #8]         // on
-    cbz  w16, 2f
+    b.lo o2n_memset_fill
+    tst  w1, #0xff
+    b.ne o2n_memset_fill
+    adrp x16, g_o2n_zero_fill
+    ldr  w16, [x16, :lo12:g_o2n_zero_fill] // on
+    cbz  w16, o2n_memset_fill
     b    o2n_zero_fill
-2:  br   x17
-1:  ret
     .size o2n_memset_entry, . - o2n_memset_entry
+
+// o2n_memset_fill(dst, c, n): memset. The SDK's takes ten branches and more
+// to its loop and fills 32 bytes a round. Here the ends are written first, up
+// to 64 bytes each, one over the other in a short fill; a loop over whole
+// cache lines writes what is left, zeros with dc zva where the CPU lets
+// programs use it. Changes x8..x11 only, no FP register.
+    .global o2n_memset_fill
+    .type o2n_memset_fill, %function
+    .balign 64
+o2n_memset_fill:
+    and  w8, w1, #0xff
+    add  x9, x0, x2             // the end
+    orr  w8, w8, w8, lsl #8
+    cmp  x2, #16
+    orr  w8, w8, w8, lsl #16
+    orr  x8, x8, x8, lsl #32
+    b.lo 4f
+    stp  x8, x8, [x0]
+    stp  x8, x8, [x9, #-16]
+    cmp  x2, #32
+    b.ls 3f
+    stp  x8, x8, [x0, #16]
+    stp  x8, x8, [x9, #-32]
+    cmp  x2, #64
+    b.ls 3f
+    stp  x8, x8, [x0, #32]
+    stp  x8, x8, [x0, #48]
+    stp  x8, x8, [x9, #-64]
+    stp  x8, x8, [x9, #-48]
+    cmp  x2, #128
+    b.ls 3f
+    add  x10, x0, #64
+    sub  x11, x9, #64
+    and  x10, x10, #~63         // the first line not written whole
+    sub  x11, x11, x10          // bytes up to the last 64: at least 1
+    cbnz x8, 1f
+    cmp  x2, #256
+    b.lo 1f
+    adrp x8, g_o2n_zero_fill
+    ldr  w8, [x8, :lo12:g_o2n_zero_fill + 4] // zva
+    cbnz w8, 2f
+    mov  x8, #0
+1:  stp  x8, x8, [x10]
+    stp  x8, x8, [x10, #16]
+    subs x11, x11, #64
+    stp  x8, x8, [x10, #32]
+    stp  x8, x8, [x10, #48]
+    add  x10, x10, #64
+    b.hi 1b
+    ret
+2:  dc   zva, x10
+    subs x11, x11, #64
+    add  x10, x10, #64
+    b.hi 2b
+3:  ret
+4:  tbz  w2, #3, 5f            // 8..15
+    str  x8, [x0]
+    stur x8, [x9, #-8]
+    ret
+5:  tbz  w2, #2, 6f            // 4..7
+    str  w8, [x0]
+    stur w8, [x9, #-4]
+    ret
+6:  cbz  x2, 3b
+    strb w8, [x0]               // 1..3
+    tbz  w2, #1, 3b
+    sturh w8, [x9, #-2]
+    ret
+    .size o2n_memset_fill, . - o2n_memset_fill
 
 // The SDK's StandardAllocator::Free(this, p) (o2n/freedrop.h): a page-aligned
 // block, while the drop is on, goes to o2n_free_drop first; then the original
@@ -189,15 +252,3 @@ o2n_free_entry:
 1:  ldr  x17, [x16]             // body
     br   x17
     .size o2n_free_entry, . - o2n_free_entry
-
-// o2n_memset_orig(dst, c, n): the original memset.
-    .global o2n_memset_orig
-    .type o2n_memset_orig, %function
-    .balign 16
-o2n_memset_orig:
-    cbz  x2, 1f
-    adrp x16, g_o2n_zero_fill
-    ldr  x16, [x16, :lo12:g_o2n_zero_fill]
-    br   x16
-1:  ret
-    .size o2n_memset_orig, . - o2n_memset_orig

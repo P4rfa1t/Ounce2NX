@@ -148,7 +148,27 @@ typedef struct {
     /* Passes for a waiting thread that said something: they gave memory back
        or count in oom_empty. */
     uint32_t oom_answers;
+    /* Give-backs of chunks in progress (o2n_commit_drop, _drop_range,
+       _reclaim), and the address of the block being mapped whole (0: none).
+       Each side writes its own, then reads the other's: a block is not
+       mapped whole during a give-back, and a chunk of a block being mapped
+       is not given back nor taken by RAM compression. */
+    uint32_t dropping;
+    uint64_t block;
+    /* Maps a whole block, without the chunks' RAM compression words
+       (o2n_commit_blocks; NULL: chunk by chunk). */
+    O2nCommitMapFn map_block;
+    uint64_t blocks;    /* blocks mapped whole */
+    uint64_t blocks_ahead; /* of them, for a touch of one chunk */
 } O2nCommit;
+
+/* Blocks. The kernel puts 2 MiB that are mapped with one call, at an address
+   that is a multiple of it, in one page. Mapped in smaller parts they stay
+   in small pages, and the processor then has to look up addresses far more
+   often. So 2 MiB with no chunk mapped in them are mapped whole where a
+   range covers them all (o2n_commit_try_range), or for the first touch of
+   one of their chunks (o2n_heap_map_owned, lazy_block_free_mib). */
+#define O2N_COMMIT_BLOCK_SHIFT 21
 
 #define O2N_ZREC_BUSY 0xffffffffu
 /* On probation (RAM compression, o2n/zram.h): the game is shown out of the
@@ -309,8 +329,9 @@ int32_t o2n_commit_zero_pages(const O2nCommit *c, uint64_t addr, uint32_t page,
    (freshly mapped memory reads zero; o2n/zerofill.h): calls fill(ctx, a, n)
    for the parts that must be written, which are the partial chunks at either
    end, the runs of mapped chunks, or the whole range when it is not inside
-   [base, base + limit) or covers no whole chunk. Returns the chunks left
-   alone. Reads the bitmap only; game-thread safe. */
+   [base, base + limit) or covers no whole chunk. A chunk of a block that is
+   being mapped whole counts as mapped. Returns the chunks left alone. Only
+   reads c; game-thread safe. */
 typedef void (*O2nCommitFillFn)(void *ctx, uint64_t addr, uint64_t size);
 uint64_t o2n_commit_zero_fill(const O2nCommit *c, uint64_t addr, uint64_t size,
                               O2nCommitFillFn fill, void *ctx);
@@ -318,15 +339,17 @@ uint64_t o2n_commit_zero_fill(const O2nCommit *c, uint64_t addr, uint64_t size,
 /* Gives back the mapped chunk at addr (any address in it) whose content is
    no longer needed: marks it unmapped, then unmaps it; a later touch maps a
    fresh, zero chunk. Returns 0 (also when it was not mapped), or the unmap's
-   result (it then stays marked mapped). If another thread marked it again
+   result (it then stays marked mapped), or O2N_COMMIT_RC_AGAIN while its
+   block is being mapped (it stays, too). If another thread marked it again
    meanwhile, it is mapped again (with c->map). The caller makes sure nothing
    uses the chunk: a write between the steps is lost. */
 uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap);
 
-/* What o2n_commit_drop_range did with the mapped chunks of its range. */
+/* What o2n_commit_drop_range did with the mapped chunks of its range, those
+   of a block being mapped among them. */
 typedef struct {
     uint64_t dropped; /* given back */
-    uint64_t kept;    /* left, because want said so */
+    uint64_t kept;    /* left, because want said so or their block is being mapped */
     uint64_t refused; /* left, because the kernel did not let their memory go */
 } O2nCommitDrops;
 typedef bool (*O2nCommitWantFn)(void *ctx, uint64_t idx);
@@ -395,6 +418,23 @@ typedef enum {
    (src/runtime/reclaim.c). */
 O2nReclaimResult o2n_commit_reclaim(O2nCommit *c, uint64_t addr, uint64_t size,
                                     const O2nReclaimOps *ops);
+
+/* Turns blocks on (map: the whole block's map) or off (NULL). At boot, after
+   the self-tests: they look at single chunks. */
+void o2n_commit_blocks(O2nCommit *c, O2nCommitMapFn map);
+/* Whether addr's block lies whole in [base, base + limit) with no chunk
+   marked mapped. */
+bool o2n_commit_block_free(const O2nCommit *c, uint64_t addr);
+/* Maps addr's block whole, if it is free and nothing is in the way (blocks
+   off, another block being mapped, a give-back in progress), and marks its
+   chunks. ahead: all but addr's own chunk, which the caller marks (a map for
+   a touch of that chunk). False: nothing was marked; the caller maps the
+   chunk alone. Safe on any thread, concurrently with faults. */
+bool o2n_commit_map_block(O2nCommit *c, uint64_t addr, bool ahead);
+/* Whether chunk idx is in the block being mapped now: RAM compression, which
+   has marked the chunk busy (and fenced) before it asks, leaves it alone, a
+   zero fill writes to it, and a give-back of a range counts it as kept. */
+bool o2n_commit_block_held(const O2nCommit *c, uint64_t idx);
 
 /* Marks chunk idx mapped. Returns true if this call set it. */
 bool o2n_commit_mark(O2nCommit *c, uint64_t idx);

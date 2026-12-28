@@ -68,6 +68,14 @@ void o2n_cpu_begin(O2nCpuTable *t);
 /* The CPU time thread tid ran since the last pass; cpu is its total. */
 uint64_t o2n_cpu_delta(O2nCpuTable *t, uint64_t tid, uint64_t cpu);
 
+/* The core (0..2) the runtime's graphics thread keeps off. It runs above
+   every game thread: one that may use a single core waits as long as that
+   thread is there, while the others move to a free core. work: the ticks
+   those tied threads of each core ran in the last span ticks; now: the core
+   it keeps off so far. Another core takes over once its tied threads ran a
+   twentieth of the span and a quarter more than those of the core now. */
+int o2n_tied_core(int now, const uint64_t work[3], uint64_t span);
+
 /* The n largest values seen, largest first. */
 typedef struct {
     uint64_t id;

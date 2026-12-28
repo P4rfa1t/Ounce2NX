@@ -115,6 +115,9 @@ void o2n_texture_note(const O2nConfig *cfg, char *out, size_t outsz);
  */
 void o2n_run_words(const char *summary, char *words, size_t wordssz, char *reason,
                    size_t reasonsz);
+/* The summary is of a run that got going and then stopped by itself: a
+   crash, no memory left, or the same error again and again. */
+bool o2n_run_failed(const char *summary);
 /* The network pack on the card (O2N_FG_PACK_PATH) as far as its header
    tells: head holds the file's first len bytes (len 0: no file), size is
    its full size, and abi the pack version this build accepts (32 bytes;

@@ -289,6 +289,36 @@ bool o2n_packed_fits(const char *nsp_root, O2nPacked *out)
     return strcmp(build, out->update) == 0;
 }
 
+bool o2n_packed_version(const char *entry, char *out, size_t outsz)
+{
+    char path[O2N_PATH_MAX], line[32] = "";
+    snprintf(path, sizeof(path), "%s/%s", entry, O2N_BUILT_NAME);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        if (!fgets(line, sizeof(line), f)) {
+            line[0] = 0;
+        }
+        fclose(f);
+    }
+    O2nPacked p;
+    snprintf(path, sizeof(path), "%s/%s", entry, O2N_PACKED_NAME);
+    const char *built = trim(line);
+    if (!*built && o2n_packed_read(path, &p)) {
+        built = p.runtime;
+    }
+    bool known = *built >= '0' && *built <= '9';
+    o2n_strlcpy(out, known ? built : O2N_BUILT_LAST_WITHOUT, outsz);
+    return known;
+}
+
+bool o2n_packed_built(const char *entry, const char *version, char *out, size_t outsz)
+{
+    char built[32];
+    bool known = o2n_packed_version(entry, built, sizeof(built));
+    snprintf(out, outsz, "Ounce2NX %s%s", built, known ? "" : " or older");
+    return o2n_version_cmp(built, version) < 0;
+}
+
 int o2n_packed_enter(const char *nsp_root, const char *card_root, O2nPacked *out, char *err,
                      size_t errsz)
 {

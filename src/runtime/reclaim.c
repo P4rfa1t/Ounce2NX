@@ -18,6 +18,7 @@
 #include "o2n/gfx.h"
 #include "o2n/giveback.h"
 #include "o2n/loader.h"
+#include "o2n/misalign.h"
 #include "o2n/reclaim.h"
 #include "o2n/heapalias.h"
 #include "o2n/oompass.h"
@@ -122,11 +123,13 @@ static uint32_t g_refused_told; /* O2N_GATE_REFUSED_* reasons logged */
    run, and the frames presented by then. */
 static uint64_t g_low_win = UINT64_MAX, g_low_run = UINT64_MAX;
 static uint32_t g_low_win_frame, g_low_run_frame;
-/* The runtime heap (O2N_LAUNCHER_HEAP): the most malloc took from it at a
-   tick (newlib keeps no peak), at most every 100 ms; logged when it grew. */
-#define HEAP_SAMPLE_NS 100000000ull
-static uint64_t g_heap_most, g_heap_used, g_heap_logged;
-static u64 g_heap_sampled;
+/* newlib's own figures of the runtime heap (O2N_LAUNCHER_HEAP): what malloc
+   has of it now (the first field, arena; the others are mallinfo's) and the
+   most it had. mallinfo() itself visits every free block with malloc's lock
+   held: not on this thread, which runs above the game's, at every tick. */
+extern struct mallinfo __malloc_current_mallinfo;
+extern unsigned long __malloc_max_sbrked_mem;
+static uint64_t g_heap_logged; /* the most taken at the last log line */
 
 static struct {
     uint64_t passes, bytes, runs, busy, not_zero, failed, skipped, refused, pauses;
@@ -824,6 +827,10 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
             g_stat.refused++;
             ok = false;
         }
+        const uint64_t at = __atomic_load_n(&g_o2n_misalign.at, __ATOMIC_ACQUIRE);
+        if (at) {
+            held_range(NULL, at & ~15ull, 16);
+        }
         /* The pools as they are now, for the own runs (sorted, no lock). */
         own_ok = ok && g_own_on && !g_held_full && own_spans();
     }
@@ -925,21 +932,14 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
     return ok;
 }
 
-/* A background pass's work while the game runs: at a low priority on any
-   application core, then the thread's priority and cores as they were. */
-typedef struct {
-    s32 prio, ideal;
-    u64 mask;
-    bool low, wide;
-} LowPrio;
-
 /* 1 while a background pass has the supervisor at RECLAIM_SCAN_PRIORITY, 2
    once the run watchdog gave it its own priority back (boot.c) because it
    got no CPU there: later passes keep its priority. */
 volatile uint32_t g_o2n_reclaim_low;
 
-static void lower(LowPrio *l, u32 prio, s32 core)
+static void lower(O2nLowPrio *l, volatile uint32_t *flag, u32 prio, s32 core)
 {
+    l->flag = flag;
     l->prio = -1;
     l->ideal = 0;
     l->mask = 0;
@@ -950,27 +950,32 @@ static void lower(LowPrio *l, u32 prio, s32 core)
     l->wide = have_mask && R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, core,
                                                             RECLAIM_SCAN_CORES));
     uint32_t off = 0;
-    l->low = have_prio && __atomic_compare_exchange_n(&g_o2n_reclaim_low, &off, 1, false,
-                                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    l->low = have_prio && __atomic_compare_exchange_n(flag, &off, 1, false, __ATOMIC_ACQ_REL,
+                                                      __ATOMIC_ACQUIRE);
     if (l->low && R_FAILED(svcSetThreadPriority(CUR_THREAD_HANDLE, prio))) {
         l->low = false;
-        __atomic_store_n(&g_o2n_reclaim_low, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(flag, 0, __ATOMIC_RELEASE);
     }
 }
 
-static void low_enter(LowPrio *l)
+void o2n_low_enter(O2nLowPrio *l, volatile uint32_t *flag)
 {
-    lower(l, RECLAIM_SCAN_PRIORITY, -3);
+    lower(l, flag, RECLAIM_SCAN_PRIORITY, -3);
+}
+
+static void low_enter(O2nLowPrio *l)
+{
+    o2n_low_enter(l, &g_o2n_reclaim_low);
 }
 
 /* A whole pass that makes no pauses (the heap as aliases), off the core of
    the game's main thread. One for a waiting thread also runs below the main
    thread, but above the game's workers: some thread waits for it. The fast
    parts of a background pass keep their priority on the other two cores. */
-static void aside_enter(LowPrio *l, bool urgent)
+static void aside_enter(O2nLowPrio *l, bool urgent)
 {
     if (urgent) {
-        lower(l, RECLAIM_WAIT_PRIORITY, RECLAIM_ASIDE_CORE);
+        lower(l, &g_o2n_reclaim_low, RECLAIM_WAIT_PRIORITY, RECLAIM_ASIDE_CORE);
         return;
     }
     l->low = false;
@@ -979,18 +984,17 @@ static void aside_enter(LowPrio *l, bool urgent)
                                                RECLAIM_ASIDE_CORES));
 }
 
-/* The priority first, then the cores: the reverse of low_enter. Back on core
+/* The priority first, then the cores: the reverse of o2n_low_enter. Back on core
    0 alone while still low, the supervisor waits there behind the game's
    threads, and a background pass leaves once for every chunk it packs: in
    a battle that held a pass for over 5 s, with enough CPU now and then that
    the run watchdog never saw it starve. */
-static void low_leave(const LowPrio *l)
+void o2n_low_leave(const O2nLowPrio *l)
 {
     if (l->low) {
         svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)l->prio);
         uint32_t on = 1; /* 2 stays */
-        __atomic_compare_exchange_n(&g_o2n_reclaim_low, &on, 0, false, __ATOMIC_ACQ_REL,
-                                    __ATOMIC_ACQUIRE);
+        __atomic_compare_exchange_n(l->flag, &on, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     }
     if (l->wide) {
         svcSetThreadCoreMask(CUR_THREAD_HANDLE, l->ideal, (u32)l->mask);
@@ -999,10 +1003,10 @@ static void low_leave(const LowPrio *l)
 
 static void prescan_low(uint64_t want)
 {
-    LowPrio lp;
+    O2nLowPrio lp;
     low_enter(&lp);
     prescan(want, true);
-    low_leave(&lp);
+    o2n_low_leave(&lp);
     bool low = lp.low, wide = lp.wide;
     if (!g_stat.bg_noted) {
         g_stat.bg_noted = true;
@@ -1184,13 +1188,13 @@ static void zram_pass(uint64_t want, uint64_t *got, uint64_t pause_ns, uint64_t 
                     if (oom_hurry(background) || !o2n_zram_copy_cold(g_zc[i])) {
                         continue;
                     }
-                    LowPrio lp;
+                    O2nLowPrio lp;
                     if (background) {
                         low_enter(&lp);
                     }
                     g_zr[i] = o2n_zram_pack_copied(g_zc[i]);
                     if (background) {
-                        low_leave(&lp);
+                        o2n_low_leave(&lp);
                     }
                 }
                 mark(&g_mark_give, "first compressed chunks given back");
@@ -1251,7 +1255,7 @@ static void zram_pass(uint64_t want, uint64_t *got, uint64_t pause_ns, uint64_t 
             continue;
         }
         mark(&g_mark_copy, "first RAM compression copies");
-        LowPrio lp;
+        O2nLowPrio lp;
         if (background) {
             low_enter(&lp);
         }
@@ -1259,7 +1263,7 @@ static void zram_pass(uint64_t want, uint64_t *got, uint64_t pause_ns, uint64_t 
             g_zr[i] = oom_hurry(background) ? 0 : o2n_zram_prepare(g_zc[i]);
         }
         if (background) {
-            low_leave(&lp);
+            o2n_low_leave(&lp);
         }
         uint32_t next = 0;
         int more = 0;
@@ -1525,16 +1529,6 @@ static void oom_run_check(u64 now)
 static bool tick(void)
 {
     u64 t = armGetSystemTick();
-    if (!g_heap_sampled || armTicksToNs(t - g_heap_sampled) >= HEAP_SAMPLE_NS) {
-        g_heap_sampled = t;
-        struct mallinfo mi = mallinfo();
-        if ((uint64_t)mi.uordblks > g_heap_used) {
-            g_heap_used = (uint64_t)mi.uordblks;
-        }
-        if ((uint64_t)mi.arena > g_heap_most) {
-            g_heap_most = (uint64_t)mi.arena;
-        }
-    }
     oom_run_check(t);
     uint64_t left = free_bytes();
     uint32_t frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
@@ -1585,7 +1579,7 @@ static bool tick(void)
         spare = o2n_oompass_spare(g_oom_pass_at ? spare : 0, armTicksToNs(now - g_oom_pass_at));
     }
     O2nOomPass waiting = {spare, __atomic_load_n(&g_o2n_commit.oom_waits, __ATOMIC_ACQUIRE), 0};
-    LowPrio aside;
+    O2nLowPrio aside;
     const bool no_pauses = o2n_heap_alias_on();
     if (no_pauses) {
         aside_enter(&aside, oom);
@@ -1594,7 +1588,7 @@ static bool tick(void)
                         oom ? &waiting : NULL,
                         oom ? "of the supervisor for a failed map" : "of the supervisor", &end);
     if (no_pauses) {
-        low_leave(&aside);
+        o2n_low_leave(&aside);
     }
     g_last_got = got;
     if (oom && end != PASS_NOT_RUN) {
@@ -1694,6 +1688,25 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed)
     g_last_now = now;
     PassEnd end;
     return pass(want, false, false, failed, NULL, "on the graphics service thread for a GPU map", &end);
+}
+
+uint64_t o2n_heap_taken(void)
+{
+    return __atomic_load_n(&__malloc_current_mallinfo.arena, __ATOMIC_RELAXED);
+}
+
+uint64_t o2n_heap_in_use(uint64_t age_ns)
+{
+    static uint64_t counted, inside; /* when the free blocks were counted, their bytes */
+    const uint64_t now = armGetSystemTick();
+    const uint64_t at = __atomic_load_n(&counted, __ATOMIC_RELAXED);
+    if (!at || armTicksToNs(now - at) >= age_ns) {
+        const struct mallinfo mi = mallinfo();
+        __atomic_store_n(&inside, (uint64_t)mi.fordblks, __ATOMIC_RELAXED);
+        __atomic_store_n(&counted, now, __ATOMIC_RELAXED);
+    }
+    const uint64_t taken = o2n_heap_taken(), in = __atomic_load_n(&inside, __ATOMIC_RELAXED);
+    return taken > in ? taken - in : 0;
 }
 
 /* The largest block one allocation gets, to 64 KiB, below hi. */
@@ -1887,11 +1900,13 @@ void o2n_reclaim_log_status(bool final)
                  (unsigned long)(g_low_run >> 20), g_low_run_frame);
     }
     g_low_win = UINT64_MAX;
-    if (g_heap_most > g_heap_logged || final) {
-        g_heap_logged = g_heap_most;
-        O2N_INFO("memory: the runtime heap had at most %lu KiB taken (of %lu MiB), %lu KiB in use",
-                 (unsigned long)(g_heap_most >> 10), (unsigned long)(O2N_LAUNCHER_HEAP >> 20),
-                 (unsigned long)(g_heap_used >> 10));
+    const uint64_t most = __atomic_load_n(&__malloc_max_sbrked_mem, __ATOMIC_RELAXED);
+    if (most > g_heap_logged || final) {
+        g_heap_logged = most;
+        O2N_INFO("memory: the runtime heap had at most %lu KiB taken (of %lu MiB), %lu KiB in use "
+                 "now",
+                 (unsigned long)(most >> 10), (unsigned long)(O2N_LAUNCHER_HEAP >> 20),
+                 (unsigned long)(o2n_heap_in_use(0) >> 10));
     }
     if (!g_ready || !g_stat.passes) {
         return;

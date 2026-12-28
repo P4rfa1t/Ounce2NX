@@ -269,8 +269,9 @@ static bool parts_scan(const char *path, uint32_t *count, uint64_t *total)
 }
 
 /* Adds everything under root/rel (rel "" for the root itself).
-   Uses libnx fsFsOpenDirectory + fsDirRead in batches to get both entry type
-   and file_size without O(N^2) per-file FAT32 stat() scans. */
+   A folder is read with fsDirRead: its entries carry their type and size, so
+   no file is looked up again by its path, which takes the SD card's file
+   system longer the more files the folder has. */
 #define ROMFS_DIR_BATCH 32
 
 static bool walk(Walk *w, const char *root, const char *rel)
@@ -288,7 +289,8 @@ static bool walk(Walk *w, const char *root, const char *rel)
         return false;
     }
     FsDir d;
-    Result rc = fsFsOpenDirectory(sd, sd_path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &d);
+    Result rc = fsFsOpenDirectory(sd, sd_path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles,
+                                  &d);
     if (R_FAILED(rc)) {
         O2N_ERR("romfs: cannot list %s (0x%x)", sd_path, rc);
         return false;

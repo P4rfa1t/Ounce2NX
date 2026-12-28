@@ -243,9 +243,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             context.SubgroupBarrier();
 
             // Ounce2NX: one loop over the 8 words of k for the four outputs (rows g and g + 8, columns 2t and 2t + 1), each output's
-            // multiply-adds in the same order as before. Unrolled, the body took about 150 temporaries, and GLSL inlines it at every
-            // call: agl's NDSR upscaler networks (agl_ndsr*.pck, about 190 HMMAs each) needed 95,000-105,000, past the 65,472 TGSI
-            // indexes, and uam refused them. The loop keeps a few dozen a call (Mesa does not unroll a body this large).
+            // multiply-adds in the order of k. The GLSL compiler inlines this function at every call, and an upscaler network has
+            // about 190 HMMAs: unrolled, its module is twice as large and takes many times longer to build.
             Operand[] rowBase = [context.IAdd(bse, context.ShiftLeft(g, Const(3))), context.IAdd(bse, context.ShiftLeft(g8, Const(3)))];
             Operand[] colBase = new Operand[2];
 

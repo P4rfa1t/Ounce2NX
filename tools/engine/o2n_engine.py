@@ -71,9 +71,10 @@ Commands:
   remove <folder> <part>[,<part>...] [--dry-run]
                               delete parts of the game on the card
                               (scripts/sdftp.py rm-game): romfs other dlc
-                              code pack fix movies logs settings title,
+                              code pack fix movies logs settings,
                               other:<version> or dlc:<ID> (one version or
-                              DLC), or all; they come off the copy record
+                              DLC), or all; they come off the copy record.
+                              The NSPs in install/ stay
   remove-local <folder> <part>[,<part>...] [--dry-run]
                               delete what the app made for the game on this
                               computer: nsp, pack (its own, never one chosen
@@ -125,6 +126,9 @@ Commands:
   pull-logs                   each game's logs and crash reports, into
                               private/logs/<time> (scripts/sdftp.py pull-logs)
   push-settings               the settings app, build/Ounce2NX.nro
+  push-keys                   the console keys Update title in the settings app
+                              needs, out of O2N_KEYS (scripts/sdftp.py
+                              push-keys); error no_keys: the file has none
   nup-info <file.nup>         what a NUP container holds (tools/host/o2n_nup.py)
   nup <folder> <file.nup> [<parent>]
                               write the update the profile is made for (each
@@ -134,7 +138,9 @@ Commands:
                               <parent>/<name>/updates/<version>/ (<name>:
                               the file's name without .nup; default
                               <parent>: the file's folder), and choose it
-                              as the game's dump; the DLC of the game the
+                              as the game's dump. A base game that is the
+                              update by its code counts as it; the DLC of
+                              the game the
                               NUP holds go to <name>/dlc/<id>/<version>/,
                               where the game's page finds them
   dump-root <folder> <path>   choose the game's dump from its dump folder
@@ -282,7 +288,7 @@ import tempfile
 import threading
 import time
 
-PROTOCOL = "1.28"
+PROTOCOL = "1.29"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OWN_REPO = os.path.dirname(os.path.dirname(HERE))
 SCRIPTS = os.path.join(OWN_REPO, "scripts")
@@ -734,24 +740,28 @@ except ImportError:
 """
 
 
+def keys_check():
+    """(whether the keyset has what a title needs, its path or what is wrong
+    with it, its path)."""
+    kp = keys_path()
+    if not os.path.isfile(kp):
+        # A keyset chosen and gone is named; none yet needs no words.
+        return False, "%s not found" % kp if os.environ.get("O2N_KEYS") else "", kp
+    try:
+        names = keys_names(kp)
+    except OSError as e:
+        return False, "%s cannot be read (%s)" % (kp, e), kp
+    ok = "header_key" in names and any(n.startswith("key_area_key_application_") for n in names)
+    return ok, kp if ok else "%s has no header_key or application key area keys" % kp, kp
+
+
 def doctor_checks():
     out = []
     v = sys.version_info
     out.append(check("python", "Python", ["all"], v >= (3, 10),
                      "%d.%d.%d" % (v.major, v.minor, v.micro)))
 
-    kp = keys_path()
-    if os.path.isfile(kp):
-        try:
-            names = keys_names(kp)
-            ok = "header_key" in names and any(n.startswith("key_area_key_application_")
-                                               for n in names)
-            detail = kp if ok else "%s has no header_key or application key area keys" % kp
-        except OSError as e:
-            ok, detail = False, "%s cannot be read (%s)" % (kp, e)
-    else:
-        # A keyset chosen and gone is named; none yet needs no words.
-        ok, detail = False, "%s not found" % kp if os.environ.get("O2N_KEYS") else ""
+    ok, detail, kp = keys_check()
     out.append(check("keys", "Console keys", ["nsp"], ok, detail, path=kp))
 
     nso = os.path.join(REPO, "build", "o2n-game.nso")
@@ -1146,6 +1156,16 @@ def dump_wrong(info, exefs=None, version=None):
     return pm.wrong_update(info["version"] if version is None else version) if bad else None
 
 
+def version_of_code(info, module, nros):
+    """The version the profile is made for that a game's code is, or None
+    (o2n_profile.version_of_code)."""
+    pm = profile_mod()
+    try:
+        return pm.version_of_code(profile_dir(info["folder"]), info["versions"], module, nros)
+    except pm.ProfileError as e:
+        raise Failure("bad_profile", str(e))
+
+
 # --- the dump's folder ---------------------------------------------------
 # A dump folder holds base/exefs (the game as sold) and updates/<version>/exefs,
 # each with its romfs beside it. The game's dump is the exefs of the version
@@ -1284,6 +1304,16 @@ def cmd_dump_root(args):
         cmd_set_local([args[0], "exefs=" + pick["exefs"]])
         return {"root": root, "exefs": pick["exefs"], "version": pick["version"],
                 "candidates": cands}
+    base = next((c for c in cands if c["version"] == 0 and 0 not in info["versions"]), None)
+    if base and not good and not any(c["version"] in info["versions"] for c in cands):
+        # A dump with an update in it, in the base game's folder.
+        pm = profile_mod()
+        v = version_of_code(
+            info, lambda mod: pm.nso_module_id(os.path.join(base["exefs"], mod)),
+            pm.nrr_hashes(os.path.join(os.path.dirname(base["exefs"]), "romfs")))
+        if v is not None:
+            raise Failure("bad_dump", "The base folder in %s is %s" % (root, version_name(v, info)),
+                          "Move it to updates/%d, then choose the folder again" % v)
     found = [version_name(c["version"], info) for c in (good if len(good) > 1 else cands)
              if c["version"] is not None]  # (a hand-made exefs has none)
     found = ", ".join(found[:-1]) + " and " + found[-1] if len(found) > 1 else "".join(found)
@@ -2253,14 +2283,8 @@ def pictures_tool():
                                                           "o2n_pictures.py")
 
 
-# Raised when o2n_pictures.py makes a game's pictures otherwise than before,
-# so that the ones an older app made are made again: for games with a size
-# table (their packs' copies change too since 2), and for the others.
-PICTURES_MADE_TABLE, PICTURES_MADE = 2, 1
-
-
 def pictures_made(info):
-    return PICTURES_MADE_TABLE if info["pictures"]["table"] else PICTURES_MADE
+    return profile_mod().pictures_made(info["pictures"])
 
 
 def pictures_key(info):
@@ -2862,7 +2886,9 @@ def cmd_nup(args):
     and romfs, <name> the file's name without .nup, <parent> by default the
     file's folder. The
     code is checked against the profile's module_id lines before the RomFS
-    is written. The new exefs folder becomes the game's dump."""
+    is written. The new exefs folder becomes the game's dump.
+    A NUP without that update whose base game is it by those lines (a dump
+    with the update in it, packed as the base game) is written as the update."""
     if len(args) not in (2, 3):
         raise Failure("usage", "usage: nup <folder> <file.nup> [<parent folder>]")
     folder = args[0]
@@ -2877,31 +2903,37 @@ def cmd_nup(args):
     out = os.path.join(parent, nup_folder_name(nup))
     pm = profile_mod()
     emit("progress", task="nup", done=0, total=0, unit="bytes", text="Reading the NUP")
-    weight = {}
-    if info["several_versions"]:
-        # Each version the profile is made for that the NUP holds (none: the
-        # newest, and the tool says what the NUP holds).
-        held = nup_tool(["info", nup], need_zstd=False)["packages"]
-        for p in held:
-            if p["kind"] in ("base", "update") and not p["empty"]:
-                v = 0 if p["kind"] == "base" else p["version"]
-                if v in info["versions"]:
-                    weight[v] = weight.get(v, 0) + max(1, p["bytes"])
-        vers = sorted(weight)
-        if not vers:
-            have = sorted({0 if p["kind"] == "base" else p["version"] for p in held
-                           if p["kind"] in ("base", "update") and not p["empty"]})
-            names = [version_name(v, info) for v in have]
-            names = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else \
-                "".join(names) or "no game"
-            raise Failure("no_package", "This NUP holds %s, but %s is needed" % (
-                names, made_for(info)), "Choose a NUP of %s" % made_for(info))
-    else:
-        vers = [info["version"]]
+    # Each version the profile is made for that the NUP holds, and its bytes.
+    held = {}
+    for p in nup_tool(["info", nup], need_zstd=False)["packages"]:
+        if p["kind"] in ("base", "update") and not p["empty"]:
+            v = 0 if p["kind"] == "base" else p["version"]
+            held[v] = held.get(v, 0) + max(1, p["bytes"])
+    weight = {v: n for v, n in held.items() if v in info["versions"]}
+    merged = None  # the update the base game is
+    if not weight and 0 in held and info["versions"]:
+        code = nup_tool(["code", nup])
+        merged = version_of_code(
+            info, lambda mod: bytes.fromhex(code["modules"].get(mod, "")), code["nros"])
+        if merged is not None:
+            weight[merged] = held[0]
+            emit("log", level="info", text="The base game in this NUP is %s" %
+                 version_name(merged, info))
+    vers = sorted(weight)
+    if not vers and info["several_versions"]:
+        names = [version_name(v, info) for v in sorted(held)]
+        names = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else \
+            "".join(names) or "no game"
+        raise Failure("no_package", "This NUP holds %s, but %s is needed" % (
+            names, made_for(info)), "Choose a NUP of %s" % made_for(info))
+    if not vers:
+        vers = [info["version"]]  # the tool says what the NUP holds
     made = {}  # version: the package folder this run made (removed on a wrong update)
     new_out = not os.path.lexists(out)  # then all of it is this run's
 
     def sel(v):
+        if merged is not None:
+            return ["--version", "0", "--as-version", str(v)]
         return ["--version", str(v)] if v is not None else []
 
     def refuse_wrong(r, v):
@@ -3621,8 +3653,18 @@ def uam_changed(folder, built):
     if not old or not os.path.isfile(uam):
         return False
     try:
-        return bool(shbuild_mod().uam_reaches(uam, old, old_id))
+        sb = shbuild_mod()
+        return bool(sb.uam_reaches(uam, old, old_id, sb.record_calls(built.get("pack") or "")))
     except Exception:  # a broken checkout: no advice rather than no state
+        return False
+
+
+def own_shaders_changed(folder, pack):
+    """Whether the profile has other shaders written for the game, or other
+    lines for its shader pack, than this pack was built with."""
+    try:
+        return shbuild_mod().recipe_changed(pack, profile_dir(folder))
+    except (Exception, SystemExit):  # a broken checkout: no advice rather than no state
         return False
 
 
@@ -3663,7 +3705,7 @@ def chosen_pack_advice(folder, pack):
         sb = shbuild_mod()
         old, old_id = sb.read_uam_record(pack)
         if old:
-            if os.path.isfile(uam) and sb.uam_reaches(uam, old, old_id):
+            if os.path.isfile(uam) and sb.uam_reaches(uam, old, old_id, sb.record_calls(pack)):
                 return "The shader compiler has changed"
             return None
         sig = []
@@ -3722,8 +3764,12 @@ def pack_state(info, folder):
             # A rebuild compiles only the shaders the new uam changes
             # (tools/shaders/uam/changes.json).
             return False, "The shader compiler has changed"
+        if own_shaders_changed(folder, pack):
+            return False, "The game's own shaders have changed"
         return True, pack
     advice = chosen_pack_advice(folder, pack)
+    if not advice and own_shaders_changed(folder, pack):
+        advice = "The game's own shaders have changed"
     if advice:
         return False, advice
     return True, pack
@@ -4572,9 +4618,11 @@ def reconcile_copied(sd, card, on_card, folders=None):
         title = sd.o2n_profile.title_name(prof["name"], prof["folder"])
         # A stopped copy's .part file and the modules the game saved are not
         # the copied part.
-        parts = [p for p in sd.RM_PARTS if p != "fix"] if prof["folder"] in on_card else ["title"]
-        have = {p for p, path in sd.rm_targets(card, prof["folder"], title, parts)
+        parts = [p for p in sd.RM_PARTS if p != "fix"] if prof["folder"] in on_card else []
+        have = {p for p, path in sd.rm_targets(card, prof["folder"], parts)
                 if not path.endswith(".part") and not path.endswith("/modules")}
+        if sd.titles_there(card, title):
+            have.add("title")
         several = bool(sd.o2n_profile.versions(os.path.join(d, folder)))
         if prof["folder"] in on_card:
             names = card.list("%s/games/%s" % (sd.ROOT, prof["folder"]))
@@ -4839,14 +4887,13 @@ def remove_movies(sd, card, d, folder):
 REMOVE_RECORDS = {"romfs": ("romfs",), "other": (), "dlc": ("dlc",), "code": ("code",),
                   "pack": ("pack",),
                   "fix": ("pack",),
-                  "movies": ("movies",), "logs": (), "settings": (), "title": ("title",),
-                  "all": COPY_PARTS}
+                  "movies": ("movies",), "logs": (), "settings": (), "all": COPY_PARTS}
 # "other": offered only for a profile of several versions (remove_titles).
 REMOVE_TITLES = (("romfs", "Game data"), ("other", "Other versions"), ("dlc", "DLC"),
                  ("code", "Game code"),
                  ("pack", "Shader pack"),
                  ("fix", "Shader fix pack"), ("movies", "Movie pack"), ("logs", "Logs"),
-                 ("settings", "Settings"), ("title", "Title"))
+                 ("settings", "Settings"))
 
 
 def remove_card_rows(info, folder):
@@ -4927,9 +4974,8 @@ def cmd_remove(args, via):
 
     def fn(sd, card):
         prof = sd.read_profile(d)
-        title = sd.o2n_profile.title_name(prof["name"], prof["folder"])
         if dry:
-            targets = sd.remove_game(card, prof["folder"], title, parts, dry=True)
+            targets = sd.remove_game(card, prof["folder"], parts, dry=True)
             return {"would": [{"part": p, "path": path} for p, path in targets]}
         ours = record_is_cards(folder, read_card_id(sd, card))
         if ours:
@@ -4941,10 +4987,6 @@ def cmd_remove(args, via):
             records = [r for p in parts if p in REMOVE_RECORDS for r in REMOVE_RECORDS[p]]
             if "code" in parts and sd.o2n_profile.versions(d):
                 records.append("ini")
-            if "all" not in parts and installed_title(read_copied(folder)):
-                # Installed from this computer: the title file in install/
-                # is not what was installed.
-                records = [r for r in records if r != "title"]
             drop_copied(folder, records, keep_title="all" not in parts)
             drop_copied_dlc(folder, [i for k, i in (sd.rm_item(p) or ("", "") for p in parts)
                                      if k == "dlc"])
@@ -4955,7 +4997,7 @@ def cmd_remove(args, via):
             if count[0] % 25 == 1:
                 emit("progress", task="remove", done=count[0], total=0, unit="files",
                      text="Removing")
-        targets = sd.remove_game(card, prof["folder"], title, parts, done=done)
+        targets = sd.remove_game(card, prof["folder"], parts, done=done)
         if ours:
             # The code and data of a removed version, and what is left to
             # remove one by one (state's remove).
@@ -5216,6 +5258,7 @@ def cmd_push(args, via):
     before = read_copied(folder)
     # The title copied before its file was removed on the card.
     removed_title = read_copied_doc(folder).get("removed_title")
+    recorded = bool(read_copied_doc(folder))
     if args[1] == "module-dump":
         # The first run of a game that loads modules, from its module dump
         # NSP (one with the game's files is installed, not copied).
@@ -5266,7 +5309,7 @@ def cmd_push(args, via):
         info["packed"] or args[1] == "module-dump") else None
 
     def fn(sd, card):
-        nonlocal todo, before, removed_title, info
+        nonlocal todo, before, removed_title, recorded, info
         game = sd.read_profile(d)["folder"]
         if not same_card(folder, card_id(sd, card)):
             # Another SD card than the last copy: it gets everything.
@@ -5274,6 +5317,7 @@ def cmd_push(args, via):
                                            "starts over.")
             before = {}
             removed_title = None
+            recorded = False
             if args[1] == "changed":
                 todo = changed_pushes(copy_state(info, folder))
             elif args[1] == "module-dump":
@@ -5354,12 +5398,15 @@ def cmd_push(args, via):
     with_card(via, fn)
     # A title that was sent is installed again on the console, unless it is
     # the one copied before (its file removed on the console since).
-    title = any("/install/" in p for p in sent)
     # Of the same title ID: the module dump NSP installed for the game's
     # first run (title_before).
     dump_rec = before.get(MODULE_DUMP) if isinstance(before.get(MODULE_DUMP), dict) else None
     old = before.get("title") if isinstance(before.get("title"), dict) else \
         removed_title if isinstance(removed_title, dict) else dump_rec
+    # After an uninstall the same NSP is still in install/: not sent, but to
+    # install again. Without a record nothing says it was uninstalled.
+    title = any("/install/" in p for p in sent) or \
+        (recorded and old is None and any("title" in PUSH_RECORDS.get(p, ()) for p in todo))
     if args[1] == "module-dump":
         same = dump_rec is not None and \
             dump_rec.get("stamp") == file_stamp(module_dump_path(info))
@@ -5445,6 +5492,16 @@ def cmd_push_settings(_args, via):
     def fn(sd, card):
         sd.cmd_push_settings(card, [])
         return {"pushed": "settings"}
+    return with_card(via, fn)
+
+
+def cmd_push_keys(_args, via):
+    ok, detail, path = keys_check()
+    if not ok:
+        raise Failure("no_keys", detail or "No console keys chosen", fix_for("keys"))
+    def fn(sd, card):
+        sd.cmd_push_keys(card, [path])
+        return {"pushed": "keys"}
     return with_card(via, fn)
 
 
@@ -5917,6 +5974,7 @@ COMMANDS = {
 }
 CARD_COMMANDS = {"card": cmd_card, "push": cmd_push, "pull": cmd_pull,
                  "pull-logs": cmd_pull_logs, "push-settings": cmd_push_settings,
+                 "push-keys": cmd_push_keys,
                  "remove": cmd_remove}
 
 

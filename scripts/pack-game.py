@@ -76,8 +76,8 @@ Profile keys:
                    nn::fs::ExtendSaveData (default: 4 GiB and 2 GiB, never
                    less than the sizes above)
   temporary_storage_size  nn::fs temporary storage size in bytes (default:
-                   none), for a game that mounts it; game.ini gets it too
-                   (temporary_storage), and the runtime makes the storage
+                   the runtime's); game.ini gets it too (temporary_storage),
+                   and the runtime makes the storage when the game opens it
 """
 
 import contextlib
@@ -98,6 +98,7 @@ import time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import o2n_card  # noqa: E402 (scripts/o2n_card.py)
+import o2n_parts  # noqa: E402 (scripts/o2n_parts.py)
 import o2n_profile  # noqa: E402 (scripts/o2n_profile.py)
 import o2n_nso  # noqa: E402 (scripts/o2n_nso.py)
 APP_MIN = 0x0100000000010000
@@ -600,6 +601,7 @@ PACKED_NRO = "Ounce2NX.nro"      # O2N_PACKED_NRO
 PACKED_BUILD = "build"           # O2N_PACKED_BUILD
 PACKED_NETWORK = "limitlessnx-network.pack"  # O2N_PACKED_FG_PACK's last name
 DUMP_MARK = "module-dump"        # O2N_DUMP_MARK: the module dump title's mark
+BUILT_NAME = "version"           # O2N_BUILT_NAME, in the Control part of every title
 PACKED_STAMP_LEN = 16            # O2N_PACKED_STAMP_LEN
 # Free room hacbrewpack needs beyond its copies of the game.
 PACKED_SLACK = 256 << 20
@@ -1336,12 +1338,21 @@ def text_in(stage, *names):
         return ""
 
 
-def stage_entry(stage, control):
-    """What the settings app lists the game with, copied from a packed title's
-    RomFS stage to its Control part, beside the icon: the console opens that
-    part of any installed title (include/o2n/packed.h, o2n_packed_enter)."""
-    for rel in ((PACKED_NAME,), (PACKED_GAME, "game.ini")):
-        to = os.path.join(control, PACKED_DIR, *rel)
+def stage_entry(stage, control, parts):
+    """What the settings app reads in a title's Control part, beside the icon:
+    the console opens that part of any installed title (include/o2n/packed.h).
+    The version that builds the title (o2n_packed_built), and with a packed
+    title's RomFS stage what its parts are made of (parts: o2n_parts.py
+    title_text) and copies of what lists the game (o2n_packed_enter)."""
+    top = os.path.join(control, PACKED_DIR)
+    os.makedirs(top, exist_ok=True)
+    with open(os.path.join(top, BUILT_NAME), "w", newline="\n") as f:
+        f.write(runtime_version() + "\n")
+    if parts:
+        with open(os.path.join(top, o2n_parts.NAME), "w", newline="\n") as f:
+            f.write(parts)
+    for rel in ((PACKED_NAME,), (PACKED_GAME, "game.ini")) if stage else ():
+        to = os.path.join(top, *rel)
         os.makedirs(os.path.dirname(to), exist_ok=True)
         shutil.copyfile(os.path.join(stage, PACKED_DIR, *rel), to)
 
@@ -1435,8 +1446,11 @@ def pack_title(profile, prof, tid, nso, tools, keys, dest, work, big, record, wi
         shutil.rmtree(stage, ignore_errors=True)
         stage_dump_mark(stage)
         romfs = ["--romfsdir", stage]
-    if record is not None:
-        stage_entry(stage, os.path.join(work, "control"))
+    parts = ""
+    if record is not None and not dump:
+        parts = o2n_parts.title_text(profile, sdftp_mod().read_profile(profile),
+                                     update[1].get("parts", "") if update else None)
+    stage_entry(stage if record is not None else "", os.path.join(work, "control"), parts)
     print("pack-game: packing %s (title %016x)" % (prof["name"], tid))
     drop_old_keysets()
     keydir = tempfile.mkdtemp(prefix=KEYS_PREFIX)
@@ -1472,6 +1486,8 @@ def pack_title(profile, prof, tid, nso, tools, keys, dest, work, big, record, wi
         if progress:
             progress("Writing the title", 99)
         info["packed"] = record
+        if parts:
+            info["parts"] = parts
     if update:
         info["id"], info["version"] = update[1]["id"], version
     elif not dump:

@@ -18,6 +18,7 @@ Ounce2NX's own changes are marked `Ounce2NX:` in the code:
   derivatives, constant buffer reads and small conditional blocks.
 - Texture reads are placed where their result is used, which needs fewer
   registers.
+- Matrix multiplications of upscaler networks take half the code.
 - Loops in compute shaders end after a fixed number of rounds, so a shader
   cannot hang the GPU.
 

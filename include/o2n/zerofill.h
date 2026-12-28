@@ -10,10 +10,10 @@
  *
  * The SDK's memset is hooked (o2n/hook.h) when its first instruction is
  * `cbz x2, ...` (nothing to do for 0 bytes). o2n_memset_entry (hook_asm.s)
- * does that test itself and sends fills of at least O2N_ZERO_FILL_MIN zero
- * bytes, while the fill is on, to o2n_zero_fill; every other call, and the
- * parts o2n_zero_fill must write, go to the original memset at its second
- * instruction. Runs on game threads.
+ * sends fills of at least O2N_ZERO_FILL_MIN zero bytes, while the fill is
+ * on, to o2n_zero_fill. Every other call, and the parts o2n_zero_fill must
+ * write, go to o2n_memset_fill, a shorter memset than the SDK's. Runs on
+ * game threads.
  */
 
 #include <stdbool.h>
@@ -21,14 +21,15 @@
 #include <stdint.h>
 
 typedef struct {
-    uint64_t body;    /* 0x00 the original memset's second instruction (0: no hook) */
-    uint32_t on;      /* 0x08 set once lazy memory passed its self-test */
+    uint32_t on;      /* 0x00 set once lazy memory passed its self-test */
+    uint32_t zva;     /* 0x04 dc zva clears 64 bytes, and programs may use it */
+    uint32_t hooked;  /* the SDK's memset leads here */
     uint32_t pad;
-    uint64_t skipped; /* 0x10 chunks left unmapped */
+    uint64_t skipped; /* chunks left unmapped */
 } O2nZeroFill;
 
-_Static_assert(offsetof(O2nZeroFill, body) == 0x00, "hook_asm.s");
-_Static_assert(offsetof(O2nZeroFill, on) == 0x08, "hook_asm.s");
+_Static_assert(offsetof(O2nZeroFill, on) == 0x00, "hook_asm.s");
+_Static_assert(offsetof(O2nZeroFill, zva) == 0x04, "hook_asm.s");
 
 extern O2nZeroFill g_o2n_zero_fill;
 
@@ -41,8 +42,11 @@ static inline bool o2n_zero_fill_entry_ok(uint32_t insn)
     return (insn & 0xFF00001Fu) == 0xB4000002u;
 }
 
+/* DCZID_EL0 of a CPU whose dc zva clears 64 bytes, with leave to use it. */
+#define O2N_DCZID_64 4u
+
 void o2n_memset_entry(void);
-/* The original memset (needs body). */
-void *o2n_memset_orig(void *dst, int c, size_t n);
+/* memset, for every size (hook_asm.s). */
+void *o2n_memset_fill(void *dst, int c, size_t n);
 /* A zero fill of n bytes at dst (from o2n_memset_entry). */
 void *o2n_zero_fill(void *dst, int c, size_t n);

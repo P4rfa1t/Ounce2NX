@@ -17,16 +17,17 @@
 #include "o2n/npdm.h"
 #include "o2n/nso.h"
 #include "o2n/packed.h"
+#include "o2n/patch_file.h"
 #include "o2n/romfs.h"
 
 /* --- Which files may be listed ------------------------------------------- */
 
-/* Names the console writes or rewrites, and the list itself: never listed,
-   in any folder. */
+/* Names the console writes or rewrites, the player's own patches and the list
+   itself: never listed, in any folder. */
 static const char *const NEVER[] = {
     O2N_GAME_INFO_NAME, O2N_SETTINGS_NAME, O2N_PACKED_NAME, "shaders-warm.txt",
     "drawdump.txt",     O2N_RESTART_NAME,  O2N_FILES_NAME,  O2N_FILES_NEXT,
-    O2N_PACKED_DLC_OFF_NAME,
+    O2N_PACKED_DLC_OFF_NAME, O2N_PATCH_FILE_NAME,
 };
 
 static bool ends_with(const char *s, const char *tail)

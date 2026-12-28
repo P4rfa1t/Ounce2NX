@@ -16,9 +16,7 @@
 #include <stdint.h>
 
 /* Spans held in the set itself; past that the writer moves them to a larger
-   array from malloc (twice the size each time, up to O2N_SPANSET_MAX). Zelda
-   filled 4096 around frame 1100 in every run (EVT121-129), and the set gave
-   up for good: every lookup then walked the pools. */
+   array from malloc (twice the size each time, up to O2N_SPANSET_MAX). */
 #define O2N_SPANSET_CAP 4096u
 #define O2N_SPANSET_MAX 65536u
 

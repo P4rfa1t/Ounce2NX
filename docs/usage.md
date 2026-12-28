@@ -89,11 +89,6 @@ this takes depend on the game. Keep the outputs outside the checkout.
    before the folders for each one (`dlc2` for an ID ending in `002`), so a
    DLC turned on later needs no new pack.
 
-   Some games compress RomFS files with Zstandard dictionaries. Keep their
-   `romfs/Pack/ZsDic.pack.zs` with the rest of RomFS (a DLC's too, if it has
-   one): the extractor loads those dictionaries and picks the one each file
-   names.
-
 3. Translate, compile and pack them:
 
    ```bash
@@ -157,8 +152,9 @@ Then set `pictures = <work dir>/pictures.pack` in `local.ini`.
 ## Frame generation
 
 Frame generation makes extra frames between a game's own. Only Donkey Kong
-Bananza has it so far. It needs a file made from the `Lossless.dll` of your
-own copy of Lossless Scaling 3.2.2 or 3.3 (needs `make shader-tools`):
+Bananza and Pokopia have it so far. It needs a file made from the
+`Lossless.dll` of your own copy of Lossless Scaling 3.2.2 or 3.3 (needs
+`make shader-tools`):
 
 ```bash
 python3 third_party/limitlessnx/tools/lsfg_convert.py \
@@ -193,8 +189,9 @@ python3 -I scripts/o2n_nspinstall.py lan "build/games/<Name>.nsp" --console <con
 USB needs libusb and [access to the console](gui.md#usb). Other installers take
 the same NSP: [The NSP file](gui.md#the-nsp-file).
 
-When only Ounce2NX changed since the last build, a small update is enough. It
-installs over the title on the console:
+When only Ounce2NX changed since the last build, a small update is enough. The
+console can make it itself ([Updating](gui.md#updating)). Or build it here and
+install it over the title:
 
 ```bash
 python3 -I scripts/pack-game.py pack games/<folder> --update   # build/games/<Name> Update.nsp
@@ -232,6 +229,7 @@ Linux: `gio` and gvfs-mtp), or
 | `push-movies <profile>` | the movie pack only |
 | `push-ini <profile>` | the game's `game.ini` only (after a profile change) |
 | `push-settings` | the settings app |
+| `push-keys [<prod.keys>]` | the console keys that updating titles on the console needs |
 | `push-fg-pack <file>` | the frame generation file |
 | `pull-modules <profile>` | the modules the runtime saved |
 | `pull-logs [dir] [--game <profile>]` | the logs, into `private/logs/` by default |
@@ -308,10 +306,11 @@ start.
 | **Game** | the game's own options, its language, version and DLC |
 | **Performance** | console mode, clocks in handheld mode, memory |
 | **Extras** | start screen, status overlay, video recording |
-| **Files** | check the game's files, remove them |
+| **Files** | update the title, check the game's files, remove them |
 | **Advanced** | logs, tools for finding problems, reset all settings |
 
-**System** installs titles, shows the SD card on your computer over USB,
+**System** installs titles, updates Ounce2NX and your installed titles
+([Updating](gui.md#updating)), shows the SD card on your computer over USB,
 refreshes the icons on the home screen and deletes logs.
 
 Back up your save before you switch to an older version of a game: it may not
@@ -353,4 +352,6 @@ python3 -I scripts/sdftp.py pull-logs --game <profile>
 ```
 
 Each game keeps its logs in `games/<folder>/logs/` on the SD card.
-`last.log` is the latest start, `prev.log` the one before.
+`last.log` is the latest start, `prev.log` the one before. After a crash, the
+next start keeps that log as `crash.log`, and it stays there until the next
+crash.

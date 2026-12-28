@@ -208,12 +208,21 @@ class ConsoleTab : public brls::Box
         app = new ListRow("Settings app");
         // Not built yet: Setup builds it.
         openSetup = button("Open Setup", Kind::Secondary, [] { goTo(Screen::Setup); });
-        copyApp   = button("Copy", Kind::Secondary,
+        copyApp   = button("Copy to console", Kind::Secondary,
                            [] { startTask("push-settings", { "push-settings" }); });
         app->add(openSetup);
         app->add(copyApp);
         copyApp->setMarginLeft(0);
         l->addView(app);
+        // For Update title in the settings app.
+        keys       = new ListRow("Console keys");
+        chooseKeys = button("Choose…", Kind::Secondary, [] { pickKeys(nullptr); });
+        copyKeys   = button("Copy to console", Kind::Secondary,
+                            [] { startTask("push-keys", { "push-keys" }); });
+        keys->add(chooseKeys);
+        keys->add(copyKeys);
+        copyKeys->setMarginLeft(0);
+        l->addView(keys);
         logs      = new ListRow("Logs and crash reports");
         fetchLogs = button("Fetch", Kind::Secondary,
                            [] { startTask("pull-logs", { "pull-logs" }); });
@@ -281,6 +290,9 @@ class ConsoleTab : public brls::Box
     ListRow* app;
     Button* openSetup;
     Button* copyApp;
+    ListRow* keys;
+    Button* chooseKeys;
+    Button* copyKeys;
     ListRow* logs;
     Button* fetchLogs;
     Text* nspTitle; // any NSP file into the console
@@ -413,6 +425,12 @@ class ConsoleTab : public brls::Box
         } else {
             taskNote(app, a, "", "Copied, start it from the homebrew menu");
         }
+        bool chosen = doctorCheck("keys")["status"].str() == "ok";
+        showIf(keys, !noRepo && protocolMinor() >= 29);
+        showIf(chooseKeys, !chosen);
+        showIf(copyKeys, chosen);
+        enable(copyKeys, !busy && ready);
+        taskNote(keys, task("push-keys"), "", "Copied");
         fillNsp();
     }
 

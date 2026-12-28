@@ -12,6 +12,7 @@
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
 #include "o2n/log.h"
+#include "o2n/misalign.h"
 #include "o2n/reclaim.h"
 #include "o2n/zram.h"
 #include "o2n/zheat.h"
@@ -874,11 +875,14 @@ static void named_fn(void *ctx, uint64_t addr, uint64_t size)
    it gives the memory back, then waits while the chunk is busy), named by
    no SVC in flight, outside every NVN pool's GPU memory blocks as they are
    now and the one being made (o2n_nvn_gpu_held; outside every pool with
-   zram_pools off), and plain read-write (not a range the game protected). */
+   zram_pools off), outside a block lazy memory maps whole right now, not
+   where the exception entry runs a misaligned atomic (o2n/misalign.h), and
+   plain read-write (not a range the game protected). */
 static bool may_take(uint64_t addr, uint64_t size, uint64_t idx)
 {
     O2nCommit *c = &g_o2n_commit;
-    if (!((__atomic_load_n(&c->bitmap[idx / 64], __ATOMIC_ACQUIRE) >> (idx % 64)) & 1)) {
+    if (!((__atomic_load_n(&c->bitmap[idx / 64], __ATOMIC_ACQUIRE) >> (idx % 64)) & 1) ||
+        o2n_commit_block_held(c, idx) || o2n_misalign_in(addr, size)) {
         return false;
     }
     Named n = {addr, addr + size, false, true, 0, 0, {0, 0, 0}};
@@ -1321,10 +1325,12 @@ uint64_t o2n_zram_commit(uint64_t addr, uint32_t rec, const O2nReclaimOps *ops)
        a fresh chunk. A chunk without its mark is being given back by a thread
        that clears the mark first and looks for a copy after the same fence
        (o2n_commit_drop, o2n_commit_drop_range); a paused one may be past that
-       look and would leave a copy behind. */
+       look and would leave a copy behind. A paused thread that maps the
+       chunk's whole block would map fresh pages under the copy. */
     __atomic_store_n(&c->zrec[idx], O2N_ZREC_BUSY, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!o2n_commit_mapped(c, addr) || ops->unmap(addr, size)) {
+    if (!o2n_commit_mapped(c, addr) || o2n_commit_block_held(c, idx) ||
+        ops->unmap(addr, size)) {
         __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
         ops->protect(addr, size, true);
         store_free(rec);

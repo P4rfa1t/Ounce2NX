@@ -10,11 +10,16 @@
 #include <iterator>
 #include <utility>
 
+#include <borealis.hpp>
+
 extern "C" {
 #include "o2n/content.h"
 #include "o2n/dump.h"
+#include "o2n/packed.h"
+#include "o2n/parts.h"
 #include "o2n/settings_start.h"
 }
+#include "install.h"
 
 namespace o2n::ui
 {
@@ -24,8 +29,10 @@ std::vector<Game> g_games;
 O2nUiApp g_app;
 int g_appGame = -1;
 O2nSettingsStart g_start;
+std::string g_appFile;
 int g_titleGame = -1;
 bool g_changed = false; // the card may hold something else than g_games
+std::function<void()> g_listener; // of gamesChanged()
 }
 
 std::string Game::displayName() const
@@ -115,6 +122,12 @@ int deleteLogs()
 void setStart(int argc, char* argv[])
 {
     o2n_settings_start(argc, argv, &g_start);
+    g_appFile = argc > 0 && argv[0] ? argv[0] : "";
+}
+
+const std::string& appFile()
+{
+    return g_appFile;
 }
 
 bool startedByTitle()
@@ -152,6 +165,31 @@ void readGame(Game& g)
     g.complete = g.problem.empty();
 }
 
+// Reads what built the game's title and its parts from the title itself.
+void readTitle(Game& g)
+{
+    static const std::string list = readText(o2n_ui_parts(), 0x10000);
+    g.installed = g.hasInfo ? o2n_ui_title_installed(g.info->title_id) : -1;
+    if (g.installed <= 0) {
+        return;
+    }
+    char dir[512] = "", built[64] = "";
+    uint32_t rc = o2n_ui_entry_open(g.info->title_id, dir, sizeof(dir));
+    if (rc) {
+        brls::Logger::error("games: the title of {} did not open (0x{:x})", g.folder, rc);
+        return;
+    }
+    g.old = o2n_packed_built(dir, O2N_UI_VERSION, built, sizeof(built));
+    g.built = built;
+    if (g.packed) {
+        o2n_packed_version(dir, built, sizeof(built));
+        g.rebuild = partsToRebuild(list, g.info->title_id,
+                                   readText(std::string(dir) + "/" O2N_PARTS_NAME, 0x10000),
+                                   built, O2N_UI_VERSION, &g.patches);
+    }
+    o2n_ui_entry_close();
+}
+
 // Whether the running application is this game's title.
 bool runs(const Game& g)
 {
@@ -187,7 +225,7 @@ void loadGames()
         g.packed = o2n_settings_packed(root().c_str(), g.folder.c_str());
         readGame(g);
         repairGame(g, runs(g) && !g_app.self);
-        g.installed = g.hasInfo ? o2n_ui_title_installed(g.info->title_id) : -1;
+        readTitle(g);
         if (g_start.folder[0] && g.folder == g_start.folder) {
             g_titleGame = k;
         }
@@ -199,6 +237,32 @@ void loadGames()
 void gamesChanged()
 {
     g_changed = true;
+    if (g_listener) {
+        g_listener();
+    }
+}
+
+void onGamesChanged(std::function<void()> changed)
+{
+    g_listener = std::move(changed);
+}
+
+void enterTitle(uint64_t tid)
+{
+    char dir[512] = "", err[512] = ""; // the desktop build's stand-in folder can be long
+    O2nPacked p;
+    struct stat st;
+    uint32_t rc = o2n_ui_entry_open(tid, dir, sizeof(dir));
+    if (rc) {
+        brls::Logger::error("install: the title's entry did not open (0x{:x})", rc);
+        return;
+    }
+    // The title does the same at its start, so a failure is only logged.
+    if (stat((std::string(dir) + "/" + O2N_PACKED_NAME).c_str(), &st) == 0 &&
+        o2n_packed_enter(dir, root().c_str(), &p, err, sizeof(err)) != 0) {
+        brls::Logger::error("install: the title's entry: {}", err);
+    }
+    o2n_ui_entry_close();
 }
 
 void updateGames()
@@ -268,6 +332,13 @@ std::string cardPath(const std::string& path)
 {
     size_t at = path.find("/switch/");
     return at == std::string::npos ? path : path.substr(at);
+}
+
+std::string cardRoot()
+{
+    std::string r = root();
+    size_t at = r.rfind("/switch/");
+    return at == std::string::npos ? r : r.substr(0, at);
 }
 
 std::string readText(const std::string& path, size_t limit)

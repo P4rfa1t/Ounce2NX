@@ -18,6 +18,7 @@
 //   move <from> <to>  renames a file or folder of the test card
 //                     ($O2N_SD_ROOT): what happens to it behind the app's back
 //   absent <path>     an error when the test card has that file or folder
+//   present <path>    an error when it has not
 //   quit
 //
 // A view's text is its first label's. Errors are logged as "script: error".
@@ -186,6 +187,15 @@ void absent(const std::string& arg)
     }
 }
 
+void present(const std::string& arg)
+{
+    std::string path;
+    struct stat st;
+    if (!onCard(arg, path) || stat(path.c_str(), &st) != 0) {
+        brls::Logger::error("script: error: the card lacks {}", arg);
+    }
+}
+
 void step()
 {
     if (g_lines.empty() || nowMs() < g_resume) {
@@ -256,6 +266,8 @@ void step()
         moveOnCard(arg);
     } else if (cmd == "absent") {
         absent(arg);
+    } else if (cmd == "present") {
+        present(arg);
     } else if (cmd == "quit") {
         brls::Application::quit();
     }

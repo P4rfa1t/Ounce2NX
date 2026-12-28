@@ -262,6 +262,21 @@ int o2n_patch_branches(O2nPatch *patches, uint32_t count, O2nPatchTextFn text, v
     return 0;
 }
 
+size_t o2n_patch_text_end(size_t text_size, size_t ro_off)
+{
+    const size_t page = O2N_ALIGN_UP(text_size, 0x1000);
+    const size_t end = page < ro_off ? page : ro_off;
+    return end > text_size ? end : text_size;
+}
+
+bool o2n_patch_fits(const O2nPatch *p, size_t text_size, size_t ro_off, size_t ro_size)
+{
+    const size_t o = p->offset;
+    const bool rest = o >= text_size && p->old_word == 0 &&
+                      o + 4 <= o2n_patch_text_end(text_size, ro_off);
+    return o + 4 <= text_size || rest || (o >= ro_off && o + 4 <= ro_off + ro_size);
+}
+
 int o2n_patch_apply(uint8_t *image, size_t text_size, size_t ro_off, size_t ro_size,
                     const char *name, const O2nPatch *patches, uint32_t count, bool *applied,
                     char *err, size_t errsz)
@@ -272,8 +287,7 @@ int o2n_patch_apply(uint8_t *image, size_t text_size, size_t ro_off, size_t ro_s
         if (strcmp(p->module, name) != 0) {
             continue;
         }
-        size_t o = p->offset;
-        if (o + 4 > text_size && (o < ro_off || o + 4 > ro_off + ro_size)) {
+        if (!o2n_patch_fits(p, text_size, ro_off, ro_size)) {
             o2n_snprintf(err, errsz,
                          "patch %s+0x%x is outside its text (0x%lx bytes) and read-only data "
                          "(0x%lx..0x%lx)",

@@ -59,6 +59,10 @@ bool o2n_commit_init(O2nCommit *c, uint64_t base, uint64_t cap, uint32_t shift,
     c->zfresh = 0;
     c->filling = 0;
     c->map_again = 0;
+    c->dropping = 0;
+    c->block = 0;
+    c->map_block = 0;
+    c->blocks = c->blocks_ahead = 0;
     return true;
 }
 
@@ -113,6 +117,85 @@ bool o2n_commit_mark(O2nCommit *c, uint64_t idx)
     }
     __atomic_fetch_add(&c->chunks, 1, __ATOMIC_RELAXED);
     return true;
+}
+
+void o2n_commit_blocks(O2nCommit *c, O2nCommitMapFn map)
+{
+    __atomic_store_n(&c->map_block, map, __ATOMIC_RELEASE);
+}
+
+#define BLOCK_SIZE (1ULL << O2N_COMMIT_BLOCK_SHIFT)
+
+bool o2n_commit_block_free(const O2nCommit *c, uint64_t addr)
+{
+    const uint64_t at = addr & ~(BLOCK_SIZE - 1);
+    const uint64_t limit = __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE);
+    if (c->shift >= O2N_COMMIT_BLOCK_SHIFT || at < c->base || at - c->base + BLOCK_SIZE > limit) {
+        return false;
+    }
+    const uint64_t first = (at - c->base) >> c->shift, n = BLOCK_SIZE >> c->shift;
+    for (uint64_t idx = first; idx < first + n;) {
+        const uint64_t bit = idx % 64, left = first + n - idx;
+        const uint64_t span = left < 64 - bit ? left : 64 - bit;
+        const uint64_t mask = (~0ULL >> (64 - span)) << bit;
+        if (__atomic_load_n(&c->bitmap[idx / 64], __ATOMIC_ACQUIRE) & mask) {
+            return false;
+        }
+        idx += span;
+    }
+    return true;
+}
+
+bool o2n_commit_map_block(O2nCommit *c, uint64_t addr, bool ahead)
+{
+    const O2nCommitMapFn map = __atomic_load_n(&c->map_block, __ATOMIC_ACQUIRE);
+    if (!map || !o2n_commit_block_free(c, addr)) {
+        return false;
+    }
+    const uint64_t at = addr & ~(BLOCK_SIZE - 1);
+    uint64_t none = 0;
+    if (!__atomic_compare_exchange_n(&c->block, &none, at, false, __ATOMIC_SEQ_CST,
+                                     __ATOMIC_RELAXED)) {
+        return false;
+    }
+    /* From here no chunk of the block is given back or taken by RAM
+       compression. One that another thread maps and marks meanwhile stays as
+       it is: the map adds only what is missing. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const bool done = !__atomic_load_n(&c->dropping, __ATOMIC_SEQ_CST) &&
+                      o2n_commit_block_free(c, addr) && !map(at, BLOCK_SIZE);
+    if (done) {
+        const uint64_t first = (at - c->base) >> c->shift, n = BLOCK_SIZE >> c->shift;
+        const uint64_t own = ahead ? (addr - c->base) >> c->shift : UINT64_MAX;
+        for (uint64_t idx = first; idx < first + n; idx++) {
+            if (idx != own) {
+                o2n_commit_mark(c, idx);
+            }
+        }
+        __atomic_fetch_add(&c->blocks, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&c->blocks_ahead, ahead, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&c->block, 0, __ATOMIC_SEQ_CST);
+    return done;
+}
+
+bool o2n_commit_block_held(const O2nCommit *c, uint64_t idx)
+{
+    const uint64_t at = __atomic_load_n(&c->block, __ATOMIC_SEQ_CST);
+    return at && (c->base + (idx << c->shift)) - at < BLOCK_SIZE;
+}
+
+/* Around a give-back: no block is mapped whole from drop_begin on, except one
+   that o2n_commit_block_held names from there on. */
+static void drop_begin(O2nCommit *c)
+{
+    __atomic_fetch_add(&c->dropping, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+static void drop_end(O2nCommit *c)
+{
+    __atomic_fetch_sub(&c->dropping, 1, __ATOMIC_SEQ_CST);
 }
 
 void o2n_commit_note_fail(O2nCommit *c, uint64_t chunk, uint32_t rc)
@@ -210,8 +293,16 @@ uint32_t o2n_commit_try_range(O2nCommit *c, uint64_t addr, uint64_t size, uint64
     }
     uint64_t first = (lo - c->base) >> c->shift;
     uint64_t last = (hi - 1 - c->base) >> c->shift;
+    const uint64_t in_block = BLOCK_SIZE >> c->shift;
     for (uint64_t idx = first; idx <= last; idx++) {
         uint64_t chunk = c->base + (idx << c->shift);
+        /* The range has every chunk of a block nothing is mapped in. */
+        if (!(chunk & (BLOCK_SIZE - 1)) && last - idx + 1 >= in_block &&
+            o2n_commit_map_block(c, chunk, false)) {
+            __atomic_fetch_add(&c->pre, in_block, __ATOMIC_RELAXED);
+            idx += in_block - 1;
+            continue;
+        }
         uint32_t rc = range_chunk(c, idx);
         for (uint32_t t = 0; rc == O2N_COMMIT_RC_AGAIN && t < RANGE_AGAIN_MAX; t++) {
             rc = c->zin ? c->zin(chunk) : 0;
@@ -281,12 +372,11 @@ uint64_t o2n_commit_unmapped(const O2nCommit *c, uint64_t addr, uint64_t size)
     return n << c->shift;
 }
 
-uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap)
+static uint32_t drop_one(O2nCommit *c, uint64_t idx, O2nCommitMapFn unmap)
 {
-    if (!o2n_commit_inside(c, addr)) {
-        return 0;
+    if (o2n_commit_block_held(c, idx)) {
+        return O2N_COMMIT_RC_AGAIN;
     }
-    uint64_t idx = (addr - c->base) >> c->shift;
     uint64_t bit = 1ULL << (idx % 64);
     if (zrec(c, idx)) {
         c->zdrop(idx); /* its content is not needed: the copy goes */
@@ -320,6 +410,17 @@ uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap)
     return 0;
 }
 
+uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap)
+{
+    if (!o2n_commit_inside(c, addr)) {
+        return 0;
+    }
+    drop_begin(c);
+    uint32_t rc = drop_one(c, (addr - c->base) >> c->shift, unmap);
+    drop_end(c);
+    return rc;
+}
+
 /* o2n_commit_drop_range for the chunks w * 64 + k, k the bits set in bits. The
    steps are o2n_commit_drop's, each done for all the chunks before the next. */
 static void drop_word(O2nCommit *c, uint64_t w, uint64_t bits, O2nCommitMapFn unmap,
@@ -333,7 +434,7 @@ static void drop_word(O2nCommit *c, uint64_t w, uint64_t bits, O2nCommitMapFn un
     uint64_t holes = 0;
     for (uint64_t left = bits; left; left &= left - 1) {
         const uint64_t bit = left & -left, idx = w * 64 + (uint64_t)__builtin_ctzll(left);
-        if (want && !want(ctx, idx)) {
+        if (o2n_commit_block_held(c, idx) || (want && !want(ctx, idx))) {
             out->kept++;
             continue;
         }
@@ -408,6 +509,17 @@ static void drop_word(O2nCommit *c, uint64_t w, uint64_t bits, O2nCommitMapFn un
     __atomic_fetch_sub(&c->chunks, less, __ATOMIC_RELAXED);
 }
 
+/* The bits of bitmap word w for the chunks first to last - 1. */
+static uint64_t word_part(uint64_t w, uint64_t first, uint64_t last)
+{
+    const uint64_t at = w * 64;
+    if (last <= at || first >= at + 64 || first >= last) {
+        return 0;
+    }
+    const uint64_t from = first > at ? first - at : 0, to = last - at < 64 ? last - at : 64;
+    return (~0ULL >> (64 - (to - from))) << from;
+}
+
 void o2n_commit_drop_range(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommitMapFn unmap,
                            O2nCommitWantFn want, void *ctx, O2nCommitDrops *out)
 {
@@ -426,18 +538,21 @@ void o2n_commit_drop_range(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommit
     /* The chunks from first to last - 1 lie whole in it. */
     uint64_t first = (addr - c->base + (1ULL << c->shift) - 1) >> c->shift;
     uint64_t last = (end - c->base) >> c->shift;
+    drop_begin(c);
+    /* A block being mapped whole is there before its chunks are marked, and
+       another thread may use them already: they count as mapped here. The
+       block first: its map marks the chunks, then lets go of it. */
+    const uint64_t held = __atomic_load_n(&c->block, __ATOMIC_SEQ_CST);
+    const uint64_t in_block = held ? (held - c->base) >> c->shift : 0;
+    const uint64_t behind = held ? in_block + (BLOCK_SIZE >> c->shift) : 0;
     for (uint64_t w = first / 64; w * 64 < last; w++) {
         uint64_t bits = __atomic_load_n(&c->bitmap[w], __ATOMIC_ACQUIRE);
-        if (w == first / 64) {
-            bits &= ~0ULL << (first % 64);
-        }
-        if (last - w * 64 < 64) {
-            bits &= ~(~0ULL << (last - w * 64));
-        }
+        bits = (bits | word_part(w, in_block, behind)) & word_part(w, first, last);
         if (bits) {
             drop_word(c, w, bits, unmap, want, ctx, out);
         }
     }
+    drop_end(c);
     __atomic_fetch_add(&c->dropped, out->dropped, __ATOMIC_RELAXED);
 }
 
@@ -498,8 +613,8 @@ uint64_t o2n_commit_scan(const O2nCommit *c, uint64_t *cursor, O2nCommitChunkFn 
     return visited;
 }
 
-O2nReclaimResult o2n_commit_reclaim(O2nCommit *c, uint64_t addr, uint64_t size,
-                                    const O2nReclaimOps *ops)
+static O2nReclaimResult reclaim(O2nCommit *c, uint64_t addr, uint64_t size,
+                                const O2nReclaimOps *ops)
 {
     uint64_t chunk = 1ULL << c->shift;
     if (!size || ((addr | size) & (O2N_COMMIT_PAGE - 1)) || addr + size < addr ||
@@ -508,7 +623,8 @@ O2nReclaimResult o2n_commit_reclaim(O2nCommit *c, uint64_t addr, uint64_t size,
         return O2N_RECLAIM_BUSY;
     }
     bool whole = size == chunk;
-    if ((!whole && !c->holes) || zrec(c, (addr - c->base) >> c->shift) || !ops->plain(addr, size)) {
+    if ((!whole && !c->holes) || zrec(c, (addr - c->base) >> c->shift) ||
+        o2n_commit_block_held(c, (addr - c->base) >> c->shift) || !ops->plain(addr, size)) {
         return O2N_RECLAIM_BUSY;
     }
     if (ops->protect(addr, size, false)) {
@@ -544,6 +660,15 @@ O2nReclaimResult o2n_commit_reclaim(O2nCommit *c, uint64_t addr, uint64_t size,
     return O2N_RECLAIM_DONE;
 }
 
+O2nReclaimResult o2n_commit_reclaim(O2nCommit *c, uint64_t addr, uint64_t size,
+                                    const O2nReclaimOps *ops)
+{
+    drop_begin(c);
+    O2nReclaimResult r = reclaim(c, addr, size, ops);
+    drop_end(c);
+    return r;
+}
+
 uint64_t o2n_commit_mapped_bytes(const O2nCommit *c, uint64_t addr, uint64_t size)
 {
     uint64_t limit = __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE);
@@ -562,8 +687,15 @@ uint64_t o2n_commit_mapped_bytes(const O2nCommit *c, uint64_t addr, uint64_t siz
     uint64_t first = (lo - c->base) >> c->shift;
     uint64_t last = (hi - 1 - c->base) >> c->shift;
     uint64_t n = 0;
-    for (uint64_t idx = first; idx <= last; idx++) {
-        n += bit_set(c, idx);
+    for (uint64_t k = first / 64; k <= last / 64; k++) {
+        uint64_t w = __atomic_load_n(&c->bitmap[k], __ATOMIC_ACQUIRE);
+        if (k == first / 64) {
+            w &= ~0ull << (first % 64);
+        }
+        if (k == last / 64) {
+            w &= ~0ull >> (63 - last % 64);
+        }
+        n += (uint64_t)__builtin_popcountll(w);
     }
     return n << c->shift;
 }
@@ -607,7 +739,11 @@ uint64_t o2n_commit_zero_fill(const O2nCommit *c, uint64_t addr, uint64_t size,
     uint64_t run = 0, skipped = 0;
     bool in_run = false;
     for (uint64_t p = lo; p < hi; p += chunk) {
-        if (bit_set(c, (p - c->base) >> c->shift)) {
+        const uint64_t idx = (p - c->base) >> c->shift;
+        /* A block being mapped whole is there before its chunks are marked,
+           and another thread may have written to them already. The block
+           first: its map marks the chunks, then lets go of it. */
+        if (o2n_commit_block_held(c, idx) || bit_set(c, idx)) {
             if (!in_run) {
                 run = p;
                 in_run = true;

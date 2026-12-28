@@ -1,10 +1,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
 
 #include "install.h"
+#include "net.h"
 #include "platform.h"
 #include "usb.h"
 
@@ -18,8 +20,11 @@
                       the icon comparison
      O2N_UI_TITLES    a folder with a file <title ID>.jpg for each installed
                       title: its icon, or empty for one without a picture;
-                      unset: not known which titles are installed
+                      unset: not known which titles are installed. A folder
+                      <title ID> beside it stands in for what the title
+                      holds beside its icon (o2n_ui_entry_open)
      O2N_UI_TITLE_DIR a folder that stands in for a packed title's RomFS
+     O2N_UI_PARTS  what games' parts are made of now (scripts/o2n_parts.py)
      O2N_UI_CHECK_PAUSE milliseconds the file check waits at each file
      O2N_UI_LANGUAGE  the console's language code (default en-US) */
 
@@ -27,6 +32,12 @@ const char *o2n_ui_root(void)
 {
     const char *r = getenv("O2N_SD_ROOT");
     return r && *r ? r : "./sd";
+}
+
+const char *o2n_ui_parts(void)
+{
+    const char *p = getenv("O2N_UI_PARTS");
+    return p ? p : "";
 }
 
 void o2n_ui_running_app(O2nUiApp *out)
@@ -147,6 +158,8 @@ void o2n_ui_console_language(char out[8])
    paths of NSPs in it, with ':' between them, are what the computer then sends
    as one list, as another program does (o2n/nsp_link.h). */
 static uint64_t g_rate;
+static uint64_t g_updated[8]; /* titles this run has updated */
+static unsigned g_updates;
 static bool no_busy(void *c, uint64_t t) { (void)c, (void)t; return false; }
 static uint32_t d_room(void *c, uint64_t *n) { (void)c; *n = g_rate ? 1ull << 40 : 0; return 0; }
 static uint32_t d_has(void *c, const uint8_t *i, bool *o) { (void)c, (void)i; *o = false; return 0; }
@@ -196,11 +209,16 @@ static uint32_t d_old(void *c, const O2nNspKey *k, O2nNspOld *l, uint32_t cap, u
     return 0;
 }
 static uint32_t d_unrecord(void *c, const O2nNspKey *k, bool all) { (void)c, (void)k, (void)all; return 0; }
+static uint32_t d_named(void *c, uint8_t s, const uint8_t *i, bool *o) { (void)c, (void)s, (void)i; *o = false; return 0; }
 static uint32_t d_erase(void *c, uint8_t s, const uint8_t *i) { (void)c, (void)s, (void)i; return 0; }
 static uint32_t d_record(void *c, const O2nNspKey *k, const void *d, size_t n)
 {
     (void)c, (void)d, (void)n;
-    g_installed = k->title_id;
+    if (k->type == O2N_NSP_UPDATE) {
+        g_updated[g_updates++ % 8] = k->app;
+    } else {
+        g_installed = k->title_id;
+    }
     return 0;
 }
 
@@ -215,17 +233,78 @@ uint32_t o2n_ui_install_open(O2nNspTarget *out)
     const char *v = getenv("O2N_UI_INSTALL");
     g_rate = v ? strtoull(v, NULL, 0) : 0;
     *out = (O2nNspTarget){ NULL, no_busy, d_room, d_has, d_begin, d_write, d_id, d_discard,
-                           d_read, d_meta, d_program, d_old, d_unrecord, d_erase, d_record,
-                           d_ticket };
+                           d_read, d_meta, d_program, d_old, d_unrecord, d_named, d_erase,
+                           d_record, d_ticket };
     return 0;
 }
 void o2n_ui_install_close(void) {}
 
 uint32_t o2n_ui_entry_open(uint64_t tid, char *root, size_t rootsz)
 {
+    const char *d = getenv("O2N_UI_TITLES");
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/%016llX", d ? d : "", (unsigned long long)tid);
+    for (int i = 0; i < 8; i++) {
+        if (tid && g_updated[i] == tid) {
+            n = snprintf(path, sizeof(path), "%s/updated", d ? d : "");
+        }
+    }
+    if (d && *d && n > 0 && (size_t)n < sizeof(path) && access(path, F_OK) == 0) {
+        n = snprintf(root, rootsz, "%s/ounce2nx", path);
+        return n < 0 || (size_t)n >= rootsz ? 0x7d402 : 0; /* fs: no such title */
+    }
     return o2n_ui_title_mount(tid, false, root, rootsz);
 }
 void o2n_ui_entry_close(void) {}
+
+/* Updates of titles, made before: $O2N_UI_TITLE_UPDATE/<title ID>.nsp. */
+static struct {
+    FILE *f;
+} g_up;
+static int up_open(void *c, uint64_t off, uint64_t len)
+{
+    (void)c, (void)len;
+    return fseek(g_up.f, (long)off, SEEK_SET);
+}
+static int up_read(void *c, void *b, size_t n)
+{
+    (void)c;
+    return fread(b, 1, n, g_up.f) == n ? 0 : -1;
+}
+O2nTupEnd o2n_ui_title_update(uint64_t tid, bool patches, const O2nKeyset *keys, const char *app,
+                              bool (*go)(void *, uint64_t, uint64_t), void *ctx,
+                              O2nNspSource *nsp, char *why, size_t whysz)
+{
+    (void)patches, (void)keys, (void)app;
+    const char *d = getenv("O2N_UI_TITLE_UPDATE");
+    char path[1024];
+    struct stat st;
+    o2n_ui_title_update_close();
+    for (int i = 0; i < 20; i++) {
+        usleep(g_rate ? 40000 : 0);
+        if (!go(ctx, (uint64_t)i, 20)) {
+            snprintf(why, whysz, "stopped");
+            return O2N_TUP_STOPPED;
+        }
+    }
+    snprintf(path, sizeof(path), "%s/%016llx.nsp", d ? d : "", (unsigned long long)tid);
+    g_up.f = fopen(path, "rb");
+    if (!g_up.f || fstat(fileno(g_up.f), &st) != 0) {
+        snprintf(why, whysz, "no %s", path);
+        return O2N_TUP_DAMAGED;
+    }
+    *nsp = (O2nNspSource){ NULL, "update.nsp", (uint64_t)st.st_size, up_open, up_read, NULL,
+                           true };
+    return O2N_TUP_OK;
+}
+void o2n_ui_title_update_close(void)
+{
+    if (g_up.f) {
+        fclose(g_up.f);
+    }
+    memset(&g_up, 0, sizeof(g_up));
+}
+
 void o2n_ui_stay_awake(bool on) { (void)on; }
 static struct {
     uint8_t out[4096], in[4096]; /* to the console, and its request so far */
@@ -298,3 +377,82 @@ void o2n_ui_usb_close(void) {}
 bool o2n_ui_usb_connected(void) { return getenv("O2N_UI_USB") != NULL; }
 void o2n_ui_address(char out[16]) { snprintf(out, 16, "192.168.1.20"); }
 void o2n_ui_card(O2nMtpCard *out) { *out = (O2nMtpCard){ o2n_ui_root(), "SD card", NULL, NULL }; }
+
+/* GitHub is the folder $O2N_UI_NET: latest.json is its answer about the
+   newest release, Ounce2NX.nro the release's file. Without the folder there
+   is no network; without a file in it GitHub answers 404. $O2N_UI_NET_RATE:
+   bytes a second. */
+static struct {
+    FILE *f;
+    char head[160];
+    size_t len, sent;
+} g_web;
+
+static int w_open(O2nNet *net, const char *host)
+{
+    const char *d = getenv("O2N_UI_NET");
+    char path[1024];
+    (void)net;
+    if (!d || !*d) {
+        return -O2N_UP_OFFLINE;
+    }
+    struct stat st = { 0 };
+    snprintf(path, sizeof(path), "%s/%s", d,
+             strcmp(host, "api.github.com") ? "Ounce2NX.nro" : "latest.json");
+    g_web.f = fopen(path, "rb");
+    if (g_web.f) {
+        fstat(fileno(g_web.f), &st);
+    }
+    g_web.len = (size_t)snprintf(g_web.head, sizeof(g_web.head),
+                                 "HTTP/1.1 %s\r\nContent-Length: %lld\r\n\r\n",
+                                 g_web.f ? "200 OK" : "404 Not Found", (long long)st.st_size);
+    g_web.sent = 0;
+    return 0;
+}
+static int w_read(O2nNet *net, void *b, size_t n)
+{
+    const char *rate = getenv("O2N_UI_NET_RATE");
+    if (g_web.sent < g_web.len) {
+        size_t k = g_web.len - g_web.sent;
+        k = n < k ? n : k;
+        memcpy(b, g_web.head + g_web.sent, k);
+        g_web.sent += k;
+        const char *way = getenv("O2N_UI_NET_DELAY");
+        usleep(way ? (useconds_t)strtoul(way, NULL, 0) * 1000 : 0); /* the way there */
+        return (int)k;
+    }
+    if (rate) {
+        n = n < 4096 ? n : 4096;
+        usleep((useconds_t)(n * 1000000ull / strtoull(rate, NULL, 0)));
+    }
+    return !o2n_net_go(net) ? -O2N_UP_STOPPED : g_web.f ? (int)fread(b, 1, n, g_web.f) : 0;
+}
+static int w_write(O2nNet *net, const void *b, size_t n)
+{
+    (void)net, (void)b, (void)n;
+    return 0;
+}
+static void w_close(O2nNet *net)
+{
+    (void)net;
+    if (g_web.f) {
+        fclose(g_web.f);
+    }
+    g_web.f = NULL;
+}
+void o2n_ui_net(O2nNet *net)
+{
+    net->open = w_open;
+    net->read = w_read;
+    net->write = w_write;
+    net->close = w_close;
+}
+void o2n_ui_net_cancel(void) {}
+const char *o2n_ui_home(void)
+{
+    static char path[1024];
+    snprintf(path, sizeof(path), "%s/Ounce2NX.nro", o2n_ui_root());
+    return path;
+}
+bool o2n_ui_can_restart(void) { return getenv("O2N_UI_NO_RESTART") == NULL; }
+void o2n_ui_restart(void) { fprintf(stderr, "restart: %s\n", o2n_ui_home()); }

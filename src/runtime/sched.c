@@ -100,8 +100,21 @@ static void find_sites(O2nSchedEv *e, uint64_t lr, uint64_t fp)
     }
 }
 
+/* Not in one of the SDK's critical sections, nor at the end of one: with the
+   thread's count (TLS+0x100) or the kernel's flag next to it set, the kernel
+   refuses every call but SynchronizePreemptionState, which ends the section
+   (o2n/pinfault.h). A refused call is an exception the thread never gets out
+   of: it keeps its core, and a pause of it never completes. */
+static bool may_call(void)
+{
+    return *(const volatile uint32_t *)((const uint8_t *)armGetTls() + 0x100) == 0;
+}
+
 O2nSchedEv *o2n_sched_call(uint32_t svc, const uint64_t *x, uint64_t lr, uint64_t fp)
 {
+    if (!may_call()) {
+        return NULL;
+    }
     const uint64_t t0 = armGetSystemTick();
     const uint32_t i = __atomic_fetch_add(&g_n, 1, __ATOMIC_RELAXED);
     if (i >= EVENTS) {

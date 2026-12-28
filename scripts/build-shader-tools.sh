@@ -21,7 +21,8 @@
 # AppImage carry that one, so a user needs no .NET.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The real folder: an assembly depends on the path it is built by, and a linked one gives others.
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 # shellcheck source=windows/env.sh
 . "$ROOT/scripts/windows/env.sh"
@@ -143,7 +144,7 @@ if stale "$UAM_BIN" "$UAM_BIN.stamp" "$UAM_STAMP" || stale "$UAM_BIN" "$UAM_BIN.
     esac
     need flex "to build uam"
     python3 -c 'import mako' 2>/dev/null || fail "Python's mako module is required to build uam"
-    if [ ! -d "$UAM_SRC/.git" ]; then
+    if [ ! -e "$UAM_SRC/.git" ]; then # a file in a linked worktree
         echo "shader-tools: cloning uam into external/uam-src"
         git clone --quiet "$UAM_URL" "$UAM_SRC"
     fi

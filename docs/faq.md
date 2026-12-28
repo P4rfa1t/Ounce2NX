@@ -18,8 +18,20 @@ signature patches.
 
 ### Why do I need my console's keys?
 
-Only to pack the title (NSP) on your PC. Reading the dump needs no keys.
-Never share your keyset.
+To pack the title (NSP) on your PC, and to update titles on the console.
+Reading the dump needs no keys. Never share your keyset.
+
+### How do I update?
+
+On the Switch, open **Ounce2NX** in the homebrew menu, then **System**. **Update
+Ounce2NX** updates the app, **Update titles** your installed games. More in
+[Updating](gui.md#updating).
+
+### What does "Rebuild recommended" mean?
+
+The new version makes the game's shader pack, movies or menu pictures
+differently. You can keep playing. To get the new ones, build the parts named
+under **Files** again in the desktop app, then the title, and install it.
 
 ### Why does building the shader pack take so long?
 
@@ -58,8 +70,8 @@ then **Refresh HOME menu icons**.
 ### How do I get frame generation?
 
 It makes extra frames between the game's own, so motion looks smoother. It
-is optional, and only Donkey Kong Bananza has it so far. You need Lossless
-Scaling 3.2.2 or 3.3:
+is optional, and only Donkey Kong Bananza and Pokopia have it so far. You need
+Lossless Scaling 3.2.2 or 3.3:
 
 1. In the desktop app, open the game and choose your `Lossless.dll` in the
    **Frame generation** step.
@@ -77,8 +89,8 @@ the TV. **Console mode** in the settings app picks the mode the game is told
 
 ### What is the Ounce2NX app in the homebrew menu for?
 
-It changes each game's settings. It does not start games: each game starts
-from the home screen as its own title.
+It installs and updates titles and changes each game's settings. It does not
+start games: each game starts from the home screen as its own title.
 
 ### Is there a version for Windows or Mac?
 
@@ -88,8 +100,9 @@ Yes, for Windows 10 and 11 and for Macs with Apple silicon. See
 ### How do I report a problem?
 
 Play until the problem shows. Then open **Console** in the desktop app and
-fetch the logs. Share `last.log`, never game files. If there is no log, set
-**Advanced**, **Log detail** to **Normal** in the game's settings.
+fetch the logs. Share `last.log`, never game files. If the game crashed and
+you have started it again since, share `crash.log` instead. If there is no
+log, set **Advanced**, **Log detail** to **Normal** in the game's settings.
 
 ### Does it support piracy?
 

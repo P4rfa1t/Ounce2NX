@@ -51,7 +51,7 @@ writes WORK/pictures.pack (or --pack). Needs o2n-astc in external/bin
 or the zstd program.
 
 A change of what comes out raises PICTURES_MADE or PICTURES_MADE_TABLE in
-tools/engine/o2n_engine.py: the desktop app then makes older packs again.
+scripts/o2n_profile.py: the desktop app then makes older packs again.
 """
 import argparse
 import binascii
@@ -112,22 +112,24 @@ def zstd_module():
     return zstd
 
 
-def unpack(d):
+def unpack(d, dictionary=None):
     zstd = zstd_module()
     if zstd:
-        return zstd.decompress(d)
+        return zstd.decompress(d, zstd_dict=dictionary)
     else:
         return subprocess.run(["zstd", "-dcq"], input=d, capture_output=True, check=True).stdout
 
 
-def pack(d):
+def pack(d, dictionary=None):
     """One zstd frame that names its content's size: the game takes its buffer by it.
-    Its window, what unpacking looks back at, stays within the games' own files'."""
+    Its window, what unpacking looks back at, stays within the games' own files'.
+    dictionary: the one the game unpacks it with (o2n_shextract.py zstd_dictionary)."""
     zstd, big = zstd_module(), len(d) > 1 << WINDOW
     if zstd:
         p = zstd.CompressionParameter
         return zstd.compress(d, options={p.compression_level: 19, **(
-            {p.window_log: WINDOW} if big else {})})
+            {p.window_log: WINDOW} if big else {})},
+            zstd_dict=dictionary.as_undigested_dict if dictionary else None)
     return subprocess.run(["zstd", "-19cq", "--no-check", "--stream-size=%d" % len(d)] + (
         ["--zstd=wlog=%d" % WINDOW] if big else []), input=d, capture_output=True, check=True).stdout
 

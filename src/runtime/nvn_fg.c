@@ -262,8 +262,9 @@ static struct {
     int32_t hreader[UI_HS];
     uint32_t seq; /* the last capture's number (never 0 once taken) */
     bool fresh;   /* a capture since the last present took one */
-    /* The picture the last capture copied, and whether a draw other than
-       a frame_generation_ui_draw's went onto it since (o2n_fg_ui_over). */
+    /* The picture the last capture copied, and whether a draw with neither
+       a frame_generation_ui_shader nor a frame_generation_ui_draw went onto
+       it since (o2n_fg_ui_over). */
     const NvnTexHost *src;
     bool over;
     /* The compares: the next entry, and each entry's fence, capture and
@@ -274,8 +275,9 @@ static struct {
     uint32_t rseq[UI_RING], rtexels[UI_RING];
     bool told_change; /* the picture's size or format changed (logged once) */
     /* Since the last frame pacing summary: captures (frames with a copy),
-       copies made (each taking of a copy: w_takes; after a draw: w_dcaps);
-       pushes with a capture
+       copies made (each taking of a copy: w_takes; after a draw with a
+       frame_generation_ui_shader: w_fcaps, with a frame_generation_ui_draw:
+       w_dcaps); pushes with a capture
        and of those pushed with the mask, lost (the copy was taken again
        before the push, or none at the push) and unfit (the picture or
        window did not fit); presents without a capture, shown without made
@@ -283,7 +285,7 @@ static struct {
        smallest and largest, and by share (under 1%, 1-3, 3-10, 10-25,
        25-50, 50% or more); GPU ticks and counts of the copies and the
        compares. */
-    uint64_t w_caps, w_takes, w_dcaps, w_pres, w_used, w_lost, w_unfit, w_none;
+    uint64_t w_caps, w_takes, w_fcaps, w_dcaps, w_pres, w_used, w_lost, w_unfit, w_none;
     uint64_t w_seen, w_pm_sum;
     uint32_t w_pm_min, w_pm_max;
     uint64_t w_hist[6];
@@ -1116,8 +1118,8 @@ static bool ui_copies(uint32_t fmt, uint32_t w, uint32_t h)
     g_ui.hfmt = fmt;
     g_ui.hw = w;
     g_ui.hh = h;
-    O2N_INFO("NVN: frame generation: UI masks: the picture (%ux%u, format %u) is copied after "
-             "each dispatch of a frame_generation_ui_shader; %lu KiB for %u copies",
+    O2N_INFO("NVN: frame generation: UI masks: the picture (%ux%u, format %u) is copied before "
+             "the game draws its UI over it; %lu KiB for %u copies",
              w, h, fmt, (unsigned long)(size * UI_HS >> 10), UI_HS);
     return true;
 }
@@ -1328,27 +1330,10 @@ bool o2n_fg_ui_draw_listed(uint64_t key)
     return false;
 }
 
-void o2n_fg_ui_clean(DkCmdBuf cb, const NvnTexHost *t, bool draw)
+void o2n_fg_ui_clean(DkCmdBuf cb, const NvnTexHost *t, O2nFgUiBy by, bool window)
 {
     if (g_ui.failed) {
         return;
-    }
-    if (draw) {
-        /* A frame_generation_ui_draw, just after its draw: only into copies
-           a frame_generation_ui_shader made, of the same size and format (a
-           UI part drawn on a small target is left alone). In a frame with a
-           copy already, only of the same picture with nothing else drawn
-           onto it since (o2n_fg_ui_over): a full-screen layer the game puts
-           over its scene before the UI joins the scene, while a copy after
-           any other draw could hold UI. */
-        const O2nNvnFormat *df = t && t->ok && !t->buffer && t->target == NVN_TARGET_2D &&
-                                         t->samples <= 1u && !t->cut
-                                     ? o2n_nvn_format(t->format)
-                                     : NULL;
-        if (!g_ui.hfmt || !df || df->image != g_ui.hfmt || t->width != g_ui.hw ||
-            t->height != g_ui.hh || (g_ui.fresh && (t != g_ui.src || g_ui.over))) {
-            return;
-        }
     }
     const O2nNvnFormat *f = t && t->ok && !t->buffer && t->target == NVN_TARGET_2D &&
                                     t->samples <= 1u && !t->cut
@@ -1356,14 +1341,21 @@ void o2n_fg_ui_clean(DkCmdBuf cb, const NvnTexHost *t, bool draw)
                                 : NULL;
     uint32_t bw = 0, bh = 0;
     const uint32_t fmt = f ? f->image : 0u;
+    const O2nFgUiPicture pic = {t ? t->width : 0u, t ? t->height : 0u, fmt, window};
+    const O2nFgUiCopies have = {g_fg.w,    g_fg.h,     g_ui.hw,       g_ui.hh,
+                                g_ui.hfmt, g_ui.fresh, t == g_ui.src, g_ui.over};
+    if (!o2n_fg_ui_copied(by, &pic, &have)) {
+        return;
+    }
     if (!fmt || !o2n_dk_format_block(fmt, &bw, &bh) || bw * bh != 1u || t->width < 64u ||
         t->height < 64u) {
         static bool told;
         if (!told) {
             told = true;
-            O2N_INFO("NVN: frame generation: UI masks: a frame_generation_ui_shader's image 0 "
+            O2N_INFO("NVN: frame generation: UI masks: a frame_generation_ui_shader's %s "
                      "is not a 2D picture (NVN format 0x%x, %ux%u, target %u); not copied "
                      "(logged once)",
+                     by == O2N_FG_UI_DISPATCH ? "image 0" : "colour target",
                      t ? t->format : 0u, t ? t->width : 0u, t ? t->height : 0u,
                      t ? t->target : 0u);
         }
@@ -1393,7 +1385,8 @@ void o2n_fg_ui_clean(DkCmdBuf cb, const NvnTexHost *t, bool draw)
         g_ui.w_caps++;
     }
     g_ui.w_takes++;
-    g_ui.w_dcaps += draw ? 1u : 0u;
+    g_ui.w_fcaps += by == O2N_FG_UI_FINISH ? 1u : 0u;
+    g_ui.w_dcaps += by == O2N_FG_UI_LAYER ? 1u : 0u;
     g_ui.src = t;
     g_ui.over = false;
     const uint32_t s = g_ui.seq % UI_HS;
@@ -1687,7 +1680,8 @@ static void ui_window_log(void)
         g_ui.w_cmp_timed ? g_ui.w_cmp_ticks * 625u / 384u / 1000u / g_ui.w_cmp_timed : 0;
     const uint64_t avg = g_ui.w_seen ? g_ui.w_pm_sum / g_ui.w_seen : 0;
     O2N_INFO_LONG("frame pacing:   UI masks%s%s: %lu pictures copied after the scene (%lu "
-                  "copies in all, %lu of them after a frame_generation_ui_draw); of %lu "
+                  "copies in all, %lu of them after a draw with a frame_generation_ui_shader, "
+                  "%lu after one with a frame_generation_ui_draw); of %lu "
                   "pushes, %lu with their mask, %lu lost (the copy was taken again first, or "
                   "none), %lu that did not fit; %lu presents "
                   "without a copy, shown without made frames; UI share of %lu masks seen: "
@@ -1696,8 +1690,9 @@ static void ui_window_log(void)
                   "(%u measured), compare %lu.%02lu ms (%u)",
                   g_ui.alt ? (on ? " (on, alternate)" : " (off, alternate)") : "",
                   g_ui.failed ? " (off after a failed set-up)" : "", (unsigned long)g_ui.w_caps,
-                  (unsigned long)g_ui.w_takes, (unsigned long)g_ui.w_dcaps,
-                  (unsigned long)g_ui.w_pres, (unsigned long)g_ui.w_used, (unsigned long)g_ui.w_lost,
+                  (unsigned long)g_ui.w_takes, (unsigned long)g_ui.w_fcaps,
+                  (unsigned long)g_ui.w_dcaps, (unsigned long)g_ui.w_pres,
+                  (unsigned long)g_ui.w_used, (unsigned long)g_ui.w_lost,
                   (unsigned long)g_ui.w_unfit, (unsigned long)g_ui.w_none,
                   (unsigned long)g_ui.w_seen, (unsigned long)(avg / 10u),
                   (unsigned long)(avg % 10u), g_ui.w_pm_min / 10u, g_ui.w_pm_min % 10u,
@@ -1708,8 +1703,8 @@ static void ui_window_log(void)
                   (unsigned long)(copy_us % 1000u / 10u), g_ui.w_copy_timed,
                   (unsigned long)(cmp_us / 1000u), (unsigned long)(cmp_us % 1000u / 10u),
                   g_ui.w_cmp_timed);
-    g_ui.w_caps = g_ui.w_takes = g_ui.w_dcaps = g_ui.w_pres = g_ui.w_used = g_ui.w_lost = 0;
-    g_ui.w_unfit = 0;
+    g_ui.w_caps = g_ui.w_takes = g_ui.w_fcaps = g_ui.w_dcaps = 0;
+    g_ui.w_pres = g_ui.w_used = g_ui.w_lost = g_ui.w_unfit = 0;
     g_ui.w_none = g_ui.w_seen = g_ui.w_pm_sum = 0;
     g_ui.w_pm_min = g_ui.w_pm_max = 0;
     memset(g_ui.w_hist, 0, sizeof(g_ui.w_hist));
@@ -2118,11 +2113,12 @@ bool o2n_fg_ui_draw_listed(uint64_t key)
     return false;
 }
 
-void o2n_fg_ui_clean(DkCmdBuf cb, const NvnTexHost *t, bool draw)
+void o2n_fg_ui_clean(DkCmdBuf cb, const NvnTexHost *t, O2nFgUiBy by, bool window)
 {
     (void)cb;
     (void)t;
-    (void)draw;
+    (void)by;
+    (void)window;
 }
 
 uint32_t o2n_fg_ui_take(void)

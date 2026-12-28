@@ -64,6 +64,15 @@ uint64_t o2n_cpu_delta(O2nCpuTable *t, uint64_t tid, uint64_t cpu)
     return cpu;
 }
 
+int o2n_tied_core(int now, const uint64_t work[3], uint64_t span)
+{
+    int most = now;
+    for (int i = 0; i < 3; i++) {
+        most = work[i] > work[most] ? i : most;
+    }
+    return work[most] >= span / 20 && work[most] - work[now] > work[now] / 4 ? most : now;
+}
+
 void o2n_top_add(O2nTopItem *top, uint32_t n, uint32_t *have, uint64_t id, uint64_t value,
                  uint32_t extra)
 {

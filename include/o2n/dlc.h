@@ -22,8 +22,10 @@
 #include <stdint.h>
 
 #define O2N_DLC_DIR "dlc"
-/* DLC served at most; the rest are refused with a log line. */
-#define O2N_DLC_MAX 32u
+/* DLC served at most; the rest are refused with a log line. The settings app
+   lists as many (o2n/content.h, o2n/packed.h, o2n/remove.h). Both take the
+   lowest IDs, so the limit leaves out no DLC that the app shows as on. */
+#define O2N_DLC_MAX 128u
 #define O2N_DLC_INDEX_MASK 0xfffull
 
 static inline uint32_t o2n_dlc_index(uint64_t id)

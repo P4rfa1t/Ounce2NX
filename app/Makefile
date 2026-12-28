@@ -18,7 +18,7 @@ FRONT       ?= game
 INCLUDES    := ../include ../third_party/stb
 DATA        :=
 APP_AUTHOR  := Ounce2NX contributors
-APP_VERSION := 0.1.7.1
+APP_VERSION := 0.1.8
 NO_ICON     := 1
 
 ifeq ($(FRONT),game)
@@ -35,18 +35,26 @@ APP_TITLE   := Ounce2NX game runtime
 # The append of a submission entry is wrapped to hand the driver at most
 # KICK_ENTRIES at a time (nvn_dk.c), not libnx's 2040.
 # deko3d's memory block destroy is wrapped to note the GPU range that goes,
-# for the GPU fault report (nvn_dk.c).
-# The GPU channel's command list ring allocation is wrapped so the game's
-# queues can get a larger ring (gpu_channel_entries, nvn_dk.c).
+# for the GPU fault report (nvn_dk.c), and with the create to count the blocks.
+# The driver calls that make a block are wrapped to keep the driver's error
+# of a refused block (nvn_dk.c), which deko3d does not report.
+# The allocation of a channel's queue in the driver is wrapped to ask for more
+# room than libnx (nvn_dk.c), and deko3d's queue destroy to free the command
+# rings the queue has outgrown (third_party/deko3d/o2n_dk_queue.cpp).
 # The default display open is wrapped to keep libnx's display: vi opens a
 # display once per client, and the game's vsync event needs it (gfx_service.c).
 # deko3d's 2D engine blit is wrapped to give it an image's true width
-# (third_party/deko3d/o2n_dk_blit.cpp).
+# (third_party/deko3d/o2n_dk_blit.cpp), and its vertex buffer bind to ask for
+# the command words it writes (o2n_dk_vtxbuf.cpp there).
 DK_BLIT2D     := _ZN2dk6detail12Blit2DEngineEPNS0_6CmdBufERKNS0_9ImageInfoES5_RKNS0_10BlitParamsEiijj
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
                  -Wl,--wrap=nvGpuChannelAppendEntry \
-                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=nvioctlChannel_AllocGpfifoEx2 \
-                 -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D)
+                 -Wl,--wrap=nvioctlNvmap_Create -Wl,--wrap=nvioctlNvmap_Alloc \
+                 -Wl,--wrap=nvioctlNvmap_GetId -Wl,--wrap=nvioctlNvhostAsGpu_MapBufferEx \
+                 -Wl,--wrap=dkMemBlockCreate \
+                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D) \
+                 -Wl,--wrap=dkCmdBufBindVtxBuffers \
+                 -Wl,--wrap=nvioctlChannel_AllocGpfifoEx2 -Wl,--wrap=dkQueueDestroy
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
 # graphics self-test's own shaders.
@@ -160,7 +168,7 @@ $(OFILES_SRC): $(HFILES_BIN)
 # entry, which saves no SIMD register around it.
 GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o dlc.o \
                     commit.o nvn_cmd.o s2only.o gamelog.o zerofill.o spinsleep.o spinlook.o \
-                    heapfree.o freedrop.o freekeep.o misalign.o
+                    heapfree.o freedrop.o freekeep.o misalign.o corenum.o
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 # The NVN entry points (nvn.o, with the format table) run on game threads too,
 # but take floats, so they keep FP registers. They call no libnx or newlib
@@ -237,6 +245,14 @@ o2n_dk_blit.o: $(DK_DIR)/o2n_dk_blit.cpp
 OFILES      += o2n_dk_blit.o
 $(OUTPUT).elf: o2n_dk_blit.o
 -include o2n_dk_blit.d
+# deko3d's vertex buffer bind with room for its words (o2n_dk_vtxbuf.cpp, our
+# version of dkCmdBufBindVtxBuffers).
+o2n_dk_vtxbuf.o: $(DK_DIR)/o2n_dk_vtxbuf.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -fno-access-control -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_vtxbuf.o
+$(OUTPUT).elf: o2n_dk_vtxbuf.o
+-include o2n_dk_vtxbuf.d
 # A queue fence's GPU semaphore (o2n_dk_fence.cpp, our own reader): the
 # service thread hands it to game threads that wait for a sync.
 o2n_dk_fence.o: $(DK_DIR)/o2n_dk_fence.cpp
@@ -245,6 +261,22 @@ o2n_dk_fence.o: $(DK_DIR)/o2n_dk_fence.cpp
 OFILES      += o2n_dk_fence.o
 $(OUTPUT).elf: o2n_dk_fence.o
 -include o2n_dk_fence.d
+# A queue's own command memory that grows (o2n_dk_queue.cpp, our versions of
+# two functions of deko3d's dk_queue.o). The library's member is linked ahead
+# of -ldeko3d with those two made weak, so its calls take ours.
+DK_QUEUE_FN := _ZN2dk6detail5Queue12addCmdMemoryEm _ZN2dk6detail5Queue13waitFenceRingEb
+o2n_dk_queue.o: $(DK_DIR)/o2n_dk_queue.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -fno-access-control -MMD -MP -c $< -o $@
+o2n_dk_queue_lib.o: $(LIBNX)/lib/libdeko3d.a
+	@echo $(notdir $@)
+	@$(AR) p $< dk_queue.o > $@.tmp
+	@for f in $(DK_QUEUE_FN); do $(NM) $@.tmp | grep -q " T $$f$$" || { echo "deko3d's dk_queue.o has no $$f"; exit 1; }; done
+	@$(OBJCOPY) $(addprefix --weaken-symbol=,$(DK_QUEUE_FN)) $@.tmp $@
+	@rm -f $@.tmp
+OFILES      += o2n_dk_queue.o o2n_dk_queue_lib.o
+$(OUTPUT).elf: o2n_dk_queue.o o2n_dk_queue_lib.o
+-include o2n_dk_queue.d
 endif
 
 %.bin.o %_bin.h : %.bin

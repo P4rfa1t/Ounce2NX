@@ -313,6 +313,14 @@ uint64_t o2n_nvn_live_addr(void);
 void o2n_nvn_live_setup(uint32_t rw, uint32_t rh, uint32_t fw, uint32_t fh, uint32_t sw,
                         uint32_t sh, bool dynamic);
 
+/* Frame generation's GPU time outside the game's frames (scene_size
+   framegen.lo/framegen.hi): the address of a 64-bit word with the
+   nanoseconds a frame its work runs between the end of a frame of the game
+   and the start of the next, averaged over the last frames; 0 while no
+   frames are made. A game's resolution controller that times its own frames
+   on the GPU does not see that part; the profile's code adds it. */
+uint64_t o2n_nvn_framegen_addr(void);
+
 /* nvn_discard_pool (o2n/config.h): the pool slot whose textures that are not
    render targets are discarded, 0 for none. Boot, before the game. */
 void o2n_nvn_set_discard_pool(uint32_t slot);
@@ -454,8 +462,8 @@ void o2n_nvn_set_frame_generation_delay(bool on);
    pacing summary, starting on. Boot, after o2n_nvn_set_frame_generation. */
 void o2n_nvn_set_frame_generation_pace(bool on, bool alternate);
 /* frame_generation_ui (o2n/config.h): the picture is copied after each
-   dispatch of one of the n compute shaders keys (pack keys, a shader_swap
-   replacement's own), and limitlessNX gets a UI mask of each game frame
+   dispatch of, or draw with, one of the n shaders keys (pack keys, a
+   shader_swap replacement's own), and limitlessNX gets a UI mask of each game frame
    (nvn_fg.c o2n_fg_ui_clean); alternate: on and off at every frame pacing
    summary, starting on. Boot, after o2n_nvn_set_frame_generation. */
 void o2n_nvn_set_frame_generation_ui(bool on, bool alternate, const uint64_t *keys, uint32_t n);
@@ -494,19 +502,13 @@ void o2n_nvn_set_l2_wait(uint32_t mode);
 void o2n_nvn_set_list_split(bool on);
 /* gpu_kick_split (o2n/config.h). Boot, before the game. */
 void o2n_nvn_set_kick_split(bool on);
-/* gpu_ring_spill (o2n/config.h): a queue whose GPU holds its command ring's
-   next slice goes on in spill slices. Boot, before the game. */
-void o2n_nvn_set_ring_spill(bool on);
 /* gpu_dry_fence, gpu_replay_rare (o2n/config.h). Boot, before the game. */
 void o2n_nvn_set_dry_fence(bool on);
 void o2n_nvn_set_replay_rare(bool on);
-/* gpu_channel_entries (o2n/config.h): the command list ring a game queue's
-   GPU channel asks for; 0 libnx's. Boot, before the game makes its queues. */
-void o2n_nvn_set_channel_entries(uint32_t n);
-/* gpu_queue_memory (o2n/config.h): deko3d's own command memory of a game
-   queue as this many times the game's request; 0 the fixed sizes. Boot,
-   before the game makes its queues. */
-void o2n_nvn_set_queue_memory(uint32_t times);
+/* gpu_replay_keep (O2N_REPLAY_KEEP_*, default on): bindings kept between
+   draws, binds replayed in runs, and binds left out while recording that
+   the next one replaces. Boot, before the game. */
+void o2n_nvn_set_replay_keep(uint32_t mode);
 /* The run watchdog (boot.c): calls in a row (one each 500 ms) in which the
    GPU passed no sent list, and the report it logs then (queue progress,
    gpu_marks). */
@@ -547,6 +549,10 @@ uint32_t o2n_nvn_window_flush(void *ctx);
 void o2n_nvn_idle(void);
 /* The graphics service thread's handle (0 before it starts). */
 uint32_t o2n_gfx_service_handle(void);
+/* The supervisor, each round: every two seconds, looks which core has the most
+   work of game threads that may use no other, and keeps the graphics service
+   thread off it (o2n/cpuload.h o2n_tied_core). */
+void o2n_gfx_service_cores(void);
 
 /* The GPU driver's memory for this process (gfx_service.c): the transfer
    memory nvdrv got at its Initialize. nvdrv's GetStatus (command 6) answers

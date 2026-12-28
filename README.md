@@ -30,7 +30,7 @@ To hide experimental games in the desktop app, turn off **Settings** >
   console the first time
 - Optional: a USB cable, for installs and copies
 - Optional: `Lossless.dll` from your own copy of Lossless Scaling 3.2.2 or
-  3.3, for frame generation in Donkey Kong Bananza
+  3.3, for frame generation in Donkey Kong Bananza and Pokopia
 
 ## Getting started
 
@@ -46,7 +46,8 @@ To hide experimental games in the desktop app, turn off **Settings** >
    [what to click](docs/gui.md#start-the-app).
 2. In **Setup**, choose your console keys.
 3. In **Console**, choose how to reach the console and test it. Then press
-   **Copy** beside **Settings app**. It puts the **Ounce2NX** app on the console.
+   **Copy to console** beside **Settings app**. It puts the **Ounce2NX** app on
+   the console.
    By hand: put `Ounce2NX.nro` from [Releases](../../releases) into
    `/switch/ounce2nx/` on the SD card.
 4. In **Games**, open your game and follow its steps.
@@ -56,6 +57,18 @@ To hide experimental games in the desktop app, turn off **Settings** >
 
 To change a game's settings, open the **Ounce2NX** app in the homebrew menu,
 or press + or − on the game's start screen.
+
+### Updating
+
+1. On the console, open **Ounce2NX** in the homebrew menu, then **System**,
+   **Update Ounce2NX**. Version 0.1.7.1 and older don't have this yet: copy the
+   app once more with the new desktop app (step 3 above).
+2. **Update titles** on the same page brings your installed games to the new
+   version.
+3. When a game says **Rebuild recommended**, build it again in the new desktop
+   app and install it.
+
+More in [docs/gui.md](docs/gui.md#updating).
 
 ### Other NSP installers
 
@@ -90,6 +103,7 @@ in [docs/usage.md](docs/usage.md).
 - [docs/usage.md](docs/usage.md): the command line tools
 - [docs/building.md](docs/building.md): building from source
 - [docs/profile.md](docs/profile.md): game profiles
+- [docs/patches.md](docs/patches.md): your own patches, for example a cheat overlay's
 - [docs/faq.md](docs/faq.md): questions and answers
 - [docs/licences.md](docs/licences.md): third-party licences
 
@@ -97,8 +111,9 @@ in [docs/usage.md](docs/usage.md).
 
 Only use dumps of games you own, on a console you own.
 
-Ounce2NX contains no game files, keys or Nintendo code. Your keys stay on
-your PC and are only used to pack the title. What you build from your dump
+Ounce2NX contains no game files, keys or Nintendo code. Your keys are only used
+to pack and update your titles. They stay on your PC, unless you copy them to
+your console to update titles there. What you build from your dump
 (titles, shader packs, movie packs) contains game data, so don't share it.
 The same goes for the frame generation file made from your `Lossless.dll`:
 Ounce2NX contains nothing from Lossless Scaling.

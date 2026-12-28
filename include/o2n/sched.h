@@ -6,7 +6,9 @@
  * long it took, how much CPU time the thread had used by then, what it
  * waited for or woke, and where in the game it came from. They give
  * each thread's running and waiting times and the chain of waits a frame's
- * CPU part consists of.
+ * CPU part consists of. A call that ends one of
+ * the SDK's critical sections leaves none: the record needs calls the kernel
+ * refuses there.
  *
  * The records go to logs/sched-<n>.bin after each trace: O2nSchedHead, then
  * its threads (O2nSchedThread), then its records (O2nSchedEv).

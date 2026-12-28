@@ -276,6 +276,7 @@ static void xmap_run(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, VpRun 
     if (!e->xmap[x]) {
         O2N_ERR("NVN: virtual memory pool %u: mapping 0x%lx bytes into its %s range failed: 0x%x",
                 vslot, (unsigned long)e->r.size, k_xr_name[x], res);
+        o2n_nv_out_of_memory("a mapping for a virtual memory pool's images");
     }
 }
 
@@ -343,6 +344,7 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
     if (R_FAILED(res)) {
         O2N_ERR("NVN: virtual memory pool %u: no nvmap handle over 0x%lx bytes of pool %u: 0x%x",
                 vslot, (unsigned long)r->size, r->pslot, res);
+        o2n_nv_out_of_memory("an nvmap handle for a virtual memory pool");
         return k_fail;
     }
     res = nvAddressSpaceMapFixed(as, nvMapGetHandle(&e->map), !o2n_nvn_pool_gpu_uncached(v->flags),
@@ -351,6 +353,7 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
         O2N_ERR("NVN: virtual memory pool %u: mapping 0x%lx bytes of pool %u at GPU 0x%lx failed: "
                 "0x%x",
                 vslot, (unsigned long)r->size, r->pslot, (unsigned long)(v->gpu + r->voff), res);
+        o2n_nv_out_of_memory("a mapping for a virtual memory pool");
         nvMapClose(&e->map);
         return k_fail;
     }
@@ -549,11 +552,16 @@ uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n)
                and either the CPU may not touch them or the GPU reaches them
                only through virtual pools (a CPU touch commits them, the data
                stays): they are mapped when the first texture or buffer over
-               them is made. */
+               them is made. vpend is up while vraw is looked at: a game
+               thread that takes an address now either sees it and asks the
+               service thread, or has set vraw before (slot_range_addr). */
+            __atomic_add_fetch(&v->vpend, 1, __ATOMIC_SEQ_CST);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             bool defer = g_nvn_gb_test != 2 && !__atomic_load_n(&v->vraw, __ATOMIC_ACQUIRE) &&
                          (p->flags & (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_GPU_NO_ACCESS)) &&
                          o2n_nvn_uncommitted((uint64_t)(uintptr_t)(p->cpu + r.poff), r.size) != 0;
             uint32_t rc = defer ? run_pending(v, vp, &r) : run_map(slot, v, vp, &r);
+            __atomic_sub_fetch(&v->vpend, 1, __ATOMIC_RELEASE);
             if (rc) {
                 return rc;
             }

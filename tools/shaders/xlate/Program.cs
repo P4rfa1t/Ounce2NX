@@ -5,11 +5,12 @@
 //   jobs: [{ "key", "stage": "vs|ps|cs|gs|hs|ds", "code": file (0x80-byte SPH + 128-bit
 //            instructions for graphics; instructions for compute), "c1": file (the c1
 //            constant segment), "stage_bank": n, "nvn2_cs": [..], "local": [x, y, z], "lmem": n,
-//            "shared": bytes }]
+//            "shared": bytes, "tess": {"domain", "spacing", "order", "points"} (domain shaders) }]
 //   host:  optional 4th argument, a JSON object {"QueryHostSupportsX": bool, ...} that
 //          overrides the library's default host answers.
 //   out:  <key>.glsl or <key>.spv, and <key>.json (bindings and the translator's notes).
 using Ryujinx.Graphics.Shader;
+using Ryujinx.Graphics.Shader.Instructions;
 using Ryujinx.Graphics.Shader.Translation;
 using System;
 using System.Collections.Generic;
@@ -18,6 +19,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 sealed class Accessor : IGpuAccessor
 {
@@ -96,36 +98,48 @@ sealed class Accessor : IGpuAccessor
     // culling shader draws the same; an A/B pack turns it on with --host.
     public bool QueryHostMergeU16Triples() => H("QueryHostMergeU16Triples", false);
 
-    // A geometry shader's input primitive. The shader code does not name it (the draw's primitive decides
-    // it), and the library takes points without one: a geometry shader that reads triangles then reads one
+    // A geometry shader's input primitive. The header does not name it (the draw's primitive decides it),
+    // and the library takes points without one: a geometry shader that reads triangles then reads one
     // vertex of each, and a pass-through one (header bit 24: each primitive goes on unchanged, to the
     // viewports or layer it picks) draws a point at each triangle's first vertex. Job "gs_input" names it;
-    // otherwise recognize the three vertex fetches of an expanded triangle. Output
-    // topology alone is insufficient (a point sprite can also emit a strip).
-    static bool ReadsTriangle(byte[] code)
+    // without it a pass-through geometry shader takes triangles and any other the primitive with enough
+    // vertices for its reads (InputVertices). Other stages keep points, the library's default.
+
+    // How many vertices a geometry shader's input has, from its code. Before it reads vertex i the compiler
+    // tests the primitive's vertex count (S2R SR_INVOCATION_INFO, byte 2 of it by PRMT) against i: count <= i
+    // is out of range. The highest i tested is the last vertex. Vertex 0 is tested against RZ, another form
+    // of ISETP, so a shader with that test alone, or with none, has 1. The output primitive says nothing
+    // here: a point sprite also emits a strip of triangles.
+    static int InputVertices(byte[] code)
     {
-        if (code.Length < 0x80 || (code[15] & 15) != 7) return false;
-        var indices = new HashSet<byte>();
-        var reads = new HashSet<byte>();
-        int info = -1, count = -1;
-        bool checksOne = false, checksTwo = false;
+        const int S2r = 0x919, Prmt = 0x816, IsetpImm = 0x80c, InvocationInfo = 0x1d, Byte2 = 0x7772, Rz = 0xff;
+        const int LessEqual = 3, Greater = 4, MaxVertices = 6;
+        int info = Rz, count = Rz, last = 0;
         for (int i = 0x80; i + 16 <= code.Length; i += 16)
         {
             int op = BitConverter.ToUInt16(code, i) & 0xfff;
-            if (op == 0x923) indices.Add(code[i + 2]); // ISBERD destination
-            if (op == 0x321 && indices.Contains(code[i + 4])) reads.Add(code[i + 4]); // ALD.Rb
-            // S2R SR_INVOCATION_INFO, then PRMT extracts the vertex count byte.
-            if (op == 0x919 && code[i + 9] == 0x1d) info = code[i + 2];
-            if (op == 0x816 && code[i + 3] == info && BitConverter.ToUInt32(code, i + 4) == 0x7772)
-                count = code[i + 2];
-            if (op == 0x80c && code[i + 3] == count) // ISETP against the primitive vertex count
+            int dst = code[i + 2], src = code[i + 3];
+            uint imm = BitConverter.ToUInt32(code, i + 4);
+            if (op == IsetpImm)
             {
-                uint limit = BitConverter.ToUInt32(code, i + 4);
-                checksOne |= limit == 1;
-                checksTwo |= limit == 2;
+                int control = BitConverter.ToUInt16(code, i + 8);
+                bool unsigned = (control >> 9 & 1) == 0;
+                int compare = control >> 12 & 7;
+                if (src == count && count != Rz && unsigned && compare is LessEqual or Greater && imm < MaxVertices)
+                    last = Math.Max(last, (int)imm);
+                continue; // its result is a predicate
             }
+            bool isInfo = op == S2r && code[i + 9] == InvocationInfo;
+            bool isCount = op == Prmt && src == info && info != Rz && imm == Byte2;
+            // Any other write of the two registers ends what they held. Most instructions have the field of the
+            // result: one without a result has 0 there, a uniform one the number of a uniform register.
+            if (!AmpereTable.WritesRd(op) || AmpereTable.HasUniformGuard(op)) continue;
+            if (dst == info) info = Rz;
+            if (dst == count) count = Rz;
+            if (isInfo) info = dst;
+            if (isCount) count = dst;
         }
-        return checksOne && checksTwo && indices.Count == 3 && reads.Count == 3;
+        return last + 1;
     }
 
     public static readonly string[] GsInputNames = { "points", "lines", "lines_adjacency", "triangles", "triangles_adjacency" };
@@ -138,7 +152,15 @@ sealed class Accessor : IGpuAccessor
             if (i < 0) throw new ArgumentException($"gs_input {(string)n}");
             return (InputTopology)i;
         }
-        return GsPassthrough || ReadsTriangle(_code) ? InputTopology.Triangles : InputTopology.Points;
+        if (GsPassthrough) return InputTopology.Triangles;
+        return InputVertices(_code) switch
+        {
+            1 => InputTopology.Points,
+            2 => InputTopology.Lines,
+            3 => InputTopology.Triangles,
+            4 => InputTopology.LinesAdjacency,
+            _ => InputTopology.TrianglesAdjacency,
+        };
     }
     public bool GsPassthrough => (string)_job["stage"] == "gs" && _code.Length >= 4 && (BitConverter.ToUInt32(_code, 0) & (1u << 24)) != 0;
     // Job "gs_viewport_relative" (o2n_shbuild.py: NVN2 control section byte 0x5a): each viewport's copy of a
@@ -149,8 +171,33 @@ sealed class Accessor : IGpuAccessor
     public int QueryGeometryPassthroughMask() =>
         _job["gs_attributes"] is JsonArray a ? a.Aggregate(0, (m, v) => m | (1 << (int)v)) : -1;
     public bool QueryGeometryLayerViewportRelative() => _job["gs_viewport_relative"] is JsonNode n && (bool)n;
+    // Job "tess" (o2n_shbuild.py tess_mode, from the NVN2 control sections): what a domain shader's patches are
+    // cut into. The code does not say it.
+    string Tess(string field) => _job["tess"] is JsonObject o && o[field] is JsonNode n ? (string)n : null;
+    TessPatchType TessPatch() => Tess("domain") switch
+    {
+        "isolines" => TessPatchType.Isolines,
+        "quads" => TessPatchType.Quads,
+        null or "triangles" => TessPatchType.Triangles,
+        string s => throw new ArgumentException("tess domain " + s),
+    };
+    TessSpacing TessSteps() => Tess("spacing") switch
+    {
+        "odd" => TessSpacing.FractionalOddSpacing,
+        "even" => TessSpacing.FractionalEventSpacing,
+        null or "equal" => TessSpacing.EqualSpacing,
+        string s => throw new ArgumentException("tess spacing " + s),
+    };
+    // The library has no point mode; its layout line gets the word (GLSL only).
+    static readonly Regex TessLayout = new(@"^layout \((?:isolines|triangles|quads), \w+, c?cw\b", RegexOptions.Multiline);
+    public string TessPoints(string glsl)
+    {
+        if (_job["tess"] is not JsonObject o || o["points"] is not JsonNode n || !(bool)n) return glsl;
+        if (!TessLayout.IsMatch(glsl)) throw new InvalidOperationException("no tessellation layout for the point mode");
+        return TessLayout.Replace(glsl, "$0, point_mode", 1);
+    }
     public GpuGraphicsState QueryGraphicsState() => new(
-        false, GsInput(), false, TessPatchType.Triangles, TessSpacing.EqualSpacing, false, false, false, false,
+        false, GsInput(), Tess("order") == "cw", TessPatch(), TessSteps(), false, false, false, false,
         false, 1f, AlphaTestOp.Always, 0f, default, true, default, false, false, false, false);
     // Per-job override of the texture type for a handle (TXQ has no type): "sampler_types":
     // {"<handle>": "Texture3D", ...}. Default as the library: Texture2D.
@@ -171,8 +218,8 @@ sealed class Accessor : IGpuAccessor
     // GLSL (and so uam) takes textureGatherOffsets' four offsets as constants only; one offset may be a register
     public bool QueryHostSupportsNonConstantTextureGatherOffsets() => H("QueryHostSupportsNonConstantTextureGatherOffsets", false);
     // GLSL takes one register offset on textureGatherOffset only: a texelFetchOffset, textureOffset and the like with
-    // one gets it added to the coordinates instead (exact for texelFetch; for the others offset / textureSize, at the
-    // LOD textureQueryLod gives in pixel shaders and the base level elsewhere). uam refused those shaders before.
+    // one gets it added to the coordinates instead (exact for texelFetch; for the others offset / textureSize at the
+    // level the lookup names, the one textureQueryLod gives in pixel shaders, or the base level).
     public bool QueryHostSupportsNonConstantSampleOffset() => H("QueryHostSupportsNonConstantSampleOffset", !Glsl);
     public bool QueryHostSupportsScaledVertexFormats() => H("QueryHostSupportsScaledVertexFormats", true);
     public bool QueryHostSupportsSeparateSampler() => H("QueryHostSupportsSeparateSampler", true);
@@ -243,7 +290,7 @@ static class Program
     {
         if (args.Length == 1 && args[0] == "selftest")
         {
-            return GeometryInputTest.Run() | HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run();
+            return GeometryInputTest.Run() | HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run() | UboBindlessTest.Run();
         }
 
         bool glsl = args[0] == "glsl";
@@ -264,7 +311,7 @@ static class Program
                 var opts = new TranslationOptions(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv,
                                                   glsl ? TargetApi.OpenGL : TargetApi.Vulkan, flags);
                 ShaderProgram p = Translator.CreateContext(0, acc, opts).Translate();
-                if (glsl) File.WriteAllText(Path.Combine(outDir, key + ".glsl"), p.Code);
+                if (glsl) File.WriteAllText(Path.Combine(outDir, key + ".glsl"), acc.TessPoints(p.Code));
                 else File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), p.BinaryCode);
                 var res = new JsonObject
                 {
@@ -284,6 +331,7 @@ static class Program
                     int gm = acc.QueryGeometryPassthroughMask();
                     res["gs_attributes"] = gm == -1 ? null : new JsonArray(Enumerable.Range(0, 32).Where(i => (gm >> i & 1) != 0).Select(i => (JsonNode)i).ToArray());
                 }
+                if (stage == "ds") res["tess"] = job["tess"]?.DeepClone();
                 File.WriteAllText(Path.Combine(outDir, key + ".json"), res.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
                 ok++;
             }

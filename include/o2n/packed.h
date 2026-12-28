@@ -29,6 +29,7 @@
 #include <stdint.h>
 
 #include "o2n/config.h"
+#include "o2n/dlc.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -55,7 +56,7 @@ extern "C" {
 
 #define O2N_PACKED_STAMP_LEN 16 /* hex digits */
 /* DLC a packed.ini lists at most; more are left out of the list. */
-#define O2N_PACKED_DLC_MAX 64u
+#define O2N_PACKED_DLC_MAX O2N_DLC_MAX
 
 typedef struct {
     char folder[O2N_NAME_MAX];            /* the game's folder under games/ */
@@ -98,6 +99,24 @@ int o2n_packed_install(const char *nsp_root, const char *card_root, O2nPacked *o
 #define O2N_PACKED_DIR "ounce2nx"
 int o2n_packed_enter(const char *nsp_root, const char *card_root, O2nPacked *out, char *err,
                      size_t errsz);
+
+/* In O2N_PACKED_DIR of every title's Control part, packed or not: the
+   O2N_VERSION that built the title, as text. The card's packed.ini does not
+   answer that: one of the same stamp stays when the title is built again. */
+#define O2N_BUILT_NAME "version"
+/* The last version whose titles lack the file. A packed one of them can hold
+   a packed.ini there, which names its version. */
+#define O2N_BUILT_LAST_WITHOUT "0.1.7.1"
+
+/* The O2N_VERSION that built an installed title. False for a title that does
+   not say: out is O2N_BUILT_LAST_WITHOUT then. entry: O2N_PACKED_DIR in its
+   Control part. */
+bool o2n_packed_version(const char *entry, char *out, size_t outsz);
+
+/* What built an installed title, in words: "Ounce2NX 0.1.8", or "Ounce2NX
+   0.1.7.1 or older" for a title that does not say. True when that is older
+   than version (an O2N_VERSION). */
+bool o2n_packed_built(const char *entry, const char *version, char *out, size_t outsz);
 
 /* In the game's card folder: the packed title's DLC turned off in the
    settings app, a DLC ID (16 hex digits) a line. The runtime does not

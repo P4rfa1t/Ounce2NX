@@ -72,7 +72,8 @@ int main(int argc, char* argv[])
     if (!o2n::ui::startedByTitle() && argc > 0 && envHasNextLoad()) {
         const char* home = "sdmc:/switch/ounce2nx/Ounce2NX.nro";
         romfsExit();
-        bool replaced = o2n_one_nro(home, argv[0]);
+        bool replaced = o2n_one_nro_update(home); // a new version it fetched
+        replaced = o2n_one_nro(home, argv[0]) || replaced;
         if (o2n_one_nro_hand_over(home, argv[0], replaced)) {
             envSetNextLoad(home, home);
             return EXIT_SUCCESS;
@@ -104,9 +105,12 @@ int main(int argc, char* argv[])
         o2n::ui::stopFileCheck();
         o2n::ui::stopInstall();
         o2n::ui::stopTransfer();
+        o2n::ui::stopUpdate();
+        o2n::ui::stopTitleUpdate();
     });
 
     o2n::ui::openFirstScreen();
+    o2n::ui::startUpdate();
     o2n::ui::script::start();
 
     while (brls::Application::mainLoop()) {
@@ -114,5 +118,7 @@ int main(int argc, char* argv[])
     o2n::ui::stopFileCheck();
     o2n::ui::stopInstall();
     o2n::ui::stopTransfer();
+    o2n::ui::stopUpdate();
+    o2n::ui::stopTitleUpdate();
     return EXIT_SUCCESS;
 }

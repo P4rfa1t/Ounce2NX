@@ -72,12 +72,42 @@ static void freed(uint64_t size, uint64_t chunks, uint64_t dt)
     }
 }
 
+static uint64_t info(uint32_t id);
+static uint64_t g_block_free; /* lazy_block_free_mib, in bytes; 0: off */
+
 /* Lazy memory's maps (c->map), each with the chunk's RAM compression word
    taken (o2n_commit_map_owned). o2n_heap_map_owned is also the exception
-   entry's (commit_asm.s heap_map_svc, with the heap aliased). */
+   entry's (commit_asm.s heap_map_svc, with the heap aliased). While enough
+   memory is free, the first touch in 2 MiB where nothing is mapped maps all
+   of it: one large page, and no more faults there. */
 uint32_t o2n_heap_map_owned(uint64_t g, uint64_t size)
 {
-    return o2n_commit_map_owned(&g_o2n_commit, g, size, o2n_heap_map);
+    O2nCommit *c = &g_o2n_commit;
+    const uint64_t least = __atomic_load_n(&g_block_free, __ATOMIC_RELAXED);
+    if (least && size == 1ULL << c->shift && o2n_commit_block_free(c, g) &&
+        info(InfoType_UsedMemorySize) + least <= info(InfoType_TotalMemorySize) &&
+        o2n_commit_map_block(c, g, true)) {
+        return 0;
+    }
+    return o2n_commit_map_owned(c, g, size, o2n_heap_map);
+}
+
+void o2n_commit_large_pages(uint32_t free_mib)
+{
+    if (!g_o2n_gate.lazy) {
+        return;
+    }
+    o2n_commit_blocks(&g_o2n_commit, o2n_heap_alias_on() ? o2n_heap_map : o2n_commit_svc_map);
+    /* The exception entry maps an unaliased heap without o2n_heap_map_owned. */
+    const bool ahead = free_mib && o2n_heap_alias_on();
+    __atomic_store_n(&g_block_free, ahead ? (uint64_t)free_mib << 20 : 0, __ATOMIC_RELAXED);
+    if (ahead) {
+        O2N_INFO("lazy memory: maps of whole 2 MiB go in one page; so does the first touch in 2 "
+                 "MiB with nothing mapped, while %u MiB or more are free (lazy_block_free_mib)",
+                 free_mib);
+    } else {
+        O2N_INFO("lazy memory: maps of whole 2 MiB go in one page");
+    }
 }
 
 static uint32_t svc_map_owned(uint64_t addr, uint64_t size)
@@ -180,7 +210,7 @@ bool o2n_commit_safe_reads(void)
     return g_safe_reads;
 }
 
-static bool self_test(O2nCommit *c)
+static bool self_test(O2nCommit *c, bool diagnostics)
 {
     uint64_t chunk = 1ULL << c->shift, base = c->base;
     MemoryInfo mi;
@@ -282,7 +312,9 @@ static bool self_test(O2nCommit *c)
     /* Misaligned atomics (o2n/misalign.h), on the runtime's memory and on a
        chunk of the test range not mapped yet. A wrong result is logged and
        leaves lazy memory on: it is the misaligned path that is wrong. */
-    o2n_misalign_selftest(base + ((uint64_t)(TIMING_FAULTS + 3) << c->shift));
+    if (diagnostics) {
+        o2n_misalign_selftest(base + ((uint64_t)(TIMING_FAULTS + 3) << c->shift));
+    }
 
     /* Undo it all: the game starts with nothing mapped. */
     __atomic_store_n(&c->limit, 0, __ATOMIC_RELEASE);
@@ -372,7 +404,7 @@ static uint32_t tls_inside(uint64_t base, uint64_t size, uint64_t *first)
     return n;
 }
 
-static bool start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
+static bool start(uint64_t heap_size, uint32_t chunk_shift, bool aliased, bool diagnostics)
 {
     uint64_t sr_total = info(InfoType_SystemResourceSizeTotal);
     uint64_t sr_used = info(InfoType_SystemResourceSizeUsed);
@@ -468,7 +500,7 @@ static bool start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
         }
         return false;
     }
-    if (!self_test(&g_o2n_commit)) {
+    if (!self_test(&g_o2n_commit, diagnostics)) {
         __atomic_store_n(&g_o2n_commit.enabled, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_o2n_commit.limit, 0, __ATOMIC_RELEASE);
         o2n_commit_release(&g_o2n_commit, heap_unmap);
@@ -484,7 +516,7 @@ static bool start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
             virtmemRemoveReservation(rg);
             virtmemUnlock();
             O2N_ERR("lazy memory: self-test failed with the heap aliased; trying without");
-            return start(heap_size, chunk_shift, false);
+            return start(heap_size, chunk_shift, false, diagnostics);
         }
         O2N_ERR("lazy memory: self-test failed; not used");
         return false;
@@ -529,12 +561,12 @@ static bool start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
     } else if (!g_fresh_zero) {
         O2N_INFO("memory reclaim: off (a fresh chunk did not read zero)");
     }
-    if (g_o2n_zero_fill.body && g_fresh_zero) {
+    if (g_o2n_zero_fill.hooked && g_fresh_zero) {
         __atomic_store_n(&g_o2n_zero_fill.on, 1, __ATOMIC_RELEASE);
         O2N_INFO("lazy memory: zero fills of %u KiB or more leave never-mapped chunks alone "
                  "(memset hooked; a fresh chunk reads zero)",
                  O2N_ZERO_FILL_MIN >> 10);
-    } else if (g_o2n_zero_fill.body) {
+    } else if (g_o2n_zero_fill.hooked) {
         O2N_INFO("lazy memory: zero fills map what they clear (a fresh chunk did not read zero)");
     }
     if (g_o2n_heap_free.body || g_o2n_free_drop.body) {
@@ -620,9 +652,9 @@ void o2n_commit_page_probe(void)
              (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
 }
 
-bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
+bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased, bool diagnostics)
 {
-    return start(heap_size, chunk_shift, aliased);
+    return start(heap_size, chunk_shift, aliased, diagnostics);
 }
 
 /* Memory states, by svcQueryMemory type (low byte). */
@@ -637,11 +669,25 @@ static const char *const k_mem_state[] = {
    thousands. A list that stops there says so. */
 #define OUTSIDE_BLOCKS 32768
 
+/* A walk over the process's memory asks the kernel about every block of it,
+   thousands of them. The status lines do one only when it can have something
+   new to say, and at least once in this many of them. */
+#define WALK_AT_LEAST 12u
+
 /* The process's memory outside the lazy range, by state: logged when its total
-   moved by 4 MiB or more since the last time (always when final). */
-static void log_outside(const O2nCommit *c, bool final)
+   moved by 4 MiB or more since the last time (always when final). used is the
+   memory the kernel counts for the process. */
+static void log_outside(const O2nCommit *c, uint64_t used, bool final)
 {
-    static uint64_t last_total;
+    static uint64_t last_total, last_rest;
+    static uint32_t left_out;
+    const uint64_t lazy = o2n_commit_bytes(c), rest = used > lazy ? used - lazy : 0;
+    const uint64_t moved = rest > last_rest ? rest - last_rest : last_rest - rest;
+    if (!final && last_total && moved < (2ull << 20) && ++left_out < WALK_AT_LEAST) {
+        return;
+    }
+    last_rest = rest;
+    left_out = 0;
     uint64_t by[MEM_STATES] = {0}, other = 0, total = 0;
     uint64_t lazy_lo = c->base, lazy_hi = c->base + c->cap, addr = 0;
     MemoryInfo mi;
@@ -737,6 +783,25 @@ static void log_given(const char *what, const O2nFreeGive *g)
              (unsigned long)g->refused);
 }
 
+/* How the mapped chunks lie in blocks of 2 MiB. */
+static void log_blocks(const O2nCommit *c)
+{
+    if (c->shift >= O2N_COMMIT_BLOCK_SHIFT) {
+        return;
+    }
+    const uint64_t size = 1ULL << O2N_COMMIT_BLOCK_SHIFT;
+    uint32_t touched = 0, full = 0;
+    for (uint64_t at = 0; at + size <= c->limit; at += size) {
+        const uint64_t n = o2n_commit_mapped_bytes(c, c->base + at, size);
+        touched += n != 0;
+        full += n == size;
+    }
+    O2N_INFO("lazy memory: %lu blocks of 2 MiB mapped in one go (%lu at a first touch); the "
+             "mapped chunks lie in %u such blocks, %u of them full",
+             (unsigned long)__atomic_load_n(&c->blocks, __ATOMIC_RELAXED),
+             (unsigned long)__atomic_load_n(&c->blocks_ahead, __ATOMIC_RELAXED), touched, full);
+}
+
 void o2n_commit_log_status(bool final)
 {
     O2nCommit *c = &g_o2n_commit;
@@ -754,18 +819,27 @@ void o2n_commit_log_status(bool final)
              (unsigned long)(info(InfoType_SystemResourceSizeUsed) >> 10),
              (unsigned long)(info(InfoType_SystemResourceSizeTotal) >> 10),
              (unsigned long)(used >> 20), (unsigned long)(total >> 20));
+    log_blocks(c);
     if (o2n_heap_alias_on()) {
         const O2nHeapAliasStat *h = &g_o2n_heap_stat;
         O2N_INFO("lazy memory: heap aliases: %lu shown whole, %lu in pieces, %lu taken back whole, "
                  "%lu in pieces; %u failed (first 0x%x)",
                  (unsigned long)h->shown, (unsigned long)h->pieced, (unsigned long)h->taken,
                  (unsigned long)h->taken_pieced, h->fails, h->fail_rc);
-        /* The tripwire: a thread's TLS page inside the game's heap range. */
-        static uint32_t s_n;
-        static uint64_t s_met;
+        /* The tripwire: a thread's TLS page inside the game's heap range. The
+           kernel makes such a page only for a new thread. */
+        static uint32_t s_n, s_left_out;
+        static uint64_t s_met, s_threads;
+        const uint64_t threads = __atomic_load_n(&g_o2n_gate_stats.threads_created,
+                                                 __ATOMIC_RELAXED);
+        const uint64_t met = __atomic_load_n(&h->tls_pages, __ATOMIC_RELAXED);
         uint64_t first = 0;
-        uint32_t n = tls_inside(c->base, c->cap, &first);
-        uint64_t met = __atomic_load_n(&h->tls_pages, __ATOMIC_RELAXED);
+        uint32_t n = 0;
+        if (final || threads != s_threads || met != s_met || ++s_left_out >= WALK_AT_LEAST) {
+            s_threads = threads;
+            s_left_out = 0;
+            n = tls_inside(c->base, c->cap, &first);
+        }
         if (n > s_n || met > s_met) {
             s_n = n > s_n ? n : s_n;
             s_met = met;
@@ -783,7 +857,7 @@ void o2n_commit_log_status(bool final)
                  (unsigned long)ps->faults, (unsigned long)(ps->longest_ns / 1000),
                  (unsigned long)(ps->refused + ps->gave_up), (unsigned long)ps->last_far);
     }
-    log_outside(c, final);
+    log_outside(c, used, final);
     uint64_t skipped = __atomic_load_n(&g_o2n_zero_fill.skipped, __ATOMIC_RELAXED);
     uint64_t dropped = __atomic_load_n(&c->dropped, __ATOMIC_RELAXED);
     if (skipped || dropped) {

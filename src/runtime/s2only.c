@@ -441,7 +441,7 @@ uint32_t o2n_s2_nifm_current_profile(void *out)
     return rc;
 }
 
-/* --- nn::pl Nx built-in fonts ------------------------------------------------- */
+/* --- nn::pl: the Switch 1's fonts (Nx) ---------------------------------------- */
 
 static O2nS2Pl g_pl;
 
@@ -454,8 +454,7 @@ bool o2n_s2_pl_request_load_nx_font(void *work, size_t size)
 {
     (void)work;
     (void)size;
-    FIRST("nn::pl::RequestLoadNxFont: skipped pl:u command 2100 (Switch 1 pl:u already serves "
-          "the NX shared fonts)");
+    FIRST("nn::pl::RequestLoadNxFont: done at once (the Switch 1's shared fonts are loaded)");
     return true;
 }
 
@@ -463,27 +462,26 @@ bool o2n_s2_pl_get_builtin_font_nx(void *out, uint32_t type, bool flag)
 {
     typedef bool (*Fn)(void *, uint32_t, bool);
     if (!g_pl.get_builtin_ounce) {
-        FIRST("nn::pl::GetBuiltInFontData(Nx): SDK Ounce overload not found; returning false");
+        FIRST("nn::pl::GetBuiltInFontData (Nx): no built-in font function in this SDK, no font");
         return false;
     }
-    FIRST("nn::pl::GetBuiltInFontData(Nx): forwarding to SDK GetBuiltInFontData(Ounce) -> "
-          "Switch 1 pl:u");
+    FIRST("nn::pl::GetBuiltInFontData (Nx): answered with the SDK's built-in fonts");
     return ((Fn)(uintptr_t)g_pl.get_builtin_ounce)(out, type, flag);
 }
 
-bool o2n_s2_pl_get_builtin_font_set_nx(int *out_count, void *out, const uint32_t *types,
+bool o2n_s2_pl_get_builtin_font_set_nx(int *out_count, void *out, const uint8_t *types,
                                        int count, uint64_t lang_code, bool flag)
 {
-    typedef bool (*Fn)(int *, void *, const uint32_t *, int, uint64_t, bool);
+    typedef bool (*Fn)(int *, void *, const uint8_t *, int, uint64_t, bool);
     if (!g_pl.get_builtin_set_ounce) {
-        FIRST("nn::pl::GetBuiltInFontDataSet(Nx): SDK Ounce overload not found; returning false");
+        FIRST("nn::pl::GetBuiltInFontDataSet (Nx): no built-in font function in this SDK, "
+              "no fonts");
         if (out_count) {
             *out_count = 0;
         }
         return false;
     }
-    FIRST("nn::pl::GetBuiltInFontDataSet(Nx): forwarding to SDK GetBuiltInFontDataSet(Ounce) -> "
-          "Switch 1 pl:u");
+    FIRST("nn::pl::GetBuiltInFontDataSet (Nx): answered with the SDK's built-in fonts");
     return ((Fn)(uintptr_t)g_pl.get_builtin_set_ounce)(out_count, out, types, count, lang_code,
                                                        flag);
 }

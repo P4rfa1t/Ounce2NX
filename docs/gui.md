@@ -64,6 +64,30 @@ After an update of Ounce2NX, the app shows which steps to do again.
 **Remove files…** in a game's **⋮** menu deletes what the app made for it on
 your PC. Your dump stays.
 
+## Updating
+
+On the console, open **Ounce2NX** in the homebrew menu, then **System**:
+
+1. **Update Ounce2NX** downloads the newest version and starts the app again.
+   With **Automatic update check** on, the app looks for a new version at every
+   start and asks before it updates. It is off by default.
+2. **Update titles** brings your installed games to the app's version. For a
+   single game, open the game, then **Files**, **Update title**. Game files,
+   settings and saves stay as they are.
+
+Updating titles needs the keys of your console on the SD card. In the desktop
+app, open **Console** and press **Copy to console** beside **Console keys**. It
+copies only the keys an update needs. You can also choose a `prod.keys` that is
+already on the card, under **System**, **Console keys**.
+
+You need the computer only when a game says **Rebuild recommended**. Its
+**Files** page names the parts: shader pack, movies or menu pictures. Build them
+and the title again in the new desktop app, then install the title. If the
+shader pack is one of them, the game's new patches also come with that build.
+
+Version 0.1.7.1 and older cannot update themselves. Copy the settings app once
+more with the new desktop app: **Console**, **Settings app**.
+
 ## The NSP file
 
 A title with the game files in it is one file, `<Game>.nsp`. Installing needs

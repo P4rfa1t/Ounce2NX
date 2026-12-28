@@ -51,14 +51,21 @@
 #define O2N_NVN_PIECE_MAX (((1ull << 18) - 1) * 8)
 #define O2N_NVN_REC_MAX 0x10000u /* largest record, header included */
 
+/* The payload of a record written with o2n_nvn_cmd_put_bind. */
+#define O2N_NVN_BIND_PAYLOAD 24u
+
 typedef void (*O2nNvnMemCb)(void *cmdbuf, int event, size_t min_size, void *data);
 
 typedef struct {
     uint32_t magic;      /* 0x00 O2N_NVN_CMD_MAGIC; O2N_NVN_CMD_DONE after Finalize */
     uint8_t recording;   /* 0x04 */
-    uint8_t spill_ok;    /* 0x05 this round may take spill blocks (Finalize came before) */
-    uint8_t spill_cmd;   /* 0x06 the current command memory is a spill block */
-    uint8_t spill_ctl;   /* 0x07 the current control memory is a spill block */
+    uint8_t spill_ok : 1;  /* 0x05 this round may take spill blocks (Finalize came before) */
+    uint8_t spill_cmd : 1; /* the current command memory is a spill block */
+    uint8_t spill_ctl : 1; /* the current control memory is a spill block */
+    /* 0x06 The keys of the open piece's last two records, the last one's in
+       the low byte (o2n_nvn_cmd_put_bind); 0 for one that is no such bind,
+       and for the one before it then. */
+    uint16_t binds;
     uint8_t *cur;        /* 0x08 write position in the current command memory */
     uint64_t game10;     /* 0x10 left to the game: SDK code inlined into games writes here
                             (seen on NVN1 titles); the runtime never uses it */
@@ -159,6 +166,10 @@ extern bool g_o2n_nvn_cmd_spill;
 /* nvn_command_ask = alternate: the runtime flips g_o2n_nvn_cmd_spill with
    every frame pacing summary; blocks taken stay until Finalize. */
 extern bool g_o2n_nvn_cmd_spill_alt;
+/* game.ini gpu_replay_keep = off: o2n_nvn_cmd_put_bind goes over no record.
+   alternate flips it with every frame pacing summary, while other threads
+   record. */
+extern bool g_o2n_nvn_cmd_apart;
 /* The runtime's memory for spill blocks: alloc gives O2N_NVN_SPILL_BLOCK
    bytes aligned to 16, or NULL; free gives one back; owns (may be unset)
    tells whether p is memory alloc hands out. Any thread, game threads
@@ -184,6 +195,16 @@ uint64_t o2n_nvn_cmd_end(O2nNvnCmd *c);
 /* Room for a record of op with payload bytes; returns the payload (8-byte
    aligned) or NULL (not recording, or no memory: counted in drops). */
 void *o2n_nvn_cmd_put(O2nNvnCmd *c, uint32_t op, uint32_t payload);
+/* Room for a bind record of O2N_NVN_BIND_PAYLOAD bytes that only sets what
+   the commands after it read at one slot. key (not 0) names op and slot: two
+   records with one key set the same thing. When the last record has that
+   key, or the one before a last one that is such a bind too, that record's
+   payload is returned in place of a new record's (not with
+   g_o2n_nvn_cmd_apart): no command can have read what it set. The caller
+   writes the whole payload. A game that sets up each object's constants and
+   draws only the objects in view binds the same two slots many times
+   between two draws. */
+void *o2n_nvn_cmd_put_bind(O2nNvnCmd *c, uint32_t op, uint8_t key);
 /* nvnCommandBufferCallCommands: the recording at handle runs here. Its
    pieces join this recording's control list (its command memory must stay
    as it is until the list is submitted, as in NVN). Returns false when the
@@ -292,104 +313,228 @@ o2n_nvn_cmd_walk_inline(uint64_t handle, O2nNvnRecFn fn, void *ctx, O2nNvnWalk *
     }
 }
 
-/* o2n_nvn_cmd_walk_inline through a window: each stretch of a piece is
-   copied into win (winsize bytes, a multiple of 8) and its records are
-   passed from there. A record never straddles the window (the next copy
-   starts at it); one larger than the window is passed where it is. *delta
-   is the game's address of the record being passed minus the address
-   passed (0 for one passed where it is, and after the walk). win NULL:
-   every record is passed where it is, as o2n_nvn_cmd_walk_inline does.
+/* o2n_nvn_cmd_walk_inline through a window: the records are copied into win
+   (winsize bytes, a multiple of 8) and passed from there. Pieces that fit
+   are copied several at once, one behind the other: the loads of the next
+   ones then run beside the first one's, where a list of many small pieces
+   copied one at a time waits for memory at each. A longer piece is copied a
+   stretch at a time. A record never straddles the window (the next copy
+   starts at it); one larger than the window is passed where it is. win
+   NULL: every record is passed where it is, as o2n_nvn_cmd_walk_inline does.
+   stretch (may be NULL) is called before the records of each stretch or
+   piece with the game's address of the first one: they lie there one after
+   the other.
+   run (may be NULL) is offered the records from each one passed to fn on,
+   that one first: it handles as many as it likes, adds their number to
+   *records and returns where the next one starts (p: none); that one goes to
+   fn. Each must end by end, the end of the piece. The pieces from next up to
+   last lie behind it in the window, one after the other: at end run may go on
+   with the first of them, which begins there, up to that one's end. It then
+   does itself what stretch does, and returns the piece after the last one it
+   began (next: none).
    Meant for command memory the CPU does not cache (nvn_dk.c replay_walk).
    The walk stops at the same bad entries and records as
    o2n_nvn_cmd_walk_inline, with the same bad_at (the game's address). */
+typedef struct {
+    const uint8_t *src; /* the game's address */
+    const uint8_t *end; /* its end in the window */
+} O2nNvnPiece;
+typedef struct {
+    const uint8_t *p;
+    const O2nNvnPiece *next;
+} O2nNvnAt;
+typedef O2nNvnAt (*O2nNvnRunFn)(void *ctx, const uint8_t *p, const uint8_t *end,
+                                const O2nNvnPiece *next, const O2nNvnPiece *last,
+                                uint32_t *records);
+typedef void (*O2nNvnStretchFn)(void *ctx, const uint8_t *at);
+
+/* The most pieces copied at once, and the most bytes: enough for the CPU to
+   have as many loads under way as it can, little of its cache. */
+#define O2N_NVN_WALK_PIECES 32u
+#define O2N_NVN_WALK_TOGETHER 4096u
+
+/* Copies n bytes, a multiple of 8, of a piece. Most are a few records long:
+   for those a call would cost more than the copy. */
+static inline __attribute__((always_inline)) void o2n_nvn_cmd_take(uint8_t *to,
+                                                                   const uint8_t *from, size_t n)
+{
+    typedef uint64_t Pair __attribute__((vector_size(16), aligned(8), may_alias));
+    if (n > 128) {
+        __builtin_memcpy(to, from, n);
+        return;
+    }
+    const uint8_t *const end = from + (n & ~(size_t)31);
+    while (from != end) {
+        const Pair a = ((const Pair *)(const void *)from)[0];
+        const Pair b = ((const Pair *)(const void *)from)[1];
+        ((Pair *)(void *)to)[0] = a;
+        ((Pair *)(void *)to)[1] = b;
+        from += 32;
+        to += 32;
+    }
+    if (n & 16) {
+        *(Pair *)(void *)to = *(const Pair *)(const void *)from;
+        from += 16;
+        to += 16;
+    }
+    if (n & 8) {
+        __builtin_memcpy(to, from, 8);
+    }
+}
+
 static inline __attribute__((always_inline)) void
-o2n_nvn_cmd_walk_win_inline(uint64_t handle, O2nNvnRecFn fn, void *ctx, uint8_t *win,
-                            size_t winsize, intptr_t *delta, O2nNvnWalk *out)
+o2n_nvn_cmd_walk_win_inline(uint64_t handle, O2nNvnRecFn fn, O2nNvnRunFn run,
+                            O2nNvnStretchFn stretch, void *ctx, uint8_t *win, size_t winsize,
+                            O2nNvnWalk *out)
 {
     O2nNvnWalk w = {0};
     const uint64_t *e = (const uint64_t *)(uintptr_t)handle;
     uint32_t steps = 0;
-    while (e && ((uintptr_t)e & 7) == 0) {
-        if (++steps > O2N_NVN_WALK_MAX_ENTRIES) {
-            w.bad = 3;
-            w.bad_at = (uint64_t)(uintptr_t)e;
-            break;
-        }
-        uint64_t v = *e;
-        if (v == 0) {
-            break;
-        }
-        uint64_t kind = v >> 62;
-        const uint8_t *addr = (const uint8_t *)(uintptr_t)((v & O2N_NVN_CTL_ADDR_MASK) << 3);
-        if (kind == O2N_NVN_CTL_LINK) {
-            w.links++;
-            e = (const uint64_t *)addr;
-            continue;
-        }
-        if (kind != O2N_NVN_CTL_PIECE) {
-            w.bad = 1;
-            w.bad_at = (uint64_t)(uintptr_t)e;
-            break;
-        }
-        uint64_t len = ((v >> 44) & O2N_NVN_CTL_LEN_MASK) << 3;
-        w.pieces++;
-        const uint8_t *src = addr, *end = addr + len; /* the game's records */
-        while (src < end && !w.bad) {
-            const uint8_t *base = src;
-            size_t n = (size_t)(end - src);
-            if (win) {
-                n = n < winsize ? n : winsize;
-                __builtin_memcpy(win, src, n);
-                base = win;
+    /* At most the largest record's size at a time, so that a record that ends
+       inside is not too large either. */
+    const size_t most = win && winsize < O2N_NVN_REC_MAX ? winsize : O2N_NVN_REC_MAX;
+    const size_t together =
+        !win ? 0 : most < O2N_NVN_WALK_TOGETHER ? most : O2N_NVN_WALK_TOGETHER;
+    /* The pieces in the window: the next one to walk, and their end. */
+    O2nNvnPiece got[O2N_NVN_WALK_PIECES];
+    const O2nNvnPiece *next = got, *last = got;
+    /* The next record, and the end of the piece or stretch it is in. */
+    const uint8_t *p = win, *wend = win;
+    /* A piece that does not share the window: what is left of it from src on,
+       and where that lies now. src == end: none. */
+    const uint8_t *src = NULL, *end = NULL, *base = NULL;
+    for (;;) {
+        if (p >= wend) {
+            if (next != last) {
+                w.pieces++;
+                if (stretch && next->end != wend) {
+                    stretch(ctx, next->src);
+                }
+                wend = next++->end; /* it begins at p */
+                continue;
             }
-            *delta = (intptr_t)((uintptr_t)src - (uintptr_t)base);
-            /* n, the piece and its records are multiples of 8: a header
-               always fits */
-            const uint8_t *p = base, *wend = base + n;
-            while (p < wend) {
-                __builtin_prefetch(p + O2N_NVN_WALK_AHEAD); /* see o2n_nvn_cmd_walk_inline */
-                const uint32_t *h = (const uint32_t *)(const void *)p;
-                uint32_t size = h[1];
-                const void *pl = h + 2;
-                bool big = false;
-                /* A record that ends inside the window also ends inside the
-                   piece (the window holds a part of it from src on), so
-                   only a record past the window's end needs the game's
-                   address for the piece's end: most take one test less. */
-                if (__builtin_expect(size < 8 || (size & 7) || size > O2N_NVN_REC_MAX ||
-                                         size > (size_t)(wend - p),
-                                     0)) {
-                    const uint8_t *at = src + (p - base); /* the game's address */
-                    if (size < 8 || (size & 7) || size > (uint64_t)(end - at) ||
-                        size > O2N_NVN_REC_MAX) {
-                        w.bad = 2;
-                        w.bad_at = (uint64_t)(uintptr_t)at;
-                        break;
+            if (src != end) {
+                src += p - base;
+                const size_t n = (size_t)(end - src) < most ? (size_t)(end - src) : most;
+                if (n) {
+                    base = src;
+                    if (win) {
+                        __builtin_memcpy(win, src, n);
+                        base = win;
                     }
-                    if (p != base) {
-                        break; /* it goes on past the window: copy from it */
+                    p = base;
+                    wend = base + n;
+                    if (stretch) {
+                        stretch(ctx, src);
                     }
-                    big = true;
-                    *delta = 0; /* larger than the window: where it is */
-                    pl = at + 8;
+                    continue;
                 }
-                w.records++;
-                if (fn) {
-                    fn(ctx, h[0], pl, size - 8); /* one call: fn is inlined once */
-                }
-                p += size;
-                if (big) {
+            }
+            /* The next entries, as many as are pieces that fit; the first
+               that is not waits until those before it are walked. */
+            if (!e || ((uintptr_t)e & 7) != 0) {
+                break;
+            }
+            uint32_t have = 0;
+            size_t used = 0;
+            while (win && have < O2N_NVN_WALK_PIECES && steps < O2N_NVN_WALK_MAX_ENTRIES) {
+                const uint64_t v = *e;
+                const size_t len = (size_t)((v >> 44) & O2N_NVN_CTL_LEN_MASK) << 3;
+                if (v >> 62 != O2N_NVN_CTL_PIECE || len > together - used) {
                     break;
                 }
+                const uint8_t *addr =
+                    (const uint8_t *)(uintptr_t)((v & O2N_NVN_CTL_ADDR_MASK) << 3);
+                o2n_nvn_cmd_take(win + used, addr, len);
+                used += len;
+                got[have].src = addr;
+                got[have++].end = win + used;
+                steps++;
+                e++;
             }
-            src += p - base;
+            next = got;
+            last = got + have;
+            p = wend = win;
+            if (have) {
+                continue;
+            }
+            if (++steps > O2N_NVN_WALK_MAX_ENTRIES) {
+                w.bad = 3;
+                w.bad_at = (uint64_t)(uintptr_t)e;
+                break;
+            }
+            const uint64_t v = *e;
+            const uint8_t *addr = (const uint8_t *)(uintptr_t)((v & O2N_NVN_CTL_ADDR_MASK) << 3);
+            if (v == 0) {
+                break;
+            }
+            if (v >> 62 == O2N_NVN_CTL_LINK) {
+                w.links++;
+                e = (const uint64_t *)addr;
+                continue;
+            }
+            if (v >> 62 != O2N_NVN_CTL_PIECE) {
+                w.bad = 1;
+                w.bad_at = (uint64_t)(uintptr_t)e;
+                break;
+            }
+            e++;
+            w.pieces++;
+            src = base = p = wend = addr;
+            end = addr + ((size_t)((v >> 44) & O2N_NVN_CTL_LEN_MASK) << 3);
+            continue;
         }
-        if (w.bad) {
-            break;
+        if (run) {
+            const O2nNvnAt a = run(ctx, p, wend, next, last, &w.records);
+            p = a.p;
+            if (a.next != next) {
+                w.pieces += (uint32_t)(a.next - next);
+                next = a.next;
+                wend = next[-1].end;
+            }
+            if (p >= wend) {
+                continue;
+            }
         }
-        e++;
+        /* The piece and its records are multiples of 8: a header always
+           fits. */
+        __builtin_prefetch(p + O2N_NVN_WALK_AHEAD); /* see o2n_nvn_cmd_walk_inline */
+        const uint32_t *h = (const uint32_t *)(const void *)p;
+        const uint32_t size = h[1];
+        const void *pl = h + 2;
+        /* A record that ends inside the window also ends inside the piece, so
+           only a record past the window's end needs the game's address for
+           the piece's end. One test for a size of 0, one that is no multiple
+           of 8 (its low bits come out on top) and one past the window. */
+        if (__builtin_expect((uint32_t)((size >> 3 | size << 29) - 1u) >=
+                                 (uint32_t)((size_t)(wend - p) >> 3),
+                             0)) {
+            const uint8_t *at; /* the game's address */
+            size_t rest;       /* of the piece */
+            if (src != end) {
+                at = src + (p - base);
+                rest = (size_t)(end - at);
+            } else { /* all of the piece is in the window */
+                at = next[-1].src + (p - (next - got > 1 ? next[-2].end : win));
+                rest = (size_t)(wend - p);
+            }
+            if (size < 8 || (size & 7) || size > rest || size > O2N_NVN_REC_MAX) {
+                w.bad = 2;
+                w.bad_at = (uint64_t)(uintptr_t)at;
+                break;
+            }
+            if (p != base) {
+                wend = p; /* it goes on past the window: copy from it */
+                continue;
+            }
+            pl = at + 8; /* larger than the window: where it is */
+        }
+        w.records++;
+        if (fn) {
+            fn(ctx, h[0], pl, size - 8); /* one call: fn is inlined once */
+        }
+        p += size;
     }
-    *delta = 0;
     if (out) {
         *out = w;
     }

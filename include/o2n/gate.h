@@ -21,7 +21,7 @@
 #include "o2n/cpuload.h"
 
 #define O2N_GATE_MAX_MODULES 16
-#define O2N_GATE_MAX_HIDDEN 4
+#define O2N_GATE_MAX_HIDDEN 16 /* the runtime, its heap and every patch area (o2n/layout.h) */
 
 typedef struct {
     uint64_t x[16]; /* x0..x15 */
@@ -83,6 +83,7 @@ typedef struct {
     O2nGateModule hidden[O2N_GATE_MAX_HIDDEN];
     uint32_t hidden_count;               /* reported as Inaccessible */
     uint64_t cave_start, cave_end;       /* the profile's code cave (in "patch"), for names */
+    uint64_t player_start, player_end;   /* the area of the player's own patches, likewise */
 
     /* Heap: the game's heap starts `heap_reserve` bytes into the real heap. */
     uint64_t heap_base;
@@ -126,6 +127,8 @@ extern O2nStopInfo g_o2n_stop;
 
 /* Counters, for the periodic status line. */
 typedef struct {
+    /* SVCs of threads without a slot of their own: o2n_gate_svc_counts adds
+       the others. */
     uint64_t svc_calls;
     uint64_t svc_by_num[0x100];
     uint64_t threads_created;
@@ -137,12 +140,25 @@ typedef struct {
     uint64_t lock_spins, lock_spin_freed, lock_spin_moved, lock_spin_ticks;
 } O2nGateStats;
 extern O2nGateStats g_o2n_gate_stats;
+/* The game's SVCs so far: returns all of them, and puts those of the k
+   numbers in nums into out. Adds up a counter of each game thread. */
+uint64_t o2n_gate_svc_counts(const uint8_t *nums, uint32_t k, uint64_t *out);
+/* The same for every number. */
+uint64_t o2n_gate_svc_all(uint64_t by[0x100]);
 
 /* game.ini lock_spin (O2N_LOCK_SPIN_*), set at boot; the gate checks game
    locks while g_o2n_lock_spin_on is set (alternate flips it with each frame
    pacing summary, in nvn_dk.c). */
 extern uint32_t g_o2n_lock_spin_mode;
 extern bool g_o2n_lock_spin_on;
+
+/* game.ini far_cores (O2N_FAR_CORES_*, o2n/farcore.h). Boot, before the game;
+   with alternate, the frame pacing summary switches every such thread over. */
+extern uint32_t g_o2n_far_mode;
+void o2n_gate_far_cores(uint32_t mode);
+void o2n_gate_far_flip(void);
+/* How many such threads there are, and whether they are free now. */
+bool o2n_gate_far_count(uint32_t *threads);
 
 void o2n_gate_reset(void);
 
@@ -174,14 +190,23 @@ int32_t o2n_gate_own_priority(uint64_t *tid);
 /* The game core number a thread asked for when the gate folded it (3 and
    up), or -1: its console cores are the ones it asked for. */
 int32_t o2n_gate_vcore_of(uint64_t tid);
-/* Game yields (SleepThread 0, -1, -2) and timed sleeps the gate passed on,
-   and the time the timed sleeps asked for, in ns; all only grow. */
+/* A status line about the places of those numbers (supervisor), when they
+   changed since the last one or final; nothing before the first. */
+void o2n_gate_corenum_status(bool final);
+/* Game yields (SleepThread 0, -1, -2), how many of them became sleeps, the
+   timed sleeps the gate passed on and the time those asked for, in ns; all
+   only grow. */
 typedef struct {
-    uint64_t yields, sleeps, sleep_ns;
+    uint64_t yields, slept, sleeps, sleep_ns;
 } O2nGateSleeps;
 /* What a game yield becomes (gate.c, case 0x0B). */
 #define O2N_GATE_YIELD_SLEEP_NS 20000ULL
 extern O2nGateSleeps g_o2n_gate_sleeps;
+/* game.ini yield_sleep (O2N_YIELD_SLEEP_*, o2n/yield.h), set at boot; the
+   gate makes only a spinning thread's yields sleeps while the second is set
+   (alternate flips it with each frame pacing summary, in nvn_dk.c). */
+extern uint32_t g_o2n_yield_mode;
+extern bool g_o2n_yield_spinning;
 /* The runtime's own threads, for the frame pacing CPU line: a name (a
    string literal) and a thread handle that stays open. */
 #define O2N_GATE_OWN_MAX 8u
@@ -280,9 +305,9 @@ extern O2nGatePhys g_o2n_gate_phys;
    last one or final; nothing before the game's first map. */
 void o2n_gate_phys_status(bool final);
 
-/* memory_hide_runtime = on (o2n/config.h). Boot, before the game's modules
-   are loaded: notes the runtime's own used memory, which lazy memory then
-   leaves out of what the game is told (gate.c). */
+/* Boot, before the game's modules are loaded: notes the runtime's own used
+   memory, which lazy memory then leaves out of what the game is told
+   (gate.c). */
 void o2n_gate_note_own_use(void);
 /* Switches the game's heap to lazy memory (launcher thread, before entry). */
 void o2n_gate_lazy_setup(uint64_t base, uint64_t b, uint64_t cap, uint64_t heap,
@@ -303,15 +328,13 @@ void o2n_gate_log_backtrace(int level, uint64_t fp);
    (svcQueryMemory). Safe on any thread. */
 bool o2n_gate_readable(uint64_t addr, uint64_t size);
 
-/* gpu_event_wake (o2n/config.h). Boot, before the game. */
-void o2n_gate_set_event_wake(bool on);
 /* The calling game thread just read value from the GPU-written word p
-   (nvnEventGetValue; flush: its pages are cached for the CPU). With
-   gpu_event_wake, when the presenting thread sleeps next, for more than
-   O2N_EVENT_SLEEP_STEP_NS and up to O2N_EVENT_SLEEP_MAX_NS, the sleep ends
-   once the word changes: a game that reads such a word after every present
-   and sleeps 1 ms between the reads learns that the GPU is done up to a
-   sleep late, and the next frame's work starts that much later. */
+   (nvnEventGetValue; flush: its pages are cached for the CPU). When the
+   presenting thread sleeps next, for more than O2N_EVENT_SLEEP_STEP_NS and
+   up to O2N_EVENT_SLEEP_MAX_NS, the sleep ends once the word changes. A
+   game that reads such a word after every present and sleeps 1 ms between
+   the reads else learns up to a sleep late that the GPU is done, and the
+   next frame's work starts that much later. */
 #define O2N_EVENT_SLEEP_MAX_NS 2000000ull
 #define O2N_EVENT_SLEEP_STEP_NS 100000ull
 void o2n_gate_event_read(volatile uint32_t *p, uint32_t value, bool flush);

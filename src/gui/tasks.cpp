@@ -48,7 +48,8 @@ bool isCardTask(const std::string& k)
 {
     // An install from this computer holds the console as a copy does: the
     // installer is open on it, not the FTP or USB file transfer app.
-    return k == "card" || k == "pull-logs" || k == "push-settings" || k.rfind("push:", 0) == 0 ||
+    return k == "card" || k == "pull-logs" || k == "push-settings" || k == "push-keys" ||
+           k.rfind("push:", 0) == 0 ||
            k.rfind("pull:", 0) == 0 || k.rfind("install:", 0) == 0;
 }
 
@@ -76,6 +77,7 @@ std::vector<std::string> runningWork()
         { "build-app", "The build of Ounce2NX" },
         { "pull-logs", "Fetching the logs" },
         { "push-settings", "Copying the settings app" },
+        { "push-keys", "Copying the console keys" },
         { "card", "The connection test" },
         { "setup-python", "Setting up the shader extractor" },
         { "bundled", "Setting up this app's version" },

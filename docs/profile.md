@@ -114,23 +114,6 @@ that the two match.
 python3 -I scripts/o2n_cave.py games/<folder>/asm/<name>.s
 ```
 
-## Waking from a sleep when the GPU is done
-
-Some games wait for the GPU after a present by reading an NVN event's value
-and sleeping about 1 ms between the reads. The game then learns that the GPU
-is done up to a sleep late, and the GPU stands idle until the next frame's
-work starts. With this line, a sleep of 0.1 to 2 ms that the presenting
-thread makes right after such a read is made in 0.1 ms steps and ends as
-soon as the event's value changes:
-
-```
-gpu_event_wake = on
-```
-
-It only shortens those sleeps; other threads, and longer or unrelated
-sleeps, are left as they are. Without the line, or with `off`, every sleep
-runs its full time, as before.
-
 ## Options
 
 An option is a row in the settings app that turns patches on or off:
@@ -162,37 +145,6 @@ scene_fxaa = @aa:fxaa on
 
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
-
-## Command memory of the game's queues
-
-Some games submit a whole frame to a queue whose GPU first waits for an
-event the game sets from the CPU, and the game sets it only once that
-submit has returned. Everything in the frame then has to fit in the queue's
-memory before the GPU can start on it. When it does not fit, the runtime's
-graphics thread waits for a GPU that waits for the game, and the game hangs
-or crashes. Two lines give the game's queues more room:
-
-```
-gpu_channel_entries = 32768
-gpu_queue_memory = x8
-```
-
-`gpu_channel_entries` is the GPU channel's command list ring, in entries of
-8 bytes (default `2048`, libnx's). A queue whose submission does not fit
-gets it refused by the GPU driver; the log then shows "the GPU driver
-refused a command submission". If the driver refuses a larger ring, the
-runtime asks for half of it, down to 2048. The memory is the GPU driver's,
-not the game's heap.
-
-`gpu_queue_memory` sizes deko3d's own command memory of each queue from what
-the game asks for: `x8` is 8 times that, at least the fixed size and at most
-8 MiB (default `fixed`: 2 MiB for the first queue, 256 KiB for the others).
-deko3d writes about 870 bytes there for each compute dispatch, so a frame
-with many mesh draws can fill it, and the graphics service thread then
-waits inside deko3d for that queue's GPU, with no game call answered. It
-counts only for queues the game makes after it sized its heap
-(`memory = lazy`), and comes out of the memory the game has left, so raise
-it only as far as needed. The log's queue lines give the sizes.
 
 ## Several updates
 

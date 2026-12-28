@@ -8,7 +8,10 @@
 #include <string.h>
 #include <switch.h>
 #include <sys/socket.h>
+#include <time.h>
 
+#include "net.h"
+#include "o2n/one_nro.h"
 #include "o2n/packed.h"
 #include "platform.h"
 
@@ -152,16 +155,25 @@ static void *record_of(int s, const NcmContentMetaKey *k, u64 *size)
     return b;
 }
 
+/* The build of its title an update is for, zeros when it does not say. */
+static void build_of(int s, const NcmContentMetaKey *k, u8 out[8])
+{
+    u64 size = 0;
+    u8 *r = record_of(s, k, &size);
+    memset(out, 0, 8);
+    if (r && size >= O2N_NSP_OURS_AT + 8) {
+        memcpy(out, r + O2N_NSP_OURS_AT, 8);
+    }
+    free(r);
+}
+
 /* Whether an update is one of Ounce2NX's: it fits one build of its title. */
 static bool ours(int s, const NcmContentMetaKey *k)
 {
     static const u8 none[8];
-    u64 size = 0;
-    u8 *r = record_of(s, k, &size);
-    bool is = r && size >= O2N_NSP_OURS_AT + sizeof(none) &&
-              memcmp(r + O2N_NSP_OURS_AT, none, sizeof(none)) != 0;
-    free(r);
-    return is;
+    u8 build[8];
+    build_of(s, k, build);
+    return memcmp(build, none, sizeof(none)) != 0;
 }
 
 /* The records an install of key takes the place of: those with its ID, and
@@ -320,6 +332,15 @@ static uint32_t unrecord(void *c, const O2nNspKey *key, bool all)
     return 0;
 }
 
+static uint32_t named(void *c, uint8_t storage, const uint8_t *id, bool *out)
+{
+    (void)c;
+    bool orphan = false;
+    Result rc = ncmContentMetaDatabaseLookupOrphanContent(&g_db[storage], &orphan, cid(id), 1);
+    *out = !orphan;
+    return rc;
+}
+
 /* What the HOME menu's record of a title lists: its files' records and the
    storage each is on. */
 typedef struct {
@@ -352,6 +373,26 @@ static bool goes(const Listed *l)
         }
     }
     return false; /* on a cartridge */
+}
+
+/* The console keeps the highest version it had of a game, also after Delete
+   Software, and starts no lower one ("A software update is required"). A
+   title has version 0 and each update a higher one, so a title installed
+   where an update was needs that number set to what is installed now. The
+   title is installed with or without it. */
+static void set_version(uint64_t tid, const Listed *list, s32 n)
+{
+    u32 version = 0;
+    for (s32 i = 0; i < n; i++) {
+        const NcmContentMetaKey *k = &list[i].key;
+        if ((k->type == O2N_NSP_TITLE || k->type == O2N_NSP_UPDATE) && k->version > version) {
+            version = k->version;
+        }
+    }
+    if (hosversionAtLeast(6, 0, 0) && R_SUCCEEDED(avmInitialize())) {
+        avmPushLaunchVersion(tid, version);
+        avmExit();
+    }
 }
 
 /* The HOME menu shows the game, with k as one of its records. All that the
@@ -408,6 +449,9 @@ static Result tell_home(Service *am, uint64_t tid, const NcmContentMetaKey *k)
     }
     if (R_SUCCEEDED(rc) && R_FAILED(rc = push(am, tid, now, m)) && anew && n < MANY) {
         push(am, tid, was, n);
+    }
+    if (R_SUCCEEDED(rc)) {
+        set_version(tid, now, m);
     }
     free(was);
     return rc;
@@ -473,33 +517,15 @@ static uint32_t ticket(void *c, const void *tik, size_t tik_size, const void *ce
     return rc;
 }
 
-uint32_t o2n_ui_install_open(O2nNspTarget *out)
-{
-    *out = (O2nNspTarget){ NULL, busy, room, has, begin, put, commit, discard, read_file,
-                           meta, program, old, unrecord, erase, record, ticket };
-    Result rc = ncmInitialize();
-    if (R_FAILED(rc)) {
-        return rc;
-    }
-    for (int s = 0; s < STORAGES; s++) {
-        rc = ncmOpenContentStorage(&g_cs[s], STORAGE[s]);
-        if (R_SUCCEEDED(rc)) {
-            rc = ncmOpenContentMetaDatabase(&g_db[s], STORAGE[s]);
-            if (R_FAILED(rc)) {
-                ncmContentStorageClose(&g_cs[s]);
-            }
-        }
-        g_open[s] = R_SUCCEEDED(rc);
-        if (s == SD && R_FAILED(rc)) {
-            o2n_ui_install_close();
-            return rc;
-        }
-    }
-    return 0;
-}
+/* The storages are open for an install and for reading a title's entry, which
+   an install does too. */
+static int g_users;
 
-void o2n_ui_install_close(void)
+static void storages_close(void)
 {
+    if (--g_users) {
+        return;
+    }
     for (int s = 0; s < STORAGES; s++) {
         if (g_open[s]) {
             ncmContentMetaDatabaseClose(&g_db[s]);
@@ -510,10 +536,51 @@ void o2n_ui_install_close(void)
     ncmExit();
 }
 
+/* Opens those that are there; sd: the SD card has to be one of them. */
+static Result storages_open(bool sd)
+{
+    if (g_users) {
+        g_users++;
+        return 0;
+    }
+    Result rc = ncmInitialize();
+    if (R_FAILED(rc)) {
+        return rc;
+    }
+    g_users = 1;
+    for (int s = 0; s < STORAGES; s++) {
+        rc = ncmOpenContentStorage(&g_cs[s], STORAGE[s]);
+        if (R_SUCCEEDED(rc)) {
+            rc = ncmOpenContentMetaDatabase(&g_db[s], STORAGE[s]);
+            if (R_FAILED(rc)) {
+                ncmContentStorageClose(&g_cs[s]);
+            }
+        }
+        g_open[s] = R_SUCCEEDED(rc);
+        if (sd && s == SD && R_FAILED(rc)) {
+            storages_close();
+            return rc;
+        }
+    }
+    return 0;
+}
+
+uint32_t o2n_ui_install_open(O2nNspTarget *out)
+{
+    *out = (O2nNspTarget){ NULL, busy, room, has, begin, put, commit, discard, read_file,
+                           meta, program, old, unrecord, named, erase, record, ticket };
+    return storages_open(true);
+}
+
+void o2n_ui_install_close(void)
+{
+    storages_close();
+}
+
 #define ENTRY_DEV "o2nentry"
 static bool g_entry;
 
-uint32_t o2n_ui_entry_open(uint64_t tid, char *root, size_t rootsz)
+static Result entry_mount(uint64_t tid, char *root, size_t rootsz)
 {
     NcmContentMetaKey keys[KEYS], key;
     NcmContentId id;
@@ -522,7 +589,6 @@ uint32_t o2n_ui_entry_open(uint64_t tid, char *root, size_t rootsz)
     bool there = false;
     s32 n = 0;
     int s = 0;
-    o2n_ui_entry_close();
     Result rc = title_key(tid, &s, &key, &there);
     for (int u = 0; u < STORAGES; u++) {
         if (g_open[u] &&
@@ -546,9 +612,23 @@ uint32_t o2n_ui_entry_open(uint64_t tid, char *root, size_t rootsz)
     if (fsdevMountDevice(ENTRY_DEV, fs) < 0) { /* it closes fs */
         return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
     }
-    g_entry = true;
     snprintf(root, rootsz, "%s:/%s", ENTRY_DEV, O2N_PACKED_DIR);
     return 0;
+}
+
+uint32_t o2n_ui_entry_open(uint64_t tid, char *root, size_t rootsz)
+{
+    o2n_ui_entry_close();
+    Result rc = storages_open(false);
+    if (R_FAILED(rc)) {
+        return rc;
+    }
+    rc = entry_mount(tid, root, rootsz);
+    g_entry = R_SUCCEEDED(rc);
+    if (!g_entry) {
+        storages_close();
+    }
+    return rc;
 }
 
 void o2n_ui_entry_close(void)
@@ -556,7 +636,198 @@ void o2n_ui_entry_close(void)
     if (g_entry) {
         fsdevUnmountDevice(ENTRY_DEV);
         g_entry = false;
+        storages_close();
     }
+}
+
+/* --- A title's update made here ------------------------------------------- */
+
+static bool unwrap(void *c, uint8_t generation, const uint8_t in[16], uint8_t out[16])
+{
+    const uint8_t *key = o2n_keyset_area(c, generation);
+    if (key) {
+        Aes128Context a;
+        aes128ContextCreate(&a, key, false);
+        aes128DecryptBlock(&a, out, in);
+    }
+    return key != NULL;
+}
+
+static void ctr(const uint8_t key[16], const uint8_t counter[16], void *data, size_t n)
+{
+    Aes128CtrContext c;
+    aes128CtrContextCreate(&c, key, counter);
+    aes128CtrCrypt(&c, data, data, n);
+}
+
+static void xts(const uint8_t key[32], bool encrypt, void *data, size_t n)
+{
+    Aes128XtsContext c;
+    aes128XtsContextCreate(&c, key, key + 16, encrypt);
+    for (size_t at = 0; at < n; at += 0x200) {
+        u8 *p = (u8 *)data + at;
+        aes128XtsContextResetSector(&c, at / 0x200, true);
+        (encrypt ? aes128XtsEncrypt : aes128XtsDecrypt)(&c, p, p, 0x200);
+    }
+}
+
+typedef struct {
+    int s;
+    NcmContentId id;
+} Where;
+
+static struct {
+    Where at[4]; /* the program and control files of the title, and of its update */
+    void *main, *npdm, *app, *patches;
+    uint64_t tid;
+    O2nTup *made;
+    uint64_t off;
+    O2nKeyset keys;
+} g_up;
+
+static uint32_t up_file(void *c, uint64_t off, void *buf, size_t n)
+{
+    const Where *w = c;
+    return ncmContentStorageReadContentIdFile(&g_cs[w->s], buf, n, &w->id, (s64)off);
+}
+
+static Result up_content(int s, const NcmContentMetaKey *k, NcmContentType type, Where *w,
+                         O2nTupFile *out)
+{
+    s64 size = 0;
+    w->s = s;
+    Result rc = ncmContentMetaDatabaseGetContentIdByType(&g_db[s], &w->id, k, type);
+    if (R_SUCCEEDED(rc)) {
+        rc = ncmContentStorageGetSizeFromContentId(&g_cs[s], &size, &w->id);
+    }
+    *out = (O2nTupFile){ w, (uint64_t)size, up_file };
+    return rc;
+}
+
+static void *up_load(const char *path, size_t *n)
+{
+    FILE *f = fopen(path, "rb");
+    void *p = NULL;
+    *n = 0;
+    if (f && fseek(f, 0, SEEK_END) == 0) {
+        long size = ftell(f);
+        rewind(f);
+        if (size > 0 && (p = malloc((size_t)size)) != NULL) {
+            *n = fread(p, 1, (size_t)size, f);
+            if (*n != (size_t)size) {
+                free(p);
+                p = NULL;
+            }
+        }
+    }
+    if (f) {
+        fclose(f);
+    }
+    return p;
+}
+
+/* The app's game.ini of the title's game (scripts/title-inis.py). */
+static const void *up_patches(void *c, const char *version, size_t *n)
+{
+    char path[128];
+    (void)c;
+    snprintf(path, sizeof(path), "romfs:/patches/%016llx-%s.ini", (unsigned long long)g_up.tid,
+             version);
+    free(g_up.patches);
+    return g_up.patches = up_load(path, n);
+}
+
+static int up_open(void *c, uint64_t off, uint64_t len)
+{
+    (void)c, (void)len;
+    g_up.off = off;
+    return 0;
+}
+
+static int up_read(void *c, void *buf, size_t n)
+{
+    (void)c;
+    if (!o2n_tup_read(g_up.made, g_up.off, buf, n)) {
+        return -1;
+    }
+    g_up.off += n;
+    return 0;
+}
+
+O2nTupEnd o2n_ui_title_update(uint64_t tid, bool patches, const O2nKeyset *keys, const char *app,
+                              bool (*go)(void *, uint64_t, uint64_t), void *ctx,
+                              O2nNspSource *nsp, char *why, size_t whysz)
+{
+    O2nTupIn in = { .title_id = tid, .built = O2N_UI_VERSION, .go = go, .go_ctx = ctx,
+                    .patches = patches ? up_patches : NULL };
+    O2nTupCrypto crypto = { .ctx = &g_up.keys, .unwrap = unwrap, .ctr = ctr, .xts = xts };
+    NcmContentMetaKey key, up[KEYS];
+    bool there = false;
+    s32 n = 0;
+    int s = 0;
+    o2n_ui_title_update_close();
+    g_up.tid = tid;
+    g_up.keys = *keys;
+    memcpy(crypto.header_key, keys->header, sizeof(crypto.header_key));
+    Result rc = title_key(tid, &s, &key, &there);
+    if (R_SUCCEEDED(rc) && !there) {
+        rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    }
+    if (R_SUCCEEDED(rc)) {
+        rc = up_content(s, &key, NcmContentType_Program, &g_up.at[0], &in.program);
+    }
+    if (R_SUCCEEDED(rc)) {
+        rc = up_content(s, &key, NcmContentType_Control, &g_up.at[1], &in.control);
+    }
+    memcpy(in.program_id, &g_up.at[0].id, sizeof(in.program_id));
+    uint32_t installed = 0;
+    for (int u = 0; R_SUCCEEDED(rc) && u < STORAGES; u++) {
+        if (g_open[u] &&
+            R_SUCCEEDED(keys_of(u, tid, tid + O2N_NSP_UPDATE_ID, O2N_NSP_UPDATE, up, &n)) &&
+            n > 0 && up[n - 1].version >= installed) {
+            installed = up[n - 1].version; /* sorted by version */
+            build_of(u, &up[n - 1], in.up_for);
+            rc = up_content(u, &up[n - 1], NcmContentType_Program, &g_up.at[2], &in.up_program);
+            if (R_SUCCEEDED(rc)) {
+                rc = up_content(u, &up[n - 1], NcmContentType_Control, &g_up.at[3],
+                                &in.up_control);
+            }
+        }
+    }
+    if (R_FAILED(rc)) {
+        snprintf(why, whysz, "the title's files are not there (%#x)", rc);
+        return O2N_TUP_CONSOLE;
+    }
+    in.version = o2n_tup_version((uint64_t)time(NULL), installed);
+
+    in.main = g_up.main = up_load("romfs:/title/main", &in.main_size);
+    in.npdm = g_up.npdm = up_load("romfs:/title/main.npdm", &in.npdm_size);
+    /* The one that runs: at home there can be none, or an older one. */
+    char version[O2N_HBNRO_VERSION_MAX];
+    if (!o2n_one_nro_is(app, version)) {
+        app = o2n_ui_home();
+    }
+    in.app = g_up.app = up_load(app, &in.app_size);
+    if (!in.main || !in.npdm || !in.app) {
+        snprintf(why, whysz, "no %s", !in.app ? app : "romfs:/title");
+        return O2N_TUP_MEMORY;
+    }
+    O2nTupEnd end = o2n_tup_make(&in, &crypto, &g_up.made, why, whysz);
+    if (!end) {
+        *nsp = (O2nNspSource){ NULL, "update.nsp", o2n_tup_size(g_up.made), up_open, up_read,
+                               NULL, true };
+    }
+    return end;
+}
+
+void o2n_ui_title_update_close(void)
+{
+    o2n_tup_free(g_up.made);
+    free(g_up.main);
+    free(g_up.npdm);
+    free(g_up.app);
+    free(g_up.patches);
+    memset(&g_up, 0, sizeof(g_up));
 }
 
 void o2n_ui_stay_awake(bool on)

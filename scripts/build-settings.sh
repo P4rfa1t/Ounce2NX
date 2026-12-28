@@ -19,6 +19,10 @@ case "$target" in
 switch)
     # shellcheck disable=SC1091
     source scripts/env.sh
+    if [ ! -f build/o2n-game.nso ] || [ ! -f build/o2n-game.npdm ]; then
+        echo "build-settings: no build/o2n-game.nso and .npdm, which go into the app; run make" >&2
+        exit 1
+    fi
     out=app/build/settings-ui
     if [ ! -f "$out/build.ninja" ]; then
         cmake -S src/settings -B "$out" -G Ninja -DPLATFORM_SWITCH=ON \

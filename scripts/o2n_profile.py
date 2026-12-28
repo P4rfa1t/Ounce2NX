@@ -42,15 +42,18 @@ TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 TITLE_KEYS = ("name", "folder", "title_id", "version", "author", "display_version",
               "save_size", "save_journal_size", "save_size_max", "save_journal_size_max",
               "temporary_storage_size",
-              "module_id", "game_version", "experimental", "overclocking", "dump")
+              "module_id", "game_version", "experimental", "overclocking", "rebuild", "dump")
 # dump = v1 <part> files=<n> bytes=<n> sha256=<hex>: the dump the profile was
 # made with (scripts/o2n_dumprec.py), a line per part; never in game.ini.
 # overclocking = required: the game needs the console overclocked to play
 # well (the desktop app lists such games apart); the default not_required.
 OVERCLOCKING = ("not_required", "required")
-# Read only by the shader pack build (tools/shaders/o2n_shbuild.py), never
+# Read only by the shader pack build (tools/shaders/o2n_shbuild.py;
+# shader_camera, shader_keep_inputs: tools/shaders/o2n_inputs.py;
+# shader_skip_weight: tools/shaders/o2n_weights.py), never
 # written to the console's game.ini.
-SHADER_BUILD_KEYS = ("shader_host", "shader_image", "shader_trim")
+SHADER_BUILD_KEYS = ("shader_host", "shader_image", "shader_camera", "shader_keep_inputs",
+                     "shader_skip_weight", "shader_trim", "shader_fixed")
 # performance_profile = 0x<configuration> (game.ini): the default of the
 # game's Performance profile row in the settings app, the apm configuration
 # the runtime asks for in handheld mode (o2n_perf_profiles in
@@ -353,6 +356,17 @@ def pictures(path):
     return {"files": globs, "table": table} if on and globs else None
 
 
+# Raised when o2n_pictures.py makes a game's pictures otherwise than before,
+# so that the ones an older app made are made again: for games with a size
+# table (their packs' copies change too since 2), and for the others.
+PICTURES_MADE_TABLE, PICTURES_MADE = 2, 1
+
+
+def pictures_made(want):
+    """want: what pictures() returned."""
+    return PICTURES_MADE_TABLE if want["table"] else PICTURES_MADE
+
+
 def local_from_template(exefs):
     """local.ini's text: the template with its exefs line filled in."""
     with open(TEMPLATE) as f:
@@ -568,6 +582,11 @@ def module_ids(path, version=None):
     return out
 
 
+def module_id_of(head):
+    """The module ID (32 bytes) in an NSO's first 0x60 bytes, or None."""
+    return head[0x40:0x60] if len(head) == 0x60 and head[:4] == b"NSO0" else None
+
+
 def nso_module_id(path):
     """The NSO's module ID (32 bytes), or None when path is not an NSO."""
     try:
@@ -575,7 +594,7 @@ def nso_module_id(path):
             head = f.read(0x60)
     except OSError:
         return None
-    return head[0x40:0x60] if len(head) == 0x60 and head[:4] == b"NSO0" else None
+    return module_id_of(head)
 
 
 def nso_cut_short(path):
@@ -595,6 +614,18 @@ def nso_cut_short(path):
     return (have, need) if have < need else None
 
 
+def nrr_table(data):
+    """The SHA-256s (hex) an NRR's bytes list, or None when it is no whole NRR."""
+    if len(data) < 0x4c8 or data[:4] != b"NRR0":
+        return None
+    # Switch 2 NRRs have byte 5 = 1 and the hash table's offset and
+    # count at 0x4c0 (Switch 1: 0x340).
+    off, count = struct.unpack_from("<II", data, 0x4c0 if data[5] == 1 else 0x340)
+    if off + 32 * count > len(data):
+        return None
+    return [data[off + 32 * i:off + 32 * i + 32].hex() for i in range(count)]
+
+
 def nrr_hashes(romfs):
     """The SHA-256s (hex) the NRRs in romfs/.nrr list, or None without one."""
     d = os.path.join(romfs, ".nrr")
@@ -612,15 +643,10 @@ def nrr_hashes(romfs):
                 data = f.read()
         except OSError:
             continue
-        if len(data) < 0x4c8 or data[:4] != b"NRR0":
-            continue
-        # Switch 2 NRRs have byte 5 = 1 and the hash table's offset and
-        # count at 0x4c0 (Switch 1: 0x340).
-        off, count = struct.unpack_from("<II", data, 0x4c0 if data[5] == 1 else 0x340)
-        if off + 32 * count > len(data):
-            continue
-        found = True
-        out.update(data[off + 32 * i:off + 32 * i + 32].hex() for i in range(count))
+        table = nrr_table(data)
+        if table is not None:
+            found = True
+            out.update(table)
     return out if found else None
 
 
@@ -640,6 +666,19 @@ def dump_mismatch(path, exefs, version=None):
             have = nso_module_id(os.path.join(exefs, mod))
             if have is not None and have[:len(want) // 2].hex() != want:
                 return mod
+    return None
+
+
+def version_of_code(path, among, module, nros):
+    """The version in `among` that a game's code is, whatever its folder or
+    package is called: the one whose module_id lines all name a module of it.
+    module(name): the module ID (32 bytes) of an exefs file, or None. nros:
+    the SHA-256s its NRRs list, or None. None when no version is proven."""
+    for v in sorted(among, reverse=True):
+        ids = module_ids(path, v)
+        if ids and all(want in (nros or ()) if mod.startswith("nro") else
+                       (module(mod) or b"").hex().startswith(want) for mod, want in ids):
+            return v
     return None
 
 

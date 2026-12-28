@@ -9,7 +9,9 @@
     "  {\"glsl\": regex}            the GLSL source given to uam has a match. Begin it with",
     "                              plain letters, not a word boundary or a choice: every",
     "                              build searches each shader it keeps, and those take 20",
-    "                              times as long",
+    "                              times as long. The settings app searches the function calls",
+    "                              of an installed title's shaders (o2n_shbuild.py CALL:",
+    "                              imageLoad(uvec2( or #pragma o2n_omap): match no more than that",
     "  {\"constant_data\": true}    the module made by the version before has constant data",
     "                              (constbuf1 of its program)",
     "  {\"module\": \"neg_add\"}      the module made by the version before has an ISCADD with",
@@ -38,6 +40,22 @@
       "what": "6f5c8745a605bd60 with the output map change alone: it does not know pass-through geometry shaders",
       "rule": [
         {"glsl": "o2n_gs_passthrough"}
+      ]
+    },
+    {
+      "id": "6ff85532ead5bb14",
+      "as": "32fdbbd58718aa1e",
+      "what": "32fdbbd58718aa1e with a pragma for shaders the runtime does not have any more; every other shader compiles the same",
+      "rule": [
+        {"glsl": "o2n_own_buffers"}
+      ]
+    },
+    {
+      "id": "f55f156edf38af0a",
+      "as": "32fdbbd58718aa1e",
+      "what": "6ff85532ead5bb14 with a mask in that pragma's multiply",
+      "rule": [
+        {"glsl": "o2n_own_buffers"}
       ]
     }
   ],
@@ -109,6 +127,13 @@
       "what": "an atomic on an image bound by number (imageAtomic*) has its own encoding: SUATOM with bit 54 clear, the handle in bits 36 to 48 and the type in bits 51 to 53. It was given the register form, which took the handle from a register nothing had set, and the image was never written",
       "rule": [
         {"glsl": "imageAtomic"}
+      ]
+    },
+    {
+      "id": "32fdbbd58718aa1e",
+      "what": "a load from an image given by a handle (image2D(uvec2(handle, 0))) returns all four channels: the third and fourth were copies of the first and second",
+      "rule": [
+        {"glsl": "image\\w+\\(uvec2\\("}
       ]
     }
   ]

@@ -1053,7 +1053,7 @@ index 04717c8..f69f4b3 100644
  
  static inline uint32_t sizeToBundlesGM107(uint32_t size)
 diff --git a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
-index 7ac4268..34e2e3b 100644
+index 7ac4268..2bf5abd 100644
 --- a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 +++ b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 @@ -90,7 +90,13 @@ public:
@@ -1128,6 +1128,37 @@ index 7ac4268..34e2e3b 100644
     case TGSI_FILE_BUFFER:
     case TGSI_FILE_MEMORY:
        for (c = 0; c < 4; ++c) {
+@@ -2766,14 +2797,19 @@ Converter::handleLOAD(Value *dst0[4])
+       getImageCoords(off, 1);
+       def.resize(4);
+ 
++      /* Ounce2NX change: the swizzle of an image given by a handle picks the
++       * handle's two words (XYXY), not channels of the result: z and w came
++       * back as x and y. */
++      bool bindless = tgsi.getSrc(0).getFile() != TGSI_FILE_IMAGE;
++      int comp[4];
+       for (c = 0; c < 4; ++c) {
+-         if (!dst0[c] || tgsi.getSrc(0).getSwizzle(c) != (TGSI_SWIZZLE_X + c))
++         comp[c] = bindless ? c : tgsi.getSrc(0).getSwizzle(c);
++         if (!dst0[c] || comp[c] != TGSI_SWIZZLE_X + c)
+             def[c] = getScratch();
+          else
+             def[c] = dst0[c];
+       }
+ 
+-      bool bindless = tgsi.getSrc(0).getFile() != TGSI_FILE_IMAGE;
+       if (bindless)
+          ind = fetchSrc(0, 0);
+ 
+@@ -2790,7 +2826,7 @@ Converter::handleLOAD(Value *dst0[4])
+ 
+       FOR_EACH_DST_ENABLED_CHANNEL(0, c, tgsi)
+          if (dst0[c] != def[c])
+-            mkMov(dst0[c], def[tgsi.getSrc(0).getSwizzle(c)]);
++            mkMov(dst0[c], def[comp[c]]);
+       break;
+    }
+    }
 diff --git a/mesa-imported/codegen/nv50_ir_graph.cpp b/mesa-imported/codegen/nv50_ir_graph.cpp
 index e9a9981..b6b3cd7 100644
 --- a/mesa-imported/codegen/nv50_ir_graph.cpp

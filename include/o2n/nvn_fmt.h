@@ -41,8 +41,18 @@ uint32_t o2n_nvn_dk_depth(uint32_t target, int32_t depth, bool *partial);
    size or type of 0 even for a constant attribute, and the channel then
    stops (hardware: method 0x1160, SET_VERTEX_ATTRIBUTE_A, value 0x40). */
 uint32_t o2n_nvn_vattrib_fix(uint32_t word);
-/* Whether o2n_nvn_vattrib_fix changes word. */
-bool o2n_nvn_vattrib_bad(uint32_t word);
+/* Whether o2n_nvn_vattrib_fix changes word: no size (bits 21-26) or no type
+   (bits 27-29). Inline: the replay asks for each attribute of each state. */
+static inline bool o2n_nvn_vattrib_bad(uint32_t word)
+{
+    return !(word & 0x3Fu << 21) | !(word & 0x7u << 27);
+}
+
+/* The attributes (a bit each) of a vertex attribute state's first n words,
+   at most 32, that read an empty buffer slot: addr has the 16 slots'
+   addresses, 0 for an empty one. *slot is the first such slot. */
+uint32_t o2n_nvn_vattrib_empty(const uint32_t *words, uint32_t n, const uint64_t addr[16],
+                               uint32_t *slot);
 
 /* An image descriptor (deko3d's 8-word TIC) for a view whose format has
    another block size than its image's, as a BC7 texture seen as RGBA32_Uint

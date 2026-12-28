@@ -89,6 +89,9 @@ add_library(o2n_common STATIC
     ${O2N_ROOT}/src/common/packed.c
     ${O2N_ROOT}/src/common/hbnro.c
     ${O2N_ROOT}/src/common/one_nro.c
+    ${O2N_ROOT}/src/common/app_update.c
+    ${O2N_ROOT}/src/common/title_update.c
+    ${O2N_ROOT}/src/common/keyset.c
     ${O2N_ROOT}/src/common/filecheck.c
     ${O2N_ROOT}/src/common/nsp_install.c
     ${O2N_ROOT}/src/common/nsp_link.c
@@ -115,18 +118,39 @@ set(O2N_RES_COMMANDS
     # The licences of what the NRO contains, with their index
     # (scripts/collect-licenses.py, docs/licences.md).
     COMMAND "${Python3_EXECUTABLE}" -I "${O2N_ROOT}/scripts/collect-licenses.py" settings
-            --out "${O2N_RES}/licenses")
+            --out "${O2N_RES}/licenses"
+    # What the parts of games are made of now.
+    COMMAND "${Python3_EXECUTABLE}" -I "${O2N_ROOT}/scripts/o2n_parts.py"
+            "${O2N_RES}/parts.txt")
 file(GLOB_RECURSE O2N_OWN_RES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/*")
+file(GLOB_RECURSE O2N_PARTS_FROM CONFIGURE_DEPENDS "${O2N_ROOT}/games/*")
+list(FILTER O2N_PARTS_FROM EXCLUDE REGEX "/local\\.ini$")
+list(APPEND O2N_PARTS_FROM "${O2N_ROOT}/scripts/o2n_parts.py" "${O2N_ROOT}/scripts/o2n_profile.py"
+    "${O2N_ROOT}/tools/shaders/o2n_shbuild.py" "${O2N_ROOT}/tools/shaders/o2n_inputs.py"
+    "${O2N_ROOT}/tools/shaders/o2n_weights.py" "${O2N_ROOT}/tools/shaders/uam/changes.json")
 if(PLATFORM_DESKTOP)
     # The console draws with its system fonts; the desktop build ships
     # borealis's.
     list(APPEND O2N_RES_COMMANDS
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${BOREALIS_DIR}/resources/font" "${O2N_RES}/font")
 endif()
+if(PLATFORM_SWITCH)
+    # The runtime and the games' patches that Update title puts into installed
+    # titles (title_page.cpp).
+    set(O2N_TITLE_FILES "${O2N_ROOT}/build/o2n-game.nso" "${O2N_ROOT}/build/o2n-game.npdm"
+        "${O2N_ROOT}/scripts/title-inis.py" "${O2N_ROOT}/scripts/sdftp.py")
+    list(APPEND O2N_RES_COMMANDS
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${O2N_RES}/title"
+        COMMAND ${CMAKE_COMMAND} -E copy "${O2N_ROOT}/build/o2n-game.nso" "${O2N_RES}/title/main"
+        COMMAND ${CMAKE_COMMAND} -E copy "${O2N_ROOT}/build/o2n-game.npdm"
+                "${O2N_RES}/title/main.npdm"
+        COMMAND "${Python3_EXECUTABLE}" -I "${O2N_ROOT}/scripts/title-inis.py"
+                "${O2N_RES}/patches")
+endif()
 add_custom_command(OUTPUT "${O2N_RES_STAMP}"
     ${O2N_RES_COMMANDS}
     COMMAND ${CMAKE_COMMAND} -E touch "${O2N_RES_STAMP}"
-    DEPENDS ${O2N_OWN_RES} ${O2N_LICENSE_TEXTS}
+    DEPENDS ${O2N_OWN_RES} ${O2N_LICENSE_TEXTS} ${O2N_TITLE_FILES} ${O2N_PARTS_FROM}
     COMMENT "Assembling the settings app's resources")
 add_custom_target(o2n_settings_resources DEPENDS "${O2N_RES_STAMP}")
 if(PLATFORM_SWITCH)
@@ -138,6 +162,7 @@ set(O2N_UI_SOURCES
     main.cpp
     kit.cpp
     games.cpp
+    parts.cpp
     game_icon.cpp
     home.cpp
     game_tab.cpp
@@ -146,9 +171,12 @@ set(O2N_UI_SOURCES
     check_page.cpp
     install_page.cpp
     transfer_page.cpp
+    update_page.cpp
+    title_page.cpp
+    keys_page.cpp
     script.cpp)
 if(PLATFORM_SWITCH)
-    list(APPEND O2N_UI_SOURCES platform_switch.c install_switch.c usb_switch.c
+    list(APPEND O2N_UI_SOURCES platform_switch.c install_switch.c usb_switch.c net_switch.c
         "${BOREALIS_LIBRARY}/lib/platforms/switch/switch_wrapper.c")
 else()
     list(APPEND O2N_UI_SOURCES platform_desktop.c)

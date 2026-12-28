@@ -354,6 +354,12 @@ void Row::setValue(const std::string& value, bool differs)
     paint();
 }
 
+void Row::setWarning(bool value)
+{
+    warning = value;
+    paint();
+}
+
 void Row::setHelp(const std::string& value)
 {
     help = value;
@@ -403,6 +409,7 @@ void Row::paint()
                              : kind == Kind::Danger ? color::bad()
                                                     : color::text());
     valueLabel->setTextColor(dim       ? color::dimmed()
+                             : warning ? color::warn()
                              : changed ? color::accent()
                                        : color::secondary());
     if (!isFocused()) {
@@ -605,6 +612,37 @@ std::string sizeText(uint64_t b)
     char t[32];
     std::snprintf(t, sizeof(t), v < 100 ? "%.1f %s" : "%.0f %s", v, unit[k]);
     return t;
+}
+
+void Pane::addParagraph(const std::string& value, bool item)
+{
+    constexpr float SIZE = 18, INDENT = 22;
+    auto put_line = [&](const std::string& words, bool first) {
+        auto line = row();
+        line->setPadding(0, INSET, 0, INSET);
+        if (item) {
+            auto mark = text(first ? "•" : "", SIZE, color::secondary());
+            mark->setWidth(INDENT);
+            line->addView(mark);
+        }
+        line->addView(text(words, SIZE));
+        put(line, ROW_HEIGHT / 2);
+    };
+    const float width = 1280 - 2 * EDGE - (item ? INDENT : 0);
+    std::string line;
+    bool first = true;
+    for (size_t at = 0; at < value.size();) {
+        size_t end = std::min(value.find(' ', at), value.size());
+        std::string more = line + (line.empty() ? "" : " ") + value.substr(at, end - at);
+        if (!line.empty() && textWidth(more, SIZE) > width) {
+            put_line(line, first);
+            first = false;
+            more = value.substr(at, end - at);
+        }
+        line = more;
+        at = end + 1;
+    }
+    put_line(fit(line, SIZE, width), first);
 }
 
 void Pane::addResult(const std::string& result, NVGcolor c, const std::string& more)

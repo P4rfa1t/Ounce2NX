@@ -554,7 +554,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 {
                     Operand[] texSizes = isGather
                         ? InsertTextureBaseSize(node, texOp, bindlessHandle, coordsCount)
-                        : InsertTextureLod(node, texOp, lodSources, bindlessHandle, coordsCount, stage);
+                        : InsertTextureLod(node, texOp, lodSources, bindlessHandle, coordsCount, stage, hasLodLevel ? sources[copyCount - 1] : null);
 
                     for (int index = 0; index < coordsCount; index++)
                     {
@@ -646,13 +646,21 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             Operand[] lodSources,
             Operand bindlessHandle,
             int coordsCount,
-            ShaderStage stage)
+            ShaderStage stage,
+            Operand level)
         {
             Operand[] texSizes = new Operand[coordsCount];
 
             Operand lod;
 
-            if (stage == ShaderStage.Fragment)
+            if (level != null)
+            {
+                // Ounce2NX: a lookup that names its level has the offset in that level's texels.
+                lod = Local();
+
+                node.List.AddBefore(node, new Operation(Instruction.FP32 | Instruction.Maximum, lod, level, ConstF(0f)));
+            }
+            else if (stage == ShaderStage.Fragment)
             {
                 lod = Local();
 

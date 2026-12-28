@@ -8,6 +8,7 @@
 #include "o2n/boot.h"
 #include "o2n/config.h"
 #include "o2n/log.h"
+#include "o2n/logkeep.h"
 
 /* Room left in an O2N_PATH_MAX path for a file name after it. */
 static char g_log_dir[O2N_PATH_MAX - 64] = O2N_LOG_DIR;
@@ -53,10 +54,7 @@ static void sink(void *ctx, const char *line, size_t len)
 bool o2n_logfile_open(const char *path)
 {
     o2n_logfile_close();
-    char prev[O2N_PATH_MAX];
-    snprintf(prev, sizeof(prev), "%s/prev.log", g_log_dir);
-    remove(prev);
-    rename(path, prev);
+    o2n_log_rotate(g_log_dir);
     /* The diagnostic dumps of an earlier run (nvn_dk.c), so a pull holds
        only this run's. */
     for (int i = 1; i <= 16; i++) {

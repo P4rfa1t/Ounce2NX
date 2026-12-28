@@ -24,7 +24,16 @@ options:
                   lines are read as lines of --images files are, each time
                   (not written to the extraction's list), and each vertex
                   shader of a shader_trim line is compiled without the
-                  outputs no program reads (trim_reads)
+                  outputs no program reads (trim_reads), and those of a
+                  shader_fixed line with that line's constant words
+                  written in (fix_words). With its shader_camera line the
+                  pixel shaders that read the view or the world position
+                  work it out from gl_FragCoord, where each vertex shader
+                  they are drawn with is part of the build or was
+                  (o2n_inputs.py), but for those of its shader_keep_inputs
+                  lines. With its shader_skip_weight line a pixel shader that
+                  blends textures from three sides skips the sides that weigh
+                  next to nothing (o2n_weights.py), with the same exceptions
   --no-profile    build without a profile (a test build): no replacements,
                   no host answers, image lines or trimmed shaders of a
                   profile
@@ -155,6 +164,10 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools", "shaders"))
+import o2n_inputs as fewer  # noqa: E402
+import o2n_weights as weights  # noqa: E402
+
 SHPACK = os.path.join(ROOT, "tools", "host", "o2n_shpack.py")
 SOME_FAILED = 3  # the exit status when some shaders did not build
 EXE = ".exe" if os.name == "nt" else ""
@@ -303,15 +316,109 @@ def save_learned(opts, learned):
 UAM_RECORD = "shaders.uam.json"  # tools/host/o2n_shpack.py RECORD_NAME
 
 
-def write_uam_record(pack, tools):
+# A change of the translator or of this build that makes the packs of games
+# come out differently, and is worth a new pack, raises it: the settings app
+# then recommends a rebuild (scripts/o2n_parts.py). uam's changes have their
+# own list (uam/changes.json), and a game's own shaders and lines are seen.
+SHADERS_MADE = 1
+
+COMMENT = re.compile(rb"//[^\n]*|/\*.*?\*/", re.S)
+
+
+def shader_recipe(profile):
+    """What the profile makes of a pack, as words: a hash of SHADERS_MADE and
+    of its lines that change shaders, then one for each replacement written
+    for the game. A pack fits when the first is the same and it has the
+    others. Comments do not count."""
+    def short(*data):
+        return hashlib.sha256(b"\0".join(data)).hexdigest()[:8]
+
+    host, images, trims, fixed = profile_shader_lines(profile)
+    camera, kept, least = profile_pixel_lines(profile)
+    lines = [sorted(host.items()), sorted(map(str, images)), sorted(trims),
+             sorted((k, [sorted(g.items()) for g in v]) for k, v in fixed.items())]
+    if camera or least:
+        lines.append([camera, sorted(kept), least])
+    lines = json.dumps(lines)
+    own = sorted(short(to.encode(), b" ".join(COMMENT.sub(b" ", custom_source(src)).split()))
+                 for to, (_frms, src) in profile_swaps(profile).items())
+    return " ".join([short(b"%d" % SHADERS_MADE, lines.encode())] + own)
+
+
+def record_calls(pack):
+    """The calls the record of the pack at `pack` names, or []."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(pack)), UAM_RECORD)) as f:
+            return [str(c) for c in json.load(f).get("calls") or []]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+
+def recipe_changed(pack, profile):
+    """Whether the pack was made of other shaders of the game's own, or other
+    lines, than the profile has now (shader_recipe); False when it does not
+    say (a pack from before 0.1.8)."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(pack)), UAM_RECORD)) as f:
+            have = str(json.load(f).get("shaders") or "").split()
+    except (OSError, ValueError, AttributeError):
+        have = []
+    want = shader_recipe(profile).split() if have else []
+    return bool(have) and (have[0] != want[0] or not set(want) <= set(have))
+
+
+# The function calls of a shader, each with the one its arguments begin with
+# ("imageLoad(uvec2("), and its pragmas: by these a rule of uam/changes.json is
+# looked for in a pack made before it.
+CALL = re.compile(rb"\w+\((?:\w+\()*")
+PRAGMA = re.compile(rb"#pragma \w+")
+
+
+def glsl_calls(data):
+    out = set(PRAGMA.findall(data))
+    for chain in set(CALL.findall(data.replace(b" (", b"(").replace(b"( ", b"("))):
+        names = [n + b"(" for n in chain.split(b"(")]
+        out.update(a + b for a, b in zip(names, names[1:-1] + [b""]) if not a[:1].isdigit())
+    return sorted(c.decode() for c in out)
+
+
+def pack_calls(opts, keys):
+    """glsl_calls of all these shaders. Each one's are kept with its result
+    (Compiler), so that only the new ones are read."""
+    out = set()
+    for key in keys:
+        memo = os.path.join(opts.work, "comp", key + ".json")
+        m = read_json(memo)
+        if not isinstance(m, dict):
+            continue
+        if "calls" not in m:
+            m["calls"] = glsl_calls(source(opts, key))
+            with open(memo + ".tmp", "w") as f:
+                json.dump(m, f)
+            os.replace(memo + ".tmp", memo)
+        out.update(m["calls"])
+    return sorted(out)
+
+
+def write_uam_record(pack, tools, recipe="", calls=()):
     """Names the uam that built the pack at `pack` in shaders.uam.json beside
-    it, so a front end can tell a pack to build again wherever it was built.
-    Kept modules and a fix pack's main pack are what this uam makes too."""
+    it, so a front end can tell a pack to build again wherever it was built,
+    and what else it was made of, for the title that takes it
+    (scripts/o2n_parts.py). Kept modules and a fix pack's main pack are what
+    this uam makes too."""
     path = os.path.join(os.path.dirname(os.path.abspath(pack)), UAM_RECORD)
     with open(path + ".tmp", "w") as f:
-        json.dump({"uam": tools["uam"], "uam_id": tools.get("uam_id") or ""}, f)
+        json.dump({"uam": tools["uam"], "uam_id": tools.get("uam_id") or "",
+                   "shaders": recipe, "calls": list(calls)}, f)
         f.write("\n")
     os.replace(path + ".tmp", path)
+
+
+def few_beside_pack(opts):
+    """Whether the build made a few shaders only (--keys), into a pack beside
+    the game's: the record there stays the game's pack's."""
+    main = os.path.join(os.path.dirname(os.path.abspath(opts.pack)), "shaders.pack")
+    return bool(opts.keys) and main != os.path.abspath(opts.pack) and os.path.exists(main)
 
 
 def read_uam_record(pack):
@@ -325,17 +432,20 @@ def read_uam_record(pack):
         return None, None
 
 
-def uam_reaches(uam, old_hash, old_id=None):
+def uam_reaches(uam, old_hash, old_id=None, calls=None):
     """True if the uam at `uam` would build a pack made by the uam old_hash
     (source old_id) differently: another binary whose changes since then
     reach some shader (UamChanges: a rule that is not empty, or none), or
-    one whose version is not known. The front end shows it as a pack to
-    build again (tools/engine/o2n_engine.py)."""
+    one whose version is not known. calls: the pack's (pack_calls), when its
+    record names them: a rule for GLSL must match one. The front end shows it
+    as a pack to build again (tools/engine/o2n_engine.py)."""
     if old_hash == file_hash([uam]):
         return False
     ch = UamChanges(uam, uam_source_id(uam))
     steps = ch.steps(ch.id_of(old_hash, old_id))
-    return steps is None or any(steps)
+    return steps is None or any(
+        kind != "glsl" or not calls or any(rx.search(c) for c in calls)
+        for rule in steps for kind, rx in rule)
 
 
 def constant_data(path):
@@ -614,8 +724,14 @@ class Opts:
         if self.profile and self.no_profile:
             die("--profile and --no-profile do not go together")
         self.swaps = profile_swaps(self.profile) if self.profile else {}
-        prof_host, self.profile_images, self.trims = (
-            profile_shader_lines(self.profile) if self.profile else ({}, set(), set()))
+        self.recipe = shader_recipe(self.profile) if self.profile else ""
+        prof_host, self.profile_images, self.trims, self.fixed = (
+            profile_shader_lines(self.profile) if self.profile else ({}, set(), set(), {}))
+        self.camera, self.keep_inputs, self.skip_weight = (
+            profile_pixel_lines(self.profile) if self.profile else (None, set(), None))
+        self.lighter_done = {}  # {pixel shader: what skip_sides changed}
+        self.roles = {}  # {pixel shader: what its inputs hold} (position_roles)
+        self.fewer_done = set()  # the pixel shaders source() gave fewer inputs
         self.host_answers = {}
         if self.host:
             try:
@@ -678,24 +794,48 @@ def profile_swaps(path):
     if missing:
         die("the profile's shader_swap replacement source(s) %s are missing" %
             ", ".join(sorted(set(missing))))
+    for _frms, src in out.values():
+        custom_source(src)  # an #include that is missing stops here too
     return out
+
+
+INCLUDE = re.compile(rb'^#include "([\w.-]+)"\r?$', re.M)
+
+
+def custom_source(path):
+    """A replacement's source, with the file beside it in place of each
+    '#include "<file>"' line: what several replacements of a game share."""
+    def included(m):
+        name = os.path.join(os.path.dirname(path), m.group(1).decode())
+        try:
+            with open(name, "rb") as f:
+                return f.read()
+        except OSError as e:
+            die("%s: #include: %s" % (path, e))
+
+    with open(path, "rb") as f:
+        return INCLUDE.sub(included, f.read())
 
 
 HOST_NAME = "host.json"  # the host answers' file the translator gets, in a work dir
 HOST_ANSWER = re.compile(r"(Query\w+) (true|false)")
+FIXED = re.compile(r"((?:[0-9a-f]{16} )+)((?:c\d+\[\d+\]\.[xyzw]=0x[0-9a-f]{1,8}(?: |$))+)"
+                   r"(?:\+ ((?:c\d+\[\d+\]\.[xyzw]=0x[0-9a-f]{1,8}(?: |$))+))?")
+FIXED_WORD = re.compile(r"c(\d+)\[(\d+)\]\.([xyzw])=0x([0-9a-f]+)")
 
 
 def profile_shader_lines(path):
     """The profile's shader_host answers ({name: bool}), its shader_image
-    lines (as image_line gives them) and the keys of its shader_trim lines.
-    Stops at a line of another form."""
+    lines (as image_line gives them), the keys of its shader_trim lines and
+    its shader_fixed lines' groups of words ({key: [{(bank, 4 * row +
+    component): value}]}). Stops at a line of another form."""
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
     import o2n_profile
     try:
         lines = o2n_profile.lines(path)
     except o2n_profile.ProfileError as e:
         die(str(e))
-    host, images, trims = {}, set(), set()
+    host, images, trims, fixed = {}, set(), set(), {}
     for at, line in lines:
         k, v = line.split("=", 1)
         k, v = k.strip(), " ".join(v.split(" #", 1)[0].split())
@@ -714,7 +854,29 @@ def profile_shader_lines(path):
             if not KEY.fullmatch(v.lower()):
                 die("%s: shader_trim must be '<vertex shader key>'" % at)
             trims.add(v.lower())
-    return host, images, trims
+        elif k == "shader_fixed":
+            m = FIXED.fullmatch(v.lower())
+            if not m:
+                die("%s: shader_fixed must be '<key> [<key> ...] c<bank>[<row>].<x|y|z|w>=0x<value> "
+                    "... [+ c<bank>[<row>].<x|y|z|w>=0x<value> ...]'" % at)
+            words = [{(int(b), 4 * int(r) + "xyzw".index(c)): int(x, 16)
+                      for b, r, c, x in FIXED_WORD.findall(g)} for g in m.groups()[1:] if g]
+            for key in m.group(1).split():
+                if key in fixed:
+                    die("%s: %s is in another shader_fixed line" % (at, key))
+                fixed[key] = words
+    return host, images, trims, fixed
+
+
+def profile_pixel_lines(path):
+    """The profile's shader_camera line (o2n_inputs.py Camera, None without
+    one), the keys of its shader_keep_inputs lines and the number of its
+    shader_skip_weight line (None without one). Stops at a line of another
+    form."""
+    try:
+        return (*fewer.profile_camera(path), weights.profile_least(path))
+    except ValueError as e:
+        die(str(e))
 
 
 def write_host(path, answers):
@@ -775,8 +937,7 @@ def build_swaps(opts, jobs, comp, fails):
         with open(os.path.join(gd, to + ".json.tmp"), "w") as f:
             json.dump(res, f, indent=2)
         os.replace(os.path.join(gd, to + ".json.tmp"), os.path.join(gd, to + ".json"))
-        with open(src, "rb") as f:
-            data = f.read()
+        data = custom_source(src)
         with open(glsl_gz(opts, to) + ".tmp", "wb") as f:
             f.write(gzip.compress(data, 6, mtime=0))
         os.replace(glsl_gz(opts, to) + ".tmp", glsl_gz(opts, to))
@@ -839,6 +1000,30 @@ class PartFiles:
             self.open.popitem()[1].close()
 
 
+def tess_mode(ctl, hulls=()):
+    """What a domain shader's patches are cut into: {"domain": "isolines",
+    "triangles" or "quads", "spacing": "equal", "odd" or "even", "order":
+    "ccw" or "cw", "points": bool}. The control sections of a domain and of
+    a hull shader have the same fields: +0x58 domain, +0x5c spacing, +0x60
+    points, +0x64 order (OpenGL's numbers), and at +0x68 a word each that
+    says whether the shader gives it. The Switch 2 driver takes the domain
+    shader's, else the hull shader's (hulls: those of its programs), else
+    triangles, equal, no points, ccw."""
+    mode = [4, 0x202, 0, 0x901]  # GL_TRIANGLES, GL_EQUAL, GL_FALSE, GL_CCW
+    for i in range(4):
+        for c in (ctl, *hulls):
+            if len(c) >= 0x78 and struct.unpack_from("<I", c, 0x68 + 4 * i)[0]:
+                mode[i] = struct.unpack_from("<I", c, 0x58 + 4 * i)[0]
+                break
+    domain, spacing, points, order = mode
+    return {"domain": {4: "triangles", 0x8E7A: "isolines"}.get(domain, "quads"),
+            "spacing": {0x8E7B: "odd", 0x8E7C: "even"}.get(spacing, "equal"),
+            "order": "ccw" if order == 0x901 else "cw", "points": points != 0}
+
+
+TESS_DEFAULT = tess_mode(b"")
+
+
 def make_jobs(opts, rows, keys):
     """The translator job for each key; its inputs, in/<key>.code
     (instructions, SPH included) and in/<key>.c1 (the shader's own
@@ -848,7 +1033,8 @@ def make_jobs(opts, rows, keys):
     +0x58 thread group, +0x64 shared memory, +0x68 local memory per thread,
     +0xa9.. +0xba the c0 layout. A geometry shader with byte +0x5a set gets
     "gs_viewport_relative" (the translator: each viewport's copy of a
-    primitive goes to the layer of that viewport)."""
+    primitive goes to the layer of that viewport); a domain shader gets
+    "tess" (tess_mode)."""
     ind = os.path.join(opts.work, "in")
     saved = os.path.join(opts.work, "jobs.json")
     old = {}
@@ -862,7 +1048,7 @@ def make_jobs(opts, rows, keys):
         _st, part, off, nctl, _ncode = rows[k]
         return files.read(part, off, nctl)
 
-    def gs_fields(job, ctl):
+    def stage_fields(job, ctl):
         if job["stage"] == "gs" and len(ctl) > 0x5a and ctl[0x5a]:
             job["gs_viewport_relative"] = True
         else:
@@ -872,6 +1058,8 @@ def make_jobs(opts, rows, keys):
             job.pop("gs_attributes", None)
         else:
             job["gs_attributes"] = [i for i in range(32) if m >> i & 1]
+        if job["stage"] == "ds":
+            job["tess"] = tess_mode(ctl, [control(h) for h in opts.tess_hulls.get(job["key"], ())])
 
     for k in keys:
         if k in old:
@@ -881,8 +1069,8 @@ def make_jobs(opts, rows, keys):
             j["code"] = os.path.join(ind, k + ".code")
             if "c1" in j:
                 j["c1"] = os.path.join(ind, k + ".c1")
-            if j["stage"] == "gs":
-                gs_fields(j, control(k))
+            if j["stage"] in ("gs", "ds"):
+                stage_fields(j, control(k))
             jobs.append(j)
             continue
         st, _part, _off, _nctl, ncode = rows[k]
@@ -901,7 +1089,7 @@ def make_jobs(opts, rows, keys):
                               ctl[0xB4], ctl[0xB5], ctl[0xAA] * 4]
         else:
             job["stage_bank"] = NVN2_STAGE_BANK + NVN2_STAGE_INDEX[st]
-            gs_fields(job, ctl)
+            stage_fields(job, ctl)
         jobs.append(job)
     files.close()
     save_jobs(opts, jobs, old)
@@ -1018,6 +1206,11 @@ OUT_SET = re.compile(r"(\s*)out_attr(\d+)\.([xyzw]) = (.*);")
 OUT_DECL = re.compile(r"layout \(location = \d+\).* out .*out_attr(\d+);")
 
 
+def glsl_text(data):
+    """A translated source as text; the translator ends lines as its system does."""
+    return data.decode().replace("\r\n", "\n")
+
+
 def trim_outputs(data, reads):
     """(GLSL, count): a vertex shader's GLSL without the output components
     outside reads (bit 4 * location + component), and how many statements
@@ -1026,7 +1219,7 @@ def trim_outputs(data, reads):
     and vertex inputs. An output left without a component is not declared.
     (data, 0) for a source that uses its outputs in another way."""
     lines, n = [], 0
-    for line in data.decode().split("\n"):
+    for line in glsl_text(data).split("\n"):
         if "out_attr" in line and not line.startswith("layout"):
             m = OUT_SET.fullmatch(line)
             if not m or "out_attr" in m.group(4):
@@ -1046,12 +1239,182 @@ def trim_outputs(data, reads):
     return "\n".join(lines).encode(), n
 
 
+def position_roles(opts, rows, keys):
+    """{pixel shader of keys: its inputs that are the view or the world
+    position} (o2n_inputs.py). Read from the GLSL of the vertex shaders it is
+    drawn with, so after the translation: a build without one of them leaves
+    the pixel shader as it is, as does a vertex shader with a replacement.
+    Pixel shaders with the same GLSL count as one, with the vertex shaders of
+    all: the replay may take one's key for another whose code is the same
+    (shader_cache_by_cpu in nvn.c)."""
+    if opts.camera is None:
+        return {}
+    try:
+        pairs, between = fewer.programs(os.path.join(opts.extract, "programs.tsv"))
+    except (OSError, ValueError):
+        return {}
+    replaced = {f for frms, _src in getattr(opts, "swaps", {}).values() for f in frms}
+    keep, same = set(opts.keep_inputs), collections.defaultdict(list)
+    for k in rows:
+        data = read_glsl(opts, k) if rows[k][0] == "ps" else None
+        if data is not None:
+            same[hashlib.sha256(data).digest()].append(k)
+    for alike in same.values():
+        if len(alike) > 1:
+            if between.intersection(alike) or any(k not in pairs for k in alike):
+                between.update(alike)
+            if keep.intersection(alike):
+                keep.update(alike)
+            drawn = set().union(*(pairs.get(k, ()) for k in alike))
+            pairs.update((k, drawn) for k in alike)
+
+    def glsl(vs):
+        data = None if vs in replaced else read_glsl(opts, vs)
+        return None if data is None else glsl_text(data)
+    all_roles, out = fewer.Roles(pairs, between, opts.camera, glsl, keep), {}
+    for k in keys:
+        if rows[k][0] == "ps":
+            with contextlib.suppress(fewer.Refused):
+                out[k] = all_roles.of(k)
+    return out
+
+
+def fewer_inputs(data, roles, camera):
+    """(GLSL, whether it changed): a pixel shader that works the positions in
+    roles out from gl_FragCoord, one that cannot as it is."""
+    try:
+        return fewer.reconstruct(glsl_text(data), roles, camera).encode(), True
+    except fewer.Refused:
+        return data, False
+
+
+FIXED_READ = re.compile(r"(floatBitsTo(?:Int|Uint)\()?\b([a-z]p_c(\d+)\.data\[(0[xX][0-9a-fA-F]+|\d+)\]"
+                        r"\.([xyzw]))\b(?(1)\))")
+MAIN = "\nvoid main()\n{"
+
+
+VOTE = re.compile(r"\b(?:any|all)Invocations?ARB(?=\()")
+NAME = re.compile(r"\b[A-Za-z_]\w*")
+
+
+def drop_votes(body):
+    """A vote on a constant is that constant: the call goes, for uam works
+    out no vote itself."""
+    out, pos = [], 0
+    for m in VOTE.finditer(body):
+        end, depth = m.end() + 1, 1
+        while depth and end < len(body):
+            depth += {"(": 1, ")": -1}.get(body[end], 0)
+            end += 1
+        if set(NAME.findall(body[m.end():end])) <= {"uintBitsToFloat", "int"}:
+            out.append(body[pos:m.start()])
+            pos = m.end()
+    return "".join(out) + body[pos:]
+
+
+def words_hold(words, read):
+    """The GLSL test that the words of read ({word: its source text}) hold
+    their values of words. One OR over the bits that differ, turned over at
+    every step (~a & ~b, then ~(that) | c): the compiler rebalances a plain
+    row of ORs and then loads half of the words on their own. This way each
+    word that has to be 0 costs the pixels one instruction. A single word is
+    compared as it is."""
+    test, zero = None, "0x%xu" % (words[min(read)] if len(read) == 1 else 0)
+    for w in sorted(read, key=lambda w: (not words[w], w)):
+        got = "floatBitsToUint(%s)" % read[w]
+        if words[w] and len(read) > 1:
+            got = "(%s ^ 0x%xu)" % (got, words[w])
+        if test is None:
+            test = got
+        elif zero == "0x0u":
+            test, zero = "(~%s & ~%s)" % (test, got), "0xffffffffu"
+        else:
+            test, zero = "(~%s | %s)" % (test, got), "0x0u"
+    return "%s == %s" % (test, zero)
+
+
+def fix_words(data, groups):
+    """(GLSL, count): a shader's GLSL with a second main for the time its
+    constant words hold the values of the first of groups ({(bank, 4 * row +
+    component): value}), written in there, a third for the time those of the
+    second hold as well, and how many words it reads. Tests of those words
+    pick the main, so the shader computes the same whatever they hold.
+    (data, 0) when it reads none of them, or for a source of another form."""
+    head, main, body = glsl_text(data).rpartition(MAIN)
+    if not main or FIXED_READ.search(head):
+        return data, 0
+    words, count, names, tests = {}, 0, ["o2n_main"], []
+    mains = ["void o2n_main()\n{" + body]
+    for group in groups:
+        words = {**words, **group}
+        read = {}
+
+        def value(m):
+            w = int(m.group(3)), 4 * int(m.group(4), 0) + "xyzw".index(m.group(5))
+            v = words.get(w)
+            if v is None:
+                return m.group(0)
+            if w in group:
+                read[w] = m.group(2)
+            if not m.group(1):
+                return "uintBitsToFloat(0x%xu)" % v
+            return ("0x%xu" if "Uint" in m.group(1) else "int(0x%xu)") % v
+
+        fixed = drop_votes(FIXED_READ.sub(value, body))
+        if read:
+            count += len(read)
+            names.append("o2n_fixed%s" % (len(tests) + 1 if tests else ""))
+            tests.append(words_hold(words, read))
+            mains.append("void %s()\n{%s" % (names[-1], fixed))
+    if not tests:
+        return data, 0
+
+    def pick(i):
+        call = names[i] + "();"
+        if i == len(tests):
+            return [call]
+        return ["if (%s)" % tests[i], "{"] + ["    " + ln for ln in pick(i + 1)] + \
+            ["}", "else", "{", "    " + call, "}"]
+
+    return ("%s\n%s\nvoid main()\n{\n%s}\n" %
+            (head, "\n".join(mains), "".join("    %s\n" % ln for ln in pick(0)))).encode(), count
+
+
+def skip_weights(opts, key, data, least):
+    """The GLSL of a pixel shader with o2n_weights.py's steps, but for those
+    of the profile's shader_keep_inputs lines."""
+    if b"gl_Position" in data or key in getattr(opts, "keep_inputs", ()):
+        return data
+    text, stats = weights.lighter(glsl_text(data), least)
+    if not stats:
+        return data
+    opts.lighter_done[key] = stats
+    return text.encode()
+
+
 def source(opts, key):
     """The GLSL uam compiles for key: the translator's, trimmed for a
-    vertex shader of a shader_trim line. glsl/ keeps the translator's."""
+    vertex shader of a shader_trim line, without the work for a texture side
+    that weighs nothing (shader_skip_weight) and without the inputs a pixel
+    shader can work out (position_roles), with the constant words of a
+    shader_fixed line written in. glsl/ keeps the translator's."""
     data = read_glsl(opts, key)
     reads = getattr(opts, "trim", {}).get(key)
-    return data if reads is None or data is None else trim_outputs(data, reads)[0]
+    if reads is not None and data is not None:
+        data = trim_outputs(data, reads)[0]
+    # First of the two: it knows the translator's form only.
+    least = getattr(opts, "skip_weight", None)
+    if least and data is not None and b"out vec4 out_attr" in data:
+        data = skip_weights(opts, key, data, least)
+    roles = getattr(opts, "roles", {}).get(key)
+    if roles and data is not None:
+        data, changed = fewer_inputs(data, roles, opts.camera)
+        if changed:
+            opts.fewer_done.add(key)
+    groups = getattr(opts, "fixed", {}).get(key)
+    if groups and data is not None:
+        data = fix_words(data, groups)[0]
+    return data
 
 
 def pack_all_glsl(opts, keys):
@@ -1332,6 +1695,20 @@ def gs_programs(opts, rows):
     return masks, n
 
 
+def tess_programs(opts, rows):
+    """{domain shader key: the hull shaders (sorted) of its programs in
+    <extract dir>/programs.tsv}."""
+    path = os.path.join(opts.extract, "programs.tsv")
+    hulls = collections.defaultdict(set)
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                w = line.split()
+                if len(w) == 5 and w[0] != "vs" and w[1] in rows and w[2] in rows:
+                    hulls[w[2]].add(w[1])
+    return {k: sorted(v) for k, v in hulls.items()}
+
+
 def sph_reads(opts, k):
     """The components of the generic attributes (bit 4 * location +
     component) a Switch 2 shader's header says it reads: the input map at
@@ -1389,12 +1766,13 @@ def trim_reads(opts, rows, keys):
             {k: whole[k] for k in keys if k in whole})
 
 
-def gs_stale(opts, jobs):
-    """The geometry shader jobs translated with other gs_viewport_relative or
-    gs_attributes than the job has now: translated again."""
+def stage_stale(opts, jobs):
+    """The geometry and domain shader jobs translated with other fields of
+    their stage (gs_viewport_relative, gs_attributes, tess) than the job has
+    now: translated again."""
     out = []
     for j in jobs:
-        if j["stage"] != "gs":
+        if j["stage"] not in ("gs", "ds"):
             continue
         try:
             with open(os.path.join(opts.work, "glsl", j["key"] + ".json")) as f:
@@ -1402,7 +1780,8 @@ def gs_stale(opts, jobs):
         except (OSError, ValueError):
             continue
         if bool(r.get("gs_viewport_relative")) != bool(j.get("gs_viewport_relative")) or \
-                r.get("gs_attributes") != j.get("gs_attributes"):
+                r.get("gs_attributes") != j.get("gs_attributes") or \
+                (r.get("tess") or TESS_DEFAULT) != (j.get("tess") or TESS_DEFAULT):
             out.append(j)
     return out
 
@@ -1762,7 +2141,7 @@ class Compiler:
         if rc != 0 and os.path.exists(dst):
             os.unlink(dst)
         out = {"glsl": h, "uam": self.uam_hash, "rc": rc, "err": err[:2000],
-               "secs": round(time.time() - t0, 2), "note": note}
+               "secs": round(time.time() - t0, 2), "note": note, "calls": glsl_calls(data)}
         if self.uam_id:
             out["uam_id"] = self.uam_id
         if cap:
@@ -2057,12 +2436,17 @@ def main():
     elif opts.gs_masks:
         print("o2n_shbuild: %d pass-through geometry shader(s) forward what %d program(s) of "
               "programs.tsv pass on" % (len(opts.gs_masks), nprog), flush=True)
+    opts.tess_hulls = tess_programs(opts, rows)
     opts.trim, whole = trim_reads(opts, rows, keys)
     if opts.trim:
         print("o2n_shbuild: %d vertex shader(s) build without the outputs their programs do "
               "not read (shader_trim)" % len(opts.trim), flush=True)
     for k, why in sorted(whole.items()):
         print("o2n_shbuild: shader_trim = %s left out: %s" % (k, why), flush=True)
+    n = len(opts.fixed.keys() & set(keys))
+    if n:
+        print("o2n_shbuild: %d shader(s) build with constant words written in (shader_fixed)" % n,
+              flush=True)
     jobs = make_jobs(opts, rows, keys)
     # Inputs are written per batch; ones left by a stopped run go.
     shutil.rmtree(os.path.join(opts.work, "in"), ignore_errors=True)
@@ -2100,10 +2484,10 @@ def main():
     redo = {j["key"] for j in new}
     finish_translation(opts.work, opts.tools)
     pack_all_glsl(opts, [j["key"] for j in jobs])  # plain GLSL of older runs
-    stale = gs_stale(opts, [j for j in jobs if j["key"] not in fails])
+    stale = stage_stale(opts, [j for j in jobs if j["key"] not in fails])
     if stale:
-        print("o2n_shbuild: %d geometry shader(s) translated again with their new layer or "
-              "attribute fields" % len(stale), flush=True)
+        print("o2n_shbuild: %d geometry or domain shader(s) translated again with their new "
+              "fields" % len(stale), flush=True)
         translate(opts, stale, fails)
         redo.update(j["key"] for j in stale)
     again, img_notes = image_formats(opts, jobs)
@@ -2120,6 +2504,7 @@ def main():
         translate(opts, clamped, fails)
         redo.update(j["key"] for j in clamped)
         save_jobs(opts, jobs)
+    opts.roles = position_roles(opts, rows, [j["key"] for j in jobs if j["key"] not in fails])
     comp = {}
     compile_all(opts, comp, [j for j in jobs if j["key"] not in fails])
     retried = txq_retry(opts, jobs, comp, fails) | sbuf_retry(opts, jobs, comp, fails)
@@ -2152,6 +2537,14 @@ def main():
                     if k in opts.trim:
                         extra.append("%d output(s) nothing reads left out" %
                                      trim_outputs(read_glsl(opts, k), opts.trim[k])[1])
+                    if k in opts.fewer_done:
+                        extra.append("positions from the pixel's place")
+                    if k in opts.lighter_done:
+                        extra.append("%(reads)d read(s) by weight, %(twice)d double one(s)" %
+                                     opts.lighter_done[k])
+                    if k in opts.fixed:
+                        extra.append("%d constant word(s) written in" %
+                                     fix_words(read_glsl(opts, k), opts.fixed[k])[1])
                     if k in picked:
                         extra.append("second version: %s" % picked[k])
                     res, det = "ok", "; ".join(["uam %.1f s" % secs] + extra)
@@ -2186,6 +2579,12 @@ def main():
                          ", ".join("%s %d" % (w, why[w]) for w in (
                              "less local memory", "more warps", "fewer instructions",
                              "only this version builds")) or "none"))
+    if opts.fewer_done:
+        lines.append("positions worked out from the pixel's place (shader_camera): %d pixel shaders" %
+                     len(opts.fewer_done))
+    if opts.lighter_done:
+        lines.append("texture sides skipped where they weigh nothing (shader_skip_weight): %d "
+                     "pixel shaders" % len(opts.lighter_done))
     if no_precise:
         lines.append("compiled without 'precise' after a uam crash or timeout: %d (%s)" % (
             len(no_precise), " ".join(no_precise[:20])))
@@ -2222,7 +2621,9 @@ def main():
         r = subprocess.call(cmd)
         if r:
             die("o2n_shpack.py failed (%d)" % r)
-        write_uam_record(opts.pack, opts.tools)
+        if not few_beside_pack(opts):
+            write_uam_record(opts.pack, opts.tools, opts.recipe,
+                             pack_calls(opts, [j["key"] for j in jobs]))
         # The pass-through geometry shaders the replay can fold into plain
         # draws, beside the pack (entries for shaders not in this work dir
         # stay).

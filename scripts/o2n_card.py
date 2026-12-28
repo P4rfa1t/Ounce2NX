@@ -55,7 +55,8 @@ FILES_NEXT = "files.sha256.new"  # O2N_FILES_NEXT
 FILES_HEADER = "# o2n files 1"  # O2N_FILES_HEADER
 NEVER_LISTED = ("game.ini", "settings.ini", "packed.ini", "shaders-warm.txt", "drawdump.txt",
                 ".o2n-restart", FILES_NAME, FILES_NEXT,  # .o2n-restart: O2N_RESTART_NAME
-                "dlc-off.ini")  # O2N_PACKED_DLC_OFF_NAME
+                "dlc-off.ini",  # O2N_PACKED_DLC_OFF_NAME
+                "patches.ini")  # O2N_PATCH_FILE_NAME: the player's own patches
 NEVER_LISTED_ENDS = (".part", ".o2n-part")
 NEVER_LISTED_DIRS = ("logs", "modules")
 # The folders of a game with a list of their own, by name, as the check

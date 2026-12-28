@@ -5,7 +5,7 @@ console dependencies, so it also builds on a PC.
 
 | Area | Main files |
 |---|---|
-| Settings and game profiles | `config.c`, `settings_model.c`, `patch.c` |
+| Settings and game profiles | `config.c`, `settings_model.c`, `patch.c`, `patch_file.c` (a player's own patches) |
 | Dumps, versions and DLC on the SD card | `dump.c`, `content.c`, `dlc.c`, `romfs.c`, `remove.c` |
 | Game code files | `nso.c`, `nro.c`, `npdm.c`, `codec.c` |
 | Memory | `commit.c`, `slab.c`, `giveback.c`, `heapfree.c`, `ztail.c` |

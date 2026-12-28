@@ -313,7 +313,17 @@ def run(cmd, **kw):
 
 
 def run_ffmpeg(cmd, frames):
-    """run() for an encode; frames(n) hears how many it has written."""
+    """run() for an encode; frames(n) hears how many it has written. An
+    ffmpeg older than 5.1 knows -fps_mode only by its name before, -vsync."""
+    try:
+        ffmpeg_run(cmd, frames)
+    except Error as e:
+        if "'fps_mode'" not in str(e):
+            raise
+        ffmpeg_run(["-vsync" if c == "-fps_mode" else c for c in cmd], frames)
+
+
+def ffmpeg_run(cmd, frames):
     p = subprocess.Popen(cmd[:1] + ["-stats", "-stats_period", "2"] + cmd[1:],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.PIPE, text=True, errors="replace")

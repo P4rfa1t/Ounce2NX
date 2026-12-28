@@ -31,3 +31,74 @@ extern "C" void O2N_NAME(__wrap_, O2N_BLIT2D)(DkCmdBuf obj, ImageInfo const& src
 		d.m_horizontal = d.m_widthMs;
 	O2N_NAME(__real_, O2N_BLIT2D)(obj, s, d, params, dudx, dvdy, flags, factor);
 }
+
+// Ounce2NX: an unscaled copy between two images with the 2D engine that moves
+// each texel block's bytes as they are, as NVN's CopyTextureToTexture does.
+// Both sides get the format that deko3d and NVN use for integer texels or
+// compressed blocks of the same size, so nothing is converted. The rectangles
+// count blocks of a compressed image and texels, not samples, of a
+// multisampled one. flags: the mirrored axes (DkBlitFlag_Flip*). False, with
+// nothing written, for a block size the 2D engine has no format for or two
+// different ones, and for slices of 3D images.
+extern "C" bool o2nCmdBufCopyImage2D(DkCmdBuf obj, DkImageView const* srcView,
+                                     DkImageRect const* srcRect, DkImageView const* dstView,
+                                     DkImageRect const* dstRect, uint32_t flags)
+{
+	ImageInfo src, dst;
+	src.fromImageView(srcView, ImageInfo::TransferCopy);
+	dst.fromImageView(dstView, ImageInfo::TransferCopy);
+	if (src.m_bytesPerBlock != dst.m_bytesPerBlock || src.m_depth > 1 || dst.m_depth > 1)
+		return false;
+	switch (src.m_bytesPerBlock)
+	{
+		case 1:  src.m_format = maxwell::ColorSurfaceFormat_R8Unorm; break;
+		case 2:  src.m_format = maxwell::ColorSurfaceFormat_RG8Unorm; break;
+		case 4:  src.m_format = maxwell::ColorSurfaceFormat_BGRA8Unorm; break;
+		case 8:  src.m_format = maxwell::ColorSurfaceFormat_RG32Float; break;
+		case 16: src.m_format = maxwell::ColorSurfaceFormat_RGBA32Float; break;
+		default: return false;
+	}
+	dst.m_format = src.m_format;
+
+	const DkImage *si = srcView->pImage, *di = dstView->pImage;
+	uint32_t width = dstRect->width * di->m_samplesX, height = dstRect->height * di->m_samplesY;
+	uint32_t srcX = srcRect->x * si->m_samplesX, srcY = srcRect->y * si->m_samplesY;
+	int32_t stepX = 1, stepY = 1;
+	if (flags & DkBlitFlag_FlipX)
+	{
+		srcX += width;
+		stepX = -1;
+	}
+	if (flags & DkBlitFlag_FlipY)
+	{
+		srcY += height;
+		stepY = -1;
+	}
+	// The source starts at the centre of its first texel.
+	BlitParams params;
+	params.srcX = (srcX << SrcFractBits) + (uint32_t)(stepX * (1 << (SrcFractBits - 1)));
+	params.srcY = (srcY << SrcFractBits) + (uint32_t)(stepY * (1 << (SrcFractBits - 1)));
+	params.dstX = dstRect->x * di->m_samplesX;
+	params.dstY = dstRect->y * di->m_samplesY;
+	params.width = width;
+	params.height = height;
+
+	uint32_t n = dstRect->depth ? dstRect->depth : 1;
+	int64_t srcStride = src.m_layerStride;
+	src.m_iova += (DkGpuAddr)srcRect->z * src.m_layerStride;
+	dst.m_iova += (DkGpuAddr)dstRect->z * dst.m_layerStride;
+	if (flags & DkBlitFlag_FlipZ)
+	{
+		src.m_iova += (DkGpuAddr)(n - 1) * src.m_layerStride;
+		srcStride = -srcStride;
+	}
+	uint32_t blitFlags = Blit2D_SetupEngine | Blit2D_OriginCorner;
+	for (uint32_t i = 0; i < n; i ++)
+	{
+		Blit2DEngine(obj, src, dst, params, stepX * (1 << DiffFractBits), stepY * (1 << DiffFractBits), blitFlags, 0);
+		src.m_iova += srcStride;
+		dst.m_iova += dst.m_layerStride;
+		blitFlags &= ~Blit2D_SetupEngine;
+	}
+	return true;
+}

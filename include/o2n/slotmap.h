@@ -2,14 +2,11 @@
 
 /*
  * Which slots of a table are taken, one bit each, so the lowest free one is
- * found by whole words. The texture table (nvn_dk.c tex_init) read its
- * entries one by one from the lowest slot that might be free. Once a texture
- * low in the table is freed and its slot taken again, the next new texture
- * reads every taken entry above it once more. A game that makes about 60
- * textures a frame over 6000 live ones and the 2048 kept after their end
- * (o2n/texkeep.h) reads tens of thousands of entries a frame, under the
- * table's lock; a search from the first entry took 3.5 ms of every frame on
- * the service thread. One thread at a time. Portable: tested on the host.
+ * found by whole words. The texture table (nvn_dk.c tex_init) can hold
+ * thousands of live textures and the ones kept after their end
+ * (o2n/texkeep.h); reading its entries one by one for each new texture costs
+ * milliseconds a frame in a game that makes many. One thread at a time.
+ * Portable: tested on the host.
  */
 
 #include <stdint.h>

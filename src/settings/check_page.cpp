@@ -329,10 +329,10 @@ class ResultPage : public Pane
             return "Install the game again";
         }
         if (inTitle || r.more) {
-            return reset ? "Install the game again, use Remove all, then start the game"
+            return reset ? "Install the game again, use Remove all files, then start the game"
                          : "Install the game again, then start it once";
         }
-        return reset ? "Use Remove all, then start the game" : "Start the game once";
+        return reset ? "Use Remove all files, then start the game" : "Start the game once";
     }
 
     static void removeDamaged(std::shared_ptr<CheckJob> j)

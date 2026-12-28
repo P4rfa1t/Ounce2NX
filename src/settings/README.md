@@ -18,7 +18,7 @@ A game whose card folder holds `packed.ini` is packed, in either mode: its
 files are in its title, so it has DLC (those its card `packed.ini` lists,
 turned off in `dlc-off.ini`) but no version to switch, its top `game.ini` is
 never repaired from version folders, and Remove files offers what is on the
-card, with Remove all in place of Uninstall game.
+card.
 
 The screens are C++17 on [borealis](https://github.com/xfangfang/borealis)
 (xfangfang's fork, Apache 2.0), which `scripts/bootstrap.sh` clones to
@@ -35,9 +35,9 @@ AddressSanitizer).
 | `game_icon.*` | a game's icon |
 | `game_tab.cpp` | one game's settings, version, DLC and reset |
 | `check_page.cpp` | Check files |
-| `remove_page.cpp` | Remove files, Uninstall game and Remove all |
+| `remove_page.cpp` | Remove files and Remove all files |
 | `install_page.cpp` | Install a title: from the computer (USB, network) or the card's `install/` |
-| `install.h`, `install_switch.c` | the console's content services and address for it |
+| `install.h`, `install_switch.c` | the console's content services and address for it, and what a title holds beside its icon (the version that built it, for the games list) |
 | `transfer_page.cpp` | Transfer files: the SD card as an MTP device of the computer |
 | `usb.h`, `usb_switch.c` | the USB port for both |
 | `console_tab.cpp` | System (Install a title, Transfer files, last run, running game, HOME menu icons, logs) and About |

@@ -13,6 +13,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "o2n/hbnro.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -27,6 +29,18 @@ bool o2n_one_nro(const char *home, const char *started);
 /* After it: whether the copy that runs should give way to home, as its file
    is gone or home is newer. replaced: what o2n_one_nro said. */
 bool o2n_one_nro_hand_over(const char *home, const char *started, bool replaced);
+
+/* An update the app has fetched (o2n/app_update.h) waits beside home under
+   this name. */
+#define O2N_ONE_NRO_NEW ".new"
+
+/* Puts the update that waits in home's place when it is newer than the app
+   there; else it goes. home's file must not be open. True when home is
+   another file now. */
+bool o2n_one_nro_update(const char *home);
+
+/* Whether the file is an Ounce2NX settings app, and its version. */
+bool o2n_one_nro_is(const char *path, char version[O2N_HBNRO_VERSION_MAX]);
 
 #ifdef __cplusplus
 }

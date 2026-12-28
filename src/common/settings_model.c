@@ -702,24 +702,35 @@ static const struct {
     const char *start;
     const char *words;
     bool reason; /* the rest of the summary says why */
+    bool failed; /* o2n_run_failed */
 } RUN_ENDS[] = {
-    {"Game entered but", "", false}, /* closed from the HOME menu, or hung */
-    {"Game ran and stopped: exit", "", false},
-    {"Game ran and stopped: returned", "", false},
-    {"Game ran and stopped: out of memory", "ran out of memory", true},
-    {"Game ran and stopped: GPU driver out of memory", "ran out of memory", true},
-    {"Game ran and stopped: retry loop", "stopped after repeated errors", true},
-    {"Game ran and stopped: ", "crashed", true},
-    {"Module dump done: ", "saved its modules", true},
-    {"Boot failed: ", "did not start", true},
-    {"Could not start", "did not start", false},
-    {"Lazy memory ready", "did not start", false},
-    {"Self-test failed", "failed the self-test", false},
-    {"Self-test passed", "passed the self-test", false},
-    {"Map test passed", "loaded without errors", false},
-    {"Stopped in the ", "did not start", true},
-    {"The Ounce2NX runtime itself crashed", "crashed", false},
+    {"Game entered but", "", false, false}, /* closed from the HOME menu, or hung */
+    {"Game ran and stopped: exit", "", false, false},
+    {"Game ran and stopped: returned", "", false, false},
+    {"Game ran and stopped: out of memory", "ran out of memory", true, true},
+    {"Game ran and stopped: GPU driver out of memory", "ran out of memory", true, true},
+    {"Game ran and stopped: retry loop", "stopped after repeated errors", true, true},
+    {"Game ran and stopped: ", "crashed", true, true},
+    {"Module dump done: ", "saved its modules", true, false},
+    {"Boot failed: ", "did not start", true, false},
+    {"Could not start", "did not start", false, false},
+    {"Lazy memory ready", "did not start", false, false},
+    {"Self-test failed", "failed the self-test", false, false},
+    {"Self-test passed", "passed the self-test", false, false},
+    {"Map test passed", "loaded without errors", false, false},
+    {"Stopped in the ", "did not start", true, false},
+    {"The Ounce2NX runtime itself crashed", "crashed", false, true},
 };
+
+bool o2n_run_failed(const char *summary)
+{
+    for (size_t k = 0; k < O2N_ARRAY_SIZE(RUN_ENDS); k++) {
+        if (strncmp(summary, RUN_ENDS[k].start, strlen(RUN_ENDS[k].start)) == 0) {
+            return RUN_ENDS[k].failed;
+        }
+    }
+    return false;
+}
 
 void o2n_run_words(const char *summary, char *words, size_t wordssz, char *reason,
                    size_t reasonsz)

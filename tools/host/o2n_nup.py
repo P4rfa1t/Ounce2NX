@@ -16,6 +16,10 @@ the newest version is there to pick. A DLC folder there already that was
 not written from this container is left as it is, and a DLC that cannot be
 written is named in the result; neither stops the game's.
 
+A dump packed without a base folder is the base game to a NUP, also one with
+an update in it. --as-version writes such a base game as that update; 'code'
+lists the build of its modules, which tells what it is.
+
 Every file is checked against the size and SHA-256 the container records
 before it takes its name (it is written as NAME.o2n-part first). A run that
 stopped part way goes on where it stopped when it is started again with the
@@ -35,7 +39,8 @@ Python's compression.zstd (Python 3.14+) or backports.zstd. LZ4B uses
 lz4.block when available, with a built-in pure-Python fallback.
 
   o2n_nup.py info FILE [--json]
-  o2n_nup.py extract FILE OUT [--version N] [--title-id HEX]
+  o2n_nup.py code FILE [--json]
+  o2n_nup.py extract FILE OUT [--version N] [--title-id HEX] [--as-version N]
                      [--only exefs|romfs] [--no-dlc] [--json]
 
 Exits 0 when done, 1 on an error (its last line 'o2n_nup: error: CODE:
@@ -48,6 +53,7 @@ import hashlib
 import json
 import mmap
 import os
+import re
 import shutil
 import struct
 import sys
@@ -67,6 +73,9 @@ try:
 except ImportError:
     lz4_block = None
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
+import o2n_profile  # noqa: E402
+
 SUPER = struct.Struct("<4sHHQQ32sQQII16s32s")  # 0x80
 TOC = struct.Struct("<4sIQQQQQ")  # 0x30
 PKG = struct.Struct("<QIIIIBBHIQI20x")  # 0x40
@@ -85,6 +94,7 @@ STANDALONE = 1  # package flags bit 0: an update in a container with no base gam
 T_NPDM, T_NACP, T_ICON, T_DISPLAY, T_NAME, T_BUILD_ID = 1, 2, 3, 4, 5, 7
 NACP_SIZE = 0x4000
 ARTIFACTS = {b".listing"}  # dump-tool files (SPEC section 6.3): not game files
+CODE_RE = re.compile(rb"rtld|main|sdk|subsdk[0-9]")  # the modules in an exefs
 PART = ".o2n-part"
 MARKER = ".o2n-nup.json"
 CHUNK = 4 << 20
@@ -664,10 +674,31 @@ def tree_plan(nup, d, top):
             [(top,)] + [(top,) + p for p in nup.walk_dirs(d)])
 
 
-def extract(nup, out, version=None, title_id=None, only=None, with_dlc=True):
+def base_code(nup):
+    """The build of the base game's code: {"modules": {exefs file: its module
+    ID in hex}, "nros": the SHA-256s its NRRs list, or None without one}."""
+    k, _ = pick(nup, 0)
+    modules, nros = {}, None
+    for name, isdir, i in nup.children(k.exefs) if k.exefs != NO_DIR else ():
+        if not isdir and CODE_RE.fullmatch(name):
+            mod = o2n_profile.module_id_of(bytes(nup.read(i)[:0x60]))
+            if mod is not None:
+                modules[name.decode()] = mod.hex()
+    for parts, i in nup.walk(k.romfs) if k.romfs != NO_DIR else ():
+        if len(parts) == 2 and parts[0] == b".nrr" and nup.files[i][1] <= o2n_profile.NRR_MAX:
+            table = o2n_profile.nrr_table(nup.read(i))
+            if table is not None:
+                nros = (nros or []) + table
+    return {"modules": modules, "nros": nros}
+
+
+def extract(nup, out, version=None, title_id=None, only=None, with_dlc=True, as_version=None):
     k, base = pick(nup, version, title_id)
+    if as_version is not None and (k.kind != BASE or as_version <= 0):
+        raise Error("usage", "--as-version takes an update's version, for the base game "
+                    "(--version 0)")
     files, dirs = plan(nup, k, base, only)
-    rel = target_of(k)
+    rel = target_of(k) if as_version is None else os.path.join("updates", str(as_version))
     folder = os.path.join(out, rel)
     ident = {"size": len(nup.mm), "toc_sha256": nup.toc_sha}
     marker = load_marker(out)
@@ -779,7 +810,8 @@ def extract(nup, out, version=None, title_id=None, only=None, with_dlc=True):
     say("wrote %d of %d files, %s in all" % (written, sum(len(j[2]) for j in jobs),
                                              gib(total)))
     return {"folder": folder, "exefs": os.path.join(folder, "exefs"), "kind": KINDS[k.kind],
-            "version": k.version, "files": len(files), "written": written,
+            "version": k.version if as_version is None else as_version,
+            "files": len(files), "written": written,
             "bytes": sum(nup.files[i][1] for _p, i in files), "dlc": dlc}
 
 
@@ -809,11 +841,16 @@ def main(argv=None):
     a = sub.add_parser("info", help="what the NUP holds")
     a.add_argument("file")
     a.add_argument("--json", action="store_true")
+    a = sub.add_parser("code", help="the build of the base game's modules")
+    a.add_argument("file")
+    a.add_argument("--json", action="store_true")
     a = sub.add_parser("extract", help="write one package out as a dump folder")
     a.add_argument("file")
     a.add_argument("out")
     a.add_argument("--version", type=int, help="the update's version number; 0: the base game")
     a.add_argument("--title-id", help="the program's ID (16 hex digits)")
+    a.add_argument("--as-version", type=int,
+                   help="write the base game as this update, which is in it")
     a.add_argument("--only", choices=("exefs", "romfs"))
     a.add_argument("--no-dlc", action="store_true", help="write the game alone")
     a.add_argument("--json", action="store_true")
@@ -843,7 +880,18 @@ def main(argv=None):
                         " (no files)" if p["empty"] else " " + gib(p["bytes"]),
                         " standalone" if p["standalone"] else ""))
                 return 0
-            r = extract(nup, args.out, args.version, tid, args.only, not args.no_dlc)
+            if args.cmd == "code":
+                d = base_code(nup)
+                if args.json:
+                    print(json.dumps(d), flush=True)
+                    return 0
+                for name in sorted(d["modules"]):
+                    print("  %-8s %s" % (name, d["modules"][name]))
+                for h in d["nros"] or []:
+                    print("  %-8s %s" % ("nro", h))
+                return 0
+            r = extract(nup, args.out, args.version, tid, args.only, not args.no_dlc,
+                        args.as_version)
             if args.json:
                 print(json.dumps(r), flush=True)
             return 0

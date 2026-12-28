@@ -2,26 +2,29 @@
 
    o2n_misalign_fault runs in the exception entry, on its own stack, while
    the faulting thread may hold any lock of the runtime's: general registers
-   only (the entry saves no SIMD state), no libc, no logging. Built without
-   __SWITCH__ (the host test) it is the interpreter alone. */
-#pragma GCC target("general-regs-only")
-#pragma GCC optimize("no-tree-loop-distribute-patterns")
-
+   only (app/Makefile GAME_THREAD_OBJS; the entry saves no SIMD state), no
+   libc, no logging. Built without __SWITCH__ (the test) it is the
+   interpreter alone. */
 #include "o2n/misalign.h"
 
 #ifdef __SWITCH__
 #include <switch.h>
 
 #include "o2n/boot.h"
+#include "o2n/commit.h"
 #include "o2n/gate.h"
 #include "o2n/log.h"
 #endif
 
 /* Words read past the LDXR at most: the longest loop the rewrite makes
    (a narrow signed LDSMAX) has 7 instructions after it. */
-#define MAX_WORDS 24
+#define MAX_WORDS 16
 
 #define A64_CLREX 0xD5033F5Fu
+
+/* Load-acquire and store-release, any size (not the exclusive ones). */
+#define IS_LDAR(i) (((i) & 0x3FFFFC00u) == 0x08DFFC00u)
+#define IS_STLR(i) (((i) & 0x3FFFFC00u) == 0x089FFC00u)
 
 O2nMisalign g_o2n_misalign;
 
@@ -176,87 +179,101 @@ static bool alu(uint32_t i, uint64_t *x, uint32_t *f)
     return true;
 }
 
-bool o2n_misalign_target(uint32_t insn, const uint64_t *x, uint64_t *addr, unsigned *size)
+bool o2n_misalign_target(uint32_t insn, const uint64_t *x, uint64_t *addr, unsigned *size,
+                         bool *stores)
 {
-    if ((insn & 0x3FFF7C00u) != 0x085F7C00u) { /* LDXR / LDAXR, any size */
+    if ((insn & 0x3FFF7C00u) != 0x085F7C00u /* LDXR, LDAXR */ && !IS_LDAR(insn) &&
+        !IS_STLR(insn)) {
         return false;
     }
     *addr = base_reg(x, (insn >> 5) & 31);
     *size = 1u << (insn >> 30);
+    *stores = !IS_LDAR(insn);
     return true;
+}
+
+/* Where a branch before the store goes, if a loop of the rewrite's has one
+   there: to a CLREX (a CAS's failed compare), or back to the load before the
+   loop (a CAS that stores what it compares with, whose value changed since).
+   Neither runs the store of this loop. 0: anywhere else. */
+static uint64_t way_out(uint32_t branch, uint64_t at)
+{
+    const int32_t off = (int32_t)(branch << 8) >> 13; /* imm19, sign-extended */
+    const uint64_t to = at + (uint64_t)((int64_t)off * 4);
+    const uint32_t w = *(const uint32_t *)(uintptr_t)to;
+    /* LDR (immediate), 32 or 64 bits, no offset */
+    return w == A64_CLREX || IS_LDAR(w) || (w & 0xBFFFFC00u) == 0xB9400000u ? to : 0;
 }
 
 int o2n_misalign_run(uint64_t pc, uint64_t *x, uint32_t *nzcv, uint64_t *next)
 {
     const uint32_t *code = (const uint32_t *)(uintptr_t)pc;
-    uint32_t i = code[0];
+    const uint32_t i = code[0];
     uint64_t addr;
     unsigned size;
-    if (!o2n_misalign_target(i, x, &addr, &size)) {
-        return O2N_MISALIGN_RUN_NOT_LDXR;
+    bool stores;
+    if (!o2n_misalign_target(i, x, &addr, &size, &stores)) {
+        return O2N_MISALIGN_RUN_NOT_OURS;
     }
     if ((addr & 15) + size > 16) {
         return O2N_MISALIGN_RUN_CROSSES;
     }
-    unsigned sz = i >> 30;
+    const unsigned sz = i >> 30;
+    if (IS_STLR(i)) {
+        store(addr, sz, reg(x, i & 31));
+        *next = pc + 4;
+        return O2N_MISALIGN_RUN_OK;
+    }
+    if (IS_LDAR(i)) {
+        set(x, i & 31, load(addr, sz), true);
+        *next = pc + 4;
+        return O2N_MISALIGN_RUN_OK;
+    }
     uint64_t t[32];
     for (unsigned k = 0; k < 32; k++) {
         t[k] = x[k];
     }
     uint32_t f = *nzcv & 0xF0000000u;
     set(t, i & 31, load(addr, sz), true);
-    unsigned status = 32; /* the STXR's status register, once it ran */
-    bool done = false;
-    for (unsigned k = 1; k < MAX_WORDS && !done; k++) {
-        uint32_t w = code[k];
-        uint64_t at = pc + 4ull * k;
-        if (status < 32) {
-            /* The store is done; the loop's CBNZ on its status must follow. */
-            if ((w & 0xFF00001Fu) != (0x35000000u | status)) {
-                return O2N_MISALIGN_RUN_UNKNOWN;
-            }
-            *next = at + 4;
-            done = true;
-            continue;
-        }
-        if ((w & 0x3FE07C00u) == 0x08007C00u) { /* STXR / STLXR */
-            unsigned rt = w & 31, rn = (w >> 5) & 31, ws = (w >> 16) & 31;
+    uint64_t end = 0;
+    for (unsigned k = 1; k < MAX_WORDS && !end; k++) {
+        const uint32_t w = code[k];
+        const uint64_t at = pc + 4ull * k;
+        if ((w & 0x3FE07C00u) == 0x08007C00u) { /* STXR, STLXR */
+            const unsigned rt = w & 31, rn = (w >> 5) & 31, ws = (w >> 16) & 31;
             if (w >> 30 != sz || base_reg(t, rn) != addr) {
                 return O2N_MISALIGN_RUN_OTHER_STORE;
             }
-            if (ws == 31) {
+            /* The loop's CBNZ on its status must follow. */
+            if (ws == 31 || (code[k + 1] & 0xFF00001Fu) != (0x35000000u | ws)) {
                 return O2N_MISALIGN_RUN_UNKNOWN;
             }
             store(addr, sz, reg(t, rt));
             set(t, ws, 0, false); /* stored */
-            status = ws;
+            end = at + 8;
             continue;
         }
-        if ((w & 0xFF000010u) == 0x54000000u) { /* B.cond */
-            if (!cond_holds(w & 15, f)) {
-                continue;
-            }
-            int32_t off = (int32_t)(w << 8) >> 13; /* imm19, sign-extended */
-            uint64_t to = at + (uint64_t)((int64_t)off * 4);
-            /* Only away from the store, to a CLREX: a CAS's failed compare. */
-            if (*(const uint32_t *)(uintptr_t)to != A64_CLREX) {
+        const bool cb = (w & 0x7E000000u) == 0x34000000u; /* CBZ, CBNZ */
+        if (cb || (w & 0xFF000010u) == 0x54000000u /* B.cond */) {
+            const uint64_t v = w >> 31 ? reg(t, w & 31) : (uint32_t)reg(t, w & 31);
+            const bool taken = cb ? (v != 0) == ((w >> 24) & 1) : cond_holds(w & 15, f);
+            if (taken && !(end = way_out(w, at))) {
                 return O2N_MISALIGN_RUN_UNKNOWN;
             }
-            *next = to;
-            done = true;
             continue;
         }
         if (!alu(w, t, &f)) {
             return O2N_MISALIGN_RUN_UNKNOWN;
         }
     }
-    if (!done) {
+    if (!end) {
         return O2N_MISALIGN_RUN_TOO_LONG;
     }
     for (unsigned k = 0; k < 32; k++) {
         x[k] = t[k];
     }
     *nzcv = f;
+    *next = end;
     return O2N_MISALIGN_RUN_OK;
 }
 
@@ -285,16 +302,27 @@ static uint32_t refuse(uint64_t pc, uint32_t why)
     return O2N_MISALIGN_REFUSED;
 }
 
-uint32_t o2n_misalign_fault(uint64_t *x, uint8_t *frame)
+/* Whether addr lies in a chunk of the lazy heap that RAM compression has, or
+   is taking now. The caller has written addr to g_o2n_misalign.at: a chunk
+   not taken yet stays the game's until that is 0 again. */
+static bool chunk_taken(uint64_t addr)
 {
-    uint64_t pc = rd64(frame + F_PC);
-    uint64_t addr;
-    unsigned size;
-    if (!o2n_misalign_target(*(const uint32_t *)(uintptr_t)pc, x, &addr, &size)) {
-        return refuse(pc, O2N_MISALIGN_RUN_NOT_LDXR);
+    const O2nCommit *c = &g_o2n_commit;
+    const uint32_t *zrec = __atomic_load_n(&c->zrec, __ATOMIC_ACQUIRE);
+    const uint64_t off = addr - c->base;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return zrec && off < __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&zrec[off >> c->shift], __ATOMIC_SEQ_CST) != 0;
+}
+
+/* The access at addr, by the instruction at pc. */
+static uint32_t serve(uint64_t *x, uint8_t *frame, uint64_t pc, uint64_t addr, bool stores)
+{
+    if (chunk_taken(addr)) {
+        return O2N_MISALIGN_UNMAPPED; /* the entry waits for it, or brings it back */
     }
     /* A 16-byte block never crosses a page: one query covers the access. A
-       fault here would be a fault in the exception, which ends the process. */
+       fault on it would be a fault in the exception, which ends the process. */
     MemoryInfo mi;
     u32 pi;
     if (R_FAILED(svcQueryMemory(&mi, &pi, addr))) {
@@ -303,7 +331,8 @@ uint32_t o2n_misalign_fault(uint64_t *x, uint8_t *frame)
     if (mi.type == MemType_Unmapped) {
         return O2N_MISALIGN_UNMAPPED;
     }
-    if ((mi.perm & Perm_Rw) != Perm_Rw) {
+    const u32 need = stores ? Perm_Rw : Perm_R;
+    if ((mi.perm & need) != need) {
         return O2N_MISALIGN_READ_ONLY;
     }
     uint32_t pstate = *(const uint32_t *)(frame + F_PSTATE), nzcv = pstate & 0xF0000000u;
@@ -325,6 +354,21 @@ uint32_t o2n_misalign_fault(uint64_t *x, uint8_t *frame)
     }
     g_o2n_misalign.count++;
     return O2N_MISALIGN_DONE;
+}
+
+uint32_t o2n_misalign_fault(uint64_t *x, uint8_t *frame)
+{
+    uint64_t pc = rd64(frame + F_PC);
+    uint64_t addr;
+    unsigned size;
+    bool stores;
+    if (!o2n_misalign_target(*(const uint32_t *)(uintptr_t)pc, x, &addr, &size, &stores)) {
+        return refuse(pc, O2N_MISALIGN_RUN_NOT_OURS);
+    }
+    __atomic_store_n(&g_o2n_misalign.at, addr, __ATOMIC_SEQ_CST);
+    const uint32_t r = serve(x, frame, pc, addr, stores);
+    __atomic_store_n(&g_o2n_misalign.at, 0, __ATOMIC_RELEASE);
+    return r;
 }
 
 /* The loop the rewrite makes for LDADD, on a misaligned address. */

@@ -27,9 +27,9 @@
  *    that range (a reclaim's read-only moment) and a translation fault in a
  *    chunk whose bit is clear (mapped again by another thread meanwhile)
  *    are retried like the lazy heap's repeats;
- *  - an alignment fault on an exclusive loop the rewrite made for an LSE
- *    atomic (an address the Switch 2 serves misaligned) runs the loop in C
- *    and resumes after it (o2n/misalign.h, at 70);
+ *  - an alignment fault on an atomic at an address the Switch 2 serves
+ *    misaligned (an exclusive loop the rewrite made, a load-acquire or a
+ *    store-release) is run in C and resumes after it (o2n/misalign.h, at 70);
  *  - a data abort at o2n_safe_all_zero's or o2n_safe_copy's load resumes at
  *    its fix-up, which returns -1 (diagnostics and RAM compression read
  *    memory the game owns: a buffer in an IPC request is NotMapped until the
@@ -813,17 +813,17 @@ __wrap___libnx_exception_entry:
     svc     #0x28                   /* ReturnFromException(0): resume */
     brk     #0
 
-    /* An alignment fault (o2n/misalign.h): an exclusive loop the rewrite
-       made for an LSE atomic, on an address the Switch 2 serves misaligned.
-       o2n_misalign_fault runs the loop in C on its own stack (one thread at
-       a time is in a user exception), from every register: x0..x8, lr and
-       sp from the frame, x9..x29 as they are now (registers[32] at sp; x0,
-       x1, the kernel's sp and x30 after it). The kernel keeps x9..x29 as
-       they are at ReturnFromException, so they are loaded from the array
-       first; the C code wrote x0..x8, lr, pc and NZCV into the frame. Not
-       mapped or not writable: on as a translation or permission fault
-       (ESR's DFSC rewritten in the frame), which maps it and resumes at the
-       LDXR; anything else to the crash path. */
+    /* An alignment fault (o2n/misalign.h): an atomic at an address the
+       Switch 2 serves misaligned. o2n_misalign_fault runs it in C on its own
+       stack (one thread at a time is in a user exception), from every
+       register: x0..x8, lr and sp from the frame, x9..x29 as they are now
+       (registers[32] at sp; x0, x1, the kernel's sp and x30 after it). The
+       kernel keeps x9..x29 as they are at ReturnFromException, so they are
+       loaded from the array first; the C code wrote x0..x8, lr, pc and NZCV
+       into the frame. Not mapped or not writable: on as a translation or
+       permission fault (ESR's DFSC rewritten in the frame), which maps it
+       and resumes at the same instruction; anything else to the crash
+       path. */
 70: mov     x5, sp
     adrp    x6, o2n_misalign_stack + MISALIGN_STACK
     add     x6, x6, :lo12:o2n_misalign_stack + MISALIGN_STACK

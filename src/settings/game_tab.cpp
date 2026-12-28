@@ -34,15 +34,13 @@ const Choices LOG_LEVELS = {"Off", "Errors only", "Normal", "Debug", "Everything
 const Choices TRACES = {"Off", "First", "All"};
 const Choices START_MODES = {"Self-test only", "Load only", "Normal"};
 const Choices CONSOLE_MODES = {"Auto", "Handheld", "Docked"};
-// 4th CPU core: its choices, and each one's fourth_core value (0 off, 1 on,
-// 2 service).
-const Choices FOURTH_CORE = {"Off", "Runtime", "Runtime + game"};
+// 4th CPU core: what runs on it, and each choice's fourth_core value (0 off,
+// 1 on, 2 service).
+const Choices FOURTH_CORE = {"Off", "Ounce2NX", "Ounce2NX + game"};
 const uint32_t FOURTH_CORE_VALUE[] = {0, 2, 1};
 // Frame generation: O2nFrameGen; its target: o2n_fg_target_choice.
 const Choices FRAME_GEN = {"Off", "Quality", "Performance"};
 const Choices FRAME_GEN_TARGET = {"60 fps", "30 fps", "Auto"};
-
-const char* const CLOSE_FIRST = "Close the game first";
 
 // What the categories of one game share.
 struct Model
@@ -174,7 +172,7 @@ class SettingsPage : public Pane
             const Game& g = games()[m->index];
             addText(!m->packed ? "Files are missing. Copy everything again with the desktop app"
                     : stat((g.dir() + "/" + O2N_GAME_INFO_NAME).c_str(), &st) == 0
-                        ? "Use Remove all, then start the game to restore its files"
+                        ? "Use Remove all files, then start the game to restore them"
                         : "Start the game once to restore its files",
                     color::warn());
         } else if (m->running) {
@@ -646,6 +644,24 @@ class ExtrasPage : public SettingsPage
 
 // --- Files -----------------------------------------------------------------------
 
+// "shader pack, menu pictures": the desktop app's names of the parts.
+std::string partNames(const std::vector<Part>& parts)
+{
+    static const char* const names[] = { "shader pack", "movies", "menu pictures" };
+    std::string s;
+    for (Part p : parts) {
+        s += (s.empty() ? "" : ", ") + std::string(names[(int)p]);
+    }
+    return s;
+}
+
+// What to do on the computer: the desktop app's steps for these parts, of
+// which the title is always the last.
+void askRebuild(const Game& g)
+{
+    alert(question("Rebuild ", g.displayName(), " in the desktop app"), "Then install it again.");
+}
+
 class FilesPage : public SettingsPage
 {
   public:
@@ -655,19 +671,35 @@ class FilesPage : public SettingsPage
         int at = m->index;
         // The files of a packed game's title are open only to that title.
         bool all = !g.packed || (startedByTitle() && titleGame() == at);
+        if (!g.rebuild.empty()) {
+            addAction(ROW_REBUILD, Row::Kind::Action, "",
+                      [at] { askRebuild(games()[at]); });
+            std::string parts = partNames(g.rebuild);
+            parts[0]          = (char)toupper(parts[0]);
+            find(ROW_REBUILD)->setValue(parts);
+            find(ROW_REBUILD)->setWarning(true);
+        }
+        if (g.installed == 1 && g.old && canUpdateTitles()) {
+            addAction(ROW_UPDATE_TITLE, Row::Kind::Action, "",
+                      [at] { updateTitle(at); });
+            find(ROW_UPDATE_TITLE)->setValue(O2N_UI_VERSION " available", true);
+        }
         addAction(ROW_CHECK_FILES, Row::Kind::Action,
                   all ? "Finds missing and damaged files" : "Only the files on the SD card",
                   [at] { startCheck(at); });
         addAction(ROW_REMOVE_FILES, Row::Kind::Action, "Choose what to delete from the SD card",
                   [at] { openRemoveFiles(at); });
-        addAction(uninstallTitle(g), Row::Kind::Danger,
+        addAction(ROW_REMOVE_ALL, Row::Kind::Danger,
                   g.packed ? "The game itself stays installed"
-                           : "Deletes everything this game has on the SD card",
-                  [at] { uninstallGame(at); });
+                           : "Deletes its files on the SD card, settings and logs too",
+                  [at] { removeAllFiles(at); });
 
         group("Details");
         if (m->loaded) {
             addFact("Title ID", hex16(m->gi->title_id));
+        }
+        if (!g.built.empty()) {
+            addFact("Title built with", g.built, g.old);
         }
         // With versions to choose from, Game shows the one that boots.
         for (uint32_t k = 0; !g.packed && !m->versions && k < m->onCard.count; k++) {
@@ -699,10 +731,11 @@ class FilesPage : public SettingsPage
         add(r);
     }
 
-    void addFact(const std::string& title, const std::string& value)
+    void addFact(const std::string& title, const std::string& value, bool warning = false)
     {
         auto r = new Row(title, Row::Kind::Fact);
         r->setValue(value);
+        r->setWarning(warning);
         add(r);
     }
 };

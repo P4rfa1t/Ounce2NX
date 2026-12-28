@@ -36,6 +36,10 @@
 
 #include "o2n/heapfree.h"
 
+/* StandardAllocator::Free and ::GetSizeOf in the SDK's symbol table. */
+#define O2N_SDK_HEAP_FREE "_ZN2nn3mem17StandardAllocator4FreeEPv"
+#define O2N_SDK_HEAP_SIZE_OF "_ZNK2nn3mem17StandardAllocator9GetSizeOfEPKv"
+
 typedef struct {
     uint64_t body;    /* 0x00 the original Free's second instruction (0: no hook) */
     uint32_t on;      /* 0x08 set once lazy memory runs and give is set */

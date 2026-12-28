@@ -15,8 +15,6 @@
 #include "o2n/dump.h"
 #include "o2n/packed.h"
 #include "o2n/remove.h"
-
-_Static_assert(O2N_CONTENT_DLC_MAX >= O2N_PACKED_DLC_MAX, "a row for each DLC packed.ini lists");
 #include "o2n/util.h"
 
 /* Parked names tried: .off, then .off-2 to .off-PARK_MAX. */

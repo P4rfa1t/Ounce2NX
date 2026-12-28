@@ -88,7 +88,7 @@ typedef struct {
 /* One image as the game reads it: the base game's (image 0, o2n_romfs_io_base)
    or a DLC's (image 1 + its slot, made by romfs_boot.c). Its read function
    is o2n_romfs_io_read with the image as context. */
-#define O2N_ROMFS_IMAGES 33u /* the base game's and O2N_DLC_MAX DLC */
+#define O2N_ROMFS_IMAGES 129u /* the base game's and O2N_DLC_MAX DLC */
 typedef struct O2nRomfsServe {
     const O2nRomfsImage *img;
     const O2nRomfsHandle *handles; /* by entry (O2nRomfsEntry) */

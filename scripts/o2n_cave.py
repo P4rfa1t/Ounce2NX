@@ -18,6 +18,10 @@ In the source:
   b main_<hex>            a branch (or bl) to a game module's code becomes
                           b:main+0x<hex>; any module: main, rtld, sdk,
                           subsdk0..subsdk9
+  .include "<name>.inc"   code the versions of a profile share, from
+                          games/<folder>/asm/; what differs between them (the
+                          branches into the game) stays in the source, as
+                          macros the shared code uses
 
 The code goes through devkitA64's assembler for ARMv8.0-A (the Switch 1's
 Cortex-A57). Everything stays in .text: the cave is read-only, so the code
@@ -123,7 +127,7 @@ def generate(src, asm):
         raise Fail("%s: no '//! base = 0x<offset>' line" % src)
     with tempfile.TemporaryDirectory() as tmp:
         obj_path = os.path.join(tmp, "cave.o")
-        r = subprocess.run([asm, "-march=" + ARCH, "-o", obj_path, src],
+        r = subprocess.run([asm, "-march=" + ARCH, "-I", shared_dir(src), "-o", obj_path, src],
                            capture_output=True, text=True)
         if r.returncode != 0:
             raise Fail("%s: the assembler refused it:\n%s" % (src, r.stderr.strip()))
@@ -161,6 +165,16 @@ def generate(src, asm):
     for i in range(0, len(tokens), WORDS_PER_LINE):
         out.append("code = cave+0x%x %s" % (base + i * 4, " ".join(tokens[i:i + WORDS_PER_LINE])))
     return "\n".join(out) + "\n"
+
+
+def shared_dir(src):
+    """The profile's asm folder, where a version's source finds the code it
+    shares with the other versions (.include "<name>.inc")."""
+    d = os.path.dirname(os.path.abspath(src))
+    versions = os.path.dirname(os.path.dirname(d))
+    if os.path.basename(versions) == "versions":
+        return os.path.join(os.path.dirname(versions), "asm")
+    return d
 
 
 def target(src):

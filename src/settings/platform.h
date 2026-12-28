@@ -59,6 +59,10 @@ uint32_t o2n_ui_icon_cache_clear(void);
 uint32_t o2n_ui_title_mount(uint64_t tid, bool own, char *root, size_t rootsz);
 void o2n_ui_title_unmount(void);
 
+/* What the parts of games are made of in this version (scripts/o2n_parts.py),
+   a file of the app's RomFS. The desktop build: $O2N_UI_PARTS, or none. */
+const char *o2n_ui_parts(void);
+
 /* Called by the file check at each file it starts. The desktop build waits
    $O2N_UI_CHECK_PAUSE milliseconds there (screenshots of a check while it
    runs); the console does nothing. */

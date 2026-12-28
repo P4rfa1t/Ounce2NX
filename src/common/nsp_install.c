@@ -515,14 +515,23 @@ static bool in_new(const Job *j, const uint8_t *id)
     return false;
 }
 
-/* Erases the old files, or only those no record names. What does not go
-   stays for the next install, which finds it again. */
+/* Whether another title has the file too. Without an answer it counts as
+   such. */
+static bool shared(Job *j, const O2nNspOld *o)
+{
+    bool is = true;
+    return j->to->named(j->to->ctx, o->storage, o->id, &is) != 0 || is;
+}
+
+/* Erases the old files, or only those no record names. The old title's record
+   is gone before its files go. What does not go stays for the next install,
+   which finds it again. */
 static void sweep(Job *j, O2nNspOld *old, uint32_t n, bool strays)
 {
     for (uint32_t i = 0; i < n; i++) {
         O2nNspOld *o = &old[i];
         if (o->size && (o->stray || !strays) && !(o->here && in_new(j, o->id)) &&
-            j->to->erase(j->to->ctx, o->storage, o->id) == 0) {
+            !shared(j, o) && j->to->erase(j->to->ctx, o->storage, o->id) == 0) {
             j->end->freed += o->size;
             o->size = 0;
         }
@@ -603,7 +612,7 @@ static bool install_title(Job *j, O2nNspOld *old, uint32_t file)
     if (!store(j, to->room(to->ctx, &room), "room")) {
         return false;
     }
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; !j->src->from_old && i < n; i++) {
         back += old[i].here && !in_new(j, old[i].id) ? old[i].size : 0;
     }
     if (room < need) {

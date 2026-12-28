@@ -10,8 +10,13 @@
  * one record per title, and a new one put over it leaves the old files on
  * the card with nothing that names them. Where both fit, the new title is
  * complete before the old one goes, so an install that ends early changes
- * nothing. Where they do not, the old one goes first. Files an earlier
- * install left behind go in any case. Saves are not touched.
+ * nothing. Where they do not, the old one goes first, but not when the new
+ * one is made from it (O2nNspSource.from_old). Files an earlier install left
+ * behind go in any case. Saves are not touched.
+ *
+ * Titles share files: an update made without a new icon or name has its
+ * title's own file for them. So an old file goes only when no record names it
+ * any more.
  *
  * An update goes onto the installed title and takes only the update before
  * it away. Ours fits one build of the title (tools/hacbrewpack/onepass.c):
@@ -55,6 +60,8 @@ typedef struct {
     /* NULL, or told of the len bytes from off that the console has already,
        while it checks them: they are read only when they turn out damaged. */
     void (*have)(void *ctx, uint64_t off, uint64_t len);
+    /* Its bytes come from the title installed before (o2n/title_update.h). */
+    bool from_old;
 } O2nNspSource;
 
 typedef struct {
@@ -95,6 +102,8 @@ typedef struct {
                     uint32_t *count);
     /* Drops the records of those files; key's own only with all. */
     uint32_t (*unrecord)(void *ctx, const O2nNspKey *key, bool all);
+    /* Whether a record on that storage names the file. */
+    uint32_t (*named)(void *ctx, uint8_t storage, const uint8_t *id, bool *out);
     uint32_t (*erase)(void *ctx, uint8_t storage, const uint8_t *id);
     /* The title is installed: its record, and its place on the HOME menu. When
        it fails, the record that was there before stays. */

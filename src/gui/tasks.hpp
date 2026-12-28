@@ -53,7 +53,7 @@ bool endLocalTask(const std::string& key, unsigned long long run, const std::str
                   const std::string& error = "", const std::string& fix = "");
 void stopTask(const std::string& key);
 // A task that uses the console's SD card runs ("card", "push:...",
-// "pull:...", "pull-logs", "push-settings"): one at a time.
+// "pull:...", "pull-logs", "push-settings", "push-keys"): one at a time.
 bool cardBusy();
 // What runs that closing the app or switching the checkout would stop
 // ("A copy to the console", ...); the background queries do not count.
