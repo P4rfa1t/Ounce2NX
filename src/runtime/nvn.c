@@ -9221,7 +9221,9 @@ static uint32_t nvnEventGetValue(const NvnEvent *e)
         return 0;
     }
     cache_flush(e->pool, e->off, 4); /* lines cached before the GPU wrote */
-    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    const uint32_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    o2n_gate_event_read(p, v, (e->pool->flags & NVN_POOL_CPU_CACHED) != 0);
+    return v;
 }
 
 /* NVNeventSignalMode: 0 write, 1 add. Earlier CPU writes are published

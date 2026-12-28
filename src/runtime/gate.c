@@ -1825,6 +1825,62 @@ static void frame_svc_time(O2nFrameWaits *w, uint32_t n, uint64_t ticks, uint64_
     __atomic_store_n(&w->longest, ticks, __ATOMIC_RELEASE);
 }
 
+/* gpu_event_wake: an NVN event read by the presenting thread, for the sleep
+   that may follow it (o2n_gate_event_read). That thread's alone, so no
+   atomics. */
+static bool g_event_wake;
+static struct {
+    volatile uint32_t *p;
+    uint32_t value;
+    bool flush;
+    uint64_t at;
+} g_event_read;
+
+void o2n_gate_set_event_wake(bool on)
+{
+    g_event_wake = on;
+}
+
+void o2n_gate_event_read(volatile uint32_t *p, uint32_t value, bool flush)
+{
+    if (g_event_wake && tls_base() == __atomic_load_n(&g_o2n_frame_tls, __ATOMIC_RELAXED)) {
+        g_event_read.p = p;
+        g_event_read.value = value;
+        g_event_read.flush = flush;
+        g_event_read.at = armGetSystemTick();
+    }
+}
+
+/* SleepThread (r[0] ns) of the presenting thread right after such a read:
+   made in O2N_EVENT_SLEEP_STEP_NS steps, until the word changes or the time
+   asked for has passed. False: not such a sleep, nothing done. */
+static bool event_sleep(uint64_t *r)
+{
+    const uint64_t ns = r[0];
+    if (ns <= O2N_EVENT_SLEEP_STEP_NS || ns > O2N_EVENT_SLEEP_MAX_NS || !g_event_read.p ||
+        tls_base() != __atomic_load_n(&g_o2n_frame_tls, __ATOMIC_RELAXED)) {
+        return false;
+    }
+    volatile uint32_t *p = g_event_read.p;
+    g_event_read.p = NULL;
+    if (armTicksToNs(armGetSystemTick() - g_event_read.at) > 200000ull) {
+        return false; /* read for another reason, a while ago */
+    }
+    const uint64_t t0 = armGetSystemTick();
+    do {
+        r[0] = O2N_EVENT_SLEEP_STEP_NS;
+        o2n_svc_invoke(r, 0x0B);
+        if (g_event_read.flush) {
+            /* The GPU writes memory, not the CPU's cache. */
+            __asm__ volatile("dc civac, %0\n\tdsb ish" : : "r"(p) : "memory");
+        }
+        if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != g_event_read.value) {
+            break;
+        }
+    } while (armTicksToNs(armGetSystemTick() - t0) < ns);
+    return true;
+}
+
 void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
 {
     uint32_t n = (uint32_t)f->num & 0xFFFF;
@@ -2040,7 +2096,9 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
             __atomic_fetch_add(&g_o2n_gate_sleeps.sleeps, 1, __ATOMIC_RELAXED);
             __atomic_fetch_add(&g_o2n_gate_sleeps.sleep_ns, r[0], __ATOMIC_RELAXED);
         }
-        o2n_svc_invoke(r, 0x0B);
+        if (!event_sleep(r)) {
+            o2n_svc_invoke(r, 0x0B);
+        }
         break;
     case 0x0D: { /* SetThreadPriority */
         /* Noted before the call: a thread that puts its own priority back at

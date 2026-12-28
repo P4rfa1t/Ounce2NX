@@ -302,6 +302,19 @@ void o2n_gate_log_backtrace(int level, uint64_t fp);
 /* True if every page of [addr, addr + size) is mapped readable
    (svcQueryMemory). Safe on any thread. */
 bool o2n_gate_readable(uint64_t addr, uint64_t size);
+
+/* gpu_event_wake (o2n/config.h). Boot, before the game. */
+void o2n_gate_set_event_wake(bool on);
+/* The calling game thread just read value from the GPU-written word p
+   (nvnEventGetValue; flush: its pages are cached for the CPU). With
+   gpu_event_wake, when the presenting thread sleeps next, for more than
+   O2N_EVENT_SLEEP_STEP_NS and up to O2N_EVENT_SLEEP_MAX_NS, the sleep ends
+   once the word changes: a game that reads such a word after every present
+   and sleeps 1 ms between the reads learns that the GPU is done up to a
+   sleep late, and the next frame's work starts that much later. */
+#define O2N_EVENT_SLEEP_MAX_NS 2000000ull
+#define O2N_EVENT_SLEEP_STEP_NS 100000ull
+void o2n_gate_event_read(volatile uint32_t *p, uint32_t value, bool flush);
 /* Mapped readable and writable over the whole range. */
 bool o2n_gate_writable(uint64_t addr, uint64_t size);
 

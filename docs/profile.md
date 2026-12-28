@@ -114,6 +114,23 @@ that the two match.
 python3 -I scripts/o2n_cave.py games/<folder>/asm/<name>.s
 ```
 
+## Waking from a sleep when the GPU is done
+
+Some games wait for the GPU after a present by reading an NVN event's value
+and sleeping about 1 ms between the reads. The game then learns that the GPU
+is done up to a sleep late, and the GPU stands idle until the next frame's
+work starts. With this line, a sleep of 0.1 to 2 ms that the presenting
+thread makes right after such a read is made in 0.1 ms steps and ends as
+soon as the event's value changes:
+
+```
+gpu_event_wake = on
+```
+
+It only shortens those sleeps; other threads, and longer or unrelated
+sleeps, are left as they are. Without the line, or with `off`, every sleep
+runs its full time, as before.
+
 ## Options
 
 An option is a row in the settings app that turns patches on or off:
