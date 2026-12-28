@@ -242,31 +242,55 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             context.SubgroupBarrier();
 
-            Operand[] d = new Operand[2];
+            // Ounce2NX: one loop over the 8 words of k for the four outputs (rows g and g + 8, columns 2t and 2t + 1), each output's
+            // multiply-adds in the same order as before. Unrolled, the body took about 150 temporaries, and GLSL inlines it at every
+            // call: agl's NDSR upscaler networks (agl_ndsr*.pck, about 190 HMMAs each) needed 95,000-105,000, past the 65,472 TGSI
+            // indexes, and uam refused them. The loop keeps a few dozen a call (Mesa does not unroll a body this large).
+            Operand[] rowBase = [context.IAdd(bse, context.ShiftLeft(g, Const(3))), context.IAdd(bse, context.ShiftLeft(g8, Const(3)))];
+            Operand[] colBase = new Operand[2];
+
+            for (int j = 0; j < 2; j++)
+            {
+                Operand col = context.IAdd(context.ShiftLeft(t, Const(1)), Const(j));
+                colBase[j] = context.IAdd(bse, context.IAdd(Const(128), context.ShiftLeft(col, Const(3))));
+            }
+
+            // acc[q * 2 + j]: row q (g, g + 8), column j (2t, 2t + 1); C's word q holds row q's two columns
+            Operand[] acc = new Operand[4];
+
+            for (int i = 0; i < 4; i++)
+            {
+                Operand cw = Argument(8 + (i >> 1));
+                acc[i] = Local();
+                context.Copy(acc[i], (i & 1) == 0 ? context.UnpackHalf2x16Low(cw) : context.UnpackHalf2x16High(cw));
+            }
+
+            Operand kw = Local();
+            context.Copy(kw, Const(0));
+
+            Operand lblLoop = Label();
+            context.MarkLabel(lblLoop);
+
+            Operand[] aw = new Operand[2];
+            Operand[] bw = new Operand[2];
 
             for (int q = 0; q < 2; q++)
             {
-                Operand row = q == 0 ? g : g8;
-                Operand cw = Argument(8 + q);
-                Operand[] acc = [context.UnpackHalf2x16Low(cw), context.UnpackHalf2x16High(cw)];
-                Operand rowBase = context.IAdd(bse, context.ShiftLeft(row, Const(3)));
-
-                for (int j = 0; j < 2; j++)
-                {
-                    Operand col = context.IAdd(context.ShiftLeft(t, Const(1)), Const(j));
-                    Operand colBase = context.IAdd(bse, context.IAdd(Const(128), context.ShiftLeft(col, Const(3))));
-
-                    for (int kw = 0; kw < 8; kw++)
-                    {
-                        Operand aw = context.Load(StorageKind.SharedMemory, id, context.IAdd(rowBase, Const(kw)));
-                        Operand bw = context.Load(StorageKind.SharedMemory, id, context.IAdd(colBase, Const(kw)));
-                        acc[j] = context.FPFusedMultiplyAdd(context.UnpackHalf2x16Low(aw), context.UnpackHalf2x16Low(bw), acc[j]);
-                        acc[j] = context.FPFusedMultiplyAdd(context.UnpackHalf2x16High(aw), context.UnpackHalf2x16High(bw), acc[j]);
-                    }
-                }
-
-                d[q] = context.PackHalf2x16(acc[0], acc[1]);
+                aw[q] = context.Load(StorageKind.SharedMemory, id, context.IAdd(rowBase[q], kw));
+                bw[q] = context.Load(StorageKind.SharedMemory, id, context.IAdd(colBase[q], kw));
             }
+
+            for (int i = 0; i < 4; i++)
+            {
+                Operand a = aw[i >> 1], b = bw[i & 1];
+                Operand lo = context.FPFusedMultiplyAdd(context.UnpackHalf2x16Low(a), context.UnpackHalf2x16Low(b), acc[i]);
+                context.Copy(acc[i], context.FPFusedMultiplyAdd(context.UnpackHalf2x16High(a), context.UnpackHalf2x16High(b), lo));
+            }
+
+            context.Copy(kw, context.IAdd(kw, Const(1)));
+            context.BranchIfTrue(lblLoop, context.ICompareLess(kw, Const(8)));
+
+            Operand[] d = [context.PackHalf2x16(acc[0], acc[1]), context.PackHalf2x16(acc[2], acc[3])];
 
             // The next HMMA of this subgroup overwrites the block: every lane has read it by then
             context.SubgroupBarrier();
