@@ -138,6 +138,47 @@
 #define SMALL_QUEUE_CMDMEM (256u << 10)
 _Static_assert(QUEUE_CMDMEM % DK_MEMBLOCK_ALIGNMENT == 0, "cmdmem align");
 _Static_assert(SMALL_QUEUE_CMDMEM % DK_MEMBLOCK_ALIGNMENT == 0, "cmdmem align");
+/* gpu_queue_memory (o2n_nvn_set_queue_memory): a queue made after the game
+   sized its heap gets this many times the command memory the game asked
+   for (nvnQueueBuilderSetCommandMemorySize), at least the size above and at
+   most QUEUE_CMDMEM_MAX. 0, the default: the sizes above. Queues made
+   before keep them anyway: what the runtime holds when the game sizes its
+   heap decides whether the game starts.
+   Why: deko3d writes about 870 bytes of this memory for each compute
+   dispatch (a 256-byte QMD and the job's driver constant buffer), and mesh
+   draws with task shaders take three dispatches each. When a submit's
+   dispatches fill it, the graphics service thread waits inside deko3d
+   (Queue::flush -> addCmdMemory -> waitFenceRing) for that queue's GPU. If
+   that GPU waits for work the service has not sent yet, such as an event
+   another queue signals in a later submit, nothing moves: no game thread's
+   service call is answered, and the game stops. Zelda: Ocarina of Time
+   stopped that way on queue 2 (256 KiB, some 300 dispatches). It asks for
+   512 KiB on its first two queues and 64 KiB on the others: 8 times that
+   gives 4 MiB, 512 KiB and the old 256 KiB, some 6.75 MiB more in all. A
+   fixed 8 times the old sizes (24.5 MiB more) left too little free. */
+#define QUEUE_CMDMEM_MAX (8u << 20)
+static uint32_t g_queue_mem_times;
+
+void o2n_nvn_set_queue_memory(uint32_t times)
+{
+    g_queue_mem_times = times;
+}
+
+/* deko3d's own command memory for a queue made after the game sized its
+   heap (main_queue: the first queue, which gets the larger fixed size). */
+static uint32_t queue_cmdmem(bool main_queue, uint32_t game_cmd)
+{
+    const uint32_t floor = main_queue ? QUEUE_CMDMEM : SMALL_QUEUE_CMDMEM;
+    uint64_t want = (uint64_t)game_cmd * g_queue_mem_times;
+    want = (want + DK_MEMBLOCK_ALIGNMENT - 1) & ~(uint64_t)(DK_MEMBLOCK_ALIGNMENT - 1);
+    if (want < floor) {
+        want = floor;
+    }
+    if (want > QUEUE_CMDMEM_MAX) {
+        want = QUEUE_CMDMEM_MAX;
+    }
+    return (uint32_t)want;
+}
 #define BIG_SCRATCH_MAX (0x100000u)
 /* The smaller big-scratch queue's limit: enough for most compute modules. */
 #define BIG_SCRATCH_MID (0x10000u)
@@ -805,6 +846,56 @@ Result __wrap_nvGpuChannelAppendEntry(NvGpuChannel *c, iova_t start, size_t num_
         g_kick_parts++;
     }
     return __real_nvGpuChannelAppendEntry(c, start, num_cmds, flags, flush_threshold);
+}
+
+/* gpu_channel_entries (o2n_nvn_set_channel_entries): the game's queues ask
+   the GPU driver for a larger command list ring. libnx's nvGpuChannelCreate
+   asks for GPFIFO_QUEUE_SIZE (2048) entries, and the driver refuses a
+   submission that does not fit in the room that is left. A game can submit
+   a whole frame behind a wait for an event that it sets from the CPU only
+   once that submit has returned. Zelda: Ocarina of Time does: about 120
+   mesh draws with task shaders (about 9 entries each) did not fit in 2048,
+   and more than 425 did not fit in 8192. The driver refused the rest, the
+   runtime asked again for KICK_WAIT_NS while nothing could make room
+   (the game was still in that submit), and then the rest was dropped and
+   the game crashed on what was missing. While a game queue is made
+   (g_gpfifo_want), the call asks for g_gpfifo_game entries first and
+   halves down to libnx's size if the driver refuses. A submission still
+   holds at most libnx's 2040 entries; only the room in the ring grows.
+   Each entry is 8 bytes of the GPU driver's memory, outside the game's
+   heap (32768 entries: 192 KiB more a queue). Other channels (the texel
+   queue, the big-scratch queues, the self-test) keep libnx's size. 0, the
+   default: libnx's size for every channel. */
+static uint32_t g_gpfifo_game, g_gpfifo_want, g_gpfifo_made;
+static Result g_gpfifo_rc; /* the driver's answer to the first larger ring it refused */
+
+void o2n_nvn_set_channel_entries(uint32_t n)
+{
+    g_gpfifo_game = n;
+}
+
+Result __real_nvioctlChannel_AllocGpfifoEx2(u32 fd, u32 num_entries, u32 flags, u32 unk0,
+                                            u32 unk1, u32 unk2, u32 unk3,
+                                            nvioctl_fence *fence_out);
+Result __wrap_nvioctlChannel_AllocGpfifoEx2(u32 fd, u32 num_entries, u32 flags, u32 unk0,
+                                            u32 unk1, u32 unk2, u32 unk3,
+                                            nvioctl_fence *fence_out)
+{
+    g_gpfifo_rc = 0;
+    for (u32 n = g_gpfifo_want; n > num_entries; n >>= 1) {
+        Result rc =
+            __real_nvioctlChannel_AllocGpfifoEx2(fd, n, flags, unk0, unk1, unk2, unk3, fence_out);
+        if (R_SUCCEEDED(rc)) {
+            g_gpfifo_made = n;
+            return rc;
+        }
+        if (!g_gpfifo_rc) {
+            g_gpfifo_rc = rc;
+        }
+    }
+    g_gpfifo_made = num_entries;
+    return __real_nvioctlChannel_AllocGpfifoEx2(fd, num_entries, flags, unk0, unk1, unk2, unk3,
+                                                fence_out);
 }
 
 static void guard_log(const char *what)
@@ -7707,7 +7798,7 @@ static void ts_poll(void)
     }
 }
 
-static uint32_t queue_init(uint32_t slot, uint32_t flags)
+static uint32_t queue_init(uint32_t slot, uint32_t flags, uint32_t game_cmd)
 {
     (void)flags;
     if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
@@ -7765,21 +7856,52 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     DkQueueMaker qm;
     dkQueueMakerDefaults(&qm, g_nvn.dev);
     qm.perWarpScratchMemorySize = scratch;
-    qm.commandMemorySize = main_taken ? SMALL_QUEUE_CMDMEM : QUEUE_CMDMEM;
+    /* gpu_queue_memory: sized from the game's request once it has sized its
+       heap (queue_cmdmem). */
+    const bool sized = g_queue_mem_times &&
+                       __atomic_load_n(&g_o2n_commit.limit, __ATOMIC_ACQUIRE) != 0;
+    if (sized) {
+        qm.commandMemorySize = queue_cmdmem(!main_taken, game_cmd);
+    } else {
+        qm.commandMemorySize = main_taken ? SMALL_QUEUE_CMDMEM : QUEUE_CMDMEM;
+    }
     qm.flushThreshold = qm.commandMemorySize;
     if (g_zcull == 2 || (g_zcull == 1 && main_taken)) {
         qm.flags |= DkQueueFlags_DisableZcull;
     }
+    /* gpu_channel_entries: deko3d makes the queue's GPU channel inside
+       dkQueueCreate (__wrap_nvioctlChannel_AllocGpfifoEx2). */
+    uint32_t nv0[4] = {0}, nv1[4] = {0}, nv_err = 0;
+    const bool nv_ok = g_gpfifo_game && o2n_nv_status(nv0, &nv_err) == 0;
+    g_gpfifo_want = g_gpfifo_game;
+    g_gpfifo_made = 0;
     q->q = q->cb ? dkQueueCreate(&qm) : NULL;
+    g_gpfifo_want = 0;
     q->scratch = q->q ? scratch : 0;
     q->main = q->q && !main_taken;
     if (q->q) {
         uint32_t sms = g_gpu_sms ? g_gpu_sms : 2, warps = g_gpu_warps ? g_gpu_warps : 128;
-        O2N_INFO("NVN: deko3d queue %u: scratch 0x%x per warp (%lu KiB), command ring %u KiB%s%s",
+        O2N_INFO("NVN: deko3d queue %u: scratch 0x%x per warp (%lu KiB), command ring %u KiB, "
+                 "deko3d's own command memory %u KiB%s%s%s",
                  slot, scratch, (unsigned long)(((uint64_t)scratch * sms * warps) >> 10),
-                 r->nslices * RING_SLICE >> 10,
+                 r->nslices * RING_SLICE >> 10, (unsigned)(qm.commandMemorySize >> 10),
+                 sized ? " (gpu_queue_memory: from the game's request)" : "",
                  main_taken ? "; the first queue has scratch for every shader" : "",
                  qm.flags & DkQueueFlags_DisableZcull ? "; no zcull (gpu_zcull)" : "");
+        if (g_gpfifo_game && nv_ok && o2n_nv_status(nv1, &nv_err) == 0) {
+            O2N_INFO("NVN: deko3d queue %u: its GPU command list ring holds %u entries (asked "
+                     "for %u, gpu_channel_entries); GPU driver memory free %u -> %u KiB",
+                     slot, g_gpfifo_made, g_gpfifo_game, nv0[0] >> 10, nv1[0] >> 10);
+        } else if (g_gpfifo_game) {
+            O2N_INFO("NVN: deko3d queue %u: its GPU command list ring holds %u entries (asked "
+                     "for %u, gpu_channel_entries)",
+                     slot, g_gpfifo_made, g_gpfifo_game);
+        }
+        if (g_gpfifo_game && g_gpfifo_rc) {
+            O2N_ERR("NVN: deko3d queue %u: the GPU driver refused a command list ring of more "
+                    "than %u entries (0x%x)",
+                    slot, g_gpfifo_made, g_gpfifo_rc);
+        }
     }
     if (!q->q) {
         O2N_ERR("NVN: deko3d queue %u: failed", slot);
@@ -26735,7 +26857,7 @@ static uint32_t service_call(NvnCall *c)
         r = c->a[3] ? 0 : k_fail;
         break;
     case NC_QUEUE_INIT:
-        r = qok ? queue_init(q, (uint32_t)c->a[1]) : k_fail;
+        r = qok ? queue_init(q, (uint32_t)c->a[1], (uint32_t)c->a[2]) : k_fail;
         break;
     case NC_QUEUE_FINI:
         r = qok ? queue_fini(q) : k_fail;

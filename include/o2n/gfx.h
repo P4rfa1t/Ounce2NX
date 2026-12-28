@@ -500,6 +500,13 @@ void o2n_nvn_set_ring_spill(bool on);
 /* gpu_dry_fence, gpu_replay_rare (o2n/config.h). Boot, before the game. */
 void o2n_nvn_set_dry_fence(bool on);
 void o2n_nvn_set_replay_rare(bool on);
+/* gpu_channel_entries (o2n/config.h): the command list ring a game queue's
+   GPU channel asks for; 0 libnx's. Boot, before the game makes its queues. */
+void o2n_nvn_set_channel_entries(uint32_t n);
+/* gpu_queue_memory (o2n/config.h): deko3d's own command memory of a game
+   queue as this many times the game's request; 0 the fixed sizes. Boot,
+   before the game makes its queues. */
+void o2n_nvn_set_queue_memory(uint32_t times);
 /* The run watchdog (boot.c): calls in a row (one each 500 ms) in which the
    GPU passed no sent list, and the report it logs then (queue progress,
    gpu_marks). */

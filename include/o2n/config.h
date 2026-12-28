@@ -1033,6 +1033,23 @@ typedef struct {
        replay_rec). */
     uint32_t replay_rare_off;
     uint32_t replay_rare_bad_line;
+    /* gpu_channel_entries = 2048 | 4096 | 8192 | 16384 | 32768 (2048, libnx's;
+       0 when not set): the command list ring each game queue's GPU channel
+       asks the GPU driver for, halved down to 2048 if the driver refuses
+       (nvn_dk.c __wrap_nvioctlChannel_AllocGpfifoEx2). A larger ring takes a
+       frame submitted behind a wait for an event the game sets from the CPU
+       afterwards. An invalid line sets channel_entries_bad_line; the boot
+       refuses. */
+    uint32_t channel_entries;
+    uint32_t channel_entries_bad_line;
+    /* gpu_queue_memory = fixed | x2 | x4 | x8 | x16 (fixed; 0 when fixed):
+       deko3d's own command memory of each game queue made after the game
+       sized its lazy heap is that many times what the game asked for, at
+       least the fixed size and at most 8 MiB (nvn_dk.c queue_cmdmem). fixed:
+       2 MiB for the first queue and 256 KiB for the others. An invalid line
+       sets queue_memory_bad_line; the boot refuses. */
+    uint32_t queue_memory_times;
+    uint32_t queue_memory_bad_line;
     /* game_log = <module>+0x<offset> 0x<first word> [note]: the game's own
        debug print (o2n/gamelog.h). An invalid or excess line sets
        game_log_bad_line; the boot refuses. */

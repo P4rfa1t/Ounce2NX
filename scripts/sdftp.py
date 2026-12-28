@@ -1087,6 +1087,30 @@ def read_render_condition(path):
     return v
 
 
+def read_channel_entries(path):
+    """The profile's 'gpu_channel_entries = 2048|4096|8192|16384|32768' value, or None."""
+    lines = read_key_lines(path, "gpu_channel_entries")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("2048", "4096", "8192", "16384", "32768"):
+        die("%s: gpu_channel_entries must be 2048, 4096, 8192, 16384 or 32768" % at)
+    return v
+
+
+def read_queue_memory(path):
+    """The profile's 'gpu_queue_memory = fixed|x2|x4|x8|x16' value, or None."""
+    lines = read_key_lines(path, "gpu_queue_memory")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("fixed", "x2", "x4", "x8", "x16"):
+        die("%s: gpu_queue_memory must be fixed, x2, x4, x8 or x16" % at)
+    return v
+
+
 def read_sync_ahead(path):
     """The profile's 'gpu_sync_ahead = off|on|alternate' value, or None."""
     lines = read_key_lines(path, "gpu_sync_ahead")
@@ -2289,6 +2313,18 @@ def ini_text(profile, exefs=None):
         info += "# Whether a clear that repeats the last one is left out (docs/profile.md).\n"
         info += "gpu_clear_skip = %s\n" % cs
         print("game.ini: gpu_clear_skip = %s" % cs)
+    ce = read_channel_entries(profile)
+    if ce:
+        info += ("# The command list ring each game queue asks the GPU driver for\n"
+                 "# (docs/profile.md).\n")
+        info += "gpu_channel_entries = %s\n" % ce
+        print("game.ini: gpu_channel_entries = %s" % ce)
+    qm = read_queue_memory(profile)
+    if qm:
+        info += ("# deko3d's own command memory of each game queue, from the game's request\n"
+                 "# (docs/profile.md).\n")
+        info += "gpu_queue_memory = %s\n" % qm
+        print("game.ini: gpu_queue_memory = %s" % qm)
     rc = read_render_condition(profile)
     if rc:
         info += ("# Whether the game's conditional rendering (its occlusion tests) reaches\n"

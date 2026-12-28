@@ -1921,6 +1921,22 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             if (!o2n_bisect_add_keys(val, gi->skip, &gi->skip_n, 64) && !gi->skip_bad_line) {
                 gi->skip_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_channel_entries") == 0) {
+            static const char *const k_ce[] = {"2048", "4096", "8192", "16384", "32768"};
+            int i2 = lookup(val, k_ce, 5);
+            if (i2 >= 0) {
+                gi->channel_entries = i2 ? 2048u << i2 : 0;
+            } else if (!gi->channel_entries_bad_line) {
+                gi->channel_entries_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_queue_memory") == 0) {
+            static const char *const k_qm[] = {"fixed", "x2", "x4", "x8", "x16"};
+            int i2 = lookup(val, k_qm, 5);
+            if (i2 >= 0) {
+                gi->queue_memory_times = i2 ? 1u << i2 : 0;
+            } else if (!gi->queue_memory_bad_line) {
+                gi->queue_memory_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_bisect_ms") == 0) {
             char *end = NULL;
             unsigned long v = strtoul(val, &end, 10);
