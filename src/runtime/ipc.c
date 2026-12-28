@@ -2985,6 +2985,42 @@ void o2n_ipc_fs_stats(uint64_t *sent, uint64_t *waited, uint32_t *longest_us)
     *longest_us = __atomic_exchange_n(&g_fs_wait_max_us, 0, __ATOMIC_RELAXED);
 }
 
+/* Switch 2 services a Switch 1 does not have. sm holds a GetServiceHandle
+   for a name nobody registered until someone does, so a game that asks for
+   one of these waits there for ever, often with a black screen. The
+   runtime answers the request at once with sm's NotRegistered, as sm does
+   for a name it refuses, and the SDK takes its own failure path: a game
+   that can do without the service goes on, and one that cannot stops with
+   the SDK's own error in the log instead of hanging.
+     auddmg:u  the audio device manager (nn::audio::devmgr, reached from
+               nn::audio::ListVirtualInputDevices). On the failure the SDK
+               stops with svcBreak 0xa99 (Zelda: Ocarina of Time; its
+               profile patches out the call). */
+static const char *const k_s2_only_services[] = {"auddmg:u"};
+#define SM_RC_NOT_REGISTERED 0xE15u
+
+static bool sm_absent(O2nIpcCall *c, void *msg, size_t cap)
+{
+    bool absent = false;
+    for (unsigned k = 0; k < O2N_ARRAY_SIZE(k_s2_only_services); k++) {
+        absent |= o2n_strcmp(c->sm_name, k_s2_only_services[k]) == 0;
+    }
+    if (!absent || !c->req.tipc || cap < 12) {
+        return false;
+    }
+    /* A TIPC reply: the request's type, one data word (the result), no handles. */
+    uint8_t *b = (uint8_t *)msg;
+    o2n_memset(b, 0, 12);
+    o2n_wr32(b, c->req.type);
+    o2n_wr32(b + 4, 1);
+    o2n_wr32(b + 8, SM_RC_NOT_REGISTERED);
+    O2N_INFO("ipc sm: \"%s\" is a Switch 2 service a Switch 1 lacks; answered NotRegistered "
+             "(0x%x) at once instead of waiting in sm",
+             c->sm_name, SM_RC_NOT_REGISTERED);
+    c->local = true;
+    return true;
+}
+
 /* With a packed title, whether IFileSystemProxy command cmd opens the
    title's own data (o2n_ipc_set_title_romfs; the numbers are libnx's:
    2 OpenDataFileSystemByCurrentProcess, 200 OpenDataStorageByCurrentProcess,
@@ -3011,6 +3047,9 @@ static bool title_data_refused(const O2nIpcCall *c, uint32_t cmd)
 bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, uint32_t *n_close)
 {
     *n_close = 0;
+    if (c->sm_get && sm_absent(c, msg, cap)) {
+        return true;
+    }
     /* The close request of a shared fsp-srv session: the session stays open
        for the game's other references (fs_clone). */
     if (c->parsed && c->req.type == 2 && sess_aliases(c->handle)) {
