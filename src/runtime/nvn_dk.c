@@ -2841,8 +2841,8 @@ static DkMemBlock g_support, g_dummy_mem;
    part per stage, updated in command order with dkCmdBufPushConstants
    (pipelined with the draws). Compute: the 3D engine's constant updates do not
    order with compute jobs, so each new table goes to the next slot of a ring
-   the CPU writes; a slot is not written again until the ring comes round, so
-   queues can share it. */
+   the CPU writes; a slot is not written again until the ring comes round, and
+   none is kept in use that long (C0_RING_OLD), so queues can share it. */
 #define C0_ROW 0x10u
 #define C0_SSBO_SLOTS 16u
 #define C0_TABLE (C0_ROW * C0_SSBO_SLOTS)
@@ -2859,6 +2859,7 @@ static DkMemBlock g_c0_ring;
 static uint32_t g_c0_cs_rows[C0_SSBO_SLOTS][4];
 static uint32_t g_c0_ring_off;
 static DkGpuAddr g_c0_cs_slot; /* the ring slot holding g_c0_cs_rows, 0 none */
+static uint64_t g_c0_cs_at;    /* g_c0_ring_total when it was written */
 /* The slot the last compute bindings bound (c0_stage), 0 none. It stays
    when the ring comes round later in the same bindings (a later bank's
    slot), which clears g_c0_cs_slot: the dispatch still reads this one. */
@@ -2887,8 +2888,10 @@ static uint64_t g_c0_groups_sent, g_c0_groups_copied;
 #define PUSH_GFX_BASE (C2_GFX_BASE + DkStage_MaxGraphics * C2_SIZE)
 #define C0_GFX_BLOCK (PUSH_GFX_BASE + O2N_PUSH_GROUP)
 static DkGpuAddr g_c2_cs_slot; /* the ring slot holding g_c2_cs_words, 0 none */
+static uint64_t g_c2_cs_at;    /* g_c0_ring_total when it was written */
 static uint32_t g_c2_cs_words[O2N_PACK_C2_END / 4];
 static DkGpuAddr g_push_cs_slot; /* the ring slot holding g_push_cs, 0 none */
+static uint64_t g_push_cs_at;    /* g_c0_ring_total when it was written */
 static uint8_t g_push_cs[O2N_PUSH_GROUP];
 
 /* The compute ring in C0_RING_PARTS parts. A queue whose open list took a
@@ -2931,12 +2934,41 @@ static void cs_part_wait(uint32_t p)
     }
 }
 
+/* How far (in bytes taken) the ring may move on while a bank keeps using the
+   slot it wrote: past that its block is written anew, the same or not, and a
+   queue's compute bindings are sent again (cs_binds_due). Together they keep
+   the last use of a slot at least 14/16 of the ring (1.75 MiB) before the CPU
+   writes over it.
+   Without this a slot is kept as long as its block stays the same, and only
+   the ring coming round ends that. The part fences (cs_part_wait) then wait
+   for the lists that read it, but only for lists already submitted: a list
+   still open on any queue that read a kept slot near the ring's start is not
+   waited for, and the CPU writes over that slot while the dispatch recorded
+   in it has not run yet (the "took a whole round" message below). A block
+   that stays the same every frame is the likely case: one slot a round,
+   near the ring's start. */
+#define C0_RING_OLD (C0_RING_SIZE / 16u)
+static uint64_t g_c0_ring_total; /* bytes taken from the ring since the start */
+
+/* A bank's slot, written when the ring had moved at bytes, must be replaced
+   although its block is still right. */
+static bool cs_slot_old(uint64_t at)
+{
+    return g_c0_ring_total - at > C0_RING_OLD;
+}
+
+/* Each queue's last compute bindings (flush_bindings): how far the ring had
+   moved. */
+static uint64_t g_cs_bound_at[NVN_MAX_QUEUES];
+
 /* Space for a compute constant block in the ring. When the ring comes
    round, no bank keeps using a slot it wrote before: each writes its next
-   block anew, so a slot is not written again until the ring has come round
-   once since it was last in use, and the GPU has passed it (cs_part_wait). */
+   block anew (and before that: C0_RING_OLD), so a slot is not written again
+   until the ring has come round once since it was last in use, and the GPU
+   has passed it (cs_part_wait). */
 static uint32_t cs_ring_take(uint32_t size)
 {
+    g_c0_ring_total += size;
     if (g_c0_ring_off + size > C0_RING_SIZE) {
         g_c0_ring_off = 0;
         g_c0_cs_slot = 0;
@@ -3040,10 +3072,11 @@ static DkBufExtents c2_stage(DkCmdBuf cb, NvnReplayState *rs, uint32_t st, uint3
             w[off / 4] = c2_word(rs, ns, off);
             w[off / 4 + 1] = 0;
         }
-        if (!g_c2_cs_slot || memcmp(w, g_c2_cs_words, sizeof(w))) {
+        if (!g_c2_cs_slot || memcmp(w, g_c2_cs_words, sizeof(w)) || cs_slot_old(g_c2_cs_at)) {
             uint32_t off = cs_ring_take(C2_SIZE);
             memcpy((uint8_t *)dkMemBlockGetCpuAddr(g_c0_ring) + off, w, sizeof(w));
             g_c2_cs_slot = dkMemBlockGetGpuAddr(g_c0_ring) + off;
+            g_c2_cs_at = g_c0_ring_total;
             /* The slot may have been read before the ring came round. */
             dkCmdBufBarrier(cb, DkBarrier_None, DkInvalidateFlags_Shader);
             memcpy(g_c2_cs_words, w, sizeof(w));
@@ -3077,10 +3110,12 @@ static DkBufExtents push_stage(DkCmdBuf cb, const NvnReplayState *rs, uint32_t s
     if (!g_c0_ring) {
         return (DkBufExtents){0, 0};
     }
-    if (!g_push_cs_slot || memcmp(rs->push_cs, g_push_cs, O2N_PUSH_GROUP)) {
+    if (!g_push_cs_slot || memcmp(rs->push_cs, g_push_cs, O2N_PUSH_GROUP) ||
+        cs_slot_old(g_push_cs_at)) {
         uint32_t off = cs_ring_take(O2N_PUSH_GROUP);
         memcpy((uint8_t *)dkMemBlockGetCpuAddr(g_c0_ring) + off, rs->push_cs, O2N_PUSH_GROUP);
         g_push_cs_slot = dkMemBlockGetGpuAddr(g_c0_ring) + off;
+        g_push_cs_at = g_c0_ring_total;
         dkCmdBufBarrier(cb, DkBarrier_None, DkInvalidateFlags_Shader);
         memcpy(g_push_cs, rs->push_cs, O2N_PUSH_GROUP);
     }
@@ -3105,12 +3140,14 @@ static DkBufExtents c0_stage(DkCmdBuf cb, NvnReplayState *rs, uint32_t st, uint3
             return (DkBufExtents){0, 0};
         }
         if (!g_c0_cs_slot || memcmp(rows, g_c0_cs_rows, sizeof(rows)) ||
-            memcmp(g_c0_want_groups, g_c0_cs_groups, sizeof(g_c0_cs_groups))) {
+            memcmp(g_c0_want_groups, g_c0_cs_groups, sizeof(g_c0_cs_groups)) ||
+            cs_slot_old(g_c0_cs_at)) {
             uint32_t off = cs_ring_take(C0_CS_SIZE);
             uint8_t *cpu = (uint8_t *)dkMemBlockGetCpuAddr(g_c0_ring) + off;
             memcpy(cpu + k_c0_ssbo[st], rows, sizeof(rows));
             memcpy(cpu + C0_CS_GROUPS, g_c0_want_groups, sizeof(g_c0_want_groups));
             g_c0_cs_slot = dkMemBlockGetGpuAddr(g_c0_ring) + off;
+            g_c0_cs_at = g_c0_ring_total;
             /* The slot may have been read before the ring came round. */
             dkCmdBufBarrier(cb, DkBarrier_None, DkInvalidateFlags_Shader);
             memcpy(g_c0_cs_rows, rows, sizeof(rows));
@@ -9117,6 +9154,19 @@ static void flush_bindings(NvnQueueHost *q, bool compute)
         g_cs_last_round = g_cs_round;
     }
     emit_bindings(q->cb, &q->rs, compute, (uint32_t)(q - g_nvn.queues));
+    if (compute) {
+        g_cs_bound_at[q - g_nvn.queues] = g_c0_ring_total;
+    }
+}
+
+/* Queue q's compute bindings must be sent again before its next dispatch,
+   although nothing in them changed: another queue's dispatch or the ring's
+   coming round replaced the slots named (cs_bound_by), or the ring has moved
+   on too far since they were sent (C0_RING_OLD). */
+static bool cs_binds_due(const NvnQueueHost *q)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    return !cs_bound_by(qi) || g_c0_ring_total - g_cs_bound_at[qi] > C0_RING_OLD;
 }
 
 /* --- the big-scratch queue --------------------------------------------------------------- */
@@ -16793,7 +16843,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             skip_log_dispatch(q, cs, r->words);
             break;
         }
-        if (c0_cs_groups(cs, r->words) || !cs_bound_by((uint32_t)(q - g_nvn.queues))) {
+        if (c0_cs_groups(cs, r->words) || cs_binds_due(q)) {
             rs->dirty |= NVN_DIRTY_COMPUTE;
         }
         if (rs->dirty & NVN_DIRTY_COMPUTE) {
@@ -17172,7 +17222,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             q->skipped_draws++;
             break;
         }
-        if (c0_cs_groups(cs, NULL) || !cs_bound_by((uint32_t)(q - g_nvn.queues))) {
+        if (c0_cs_groups(cs, NULL) || cs_binds_due(q)) {
             rs->dirty |= NVN_DIRTY_COMPUTE;
         }
         if (rs->dirty & NVN_DIRTY_COMPUTE) {
