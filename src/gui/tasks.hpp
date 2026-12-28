@@ -24,6 +24,10 @@ struct Task
     double total = 0;
     std::string unit;
     std::string text;
+    std::string phase;
+    std::string unitKey;
+    double fraction = -1;
+    long long etaSec = 0;
     std::string left;  // the time left, when the engine judges it ("about 1 h left")
     bool stopAsked = false; // Stop was pressed: its end is no failure
     std::string code;  // the last failure ("stopped" after a Stop)
@@ -82,6 +86,7 @@ class TaskListener
 
 // The usual refreshes.
 void refreshDoctor();
+void runAssets(const std::string& folder, int maxSize = 0);
 void refreshGames(); // also each game's state
 void refreshGame(const std::string& folder);
 // The game's shader pack: built in the background by the engine; it goes on

@@ -23,6 +23,7 @@ typedef enum {
     RESTORE_CARD = O2N_WAIT_CARD,
     RESTORE_BUSY = O2N_WAIT_LOCK,
     RESTORE_THREADS = O2N_WAIT_THREADS,
+    RESTORE_OWNER = O2N_WAIT_RESTORE << 1,
 } RestoreReason;
 
 /* Count attempts, not unique chunks. No logging on the exception stack. */
@@ -32,6 +33,11 @@ static void note_retry(RestoreReason reason)
     uint64_t *counter = reason == RESTORE_CARD ? &z->wait_card :
                         reason == RESTORE_MEMORY ? &z->wait_memory : &z->wait_busy;
     __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
+}
+
+static uint32_t restore_flags(RestoreReason why)
+{
+    return (why == RESTORE_OWNER ? O2N_WAIT_LOCK : why) | O2N_WAIT_RESTORE;
 }
 
 static uint64_t g_restore_last;
@@ -49,7 +55,8 @@ static uint32_t restore(uint64_t a, bool fault, bool lazy, RestoreReason *why)
     }
     /* Publish before the reserve check and before stopping any peers.
        The caller must drop phys_owner before waiting for the reader. */
-    if (!lazy && o2n_zram_card_request(&g_o2n_zram, a)) {
+    if ((!lazy && o2n_zram_card_request(&g_o2n_zram, a)) ||
+        (lazy && o2n_lzram_card_wait(a))) {
         if (why) {
             *why = RESTORE_CARD;
         }
@@ -60,17 +67,21 @@ static uint32_t restore(uint64_t a, bool fault, bool lazy, RestoreReason *why)
         u64 used, total;
         if (svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0) ||
             svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) {
-            z->last_failure = O2N_POOL_INFO;
+            if (!lazy) {
+                z->last_failure = O2N_POOL_INFO;
+            }
             return O2N_COMMIT_RC_LIMIT;
         }
-        if (used < total && o2n_zram_trim_normal(z, total - used)) {
+        if (!lazy && used < total && o2n_zram_trim_normal(z, total - used)) {
             if (svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) {
                 z->last_failure = O2N_POOL_INFO;
                 return O2N_COMMIT_RC_LIMIT;
             }
         }
         if (used >= total || !o2n_gb_phys_fits(total - used, O2N_GB_CHUNK)) {
-            z->last_failure = O2N_POOL_RESERVE;
+            if (!lazy) {
+                z->last_failure = O2N_POOL_RESERVE;
+            }
             return O2N_COMMIT_RC_LIMIT;
         }
     }
@@ -119,6 +130,42 @@ static uint32_t restore(uint64_t a, bool fault, bool lazy, RestoreReason *why)
     o2n_gate_resume_threads(stopped, n);
     o2n_pause_unlock();
     return rc;
+}
+
+/* Serialize the freeze with the last supervisor publication, but never
+   hold pause or the physical owner while waiting for an SD completion.
+   A failed drain keeps the thread tracked. Retrying resumes from live records. */
+uint32_t o2n_lzram_drain(void)
+{
+    O2nCommit *c = &g_o2n_commit;
+    if (!o2n_pause_try()) {
+        return O2N_COMMIT_RC_LIMIT;
+    }
+    o2n_lzram_freeze();
+    uint32_t *records = __atomic_load_n(&c->zrec, __ATOMIC_ACQUIRE);
+    o2n_pause_unlock();
+    if (!records) {
+        return 0;
+    }
+    uint64_t start = armGetSystemTick();
+    uint64_t count = __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE) >> c->shift;
+    for (uint64_t idx = 0; idx < count; ++idx) {
+        while (__atomic_load_n(&records[idx], __ATOMIC_ACQUIRE)) {
+            if (armTicksToNs(armGetSystemTick() - start) >= 500000000ull) {
+                return O2N_COMMIT_RC_LIMIT;
+            }
+            RestoreReason why;
+            uint32_t rc = restore(idx, false, true, &why);
+            if (rc && !o2n_commit_rc_waits(rc)) {
+                return rc;
+            }
+            if (rc) {
+                o2n_mem_request(restore_flags(why));
+                svcSleepThread(O2N_PHYS_POLL_NS);
+            }
+        }
+    }
+    return 0;
 }
 
 static uint32_t restore_physical(uint64_t a, bool fault)
@@ -208,7 +255,7 @@ static uint32_t aside_map(uint64_t far, uint64_t tls, RestoreReason *why)
     if (!acquired && owner != tls) {
         __atomic_add_fetch(&g_o2n_zram.wait_phys_owner, 1, __ATOMIC_RELAXED);
         if (why) {
-            *why = RESTORE_BUSY;
+            *why = RESTORE_OWNER;
         }
         return O2N_COMMIT_RC_LIMIT;
     }
@@ -288,13 +335,15 @@ bool o2n_commit_aside_fault(uint64_t far, uint32_t reason, uint32_t *terminal_rc
                 break;
             }
             note_retry(why);
-            o2n_mem_request(why | O2N_WAIT_RESTORE);
+            o2n_mem_request(restore_flags(why));
             if (why == RESTORE_MEMORY) {
                 __atomic_add_fetch(&c->oom_waits, 1, __ATOMIC_RELAXED);
             }
             /* Snapshot before the attempt to cover a result that arrives
                after submission but before WaitForAddress parks this thread. */
-            if (why == RESTORE_CARD && card) {
+            if (why == RESTORE_OWNER) {
+                o2n_phys_wait(tls, wait_ns);
+            } else if (why == RESTORE_CARD && card) {
                 svcWaitForAddress(&card->result_seq, ArbitrationType_WaitIfEqual, (s32)seq, wait_ns);
             } else {
                 svcSleepThread(wait_ns);
@@ -305,13 +354,20 @@ bool o2n_commit_aside_fault(uint64_t far, uint32_t reason, uint32_t *terminal_rc
             rc = aside_map(far, tls, &why);
         }
         if (o2n_commit_rc_waits(rc)) {
-            if (restoring && !c->oom_tries) {
+            if (!c->oom_tries && why == RESTORE_OWNER) {
+                /* Legacy retries can give the owner a short handoff. A
+                   configured fault must not start another wait after its deadline. */
+                o2n_phys_wait(tls, O2N_PHYS_POLL_NS);
+                rc = aside_map(far, tls, &why);
+            } else if (restoring && !c->oom_tries) {
                 /* Pinned restores have no in-exception sleep. Yield for
                    reclaim between bounded single attempts. */
-                o2n_mem_request(why | O2N_WAIT_RESTORE);
+                o2n_mem_request(restore_flags(why));
                 svcSleepThread(1000000);
             }
-            __atomic_add_fetch(&g_o2n_zram.wait_exhausted, 1, __ATOMIC_RELAXED);
+            if (o2n_commit_rc_waits(rc)) {
+                __atomic_add_fetch(&g_o2n_zram.wait_exhausted, 1, __ATOMIC_RELAXED);
+            }
         }
         *terminal_rc = o2n_commit_aside_terminal_rc(c, reason, rc);
         if (*terminal_rc) {

@@ -296,6 +296,15 @@ void o2n_nvn_gpu_cold_back(uint64_t target, uint64_t bytes, uint64_t packed, uin
    sees the chunk busy and waits for it (o2n_commit_range, zram.c zin). */
 bool o2n_nvn_gpu_held(uint64_t addr, uint64_t size, bool *pool);
 void o2n_nvn_gpu_pools_on(bool on);
+void o2n_nvn_set_cold_pools(bool on);
+void o2n_nvn_set_dyn_ctl(uint64_t addr);
+void o2n_nvn_set_late(bool on);
+bool o2n_nvn_late_idle(void);
+void o2n_nvn_cold_log_status(bool final);
+void o2n_nvn_late_log_status(void);
+void o2n_nvn_cold_saved(int64_t net, bool saved);
+void o2n_nvn_cold_spans(void (*mark)(uint64_t, uint64_t));
+uint64_t o2n_nvn_physical_target(uint64_t addr, uint64_t left, uint32_t serial, bool *sparse);
 
 /* present_gate (o2n/pgate.h, o2n/config.h). Setup: boot, before the game,
    with the fps_limit setting, the line's max<k> (0: none) and the
@@ -616,9 +625,8 @@ void o2n_nv_status_text(char *buf, size_t cap);
    carrying on makes the GPU driver's own process stop, which takes the
    whole system down. */
 bool o2n_nv_out_of_memory(const char *what);
-/* True while the GPU driver's memory for this process was short at the
-   last GetStatus (o2n/nvroom.h O2N_NV_LOW_BYTES or less free): make fewer
-   nvmap handles (textures share their window's block). Any thread. */
+/* A low-water hint for the graphics service. Refresh an expired GetStatus
+   sample without waiting for a concurrent reader. Treat stale data as low. */
 bool o2n_nv_room_low(void);
 /* What the calling thread's next nvmap handles and GPU mappings are for
    (o2n/nvroom.h O2N_NV_FOR_*: a texture's are refused first, the graphics

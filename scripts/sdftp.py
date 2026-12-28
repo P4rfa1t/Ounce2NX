@@ -1193,12 +1193,12 @@ def cmd_ls(card, args):
 
 
 # Profile keys copied to game.ini as they are (the runtime checks them).
-MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "lazy_alias", "zram_pools", "zram_hot_backoff",
-               "zram_parallel", "zram_store_mib", "gpu_map_headroom_mib",
-               "gpu_cold", "memory_pack_early",
+MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "zram_hot_backoff",
+               "zram_store_mib", "zram_applet_mib", "gpu_map_headroom_mib",
+               "gpu_cold", "gpu_cold_pools", "gpu_late_textures", "memory_pack_early",
                "ram_compression", "reclaim_urgent_below_mib", "memory_wait_wake", "gpu_map_quick",
                "gpu_map_first", "gpu_map_buffer_headroom_mib", "shader_prefetch_mib",
-               "shader_memory_compact") + o2n_profile.RUNTIME_KEYS
+               "shader_memory_compact", "gpu_queue_scratch_kib") + o2n_profile.RUNTIME_KEYS
 PACK_NAME = "shaders.pack"  # O2N_PACK_NAME in include/o2n/nvn_pack.h
 PACK_PART_FMT = "shaders.%d.pack"  # O2N_PACK_PART_FMT
 PACK_PARTS = 8  # O2N_PACK_PARTS
@@ -1268,7 +1268,7 @@ PATCH_MAX = 512  # O2N_PATCH_MAX in include/o2n/patch.h
 # Option sets (include/o2n/config.h): option = <name> on|off <label>; a name
 # "<group>:<value>" is one choice of a group (at most one on by default).
 OPTION_RE = re.compile(r"((?=[A-Za-z0-9_:]{1,15} )[A-Za-z0-9_]+(?::[A-Za-z0-9_]+)?) (on|off) ([ -~]{1,63})")
-OPTION_MAX = 48  # O2N_OPTION_MAX
+OPTION_MAX = 96  # O2N_OPTION_MAX
 # Scene sizes (include/o2n/config.h): scene_size = a patch whose new word
 # the runtime builds from the player's render settings (value: fixed, dyn,
 # fps, floor.lo/floor.hi, live.lo/live.hi, interval, limit, or handheld/docked
@@ -1618,7 +1618,6 @@ CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "ow
                ("gpu_frame_wait", ("off", "count", "on")),
                ("gpu_block_reuse", ("off", "on")),
                ("gpu_passthrough_test", ("off", "on")),
-               ("zalias_probe", ("off", "on")),
                ("gpu_present_wait", ("service", "game", "display", "alternate")))
 
 
@@ -2457,7 +2456,7 @@ def ini_text(profile, exefs=None):
             (prof["name"], prof["title_id"]))
     if prof.get("name.zh-Hans"):
         info += "name.zh-Hans = %s\n" % prof["name.zh-Hans"]
-    for key in ("memory_pack_early", "gpu_cold"):
+    for key in ("memory_pack_early", "gpu_cold", "gpu_cold_pools", "gpu_late_textures"):
         if key in prof and prof[key] not in ("on", "off"):
             die("%s must be on or off" % key)
     if prof.get("game_version"):
@@ -2465,24 +2464,54 @@ def ini_text(profile, exefs=None):
         info += ("# The game's own name of this version (docs/profile.md).\n"
                  "game_version = %s\n" % prof["game_version"])
         print("game.ini: game_version = %s" % prof["game_version"])
+    if "gpu_queue_scratch_kib" in prof:
+        kib = prof["gpu_queue_scratch_kib"]
+        if not re.fullmatch(r"0|[1-9][0-9]{0,2}", kib) or (kib != "0" and not 8 <= int(kib) <= 128):
+            die("gpu_queue_scratch_kib must be 0 or 8 to 128")
     if prof.get("zram_store_mib", "32") not in ("32", "64"):
         die("zram_store_mib must be 32 or 64")
+    applet = prof.get("zram_applet_mib", "0")
+    if not re.fullmatch(r"0|[1-9][0-9]{0,2}", applet) or int(applet) > 192:
+        die("zram_applet_mib must be 0 to 192")
+    # Accept old profiles without exporting switches that no longer select a path.
+    for key in ("lazy_alias", "zram_parallel", "zram_pools", "zalias_probe"):
+        if read_choice(profile, key, ("off", "on")) is not None:
+            print("game.ini: ignoring deprecated setting %s" % key)
     mem = [(k, prof[k]) for k in MEMORY_KEYS if prof.get(k)]
+    places = []
+    for at, value in read_key_lines(profile, "menu_memory"):
+        fields = value.split()
+        if len(fields) != 2 or not all(re.fullmatch(r"0[xX][0-9a-fA-F]+|0|[1-9][0-9]*", f)
+                                       for f in fields):
+            die("%s: menu_memory needs OFFSET SIZE" % at)
+        offset, size = (int(f, 0) for f in fields)
+        end = offset + size
+        if not size or (offset | size) & 4095 or end >= 1 << 64 or len(places) >= 8 or any(
+                offset < hi and lo < end for lo, hi in places):
+            die("%s: menu_memory allows up to eight disjoint, page-aligned ranges" % at)
+        places.append((offset, end))
+        mem.append(("menu_memory", "0x%x 0x%x" % (offset, size)))
+    for at, value in read_key_lines(profile, "dyn_ctl")[-1:]:
+        if not re.fullmatch(r"0[xX][0-9a-fA-F]+|0|[1-9][0-9]*", value) or (
+                int(value, 0) > 0xffffffff or int(value, 0) & 7):
+            die("%s: dyn_ctl needs an 8-byte-aligned offset in main" % at)
+        info += "dyn_ctl = 0x%x\n" % int(value, 0)
     if mem:
         info += "# Memory settings from the profile (docs/profile.md).\n"
         info += "".join("%s = %s\n" % kv for kv in mem)
         print("game.ini: %s" % ", ".join("%s = %s" % kv for kv in mem))
     for key, choices in (
         ("memory_pack_card_layout", ("scatter", "log")),
-        ("memory_pack_card_read", ("blob", "page")),
+        ("memory_pack_card_read", ("blob",)),
         ("memory_pack_card_warm", ("off", "on")),
+        ("memory_pack_card_heap", ("off", "on")),
         ("memory_pack_burst", ("off", "on", "urgent", "auto")),
     ):
         value = read_choice(profile, key, choices)
         if value is not None:
             info += "%s = %s\n" % (key, value)
             print("game.ini: %s = %s" % (key, value))
-    for key, maximum in (("memory_pack_card_readahead", 15),
+    for key, maximum in (("memory_pack_card_readahead", 0),
                          ("log_write_ms", 30000), ("log_sync_ms", 120000)):
         entries = read_key_lines(profile, key)
         if entries:
@@ -2496,6 +2525,8 @@ def ini_text(profile, exefs=None):
                     number = int(digits, base)
                 except ValueError:
                     pass
+            if maximum == 0 and number != 0:
+                die("%s: %s must be 0 (only blob reads are supported)" % (at, key))
             if not 0 <= number <= maximum:
                 die("%s: %s must be an integer from 0 to %d" % (at, key, maximum))
             info += "%s = %d\n" % (key, number)

@@ -1,8 +1,9 @@
 """Trim Switch BNTX mip chains into a sparse RomFS override tree."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from io import BytesIO
 from fnmatch import fnmatchcase
 import os
 from pathlib import Path
@@ -487,19 +488,25 @@ def _trim_embedded(data, max_size, span_reader, allow_npot):
     return output, count
 
 
-def _decompress(data):
-    if zstd is not None:
-        try:
-            return zstd.decompress(data)
-        except zstd.ZstdError as error:
-            raise ValueError(f"invalid Zstd frame: {error}") from error
-    if zstandard is not None:
-        try:
+MAX_RAW_BYTES = 2 << 30
+WORK_BYTES = 512 << 20
+
+
+def _decompress(data, limit=MAX_RAW_BYTES):
+    if zstd is None and zstandard is None:
+        raise ValueError(".bntx.zst requires Python 3.14+ or the zstandard package")
+    errors = (OSError, EOFError, zstd.ZstdError if zstd is not None else zstandard.ZstdError)
+    try:
+        if zstd is not None:
+            with zstd.ZstdFile(BytesIO(data), "rb") as reader:
+                raw = reader.read(limit + 1)
+        else:
             with zstandard.ZstdDecompressor().stream_reader(data, read_across_frames=True) as reader:
-                return reader.read()
-        except zstandard.ZstdError as error:
-            raise ValueError(f"invalid Zstd frame: {error}") from error
-    raise ValueError(".bntx.zst requires Python 3.14+ or the zstandard package")
+                raw = reader.read(limit + 1)
+    except errors as error:
+        raise ValueError(f"invalid Zstd frame: {error}") from error
+    _require(len(raw) <= limit, f"decompressed archive exceeds {limit} bytes")
+    return raw
 
 
 def _compress(data):
@@ -580,6 +587,7 @@ class FileResult:
 
 def _process(path, root, out, max_size, verify, allow_npot=False):
     compressed = path.name.lower().endswith(".zst")
+    _require(path.stat().st_size <= MAX_RAW_BYTES, f"archive exceeds {MAX_RAW_BYTES} bytes")
     encoded = path.read_bytes()
     raw = _decompress(encoded) if compressed else encoded
     name = path.name.lower()
@@ -618,19 +626,56 @@ def _process(path, root, out, max_size, verify, allow_npot=False):
 def _run(files, root, out, max_size, workers, verify, allow_npot=False):
     def process(path):
         try:
-            return _process(path, root, out, max_size, verify, allow_npot), None
+            return _process(path, root, out, max_size, verify, allow_npot), None, path
         except (OSError, ValueError) as error:
-            return None, error
+            return None, error, path
 
     errors = 0
     results = []
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        for path, (result, error) in zip(files, executor.map(process, files)):
-            if error is None:
-                results.append(result)
-            else:
-                print(f"{path.relative_to(root)}: {error}", file=sys.stderr)
-                errors += 1
+        pending = {}
+        next_file = iter(files)
+        exhausted = False
+        deferred = None
+        while pending or not exhausted or deferred:
+            budget = sum(pending.values())
+            while len(pending) < workers and not exhausted:
+                path = deferred or next(next_file, None)
+                deferred = None
+                if path is None:
+                    exhausted = True
+                    break
+                try:
+                    size = path.stat().st_size
+                    raw = size
+                    if path.name.lower().endswith(".zst"):
+                        with path.open("rb") as source:
+                            header = source.read(18)
+                        if zstd is not None:
+                            raw = zstd.get_frame_info(header).decompressed_size
+                        elif zstandard is not None:
+                            raw = zstandard.frame_content_size(header)
+                        if raw is None or raw < 0 or raw > MAX_RAW_BYTES:
+                            raw = MAX_RAW_BYTES
+                    weight = min(WORK_BYTES, max(1, size + raw * 4))
+                except Exception:
+                    weight = WORK_BYTES
+                if pending and budget + weight > WORK_BYTES:
+                    deferred = path
+                    break
+                pending[executor.submit(process, path)] = weight
+                budget += weight
+            if not pending:
+                continue
+            ready, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in ready:
+                del pending[future]
+                result, error, path = future.result()
+                if error is None:
+                    results.append(result)
+                else:
+                    print(f"{path.relative_to(root)}: {error}", file=sys.stderr)
+                    errors += 1
     print(f"Validated {len(results)}/{len(files)} archives, {errors} errors")
     if max_size is not None:
         changed = sum(result.textures > 0 for result in results)

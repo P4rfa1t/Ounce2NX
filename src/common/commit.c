@@ -54,6 +54,7 @@ bool o2n_commit_init(O2nCommit *c, uint64_t base, uint64_t cap, uint32_t shift,
     c->reclaimed = 0;
     c->zrec = 0;
     c->filling = 0;
+    c->cutting = 0;
     return true;
 }
 
@@ -145,6 +146,10 @@ uint32_t o2n_commit_try_range(O2nCommit *c, uint64_t addr, uint64_t size, uint64
     for (uint64_t idx = first; idx <= last; idx++) {
         uint64_t chunk = c->base + (idx << c->shift);
         if (bit_set(c, idx)) {
+            if (o2n_commit_cutting(c, idx)) {
+                *failed = chunk;
+                return O2N_COMMIT_RC_LIMIT;
+            }
             if (o2n_commit_zrec(c, idx)) {
                 uint32_t rc = c->zin(chunk); /* compressed: brought back */
                 if (rc) {
@@ -170,6 +175,11 @@ uint32_t o2n_commit_try_range(O2nCommit *c, uint64_t addr, uint64_t size, uint64
                chunk again after its unmap. Counted as filling before. */
             uint64_t bit = 1ULL << (idx % 64);
             __atomic_add_fetch(&c->filling, 1, __ATOMIC_SEQ_CST);
+            if (o2n_commit_cutting(c, idx)) {
+                __atomic_sub_fetch(&c->filling, 1, __ATOMIC_RELEASE);
+                *failed = chunk;
+                return O2N_COMMIT_RC_LIMIT;
+            }
             __atomic_fetch_and(&c->holes[idx / 64], ~bit, __ATOMIC_ACQ_REL);
             uint32_t rc = c->map(chunk, 1ULL << c->shift);
             if (rc) {
@@ -442,6 +452,37 @@ uint64_t o2n_commit_scan(const O2nCommit *c, uint64_t *cursor, O2nCommitChunkFn 
         }
     }
     return visited;
+}
+
+uint32_t o2n_commit_drop_pages(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommitMapFn unmap)
+{
+    if (!c->holes || !size || size >= (1ULL << c->shift) ||
+        ((addr | size) & (O2N_COMMIT_PAGE - 1)) || addr + size < addr ||
+        !o2n_commit_mapped(c, addr) || !o2n_commit_inside(c, addr + size - 1)) {
+        return 1;
+    }
+    uint64_t idx = (addr - c->base) >> c->shift;
+    if (idx != ((addr + size - 1 - c->base) >> c->shift) || o2n_commit_zrec(c, idx)) {
+        return 1;
+    }
+    /* Serialize cuts, not ordinary fills. The compressor checks this token
+       after claiming zrec. Never roll back a real hole made by another owner. */
+    uint64_t idle = 0;
+    if (!__atomic_compare_exchange_n(&c->cutting, &idle, idx + 1, false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+        return 1;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint32_t rc = 1;
+    if (bit_set(c, idx) && !o2n_commit_zrec(c, idx) &&
+        !__atomic_load_n(&c->filling, __ATOMIC_ACQUIRE)) {
+        rc = unmap(addr, size);
+        if (!rc) {
+            mark_hole(c, idx);
+        }
+    }
+    __atomic_store_n(&c->cutting, 0, __ATOMIC_RELEASE);
+    return rc;
 }
 
 O2nReclaimResult o2n_commit_reclaim(O2nCommit *c, uint64_t addr, uint64_t size,

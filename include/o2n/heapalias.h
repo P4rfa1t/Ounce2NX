@@ -16,7 +16,7 @@
  *
  * With delta 0 (off, or before set-up) map and unmap are the plain physical
  * ones on the address given. Both run on game threads inside the exception
- * entry (through o2n_heap_map_tramp in commit_asm.s): raw SVCs only, no
+ * entry (through map_lazy_chunk in commit_asm.s): raw SVCs only, no
  * locks, no libc.
  */
 
@@ -44,9 +44,7 @@ bool o2n_heap_inside(uint64_t addr, uint64_t size);
    aliases off, svcMapPhysicalMemory(g, size). 0 or the first failing SVC's
    result (out of memory comes from the B map, o2n_commit_rc_waits). */
 uint32_t o2n_heap_map(uint64_t g, uint64_t size);
-/* o2n_heap_map with the chunk's RAM compression word taken
-   (o2n_commit_map_owned): lazy memory's map and the exception entry's
-   (commit_boot.c). */
+/* Claim each compression record while mapping from C or a fault. */
 uint32_t o2n_heap_map_owned(uint64_t g, uint64_t size);
 /* Unmaps [g, g + size): every shown part of G is taken back, then the B
    pages are unmapped. A part with an attribute (IPC-locked, device-shared,

@@ -68,8 +68,63 @@ static void reap(O2nFineQ *q, unsigned now, unsigned age)
     }
 }
 
+static int freshness(void)
+{
+    O2nNvCache c = O2N_NV_CACHE_INIT;
+    bool burst;
+    const int any = O2N_NV_FOR_ANY, tex = O2N_NV_FOR_TEXTURE, svc = O2N_NV_FOR_SERVICE;
+    CHECK(o2n_nv_probe_due(c.sample, 0, 0, any, true, &burst) && !burst);
+    CHECK(o2n_nv_probe_begin(&c));
+    CHECK(!o2n_nv_probe_begin(&c));
+    uint64_t sample = o2n_nv_probe_end(&c, UINT32_MAX - 7, true, 17u << 20);
+    CHECK(!o2n_nv_probe_due(sample, 7, 63, any, true, &burst));
+    CHECK(o2n_nv_probe_due(sample, 8, 0, any, true, &burst) && !burst);
+    CHECK(o2n_nv_probe_due(sample, 0, 64, any, true, &burst) && burst);
+    CHECK(o2n_nv_probe_begin(&c));
+    c.maps = 3; /* Other attempts during a probe count against the new budget. */
+    sample = o2n_nv_probe_end(&c, 20, true, 5u << 20);
+    CHECK(c.maps == 3 && !c.reading);
+    CHECK(!o2n_nv_probe_due(sample, 21, 7, tex, true, &burst));
+    CHECK(o2n_nv_probe_due(sample, 21, 8, tex, true, &burst) && burst);
+    CHECK(!o2n_nv_probe_due(sample, 21, 8, tex, false, &burst));
+    CHECK(o2n_nv_probe_due(sample, 22, 0, any, false, &burst) && !burst);
+    CHECK(o2n_nv_probe_begin(&c));
+    sample = o2n_nv_probe_end(&c, 22, true, O2N_NV_TEX_FLOOR_BYTES - 1);
+    CHECK(o2n_nv_cached_level(sample, tex) == O2N_NV_ROOM_REFUSE);
+    CHECK(o2n_nv_cached_level(sample, any) == O2N_NV_ROOM_LOW);
+    CHECK(!o2n_nv_probe_due(sample, 23, 5000, tex, true, &burst));
+    CHECK(o2n_nv_probe_due(sample, 24, 0, tex, true, &burst));
+    CHECK(o2n_nv_probe_begin(&c));
+    sample = o2n_nv_probe_end(&c, 24, false, 0);
+    CHECK(o2n_nv_cached_bytes(sample) == O2N_NV_TEX_FLOOR_BYTES - 1);
+    CHECK(c.failures == 1 && o2n_nv_cached_level(sample, any) == O2N_NV_ROOM_REFUSE);
+    CHECK(o2n_nv_cached_level(sample, svc) == O2N_NV_ROOM_LOW);
+    CHECK(!o2n_nv_probe_due(sample, 25, 5000, any, true, &burst));
+    CHECK(o2n_nv_probe_due(sample, 26, 0, any, true, &burst));
+    for (int what = any; what <= svc; ++what) {
+        CHECK(o2n_nv_probe_begin(&c));
+        sample = o2n_nv_probe_end(&c, 28, true, (uint32_t)o2n_nv_floor(what) + 1024);
+        CHECK(!o2n_nv_probe_due(sample, 28, 0, what, true, &burst));
+        CHECK(o2n_nv_probe_due(sample, 28, 1, what, true, &burst) && burst);
+    }
+    CHECK(o2n_nv_probe_begin(&c));
+    sample = o2n_nv_probe_end(&c, 29, true, 85u << 10);
+    CHECK(o2n_nv_cached_level(sample, svc) == O2N_NV_ROOM_STOP);
+    CHECK(o2n_nv_probe_begin(&c));
+    sample = o2n_nv_probe_end(&c, 30, false, 0);
+    CHECK(o2n_nv_cached_level(sample, svc) == O2N_NV_ROOM_STOP);
+    CHECK(o2n_nv_probe_begin(&c));
+    sample = o2n_nv_probe_end(&c, 32, true, O2N_NV_LOW_BYTES);
+    CHECK(o2n_nv_cached_level(sample, tex) == O2N_NV_ROOM_OK);
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(!freshness());
+    CHECK(o2n_nv_floor(O2N_NV_FOR_TEXTURE) == 4608u * 1024);
+    CHECK(o2n_nv_floor(O2N_NV_FOR_ANY) == 3072u * 1024);
+    CHECK(o2n_nv_floor(O2N_NV_FOR_SERVICE) == 1024u * 1024);
     /* Levels, for anything (pools, buffers) and for textures; the service's
        own blocks are refused only where the game stops. */
     for (int tex = O2N_NV_FOR_ANY; tex <= O2N_NV_FOR_TEXTURE; tex++) {

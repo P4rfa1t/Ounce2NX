@@ -32,6 +32,206 @@ unsigned o2n_gb_history(uint64_t addr, uint8_t *events, unsigned cap)
     return count;
 }
 
+/* The interval index is sparse. Move only the suffix affected by a map
+   or unmap, without allocating memory or calling libc on a game thread. */
+static bool page_bounds(uint64_t addr, uint64_t size, uint32_t *lo, uint32_t *hi)
+{
+    if (!size || size > UINT64_MAX - addr || ((addr | size) & (O2N_COMMIT_PAGE - 1)) ||
+        (addr + size) / O2N_COMMIT_PAGE > UINT32_MAX) {
+        return false;
+    }
+    *lo = addr / O2N_COMMIT_PAGE;
+    *hi = (addr + size) / O2N_COMMIT_PAGE;
+    return true;
+}
+
+static uint32_t first_overlap(const O2nPhysLife *life, uint32_t page)
+{
+    uint32_t lo = 0, hi = life->count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (life->ranges[mid].end <= page) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+uint32_t o2n_phys_serial(const O2nPhysLife *life, uint64_t addr, uint64_t size)
+{
+    uint32_t lo, hi;
+    if (!life || !page_bounds(addr, size, &lo, &hi)) {
+        return 0;
+    }
+    uint32_t i = first_overlap(life, lo);
+    if (i == life->count) {
+        return 0;
+    }
+    const O2nPhysRange *r = &life->ranges[i];
+    return r->first <= lo && hi <= r->end ? r->serial : 0;
+}
+
+uint32_t o2n_phys_latest(const O2nPhysLife *life, uint64_t addr, uint64_t size)
+{
+    uint32_t at, hi, latest = 0;
+    if (!life || !page_bounds(addr, size, &at, &hi)) {
+        return 0;
+    }
+    for (uint32_t i = first_overlap(life, at); i < life->count; i++) {
+        const O2nPhysRange *r = &life->ranges[i];
+        if (r->first > at) {
+            return 0;
+        }
+        if (latest < r->serial) {
+            latest = r->serial;
+        }
+        if (r->end >= hi) {
+            return latest;
+        }
+        at = r->end;
+    }
+    return 0;
+}
+
+bool o2n_phys_covers(const O2nPhysLife *life, uint32_t epoch, uint64_t addr, uint64_t size)
+{
+    uint32_t latest = o2n_phys_latest(life, addr, size);
+    return latest && latest <= epoch;
+}
+
+static void open_ranges(O2nPhysLife *life, uint32_t at, uint32_t n)
+{
+    for (uint32_t i = life->count; i > at; i--) {
+        life->ranges[i - 1 + n] = life->ranges[i - 1];
+    }
+    life->count += n;
+    if (life->count > life->peak) {
+        life->peak = life->count;
+    }
+}
+
+void o2n_phys_mapped(O2nPhysLife *life, uint64_t addr, uint64_t size, uint64_t added)
+{
+    if (!life || !added) {
+        return;
+    }
+    uint32_t lo, hi;
+    if (!page_bounds(addr, size, &lo, &hi) || life->serial == UINT32_MAX) {
+        life->missed++;
+        return;
+    }
+    uint32_t first = first_overlap(life, lo), end = first, at = lo, gaps = 0, pages = 0;
+    O2nPhysRange *r = life->ranges;
+    while (end < life->count && r[end].first < hi) {
+        if (at < r[end].first) {
+            pages += r[end].first - at;
+            gaps++;
+        }
+        at = r[end++].end;
+    }
+    if (at < hi) {
+        pages += hi - at;
+        gaps++;
+    }
+    if ((uint64_t)pages * O2N_COMMIT_PAGE != added) {
+        life->missed++;
+        return;
+    }
+    uint32_t serial = life->serial + 1;
+    /* Tens of thousands of small adjacent maps are common. At saturation
+       coarsen contiguous intervals within 4 MiB, never across holes. Give
+       every merged span the newest serial of its constituents. Stamping
+       it with the incoming map's epoch would invalidate unrelated live
+       GPU pools. A replacement page still advances the span's maximum.
+       Partial unmaps still split at the exact requested page boundaries. */
+    if (gaps > O2N_PHYS_RANGES - life->count) {
+        uint32_t out = 0;
+        for (uint32_t i = 0; i < life->count; i++) {
+            O2nPhysRange cur = r[i];
+            if (out && r[out - 1].end == cur.first && cur.end - r[out - 1].first <= 1024) {
+                O2nPhysRange *prev = &r[out - 1];
+                prev->end = cur.end;
+                prev->root = 0;
+                if (prev->serial < cur.serial) {
+                    prev->serial = cur.serial;
+                }
+                life->grouped++;
+            } else {
+                r[out++] = cur;
+            }
+        }
+        if (out != life->count) {
+            life->count = out;
+        }
+        if (gaps > O2N_PHYS_RANGES - out) {
+            life->missed++;
+            return;
+        }
+        first = first_overlap(life, lo);
+        end = first;
+        while (end < out && r[end].first < hi) {
+            end++;
+        }
+    }
+    life->pages += pages;
+    open_ranges(life, end, gaps);
+    uint32_t dst = end + gaps;
+    at = hi;
+    while (end > first) {
+        O2nPhysRange old = r[--end];
+        if (old.end < at) {
+            r[--dst] = (O2nPhysRange){old.end, at, lo, serial};
+        }
+        r[--dst] = old;
+        at = old.first;
+    }
+    if (lo < at) {
+        r[--dst] = (O2nPhysRange){lo, at, lo, serial};
+    }
+    __atomic_store_n(&life->serial, serial, __ATOMIC_RELEASE);
+}
+
+void o2n_phys_unmapped(O2nPhysLife *life, uint64_t addr, uint64_t size)
+{
+    uint32_t lo, hi;
+    if (!life || !page_bounds(addr, size, &lo, &hi)) {
+        return;
+    }
+    uint32_t i = first_overlap(life, lo), dst = i;
+    O2nPhysRange *r = life->ranges;
+    while (i < life->count && r[i].first < hi) {
+        O2nPhysRange old = r[i++];
+        life->pages -= old.end - old.first;
+        if (old.first < lo) {
+            r[dst++] = (O2nPhysRange){old.first, lo, old.root, old.serial};
+            life->pages += lo - old.first;
+        }
+        if (old.end > hi) {
+            if (dst == i) {
+                /* A middle cut needs a spare entry. Never leave the hole
+                   covered, even when the right survivor cannot be indexed. */
+                if (life->count == O2N_PHYS_RANGES) {
+                    life->missed++;
+                    return;
+                }
+                open_ranges(life, i, 1);
+                i++;
+            }
+            r[dst++] = (O2nPhysRange){hi, old.end, old.root, old.serial};
+            life->pages += old.end - hi;
+            break;
+        }
+    }
+    if (dst < i) {
+        while (i < life->count) {
+            r[dst++] = r[i++];
+        }
+        life->count = dst;
+    }
+}
+
 size_t o2n_gb_words(uint64_t size)
 {
     return (size_t)(((size >> O2N_GB_SHIFT) + 63) / 64);
@@ -47,6 +247,7 @@ bool o2n_gb_init(O2nGiveback *g, uint64_t base, uint64_t size, uint64_t *bits)
     g->out = g->peak = g->given = g->taken = g->faults = g->reclaimed = 0;
     g->dropped = NULL;
     g->removed = NULL;
+    g->life = NULL;
     g->materialize = NULL;
     g->drop_bytes = g->deferred = 0;
     g->fail_addr = 0;
@@ -777,6 +978,11 @@ O2nGbUnmapResult o2n_gb_phys_unmap(O2nGiveback *g, O2nGbKeep *keep, uint64_t add
         lo = lo < addr ? addr : lo;
         result.removed += o2n_gb_forget(g, lo, hi - lo);
         o2n_gb_keep_forget(keep, g, lo, hi - lo);
+        if (g) {
+            /* Retire only the completed span. An interior can have already
+               succeeded even when a later boundary restore fails. */
+            o2n_phys_unmapped(g->life, pos, hi - pos);
+        }
         if (g && g->removed) {
             g->removed(lo, hi - lo);
         }
@@ -953,6 +1159,23 @@ void o2n_gb_keep_remove(O2nGbKeep *k, const O2nGiveback *g, uint32_t i)
     k->n--;
 }
 
+void o2n_gb_keep_consume(O2nGbKeep *k, const O2nGiveback *g, uint32_t i, uint64_t bytes)
+{
+    if (!k || i >= k->n || !bytes || (bytes & CHUNK_MASK) || bytes > k->e[i].size) {
+        return;
+    }
+    O2nGbKept *e = &k->e[i];
+    if (bytes == e->size) {
+        o2n_gb_keep_remove(k, g, i);
+        return;
+    }
+    keep_bits(k, g, e->addr, bytes, false);
+    e->addr += bytes;
+    e->size -= bytes;
+    e->hash = 0; /* the original whole-run hash no longer applies */
+    k->bytes -= bytes;
+}
+
 void o2n_gb_keep_retire(O2nGbKeep *k, const O2nGiveback *g, uint32_t i)
 {
     map_bits(k->reused, g, k->e[i].addr, k->e[i].size, true);
@@ -963,7 +1186,7 @@ uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t
                      O2nGbHashFn hash)
 {
     uint64_t a, b, kept = 0;
-    if (!k || !hash || !span(g, addr, size, false, &a, &b)) {
+    if (!k || !g || (!hash && !g->life) || !span(g, addr, size, false, &a, &b)) {
         return 0;
     }
     uint64_t lo = g->base + (a << O2N_GB_SHIFT), hi = g->base + (b << O2N_GB_SHIFT);
@@ -981,16 +1204,25 @@ uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t
             i++;
             continue;
         }
-        uint64_t j = i;
-        while (j < b && j - i < most && !occupied(g, j) && !map_bit(k->reused, j)) {
+        uint64_t at = g->base + (i << O2N_GB_SHIFT);
+        uint32_t serial = o2n_phys_serial(g->life, at, O2N_GB_CHUNK);
+        if (g->life && !serial) {
+            i++;
+            continue;
+        }
+        uint64_t j = i + 1;
+        while (j < b && j - i < most && !occupied(g, j) && !map_bit(k->reused, j) &&
+               (!g->life || serial == o2n_phys_serial(g->life, g->base + (j << O2N_GB_SHIFT),
+                                                      O2N_GB_CHUNK))) {
             j++;
         }
         if (k->n == O2N_GB_KEEP_MAX) {
             k->pushed += k->e[0].size;
             o2n_gb_keep_remove(k, g, 0);
         }
-        uint64_t at = g->base + (i << O2N_GB_SHIFT), bytes = (j - i) << O2N_GB_SHIFT;
-        k->e[k->n++] = (O2nGbKept){at, bytes, hash((const void *)(uintptr_t)at, (size_t)bytes)};
+        uint32_t bytes = (uint32_t)((j - i) << O2N_GB_SHIFT);
+        k->e[k->n++] = (O2nGbKept){.addr = at, .size = bytes, .serial = serial,
+                                  .hash = hash ? hash((const void *)(uintptr_t)at, bytes) : 0};
         keep_bits(k, g, at, bytes, true);
         k->bytes += bytes;
         kept += bytes;
@@ -999,11 +1231,48 @@ uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t
     return kept;
 }
 
+O2nGbKeptZero o2n_gb_reclaim_kept_zero(O2nGbKeep *k, O2nGiveback *g, const O2nGbKept *e,
+                                       const O2nReclaimOps *ops)
+{
+    if (!k || !e || !e->size || e->size > O2N_GB_KEEP_RUN ||
+        ((e->addr | e->size) & CHUNK_MASK) || e->size > UINT64_MAX - e->addr) {
+        return (O2nGbKeptZero){0, O2N_RECLAIM_BUSY};
+    }
+    bool valid = o2n_gb_kept_current(g, e, e->addr, e->size) &&
+                 o2n_gb_kept_valid(k, g, e->addr, e->size);
+    O2nReclaimResult result = valid ? o2n_gb_reclaim(g, e->addr, e->size, ops)
+                                    : O2N_RECLAIM_BUSY;
+    if (result != O2N_RECLAIM_BUSY || e->size <= O2N_GB_CHUNK) {
+        return (O2nGbKeptZero){result == O2N_RECLAIM_DONE ? e->size : 0, result};
+    }
+
+    uint64_t bytes = 0;
+    for (uint64_t off = 0; off < e->size; off += O2N_GB_CHUNK) {
+        uint64_t addr = e->addr + off;
+        if (!o2n_gb_kept_current(g, e, addr, O2N_GB_CHUNK) ||
+            !o2n_gb_kept_valid(k, g, addr, O2N_GB_CHUNK)) {
+            continue;
+        }
+        O2nReclaimResult part = o2n_gb_reclaim(g, addr, O2N_GB_CHUNK, ops);
+        if (part == O2N_RECLAIM_DONE) {
+            bytes += O2N_GB_CHUNK;
+            keep_bits(k, g, addr, O2N_GB_CHUNK, false);
+        } else if (part == O2N_RECLAIM_RESTORE_FAILED) {
+            return (O2nGbKeptZero){bytes, part};
+        } else if (part == O2N_RECLAIM_FAILED ||
+                   (part == O2N_RECLAIM_NOT_ZERO && result == O2N_RECLAIM_BUSY)) {
+            result = part;
+        }
+    }
+    return (O2nGbKeptZero){bytes, bytes == e->size ? O2N_RECLAIM_DONE : result};
+}
+
 O2nReclaimResult o2n_gb_reclaim_kept(O2nGbKeep *k, O2nGiveback *g, const O2nGbKept *e,
                                      const O2nReclaimOps *ops, O2nGbHashFn hash)
 {
     uint64_t a, b;
-    if (!ops || !hash || !e || !e->size || ((e->addr | e->size) & (O2N_GB_CHUNK - 1)) ||
+    if (!ops || !hash || !e || !e->hash || !e->size || ((e->addr | e->size) & (O2N_GB_CHUNK - 1)) ||
+        !o2n_gb_kept_current(g, e, e->addr, e->size) ||
         !span(g, e->addr, e->size, false, &a, &b) || ((b - a) << O2N_GB_SHIFT) != e->size) {
         return O2N_RECLAIM_BUSY;
     }

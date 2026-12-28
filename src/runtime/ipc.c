@@ -1,3 +1,4 @@
+#include "ledger_sources.h"
 #include "o2n/ipc.h"
 #include "freeze_capture.h"
 #include "o2n/vibration.h"
@@ -1484,6 +1485,12 @@ typedef struct {
 } AudStage;
 
 static AudStage g_stages[AUD_STAGE_POOLS];
+static uint64_t g_stage_bytes;
+
+uint64_t o2n_ledger_audio(void)
+{
+    return __atomic_load_n(&g_stage_bytes, __ATOMIC_RELAXED);
+}
 /* Protected by g_stage_lock; a refused request never reaches the service. */
 static struct {
     bool active;
@@ -1546,10 +1553,24 @@ static void stage_release(AudStage *s, const char *event)
     stage_report(s, event);
     if (s->data) {
         g_stage_free(s->data);
+        __atomic_sub_fetch(&g_stage_bytes, s->cap, __ATOMIC_RELAXED);
     }
     o2n_memset(s, 0, sizeof(*s));
     if (!stage_any_active()) {
         __atomic_store_n(&g_stage_owner, 0, __ATOMIC_RELEASE);
+    }
+}
+
+static void stage_closed_locked(void)
+{
+    uint32_t handle = __atomic_exchange_n(&g_stage_closed, 0, __ATOMIC_ACQ_REL);
+    if (!handle) {
+        return;
+    }
+    for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
+        if (g_stages[k].handle == handle) {
+            stage_release(&g_stages[k], "close");
+        }
     }
 }
 
@@ -1559,12 +1580,7 @@ static void stage_closed_cleanup(void)
         !o2n_spin_trylock(&g_stage_lock)) {
         return;
     }
-    uint32_t handle = __atomic_exchange_n(&g_stage_closed, 0, __ATOMIC_ACQ_REL);
-    for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
-        if (handle && g_stages[k].handle == handle) {
-            stage_release(&g_stages[k], "close");
-        }
-    }
+    stage_closed_locked();
     o2n_spin_unlock(&g_stage_lock);
 }
 
@@ -1757,7 +1773,7 @@ static void stage_voices(uint8_t *in, uint64_t start, uint32_t total, bool ok[AU
     bool layout = (rev & AUD_REV_MASK) == AUD_REV_S1 && (rev >> 24) >= '1' &&
                   (rev >> 24) <= '@' && !(bytes % stride) &&
                   bytes / stride <= AUD_TRACKED_VOICES && start + bytes <= total &&
-                  !o2n_rd32(in + 36);
+                  o2n_rd32(in + 36) <= total - (start + bytes);
     for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
         AudStage *s = &g_stages[k];
         ok[k] = s->handle && s->spare == UINT32_MAX;
@@ -1768,7 +1784,9 @@ static void stage_voices(uint8_t *in, uint64_t start, uint32_t total, bool ok[AU
     if (!layout) {
         return;
     }
-    /* Inspect writable tail fields once, checking each active pool. */
+    /* Splitters describe routing between mixes. A nonempty splitter section
+       does not by itself require guest DMA. Keep the conservative address
+       scan over the entire post-voice tail, including splitters and effects. */
     for (uint64_t at = start + bytes; at + 8 <= total; at += 4) {
         uint64_t addr = o2n_rd64(in + at);
         for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
@@ -1843,16 +1861,6 @@ static void stage_voices(uint8_t *in, uint64_t start, uint32_t total, bool ok[AU
         }
     }
 }
-static bool stage_spare(uint8_t *pool, uint32_t slot)
-{
-    for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
-        if (g_stages[k].handle && (g_stages[k].index == slot || g_stages[k].spare == slot)) {
-            return false;
-        }
-    }
-    uint32_t state = o2n_rd32(pool + 16);
-    return !o2n_rd64(pool) && !o2n_rd64(pool + 8) && (state <= 1 || state == AUD_POOL_DETACHED);
-}
 
 static bool stage_slot_tracked(uint32_t slot)
 {
@@ -1862,6 +1870,13 @@ static bool stage_slot_tracked(uint32_t slot)
         }
     }
     return false;
+}
+
+static bool stage_spare(uint8_t *pool, uint32_t slot)
+{
+    uint32_t state = o2n_rd32(pool + 16);
+    return !o2n_rd64(pool) && !o2n_rd64(pool + 8) && (state <= 1 || state == AUD_POOL_DETACHED) &&
+           !stage_slot_tracked(slot);
 }
 
 static void stage_attach_new(O2nIpcCall *c, uint8_t *pools, uint32_t count)
@@ -1890,6 +1905,22 @@ static void stage_attach_new(O2nIpcCall *c, uint8_t *pools, uint32_t count)
         if (!free_slot) {
             break;
         }
+        /* Register before the first allocation so a concurrent close cannot
+           miss its owner. Session-table contention only disables staging of
+           a new pool; the ordinary attachment can still be backed and sent. */
+        if (!__atomic_load_n(&g_stage_owner, __ATOMIC_ACQUIRE)) {
+            if (!o2n_spin_trylock(&g_lock)) {
+                break;
+            }
+            bool live = c->handle && find_locked(c->handle);
+            if (live) {
+                __atomic_store_n(&g_stage_owner, c->handle, __ATOMIC_RELEASE);
+            }
+            o2n_spin_unlock(&g_lock);
+            if (!live) {
+                break;
+            }
+        }
         /* The DSP only sees the compact staging buffer unless direct
            fallback triggers, so keep the guest source unpinned in ZRAM. */
         free_slot->data = g_stage_alloc(cap);
@@ -1898,7 +1929,7 @@ static void stage_attach_new(O2nIpcCall *c, uint8_t *pools, uint32_t count)
         }
         free_slot->handle = c->handle;
         free_slot->cap = cap;
-        __atomic_store_n(&g_stage_owner, c->handle, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&g_stage_bytes, cap, __ATOMIC_RELAXED);
         free_slot->base = base;
         free_slot->size = len;
         free_slot->index = i;
@@ -2076,42 +2107,22 @@ static void stage_begin(O2nIpcCall *c)
     if (!g_stage_alloc || !g_stage_free) {
         return;
     }
-    /* One renderer's staged pools. Other renderers keep normal pool backing.
-       Do not wait for another IPC or let a concurrent request bypass fixup. */
+    /* One renderer's staged pools. Other renderers keep normal backing.
+       A lock holder may still be selecting its first owner, so an unknown
+       owner under contention cannot safely bypass its address fixups. */
     uint32_t owner = __atomic_load_n(&g_stage_owner, __ATOMIC_ACQUIRE);
     if (owner && owner != c->handle) {
         return;
     }
     if (!o2n_spin_trylock(&g_stage_lock)) {
-        c->aud_refused = true;
+        uint32_t current = __atomic_load_n(&g_stage_owner, __ATOMIC_ACQUIRE);
+        c->aud_refused = !current || current == c->handle;
         return;
+    }
+    if (__atomic_load_n(&g_stage_closed, __ATOMIC_ACQUIRE)) {
+        stage_closed_locked();
     }
     owner = __atomic_load_n(&g_stage_owner, __ATOMIC_ACQUIRE);
-    if (__atomic_load_n(&g_stage_closed, __ATOMIC_ACQUIRE)) {
-        c->aud_refused = true;
-        o2n_spin_unlock(&g_stage_lock);
-        stage_closed_cleanup();
-        return;
-    }
-    /* Register before allocation so a close racing the first attachment
-       cannot miss its owner. A close already processed removed the session. */
-    if (!owner) {
-        if (!o2n_spin_trylock(&g_lock)) {
-            c->aud_refused = true;
-            o2n_spin_unlock(&g_stage_lock);
-            return;
-        }
-        bool live = c->handle && find_locked(c->handle);
-        if (live) {
-            __atomic_store_n(&g_stage_owner, c->handle, __ATOMIC_RELEASE);
-        }
-        o2n_spin_unlock(&g_lock);
-        if (!live) {
-            c->aud_refused = true;
-            o2n_spin_unlock(&g_stage_lock);
-            return;
-        }
-    }
     if (!owner || owner == c->handle) {
         c->aud_refused = !stage_prepare(c);
         if (c->aud_refused) {
@@ -2173,6 +2184,7 @@ static void stage_end(O2nIpcCall *c, bool success)
                     }
                     if (s->data) {
                         g_stage_free(s->data);
+                        __atomic_sub_fetch(&g_stage_bytes, s->cap, __ATOMIC_RELAXED);
                         s->data = NULL;
                         s->count = 0;
                         stage_report(s, "compact freed");
@@ -2228,17 +2240,6 @@ static void stage_end(O2nIpcCall *c, bool success)
     stage_closed_cleanup();
 }
 
-static bool stage_owns_base(uint64_t base)
-{
-    for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
-        const AudStage *s = &g_stages[k];
-        if (s->handle && ((s->data && base == (uintptr_t)s->data) || base == s->base)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static void aud_pools(const AudUpdate *u, uint64_t addr, uint64_t size)
 {
     if (!g_commit || !g_readable || !g_readable(addr, AUD_UPDATE_HEADER)) {
@@ -2255,14 +2256,14 @@ static void aud_pools(const AudUpdate *u, uint64_t addr, uint64_t size)
         if (o2n_rd32(p + off + 16) != AUD_POOL_REQUEST_ATTACH || !len || base + len < base) {
             continue;
         }
-        if (u->c->aud_stage && stage_owns_base(base)) {
+        uint32_t index = (uint32_t)((off - at) / AUD_POOL_BYTES);
+        if (u->c->aud_stage && stage_slot_tracked(index)) {
             continue;
         }
         uint64_t before = g_uncommitted ? g_uncommitted(base, len) : 0;
         uint32_t rc = g_commit(base, len);
         uint64_t after = g_uncommitted ? g_uncommitted(base, len) : 0;
         uint64_t backed = before > after ? before - after : 0;
-        uint32_t index = (uint32_t)((off - at) / AUD_POOL_BYTES);
         O2N_INFO("audio DSP: h%x pool %u attach request 0x%llx+0x%llx, newly backed 0x%llx "
                  "(unbacked 0x%llx -> 0x%llx), commit 0x%x",
                  u->c->handle, index, (unsigned long long)base, (unsigned long long)len,
@@ -2591,6 +2592,7 @@ static void aud_finish(const O2nIpcCall *c)
                 last_direct = direct;
             }
             o2n_spin_unlock(&g_stage_lock);
+            stage_closed_cleanup();
         }
         aud_track_voices(r, in + voices, out + voices_out, voice_count, stride);
     }

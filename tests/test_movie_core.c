@@ -59,8 +59,66 @@ static void retry_input(void)
            (d.c.pend[0].flags & O2N_MV_FLAG_EOS));
 }
 
+static void output_oom(void)
+{
+    O2nMvCore c;
+    const uint32_t need = 3u << 20;
+    uint32_t cap[O2N_MV_NOUT] = {0};
+    uint32_t what, flags;
+    int32_t slot, idx, left;
+    int64_t pts;
+    bool next;
+    O2nMvPacket pk;
+
+    o2n_mv_init(&c, 1024, 5);
+    o2n_mv_start(&c);
+    /* Two backed outputs, one client-held and one queued. Reserve an
+       unbacked slot, simulating a third buffer allocation failure. */
+    cap[1] = cap[2] = need;
+    c.out[1].used = c.out[1].cli = 1;
+    c.held = 1;
+    c.out[2].used = c.out[2].pic = 1;
+    c.outq[c.noutq++] = 2;
+    assert(!o2n_mv_send(&c, 0, 0, 10, 123, 0, &what));
+    assert(o2n_mv_take(&c, &pk, &slot) && slot == 0);
+    assert(!o2n_mv_reuse_output(&c, cap, need, &slot));
+    assert(c.decode_mask == ((1u << 1) | (1u << 2)));
+    assert(slot == 0 && c.out[0].used && c.out[1].cli && c.out[2].pic);
+    /* Queued pictures are never donors, even though the client has not
+       acquired them. A release makes a donor available. */
+    assert(o2n_mv_release(&c, 1));
+    assert(o2n_mv_reuse_output(&c, cap, need, &slot) && slot == 1);
+    assert(!c.out[0].used && c.out[1].used);
+    assert(c.out[2].used && c.outq[0] == 2);
+    assert(c.ninfree == 3);
+    o2n_mv_done(&c, &pk, slot, true);
+    assert(c.ninfree == 4 && c.noutq == 2);
+    assert(!o2n_mv_send(&c, 0, 0, 10, 456, 0, &what));
+    assert(!o2n_mv_take(&c, &pk, &slot)); /* no empty, unbacked slot chosen */
+    assert(!o2n_mv_acquire_output(&c, &idx, &pts, &flags, &left, &next));
+    assert(idx == 2 && o2n_mv_release(&c, idx));
+    assert(o2n_mv_take(&c, &pk, &slot) && slot == 2 && pk.pts == 456);
+
+    /* The client may acquire/release any original index, and a reset
+       permits growth again for the next stream. */
+    assert(c.nout == 5);
+    o2n_mv_reset(&c, 0, true);
+    assert(c.decode_mask == 31 && c.ninfree == 4 && !c.noutq);
+    assert(!o2n_mv_send(&c, 0, 0, 10, 789, 0, &what));
+    assert(o2n_mv_take(&c, &pk, &slot) && slot == 0);
+    assert(!o2n_mv_reuse_output(&c, cap, need + 1, &slot));
+    assert(c.decode_mask == 31);
+    /* One backed slot may be held until the next picture is delivered. */
+    cap[1] = need;
+    cap[2] = 0;
+    c.out[1].used = c.out[1].cli = c.out[1].rnd = 1;
+    assert(!o2n_mv_reuse_output(&c, cap, need, &slot));
+    assert(c.decode_mask == 31 && c.out[1].used && c.out[slot].used);
+}
+
 int main(void)
 {
+    output_oom();
     retry_input();
     assert(O2N_MV_NIN == 4 && MV_INCAP == 4u << 20);
     assert(MV_INCAP_H264 == 1u << 20);

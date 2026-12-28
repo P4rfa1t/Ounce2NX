@@ -2,9 +2,11 @@
    Pass a temporary game.ini path as the sole argument. */
 #include "o2n/cardwhen.h"
 #include "o2n/config.h"
-#include "o2n/zram.h"
+#include "o2n/zram_pool.h"
+#include "o2n/ztail.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define MIB (1ull << 20)
@@ -16,7 +18,8 @@ static O2nCardLink links[4];
 static O2nZramPage pages[4];
 static O2nGiveback g;
 static uint64_t bits;
-static uint8_t heap[5 * C], arena[2 * O2N_ZRAM_SLAB], original[C];
+static uint8_t heap[(O2N_CARD_BATCH + O2N_CARD_RAW_EXTRA + 1) * C];
+static uint8_t arena[2 * O2N_ZRAM_SLAB], original[C];
 static uint8_t disk[MIB];
 
 static void parse(const char *path, const char *keys, unsigned bad)
@@ -29,7 +32,10 @@ static void parse(const char *path, const char *keys, unsigned bad)
 static void config(const char *path)
 {
     parse(path, "", 0);
-    assert(!game.memory_pack_card_mib);
+    assert(!game.memory_pack_card_mib && !game.memory_pack_card_heap);
+    parse(path, "memory_pack_card_heap = on\n", 0);
+    assert(game.memory_pack_card_heap);
+    parse(path, "memory_pack_card_heap = invalid\n", 2);
     assert(game.memory_pack_card_piece_kib == 128 && game.shader_code_ahead == 2 &&
            game.shader_code_small && !game.queue_scratch_kib);
     assert(game.log_write_ms == 1000 && game.log_sync_ms == 2000);
@@ -45,6 +51,8 @@ static void config(const char *path)
     assert(game.mem_bad_line == 2 && game.log_bad_line == 3);
     parse(path, "memory_pack_card_mib = 1024\n", 0);
     assert(game.memory_pack_card_mib == 1024 && game.memory_pack_card_below == 128);
+    parse(path, "memory_pack_card_mib = 768\n", 0);
+    assert(game.memory_pack_card_mib == 768);
     uint64_t below = game.memory_pack_card_below * MIB;
     assert(!o2n_card_when(129 * MIB, below, false));
     assert(!o2n_card_when(below, below, false));
@@ -70,7 +78,7 @@ static uint32_t clear(uint64_t a, uint64_t n)
 
 static bool plain(uint64_t a, uint64_t n)
 {
-    return a >= z.base && a < z.base + 4 * C && n == C;
+    return a >= z.base && a - z.base < z.count * C && n == C;
 }
 
 static uint32_t protect(uint64_t a, uint64_t n, bool writable)
@@ -227,6 +235,418 @@ static uint64_t reset_log_pool(void)
     return a;
 }
 
+static void finalized_pool(void)
+{
+    static O2nGbKeep keep;
+    static const O2nReclaimOps ops = {plain, protect, clear, zero};
+    uint64_t a = reset_log_pool(), noted = 0, reused = 0;
+    keep.bits = &noted;
+    keep.reused = &reused;
+    memcpy((void *)(uintptr_t)a, original, C);
+    o2n_zram_track(&z, a, C);
+    assert(o2n_gb_keep(&keep, &g, a, C, o2n_gb_hash) == C);
+    o2n_zram_pin_pool(&z, a, C);
+    o2n_zram_pin(&z, a, C);
+    o2n_zram_pin_pool(&z, a, C);
+    assert(o2n_zram_device_pinned(&z, a, C));
+    assert(!o2n_zram_retire_pool_pin(&z, a) && o2n_zram_pinned(&z, a));
+    o2n_zram_pin(&z, a + 2 * C, 1);
+    assert(o2n_zram_device_pinned(&z, a + 2 * C - 1, 2));
+    assert(!o2n_zram_device_pinned(&z, a + C, C));
+    assert(o2n_zram_save_kept(&z, &g, &keep, a, 20, &ops) == O2N_RECLAIM_BUSY);
+    o2n_zram_remove(&z, a, C);
+    o2n_zram_track(&z, a, C);
+    o2n_zram_pin_pool(&z, a, C);
+    assert(!o2n_zram_device_pinned(&z, a, C));
+    z.publishing_pools = 1;
+    assert(o2n_zram_save_kept(&z, &g, &keep, a, 20, &ops) == O2N_RECLAIM_BUSY);
+    z.publishing_pools = 0;
+    reused = 1;
+    assert(o2n_zram_save_kept(&z, &g, &keep, a, 20, &ops) == O2N_RECLAIM_BUSY);
+    reused = 0;
+    noted = 0;
+    assert(o2n_zram_save_kept(&z, &g, &keep, a, 20, &ops) == O2N_RECLAIM_BUSY);
+    noted = 1;
+    assert(o2n_zram_pinned(&z, a));
+    assert(o2n_zram_save_kept(&z, &g, &keep, a, 20, &ops) == O2N_RECLAIM_DONE);
+    assert(o2n_zram_out(&z, a) && !o2n_gb_is_lost(&keep, &g, a));
+    o2n_gb_keep_remove(&keep, &g, 0);
+    assert(!o2n_zram_back(&z, &g, a, C, back));
+    assert(!memcmp((void *)(uintptr_t)a, original, C));
+}
+
+static uint64_t release_heap(uint32_t rec)
+{
+    assert(rec == 1);
+    return 4096;
+}
+
+static void heap_spill(void)
+{
+    reset_log_pool();
+    uint32_t record = 1;
+    uint64_t was = 0, tag = 0;
+    uint8_t age = 0, store[4096] = {3, 0, 1, 2, 3};
+    O2nHeapCard *h = &card.heap;
+    h->records = &record;
+    h->was = &was;
+    h->pool_tags = &tag;
+    h->age = &age;
+    h->pages = h->count = 1;
+    h->store = (uintptr_t)store;
+    h->release = release_heap;
+    assert(!o2n_heap_card_begin(&card, 1) && age == 1);
+    assert(!o2n_heap_card_begin(&card, 15));
+    assert(o2n_heap_card_begin(&card, 16) && record == 1 && card.log.taken == 1);
+    /* The same record and store page can be allocated again during I/O. */
+    o2n_heap_card_retire(&card, record);
+    store[2] = 9;
+    age = 0;
+    assert(!o2n_heap_card_finish(&card, true) && record == 1 && !card.log.taken);
+    was = 1;
+    assert(!o2n_heap_card_begin(&card, 16));
+    for (unsigned i = 1; i <= 4; ++i) {
+        assert(!o2n_heap_card_begin(&card, 16 + i * 15) && age == i);
+    }
+    tag = 1;
+    assert(!o2n_heap_card_begin(&card, 91) && age == 5);
+    tag = 0;
+    assert(o2n_heap_card_begin(&card, 106));
+    assert(!memcmp(card.buffer, store, 5));
+    card.writes[0].crc = o2n_zram_card_crc(card.buffer, 5);
+    assert(o2n_heap_card_finish(&card, true) == 4096 && h->spilled == 1);
+    assert(o2n_heap_card_record(record) && card.card_bytes == 5 && card.log.taken == 1);
+    assert(!o2n_heap_card_fetch(&card, record) && o2n_card_pending(&card));
+    assert(!o2n_heap_card_fetch(&card, record) && !o2n_heap_card_begin(&card, 107));
+    O2nCardRead read;
+    assert(!o2n_card_read_begin(&z, &read, 1));
+    uint32_t id = record - O2N_HEAP_CARD_BASE + 1;
+    o2n_heap_card_read_done(&card, id, false);
+    assert(card.disabled && card.card_io_errors == 1 && !o2n_card_pending(&card) && card.log.taken == 1);
+    assert(!o2n_heap_card_fetch(&card, record) && o2n_card_pending(&card));
+    memcpy(card.input, card.buffer, 5);
+    o2n_heap_card_read_done(&card, id, true);
+    uint32_t seq = card.work_seq;
+    for (unsigned retry = 0; retry < 10; ++retry) {
+        assert(!o2n_card_pending(&card) && !memcmp(o2n_heap_card_fetch(&card, record), store, 5));
+        o2n_heap_card_put(&card, record); /* map refusal: keep verified data */
+    }
+    assert(card.work_seq == seq);
+    o2n_heap_card_clear(&card, record);
+    assert(!o2n_heap_card_fetch(&card, record) && o2n_card_pending(&card));
+    o2n_heap_card_retire(&card, record);
+    record = 0;
+    assert(!o2n_heap_card_begin(&card, 107) && card.log.taken == 1);
+    assert(h->bytes[id - 1] == 5 && card.card_bytes == 5);
+    o2n_heap_card_read_done(&card, id, true);
+    assert(!o2n_card_pending(&card) && !o2n_heap_card_begin(&card, 107) && !card.log.taken && !card.card_bytes);
+    record = 1;
+    card.disabled = false; /* isolated write failure case */
+    assert(!o2n_heap_card_begin(&card, 65530) && h->next_scan == 65545);
+    assert(!o2n_heap_card_begin(&card, 65544));
+    assert(o2n_heap_card_begin(&card, 65545));
+    assert(!o2n_heap_card_finish(&card, false) && card.disabled && record == 1 && !card.log.taken);
+}
+
+static uint64_t release_batch(uint32_t rec)
+{
+    assert(rec >= 1 && rec <= 4);
+    return 4096;
+}
+
+static void heap_batch(void)
+{
+    reset_log_pool();
+    uint32_t records[4] = {1, 2, 3, 4};
+    uint8_t age[4] = {1, 1, 1, 1}, store[4 * 4096] = {0};
+    uint64_t was = 0;
+    O2nHeapCard *h = &card.heap;
+    for (unsigned i = 0; i < 4; i++) {
+        store[i * 4096] = 3;
+        store[i * 4096 + 2] = (uint8_t)(i + 1);
+    }
+    h->records = records;
+    h->was = &was;
+    h->age = age;
+    h->pages = h->count = 4;
+    h->store = (uintptr_t)store;
+    h->release = release_batch;
+    assert(o2n_heap_card_begin(&card, 1) && card.write_count == 4);
+    for (unsigned i = 0; i < 4; i++) {
+        assert(card.writes[i].slot == i && card.buffer[i * card.slot_bytes + 2] == i + 1);
+    }
+    o2n_heap_card_retire(&card, records[1]);
+    assert(o2n_heap_card_finish(&card, true) == 3 * 4096);
+    assert(records[1] == 2 && card.log.taken == 3 && h->spilled == 3 && h->written == 20);
+    assert(o2n_heap_card_record(records[0]) && o2n_heap_card_record(records[2]) &&
+           o2n_heap_card_record(records[3]));
+
+    reset_log_pool();
+    memset(age, 1, sizeof(age));
+    for (unsigned i = 0; i < 4; i++) records[i] = i + 1;
+    h = &card.heap;
+    h->records = records;
+    h->was = &was;
+    h->age = age;
+    h->pages = h->count = 4;
+    h->store = (uintptr_t)store;
+    h->release = release_batch;
+    assert(o2n_heap_card_begin(&card, 1) && card.write_count == 4);
+    assert(!o2n_heap_card_finish(&card, false) && card.disabled && !card.log.taken);
+    for (unsigned i = 0; i < 4; i++) assert(records[i] == i + 1);
+}
+
+static uint64_t release_split(uint32_t rec)
+{
+    assert(rec == o2n_ztail_encode(1, 17, false));
+    return 4096; /* Only the prefix was unmapped. */
+}
+
+static void heap_shared(void)
+{
+    reset_log_pool();
+    uint32_t first = o2n_ztail_encode(0, 16, true), second = o2n_ztail_encode(1, 17, false);
+    uint32_t records[] = {first, second, 2, O2N_ZREC_BUSY, O2N_ZREC_PROBE};
+    uint64_t was = 0, tags[3] = {0, 42, 0};
+    uint8_t age[] = {1, 1, 1, 1, 1}, store[3 * 4096] = {0};
+    uint8_t *tail = store + 8192;
+    tail[0] = 3;
+    tail[2] = 55;
+    store[0] = 7;
+    store[1] = 16;
+    store[4095] = 66;
+    memset(tail + 512, 77, 9);
+    store[4096] = 4;
+    O2nHeapCard *h = &card.heap;
+    h->records = records;
+    h->age = age;
+    h->was = &was;
+    h->pool_tags = tags;
+    h->count = 5;
+    h->pages = 3;
+    h->store = (uintptr_t)store;
+    h->release = release_split;
+    assert(o2n_heap_card_begin(&card, 1) && card.write_count == 2);
+    assert(card.writes[0].bytes == 5 && !memcmp(card.buffer, tail, 5));
+    assert(card.writes[1].bytes == 4105 && !memcmp(card.buffer + C, store, 4096));
+    assert(!memcmp(card.buffer + C + 4096, tail + 512, 9));
+    o2n_heap_card_retire(&card, first);
+    assert(o2n_heap_card_finish(&card, true) == 4096);
+    assert(records[0] == first && o2n_heap_card_record(records[1]) && records[2] == 2);
+    assert(h->saved == 4096 && h->spilled == 1);
+    assert(!o2n_heap_card_begin(&card, 1));
+    assert(o2n_heap_card_begin(&card, 16) && card.write_count == 1);
+    assert(!o2n_heap_card_finish(&card, false) && records[0] == first && tail[2] == 55);
+}
+
+static uint64_t heap_ticks;
+static uint64_t heap_clock(void) { return heap_ticks; }
+
+static void heap_read_queue(void)
+{
+    prepare_queue();
+    card.read_clock = heap_clock;
+    heap_ticks = 100;
+    bool heap_turn = false;
+    O2nCardRead r;
+    const uint32_t base = O2N_HEAP_CARD_BASE + 10;
+    for (unsigned i = 0; i < O2N_HEAP_STAGES; ++i) {
+        card.heap.bytes[10 + i] = 5;
+        assert(!o2n_heap_card_fetch(&card, base + i));
+        assert(o2n_zram_card_request(&z, z.base + i * C));
+    }
+    const uint8_t *held = NULL;
+    for (unsigned i = 0; i < O2N_HEAP_STAGES; ++i) {
+        assert(o2n_card_read_next(&z, &r, 8, &heap_turn) && r.demand && r.id == i + 1);
+        assert(o2n_card_read_finish(&z, &r, true));
+        assert(o2n_card_read_next(&z, &r, 8, &heap_turn) && r.demand && !r.id);
+        assert(r.slot == 10 + i && r.queued_at == 100 && r.bytes == 5);
+        card.input[0] = (uint8_t)(i + 1);
+        o2n_heap_card_read_done(&card, r.slot + 1, true);
+        if (!i) {
+            held = o2n_heap_card_fetch(&card, base);
+            assert(held && held[0] == 1);
+        }
+    }
+    assert(!o2n_heap_card_fetch(&card, base + 4) && !o2n_card_pending(&card));
+    heap_ticks += 384000;
+    card.heap.bytes[14] = 5;
+    assert(!o2n_heap_card_fetch(&card, base + 4));
+    assert(o2n_card_read_next(&z, &r, 8, &heap_turn) && !r.id && r.slot == 14);
+    o2n_heap_card_clear(&card, base + 2);
+    assert(!o2n_heap_card_fetch(&card, base + 2));
+    card.input[0] = 5;
+    o2n_heap_card_read_done(&card, r.slot + 1, true);
+    const uint8_t *latest = o2n_heap_card_fetch(&card, base + 4);
+    assert(latest && latest[0] == 5 && held[0] == 1 && card.heap.read_evictions == 1);
+    assert(o2n_heap_card_pending(&card) == 13);
+    o2n_heap_card_put(&card, base);
+    o2n_heap_card_put(&card, base + 4);
+}
+
+static uint32_t deny_slab(uint64_t a, uint64_t n)
+{
+    return n == O2N_ZRAM_SLAB ? O2N_COMMIT_RC_LIMIT : clear(a, n);
+}
+
+static void expanded_raw_staging(void)
+{
+    enum { SLOTS = O2N_CARD_BATCH + O2N_CARD_RAW_EXTRA };
+    static O2nZramPage burst_pages[SLOTS];
+    size_t bytes = o2n_zram_card_storage_bytes(SLOTS, O2N_CARD_LAYOUT_LOG);
+    O2nZramCardStorage *storage = calloc(1, bytes);
+    assert(storage && bytes > o2n_zram_card_bytes(SLOTS));
+    O2nZramCard *c = &storage->card;
+    uint64_t a = ((uintptr_t)heap + C - 1) & ~(C - 1);
+    z = (O2nZram){.base = a, .arena = (uintptr_t)arena, .pages = burst_pages,
+                  .count = SLOTS, .map = deny_slab, .unmap = clear};
+    bits = 0;
+    assert(o2n_gb_init(&g, a, SLOTS * C, &bits));
+    o2n_zram_card_init_layout(&z, c, storage->links, 512, O2N_CARD_LAYOUT_LOG);
+    assert(o2n_zram_raw_slots(c) == 48 && c->capacity == 8192);
+    for (unsigned i = 0; i < SLOTS; i++) {
+        memset(original, i + 1, C);
+        save(a + i * C);
+        assert(c->raw_pending == i + 1);
+        assert(o2n_zram_raw_flush_due(c) == (i + 1 >= SLOTS / 2));
+        if (i + 1 == SLOTS / 2) {
+            c->demand_count = 1;
+            assert(!o2n_zram_raw_flush_due(c));
+            assert(!o2n_zram_card_begin(&z, 1, true, O2N_CARD_BATCH));
+            c->demand_count = 0;
+            assert(o2n_zram_card_begin(&z, 1, true, O2N_CARD_BATCH));
+            assert(c->write_count == O2N_CARD_BATCH);
+        }
+    }
+    /* The first write is still in flight. All 48 source copies are live. */
+    assert(!z.store_failures && c->fallback_chunks == SLOTS && c->raw_pending == SLOTS);
+    uint64_t last = a + (SLOTS - 1) * C;
+    assert(!o2n_zram_back(&z, &g, last, C, back));
+    assert(!memcmp((void *)(uintptr_t)last, original, C) && c->raw_pending == SLOTS - 1);
+    /* Restore and replace the first page while its old write is in flight.
+       The writer owns a snapshot. Its completion must not publish over
+       the new payload, even though the address and size match. */
+    assert(!o2n_zram_back(&z, &g, a, C, back));
+    memset(original, 1, C);
+    assert(!memcmp((void *)(uintptr_t)a, original, C));
+    memset(original, 0xa5, C);
+    save_at(a, 40); /* Past the refault cooldown. */
+    assert(!c->writes[0].id && c->raw_pending == SLOTS - 1);
+    for (unsigned batch = 0; batch < 3; batch++) {
+        for (unsigned i = 0; i < c->write_count; i++) {
+            const uint8_t *staged = c->buffer + i * C;
+            unsigned id = batch * O2N_CARD_BATCH + i;
+            if (!batch) {
+                id = i ? i + 1 : 0;
+            } else if (batch == 1 && !i) {
+                id = 1;
+            }
+            assert(c->writes[i].id == id);
+            memset(original, id == 1 ? 0xa5 : id ? (int)id : 1, C);
+            assert(c->writes[i].bytes == C && !memcmp(staged, original, C));
+            c->writes[i].crc = o2n_zram_card_crc(staged, C);
+        }
+        o2n_zram_card_finish(&z, true);
+        if (batch < 2) {
+            assert(o2n_zram_card_begin(&z, 1, true, O2N_CARD_BATCH));
+        }
+    }
+    assert(!c->raw_pending && c->raw_spilled == SLOTS - 1);
+    assert(c->log.taken == SLOTS - 1 && !o2n_zram_raw_flush_due(c));
+    z.card = NULL;
+    free(storage);
+}
+
+static void slab_fallback_staging(void)
+{
+    static const O2nReclaimOps ops = {plain, protect, clear, zero};
+    uint64_t a = reset_log_pool(), b = a + C;
+    o2n_zram_card_init(&z, &card, links, 512);
+    assert(card.capacity == 8192 && !card.raw_pressure);
+    memset(original, 0x5a, C);
+    memcpy((void *)(uintptr_t)a, original, C);
+    memcpy((void *)(uintptr_t)b, original, C);
+    o2n_zram_track(&z, a, 2 * C);
+    z.map = deny_slab;
+
+    /* The ordinary raw batch is nearly full while disk has room. */
+    for (unsigned i = 0; i < O2N_CARD_BATCH - 1; i++) {
+        card.raw_id[i] = 4;
+    }
+    card.raw_pending = O2N_CARD_BATCH - 1;
+    assert(o2n_zram_save(&z, &g, a, 1, &ops) == O2N_RECLAIM_DONE);
+    assert(card.raw_pending == O2N_CARD_BATCH && card.fallback_chunks == 1);
+    assert(!z.slabs && !z.store_failures && !card.log.taken);
+    assert(o2n_zram_save(&z, &g, b, 1, &ops) == O2N_RECLAIM_NOT_ZERO);
+    assert(z.store_failures == 1 && !card.fallback_denied && !o2n_gb_is_out(&g, b));
+    assert(!memcmp((void *)(uintptr_t)b, original, C));
+
+    for (unsigned i = 0; i < O2N_CARD_BATCH - 1; i++) {
+        card.raw_id[i] = 0;
+    }
+    card.raw_pending = 1;
+    assert(o2n_zram_card_begin(&z, 2, true, 1));
+    spill();
+    assert(card.log.taken == 1 && !card.raw_pending);
+    assert(o2n_zram_save(&z, &g, b, 2, &ops) == O2N_RECLAIM_DONE);
+    assert(card.fallback_chunks == 2 && card.raw_pending == 1);
+    assert(!o2n_zram_back(&z, &g, b, C, back));
+    assert(!card.raw_pending && !memcmp((void *)(uintptr_t)b, original, C));
+}
+
+static void slab_fallback(void)
+{
+    static const O2nReclaimOps ops = {plain, protect, clear, zero};
+    uint64_t a = reset_log_pool();
+    memset(original, 0x5a, C);
+    memcpy((void *)(uintptr_t)a, original, C);
+    o2n_zram_track(&z, a, C);
+    z.map = deny_slab;
+    card.raw_pressure = true;
+    card.log.taken = card.capacity * 3 / 4;
+    assert(o2n_zram_save(&z, &g, a, 1, &ops) == O2N_RECLAIM_NOT_ZERO);
+    assert(!g.out && !card.raw_pending && !memcmp((void *)(uintptr_t)a, original, C));
+    assert(card.fallback_denied == 1);
+    o2n_card_raw_mode(&card, 0, true, false);
+    assert(!card.raw_emergency);
+    o2n_card_raw_mode(&card, O2N_GB_FAULT_RESERVE + 1, true, true);
+    assert(!card.raw_emergency);
+    o2n_card_raw_mode(&card, O2N_GB_FAULT_RESERVE, true, true);
+    assert(card.raw_emergency);
+    card.demand_count = 1;
+    assert(o2n_zram_save(&z, &g, a, 2, &ops) == O2N_RECLAIM_NOT_ZERO);
+    card.demand_count = 0;
+    card.log.taken = card.capacity * 7 / 8;
+    assert(o2n_zram_save(&z, &g, a, 2, &ops) == O2N_RECLAIM_NOT_ZERO);
+    assert(!card.raw_pending && !g.out && card.fallback_denied == 3);
+    card.log.taken = 0;
+    uint32_t first;
+    assert(o2n_cardlog_take(&card.log, 12, &first) == 12 && first == 0);
+    assert(o2n_zram_save(&z, &g, a, 2, &ops) == O2N_RECLAIM_DONE);
+    assert(card.fallback_chunks == 1 && card.raw_pending == 1 && !z.slabs);
+    assert(card.emergency_chunks == 1);
+    assert(o2n_zram_card_begin(&z, 2, true, 1));
+    o2n_zram_card_finish(&z, false);
+    assert(card.disabled && card.log.taken == 12 && card.raw_pending == 1);
+    assert(!o2n_zram_back(&z, &g, a, C, back));
+    assert(!g.out && !card.raw_pending && !memcmp((void *)(uintptr_t)a, original, C));
+
+    a = reset_log_pool();
+    z.map = deny_slab;
+    o2n_card_raw_mode(&card, 0, true, true);
+    assert(o2n_cardlog_take(&card.log, 13, &first) == 13);
+    save(a);
+    assert(card.emergency_chunks == 1 && o2n_zram_card_begin(&z, 2, true, 1));
+    spill();
+    assert(card.log.taken == 14 && !card.raw_pending);
+    assert(back(a, true) == O2N_COMMIT_RC_LIMIT);
+    O2nCardRead r;
+    assert(o2n_card_read_begin(&z, &r, 0) && r.demand && r.bytes == C);
+    read_finish(&r, false);
+    assert(!o2n_zram_back(&z, &g, a, C, back));
+    assert(!g.out && card.log.taken == 13 && !memcmp((void *)(uintptr_t)a, original, C));
+}
+
 static void raw_round_trip(void)
 {
     static const O2nReclaimOps ops = {plain, protect, clear, zero};
@@ -267,20 +687,22 @@ static void raw_round_trip(void)
     assert(!memcmp((void *)(uintptr_t)a, original, C));
     assert(!card.card_bytes && !card.log.taken && !z.chunks && !g.out);
 
-    /* When raw_pressure is active and only the raw staging batch is full,
-       an incompressible chunk must not be penalized with skips or cooldown. */
+    /* Incompressible pages wait without cooldown when only the reserved
+       fallback entry is left in the raw staging batch. */
     a = reset_log_pool();
     memcpy((void *)(uintptr_t)a, original, C);
     o2n_zram_track(&z, a, C);
     card.raw_pressure = true;
-    for (unsigned i = 0; i < O2N_CARD_BATCH; i++) {
+    for (unsigned i = 0; i < O2N_CARD_BATCH - 1; i++) {
         card.raw_id[i] = 4;
     }
+    card.raw_pending = O2N_CARD_BATCH - 1;
     assert(o2n_zram_save(&z, &g, a, 2, &ops) == O2N_RECLAIM_NOT_ZERO);
     assert(!z.skips && !z.repeats && o2n_zram_eligible(&z, a, 2));
-    for (unsigned i = 0; i < O2N_CARD_BATCH; i++) {
+    for (unsigned i = 0; i < O2N_CARD_BATCH - 1; i++) {
         card.raw_id[i] = 0;
     }
+    card.raw_pending = 0;
     assert(o2n_zram_save(&z, &g, a, 2, &ops) == O2N_RECLAIM_DONE);
     assert(z.chunks == 1 && pages[0].bytes == UINT16_MAX);
 
@@ -394,6 +816,7 @@ static void wrapped_timestamps(void)
 }
 
 #ifdef O2N_TEST_THREADS
+#include "o2n/reclaim_sched.h"
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -401,10 +824,13 @@ static O2nZram *const test_pool = &z;
 #define g_o2n_zram (*test_pool)
 #define R_SUCCEEDED(x) ((x) == 0)
 #define O2N_ERR(...) ((void)0)
+#define O2N_INFO(...) ((void)0)
 typedef uint64_t u64;
 typedef int64_t s64;
+typedef struct { unsigned s; } FsFile;
 enum { FsReadOption_None = 0, O2N_WAIT_PRESSURE = 17 };
-static struct { int file; uint64_t below; bool audit, open; } g_card = {.below = MIB, .open = true};
+static struct { FsFile file; const char *path; uint64_t below; bool audit, open; } g_card =
+    {.path = "/zram-swap.bin", .below = MIB, .open = true};
 static bool g_writer_live = true, g_reader_live = true, g_writer_stop, g_pack_early;
 static uint32_t g_writer_busy, g_card_io;
 static uint64_t g_card_start, g_card_last_ns, g_card_done, g_card_freed;
@@ -419,7 +845,7 @@ static bool card_take_owner(const bool *stop)
     }
     return false;
 }
-static uint64_t test_tick = 1;
+static atomic_uint_fast64_t test_tick = 1;
 static void svcSleepThread(int n)
 {
     test_tick += (uint64_t)n * 12 / 625;
@@ -437,21 +863,22 @@ typedef pthread_mutex_t Mutex;
 static void mutexLock(Mutex *m) { assert(!pthread_mutex_lock(m)); }
 static void mutexUnlock(Mutex *m) { assert(!pthread_mutex_unlock(m)); }
 static uint8_t unflushed[sizeof(disk)];
-static unsigned reads, flushes, writes, last_write_size, fail_write;
+static unsigned reads, flushes, writes, last_write_size, fail_write, written_bytes;
 static bool fail_flush, pause_flush;
 static atomic_int flush_blocked, resume_flush;
-static int fsFileWrite(int *f, s64 pos, const void *buf, unsigned n, int opt)
+static int fsFileWrite(FsFile *f, s64 pos, const void *buf, unsigned n, int opt)
 {
-    assert(f && pos >= 0 && (uint64_t)pos + n <= sizeof(disk) && !opt && !atomic_load(&owner));
+    assert(f == &g_card.file && pos >= 0 && (uint64_t)pos + n <= sizeof(disk) && !opt && !atomic_load(&owner));
     atomic_store(&blocked, 1);
     while (!atomic_load(&resume_io)) sched_yield();
     memcpy((uint8_t *)unflushed + pos, buf, n);
+    written_bytes += n;
     last_write_size = n;
     return ++writes == fail_write;
 }
-static int fsFileFlush(int *f)
+static int fsFileFlush(FsFile *f)
 {
-    assert(f && !atomic_load(&owner));
+    assert(f == &g_card.file && !atomic_load(&owner));
     flushes++;
     if (pause_flush) {
         atomic_store(&flush_blocked, 1);
@@ -461,9 +888,9 @@ static int fsFileFlush(int *f)
     memcpy(disk, unflushed, sizeof(disk));
     return 0;
 }
-static int fsFileRead(int *f, s64 pos, void *buf, unsigned n, int opt, u64 *got)
+static int fsFileRead(FsFile *f, s64 pos, void *buf, unsigned n, int opt, u64 *got)
 {
-    assert(f && pos >= 0 && (uint64_t)pos + n <= sizeof(disk) && !opt);
+    assert(f == &g_card.file && pos >= 0 && (uint64_t)pos + n <= sizeof(disk) && !opt);
     reads++;
     memcpy(buf, (uint8_t *)disk + pos, n);
     *got = n;
@@ -476,27 +903,51 @@ static bool g_card_urgent;
 static struct { uint32_t oom_want; } test_commit;
 #define g_o2n_commit test_commit
 #include "../src/runtime/card_writer.inc"
+static bool writer_tick(bool oom, uint64_t left, bool fast, bool map_pressure)
+{
+    O2nReclaimSched sched = {0};
+    O2nReclaimTier tier = o2n_reclaim_sched_tier(left, false, map_pressure, oom);
+    unsigned ready = O2N_SCHED_BIT(card.heap.restore_rescue ? O2N_SCHED_RESCUE : O2N_SCHED_SPILL);
+    O2nReclaimPlan plan = o2n_reclaim_sched_plan(&sched, tier, ready, UINT32_MAX);
+    return card_tick(oom, left, fast, map_pressure, &plan);
+}
 static void *write_thread(void *p) { (void)p; card_write_loop(); return NULL; }
+
+typedef struct {
+    uint32_t bytes, crc;
+    atomic_bool done;
+} TestDemand;
+
+static void *read_thread(void *p)
+{
+    TestDemand *demand = p;
+    assert(card_read_slot(&card, 0, card.input, demand->bytes, demand->crc));
+    __atomic_store_n(&card.demand_count, 0, __ATOMIC_RELEASE);
+    atomic_store(&demand->done, true);
+    return NULL;
+}
+
 static void slow_io(void)
 {
     pthread_t thread;
     assert(!pthread_mutex_init(&g_card_file_lock, NULL));
     g_card.open = false;
     assert(!card_read_slot(&card, 0, card.input, 1, 0));
-    assert(!card_write_pieces(&card, 0, card.input, 1));
+    uint64_t paused = 0;
+    assert(!card_write_pieces(&card, 0, card.input, 1, &paused));
     g_card.open = true;
     assert(!card_read_slot(NULL, 0, card.input, 1, 0));
     assert(!card_read_slot(&card, 0, NULL, 1, 0));
-    assert(!card_write_pieces(&card, 0, NULL, 1));
-    assert(!card_tick(true, 64 * MIB, false, false) && g_writer_busy && g_card_urgent);
+    assert(!card_write_pieces(&card, 0, NULL, 1, &paused));
+    assert(!writer_tick(true, 64 * MIB, false, false) && g_writer_busy && g_card_urgent);
     assert(!pthread_create(&thread, NULL, write_thread, NULL));
     while (!atomic_load(&blocked)) sched_yield();
-    assert(!card_tick(false, 32 * MIB, false, false) && !g_card_urgent);
-    assert(!card_tick(false, 32 * MIB, true, false) && g_card_urgent);
-    for (int i = 0; i < 10000; i++) assert(!card_tick(true, 0, false, false));
+    assert(!writer_tick(false, 32 * MIB, false, false) && !g_card_urgent);
+    assert(!writer_tick(false, 32 * MIB, true, false) && g_card_urgent);
+    for (int i = 0; i < 10000; i++) assert(!writer_tick(true, 0, false, false));
     assert(z.payload && !card.spilled_chunks && card.free_slot == 1);
     __atomic_store_n(&card.demand_count, 1, __ATOMIC_RELEASE);
-    assert(card_tick(true, 0, false, false));
+    assert(writer_tick(true, 0, false, false));
     __atomic_store_n(&card.demand_count, 0, __ATOMIC_RELEASE);
     atomic_store(&resume_io, 1);
     while (__atomic_load_n(&g_writer_busy, __ATOMIC_ACQUIRE)) sched_yield();
@@ -505,15 +956,45 @@ static void slow_io(void)
     assert(!reads && flushes == 1 && !g_card_dirty);
     assert(card_read_slot(&card, 0, card.input, card.writes[0].bytes, card.crc_or_next[0]));
     assert(reads == 1 && flushes == 1 && !g_card_dirty);
+    uint32_t bytes = card.writes[0].bytes, crc = card.crc_or_next[0];
+    card.demand_count = 1;
+    assert(card_read_slot(&card, 0, card.input, bytes, crc));
+    assert(g_card_demand_reads == 1 && !g_card_read_waiting);
+    assert(!card_read_slot(&card, 0, card.input, bytes, crc ^ 1));
+    card.demand_count = 0;
 
     g_writer_stop = false;
     g_card.audit = true;
-    assert(!card_tick(true, 64 * MIB, false, false) && g_writer_busy && card.writes[0].id == 1);
+    atomic_store(&blocked, 0);
+    atomic_store(&resume_io, 0);
+    pause_flush = true;
+    assert(!writer_tick(true, 64 * MIB, false, false) && g_writer_busy && card.writes[0].id == 1);
     assert(!pthread_create(&thread, NULL, write_thread, NULL));
+    /* Slot zero is published. Slot one must remain in RAM through flush.
+       A demand reader waits behind the current write/flush on one FsFile. */
+    while (!atomic_load(&blocked)) sched_yield();
+    atomic_store(&resume_io, 1);
+    while (!atomic_load(&flush_blocked)) sched_yield();
+    O2nCardRead dirty;
+    assert(!o2n_card_read_begin(&z, &dirty, card.writes[0].id));
+    __atomic_store_n(&card.demand_count, 1, __ATOMIC_RELEASE);
+    TestDemand demand = {.bytes = bytes, .crc = crc};
+    pthread_t reader;
+    assert(!pthread_create(&reader, NULL, read_thread, &demand));
+    while (!__atomic_load_n(&g_card_read_waiting, __ATOMIC_ACQUIRE)) sched_yield();
+    assert(!atomic_load(&demand.done) && card.spilled_chunks == 1 && z.payload);
+    svcSleepThread(1000000);
+    atomic_store(&resume_flush, 1);
+    assert(!pthread_join(reader, NULL));
     while (__atomic_load_n(&g_writer_busy, __ATOMIC_ACQUIRE)) sched_yield();
     __atomic_store_n(&g_writer_stop, true, __ATOMIC_RELEASE);
     assert(!pthread_join(thread, NULL) && card.spilled_chunks == 2);
-    assert(reads == 2 && flushes == 2 && !g_card_dirty);
+    assert(reads == 5 && flushes == 2 && !g_card_dirty);
+    assert(g_card_demand_reads == 3 && g_card_demand_lock_ticks >= 19200 && !g_card_read_waiting);
+    g_o2n_cardq.demand_end = 0;
+    pause_flush = false;
+    atomic_store(&flush_blocked, 0);
+    atomic_store(&resume_flush, 0);
     g_card.audit = false;
 }
 
@@ -550,6 +1031,125 @@ static void concurrent_demands(void)
     assert(!o2n_card_pending(&card));
 }
 
+static void heap_writer_io(void)
+{
+    reset_log_pool();
+    uint32_t first, records[4] = {1, 2, 3, 4};
+    uint8_t age[4] = {1, 1, 1, 1}, store[4 * 4096] = {0};
+    uint64_t was = 0;
+    /* Leave a live slot between free slots. No write may cross it. */
+    assert(o2n_cardlog_take(&card.log, 2, &first) == 2 && !first);
+    o2n_cardlog_free(&card.log, 0, 1);
+    card.log.head = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        store[i * 4096] = 3;
+        store[i * 4096 + 2] = (uint8_t)(i + 1);
+    }
+    O2nHeapCard *h = &card.heap;
+    h->records = records;
+    h->was = &was;
+    h->age = age;
+    h->pages = h->count = 4;
+    h->store = (uintptr_t)store;
+    h->release = release_batch;
+    assert(o2n_heap_card_begin(&card, 1) && card.write_count == 4);
+    assert(card.writes[0].slot == 0 && card.writes[1].slot == 2);
+    unsigned bytes = written_bytes, flushed = flushes, verified = reads;
+    g_writer_stop = false;
+    g_writer_busy = 1;
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, write_thread, NULL));
+    while (__atomic_load_n(&g_writer_busy, __ATOMIC_ACQUIRE)) sched_yield();
+    __atomic_store_n(&g_writer_stop, true, __ATOMIC_RELEASE);
+    assert(!pthread_join(thread, NULL));
+    assert(written_bytes - bytes == 20 && flushes - flushed == 1 && reads - verified == 4);
+    assert(h->spilled == 4 && h->saved == 4 * 4096 && h->written == 20);
+    for (unsigned i = 0; i < 4; i++) {
+        assert(disk[card.writes[i].slot * C + 2] == i + 1);
+    }
+}
+
+static void heap_emergency_writer(void)
+{
+    for (unsigned failure = 0; failure < 3; failure++) {
+        reset_log_pool();
+        uint32_t first, record = 1;
+        uint8_t age = 2, store[4096] = {3, 0, 42};
+        uint64_t was = 0;
+        assert(o2n_cardlog_take(&card.log, 12, &first) == 12);
+        O2nHeapCard *h = &card.heap;
+        h->records = &record;
+        h->was = &was;
+        h->age = &age;
+        h->pages = h->count = 1;
+        h->store = (uintptr_t)store;
+        h->release = release_heap;
+        h->next_scan = 100;
+        g_writer_stop = false;
+        assert(!writer_tick(false, 0, false, false) && !g_writer_busy);
+        assert(!writer_tick(true, O2N_GB_FAULT_RESERVE + 1, false, false) && !g_writer_busy);
+        g_writer_busy = 1;
+        assert(!writer_tick(true, 0, false, false) && h->emergency_request);
+        g_writer_busy = 0;
+        __atomic_store_n(&card.demand_count, 1, __ATOMIC_RELEASE);
+        assert(writer_tick(true, 0, false, false) && h->emergency_request);
+        __atomic_store_n(&card.demand_count, 0, __ATOMIC_RELEASE);
+        assert(!writer_tick(false, 0, false, false) && g_writer_busy);
+        assert(h->emergency_queued == 1 && age == 2 && card.log.taken == 13);
+        unsigned verified = reads;
+        fail_write = failure == 1 ? writes + 1 : 0;
+        if (failure == 2) {
+            atomic_store(&blocked, 0);
+            atomic_store(&resume_io, 0);
+        }
+        pthread_t thread;
+        assert(!pthread_create(&thread, NULL, write_thread, NULL));
+        if (failure == 2) {
+            while (!atomic_load(&blocked)) sched_yield();
+            o2n_heap_card_retire(&card, record);
+            atomic_store(&resume_io, 1);
+        }
+        while (__atomic_load_n(&g_writer_busy, __ATOMIC_ACQUIRE)) sched_yield();
+        __atomic_store_n(&g_writer_stop, true, __ATOMIC_RELEASE);
+        assert(!pthread_join(thread, NULL));
+        if (failure == 1) {
+            assert(card.disabled && record == 1 && card.log.taken == 12);
+            assert(!h->emergency_spilled && reads == verified);
+        } else if (failure == 2) {
+            assert(!card.disabled && record == 1 && card.log.taken == 12);
+            assert(!h->emergency_spilled && reads == verified + 1);
+        } else {
+            assert(o2n_heap_card_record(record) && h->emergency_spilled == 1);
+            assert(reads == verified + 1 && disk[12 * C + 2] == 42);
+        }
+        fail_write = 0;
+    }
+    reset_log_pool();
+    uint32_t first, record = 1;
+    uint8_t age = 2, store[4096] = {3, 0, 42};
+    uint64_t was = 0;
+    assert(o2n_cardlog_take(&card.log, 14, &first) == 14);
+    card.heap.records = &record;
+    card.heap.was = &was;
+    card.heap.age = &age;
+    card.heap.pages = card.heap.count = 1;
+    card.heap.store = (uintptr_t)store;
+    card.heap.release = release_heap;
+    g_writer_stop = false;
+    assert(!writer_tick(true, 0, false, false) && !g_writer_busy);
+    assert(record == 1 && card.log.taken == 14 && card.heap.emergency_full == 1);
+    o2n_cardlog_free(&card.log, 13, 1);
+    card.heap.written = 3ull << 30;
+    assert(!writer_tick(true, 0, false, false) && !g_writer_busy);
+    assert(card.heap.emergency_budget == 1 && record == 1);
+    card.heap.written = 0;
+    g_writer_busy = 1;
+    assert(!writer_tick(true, 0, false, false) && card.heap.emergency_request);
+    assert(!writer_tick(false, O2N_GB_FAULT_RESERVE + 1, false, false));
+    assert(!card.heap.emergency_request);
+    g_writer_busy = 0;
+}
+
 static void log_writer_io(void)
 {
     uint64_t a = reset_log_pool();
@@ -558,7 +1158,7 @@ static void log_writer_io(void)
     g_writer_stop = false;
     g_card.audit = true;
     unsigned before_writes = writes, before_reads = reads, before_flushes = flushes;
-    assert(!card_tick(false, 96ull << 20, false, true) && g_writer_busy && card.write_count == 2);
+    assert(!writer_tick(false, 96ull << 20, false, true) && g_writer_busy && card.write_count == 2);
     unsigned span = C + card.writes[1].bytes;
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, write_thread, NULL));
@@ -578,7 +1178,7 @@ static void log_writer_io(void)
     g_card.audit = false;
     g_card_piece = C;
     fail_write = writes + 2; /* A torn run changes neither RAM record. */
-    assert(!card_tick(true, 0, false, false) && g_writer_busy && card.write_count == 2);
+    assert(!writer_tick(true, 0, false, false) && g_writer_busy && card.write_count == 2);
     assert(!pthread_create(&thread, NULL, write_thread, NULL));
     while (__atomic_load_n(&g_writer_busy, __ATOMIC_ACQUIRE)) sched_yield();
     __atomic_store_n(&g_writer_stop, true, __ATOMIC_RELEASE);
@@ -601,7 +1201,7 @@ static void raw_writer_io(void)
     fail_flush = pause_flush = false;
     g_card.audit = true;
     /* Emergency staging must drain even above the ordinary spill threshold. */
-    assert(!card_tick(false, 12 * MIB, false, false) && g_writer_busy);
+    assert(!writer_tick(false, 12 * MIB, false, false) && g_writer_busy);
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, write_thread, NULL));
     while (__atomic_load_n(&g_writer_busy, __ATOMIC_ACQUIRE)) sched_yield();
@@ -625,7 +1225,7 @@ static void flush_failure_keeps_ram(void)
     unsigned before_flushes = flushes, before_reads = reads;
     fail_flush = pause_flush = true;
     pthread_t thread;
-    assert(!card_tick(true, 0, false, false) && g_writer_busy && card.write_count == 2);
+    assert(!writer_tick(true, 0, false, false) && g_writer_busy && card.write_count == 2);
     assert(!pthread_create(&thread, NULL, write_thread, NULL));
     for (;;) {
         bool busy = __atomic_load_n(&g_writer_busy, __ATOMIC_ACQUIRE) != 0;
@@ -658,6 +1258,7 @@ static void yield_to_reads(void)
     g_writer_stop = false;
     g_o2n_cardq.readers = 1;
     uint64_t before = g_o2n_cardq.pause_ticks;
+    uint64_t cuts = g_o2n_cardq.pause_cut;
     uint64_t run_ns = 0;
     g_card_urgent = true;
     card_yield_to_reads(&run_ns);
@@ -675,7 +1276,91 @@ static void yield_to_reads(void)
     before = g_o2n_cardq.pause_ticks;
     run_ns = O2N_CARDQ_RUN_PAUSE_NS;
     card_yield_to_reads(&run_ns);
-    assert(g_o2n_cardq.pause_ticks == before && g_o2n_cardq.pause_cut == 4);
+    assert(g_o2n_cardq.pause_ticks == before && g_o2n_cardq.pause_cut == cuts + 4);
+    g_o2n_cardq.readers = 0;
+
+    /* Two overlapping reads, including one ending on an error. A
+       continuous stream shares the demand cap across pieces and flush. */
+    o2n_cardq_sync_begin(&g_o2n_cardq);
+    o2n_cardq_sync_begin(&g_o2n_cardq);
+    o2n_cardq_sync_end(&g_o2n_cardq);
+    for (unsigned mode = 0; mode < 3; mode++) {
+        g_card_urgent = mode == 1;
+        test_commit.oom_want = mode == 2 ? O2N_WAIT_PRESSURE : 0;
+        run_ns = O2N_CARDQ_PAUSE_NS;
+        card_yield_to_reads(&run_ns);
+        assert(run_ns == (mode ? O2N_CARDQ_URGENT_PAUSE_NS : O2N_CARDQ_RUN_PAUSE_NS));
+        uint64_t tick = test_tick;
+        card_yield_to_reads(&run_ns);
+        assert(test_tick == tick);
+    }
+    test_commit.oom_want = 0;
+    o2n_cardq_sync_end(&g_o2n_cardq);
+    run_ns = 0;
+    card_yield_to_reads(&run_ns);
+    assert(!run_ns && !g_o2n_cardq.sync_readers);
+}
+
+static void demand_write_window(void)
+{
+    reset_log_pool();
+    uint64_t run_ns = 0;
+    uint32_t crc = o2n_zram_card_crc(disk, 1);
+    assert(!o2n_cardq_demand_busy(false, 0, 1));
+    assert(o2n_cardq_shared_piece(4 * C, 0) == 2 * C);
+    assert(o2n_cardq_shared_piece(4 * C, 4 * C) == 2 * C);
+    assert(o2n_cardq_shared_piece(4 * C, C) == C);
+    unsigned pieces = writes;
+    g_card_piece = 4 * C;
+    assert(card_write_pieces(&card, 8, card.buffer, 3 * C, &run_ns));
+    assert(writes == pieces + 2 && last_write_size == C && g_card_dirty);
+    assert(card_flush(&run_ns) && !g_card_dirty);
+    g_card_piece = 0;
+    assert(card_read_slot(&card, 0, card.input, 1, crc));
+    assert(!g_o2n_cardq.demand_end); /* prefetch */
+
+    card.demand_count = 1;
+    assert(card_read_slot(&card, 0, card.buffer, 1, crc));
+    assert(!g_o2n_cardq.demand_end); /* writer verification */
+    assert(card_read_slot(&card, 0, card.input, 1, crc));
+    card.demand_count = 0;
+    uint64_t end = g_o2n_cardq.demand_end;
+    assert(end == test_tick);
+    assert(o2n_cardq_demand_busy(false, end, end + O2N_CARDQ_QUIET_TICKS - 1));
+    assert(!o2n_cardq_demand_busy(false, end, end + O2N_CARDQ_QUIET_TICKS));
+
+    g_card_urgent = false;
+    assert(card_write_pieces(&card, 0, card.input, 1, &run_ns));
+    assert(run_ns == 2000000 && test_tick == end + O2N_CARDQ_QUIET_TICKS);
+    card.demand_count = 1;
+    assert(card_read_slot(&card, 1, card.input, 1, o2n_zram_card_crc(disk + C, 1)));
+    card.demand_count = 0;
+    assert(card_flush(&run_ns) && run_ns == 4000000);
+
+    /* A demand that never drains cannot block the first piece or flush
+       indefinitely. Rechecking the same transaction adds no extra pause. */
+    card.demand_count = 1;
+    for (unsigned mode = 0; mode < 3; mode++) {
+        g_card_urgent = mode == 1;
+        test_commit.oom_want = mode == 2 ? O2N_WAIT_PRESSURE : 0;
+        run_ns = 0;
+        unsigned prior = writes;
+        assert(card_write_pieces(&card, 0, card.input, 1, &run_ns));
+        assert(writes == prior + 1 && run_ns == (mode ? 20000000u : 100000000u));
+        uint64_t tick = test_tick;
+        assert(card_flush(&run_ns) && test_tick == tick && !g_card_dirty);
+    }
+    /* Exhausting the quiet budget must still give an actual file-lock
+       waiter a single bounded handoff. The whole transaction cap stands. */
+    g_card_read_waiting = 1;
+    run_ns = O2N_CARDQ_RUN_PAUSE_NS;
+    uint64_t tick = test_tick;
+    card_yield_to_reads(&run_ns);
+    assert(armTicksToNs(test_tick - tick) == O2N_CARDQ_STEP_NS &&
+           run_ns == O2N_CARDQ_RUN_PAUSE_NS);
+    g_card_read_waiting = 0;
+    test_commit.oom_want = 0;
+    card.demand_count = 0;
 }
 #endif
 
@@ -849,10 +1534,21 @@ int main(int argc, char **argv)
     wrapped_timestamps();
 #ifdef O2N_TEST_THREADS
     concurrent_demands();
+    heap_writer_io();
+    heap_emergency_writer();
     log_writer_io();
     yield_to_reads();
+    demand_write_window();
     flush_failure_keeps_ram();
 #endif
+    finalized_pool();
+    heap_spill();
+    heap_batch();
+    heap_shared();
+    heap_read_queue();
+    slab_fallback();
+    slab_fallback_staging();
+    expanded_raw_staging();
     raw_round_trip();
 #ifdef O2N_TEST_THREADS
     assert(!pthread_mutex_init(&g_card_file_lock, NULL));

@@ -122,7 +122,13 @@ typedef struct {
     void (*zdrop)(uint64_t idx);
     uint32_t restore_gave_up; /* 0x10e0 reclaimed or compressed chunk */
     uint64_t restore_fail_far; /* 0x10e8 exact fault address */
+    uint64_t cutting; /* partial unmap in progress: chunk index + 1, or zero */
 } O2nCommit;
+
+static inline bool o2n_commit_cutting(const O2nCommit *c, uint64_t idx)
+{
+    return __atomic_load_n(&c->cutting, __ATOMIC_ACQUIRE) == idx + 1;
+}
 
 static_assert(offsetof(O2nCommit, restore_gave_up) == O2N_COMMIT_RESTORE_GAVE_UP_OFFSET, "commit_asm.s");
 static_assert(offsetof(O2nCommit, restore_fail_far) == O2N_COMMIT_RESTORE_FAR_OFFSET, "commit_asm.s");
@@ -332,6 +338,11 @@ void o2n_commit_drop_range(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommit
 
 /* The kernel maps and unmaps memory in pages of this size. */
 #define O2N_COMMIT_PAGE 0x1000u
+
+/* Discard resident pages strictly inside one chunk. The caller owns these
+   bytes and must exclude users and aliases. A later fill preserves the other
+   pages. Returns zero on success, a nonzero result on refusal or unmap failure. */
+uint32_t o2n_commit_drop_pages(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommitMapFn unmap);
 
 /* Lets o2n_commit_reclaim give back parts of chunks: holes must hold
    o2n_commit_bitmap_words(cap, shift) zeroed words. */

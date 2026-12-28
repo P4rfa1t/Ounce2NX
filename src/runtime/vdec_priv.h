@@ -143,6 +143,24 @@ typedef struct {
     bool read_noted;
 } VdState;
 
+/* g_vd.lk held. The busy packet is the slot immediately before qhead,
+   including after Flush; queued packets occupy the following ring slots. */
+static inline bool vd_input_in_use(const O2nVdCore *c, uint32_t slot)
+{
+    if (slot >= O2N_VD_HOLD) {
+        return true;
+    }
+    if (c->busy && slot == (c->qhead + O2N_VD_HOLD - 1) % O2N_VD_HOLD) {
+        return true;
+    }
+    for (uint32_t i = 0; i < c->qcount; i++) {
+        if (slot == (c->qhead + i) % O2N_VD_HOLD) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Restore the busy input slot at the head after codec output backpressure. */
 static inline bool vd_retry(O2nVdCore *c, uint32_t epoch, const O2nVdPacket *p)
 {

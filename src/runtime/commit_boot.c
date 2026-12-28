@@ -165,7 +165,7 @@ static bool self_test(O2nCommit *c)
     MemoryInfo mi;
 
     /* 1. svcMapPhysicalMemory itself, and what a fresh chunk holds. */
-    uint32_t rc = o2n_commit_svc_map(base, chunk);
+    uint32_t rc = o2n_heap_map(base, chunk);
     query(base, &mi);
     uint64_t nonzero = 0;
     if (!rc && mapped_rw(&mi)) {
@@ -179,7 +179,7 @@ static bool self_test(O2nCommit *c)
        svcMapProcessCodeMemory takes plain read-write memory as its source
        (kernel source); whether it takes this memory is only seen here.
        Logged, never fatal: only games that load modules at run time need it. */
-    if (!rc && mapped_rw(&mi)) {
+    if (!rc && mapped_rw(&mi) && !o2n_heap_alias_on()) {
         uint32_t src, mrc = 0, xrc = 0;
         Handle self = o2n_loader_self(&src);
         MemoryInfo cm = {0};
@@ -198,7 +198,7 @@ static bool self_test(O2nCommit *c)
                  (unsigned long)dst, mrc, cm.type, cm.perm, xrc,
                  !self ? " (no process handle)" : !dst ? " (no free code address space)" : "");
     }
-    uint32_t urc = rc ? 0 : o2n_commit_svc_unmap(base, chunk);
+    uint32_t urc = rc ? 0 : o2n_heap_unmap(base, chunk);
     O2N_INFO("lazy memory self-test: MapPhysicalMemory(0x%lx, 0x%lx) -> 0x%x (state 0x%x, perm "
              "%u, attr 0x%x), %s, unmap -> 0x%x",
              (unsigned long)base, (unsigned long)chunk, rc, mi.type, mi.perm, mi.attr,
@@ -248,7 +248,7 @@ static bool self_test(O2nCommit *c)
 
     /* Undo it all: the game starts with nothing mapped. */
     __atomic_store_n(&c->limit, 0, __ATOMIC_RELEASE);
-    rc = o2n_commit_release(c, o2n_commit_svc_unmap);
+    rc = o2n_commit_release(c, o2n_heap_unmap);
     query(base, &mi);
     O2N_INFO("lazy memory self-test: released -> 0x%x (state 0x%x)", rc, mi.type);
     if (rc != 0 || mi.type != MemType_Unmapped) {
@@ -285,7 +285,7 @@ bool o2n_commit_wait_boot(uint32_t seconds)
     const char *bad = check_regs((const uint8_t *)(uintptr_t)c->base, c->base, why, sizeof(why));
     __atomic_store_n(&c->limit, 0, __ATOMIC_RELEASE);
     bool ok = entered && !bad && c->faults == 1;
-    if (o2n_commit_release(c, o2n_commit_svc_unmap)) {
+    if (o2n_commit_release(c, o2n_heap_unmap)) {
         return false;
     }
     if (!ok) {
@@ -313,11 +313,68 @@ static uint64_t reserve_side(uint64_t base, uint64_t alias, uint64_t size)
     return sv ? side : 0;
 }
 
-bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
+/* The kernel does not consult virtmem reservations when placing TLS
+   pages. Exclude every possible location of its 64 GiB map region. */
+#define KMAP_SIZE (64ull << 30)
+
+static bool kmap_window(uint64_t *lo, uint64_t *hi)
 {
-    if (aliased) {
+    uint64_t tmin = ~0ull, tmax = 0, a = 0;
+    uint32_t n = 0;
+    for (uint32_t steps = 0; steps < 65536; steps++) {
+        MemoryInfo mi;
+        if (!query(a, &mi) || !mi.size) {
+            break;
+        }
+        if ((mi.type & 0xff) == MemType_ThreadLocal) {
+            tmin = mi.addr < tmin ? mi.addr : tmin;
+            tmax = mi.addr + mi.size > tmax ? mi.addr + mi.size : tmax;
+            n++;
+        }
+        uint64_t next = mi.addr + mi.size;
+        if (next <= a) {
+            break;
+        }
+        a = next;
+    }
+    if (!n) {
         return false;
     }
+    *lo = tmax > KMAP_SIZE ? tmax - KMAP_SIZE : 0;
+    *hi = tmin + KMAP_SIZE;
+    return true;
+}
+
+static VirtmemReservation *g_view;
+
+static VirtmemReservation *reserve_view(uint64_t backing, uint64_t cap, uint64_t *base)
+{
+    uint64_t lo, hi;
+    if (!kmap_window(&lo, &hi)) {
+        return NULL;
+    }
+    virtmemLock();
+    uint64_t g = o2n_loader_find(cap + HEAP_ALIGN, 0x10000, lo, hi);
+    g = O2N_ALIGN_UP(g, HEAP_ALIGN);
+    VirtmemReservation *view = NULL;
+    if (g >= O2N_GPU_ADDR_END && (g >= hi || g + cap <= lo)) {
+        view = virtmemAddReservation((void *)(uintptr_t)g, cap);
+    }
+    virtmemUnlock();
+    if (view && !o2n_heap_alias_setup(g, backing, cap)) {
+        virtmemLock();
+        virtmemRemoveReservation(view);
+        virtmemUnlock();
+        return NULL;
+    }
+    if (view) {
+        *base = g;
+    }
+    return view;
+}
+
+bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
+{
     uint64_t sr_total = info(InfoType_SystemResourceSizeTotal);
     uint64_t sr_used = info(InfoType_SystemResourceSizeUsed);
     uint64_t alias = info(InfoType_AliasRegionAddress);
@@ -347,44 +404,56 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
                 (unsigned long)mi.size, mi.type);
         return false;
     }
+    /* Transfer memory cannot be placed in the physical alias region.
+       Keep all physical reservations relative to backing, even when the
+       game's contiguous heap has a separate virtual address. */
+    uint64_t backing = base;
+    VirtmemReservation *view = aliased ? reserve_view(backing, cap, &base) : NULL;
+    if (aliased && !view) {
+        O2N_INFO("menu memory: no safe game view, keeping the direct heap");
+    }
     size_t words = o2n_commit_bitmap_words(cap, chunk_shift);
     uint64_t *bitmap = (uint64_t *)calloc(words, sizeof(uint64_t));
     if (!bitmap || !o2n_commit_init(&g_o2n_commit, base, cap, chunk_shift, bitmap,
-                                    o2n_commit_svc_map)) {
+                                    view ? o2n_heap_map_owned : o2n_commit_svc_map)) {
         O2N_ERR("lazy memory: set-up failed (bitmap of %zu words)", words);
-        free(bitmap);
-        return false;
+        goto failed;
     }
     if (!self_test(&g_o2n_commit)) {
         O2N_ERR("lazy memory: self-test failed; not used");
         __atomic_store_n(&g_o2n_commit.enabled, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_o2n_commit.limit, 0, __ATOMIC_RELEASE);
-        o2n_commit_release(&g_o2n_commit, o2n_commit_svc_unmap);
-        return false;
+        o2n_commit_release(&g_o2n_commit, o2n_heap_unmap);
+        goto failed;
     }
 
     /* Keep libnx's own address-space allocator out of the range: unmapped
        chunks look free to it. */
     virtmemLock();
-    VirtmemReservation *rv = virtmemAddReservation((void *)(uintptr_t)base, cap);
+    VirtmemReservation *rv = virtmemAddReservation((void *)(uintptr_t)backing, cap);
     virtmemUnlock();
     if (!rv) {
         O2N_ERR("lazy memory: libnx virtmem reservation failed; not used");
         __atomic_store_n(&g_o2n_commit.enabled, 0, __ATOMIC_RELEASE);
-        return false;
+        goto failed;
     }
-    o2n_gate_lazy_setup(base, base, cap, heap_size, alias);
+    o2n_gate_lazy_setup(base, backing, cap, heap_size, alias);
+    if (view) {
+        g_view = view;
+        g_o2n_gate.hidden[g_o2n_gate.hidden_count++] =
+            (O2nGateModule){"heap back", backing, backing + cap};
+    }
     /* Keep the original GPU side partition even if the larger reservation
        for CPU video mappings is unavailable. Both reserve only addresses. */
     uint64_t side_size = O2N_SIDE_SIZE + O2N_VIDEO_SIDE_SIZE;
-    uint64_t side = reserve_side(base, alias, side_size);
+    uint64_t side = reserve_side(backing, alias, side_size);
     if (side) {
         if (!o2n_video_mem_init(side + O2N_SIDE_SIZE)) {
             O2N_ERR("lazy memory: could not initialize video side range");
         }
     } else {
         side_size = O2N_SIDE_SIZE;
-        side = reserve_side(base, alias, side_size);
+        side = reserve_side(backing, alias, side_size);
         O2N_ERR("lazy memory: no side range for video mappings");
     }
     if (side) {
@@ -393,7 +462,7 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
            at startup. The compressed store grows in independent slabs. */
         /* Match giveback coverage through the side range. The fault
            probe uses a private chunk there before any game map exists. */
-        uint64_t count = (base - alias) >> O2N_GB_SHIFT;
+        uint64_t count = (backing - alias) >> O2N_GB_SHIFT;
         if (count > O2N_ZRAM_MAX) {
             count = O2N_ZRAM_MAX;
         }
@@ -457,7 +526,7 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
         const O2nFreeGive give = {
             .stamp = (uint16_t *)calloc(cap >> chunk_shift, sizeof(uint16_t)),
             .commit = &g_o2n_commit,
-            .unmap = o2n_commit_svc_unmap,
+            .unmap = o2n_heap_unmap,
             .freed = freed,
             .may_svc = o2n_gate_may_svc,
             .ticks = ticks,
@@ -480,9 +549,48 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
     O2N_INFO("lazy memory: heap range 0x%lx+0x%lx (%lu MiB) reserved; the game sees an alias "
              "region of 0x%lx bytes",
              (unsigned long)base, (unsigned long)cap, (unsigned long)(cap >> 20),
-             (unsigned long)(o2n_alias_end(base, side, g_o2n_zram.arena) - alias));
+             (unsigned long)(o2n_alias_end(backing, side, g_o2n_zram.arena) - alias));
     o2n_summary_write("Lazy memory ready; the game had not been entered yet. See last.log.");
     return true;
+
+failed:
+    g_o2n_commit.bitmap = NULL;
+    free(bitmap);
+    if (view) {
+        o2n_heap_unmap(base, 1ull << chunk_shift);
+        o2n_commit_svc_unmap(backing, 1ull << chunk_shift);
+        o2n_heap_alias_off();
+        virtmemLock();
+        virtmemRemoveReservation(view);
+        virtmemUnlock();
+        return o2n_commit_start(heap_size, chunk_shift, false);
+    }
+    return false;
+}
+
+/* All probes have released their chunks and no transfer succeeded.
+   The backing reservation and the physical side ranges remain in place. */
+void o2n_commit_direct(void)
+{
+    O2nCommit *c = &g_o2n_commit;
+    O2nGateConfig *gate = &g_o2n_gate;
+    if (!g_view || c->limit || c->chunks) {
+        return;
+    }
+    for (uint32_t i = 0; i < gate->hidden_count; i++) {
+        if (gate->hidden[i].start == gate->lazy_b && gate->hidden[i].end == gate->lazy_b + c->cap) {
+            gate->hidden[i] = gate->hidden[--gate->hidden_count];
+            break;
+        }
+    }
+    o2n_heap_alias_off();
+    c->base = gate->lazy_base = gate->lazy_b;
+    c->map = o2n_commit_svc_map;
+    virtmemLock();
+    virtmemRemoveReservation(g_view);
+    virtmemUnlock();
+    g_view = NULL;
+    O2N_INFO("menu memory: no transfers, using the direct heap");
 }
 
 /* Memory states, by svcQueryMemory type (low byte). */
@@ -512,6 +620,14 @@ static void log_outside(const O2nCommit *c, bool final)
             uint64_t olo = lo > lazy_lo ? lo : lazy_lo, ohi = hi < lazy_hi ? hi : lazy_hi;
             if (olo < ohi) {
                 n -= ohi - olo;
+            }
+            if (o2n_heap_alias_on()) {
+                uint64_t b = o2n_heap_b(lazy_lo);
+                olo = lo > b ? lo : b;
+                ohi = hi < b + c->cap ? hi : b + c->cap;
+                if (olo < ohi) {
+                    n -= ohi - olo;
+                }
             }
             if (t < MEM_STATES) {
                 by[t] += n;

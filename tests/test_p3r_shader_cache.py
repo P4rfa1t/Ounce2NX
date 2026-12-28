@@ -69,5 +69,19 @@ class ShaderCacheTests(unittest.TestCase):
         self.assertFalse(out.exists())
 
 
+class AmbientOcclusionOptionTests(unittest.TestCase):
+    def test_opt_in_off_keeps_fast_default_and_uses_unoccluded_output(self):
+        patch = (SCRIPT.parent / "patches/37-ambient-occlusion.ini").read_text(encoding="utf-8")
+        self.assertIn("option = ao:fast on ", patch)
+        self.assertIn("option = ao:off off ", patch)
+        self.assertIn("shader_swap = @ao:off df531fba14a47082 e9c085c274d8a6b8 ", patch)
+        self.assertIs(prepare.RULES[("df531fba14a47082", "@ao:off")][1], prepare.ao_off)
+        source = [f"synthetic line {i}" for i in range(400)]
+        result = prepare.ao_off(source)
+        self.assertEqual(result[:47], source[:47])
+        self.assertEqual(result[47:], ["    // White means unoccluded in the scalar AO target.",
+                                       "    out_attr0 = vec4(1.0);", "}"])
+
+
 if __name__ == "__main__":
     unittest.main()

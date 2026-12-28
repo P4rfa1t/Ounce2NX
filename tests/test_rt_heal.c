@@ -130,8 +130,38 @@ static void pressure(void)
     assert(o2n_rt_attempt(&d, &b, 3, true, false, 0, MIB));
 }
 
+static void whole_pool_retry(void)
+{
+    static O2nPhysLife life;
+    const uint64_t addr = 4096 * MIB, size = 2 * MIB;
+    uint64_t bits[8] = {0};
+    O2nGiveback gb = {.life = &life, .bits = bits, .base = addr, .size = 32 * MIB};
+    const uint64_t room = O2N_GB_FAULT_RESERVE + 4 * MIB;
+    o2n_phys_mapped(&life, addr, size, size);
+    assert(!o2n_rt_pool_retry(NULL, life.serial, addr, size, room, 0));
+    gb.size = size - O2N_GB_CHUNK;
+    assert(!o2n_rt_pool_retry(&gb, life.serial, addr, size, room, 0));
+    gb.size = 32 * MIB;
+    uint32_t epoch = life.serial;
+    assert(!o2n_rt_pool_retry(&gb, epoch, addr, size, room + size - 1, size));
+    assert(o2n_rt_pool_retry(&gb, epoch, addr, size, room + size, size));
+    assert(o2n_rt_pool_retry(&gb, epoch, addr, size, room, 0));
+    assert(!o2n_rt_pool_retry(&gb, epoch, addr, size, room - 1, 0));
+    assert(!o2n_rt_pool_retry(&gb, epoch, addr, size, UINT64_MAX, UINT64_MAX));
+    assert(!o2n_rt_pool_retry(&gb, epoch, addr, size - 4096, room, 0));
+    assert(!o2n_rt_pool_retry(&gb, 0, addr, size, room, 0));
+    o2n_phys_unmapped(&life, addr, 4096);
+    assert(!o2n_rt_pool_retry(&gb, epoch, addr, size, room, 0));
+    o2n_phys_mapped(&life, addr, 4096, 4096);
+    assert(!o2n_rt_pool_retry(&gb, epoch, addr, size, room, 0));
+    assert(o2n_rt_pool_retry(&gb, life.serial, addr, size, room, 0));
+    o2n_phys_mapped(&life, addr + size, 16 * MIB, 16 * MIB);
+    assert(!o2n_rt_pool_retry(&gb, life.serial, addr, size + 16 * MIB, room, 0));
+}
+
 int main(void)
 {
+    whole_pool_retry();
     priority(0x1f0000);
     priority(16 * MIB + 7 * MIB / 8);
     descriptors();

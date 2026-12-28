@@ -550,6 +550,9 @@ static void service_main(void *arg)
             continue;
         } else {
             bool ranges = o2n_nvn_range_reclaim_tick();
+            if (!ranges && o2n_nvn_late_idle()) {
+                continue;
+            }
             if (!wait_bell(bell, overlay || ranges ? NVN_IDLE_NS : UINT64_MAX) && overlay) {
                 o2n_nvn_idle();
             }
@@ -667,7 +670,9 @@ static void drop_kept(void)
     }
 }
 
-uint32_t o2n_nv_status(uint32_t sizes[4], uint32_t *nv_error)
+static O2nNvCache g_nv_cache = O2N_NV_CACHE_INIT;
+
+static uint32_t nv_query(uint32_t sizes[4], uint32_t *nv_error)
 {
     /* As the Switch 1 SDK reads it: 0x20 bytes of status, of which
        nv::GetGraphicsMemoryInfo passes on the first four words, then the nv
@@ -686,14 +691,31 @@ uint32_t o2n_nv_status(uint32_t sizes[4], uint32_t *nv_error)
     return rc;
 }
 
+/* A diagnostic or mandatory handle read may overlap an optional probe.
+   Use its own result, but never let a late reply overwrite another reader. */
+static uint32_t nv_status_read(uint32_t sizes[4], uint32_t *err, bool owner)
+{
+    uint32_t rc = nv_query(sizes, err);
+    if (owner) {
+        o2n_nv_probe_end(&g_nv_cache, (uint32_t)uptime_ms(), !rc,
+                         *err == O2N_NV_OUT_OF_MEMORY ? 0 : sizes[0]);
+    }
+    return rc;
+}
+
+uint32_t o2n_nv_status(uint32_t sizes[4], uint32_t *nv_error)
+{
+    return nv_status_read(sizes, nv_error, o2n_nv_probe_begin(&g_nv_cache));
+}
+
 /* --- nvmap handles and GPU mappings (o2n/nvroom.h) --------------------------
  *
  * app/Makefile wraps libnx's nvMapCreate, nvMapClose, nvAddressSpaceMap,
  * nvAddressSpaceMapFixed and nvAddressSpaceUnmap, for every caller: deko3d's
  * memory blocks, virtual pools and image mappings of the runtime's own
  * (nvn_vpool.c), libnx's framebuffers. Each new handle reads GetStatus
- * first, and each new handle or mapping is refused under
- * O2N_NV_FLOOR_BYTES free, as nvdrv refuses one when its memory is used up
+ * first. Both mapping paths share a time- and burst-limited sample. Each
+ * request respects its own floor, as nvdrv refuses one when its memory is used up
  * (0x235c, which every caller already takes as a failure), before that
  * memory runs out. Live counts for the log. Any thread. */
 Result __real_nvMapCreate(NvMap *m, void *cpu_addr, u32 size, u32 align, NvKind kind,
@@ -708,7 +730,6 @@ Result __real_nvAddressSpaceUnmap(NvAddressSpace *a, iova_t iova);
 static uint32_t g_nv_handles, g_nv_maps;   /* live */
 static uint32_t g_nv_handles_peak, g_nv_maps_peak;
 static uint32_t g_nv_refused;              /* handles and mappings refused under the floor */
-static uint64_t g_nv_free = UINT64_MAX;    /* free bytes at the last GetStatus (MAX: unknown) */
 
 #define NV_REFUSED_RC MAKERESULT(Module_LibnxNvidia, LibnxNvidiaError_SharedMemoryTooSmall)
 
@@ -742,29 +763,54 @@ static int nv_for_now(void)
     return h && h == threadGetCurHandle() ? g_nv_for_what : O2N_NV_FOR_ANY;
 }
 
-/* GetStatus now: the free bytes (word 0; word 1 is the least so far), kept
-   for o2n_nv_room_low. */
-static int nv_level_read(int what)
+static int nv_level(int what, bool handle, bool mapping, uint32_t *free_bytes)
 {
-    uint32_t sz[4], err;
-    if (o2n_nv_status(sz, &err) != 0) {
-        return O2N_NV_ROOM_OK;
+    O2nNvCache *c = &g_nv_cache;
+    uint64_t sample = __atomic_load_n(&c->sample, __ATOMIC_ACQUIRE);
+    uint32_t maps = __atomic_load_n(&c->maps, __ATOMIC_RELAXED);
+    bool burst = false;
+    if (!handle && __atomic_load_n(&c->reading, __ATOMIC_ACQUIRE)) {
+        /* A reader resets the burst count before asking the driver. Do not
+           treat that reset as new headroom while the old low sample is live. */
+        if (o2n_nv_cached_bytes(sample) < O2N_NV_LOW_BYTES ||
+            o2n_nv_cached_bytes(sample) == O2N_NV_UNKNOWN) {
+            sample |= O2N_NV_STALE;
+        }
+    } else if (handle || o2n_nv_probe_due(sample, (uint32_t)uptime_ms(), maps, what, mapping, &burst)) {
+        bool owner = o2n_nv_probe_begin(c);
+        if (owner || handle) {
+            if (!handle) {
+                __atomic_add_fetch(&c->refreshes, 1, __ATOMIC_RELAXED);
+                if (burst) {
+                    __atomic_add_fetch(&c->bursts, 1, __ATOMIC_RELAXED);
+                }
+            }
+            uint32_t sz[4], err;
+            if (!nv_status_read(sz, &err, owner)) {
+                sample = err == O2N_NV_OUT_OF_MEMORY ? 0 : sz[0];
+            } else {
+                sample = __atomic_load_n(&c->sample, __ATOMIC_ACQUIRE) | O2N_NV_STALE;
+            }
+        } else {
+            /* Do not queue a second IPC or wait behind a paused reader. */
+            sample = __atomic_load_n(&c->sample, __ATOMIC_ACQUIRE) | O2N_NV_STALE;
+        }
     }
-    __atomic_store_n(&g_nv_free, (uint64_t)sz[0], __ATOMIC_RELAXED);
-    return o2n_nv_room_level(true, sz[0], what);
-}
-
-static int nv_level_last(int what)
-{
-    uint64_t f = __atomic_load_n(&g_nv_free, __ATOMIC_RELAXED);
-    return o2n_nv_room_level(f != UINT64_MAX, f, what);
+    *free_bytes = o2n_nv_cached_bytes(sample);
+    int level = o2n_nv_cached_level(sample, what);
+    if ((handle || mapping) && level < O2N_NV_ROOM_REFUSE) {
+        __atomic_add_fetch(&c->maps, 1, __ATOMIC_RELAXED);
+    }
+    return level;
 }
 
 bool o2n_nv_room_low(void)
 {
-    return nv_level_last(O2N_NV_FOR_ANY) >= O2N_NV_ROOM_LOW;
+    uint32_t bytes;
+    return nv_level(O2N_NV_FOR_ANY, false, false, &bytes) >= O2N_NV_ROOM_LOW;
 }
 
+static int g_nv_stopped;
 static void nv_stop_low(const char *what);
 
 /* Whether a new handle (read: GetStatus now) or mapping may be made. */
@@ -772,7 +818,8 @@ static bool nv_room(bool read, const char *why)
 {
     const int what = nv_for_now();
     const bool tex = what == O2N_NV_FOR_TEXTURE;
-    int lv = read ? nv_level_read(what) : nv_level_last(what);
+    uint32_t bytes;
+    int lv = nv_level(what, read, !read, &bytes);
     if (lv < O2N_NV_ROOM_REFUSE) {
         return true;
     }
@@ -781,12 +828,12 @@ static bool nv_room(bool read, const char *why)
         __atomic_add_fetch(&g_nv_refused_tex, 1, __ATOMIC_RELAXED);
     }
     if (n <= 4 || !(n & (n - 1))) {
-        O2N_ERR("gfx: %s%s refused: the GPU driver's memory for this process has %lu KiB free, "
-                "under the %lu KiB kept so it never runs out (%u nvmap handles and %u GPU "
+        O2N_ERR("gfx: %s%s refused: GPU driver last free %ld KiB (-1 unknown), "
+                "floor %lu KiB (%u nvmap handles and %u GPU "
                 "mappings live; %u refused so far, %u of them for textures); what needs it is "
                 "not drawn",
                 why, tex ? " for a texture" : what == O2N_NV_FOR_SERVICE ? " for the service" : "",
-                (unsigned long)(__atomic_load_n(&g_nv_free, __ATOMIC_RELAXED) >> 10),
+                bytes == O2N_NV_UNKNOWN ? -1L : (long)(bytes >> 10),
                 (unsigned long)(o2n_nv_floor(what) >> 10),
                 __atomic_load_n(&g_nv_handles, __ATOMIC_RELAXED),
                 __atomic_load_n(&g_nv_maps, __ATOMIC_RELAXED), n,
@@ -873,11 +920,10 @@ void o2n_nv_status_text(char *buf, size_t cap)
         snprintf(buf, cap, "nvdrv GetStatus failed: 0x%x", rc);
         return;
     }
-    __atomic_store_n(&g_nv_free, (uint64_t)sz[0], __ATOMIC_RELAXED);
     snprintf(buf, cap,
              "%u MiB, GetStatus %u/%u/%u/%u KiB%s; %u nvmap handles live (peak %u), %u GPU "
-             "mappings live (peak %u), %u refused (%u for textures, under %u KiB free; others "
-             "under %u)",
+             "mappings live (peak %u), %u refused (%u textures below %u KiB, pools below "
+             "%u KiB, service below %u KiB), cache probes %u (burst %u), query failures %u",
              __nx_nv_transfermem_size >> 20, sz[0] >> 10, sz[1] >> 10, sz[2] >> 10, sz[3] >> 10,
              err == O2N_NV_OUT_OF_MEMORY ? ", OUT OF MEMORY (0x1000)" : "",
              __atomic_load_n(&g_nv_handles, __ATOMIC_RELAXED),
@@ -886,13 +932,17 @@ void o2n_nv_status_text(char *buf, size_t cap)
              __atomic_load_n(&g_nv_maps_peak, __ATOMIC_RELAXED),
              __atomic_load_n(&g_nv_refused, __ATOMIC_RELAXED),
              __atomic_load_n(&g_nv_refused_tex, __ATOMIC_RELAXED), O2N_NV_TEX_FLOOR_BYTES >> 10,
-             O2N_NV_FLOOR_BYTES >> 10);
+             O2N_NV_FLOOR_BYTES >> 10, O2N_NV_STOP_BYTES >> 10,
+             __atomic_load_n(&g_nv_cache.refreshes, __ATOMIC_RELAXED),
+             __atomic_load_n(&g_nv_cache.bursts, __ATOMIC_RELAXED),
+             __atomic_load_n(&g_nv_cache.failures, __ATOMIC_RELAXED));
 }
-
-static int g_nv_stopped;
 
 bool o2n_nv_out_of_memory(const char *what)
 {
+    if (__atomic_load_n(&g_nv_stopped, __ATOMIC_ACQUIRE)) {
+        return true;
+    }
     uint32_t sz[4], err;
     if (o2n_nv_status(sz, &err) != 0) {
         return false;

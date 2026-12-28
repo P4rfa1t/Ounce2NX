@@ -33,6 +33,7 @@
 #include <stdint.h>
 
 #include "o2n/commit.h"
+#include "o2n/phys_lifetime.h"
 
 #define O2N_GB_SHIFT 16 /* 64 KiB chunks */
 #define O2N_GB_CHUNK (1ull << O2N_GB_SHIFT)
@@ -77,6 +78,7 @@ typedef struct {
     /* Sparse zero backing for fresh maps under reserve pressure. Each word
        holds a chunk address and a 16-bit page mask. Never overlaps bits. */
     uint64_t fragment[O2N_GB_FRAGMENTS];
+    O2nPhysLife *life; /* optional, installed once before launching guest threads */
 } O2nGiveback;
 
 /* The exception entry (src/runtime/commit_asm.s) reads these offsets. */
@@ -207,7 +209,7 @@ uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
 
 /* Gives back [addr, addr + size), whole chunks of the covered range none of
    which is given back now, if it reads all zero: checks that it is plain
-   memory (one block, read-write, no attribute), makes it read-only, reads
+   memory (read-write, no attribute), makes it read-only, reads
    it, marks its chunks given back and unmaps it. Marked before the unmap, so
    a touch after it maps a fresh chunk (the exception entry); a write while
    it is read-only takes a permission fault, which the entry retries while
@@ -231,22 +233,24 @@ uint64_t o2n_gb_forget(O2nGiveback *g, uint64_t addr, uint64_t size);
    the part the game unmapped too. Returns the last map's result. */
 uint32_t o2n_gb_back_edges(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOps *ops);
 
-/* Finalized pools keep their data. On the console a finalized pool's memory
-   keeps its bytes, and a game may make a pool over them again and use them
-   without writing them. So the memory of a
-   finalized pool the CPU could not touch stays as it is, and its whole
-   chunks that are not given back are noted here in runs, each with a hash of
-   its bytes. After a failed map, a pass that found no zero pages can give
-   these runs back (o2n_gb_reclaim_kept). It checks the oldest runs first
-   and preserves data that changed, that a live pool or SVC holds, or that
-   a later pool already reused. The runtime holds a lock except for the
-   operations documented as atomic. */
+/* A game may create another pool over finalized data without rewriting it.
+   Record the allocation serial for each surviving run. The runtime checks
+   for zeroes under protection or saves a verified copy before unmapping.
+   Reused backing stays protected until a full chunk is unmapped. The
+   runtime holds a lock except for the operations documented as atomic. */
 #define O2N_GB_KEEP_MAX 2048u
 #define O2N_GB_KEEP_RUN (16u * O2N_GB_CHUNK) /* bytes of a run at most */
 
 typedef struct {
-    uint64_t addr, size, hash;
+    uint64_t addr, hash;
+    uint32_t size, serial; /* runs are bounded to 1 MiB */
 } O2nGbKept;
+
+static inline bool o2n_gb_kept_current(const O2nGiveback *g, const O2nGbKept *e,
+                                        uint64_t addr, uint64_t size)
+{
+    return g && (!g->life || (e->serial && e->serial == o2n_phys_serial(g->life, addr, size)));
+}
 
 typedef struct {
     O2nGbKept e[O2N_GB_KEEP_MAX]; /* oldest first */
@@ -293,14 +297,18 @@ O2nGbUnmapResult o2n_gb_phys_unmap(O2nGiveback *g, O2nGbKeep *keep, uint64_t add
 typedef uint64_t (*O2nGbHashFn)(const void *p, size_t n);
 uint64_t o2n_gb_hash(const void *p, size_t n);
 
-/* Notes the whole chunks inside [addr, addr + size) that are not given back
-   now, in runs of at most O2N_GB_KEEP_RUN, each with hash of its bytes (the
-   caller makes sure they may be read). Runs noted before that overlap the
+/* With lifetime tracking the runtime can omit hash to record only the
+   allocation identity. Such notes can never drive destructive hash reclaim.
+   Notes the whole chunks inside [addr, addr + size) that are not given back
+   now, in runs of at most O2N_GB_KEEP_RUN, with an optional hash (the caller
+   must ensure readability before requesting a hash). Runs noted before that overlap the
    range go first: these notes replace them. When the list is full the
    oldest runs go (their memory stays). Returns the bytes noted. */
 uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t size,
                      O2nGbHashFn hash);
 
+/* Retire just the checked prefix and keep the unexamined suffix noted. */
+void o2n_gb_keep_consume(O2nGbKeep *k, const O2nGiveback *g, uint32_t i, uint64_t bytes);
 /* Forgets run i. */
 void o2n_gb_keep_remove(O2nGbKeep *k, const O2nGiveback *g, uint32_t i);
 /* Keep every chunk of a reused run protected until the game unmaps it. */
@@ -329,6 +337,17 @@ bool o2n_gb_is_lost(const O2nGbKeep *k, const O2nGiveback *g, uint64_t addr);
 /* A successful physical unmap invalidates notes on any touched chunk, and
    clears reused and lost on whole chunks (atomics only). */
 void o2n_gb_keep_forget(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t size);
+
+typedef struct {
+    uint64_t bytes;
+    O2nReclaimResult result;
+} O2nGbKeptZero;
+
+/* Recheck a finalized run under the keep lock, physical owner and game
+   pause. Retry a split or partially invalidated run in whole chunks. The
+   caller has excluded live pools, SVCs and observed reuse. */
+O2nGbKeptZero o2n_gb_reclaim_kept_zero(O2nGbKeep *k, O2nGiveback *g, const O2nGbKept *e,
+                                       const O2nReclaimOps *ops);
 
 /* Gives back the noted run e if its bytes are unchanged: checks that it is
    plain memory, makes it read-only, hashes it, marks its chunks given back

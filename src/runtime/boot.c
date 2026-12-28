@@ -25,6 +25,7 @@
 #include "o2n/dump.h"
 #include "o2n/gate.h"
 #include "o2n/zram.h"
+#include "o2n/zram_pool.h"
 #include "o2n/gamelog.h"
 #include "o2n/gfx.h"
 #include "o2n/hook.h"
@@ -1174,6 +1175,7 @@ static void log_header(const O2nConfig *cfg, const char *game)
    100 ms). It runs above the supervisor's priority on any of the three
    cores. */
 #define WD_LOOK_NS 100000000LL /* the starved supervisor check */
+extern bool o2n_reclaim_pause_stuck(void);
 #define WD_LOOKS_A_TICK 5u      /* the rest every 500 ms */
 const char *volatile g_o2n_step = "starting";
 const char *volatile g_o2n_reclaim_step = "none";
@@ -1258,13 +1260,19 @@ static void run_wd_main(void *arg)
     uint32_t still = 0;   /* 500 ms ticks in a row without a supervisor round */
     uint32_t starved = 0; /* looks in a row of a background pass without CPU */
     uint32_t look = 0;
-    u64 sup_cpu = 0;
+    u64 sup_cpu = UINT64_MAX, wd_cpu = UINT64_MAX, last_round = seen;
+    u64 last_pause = o2n_reclaim_pause_ns();
     bool told = false, probed = false;
     uint32_t told_frame = 0;
     O2nFreezeTiers freeze = {0};
     uint64_t last_ms = 0, resume = 0, event = 0;
     for (;;) {
         svcSleepThread(WD_LOOK_NS);
+        if (o2n_reclaim_pause_stuck()) {
+            static const char message[] = "watchdog: cancelled pause still pending, ending game";
+            svcOutputDebugString(message, sizeof(message) - 1);
+            svcExitProcess();
+        }
         if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
             return; /* the supervisor is ending the run */
         }
@@ -1276,10 +1284,16 @@ static void run_wd_main(void *arg)
            supervisor cannot pause threads that keep their cores (stall.c,
            relief_tick). */
         u64 cpu = 0;
-        bool ran = R_FAILED(svcGetInfo(&cpu, InfoType_ThreadTickCount, envGetMainThreadHandle(),
-                                       UINT64_MAX)) ||
-                   cpu - sup_cpu >= armNsToTicks(200000);
+        if (R_FAILED(svcGetInfo(&cpu, InfoType_ThreadTickCount, envGetMainThreadHandle(), UINT64_MAX))) {
+            cpu = UINT64_MAX;
+        }
+        u64 sup_delta = o2n_freeze_delta(sup_cpu, cpu);
+        bool ran = sup_delta >= armNsToTicks(200000);
         sup_cpu = cpu;
+        u64 wd_now;
+        if (R_FAILED(svcGetInfo(&wd_now, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, UINT64_MAX))) {
+            wd_now = UINT64_MAX;
+        }
         starved = !ran && __atomic_load_n(&g_o2n_reclaim_low, __ATOMIC_ACQUIRE) == 1
                       ? starved + 1
                       : 0;
@@ -1297,21 +1311,34 @@ static void run_wd_main(void *arg)
         uint64_t resumed = __atomic_load_n(&g_o2n_resume_ms, __ATOMIC_ACQUIRE);
         uint64_t gap = last_ms && ms >= last_ms ? ms - last_ms : 0;
         last_ms = ms;
+        uint64_t round = __atomic_load_n(&g_sup_rounds, __ATOMIC_RELAXED);
+        uint64_t pause = o2n_reclaim_pause_ns();
         if (resume != resumed || gap >= 1000) {
             /* A scheduling gap alone cannot prove a system suspend. */
-            o2n_freeze_request((O2nFreezeEvent){++event, ms, __atomic_load_n(&g_sup_rounds,
-                __ATOMIC_RELAXED), resumed, gap, (uint32_t)freeze.progress, 0, 0});
+            o2n_freeze_request((O2nFreezeEvent){
+                .event = ++event, .trigger = ms, .round = round, .resume = resumed, .gap = gap,
+                .frame = (uint32_t)freeze.progress, .trigger_frame = frame,
+                .step = g_o2n_step, .reclaim = g_o2n_reclaim_step, .prior_round = last_round,
+                .supervisor_ticks = sup_delta, .watchdog_ticks = o2n_freeze_delta(wd_cpu, wd_now),
+                .pause_ns = o2n_freeze_delta(last_pause, pause),
+            });
             freeze.armed = 0;
             resume = resumed;
         }
+        wd_cpu = wd_now;
+        last_round = round;
+        last_pause = pause;
         unsigned skipped;
         unsigned tier = o2n_freeze_due(&freeze, ms, frame, &skipped);
         if (tier) {
             if (freeze.next == skipped + 1) {
                 event++;
             }
-            o2n_freeze_request((O2nFreezeEvent){event, ms, __atomic_load_n(&g_sup_rounds,
-                __ATOMIC_RELAXED), resume, gap, frame, tier, skipped});
+            o2n_freeze_request((O2nFreezeEvent){
+                .event = event, .trigger = ms, .round = round, .resume = resume, .gap = gap,
+                .frame = frame, .tier = tier, .skipped = skipped,
+                .step = g_o2n_step, .reclaim = g_o2n_reclaim_step,
+            });
         }
         if (++look % WD_LOOKS_A_TICK) {
             continue;
@@ -2190,11 +2217,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     if (gi->resilience_bad_line) {
         O2N_ERR("SD policy: memory_pack_card_mib 0..1024, memory_pack_card_below 0..512, "
-                "memory_pack_card_layout scatter/log, memory_pack_card_warm on/off, "
+                "memory_pack_card_layout scatter/log, memory_pack_card_warm on/off, memory_pack_card_heap on/off, "
                 "memory_pack_burst off/on/urgent/auto");
         O2N_ERR("Other settings: memory_reserve_mib 0..256, memory_oom_wait 0..120 seconds, "
                 "gpu_pool_share_kib 0 or power of two 128..4096");
         O2N_ERR("On/off settings: audio_output_stream, movie_h264_scale_1080p, gpu_cold, "
+                "gpu_cold_pools, gpu_late_textures, "
                 "memory_pack_early, shader_code_giveback, tex_bind_convert, push_buffer_rows, "
                 "bc5_block_views");
         FAIL("%s line %u: line too long (max 639 bytes) or invalid setting. "
@@ -2392,7 +2420,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_reclaim_pack_setup(gi->memory_pack_early, gi->memory_pack_burst);
     o2n_reclaim_card_setup(path, gi->memory_pack_card_mib, gi->memory_pack_card_below,
                            gi->memory_pack_card_piece_kib, gi->memory_pack_card_layout,
-                           gi->memory_pack_card_warm);
+                           gi->memory_pack_card_warm, gi->memory_pack_card_heap);
     o2n_nvn_set_game_dir(path); /* its written files; the shader pack unless packed */
     /* A packed title's files (o2n/packed.h): the dump, the shader pack and
        movies.pack come from its own RomFS; what is written stays in the
@@ -3010,32 +3038,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
         o2n_hook_catalog_reset();
         u64 patch_start = armGetSystemTick();
-        /* The profile's code cave: fresh zero words at the end of what the
-           patch area holds so far, 16-byte aligned. */
-        uint32_t *cave = NULL;
-        uint64_t cave_addr = 0;
-        if (wrc == 0 && cave_bytes) {
-            O2nRewriteTarget *t = &targets[g_b.lay.cave_area];
-            t->patch_used = O2N_ALIGN_UP(t->patch_used, 4);
-            if (t->patch_used + cave_bytes / 4 > t->patch_cap) {
-                o2n_snprintf(rerr, sizeof(rerr), "no room in the patch area for the cave (0x%x "
-                             "bytes)", cave_bytes);
-                wrc = -1;
-            } else {
-                cave = t->patch + t->patch_used;
-                cave_addr = t->patch_addr + t->patch_used * 4;
-                g_b.cave = cave_addr;
-                g_b.cave_size = cave_bytes;
-                memset(cave, 0, cave_bytes);
-                O2N_INFO("patch cave: 0x%x bytes at patch+0x%lx", cave_bytes,
-                         (unsigned long)(t->patch_used * 4));
-                if (gi->code.count) {
-                    O2N_INFO("patch cave: %u word(s) from code lines, %u branch(es)",
-                             gi->code.count, gi->code.branch_count);
-                }
-                t->patch_used += cave_bytes / 4;
-            }
-        }
         /* The log reaches the card at each step from here to the game's
            entry, so a hang in boot shows where it stopped. */
         u64 flush_start = armGetSystemTick();
@@ -3087,6 +3089,30 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             } else {
                 O2N_INFO("scene size: fixed (dynamic resolution needs dynamic = on, an fps "
                          "limit and a floor below the render size)");
+            }
+        }
+        /* Code lines are unconditional, but only active boot patches need
+           direct branches. NRO patches are resolved separately at load. */
+        uint32_t *cave = NULL;
+        uint64_t cave_addr = 0;
+        if (wrc == 0 && cave_bytes) {
+            if (!o2n_layout_cave(&g_b.lay, targets, cave_bytes, &gi->code, use, nuse,
+                                 rerr, sizeof(rerr))) {
+                wrc = -1;
+            } else {
+                O2nRewriteTarget *t = &targets[g_b.lay.cave_area];
+                cave = t->patch + t->patch_used;
+                cave_addr = t->patch_addr + t->patch_used * 4;
+                g_b.cave = cave_addr;
+                g_b.cave_size = cave_bytes;
+                memset(cave, 0, cave_bytes);
+                O2N_INFO("patch cave: 0x%x bytes at patch area %u+0x%lx", cave_bytes,
+                         g_b.lay.cave_area, (unsigned long)(t->patch_used * 4));
+                if (gi->code.count) {
+                    O2N_INFO("patch cave: %u word(s) from code lines, %u branch(es)",
+                             gi->code.count, gi->code.branch_count);
+                }
+                t->patch_used += cave_bytes / 4;
             }
         }
         /* Branch words, now that every module and the cave have addresses. */
@@ -3321,6 +3347,21 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  o2n_pgate_k_min(cfg->fps_limit, kmax), cfg->fps_limit);
     }
     o2n_stall_set_samples(gi->stall_sample_s[0], gi->stall_sample_s[1]);
+    if (gi->dyn_ctl) {
+        uint64_t slot = 0;
+        for (uint32_t m = 0; m < g_b.lay.count; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            if (!strcmp(ml->name, "main") && gi->dyn_ctl + 8 <= ml->size) {
+                slot = g_b.dst + ml->offset + gi->dyn_ctl;
+                break;
+            }
+        }
+        if (!slot) {
+            FAIL("dyn_ctl main+0x%lx is outside main", (unsigned long)gi->dyn_ctl);
+        }
+        o2n_nvn_set_dyn_ctl(slot);
+        O2N_INFO("NVN: dyn_ctl main+0x%lx", (unsigned long)gi->dyn_ctl);
+    }
     o2n_nvn_set_discard_pool(gi->nvn_discard_pool);
     o2n_nvn_set_barrier_l2(gi->barrier_l2);
     o2n_nvn_set_bind_cache(gi->bind_cache);
@@ -3970,7 +4011,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_lzram_configure(cfg->ram_compression, gi->gpu_cold, gi->zram_hot_backoff,
                             gi->zram_store_mib);
         o2n_nvn_gpu_pools_on(gi->gpu_cold);
-        bool lazy = o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift, false);
+        o2n_nvn_set_cold_pools(gi->gpu_cold_pools);
+        o2n_nvn_set_late(gi->gpu_late_textures);
+        bool lazy = o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift,
+                                     gi->menu_memory_n && shift == 16);
         if (!o2n_reclaim_boot_ok()) {
             FAIL("%s", o2n_reclaim_boot_status());
         }
@@ -3983,9 +4027,19 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             FAIL("%s", o2n_reclaim_boot_status());
         } else if (!o2n_commit_wait_boot(gi->memory_oom_wait_s)) {
             FAIL("memory_oom_wait: could not release the probe mapping");
+        } else if (gi->menu_memory_n || gi->zram_applet_mib) {
+            /* All probes that release the entire heap have finished. */
+            uint64_t lent = o2n_zram_lend(gi->menu_memory, gi->menu_memory_n, gi->zram_applet_mib);
+            if (gi->menu_memory_n && !lent) {
+                o2n_commit_direct();
+            }
         }
     } else {
         O2N_INFO("memory = real: the game gets the real heap");
+    }
+    if (gi->zram_applet_mib) {
+        O2N_INFO("memory zram: Applet-backed slabs %lu MiB of %u MiB requested",
+                 (unsigned long)(o2n_zram_applet_bytes(&g_o2n_zram) >> 20), gi->zram_applet_mib);
     }
     o2n_logfile_pump();
 

@@ -1,9 +1,11 @@
 #include <assert.h>
+#include <pthread.h>
 #include <stdint.h>
 
 #include "nvn_range.h"
 #include "nvn_push_buffers.h"
 #include "o2n/nvn_guard.h"
+#include "o2n/nvn_vmap.h"
 #include "o2n/giveback.h"
 #include "o2n/gpumap.h"
 
@@ -26,8 +28,37 @@ static void check(O2nNvnRangeBounds r, uint64_t lo, uint64_t hi)
     assert(r.hi == hi);
 }
 
+static void cut_edges(void)
+{
+    const uint64_t page = 4096;
+    O2nNvnRangeBounds edges[2];
+    /* Exercise every byte alignment, including a sub-page cut, a cut
+       across a boundary and a cut with one or more whole chunks. */
+    const uint64_t lengths[] = {1, page, 3 * page, CHUNK, CHUNK + page, 3 * CHUNK};
+    for (uint64_t off = 0; off < CHUNK; off++) {
+        for (unsigned k = 0; k < sizeof(lengths) / sizeof(lengths[0]); k++) {
+            O2nNvnRangeBounds bytes = {BASE + off, BASE + off + lengths[k]};
+            O2nNvnRangeBounds pages = o2n_nvn_range_full_chunks(bytes, page);
+            O2nNvnRangeBounds whole = o2n_nvn_range_full_chunks(bytes, CHUNK);
+            unsigned count = o2n_nvn_cut_edges(pages, whole, edges);
+            uint64_t covered = whole.hi > whole.lo ? whole.hi - whole.lo : 0;
+            for (unsigned i = 0; i < count; i++) {
+                O2nNvnRangeBounds edge = edges[i];
+                assert(o2n_nvn_range_contains(bytes, edge));
+                assert(edge.lo < edge.hi && !(edge.lo % page) && !(edge.hi % page));
+                assert(edge.lo / CHUNK == (edge.hi - 1) / CHUNK);
+                assert(!o2n_nvn_range_overlaps(edge, whole));
+                assert(!i || edges[i - 1].hi <= edge.lo);
+                covered += edge.hi - edge.lo;
+            }
+            assert(covered == (pages.hi > pages.lo ? pages.hi - pages.lo : 0));
+        }
+    }
+}
+
 static void cut_texture(void)
 {
+    cut_edges();
     const uint64_t base = BASE + 0x5000, off = 0x21000, lead = 0x350000, kept = 0x4b000;
     const uint64_t start = off + lead, end = start + kept;
     O2nNvnRangeBounds tight = o2n_nvn_range_bounds(base, 0x92d6000, start, kept, CHUNK);
@@ -511,6 +542,59 @@ static bool low_span(uint64_t addr)
     return addr >= WINDOW && addr < WINDOW + CHUNK;
 }
 
+static void export_recovery(void)
+{
+    O2nNvnExportFailures a = {0}, b = {0};
+    uint32_t pending = 0;
+    o2n_nvn_export_result(&a, &pending, O2N_NVN_EXPORT_POOL, false);
+    o2n_nvn_export_result(&a, &pending, O2N_NVN_EXPORT_POOL, false);
+    assert(pending == 1);
+    uint64_t range = o2n_nvn_buffer_export(4096, 8192);
+    o2n_nvn_export_result(&b, &pending, range, false);
+    o2n_nvn_export_mapped(&a, &pending, 0, 0x200000, true);
+    assert(pending == 1);
+    o2n_nvn_export_mapped(&b, &pending, 4096, 8192, false);
+    assert(pending == 1);
+    o2n_nvn_export_mapped(&b, &pending, 0, 12288, false);
+    assert(!pending);
+    o2n_nvn_export_result(&a, &pending, o2n_nvn_texture_export(5, 1), false);
+    o2n_nvn_export_result(&a, &pending, o2n_nvn_texture_export(5, 2), true);
+    o2n_nvn_export_mapped(&a, &pending, 0, 0x200000, true);
+    assert(pending == 1);
+    o2n_nvn_export_result(&b, &pending, O2N_NVN_EXPORT_POOL, false);
+    o2n_nvn_export_finish(&a, &pending);
+    assert(pending == 1);
+    o2n_nvn_export_finish(&b, &pending);
+    assert(!pending);
+    o2n_nvn_export_result(&a, &pending, O2N_NVN_EXPORT_POOL, true);
+    assert(!pending);
+}
+
+static void compressed_mip_copy(void)
+{
+    /* BC5 1024x1024 L4..10 into 64x64 L0..6 at the end of a 2 MiB pool. */
+    const uint64_t offsets[] = {0, 0x1000, 0x1400, 0x1600, 0x1800, 0x1a00, 0x1c00};
+    for (unsigned i = 0; i < 7; i++) {
+        NvnCopyRegion r = {0, 0, 0, 64 >> i, 64 >> i, 1};
+        O2nNvnCopyMip src, dst;
+        assert(o2n_nvn_copy_mip(&src, 1024, 1024, i + 4, 4, 4, 16, 4, 0x155e00, &r));
+        assert(o2n_nvn_copy_mip(&dst, 64, 64, i, 4, 4, 16, 1, 0x1e00, &r));
+        assert(dst.offset == offsets[i]);
+        assert(dst.offset + dst.bytes <= 0x1e00);
+        assert(0x1fc600 + dst.offset + dst.bytes <= 0x200000);
+        assert(o2n_nvn_copy_whole_mip(&src, &dst, &r, &r, 4, 4));
+        assert(!o2n_nvn_copy_mip(&dst, 64, 64, i, 4, 4, 16, 1, offsets[i] + dst.bytes - 1, &r));
+        r.height++;
+        assert(!o2n_nvn_copy_mip(&dst, 64, 64, i, 4, 4, 16, 1, 0x1e00, &r));
+    }
+    NvnCopyRegion partial = {4, 0, 0, 60, 64, 1};
+    O2nNvnCopyMip m;
+    assert(o2n_nvn_copy_mip(&m, 64, 64, 0, 4, 4, 8, 1, 0x800, &partial));
+    assert(!o2n_nvn_copy_whole_mip(&m, &m, &partial, &partial, 4, 4));
+    partial.x = -1;
+    assert(!o2n_nvn_copy_mip(&m, 64, 64, 0, 4, 4, 8, 1, 0x800, &partial));
+}
+
 static void failed_offsets(void)
 {
     uint64_t limit = 4 * WINDOW;
@@ -654,8 +738,135 @@ static void missing_images(void)
     assert(o2n_nvn_bad_binding(handle, true, dummy, tic, 0, low_span));
 }
 
+static void virtual_extent(void)
+{
+    const uint64_t page = O2N_VMAP_PAGE, lo = 1, hi = 2 * page - 1;
+    O2nVmapRun a = {.size = page, .pslot = 1};
+    O2nVmapRun b = {.voff = page, .size = page, .pslot = 2};
+    uint64_t covered = 0;
+    assert(o2n_vmap_image_part(&b, lo, hi, false, true, 2, 2, page, &covered));
+    assert(covered == page - 1);
+    assert(o2n_vmap_image_part(&a, lo, hi, false, true, 1, 1, page, &covered));
+    assert(covered == hi - lo);
+    covered = 0;
+    assert(o2n_vmap_image_part(&a, lo, hi, false, true, 1, 1, page, &covered));
+    assert(covered < hi - lo); /* copied TIC, second page removed */
+    assert(!o2n_vmap_image_part(&b, lo, hi, false, false, 2, 2, page, &covered));
+    assert(!o2n_vmap_image_part(&b, lo, hi, true, true, 2, 2, page, &covered));
+    assert(!o2n_vmap_image_part(&b, lo, hi, false, true, 2, 3, page, &covered));
+    assert(!o2n_vmap_image_part(&b, lo, hi, false, true, 2, 2, page - 1, &covered));
+    assert(covered == page - 1);
+}
+
+/* Hold both claims until both contenders have reported their result.
+   A failed pin can transiently veto retirement, but both cannot succeed. */
+enum { WINREL_ROUNDS = 4096 };
+typedef struct {
+    O2nPremapPins pins;
+    atomic_uint start, ready, release, done;
+    bool pinned;
+} PinRace;
+
+static void *window_lookup(void *arg)
+{
+    PinRace *r = arg;
+    for (unsigned i = 1; i <= WINREL_ROUNDS; i++) {
+        while (atomic_load(&r->start) != i) {
+        }
+        unsigned pin = o2n_nvn_pin(&r->pins, BASE, CHUNK);
+        r->pinned = pin != O2N_NVN_PREMAP_COUNT;
+        atomic_store(&r->ready, i);
+        while (atomic_load(&r->release) != i) {
+        }
+        if (r->pinned) {
+            o2n_nvn_unpin(&r->pins, pin);
+        }
+        atomic_store(&r->done, i);
+    }
+    return NULL;
+}
+
+static void overlapping_lookups(void)
+{
+    PinRace r = {0};
+    pthread_t thread;
+    O2nNvnRangeBounds bytes = {BASE, BASE + WINDOW};
+    assert(!pthread_create(&thread, NULL, window_lookup, &r));
+    for (unsigned i = 1; i <= WINREL_ROUNDS; i++) {
+        atomic_store(&r.start, i);
+        unsigned adjacent = o2n_nvn_pin(&r.pins, bytes.hi, CHUNK);
+        while (atomic_load(&r.ready) != i) {
+        }
+        assert(r.pinned && adjacent < O2N_NVN_PREMAP_COUNT);
+        assert(o2n_nvn_pinned(&r.pins, bytes.hi, CHUNK));
+        o2n_nvn_unpin(&r.pins, adjacent);
+        /* Releasing the adjacent claim must leave the first lookup intact. */
+        assert(!o2n_nvn_winrel_begin(&r.pins, bytes, (O2nNvnRangeUsers){0}, false, true));
+        atomic_store(&r.release, i);
+        while (atomic_load(&r.done) != i) {
+        }
+        assert(o2n_nvn_winrel_begin(&r.pins, bytes, (O2nNvnRangeUsers){0}, false, true));
+        o2n_nvn_winrel_end(&r.pins);
+    }
+    assert(!pthread_join(thread, NULL));
+}
+
+static void window_pin_race(void)
+{
+    PinRace r = {0};
+    pthread_t thread;
+    O2nNvnRangeBounds bytes = {BASE, BASE + WINDOW};
+    assert(!pthread_create(&thread, NULL, window_lookup, &r));
+    for (unsigned i = 1; i <= WINREL_ROUNDS; i++) {
+        atomic_store(&r.start, i);
+        bool claimed = o2n_nvn_winrel_begin(&r.pins, bytes, (O2nNvnRangeUsers){0}, false, true);
+        while (atomic_load(&r.ready) != i) {
+        }
+        assert(!claimed || !r.pinned);
+        if (claimed) {
+            o2n_nvn_winrel_end(&r.pins);
+        }
+        atomic_store(&r.release, i);
+        while (atomic_load(&r.done) != i) {
+        }
+        assert(!r.pins.unmapping && !o2n_nvn_pinned(&r.pins, BASE, WINDOW));
+    }
+    assert(!pthread_join(thread, NULL));
+}
+
+static void pool_failure_safety(void)
+{
+    const uint64_t end = 1ull << 40;
+    assert(!o2n_nvn_image_address(0, 0xd0000, CHUNK));
+    assert(!o2n_nvn_image_address(UINT64_MAX, 0xd0000, CHUNK));
+    assert(!o2n_nvn_image_address(end - CHUNK, CHUNK, CHUNK));
+    assert(!o2n_nvn_image_address(end - CHUNK, 1, CHUNK));
+    assert(o2n_nvn_image_address(BASE, 0xd0000, CHUNK) == BASE + 0xd0000);
+    assert(o2n_nvn_image_address(end - CHUNK, 0, CHUNK) == end - CHUNK);
+    assert(o2n_nvn_tic_limit(0) == 1ull << 32);
+    assert(o2n_nvn_tic_limit(2 * WINDOW) > 0xd0000);
+    assert(!o2n_nvn_pool_retry_due(0, UINT64_MAX));
+    for (uint32_t call = 0; call < 2964; call++) {
+        assert(!o2n_nvn_pool_retry_due(3000, call));
+    }
+    assert(o2n_nvn_pool_retry_due(3000, 3000));
+    assert(o2n_nvn_opaque_texture_op(0xdeb80000));
+    assert(o2n_nvn_opaque_texture_op(0xddb80000));
+    assert(o2n_nvn_opaque_texture_op(0xdf500000));
+    assert(o2n_nvn_opaque_texture_op(0xeb100000));
+    assert(!o2n_nvn_opaque_texture_op(0xeb180000));
+    assert(!o2n_nvn_opaque_texture_op(0xdf480000));
+    assert(!o2n_nvn_opaque_texture_op(0xc0380000));
+}
+
 int main(void)
 {
+    pool_failure_safety();
+    window_pin_race();
+    overlapping_lookups();
+    virtual_extent();
+    export_recovery();
+    compressed_mip_copy();
     failed_offsets();
     assert(o2n_nvn_batch_cap(0, 32, 32, true, true) == 0);
     assert(o2n_nvn_batch_cap(524288, 32, 32, true, true) == 1048576);

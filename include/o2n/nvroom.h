@@ -8,10 +8,9 @@
  * When it is used up nvdrv answers 0x1000 (libnx: 0x235c) and the GPU
  * driver's side may stop, which takes the whole console down (EVT213: an
  * Atmosphere fatal screen after GetStatus read 0 KiB free; nvdrv never set
- * the 0x1000 error word the runtime waited for). So the runtime reads what
- * is free before each new handle or mapping (gfx_service.c wraps
- * nvMapCreate and nvAddressSpaceMap) and refuses it well before the end:
- * that texture or buffer is not drawn, the console stays up.
+ * the 0x1000 error word the runtime waited for). Check each new handle and
+ * bound the age and mapping count of the sample used by both GPU mapping
+ * wrappers. The separate floors leave room for essential service work.
  * Portable: tested on the host.
  */
 
@@ -73,6 +72,87 @@ static inline int o2n_nv_room_level(bool known, uint64_t free_bytes, int what)
         return O2N_NV_ROOM_REFUSE;
     }
     return free_bytes < O2N_NV_LOW_BYTES ? O2N_NV_ROOM_LOW : O2N_NV_ROOM_OK;
+}
+
+/* One atomic snapshot of free bytes and the sample time in milliseconds.
+   Leave the high bit of the byte count for a failed refresh (the transfer
+   arena is at most 24 MiB). An unknown sample is distinct from zero free.
+   Only the reader that claimed refresh publishes. No caller waits for it. */
+#define O2N_NV_UNKNOWN 0x7fffffffu
+#define O2N_NV_STALE 0x80000000u
+#define O2N_NV_CACHE_INIT { .sample = O2N_NV_UNKNOWN }
+
+typedef struct {
+    uint64_t sample;
+    uint32_t reading, maps;
+    uint32_t refreshes, failures, bursts;
+} O2nNvCache;
+
+static inline uint32_t o2n_nv_cached_bytes(uint64_t sample)
+{
+    return (uint32_t)sample & ~O2N_NV_STALE;
+}
+
+static inline int o2n_nv_cached_level(uint64_t sample, int what)
+{
+    uint32_t bytes = o2n_nv_cached_bytes(sample);
+    int level = o2n_nv_room_level(bytes != O2N_NV_UNKNOWN, bytes, what);
+    /* Do not issue an unlimited burst against a failed probe. Preserve the
+       last known stop level and the command ring's separate floor. */
+    if ((sample & O2N_NV_STALE) && what != O2N_NV_FOR_SERVICE && level < O2N_NV_ROOM_REFUSE) {
+        return O2N_NV_ROOM_REFUSE;
+    }
+    return level;
+}
+
+/* A large run of mappings on existing handles can consume the margin in
+   less than a millisecond. Count admitted attempts, including the handle
+   that triggered the last read and mappings that failed in the driver.
+   A rejected mapping never drives the burst counter or bypasses backoff. */
+static inline bool o2n_nv_probe_due(uint64_t sample, uint32_t now, uint32_t maps, int what,
+                                   bool mapping, bool *burst)
+{
+    uint32_t age = now - (uint32_t)(sample >> 32);
+    uint32_t bytes = o2n_nv_cached_bytes(sample);
+    *burst = false;
+    if (sample & O2N_NV_STALE) {
+        return age >= 2;
+    }
+    bool low = bytes < O2N_NV_LOW_BYTES;
+    if (bytes == O2N_NV_UNKNOWN || age >= (low ? 2u : 16u)) {
+        return true;
+    }
+    if (mapping && bytes >= o2n_nv_floor(what)) {
+        uint32_t budget = bytes - o2n_nv_floor(what) < (64u << 10) ? 1u : low ? 8u : 64u;
+        *burst = maps >= budget;
+    }
+    return *burst;
+}
+
+static inline bool o2n_nv_probe_begin(O2nNvCache *c)
+{
+    uint32_t zero = 0;
+    if (!__atomic_compare_exchange_n(&c->reading, &zero, 1, false, __ATOMIC_ACQUIRE,
+                                     __ATOMIC_RELAXED)) {
+        return false;
+    }
+    /* Count concurrent admissions from before the IPC, never erase them
+       when the reply arrives. */
+    __atomic_store_n(&c->maps, 0, __ATOMIC_RELAXED);
+    return true;
+}
+
+static inline uint64_t o2n_nv_probe_end(O2nNvCache *c, uint32_t now, bool ok, uint32_t bytes)
+{
+    if (!ok) {
+        uint64_t prior = __atomic_load_n(&c->sample, __ATOMIC_RELAXED);
+        bytes = o2n_nv_cached_bytes(prior) | O2N_NV_STALE;
+        __atomic_add_fetch(&c->failures, 1, __ATOMIC_RELAXED);
+    }
+    uint64_t sample = ((uint64_t)now << 32) | bytes;
+    __atomic_store_n(&c->sample, sample, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->reading, 0, __ATOMIC_RELEASE);
+    return sample;
 }
 
 /* Texture blocks whose last texture went, waiting for the GPU to be done

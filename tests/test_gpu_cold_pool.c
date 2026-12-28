@@ -1,5 +1,6 @@
 /* Link with src/common/gpu_cold_pool.c and -llz4. */
 #include "o2n/gpu_cold_pool.h"
+#include "o2n/cold.h"
 #include "o2n/reclaim.h"
 
 #include <assert.h>
@@ -77,6 +78,9 @@ static uint64_t milliseconds(void *ctx)
 
 int main(void)
 {
+    assert(!o2n_cold_fenced(5, 5, 9, 9)); /* armed before the last use */
+    assert(!o2n_cold_fenced(5, 6, 9, 8));
+    assert(o2n_cold_fenced(5, 6, 9, 9));
     assert(!o2n_gpu_cold_partial(0x21, 144ull << 20, 16, 0, false));
     assert(!o2n_gpu_cold_partial(0x21, 86ull << 20, 22016, 86ull << 20, false));
     assert(!o2n_gpu_cold_partial(0x64, SIZE, 16, SIZE, true));
@@ -93,6 +97,29 @@ int main(void)
     assert(!o2n_gpu_cold_allowed(SIZE, 300, 1, false, true));
     assert(!o2n_gpu_cold_allowed(SIZE, 300, 0, true, true));
     assert(!o2n_gpu_cold_allowed(SIZE, 300, 0, false, false));
+    O2nColdSample sample = {.bytes = SIZE, .pages = 16, .texture_bytes = SIZE, .flags = 0x21,
+                            .known = true, .tracked = true, .fenced = true, .idle = 300};
+    assert(!o2n_gpu_cold_blockers(sample));
+    for (unsigned mask = 0; mask < 1024; mask++) {
+        O2nColdSample s = sample;
+        if (mask & O2N_COLD_FLAGS) s.flags = 0xe2;
+        if (mask & O2N_COLD_BACKING) s.pages = 0;
+        if (mask & O2N_COLD_UNTRACKED) s.tracked = false;
+        if (mask & O2N_COLD_TEXTURE) s.active = true;
+        if (mask & O2N_COLD_DESC) s.descriptors = true;
+        if (mask & O2N_COLD_MAPPED) s.mapped = true;
+        if (mask & O2N_COLD_WRITE) s.writable = true;
+        if (mask & O2N_COLD_FENCE) s.fenced = false;
+        if (mask & O2N_COLD_RECENT) s.idle--;
+        if (mask & O2N_COLD_UNKNOWN_DESC) s.live = -1;
+        assert(o2n_gpu_cold_blockers(s) == mask);
+        bool prior = s.known && s.tracked && !s.active && !s.descriptors && !s.mapped &&
+                     o2n_gpu_cold_partial(s.flags, s.bytes, s.pages, s.texture_bytes, true) &&
+                     o2n_gpu_cold_allowed(s.bytes, s.idle, s.live, s.writable, s.fenced);
+        assert(prior == !mask);
+    }
+    sample.live = 3;
+    assert(o2n_gpu_cold_blockers(sample) == O2N_COLD_DESC);
     o2n_gpu_cold_begin(&table, 1, 1);
     o2n_gpu_cold_begin(&table, 2, 2);
     uint64_t a = o2n_gpu_cold_target(1, 1), b = o2n_gpu_cold_target(2, 2);

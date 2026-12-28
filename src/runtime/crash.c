@@ -15,6 +15,7 @@
 #include "o2n/commit.h"
 #include "o2n/gate.h"
 #include "o2n/giveback.h"
+#include "o2n/mem_wait.h"
 #include "o2n/log.h"
 #include "o2n/util.h"
 #include "o2n/zram.h"
@@ -108,13 +109,11 @@ static void record_dump(unsigned reg, uint64_t addr)
             reg, (unsigned long)addr, o2n_gb_is_out(g, addr),
             o2n_gb_kept_reused(&g_o2n_gb_keep, g, addr, 1), count, events[0], events[1],
             events[2], events[3], events[4], events[5], events[6], events[7]);
-    if (!o2n_pause_try()) {
+    if (!o2n_gb_try_reclaim(&g_o2n_phys_owner)) {
         return;
     }
-    uint64_t none = 0;
-    if (!__atomic_compare_exchange_n(&g_o2n_phys_owner, &none, UINT64_MAX, false,
-                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        o2n_pause_unlock();
+    if (!o2n_pause_try()) {
+        o2n_phys_released();
         return;
     }
     O2nZramCheck check;
@@ -137,8 +136,8 @@ static void record_dump(unsigned reg, uint64_t addr)
         }
         __atomic_store_n(&g_o2n_gb_gpu_unmap, 0, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&g_o2n_phys_owner, 0, __ATOMIC_RELEASE);
     o2n_pause_unlock();
+    o2n_phys_released();
     if (found) {
         O2N_ERR("  zram audit: block=%lx seq=%u/%u stage=%s rc=%x full=%u fault=%u card=%u "
                 "before=%lx decoded=%lx copy=%lx resume=%lx",

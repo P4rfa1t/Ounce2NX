@@ -35,6 +35,71 @@ static inline bool o2n_restore_recent(uint64_t last, uint64_t now)
 
 bool o2n_restore_lock_wanted(void);
 
+/* Supervisor diagnostics only. Forecast margins are possible future demand,
+   never additional resident bytes. Require a full second of stable headroom. */
+typedef enum {
+    O2N_PRESSURE_NORMAL, O2N_PRESSURE_WATCH, O2N_PRESSURE_TIGHT, O2N_PRESSURE_RECOVER
+} O2nPressureState;
+
+typedef struct {
+    O2nPressureState state;
+    uint64_t stable_since, peak_hint, samples[4];
+} O2nPressureSample;
+
+static inline void o2n_pressure_sample(O2nPressureSample *s, uint64_t tick, uint64_t free_bytes,
+                                       uint64_t hint, bool falling, bool failed)
+{
+    uint64_t after = free_bytes > hint ? free_bytes - hint : 0;
+    if (hint > s->peak_hint) {
+        s->peak_hint = hint;
+    }
+    if (failed || after < (96ull << 20) ||
+        (s->state == O2N_PRESSURE_TIGHT && after < (160ull << 20))) {
+        s->state = O2N_PRESSURE_TIGHT;
+    } else if (falling || after < (256ull << 20)) {
+        s->state = O2N_PRESSURE_WATCH;
+    } else if (s->state != O2N_PRESSURE_NORMAL) {
+        if (s->state != O2N_PRESSURE_RECOVER) {
+            s->state = O2N_PRESSURE_RECOVER;
+            s->stable_since = tick;
+        } else if (tick - s->stable_since >= 19200000ull) {
+            s->state = O2N_PRESSURE_NORMAL;
+        }
+    }
+    s->samples[s->state]++;
+}
+
+/* One SD reader. Count demand latency from enqueue through publication.
+   Report the upper edge of the p95 bucket in ms, UINT32_MAX above 8192 ms. */
+typedef struct { uint64_t bins[15]; } O2nReadLatency;
+
+static inline void o2n_read_latency_add(O2nReadLatency *h, uint64_t ns)
+{
+    unsigned bin = 0;
+    while (bin < 14 && ns > (1000000ull << bin)) {
+        ++bin;
+    }
+    __atomic_add_fetch(&h->bins[bin], 1, __ATOMIC_RELAXED);
+}
+
+static inline uint32_t o2n_read_latency_p95(const O2nReadLatency *h, uint64_t *count)
+{
+    uint64_t bins[15], n = 0;
+    for (unsigned i = 0; i < 15; ++i) {
+        bins[i] = __atomic_load_n(&h->bins[i], __ATOMIC_RELAXED);
+        n += bins[i];
+    }
+    *count = n;
+    uint64_t rank = n - n / 20;
+    for (unsigned i = 0; i < 14; ++i) {
+        if (rank <= bins[i]) {
+            return n ? 1u << i : 0;
+        }
+        rank -= bins[i];
+    }
+    return UINT32_MAX;
+}
+
 /* NPDM priority range is 24..59. Larger numbers run later. */
 #define O2N_RELIEF_PRIORITY 59
 

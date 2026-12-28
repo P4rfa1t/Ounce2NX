@@ -382,10 +382,32 @@ int main(void)
     assert(o2n_game_info_load(&gi, MAIN) && gi.shader_memory_compact && !gi.mem_bad_line);
     write_file(MAIN, "shader_memory_compact = bad\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && !gi.shader_memory_compact && gi.mem_bad_line == 1);
-    write_file(MAIN, "zram_store_mib = 64\ntitle_id = 1\n");
+    write_file(MAIN, "zram_store_mib = 64\nzram_applet_mib = 96\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && gi.zram_store_mib == 64 && !gi.mem_bad_line);
+    assert(gi.zram_applet_mib == 96);
+    write_file(MAIN, "zram_applet_mib = 193\ntitle_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.zram_applet_mib && gi.mem_bad_line == 1);
     write_file(MAIN, "zram_store_mib = 65\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && gi.zram_store_mib == 32 && gi.mem_bad_line == 1);
+    assert(!gi.zram_applet_mib);
+    write_file(MAIN, "title_id = 1\nlazy_alias = off\nmenu_memory = 0x31000 8192\n"
+                     "menu_memory = 4096 0x1000\ndyn_ctl = 0x123450\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.menu_memory_n == 2 && !gi.mem_bad_line);
+    assert(gi.menu_memory[0].at == 0x31000 && gi.menu_memory[0].size == 8192 &&
+           gi.menu_memory[1].at == 4096 && gi.dyn_ctl == 0x123450);
+    write_file(MAIN, "title_id = 1\nmenu_memory = 0x5439000 0xb40000\n"
+                     "menu_memory = 0x2bc9d000 0xa00000\nmenu_memory = 0x599a4000 0xa00000\n"
+                     "menu_memory = 0x5b37a000 0x1400000\nmenu_memory = 0x733a0000 0x1555000\n"
+                     "menu_memory = 0x74dfb000 0x8400000\ndyn_ctl = 0x4c47e60\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.menu_memory_n == 6 && !gi.mem_bad_line);
+    assert(gi.menu_memory[3].at + gi.menu_memory[3].size == 0x5c77a000 &&
+           gi.menu_memory[5].size == 0x8400000 && gi.dyn_ctl == 0x4c47e60);
+    write_file(MAIN, "title_id = 1\nmenu_memory = 0 4096\nmenu_memory = 0 8192\n"
+                     "menu_memory = 1 4096\nmenu_memory = 4096 0\ndyn_ctl = 7\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.menu_memory_n == 1 &&
+           gi.mem_bad_line == 3 && !gi.dyn_ctl);
+    write_file(MAIN, "title_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.menu_memory_n && !gi.dyn_ctl);
     char long_line[768];
     snprintf(long_line, sizeof(long_line), "title_id = 1\n%-639s%s\nlog_sync_ms = invalid\n",
              "log_write_ms = 0", "log_sync_ms = 1");

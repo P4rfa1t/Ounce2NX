@@ -1,3 +1,4 @@
+#include "ledger_sources.h"
 #include "o2n/cardq.h"
 /* RomFS reads on game threads (GAME_THREAD_OBJS: -mgeneral-regs-only, no
    libnx or libc state). See o2n/romfs_io.h. */
@@ -331,10 +332,18 @@ void o2n_romfs_io_set(const O2nRomfsImage *img, const O2nRomfsHandle *handles,
     __atomic_store_n(&g_base.img, img, __ATOMIC_RELEASE);
 }
 
+static uint64_t g_scratch_bytes;
+
+uint64_t o2n_ledger_romfs(void)
+{
+    return __atomic_load_n(&g_scratch_bytes, __ATOMIC_ACQUIRE);
+}
+
 void o2n_romfs_io_init_image(const O2nRomfsHandle *image, uint64_t total_size)
 {
     g_view = NULL;
     g_packed_size = total_size;
+    __atomic_store_n(&g_scratch_bytes, 0, __ATOMIC_RELEASE);
     o2n_memset(&g_ahead, 0, sizeof(g_ahead));
     __atomic_store_n(&g_packed, image, __ATOMIC_RELEASE);
 }
@@ -342,6 +351,9 @@ void o2n_romfs_io_init_image(const O2nRomfsHandle *image, uint64_t total_size)
 void o2n_romfs_io_init_view(const O2nRomfsView *view, const O2nRomfsHandle *base,
                             const O2nRomfsHandle *delta, uint8_t *base_extra, uint8_t *delta_extra)
 {
+    uint8_t *seen[4];
+    unsigned count = 0;
+    uint64_t scratch = 0;
     for (unsigned layer = 0; layer < (view->delta ? 2u : 1u); ++layer) {
         const O2nRomfsReader *src = layer ? view->delta : view->base;
         const O2nRomfsImgManifest *m = &src->manifest;
@@ -354,6 +366,16 @@ void o2n_romfs_io_init_view(const O2nRomfsView *view, const O2nRomfsHandle *base
             slot->reader.ctx = slot;
             slot->reader.physical = physical_read;
             slot->reader.scratch = i ? (layer ? delta_extra : base_extra) : src->scratch;
+            if (m->block_size && slot->reader.scratch) {
+                unsigned j = 0;
+                while (j < count && seen[j] != slot->reader.scratch) {
+                    j++;
+                }
+                if (j == count) {
+                    seen[count++] = slot->reader.scratch;
+                    scratch += O2N_ROMFS_SCRATCH(m->block_size);
+                }
+            }
             /* Boot may still use its reader to validate movie patches. */
             slot->reader.page = slot->reader.cached = UINT64_MAX;
             if (m->block_size) {
@@ -362,6 +384,7 @@ void o2n_romfs_io_init_view(const O2nRomfsView *view, const O2nRomfsHandle *base
             }
         }
     }
+    __atomic_store_n(&g_scratch_bytes, scratch, __ATOMIC_RELEASE);
     g_view = view;
     g_packed_size = view->size;
     o2n_memset(&g_ahead, 0, sizeof(g_ahead));
@@ -527,7 +550,9 @@ static uint32_t storage_read(const O2nRomfsHandle *h, uint64_t off, uint64_t add
 {
     uint8_t *m = (uint8_t *)armGetTls();
     o2n_romfs_storage_read_msg(m, h->object, off, addr, size);
+    o2n_cardq_sync_begin(&g_o2n_cardq);
     uint32_t rc = svcSendSyncRequest(h->session);
+    o2n_cardq_sync_end(&g_o2n_cardq);
     if (rc) {
         return rc;
     }
@@ -573,7 +598,9 @@ uint32_t o2n_romfs_file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t add
     o2n_wr32(p + 8, 0); /* Read */
     o2n_wr64(p + 24, off);
     o2n_wr64(p + 32, size);
+    o2n_cardq_sync_begin(&g_o2n_cardq);
     uint32_t rc = svcSendSyncRequest(h->session);
+    o2n_cardq_sync_end(&g_o2n_cardq);
     if (rc) {
         return rc;
     }

@@ -39,10 +39,29 @@ class NvRoom(unittest.TestCase):
                      'nvAddressSpaceUnmap'):
             self.assertTrue(re.search(r'--wrap=' + name + r'(\s|$)', make), name)
             self.assertIn('__wrap_' + name + '(', svc)
-        # A new handle reads GetStatus now; a mapping goes by the last reading.
+        # New handles force GetStatus. Both forms of mapping share the probe budget.
+        self.assertIn('nv_level(what, read, !read,', body(svc, 'static bool nv_room('))
+        level = body(svc, 'static int nv_level(')
+        self.assertIn('o2n_nv_probe_due(', level)
+        self.assertIn('nv_status_read(', level)
+        self.assertIn('nv_level(', body(svc, 'bool o2n_nv_room_low('))
         self.assertIn('nv_room(true,', body(svc, 'Result __wrap_nvMapCreate('))
         self.assertIn('nv_room(false,', body(svc, 'Result __wrap_nvAddressSpaceMap('))
         self.assertIn('nv_room(false,', body(svc, 'Result __wrap_nvAddressSpaceMapFixed('))
+
+    def test_deferred_textures_raw_addresses_and_rings(self):
+        dk = (ROOT / 'src/runtime/nvn_dk.c').read_text(encoding='utf-8')
+        cold = (ROOT / 'src/runtime/nvn_cold.inc').read_text(encoding='utf-8')
+        guarded = body(cold, 'static uint32_t cold_fill_guarded(')
+        self.assertLess(guarded.index('o2n_nv_for(O2N_NV_FOR_TEXTURE)'), guarded.index('cold_fill('))
+        self.assertLess(guarded.index('cold_fill('), guarded.index('o2n_nv_for(previous)'))
+        window = body(dk, 'static NvnRange *range_get(')
+        self.assertIn('raw ? O2N_NV_FOR_ANY : O2N_NV_FOR_TEXTURE', window)
+        self.assertIn('share_range(slot, h, purpose)', window)
+        self.assertIn('fallback ? BACK_WINDOW : BACK_NORMAL, true)', dk)
+        self.assertIn('o2n_nv_for(O2N_NV_FOR_SERVICE);\n    r->ring = memblock_create(', dk)
+        svc = (ROOT / 'src/runtime/gfx_service.c').read_text(encoding='utf-8')
+        self.assertIn('g_nv_refused_tex', body(svc, 'void o2n_nv_status_text('))
 
     def test_texture_floor_covers_lazy_mappings_on_existing_handles(self):
         dk = (ROOT / 'src/runtime/nvn_dk.c').read_text(encoding='utf-8')

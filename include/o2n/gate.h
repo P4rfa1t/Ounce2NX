@@ -54,7 +54,7 @@ static inline bool o2n_gate_address_mismatch(const uint32_t *word, bool signal,
 }
 
 #define O2N_GATE_MAX_MODULES 16
-#define O2N_GATE_MAX_HIDDEN (O2N_GATE_MAX_MODULES + 3)
+#define O2N_GATE_MAX_HIDDEN (O2N_GATE_MAX_MODULES + 4)
 
 typedef struct {
     uint64_t x[16]; /* x0..x15 */
@@ -339,6 +339,8 @@ typedef struct {
 extern O2nGatePhys g_o2n_gate_phys;
 /* Kernel backing of a physical mapping, without the gate's logical overlay. */
 uint32_t o2n_gate_phys_query(uint64_t addr, uint64_t *end, bool *resident);
+/* Boot only. The NVN probe owns a fresh, chunk-aligned range in lazy_side. */
+uint32_t o2n_gate_gb_probe(uint64_t addr, uint64_t size, bool map);
 /* A status line about them (supervisor), when something changed since the
    last one or final; nothing before the game's first map. */
 void o2n_gate_phys_status(bool final);

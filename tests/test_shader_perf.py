@@ -45,6 +45,59 @@ def module(stage, payload=b"code!", scratch=0):
 
 
 class ShaderBuildTests(unittest.TestCase):
+    def test_elliot_indirect_bases(self):
+        guard = load('elliot_prepare', 'games/the-adventures-of-elliot-the-millennium-tales/prepare_shaders.py')
+        data = b'void main()\n{\n    syntheticCopy();\n}\n'
+        with self.assertRaises(ValueError):
+            guard.guard(data)
+        digest = hashlib.sha256(data).hexdigest()
+        stock = Path(guard.__file__).with_name('stock.tsv').read_text().splitlines()
+        local = ['740169b315faedb9', '8caabba313298f52']
+        self.assertCountEqual([line.split()[0] for line in stock] + local, guard.LAYOUTS)
+        for key, start, count in (
+                (guard.COPY, 0, 3), (guard.CULL, 6, 15),
+                ('dc98128f9dae8ff1', 6, 15), ('baec17211b012730', 6, 7),
+                ('0b8b11f58f5f2cd4', 0, 5), ('fe2c8180ef81a613', 0, 4),
+                ('450ce3df88f4500d', 0, 1), ('527ec0fac20441ad', 0, 3),
+                ('51d05aa55ccc499a', 0, 2), ('740169b315faedb9', 2, 3),
+                ('8caabba313298f52', 6, 8)):
+            self.assertEqual(guard.LAYOUTS[key][1:], (start, count))
+            with self.subTest(key=key), mock.patch.dict(guard.LAYOUTS, {key: (digest, start, count)}):
+                result = guard.guard(data, key)
+                self.assertEqual(result, guard.guard(data.replace(b'\n', b'\r\n'), key))
+                self.assertTrue(result.endswith(data[len(guard.ENTRY):]))
+                self.assertEqual(result.count(b'return;'), count)
+                for index in range(count):
+                    vector = index + start // 4
+                    fields = (f'cp_c3.data[{vector}].xyz' if start == 0 else
+                              f'vec3(cp_c3.data[{vector}].zw, cp_c3.data[{vector + 1}].x)')
+                    name = f'o2nRow{index}'
+                    self.assertIn(f'{name} = floatBitsToUint({fields})'.encode(), result)
+                    self.assertIn((f'if ({name}.z != 0u && {name}.y == 0u && '
+                                   f'{name}.x < 0x4000000u) return;').encode(), result)
+                with self.assertRaises(ValueError):
+                    guard.guard(result, key)
+
+    def test_elliot_partial_selection_and_bad_source(self):
+        guard = load('elliot_prepare', 'games/the-adventures-of-elliot-the-millennium-tales/prepare_shaders.py')
+        data = b'void main()\n{\n    syntheticWork();\n}\n'
+        layout = (hashlib.sha256(data).hexdigest(), 6, 15)
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(guard.LAYOUTS, {guard.CULL: layout}):
+            root = Path(temp)
+            out = root / 'out'
+            (root / (guard.CULL + '.glsl.gz')).write_bytes(gzip.compress(data))
+            argv = ['prepare_shaders.py', temp, '--out', str(out), '--stock-only', guard.CULL]
+            with mock.patch.object(sys, 'argv', argv):
+                guard.main()
+            target = out / (guard.CULL + '.glsl')
+            self.assertEqual(target.read_bytes(), guard.guard(data, guard.CULL))
+            self.assertFalse((out / (guard.COPY + '.glsl')).exists())
+            target.write_bytes(b'previous')
+            (root / (guard.COPY + '.glsl.gz')).write_bytes(gzip.compress(b'unknown'))
+            with mock.patch.object(sys, 'argv', argv + [guard.COPY]), self.assertRaises(ValueError):
+                guard.main()
+            self.assertEqual(target.read_bytes(), b'previous')
+
     def test_raw_window_slots(self):
         for offset in range(6):
             slot = sp.sbuf_slot("cs", {"cb_slot": 255, "cb_offset": offset})
@@ -2179,6 +2232,19 @@ class ShaderPackTests(unittest.TestCase):
                 self.assertEqual(blob[8:12], bytes((1, 18, 3, 24)))
                 self.assertEqual(sp.entry_dksh(blob), dksh)
 
+    def test_part_count_and_size_limits(self):
+        with mock.patch.object(sp, "MAX_ENTRIES", 2):
+            parts = sp.split_parts([b"a", b"b", b"c", b"d", b"e"], 1024)
+            self.assertEqual([list(p) for p in parts], [[0, 1], [2, 3], [4]])
+            self.assertEqual([list(p) for p in sp.split_parts([b"a" * 8, b"b" * 8], 48)],
+                             [[0], [1]])
+            with self.assertRaisesRegex(ValueError, "does not fit"):
+                sp.split_parts([b"a" * 100], 64)
+            with tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(ValueError, "entry count"):
+                    sp.write_part(str(Path(directory) / "bad.pack"), ["1"] * 3, [b"x"] * 3)
+
+    @mock.patch.object(sp, "IN_MEMORY_BYTES", 0)
     def test_pack_and_fix_pack_match_reference_bytes_and_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

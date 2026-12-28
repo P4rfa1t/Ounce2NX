@@ -6,7 +6,9 @@ For a companion patch add --patch-suffix _998_P --exclude-utoc PREVIOUS.utoc.
 Use --verify alone with a generated UTOC for offline validation.
 """
 import argparse
+from dataclasses import dataclass
 import os
+import shutil
 import tempfile
 import hashlib
 import re
@@ -565,6 +567,23 @@ def seeds_for(chunks):
     raise ValueError("too many chunks for a small patch")
 
 
+@dataclass(frozen=True)
+class ChunkInfo:
+    size: int
+    checksum: bytes
+    source: Path | None = None
+
+    def __len__(self):
+        return self.size
+
+    def matches(self, data):
+        if len(data) != self.size:
+            return False
+        with self.source.open("rb") as f:
+            view = memoryview(data)
+            return all(f.read(BLOCK) == view[i:i + BLOCK] for i in range(0, len(data), BLOCK)) and not f.read(1)
+
+
 def toc(root, container, paths, chunks):
     directory_data = encode_directory(root, paths)
     ids, offsets, blocks, meta = (bytearray() for _ in range(4))
@@ -577,7 +596,7 @@ def toc(root, container, paths, chunks):
             size = min(BLOCK, len(data)-pos)
             blocks += physical.to_bytes(5, "little") + size.to_bytes(3, "little")*2 + b"\0"
             physical += (size+15) & ~15
-        meta += digest(data) + bytes(4)
+        meta += (data.checksum if isinstance(data, ChunkInfo) else digest(data)) + bytes(4)
     seeds = seeds_for(chunks)
     h = ue.IOSTORE_HEADER.pack(ue.IOSTORE_MAGIC, 8, 144, len(chunks), len(blocks)//12,
                                12, 0, 32, BLOCK, len(directory_data), 1,
@@ -594,7 +613,11 @@ def write(path, root, container, entries, assets):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".ucas").open("xb") as f:
         for _, data in chunks:
-            f.write(data)
+            if isinstance(data, ChunkInfo):
+                with data.source.open("rb") as src:
+                    shutil.copyfileobj(src, f, BLOCK)
+            else:
+                f.write(data)
             f.write(bytes(-len(data) % 16))
     with path.open("xb") as f:
         f.write(index)
@@ -604,8 +627,10 @@ def write(path, root, container, entries, assets):
 
 def verify(path, expected=None, original=None):
     a = Store(path)
-    pd = path.with_suffix(".pak").read_bytes()
-    check(pd == pak(a.root) and not list(ue.ue_pak_archives(pd, ue.ue_pak_magic(pd))),
+    discovery = pak(a.root)
+    with path.with_suffix(".pak").open("rb") as f:
+        pd = f.read(len(discovery) + 1)
+    check(pd == discovery and not list(ue.ue_pak_archives(pd, ue.ue_pak_magic(pd))),
           "invalid discovery Pak")
     check(len(set(a.ids)) == len(a.paths)+1 == len(a.ids), "chunk count or duplicates")
     count = u(a.d, 84)
@@ -620,27 +645,42 @@ def verify(path, expected=None, original=None):
     for name, i in sorted(a.paths.items(), key=lambda item: item[1]):
         check(i == len(assets), "non-contiguous directory")
         key = a.ids[i]
-        data = a.read(i)
         check(name.endswith((".uasset", ".ubulk")), "unknown file")
         kind = 1 if name.endswith(".uasset") else 2
         check(key[8:] == bytes((0, 0, 0, kind)), "bad chunk type")
+        assets[name] = None  # retain directory order even when bulk comes first
+
+    def checked(name):
+        i = a.paths[name]
+        key = a.ids[i]
+        data = a.read(i)
         if expected is not None:
-            check(expected[name] == (key, data), "round-trip mismatch")
-        assets[name] = key, data
-    for name, (key, data) in assets.items():
+            check(name in expected, "unexpected chunk")
+            expected_key, payload = expected[name]
+            equal = payload.matches(data) if isinstance(payload, ChunkInfo) else payload == data
+            check(key == expected_key and equal, "round-trip mismatch")
+        assets[name] = key, ChunkInfo(len(data), digest(data))
+        return data
+
+    for name in assets:
         if name.endswith(".ubulk"):
             check(name[:-5]+"uasset" in assets, "orphan bulk")
             continue
-        other, bulk = assets.get(name[:-6]+"ubulk", (key, b""))
-        check(key[:8] == other[:8], "bulk package mismatch")
+        data = checked(name)
+        key = a.ids[a.paths[name]]
+        other = name[:-6]+"ubulk"
+        bulk = checked(other) if other in assets else b""
+        if other in assets:
+            check(key[:8] == a.ids[a.paths[other]][:8], "bulk package mismatch")
         keys.add(key[:8])
         if name.endswith("_BuiltData.uasset"):
             rebuilt, retained, _ = built_data(data, bulk)
             check(rebuilt == data and retained == bulk, "inconsistent map package")
             total += len(bulk)
+            del rebuilt, retained
         else:
-            texture = Texture(data, bulk)
-            total += sum(texture.sizes)
+            total += sum(Texture(data, bulk).sizes)
+        del data, bulk
     check(keys and (expected is None or assets.keys() == expected.keys()), "missing assets")
     header = a.read(a.header)
     entries = records(header, a.container, keys)
@@ -719,6 +759,13 @@ def assemble(a, out, singles, maps, suffix="_999_P", excluded_containers=()):
     path = out / (a.path.stem + suffix + ".utoc")
     check(not any(path.with_suffix(ext).exists() for ext in (".utoc", ".ucas", ".pak")),
           "patch exists, use a fresh output directory")
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out, prefix=".ue-chunks-") as tmp:
+        _assemble(a, path, singles, maps, excluded_containers, Path(tmp))
+
+
+def _assemble(a, path, singles, maps, excluded_containers, scratch):
+    out = path.parent
     assets = {}
     container = hashlib.sha256(a.container + path.stem.encode()).digest()[:8]
     check(container != a.container and container not in excluded_containers, "container ID collision")
@@ -748,10 +795,13 @@ def assemble(a, out, singles, maps, suffix="_999_P", excluded_containers=()):
             for file, payload in pairs:
                 i = a.paths[file]
                 before += a.span(i)[1]
-                assets[file] = a.ids[i], payload
+                # Never use an archive-supplied path for a host file name.
+                staged = scratch / str(len(assets))
+                staged.write_bytes(payload)
+                assets[file] = a.ids[i], ChunkInfo(len(payload), digest(payload), staged)
+            del pairs, data, bulk, payload
     check(entries, "no matches")
     print(f"{len(entries)} packages: {before} -> {sum(len(v) for _, v in assets.values())} bytes")
-    out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out, prefix=".ue-trim-") as tmp:
         staged = Path(tmp) / path.name
         write(staged, a.root, container, entries, assets)

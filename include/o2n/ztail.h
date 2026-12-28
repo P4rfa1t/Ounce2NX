@@ -11,6 +11,7 @@
  * pages. Any thread gives room back, after its last read of it.
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define O2N_ZTAIL_PAGE 0x1000u
@@ -51,3 +52,33 @@ void o2n_ztail_give(O2nZtail *t, uint32_t first, uint32_t units);
    counts as not mapped, and the caller unmaps it. O2N_ZTAIL_NONE when there
    is none. */
 uint32_t o2n_ztail_idle(O2nZtail *t, uint32_t *from);
+
+/* A RAM record fits the existing 32-bit fault entry. The low 14 bits hold
+   the first private page + 1 (zero for tail only). An existing page needs
+   a 17-bit unit index. A newly mapped page always starts at unit zero, so
+   its 14-bit page index leaves room for a separate accounting tag. The
+   last 64 pages are reserved, keeping BUSY and PROBE out of either range. */
+#define O2N_ZTAIL_MAX_PAGES ((1u << 14) - 64u)
+#define O2N_ZTAIL_NEW 0x20000000u
+#define O2N_ZTAIL_REUSE 0x80000000u
+
+static inline bool o2n_ztail_record(uint32_t rec)
+{
+    return (rec >> 28) == 2 || rec - O2N_ZTAIL_REUSE < (O2N_ZTAIL_MAX_PAGES << 17);
+}
+
+static inline uint32_t o2n_ztail_encode(uint32_t head, uint32_t first, bool opened)
+{
+    return head | (opened ? O2N_ZTAIL_NEW | ((first / O2N_ZTAIL_PER_PAGE) << 14)
+                          : O2N_ZTAIL_REUSE | (first << 14));
+}
+
+typedef struct {
+    uint32_t head, pages, first, units, bytes;
+    bool opened;
+} O2nZcopy;
+
+/* The caller owns the unpublished or BUSY record through the last read. */
+bool o2n_zcopy_view(O2nZcopy *v, const uint8_t *store, uint32_t limit, uint32_t rec);
+void o2n_zcopy_read(const O2nZcopy *v, const uint8_t *store, uint8_t *dst);
+void o2n_zcopy_write(const O2nZcopy *v, uint8_t *store, const uint8_t *src);

@@ -11,6 +11,8 @@
 
 #include "o2n/dump.h"
 #include "o2n/nso.h"
+#include "o2n/patch.h"
+#include "o2n/rewrite.h"
 
 typedef struct {
     char name[12];
@@ -31,7 +33,7 @@ typedef struct {
     uint32_t count;
     O2nPatchArea patch[O2N_MAX_MODULES];
     uint32_t patch_count;
-    uint32_t cave_area;
+    uint32_t cave_area; /* preferred until o2n_layout_cave selects the final area */
     uint64_t total_size;
 } O2nArenaLayout;
 
@@ -46,3 +48,10 @@ bool o2n_layout_finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_wor
 /* Boot can defer the reach proof for a private prefix to the partitioned
  * emitter. Callers without access to the text must use the strict API. */
 bool o2n_layout_plan(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words);
+
+/* After rewrites and hooks, choose one aligned cave for all code lines and
+ * active boot patches. On success advance only the selected area's cursor
+ * to the start of the cave. The caller writes and accounts for its words. */
+bool o2n_layout_cave(O2nArenaLayout *l, O2nRewriteTarget *targets, uint32_t bytes,
+                     const O2nCode *code, const O2nPatch *patches, uint32_t count,
+                     char *err, size_t errsz);

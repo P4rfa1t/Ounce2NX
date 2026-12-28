@@ -24,35 +24,108 @@ std::string sizeText(double bytes)
     return t;
 }
 
+using ui::tr;
+using ui::trf;
+namespace
+{
+std::string progressPhase(const Task& t)
+{
+    if (t.phase == "extract") {
+        return tr("gui/progress/shader_find");
+    }
+    if (t.phase == "translate" || t.phase == "compile") {
+        auto phase = t.phase == "translate" ? tr("gui/progress/shader_translate")
+                                            : tr("gui/progress/shader_compile");
+        return t.text.find("second version") == std::string::npos
+                   ? phase : trf("gui/progress/second_pass", phase);
+    }
+    if (t.phase == "scanning") {
+        return tr("gui/progress/movie_scanning");
+    }
+    if (t.phase == "probing") {
+        return tr("gui/progress/movie_probing");
+    }
+    if (t.phase == "extracting") {
+        return tr("gui/progress/movie_extracting");
+    }
+    if (t.phase == "encoding") {
+        return tr("gui/progress/movie_encoding");
+    }
+    if (t.phase == "packing") {
+        return tr("gui/progress/movie_packing");
+    }
+    return t.text;
+}
+
+std::string progressUnit(const Task& t, double count)
+{
+    if (t.unitKey == "shaders") {
+        return tr("gui/progress/shaders");
+    }
+    if (t.unitKey == "sources") {
+        return tr("gui/progress/sources");
+    }
+    if (t.unitKey == "files") {
+        return count == 1 ? tr("gui/progress/file") : tr("gui/progress/files");
+    }
+    if (t.unitKey == "movies") {
+        return count == 1 ? tr("gui/progress/movie") : tr("gui/progress/movies");
+    }
+    return t.unit;
+}
+}
+
 std::string progressText(const Task& t)
 {
-    std::string s = t.text;
-    if (t.total > 0) {
+    std::string s = progressPhase(t);
+    bool scanning = t.total <= 0 && t.done > 0 && (t.phase == "scanning" || t.unit == "files");
+    if (t.total > 0 || scanning) {
         std::string n;
         if (t.unit == "bytes") {
-            n = sizeText(t.done) + " of " + sizeText(t.total);
+            n = trf("gui/progress/amount", sizeText(t.done), sizeText(t.total));
         } else if (t.unit == "%") {
-            char b[16];
-            std::snprintf(b, sizeof(b), "%.0f %%", 100 * t.done / t.total);
-            n = b;
+            char percent[16];
+            std::snprintf(percent, sizeof(percent), "%.0f %%", 100 * t.done / t.total);
+            n = percent;
         } else {
-            char b[64];
-            std::snprintf(b, sizeof(b), "%.0f of %.0f", t.done, t.total);
-            n = b;
-            if (!t.unit.empty()) {
-                n += " " + t.unit;
+            n = scanning ? trf("gui/progress/count", t.done)
+                         : trf("gui/progress/number", t.done, t.total);
+            std::string unit = progressUnit(t, scanning ? t.done : t.total);
+            if (!unit.empty()) {
+                n = trf("gui/progress/unit", n, unit);
             }
         }
-        s = s.empty() ? n : s + ": " + n;
+        s = s.empty() ? n : trf("gui/progress/text", s, n);
     }
-    if (!t.left.empty() && !s.empty()) {
-        s += ", " + t.left;
+    if (s.empty()) {
+        if (!t.etaSec) {
+            return t.left;
+        }
+        s = tr("gui/progress/working");
+    }
+    if (t.etaSec) {
+        long long seconds = t.etaSec;
+        long long minutes = seconds / 60 + (seconds % 60 >= 30);
+        std::string eta;
+        if (seconds < 60) {
+            eta = tr("gui/progress/eta_under_minute");
+        } else if (minutes >= 60) {
+            eta = trf("gui/progress/eta_hours", minutes / 60, minutes % 60);
+        } else {
+            eta = trf("gui/progress/eta_minutes", minutes);
+        }
+        s = trf("gui/progress/with_eta", s, eta);
+    } else if (!t.left.empty()) {
+        s = trf("gui/progress/with_eta", s, t.left);
     }
     return s;
 }
 
 float progressFraction(const Task& t)
 {
+    if (t.fraction >= 0) {
+        return static_cast<float>(t.fraction);
+    }
     return t.total > 0 ? (float)(t.done / t.total) : -1.f;
 }
 

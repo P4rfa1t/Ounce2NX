@@ -109,5 +109,20 @@ int main(void)
         }
         assert(live.at == live.steps);
     }
+    /* A brief lull, a fast reversal and sustained recovery at 30 Hz. */
+    o2n_live_init(&live, 1280, 720, 960, 540, 32, 18);
+    live.at = live.steps;
+    for (unsigned i = 1; i <= 8; ++i) {
+        assert(o2n_live_note(&live, light, budget, i, i + 3) == (i == 8));
+    }
+    assert((uint32_t)o2n_live_size(&live) == 992);
+    for (unsigned i = 9; i <= 13; ++i) {
+        assert(o2n_live_note(&live, heavy, budget, i, i + 1) == (i == 13));
+    }
+    assert(live.at == live.steps && live.retry_up);
+    for (unsigned i = 14; i <= 37; ++i) {
+        assert(o2n_live_note(&live, light, budget, i, i + 1) == (i == 29 || i == 37));
+    }
+    assert((uint32_t)o2n_live_size(&live) == 1024 && !live.retry_up);
     return 0;
 }

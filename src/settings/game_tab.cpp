@@ -305,13 +305,16 @@ class GraphicsPage : public SettingsPage
                                o2n_render_note(gi, &m->cfg, t, n);
                            });
                        }});
+        }
+        // Scene filters can run on the game's own dynamic resolution.
+        if (sized || (gi->scene_upscale && gi->upscale_group[0])) {
             addChoice(o2n::ui::tr("o2n/opt/group/upscaling"),
                       {[gi] {
                            Choices v;
                            for (uint32_t i = 0; i < o2n_upscale_choices(gi); i++) {
-                               v.push_back(words([&](char* t, size_t n) {
+                               v.push_back(trOpt("label", words([&](char* t, size_t n) {
                                    o2n_upscale_value(gi, i, t, n);
-                               }));
+                               })));
                            }
                            return v;
                        },

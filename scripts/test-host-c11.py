@@ -63,7 +63,7 @@ def main():
         out = Path(tmp)
         sources = sorted((ROOT / "src/common").glob("*.c"))
         sources += [ROOT / "src/runtime" / (name + ".c") for name in
-                    "layout hook rewrite rewrite_cache video_mem ipc iface s2only".split()]
+                    "layout hook rewrite rewrite_cache video_mem ipc iface s2only nvn_diagnostics".split()]
         objects = []
         for source in sources:
             obj = out / (source.parent.name + "-" + source.stem + ".o")

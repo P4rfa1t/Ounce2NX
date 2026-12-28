@@ -86,6 +86,7 @@ import json
 import os
 import struct
 import sys
+import tempfile
 
 MAGIC = b"O2NSHPK1"
 FIX_NAME = "shaders.fix.pack"  # include/o2n/nvn_pack.h O2N_PACK_FIX_NAME
@@ -288,6 +289,8 @@ def valid_dksh(d):
 
 
 MAX_PARTS = 8  # include/o2n/nvn_pack.h O2N_PACK_PARTS
+MAX_ENTRIES = 1 << 20  # include/o2n/nvn_pack.h O2N_PACK_MAX
+MAX_PART_BYTES = (1 << 32) - 1  # offsets in O2nPackIndex are 32-bit
 
 
 def part_name(out, n):
@@ -297,9 +300,37 @@ def part_name(out, n):
     return "%s.%d.pack" % (base, n)
 
 
+IN_MEMORY_BYTES = 32 << 20
+
+
+class StoredEntry:
+    __slots__ = ("file", "offset", "size", "graphics")
+
+    def __init__(self, file, blob):
+        self.file = file
+        self.offset = file.seek(0, os.SEEK_END)
+        self.size = file.write(blob)
+        self.graphics = gfx_scratch([blob])
+
+    def __len__(self):
+        return self.size
+
+    def read(self):
+        self.file.seek(self.offset)
+        data = self.file.read(self.size)
+        if len(data) != self.size:
+            raise OSError("short read from shader staging file")
+        return data
+
+
+def entry_bytes(blob):
+    return blob.read() if isinstance(blob, StoredEntry) else blob
+
+
 def gfx_scratch(blobs):
     """The most scratch per warp any graphics module among the entries needs."""
-    return max((scratch_of(entry_dksh(b)) for b in blobs if b[0] != DK_STAGE["cs"]), default=0)
+    return max((b.graphics if isinstance(b, StoredEntry) else
+                (0 if b[0] == DK_STAGE["cs"] else scratch_of(entry_dksh(b))) for b in blobs), default=0)
 
 
 def queue_scratch(gfx):
@@ -309,24 +340,51 @@ def queue_scratch(gfx):
     return min(max(a, SMALL_SCRATCH), QUEUE_SCRATCH_CEIL)
 
 
+def split_parts(blobs, part_bytes):
+    """Plan consecutive parts within the runtime's count and offset limits."""
+    limit = min(part_bytes, MAX_PART_BYTES)
+    parts, start, size = [], 0, 16
+    for i, blob in enumerate(blobs):
+        # One index row plus at most seven bytes of alignment per entry.
+        need = 16 + len(blob) + 7
+        if i > start and (i - start >= MAX_ENTRIES or size + need > limit):
+            parts.append(range(start, i))
+            start, size = i, 16
+        if size + need > limit:
+            raise ValueError("a shader does not fit in one pack part")
+        size += need
+    if start < len(blobs):
+        parts.append(range(start, len(blobs)))
+    if len(parts) > MAX_PARTS:
+        raise ValueError("%d parts needed; the runtime reads at most %d" % (len(parts), MAX_PARTS))
+    return parts
+
+
 def write_part(path, keys, blobs):
+    if not 0 < len(keys) <= MAX_ENTRIES or len(keys) != len(blobs):
+        raise ValueError("shader pack entry count outside runtime limits")
     off = 16 + 16 * len(keys)
-    index, data = [], []
-    for k, b in zip(keys, blobs):
-        pad = -off % 8
-        if pad:
-            data.append(b"\0" * pad)
-            off += pad
-        index.append(struct.pack("<QII", int(k, 16), off, len(b)))
-        data.append(b)
+    index = bytearray(16 * len(keys))
+    for i, (k, b) in enumerate(zip(keys, blobs)):
+        off += -off % 8
+        if off + len(b) > MAX_PART_BYTES:
+            sys.exit("pack part over 4 GiB")
+        struct.pack_into("<QII", index, i * 16, int(k, 16), off, len(b))
         off += len(b)
-    if off >= 1 << 32:
-        sys.exit("pack part over 4 GiB")
-    chunks = [MAGIC + struct.pack("<II", len(keys), PACK_SCRATCH_SET | gfx_scratch(blobs)),
-              b"".join(index)] + data
-    if not same_file(path, chunks, off):
+
+    def chunks():
+        yield MAGIC + struct.pack("<II", len(keys), PACK_SCRATCH_SET | gfx_scratch(blobs))
+        yield index
+        pad = 0
+        for b in blobs:
+            if pad:
+                yield bytes(pad)
+            yield entry_bytes(b)
+            pad = -len(b) % 8
+
+    if not same_file(path, chunks(), off):
         with open(path + ".tmp", "wb") as f:
-            for c in chunks:
+            for c in chunks():
                 f.write(c)
         os.replace(path + ".tmp", path)
     return off
@@ -400,7 +458,7 @@ def sbuf_table(out, pack, metas):
           "file" % (out, len(rows), right, unmatched))
 
 
-def read_pack(path):
+def read_pack(path, store=None, wanted=None):
     """({key: raw entry}, [header scratch word of each part]) of a pack and
     its later parts; ValueError when it is missing or not a pack."""
     out, words = {}, []
@@ -416,20 +474,30 @@ def read_pack(path):
                 raise ValueError("%s: not a shader pack" % p)
             count, word = struct.unpack_from("<II", head, 8)
             words.append(word)
-            index = [struct.unpack_from("<QII", f.read(16)) for _ in range(count)]
-            for key, off, size in index:
+            if not 0 < count <= MAX_ENTRIES:
+                raise ValueError("%s: bad entry count" % p)
+            index = f.read(16 * count)
+            if len(index) != 16 * count:
+                raise ValueError("%s: cut short" % p)
+            length = os.fstat(f.fileno()).st_size
+            for key, off, size in struct.iter_unpack("<QII", index):
+                name = "%016x" % key
+                if off < 16 + len(index) or off + size > length:
+                    raise ValueError("%s: bad entry bounds" % p)
+                if name in out or (wanted is not None and name not in wanted):
+                    continue
                 f.seek(off)
                 b = f.read(size)
                 if len(b) != size:
                     raise ValueError("%s: cut short" % p)
-                out.setdefault("%016x" % key, b)
+                out[name] = store(b) if store else b
     return out, words
 
 
-def base_entries(path):
+def base_entries(path, store=None):
     """{key: raw entry} of a pack and its later parts."""
     try:
-        return read_pack(path)[0]
+        return read_pack(path, store)[0]
     except ValueError as e:
         sys.exit(str(e))
 
@@ -469,7 +537,7 @@ def fix_plan(out, keys, blobs):
                     if len(blobs[i]) == size:
                         if pos != off:
                             f.seek(off)
-                        if f.read(size) == blobs[i]:
+                        if f.read(size) == entry_bytes(blobs[i]):
                             same.add(i)
                         pos = off + size
     except (OSError, struct.error) as e:
@@ -566,6 +634,20 @@ def entry_dksh(blob):
 
 
 def main():
+    with tempfile.TemporaryFile() as staging:
+        _pack(staging)
+
+
+def _pack(staging):
+    remaining = IN_MEMORY_BYTES
+
+    def store(blob):
+        nonlocal remaining
+        if len(blob) <= remaining:
+            remaining -= len(blob)
+            return blob
+        return StoredEntry(staging, blob)
+
     args = sys.argv[1:]
     if args[:1] == ["--sbuf-table"]:
         if len(args) < 4:
@@ -584,7 +666,7 @@ def main():
             if len(args) < 3:
                 sys.exit(__doc__)
             try:
-                entries, _ = read_pack(args[1])
+                entries, _ = read_pack(args[1], store, set(args[2].split(",")))
                 swaps = {k: entries[k] for k in args[2].split(",")}
             except (OSError, ValueError, struct.error, KeyError) as e:
                 sys.exit("cannot load shader_swap replacements from %s: %s" % (args[1], e))
@@ -648,10 +730,10 @@ def main():
                 sys.exit(str(exc))
             skipped += s
             dropped += drops
-            chosen[key] = (blob, meta["stage"], scratch_of(d))
+            chosen[key] = (store(blob), meta["stage"], scratch_of(d))
     kept = {}
     if base:
-        kept = {k: b for k, b in base_entries(base).items() if k not in chosen}
+        kept = {k: b for k, b in base_entries(base, store).items() if k not in chosen}
     keys = sorted(set(chosen) | set(kept), key=lambda k: int(k, 16))
     if not keys:
         sys.exit("no shaders")
@@ -662,7 +744,8 @@ def main():
     for k in keys:
         if k in kept:
             b = kept[k]
-            stages[k], scratch[k] = stage_name.get(b[0], "?"), scratch_of(entry_dksh(b))
+            raw = entry_bytes(b)
+            stages[k], scratch[k] = stage_name.get(raw[0], "?"), scratch_of(entry_dksh(raw))
         else:
             b, stages[k], scratch[k] = chosen[k]
         blobs.append(b)
@@ -674,12 +757,17 @@ def main():
                 big.append(k)
             else:
                 refused.append(k)
+    if len(swaps) > MAX_ENTRIES or (swaps and 16 + sum(23 + len(b) for b in swaps.values()) >
+                                    min(part_bytes, MAX_PART_BYTES)):
+        sys.exit("shader swap replacements do not fit in one fix pack")
     if main_pack:
         remove_record(out)
     if fix_mode and main_pack and os.path.exists(out):
         plan = fix_plan(out, keys, blobs)
         swap_bytes = sum(24 + len(b) for b in swaps.values())
-        if isinstance(plan, list) and 16 + swap_bytes + sum(24 + len(blobs[i]) for i in plan) > part_bytes:
+        if isinstance(plan, list) and (len(set(swaps) | {keys[i] for i in plan}) > MAX_ENTRIES or
+                                      16 + swap_bytes + sum(24 + len(blobs[i]) for i in plan) >
+                                      min(part_bytes, MAX_PART_BYTES)):
             plan = "the changes do not fit in one file"
         if isinstance(plan, list):
             if not plan:
@@ -696,18 +784,11 @@ def main():
                       "(%s)" % (len(refused), " ".join(refused)))
             return
         print("%s: the whole pack is written: %s" % (out, plan))
-    # Consecutive keys per part; each part stays under part_bytes.
-    parts, cur, size = [], [], 16
-    for i, b in enumerate(blobs):
-        need = 16 + len(b) + 8
-        if cur and size + need > part_bytes:
-            parts.append(cur)
-            cur, size = [], 16
-        cur.append(i)
-        size += need
-    parts.append(cur)
-    if len(parts) > MAX_PARTS:
-        sys.exit("%d parts needed; the runtime reads at most %d" % (len(parts), MAX_PARTS))
+    # Consecutive keys per part, bounded by both file size and runtime count.
+    try:
+        parts = split_parts(blobs, part_bytes)
+    except ValueError as exc:
+        sys.exit(str(exc))
     off = 0
     for n, idx in enumerate(parts):
         psize = write_part(part_name(out, n), [keys[i] for i in idx], [blobs[i] for i in idx])

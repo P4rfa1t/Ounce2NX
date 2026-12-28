@@ -103,6 +103,22 @@ static inline bool o2n_rt_attempt(O2nRtHeal *h, O2nRtBudget *b, uint32_t frame,
     return true;
 }
 
+/* A repeated whole-pool address request is demand, not speculative growth.
+   The caller holds the physical owner and excludes aliases, partial GPU
+   ranges and CPU waiters. Keep the normal fault reserve plus the same
+   4 MiB cushion used in o2n_gb_shortfall, even for already resident data. */
+#define O2N_RT_POOL_RETRY_MAX (16ull << 20)
+static inline bool o2n_rt_pool_retry(const O2nGiveback *g, uint32_t epoch, uint64_t addr,
+                                      uint64_t size, uint64_t free, uint64_t need)
+{
+    const uint64_t cushion = 4ull << 20;
+    return g && g->bits && size && size <= O2N_RT_POOL_RETRY_MAX && need <= size &&
+           addr >= g->base && size <= g->size && addr - g->base <= g->size - size &&
+           !((addr | size) & (O2N_GB_CHUNK - 1)) &&
+           o2n_gb_phys_fits(free, need + cushion) &&
+           o2n_phys_covers(g->life, epoch, addr, size);
+}
+
 #define O2N_RT_BACKING_MS 320u
 #define O2N_RT_PRESSURE_MS 1500u
 

@@ -1,11 +1,15 @@
 /* The lazy heap as code-memory aliases. See o2n/heapalias.h. Runs on game
    threads inside the exception entry: raw SVCs only, no locks, no libc. */
 
+#ifdef __SWITCH__
 #include <switch/types.h>
 #include <switch/kernel/svc.h>
+#endif
 
+#include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/heapalias.h"
+#include "o2n/lend.h"
 #include "o2n/loader.h"
 #include "o2n/log.h"
 
@@ -170,7 +174,7 @@ static uint32_t show_pieces(uint64_t g, uint64_t size)
     return 0;
 }
 
-uint32_t o2n_heap_map(uint64_t g, uint64_t size)
+static uint32_t map_piece(uint64_t g, uint64_t size)
 {
     if (!o2n_heap_inside(g, size)) {
         return o2n_commit_svc_map(g, size);
@@ -190,6 +194,56 @@ uint32_t o2n_heap_map(uint64_t g, uint64_t size)
         __atomic_add_fetch(&g_o2n_heap_stat.pieced, 1, __ATOMIC_RELAXED);
     }
     return rc;
+}
+
+/* A transfer may start or end partway through a chunk. Fill only
+   the ordinary pages on either side, without allocating backing twice. */
+uint32_t o2n_heap_map(uint64_t g, uint64_t size)
+{
+    if (!g_o2n_lent) {
+        return map_piece(g, size);
+    }
+    const uint64_t end = g + size;
+    while (g < end) {
+        bool lent;
+        uint64_t next = o2n_lend_span(g, end, &lent);
+        if (!lent) {
+            uint32_t rc = map_piece(g, next - g);
+            if (rc) {
+                return rc;
+            }
+        }
+        g = next;
+    }
+    return 0;
+}
+
+/* A fault can have waited behind a GPU map since the entry checked
+   zrec. Never show fresh pages over a new compressed copy. A busy record
+   goes through the existing unpinned retry, which rechecks zrec. */
+uint32_t o2n_heap_map_owned(uint64_t g, uint64_t size)
+{
+    O2nCommit *c = &g_o2n_commit;
+    uint32_t *records = __atomic_load_n(&c->zrec, __ATOMIC_ACQUIRE);
+    if (!records || !o2n_heap_inside(g, size)) {
+        return o2n_heap_map(g, size);
+    }
+    for (uint64_t a = g; a < g + size;) {
+        uint64_t idx = (a - c->base) >> c->shift;
+        uint64_t next = min64(c->base + ((idx + 1) << c->shift), g + size);
+        uint32_t zero = 0;
+        if (!__atomic_compare_exchange_n(&records[idx], &zero, O2N_ZREC_BUSY, false,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+            return O2N_COMMIT_RC_LIMIT;
+        }
+        uint32_t rc = o2n_heap_map(a, next - a);
+        __atomic_store_n(&records[idx], 0, __ATOMIC_RELEASE);
+        if (rc) {
+            return rc;
+        }
+        a = next;
+    }
+    return 0;
 }
 
 /* Takes back every shown part of [g, g + size). */
@@ -233,6 +287,9 @@ static uint32_t unshow(uint64_t g, uint64_t size)
 
 uint32_t o2n_heap_unmap(uint64_t g, uint64_t size)
 {
+    if (o2n_lend_pinned(g, size)) {
+        return O2N_HEAP_RC_REFUSED;
+    }
     if (!o2n_heap_inside(g, size)) {
         return o2n_commit_svc_unmap(g, size);
     }
@@ -252,6 +309,9 @@ uint32_t o2n_heap_unmap(uint64_t g, uint64_t size)
 
 uint32_t o2n_heap_show(uint64_t g, uint64_t size)
 {
+    if (o2n_lend_pinned(g, size)) {
+        return O2N_HEAP_RC_REFUSED;
+    }
     if (!o2n_heap_inside(g, size)) {
         return 0;
     }
@@ -266,6 +326,10 @@ uint32_t o2n_heap_show(uint64_t g, uint64_t size)
 
 uint64_t o2n_heap_lend(uint64_t g, uint64_t size, uint32_t *rc)
 {
+    if (o2n_lend_pinned(g, size)) {
+        *rc = O2N_HEAP_RC_REFUSED;
+        return 0;
+    }
     if (!o2n_heap_inside(g, size)) {
         *rc = 0;
         return g;
@@ -276,6 +340,10 @@ uint64_t o2n_heap_lend(uint64_t g, uint64_t size, uint32_t *rc)
 
 uint64_t o2n_heap_take(uint64_t g, uint64_t size, uint32_t *rc)
 {
+    if (o2n_lend_pinned(g, size)) {
+        *rc = O2N_HEAP_RC_REFUSED;
+        return 0;
+    }
     if (!o2n_heap_inside(g, size)) {
         *rc = O2N_HEAP_RC_REFUSED;
         return 0;
@@ -301,6 +369,9 @@ uint64_t o2n_heap_take(uint64_t g, uint64_t size, uint32_t *rc)
 
 uint32_t o2n_heap_reshow(uint64_t g, uint64_t size)
 {
+    if (o2n_lend_pinned(g, size)) {
+        return O2N_HEAP_RC_REFUSED;
+    }
     if (!o2n_heap_inside(g, size)) {
         return 0;
     }

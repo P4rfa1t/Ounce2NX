@@ -168,10 +168,19 @@ $(OUTPUT).elf:  $(OFILES)
 
 $(OFILES_SRC): $(HFILES_BIN)
 
+# CFILES discovers both portable cores in src/common.
+mem_ledger.o reclaim.o: $(TOPDIR)/../include/o2n/mem_ledger.h
+reclaim_sched.o reclaim.o: $(TOPDIR)/../include/o2n/reclaim_sched.h
+reclaim.o: $(TOPDIR)/../src/runtime/card_writer.inc
+# CFILES picks up src/common/cold.c. Its dynamic list is service-thread only.
+cold.o nvn_dk.o: $(TOPDIR)/../include/o2n/cold.h
+nvn_dk.o: $(TOPDIR)/../src/runtime/nvn_cold.inc $(TOPDIR)/../src/runtime/nvn_late.inc
 # CFILES includes gpu_cold_pool.c and rewrite_plan.c from src/common.
 # Only inline descriptor accounting runs on game threads. The LZ4 store
 # belongs to the service thread and uses the existing -llz4 link input.
 gpu_cold_pool.o nvn.o nvn_dk.o: $(TOPDIR)/../include/o2n/gpu_cold_pool.h
+# GPU diagnostic formatting runs on the graphics service thread, like nvn_dk.
+nvn_dk.o nvn_diagnostics.o: $(TOPDIR)/../src/runtime/nvn_diagnostics.h
 
 # Fingerprint the rewrite rules and ABI independently of the linked NSO.
 # Hash hook declarations with symbolic targets, since their addresses
@@ -193,8 +202,8 @@ rewrite_plan.o: private CFLAGS += -DO2N_PLAN_RULES=\"$(shell cd $(TOPDIR)/../src
 # builder in romfs.o calls newlib, but only on the launcher thread at boot;
 # its span lookup runs on game threads.
 GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o dlc.o spinsleep.o spinlook.o \
-                    heapfree.o freedrop.o freekeep.o zram.o heapalias.o pinfault.o \
-                    commit.o giveback.o zram_pool.o zram_fault.o codec.o nvn_cmd.o s2only.o \
+                    heapfree.o freedrop.o freekeep.o mem_ledger.o reclaim_sched.o zram.o heapalias.o lend.o pinfault.o \
+                    commit.o giveback.o zram_pool.o ztail.o heap_card.o zram_fault.o codec.o nvn_cmd.o s2only.o \
                     gamelog.o zerofill.o pacga.o video_mem.o
 # Rebuild existing checkouts where the raw decoder previously allowed SIMD.
 codec.o: $(TOPDIR)/Makefile

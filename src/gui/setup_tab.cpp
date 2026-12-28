@@ -450,8 +450,14 @@ class SetupTab : public brls::Box
         // Windows has no build from source.
         bool source = !lacks.empty() && hello()["platform"].str() != "windows";
         bool usb    = !driverWords().code.empty();
-        if (!extra.empty() || source || usb) {
+        bool repair = usingBundled() && !b.running && (!b.ran || b.ok);
+        if (!extra.empty() || source || usb || repair) {
             auto l = group(o2n::ui::tr("gui/release/optional"));
+            if (repair) {
+                auto row = new ListRow(o2n::ui::tr("gui/release/this_app_s_version"));
+                row->add(button(o2n::ui::tr("gui/setup/repair_bundled"), Kind::Secondary, [] { useBundled(); }));
+                l->addView(row);
+            }
             if (usb) {
                 driver(l);
             }

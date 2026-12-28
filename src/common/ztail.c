@@ -2,7 +2,7 @@
 
 #include "o2n/ztail.h"
 
-#include <string.h>
+#include "o2n/util.h"
 
 /* A search stops at the best room seen after this many pages. */
 #define SEARCH_PAGES 2048u
@@ -38,12 +38,12 @@ static uint32_t shortest(uint32_t used, uint32_t n, uint32_t *first)
 
 void o2n_ztail_init(O2nZtail *t, uint8_t *used, uint64_t *mapped, uint32_t pages)
 {
-    memset(t, 0, sizeof(*t));
+    o2n_memset(t, 0, sizeof(*t));
     t->used = used;
     t->mapped = mapped;
     t->pages = pages;
-    memset(used, 0xff, pages);
-    memset(mapped, 0, pages / 8);
+    o2n_memset(used, 0xff, pages);
+    o2n_memset(mapped, 0, pages / 8);
     for (uint32_t n = 1; n < O2N_ZTAIL_PER_PAGE; n++) {
         for (uint32_t m = 0; m < 256; m++) {
             uint32_t first;
@@ -133,4 +133,55 @@ uint32_t o2n_ztail_idle(O2nZtail *t, uint32_t *from)
     t->mapped[p / 64] &= ~(1ull << (p % 64));
     t->nmapped--;
     return p;
+}
+
+bool o2n_zcopy_view(O2nZcopy *v, const uint8_t *store, uint32_t limit, uint32_t rec)
+{
+    bool shared = o2n_ztail_record(rec);
+    v->opened = (rec >> 28) == 2;
+    v->first = v->opened ? ((rec & ~O2N_ZTAIL_NEW) >> 14) * O2N_ZTAIL_PER_PAGE
+                         : shared ? (rec & ~O2N_ZTAIL_REUSE) >> 14 : 0;
+    v->head = shared ? rec & 0x3fffu : rec;
+    uint32_t page = v->first / O2N_ZTAIL_PER_PAGE;
+    if (!rec || v->head > limit || (shared && (limit > O2N_ZTAIL_MAX_PAGES || page >= limit))) {
+        return false;
+    }
+    const uint8_t *b = store + (v->head ? (v->head - 1) * O2N_ZTAIL_PAGE : v->first * O2N_ZTAIL_UNIT);
+    v->bytes = 2u + b[0] + ((uint32_t)b[1] << 8);
+    if (v->bytes <= 2) {
+        return false;
+    }
+    if (!shared) {
+        v->pages = (v->bytes + O2N_ZTAIL_PAGE - 1) / O2N_ZTAIL_PAGE;
+        v->units = 0;
+    } else {
+        o2n_ztail_split(v->bytes, &v->pages, &v->units);
+        if (!v->units || v->first % O2N_ZTAIL_PER_PAGE + v->units > O2N_ZTAIL_PER_PAGE ||
+            !!v->head != !!v->pages || (v->head && page - (v->head - 1) < v->pages)) {
+            return false;
+        }
+    }
+    return !v->head || v->pages <= limit - v->head + 1;
+}
+
+void o2n_zcopy_read(const O2nZcopy *v, const uint8_t *store, uint8_t *dst)
+{
+    uint32_t prefix = v->units ? v->pages * O2N_ZTAIL_PAGE : v->bytes;
+    if (prefix) {
+        o2n_memcpy(dst, store + (v->head - 1) * O2N_ZTAIL_PAGE, prefix);
+    }
+    if (v->units) {
+        o2n_memcpy(dst + prefix, store + v->first * O2N_ZTAIL_UNIT, v->bytes - prefix);
+    }
+}
+
+void o2n_zcopy_write(const O2nZcopy *v, uint8_t *store, const uint8_t *src)
+{
+    uint32_t prefix = v->units ? v->pages * O2N_ZTAIL_PAGE : v->bytes;
+    if (prefix) {
+        o2n_memcpy(store + (v->head - 1) * O2N_ZTAIL_PAGE, src, prefix);
+    }
+    if (v->units) {
+        o2n_memcpy(store + v->first * O2N_ZTAIL_UNIT, src + prefix, v->bytes - prefix);
+    }
 }

@@ -634,8 +634,16 @@ static void freeze_capture(O2nFreezeEvent e, bool backlog)
     uint64_t round = e.round;
     FILE *f = freeze_open("freeze-report.txt", 0);
     if (f) {
-        fprintf(f, "%u ms frame=%u at=%llu supervisor_round=%llu step=%s reclaim=%s %s\n", ms, frame,
-                (unsigned long long)tick_ms, (unsigned long long)round, g_o2n_step, g_o2n_reclaim_step, tag);
+        fprintf(f, "%u ms frame=%u at=%llu supervisor_round=%llu step=%s reclaim=%s %s", ms, frame,
+                (unsigned long long)tick_ms, (unsigned long long)round, e.step, e.reclaim, tag);
+        if (!ms) {
+            fprintf(f, " trigger_frame=%u prior_round=%llu sup_cpu_us=%lld wd_cpu_us=%lld "
+                       "completed_pause_us=%lld", e.trigger_frame, (unsigned long long)e.prior_round,
+                    e.supervisor_ticks == UINT64_MAX ? -1LL : (long long)(armTicksToNs(e.supervisor_ticks) / 1000),
+                    e.watchdog_ticks == UINT64_MAX ? -1LL : (long long)(armTicksToNs(e.watchdog_ticks) / 1000),
+                    e.pause_ns == UINT64_MAX ? -1LL : (long long)(e.pause_ns / 1000));
+        }
+        fputc('\n', f);
         fclose(f);
     }
     f = freeze_open("freeze-threads.txt", 1);

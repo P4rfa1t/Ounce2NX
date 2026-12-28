@@ -36,8 +36,9 @@ bool o2n_live_note(O2nLiveSize *l, uint64_t ns, uint64_t budget_ns, uint64_t of,
     /* Frames under the budget count toward a step up only below the render
        size. */
     l->count.shrunk = l->at > 0;
+    uint32_t under_n = l->retry_up ? 2 * O2N_LIVE_UNDER_N : O2N_LIVE_UNDER_N;
     int side = o2n_sgt_step(&l->count, ns, budget_ns * O2N_LIVE_OVER / 100u,
-                            budget_ns * O2N_LIVE_UNDER / 100u, O2N_LIVE_OVER_N, O2N_LIVE_UNDER_N);
+                            budget_ns * O2N_LIVE_UNDER / 100u, O2N_LIVE_OVER_N, under_n);
     if (side < 0 || (side == 0 && l->at >= l->steps)) {
         return false;
     }
@@ -53,11 +54,19 @@ bool o2n_live_note(O2nLiveSize *l, uint64_t ns, uint64_t budget_ns, uint64_t of,
                 break;
             }
         }
+        /* A rise followed almost immediately by overload needs stronger
+           evidence of spare time. Never delay the next downward move. */
+        if (l->last_up && of - l->last_up <= 2 * O2N_LIVE_UNDER_N) {
+            l->retry_up = true;
+        }
+        l->last_up = 0;
         l->at = k;
         l->downs++;
     } else {
         /* Fixed GPU costs vary by pass. Measure after one step before
            spending more headroom, even after a very light frame. */
+        l->retry_up = false;
+        l->last_up = of;
         l->at--;
         l->ups++;
     }

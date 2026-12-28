@@ -1,6 +1,6 @@
 /* gcc -std=c11 -Wall -Wextra -Werror -Iinclude tests/test_zram_pool.c \
-   src/common/{zram_pool,giveback,codec,util}.c -llz4 -o /tmp/test_zram */
-#include "o2n/zram.h"
+   src/common/{zram_pool,giveback,codec,util,heap_card,ztail}.c -llz4 -o /tmp/test_zram */
+#include "o2n/zram_pool.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -285,13 +285,15 @@ static uint32_t pool_back(uint64_t a, bool fault)
     return a == BASE + C && injected ? injected : back(a, fault);
 }
 
-uint32_t o2n_zram_before_stats(uint64_t a, uint64_t n, O2nPoolStats *stats)
+uint32_t o2n_zram_before_stats(uint64_t a, uint64_t n, O2nPoolStats *stats, bool pool)
 {
-    assert(stats);
+    assert(stats && pool);
     assert(!owner);
     owner = true;
-    o2n_zram_pin(&z, a, n);
     uint32_t rc = o2n_zram_back(&z, &g, a, n, pool_back);
+    if (!rc) {
+        o2n_zram_pin_pool(&z, a, n);
+    }
     owner = false;
     return rc;
 }
@@ -815,6 +817,13 @@ static void prime_test(void)
     assert(available == O2N_GB_FAULT_RESERVE + C);
     assert(o2n_zram_trim_for_map(&z, available, 2 * C) == O2N_ZRAM_SLAB);
     assert(z.spares == 6 && o2n_gb_phys_fits(available, 2 * C));
+    assert(!o2n_zram_prime_mode(&z, O2N_GB_FAULT_RESERVE, true));
+    available = 66ull << 20;
+    assert(!o2n_zram_prime(&z, available));
+    assert(o2n_zram_prime_mode(&z, available, true));
+    assert(z.spares == 7 && z.chunks == 1 && available == (66ull << 20) - O2N_ZRAM_SLAB);
+    assert(o2n_zram_prime_mode(&z, available, true));
+    assert(z.spares == 8 && !o2n_zram_prime_mode(&z, available, true));
     fault_in(BASE);
     discard(BASE, C);
     empty();
@@ -854,8 +863,121 @@ static void missing_storage(void)
     assert(!card.work_seq && !card.result_seq);
 }
 
+static void heap_spill_age(void)
+{
+    static O2nZramCard card;
+    /* Private records of two, three and three pages. Tag the last as GPU. */
+    uint8_t store[8 * 4096] = {[1] = 16, [2 * 4096 + 1] = 32, [5 * 4096 + 1] = 32};
+    uint32_t records[] = {1, 3, 6};
+    uint64_t tags[8] = {[5] = 1};
+    uint64_t was = 2;
+    uint8_t age[3] = {0};
+    card.capacity = 64;
+    card.slot_bytes = O2N_CARDLOG_SLOT;
+    o2n_cardlog_init(&card.log, card.capacity, card.log_bits, card.log_used);
+    O2nHeapCard *h = &card.heap;
+    h->store = (uintptr_t)store;
+    h->pages = 8;
+    h->count = 3;
+    h->records = records;
+    h->age = age;
+    h->pool_tags = tags;
+    h->was = &was;
+    h->next_scan = 15;
+    assert(!o2n_heap_card_begin_mode(&card, 1, true));
+    assert(!age[0] && !age[1]);
+    h->restore_rescue = true;
+    assert(o2n_heap_card_begin_mode(&card, 2, true));
+    assert(card.write_count == 1 && h->write_idx[0] == 1 && !age[1]);
+    assert(!o2n_heap_card_finish(&card, false));
+
+    for (unsigned emergency = 0; emergency <= 1; emergency++) {
+        for (unsigned restored = 0; restored <= 1; restored++) {
+            card.disabled = false;
+            h->cursor = h->next_scan = 0;
+            h->restore_rescue = !emergency;
+            h->count = 1;
+            records[0] = 3;
+            was = restored;
+            age[0] = 0;
+            unsigned threshold = restored ? 5 : 2;
+            for (unsigned i = 1; i <= threshold; i++) {
+                assert(o2n_heap_card_begin_mode(&card, i * 15, emergency) == (i == threshold));
+                assert(age[0] == i);
+            }
+            assert(!o2n_heap_card_finish(&card, false));
+        }
+    }
+}
+
+/* A 64 KiB GPU run can straddle two physical chunks. Refuse publication
+   during a pool handoff, and restore both payloads before mapping the run. */
+static void cold_gpu_run(void)
+{
+    uint64_t a = BASE + 8 * C;
+    now += 60;
+    o2n_zram_track(&z, a, 2 * C);
+    o2n_zram_pin_pool(&z, a, 2 * C);
+    z.publishing_pools = 1;
+    assert(!o2n_zram_retire_pool_pin(&z, a));
+    z.publishing_pools = 0;
+    for (unsigned i = 8; i < 10; ++i) {
+        uint64_t addr = BASE + i * C;
+        assert(o2n_zram_retire_pool_pin(&z, addr));
+        pattern(i, 16);
+        memcpy(heap[i], expected, C);
+        assert(o2n_zram_save_hashed(&z, &g, addr, now, &ops, o2n_gb_hash(heap[i], C)) ==
+               O2N_RECLAIM_DONE);
+        assert(o2n_zram_out(&z, addr) && o2n_gb_is_out(&g, addr));
+    }
+    map_fail = true;
+    assert(o2n_gb_back(&g, a + 4096, C, &gb_ops));
+    assert(o2n_gb_out(&g, a, 2 * C) == 2 * C);
+    map_fail = false;
+    assert(!o2n_gb_back(&g, a + 4096, C, &gb_ops));
+    for (unsigned i = 8; i < 10; ++i) {
+        pattern(i, 16);
+        assert(!memcmp(heap[i], expected, C));
+    }
+    o2n_zram_pin(&z, a, C);
+    o2n_zram_pin_pool(&z, a, C);
+    assert(!o2n_zram_retire_pool_pin(&z, a));
+    discard(a, 2 * C);
+    empty();
+}
+
+static void applet_test(void)
+{
+    o2n_zram_applet_setup(&z, O2N_ZRAM_SLAB);
+    assert(o2n_zram_applet_bytes(&z) == O2N_ZRAM_SLAB);
+    assert(!o2n_zram_prime(&z, 256ull << 20));
+    slab_fail = true;
+    pattern(112, 32000);
+    for (unsigned i = 0; i < 7; i++) {
+        save(i);
+        assert(!pages[i].slab && !mapped && !z.slabs && !z.spares);
+    }
+    slab_fail = false;
+    save(7);
+    assert(pages[7].slab == 1 && mapped == 1 && z.slabs == O2N_ZRAM_SLAB);
+    assert(!o2n_zram_trim_for_map(&z, 0, C));
+    fault_in(BASE);
+    assert(!memcmp(heap[0], expected, C));
+    discard(BASE, C);
+    save(8);
+    assert(!pages[8].slab && mapped == 1);
+    for (unsigned i = 1; i <= 8; i++) {
+        fault_in(BASE + i * C);
+        assert(!memcmp(heap[i], expected, C));
+        discard(BASE + i * C, C);
+    }
+    empty();
+    o2n_zram_applet_setup(&z, 0);
+}
+
 int main(void)
 {
+    heap_spill_age();
     missing_storage();
     feedback();
     heap = (void *)(((uintptr_t)arena_bytes + C - 1) & ~(uintptr_t)(C - 1));
@@ -864,7 +986,9 @@ int main(void)
     assert(o2n_gb_init(&g, BASE, (N * C), bits));
     g.removed = removed;
     g.materialize = materialize;
+    applet_test();
     failures();
+    cold_gpu_run();
     restore_checks();
     ranges();
     pool_retry();

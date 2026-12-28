@@ -1,5 +1,7 @@
 #include "o2n/layout.h"
 
+#include <string.h>
+
 #include "o2n/util.h"
 
 void o2n_layout_add(O2nArenaLayout *l, const char *name, const O2nNsoHeader *hdr)
@@ -117,4 +119,72 @@ bool o2n_layout_finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_wor
 bool o2n_layout_plan(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words)
 {
     return finish(l, hook_words, cave_words, true);
+}
+
+/* Only edges crossing the cave boundary depend on placement. Use final
+   arena offsets (including any prefix), in the actual branch direction.
+   The patch encoder still checks module existence and text bounds. */
+static const O2nPatch *cave_miss(const O2nArenaLayout *l, uint64_t cave,
+                                 const O2nPatch *patches, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        const O2nPatch *p = &patches[i];
+        if (!p->branch) {
+            continue;
+        }
+        bool from_cave = strcmp(p->module, O2N_PATCH_CAVE) == 0;
+        bool to_cave = strcmp(p->target, O2N_PATCH_CAVE) == 0;
+        if (from_cave == to_cave) {
+            continue;
+        }
+        const char *name = from_cave ? p->target : p->module;
+        for (uint32_t j = 0; j < l->count; j++) {
+            const O2nModuleLayout *m = &l->mod[j];
+            if (strcmp(m->name, name) == 0) {
+                uint64_t site = (from_cave ? cave : m->offset) + p->offset;
+                uint64_t target = (to_cave ? cave : m->offset) + p->target_offset;
+                uint32_t word;
+                if (!o2n_patch_branch(site, target, p->branch == O2N_PATCH_BL, &word)) {
+                    return p;
+                }
+                break;
+            }
+        }
+    }
+    return NULL;
+}
+
+bool o2n_layout_cave(O2nArenaLayout *l, O2nRewriteTarget *targets, uint32_t bytes,
+                     const O2nCode *code, const O2nPatch *patches, uint32_t count,
+                     char *err, size_t errsz)
+{
+    /* Preserve the budgeted placement when possible. Other areas may have
+       room after emission too. Keep literal pools and local branches intact
+       by moving the cave as a unit. */
+    const O2nPatch *miss = NULL;
+    for (uint32_t n = 0; n < l->patch_count; n++) {
+        uint32_t i = (l->cave_area + n) % l->patch_count;
+        O2nRewriteTarget *t = &targets[i];
+        size_t start = O2N_ALIGN_UP(t->patch_used, 4);
+        if (start + bytes / 4 > t->patch_cap) {
+            continue;
+        }
+        uint64_t cave = l->patch[i].offset + start * 4;
+        miss = cave_miss(l, cave, code->branch, code->branch_count);
+        if (!miss) {
+            miss = cave_miss(l, cave, patches, count);
+        }
+        if (!miss) {
+            l->cave_area = i;
+            t->patch_used = start;
+            return true;
+        }
+    }
+    if (miss) {
+        o2n_snprintf(err, errsz, "no common patch cave: %s+0x%x cannot reach %s+0x%x",
+                     miss->module, miss->offset, miss->target, miss->target_offset);
+    } else {
+        o2n_snprintf(err, errsz, "no room in any patch area for the cave (0x%x bytes)", bytes);
+    }
+    return false;
 }

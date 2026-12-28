@@ -266,6 +266,37 @@ static void release_before_boundary(void)
     assert(is_resident(BASE) && !is_resident(BASE + PAGE));
 }
 
+static int probe_zero(const void *p, size_t n)
+{
+    uint64_t at = (uintptr_t)p;
+    assert(n == CHUNK && is_resident(at));
+    return at != BASE && at != BASE + (3u << 20);
+}
+
+/* Match the NVN boot probe, including early exit with sparse backing. */
+static void gpu_pool_probe(bool restore)
+{
+    static O2nPhysLife life;
+    const O2nGbOps probe = {unmap, map, probe_zero};
+    const uint64_t size = 4u << 20;
+    gb.life = &life;
+    assert(!map(BASE, size));
+    assert(!o2n_phys_covers(&life, life.serial, BASE, size));
+    o2n_phys_mapped(&life, BASE, size, size);
+    uint32_t epoch = life.serial;
+    for (uint64_t off = 0; off < size; off += O2N_GB_KEEP_RUN) {
+        assert(o2n_phys_covers(&life, epoch, BASE + off, O2N_GB_KEEP_RUN));
+        o2n_gb_give(&gb, BASE + off, O2N_GB_KEEP_RUN, &probe);
+    }
+    assert(gb.out == size - 2 * CHUNK && o2n_phys_covers(&life, epoch, BASE, size));
+    if (restore) {
+        assert(!o2n_gb_back(&gb, BASE, size, &probe) && !gb.out);
+    }
+    O2nGbUnmapResult result = phys_unmap(BASE, size);
+    assert(!result.rc && result.removed == size && !gb.out);
+    assert(!life.count && !life.pages && !life.missed);
+}
+
 static void boot_probe_cleanup(bool fault_survivor)
 {
     const uint64_t start = BASE + PAGE, size = 4 * CHUNK - 2 * PAGE;
@@ -508,6 +539,69 @@ static void finalized_pool(void)
     assert(!o2n_gb_keep(&keep, &gb, BASE, 2 * CHUNK, fake_hash));
 }
 
+static bool kept_plain(uint64_t addr, uint64_t size)
+{
+    assert(addr >= BASE && addr < BASE + 4 * CHUNK);
+    /* Simulate a split kernel mapping that cannot be protected as a run. */
+    return size == CHUNK && is_resident(addr);
+}
+
+static uint32_t kept_protect(uint64_t addr, uint64_t size, bool writable)
+{
+    assert(kept_plain(addr, size));
+    assert(readonly == writable);
+    readonly = !writable;
+    return 0;
+}
+
+static int kept_zero(const void *p, size_t size)
+{
+    assert(readonly && size == CHUNK);
+    return (uintptr_t)p != BASE + 2 * CHUNK;
+}
+
+static uint32_t kept_unmap(uint64_t addr, uint64_t size)
+{
+    assert(readonly);
+    uint32_t rc = unmap(addr, size);
+    if (!rc) {
+        readonly = false;
+    }
+    return rc;
+}
+
+static void finalized_pool_fragments(void)
+{
+    const O2nReclaimOps reclaim = {kept_plain, kept_protect, kept_unmap, kept_zero};
+    reset();
+    readonly = false;
+    set_resident(BASE, 4 * CHUNK, true);
+    assert(o2n_gb_keep(&keep, &gb, BASE, 4 * CHUNK, fake_hash) == 4 * CHUNK);
+    /* A stale note can refer to a new mapping after part of the old pool
+       was unmapped. Skip it even if it now looks like plain zero memory. */
+    o2n_gb_keep_forget(&keep, &gb, BASE + CHUNK + PAGE, PAGE);
+    fail_unmap_at = 2;
+    O2nGbKeptZero r = o2n_gb_reclaim_kept_zero(&keep, &gb, &keep.e[0], &reclaim);
+    assert(r.bytes == CHUNK && r.result == O2N_RECLAIM_FAILED);
+    assert(!readonly && gb.out == CHUNK && gb.reclaimed == CHUNK);
+    expect_run(0, BASE, CHUNK);
+    expect_run(1, BASE + 3 * CHUNK, CHUNK);
+    assert(!is_resident(BASE) && is_resident(BASE + CHUNK) && is_resident(BASE + 2 * CHUNK));
+    assert(is_resident(BASE + 3 * CHUNK) && !o2n_gb_is_out(&gb, BASE + 3 * CHUNK));
+    assert(!o2n_gb_kept_check(&keep, &gb, BASE, CHUNK));
+
+    r = o2n_gb_reclaim_kept_zero(&keep, &gb, &keep.e[0], &reclaim);
+    assert(r.bytes == CHUNK && r.result == O2N_RECLAIM_NOT_ZERO);
+    expect_run(2, BASE + 3 * CHUNK, CHUNK);
+    assert(gb.out == 2 * CHUNK && gb.reclaimed == 2 * CHUNK && !readonly);
+    assert(is_resident(BASE + CHUNK) && is_resident(BASE + 2 * CHUNK));
+    o2n_gb_keep_consume(&keep, &gb, 0, 2 * CHUNK);
+    assert(keep.n == 1 && keep.bytes == 2 * CHUNK && keep.e[0].addr == BASE + 2 * CHUNK);
+    assert(!keep.e[0].hash && o2n_gb_kept_check(&keep, &gb, BASE + 2 * CHUNK, CHUNK) == CHUNK);
+    o2n_gb_keep_remove(&keep, &gb, 0);
+    assert(!keep.n && !keep.bytes);
+}
+
 static uint32_t residency_query(uint64_t addr, uint64_t *end, bool *resident)
 {
     *end = addr < 3 * PAGE ? 3 * PAGE : addr < 5 * PAGE ? 5 * PAGE : 12 * PAGE;
@@ -651,6 +745,42 @@ static void pressure_edges(void)
     assert(gb.out == PAGE + 2 * CHUNK && gb.fragments == 3);
 }
 
+static void allocation_reuse(void)
+{
+    static O2nPhysLife life;
+    reset();
+    gb.life = &life;
+    set_resident(BASE, 3 * CHUNK, true);
+    o2n_phys_mapped(gb.life, BASE, 3 * CHUNK, 3 * CHUNK);
+    assert(o2n_gb_keep(&keep, &gb, BASE, 3 * CHUNK, NULL) == 3 * CHUNK);
+    O2nGbKept old = keep.e[0];
+    assert(old.serial == 1 && !old.hash);
+    fail_unmap = true;
+    assert(phys_unmap(BASE + CHUNK, CHUNK).rc && life.pages == 48);
+    fail_unmap = false;
+    assert(phys_unmap(BASE + CHUNK, CHUNK).removed == CHUNK);
+    assert(life.count == 2 && life.pages == 32);
+    assert(life.ranges[1].root == BASE / PAGE && life.ranges[1].serial == 1);
+    assert(!o2n_phys_serial(gb.life, BASE + CHUNK, CHUNK));
+    set_resident(BASE + CHUNK, CHUNK, true);
+    o2n_phys_mapped(gb.life, BASE, 3 * CHUNK, CHUNK);
+    assert(!o2n_phys_covers(gb.life, old.serial, BASE, 3 * CHUNK));
+    assert(o2n_gb_kept_current(&gb, &old, BASE + 2 * CHUNK, CHUNK));
+    assert(o2n_gb_keep(&keep, &gb, BASE, 3 * CHUNK, NULL) == 3 * CHUNK);
+    assert(keep.n == 3 && keep.e[1].serial == 2);
+    assert(!o2n_gb_kept_current(&gb, &old, BASE + CHUNK, CHUNK));
+    const O2nReclaimOps reclaim = {kept_plain, kept_protect, kept_unmap, kept_zero};
+    O2nGbKeptZero result = o2n_gb_reclaim_kept_zero(&keep, &gb, &old, &reclaim);
+    /* Third chunk has data, second is a new zero allocation, only the first is reclaimable. */
+    assert(result.bytes == CHUNK && is_resident(BASE + CHUNK) && is_resident(BASE + 2 * CHUNK));
+    assert(!o2n_gb_back(&gb, BASE, 3 * CHUNK, &ops));
+    assert(life.pages == 48 && o2n_phys_serial(gb.life, BASE, CHUNK) == 1);
+    assert(phys_unmap(BASE + PAGE, PAGE).removed == PAGE);
+    assert(!o2n_phys_serial(gb.life, BASE, CHUNK) && life.pages == 47);
+    assert(o2n_phys_serial(gb.life, BASE + 2 * PAGE, PAGE) == 1);
+    zero = false;
+}
+
 int main(void)
 {
     uint64_t aligned[9];
@@ -683,6 +813,8 @@ int main(void)
     o2n_gb_event(BASE, CHUNK, O2N_GB_REMAP);
     assert(o2n_gb_history(BASE, history, 4) == 2 && history[0] == O2N_GB_REMAP);
     assert(o2n_gb_history(BASE + CHUNK, history, 4) == 1 && history[0] == O2N_GB_ZERO);
+    allocation_reuse();
+    reset();
     uint64_t pages = 99;
     assert(o2n_gb_resident_pages(PAGE, 7 * PAGE, residency_query, &pages) && pages == 5);
     assert(!o2n_gb_resident_pages(1, PAGE, residency_query, &pages));
@@ -708,6 +840,10 @@ int main(void)
     reset();
     release_before_boundary();
     reset();
+    gpu_pool_probe(false);
+    reset();
+    gpu_pool_probe(true);
+    reset();
     boot_probe_cleanup(false);
     reset();
     boot_probe_cleanup(true);
@@ -719,6 +855,7 @@ int main(void)
     heap_probe_query_failure();
     reset();
     finalized_pool();
+    finalized_pool_fragments();
     reset();
     permission_rollback();
     puts("test_gb_lazy_phys passed");

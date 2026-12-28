@@ -12,6 +12,7 @@
 #include "vpx_glue.h"
 #include "o2n/arena.h"
 #include "o2n/log.h"
+#include "o2n/reclaim.h"
 #include "o2n/video_mem.h"
 #include "o2n/yuv.h"
 
@@ -40,12 +41,70 @@
 #define WORKER_CORES 0x7
 #define BIG_VPX_ALLOC (256u << 10)
 #define REPORT_PACKETS 300
+#define AVC_OUTPUT_WAIT 2
+#define VIDEO_PRESSURE_BYTES (32ull << 20)
+#define VIDEO_POLL_NS 10000000ll
+#define AVC_GROW_RETRY_NS 100000000ull
+#define AVC_GROW_LIMIT_NS 5000000000ull
 
 static Thread g_worker;
 static bool g_h264_scale_1080p;
 static vpx_codec_ctx_t g_vpx[MV_MAX_DEC];
 static bool g_vpx_on[MV_MAX_DEC];
 static O2nAvc *g_avc[MV_MAX_DEC];
+
+typedef struct {
+    O2nMvPacket pk;
+    O2nAvcPicture pic;
+    int32_t slot;
+    uint32_t epoch;
+    uint64_t wait_since, next_grow;
+    bool retry, pending;
+} O2nAvcOutput;
+
+static O2nAvcOutput g_output[MV_MAX_DEC];
+static bool g_avc_first_packet[MV_MAX_DEC];
+static uint64_t g_video_urgent_seen;
+
+static uint64_t video_free_bytes(void)
+{
+    uint64_t used = 0, total = 0;
+    if (svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0) ||
+        svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) {
+        return 0;
+    }
+    return total > used ? total - used : 0;
+}
+
+static bool video_pressure(void)
+{
+    return video_free_bytes() < VIDEO_PRESSURE_BYTES ||
+           __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE);
+}
+
+static void warm_maintenance(void)
+{
+    uint64_t urgent = o2n_reclaim_urgent_passes();
+    if (o2n_video_mem_warm_pending()) {
+        o2n_video_mem_warm_sweep(o2n_movie_now(),
+                                 urgent != g_video_urgent_seen || video_pressure());
+    }
+    g_video_urgent_seen = urgent;
+}
+
+static void avc_reclaim(void)
+{
+    uint64_t left = video_free_bytes();
+    if (left < VIDEO_PRESSURE_BYTES) {
+        o2n_video_mem_warm_sweep(0, true);
+        left = video_free_bytes();
+        if (left < VIDEO_PRESSURE_BYTES) {
+            bool busy;
+            o2n_reclaim_emergency(VIDEO_PRESSURE_BYTES - left,
+                                  armGetSystemTick() + armNsToTicks(23000000), &busy);
+        }
+    }
+}
 
 /* --- shared worker allocation ------------------------------------------------ */
 
@@ -487,16 +546,18 @@ int __wrap_avcodec_send_packet(AVCodecContext *ctx, const AVPacket *pkt)
 static void open_avc(O2nMovieDec *d, uint32_t k)
 {
     uint64_t start = now_ns();
+    avc_reclaim();
     o2n_movie_speed_reset(&g_speed[k]);
     g_avc[k] = o2n_avc_open(d->avc_config, d->avc_size);
     if (g_avc[k]) {
+        g_avc_first_packet[k] = true;
         O2N_INFO("movie: decoder %u: H.264 opened in %lu us, %lu config bytes, single worker",
                  k, (unsigned long)((now_ns() - start) / 1000), (unsigned long)d->avc_size);
     }
 }
 
-static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *format,
-                      bool *retry, uint32_t epoch)
+static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk,
+                      O2nAvcPicture *pic, bool *retry)
 {
     if (!g_avc[k]) {
         open_avc(d, k);
@@ -505,14 +566,18 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
         }
     }
     O2nAvc *a = g_avc[k];
+    if (g_avc_first_packet[k]) {
+        /* Opening may have consumed the remaining headroom. */
+        avc_reclaim();
+        g_avc_first_packet[k] = false;
+    }
     uint64_t t0 = now_ns();
     g_speed_packet = g_speed[k].level;
-    O2nAvcPicture pic;
     int got = 0;
     /* Some FFmpeg versions accept NULL while an output is waiting; drain it
        first so switching to EOF cannot discard an already buffered packet. */
     if (pk->in != -2 && !pk->size && (pk->flags & O2N_MV_FLAG_EOS)) {
-        got = o2n_avc_receive(a, &pic);
+        got = o2n_avc_receive(a, pic);
         if (got < 0) {
             return got;
         }
@@ -531,7 +596,7 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
         }
     }
     if (!got) {
-        got = o2n_avc_receive(a, &pic);
+        got = o2n_avc_receive(a, pic);
     }
     if (*retry && got == 0) {
         return AVERROR(EAGAIN); /* The codec must make progress after send EAGAIN. */
@@ -550,10 +615,24 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
                      names[g_speed[k].level], (unsigned long)((t1 - t0) / 1000));
         }
     }
-    if (got <= 0) {
-        return got;
-    }
+    return got;
+}
+
+/* The codec retains its AVFrame until copy_scaled. When all backed slots
+   are busy, retain that frame and input packet across worker rounds. */
+static int finish_avc(O2nMovieDec *d, uint32_t k, O2nAvcOutput *output,
+                      O2nMvPacket *pk, bool *format)
+{
+    uint64_t t1 = now_ns();
+    O2nAvcPicture pic = output->pic;
+    int32_t s = output->slot;
+    uint32_t epoch = output->epoch;
     o2n_spin_lock(&d->lk);
+    if (epoch != d->epoch || !(epoch & 1) ||
+        __atomic_load_n(&d->req, __ATOMIC_ACQUIRE)) {
+        o2n_spin_unlock(&d->lk);
+        return 0;
+    }
     bool scale = d->cfg_w > 0 && d->cfg_h > 0 && (d->cfg_w > pic.w || d->cfg_h > pic.h);
     int out_w = scale ? d->cfg_w : pic.w, out_h = scale ? d->cfg_h : pic.h;
     /* Criware can configure from the SPS while the game keeps the original texture. */
@@ -575,14 +654,83 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
     }
     uint32_t need = (uint32_t)o2n_nv12_size(out_w, out_h);
     if (d->frm_cap[s] < need) {
-        o2n_vpx_free(d->frm[s]);
-        d->frm[s] = o2n_vpx_alloc_buffer(need);
-        d->frm_cap[s] = d->frm[s] ? need : 0;
+        /* After the first failed growth, do not repeatedly map empty slots
+           while backed slots are queued or held by the client. */
+        unsigned backed = 0;
+        if (output->pending) {
+            o2n_spin_lock(&d->lk);
+            bool reused = o2n_mv_reuse_output(&d->c, d->frm_cap, need, &s);
+            for (int i = 0; i < d->c.nout; i++) {
+                backed += d->frm_cap[i] >= need;
+            }
+            o2n_spin_unlock(&d->lk);
+            if (reused) {
+                output->slot = s;
+            } else if (backed > 1) {
+                return AVC_OUTPUT_WAIT;
+            } else if (backed == 1) {
+                /* The sole backed slot may be held until a subsequent frame.
+                   Retry growth at a bounded rate, then report an error. */
+                if (t1 - output->wait_since >= AVC_GROW_LIMIT_NS) {
+                    return -3;
+                }
+                if (t1 < output->next_grow) {
+                    return AVC_OUTPUT_WAIT;
+                }
+                output->next_grow = t1 + AVC_GROW_RETRY_NS;
+            }
+            if (reused) {
+                backed = 2; /* use the selected donor without allocating */
+            }
+        }
+        if (backed < 2) {
+            o2n_vpx_free(d->frm[s]);
+            d->frm[s] = NULL;
+            d->frm_cap[s] = 0;
+            warm_maintenance();
+            d->frm[s] = o2n_video_mem_warm_take(need, now_ns());
+            if (!d->frm[s]) {
+                d->frm[s] = o2n_vpx_alloc_buffer(need);
+            }
+            d->frm_cap[s] = d->frm[s] ? need : 0;
+        }
+        if (!d->frm[s]) {
+            o2n_spin_lock(&d->lk);
+            uint32_t old_mask = d->c.decode_mask;
+            bool reused = o2n_mv_reuse_output(&d->c, d->frm_cap, need, &s);
+            uint32_t mask = d->c.decode_mask;
+            /* A format change across Flush can leave smaller buffers.
+               Retire unused ones before trying growth again. Queued and
+               acquired pictures must retain their storage. */
+            uint8_t *retired[O2N_MV_NOUT] = {0};
+            bool any = false;
+            for (int i = 0; i < d->c.nout; i++) {
+                any |= d->frm[i] != NULL;
+                if (!reused && !d->c.out[i].used && d->frm_cap[i] < need) {
+                    retired[i] = d->frm[i];
+                    d->frm[i] = NULL;
+                    d->frm_cap[i] = 0;
+                    d->c.out[i].pic = 0;
+                }
+            }
+            o2n_spin_unlock(&d->lk);
+            for (int i = 0; i < d->c.nout; i++) {
+                o2n_vpx_free(retired[i]);
+            }
+            if (mask != old_mask) {
+                O2N_INFO("movie: decoder %u: H.264 output memory pressure, %u backed slots",
+                         k, (unsigned)__builtin_popcount(mask));
+            }
+            if (!reused) {
+                if (!any) {
+                    return -3; /* map/reclaim and launcher heap both failed */
+                }
+                return AVC_OUTPUT_WAIT;
+            }
+        }
+        output->slot = s;
     }
-    if (!d->frm[s]) {
-        return -3;
-    }
-    if (!o2n_avc_copy_scaled(a, d->frm[s], out_w, out_h)) {
+    if (!o2n_avc_copy_scaled(g_avc[k], d->frm[s], out_w, out_h)) {
         return -4;
     }
     *format = first_format;
@@ -613,17 +761,18 @@ static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s, bool *
 /* Takes and decodes one packet of d; false when it has none to decode. */
 static bool pump_one(O2nMovieDec *d, uint32_t k)
 {
+    O2nAvcOutput *output = &g_output[k];
     O2nMvPacket pk;
     int32_t s;
     o2n_spin_lock(&d->lk);
     uint32_t epoch = d->epoch;
-    bool ok = d->key && !__atomic_load_n(&d->req, __ATOMIC_ACQUIRE) && d->in[0] &&
-              o2n_mv_take(&d->c, &pk, &s);
+    bool active = d->key && (epoch & 1) && !__atomic_load_n(&d->req, __ATOMIC_ACQUIRE);
+    bool resume = output->pending && output->epoch == epoch;
+    bool ok = active && d->in[0] && (resume || o2n_mv_take(&d->c, &pk, &s));
     int w = d->w > 0 ? d->w : 1920, h = d->h > 0 ? d->h : 1080;
     /* Start makes the configuration immutable until a worker reset.
        Overlap open with the deferred input event and client demux. */
-    bool warm = !ok && d->key && d->c.started && d->type == MV_TYPE_H264 &&
-                !g_avc[k] && !__atomic_load_n(&d->req, __ATOMIC_ACQUIRE);
+    bool warm = !ok && active && d->c.started && d->type == MV_TYPE_H264 && !g_avc[k];
     o2n_spin_unlock(&d->lk);
     if (!ok) {
         if (warm) {
@@ -633,15 +782,43 @@ static bool pump_one(O2nMovieDec *d, uint32_t k)
     }
     bool format = false, retry = false;
     bool avc = d->type == MV_TYPE_H264;
-    O2nMvPacket original = pk;
-    int64_t eos_pts = pk.pts;
-    int got = avc ? decode_avc(d, k, &pk, s, &format, &retry, epoch)
-                  : pk.size > 0 && decode(d, k, d->in[pk.in] + pk.off, pk.size, s, w, h);
+    int got;
+    if (avc) {
+        if (!resume) {
+            *output = (O2nAvcOutput){.pk = pk, .slot = s, .epoch = epoch};
+            got = decode_avc(d, k, &pk, &output->pic, &output->retry);
+        } else {
+            pk = output->pk;
+            got = 1;
+        }
+        if (got > 0) {
+            got = finish_avc(d, k, output, &pk, &format);
+        }
+        if (got == AVC_OUTPUT_WAIT) {
+            if (!output->pending) {
+                output->wait_since = now_ns();
+                output->next_grow = output->wait_since + AVC_GROW_RETRY_NS;
+            }
+            output->pending = true;
+            return false;
+        }
+        output->pending = false;
+        retry = output->retry;
+        s = output->slot;
+    } else {
+        got = pk.size > 0 && decode(d, k, d->in[pk.in] + pk.off, pk.size, s, w, h);
+    }
+    O2nMvPacket original = avc ? output->pk : pk;
+    int64_t eos_pts = original.pts;
     if (got < 0 && !__atomic_exchange_n(&d->avc_error, O2N_MV_BAD_ARG, __ATOMIC_ACQ_REL)) {
         O2N_ERR("movie: decoder %u: H.264 error %d, packet %d bytes", k, got, pk.size);
         o2n_movie_post(d, epoch, O2N_MV_EV_ERROR, o2n_movie_now());
     }
     o2n_spin_lock(&d->lk);
+    if (epoch != d->epoch || !(epoch & 1)) {
+        o2n_spin_unlock(&d->lk);
+        return false; /* the pending reset owns all queues and reservations */
+    }
     /* EOS closes the input queue, so the consumed slot can be reused to
        send NULL once (-1), then receive delayed pictures (-2) under the
        normal output backpressure. Only the empty final output gets EOS. */
@@ -675,8 +852,10 @@ static bool pump_one(O2nMovieDec *d, uint32_t k)
 static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
 {
     if (d->type == MV_TYPE_H264) {
+        g_output[k].pending = false;
         o2n_movie_speed_reset(&g_speed[k]);
         if (req == MV_REQ_FLUSH) {
+            g_avc_first_packet[k] = true;
             o2n_avc_flush(g_avc[k]);
             /* events_mute drained the notifier and cancelled queued events. */
             o2n_spin_lock(&d->lk);
@@ -697,10 +876,28 @@ static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
         }
         __atomic_store_n(&d->avc_error, 0, __ATOMIC_RELEASE);
     }
-    if (req == MV_REQ_FLUSH || req == MV_REQ_CLOSE) {
+    if (req != MV_REQ_FREE || d->type == MV_TYPE_H264) {
         o2n_spin_lock(&d->lk);
-        o2n_mv_reset(&d->c, o2n_movie_now(), req == MV_REQ_CLOSE);
+        o2n_mv_reset(&d->c, o2n_movie_now(), req != MV_REQ_FLUSH);
         o2n_spin_unlock(&d->lk);
+    }
+    size_t slots = 0;
+    if (d->type == MV_TYPE_H264 && req != MV_REQ_FLUSH) {
+        /* Close invalidates the old format and all client slots. Only these
+           released output allocations may enter the short-lived cache. */
+        warm_maintenance();
+        bool pressure = video_pressure();
+        for (int i = 0; i < O2N_MV_NOUT; i++) {
+            slots += d->frm_cap[i];
+            if (!pressure && o2n_video_mem_warm_put(d->frm[i], now_ns())) {
+                d->frm[i] = NULL;
+            }
+            o2n_vpx_free(d->frm[i]);
+            d->frm[i] = NULL;
+            d->frm_cap[i] = 0;
+        }
+    }
+    if (req == MV_REQ_FLUSH || req == MV_REQ_CLOSE) {
         if (req == MV_REQ_CLOSE) {
             codec_close(k);
         }
@@ -715,7 +912,6 @@ static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
         uint32_t nfb = o2n_vpx_fb_count(&g_fb[k]);
         size_t fbb = g_fb[k].bytes;
         o2n_vpx_fb_free_all(&g_fb[k]);
-        size_t slots = 0;
         for (int i = 0; i < O2N_MV_NOUT; i++) {
             slots += d->frm_cap[i];
             o2n_vpx_free(d->frm[i]);
@@ -741,6 +937,7 @@ static void worker_main(void *arg)
     for (;;) {
         uint32_t seq = __atomic_load_n(&g_o2n_movie.work, __ATOMIC_ACQUIRE);
         bool did = false;
+        warm_maintenance();
         /* One packet per decoder per round; requests first. */
         for (uint32_t k = 0; k < MV_MAX_DEC; k++) {
             O2nMovieDec *d = &g_o2n_movie.dec[k];
@@ -755,7 +952,12 @@ static void worker_main(void *arg)
             did |= pump_one(d, k);
         }
         if (!did) {
-            svcWaitForAddress(&g_o2n_movie.work, ArbitrationType_WaitIfEqual, (s32)seq, -1);
+            bool poll = o2n_video_mem_warm_pending();
+            for (uint32_t k = 0; k < MV_MAX_DEC; k++) {
+                poll |= g_output[k].pending;
+            }
+            svcWaitForAddress(&g_o2n_movie.work, ArbitrationType_WaitIfEqual, (s32)seq,
+                              poll ? VIDEO_POLL_NS : -1);
         }
     }
 }

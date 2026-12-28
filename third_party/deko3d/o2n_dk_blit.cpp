@@ -33,15 +33,17 @@ extern "C" void O2N_NAME(__wrap_, O2N_BLIT2D)(DkCmdBuf obj, ImageInfo const& src
 	O2N_NAME(__real_, O2N_BLIT2D)(obj, s, d, params, dudx, dvdy, flags, factor);
 }
 
-// BC4/RGBA16_UINT use 8 bytes per block, BC5/RGBA32_UINT use 16. For a single 2D mip,
+// BC4/RGBA16_UINT use 8 bytes per block, BC5/RGBA32_UINT use 16. For a 2D chain,
 // retain the image address, tile geometry, and pitch in blocks and expose
 // one integer pixel per compressed block to the render and copy engines.
-extern "C" bool o2n_dk_bc_block_view(DkImage* dst, const DkImage* src)
+extern "C" bool o2n_dk_bc_block_view(DkImage* dst, const DkImage* src, unsigned levels,
+                                     unsigned width, unsigned height)
 {
 	const auto& in = *reinterpret_cast<const Image*>(src);
 	const bool bc4 = in.m_format == DkImageFormat_R_BC4_Unorm;
 	if ((!bc4 && in.m_format != DkImageFormat_RG_BC5_Unorm) || in.m_type != DkImageType_2D ||
-	    in.m_hasLayers || in.m_numSamplesLog2 || in.m_mipLevels != 1 ||
+	    in.m_hasLayers || in.m_numSamplesLog2 || in.m_mipLevels != levels ||
+	    in.m_dimensions[0] != width || in.m_dimensions[1] != height ||
 	    in.m_blockW != 4 || in.m_blockH != 4 || in.m_bytesPerBlock != (bc4 ? 8 : 16) ||
 	    in.m_stride || in.m_tileW || in.m_tileD || in.m_memKind != 0xfe)
 		return false;

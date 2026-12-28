@@ -21,6 +21,7 @@ enum {
     SFCO = 0x4f434653,
     REv_AT = 0x40764552,
     REV_AT = 0x40564552,
+    REv_15 = 0x3f764552,
     REV_15 = 0x3f564552,
     REV_6 = 0x36564552,
     CONTEXT = 0x12345678,
@@ -525,14 +526,14 @@ static void check_stage(uint32_t rev, unsigned shift)
     assert(o2n_rd32(update_out + 0x40) == 3 && allocated == released);
 
     /* A normal detach needs no spare. An occupied spare cannot be
-       hijacked to satisfy an unrelated unsupported splitter update. */
+       hijacked to satisfy an update with an out-of-bounds splitter section. */
     o2n_wr32(update_in + 0x60, 4);
     v[9] = 0;
     stage_send();
     stage_reply(5, 0, 0);
     o2n_wr32(update_in + 0x60, 5);
     o2n_wr32(update_in + 0x80, 5);
-    o2n_wr32(update_in + 36, 16);
+    o2n_wr32(update_in + 36, sizeof(update_in));
     request(staged_msg, 4 | (1u << 20) | (1u << 24), 4, 0);
     memmove(staged_msg + 32, staged_msg + 16, 16);
     map_descriptor(staged_msg + 8, (uintptr_t)update_in, sizeof(update_in));
@@ -620,6 +621,16 @@ static uint64_t mp_missing(uint64_t addr, uint64_t size)
 {
     (void)addr;
     return size;
+}
+
+static void begin_update(O2nIpcCall *call, Message msg, uint8_t *in, size_t in_size,
+                         uint8_t *out, size_t out_size)
+{
+    request(msg, 4 | (1u << 20) | (1u << 24), 4, 0);
+    memmove(msg + 32, msg + 16, 16);
+    map_descriptor(msg + 8, (uintptr_t)in, in_size);
+    map_descriptor(msg + 20, (uintptr_t)out, out_size);
+    begin(call, UNRELATED, msg, sizeof(Message));
 }
 
 static void check_stage_multipool(void)
@@ -823,6 +834,158 @@ static void check_stage_multipool(void)
     o2n_ipc_set_commit_transient(NULL);
 }
 
+static uint8_t raiders_in[0x20350], raiders_out[0x40 + 400 * 0x10 + 96 * 0x10];
+static bool update_during_probe;
+
+static bool raiders_read(uint64_t addr, uint64_t size)
+{
+    return mp_read(addr, size) ||
+           (size <= sizeof(raiders_in) && addr - (uintptr_t)raiders_in <= sizeof(raiders_in) - size) ||
+           (size <= sizeof(raiders_out) && addr - (uintptr_t)raiders_out <= sizeof(raiders_out) - size);
+}
+
+static uint32_t raiders_commit(uint64_t addr, uint64_t size)
+{
+    assert((addr == (uintptr_t)guest && size == 0xb80000) ||
+           (addr == audio_base && size == 0x4b00000));
+    mp_pin_commits++;
+    return 0;
+}
+
+static uint64_t raiders_missing(uint64_t addr, uint64_t size)
+{
+    if (update_during_probe && addr == audio_base) {
+        update_during_probe = false;
+        /* Model an ordinary update while the optional stage lock is held
+           to check a new candidate. The previously attached pool is direct. */
+        Message msg;
+        O2nIpcCall call;
+        begin_update(&call, msg, mp_in, sizeof(mp_in), mp_out, sizeof(mp_out));
+        /* The first owner is not yet known; this update must not bypass a
+           staging decision made by the outer update. */
+        assert(!call.aud_stage && call.aud_refused && local(&call, msg, sizeof(msg)));
+        handle_reply(msg, 0, false);
+        o2n_ipc_end(&call, 0, msg, sizeof(msg), O2N_TRACE_OFF);
+    }
+    return size;
+}
+
+static void check_raiders_audio(bool direct2, bool direct3)
+{
+    uint8_t *in = raiders_in, *out = raiders_out;
+    const uint64_t pool2_size = 0xb80000, pool3_size = 0x4b00000;
+    const uint64_t pool2_base = (uintptr_t)guest, pool3_base = audio_base;
+    uint8_t *pool2 = in + 0x90, *pool3 = in + 0xb0;
+    uint8_t *wave = in + 0x50 + 0x3200 + 0x2a00 + 0x78;
+    Message msg;
+    O2nIpcCall call;
+
+    o2n_ipc_reset();
+    o2n_ipc_name_handle(UNRELATED, "audren:u:0");
+    o2n_ipc_set_readable(raiders_read);
+    o2n_ipc_set_writable(raiders_read);
+    o2n_ipc_set_commit(raiders_commit);
+    o2n_ipc_set_commit_transient(mp_commit_transient);
+    o2n_ipc_set_uncommitted(raiders_missing);
+    o2n_ipc_audio_allocator(mp_alloc, mp_free);
+    mp_alloc_1 = mp_alloc_12 = mp_freed = mp_pin_commits = mp_transient_commits = 0;
+    update_during_probe = false;
+    const size_t in_size = sizeof(raiders_in), out_size = sizeof(raiders_out);
+    memset(in, 0, in_size);
+    memset(out, 0, out_size);
+    o2n_wr32(in, REv_15);
+    o2n_wr32(in + 4, 0x10);
+    o2n_wr32(in + 8, 0x3200);
+    o2n_wr32(in + 12, 0x9300);
+    o2n_wr32(in + 16, 0x2a00);
+    o2n_wr32(in + 20, 0xc00);
+    o2n_wr32(in + 24, 0x950);
+    o2n_wr32(in + 28, 0x280);
+    o2n_wr32(in + 32, 0x10);
+    o2n_wr32(in + 36, 0xfc20);
+    o2n_wr32(in + 0x3c, in_size);
+    o2n_wr32(in + 0x40, REv_15);
+    o2n_wr32(out, REV_15);
+    o2n_wr32(out + 8, 400 * 0x10);
+    o2n_wr32(out + 12, 96 * 0x10);
+    o2n_wr32(out + 0x3c, out_size);
+
+    o2n_wr64(pool2, pool2_base);
+    o2n_wr64(pool2 + 8, pool2_size);
+    o2n_wr32(pool2 + 16, 4);
+    if (direct2) {
+        o2n_wr64(in + in_size - 8, pool2_base + 4096);
+    }
+    begin_update(&call, msg, in, in_size, out, out_size);
+    assert(!call.aud_refused && !local(&call, msg, sizeof(msg)));
+    assert(call.aud_stage == !direct2 && mp_alloc_1 == 1 && mp_pin_commits == direct2);
+    assert(o2n_rd64(pool2) == (direct2 ? pool2_base : (uintptr_t)mp_compact1));
+    assert(o2n_rd64(pool2 + 8) == (direct2 ? pool2_size : sizeof(mp_compact1)));
+    o2n_wr32(out + 0x60, 5);
+    handle_reply(msg, 0, false);
+    o2n_ipc_end(&call, 0, msg, sizeof(msg), O2N_TRACE_OFF);
+    assert(o2n_rd64(pool2) == pool2_base && o2n_rd64(pool2 + 8) == pool2_size);
+
+    o2n_wr32(pool2 + 16, 5);
+    if (direct2) {
+        memcpy(mp_in, in, 0x50 + 4 * 0x20);
+        o2n_wr32(mp_in + 8, 4 * 0x20);
+        o2n_wr32(mp_in + 12, 0);
+        o2n_wr32(mp_in + 16, 0);
+        o2n_wr32(mp_in + 0x3c, 0x50 + 4 * 0x20);
+        update_during_probe = true;
+    }
+    o2n_wr64(pool3, pool3_base);
+    o2n_wr64(pool3 + 8, pool3_size);
+    o2n_wr32(pool3 + 16, 4);
+    o2n_wr64(in + in_size - 8, direct3 ? pool3_base + 4096 : 0);
+    begin_update(&call, msg, in, in_size, out, out_size);
+    assert(!call.aud_refused && !local(&call, msg, sizeof(msg)));
+    bool staged = !direct2 || !direct3;
+    unsigned direct_pools = (unsigned)direct2 + direct3;
+    assert(call.aud_stage == staged && mp_alloc_12 == 1 && mp_pin_commits == direct_pools);
+    assert(!update_during_probe);
+    assert(o2n_rd64(pool3) == (direct3 ? pool3_base : (uintptr_t)compact));
+    assert(o2n_rd64(pool3 + 8) == (direct3 ? pool3_size : sizeof(compact)));
+    o2n_wr32(out + 0x60, 0);
+    o2n_wr32(out + 0x70, 5);
+    handle_reply(msg, 0, false);
+    o2n_ipc_end(&call, 0, msg, sizeof(msg), O2N_TRACE_OFF);
+    assert(o2n_rd64(pool3) == pool3_base && o2n_rd64(pool3 + 8) == pool3_size);
+
+    o2n_wr32(pool3 + 16, 5);
+    o2n_wr32(out + 0x70, 0);
+    uint8_t *v = wave - 0x78;
+    v[9] = 1;
+    v[11] = 2;
+    o2n_wr32(v + 0x54, 1);
+    slice(wave, 4096, 1024);
+    guest[4096] = 0x5a;
+    begin_update(&call, msg, in, in_size, out, out_size);
+    assert(!call.aud_refused && !local(&call, msg, sizeof(msg)));
+    assert(call.aud_stage == staged && mp_pin_commits == direct_pools);
+    assert(mp_transient_commits == !direct2);
+    assert(o2n_rd64(wave) == (direct2 ? pool2_base + 4096 : (uintptr_t)mp_compact1));
+    if (!direct2) {
+        assert(mp_compact1[0] == 0x5a);
+    }
+    handle_reply(msg, 0, false);
+    o2n_ipc_end(&call, 0, msg, sizeof(msg), O2N_TRACE_OFF);
+    assert(o2n_rd64(wave) == pool2_base + 4096);
+
+    v[9] = 0;
+    o2n_wr32(pool2 + 16, 2);
+    o2n_wr32(pool3 + 16, 2);
+    begin_update(&call, msg, in, in_size, out, out_size);
+    assert(!call.aud_refused && !local(&call, msg, sizeof(msg)));
+    o2n_wr32(out + 0x60, 3);
+    o2n_wr32(out + 0x70, 3);
+    handle_reply(msg, 0, false);
+    o2n_ipc_end(&call, 0, msg, sizeof(msg), O2N_TRACE_OFF);
+    assert(mp_freed == 2 && mp_pin_commits == direct_pools);
+    o2n_ipc_forget(UNRELATED);
+}
+
 int main(void)
 {
     o2n_ipc_reset();
@@ -861,5 +1024,9 @@ int main(void)
     check_stage(REV_6, 0);
     check_stage(REv_AT, 0x18);
     check_stage_multipool();
+    check_raiders_audio(true, true);
+    check_raiders_audio(false, false);
+    check_raiders_audio(true, false);
+    check_raiders_audio(false, true);
     return 0;
 }

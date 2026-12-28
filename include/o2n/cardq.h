@@ -36,12 +36,12 @@ enum { O2N_CARDQ_PACK, O2N_CARDQ_SHADER, O2N_CARDQ_ROMFS, O2N_CARDQ_KINDS };
 #define O2N_CARDQ_PIECE_KIB 128u
 #define O2N_CARDQ_PIECE_MIN_KIB 64u
 #define O2N_CARDQ_PIECE_MAX_KIB 2048u
-/* Before each piece the writer looks at the readers every STEP, waits at most
-   PAUSE, and at most RUN_PAUSE in all for one run. A run of 2 MiB takes some
-   100 ms on a card that keeps up; the pauses add at most 3/4 of that. */
+/* Background reads get a short pause per piece. Demand reads and their
+   quiet tail can use the remaining budget of the entire write transaction. */
 #define O2N_CARDQ_STEP_NS 250000ull
 #define O2N_CARDQ_PAUSE_NS 2000000ull
-#define O2N_CARDQ_RUN_PAUSE_NS 75000000ull
+#define O2N_CARDQ_RUN_PAUSE_NS 100000000ull
+#define O2N_CARDQ_URGENT_PAUSE_NS 20000000ull
 
 /* Where a read stood against the runtime's SD writes when it began (the bits
    o2n_cardq_begin gives): a store piece in flight, a write of the runtime's own
@@ -54,6 +54,7 @@ enum { O2N_CARDQ_PACK, O2N_CARDQ_SHADER, O2N_CARDQ_ROMFS, O2N_CARDQ_KINDS };
 /* The system counter's rate on the console (armGetSystemTick), and the
    "after" window: 1 s. */
 #define O2N_CARDQ_TICK_HZ 19200000ull
+#define O2N_CARDQ_QUIET_TICKS (O2N_CARDQ_TICK_HZ / 500u) /* 2 ms */
 #define O2N_CARDQ_AFTER_TICKS O2N_CARDQ_TICK_HZ
 /* The classes the reads are counted in, the first that applies. */
 enum {
@@ -67,6 +68,7 @@ enum {
 
 typedef struct {
     uint32_t readers; /* reads in flight, every kind */
+    uint32_t sync_readers; /* blocking RomFS and shader I/O only */
     uint32_t writing; /* 1 while a piece of a store write is in flight */
     uint32_t file_writing; /* number of log and list writes in flight */
     uint64_t reads[O2N_CARDQ_KINDS], read_ticks[O2N_CARDQ_KINDS];
@@ -76,11 +78,12 @@ typedef struct {
        took it (ticks). */
     uint64_t behind_max;
     /* Store writes: pieces written, their ticks, pauses for readers and their
-       ticks, pauses that ended at a limit with reads still in flight. */
+       ticks, pauses that ended at a limit under read pressure. */
     uint64_t pieces, piece_ticks, pauses, pause_ticks, pause_cut;
     /* When the last store piece and the last file write ended (ticks, 0: none
        yet). */
     uint64_t store_end, file_end;
+    uint64_t demand_end; /* Last swap demand completion in ticks, 0 until the first. */
     /* Reads of every kind by class (O2N_CARDQ_NEAR_*): count, ticks, and the
        longest since the SD status line last took it. */
     uint64_t near_reads[O2N_CARDQ_NEARS], near_ticks[O2N_CARDQ_NEARS];
@@ -89,6 +92,18 @@ typedef struct {
 
 /* The run's counters (src/runtime/reclaim.c). */
 extern O2nCardQ g_o2n_cardq;
+
+/* Separate from read timing, which can include cache hits, shader
+   inflation and prefetch. Count only the blocking I/O itself. */
+static inline void o2n_cardq_sync_begin(O2nCardQ *q)
+{
+    __atomic_add_fetch(&q->sync_readers, 1u, __ATOMIC_ACQ_REL);
+}
+
+static inline void o2n_cardq_sync_end(O2nCardQ *q)
+{
+    __atomic_sub_fetch(&q->sync_readers, 1u, __ATOMIC_ACQ_REL);
+}
 
 /* A read begins at tick now: O2N_CARDQ_IN_STORE and the other bits above. */
 static inline uint32_t o2n_cardq_begin(O2nCardQ *q, uint64_t now)
@@ -161,6 +176,14 @@ static inline uint32_t o2n_cardq_piece(uint32_t left, uint32_t piece)
     return piece && piece < left ? piece : left;
 }
 
+/* A shared writable FsFile serializes all swap I/O. Limit each write's
+   mutex occupancy even when the configured transaction piece is larger. */
+static inline uint32_t o2n_cardq_shared_piece(uint32_t left, uint32_t piece)
+{
+    const uint32_t cap = O2N_CARDQ_PIECE_KIB << 10;
+    return o2n_cardq_piece(left, piece && piece < cap ? piece : cap);
+}
+
 /* Before the next piece, with readers in flight, after paused_ns of this pause
    and run_ns of all of the run's: how long to sleep before looking again, 0 to
    write now. urgent: a thread waits for memory, which the write makes room for. */
@@ -175,5 +198,22 @@ static inline uint64_t o2n_cardq_pause(uint32_t readers, bool urgent, uint64_t p
     if (left > O2N_CARDQ_RUN_PAUSE_NS - run_ns) {
         left = O2N_CARDQ_RUN_PAUSE_NS - run_ns;
     }
+    return left < O2N_CARDQ_STEP_NS ? left : O2N_CARDQ_STEP_NS;
+}
+
+/* Pending includes the demand in service. A new completion extends the quiet
+   window but never replenishes the write budget. */
+static inline bool o2n_cardq_demand_busy(bool pending, uint64_t end, uint64_t now)
+{
+    return pending || (end && now >= end && now - end < O2N_CARDQ_QUIET_TICKS);
+}
+
+static inline uint64_t o2n_cardq_demand_pause(bool urgent, uint64_t run_ns)
+{
+    uint64_t limit = urgent ? O2N_CARDQ_URGENT_PAUSE_NS : O2N_CARDQ_RUN_PAUSE_NS;
+    if (run_ns >= limit) {
+        return 0;
+    }
+    uint64_t left = limit - run_ns;
     return left < O2N_CARDQ_STEP_NS ? left : O2N_CARDQ_STEP_NS;
 }

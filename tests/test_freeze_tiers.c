@@ -2,9 +2,15 @@
 #include <stdint.h>
 
 #include "../src/runtime/freeze_tiers.h"
+#include "../src/runtime/freeze_capture.h"
 
 int main(void)
 {
+    assert(o2n_freeze_delta(100, 2728) == 2628);
+    assert(o2n_freeze_delta(7, 7) == 0);
+    assert(o2n_freeze_delta(8, 7) == UINT64_MAX);
+    assert(o2n_freeze_delta(UINT64_MAX, 1) == UINT64_MAX);
+    assert(o2n_freeze_delta(1, UINT64_MAX) == UINT64_MAX);
     O2nFreezeTiers s = {0};
     assert(o2n_freeze_tier(&s, 0, 7) == 0);
     assert(o2n_freeze_tier(&s, 299, 7) == 0);

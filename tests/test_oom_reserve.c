@@ -214,6 +214,17 @@ static void check_phys_retry(void)
     assert(!o2n_commit_phys_retry(&c, 8, true, 0, 1, 2));
 }
 
+static void check_owner_wait(void)
+{
+    const uint64_t tls = 8, another = 16, budget = O2N_COMMIT_OOM_WAIT_NS;
+    assert(!o2n_phys_wait_slice(0, tls, 0, budget));
+    assert(!o2n_phys_wait_slice(tls, tls, 0, budget));
+    assert(o2n_phys_wait_slice(another, tls, 0, budget) == O2N_PHYS_POLL_NS);
+    assert(o2n_phys_wait_slice(another, tls, budget - 1, budget) == 1);
+    assert(!o2n_phys_wait_slice(another, tls, budget, budget));
+    assert(!o2n_phys_wait_slice(another, tls, 0, 0));
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -224,6 +235,7 @@ int main(int argc, char **argv)
     check_aside_interleave();
 #endif
     check_phys_retry();
+    check_owner_wait();
     const uint64_t need = 0x3c0000;
     const uint64_t sizes[] = {need, 0x780000, 0x6e0000, 2 * MIB, 16 * MIB};
     for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {

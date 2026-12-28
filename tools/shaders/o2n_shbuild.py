@@ -1040,8 +1040,8 @@ def compile_stock_overrides(opts, jobs, comp, fails):
                        check=True, creationflags=CREATE_NO_WINDOW)
         for job in todo:
             key = job['key']
-            if job['stage'] != 'ps' or comp.get(key, (1,))[0]:
-                die('invalid stock fragment shader ' + key)
+            if job['stage'] not in ('ps', 'cs') or comp.get(key, (1,))[0]:
+                die('invalid stock fragment or compute shader ' + key)
             with open(os.path.join(out, key + '.glsl'), 'rb') as f:
                 stock.sources.record(key, write_glsl(stock, key, f.read()))
     results = {}
@@ -1052,7 +1052,7 @@ def compile_stock_overrides(opts, jobs, comp, fails):
     for job in todo:
         key = job['key']
         module = os.path.join(stock.work, 'dksh', key + '.dksh')
-        if results[key][0] or module_stage(module) != DKSH_PROGRAM_TYPE['ps']:
+        if results[key][0] or module_stage(module) != DKSH_PROGRAM_TYPE[job['stage']]:
             die('stock override failed for ' + key)
         shutil.copyfile(module, os.path.join(selected.name, key + '.dksh'))
     return selected

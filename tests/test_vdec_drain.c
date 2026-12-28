@@ -16,13 +16,18 @@ int main(void)
     assert(!o2n_vd_submit(&c, 77, 1234, true, &slot, &ev));
     uint32_t original_slot = slot;
     assert(o2n_vd_take(&c, &slot, &p, &epoch, &reopen));
+    assert(vd_input_in_use(&c, slot));
+    assert(!vd_input_in_use(&c, (slot + 1) % O2N_VD_HOLD));
     assert(vd_retry(&c, epoch, &p));
+    assert(vd_input_in_use(&c, slot));
     o2n_vd_done(&c, epoch, 9, 16, 16, 1000, false, &filled, &drop);
     assert(o2n_vd_take(&c, &slot, &p, &epoch, &reopen));
     assert(slot == original_slot && p.size == 77 && p.ts == 1234 && p.eos && !p.draining);
     o2n_vd_reset(&c, &drop);
+    assert(vd_input_in_use(&c, slot)); /* flush cannot retire a decoding slot */
     assert(!vd_retry(&c, epoch, &p));
     o2n_vd_done(&c, epoch, O2N_VD_NO_PIC, 0, 0, 0, false, &filled, &drop);
+    assert(!vd_input_in_use(&c, slot));
     o2n_vd_init(&c);
     filled.n = drop.n = 0;
     assert(O2N_VD_RC_BAD_ARG == 0xfa86f);

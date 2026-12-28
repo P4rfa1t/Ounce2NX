@@ -76,7 +76,7 @@ typedef struct {
 #define O2N_ZRAM_MAX (1u << 20) /* GB_MAX_ALIAS / 64 KiB */
 
 typedef struct {
-    uint16_t slab : 10, heat : 6;
+    uint16_t slab : 10, heat : 5, pool_only : 1; /* heat saturates at four */
     uint16_t bytes; /* 0 resident, UINT16_MAX raw card chunk, otherwise LZ4 length */
     uint16_t tag; /* tracking time or cooldown deadline when resident, checksum when compressed */
     uint8_t offset, flags;
@@ -285,6 +285,49 @@ typedef struct {
     uint64_t queued_at;
 } O2nCardDemand;
 
+/* Heap records use the same slot allocator and I/O workers as physical
+   pages. Only the supervisor and workers take the physical owner. Faults
+   and drops publish requests and retire slots atomically. */
+#define O2N_HEAP_CARD_BASE 0x40000000u
+#define O2N_HEAP_STAGES 4u
+#define O2N_HEAP_BATCH 4u
+#define O2N_HEAP_WRITE_LIMIT (3ull << 30)
+#define O2N_HEAP_READY 0x80000000u
+#define O2N_HEAP_HELD 0x40000000u
+
+typedef struct {
+    uint32_t state; /* one-based slot, HELD while submitting or consuming */
+    uint64_t queued_at, ready_at;
+    uint8_t data[O2N_ZRAM_LIMIT];
+} O2nHeapRead;
+static inline bool o2n_heap_card_record(uint32_t rec)
+{
+    return rec - O2N_HEAP_CARD_BASE < O2N_CARD_LOG_SLOTS;
+}
+
+typedef struct {
+    uint32_t *records;
+    uint64_t *was, *pool_tags;
+    uint8_t *age;
+    uint32_t count, pages, cursor, next_scan;
+    uint64_t store;
+    uint64_t (*release)(uint32_t);
+    bool write_active, write_emergency;
+    uint8_t empty_map_passes;
+    bool restore_rescue;
+    uint32_t emergency_request;
+    uint64_t emergency_scans, emergency_queued, emergency_spilled, emergency_blocked;
+    uint64_t emergency_full, emergency_budget, emergency_empty;
+    uint64_t emergency_requests, emergency_deferred, emergency_recovered;
+    uint32_t writing[O2N_HEAP_BATCH], write_idx[O2N_HEAP_BATCH]; /* invalidated on drop or restore */
+    O2nHeapRead reads[O2N_HEAP_STAGES];
+    uint32_t next_read; /* reader rotates through pending requests */
+    uint64_t retired[O2N_CARDLOG_WORDS(O2N_CARD_LOG_SLOTS)];
+    uint16_t bytes[O2N_CARD_LOG_SLOTS];
+    uint64_t spilled, restored, saved, written;
+    uint64_t read_hits, read_evictions;
+} O2nHeapCard;
+
 typedef struct {
     uint32_t demand_count, work_seq, result_seq;
     O2nCardDemand demands[O2N_CARD_DEMANDS];
@@ -295,9 +338,9 @@ typedef struct {
     uint64_t (*read_clock)(void);
     uint64_t merged, full, prefetched, hits, rejected;
     /* Keep the original until durable publication, even at zero free RAM. */
-    bool raw_pressure;
+    bool raw_pressure, raw_emergency;
     uint32_t raw_id[O2N_CARD_BATCH], raw_pending;
-    uint64_t raw_spilled;
+    uint64_t raw_spilled, fallback_chunks, emergency_chunks, fallback_denied;
     uint8_t raw[O2N_CARD_BATCH][O2N_CARDLOG_SLOT];
     uint8_t input[O2N_CARDLOG_SLOT];
     O2nCardLink *links;
@@ -305,7 +348,9 @@ typedef struct {
     uint32_t staged[O2N_CARD_STAGES], victim;
     uint8_t cache[O2N_CARD_STAGES][O2N_CARDLOG_SLOT];
     uint64_t spilled_chunks, staged_back, card_bytes, card_io_errors;
+    bool heap_enabled;
     bool disabled, warm_off; /* set warm_off at startup before any saves */
+    O2nHeapCard heap;
     O2nCardLog log; /* physical owner required to inspect or change */
     uint64_t log_bits[O2N_CARDLOG_WORDS(O2N_CARD_LOG_SLOTS)];
     uint8_t log_used[O2N_CARDLOG_SEGS(O2N_CARD_LOG_SLOTS)];
@@ -326,6 +371,16 @@ static inline bool o2n_card_payload_valid(uint32_t bytes, uint32_t slot_bytes)
 static inline bool o2n_card_raw_pressure(uint64_t left, bool urgent)
 {
     return urgent || left < (128ull << 20);
+}
+
+/* Under the physical owner, scope extra log headroom to the failed pass.
+   Keep the last eighth for ordinary spill and incompressible pages. */
+static inline void o2n_card_raw_mode(O2nZramCard *c, uint64_t left, bool urgent, bool failed)
+{
+    if (c) {
+        c->raw_pressure = o2n_card_raw_pressure(left, urgent);
+        c->raw_emergency = failed && left <= O2N_GB_FAULT_RESERVE;
+    }
 }
 
 /* The link index covers the entire alias, including uncommitted chunks.
@@ -391,6 +446,7 @@ typedef struct {
     O2nZramCard *card;
     uint32_t count;
     bool disabled, hot_backoff, priming;
+    uint32_t publishing_pools; /* pin established but host span not yet visible */
     O2nZramPage *pages;
     uint64_t bitmap[O2N_ZRAM_SLABS][O2N_ZRAM_UNITS / 64];
     uint16_t used[O2N_ZRAM_SLABS];
@@ -483,6 +539,9 @@ extern uint64_t g_o2n_phys_owner;
 /* Serialized by the physical owner. Pinning is sticky through partial unmaps. */
 void o2n_zram_track(O2nZram *z, uint64_t addr, uint64_t size);
 void o2n_zram_pin(O2nZram *z, uint64_t addr, uint64_t size);
+void o2n_zram_pin_pool(O2nZram *z, uint64_t addr, uint64_t size);
+bool o2n_zram_retire_pool_pin(O2nZram *z, uint64_t addr);
+bool o2n_zram_device_pinned(O2nZram *z, uint64_t addr, uint64_t size);
 /* Clear the permanent PIN flag on [addr, addr + size) once the caller has
    verified no hardware/kernel user remains (e.g. drained fenced gpu_cold). */
 void o2n_zram_unpin(O2nZram *z, uint64_t addr, uint64_t size);
@@ -503,6 +562,10 @@ bool o2n_zram_last_check(const O2nZram *z, uint64_t addr, O2nZramCheck *out);
 const char *o2n_zram_stage(O2nCheckStage stage);
 O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t addr,
                                uint16_t now, const O2nReclaimOps *ops);
+/* Paused, with the physical owner and keep lock. The caller excludes live
+   pools and in-flight SVCs. Never discard nonzero data from a finalized pool. */
+O2nReclaimResult o2n_zram_save_kept(O2nZram *z, O2nGiveback *g, const O2nGbKeep *k,
+                                    uint64_t addr, uint16_t now, const O2nReclaimOps *ops);
 /* The caller must keep the source stable from hashing through this call. */
 O2nReclaimResult o2n_zram_save_hashed(O2nZram *z, O2nGiveback *g, uint64_t addr,
                                       uint16_t now, const O2nReclaimOps *ops, uint64_t hash);
@@ -517,9 +580,23 @@ void o2n_zram_card_init_layout(O2nZram *z, O2nZramCard *card, O2nCardLink *links
                                uint32_t mib, O2nCardLayout layout);
 /* Submission and cancellation require the physical owner. Workers may
    inspect the count without it. The active demand stays queued until done. */
+static inline uint32_t o2n_heap_card_pending(const O2nZramCard *c)
+{
+    unsigned start = __atomic_load_n(&c->heap.next_read, __ATOMIC_RELAXED);
+    for (unsigned n = 0; n < O2N_HEAP_STAGES; ++n) {
+        const O2nHeapRead *r = &c->heap.reads[(start + n) % O2N_HEAP_STAGES];
+        uint32_t state = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
+        if (state && !(state & (O2N_HEAP_READY | O2N_HEAP_HELD))) {
+            return state;
+        }
+    }
+    return 0;
+}
+
 static inline bool o2n_card_pending(const O2nZramCard *c)
 {
-    return c && __atomic_load_n(&c->demand_count, __ATOMIC_ACQUIRE) != 0;
+    return c && (__atomic_load_n(&c->demand_count, __ATOMIC_ACQUIRE) ||
+                 o2n_heap_card_pending(c));
 }
 
 static inline void o2n_card_signal(const O2nZramCard *c, uint32_t *seq)
@@ -590,14 +667,27 @@ static inline bool o2n_zram_card_begin(O2nZram *z, uint16_t now, bool urgent, un
     return o2n_zram_card_begin_mode(z, now, urgent, limit, false);
 }
 uint32_t o2n_zram_card_crc(const uint8_t *data, uint32_t bytes);
+bool o2n_heap_card_begin_mode(O2nZramCard *c, uint32_t now, bool emergency);
+static inline bool o2n_heap_card_begin(O2nZramCard *c, uint32_t now)
+{
+    return o2n_heap_card_begin_mode(c, now, false);
+}
+uint64_t o2n_heap_card_finish(O2nZramCard *c, bool durable);
+void o2n_heap_card_retire(O2nZramCard *c, uint32_t rec);
+const uint8_t *o2n_heap_card_fetch(O2nZramCard *c, uint32_t rec);
+void o2n_heap_card_put(O2nZramCard *c, uint32_t rec);
+bool o2n_card_read_next(O2nZram *z, O2nCardRead *r, uint32_t ahead, bool *heap_turn);
+void o2n_heap_card_read_done(O2nZramCard *c, uint32_t id, bool ok);
+void o2n_heap_card_clear(O2nZramCard *c, uint32_t rec);
+bool o2n_lzram_card_wait(uint64_t idx);
 uint64_t o2n_zram_card_finish(O2nZram *z, bool durable);
 
 /* Switch adapters. */
 bool o2n_zram_boot(void);
-uint32_t o2n_zram_before_stats(uint64_t addr, uint64_t size, O2nPoolStats *stats);
+uint32_t o2n_zram_before_stats(uint64_t addr, uint64_t size, O2nPoolStats *stats, bool pool);
 static inline uint32_t o2n_zram_before(uint64_t addr, uint64_t size)
 {
-    return o2n_zram_before_stats(addr, size, NULL);
+    return o2n_zram_before_stats(addr, size, NULL, false);
 }
 
 static inline void o2n_zram_pool_request(uint32_t rc, uint32_t *want)
@@ -615,11 +705,11 @@ static inline uint32_t o2n_zram_prepare_pool(uint64_t addr, uint64_t size,
                                             uint32_t *retries, O2nPoolStats *stats)
 {
     *retries = 0;
-    uint32_t rc = o2n_zram_before_stats(addr, size, stats);
+    uint32_t rc = o2n_zram_before_stats(addr, size, stats, true);
     while (o2n_commit_rc_waits(rc) && *retries < limit) {
         ++*retries;
         wait_retry(rc);
-        rc = o2n_zram_before_stats(addr, size, stats);
+        rc = o2n_zram_before_stats(addr, size, stats, true);
     }
     return rc;
 }
@@ -642,10 +732,15 @@ void o2n_lzram_back_totals(uint64_t *n, uint64_t *ns);
 void o2n_lzram_set_hot_backoff(bool on);
 void o2n_lzram_configure(bool heap, bool gpu, bool backoff, uint32_t store_mib);
 bool o2n_lzram_requested(void);
+bool o2n_lzram_sweep_pending(void);
+/* Called only before losing peer coverage, without the physical owner. */
+uint32_t o2n_lzram_drain(void);
+void o2n_lzram_freeze(void);
 void o2n_lzram_reserve(uint64_t base);
 uint64_t o2n_lzram_publish(uint64_t addr, uint32_t rec, uint64_t target);
 uint64_t o2n_reclaim_lazy_publish(uint64_t addr, uint32_t rec, uint64_t target);
-uint64_t o2n_lzram_tick(uint64_t left, bool urgent, bool early, bool runway, bool topup);
+uint64_t o2n_lzram_tick(uint64_t left, bool urgent, bool early, bool runway, bool topup,
+                        unsigned attempts);
 void o2n_lzram_log_status(bool final);
 void o2n_lzram_forget(uint32_t rec);
 uint32_t o2n_lzram_fault(uint64_t idx);

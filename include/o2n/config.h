@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "o2n/lend.h"
 #include "o2n/patch.h"
 #include "o2n/peek.h"
 #include "o2n/pgate.h"
@@ -32,7 +33,7 @@
 #define O2N_PROBE_SLOTS (O2N_PROBE_MAX + 3)
 /* Option sets (game.ini "option" lines): how many, and the longest name and
    label (bytes with the terminator). */
-#define O2N_OPTION_MAX 48
+#define O2N_OPTION_MAX 96
 #define O2N_OPTION_NAME_MAX 16
 #define O2N_OPTION_LABEL_MAX 64
 #define O2N_OPTION_NOTE_MAX 96
@@ -539,13 +540,15 @@ typedef struct {
     uint32_t memory_budget_mib;
     uint32_t memory_budget_shadow_mib;
     uint32_t memory_budget_bad_line;
+    bool gpu_cold_pools;    /* sparse 64 KiB texture runs */
+    bool gpu_late_textures; /* defer texture blocks until replay or idle */
     bool gpu_cold;          /* opt in to cold texture backing reclaim */
     bool memory_pack_early; /* start packing below 2048 MiB */
     uint32_t memory_pack_card_piece_kib;
     /* Log write/sync intervals in ms, default 2000/5000. Zero writes each
        supervisor round or syncs each write, respectively (o2n/logflush.h). */
     uint32_t log_write_ms, log_sync_ms, log_bad_line;
-    uint32_t queue_scratch_kib;
+    uint32_t queue_scratch_kib; /* first queue, per warp, 0 for pack budget or 8..128 */
     uint8_t shader_code_ahead;
     bool shader_code_small;
     bool shader_code_giveback;
@@ -553,8 +556,9 @@ typedef struct {
     uint32_t memory_pack_card_below; /* 0..512 MiB, default 128 */
     /* Invalid card policy or burst values set resilience_bad_line. */
     uint32_t memory_pack_card_layout;    /* scatter (0), log (1, default) */
-    uint32_t memory_pack_card_read;      /* blob (0, default), page (1) */
-    uint32_t memory_pack_card_readahead; /* extra pages in page mode, 0..15, default 0 */
+    uint32_t memory_pack_card_read;      /* blob (0) only */
+    uint32_t memory_pack_card_readahead; /* zero only */
+    bool memory_pack_card_heap;          /* also spill cold ordinary heap copies, default off */
     bool memory_pack_card_warm;          /* keep recently restored chunks in warm pages, default on */
     uint32_t memory_pack_burst;         /* off (default), on, urgent, auto (o2n/packpolicy.h) */
     uint32_t memory_reserve_mib; /* 0..256, held only after the first frame */
@@ -566,13 +570,12 @@ typedef struct {
     bool audio_output_stream;
     bool movie_h264_scale_1080p; /* Restore fixed movie texture sizes for 1280-wide encodes. */
     uint32_t resilience_bad_line;
-    /* lazy_alias = on | off (default on): the lazy heap as code-memory
-       aliases (o2n/heapalias.h). */
+    /* Legacy game.ini fields. Preserve layout and parsing, without selecting
+       aliases or overriding the independent gpu_cold policy. */
     bool lazy_alias;
-    /* zram_pools = on | off (default on): RAM compression may take the
-       memory of NVN pools where the GPU has no memory block (the CPU's
-       memory of the pool only; o2n_nvn_gpu_held). off: every pool's memory
-       stays. */
+    O2nLendPlace menu_memory[O2N_LEND_MAX]; /* page ranges relative to the lazy heap */
+    uint32_t menu_memory_n;
+    uint64_t dyn_ctl; /* main-relative controller pointer slot, zero disables */
     bool zram_pools;
     /* gpu_map_headroom_mib (0..1024, default 128): memory kept free for the
        game's heap when the runtime maps lazy memory for the GPU; a map that
@@ -599,10 +602,8 @@ typedef struct {
        together each ZRAM_HOT_LAPS laps. A bad value sets mem_bad_line. */
     bool zram_hot_backoff;
     uint32_t zram_store_mib; /* lazy heap compressed store: 32 (default) or 64 */
-    /* zram_parallel = on | off (default on): with the heap as aliases, chunks
-       RAM compression took are brought back outside the exception entry, on
-       several threads at a time (o2n/zram.h O2nZramOut). A bad value sets
-       mem_bad_line. */
+    uint32_t zram_applet_mib; /* physical ZRAM transfer ceiling, zero disables */
+    /* Legacy alias setting, parsed for compatibility only. */
     bool zram_parallel;
     /* shader_prefetch_mib (0..64, default 0): how much the shader prefetch
        keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
@@ -1033,9 +1034,7 @@ typedef struct {
        sets passthrough_test_bad_line; the boot refuses. */
     uint32_t passthrough_test;
     uint32_t passthrough_test_bad_line;
-    /* zalias_probe = on | off (default off): after lazy memory is set up,
-       the boot tests code-memory aliases of heap chunks (o2n/zalias_probe.h).
-       A bad value sets zalias_probe_bad_line; the boot refuses. */
+    /* Legacy boot probe setting. Validate old files without enabling the probe. */
     uint32_t zalias_probe;
     uint32_t zalias_probe_bad_line;
     /* gpu_present_wait = service | game | display | alternate (default

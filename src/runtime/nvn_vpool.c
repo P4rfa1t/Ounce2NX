@@ -1021,6 +1021,107 @@ bool o2n_nvn_vtex(DkImage *img, const DkImageLayout *l, uint32_t slot, uint64_t 
     return true;
 }
 
+/* --- Sparse texture pools (nvn_cold.inc) -----------------------------------------------
+ *
+ * Service thread. A pool's range is sparse: a page of it with no mapping reads
+ * zero. Mappings are fixed ones of whole GPU pages (the driver takes nothing
+ * else there), as generic 16Bx2, which block-linear images need. */
+
+/* Whether images of layout l can go there: plain block-linear ones. */
+bool o2n_nvn_cold_layout(const DkImageLayout *l)
+{
+    return ((const uint8_t *)l)[LAYOUT_KIND] == KIND_GENERIC &&
+           dkImageLayoutGetAlignment(l) == 512;
+}
+
+/* A range of span bytes, or 0. */
+uint64_t o2n_nvn_cold_range(uint64_t span)
+{
+    NvAddressSpace *as = dev_as();
+    iova_t iova = 0;
+    Result rc = as ? nvAddressSpaceAlloc(as, true, span, &iova) : k_fail;
+    if (R_FAILED(rc)) {
+        ONCE("NVN: cold pools: no sparse GPU range of 0x%lx bytes (0x%x); such pools get memory "
+             "blocks",
+             (unsigned long)span, rc);
+        return 0;
+    }
+    return iova;
+}
+
+void o2n_nvn_cold_range_free(uint64_t gpu, uint64_t span)
+{
+    o2n_nvn_gone_note(0, gpu, span);
+    Result rc = g_as ? nvAddressSpaceFree(g_as, gpu, span) : 0;
+    if (R_FAILED(rc)) {
+        O2N_ERR("NVN: cold pools: freeing the GPU range 0x%lx (0x%lx bytes) failed: 0x%x",
+                (unsigned long)gpu, (unsigned long)span, rc);
+    }
+}
+
+/* Maps [cpu, cpu + size), whole GPU pages of committed memory, at gpu in a
+   range. The mapping, or NULL and *rc. The memory keeps the CPU's caches: only
+   the GPU uses it while it is mapped, and what reads it on the CPU later
+   cleans its lines first. */
+uint32_t g_o2n_cold_step; /* the driver call that failed last: 1 the handle, 2 the mapping */
+void *o2n_nvn_cold_map(uint8_t *cpu, uint64_t size, uint64_t gpu, uint32_t *rc)
+{
+    NvAddressSpace *as = dev_as();
+    NvMap *m = as ? calloc(1, sizeof(*m)) : NULL;
+    *rc = k_fail;
+    if (!m || !size || ((size | gpu) & (O2N_VMAP_PAGE - 1)) ||
+        ((uintptr_t)cpu & 0xFFF)) {
+        free(m);
+        return NULL;
+    }
+    /* No line of the CPU's may be written back later, and the GPU reads what
+       the CPU wrote. */
+    armDCacheFlush(cpu, size);
+    *rc = nvMapCreate(m, cpu, (u32)size, (u32)O2N_VMAP_PAGE, NvKind_Pitch, true);
+    if (R_FAILED(*rc)) {
+        g_o2n_cold_step = 1;
+        free(m);
+        return NULL;
+    }
+    *rc = nvAddressSpaceMapFixed(as, nvMapGetHandle(m), true, NvKind_Generic_16BX2, gpu);
+    if (R_FAILED(*rc)) {
+        g_o2n_cold_step = 2;
+        nvMapClose(m);
+        free(m);
+        return NULL;
+    }
+    return m;
+}
+
+bool o2n_nvn_cold_unmap(void *map, uint64_t gpu, bool late)
+{
+    if (!g_as || !unmap_at(gpu)) {
+        return false;
+    }
+    if (!map) {
+        return true; /* borrowed whole block: only the image mapping was ours */
+    }
+    if (late) {
+        dkMemBlockDestroy((DkMemBlock)map);
+    } else {
+        nvMapClose(map);
+        free(map);
+    }
+    return true;
+}
+
+/* An image of layout l at gpu in a range. */
+bool o2n_nvn_cold_image(DkImage *img, const DkImageLayout *l, uint64_t gpu)
+{
+    uint8_t kind = 0;
+    return carrier_image(img, l, &kind) && kind == KIND_GENERIC && o2n_nvn_late_place(img, gpu);
+}
+
+bool o2n_nvn_late_place(DkImage *img, uint64_t gpu)
+{
+    return carrier_place(img, gpu, KIND_GENERIC);
+}
+
 /* --- image mappings of the runtime's own ---------------------------------------------
  *
  * A deko3d block with DkMemBlockFlags_Image maps its memory twice more when
@@ -1061,6 +1162,20 @@ static uint32_t block_nvmap_handle(DkMemBlock mb, const void *cpu, uint64_t size
     }
     const NvMap *m = (const NvMap *)(const void *)((const uint8_t *)mb + sizeof(void *));
     return m->has_init && m->size == size && m->cpu_addr == cpu ? m->handle : 0;
+}
+
+bool o2n_nvn_late_can_borrow(DkMemBlock mb, const uint8_t *cpu, uint64_t size)
+{
+    return block_nvmap_handle(mb, cpu, size) != 0;
+}
+
+/* Attach the late block's generic image mapping at the address already
+   published to the game. Its pitch mapping belongs to deko3d. */
+uint32_t o2n_nvn_late_map(DkMemBlock mb, uint8_t *cpu, uint64_t size, uint64_t gpu)
+{
+    uint32_t handle = block_nvmap_handle(mb, cpu, size);
+    return handle && g_as ? nvAddressSpaceMapFixed(g_as, handle, true, NvKind_Generic_16BX2, gpu)
+                          : k_fail;
 }
 
 /* Before block mb over [cpu, cpu + size) is destroyed: libnx's nvMapClose
@@ -1342,6 +1457,60 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
 uint64_t o2n_nvn_upload_alias(const NvnPoolHost *h)
 {
     return h->vp ? h->vp->xgpu[XR_GENERIC] : 0;
+}
+
+/* Unlike xcovered (creation), dispatch needs every byte backed now. The
+   service thread serializes changes to the disjoint, unordered run list. */
+bool o2n_nvn_vimage_mapped(const NvnPoolHost *v, const NvnTexHost *t, uint64_t image)
+{
+    const struct NvnVPool *vp = v->vp;
+    uint64_t pitch = t->gpu, bytes = t->ibytes;
+    uint64_t off, alias_off;
+    if (!vp || !o2n_upload_alias(pitch, bytes, v->gpu, v->size, &off)) {
+        return false;
+    }
+    int x = -1;
+    if (image != pitch) {
+        for (x = 0; x < XR_N; ++x) {
+            if (o2n_upload_alias(image, bytes, vp->xgpu[x], v->size, &alias_off) && alias_off == off) {
+                break;
+            }
+        }
+        if (x == XR_N) {
+            return false;
+        }
+    }
+    if (x == XR_DEPTH) {
+        /* carrier_place records the requested kind in the image. A later
+           remap or another depth view may have changed it page by page. */
+        uint8_t kind = ((const uint8_t *)&t->img)[LAYOUT_KIND];
+        if (!kind || !vp->dkind) {
+            return false;
+        }
+        for (uint64_t page = off / O2N_VMAP_PAGE; page <= (off + bytes - 1) / O2N_VMAP_PAGE; ++page) {
+            if (vp->dkind[page] != kind) {
+                return false;
+            }
+        }
+    }
+    uint64_t covered = 0;
+    for (uint32_t i = 0; i < vp->n; ++i) {
+        const VpRun *e = &vp->run[i];
+        if (!o2n_vmap_overlaps(&e->r, off, off + bytes)) {
+            continue;
+        }
+        uint32_t slot = e->r.pslot;
+        if (!slot || slot > NVN_MAX_POOLS) {
+            return false;
+        }
+        const NvnPoolHost *p = &g_nvn.pools[slot - 1];
+        if (!p->used || !o2n_vmap_image_part(&e->r, off, off + bytes, e->pending,
+                                             x < 0 || e->xmap[x], e->backing_serial,
+                                             p->serial, p->size, &covered)) {
+            return false;
+        }
+    }
+    return covered == bytes;
 }
 
 /* Service thread only. A pending run has no pitch mapping yet. Never

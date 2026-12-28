@@ -57,13 +57,13 @@ class GameIniPackSwitches(unittest.TestCase):
         return folder, data.decode()
 
     def test_profile_switches_are_written(self):
-        expected = {"memory_pack_card_layout": "scatter", "memory_pack_card_read": "page",
-                    "memory_pack_card_warm": "off", "memory_pack_card_readahead": "15",
+        expected = {"memory_pack_card_layout": "scatter", "memory_pack_card_read": "blob",
+                    "memory_pack_card_warm": "off", "memory_pack_card_readahead": "0",
                     "memory_pack_burst": "auto", "log_write_ms": "0", "log_sync_ms": "120000"}
         _, defaults = self.generate_ini("")
         for key in expected:
             self.assertNotIn(key, defaults)
-        profile_values = dict(expected, memory_pack_card_readahead="017", log_sync_ms="0x1d4c0")
+        profile_values = dict(expected, memory_pack_card_readahead="00", log_sync_ms="0x1d4c0")
         folder, ini = self.generate_ini("".join(f"{key} = {value}\n"
                                                for key, value in profile_values.items()))
         self.assertEqual(folder, "sample")

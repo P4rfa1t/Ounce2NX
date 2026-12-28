@@ -91,6 +91,7 @@ std::string payloadDir();
 std::string payloadCommit();
 // Where o2n_fetch.py bundled puts its checkout (in dataDir()).
 std::string payloadCheckout();
+bool bundledToolsReady();
 
 struct Call
 {

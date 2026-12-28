@@ -1,4 +1,4 @@
-/* Link with runtime/{rewrite,layout}.c and common/{nso,codec,util}.c. */
+/* Link with runtime/{rewrite,layout}.c and common/{nso,codec,util,patch,log}.c. */
 #include "o2n/layout.h"
 #include "o2n/rewrite.h"
 

@@ -1,7 +1,187 @@
 /* Memory reclaim: gives back all-zero pages of the game's heap when the
    process runs short. See o2n/reclaim.h. Runtime threads only. */
 
-#include "o2n/zram.h"
+#include "ledger_sources.h"
+#include "o2n/lend.h"
+#include "o2n/heapalias.h"
+#include "o2n/zram_pool.h"
+#include "o2n/oompass.h"
+#include "o2n/mem_ledger.h"
+#include "o2n/reclaim_sched.h"
+#include "o2n/mem_wait.h"
+
+/* Early emergency scans do not advance record ages. After four empty
+   adaptive passes, let a pending map restore spill larger copies. */
+static void heap_map_result(O2nHeapCard *h, bool adaptive, uint64_t got, uint64_t left)
+{
+    h->empty_map_passes = o2n_reclaim_sched_empty(h->empty_map_passes, adaptive, got, left);
+    if (!h->empty_map_passes) {
+        h->restore_rescue = false;
+    }
+}
+
+static void heap_map_request(O2nHeapCard *h, uint64_t left, uint32_t requests)
+{
+    if (left >= O2N_GB_CHUNK) {
+        h->empty_map_passes = 0;
+    }
+    h->restore_rescue = o2n_reclaim_sched_rescue(h->empty_map_passes, requests & O2N_WAIT_MAP, left);
+}
+
+/* Finalized pools retain their two matching samples. */
+static bool tight_kept(uint64_t left)
+{
+    return left < (200ull << 20);
+}
+
+#define PACK_HEADROOM (64ull << 20)
+#define PACK_BURST_BELOW (256ull << 20)
+#define PACK_FALL_SAMPLE_MS 50u
+#define PACK_FALL_SAMPLES 40u
+#define PACK_PHYS_GAP_NS 10000000ull
+#define PACK_PHYS_SLICE_NS 24000000ull
+#define PACK_PREDICT_GAP_NS 50000000ull
+#define PACK_PREDICT_HOLD_MS 250u
+
+typedef struct {
+    struct {
+        uint64_t ms, left;
+    } samples[PACK_FALL_SAMPLES];
+    /* Keep the two-second pressure history independent of the faster
+       rolling windows. At 5 ms per sample, 64 slots span all three. */
+    struct {
+        uint64_t ms, left;
+    } recent[64];
+    unsigned next, count, head, used;
+    uint64_t rate[3]; /* MiB/s over 50, 100 and 250 ms */
+    uint64_t predict_until, predict_left;
+    bool predict;
+} PackFree;
+
+static uint64_t physical_fall_below(uint64_t urgent)
+{
+    return urgent > PACK_BURST_BELOW ? urgent : PACK_BURST_BELOW;
+}
+
+static bool pack_falling(PackFree *history, uint64_t ms, uint64_t left, uint64_t urgent)
+{
+    static const unsigned window[] = {50, 100, 250};
+    history->predict = false;
+    for (unsigned w = 0; w < 3; w++) {
+        history->rate[w] = 0;
+    }
+    if (left == UINT64_MAX) {
+        history->predict_until = 0;
+        return false;
+    }
+    /* Walk newest first. Use the closest completed interval for each
+       window, even when the supervisor polls between 50 ms boundaries. */
+    unsigned capacity = sizeof(history->recent) / sizeof(history->recent[0]);
+    unsigned w = 0;
+    for (unsigned n = 0; n < history->used && w < 3; n++) {
+        unsigned i = (history->head + capacity - 1 - n) % capacity;
+        uint64_t age = ms - history->recent[i].ms;
+        while (w < 3 && age >= window[w]) {
+            uint64_t high = history->recent[i].left;
+            if (age < window[w] + PACK_FALL_SAMPLE_MS && high > left) {
+                uint64_t drop = high - left;
+                history->rate[w] = (drop >> 10) * 1000 / age >> 10;
+                history->predict |= o2n_reclaim_predict(left, drop, (unsigned)age);
+            }
+            w++;
+        }
+    }
+    unsigned prev = (history->head + capacity - 1) % capacity;
+    if (!history->used || ms - history->recent[prev].ms >= 5) {
+        history->recent[history->head].ms = ms;
+        history->recent[history->head].left = left;
+        history->head = (history->head + 1) % capacity;
+        if (history->used < capacity) {
+            history->used++;
+        }
+    }
+
+    /* Keep a short forecast through scheduler/owner contention. Cancel it
+       immediately once memory has recovered materially. A calm sample
+       cannot extend the window. */
+    if (history->predict) {
+        history->predict_until = ms + PACK_PREDICT_HOLD_MS;
+        history->predict_left = left;
+    } else if (ms < history->predict_until &&
+               (left <= history->predict_left || left - history->predict_left <= (32ull << 20))) {
+        history->predict = true;
+    } else {
+        history->predict_until = 0;
+    }
+
+    bool fall = false;
+    uint64_t drop = left < PACK_BURST_BELOW ? (16ull << 20) : (96ull << 20);
+    for (unsigned i = 0; i < history->count; i++) {
+        uint64_t age = ms - history->samples[i].ms;
+        uint64_t high = history->samples[i].left;
+        if (high > left && ((left < physical_fall_below(urgent) && age <= 250 && high - left >= drop) ||
+            (age <= PACK_FALL_SAMPLES * PACK_FALL_SAMPLE_MS && high - left >= (128ull << 20)))) {
+            fall = true;
+            break;
+        }
+    }
+    unsigned last = (history->next + PACK_FALL_SAMPLES - 1) % PACK_FALL_SAMPLES;
+    if (!history->count || ms - history->samples[last].ms >= PACK_FALL_SAMPLE_MS) {
+        history->samples[history->next].ms = ms;
+        history->samples[history->next].left = left;
+        history->next = (history->next + 1) % PACK_FALL_SAMPLES;
+        if (history->count < PACK_FALL_SAMPLES) {
+            history->count++;
+        }
+    }
+    return fall;
+}
+
+static uint64_t physical_pack_target(uint64_t left, bool fall, uint64_t hint, bool gpu,
+                                     uint64_t urgent)
+{
+    uint64_t target = 0;
+    if (hint || gpu) {
+        target = PACK_HEADROOM + (hint < PACK_HEADROOM ? hint : PACK_HEADROOM);
+    }
+    if ((fall && left < physical_fall_below(urgent)) || left < PACK_HEADROOM) {
+        /* Recover runway before the next allocation burst. Keep working
+           at critical headroom even after the falling sample expires. */
+        uint64_t early = left + PACK_HEADROOM;
+        if (early < 2 * PACK_HEADROOM) {
+            early = 2 * PACK_HEADROOM;
+        }
+        if (target < early) {
+            target = early;
+        }
+    }
+    return left < target ? target : 0;
+}
+
+/* Keep slab growth as debt until all stages of this pass have settled. */
+static int64_t reclaim_delta(uint64_t released, uint64_t before, uint64_t after)
+{
+    return (int64_t)released + (int64_t)before - (int64_t)after;
+}
+
+static uint64_t reclaimed_bytes(int64_t net)
+{
+    return net > 0 ? (uint64_t)net : 0;
+}
+
+static uint64_t oompass_limit(const O2nOomPass *p, int64_t base, uint64_t want, bool allowed)
+{
+    if (!p || !allowed) {
+        return want;
+    }
+    int64_t target = p->got + (int64_t)p->spare - base;
+    return target <= 0 ? 0 : (uint64_t)target < want ? (uint64_t)target : want;
+}
+
+static bool pass_complete(bool stopped, bool truncated, bool timed_out, bool runs_left, bool kept_left)
+{
+    return !stopped && !truncated && !timed_out && !runs_left && !kept_left;
+}
 
 /* A prescan reads at most this many chunks (1 GiB at 64 KiB); the next one
    goes on from there. */
@@ -31,8 +211,248 @@ static bool reclaim_skipped(const uint64_t *bits, size_t words, uint64_t chunk)
     return !bits || chunk / 64 >= words || ((bits[chunk / 64] >> (chunk % 64)) & 1);
 }
 
+static bool heap_skipped(const uint64_t *bits, size_t words, uint64_t base, uint32_t shift,
+                         uint64_t addr)
+{
+    return addr < base || o2n_lend_pinned(addr, 1) ||
+           reclaim_skipped(bits, words, (addr - base) >> shift);
+}
+
+/* Clip named ranges to the reclaimable address space, rounding outward.
+   One bit per chunk bounds storage regardless of the number of SVC pointers
+   or shared GPU windows reported. */
+static bool own_bit_range(uint64_t base, uint64_t end, uint64_t addr, uint64_t size,
+                          uint64_t *first, uint64_t *last)
+{
+    if (base >= end || !size || addr >= end || (addr < base && size <= base - addr)) {
+        return false;
+    }
+    uint64_t hi = size > end - addr ? end : addr + size;
+    *first = addr > base ? (addr - base) >> O2N_GB_SHIFT : 0;
+    *last = (hi - base - 1) >> O2N_GB_SHIFT;
+    return true;
+}
+
+static void own_mark(uint64_t *bits, uint64_t base, uint64_t end, uint64_t addr, uint64_t size)
+{
+    uint64_t first, last;
+    if (!bits || !own_bit_range(base, end, addr, size, &first, &last)) {
+        return;
+    }
+    for (uint64_t word = first / 64; word <= last / 64; word++) {
+        uint64_t mask = UINT64_MAX;
+        if (word == first / 64) {
+            mask <<= first % 64;
+        }
+        if (word == last / 64) {
+            mask &= UINT64_MAX >> (63 - last % 64);
+        }
+        bits[word] |= mask;
+    }
+}
+
+static bool own_marked(const uint64_t *bits, uint64_t base, uint64_t end,
+                       uint64_t addr, uint64_t size)
+{
+    if (!bits || addr < base || addr >= end || size > end - addr) {
+        return true;
+    }
+    uint64_t first, last;
+    if (!own_bit_range(base, end, addr, size, &first, &last)) {
+        return false;
+    }
+    for (uint64_t chunk = first; chunk <= last; chunk++) {
+        if (bits[chunk / 64] & (UINT64_C(1) << (chunk % 64))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Enumerate only resident hints, starting where the last pause stopped.
+   Neither a fragmented heap nor zero-yield feedback can hide these pages.
+   The paused pass must still prove full coverage and ownership. */
+static unsigned sparse_list(const uint64_t *bits, const uint64_t *out, uint32_t chunks,
+                            uint32_t start, uint32_t *list, unsigned cap)
+{
+    unsigned n = 0;
+    if (start >= chunks) {
+        start = 0;
+    }
+    for (unsigned leg = 0; leg < 2 && n < cap; leg++) {
+        uint32_t lo = leg ? 0 : start, hi = leg ? start : chunks;
+        for (uint32_t w = lo / 64; w * 64 < hi && n < cap; w++) {
+            uint64_t mask = bits[w];
+            if (!mask) {
+                continue;
+            }
+            if (w == lo / 64) {
+                mask &= UINT64_MAX << (lo % 64);
+            }
+            if (w == hi / 64) {
+                mask &= (UINT64_C(1) << (hi % 64)) - 1;
+            }
+            if (out) {
+                mask &= ~__atomic_load_n(&out[w], __ATOMIC_ACQUIRE);
+            }
+            while (mask && n < cap) {
+                list[n++] = w * 64 + __builtin_ctzll(mask);
+                mask &= mask - 1;
+            }
+        }
+    }
+    return n;
+}
+
+/* Early texture spills may use only the ordinary part of the log.
+   Existing low-memory and failed-map rules still apply beyond it. */
+static bool sparse_raw_room(const O2nZramCard *card)
+{
+    return card && card->log.taken + card->raw_pending < card->capacity * 3 / 4;
+}
+
+#define RECLAIM_SCAN_PRIORITY 0x3B
+#define RECLAIM_READ_PRIORITY 24 /* SUPERVISOR_PRIORITY in boot.c */
+#define RECLAIM_PAUSE_PRIORITY 40
+
+static bool pause_outstanding(uint32_t state)
+{
+    return (state & (O2N_PAUSE_CANCELLED | O2N_PAUSE_DONE)) == O2N_PAUSE_CANCELLED;
+}
+
+/* Only the supervisor publishes compressed victims. Observe record
+   transitions here without adding locks or allocation to either fault path.
+   Prefer replacing old, still-compressed records over active guards. */
+#define REFAULT_WAYS 8u
+#define REFAULT_SLOTS 32768u
+typedef struct {
+    uint32_t id, ms;
+    uint16_t tag;
+    uint8_t age;
+    bool sd;
+} RefaultEntry;
+
+typedef struct {
+    RefaultEntry slots[REFAULT_SLOTS];
+    uint64_t buckets[2][O2N_AGE_COUNT], held, bypass, lost, armed, expired;
+    unsigned cursor;
+    void (*release_skip)(uint64_t idx);
+} RefaultTable;
+
+static void refault_retire(RefaultTable *table, RefaultEntry *e)
+{
+    table->expired += e->age <= O2N_AGE_LT8;
+    if (table->release_skip) {
+        table->release_skip(e->id - 1);
+    }
+    e->id = 0;
+}
+
+static RefaultEntry *refault_slot(RefaultTable *table, uint32_t idx, uint32_t ms, bool create)
+{
+    unsigned set = ((idx * 2654435761u) ^ (idx >> 12)) % (REFAULT_SLOTS / REFAULT_WAYS);
+    RefaultEntry *base = table->slots + set * REFAULT_WAYS;
+    RefaultEntry *victim = NULL;
+    for (unsigned i = 0; i < REFAULT_WAYS; i++) {
+        RefaultEntry *e = &base[i];
+        if (e->id == idx + 1) {
+            return e;
+        }
+        if (!create) {
+            continue;
+        }
+        if (e->id && e->age <= O2N_AGE_LT8) {
+            if (ms - e->ms < O2N_HOT_GUARD_MS) {
+                continue;
+            }
+            refault_retire(table, e);
+        }
+        if (!victim || !e->id || (victim->id && ms - e->ms > ms - victim->ms)) {
+            victim = e;
+        }
+    }
+    /* All ways protected: lose this sample instead of revoking a guard. */
+    if (create && (!victim || victim->id)) {
+        table->lost++;
+    }
+    return victim;
+}
+
+static void refault_saved(RefaultTable *table, uint32_t idx, uint32_t ms, bool sd)
+{
+    RefaultEntry *slot = refault_slot(table, idx, ms, true);
+    if (!slot) {
+        return;
+    }
+    *slot = (RefaultEntry){
+        .id = idx + 1, .ms = ms, .age = O2N_AGE_COUNT, .sd = sd
+    };
+}
+
+static O2nHotDecision refault_resident(RefaultTable *table, RefaultEntry *e, uint32_t ms,
+                                        uint64_t left, bool failed, bool candidate)
+{
+    if (!e) {
+        return O2N_HOT_ALLOW;
+    }
+    if (e->age == O2N_AGE_COUNT) {
+        e->age = o2n_refault_age(ms - e->ms);
+        e->ms = ms;
+        table->buckets[e->sd][e->age]++;
+        table->armed += e->age <= O2N_AGE_LT8;
+    }
+    O2nHotDecision d = o2n_refault_guard(e->age, ms - e->ms, left, failed);
+    if (d == O2N_HOT_ALLOW) {
+        refault_retire(table, e);
+    } else if (candidate) {
+        table->held += d == O2N_HOT_HOLD;
+        table->bypass += d == O2N_HOT_BYPASS;
+    }
+    return d;
+}
+
 #ifndef O2N_RECLAIM_BUDGET_TEST
 #include <switch.h>
+
+static bool scan_set_priority(uint32_t priority)
+{
+    return R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, priority));
+}
+#endif
+
+/* 1 during a low pass, 2 after the watchdog permanently promotes it. */
+volatile uint32_t g_o2n_reclaim_low;
+
+/* Supervisor only. An IPC lock after QueryMemory can fault the safe load
+   while a game thread waiting for reclaim owns the user exception slot.
+   Only the outer read restores priority. Leave the watchdog armed. */
+static bool g_read_boosted;
+
+bool o2n_reclaim_read_begin(void)
+{
+    if (g_read_boosted || __atomic_load_n(&g_o2n_reclaim_low, __ATOMIC_ACQUIRE) != 1) {
+        return false;
+    }
+    g_read_boosted = scan_set_priority(RECLAIM_READ_PRIORITY);
+    return g_read_boosted;
+}
+
+void o2n_reclaim_read_end(bool boosted)
+{
+    if (!boosted) {
+        return;
+    }
+    g_read_boosted = false;
+    if (__atomic_load_n(&g_o2n_reclaim_low, __ATOMIC_ACQUIRE) == 1) {
+        scan_set_priority(RECLAIM_SCAN_PRIORITY);
+        /* The watchdog may have promoted us between the load and SVC. */
+        if (__atomic_load_n(&g_o2n_reclaim_low, __ATOMIC_ACQUIRE) == 2) {
+            scan_set_priority(RECLAIM_READ_PRIORITY);
+        }
+    }
+}
+
+#ifndef O2N_RECLAIM_BUDGET_TEST
 
 #include <malloc.h>
 #include <stdio.h>
@@ -43,7 +463,6 @@ static bool reclaim_skipped(const uint64_t *bits, size_t words, uint64_t chunk)
 
 #include "o2n/blockkeep.h"
 #include "o2n/commit.h"
-#include "o2n/mem_wait.h"
 #include "o2n/util.h"
 #include "o2n/commit_boot.h"
 #include "o2n/gate.h"
@@ -61,7 +480,7 @@ static bool reclaim_skipped(const uint64_t *bits, size_t words, uint64_t chunk)
 /* A pass runs when less than this is free in the process. The NVN service
    keeps 128 MiB free for the game's own heap when it maps GPU memory
    (GPU_MAP_HEADROOM), so this leaves room for GPU memory on top. */
-#define RECLAIM_BELOW (512ull << 20)
+#define RECLAIM_BELOW O2N_SCHED_WATCH_BELOW
 /* At most this much per pass, and passes at least this far apart (ns). */
 #define RECLAIM_MAX_PASS (512ull << 20)
 #define RECLAIM_EVERY_NS (2000ull * 1000000ull)
@@ -80,6 +499,7 @@ static bool reclaim_skipped(const uint64_t *bits, size_t words, uint64_t chunk)
 #define RECLAIM_PAUSE_NS (8ull * 1000000ull)
 #define RECLAIM_GAP_NS (2ull * 1000000ull)
 #define RECLAIM_BG_PAUSE_NS (4ull * 1000000ull)
+#define RECLAIM_OWN_SCAN_NS (4ull * 1000000ull)
 #define RECLAIM_BG_GAP_NS (25ull * 1000000ull)
 /* Below this free, the supervisor's pass uses the longer pause budget. */
 #define RECLAIM_URGENT (256ull << 20)
@@ -94,7 +514,6 @@ static bool reclaim_skipped(const uint64_t *bits, size_t words, uint64_t chunk)
    (its main thread runs at 44), on any of the application's cores: the
    supervisor (priority 24, core 0, the core the game pins its main thread
    to) read up to 1 GiB while the game waited for that core. */
-#define RECLAIM_SCAN_PRIORITY 0x3B
 #define RECLAIM_SCAN_CORES 0x7
 #define RECLAIM_MAX_RUNS 16384
 
@@ -103,7 +522,7 @@ typedef struct {
 } Run;
 
 static Run g_runs[RECLAIM_MAX_RUNS];
-static uint32_t g_nruns;
+static uint32_t g_nruns, g_first_own_run; /* heap runs precede own-memory runs */
 static uint64_t g_run_bytes;
 static uint64_t *g_skip;    /* one bit per chunk: in a pool or named by an SVC in flight */
 static size_t g_skip_words;
@@ -111,31 +530,48 @@ static uint64_t g_cursor; /* chunk index the next prescan starts at */
 static uint32_t g_busy, g_generation;
 static bool g_pressure;
 static uint64_t g_urgent_below;
+static O2nReclaimTier g_live_tier;
 static bool g_pass_failed; /* consumed pressure request, protected by g_busy */
 static uint64_t g_ahead_runs, g_ahead_bytes, g_ahead_ticks;
+static uint64_t g_phys_passes, g_phys_bytes, g_predict_slices, g_predict_primes, g_predict_productive;
+static uint64_t g_predict_overlap;
+static int64_t g_predict_net, g_predict_overlap_net;
 static uint64_t g_pool_hint, g_pool_until, g_pool_margin, g_pool_passes;
 static O2nGpuDemand g_gpu_demand;
 static uint32_t g_burst_busy;
 static bool g_proactive; /* protected by g_busy */
+static bool g_phys_first; /* the supervisor's pressure slice, protected by g_busy */
+
+bool o2n_reclaim_texture_idle(uint64_t left)
+{
+    return o2n_reclaim_idle_allowed(__atomic_load_n(&g_live_tier, __ATOMIC_ACQUIRE),
+                                    left, g_urgent_below) &&
+           !(__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) & O2N_WAIT_PRESSURE);
+}
 
 static bool proactive_interrupted(void)
 {
-    return g_proactive && (__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) ||
-                           __atomic_load_n(&g_burst_busy, __ATOMIC_ACQUIRE) ||
-                           o2n_card_pending(g_o2n_zram.card) || o2n_restore_lock_wanted());
+    return (g_proactive && (__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) ||
+                            __atomic_load_n(&g_burst_busy, __ATOMIC_ACQUIRE))) ||
+           ((g_proactive || g_phys_first) &&
+            (o2n_card_pending(g_o2n_zram.card) || o2n_restore_lock_wanted()));
+}
+
+static void pool_hint(uint64_t hint)
+{
+    if (hint > PACK_HEADROOM) {
+        hint = PACK_HEADROOM;
+    }
+    uint64_t old = __atomic_load_n(&g_pool_hint, __ATOMIC_RELAXED);
+    while (old < hint && !__atomic_compare_exchange_n(&g_pool_hint, &old, hint, false,
+                                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
 }
 
 void o2n_gpu_forecast(uint64_t bytes)
 {
     o2n_gpu_demand_add(&g_gpu_demand, armGetSystemTick(), bytes);
-    uint64_t hint = o2n_pool_margin(bytes);
-    if (hint) {
-        uint64_t old = __atomic_load_n(&g_pool_hint, __ATOMIC_RELAXED);
-        if (old < hint) {
-            __atomic_compare_exchange_n(&g_pool_hint, &old, hint, false,
-                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-        }
-    }
+    pool_hint(o2n_pool_margin(bytes));
 }
 static uint64_t g_scan_until; /* owned by g_busy, absolute prescan deadline */
 
@@ -153,24 +589,57 @@ static void progress(void)
 {
     __atomic_add_fetch(&g_generation, 1, __ATOMIC_RELEASE);
 }
-/* Lock order for nested users: physical owner -> pause (try only).
-   Never sleep with either held. The supervisor releases both before I/O. */
+/* Nested ownership is try-only. Restore acquires physical then pause.
+   Reclaim acquires the physical owner only after its timed pause, with no
+   wait on contention. The supervisor releases both before file I/O. */
 static uint64_t g_pause_lock, g_pause_progress, g_wait_counts[6];
+/* A cancelled SVC can still suspend its target. Keep the request private
+   until the worker has dealt with that target, independently of the lock. */
+static struct {
+    uint32_t seq, state;
+    uint32_t handles[O2N_GATE_MAX_THREADS], stopped[O2N_GATE_MAX_THREADS];
+    uint32_t count;
+    Result rc;
+    uint64_t caller, retry_at;
+} g_pause_request;
 uint64_t g_o2n_phys_progress;
 static uint64_t g_card_start, g_card_done, g_card_last_ns;
 static uint64_t g_card_freed;
 static uint32_t g_card_io;
-static uint32_t g_card_owner_seq, g_card_owner_waiters;
+static uint32_t g_phys_owner_seq, g_phys_owner_waiters;
 static uint64_t g_read_start, g_read_done, g_read_ns, g_read_queue_ns, g_read_publish_ns;
+static O2nPressureSample g_pressure_sample;
+static O2nReadLatency g_read_latency[2]; /* physical, lazy heap */
 
+__attribute__((target("general-regs-only")))
 void o2n_phys_released(void)
 {
     __atomic_add_fetch(&g_o2n_phys_progress, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&g_o2n_phys_owner, 0, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&g_card_owner_waiters, __ATOMIC_ACQUIRE)) {
-        __atomic_add_fetch(&g_card_owner_seq, 1, __ATOMIC_RELEASE);
-        svcSignalToAddress(&g_card_owner_seq, SignalType_Signal, 0, -1);
+    if (__atomic_load_n(&g_phys_owner_waiters, __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&g_phys_owner_seq, 1, __ATOMIC_RELEASE);
+        svcSignalToAddress(&g_phys_owner_seq, SignalType_Signal, 0, -1);
     }
+}
+
+/* The exception assembly can release the owner without signaling. A short
+   timeout covers that path and a release racing waiter registration. */
+__attribute__((target("general-regs-only")))
+void o2n_phys_wait(uint64_t tls, uint64_t timeout_ns)
+{
+    uint64_t start = armGetSystemTick();
+    __atomic_add_fetch(&g_phys_owner_waiters, 1, __ATOMIC_ACQ_REL);
+    for (;;) {
+        uint32_t seq = __atomic_load_n(&g_phys_owner_seq, __ATOMIC_ACQUIRE);
+        uint64_t owner = __atomic_load_n(&g_o2n_phys_owner, __ATOMIC_ACQUIRE);
+        uint64_t elapsed = armTicksToNs(armGetSystemTick() - start);
+        uint64_t wait = o2n_phys_wait_slice(owner, tls, elapsed, timeout_ns);
+        if (!wait) {
+            break;
+        }
+        svcWaitForAddress(&g_phys_owner_seq, ArbitrationType_WaitIfEqual, (s32)seq, wait);
+    }
+    __atomic_sub_fetch(&g_phys_owner_waiters, 1, __ATOMIC_RELEASE);
 }
 
 void o2n_mem_request(uint32_t flags)
@@ -187,14 +656,15 @@ void o2n_mem_wait_brief(char *buf, size_t size)
     uint64_t start = READ(g_card_start), now = armGetSystemTick();
     unsigned long io = READ(g_card_io);
     o2n_snprintf(buf, size, "mask=%lx phys=%lx/%lu pause=%lx/%lu map=%lu card=%lu lock=%lu "
-                 "threads=%lu gpu=%lu restore=%lu io=%lu done=%lu age_ms=%lu last_us=%lu reader=%lu reads=%lu read_us=%lu queue_us=%lu publish_us=%lu",
+                 "threads=%lu gpu=%lu restore=%lu io=%lu done=%lu age_ms=%lu last_us=%lu reader=%lu reads=%lu read_us=%lu queue_us=%lu publish_us=%lu pause_target=%lx",
                  READ(g_o2n_commit.oom_want), READ(g_o2n_phys_owner), READ(g_o2n_phys_progress),
                  READ(g_pause_lock), READ(g_pause_progress), READ(g_wait_counts[0]),
                  READ(g_wait_counts[1]), READ(g_wait_counts[2]), READ(g_wait_counts[3]),
                  READ(g_wait_counts[4]), READ(g_wait_counts[5]), io, READ(g_card_done),
                  (unsigned long)(io && start && now > start ? armTicksToNs(now - start) / 1000000 : 0),
                  READ(g_card_last_ns) / 1000, READ(g_read_start), READ(g_read_done),
-                 READ(g_read_ns) / 1000, READ(g_read_queue_ns) / 1000, READ(g_read_publish_ns) / 1000);
+                 READ(g_read_ns) / 1000, READ(g_read_queue_ns) / 1000, READ(g_read_publish_ns) / 1000,
+                 (unsigned long)o2n_gate_pause_target());
 #undef READ
 }
 static bool g_ready;
@@ -228,25 +698,47 @@ static struct {
     bool bg_noted;
     /* The game's own memory (own-memory reclaims): runs given back, kept by the
        kernel, written meanwhile, failed unmaps, left out (a pool or an SVC
-       names them), batches that left them all out (too many pools or SVC
-       ranges), bytes given back. */
+       names them), batches deferred for physical ownership, bytes given back. */
     uint64_t own_runs, own_busy, own_not_zero, own_failed, own_skipped, own_refused, own_bytes;
     /* The data finalized pools left (o2n/giveback.h O2nGbKeep): runs given
-       back, bytes, runs forgotten because their bytes changed or they are no
-       plain memory any more, failed unmaps, runs left (a live pool or an SVC
-       names them), batches that could not check them (too many pools or SVC
-       ranges) or found the list busy. */
+       back, bytes, nonzero or unavailable runs, stale notes, failed unmaps,
+       exclusions, and batches blocked by ownership or incomplete snapshots. */
     uint64_t kept_runs, kept_bytes, kept_changed, kept_busy, kept_failed, kept_skipped,
-        kept_refused, kept_locked;
+        kept_refused, kept_locked, kept_stale;
+    uint64_t kept_packed; /* reversible saves, separate from verified zeroes */
     uint64_t kept_reused_left; /* retired after a later pool used the data */
     uint64_t urgent_passes, waited_passes;
 } g_stat;
 
+static bool pause_pending(void)
+{
+    return pause_outstanding(__atomic_load_n(&g_pause_request.state, __ATOMIC_ACQUIRE));
+}
+
+/* A permanently pinned target can prevent even a fault restore. The run
+   watchdog must be able to end the process without taking either lock. */
+bool o2n_reclaim_pause_stuck(void)
+{
+    if (!pause_pending()) {
+        return false;
+    }
+    uint64_t retry = __atomic_load_n(&g_pause_request.retry_at, __ATOMIC_ACQUIRE);
+    return armGetSystemTick() >= retry + armNsToTicks(1000000000ull) && pause_pending();
+}
+
 bool o2n_pause_try(void)
 {
     uint64_t none = 0;
-    return __atomic_compare_exchange_n(&g_pause_lock, &none, (uintptr_t)armGetTls(), false,
-                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    if (pause_pending() ||
+        !__atomic_compare_exchange_n(&g_pause_lock, &none, (uintptr_t)armGetTls(), false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        return false;
+    }
+    if (pause_pending()) {
+        __atomic_store_n(&g_pause_lock, 0, __ATOMIC_RELEASE);
+        return false;
+    }
+    return true;
 }
 
 void o2n_pause_lock(void)
@@ -262,22 +754,31 @@ void o2n_pause_unlock(void)
     __atomic_store_n(&g_pause_lock, 0, __ATOMIC_RELEASE);
 }
 
-static uint64_t free_bytes(void)
+__attribute__((target("general-regs-only")))
+static O2nLedgerQuery memory_query(bool kernel)
 {
     u64 used = 0, total = 0;
-    if (svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0) ||
-        svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) {
-        return 0;
+    Result rc = svcGetInfo(&used, kernel ? InfoType_SystemResourceSizeUsed : InfoType_UsedMemorySize,
+                           CUR_PROCESS_HANDLE, 0);
+    if (!rc) {
+        rc = svcGetInfo(&total, kernel ? InfoType_SystemResourceSizeTotal : InfoType_TotalMemorySize,
+                        CUR_PROCESS_HANDLE, 0);
     }
-    return total > used ? total - used : 0;
+    return o2n_ledger_query(total, used, rc);
 }
 
-static uint64_t resource_left(void)
+/* Unknown headroom cannot admit a new slab or authorize another pause.
+   The supervisor samples explicitly before consuming pressure requests. */
+__attribute__((target("general-regs-only")))
+static uint64_t free_bytes(void)
 {
-    u64 size = 0, used = 0;
-    svcGetInfo(&size, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
-    svcGetInfo(&used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0);
-    return size > used ? size - used : 0;
+    return memory_query(false).free_bytes;
+}
+
+static bool resource_ready(void)
+{
+    O2nLedgerQuery q = memory_query(true);
+    return q.valid && q.free_bytes > RECLAIM_RESOURCE_SPARE;
 }
 
 static void skip_range(void *ctx, uint64_t addr, uint64_t size)
@@ -302,8 +803,7 @@ static void skip_range(void *ctx, uint64_t addr, uint64_t size)
 
 static bool skipped(uint64_t addr)
 {
-    return addr < g_o2n_commit.base ||
-           reclaim_skipped(g_skip, g_skip_words, (addr - g_o2n_commit.base) >> g_o2n_commit.shift);
+    return heap_skipped(g_skip, g_skip_words, g_o2n_commit.base, g_o2n_commit.shift, addr);
 }
 
 static void add_run(void *ctx, uint64_t addr, uint64_t size)
@@ -335,7 +835,7 @@ static bool g_block_readable;
    thread waiting for memory after a failed map holds for up to 2 s
    (commit_asm.s), while it waits for this very pass. The reads still go
    through o2n_safe_all_zero for a page locked after the query. */
-static int scan_all_zero(const void *p, size_t n)
+static int scan_zero_read(const void *p, size_t n)
 {
     uint64_t a = (uint64_t)(uintptr_t)p;
     if (a < g_block_lo || a + n > g_block_hi) {
@@ -361,6 +861,14 @@ static int scan_all_zero(const void *p, size_t n)
         return 0;
     }
     return o2n_safe_all_zero(p, n);
+}
+
+static int scan_all_zero(const void *p, size_t n)
+{
+    bool boosted = o2n_reclaim_read_begin();
+    int result = scan_zero_read(p, n);
+    o2n_reclaim_read_end(boosted);
+    return result;
 }
 
 /* Separate histories for the lazy heap and MapPhysicalMemory. Direct
@@ -435,20 +943,17 @@ static bool scan_chunk(void *ctx, uint64_t addr)
    count says what giving them back would gain. */
 #define OWN_CHUNK O2N_GB_CHUNK
 #define OWN_PAGE 0x1000ull
-#define OWN_MAX_SPANS (O2N_NVN_MAX_POOLS + O2N_BK_MAX) /* pools and kept GPU blocks */
 
 /* Runs given back at once are at most this long (the pass reads a run again
    while the game is paused). */
 #define OWN_RUN_MAX (16 * OWN_CHUNK)
 
-static Run g_spans[OWN_MAX_SPANS];
-static uint32_t g_nspans;
-static bool g_spans_full;
+static uint64_t *g_own_pools, *g_held_own;
+static size_t g_own_words;
 static bool g_own_on; /* own-memory reclaims, after their self-test */
-static uint64_t g_own_lo, g_own_hi, g_own_cursor;
+static uint64_t g_own_lo, g_own_hi, g_own_exclusion_end, g_own_cursor;
 static struct {
     uint64_t read, pooled, out, unread, zero, queries;
-    bool too_many_pools;
 } g_own;
 
 static void own_range(void)
@@ -459,38 +964,35 @@ static void own_range(void)
         return;
     }
     uint64_t hi = alias + size;
+    /* Track exclusions across the giveback range, including shared windows.
+       The prescan stops before the runtime's side range. */
+    uint64_t exclusion_end = g_o2n_gate.lazy ? g_o2n_gate.lazy_b : hi;
     if (g_o2n_gate.lazy) {
-        hi = g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side : g_o2n_gate.lazy_base;
+        hi = g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side : g_o2n_gate.lazy_b;
     }
     if (g_o2n_zram.arena) {
         hi = g_o2n_zram.arena;
     }
     g_own_lo = (alias + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1);
     g_own_hi = hi & ~(OWN_CHUNK - 1);
+    uint64_t max = alias + (uint64_t)O2N_ZRAM_MAX * OWN_CHUNK;
+    g_own_exclusion_end = (exclusion_end < max ? exclusion_end : max) & ~(OWN_CHUNK - 1);
+    if (g_own_hi > g_own_exclusion_end) {
+        g_own_hi = g_own_exclusion_end;
+    }
     if (g_own_hi <= g_own_lo) {
-        g_own_lo = g_own_hi = 0;
+        g_own_lo = g_own_hi = g_own_exclusion_end = 0;
     }
 }
 
 static void add_span(void *ctx, uint64_t addr, uint64_t size)
 {
-    (void)ctx;
-    if (g_nspans < OWN_MAX_SPANS) {
-        g_spans[g_nspans].addr = addr;
-        g_spans[g_nspans].size = size;
-        g_nspans++;
-    } else {
-        g_spans_full = true;
+    if (ctx) {
+        skip_range(NULL, addr, size);
     }
+    own_mark(g_own_pools, g_own_lo, g_own_exclusion_end, addr, size);
 }
 
-static int span_cmp(const void *a, const void *b)
-{
-    uint64_t x = ((const Run *)a)->addr, y = ((const Run *)b)->addr;
-    return x < y ? -1 : x > y;
-}
-
-/* The pools' spans, sorted and merged. False if there are too many. */
 /* Service thread is the sole writer. Protect just the most recent rapid
    reuse across pool generations, for up to half a second after the mapping.
    This affects only CPU prescans. Never pin, or exclude an emergency run. */
@@ -525,53 +1027,38 @@ void o2n_reclaim_note_image(uint64_t addr, uint64_t size, uint32_t serial)
     recent[i].tick = now;
 }
 
-static bool own_spans(void)
+/* During discovery this scratch bitmap is available for sparse pool
+   hints. The pause clears it and repopulates it with in-flight SVCs. */
+static void cold_span(uint64_t addr, uint64_t size)
 {
-    g_nspans = 0;
-    g_spans_full = false;
-    o2n_nvn_pool_spans(add_span, NULL);
-    if (g_allow_hint && g_nspans < OWN_MAX_SPANS) {
+    /* Two partial pools sharing a chunk can never authorize its eviction. */
+    uint64_t skip = (-addr) & (OWN_CHUNK - 1);
+    if (size > skip && addr <= UINT64_MAX - skip) {
+        own_mark(g_held_own, g_own_lo, g_own_hi, addr + skip, (size - skip) & ~(OWN_CHUNK - 1));
+    }
+}
+
+static void own_spans(bool prescan)
+{
+    if (g_own_words) {
+        memset(g_own_pools, 0, g_own_words * sizeof(uint64_t));
+    }
+    o2n_nvn_pool_spans(add_span, prescan ? NULL : g_skip);
+    if (prescan && g_allow_hint) {
         uint64_t until = __atomic_load_n(&g_reuse_until, __ATOMIC_ACQUIRE);
         if (until > armGetSystemTick()) {
             uint64_t addr = __atomic_load_n(&g_reuse_addr, __ATOMIC_RELAXED);
             uint64_t size = __atomic_load_n(&g_reuse_size, __ATOMIC_RELAXED);
             if (until == __atomic_load_n(&g_reuse_until, __ATOMIC_ACQUIRE)) {
-                add_span(NULL, addr, size);
+                own_mark(g_own_pools, g_own_lo, g_own_exclusion_end, addr, size);
             }
         }
     }
-    if (g_spans_full) {
-        return false;
-    }
-    qsort(g_spans, g_nspans, sizeof(Run), span_cmp);
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < g_nspans; i++) {
-        uint64_t end = g_spans[i].addr + g_spans[i].size;
-        if (n && g_spans[i].addr <= g_spans[n - 1].addr + g_spans[n - 1].size) {
-            if (end > g_spans[n - 1].addr + g_spans[n - 1].size) {
-                g_spans[n - 1].size = end - g_spans[n - 1].addr;
-            }
-        } else {
-            g_spans[n++] = g_spans[i];
-        }
-    }
-    g_nspans = n;
-    return true;
 }
 
-/* True if [addr, addr + size) overlaps a pool. */
 static bool in_spans(uint64_t addr, uint64_t size)
 {
-    uint32_t lo = 0, hi = g_nspans;
-    while (lo < hi) { /* the first span that ends after addr */
-        uint32_t mid = (lo + hi) / 2;
-        if (g_spans[mid].addr + g_spans[mid].size <= addr) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo < g_nspans && g_spans[lo].addr < addr + size;
+    return own_marked(g_own_pools, g_own_lo, g_own_exclusion_end, addr, size);
 }
 
 /* 1 if the chunk reads all zero, 0 if not, -1 if a page could not be read. */
@@ -588,12 +1075,19 @@ static int own_chunk_zero(uint64_t addr)
 
 /* With own-memory reclaims: consecutive all-zero chunks become runs of at most
    OWN_RUN_MAX for the pass, while there is room and the pass wants more. */
-static uint64_t g_own_run, g_own_run_size;
+static uint64_t g_own_run, g_own_run_size, g_own_unlisted;
 
 static void own_run_end(void)
 {
-    if (g_own_run_size && g_nruns < RECLAIM_MAX_RUNS && g_run_bytes < g_scan.want) {
-        add_run(NULL, g_own_run, g_own_run_size);
+    if (!g_own_run_size) {
+        return;
+    }
+    if (g_run_bytes < g_scan.want) {
+        if (g_nruns < RECLAIM_MAX_RUNS) {
+            add_run(NULL, g_own_run, g_own_run_size);
+        } else if (!g_own_unlisted) {
+            g_own_unlisted = g_own_run;
+        }
     }
     g_own_run_size = 0;
 }
@@ -614,6 +1108,10 @@ static void own_run_add(uint64_t c)
 
 static uint64_t g_candidates[RECLAIM_SCAN_CHUNKS];
 static unsigned g_candidates_n, g_rotation;
+static uint32_t g_scan_epoch;
+static O2nReclaimPlan g_batch_plan;
+static uint32_t g_sparse[512], g_sparse_cursor;
+static unsigned g_sparse_n, g_sparse_seen;
 
 static void zero_return(uint64_t addr, uint64_t size, uint16_t now)
 {
@@ -664,11 +1162,14 @@ static uint64_t own_scan_part(uint64_t from, uint64_t to, uint32_t *budget, uint
             return at;
         }
         g_own.queries++;
-        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || mi.addr + mi.size <= at) {
+        bool boosted = o2n_reclaim_read_begin();
+        Result rc = svcQueryMemory(&mi, &pi, at);
+        o2n_reclaim_read_end(boosted);
+        if (R_FAILED(rc) || mi.addr + mi.size <= at) {
             return to;
         }
         uint64_t bend = mi.addr + mi.size < to ? mi.addr + mi.size : to;
-        if (mi.type == 0x05 /* Normal: MapPhysicalMemory's */ && mi.perm == Perm_Rw &&
+        if (mi.type == MemType_Heap && mi.perm == Perm_Rw &&
             mi.attr == 0) {
             uint64_t c = (at + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1);
             for (; c + OWN_CHUNK <= bend; c += OWN_CHUNK) {
@@ -678,10 +1179,12 @@ static uint64_t own_scan_part(uint64_t from, uint64_t to, uint32_t *budget, uint
                 (*budget)--;
                 if (in_spans(c, OWN_CHUNK)) {
                     g_own.pooled += OWN_CHUNK;
-                    if (o2n_gpu_cold_pressure(true, free_bytes()) &&
+                    bool sparse = own_marked(g_held_own, g_own_lo, g_own_exclusion_end,
+                                             c, OWN_CHUNK);
+                    if (!g_phys_first && g_candidates_n < RECLAIM_SCAN_CHUNKS &&
                         !o2n_gb_is_out(&g_o2n_gb, c) &&
-                        o2n_nvn_gpu_cold_target(c, OWN_CHUNK) &&
-                        g_candidates_n < RECLAIM_SCAN_CHUNKS) {
+                        (sparse ? !g_sparse_n : (o2n_gpu_cold_pressure(true, free_bytes()) &&
+                                                  o2n_nvn_gpu_cold_target(c, OWN_CHUNK)))) {
                         g_candidates[g_candidates_n++] = c;
                     }
                     own_run_end();
@@ -696,6 +1199,15 @@ static uint64_t own_scan_part(uint64_t from, uint64_t to, uint32_t *budget, uint
                     own_run_end();
                     continue;
                 }
+                if (g_phys_first) {
+                    /* This slice only packs. The paused save can recognize
+                       zero chunks itself, so avoid a redundant zero scan. */
+                    if (g_candidates_n < RECLAIM_SCAN_CHUNKS) {
+                        g_candidates[g_candidates_n++] = c;
+                    }
+                    own_run_end();
+                    continue;
+                }
                 O2nZeroRegion *region = own_zero_region(&mi, c);
                 if (!region) {
                     /* Keep discovery independent of zero yield. The paused
@@ -707,7 +1219,9 @@ static uint64_t own_scan_part(uint64_t from, uint64_t to, uint32_t *budget, uint
                     continue;
                 }
                 g_own.read += OWN_CHUNK;
+                boosted = o2n_reclaim_read_begin();
                 int z = own_chunk_zero(c);
+                o2n_reclaim_read_end(boosted);
                 if (z >= 0) {
                     o2n_own_zero_sample(region, z > 0, &g_zero_feedback);
                 }
@@ -731,64 +1245,75 @@ static uint64_t own_scan_part(uint64_t from, uint64_t to, uint32_t *budget, uint
 
 static void own_scan(void)
 {
+    g_sparse_n = g_sparse_seen = 0;
     g_candidates_n = 0;
+    g_own_run_size = g_own_unlisted = 0;
     memset(&g_own, 0, sizeof(g_own));
     if (!g_own_hi) {
         return;
     }
-    if (!own_spans()) {
-        g_own.too_many_pools = true;
-        return;
+    g_scan_epoch = g_o2n_gb.life ? __atomic_load_n(&g_o2n_gb.life->serial, __ATOMIC_ACQUIRE) : 0;
+    memset(g_held_own, 0, g_own_words * sizeof(uint64_t));
+    o2n_nvn_cold_spans(cold_span);
+    if (g_batch_plan.budget[O2N_SCHED_GPU] &&
+        o2n_reclaim_sparse_first(g_batch_plan.tier, free_bytes(), g_urgent_below) &&
+        !proactive_interrupted() && !expired(g_scan_until)) {
+        const O2nGiveback *gb = &g_o2n_gb;
+        const uint64_t *out = gb->base == g_own_lo && gb->size >= g_own_hi - g_own_lo
+                                  ? gb->bits : NULL;
+        g_sparse_n = sparse_list(g_held_own, out, (g_own_hi - g_own_lo) >> O2N_GB_SHIFT,
+                                 g_sparse_cursor, g_sparse, O2N_ARRAY_SIZE(g_sparse));
     }
+    own_spans(true);
     /* A bounded emergency slice can finish early enough for kept data.
        The cursor continues in the next pass, just as in a normal scan. */
     uint64_t query_limit;
     uint32_t budget = own_scan_budget(&g_zero_feedback, g_scan_until != 0, g_zero_pressure,
                                       g_pass_failed, &query_limit);
+    if (g_scan_until && g_phys_first) {
+        /* Search up to 64 MiB independently of zero-scan miss history.
+           The deadline and query cap still bound fragmented mappings. */
+        budget = 1024;
+        query_limit = budget / 4;
+    } else if (g_scan_until && !g_pass_failed && o2n_pack_tight(free_bytes())) {
+        /* The time limit still bounds the scan, even with fragmented maps. */
+        budget *= 2;
+        if (query_limit != UINT64_MAX) {
+            query_limit *= 2;
+        }
+    }
     uint64_t start = g_own_cursor >= g_own_lo && g_own_cursor < g_own_hi ? g_own_cursor : g_own_lo;
-    g_own_run_size = 0;
     uint64_t at = own_scan_part(start, g_own_hi, &budget, query_limit);
     if (at >= g_own_hi && budget && start > g_own_lo) {
         at = own_scan_part(g_own_lo, start, &budget, query_limit);
     }
     own_run_end();
-    if (!g_pass_failed) {
+    if (!g_pass_failed && !g_phys_first) {
         o2n_zero_feedback(&g_zero_feedback, g_own.read - g_own.unread, g_own.zero);
     }
-    g_own_cursor = at >= g_own_hi ? g_own_lo : at;
+    /* Continue discovery for compression after filling the zero list.
+       Resume the next prescan at the first run excluded by list capacity. */
+    g_own_cursor = g_own_unlisted ? g_own_unlisted : (at >= g_own_hi ? g_own_lo : at);
 }
 
-/* While the game is paused (batch): the ranges SVCs in flight name, for the
-   own runs (the lazy heap's go into g_skip). */
-#define OWN_MAX_HELD 512
-static Run g_held_own[OWN_MAX_HELD];
-static uint32_t g_nheld_own;
-static bool g_held_full;
-
+/* Mark SVC ranges in the heap and own-memory exclusions while paused. */
 static void held_range(void *ctx, uint64_t addr, uint64_t size)
 {
     skip_range(ctx, addr, size);
-    if (!g_own_on || !size) {
-        return;
-    }
-    if (g_nheld_own < OWN_MAX_HELD) {
-        g_held_own[g_nheld_own].addr = addr;
-        g_held_own[g_nheld_own].size = size;
-        g_nheld_own++;
-    } else {
-        g_held_full = true;
-    }
+    own_mark(g_held_own, g_own_lo, g_own_exclusion_end, addr, size);
 }
 
 static bool held_by_svc(uint64_t addr, uint64_t size)
 {
-    for (uint32_t i = 0; i < g_nheld_own; i++) {
-        const Run *h = &g_held_own[i];
-        if (h->addr < addr + size && addr < h->addr + h->size) {
-            return true;
-        }
-    }
-    return false;
+    return own_marked(g_held_own, g_own_lo, g_own_exclusion_end, addr, size);
+}
+
+static void scan_begin(uint64_t want)
+{
+    g_scan_pass++;
+    g_nruns = 0;
+    g_run_bytes = 0;
+    g_scan.want = want;
 }
 
 /* Runs of zero pages outside the pools, while the game runs (a page may be
@@ -796,15 +1321,13 @@ static bool held_by_svc(uint64_t addr, uint64_t size)
    on from where the last one stopped. */
 static void prescan_split(uint64_t want, uint64_t own_slice_ns)
 {
-    g_scan_pass++;
-    g_nruns = 0;
-    g_run_bytes = 0;
     memset(&g_scan, 0, sizeof(g_scan));
-    g_scan.want = want;
+    scan_begin(want);
     g_block_lo = g_block_hi = 0; /* the memory map changed since the last prescan */
     memset(g_skip, 0, g_skip_words * sizeof(uint64_t));
     o2n_nvn_pool_spans(skip_range, NULL);
     o2n_commit_scan(&g_o2n_commit, &g_cursor, scan_chunk, NULL);
+    g_first_own_run = g_nruns;
     if (own_slice_ns) {
         g_stat.prescan_budget_yields += expired(g_scan_until);
         g_scan_until = armGetSystemTick() + armNsToTicks(own_slice_ns);
@@ -837,10 +1360,7 @@ static void log_scan(void)
              (unsigned long)((g_scan.zero_pages * O2N_COMMIT_PAGE) >> 20),
              (unsigned long)(g_run_bytes >> 20), g_nruns, RECLAIM_MIN_PAGES,
              (unsigned long)(g_scan.want >> 20));
-    if (g_own.too_many_pools) {
-        O2N_INFO("memory reclaim: the game's own memory was not read (more than %u NVN pools)",
-                 OWN_MAX_SPANS);
-    } else if (g_own.read || g_own.pooled || g_own.out) {
+    if (g_own.read || g_own.pooled || g_own.out) {
         O2N_INFO_LONG("memory reclaim: the game's own memory (MapPhysicalMemory): the last scan read "
                  "%lu MiB outside the NVN pools (%lu MiB in pools passed over, %lu MiB given "
                  "back already, %lu MiB not readable, %lu memory queries): %lu MiB in all-zero "
@@ -853,26 +1373,30 @@ static void log_scan(void)
     if (g_own_on) {
         O2N_INFO_LONG("memory reclaim: own memory: %lu MiB of the game's own memory given back in all "
                  "(%lu runs; %lu kept by the kernel, %lu written meanwhile, %lu failed unmaps, "
-                 "%lu in a pool or named by an SVC, %lu left out by a batch that could not list "
-                 "them); %lu chunks touched and mapped again so far (all give-backs)",
+                 "%lu in a pool or named by an SVC, %lu batches deferred for a busy physical "
+                 "owner); %lu chunks touched and mapped again so far (all give-backs)",
                  (unsigned long)(g_stat.own_bytes >> 20), (unsigned long)g_stat.own_runs,
                  (unsigned long)g_stat.own_busy, (unsigned long)g_stat.own_not_zero,
                  (unsigned long)g_stat.own_failed, (unsigned long)g_stat.own_skipped,
                  (unsigned long)g_stat.own_refused,
                  (unsigned long)__atomic_load_n(&g_o2n_gb.faults, __ATOMIC_RELAXED));
+        if (g_stat.kept_packed) {
+            O2N_INFO("memory reclaim: finalized pools packed=%lu KiB (reversible)",
+                     (unsigned long)(g_stat.kept_packed >> 10));
+        }
         if (g_stat.kept_runs || g_stat.kept_changed || g_stat.kept_busy || g_stat.kept_failed ||
-            g_stat.kept_refused || g_stat.kept_locked || g_stat.kept_reused_left) {
+            g_stat.kept_refused || g_stat.kept_locked || g_stat.kept_reused_left || g_stat.kept_stale) {
             O2N_INFO_LONG("memory reclaim: data finalized pools left: %lu MiB given back in all "
-                          "(%lu runs after failed maps; "
+                          "(%lu zero runs; "
                           "%lu retired to preserve reused data; "
-                          "%lu kept resident (not verified zero), %lu because "
-                          "they are no plain memory now, %lu failed unmaps, %lu passed over in "
+                          "%lu nonzero runs, %lu stale notes, %lu runs with "
+                          "unavailable backing or protection, %lu failed unmaps, %lu passed over in "
                           "a live pool or named by an SVC, %lu batches that could not check "
                           "them, %lu that found the list busy)",
                           (unsigned long)(g_stat.kept_bytes >> 20),
                           (unsigned long)g_stat.kept_runs,
                           (unsigned long)g_stat.kept_reused_left,
-                          (unsigned long)g_stat.kept_changed,
+                          (unsigned long)g_stat.kept_changed, (unsigned long)g_stat.kept_stale,
                           (unsigned long)g_stat.kept_busy, (unsigned long)g_stat.kept_failed,
                           (unsigned long)g_stat.kept_skipped, (unsigned long)g_stat.kept_refused,
                           (unsigned long)g_stat.kept_locked);
@@ -882,14 +1406,23 @@ static void log_scan(void)
 
 static bool plain(uint64_t addr, uint64_t size)
 {
-    MemoryInfo mi;
-    u32 pi;
-    if (R_FAILED(svcQueryMemory(&mi, &pi, addr))) {
+    if (o2n_lend_pinned(addr, size) || !size || size > UINT64_MAX - addr) {
         return false;
     }
-    return mi.type == 0x05 /* Normal: MapPhysicalMemory's (self-test) */ &&
-           mi.perm == Perm_Rw && mi.attr == 0 && mi.addr <= addr &&
-           addr + size <= mi.addr + mi.size;
+    uint64_t end = addr + size;
+    while (addr < end) {
+        MemoryInfo mi;
+        u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, addr)) ||
+            (mi.type != MemType_Heap &&
+             !(mi.type == MemType_ModuleCodeMutable && o2n_heap_inside(addr, end - addr))) ||
+            mi.perm != Perm_Rw || mi.attr || mi.addr > addr || mi.size > UINT64_MAX - mi.addr ||
+            mi.addr + mi.size <= addr) {
+            return false;
+        }
+        addr = mi.addr + mi.size;
+    }
+    return true;
 }
 
 static uint32_t protect(uint64_t addr, uint64_t size, bool writable)
@@ -917,16 +1450,155 @@ static int plain_all_zero(const void *p, size_t n)
     return 1;
 }
 
-static const O2nReclaimOps k_ops = {plain, protect, o2n_commit_svc_unmap, plain_all_zero};
+static const O2nReclaimOps k_ops = {plain, protect, o2n_heap_unmap, plain_all_zero};
 
-/* With the game paused (batch): gives back the data finalized pools left
-   (o2n/giveback.h O2nGbKeep), oldest first from run *next, until want is met
-   or the time is up. A run a live pool covers or an SVC names stays noted;
-   one not proven zero, or no longer plain memory, loses its discard note
-   (the game uses that memory again); a failed unmap leaves it noted. A run
-   the game made a pool over again before stays mapped. Returns 1 if runs
-   are left to try, 2 if the service thread is noting a pool, 0 otherwise. */
-static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint64_t pause_ns)
+static RefaultTable g_refault_own, g_refault_lazy;
+
+static uint32_t refault_ms(void)
+{
+    return (uint32_t)(armGetSystemTick() / 19200);
+}
+
+/* The all-ones slab number encodes a pending raw write still in RAM.
+   Match the restore path's from_card test in zram_pool.c. */
+static bool own_on_sd(const O2nZramPage *page)
+{
+    return page->slab >= O2N_ZRAM_SLABS && page->slab != 1023u;
+}
+
+static void own_saved(uint64_t addr)
+{
+    O2nZram *z = &g_o2n_zram;
+    uint32_t idx = (addr - z->base) >> O2N_GB_SHIFT;
+    refault_saved(&g_refault_own, idx, refault_ms(), own_on_sd(&z->pages[idx]));
+}
+
+/* Called under the physical owner. Match the restore cooldown, never a
+   rejected store or a freshly tracked mapping (zram_pool.c page flags). */
+static O2nHotDecision own_observe(RefaultEntry *e, uint32_t ms, uint64_t left, bool candidate)
+{
+    O2nZram *z = &g_o2n_zram;
+    if (!e || !z->pages || e->id > z->count) {
+        return O2N_HOT_ALLOW;
+    }
+    O2nZramPage *p = &z->pages[e->id - 1];
+    if (p->bytes) {
+        e->sd = own_on_sd(p);
+        return O2N_HOT_ALLOW;
+    }
+    enum { COOL = 4, REJECT = 32, NEW_PAGE = 64 };
+    if (e->age == O2N_AGE_COUNT) {
+        e->tag = p->tag;
+    }
+    if (!p->heat || p->tag != e->tag || (p->flags & (REJECT | NEW_PAGE)) ||
+        (e->age == O2N_AGE_COUNT && !(p->flags & COOL))) {
+        e->id = 0;
+        return O2N_HOT_ALLOW;
+    }
+    return refault_resident(&g_refault_own, e, ms, left, candidate && g_pass_failed, candidate);
+}
+
+static O2nHotDecision own_guard(uint64_t addr, uint64_t left)
+{
+    O2nZram *z = &g_o2n_zram;
+    uint64_t idx = (addr - z->base) >> O2N_GB_SHIFT;
+    if (idx >= z->count) {
+        return O2N_HOT_ALLOW;
+    }
+    uint32_t ms = refault_ms();
+    RefaultEntry *e = refault_slot(&g_refault_own, idx, ms, false);
+    return own_observe(e, ms, left, true);
+}
+
+bool o2n_reclaim_lazy_held(uint64_t idx, uint64_t left)
+{
+    uint32_t ms = refault_ms();
+    RefaultEntry *e = refault_slot(&g_refault_lazy, idx, ms, false);
+    if (!e || o2n_commit_zrec(&g_o2n_commit, idx)) {
+        return false;
+    }
+    O2nHotDecision decision = refault_resident(&g_refault_lazy, e, ms,
+                                              left == UINT64_MAX ? free_bytes() : left,
+                                              g_pass_failed, true);
+    if (decision == O2N_HOT_BYPASS) {
+        o2n_lzram_clear_refault_skip(idx);
+    }
+    return decision == O2N_HOT_HOLD;
+}
+
+/* A zero run can span several physical chunks. Keep the whole run if
+   splitting it would invalidate a finalized-pool note. */
+static bool guarded_run(uint64_t addr, uint64_t size, bool own)
+{
+    O2nCommit *c = &g_o2n_commit;
+    uint64_t base = own ? g_o2n_zram.base : c->base;
+    unsigned shift = own ? O2N_GB_SHIFT : c->shift;
+    if (!size || addr < base || (own ? !g_o2n_zram.map : !__atomic_load_n(&c->zrec, __ATOMIC_ACQUIRE))) {
+        return false;
+    }
+    uint32_t ms = refault_ms();
+    uint64_t last = (addr - base + size - 1) >> shift;
+    for (uint64_t idx = (addr - base) >> shift; idx <= last; idx++) {
+        if (!own) {
+            if (o2n_reclaim_lazy_held(idx, UINT64_MAX)) {
+                return true;
+            }
+            continue;
+        }
+        RefaultEntry *e = refault_slot(&g_refault_own, idx, ms, false);
+        if (!e) {
+            continue;
+        }
+        if (own_observe(e, ms, free_bytes(), true) == O2N_HOT_HOLD) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Bounded sampling. Candidate checks also observe returns between ticks.
+   The tier is the last observed location before the record disappeared. */
+static void refault_poll(bool own)
+{
+    uint32_t ms = refault_ms();
+    O2nCommit *c = &g_o2n_commit;
+    if (__atomic_load_n(&c->zrec, __ATOMIC_ACQUIRE)) {
+        for (unsigned i = 0; i < 1024; i++) {
+            RefaultEntry *e = &g_refault_lazy.slots[g_refault_lazy.cursor++ % REFAULT_SLOTS];
+            if (!e->id) {
+                continue;
+            }
+            uint32_t idx = e->id - 1;
+            uint32_t rec = o2n_commit_zrec(c, idx);
+            if (rec == O2N_ZREC_BUSY) {
+                continue;
+            }
+            if (rec) {
+                e->sd = o2n_heap_card_record(rec);
+            } else if (o2n_commit_mapped(c, c->base + ((uint64_t)idx << c->shift)) &&
+                       !o2n_commit_has_holes(c, c->base + ((uint64_t)idx << c->shift))) {
+                refault_resident(&g_refault_lazy, e, ms, 0, false, false);
+            } else {
+                refault_retire(&g_refault_lazy, e);
+            }
+        }
+    }
+    if (own && g_o2n_zram.map && o2n_gb_try_reclaim(&g_o2n_phys_owner)) {
+        for (unsigned i = 0; i < 1024; i++) {
+            RefaultEntry *e = &g_refault_own.slots[g_refault_own.cursor++ % REFAULT_SLOTS];
+            if (e->id) {
+                own_observe(e, ms, 0, false);
+            }
+        }
+        o2n_phys_released();
+    }
+}
+
+/* With the game paused, verify finalized-pool zeroes from run *next until
+   reaching want or the pause budget. Keep notes for live overlaps and
+   failed unmaps. Retire notes for reused, nonzero, or unavailable memory.
+   Return 1 if runs remain, 2 if the keep lock is busy, -1 on interruption. */
+static int kept_batch(uint32_t *next, int64_t want, int64_t *got, u64 t0, uint64_t pause_ns)
 {
     if (!o2n_nvn_kept_trylock()) {
         g_stat.kept_locked++;
@@ -935,47 +1607,86 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
     O2nGbKeep *k = &g_o2n_gb_keep;
     uint32_t i = *next;
     int more = 0;
+    O2nZram *z = &g_o2n_zram;
+    bool compress = z->map && !z->disabled && tight_kept(free_bytes());
     while (i < k->n && *got < want) {
         const O2nGbKept e = k->e[i];
-        if (!o2n_gb_kept_valid(k, &g_o2n_gb, e.addr, e.size)) {
-            g_stat.kept_busy++;
-            o2n_gb_keep_remove(k, &g_o2n_gb, i);
-        } else if (o2n_gb_kept_reused(k, &g_o2n_gb, e.addr, e.size)) {
-            /* Preserve the existing per-chunk reuse bits; the other chunks
-               may still be considered for lossless compression. */
+        if (o2n_gb_kept_reused(k, &g_o2n_gb, e.addr, e.size)) {
+            /* Preserve the existing per-chunk reuse bits. */
             g_stat.kept_reused_left++;
             o2n_gb_keep_remove(k, &g_o2n_gb, i);
-        } else if (in_spans(e.addr, e.size) || held_by_svc(e.addr, e.size)) {
+        } else if (in_spans(e.addr, e.size) || held_by_svc(e.addr, e.size) ||
+                   __atomic_load_n(&z->publishing_pools, __ATOMIC_ACQUIRE) ||
+                   o2n_zram_device_pinned(z, e.addr, e.size) || guarded_run(e.addr, e.size, true)) {
             g_stat.kept_skipped++;
             i++;
         } else {
-            /* An unchanged hash is not proof that a later pool will not
-               reuse the texels. Only discard verified zeroes; retiring the
-               note below keeps nonzero data resident unless independently
-               eligible for lossless reclaim. */
-            switch (o2n_gb_reclaim(&g_o2n_gb, e.addr, e.size, &k_ops)) {
-            case O2N_RECLAIM_DONE:
-                *got += e.size;
+            bool valid = o2n_gb_kept_current(&g_o2n_gb, &e, e.addr, e.size) &&
+                         o2n_gb_kept_valid(k, &g_o2n_gb, e.addr, e.size);
+            g_stat.kept_stale += !valid;
+            /* An unchanged hash cannot establish that later pools will not
+               use the data again. Verify zeroes under read-only protection. */
+            O2nGbKeptZero r = o2n_gb_reclaim_kept_zero(k, &g_o2n_gb, &e, &k_ops);
+            if (r.bytes) {
+                *got += (int64_t)r.bytes;
                 g_stat.kept_runs++;
-                g_stat.kept_bytes += e.size;
-                o2n_nvn_kept_given(e.size);
-                o2n_gb_keep_remove(k, &g_o2n_gb, i);
+                g_stat.kept_bytes += r.bytes;
+                o2n_nvn_kept_given(r.bytes);
+            }
+            if (r.result == O2N_RECLAIM_RESTORE_FAILED) {
+                g_stat.kept_failed++;
+                more = -1;
                 break;
-            case O2N_RECLAIM_NOT_ZERO:
-                g_stat.kept_changed++;
-                o2n_gb_keep_remove(k, &g_o2n_gb, i);
-                break;
-            case O2N_RECLAIM_BUSY:
-                g_stat.kept_busy++;
-                o2n_gb_keep_remove(k, &g_o2n_gb, i);
-                break;
-            case O2N_RECLAIM_FAILED:
+            }
+            if (compress && valid && r.result == O2N_RECLAIM_NOT_ZERO) {
+                uint16_t now = o2n_zram_seconds();
+                uint64_t off = 0;
+                for (; off < e.size && *got < want; off += OWN_CHUNK) {
+                    if (armTicksToNs(armGetSystemTick() - t0) >= pause_ns ||
+                        o2n_card_pending(z->card)) {
+                        break;
+                    }
+                    uint64_t a = e.addr + off;
+                    uint64_t slabs = z->slabs;
+                    if (z->card) {
+                        o2n_card_raw_mode(z->card, free_bytes(), g_pass_failed, g_pass_failed);
+                    }
+                    O2nReclaimResult saved = o2n_zram_save_kept(z, &g_o2n_gb, k, a, now, &k_ops);
+                    if (z->card) {
+                        z->card->raw_pressure = z->card->raw_emergency = false;
+                    }
+                    uint64_t released = saved == O2N_RECLAIM_DONE ? OWN_CHUNK : 0;
+                    if (released && o2n_zram_out(z, a)) {
+                        own_saved(a);
+                        g_stat.kept_packed += released;
+                    }
+                    *got += reclaim_delta(released, slabs, z->slabs);
+                    if (saved == O2N_RECLAIM_RESTORE_FAILED) {
+                        g_stat.kept_failed++;
+                        more = -1;
+                        goto unlock;
+                    }
+                }
+                if (off < e.size) {
+                    o2n_gb_keep_consume(k, &g_o2n_gb, i, off);
+                    if (*got < want) {
+                        more = off && !o2n_card_pending(z->card) ? 1 : -1;
+                    }
+                    break;
+                }
+            }
+            if (r.result == O2N_RECLAIM_FAILED) {
                 g_stat.kept_failed++;
                 i++;
-                break;
-            case O2N_RECLAIM_RESTORE_FAILED:
-                g_stat.kept_failed++;
-                goto unlock;
+            } else if (!compress && valid && r.result == O2N_RECLAIM_NOT_ZERO &&
+                       z->map && !z->disabled) {
+                /* A zero-only pass cannot retire the only proof that a
+                   pool-only pin can be released under tighter pressure. */
+                i++;
+            } else {
+                g_stat.kept_changed += r.result == O2N_RECLAIM_NOT_ZERO;
+                g_stat.kept_busy += valid && r.result == O2N_RECLAIM_BUSY;
+                o2n_gb_keep_remove(k, &g_o2n_gb, i);
             }
         }
         if (armTicksToNs(armGetSystemTick() - t0) >= pause_ns) {
@@ -993,17 +1704,146 @@ typedef struct {
     uint32_t handles[O2N_GATE_MAX_THREADS];
     uint32_t stopped[O2N_GATE_MAX_THREADS], n;
     uint32_t count;
+    bool cancelled;
+    uint64_t target;
 } PausedGame;
 
+/* SetThreadActivity(Paused) waits in the kernel for a pinned target to
+   become suspendible. A userspace deadline cannot interrupt that SVC.
+   Publish each completed pause independently so the caller can roll back
+   the prefix even if the next target never returns. */
+#define PAUSE_ACQUIRE_NS 20000000ull
+#define PAUSE_RETRY_NS 250000000ull
+static Thread g_pause_worker;
+static bool g_pause_worker_live;
+
+static void pause_backoff(void)
+{
+    uint64_t retry = armGetSystemTick() + armNsToTicks(PAUSE_RETRY_NS);
+    __atomic_store_n(&g_pause_request.retry_at, retry, __ATOMIC_RELEASE);
+}
+
+static void pause_signal(uint32_t *word)
+{
+    svcSignalToAddress(word, SignalType_Signal, 0, -1);
+}
+
+static bool pause_one(uint32_t handle, bool *paused)
+{
+    *paused = false;
+    uint32_t state = __atomic_load_n(&g_pause_request.state, __ATOMIC_ACQUIRE);
+    if (state & O2N_PAUSE_CANCELLED) {
+        return false;
+    }
+    u64 tid;
+    if (!svcGetThreadId(&tid, handle) && tid == g_pause_request.caller) {
+        g_pause_request.rc = UINT32_MAX;
+        return false;
+    }
+    uint32_t stopped, n = 0;
+    g_pause_request.rc = o2n_gate_pause_threads(&handle, 1, false, &stopped, &n);
+    if (n) {
+        *paused = true;
+        g_pause_request.stopped[state & O2N_PAUSE_COUNT_MASK] = stopped;
+        if (!o2n_reclaim_pause_publish(&g_pause_request.state, state)) {
+            /* The caller owns the published prefix. This late pause was
+               never published, so only the worker may resume it. */
+            o2n_gate_resume_threads(&stopped, 1);
+            return false;
+        }
+    }
+    return !g_pause_request.rc;
+}
+
+static void pause_worker(void *arg)
+{
+    (void)arg;
+    uint32_t seq = 0;
+    for (;;) {
+        uint32_t next = __atomic_load_n(&g_pause_request.seq, __ATOMIC_ACQUIRE);
+        if (seq == next) {
+            svcWaitForAddress(&g_pause_request.seq, ArbitrationType_WaitIfEqual, (s32)seq, -1);
+            continue;
+        }
+        seq = next;
+        bool unstarted[O2N_GATE_MAX_THREADS];
+        bool ok = true;
+        for (uint32_t i = 0; ok && i < g_pause_request.count; i++) {
+            uint32_t h = g_pause_request.handles[i];
+            bool paused;
+            ok = pause_one(h, &paused);
+            unstarted[i] = !paused;
+        }
+        for (uint32_t i = 0; ok && i < g_pause_request.count; i++) {
+            uint32_t h = g_pause_request.handles[i];
+            if (unstarted[i] && !o2n_gate_thread_unstarted(h)) {
+                bool paused;
+                ok = pause_one(h, &paused);
+            }
+        }
+        /* DONE follows any late resume. The caller alone releases the lock.
+           A new request may reuse the buffer immediately after DONE. */
+        __atomic_fetch_or(&g_pause_request.state, O2N_PAUSE_DONE, __ATOMIC_RELEASE);
+        pause_signal(&g_pause_request.state);
+    }
+}
+
 /* With o2n_pause_lock held. Even on failure the caller resumes the threads
-   this pause acquired. */
+   this pause acquired. The worker owns any late pause after cancellation. */
 static Result pause_game(PausedGame *game)
 {
+    game->n = 0;
+    game->cancelled = false;
+    if (armGetSystemTick() < __atomic_load_n(&g_pause_request.retry_at, __ATOMIC_RELAXED)) {
+        game->count = 0;
+        return UINT32_MAX;
+    }
     game->count = o2n_gate_threads(game->handles, O2N_GATE_MAX_THREADS);
-    Result failure = o2n_gate_pause_threads(game->handles, game->count, false,
-                                            game->stopped, &game->n);
+    if (!g_pause_worker_live || !o2n_gate_threads_complete() ||
+        svcGetThreadId(&g_pause_request.caller, CUR_THREAD_HANDLE)) {
+        return UINT32_MAX;
+    }
+    memcpy(g_pause_request.handles, game->handles, game->count * sizeof(*game->handles));
+    g_pause_request.count = game->count;
+    g_pause_request.rc = 0;
+    uint64_t start = armGetSystemTick();
+    __atomic_store_n(&g_pause_request.state, 0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_pause_request.seq, 1, __ATOMIC_RELEASE);
+    pause_signal(&g_pause_request.seq);
+    uint32_t state;
+    for (;;) {
+        state = __atomic_load_n(&g_pause_request.state, __ATOMIC_ACQUIRE);
+        if (state & O2N_PAUSE_DONE) {
+            break;
+        }
+        uint64_t elapsed = armTicksToNs(armGetSystemTick() - start);
+        if (elapsed >= PAUSE_ACQUIRE_NS) {
+            pause_backoff();
+            if (o2n_reclaim_pause_cancel(&g_pause_request.state, &state)) {
+                game->cancelled = true;
+                game->target = o2n_gate_pause_target();
+                break;
+            }
+            if (state & O2N_PAUSE_DONE) {
+                break;
+            }
+            continue;
+        }
+        svcWaitForAddress(&g_pause_request.state, ArbitrationType_WaitIfEqual, (s32)state,
+                          PAUSE_ACQUIRE_NS - elapsed);
+    }
+    game->n = state & O2N_PAUSE_COUNT_MASK;
+    memcpy(game->stopped, g_pause_request.stopped, game->n * sizeof(*game->stopped));
+    if (game->cancelled || armTicksToNs(armGetSystemTick() - start) >= PAUSE_ACQUIRE_NS) {
+        if (!game->cancelled) {
+            pause_backoff();
+        }
+        return UINT32_MAX;
+    }
+    Result failure = g_pause_request.rc;
     uint32_t again[O2N_GATE_MAX_THREADS];
-    if (game->count != o2n_gate_threads(again, O2N_GATE_MAX_THREADS) ||
+    if (!o2n_gate_threads_complete() ||
+        game->count != o2n_gate_threads(again, O2N_GATE_MAX_THREADS) ||
         memcmp(again, game->handles, game->count * sizeof(*again))) {
         failure = UINT32_MAX;
     }
@@ -1013,6 +1853,15 @@ static Result pause_game(PausedGame *game)
 static bool resume_game(const PausedGame *game)
 {
     return !o2n_gate_resume_threads(game->stopped, game->n);
+}
+
+static void pause_game_unlock(const PausedGame *game)
+{
+    o2n_pause_unlock();
+    if (game->cancelled) {
+        O2N_ERR("memory reclaim: pause timed out, target=0x%lx stopped=%u",
+                (unsigned long)game->target, game->n);
+    }
 }
 
 static void check_pool_hold(void *ctx, uint64_t addr, uint64_t size)
@@ -1048,7 +1897,7 @@ uint64_t o2n_reclaim_pool_zeros(uint64_t addr, uint64_t size)
     uint64_t end = (addr + size) & ~(chunk - 1);
     uint64_t at = (addr + chunk - 1) & ~(chunk - 1);
     uint64_t got = 0;
-    while (at < end && resource_left() > RECLAIM_RESOURCE_SPARE) {
+    while (at < end && resource_ready()) {
         if (yield_to_restore(false) || !o2n_pause_try()) {
             break;
         }
@@ -1065,6 +1914,10 @@ uint64_t o2n_reclaim_pool_zeros(uint64_t addr, uint64_t size)
              o2n_gate_inflight(check_pool_hold, &range) && range.size;
         if (ok) {
             do {
+                if (o2n_lend_pinned(at, chunk)) {
+                    at += chunk;
+                    continue;
+                }
                 O2nReclaimResult result = o2n_commit_reclaim(c, at, chunk, &k_ops);
                 if (result == O2N_RECLAIM_RESTORE_FAILED) {
                     ok = false;
@@ -1077,7 +1930,7 @@ uint64_t o2n_reclaim_pool_zeros(uint64_t addr, uint64_t size)
             } while (at < end && armTicksToNs(armGetSystemTick() - t0) < RECLAIM_BG_PAUSE_NS);
         }
         ok = resume_game(&game) && ok;
-        o2n_pause_unlock();
+        pause_game_unlock(&game);
         if (!ok) {
             break;
         }
@@ -1090,32 +1943,65 @@ uint64_t o2n_reclaim_pool_zeros(uint64_t addr, uint64_t size)
    never the protection against writes. */
 #define COLD_MAX 512
 static struct {
-    uint64_t addr, hash;
+    uint64_t addr, hash, gpu_target;
+    uint32_t serial;
     uint16_t stamp;
 } g_cold[COLD_MAX];
 static unsigned g_head, g_count, g_old, g_seen, g_cold_limit;
 static int64_t g_net;
+/* Physical and zero batches are serialized by g_busy. The supervisor
+   owns the tick plan, including the independent writer and lazy slice. */
+static O2nReclaimSched g_pack_sched, g_tick_sched;
+static O2nReclaimPlan g_tick_plan, g_last_plan;
+static bool g_pack_deferred;
+static bool card_raw_ready(void);
+static void card_flush_raw(void);
+
+static O2nReclaimPlan schedule(O2nReclaimSched *sched, uint64_t left, bool fall,
+                               bool urgent, bool oom, unsigned ready)
+{
+    O2nReclaimTier tier = o2n_reclaim_sched_tier(left, fall, urgent, oom);
+    return o2n_reclaim_sched_plan(sched, tier, ready, UINT32_MAX);
+}
+
+static bool sparse_pending(void)
+{
+    return g_sparse_seen < g_sparse_n && g_batch_plan.budget[O2N_SCHED_GPU];
+}
+
+static bool pack_pending(void)
+{
+    return sparse_pending() || g_old || (g_seen < g_candidates_n && g_count < g_cold_limit);
+}
 
 static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
 {
     O2nZram *z = &g_o2n_zram;
     uint16_t now = o2n_zram_seconds();
-    /* A failed map can require immediate packing even above the free
-       watermark. Keep eligibility (including mandatory cooldown) intact. */
+    /* A failed map can require immediate packing above the free watermark. */
     bool urgent = g_urgent || g_pass_failed;
     uint64_t left = free_bytes();
-    if (z->card) {
-        z->card->raw_pressure = o2n_card_raw_pressure(left, urgent);
-    }
     bool ok = true;
-    while (!z->disabled && (g_old || (g_seen < g_candidates_n && g_count < g_cold_limit)) &&
+    static unsigned turn; /* carry fairness across short pauses under g_busy */
+    while (!z->disabled && pack_pending() && !proactive_interrupted() &&
            g_net < (int64_t)want && armTicksToNs(armGetSystemTick() - t0) < budget) {
-        bool revisit = g_old != 0;
-        uint64_t a, hash = 0;
+        /* Give ordinary samples every fourth contested turn. */
+        bool ordinary = g_old || (g_seen < g_candidates_n && g_count < g_cold_limit);
+        bool priority = sparse_pending() && (!ordinary || ++turn % 4 != 0);
+        bool revisit = !priority && g_old != 0;
+        unsigned sample = g_head;
+        uint64_t a, hash = 0, old_target = 0;
+        uint32_t old_serial = 0;
         uint16_t stamp = now;
-        if (revisit) {
+        if (priority) {
+            uint32_t chunk = g_sparse[g_sparse_seen++];
+            g_sparse_cursor = chunk + 1;
+            a = g_own_lo + (uint64_t)chunk * OWN_CHUNK;
+        } else if (revisit) {
             a = g_cold[g_head].addr;
             hash = g_cold[g_head].hash;
+            old_target = g_cold[g_head].gpu_target;
+            old_serial = g_cold[g_head].serial;
             stamp = g_cold[g_head].stamp;
             g_head = (g_head + 1) % COLD_MAX;
             g_old--;
@@ -1128,27 +2014,63 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
         if (a < g_own_lo || a >= g_own_hi || o2n_gb_is_out(&g_o2n_gb, a)) {
             continue;
         }
-        bool cold_gpu = o2n_gpu_cold_pressure(true, left) &&
-                        o2n_nvn_gpu_cold_target(a, OWN_CHUNK) != 0;
-        if ((!cold_gpu && (o2n_zram_pinned(z, a) || in_spans(a, OWN_CHUNK))) ||
+        O2nPhysLife *life = g_o2n_gb.life;
+        uint32_t serial = o2n_phys_latest(life, a, OWN_CHUNK);
+        if (life && !serial) {
+            life->unknown++;
+            continue;
+        }
+        bool sparse = false;
+        bool pooled = in_spans(a, OWN_CHUNK);
+        if (g_phys_first && pooled) {
+            if (revisit && old_target && old_serial == serial) {
+                /* Leave the GPU sample for a pass that can revalidate it. */
+                g_cold[(g_head + g_count++) % COLD_MAX] = g_cold[sample];
+            }
+            continue;
+        }
+        uint64_t target = pooled ? o2n_nvn_physical_target(a, left, serial, &sparse) : 0;
+        if (priority && !sparse) {
+            continue; /* stale hint: never promote an ordinary page */
+        }
+        if (revisit ? (old_serial != serial || old_target != target) : serial > g_scan_epoch) {
+            if (life) {
+                life->stale++;
+            }
+            continue; /* rediscover a new allocation even if its bytes match */
+        }
+        bool cold_gpu = target != 0;
+        if ((!cold_gpu && (o2n_zram_pinned(z, a) || pooled)) ||
             held_by_svc(a, OWN_CHUNK) ||
             o2n_gb_kept_check(&g_o2n_gb_keep, &g_o2n_gb, a, OWN_CHUNK) ||
             o2n_gb_kept_reused(&g_o2n_gb_keep, &g_o2n_gb, a, OWN_CHUNK)) {
             heat->samples[O2N_HEAT_PINNED]++;
             continue;
         }
-        if (cold_gpu && o2n_zram_pinned(z, a)) {
-            o2n_zram_unpin(z, a, OWN_CHUNK);
+        /* A drained GPU pool cannot vouch for another device's DMA pin. */
+        if (cold_gpu && !o2n_zram_retire_pool_pin(z, a)) {
+            heat->samples[O2N_HEAT_PINNED]++;
+            continue;
         }
-        if (!o2n_zram_eligible(z, a, now) || zero_cooling(a, now) ||
-            !o2n_zram_mature_mode(z, a, now, urgent ||
+        /* A fully unmapped, drained pool supplies the coldness evidence.
+           Keep refault protection, pins, RO hash checks and the
+           existing asynchronous raw slot limits even on its first sample. */
+        o2n_card_raw_mode(z->card, left, urgent || (priority && sparse_raw_room(z->card)),
+                          g_pass_failed);
+        O2nHotDecision guard = own_guard(a, left);
+        bool urgent_victim = urgent || guard == O2N_HOT_BYPASS;
+        /* Check at the matched restore deadline only for a hot emergency
+           victim. Eligibility still owns pin, audit and cooldown flags. */
+        uint32_t idx = (uint32_t)((a - z->base) >> O2N_GB_SHIFT);
+        uint16_t eligible_at = guard == O2N_HOT_BYPASS ? z->pages[idx].tag : now;
+        if (guard == O2N_HOT_HOLD || !o2n_zram_eligible(z, a, eligible_at) || zero_cooling(a, now) ||
+            !o2n_zram_mature_mode(z, a, now, urgent_victim || priority ||
                 (g_pack_burst && !g_age_pressure && !(g_heat_safe && heat->protect)), g_age_pressure)) {
             heat->samples[O2N_HEAT_HOT]++;
             continue;
         }
-        uint32_t idx = (uint32_t)((a - z->base) >> O2N_GB_SHIFT);
         unsigned density = z->hot_backoff ? o2n_heat_density(heat, idx, now) : 0;
-        if (density >= 6 && !urgent) {
+        if (density >= 6 && !urgent_victim && !priority) {
             heat->samples[O2N_HEAT_HOT]++;
             continue;
         }
@@ -1158,20 +2080,35 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
         uint64_t current = o2n_gb_hash((void *)(uintptr_t)a, OWN_CHUNK);
         bool same = revisit && hash == current;
         uint16_t age = now - stamp;
-        O2nHeatClass state = o2n_heat_class(false, false, same, density, age,
-                                           urgent || !z->hot_backoff);
-        if (!urgent && !g_pack_burst && age < g_steady_cold &&
+        bool predictive_zero = g_phys_first && g_proactive && !density &&
+                               plain_all_zero((const void *)(uintptr_t)a, OWN_CHUNK);
+        O2nHeatClass state = priority || predictive_zero ? O2N_HEAT_COLD :
+                             o2n_heat_class(false, false, same, density, age,
+                                            urgent_victim || !z->hot_backoff);
+        uint32_t steady = o2n_pack_tight(left) ? g_steady_cold / 2 : g_steady_cold;
+        if (g_phys_first && g_proactive && steady > 1) {
+            /* A verified transition can use already stable ordinary
+               pages sooner. Keep the two hashes, heat and refault checks. */
+            steady = 1;
+        }
+        if (!priority && !predictive_zero && !urgent_victim && !g_pack_burst && age < steady &&
             (state == O2N_HEAT_COLD || state == O2N_HEAT_FROZEN)) {
             state = O2N_HEAT_WARM;
         }
-        if (state == O2N_HEAT_COLD && z->hot_backoff &&
+        if (!priority && !predictive_zero && guard != O2N_HOT_BYPASS && state == O2N_HEAT_COLD && z->hot_backoff &&
             o2n_heat_delay(heat, g_heat_safe, density, (uint16_t)(now - stamp))) {
             /* Retain the original stamp on requeue so protection expires. */
             heat->protected_samples++;
             state = O2N_HEAT_WARM;
         }
         heat->samples[state]++;
-        if (state == O2N_HEAT_WARM) {
+        bool save = state == O2N_HEAT_COLD || state == O2N_HEAT_FROZEN;
+        bool defer = save && !o2n_reclaim_sched_take(&g_batch_plan,
+                                                     cold_gpu ? O2N_SCHED_GPU : O2N_SCHED_OWN);
+        if (state == O2N_HEAT_WARM || defer) {
+            /* Recheck the epoch, target and hash next pass. Do not count
+               a budget-limited MAP pass as an exhausted search. */
+            g_pack_deferred |= defer;
             if (revisit && !same) {
                 heat->changed++;
                 continue; /* a writer wins; rediscover on a later scan */
@@ -1179,16 +2116,23 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
             unsigned i = (g_head + g_count++) % COLD_MAX;
             g_cold[i].addr = a;
             g_cold[i].hash = current;
+            g_cold[i].serial = serial;
+            g_cold[i].gpu_target = target;
             g_cold[i].stamp = stamp;
-        } else if (state == O2N_HEAT_COLD || state == O2N_HEAT_FROZEN) {
+        } else if (save) {
             uint64_t before = z->slabs;
             O2nReclaimResult r = o2n_zram_save_hashed(z, &g_o2n_gb, a, now, &k_ops, current);
-            g_net -= (int64_t)z->slabs - (int64_t)before;
+            int64_t delta = reclaim_delta(r == O2N_RECLAIM_DONE ? OWN_CHUNK : 0, before, z->slabs);
+            g_net += delta;
+            if (sparse) {
+                o2n_nvn_cold_saved(delta, r == O2N_RECLAIM_DONE);
+            }
             if (r == O2N_RECLAIM_DONE) {
                 if (!o2n_zram_out(z, a)) {
                     zero_return(a, OWN_CHUNK, now);
+                } else {
+                    own_saved(a);
                 }
-                g_net += OWN_CHUNK;
             } else if (r == O2N_RECLAIM_RESTORE_FAILED) {
                 ok = false;
                 break;
@@ -1198,10 +2142,13 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
             if (r == O2N_RECLAIM_DONE || z->slabs != before) {
                 left = free_bytes();
             }
+            if (r == O2N_RECLAIM_DONE && z->card && !z->card->disabled && card_raw_ready()) {
+                break; /* release the owner so the writer can take this batch */
+            }
         }
     }
     if (z->card) {
-        z->card->raw_pressure = false;
+        z->card->raw_pressure = z->card->raw_emergency = false;
     }
     return ok;
 }
@@ -1210,7 +2157,7 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
    until the time is up or want is met (kept: the data finalized pools left
    instead, *more as kept_batch returns). Returns false if the game could
    not be paused safely. */
-static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_ns, bool kept, bool compress,
+static bool batch(uint32_t *next, int64_t want, int64_t *got, uint64_t pause_ns, bool kept, bool compress,
                   int *more, uint64_t deadline, bool regular)
 {
     if (!next || !got || !more || !g_skip || !g_skip_words) {
@@ -1231,14 +2178,18 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
     }
     /* Zero and finalized-pool runs also publish out bits before unmapping.
        A service remap must not clear those bits during that interval. */
-    bool owns_physical = g_own_on && o2n_gb_try_reclaim(&g_o2n_phys_owner);
-    if (!owns_physical && (compress || kept)) {
+    bool own = !compress && !kept && *next < g_nruns && *next >= g_first_own_run;
+    bool needs_physical = own || compress || kept;
+    bool owns_physical = false;
+    if (needs_physical && (!g_own_on ||
+        __atomic_load_n(&g_o2n_phys_owner, __ATOMIC_ACQUIRE))) {
+        if (kept) {
+            g_stat.kept_refused++;
+        }
+        g_stat.own_refused += own;
         return false;
     }
     if (!o2n_pause_try()) {
-        if (owns_physical) {
-            o2n_phys_released();
-        }
         return false;
     }
     u64 t0 = armGetSystemTick();
@@ -1248,37 +2199,45 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
     if (!ok) {
         __atomic_store_n(&g_stat.last_rc, rc, __ATOMIC_RELAXED);
     }
-    bool own_ok = false;
+    /* Never own physical memory during the potentially blocking pause
+       acquisition. Revalidate under a nonblocking owner acquisition once
+       every game thread is stopped. A concurrent restore wins this turn. */
+    if (ok && needs_physical) {
+        owns_physical = o2n_gb_try_reclaim(&g_o2n_phys_owner);
+        ok = owns_physical;
+        if (!ok) {
+            g_stat.kept_refused += kept;
+            g_stat.own_refused += own;
+        }
+    }
     if (ok) {
         memset(g_skip, 0, g_skip_words * sizeof(uint64_t));
-        o2n_nvn_pool_spans(skip_range, NULL);
-        g_nheld_own = 0;
-        g_held_full = false;
-        if (!o2n_gate_inflight(held_range, NULL)) {
+        if (owns_physical) {
+            own_spans(false);
+            memset(g_held_own, 0, g_own_words * sizeof(uint64_t));
+        } else {
+            o2n_nvn_pool_spans(skip_range, NULL);
+        }
+        if (!o2n_gate_inflight(owns_physical ? held_range : skip_range, NULL)) {
             __atomic_add_fetch(&g_stat.refused, 1, __ATOMIC_RELAXED);
+            g_stat.kept_refused += kept;
             ok = false;
         }
-        /* The pools as they are now, for the own runs (sorted, no lock). */
-        own_ok = ok && owns_physical && !g_held_full && own_spans();
     }
     if (ok && compress) {
         g_stat.pauses++;
-        ok = own_ok && zram_batch(want - *got, t0, pause_ns);
+        ok = zram_batch(want - *got, t0, pause_ns);
     } else if (ok && kept) {
         g_stat.pauses++;
-        if (own_ok) {
-            *more = kept_batch(next, want, got, t0, pause_ns);
-        } else {
-            g_stat.kept_refused++;
-            *more = 0;
-        }
+        *more = kept_batch(next, want, got, t0, pause_ns);
+        ok = *more >= 0;
     } else if (ok) {
         g_stat.pauses++;
         uint32_t first = *next;
         while (*next < g_nruns && *got < want) {
             /* Check before consuming the cursor, including when prior runs
                were skipped or setup exhausted the regular pause budget. */
-            if (regular && armTicksToNs(armGetSystemTick() - t0) >= pause_ns) {
+            if (armTicksToNs(armGetSystemTick() - t0) >= pause_ns) {
                 g_stat.pause_budget_yields++;
                 /* Setup alone can consume the slice on a fragmented map.
                    End this pass if there was no progress, so it cannot
@@ -1286,20 +2245,27 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
                 ok = *next != first;
                 break;
             }
-            const Run *r = &g_runs[(*next)++];
-            if (!o2n_commit_inside(&g_o2n_commit, r->addr)) {
-                /* The game's own memory (own-memory reclaims). */
-                if (!own_ok) {
-                    g_stat.own_refused++;
-                    continue;
-                }
-                if (in_spans(r->addr, r->size) || held_by_svc(r->addr, r->size)) {
+            const Run *r = &g_runs[*next];
+            /* Heap-only pauses leave the owner available for physical faults.
+               Start a fresh batch on reaching the first own-memory run. */
+            bool own_run = *next >= g_first_own_run;
+            if (own_run != own) {
+                break;
+            }
+            (*next)++;
+            if (own) {
+                if ((g_o2n_gb.life && !o2n_phys_covers(g_o2n_gb.life, g_scan_epoch, r->addr, r->size)) ||
+                    in_spans(r->addr, r->size) || held_by_svc(r->addr, r->size) ||
+                    __atomic_load_n(&g_o2n_zram.publishing_pools, __ATOMIC_ACQUIRE) ||
+                    o2n_zram_device_pinned(&g_o2n_zram, r->addr, r->size) ||
+                    o2n_gb_kept_reused(&g_o2n_gb_keep, &g_o2n_gb, r->addr, r->size) ||
+                    guarded_run(r->addr, r->size, true)) {
                     g_stat.own_skipped++;
                     continue;
                 }
                 switch (o2n_gb_reclaim(&g_o2n_gb, r->addr, r->size, &k_ops)) {
                 case O2N_RECLAIM_DONE:
-                    *got += r->size;
+                    *got += (int64_t)r->size;
                     zero_return(r->addr, r->size, o2n_zram_seconds());
                     g_stat.own_runs++;
                     g_stat.own_bytes += r->size;
@@ -1323,13 +2289,13 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
                 }
                 continue;
             }
-            if (skipped(r->addr)) {
+            if (skipped(r->addr) || guarded_run(r->addr, r->size, false)) {
                 g_stat.skipped++;
                 continue;
             }
             switch (o2n_commit_reclaim(&g_o2n_commit, r->addr, r->size, &k_ops)) {
             case O2N_RECLAIM_DONE:
-                *got += r->size;
+                *got += (int64_t)r->size;
                 g_stat.runs++;
                 break;
             case O2N_RECLAIM_BUSY:
@@ -1352,11 +2318,14 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
         }
     }
 resume:
-    ok = resume_game(&game) && ok;
-    uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
-    o2n_pause_unlock();
     if (owns_physical) {
         o2n_phys_released();
+    }
+    ok = resume_game(&game) && ok;
+    uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
+    pause_game_unlock(&game);
+    if (owns_physical && compress) {
+        card_flush_raw();
     }
     progress();
     __atomic_add_fetch(&g_stat.pause_ns_total, ns, __ATOMIC_RELAXED);
@@ -1370,7 +2339,9 @@ resume:
    instead of delaying the graphics service or waiting on a fault. */
 uint64_t o2n_reclaim_lazy_publish(uint64_t addr, uint32_t rec, uint64_t target)
 {
-    if ((target && !o2n_gpu_cold_pressure(true, free_bytes())) ||
+    uint32_t idx = (addr - g_o2n_commit.base) >> g_o2n_commit.shift;
+    if (o2n_reclaim_lazy_held(idx, UINT64_MAX) ||
+        (target && !o2n_gpu_cold_pressure(true, free_bytes())) ||
         yield_to_restore(g_pass_failed) || !o2n_pause_try()) {
         o2n_lzram_forget(rec);
         return 0;
@@ -1379,12 +2350,15 @@ uint64_t o2n_reclaim_lazy_publish(uint64_t addr, uint32_t rec, uint64_t target)
     uint64_t got = 0;
     if (!pause_game(&game) && o2n_gate_threads_complete()) {
         got = o2n_lzram_publish(addr, rec, target);
+        if (got) {
+            refault_saved(&g_refault_lazy, idx, refault_ms(), o2n_heap_card_record(rec));
+        }
     } else {
         o2n_lzram_forget(rec);
     }
     /* Keep accounting for a committed publish even on a fatal stop. */
     resume_game(&game);
-    o2n_pause_unlock();
+    pause_game_unlock(&game);
     return got;
 }
 
@@ -1394,11 +2368,6 @@ typedef struct {
     u64 mask;
     bool low, wide;
 } LowPrio;
-
-/* 1 while a background pass has the supervisor at RECLAIM_SCAN_PRIORITY, 2
-   once the run watchdog gave it its own priority back (boot.c) because it
-   got no CPU there: later passes keep its priority. */
-volatile uint32_t g_o2n_reclaim_low;
 
 static void low_enter(LowPrio *l)
 {
@@ -1469,10 +2438,7 @@ static void prescan_low(uint64_t want, bool regular)
 /* No game pause, allocator, fence or IPC while owning the private arena. */
 static uint64_t compact(uint64_t left, uint64_t deadline)
 {
-    uint64_t none = 0;
-    if (!g_o2n_zram.map || expired(deadline) ||
-        !__atomic_compare_exchange_n(&g_o2n_phys_owner, &none, UINT64_MAX, false,
-                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    if (!g_o2n_zram.map || expired(deadline) || !o2n_gb_try_reclaim(&g_o2n_phys_owner)) {
         return 0;
     }
     unsigned attempts = o2n_zram_attempts(left);
@@ -1533,28 +2499,75 @@ uint64_t o2n_reclaim_waited_passes(void)
     return __atomic_load_n(&g_stat.waited_passes, __ATOMIC_RELAXED);
 }
 
-/* Only the supervisor compresses. Both callers hold g_busy, which also
+/* Called outside the pause and physical-owner locks, with g_busy held. */
+static bool oompass_allowed(O2nOomPass *p, uint64_t start_free)
+{
+    if (!p || (__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) & O2N_WAIT_GPU)) {
+        return false;
+    }
+    uint64_t left = free_bytes();
+    return !(start_free > left && start_free - left >= (128ull << 20));
+}
+
+static bool oompass_check(O2nOomPass *p, int64_t net, uint64_t start_free)
+{
+    if (!p) {
+        return false;
+    }
+    uint64_t waits = __atomic_load_n(&g_o2n_commit.oom_waits, __ATOMIC_ACQUIRE);
+    return o2n_oompass_done(p, waits, net) && oompass_allowed(p, start_free);
+}
+
+/* All pass accounting is bounded by RECLAIM_MAX_PASS plus one heap tick. */
+static uint64_t oompass_target(O2nOomPass *p, int64_t base, uint64_t want, uint64_t start_free)
+{
+    return oompass_limit(p, base, want, oompass_allowed(p, start_free));
+}
+
+/* Only the supervisor compresses. All callers hold g_busy, which also
    protects the candidate list. zram_batch rechecks each page while paused. */
-static bool pack_stage(uint64_t want, bool background, bool gentle, uint64_t pause_ns,
-                       uint64_t gap_ns, bool gap_first, uint64_t deadline)
+static bool pack_stage(uint64_t want, bool background, bool gentle, bool loading,
+                       uint64_t gap_ns, bool gap_first, uint64_t deadline,
+                       O2nOomPass *oompass, int64_t base, uint64_t start_free, bool *adaptive_done)
 {
     uint32_t next = 0;
     int more = 0;
-    g_cold_limit = gentle ? 256 : COLD_MAX;
+    bool tight = o2n_pack_tight(free_bytes());
+    /* Batch whole chunks independently of zero-scan pacing. batch() still
+       clips each pause to the remaining pass deadline. */
+    uint64_t pause_ns = o2n_reclaim_pack_pause_ns(g_batch_plan.tier, loading);
+    if (gentle) {
+        gap_ns = RECLAIM_BG_GAP_NS;
+    }
+    g_cold_limit = gentle && !tight ? 256 : COLD_MAX;
+    unsigned rounds = gentle ? (tight ? 4u : 2u) : background ? (tight ? 8u : 4u) : 8u;
     g_old = g_count;
+    g_pack_deferred = false;
     g_seen = 0;
     g_net = 0;
-    for (unsigned i = 0; i < (gentle ? 2u : background ? 4u : 8u) &&
-         (g_old || (g_seen < g_candidates_n && g_count < g_cold_limit)) &&
-         g_net < (int64_t)want && resource_left() > RECLAIM_RESOURCE_SPARE; i++) {
-        uint64_t got = 0;
+    for (unsigned i = 0; i < rounds && pack_pending() &&
+         g_net < (int64_t)want && resource_ready(); i++) {
+        int64_t got = 0;
+        if (oompass_check(oompass, base + g_net, start_free)) {
+            *adaptive_done = true;
+            break;
+        }
+        uint64_t target = oompass_target(oompass, base, want, start_free);
+        unsigned old = g_old, seen = g_seen, sparse = g_sparse_seen;
         if (expired(deadline) || oom_hurry(background) ||
-            ((i || gap_first) && !batch_gap(gentle ? RECLAIM_BG_GAP_NS : gap_ns, deadline)) ||
-            !batch(&next, want, &got, gentle ? 1500000ull : pause_ns,
-                   false, true, &more, deadline, false)) {
+            ((i || gap_first) && !batch_gap(gap_ns, deadline)) ||
+            !batch(&next, target, &got, pause_ns, false, true, &more, deadline, false)) {
             return false;
         }
+        if (old == g_old && seen == g_seen && sparse == g_sparse_seen) {
+            return false; /* pause setup exhausted its budget */
+        }
+        if (oompass_check(oompass, base + g_net, start_free)) {
+            *adaptive_done = true;
+            break;
+        }
     }
+    g_pack_deferred |= g_sparse_seen < g_sparse_n && !g_batch_plan.budget[O2N_SCHED_GPU];
     return true;
 }
 
@@ -1581,9 +2594,114 @@ void o2n_reclaim_pack_setup(bool early, uint32_t burst_mode)
     g_pack_policy = (O2nPackPolicy){0};
     g_steady_cold = 0;
     if (early) {
-        O2N_INFO("memory_pack_early: below 2048 MiB, 500 ms (100 ms falling below urgent, "
+        O2N_INFO("memory_pack_early: below 2048 MiB, 500 ms (250 ms below 350 MiB, 100 ms falling below urgent, "
                  "2 s on high-headroom refaults)");
     }
+}
+
+/* Start from the same headroom sample under g_busy. A full pass may speed
+   up zero scans independently of the age threshold for compressed pages. */
+static void scan_pressure(uint64_t left, bool falling, bool early)
+{
+    g_zero_pressure = left < g_urgent_below;
+    g_urgent = !early && left < O2N_ZRAM_PRESSURE;
+    g_age_pressure = falling || g_zero_pressure || g_urgent;
+    g_heat_safe = left >= (128ull << 20);
+    g_pack_burst = pack_early_recent(left);
+    g_allow_hint = false;
+}
+
+static bool pack_ready(void)
+{
+    return g_ready && g_o2n_commit.enabled && g_own_on && g_o2n_zram.map;
+}
+
+/* Packing alone scans physical candidates for 4 ms. Only early work yields
+   CPU priority. Graphics requests retain foreground pauses and gaps. */
+static bool pack_only(uint64_t want, uint64_t left, bool falling, bool early, uint64_t deadline)
+{
+    unsigned ready = g_phys_first ? O2N_SCHED_BIT(O2N_SCHED_OWN) : O2N_SCHED_PACK;
+    g_batch_plan = schedule(&g_pack_sched, left, falling, !early,
+                            g_phys_first && left < PACK_HEADROOM, ready);
+    scan_pressure(left, falling, early);
+    if (g_phys_first) {
+        g_urgent = !early;
+        g_pack_burst = false;
+        g_age_pressure |= g_proactive;
+    }
+    if (!early) {
+        g_heat_safe = false;
+        g_pack_burst = o2n_pack_ask_burst(g_pack_mode, g_pack_early, left, g_urgent_below);
+    }
+    scan_begin(0);
+    LowPrio lp;
+    if (early) {
+        low_enter(&lp);
+    }
+    g_scan_until = armGetSystemTick() + armNsToTicks(g_phys_first ? 6000000ull : RECLAIM_OWN_SCAN_NS);
+    own_scan();
+    g_scan_until = 0;
+    if (early) {
+        low_leave(&lp);
+    }
+    return pack_stage(want, early, early, false, RECLAIM_GAP_NS,
+                      false, deadline, NULL, 0, 0, NULL) && !g_pack_deferred;
+}
+
+/* All producers hold g_busy. Keep the largest outstanding shortfall. */
+static void pack_shortfall(uint64_t bytes)
+{
+    if (bytes > __atomic_load_n(&g_pack_ask, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_pack_ask, bytes, __ATOMIC_RELEASE);
+    }
+}
+
+static void finish_reclaim(uint64_t got)
+{
+    if (got) {
+        __atomic_add_fetch(&g_stat.bytes, got, __ATOMIC_RELAXED);
+        o2n_commit_oom_freed(&g_o2n_commit);
+    }
+    g_o2n_reclaim_step = "none";
+    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+    progress();
+}
+
+static void pack_physical(u64 now, uint64_t target, bool velocity, bool proactive, bool oom)
+{
+    static u64 last;
+    uint64_t gap = proactive ? PACK_PREDICT_GAP_NS : PACK_PHYS_GAP_NS;
+    if ((last && armTicksToNs(now - last) < gap) ||
+        o2n_card_pending(g_o2n_zram.card) || o2n_restore_lock_wanted() ||
+        __atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint64_t left = free_bytes(), got = 0;
+    if (left < target) {
+        last = now;
+        g_early_last = now;
+        g_predict_slices += proactive;
+        g_predict_overlap += velocity && !proactive;
+        g_phys_first = true;
+        g_o2n_reclaim_step = "physical pressure packing";
+        uint64_t deadline = armGetSystemTick() + armNsToTicks(PACK_PHYS_SLICE_NS);
+        g_pass_failed = oom;
+        g_proactive = proactive;
+        pack_only(target - left, left, !proactive, proactive, deadline);
+        g_proactive = false;
+        g_pass_failed = false;
+        g_phys_first = false;
+        got = reclaimed_bytes(g_net);
+        if (proactive) {
+            g_predict_net += g_net;
+            g_predict_productive += got != 0;
+        } else if (velocity) {
+            g_predict_overlap_net += g_net;
+        }
+        __atomic_add_fetch(&g_phys_passes, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_phys_bytes, got, __ATOMIC_RELAXED);
+    }
+    finish_reclaim(got);
 }
 
 /* No zero-page givebacks in an early stage. Refresh the candidate list
@@ -1598,8 +2716,7 @@ static void pack_early(uint64_t left, bool falling)
     u64 now = armGetSystemTick();
     u64 elapsed = g_early_last ? armTicksToNs(now - g_early_last) : UINT64_MAX;
     if (!o2n_pack_scan_due(g_pack_early, left, elapsed, falling, g_urgent_below, was_fast) ||
-        !g_ready || !g_o2n_commit.enabled || !g_own_on || !g_o2n_zram.map ||
-        __atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        !pack_ready() || __atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
         return;
     }
     bool throttle = left >= g_urgent_below &&
@@ -1609,34 +2726,11 @@ static void pack_early(uint64_t left, bool falling)
         __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
         return;
     }
-    g_zero_pressure = left < g_urgent_below;
     was_fast = fast;
-    g_age_pressure = falling || g_zero_pressure;
     g_early_last = now;
     g_o2n_reclaim_step = "early packing";
-    g_urgent = false;
-    g_heat_safe = left >= (128ull << 20);
-    g_pack_burst = pack_early_recent(left);
-    g_allow_hint = false;
-    g_nruns = 0;
-    g_run_bytes = 0;
-    g_scan.want = 0;
-    g_scan_pass++;
-    LowPrio lp;
-    low_enter(&lp);
-    g_scan_until = armGetSystemTick() + armNsToTicks(4000000);
-    own_scan();
-    g_scan_until = 0;
-    low_leave(&lp);
-    pack_stage((throttle ? 4ull : 16ull) << 20, true, true, RECLAIM_BG_PAUSE_NS,
-               RECLAIM_BG_GAP_NS, false, 0);
-    if (g_net > 0) {
-        __atomic_add_fetch(&g_stat.bytes, g_net, __ATOMIC_RELAXED);
-        o2n_commit_oom_freed(&g_o2n_commit);
-    }
-    g_o2n_reclaim_step = "none";
-    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
-    progress();
+    pack_only((throttle ? 4ull : 16ull) << 20, left, falling, true, 0);
+    finish_reclaim(reclaimed_bytes(g_net));
 }
 
 static void pack_asked(bool falling)
@@ -1648,28 +2742,15 @@ static void pack_asked(bool falling)
         return;
     }
     uint64_t ask = __atomic_exchange_n(&g_pack_ask, 0, __ATOMIC_ACQ_REL);
-    if (ask && g_ready && g_o2n_commit.enabled && g_own_on && g_o2n_zram.map) {
+    uint64_t got = 0;
+    if (ask && pack_ready()) {
         g_o2n_reclaim_step = "graphics packing";
-        left = free_bytes();
-        g_zero_pressure = left < g_urgent_below;
-        g_age_pressure = falling || g_zero_pressure || left < O2N_ZRAM_PRESSURE;
-        g_urgent = left < O2N_ZRAM_PRESSURE;
-        g_heat_safe = false; /* explicit graphics shortfall */
-        g_pack_burst = o2n_pack_ask_burst(g_pack_mode, g_pack_early, left, g_urgent_below);
-        g_allow_hint = false;
-        g_nruns = 0;
-        g_run_bytes = 0;
-        g_scan.want = 0;
-        g_scan_pass++;
-        g_scan_until = armGetSystemTick() + armNsToTicks(4000000);
-        own_scan();
-        g_scan_until = 0;
-        bool done = pack_stage(ask, false, false, RECLAIM_PAUSE_NS, RECLAIM_GAP_NS, false, 0);
-        uint64_t got = g_net > 0 ? (uint64_t)g_net : 0;
-        __atomic_add_fetch(&g_stat.bytes, got, __ATOMIC_RELAXED);
-        /* All producers hold g_busy. Retry interrupted work, not an exhausted scan. */
-        if (!done && got < ask && ask - got > __atomic_load_n(&g_pack_ask, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&g_pack_ask, ask - got, __ATOMIC_RELEASE);
+        /* The gap used pre-lock headroom. Refresh it after claiming the request. */
+        bool done = pack_only(ask, free_bytes(), falling, false, 0);
+        got = reclaimed_bytes(g_net);
+        /* Retry interrupted work, not an exhausted scan. */
+        if (!done && got < ask) {
+            pack_shortfall(ask - got);
         }
         if (done || got) {
             g_pack_last = now;
@@ -1677,18 +2758,17 @@ static void pack_asked(bool falling)
         g_pack_stages++;
         g_pack_bytes += got;
         g_pack_ns += armTicksToNs(armGetSystemTick() - now);
-        if (got) {
-            o2n_commit_oom_freed(&g_o2n_commit);
-        }
-        g_o2n_reclaim_step = "none";
     }
-    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
-    progress();
+    finish_reclaim(got);
 }
 
 static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadline, bool *busy,
-                     bool service, O2nBurstPlan plan, bool falling, bool proactive)
+                     bool service, O2nBurstPlan plan, bool falling, bool proactive, bool *completed,
+                     O2nOomPass *oompass, uint64_t heap_got)
 {
+    if (completed) {
+        *completed = false;
+    }
     if (!g_ready || !g_skip || !g_skip_words || !g_o2n_commit.enabled || !want || expired(deadline)) {
         return 0;
     }
@@ -1701,10 +2781,26 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
     if (want > RECLAIM_MAX_PASS) {
         want = RECLAIM_MAX_PASS;
     }
-    uint64_t got = 0;
+    static uint64_t last_spare, last_end; /* protected by g_busy */
+    if (oompass) {
+        uint64_t now = armGetSystemTick();
+        oompass->spare = o2n_oompass_spare(last_spare,
+                                          last_end ? armTicksToNs(now - last_end) : UINT64_MAX);
+    }
+    bool adaptive_done = false;
+    int64_t net = 0;
+    uint64_t yields = g_stat.prescan_budget_yields; /* serialized by g_busy */
     g_pass_failed = failed;
     g_proactive = proactive;
     uint64_t available = free_bytes();
+    if (service) {
+        O2nReclaimSched local = {0};
+        g_batch_plan = schedule(&local, available, falling, true, failed, O2N_SCHED_BIT(O2N_SCHED_ZERO));
+    } else {
+        g_batch_plan = g_tick_plan;
+    }
+    int64_t initial = (int64_t)(heap_got < RECLAIM_MAX_PASS ? heap_got : RECLAIM_MAX_PASS);
+    adaptive_done = oompass_check(oompass, initial, available);
     if (!bg_pauses) {
         o2n_nvn_kept_flush_ask();
         __atomic_add_fetch(&g_stat.urgent_passes, 1, __ATOMIC_RELAXED);
@@ -1713,23 +2809,31 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
         }
     }
     g_o2n_reclaim_step = "prescan";
-    g_zero_pressure = !bg_pauses || failed || service || available < (128ull << 20) ||
-                      available < g_urgent_below;
-    g_urgent = available < O2N_ZRAM_PRESSURE;
-    g_age_pressure = falling || available < g_urgent_below || g_urgent;
-    g_heat_safe = !failed && !service && available >= (128ull << 20);
-    g_pack_burst = plan == O2N_BURST_FULL || pack_early_recent(available);
+    scan_pressure(available, falling, false);
+    bool constrained = failed || service || !g_heat_safe;
+    g_zero_pressure = g_zero_pressure || !bg_pauses || constrained;
+    g_heat_safe = !constrained;
+    g_pack_burst = g_pack_burst || plan == O2N_BURST_FULL;
     bool band = plan == O2N_BURST_BAND;
     bool band_hurry = band && o2n_pack_band_hurry(available);
     g_allow_hint = !failed && available >= (96ull << 20);
-    bool low_prescan = (bg_pauses && !band_hurry) ||
+    bool background = bg_pauses && !band_hurry;
+    bool regular = background && !failed && !service;
+    /* A high configured urgent watermark still controls the batches.
+       Bound both rotating prescans in steady auto mode. */
+    bool watch = g_pack_mode == O2N_PACK_BURST_AUTO && plan == O2N_BURST_NO &&
+                 o2n_reclaim_watch_scan(g_batch_plan.tier, available, RECLAIM_URGENT,
+                                        failed || service || falling || proactive ||
+                                        proactive_interrupted());
+    bool low_prescan = background || watch ||
                        (plan != O2N_BURST_FULL && !band_hurry && g_last_cpu_got < RECLAIM_NOW_WORTH);
+    uint64_t scan_want = deadline ? want : want + want / 4;
     bool truncated = false;
     if (deadline) {
         /* Leave time for the give-back batches within the service deadline. */
         uint64_t end = armGetSystemTick() + 19200 * 6;
         g_scan_until = end < deadline ? end : deadline;
-        prescan(want);
+        prescan(scan_want);
         truncated = expired(g_scan_until);
         g_scan_until = 0;
     } else if (!service && g_o2n_zram.card && available < (96ull << 20)) {
@@ -1741,19 +2845,18 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
             low_enter(&lp);
         }
         g_scan_until = armGetSystemTick() + armNsToTicks(8000000);
-        prescan_split(want + want / 4, 4000000);
+        prescan_split(scan_want, RECLAIM_OWN_SCAN_NS);
         /* No service deadline here. Keep the failed-map fallback available. */
         g_scan_until = 0;
         if (band && !band_hurry) {
             low_leave(&lp);
         }
     } else if (low_prescan) {
-        prescan_low(want + want / 4, bg_pauses && !band_hurry && !failed && !service);
+        prescan_low(scan_want, regular || watch);
     } else {
-        prescan(want + want / 4);
+        prescan(scan_want);
     }
     g_o2n_reclaim_step = "reclaim batches";
-    bool background = bg_pauses && !band_hurry;
     bool light = background && available >= O2N_RPACE_LIGHT;
     uint64_t pause_ns = light ? 1500000ull : background ? RECLAIM_BG_PAUSE_NS : RECLAIM_PAUSE_NS;
     pause_ns = o2n_reclaim_pause_budget(pause_ns, background, failed, service);
@@ -1767,66 +2870,120 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
         deadline = armGetSystemTick() + armNsToTicks(slice);
         pause_ns = RECLAIM_BG_PAUSE_NS;
     }
+    uint64_t regular_ns = deadline ? 0 : o2n_reclaim_regular_ns(paced, available);
+    uint64_t zero_until = 0;
+    if (regular_ns) {
+        uint64_t start = armGetSystemTick();
+        deadline = start + armNsToTicks(regular_ns);
+        zero_until = start + armNsToTicks(regular_ns / 2);
+    }
     uint32_t next = 0;
     bool stopped = false;
     int more = 0;
-    while (!expired(deadline) && next < g_nruns && got < want && resource_left() > RECLAIM_RESOURCE_SPARE) {
+    while (!adaptive_done && !expired(deadline) && next < g_nruns && net < (int64_t)want &&
+           resource_ready() && o2n_reclaim_sched_take(&g_batch_plan, O2N_SCHED_ZERO)) {
+        if (oompass_check(oompass, initial + net, available)) {
+            adaptive_done = true;
+            break;
+        }
+        uint64_t target = oompass_target(oompass, initial, want, available);
         if (oom_hurry(bg_pauses || paced) ||
-            !batch(&next, want, &got, pause_ns, false, false, &more, deadline,
-                   paced || (background && !failed && !service))) {
+            !batch(&next, target, &net, pause_ns, false, false, &more, deadline,
+                   paced || regular)) {
             stopped = true;
             break;
         }
-        if ((!deadline || (next < g_nruns && got < want)) && !batch_gap(gap_ns, deadline)) {
-            stopped = true;
+        if (oompass_check(oompass, initial + net, available)) {
+            adaptive_done = true;
             break;
+        }
+        /* pack_stage supplies its own first gap. Sleep here only if there
+           is another zero batch, leaving the next cursor for a later pass. */
+        if (next < g_nruns && net < (int64_t)want) {
+            if (zero_until && armGetSystemTick() + armNsToTicks(gap_ns + pause_ns) >= zero_until) {
+                break;
+            }
+            if (!batch_gap(gap_ns, deadline)) {
+                stopped = true;
+                break;
+            }
         }
     }
-    g_last_cpu_got = got;
-    if (!service && !stopped && got < want && g_own_on && g_o2n_zram.map) {
+    if (net < (int64_t)want && g_first_own_run < g_nruns && next < g_nruns) {
+        /* A stopped, expired or resource-limited pass may still have queued
+           own runs. Revalidate them starting at the first untested address. */
+        uint32_t first = next > g_first_own_run ? next : g_first_own_run;
+        g_own_cursor = g_runs[first].addr;
+    }
+    g_last_cpu_got = (uint64_t)net; /* zero runs only, no slab costs yet */
+    bool pending_pack = false;
+    if (!adaptive_done && !service && !stopped && net < (int64_t)want && g_own_on && g_o2n_zram.map) {
         bool gentle = band ? !band_hurry :
                       plan != O2N_BURST_FULL && !failed && free_bytes() >= (96ull << 20);
-        stopped = !pack_stage(want - got, bg_pauses || paced, gentle, pause_ns, gap_ns, next != 0, deadline);
-        got = g_net < -(int64_t)got ? 0 : (uint64_t)((int64_t)got + g_net);
+        bool loading = plan == O2N_BURST_FULL || band_hurry;
+        stopped = !pack_stage(want - (uint64_t)net, bg_pauses || paced, gentle, loading, gap_ns,
+                              next != 0, deadline, oompass, initial + net, available, &adaptive_done);
+        net += g_net;
+        pending_pack = !g_o2n_zram.disabled && (g_pack_deferred || pack_pending());
     }
-    /* After a failed allocation, top up an uninterrupted zero-page scan.
-       kept_batch still protects finalized data with observed pool reuse. */
+    /* Before a failed allocation, give finalized data one bounded turn.
+       Failed maps retain the existing multi-batch zero-page fallback. */
     uint64_t kept_want = want < RECLAIM_NOW_WORTH ? want : RECLAIM_NOW_WORTH;
-    if (!truncated && !expired(deadline) &&
-        o2n_reclaim_kept_needed(failed, stopped, got, kept_want) && g_own_on &&
+    if (!adaptive_done && !truncated && !expired(deadline) &&
+        o2n_reclaim_kept_needed(failed || (!service && tight_kept(available)), stopped,
+                                reclaimed_bytes(net), kept_want) &&
+        g_own_on &&
         __atomic_load_n(&g_o2n_gb_keep.n, __ATOMIC_RELAXED)) {
         uint32_t knext = 0, locked = 0;
         more = 1;
-        while (more && got < kept_want && resource_left() > RECLAIM_RESOURCE_SPARE) {
-            if (!batch(&knext, kept_want, &got, pause_ns, true, false, &more, deadline, false)) {
+        for (unsigned rounds = 0; more && !expired(deadline) && net < (int64_t)kept_want &&
+             resource_ready() && rounds < 64; rounds++) {
+            if (oompass_check(oompass, initial + net, available)) {
+                adaptive_done = true;
                 break;
             }
-            if (more == 2 && ++locked > 8) {
+            uint64_t target = oompass_target(oompass, initial, kept_want, available);
+            if (!batch(&knext, target, &net, pause_ns, true, false, &more, deadline, false)) {
+                stopped = true;
                 break;
             }
-            if (more && got < kept_want && !batch_gap(gap_ns, deadline)) {
+            if (oompass_check(oompass, initial + net, available)) {
+                adaptive_done = true;
+                break;
+            }
+            if (!failed || (more == 2 && ++locked > 8)) {
+                break;
+            }
+            if (more && net < (int64_t)kept_want && !batch_gap(gap_ns, deadline)) {
+                stopped = true;
                 break;
             }
         }
     }
+    if (completed) {
+        *completed = pass_complete(stopped || adaptive_done, truncated || yields != g_stat.prescan_budget_yields,
+                                   expired(deadline), next < g_nruns || g_own_unlisted || pending_pack,
+                                   more != 0);
+    }
+    if (oompass) {
+        last_spare = oompass->spare;
+        last_end = armGetSystemTick();
+        O2N_INFO("memory reclaim: oom adaptive=%s spare=%lu KiB net=%ld KiB baseline=%ld KiB waits=%lu",
+                 adaptive_done ? "spare" : "limit", (unsigned long)(oompass->spare >> 10),
+                 (long)((initial + net) / 1024), (long)(oompass->got / 1024),
+                 (unsigned long)oompass->waits);
+    }
+    uint64_t got = reclaimed_bytes(net);
     if (service && got < want && g_own_on && g_o2n_zram.map) {
-        if (want - got > __atomic_load_n(&g_pack_ask, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&g_pack_ask, want - got, __ATOMIC_RELEASE);
-        }
+        pack_shortfall(want - got);
         __atomic_add_fetch(&g_pack_asks, 1, __ATOMIC_RELAXED);
         o2n_mem_request(O2N_WAIT_GPU);
     }
     __atomic_add_fetch(&g_stat.passes, 1, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_stat.bytes, got, __ATOMIC_RELAXED);
     g_stat.last_bytes = got;
     g_proactive = false;
     g_pass_failed = false;
-    if (got) {
-        o2n_commit_oom_freed(&g_o2n_commit);
-    }
-    g_o2n_reclaim_step = "none";
-    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
-    progress();
+    finish_reclaim(got);
     return got;
 }
 
@@ -1879,7 +3036,13 @@ static uint64_t reserve_tick(bool oom, uint64_t left, uint32_t frame)
         return left;
     }
     if (o2n_reserve_urgent(oom, left)) {
-        return o2n_reclaim_release_reserve(0) ? free_bytes() : left;
+        if (o2n_reclaim_release_reserve(0)) {
+            O2nLedgerQuery refreshed = memory_query(false);
+            if (refreshed.valid) {
+                return refreshed.free_bytes;
+            }
+        }
+        return left;
     }
     if (__atomic_exchange_n(&g_reserve_busy, 1, __ATOMIC_ACQUIRE)) {
         return left;
@@ -1891,7 +3054,8 @@ static uint64_t reserve_tick(bool oom, uint64_t left, uint32_t frame)
         tried = now;
         if (!o2n_commit_svc_map(g_reserve_base + g_reserve.held, n)) {
             o2n_reserve_publish(&g_reserve, g_reserve.target, now);
-            left = free_bytes();
+            O2nLedgerQuery refreshed = memory_query(false);
+            left = refreshed.valid ? refreshed.free_bytes : left - n;
         }
     }
     __atomic_store_n(&g_reserve_busy, 0, __ATOMIC_RELEASE);
@@ -1908,11 +3072,11 @@ uint64_t o2n_reclaim_emergency(uint64_t want, uint64_t deadline, bool *busy)
         got += o2n_zram_trim_for_map(&g_o2n_zram, free_bytes(), want - got);
         o2n_phys_released();
     }
-    if (got < want && left + got < (64ull << 20)) {
+    if (got < want && left < (64ull << 20) && left + got < (64ull << 20)) {
         got += compact(left + got, deadline);
     }
     if (got < want) {
-        got += pass(want - got, false, true, deadline, busy, true, O2N_BURST_NO, false, false);
+        got += pass(want - got, false, true, deadline, busy, true, O2N_BURST_NO, false, false, NULL, NULL, 0);
     }
     return got;
 }
@@ -1929,6 +3093,11 @@ uint64_t o2n_reclaim_burst_gpu_backing(uint64_t needed_bytes, uint64_t burst_hin
     if ((!needed_bytes && !burst_hint_bytes) || !g_ready || !g_o2n_commit.enabled ||
         (deadline && deadline <= start)) {
         return 0;
+    }
+    /* The supervisor can pack verified physical pages while this thread
+       handles the bounded synchronous retry. Keep the retry budget intact. */
+    if (g_pack_early && pack_ready()) {
+        pool_hint(burst_hint_bytes > needed_bytes ? burst_hint_bytes : needed_bytes);
     }
     if (__atomic_exchange_n(&g_burst_busy, 1, __ATOMIC_ACQUIRE)) {
         *busy = true;
@@ -1963,7 +3132,7 @@ static struct {
     uint64_t below;
     uint32_t mib;
     O2nCardLayout layout;
-    bool warm;
+    bool warm, heap;
     bool open, failed, audit;
 } g_card;
 
@@ -1993,12 +3162,27 @@ static void card_wait(uint32_t *seq, uint32_t value, s64 timeout)
 
 static bool card_owner(void)
 {
-    uint64_t none = 0;
-    return __atomic_compare_exchange_n(&g_o2n_phys_owner, &none, UINT64_MAX, false,
-                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    return o2n_gb_try_reclaim(&g_o2n_phys_owner);
 }
 
 #include "card_writer.inc"
+
+static bool card_raw_ready(void)
+{
+    return g_reader_live && g_writer_live &&
+           !__atomic_load_n(&g_writer_busy, __ATOMIC_ACQUIRE) &&
+           o2n_zram_raw_flush_due(g_o2n_zram.card);
+}
+
+static void card_flush_raw(void)
+{
+    if (card_raw_ready()) {
+        /* Skip heap spill here. card_tick tries the owner, picks raw
+           copies first and signals the writer after releasing the owner. */
+        const O2nReclaimPlan raw = {0};
+        (void)card_tick(g_pass_failed, free_bytes(), true, false, &raw);
+    }
+}
 
 static bool card_take_owner(const bool *stop)
 {
@@ -2006,23 +3190,13 @@ static bool card_take_owner(const bool *stop)
         if (card_owner()) {
             return true;
         }
-        __atomic_add_fetch(&g_card_owner_waiters, 1, __ATOMIC_ACQ_REL);
-        uint32_t seq = __atomic_load_n(&g_card_owner_seq, __ATOMIC_ACQUIRE);
-        bool acquired = card_owner();
-        if (!acquired) {
-            /* The exception assembly can release the owner without signaling. */
-            card_wait(&g_card_owner_seq, seq, CARD_OWNER_NS);
-        }
-        __atomic_sub_fetch(&g_card_owner_waiters, 1, __ATOMIC_RELEASE);
-        if (acquired) {
-            return true;
-        }
+        o2n_phys_wait((uint64_t)(uintptr_t)armGetTls(), CARD_OWNER_NS);
     }
     return false;
 }
 
 void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below, uint32_t piece_kib,
-                           uint32_t layout, bool warm)
+                           uint32_t layout, bool warm, bool heap)
 {
     g_card_piece = piece_kib <= O2N_CARDQ_PIECE_MAX_KIB ? piece_kib << 10 : 0;
     g_card.sd = fsdevGetDeviceFileSystem("sdmc");
@@ -2030,6 +3204,7 @@ void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below, uint3
     g_card.below = (uint64_t)below << 20;
     g_card.layout = layout == O2N_CARD_LAYOUT_SCATTER ? O2N_CARD_LAYOUT_SCATTER : O2N_CARD_LAYOUT_LOG;
     g_card.warm = warm;
+    g_card.heap = heap;
     if (!g_card.sd || !dir || strncmp(dir, "sdmc:/", 6) ||
         (unsigned)snprintf(g_card.path, sizeof(g_card.path), "%s/zram-swap.bin", dir + 5)
             >= sizeof(g_card.path)) {
@@ -2123,7 +3298,8 @@ static Result card_start_worker(Thread *thread, void (*entry)(void *), int prior
 
 uint64_t o2n_reclaim_card_space(uint64_t count)
 {
-    return g_card.sd && g_card.mib && g_card.mib <= 1024 ? o2n_zram_card_bytes(count) : 0;
+    return g_card.sd && g_card.mib && g_card.mib <= 1024
+               ? o2n_zram_card_storage_bytes(count, g_card.layout) : 0;
 }
 
 void o2n_reclaim_card_start(void)
@@ -2154,8 +3330,11 @@ void o2n_reclaim_card_start(void)
             if (R_SUCCEEDED(rc)) {
                 O2nZramCard *c = (O2nZramCard *)(uintptr_t)addr;
                 memset(c, 0, bytes);
-                o2n_zram_card_init_layout(z, c, (O2nCardLink *)(c + 1), g_card.mib, g_card.layout);
+                O2nCardLink *links = g_card.layout == O2N_CARD_LAYOUT_LOG
+                                         ? ((O2nZramCardStorage *)c)->links : (O2nCardLink *)(c + 1);
+                o2n_zram_card_init_layout(z, c, links, g_card.mib, g_card.layout);
                 c->warm_off = !g_card.warm;
+                c->heap_enabled = g_card.heap && c->log.nslots;
                 c->read_clock = armGetSystemTick;
                 c->signal = card_signal;
                 g_card.audit = z->audit != NULL;
@@ -2214,6 +3393,7 @@ static void card_reader(void *arg)
         return;
     }
     O2nCardAhead tracker = {0};
+    bool heap_turn = false;
     uint32_t ahead = 0;
     while (!__atomic_load_n(&g_reader_stop, __ATOMIC_ACQUIRE)) {
         uint32_t seq = __atomic_load_n(&c->work_seq, __ATOMIC_ACQUIRE);
@@ -2227,7 +3407,8 @@ static void card_reader(void *arg)
             return;
         }
         O2nCardRead r;
-        bool run = o2n_card_read_begin(z, &r, ahead);
+        bool run = o2n_card_read_next(z, &r, ahead, &heap_turn);
+        bool heap = run && !r.id;
         ahead = 0;
         o2n_phys_released();
         if (!run) {
@@ -2248,14 +3429,20 @@ static void card_reader(void *arg)
         if (!card_take_owner(&g_reader_stop)) {
             return;
         }
-        bool completed = o2n_card_read_finish(z, &r, ok);
-        if (completed && r.demand && ok) {
-            ahead = o2n_card_ahead_next(&tracker, r.id, z->count, o2n_card_pending(c),
-                                        free_bytes());
+        bool completed = !heap && o2n_card_read_finish(z, &r, ok);
+        if (heap) {
+            o2n_heap_card_read_done(c, r.slot + 1, ok);
         }
         o2n_phys_released();
+        if (r.demand && r.queued_at && (heap || completed)) {
+            o2n_read_latency_add(&g_read_latency[heap], armTicksToNs(armGetSystemTick() - r.queued_at));
+        }
         if (completed) {
             o2n_card_result(c);
+            if (r.demand && ok) {
+                ahead = o2n_card_ahead_next(&tracker, r.id, z->count, o2n_card_pending(c),
+                                            free_bytes());
+            }
         }
         __atomic_store_n(&g_read_publish_ns, armTicksToNs(armGetSystemTick() - finished),
                          __ATOMIC_RELEASE);
@@ -2266,40 +3453,39 @@ static void card_reader(void *arg)
 #define RECLAIM_OOM_EMPTY_GAP_NS 100000000ull
 #define RECLAIM_OOM_GAP_NS 20000000ull
 #define PACK_HURRY (96ull << 20)
-#define PACK_BURST_BELOW (256ull << 20)
 #define PACK_BURST_TO (384ull << 20)
-#define PACK_FALL_SAMPLES 20u
-#define PACK_FALL_SAMPLE_NS 100000000ull
-#define PACK_FALL_DROP (128ull << 20)
 
 static u64 g_oom_pass_at;
 static uint64_t g_oom_pass_got;
 static uint64_t g_heap_only_passes, g_restore_short_polls, g_heap_pressure_bytes;
 static u64 g_pack_oom_at;
-static struct {
-    u64 at;
-    uint64_t left;
-} g_pack_free[PACK_FALL_SAMPLES];
-static unsigned g_pack_free_next;
+static PackFree g_pack_free;
 
-static bool pack_falling(u64 now, uint64_t left)
+static O2nBurstPlan pack_plan(uint64_t left, bool oom, bool press, bool recent)
 {
-    bool fall = false;
-    for (unsigned i = 0; i < PACK_FALL_SAMPLES; i++) {
-        if (g_pack_free[i].at &&
-            armTicksToNs(now - g_pack_free[i].at) <= PACK_FALL_SAMPLES * PACK_FALL_SAMPLE_NS &&
-            g_pack_free[i].left > left && g_pack_free[i].left - left >= PACK_FALL_DROP) {
-            fall = true;
-            break;
-        }
+    if (left >= PACK_BURST_BELOW) {
+        return O2N_BURST_NO;
     }
-    unsigned last = (g_pack_free_next + PACK_FALL_SAMPLES - 1) % PACK_FALL_SAMPLES;
-    if (!g_pack_free[last].at || armTicksToNs(now - g_pack_free[last].at) >= PACK_FALL_SAMPLE_NS) {
-        g_pack_free[g_pack_free_next].at = now;
-        g_pack_free[g_pack_free_next].left = left;
-        g_pack_free_next = (g_pack_free_next + 1) % PACK_FALL_SAMPLES;
+    return o2n_pack_burst_plan(g_pack_mode, &g_pack_policy, oom, press, left < PACK_HURRY, recent);
+}
+
+static uint64_t reclaim_target(uint64_t left, bool oom, O2nBurstPlan plan, bool proactive,
+                               uint64_t physical_target)
+{
+    if (!oom && physical_target) {
+        return left < physical_target ? physical_target - left : 0;
     }
-    return fall;
+    if (proactive) {
+        return 32ull << 20;
+    }
+    uint64_t deficit = left < RECLAIM_BELOW ? RECLAIM_BELOW - left : 0;
+    if (oom) {
+        return deficit + RECLAIM_OOM_WANT;
+    }
+    if (plan == O2N_BURST_BAND || plan == O2N_BURST_FULL) {
+        return (plan == O2N_BURST_BAND ? O2N_PACK_BAND_TO : PACK_BURST_TO) - left;
+    }
+    return g_pressure && left < PACK_HURRY ? PACK_HURRY - left : deficit + (64ull << 20);
 }
 
 static void pack_policy_tick(u64 now, uint64_t left, bool oom, bool fall, bool recent)
@@ -2326,9 +3512,7 @@ static void pack_policy_tick(u64 now, uint64_t left, bool oom, bool fall, bool r
         g_steady_cold = o2n_pack_calm_cold(g_pack_mode, &g_pack_policy, 0);
         static const char *const modes[] = {"off", "on", "urgent", "auto"};
         static const char *const plans[] = {"none", "full", "band", "held", "urgent-only"};
-        O2nBurstPlan plan = left < PACK_BURST_BELOW ?
-                           o2n_pack_burst_plan(g_pack_mode, &g_pack_policy, oom, fall,
-                                               left < PACK_HURRY, recent) : O2N_BURST_NO;
+        O2nBurstPlan plan = pack_plan(left, oom, fall, recent);
         O2N_INFO("memory packing policy: %s %s, plan=%s, packs=%lu young=%lu churn=%u%%, "
                  "SD reads=%lu ms (%u%%), cold floor=%u s",
                  modes[g_pack_mode], g_pack_policy.thrash ? "thrash" : "calm", plans[plan],
@@ -2360,7 +3544,11 @@ void o2n_reclaim_tick(void)
             g_heap_most = (uint64_t)mi.arena;
         }
     }
-    uint64_t left = free_bytes();
+    O2nLedgerQuery sample = memory_query(false);
+    if (!sample.valid) {
+        return;
+    }
+    uint64_t left = sample.free_bytes;
     uint32_t frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
     if (left < g_low_win) {
         g_low_win = left;
@@ -2372,11 +3560,12 @@ void o2n_reclaim_tick(void)
     }
     /* The normal 512 MiB background mark stays in force. Below 64 MiB
        accelerate even low-yield passes until we have recovered to 96 MiB. */
-    if (left < (64ull << 20)) {
+    if (left < O2N_SCHED_CRITICAL) {
         g_pressure = true;
     } else if (left >= (96ull << 20)) {
         g_pressure = false;
     }
+    O2nOomPass adaptive = {.waits = __atomic_load_n(&g_o2n_commit.oom_waits, __ATOMIC_ACQUIRE)};
     uint32_t requests = o2n_wait_take(&g_o2n_commit.oom_want);
     bool oom = (requests & O2N_WAIT_PRESSURE) != 0;
     if (oom) {
@@ -2384,16 +3573,82 @@ void o2n_reclaim_tick(void)
     }
     bool recent = g_pack_oom_at &&
                   armTicksToNs(t - g_pack_oom_at) < O2N_PACK_OOM_RECENT_S * 1000000000ull;
-    bool fall = pack_falling(t, left);
-    pack_policy_tick(t, left, oom, fall, recent);
+    bool fall = pack_falling(&g_pack_free, t / 19200, left, g_urgent_below);
     uint64_t card_fast_below = g_pack_mode == O2N_PACK_BURST_AUTO ? PACK_HURRY :
                                (g_pack_early ? 384ull : 128ull) << 20;
     bool fast = o2n_pack_card_fast(g_pack_mode, fall, left < card_fast_below, recent);
     uint64_t map_hint = __atomic_load_n(&g_pool_hint, __ATOMIC_ACQUIRE);
+    uint64_t forecast_hint = t < g_pool_until && g_pool_margin > map_hint ? g_pool_margin : map_hint;
+    uint64_t physical_target = g_pack_early && pack_ready() && !g_o2n_zram.disabled
+                                   ? physical_pack_target(left, fall, forecast_hint,
+                                                          (requests & O2N_WAIT_GPU) != 0,
+                                                          g_urgent_below) : 0;
+    /* Prediction alone buys a bounded non-pool slice. Do not promote
+       heap discovery or relax refault protection on a velocity hint. */
+    bool velocity_hint = g_pack_free.predict && g_pack_early && pack_ready() &&
+                         !g_o2n_zram.disabled && !oom && !requests && !g_pressure;
+    bool predict = velocity_hint && !physical_target;
+    pack_policy_tick(t, left, oom, fall || physical_target, recent);
+    o2n_pressure_sample(&g_pressure_sample, t, left, map_hint, fall, oom);
     bool map_pressure = map_hint && !o2n_gb_phys_fits(left, map_hint);
-    bool demand = card_tick(oom, left, fast || map_pressure, map_pressure);
+    if (g_o2n_zram.card) {
+        heap_map_request(&g_o2n_zram.card->heap, left, requests);
+    }
+    unsigned ready = O2N_SCHED_BIT(O2N_SCHED_ZERO);
+    if (g_own_on && g_o2n_zram.map) {
+        ready |= O2N_SCHED_PACK;
+    }
+    if (o2n_lzram_requested() || o2n_lzram_sweep_pending()) {
+        ready |= O2N_SCHED_BIT(O2N_SCHED_LAZY);
+    }
+    if (g_o2n_zram.card) {
+        ready |= O2N_SCHED_BIT(g_o2n_zram.card->heap.restore_rescue ?
+                               O2N_SCHED_RESCUE : O2N_SCHED_SPILL);
+    }
+    /* Preview the tick without aging domains on polls that never reach
+       a pass. Only a dispatched pass advances the fairness counters. */
+    O2nReclaimSched next_sched = g_tick_sched;
+    g_tick_plan = schedule(&next_sched, left, fall, g_pressure || map_pressure || physical_target,
+                           oom, ready);
+    __atomic_store_n(&g_live_tier, g_tick_plan.tier, __ATOMIC_RELEASE);
+    bool demand = card_tick(oom, left, fast || map_pressure || physical_target,
+                            map_pressure, &g_tick_plan);
+    if (!__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        refault_poll(!demand && !oom && !o2n_restore_lock_wanted());
+        __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+    }
     if (o2n_wait_yield_to_card(requests, demand)) {
         return;
+    }
+    /* Do not queue behind faults or card reads. Recheck headroom while
+       owning the physical mappings, then release after at most one map. */
+    static u64 last_prime;
+    if (!demand && g_ready && g_own_on && g_pack_early && g_o2n_zram.map && !oom &&
+        (!last_prime || armTicksToNs(t - last_prime) >= (velocity_hint ? PACK_PHYS_GAP_NS : 100000000ull)) &&
+        !requests && (!map_hint || velocity_hint) && !recent && !g_pressure &&
+        (!physical_target || velocity_hint) && left >= PACK_HEADROOM &&
+        !__atomic_load_n(&g_writer_busy, __ATOMIC_ACQUIRE) &&
+        !o2n_restore_lock_wanted() && card_owner()) {
+        last_prime = t;
+        O2nLedgerQuery before = memory_query(false);
+        if (before.valid && o2n_zram_prime_mode(&g_o2n_zram, before.free_bytes, velocity_hint)) {
+            g_predict_primes += velocity_hint;
+            if (velocity_hint) {
+                g_predict_net -= O2N_ZRAM_SLAB;
+            }
+            O2nLedgerQuery after = memory_query(false);
+            left = after.valid ? after.free_bytes : before.free_bytes - O2N_ZRAM_SLAB;
+        }
+        o2n_phys_released();
+    }
+    /* Give verified direct mappings a bounded turn before the heap scans.
+       A demand read or a restore waiter may still take the next turn. */
+    if ((physical_target || predict) && !demand) {
+        pack_physical(t, predict ? left + PACK_HEADROOM : physical_target, velocity_hint, predict, oom);
+        O2nLedgerQuery refreshed = memory_query(false);
+        if (refreshed.valid) {
+            left = refreshed.free_bytes;
+        }
     }
     if (oom && o2n_commit_oom_wake() && !o2n_reclaim_oom_ready()) {
         if (o2n_pack_ask_ready(__atomic_load_n(&g_pack_ask, __ATOMIC_ACQUIRE), demand)) {
@@ -2408,26 +3663,10 @@ void o2n_reclaim_tick(void)
         return;
     }
     left = reserve_tick(oom, left, frame);
-    /* Do not queue behind faults or card reads. Recheck headroom while
-       owning the physical mappings, then release after at most one map. */
-    static u64 last_prime;
-    if (g_ready && g_own_on && g_pack_early && g_o2n_zram.map && !oom && !demand &&
-        (!last_prime || armTicksToNs(t - last_prime) >= 100000000ull) &&
-        !requests && !map_hint && !recent && !g_pressure && left >= (64ull << 20) &&
-        !o2n_restore_lock_wanted() && card_owner()) {
-        last_prime = t;
-        if (o2n_zram_prime(&g_o2n_zram, free_bytes())) {
-            left = free_bytes();
-        }
-        o2n_phys_released();
-    }
     uint64_t compact_got = left < (160ull << 20) ? compact(left, 0) : 0;
     left += compact_got;
-    O2nBurstPlan plan = o2n_pack_burst_plan(g_pack_mode, &g_pack_policy, oom, fall,
-                                           left < PACK_HURRY, recent);
-    if (!g_own_on || !g_o2n_zram.map || left >= PACK_BURST_BELOW) {
-        plan = O2N_BURST_NO;
-    }
+    O2nBurstPlan plan = g_own_on && g_o2n_zram.map
+                            ? pack_plan(left, oom, fall || physical_target, recent) : O2N_BURST_NO;
     bool burst = plan == O2N_BURST_FULL || plan == O2N_BURST_BAND;
     /* Keep a pending large hint until a pass is actually due. A sustained
        fall must not starve the normal early packer between passes. */
@@ -2440,25 +3679,38 @@ void o2n_reclaim_tick(void)
     if (o2n_pack_ask_ready(__atomic_load_n(&g_pack_ask, __ATOMIC_ACQUIRE), demand)) {
         ahead = false;
         pack_asked(fall);
-        left = free_bytes();
+        O2nLedgerQuery refreshed = memory_query(false);
+        if (refreshed.valid) {
+            left = refreshed.free_bytes;
+        }
         if (left >= PACK_BURST_BELOW || (plan == O2N_BURST_BAND && left >= O2N_PACK_BAND_TO)) {
             plan = O2N_BURST_NO;
             burst = false;
         }
-    } else if (!oom && !burst && !ahead && g_pack_early && left >= RECLAIM_URGENT) {
+    } else if (!oom && !burst && !ahead && !physical_target && g_pack_early && left >= RECLAIM_URGENT) {
         pack_early(left, fall);
     }
     uint64_t heap_got = 0;
-    if (g_ready && o2n_lzram_requested() &&
-        __atomic_load_n(&g_o2n_commit.limit, __ATOMIC_ACQUIRE) &&
+    static u64 last_heap;
+    bool enabled = g_pack_early && g_pack_mode == O2N_PACK_BURST_AUTO;
+    bool busy = demand || requests || o2n_restore_lock_wanted();
+    bool watch = enabled && plan == O2N_BURST_NO &&
+                 o2n_reclaim_watch_scan(g_tick_plan.tier, left, RECLAIM_URGENT,
+                                        busy || ahead || recent || map_hint ||
+                                        __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE));
+    bool heap_due = o2n_reclaim_heap_due(watch, last_heap ? armTicksToNs(t - last_heap) : UINT64_MAX);
+    if (g_ready && (o2n_lzram_sweep_pending() || (heap_due && o2n_lzram_requested() &&
+        __atomic_load_n(&g_o2n_commit.limit, __ATOMIC_ACQUIRE))) &&
         !__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        if (heap_due) {
+            last_heap = t;
+        }
         g_pass_failed = oom;
-        bool enabled = g_pack_early && g_pack_mode == O2N_PACK_BURST_AUTO;
-        bool busy = demand || requests || o2n_restore_lock_wanted();
         bool runway = o2n_heap_runway(enabled, g_urgent_below, left, busy || g_pressure);
         bool topup = o2n_heap_topup(enabled, g_pressure, busy, left);
         bool early = plan == O2N_BURST_FULL || o2n_pack_burst(g_pack_early, left, g_urgent_below);
-        heap_got = o2n_lzram_tick(left, oom, early, runway, topup);
+        heap_got = o2n_lzram_tick(left, oom, early, runway, topup,
+                                  heap_due ? g_tick_plan.budget[O2N_SCHED_LAZY] : 0);
         g_pass_failed = false;
         __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
     }
@@ -2492,28 +3744,25 @@ void o2n_reclaim_tick(void)
     if ((forecast || ahead) && every > RECLAIM_NOW_EVERY_NS) {
         every = RECLAIM_NOW_EVERY_NS;
     }
-    if (fall && left < g_urgent_below && g_own_on && g_o2n_zram.map) {
+    if (g_tick_plan.tier >= O2N_SCHED_URGENT && fall && g_own_on && g_o2n_zram.map) {
         every = 100000000ull;
     }
     if (g_pressure) {
         every = (left < (40ull << 20) ? 50ull : 100ull) * 1000000;
     }
-    if (!oom && g_last_pass && armTicksToNs(now - g_last_pass) < every) {
+    if (!o2n_reclaim_sched_due(g_tick_plan.tier, g_last_pass != 0,
+                               armTicksToNs(now - g_last_pass), every)) {
         return;
     }
     g_last_pass = now;
+    g_tick_sched = next_sched;
+    g_last_plan = g_tick_plan;
     if (oom) {
         g_stat.oom_passes++;
     }
-    uint64_t want = left < RECLAIM_BELOW ? RECLAIM_BELOW - left : 0;
-    want += oom ? RECLAIM_OOM_WANT : (64ull << 20);
-    if (g_pressure && !oom && left < PACK_HURRY) {
-        want = (96ull << 20) - left;
-    }
-    if (burst && !oom) {
-        want = (plan == O2N_BURST_BAND ? O2N_PACK_BAND_TO : PACK_BURST_TO) - left;
-    }
-    uint64_t passes0 = __atomic_load_n(&g_stat.passes, __ATOMIC_RELAXED);
+    bool proactive = ahead && !burst && left >= RECLAIM_URGENT;
+    uint64_t want = reclaim_target(left, oom, plan, proactive, physical_target);
+    bool ran = false;
     uint64_t refused0 = __atomic_load_n(&g_stat.refused, __ATOMIC_RELAXED);
     uint32_t rc0 = __atomic_exchange_n(&g_stat.last_rc, 0, __ATOMIC_RELAXED);
     /* Ring the graphics service before any batch pauses the game threads.
@@ -2523,13 +3772,14 @@ void o2n_reclaim_tick(void)
     if (oom || forecast || left < RECLAIM_URGENT) {
         ticket = o2n_nvn_range_reclaim_request(oom, &gpu_before);
     }
-    bool proactive = ahead && !burst && left >= RECLAIM_URGENT;
-    if (proactive) {
-        want = 32ull << 20;
-    }
-    bool background = !oom && (proactive || plan == O2N_BURST_BAND ||
-                               (!burst && left >= g_urgent_below));
-    uint64_t cpu_got = pass(want, background, oom, 0, NULL, false, plan, fall, proactive);
+    bool background = g_tick_plan.tier < O2N_SCHED_URGENT &&
+                      (proactive || plan == O2N_BURST_BAND || (!burst && left >= g_urgent_below));
+    O2nOomPass *adaptive_ptr = (requests & O2N_WAIT_MAP) && !(requests & O2N_WAIT_GPU) &&
+                               !fall && !forecast ? &adaptive : NULL;
+    /* Leave time for the next physical slice and card completion. */
+    uint64_t deadline = physical_target && !oom ? armGetSystemTick() + armNsToTicks(16000000) : 0;
+    uint64_t cpu_got = pass(want, background, oom, deadline, NULL, false, plan, fall, proactive, &ran,
+                            adaptive_ptr, heap_got);
     if (proactive) {
         g_ahead_runs++;
         g_ahead_bytes += cpu_got;
@@ -2566,6 +3816,9 @@ void o2n_reclaim_tick(void)
         g_heap_only_passes += !got && heap_got;
         g_heap_pressure_bytes += heap_got;
         g_oom_pass_got = got + heap_got + compact_got;
+        if (g_o2n_zram.card) {
+            heap_map_result(&g_o2n_zram.card->heap, adaptive_ptr != NULL, g_oom_pass_got, left);
+        }
         g_oom_pass_at = armGetSystemTick();
     }
     if (gpu_got) {
@@ -2593,7 +3846,6 @@ void o2n_reclaim_tick(void)
         /* Nothing to give back: a pass that ran whole, or none possible. A
            pass refused or cut short by a thread it could not pause says
            nothing. */
-        bool ran = __atomic_load_n(&g_stat.passes, __ATOMIC_RELAXED) != passes0 && __atomic_load_n(&g_stat.refused, __ATOMIC_RELAXED) == refused0 && !cut;
         if (!g_oom_pass_got && (gpu_done || o2n_gfx_stuck()) &&
             (ran || !g_ready || !g_o2n_commit.enabled)) {
             __atomic_add_fetch(&g_o2n_commit.oom_empty, 1, __ATOMIC_RELEASE);
@@ -2654,7 +3906,7 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed)
         return released;
     }
     g_last_now = now;
-    return released + pass(want - released, false, failed, 0, NULL, true, O2N_BURST_NO, false, false);
+    return released + pass(want - released, false, failed, 0, NULL, true, O2N_BURST_NO, false, false, NULL, NULL, 0);
 }
 
 /* The largest block one allocation gets, to 64 KiB, below hi. */
@@ -2717,12 +3969,104 @@ void o2n_reclaim_audit_enable(bool enabled, bool hold)
     }
 }
 
+/* Rebase each export so a lost log window cannot poison later snapshots.
+   Sources are disjoint mapped storage classes, with offsets in their own
+   packed resident set. No lifetime is inferred across samples. */
+static void ledger_status(bool final, bool physical, uint64_t slabs, uint32_t slots,
+                          uint64_t version)
+{
+    static O2nLedgerStream stream;
+    static uint32_t sequence;
+    uint32_t seq = ++sequence;
+    uint64_t tick = armGetSystemTick();
+    uint64_t restore, lazy = o2n_ledger_lazy(&restore);
+    uint64_t arena = o2n_ledger_arena(), video = o2n_ledger_video();
+    uint64_t reserve = o2n_reclaim_reserve_bytes(), audio = o2n_ledger_audio();
+    O2nZram *z = &g_o2n_zram;
+    uint64_t card = z->card ? o2n_reclaim_card_space(z->count) : 0;
+    O2nLedgerQuery q = memory_query(false);
+    uint64_t again;
+    O2nLedgerBatch *b = &stream.bank[stream.active];
+    if (z->map && (__atomic_load_n(&g_o2n_phys_owner, __ATOMIC_ACQUIRE) ||
+                   version != __atomic_load_n(&g_o2n_phys_progress, __ATOMIC_ACQUIRE))) {
+        physical = false;
+        slabs = 0;
+        slots = 0;
+    }
+    b->incomplete = !physical || audio > video || audio != o2n_ledger_audio() ||
+                    video != o2n_ledger_video() || arena != o2n_ledger_arena() ||
+                    lazy != o2n_ledger_lazy(&again) || restore != again ||
+                    reserve != o2n_reclaim_reserve_bytes() ||
+                    __atomic_load_n(&g_reserve_busy, __ATOMIC_ACQUIRE);
+    uint64_t bytes[] = {slabs, card, lazy, restore, video, arena, reserve};
+    for (unsigned i = 0; i < sizeof(bytes) / sizeof(bytes[0]); i++) {
+        if (bytes[i]) {
+            O2nLedgerSpan s = {{1, i + 1, (uint64_t)seq + 1}, 0, bytes[i]};
+            o2n_ledger_append(b, s);
+        }
+    }
+    b = o2n_ledger_flip(&stream);
+    O2nLedgerResult result = o2n_ledger_reconcile(b, q);
+    O2N_INFO("memory ledger: parts seq=%u slab=%lu card=%lu lazy=%lu restore=%lu video=%lu "
+             "audio=%lu arena=%lu reserve=%lu romfs=%lu slots=%u physical=%u",
+             seq, (unsigned long)slabs, (unsigned long)card, (unsigned long)lazy,
+             (unsigned long)restore, (unsigned long)video, (unsigned long)audio,
+             (unsigned long)arena, (unsigned long)reserve, (unsigned long)o2n_ledger_romfs(),
+             slots, (unsigned)physical);
+    for (uint32_t i = 0; i < b->count; i++) {
+        const O2nLedgerSpan *s = &b->spans[i];
+        O2N_INFO("memory ledger: change seq=%u boot=%u source=%u serial=%lu offset=%lu bytes=%lu",
+                 seq, s->root.boot, s->root.source, (unsigned long)s->root.serial,
+                 (unsigned long)s->offset, (unsigned long)s->bytes);
+    }
+    O2N_INFO("memory ledger: seq=%u tick=%lu frame=%u final=%u valid=%u rc=%u total=%lu used=%lu "
+             "resident=%lu delta=%ld records=%u dropped=%u incomplete=%u",
+             seq, (unsigned long)tick, (unsigned)__atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED),
+             (unsigned)final, (unsigned)result.valid, (unsigned)q.rc, (unsigned long)q.total,
+             (unsigned long)q.used, (unsigned long)result.resident, (long)result.delta,
+             b->count, b->dropped, (unsigned)result.incomplete);
+}
+
+static void refault_status(const char *domain, const RefaultTable *table)
+{
+    for (unsigned sd = 0; sd < 2; sd++) {
+        const uint64_t *n = table->buckets[sd];
+        O2N_INFO("refault sampled: %s %s age_s=[0,2)/[2,5)/[5,8)/[8,30)/30+ %lu/%lu/%lu/%lu/%lu",
+                 domain, sd ? "SD" : "RAM", (unsigned long)n[0], (unsigned long)n[1],
+                 (unsigned long)n[2], (unsigned long)n[3], (unsigned long)n[4]);
+    }
+    O2N_INFO("hot guard: %s armed=%lu held=%lu bypass=%lu expired=%lu tracking_lost=%lu", domain,
+             (unsigned long)table->armed, (unsigned long)table->held, (unsigned long)table->bypass,
+             (unsigned long)table->expired, (unsigned long)table->lost);
+}
+
 void o2n_reclaim_log_status(bool final)
 {
     o2n_lzram_log_status(final);
+    refault_status("own", &g_refault_own);
+    refault_status("lazy", &g_refault_lazy);
+    O2N_INFO("reclaim velocity: drop_MiB_s_50/100/250ms=%lu/%lu/%lu predict=%u slices=%lu net_KiB=%ld "
+             "primed_slabs=%lu productive=%lu overlap=%lu overlap_net_KiB=%ld",
+             (unsigned long)g_pack_free.rate[0], (unsigned long)g_pack_free.rate[1],
+             (unsigned long)g_pack_free.rate[2], (unsigned)g_pack_free.predict,
+             (unsigned long)g_predict_slices, (long)(g_predict_net / 1024),
+             (unsigned long)g_predict_primes, (unsigned long)g_predict_productive,
+             (unsigned long)g_predict_overlap, (long)(g_predict_overlap_net / 1024));
     char wait_line[512];
     o2n_mem_wait_brief(wait_line, sizeof(wait_line));
     O2N_INFO_LONG("memory waits: %s", wait_line);
+    const uint64_t *samples = g_pressure_sample.samples;
+    O2N_INFO("memory shadow: normal=%lu watch=%lu tight=%lu recovering=%lu peak_hint_KiB=%lu",
+             (unsigned long)samples[0], (unsigned long)samples[1], (unsigned long)samples[2],
+             (unsigned long)samples[3], (unsigned long)(g_pressure_sample.peak_hint >> 10));
+    for (unsigned i = 0; i < 2; ++i) {
+        uint64_t n;
+        uint32_t p95 = o2n_read_latency_p95(&g_read_latency[i], &n);
+        if (n) {
+            O2N_INFO("card demand latency: %s count=%lu p95_ms%s%u", i ? "heap" : "physical",
+                     (unsigned long)n, p95 == UINT32_MAX ? ">" : "<=", p95 == UINT32_MAX ? 8192u : p95);
+        }
+    }
     O2N_INFO("restore pressure: heap_only_passes=%lu heap_KiB=%lu short_gpu_polls=%lu",
              (unsigned long)g_heap_only_passes, (unsigned long)(g_heap_pressure_bytes >> 10),
              (unsigned long)g_restore_short_polls);
@@ -2756,7 +4100,7 @@ void o2n_reclaim_log_status(bool final)
     O2nZramCard *c = g_o2n_zram.card;
     if (c || g_card.failed) {
         O2N_INFO("zram card: spilled_chunks=%lu, staged_back=%lu, card_bytes=%lu, card_io_errors=%lu, "
-                 "flushes=%lu, flush_errors=%lu, freed_KiB=%lu, raw_spilled=%lu",
+                 "flushes=%lu, flush_errors=%lu, freed_KiB=%lu, raw_spilled=%lu, slab_fallback=%lu",
                  (unsigned long)(c ? __atomic_load_n(&c->spilled_chunks, __ATOMIC_RELAXED) : 0),
                  (unsigned long)(c ? __atomic_load_n(&c->staged_back, __ATOMIC_RELAXED) : 0),
                  (unsigned long)(c ? __atomic_load_n(&c->card_bytes, __ATOMIC_RELAXED) : 0),
@@ -2764,7 +4108,37 @@ void o2n_reclaim_log_status(bool final)
                  (unsigned long)__atomic_load_n(&g_card_flushes, __ATOMIC_RELAXED),
                  (unsigned long)__atomic_load_n(&g_card_flush_errors, __ATOMIC_RELAXED),
                  (unsigned long)(__atomic_load_n(&g_card_freed, __ATOMIC_RELAXED) >> 10),
-                 (unsigned long)(c ? __atomic_load_n(&c->raw_spilled, __ATOMIC_RELAXED) : 0));
+                 (unsigned long)(c ? __atomic_load_n(&c->raw_spilled, __ATOMIC_RELAXED) : 0),
+                 (unsigned long)(c ? __atomic_load_n(&c->fallback_chunks, __ATOMIC_RELAXED) : 0));
+        if (c) {
+            O2N_INFO("zram card: shared demand reads=%lu max_file_lock_us=%lu",
+                     (unsigned long)__atomic_load_n(&g_card_demand_reads, __ATOMIC_RELAXED),
+                     (unsigned long)(armTicksToNs(__atomic_load_n(&g_card_demand_lock_ticks,
+                                                                  __ATOMIC_RELAXED)) / 1000));
+            O2N_INFO("slab fallback: emergency_staged=%lu policy_denied=%lu",
+                     (unsigned long)__atomic_load_n(&c->emergency_chunks, __ATOMIC_RELAXED),
+                     (unsigned long)__atomic_load_n(&c->fallback_denied, __ATOMIC_RELAXED));
+        }
+    }
+    if (c && __atomic_load_n(&c->heap.age, __ATOMIC_ACQUIRE)) {
+        O2N_INFO("heap card emergency request: pressure=%lu deferred=%lu recovered=%lu",
+                 (unsigned long)__atomic_load_n(&c->heap.emergency_requests, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&c->heap.emergency_deferred, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&c->heap.emergency_recovered, __ATOMIC_RELAXED));
+        O2N_INFO("heap card emergency: scans=%lu queued=%lu published=%lu blocked=%lu full=%lu budget=%lu empty=%lu",
+                 (unsigned long)__atomic_load_n(&c->heap.emergency_scans, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&c->heap.emergency_queued, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&c->heap.emergency_spilled, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&c->heap.emergency_blocked, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&c->heap.emergency_full, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&c->heap.emergency_budget, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&c->heap.emergency_empty, __ATOMIC_RELAXED));
+        O2N_INFO("heap card: spilled=%lu restored=%lu released_KiB=%lu cache_acquires=%lu evictions=%lu",
+                 (unsigned long)__atomic_load_n(&c->heap.spilled, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&c->heap.restored, __ATOMIC_RELAXED),
+                 (unsigned long)(__atomic_load_n(&c->heap.saved, __ATOMIC_RELAXED) >> 10),
+                 (unsigned long)__atomic_load_n(&c->heap.read_hits, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&c->heap.read_evictions, __ATOMIC_RELAXED));
     }
     if (g_reserve.target) {
         O2N_INFO("memory reserve: held %lu/%lu MiB, acquisitions %u, releases %u",
@@ -2785,19 +4159,38 @@ void o2n_reclaim_log_status(bool final)
              (unsigned long)__atomic_load_n(&g_burst_passes, __ATOMIC_RELAXED),
              (unsigned long)__atomic_load_n(&g_burst_reclaimed, __ATOMIC_RELAXED),
              (unsigned long)__atomic_load_n(&g_futile_skips, __ATOMIC_RELAXED));
-    uint64_t none = 0;
-    if (z->map && __atomic_compare_exchange_n(&g_o2n_phys_owner, &none, UINT64_MAX, false,
-                                              __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    O2N_INFO("memory reclaim: physical pressure passes %lu, reclaimed %lu KiB",
+             (unsigned long)__atomic_load_n(&g_phys_passes, __ATOMIC_RELAXED),
+             (unsigned long)(__atomic_load_n(&g_phys_bytes, __ATOMIC_RELAXED) >> 10));
+    if (g_o2n_gb.life && o2n_gb_try_reclaim(&g_o2n_phys_owner)) {
+        const O2nPhysLife *life = g_o2n_gb.life;
+        uint32_t ranges = life->count, peak = life->peak, missed = life->missed;
+        uint32_t serial = life->serial, grouped = life->grouped;
+        uint64_t pages = life->pages, stale = life->stale, unknown = life->unknown;
+        o2n_phys_released();
+        O2N_INFO("physical ownership: ranges=%u peak=%u epoch=%u tracked_KiB=%lu "
+                 "missed=%u grouped=%u stale_samples=%lu unknown_samples=%lu", ranges, peak, serial,
+                 (unsigned long)(pages * (O2N_COMMIT_PAGE / 1024)), missed, grouped,
+                 (unsigned long)stale, (unsigned long)unknown);
+    }
+    bool physical = z->map && o2n_gb_try_reclaim(&g_o2n_phys_owner);
+    if (!physical) {
+        ledger_status(final, !z->map, 0, 0, 0);
+    } else {
         uint64_t n = z->chunks, bytes = z->payload, slabs = z->slabs, faults = z->faults;
         O2nZramStats stats = o2n_zram_stats(z);
         uint64_t repeats = z->repeats, hits = z->cooldown_hits, compacted = z->compacted_slabs;
         uint64_t moved = z->moved_chunks, reclaimed = z->compacted_bytes;
         unsigned spares = z->spares;
         uint64_t denied = z->slab_denied, errors = z->slab_errors, stores = z->store_failures;
+        uint64_t policy = c ? __atomic_load_n(&c->fallback_denied, __ATOMIC_RELAXED) : 0;
         uint64_t age = z->age_skips, fast5 = z->fast_refaults_5s, fast30 = z->fast_refaults_30s;
         uint64_t skips = z->skips, races = z->races, failures = z->failures;
         uint64_t samples[O2N_HEAT_COUNT];
         memcpy(samples, z->heat_stats.samples, sizeof(samples));
+        uint32_t slots = c ? c->log.taken : 0, raw = c ? c->raw_pending : 0;
+        uint32_t capacity = c ? c->log.nslots : 0;
+        uint64_t written = c ? c->heap.written : 0;
         uint64_t merged = c ? c->merged : 0, pre = c ? c->prefetched : 0;
         uint64_t hit = c ? c->hits : 0, rejected = c ? c->rejected : 0, full = c ? c->full : 0;
         uint64_t changed = z->heat_stats.changed, back = z->heat_stats.card_back;
@@ -2813,7 +4206,9 @@ void o2n_reclaim_log_status(bool final)
         uint64_t incomplete = audit ? audit->incomplete : 0;
         uint64_t map_errors = audit ? audit->maps_failed : 0;
         O2nZramCheck bad = mismatches ? audit->first_bad : (O2nZramCheck){0};
+        uint64_t version = __atomic_load_n(&g_o2n_phys_progress, __ATOMIC_RELAXED) + 1;
         o2n_phys_released();
+        ledger_status(final, true, slabs, slots, version);
         if (audit) {
             O2N_INFO("zram audit: attempts=%lu incomplete=%lu map_failed=%lu mismatch=%lu "
                      "first_records=%lu hold_skips=%lu",
@@ -2829,6 +4224,11 @@ void o2n_reclaim_log_status(bool final)
                         (unsigned long)bad.copied, (unsigned long)bad.resume);
             }
         }
+        if (capacity) {
+            O2N_INFO("card occupancy: log_slots=%u/%u raw_pending=%u heap_written_KiB=%lu metadata_KiB=%lu",
+                     slots, capacity, raw, (unsigned long)(written >> 10),
+                     (unsigned long)(o2n_reclaim_card_space(z->count) >> 10));
+        }
         O2N_INFO("refault guard: active=%u delayed=%lu", protect, (unsigned long)delayed);
         O2N_INFO("card demand: merged=%lu full=%lu ahead=%lu hits=%lu rejected=%lu",
                  (unsigned long)merged, (unsigned long)full, (unsigned long)pre,
@@ -2841,7 +4241,10 @@ void o2n_reclaim_log_status(bool final)
                       (unsigned long)(packed >> 10), (unsigned long)(free_bytes() >> 20));
         O2N_INFO("memory zram: age_skips %lu, fast_refaults_5s %lu, fast_refaults_30s %lu",
                  (unsigned long)age, (unsigned long)fast5, (unsigned long)fast30);
-        O2N_INFO("memory zram: failed stores %lu", (unsigned long)stores);
+        O2N_INFO("memory zram: failed stores %lu (raw staging unavailable %lu, policy denied %lu)",
+                 (unsigned long)stores, (unsigned long)(stores - policy), (unsigned long)policy);
+        O2N_INFO("memory zram: Applet-backed slabs %lu MiB, Application slabs %lu MiB",
+                 (unsigned long)(o2n_zram_applet_bytes(z) >> 20), (unsigned long)(slabs >> 20));
         O2N_INFO("memory zram: spare slabs %u, guard denials %lu, slab SVC errors %lu",
                  spares, (unsigned long)denied, (unsigned long)errors);
         O2N_INFO("memory zram: repeat rejects %lu, cooldown hits %lu, used_slots %lu, "
@@ -2873,12 +4276,24 @@ void o2n_reclaim_log_status(bool final)
     if (!g_ready || !__atomic_load_n(&g_stat.passes, __ATOMIC_RELAXED)) {
         return;
     }
-    O2N_INFO("memory reclaim: %lu MiB given back in %lu passes (%lu pauses, longest %lu us; %lu "
-             "for memory pressure); %lu MiB free, system resource %lu KiB left%s",
+    O2nLedgerQuery ram = memory_query(false), kernel = memory_query(true);
+    if (!ram.valid || !kernel.valid) {
+        O2N_INFO("memory reclaim: ram_valid=%u ram_rc=%u kernel_valid=%u kernel_rc=%u",
+                 (unsigned)ram.valid, (unsigned)ram.rc, (unsigned)kernel.valid, (unsigned)kernel.rc);
+        return;
+    }
+    static const char *const tiers[] = {"normal", "watch", "tight", "urgent", "oom"};
+    O2N_INFO_LONG("memory reclaim: %lu MiB given back in %lu passes (%lu pauses, longest %lu us; %lu "
+             "for memory pressure); %lu MiB free, system resource %lu KiB left%s, "
+             "sched=%s zero=%u lazy=%u own=%u gpu=%u sd=%u rescue=%u",
              (unsigned long)(o2n_reclaim_bytes() >> 20), (unsigned long)__atomic_load_n(&g_stat.passes, __ATOMIC_RELAXED),
              (unsigned long)g_stat.pauses, (unsigned long)(g_stat.pause_ns_max / 1000),
-             (unsigned long)g_stat.oom_passes, (unsigned long)(free_bytes() >> 20),
-             (unsigned long)(resource_left() >> 10), final ? "; final" : "");
+             (unsigned long)g_stat.oom_passes, (unsigned long)(ram.free_bytes >> 20),
+             (unsigned long)(kernel.free_bytes >> 10), final ? "; final" : "",
+             tiers[g_last_plan.tier], g_last_plan.budget[O2N_SCHED_ZERO],
+             g_last_plan.budget[O2N_SCHED_LAZY], g_last_plan.budget[O2N_SCHED_OWN],
+             g_last_plan.budget[O2N_SCHED_GPU], g_last_plan.budget[O2N_SCHED_SPILL],
+             g_last_plan.budget[O2N_SCHED_RESCUE]);
     log_scan();
 }
 
@@ -2975,7 +4390,10 @@ static uint32_t probe_query(MemoryInfo *mi, uint64_t addr)
 static bool probe_plain(uint64_t addr, uint64_t size)
 {
     MemoryInfo mi;
-    return !probe_query(&mi, addr) && mi.type == MemType_Heap && mi.perm == Perm_Rw &&
+    return !probe_query(&mi, addr) &&
+           (mi.type == MemType_Heap ||
+            (mi.type == MemType_ModuleCodeMutable && o2n_heap_inside(addr, size))) &&
+           mi.perm == Perm_Rw &&
            mi.attr == 0 && mi.addr <= addr && addr + size <= mi.addr + mi.size;
 }
 
@@ -2986,7 +4404,7 @@ static uint32_t probe_map(uint64_t addr, uint64_t size)
 
 static uint32_t probe_unmap(uint64_t addr, uint64_t size)
 {
-    return probe_result(o2n_commit_svc_unmap(addr, size));
+    return probe_result(o2n_heap_unmap(addr, size));
 }
 
 static uint32_t probe_phys_unmap_run(uint64_t addr, uint64_t size)
@@ -3018,6 +4436,9 @@ static const O2nGbOps k_probe_gb_ops = {probe_phys_unmap_run, probe_map, o2n_saf
 
 static uint32_t probe_release_heap(uint64_t addr, uint64_t size)
 {
+    if (o2n_heap_inside(addr, size)) {
+        return probe_unmap(addr, size);
+    }
     return o2n_gb_phys_unmap(NULL, NULL, addr, size, &k_probe_gb_ops, probe_phys_query).rc;
 }
 
@@ -3253,7 +4674,9 @@ static uint32_t zram_map(uint64_t a, uint64_t size)
 {
     O2nZram *z = &g_o2n_zram;
     bool slab = a - z->arena < O2N_ZRAM_CAP;
-    if (slab && !o2n_zram_slab_fits(z, free_bytes())) {
+    uint64_t left = slab ? free_bytes() : 0;
+    if (slab && (left == UINT64_MAX || !o2n_zram_slab_fits(z, left) ||
+                 (g_phys_first && !o2n_gb_phys_fits(left, size)))) {
         z->slab_denied++;
         return O2N_COMMIT_RC_LIMIT;
     }
@@ -3348,6 +4771,8 @@ bool o2n_reclaim_own(void)
     if (!own_self_test()) {
         return false;
     }
+    static O2nPhysLife life;
+    g_o2n_gb.life = &life;
     g_own_on = true;
     O2N_INFO("memory reclaim: own memory: passes also give back all-zero 64 KiB chunks of the "
              "memory the game maps itself (0x%lx..0x%lx) outside the NVN pools, in runs of at "
@@ -3375,13 +4800,47 @@ bool o2n_reclaim_init(void)
     }
     g_skip_words = words;
     own_range();
+    g_own_words = o2n_gb_words(g_own_exclusion_end - g_own_lo);
+    if (g_own_words) {
+        g_own_pools = calloc(2 * g_own_words, sizeof(uint64_t));
+        if (g_own_pools) {
+            g_held_own = g_own_pools + g_own_words;
+        } else {
+            O2N_ERR("memory reclaim: no memory for own-memory exclusions (%zu words)", g_own_words);
+            g_own_lo = g_own_hi = g_own_exclusion_end = 0;
+            g_own_words = 0;
+        }
+    }
     o2n_commit_set_holes(c, holes);
     if (!self_test()) {
         o2n_commit_set_holes(c, NULL);
+        free(g_own_pools);
+        g_own_pools = g_held_own = NULL;
         free(holes);
         O2N_ERR("memory reclaim: self-test failed; reclaims are off");
         return false;
     }
+    Result pause_rc = threadCreate(&g_pause_worker, pause_worker, NULL, NULL, 0x4000,
+                                    RECLAIM_PAUSE_PRIORITY, -2);
+    if (!pause_rc) {
+        /* Run on any application core so a pinned peer cannot monopolize
+           the worker's CPU while the caller is waiting for a timeout. */
+        svcSetThreadCoreMask(g_pause_worker.handle, -3, RECLAIM_SCAN_CORES);
+        pause_rc = threadStart(&g_pause_worker);
+        if (pause_rc) {
+            threadClose(&g_pause_worker);
+        }
+    }
+    if (pause_rc) {
+        O2N_ERR("memory reclaim: bounded pause worker unavailable: 0x%x", pause_rc);
+        o2n_commit_set_holes(c, NULL);
+        free(g_own_pools);
+        g_own_pools = g_held_own = NULL;
+        free(holes);
+        return false;
+    }
+    g_pause_worker_live = true;
+    g_refault_lazy.release_skip = o2n_lzram_clear_refault_skip;
     g_ready = true;
     return true;
 }

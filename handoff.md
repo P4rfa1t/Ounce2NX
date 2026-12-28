@@ -1,8 +1,801 @@
 # Ounce2NX development handoff
 
-Integration status for `0.1.7.1-r4-dev` as of 2026-12-27. Read
+Integration status for `0.1.7.1-r4-dev` as of 2026-12-28. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
+
+## Resume here · 2026-12-28
+
+The working tree includes uncommitted changes on `main` at `93d1a9a`.
+The IDs below are runtime build IDs, not Git commits. Preserve the local
+changes and private build directories. No new device transfer is pending
+in the background.
+
+The desktop asset controls allow audit and slimming during shader builds.
+NUP extraction blocks both, and console card work blocks auto-slim.
+
+### Hardware observations for 119a2523569b504a
+
+All four full diagnostic logs confirm this runtime build. None contains
+a final report. Frame intervals and supervisor CPU times below are from
+the last complete pacing window in each log. Slot and slab counts are
+from the last periodic memory census.
+
+| Game | Run minimum free | Mean interval (frames) | Supervisor CPU | SD slots | Physical ZRAM slabs |
+| --- | ---: | --- | ---: | --- | ---: |
+| Elliot | 6 MiB at 3223 | 34.6 ms (2612–3189) | 5.9 ms/frame | 3629/12288 | 69 MiB |
+| Raiders | 31 MiB at 1598 | 43.1 ms (1187–1650) | 18.4 ms/frame | 2447/12288 | 130 MiB |
+| Fire Emblem | 66 MiB at 2224 | 53.9 ms (2226–2598) | 5.1 ms/frame | 1625/8192 | 17 MiB |
+| P3R | 173 MiB at 3052 | 38.5 ms (2736–3256) | 2.5 ms/frame | 1034/8192 | 27 MiB |
+
+- Raiders stalled at frame 1802 inside reclaim batches. The supervisor
+  completed no round for 15 seconds and the watchdog ended the process.
+  All five GPU channels reported no error. Several logged event waits
+  already had matching values. Inspect pause/reclaim synchronization
+  and supervisor progress. Physical ZRAM saved 652 MiB net, and sparse
+  pools reclaimed 247 MiB net. The 768 MiB card has spare slots; the
+  physical slabs are separate from the 64 MiB ordinary lazy store.
+  Keep the 512 MiB spill threshold, 768 MiB urgent threshold and heap
+  spill. The profile now uses `gpu_target_barrier = smart`. The old
+  mode inserted 39.6 barriers per frame in 464 frames. Replay uses
+  whole-image ranges and flushes on overlap, unresolved or bindless
+  reads, transfers, compute and synchronization. No Raiders-specific
+  exception was found. Retest ink, integer block views, reflections,
+  capture passes and pacing on hardware before accepting the change.
+- Elliot fell to 6 MiB during map loading. Pool restores failed against
+  the 16 MiB fault reserve, white placeholders appeared, and queue 1
+  faulted on a texture read at `0xd0000`, followed by `svcBreak`.
+  Pressure retries recovered only 2 of 2964 attempts; identify the
+  failed resource from the matching GPU capture and allocation epochs.
+  The run saved 485 MiB net in physical ZRAM. The profile now uses
+  `memory_pack_burst = auto` to moderate sustained low-memory packing
+  after refaults, retaining full bursts on failed maps and rapid drops.
+  Keep the 768 MiB card, 512 MiB spill and urgent thresholds, 30-second
+  OOM wait and full textures. Ordinary lazy-heap spill is omitted;
+  its store was unused in this run. Retest the same loading route.
+- Fire Emblem used smart barriers (14.8 saved per frame). Its 99 cold
+  eligibility snapshots produced zero candidates and zero compression.
+  All 99 were blocked by texture and descriptor references and mapping
+  or alias state. The profile now disables `gpu_cold` as well as the
+  already disabled sparse cold pools and late textures. Verify purple
+  texture regression, memory headroom and supervisor time. It retained
+  a 512 MiB log swap and 384 MiB spill and urgent thresholds.
+- P3R saved 61.2 smart barriers per frame. It had the largest memory
+  runway and the lowest supervisor cost of these runs. Keep its profile
+  and retest pool 10's allocation-epoch rejection and missing vertex
+  buffer attributes. Its run reached at least frame 3454.
+- All four independent SD demand readers failed to open (`active=0`,
+  `rc=0xe02`), so the session implementation needs hardware repair and
+  latency retesting. Physical demand read P95 buckets were at most 64 ms
+  for Elliot and Raiders, 128 ms for Fire Emblem and 32 ms for P3R.
+  Preserve demand priority and dirty-slot flushes on the fallback path.
+- Hot guard, 50/100/250 ms reclaim velocity sampling and the `winrel`
+  `seq_cst` pin veto are implemented. The logs show active hot guard
+  counters and zero retired windows. Elliot, Fire Emblem and P3R reached
+  the 8192-entry physical ownership peak with no missed entries. Check
+  reclaim prediction's net yield and grouped/stale samples on the same
+  routes. All 12 Elliot UE5 options and zh-Hans catalog entries are in
+  place; the expanded settings ABI requires matching runtime and NRO.
+  The profile rollout above needs new generated INIs and hardware tests.
+- All four public profiles parsed and generated `game.ini` in memory,
+  and the three profile option tests passed. The assigned files passed
+  UTF-8/LF, whitespace, public content and `git diff --check` checks.
+  Full Python discovery ran 455 tests (2 failures, 577 errors, 3 skips),
+  with widespread Windows temporary-file access failures and runtime
+  changes still in progress. MSYS2 signal-pipe creation blocked
+  `make check-public`; the escalation request failed. Rerun both in
+  the unrestricted build environment.
+
+### Elliot map re-entry on build `6ac14a28689a5af4`
+
+- Both captures used fourth_core on. One registered a white placeholder
+  after pool 710 failed backing. The other rejected pool 34 on epoch and
+  later skipped at least 256 invalid-buffer draws. The largest failed pool
+  does not identify the source of a bad offset.
+- Range compaction now preserves the highest constituent allocation serial.
+  Busy reclaim attempts no longer spend the whole-pool scan allowance.
+  Host tests cover compaction, actual remaps and raw slot reuse during I/O.
+- Device verification pending. Repeat map re-entry with unchanged settings,
+  then change only fourth_core to service. Check pool failures, placeholders,
+  invalid buffers and geometry separately. The spikes remain unexplained.
+
+### NVN follow-up to build `094922c86e4f61b4`
+
+- Verify Raiders BC4 and BC5 integer targets through the one-block tail.
+  The alias keeps the source mip chain and checks every footprint up to
+  the selected level. A mismatch in odd dimensions still rejects the view.
+- Deferred GPU runs now split at whole 64 KiB pages within a single kernel
+  region. A page spanning two regions waits for a uniform mapping. Check
+  pool 5631 for delayed texture use. Stale units stop warming until pool
+  retirement. Fire Emblem pool 495 had a 48 KiB tail and no full pages.
+- P3R pool 10 failed the logical allocation check before the RAM check.
+  Whole-address diagnostics distinguish incomplete coverage from newer
+  allocations and suppress repeated failures across callers. A partial
+  GPU mapping alone cannot establish logical ownership.
+- Host tests and AArch64 syntax checks passed. Device verification pending.
+
+### Elliot boot failure on build `094922c86e4f61b4`
+
+- The suffix patch area missed six unconditional foliage returns even
+  with Half selected. All 18 code branches and all 15 possible entry
+  patches reach the prefix. Boot now checks aligned free space and both
+  branch directions after hooks and active patch selection. The log
+  identifies the selected area.
+- Rebuild the game runtime and verify that the cave lands in area 0 on
+  hardware. The existing game.ini works with this fix. Host replay of the
+  generated INI reproduced the original failure and verified all 18
+  destinations with the logged choices and the profile defaults.
+  UCRT64 layout, patch, partitioned rewrite and cache tests passed, as
+  did AArch64 syntax. Docker's Linux engine was unavailable. MSYS2
+  signal-pipe creation blocked `make check-public`.
+
+### Elliot graphics options and Settings capacity
+
+- Rebuild the runtime and Settings together. Both now accept 96 options,
+  and the shared configuration structures changed size. Regenerate the
+  Elliot game.ini for the new choices. Older builds accept only 48.
+- The profile declares 77 choices and 77 notes in 31 groups. The 12 new
+  controls in patch 17 default to game behavior. Effects and Draw distance
+  retain their original sites. Settings now exposes the scene upscaler
+  even when the game manages its own render size.
+- Local verification matched all 214 stock words against the 1.1.0 main
+  and decoded all 28 new replacements. The default plan has 140 writes.
+  Every shared site belongs to distinct choices of one group. The host
+  Settings model and both catalogs cover all 79 visible choices, including
+  Default and None. Six UCRT64 C11 tests and the option tests passed.
+- MSYS2 signal pipes and Python temporary directory permissions blocked
+  the normal public scan and full discovery run. The portable scan passed.
+  Check visuals and frame pacing on hardware, especially fog, lighting,
+  particle density and TAA. No device update was performed.
+
+### Persona and Fire Emblem memory profile rollout
+
+The earlier local runtime NSO had build ID `1bc34dc2917e11a0`. Both profiles
+then enabled cold sparse pools, late textures, quick GPU maps and compact
+shader memory. Keep the default 128 MiB map headroom, 32 MiB lazy heap
+store, and pack-selected queue scratch. Urgent reclaim and SD spill
+start below 384 MiB, with 512 MiB log swap, verified ordinary heap spill
+and a five-second OOM wait. Burst mode stays `auto`.
+
+The configured main and fix packs were inspected module by module.
+Persona's 32,253 main modules and 365 fix modules need at most 0x600
+bytes of graphics scratch per warp (compute maximum 0x6a00). Fire
+Emblem's 16,891 main modules and 821 fix modules need zero graphics
+scratch (compute maximum 0x800). Both select the 0x2000-byte graphics
+budget automatically. Persona's recent logs show a 6 MiB lazy heap,
+so ordinary heap compression and heap spill remain dormant until the
+heap reaches 64 MiB. Physical ZRAM and spill remain available.
+
+Both generated INIs preserve all other lines and pass the runtime C
+parser. UCRT64 `test_config_ext`, byte checks and `git diff --check`
+passed. MSYS2 signal-pipe creation was denied and the escalation request
+failed. The portable public scan found no violations in 1748 readable
+files. Verify Tartarus transitions and Fire Emblem hub and battle loads
+with the new runtime
+and INIs, including cold and late pool admissions, remaps, GPU timeouts,
+SD read latency, compression refaults and frame pacing. Hardware results
+for these profile changes are pending.
+
+### Raiders steady-gameplay reclaim after c50817c145071585
+
+- At 720p the supervisor used 12.0 ms per frame while 282–347 MiB was
+  free. Lazy heap compression and regular prescans still ran with burst
+  plan `none`. Auto mode now spaces watch-tier lazy discovery by 50 ms
+  and gives each regular prescan a low-priority time slice. Pressure
+  requests and pending cleanup can run between discovery slices.
+- Cold and late demand shared a 250 ms fixed retry. Repeated bad-input
+  failures now back off per pool to 32 s. Duplicate idle attempts skip
+  failed pools. Diagnostics distinguish backing and mapping failures.
+- UCRT64 cold, reclaim scheduler, reclaim and wave3b memory tests passed.
+  AArch64 syntax passed with the cached SDK headers. Rebuild and repeat
+  the 720p scene to measure CPU time, pacing and the new failure details.
+
+### Raiders lending after ef7172c9091c98c4 · rebuild pending
+
+- Hardware lent 208128 KiB and loaded `dyn_ctl`. Pool 61 started at
+  heap +0x5b37a000, so its last 0x11f000 bytes fell outside the loan.
+  Pool 60 used the same flags successfully. NVN now drops optional padding
+  at loan boundaries and diagnoses a required block crossing one.
+- After pool 313 the SDK exhausted 64 stack mapping attempts for
+  `EffectResLoadingThread` (128 KiB). The break precedes audio startup.
+  The 152 MiB loan is the likely conflict. The source was absent from
+  the log. Check the new `MapMemory: source` diagnostic on failure.
+- Deploy the regenerated v65536 INI with the rebuilt runtime. Six whole
+  GPU pools (2, 40, 60, 61, 317, 320) request 209492 KiB. The last two
+  replace the broad loan and match three earlier boots. Verify their
+  offsets again with the current patches. Check pool 61's full block,
+  audio startup, first present, HOME, keyboard and helper exit.
+- UCRT64 lend, reclaim, dynctl, config_ext and nvn_range passed, as did
+  AArch64 Clang syntax, INI comparison outside the loans, byte checks
+  and `git diff --check`. MSYS2 signal pipe denied. Portable public checks
+  covered 1748 readable files. Rerun `make check-public` outside the
+  sandbox, then Docker build, license map and device checks.
+
+### Initial Raiders lending and dynamic resolution port
+
+- Ported `menu_memory` and `dyn_ctl` from bl3ff0 revision `e9b0f9b4`.
+  Rebuild the runtime and NPDM together. The four new SVCs require a
+  new installation. The 24 MiB system reservation and `vi:u` remain.
+- Check alias fault and reclaim probes and ZRAM restores.
+  Keep Elliot on direct physical mappings. Its lazy heap had no mapped
+  chunks and transfer memory cannot occupy the physical alias region.
+- Check `NVN: dyn_ctl` steps in menus, demos and gameplay. Generated
+  Raiders INI has 46 patch sites and 8 probes with no collisions. Elliot
+  still has 178 patches. No protected settings changed.
+- Eleven UCRT64 C11 programs and AArch64 Clang checks passed. Rerun
+  Python discovery and `make check-public` outside the Windows sandbox.
+  Python with build-local fixtures reported 456 tests, 7 failures, 15
+  errors and 4 skips. MSYS2 could not create its signal pipe.
+  Docker build, license map, hardware validation and transfer remain open.
+
+### Raiders and Elliot after 4bcd55a76d7e3cb6
+
+- Raiders v65536 adds four frame-rate patches and menu/demo dynamic
+  resolution, bringing the generated INI to 50 distinct patch addresses.
+  Compression now batches for 4 ms normally and 8 ms on urgent or OOM
+  tiers, full bursts and hurried bands. All six targeted UCRT64 tests
+  passed. Rebuild and check pause timing on hardware.
+- Raiders v65536 now uses bl3ff0's `90-large-targets.ini`. It replaces
+  `90-collection-pictures.ini` with the same six words plus ten for layer
+  capture and customization. Both Raiders settings files are unchanged.
+  Local INI generation emitted all 16 once, and 178 for Elliot.
+- Elliot logged 481 pool rejections before layout (zero layout rejects).
+  All 479 logged `0xa1` allocations fit the physical arena. 471 published
+  whole blocks and eight failed backing. Pools 636–639 explicitly logged
+  GetBufferAddress failures. 636 was depth and 637 was a colour target.
+- Published pitch addresses stay resident. Eligible generic colour images
+  can defer a separate mapping of the same whole block. Transient failures
+  can defer sampled assets without a published address. Check `cold pools:`
+  and `deferred 0xa1:` after rebuilding. Borrow and retry are subsets of
+  late admissions. Check target binds and restore failures on hardware.
+- Ten UCRT64 tests, mocked mapping lifetime, AArch64 syntax and both INIs
+  passed. Rerun `make check-public` outside the sandbox (MSYS2 signal pipe
+  denied). Portable checks covered readable files only. No build or push.
+
+| Build | Role | Last confirmed state |
+| --- | --- | --- |
+| `c101845c45dc0804` | Sparse texture trial | Both titles failed the GPU give-back probe. Raiders ran out of memory. Elliot reported a texture-unit read fault at `0x93000`. |
+| [855ed7e26db922a9](#hardware-observations-for-855ed7e26db922a9) | Shared tails and MAP adaptive stop | Raiders ran out of memory. Elliot closed after a GPU write fault. |
+| [2d9aa63dc868f5dd](#local-nvdrv-candidate-2d9aa63dc868f5dd) | Isolated nvdrv refresh change | Built locally only. The earlier runs do not exercise this change. |
+| [dfddd375e88834f3](#local-memory-cleanup-dfddd375e88834f3) | Cleanup including nvdrv refresh | Local control, not deployed. |
+| [b007e37246dbf847](#local-elliot-candidate-b007e37246dbf847) | Cleanup plus replay diagnostics, packaged with four Elliot overrides | Local NSP only. No confirmation of installation, patch hits or visual correctness. |
+| `b8daf61e878858c8` | GPU give-back passed on both titles | Raiders reached frame 2240 and 311 shaders before OOM. Elliot admitted no deferred textures. |
+
+## Hardware observations for 0aec9271ace97ae9
+
+Raiders reached frame 2922 with 54 MiB free. Cold reclaim reached
+246 MiB net and ZRAM saved 597 MiB. Physical ownership missed and
+grouped zero ranges. The late failure count included demand retries
+during cooldown. It cannot measure idle probes. The longest read that
+started behind a write took 172372 us.
+
+Elliot failed whole-pool restores (0x10801), including 0xa1 pool 632.
+The last census had zero cold and late admissions. Queue 1 reported a
+texture-unit read at zero at record 2879467. The subsequent descriptor
+scan found zero empty or zero-address TICs. Record 2879317 (indirect
+compute, `0b8b11f58f5f2cd4`) had a sampled row 1 base of 0x30000 for
+64 KiB. This is a store target. Neither it nor the last draw identifies
+the faulting read. Collect the matching `gpu-fault.bin` on recurrence.
+
+### Pending hardware retest
+
+- Raiders now requests 768 MiB (12288 slots). Keep the 16 MiB fault
+  reserve. Idle probes back off 250 ms under pressure. Only failed
+  fills count. Blocking RomFS and shader reads share the writer's
+  100 ms normal or 20 ms urgent budget per transaction.
+- Elliot adds five digest-checked compute guards to the prior four.
+  For Elliot only, set `O2N_WRAPPER_SHADER_FIX` to the absolute path of
+  `build/verify-0aec9-897531/shaders.fix.pack` (84272 bytes) when
+  packaging the wrapper. Rebuild the overrides if the base pack changes.
+  Check SD precedence, actual patch hits, missing output and the
+  indirect replay UBO notes. Guards omit unsafe work and cannot
+  recover backing. The exact GPU instruction remains unconfirmed.
+- All ten requested UCRT64 tests and `cardq` passed. Mocked cooldown
+  checks passed. All nine modules compiled with matching base bindings
+  and 0x800 scratch per warp. AArch64 syntax checks and eight focused
+  Python tests passed. With inherited temporary directory permissions,
+  Python discovery ran 456 tests (7 failures, 15 errors, 10 skips).
+  Windows denied child process or file access in the remaining checks.
+  Rerun discovery and `make check-public` outside the sandbox, rebuild
+  the runtime and check its license map before packaging both titles.
+
+## Sparse textures after b8daf61e878858c8
+
+Raiders reported 749 MiB of textures and 126 MiB GPU-mapped. The
+difference can include unbacked pages. Only 1451 chunks packed for 50 MiB
+net, with 2332 prescan yields and 7383/8192 card slots occupied. Late
+counts were 1110 idle, zero demand and 497 failures. Both titles peaked
+at 4096 physical ranges. Elliot missed 33 and had 519 unknown samples.
+
+Changes tested in `0aec9271ace97ae9`. A separate bitmap cursor prioritizes whole
+unmapped chunks under pressure. The paused save rechecks ownership,
+pins and writes. Idle warm-up requires normal pressure and at least
+512 MiB free, also respecting the configured urgent threshold. Generic
+sampled assets in `0xa1` pools qualify only for non-renderable formats.
+Check admissions, partial tails, mixed pools and restore faults. Compare
+8192-slot ownership counters and Raiders' 24 KiB scratch cap against
+the 16896-byte graphics peak and two skipped draws.
+
+P3R Floor 72 on r1 reported a PE read at `0x100000`. The unfinished
+queue window contains 22 vertex bindings on that page after failed
+10 MiB pool address queries. Record 238131789 binds slot 1 at
+`0x100500` before an indexed draw using that slot. Current replay rejects
+these unmapped offsets and skips dependent draws. The final quad does
+not identify the faulting command. Verify the route on hardware.
+
+The service uses a stable sparse GPU address
+per pool for copied descriptors. Cold physical chunks go through the
+existing paused ZRAM save and the gate restore path. The 16 MiB fault
+reserve and 512 MiB card setting are unchanged.
+
+Compare texture refusals at 4608 KiB with pool refusals
+at 3072 KiB and the service stop at 1024 KiB. The 600-present window
+census reports idle mapped bytes separately from reclaimed bytes. The
+arena line includes the held reserve. All 12 requested UCRT64 C11 tests
+and AArch64 Clang syntax checks for reclaim and NVN passed.
+MSYS2 could not start in the sandbox, so rerun `make check-public` on
+the build host.
+
+Next, build with patched uam and check the runtime map. Compare the same
+route with both switches off and on. Look for `NVN: cold pools` packed
+chunks and net MiB alongside `NVN: late textures` demand and idle counts.
+Check remaps, partial tails, copied views, image writes, queue timeouts
+and teardown under card pressure. No device result or new package yet.
+
+## Local Elliot candidate b007e37246dbf847
+
+Built after the memory cleanup in `build/simplify-Hv4FIHlQ/diagnostic/`.
+The local `titles/` NSP is 3215576 bytes. The build had no warnings,
+matching ELF/NSO IDs and a clean runtime link inventory. Verified three
+payload digests, original icon, runtime and embedded 24464-byte shader
+patch. No test execution, upload or hardware verification.
+
+Local artifact fingerprints (SHA-256):
+
+- NSP: `4daf9b02767e2c6f489634dcbcb9b52bf3708b89b7d410f869ec355831fbde1c`
+- Embedded patch: `077377579b6114b105ea1ed220e16092be4305ba04ac1809f522104e3f71ea69`
+
+The two original overrides are unchanged. Both newly guarded DKSH inputs
+match their local base pack entries. All four retain bindings and 0x800
+scratch per warp. The new tables start at bank 3 word zero. Row 0 holds
+the destination, row 1 the source, and the longer table has a second
+source at row 2. The typed NVN checks validate the enclosing uniform
+buffer. The shader guard now returns before any access if a nonempty
+row points below the observed GPU VA floor. This can omit output. It
+cannot restore backing or validate higher stale addresses.
+
+For the next same-route run keep full textures and the current SD settings.
+Confirm the new build, patch hits and no older SD override. Preserve
+`last.log`, `last-summary.txt`, all four freeze files, and the matching
+`gpu-fault.bin` before relaunch. Check pool failure serials and epochs,
+`replay UBO` lines, the first incomplete checkpoint, and visible artifacts.
+The diagnostic samples small CPU-readable whole-pool tables at direct
+compute replay after a failed address lookup, with up to four notes per
+loaded override. Its pool serial identifies the table, not the target.
+A missing note cannot rule out a GPU-side change. The old flight recorder
+for record 2890205 showed a reused 48-byte binding at a different address
+from the 32-byte journal binding. Use the journal for dispatch identity.
+
+## Local memory cleanup dfddd375e88834f3
+
+Built in `build/simplify-Hv4FIHlQ/candidate/` with the nvdrv changes below.
+No transfer or hardware run. Patched-uam Switch build completed without
+compiler warnings. ELF and NSO IDs match, and the runtime link inventory
+passed. Only build and static checks were requested. No tests were added
+or run. Existing pack-policy expectations now use blob reads and zero
+readahead. All 12 public profiles omit the four deprecated flags.
+
+Nine unused compression entry points and their private state are gone.
+The fault path still recognizes reserved record values. The ELF retains
+fault, forget, publish, sweep and assembly probe functions. Pack-only scans
+share a 4 ms budget. Early scans alone lower priority in that pair. The
+full pass keeps separate service deadlines, SD slices, preemption and MAP
+stopping rules. Compare the policy sample with the fresh post-compaction
+sample before interpreting a change in the selected plan.
+
+## Local nvdrv candidate 2d9aa63dc868f5dd
+
+December 27, 2026. Built in `build/lzram-7_v3jht_/nvroom/`, not sent.
+Both GPU mapping wrappers now refresh the driver headroom sample on age
+or bursts. Handle creation still queries directly. The normal limits are
+16 ms or 64 admitted attempts, reduced to 2 ms or eight below 6 MiB and
+one attempt within 64 KiB of the relevant floor. A failed refresh defers
+optional probes for 2 ms and rejects discretionary work. The command ring
+keeps its separate floor. Observe cache probes, bursts, query failures,
+queue progress and missing draws before adopting these tuning values.
+The previous two logs never sampled the driver below 6 MiB. The earlier
+USB fatal report implicates a different system service.
+
+The patched-uam build had no compiler warnings, matching ELF/NSO IDs
+and a clean link inventory. Linux nvroom passed ASan/UBSan and all four
+wiring and policy tests. Windows Python ran 449 tests with four skips.
+See the [scope review](docs/memory-comparison.md) for the three active
+memory workstreams, dormant alias paths and host/runtime setting mismatch.
+This candidate predates removal of the legacy paths and settings.
+
+## Candidate 855ed7e26db922a9
+
+December 27, 2026. DBI accepted Raiders (3689176 bytes) and Elliot
+(3214040 bytes) in a single session, three seconds apart. All six payloads,
+16 Raiders icons, the Elliot icon and its two-shader patch were verified
+locally. No SD configuration changes or transfer readback. A later read-only session
+confirmed both launches and matching freeze reports. The isolated
+patched-uam build in `build/lzram-7_v3jht_/candidate/` passed the runtime
+link inventory without compiler warnings. The ELF and NSO IDs match.
+Linux C11 passed 88/88. The shared store passed ASan and UBSan with both
+capacities, eight concurrent releases, real LZ4 round trips and simulated
+map/unmap failures. Reclaim passed UBSan. All 47 cave sources matched.
+Windows Python discovery ran 449 tests, four skipped and no failures.
+The updated importer parsed both prior hardware logs without synthesizing
+any shared-tail or adaptive counters.
+
+- The ordinary direct heap shares compressed tails in 512-byte units
+  inside the existing store bitmap. One map covers the prefix and a new
+  tail page. Reusing a tail maps only the prefix. GPU-tagged copies and
+  alias squeeze keep private pages. A separate fault input buffer lets
+  restore and supervisor verification run independently. Initialization
+  falls back to private pages if the auxiliary allocation fails.
+- SD staging gathers both pieces under BUSY. A successful spill returns
+  only the private run immediately. Supervisor ticks credit empty shared
+  pages after unmap and deduct outstanding rollback costs. Quarantined
+  pages keep their occupancy bits and charge. The last 64 pages stay
+  outside both allocators for the direct restore slots.
+- MAP pressure can stop after 16 MiB net since the last new wait. Repeat
+  adaptive passes within two seconds increase the target to 32 then 64 MiB.
+  GPU pressure, forecasts, rapid drops and service passes retain the prior
+  policy. Check `RAM shared tails` and `memory reclaim: oom adaptive` in the
+  [hardware comparison](docs/hardware-regression.md). Neither feature
+  changes the shader guards.
+
+### Hardware observations for 855ed7e26db922a9
+
+Both runs reached 0 MiB free. Neither is a clean performance baseline.
+Private capture directory `build/run855-th1mkw7n/`. No settings changed.
+
+| Metric | Raiders | Elliot |
+| --- | --- | --- |
+| Presents | 2042 on window close | at least 1833 in the freeze report |
+| Swap slots (512 MiB) | 7154/8192 | 2949/8192 |
+| Physical ZRAM net | 328 MiB | 370 MiB |
+| Physical failed stores / slab SVC errors | 241 / 0 | 245 / 0 |
+| Ordinary store mapping failures | 662 | ordinary heap inactive |
+| GPU pool remap failures / distinct pools | 8 / 8 | 27 / 20 |
+| MAP adaptive passes / spare stops | 963 / 0 | 87 / 1 at 16 MiB |
+| Adaptive targets (16 / 32 / 64 MiB) | 7 / 6 / 950 | 8 / 6 / 73 |
+| Ownership peak / missed | 4096 / 0 | 4096 / 126 |
+| Stale / unknown ownership samples | 0 / 0 | 265 / 4136 |
+| SD I/O errors / flush errors | 0 / 0 | 0 / 0 |
+
+Raiders exhausted remap retries on a reclaimed physical chunk at
+`main+0x3506d6c` with zero physical KiB free. A separate lazy map also
+failed. Emergency heap publication reached 750/750 with no full denials.
+The 64 MiB heap ended with 842 live tails on 590 pages. Avoided last-page
+rounding was 1008 KiB then and at most 5344 KiB in the samples, before
+metadata. Elliot supplied no 32 MiB coverage. All seven Elliot pressure
+retries failed. The last 22.5 MiB pool failure (348) precedes the GPU
+error but does not identify the affected buffer.
+
+The complete 8344-byte journal places queue 1 list 24909 record 2890206
+inside dispatch `51d05aa55ccc499a` (11520 groups, slot 0 size 32). The GPU
+reported a write at `0x4000`. The previous read at zero occurred with
+`527ec0fac20441ad` (record 2672304, slot 0 size 48). Both entered at token
+`0xd8` without a completion marker. Both access indirect addresses in
+bank 3. Neither was among the two overrides loaded in this run. The
+journal records the bindings, not the contents at execution. The matching
+ELF at LR minus four shows `ring_submit_timed` calling
+`dkQueueSubmitCommands` from `submit`. This is where the error surfaced.
+The graphics service stopped after deko3d fatal `0x367`, then the game
+called `svcBreak`. The user observed closure. No final report or final
+frame count was written.
+
+## Candidate 67cd4dad5017e83a
+
+December 27, 2026. DBI received both runtime-only titles in one WPD
+session, three seconds apart (Raiders 3684056 bytes, Elliot 3208920 bytes,
+6892976 total). This includes the previous local ownership changes. Only
+these two titles were sent. No transfer readback, settings or save changes.
+The SD configuration sizes matched the previous uploads. No competing
+Elliot SD patch was present. The next read-only session confirmed both
+launches on this build with 512 MiB Swap and matching freeze reports.
+Neither run exited normally. No card I/O or flush errors were reported.
+
+- Raiders reached frame 2213 and 1071 MiB of mapped lazy heap before a
+  64 KiB lazy map failed with `0x10801` at zero free memory. The 64 MiB
+  store reported 1050 failed store maps and all four restore slots used.
+  All 964 emergency copies queued were published. The ordinary heap
+  released 15104 KiB in total. The emergency ceiling blocked 1949 scans.
+  Combined usage reached 7233/8192 slots because physical spills also use
+  the log. The old 6144-slot cutoff was crossed. The OOM remains open.
+- Elliot kept full textures and loaded two fix-pack shaders. Remaps failed
+  41 times across 27 pools, with eight pressure retries and no recoveries.
+  The GPU read `0x0` on queue 1. The complete 41840-byte journal places
+  the first unfinished dispatch at record `2672304`, key `527ec0fac20441ad`.
+  Its end token 216 matches the front without a post marker. The journal
+  identifies unfinished work but cannot establish which address caused
+  the fault. Inspect live buffer values and pool identity before changing
+  any other shader. The physical index peaked at 4096 entries with 64
+  missed ranges and 5952 unknown samples. No ordinary lazy heap was active,
+  so shared tails have no direct benefit on this recorded path.
+
+### Changes and checks for this build
+
+- Raiders had an independent 75% cutoff in the ordinary heap writer.
+  At or below 16 MiB free, a map or GPU pressure request can persist past
+  pending demand reads or a busy writer and authorize one bounded heap
+  batch up to 7168/8192 slots. Raw staging still goes first. Early scans
+  do not increase idle ages. The final eighth, 3 GiB write limit, per-slot
+  verification, cancellation and rollback remain intact. Check the new
+  heap emergency counters and actual RAM release at the failed 64 KiB map.
+  A free log slot alone cannot guarantee eligible data or RAM recovery.
+- Elliot's second incomplete dispatch had a 272-byte bank 3 binding.
+  The recorded payloads identify the bindings but lack the live buffer
+  contents. Both local original DKSH modules matched the main pack. The
+  new digest-checked guards cover three aligned and fifteen offset rows,
+  excluding native handles. A nonempty buffer below the target's first
+  GPU VA region (64 MiB) returns before any indirect loads, stores or
+  atomics. Check for missing output, descriptor faults or stale addresses
+  above that floor. The ultimate fault source remains unconfirmed.
+- Under pressure a repeat request for a transiently failed physical pool
+  can now retry after its cooldown even below speculative premap headroom.
+  Require original allocation coverage, no partial ranges, no compressed
+  data or competing pressure, at most 16 MiB and the full fault reserve
+  plus 4 MiB after backing. Inspect `NVN: pressure pool retries`.
+- The warning-free patched-uam build passed link inventory and the NSO
+  and ELF IDs match. Linux C11 passed 87/87 and the final targeted rerun
+  passed 5/5. Windows Python ran 449 with four skipped. All 47 cave sources
+  matched. Windows cold and warm builds and separate Linux compilation
+  produced identical compute modules, each with 2048 bytes scratch. The
+  19280-byte patch is embedded only in Elliot. Six NSP payloads and the
+  original 16 Raiders icon slots passed verification. Follow the
+  [hardware routes](docs/hardware-regression.md) for acceptance.
+
+## Local candidate 36fd397aea48e157
+
+December 27, 2026. This runtime has not been deployed. The isolated
+patched-uam build in `build/ownership-arejsepz/candidate/` passed the link
+inventory without compiler warnings. The NSO and ELF IDs match. Linux C11
+passed 87/87, with separate UBSan runs for `phys_lifetime` and `gb_lazy_phys`.
+The standalone NVN decoder tests passed on Windows and Linux. All 47 cave
+sources matched. Windows Python discovery ran 448 tests with four skipped
+and no failures. Public profile generation covered all 12 profiles without
+local overrides. The private Bananza handheld clock override was invalid
+and was left untouched.
+
+- P0 tracks logical game physical allocations after the own-memory self-test.
+  Recheck the original allocation before NVN give-back, finalized-pool
+  reclaim and zero-page batches. A cold sample must still match both the
+  allocation and GPU target. Partial unmaps retire successful spans only.
+  The fixed 64 KiB range table loses root attribution when it coalesces
+  neighbors. Measure coverage and missed opportunities on hardware. See
+  [memory ledger](docs/memory-ledger.md) for outstanding ownership domains.
+- P3 moved GPU channel, page fault, method and timeout formatting into
+  `nvn_diagnostics.c`. The service retains ioctl access and queue history.
+- P4 added [hardware regression routes](docs/hardware-regression.md) and
+  `scripts/hardware_regression.py`. Two sets of four observed runs were
+  imported locally. No pair qualifies as a passing baseline. No controlled
+  runs of this candidate have been collected.
+- All six profiles using SD spill now default to 512 MiB. The other six
+  remain off. After the hardware logs below, the original Elliot game.ini
+  matched the expected bytes. Only the capacity changed from 1024 to 512.
+  DBI accepted 25198 bytes and reported the expected size. No readback,
+  settings change or NSP installation in this update. Verify the effective
+  512 MiB on the next boot. Orbitals was absent from the console.
+
+## Candidate 5d48485795c1cf41
+
+December 27, 2026. The patched-uam NSO and ELF IDs match. The build had
+no warnings and passed the runtime link inventory. All 85 host C11 tests
+and 47 cave comparisons passed. Python discovery ran 443 tests with four
+skipped and no failures. The final wrappers are under
+`build/mem-check-icfchz1j/verified-titles/`. Only this set includes the
+Elliot compute guard. All 12 payload hashes matched their package entries.
+The Raiders icon inputs matched the accepted baseline in all 16 slots.
+
+The original SD card had the four expected game folders and no competing
+Elliot fix pack. DBI accepted Elliot, Raiders, Fire Emblem and Persona in
+one WPD session, three seconds apart, 13052768 of 13052768 bytes. No NSP
+readback. Later startup logs confirm this build and presented frames in all
+four games. Each freeze report matches its main log's boot token.
+
+### Hardware observations for this build
+
+- Elliot ran with full textures, one loaded fix and the previous 1024 MiB
+  Swap setting. There were 28 remap failures across 18 pools. The GPU read
+  failed at `0x60000`. The first incomplete dispatch was `#6213633` with
+  compute key `45e96dbb2d2dd4ba`, distinct from the previous guarded key.
+  The 75856-byte replay capture was complete. Establish the actual buffer
+  ranges before considering any additional shader change.
+- Raiders stopped out of memory after 2022 presents. One 64 KiB lazy map
+  failed with `0x10801`. Free memory hit zero at some point. Final occupancy
+  was 6144/8192, with 53 pool remap failures across 34 pools. All 28 slab
+  reports had zero emergency stages and zero policy denials. The ordinary
+  heap writer has its own 75% cutoff. The logs do not identify which pages
+  were eligible to move at failure. Heap spill reported 4856 KiB released
+  for 3052 KiB written. Physical demand P95 was at most 64 ms.
+- Fire Emblem had a 5492 ms watchdog gap at frame 2070. Supervisor rounds
+  advanced from 18036 to 18044. Supervisor and watchdog CPU deltas were
+  299 and 17 microseconds. Completed pause time was zero. The gap alone
+  cannot establish a continuous reclaim pause. Final exit unknown.
+- Persona's last complete pacing window averaged 42.5 ms. The last timed
+  GPU window averaged 35.3 ms against a 33.3 ms target. The last complete
+  size report had six down and nine up steps. Final exit unknown.
+- None of the enabled GPU cold scans yielded a candidate. All 38 Raiders
+  samples lacked a fence, all 67 Fire Emblem samples had active textures
+  and all 59 Persona samples had flags and fence blockers. Reasons overlap.
+  All four last reported I/O and flush error counts were zero.
+
+- Elliot now rechecks cached vertex and shader buffers after pool failure.
+  The first incomplete checkpoint in the previous dump was dispatch
+  `#3729500`. The matching local DKSH uses two uniform buffers and no
+  explicit textures. Its translated copy pass uses three addresses in
+  bank 3. A digest-checked stock override returns before offset arithmetic
+  for a nonempty row with a null base. Fresh and cached builds matched the
+  embedded 2352-byte fix pack's module. The dump lacks the actual row
+  contents. Other indirect accesses and nonzero stale addresses remain
+  possible. Check for missing output as well as channel errors.
+- The SD game default already matched full. The sole 512 override was in
+  settings.ini. The sidecar had no texture key. Compared the three files
+  before changing just that setting. DBI accepted 717 bytes. Both inputs
+  were loaded using the game's configuration functions, and all other
+  fields matched. To isolate visual or memory effects use the same build
+  for both settings.
+- At or below the 16 MiB reserve under a pressure request, a failed slab
+  store can stage raw pages from 75% up to 87.5% occupancy without pending
+  demand. The final eighth, ordinary limit and cumulative budget remain.
+  A simulated write failure retained the raw copy. Successful publication
+  at the boundary restored identical bytes. Heap batches use up to four
+  independent slots and verify each after a shared flush. The sparse mock
+  wrote four 5-byte payloads in 20 bytes with one flush and four reads.
+- Stable supervisor batches with at least 128 MiB free have a 120 ms
+  scheduling budget with time reserved for compression. Failed maps,
+  service calls and rapid drops keep their previous budgets. Watchdog gap
+  reports capture trigger-time progress and CPU deltas. A scheduling gap
+  alone cannot identify which thread stalled.
+- Dynamic profiles require 16 light samples for the next rise after a rise
+  reversed within 16 presents. Later rises return to eight samples. The
+  three-sample overload response and profile size bounds are unchanged.
+
+## Hardware 14974d7fe161ced5
+
+December 27, 2026. The patched-uam candidate has matching NSO and ELF
+build IDs. The link inventory and local payload hashes passed for this
+build and all 12 runtime-only wrappers. See [TODO.md](TODO.md) for the
+remaining deployment, hardware and design checks.
+
+DBI accepted the Raiders 65536 NSP (3347160 bytes) through SD Card
+install and the version-specific game.ini (8499 bytes). The top-level
+write timed out. After reconnect, a metadata check showed the file was
+absent. DBI accepted the matching top-level configuration on retry.
+The NSP was sent only once. The previous swap file size was 192 MiB.
+The later baseline run confirmed the configured 512 MiB. No controlled
+comparison of memory gain has been completed.
+
+The same SD card also has Persona 3 Reload, Fire Emblem, Elliot and
+PRAGMATA. Persona has update 262144 with external ExeFS and RomFS.
+The interruption occurred before any of those four transfers. The
+reconnect watcher was stopped. The subsequent investigation read only
+the Atmosphère reports. The later authorized update is recorded below.
+
+### USB incident on December 27
+
+Times use UTC+8. The PC completed the Raiders recovery batch at 17:11:23.
+The next batch listed installed games and Persona, then timed out on the
+Fire Emblem directory at 17:13:32. The next storage probe began at
+17:13:47 and found no matching device. PC and console clocks were not
+synchronized for this comparison.
+
+The console recorded a fatal error in `usb` at 17:13:45, result
+`2162-0002`, firmware 23.6.0, Atmosphère 1.12.3. The matching crash
+report shows a user break. Reports for `ptm`, `hoc:clk` and `sysmodule`
+followed at one-second intervals. The December 23 USB fatal report has
+the same result, module-relative PC and first 13 return offsets. This
+identifies a recurring USB failure path. The reports do not establish
+which MTP operation triggered it or attribute it to the game runtime.
+
+### Raiders icon correction
+
+The 3347160-byte wrapper used the old A5 icon directory, overriding the
+profile JPEG in all 16 slots. Do not redeploy it. The local replacement
+is `build/o2n-verify-05xbcakf/corrected-icon/Splatoon Raiders.nsp`
+(3674840 bytes). Only the localized icons changed in the input receipt.
+All 16 staged icons matched the selected JPEG byte for byte. The runtime,
+game.ini, names, save owner and three NSP payload hashes were checked.
+For future Raiders builds use the current local profile icon in every
+slot and verify the staged bytes against that source before deployment.
+
+### Four-game SD update after the USB incident
+
+After renewed authorization, verified active versions, external ExeFS
+and RomFS and absence of packed.ini on the original SD card. In one
+WPD MTP session, DBI accepted the corrected Raiders 65536 wrapper
+(3674840 bytes), Persona 3 Reload 262144 (3085016), Fire Emblem 131072
+(3101400) and Elliot base (3085016). Transfers were spaced three seconds
+apart. The session ended normally with 12946272 of 12946272 bytes sent.
+No installed-games enumeration, readback, SD configuration replacement
+or other title transfer was performed in this batch. PRAGMATA remains
+unchanged. This successful transfer does not resolve the USB failure.
+
+The user confirmed the corrected HOME icon. Fresh logs from all four
+games identify this build. Raiders exhausted memory on a 64 KiB lazy
+map with 6144 of 8192 slots occupied, then stopped at frame 2009. Elliot
+had 17 failed pool remaps before a texture-unit read at zero and a later
+break. Fire Emblem recorded a 2628 ms watchdog gap. Persona's final
+complete window averaged 35.5 ms of scene GPU time. Neither of the latter
+two has a final report, so their exit status is unknown.
+
+All three enabled titles had zero eligible periodic snapshots. Of 38
+Raiders samples, 22 had active textures and 16 had zero tracked texture
+bytes and no completed fence proof. All 43 Fire Emblem samples had active
+textures. All 54 Persona samples were mixed shader pools (0xe2). These
+are overlapping observations across time, not counts of unique pools.
+The new blocker counters retain the existing eligibility rules.
+
+## December 27 - Memory and swap follow-up (local, no hardware run)
+
+The reader alternates physical and heap demand before prefetch. Four heap
+buffers add 144 KiB of payload capacity to card metadata. A consumer holds
+its buffer through decode. After a refused map the verified copy can serve
+another retry. If all buffers are occupied, another page can replace an
+unclaimed result after 20 ms. The durable slot survives until restore or
+release. Heap scanning uses the full seconds counter. Failed 4 KiB cuts
+leave existing hole information intact.
+
+Before losing thread coverage the gate freezes lazy publication and drains
+both stores. A failed drain preserves the handle or refuses creation. Lazy
+compression stays frozen after a drain starts. Check live handle closure,
+thread table overflow, SD delay and low memory together on hardware. The
+16 MiB fault reserve and the configured swap capacity are unchanged.
+
+`memory shadow` counts supervisor samples, with no change to admission.
+Compare the same route and settings. `card demand latency` gives the
+cumulative p95 bucket from admission into the read queue through result
+publication, separately for physical and heap reads. `card occupancy`
+separates current slots from cumulative heap writes. Cache acquisitions
+include readiness probes. They do not count avoided reads.
+
+H.264 output growth can retry for five seconds with a single backed slot.
+The separate codec worker releases idle inputs on allocation failure.
+Audio staging covers first-owner contention and deferred close cleanup.
+Host tools stage UE payloads on the output drive and shader data beyond
+32 MiB in temporary storage. BNTX job scheduling estimates a 512 MiB
+budget and limits a single input or decoded archive to 2 GiB.
+
+All 85 Linux C11 tests passed in the first round, with the thread helper
+retested separately. Windows Python discovery ran 441 tests with four
+skips. All 47 cave sources matched.
+
+## December 27 - Reclaim and compute follow-up (local, no hardware run)
+
+The seven remaining review items have code fixes and host regression
+coverage. Reclaim distinguishes pool-only pins from device pins and
+protects publishing and reused backing. It carries signed slab costs
+across the pass and uses that pass's completion status for OOM retries.
+Compute keeps writable storage separate from the shared zero buffer,
+checks the current sampler pool and matches descriptors against live
+images. Virtual images require full coverage of the actual image alias,
+including depth page kinds and current backing generations.
+
+Linux C11 passed 85/85 after the changes. The isolated patched-uam Switch
+build and runtime link inventory passed. The BNTX suite passed 11/11 on
+synthetic inputs. Hardware checks remain open for low-memory recovery,
+card contention, missing storage retries and compute dispatch. Measure
+frame time and skipped work on copied custom views and partially mapped
+images. A missing registration can trigger a full texture search and a
+valid view may be rejected if its layout or coverage cannot be proved.
+
+The [memory ledger](docs/memory-ledger.md) describes how to count resident
+backing once across CPU and GPU aliases. Shadow remains observational.
+The [texture proposal](docs/texture-optimization.md) separates runtime mip
+cuts, offline static assets and game-generated targets. No new eviction or
+allocation policy was enabled. No game assets, console packages, device
+settings or saves were changed for this follow-up.
+
+Keep the existing local port and main at `93d1a9a` as separate controls.
+For Raiders, record actual reflection and ink settings and change only
+one at a time on the camp, island, return and reload route. Compare the
+process low-water mark and frame times alongside visual and gameplay
+checks. Active budgets, file-backed reconstruction and GPU reuse still
+need ownership evidence and independent hardware baselines.
 
 ## December 27 - H.264 submission limit
 
@@ -23,6 +816,60 @@ Configured OOM waits use one deadline per fault, not a process-wide
 retry flag. The terminal fault retains the original exception context.
 The interleaving regression and Switch build pass. This does not identify
 the cause of the wait exhaustion in older Raiders logs without a retest.
+
+## December 27 - Raiders memory and ink-map port
+
+The native working tree includes four changes adapted from
+[bl3ff0/Ounce2NX-Splatoon-Raiders](https://github.com/bl3ff0/Ounce2NX-Splatoon-Raiders/tree/e9b0f9b4fd).
+The last two hardware logs used r4 `1033a189dde4869e`. The latest stopped
+at a 64 KiB fault with zero free memory, 3,088 slab guard denials and no
+card I/O errors. The denials count attempts. The latest reflection setting
+was 256, versus 128 previously. Five matching arrays alone differ by about
+97.5 MiB. Compare the same scene and settings before attributing a gain.
+
+- Under raw staging pressure, verified physical chunks that cannot get a
+  compression slab can use an existing 64 KiB staging slot. A failed write
+  keeps the source. Watch `slab_fallback`, `raw_spilled` and `card_io_errors`.
+- Raiders 1.1.0 (version 65536) defaults to `ink:adaptive`. Its 15 hooks
+  cover allocation, sizing, clearing, scoring, area and ink detection.
+  `ink:full` disables all 15. Check paint coverage, movement, scoring and
+  island artifacts on hardware. The base camp retains its original density.
+- Raiders opts into `memory_pack_card_heap = on` with the existing 512 MiB
+  log swap. Ordinary compressed heap copies need two idle observations,
+  or five after a restore, with 15 seconds between completed scans. GPU
+  tags and restore slots are excluded. The writer flushes and reads back
+  before releasing RAM. The reader handles demand before prefetch. Check
+  `heap card` spill, restore and released KiB alongside fault retries.
+- Below 350 MiB, early scans can run every 250 ms with more candidates and
+  shorter steady cold age. Below 200 MiB, finalized runs get a bounded pass
+  before a failed allocation. Reversible compression requires valid backing
+  and excludes live, held, pinned and reused pages. `finalized pools packed`
+  counts cumulative saved chunks. The 16 MiB physical fault reserve remains.
+
+Nine focused C11 suites passed. Python discovery ran 433 tests with four
+skips. All 47 cave sources matched. The generated 65536 configuration
+passed the runtime patch planner with 15 adaptive hooks and zero original
+mode hooks. The isolated patched-uam build and runtime link inventory passed.
+The port awaits Switch 1 testing. No package was deployed.
+
+Arthur's branch was reviewed separately. `rt_views` stops at the first
+empty color target. The [sparse attachment fix](https://github.com/arthur-moebios/Ounce2NX/commit/6348556b68d455b30d58fcce3acc1f5bff9bcd32)
+needs an attachment-gap reproduction.
+
+[Arthur's 4 KiB mip reclamation](https://github.com/arthur-moebios/Ounce2NX/commit/c0c53d2d9b253cdc1b852c9dfffcfa73b745c45a)
+is now in `cut_drop`. After the retained image is built, the direct lazy
+heap can return resident pages wholly inside the omitted levels at either
+edge. This requires the boot-tested hole table. Skip compressed or busy
+chunks, shared pools, GPU blocks and their padding, pending maps, premaps,
+retained blocks and non-plain mappings. The game's own memory still uses
+64 KiB chunks. A later fill preserves the surrounding data.
+
+`texture_size: lazy heap edge pages returned_KiB` is cumulative and already
+included in the total given back. Compare it with free memory and remap
+failures under identical settings. Host tests covered all byte alignments
+for six cut lengths, failed unmaps, protected records and adjacent data.
+A simulated mapping test covered repeat cuts and whole drops after partial
+ones. Switch 1 texture readback, rendering and memory gains await testing.
 
 ## December 27 - r4 own-memory boot hotfix
 

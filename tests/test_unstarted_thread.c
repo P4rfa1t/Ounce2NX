@@ -137,6 +137,8 @@ static void check_pause(bool start, Result second, bool signalled, bool allow_se
     concurrent_start = start;
     retry_rc = second;
     exited = signalled;
+    assert(live_tracked_thread(2) == !signalled);
+    assert(!live_tracked_thread(4));
     uint32_t peer = UINT32_MAX;
     Result rc = o2n_gate_pause_threads_detail(handles, allow_self ? 3 : 2, allow_self,
                                               stopped, &n, &peer);

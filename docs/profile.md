@@ -52,6 +52,21 @@ failed. By default it warns on script failure and skips unresolved optional
 swaps, keeping the original shaders. Missing required keys always stop the
 build. Pass `--strict-swaps` to fail on script errors or any missing key.
 
+A `stock.tsv` row gives an original shader key and a register cap (zero
+uses the compiler default). The builder asks the profile generator for
+`--stock-only` keys and checks that each replacement retains the original
+fragment or compute stage. Elliot guards four compute passes before any
+indirect access or atomic update. Three tables begin at bank 3 word zero
+and contain three, three and two rows. The fourth begins at word six,
+after native handles, and contains fifteen rows. For nonempty buffers the
+guard returns before accessing a base below the first GPU VA region
+(64 MiB). Empty rows and valid 64-bit bases remain unchanged. Addresses
+above the floor and native handles still require valid mappings. Skipping
+a pass can leave output stale, so check the scene for missing draws.
+The generator verifies normalized source digests before writing any
+replacement. Original translations and bindings stay intact. An SD `shaders.fix.pack`
+takes precedence over a wrapper's embedded patch.
+
 The Fire Emblem profile uses `ibl:full` and `ibl:fast` for alternate
 Queue 2 IBL compute variants. `spcf:ultra` also selects optimized
 lighting and compute passes, and `ao:off` selects the ambient
@@ -141,17 +156,19 @@ Everything else goes to the console in `game.ini` (`sdftp.py push-ini`, no
 new title needed). A key `sdftp.py` does not know stops the write, so none
 is left out:
 
-- memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`;
+- memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`, `menu_memory`;
 - `hide_dlc_settings = on | off` (default `off`) hides the DLC switches in
   Settings. Version selection remains available when multiple versions are
   switchable. This leaves installed DLC and its enabled state unchanged.
 - settings defaults: `performance_profile`, `render`, `dynamic_floor` and
-  `texture_size = full | 2048 | 1024 | 512 | 256`. Dynamic resolution and the
+  `texture_size = full | 2048 | 1024 | 512 | 256 | 128`. Dynamic resolution and the
   FPS limit have runtime defaults and can be set in the player's
   `settings.ini`. The upscaler comes from the default option in the
   profile's upscale group.
-  Mip cuts apply only to eligible textures with power-of-two dimensions.
-  A numeric texture limit drops larger mip levels from eligible textures to save memory.
+  Runtime mip cuts apply only to eligible textures with power-of-two dimensions.
+  A numeric limit selects a smaller existing mip level where possible.
+  Short chains and long strips can remain above the selected limit.
+  See the [texture proposal](texture-optimization.md) for examples and offline checks.
   The player's `settings.ini` can override this default.
 - patches, options, scene sizes, up to 256 shader swaps and GPU switches.
 
@@ -187,8 +204,12 @@ from CPU staging to block-linear virtual textures. Fills, buffers and
 ambiguous texture aliases keep their original bytes.
 
 With `memory = lazy`, the following profile keys are copied to `game.ini`.
-Both experimental switches default to `off`.
 
+- `gpu_queue_scratch_kib = 0 | 8..128` caps the first queue's scratch per
+  warp in KiB. Zero (default) keeps the budget selected from the shader pack.
+  Check the graphics and compute maxima in the NVN log before lowering the cap.
+  Graphics shaders above it are skipped. Larger compute shaders can still use
+  a separate queue within its supported limit.
 - `shader_memory_compact = on | off` defaults to off. It compresses raw shader
   prefetch entries in RAM, starts code storage at 512 KiB and uses the small
   queue scratch allocation. Larger graphics shaders on the main queue request
@@ -202,7 +223,8 @@ Both experimental switches default to `off`.
   swap sizes unchanged.
 - `memory_pack_early = on | off` starts background LZ4 packing of cold
   `MapPhysicalMemory` chunks below 2048 MiB free. The supervisor samples
-  at most once per 500 ms. Urgent reclaim and pending card reads take
+  every 500 ms, or every 250 ms below 350 MiB. Below 200 MiB it can also
+  pack eligible data from finalized pools. Urgent reclaim and pending card reads take
   priority. Use this for games with a long menu before a large allocation.
 - `shader_code_giveback = on | off` defaults to `on`. Set it to `off` to
   keep the original shader bytes when a game reuses its code storage.
@@ -214,10 +236,35 @@ Both experimental switches default to `off`.
   retained textures, unknown or live descriptors, and GPU-visible windows
   are excluded. A `backing` diagnostic alone does not establish eligibility.
   The next CPU access or GPU window map restores the needed chunks.
-  Direct physical pools remain pinned. Check the periodic `gpu_cold:`
+  Direct physical pools stay pinned unless sparse pools are enabled.
+  Check the periodic `gpu_cold:`
   counts and maximum chunk restore time on hardware. The runtime
   default is `off`. Fire Emblem and Persona 3 Reload set `on`
   explicitly.
+- `gpu_cold_pools = on | off` defaults to `off` and requires `gpu_cold = on`.
+  For eligible GPU-only physical pools of at least 256 KiB with a single-level
+  first texture, the runtime reserves a sparse GPU address and maps the
+  textures in 64 KiB runs on use. Below 768 MiB free, idle pools can shed
+  their mappings after all queues complete. Under pressure the supervisor
+  prioritizes full unmapped chunks for compression and SD swap. Both
+  sparse paths accept generic block-linear assets in `0x21` pools. In
+  `0xa1` pools they also exclude renderable formats and storage images.
+  Compressible textures and depth targets keep ordinary mappings.
+  The `NVN: cold pools` log separates mapped GPU bytes from cumulative
+  `net_reclaimed_mib` after compression slab costs. Restores can cause stalls.
+- `gpu_late_textures = on | off` defaults to `off`. Other eligible pools,
+  including small and mipmapped textures up to 16 MiB per image, can defer
+  block creation until first use or idle graphics service time. Idle work
+  requires normal pressure and free memory at or above both 512 MiB and
+  `reclaim_urgent_below_mib`. Their GPU
+  addresses stay stable across descriptor copies. Once mapped, these blocks
+  stay until pool retirement. The `NVN: late textures` log counts texture
+  creations and pool warm-ups separately.
+
+Both options need lazy memory, physical RAM compression and successful
+GPU page mapping, give-back and image mapping self-tests. Linear, display,
+video and compressible layouts use the existing paths. Splatoon Raiders
+enables both options. Verify scene transitions and memory logs on hardware.
 
 With `memory_pack_early = on`, setting `reclaim_urgent_below_mib` also
 allows recent physical pages below that free-memory threshold to enter
@@ -231,13 +278,32 @@ vibration filter.
 
 `ram_compression = on | off` supplies the player's default for ordinary
 lazy-heap compression. The supervisor waits for a nonempty heap, then
-uses a separate 32 MiB address range with 8–64 KiB chunks. It packs
+uses a separate 32 or 64 MiB address range with 8–64 KiB chunks. It packs
 unchanged chunks below 512 MiB free and stops packing if system resource
 headroom reaches 4 MiB. This uses direct heap mappings and the existing
 unpin trampoline. The log reports startup or fallback. Physical-memory
 compression keeps its independent store, compaction below 48 MiB and
 optional SD spill (`memory_pack_card_mib`, default 0, threshold
-`memory_pack_card_below`, default 128 MiB).
+`memory_pack_card_below`, default 128 MiB). All shipped profiles that enable
+SD spill use 512 MiB (8192 slots). Each profile keeps its own pressure
+threshold. Omitted or zero capacity leaves spill disabled. Existing SD
+configurations keep their saved value until `game.ini` is updated.
+
+Both lazy-heap store sizes allow ordinary CPU copies to share the last
+4 KiB page in 512-byte units. The length header is included. GPU-tagged
+copies keep private pages. The final 256 KiB remains available for four
+restore slots. If the extra tables and restore input buffer cannot be
+allocated, compression continues with private pages. The supervisor
+verifies the stored bytes before unmapping the source. Restores retain
+the copy on failure. A returned unit frees physical memory only after
+the supervisor successfully unmaps its empty page.
+
+On a waiting map request the supervisor can finish a reclaim pass once it
+has returned 16 MiB net since the last new wait. Another adaptive pass
+within two seconds doubles the target up to 64 MiB. After two seconds
+it resets to 16 MiB. GPU pressure, rapid drops and active pool forecasts
+keep the existing urgent policy. Retry deadlines and the fault reserve
+are unchanged.
 
 `memory_pack_burst = auto` uses recent refault and SD-read costs to
 moderate low-memory packing. Failed maps and rapid drops in free memory
@@ -246,8 +312,31 @@ Fire Emblem and Persona 3 Reload profiles set `auto`. See
 [SD writes and memory packing](engine-switches.md) for the other modes,
 swap layout and read options, and log write/sync intervals.
 
-With SD spill enabled, the runtime accepts only
-`memory_pack_card_read = blob` and `memory_pack_card_readahead = 0`.
+The generator and runtime accept only `memory_pack_card_read = blob` and
+`memory_pack_card_readahead = 0`. Omit both to use these defaults. Replace
+`page` and nonzero read-ahead in old profiles before generating `game.ini`.
+These options do not change the choice between `log` and `scatter` layouts.
+
+`lazy_alias`, `zram_parallel`, `zram_pools` and `zalias_probe` are deprecated.
+Existing `game.ini` files still accept `on` and `off`. The generator checks
+these keys in old profiles and omits them from new output. The direct heap
+uses a serialized restore path. Set `gpu_cold` explicitly to enable GPU cold
+reclaim. No legacy flag enables it automatically.
+
+`memory_pack_card_heap = on` also allows ordinary lazy-heap copies to use the
+same file. It defaults to `off` and requires `ram_compression = on`, the log
+layout and a nonzero OOM wait. The writer checks the flushed copy before
+releasing RAM. Recently restored chunks need five idle observations instead
+of two. GPU-tagged copies and the restore reserve stay in RAM.
+
+Ordinary heap writes stop at 75% slot occupancy. A map or GPU pressure
+request with at most 16 MiB free permits a heap batch of up to four eligible
+copies through 87.5% occupancy. At 512 MiB the two limits are 6144 and 7168
+slots. A pending read or busy writer defers the request. Memory recovery
+above 16 MiB cancels it. An early scan cannot increment page age. This
+preserves the 3 GiB cumulative heap write limit and leaves the final eighth
+of the log available to other spill paths. Count RAM released only after verification.
+
 The runtime schedules its own prefetch. Diagnostics flushes and reads back each spill to
 verify its compressed bytes. Normal runs batch flushes, check the
 compressed CRC on read, and check the decoded contents before restoring
@@ -286,6 +375,32 @@ the GPU and timing keys:
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |
 | `nvn_command_min = 512 \| 1024 \| 2048 \| 4096 \| 8192` | the smallest piece of command memory the game asks for at a time (default `512`) |
 | `caller_priority = current` | after a wait for the graphics thread, a game thread keeps the priority it has then instead of getting back the one the game gave it. Only for a game that runs worse without this line |
+
+### Menu memory and dynamic scene control
+
+`menu_memory = OFFSET SIZE` requests a range of the lazy heap in bytes.
+Use up to eight non-overlapping, 4 KiB-aligned ranges in priority order.
+Use only known GPU or audio buffers for the selected build. Stack mirrors
+and permission changes cannot use isolated transfer memory. Verify that
+each device mapping stays within one memory type.
+
+With `memory = lazy` and 64 KiB chunks, the runtime reserves a separate
+game-visible view automatically, regardless of the deprecated `lazy_alias`
+setting. A helper lends whole ranges while leaving at least 128 MiB for
+HOME and applets at allocation time. The kernel closes the session when
+the title exits or crashes, releasing the helper. Chunks touching a loan
+stay out of reclaim and compression. If no range can be lent, the game
+keeps the direct heap. Physical mappings outside the lazy heap are unchanged.
+Install a rebuilt title with the helper SVCs in its NPDM before using this
+feature for the first time.
+
+`dyn_ctl = OFFSET` selects an eight-byte-aligned pointer slot relative to
+`main`. Zero or omission disables the controller. Pair this key with the
+matching version's patches that read the runtime scale at entry offset
+`+20`. The controller uses completed GPU submit times and frame times
+without display waits. It moves in steps of 1/40, with a ceiling of 39/40,
+using the entry's minimum scale at `+44`. This interface assumes the
+matching controller layout and a 30 fps budget.
 
 ### Boot and console mode
 
@@ -386,7 +501,8 @@ values at matching block and event IDs. `full=0` retains only the original
 
 ## Options
 
-An option is a row in the settings app that turns patches on or off:
+A profile can declare up to 96 options across all its files. Each choice
+in a group counts as one option. Options can turn patches on or off.
 
 ```
 option = <name> <on|off> <Label>

@@ -62,6 +62,7 @@ typedef struct {
 typedef struct {
     uint32_t in_cap; /* bytes per input buffer */
     int32_t nout;
+    uint32_t decode_mask; /* indices available for decoding, independent of SDK indices */
     bool started, in_eos, tex_rel, out_signaled;
     int32_t infree[O2N_MV_NIN], ninfree;
     bool inown[O2N_MV_NIN];       /* acquired by the client, not sent yet */
@@ -94,6 +95,12 @@ uint32_t o2n_mv_send(O2nMvCore *c, int32_t i, int32_t off, int32_t size, int64_t
 /* Decoder thread: the head packet and a free slot (marked used), when both
    exist. An end-of-stream packet without real data comes back with size 0. */
 bool o2n_mv_take(O2nMvCore *c, O2nMvPacket *pk, int32_t *slot);
+
+/* Restrict future takes to backed slots only when at least two exist.
+   Keep growth possible with one buffer; ready and acquired slots retain
+   their indices and backing. Move the reservation to a free backed slot. */
+bool o2n_mv_reuse_output(O2nMvCore *c, const uint32_t *cap, uint32_t need,
+                         int32_t *slot);
 
 /* Decoder thread: a taken packet is done; got: the slot holds a picture.
    Returns the events to raise now, as 1 << O2N_MV_EV_*. */

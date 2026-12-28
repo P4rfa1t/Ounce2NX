@@ -78,7 +78,8 @@ Commands:
                               delete what the app made for the game on this
                               computer: nsp, pack (its own, never one chosen
                               by hand), work (the shader work files), movies
-                              (its movie pack); never the dump or the profile
+                              (its movie pack), or profile (a removable
+                              custom profile only). The dump is preserved.
   push <folder> <what> [--anyway]
                               copy to the card: game, code, ini, nsp, pack,
                               fix, movies, romfs, dlc (scripts/sdftp.py), or
@@ -165,9 +166,8 @@ Commands:
                               are (error recorded: every part has one). For
                               whoever makes the profile: the desktop app
                               does not run it
-  new-game                    gone (error "gone"): a game needs its own
-                              patches, which a front end cannot make; a
-                              profile comes with Ounce2NX (docs/profile.md)
+  new-game <path> <name>      create a local profile from a dump folder or NUP.
+                              For a NUP, run nup afterwards to extract it.
   adopt-local <checkout>      copy each game's local.ini from another
                               checkout where this one has none, and the
                               profiles made there (pack-game.py new) it lacks
@@ -202,7 +202,8 @@ Commands:
 
 Every push also copies the settings app (build/Ounce2NX.nro) when it is
 built and the card's differs: it shows only the rows its own code knows.
-A packed game (local.ini packed on or unset) has one part, the title,
+The default is packed off (runtime only).
+A packed game (local.ini packed on) has one part, the title,
 which carries the rest: its pushes send only the title (game, changed and
 nsp; the others
 copy nothing), not the settings app (the title installs its own), and a
@@ -952,7 +953,7 @@ def game_info(folder):
         "frame_generation": keys.get("frame_generation", "").split(" #", 1)[0].strip() in
         ("off", "quality", "performance"),
         "local": local,
-        # The title carries the game's files (local.ini packed; unset: on).
+        # The title carries the game's files (local.ini packed; unset: off).
         "packed": profile_mod().packed(local),
         # The module dump NSP does (module_dump_packed; unset: as the title).
         "module_dump_packed": profile_mod().module_dump_packed(local),
@@ -6760,7 +6761,7 @@ def main(argv):
         if via:
             # The way the front end chose, for the checks as for the copies.
             os.environ["O2N_VIA"] = via
-        emit("hello", protocol=PROTOCOL, engine="o2n-engine", repo=REPO,
+        emit("hello", protocol=PROTOCOL, new_game=True, engine="o2n-engine", repo=REPO,
              commit=git_commit(REPO), source=checkout_source(REPO),
              version=runtime_version(), platform=platform_name())
         if not args or (args[0] not in COMMANDS and args[0] not in CARD_COMMANDS):

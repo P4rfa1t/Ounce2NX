@@ -69,10 +69,10 @@ uint32_t o2n_option_rows(const O2nGameInfo *gi, O2nOptionRow *rows, uint32_t cap
                 r->none_member = (int)m;
                 continue;
             }
-            r->member[r->count++] = m;
+            r->member[r->count++] = (uint8_t)m;
         }
         if (!r->count) { /* nothing but the game's own code: an ordinary member */
-            r->member[r->count++] = (uint32_t)r->none_member;
+            r->member[r->count++] = (uint8_t)r->none_member;
             r->none_member = -1;
         }
     }

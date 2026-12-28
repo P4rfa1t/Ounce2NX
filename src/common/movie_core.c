@@ -7,6 +7,7 @@ void o2n_mv_init(O2nMvCore *c, uint32_t in_cap, int nout)
     memset(c, 0, sizeof(*c));
     c->in_cap = in_cap;
     c->nout = nout > 0 && nout <= O2N_MV_NOUT ? nout : O2N_MV_NOUT;
+    c->decode_mask = (1u << c->nout) - 1;
     for (int i = 0; i < O2N_MV_NIN; i++) {
         c->infree[i] = i;
     }
@@ -118,7 +119,7 @@ bool o2n_mv_take(O2nMvCore *c, O2nMvPacket *pk, int32_t *slot)
     }
     int32_t s = -1;
     for (int32_t k = 0; k < c->nout && s < 0; k++) {
-        if (!c->out[k].used) {
+        if ((c->decode_mask & (1u << k)) && !c->out[k].used) {
             s = k;
         }
     }
@@ -135,6 +136,37 @@ bool o2n_mv_take(O2nMvCore *c, O2nMvPacket *pk, int32_t *slot)
         pk->size = 0;
     }
     *slot = s;
+    return true;
+}
+
+bool o2n_mv_reuse_output(O2nMvCore *c, const uint32_t *cap, uint32_t need,
+                         int32_t *slot)
+{
+    uint32_t mask = 0;
+    int32_t donor = -1;
+    for (int32_t k = 0; k < c->nout; k++) {
+        if (cap[k] >= need) {
+            mask |= 1u << k;
+            if (k == *slot || (!c->out[k].used && donor < 0)) {
+                donor = k;
+            }
+        }
+    }
+    if (mask && (mask & (mask - 1))) {
+        c->decode_mask = mask;
+    } else if (mask) {
+        /* A texture client can retain its last picture until the next one.
+           Keep an unbacked slot available so the worker can retry growth. */
+        c->decode_mask = (1u << c->nout) - 1;
+    }
+    if (donor < 0) {
+        return false;
+    }
+    if (donor != *slot) {
+        c->out[*slot].used = 0;
+        c->out[donor].used = 1;
+        *slot = donor;
+    }
     return true;
 }
 
@@ -251,6 +283,7 @@ void o2n_mv_reset(O2nMvCore *c, uint64_t now, bool close)
         c->inown[i] = false;
     }
     c->ninfree = O2N_MV_NIN;
+    c->decode_mask = (1u << c->nout) - 1;
     c->noutq = 0;
     c->npend = 0;
     c->in_eos = false;

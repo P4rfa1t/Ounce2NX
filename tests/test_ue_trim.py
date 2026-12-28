@@ -235,6 +235,7 @@ class TrimTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "bad patch"):
                     run(source, "--out", out, "--map-prefix", "MAP/A")
             self.assertFalse(list(out.glob("Test_999_P.*")))
+            self.assertFalse(list(out.glob(".ue-*-*")))
             run(source, "--out", out, "--map-prefix", "MAP/A")
             run(source, "--out", out, "--map-prefix", "MAP/", "--patch-suffix", "_998_P",
                 "--exclude-utoc", first, "--verify")
@@ -247,6 +248,17 @@ class TrimTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no matches"):
                 run(source, "--out", out, "--map-prefix", "MAP/", "--patch-suffix", "_997_P",
                     "--exclude-utoc", first, "--exclude-utoc", second)
+
+    def test_staged_comparison_checks_tail_and_length(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "0"
+            data = b"a" * trim.BLOCK + b"b"
+            path.write_bytes(data)
+            chunk = trim.ChunkInfo(len(data), b"", path)
+            self.assertTrue(chunk.matches(data))
+            self.assertFalse(chunk.matches(data[:-1] + b"c"))
+            path.write_bytes(data + b"d")
+            self.assertFalse(chunk.matches(data))
 
     def test_triad(self):
         d, _ = fixture()

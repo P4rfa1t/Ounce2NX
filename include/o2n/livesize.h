@@ -75,6 +75,8 @@ typedef struct {
     uint64_t last_of;   /* the present the last figure looked at timed */
     uint64_t hold_to;   /* figures of presents before this one are of an older size */
     uint64_t downs, ups;
+    uint64_t last_up;    /* detect a quick reversal, ignoring stale samples */
+    bool retry_up;       /* require one longer light streak after a reversal */
 } O2nLiveSize;
 
 /* Render size rw x rh, floor fw x fh (the render size or larger: fixed),

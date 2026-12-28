@@ -21,7 +21,7 @@
 /* Configure once before starting the game. */
 void o2n_reclaim_audit_enable(bool enabled, bool hold);
 void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below, uint32_t piece_kib,
-                           uint32_t layout, bool warm);
+                           uint32_t layout, bool warm, bool heap);
 uint64_t o2n_reclaim_card_space(uint64_t count);
 void o2n_reclaim_card_start(void);
 void o2n_reclaim_card_stop(void);
@@ -101,6 +101,7 @@ static inline bool o2n_reclaim_probe_matches(const O2nReclaimProbe *p, uint64_t 
 /* Supervisor thread, every poll: a pass when the free memory is below the
    reclaim mark (and the last pass is not too recent). */
 void o2n_reclaim_tick(void);
+bool o2n_reclaim_texture_idle(uint64_t left);
 /* Whether a pass for a failed map (oom_want, o2n/commit.h) may run now: the
    last one was 20 ms ago and gave memory back, or 100 ms ago. With
    memory_wait_wake the supervisor runs its tick at once when it may. */
@@ -142,6 +143,13 @@ static inline uint64_t o2n_reclaim_pause_budget(uint64_t requested, bool backgro
 static inline bool o2n_reclaim_paced(bool failed, bool service, bool falling, uint64_t available)
 {
     return !failed && !service && !falling && available > (32ull << 20);
+}
+
+/* Limit stable supervisor sweeps above the low watermark. Reserve the
+   second half for compression so fragmented zero runs cannot starve it. */
+static inline uint64_t o2n_reclaim_regular_ns(bool paced, uint64_t available)
+{
+    return paced && available >= (128ull << 20) ? 120000000ull : 0;
 }
 
 static inline void o2n_reclaim_pace(uint64_t *pause_ns, uint64_t *gap_ns)
@@ -191,12 +199,56 @@ static inline bool o2n_gpu_cold_allowed(uint64_t size, uint32_t idle, int live,
     return size >= O2N_GPU_COLD_MIN && idle >= 300 && live == 0 && !writable && fenced;
 }
 
-/* Partial or full backing alone is not evidence of a drained texture pool. */
+/* The graphics mailbox must yield after a short backing attempt even when
+   reclaim is still making progress. The supervisor's urgent work continues. */
+#define O2N_GPU_BACKING_MAX_MS 200u
+
+static inline unsigned o2n_gpu_backing_cap(unsigned ms)
+{
+    return ms < O2N_GPU_BACKING_MAX_MS ? ms : O2N_GPU_BACKING_MAX_MS;
+}
+
+/* Partial or full backing alone is not evidence of a drained texture pool.
+   In particular 0xe2 carries NVN_POOL_SHADER_CODE, so a drained texture
+   history cannot establish that no shader code or opaque addresses exist. */
 static inline bool o2n_gpu_cold_partial(uint32_t flags, uint64_t size, uint64_t pages,
                                         uint64_t texture_bytes, bool drained)
 {
     return flags == 0x21 && !(size & 65535u) && pages && pages <= size / 4096 &&
            texture_bytes && drained;
+}
+
+/* Multiple blockers can apply to one periodic sample. Do not confuse
+   the whole-pool LZ4 diagnostics with partial chunk eligibility. */
+enum {
+    O2N_COLD_FLAGS = 1u, O2N_COLD_BACKING = 2u, O2N_COLD_UNTRACKED = 4u,
+    O2N_COLD_TEXTURE = 8u, O2N_COLD_DESC = 16u, O2N_COLD_MAPPED = 32u,
+    O2N_COLD_WRITE = 64u, O2N_COLD_FENCE = 128u, O2N_COLD_RECENT = 256u,
+    O2N_COLD_UNKNOWN_DESC = 512u
+};
+
+typedef struct {
+    uint64_t bytes, pages, texture_bytes;
+    uint32_t flags, idle;
+    int live;
+    bool known, tracked, active, descriptors, mapped, writable, fenced;
+} O2nColdSample;
+
+static inline unsigned o2n_gpu_cold_blockers(O2nColdSample s)
+{
+    unsigned mask = 0;
+    if (s.flags != 0x21) mask |= O2N_COLD_FLAGS;
+    if (!s.known || s.bytes < O2N_GPU_COLD_MIN || (s.bytes & 65535u) ||
+        !s.pages || s.pages > s.bytes / 4096) mask |= O2N_COLD_BACKING;
+    if (!s.tracked || !s.texture_bytes) mask |= O2N_COLD_UNTRACKED;
+    if (s.active) mask |= O2N_COLD_TEXTURE;
+    if (s.live > 0 || s.descriptors) mask |= O2N_COLD_DESC;
+    if (s.live < 0) mask |= O2N_COLD_UNKNOWN_DESC;
+    if (s.mapped) mask |= O2N_COLD_MAPPED;
+    if (s.writable) mask |= O2N_COLD_WRITE;
+    if (!s.fenced) mask |= O2N_COLD_FENCE;
+    if (s.idle < 300) mask |= O2N_COLD_RECENT;
+    return mask;
 }
 
 void o2n_reclaim_pack_setup(bool early, uint32_t burst_mode);
@@ -229,9 +281,15 @@ static inline uint64_t o2n_pack_ask_gap_ns(uint64_t available)
     return available < (64ull << 20) ? 20000000ull : 100000000ull;
 }
 
+static inline bool o2n_pack_tight(uint64_t left)
+{
+    return left < (350ull << 20);
+}
+
 static inline bool o2n_pack_early_due(bool enabled, uint64_t free_bytes, uint64_t elapsed_ns)
 {
-    return enabled && free_bytes < (2048ull << 20) && elapsed_ns >= 500000000ull;
+    uint64_t gap = o2n_pack_tight(free_bytes) ? 250000000ull : 500000000ull;
+    return enabled && free_bytes < (2048ull << 20) && elapsed_ns >= gap;
 }
 
 /* Enter a falling low-water window immediately, then bound scan frequency. */
@@ -272,6 +330,25 @@ bool o2n_heap_room(uint64_t a, uint64_t b, uint64_t margin);
 /* The reclaim's checks for a give-back in a pause (RAM compression's
    self-test uses them too). */
 const O2nReclaimOps *o2n_reclaim_ops(void);
+
+/* Supervisor only. Pair around a single mapping check or chunk read. */
+bool o2n_reclaim_read_begin(void);
+void o2n_reclaim_read_end(bool boosted);
+
+/* Owner releases from C signal waiters. Assembly releases are detected on
+   the short fallback poll. Call only after leaving the exception slot. */
+#define O2N_PHYS_POLL_NS 200000ull
+static inline uint64_t o2n_phys_wait_slice(uint64_t owner, uint64_t tls, uint64_t elapsed,
+                                          uint64_t timeout)
+{
+    if (!owner || owner == tls || elapsed >= timeout) {
+        return 0;
+    }
+    uint64_t left = timeout - elapsed;
+    return left < O2N_PHYS_POLL_NS ? left : O2N_PHYS_POLL_NS;
+}
+
+void o2n_phys_wait(uint64_t tls, uint64_t timeout_ns);
 
 /* Taken around anything that pauses the game's threads (the reclaim and
    the stall report), so one never resumes a thread the other paused. */

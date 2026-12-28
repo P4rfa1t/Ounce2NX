@@ -3,8 +3,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifndef __cplusplus
+#include <stdatomic.h>
+#endif
 
 #include "o2n/gpu_cold_pool.h"
+#include "o2n/lend.h"
 #include "o2n/nvn_abi.h"
 
 /* Only formats with an independent exact readback test may opt in. */
@@ -75,6 +79,209 @@ static inline bool o2n_nvn_copy_base_view(const NvnView *v, uint32_t format)
             (format == NVN_FORMAT_RGBA8 && v->format == NVN_FORMAT_RGBA8_SRGB) ||
             (format == NVN_FORMAT_RGBA8_SRGB && v->format == NVN_FORMAT_RGBA8)) &&
            (!(v->set & NVN_VIEW_TARGET) || v->target == NVN_TARGET_2D);
+}
+
+/* Check the base before adding a texture or view offset. GPU addresses
+   are 40-bit on Maxwell; a missing base must never become a small VA. */
+static inline uint64_t o2n_nvn_image_address(uint64_t base, uint64_t off, uint64_t size)
+{
+    const uint64_t end = 1ull << 40;
+    return base && base < end && off < end - base && size && size <= end - base - off
+               ? base + off : 0;
+}
+
+/* A null base plus any legal NVN pool offset is below 4 GiB. A genuine
+   low mapping still wins, but no untracked low TIC can reach the GPU. */
+static inline uint64_t o2n_nvn_tic_limit(uint64_t failed)
+{
+    return failed < (1ull << 32) ? (1ull << 32) : failed;
+}
+
+/* A descriptor rejection has its own diagnostic. Count it as a skipped
+   dispatch without labelling the descriptor as a buffer. */
+#define O2N_NVN_DESCRIPTOR_SKIP UINT64_MAX
+
+/* Register-indexed texture and image instructions can read descriptors
+   which are absent from the CPU-visible binding records. Decode Maxwell
+   high words (the scheduling word is handled by the caller). */
+static inline bool o2n_nvn_opaque_texture_op(uint32_t op)
+{
+    switch (op & 0xfff80000u) {
+    case 0xdeb80000u: /* TEX.B */
+    case 0xdef80000u: /* TLD4.B */
+    case 0xde780000u: /* TXD.B */
+    case 0xdf600000u: /* TMML.B */
+    case 0xdf500000u: /* TXQ.B */
+        return true;
+    }
+    return (op & 0xff780000u) == 0xdd380000u || /* TLD.B, optional LOD */
+           (op & 0xffe80000u) == 0xeb000000u || /* SULD register handle */
+           (op & 0xffe80000u) == 0xeb200000u || /* SUST register handle */
+           (op & 0xfff80000u) == 0xeb500000u || /* SURED.B */
+           (op & 0xff000000u) == 0xea000000u;   /* SUATOM register handle */
+}
+
+/* A failed whole mapping has exactly one retry deadline per generation.
+   A nonzero deadline is required even for explicit address demand. */
+static inline bool o2n_nvn_pool_retry_due(uint64_t retry, uint64_t now)
+{
+    return retry && now >= retry;
+}
+
+/* Non-sparse 2D mip storage in deko3d 0.5.0. Each level starts on a
+   512-byte GOB, with the block height reduced independently per level. */
+typedef struct {
+    uint64_t offset, bytes;
+    uint32_t columns, rows, gob_rows;
+} O2nNvnCopyMip;
+
+static inline bool o2n_nvn_copy_mip(O2nNvnCopyMip *m, uint32_t width, uint32_t height,
+                                    uint32_t level, uint32_t bw, uint32_t bh, uint32_t bpb,
+                                    uint32_t tile_h, uint64_t storage, const NvnCopyRegion *r)
+{
+    if (!width || !height || level >= 32 || !bw || !bh || !bpb || bpb > 16 || tile_h > 5 ||
+        r->x < 0 || r->y < 0 || r->z || r->depth != 1 || r->width <= 0 || r->height <= 0) {
+        return false;
+    }
+    uint64_t offset = 0;
+    for (uint32_t i = 0; i <= level; i++) {
+        uint32_t cols = (width - 1) / bw + 1, rows = (height - 1) / bh + 1;
+        while (tile_h && (8u << (tile_h - 1)) >= rows) {
+            tile_h--;
+        }
+        uint32_t gob_rows = 8u << tile_h;
+        uint64_t pitch = ((uint64_t)cols * bpb + 63) & ~63ull;
+        uint64_t padded = ((uint64_t)rows + gob_rows - 1) & ~(uint64_t)(gob_rows - 1);
+        if (pitch > (storage - offset) / padded) {
+            return false;
+        }
+        uint64_t bytes = pitch * padded;
+        if (i == level) {
+            if ((uint64_t)r->x + r->width > width || (uint64_t)r->y + r->height > height ||
+                r->x % bw || r->y % bh) {
+                return false;
+            }
+            *m = (O2nNvnCopyMip){offset, bytes, cols, rows, gob_rows};
+            return true;
+        }
+        offset += bytes;
+        width = width > 1 ? width >> 1 : 1;
+        height = height > 1 ? height >> 1 : 1;
+    }
+    return false;
+}
+
+static inline bool o2n_nvn_copy_whole_mip(const O2nNvnCopyMip *s, const O2nNvnCopyMip *d,
+                                          const NvnCopyRegion *sr, const NvnCopyRegion *dr,
+                                          uint32_t bw, uint32_t bh)
+{
+    return !sr->x && !sr->y && !dr->x && !dr->y && s->bytes == d->bytes &&
+           s->columns == d->columns && s->rows == d->rows && s->gob_rows == d->gob_rows &&
+           ((uint32_t)sr->width - 1) / bw + 1 == s->columns &&
+           ((uint32_t)sr->height - 1) / bh + 1 == s->rows &&
+           ((uint32_t)dr->width - 1) / bw + 1 == d->columns &&
+           ((uint32_t)dr->height - 1) / bh + 1 == d->rows;
+}
+
+/* Each pool generation owns its outstanding exports. A whole-pool retry
+   must not clear an unrelated texture promotion or partial buffer failure.
+   The aggregate is a count, so unrelated completions cannot lose a failure. */
+typedef struct {
+    uint64_t request[4];
+    uint64_t overflow;
+} O2nNvnExportFailures;
+
+#define O2N_NVN_EXPORT_POOL UINT64_MAX
+#define O2N_NVN_EXPORT_TEXTURE (1ull << 63)
+
+static inline uint64_t o2n_nvn_texture_export(uint32_t slot, uint32_t gen)
+{
+    return O2N_NVN_EXPORT_TEXTURE | ((uint64_t)gen << 24) | slot;
+}
+
+static inline uint64_t o2n_nvn_buffer_export(uint64_t off, uint64_t size)
+{
+    /* Store the size as well so a shorter retry cannot resolve a larger
+       failure. An unrepresentable request requires a whole-pool mapping. */
+    if (!size) {
+        size = 1;
+    }
+    return off < (1ull << 31) && size <= UINT32_MAX ? (off << 32) | size : O2N_NVN_EXPORT_POOL;
+}
+
+static inline void o2n_nvn_export_result(O2nNvnExportFailures *f, uint32_t *pending,
+                                         uint64_t key, bool mapped)
+{
+    unsigned free_slot = 4;
+    for (unsigned i = 0; i < 4; i++) {
+        uint64_t old = __atomic_load_n(&f->request[i], __ATOMIC_ACQUIRE);
+        if (old == key) {
+            if (mapped && __atomic_compare_exchange_n(&f->request[i], &old, 0, false,
+                                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                __atomic_sub_fetch(pending, 1, __ATOMIC_RELEASE);
+            }
+            return;
+        }
+        if (!old && free_slot == 4) {
+            free_slot = i;
+        }
+    }
+    if (mapped) {
+        return;
+    }
+    /* If the first free slot was claimed concurrently, retry the other
+       slots before requiring a whole-pool mapping or retirement. */
+    __atomic_add_fetch(pending, 1, __ATOMIC_ACQ_REL);
+    for (unsigned i = free_slot; i < 4; i++) {
+        uint64_t empty = 0;
+        if (__atomic_compare_exchange_n(&f->request[i], &empty, key, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            return;
+        }
+        if (empty == key) {
+            __atomic_sub_fetch(pending, 1, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    uint64_t bit = key == O2N_NVN_EXPORT_POOL || key < O2N_NVN_EXPORT_TEXTURE ? 1 : 2;
+    if (__atomic_fetch_or(&f->overflow, bit, __ATOMIC_ACQ_REL) & bit) {
+        __atomic_sub_fetch(pending, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static inline void o2n_nvn_export_mapped(O2nNvnExportFailures *f, uint32_t *pending,
+                                         uint64_t lo, uint64_t hi, bool whole)
+{
+    if (!__atomic_load_n(pending, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    if (whole && (__atomic_fetch_and(&f->overflow, ~1ull, __ATOMIC_ACQ_REL) & 1)) {
+        __atomic_sub_fetch(pending, 1, __ATOMIC_RELEASE);
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        uint64_t key = __atomic_load_n(&f->request[i], __ATOMIC_ACQUIRE);
+        uint64_t off = key >> 32;
+        if ((key == O2N_NVN_EXPORT_POOL && whole) ||
+            (key && key < O2N_NVN_EXPORT_TEXTURE && off >= lo && off < hi &&
+             (uint32_t)key <= hi - off)) {
+            if (__atomic_compare_exchange_n(&f->request[i], &key, 0, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                __atomic_sub_fetch(pending, 1, __ATOMIC_RELEASE);
+            }
+        }
+    }
+}
+
+static inline void o2n_nvn_export_finish(O2nNvnExportFailures *f, uint32_t *pending)
+{
+    uint64_t overflow = __atomic_exchange_n(&f->overflow, 0, __ATOMIC_ACQ_REL);
+    unsigned released = (overflow & 1) + (overflow >> 1);
+    for (unsigned i = 0; i < 4; i++) {
+        released += __atomic_exchange_n(&f->request[i], 0, __ATOMIC_ACQ_REL) != 0;
+    }
+    if (released) {
+        __atomic_sub_fetch(pending, released, __ATOMIC_RELEASE);
+    }
 }
 
 /* Unmapped render pools still have an allocation identity. Engines use
@@ -369,6 +576,18 @@ static inline bool o2n_nvn_range_contains(O2nNvnRangeBounds outer, O2nNvnRangeBo
     return outer.lo <= inner.lo && inner.hi <= outer.hi;
 }
 
+/* Drop optional window padding at a loan boundary. Keep the entire
+   page-aligned request together, including its pool-relative alignment. */
+static inline O2nNvnRangeBounds o2n_nvn_lend_window(uint64_t base, O2nNvnRangeBounds window,
+                                                    O2nNvnRangeBounds seed)
+{
+    if (g_o2n_lent && o2n_nvn_range_contains(window, seed) &&
+        o2n_lend_edge(base + window.lo, base + window.hi)) {
+        return seed;
+    }
+    return window;
+}
+
 static inline bool o2n_nvn_range_covers(O2nNvnRangeBounds block, O2nNvnRangeBounds need,
                                        uint64_t align)
 {
@@ -411,7 +630,7 @@ static inline O2nNvnRangeBounds o2n_nvn_range_coalesce(O2nNvnRangeBounds need,
 
 typedef O2nNvnRangeBounds (*O2nNvnRangeQuery)(void *ctx, uint64_t off, bool padding);
 
-/* One service writer. A physical unmap announces itself before scanning the
+/* A physical unmap announces itself before scanning the
    fixed slots. Either it sees our reservation and drains it via the service,
    or we see the unmap and decline before querying any pages. */
 typedef struct {
@@ -428,6 +647,9 @@ static inline bool o2n_nvn_pinned(const O2nPremapPins *p, uint64_t addr, uint64_
 {
     for (unsigned i = 0; i < O2N_NVN_PREMAP_COUNT; i++) {
         uint64_t lo = __atomic_load_n(&p->pins[i].lo, __ATOMIC_SEQ_CST);
+        if (lo == UINT64_MAX) {
+            return true; /* a writer is still publishing its bounds */
+        }
         if (lo && lo < addr + size && addr < __atomic_load_n(&p->pins[i].hi, __ATOMIC_SEQ_CST)) {
             return true;
         }
@@ -437,8 +659,15 @@ static inline bool o2n_nvn_pinned(const O2nPremapPins *p, uint64_t addr, uint64_
 
 static inline unsigned o2n_nvn_pin(O2nPremapPins *p, uint64_t addr, uint64_t size)
 {
+    if (!addr || !size || size > UINT64_MAX - addr) {
+        return O2N_NVN_PREMAP_COUNT;
+    }
     for (unsigned i = 0; i < O2N_NVN_PREMAP_COUNT; i++) {
-        if (!__atomic_load_n(&p->pins[i].lo, __ATOMIC_SEQ_CST)) {
+        /* Reserve before writing hi so concurrent claimants cannot replace
+           each other's bounds or clear another lookup's successful pin. */
+        uint64_t empty = 0;
+        if (__atomic_compare_exchange_n(&p->pins[i].lo, &empty, UINT64_MAX, false,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
             __atomic_store_n(&p->pins[i].hi, addr + size, __ATOMIC_SEQ_CST);
             __atomic_store_n(&p->pins[i].lo, addr, __ATOMIC_SEQ_CST);
             if (!__atomic_load_n(&p->unmapping, __ATOMIC_SEQ_CST)) {
@@ -596,6 +825,34 @@ static inline bool o2n_nvn_range_unused(O2nNvnRangeUsers users)
     return !users.has_buf && !users.textures;
 }
 
+#ifndef __cplusplus
+/* Close the same gate that o2n_nvn_pin checks after publishing its slot.
+   Either that pin vetoes unlink or the lookup sees the closed gate. Only
+   the service can publish a permanent address, before returning it to a
+   game thread. Never hold the gate over a driver call. */
+static inline void o2n_nvn_winrel_end(O2nPremapPins *p)
+{
+    __atomic_sub_fetch(&p->unmapping, 1, __ATOMIC_SEQ_CST);
+}
+
+static inline bool o2n_nvn_winrel_begin(O2nPremapPins *p, O2nNvnRangeBounds bytes,
+                                        O2nNvnRangeUsers users, bool live_image, bool fenced)
+{
+    uint32_t open = 0;
+    if (!fenced || live_image || !o2n_nvn_range_unused(users) || bytes.lo >= bytes.hi ||
+        !__atomic_compare_exchange_n(&p->unmapping, &open, 1, false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        return false;
+    }
+    atomic_thread_fence(memory_order_seq_cst);
+    if (o2n_nvn_pinned(p, bytes.lo, bytes.hi - bytes.lo)) {
+        o2n_nvn_winrel_end(p);
+        return false;
+    }
+    return true;
+}
+#endif
+
 /* Bit zero covers the physical chunk containing the pool start. Both bitmaps
    use this origin, including any partial chunks at the pool's ends. */
 static inline uint64_t o2n_nvn_range_chunk_words(uint64_t base, uint64_t size, uint64_t chunk)
@@ -670,6 +927,28 @@ static inline O2nNvnRangeBounds o2n_nvn_range_full_chunks(O2nNvnRangeBounds byte
 {
     uint64_t mask = chunk - 1;
     return (O2nNvnRangeBounds){(bytes.lo + mask) & ~mask, bytes.hi & ~mask};
+}
+
+/* The interior has already been handled in whole chunks. Split the remaining
+   complete pages at a chunk boundary, even when there is no interior. */
+static inline unsigned o2n_nvn_cut_edges(O2nNvnRangeBounds pages, O2nNvnRangeBounds whole,
+                                         O2nNvnRangeBounds edges[2])
+{
+    if (pages.lo >= pages.hi) {
+        return 0;
+    }
+    if (whole.lo > whole.hi) {
+        edges[0] = pages;
+        return 1;
+    }
+    unsigned count = 0;
+    if (pages.lo < whole.lo) {
+        edges[count++] = (O2nNvnRangeBounds){pages.lo, whole.lo};
+    }
+    if (whole.hi < pages.hi) {
+        edges[count++] = (O2nNvnRangeBounds){whole.hi, pages.hi};
+    }
+    return count;
 }
 
 /* A pool has cuts or has given back memory. Preserve the normal windows

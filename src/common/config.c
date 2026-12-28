@@ -267,6 +267,25 @@ static bool parse_u64(const char *v, uint64_t *out)
     return true;
 }
 
+static bool add_menu_memory(O2nGameInfo *gi, const char *v)
+{
+    char *end;
+    uint64_t at = strtoull(v, &end, 0), size;
+    if (*v == '-' || end == v || (*end != ' ' && *end != '\t') ||
+        !parse_u64(end + strspn(end, " \t"), &size) || !size || ((at | size) & 4095) ||
+        size > UINT64_MAX - at || gi->menu_memory_n >= O2N_LEND_MAX) {
+        return false;
+    }
+    for (uint32_t i = 0; i < gi->menu_memory_n; i++) {
+        const O2nLendPlace *r = &gi->menu_memory[i];
+        if (at < r->at + r->size && r->at < at + size) {
+            return false;
+        }
+    }
+    gi->menu_memory[gi->menu_memory_n++] = (O2nLendPlace){at, size};
+    return true;
+}
+
 static int lookup(const char *v, const char *const *names, int count)
 {
     for (int i = 0; i < count; i++) {
@@ -1341,10 +1360,11 @@ static bool config_publish_changed(ConfigPair *p, const O2nConfig *cfg, const O2
 /* The settings, a line each: "key = value", or "key =" for a key the file
    gets no line of. */
 typedef struct {
-    char text[4096];
+    char text[5120];
     size_t len;
 } Lines;
 
+_Static_assert(O2N_OPTION_MAX < O2N_OPTION_FPS_HIGH, "reserve built-in patch conditions");
 _Static_assert(2048 + O2N_OPTION_MAX * (O2N_OPTION_NAME_MAX + 16) <= sizeof(((Lines *)0)->text),
                "room for every key and option");
 
@@ -2018,6 +2038,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->mem_bad_line = lineno;
             }
         } else if (!strcmp(key, "memory_pack_early") || !strcmp(key, "gpu_cold") ||
+                   !strcmp(key, "gpu_cold_pools") || !strcmp(key, "gpu_late_textures") ||
                    !strcmp(key, "shader_code_giveback")) {
             int on = lookup(val, k_onoff, 2);
             if (on < 0) {
@@ -2026,6 +2047,10 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 }
             } else if (!strcmp(key, "gpu_cold")) {
                 gi->gpu_cold = on == 1;
+            } else if (!strcmp(key, "gpu_cold_pools")) {
+                gi->gpu_cold_pools = on == 1;
+            } else if (!strcmp(key, "gpu_late_textures")) {
+                gi->gpu_late_textures = on == 1;
             } else if (!strcmp(key, "shader_code_giveback")) {
                 gi->shader_code_giveback = on == 1;
             } else {
@@ -2061,10 +2086,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             if ((!parse_u64(val, &u) || u != 0) && !gi->resilience_bad_line) {
                 gi->resilience_bad_line = lineno;
             }
-        } else if (!strcmp(key, "memory_pack_card_warm")) {
+        } else if (!strcmp(key, "memory_pack_card_warm") || !strcmp(key, "memory_pack_card_heap")) {
             const int on = lookup(val, k_onoff, 2);
             if (on >= 0) {
-                gi->memory_pack_card_warm = on == 1;
+                bool *enabled = !strcmp(key, "memory_pack_card_heap") ? &gi->memory_pack_card_heap
+                                                                      : &gi->memory_pack_card_warm;
+                *enabled = on == 1;
             } else if (!gi->resilience_bad_line) {
                 gi->resilience_bad_line = lineno;
             }
@@ -2148,6 +2175,16 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->memory_budget_bad_line) {
                 gi->memory_budget_bad_line = lineno;
             }
+        } else if (strcmp(key, "menu_memory") == 0) {
+            if (!add_menu_memory(gi, val) && !gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "dyn_ctl") == 0) {
+            if (parse_u64(val, &u) && !(u & 7) && u <= UINT32_MAX) {
+                gi->dyn_ctl = u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
         } else if (strcmp(key, "lazy_heap_mib") == 0) {
             if (parse_u64(val, &u) && u >= O2N_LAZY_HEAP_MIB_MIN && u <= O2N_LAZY_HEAP_MIB_MAX &&
                 u % 2 == 0) {
@@ -2203,17 +2240,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
-        } else if (strcmp(key, "lazy_alias") == 0) {
+        } else if (!strcmp(key, "lazy_alias") || !strcmp(key, "zram_pools") ||
+                   !strcmp(key, "zram_parallel")) {
+            /* Legacy inputs still use the original on/off validation. */
             int on = lookup(val, k_onoff, 2);
             if (on >= 0) {
-                gi->lazy_alias = on == 1;
-            } else if (!gi->mem_bad_line) {
-                gi->mem_bad_line = lineno;
-            }
-        } else if (strcmp(key, "zram_pools") == 0) {
-            int on = lookup(val, k_onoff, 2);
-            if (on >= 0) {
-                gi->zram_pools = on == 1;
+                bool *field = !strcmp(key, "lazy_alias") ? &gi->lazy_alias :
+                              !strcmp(key, "zram_pools") ? &gi->zram_pools : &gi->zram_parallel;
+                *field = on == 1;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
@@ -2275,6 +2309,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
+        } else if (strcmp(key, "zram_applet_mib") == 0) {
+            if (parse_u64(val, &u) && u <= O2N_LEND_ZRAM_MAX_MIB) {
+                gi->zram_applet_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
         } else if (strcmp(key, "zram_store_mib") == 0) {
             if (parse_u64(val, &u) && (u == 32 || u == 64)) {
                 gi->zram_store_mib = (uint32_t)u;
@@ -2300,12 +2340,6 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             if (on >= 0) {
                 gi->shader_code_small = on == 1;
             } else if (!gi->mem_bad_line) {
-                gi->mem_bad_line = lineno;
-            }
-        } else if (strcmp(key, "zram_parallel") == 0) {
-            int on = lookup(val, k_onoff, 2);
-            gi->zram_parallel = on != 0;
-            if (on < 0 && !gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
         } else if (strcmp(key, "zram_hot_backoff") == 0) {
@@ -2704,8 +2738,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->passthrough_test_bad_line = lineno;
             }
         } else if (strcmp(key, "zalias_probe") == 0) {
-            static const char *const k_zp[] = {"off", "on"};
-            int i2 = lookup(val, k_zp, 2);
+            int i2 = lookup(val, k_onoff, 2);
             if (i2 >= 0) {
                 gi->zalias_probe = (uint32_t)i2;
             } else if (!gi->zalias_probe_bad_line) {

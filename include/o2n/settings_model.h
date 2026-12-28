@@ -14,8 +14,8 @@
  */
 
 typedef struct {
-    uint32_t member[O2N_OPTION_MAX]; /* option indexes: the group's members in
-                                        game.ini order, or the option itself */
+    uint8_t member[O2N_OPTION_MAX]; /* option indexes: the group's members in
+                                       game.ini order, or the option itself */
     uint32_t count;
     bool group;
     /* A group member with no patches or shader swaps of its own (the first

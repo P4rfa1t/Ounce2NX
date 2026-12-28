@@ -14,8 +14,111 @@
  */
 
 #include "nvn_range.h"
+#include "o2n/nvn_fmt.h"
 #include "o2n/nvn_guard.h"
 #include "o2n/nvn_ops.h"
+#include "o2n/util.h"
+
+/* Deferred maps preserve existing CPU attributes. Ordinary range padding
+   still excludes device mappings, even if the new block is uncached. */
+static inline uint32_t o2n_nvn_resident_attrs(bool padding, bool uncached,
+                                              uint32_t device_bit, uint32_t uncached_bit)
+{
+    return (padding ? 0 : device_bit) | (uncached ? uncached_bit : 0);
+}
+
+typedef struct {
+    uint32_t width, height, bytes;
+} O2nBcBlockView;
+
+#define O2N_POOL_FAILURE_COUNT 8
+typedef struct {
+    const char *reason; /* static diagnostic text */
+    uint32_t pool, serial, epoch, rc;
+} O2nPoolFailure;
+
+typedef struct {
+    uint32_t busy, next;
+    O2nPoolFailure entries[O2N_POOL_FAILURE_COUNT];
+} O2nPoolFailureBucket;
+
+/* Caller owns the bucket. Free RAM and caller PC are not identity. */
+static inline bool o2n_nvn_pool_failure_first(O2nPoolFailureBucket *bucket, uint32_t pool,
+                                              uint32_t serial, uint32_t epoch,
+                                              const char *reason, uint32_t rc)
+{
+    O2nPoolFailure *entries = bucket->entries;
+    for (unsigned i = 0; i < O2N_POOL_FAILURE_COUNT; i++) {
+        const O2nPoolFailure *e = &entries[i];
+        if (e->reason && e->pool == pool && e->serial == serial && e->epoch == epoch &&
+            e->rc == rc && !o2n_strcmp(e->reason, reason)) {
+            return false;
+        }
+    }
+    unsigned next = bucket->next++ % O2N_POOL_FAILURE_COUNT;
+    entries[next] = (O2nPoolFailure){reason, pool, serial, epoch, rc};
+    return true;
+}
+
+bool o2n_nvn_pool_address_log_once(uint32_t pool, uint32_t serial, uint32_t epoch,
+                                   const char *reason, uint32_t rc);
+
+/* A block-linear integer chain shifts the base block count. BC shifts
+   texels before rounding to blocks. Require identical footprints through
+   the requested level, including the repeated one-block tail. */
+static inline uint32_t o2n_nvn_bc_extent(uint32_t size, uint32_t level)
+{
+    uint32_t blocks = (size - 1) / 4 + 1;
+    while (level--) {
+        size = size > 1 ? size >> 1 : 1;
+        blocks = blocks > 1 ? blocks >> 1 : 1;
+        if (blocks != (size - 1) / 4 + 1) {
+            return 0;
+        }
+    }
+    return blocks;
+}
+
+static inline O2nBcBlockView o2n_nvn_bc_integer_view(uint32_t format, const NvnView *view,
+                                                    uint32_t width, uint32_t height)
+{
+    uint32_t level = (view->set & NVN_VIEW_LEVELS) ? view->base_level : 0;
+    if (!width || !height || level >= 32 || !(view->set & NVN_VIEW_FORMAT) ||
+        ((view->set & NVN_VIEW_TARGET) && view->target != NVN_TARGET_2D) ||
+        ((view->set & NVN_VIEW_LAYERS) && view->min_layer) ||
+        !((format == 0x49 && view->format == 0x2c) || /* BC4_UNORM -> RGBA16_UINT */
+          (format == 0x4b && view->format == 0x2f))) { /* BC5_UNORM -> RGBA32_UINT */
+        return (O2nBcBlockView){0};
+    }
+    const O2nNvnFormat *src = o2n_nvn_format(format), *dst = o2n_nvn_format(view->format);
+    uint32_t bw, bh, vw, vh;
+    uint32_t bytes = o2n_dk_format_block(src->image, &bw, &bh);
+    uint32_t pixel = o2n_dk_format_block(dst->image, &vw, &vh);
+    if (bytes != (format == 0x49 ? 8u : 16u) || bytes != pixel ||
+        bw != 4 || bh != 4 || vw != 1 || vh != 1) {
+        return (O2nBcBlockView){0};
+    }
+    width = o2n_nvn_bc_extent(width, level);
+    height = o2n_nvn_bc_extent(height, level);
+    return (O2nBcBlockView){width, height, width && height ? bytes : 0};
+}
+
+/* Partial ranges have separate lifetime and never publish the pool state. */
+static inline bool nvn_pool_address_ready(const uint32_t *state, const uint32_t *pending)
+{
+    return __atomic_load_n(state, __ATOMIC_ACQUIRE) == 1 &&
+           !__atomic_load_n(pending, __ATOMIC_SEQ_CST);
+}
+
+/* Observe large mixed shader/data pools too, even though their flags
+   preclude cold compression. This is lifecycle accounting only. */
+static inline bool o2n_nvn_cold_observe(uint32_t flags, uint64_t size)
+{
+    const uint32_t mixed = NVN_POOL_CPU_UNCACHED | NVN_POOL_GPU_CACHED |
+                           NVN_POOL_SHADER_CODE | NVN_POOL_COMPRESSIBLE;
+    return size >= O2N_NVN_LARGE_POOL_MIN &&
+           (flags == O2N_NVN_LARGE_POOL_FLAGS || flags == mixed);
+}
 
 /* A shader flag permits code but does not guarantee exclusive ownership.
    Large cached heaps can recycle CPU objects before the first NVN data bind. */
@@ -320,8 +423,90 @@ static inline bool o2n_barrier_covered(O2nBarrierCoverage *last, bool eligible, 
     return false;
 }
 
-#ifndef O2N_NVN_HOST_TEST
+#define NVN_MAX_POOLS O2N_NVN_MAX_POOLS
+#define NVN_RAW_NO 0u
+#define NVN_RAW_WAITS 1u
+#define NVN_RAW_INIT 2u
+#define NVN_RAW_ALIAS 3u
+#define NVN_TEX_BLOCK 1024u
+#define NVN_TEX_BLOCKS 64u
+#define NVN_TEX_CAPACITY (NVN_TEX_BLOCK * NVN_TEX_BLOCKS)
+#define NVN_REG_IDS (1u << 20)
+
+#if !defined(O2N_NVN_HOST_TEST) || defined(O2N_NVN_RANGE_TEST)
 #include <deko3d.h>
+
+typedef struct NvnRange {
+    uint64_t lo, hi;
+    DkMemBlock mb;
+    uint64_t gpu;
+    bool image; /* has deko3d's image mappings (textures can use it) */
+    uint32_t share; /* 1-based shared window, zero for a private block */
+    bool share_uc; /* restore CPU caching on release */
+    bool coalesced; /* includes expanded raw buffer windows */
+    bool window; /* ordinary 2 MiB window geometry, including clipped ends */
+    bool live_image; /* refreshed by the service before each lazy window sweep */
+    bool disp_only; /* dedicated partial block for a slim display image */
+    bool keep_data; /* packaged, display, video or buffer image storage */
+    uint32_t texture_class; /* nonzero for an expanded texture-only block */
+    O2nNvnRangeUsers users;
+    struct NvnXImg *ximg; /* else image mappings of the runtime's own, at the first texture */
+    struct NvnRange *next;
+} NvnRange;
+
+#ifndef __cplusplus
+/* Service only, with the pool lock held. Check every slot before changing
+   any of them. A missing or replaced entry cannot prove exclusive ownership. */
+static inline bool nvn_winrel_unlink(NvnRange **link, NvnRange **win, uint32_t nwin,
+                                     O2nNvnWindowPins *const *pins, O2nPremapPins *physical,
+                                     uint64_t base, bool fenced, bool *busy)
+{
+    NvnRange *e = *link;
+    if (!e || !win || !e->window || e->share || e->coalesced || e->disp_only || e->keep_data ||
+        e->lo >= e->hi || e->hi > UINT64_MAX - base) {
+        return false;
+    }
+    uint64_t first = e->lo >> NVN_RANGE_SHIFT, last = (e->hi - 1) >> NVN_RANGE_SHIFT;
+    if (last >= nwin) {
+        return false;
+    }
+    for (uint64_t w = first; w <= last; w++) {
+        const O2nNvnWindowPins *addresses = pins ? pins[w] : NULL;
+        if (win[w] != e || (addresses && __atomic_load_n(&addresses->gpu[0], __ATOMIC_ACQUIRE))) {
+            return false;
+        }
+    }
+    O2nNvnRangeBounds bytes = {base + e->lo, base + e->hi};
+    if (!o2n_nvn_winrel_begin(physical, bytes, e->users, e->live_image, fenced)) {
+        return false;
+    }
+    __atomic_store_n(busy, true, __ATOMIC_RELEASE);
+    *link = e->next;
+    for (uint64_t w = first; w <= last; w++) {
+        __atomic_store_n(&win[w], NULL, __ATOMIC_RELEASE);
+    }
+    o2n_nvn_winrel_end(physical);
+    return true;
+}
+
+typedef struct {
+    uint64_t count, bytes;
+} NvnWinrelStats;
+
+/* On a failed alias unmap retain physical coverage and report no savings. */
+static inline void nvn_winrel_complete(NvnWinrelStats *stats, bool *busy, uint64_t bytes,
+                                       bool unmapped)
+{
+    if (unmapped) {
+        __atomic_store_n(busy, false, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&stats->bytes, bytes, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&stats->count, 1, __ATOMIC_RELEASE);
+    }
+}
+#endif
+#endif
+
+#ifndef O2N_NVN_HOST_TEST
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -335,17 +520,9 @@ static inline bool o2n_barrier_covered(O2nBarrierCoverage *last, bool eligible, 
 #include "o2n/spin.h"
 #include "o2n/upscale.h"
 
-/* A game can keep more than 2048 pools alive at once. */
-#define NVN_MAX_POOLS O2N_NVN_MAX_POOLS
-#define NVN_RAW_NO 0u
-#define NVN_RAW_WAITS 1u
-#define NVN_RAW_INIT 2u
-#define NVN_RAW_ALIAS 3u
 #define NVN_MAX_QUEUES 8
 #define NVN_MAX_SYNCS 4096
 #define NVN_MAX_WINDOWS 2
-#define NVN_TEX_BLOCK 1024
-#define NVN_TEX_BLOCKS 64 /* 65536 textures */
 #define NVN_PROG_BLOCK 1024
 #define NVN_PROG_BLOCKS 32 /* 32768 programs */
 
@@ -688,22 +865,6 @@ typedef struct {
 #define NVN_PRESENT_FENCE_NS 500000000LL
 bool o2n_nvn_block_keep_attr(DkMemBlock mb, const void *cpu, uint64_t size);
 
-typedef struct NvnRange {
-    uint64_t lo, hi;
-    DkMemBlock mb;
-    uint64_t gpu;
-    bool image; /* has deko3d's image mappings (textures can use it) */
-    uint32_t share; /* 1-based shared window, zero for a private block */
-    bool share_uc; /* restore CPU caching on release */
-    bool coalesced; /* includes expanded raw buffer windows */
-    bool disp_only; /* dedicated partial block for a slim display image */
-    bool keep_data; /* packaged, display, video or buffer image storage */
-    uint32_t texture_class; /* nonzero for an expanded texture-only block */
-    O2nNvnRangeUsers users;
-    struct NvnXImg *ximg; /* else image mappings of the runtime's own, at the first texture */
-    struct NvnRange *next;
-} NvnRange;
-
 typedef struct {
     uint32_t used;
     uint32_t flags;
@@ -714,10 +875,13 @@ typedef struct {
     uint32_t premap_frame, premap_pin;
     uint32_t created_frame, last_texture_frame, last_draw_frame, finalize_frame;
     uint32_t descriptor_writes[2]; /* texture/image registrations, never a liveness proof */
-    uint32_t active_textures; /* large 0x21 pools, excluding retained finalized textures */
+    uint32_t active_textures; /* tracked large pools, excluding retained finalized textures */
     bool lifecycle;
+    O2nNvnExportFailures exports;
+    uint32_t phys_epoch; /* last physical allocation before pool preparation */
     uint64_t gpu;
     uint64_t retry_block_at; /* nonzero only for transient backing failures */
+    const char *block_failure; /* service-owned reason for a terminal rejection */
     uint32_t state;  /* 0 no block yet, 1 block (or a shader code pool's address), 2 failed */
     uint32_t serial;
     /* Partial blocks. win[i] caches the largest block touching window i.
@@ -742,6 +906,8 @@ typedef struct {
     uint64_t gb_bytes;  /* bytes given back when it was made (o2n/giveback.h; service thread) */
     uint64_t *range_gb; /* initially given-back whole chunks, service thread */
     uint64_t *range_buf; /* same chunk indices as range_gb, service thread */
+    bool winrel_busy; /* preserve physical coverage through driver teardown */
+    bool winrel; /* set before publishing win, game lookups require permanent pins */
     bool range_buf_all; /* couldn't allocate the bitmap; pin every block */
     bool range_failed; /* a partial block's teardown did not complete */
     /* Pool offsets that span the levels textures left out (texture_size),
@@ -773,6 +939,9 @@ typedef struct {
     struct NvnVPool *vp;
     uint32_t alias;
     uint64_t alias_off;
+    struct NvnCold *cold; /* graphics service owns the run list */
+    uint64_t cold_gpu;    /* nonzero until the sparse range is retired */
+    uint32_t cold_hot, cold_readers, cold_pending;
 } NvnPoolHost;
 
 static inline bool nvn_shader_giveback(const NvnPoolHost *h)
@@ -784,6 +953,9 @@ bool o2n_nvn_shader_pool_data(NvnPoolHost *h);
 
 static inline bool nvn_range_retire_pool(const NvnPoolHost *h)
 {
+    if (h && __atomic_load_n(&h->winrel, __ATOMIC_SEQ_CST)) {
+        return true;
+    }
     return h && (h->flags & NVN_POOL_CPU_NO_ACCESS) &&
            !(h->flags & (NVN_POOL_PHYSICAL | NVN_POOL_VIRTUAL | NVN_POOL_SHADER_CODE)) &&
            __atomic_load_n(&h->gb_bytes, __ATOMIC_ACQUIRE);
@@ -812,7 +984,6 @@ extern NvnCensus g_nvn_census[NVN_CENSUS_POOLS];
    targets in a ring at high ids, so a table hashed by id would lose some).
    A handle's id has 20 bits. Each entry also records the texture generation
    so a retired slot cannot name an unrelated texture after reuse. */
-#define NVN_REG_IDS (1u << 20)
 #define NVN_REG_PAGE_BITS 8u
 #define NVN_REG_PAGE (1u << NVN_REG_PAGE_BITS)
 #define NVN_REG_TEX_PAGES 512u /* 131072 texture ids (0x20000) */
@@ -991,6 +1162,7 @@ typedef struct NvnTexHost {
     uint8_t wq;
     bool alone;
     uint32_t alone_gen;
+    bool cold, late;
 } NvnTexHost;
 #define NVN_WQ_SEVERAL 0xFFu
 
@@ -1018,6 +1190,8 @@ static inline void nvn_note_writer(NvnTexHost *t, uint8_t writer)
 }
 
 const char *o2n_nvn_unflushed(uint32_t slot, const NvnTexHost *t);
+size_t o2n_nvn_raw_slab_bytes(void);
+void o2n_nvn_raw_texture_release(uint32_t slot, NvnTexHost *h);
 bool o2n_nvn_raw_bound(uint32_t slot, NvnTexHost *t, uint64_t n);
 void o2n_nvn_raw_image(uint32_t slot, NvnTexHost *t);
 
@@ -1094,6 +1268,7 @@ typedef struct {
     uint64_t key;
     uint8_t ncbuf, ntex, nimg, nsbuf, nc2tex, push_buffers;
     bool tiled_upload;
+    uint8_t ubo_notes; /* remaining replay diagnostics for a compute override */
     uint16_t ubo_slots; /* game UBO slots used as constants or storage */
     NvnBind cbuf[16], tex[NVN_SH_MAX_BIND], img[8], sbuf[16];
     uint64_t c1_gpu; /* its own constants (bank 1), copied at load; 0 none */
@@ -1130,7 +1305,7 @@ typedef struct {
        logged that a program needs more than it forwards. */
     uint32_t attr_in, attr_out;
     uint8_t gs_pt, gs_short;
-    bool gfx_stores;
+    bool gfx_stores, cs_bindless_stores, opaque_texture;
     uint8_t raw_windows; /* 0 for no raw bindings, otherwise 1..3 */
     /* The hardware header's system values: a pixel shader's inputs (byte
        0x17: bit 0 primitive id, 1 layer, 2 viewport index); another
@@ -1397,10 +1572,9 @@ typedef struct {
        nvn_dk.c scene_stretch_find. */
     uint8_t have_ds, depth_bounds;
     DkDepthStencilState ds;
-    /* Set by nvn_dk.c emit_bindings: a bound shader reads a storage buffer
-       the game bound no address for (bit 0 graphics, bit 1 compute). */
+    /* Set by emit_bindings when a required buffer could not be supplied
+       (bit 0 graphics, bit 1 compute). */
     uint8_t sbuf_missing;
-    bool ubo_compute_missing;
     /* A draw or render-target clear since the last game barrier that waits
        for them and invalidates the texture cache (nvn_dk.c
        OP_RENDER_TARGETS: gpu_target_barrier). */
@@ -1759,6 +1933,7 @@ bool o2n_dk_fence_semaphore(const DkFence *f, volatile uint32_t **sem, uint32_t 
 extern O2nSpanSet g_nvn_gpu_spans;
 extern uint32_t g_nvn_pools_live, g_nvn_pools_peak;
 extern uint64_t g_nvn_failed_size;
+extern uint32_t g_nvn_opaque_address_failed;
 typedef enum {
     O2N_BAD_VERTEX, O2N_BAD_INDEX, O2N_BAD_UNIFORM, O2N_BAD_STORAGE, O2N_BAD_INDIRECT,
     O2N_BAD_SHADER, O2N_BAD_TRANSFER, O2N_BAD_DRAW, O2N_BAD_DISPATCH, O2N_BAD_COUNT
@@ -1781,6 +1956,7 @@ enum {
     NVN_POOL_BLOCK_PREMAP,
     NVN_POOL_BLOCK_INVALIDATE,
     NVN_POOL_BLOCK_FORGET_CODE,
+    NVN_POOL_BLOCK_ADDRESS, /* a[2] epoch:serial, a[3] caller, a[4] size -> GPU, a[5] handled */
 };
 
 enum {
@@ -1851,6 +2027,8 @@ typedef struct {
 void o2n_nvn_raw_changed(void);
 uint64_t o2n_nvn_upload_alias(const NvnPoolHost *h);
 bool o2n_nvn_upload_virtual(uint64_t addr, uint64_t bytes, O2nUploadSpan *back);
+bool o2n_nvn_vimage_mapped(const NvnPoolHost *v, const NvnTexHost *t, uint64_t image);
+bool o2n_nvn_descriptor_matches(uint32_t slot, const NvnView *v, bool image, const uint32_t *tic);
 bool o2n_nvn_upload_view(O2nUploadSpan back, O2nUploadSpan *view, uint64_t *gpu);
 uint32_t o2n_nvn_vpool_reserve(uint32_t slot);
 /* nvnMemoryPoolMapVirtual: n requests, in order. */
@@ -1880,6 +2058,17 @@ extern uint8_t g_nvn_force_noimage;
    own (nvn_vpool.c): when the self-test forces it, or once image mappings of
    the runtime's own passed it. */
 bool o2n_nvn_own_images(void);
+bool o2n_nvn_cold_layout(const DkImageLayout *l);
+uint64_t o2n_nvn_cold_range(uint64_t span);
+void o2n_nvn_cold_range_free(uint64_t gpu, uint64_t span);
+void *o2n_nvn_cold_map(uint8_t *cpu, uint64_t size, uint64_t gpu, uint32_t *rc);
+bool o2n_nvn_late_can_borrow(DkMemBlock mb, const uint8_t *cpu, uint64_t size);
+uint32_t o2n_nvn_late_map(DkMemBlock mb, uint8_t *cpu, uint64_t size, uint64_t gpu);
+bool o2n_nvn_cold_unmap(void *map, uint64_t gpu, bool late);
+bool o2n_nvn_cold_image(DkImage *img, const DkImageLayout *l, uint64_t gpu);
+bool o2n_nvn_late_place(DkImage *img, uint64_t gpu);
+bool o2n_nvn_cold_token(const NvnPoolHost *p);
+void o2n_nvn_cold_written(uint32_t slot, const uint8_t *p, uint64_t n);
 /* A pool's GPU memory blocks keep the CPU's caches (gpu_cached_pools,
    nvn.c). */
 bool o2n_nvn_pool_cpu_cached(uint32_t flags);

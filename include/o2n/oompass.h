@@ -35,18 +35,18 @@ static inline uint64_t o2n_oompass_spare(uint64_t last, uint64_t since_ns)
 typedef struct {
     uint64_t spare; /* o2n_oompass_spare */
     uint64_t waits; /* the waits counted at the last look that saw a new one */
-    uint64_t got;   /* given back by then */
+    int64_t got;    /* signed net given back by then, including slab debt */
 } O2nOomPass;
 
-/* waits: all waits so far. got: what this pass gave back so far. */
-static inline bool o2n_oompass_done(O2nOomPass *p, uint64_t waits, uint64_t got)
+/* waits: all waits so far. got: signed net for this pass so far. */
+static inline bool o2n_oompass_done(O2nOomPass *p, uint64_t waits, int64_t got)
 {
     if (waits != p->waits) {
         p->waits = waits;
         p->got = got;
         return false;
     }
-    return got - p->got >= p->spare;
+    return got >= p->got && (uint64_t)got - (uint64_t)p->got >= p->spare;
 }
 
 #endif

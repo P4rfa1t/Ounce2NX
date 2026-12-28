@@ -771,7 +771,12 @@ static bool gb_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem
     void *ctl = malloc(CTL_SIZE);
     *got = 0;
     *step = "the runtime's side range (none without lazy memory: not tested, so off)";
-    if (!ctl || !a || o2n_commit_svc_map(a, GBT_SIZE) != 0) {
+    if (!ctl || !a) {
+        goto out;
+    }
+    *step = "map and track the physical probe";
+    *got = o2n_gate_gb_probe(a, GBT_SIZE, true);
+    if (*got) {
         goto out;
     }
     mapped = true;
@@ -911,10 +916,15 @@ out:
         nvnMemoryPoolFinalize(&ppool); /* maps what is still given back */
     }
     if (mapped) {
-        if (o2n_commit_svc_unmap(a, GBT_SIZE) != 0) {
-            O2N_ERR("NVN self-test: giving the side range's 4 MiB back failed");
+        uint32_t rc = o2n_gate_gb_probe(a, GBT_SIZE, false);
+        if (rc) {
+            O2N_ERR("NVN self-test: giving the side range's 4 MiB back failed (0x%x)", rc);
+            if (ok) {
+                *step = "release the physical probe";
+                *got = rc;
+                ok = false;
+            }
         }
-        (void)o2n_gb_forget(&g_o2n_gb, a, GBT_SIZE);
     }
     free(ctl);
     return ok;

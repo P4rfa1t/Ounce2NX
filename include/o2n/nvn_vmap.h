@@ -40,6 +40,30 @@ enum {
     O2N_VMAP_ALIGN, /* an offset or size that is not a whole number of pages */
 };
 
+/* Runs are disjoint after o2n_vmap_cut but not sorted. Accumulate only
+   intersections with the actual image alias, never a pitch-only proxy. */
+static inline bool o2n_vmap_image_part(const O2nVmapRun *r, uint64_t lo, uint64_t hi,
+                                       bool pending, bool mapped, uint32_t serial,
+                                       uint32_t live_serial, uint64_t physical_size,
+                                       uint64_t *covered)
+{
+    if (hi <= lo || !r->size || r->size > UINT64_MAX - r->voff) {
+        return false;
+    }
+    uint64_t start = lo > r->voff ? lo : r->voff;
+    uint64_t end = hi < r->voff + r->size ? hi : r->voff + r->size;
+    if (start >= end) {
+        return true;
+    }
+    if (pending || !mapped || !r->pslot || !serial || serial != live_serial ||
+        r->poff > physical_size || r->size > physical_size - r->poff ||
+        *covered > (hi - lo) - (end - start)) {
+        return false;
+    }
+    *covered += end - start;
+    return true;
+}
+
 /* Checks one mapping request against a virtual pool of vsize bytes; with
    has_phys false it is an unmap, else psize is the physical pool's size.
    O2N_VMAP_* */

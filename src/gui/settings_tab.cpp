@@ -18,6 +18,22 @@ namespace
 {
 using namespace o2n::desk;
 
+template <typename T>
+void saveChoice(T& value, T next, Segmented* control, int& selected, int nextIndex,
+                const std::string& title)
+{
+    T previous = value;
+    value = next;
+    std::string error;
+    if (!saveSettings(&error)) {
+        value = previous;
+        control->setChosen(selected);
+        alert(title, error);
+        return;
+    }
+    selected = nextIndex;
+}
+
 int cpuThreads()
 {
     return std::max(1, (int)std::thread::hardware_concurrency());
@@ -64,13 +80,14 @@ class SettingsTab : public brls::Box
         col = p.column;
 
         auto l = group(ui::tr("gui/settings/language"));
-        l->addView((new ListRow(ui::tr("gui/settings/language_restart")))
-                       ->add(new Segmented({ui::tr("gui/settings/auto"), ui::tr("gui/settings/english"),
-                                            ui::tr("gui/settings/chinese")},
-                                           ui::languageIndex(settings().language), [](int i) {
-                                               settings().language = ui::LANGUAGES[i];
-                                               saveSettings();
-                                           })));
+        auto language = new Segmented({ ui::tr("gui/settings/auto"), ui::tr("gui/settings/english"),
+                                        ui::tr("gui/settings/chinese") },
+                                      ui::languageIndex(settings().language), [this, selected = ui::languageIndex(settings().language)](int i) mutable {
+            saveChoice(settings().language, std::string(ui::LANGUAGES[i]), languageChoice, selected, i,
+                       ui::tr("gui/settings/save_failed"));
+        });
+        languageChoice = language;
+        l->addView((new ListRow(ui::tr("gui/settings/language_restart")))->add(language));
         l = group(o2n::ui::tr("gui/release/files"));
         keys   = pathRow(l, o2n::ui::tr("gui/release/console_keys"), [](auto done) {
             pickFile(o2n::ui::tr("gui/release/your_console_s_prod_keys"), settings().keys, { o2n::ui::tr("gui/release/keys"), "*.keys" }, done);
@@ -103,13 +120,14 @@ class SettingsTab : public brls::Box
         auto* speedRow = new ListRow(o2n::ui::tr("gui/settings/movie_speed"));
         speedRow->setNote(o2n::ui::tr("gui/settings/movie_speed_note"));
         int speedIdx = settings().movieSpeed == 4 ? 2 : (settings().movieSpeed == 3 ? 1 : 0);
-        speedRow->add(new Segmented({ o2n::ui::tr("gui/settings/movie_speed_quality"),
+        speedChoice = new Segmented({ o2n::ui::tr("gui/settings/movie_speed_quality"),
                                       o2n::ui::tr("gui/settings/movie_speed_balanced"),
                                       o2n::ui::tr("gui/settings/movie_speed_fast") },
-                                    speedIdx, [](int i) {
-                                        settings().movieSpeed = i == 2 ? 4 : (i == 1 ? 3 : 2);
-                                        saveSettings();
-                                    }));
+                                    speedIdx, [this, selected = speedIdx](int i) mutable {
+            saveChoice(settings().movieSpeed, i == 2 ? 4 : (i == 1 ? 3 : 2), speedChoice, selected, i,
+                       ui::tr("gui/settings/movie_speed_save_failed"));
+        });
+        speedRow->add(speedChoice);
         l->addView(speedRow);
         auto* encRow = new ListRow(o2n::ui::tr("gui/games/movie_encoder"));
         int encIdx = 0;
@@ -119,11 +137,12 @@ class SettingsTab : public brls::Box
                 encIdx = (int)i;
             }
         }
-        encRow->add(new Segmented({ o2n::ui::tr("gui/games/encoder_auto"), "NVENC", "QSV", "AMF", "CPU" },
-                                  encIdx, [](int i) {
-                                      settings().movieEncoder = movieEncoders()[i];
-                                      saveSettings();
-                                  }));
+        encoderChoice = new Segmented({ o2n::ui::tr("gui/games/encoder_auto"), "NVENC", "QSV", "AMF", "CPU" },
+                                  encIdx, [this, selected = encIdx](int i) mutable {
+            saveChoice(settings().movieEncoder, movieEncoders()[i], encoderChoice, selected, i,
+                       ui::tr("gui/settings/movie_encoder_save_failed"));
+        });
+        encRow->add(encoderChoice);
         l->addView(encRow);
 
         // Games whose profile is still being made.
@@ -166,6 +185,9 @@ class SettingsTab : public brls::Box
         PathField f;
         ListRow* row; // its note: what is wrong with it, or which version it is
     };
+    Segmented* languageChoice = nullptr;
+    Segmented* speedChoice = nullptr;
+    Segmented* encoderChoice = nullptr;
     TaskListener listener;
     brls::Box* col;
     PathRow keys, titles, packs, work, source;
@@ -284,7 +306,8 @@ class SettingsTab : public brls::Box
             }
         }
         say(source, s, color::text2());
-        showIf(carried, !payloadCommit().empty() && !usingBundled());
+        showIf(carried, !payloadCommit().empty());
+        use->setLabel(usingBundled() ? ui::tr("gui/setup/repair_bundled") : ui::tr("gui/release/use"));
         enable(use, !running("bundled"));
 
         const Task& t = task("build-app");

@@ -205,6 +205,16 @@ class EmbeddedTests(unittest.TestCase):
 
 
 class BntxTests(unittest.TestCase):
+    def test_decompression_limit_and_multiple_frames(self):
+        if bntx.zstd is None and bntx.zstandard is None:
+            self.skipTest("needs compression.zstd or zstandard")
+        data = bntx._compress(b"a" * 64) + bntx._compress(b"b" * 64)
+        self.assertEqual(bntx._decompress(data, 128), b"a" * 64 + b"b" * 64)
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            bntx._decompress(data, 127)
+        with self.assertRaises(ValueError):
+            bntx._decompress(data[:-1], 128)
+
     def test_bit_exact_slice_and_relocations_for_both_targets(self):
         for target in (b"Ounc", b"NX  "):
             with self.subTest(target=target):

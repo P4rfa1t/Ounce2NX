@@ -396,13 +396,36 @@ static void do_request(VdDec *d, uint32_t k, uint32_t req)
             uint64_t cap = (want + want / 4 + 0xfff) & ~0xfffull;
             cap = cap < IN_MIN ? IN_MIN : cap;
             uint8_t *m = o2n_vpx_alloc_buffer(cap);
+            if (!m) {
+                /* A spike in packet size may leave large buffers on other
+                   unused ring slots. Detach only slots protected by lk;
+                   queued and decoding packets retain their exact storage. */
+                uint8_t *retired[O2N_VD_HOLD] = {0};
+                o2n_spin_lock(&g_vd.lk);
+                for (uint32_t i = 0; i < O2N_VD_HOLD; i++) {
+                    if (i != s && !vd_input_in_use(&d->c, i)) {
+                        retired[i] = d->in[i];
+                        d->in[i] = NULL;
+                        d->in_cap[i] = 0;
+                    }
+                }
+                o2n_spin_unlock(&g_vd.lk);
+                for (uint32_t i = 0; i < O2N_VD_HOLD; i++) {
+                    o2n_vpx_free(retired[i]);
+                }
+                m = o2n_vpx_alloc_buffer(cap);
+            }
             if (m) {
                 o2n_spin_lock(&g_vd.lk);
-                uint8_t *old = d->in[s];
-                d->in[s] = m;
-                d->in_cap[s] = (uint32_t)cap;
+                bool available = !vd_input_in_use(&d->c, s);
+                uint8_t *old = available ? d->in[s] : NULL;
+                if (available) {
+                    d->in[s] = m;
+                    d->in_cap[s] = (uint32_t)cap;
+                }
                 o2n_spin_unlock(&g_vd.lk);
-                o2n_vpx_free(old);
+                o2n_vpx_free(available ? old : m);
+                ok = available;
             } else {
                 ok = false;
             }

@@ -1,3 +1,5 @@
+#include <cmath>
+#include <limits>
 #include "i18n.hpp"
 #include "tasks.hpp"
 
@@ -73,6 +75,9 @@ std::vector<std::string> runningWork()
         { "remove-local:", o2n::ui::tr("gui/release/removing_files") },
         { "nsp:", o2n::ui::tr("gui/work/build_title") },
         { "movies:", o2n::ui::tr("gui/work/movies") },
+        { "assets:", o2n::ui::tr("gui/games/assets_busy") },
+        { "new-game", o2n::ui::tr("gui/games/new_game") },
+        { "nup-info:new", o2n::ui::tr("gui/games/new_game") },
         { "nup:", o2n::ui::tr("gui/work/nup") },
         { "build-app", o2n::ui::tr("gui/work/build_app") },
         { "pull-logs", o2n::ui::tr("gui/work/logs") },
@@ -125,6 +130,10 @@ void begin(Task& t)
     t.done = t.total = 0;
     t.unit.clear();
     t.text.clear();
+    t.phase.clear();
+    t.unitKey.clear();
+    t.fraction = -1;
+    t.etaSec = 0;
     t.left.clear();
     t.code.clear();
     t.error.clear();
@@ -154,6 +163,23 @@ void startWith(const std::string& key, const std::vector<std::string>& args,
         t.unit = v["unit"].str();
         t.text = v["text"].str();
         t.left = v["left"].str();
+        t.phase = v["phase"].str();
+        t.unitKey = v["unit_key"].str();
+        double fraction = v["fraction"].num(-1);
+        t.fraction = fraction >= 0 && fraction <= 1 ? fraction : -1;
+        double eta = v["eta_sec"].num(v["eta"].num());
+        t.etaSec = eta >= 1 && eta < static_cast<double>(std::numeric_limits<long long>::max()) &&
+                   std::floor(eta) == eta ? static_cast<long long>(eta) : 0;
+        if (v["task"].str() == "movies" && t.phase.empty()) {
+            if (t.text == "Looking for movies") {
+                t.phase = "scanning";
+            } else if (t.text == "Re-encoding") {
+                t.phase = "encoding";
+            }
+            if (t.unitKey.empty() && t.unit == "movies") {
+                t.unitKey = "movies";
+            }
+        }
         changed(key);
     };
     call.result = [key, epoch](const json::Value& data) {
@@ -307,6 +333,22 @@ TaskListener::~TaskListener()
 void refreshDoctor()
 {
     startWith("doctor", {"doctor"}, nullptr, false, true);
+}
+
+void runAssets(const std::string& folder, int maxSize)
+{
+    if (running("nup:" + folder) || (maxSize && cardBusy())) {
+        return;
+    }
+    std::vector<std::string> args = { "audit-assets", folder };
+    if (maxSize) {
+        args = { "slim-assets", folder, "--max-size", std::to_string(maxSize) };
+    }
+    startTask("assets:" + folder, args, [folder](const Task& t) {
+        if (t.ok && t.result.has("override")) {
+            refreshGame(folder);
+        }
+    });
 }
 
 void refreshGames()

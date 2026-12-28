@@ -349,7 +349,7 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
             memset((uint8_t *)e + o, 0, sizeof(*e) - o);
             e->gen = (e->gen + 1) & 0xffffff;
             e->key = (i + 1) | (e->gen << 8);
-            o2n_mv_init(&e->c, incap, O2N_MV_NOUT);
+            o2n_mv_init(&e->c, incap, type == MV_TYPE_H264 ? 5 : O2N_MV_NOUT);
             d = e;
         }
         o2n_spin_unlock(&e->lk);
@@ -932,7 +932,7 @@ static uint32_t out_texture(O2nMovieDec *d, int32_t i, void *buf)
        (renderOutputBufferAndRelease); a client need not release it. */
     o2n_spin_lock(&d->lk);
     int n = o2n_mv_rendered(&d->c, i);
-    bool pend = o2n_mv_pending(&d->c);
+    bool pend = d->type == MV_TYPE_H264 || o2n_mv_pending(&d->c);
     o2n_spin_unlock(&d->lk);
     if (n && pend) {
         o2n_movie_wake_worker();
@@ -1023,7 +1023,7 @@ static uint32_t hk_release_output(void **self, int32_t i)
     }
     o2n_spin_lock(&d->lk);
     bool held = o2n_mv_release(&d->c, i);
-    bool pend = o2n_mv_pending(&d->c);
+    bool pend = d->type == MV_TYPE_H264 || o2n_mv_pending(&d->c);
     o2n_spin_unlock(&d->lk);
     if (trace(d, C_RELEASE)) {
         O2N_INFO("movie: decoder %u: ReleaseOutputBufferIndex %d%s", dec_index(d), i,
