@@ -67,3 +67,23 @@ void o2n_s2_nifm_set_sdk(const O2nS2Nifm *sdk);
 bool o2n_s2_nifm_is_cmd5(const uint32_t *thunk);
 /* nn::nifm::GetCurrentNetworkProfile(NetworkProfileDataV2*) */
 uint32_t o2n_s2_nifm_current_profile(void *out);
+
+/* nn::pl: Switch 2 Nx built-in font calls (RequestLoadNxFont /
+   GetBuiltInFontData*Nx). On Switch 2, RequestLoadNxFont sends pl:u command
+   2100 (transfer memory + sub-session), which Switch 1 pl:u lacks. Forward
+   the Nx overloads to the SDK's Ounce built-in font functions, which ipc.c
+   already answers from Switch 1 pl:u. */
+#define O2N_S2_PL_GET_BUILTIN_OUNCE                                                                \
+    "_ZN2nn2pl18GetBuiltInFontDataEPNS0_20BuiltInFontDataOunceENS0_20BuiltInFontTypeOunceEb"
+#define O2N_S2_PL_GET_BUILTIN_SET_OUNCE                                                            \
+    "_ZN2nn2pl21GetBuiltInFontDataSetEPiPNS0_20BuiltInFontDataOunceEPKNS0_20BuiltInFontTypeOunceE" \
+    "iNS_8settings12LanguageCodeEb"
+typedef struct {
+    uint64_t get_builtin_ounce;
+    uint64_t get_builtin_set_ounce;
+} O2nS2Pl;
+void o2n_s2_pl_set_sdk(const O2nS2Pl *sdk);
+bool o2n_s2_pl_request_load_nx_font(void *work, size_t size);
+bool o2n_s2_pl_get_builtin_font_nx(void *out, uint32_t type, bool flag);
+bool o2n_s2_pl_get_builtin_font_set_nx(int *out_count, void *out, const uint32_t *types,
+                                       int count, uint64_t lang_code, bool flag);

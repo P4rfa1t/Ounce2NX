@@ -2291,6 +2291,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                               find_sym(O2N_S2_NIFM_CONVERT_V1, false)};
             o2n_s2_nifm_set_sdk(&nifm);
             o2n_gfx_set_attach_event(find_sym(O2N_SDK_ATTACH_EVENT, false));
+            O2nS2Pl pl = {find_sym(O2N_S2_PL_GET_BUILTIN_OUNCE, false),
+                          find_sym(O2N_S2_PL_GET_BUILTIN_SET_OUNCE, false)};
+            o2n_s2_pl_set_sdk(&pl);
         }
         /* Graphics hooks: after the rewrite, so they replace whatever it put
            at a function's first instruction. The graphics table's stops for
