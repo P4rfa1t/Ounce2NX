@@ -216,7 +216,9 @@ typedef struct {
        session (and clones), whose Switch 2 commands are answered here.
        SESS_FS: its "fsp-srv" session, whose clones it shares (fs_clone).
        SESS_AOC: its "aoc:u" session (and clones) while DLC is served
-       (aoc_command). */
+       (aoc_command).
+       SESS_HID: its "hid" session, whose Switch 2 command 220 is answered
+       here (hid_command). */
     uint8_t kind;
     /* SESS_FS: game references to this session beyond the first, one per
        clone the runtime answered with the same handle. Closing one of them
@@ -224,7 +226,7 @@ typedef struct {
     uint16_t aliases;
 } Sess;
 
-enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_AOC };
+enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_AOC, SESS_HID };
 
 /* Domain objects whose interface is known: roots of known services, the
    objects known getters returned, and the runtime's local objects. Keyed by
@@ -2183,6 +2185,36 @@ static void pl_entry(uint8_t *e, uint32_t type, uint32_t offset, uint32_t size)
     o2n_wr32(e + 8, size);
 }
 
+/* hid command 220, a Switch 2 command the SDK sends next to its vibration
+   commands. A Switch 1's hid does not know it and closes the session: the
+   game's next hid command then fails with "session closed" (kernel
+   0xf601), and the SDK aborts with 2011-0301. Answered here with success
+   and no output, so nothing reaches the system's hid. The request's first
+   argument words are logged once, to tell what it was. */
+static bool hid_command(O2nIpcCall *c, void *msg, size_t cap)
+{
+    if (c->req.cmd != 220) {
+        return false;
+    }
+    if (!write_plain_reply(msg, cap, 0, NULL, 0, NULL, 0)) {
+        return false;
+    }
+    if (first_seen(O2N_IF_NONE, 220, 9)) {
+        char words[8 * 9 + 1];
+        size_t at = 0, n = c->req.payload ? c->req.payload_size : 0;
+        words[0] = 0;
+        for (size_t i = 0; i + 4 <= n && i < 32; i += 4) {
+            o2n_snprintf(words + at, sizeof(words) - at, " %08x", o2n_rd32(c->req.payload + i));
+            at += 9;
+        }
+        O2N_INFO("ipc %s command 220 (Switch 2 only; a Switch 1's hid closes the session at it): "
+                 "answered here with success, nothing sent; its arguments:%s",
+                 c->name, words[0] ? words : " none");
+    }
+    c->local = true;
+    return true;
+}
+
 static bool pl_command(O2nIpcCall *c, void *msg, size_t cap)
 {
     uint32_t cmd = c->req.cmd;
@@ -3026,6 +3058,9 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
             return aoc_command(c, msg, cap);
         }
     }
+    if (kind == SESS_HID && !c->req.control && !c->req.domain && c->req.cmd == 220) {
+        return hid_command(c, msg, cap);
+    }
     if (kind == SESS_AUD) {
         if (c->req.control) {
             if (c->req.cmd == 0 && first_seen(O2N_IF_NONE, 0, 6)) {
@@ -3297,6 +3332,8 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
                 sess_set_kind(h, SESS_FS);
             } else if (o2n_strcmp(c->sm_name, "aoc:u") == 0 && dlc_served()) {
                 sess_set_kind(h, SESS_AOC);
+            } else if (o2n_strcmp(c->sm_name, "hid") == 0) {
+                sess_set_kind(h, SESS_HID);
             }
         } else if (!resp.domain) {
             char sub[O2N_IPC_NAME_MAX];
