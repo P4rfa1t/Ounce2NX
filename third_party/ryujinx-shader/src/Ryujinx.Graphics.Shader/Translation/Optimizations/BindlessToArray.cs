@@ -203,6 +203,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     src0CbufSlot = NvnTextureBufferIndex;
                 }
 
+                // Ounce2NX: dynamically indexed game UBO handles also address the pools directly.
+                if (gpuAccessor.QueryHostBindlessPoolHandles() && BindlessElimination.IsPooled(texOp) &&
+                    (src0CbufSlot != NvnTextureBufferIndex || (hasSecondaryHandle && secondaryCbufSlot != NvnTextureBufferIndex)))
+                {
+                    continue;
+                }
+
                 if (hasSecondaryHandle)
                 {
                     cbufSlot = TextureHandle.PackSlots(src0CbufSlot, secondaryCbufSlot);

@@ -245,6 +245,8 @@ def entry(meta, dksh):
             else:
                 dropped += 1
     for t in meta.get("images", []):
+        if t.get("array", 1) >= POOL_ARRAY:
+            continue
         bound = t.get("cbuf_slot", -1) < 0
         s = slot_of(t["handle"], 0x120, MAX_IMG) if bound else None
         if s is None or t["binding"] >= MAX_IMG:
