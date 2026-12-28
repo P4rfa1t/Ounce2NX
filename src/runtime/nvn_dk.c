@@ -3237,6 +3237,7 @@ static uint32_t g_gpu_sms, g_gpu_warps; /* SMs and warps per SM (0: not known ye
 DkImageDescriptor g_nvn_dummy_tex;
 DkSamplerDescriptor g_nvn_dummy_samp;
 bool g_nvn_dummy_ok;
+uint32_t g_nvn_desc_gen;
 
 static void make_dummies(void)
 {
@@ -17535,6 +17536,13 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
         fold_cpu_forget(); /* pools change between submits */
     }
     bc_clear(slot - 1);
+    const uint32_t dgen = __atomic_load_n(&g_nvn_desc_gen, __ATOMIC_ACQUIRE);
+    if (q->desc_gen != dgen) {
+        /* Placeholders went over descriptors whose textures' memory is gone
+           (nvn.c stale_descs): no header the GPU keeps may outlive them. */
+        q->desc_gen = dgen;
+        dkCmdBufBarrier(q->cb, DkBarrier_None, DkInvalidateFlags_Descriptors);
+    }
     q->rs.vattr_nsent = q->rs.vstream_nsent = NVN_VSTATE_NONE;
     q->rs.support_sent = 0;
     cs_submit_edge(&q->rs);
