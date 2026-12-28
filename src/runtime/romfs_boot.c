@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "o2n/boot.h"
 #include "o2n/config.h"
 #include "o2n/dlc.h"
 #include "o2n/gfx.h"
@@ -267,74 +268,112 @@ static bool parts_scan(const char *path, uint32_t *count, uint64_t *total)
     return ok;
 }
 
-/* Adds everything under root/rel (rel "" for the root itself). */
+/* Adds everything under root/rel (rel "" for the root itself).
+   Uses libnx fsFsOpenDirectory + fsDirRead in batches to get both entry type
+   and file_size without O(N^2) per-file FAT32 stat() scans. */
+#define ROMFS_DIR_BATCH 32
+
 static bool walk(Walk *w, const char *root, const char *rel)
 {
-    char path[O2N_PATH_MAX];
-    snprintf(path, sizeof(path), "%s%s%s", root, rel[0] ? "/" : "", rel);
-    DIR *d = opendir(path);
-    if (!d) {
-        O2N_ERR("romfs: cannot list %s", path);
+    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+    if (!sd) {
+        O2N_ERR("romfs: no sdmc filesystem");
+        return false;
+    }
+    const char *sd_root = strncmp(root, "sdmc:", 5) == 0 ? root + 5 : root;
+    char sd_path[FS_MAX_PATH];
+    int pn = snprintf(sd_path, sizeof(sd_path), "%s%s%s", sd_root, rel[0] ? "/" : "", rel);
+    if (pn < 0 || (size_t)pn >= sizeof(sd_path)) {
+        O2N_ERR("romfs: path too long %s/%s", root, rel);
+        return false;
+    }
+    FsDir d;
+    Result rc = fsFsOpenDirectory(sd, sd_path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &d);
+    if (R_FAILED(rc)) {
+        O2N_ERR("romfs: cannot list %s (0x%x)", sd_path, rc);
+        return false;
+    }
+    FsDirectoryEntry *ents = (FsDirectoryEntry *)malloc(ROMFS_DIR_BATCH * sizeof(FsDirectoryEntry));
+    if (!ents) {
+        fsDirClose(&d);
+        O2N_ERR("romfs: out of memory listing %s", sd_path);
         return false;
     }
     bool ok = true, empty = true;
-    struct dirent *de;
-    while (ok && (de = readdir(d)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
-            continue;
-        }
-        empty = false;
-        char child[O2N_ROMFS_PATH_MAX + 1], full[O2N_PATH_MAX + O2N_ROMFS_PATH_MAX + 2];
-        int n = snprintf(child, sizeof(child), "%s%s%s", rel, rel[0] ? "/" : "", de->d_name);
-        int fn = snprintf(full, sizeof(full), "%s/%s", root, child);
-        struct stat st;
-        if (n < 0 || (size_t)n >= sizeof(child) || fn < 0 || (size_t)fn >= sizeof(full) ||
-            stat(full, &st) != 0) {
-            O2N_ERR("romfs: cannot read %s", full);
+    while (ok) {
+        s64 cnt = 0;
+        rc = fsDirRead(&d, &cnt, ROMFS_DIR_BATCH, ents);
+        if (R_FAILED(rc)) {
+            O2N_ERR("romfs: cannot read directory %s (0x%x)", sd_path, rc);
             ok = false;
             break;
         }
-        /* A folder of parts is the file it stands for. */
-        size_t base = S_ISDIR(st.st_mode) ? o2n_romfs_parts_base(de->d_name) : 0;
-        if (base) {
-            child[n - (strlen(de->d_name) - base)] = 0;
+        if (cnt <= 0) {
+            break;
         }
-        int hi = hide_index(w, child);
-        if (hi >= 0) {
-            w->hit[hi] = true;
-            O2N_INFO("romfs: left out %s%s (game.ini romfs_hide); the game finds it missing",
-                     child, S_ISDIR(st.st_mode) && !base ? "/ and everything under it" : "");
-            continue;
-        }
-        if (base) {
-            uint32_t np;
-            uint64_t total;
-            if (w->n >= ROMFS_MAX_ENTRIES) {
+        for (s64 i = 0; ok && i < cnt; i++) {
+            const char *name = ents[i].name;
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+                continue;
+            }
+            empty = false;
+            bool is_dir = (ents[i].type == FsDirEntryType_Dir);
+            uint64_t fsize = (uint64_t)ents[i].file_size;
+            char child[O2N_ROMFS_PATH_MAX + 1], full[O2N_PATH_MAX + O2N_ROMFS_PATH_MAX + 2];
+            int n = snprintf(child, sizeof(child), "%s%s%s", rel, rel[0] ? "/" : "", name);
+            int fn = snprintf(full, sizeof(full), "%s/%s", root, child);
+            if (n < 0 || (size_t)n >= sizeof(child) || fn < 0 || (size_t)fn >= sizeof(full)) {
+                O2N_ERR("romfs: path too long %s/%s", root, name);
+                ok = false;
+                break;
+            }
+            /* A folder of parts is the file it stands for. */
+            size_t base = is_dir ? o2n_romfs_parts_base(name) : 0;
+            if (base) {
+                child[n - (strlen(name) - base)] = 0;
+            }
+            int hi = hide_index(w, child);
+            if (hi >= 0) {
+                w->hit[hi] = true;
+                O2N_INFO("romfs: left out %s%s (game.ini romfs_hide); the game finds it missing",
+                         child, is_dir && !base ? "/ and everything under it" : "");
+                continue;
+            }
+            if (base) {
+                uint32_t np;
+                uint64_t total;
+                if (w->n >= ROMFS_MAX_ENTRIES) {
+                    w->full = true;
+                    ok = false;
+                } else if ((ok = parts_scan(full, &np, &total))) {
+                    w->e[w->n].path = strdup(child);
+                    w->e[w->n].size = total;
+                    w->e[w->n].dir = false;
+                    w->nparts[w->n] = (uint8_t)np;
+                    w->parts += np;
+                    ok = w->e[w->n++].path != NULL;
+                    O2N_INFO("romfs: %s is stored in %u parts, 0x%lx bytes in all", child, np,
+                             (unsigned long)total);
+                }
+            } else if (is_dir) {
+                ok = walk(w, root, child);
+            } else if (w->n >= ROMFS_MAX_ENTRIES) {
                 w->full = true;
                 ok = false;
-            } else if ((ok = parts_scan(full, &np, &total))) {
+            } else {
                 w->e[w->n].path = strdup(child);
-                w->e[w->n].size = total;
+                w->e[w->n].size = fsize;
                 w->e[w->n].dir = false;
-                w->nparts[w->n] = (uint8_t)np;
-                w->parts += np;
                 ok = w->e[w->n++].path != NULL;
-                O2N_INFO("romfs: %s is stored in %u parts, 0x%lx bytes in all", child, np,
-                         (unsigned long)total);
+                if (ok && (w->n & 2047u) == 0) {
+                    O2N_INFO("romfs: scanned %u entries...", w->n);
+                    o2n_logfile_pump();
+                }
             }
-        } else if (S_ISDIR(st.st_mode)) {
-            ok = walk(w, root, child);
-        } else if (w->n >= ROMFS_MAX_ENTRIES) {
-            w->full = true;
-            ok = false;
-        } else {
-            w->e[w->n].path = strdup(child);
-            w->e[w->n].size = (uint64_t)st.st_size;
-            w->e[w->n].dir = false;
-            ok = w->e[w->n++].path != NULL;
         }
     }
-    closedir(d);
+    free(ents);
+    fsDirClose(&d);
     if (ok && empty && rel[0]) {
         if (w->n >= ROMFS_MAX_ENTRIES) {
             w->full = true;
