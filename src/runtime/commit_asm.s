@@ -861,7 +861,11 @@ __wrap___libnx_exception_entry:
        Any other thread is counted (g_o2n_crash_parked) and resumed in a
        sleep loop on its own stack, which also leaves the user exception, so
        faults of other threads (lazy memory) are still served while the
-       report is written. */
+       report is written. A parked thread's disable counter goes to 0 first:
+       the kernel refuses every SVC of a thread that has it set and is not
+       pinned, ReturnFromException and SleepThread included. One the kernel
+       pinned (the interrupt flag at TLS + 0x102, which the kernel sets when
+       it pins) parks at o2n_crash_park_pinned, which lets it go. */
 99: cbz     x1, 96f                 /* no frame: libnx aborts at once */
     adrp    x2, g_o2n_crash_owner
     add     x2, x2, :lo12:g_o2n_crash_owner
@@ -876,10 +880,13 @@ __wrap___libnx_exception_entry:
     sub     x7, x7, x8
     cmp     x7, #4
     b.ls    95f                     /* its unpin was refused: it was not pinned, so it may sleep */
-    ldrh    w8, [x3, #0x100]        /* the SDK's disable counter (o2n/pinfault.h) */
     adrp    x5, g_o2n_crash_parked
     add     x5, x5, :lo12:g_o2n_crash_parked
     atomic_inc x5
+    ldr     w8, [x3, #0x100]        /* the disable counter, and at 0x102 the interrupt flag */
+    cbz     w8, 95f                 /* neither: the plain park */
+    strh    wzr, [x3, #0x100]       /* counter 0: its SVCs are allowed once it is let go */
+    lsr     w8, w8, #16             /* the interrupt flag: pinned */
     adr     x6, o2n_crash_park_pinned
     cbnz    w8, 94f
 95: adr     x6, o2n_crash_park
@@ -889,7 +896,38 @@ __wrap___libnx_exception_entry:
     brk     #0
 97: stxr    w5, x3, [x2]
     cbnz    w5, 98b
-96: b       __real___libnx_exception_entry
+
+    /* The reporting thread. libnx's entry and the crash report make SVCs,
+       and none is allowed with the disable counter set on a thread the
+       kernel has not pinned, and almost none on one it has pinned: a crash
+       inside an SDK critical section ended the process without a report
+       (or with only the helper's line, o2n/pinfault.h). So the counter goes
+       to 0, and a pinned thread lets itself go with
+       SynchronizePreemptionState, which the kernel allows a pinned thread.
+       That SVC clears x8..x17 on its return: x0 (the exception type), x1
+       (the frame) and x9..x17 (the game's registers, which libnx's entry
+       writes to the report) are kept on the stack around it. x8 is in the
+       frame; x2 and x3 are lost, as on the other ways here. */
+96: mrs     x2, tpidrro_el0
+    ldr     w3, [x2, #0x100]        /* the disable counter, and at 0x102 the interrupt flag */
+    cbz     w3, 89f                 /* outside any section: nothing to undo */
+    strh    wzr, [x2, #0x100]       /* counter 0 */
+    lsr     w3, w3, #16             /* the interrupt flag: pinned */
+    cbz     w3, 89f                 /* not pinned: its SVCs are allowed now */
+    stp     x0, x1, [sp, #-0x60]!
+    stp     x9, x10, [sp, #0x10]
+    stp     x11, x12, [sp, #0x20]
+    stp     x13, x14, [sp, #0x30]
+    stp     x15, x16, [sp, #0x40]
+    str     x17, [sp, #0x50]
+    svc     #0x36                   /* SynchronizePreemptionState: unpinned */
+    ldp     x9, x10, [sp, #0x10]
+    ldp     x11, x12, [sp, #0x20]
+    ldp     x13, x14, [sp, #0x30]
+    ldp     x15, x16, [sp, #0x40]
+    ldr     x17, [sp, #0x50]
+    ldp     x0, x1, [sp], #0x60
+89: b       __real___libnx_exception_entry
     .size   __wrap___libnx_exception_entry, . - __wrap___libnx_exception_entry
 
     /* A restore outside the exception entry: x0 the slot, sp its stack. Every
