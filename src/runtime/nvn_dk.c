@@ -5352,6 +5352,7 @@ static uint32_t g_raw_gen = 1;
 void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size, uint64_t off)
 {
     __atomic_add_fetch(&g_raw_gen, 1, __ATOMIC_RELEASE);
+    const uint32_t grown = g_nvn_gpu_spans.grown;
     const uint32_t aux = (off & 0xFFF) || (off >> 12) >= NVN_SPAN_OFF_NONE
                              ? NVN_SPAN_OFF_NONE
                              : (uint32_t)(off >> 12);
@@ -5359,11 +5360,16 @@ void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size, uint64_t o
         static bool told;
         if (!told) {
             told = true;
-            O2N_INFO("NVN: the index of GPU memory blocks took no more (%u blocks; pool %u, "
-                     "GPU 0x%lx, 0x%lx bytes): buffer addresses in 2 MiB the game's pool memory "
-                     "shares are sorted by a walk over every pool from now on",
-                     g_nvn_gpu_spans.n, slot, (unsigned long)gpu, (unsigned long)size);
+            O2N_INFO("NVN: the index of GPU memory blocks took no more (%u blocks, room for %u; "
+                     "pool %u, GPU 0x%lx, 0x%lx bytes): buffer addresses in 2 MiB the game's "
+                     "pool memory shares are sorted by a walk over every pool from now on",
+                     g_nvn_gpu_spans.n, o2n_spanset_cap(&g_nvn_gpu_spans), slot,
+                     (unsigned long)gpu, (unsigned long)size);
         }
+    }
+    if (g_nvn_gpu_spans.grown != grown) {
+        O2N_INFO("NVN: the index of GPU memory blocks now has room for %u (%u blocks)",
+                 o2n_spanset_cap(&g_nvn_gpu_spans), g_nvn_gpu_spans.n);
     }
 }
 
@@ -7230,10 +7236,17 @@ static bool fence_passed(DkFence *f);
 enum { TS_TYPE_TIMESTAMP = 0, TS_TYPE_SAMPLES = 1, TS_TYPE_TIMESTAMP_TOP = 16 };
 
 /* The CPU address of the n bytes at gpu in a pool the CPU can reach, or
-   NULL: a walk over every pool and its partial blocks. */
+   NULL: only in the pool the index of GPU blocks names (a binary search);
+   a walk over every pool and its partial blocks where the index cannot
+   tell. A game can have thousands of pools and partial blocks. */
 static uint8_t *ts_cpu(uint64_t gpu, uint64_t n)
 {
-    for (uint32_t i = 0, ptop = nvn_pools_top(); i < ptop; i++) {
+    const int slot = o2n_nvn_gpu_pool(gpu);
+    if (!slot) {
+        return NULL;
+    }
+    const uint32_t at = slot > 0 ? (uint32_t)slot - 1 : 0u;
+    for (uint32_t i = at, ptop = slot > 0 ? at + 1u : nvn_pools_top(); i < ptop; i++) {
         NvnPoolHost *h = &g_nvn.pools[i];
         if (!h->used || !h->cpu || (h->flags & (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_VIRTUAL))) {
             continue;
@@ -13722,10 +13735,17 @@ static uint32_t rt_layers(const RecRenderTargets *r, const DkImageView *cv, uint
 }
 
 /* The GPU memory block and offset of a GPU address in a game pool (a whole
-   pool block or a window). Service thread only. */
+   pool block or a window): only in the pool the index of GPU blocks names,
+   by a walk over every pool where the index cannot tell. Each event signal
+   and wait asks. Service thread only. */
 static bool gpu_block(uint64_t gpu, uint64_t size, DkMemBlock *mb, uint32_t *off)
 {
-    for (uint32_t i = 0, ptop = nvn_pools_top(); i < ptop; i++) {
+    const int slot = o2n_nvn_gpu_pool(gpu);
+    if (!slot) {
+        return false;
+    }
+    const uint32_t at = slot > 0 ? (uint32_t)slot - 1 : 0u;
+    for (uint32_t i = at, ptop = slot > 0 ? at + 1u : nvn_pools_top(); i < ptop; i++) {
         NvnPoolHost *h = &g_nvn.pools[i];
         if (!h->used) {
             continue;
