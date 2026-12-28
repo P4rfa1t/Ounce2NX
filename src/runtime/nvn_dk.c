@@ -3933,13 +3933,10 @@ static void gb_status(void)
     if (kn || fk || cd) {
         uint32_t used = 0, full = 0;
         o2n_nvn_shader_cache_stats(&used, &full);
-        uint64_t now = 0, pushed = 0;
-        uint32_t runs = 0;
-        o2n_spin_lock(&g_keep_lock);
-        now = g_o2n_gb_keep.bytes;
-        pushed = g_o2n_gb_keep.pushed;
-        runs = g_o2n_gb_keep.n;
-        o2n_spin_unlock(&g_keep_lock);
+        /* No lock: fin_keep holds it while it reads a pool's memory, which may
+           wait for memory this thread gives back (nvn.c raw_summary). */
+        uint64_t now = g_o2n_gb_keep.bytes, pushed = g_o2n_gb_keep.pushed;
+        uint32_t runs = g_o2n_gb_keep.n;
         O2N_INFO_LONG("memory: finalized pools: %lu MiB of data kept now (%u runs; %lu MiB noted "
                       "in all from %u pools, hashed in %lu ms; %lu MiB given back by reclaims; "
                       "%lu MiB no longer noted, list full), %lu MiB under pools made later (%u "
