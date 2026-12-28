@@ -632,10 +632,12 @@ void diagAbortWithResult(Result res)
    channel's queue has 2048 entries, two for an indirect draw). This wrap of
    libnx's submission ioctl (app/Makefile) does what the SDK does and, the
    runtime's own addition, also asks again after Timeout, for KICK_WAIT_NS
-   at most; its log line gives the flags word. guard_log names a failure
-   that is left. Only the service thread submits (and, in a GPU stall, the
-   stall probe's thread once, on a queue of its own: the counts below are
-   not exact then). */
+   at most, and not once the channel reports an error (a failed channel
+   never makes room: the retry would only hold the service thread for the
+   whole wait at each submit); its log line gives the flags word. guard_log
+   names a failure that is left. Only the service thread submits (and, in a
+   GPU stall, the stall probe's thread once, on a queue of its own: the
+   counts below are not exact then). */
 #define KICK_WAIT_NS 2000000000ull
 static uint32_t g_kick_rc, g_kick_status, g_kick_entries, g_kick_flags, g_kick_n, g_kick_logged;
 static uint32_t g_kick_busy;       /* submissions the driver did not take at once */
@@ -688,6 +690,14 @@ Result __wrap_nvioctlChannel_KickoffPb(u32 fd, nvioctl_gpfifo_entry *entries, u3
                 rc = nvIoctl2(fd, _NV_IOWR(0x48, 0x1B, d), &d, entries, size);
             }
             dt = armGetSystemTick() - t0;
+            /* Every 16th request (about every 2 ms), whether the channel
+               has failed: then no room comes, so stop asking. */
+            if ((asked & 15u) == 0 && kick_busy(rc, d.flags)) {
+                NvError e = {0};
+                if (R_SUCCEEDED(nvioctlChannel_GetErrorInfo(fd, &e)) && e.type != 0) {
+                    break;
+                }
+            }
         } while (kick_busy(rc, d.flags) && armTicksToNs(dt) < KICK_WAIT_NS);
         g_kick_busy_ticks += dt;
         uint32_t n = ++g_kick_busy;
