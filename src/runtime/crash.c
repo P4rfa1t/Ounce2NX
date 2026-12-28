@@ -233,6 +233,25 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
             }
             O2N_ERR("  [%s] %s %s %s %s %s %s", name, d[0], d[1], d[2], d[3], d[4], d[5]);
         }
+        /* At a virtual call x0 is the object and its first word its vtable:
+           the vtable's first 16 entries, as module offsets, name the class
+           and the functions a call through it could reach (a crash at a
+           garbage pc after `blr` from a vtable slot). */
+        uint64_t vt = 0;
+        if (!(ctx->cpu_gprs[0].x & 7) && o2n_gate_readable(ctx->cpu_gprs[0].x, 8)) {
+            vt = *(const uint64_t *)(uintptr_t)ctx->cpu_gprs[0].x;
+        }
+        if (vt && !(vt & 7) && o2n_gate_readable(vt, 128)) {
+            const uint64_t *s = (const uint64_t *)(uintptr_t)vt;
+            for (int k = 0; k < 16; k += 4) {
+                char w0[48], w1[48], w2[48], w3[48];
+                o2n_gate_describe(s[k], w0, sizeof(w0));
+                o2n_gate_describe(s[k + 1], w1, sizeof(w1));
+                o2n_gate_describe(s[k + 2], w2, sizeof(w2));
+                o2n_gate_describe(s[k + 3], w3, sizeof(w3));
+                O2N_ERR("  [[x0]+0x%02x] %s %s %s %s", k * 8, w0, w1, w2, w3);
+            }
+        }
         uint64_t p = ctx->pc.x & ~3ULL;
         if (o2n_gate_readable(p - 8, 20)) {
             const uint32_t *w = (const uint32_t *)(uintptr_t)(p - 8);
