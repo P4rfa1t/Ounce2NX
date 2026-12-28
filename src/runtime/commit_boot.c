@@ -18,6 +18,7 @@
 #include "o2n/pinfault.h"
 #include "o2n/loader.h"
 #include "o2n/log.h"
+#include "o2n/misalign.h"
 #include "o2n/pagewalk.h"
 #include "o2n/reclaim.h"
 #include "o2n/util.h"
@@ -277,6 +278,11 @@ static bool self_test(O2nCommit *c)
     if (rc || c->pre != 2 || !mapped_rw(&mi)) {
         return false;
     }
+
+    /* Misaligned atomics (o2n/misalign.h), on the runtime's memory and on a
+       chunk of the test range not mapped yet. A wrong result is logged and
+       leaves lazy memory on: it is the misaligned path that is wrong. */
+    o2n_misalign_selftest(base + ((uint64_t)(TIMING_FAULTS + 3) << c->shift));
 
     /* Undo it all: the game starts with nothing mapped. */
     __atomic_store_n(&c->limit, 0, __ATOMIC_RELEASE);
@@ -734,6 +740,7 @@ static void log_given(const char *what, const O2nFreeGive *g)
 void o2n_commit_log_status(bool final)
 {
     O2nCommit *c = &g_o2n_commit;
+    o2n_misalign_log_status();
     if (!g_o2n_gate.lazy) {
         return;
     }
