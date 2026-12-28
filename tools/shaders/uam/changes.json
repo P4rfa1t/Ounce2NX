@@ -103,6 +103,13 @@
       "id": "13b20c7d8c849f8f",
       "what": "compiles faster and in less memory: which values are needed where as sets of bits, the interference graph as lists of numbers, lookups in place of searches, and no more GLSL passes once a round of them changed nothing. The modules are the same (6461 shaders of three games)",
       "rule": []
+    },
+    {
+      "id": "407ef420edc1383b",
+      "what": "an atomic on an image bound by number (imageAtomic*) has its own encoding: SUATOM with bit 54 clear, the handle in bits 36 to 48 and the type in bits 51 to 53. It was given the register form, which took the handle from a register nothing had set, and the image was never written",
+      "rule": [
+        {"glsl": "imageAtomic"}
+      ]
     }
   ]
 }

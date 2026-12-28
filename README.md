@@ -123,6 +123,9 @@ Switch is a trademark of Nintendo. Game names belong to their owners.
 - [libvpx](https://chromium.googlesource.com/webm/libvpx): movie decoding
 - [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR):
   upscaling
+- [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s NAK compiler,
+  Ryujinx's decoder tables and yuzu's instruction list: the encoding of
+  Maxwell's image atomics
 - Timothy Lottes' FXAA 3.11: the anti-aliasing algorithm
 - [borealis](https://github.com/xfangfang/borealis): the settings app and
   desktop app UI
