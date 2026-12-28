@@ -65,6 +65,7 @@
 #include "o2n/passtime.h"
 #include "o2n/pgate.h"
 #include "o2n/clearskip.h"
+#include "o2n/slotmap.h"
 #include "o2n/diagfile.h"
 #include "o2n/romfs_io.h"
 #include "o2n/sched.h"
@@ -5384,10 +5385,10 @@ void o2n_nvn_gpu_span_drop(uint32_t slot)
    before (o2n/texkeep.h). Service thread only. */
 static O2nTexKeep g_tex_keep;
 
-/* No texture slot before this index is free: where tex_init starts to
-   look. A game can hold thousands of textures, and a search from the start
-   would look at them all under the lock. Service thread. */
-static uint32_t g_tex_low;
+/* The texture table's taken slots (o2n/slotmap.h): tex_init finds the lowest
+   free one by whole words instead of reading the entries. Service thread
+   only. */
+static uint64_t g_tex_map[NVN_TEX_BLOCKS * NVN_TEX_BLOCK / 64u];
 
 static void tex_free(uint32_t slot)
 {
@@ -5402,9 +5403,7 @@ static void tex_free(uint32_t slot)
             g_nvn.pools[h->pool - 1].tex_gen++;
             o2n_ck_pool(&g_ck, h->pool);
         }
-        if (slot - 1 < g_tex_low) {
-            g_tex_low = slot - 1;
-        }
+        o2n_slotmap_free(g_tex_map, slot - 1);
     }
 }
 
@@ -6186,32 +6185,27 @@ static uint32_t tex_init(NvnCall *c)
     }
     /* A slot, in a block of the table made here on first need. */
     uint32_t slot = 0;
-    o2n_spin_lock(&g_nvn.lock);
-    for (uint32_t b = g_tex_low / NVN_TEX_BLOCK; b < NVN_TEX_BLOCKS && !slot; b++) {
-        NvnTexHost *blk = g_nvn.tex[b];
+    const uint32_t at = o2n_slotmap_first(g_tex_map, NVN_TEX_BLOCKS * NVN_TEX_BLOCK);
+    if (at < NVN_TEX_BLOCKS * NVN_TEX_BLOCK) {
+        NvnTexHost *blk = g_nvn.tex[at / NVN_TEX_BLOCK];
         if (!blk) {
-            o2n_spin_unlock(&g_nvn.lock);
             blk = calloc(NVN_TEX_BLOCK, sizeof(NvnTexHost));
-            o2n_spin_lock(&g_nvn.lock);
-            if (!blk) {
-                break;
+            if (blk) {
+                __atomic_store_n(&g_nvn.tex[at / NVN_TEX_BLOCK], blk, __ATOMIC_RELEASE);
             }
-            __atomic_store_n(&g_nvn.tex[b], blk, __ATOMIC_RELEASE);
         }
-        uint32_t i = b == g_tex_low / NVN_TEX_BLOCK ? g_tex_low % NVN_TEX_BLOCK : 0;
-        for (; i < NVN_TEX_BLOCK; i++) {
-            if (!blk[i].used) {
-                static uint32_t gen; /* under g_nvn.lock */
-                memset(&blk[i], 0, sizeof(blk[i]));
-                blk[i].used = 1;
-                blk[i].gen = ++gen ? gen : ++gen; /* never 0 */
-                slot = b * NVN_TEX_BLOCK + i + 1;
-                g_tex_low = slot;
-                break;
-            }
+        if (blk) {
+            static uint32_t gen; /* under g_nvn.lock */
+            NvnTexHost *e = &blk[at % NVN_TEX_BLOCK];
+            o2n_spin_lock(&g_nvn.lock);
+            memset(e, 0, sizeof(*e));
+            e->used = 1;
+            e->gen = ++gen ? gen : ++gen; /* never 0 */
+            o2n_spin_unlock(&g_nvn.lock);
+            o2n_slotmap_take(g_tex_map, at);
+            slot = at + 1;
         }
     }
-    o2n_spin_unlock(&g_nvn.lock);
     if (!slot) {
         ONCE("NVN: texture table full");
         return k_fail;
