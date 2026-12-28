@@ -2231,6 +2231,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     int movie_hooks = 0;
     int vdec_hooks = 0;
+    u64 map_start = 0;
     {
         char rerr[160] = "";
         u64 t0 = armGetSystemTick();
@@ -2257,6 +2258,33 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 strcpy(rerr, tmp);
             }
         }
+        u64 hooks_start = armGetSystemTick();
+        static const char k_vib[] = "_ZN2nn3hid6detail28SetVibrationNxCompatibleModeEb";
+        o2n_hook_catalog_reset();
+        o2n_hook_request(O2N_S2_NIFM_GENERAL_SERVICE, false);
+        o2n_hook_request(O2N_S2_NIFM_CONVERT_V1, false);
+        o2n_hook_request("memset", false);
+        o2n_hook_request(k_vib, false);
+        for (uint32_t i = 0; i < g_o2n_gfx_hook_count; i++) {
+            o2n_hook_request(g_o2n_gfx_hooks[i].name, false);
+        }
+        for (uint32_t i = 0; i < g_o2n_movie_hook_count; i++) {
+            o2n_hook_request(g_o2n_movie_hooks[i].name, false);
+        }
+        for (uint32_t i = 0; i < g_o2n_movie_sym_count; i++) {
+            o2n_hook_request(g_o2n_movie_syms[i].name, g_o2n_movie_syms[i].object);
+        }
+        for (uint32_t i = 0; i < g_o2n_vdec_hook_count; i++) {
+            o2n_hook_request(g_o2n_vdec_hooks[i].name, false);
+        }
+        for (uint32_t i = 0; i < g_o2n_vdec_sym_count; i++) {
+            o2n_hook_request(g_o2n_vdec_syms[i].name, g_o2n_vdec_syms[i].object);
+        }
+        for (uint32_t m = 0; m < g_b.lay.count && wrc == 0; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            o2n_hook_index((const uint8_t *)(uintptr_t)(g_b.src + ml->offset), ml->size, &ml->hdr);
+        }
+        u64 install_start = armGetSystemTick();
         /* The SDK functions the nn::nifm profile hook calls (s2only.c). */
         if (wrc == 0) {
             O2nS2Nifm nifm = {find_sym(O2N_S2_NIFM_GENERAL_SERVICE, false),
@@ -2429,7 +2457,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         for (uint32_t m = 0; m < g_b.lay.count && wrc == 0; m++) {
             const O2nModuleLayout *ml = &g_b.lay.mod[m];
             uint8_t *img = (uint8_t *)(uintptr_t)(g_b.src + ml->offset);
-            static const char k_vib[] = "_ZN2nn3hid6detail28SetVibrationNxCompatibleModeEb";
             if (!o2n_hook_find(img, ml->size, &ml->hdr, k_vib)) {
                 continue;
             }
@@ -2446,6 +2473,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                         ml->name);
             }
         }
+        o2n_hook_catalog_reset();
+        u64 patch_start = armGetSystemTick();
         /* The profile's code cave: fresh zero words at the end of what the
            patch area holds so far, 16-byte aligned. */
         uint32_t *cave = NULL;
@@ -2473,7 +2502,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
         /* The log reaches the card at each step from here to the game's
            entry, so a hang in boot shows where it stopped. */
+        u64 flush_start = armGetSystemTick();
         o2n_logfile_pump();
+        u64 flush_ticks = armGetSystemTick() - flush_start;
         /* Profile patches: last, so they are checked against the code as the
            game will run it. Those of an option set that is off are left out;
            the scene size words follow (o2n_patch_plan). */
@@ -2559,6 +2590,16 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             }
         }
         if (wrc == 0) {
+            u64 end = armGetSystemTick();
+            O2N_INFO("rewrite %lu ms, symbols %lu ms, hook installation %lu ms, patches %lu ms, "
+                     "log flush %lu ms (hooks+patches %lu ms)",
+                     (unsigned long)(armTicksToNs(hooks_start - t0) / 1000000),
+                     (unsigned long)(armTicksToNs(install_start - hooks_start) / 1000000),
+                     (unsigned long)(armTicksToNs(patch_start - install_start) / 1000000),
+                     (unsigned long)(armTicksToNs(end - patch_start - flush_ticks) / 1000000),
+                     (unsigned long)(armTicksToNs(flush_ticks) / 1000000),
+                     (unsigned long)(armTicksToNs(end - hooks_start) / 1000000));
+            map_start = armGetSystemTick();
             rc = svcMapProcessCodeMemory(self, g_b.dst, g_b.src, g_b.lay.total_size);
         }
         virtmemUnlock();
@@ -2618,6 +2659,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("permissions for the patch area: 0x%x", rc);
     }
 
+    O2N_INFO("map+rx %lu ms", (unsigned long)(armTicksToNs(armGetSystemTick() - map_start) / 1000000));
     virtmemLock();
     g_b.stack_dst = (uint64_t)(uintptr_t)virtmemFindStack(g_b.stack_size, STACK_GUARD);
     rc = g_b.stack_dst ? svcMapMemory((void *)(uintptr_t)g_b.stack_dst,
