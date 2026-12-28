@@ -2027,6 +2027,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->option_bad_line) {
                 gi->option_bad_line = lineno;
             }
+        } else if (strcmp(key, "temporary_storage") == 0) {
+            if (parse_u64(val, &u) && u % 0x4000 == 0 && u <= (1ull << 32)) {
+                gi->temporary_storage = u;
+            } else if (!gi->temporary_storage_bad_line) {
+                gi->temporary_storage_bad_line = lineno;
+            }
         } else if (strcmp(key, "scene_fxaa") == 0) {
             /* scene_fxaa = [@<option>] on, once. */
             uint32_t k = 0;

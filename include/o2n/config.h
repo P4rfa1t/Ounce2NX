@@ -1170,6 +1170,15 @@ typedef struct {
     bool has_heap_free;
     bool heap_free_off;
     uint32_t heap_free_bad_line;
+    /* temporary_storage = <bytes> (0: none, the default): the size of the
+       title's nn::fs temporary storage, which the runtime creates before the
+       game starts when the console has none. The system did not make one
+       for an Ounce2NX title, and a game that mounts it (Zelda: Ocarina of
+       Time at boot) then stops with 2002-1002 (not found). A multiple of
+       0x4000, at most 4 GiB. An invalid line sets
+       temporary_storage_bad_line; the boot refuses. */
+    uint64_t temporary_storage;
+    uint32_t temporary_storage_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */

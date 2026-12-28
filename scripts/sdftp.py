@@ -1310,6 +1310,23 @@ def read_spin_sleep(path):
     return v
 
 
+def read_temporary_storage(path):
+    """The profile's 'temporary_storage_size = <bytes>' (a title key, also in
+    the NACP) for game.ini's temporary_storage, or None."""
+    lines = read_key_lines(path, "temporary_storage_size")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    try:
+        n = int(v, 0)
+    except ValueError:
+        n = -1
+    if n < 0 or n % 0x4000 or n > 1 << 32:
+        die("%s: temporary_storage_size must be bytes, a multiple of 0x4000, at most "
+            "0x100000000" % at)
+    return n or None
+
+
 def read_scene_fxaa(path, opts):
     """The profile's one 'scene_fxaa = [@<option>] on' line for game.ini (an
     option must be declared above), or None."""
@@ -2347,6 +2364,12 @@ def ini_text(profile, exefs=None):
         info += "# Whether a game thread that only waits for a spinlock sleeps between its tries.\n"
         info += "spin_sleep = %s\n" % sl
         print("game.ini: spin_sleep = %s" % sl)
+    ts = read_temporary_storage(profile)
+    if ts:
+        info += ("# The nn::fs temporary storage the runtime makes before the game starts\n"
+                 "# (the profile's temporary_storage_size, also in the title's NACP).\n")
+        info += "temporary_storage = 0x%x\n" % ts
+        print("game.ini: temporary_storage = 0x%x" % ts)
     fxaa = read_scene_fxaa(profile, options)
     if fxaa:
         info += ("# FXAA on the DLSS stand-in's input, with an option only while it is on\n"

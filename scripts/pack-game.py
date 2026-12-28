@@ -75,6 +75,9 @@ Profile keys:
                    the most the game may grow the two to with
                    nn::fs::ExtendSaveData (default: 4 GiB and 2 GiB, never
                    less than the sizes above)
+  temporary_storage_size  nn::fs temporary storage size in bytes (default:
+                   none), for a game that mounts it; game.ini gets it too
+                   (temporary_storage), and the runtime makes the storage
 """
 
 import contextlib
@@ -167,7 +170,7 @@ def read_profile(path):
     except ValueError:
         die("title_id is not a number: %r" % prof["title_id"])
     prof["version"] = int(prof.get("version", "0") or "0", 0)
-    for k in SAVE_KEYS:
+    for k in SAVE_KEYS + ("temporary_storage_size",):
         if prof.get(k):
             try:
                 prof[k] = int(prof[k], 0)
@@ -190,6 +193,7 @@ NACP_USER_SAVE = 0x3080
 NACP_USER_JOURNAL = 0x3088
 NACP_USER_SAVE_MAX = 0x3148
 NACP_USER_JOURNAL_MAX = 0x3150
+NACP_TEMPORARY_STORAGE = 0x3168
 # Profile key -> NACP field. Each is a positive multiple of 0x4000 when set.
 SAVE_FIELDS = (("save_size", NACP_USER_SAVE), ("save_journal_size", NACP_USER_JOURNAL),
                ("save_size_max", NACP_USER_SAVE_MAX),
@@ -202,8 +206,9 @@ SAVE_JOURNAL_SIZE_MAX = 2 << 30
 
 
 def fix_nacp(path, tid, prof):
-    """Checks the title ID fields nacptool wrote, sets the save sizes, lists
-    every language and allows video recording.
+    """Checks the title ID fields nacptool wrote, sets the save and
+    temporary storage sizes, lists every language and allows video
+    recording.
 
     UserAccountSaveDataSizeMax and UserAccountSaveDataJournalSizeMax are the
     most a game may grow its save and journal to with nn::fs::ExtendSaveData
@@ -248,6 +253,8 @@ def fix_nacp(path, tid, prof):
         if top < size:
             die("%s_max 0x%x is less than %s 0x%x" % (key, top, key, size))
         struct.pack_into("<q", nacp, field[key + "_max"], top)
+    if prof.get("temporary_storage_size"):
+        struct.pack_into("<q", nacp, NACP_TEMPORARY_STORAGE, prof["temporary_storage_size"])
     struct.pack_into("<I", nacp, NACP_SUPPORTED_LANGUAGES, (1 << NACP_LANGUAGES) - 1)
     entry = bytes(nacp[:NACP_LANGUAGE_ENTRY])
     for i in range(1, NACP_LANGUAGES):

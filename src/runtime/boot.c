@@ -598,6 +598,47 @@ static bool serve_files(const O2nGameInfo *gi, const char *files, char *err, siz
         goto fail;                                                                                 \
     } while (0)
 
+/* game.ini temporary_storage: the title's nn::fs temporary storage, made
+   before the game starts so its mount finds it. The game's own fsp-srv
+   requests go to the console's fs as they are, and the system did not make
+   this storage for an Ounce2NX title: a game that mounts it (Zelda: Ocarina
+   of Time, at boot) stopped with 2002-1002 (not found). The console wipes
+   temporary storage at each start of the system, so it is made again then;
+   one that is already there is left as it is. A failure is logged, and the
+   game then fails as it did without the line. */
+static void make_temporary_storage(const O2nGameInfo *gi)
+{
+    if (!gi->temporary_storage) {
+        return;
+    }
+    u64 pid = 0;
+    Result rc = svcGetInfo(&pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+    if (R_SUCCEEDED(rc)) {
+        FsSaveDataAttribute attr = {0};
+        attr.application_id = pid;
+        attr.save_data_type = FsSaveDataType_Temporary;
+        FsSaveDataCreationInfo crt = {0};
+        crt.save_data_size = (s64)gi->temporary_storage;
+        crt.journal_size = 0; /* temporary storage keeps no journal */
+        crt.available_size = 0x4000;
+        crt.owner_id = pid;
+        crt.save_data_space_id = FsSaveDataSpaceId_Temporary;
+        FsSaveDataMetaInfo meta = {0};
+        rc = fsCreateSaveDataFileSystem(&attr, &crt, &meta);
+    }
+    if (R_SUCCEEDED(rc)) {
+        O2N_INFO("%s: temporary storage made, 0x%lx bytes, for %016lx", O2N_GAME_INFO_NAME,
+                 (unsigned long)gi->temporary_storage, (unsigned long)pid);
+    } else if (R_VALUE(rc) == MAKERESULT(2, 2)) { /* fs 2002-0002: already there */
+        O2N_INFO("%s: temporary storage already there for %016lx", O2N_GAME_INFO_NAME,
+                 (unsigned long)pid);
+    } else {
+        O2N_ERR("%s: temporary storage of 0x%lx bytes for %016lx not made: 0x%x (2%03u-%04u)",
+                O2N_GAME_INFO_NAME, (unsigned long)gi->temporary_storage, (unsigned long)pid,
+                rc, R_MODULE(rc), R_DESCRIPTION(rc));
+    }
+}
+
 static void log_memory(const char *when)
 {
     u64 total = 0, used = 0;
@@ -2029,6 +2070,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: spin_sleep must be on or off", O2N_GAME_INFO_NAME,
              gi->spin_sleep_bad_line);
     }
+    if (gi->temporary_storage_bad_line) {
+        FAIL("%s line %u: temporary_storage must be a size in bytes, a multiple of 0x4000, at "
+             "most 0x100000000",
+             O2N_GAME_INFO_NAME, gi->temporary_storage_bad_line);
+    }
     if (gi->stall_dump_bad_line) {
         FAIL("%s line %u: stall_dump must be '<module>+0x<offset> x<19..28><steps>:0x<size>' "
              "(include/o2n/peek.h), at most %u lines",
@@ -3372,6 +3418,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_logfile_close();
         return 0;
     }
+
+    make_temporary_storage(gi);
 
     /* The game's RomFS and DLC from the dump on the SD card (a packed
        title's started after discovery). */
