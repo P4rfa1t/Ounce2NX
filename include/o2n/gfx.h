@@ -494,6 +494,9 @@ void o2n_nvn_set_l2_wait(uint32_t mode);
 void o2n_nvn_set_list_split(bool on);
 /* gpu_kick_split (o2n/config.h). Boot, before the game. */
 void o2n_nvn_set_kick_split(bool on);
+/* gpu_ring_spill (o2n/config.h): a queue whose GPU holds its command ring's
+   next slice goes on in spill slices. Boot, before the game. */
+void o2n_nvn_set_ring_spill(bool on);
 /* gpu_dry_fence, gpu_replay_rare (o2n/config.h). Boot, before the game. */
 void o2n_nvn_set_dry_fence(bool on);
 void o2n_nvn_set_replay_rare(bool on);

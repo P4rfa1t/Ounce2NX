@@ -1902,6 +1902,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->kick_split_bad_line) {
                 gi->kick_split_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_ring_spill") == 0) {
+            static const char *const k_rs[] = {"off", "on"};
+            int i2 = lookup(val, k_rs, 2);
+            if (i2 >= 0) {
+                gi->ring_spill = (uint32_t)i2;
+            } else if (!gi->ring_spill_bad_line) {
+                gi->ring_spill_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_skip") == 0) {
             if (!o2n_bisect_add_keys(val, gi->skip, &gi->skip_n, 64) && !gi->skip_bad_line) {
                 gi->skip_bad_line = lineno;

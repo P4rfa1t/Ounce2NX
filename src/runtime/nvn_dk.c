@@ -6674,6 +6674,29 @@ void o2n_nvn_set_swapchain_images(uint32_t n)
 #define RING_SLICES 64
 #define RING_SLICES_SMALL 16
 #define RING_SLICE (256u << 10)
+/* gpu_ring_spill (o2n_nvn_set_ring_spill): when the GPU has not passed the
+   ring's next slice in RING_SPILL_AFTER_MS, the commands go on in spill
+   slices until it does, instead of the graphics service thread waiting for
+   it for good. A game can submit a whole frame behind a wait for an event
+   it sets from the CPU only once it has submitted, then wait for the
+   service (nvnSyncWait, say) before it sets it. With a frame larger than
+   the ring, the service waited for ring room while holding the mailbox,
+   the game's thread that would set the event waited for the mailbox, and
+   the GPU waited for the event. Zelda: Ocarina of Time stopped that way on
+   its first gameplay frame (51000 records, more than the 16 MiB ring).
+   Spill slices are blocks of one slice each, made when needed, RING_SPILL
+   at most a queue; free ones are used again, and blocks the GPU has passed
+   go back once the ring has room again. Slice RING_SLICES + j is block
+   spill[j]. Off by default: the service waits for the ring's next slice. */
+#define RING_SPILL 128u
+#define RING_ALL (RING_SLICES + RING_SPILL)
+#define RING_SPILL_AFTER_MS 250u
+static bool g_ring_spill;
+
+void o2n_nvn_set_ring_spill(bool on)
+{
+    g_ring_spill = on;
+}
 #define QB_OLD 8 /* replaced QueueBlock blocks a queue keeps until it closes */
 
 /* A GPU memory block of a queue's own (queue_block), its size, and the
@@ -6696,10 +6719,15 @@ typedef struct {
     DkMemBlock c0; /* the queue's graphics bank 0 block (c0_stage) */
     uint32_t nslices; /* RING_SLICES or RING_SLICES_SMALL */
     uint32_t slice;
-    bool armed[RING_SLICES];
-    DkFence fence[RING_SLICES];
-    uint32_t touched[RING_SLICES];
+    bool armed[RING_ALL];
+    DkFence fence[RING_ALL];
+    uint32_t touched[RING_ALL];
     uint32_t ntouched;
+    DkMemBlock spill[RING_SPILL]; /* gpu_ring_spill: spill slice blocks (NULL: none) */
+    uint32_t nspill;              /* blocks made now */
+    bool spilling;                /* the ring's next slice was not passed in time */
+    uint64_t spill_since;         /* ticks: when that began */
+    uint32_t spill_taken;         /* spill slices taken since */
     DkFence finish;
     /* List progress (list_passed): the seq-th list this queue ends
        (ring_submit) ends with a timestamp report into slot seq % PROG_N of
@@ -6721,9 +6749,9 @@ typedef struct {
     uint32_t seq;                    /* lists ended so far */
     uint8_t prog_ok[PROG_N];         /* that list's slot got its report */
     uint64_t list_rec[PROG_N];       /* that list's last record (a GPU fault's bracket) */
-    uint32_t slice_seq[RING_SLICES]; /* the list a slice was last in */
-    bool slice_prog[RING_SLICES];    /* ... and that list's report came after all of it */
-    bool slice_fenced[RING_SLICES];  /* ... and a fence came after all of it too */
+    uint32_t slice_seq[RING_ALL]; /* the list a slice was last in */
+    bool slice_prog[RING_ALL];    /* ... and that list's report came after all of it */
+    bool slice_fenced[RING_ALL];  /* ... and a fence came after all of it too */
     /* clear_slices: the block of the 2D image the queue clears and copies
        into slices of 3D textures. copy_slices: the block a slice of a 3D
        texture passes through. blit_image: the 2D images of a blit's source
@@ -6815,31 +6843,168 @@ static bool ev_wait_ahead(const QueueRing *r)
     return r->ev_list && r->seq - s <= PROG_N && list_passed(r, s) != 1;
 }
 
+static uint64_t g_presents_seen; /* defined again below (pass_present) */
+static uint64_t g_spill_blocks;  /* spill blocks made (all queues) */
+static uint32_t g_spill_lines;
+
+/* Is spill slice ss free: never sent, or the GPU passed it? */
+static bool ring_spill_free(QueueRing *r, uint32_t ss)
+{
+    if (!r->armed[ss]) {
+        return true;
+    }
+    if (r->slice_prog[ss] && list_passed(r, r->slice_seq[ss]) == 1) {
+        return true;
+    }
+    return r->slice_fenced[ss] && dkFenceWait(&r->fence[ss], 0) == DkResult_Success;
+}
+
+/* Adds a spill slice to the list: a free one, else a new block. False when
+   all RING_SPILL are in use or no block could be made. */
+static bool ring_spill_take(NvnQueueHost *q, QueueRing *r)
+{
+    uint32_t j = RING_SPILL, empty = RING_SPILL;
+    for (uint32_t i = 0; i < RING_SPILL; i++) {
+        if (!r->spill[i]) {
+            if (empty == RING_SPILL) {
+                empty = i;
+            }
+        } else if (ring_spill_free(r, RING_SLICES + i)) {
+            j = i;
+            break;
+        }
+    }
+    if (j == RING_SPILL) {
+        if (empty == RING_SPILL) {
+            ONCE("NVN: all %u spill slices of a queue's command ring are in use; the graphics "
+                 "service waits for the GPU",
+                 RING_SPILL);
+            return false;
+        }
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, RING_SLICE);
+        r->spill[empty] = memblock_create(&mm);
+        if (!r->spill[empty]) {
+            ONCE("NVN: no memory for a spill slice of a queue's command ring; the graphics "
+                 "service waits for the GPU");
+            return false;
+        }
+        r->nspill++;
+        g_spill_blocks++;
+        j = empty;
+    }
+    const uint32_t ss = RING_SLICES + j;
+    /* In use until ring_submit fences it. */
+    r->armed[ss] = true;
+    r->slice_fenced[ss] = false;
+    r->slice_prog[ss] = false;
+    dkCmdBufAddMemory(q->cb, r->spill[j], 0, RING_SLICE);
+    g_ring_taken++;
+    r->spill_taken++;
+    if (r->ntouched < RING_ALL) {
+        r->touched[r->ntouched++] = ss;
+    }
+    return true;
+}
+
+/* Spill blocks the GPU has passed go back (at a list's start, while the
+   ring has room: no spill slice is in the list then). */
+static void ring_spill_trim(QueueRing *r)
+{
+    for (uint32_t i = 0; i < RING_SPILL && r->nspill; i++) {
+        if (r->spill[i] && ring_spill_free(r, RING_SLICES + i)) {
+            dkMemBlockDestroy(r->spill[i]);
+            r->spill[i] = NULL;
+            r->armed[RING_SLICES + i] = false;
+            r->nspill--;
+        }
+    }
+}
+
+/* Waits up to ms for the GPU to pass ring slice s (-1: for good); true once
+   it has. */
+static bool slice_wait(NvnQueueHost *q, QueueRing *r, uint32_t s, int32_t ms)
+{
+    if (r->slice_fenced[s]) {
+        return dkFenceWait(&r->fence[s], ms < 0 ? -1 : (int64_t)ms * 1000000) ==
+               DkResult_Success;
+    }
+    /* Only the list's last report came after this slice (the report itself
+       needed it): that report, or else nothing to wait on but the queue.
+       Only when the ring comes round to it before the GPU passed that
+       list. */
+    const uint64_t end = armGetSystemTick() + armNsToTicks((uint64_t)(ms < 0 ? 0 : ms) * 1000000u);
+    for (;;) {
+        const int p = r->slice_prog[s] ? list_passed(r, r->slice_seq[s]) : -1;
+        if (p == 1) {
+            return true;
+        }
+        if (p < 0 || ms < 0) {
+            dkQueueWaitIdle(q->q);
+            return true;
+        }
+        if (armGetSystemTick() >= end) {
+            return false;
+        }
+        svcSleepThread(200000);
+    }
+}
+
 static void ring_take(NvnQueueHost *q, QueueRing *r)
 {
     uint32_t s = r->slice;
+    const uint32_t qn = (uint32_t)(q - g_nvn.queues) + 1;
     if (r->armed[s]) {
         if (r->slice_prog[s] && list_passed(r, r->slice_seq[s]) == 1) {
             g_prog_skipped++;
         } else {
             uint64_t t0 = armGetSystemTick();
-            if (r->slice_fenced[s]) {
-                dkFenceWait(&r->fence[s], -1);
-            } else {
-                /* Only the list's last report came after this slice (the
-                   report itself needed it): nothing to wait on but the
-                   queue. Only when the ring comes round to it before the
-                   GPU passed that list. */
-                dkQueueWaitIdle(q->q);
+            /* gpu_ring_spill: a bounded wait (none while spilling), then a
+               spill slice; a wait for good only when there is none. Off: a
+               wait for good. */
+            const int32_t ms = !g_ring_spill ? -1
+                               : r->spilling ? 0
+                                             : (int32_t)RING_SPILL_AFTER_MS;
+            bool passed = slice_wait(q, r, s, ms);
+            if (!passed && ring_spill_take(q, r)) {
+                g_ringwait_ticks += armGetSystemTick() - t0;
+                if (!r->spilling) {
+                    r->spilling = true;
+                    r->spill_since = t0;
+                    r->spill_taken = 1;
+                    if (g_spill_lines < 32) {
+                        g_spill_lines++;
+                        O2N_INFO("NVN: queue %u's GPU has not passed slice %u of its command ring "
+                                 "in %u ms (present %lu): the commands go on in spill slices "
+                                 "until it does (%u blocks now, %lu made in all)",
+                                 qn, s, RING_SPILL_AFTER_MS, (unsigned long)g_presents_seen,
+                                 r->nspill, (unsigned long)g_spill_blocks);
+                    }
+                }
+                return;
+            }
+            if (!passed) {
+                slice_wait(q, r, s, -1);
             }
             g_ringwait_ticks += armGetSystemTick() - t0;
             g_prog_waited++;
         }
         r->armed[s] = false;
     }
+    if (r->spilling) {
+        r->spilling = false;
+        if (g_spill_lines < 32) {
+            g_spill_lines++;
+            O2N_INFO("NVN: queue %u's GPU passed slice %u of its command ring after %lu ms "
+                     "(present %lu); %u spill slices taken meanwhile, %u blocks now",
+                     qn, s,
+                     (unsigned long)(armTicksToNs(armGetSystemTick() - r->spill_since) / 1000000ull),
+                     (unsigned long)g_presents_seen, r->spill_taken, r->nspill);
+        }
+    }
     dkCmdBufAddMemory(q->cb, r->ring, s * RING_SLICE, RING_SLICE);
     g_ring_taken++;
-    if (r->ntouched < r->nslices) {
+    if (r->ntouched < RING_ALL) {
         r->touched[r->ntouched++] = s;
     }
     r->slice = (s + 1) % r->nslices;
@@ -6999,6 +7164,9 @@ static void ring_begin(NvnQueueHost *q)
     QueueRing *r = &g_rings[q - g_nvn.queues];
     dkCmdBufClear(q->cb);
     r->ntouched = 0;
+    if (r->nspill && !r->spilling) {
+        ring_spill_trim(r);
+    }
     ring_take(q, r);
     tl_begin(q);
 }
@@ -7138,7 +7306,6 @@ static void ring_submit(NvnQueueHost *q)
         uint32_t s = r->touched[i];
         dkCmdBufSignalFence(q->cb, &r->fence[s], false);
         r->armed[s] = true;
-        r->slice_fenced[s] = true;
     }
     for (uint32_t p = 0, qi = (uint32_t)(q - g_nvn.queues); p < C0_RING_PARTS; p++) {
         if (g_cs_state[p][qi] & 1) {
@@ -7162,10 +7329,13 @@ static void ring_submit(NvnQueueHost *q)
         uint32_t s = r->touched[i];
         r->slice_seq[s] = r->seq;
         r->slice_prog[s] = r->prog_ok[k];
+        /* Not before the report: it may take a spill slice, and one of this
+           list's, its fence still the one of the list it was in before,
+           would count as free (ring_spill_free) and get written over. */
+        r->slice_fenced[s] = i < fenced;
         if (i >= fenced) {
             /* Taken for the report: no fence after it. */
             r->armed[s] = true;
-            r->slice_fenced[s] = false;
         }
     }
     r->list_rec[r->seq % PROG_N] = q->records;
@@ -7673,6 +7843,14 @@ static uint32_t queue_fini(uint32_t slot)
     if (r->ring) {
         dkMemBlockDestroy(r->ring);
     }
+    for (uint32_t j = 0; j < RING_SPILL; j++) {
+        if (r->spill[j]) {
+            dkMemBlockDestroy(r->spill[j]);
+            r->spill[j] = NULL;
+        }
+    }
+    r->nspill = 0;
+    r->spilling = false;
     if (r->c0) {
         dkMemBlockDestroy(r->c0);
         r->c0 = NULL;
@@ -24906,10 +25084,23 @@ uint32_t o2n_nvn_health(void *ctx)
                 pending++;
             }
         }
+        char spill[64] = "";
+        if (g_ring_spill) {
+            unsigned spill_pending = 0;
+            for (uint32_t j = 0; j < RING_SPILL; j++) {
+                const uint32_t ss = RING_SLICES + j;
+                if (r->spill[j] && r->armed[ss] &&
+                    (!r->slice_fenced[ss] || !fence_passed(&r->fence[ss]))) {
+                    spill_pending++;
+                }
+            }
+            snprintf(spill, sizeof(spill), " (spill: %u blocks, %u not passed%s)", r->nspill,
+                     spill_pending, r->spilling ? ", spilling" : "");
+        }
         O2N_INFO("stall: NVN queue %u: %lu submits, %lu records, %lu draws; %u command "
-                 "slice(s) the GPU has not passed; %s",
+                 "slice(s) the GPU has not passed%s; %s",
                  i + 1, (unsigned long)q->submits, (unsigned long)q->records,
-                 (unsigned long)q->draws, pending,
+                 (unsigned long)q->draws, pending, spill,
                  dkQueueIsInErrorState(q->q) ? "deko3d queue IN ERROR STATE (GPU fault)"
                                              : "deko3d queue not in error");
     }
