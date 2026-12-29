@@ -231,37 +231,49 @@ static void dkind_note(struct NvnVPool *vp, uint64_t lo, uint64_t hi, uint8_t ki
     }
 }
 
-static void unmap_at(uint64_t gpu)
+static bool unmap_at(uint64_t gpu)
 {
     Result rc = nvAddressSpaceUnmap(g_as, gpu);
     if (R_FAILED(rc)) {
         O2N_ERR("NVN: unmapping GPU pages at 0x%lx failed: 0x%x", (unsigned long)gpu, rc);
     }
+    return R_SUCCEEDED(rc);
 }
 
-static void run_unmap(NvnPoolHost *v, struct NvnVPool *vp, uint32_t i)
+/* Keep the run and its NvMap until every mapping is gone. Remove aliases
+   first so the pitch mapping stays usable if an alias fails to unmap. */
+static bool run_unmap(NvnPoolHost *v, struct NvnVPool *vp, uint32_t i)
 {
     VpRun *e = &vp->run[i];
-    dkind_note(vp, e->r.voff, e->r.voff + e->r.size, 0);
-    if (e->pending) {
-        vp->run[i] = vp->run[vp->n - 1];
-        vp->n--;
-        __atomic_sub_fetch(&v->vpend, 1, __ATOMIC_RELEASE);
-        __atomic_sub_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
-        return;
-    }
-    if (g_as) {
-        unmap_at(v->gpu + e->r.voff);
+    bool pending = e->pending;
+    if (!pending) {
+        if (!g_as) {
+            return false;
+        }
         for (int x = 0; x < XR_N; x++) {
             if (e->xmap[x]) {
-                unmap_at(vp->xgpu[x] + e->r.voff);
+                if (!unmap_at(vp->xgpu[x] + e->r.voff)) {
+                    return false;
+                }
+                e->xmap[x] = false;
+                if (x == XR_DEPTH) {
+                    dkind_note(vp, e->r.voff, e->r.voff + e->r.size, 0);
+                }
             }
         }
+        if (!unmap_at(v->gpu + e->r.voff)) {
+            return false;
+        }
+        nvMapClose(&e->map);
     }
-    nvMapClose(&e->map);
+    dkind_note(vp, e->r.voff, e->r.voff + e->r.size, 0);
     vp->run[i] = vp->run[vp->n - 1];
     vp->n--;
+    if (pending) {
+        __atomic_sub_fetch(&v->vpend, 1, __ATOMIC_RELEASE);
+    }
     __atomic_sub_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
+    return true;
 }
 
 /* Maps run e into range x of the pool too, as generic 16Bx2 (a depth
@@ -370,9 +382,10 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
 
 /* Takes [lo, hi) out of the pool's runs; the parts of a run outside it are
    mapped again (the GPU is idle first: they are unmapped for a moment). */
-static void cut(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, uint64_t lo, uint64_t hi)
+static uint32_t cut(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, uint64_t lo, uint64_t hi)
 {
     bool idled = false;
+    uint32_t rc = 0;
     /* The counters do not drop to 0 while runs are cut and put back. */
     __atomic_add_fetch(&v->vpend, 1, __ATOMIC_ACQ_REL);
     __atomic_add_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
@@ -383,18 +396,21 @@ static void cut(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, uint64_t lo
         }
         O2nVmapRun keep[2];
         uint32_t k = o2n_vmap_cut(&vp->run[i].r, lo, hi, keep);
-        if (vp->run[i].pending) {
-            run_unmap(v, vp, i);
+        bool pending = vp->run[i].pending;
+        if (!pending && k && !idled) {
+            idle_queues();
+            idled = true;
+        }
+        if (!run_unmap(v, vp, i)) {
+            rc = k_fail;
+            break;
+        }
+        if (pending) {
             for (uint32_t j = 0; j < k; j++) {
                 (void)run_pending(v, vp, &keep[j]);
             }
             continue;
         }
-        if (k && !idled) {
-            idle_queues();
-            idled = true;
-        }
-        run_unmap(v, vp, i);
         for (uint32_t j = 0; j < k; j++) {
             if (run_map(vslot, v, vp, &keep[j])) {
                 O2N_ERR("NVN: virtual memory pool %u: 0x%lx bytes at 0x%lx left unmapped by a "
@@ -405,6 +421,7 @@ static void cut(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, uint64_t lo
     }
     __atomic_sub_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
     __atomic_sub_fetch(&v->vpend, 1, __ATOMIC_RELEASE);
+    return rc;
 }
 
 static void note_request(uint32_t vslot, const NvnVmapReq *q)
@@ -540,7 +557,10 @@ uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n)
                       slot);
         }
         uint64_t lo = (uint64_t)q[i].voff, hi = lo + q[i].size;
-        cut(slot, v, vp, lo, hi);
+        uint32_t rc = cut(slot, v, vp, lo, hi);
+        if (rc) {
+            return rc;
+        }
         if (p) {
             O2nVmapRun r = {.voff = lo,
                             .size = q[i].size,
@@ -560,7 +580,7 @@ uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n)
             bool defer = g_nvn_gb_test != 2 && !__atomic_load_n(&v->vraw, __ATOMIC_ACQUIRE) &&
                          (p->flags & (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_GPU_NO_ACCESS)) &&
                          o2n_nvn_uncommitted((uint64_t)(uintptr_t)(p->cpu + r.poff), r.size) != 0;
-            uint32_t rc = defer ? run_pending(v, vp, &r) : run_map(slot, v, vp, &r);
+            rc = defer ? run_pending(v, vp, &r) : run_map(slot, v, vp, &r);
             __atomic_sub_fetch(&v->vpend, 1, __ATOMIC_RELEASE);
             if (rc) {
                 return rc;
@@ -598,7 +618,11 @@ void o2n_nvn_vpool_destroy(uint32_t slot)
                              "virtual memory pool %u; they are unmapped",
                              slot, s);
                 }
-                run_unmap(v, v->vp, i);
+                if (!run_unmap(v, v->vp, i)) {
+                    /* Finalization is void. Stop before the game can free
+                       physical pages still mapped by the GPU. */
+                    diagAbortWithResult(k_fail);
+                }
             }
         }
     }
@@ -608,7 +632,9 @@ void o2n_nvn_vpool_destroy(uint32_t slot)
             idle_queues();
         }
         while (vp->n) {
-            run_unmap(h, vp, vp->n - 1);
+            if (!run_unmap(h, vp, vp->n - 1)) {
+                diagAbortWithResult(k_fail);
+            }
         }
         if (g_as) {
             Result rc = nvAddressSpaceFree(g_as, h->gpu, vp->span);
@@ -682,7 +708,9 @@ static uint32_t ensure_runs(uint32_t slot, NvnPoolHost *v, struct NvnVPool *vp, 
             continue;
         }
         O2nVmapRun r = vp->run[i].r;
-        run_unmap(v, vp, i); /* the last run moves to i: looked at next */
+        if (!run_unmap(v, vp, i)) {
+            return k_fail;
+        }
         uint64_t a = lo > r.voff ? lo : r.voff;
         uint64_t b = hi < r.voff + r.size ? hi : r.voff + r.size;
         O2nVmapRun keep[2];
@@ -1077,7 +1105,7 @@ void o2n_nvn_ximg_destroy(struct NvnXImg *x)
         uint64_t g = ximg_gpu(x, i);
         if (g && g_as) {
             o2n_nvn_gone_note(0, g, x->size);
-            unmap_at(g);
+            (void)unmap_at(g);
         }
     }
     if (x->own) {
