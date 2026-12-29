@@ -65,7 +65,8 @@ class ShadowPresets(unittest.TestCase):
                             "d3ed7186284839cb": "7fc61c49fa15b302",
                             "ca7d120d3d11bacc": "5d249c0252d5d691",
                             "b5e78c44aefa26bc": "81169d92a0ac7f37",
-                            "88d7f48d93663021": "a7feff117c9cdd5a"},
+                            "88d7f48d93663021": "1e2997e8684a7d44"},
+            "@spcf:noshadow": {"88d7f48d93663021": "0dbe791598fd3704"},
         }
         for opt, swaps in hotspots.items():
             self.assertEqual({src: dest for mode, src, dest in rules
@@ -84,7 +85,10 @@ class ShadowPresets(unittest.TestCase):
                  if line.startswith("shader_swap = ")]
         centered = ["fast", "perf2"]
         expected = {"@spcf:" + name: "520b93e5dd8c6a12" for name in centered}
-        expected["@spcf:ultra"] = "7fc61c49fa15b302"
+        expected.update({
+            "@spcf:ultra": "7fc61c49fa15b302",
+            "@spcf:noshadow": "ce72d70d61a8f08f",
+        })
         self.assertCountEqual([(opt, dest) for opt, src, dest in rules if src == key],
                               expected.items())
         self.assertLessEqual(len(rules), 400)

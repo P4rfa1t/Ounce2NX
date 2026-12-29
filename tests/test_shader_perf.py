@@ -45,6 +45,52 @@ def module(stage, payload=b"code!", scratch=0):
 
 
 class ShaderBuildTests(unittest.TestCase):
+    def test_fe_no_shadow_preserves_non_shadow_fetches(self):
+        prepare = load("fe_prepare_noshadow", "games/fire-emblem-fortune-s-weave/prepare_shaders.py")
+        key = next(iter(prepare.EXTRA_DEFERRED))
+        source = (
+            "    precise float temp_1;\n"
+            "    precise float temp_2;\n"
+            "    int temp_3;\n"
+            "    precise float temp_4;\n"
+            "    temp_1 = texture(sampler2D(uvec2(floatBitsToUint(fp_c7.data[3].z), 0u)), uv).x;\n"
+            "    temp_2 = temp_1;\n"
+            "    temp_3 = temp_2 >= temp_9 ? 5 : 0;\n"
+            "    temp_4 = texture(sampler2D(uvec2(floatBitsToUint(fp_c7.data[0].x), 0u)), uv).x;\n"
+            "    out_attr0.x = float(temp_3) * temp_4;\n"
+        )
+        result = prepare.unshadowed_cascades(source, key, source)
+        self.assertNotIn("fp_c7.data[3].z", result)
+        self.assertIn("temp_3 = true ? 5 : 0;", result)
+        self.assertIn("fp_c7.data[0].x", result)
+        self.assertIn("out_attr0.x = float(temp_3) * temp_4;", result)
+        with self.assertRaisesRegex(ValueError, "Unexpected shadow depth use"):
+            prepare.unshadowed_cascades(source + "    out_attr0.y = temp_1;\n", key, source)
+
+    def test_fe_pure_run_scheduling_preserves_dependencies(self):
+        prepare = load("fe_prepare_614", "games/fire-emblem-fortune-s-weave/prepare_shaders.py")
+        source = (
+            "    temp_1 = a;\n"
+            "    temp_2 = b;\n"
+            "    temp_3 = c;\n"
+            "    temp_4 = temp_1 + temp_3;\n"
+            "    temp_5 = temp_2 + temp_4;\n"
+            "    temp_6 = texture(s, uv);\n"
+            "    temp_7 = temp_6.x;\n"
+            "    temp_8 = temp_9;\n"
+            "    temp_9 = d;\n"
+            "    temp_10 = temp_8;\n"
+            "    out_attr0.x = temp_5 + temp_7 + temp_10;\n"
+        )
+        result = prepare.schedule_pure_runs(source)
+        self.assertCountEqual(result.splitlines(), source.splitlines())
+        self.assertLess(result.index("temp_1 ="), result.index("temp_4 ="))
+        self.assertLess(result.index("temp_3 ="), result.index("temp_4 ="))
+        self.assertLess(result.index("temp_4 ="), result.index("temp_2 ="))
+        self.assertLess(result.index("temp_2 ="), result.index("temp_5 ="))
+        self.assertEqual(result[result.index("    temp_6 ="):],
+                         source[source.index("    temp_6 ="):])
+
     def test_elliot_indirect_bases(self):
         guard = load('elliot_prepare', 'games/the-adventures-of-elliot-the-millennium-tales/prepare_shaders.py')
         data = b'void main()\n{\n    syntheticCopy();\n}\n'
@@ -1391,10 +1437,10 @@ class P3RHotspotTests(unittest.TestCase):
     HEAVY_SCENE = {
         "73850d6671499cea": ("cd421f959352d9e4", 32, "@sfilter:fast"),
         "c58b92d765b17873": ("ba8998514707b392", 32, "@sfilter:fast"),
-        "65b5d4cd8a4ac5c1": ("01d25c38c4a247c0", 40, "@sfilter:fast"),
-        "c7138bfac2562cb8": ("ae4cb48a46d25728", 56, "@sfilter:fast"),
+        "65b5d4cd8a4ac5c1": ("01d25c38c4a247c0", 39, "@sfilter:fast"),
+        "c7138bfac2562cb8": ("ae4cb48a46d25728", 38, "@sfilter:fast"),
         "d95fb16baaed931d": ("e84e4d4c8e2d65f0", 72, "@gbuffer:fast"),
-        "3dcbc93e7e5ca0d5": ("a002912294c42838", 72, "@gbuffer:fast"),
+        "3dcbc93e7e5ca0d5": ("a002912294c42838", 70, "@gbuffer:fast"),
         "4ebcf1b0b0518298": ("caddc52f08db1685", None, "@contact:off"),
     }
 
@@ -1449,6 +1495,85 @@ class P3RHotspotTests(unittest.TestCase):
                 self.assertIn((option, key, dest), rules)
                 self.assertIn((key, dest), pairs)
                 self.assertEqual(caps.get(dest), cap)
+
+    @unittest.skipUnless(UAM.is_file() and os.environ.get("O2N_P3R_GLSL"),
+                         "set O2N_P3R_GLSL to a local translated P3R dump")
+    def test_614mhz_depth_shaders_and_caps(self):
+        folder = Path(os.environ["O2N_P3R_GLSL"])
+        caps = sb.read_maxregs(self.prepare.PROFILE / "maxregs.txt")
+        swaps = {key: (expected, transform, dest) for key, expected, transform, dest
+                 in self.prepare.swaps(delta_only=True)}
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "shader.glsl"
+            module_path = source.with_suffix(".dksh")
+
+            def compile_shader(data, stage, cap=None):
+                source.write_bytes(data)
+                env = dict(os.environ)
+                env.pop("O2N_UAM_MAXREG", None)
+                if cap is not None:
+                    env["O2N_UAM_MAXREG"] = str(cap)
+                result = subprocess.run([str(UAM), "-s", stage, "-o", str(module_path),
+                                         str(source)], env=env, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return sb.dksh_metrics(module_path)
+
+            def translation(key):
+                return gzip.decompress((folder / (key + ".glsl.gz")).read_bytes())
+
+            def replacement(key, raw):
+                expected, transform, dest = swaps[key]
+                self.assertEqual(self.prepare.digest(raw), expected)
+                original = raw.decode("utf-8").splitlines()
+                changed = transform(original)
+                self.assertEqual(changed, transform(original))
+                data = ("\n".join(changed) + "\n").encode("utf-8")
+                self.assertEqual(self.prepare.digest(data), dest)
+                return data, dest
+
+            for key in ("8f081b724f3bd510", "e2d9beabb484f203",
+                        "831b7eb51caf5e7c", "f66f2bb86f259921"):
+                with self.subTest(key=key):
+                    raw = translation(key)
+                    data, dest = replacement(key, raw)
+                    original = raw.decode("utf-8").splitlines()
+                    changed = data.decode("utf-8").splitlines()
+                    differences = [(a, b) for a, b in zip(original, changed) if a != b]
+                    self.assertEqual(len(original), len(changed))
+                    self.assertEqual(len(differences), 1)
+                    self.assertTrue(all(line.lstrip().startswith("if (") for line in differences[0]))
+                    before = compile_shader(raw, "frag")
+                    after = compile_shader(data, "frag", caps.get(dest))
+                    self.assertEqual(after.scratch, 0)
+                    self.assertLess(after.instructions, before.instructions)
+                    self.assertGreaterEqual(after.warps, before.warps)
+                    self.assertEqual(after.textures, before.textures)
+
+            for key, old_cap in {
+                "ed0797f7f12ddf85": None,
+                "96c502615018e980": 69,
+                "04d18ca5b34ea824": 70,
+                "bc2bd4ade10e8d12": 67,
+                "bb0e9357d643c653": None,
+                "4bfb6e7c1f3af79d": None,
+                "3e0e8f1d32c40252": None,
+            }.items():
+                with self.subTest(key=key):
+                    material = key in ("4bfb6e7c1f3af79d", "3e0e8f1d32c40252")
+                    if key == "3e0e8f1d32c40252":
+                        data, dest = replacement("4bfb6e7c1f3af79d",
+                                                 translation("4bfb6e7c1f3af79d"))
+                        self.assertEqual(key, dest)
+                    else:
+                        data = translation(key)
+                    stage = "frag" if material else "vert"
+                    before = compile_shader(data, stage, old_cap)
+                    after = compile_shader(data, stage, caps[key])
+                    self.assertEqual(after.scratch, 0)
+                    self.assertLess(after.gprs, before.gprs)
+                    self.assertGreater(after.warps, before.warps)
+                    self.assertLessEqual(after.instructions, before.instructions + 10)
+                    self.assertEqual(after.textures, before.textures)
 
     @unittest.skipUnless(UAM.is_file() and os.environ.get("O2N_P3R_GLSL"),
                          "set O2N_P3R_GLSL to a local translated P3R dump")

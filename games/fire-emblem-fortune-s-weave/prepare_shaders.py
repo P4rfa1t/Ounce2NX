@@ -36,6 +36,16 @@ GBUFFER_VERTEX = {
     "7da63118050d544d": "6e4a0a27085ced16",
     "442fa9b224505bfb": "4c6ac291ca9211f6",
 }
+
+# The forward skinned variants share two four-component influence selectors.
+# Their current and previous pose calculations must both remain intact.
+SKINNED_VERTEX = {
+    "6d00daf1040a2fe1": "8089aae86126204d",
+    "71380d42692c8401": "714a35e6ea854a36",
+    "703b25438332dbb4": "9ff9e83c6c8700b5",
+    "89490faf74ddfb4f": "8089aae86126204d",
+    "4623a8f3ee2e2740": "c90942304fba8a4d",
+}
 FORWARD = {
     "57293ab4de10f6a9": "720a88beb743f3a2",
     "d6b987ec001943e0": "1afc7e1dd63a8a11",
@@ -1014,6 +1024,42 @@ def schedule_gbuffer_vertex(text, key):
     return text
 
 
+def skinning_selectors(text):
+    # The two influence loops select the same bone and weight component.
+    # An index outside 0..3 selects X in the translated dispatch. Preserve
+    # that fallback, the bitcast, and the exact matrix/FMA calculations.
+    lines = text.splitlines()
+    starts = [i for i, line in enumerate(lines)
+              if re.fullmatch(r" +temp_\d+ = temp_\d+ >= 2;", line)
+              and lines[i + 1].strip().startswith("if (!(!temp_")]
+    if len(starts) != 2:
+        raise ValueError("Unexpected skinning selectors")
+    for start in reversed(starts):
+        pad = lines[start][:len(lines[start]) - len(lines[start].lstrip())]
+        index = re.search(r"= (temp_\d+) >=", lines[start])[1]
+        end = next(i for i in range(start, len(lines))
+                   if re.fullmatch(r" +temp_\d+ = temp_\d+ \* 48;", lines[i]))
+        body = lines[start:end]
+        split = body.index(body[1], 2)
+        bone_block, weight_block = body[:split], body[split:]
+        bone = re.search(r"= (temp_\d+) \* 48;", lines[end])[1]
+        if (not bone_block[-1].strip().startswith(bone + " = ") or
+                re.findall(r"\bin_attr4\.([xyzw])\b", "\n".join(bone_block)) != list("wzxy") or
+                re.findall(r"\bin_attr5\.([xyzw])\b", "\n".join(weight_block)) != list("wzxy")):
+            raise ValueError("Unexpected bone or weight selection")
+        reset = max(i for i, line in enumerate(weight_block) if line.endswith(" = false;"))
+        weights = [re.fullmatch(r" +(temp_\d+) = temp_\d+;", line)[1]
+                   for line in weight_block[reset + 1:]]
+        if len(weights) not in (1, 2):
+            raise ValueError("Unexpected weight outputs")
+        component = f"({index} >= 0 && {index} < 4) ? {index} : 0"
+        lines[start:end] = [
+            f"{pad}{bone} = floatBitsToInt(in_attr4[{component}]);",
+            *(f"{pad}{weight} = in_attr5[{component}];" for weight in weights),
+        ]
+    return clean(prune_cycles("\n".join(lines)))
+
+
 def compact_five_mrt(text, key):
     # Pin the cleaned fast variants too: the material block spans below
     # depend on the exact live assignments left after normal-map removal.
@@ -1486,6 +1532,54 @@ def clean(text):
         lines = keep
 
 
+def schedule_pure_runs(text, gap=0):
+    # Sink single-write arithmetic toward its first use in a straight-line
+    # run. A repeated destination, control flow, memory operation or output
+    # write ends the run. Never move a read across a write to its source.
+    lines = text.splitlines()
+    assignment = re.compile(r"^( +)(temp_\d+) = (.*);$")
+    names = re.compile(r"\btemp_\d+\b")
+    memory = re.compile(r"\b(?:atomic\w*|image\w*|texture\w*|barrier|memoryBarrier\w*)\(")
+    i = 0
+    while i < len(lines):
+        match = assignment.fullmatch(lines[i])
+        if not match:
+            i += 1
+            continue
+        pad, start = match[1], i
+        definitions = set()
+        while i < len(lines) and (match := assignment.fullmatch(lines[i])):
+            if match[1] != pad or match[2] in definitions or memory.search(match[3]):
+                break
+            definitions.add(match[2])
+            i += 1
+        if i == start:
+            i += 1
+            continue
+        block = lines[start:i]
+        if len(block) < 4:
+            continue
+        for n in reversed(range(len(block))):
+            match = assignment.fullmatch(block[n])
+            if set(names.findall(match[3])) & {assignment.fullmatch(line)[2] for line in block[n + 1:]}:
+                continue
+            use = next((j for j in range(n + 1, len(block))
+                        if match[2] in names.findall(assignment.fullmatch(block[j])[3])), n + 1)
+            if use > n + gap + 1:
+                block.insert(use - gap - 1, block.pop(n))
+        lines[start:i] = block
+    return "\n".join(lines) + "\n"
+
+
+def tune_perf2_lighting(text, key):
+    if key in (DEFERRED, "57293ab4de10f6a9", "d6b987ec001943e0",
+               "5743b0078253f3ed", "4d34eaf797fbaa40", "a84dfa51840e36a2"):
+        text = clean(prune_cycles(clean(text)))
+        if key == "a84dfa51840e36a2":
+            text = schedule_pure_runs(text)
+    return text
+
+
 def diffuse_ibl(text, samples):
     # Scale the azimuth across a full turn. Reversing consecutive indices
     # covers the whole radial distribution even with 64 samples. Keep the
@@ -1700,9 +1794,13 @@ def projected_mask(text):
     return text
 
 
+def tune_post_mask(text):
+    return schedule_pure_runs(clean(prune_cycles(post_mask_loop(text))))
+
+
 def stock_overrides(folder, selected=None):
     for key, expected, transform in (
-        ("b379732fd2d58b51", "91bb130598b42f7d", post_mask_loop),
+        ("b379732fd2d58b51", "91bb130598b42f7d", tune_post_mask),
         ("56298d779c82cf9f", "3609e598f6c3834d", post_neighbor_minimum),
         ("e8c6740ddc1bbd9e", "be7cc71045bcfa17", post_accumulator_inputs),
         ("ab3eb3a6cadd4881", "387e0f8e94ee88fe", projected_mask),
@@ -1714,7 +1812,7 @@ def stock_overrides(folder, selected=None):
             yield key, transform(text)
 
 
-def centered_deferred(text):
+def collapse_deferred_taps(text):
     # Keep the cascade selector, transition blend and probe loop. Replace
     # each integer tap count before its original normalization. Some maps
     # have 25 taps throughout, others switch to five for distant cascades.
@@ -1774,8 +1872,11 @@ def centered_deferred(text):
         ]
         for i in group[1:]:
             lines[i] = lines[i].split(" = ")[0] + f" = {sample};"
-    text = shadow_bias("\n".join(lines), "fp_c7.data[3].z")
-    return unshadowed_lights(text)
+    return "\n".join(lines)
+
+
+def centered_deferred(text):
+    return unshadowed_lights(shadow_bias(collapse_deferred_taps(text), "fp_c7.data[3].z"))
 
 
 def normal_variant(text):
@@ -2061,11 +2162,11 @@ def centered_variants(folder):
             if deferred:
                 # Preserve indoor reflection probes and local lights on secondary
                 # deferred shaders instead of folding both lists to global sky IBL.
-                perf = (performance_two(sharp) if key == DEFERRED
+                perf = (performance_two(collapse_deferred_taps(text)) if key == DEFERRED
                         else local_specular(clean(centered_deferred(text)), key))
             else:
                 perf = sharp
-            yield 'spcf:perf2', key, perf
+            yield 'spcf:perf2', key, tune_perf2_lighting(perf, key)
     for key, expected in (('50461cd65da128e6', 'd583ead0d86ec259'), ('1488323d7dc360f7', '25d39c3cd530fa05')):
         text = source(folder, key, expected)
         if text is not None:
@@ -2082,7 +2183,7 @@ def centered_variants(folder):
         yield 'ao:3tap', key, three_tap_ao(text)
 
 
-def variants(folder):
+def base_variants(folder):
     yield from centered_variants(folder)
     yield from extra_variants(folder)
     yield from compute_variants(folder)
@@ -2130,6 +2231,124 @@ def variants(folder):
             yield "spcf:ultra", key, translucent_lights(text, view, vectors)
 
 
+# Every selected source was compiled without graphics scratch. Keep this
+# table within the runtime swap capacity; all deferred and Performance 2
+# lighting keys are included.
+NOSHADOW_KEYS = frozenset("""
+02b3b55f6d9e741d 0487607fe4e245fd 0596a4eec56156bf 05aee3738d12f9a6
+0a08da44b6e9c1d1 0c9e789a31b5806d 0d8d04152be13d23 0ec8a0fa5e184525
+10f9da812b46b192 121ce9f3bf808680 173d95cb07426281 1ae0f907dbcbb074
+1cf7314948c01920 1e9532f71674cc6f 1eb211a364c3cb36 21b8e88a14f3cddd
+21d81e8364887eab 24699b66de138d7d 26c052f6c13954c6 2a22cc163c50de12
+2be9b9ae18c61df3 2c199db912000007 2da2960aa8af49a5 2e6bb6f98130db22
+30bb9ff1239165c3 324e9b3f2aa198d5 3612630a4b8c8340 3cedf437611e5166
+400a2fe80bff7dbd 41038ea4412f7874 448eb75023bcdd64 449b25bb9b00124a
+483e0c58e2da6484 4d34eaf797fbaa40 4de012592b396928 4ec5340bf6475aa3
+520058c892824bfe 5223fb843ffc10f6 5225a44bf0f0940d 52e82d702676a142
+57293ab4de10f6a9 5743b0078253f3ed 57c57b3bcfb86dc6 5a58439ca7b47135
+5d2e3e3ccfabc61b 6172203ad9ef33ed 627575edc3053dea 64b2e105893f7957
+67b0c9f35cc41cef 6f77f88c9d78a858 6f81a3c385b06385 6fda10a420a7d387
+72daafc48311f12e 7301444e097ecb43 752aa77310a55d24 7710736df3c818ae
+78407ac43f84f138 785f7f20590192e9 79c48e9271e0d021 7b5d430024781f8b
+7e652bbcf81700c5 7fa48d78680a43df 8869d05d79897d9b 88d7f48d93663021
+89e147e3d5c1c7b6 8ada3de5228949d5 8b75b73df44e43ab 8bc7ee14379a00bf
+8c9dac3ec6fac2e6 8ccdb928dc490123 8d5ae7dde91e8ef1 8e8b24cd2c3adc36
+8eeb9185e1ab1c3d 91cfdc8ca04ef7a6 91f03b4327cd56e9 92930bf0c7b1e435
+92be47cdff27073d 938f32241e72ff47 9910617e18de306c 996c04eebfc2b76d
+9ceda86357e4e889 a2b5a2a920de8ca2 a61f7fb79108e0f5 a659d64c3f806c82
+a84dfa51840e36a2 ad9be1ba9046ebf7 aeece719945fa076 b5e78c44aefa26bc
+bba93839bca5544e c695d8b6435d5e8f ca7d120d3d11bacc d3ed7186284839cb
+d5437dda17e458c8 d553fb5218b7ef65 d6b987ec001943e0 d9add3f9997d9133
+dabffe664b0422b2 ddc25bcb67fbe487 e11d687b5044e60a e3969752136117b4
+e4428231ce43e616 e6e1eac0e6e196fb f0b62b263d02fc24 f1e07186714124c0
+f531eeb22a10de0c f67768000f2763b2 f987d7c120c7cab5 fb29ebca76e7d905
+fb8341f479d09c0a fbd426582a7325d6 fcff55dc68ca74ce
+""".split())
+
+
+SHADOW_SAMPLE = re.compile(
+    r"^\s*(temp_\d+) = texture\(sampler2D\(uvec2\(floatBitsToUint\((.*?)\), 0u\)\), .*\)\.x;$",
+    re.M,
+)
+
+
+def unshadowed_cascades(text, key, original):
+    # The Ultra variant already removes the local point and spot shadows.
+    # Its main deferred shader uses one shared directional projection loop.
+    if key == DEFERRED:
+        begin = text.index("    temp_569 = 0.0;\n    for (int shadowPass")
+        end = text.index("    temp_672 =", begin)
+        return schedule_pure_runs(clean(prune_cycles(
+            text[:begin] + "    temp_569 = 1.0;\n" + text[end:])), 1)
+
+    # Restrict changes to known directional handles. The original forward
+    # Poisson footprint identifies the character shadow handle, even when
+    # it is read from a temporary rather than a constant buffer directly.
+    handles = (r"fp_c7\.data\[(?:3\]\.z|[45]\]\.[xz])" if key in CENTERED_DEFERRED else
+               r"fp_c6\.data\[[12]\]\.[xz]|cascadeHandle|fp_c14\.data\[7[23]\]\.[xz]")
+    character = {match[2] for line in original.splitlines()
+                 if "fp_c16.data[4].x" in line and (match := SHADOW_SAMPLE.fullmatch(line))}
+    samples = {name for name, handle in SHADOW_SAMPLE.findall(text)
+               if re.fullmatch(handles, handle) or handle in character}
+    definitions = {}
+    for name, value in re.findall(r"^\s*(temp_\d+) = (.*);$", text, re.M):
+        definitions.setdefault(name, []).append(value)
+    if not samples or any(len(definitions[name]) != 1 for name in samples):
+        raise ValueError(f"Unexpected shadow samples for {key}")
+
+    if key in ("e3969752136117b4", "400a2fe80bff7dbd"):
+        # These layouts merge depth with a zero sentinel. Preserve the merge
+        # and its other inputs, while providing fully distant shadow depth
+        # and full visibility for the direct shadow comparisons.
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if (match := SHADOW_SAMPLE.fullmatch(line)) and match[1] in samples:
+                lines[i] = line.split(" = ")[0] + " = 1.0;"
+                continue
+            for name in sorted(samples.intersection(re.findall(r"\btemp_\d+\b", line))):
+                line = re.sub(rf"\b{name} >= temp_\d+\b", "true", line)
+            lines[i] = line
+        return clean(prune_cycles("\n".join(lines)))
+
+    # Propagate pure depth copies, including joins whose every input is
+    # sampled shadow depth. Only the full-visibility comparison may consume
+    # these values. Other samplers, materials, and outputs remain intact.
+    aliases = samples.copy()
+    while True:
+        copies = {name for name, values in definitions.items() if set(values) <= aliases}
+        if copies <= aliases:
+            break
+        aliases.update(copies)
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if (match := re.match(r"^\s*(temp_\d+) = ", line)) and match[1] in aliases:
+            continue
+        if re.fullmatch(r" +(?:precise )?\w+ (temp_\d+);", line):
+            continue
+        for name in sorted(aliases.intersection(re.findall(r"\btemp_\d+\b", line))):
+            line, count = re.subn(rf"\b{name} >= temp_\d+\b", "true", line)
+            if not count or re.search(rf"\b{name}\b", line):
+                raise ValueError(f"Unexpected shadow depth use for {key}")
+        lines[i] = line
+    result = clean(prune_cycles("\n".join(lines)))
+    if samples.intersection(name for name, _ in SHADOW_SAMPLE.findall(result)):
+        raise ValueError(f"Remaining shadow samples for {key}")
+    return result
+
+
+def variants(folder):
+    for option, key, text in base_variants(folder):
+        if option == "spcf:ultra":
+            if key in NOSHADOW_KEYS:
+                # The underlying translation was checked by base_variants.
+                with gzip.open(folder / (key + ".glsl.gz"), "rt", encoding="utf-8") as stream:
+                    original = stream.read()
+                yield "spcf:noshadow", key, unshadowed_cascades(clean(text), key, original)
+            if key == DEFERRED:
+                text = schedule_pure_runs(clean(text), 2)
+        yield option, key, text
+
+
 def compute_variants(folder):
     diffuse = "c683452aca957fc6"
     diffuse_text = source(folder, diffuse, "f53748e3b6d22b10")
@@ -2170,6 +2389,10 @@ def standard_variants(folder):
         text = source(folder, key, expected)
         if text is not None:
             yield "gbuf:fast", key, schedule_gbuffer_vertex(text, key)
+    for key, expected in SKINNED_VERTEX.items():
+        text = source(folder, key, expected)
+        if text is not None:
+            yield "gbuf:fast", key, skinning_selectors(text)
     # The remaining centered presets share the same forward taps for this shader.
     key = "d3ed7186284839cb"
     text = source(folder, key, "09723651653b3838")
@@ -2184,7 +2407,7 @@ def standard_variants(folder):
             continue
         text = forward(text)
         if key != "5743b0078253f3ed":  # Already mapped in perf2.
-            yield "spcf:perf2", key, perf2_forward(text)
+            yield "spcf:perf2", key, tune_perf2_lighting(perf2_forward(text), key)
         text = ultra_forward(text)
         if key == "57293ab4de10f6a9":
             text = schedule_forward(clean(text), 349, 552, 6)
@@ -2267,8 +2490,11 @@ def main():
         raise ValueError("Shader swap table exceeds capacity")
     perf2 = {key for option, key, _ in rules if option == "@spcf:perf2"}
     ultra = {key for option, key, _ in rules if option == "@spcf:ultra"}
+    noshadow = {key for option, key, _ in rules if option == "@spcf:noshadow"}
     if perf2 - ultra:
         raise ValueError(f"Missing spcf:ultra swaps for {sorted(perf2 - ultra)}")
+    if noshadow != NOSHADOW_KEYS or perf2 - noshadow or noshadow - ultra:
+        raise ValueError("Incomplete No Shadows lighting swaps")
     replacements = {}
     generate = extra_variants if args.delta_only else variants
     pairs = []

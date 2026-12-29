@@ -30,15 +30,27 @@ def mappings():
 class RebuildTests(unittest.TestCase):
     def test_rules(self):
         rows = mappings()
-        self.assertEqual(len(rows), 284)
+        self.assertEqual(len(rows), 400)
         self.assertEqual(len({(o, k) for o, k, _ in rows}), len(rows))
-        self.assertEqual(len({v for _, _, v in rows}), 255)
+        self.assertEqual(len({v for _, _, v in rows}), 370)
         covered = set(fe.CENTERED_FORWARD) | set(fe.CENTERED_DEFERRED)
         self.assertEqual(len(covered), 55)
         for mode in ('fast', 'perf2'):
             self.assertEqual(covered, {k for o, k, _ in rows if o == 'spcf:' + mode and
                                        k != 'd3ed7186284839cb' and k not in set(fe.FORWARD) - {'5743b0078253f3ed'}})
         by_opt = {(o, k): v for o, k, v in rows}
+        options = {line.split()[2]: line.split()[3]
+                   for line in (PROFILE / "patches/21-shadow-filter.ini").read_text().splitlines()
+                   if line.startswith("option = ")}
+        self.assertEqual(options["spcf:ultra"], "on")
+        self.assertEqual(options["spcf:perf2"], "off")
+        self.assertEqual(options["spcf:noshadow"], "off")
+        no_shadow = {k for o, k, _ in rows if o == "spcf:noshadow"}
+        self.assertEqual(no_shadow, fe.NOSHADOW_KEYS)
+        self.assertEqual(len(no_shadow), 111)
+        self.assertTrue(set(fe.CENTERED_DEFERRED) <= no_shadow)
+        self.assertTrue({k for o, k, _ in rows if o == "spcf:perf2"} <= no_shadow)
+        self.assertTrue(no_shadow <= {k for o, k, _ in rows if o == "spcf:ultra"})
         for key in fe.CENTERED_DEFERRED:
             if key != fe.DEFERRED:
                 self.assertEqual(by_opt['spcf:perf2', key], by_opt['spcf:ultra', key])
@@ -245,9 +257,9 @@ class RebuildTests(unittest.TestCase):
             self.assertTrue(all((full / (key + '.glsl')).is_file() for key in stocks))
             declarations = re.compile(r'(?ms)^layout [^;{]*(?:\{[^}]*\}[^;]*)?;')
             hotspots = {
-                fe.DEFERRED: (1909, 93, 20, 19),
-                '57293ab4de10f6a9': (1402, 80, 24, 19),
-                '5743b0078253f3ed': (1562, 84, 20, 21),
+                fe.DEFERRED: (1846, 88, 20, 19),
+                '57293ab4de10f6a9': (1367, 88, 20, 19),
+                '5743b0078253f3ed': (1507, 96, 20, 21),
             }
             compute_rows = [(opt, key, dest) for opt, key, dest in mappings()
                             if opt.startswith('ibl:') or key == 'a0c632d8b5fa925b']
@@ -313,8 +325,10 @@ class RebuildTests(unittest.TestCase):
                     'o2n_shbuild', PROFILE.parents[1] / 'tools/shaders/o2n_shbuild.py')
                 shbuild = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(shbuild)
-                for key, (instructions, gprs, warps, textures) in hotspots.items():
-                    dest = expected['spcf:ultra', key]
+                lighting = [('spcf:ultra', key, limits) for key, limits in hotspots.items()]
+                lighting.append(('spcf:noshadow', fe.DEFERRED, (1585, 88, 20, 17)))
+                for option, key, (instructions, gprs, warps, textures) in lighting:
+                    dest = expected[option, key]
                     module = full / (dest + '.dksh')
                     env = dict(os.environ)
                     env.pop('O2N_UAM_MAXREG', None)
@@ -323,7 +337,7 @@ class RebuildTests(unittest.TestCase):
                     subprocess.run([uam, '-s', 'frag', '-o', module, full / (dest + '.glsl')],
                                    env=env, check=True, capture_output=True)
                     metrics = shbuild.dksh_metrics(module)
-                    with self.subTest(shader=key):
+                    with self.subTest(option=option, shader=key):
                         self.assertEqual(metrics.scratch, 0)
                         self.assertEqual(metrics.textures, textures)
                         self.assertLessEqual(metrics.instructions, instructions)

@@ -31,7 +31,7 @@ class P3RHotspotSwapTests(unittest.TestCase):
         prepare = load("p3r_prepare_swaps", "games/persona-3-reload/prepare_shaders.py")
         expected = {
             ("b6e377d0c80a4e27", "@reflect:lite"): ("0c051d42a89f5e8d", 52),
-            ("da326343f500e654", "@reflect:lite"): ("cf1b1a6ea8c2e857", 64),
+            ("da326343f500e654", "@reflect:lite"): ("cf1b1a6ea8c2e857", 56),
             ("41eca7f508872a91", "@gbuffer:fast"): ("9bfef14838263319", 48),
             ("d8cae68d225424eb", "@gbuffer:fast"): ("2b8a1d10002e854f", 48),
         }
@@ -51,6 +51,35 @@ class P3RHotspotSwapTests(unittest.TestCase):
                 self.assertIn(dest, generated)
                 self.assertIn(dest, balanced)
                 self.assertEqual(caps[dest], cap)
+
+
+    def test_614mhz_floor_and_depth_swaps(self):
+        prepare = load("p3r_prepare_614mhz", "games/persona-3-reload/prepare_shaders.py")
+        profile = prepare.PROFILE
+        floor = (profile / "patches" / "10-render-size.ini").read_text(encoding="utf-8")
+        self.assertIn("dynamic_floor = 960x540", floor.splitlines())
+        expected = {
+            "8f081b724f3bd510": "b5269806151dcf89",
+            "e2d9beabb484f203": "a77ca949d7b2e512",
+            "831b7eb51caf5e7c": "db273463ad6db39c",
+            "f66f2bb86f259921": "7f6f2bf31b3faebb",
+        }
+        for delta_only in (False, True):
+            generated = {key: (transform, dest) for key, _, transform, dest
+                         in prepare.swaps(delta_only=delta_only)}
+            for key, dest in expected.items():
+                self.assertEqual(generated[key], (prepare.alpha_dither, dest))
+        caps = sb.read_maxregs(profile / "maxregs.txt")
+        for key, cap in {
+            "ed0797f7f12ddf85": 64,
+            "96c502615018e980": 64,
+            "04d18ca5b34ea824": 65,
+            "bc2bd4ade10e8d12": 66,
+            "bb0e9357d643c653": 42,
+            "4bfb6e7c1f3af79d": 63,
+            "3e0e8f1d32c40252": 67,
+        }.items():
+            self.assertEqual(caps[key], cap)
 
 
 class SwapTests(unittest.TestCase):
@@ -95,7 +124,9 @@ class SwapTests(unittest.TestCase):
         (generated / "24a47cea3aefaffc.glsl").touch()
         for source, stage in (("205fa2418b443bb4", "ps"), ("4667d1ae128f4173", "ps"),
                               ("445a848a654aa02a", "ps"), ("7da63118050d544d", "vs"),
-                              ("442fa9b224505bfb", "vs")):
+                              ("442fa9b224505bfb", "vs"), ("6d00daf1040a2fe1", "vs"),
+                              ("71380d42692c8401", "vs"), ("703b25438332dbb4", "vs"),
+                              ("4623a8f3ee2e2740", "vs")):
             with self.subTest(source=source):
                 rule = next(line for line in rules
                             if line.startswith(f"shader_swap = @gbuf:fast {source} "))
@@ -114,6 +145,60 @@ class SwapTests(unittest.TestCase):
                     jobs = sb.build_swaps(opts, [{"key": source, "stage": stage}], compiled, {})
                     self.assertEqual(jobs, [{"key": dest, "stage": stage, "swap_of": source}])
                     compile_all.assert_called_once_with(opts, compiled, jobs)
+
+    def test_fe_614mhz_hotspot_mappings_and_caps(self):
+        prepare = load("fe_prepare_swaps", "games/fire-emblem-fortune-s-weave/prepare_shaders.py")
+        mappings = {}
+        for name in ("21-shadow-filter.ini", "26-gbuffer.ini"):
+            for line in (prepare.PROFILE / "patches" / name).read_text(encoding="utf-8").splitlines():
+                if line.startswith("shader_swap = "):
+                    option, key, dest = line.split()[2:5]
+                    self.assertNotIn((option, key), mappings)
+                    mappings[option, key] = dest
+        skinned = {
+            "6d00daf1040a2fe1": "9caca86bc1519802",
+            "89490faf74ddfb4f": "9caca86bc1519802",
+            "71380d42692c8401": "2228f5beabface27",
+            "703b25438332dbb4": "5bbda9845fc14e7d",
+            "4623a8f3ee2e2740": "e93758dd8e3b4cb0",
+        }
+        self.assertEqual(set(skinned), set(prepare.SKINNED_VERTEX))
+        for key, dest in skinned.items():
+            self.assertEqual(mappings["@gbuf:fast", key], dest)
+        for key, dest in {
+            prepare.DEFERRED: "c55f9b1954451f0d",
+            "57293ab4de10f6a9": "1471eb846e64f752",
+            "d6b987ec001943e0": "f807c842e848e545",
+            "a84dfa51840e36a2": "38e69444c08d18c1",
+            "5743b0078253f3ed": "8338dd85533294d8",
+            "4d34eaf797fbaa40": "17b6df635f50371d",
+        }.items():
+            self.assertEqual(mappings["@spcf:perf2", key], dest)
+        caps = sb.read_maxregs(prepare.PROFILE / "maxregs.txt")
+        for key, cap in {
+            "e93758dd8e3b4cb0": 32,
+            "17b6df635f50371d": 128,
+            "e722a85d4fba8e3b": 64,
+            "9d7ac96e5d32c124": 96,
+            "7dd7ad93966cfd46": 128,
+            "7284749a39bce6b7": 128,
+        }.items():
+            self.assertEqual(caps[key], cap)
+
+    def test_fe_no_shadow_coverage_and_caps(self):
+        prepare = load("fe_prepare_noshadow_swaps", "games/fire-emblem-fortune-s-weave/prepare_shaders.py")
+        lines = (prepare.PROFILE / "patches/21-shadow-filter.ini").read_text(encoding="utf-8").splitlines()
+        mappings = {(option, key): dest for line in lines if line.startswith("shader_swap = ")
+                    for option, key, dest in [line.split()[2:5]]}
+        no_shadow = {key for option, key in mappings if option == "@spcf:noshadow"}
+        self.assertEqual(no_shadow, prepare.NOSHADOW_KEYS)
+        self.assertTrue(set(prepare.CENTERED_DEFERRED) <= no_shadow)
+        self.assertTrue({key for option, key in mappings if option == "@spcf:perf2"} <= no_shadow)
+        self.assertEqual(mappings["@spcf:ultra", prepare.DEFERRED], "1e2997e8684a7d44")
+        self.assertEqual(mappings["@spcf:noshadow", prepare.DEFERRED], "0dbe791598fd3704")
+        caps = sb.read_maxregs(prepare.PROFILE / "maxregs.txt")
+        self.assertEqual(caps["1e2997e8684a7d44"], 88)
+        self.assertEqual(caps["0dbe791598fd3704"], 88)
 
     def test_fe_compute_swaps_share_bindings_and_compile_once(self):
         profile = ROOT / "games/fire-emblem-fortune-s-weave"
