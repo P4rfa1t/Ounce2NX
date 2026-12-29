@@ -21,7 +21,8 @@ def blobs(paths, cached):
         return
     # Feed only object IDs to the line-oriented batch protocol. Names may
     # contain newlines, colons or characters that look like revision syntax.
-    index = subprocess.check_output(['git', 'ls-files', '--stage', '-z'])
+    git = ['git', '-c', f'safe.directory={Path.cwd().as_posix()}']
+    index = subprocess.check_output([*git, 'ls-files', '--stage', '-z'])
     objects = {}
     for record in index.split(b'\0')[:-1]:
         meta, name = record.split(b'\t', 1)
@@ -33,7 +34,7 @@ def blobs(paths, cached):
         for name in paths:
             requests.write(objects[name] + b'\n')
         requests.seek(0)
-        with subprocess.Popen(['git', 'cat-file', '--batch'], stdin=requests,
+        with subprocess.Popen([*git, 'cat-file', '--batch'], stdin=requests,
                               stdout=subprocess.PIPE) as proc:
             for name in paths:
                 oid, kind, size = proc.stdout.readline().split()

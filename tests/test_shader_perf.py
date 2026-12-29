@@ -2149,11 +2149,11 @@ void main() {
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "test.glsl"
             env = os.environ.copy()
-            # Whole-function scheduler (uam 6db37bcd13193f45). Pin both
-            # sides of the threshold; the old barrier switch was removed.
+            # Pin both sides of the threshold for o2n-uam cc640003d93cd62e.
+            # The DKSH output matches byte for byte on Linux and Windows MSYS2.
             expected = {
-                65362: "b3b884ec1fe0d34617dd3157d3ce67420ce0cf9db01b173df455c75197ff5c14",
-                65363: "a31225628b08181e0c3e2515b25e70dd4f84d0d26cfac4a64d11756a7ce34ec8",
+                65362: "e1a613d019f5a30b76db455254cec722d5355a0ed763e7779a1513ad05a281e6",
+                65363: "d5381a764a3a9697fe2184f1c731c0bf1c7a65e025abbd1610a31529ecb02efa",
             }
             for size in (65362, 65363, 65536):
                 src.write_text(shader % size, encoding="ascii")

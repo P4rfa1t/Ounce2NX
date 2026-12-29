@@ -43,6 +43,7 @@ class LogFile(unittest.TestCase):
                             '-Wall', '-Wextra', '-Werror', *flags,
                             '-I', str(ROOT / 'tests/logfile'), '-I', str(ROOT / 'include'),
                             str(ROOT / 'tests/logfile.c'), str(ROOT / 'src/runtime/logfile.c'),
+                            str(ROOT / 'src/common/logkeep.c'),
                             '-o', str(exe)], check=True)
             work = Path(d) / 'work'
             work.mkdir()

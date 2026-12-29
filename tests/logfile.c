@@ -25,6 +25,7 @@
 #include "o2n/cardq.h"
 #include "o2n/log.h"
 #include "o2n/logflush.h"
+#include "o2n/settings_model.h"
 #include "o2n/util.h"
 
 #define CHECK(x)                                                                                   \
@@ -36,6 +37,13 @@
     } while (0)
 
 O2nCardQ g_o2n_cardq;
+
+/* This harness emits no run-end summaries. */
+bool o2n_run_failed(const char *summary)
+{
+    (void)summary;
+    return false;
+}
 
 /* The clock: ticks of 19.2 MHz, moved by the test. */
 static u64 g_now = 1000;

@@ -16,10 +16,12 @@ trap 'rm -rf -- "${TMP:?}"' EXIT
 py=python3
 case "$OSTYPE" in msys*|cygwin*) py=python ;; esac
 MAIN="$ROOT"
+# A container checkout can be owned by the runner's host UID.
+repo_git=(git -c "safe.directory=$ROOT")
 if [[ ${1:-} == --cached ]]; then
-    git ls-files -z --cached > "$TMP/files"
-elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git ls-files -z --cached --others --exclude-standard > "$TMP/files"
+    "${repo_git[@]}" ls-files -z --cached > "$TMP/files"
+elif "${repo_git[@]}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    "${repo_git[@]}" ls-files -z --cached --others --exclude-standard > "$TMP/files"
 else
     [[ ! -e .git ]] || exit 1
     find . -type f ! -path './.git/*' ! -path './.venv/*' ! -path './build/*' \
@@ -28,7 +30,7 @@ else
         ! -path './games/*/copied.json' ! -path './.env' -print0 > "$TMP/files"
 fi
 if [[ -e .git ]]; then
-    common=$(git rev-parse --path-format=absolute --git-common-dir)
+    common=$("${repo_git[@]}" rev-parse --path-format=absolute --git-common-dir)
     MAIN=$(dirname "$common")
 fi
 
