@@ -94,14 +94,21 @@ def main():
     parser.add_argument("--borealis-dir", type=Path, default=ROOT / "external" / "borealis",
                         help="Borealis checkout used for shared UI labels")
     args = parser.parse_args()
-    base = args.borealis_dir / "resources" / "i18n"
-    chinese = base / "zh-Hans"
-    if not chinese.is_dir():
-        chinese = base / "zh-CN"
 
     try:
-        inherited = [read_catalog(directory / "hints.json", own=False)
-                     for directory in (base / "en-US", chinese)]
+        inherited = []
+        try:
+            args.borealis_dir.lstat()
+        except FileNotFoundError:
+            print(f"check-i18n: Borealis checkout absent at {args.borealis_dir}; "
+                  "skipping upstream hints catalog checks")
+        else:
+            base = args.borealis_dir / "resources" / "i18n"
+            chinese = base / "zh-Hans"
+            if not chinese.is_dir():
+                chinese = base / "zh-CN"
+            inherited = [read_catalog(directory / "hints.json", own=False)
+                         for directory in (base / "en-US", chinese)]
         errors = []
         for app, catalog in CATALOGS.items():
             source_dir = ROOT / "src" / app
@@ -130,7 +137,7 @@ def main():
                 for line, name, key in call_sites(path.read_text(encoding="utf-8")):
                     references += 1
                     location = f"{path.relative_to(ROOT)}:{line}"
-                    if all(key in strings and strings[key].strip() for strings in inherited):
+                    if inherited and all(key in strings and strings[key].strip() for strings in inherited):
                         continue
                     if any(key not in strings for strings in catalogs):
                         errors.append(f"{location}: unknown {app} translation {key!r}")
