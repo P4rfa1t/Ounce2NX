@@ -86,6 +86,12 @@ uint32_t o2n_commit_svc_unmap(uint64_t addr, uint64_t n)
 #include "../src/runtime/heapalias.c"
 #include "nvn_range.h"
 
+/* The alias path of o2n_lazy_map_owned in commit_boot.c. */
+static uint32_t lazy_map_owned(uint64_t addr, uint64_t size)
+{
+    return o2n_commit_map_owned(&g_o2n_commit, addr, size, o2n_heap_map);
+}
+
 static void gpu_window(void)
 {
     /* Replay the offset drift of a full 20 MiB image. The GPU needs
@@ -136,7 +142,7 @@ int main(void)
     uint32_t records[4] = {0};
     O2nCommit *c = &g_o2n_commit;
     assert(o2n_heap_alias_setup(GAME, BACK, 4 * CHUNK));
-    assert(o2n_commit_init(c, GAME, 4 * CHUNK, 16, &bits, o2n_heap_map_owned));
+    assert(o2n_commit_init(c, GAME, 4 * CHUNK, 16, &bits, lazy_map_owned));
     c->limit = 4 * CHUNK;
     c->zrec = records;
     g_lent[0].lo = GAME + 0x9000;
@@ -151,8 +157,8 @@ int main(void)
     }
     assert(!unmapped && bits == 7 && shown == mapped);
     records[3] = 42;
-    assert(o2n_heap_map_owned(GAME + 3 * CHUNK, CHUNK) == O2N_COMMIT_RC_LIMIT);
-    assert(records[3] == 42 && mapped == CHUNK);
+    assert(lazy_map_owned(GAME + 3 * CHUNK, CHUNK) == O2N_COMMIT_RC_AGAIN);
+    assert(records[3] == 42 && mapped == CHUNK && c->map_again == 1);
     records[3] = 0;
     assert(!o2n_commit_range(c, GAME + 3 * CHUNK, CHUNK));
     assert(!o2n_commit_drop(c, GAME + 3 * CHUNK, o2n_heap_unmap));

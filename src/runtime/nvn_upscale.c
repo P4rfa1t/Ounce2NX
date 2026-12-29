@@ -209,13 +209,21 @@ _Static_assert(SH_SMAAB_TM - SH_SMAAB == SH_SHARP_TM - SH_SHARP, "variants in th
 
 
 typedef struct {
+    bool tried, ok;
+    bool flip_window, flip_frag;
+    bool hdr_tried, hdr_ok;
+} UpCheck;
+
+typedef struct {
     uint32_t mode;      /* O2N_UP_*; with scene AA, O2N_UP_NONE runs bilinear */
     O2nAaMode aa;       /* Scene AA before the upscale */
-    bool tried, ready;  /* set up once; ready after the self-check passed */
+    bool tried, configured, ready, disabled; /* shared device setup; current mode passed its checks */
     bool stuck;         /* the self-check's GPU work did not finish: nothing is freed */
     bool flip_window, flip_frag;
-    DkMemBlock code, data, mid_mem;
+    DkMemBlock code[SH_COUNT], data, mid_mem;
+    bool shader_failed[SH_COUNT];
     DkShader sh[SH_COUNT];
+    UpCheck check[O2N_UP_COUNT][O2N_AA_COUNT];
     DkQueue q;
     DkCmdBuf cb;
     DkFence idle_fence;
@@ -413,23 +421,6 @@ static const char *up_label(void)
     return o2n_up_passes(g_up.mode, g_up.aa);
 }
 
-/* Whether the upscaler and scene AA match the active configuration; told
-   once when not (the DLSS stand-in and the scene upscaler share it). */
-static bool up_same(uint32_t mode, O2nAaMode aa)
-{
-    if (mode == g_up.mode && aa == g_up.aa) {
-        return true;
-    }
-    static bool told;
-    if (!told) {
-        told = true;
-        O2N_ERR("NVN: upscale: asked for %s, but the upscaler was set up for %s; the game's own "
-                "stretch or copy stays",
-                o2n_up_passes(mode, aa), up_label());
-    }
-    return false;
-}
-
 /* Pass fs, or its tone-mapped variant while g_up.tm is set. */
 static uint32_t up_fs(uint32_t fs)
 {
@@ -465,7 +456,14 @@ static void up_easu(uint32_t s, bool keep_alpha, uint32_t tex_w, uint32_t tex_h,
     up_pass(s, 0, up_fs(SH_EASU), 0, 2, mid, mid_h, m, &u);
 }
 
-/* EASU writes directly to dst unless RCAS needs an intermediate. */
+/* Single-pass filters, including the low-input fallback for CAS. */
+static const uint8_t k_up_shader[O2N_UP_COUNT] = {
+    [O2N_UP_NONE] = SH_SHARP, [O2N_UP_SHARP] = SH_SHARP, [O2N_UP_SGSR] = SH_SGSR,
+    [O2N_UP_NIS] = SH_NIS, [O2N_UP_BICUBIC] = SH_BICUBIC,
+    [O2N_UP_CATMULL_ROM] = SH_CATMULL_ROM,
+    [O2N_UP_CATROM_SHARP] = SH_CATROM_SHARP, [O2N_UP_CAS] = SH_CAS,
+};
+
 static void up_record(uint32_t s, bool keep_alpha, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop,
                       const DkImageView *target, uint32_t target_h, O2nUpRect dst,
                       const DkImageView *mid, uint32_t mid_w, uint32_t mid_h,
@@ -474,17 +472,11 @@ static void up_record(uint32_t s, bool keep_alpha, uint32_t tex_w, uint32_t tex_
     up_begin(s);
     O2nUpUniforms u;
     if (!up_uses_easu(g_up.mode)) {
-        static const uint8_t shader[O2N_UP_COUNT] = {
-            [O2N_UP_NONE] = SH_SHARP, [O2N_UP_SHARP] = SH_SHARP, [O2N_UP_SGSR] = SH_SGSR,
-            [O2N_UP_NIS] = SH_NIS, [O2N_UP_BICUBIC] = SH_BICUBIC,
-            [O2N_UP_CATMULL_ROM] = SH_CATMULL_ROM,
-            [O2N_UP_CATROM_SHARP] = SH_CATROM_SHARP, [O2N_UP_CAS] = SH_CAS,
-        };
         uint32_t mode = o2n_up_draw_mode(g_up.mode, crop, dst);
         float k = mode == O2N_UP_SHARP ? O2N_UP_SHARP_STRENGTH : 0.0f;
         o2n_up_uniforms(&u, crop, tex_w, tex_h, dst, target_h, g_up.flip_frag, k);
         u.misc[3] = keep_alpha ? 1.0f : 0.0f;
-        up_pass(s, 0, up_fs(shader[mode]), 0, ~0u, target, target_h, dst, &u);
+        up_pass(s, 0, up_fs(k_up_shader[mode]), 0, ~0u, target, target_h, dst, &u);
         return;
     }
     if (g_up.mode == O2N_UP_EASU) {
@@ -894,12 +886,16 @@ static bool up_selftest(void)
     return passed;
 }
 
-/* Queue, shaders, data block and states, then the readback checks. */
-static bool up_setup(uint32_t mode, O2nAaMode aa)
+/* Load each shader into its own code block. Loaded modules remain valid
+   across mode switches; a malformed module affects only its users. */
+static bool up_load_shader(uint32_t i)
 {
-    g_up.mode = mode;
-    g_up.aa = aa;
-    DkDevice dev = g_nvn.dev;
+    if (g_up.code[i]) {
+        return true;
+    }
+    if (g_up.shader_failed[i]) {
+        return false;
+    }
     const struct {
         const uint8_t *data;
         uint32_t size;
@@ -938,47 +934,87 @@ static bool up_setup(uint32_t mode, O2nAaMode aa)
         {upsmaawtm_fsh_dksh, upsmaawtm_fsh_dksh_size},
         {upsmaabtm_fsh_dksh, upsmaabtm_fsh_dksh_size},
     };
-    uint32_t ctl[SH_COUNT], csz[SH_COUNT], off[SH_COUNT], total = 0;
-    for (uint32_t i = 0; i < SH_COUNT; i++) {
-        uint32_t h[4];
-        memcpy(h, k_mods[i].data, sizeof(h));
-        if (h[0] != 0x48534B44u || (uint64_t)h[2] + h[3] > k_mods[i].size || !h[3]) {
-            O2N_ERR("NVN: upscale: built-in shader %u is not a DKSH module", i);
-            return false;
-        }
-        ctl[i] = h[2];
-        csz[i] = h[3];
-        off[i] = total;
-        total = up_align(total + h[3], DK_SHADER_CODE_ALIGNMENT);
-    }
-    DkMemBlockMaker mm;
-    dkMemBlockMakerDefaults(&mm, dev,
-                            up_align(total + DK_SHADER_CODE_UNUSABLE_SIZE, DK_MEMBLOCK_ALIGNMENT));
-    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
-    g_up.code = o2n_nvn_memblock(&mm);
-    dkMemBlockMakerDefaults(&mm, dev, UP_DATA_SIZE);
-    g_up.data = g_up.code ? o2n_nvn_memblock(&mm) : NULL;
-    if (!g_up.data) {
-        O2N_ERR("NVN: upscale: memory blocks (code 0x%x, data 0x%x): failed", total, UP_DATA_SIZE);
-        if (g_up.code) {
-            dkMemBlockDestroy(g_up.code);
-            g_up.code = NULL;
-        }
+    uint32_t h[4];
+    if (k_mods[i].size < sizeof(h)) {
+        g_up.shader_failed[i] = true;
+        O2N_ERR("NVN: upscale: built-in shader %u has no DKSH header", i);
         return false;
     }
-    uint8_t *code = dkMemBlockGetCpuAddr(g_up.code);
+    memcpy(h, k_mods[i].data, sizeof(h));
+    if (h[0] != 0x48534B44u || h[2] < sizeof(h) ||
+        (uint64_t)h[2] + h[3] > k_mods[i].size || !h[3] ||
+        h[3] > UINT32_MAX - DK_SHADER_CODE_UNUSABLE_SIZE - DK_MEMBLOCK_ALIGNMENT) {
+        g_up.shader_failed[i] = true;
+        O2N_ERR("NVN: upscale: built-in shader %u is not a DKSH module", i);
+        return false;
+    }
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev,
+                            up_align(h[3] + DK_SHADER_CODE_UNUSABLE_SIZE, DK_MEMBLOCK_ALIGNMENT));
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
+    DkMemBlock code = o2n_nvn_memblock(&mm);
+    if (!code) {
+        O2N_ERR("NVN: upscale: no code memory for shader %u", i);
+        return false;
+    }
+    memcpy(dkMemBlockGetCpuAddr(code), k_mods[i].data + h[2], h[3]);
     uint32_t e0 = o2n_nvn_dk_errors();
-    for (uint32_t i = 0; i < SH_COUNT; i++) {
-        memcpy(code + off[i], k_mods[i].data + ctl[i], csz[i]);
-        DkShaderMaker sm;
-        dkShaderMakerDefaults(&sm, g_up.code, off[i]);
-        sm.control = k_mods[i].data;
-        dkShaderInitialize(&g_up.sh[i], &sm);
-        if (o2n_nvn_dk_errors() != e0 || !dkShaderIsValid(&g_up.sh[i])) {
-            O2N_ERR("NVN: upscale: deko3d refused built-in shader %u", i);
+    DkShaderMaker sm;
+    dkShaderMakerDefaults(&sm, code, 0);
+    sm.control = k_mods[i].data;
+    dkShaderInitialize(&g_up.sh[i], &sm);
+    if (o2n_nvn_dk_errors() != e0 || !dkShaderIsValid(&g_up.sh[i])) {
+        O2N_ERR("NVN: upscale: deko3d refused built-in shader %u", i);
+        dkMemBlockDestroy(code);
+        g_up.shader_failed[i] = true;
+        return false;
+    }
+    g_up.code[i] = code;
+    return true;
+}
+
+static bool up_load_mode(uint32_t mode, O2nAaMode aa, bool tm)
+{
+    uint32_t variant = tm ? SH_TM : 0;
+    if (!up_load_shader(SH_VS)) {
+        return false;
+    }
+    if (up_uses_easu(mode)) {
+        if (!up_load_shader(SH_EASA + variant) || !up_load_shader(SH_EASU + variant) ||
+            (mode == O2N_UP_FSR1 && !up_load_shader(SH_RCAS + variant))) {
             return false;
         }
+    } else if (!up_load_shader(k_up_shader[mode] + variant)) {
+        return false;
     }
+    if (aa == O2N_AA_FXAA || aa == O2N_AA_FXAA_CONSOLE) {
+        return up_load_shader((aa == O2N_AA_FXAA_CONSOLE ? SH_FXAA_CONSOLE : SH_FXAA) + variant);
+    }
+    return aa == O2N_AA_NONE ||
+           (up_load_shader(SH_SMAAE + variant) &&
+            up_load_shader((aa == O2N_AA_SMAA_FAST ? SH_SMAAW_FAST : SH_SMAAW) + variant) &&
+            up_load_shader(SH_SMAAB + variant));
+}
+
+/* CAS uses Catmull-Rom Sharp only when its input is too small. Load that
+   fallback when the actual rectangle needs it, including the HDR variant. */
+static bool up_geometry_shader(uint32_t mode, O2nUpRect crop, O2nUpRect dst, bool tm)
+{
+    uint32_t selected = o2n_up_draw_mode(mode, crop, dst);
+    return selected == mode || up_load_shader(k_up_shader[selected] + (tm ? SH_TM : 0));
+}
+
+static bool up_setup(void)
+{
+    DkDevice dev = g_nvn.dev;
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, dev, UP_DATA_SIZE);
+    g_up.data = o2n_nvn_memblock(&mm);
+    if (!g_up.data) {
+        O2N_ERR("NVN: upscale: data block (0x%x bytes): failed", UP_DATA_SIZE);
+        return false;
+    }
+    uint32_t e0 = o2n_nvn_dk_errors();
     memset(dkMemBlockGetCpuAddr(g_up.data), 0, UP_DATA_SIZE);
     DkQueueMaker qm;
     dkQueueMakerDefaults(&qm, dev);
@@ -998,7 +1034,47 @@ static bool up_setup(uint32_t mode, O2nAaMode aa)
     dkDepthStencilStateDefaults(&g_up.ds);
     g_up.ds.depthTestEnable = false;
     g_up.ds.depthWriteEnable = false;
-    return up_selftest();
+    return true;
+}
+
+/* A mode change keeps shared queue resources and cached shaders. The
+   orientation and float checks belong to the new combination of passes. */
+static bool up_prepare(uint32_t mode, O2nAaMode aa)
+{
+    if (g_up.disabled || g_up.stuck || mode >= O2N_UP_COUNT || (uint32_t)aa >= O2N_AA_COUNT) {
+        return false;
+    }
+    if (!g_up.tried) {
+        g_up.tried = true;
+        if (!up_setup()) {
+            g_up.disabled = true;
+            return false;
+        }
+    }
+    if (g_up.configured && mode == g_up.mode && aa == g_up.aa) {
+        return g_up.ready;
+    }
+    g_up.ready = false;
+    g_up.configured = true;
+    g_up.mode = mode;
+    g_up.aa = aa;
+    g_up.hdr_tried = g_up.hdr_ok = false;
+    if (!up_load_mode(mode, aa, false)) {
+        return false;
+    }
+    UpCheck *check = &g_up.check[mode][aa];
+    if (!check->tried) {
+        check->tried = true;
+        check->ok = up_selftest();
+        check->flip_window = g_up.flip_window;
+        check->flip_frag = g_up.flip_frag;
+    }
+    g_up.flip_window = check->flip_window;
+    g_up.flip_frag = check->flip_frag;
+    g_up.hdr_tried = check->hdr_tried;
+    g_up.hdr_ok = check->hdr_ok;
+    g_up.ready = check->ok;
+    return g_up.ready;
 }
 
 /* A scene-stretch target to avoid sampling the image being written.
@@ -1126,7 +1202,7 @@ void o2n_up_window_log(uint64_t frames)
 
 bool o2n_up_wants(uint32_t mode, O2nUpRect src, O2nUpRect dst, uint32_t nvn_format)
 {
-    if (mode == O2N_UP_NONE || mode >= O2N_UP_COUNT || (g_up.tried && !g_up.ready)) {
+    if (mode == O2N_UP_NONE || mode >= O2N_UP_COUNT || g_up.disabled) {
         return false;
     }
 #ifndef O2N_UAM_PATCHED
@@ -1134,6 +1210,7 @@ bool o2n_up_wants(uint32_t mode, O2nUpRect src, O2nUpRect dst, uint32_t nvn_form
        trusted with texture-heavy passes. */
     if (!g_up.tried) {
         g_up.tried = true;
+        g_up.disabled = true;
         O2N_ERR("NVN: upscale: this runtime was built without Ounce2NX's uam (make "
                 "shader-tools); the present keeps the 2D engine's stretch");
     }
@@ -1159,6 +1236,7 @@ void o2n_up_failed(void)
 {
     g_up.tried = true;
     g_up.ready = false;
+    g_up.disabled = true;
 }
 
 bool o2n_up_range_poll(int64_t timeout)
@@ -1191,17 +1269,14 @@ bool o2n_up_present(uint32_t mode, const DkFence *before, const DkImage *src,
                     const DkImage *target, uint32_t target_w, uint32_t target_h, O2nUpRect dst,
                     DkFence *done)
 {
-    if (!g_up.tried) {
-        g_up.tried = true;
-        g_up.ready = up_setup(mode, O2N_AA_NONE);
-    }
-    if (!g_up.ready || mode != g_up.mode) {
+    if (!up_prepare(mode, O2N_AA_NONE)) {
         return false;
     }
     if (up_uses_easu(mode) && !up_mid(target_w, target_h, true, mode == O2N_UP_FSR1)) {
         return false;
     }
-    if (dst.x + dst.w > target_w || dst.y + dst.h > target_h || !crop.w || !crop.h) {
+    if (dst.x + dst.w > target_w || dst.y + dst.h > target_h || !crop.w || !crop.h ||
+        !up_geometry_shader(mode, crop, dst, false)) {
         return false;
     }
     uint32_t s = up_take();
@@ -1257,12 +1332,13 @@ static bool up_fx(uint32_t w, uint32_t h, bool fl);
 bool o2n_up_scene_ready(uint32_t mode, O2nAaMode aa, uint32_t nvn_format, uint32_t w, uint32_t h,
                         uint32_t scene_w, uint32_t scene_h)
 {
-    if ((mode == O2N_UP_NONE && !aa) || mode >= O2N_UP_COUNT || (g_up.tried && !g_up.ready)) {
+    if ((mode == O2N_UP_NONE && !aa) || mode >= O2N_UP_COUNT || g_up.disabled) {
         return false;
     }
 #ifndef O2N_UAM_PATCHED
     if (!g_up.tried) {
         g_up.tried = true;
+        g_up.disabled = true;
         O2N_ERR("NVN: upscale: this runtime was built without Ounce2NX's uam (make "
                 "shader-tools); the game's own stretch of its scene stays");
     }
@@ -1281,14 +1357,13 @@ bool o2n_up_scene_ready(uint32_t mode, O2nAaMode aa, uint32_t nvn_format, uint32
         }
         return false;
     }
-    if (!g_up.tried) {
-        g_up.tried = true;
-        g_up.ready = up_setup(mode, aa);
+    if (!up_prepare(mode, aa)) {
+        return false;
     }
     /* With FSR 1, AA writes its own target so EASU can use the intermediate.
        The one-pass filters can read AA's result straight from the intermediate. */
     bool fsr = mode == O2N_UP_FSR1;
-    return g_up.ready && !g_up.stuck && up_same(mode, aa) &&
+    return g_up.ready && !g_up.stuck &&
            up_mid(fsr ? w : scene_w, fsr ? h : scene_h, up_uses_easu(mode), true) &&
            up_smaa_targets(scene_w, scene_h) && (!aa || !fsr || up_fx(scene_w, scene_h, false));
 }
@@ -1307,6 +1382,9 @@ bool o2n_up_scene(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkIm
        which way the window's rows run. */
     O2nUpRect crop = o2n_up_window_rect(vr, h, g_up.flip_window);
     O2nUpRect dst = {0, 0, w, h};
+    if (!up_geometry_shader(mode, crop, dst, false)) {
+        return false;
+    }
     uint32_t s = up_take();
     if (s == UINT32_MAX) {
         return false;
@@ -1586,12 +1664,13 @@ static uint32_t up_hdr_once(uint32_t *first)
 bool o2n_up_dlss_ready(uint32_t mode, O2nAaMode aa, uint32_t in_format, uint32_t out_format,
                        uint32_t w, uint32_t h, uint32_t fx_w, uint32_t fx_h)
 {
-    if ((mode == O2N_UP_NONE && !aa) || mode >= O2N_UP_COUNT || (g_up.tried && !g_up.ready)) {
+    if ((mode == O2N_UP_NONE && !aa) || mode >= O2N_UP_COUNT || g_up.disabled) {
         return false;
     }
 #ifndef O2N_UAM_PATCHED
     if (!g_up.tried) {
         g_up.tried = true;
+        g_up.disabled = true;
         O2N_ERR("NVN: upscale: this runtime was built without Ounce2NX's uam (make "
                 "shader-tools); the filtered copy stays");
     }
@@ -1608,14 +1687,13 @@ bool o2n_up_dlss_ready(uint32_t mode, O2nAaMode aa, uint32_t in_format, uint32_t
         }
         return false;
     }
-    if (!g_up.tried) {
-        g_up.tried = true;
-        g_up.ready = up_setup(mode, aa);
-    }
-    if (!g_up.ready || g_up.stuck || !up_same(mode, aa)) {
+    if (!up_prepare(mode, aa)) {
         return false;
     }
     if (fl && !g_up.hdr_tried) {
+        if (!up_load_mode(mode, aa, true)) {
+            return false;
+        }
         g_up.hdr_tried = true;
         uint32_t first = 0, bad = up_hdr_once(&first);
         g_up.hdr_ok = bad == 0;
@@ -1649,6 +1727,11 @@ bool o2n_up_dlss_ready(uint32_t mode, O2nAaMode aa, uint32_t in_format, uint32_t
             }
         }
     }
+    if (fl && g_up.hdr_tried) {
+        UpCheck *check = &g_up.check[mode][aa];
+        check->hdr_tried = true;
+        check->hdr_ok = g_up.hdr_ok;
+    }
     if ((fl && !g_up.hdr_ok) || g_up.stuck) {
         return false;
     }
@@ -1674,7 +1757,8 @@ bool o2n_up_dlss(uint32_t mode, O2nAaMode aa, const DkFence *before, const DkIma
         dst.y + dst.h > out_h || crop.w > dst.w || crop.h > dst.h ||
         (easu && (!g_up.fmid_mem || (fsr ? dst.w : crop.w) > g_up.fmid_w ||
                   (fsr ? dst.h : crop.h) > g_up.fmid_h)) ||
-        (fx && (!g_up.fx_mem || crop.w > g_up.fx_w || crop.h > g_up.fx_h || fl != g_up.fx_fl))) {
+        (fx && (!g_up.fx_mem || crop.w > g_up.fx_w || crop.h > g_up.fx_h || fl != g_up.fx_fl)) ||
+        (!same && !up_geometry_shader(mode, crop, dst, fl))) {
         return false;
     }
     uint32_t s = up_take();
@@ -1785,8 +1869,10 @@ void o2n_up_fini(void)
     if (g_up.data) {
         dkMemBlockDestroy(g_up.data);
     }
-    if (g_up.code) {
-        dkMemBlockDestroy(g_up.code);
+    for (uint32_t i = 0; i < SH_COUNT; i++) {
+        if (g_up.code[i]) {
+            dkMemBlockDestroy(g_up.code[i]);
+        }
     }
     memset(&g_up, 0, sizeof(g_up));
 }

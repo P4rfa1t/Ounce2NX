@@ -11,7 +11,6 @@ static void w_begin(O2nSpanSet *s)
 {
     ST(&s->seq, LD(&s->seq) + 1);
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    ST(&s->hint, 0);
 }
 
 static void w_end(O2nSpanSet *s)
@@ -193,7 +192,7 @@ void o2n_spanset_clear(O2nSpanSet *s)
     }
 }
 
-int o2n_spanset_find_span(O2nSpanSet *s, uint64_t a, O2nSpan *out)
+int o2n_spanset_find_span(const O2nSpanSet *s, uint64_t a, O2nSpan *out)
 {
     if (!s || !out) {
         return -1;
@@ -212,11 +211,7 @@ int o2n_spanset_find_span(O2nSpanSet *s, uint64_t a, O2nSpan *out)
         if (n > cap) {
             continue;
         }
-        uint32_t hint = LD(&s->hint);
-        uint32_t i = hint;
-        if (!i || i > n || a < LD(&e[i - 1].lo) || a >= LD(&e[i - 1].hi)) {
-            i = upper(e, n, a);
-        }
+        uint32_t i = upper(e, n, a);
         bool in = i > 0 && a < LD(&e[i - 1].hi);
         O2nSpan v = {0, 0, 0, 0};
         if (in) {
@@ -228,18 +223,13 @@ int o2n_spanset_find_span(O2nSpanSet *s, uint64_t a, O2nSpan *out)
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (LD(&s->seq) == q) {
             *out = v;
-            /* A racing writer may move this index. The next reader always
-               checks the actual span and sequence before accepting it. */
-            if (in && i != hint) {
-                ST(&s->hint, i);
-            }
             return in ? 1 : 0;
         }
     }
     return -1;
 }
 
-int o2n_spanset_find(O2nSpanSet *s, uint64_t a, uint32_t *tag)
+int o2n_spanset_find(const O2nSpanSet *s, uint64_t a, uint32_t *tag)
 {
     if (!tag) {
         return -1;

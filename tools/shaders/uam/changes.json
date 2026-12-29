@@ -223,6 +223,11 @@
         {"glsl": "imageAtomic"},
         {"glsl": "image\\w+\\(uvec2\\("}
       ]
+    },
+    {
+      "id": "cc640003d93cd62e",
+      "what": "Restore the integer a * +/-2 and a * +/-1 + c folding guards against dual-negated IADD.PO. Keep the upstream whole-function barrier pass and require separate read barriers by default when needed across the CFG. O2N_UAM_EXP_BARS=1 enables the original read-barrier elision and cost heuristics.",
+      "rules": [{"glsl": "^"}]
     }
   ]
 }

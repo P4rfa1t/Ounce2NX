@@ -541,8 +541,6 @@ uint32_t o2n_gate_resume_threads(const uint32_t *stopped, uint32_t count)
 }
 
 #ifndef O2N_THREAD_TEST
-static uint64_t g_unlock_tls[O2N_GATE_MAX_THREADS];
-
 static uint64_t tracked_thread_id(uint32_t handle)
 {
     uint32_t i = thread_slot(handle);
@@ -577,7 +575,6 @@ void o2n_gate_reset(void)
     o2n_memset(g_svc_logged, 0, sizeof(g_svc_logged));
     o2n_memset(g_unimpl_logged, 0, sizeof(g_unimpl_logged));
     o2n_memset(g_threads, 0, sizeof(g_threads));
-    o2n_memset(g_unlock_tls, 0, sizeof(g_unlock_tls));
     o2n_memset(g_thread_id, 0, sizeof(g_thread_id));
     o2n_memset(g_thread_own_prio, 0xff, sizeof(g_thread_own_prio));
     o2n_memset(g_thread_unstarted, 0, sizeof(g_thread_unstarted));
@@ -2006,6 +2003,8 @@ static uint32_t lazy_ipc(uint32_t handle, uint32_t svc, const void *msg, size_t 
     return ctx.rc;
 }
 
+#endif
+
 /* --- SVCs in flight, for memory reclaims ----------------------------------
    Each game thread's SVC while the thread is in the gate: its number and
    arguments. A reclaim pass (src/runtime/reclaim.c) pauses the game's
@@ -2044,6 +2043,7 @@ static Inflight g_inflight[O2N_GATE_MAX_THREADS];
    counts: most are never used. */
 static uint8_t g_inflight_list[O2N_GATE_MAX_THREADS];
 static uint32_t g_inflight_listed;
+#ifndef O2N_THREAD_TEST
 static uint32_t g_inflight_unknown; /* threads in the gate without a slot */
 static uint32_t g_inflight_why;     /* O2N_GATE_REFUSED_*: the last false return */
 
@@ -2077,6 +2077,7 @@ void o2n_gate_wait_snapshot(char *out, size_t size)
             (unsigned long)us, result);
     }
 }
+#endif
 
 static uint32_t inflight_first(uint64_t tls)
 {
@@ -2129,6 +2130,7 @@ static void inflight_forget(uint64_t tls)
     }
 }
 
+#ifndef O2N_THREAD_TEST
 static Inflight *inflight_claim(uint32_t n, const uint64_t *r)
 {
     const uint64_t tls = (uint64_t)(uintptr_t)armGetTls();
@@ -2161,6 +2163,7 @@ static void inflight_release(Inflight *e)
     }
     __atomic_store_n(&e->ready, 0, __ATOMIC_RELEASE);
 }
+#endif
 
 /* Counts SVC n: in the thread's slot, else (no slot, a number the Switch 1
    does not have) in the counters all threads share. */
@@ -2209,6 +2212,7 @@ uint64_t o2n_gate_svc_all(uint64_t by[0x100])
     return o2n_gate_svc_counts(nums, 0x100, by);
 }
 
+#ifndef O2N_THREAD_TEST
 typedef struct {
     O2nGateRangeFn fn;
     void *ctx;
@@ -2390,36 +2394,6 @@ static uint32_t *fast_word(uint64_t addr)
 {
     return !(addr & 3) && g_o2n_gate.lazy && o2n_commit_mapped(&g_o2n_commit, addr)
                ? (uint32_t *)(uintptr_t)addr : NULL;
-}
-
-/* Learn a TLS owner's real handle once, from the kernel thread ID.
-   A slot collision is a miss. ExitThread retires it before TLS reuse. */
-static bool fast_unlock(uint32_t *word)
-{
-    if (!word) {
-        return false;
-    }
-    uint32_t owner = __atomic_load_n(word, __ATOMIC_RELAXED);
-    if (!owner || (owner & O2N_LOCK_WAIT_BIT)) {
-        return false;
-    }
-    uint64_t tls = tls_base();
-    if (!tls || (tls & 511) || (tls >> 41)) {
-        return false;
-    }
-    /* Pack the full 512-byte TLS index and handle into one atomic word
-       so a reused thread slot cannot inherit someone else's identity. */
-    uint64_t key = (tls << 23) | owner;
-    uint64_t *slot = &g_unlock_tls[(tls >> 9) % O2N_GATE_MAX_THREADS];
-    if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != key) {
-        uint32_t i = thread_slot(owner);
-        if (i == O2N_GATE_MAX_THREADS || priority_slot(CUR_THREAD_HANDLE, NULL) != i ||
-            __atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE) != owner) {
-            return false;
-        }
-        __atomic_store_n(slot, key, __ATOMIC_RELEASE);
-    }
-    return o2n_gate_unlock_fast(word, owner);
 }
 
 /* game.ini lock_spin: svcArbitrateLock(owner, addr, tag) in r. True when the
@@ -3357,8 +3331,9 @@ void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
     O2nSchedEv *const se = __atomic_load_n(&g_o2n_sched_on, __ATOMIC_RELAXED)
                                ? o2n_sched_call(n, in, caller_of(f), game_fp)
                                : NULL;
-    GateWait *w = e && (n == 0x0b || n == 0x18 || n == 0x1a || n == 0x1c ||
-                        n == 0x21 || n == 0x34) ? &g_waits[e - g_inflight] : NULL;
+    GateWait *w = g_o2n_gfx.diagnostics && e &&
+                  (n == 0x0b || n == 0x18 || n == 0x1a || n == 0x1c ||
+                   n == 0x21 || n == 0x34) ? &g_waits[e - g_inflight] : NULL;
     if (w) {
         __atomic_add_fetch(&w->sequence, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&w->tls, me, __ATOMIC_RELAXED);
@@ -3390,7 +3365,6 @@ void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
         __atomic_store_n(&w->active, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&w->result, (uint32_t)f->x[0], __ATOMIC_RELAXED);
         __atomic_add_fetch(&w->sequence, 1, __ATOMIC_RELEASE);
-
     }
     if (se) {
         o2n_sched_done(se);
@@ -3643,8 +3617,6 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
     case 0x0A: { /* ExitThread does not return. */
         vcore_end();
         inflight_forget(tls_base());
-        __atomic_store_n(&g_unlock_tls[(tls_base() >> 9) % O2N_GATE_MAX_THREADS], 0,
-                         __ATOMIC_RELEASE);
         o2n_svc_invoke(r, 0x0A);
         break;
     }
@@ -3728,8 +3700,6 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         {
             int32_t sent_core = (int32_t)r[1];
             uint64_t sent_mask = r[2];
-            u64 tid = 0;
-            svcGetThreadId(&tid, (Handle)in[0]);
             o2n_svc_invoke(r, 0x0F);
             if ((uint32_t)r[0] == 0) {
                 if (!current) {
@@ -3738,10 +3708,14 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
                             in[2] && !(in[2] & (in[2] - 1)) ? __builtin_ctzll(in[2]) : -1);
                 }
             }
-            O2N_INFO("game thread %lu: core mask 0x%lx, ideal core %d -> mask 0x%lx, ideal %d: "
-                     "0x%x",
-                     (unsigned long)tid, (unsigned long)in[2], (int32_t)in[1],
-                     (unsigned long)sent_mask, sent_core, (uint32_t)r[0]);
+            if (g_o2n_gfx.diagnostics) {
+                u64 tid = 0;
+                svcGetThreadId(&tid, (Handle)in[0]);
+                O2N_INFO("game thread %lu: core mask 0x%lx, ideal core %d -> mask 0x%lx, ideal %d: "
+                         "0x%x",
+                         (unsigned long)tid, (unsigned long)in[2], (int32_t)in[1],
+                         (unsigned long)sent_mask, sent_core, (uint32_t)r[0]);
+            }
         }
         break;
     }
@@ -3814,12 +3788,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         o2n_svc_invoke(r, 0x1A);
         break;
     case 0x1B: /* ArbitrateUnlock */
-        if (fast_unlock(fast_word(r[0]))) {
-            __atomic_fetch_add(&g_o2n_gate_stats.fast_unlock, 1, __ATOMIC_RELAXED);
-            r[0] = 0;
-        } else {
-            o2n_svc_invoke(r, n);
-        }
+        o2n_svc_invoke(r, n);
         break;
     case 0x34: /* WaitForAddress */
     case 0x35: /* SignalToAddress */

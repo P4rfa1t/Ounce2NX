@@ -2,7 +2,12 @@
 #include <stddef.h>
 #include "o2n/nvn_abi.h"
 #include "o2n/nvn_ops.h"
+#ifndef O2N_PT_SHAPES
 #include "o2n/passtime.h"
+_Static_assert(O2N_PT_SHAPES == 250u, "default pass table capacity");
+#else
+#include "o2n/passtime.h"
+#endif
 
 static void game_barrier_policy(void)
 {
@@ -271,29 +276,30 @@ int main(void)
         O2nPassShape shape = {.cs = i};
         assert(o2n_pt_find(&t, &shape, 1, 0) == i);
     }
-    assert(o2n_pt_find(&t, &(O2nPassShape){.cs = 999}, 1, 0) == O2N_PT_OTHER);
+    assert(o2n_pt_find(&t, &(O2nPassShape){.cs = O2N_PT_SHAPES}, 1, 0) == O2N_PT_OTHER);
     uint64_t ticks[] = {10, 12, 32, 62}, busy, end;
     uint32_t timed;
     uint8_t kind[] = {O2N_PT_SUBMIT_START, O2N_PT_BIND, O2N_PT_BIND, O2N_PT_SUBMIT_END};
-    uint16_t ids[] = {0, 255, 256, 513};
+    const uint16_t last = O2N_PT_SHAPES - 1;
+    uint16_t ids[] = {0, last - 2, last - 1, last};
     assert(o2n_pt_charge(&t, ticks, kind, ids, 4, NULL, &busy, &end, &timed));
     assert(busy == 52 && end == 62 && timed == 1);
     assert(o2n_pt_order(&t, order, O2N_PT_SHAPES) == 3);
-    assert(order[0] == 513 && order[1] == 256 && order[2] == 255);
-    assert(t.e[513].ticks == 30 && !t.e[1].ticks);
+    assert(order[0] == last && order[1] == last - 1 && order[2] == last - 2);
+    assert(t.e[last].ticks == 30 && !t.e[1].ticks);
     O2nPassReport m[] = {{0, 10}, {0, 12}, {0, 14}, {0, 0}};
-    uint16_t pass[] = {513, 513};
+    uint16_t pass[] = {last, last};
     bool copy[] = {true, false};
     assert(!o2n_pt_runs(&t, m, pass, copy, 2));
     m[3].ts = 19;
     m[2].ts = 11;
     assert(!o2n_pt_runs(&t, m, pass, copy, 2));
-    assert(!t.e[513].copy_ticks && !t.e[513].draw_ticks);
+    assert(!t.e[last].copy_ticks && !t.e[last].draw_ticks);
     m[2].ts = 14;
     assert(o2n_pt_runs(&t, m, pass, copy, 2));
-    assert(t.e[513].copy_ticks == 2 && t.e[513].draw_ticks == 5 && t.e[513].ticks == 30);
+    assert(t.e[last].copy_ticks == 2 && t.e[last].draw_ticks == 5 && t.e[last].ticks == 30);
     o2n_pt_reset(&t);
-    assert(!t.e[513].copy_ticks && !t.e[513].draw_ticks);
+    assert(!t.e[last].copy_ticks && !t.e[last].draw_ticks);
     o2n_pt_init(&t);
     O2nPassShape shape = {.w = 100, .h = 100, .ncolor = 1};
     uint32_t a = o2n_pt_find(&t, &shape, 1, 0);

@@ -402,12 +402,10 @@ int main(void)
     assert(!strcmp(gi.name, "Test: Hero's Path") && !strcmp(gi.name_zh_hans, "测试 英雄之路"));
     write_file(MAIN, "name = Test\uA789 Hero's Path\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && !gi.name_zh_hans[0]);
-    write_file(MAIN, "hide_dlc_settings = on\ntitle_id = 1\n");
-    assert(o2n_game_info_load(&gi, MAIN) && gi.hide_dlc_settings);
-    write_file(MAIN, "hide_dlc_settings = off\ntitle_id = 1\n");
-    assert(o2n_game_info_load(&gi, MAIN) && !gi.hide_dlc_settings);
-    write_file(MAIN, "title_id = 1\n");
-    assert(o2n_game_info_load(&gi, MAIN) && !gi.hide_dlc_settings);
+    write_file(MAIN, "hide_dlc_settings = on\nzram_parallel = off\nzalias_probe = on\ntitle_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.mem_bad_line);
+    write_file(MAIN, "hide_dlc_settings = off\nzram_parallel = legacy\nzalias_probe = legacy\ntitle_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.mem_bad_line);
     write_file(MAIN, "shader_memory_compact = on\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && gi.shader_memory_compact && !gi.mem_bad_line);
     write_file(MAIN, "shader_memory_compact = bad\ntitle_id = 1\n");

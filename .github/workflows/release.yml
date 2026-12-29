@@ -302,7 +302,7 @@ jobs:
           ./scripts/build-ffmpeg.sh
           ./scripts/build-astc.sh
           ./scripts/fetch-borealis.sh
-          python3 scripts/build-toolkit.py --out dist
+          python3 -I scripts/build-toolkit.py --out dist --switch-build build
           ./scripts/build-windows.sh --toolkit dist --out out
       - uses: ./.github/actions/keep
         with:
@@ -335,7 +335,7 @@ jobs:
       - name: Windows regression tests
         run: python -I -X utf8 -B -m unittest discover -s tests
       - name: Test on Windows
-        run: ./scripts/test-windows.sh out/Ounce2NX-windows-x86_64.zip
+        run: python -I -B -X utf8 scripts/test-windows-bundle.py out/Ounce2NX-windows-x86_64.zip
 
   macos:
     # The toolkit and the desktop app for Macs with Apple silicon. Only run

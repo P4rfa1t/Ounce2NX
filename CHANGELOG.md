@@ -4,9 +4,29 @@ What each release fixes, adds, improves or removes.
 
 ## 0.1.8-r1
 
-This fork integrates upstream 0.1.8 with the changes in 0.1.7.1-r1 through
-0.1.7.1-r4. The desktop app can copy console keys for title updates.
-Settings retains the 45 FPS target, vibration controls and LAN pairing.
+Integrates upstream 0.1.8, including Pokopia events and frame generation,
+on-console app and title updates, and external `patches.ini` support.
+Retains the 45 FPS frame generation target, vibration levels, LAN pairing,
+DBI MTP direct install, complete Simplified Chinese (zh-Hans) localization,
+the desktop app's "Add game..." entry and console keys copy.
+
+### Fixed & improved
+
+- Shader tools: guarded UAM `IADD.PO` integer folding and restored the upstream
+  default `assignBarriers()`, plus `lz4_pack` and `glslc_places` in
+  `o2n_shextract.py`. Unified deflate and LZ4 shader packs in `o2n_shpack.py`
+  (`O2NSHPK2`).
+- Runtime memory: reclaimed live alias-heap pages into ZRAM through
+  `commit_live` without pausing all game threads. Fixed error handling in
+  `run_unmap()`.
+- NVN: converged queue and replay handling, allowed white placeholder texture
+  sampling while blocking image stores, restored upstream pass timing
+  (`passtime`) and loaded upscaler shaders on demand.
+- Asset tools: restored `backports.zstd` support in `o2n_bntx_trim.py` and
+  corrected the BNTX-only asset slimming audit.
+- Desktop app: ordinary Windows MTP transfers default to raw WPD. Unified
+  Windows toolkit packaging. Kept movie resolution presets and removed the
+  unused WebM hardware encoder and original frame rate selectors.
 
 ## 0.1.8
 

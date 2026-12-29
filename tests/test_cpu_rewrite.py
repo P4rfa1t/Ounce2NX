@@ -105,12 +105,17 @@ class CpuRewriteTests(unittest.TestCase):
                     for spin in (0, 1):
                         insn = cas_insn(size, order, rs, rn, rt)
                         code = self.code[insn, spin]
-                        for match, changed in ((False, False), (True, False), (True, True)):
+                        cases = [(False, False, False), (True, False, False), (True, True, False)]
+                        if size >= 2 and (rt == rs or rt == 31) and rs != 31 and rs != rn and rn != 31:
+                            cases += [(match, changed, True) for match, changed, _ in cases]
+                        for match, changed, zero in cases:
                             m = self.machine(code)
                             values = [0xfedcba9800000100 + i for i in range(31)]
                             addr = SP if rn == 31 else DATA
                             if rn != 31:
                                 values[rn] = addr
+                            if zero:
+                                values[rs] = 0
                             expected = (0 if rs == 31 else values[rs]) & mask
                             desired = (0 if rt == 31 else values[rt]) & mask
                             cell = expected if match else expected ^ (1 << ((8 << size) - 1))
@@ -124,8 +129,8 @@ class CpuRewriteTests(unittest.TestCase):
                             # The second attempt must still see every original operand.
                             failed = []
                             if match:
-                                at, store = next((STUB + 4 * k, w) for k, w in enumerate(code)
-                                                 if w & 0x3fe0fc00 in (0x08007c00, 0x0800fc00))
+                                stores = {STUB + 4 * k: w for k, w in enumerate(code)
+                                          if w & 0x3fe0fc00 in (0x08007c00, 0x0800fc00)}
                                 def reject_first(machine, pc, _size, _data):
                                     if not failed:
                                         failed.append(pc)
@@ -133,9 +138,10 @@ class CpuRewriteTests(unittest.TestCase):
                                             # A competing writer invalidated the reservation.
                                             new_cell = cell ^ (1 << ((8 << size) - 1))
                                             machine.mem_write(addr, (untouched | new_cell).to_bytes(8, 'little'))
-                                        machine.reg_write(self.regs[(store >> 16) & 31], 1)
+                                        machine.reg_write(self.regs[(stores[pc] >> 16) & 31], 1)
                                         machine.reg_write(arm.UC_ARM64_REG_PC, pc + 4)
-                                m.hook_add(uc.UC_HOOK_CODE, reject_first, begin=at, end=at)
+                                for at in stores:
+                                    m.hook_add(uc.UC_HOOK_CODE, reject_first, begin=at, end=at)
                             m.emu_start(STUB, SITE + 4, count=128)
                             self.assertEqual(m.reg_read(arm.UC_ARM64_REG_PC), SITE + 4)
                             self.assertEqual(bool(failed), match)

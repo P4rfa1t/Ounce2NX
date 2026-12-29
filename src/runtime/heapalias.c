@@ -228,34 +228,6 @@ uint32_t o2n_heap_map(uint64_t g, uint64_t size)
     return 0;
 }
 
-/* A fault can have waited behind a GPU map since the entry checked
-   zrec. Never show fresh pages over a new compressed copy. A busy record
-   goes through the existing unpinned retry, which rechecks zrec. */
-uint32_t o2n_heap_map_owned(uint64_t g, uint64_t size)
-{
-    O2nCommit *c = &g_o2n_commit;
-    uint32_t *records = __atomic_load_n(&c->zrec, __ATOMIC_ACQUIRE);
-    if (!records || !o2n_heap_inside(g, size)) {
-        return o2n_heap_map(g, size);
-    }
-    for (uint64_t a = g; a < g + size;) {
-        uint64_t idx = (a - c->base) >> c->shift;
-        uint64_t next = min64(c->base + ((idx + 1) << c->shift), g + size);
-        uint32_t zero = 0;
-        if (!__atomic_compare_exchange_n(&records[idx], &zero, O2N_ZREC_BUSY, false,
-                                         __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
-            return O2N_COMMIT_RC_LIMIT;
-        }
-        uint32_t rc = o2n_heap_map(a, next - a);
-        __atomic_store_n(&records[idx], 0, __ATOMIC_RELEASE);
-        if (rc) {
-            return rc;
-        }
-        a = next;
-    }
-    return 0;
-}
-
 /* Takes back every shown part of [g, g + size). */
 static uint32_t unshow(uint64_t g, uint64_t size)
 {

@@ -129,21 +129,6 @@ class SettingsTab : public brls::Box
         });
         speedRow->add(speedChoice);
         l->addView(speedRow);
-        auto* encRow = new ListRow(o2n::ui::tr("gui/games/movie_encoder"));
-        int encIdx = 0;
-        const auto& encs = movieEncoders();
-        for (size_t i = 0; i < encs.size(); ++i) {
-            if (encs[i] == settings().movieEncoder) {
-                encIdx = (int)i;
-            }
-        }
-        encoderChoice = new Segmented({ o2n::ui::tr("gui/games/encoder_auto"), "NVENC", "QSV", "AMF", "CPU" },
-                                  encIdx, [this, selected = encIdx](int i) mutable {
-            saveChoice(settings().movieEncoder, movieEncoders()[i], encoderChoice, selected, i,
-                       ui::tr("gui/settings/movie_encoder_save_failed"));
-        });
-        encRow->add(encoderChoice);
-        l->addView(encRow);
 
         // Games whose profile is still being made.
         l = group(o2n::ui::tr("gui/app/games"));
@@ -187,7 +172,6 @@ class SettingsTab : public brls::Box
     };
     Segmented* languageChoice = nullptr;
     Segmented* speedChoice = nullptr;
-    Segmented* encoderChoice = nullptr;
     TaskListener listener;
     brls::Box* col;
     PathRow keys, titles, packs, work, source;

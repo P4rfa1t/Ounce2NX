@@ -439,7 +439,7 @@ uint32_t o2n_lzram_fault(uint64_t idx)
     }
     if (!__atomic_compare_exchange_n(&c->zrec[idx], &r, O2N_ZREC_BUSY, false, __ATOMIC_ACQ_REL,
                                      __ATOMIC_ACQUIRE)) {
-        return 0;
+        return r ? 1 : 0;
     }
     u64 t0 = armGetSystemTick();
     uint64_t size = 1ull << c->shift, chunk = c->base + (idx << c->shift);
@@ -682,20 +682,32 @@ static void named_fn(void *ctx, uint64_t addr, uint64_t size)
     }
 }
 
-/* After a chunk was marked busy and the fence: whether it may be taken from
-   the game now. Still marked mapped (o2n_commit_drop clears the mark before
-   it gives the memory back, then waits while the chunk is busy), named by
-   no SVC in flight, outside every NVN pool's GPU memory blocks as they are
-   now and the one being made (o2n_nvn_gpu_held; whole pools when
-   fine-grained backing protection is off), and plain read-write (not a range the game protected). */
-static bool may_take(uint64_t addr, uint64_t size, uint64_t idx)
+static bool chunk_available(const O2nCommit *c, uint64_t addr, uint64_t size, uint64_t idx)
 {
-    O2nCommit *c = &g_o2n_commit;
-    /* Recheck after claiming BUSY: a cut or peer drain may have started
-       while the supervisor was preparing this copy. */
-    if (__atomic_load_n(&g_frozen, __ATOMIC_ACQUIRE) ||
-        o2n_commit_cutting(c, idx) || o2n_commit_block_held(c, idx) ||
-        o2n_misalign_in(addr, size) || !o2n_commit_mapped(c, addr) || o2n_commit_has_holes(c, addr)) {
+    return !__atomic_load_n(&g_frozen, __ATOMIC_ACQUIRE) &&
+           o2n_commit_mapped(c, addr) && o2n_commit_inside(c, addr + size - 1) &&
+           !o2n_commit_cutting(c, idx) && !o2n_commit_has_holes(c, addr) &&
+           !o2n_commit_block_held(c, idx) && !o2n_lend_pinned(addr, size) &&
+           !o2n_misalign_in(addr, size);
+}
+
+static bool pool_eligible(uint64_t addr, uint64_t size, bool pool, uint64_t target)
+{
+    /* The boot self-test also uses a non-pool chunk with only GPU cold
+       compression requested. */
+    return ((!pool && !target) ||
+            o2n_lzram_chunk_eligible(g_heap_requested, g_pools_requested && o2n_heap_alias_on(),
+                                     g_gpu_requested, pool, target)) &&
+           (!target || target == o2n_nvn_gpu_cold_target(addr, size));
+}
+
+/* Recheck under BUSY. A drop checks the record after clearing the mapped
+   bit. The gate publishes SVC ranges before committing their arguments,
+   and new arguments that name this chunk wait on its record. */
+static bool may_take(uint64_t addr, uint64_t size, uint64_t idx, const O2nReclaimOps *ops,
+                     uint64_t target)
+{
+    if (!chunk_available(&g_o2n_commit, addr, size, idx)) {
         return false;
     }
     Named n = {addr, addr + size, false, true, 0, 0, {0, 0, 0}};
@@ -720,14 +732,14 @@ static bool may_take(uint64_t addr, uint64_t size, uint64_t idx)
         }
         return false;
     }
-    bool pool = false;
-    if (o2n_nvn_gpu_held(addr, size, &pool) || !o2n_reclaim_ops()->plain(addr, size)) {
+    bool pool;
+    if (o2n_nvn_gpu_held(addr, size, &pool) || !ops->plain(addr, size)) {
         keep_out(idx);
         g_z.held++;
         return false;
     }
     g_z.pool_ok += pool;
-    return true;
+    return pool_eligible(addr, size, pool, target);
 }
 
 bool o2n_lzram_in_store(uint64_t addr, uint64_t size)
@@ -742,64 +754,37 @@ void o2n_lzram_forget(uint32_t rec)
     }
 }
 
-static uint64_t commit_paused(uint64_t addr, uint32_t rec, const O2nReclaimOps *ops,
-                              uint64_t target)
+static bool claim_chunk(O2nCommit *c, uint64_t addr, uint64_t size, uint64_t idx,
+                        uint32_t rec, uint64_t target)
 {
-    O2nCommit *c = &g_o2n_commit;
-    uint64_t size = 1ull << c->shift, idx = (addr - c->base) >> c->shift;
     if (!rec) {
-        return 0;
+        return false;
     }
+    uint32_t *records = __atomic_load_n(&c->zrec, __ATOMIC_ACQUIRE);
     uint32_t zero = 0;
-    if ((target && o2n_ztail_record(rec)) || !o2n_commit_mapped(c, addr) ||
-        o2n_commit_has_holes(c, addr) ||
-        !__atomic_compare_exchange_n(&c->zrec[idx], &zero, O2N_ZREC_BUSY, false,
+    if (!records || addr < c->base || ((addr - c->base) & (size - 1)) ||
+        idx >= (c->cap >> c->shift) || size > UINT64_MAX - addr ||
+        (target && o2n_ztail_record(rec)) || !chunk_available(c, addr, size, idx) ||
+        !__atomic_compare_exchange_n(&records[idx], &zero, O2N_ZREC_BUSY, false,
                                      __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
         store_free(rec, true);
-        return 0;
+        return false;
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    bool pool;
-    /* Revalidate pool policy under BUSY. The boot self-test also uses this
-       path for a non-pool chunk when only GPU cold compression is requested. */
-    if (!may_take(addr, size, idx) || o2n_nvn_gpu_held(addr, size, &pool) ||
-        ((pool || target) &&
-         !o2n_lzram_chunk_eligible(g_heap_requested, g_pools_requested && o2n_heap_alias_on(),
-                                   g_gpu_requested, pool, target)) ||
-        (target && target != o2n_nvn_gpu_cold_target(addr, size)) ||
-        ops->protect(addr, size, false)) {
-        __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
-        store_free(rec, true);
-        return 0;
-    }
-    uint32_t charged;
-    const uint8_t *b = o2n_lzstore_read(&g_store, rec, g_z.out, CAP(size) + 2, &charged);
-    if (!b || o2n_lz4_decompress(b + 2, (size_t)b[0] | (size_t)b[1] << 8, g_z.buf, size) != (long)size ||
-        memcmp(g_z.buf, (const void *)(uintptr_t)addr, size) != 0) {
-        ops->protect(addr, size, true);
-        __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
-        store_free(rec, true);
-        skip_set(idx);
-        g_z.changed++;
-        return 0;
-    }
-    /* Busy while it is unmapped: a fault meanwhile waits instead of mapping
-       a fresh chunk. A chunk without its mark is being given back by a thread
-       that clears the mark first and looks for a copy after the same fence
-       (o2n_commit_drop, o2n_commit_drop_range); a paused one may be past that
-       look and would leave a copy behind. A paused thread that maps the
-       chunk's whole block would map fresh pages under the copy. */
-    __atomic_store_n(&c->zrec[idx], O2N_ZREC_BUSY, __ATOMIC_RELEASE);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!o2n_commit_mapped(c, addr) || o2n_commit_block_held(c, idx) ||
-        ops->unmap(addr, size)) {
-        __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
-        ops->protect(addr, size, true);
-        store_free(rec, true);
-        g_z.failed_unmap++;
-        g_z.failed++;
-        return 0;
-    }
+    return true;
+}
+
+static bool copy_right(uint32_t rec, uint64_t at, uint64_t size, uint32_t *charged)
+{
+    const uint8_t *b = o2n_lzstore_read(&g_store, rec, g_z.out, CAP(size) + 2, charged);
+    return b && o2n_lz4_decompress(b + 2, (size_t)b[0] | (size_t)b[1] << 8,
+                                   g_z.buf, size) == (long)size &&
+           memcmp(g_z.buf, (const void *)(uintptr_t)at, size) == 0;
+}
+
+static uint64_t publish_chunk(O2nCommit *c, uint64_t idx, uint64_t size, uint32_t rec,
+                              uint64_t target, uint32_t charged)
+{
     if (target) {
         g_pool_tags[rec - 1] = target;
         o2n_nvn_gpu_cold_saved(target, size, charged);
@@ -810,6 +795,112 @@ static uint64_t commit_paused(uint64_t addr, uint32_t rec, const O2nReclaimOps *
     uint64_t saved = size - charged;
     g_z.saved += saved;
     return saved;
+}
+
+static void reexpose_alias(uint64_t addr, uint64_t size, const O2nReclaimOps *ops)
+{
+    uint32_t rc = o2n_heap_reshow(addr, size);
+    /* The piecewise map may leave missing or locked backing alone. */
+    if (!rc && !ops->plain(addr, size)) {
+        rc = O2N_HEAP_RC_REFUSED;
+    }
+    if (rc) {
+        g_z.failed++;
+        o2n_lzram_freeze();
+        O2N_ERR("RAM compression: re-exposing alias 0x%lx+0x%lx failed: 0x%x",
+                (unsigned long)addr, (unsigned long)size, rc);
+        o2n_gate_stop_what(O2N_STOP_MEMORY, rc, addr, 0, "ZRAM alias rollback failed");
+    }
+}
+
+static uint64_t commit_live(uint64_t addr, uint32_t rec, const O2nReclaimOps *ops,
+                            uint64_t target)
+{
+    O2nCommit *c = &g_o2n_commit;
+    uint64_t size = 1ull << c->shift, idx = (addr - c->base) >> c->shift;
+    if (!claim_chunk(c, addr, size, idx, rec, target)) {
+        return 0;
+    }
+    if (!may_take(addr, size, idx, ops, target)) {
+        goto discard;
+    }
+
+    uint32_t rc;
+    uint64_t backing = o2n_heap_take(addr, size, &rc);
+    if (!backing) {
+        /* The take can fail after unmapping all or part of G. */
+        if (!ops->plain(addr, size)) {
+            reexpose_alias(addr, size, ops);
+        }
+        if (!g_z.failed_unmap) {
+            O2N_INFO("RAM compression: taking alias 0x%lx failed: 0x%x",
+                     (unsigned long)addr, rc);
+        }
+        g_z.failed_unmap++;
+        g_z.failed++;
+        keep_out(idx);
+        goto discard;
+    }
+
+    /* G is unmapped and faults wait on BUSY. B still holds the live bytes. */
+    uint32_t charged;
+    bool pool;
+    if (!copy_right(rec, backing, size, &charged)) {
+        skip_set(idx);
+        g_z.changed++;
+    } else if (chunk_available(c, addr, size, idx) && !o2n_nvn_gpu_held(addr, size, &pool) &&
+               pool_eligible(addr, size, pool, target)) {
+        rc = o2n_commit_svc_unmap(backing, size);
+        if (!rc) {
+            return publish_chunk(c, idx, size, rec, target, charged);
+        }
+        if (!g_z.failed_unmap) {
+            O2N_INFO("RAM compression: unmapping alias backing 0x%lx failed: 0x%x",
+                     (unsigned long)backing, rc);
+        }
+        g_z.failed_unmap++;
+        g_z.failed++;
+    }
+    reexpose_alias(addr, size, ops);
+
+discard:
+    __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
+    store_free(rec, true);
+    return 0;
+}
+
+static uint64_t commit_paused(uint64_t addr, uint32_t rec, const O2nReclaimOps *ops,
+                              uint64_t target)
+{
+    O2nCommit *c = &g_o2n_commit;
+    uint64_t size = 1ull << c->shift, idx = (addr - c->base) >> c->shift;
+    if (!claim_chunk(c, addr, size, idx, rec, target)) {
+        return 0;
+    }
+    if (!may_take(addr, size, idx, ops, target) || ops->protect(addr, size, false)) {
+        goto discard;
+    }
+    uint32_t charged;
+    if (!copy_right(rec, addr, size, &charged)) {
+        skip_set(idx);
+        g_z.changed++;
+    } else if (chunk_available(c, addr, size, idx)) {
+        if (!ops->unmap(addr, size)) {
+            return publish_chunk(c, idx, size, rec, target, charged);
+        }
+        g_z.failed_unmap++;
+        g_z.failed++;
+    }
+    /* protect reports a failed rollback and requests a fatal stop. */
+    if (ops->protect(addr, size, true)) {
+        g_z.failed++;
+        o2n_lzram_freeze();
+    }
+
+discard:
+    __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
+    store_free(rec, true);
+    return 0;
 }
 
 void o2n_lzram_log_recent(uint64_t now)
@@ -941,8 +1032,9 @@ bool o2n_lzram_start(void)
     }
     g_store.pages = calloc(g_store.npages / 64, sizeof(uint64_t));
     g_z.buf = malloc(size);
-    /* the decode buffer of the page-by-page restore (no aliases) */
-    g_z.ibuf = malloc(size);
+    /* Alias restores decode directly into hidden backing. */
+    const bool direct = !o2n_heap_alias_on();
+    g_z.ibuf = direct ? malloc(size) : NULL;
     g_z.out = malloc(size + 16);
     g_z.tab = malloc(LZ4_sizeofState());
     if (g_heap_requested) {
@@ -952,7 +1044,7 @@ bool o2n_lzram_start(void)
         g_pool_tags = calloc(g_store.npages, sizeof(*g_pool_tags));
     }
     if (!zrec || !g_z.skip || !g_z.was || !g_z.refault_skip || !g_z.hot || !g_store.pages || !g_z.buf ||
-        !g_z.ibuf || !g_z.out || !g_z.tab || (g_heap_requested && !g_z.sample) ||
+        (direct && !g_z.ibuf) || !g_z.out || !g_z.tab || (g_heap_requested && !g_z.sample) ||
         (g_gpu_requested && !g_pool_tags)) {
         free(zrec);
         free(g_z.skip);
@@ -1011,7 +1103,8 @@ bool o2n_lzram_start(void)
     O2N_INFO("RAM compression: on; store 0x%lx+0x%lx, %lu KiB of bookkeeping", (unsigned long)base,
              (unsigned long)g_store_bytes,
              (unsigned long)((chunks * (4 + (g_z.sample ? 4 : 0) + (g_z.heat ? 3 : 0)) +
-                              words * 32 + g_store.npages / 8 + 3 * size + 16 + LZ4_sizeofState() +
+                              words * 32 + g_store.npages / 8 + (direct ? 3 : 2) * size +
+                              16 + LZ4_sizeofState() +
                               extra + sizeof(g_store.tails) +
                               (g_pool_tags ? g_store.npages * sizeof(*g_pool_tags) : 0)) >> 10));
     return true;
@@ -1019,7 +1112,9 @@ bool o2n_lzram_start(void)
 
 uint64_t o2n_lzram_publish(uint64_t addr, uint32_t rec, uint64_t target)
 {
-    return commit_paused(addr, rec, o2n_reclaim_ops(), target);
+    const O2nReclaimOps *ops = o2n_reclaim_ops();
+    return o2n_heap_alias_on() ? commit_live(addr, rec, ops, target)
+                              : commit_paused(addr, rec, ops, target);
 }
 
 /* One bounded supervisor slice. The process system resource is page-table
@@ -1145,8 +1240,8 @@ static uint64_t heap_scan(uint64_t left, bool urgent, bool early, bool runway, b
             continue;
         }
         if (!target) {
-            /* An unchanged sample is only a coldness hint. The paused
-               byte comparison is mandatory even on a hash match. */
+            /* An unchanged sample is only a coldness hint. The final byte
+               comparison is mandatory even on a hash match. */
             uint32_t hash = (uint32_t)o2n_gb_hash(g_z.buf, size) | 1u;
             if (g_z.sample[idx] != hash) {
                 g_z.sample[idx] = hash;
@@ -1223,7 +1318,6 @@ void o2n_lzram_self_test(void)
         O2N_INFO("RAM compression self-test: skipped (limit 0x%lx)", (unsigned long)c->limit);
         return;
     }
-    const O2nReclaimOps *ops = o2n_reclaim_ops();
     o2n_summary_write("Stopped in the RAM compression self-test at boot (a read of a compressed "
                       "chunk did not resume). See last.log.");
     O2N_INFO("RAM compression self-test: on 0x%lx (if the log ends here, the exception entry "
@@ -1240,17 +1334,24 @@ void o2n_lzram_self_test(void)
         for (uint64_t i = 0; i < n; i++) {
             w[i] = pattern(i);
         }
-        saved = commit_paused(base, o2n_lzram_prepare(base), ops, 0);
+        saved = o2n_lzram_publish(base, o2n_lzram_prepare(base), 0);
+        if (__atomic_load_n(&g_frozen, __ATOMIC_ACQUIRE)) {
+            goto cleanup;
+        }
         svcQueryMemory(&mi, &pi, base);
         for (uint64_t i = 0; i < n; i++) {
             bad += w[i] != pattern(i); /* the first read faults */
         }
         uint32_t rec = o2n_lzram_prepare(base);
         w[7] = 1; /* after the copy: the check must see it */
-        again = commit_paused(base, rec, ops, 0);
+        again = o2n_lzram_publish(base, rec, 0);
+        if (__atomic_load_n(&g_frozen, __ATOMIC_ACQUIRE)) {
+            goto cleanup;
+        }
         w[8] = 2; /* still mapped and writable */
-        last = commit_paused(base, o2n_lzram_prepare(base), ops, 0);
+        last = o2n_lzram_publish(base, o2n_lzram_prepare(base), 0);
     }
+cleanup:
     __atomic_store_n(&c->limit, 0, __ATOMIC_RELEASE);
     o2n_commit_release(c, o2n_heap_unmap);
     o2n_lzstore_sweep(&g_store, UINT32_MAX);

@@ -1081,9 +1081,9 @@ def main():
                     help="largest video size, at most 1280x720 (the default)")
     ap.add_argument("--crf", type=int, default=30, help="libvpx-vp9 quality (default 30)")
     ap.add_argument("--speed", type=int, default=2, help="libvpx -cpu-used (default 2)")
-    ap.add_argument("--fps", type=int, default=0,
-                    help="highest frame rate: faster movies are re-encoded too, with this "
-                         "many frames a second (default: kept)")
+    ap.add_argument("--fps", type=int,
+                    help="highest frame rate (WebM overlays: 1..30, default 30; "
+                         "standalone H.264: default keeps the source rate)")
     ap.add_argument("--max-rate", type=float, default=None,
                     help="video bitrate cap in Mbit/s (constrained quality); 0: none; default: "
                          "4 for 1280x720 at 30 fps, scaled with the new video's pixels and its "
@@ -1113,7 +1113,12 @@ def main():
     if a.max_rate is not None and not 0 <= a.max_rate <= 100:
         ap.error("--max-rate takes 0..100 (Mbit/s)")
     if a.h264 or os.path.isfile(a.romfs):
+        a.fps = a.fps or 0
         return transcode_h264(a)
+    if a.fps is None:
+        a.fps = 30
+    if not 1 <= a.fps <= 30:
+        ap.error("--fps takes 1..30 for WebM overlays")
     if not a.check and not a.list:
         print("o2n_movies: encoder libvpx-vp9 (WebM overlay)")
     for sub in ("src", "enc", "verified"):

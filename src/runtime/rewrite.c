@@ -444,10 +444,8 @@ static void restore_scratch(Asm *a, const unsigned *regs, int count, int frame)
     }
 }
 
-/* ADD and EOR of 32 and 64 bits keep the new value only: the old one is got
- * back from it, so two scratch registers do. SWP needs no new value, and SET
- * and CLR load the old one straight into Rt when the loop does not need what
- * is there. */
+/* SWP needs no scratch for the new value. Keep the old value separate when
+ * Rt aliases an operand, or when Rt is ZR and the result is discarded. */
 static bool emit_lse_amo(Asm *a, uint32_t i, uint64_t ret)
 {
     unsigned sz = i >> 30, acq = (i >> 23) & 1, rel = (i >> 22) & 1;
@@ -661,15 +659,13 @@ static bool emit_cas(Asm *a, uint32_t i, uint64_t ret, uint64_t spin)
     bool sf = sz == 3;
     bool narrow = sz < 2;
 
-    unsigned r[8];
-    int count = 2 + (rn == REG_SP) + (narrow ? 1 : 0);
+    unsigned r[3];
+    int count = 2 + (rn == REG_SP);
     if (pick_scratch(r, count, (1u << rs) | (1u << rt) | (1u << rn)) != 0) {
         return false;
     }
     unsigned t_old = r[0], t_st = r[1];
-    int k = 2;
-    unsigned t_addr = rn == REG_SP ? r[k++] : rn;
-    unsigned t_cmp = narrow ? r[k++] : rs;
+    unsigned t_addr = rn == REG_SP ? r[2] : rn;
     const int frame = (count + 1) / 2 * 16;
 
     if (is_cas_load(i)) {
@@ -683,13 +679,14 @@ static bool emit_cas(Asm *a, uint32_t i, uint64_t ret, uint64_t spin)
     if (rn == REG_SP) {
         put(a, e_add_imm(t_addr, REG_SP, (unsigned)frame));
     }
-    if (narrow) {
-        put(a, e_ext(false, sz, t_cmp, rs));
-    }
     uint64_t loop = pc(a);
     /* Retain the existing conservative acquire semantics for Rs == ZR. */
     put(a, e_ldxr(sz, acq, t_old, t_addr));
-    put(a, e_alu(OP_EOR, sf, t_st, t_old, t_cmp));
+    put(a, e_alu(OP_EOR, sf, t_st, t_old, rs));
+    if (narrow) {
+        /* Only the low byte or halfword participates in CASB/CASH. */
+        put(a, e_ext(false, sz, t_st, t_st));
+    }
     size_t fail = put_cb(a, true, sf, t_st);
     put(a, e_stxr(sz, rel, t_st, rt, t_addr));
     put_cbnz_w(a, t_st, loop);
@@ -715,14 +712,12 @@ static bool emit_cas(Asm *a, uint32_t i, uint64_t ret, uint64_t spin)
     put(a, e_stur(REG_ZR, SPIN_TRIES_AT(0)));
     ok = put_b(a, done) && ok;
     put_here(a, again);
-    put(a, E_MRS_NZCV(t_st)); /* the counter compares */
     put(a, e_stp_pre(30, t_addr, -SPIN_CALL));
     put(a, e_str_off(t_old, 16));
     ok = put_bl(a, spin) && ok;
     put(a, e_ldr_post(30, SPIN_CALL));
-    put(a, E_MSR_NZCV(t_st));
-    /* The stub's end once more: o2n_spin_waits takes the first B after the
-       call for the way back to the game. */
+    /* The flagless failure tail must match o2n_spin_waits: pop LR, return
+       the old value, restore the scratch registers and branch to the game. */
     if (rs != REG_ZR) {
         put(a, e_mov(sf, rs, t_old));
     }

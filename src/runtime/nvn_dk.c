@@ -125,11 +125,12 @@ static inline bool compute_descriptor_set_ok(const uint64_t pool[2], GpuRangeChe
 static inline bool compute_tic_ok(uint64_t handle, bool image, uint64_t dummy, uint64_t addr,
                                   bool mapped)
 {
+    (void)handle;
     if (!gpu_replay_span_ok(addr, 1)) {
         return false;
     }
     if (dummy && addr == dummy) {
-        return !image && !(handle & 0xfffffu);
+        return !o2n_nvn_dummy_store(image, dummy, addr);
     }
     return mapped;
 }
@@ -1255,7 +1256,7 @@ Result __wrap_nvGpuChannelAppendEntry(NvGpuChannel *c, iova_t start, size_t num_
 static uint32_t g_channel_entries; /* the last channel's */
 static uint32_t g_game_channel_entries = CHANNEL_ENTRIES;
 static void *g_game_channel_tls;
-static uint32_t g_queue_memory_times = 8;
+static uint32_t g_queue_memory_times;
 static bool g_ring_spill = true;
 
 void o2n_nvn_set_channel_entries(uint32_t n)
@@ -1265,6 +1266,24 @@ void o2n_nvn_set_channel_entries(uint32_t n)
 
 void o2n_nvn_set_queue_memory(uint32_t times)
 {
+    /* The legacy config loader also supplies 8 when the key is absent.
+       Only retain that multiplier when the game's profile requests it. */
+    if (times == 8) {
+        char path[O2N_PATH_MAX], line[512], key[64], value[16];
+        times = 0;
+        int n = snprintf(path, sizeof(path), "%s/%s", o2n_nvn_game_dir(), O2N_GAME_INFO_NAME);
+        FILE *f = n >= 0 && (size_t)n < sizeof(path) ? fopen(path, "r") : NULL;
+        if (f) {
+            while (fgets(line, sizeof(line), f)) {
+                if (sscanf(line, " %63[^= \t] = %15s", key, value) == 2 &&
+                    !strcmp(key, "gpu_queue_memory") && !strcmp(value, "x8")) {
+                    times = 8;
+                    break;
+                }
+            }
+            fclose(f);
+        }
+    }
     g_queue_memory_times = times;
 }
 
@@ -7352,7 +7371,7 @@ static O2nNvnRangeBounds range_resident(void *ctx, uint64_t off, bool padding)
 }
 
 static O2nNvnPremapBudget g_premap_budget;
-static uint32_t g_premap_live, g_premap_time_at = UINT32_MAX, g_premap_attempts_at = UINT32_MAX;
+static uint32_t g_premap_live;
 static uint32_t g_premap_slots[O2N_NVN_PREMAP_COUNT];
 static uint32_t g_premap_pressure_skips;
 static uint64_t g_premap_made, g_premap_hits, g_premap_dropped;
@@ -7382,37 +7401,10 @@ static void premap_count(O2nPremapStat stat)
 
 bool o2n_nvn_premap_offer(uint32_t flags, uint64_t base, uint64_t size)
 {
-    if (!O2N_NVN_SPECULATIVE_PREMAP) {
-        return false;
-    }
-    if (flags != O2N_NVN_PREMAP_FLAGS) {
-        premap_count(O2N_PM_FLAGS);
-        return false;
-    }
-    premap_count(o2n_nvn_premap_bucket(size));
-    if (!o2n_nvn_premap_candidate(flags, base, size, O2N_NVN_PREMAP_CAP)) {
-        premap_count(size > O2N_NVN_PREMAP_CAP ? O2N_PM_SIZE : O2N_PM_INVALID);
-        return false;
-    }
-    if ((o2n_nvn_may_drop(base) || o2n_nvn_may_drop(base + size - 1)) &&
-        o2n_nvn_uncommitted(base, size)) {
-        premap_count(O2N_PM_LAZY);
-        return false;
-    }
-    uint32_t frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
-    if (pool_premap_pressure()) {
-        __atomic_add_fetch(&g_premap_pressure_skips, 1, __ATOMIC_RELAXED);
-        return false;
-    }
-    if (__atomic_load_n(&g_premap_time_at, __ATOMIC_RELAXED) == frame) {
-        premap_count(O2N_PM_TIME);
-        return false;
-    }
-    if (__atomic_load_n(&g_premap_attempts_at, __ATOMIC_RELAXED) == frame) {
-        premap_count(O2N_PM_ATTEMPTS);
-        return false;
-    }
-    return true;
+    (void)flags;
+    (void)base;
+    (void)size;
+    return false;
 }
 
 static DkMemBlock pool_premap_remove(NvnPoolHost *h)
@@ -7545,11 +7537,6 @@ static void pool_premap(uint32_t slot)
         o2n_nvn_unpin(&g_nvn_pins, pin);
     }
     g_premap_budget.ns += armTicksToNs(armGetSystemTick() - start);
-    if (g_premap_budget.ns >= O2N_NVN_PREMAP_NS) {
-        __atomic_store_n(&g_premap_time_at, frame, __ATOMIC_RELAXED);
-    } else if (g_premap_budget.attempts >= O2N_NVN_PREMAP_COUNT) {
-        __atomic_store_n(&g_premap_attempts_at, frame, __ATOMIC_RELAXED);
-    }
 }
 
 static CoalesceSkip range_coalesce(NvnPoolHost *h, O2nNvnRangeBounds need,
@@ -9450,6 +9437,19 @@ static void pending_prepend(PendingImage *p)
 
 static O2nRtBudget g_heal_budget;
 static bool g_missing_rt[NVN_MAX_QUEUES], g_refresh_queue[NVN_MAX_QUEUES];
+
+/* Stale descriptors and healed images both advance the descriptor epoch.
+   Healing additionally needs image cache writeback/invalidation. Cold
+   restores use the same per-queue barrier flag. */
+static void descriptors_refresh(bool image)
+{
+    g_desc_gen++;
+    if (image) {
+        for (unsigned i = 0; i < NVN_MAX_QUEUES; i++) {
+            g_refresh_queue[i] = true;
+        }
+    }
+}
 static uint32_t g_rt_retry_frame[NVN_MAX_QUEUES], g_rt_retry_version[NVN_MAX_QUEUES];
 
 #include "nvn_cold.inc"
@@ -10386,7 +10386,9 @@ static uint32_t pool_block(uint32_t slot, bool destroy, PoolAddressFailure *addr
         }
         pool_premap_discard(h);
         o2n_nvn_gpu_span_drop(slot); /* before its blocks go: their GPU ranges can be reused */
-        g_desc_gen += o2n_nvn_stale_descs(slot);
+        if (o2n_nvn_stale_descs(slot)) {
+            descriptors_refresh(false);
+        }
         (void)o2n_tex_keep_drop(&g_tex_keep, tex_kept_in_pool, &slot);
         for (NvnTexHost *t = g_disp_textures, *next; t; t = next) {
             next = t->disp_next;
@@ -11584,9 +11586,12 @@ static void image_live(NvnTexHost *t)
 static void heal_barrier(NvnQueueHost *q)
 {
     unsigned i = (unsigned)(q - g_nvn.queues);
-    if (g_refresh_queue[i]) {
-        replay_barrier(q->cb, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    if (g_refresh_queue[i] || q->desc_gen != g_desc_gen) {
+        bool image = g_refresh_queue[i];
+        replay_barrier(q->cb, image ? DkBarrier_Full : DkBarrier_None,
+                       DkInvalidateFlags_Descriptors | (image ? DkInvalidateFlags_Image : 0));
         g_refresh_queue[i] = false;
+        q->desc_gen = g_desc_gen;
     }
 }
 
@@ -11633,9 +11638,7 @@ static void heal_image(NvnQueueHost *q, uint32_t slot, bool bind, uint64_t avail
             unsigned count = pending_remove(link, true);
             g_heal_stats.refreshed += count;
             if (count) {
-                for (unsigned i = 0; i < NVN_MAX_QUEUES; i++) {
-                    g_refresh_queue[i] = true;
-                }
+                descriptors_refresh(true);
                 if (q) {
                     heal_barrier(q);
                 }
@@ -11666,9 +11669,7 @@ static void heal_image(NvnQueueHost *q, uint32_t slot, bool bind, uint64_t avail
     unsigned count = pending_remove(pending_image(slot), true);
     g_heal_stats.healed++;
     g_heal_stats.refreshed += count;
-    for (unsigned i = 0; i < NVN_MAX_QUEUES; i++) {
-        g_refresh_queue[i] = true;
-    }
+    descriptors_refresh(true);
     if (q) {
         heal_barrier(q);
     }
@@ -12247,6 +12248,12 @@ static bool ring_beyond(NvnQueueHost *q, QueueRing *r, uint32_t s)
 
 static void event_stall_log(uint32_t qi, uint32_t seq);
 
+static bool replay_diagnostics(void)
+{
+    return g_o2n_gfx.diagnostics || g_o2n_gfx.draw_timing ||
+           o2n_log_get_level() >= O2N_LOG_DEBUG;
+}
+
 static void ring_take(NvnQueueHost *q, QueueRing *r)
 {
     if (!q || !q->cb || !r || !r->ring || r->nslices > RING_SLICES ||
@@ -12268,14 +12275,12 @@ static void ring_take(NvnQueueHost *q, QueueRing *r)
             g_prog_skipped++;
         } else {
             uint64_t t0 = armGetSystemTick();
-            if (!g_ring_spill) {
-                /* Wait for a submitted list; never overwrite a live slice. */
-                while (!slice_wait(r, s, RING_SPILL_AFTER_MS * 1000000ll)) {
-                    if (q->in_error) {
-                        diagAbortWithResult(k_fail);
-                    }
+            if (ring_beyond(q, r, s)) {
+                if (!g_ring_spill) {
+                    O2N_ERR("NVN: queue %u ran out of replay command memory with spill disabled",
+                            (unsigned)(q - g_nvn.queues) + 1);
+                    diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_OutOfMemory));
                 }
-            } else if (ring_beyond(q, r, s)) {
                 g_ringwait_ticks += armGetSystemTick() - t0;
                 if (!r->spill_logged) {
                     r->spill_logged = true;
@@ -12689,7 +12694,7 @@ static void fault_sync(NvnQueueHost *q, uint32_t slot, uint32_t kind, uint32_t r
             s->cons_result = result;
         }
         event = (FaultSync){s->producer, site, slot, lifetime, s->gen, result};
-        if (!repeated) {
+        if (!repeated && replay_diagnostics()) {
             g_fault_sync_history[g_fault_sync_head++ % FAULT_SYNC_HISTORY] = event;
         }
     }
@@ -12711,7 +12716,9 @@ static void fault_bake_fences(QueueRing *r)
                 s->fence = host->fence;
                 s->fence_ready = true;
                 g_op_fence_baked++;
-                g_op_fence_by_q[qi].baked++;
+                if (g_o2n_gfx.diagnostics || g_o2n_gfx.draw_timing) {
+                    g_op_fence_by_q[qi].baked++;
+                }
             }
         }
     }
@@ -13689,7 +13696,7 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags, uint32_t request)
         r->prog_cpu = dkMemBlockGetCpuAddr(r->prog);
         r->prog_gpu = dkMemBlockGetGpuAddr(r->prog);
         memset((void *)r->prog_cpu, 0, PROG_N * sizeof(ProgSlot));
-        r->fault_on = slot <= FR_QUEUES && o2n_log_get_level() >= O2N_LOG_INFO;
+        r->fault_on = slot <= FR_QUEUES && replay_diagnostics();
         if (r->fault_on) {
             static const uint8_t offsets[] = {0, 4, 6, 7, 8}; /* units of 512 KiB */
             r->fault_capacity = (offsets[slot] - offsets[slot - 1]) * (FAULT_MIB / 2);
@@ -15689,7 +15696,7 @@ static NvnShader *prog_stage_shader(uint32_t slot, uint32_t st)
    not taken up again (StageKept.on), so it may change before any draw.
    Between two records it may change too: a bind does the same alone and in a
    run. Service thread. */
-static uint32_t g_replay_keep_mode, g_keep_on = 1;
+static uint32_t g_replay_keep_mode = O2N_REPLAY_KEEP_ON, g_keep_on = 1;
 
 static void replay_keep_set(bool on)
 {
@@ -18184,8 +18191,8 @@ static bool bad_descriptor(const NvnReplayState *rs, uint32_t ns, uint32_t slot,
     }
     uint64_t failed = __atomic_load_n(&g_nvn_failed_size, __ATOMIC_ACQUIRE);
     if (o2n_nvn_image_address(addr, 0, 1) &&
-        !o2n_nvn_bad_binding(handle, image, dummy, tic, o2n_nvn_tic_limit(failed),
-                             o2n_nvn_gpu_given)) {
+        !o2n_nvn_replay_bad_tic(image, dummy, tic, o2n_nvn_tic_limit(failed),
+                                o2n_nvn_gpu_given)) {
         return false;
     }
     static uint32_t skipped;
@@ -18466,7 +18473,7 @@ static bool draw_ready(NvnQueueHost *q, uint32_t prim)
     q->gfx_img_open = q->rs.gfx_image_stages != 0;
     q->draws++;
     pool4_work(q);
-    if (g_nvn_raw_bind && g_presents_seen < 2400) {
+    if (g_o2n_gfx.diagnostics && g_nvn_raw_bind && g_presents_seen < 2400) {
         ui_samples(rs);
     }
     if (g_black_capture) {
@@ -20038,7 +20045,7 @@ static void cap_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint3
 #define RX_FIRST 2u /* the game registered its first image (the capture after it) */
 #define RX_DD 4u    /* the draw dump reads every record (dd_record, dd_gate) */
 #define RX_DD_VB 8u /* the draw dump is armed: it keeps the vertex buffer bindings */
-#define RX_FR 16u   /* the log takes info lines: the flight recorder keeps records */
+#define RX_FR 16u   /* explicit diagnostics: the flight recorder keeps records */
 static struct {
     uint32_t bits;
     uint8_t pad[60];
@@ -20562,6 +20569,9 @@ static void dd_present_step(uint64_t n);
 /* At every game present n: arms, starts and ends the dump. */
 static void dd_present(uint64_t n)
 {
+    if (g_dd.state == 3) {
+        return;
+    }
     g_dd.t0 = armGetSystemTick();
     dd_present_step(n);
     dd_rx_update();
@@ -27919,6 +27929,92 @@ static __attribute__((noinline)) void target_checks(NvnQueueHost *q, uint32_t op
     }
 }
 
+static inline void replay_vertex(NvnQueueHost *q, uint32_t op, const void *pl, uint32_t size)
+{
+    NvnReplayState *rs = &q->rs;
+    DkCmdBuf cb = q->cb;
+    switch (op) {
+    case OP_VBUF: {
+        const RecBuffer *r = pl;
+        if (r->slot < 16) {
+            uint32_t bit = 1u << r->slot;
+            DkBufExtents e = {r->addr, (uint32_t)r->size};
+            DkBufExtents *shadow = &rs->diag_vb[r->slot];
+            if (g_o2n_gfx.diagnostics) {
+                note_uncached_buf(e.addr, 1, "vertex");
+            }
+            if (rs->unshown) {
+                *shadow = e;
+                o2n_held_vbuf(&rs->held, r->slot, e.addr, e.size);
+                g_held_recs++;
+                break;
+            }
+            if (g_bind_cache || g_keep_on) {
+                if ((rs->vbo_dirty & bit) &&
+                    o2n_bind_same(e.addr, e.size, shadow->addr, shadow->size)) {
+                    g_vb_repeats++;
+                    break;
+                }
+                const DkBufExtents *sent = &rs->vbo_sent[r->slot];
+                if (o2n_vbuf_bind_needed(rs->vbo_valid, bit, e.addr, e.size, sent->addr, sent->size)) {
+                    rs->vbo_dirty |= bit;
+                } else {
+                    rs->vbo_dirty &= ~bit;
+                    g_vb_repeats++;
+                }
+            } else {
+                dkCmdBufBindVtxBuffers(cb, r->slot, &e, 1);
+                rs->vbo_valid &= ~bit;
+                rs->vbo_dirty &= ~bit;
+            }
+            *shadow = e;
+            vtx_buffer_note(rs, r->slot, r->addr);
+        }
+        break;
+    }
+    case OP_VATTRIB: {
+        const RecWords *r = pl;
+        rs->diag_nattr = r->n < DK_MAX_VERTEX_ATTRIBS ? r->n : DK_MAX_VERTEX_ATTRIBS;
+        memcpy(rs->diag_attr, r->words, rs->diag_nattr * sizeof(uint32_t));
+        if (rs->unshown) {
+            o2n_held_vattrib(&rs->held, vstate_words(r), r->n);
+            g_held_recs++;
+            break;
+        }
+        vattrib_bind(rs, cb, vstate_words(r), r->n, r->id ? r->id : NVN_VSTATE_NO_ID);
+        break;
+    }
+    case OP_VSTREAM: {
+        if (size < 8) {
+            break;
+        }
+        const RecWords *r = pl;
+        uint32_t n = r->n > 16 ? 16 : r->n;
+        if (n > (size - 8) / sizeof(DkVtxBufferState)) {
+            break;
+        }
+        rs->diag_nstream = n;
+        memset(rs->diag_stream, 0, sizeof(rs->diag_stream));
+        memcpy(rs->diag_stream, r->words, n * sizeof(DkVtxBufferState));
+        const uint32_t *w = vstate_words(r);
+        /* As for the attributes: deko3d writes all 16 buffer slots. */
+        if (n == rs->vstream_nsent && !memcmp(w, rs->vstream_sent, n * 8)) {
+            rs->vstream_id = r->id ? r->id : rs->vstream_id;
+            g_vs_repeats++;
+            break;
+        }
+        memcpy(rs->vstream_sent, w, n * 8);
+        rs->vstream_nsent = (uint8_t)n;
+        rs->vstream_id = r->id ? r->id : NVN_VSTATE_NO_ID;
+        g_vs_sent++;
+        dkCmdBufBindVtxBufferState(cb, (const DkVtxBufferState *)w, n);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 static inline void replay_buffer(NvnReplayState *rs, QueueRing *ring, uint32_t op, const void *pl)
 {
     const RecBuffer *r = pl;
@@ -29157,82 +29253,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         break;
     }
-    case OP_VBUF: {
-        const RecBuffer *r = pl;
-        if (r->slot < 16) {
-            uint32_t bit = 1u << r->slot;
-            DkBufExtents e = {r->addr, (uint32_t)r->size};
-            DkBufExtents *shadow = &rs->diag_vb[r->slot];
-            if (g_o2n_gfx.diagnostics) {
-                note_uncached_buf(e.addr, 1, "vertex");
-            }
-            if (rs->unshown) {
-                *shadow = e;
-                o2n_held_vbuf(&rs->held, r->slot, e.addr, e.size);
-                g_held_recs++;
-                break;
-            }
-            if (g_bind_cache) {
-                if ((rs->vbo_dirty & bit) &&
-                    o2n_bind_same(e.addr, e.size, shadow->addr, shadow->size)) {
-                    g_vb_repeats++;
-                    break;
-                }
-                const DkBufExtents *sent = &rs->vbo_sent[r->slot];
-                if (o2n_vbuf_bind_needed(rs->vbo_valid, bit, e.addr, e.size, sent->addr, sent->size)) {
-                    rs->vbo_dirty |= bit;
-                } else {
-                    rs->vbo_dirty &= ~bit;
-                    g_vb_repeats++;
-                }
-            } else {
-                dkCmdBufBindVtxBuffers(cb, r->slot, &e, 1);
-                rs->vbo_valid &= ~bit;
-                rs->vbo_dirty &= ~bit;
-            }
-            *shadow = e;
-            vtx_buffer_note(rs, r->slot, r->addr);
-        }
+    case OP_VBUF:
+    case OP_VATTRIB:
+    case OP_VSTREAM:
+        replay_vertex(q, op, pl, size);
         break;
-    }
-    case OP_VATTRIB: {
-        const RecWords *r = pl;
-        rs->diag_nattr = r->n < DK_MAX_VERTEX_ATTRIBS ? r->n : DK_MAX_VERTEX_ATTRIBS;
-        memcpy(rs->diag_attr, r->words, rs->diag_nattr * sizeof(uint32_t));
-        if (rs->unshown) {
-            o2n_held_vattrib(&rs->held, vstate_words(r), r->n);
-            g_held_recs++;
-            break;
-        }
-        vattrib_bind(rs, cb, vstate_words(r), r->n, r->id ? r->id : NVN_VSTATE_NO_ID);
-        break;
-    }
-    case OP_VSTREAM: {
-        if (size < 8) {
-            break;
-        }
-        const RecWords *r = pl;
-        uint32_t n = r->n > 16 ? 16 : r->n;
-        if (n > (size - 8) / sizeof(DkVtxBufferState)) {
-            break;
-        }
-        rs->diag_nstream = n;
-        memset(rs->diag_stream, 0, sizeof(rs->diag_stream));
-        memcpy(rs->diag_stream, r->words, n * sizeof(DkVtxBufferState));
-        const uint32_t *w = vstate_words(r);
-        /* As for the attributes: deko3d writes all 16 buffer slots. */
-        if (n == rs->vstream_nsent && !memcmp(w, rs->vstream_sent, n * 8)) {
-            rs->vstream_id = r->id ? r->id : rs->vstream_id;
-            g_vs_repeats++;
-            break;
-        }
-        memcpy(rs->vstream_sent, w, n * 8);
-        rs->vstream_nsent = (uint8_t)n;
-        rs->vstream_id = r->id ? r->id : NVN_VSTATE_NO_ID;
-        g_vs_sent++;
-        dkCmdBufBindVtxBufferState(cb, (const DkVtxBufferState *)w, n);
-        break;
-    }
     case OP_BLEND: {
         const RecWords *r = pl;
         if (!(r->words[0] & 7)) {
@@ -29834,8 +29859,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             if (!o2n_nvn_replay_wait_needed(baked, passed, same_queue, ordered)) {
                 g_op_wait_passed += passed;
                 g_op_wait_ordered += !passed;
-                g_op_wait_pairs[producer][qi + 1].passed += passed;
-                g_op_wait_pairs[producer][qi + 1].ordered += !passed;
+                if (g_o2n_gfx.diagnostics || g_o2n_gfx.draw_timing) {
+                    g_op_wait_pairs[producer][qi + 1].passed += passed;
+                    g_op_wait_pairs[producer][qi + 1].ordered += !passed;
+                }
                 break;
             }
             /* A FIFO consumer already gated by an equal or later signal
@@ -29847,14 +29874,19 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                 want = (O2nFenceAcquire){(uintptr_t)sem, signal->serial, from->epoch, value};
                 if (o2n_fence_acquired(&ring->acquired[producer - 1], want)) {
                     g_op_wait_acquired++;
-                    g_op_wait_pairs[producer][qi + 1].acquired++;
+                    if (g_o2n_gfx.diagnostics || g_o2n_gfx.draw_timing) {
+                        g_op_wait_pairs[producer][qi + 1].acquired++;
+                    }
                     break;
                 }
             }
             fault_mark(q, trace, O2N_NVN_FAULT_FRONT);
             copy_event(q, COPY_WAIT);
-            g_op_wait_pairs[producer][qi + 1].emitted++;
-            replay_wait_fence(q, fence, o2n_dt_wait_pair(producer, qi + 1));
+            if (g_o2n_gfx.diagnostics || g_o2n_gfx.draw_timing) {
+                g_op_wait_pairs[producer][qi + 1].emitted++;
+            }
+            replay_wait_fence(q, fence, g_ds_submit_q == q ?
+                              o2n_dt_wait_pair(producer, qi + 1) : O2N_DT_NONE);
             if (want.semaphore) {
                 ring->acquired[producer - 1] = want;
                 ring->acquired_list[producer - 1] = ring->seq;
@@ -30582,7 +30614,9 @@ static inline void replay_defer(void *ctx, uint32_t op, const void *pl, uint32_t
         g_split[qi].t0 = armGetSystemTick();
         g_split[qi].n++;
         g_op_fence_early++;
-        g_op_fence_by_q[qi].early++;
+        if (g_o2n_gfx.diagnostics || g_o2n_gfx.draw_timing) {
+            g_op_fence_by_q[qi].early++;
+        }
     }
     bool rt = op == OP_RENDER_TARGETS;
     if (!rt && !w->pending.record) {
@@ -30748,9 +30782,24 @@ static inline void replay_stretch(void *ctx, const uint8_t *at)
     }
 }
 
-/* Only batch buffer binds when the ordinary record prologue has no work.
-   Stop before the next service poll and let replay_defer handle all other
-   records, including any that can trigger a split or update a fault trace. */
+/* State bindings share the same handlers as ordinary replay. A run stops
+   before a service poll, pending RT bind, or any record needing the full
+   prologue. Validate variable-length records before entering the batch. */
+static inline bool replay_run_op(uint32_t op)
+{
+    return op == OP_UBO || op == OP_SSBO || op == OP_VBUF ||
+           op == OP_VATTRIB || op == OP_VSTREAM;
+}
+
+static inline bool replay_run_size(uint32_t op, const void *pl, uint32_t size)
+{
+    if (op == OP_VATTRIB || op == OP_VSTREAM) {
+        return size >= sizeof(RecWords) &&
+               o2n_replay_words_fit(size, ((const RecWords *)pl)->n, op == OP_VSTREAM ? 8 : 4);
+    }
+    return size == sizeof(RecBuffer);
+}
+
 static inline O2nNvnAt replay_run(void *ctx, const uint8_t *p, const uint8_t *end,
                                    const O2nNvnPiece *next, const O2nNvnPiece *last,
                                    uint32_t *records)
@@ -30760,10 +30809,10 @@ static inline O2nNvnAt replay_run(void *ctx, const uint8_t *p, const uint8_t *en
     NvnReplayState *rs = &q->rs;
     QueueRing *ring = &g_rings[q->index];
     const uint32_t op = *(const uint32_t *)(const void *)p;
-    if ((op != OP_UBO && op != OP_SSBO) || !g_keep_on || g_replay_rare_off ||
+    if (!replay_run_op(op) || !g_keep_on || g_replay_rare_off ||
         walk->timed || walk->pending.record || q->in_error || rs->rare || rs->unshown ||
         rs->fold_live || rs->gs_off || rs->disp_scissors || rs->rt_bind_pending ||
-        q->big_return || q->ce_run || g_cs.armed || g_pending_n || g_black_snapshots ||
+        q->big_return || q->ce_run || g_cs.armed || g_pending_n || g_black_snapshots || g_gsf_n ||
         ring->fault_on || ring->fault_fence_groups || ring->blits.count ||
         ring->coverage.valid || ring->game_barrier.order || ring->game_barrier.inv ||
         ring->ntouched >= ring->nslices / 2 ||
@@ -30774,28 +30823,33 @@ static inline O2nNvnAt replay_run(void *ctx, const uint8_t *p, const uint8_t *en
     if (rx & ~RX_FR) {
         return (O2nNvnAt){p, next};
     }
-    while ((q->records & 31) != 31) {
+    while ((q->records & 31) != 31 && ring->ntouched < ring->nslices / 2) {
         if (p == end && next != last) {
             if (rx & RX_FR) {
                 fr_stretch(q, next->src);
             }
             end = next++->end;
         }
-        if ((size_t)(end - p) < sizeof(RecBuffer) + 8) {
+        if ((size_t)(end - p) < 8) {
             break;
         }
         const uint32_t *h = (const uint32_t *)(const void *)p;
-        if ((h[0] != OP_UBO && h[0] != OP_SSBO) || h[1] != sizeof(RecBuffer) + 8) {
+        if (!replay_run_op(h[0]) || h[1] < 8 || (h[1] & 7) ||
+            h[1] > (size_t)(end - p) || !replay_run_size(h[0], h + 2, h[1] - 8)) {
             break;
         }
         q->records++;
         g_rec_op = h[0];
         g_rec_index = q->records;
         if (rx & RX_FR) {
-            fr_put(q, h[0], h + 2, sizeof(RecBuffer));
+            fr_put(q, h[0], h + 2, h[1] - 8);
         }
         q->ce_ordered = false;
-        replay_buffer(rs, ring, h[0], h + 2);
+        if (h[0] == OP_UBO || h[0] == OP_SSBO) {
+            replay_buffer(rs, ring, h[0], h + 2);
+        } else {
+            replay_vertex(q, h[0], h + 2, h[1] - 8);
+        }
         p += h[1];
         (*records)++;
     }
@@ -30871,7 +30925,7 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
                           g_tc_mode == O2N_TILED_CACHE_MRT;
     /* The black-frame capture can arm pass tracking for a single frame. */
     rx_set(RX_DIAG, g_o2n_gfx.diagnostics || g_black_capture);
-    rx_set(RX_FR, o2n_log_get_level() >= O2N_LOG_INFO);
+    rx_set(RX_FR, replay_diagnostics() || g_black_capture || g_dd.state == 1 || g_dd.state == 2);
     g_pg_unshown += q->rs.unshown;
     o2n_nvn_nocpu_sweep();
     native_tex_sweep();
@@ -30888,10 +30942,6 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
         fold_cpu_forget(); /* pools change between submits */
     }
     bc_clear(slot - 1);
-    if (q->desc_gen != g_desc_gen) {
-        q->desc_gen = g_desc_gen;
-        replay_barrier(q->cb, DkBarrier_None, DkInvalidateFlags_Descriptors);
-    }
     q->rs.vbo_valid = 0;
     g_bc[slot - 1][DkStage_Compute].valid.ubo = 0;
     if (g_bind_cache || g_keep_on) {
@@ -32870,8 +32920,9 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
     DkImageView dv;
     dkImageViewDefaults(&dv, &w->images[img]);
     DkImageRect sr = ready ? present_source(w, t) : (DkImageRect){0};
-    PresentProbe *probe = stall_ms ? NULL : probe_begin(q, ready ? t : NULL, sr, tslot,
-                                                       w->presents + 1);
+    bool probe_enabled = replay_diagnostics() || g_readback || g_o2n_gfx.diag_hold_frame;
+    PresentProbe *probe = stall_ms || !probe_enabled ? NULL :
+                          probe_begin(q, ready ? t : NULL, sr, tslot, w->presents + 1);
     if (ready) {
         /* The bytes the game wrote, as the console's display shows them: an
            sRGB window texture is read through its plain format, or the 2D
@@ -32948,8 +32999,10 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
         if (probe) {
             probe_finish(q, probe, &dv, w->height >= OVL_H ? w->height - OVL_H + 4 : 0);
         }
-        shot_write();
-        shot_record(q, w, t, tslot, w->presents + 1);
+        if (g_o2n_gfx.diagnostics || g_shot.armed) {
+            shot_write();
+            shot_record(q, w, t, tslot, w->presents + 1);
+        }
         o2n_sched_post();
         /* The game's crop of its window: logged when it changes (8 times). */
         static int32_t last_crop[4];
@@ -35020,7 +35073,7 @@ static struct {
     uint16_t ent[DS_MARKS];
     uint16_t pass[DS_MARKS];
     bool start[DS_MARKS];
-    O2nDrawTable dt;
+    O2nDrawTable *dt;
 } g_ds;
 
 /* A mark of kind DS_* on the queue that presents in a sampled frame: the
@@ -35110,12 +35163,12 @@ static void ds_draw(NvnQueueHost *q, uint64_t vs, uint64_t ps)
         return;
     }
     if (!g_ds.open || g_ds.full) {
-        g_ds.dt.lost++;
+        g_ds.dt->lost++;
         return;
     }
-    uint16_t i = o2n_dt_find(&g_ds.dt, (uint16_t)g_fp.rt_cur, vs, ps, g_fp.frame);
+    uint16_t i = o2n_dt_find(g_ds.dt, (uint16_t)g_fp.rt_cur, vs, ps, g_fp.frame);
     if (i == O2N_DT_NONE) {
-        g_ds.dt.lost++;
+        g_ds.dt->lost++;
     }
     ds_mark(q, i, DS_MID); /* ends the draw before even without an entry */
 }
@@ -35126,7 +35179,7 @@ static void ds_dispatch(NvnQueueHost *q, uint64_t key)
 {
     uint16_t i = O2N_DT_NONE;
     if (g_ds.active && g_ds.open && !g_ds.full) {
-        i = o2n_dt_find(&g_ds.dt, (uint16_t)g_fp.cur, 0, key, g_fp.frame);
+        i = o2n_dt_find(g_ds.dt, (uint16_t)g_fp.cur, 0, key, g_fp.frame);
     }
     ds_mark(q, i, DS_MID);
 }
@@ -35167,7 +35220,16 @@ static void ds_begin(void)
             g_ds.failed = true;
             return;
         }
-        o2n_dt_init(&g_ds.dt);
+        g_ds.dt = calloc(1, sizeof(*g_ds.dt));
+        if (!g_ds.dt) {
+            dkMemBlockDestroy(g_ds.mb);
+            g_ds.mb = NULL;
+            g_ds.cpu = NULL;
+            g_ds.failed = true;
+            O2N_ERR("NVN: draw timing: no memory for its draw table");
+            return;
+        }
+        o2n_dt_init(g_ds.dt);
         O2N_INFO("NVN: draw timing: one frame in %u is timed draw by draw (up to %u marks); "
                  "the frame pacing summary lists the draws that took the most GPU time",
                  DS_EVERY, DS_MARKS);
@@ -35201,7 +35263,7 @@ static void ds_read(void)
         }
     }
     uint64_t busy;
-    if (o2n_dt_charge(&g_ds.dt, ts, g_ds.ent, g_ds.start, g_ds.pass, n, ctr, &busy)) {
+    if (o2n_dt_charge(g_ds.dt, ts, g_ds.ent, g_ds.start, g_ds.pass, n, ctr, &busy)) {
         g_ds.pending = false;
         g_ds.marks_read += n;
     } else if (g_fp.frame > g_ds.frame + FP_RING) {
@@ -35214,11 +35276,11 @@ static void ds_read(void)
    last summary (with the pass list), then the counts are cleared. */
 static void ds_log(void)
 {
-    O2nDrawTable *t = &g_ds.dt;
+    O2nDrawTable *t = g_ds.dt;
     if (!g_o2n_gfx.draw_timing || g_ds.failed) {
         return;
     }
-    if (!t->frames) {
+    if (!t || !t->frames) {
         O2N_INFO("frame pacing: GPU time by draw: no sampled frame read since the last summary "
                  "(%lu dropped so far)",
                  (unsigned long)g_ds.dropped);
@@ -35405,6 +35467,7 @@ static void timing_device_reset(void)
     if (g_fp.mb) {
         dkMemBlockDestroy(g_fp.mb);
     }
+    free(g_ds.dt);
     memset(&g_ds, 0, sizeof(g_ds));
     memset(&g_oq, 0, sizeof(g_oq));
     memset(&g_fp, 0, sizeof(g_fp));

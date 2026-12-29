@@ -35,8 +35,8 @@ def result(output):
 def test(archive):
     with tempfile.TemporaryDirectory(prefix="o2n win ") as work:
         tmp = Path(work)
-        root, home = tmp / "app", tmp / "home"
-        root.mkdir()
+        root, home = tmp / "Pr\u00fcfung \u65e5\u672c" / "app folder", tmp / "home"
+        root.mkdir(parents=True)
         home.mkdir()
         with zipfile.ZipFile(archive) as z:
             o2n_fetch.unpack(z, o2n_fetch.check_entries(z), root)
@@ -50,7 +50,7 @@ def test(archive):
         licenses = app / "resources/licenses"
         check_files(licenses, ["Ounce2NX.txt", "borealis-NOTICE.txt", "SDL2.txt", "IBM-Plex.txt",
                                "stb.txt", "portable-file-dialogs.txt", "MinGW-w64-runtime.txt",
-                               "GCC-Runtime-Exception.txt", "winpthreads.txt", "hacBrewPack.txt",
+                               "GCC-Runtime-Exception.txt", "winpthreads.txt", "mingw-w64-runtime-cross.txt", "hacBrewPack.txt",
                                "mbedtls.txt", "switch-tools.txt", "cJSON.txt", "lz4-library.txt",
                                "libusb.txt", "astc-encoder.txt",
                                "python/LICENSE.cpython.txt", "python/LICENSE.openssl-3.txt"])
@@ -101,7 +101,17 @@ def test(archive):
         count = o2n_pe.validate(o2n_pe.tree_files(checkout))
         print(f"test-windows-bundle: PE imports verified for {count} installed toolkit files")
 
-        run(python, "-I", "-B", "-c", "import lz4.block; from backports import zstd")
+        run(python, "-I", "-B", "-c", """
+import importlib, pathlib, sys
+import lz4.block
+from backports import zstd
+data = b"Ounce2NX " * 999
+assert lz4.block.decompress(lz4.block.compress(data)) == data
+assert zstd.decompress(zstd.compress(data)) == data
+for module in (pathlib.Path(sys.base_prefix) / "DLLs").glob("*.pyd"):
+    if "test" not in module.stem:
+        importlib.import_module(module.stem)
+""")
         env["O2N_SHADER_PYTHON"] = str(python)
         doctor = checkout / "tools/engine/o2n_engine.py"
         if doc.get("source_tree") and doctor.read_bytes() != (app / "engine/o2n_engine.py").read_bytes():
@@ -123,9 +133,14 @@ def test(archive):
         if checks["dotnet"]["detail"] != "bundled":
             raise ValueError("doctor did not find the bundled .NET runtime")
 
-        run(checkout / "external/xlate/o2n_xlate.exe", "selftest")
+        if ", 0 wrong" not in "".join(run(checkout / "external/xlate/o2n_xlate.exe", "selftest")):
+            raise ValueError("the translator selftest did not report zero errors")
         bin_dir = checkout / "external/bin"
         check_files(bin_dir, ["o2n-mtp.exe", "ffmpeg.exe", "ffprobe.exe", "libusb-1.0.dll", "o2n-astc.exe"])
+        if Path(checks["ffmpeg"]["detail"]) != bin_dir / "ffmpeg.exe":
+            raise ValueError("doctor did not find the bundled ffmpeg")
+        if "libvpx-vp9" not in "".join(run(bin_dir / "ffmpeg.exe", "-hide_banner", "-encoders")):
+            raise ValueError("ffmpeg has no VP9 encoder")
         run(bin_dir / "ffprobe.exe", "-version")
         # One 8x8 solid red ASTC texture in a 512-byte GOB, resized to 4x4.
         red = bytes.fromhex("fcfdffffffffffff ffff00000000ffff")
@@ -149,6 +164,18 @@ def test(archive):
         changes = json.loads((checkout / "tools/shaders/uam/changes.json").read_text(encoding="utf-8"))
         if run(uam, "--o2n-id")[0].strip() != changes["changes"][-1]["id"]:
             raise ValueError("o2n-uam source ID differs from changes.json")
+        env["MIMALLOC_VERBOSE"] = "1"
+        try:
+            if "".join(run(uam, "--o2n-id")).count("mimalloc: v") != 1:
+                raise ValueError("o2n-uam did not initialize mimalloc exactly once")
+        finally:
+            del env["MIMALLOC_VERBOSE"]
+        run(python, "-I", "-B", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+from lsfg_convert import convert, known
+assert convert.uam_code(sys.argv[2]) == known.UAM_CODE
+""", checkout / "third_party/limitlessnx/tools", uam)
         shader = tmp / "test.comp"
         shader.write_text("#version 460\nlayout(local_size_x = 64) in;\n"
                           "layout(std430, binding = 0) buffer B { float v[]; };\n"
@@ -169,6 +196,13 @@ def test(archive):
         run(bin_dir / "nacptool.exe", "--create", "Ounce2NX smoke test", "Ounce2NX", "1.0", nacp)
         if nacp.stat().st_size != 0x4000 or not nacp.read_bytes().startswith(b"Ounce2NX smoke test\0"):
             raise ValueError("nacptool did not produce the requested NACP")
+        with zipfile.ZipFile(payload / doc["source"]) as archive:
+            longest_source = max(len(name.split("/", 1)[1]) for name in archive.namelist())
+        longest_python = max(len(str(path.relative_to(runtime))) for path in runtime.rglob("*"))
+        longest = 51 + max(len(r"\checkouts\.o2n-app-12345678\tree" "\\") + longest_source,
+                           len(r"\python\.o2n-python-12345678\python" "\\") + longest_python)
+        if longest >= 256:
+            raise ValueError(f"a path of {longest} characters at first start")
     print("test-windows-bundle: install, licences, Python, doctor and native tool smoke tests passed")
 
 

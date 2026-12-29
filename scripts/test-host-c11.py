@@ -70,6 +70,7 @@ def main():
             extra = ["-D_DEFAULT_SOURCE"] if source.name in (
                 "content.c", "remove.c", "config.c", "filecheck.c", "packed.c",
                 "splash.c", "nsp_link.c", "mtp.c", "nsp_install.c",
+                "patch_file.c", "title_update.c",
             ) else []
             error = run(flags + extra + ["-c", source, "-o", obj], ROOT)
             if error:

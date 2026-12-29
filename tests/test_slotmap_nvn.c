@@ -217,7 +217,7 @@ static bool o2n_nvn_vimage_mapped(const NvnPoolHost *p, const NvnTexHost *t, uin
 
 static bool o2n_nvn_gpu_given(uint64_t addr)
 {
-    return dispatch_mapped(addr, 1);
+    return (g_nvn_dummy_ok && addr == g_dummy_address) || dispatch_mapped(addr, 1);
 }
 
 enum { O2N_BAD_DISPATCH, O2N_BAD_UNIFORM, O2N_BAD_STORAGE, O2N_BAD_DRAW };
@@ -571,7 +571,9 @@ static void dispatch_addresses(void)
     assert(!compute_tic_ok(7, true, dummy, 0x4000, false));
     assert(!compute_tic_ok(7, false, dummy, 0x12345000, false));
     assert(!compute_tic_ok(0, true, dummy, dummy, true));
-    assert(!compute_tic_ok(7, false, dummy, dummy, true));
+    assert(!compute_tic_ok(7, true, dummy, dummy, false));
+    assert(compute_tic_ok(7, false, dummy, dummy, true));
+    assert(compute_tic_ok(7, false, dummy, dummy, false));
     assert(compute_tic_ok(1u << 20, false, dummy, dummy, false));
     assert(compute_tic_ok(7, true, dummy, base, true));
 
@@ -604,6 +606,17 @@ static void dispatch_addresses(void)
     assert(!bad_shader_descriptors(&rs, 0, &graphics));
     unsigned st = NVN_STAGE_COMPUTE;
     dispatch_tics[0][1] = (uint32_t)dummy;
+    dispatch_tics[8][1] = (uint32_t)dummy;
+    NvnShader sample_placeholder = {.ntex = 1};
+    NvnShader store_placeholder = {.nimg = 1};
+    for (unsigned ns = 0; ns <= st; ns++) {
+        rs.tex[ns][0] = 8;
+        assert(!bad_shader_descriptors(&rs, ns, &sample_placeholder));
+        rs.img[ns][0] = 8;
+        assert(bad_shader_descriptors(&rs, ns, &store_placeholder));
+    }
+    assert(dispatch_skips == 1);
+    dispatch_skips = 0;
     dispatch_tics[7][1] = (uint32_t)base;
     dispatch_tics[567][0] = 1;
     dispatch_tics[567][1] = 0x4000; /* stale TIC in a failed pool's offset range */

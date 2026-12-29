@@ -2,6 +2,9 @@
    NVN service thread. */
 
 #include "o2n/passtime.h"
+
+_Static_assert(O2N_PT_SHAPES > O2N_PT_FIRST && O2N_PT_SHAPES < UINT16_MAX,
+               "pass table entries fit timestamp IDs");
 #include "o2n/nvn_abi.h"
 #include "o2n/replay_cache.h"
 

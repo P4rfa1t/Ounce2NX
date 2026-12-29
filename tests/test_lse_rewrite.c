@@ -13,7 +13,7 @@ static void check(unsigned op, unsigned size, unsigned order,
                           op << 12 | rn << 5 | rt;
     const bool swp = op == 8, minmax = op >= 4 && !swp;
     const bool copy = rt != 31 && (rt == rn || rt == rs || minmax);
-    const unsigned regs = (swp ? 1 + copy : minmax ? 4 + 2 * (size < 2) : 2 + copy)
+    const unsigned regs = (swp ? 1 + copy + (rt == 31) : minmax ? 4 + 2 * (size < 2) : 2 + copy)
                           + (rn == 31);
     const unsigned pairs = (regs + 1) / 2;
     const unsigned alu = swp ? 0 : minmax ? (size < 2 ? 4 : 2) : 1;
@@ -53,7 +53,7 @@ static void check(unsigned op, unsigned size, unsigned order,
     } else {
         assert(addr == rn);
     }
-    if (copy || (rt == 31 && !swp)) {
+    if (copy || rt == 31) {
         assert(old != 31 && old != addr && old != rs && old != rt);
     } else {
         assert(old == rt);
@@ -88,14 +88,25 @@ static void check_cas(unsigned size, unsigned order, unsigned rs, unsigned rn, u
                     (order & 1) << 15 | rs << 16 | rn << 5 | rt;
     O2nRewriteOptions opt = {.spin_entry = spin ? 0x3000 : 0,
                              .spin_count = spin ? 0x3000 : 0};
-    size_t words = 11 + (size < 2) + 3 * (rn == 31) + 5 * spin - (rs == 31);
-    uint32_t code[32] = {0};
+    const bool fast = size >= 2 && (rt == rs || rt == 31) && rs != 31 && rs != rn && rn != 31;
+    const size_t prefix = fast ? (spin ? 18 : 9) : 0;
+    const unsigned pairs = rn == 31 ? 2 : 1;
+    size_t words = prefix + 11 + (size < 2) + 3 * (rn == 31) - (rs == 31);
+    if (spin) {
+        words += 11 + (rs != 31) + pairs;
+    }
+    uint32_t buffer[64] = {0};
+    uint32_t *code = buffer + prefix;
     size_t used;
     assert(o2n_rewrite_stub_words(insn, &opt) == words);
-    assert(o2n_rewrite_emit(insn, 0x1000, 0x2000, &opt, code, words - 1, &used) < 0);
-    assert(used == words && !code[words - 1]);
-    assert(o2n_rewrite_emit(insn, 0x1000, 0x2000, &opt, code, words, &used) == 0);
-    assert(used == words && !code[words]);
+    assert(o2n_rewrite_emit(insn, 0x1000, 0x2000, &opt, buffer, words - 1, &used) < 0);
+    assert(used == words && !buffer[words - 1]);
+    assert(o2n_rewrite_emit(insn, 0x1000, 0x2000, &opt, buffer, words, &used) == 0);
+    assert(used == words && !buffer[words]);
+    if (fast) {
+        assert(buffer[0] == (0x35000000u | (size == 3 ? 0x80000000u : 0) |
+                             (uint32_t)prefix << 5 | rs));
+    }
     unsigned old = code[0] & 31, tmp = (code[0] >> 10) & 31;
     assert(old != tmp && old != 31 && tmp != 31);
     assert(old != rs && old != rn && old != rt && tmp != rs && tmp != rn && tmp != rt);
@@ -116,14 +127,14 @@ static void check_cas(unsigned size, unsigned order, unsigned rs, unsigned rn, u
     if (size < 2) {
         assert(code[cmp++] == (0x53000000u | (size == 0 ? 7u : 15u) << 10 | tmp << 5 | tmp));
     }
-    assert(code[cmp] == (0x35000000u | sf | (4u + spin) << 5 | tmp));
+    assert(code[cmp] == (0x35000000u | sf | (5u + spin + pairs - (rs == 31)) << 5 | tmp));
     assert(code[cmp + 1] == (0x08007c00u | size << 30 | tmp << 16 |
                              (order & 1) << 15 | addr << 5 | rt));
     assert(code[cmp + 2] == (0x35000000u | ((0u - (uint32_t)(cmp + 2 - loop)) & 0x7ffffu) << 5 | tmp));
-    assert(code[cmp + 4 + spin] == 0xd5033f5fu);
+    assert(code[cmp + 5 + spin + pairs - (rs == 31)] == 0xd5033f5fu);
     for (size_t i = 0; i < words; i++) {
-        assert((code[i] & 0xffffffe0u) != 0xd53b4200u);
-        assert((code[i] & 0xffffffe0u) != 0xd51b4200u);
+        assert((buffer[i] & 0xffffffe0u) != 0xd53b4200u);
+        assert((buffer[i] & 0xffffffe0u) != 0xd51b4200u);
     }
 }
 

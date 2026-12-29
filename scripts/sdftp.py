@@ -1609,9 +1609,7 @@ CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "ow
                ("gpu_async_submit", ("on", "off")),
                ("gpu_l2_wait", ("off", "barriers", "lists")),
                ("lazy_alias", ("off", "on")),
-               ("zram_parallel", ("off", "on")),
                ("zram_pools", ("off", "on")),
-               ("zalias_probe", ("off", "on")),
                ("gpu_event_release", ("native", "ordered")),
                ("gpu_mapped_buffers", ("on", "off")),
                ("gpu_list_split", ("on", "off")),
@@ -2954,7 +2952,7 @@ def ini_text(profile, exefs=None, dump=True):
         info += "# Memory the stall report shows (include/o2n/peek.h).\n"
         info += "".join("stall_dump = %s\n" % v for v in dumps)
         print("game.ini: %d stall_dump line(s)" % len(dumps))
-    for key in ("shader_code_giveback", "selftest_cache", "docked_as_handheld", "hide_dlc_settings",
+    for key in ("shader_code_giveback", "selftest_cache", "docked_as_handheld",
                 "diag_ui_dst_alpha_bypass", "diag_hold_frame", "diag_ui_bisect"):
         entries = read_key_lines(profile, key)
         if entries:

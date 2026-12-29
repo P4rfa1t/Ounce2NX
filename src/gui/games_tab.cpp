@@ -1158,7 +1158,6 @@ struct StepView
     // Shader pack, movies
     ListRow* packRow = nullptr;
     Segmented* movieSize = nullptr;
-    Segmented* movieFps = nullptr;
     Segmented* textureSize = nullptr;
     Button* audit = nullptr;
     ListRow* picsRow = nullptr; // the menu pictures' pack
@@ -2349,12 +2348,7 @@ class GamesTab : public brls::Box
                 s.movieSize = new Segmented(movieSizes(), 0, [folder](int i) {
                     setLocal(folder, "movie_size", movieSizes()[i]);
                 });
-                s.movieFps = new Segmented({ trf("gui/games/fps", 30), tr("gui/games/original_rate") }, 0,
-                                           [folder](int i) {
-                    setLocal(folder, "movie_fps", i == 0 ? "30" : "original");
-                });
                 s.list->addView(stepRow(tr("gui/games/movie_size"))->add(s.movieSize));
-                s.list->addView(stepRow(tr("gui/games/movie_fps"))->add(s.movieFps));
             }
             s.packRow = stepRow(hasPictures(st) ? o2n::ui::tr("gui/release/movies") : o2n::ui::tr("gui/release/pack"));
             s.list->addView(s.packRow);
@@ -2363,7 +2357,7 @@ class GamesTab : public brls::Box
                 s.list->addView(s.picsRow);
             }
             s.main = addAction(s, o2n::ui::tr("gui/release/re_encode"), [folder] {
-                startTask("movies:" + folder, { "movies", folder, "--hwaccel", settings().movieEncoder }, thenRefresh(folder));
+                startTask("movies:" + folder, { "movies", folder }, thenRefresh(folder));
             });
             s.task = "movies:" + folder;
         } else if (id == "assets") {
@@ -2769,7 +2763,7 @@ class GamesTab : public brls::Box
         if (s.id == "nsp") {
             paths = { "icon" };
         } else if (s.id == "movies") {
-            paths = { "movie_size", "movie_fps" };
+            paths = { "movie_size" };
         } else if (s.id == "shaders") {
             paths = { "shader_pack" };
         }
@@ -3723,10 +3717,9 @@ class GamesTab : public brls::Box
         if (n.done && result.has("override")) {
             n.note = trf("gui/games/assets_saved", (long long)result["count"].num(),
                          (long long)result["max_size"].num(), result["saved_mib"].num());
-        } else if (n.done) {
-            n.note = trf("gui/games/assets_report", result["total_mib"].num(),
-                         (long long)result["candidate_count"].num(),
-                         (long long)result["protected_count"].num(), result["estimated_savings_mib"].num());
+        } else if (n.done && result.has("candidate_mib")) {
+            n.note = trf("gui/games/assets_report", (long long)result["candidate_count"].num(),
+                         result["candidate_mib"].num(), (long long)result["protected_count"].num());
         }
     }
 
@@ -3745,17 +3738,14 @@ class GamesTab : public brls::Box
         bool saving = false;
         if (s.movieSize) {
             std::string size = shownChoice(open, "movie_size", local["movie_size"].str());
-            std::string fps = shownChoice(open, "movie_fps", local["movie_fps"].str());
             if (size.empty()) {
                 size = "1280x720";
             }
             auto pos = std::find(movieSizes().begin(), movieSizes().end(), size);
             s.movieSize->setChosen(pos == movieSizes().end() ? -1 : (int)(pos - movieSizes().begin()));
-            s.movieFps->setChosen(fps.empty() || fps == "30" ? 0 : fps == "original" ? 1 : -1);
             bool editable = !n.busy && !running("movies-check:" + open);
             s.movieSize->setEnabled(editable);
-            s.movieFps->setEnabled(editable);
-            saving = g_wanted.count(open + ":movie_size") || g_wanted.count(open + ":movie_fps");
+            saving = g_wanted.count(open + ":movie_size");
         }
         // Checked: all in the pack, or none needs it; an engine before the
         // check: a pack chosen.

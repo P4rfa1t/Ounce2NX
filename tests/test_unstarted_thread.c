@@ -1,6 +1,8 @@
 /* gcc -std=c11 -Wall -Wextra -Werror -Iinclude tests/test_unstarted_thread.c */
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
+#include "o2n/corenum.h"
 #include "../src/runtime/gate_affinity.h"
 
 /* Run the runtime helpers against deterministic kernel and clock substitutes. */
@@ -17,8 +19,10 @@ typedef int32_t s32;
 #define R_SUCCEEDED(x) ((x) == 0)
 #define R_FAILED(x) ((x) != 0)
 #define O2N_INFO(...) ((void)0)
+#define o2n_memset memset
 
 O2nGateConfig g_o2n_gate = {.main_prio = 44};
+O2nGateStats g_o2n_gate_stats;
 uint64_t g_o2n_frame_tls = 1;
 static uint64_t current = 1, ticks;
 static int32_t effective, change_on_restore;
@@ -70,6 +74,31 @@ static Result svcWaitSynchronization(s32 *idx, Handle *h, int n, int timeout)
 
 #include "../src/runtime/gate.c"
 #include "../src/runtime/gfx.c"
+
+/* This harness tracks ordinary cores only. Treat an unexpected far-core
+ * operation as a test failure instead of silently accepting it. */
+void o2n_corenum_set(O2nCoreNums *t, uint64_t id, int32_t core)
+{
+    (void)t;
+    (void)id;
+    (void)core;
+    assert(false);
+}
+
+static void far_lock(void) { assert(false); }
+static void far_unlock(void) { assert(false); }
+static void far_apply(uint32_t at, uint32_t handle)
+{
+    (void)at;
+    (void)handle;
+    assert(false);
+}
+
+static int32_t far_prio(uint32_t at)
+{
+    assert(!g_far[at]);
+    return __atomic_load_n(&g_thread_own_prio[at], __ATOMIC_ACQUIRE);
+}
 
 void o2n_svc_invoke(uint64_t r[8], uint32_t svc)
 {
@@ -208,10 +237,14 @@ static void check_priority(void)
 static void check_sleep(void)
 {
     uint64_t r[8] = {1000000};
+    g_o2n_gate.gpu_event_wake = true;
     o2n_gate_event_read(&word, word, true); /* non-presenter */
     current = 1;
     assert(!event_sleep(r));
     o2n_gate_event_read(&word, word, true);
+    g_o2n_gate.gpu_event_wake = false;
+    assert(!event_sleep(r) && !steps);
+    g_o2n_gate.gpu_event_wake = true;
     current = 2;
     assert(!event_sleep(r));
     current = 1;
@@ -235,22 +268,34 @@ static void check_sleep(void)
 static void check_svc_counts(void)
 {
     assert(o2n_gate_svc_calls_total() == 0);
-    for (unsigned i = 0; i < O2N_GATE_SVC_SHARDS; i++) {
-        note_svc_call(0x10000 + 0x200 * i, 0);
-        note_svc_call(0x10000 + 0x1000 * i, O2N_GATE_SVC_COUNT - 1);
+    for (unsigned i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+        Inflight *e = inflight_slot(0x10000 + 0x200 * i);
+        assert(e && (uintptr_t)e % 64 == 0);
+        svc_count(e, 0);
+        svc_count(e, INFLIGHT_NUMS - 1);
+        svc_count(e, O2N_GATE_SVC_COUNT - 1);
+        assert(e->calls == 2);
     }
-    for (unsigned i = 0; i < O2N_GATE_SVC_SHARDS; i++) {
-        assert((uintptr_t)&g_svc_counts[i] % 64 == 0);
-        assert(g_svc_counts[i].calls == 2);
-    }
-    note_svc_call(0, O2N_GATE_SVC_COUNT);
-    note_svc_call(0, UINT32_MAX);
-    assert(o2n_gate_svc_calls_total() == 2 * O2N_GATE_SVC_SHARDS + 2);
-    assert(o2n_gate_svc_by_num_total(0) == O2N_GATE_SVC_SHARDS);
-    assert(o2n_gate_svc_by_num_total(O2N_GATE_SVC_COUNT - 1) == O2N_GATE_SVC_SHARDS);
+    assert(g_inflight_listed == O2N_GATE_MAX_THREADS);
+    assert(!inflight_slot(0x80000));
+    svc_count(NULL, 0);
+    svc_count(NULL, O2N_GATE_SVC_COUNT);
+    svc_count(NULL, UINT32_MAX);
+    assert(o2n_gate_svc_calls_total() == 3 * O2N_GATE_MAX_THREADS + 3);
+    assert(o2n_gate_svc_by_num_total(0) == O2N_GATE_MAX_THREADS + 1);
+    assert(o2n_gate_svc_by_num_total(INFLIGHT_NUMS - 1) == O2N_GATE_MAX_THREADS);
+    assert(o2n_gate_svc_by_num_total(O2N_GATE_SVC_COUNT - 1) == O2N_GATE_MAX_THREADS);
     assert(o2n_gate_svc_by_num_total(O2N_GATE_SVC_COUNT) == 0);
     assert(o2n_gate_svc_by_num_total(UINT32_MAX) == 0);
-    reset_svc_counts();
+    Inflight *old = inflight_slot(0x10000);
+    inflight_forget(0x10000);
+    assert(inflight_slot(0x80000) == old);
+    svc_count(old, 0);
+    assert(g_inflight_listed == O2N_GATE_MAX_THREADS);
+    assert(o2n_gate_svc_calls_total() == 3 * O2N_GATE_MAX_THREADS + 4);
+    assert(o2n_gate_svc_by_num_total(0) == O2N_GATE_MAX_THREADS + 2);
+    inflight_reset();
+    memset(&g_o2n_gate_stats, 0, sizeof(g_o2n_gate_stats));
     assert(o2n_gate_svc_calls_total() == 0);
     for (unsigned n = 0; n < O2N_GATE_SVC_COUNT; n++) {
         assert(o2n_gate_svc_by_num_total(n) == 0);

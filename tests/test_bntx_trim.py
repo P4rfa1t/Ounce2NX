@@ -1,11 +1,16 @@
 """BNTX mip slicing, relocation validation and sparse RomFS overrides."""
 
+from io import BytesIO
 from pathlib import Path
+import runpy
 import struct
 import subprocess
 import sys
 import tempfile
+from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import patch
+import zlib
 
 
 HOST = Path(__file__).resolve().parents[1] / "tools" / "host"
@@ -207,7 +212,7 @@ class EmbeddedTests(unittest.TestCase):
 class BntxTests(unittest.TestCase):
     def test_decompression_limit_and_multiple_frames(self):
         if bntx.zstd is None and bntx.zstandard is None:
-            self.skipTest("needs compression.zstd or zstandard")
+            self.skipTest("needs a Zstd backend")
         data = bntx._compress(b"a" * 64) + bntx._compress(b"b" * 64)
         self.assertEqual(bntx._decompress(data, 128), b"a" * 64 + b"b" * 64)
         with self.assertRaisesRegex(ValueError, "exceeds"):
@@ -285,8 +290,52 @@ class BntxTests(unittest.TestCase):
 
     def test_zstd_round_trip_and_override_cli(self):
         if bntx.zstd is None and bntx.zstandard is None:
-            self.skipTest("needs compression.zstd or zstandard")
+            self.skipTest("needs a Zstd backend")
         self._override_case(compressed=True)
+
+    def test_mocked_backports_zstd_round_trip(self):
+        backend = ModuleType("backports.zstd")
+        backend.ZstdError = zlib.error
+        backend.compress = lambda data: struct.pack("<I", len(data)) + zlib.compress(data)
+        backend.decompress = lambda data: zlib.decompress(data[4:])
+        backend.ZstdFile = lambda file, mode: BytesIO(backend.decompress(file.read()))
+        backend.get_frame_info = lambda data: SimpleNamespace(
+            decompressed_size=struct.unpack_from("<I", data)[0])
+        self._backports_round_trip(backend)
+
+    def test_real_backports_zstd_round_trip(self):
+        try:
+            from backports import zstd
+        except ImportError:
+            self.skipTest("needs backports.zstd")
+        self._backports_round_trip(zstd)
+
+    def _backports_round_trip(self, backend):
+        backports = ModuleType("backports")
+        backports.zstd = backend
+        with patch.dict(sys.modules, {"compression": None, "zstandard": None,
+                                      "backports": backports, "backports.zstd": backend}):
+            tool = runpy.run_path(str(HOST / "o2n_bntx_trim.py"))
+        self.assertIs(tool["zstd"], backend)
+        self.assertIsNone(tool["zstandard"])
+
+        raw = fixture(b"Ounc", (BIG,))
+        encoded = backend.compress(raw)
+        self.assertEqual(tool["_decompress"](encoded, len(raw)), raw)
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            tool["_decompress"](encoded, len(raw) - 1)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root, out = (Path(temp) / name for name in ("romfs", "override"))
+            root.mkdir()
+            name = "texture.bntx.zst"
+            (root / name).write_bytes(encoded)
+            self.assertEqual(tool["main"](["trim-dir", str(root), "--out", str(out),
+                                           "--max-size", "256", "--verify"]), 0)
+            replacement = (out / name).read_bytes()
+        expected, _ = bntx.trim_bntx(raw, 256, verify=True)
+        self.assertEqual(backend.decompress(replacement), expected)
+        self.assertEqual(backend.get_frame_info(replacement).decompressed_size, len(expected))
 
     def test_plain_bntx_override_cli(self):
         self._override_case(compressed=False)

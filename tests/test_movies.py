@@ -391,6 +391,24 @@ class MovieTests(unittest.TestCase):
             movies.write_pack(out, ranges + [dict(template, path="extra")])
         self.assertEqual(out.read_bytes(), data)
 
+    def test_webm_cli_defaults_to_30_and_rejects_higher_rates(self):
+        video = dict(INFO["video"], width=640, height=360)
+        movie = self.movie()
+        movie.info = dict(INFO, video=video)
+        base = ["o2n_movies", str(self.romfs), str(self.work), "--list"]
+        with patch.object(movies, "scan_movies", return_value=([movie], {"dirs": {}})), \
+                patch.object(movies, "probe_candidates", return_value=[movie]), \
+                patch.object(movies, "save_scan"), patch.object(sys, "argv", base):
+            self.assertEqual(movies.main(), 0)
+            self.assertIn("1 larger than 1280x720 or faster than 30 fps", self.out.getvalue())
+        for rate in ("0", "60"):
+            with patch.object(sys, "argv", base + ["--fps", rate]), \
+                    patch.object(movies, "scan_movies") as scan, redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    movies.main()
+                self.assertEqual(error.exception.code, 2)
+                scan.assert_not_called()
+
     def test_cli_rejects_limit_before_extracting(self):
         mock_movies = [movies.Movie(str(i), str(i), 256, 0, 256, info=INFO) for i in range(257)]
         with patch.object(sys, "argv", ["o2n_movies", str(self.romfs), str(self.work)]), \
@@ -492,13 +510,15 @@ progress=end"""
                 with self.subTest(override=override), patch.dict(os.environ, override, clear=True):
                     out.seek(0)
                     out.truncate()
-                    result = engine.cmd_movies(["sample"])
+                    result = engine.cmd_movies(["sample", "--hwaccel", "old-setting"])
                     self.assertEqual(result["movies"], 1)
                     self.assertEqual(result["count"], 0)
                     args = argv.call_args.args[0]
                     self.assertEqual(args[args.index("--jobs") + 1], "3")
                     self.assertEqual(args[args.index("--threads") + 1], "4")
                     self.assertEqual(args[args.index("--speed") + 1], expected)
+                    self.assertEqual(args[args.index("--fps") + 1], "30")
+                    self.assertNotIn("--hwaccel", args)
                     env = argv.call_args.kwargs["env"]
                     self.assertEqual(env["O2N_FFMPEG"], "C:/tool folder/ffmpeg.exe")
                     self.assertEqual(env["O2N_FFPROBE"], "C:/tool folder/ffprobe.exe")

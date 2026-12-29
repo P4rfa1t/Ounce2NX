@@ -446,17 +446,15 @@ class OptionsPage : public SettingsPage
             addOption(&m->rows[r]);
         }
         refresh();
-        bool dlc = !(m->loaded && m->loaded->hide_dlc_settings) && m->onCard.dlc_count != 0;
+        bool dlc = m->onCard.dlc_count != 0;
         if (m->versions || dlc) {
             group(m->versions && dlc ? o2n::ui::tr("o2n/game/version_dlc") : dlc ? "DLC" : "");
         }
         if (m->versions) {
             addVersion();
         }
-        if (dlc) {
-            for (uint32_t k = 0; k < m->onCard.dlc_count; k++) {
-                addDlc(m->onCard.dlc[k]);
-            }
+        for (uint32_t k = 0; k < m->onCard.dlc_count; k++) {
+            addDlc(m->onCard.dlc[k]);
         }
     }
 

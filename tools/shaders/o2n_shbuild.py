@@ -523,7 +523,8 @@ def recipe_changed(pack, profile):
 # The function calls of a shader, each with the one its arguments begin with
 # ("imageLoad(uvec2("), and its pragmas: by these a rule of uam/changes.json is
 # looked for in a pack made before it.
-CALL = re.compile(rb"\w+\((?:\w+\()*")
+# Start at word boundaries to avoid rescanning long words without a call.
+CALL = re.compile(rb"\b\w+\((?:\w+\()*")
 PRAGMA = re.compile(rb"#pragma \w+")
 
 
@@ -2740,8 +2741,37 @@ MEMORY_DROP = 1 << 30
 MAX_LARGE_COMPILES = 2
 
 
+def vm_stat_free(text):
+    """The free, inactive, speculative and purgeable pages of macOS' vm_stat,
+    in bytes; 0 when it says something else."""
+    page = re.search(r"page size of (\d+) bytes", text)
+    pages = re.findall(r"^Pages (?:free|inactive|speculative|purgeable):\s+(\d+)\.", text, re.M)
+    return int(page.group(1)) * sum(map(int, pages)) if page else 0
+
+
+def crashed(rc, nt=None):
+    """Whether uam's exit status rc is a crash or a timeout (Compiler.run's
+    -1): a signal (negative) on Linux. On Windows an exception code (an
+    NTSTATUS error, 0x80000000 and up: 0xC0000005 for an access violation,
+    0xC00000FD for a stack overflow) or 3, abort's exit status (a failed
+    assert, an uncaught exception); uam's own errors exit with 1."""
+    if nt is None:
+        nt = os.name == "nt"
+    return rc < 0 or (nt and (rc == 3 or rc >= 0x80000000))
+
+
 def free_memory():
     """Available physical memory in bytes, or 0 when unknown."""
+    if sys.platform == "darwin":
+        try:
+            free = vm_stat_free(subprocess.run(["/usr/bin/vm_stat"], capture_output=True,
+                                               text=True, timeout=10).stdout)
+            # It makes room by compressing what other programs do not use.
+            whole = subprocess.run(["/usr/sbin/sysctl", "-n", "hw.memsize"], capture_output=True,
+                                   text=True, timeout=10).stdout.strip()
+            return max(free, int(whole) // 3 if whole.isdigit() else 0)
+        except (OSError, subprocess.SubprocessError):
+            return 0
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -3102,7 +3132,7 @@ class Compiler:
                     rc = old["rc"]
                     if rc == 0 and module_stage(mod) != DKSH_PROGRAM_TYPE[st]:
                         continue
-                    if os.name == "nt" and rc >= 0x80000000:
+                    if os.name == "nt" and rc >= 0 and crashed(rc):
                         continue
                     if self.reusable(old, data, mod, self.aliases):
                         m = old
@@ -3154,7 +3184,7 @@ class Compiler:
         try:
             rc, err = self.run_source(st, module, src, data, cap)
             note = ""
-            if rc < 0 or (os.name == "nt" and rc >= 0x80000000):
+            if crashed(rc):
                 no_precise = PRECISE.sub("", data.decode(errors="replace")).encode("utf-8")
                 retry = True
                 rc2, err2 = self.run_source(st, module, npsrc, no_precise, cap)

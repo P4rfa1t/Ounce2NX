@@ -934,6 +934,7 @@ def game_info(folder):
     adopt_copied(folder)
     keys, patches = read_keys(d)
     local = {k: keys.get(k, "") for k in profile_mod().LOCAL_KEYS}
+    local["movie_fps"] = movie_options(local)["fps"]
     try:
         version = int(keys.get("version", "0"), 0)
     except ValueError:
@@ -2026,6 +2027,8 @@ def cmd_set_local(args):
             problem = v and pm.movie_problem(k, v)
             if problem:
                 raise Failure("bad_value", problem)
+            if k == "movie_fps":
+                v = movie_options({k: v})["fps"]
             want[k] = "" if v == pm.MOVIE_DEFAULTS[k] else v
             continue
         if k == "dlc_off":
@@ -2684,9 +2687,7 @@ def movie_progress_line(line):
 
 
 ASSET_PROTECTED = ("ui", "font", "bustup", "bust_up", "bust-up", "lut")
-ASSET_TEXTURES = (".bntx", ".bntx.zst", ".bfres.zst", ".ucas")
-ASSET_AUDIO = (".wav", ".ogg", ".opus", ".wem", ".bnk", ".pck", ".awb", ".acb",
-               ".bfstm", ".bfwav", ".bfsar", ".hca", ".mp3", ".flac", ".adpcm")
+ASSET_TEXTURES = (".bntx", ".bntx.zst")
 MIB = 1 << 20
 
 
@@ -2713,29 +2714,24 @@ def asset_files(root):
 
 
 def cmd_audit_assets(args):
-    """Inventory large containers. Only standalone BNTX contributes to potential savings."""
+    """Count standalone BNTX inputs before trimming."""
     if len(args) != 1:
         raise Failure("usage", "usage: audit-assets <folder>")
     root = asset_root(args[0])
-    total = candidates = protected = trimmable = audio = 0
+    candidates = protected = candidate_bytes = 0
     for i, (relative, size) in enumerate(asset_files(root)):
         if i % 512 == 0:
             emit("progress", task="audit-assets", done=i, total=0, unit="files", text="Scanning RomFS")
         name = relative.lower()
-        if size < MIB or not name.endswith(ASSET_TEXTURES + ASSET_AUDIO):
+        if not name.endswith(ASSET_TEXTURES):
             continue
-        total += size
         if any(token in name for token in ASSET_PROTECTED):
             protected += 1
             continue
         candidates += 1
-        if name.endswith(ASSET_AUDIO):
-            audio += size
-        elif name.endswith((".bntx", ".bntx.zst")):
-            trimmable += size
-    # Rough planning estimate only. Compressed size and mip coverage vary.
-    return dict(total_mib=round(total / MIB, 2), candidate_count=candidates, protected_count=protected,
-                audio_mib=round(audio / MIB, 2), estimated_savings_mib=round(trimmable * 0.5 / MIB, 2))
+        candidate_bytes += size
+    return dict(candidate_count=candidates, candidate_mib=round(candidate_bytes / MIB, 2),
+                protected_count=protected)
 
 
 def asset_override(folder, root):
@@ -2845,12 +2841,6 @@ def push_asset_image(sd, card, profile, folder, flags, stamp):
                                  sd.cmd_push_romfs(card, [profile, "--pack-romfs"], work_dir=work))
     finally:
         pack.packed_image = original
-
-
-def movie_encoder_args(encoder):
-    if encoder not in ("auto", "nvenc", "qsv", "amf", "off"):
-        raise Failure("usage", "Unknown movie encoder.")
-    return ["--hwaccel", encoder]
 
 
 def movie_program(name):
@@ -3012,35 +3002,28 @@ def cmd_movies(args):
     """The movie step: the game's movies (make_movies), then its smaller menu
     pictures where its profile has them (make_pictures). What is there and
     complete already is not made again when the other is not."""
-    args, encoder = take(args, "--hwaccel")
+    # Older desktop clients still pass their saved H.264 preference.
+    args, _ = take(args, "--hwaccel")
     if len(args) != 1:
-        raise Failure("usage", "usage: movies <folder> [--hwaccel auto|nvenc|qsv|amf|off]")
+        raise Failure("usage", "usage: movies <folder>")
     folder = args[0]
-    encode_args = [folder] + (["--hwaccel", encoder] if encoder is not None else [])
     profile_dir(folder)
     pin_version(folder)
     info = game_info(folder)
     pics = pictures_state(info) if dump_check(info)[0] else None
     if not pics:
-        return encode_movies(encode_args)
+        return encode_movies(folder)
     half = movies_only_state(info, folder)["status"] in ("complete", "not_needed")
     whole = half and pics["status"] == "complete"
-    out = encode_movies(encode_args) if whole or not half else {}
+    out = encode_movies(folder) if whole or not half else {}
     out["pictures"] = make_pictures(folder, info) if whole or pics["status"] != "complete" else 0
     return out
 
 
-def encode_movies(args):
+def encode_movies(folder):
     """Re-encodes the game's movies above the selected limits with
     tools/host/o2n_movies.py into a movie pack, chosen as the game's
     movie_pack. The options it was made with go next to it (.json)."""
-    args, encoder = take(args, "--hwaccel")
-    if encoder is None:
-        encoder = os.environ.get("O2N_MOVIE_HWACCEL", "auto")
-    if len(args) != 1:
-        raise Failure("usage", "usage: movies <folder> [--hwaccel auto|nvenc|qsv|amf|off]")
-    encoder_args = movie_encoder_args(encoder)
-    folder = args[0]
     profile_dir(folder)
     pin_version(folder)
     info = game_info(folder)
@@ -3063,11 +3046,8 @@ def encode_movies(args):
     # The choice in local.ini (checked when the profile was read); the
     # bitrate cap follows the size and frame rate (o2n_movies.py AUTO_KBPS).
     made = movie_options(info.get("local", {}))
-    opts = ["--max", made["size"], "--speed", str(movie_speed())]
-    if made["fps"] != "original":
-        opts += ["--fps", made["fps"]]
+    opts = ["--max", made["size"], "--fps", made["fps"], "--speed", str(movie_speed())]
     tool = movies_tool()
-    opts += encoder_args
     jobs, threads = movie_parallelism()
     # -u: its lines as they come (the progress), not when it ends.
     argv = [sys.executable, "-I", "-X", "utf8", "-u", tool, "--jobs", str(jobs),
@@ -3090,7 +3070,7 @@ def encode_movies(args):
     p = subprocess.Popen(argv, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
                          creationflags=CREATE_NO_WINDOW,
-                         env=dict(os.environ, O2N_FFMPEG=ffmpeg, O2N_FFPROBE=ffprobe, O2N_MOVIE_HWACCEL=encoder))
+                         env=dict(os.environ, O2N_FFMPEG=ffmpeg, O2N_FFPROBE=ffprobe))
     for line in p.stdout:
         line = redact(line.rstrip())
         if not line:
@@ -3159,8 +3139,14 @@ def movie_options(keys=None):
     the defaults."""
     keys = keys or {}
     pm = profile_mod()
+    ceiling = int(pm.MOVIE_DEFAULTS["movie_fps"])
+    try:
+        fps = int(keys.get("movie_fps", ""))
+    except (TypeError, ValueError):
+        fps = ceiling  # including the legacy "original" choice
+    fps = min(fps, ceiling) if fps > 0 else ceiling
     return {"size": keys.get("movie_size") or pm.MOVIE_DEFAULTS["movie_size"],
-            "fps": keys.get("movie_fps") or pm.MOVIE_DEFAULTS["movie_fps"]}
+            "fps": str(fps)}
 
 
 MOVIES_CHECK_NAME = "check.json"  # in the game's movie work folder
@@ -3335,8 +3321,7 @@ def movies_answer(info, pack, wanted, lack):
         return {"status": "incomplete", "wanted": wanted, "missing": 0,
                 "text": "Made at %s, %s instead of %s at %s" % (
                     made["size"], "original frame rates" if made["fps"] == "original" else
-                    made["fps"] + " fps", want["size"],
-                    "original frame rates" if want["fps"] == "original" else want["fps"] + " fps")}
+                    made["fps"] + " fps", want["size"], want["fps"] + " fps")}
     return {"status": "complete", "wanted": wanted, "missing": 0,
             "text": "%d movie%s re-encoded" % (wanted, "" if wanted == 1 else "s")}
 

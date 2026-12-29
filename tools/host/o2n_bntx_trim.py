@@ -14,16 +14,19 @@ import sys
 import uuid
 
 try:
-    from compression import zstd
+    from compression import zstd  # Python 3.14
 except ImportError:
-    zstd = None
+    try:
+        from backports import zstd
+    except ImportError:
+        zstd = None
 
-try:
-    if zstd is None:
+if zstd is None:
+    try:
         import zstandard
-    else:
+    except ImportError:
         zstandard = None
-except ImportError:
+else:
     zstandard = None
 
 
@@ -490,11 +493,12 @@ def _trim_embedded(data, max_size, span_reader, allow_npot):
 
 MAX_RAW_BYTES = 2 << 30
 WORK_BYTES = 512 << 20
+ZSTD_REQUIRED = ".bntx.zst requires Python 3.14+ or the backports.zstd or zstandard package"
 
 
 def _decompress(data, limit=MAX_RAW_BYTES):
     if zstd is None and zstandard is None:
-        raise ValueError(".bntx.zst requires Python 3.14+ or the zstandard package")
+        raise ValueError(ZSTD_REQUIRED)
     errors = (OSError, EOFError, zstd.ZstdError if zstd is not None else zstandard.ZstdError)
     try:
         if zstd is not None:
@@ -523,7 +527,7 @@ def _compress(data):
         except zstandard.ZstdError as error:
             raise ValueError(f"cannot compress Zstd frame: {error}") from error
     else:
-        raise ValueError(".bntx.zst requires Python 3.14+ or the zstandard package")
+        raise ValueError(ZSTD_REQUIRED)
     _require(size == len(data), "output Zstd frame is missing its content size")
     return encoded
 

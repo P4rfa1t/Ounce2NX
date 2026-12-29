@@ -24,7 +24,7 @@ class MemoryPin(unittest.TestCase):
 static struct { bool lazy; } g_o2n_gate = {true};
 typedef struct { uint64_t base, arena; } O2nZram;
 static O2nZram g_o2n_zram = {0x10000, 0x50000};
-typedef struct { unsigned svc; int addr, size, unit; } LazyArg;
+typedef struct { uint8_t svc; int8_t addr, size; uint16_t unit; bool attr; } LazyArg;
 static unsigned held, pins, rc, refuse, calls;
 static bool phys_lock(int budget)
 {
@@ -56,7 +56,7 @@ int main(void)
         const LazyArg *a = k_lazy_args + i;
         if (!svc_needs_pin(a->svc)) continue;
         count++;
-        assert(a->size >= 0 && a->unit == 1);
+        assert(a->size >= 0 && a->unit == 1 && a->attr);
         uint64_t args[8] = {0}, r[8] = {0};
         args[a->addr] = 0x20000;
         args[a->size] = 4096;

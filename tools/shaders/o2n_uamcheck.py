@@ -76,7 +76,7 @@ def main():
             args = args[2:]
         else:
             break
-    if len(args) < 3:
+    if len(args) < 3 or jobs <= 0:
         sys.exit(__doc__)
     old_uam, new_uam, works = args[0], args[1], args[2:]
     new = compiler(new_uam, None)
@@ -110,7 +110,7 @@ def main():
                 mods = []
                 for c, tag in ((old, "old"), (new, "new")):
                     dst = os.path.join(tmp, "%s.%s.dksh" % (sha, tag))
-                    rc, _ = c.run(stage, dst, src)
+                    rc, _ = c.run(stage, dst, src, admitted=True)
                     mod = None
                     if rc == 0:
                         with open(dst, "rb") as f:
@@ -139,8 +139,10 @@ def main():
                 items = items[:limit]
             count = collections.Counter()
             missed = []
+            queue = sorted(((sb.compile_memory(len(item[1][1]), item[1][0]), (item,))
+                            for item in items), key=lambda entry: -entry[0])
             with cf.ThreadPoolExecutor(jobs) as ex:
-                for key, what in ex.map(one, items):
+                for key, what in sb.admitted_compiles(ex, jobs, new.opts.mem, queue, one):
                     count[what] += 1
                     if what == "missed":
                         missed.append(key)

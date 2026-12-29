@@ -2,6 +2,7 @@
 #include <stdio.h>
 
 #include "o2n/reclaim.h"
+#include "o2n/rpace.h"
 #include "o2n/oom.h"
 #include "o2n/rt_heal.h"
 
@@ -117,12 +118,12 @@ static void velocity_windows(void)
         assert(!fall && !calm.predict);
         assert(o2n_reclaim_watch_scan(o2n_reclaim_sched_tier(left, fall, false, false),
                                       left, 256 * mib, false));
-        if (!scans || o2n_reclaim_heap_due(true, (ms - last) * 1000000ull)) {
+        if (!scans || o2n_reclaim_heap_scan_due(left, 0, false, (ms - last) * 1000000ull)) {
             scans++;
             last = ms;
         }
     }
-    assert(scans == 20);
+    assert(scans == 4);
 }
 
 static void early_physical_pressure(void)
@@ -134,8 +135,19 @@ static void early_physical_pressure(void)
     assert(!falling && !physical_pack_target(282 * mib, falling, 0, false, urgent));
     O2nReclaimTier tier = o2n_reclaim_sched_tier(282 * mib, falling, false, false);
     bool watch = o2n_reclaim_watch_scan(tier, 282 * mib, 256 * mib, false);
-    assert(watch && !o2n_reclaim_heap_due(watch, 49000000));
-    assert(o2n_reclaim_heap_due(watch, 50000000));
+    assert(watch && !o2n_reclaim_heap_scan_due(282 * mib, 0, false, 249999999));
+    assert(o2n_reclaim_heap_scan_due(282 * mib, 0, false, 250000000));
+    assert(!o2n_reclaim_heap_scan_due(200 * mib, 0, false, 50000000));
+    assert(o2n_reclaim_heap_scan_due(200 * mib, 65536, false, 50000000));
+    assert(o2n_reclaim_heap_scan_due(127 * mib, 0, false, 0));
+    assert(o2n_reclaim_heap_scan_due(282 * mib, 0, true, 0));
+    O2nRpace pace = o2n_rpace(282 * mib, 0, 0);
+    assert(pace.every_ns == 2000000000ull);
+    assert(!o2n_rpace_scan(&pace, 1999999999ull, 0));
+    assert(o2n_rpace_scan(&pace, 2000000000ull, 0));
+    assert(o2n_rpace_scan(&pace, 0, 32 * mib));
+    pace = o2n_rpace(200 * mib, 0, 32 * mib);
+    assert(pace.every_ns == 250000000ull);
 
     assert(!pack_falling(&transition, 100, 98 * mib, urgent));
     assert(!pack_falling(&transition, 125, 83 * mib, urgent));

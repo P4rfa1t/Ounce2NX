@@ -23,8 +23,6 @@
 #include "o2n/fpsblock.h"
 #include "o2n/reclaim.h"
 #include "o2n/rpace.h"
-#include "o2n/zalias_probe.h"
-#include "o2n/pinfault.h"
 #include "o2n/dump.h"
 #include "o2n/gate.h"
 #include "o2n/zram.h"
@@ -1759,8 +1757,8 @@ static void supervise(Handle game_thread, bool soft_vibration)
     o2n_logfile_request_sync();
     o2n_nvn_stop_gpu_report();
 
-    O2N_INFO("svc fast paths: lock %lu unlock %lu wait %lu signal %lu",
-             (unsigned long)g_o2n_gate_stats.fast_lock, (unsigned long)g_o2n_gate_stats.fast_unlock,
+    O2N_INFO("svc fast paths: lock %lu wait %lu signal %lu",
+             (unsigned long)g_o2n_gate_stats.fast_lock,
              (unsigned long)g_o2n_gate_stats.fast_wait, (unsigned long)g_o2n_gate_stats.fast_signal);
     O2N_INFO("svc counts:");
     char line[200];
@@ -2430,10 +2428,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_passthrough_test must be on or off", O2N_GAME_INFO_NAME,
              gi->passthrough_test_bad_line);
     }
-    if (gi->zalias_probe_bad_line) {
-        FAIL("%s line %u: zalias_probe must be on or off", O2N_GAME_INFO_NAME,
-             gi->zalias_probe_bad_line);
-    }
     if (gi->present_wait_bad_line) {
         FAIL("%s line %u: gpu_present_wait must be service, game, display or alternate",
              O2N_GAME_INFO_NAME, gi->present_wait_bad_line);
@@ -2654,7 +2648,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
 
     /* 3. Module headers and layout. */
-    size_t most = 0; /* the largest module's file */
     for (uint32_t k = 0; k < g_b.dump.module_count; k++) {
         uint64_t len;
         snprintf(path, sizeof(path), "%s/%s", g_b.dump.exefs, g_b.dump.modules[k]);
@@ -2676,7 +2669,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             FAIL("%s: %s", g_b.dump.modules[k], perr);
         }
         o2n_layout_add(&g_b.lay, g_b.dump.modules[k], &h);
-        most = len > most ? len : most;
     }
     const O2nModuleLayout *last = &g_b.lay.mod[g_b.lay.count - 1];
     uint64_t modules_end = last->offset + last->size;
@@ -2689,9 +2681,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     log_memory("before load");
     o2n_logfile_pump();
 
-    /* 4. Load into the arena source, with room behind it to read each
-       module's file: a very large one does not fit the runtime's own heap. */
-    g_b.extra = O2N_ALIGN_UP(modules_end + most, O2N_HEAP_ALIGN);
+    /* 4. Load into the arena source, streaming each NSO into its decoded span. */
+    g_b.extra = O2N_ALIGN_UP(modules_end, O2N_HEAP_ALIGN);
     rc = o2n_heap_set_extra(g_b.extra, &g_b.src);
     if (R_FAILED(rc)) {
         FAIL("heap for 0x%lx bytes of modules: 0x%x", (unsigned long)g_b.extra, rc);
@@ -2869,7 +2860,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     g_b.stack_size = O2N_ALIGN_UP(np->main_stack_size ? np->main_stack_size : 0x100000, 0x1000);
     g_b.stack_src = g_b.src + g_b.lay.total_size;
     uint64_t need = O2N_ALIGN_UP(g_b.lay.total_size + g_b.stack_size, O2N_HEAP_ALIGN);
-    if (need != g_b.extra) { /* the room for the files goes back here */
+    if (need != g_b.extra) { /* resize for the final layout and stack */
         rc = o2n_heap_set_extra(need, NULL);
         if (R_FAILED(rc)) {
             FAIL("heap for patch area and stack (0x%lx bytes): 0x%x", (unsigned long)need, rc);

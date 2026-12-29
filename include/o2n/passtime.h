@@ -18,7 +18,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define O2N_PT_SHAPES 515u /* 512 classified sets plus NONE, OTHER and LATE */
+#ifndef O2N_PT_SHAPES
+#define O2N_PT_SHAPES 250u /* includes NONE, OTHER and LATE */
+#endif
 #define O2N_PT_NONE 0u  /* work before the first render-target bind */
 #define O2N_PT_OTHER 1u /* targets that found no free entry */
 /* Work after the frame ran out of timestamps: the binds after that get none,
@@ -318,6 +320,7 @@ typedef struct {
     uint64_t ticks, draws, ctr[O2N_DT_CTRS];
 } O2nDrawEnt;
 
+/* Only allocated by the runtime while draw timing is enabled. */
 typedef struct {
     O2nDrawEnt e[O2N_DT_ENTRIES];
     uint64_t frames, busy; /* sampled frames charged since the last report, their GPU busy ticks */

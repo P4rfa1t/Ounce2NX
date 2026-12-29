@@ -11,6 +11,8 @@ from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import o2n_card
+import o2n_mtp
+import o2n_wpd
 import sdftp
 
 
@@ -234,14 +236,38 @@ class WinMtpTests(unittest.TestCase):
                 command = Mock()
                 with patch.object(os, "name", "nt"), patch.object(sdftp, "REPO", str(self.repo)), \
                      patch.object(sys, "argv", ["sdftp.py", *via, "ls"]), \
-                     patch.dict(os.environ, O2N_VIA=env), patch.dict(sdftp.COMMANDS, ls=command), \
-                     patch.object(o2n_card, "mtp_card") as gio:
+                     patch.dict(os.environ, O2N_VIA=env, O2N_WIN_MTP_HELPER="0"), \
+                     patch.dict(sdftp.COMMANDS, ls=command), \
+                     patch.object(o2n_card, "mtp_card") as gio, \
+                     patch.object(o2n_mtp, "MtpCard") as raw:
                     sdftp.main()
                 gio.assert_not_called()
+                raw.assert_called_once()
                 card, args = command.call_args.args
-                self.assertIsInstance(card, o2n_card.WinMtpCard)
+                self.assertIs(card, raw.return_value)
                 self.assertEqual(args, [])
-                self.assertEqual(self.run.call_args, self.command("storages"))
+                self.run.assert_not_called()
+
+    def test_explicit_windows_helper_opt_in(self):
+        self.run.return_value = response(storage(root=True))
+        with patch.object(os, "name", "nt"), patch.dict(os.environ, O2N_WIN_MTP_HELPER="1"), \
+             patch.object(o2n_mtp, "MtpCard") as raw:
+            card = o2n_card.open_card("usb", self.repo, repo=self.repo)
+        self.assertIsInstance(card, o2n_card.WinMtpCard)
+        self.assertEqual(self.run.call_args, self.command("storages"))
+        raw.assert_not_called()
+
+
+class WpdWriteTests(unittest.TestCase):
+    def test_refusal_before_data_keeps_mtp_response(self):
+        device = Mock()
+        device.send.return_value = {o2n_wpd.P_ANSWER: 0x200F, o2n_wpd.P_CONTEXT: None}
+        session = o2n_wpd.WpdSession(device)
+        with self.assertRaises(o2n_mtp.Refused):
+            session.run("send", 0x100D, data=b"payload")
+        device.send.assert_called_once()
+        self.assertFalse(session.dead)
+
 
 
 if __name__ == "__main__":

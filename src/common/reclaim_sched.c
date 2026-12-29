@@ -1,5 +1,7 @@
 #include "o2n/reclaim_sched.h"
 #include "o2n/giveback.h"
+#include "o2n/reclaim.h"
+#include "o2n/rpace.h"
 
 O2nReclaimTier o2n_reclaim_sched_tier(uint64_t left, bool falling, bool urgent, bool failed)
 {
@@ -22,6 +24,18 @@ bool o2n_reclaim_sched_due(O2nReclaimTier tier, bool prior, uint64_t elapsed_ns,
         interval_ns = 100000000ull;
     }
     return tier == O2N_SCHED_OOM || !prior || elapsed_ns >= interval_ns;
+}
+
+bool o2n_reclaim_heap_scan_due(uint64_t left, uint64_t last_got, bool pressure,
+                               uint64_t elapsed_ns)
+{
+    /* A discovery slice covers only a few chunks. Keep it shorter than a
+       full zero-page pass, but let empty rounds rest while RAM is plentiful. */
+    if (pressure || left < O2N_RPACE_LOW) {
+        return true;
+    }
+    uint64_t every = left < O2N_RPACE_SHORT && last_got ? 50000000ull : 250000000ull;
+    return elapsed_ns >= every;
 }
 
 uint8_t o2n_reclaim_sched_empty(uint8_t previous, bool adaptive, uint64_t got, uint64_t left)

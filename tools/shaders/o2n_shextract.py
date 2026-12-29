@@ -193,6 +193,67 @@ try:
 except ImportError:
     lz4_block = _lz4_py
 
+
+def lz4_pack(d, tries=48):
+    """An LZ4 block of d. Its own packer, so that every computer gives the
+    same bytes. tries: how many earlier places it compares at each point."""
+    out, n = bytearray(), len(d)
+    last, before = {}, [-1] * 0x10000  # where four bytes were last, and before that
+
+    def long(v):
+        out.extend(b"\xff" * ((v - 15) // 255) + bytes([(v - 15) % 255]) if v >= 15 else b"")
+
+    def put(lit, dist, ln):
+        m = ln - 4 if dist else 0
+        out.append(min(len(lit), 15) << 4 | min(m, 15))
+        long(len(lit))
+        out.extend(lit)
+        if dist:
+            out.extend(struct.pack("<H", dist))
+            long(m)
+
+    def same(a, b, ln):
+        while b + ln < n - 5:  # the format ends with 5 literals or more
+            step = min(256, n - 5 - b - ln)
+            x, y = d[a + ln:a + ln + step], d[b + ln:b + ln + step]
+            if x != y:
+                return ln + next(k for k in range(step) if x[k] != y[k])
+            ln += step
+        return ln
+
+    i = start = 0
+    clean = 1 << 20
+    while i < n - 12:
+        if i > clean:  # forget what is out of reach
+            last = {k: v for k, v in last.items() if i - v <= 0xffff}
+            clean = i + (1 << 20)
+        word = d[i:i + 4]
+        at = last.get(word, -1)
+        last[word], before[i & 0xffff] = i, at
+        best = src = 0
+        for _ in range(tries):
+            if at < 0 or i - at > 0xffff:
+                break
+            if not best or d[at:at + best + 1] == d[i:i + best + 1]:
+                ln = same(at, i, 4)
+                if ln > best:
+                    best, src = ln, at
+                if best > 512:
+                    break
+            at = before[at & 0xffff]
+        if not best:
+            i += 1
+            continue
+        put(d[start:i], i - src, best)
+        for j in range(i + 1, min(i + best, i + 65, n - 12)):
+            word = d[j:j + 4]
+            before[j & 0xffff], last[word] = last.get(word, -1), j
+        i += best
+        start = i
+    put(d[start:], 0, 0)
+    return bytes(out)
+
+
 try:
     from compression import zstd as _zstd  # Python 3.14
 except ImportError:
@@ -402,8 +463,9 @@ class Found:
 
 # --- GLSLC outputs -------------------------------------------------------------
 
-def glslc_sections(d, h):
-    """The GPU code sections of the NVN2 GLSLC output at h: output +0x30 GPU
+def glslc_places(d, h):
+    """Where the GPU code sections of the NVN2 GLSLC output at h are, [(control
+    offset, length, code offset, length)]: output +0x30 GPU
     code version 0xc9 (+0x44 zero), +0x5c the output's length, +0x64 section
     count, section headers from +0xa8, 0x98 apart: {u32 size, u32 data offset,
     u32 type (0: GPU code)}, then +0x30 control offset, +0x34 code offset
@@ -427,8 +489,14 @@ def glslc_sections(d, h):
         if soff + ssz > size or co + cn > ssz or ko + kn > ssz:
             return None
         base = h + soff
-        secs.append((d[base + co:base + co + cn], d[base + ko:base + ko + kn]))
+        secs.append((base + co, cn, base + ko, kn))
     return secs
+
+
+def glslc_sections(d, h):
+    """glslc_places' (control section, code area) of each, or None."""
+    places = glslc_places(d, h)
+    return places and [(d[c:c + cn], d[k:k + kn]) for c, cn, k, kn in places]
 
 
 def glslc_shaders(d, label, found):

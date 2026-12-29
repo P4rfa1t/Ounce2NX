@@ -1,7 +1,13 @@
 """Builds a shader pack (include/o2n/nvn_pack.h) from translated shaders.
 
-usage: python3 -I tools/host/o2n_shpack.py [--part-mib N] [--base PACK | --fix-pack] <out.pack> <dksh dir>:<meta dir> [...]
+usage: python3 -I tools/host/o2n_shpack.py [--deflate] [--part-mib N] [--base PACK | --fix-pack] <out.pack> <dksh dir>:<meta dir> [...]
        python3 -I tools/host/o2n_shpack.py --sbuf-table <out.sbuf> <pack> <meta dir> [...]
+
+       python3 -I tools/host/o2n_shpack.py --compress <pack> <out.pack>
+
+All input packs may be raw, legacy LZ4 or deflate. New packs are raw by
+default. --deflate writes upstream O2NSHPK2, and --compress repacks an
+existing pack and its parts into that format.
 
 Each input pair names a folder of DKSH modules (<key>.dksh, one program each,
 as uam writes them) and a folder of the translator's resource files
@@ -82,13 +88,28 @@ buffers, the resource file whose pairs match the entry's gives the game's
 slots; entries already right are left out. The runtime applies the table
 when it loads a shader; a slot of 0xff leaves that binding unbound.
 """
+import argparse
+import collections
+import concurrent.futures
+import hashlib
 import json
 import os
 import struct
 import sys
 import tempfile
+import zlib
+from pathlib import Path
 
 MAGIC = b"O2NSHPK1"
+MAGIC_Z = b"O2NSHPK2"  # shared by deflate and legacy LZ4
+HEADER = struct.Struct("<8sII")
+INDEX = struct.Struct("<QII")
+SIZE = struct.Struct("<I")
+END_KEY = (1 << 64) - 1
+MAX_ENTRY = 64 << 20  # runtime limit for compressed and decoded entries
+PART_BYTES = 3584 << 20
+Z_GROUP, Z_LEVEL = 32, 6
+RAW, LZ4, DEFLATE = "raw", "lz4", "deflate"
 FIX_NAME = "shaders.fix.pack"  # include/o2n/nvn_pack.h O2N_PACK_FIX_NAME
 # Which uam built the pack beside it: written by tools/shaders/o2n_shbuild.py
 # after the pack, removed here whenever the pack or its fix pack changes.
@@ -294,6 +315,7 @@ MAX_PART_BYTES = (1 << 32) - 1  # offsets in O2nPackIndex are 32-bit
 
 
 def part_name(out, n):
+    out = os.fspath(out)
     if n == 0:
         return out
     base = out[:-5] if out.endswith(".pack") else out
@@ -306,11 +328,11 @@ IN_MEMORY_BYTES = 32 << 20
 class StoredEntry:
     __slots__ = ("file", "offset", "size", "graphics")
 
-    def __init__(self, file, blob):
+    def __init__(self, file, blob, graphics=None):
         self.file = file
         self.offset = file.seek(0, os.SEEK_END)
         self.size = file.write(blob)
-        self.graphics = gfx_scratch([blob])
+        self.graphics = gfx_scratch([blob]) if graphics is None else graphics
 
     def __len__(self):
         return self.size
@@ -340,16 +362,256 @@ def queue_scratch(gfx):
     return min(max(a, SMALL_SCRATCH), QUEUE_SCRATCH_CEIL)
 
 
-def split_parts(blobs, part_bytes):
+def module_at(blob):
+    ncb, ntx, nim, nsb, _flags, nc2 = struct.unpack_from("<6B", blob, 1)
+    return (8 + 2 * (ncb + ntx + nim + nsb) + 6 * nc2 + 7) & ~7
+
+
+def z_order(blob, back=False):
+    """Move each Maxwell bundle's scheduling word ahead of the instructions."""
+    at = module_at(blob)
+    code = at + struct.unpack_from("<I", blob, at + 8)[0]
+    if not at + 24 <= code <= len(blob):
+        raise ValueError("bad DKSH code offset")
+    count = (len(blob) - code) // Z_GROUP
+    if not count:
+        return blob
+    end = code + count * Z_GROUP
+    src = memoryview(blob)[code:end].cast("Q")
+    reordered = bytearray(end - code)
+    dst = memoryview(reordered).cast("Q")
+    if back:
+        dst[::4] = src[:count]
+        for i in range(3):
+            dst[i + 1::4] = src[count + i::3]
+    else:
+        dst[:count] = src[::4]
+        for i in range(3):
+            dst[count + i::3] = src[i + 1::4]
+    return b"".join((blob[:code], reordered, blob[end:]))
+
+
+def pack_entry(blob):
+    if not 0 < len(blob) <= MAX_ENTRY:
+        raise ValueError("oversized shader entry")
+    compressor = zlib.compressobj(Z_LEVEL, zlib.DEFLATED, -15)
+    packed = compressor.compress(z_order(blob)) + compressor.flush()
+    if len(packed) > MAX_ENTRY:
+        raise ValueError("oversized compressed entry")
+    return packed
+
+
+def unpack_entry(packed, size):
+    decoder = zlib.decompressobj(-15)
+    blob = decoder.decompress(packed, size + 1)
+    if len(blob) != size or not decoder.eof:
+        raise ValueError("damaged deflate entry")
+    return z_order(blob, back=True)
+
+
+def lz4_decompress_block(src, expected_size):
+    """Decode one raw LZ4 block, bounded by its recorded output size."""
+    data = bytearray()
+    pos = 0
+
+    def length(value):
+        nonlocal pos
+        if value == 15:
+            while True:
+                if pos == len(src):
+                    raise ValueError("truncated LZ4 block length")
+                extra = src[pos]
+                pos += 1
+                value += extra
+                if extra != 255:
+                    break
+        return value
+
+    while pos < len(src):
+        token = src[pos]
+        pos += 1
+        literals = length(token >> 4)
+        if pos + literals > len(src) or len(data) + literals > expected_size:
+            raise ValueError("LZ4 block literal length is out of bounds")
+        data.extend(src[pos:pos + literals])
+        pos += literals
+        if pos == len(src):
+            if len(data) != expected_size:
+                raise ValueError("LZ4 block does not match its size")
+            return bytes(data)
+
+        if pos + 2 > len(src):
+            raise ValueError("truncated LZ4 block match offset")
+        distance = struct.unpack_from("<H", src, pos)[0]
+        pos += 2
+        if not 0 < distance <= len(data):
+            raise ValueError("LZ4 block match offset is out of bounds")
+        match = length(token & 15) + 4
+        if len(data) + match > expected_size:
+            raise ValueError("LZ4 block match length is out of bounds")
+        # An overlapping match repeats the bytes before the write position.
+        start = len(data) - distance
+        seed = data[start:start + min(distance, match)]
+        repeats, tail = divmod(match, len(seed))
+        data.extend(seed * repeats)
+        data.extend(seed[:tail])
+
+    raise ValueError("LZ4 block has no final literal sequence")
+
+
+def unpack_lz4(packed):
+    size, = SIZE.unpack_from(packed)
+    if not 0 < size <= MAX_ENTRY:
+        raise ValueError("bad LZ4 decoded size")
+    try:
+        from lz4 import block
+    except ImportError:
+        return lz4_decompress_block(memoryview(packed)[SIZE.size:], size)
+    try:
+        data = block.decompress(packed)
+    except block.LZ4BlockError as e:
+        raise ValueError(str(e)) from e
+    if len(data) != size:
+        raise ValueError("damaged LZ4 entry")
+    return data
+
+
+def in_threads(work, items, n=0, *, weight=None):
+    """Yield results in order, with bounded entry count and byte read-ahead."""
+    n = n or min(8, os.cpu_count() or 2)
+    with concurrent.futures.ThreadPoolExecutor(n) as ex:
+        pending = collections.deque()
+        used = 0
+        for item in items:
+            size = weight(item) if weight else 0
+            while pending and (len(pending) >= 2 * n or used + size > IN_MEMORY_BYTES):
+                future, reserved = pending.popleft()
+                used -= reserved
+                yield future.result()
+            pending.append((ex.submit(work, item), size))
+            used += size
+        while pending:
+            future, _reserved = pending.popleft()
+            yield future.result()
+
+
+def parse_index(stream, path, *, legacy_magic=None):
+    end = stream.seek(0, os.SEEK_END)
+    stream.seek(0)
+    head = stream.read(HEADER.size)
+    if len(head) != HEADER.size:
+        raise ValueError("%s: short shader pack header" % path)
+    magic, count, word = HEADER.unpack(head)
+    if (magic not in (MAGIC, MAGIC_Z) or not 0 < count <= MAX_ENTRIES
+            or (legacy_magic is not None and magic != legacy_magic)):
+        raise ValueError("%s: invalid shader pack header" % path)
+    data = stream.read(count * INDEX.size)
+    if len(data) != count * INDEX.size:
+        raise ValueError("%s: short shader pack index" % path)
+    start = stream.tell()
+    mode = RAW
+    if magic == MAGIC_Z:
+        mode = LZ4
+        sentinel = stream.read(INDEX.size)
+        if len(sentinel) == INDEX.size and INDEX.unpack(sentinel) == (END_KEY, end, 0):
+            mode = DEFLATE
+            start += INDEX.size
+    rows = list(INDEX.iter_unpack(data))
+    index = []
+    previous = -1
+    for i, (key, off, size) in enumerate(rows):
+        stored = size
+        if mode == DEFLATE:
+            following = rows[i + 1][1] if i + 1 < count else end
+            stored = following - off
+            valid = key != END_KEY and 0 < stored <= MAX_ENTRY and 0 < size <= MAX_ENTRY
+        elif mode == LZ4:
+            valid = off % 8 == 0 and SIZE.size < stored <= MAX_ENTRY
+            size = None  # the decoded size is in the block, not in its row
+        else:
+            valid = stored > 0
+            if legacy_magic is not None:
+                valid = valid and off % 8 == 0 and stored <= MAX_ENTRY
+        if not valid or key <= previous or off < start or off + stored > end:
+            raise ValueError("%s: bad shader index at row %d" % (path, i))
+        index.append((key, off, size, stored))
+        previous = key
+    return word, mode, index
+
+
+def read_span(stream, off, size):
+    stream.seek(off)
+    data = stream.read(size)
+    if len(data) != size:
+        raise ValueError("short shader read")
+    return data
+
+
+class PackFile:
+    """Read one pack part. Index rows hold key, offset, decoded size and stored size.
+    LZ4 rows have no decoded size in their index (it lives in the payload)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.f = open(path, "rb")
+        try:
+            self.word, self.mode, self.index = parse_index(self.f, path)
+        except BaseException:
+            self.f.close()
+            raise
+        self.count = len(self.index)
+        self.z = self.mode == DEFLATE
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.f.close()
+
+    def stored(self, row):
+        return read_span(self.f, row[1], row[3])
+
+    def unpack(self, row, data):
+        try:
+            if self.mode == DEFLATE:
+                return unpack_entry(data, row[2])
+            if self.mode == LZ4:
+                return unpack_lz4(data)
+            return data
+        except (ValueError, zlib.error, struct.error) as e:
+            raise ValueError("%s: shader %016x: %s" % (self.path, row[0], e)) from e
+
+    def read(self, row, prefix=None):
+        if prefix is not None and self.mode == RAW:
+            return read_span(self.f, row[1], min(row[3], prefix))
+        blob = self.unpack(row, self.stored(row))
+        return blob if prefix is None else blob[:prefix]
+
+    def entries(self):
+        for row in self.index:
+            yield "%016x" % row[0], self.read(row)
+
+
+def pack_files(path):
+    files = []
+    for n in range(MAX_PARTS):
+        part = part_name(path, n)
+        if not os.path.exists(part):
+            break
+        files.append(part)
+    return files
+
+
+def split_parts(blobs, part_bytes, *, mode=RAW):
     """Plan consecutive parts within the runtime's count and offset limits."""
     limit = min(part_bytes, MAX_PART_BYTES)
-    parts, start, size = [], 0, 16
+    start_size = HEADER.size + (INDEX.size if mode == DEFLATE else 0)
+    parts, start, size = [], 0, start_size
     for i, blob in enumerate(blobs):
-        # One index row plus at most seven bytes of alignment per entry.
-        need = 16 + len(blob) + 7
+        need = INDEX.size + len(blob) + (7 if mode != DEFLATE else 0)
         if i > start and (i - start >= MAX_ENTRIES or size + need > limit):
             parts.append(range(start, i))
-            start, size = i, 16
+            start, size = i, start_size
         if size + need > limit:
             raise ValueError("a shader does not fit in one pack part")
         size += need
@@ -360,34 +622,202 @@ def split_parts(blobs, part_bytes):
     return parts
 
 
-def write_part(path, keys, blobs):
-    if not 0 < len(keys) <= MAX_ENTRIES or len(keys) != len(blobs):
+def write_payloads(path, keys, blobs, word, *, mode, sizes=None, replace=True, verify=None):
+    """Write one part from already encoded payloads; shared LZ4 blocks use one span."""
+    path = os.fspath(path)
+    count = len(keys)
+    if not 0 < count <= MAX_ENTRIES or count != len(blobs) or (sizes is not None and count != len(sizes)):
         raise ValueError("shader pack entry count outside runtime limits")
-    off = 16 + 16 * len(keys)
-    index = bytearray(16 * len(keys))
-    for i, (k, b) in enumerate(zip(keys, blobs)):
-        off += -off % 8
-        if off + len(b) > MAX_PART_BYTES:
-            sys.exit("pack part over 4 GiB")
-        struct.pack_into("<QII", index, i * 16, int(k, 16), off, len(b))
-        off += len(b)
+    off = HEADER.size + INDEX.size * (count + (mode == DEFLATE))
+    index, chunks, seen = bytearray(), [], {}
+    previous = -1
+    for i, (k, blob) in enumerate(zip(keys, blobs)):
+        key = int(k, 16)
+        if key <= previous or (mode == DEFLATE and key == END_KEY):
+            raise ValueError("shader pack keys must be strictly increasing")
+        previous = key
+        if not len(blob) or (mode != RAW and len(blob) > MAX_ENTRY):
+            raise ValueError("shader entry outside runtime limits")
+        if mode == DEFLATE and (sizes is None or not 0 < sizes[i] <= MAX_ENTRY):
+            raise ValueError("decoded shader entry outside runtime limits")
+        span = seen.get(id(blob)) if mode == LZ4 else None
+        if span is None:
+            pad = -off % 8 if mode != DEFLATE else 0
+            off += pad
+            span = (off, sizes[i] if sizes is not None else len(blob))
+            chunks.append((pad, blob))
+            off += len(blob)
+            if mode == LZ4:
+                seen[id(blob)] = span
+        if off > MAX_PART_BYTES:
+            raise ValueError("pack part over 4 GiB")
+        index.extend(INDEX.pack(key, *span))
+    if mode == DEFLATE:
+        index.extend(INDEX.pack(END_KEY, off, 0))
 
-    def chunks():
-        yield MAGIC + struct.pack("<II", len(keys), PACK_SCRATCH_SET | gfx_scratch(blobs))
+    def data():
+        yield HEADER.pack(MAGIC if mode == RAW else MAGIC_Z, count, word)
         yield index
-        pad = 0
-        for b in blobs:
+        for pad, blob in chunks:
             if pad:
                 yield bytes(pad)
-            yield entry_bytes(b)
-            pad = -len(b) % 8
+            yield entry_bytes(blob)
 
-    if not same_file(path, chunks(), off):
-        with open(path + ".tmp", "wb") as f:
-            for c in chunks():
-                f.write(c)
-        os.replace(path + ".tmp", path)
+    if replace and same_file(path, data(), off):
+        return off
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)), delete=False) as f:
+        temporary = f.name
+        try:
+            for chunk in data():
+                f.write(chunk)
+            f.close()
+            if verify is not None:
+                verify(temporary)
+            if replace:
+                os.replace(temporary, path)
+            elif os.name == "nt":
+                os.rename(temporary, path)  # Windows rename refuses an existing destination.
+            else:
+                # Link publishes atomically without overwriting an existing output.
+                os.link(temporary, path)
+        finally:
+            f.close()
+            if os.path.exists(temporary):
+                os.unlink(temporary)
     return off
+
+
+def deflate_blobs(blobs, staging):
+    packed = in_threads(pack_entry, (entry_bytes(blob) for blob in blobs), weight=len)
+    return [StoredEntry(staging, data, 0) for data in packed]
+
+
+def write_part(path, keys, blobs, *, mode=RAW):
+    if not 0 < len(keys) <= MAX_ENTRIES or len(keys) != len(blobs):
+        raise ValueError("shader pack entry count outside runtime limits")
+    word = PACK_SCRATCH_SET | gfx_scratch(blobs)
+    if mode == DEFLATE:
+        with tempfile.TemporaryFile() as staging:
+            packed = deflate_blobs(blobs, staging)
+            return write_payloads(path, keys, packed, word, mode=mode, sizes=list(map(len, blobs)))
+    return write_payloads(path, keys, blobs, word, mode=mode)
+
+
+def write_deflate_part(path, keys, sizes, packed, scratch):
+    """Compatibility entry point for callers that already encoded their entries."""
+    return write_payloads(path, keys, packed, PACK_SCRATCH_SET | scratch, mode=DEFLATE, sizes=sizes)
+
+
+def remove_later_parts(out, count):
+    for n in range(count, MAX_PARTS):
+        name = part_name(out, n)
+        if os.path.exists(name):
+            os.remove(name)
+
+
+def compress(paths, out, part_bytes=PART_BYTES):
+    """Repack ordered parts into deflate, staging compressed entries on disk."""
+    paths = list(paths)
+    if not paths or part_bytes <= 0:
+        raise ValueError("no shader packs or invalid part size")
+    if any(os.path.abspath(p) == os.path.abspath(out) for p in paths):
+        raise ValueError("source and output pack must differ")
+    before = sum(os.path.getsize(p) for p in paths)
+    keys, sizes, payloads, words = [], [], [], []
+    with tempfile.TemporaryFile() as staging:
+        for path in paths:
+            with PackFile(path) as pack:
+                word = pack.word
+
+                def encode(item):
+                    key, blob = item
+                    graphics = gfx_scratch([blob]) if not pack.word & PACK_SCRATCH_SET and len(paths) > 1 else 0
+                    return key, len(blob), pack_entry(blob), graphics
+
+                for key, size, data, graphics in in_threads(encode, pack.entries(), weight=lambda item: len(item[1])):
+                    if keys and key <= keys[-1]:
+                        raise ValueError("%s: its parts do not follow each other" % paths[0])
+                    keys.append(key)
+                    sizes.append(size)
+                    payloads.append(StoredEntry(staging, data, graphics))
+                    if len(paths) > 1 and not pack.word & PACK_SCRATCH_SET:
+                        word = max(word, graphics)
+                words.append(word)
+        word = words[0] if len(words) == 1 else PACK_SCRATCH_SET | max(w & ~PACK_SCRATCH_SET for w in words)
+        parts = split_parts(payloads, part_bytes, mode=DEFLATE)
+        files = []
+        temporary = []
+        try:
+            for n, idx in enumerate(parts):
+                name = part_name(out, n)
+                with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(name)), delete=False) as f:
+                    temporary.append(f.name)
+                write_payloads(temporary[-1], [keys[i] for i in idx], [payloads[i] for i in idx],
+                               word, mode=DEFLATE, sizes=[sizes[i] for i in idx])
+                files.append(name)
+            for file, name in zip(temporary, files):
+                os.replace(file, name)
+            remove_later_parts(out, len(files))
+        finally:
+            for file in temporary:
+                if os.path.exists(file):
+                    os.unlink(file)
+    return before, files
+
+
+def entries(stream, magic):
+    """Legacy compression helper: scratch word and stored-span index triples."""
+    word, _mode, index = parse_index(stream, getattr(stream, "name", "pack"), legacy_magic=magic)
+    return word, [(key, off, stored) for key, off, _size, stored in index]
+
+
+def payload(stream, row):
+    return read_span(stream, row[1], row[2])
+
+
+def compress_lz4(source, output):
+    """Legacy single-part LZ4 writer with shared blocks and verified round trips."""
+    from lz4 import block
+
+    source, output = Path(source), Path(output)
+    if output.exists() or source.resolve() == output.resolve():
+        raise FileExistsError(output)
+    with PackFile(source) as src, tempfile.TemporaryFile() as staging:
+        keys, blobs, seen = [], [], {}
+        for row in src.index:
+            if src.mode == RAW and (row[1] % 8 or row[3] > MAX_ENTRY):
+                raise ValueError("invalid shader index")
+            data = src.read(row)
+            if not 32 <= len(data) <= MAX_ENTRY:
+                raise ValueError("short or oversized module")
+            digest = hashlib.sha256(data).digest()
+            if digest not in seen:
+                compressed = block.compress(data, mode="high_compression", compression=9, store_size=True)
+                if len(compressed) > MAX_ENTRY:
+                    raise ValueError("oversized compressed entry")
+                seen[digest] = StoredEntry(staging, compressed, 0)
+            keys.append("%016x" % row[0])
+            blobs.append(seen[digest])
+
+        def verify(path):
+            with PackFile(path) as dst:
+                if dst.word != src.word or dst.count != src.count:
+                    raise ValueError("metadata mismatch")
+                for old, new in zip(src.index, dst.index):
+                    if old[0] != new[0] or src.read(old) != dst.read(new):
+                        raise ValueError("shader round trip failed")
+
+        write_payloads(output, keys, blobs, src.word, mode=LZ4, replace=False, verify=verify)
+    return len(keys), len(seen)
+
+
+def lz4_main():
+    parser = argparse.ArgumentParser(description="Compress one shader pack part for legacy LZ4 deployment.")
+    parser.add_argument("source", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    total, unique = compress_lz4(args.source, args.output)
+    print(f"{total} shaders verified, {unique} distinct blocks, {args.output.stat().st_size} bytes")
 
 
 def same_file(path, chunks, size):
@@ -403,26 +833,20 @@ def same_file(path, chunks, size):
 
 
 def pack_entries(path):
-    """(key, stage name, cbufs, sbufs) of every entry with storage buffers in a
+    """(key, stage name, sbufs) of every entry with storage buffers in a
     pack and its later parts."""
     names = {v: k for k, v in DK_STAGE.items()}
-    for n in range(MAX_PARTS):
-        p = path if n == 0 else part_name(path, n)
-        if not os.path.exists(p):
-            break
-        with open(p, "rb") as f:
-            magic, count = f.read(8), struct.unpack("<I", f.read(8)[:4])[0]
-            if magic != MAGIC:
-                sys.exit("%s: not a shader pack" % p)
-            index = [struct.unpack_from("<QII", f.read(16)) for _ in range(count)]
-            for key, off, _size in index:
-                f.seek(off)
-                st, ncb, ntx, nim, nsb = struct.unpack("<5B3x", f.read(8))
-                if not nsb:
-                    continue
-                pairs = f.read(2 * (ncb + ntx + nim + nsb))
-                sb = [tuple(pairs[i:i + 2]) for i in range(2 * (ncb + ntx + nim), len(pairs), 2)]
-                yield "%016x" % key, names[st], sb
+    for p in pack_files(path):
+        with PackFile(p) as f:
+            for row in f.index:
+                head = f.read(row, 8) if f.mode == RAW else f.read(row)
+                st, ncb, ntx, nim, nsb = struct.unpack_from("<5B3x", head)
+                if nsb:
+                    at = 8 + 2 * (ncb + ntx + nim)
+                    if f.mode == RAW:
+                        head = f.read(row, at + 2 * nsb)
+                    sb = list(struct.iter_unpack("<2B", head[at:at + 2 * nsb]))
+                    yield "%016x" % row[0], names[st], sb
 
 
 def sbuf_table(out, pack, metas):
@@ -462,35 +886,18 @@ def read_pack(path, store=None, wanted=None):
     """({key: raw entry}, [header scratch word of each part]) of a pack and
     its later parts; ValueError when it is missing or not a pack."""
     out, words = {}, []
-    for n in range(MAX_PARTS):
-        p = path if n == 0 else part_name(path, n)
-        if not os.path.exists(p):
-            if n == 0:
-                raise ValueError("%s: no such pack" % p)
-            break
-        with open(p, "rb") as f:
-            head = f.read(16)
-            if len(head) != 16 or head[:8] != MAGIC:
-                raise ValueError("%s: not a shader pack" % p)
-            count, word = struct.unpack_from("<II", head, 8)
-            words.append(word)
-            if not 0 < count <= MAX_ENTRIES:
-                raise ValueError("%s: bad entry count" % p)
-            index = f.read(16 * count)
-            if len(index) != 16 * count:
-                raise ValueError("%s: cut short" % p)
-            length = os.fstat(f.fileno()).st_size
-            for key, off, size in struct.iter_unpack("<QII", index):
-                name = "%016x" % key
-                if off < 16 + len(index) or off + size > length:
-                    raise ValueError("%s: bad entry bounds" % p)
+    files = pack_files(path)
+    if not files:
+        raise ValueError("%s: no such pack" % path)
+    for part in files:
+        with PackFile(part) as f:
+            words.append(f.word)
+            for row in f.index:
+                name = "%016x" % row[0]
                 if name in out or (wanted is not None and name not in wanted):
                     continue
-                f.seek(off)
-                b = f.read(size)
-                if len(b) != size:
-                    raise ValueError("%s: cut short" % p)
-                out[name] = store(b) if store else b
+                blob = f.read(row)
+                out[name] = store(blob) if store else blob
     return out, words
 
 
@@ -508,39 +915,24 @@ def fix_plan(out, keys, blobs):
     pack is compared entry by entry as it is read: a large pack is not held
     in memory a second time."""
     at = {int(k, 16): i for i, k in enumerate(keys) if k == "%016x" % int(k, 16)}
-    same, words = set(), []
+    same, seen, words = set(), set(), []
     try:
-        for n in range(MAX_PARTS):
-            p = out if n == 0 else part_name(out, n)
-            try:
-                f = open(p, "rb")
-            except FileNotFoundError:
-                break
-            with f:
-                head = f.read(16)
-                if len(head) != 16 or head[:8] != MAGIC:
-                    return "%s is not a shader pack" % p
-                count, word = struct.unpack_from("<II", head, 8)
-                if not word & PACK_SCRATCH_SET:
+        for part in pack_files(out):
+            with PackFile(part) as f:
+                if not f.word & PACK_SCRATCH_SET:
                     return "the pack there was written before its scratch was recorded"
-                words.append(word)
-                if 16 + 16 * count > os.fstat(f.fileno()).st_size:
-                    return "%s: cut short" % p
-                index = f.read(16 * count)
-                if len(index) != 16 * count:
-                    return "%s: cut short" % p
-                pos = 16 + len(index)
-                for key, off, size in struct.iter_unpack("<QII", index):
+                words.append(f.word)
+                for row in f.index:
+                    key, _off, size, _stored = row
+                    if key in seen:
+                        continue
+                    seen.add(key)
                     i = at.get(key)
                     if i is None:
                         return "a shader in the pack is no longer built (%016x)" % key
-                    if len(blobs[i]) == size:
-                        if pos != off:
-                            f.seek(off)
-                        if f.read(size) == entry_bytes(blobs[i]):
-                            same.add(i)
-                        pos = off + size
-    except (OSError, struct.error) as e:
+                    if (size is None or len(blobs[i]) == size) and f.read(row) == entry_bytes(blobs[i]):
+                        same.add(i)
+    except (OSError, ValueError, struct.error) as e:
         return "the pack there cannot be read (%s)" % e
     if not words:
         return "no pack there"
@@ -567,39 +959,57 @@ def remove_record(out):
 def module_has_constants(head):
     """True if the DKSH module at the start of `head` has constant data
     (its program's constbuf1), None when head is too short to tell."""
-    if len(head) < 24:
-        return None
-    poff = struct.unpack_from("<I", head, 16)[0]
-    if poff + 20 > len(head):
-        return None
-    return struct.unpack_from("<I", head, poff + 16)[0] != 0
+    constants = module_constants(head)
+    return None if constants is None else constants[1] != 0
 
 
 def entries_with_constants(path):
     """{key: True if its module has constant data} of a pack and its later
     parts, reading only the start of each entry."""
     out = {}
-    for n in range(MAX_PARTS):
-        p = path if n == 0 else part_name(path, n)
-        if not os.path.exists(p):
-            break
-        with open(p, "rb") as f:
-            head = f.read(16)
-            if len(head) != 16 or head[:8] != MAGIC:
-                raise ValueError("%s: not a shader pack" % p)
-            count = struct.unpack_from("<I", head, 8)[0]
-            index = [struct.unpack_from("<QII", f.read(16)) for _ in range(count)]
-            for key, off, size in index:
-                f.seek(off)
-                b = f.read(min(size, 1024))
-                ncb, ntx, nim, nsb, _flags, nc2 = struct.unpack_from("<6B", b, 1)
-                at = (8 + 2 * (ncb + ntx + nim + nsb) + 6 * nc2 + 7) & ~7
-                has = module_has_constants(b[at:])
-                if has is None:
-                    f.seek(off)
-                    has = module_has_constants(entry_dksh(f.read(size))) or False
-                out.setdefault("%016x" % key, has)
+    for part in pack_files(path):
+        with PackFile(part) as f:
+            for row in f.index:
+                key = "%016x" % row[0]
+                if key in out:
+                    continue
+                blob = f.read(row, 1024) if f.mode == RAW else f.read(row)
+                has = module_has_constants(entry_dksh(blob))
+                if has is None and f.mode == RAW and row[3] > len(blob):
+                    has = module_has_constants(entry_dksh(f.read(row)))
+                out[key] = bool(has)
     return out
+
+
+def module_constants(head):
+    """Offset and size of constbuf1, or None for a short module."""
+    if len(head) < 24:
+        return None
+    control, _code, poff = struct.unpack_from("<3I", head, 8)
+    if poff + 20 > len(head):
+        return None
+    off, size = struct.unpack_from("<2I", head, poff + 12)
+    return control + off, size
+
+
+def entries_with_zeros(path):
+    out = {}
+    for part in pack_files(path):
+        with PackFile(part) as f:
+            for key, blob in f.entries():
+                dksh = entry_dksh(blob)
+                off, size = module_constants(dksh) or (0, 0)
+                data = dksh[off:off + size]
+                out.setdefault(key, bool(data) and not any(data))
+    return out
+
+
+def old_dfdy_count_z(pack):
+    have = entries_with_zeros(pack)
+    fix = os.path.join(os.path.dirname(os.path.abspath(pack)), FIX_NAME)
+    if os.path.exists(fix):
+        have.update(entries_with_zeros(fix))
+    return sum(have.values())
 
 
 def old_dfdy_count(pack):
@@ -616,12 +1026,16 @@ def old_dfdy_count(pack):
     return sum(1 for v in have.values() if v)
 
 
-def update_fix(out, entries, why):
+def remove_fix(out, why):
+    update_fix(out, {}, why)
+
+
+def update_fix(out, entries, why, *, mode=RAW):
     """Keep private replacements alongside any incremental changes."""
     fix = os.path.join(os.path.dirname(os.path.abspath(out)), FIX_NAME)
     if entries:
         keys = sorted(entries)
-        return write_part(fix, keys, [entries[k] for k in keys])
+        return write_part(fix, keys, [entries[k] for k in keys], mode=mode)
     if os.path.exists(fix):
         os.remove(fix)
         print("%s removed: %s" % (fix, why))
@@ -629,16 +1043,37 @@ def update_fix(out, entries, why):
 
 def entry_dksh(blob):
     """The DKSH module inside a pack entry."""
-    ncb, ntx, nim, nsb, _flags, nc2 = struct.unpack_from("<6B", blob, 1)
-    return memoryview(blob)[(8 + 2 * (ncb + ntx + nim + nsb) + 6 * nc2 + 7) & ~7:]
+    return memoryview(blob)[module_at(blob):]
 
 
-def main():
+def split_pair(arg, nt=os.name == "nt"):
+    """'<dksh dir>:<meta dir>' as its two folders. On Windows a drive's
+    colon at the start (C:\\...) is not the one between them."""
+    start = 2 if nt and len(arg) > 2 and arg[0].isalpha() and arg[1] == ":" and \
+        arg[2] in "\\/" else 0
+    i = arg.find(":", start)
+    if i < 0:
+        sys.exit("o2n_shpack: %s is not <dksh dir>:<meta dir>" % arg)
+    return arg[:i], arg[i + 1:]
+
+
+def main(*, mode=RAW):
+    args = sys.argv[1:]
+    if args[:1] == ["--compress"]:
+        if len(args) != 3 or os.path.abspath(args[1]) == os.path.abspath(args[2]):
+            sys.exit(__doc__)
+        try:
+            before, files = compress(pack_files(args[1]) or args[1:2], args[2])
+            print("%s: %.1f -> %.1f MiB" % (", ".join(files), before / 2**20,
+                                           sum(os.path.getsize(p) for p in files) / 2**20))
+        except (OSError, ValueError, struct.error) as e:
+            sys.exit(str(e))
+        return
     with tempfile.TemporaryFile() as staging:
-        _pack(staging)
+        _pack(staging, mode)
 
 
-def _pack(staging):
+def _pack(staging, mode):
     remaining = IN_MEMORY_BYTES
 
     def store(blob):
@@ -654,14 +1089,17 @@ def _pack(staging):
             sys.exit(__doc__)
         sbuf_table(args[1], args[2], args[3:])
         return
-    part_bytes = 3584 << 20
+    part_bytes = PART_BYTES
     base = None
     fix_mode = False
     swaps = {}
     push_buffers = {}
     tiled_uploads = set()
     while args[:1] in (["--part-mib"], ["--base"], ["--fix-pack"], ["--swap-pack"],
-                       ["--push-buffers"], ["--tiled-uploads"]):
+                       ["--push-buffers"], ["--tiled-uploads"], ["--deflate"]):
+        if args[0] == "--deflate":
+            mode, args = DEFLATE, args[1:]
+            continue
         if args[0] == "--swap-pack":
             if len(args) < 3:
                 sys.exit(__doc__)
@@ -696,12 +1134,7 @@ def _pack(staging):
     chosen = {}
     skipped = dropped = 0
     for p in pairs:
-        drive, dirs = os.path.splitdrive(p)
-        # A single-letter relative folder can also look like a drive prefix.
-        if not dirs.startswith(("/", "\\")) or ":" not in dirs:
-            drive, dirs = "", p
-        dk, meta_dir = dirs.split(":", 1)
-        dk = drive + dk
+        dk, meta_dir = split_pair(p)
         for name in sorted(os.listdir(dk)):
             if not name.endswith(".dksh"):
                 continue
@@ -772,11 +1205,11 @@ def _pack(staging):
         if isinstance(plan, list):
             if not plan:
                 print("%s: all %d shaders as they are in the pack" % (out, len(keys)))
-                update_fix(out, swaps, "no shader differs from the pack's")
+                update_fix(out, swaps, "no shader differs from the pack's", mode=mode)
                 return
             fix = os.path.join(os.path.dirname(os.path.abspath(out)), FIX_NAME)
             swaps.update((keys[i], blobs[i]) for i in plan)
-            fsize = update_fix(out, swaps, "")
+            fsize = update_fix(out, swaps, "", mode=mode)
             print("%s: %d of %d shaders differ from %s (%.1f MiB); its parts are left as they "
                   "are" % (fix, len(plan), len(keys), out, fsize / 2**20))
             if refused:
@@ -784,23 +1217,25 @@ def _pack(staging):
                       "(%s)" % (len(refused), " ".join(refused)))
             return
         print("%s: the whole pack is written: %s" % (out, plan))
-    # Consecutive keys per part, bounded by both file size and runtime count.
     try:
-        parts = split_parts(blobs, part_bytes)
-    except ValueError as exc:
+        with tempfile.TemporaryFile() as encoded:
+            sizes = list(map(len, blobs)) if mode == DEFLATE else None
+            payloads = deflate_blobs(blobs, encoded) if mode == DEFLATE else blobs
+            parts = split_parts(payloads, part_bytes, mode=mode)
+            off = 0
+            for n, idx in enumerate(parts):
+                name = part_name(out, n)
+                word = PACK_SCRATCH_SET | gfx_scratch([blobs[i] for i in idx])
+                psize = write_payloads(name, [keys[i] for i in idx], [payloads[i] for i in idx],
+                                       word, mode=mode, sizes=[sizes[i] for i in idx] if sizes else None)
+                off += psize
+                if len(parts) > 1:
+                    print("%s: part %d, %d shaders, %.1f MiB" % (name, n, len(idx), psize / 2**20))
+    except (ValueError, struct.error) as exc:
         sys.exit(str(exc))
-    off = 0
-    for n, idx in enumerate(parts):
-        psize = write_part(part_name(out, n), [keys[i] for i in idx], [blobs[i] for i in idx])
-        off += psize
-        if len(parts) > 1:
-            print("%s: part %d, %d shaders, %.1f MiB" % (part_name(out, n), n, len(idx),
-                                                       psize / 2**20))
-    for n in range(len(parts), MAX_PARTS):
-        if os.path.exists(part_name(out, n)):
-            os.remove(part_name(out, n))
+    remove_later_parts(out, len(parts))
     if main_pack:
-        update_fix(out, swaps, "the pack holds its shaders")
+        update_fix(out, swaps, "the pack holds its shaders", mode=mode)
     by = {}
     for k in keys:
         by[stages[k]] = by.get(stages[k], 0) + 1

@@ -108,12 +108,12 @@ class Wave2B(unittest.TestCase):
                      "UI.bntx", "Font.bntx", "Bustup.bntx", "LUT.bntx", "unrelated.mp4"):
             with (self.root / name).open("wb") as f:
                 f.truncate(engine.MIB)
+        (self.root / "tiny.bntx").write_bytes(b"tiny")
         before = sorted(self.root.iterdir())
         with patch.object(engine, "asset_root", return_value=self.root), patch.object(engine, "emit"):
             result = engine.COMMANDS["audit-assets"](["game"])
         self.assertEqual(sorted(self.root.iterdir()), before)
-        self.assertEqual(result, dict(total_mib=9, candidate_count=5, protected_count=4,
-                                      audio_mib=1, estimated_savings_mib=1))
+        self.assertEqual(result, dict(candidate_count=3, candidate_mib=2, protected_count=4))
 
     def test_verified_overlay_and_failed_rerun(self):
         root = self.root / "romfs"
@@ -150,10 +150,9 @@ class Wave2B(unittest.TestCase):
             with self.assertRaises(engine.Failure):
                 engine.push_asset_image(sd, None, "profile", "game", [], stamp)
 
-    def test_encoder_and_size_validation(self):
-        for name in ("auto", "nvenc", "qsv", "amf", "off"):
-            self.assertEqual(engine.movie_encoder_args(name), ["--hwaccel", name])
-        with self.assertRaises(engine.Failure):
-            engine.movie_encoder_args("unknown")
+    def test_movie_options_and_size_validation(self):
+        for fps, expected in (("original", "30"), ("60", "30"), ("30", "30"), ("", "30"), ("24", "24")):
+            self.assertEqual(engine.movie_options({"movie_size": "960x540", "movie_fps": fps}),
+                             {"size": "960x540", "fps": expected})
         with self.assertRaises(engine.Failure):
             engine.cmd_slim_assets(["game", "--max-size", "2048"])

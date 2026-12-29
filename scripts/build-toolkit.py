@@ -62,8 +62,8 @@ has nothing else), and may need no newer glibc and libstdc++ than Ubuntu
 build a release's tools on such a system. On Windows every
 program may import only the DLLs of Windows itself or ones beside it (the
 .NET runtime's): the build scripts link the MinGW runtime statically. On
-Linux those are the ones WINDOWS_DLLS lists. On macOS every program may link
-only macOS' own libraries or ones beside it, runs on macOS 12 or newer and is
+both build hosts those are checked against the inbox DLL list in
+scripts/o2n_pe.py. On macOS every program may link only macOS' own libraries or ones beside it, runs on macOS 12 or newer and is
 signed, at least ad hoc (scripts/o2n_macho.py).
 --allow-libs skips these checks, for a local test only.
 """
@@ -72,23 +72,19 @@ import argparse
 import hashlib
 import json
 import os
-if os.name == "nt" and __name__ == "__main__":
-    import runpy
-    runpy.run_path(os.path.join(os.path.dirname(__file__), "build-toolkit-msys.py"), run_name="__main__")
-    raise SystemExit
-
-import platform
 import re
 import shutil
 import subprocess
 import sys
 import time
 import zipfile
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import o2n_macho  # noqa: E402
 import o2n_nso  # noqa: E402
+import o2n_pe  # noqa: E402
 import o2n_avc_source  # noqa: E402
 
 # Windows' tools: on Windows, and on Linux where the build scripts made them.
@@ -99,7 +95,6 @@ EXE = ".exe" if WINDOWS else ""
 # The libusb the toolkit carries (Install over USB; on macOS, USB copies):
 # these systems have none.
 LIBUSB = "libusb-1.0.dll" if WINDOWS else "libusb-1.0.dylib" if MACOS else None
-OBJDUMP = "x86_64-w64-mingw32-objdump" if CROSS else "objdump"
 # Libraries every Linux system has.
 PLAIN_LIBS = re.compile(r"^(linux-vdso\.so\.1|linux-gate\.so\.1|ld-linux[-\w.]*\.so\.\d|"
                         r"libc\.so\.6|libm\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so\.1|"
@@ -131,14 +126,36 @@ def devkitpro_tool(name):
     own = os.path.join(ROOT, "external", "bin", name + EXE)
     if os.path.isfile(own):
         return own
-    if CROSS:
-        return None  # devkitPro's here are Linux's
+    if WINDOWS:
+        return None  # use the pinned Windows tools
     found = shutil.which(name)
     if found:
         return found
     dkp = os.environ.get("DEVKITPRO", "/opt/devkitpro")
     p = os.path.join(dkp, "tools", "bin", name + EXE)
     return p if os.path.isfile(p) else None
+
+
+def windows_switch_tools():
+    """Record and verify the pinned source revision of the Windows switch-tools."""
+    script = Path(ROOT, "scripts", "build-switch-tools.sh").read_text(encoding="utf-8")
+    url = re.search(r"^ST_URL=(\S+)$", script, re.M)
+    commit = re.search(r"^ST_COMMIT=([a-f0-9]{40})$", script, re.M)
+    if not url or not commit:
+        die("scripts/build-switch-tools.sh does not name a URL and commit")
+    revision = commit[1]
+    for tool in ("npdmtool", "nacptool"):
+        if CROSS:
+            valid = "commit " + revision[:12] + "," in built_version("switch-tools.version")
+        else:
+            valid = built_version(tool + ".exe.commit") == revision
+        if not valid:
+            die("run scripts/build-switch-tools.sh to build %s.exe at %s" % (tool, revision[:12]))
+    checkout = Path(ROOT, "external", "switch-tools-src")
+    r = subprocess.run(["git", "-C", checkout, "rev-parse", "HEAD"], capture_output=True, text=True)
+    if r.returncode or r.stdout.strip() != revision:
+        die("external/switch-tools-src is not at commit %s" % revision[:12])
+    return {"url": url[1], "commit": revision, "license": "ISC"}
 
 
 def pinned_hacbrewpack():
@@ -290,6 +307,7 @@ HBP_SOURCE_README = """The source of the hacBrewPack in the Ounce2NX toolkit (GP
   build-hacbrewpack.sh        how the binary was built from these: the
                               settings it turns on in Mbed TLS's config.h,
                               and the make calls
+  build-hacbrewpack-msys.sh   the native Windows build, without --onepass
   windows/                    what it uses for Windows and macOS: env.sh,
                               and the manifest linked into the Windows
                               program (o2n.rc, o2n.manifest)
@@ -309,8 +327,10 @@ def hacbrewpack_source(out):
             return ""
     own = {n: open(os.path.join(ROOT, "tools", "hacbrewpack", n), "rb").read()
            for n in ("onepass.c", "onepass.h", "onepass.patch")}
-    if stamp(".commit") != commit or stamp(".mbedtls") != mbed or \
-            stamp(".onepass") != hashlib.sha256(b"".join(own.values())).hexdigest():
+    # The native MSYS2 build uses the unpatched hacBrewPack.
+    if stamp(".commit") != commit or stamp(".mbedtls") != mbed or (
+            os.name != "nt" and
+            stamp(".onepass") != hashlib.sha256(b"".join(own.values())).hexdigest()):
         die("external/bin/hacbrewpack was not built from commit %s with Mbed TLS %s (run "
             "scripts/build-hacbrewpack.sh)" % (commit[:12], mbed))
     src = os.path.join(ROOT, "external", "hacBrewPack-src")
@@ -339,6 +359,8 @@ def hacbrewpack_source(out):
         for arc, data in [("README.txt", readme.encode()),
                           ("build-hacbrewpack.sh",
                            open(os.path.join(ROOT, "scripts", "build-hacbrewpack.sh"), "rb").read()),
+                          ("build-hacbrewpack-msys.sh",
+                           Path(ROOT, "scripts", "build-hacbrewpack-msys.sh").read_bytes()),
                           (os.path.basename(tar), open(tar, "rb").read())] + \
                 [("onepass/" + n, data) for n, data in own.items()] + windows:
             zi = zipfile.ZipInfo(arc, when)
@@ -350,7 +372,7 @@ def hacbrewpack_source(out):
                   "mbedtls": mbed}
 
 
-def collect():
+def collect(switch_build=None):
     """[(path in the toolkit, file on disk)]."""
     out = []
 
@@ -359,7 +381,8 @@ def collect():
             die("%s is missing (%s)" % (rel, how))
         out.append((rel, src))
 
-    need("build/o2n-game.nso", os.path.join(ROOT, "build", "o2n-game.nso"), "make")
+    switch_build = switch_build or os.path.join(ROOT, "build")
+    need("build/o2n-game.nso", os.path.join(switch_build, "o2n-game.nso"), "make")
     try:
         stock = o2n_nso.built_with_stock_uam(out[-1][1])
     except (OSError, ValueError) as e:
@@ -368,12 +391,19 @@ def collect():
         die("build/o2n-game.nso was built without Ounce2NX's uam, so its present upscalers are "
             "off: build external/bin/o2n-uam (scripts/build-shader-tools.sh --uam-only), then "
             "make clean and make")
-    need("build/Ounce2NX.nro", os.path.join(ROOT, "build", "Ounce2NX.nro"), "make app")
+    need("build/Ounce2NX.nro", os.path.join(switch_build, "Ounce2NX.nro"), "make app")
     need("external/bin/hacbrewpack" + EXE,
          os.path.join(ROOT, "external", "bin", "hacbrewpack" + EXE), "scripts/build-hacbrewpack.sh")
     if WINDOWS:
         rel = "external/bin/o2n-mtp.exe"
         need(rel, os.path.join(ROOT, rel), "scripts/build-mtp.sh")
+        decoder = "external/bin/o2n_ooz.dll"
+        if os.path.isfile(os.path.join(ROOT, decoder)):
+            need(decoder, os.path.join(ROOT, decoder), "scripts/build-ooz.sh")
+            for path in ("scripts/build-ooz.sh", "tools/shaders/o2n_shextract.py",
+                         "tools/shaders/ooz/Cargo.toml", "tools/shaders/ooz/Cargo.lock",
+                         "tools/shaders/ooz/src/lib.rs"):
+                need("build/ooz-source/" + path, os.path.join(ROOT, path), "restore the decoder sources")
     if WINDOWS or sys.platform.startswith("linux"):
         rel = "external/bin/o2n-zbic" + EXE
         need(rel, os.path.join(ROOT, rel), "make zbic")
@@ -403,10 +433,12 @@ def collect():
     xlate = os.path.join(ROOT, "external", "xlate")
     if not os.path.isfile(os.path.join(xlate, "o2n_xlate.dll")):
         die("external/xlate/o2n_xlate.dll is missing (make shader-tools)")
-    if not any(os.path.isfile(os.path.join(xlate, n))
-               for n in ("libcoreclr.so", "coreclr.dll", "libcoreclr.dylib")):
+    runtime = "coreclr.dll" if WINDOWS else "libcoreclr.dylib" if MACOS else "libcoreclr.so"
+    if not os.path.isfile(os.path.join(xlate, runtime)):
         die("external/xlate does not carry the .NET runtime (O2N_XLATE_SELF_CONTAINED=1 "
             "make shader-tools)")
+    if WINDOWS and not os.path.isfile(os.path.join(xlate, "o2n_xlate.exe")):
+        die("external/xlate/o2n_xlate.exe is missing (make shader-tools)")
     for dirpath, dirs, files in os.walk(xlate):
         dirs.sort()
         for f in sorted(files):
@@ -420,17 +452,6 @@ def collect():
 
 # Run as programs, outside external/bin.
 EXECUTABLES = ("external/xlate/o2n_xlate", "external/xlate/o2n_xlate.exe")
-
-# DLLs in every Windows 10's and 11's System32, as far as the programs here
-# import them: what a build on Linux checks against.
-WINDOWS_DLLS = {
-    "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "cfgmgr32.dll", "comctl32.dll",
-    "comdlg32.dll", "crypt32.dll", "dbghelp.dll", "dwmapi.dll", "gdi32.dll", "hid.dll",
-    "imm32.dll", "iphlpapi.dll", "kernel32.dll", "mscoree.dll", "msvcrt.dll", "ncrypt.dll",
-    "ntdll.dll", "ole32.dll", "oleaut32.dll", "opengl32.dll", "secur32.dll", "setupapi.dll",
-    "shell32.dll", "shlwapi.dll", "ucrtbase.dll", "user32.dll", "version.dll", "winmm.dll",
-    "wlanapi.dll", "ws2_32.dll",
-}
 
 # The oldest Linux a toolkit is for: Ubuntu 22.04.
 OLDEST = {"GLIBC": (2, 35), "GLIBCXX": (3, 4, 30)}
@@ -477,34 +498,29 @@ def check_libs(files):
 
 
 def check_dlls(files):
-    """Windows: each program imports only DLLs every Windows has (System32,
-    and the API sets) or one beside it (the .NET runtime's own), not a
-    MinGW one (libstdc++-6.dll, libgcc_s_seh-1.dll, libwinpthread-1.dll):
-    link those statically. Read with binutils' objdump."""
-    if not shutil.which(OBJDUMP):
-        die("%s (binutils) is needed to check the programs' DLLs" % OBJDUMP)
-    system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    """Check Windows PE imports against the DLLs shipped beside each binary."""
+    try:
+        count = o2n_pe.validate(files)
+    except ValueError as e:
+        die("Windows PE imports:\n  %s" % e)
+    if not count:
+        die("no PE files to check")
+    print("build-toolkit: Windows PE imports verified for %d files" % count)
 
-    def windows_own(dll):
-        return dll.lower() in WINDOWS_DLLS if CROSS else os.path.isfile(os.path.join(system, dll))
-    bad = []
-    for rel, src in files:
-        with open(src, "rb") as f:
-            if f.read(2) != b"MZ":
-                continue
-        r = subprocess.run([OBJDUMP, "-p", src], capture_output=True, text=True)
-        if r.returncode != 0:
-            die("%s -p %s failed: %s" % (OBJDUMP, src, r.stderr.strip()))
-        here = os.path.dirname(os.path.abspath(src))
-        for dll in re.findall(r"^\s*DLL Name: (\S+)", r.stdout, re.M):
-            low = dll.lower()
-            if low.startswith(("api-ms-win-", "ext-ms-")) or windows_own(dll) or \
-                    os.path.isfile(os.path.join(here, dll)):
-                continue
-            bad.append("%s imports %s" % (rel, dll))
-    if bad:
-        die("not every Windows system has these:\n  " + "\n  ".join(sorted(set(bad))) +
-            "\n(link them statically, or --allow-libs for a local test)")
+
+def check_paths(paths):
+    """Expand Windows --check directories and DLLs beside explicit files."""
+    if not WINDOWS:
+        return [(f, f) for f in paths]
+    files = {}
+    for path in map(Path, paths):
+        path = path.resolve()
+        if path.is_dir():
+            files.update((p.as_posix(), p) for _, p in o2n_pe.tree_files(path))
+        else:
+            files[path.as_posix()] = path
+            files.update((p.as_posix(), p) for p in path.parent.glob("*.dll"))
+    return list(files.items())
 
 
 def check_macho(files):
@@ -523,17 +539,38 @@ def check(files):
     (check_dlls if WINDOWS else check_macho if MACOS else check_libs)(files)
 
 
+def fix_windows_licence_names(folder):
+    """Give the two MinGW runtime notices distinct Windows filenames."""
+    folder = Path(folder)
+    for name in ("MinGW-w64-runtime.txt", "mingw-w64-runtime.txt"):
+        path = folder / name
+        if path.exists():
+            path.unlink()
+    for name in ("MinGW-w64-runtime.txt", "mingw-w64-runtime-cross.txt"):
+        shutil.copyfile(Path(ROOT, "third_party", "licenses", name), folder / name)
+    index = folder / "README.txt"
+    index.write_text(index.read_text(encoding="utf-8").replace(
+        "mingw-w64-runtime.txt", "mingw-w64-runtime-cross.txt"), encoding="utf-8", newline="\n")
+
+
 def licences(files):
     """Adds build/licenses/: the licence texts of what the toolkit holds,
     with their index (scripts/collect-licenses.py)."""
     tmp = os.path.join(ROOT, "build", "toolkit-licenses")
     shutil.rmtree(tmp, ignore_errors=True)
-    sets = ["settings", "runtime", "tools"] + (["windows-tools", "windows-mtp"] if WINDOWS else []) + \
-        (["macos-tools"] if MACOS else [])
+    sets = ["settings", "runtime", "tools"]
+    if WINDOWS:
+        sets += ["windows-tools", "windows-mingw", "windows-switch-tools", "windows-mtp"]
+        if any(rel == "external/bin/o2n_ooz.dll" for rel, _ in files):
+            sets.append("ooz")
+    elif MACOS:
+        sets.append("macos-tools")
     r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "scripts", "collect-licenses.py")]
                        + sets + ["--out", tmp])
     if r.returncode:
         die("the licence texts are incomplete (scripts/collect-licenses.py)")
+    if WINDOWS:
+        fix_windows_licence_names(tmp)
     for dirpath, dirs, names in os.walk(tmp):
         dirs.sort()
         for n in sorted(names):
@@ -545,11 +582,17 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--commit", help="the checkout's commit (default: git rev-parse HEAD)")
     ap.add_argument("--out", default=os.path.join(ROOT, "dist"))
+    ap.add_argument("--switch-build", default=os.path.join(ROOT, "build"), metavar="DIR",
+                    help="directory containing o2n-game.nso and Ounce2NX.nro")
+    ap.add_argument("--source-tree", help="local Git tree ID, used as the toolkit's identity")
     ap.add_argument("--allow-libs", action="store_true")
     ap.add_argument("--check", nargs="+", metavar="FILE")
     a = ap.parse_args()
     if a.check:
-        check([(f, f) for f in a.check])
+        if a.allow_libs:
+            print("build-toolkit: dependency checks skipped (--allow-libs)")
+            return
+        check(check_paths(a.check))
         print("build-toolkit: %d file(s) %s" % (
             len(a.check), "need only Windows' own DLLs" if WINDOWS else
             "run on macOS %d.%d and newer" % o2n_macho.OLDEST if MACOS else
@@ -557,6 +600,14 @@ def main():
         return
     a.out = os.path.abspath(a.out)  # git -C runs elsewhere
     commit = a.commit
+    if a.source_tree:
+        if commit and commit != a.source_tree:
+            die("--commit and --source-tree name different identities")
+        r = subprocess.run(["git", "-C", ROOT, "cat-file", "-t", a.source_tree],
+                           capture_output=True, text=True)
+        if r.returncode or r.stdout.strip() != "tree":
+            die("--source-tree requires a Git tree ID")
+        commit = a.source_tree
     if not commit:
         r = subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"], capture_output=True,
                            text=True)
@@ -564,7 +615,9 @@ def main():
     if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
         die("no commit (give --commit SHA)")
     osn, arch = system_tag()
-    files = collect()
+    if WINDOWS and arch != "x86_64":
+        die("the Windows toolkit targets x86_64")
+    files = collect(a.switch_build)
     try:
         source = o2n_avc_source.verify(os.path.join(ROOT, "external", o2n_avc_source.NAME))
     except ValueError as e:
@@ -574,7 +627,7 @@ def main():
         check(files)
     licences(files)
     os.makedirs(a.out, exist_ok=True)
-    sources = {}
+    sources = {"switch_tools": windows_switch_tools()} if WINDOWS else {}
     source_zips = []
     for part, write in [("hacbrewpack", hacbrewpack_source), ("ffmpeg", ffmpeg_source)] + \
             ([("libusb", libusb_source)] if LIBUSB else []):

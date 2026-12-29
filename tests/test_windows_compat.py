@@ -354,7 +354,7 @@ class EngineTests(TemporaryTreeTests):
                 patch.object(o2n_shbuild, "uam_reaches", return_value=True) as reaches:
             self.assertEqual(o2n_shbuild.uam_path(root, str(uam)), str(exe))
             self.assertTrue(o2n_engine.uam_changed("sample", {"uam": "old", "uam_id": "id"}))
-            reaches.assert_called_once_with(str(exe), "old", "id")
+            reaches.assert_called_once_with(str(exe), "old", "id", [])
 
     def test_uam_changed_reads_utf8_tools_stamp(self):
         build = self.root / "build"
@@ -413,10 +413,11 @@ class EngineTests(TemporaryTreeTests):
                         patch.object(o2n_shextract.os, "name", platform), \
                         patch.object(sys, "argv", ["extract", *options, str(exefs), str(romfs),
                                                    str(self.root / "out")]):
+                    pool.reset_mock()
                     with self.assertRaises(InterruptedError):
                         o2n_shextract.main()
-                    pool.assert_called_once_with(expected)
-                    pool.reset_mock()
+                    pool.assert_called_once_with(expected, initializer=o2n_shextract.set_zstd_dictionaries,
+                                                 initargs=([],))
 
 
 class LocalCardTests(TemporaryTreeTests):

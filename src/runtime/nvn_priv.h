@@ -19,6 +19,20 @@
 #include "o2n/nvn_ops.h"
 #include "o2n/util.h"
 
+/* A white placeholder is a valid sampled image at any registered ID.
+   Image bindings can write, so they must never reach its shared storage. */
+static inline bool o2n_nvn_dummy_store(bool image, uint64_t dummy, uint64_t addr)
+{
+    return image && dummy && addr == dummy;
+}
+
+static inline bool o2n_nvn_replay_bad_tic(bool image, uint64_t dummy, const uint32_t *tic,
+                                          uint64_t failed, bool (*mapped)(uint64_t))
+{
+    uint64_t addr = o2n_nvn_tic_address(tic);
+    return !o2n_nvn_tic_valid(addr, failed, mapped) || o2n_nvn_dummy_store(image, dummy, addr);
+}
+
 /* Deferred maps preserve existing CPU attributes. Ordinary range padding
    still excludes device mappings, even if the new block is uncached. */
 static inline uint32_t o2n_nvn_resident_attrs(bool padding, bool uncached,
@@ -1662,7 +1676,7 @@ typedef struct {
        0), the last list sent did (bit 1). Another queue's later list may
        signal it, so the service thread does not wait for this queue. */
     uint8_t ev_wait;
-    uint32_t desc_gen; /* the service thread's g_desc_gen when it last dropped its headers */
+    uint32_t desc_gen; /* descriptor generation last invalidated on this queue */
 } NvnQueueHost;
 
 /* Swapchain images at most: as many as the game's window has textures

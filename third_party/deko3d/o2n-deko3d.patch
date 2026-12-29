@@ -15,7 +15,7 @@
  		m_ctrlChunkFree = m_ctrlChunkCur;
  		m_ctrlChunkCur = nullptr;
  	}
-@@ -365,1 +371,70 @@
+@@ -365,1 +371,57 @@
  }
 +
 +extern "C" void o2n_dk_flush_graphics_image_stores(DkCmdBuf obj)
@@ -39,19 +39,6 @@
 +	w.reserveAdd(MakeIncreasingCmd(Subchannel3D, colorTarget0,
 +		0u, 0u, 64u, 0u, 0u, 0u, 1u, 0u, 0u),
 +		MakeInlineCmd(Subchannel3D, colorTargetSelect, 1));
-+}
-+
-+// Ounce2NX: the 3D engine's render enable (SetRenderEnableA-C, methods
-+// 0x1550-0x1558), which deko3d has no call for: NVN's conditional rendering.
-+// mode: 0 never, 1 always, 2 if the value at iova is not zero, 3 if the
-+// 64-bit values at iova and iova + 16 are equal, 4 if they differ. Draws and
-+// clears follow it; compute and the copy engine do not.
-+extern "C" void o2n_dkCmdBufSetRenderEnable(DkCmdBuf obj, uint32_t mode, DkGpuAddr iova)
-+{
-+	DK_ENTRYPOINT(obj);
-+	CmdBufWriter w{obj};
-+	w.reserve(4);
-+	w << MakeIncreasingCmd(Subchannel3D, 0x1550/4, uint32_t(iova >> 32), uint32_t(iova), mode);
 +}
 +
 +// Ounce2NX: a wait between the 3D engine and the copy engine, which run

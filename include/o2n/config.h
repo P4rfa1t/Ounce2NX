@@ -624,8 +624,6 @@ typedef struct {
     bool zram_hot_backoff;
     uint32_t zram_store_mib; /* lazy heap compressed store: 32 (default) or 64 */
     uint32_t zram_applet_mib; /* physical ZRAM transfer ceiling, zero disables */
-    /* Legacy alias setting, parsed for compatibility only. */
-    bool zram_parallel;
     /* shader_prefetch_mib (0..64, default 0): how much the shader prefetch
        keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
        entries. */
@@ -653,7 +651,6 @@ typedef struct {
     uint32_t diag_hold_frame;
     bool has_hold_frame;
     bool diag_ui_dst_alpha_bypass, has_ui_bypass;
-    bool hide_dlc_settings; /* Settings UI only. Does not change DLC state. */
     bool disable_selftest_cache;
     bool docked_as_handheld;
     bool diag_ui_bisect; /* Per-game only. Requires diagnostics. */
@@ -1076,9 +1073,6 @@ typedef struct {
        sets passthrough_test_bad_line; the boot refuses. */
     uint32_t passthrough_test;
     uint32_t passthrough_test_bad_line;
-    /* Legacy boot probe setting. Validate old files without enabling the probe. */
-    uint32_t zalias_probe;
-    uint32_t zalias_probe_bad_line;
     /* gpu_present_wait = service | game | display | alternate (default
        service; O2N_PRESENT_WAIT_*): who waits for the display. service: the
        graphics service thread waits for a swapchain image at each present,

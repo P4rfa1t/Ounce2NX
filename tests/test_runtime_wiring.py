@@ -83,10 +83,22 @@ class TestRuntimeWiring(unittest.TestCase):
         engine_cpp = read_repo("src/gui/engine.cpp")
         settings_tab = read_repo("src/gui/settings_tab.cpp")
         games_tab = read_repo("src/gui/games_tab.cpp")
+        movies = read_repo("tools/host/o2n_movies.py")
+        engine = runpy.run_path(os.path.join(REPO, "tools", "engine", "o2n_engine.py"))
         self.assertIn("O2N_MOVIE_SPEED", engine_cpp)
-        self.assertIn("movie_encoder", engine_cpp)
         self.assertIn("gui/settings/movie_speed", settings_tab)
-        self.assertIn("--hwaccel", games_tab)
+        self.assertIn('setLocal(folder, "movie_size", movieSizes()[i])', games_tab)
+        self.assertNotIn("--hwaccel", games_tab)
+        self.assertNotIn('"movie_fps"', games_tab)
+        self.assertNotIn("gui/settings/movie_encoder", settings_tab)
+        for size in ("1280x720", "960x540", "640x360"):
+            with self.subTest(size=size):
+                self.assertIn(f'"{size}"', games_tab)
+                self.assertEqual(engine["movie_options"]({"movie_size": size, "movie_fps": "original"}),
+                                 {"size": size, "fps": "30"})
+        self.assertIn('"-c:v", "libvpx-vp9"', movies)
+        self.assertIn('ap.add_argument("--hwaccel"', movies)
+        self.assertIn("choose_encoder(a.hwaccel, ffmpeg, a.crf)", movies)
 
     def test_title_inis_never_reads_local_profile(self):
         script = runpy.run_path(os.path.join(REPO, "scripts", "title-inis.py"))
@@ -123,6 +135,8 @@ class TestRuntimeWiring(unittest.TestCase):
                     self.assertIn("zram_applet_mib = 96\n", ini)
                 else:
                     self.assertNotIn("zram_applet_mib", ini)
+                for key in ("zram_parallel", "zalias_probe", "hide_dlc_settings"):
+                    self.assertNotIn(key + " =", ini)
                 for line in ini.splitlines():
                     if line.startswith("memory_pack_card_mib = "):
                         expected = "768" if folder in card_768 else "512"
@@ -155,7 +169,10 @@ class TestRuntimeWiring(unittest.TestCase):
         resume = reclaim.split("static bool resume_game", 1)[1].split("\n}", 1)[0]
         self.assertIn("o2n_gate_resume_threads(game->stopped, game->n)", resume)
         pairs = re.findall(r"resume_game\(&game\)[^;]*;[^{}]*?o2n_pause_unlock\(\);", reclaim)
-        self.assertEqual(len(pairs), reclaim.count("pause_game(&game)"))
+        publish = reclaim.split("uint64_t o2n_reclaim_lazy_publish", 1)[1].split("\n}", 1)[0]
+        self.assertIn("alias || !pause_game(&game)", publish)
+        self.assertRegex(publish, r"if \(!alias\) \{[^}]*resume_game\(&game\);\s*\}\s*o2n_pause_unlock\(\);")
+        self.assertEqual(len(pairs) + 1, reclaim.count("pause_game(&game)"))
 
 
 if __name__ == "__main__":

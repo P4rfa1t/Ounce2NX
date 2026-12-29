@@ -1901,7 +1901,6 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->ring_spill = true;
     gi->replay_keep = O2N_REPLAY_KEEP_ON;
     gi->zram_pools = true;
-    gi->zram_parallel = true;
     gi->map_headroom_mib = 128;
     gi->shader_prefetch_mib = 0;
     gi->shader_memory_compact = false;
@@ -2214,8 +2213,9 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             gi->has_hold_frame = true;
         } else if (strcmp(key, "selftest_cache") == 0) {
             gi->disable_selftest_cache = lookup(val, k_onoff, 2) == 0;
-        } else if (strcmp(key, "hide_dlc_settings") == 0) {
-            gi->hide_dlc_settings = lookup(val, k_onoff, 2) == 1;
+        } else if (!strcmp(key, "hide_dlc_settings") || !strcmp(key, "zram_parallel") ||
+                   !strcmp(key, "zalias_probe")) {
+            /* Retired keys are silently ignored in existing game.ini files. */
         } else if (strcmp(key, "docked_as_handheld") == 0) {
             gi->docked_as_handheld = lookup(val, k_onoff, 2) == 1;
         } else if (strcmp(key, "diag_ui_bisect") == 0) {
@@ -2252,13 +2252,10 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
-        } else if (!strcmp(key, "lazy_alias") || !strcmp(key, "zram_pools") ||
-                   !strcmp(key, "zram_parallel")) {
-            /* Legacy inputs still use the original on/off validation. */
+        } else if (!strcmp(key, "lazy_alias") || !strcmp(key, "zram_pools")) {
             int on = lookup(val, k_onoff, 2);
             if (on >= 0) {
-                bool *field = !strcmp(key, "lazy_alias") ? &gi->lazy_alias :
-                              !strcmp(key, "zram_pools") ? &gi->zram_pools : &gi->zram_parallel;
+                bool *field = !strcmp(key, "lazy_alias") ? &gi->lazy_alias : &gi->zram_pools;
                 *field = on == 1;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
@@ -2784,13 +2781,6 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->passthrough_test = (uint32_t)i2;
             } else if (!gi->passthrough_test_bad_line) {
                 gi->passthrough_test_bad_line = lineno;
-            }
-        } else if (strcmp(key, "zalias_probe") == 0) {
-            int i2 = lookup(val, k_onoff, 2);
-            if (i2 >= 0) {
-                gi->zalias_probe = (uint32_t)i2;
-            } else if (!gi->zalias_probe_bad_line) {
-                gi->zalias_probe_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_present_wait") == 0) {
             static const char *const k_pw[] = {"service", "game", "display", "alternate"};

@@ -497,7 +497,7 @@ class ShaderBuildTests(unittest.TestCase):
             sb.translate(self.opts, jobs, fails)
             self.assertEqual(len(called), 1)
             jobs[0]["gs_attributes"] = [3]
-            stale = sb.gs_stale(self.opts, jobs)
+            stale = sb.stage_stale(self.opts, jobs)
             self.assertEqual(stale, jobs[:1])
             sb.translate(self.opts, stale, fails)
             self.opts.image_lines = [f"{a} 0 0x0a", f"{b} 0 0x0a"]
@@ -1148,6 +1148,10 @@ class ShaderBuildTests(unittest.TestCase):
             sb.compile_all(self.opts, comp, jobs)
         self.assertEqual(len(comp), 4)
         self.assertIn("fresh 0, reused 4, failed 0", output.getvalue())
+
+    def test_glsl_calls_skips_long_words_and_preserves_nested_calls(self):
+        data = b"//" + b"x" * (256 << 10) + b"\n#pragma optimize\nimageLoad(uvec2(1));\n"
+        self.assertEqual(sb.glsl_calls(data), ["#pragma optimize", "imageLoad(uvec2(", "uvec2("])
 
     def test_scheduler_backfills_and_reserves_memory_for_waiting_job(self):
         started = {name: threading.Event() for name in ("first", "waiting", "small")}
@@ -1932,9 +1936,9 @@ class ShaderExtractionTests(unittest.TestCase):
             nso[0xa0:0xc0] = hashlib.sha256(plain).digest()
             (exefs / "main").write_bytes(nso + raw)
             (romfs / "loose").write_bytes(self.entry(1, 2)[0])
-            result = subprocess.run([sys.executable, "-I", "-B", sx.__file__, "-j", "2",
+            result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", sx.__file__, "-j", "2",
                                      str(exefs), str(romfs), str(output)],
-                                    capture_output=True, text=True, timeout=30)
+                                    capture_output=True, encoding="utf-8", timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(set(sb.load_extract(output)), {key})
             self.assertIn("main#GLSLC@0x0", (output / "shaders.tsv").read_text())

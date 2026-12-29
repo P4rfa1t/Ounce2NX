@@ -405,11 +405,6 @@ static inline uint32_t o2n_raw_disjoint(RawEnt *e, uint32_t n)
 #ifndef O2N_NVN_PREMAP_CAP
 #define O2N_NVN_PREMAP_CAP (512u << 10)
 #endif
-/* Blind initialization-time offers cost an nvmap even for never-used
-   pools. Keep the experiment opt-in until a predictor proves useful. */
-#ifndef O2N_NVN_SPECULATIVE_PREMAP
-#define O2N_NVN_SPECULATIVE_PREMAP 0
-#endif
 #define O2N_NVN_PREMAP_COUNT 8u
 #define O2N_NVN_PREMAP_NS 2000000ull
 #define O2N_NVN_LARGE_POOL_MIN O2N_GPU_COLD_MIN

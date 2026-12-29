@@ -101,6 +101,9 @@ static inline bool o2n_reclaim_probe_matches(const O2nReclaimProbe *p, uint64_t 
 /* Supervisor thread, every poll: a pass when the free memory is below the
    reclaim mark (and the last pass is not too recent). */
 void o2n_reclaim_tick(void);
+/* Pace ordinary lazy-heap discovery independently of card polling and sweeps. */
+bool o2n_reclaim_heap_scan_due(uint64_t left, uint64_t last_got, bool pressure,
+                               uint64_t elapsed_ns);
 bool o2n_reclaim_texture_idle(uint64_t left);
 /* Whether a pass for a failed map (oom_want, o2n/commit.h) may run now: the
    last one was 20 ms ago and gave memory back, or 100 ms ago. With

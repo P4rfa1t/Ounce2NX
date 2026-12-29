@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,7 @@ PY_URL = ("https://github.com/astral-sh/python-build-standalone/releases/downloa
           + PY_RELEASE + "/" + PY_FILE.replace("+", "%2B"))
 TOOLKIT = "ounce2nx-toolkit-windows-x86_64.zip"
 BUNDLE = "Ounce2NX-windows-x86_64.zip"
+CROSS = sys.platform.startswith("linux") and os.environ.get("O2N_TARGET") == "windows"
 
 
 def sha256(path):
@@ -54,6 +56,7 @@ def bundle_python(payload):
     # build path; python.exe -m pip works after relocation.
     excluded = ("python/tcl", "python/Lib/tkinter", "python/Lib/idlelib",
                 "python/Lib/turtledemo", "python/Lib/turtle.py", "python/Scripts",
+                "python/include", "python/libs", "python/DLLs/zlib1.dll",
                 "python/DLLs/_tkinter.pyd", "python/DLLs/tcl86t.dll", "python/DLLs/tk86t.dll")
     with tarfile.open(cache, "r:gz") as archive:
         entries = (m for m in archive if "__pycache__" not in m.name.split("/")
@@ -61,24 +64,44 @@ def bundle_python(payload):
         archive.extractall(payload, members=entries, filter="data")
     python = payload / "python"
     exe = python / "python.exe"
-    subprocess.run([exe, "-I", "-B", "-m", "pip", "install", "--no-cache-dir",
-                    "--disable-pip-version-check", "--no-compile", "--only-binary=:all:",
-                    "-r", ROOT / "tools/shaders/requirements.txt"], check=True)
-    subprocess.run([exe, "-I", "-B", "-c", "import lz4.block; from backports import zstd"],
-                   check=True)
+    requirements = ROOT / "tools/shaders/requirements.txt"
+    pip = [sys.executable if CROSS else exe, "-I", "-B", "-m", "pip", "--isolated",
+           "install", "--no-cache-dir", "--disable-pip-version-check", "--no-compile",
+           "--only-binary=:all:", "--no-deps"]
+    if CROSS:
+        # Evaluate the pinned package list for the bundled CPython 3.12,
+        # independent of the cross-build host's Python version.
+        packages = [line.split("#", 1)[0].split(";", 1)[0].strip()
+                    for line in requirements.read_text(encoding="utf-8").splitlines()]
+        pip += ["--platform", "win_amd64", "--python-version", "3.12", "--implementation", "cp",
+                "--target", python / "Lib/site-packages", *filter(None, packages)]
+    else:
+        pip += ["-r", requirements]
+    subprocess.run(pip, check=True)
+    if not CROSS:
+        subprocess.run([exe, "-I", "-B", "-c", "import lz4.block; from backports import zstd"],
+                       check=True)
+    for module in ("lz4/block/_block", "backports/zstd/_zstd"):
+        if not (python / "Lib/site-packages" / (module + ".cp312-win_amd64.pyd")).is_file():
+            raise ValueError(f"Python is missing the Windows {module} extension")
+    for cache_dir in list(python.rglob("__pycache__")):
+        shutil.rmtree(cache_dir)
+    shutil.rmtree(python / "Scripts", ignore_errors=True)
     return python
 
 
-def build(toolkit_dir, out, source_tree=None):
+def build(toolkit_dir, out, source_tree=None, gui=None):
     commit = git("rev-parse", "HEAD")
-    repo = os.environ.get("O2N_WINDOWS_REPO") or os.environ.get("GITHUB_REPOSITORY")
+    repo = (os.environ.get("O2N_WINDOWS_REPO") or os.environ.get("O2N_APP_REPO")
+            or os.environ.get("GITHUB_REPOSITORY"))
     if not repo:
         remote = git("remote", "get-url", "origin")
         repo = re.sub(r".*github\.com[:/]", "", remote).removesuffix(".git")
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII):
         raise ValueError("set O2N_WINDOWS_REPO to the GitHub owner/repo")
     owner, name = repo.split("/")
-    ref = os.environ.get("O2N_WINDOWS_REF") or os.environ.get("GITHUB_REF_NAME") or commit
+    ref = (os.environ.get("O2N_WINDOWS_REF") or os.environ.get("O2N_APP_REF")
+           or os.environ.get("GITHUB_REF_NAME") or commit)
     if source_tree:
         if not re.fullmatch("[0-9a-f]{40}", source_tree) or git("cat-file", "-t", source_tree) != "tree":
             raise ValueError("--source-tree requires a Git tree ID")
@@ -114,13 +137,17 @@ def build(toolkit_dir, out, source_tree=None):
     with zipfile.ZipFile(tk) as archive:
         o2n_pe.validate((entry.filename, zipfile.Path(archive, entry.filename))
                         for entry in archive.infolist() if not entry.is_dir())
-        for rel in ("external/bin/o2n-mtp.exe", "external/bin/o2n-zbic.exe"):
+        for rel in ("external/bin/o2n-mtp.exe", "external/bin/o2n-zbic.exe",
+                    "external/bin/ffmpeg.exe", "external/bin/ffprobe.exe",
+                    "external/bin/o2n-astc.exe", "external/bin/libusb-1.0.dll",
+                    "external/xlate/o2n_xlate.exe", "external/xlate/coreclr.dll"):
             helper = zipfile.Path(archive, rel)
             if rel not in manifest["files"] or not helper.is_file():
                 raise ValueError(f"the Windows toolkit is missing {rel}")
-            o2n_pe.validate([(rel, helper)])
+            if rel.endswith(("o2n-mtp.exe", "o2n-zbic.exe")):
+                o2n_pe.validate([(rel, helper)])
 
-    gui = ROOT / "build/gui"
+    gui = gui or ROOT / ("build/gui-windows" if CROSS else "build/gui")
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="o2n-bundle-") as work:
         root = Path(work)
@@ -131,7 +158,10 @@ def build(toolkit_dir, out, source_tree=None):
         exe = gui / "ounce2nx-gui.exe"
         if "sdl2.dll" in o2n_pe.imports(exe):
             raise ValueError("build the GUI with O2N_GUI_SYSTEM_SDL2=OFF for the portable bundle")
-        shutil.copy2(exe, app / exe.name)
+        if CROSS:
+            subprocess.run(["x86_64-w64-mingw32-strip", "-o", app / exe.name, exe], check=True)
+        else:
+            shutil.copy2(exe, app / exe.name)
         shutil.copytree(gui / "resources", app / "resources", ignore=shutil.ignore_patterns("licenses"))
         (app / "engine").mkdir()
         for script in ("o2n_fetch.py", "o2n_engine.py"):
@@ -144,6 +174,8 @@ def build(toolkit_dir, out, source_tree=None):
                         *(["ooz"] if "external/bin/o2n_ooz.dll" in manifest["files"] else []),
                         "--python-dir", python,
                         "--out", app / "resources/licenses"], check=True)
+        toolkit_builder = runpy.run_path(str(ROOT / "scripts/build-toolkit.py"))
+        toolkit_builder["fix_windows_licence_names"](app / "resources/licenses")
         o2n_pe.validate(o2n_pe.tree_files(root), (python.relative_to(root).as_posix(),))
 
         git("archive", "--format=zip", f"--prefix={name}-{commit}/",
@@ -191,12 +223,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--toolkit", type=Path, default=ROOT / "dist")
     parser.add_argument("--out", type=Path, default=ROOT / "out")
-    parser.add_argument("--source-tree", help="local builds only: use the same git write-tree ID as toolkit --commit")
+    parser.add_argument("--source-tree", help="local Git tree ID used to build the toolkit")
+    parser.add_argument("--gui-build", type=Path, help="directory containing the built GUI and resources")
     args = parser.parse_args()
-    if os.name != "nt" or platform.machine().lower() not in {"amd64", "x86_64"}:
-        parser.error("build on Windows x86_64")
+    if not CROSS and (os.name != "nt" or platform.machine().lower() not in {"amd64", "x86_64"}):
+        parser.error("build on Windows x86_64 or Linux with O2N_TARGET=windows")
     try:
-        build(args.toolkit.resolve(), args.out.resolve(), args.source_tree)
+        build(args.toolkit.resolve(), args.out.resolve(), args.source_tree,
+              args.gui_build.resolve() if args.gui_build else None)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError, zipfile.BadZipFile) as e:
         sys.exit(f"build-windows-bundle: {e}")
 

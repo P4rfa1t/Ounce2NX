@@ -7,6 +7,22 @@
 #include "../src/runtime/nvn_priv.h"
 #include "o2n/rawgob.h"
 
+static bool mapped_dummy(uint64_t addr)
+{
+    return addr == 0x100002000ull;
+}
+
+static void dummy_descriptors(void)
+{
+    const uint64_t dummy = 0x100002000ull;
+    uint32_t tic[8] = {0, (uint32_t)dummy, (uint32_t)(dummy >> 32)};
+    assert(!o2n_nvn_replay_bad_tic(false, dummy, tic, 0, mapped_dummy));
+    assert(o2n_nvn_replay_bad_tic(true, dummy, tic, 0, mapped_dummy));
+    assert(!o2n_nvn_dummy_store(false, dummy, dummy));
+    assert(o2n_nvn_dummy_store(true, dummy, dummy));
+    assert(o2n_nvn_replay_bad_tic(false, dummy, NULL, 0, mapped_dummy));
+}
+
 static void conversion(void)
 {
     _Alignas(8) uint8_t data[2 * O2N_RAWGOB] = {0};
@@ -192,6 +208,7 @@ static void unlink_windows(void)
 
 int main(void)
 {
+    dummy_descriptors();
     empty_windows();
     unlink_windows();
     conversion();

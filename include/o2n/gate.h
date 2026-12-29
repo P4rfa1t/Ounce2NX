@@ -176,7 +176,7 @@ typedef struct {
     uint64_t svc_calls;
     uint64_t svc_by_num[0x100];
     uint64_t threads_created;
-    uint64_t fast_lock, fast_unlock, fast_wait, fast_signal;
+    uint64_t fast_lock, fast_wait, fast_signal;
     /* The lock spin (game.ini lock_spin, o2n/lockspin.h): the lock waits it
        checked, those that found the lock freed (no kernel wait), those that
        found another owner (the kernel handed the lock to a thread that

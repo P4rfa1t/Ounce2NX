@@ -358,19 +358,13 @@ endif
 # and texel-fetch tests and the depth-copy shader use the same compiler.
 # Other self-test and bench shaders keep the stock uam checked on the console.
 UAM := $(DEVKITPRO)/tools/bin/uam$(HOST_EXE)
-depthcopy_fsh.dksh: UAM := $(or $(O2N_UAM),$(UAM))
-tiled_upload_csh.dksh: UAM := $(or $(O2N_UAM),$(UAM))
-up%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
-imagestore%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
-benchfetch%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
-benchdraw%.dksh fg%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
-benchfast%.dksh: UAM := $(or $(O2N_UAM),$(UAM))
 # Which uam that is ("o2n" or "stock") stays in the file uam-kind, written
 # only when it changes. Shaders that select the patched compiler and
 # nvn_upscale.o (which uses O2N_UAM_PATCHED) rebuild when it changes.
 O2N_UAM_KIND := $(if $(O2N_UAM),o2n,stock)
-ifneq ($(file < uam-kind),$(O2N_UAM_KIND))
-$(file > uam-kind,$(O2N_UAM_KIND))
+# macOS's GNU Make 3.81 does not have the file function.
+ifneq ($(shell cat uam-kind 2>/dev/null),$(O2N_UAM_KIND))
+$(shell echo $(O2N_UAM_KIND) > uam-kind)
 endif
 ifeq ($(O2N_UAM_KIND),stock)
 $(info Ounce2NX's uam is not built (make shader-tools): this runtime keeps its present upscalers off)
@@ -378,21 +372,16 @@ endif
 UP_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*.glsl)))
 UP_DKSH += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*_fsh.glsl)))
 UP_DKSH += $(UP_VARIANTS:.glsl=.dksh) $(UP_VARIANTS:_fsh.glsl=tm_fsh.dksh)
-IMAGESTORE_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/imagestore*.glsl)))
-PATCHED_DKSH := $(UP_DKSH) $(IMAGESTORE_DKSH) benchfetchbuf_csh.dksh benchfetchrow_csh.dksh
-PATCHED_DKSH += depthcopy_fsh.dksh tiled_upload_csh.dksh
-PATCHED_DKSH += $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/benchfast*.glsl)))
-$(PATCHED_DKSH) nvn_upscale.o: uam-kind
-$(PATCHED_DKSH): $(O2N_UAM)
+PATCHED_GLSL := $(foreach p,imagestore benchfetch benchfast benchdraw fg,$(wildcard $(TOPDIR)/../src/runtime/shaders/$(p)*.glsl))
+PATCHED_DKSH := $(UP_DKSH) $(notdir $(PATCHED_GLSL:.glsl=.dksh)) depthcopy_fsh.dksh tiled_upload_csh.dksh
+$(PATCHED_DKSH): UAM := $(or $(O2N_UAM),$(UAM))
+$(PATCHED_DKSH): uam-kind $(O2N_UAM)
+nvn_upscale.o: uam-kind
 # Generate the filter variants before applying the usual tone-map rule.
 upcatroms_fsh.glsl: upcatrom_fsh.glsl
 	@{ head -n 1 $<; echo '#define O2N_CATROM_SHARP'; tail -n +2 $<; } > $@
 upsmaawfast_fsh.glsl: upsmaaw_fsh.glsl
 	@{ head -n 1 $<; echo '#define O2N_SMAA_FAST'; tail -n +2 $<; } > $@
-O2N_GLSL := $(foreach p,fg benchfast benchdraw,$(wildcard $(TOPDIR)/../src/runtime/shaders/$(p)*.glsl))
-O2N_DKSH := $(UP_DKSH) $(patsubst %.glsl,%.dksh,$(notdir $(O2N_GLSL)))
-nvn_upscale.o: uam-kind
-$(O2N_DKSH): uam-kind $(wildcard $(O2N_UAM))
 # limitlessNX's frame generation (third_party/limitlessnx, unmodified) as
 # libo2nlfg.a, with the flags of limitlessNX's own build. Its own compute
 # shaders are compiled with Ounce2NX's uam, the uam limitlessNX is built and

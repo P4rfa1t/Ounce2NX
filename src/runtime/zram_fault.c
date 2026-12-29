@@ -53,6 +53,14 @@ static uint32_t restore(uint64_t a, bool fault, bool lazy, RestoreReason *why)
     if (why) {
         *why = RESTORE_MEMORY;
     }
+    /* A live alias publish owns this chunk until it publishes the copy or
+       shows it again. Retry from the aside stack without pausing peers. */
+    if (lazy && o2n_commit_zrec(&g_o2n_commit, a) == O2N_ZREC_BUSY) {
+        if (why) {
+            *why = RESTORE_BUSY;
+        }
+        return O2N_COMMIT_RC_LIMIT;
+    }
     /* Publish before the reserve check and before stopping any peers.
        The caller must drop phys_owner before waiting for the reader. */
     if ((!lazy && o2n_zram_card_request(&g_o2n_zram, a)) ||
@@ -242,6 +250,13 @@ static uint32_t aside_map(uint64_t far, uint64_t tls, RestoreReason *why)
             return UINT32_MAX;
         }
         uint32_t rc = c->map(c->base + (idx << c->shift), 1ull << c->shift);
+        if (rc == O2N_COMMIT_RC_AGAIN) {
+            /* The record changed between the load and the map's claim. */
+            if (why) {
+                *why = RESTORE_BUSY;
+            }
+            return O2N_COMMIT_RC_LIMIT;
+        }
         if (!rc && o2n_commit_mark(c, idx)) {
             __atomic_add_fetch(&c->faults, 1, __ATOMIC_RELAXED);
         }

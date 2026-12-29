@@ -1619,17 +1619,18 @@ def ftp_connect():
 
 def open_card(via, tmpdir=None, *, repo=None):
     """The card the way via names: 'ftp' (or empty), 'usb' (or 'mtp'), a gio
-    URI, or the folder of a mounted card."""
+    URI, or the folder of a mounted card. Windows USB copies use raw WPD
+    unless O2N_WIN_MTP_HELPER=1 explicitly selects the native helper."""
     via = (via or "ftp").strip()
     tmpdir = tmpdir or tempfile.gettempdir()
     if via == "ftp":
         return FtpCard(ftp_connect)
-    if via in ("usb", "mtp") and (MACOS or (os.name == "nt" and not os.path.isfile(win_mtp_helper(repo)))):
-        import o2n_mtp  # it imports this module
-        return o2n_mtp.MtpCard(tmpdir)
     if via in ("usb", "mtp"):
-        if os.name == "nt":
+        if os.name == "nt" and os.environ.get("O2N_WIN_MTP_HELPER") == "1":
             return WinMtpCard(tmpdir, repo)
+        if MACOS or os.name == "nt":
+            import o2n_mtp  # it imports this module
+            return o2n_mtp.MtpCard(tmpdir)
         return GioCard(mtp_card(), tmpdir)
     if "://" in via:
         return GioCard(via, tmpdir)
