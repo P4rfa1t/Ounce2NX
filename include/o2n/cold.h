@@ -135,6 +135,19 @@ static inline bool o2n_cold_asset(uint32_t pool, const NvnTex *t, uint64_t off, 
             ((pool & NVN_POOL_COMPRESSIBLE) && (t->levels > 1 || backing == O2N_COLD_BORROW)));
 }
 
+/* The runtime uses generic, uncompressed mappings even for compressible
+   colour storage. A render bind must warm and retain it before writing.
+   Require complete pages so a later write never goes to a tail copy. */
+static inline bool o2n_cold_generic_colour(uint32_t pool, const NvnTex *t, uint64_t off,
+                                           uint64_t size, O2nColdBacking backing, bool generic,
+                                           uint32_t format_flags)
+{
+    return backing == O2N_COLD_UNUSED && (pool & NVN_POOL_COMPRESSIBLE) &&
+           t->target == NVN_TARGET_2D && t->samples <= 1 && t->levels == 1 &&
+           !(off & 511) && !(size & (O2N_COLD_PAGE - 1)) &&
+           o2n_cold_sampled(pool, t->flags & ~NVN_TEX_COMPRESSIBLE, generic, format_flags);
+}
+
 typedef struct {
     uint64_t lo, hi; /* pool offsets, multiples of O2N_COLD_PAGE */
     void *map;       /* its GPU mapping (NULL: none) */

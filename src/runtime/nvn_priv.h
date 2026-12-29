@@ -1933,7 +1933,6 @@ bool o2n_dk_fence_semaphore(const DkFence *f, volatile uint32_t **sem, uint32_t 
 extern O2nSpanSet g_nvn_gpu_spans;
 extern uint32_t g_nvn_pools_live, g_nvn_pools_peak;
 extern uint64_t g_nvn_failed_size;
-extern uint32_t g_nvn_opaque_address_failed;
 typedef enum {
     O2N_BAD_VERTEX, O2N_BAD_INDEX, O2N_BAD_UNIFORM, O2N_BAD_STORAGE, O2N_BAD_INDIRECT,
     O2N_BAD_SHADER, O2N_BAD_TRANSFER, O2N_BAD_DRAW, O2N_BAD_DISPATCH, O2N_BAD_COUNT
@@ -1956,7 +1955,12 @@ enum {
     NVN_POOL_BLOCK_PREMAP,
     NVN_POOL_BLOCK_INVALIDATE,
     NVN_POOL_BLOCK_FORGET_CODE,
-    NVN_POOL_BLOCK_ADDRESS, /* a[2] epoch:serial, a[3] caller, a[4] size -> GPU, a[5] handled */
+    NVN_POOL_BLOCK_ADDRESS, /* a[2] epoch:serial, a[3] caller, a[4] size -> GPU, a[5] status */
+};
+
+enum {
+    NVN_POOL_ADDRESS_HANDLED = 1,
+    NVN_POOL_ADDRESS_STALE,
 };
 
 enum {

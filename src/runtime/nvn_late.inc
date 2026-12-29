@@ -104,22 +104,27 @@ static bool deferred_tex(uint32_t slot, NvnTexHost *h, NvnPoolHost *p, const Nvn
             (backing == O2N_COLD_RETRY && p->cold && !p->cold->late) ||
             (borrow && !o2n_nvn_late_can_borrow(p->mb, p->cpu, p->size))) {
             COLD_ADD(rej_used, 1);
-            COLD_ADD(a1_used, a1);
+            if (a1 && COLD_ADD(a1_used, 1) <= 16) {
+                O2N_INFO("NVN: deferred 0xa1 pool %u serial %u texture %u format 0x%x flags 0x%x "
+                         "used: state=%u block=%u plain=%u mixed=%u busy=%u ranges=%u",
+                         h->pool, p->serial, slot, t->format, t->flags, use.state, use.block,
+                         use.plain, use.mixed, use.busy, p->ranges != NULL);
+            }
             return false;
         }
-    }
-    if (!cold_layout(t, il, off, p->flags, backing)) {
-        COLD_ADD(rej_layout, 1);
-        COLD_ADD(a1_layout, a1);
-        return false;
     }
     uint32_t bw, bh;
     o2n_nvn_block_size(t->format, &bw, &bh);
     bool compressed = bw > 1 || bh > 1;
     bool sparse = o2n_cold_sparse(cold, p->size, backing, compressed, t->levels);
-    if (a1 && !compressed && o2n_nvn_render_format(t->format) && backing == O2N_COLD_UNUSED) {
+    if (!cold_layout(t, il, off, p, backing, sparse)) {
         COLD_ADD(rej_layout, 1);
-        COLD_ADD(a1_layout, 1);
+        if (a1 && COLD_ADD(a1_layout, 1) <= 16) {
+            O2N_INFO("NVN: deferred 0xa1 pool %u serial %u texture %u format 0x%x flags 0x%x "
+                     "layout: generic=%u levels=%u samples=%u offset=0x%lx pool_size=0x%lx",
+                     h->pool, p->serial, slot, t->format, t->flags, o2n_nvn_cold_layout(il),
+                     t->levels, t->samples, (unsigned long)off, (unsigned long)p->size);
+        }
         return false;
     }
     bool late = p->cold ? p->cold->late : !sparse;

@@ -948,7 +948,9 @@ static void cold_gpu_run(void)
 
 static void applet_test(void)
 {
-    o2n_zram_applet_setup(&z, O2N_ZRAM_SLAB);
+    static _Alignas(4096) unsigned char applet[O2N_ZRAM_SLAB];
+    memset(storage, 0xA5, O2N_ZRAM_SLAB);
+    o2n_zram_applet_setup(&z, (uintptr_t)applet, sizeof(applet));
     assert(o2n_zram_applet_bytes(&z) == O2N_ZRAM_SLAB);
     assert(!o2n_zram_prime(&z, 256ull << 20));
     slab_fail = true;
@@ -972,7 +974,24 @@ static void applet_test(void)
         discard(BASE + i * C, C);
     }
     empty();
-    o2n_zram_applet_setup(&z, 0);
+    /* Fill the transfer and three physical slabs. Leave two physical spares
+       and one victim that fits in the newly freed transfer slot. */
+    for (unsigned i = 0; i < 22; i++) {
+        save(i);
+    }
+    discard(BASE + 8 * C, 14 * C);
+    discard(BASE, C);
+    assert(z.spares == 2 && mapped == 3);
+    assert(o2n_zram_compact(&z, 1, timeout, 0) == O2N_ZRAM_SLAB);
+    assert(!pages[7].slab && mapped == 2);
+    fault_in(BASE + 7 * C);
+    assert(!memcmp(heap[7], expected, C));
+    discard(BASE + C, 7 * C);
+    empty();
+    for (unsigned i = 0; i < O2N_ZRAM_SLAB; i++) {
+        assert(storage[i] == 0xA5);
+    }
+    o2n_zram_applet_setup(&z, 0, 0);
 }
 
 int main(void)
@@ -986,7 +1005,6 @@ int main(void)
     assert(o2n_gb_init(&g, BASE, (N * C), bits));
     g.removed = removed;
     g.materialize = materialize;
-    applet_test();
     failures();
     cold_gpu_run();
     restore_checks();
@@ -994,6 +1012,7 @@ int main(void)
     pool_retry();
     reject_test();
     compact_test();
+    applet_test();
     pressure_test();
     O2nHeat heat = {0};
     for (unsigned i = 0; i < 64; i++) {

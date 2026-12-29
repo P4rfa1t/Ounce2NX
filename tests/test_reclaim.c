@@ -443,21 +443,64 @@ static void sync_backing(void)
     assert(o2n_owner_timeout(&watch, 1, 1, 9, 0, 0, 500, 250));
 }
 
+static bool incomplete, new_thread;
+static uint32_t pause_error, paused, resumed;
+
+bool o2n_gate_threads_complete(void)
+{
+    return !incomplete;
+}
+
+uint32_t o2n_gate_threads(uint32_t *out, uint32_t max)
+{
+    assert(max >= 3);
+    out[0] = 11;
+    out[1] = 22;
+    out[2] = new_thread && paused ? 44 : 33;
+    return 3;
+}
+
+uint32_t o2n_gate_pause_threads(const uint32_t *handles, uint32_t count, bool allow_self,
+                                uint32_t *stopped, uint32_t *n)
+{
+    assert(!allow_self && count == 3 && !*n);
+    paused = pause_error ? 2 : count;
+    memcpy(stopped, handles, paused * sizeof(*stopped));
+    *n = paused;
+    return pause_error;
+}
+
+uint32_t o2n_gate_resume_threads(const uint32_t *stopped, uint32_t count)
+{
+    assert(count == paused);
+    for (uint32_t i = 0; i < count; i++) {
+        assert(stopped[i] == 11 * (i + 1));
+    }
+    resumed = count;
+    return 0;
+}
+
 static void pause_rollback(void)
 {
-    uint32_t state = 0;
-    for (uint32_t i = 0; i < 5; i++) {
-        assert(o2n_reclaim_pause_publish(&state, i));
-    }
-    uint32_t prefix = state;
-    assert(o2n_reclaim_pause_cancel(&state, &prefix));
-    assert(prefix == 5 && pause_outstanding(state));
-    /* A late sixth pause belongs exclusively to the worker. */
-    assert(!o2n_reclaim_pause_publish(&state, prefix));
-    assert((state & O2N_PAUSE_COUNT_MASK) == 5 && pause_outstanding(state));
-    state |= O2N_PAUSE_DONE;
-    assert(!pause_outstanding(state));
-    assert(!pause_outstanding(O2N_PAUSE_DONE | 6));
+    PausedGame game;
+    pause_error = 7;
+    assert(pause_game(&game) == 7);
+    assert(resume_game(&game) && resumed == 2);
+
+    pause_error = 0;
+    paused = 0;
+    new_thread = true;
+    assert(pause_game(&game) == UINT32_MAX);
+    assert(resume_game(&game) && resumed == 3);
+
+    new_thread = false;
+    assert(!pause_game(&game));
+    assert(resume_game(&game) && resumed == 3);
+
+    incomplete = true;
+    paused = 0;
+    assert(pause_game(&game) == UINT32_MAX);
+    assert(resume_game(&game) && !resumed);
 }
 
 int main(void)

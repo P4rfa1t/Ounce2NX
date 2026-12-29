@@ -5,6 +5,7 @@
  * Reclaim reads only published pool fields and never walks this list.
  */
 #include "o2n/cold.h"
+#ifndef O2N_COLD_BINDLESS_TEST
 #include "o2n/reclaim_sched.h"
 
 _Static_assert(O2N_GB_CHUNK == O2N_COLD_PAGE, "physical restore granularity");
@@ -45,7 +46,7 @@ static struct {
     uint32_t pin_busy, owner_busy, recovered;
     uint64_t tails[16]; /* reserved addresses, not physical memory */
     uint64_t presents, next, failed_at, bytes, hot_bytes, warm_ns, warm_max, idle_max, unmap_max;
-    uint64_t packed, late_failed;
+    uint64_t packed, late_failed, revision;
     uint64_t rej_flags, rej_gb, rej_used, rej_layout;
     /* First result per texture in compression-capable GPU-only pools. */
     uint64_t a1_cold, a1_late, a1_borrow, a1_retry;
@@ -186,14 +187,21 @@ uint64_t o2n_nvn_physical_target(uint64_t addr, uint64_t left, uint32_t serial, 
                ? target : 0;
 }
 
-static bool cold_layout(const NvnTex *t, const DkImageLayout *l, uint64_t off, uint32_t pool,
-                        O2nColdBacking backing)
+static bool cold_layout(const NvnTex *t, const DkImageLayout *l, uint64_t off, const NvnPoolHost *p,
+                        O2nColdBacking backing, bool sparse)
 {
     uint32_t bw = 1, bh = 1;
     o2n_nvn_block_size(t->format, &bw, &bh);
     const O2nNvnFormat *f = o2n_nvn_format(t->format);
-    return f && f->image && o2n_cold_asset(pool, t, off, bw != 1 || bh != 1, backing) &&
-           o2n_cold_sampled(pool, t->flags, o2n_nvn_cold_layout(l), f->flags);
+    if (!f || !f->image) {
+        return false;
+    }
+    bool generic = o2n_nvn_cold_layout(l);
+    if (sparse && o2n_cold_generic_colour(p->flags, t, off, p->size, backing, generic, f->flags)) {
+        return true;
+    }
+    return o2n_cold_asset(p->flags, t, off, bw != 1 || bh != 1, backing) &&
+           o2n_cold_sampled(p->flags, t->flags, generic, f->flags);
 }
 
 /* Reserve before publishing a texture. With no room, fall back to an
@@ -535,6 +543,7 @@ static uint32_t cold_fill_guarded(NvnCold *u, NvnPoolHost *h, uint32_t tries)
 
 static void cold_invalidate(void)
 {
+    g_cold.revision++;
     for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
         g_refresh_queue[i] = true;
     }
@@ -627,6 +636,7 @@ static bool cold_warm(NvnCold *u, bool idle)
 static bool cold_cool(NvnCold *u)
 {
     NvnPoolHost *h = &g_nvn.pools[u->slot - 1];
+    g_cold.revision++;
     u->missing = true;
     for (uint32_t i = 0; i < u->r.n; i++) {
         O2nColdRun *r = &u->r.run[i];
@@ -750,6 +760,7 @@ static bool cold_tex(NvnTexHost *h, NvnPoolHost *ph, const DkImageLayout *il, ui
     o2n_nvn_cold_written(h->pool, ph->cpu + ioff, isize);
     h->cold = true;
     h->late = late;
+    g_cold.revision++;
     return true;
 }
 
@@ -817,6 +828,8 @@ static bool cold_destroy(NvnPoolHost *h)
     return true;
 }
 
+#endif
+
 static bool late_warm(NvnCold *u, bool idle);
 
 static bool cold_use(NvnCold *u, NvnQueueHost *q)
@@ -839,6 +852,39 @@ static bool cold_use(NvnCold *u, NvnQueueHost *q)
     return ok;
 }
 
+/* A register handle can name any registered image, including a copy.
+   Warm the registered runs, including tails and partially mapped units.
+   Unused TICs can point into gaps in a reservation. Only explicit binds
+   require a particular address to be covered. */
+static bool cold_opaque_ready(const NvnReplayState *rs)
+{
+    if (!g_cold.n) {
+        return true;
+    }
+    static uint64_t ready_revision = UINT64_MAX;
+    NvnQueueHost *q = (NvnQueueHost *)((uintptr_t)rs - offsetof(NvnQueueHost, rs));
+    if (ready_revision == g_cold.revision) {
+        heal_barrier(q);
+        return true;
+    }
+    for (uint32_t i = 0; i < g_cold.n; i++) {
+        NvnCold *u = g_cold.unit[i];
+        if (!u->stale && u->hot && !u->missing) {
+            continue;
+        }
+        /* cold_use updates both idle clocks. Batch the queue refresh after
+           all mappings, including any completed before a failed warm. */
+        if (!cold_use(u, NULL)) {
+            heal_barrier(q);
+            return false;
+        }
+    }
+    heal_barrier(q);
+    ready_revision = g_cold.revision;
+    return true;
+}
+
+#ifndef O2N_COLD_BINDLESS_TEST
 /* A TIC can point into the reservation but outside every registered
    run. A successful warm alone does not establish coverage at that VA. */
 static bool cold_descriptor_use(uint64_t addr, NvnQueueHost *q)
@@ -1008,3 +1054,4 @@ void o2n_nvn_cold_log_status(bool final)
 #undef COUNT
 #undef COLD_READ
 }
+#endif

@@ -8,6 +8,75 @@
 
 #define P O2N_COLD_PAGE
 
+typedef struct {
+    bool hot, missing, stale, late;
+    uint64_t used_at, used_present;
+} NvnCold;
+typedef struct { unsigned refreshes; } NvnReplayState;
+typedef struct { NvnReplayState rs; } NvnQueueHost;
+static struct {
+    NvnCold *unit[3];
+    unsigned n;
+    uint64_t revision, presents;
+} g_cold;
+static unsigned warms;
+static bool fail_warm;
+
+static uint64_t armGetSystemTick(void)
+{
+    return 1000;
+}
+
+static bool cold_warm(NvnCold *u, bool idle)
+{
+    assert(!idle);
+    warms++;
+    g_cold.revision++;
+    if (fail_warm) {
+        return false;
+    }
+    u->hot = true;
+    u->missing = false;
+    return true;
+}
+
+static bool late_warm(NvnCold *u, bool idle)
+{
+    return cold_warm(u, idle);
+}
+
+static void heal_barrier(NvnQueueHost *q)
+{
+    q->rs.refreshes++;
+}
+
+#define O2N_COLD_BINDLESS_TEST
+#include "../src/runtime/nvn_cold.inc"
+
+static void bindless_access(void)
+{
+    NvnQueueHost q = {0};
+    NvnCold hot = {.hot = true}, cooled = {0}, partial = {.hot = true, .missing = true};
+    g_cold.unit[0] = &hot;
+    g_cold.unit[1] = &cooled;
+    g_cold.unit[2] = &partial;
+    g_cold.n = 3;
+    g_cold.revision = 0;
+    g_cold.presents = 42;
+    assert(cold_opaque_ready(&q.rs));
+    assert(warms == 2 && q.rs.refreshes == 1);
+    assert(cooled.hot && !partial.missing);
+    assert(cooled.used_present == 42 && cooled.used_at == 1000);
+    assert(partial.used_present == 42 && partial.used_at == 1000);
+    assert(cold_opaque_ready(&q.rs) && warms == 2);
+    cooled.hot = false;
+    g_cold.revision++;
+    fail_warm = true;
+    assert(!cold_opaque_ready(&q.rs));
+    fail_warm = false;
+    assert(cold_opaque_ready(&q.rs) && cooled.hot && warms == 4);
+}
+
 static void restore_attrs(void)
 {
     enum { DEVICE = 0x4, UNCACHED = 0x8, IPC = 0x2, LOCKED = 0x1 };
@@ -146,6 +215,17 @@ static void backing(void)
 static void assets(void)
 {
     NvnTex t = {.target = NVN_TARGET_2D, .levels = 1, .samples = 1};
+    t.flags = NVN_TEX_COMPRESSIBLE;
+    assert(o2n_cold_generic_colour(0xa1, &t, 0, 64 * P, O2N_COLD_UNUSED, true, 0));
+    assert(!o2n_cold_generic_colour(0xa1, &t, 0, 64 * P, O2N_COLD_USED, true, 0));
+    assert(!o2n_cold_generic_colour(0xa1, &t, 0, 64 * P, O2N_COLD_UNUSED, false, 0));
+    assert(!o2n_cold_generic_colour(0xa1, &t, 0, 64 * P, O2N_COLD_UNUSED, true, O2N_FMT_DEPTH));
+    assert(!o2n_cold_generic_colour(0xa1, &t, 0, P + 4096, O2N_COLD_UNUSED, true, 0));
+    t.flags |= NVN_TEX_IMAGE;
+    assert(!o2n_cold_generic_colour(0xa1, &t, 0, 64 * P, O2N_COLD_UNUSED, true, 0));
+    t.flags = NVN_TEX_COMPRESSIBLE | NVN_TEX_DISPLAY;
+    assert(!o2n_cold_generic_colour(0xa1, &t, 0, 64 * P, O2N_COLD_UNUSED, true, 0));
+    t.flags = 0;
     assert(!o2n_cold_asset(0xa1, &t, 0, false, O2N_COLD_UNUSED));
     assert(!o2n_cold_asset(0xa1, &t, 0, false, O2N_COLD_RETRY));
     assert(o2n_cold_asset(0xa1, &t, 0, false, O2N_COLD_BORROW));
@@ -271,6 +351,7 @@ static void mapping_regions(void)
 
 int main(void)
 {
+    bindless_access();
     mapping_regions();
     restore_attrs();
     assert(o2n_cold_sparse(true, 4 * P, O2N_COLD_UNUSED, true, 7));

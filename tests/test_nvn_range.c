@@ -545,29 +545,46 @@ static bool low_span(uint64_t addr)
 static void export_recovery(void)
 {
     O2nNvnExportFailures a = {0}, b = {0};
-    uint32_t pending = 0;
-    o2n_nvn_export_result(&a, &pending, O2N_NVN_EXPORT_POOL, false);
-    o2n_nvn_export_result(&a, &pending, O2N_NVN_EXPORT_POOL, false);
-    assert(pending == 1);
+    o2n_nvn_export_result(&a, O2N_NVN_EXPORT_POOL, false);
+    o2n_nvn_export_result(&a, O2N_NVN_EXPORT_POOL, false);
+    assert(a.pending == 1);
     uint64_t range = o2n_nvn_buffer_export(4096, 8192);
-    o2n_nvn_export_result(&b, &pending, range, false);
-    o2n_nvn_export_mapped(&a, &pending, 0, 0x200000, true);
-    assert(pending == 1);
-    o2n_nvn_export_mapped(&b, &pending, 4096, 8192, false);
-    assert(pending == 1);
-    o2n_nvn_export_mapped(&b, &pending, 0, 12288, false);
-    assert(!pending);
-    o2n_nvn_export_result(&a, &pending, o2n_nvn_texture_export(5, 1), false);
-    o2n_nvn_export_result(&a, &pending, o2n_nvn_texture_export(5, 2), true);
-    o2n_nvn_export_mapped(&a, &pending, 0, 0x200000, true);
-    assert(pending == 1);
-    o2n_nvn_export_result(&b, &pending, O2N_NVN_EXPORT_POOL, false);
-    o2n_nvn_export_finish(&a, &pending);
-    assert(pending == 1);
-    o2n_nvn_export_finish(&b, &pending);
-    assert(!pending);
-    o2n_nvn_export_result(&a, &pending, O2N_NVN_EXPORT_POOL, true);
-    assert(!pending);
+    o2n_nvn_export_result(&b, range, false);
+    o2n_nvn_export_mapped(&a, 0, 0x200000, 0x200000);
+    assert(!a.pending && b.pending == 1);
+    o2n_nvn_export_mapped(&b, 4096, 8192, 0x200000);
+    assert(b.pending == 1);
+    o2n_nvn_export_mapped(&b, 0, 12288, 0x200000);
+    assert(!b.pending);
+    o2n_nvn_export_result(&a, o2n_nvn_texture_export(5, 1), false);
+    o2n_nvn_export_result(&a, o2n_nvn_texture_export(5, 2), true);
+    o2n_nvn_export_mapped(&a, 0, 0x200000, 0x200000);
+    assert(a.pending == 1);
+    o2n_nvn_export_result(&b, O2N_NVN_EXPORT_POOL, false);
+    o2n_nvn_export_finish(&a);
+    assert(!a.pending && b.pending == 1);
+    o2n_nvn_export_finish(&b);
+    assert(!b.pending);
+
+    /* Epoch changes invalidate the old query, including a previous miss. */
+    for (unsigned i = 0; i < 6; i++) {
+        assert(!o2n_nvn_pool_export_result(&a, 0x1759, true, false));
+        assert(!a.pending);
+    }
+    assert(o2n_nvn_pool_export_result(&a, 0x1759, false, false));
+    assert(a.pending == 1);
+    assert(!o2n_nvn_pool_export_result(&a, 0x1759, true, false));
+    assert(!a.pending);
+
+    /* Pool 820 recovered through a range block, not a whole-block retry. */
+    assert(o2n_nvn_pool_export_result(&a, 0x10801, false, false));
+    o2n_nvn_export_result(&a, o2n_nvn_buffer_export(0x1000, 0x155000), false);
+    o2n_nvn_export_mapped(&a, 0, 0x155000, 0x156000);
+    assert(a.pending == 2);
+    o2n_nvn_export_mapped(&a, 0x1000, 0x156000, 0x156000);
+    assert(a.pending == 1);
+    o2n_nvn_export_mapped(&a, 0, 0x156000, 0x156000);
+    assert(!a.pending);
 }
 
 static void compressed_mip_copy(void)

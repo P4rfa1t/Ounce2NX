@@ -1175,7 +1175,6 @@ static void log_header(const O2nConfig *cfg, const char *game)
    100 ms). It runs above the supervisor's priority on any of the three
    cores. */
 #define WD_LOOK_NS 100000000LL /* the starved supervisor check */
-extern bool o2n_reclaim_pause_stuck(void);
 #define WD_LOOKS_A_TICK 5u      /* the rest every 500 ms */
 const char *volatile g_o2n_step = "starting";
 const char *volatile g_o2n_reclaim_step = "none";
@@ -1268,11 +1267,6 @@ static void run_wd_main(void *arg)
     uint64_t last_ms = 0, resume = 0, event = 0;
     for (;;) {
         svcSleepThread(WD_LOOK_NS);
-        if (o2n_reclaim_pause_stuck()) {
-            static const char message[] = "watchdog: cancelled pause still pending, ending game";
-            svcOutputDebugString(message, sizeof(message) - 1);
-            svcExitProcess();
-        }
         if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
             return; /* the supervisor is ending the run */
         }

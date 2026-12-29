@@ -216,7 +216,11 @@ extern O2nGateLimits g_o2n_gate_limits;
 int32_t o2n_gate_own_priority(uint64_t *tid);
 
 /* Under the pause lock. Resume every stopped handle even on failure.
-   Only a restore may run on a game thread and leave that caller running. */
+   Only a restore may run on a game thread and leave that caller running.
+   A slow reclaim pause returns after the SVC succeeds. Its handle is in
+   the stopped list and gets the first attempt in the next batch. */
+#define O2N_GATE_PAUSE_SLOW (UINT32_MAX - 1u)
+#define O2N_GATE_RECLAIM_PAUSE_NS (8ull * 1000000ull)
 uint32_t o2n_gate_resume_threads(const uint32_t *stopped, uint32_t count);
 uint64_t o2n_gate_pause_target(void);
 uint32_t o2n_gate_pause_threads(const uint32_t *handles, uint32_t count, bool allow_self,

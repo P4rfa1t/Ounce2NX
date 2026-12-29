@@ -1103,8 +1103,6 @@ bool o2n_nvn_gpu_given(uint64_t a)
 /* Keep the high-water mark for already recorded commands. The largest
    failed pool is a candidate, never proof of which pool produced an offset. */
 uint64_t g_nvn_failed_size;
-/* Outstanding export requests across live pool generations. */
-uint32_t g_nvn_opaque_address_failed;
 static O2nSpin g_failed_lock = O2N_SPIN_INIT;
 static uint32_t g_failed_slot, g_failed_flags;
 static uintptr_t g_failed_caller;
@@ -4962,7 +4960,7 @@ static void nvnMemoryPoolFinalize(NvnPool *p)
        the pool's pages once the game may free its memory. */
     nocpu_pend_pool_gone(p->slot);
     o2n_free_keep_note(&g_o2n_free_keep, (uint64_t)(uintptr_t)h->cpu, h->size);
-    o2n_nvn_export_finish(&h->exports, &g_nvn_opaque_address_failed);
+    o2n_nvn_export_finish(&h->exports);
     __atomic_sub_fetch(&g_nvn_pools_live, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
     p->magic = 0;
@@ -5018,7 +5016,8 @@ bool o2n_nvn_pool_address_log_once(uint32_t pool, uint32_t serial, uint32_t epoc
 
 /* Only a published whole block is eligible for the ordinary fast path. */
 O2N_POOL_REGS
-static uint64_t pool_gpu(const NvnPool *p, NvnPoolHost *h, uintptr_t caller)
+static uint64_t pool_gpu(const NvnPool *p, NvnPoolHost *h, uintptr_t caller, uint32_t *result,
+                         bool *stale)
 {
     nvn_pool_mixed(h);
     if (!mixed_shader_pool(p)) {
@@ -5047,6 +5046,8 @@ static uint64_t pool_gpu(const NvnPool *p, NvnPoolHost *h, uintptr_t caller)
     c.a[3] = caller;
     c.a[4] = p->size;
     uint32_t rc = rpc(&c);
+    *result = rc;
+    *stale = c.a[5] == NVN_POOL_ADDRESS_STALE;
     const char *reason = "service returned no address result";
     if (!c.a[5] && o2n_nvn_pool_address_log_once(p->slot, (uint32_t)c.a[2],
                                                 (uint32_t)(c.a[2] >> 32), reason, rc)) {
@@ -5082,12 +5083,14 @@ static uint64_t nvnMemoryPoolGetBufferAddress(const NvnPool *p)
         }
         return 0;
     }
-    uint64_t a = o2n_nvn_cold_token(h) ? (uintptr_t)h->cpu : pool_gpu(p, h, caller);
-    if (p->size && (!a || __atomic_load_n(&g_nvn_opaque_address_failed, __ATOMIC_ACQUIRE))) {
-        o2n_nvn_export_result(&h->exports, &g_nvn_opaque_address_failed, O2N_NVN_EXPORT_POOL, a != 0);
-    }
-    if (!a && p->size) {
-        failed_pool(p, caller);
+    bool stale = false;
+    uint32_t rc = 0;
+    uint32_t serial = h->serial;
+    uint64_t a = o2n_nvn_cold_token(h) ? (uintptr_t)h->cpu : pool_gpu(p, h, caller, &rc, &stale);
+    if (p->size && h->serial == serial && __atomic_load_n(&h->used, __ATOMIC_ACQUIRE)) {
+        if (o2n_nvn_pool_export_result(&h->exports, rc, stale, a != 0)) {
+            failed_pool(p, caller);
+        }
     }
     return o2n_nvn_pool_address(p, a);
 }
@@ -5193,9 +5196,9 @@ static uint64_t nvnBufferGetAddress(const NvnBuf *buf)
     uint64_t a = mixed_shader_pool(buf->pool)
                      ? data_addr(buf->pool, buf->off, buf->size, false)
                      : range_addr(buf->pool, buf->off, buf->size, true);
-    if (!a || __atomic_load_n(&g_nvn_opaque_address_failed, __ATOMIC_ACQUIRE)) {
+    if (!a || __atomic_load_n(&h->exports.pending, __ATOMIC_ACQUIRE)) {
         uint64_t key = o2n_nvn_buffer_export(buf->off, buf->size);
-        o2n_nvn_export_result(&h->exports, &g_nvn_opaque_address_failed, key, a != 0);
+        o2n_nvn_export_result(&h->exports, key, a != 0);
     }
     if (!a) {
         /* Both the pool range and its stand-in failed. A caller can
@@ -5743,8 +5746,8 @@ static void nvnTextureFinalize(NvnTex *t)
             uint32_t ps = h->pool;
             NvnPoolHost *p = &g_nvn.pools[ps - 1];
             if (p->serial == h->pool_serial &&
-                __atomic_load_n(&g_nvn_opaque_address_failed, __ATOMIC_ACQUIRE)) {
-                o2n_nvn_export_result(&p->exports, &g_nvn_opaque_address_failed,
+                __atomic_load_n(&p->exports.pending, __ATOMIC_ACQUIRE)) {
+                o2n_nvn_export_result(&p->exports,
                                       o2n_nvn_texture_export(t->slot, t->generation), true);
             }
             NvnCensus *k = &g_nvn_census[ps < NVN_CENSUS_POOLS ? ps : 0];
@@ -5818,7 +5821,7 @@ static uint64_t nvnTextureGetTextureAddress(const NvnTex *t)
             /* An escaped sparse address could point into an unmapped run. */
             if (p) {
                 failed_pool(t->pool, (uintptr_t)__builtin_return_address(0));
-                o2n_nvn_export_result(&p->exports, &g_nvn_opaque_address_failed, key, false);
+                o2n_nvn_export_result(&p->exports, key, false);
             }
             return 0;
         }
@@ -5829,9 +5832,9 @@ static uint64_t nvnTextureGetTextureAddress(const NvnTex *t)
                        ? o2n_nvn_image_address(h->gpu, 0, 1) : 0;
     if (!gpu && p && o2n_rt_degraded(g_failed_tex, t->slot)) {
         failed_pool(t->pool, (uintptr_t)__builtin_return_address(0));
-        o2n_nvn_export_result(&p->exports, &g_nvn_opaque_address_failed, key, false);
-    } else if (gpu && p && __atomic_load_n(&g_nvn_opaque_address_failed, __ATOMIC_ACQUIRE)) {
-        o2n_nvn_export_result(&p->exports, &g_nvn_opaque_address_failed, key, true);
+        o2n_nvn_export_result(&p->exports, key, false);
+    } else if (gpu && p && __atomic_load_n(&p->exports.pending, __ATOMIC_ACQUIRE)) {
+        o2n_nvn_export_result(&p->exports, key, true);
     }
     return gpu;
 }

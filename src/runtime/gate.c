@@ -394,19 +394,34 @@ static void set_thread_priority(uint64_t *r)
 /* The pause owner serializes these calls, including the restore path.
    Publish only a handle and a count; the watchdog must not take the lock. */
 static uint64_t g_pause_target;
+/* Protected by the pause lock. A pinned thread can need a peer to run
+   before it can unpin. Give a slow target the first attempt next time,
+   while all its peers are still runnable. */
+static Handle g_slow_peer;
 
 uint64_t o2n_gate_pause_target(void)
 {
     return __atomic_load_n(&g_pause_target, __ATOMIC_ACQUIRE);
 }
 
-static Result pause_thread(Handle h, bool *unstarted, uint32_t *stopped, uint32_t *n)
+static Result pause_thread(Handle h, bool *unstarted, uint32_t *stopped, uint32_t *n,
+                           bool reclaim)
 {
+    uint64_t start = armGetSystemTick();
     __atomic_store_n(&g_pause_target, ((uint64_t)*n << 32) | h, __ATOMIC_RELEASE);
     Result rc = svcSetThreadActivity(h, ThreadActivity_Paused);
     __atomic_store_n(&g_pause_target, 0, __ATOMIC_RELEASE);
     if (!rc) {
         stopped[(*n)++] = h;
+        if (armTicksToNs(armGetSystemTick() - start) >= O2N_GATE_RECLAIM_PAUSE_NS) {
+            g_slow_peer = h;
+            /* The call has returned and the peer is in stopped[]. End
+               this reclaim attempt before suspending any more peers.
+               A fault restore still needs to finish acquiring coverage. */
+            if (reclaim) {
+                return O2N_GATE_PAUSE_SLOW;
+            }
+        }
     } else if (rc != KERNELRESULT(InvalidHandle)) {
         if (unstarted && o2n_gate_thread_unstarted(h)) {
             *unstarted = true;
@@ -423,11 +438,12 @@ static Result pause_thread(Handle h, bool *unstarted, uint32_t *stopped, uint32_
 /* Only game threads start peers. Once the others are stopped, a skipped
    thread must still be unstarted or pass the normal pause checks. */
 static Result pause_unstarted(const uint32_t *handles, const bool *unstarted, uint32_t count,
-                              uint32_t *stopped, uint32_t *n, uint32_t *failed_handle)
+                              uint32_t *stopped, uint32_t *n, uint32_t *failed_handle,
+                              bool reclaim)
 {
     for (uint32_t i = 0; i < count; i++) {
         if (unstarted[i] && !o2n_gate_thread_unstarted(handles[i])) {
-            Result rc = pause_thread(handles[i], NULL, stopped, n);
+            Result rc = pause_thread(handles[i], NULL, stopped, n, reclaim);
             if (rc) {
                 *failed_handle = handles[i];
                 return rc;
@@ -454,7 +470,25 @@ uint32_t o2n_gate_pause_threads_detail(const uint32_t *handles, uint32_t count, 
     if (count > O2N_GATE_MAX_THREADS || svcGetThreadId(&self, CUR_THREAD_HANDLE)) {
         return UINT32_MAX;
     }
-    for (uint32_t i = 0; i < count; i++) {
+    /* Keep the snapshot intact for the caller's coverage check. The
+       unstarted flags are indexed by snapshot position, not pause order. */
+    uint32_t first = 0;
+    if (g_slow_peer) {
+        while (first < count && handles[first] != g_slow_peer) {
+            first++;
+        }
+        if (first == count) {
+            g_slow_peer = 0;
+            first = 0;
+        }
+    }
+    for (uint32_t k = 0; k < count; k++) {
+        uint32_t i = k;
+        if (k == 0) {
+            i = first;
+        } else if (k <= first) {
+            i = k - 1;
+        }
         unstarted[i] = false;
         if (!svcGetThreadId(&tid, handles[i]) && tid == self) {
             if (!allow_self) {
@@ -463,13 +497,13 @@ uint32_t o2n_gate_pause_threads_detail(const uint32_t *handles, uint32_t count, 
             }
             continue;
         }
-        Result rc = pause_thread(handles[i], &unstarted[i], stopped, n);
+        Result rc = pause_thread(handles[i], &unstarted[i], stopped, n, !allow_self);
         if (rc) {
             *failed_handle = handles[i];
             return rc;
         }
     }
-    return pause_unstarted(handles, unstarted, count, stopped, n, failed_handle);
+    return pause_unstarted(handles, unstarted, count, stopped, n, failed_handle, !allow_self);
 }
 
 /* Also called after a partial pause. Never park or log from the fault path:
@@ -533,6 +567,7 @@ uint32_t o2n_gate_threads(uint32_t *out, uint32_t max)
 
 void o2n_gate_reset(void)
 {
+    g_slow_peer = 0;
     o2n_memset(&g_o2n_gate, 0, sizeof(g_o2n_gate));
     o2n_memset(&g_o2n_stop, 0, sizeof(g_o2n_stop));
     o2n_memset(&g_o2n_gate_stats, 0, sizeof(g_o2n_gate_stats));

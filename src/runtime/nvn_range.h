@@ -183,12 +183,12 @@ static inline bool o2n_nvn_copy_whole_mip(const O2nNvnCopyMip *s, const O2nNvnCo
            ((uint32_t)dr->height - 1) / bh + 1 == d->rows;
 }
 
-/* Each pool generation owns its outstanding exports. A whole-pool retry
-   must not clear an unrelated texture promotion or partial buffer failure.
-   The aggregate is a count, so unrelated completions cannot lose a failure. */
+/* Each pool generation owns its outstanding exports. A failed address
+   query says nothing about which TIC a register-indexed shader will use. */
 typedef struct {
     uint64_t request[4];
     uint64_t overflow;
+    uint32_t pending;
 } O2nNvnExportFailures;
 
 #define O2N_NVN_EXPORT_POOL UINT64_MAX
@@ -209,9 +209,9 @@ static inline uint64_t o2n_nvn_buffer_export(uint64_t off, uint64_t size)
     return off < (1ull << 31) && size <= UINT32_MAX ? (off << 32) | size : O2N_NVN_EXPORT_POOL;
 }
 
-static inline void o2n_nvn_export_result(O2nNvnExportFailures *f, uint32_t *pending,
-                                         uint64_t key, bool mapped)
+static inline void o2n_nvn_export_result(O2nNvnExportFailures *f, uint64_t key, bool mapped)
 {
+    uint32_t *pending = &f->pending;
     unsigned free_slot = 4;
     for (unsigned i = 0; i < 4; i++) {
         uint64_t old = __atomic_load_n(&f->request[i], __ATOMIC_ACQUIRE);
@@ -249,9 +249,26 @@ static inline void o2n_nvn_export_result(O2nNvnExportFailures *f, uint32_t *pend
     }
 }
 
-static inline void o2n_nvn_export_mapped(O2nNvnExportFailures *f, uint32_t *pending,
-                                         uint64_t lo, uint64_t hi, bool whole)
+/* The physical owner rejected a stale allocation. No address from that
+   generation can become valid by retrying the old request. */
+static inline bool o2n_nvn_pool_export_result(O2nNvnExportFailures *f, uint32_t rc, bool stale,
+                                              bool mapped)
 {
+    /* BadInput also covers unrelated mapping failures. Only the service
+       can identify a retired generation or a changed physical owner. */
+    stale = stale && rc != 0;
+    if (!mapped || __atomic_load_n(&f->pending, __ATOMIC_ACQUIRE)) {
+        o2n_nvn_export_result(f, O2N_NVN_EXPORT_POOL, mapped || stale);
+    }
+    return !mapped && !stale;
+}
+
+/* A window can cover the entire pool even without a whole-pool block. */
+static inline void o2n_nvn_export_mapped(O2nNvnExportFailures *f, uint64_t lo, uint64_t hi,
+                                         uint64_t pool_size)
+{
+    uint32_t *pending = &f->pending;
+    bool whole = !lo && hi >= pool_size;
     if (!__atomic_load_n(pending, __ATOMIC_ACQUIRE)) {
         return;
     }
@@ -272,7 +289,7 @@ static inline void o2n_nvn_export_mapped(O2nNvnExportFailures *f, uint32_t *pend
     }
 }
 
-static inline void o2n_nvn_export_finish(O2nNvnExportFailures *f, uint32_t *pending)
+static inline void o2n_nvn_export_finish(O2nNvnExportFailures *f)
 {
     uint64_t overflow = __atomic_exchange_n(&f->overflow, 0, __ATOMIC_ACQ_REL);
     unsigned released = (overflow & 1) + (overflow >> 1);
@@ -280,7 +297,7 @@ static inline void o2n_nvn_export_finish(O2nNvnExportFailures *f, uint32_t *pend
         released += __atomic_exchange_n(&f->request[i], 0, __ATOMIC_ACQ_REL) != 0;
     }
     if (released) {
-        __atomic_sub_fetch(pending, released, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(&f->pending, released, __ATOMIC_RELEASE);
     }
 }
 

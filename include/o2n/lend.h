@@ -30,10 +30,10 @@ typedef struct {
     uint64_t at, size; /* from the lazy heap's start; whole pages */
 } O2nLendPlace;
 
-/* Before the game's first thread. The optional private arena needs no
-   heap alias. Return only the bytes lent to the game heap. */
-uint64_t o2n_lend_start(const O2nLendPlace *places, uint32_t n, uint64_t arena,
-                        uint32_t applet_mib, uint64_t *applet_bytes);
+/* Before the game's first thread. Return only the bytes lent to the game
+   heap. The optional private transfer gets its own virtual address. */
+uint64_t o2n_lend_start(const O2nLendPlace *places, uint32_t n, uint32_t applet_mib,
+                        uint64_t *applet_base, uint64_t *applet_bytes);
 
 /* Whether all of [addr, addr + size) lies in one place lent by the menus (any
    thread; no SVC). */

@@ -69,6 +69,12 @@ static inline uint64_t lend_budget(uint64_t total, uint64_t used)
     return (total - used - reserve) & ~0x1FFFFFull;
 }
 
+static inline bool transfer_fits(uint64_t addr, uint64_t size, uint64_t lo, uint64_t span)
+{
+    return addr && size && !((addr | size) & 0xFFF) && addr >= lo &&
+           size <= UINT64_MAX - addr && size <= span && addr - lo <= span - size;
+}
+
 #ifdef __SWITCH__
 /* Boot-time helper and transfer setup. */
 #include <string.h>
@@ -171,6 +177,7 @@ static Handle make_process(const LendParams *p)
         O2N_ERR("menu memory: CreateProcess: 0x%x", rc);
         return INVALID_HANDLE;
     }
+    const char *step = "svcMapProcessMemory";
     virtmemLock();
     void *w = virtmemFindCodeMemory(LEND_STUB_PAGE, LEND_STUB_PAGE);
     rc = w ? svcMapProcessMemory(w, proc, LEND_CODE, LEND_STUB_PAGE)
@@ -182,16 +189,20 @@ static Handle make_process(const LendParams *p)
         memcpy(w, o2n_lend_stub, len);
         memcpy((uint8_t *)w + (o2n_lend_params - o2n_lend_stub), p, sizeof(*p));
         armDCacheFlush(w, LEND_STUB_PAGE);
+        step = "svcUnmapProcessMemory";
         rc = svcUnmapProcessMemory(w, proc, LEND_CODE, LEND_STUB_PAGE);
     }
     if (R_SUCCEEDED(rc)) {
+        step = "svcSetProcessMemoryPermission";
         rc = svcSetProcessMemoryPermission(proc, LEND_CODE, LEND_STUB_PAGE, Perm_Rx);
     }
     if (R_SUCCEEDED(rc)) {
+        step = "svcStartProcess";
         rc = svcStartProcess(proc, 44, 3, 0x4000);
     }
     if (R_FAILED(rc)) {
-        O2N_ERR("menu memory: starting the helper process: 0x%x", rc);
+        O2N_ERR("menu memory: helper %s failed 0x%x, local %p code 0x%lx size 0x%x",
+                step, rc, w, (unsigned long)LEND_CODE, LEND_STUB_PAGE);
         svcCloseHandle(proc);
         return INVALID_HANDLE;
     }
@@ -215,8 +226,43 @@ static Result next_piece(Handle session, bool answer, uint32_t *idx, uint32_t *r
     return 0;
 }
 
+/* Transfer memory belongs in the code mapping region, outside the physical
+   alias and heap regions. Hold the libnx lock through the map itself. */
+static uint64_t map_applet(Handle h, uint64_t size)
+{
+    virtmemLock();
+    void *dst = virtmemFindCodeMemory(size, 0x10000);
+    uint64_t addr = (uintptr_t)dst;
+    MemoryInfo mi = {0};
+    u32 page;
+    const char *step = "virtmemFindCodeMemory";
+    Result rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    if (dst) {
+        step = "svcQueryMemory";
+        rc = svcQueryMemory(&mi, &page, addr);
+        if (!rc && (mi.type != MemType_Unmapped || !transfer_fits(addr, size, mi.addr, mi.size))) {
+            step = "free range check";
+            rc = KERNELRESULT(InvalidMemoryState);
+        }
+        if (!rc) {
+            step = "svcMapTransferMemory";
+            rc = svcMapTransferMemory(h, dst, size, Perm_None);
+        }
+    }
+    virtmemUnlock();
+    if (rc) {
+        O2N_ERR("memory zram: %s failed 0x%x at 0x%lx size 0x%lx, block 0x%lx+0x%lx type 0x%x",
+                step, rc, (unsigned long)addr, (unsigned long)size, (unsigned long)mi.addr,
+                (unsigned long)mi.size, mi.type);
+        return 0;
+    }
+    O2N_INFO("memory zram: svcMapTransferMemory rc=0 at 0x%lx size 0x%lx",
+             (unsigned long)addr, (unsigned long)size);
+    return addr;
+}
+
 static uint64_t take_pieces(Handle session, const O2nLendPlace *pl, uint32_t n,
-                            const LendParams *p, uint64_t arena, uint64_t *applet_bytes)
+                            const LendParams *p, uint64_t *applet_base, uint64_t *applet_bytes)
 {
     const O2nCommit *c = &g_o2n_commit;
     uint64_t got = 0;
@@ -225,9 +271,19 @@ static uint64_t take_pieces(Handle session, const O2nLendPlace *pl, uint32_t n,
         Handle h = INVALID_HANDLE;
         Result r = next_piece(session, k != 0, &idx, &rc, &h);
         if (R_FAILED(r) || rc || idx != k) {
-            O2N_ERR("menu memory: piece %u of %u: 0x%x, the helper says 0x%x at %u", k,
-                    (unsigned)p->n, r, rc,
-                    idx);
+            /* The stub reports a single result for heap setup and creation.
+               Only the first piece can carry a SetHeapSize failure. */
+            const char *step = "svcSetHeapSize/svcCreateTransferMemory";
+            if (r) {
+                step = "svcReplyAndReceive";
+            } else if (!rc) {
+                step = "unexpected piece";
+            } else if (idx) {
+                step = "svcCreateTransferMemory";
+            }
+            O2N_ERR("menu memory: %s failed 0x%x, piece %u of %u (received %u), heap 0x%lx size 0x%lx",
+                    step, r ? r : rc, k, (unsigned)p->n, idx, (unsigned long)p->heap,
+                    (unsigned long)(k < p->n ? p->size[k] : 0));
             if (!r && h != INVALID_HANDLE) {
                 svcCloseHandle(h);
             }
@@ -237,11 +293,9 @@ static uint64_t take_pieces(Handle session, const O2nLendPlace *pl, uint32_t n,
             break; /* its last request stays unanswered */
         }
         if (k == n) {
-            r = svcMapTransferMemory(h, (void *)(uintptr_t)arena, p->size[k], Perm_None);
+            *applet_base = map_applet(h, p->size[k]);
             svcCloseHandle(h);
-            if (R_FAILED(r)) {
-                O2N_ERR("memory zram: Applet transfer failed: 0x%x", r);
-            } else {
+            if (*applet_base) {
                 *applet_bytes = p->size[k];
             }
             continue;
@@ -250,8 +304,8 @@ static uint64_t take_pieces(Handle session, const O2nLendPlace *pl, uint32_t n,
         r = svcMapTransferMemory(h, (void *)(uintptr_t)g, pl[k].size, Perm_None);
         svcCloseHandle(h);
         if (R_FAILED(r)) {
-            O2N_ERR("menu memory: [0x%lx, +0x%lx) of the lazy heap: 0x%x",
-                    (unsigned long)pl[k].at, (unsigned long)pl[k].size, r);
+            O2N_ERR("menu memory: svcMapTransferMemory at 0x%lx size 0x%lx failed 0x%x",
+                    (unsigned long)g, (unsigned long)pl[k].size, r);
             continue;
         }
         g_lent[g_lent_n].lo = g;
@@ -294,11 +348,12 @@ static void drop_name(Handle port)
     svcManageNamedPort(&none, LEND_NAME, 0);
 }
 
-uint64_t o2n_lend_start(const O2nLendPlace *places, uint32_t n, uint64_t arena,
-                        uint32_t applet_mib, uint64_t *applet_bytes)
+uint64_t o2n_lend_start(const O2nLendPlace *places, uint32_t n, uint32_t applet_mib,
+                        uint64_t *applet_base, uint64_t *applet_bytes)
 {
     const O2nCommit *c = &g_o2n_commit;
     u64 total = 0, used = 0;
+    *applet_base = 0;
     *applet_bytes = 0;
     if (n && (!places || n > O2N_LEND_MAX || !c->enabled || !c->bitmap || c->limit ||
               c->shift != 16 || !o2n_heap_alias_on() || g_lent_n)) {
@@ -330,7 +385,7 @@ uint64_t o2n_lend_start(const O2nLendPlace *places, uint32_t n, uint64_t arena,
         p.size[i] = q->size;
     }
     p.n = n;
-    if (arena && applet_mib && applet_mib <= O2N_LEND_ZRAM_MAX_MIB && n < O2N_LEND_MAX) {
+    if (applet_mib && applet_mib <= O2N_LEND_ZRAM_MAX_MIB && n < O2N_LEND_MAX) {
         uint64_t bytes = (uint64_t)applet_mib << 20;
         if (bytes > budget - sum) {
             bytes = (budget - sum) & ~0xFFFFFull;
@@ -373,7 +428,7 @@ uint64_t o2n_lend_start(const O2nLendPlace *places, uint32_t n, uint64_t arena,
         return 0;
     }
     /* Keep the session open until process exit, including abnormal exit. */
-    g_o2n_lent = take_pieces(session, places, n, &p, arena, applet_bytes);
+    g_o2n_lent = take_pieces(session, places, n, &p, applet_base, applet_bytes);
     if (!g_o2n_lent && !*applet_bytes) {
         svcCloseHandle(session);
         svcTerminateProcess(proc);

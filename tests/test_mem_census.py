@@ -24,6 +24,11 @@ class MemCensus(unittest.TestCase):
         check = body(self.dk, 'static bool bad_shader_descriptors(')
         opaque = check[check.index('if (s->opaque_texture'):]
         self.assertNotIn('o2n_nvn_bad_note(', opaque)
+        self.assertIn('cold_opaque_ready(rs)', opaque)
+        self.assertNotIn('g_nvn_opaque_address_failed', game)
+        publish = body(self.dk, 'static void range_publish(')
+        self.assertIn('o2n_nvn_export_mapped(&h->exports, e->lo, e->hi, h->size)', publish)
+        self.assertIn('failure->stale = true', body(self.dk, 'static uint32_t pool_address_back_once('))
 
     def test_cold_pool_admission_and_fence(self):
         game = (ROOT / 'src/runtime/nvn.c').read_text(encoding='utf-8')

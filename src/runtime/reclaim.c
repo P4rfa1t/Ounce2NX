@@ -1,7 +1,10 @@
 /* Memory reclaim: gives back all-zero pages of the game's heap when the
    process runs short. See o2n/reclaim.h. Runtime threads only. */
 
+#include <string.h>
+
 #include "ledger_sources.h"
+#include "o2n/gate.h"
 #include "o2n/lend.h"
 #include "o2n/heapalias.h"
 #include "o2n/zram_pool.h"
@@ -313,11 +316,38 @@ static bool sparse_raw_room(const O2nZramCard *card)
 
 #define RECLAIM_SCAN_PRIORITY 0x3B
 #define RECLAIM_READ_PRIORITY 24 /* SUPERVISOR_PRIORITY in boot.c */
-#define RECLAIM_PAUSE_PRIORITY 40
 
-static bool pause_outstanding(uint32_t state)
+typedef struct {
+    uint32_t handles[O2N_GATE_MAX_THREADS], count;
+    uint32_t stopped[O2N_GATE_MAX_THREADS], n;
+} PausedGame;
+
+/* Hold the pause lock throughout. The caller resumes exactly the stopped
+   prefix on this same thread, including after a partial failure. */
+static uint32_t pause_game(PausedGame *game)
 {
-    return (state & (O2N_PAUSE_CANCELLED | O2N_PAUSE_DONE)) == O2N_PAUSE_CANCELLED;
+    game->n = 0;
+    game->count = o2n_gate_threads(game->handles, O2N_GATE_MAX_THREADS);
+    if (!o2n_gate_threads_complete()) {
+        return UINT32_MAX;
+    }
+    uint32_t rc = o2n_gate_pause_threads(game->handles, game->count, false, game->stopped, &game->n);
+    if (rc) {
+        return rc;
+    }
+    /* A thread created during suspension could still write into the pool. */
+    uint32_t again[O2N_GATE_MAX_THREADS];
+    if (!o2n_gate_threads_complete() ||
+        game->count != o2n_gate_threads(again, O2N_GATE_MAX_THREADS) ||
+        memcmp(again, game->handles, game->count * sizeof(*again))) {
+        return UINT32_MAX;
+    }
+    return 0;
+}
+
+static bool resume_game(const PausedGame *game)
+{
+    return !o2n_gate_resume_threads(game->stopped, game->n);
 }
 
 /* Only the supervisor publishes compressed victims. Observe record
@@ -459,13 +489,11 @@ void o2n_reclaim_read_end(bool boosted)
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 #include "o2n/blockkeep.h"
 #include "o2n/commit.h"
 #include "o2n/util.h"
 #include "o2n/commit_boot.h"
-#include "o2n/gate.h"
 #include "o2n/cardwhen.h"
 #include "o2n/rpace.h"
 #include "o2n/reclaim_burst.h"
@@ -490,13 +518,13 @@ void o2n_reclaim_read_end(bool boosted)
 #define RECLAIM_MIN_PAGES 4
 /* Stop when the system resource has less than this left. */
 #define RECLAIM_RESOURCE_SPARE (8ull << 20)
-/* The game is paused at most this long at a time (ns), and runs at least
-   this long between two pauses of a pass. A background pass (the supervisor's,
+/* Work budget per pause and minimum run time between pauses, in ns.
+   A background pass (the supervisor's,
    with more than RECLAIM_URGENT free) uses the short pause and the long gap,
    so a frame sees at most one pause: with 8 ms pauses 2 ms apart a pass of
    four to six pauses fell into one frame, which then took 104-190 ms
    (a pass every ~60 frames). */
-#define RECLAIM_PAUSE_NS (8ull * 1000000ull)
+#define RECLAIM_PAUSE_NS O2N_GATE_RECLAIM_PAUSE_NS
 #define RECLAIM_GAP_NS (2ull * 1000000ull)
 #define RECLAIM_BG_PAUSE_NS (4ull * 1000000ull)
 #define RECLAIM_OWN_SCAN_NS (4ull * 1000000ull)
@@ -590,18 +618,9 @@ static void progress(void)
     __atomic_add_fetch(&g_generation, 1, __ATOMIC_RELEASE);
 }
 /* Nested ownership is try-only. Restore acquires physical then pause.
-   Reclaim acquires the physical owner only after its timed pause, with no
+   Reclaim acquires the physical owner only after suspension, with no
    wait on contention. The supervisor releases both before file I/O. */
 static uint64_t g_pause_lock, g_pause_progress, g_wait_counts[6];
-/* A cancelled SVC can still suspend its target. Keep the request private
-   until the worker has dealt with that target, independently of the lock. */
-static struct {
-    uint32_t seq, state;
-    uint32_t handles[O2N_GATE_MAX_THREADS], stopped[O2N_GATE_MAX_THREADS];
-    uint32_t count;
-    Result rc;
-    uint64_t caller, retry_at;
-} g_pause_request;
 uint64_t g_o2n_phys_progress;
 static uint64_t g_card_start, g_card_done, g_card_last_ns;
 static uint64_t g_card_freed;
@@ -710,35 +729,11 @@ static struct {
     uint64_t urgent_passes, waited_passes;
 } g_stat;
 
-static bool pause_pending(void)
-{
-    return pause_outstanding(__atomic_load_n(&g_pause_request.state, __ATOMIC_ACQUIRE));
-}
-
-/* A permanently pinned target can prevent even a fault restore. The run
-   watchdog must be able to end the process without taking either lock. */
-bool o2n_reclaim_pause_stuck(void)
-{
-    if (!pause_pending()) {
-        return false;
-    }
-    uint64_t retry = __atomic_load_n(&g_pause_request.retry_at, __ATOMIC_ACQUIRE);
-    return armGetSystemTick() >= retry + armNsToTicks(1000000000ull) && pause_pending();
-}
-
 bool o2n_pause_try(void)
 {
     uint64_t none = 0;
-    if (pause_pending() ||
-        !__atomic_compare_exchange_n(&g_pause_lock, &none, (uintptr_t)armGetTls(), false,
-                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        return false;
-    }
-    if (pause_pending()) {
-        __atomic_store_n(&g_pause_lock, 0, __ATOMIC_RELEASE);
-        return false;
-    }
-    return true;
+    return __atomic_compare_exchange_n(&g_pause_lock, &none, (uintptr_t)armGetTls(), false,
+                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 
 void o2n_pause_lock(void)
@@ -1700,170 +1695,6 @@ unlock:
     return more;
 }
 
-typedef struct {
-    uint32_t handles[O2N_GATE_MAX_THREADS];
-    uint32_t stopped[O2N_GATE_MAX_THREADS], n;
-    uint32_t count;
-    bool cancelled;
-    uint64_t target;
-} PausedGame;
-
-/* SetThreadActivity(Paused) waits in the kernel for a pinned target to
-   become suspendible. A userspace deadline cannot interrupt that SVC.
-   Publish each completed pause independently so the caller can roll back
-   the prefix even if the next target never returns. */
-#define PAUSE_ACQUIRE_NS 20000000ull
-#define PAUSE_RETRY_NS 250000000ull
-static Thread g_pause_worker;
-static bool g_pause_worker_live;
-
-static void pause_backoff(void)
-{
-    uint64_t retry = armGetSystemTick() + armNsToTicks(PAUSE_RETRY_NS);
-    __atomic_store_n(&g_pause_request.retry_at, retry, __ATOMIC_RELEASE);
-}
-
-static void pause_signal(uint32_t *word)
-{
-    svcSignalToAddress(word, SignalType_Signal, 0, -1);
-}
-
-static bool pause_one(uint32_t handle, bool *paused)
-{
-    *paused = false;
-    uint32_t state = __atomic_load_n(&g_pause_request.state, __ATOMIC_ACQUIRE);
-    if (state & O2N_PAUSE_CANCELLED) {
-        return false;
-    }
-    u64 tid;
-    if (!svcGetThreadId(&tid, handle) && tid == g_pause_request.caller) {
-        g_pause_request.rc = UINT32_MAX;
-        return false;
-    }
-    uint32_t stopped, n = 0;
-    g_pause_request.rc = o2n_gate_pause_threads(&handle, 1, false, &stopped, &n);
-    if (n) {
-        *paused = true;
-        g_pause_request.stopped[state & O2N_PAUSE_COUNT_MASK] = stopped;
-        if (!o2n_reclaim_pause_publish(&g_pause_request.state, state)) {
-            /* The caller owns the published prefix. This late pause was
-               never published, so only the worker may resume it. */
-            o2n_gate_resume_threads(&stopped, 1);
-            return false;
-        }
-    }
-    return !g_pause_request.rc;
-}
-
-static void pause_worker(void *arg)
-{
-    (void)arg;
-    uint32_t seq = 0;
-    for (;;) {
-        uint32_t next = __atomic_load_n(&g_pause_request.seq, __ATOMIC_ACQUIRE);
-        if (seq == next) {
-            svcWaitForAddress(&g_pause_request.seq, ArbitrationType_WaitIfEqual, (s32)seq, -1);
-            continue;
-        }
-        seq = next;
-        bool unstarted[O2N_GATE_MAX_THREADS];
-        bool ok = true;
-        for (uint32_t i = 0; ok && i < g_pause_request.count; i++) {
-            uint32_t h = g_pause_request.handles[i];
-            bool paused;
-            ok = pause_one(h, &paused);
-            unstarted[i] = !paused;
-        }
-        for (uint32_t i = 0; ok && i < g_pause_request.count; i++) {
-            uint32_t h = g_pause_request.handles[i];
-            if (unstarted[i] && !o2n_gate_thread_unstarted(h)) {
-                bool paused;
-                ok = pause_one(h, &paused);
-            }
-        }
-        /* DONE follows any late resume. The caller alone releases the lock.
-           A new request may reuse the buffer immediately after DONE. */
-        __atomic_fetch_or(&g_pause_request.state, O2N_PAUSE_DONE, __ATOMIC_RELEASE);
-        pause_signal(&g_pause_request.state);
-    }
-}
-
-/* With o2n_pause_lock held. Even on failure the caller resumes the threads
-   this pause acquired. The worker owns any late pause after cancellation. */
-static Result pause_game(PausedGame *game)
-{
-    game->n = 0;
-    game->cancelled = false;
-    if (armGetSystemTick() < __atomic_load_n(&g_pause_request.retry_at, __ATOMIC_RELAXED)) {
-        game->count = 0;
-        return UINT32_MAX;
-    }
-    game->count = o2n_gate_threads(game->handles, O2N_GATE_MAX_THREADS);
-    if (!g_pause_worker_live || !o2n_gate_threads_complete() ||
-        svcGetThreadId(&g_pause_request.caller, CUR_THREAD_HANDLE)) {
-        return UINT32_MAX;
-    }
-    memcpy(g_pause_request.handles, game->handles, game->count * sizeof(*game->handles));
-    g_pause_request.count = game->count;
-    g_pause_request.rc = 0;
-    uint64_t start = armGetSystemTick();
-    __atomic_store_n(&g_pause_request.state, 0, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_pause_request.seq, 1, __ATOMIC_RELEASE);
-    pause_signal(&g_pause_request.seq);
-    uint32_t state;
-    for (;;) {
-        state = __atomic_load_n(&g_pause_request.state, __ATOMIC_ACQUIRE);
-        if (state & O2N_PAUSE_DONE) {
-            break;
-        }
-        uint64_t elapsed = armTicksToNs(armGetSystemTick() - start);
-        if (elapsed >= PAUSE_ACQUIRE_NS) {
-            pause_backoff();
-            if (o2n_reclaim_pause_cancel(&g_pause_request.state, &state)) {
-                game->cancelled = true;
-                game->target = o2n_gate_pause_target();
-                break;
-            }
-            if (state & O2N_PAUSE_DONE) {
-                break;
-            }
-            continue;
-        }
-        svcWaitForAddress(&g_pause_request.state, ArbitrationType_WaitIfEqual, (s32)state,
-                          PAUSE_ACQUIRE_NS - elapsed);
-    }
-    game->n = state & O2N_PAUSE_COUNT_MASK;
-    memcpy(game->stopped, g_pause_request.stopped, game->n * sizeof(*game->stopped));
-    if (game->cancelled || armTicksToNs(armGetSystemTick() - start) >= PAUSE_ACQUIRE_NS) {
-        if (!game->cancelled) {
-            pause_backoff();
-        }
-        return UINT32_MAX;
-    }
-    Result failure = g_pause_request.rc;
-    uint32_t again[O2N_GATE_MAX_THREADS];
-    if (!o2n_gate_threads_complete() ||
-        game->count != o2n_gate_threads(again, O2N_GATE_MAX_THREADS) ||
-        memcmp(again, game->handles, game->count * sizeof(*again))) {
-        failure = UINT32_MAX;
-    }
-    return failure;
-}
-
-static bool resume_game(const PausedGame *game)
-{
-    return !o2n_gate_resume_threads(game->stopped, game->n);
-}
-
-static void pause_game_unlock(const PausedGame *game)
-{
-    o2n_pause_unlock();
-    if (game->cancelled) {
-        O2N_ERR("memory reclaim: pause timed out, target=0x%lx stopped=%u",
-                (unsigned long)game->target, game->n);
-    }
-}
-
 static void check_pool_hold(void *ctx, uint64_t addr, uint64_t size)
 {
     Run *range = ctx;
@@ -1904,14 +1735,8 @@ uint64_t o2n_reclaim_pool_zeros(uint64_t addr, uint64_t size)
         u64 t0 = armGetSystemTick();
         PausedGame game;
         bool ok = R_SUCCEEDED(pause_game(&game));
-        uint32_t handles[O2N_GATE_MAX_THREADS];
-        uint32_t count = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
-        /* A thread created while the earlier handles were being paused
-           would be free to write into the pool. */
         Run range = {at, end - at};
-        ok = ok && count == game.count &&
-             !memcmp(handles, game.handles, count * sizeof(handles[0])) &&
-             o2n_gate_inflight(check_pool_hold, &range) && range.size;
+        ok = ok && o2n_gate_inflight(check_pool_hold, &range) && range.size;
         if (ok) {
             do {
                 if (o2n_lend_pinned(at, chunk)) {
@@ -1930,7 +1755,7 @@ uint64_t o2n_reclaim_pool_zeros(uint64_t addr, uint64_t size)
             } while (at < end && armTicksToNs(armGetSystemTick() - t0) < RECLAIM_BG_PAUSE_NS);
         }
         ok = resume_game(&game) && ok;
-        pause_game_unlock(&game);
+        o2n_pause_unlock();
         if (!ok) {
             break;
         }
@@ -2323,7 +2148,7 @@ resume:
     }
     ok = resume_game(&game) && ok;
     uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
-    pause_game_unlock(&game);
+    o2n_pause_unlock();
     if (owns_physical && compress) {
         card_flush_raw();
     }
@@ -2358,7 +2183,7 @@ uint64_t o2n_reclaim_lazy_publish(uint64_t addr, uint32_t rec, uint64_t target)
     }
     /* Keep accounting for a committed publish even on a fatal stop. */
     resume_game(&game);
-    pause_game_unlock(&game);
+    o2n_pause_unlock();
     return got;
 }
 
@@ -3866,7 +3691,9 @@ void o2n_reclaim_tick(void)
              (unsigned long)__atomic_load_n(&g_stat.refused, __ATOMIC_RELAXED), (unsigned long)(g_stat.pause_ns_max / 1000));
     log_scan();
     uint32_t last_rc = __atomic_exchange_n(&g_stat.last_rc, 0, __ATOMIC_RELAXED);
-    if (last_rc) {
+    if (last_rc == O2N_GATE_PAUSE_SLOW) {
+        O2N_INFO("memory reclaim: a slow thread pause ended this pass early");
+    } else if (last_rc) {
         O2N_INFO("memory reclaim: a game thread could not be paused (0x%x); that pass stopped",
                  last_rc);
     }
@@ -4820,26 +4647,6 @@ bool o2n_reclaim_init(void)
         O2N_ERR("memory reclaim: self-test failed; reclaims are off");
         return false;
     }
-    Result pause_rc = threadCreate(&g_pause_worker, pause_worker, NULL, NULL, 0x4000,
-                                    RECLAIM_PAUSE_PRIORITY, -2);
-    if (!pause_rc) {
-        /* Run on any application core so a pinned peer cannot monopolize
-           the worker's CPU while the caller is waiting for a timeout. */
-        svcSetThreadCoreMask(g_pause_worker.handle, -3, RECLAIM_SCAN_CORES);
-        pause_rc = threadStart(&g_pause_worker);
-        if (pause_rc) {
-            threadClose(&g_pause_worker);
-        }
-    }
-    if (pause_rc) {
-        O2N_ERR("memory reclaim: bounded pause worker unavailable: 0x%x", pause_rc);
-        o2n_commit_set_holes(c, NULL);
-        free(g_own_pools);
-        g_own_pools = g_held_own = NULL;
-        free(holes);
-        return false;
-    }
-    g_pause_worker_live = true;
     g_refault_lazy.release_skip = o2n_lzram_clear_refault_skip;
     g_ready = true;
     return true;

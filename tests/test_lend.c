@@ -118,6 +118,13 @@ static void gpu_window(void)
 int main(void)
 {
     const uint64_t mib = 1ull << 20;
+    const uint64_t size = 96 * mib;
+    assert(transfer_fits(GAME, size, GAME, size));
+    assert(transfer_fits(GAME, size, GAME - CHUNK, size + CHUNK));
+    assert(!transfer_fits(GAME, size, GAME, size - 4096));
+    assert(!transfer_fits(GAME + 1, size, GAME, size + CHUNK));
+    assert(!transfer_fits(GAME, size, GAME + CHUNK, size));
+    assert(!transfer_fits(UINT64_MAX - 4095, size, UINT64_MAX - 4095, size));
     assert(!lend_budget(100 * mib, 101 * mib));
     assert(!lend_budget(467 * mib, 337 * mib));
     assert(lend_budget(467 * mib, 336 * mib) == 2 * mib);

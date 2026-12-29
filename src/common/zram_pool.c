@@ -24,14 +24,16 @@ _Static_assert(O2N_CARD_BATCH + O2N_CARD_RAW_EXTRA <= 256, "raw slot offset enco
    Only Application mappings count toward slabs, spares and reclaim credit. */
 static const O2nZram *g_applet_pool;
 static unsigned g_applet_slabs;
+static uint64_t g_applet_base;
 
-void o2n_zram_applet_setup(O2nZram *z, uint64_t bytes)
+void o2n_zram_applet_setup(O2nZram *z, uint64_t base, uint64_t bytes)
 {
     if (!z || !z->arena || z->chunks || z->slabs || bytes > O2N_ZRAM_CAP ||
-        bytes % O2N_ZRAM_SLAB) {
+        bytes % O2N_ZRAM_SLAB || (bytes && (!base || (base & 0xFFF) || bytes > UINT64_MAX - base))) {
         return;
     }
     g_applet_pool = bytes ? z : NULL;
+    g_applet_base = base;
     g_applet_slabs = bytes / O2N_ZRAM_SLAB;
 }
 
@@ -43,6 +45,12 @@ static unsigned applet_slabs(const O2nZram *z)
 uint64_t o2n_zram_applet_bytes(const O2nZram *z)
 {
     return (uint64_t)applet_slabs(z) * O2N_ZRAM_SLAB;
+}
+
+static uint64_t slab_address(const O2nZram *z, unsigned slab)
+{
+    uint64_t base = slab < applet_slabs(z) ? g_applet_base : z->arena;
+    return base + slab * O2N_ZRAM_SLAB;
 }
 
 static unsigned payload_bytes(const O2nZramPage *p)
@@ -400,7 +408,7 @@ static unsigned placement(O2nZram *z, unsigned n, unsigned exclude, unsigned *of
 
 static uint8_t *data(O2nZram *z, O2nZramPage *p)
 {
-    return (uint8_t *)(uintptr_t)(z->arena + p->slab * O2N_ZRAM_SLAB + p->offset * O2N_ZRAM_UNIT);
+    return (uint8_t *)(uintptr_t)(slab_address(z, p->slab) + p->offset * O2N_ZRAM_UNIT);
 }
 
 O2nZramStats o2n_zram_stats(const O2nZram *z)
@@ -474,7 +482,7 @@ static bool evacuate(O2nZram *z, O2nZramExpired expired, uint64_t deadline)
     }
     for (unsigned i = 0; i < count; i++) {
         O2nZramPage *p = z->pages + z->owners[i];
-        uint8_t *dst = (uint8_t *)(uintptr_t)(z->arena + dest[i] * O2N_ZRAM_UNIT);
+        uint8_t *dst = (uint8_t *)(uintptr_t)(slab_address(z, dest[i] / UNITS) + (dest[i] % UNITS) * O2N_ZRAM_UNIT);
         for (unsigned off = 0; off < p->bytes; off += 4096) {
             if (expired(deadline)) {
                 goto rollback;

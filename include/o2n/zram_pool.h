@@ -6,8 +6,8 @@
 #define O2N_CARD_RAW_RESERVE 12u
 
 /* Boot-only setup for the physical pool. The transfer covers a prefix of
-   the reserved arena and remains mapped for the lifetime of the process. */
-void o2n_zram_applet_setup(O2nZram *z, uint64_t bytes);
+   the slab indices at a separate address for the lifetime of the process. */
+void o2n_zram_applet_setup(O2nZram *z, uint64_t base, uint64_t bytes);
 uint64_t o2n_zram_applet_bytes(const O2nZram *z);
 
 #ifdef __SWITCH__

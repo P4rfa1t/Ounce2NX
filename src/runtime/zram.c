@@ -31,9 +31,10 @@ _Static_assert((O2N_LEND_ZRAM_MAX_MIB << 20) == O2N_ZRAM_CAP, "physical ZRAM are
 uint64_t o2n_zram_lend(const O2nLendPlace *places, uint32_t count, uint32_t applet_mib)
 {
     O2nZram *z = &g_o2n_zram;
-    uint64_t bytes;
-    uint64_t lent = o2n_lend_start(places, count, z->map ? z->arena : 0, applet_mib, &bytes);
-    o2n_zram_applet_setup(z, bytes);
+    uint64_t base, bytes;
+    uint64_t lent = o2n_lend_start(places, count, z->map && z->arena ? applet_mib : 0,
+                                   &base, &bytes);
+    o2n_zram_applet_setup(z, base, bytes);
     return lent;
 }
 
