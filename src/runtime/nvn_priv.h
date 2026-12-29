@@ -777,6 +777,7 @@ typedef struct NvnShader {
     DkShader shader;
     DkShader *alt; /* O2N_PACK_ALTS modules, NULL none (has_alt) */
     uint32_t dk_stage;
+    bool gfx_stores; /* a graphics module may write images or global memory */
     uint32_t scratch; /* per_warp_scratch_sz of the module */
     uint64_t key;
     uint8_t ncbuf, ntex, nimg, nsbuf, nc2tex;
@@ -902,6 +903,7 @@ typedef struct {
        program for the stages of a mask, so each stage can come from another
        program), 0 none. */
     uint32_t gprog[DkStage_MaxGraphics];
+    uint32_t gfx_image_stages; /* bound graphics stages with possible image or global stores */
     uint32_t cprog;          /* bound compute program slot (its own bind point) */
     uint32_t dirty;          /* NVN_DIRTY_*: bindings to redo before the next draw/dispatch */
     uint64_t tex_pool[2];    /* last texture/sampler descriptor sets: addr, count (for */
@@ -1034,6 +1036,7 @@ typedef struct {
     /* The bound render targets and scissor 0, put back after a texture
        clear (nvn_dk.c clear_texture). */
     uint8_t have_rt, have_sc0;
+    bool attachmentless;
     RecRenderTargets last_rt;
     /* The gen of each of last_rt's textures when they were bound (0: the
        depth target, then the colour targets): the put-back after a texture
@@ -1101,6 +1104,7 @@ typedef struct {
        since its last barrier that waits for it, and the bits of the game
        barriers since that work. Service thread. */
     bool cs_open;
+    bool gfx_img_open; /* graphics shader stores pending writeback */
     uint32_t cs_bits;
     uint64_t cs_keys[8]; /* the open stretch's distinct compute shaders (the first 8) */
     uint8_t cs_nkeys;
@@ -1863,4 +1867,5 @@ bool o2n_nvn_may_drop(uint64_t addr);
 void o2n_nvn_shader_cache_stats(uint32_t *used, uint32_t *full);
 /* An image view from a texture slot and an NVN view (NULL: whole texture). */
 bool o2n_nvn_view(uint32_t tex, const NvnView *v, DkImageView *out);
+bool o2n_nvn_layout_on_device(DkDevice dev, const NvnTex *t, DkImageLayout *out);
 

@@ -7,10 +7,64 @@
 
 #include "o2n/nvn_pack.h"
 
+bool o2n_dksh_graphics_may_store(const uint8_t *module, uint32_t size)
+{
+    O2nDkshHeader dh;
+    if (!module || size < sizeof(dh)) {
+        return true;
+    }
+    memcpy(&dh, module, sizeof(dh));
+    uint32_t ph[5]; /* type, entrypoint, num_gprs, constbuf1 offset and size */
+    if (dh.magic != O2N_DKSH_MAGIC || dh.header_size != sizeof(dh) || dh.program_count != 1 ||
+        dh.programs_offset < sizeof(dh) ||
+        (uint64_t)dh.programs_offset + sizeof(ph) > dh.control_size ||
+        (uint64_t)dh.control_size + dh.code_size > size) {
+        return true;
+    }
+    memcpy(ph, module + dh.programs_offset, sizeof(ph));
+    /* UAM stores an 0x50-byte graphics header at entrypoint, followed by
+       aligned Maxwell bundles. The optional constant data follows the code. */
+    const uint32_t start = 0x80, bundle = 32;
+    uint32_t end = ph[4] ? ph[3] : dh.code_size;
+    if (ph[0] >= 5 || ph[1] != start - 0x50 || end < start + bundle || end % bundle ||
+        (uint64_t)end + ph[4] > dh.code_size) {
+        return true;
+    }
+
+    const uint8_t *code = module + dh.control_size;
+    for (uint32_t at = start; at < end; at += bundle) {
+        /* Slot zero is scheduling data. Inspect all three instructions,
+           including subroutines after the main program's EXIT. */
+        for (uint32_t slot = 8; slot < bundle; slot += 8) {
+            uint32_t op;
+            memcpy(&op, code + at + slot + 4, sizeof(op));
+            if ((op & 0xe0000000) == 0xa0000000 || /* ST (generic address) */
+                (op & 0xfff80000) == 0xeed80000 || /* STG */
+                (op & 0xff000000) == 0xed000000 || /* ATOM */
+                (op & 0xfff00000) == 0xeef00000 || /* ATOM.CAS */
+                (op & 0xfff80000) == 0xebf80000) { /* RED */
+                return true;
+            }
+            switch (op & 0xffe00000) {
+            case 0xeb200000: /* SUST */
+            case 0xeb400000: /* SURED */
+            case 0xea600000: /* SUATOM */
+            case 0xeac00000: /* SUATOM.CAS */
+            case 0xea000000: /* SUATOM.D, bit 53 belongs to the handle */
+            case 0xea200000:
+            case 0xea800000: /* SUATOM.D.CAS */
+            case 0xeaa00000:
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool o2n_dksh_drop_depth(uint8_t *ctl, uint32_t ctl_size, uint8_t *code, uint32_t code_size)
 {
     O2nDkshHeader dh;
-    if (ctl_size < sizeof(dh)) {
+    if (!ctl || !code || ctl_size < sizeof(dh)) {
         return false;
     }
     memcpy(&dh, ctl, sizeof(dh));

@@ -206,7 +206,8 @@ movie_vpx.o vdec_vpx.o: CFLAGS += -I$(VPX_DIR) -I$(VPX_DIR)/config
 -include $(VPX_OBJ:.o=.d)
 
 # deko3d 0.5.0's command buffer (third_party/deko3d, upstream's file) with
-# o2n-deko3d.patch applied here (its clear fix), built with the flags of
+# o2n-deko3d.patch applied here (clear fix, null targets and image store
+# writeback), built with the flags of
 # deko3d's release build. Linked ahead of -ldeko3d, it replaces the
 # library's dk_cmdbuf.o (it defines all of that member's symbols).
 DK_DIR      := $(TOPDIR)/../third_party/deko3d
@@ -287,11 +288,12 @@ endif
 # uam (make shader-tools) when it is built: the stock uam dual-issues
 # texture instructions as the second of a pair, which miscompiles
 # texture-heavy shaders (docs/building.md). The runtime turns the upscalers
-# off when built without it (O2N_UAM_PATCHED). The self-test and bench
-# shaders keep the stock uam they were checked with on the console.
+# off when built without it (O2N_UAM_PATCHED). The image-store self-tests
+# also use patched uam when available.
 O2N_UAM := $(abspath $(TOPDIR)/../external/bin/o2n-uam)
 UAM := $(DEVKITPRO)/tools/bin/uam
 up%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
+imagestore%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
 # The bench's hardware pass-through geometry shaders (benchfast*) need it
 # for their "#pragma o2n_gs_passthrough": built by the stock uam they are
 # plain shaders, and the bench leaves them out (nvn_bench.c).
@@ -317,7 +319,7 @@ $(info Ounce2NX's uam is not built (make shader-tools): this runtime keeps its p
 endif
 UP_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*.glsl)))
 UP_DKSH += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*_fsh.glsl)))
-O2N_GLSL := $(foreach p,fg benchfast benchdraw,$(wildcard $(TOPDIR)/../src/runtime/shaders/$(p)*.glsl))
+O2N_GLSL := $(foreach p,fg benchfast benchdraw imagestore,$(wildcard $(TOPDIR)/../src/runtime/shaders/$(p)*.glsl))
 O2N_DKSH := $(UP_DKSH) $(patsubst %.glsl,%.dksh,$(notdir $(O2N_GLSL)))
 nvn_upscale.o: uam-kind
 $(O2N_DKSH): uam-kind $(wildcard $(O2N_UAM))

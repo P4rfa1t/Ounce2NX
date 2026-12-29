@@ -26,6 +26,9 @@
  * that writes depth exactly as uam builds one. */
 bool o2n_dksh_drop_depth(uint8_t *ctl, uint32_t ctl_size, uint8_t *code, uint32_t code_size);
 
+/* True for a graphics module that may write through an image or a global
+ * address. Unrecognized DKSH layouts keep the conservative writeback. */
+bool o2n_dksh_graphics_may_store(const uint8_t *module, uint32_t size);
 /* Sets the 0x0d8 parameter of a module that holds one pixel shader: the
  * GPU's SET_SUBTILING_PERF_KNOB_A, which deko3d writes with each bind of a
  * pixel shader (from byte 0: the share of the register file, of the pixel
