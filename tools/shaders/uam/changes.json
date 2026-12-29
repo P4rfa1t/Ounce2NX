@@ -135,6 +135,13 @@
       "rule": [
         {"glsl": "image\\w+\\(uvec2\\("}
       ]
+    },
+    {
+      "id": "093ddc53bbf3056c",
+      "what": "Compact sparse single-slot vertex inputs for Mesa and restore their Maxwell locations. Report temporary counts when merging above 65472.",
+      "rule": [
+        {"glsl": "location\\s*=\\s*(1[6-9]|2[0-9]|3[01])\\s*\\)\\s*in\\b"}
+      ]
     }
   ]
 }

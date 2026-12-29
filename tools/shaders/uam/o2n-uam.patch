@@ -6457,33 +6457,32 @@ index 8ee1094..27a4455 100644
                 }
              }
           }
-@@ -7258,6 +7343,37 @@ get_mesa_program_tgsi(struct gl_context *ctx,
- 
+@@ -7258,6 +7343,36 @@ get_mesa_program_tgsi(struct gl_context *ctx,
+
     v->renumber_registers();
- 
+
 +   /* Ounce2NX change: TGSI register indices have 16 bits. Temporaries (plain and arrays) are declared up to 65535 and
 +      read unsigned (nv50_ir_from_tgsi.cpp); immediates are signed. Fail with a message instead of wrapping. */
 +   {
-+      unsigned long temps = v->next_temp;
-+      for (unsigned i = 0; i < v->next_array; i++)
-+         temps += v->array_sizes[i];
-+      /* uam skips merging temporaries by live range (skip_merge_registers above: the backend builds SSA values from
-+         the temporaries anyway), so every value keeps a temporary of its own. A shader with more than the indexes
-+         hold gets Mesa's merge, the passes a driver without the skip runs; every other shader is compiled as
-+         before. */
++      auto count_temps = [v]() {
++         unsigned long total = v->next_temp;
++         for (unsigned i = 0; i < v->next_array; i++)
++            total += v->array_sizes[i];
++         return total;
++      };
++      unsigned long temps = count_temps();
 +      if (temps + 64 > 65536) {
++         /* Split arrays and simplify before reusing disjoint live ranges. */
++         const unsigned long before = temps;
 +         v->split_arrays();
 +         v->copy_propagate();
 +         while (v->eliminate_dead_code());
-+
 +         v->merge_registers();
 +         v->copy_propagate();
 +         while (v->eliminate_dead_code());
-+
 +         v->renumber_registers();
-+         temps = v->next_temp;
-+         for (unsigned i = 0; i < v->next_array; i++)
-+            temps += v->array_sizes[i];
++         temps = count_temps();
++         fprintf(stderr, "TGSI temporaries before merge: %lu, after merge: %lu\n", before, temps);
 +      }
 +      if (temps + 64 > 65536 || v->num_immediates > 32767) {
 +         fprintf(stderr, "error: the shader needs %lu temporaries and %u immediates; TGSI indexes at most 65472 "
@@ -6494,8 +6493,8 @@ index 8ee1094..27a4455 100644
 +
     /* Write the END instruction. */
     v->emit_asm(NULL, TGSI_OPCODE_END);
- 
-@@ -7548,11 +7664,15 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
+
+@@ -7548,11 +7663,15 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
        } else {
           /* Repeat it until it stops making changes. */
           bool progress;
@@ -6908,7 +6907,6 @@ index 63e1042..aa1abeb 100644
  	void GenerateHeaders();
  
 diff --git a/source/glsl_frontend.cpp b/source/glsl_frontend.cpp
-index 5e940ca..ecd260c 100644
 --- a/source/glsl_frontend.cpp
 +++ b/source/glsl_frontend.cpp
 @@ -263,7 +263,13 @@ initialize_context(struct gl_context *ctx, gl_api api)
@@ -6926,7 +6924,65 @@ index 5e940ca..ecd260c 100644
  		options->EmitNoIndirectOutput = sh == PIPE_SHADER_FRAGMENT ? GL_TRUE : GL_FALSE;
  		options->MaxUnrollIterations = 16384;
  		options->LowerCombinedClipCullDistance = GL_TRUE;
-@@ -511,6 +517,20 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+@@ -351,6 +357,8 @@ bool tgsi_translate_compute(struct gl_context *ctx, struct gl_program *prog);
+ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+ {
+ 	struct gl_shader_program *prg;
++	int8_t original[16];
++	memset(original, -1, sizeof(original));
+
+ 	prg = rzalloc (NULL, struct gl_shader_program);
+ 	assert(prg != NULL);
+@@ -408,6 +416,36 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+ 			fprintf(stderr, "%s\n", shader->InfoLog);
+ 		goto _fail;
+ 	}
++    // Maxwell has 32 locations. Mesa only links 16 simultaneous inputs.
++    // Compact sparse explicit single-slot inputs, then restore the hardware
++    // locations after TGSI translation. Leave complex layouts to the linker.
++    if (stage == pipeline_stage_vertex) {
++        unsigned used = 0;
++        bool simple = true;
++        foreach_in_list(ir_instruction, node, shader->ir) {
++            ir_variable *v = node->as_variable();
++            if (!v || v->data.mode != ir_var_shader_in || v->data.location < VERT_ATTRIB_GENERIC0)
++                continue;
++            unsigned loc = v->data.location - VERT_ATTRIB_GENERIC0;
++            if (!v->data.explicit_location || loc >= 32 || (used & (1u << loc)) ||
++                !(v->type->is_scalar() || v->type->is_vector()) || v->type->is_double()) {
++                simple = false;
++                break;
++            }
++            used |= 1u << loc;
++        }
++        if (simple && (used >> 16) && __builtin_popcount(used) <= 16) {
++            foreach_in_list(ir_instruction, node, shader->ir) {
++                ir_variable *v = node->as_variable();
++                if (!v || v->data.mode != ir_var_shader_in || v->data.location < VERT_ATTRIB_GENERIC0 + 16)
++                    continue;
++                unsigned slot = __builtin_ctz(~used);
++                original[slot] = v->data.location - VERT_ATTRIB_GENERIC0;
++                v->data.location = VERT_ATTRIB_GENERIC0 + slot;
++                used |= 1u << slot;
++            }
++        }
++    }
+ 	_mesa_clear_shader_program_data(&gl_ctx, prg);
+
+ 	// Link the shader
+@@ -459,6 +497,11 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+ 			case pipeline_stage_vertex:
+ 				rc = tgsi_translate_vertex(&gl_ctx, linked_shader->Program,
+ 					gl_program_with_tgsi::from_ptr(linked_shader->Program)->vtx_in_locations);
++                if (rc) {
++                    for (auto &loc : gl_program_with_tgsi::from_ptr(linked_shader->Program)->vtx_in_locations)
++                        if (loc >= 0 && loc < 16 && original[loc] >= 0)
++                            loc = original[loc];
++                }
+ 				break;
+ 			case pipeline_stage_tess_ctrl:
+ 				rc = tgsi_translate_tessctrl(&gl_ctx, linked_shader->Program);
+@@ -511,6 +554,20 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
  				has_uniforms_in_driver_cbuf = true;
  			}
  		}
