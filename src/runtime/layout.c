@@ -19,6 +19,7 @@ void o2n_layout_add(O2nArenaLayout *l, const char *name, const O2nNsoHeader *hdr
     m->hdr = *hdr;
     m->offset = off;
     m->size = o2n_nso_image_size(hdr);
+    m->patch_words = 0;
 }
 
 /* Check both directions, including the return to the instruction after
@@ -47,8 +48,9 @@ static bool finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words, 
         rewrite += l->mod[i].patch_words;
     }
 
+    l->modules_end = modules;
     /* Keep the original layout, patch addresses and cave order when they fit. */
-    l->patch[0] = (O2nPatchArea){modules, patch_bytes(rewrite + hook_words + cave_words)};
+    l->patch[0] = (O2nPatchArea){modules, patch_bytes(rewrite + hook_words + cave_words), l->count};
     uint32_t fits = 0;
     for (uint32_t i = 0; i < l->count; i++) {
         fits += reaches(&l->mod[i], &l->patch[0]);
@@ -67,9 +69,9 @@ static bool finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words, 
         before_words += l->mod[split - 1].patch_words;
         bool suffix = split < l->count;
         uint64_t prefix = patch_bytes(before_words + hook_words + (suffix ? 0 : cave_words));
-        O2nPatchArea first = {0, prefix};
+        O2nPatchArea first = {0, prefix, 0};
         O2nPatchArea last = {prefix + modules, patch_bytes(rewrite - before_words + hook_words +
-                                                           cave_words)};
+                                                           cave_words), l->count};
         fits = 0;
         for (uint32_t i = 0; i < l->count; i++) {
             O2nModuleLayout m = l->mod[i];
@@ -85,6 +87,7 @@ static bool finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words, 
             l->patch[1] = last;
             l->patch_count = suffix ? 2 : 1;
             l->cave_area = l->patch_count - 1;
+            l->modules_end = prefix + modules;
             l->total_size = suffix ? last.offset + last.size : prefix + modules;
             return true;
         }
@@ -98,7 +101,7 @@ static bool finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words, 
     for (uint32_t i = 0; i < l->count; i++) {
         O2nModuleLayout *m = &l->mod[i];
         uint64_t words = m->patch_words + hook_words + (i == l->cave_area ? cave_words : 0);
-        l->patch[i] = (O2nPatchArea){end, patch_bytes(words)};
+        l->patch[i] = (O2nPatchArea){end, patch_bytes(words), i};
         m->offset = end + l->patch[i].size;
         m->patch_area = i;
         m->partitioned = !reaches(m, &l->patch[i]);
@@ -107,6 +110,7 @@ static bool finish(O2nArenaLayout *l, uint64_t hook_words, uint64_t cave_words, 
         }
         end = m->offset + m->size;
     }
+    l->modules_end = end;
     l->total_size = end;
     return true;
 }
@@ -187,4 +191,22 @@ bool o2n_layout_cave(O2nArenaLayout *l, O2nRewriteTarget *targets, uint32_t byte
         o2n_snprintf(err, errsz, "no room in any patch area for the cave (0x%x bytes)", bytes);
     }
     return false;
+}
+
+void o2n_layout_move(const O2nArenaLayout *l, uint8_t *base)
+{
+    /* From the last: each goes to where only later ones were. */
+    uint64_t from = 0;
+    for (uint32_t m = 0; m < l->count; m++) {
+        from += l->mod[m].size;
+    }
+    for (uint32_t m = l->count; m-- > 0;) {
+        from -= l->mod[m].size;
+        if (l->mod[m].offset != from) {
+            memmove(base + l->mod[m].offset, base + from, l->mod[m].size);
+        }
+    }
+    for (uint32_t a = 0; a < l->patch_count; a++) {
+        memset(base + l->patch[a].offset, 0, l->patch[a].size);
+    }
 }

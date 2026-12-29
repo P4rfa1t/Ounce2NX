@@ -312,8 +312,12 @@ def whole_file(rel, kind, d, keys):
     if kind == "shn":
         new, n = shn_file(d, keys)
     else:
-        new, n = replaced(o2n_pictures.unpack(d), keys)
-        new = o2n_pictures.pack(new) if new else None
+        try:
+            dictionary = shx.zstd_dictionary(d)
+        except RuntimeError:  # a DLC's file with a dictionary of the game: as it is
+            return []
+        new, n = replaced(o2n_pictures.unpack(d, dictionary), keys)
+        new = o2n_pictures.pack(new, dictionary) if new else None
     return [[rel, 0, len(d), new, n, len(new)]] if new and len(new) < len(d) else []
 
 
@@ -482,8 +486,9 @@ def taken(pictures, place):
 KEYS = set()  # of the shader packs, in each worker
 
 
-def start_worker(packs):
+def start_worker(packs, src):
     KEYS.update(pack_keys(packs))
+    shx.load_zstd_dictionaries(src)
 
 
 def fdata_jobs(src, files):
@@ -572,7 +577,7 @@ def make(src, out, packs, log=print, pictures=None):
     changed, new_files, at, count, saved, whole = {}, {}, 0, 0, 0, hashlib.sha256()
     workers = max(1, min(8, (os.cpu_count() or 2) * 3 // 4))
     with open(out + ".o2n-part", "wb") as f, concurrent.futures.ProcessPoolExecutor(
-            workers, initializer=start_worker, initargs=(packs,)) as pool:
+            workers, initializer=start_worker, initargs=(packs, src)) as pool:
         for rows in pool.map(work, jobs):
             for rel, a, old, new, n, length in rows:
                 if length is None:

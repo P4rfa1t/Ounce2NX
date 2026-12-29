@@ -521,6 +521,9 @@ int main(void)
     assert(!o2n_pack_early_due(true, 350ull << 20, 250000000ull));
     const uint64_t mib = 1ull << 20;
     const uint64_t target = 32 * mib;
+    assert(!o2n_gpu_cold_pressure(false, 0));
+    assert(o2n_gpu_cold_pressure(true, 192 * mib - 1));
+    assert(!o2n_gpu_cold_pressure(true, 192 * mib));
     assert(o2n_gpu_backing_cap(0) == 0);
     assert(o2n_gpu_backing_cap(120) == 120);
     O2nGbAttempt backing = {.need = 4 * mib, .available = 16 * mib};

@@ -34,8 +34,10 @@ digits of SHA-256 over the control section's first 0x48 bytes, with +0x30..
 Where the shaders are looked for:
   - ExeFS main (NSO): GLSLC outputs (magic 0x19866891) and BNSH files;
   - every RomFS file: GLSLC outputs and BNSH files in the file, after zstd
-    decompression (magic 28 b5 2f fd) or Koei Tecmo's chunked zlib; SARC
-    archives store members uncompressed, so their BNSH files are found too;
+    decompression (magic 28 b5 2f fd; a frame that names a dictionary takes
+    it from the game's Pack/ZsDic.pack.zs) or Koei Tecmo's chunked zlib;
+    SARC archives store members uncompressed, so their BNSH files are found
+    too;
   - agl's shader archives (.sharcb, magic BAHS: the agl and gsys resource
     packs of Nintendo's engine) and agl's NDSR pack (its dynamic
     super-resolution upscaler), loose or as SARC members; sead's primitive
@@ -46,7 +48,7 @@ Where the shaders are looked for:
   - Capcom RE Engine .pak archives (KPKA v4.x): NVN2 control and code sections
     in SDF\\0 entries, and GLSLC outputs and BNSH files in ordinary
     and block-indexed archive entries;
-  - Unreal Engine .pak archives (v11): v2 .ushaderbytecode and inline shader
+  - Unreal Engine .pak archives (v10 and v11): v2 .ushaderbytecode and inline shader
     maps in GlobalShaderCache, .uasset and .ushaderbytecode members;
   - Unreal Engine 4.27 IoStore v3: inline shader maps in type-2 export bundles
     and UE5 v7/v8 shader libraries and code groups streamed from .utoc/.ucas
@@ -61,7 +63,10 @@ Where the shaders are looked for:
     the shader records the table names;
   - Camelot's CRA archives (o2n_cra.py): each file, unscrambled and unpacked,
     and the members of its NARC containers, read as above. Their file table
-    is in the game's NRO, so one of the modules must hold it.
+    is in the game's NRO, so one of the modules must hold it;
+  - Unity: the Shader and ComputeShader objects in its asset files, loose or
+    in UnityFS bundles (a Shader's programs are LZ4 blocks): GLSLC outputs,
+    BNSH files and control sections with their code behind them.
 Shaders of other stages than vertex, hull, domain, geometry, pixel and
 compute (task, mesh, ray tracing), GLSLC outputs of the Switch 1's format
 and files in containers not listed here are not taken; the summary counts
@@ -74,12 +79,14 @@ Reads only the dump you point it at; the output is game data, keep it
 outside the tree. Run it with external/shader-venv/bin/python3 (make
 shader-tools): without the lz4 module, LZ4 data is decoded in Python, slowly.
 """
+import bisect
 import collections
 import concurrent.futures as cf
 from contextlib import ExitStack, nullcontext
 import io
 import functools
 import hashlib
+import lzma
 import mmap
 import os
 import posixpath
@@ -98,7 +105,7 @@ from o2n_ue_aes import Aes, UE_AES_ERROR, key_file_from_ini, read_key  # noqa: E
 import o2n_zbic  # noqa: E402
 
 # Bump when extraction changes its output format, keys or bytes.
-EXTRACT_FORMAT = 8
+EXTRACT_FORMAT = 9
 IDRK_SPLIT_MIN_BYTES = 64 << 20
 KPKA_SPLIT_MIN_BYTES = 64 << 20
 UE_PAK_SPLIT_MIN_BYTES = 64 << 20
@@ -195,8 +202,84 @@ except ImportError:
         _zstd = None
 
 
+# Some games (Nintendo's engine titles among them) compress their RomFS files
+# with Zstandard dictionaries. The dictionaries are in one SARC archive,
+# romfs/Pack/ZsDic.pack.zs, and each frame's header names the one it needs by
+# ID. Without it, such a frame does not decompress at all.
+_ZSTD_DICTS = {}
+
+
+def set_zstd_dictionaries(contents):
+    """Worker initializer: dictionary objects cannot be sent through a process pool."""
+    global _ZSTD_DICTS
+    _ZSTD_DICTS = {}
+    if _zstd is not None:
+        for raw in contents:
+            dictionary = _zstd.ZstdDict(raw)
+            previous = _ZSTD_DICTS.get(dictionary.dict_id)
+            if previous is not None and previous.dict_content != raw:
+                raise ValueError("conflicting Zstandard dictionary ID %d" % dictionary.dict_id)
+            _ZSTD_DICTS[dictionary.dict_id] = dictionary
+
+
+def load_zstd_dictionaries(romfs, *more, files=()):
+    """Load Pack/ZsDic.pack.zs from each RomFS, including virtual archive members."""
+    contents = []
+    if _zstd is not None:  # else every zstd file is skipped, and the summary says so
+        if files:
+            paths = (path for path, label, _size in files
+                     if label.split(":", 1)[-1].strip("/").replace("\\", "/") == "Pack/ZsDic.pack.zs")
+        else:
+            paths = (os.path.join(d, "Pack", "ZsDic.pack.zs") for d in (romfs,) + more)
+            paths = [path for path in paths if os.path.isfile(path)]
+        for path in paths:
+            contents += [raw for raw in read_zstd_dictionaries(path) if raw not in contents]
+    set_zstd_dictionaries(contents)
+    return contents
+
+
+def read_zstd_dictionaries(path):
+    """The Zstandard dictionaries in one ZsDic.pack.zs archive."""
+    with _source(path) as f:
+        data = _zstd.decompress(f.read())  # the dictionary archive needs no dictionary
+    if len(data) < 0x20 or data[:4] != b"SARC":
+        raise ValueError("%s is not a SARC dictionary archive" % path)
+    endian = {b"\xff\xfe": "<", b"\xfe\xff": ">"}.get(data[6:8])
+    if endian is None:
+        raise ValueError("%s has an invalid SARC byte order" % path)
+    header_size = struct.unpack_from(endian + "H", data, 4)[0]
+    start = struct.unpack_from(endian + "I", data, 12)[0]
+    if header_size + 12 > len(data) or data[header_size:header_size + 4] != b"SFAT":
+        raise ValueError("%s has no valid SFAT" % path)
+    fat_size, count = struct.unpack_from(endian + "HH", data, header_size + 4)
+    table = header_size + fat_size
+    if fat_size < 12 or table + count * 16 > start or start > len(data):
+        raise ValueError("%s has an invalid SARC file table" % path)
+    contents = []
+    for i in range(count):
+        a, b = struct.unpack_from(endian + "II", data, table + i * 16 + 8)
+        if a > b or start + b > len(data):
+            raise ValueError("%s has a dictionary outside its archive" % path)
+        raw = data[start + a:start + b]
+        if raw[:4] == b"\x37\xa4\x30\xec":  # Zstandard dictionary magic
+            contents.append(raw)
+    return contents
+
+
+def zstd_dictionary(d):
+    """The dictionary the zstd frame d names, None when it names none."""
+    dictionary_id = _zstd.get_frame_info(d).dictionary_id if _zstd else 0
+    if dictionary_id and dictionary_id not in _ZSTD_DICTS:
+        raise RuntimeError("Zstandard dictionary %d is missing; keep Pack/ZsDic.pack.zs "
+                           "in the dump's romfs folder (and a DLC's in its own)" % dictionary_id)
+    return _ZSTD_DICTS.get(dictionary_id)
+
+
 def zstd_decompress(d):
-    return None if _zstd is None else _zstd.decompress(d)
+    if _zstd is None:
+        return None
+    d = bytes(d)
+    return _zstd.decompress(d, zstd_dict=zstd_dictionary(d))
 
 
 # --- control sections and keys ------------------------------------------------
@@ -731,7 +814,7 @@ def kpka_blocks(d, table, index, stored, logical):
             if _zstd is None:
                 raise ValueError("KPKA zstd entry (no zstd module)")
             try:
-                decoder = _zstd.ZstdDecompressor()
+                decoder = _zstd.ZstdDecompressor(zstd_dict=zstd_dictionary(data))
                 data = decoder.decompress(data, block_size + 1)
             except Exception as e:
                 raise ValueError("KPKA block decompression failed") from e
@@ -1221,7 +1304,7 @@ def ue_inflate(data, method, size):
     elif method == "zstd":
         if _zstd is None:
             raise ValueError("Unreal Zstd block needs Python 3.14 or backports.zstd")
-        z = _zstd.ZstdDecompressor()
+        z = _zstd.ZstdDecompressor(zstd_dict=zstd_dictionary(data))
         try:
             data = z.decompress(data, size + 1)
         except _zstd.ZstdError:
@@ -1876,7 +1959,7 @@ def scan_tasks(jobs, parts, scratch):
     return singles + batches, archive_parts
 
 
-def scan_jobs(jobs, parts, scratch, workers, nros, skipped, programs, key_file=None):
+def scan_jobs(jobs, parts, scratch, workers, nros, skipped, programs, key_file=None, dictionaries=()):
     """Cap submitted work and merge by source precedence after the scan."""
     tasks, archive_parts = scan_tasks(jobs, parts, scratch)
     remaining = collections.Counter(
@@ -1902,9 +1985,11 @@ def scan_jobs(jobs, parts, scratch, workers, nros, skipped, programs, key_file=N
         (large if task.large_loose() else queue).append(task)
     scan = functools.partial(scan_task, key_file=key_file)
     try:
-        pool = cf.ProcessPoolExecutor(workers)
+        pool = cf.ProcessPoolExecutor(workers, initializer=set_zstd_dictionaries,
+                                      initargs=(dictionaries,))
     except PermissionError:
         # Restricted Windows sessions may disallow multiprocessing pipes.
+        set_zstd_dictionaries(dictionaries)
         pool = cf.ThreadPoolExecutor(workers)
     with pool as ex:
         pending = {ex.submit(scan, main_task, nros): main_task}
@@ -2124,18 +2209,255 @@ def scan_loose(d, label, found, key_file=None):
         else:
             ue_pak_shaders(d, label, found, archives, key_file=key_file)
             return
-    if d[:4] == ZSTD_MAGIC:
+    if d[:8] == UNITYFS_MAGIC:
+        unity_bundle(d, label, found)
+    elif d[:4] == ZSTD_MAGIC:
         z = zstd_decompress(d[:] if isinstance(d, _Member) else d)
         if z is None:
             found.skipped["zstd file (no zstd module)"] += 1
         else:
-            scan_blob(z, label, found)
+            if z[:8] == UNITYFS_MAGIC:
+                unity_bundle(z, label, found)
+            else:
+                scan_blob(z, label, found)
+                unity_serialized(lambda a, b: z[a:b], len(z), label, found)
     else:
         z = kt_gz(d)
         if z is None:
             scan_blob(d, label, found)
+            unity_serialized(lambda a, b: d[a:b], len(d), label, found)
         else:
             scan_blob(z, label, found)
+
+
+# --- Unity: UnityFS bundles and SerializedFiles ------------------------------------
+
+UNITYFS_MAGIC = b"UnityFS\0"
+UNITY_SHADERS = {48: "Shader", 72: "ComputeShader"}  # class IDs
+UNITY_VERSIONS = range(17, 23)  # of SerializedFiles read here (Unity 5.5 on)
+UNITY_BLOCKS_KEPT = 8  # unpacked blocks of a bundle kept for the next read
+
+
+def unity_cstr(d, o):
+    end = d.find(b"\0", o)
+    if end < 0:
+        raise ValueError("a name without its end")
+    return bytes(d[o:end]).decode("utf-8", "replace"), end + 1
+
+
+def unity_unpack(raw, size, how):
+    """A bundle's packed bytes: 0 as they are, 1 LZMA (5 bytes of properties,
+    then the stream with neither header nor end mark), 2 and 3 one LZ4 block."""
+    if how == 0:
+        out = bytes(raw)
+    elif how == 1:
+        props, dict_size = struct.unpack_from("<BI", raw, 0)
+        out = lzma.decompress(raw[5:], lzma.FORMAT_RAW, filters=[
+            {"id": lzma.FILTER_LZMA1, "dict_size": max(dict_size, 4096), "lc": props % 9,
+             "lp": props // 9 % 5, "pb": props // 45}])
+    elif how in (2, 3):
+        out = lz4_block(raw, size)
+    else:
+        raise ValueError("compression %d" % how)
+    if len(out) != size:
+        raise ValueError("a block of another length than the bundle says")
+    return out
+
+
+class UnityBundle:
+    """A UnityFS bundle (format 6 to 8): its files are pieces of one run of
+    data, which is stored in blocks packed one by one. Blocks are unpacked
+    when a read needs them: a bundle can hold gigabytes of textures."""
+
+    def __init__(self, d):
+        self.d = d
+        version = struct.unpack_from(">I", d, 8)[0]
+        _, o = unity_cstr(d, 12)  # the player's version
+        _, o = unity_cstr(d, o)  # the engine's
+        end, packed, size, flags = struct.unpack_from(">QIII", d, o)
+        o += 20
+        pad = -o % 16
+        # Unity 2019.4 pads the header of format 6 too, without a sign of it.
+        if version >= 7 or flags & 0x200 or flags & 0x3F and not any(d[o:o + pad]):
+            o += pad
+        at = end - packed if flags & 0x80 else o  # the table: at the end, or here
+        info = unity_unpack(d[at:at + packed], size, flags & 0x3F)
+        o = o if flags & 0x80 else o + packed
+        if flags & 0x200:
+            o += -o % 16
+        self.starts, self.blocks, self.kept = [], [], collections.OrderedDict()
+        n, = struct.unpack_from(">I", info, 16)  # after a hash
+        p = start = 0
+        for size, packed, how in struct.iter_unpack(">IIH", info[20:20 + 10 * n]):
+            self.starts.append(start)
+            self.blocks.append((o + p, size, packed, how & 0x3F))
+            start += size
+            p += packed
+        self.size = start
+        self.files, p = [], 20 + 10 * n
+        for _ in range(struct.unpack_from(">I", info, p)[0]):
+            off, size = struct.unpack_from(">QQ", info, p + 4)
+            name, q = unity_cstr(info, p + 24)
+            self.files.append((name, off, size))
+            p = q - 4
+
+    def block(self, i):
+        if i not in self.kept:
+            at, size, packed, how = self.blocks[i]
+            self.kept[i] = unity_unpack(self.d[at:at + packed], size, how)
+            if len(self.kept) > UNITY_BLOCKS_KEPT:
+                self.kept.popitem(last=False)
+        self.kept.move_to_end(i)
+        return self.kept[i]
+
+    def read(self, a, b):
+        """The bytes a to b of the unpacked data."""
+        if not 0 <= a <= b <= self.size:
+            raise ValueError("a file outside the bundle")
+        out, i = [], bisect.bisect_right(self.starts, a) - 1
+        while a < b:
+            piece = self.block(i)[a - self.starts[i]:b - self.starts[i]]
+            out.append(piece)
+            a += len(piece)
+            i += 1
+        return b"".join(out)
+
+
+def unity_shader_objects(read, size):
+    """[(class ID, path ID, start, length)] of the Shader and ComputeShader
+    objects of the SerializedFile of size bytes behind read(a, b); None when
+    it is no SerializedFile read here."""
+    if size < 48:
+        return None
+    head = read(0, 48)
+    meta, length, version, data = struct.unpack_from(">4I", head, 0)
+    o = 20
+    if version not in UNITY_VERSIONS or head[16]:  # big endian: no console of today
+        return None
+    if version >= 22:
+        meta, length, data = struct.unpack_from(">IQQ", head, 20)
+        o = 48
+    if length != size or not o < data <= size or meta > size:
+        return None
+    d = read(0, min(o + meta, size))
+    _, o = unity_cstr(d, o)  # the engine's version
+    trees, n = struct.unpack_from("<?I", d, o + 4)  # after the platform
+    o += 9
+    classes = []
+    for _ in range(n):
+        classes.append(struct.unpack_from("<i", d, o)[0])
+        o += 7 + (16 if classes[-1] == 114 else 0) + 16  # a script's ID, the type's hash
+        if trees:
+            nodes, names = struct.unpack_from("<II", d, o)
+            o += 8 + nodes * (32 if version >= 19 else 24) + names
+            if version >= 21:
+                o += 4 + 4 * struct.unpack_from("<I", d, o)[0]
+    row = struct.Struct("<qqIi" if version >= 22 else "<qIIi")
+    n, = struct.unpack_from("<I", d, o)
+    o += 4
+    if not any(c in UNITY_SHADERS for c in classes):
+        return []
+    out = []
+    for _ in range(n):
+        o += -o % 4
+        path_id, start, length, kind = row.unpack_from(d, o)
+        o += row.size
+        if classes[kind] in UNITY_SHADERS:
+            if not data <= data + start <= data + start + length <= size:
+                raise ValueError("an object outside the file")
+            out.append((classes[kind], path_id, data + start, length))
+    return out
+
+
+def unity_program_table(d):
+    """The packed programs of a Shader object: [(platform, start, length,
+    unpacked length)] in d, or None. A Shader ends with four lists with a row
+    for each platform (the platform's number, then the programs' offsets,
+    lengths and unpacked lengths) and the packed bytes with their length; the
+    fields before depend on the Unity version, so the lists are looked for by
+    their form."""
+    def numbers(o, n):
+        if n > 0x10000 or o + 4 * n > len(d):
+            raise ValueError
+        return struct.unpack_from("<%dI" % n, d, o), o + 4 * n
+
+    for m in re.finditer(rb"(?=[\x01-\x08]\0\0\0[\x01-\x3f]\0\0\0)", d):
+        if m.start() % 4:
+            continue
+        try:
+            (n,), o = numbers(m.start(), 1)
+            platforms, o = numbers(o, n)
+            lists = []
+            for _ in range(3):
+                (rows,), o = numbers(o, 1)
+                if rows != n:
+                    raise ValueError
+                lists.append([])
+                for _ in range(n):
+                    (count,), o = numbers(o, 1)
+                    row, o = numbers(o, count)
+                    lists[-1].append(row)
+            (length,), o = numbers(o, 1)
+        except ValueError:
+            continue
+        out = [(p, o + a, z, u) for p, *row in zip(platforms, *lists) for a, z, u in zip(*row)]
+        if (out and length <= len(d) - o and all(0 < p < 64 for p in platforms) and
+                all(len({len(x) for x in row}) == 1 for row in zip(*lists)) and
+                all(0 < z <= u <= 64 << 20 and a + z <= o + length for _, a, z, u in out)):
+            return out
+    return None
+
+
+def unity_blob(d, label, found):
+    """scan_blob, then NVN2 control sections with their code behind them (at
+    once, or from the next 0x100) that nothing wraps."""
+    before = len(found.index)
+    scan_blob(d, label, found)
+    if len(found.index) > before:
+        return
+    for m in re.finditer(re.escape(NVN2_CTL_MAGIC), d):
+        o = m.start()
+        if o + KEY_CTL > len(d):
+            break
+        nctl, ncode = (struct.unpack_from("<I", d, o + at)[0] for at in (0x30, 0x44))
+        ctl = d[o:o + nctl]
+        for at in (o + nctl, (o + nctl + 0xFF) & ~0xFF):
+            code = d[at:at + ncode]
+            if ncode and nvn2_ok(ctl, code) and nvn2_stage(ctl, code):
+                found.add("%s#NVN2@%#x" % (label, o), ctl, code)
+                break
+
+
+def unity_serialized(read, size, label, found):
+    """The shaders in the Shader and ComputeShader objects of a SerializedFile."""
+    try:
+        for kind, path_id, start, length in unity_shader_objects(read, size) or ():
+            unity_object(kind, read(start, start + length), "%s#%d" % (label, path_id), found)
+    except Exception as e:  # the LZ4 decoders' errors, a cut table
+        found.skipped["Unity file not read: %s" % str(e).split(": ", 1)[-1]] += 1
+
+
+def unity_object(kind, d, label, found):
+    programs = unity_program_table(d) if UNITY_SHADERS[kind] == "Shader" else None
+    if programs is None:
+        unity_blob(d, label, found)
+    for i, (platform, at, packed, size) in enumerate(programs or ()):
+        raw = d[at:at + packed]
+        unity_blob(raw if packed == size else lz4_block(raw, size),
+                   "%s#p%d#%d" % (label, platform, i), found)
+
+
+def unity_bundle(d, label, found):
+    """The shaders of a UnityFS bundle."""
+    try:
+        b = UnityBundle(d)
+    except Exception as e:
+        found.skipped["Unity bundle not read: %s" % str(e).split(": ", 1)[-1]] += 1
+        return
+    for name, off, size in b.files:
+        if not name.lower().endswith((".ress", ".resource")):  # textures, sounds
+            unity_serialized(lambda x, y, o=off: b.read(o + x, o + y), size,
+                             "%s/%s" % (label, name), found)
 
 
 def scan_one(path, label, size, found, key_file=None):
@@ -2516,6 +2838,10 @@ def main():
                      if os.path.basename(path) not in DUMP_TOOL_FILES)
     print("o2n_shextract: listed %d RomFS files in %.2f s" %
           (len(files), time.monotonic() - start), flush=True)
+    try:
+        dictionaries = load_zstd_dictionaries(romfs, *(d for _, d in sorted(extra.items())), files=files)
+    except (RuntimeError, ValueError) as e:
+        sys.exit("o2n_shextract: %s" % e)
     jobs = [ScanJob(main_nso, "main", 0, 0)] if exefs or isinstance(main_nso, _VirtualPath) else []
     jobs.extend(ScanJob(n, "nro:" + os.path.basename(n), os.path.getsize(n), order)
                 for order, n in enumerate(nros, 1))
@@ -2536,7 +2862,8 @@ def main():
     # Keep the first copy in the original job order.
     # Range parts use i-j.bin; merged parts use i.bin. Both live in the
     # extraction's work directory so interruption has a single cleanup path.
-    for label, part, index in scan_jobs(jobs, parts, parts, jobs_n, nros, skipped, programs, key_file):
+    for label, part, index in scan_jobs(
+            jobs, parts, parts, jobs_n, nros, skipped, programs, key_file, dictionaries):
         for k, (st, off, nctl, ncode, where) in index.items():
             if label.lower().endswith(".utoc"):
                 ue_material.add(k)

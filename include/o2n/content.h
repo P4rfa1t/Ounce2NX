@@ -26,8 +26,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "o2n/dlc.h"
+
 #define O2N_CONTENT_VERSION_MAX 16
-#define O2N_CONTENT_DLC_MAX 64
+#define O2N_CONTENT_DLC_MAX O2N_DLC_MAX
 /* game_version's text at most, with the terminator; a longer one is cut. */
 #define O2N_GAME_VERSION_MAX 48
 /* The file a switch writes first: the next top game.ini. */

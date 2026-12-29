@@ -284,9 +284,9 @@ static const Info g_info[] = {
     {0x5C, 16384},                           /* QUEUE_CONTROL_MEMORY_DEFAULT_SIZE */
     {0x5D, 4096},                            /* QUEUE_CONTROL_MEMORY_GRANULARITY */
     {0x5F, 32},                              /* SEPARATE_SAMPLER_BINDINGS_PER_STAGE */
-    /* NVN2 clients round shader spans up with (size + a - 1) & -a.
-       Returning zero aliases all programs and can stall pool allocation. */
-    {0x67, DK_SHADER_CODE_ALIGNMENT},
+    {0x67, DK_SHADER_CODE_ALIGNMENT},        /* the alignment of shader code: games round
+                                                their programs' sizes up with it, and with 0
+                                                all of them get the same place */
     {0x6F, 256},                             /* (NVN2 item, unnamed here) */
     /* Unnamed NVN2 queries. Advertise no support on the Maxwell backend. */
     {0x74, 0},
@@ -425,14 +425,7 @@ bool o2n_nvn_device_info(uint32_t item, int32_t *out)
    27-29, isBgra 31 (deko3d.h, the 3D class's SET_VERTEX_ATTRIBUTE_A). */
 #define VA_FIXED (1u << 6)
 #define VA_SIZE_SHIFT 21
-#define VA_SIZE_MASK (0x3Fu << VA_SIZE_SHIFT)
 #define VA_TYPE_SHIFT 27
-#define VA_TYPE_MASK (0x7u << VA_TYPE_SHIFT)
-
-bool o2n_nvn_vattrib_bad(uint32_t word)
-{
-    return !(word & VA_SIZE_MASK) || !(word & VA_TYPE_MASK);
-}
 
 uint32_t o2n_nvn_vattrib_fix(uint32_t word)
 {
@@ -441,6 +434,22 @@ uint32_t o2n_nvn_vattrib_fix(uint32_t word)
     }
     return (word & 0x1Fu) | VA_FIXED | (uint32_t)DkVtxAttribSize_1x32 << VA_SIZE_SHIFT |
            (uint32_t)DkVtxAttribType_Float << VA_TYPE_SHIFT;
+}
+
+uint32_t o2n_nvn_vattrib_empty(const uint32_t *words, uint32_t n, const uint64_t addr[16],
+                               uint32_t *slot)
+{
+    uint32_t empty = 0;
+    for (uint32_t i = 0; i < n && i < 32; i++) {
+        uint32_t s = words[i] & 0x1Fu;
+        if (!(words[i] & VA_FIXED) && s < 16 && !addr[s]) {
+            if (!empty) {
+                *slot = s;
+            }
+            empty |= 1u << i;
+        }
+    }
+    return empty;
 }
 
 /* TIC words (deko3d maxwell/texture_image_control_block.h): word 2 bits

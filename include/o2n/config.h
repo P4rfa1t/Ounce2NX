@@ -364,7 +364,10 @@ typedef struct {
    live.hi (data words, always written) are the low and high 32 bits of the
    address of the runtime's live scene size (o2n/livesize.h): 8 bytes, the
    width in the low 32 bits and the height in the high, the render size
-   that dynamic resolution moves toward the floor from frame to frame. The
+   that dynamic resolution moves toward the floor from frame to frame.
+   framegen.lo and framegen.hi (the same kind of words) hold the address of
+   8 bytes with the GPU time in nanoseconds that frame generation's work
+   takes outside the game's frames (o2n_nvn_framegen_addr, o2n/gfx.h). The
    render sizes below 1280x720 need size_step: each lies a whole number of
    steps below 1280x720, the same number across and down. The old
    "size = ..." lines are refused (size_old_line). */
@@ -396,6 +399,8 @@ enum {
                                (60 / fps_limit rounded up, 1 without a limit),
                                always */
     O2N_SCENE_LIMIT = 8,    /* the fps limit itself (60 without one), always */
+    O2N_SCENE_FRAMEGEN = 9, /* the address of frame generation's GPU time outside the
+                               game's frames (half as for LIVE), a data word, always */
 };
 typedef struct {
     O2nPatch site;    /* new_word: the word, the movz to fill in, or 0: a data word */
@@ -405,7 +410,8 @@ typedef struct {
     uint8_t rank;     /* steps of ranks toward the floor; 0 of 0: the size */
     uint8_t ranks;
     uint8_t half;     /* O2N_SCENE_FLOOR: 0 the float's low 16 bits, 1 the high;
-                         O2N_SCENE_LIVE: 0 the address's low 32 bits, 1 the high */
+                         O2N_SCENE_LIVE and O2N_SCENE_FRAMEGEN: 0 the address's low
+                         32 bits, 1 the high */
 } O2nSceneSite;
 /* The sizes in effect (o2n_scene_choice). */
 typedef struct {
@@ -441,6 +447,8 @@ enum {
 };
 enum { O2N_GS_FOLD_OFF = 0, O2N_GS_FOLD_ON = 1, O2N_GS_FOLD_ALTERNATE = 2 };
 enum { O2N_LOCK_SPIN_OFF = 0, O2N_LOCK_SPIN_ON = 1, O2N_LOCK_SPIN_ALTERNATE = 2 };
+enum { O2N_FAR_CORES_PINNED = 0, O2N_FAR_CORES_FREE = 1, O2N_FAR_CORES_ALTERNATE = 2 };
+enum { O2N_YIELD_SLEEP_ALWAYS = 0, O2N_YIELD_SLEEP_SPINNING = 1, O2N_YIELD_SLEEP_ALTERNATE = 2 };
 enum {
     O2N_NVN_ASK_DRIVER = 0,
     O2N_NVN_ASK_REMEMBER = 1,
@@ -460,6 +468,7 @@ enum { O2N_TARGET_BARRIER_ON = 0, O2N_TARGET_BARRIER_OFF = 1, O2N_TARGET_BARRIER
 enum { O2N_SYNC_AHEAD_OFF = 0, O2N_SYNC_AHEAD_ON = 1, O2N_SYNC_AHEAD_ALTERNATE = 2 };
 enum { O2N_FRAME_AHEAD_OFF = 0, O2N_FRAME_AHEAD_ON = 1, O2N_FRAME_AHEAD_ALTERNATE = 2 };
 enum { O2N_RENDER_COND_ON = 0, O2N_RENDER_COND_OFF = 1, O2N_RENDER_COND_ALTERNATE = 2 };
+enum { O2N_REPLAY_KEEP_ON = 0, O2N_REPLAY_KEEP_OFF = 1, O2N_REPLAY_KEEP_ALTERNATE = 2 };
 enum { O2N_CACHED_POOLS_UNCACHED = 0, O2N_CACHED_POOLS_CACHED = 1 };
 enum { O2N_DITHER_KEEP = 0, O2N_DITHER_FLAT = 1 };
 enum { O2N_TS_NS = 0, O2N_TS_RAW = 1 };
@@ -570,12 +579,24 @@ typedef struct {
     bool audio_output_stream;
     bool movie_h264_scale_1080p; /* Restore fixed movie texture sizes for 1280-wide encodes. */
     uint32_t resilience_bad_line;
-    /* Legacy game.ini fields. Preserve layout and parsing, without selecting
-       aliases or overriding the independent gpu_cold policy. */
+    /* lazy_alias = on | off (default off): use a separate game-visible
+       alias heap. 64 KiB menu_memory loans also require this view. */
     bool lazy_alias;
+    bool gpu_event_wake; /* Poll the presenting thread's event during a short sleep. */
+    bool memory_hide_runtime; /* Hide runtime memory in lazy GetInfo totals and usage. */
     O2nLendPlace menu_memory[O2N_LEND_MAX]; /* page ranges relative to the lazy heap */
     uint32_t menu_memory_n;
     uint64_t dyn_ctl; /* main-relative controller pointer slot, zero disables */
+    /* lazy_block_free_mib (0..4096, default 0): the first touch in 2 MiB of
+       the heap with nothing mapped maps all of it, in one large page, while
+       at least this much memory is free (o2n/commit.h, Blocks); 0: only the
+       chunk. With lazy_alias on. A bad value sets mem_bad_line. */
+    uint32_t lazy_block_free_mib;
+    /* zram_pools = on | off (default on): RAM compression may take the
+       memory of NVN pools where the GPU has no memory block (the CPU's
+       memory of the pool only; o2n_nvn_gpu_held). off: every pool's memory
+       stays unless independently eligible for gpu_cold. Requires an active
+       lazy alias view. */
     bool zram_pools;
     /* gpu_map_headroom_mib (0..1024, default 128): memory kept free for the
        game's heap when the runtime maps lazy memory for the GPU; a map that
@@ -702,8 +723,9 @@ typedef struct {
     uint32_t barrier_l2_bad_line;
     /* gpu_bind_cache = off | on | alternate: whether a draw sends only the
        graphics bindings (uniform and storage buffers, textures, images)
-       that changed since its queue last sent them, adjacent slots in one
-       call (O2N_BIND_CACHE_*), instead of all of them. alternate switches
+       that differ from what its queue last sent (O2N_BIND_CACHE_*). off: a
+       shader's first draw sends all of them, its next ones the kinds that
+       changed. alternate switches
        with every frame pacing summary, like gpu_barrier_l2. An invalid line
        sets bind_cache_bad_line; the boot refuses. */
     uint32_t bind_cache;
@@ -732,6 +754,22 @@ typedef struct {
        lock_spin_bad_line; the boot refuses. */
     uint32_t lock_spin;
     uint32_t lock_spin_bad_line;
+    /* far_cores = pinned | free | alternate: where the threads run that the
+       game pins to the Switch 2's cores 3 and up (O2N_FAR_CORES_*,
+       o2n/farcore.h). pinned, the default: on the one core theirs folds onto.
+       free: on any core of the game's, a step below the main thread.
+       alternate switches with every frame pacing summary, after the gpu_
+       switches. An invalid line sets far_cores_bad_line; the boot refuses. */
+    uint32_t far_cores;
+    uint32_t far_cores_bad_line;
+    /* yield_sleep = always | spinning | alternate: which of the game's yields
+       become a short sleep (O2N_YIELD_SLEEP_*, o2n/yield.h). always, the
+       default: every one. spinning: those of a thread that yields again and
+       again and does nothing else. alternate switches with every frame
+       pacing summary, after far_cores. An invalid line sets
+       yield_sleep_bad_line; the boot refuses. */
+    uint32_t yield_sleep;
+    uint32_t yield_sleep_bad_line;
     /* nvn_command_ask = driver | remember | spill | alternate: what the
        recorder asks a game's command memory callback for (O2N_NVN_ASK_*,
        o2n/nvn_cmd.h). driver (the default): what the Switch 2 driver asks.
@@ -975,7 +1013,7 @@ typedef struct {
     uint32_t frame_generation_pace_bad_line;
     /* frame_generation_ui = off | on | alternate (default off, 0; on 1;
        alternate 2): the game's UI stays still in made frames. After each
-       dispatch of a frame_generation_ui_shader the picture (its image 0) is
+       dispatch of, or draw with, a frame_generation_ui_shader the picture is
        copied; where the present's window texture differs from that copy,
        the game drew over it (its UI), and limitlessNX keeps those pixels as
        drawn (its UI masks, nvn_fg.c o2n_fg_ui_clean). alternate switches it
@@ -984,9 +1022,13 @@ typedef struct {
     uint32_t frame_generation_ui;
     uint32_t frame_generation_ui_bad_line;
     /* frame_generation_ui_shader = <key> (at most O2N_FG_UI_SHADERS lines):
-       a compute shader, by its key in the shader pack (a shader_swap
-       replacement's own key), whose image 0 is the finished scene before
-       the game draws its UI over it. A bad or excess line sets
+       a shader that writes the finished scene before the game draws its UI
+       over it, by its key in the shader pack (a shader_swap replacement's
+       own key): a compute shader to its image 0, or a pixel shader to its
+       colour target 0, there only where that target has the size of
+       limitlessNX's frames (o2n/fgui.h). A game can finish its scene with one
+       pass below its full size and with another at it: each has its line. A
+       pixel shader's own key names its replacement too. A bad or excess line sets
        frame_generation_ui_shader_bad_line; the boot refuses. */
     uint64_t frame_generation_ui_shader[O2N_FG_UI_SHADERS];
     uint32_t frame_generation_ui_shader_count;
@@ -995,10 +1037,10 @@ typedef struct {
        pixel shader, by its key, whose draw puts the last layer of the scene
        over the picture before the UI (a screen drawn another way, such as a
        map, or a full-screen layer over it): the bound picture is copied just
-       after its draw on a target the copies' size and format, in a frame
-       with a copy already only if nothing else was drawn onto that picture
-       since. A bad or excess line sets frame_generation_ui_draw_bad_line;
-       the boot refuses. */
+       after its draw on a target the copies' size and format (the first
+       copy: on a window texture), in a frame with a copy already only if
+       nothing else was drawn onto that picture since. A bad or excess line
+       sets frame_generation_ui_draw_bad_line; the boot refuses. */
     uint64_t frame_generation_ui_draw[O2N_FG_UI_DRAWS];
     uint32_t frame_generation_ui_draw_count;
     uint32_t frame_generation_ui_draw_bad_line;
@@ -1105,9 +1147,26 @@ typedef struct {
        ring_dry). */
     uint32_t dry_fence_off;
     uint32_t dry_fence_bad_line;
+    /* gpu_replay_keep = on | off | alternate (O2N_REPLAY_KEEP_*; default
+       on): what a graphics stage binds is kept between draws, binds that
+       follow each other are replayed in one loop, and a bind over the same
+       slot's bind just before takes its place in the recording. off: none
+       of the three; the GPU draws with the same bindings. alternate switches at
+       each frame pacing summary. A bad value sets replay_keep_bad_line; the
+       boot refuses. */
+    uint32_t replay_keep;
+    uint32_t replay_keep_bad_line;
+    /* Game queue sizing overrides. Defaults retain v0.1.8's larger channel,
+       the fork's request-based command memory and adaptive spill storage. */
+    uint32_t channel_entries; /* 2048 through 32768, powers of two */
+    uint32_t channel_entries_bad_line;
+    uint32_t queue_memory_times; /* fixed (0), x2, x4, x8, x16 */
+    uint32_t queue_memory_bad_line;
+    bool ring_spill;
+    uint32_t ring_spill_bad_line;
     /* gpu_replay_rare = on | off (default on): 1 off, every replayed record
-       runs the checks of the rare flags, not only when one is set (nvn_dk.c
-       replay_rec). */
+       runs the checks of the rare flags, not only when one is set, and no
+       run of binds is taken at once (nvn_dk.c replay_rec, replay_run). */
     uint32_t replay_rare_off;
     uint32_t replay_rare_bad_line;
     /* game_log = <module>+0x<offset> 0x<first word> [note]: the game's own
@@ -1262,6 +1321,13 @@ typedef struct {
     uint32_t console_mode;
     bool console_mode_set;
     uint32_t console_mode_bad_line;
+    /* temporary_storage = <bytes> (0, the default: the runtime's own): the
+       size of the title's nn::fs temporary storage, which the runtime makes
+       when the game opens it and the console has none (o2n/ipc.h
+       o2n_ipc_temporary_storage). A multiple of 0x4000, at most 4 GiB. An
+       invalid line sets temporary_storage_bad_line; the boot refuses. */
+    uint64_t temporary_storage;
+    uint32_t temporary_storage_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */
@@ -1314,6 +1380,9 @@ bool o2n_scene_fxaa(const O2nGameInfo *gi, const O2nConfig *cfg);
 bool o2n_scene_dynamic(const O2nGameInfo *gi);
 /* Whether gi reads the live scene size (a live.lo or live.hi site). */
 bool o2n_scene_live(const O2nGameInfo *gi);
+/* Whether gi reads frame generation's GPU time (a framegen.lo or framegen.hi
+   site): its resolution controller counts it. */
+bool o2n_scene_framegen(const O2nGameInfo *gi);
 /* True when a scene_size site takes the least present interval (interval):
    the game steps its own frame rate, which the fps limit sets in whole
    refreshes. */
@@ -1324,6 +1393,8 @@ bool o2n_scene_limit(const O2nGameInfo *gi);
 /* The address live.lo and live.hi sites get (boot: the runtime's live
    scene size, o2n/gfx.h; 0 until set, as in the host tools). */
 void o2n_scene_set_live_addr(uint64_t addr);
+/* The same for framegen.lo and framegen.hi (o2n_nvn_framegen_addr). */
+void o2n_scene_set_framegen_addr(uint64_t addr);
 /* The sizes in effect (O2nSceneSite above) for cfg (NULL: the defaults):
    the render size (snapped to the list above), the picture, the cap, and
    with dynamic resolution (on, an fps limit, a floor below the render

@@ -333,10 +333,11 @@ static void dump_regs(const Snap *s, Dump *d)
 
 static void snap_svc(void)
 {
-    for (unsigned n = 0; n < O2N_GATE_SVC_COUNT; n++) {
-        uint64_t c = o2n_gate_svc_by_num_total(n);
-        g_delta_svc[n] = c - g_prev_svc[n];
-        g_prev_svc[n] = c;
+    static uint64_t by[0x100];
+    (void)o2n_gate_svc_all(by);
+    for (unsigned n = 0; n < 0x100; n++) {
+        g_delta_svc[n] = by[n] - g_prev_svc[n];
+        g_prev_svc[n] = by[n];
     }
 }
 

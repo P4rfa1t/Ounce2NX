@@ -6,7 +6,12 @@
     "shader pack builds take the new uam for an unknown one and compile everything again.",
     "rules (rule in older entries): the shaders whose module the change can make different, as a list of tests (any",
     "one is enough):",
-    "  {\"glsl\": regex}            the GLSL source given to uam has a match",
+    "  {\"glsl\": regex}            the GLSL source given to uam has a match. Begin it with",
+    "                              plain letters, not a word boundary or a choice: every",
+    "                              build searches each shader it keeps, and those take 20",
+    "                              times as long. The settings app searches the function calls",
+    "                              of an installed title's shaders (o2n_shbuild.py CALL:",
+    "                              imageLoad(uvec2( or #pragma o2n_omap): match no more than that",
     "  {\"constant_data\": true}    the module made by the version before has constant data",
     "                              (constbuf1 of its program)",
     "An empty list: no module changes. An entry without rule: every shader is compiled again.",
@@ -20,6 +25,32 @@
   "binaries": {
     "ba985d48441400ed": "fb141eb4223094fb"
   },
+  "also": [
+    {
+      "id": "0d11620e59bc235d",
+      "as": "5b915a8c7a831351",
+      "what": "6f5c8745a605bd60 with the output map change alone: it does not know pass-through geometry shaders",
+      "rule": [
+        {"glsl": "o2n_gs_passthrough"}
+      ]
+    },
+    {
+      "id": "6ff85532ead5bb14",
+      "as": "32fdbbd58718aa1e",
+      "what": "32fdbbd58718aa1e with a pragma for shaders the runtime does not have any more; every other shader compiles the same",
+      "rule": [
+        {"glsl": "o2n_own_buffers"}
+      ]
+    },
+    {
+      "id": "f55f156edf38af0a",
+      "as": "32fdbbd58718aa1e",
+      "what": "6ff85532ead5bb14 with a mask in that pragma's multiply",
+      "rule": [
+        {"glsl": "o2n_own_buffers"}
+      ]
+    }
+  ],
   "changes": [
     {
       "id": "fb141eb4223094fb",
@@ -59,7 +90,7 @@
     {
       "id": "43e3240feb0a9a98",
       "what": "Preserve 32-bit integer products by negative constants near powers of two. Invalidate all cached modules because optimization can introduce the affected multiplication.",
-      "rule": [
+      "rules": [
         {
           "glsl": "^"
         }
@@ -149,6 +180,14 @@
       ]
     },
     {
+      "id": "072606bc63f4bb18",
+      "what": "integer multiplies by negative constants are right: x * -5 gave -3x, x * -3 gave 5x + 1, x * -2 gave 2x + 1, and x * -2 + y as one multiply-add gave y (ISCADD with the wrong operand negated, or ISCADD or IADD with both negated, which Maxwell reads as no negation and plus one); and a block whose last forward edge is a cross edge is no longer left out (branches to it went to the shader's start)",
+      "rule": [
+        {"module": "neg_add"},
+        {"module": "branch_to_start"}
+      ]
+    },
+    {
       "id": "5eeb1dc744e109c9",
       "what": "faster code for every shader: instructions in an order that leaves fewer waits, barriers handed out over the whole function, shorter stalls after plain arithmetic, registers of one instruction in different banks, choices between two values without a branch, byte loads, large immediates in the shader's constant buffer; and the cache instruction after a compare-and-swap keeps its address until it is read (docs/building.md)",
       "rule": [{"glsl": "main"}]
@@ -159,9 +198,31 @@
       "rule": []
     },
     {
+      "id": "407ef420edc1383b",
+      "what": "an atomic on an image bound by number (imageAtomic*) has its own encoding: SUATOM with bit 54 clear, the handle in bits 36 to 48 and the type in bits 51 to 53. It was given the register form, which took the handle from a register nothing had set, and the image was never written",
+      "rule": [
+        {"glsl": "imageAtomic"}
+      ]
+    },
+    {
+      "id": "32fdbbd58718aa1e",
+      "what": "a load from an image given by a handle (image2D(uvec2(handle, 0))) returns all four channels: the third and fourth were copies of the first and second",
+      "rule": [
+        {"glsl": "image\\w+\\(uvec2\\("}
+      ]
+    },
+    {
       "id": "6db37bcd13193f45",
       "what": "Combine the fork Maxwell optimizations with the whole-function scheduler and compiler memory improvements. Rebuild every module.",
       "rules": [{"glsl": "^"}]
+    },
+    {
+      "id": "e274a529cdd6d475",
+      "what": "Add bound image atomics and bindless image load swizzle fixes to 6db37bcd13193f45.",
+      "rules": [
+        {"glsl": "imageAtomic"},
+        {"glsl": "image\\w+\\(uvec2\\("}
+      ]
     }
   ]
 }

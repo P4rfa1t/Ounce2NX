@@ -31,19 +31,13 @@ using Choices = std::vector<std::string>;
 
 // Choices in the order of their values in settings.ini (o2n_level_name and
 // the others).
-const Choices LOG_LEVELS = {"Off", "Errors only", "Normal", "Debug", "Everything"};
-const Choices TRACES = {"Off", "First", "All"};
-const Choices START_MODES = {"Self-test only", "Load only", "Normal"};
 const Choices CONSOLE_MODES = {"Auto", "Handheld", "Docked"};
-// 4th CPU core: its choices, and each one's fourth_core value (0 off, 1 on,
-// 2 service).
-const Choices FOURTH_CORE = {"Off", "Runtime", "Runtime + game"};
+// 4th CPU core: what runs on it, and each choice's fourth_core value (0 off,
+// 1 on, 2 service).
+const Choices FOURTH_CORE = {"Off", "Ounce2NX", "Ounce2NX + game"};
 const uint32_t FOURTH_CORE_VALUE[] = {0, 2, 1};
 // Frame generation: O2nFrameGen; its target: o2n_fg_target_choice.
 const Choices FRAME_GEN = {"Off", "Quality", "Performance"};
-const Choices FRAME_GEN_TARGET = {"60 fps", "45 fps", "30 fps", "Auto"};
-
-const char* const CLOSE_FIRST = "Close the game first";
 
 // What the categories of one game share.
 struct Model
@@ -681,6 +675,28 @@ class ExtrasPage : public SettingsPage
 
 // --- Files -----------------------------------------------------------------------
 
+// "shader pack, menu pictures": the desktop app's names of the parts.
+std::string partNames(const std::vector<Part>& parts)
+{
+    const std::string names[] = {tr("o2n/remove/part_pack"), tr("o2n/update/movies"),
+                                 tr("o2n/update/pictures")};
+    std::string s;
+    for (Part p : parts) {
+        if (!s.empty()) {
+            s += tr("o2n/update/separator");
+        }
+        s += names[(int)p];
+    }
+    return s;
+}
+
+// What to do on the computer: the desktop app's steps for these parts, of
+// which the title is always the last.
+void askRebuild(const Game& g)
+{
+    alert(trf("o2n/update/rebuild_game", g.displayName()), tr("o2n/update/reinstall"));
+}
+
 class FilesPage : public SettingsPage
 {
   public:
@@ -690,7 +706,20 @@ class FilesPage : public SettingsPage
         int at = m->index;
         // The files of a packed game's title are open only to that title.
         bool all = !g.packed || (startedByTitle() && titleGame() == at);
-        addAction(o2n::ui::tr("o2n/release/check_files"), Row::Kind::Action,
+        if (!g.rebuild.empty()) {
+            const std::string rebuild = tr("o2n/update/rebuild");
+            addAction(rebuild, Row::Kind::Action, "",
+                      [at] { askRebuild(games()[at]); });
+            std::string parts = partNames(g.rebuild);
+            find(rebuild)->setValue(parts);
+            find(rebuild)->setWarning(true);
+        }
+        if (g.installed == 1 && g.old && canUpdateTitles()) {
+            addAction(ROW_UPDATE_TITLE, Row::Kind::Action, "",
+                      [at] { updateTitle(at); });
+            find(ROW_UPDATE_TITLE)->setValue(trf("o2n/update/available", O2N_UI_VERSION), true);
+        }
+        addAction(ROW_CHECK_FILES, Row::Kind::Action,
                   all ? o2n::ui::tr("o2n/release/finds_missing_and_damaged_files") : o2n::ui::tr("o2n/release/only_the_files_on_the_sd_card"),
                   [at] { startCheck(at); });
         addAction(o2n::ui::tr("o2n/remove/files"), Row::Kind::Action, o2n::ui::tr("o2n/release/choose_what_to_delete_from_the_sd_card"),
@@ -703,6 +732,9 @@ class FilesPage : public SettingsPage
         group(o2n::ui::tr("o2n/game/details"));
         if (m->loaded) {
             addFact(o2n::ui::tr("o2n/release/title_id"), hex16(m->gi->title_id));
+        }
+        if (!g.built.empty()) {
+            addFact(tr("o2n/update/title_built"), g.built, g.old);
         }
         // With versions to choose from, Game shows the one that boots.
         for (uint32_t k = 0; !g.packed && !m->versions && k < m->onCard.count; k++) {
@@ -734,10 +766,11 @@ class FilesPage : public SettingsPage
         add(r);
     }
 
-    void addFact(const std::string& title, const std::string& value)
+    void addFact(const std::string& title, const std::string& value, bool warning = false)
     {
         auto r = new Row(title, Row::Kind::Fact);
         r->setValue(value);
+        r->setWarning(warning);
         add(r);
     }
 };

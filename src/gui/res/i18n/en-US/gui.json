@@ -96,7 +96,9 @@
     "logs_many": "{0} files in {1}.",
     "copied": "Copied.",
     "building": "Being built under Setup.",
-    "not_built": "Not built yet."
+    "not_built": "Not built yet.",
+    "copy_to_console": "Copy to console",
+    "keys_copied": "Copied"
   },
   "activity": {
     "error": "error: ",
@@ -132,7 +134,8 @@
     "bundled": "Setting up this app's version",
     "adopt": "Taking over the games' paths",
     "remove_card": "Removing files from the console",
-    "remove_local": "Removing files from this computer"
+    "remove_local": "Removing files from this computer",
+    "copy_keys": "Copying the console keys"
   },
   "progress": {
     "amount": "{0} of {1}",

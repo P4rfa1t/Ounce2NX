@@ -12,6 +12,11 @@ const char *o2n_ui_root(void)
     return O2N_SD_ROOT;
 }
 
+const char *o2n_ui_parts(void)
+{
+    return "romfs:/parts.txt";
+}
+
 void o2n_ui_running_app(O2nUiApp *out)
 {
     memset(out, 0, sizeof(*out));

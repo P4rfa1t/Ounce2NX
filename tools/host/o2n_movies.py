@@ -509,8 +509,6 @@ def media_info(streams, duration):
     return {"video": v[0] if v else None,
             "audio": [s for s in streams if s.get("codec_type") == "audio"],
             "duration": seconds if seconds > 0 and math.isfinite(seconds) else 0.0}
-
-
 def probe(path):
     ffprobe = os.environ.get("O2N_FFPROBE") or "ffprobe"
     j = json.loads(run([ffprobe, "-v", "error", "-show_entries", STREAM_ENTRIES,
@@ -897,7 +895,12 @@ def encode(a, job, update):
                 remote_encode(opts, job, info, keys, tmp, elapsed)
             else:
                 cmd, _ = ffmpeg_args(opts, info, keys, job.src, tmp)
-                run_progress(cmd, elapsed)
+                try:
+                    run_progress(cmd, elapsed)
+                except Error as e:
+                    if "'fps_mode'" not in str(e):
+                        raise
+                    run_progress(["-vsync" if c == "-fps_mode" else c for c in cmd], elapsed)
             try:
                 check_encode_fit(tmp, clip.size)
             except FitError as e:

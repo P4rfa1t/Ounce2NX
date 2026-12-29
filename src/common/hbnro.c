@@ -127,16 +127,30 @@ static bool next_number(const char **p, uint64_t *n)
     }
     if (*s == '.' && s[1] >= '0' && s[1] <= '9') {
         s++;
-    } else {
-        s = "";
     }
     *p = s;
     *n = v;
     return true;
 }
 
+static uint64_t revision(const char *s)
+{
+    uint64_t n = 0;
+    if (s[0] == '-' && s[1] == 'r') {
+        s += 2;
+        next_number(&s, &n);
+    }
+    return n;
+}
+
 int o2n_version_cmp(const char *a, const char *b)
 {
+    if (a && a[0] == 'v') {
+        a++;
+    }
+    if (b && b[0] == 'v') {
+        b++;
+    }
     bool na = a && a[0] >= '0' && a[0] <= '9', nb = b && b[0] >= '0' && b[0] <= '9';
     if (!na || !nb) {
         return (int)na - (int)nb;
@@ -145,7 +159,9 @@ int o2n_version_cmp(const char *a, const char *b)
         uint64_t x = 0, y = 0;
         bool ha = next_number(&a, &x), hb = next_number(&b, &y);
         if (!ha && !hb) {
-            return 0;
+            x = revision(a);
+            y = revision(b);
+            return (x > y) - (x < y);
         }
         if (x != y) {
             return x < y ? -1 : 1;

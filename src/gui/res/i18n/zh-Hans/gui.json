@@ -96,7 +96,9 @@
     "logs_many": "已获取 {0} 个文件，保存在 {1}。",
     "copied": "已复制。",
     "building": "正在“配置”中构建。",
-    "not_built": "尚未构建。"
+    "not_built": "尚未构建。",
+    "copy_to_console": "复制到主机",
+    "keys_copied": "已复制"
   },
   "activity": {
     "error": "错误：",
@@ -132,7 +134,8 @@
     "bundled": "配置应用自带版本",
     "adopt": "迁移游戏路径",
     "remove_card": "正在删除主机上的文件",
-    "remove_local": "正在删除此电脑上的文件"
+    "remove_local": "正在删除此电脑上的文件",
+    "copy_keys": "正在复制主机密钥"
   },
   "progress": {
     "amount": "{0} / {1}",

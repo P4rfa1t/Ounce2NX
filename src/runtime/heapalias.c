@@ -78,8 +78,9 @@ static bool shown_rw(uint64_t g, uint64_t size)
     return true;
 }
 
-/* [g, g + size) not shown, B behind it plain: shows it read-write. */
-static uint32_t show(uint64_t g, uint64_t size)
+/* [g, g + size) not shown, B behind it plain: shows it read-write. pieces:
+   the caller goes on with show_pieces if this fails. */
+static uint32_t show(uint64_t g, uint64_t size, bool pieces)
 {
     uint64_t b = g + g_o2n_heap_delta;
     uint32_t rc = svcMapProcessCodeMemory(g_self, g, b, size);
@@ -90,9 +91,12 @@ static uint32_t show(uint64_t g, uint64_t size)
     if (rc && shown_rw(g, size)) {
         return 0; /* another thread finished it (show_pieces) */
     }
-    if (rc) {
+    if (rc && !(pieces && rc == O2N_HEAP_RC_REFUSED)) {
         svcUnmapProcessCodeMemory(g_self, g, b, size);
     }
+    /* Refused: another thread finished a part of the range, a chunk it needs
+       itself. Taking the range back would take that chunk away from it;
+       show_pieces finishes the rest. */
     return rc;
 }
 
@@ -149,19 +153,25 @@ static uint32_t show_pieces(uint64_t g, uint64_t size)
                     return rc;
                 }
                 uint64_t xn = min64(bi.addr + bi.size - d, next);
-                if (bi.type == MemType_Heap && bi.attr == 0 && (rc = show(x, xn - x))) {
-                    /* Another thread showed it after the look above (two
-                       threads on one lock word in a hole): the kernel
-                       refuses with 0xd401. Looked at again from here. */
+                const bool plain = bi.type == MemType_Heap && bi.attr == 0;
+                if (!plain || (rc = show(x, xn - x, true))) {
+                    /* Another thread showed it, or a part of it, after the
+                       look above (two threads on one lock word in a hole, or
+                       a block and a chunk of it): B is locked then, or the
+                       kernel refuses with 0xd401. Looked at again from here;
+                       a part that is still a hole is left alone if its B is
+                       not plain. */
                     MemoryInfo gi;
-                    if (!svcQueryMemory(&gi, &pi, x) && gi.type != MemType_Unmapped &&
-                        waits < SHOWING_WAITS) {
+                    if (!svcQueryMemory(&gi, &pi, x) && waits < SHOWING_WAITS &&
+                        (gi.type != MemType_Unmapped || gi.addr + gi.size < xn)) {
                         waits++;
                         a = x;
                         again = true;
                         break;
                     }
-                    return rc;
+                    if (plain) {
+                        return rc;
+                    }
                 }
                 x = xn;
             }
@@ -183,7 +193,7 @@ static uint32_t map_piece(uint64_t g, uint64_t size)
     if (rc) {
         return rc; /* out of memory: the caller waits and tries again */
     }
-    if (!show(g, size)) {
+    if (!show(g, size, true)) {
         __atomic_add_fetch(&g_o2n_heap_stat.shown, 1, __ATOMIC_RELAXED);
         return 0;
     }
@@ -315,7 +325,7 @@ uint32_t o2n_heap_show(uint64_t g, uint64_t size)
     if (!o2n_heap_inside(g, size)) {
         return 0;
     }
-    uint32_t rc = show(g, size);
+    uint32_t rc = show(g, size, false);
     if (rc) {
         note_fail(rc);
     } else {
@@ -375,7 +385,7 @@ uint32_t o2n_heap_reshow(uint64_t g, uint64_t size)
     if (!o2n_heap_inside(g, size)) {
         return 0;
     }
-    if (!show(g, size)) {
+    if (!show(g, size, true)) {
         /* All of it at once (a chunk back from probation): two SVCs */
         __atomic_add_fetch(&g_o2n_heap_stat.shown, 1, __ATOMIC_RELAXED);
         return 0;

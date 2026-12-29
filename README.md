@@ -4,14 +4,14 @@ Ounce2NX runs AArch64 code from your own Switch 2 game dumps natively on a
 Switch 1. The PC tools convert shaders offline, re-encode video as needed
 and build a separate installable NSP wrapper for each game.
 
-This checkout tracks development after `v0.1.7.1-r3`. See the
-[changelog](CHANGELOG.md) for changes since that release and the
+This fork integrates upstream `v0.1.8` in `v0.1.8-r1`. See the
+[changelog](CHANGELOG.md) for release notes and the
 [handoff](handoff.md) for hardware verification. The desktop app and
 Switch Settings support English and Simplified Chinese.
 
 Ounce2NX 可在 Switch 1 上原生运行你自行转储的 Switch 2 游戏的 AArch64 代码。
 电脑端可离线转换着色器、按需转码视频，并为每款游戏生成独立的 NSP 安装包。
-当前工作区为 `v0.1.7.1-r3` 之后的开发版。请对照更新记录和交接文档查看各项实机验证结果。
+本分支在 `v0.1.8-r1` 中合并了上游 `v0.1.8`。请对照更新记录和交接文档查看各项实机验证结果。
 电脑端和 Switch 设置应用均完整支持简体中文和英文。
 
 [Quick start / 快速上手](#getting-started-windows-linux--switch) ·
@@ -24,7 +24,7 @@ For DLC from your own dump, see the [desktop guide](docs/gui.md). Rebuild wrappe
 
 | Profile group | Games |
 | --- | --- |
-| **Upstream profiles** | Pokopia 3.0.0, Mario Tennis Fever, Fast Fusion, Donkey Kong Bananza (experimental, needs overclocking), Mewgenics (experimental) |
+| **Upstream profiles** | Pokopia 3.0.0, Mario Tennis Fever, Fast Fusion, Donkey Kong Bananza (experimental, needs overclocking), Mewgenics |
 | **This fork (hardware-tested)** | [Fire Emblem: Fortune's Weave](#fire-emblem-fortunes-weave-update-111) (Update 1.1.1), [Persona 3 Reload](#persona-3-reload-update-262144) (Update 262144) |
 | **This fork (early / experimental profiles)** | Orbitals, PRAGMATA, Splatoon Raiders, The Legend of Zelda: Ocarina of Time |
 
@@ -66,12 +66,12 @@ The desktop app shows experimental profiles by default. To hide them, choose
   (`aa:fxaa_console`), SMAA 1x or SMAA 1x Fast. Fitted Soft HD Rumble uses
   `vibration = soft`.
 - **Frame generation (`limitlessNX` / LSFG3).** Opt-in frame generation
-  (`frame_generation = off` by default) is enabled for Donkey Kong
-  Bananza, Fire Emblem: Fortune's Weave, Persona 3 Reload, PRAGMATA, and
-  Splatoon Raiders. Supply your own `Lossless.dll` (Lossless Scaling
+  is available for Pokopia, Donkey Kong Bananza, Fire Emblem: Fortune's
+  Weave, Persona 3 Reload, PRAGMATA and Splatoon Raiders. Supply your own `Lossless.dll` (Lossless Scaling
   3.2.2 or 3.3) in the desktop app to generate
   `limitlessnx-network.pack` locally, then switch between **Quality**
-  and **Performance** in Switch Settings.
+  and **Performance** in Switch Settings. Choose 60, 45, 30 or Auto for
+  the output FPS target.
 - **Sleep/wake and mixed-pool safety.** Scoped graphics timeouts clear
   their soft latch when the service completes cleanly on wake from Sleep
   Mode (fixing false-positive `0xea01` force closes). `shader_code_giveback`
@@ -173,7 +173,7 @@ The optional `dshadow:64` cap applies to Update 262144.
 ## Getting started (Windows, Linux & Switch)
 
 You need a Switch 1 on firmware 23.5.0 or newer with Atmosphère, signature
-patches and an NSP installer,
+patches,
 your console's `prod.keys`, and your own game dump (`exefs` and `romfs`
 folders or a `.nup` file). Install FFmpeg on the PC for movie re-encoding.
 
@@ -195,11 +195,15 @@ Both desktop packages include the toolkit.
 
 1. In **Setup**, select your `prod.keys` file.
 2. In **Console**, choose FTP, USB or an SD card reader and test the connection.
+  Use **Copy to console** beside **Settings app** to install the Settings app.
+  You can also copy the NRO by hand as shown above.
 3. In **Games**, select the profile and dump. Build the NSP, shader pack
   and any required movie pack.
 4. Copy the prepared files to the console. For manual transfers, follow
   [Copying by hand](docs/usage.md#copying-by-hand).
-5. On Switch, install `/switch/ounce2nx/install/<Name>.nsp`.
+5. On Switch, open **Ounce2NX** from the homebrew menu and select **System**
+  > **Install a title**. Install from the desktop app over USB or LAN, or
+  select the NSP under **On the SD card**.
 6. Open `/switch/ounce2nx/Ounce2NX.nro` from the homebrew menu to adjust
   per-game settings. Launch the game from the HOME Menu.
 
@@ -212,6 +216,21 @@ Windows 用户请将压缩包解压到纯英文路径。电脑端先在 **Setup*
 生成 NSP、着色器包及所需的视频包，然后复制到主机。安装 NSP 后，从自制软件菜单
 打开 `/switch/ounce2nx/Ounce2NX.nro` 调整游戏设置，再从 HOME 菜单启动游戏。
 两端均可切换简体中文和英文，重启应用后生效。
+
+### Updating / 更新
+
+1. In the homebrew menu, open **Ounce2NX** > **System** > **Update Ounce2NX**.
+  For 0.1.7.1 and older, copy the new Settings app from the desktop first.
+2. For **Update titles**, select your `prod.keys` under **Console keys** or use
+  **Copy to console** beside **Console keys** in the desktop app.
+3. If a game shows **Rebuild recommended**, rebuild the parts listed under
+  **Files** in the desktop app, then build and install the title again.
+
+在主机的 **系统** 页面更新 Ounce2NX。更新已安装的游戏前，请选择主机上的
+`prod.keys` 或从电脑端复制密钥。如果游戏提示“建议重新构建”，请在电脑端
+重新生成 **文件** 页面列出的内容，再构建并安装游戏。
+
+See [Updating](docs/gui.md#updating) and [Other NSP installers](docs/gui.md#the-nsp-file).
 
 ### Moving a game between your own Switches / 换机
 
@@ -277,6 +296,7 @@ See [docs/building.md](docs/building.md) for both build environments and
 - [docs/profile.md](docs/profile.md): game profiles
 - [docs/engine-switches.md](docs/engine-switches.md): SD writes and memory packing
 - [docs/romfs-format.md](docs/romfs-format.md): RomFS images and overlays
+- [docs/patches.md](docs/patches.md): your own patches, for example a cheat overlay's
 - [docs/faq.md](docs/faq.md): questions and answers
 - [docs/licences.md](docs/licences.md): third-party licences
 
@@ -284,8 +304,9 @@ See [docs/building.md](docs/building.md) for both build environments and
 
 Only use dumps of games you own, on a console you own.
 
-Ounce2NX contains no game files, keys or Nintendo code. Your keys stay on
-your PC and are only used to pack the title. What you build from your dump
+Ounce2NX contains no game files, keys or Nintendo code. Your keys are only used
+to pack and update your titles. They stay on your PC, unless you copy them to
+your console to update titles there. What you build from your dump
 (titles, shader packs, movie packs) contains game data, so don't share it.
 
 Questions about getting games, keys or dumps will be closed.
@@ -308,6 +329,9 @@ Nintendo. Game names belong to their owners.
 - [libvpx](https://chromium.googlesource.com/webm/libvpx): movie decoding
 - [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR):
   upscaling
+- [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s NAK compiler,
+  Ryujinx's decoder tables and yuzu's instruction list: the encoding of
+  Maxwell's image atomics
 - Timothy Lottes' FXAA 3.11: the anti-aliasing algorithm
 - [borealis](https://github.com/xfangfang/borealis): the settings app and
   desktop app UI

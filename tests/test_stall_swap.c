@@ -8,7 +8,7 @@ static void check_stub(uint32_t insn, int base, unsigned value, unsigned stub_wo
 {
     uint32_t words[44] = {0};
     uint32_t *stub = words + 6;
-    O2nRewriteTarget t = {&insn, 1, 0x10000, stub, 32, 0, 0x20000};
+    O2nRewriteTarget t = {&insn, 1, 0x10000, stub, 32, 0, 0x20000, NULL, 0};
     O2nRewriteStats st;
     char err[128];
     assert(!o2n_rewrite_apply(&t, NULL, &st, err, sizeof(err)));

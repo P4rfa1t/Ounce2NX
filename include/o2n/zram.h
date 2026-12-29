@@ -730,7 +730,16 @@ static inline bool o2n_lzram_heap_ready(uint64_t limit)
 uint64_t o2n_lzram_store_size(void);
 void o2n_lzram_back_totals(uint64_t *n, uint64_t *ns);
 void o2n_lzram_set_hot_backoff(bool on);
-void o2n_lzram_configure(bool heap, bool gpu, bool backoff, uint32_t store_mib);
+/* CPU pool chunks use ordinary heap compression only with an active
+   alias view and zram_pools. Tagged texture copies require gpu_cold.
+   Call after the GPU-held check, and revalidate any nonzero target. */
+static inline bool o2n_lzram_chunk_eligible(bool heap, bool cpu_pools, bool gpu_cold,
+                                             bool pool, uint64_t target)
+{
+    return target ? gpu_cold && pool : heap && (!pool || cpu_pools);
+}
+
+void o2n_lzram_configure(bool heap, bool gpu, bool pools, bool backoff, uint32_t store_mib);
 bool o2n_lzram_requested(void);
 bool o2n_lzram_sweep_pending(void);
 /* Called only before losing peer coverage, without the physical owner. */

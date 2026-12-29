@@ -198,12 +198,15 @@ int main(void)
     whole_pool_address();
     address_failures();
     bc_integer_views();
-    assert(o2n_nvn_cmdmem(true, false, UINT32_MAX) == 2u << 20);
-    assert(o2n_nvn_cmdmem(false, true, 0) == 256u << 10);
-    assert(o2n_nvn_cmdmem(true, true, 65536) == 2u << 20);
-    assert(o2n_nvn_cmdmem(false, true, 65537) == (512u << 10) + 4096);
-    assert(o2n_nvn_cmdmem(true, true, 512u << 10) == 4u << 20);
-    assert(o2n_nvn_cmdmem(false, true, UINT32_MAX) == 8u << 20);
+    assert(o2n_nvn_cmdmem(true, false, UINT32_MAX, 8) == 2u << 20);
+    assert(o2n_nvn_cmdmem(false, true, 0, 8) == 256u << 10);
+    assert(o2n_nvn_cmdmem(true, true, 65536, 8) == 2u << 20);
+    assert(o2n_nvn_cmdmem(false, true, 65537, 8) == (512u << 10) + 4096);
+    assert(o2n_nvn_cmdmem(true, true, 512u << 10, 8) == 4u << 20);
+    assert(o2n_nvn_cmdmem(false, true, UINT32_MAX, 8) == 8u << 20);
+    assert(o2n_nvn_cmdmem(false, true, UINT32_MAX, 0) == 256u << 10);
+    assert(o2n_nvn_cmdmem(false, true, 512u << 10, 2) == 1u << 20);
+    assert(o2n_nvn_cmdmem(false, true, 512u << 10, 16) == 8u << 20);
 
     O2nNvnRangeBounds b;
     assert(!o2n_nvn_share_window(0) && !o2n_nvn_share_window(64));

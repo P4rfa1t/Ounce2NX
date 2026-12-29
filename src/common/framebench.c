@@ -200,6 +200,7 @@ static bool item(Span w, O2nFbVariant *v)
                  : is(w, "ps=const")  ? &v->const_ps
                  : is(w, "scissor=1") ? &v->scissor
                  : is(w, "cache")     ? &v->cache
+                 : is(w, "targets=free") ? &v->targets_free
                                       : NULL;
     if (flag) {
         *flag = true;

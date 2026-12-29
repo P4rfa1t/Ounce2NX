@@ -5,6 +5,11 @@
 
 #define O2N_NVN_HOST_TEST
 #include "../src/runtime/nvn_priv.h"
+#include "../src/runtime/nvn_gpu_blocks.h"
+#include "o2n/giveback.h"
+#include "o2n/gpu_cold_pool.h"
+#include "o2n/reclaim.h"
+#include "o2n/reclaim_sched.h"
 
 #define P O2N_COLD_PAGE
 
@@ -17,6 +22,7 @@ typedef struct { NvnReplayState rs; } NvnQueueHost;
 static struct {
     NvnCold *unit[3];
     unsigned n;
+    bool want;
     uint64_t revision, presents;
 } g_cold;
 static unsigned warms;
@@ -50,8 +56,63 @@ static void heal_barrier(NvnQueueHost *q)
     q->rs.refreshes++;
 }
 
+/* Minimal pool table for the real physical target selector. The ordinary
+   target stub deliberately returns a token regardless of gpu_cold so the
+   physical selector must enforce its own opt-in. */
+typedef struct {
+    uint8_t *cpu;
+    uint64_t size, cold_gpu;
+    uint32_t used, flags, serial, phys_epoch, cold_hot, cold_readers, cold_pending;
+} NvnPoolHost;
+static struct { NvnPoolHost pools[1]; } g_nvn;
+static O2nPremapPins g_nvn_pins;
+static bool g_gpu_cold_on;
+static unsigned target_queries;
+
+static uint32_t nvn_pools_top(void) { return 1; }
+static bool cold_unused(const NvnPoolHost *p) { return p->used; }
+static bool cold_fits(const NvnPoolHost *p, uint64_t lo, uint64_t hi)
+{
+    return lo < hi && hi <= p->size;
+}
+static bool o2n_nvn_gpu_held(uint64_t addr, uint64_t size, bool *pool)
+{
+    *pool = o2n_gpu_span_overlaps((uintptr_t)g_nvn.pools[0].cpu, g_nvn.pools[0].size, addr, size);
+    return false;
+}
+static uint64_t o2n_nvn_gpu_cold_target(uint64_t addr, uint64_t size)
+{
+    target_queries++;
+    return o2n_gpu_span_contains((uintptr_t)g_nvn.pools[0].cpu, g_nvn.pools[0].size, addr, size)
+               ? o2n_gpu_cold_target(g_nvn.pools[0].serial, 1) : 0;
+}
+
 #define O2N_COLD_BINDLESS_TEST
 #include "../src/runtime/nvn_cold.inc"
+
+static void cold_policy(void)
+{
+    g_nvn.pools[0] = (NvnPoolHost){.cpu = (uint8_t *)(uintptr_t)(4 * P), .size = 4 * P,
+                                  .used = 1, .flags = O2N_NVN_LARGE_POOL_FLAGS,
+                                  .serial = 7, .phys_epoch = 10};
+    g_cold.n = 1;
+    g_cold.want = true;
+    bool sparse = true;
+    assert(!cold_enabled());
+    assert(!o2n_nvn_physical_target(4 * P, 0, 10, &sparse) && !sparse && !target_queries);
+    g_nvn.pools[0].cold_gpu = 8 * P;
+    assert(!o2n_nvn_physical_target(4 * P, 0, 10, &sparse) && !sparse && !target_queries);
+    g_gpu_cold_on = true;
+    assert(cold_enabled());
+    assert(o2n_nvn_physical_target(4 * P, 0, 10, &sparse) == o2n_gpu_cold_target(7, 1) && sparse);
+    g_cold.want = false;
+    g_nvn.pools[0].cold_gpu = 0;
+    assert(!cold_enabled());
+    assert(o2n_nvn_physical_target(4 * P, 0, 10, &sparse) == o2n_gpu_cold_target(7, 1) && !sparse);
+    assert(target_queries == 1);
+    g_gpu_cold_on = false;
+    g_cold.n = 0;
+}
 
 static void bindless_access(void)
 {
@@ -351,6 +412,7 @@ static void mapping_regions(void)
 
 int main(void)
 {
+    cold_policy();
     bindless_access();
     mapping_regions();
     restore_attrs();

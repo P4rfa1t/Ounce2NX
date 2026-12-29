@@ -75,3 +75,26 @@ void o2n_s2_nifm_set_sdk(const O2nS2Nifm *sdk);
 bool o2n_s2_nifm_is_cmd5(const uint32_t *thunk);
 /* nn::nifm::GetCurrentNetworkProfile(NetworkProfileDataV2*) */
 uint32_t o2n_s2_nifm_current_profile(void *out);
+
+/* nn::pl: the Switch 2 SDK's calls for the Switch 1's fonts (Nx).
+   RequestLoadNxFont has the service load them into the game's buffer (pl:u
+   command 2100, which gives a session of its own); a Switch 1 has neither.
+   Its shared fonts are those fonts, so the load is done at once and the two
+   lookups go to the SDK's functions for the built-in fonts (Ounce), which
+   ipc.c answers from the Switch 1's pl:u. Both kinds number the fonts 0 to 5
+   alike and fill the same 24-byte record {u8 type, u8 flag, address at 8,
+   size at 16}; the types of a list are one byte each. */
+#define O2N_S2_PL_GET_BUILTIN_OUNCE                                                                \
+    "_ZN2nn2pl18GetBuiltInFontDataEPNS0_20BuiltInFontDataOunceENS0_20BuiltInFontTypeOunceEb"
+#define O2N_S2_PL_GET_BUILTIN_SET_OUNCE                                                            \
+    "_ZN2nn2pl21GetBuiltInFontDataSetEPiPNS0_20BuiltInFontDataOunceEPKNS0_20BuiltInFontTypeOunceE" \
+    "iNS_8settings12LanguageCodeEb"
+typedef struct {
+    uint64_t get_builtin_ounce;
+    uint64_t get_builtin_set_ounce;
+} O2nS2Pl;
+void o2n_s2_pl_set_sdk(const O2nS2Pl *sdk);
+bool o2n_s2_pl_request_load_nx_font(void *work, size_t size);
+bool o2n_s2_pl_get_builtin_font_nx(void *out, uint32_t type, bool flag);
+bool o2n_s2_pl_get_builtin_font_set_nx(int *out_count, void *out, const uint8_t *types,
+                                       int count, uint64_t lang_code, bool flag);

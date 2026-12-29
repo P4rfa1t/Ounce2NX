@@ -503,6 +503,7 @@ void o2n_reclaim_read_end(bool boosted)
 #include "o2n/gfx.h"
 #include "o2n/giveback.h"
 #include "o2n/loader.h"
+#include "o2n/misalign.h"
 #include "o2n/reclaim.h"
 
 /* A pass runs when less than this is free in the process. The NVN service
@@ -699,11 +700,13 @@ static uint32_t g_refused_told; /* O2N_GATE_REFUSED_* reasons logged */
    at a pass (at most every 2 s). */
 static uint64_t g_low_win = UINT64_MAX, g_low_run = UINT64_MAX;
 static uint32_t g_low_win_frame, g_low_run_frame;
-/* The runtime heap (O2N_LAUNCHER_HEAP): the most malloc took from it at a
-   tick (newlib keeps no peak), at most every 100 ms; logged when it grew. */
-#define HEAP_SAMPLE_NS 100000000ull
-static uint64_t g_heap_most, g_heap_logged;
-static u64 g_heap_sampled;
+/* newlib's own figures of the runtime heap (O2N_LAUNCHER_HEAP): what malloc
+   has of it now (the first field, arena; the others are mallinfo's) and the
+   most it had. mallinfo() itself visits every free block with malloc's lock
+   held: not on this thread, which runs above the game's, at every tick. */
+extern struct mallinfo __malloc_current_mallinfo;
+extern unsigned long __malloc_max_sbrked_mem;
+static uint64_t g_heap_logged; /* the most taken at the last log line */
 
 static struct {
     uint64_t passes, bytes, runs, busy, not_zero, failed, skipped, refused, pauses;
@@ -2048,6 +2051,10 @@ static bool batch(uint32_t *next, int64_t want, int64_t *got, uint64_t pause_ns,
             g_stat.kept_refused += kept;
             ok = false;
         }
+        const uint64_t at = __atomic_load_n(&g_o2n_misalign.at, __ATOMIC_ACQUIRE);
+        if (at) {
+            (owns_physical ? held_range : skip_range)(NULL, at & ~15ull, 16);
+        }
     }
     if (ok && compress) {
         g_stat.pauses++;
@@ -2187,15 +2194,9 @@ uint64_t o2n_reclaim_lazy_publish(uint64_t addr, uint32_t rec, uint64_t target)
     return got;
 }
 
-/* Temporarily run the prescan at low priority on any application core. */
-typedef struct {
-    s32 prio;
-    u64 mask;
-    bool low, wide;
-} LowPrio;
-
-static void low_enter(LowPrio *l)
+static void lower(O2nLowPrio *l, volatile uint32_t *flag, u32 prio)
 {
+    l->flag = flag;
     s32 ideal = 0;
     l->prio = -1;
     l->mask = 0;
@@ -2206,12 +2207,22 @@ static void low_enter(LowPrio *l)
     l->wide = have_mask && R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3,
                                                             RECLAIM_SCAN_CORES));
     uint32_t off = 0;
-    l->low = have_prio && __atomic_compare_exchange_n(&g_o2n_reclaim_low, &off, 1, false,
-                                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    if (l->low && R_FAILED(svcSetThreadPriority(CUR_THREAD_HANDLE, RECLAIM_SCAN_PRIORITY))) {
+    l->low = have_prio && __atomic_compare_exchange_n(flag, &off, 1, false, __ATOMIC_ACQ_REL,
+                                                      __ATOMIC_ACQUIRE);
+    if (l->low && R_FAILED(svcSetThreadPriority(CUR_THREAD_HANDLE, prio))) {
         l->low = false;
-        __atomic_store_n(&g_o2n_reclaim_low, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(flag, 0, __ATOMIC_RELEASE);
     }
+}
+
+void o2n_low_enter(O2nLowPrio *l, volatile uint32_t *flag)
+{
+    lower(l, flag, RECLAIM_SCAN_PRIORITY);
+}
+
+static void low_enter(O2nLowPrio *l)
+{
+    o2n_low_enter(l, &g_o2n_reclaim_low);
 }
 
 /* The priority first, then the cores: the reverse of low_enter. Back on core
@@ -2219,13 +2230,12 @@ static void low_enter(LowPrio *l)
    threads, and a background pass leaves once for every chunk it packs: in
    a battle that held a pass for over 5 s, with enough CPU now and then that
    the run watchdog never saw it starve. */
-static void low_leave(const LowPrio *l)
+void o2n_low_leave(const O2nLowPrio *l)
 {
     if (l->low) {
         svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)l->prio);
         uint32_t on = 1; /* 2 stays */
-        __atomic_compare_exchange_n(&g_o2n_reclaim_low, &on, 0, false, __ATOMIC_ACQ_REL,
-                                    __ATOMIC_ACQUIRE);
+        __atomic_compare_exchange_n(l->flag, &on, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     }
     if (l->wide) {
         svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3, l->mask);
@@ -2234,7 +2244,7 @@ static void low_leave(const LowPrio *l)
 
 static void prescan_low(uint64_t want, bool regular)
 {
-    LowPrio lp;
+    O2nLowPrio lp;
     low_enter(&lp);
     if (regular) {
         /* Both rotating cursors get a turn, even on a fragmented heap.
@@ -2245,7 +2255,7 @@ static void prescan_low(uint64_t want, bool regular)
     } else {
         prescan(want);
     }
-    low_leave(&lp);
+    o2n_low_leave(&lp);
     bool low = lp.low, wide = lp.wide;
     if (!g_stat.bg_noted) {
         g_stat.bg_noted = true;
@@ -2459,7 +2469,7 @@ static bool pack_only(uint64_t want, uint64_t left, bool falling, bool early, ui
         g_pack_burst = o2n_pack_ask_burst(g_pack_mode, g_pack_early, left, g_urgent_below);
     }
     scan_begin(0);
-    LowPrio lp;
+    O2nLowPrio lp;
     if (early) {
         low_enter(&lp);
     }
@@ -2467,7 +2477,7 @@ static bool pack_only(uint64_t want, uint64_t left, bool falling, bool early, ui
     own_scan();
     g_scan_until = 0;
     if (early) {
-        low_leave(&lp);
+        o2n_low_leave(&lp);
     }
     return pack_stage(want, early, early, false, RECLAIM_GAP_NS,
                       false, deadline, NULL, 0, 0, NULL) && !g_pack_deferred;
@@ -2665,7 +2675,7 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
         /* Keep the supervisor available for card completions and restore
            waiters. Give each rotating cursor its own time slice so a
            fragmented heap cannot starve the game's physical ranges. */
-        LowPrio lp;
+        O2nLowPrio lp;
         if (band && !band_hurry) {
             low_enter(&lp);
         }
@@ -2674,7 +2684,7 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
         /* No service deadline here. Keep the failed-map fallback available. */
         g_scan_until = 0;
         if (band && !band_hurry) {
-            low_leave(&lp);
+            o2n_low_leave(&lp);
         }
     } else if (low_prescan) {
         prescan_low(scan_want, regular || watch);
@@ -3362,13 +3372,6 @@ bool o2n_reclaim_oom_ready(void)
 void o2n_reclaim_tick(void)
 {
     u64 t = armGetSystemTick();
-    if (!g_heap_sampled || armTicksToNs(t - g_heap_sampled) >= HEAP_SAMPLE_NS) {
-        g_heap_sampled = t;
-        struct mallinfo mi = mallinfo();
-        if ((uint64_t)mi.arena > g_heap_most) {
-            g_heap_most = (uint64_t)mi.arena;
-        }
-    }
     O2nLedgerQuery sample = memory_query(false);
     if (!sample.valid) {
         return;
@@ -3645,6 +3648,9 @@ void o2n_reclaim_tick(void)
             heap_map_result(&g_o2n_zram.card->heap, adaptive_ptr != NULL, g_oom_pass_got, left);
         }
         g_oom_pass_at = armGetSystemTick();
+        if (g_oom_pass_got) {
+            __atomic_add_fetch(&g_o2n_commit.oom_answers, 1, __ATOMIC_RELEASE);
+        }
     }
     if (gpu_got) {
         o2n_commit_oom_freed(&g_o2n_commit);
@@ -3674,6 +3680,7 @@ void o2n_reclaim_tick(void)
         if (!g_oom_pass_got && (gpu_done || o2n_gfx_stuck()) &&
             (ran || !g_ready || !g_o2n_commit.enabled)) {
             __atomic_add_fetch(&g_o2n_commit.oom_empty, 1, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_o2n_commit.oom_answers, 1, __ATOMIC_RELEASE);
         }
     }
     uint64_t passes = __atomic_load_n(&g_stat.passes, __ATOMIC_RELAXED);
@@ -3734,6 +3741,25 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed)
     }
     g_last_now = now;
     return released + pass(want - released, false, failed, 0, NULL, true, O2N_BURST_NO, false, false, NULL, NULL, 0);
+}
+
+uint64_t o2n_heap_taken(void)
+{
+    return __atomic_load_n(&__malloc_current_mallinfo.arena, __ATOMIC_RELAXED);
+}
+
+uint64_t o2n_heap_in_use(uint64_t age_ns)
+{
+    static uint64_t counted, inside; /* when the free blocks were counted, their bytes */
+    const uint64_t now = armGetSystemTick();
+    const uint64_t at = __atomic_load_n(&counted, __ATOMIC_RELAXED);
+    if (!at || armTicksToNs(now - at) >= age_ns) {
+        const struct mallinfo mi = mallinfo();
+        __atomic_store_n(&inside, (uint64_t)mi.fordblks, __ATOMIC_RELAXED);
+        __atomic_store_n(&counted, now, __ATOMIC_RELAXED);
+    }
+    const uint64_t taken = o2n_heap_taken(), in = __atomic_load_n(&inside, __ATOMIC_RELAXED);
+    return taken > in ? taken - in : 0;
 }
 
 /* The largest block one allocation gets, to 64 KiB, below hi. */
@@ -4095,10 +4121,13 @@ void o2n_reclaim_log_status(bool final)
                  (unsigned long)(g_low_run >> 20), g_low_run_frame);
     }
     g_low_win = UINT64_MAX;
-    if (g_heap_most > g_heap_logged || final) {
-        g_heap_logged = g_heap_most;
-        O2N_INFO("memory: the runtime heap had at most %lu KiB taken (of %lu MiB)",
-                 (unsigned long)(g_heap_most >> 10), (unsigned long)(O2N_LAUNCHER_HEAP >> 20));
+    const uint64_t most = __atomic_load_n(&__malloc_max_sbrked_mem, __ATOMIC_RELAXED);
+    if (most > g_heap_logged || final) {
+        g_heap_logged = most;
+        O2N_INFO("memory: the runtime heap had at most %lu KiB taken (of %lu MiB), %lu KiB in use "
+                 "now",
+                 (unsigned long)(most >> 10), (unsigned long)(O2N_LAUNCHER_HEAP >> 20),
+                 (unsigned long)(o2n_heap_in_use(0) >> 10));
     }
     if (!g_ready || !__atomic_load_n(&g_stat.passes, __ATOMIC_RELAXED)) {
         return;

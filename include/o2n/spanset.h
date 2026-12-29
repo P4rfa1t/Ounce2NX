@@ -15,26 +15,39 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define O2N_SPANSET_CAP 8192u /* headroom for 256 KiB texture-pool windows */
+/* Spans held in the set itself; past that the writer moves them to a larger
+   array from malloc (twice the size each time, up to O2N_SPANSET_MAX). */
+#define O2N_SPANSET_CAP 8192u
+#define O2N_SPANSET_MAX 65536u
 
 typedef struct {
     uint64_t lo, hi; /* [lo, hi) */
     uint32_t tag, aux; /* aux: the writer's own value for the span */
 } O2nSpan;
 
+/* A larger array (spanset.c): its room, then the spans. */
+struct O2nSpanBig;
+
 typedef struct {
-    uint32_t seq;  /* odd while the writer changes the spans */
+    uint32_t seq;   /* odd while the writer changes the spans */
     uint32_t n;
     uint32_t peak; /* most simultaneously indexed spans, including before clear */
-    uint32_t lost; /* an add found no room or overlapped a span: finds give up */
     uint32_t hint; /* last matching index + 1; advisory, checked under seq */
-    O2nSpan e[O2N_SPANSET_CAP];
+    uint32_t lost;  /* an add found no room or overlapped a span: finds give up */
+    uint32_t grown; /* times the spans moved to a larger array */
+    struct O2nSpanBig *big; /* NULL: the spans are in e0 */
+    O2nSpan e0[O2N_SPANSET_CAP];
 } O2nSpanSet;
 
 /* The writer (one thread). Adds [lo, hi) with tag and aux; an empty span is
-   left out. False when it found no room or overlaps a span: then lost is set
-   and every later find gives up (the caller falls back to its own search). */
+   left out. A full set moves to an array twice its size first; the arrays it
+   leaves stay allocated, since a reader may still be in one. False when it
+   found no room (O2N_SPANSET_MAX spans, or no memory) or overlaps a span:
+   then lost is set and every later find gives up (the caller falls back to
+   its own search). */
 bool o2n_spanset_add(O2nSpanSet *s, uint64_t lo, uint64_t hi, uint32_t tag, uint32_t aux);
+/* Spans the set has room for now. */
+uint32_t o2n_spanset_cap(const O2nSpanSet *s);
 /* The writer. Takes out every span with tag; returns how many. */
 uint32_t o2n_spanset_drop(O2nSpanSet *s, uint32_t tag);
 /* The writer. Removes the single span with this start and tag. */

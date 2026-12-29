@@ -878,6 +878,14 @@ static void pool_failure_safety(void)
 
 int main(void)
 {
+    /* The CPU-pool reclaim path must still see speculative GPU pins. */
+    O2nPremapPins pool_pins = {0};
+    unsigned pin = o2n_nvn_pin(&pool_pins, BASE, WINDOW);
+    assert(pin < O2N_NVN_PREMAP_COUNT);
+    assert(o2n_nvn_pinned(&pool_pins, BASE + CHUNK, CHUNK));
+    assert(!o2n_nvn_pinned(&pool_pins, BASE + WINDOW, CHUNK));
+    o2n_nvn_unpin(&pool_pins, pin);
+    assert(!o2n_nvn_pinned(&pool_pins, BASE + CHUNK, CHUNK));
     pool_failure_safety();
     window_pin_race();
     overlapping_lookups();

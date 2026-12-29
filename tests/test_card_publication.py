@@ -3,6 +3,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -72,16 +73,43 @@ class CardPublicationTests(unittest.TestCase):
                     (folder / "overlay-manifest.ini").write_bytes(b"manifest")
                 (game / "shaders.id").write_bytes(b"identity")
                 (game / "shaders.id.part").write_bytes(b"partial")
-                targets = sdftp.remove_game(card, "sample", None, ["romfs"])
+                targets = sdftp.remove_game(card, "sample", ["romfs"])
                 self.assertEqual(len(targets), 6)
                 self.assertTrue((game / "shaders.id").exists())
                 for folder in (game, game / "base", game / "updates/42"):
                     self.assertFalse((folder / "romfs.overlay.o2n-img").exists())
                     self.assertFalse((folder / "overlay-manifest.ini").exists())
-                targets = sdftp.remove_game(card, "sample", None, ["pack"])
+                targets = sdftp.remove_game(card, "sample", ["pack"])
                 self.assertEqual(len(targets), 2)
                 self.assertFalse((game / "shaders.id").exists())
                 self.assertFalse((game / "shaders.id.part").exists())
+
+    def test_remove_all_preserves_installer_nsps(self):
+        with tempfile.TemporaryDirectory() as root:
+            card = o2n_card.LocalCard(root)
+            game = Path(root) / sdftp.ROOT.lstrip("/") / "games/sample"
+            (game / "base").mkdir(parents=True)
+            (game / "base/game.ini").write_bytes(b"runtime")
+            (game / "settings.ini.part").write_bytes(b"partial settings")
+            install = game.parent.parent / "install"
+            install.mkdir()
+            installers = {
+                "Sample.nsp": b"base installer",
+                "Update.nsp": b"update installer",
+                "Sample.nsp.part": b"partial base installer",
+                "Update.nsp.part": b"partial update installer",
+            }
+            for name, data in installers.items():
+                (install / name).write_bytes(data)
+            targets = [("all", sdftp.ROOT + "/games/sample")]
+            self.assertEqual(sdftp.rm_targets(card, "sample", ["all"]), targets)
+            self.assertEqual(sdftp.remove_game(card, "sample", ["all"], dry=True), targets)
+            self.assertTrue(game.exists())
+            with patch.object(sdftp, "read_profile", return_value={"folder": "sample"}):
+                sdftp.cmd_rm_game(card, ["sample", "all", "--yes"])
+            self.assertFalse(game.exists())
+            self.assertEqual({p.name: p.read_bytes() for p in install.iterdir()}, installers)
+            self.assertEqual(sdftp.rm_targets(card, "sample", ["all"]), [])
 
     def test_settings_recovery_blocks_removal(self):
         with tempfile.TemporaryDirectory() as root:
@@ -91,9 +119,9 @@ class CardPublicationTests(unittest.TestCase):
             pending.mkdir(parents=True)
             (game / "settings.ini").write_bytes(b"current")
             with self.assertRaises(SystemExit):
-                sdftp.rm_targets(card, "sample", None, ["settings"])
+                sdftp.rm_targets(card, "sample", ["settings"])
             pending.rmdir()
-            self.assertEqual(sdftp.rm_targets(card, "sample", None, ["settings"]),
+            self.assertEqual(sdftp.rm_targets(card, "sample", ["settings"]),
                              [("settings", sdftp.ROOT + "/games/sample/settings.ini")])
 
     def test_mtp_compares_same_length_content(self):

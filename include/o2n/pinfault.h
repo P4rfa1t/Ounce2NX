@@ -18,13 +18,18 @@
  * until a helper has mapped the chunk (or brought a compressed one back, or
  * shown one on probation again), then returns from the exception, which a
  * pinned thread may. The helpers (cores 0, 1 and 3) poll for work every
- * O2N_PIN_POLL_NS. The pinned thread waits up to 3 s, holding the
- * exception entry meanwhile, then takes the crash path; a fault the helpers
- * cannot handle (outside the lazy heap, or the map failed) is logged by a
- * helper first, since the crash path's own SVCs are refused to a pinned
- * thread. A map that must wait for memory usually ends there: the
- * supervisor's reclaim pass may be starved by the pinned thread or blocked
- * pausing it.
+ * O2N_PIN_POLL_NS. The pinned thread waits up to 3 s for the helper, holding
+ * the exception entry meanwhile, then takes the crash path; a fault the
+ * helpers cannot handle (outside the lazy heap, or the map failed) is logged
+ * by a helper first. The crash path then lets the thread go (its counter to
+ * 0, SynchronizePreemptionState): the report's own SVCs are refused to a
+ * pinned thread. For a map that must wait for memory the helper waits as long
+ * as a thread stays in the entry (O2N_COMMIT_OOM_VISIT, o2n/commit.h) and
+ * then lets the pinned one fault again. The kernel runs no other thread of
+ * the process on the pinned thread's core, so the helper takes the
+ * supervisor, which makes the memory, to its own core meanwhile. The
+ * supervisor's pass can still block pausing the pinned thread; what it
+ * compresses before that needs no pause.
  */
 
 #include <stdbool.h>

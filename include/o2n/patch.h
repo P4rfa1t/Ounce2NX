@@ -23,6 +23,12 @@
  *   b:<module>+0x<offset>  or  bl:<module>+0x<offset>
  * (module "cave" too); the boot encodes it from the patch's own address.
  *
+ * A few more words may be free in the module itself: the rest of its text's
+ * last page, which the game's loader leaves zero and maps as code. A patch
+ * may set a word there (old word 0x0) or branch to one. They are as near to
+ * the code as it gets, where a very large module's code is out of the cave's
+ * reach. How many there are is up to the build: none to 1023.
+ *
  * A module the game loads at run time with nn::ro is "nro<n>" (o2n/nro.h):
  * its patches are checked and applied when it loads, its branch words
  * encoded then. A call (bl:) from it beyond a branch's reach (ldr:ro may
@@ -93,7 +99,7 @@ uint32_t o2n_patch_cave_bytes(const O2nPatch *patches, uint32_t count);
  */
 #define O2N_CODE_WORDS (O2N_PATCH_CAVE_MAX / 4)
 #define O2N_CODE_LINE_WORDS 16 /* words on one code line, at most */
-#define O2N_CODE_BRANCH_MAX 32
+#define O2N_CODE_BRANCH_MAX 128 /* branch words of all code lines */
 
 typedef struct {
     uint32_t word[O2N_CODE_WORDS];
@@ -118,6 +124,11 @@ bool o2n_code_has(const O2nCode *code, uint32_t off);
    sets, or -1 when there is none. */
 int o2n_code_clash(const O2nCode *code, const O2nPatch *patches, uint32_t count);
 
+/* Where the words after a module's text end that a patch may use: at the end
+   of its last page or the start of its read-only data (ro_off), what comes
+   first; text_size when there are none. */
+size_t o2n_patch_text_end(size_t text_size, size_t ro_off);
+
 /* Encodes a B (link false) or BL at `site` to `target`. False when either is
    not 4-aligned or the target is out of reach (+-128 MiB). */
 bool o2n_patch_branch(uint64_t site, uint64_t target, bool link, uint32_t *word);
@@ -131,6 +142,11 @@ typedef uint64_t (*O2nPatchTextFn)(void *ctx, const char *module, uint32_t *size
    err set when a site or target has no code or the target is out of reach. */
 int o2n_patch_branches(O2nPatch *patches, uint32_t count, O2nPatchTextFn text, void *ctx,
                        char *err, size_t errsz);
+
+/* Whether p's word lies where a patch may change one: in its module's text,
+   on the free words behind it (old word 0), or in its read-only data
+   (ro_size bytes at ro_off). */
+bool o2n_patch_fits(const O2nPatch *p, size_t text_size, size_t ro_off, size_t ro_size);
 
 /* Applies the patches of module `name` to its image (segments at their
    memory offsets from image): a patch must lie in its text (the first

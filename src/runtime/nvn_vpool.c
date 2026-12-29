@@ -281,6 +281,7 @@ static void xmap_run(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, VpRun 
     if (!e->xmap[x]) {
         O2N_ERR("NVN: virtual memory pool %u: mapping 0x%lx bytes into its %s range failed: 0x%x",
                 vslot, (unsigned long)e->r.size, k_xr_name[x], res);
+        o2n_nv_out_of_memory("a mapping for a virtual memory pool's images");
     }
 }
 
@@ -350,6 +351,7 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
     if (R_FAILED(res)) {
         O2N_ERR("NVN: virtual memory pool %u: no nvmap handle over 0x%lx bytes of pool %u: 0x%x",
                 vslot, (unsigned long)r->size, r->pslot, res);
+        o2n_nv_out_of_memory("an nvmap handle for a virtual memory pool");
         return k_fail;
     }
     res = nvAddressSpaceMapFixed(as, nvMapGetHandle(&e->map), !o2n_nvn_pool_gpu_uncached(v->flags),
@@ -358,6 +360,7 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
         O2N_ERR("NVN: virtual memory pool %u: mapping 0x%lx bytes of pool %u at GPU 0x%lx failed: "
                 "0x%x",
                 vslot, (unsigned long)r->size, r->pslot, (unsigned long)(v->gpu + r->voff), res);
+        o2n_nv_out_of_memory("a mapping for a virtual memory pool");
         nvMapClose(&e->map);
         return k_fail;
     }

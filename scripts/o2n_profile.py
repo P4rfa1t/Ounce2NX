@@ -22,6 +22,8 @@ names no version: the files are read for the version of the chosen dump
 The files read as one, in that order. One .ini file not named profile.ini
 holding all of it is a profile too.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import re
 import struct
@@ -43,8 +45,9 @@ NACP_LANGUAGES = ("en-US", "en-GB", "ja", "fr", "de", "es-419", "es", "it",
                   "nl", "fr-CA", "pt", "ru", "ko", "zh-Hant", "zh-Hans", "pt-BR")
 # Only in profile.ini of a profile folder: make game reads them.
 TITLE_KEYS = ("name", "folder", "title_id", "version", "author", "display_version",
-              "save_size", "save_journal_size", "save_size_max", "save_journal_size_max", "module_id", "game_version", "experimental",
-              "overclocking", "dump") + tuple("name." + lang for lang in NACP_LANGUAGES)
+              "save_size", "save_journal_size", "save_size_max", "save_journal_size_max",
+              "temporary_storage_size", "module_id", "game_version", "experimental",
+              "overclocking", "rebuild", "dump") + tuple("name." + lang for lang in NACP_LANGUAGES)
 # overclocking = required: the game needs the console overclocked to play
 # well (the desktop app lists such games apart); the default not_required.
 OVERCLOCKING = ("not_required", "required")
@@ -52,15 +55,16 @@ CLOCKS = ("retail", "memory_1600", "system")
 RUNTIME_KEYS = ("memory_budget", "memory_budget_shadow", "memory_oom_wait", "memory_reserve_mib",
                 "memory_pack_card_mib", "memory_pack_card_below", "gpu_pool_share_kib",
                 "tex_bind_convert", "audio_output_stream", "movie_h264_scale_1080p",
-                "push_buffer_rows", "bc5_block_views")
+                "push_buffer_rows", "bc5_block_views", "gpu_event_wake", "gpu_channel_entries",
+                "gpu_queue_memory", "gpu_ring_spill", "memory_hide_runtime", "temporary_storage")
 # dump = v1 <part> files=<n> bytes=<n> sha256=<hex>: the dump the profile was
 # made with (scripts/o2n_dumprec.py), a line per part; never in game.ini.
-# overclocking = required: the game needs the console overclocked to play
-# well (the desktop app lists such games apart); the default not_required.
-OVERCLOCKING = ("not_required", "required")
-# Read only by the shader pack build (tools/shaders/o2n_shbuild.py), never
+# Read only by the shader pack build (tools/shaders/o2n_shbuild.py;
+# shader_camera, shader_keep_inputs: tools/shaders/o2n_inputs.py;
+# shader_skip_weight: tools/shaders/o2n_weights.py), never
 # written to the console's game.ini.
-SHADER_BUILD_KEYS = ("shader_host", "shader_image", "shader_trim")
+SHADER_BUILD_KEYS = ("shader_host", "shader_image", "shader_camera", "shader_keep_inputs",
+                     "shader_skip_weight", "shader_trim", "shader_fixed")
 # performance_profile = 0x<configuration> (game.ini): the default of the
 # game's Performance profile row in the settings app, the apm configuration
 # the runtime asks for in handheld mode (o2n_perf_profiles in
@@ -78,9 +82,6 @@ MOVIE_MAX = (1280, 720)  # the largest movie_size (o2n_movies.py --max)
 LOCAL_KEYS = PATH_KEYS + ("handheld_clocks", "movie_size", "movie_fps", "dlc_off", "packed",
                           "module_dump_packed")
 PACKED_VALUES = ("on", "off")  # packed = on: with game files; unset: off (runtime only)
-# Local keys older desktop apps wrote: still taken, no longer read (the app
-# always re-encodes to MOVIE_DEFAULTS; the settings app's Performance
-# profile row took the place of handheld_clocks).
 UNUSED_LOCAL_KEYS = ()
 # Profile keys that are gone, and what replaced them; a line with one is
 # refused. The runtime refuses those a game.ini could carry too (k_gone in
@@ -171,6 +172,8 @@ def game_versions(path):
 
 def local_exefs(path):
     """The exefs path local.ini names, or ""."""
+    if _PUBLIC_ONLY.get():
+        return ""
     folder = profile_folder(path)
     try:
         with open(os.path.join(folder, LOCAL_NAME), encoding="utf-8") as f:
@@ -201,6 +204,17 @@ def dump_version(exefs):
 # (O2N_PROFILE_VERSION=<folder>:<version>, set by the desktop app's engine
 # for itself and the tools it starts).
 PIN_ENV = "O2N_PROFILE_VERSION"
+_PUBLIC_ONLY = ContextVar("o2n_public_profiles", default=False)
+
+
+@contextmanager
+def public_profiles():
+    """Read only shared profile files, including in nested lookups."""
+    token = _PUBLIC_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _PUBLIC_ONLY.reset(token)
 
 
 def chosen_version(path):
@@ -214,7 +228,7 @@ def chosen_version(path):
     if folder and folder == os.path.basename(os.path.normpath(profile_folder(path))) and \
             v.isdigit() and int(v) in vs:
         return int(v)
-    return local_version(path)
+    return vs[-1] if _PUBLIC_ONLY.get() else local_version(path)
 
 
 def local_version(path):
@@ -270,7 +284,7 @@ def files(path, version=None):
                          if n.endswith(".ini") and not n.startswith("."))
     out += [(patch[n], "patches") for n in sorted(patch)]
     local = os.path.join(folder, LOCAL_NAME)
-    if os.path.exists(local):
+    if not _PUBLIC_ONLY.get() and os.path.exists(local):
         out.append((local, "local"))
     return out
 
@@ -363,6 +377,17 @@ def pictures(path):
     return {"files": globs, "table": table} if on and globs else None
 
 
+# Raised when o2n_pictures.py makes a game's pictures otherwise than before,
+# so that the ones an older app made are made again: for games with a size
+# table (their packs' copies change too since 2), and for the others.
+PICTURES_MADE_TABLE, PICTURES_MADE = 2, 1
+
+
+def pictures_made(want):
+    """want: what pictures() returned."""
+    return PICTURES_MADE_TABLE if want["table"] else PICTURES_MADE
+
+
 def local_from_template(exefs):
     """local.ini's text: the template with its exefs line filled in."""
     with open(TEMPLATE, encoding="utf-8") as f:
@@ -417,7 +442,11 @@ def default_work_root():
         base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
         return os.path.join(base, "Ounce2NX", "work")
     if sys.platform == "darwin":
-        return os.path.expanduser("~/Library/Ounce2NX/work")
+        current = os.path.expanduser("~/Library/Ounce2NX/work")
+        legacy = os.path.expanduser("~/Library/Application Support/Ounce2NX/work")
+        if not os.path.exists(current) and os.path.isdir(legacy):
+            return legacy
+        return current
     base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
     return os.path.join(base, "ounce2nx", "work")
 
@@ -453,19 +482,6 @@ def user_path(text, wsl=None):
         if m:
             return "/" + (m.group(1) or "").replace("\\", "/").strip("/")
     return os.path.expanduser(p)
-
-
-def work_root():
-    """Persistent host work outside the checkout, shared by the CLI and GUI."""
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
-        default = os.path.join(base, "Ounce2NX", "work")
-    elif sys.platform == "darwin":
-        default = "~/Library/Application Support/Ounce2NX/work"
-    else:
-        base = os.environ.get("XDG_DATA_HOME") or "~/.local/share"
-        default = os.path.join(base, "ounce2nx", "work")
-    return os.path.abspath(os.path.expanduser(user_path(os.environ.get("O2N_WORK", "")) or default))
 
 
 def output_root():
@@ -591,6 +607,11 @@ def module_ids(path, version=None):
     return out
 
 
+def module_id_of(head):
+    """The module ID (32 bytes) in an NSO's first 0x60 bytes, or None."""
+    return head[0x40:0x60] if len(head) == 0x60 and head[:4] == b"NSO0" else None
+
+
 def nso_module_id(path):
     """The NSO's module ID (32 bytes), or None when path is not an NSO."""
     try:
@@ -598,7 +619,7 @@ def nso_module_id(path):
             head = f.read(0x60)
     except OSError:
         return None
-    return head[0x40:0x60] if len(head) == 0x60 and head[:4] == b"NSO0" else None
+    return module_id_of(head)
 
 
 def nso_cut_short(path):
@@ -618,6 +639,18 @@ def nso_cut_short(path):
     return (have, need) if have < need else None
 
 
+def nrr_table(data):
+    """The SHA-256s (hex) an NRR's bytes list, or None when it is no whole NRR."""
+    if len(data) < 0x4c8 or data[:4] != b"NRR0":
+        return None
+    # Switch 2 NRRs have byte 5 = 1 and the hash table's offset and
+    # count at 0x4c0 (Switch 1: 0x340).
+    off, count = struct.unpack_from("<II", data, 0x4c0 if data[5] == 1 else 0x340)
+    if off + 32 * count > len(data):
+        return None
+    return [data[off + 32 * i:off + 32 * i + 32].hex() for i in range(count)]
+
+
 def nrr_hashes(romfs):
     """The SHA-256s (hex) the NRRs in romfs/.nrr list, or None without one."""
     d = os.path.join(romfs, ".nrr")
@@ -635,15 +668,10 @@ def nrr_hashes(romfs):
                 data = f.read()
         except OSError:
             continue
-        if len(data) < 0x4c8 or data[:4] != b"NRR0":
-            continue
-        # Switch 2 NRRs have byte 5 = 1 and the hash table's offset and
-        # count at 0x4c0 (Switch 1: 0x340).
-        off, count = struct.unpack_from("<II", data, 0x4c0 if data[5] == 1 else 0x340)
-        if off + 32 * count > len(data):
-            continue
-        found = True
-        out.update(data[off + 32 * i:off + 32 * i + 32].hex() for i in range(count))
+        table = nrr_table(data)
+        if table is not None:
+            found = True
+            out.update(table)
     return out if found else None
 
 
@@ -663,6 +691,19 @@ def dump_mismatch(path, exefs, version=None):
             have = nso_module_id(os.path.join(exefs, mod))
             if have is not None and have[:len(want) // 2].hex() != want:
                 return mod
+    return None
+
+
+def version_of_code(path, among, module, nros):
+    """The version in `among` that a game's code is, whatever its folder or
+    package is called: the one whose module_id lines all name a module of it.
+    module(name): the module ID (32 bytes) of an exefs file, or None. nros:
+    the SHA-256s its NRRs list, or None. None when no version is proven."""
+    for v in sorted(among, reverse=True):
+        ids = module_ids(path, v)
+        if ids and all(want in (nros or ()) if mod.startswith("nro") else
+                       (module(mod) or b"").hex().startswith(want) for mod, want in ids):
+            return v
     return None
 
 

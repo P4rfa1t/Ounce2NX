@@ -13,6 +13,7 @@
 #include <switch.h>
 #include <sys/stat.h>
 
+#include "o2n/arena.h"
 #include "o2n/heapalias.h"
 #include "o2n/config.h"
 #include "o2n/dumpmode.h"
@@ -89,6 +90,9 @@ static void *op_alloc(void *ctx, uint64_t size)
 {
     (void)ctx;
     void *p = memalign(0x1000, size);
+    if (!p) {
+        p = o2n_gpu_arena_alloc(0x1000, size);
+    }
     if (p) {
         memset(p, 0, size);
     } else {
@@ -104,7 +108,12 @@ static void *op_alloc(void *ctx, uint64_t size)
 static void op_release(void *ctx, void *p)
 {
     (void)ctx;
-    free(p);
+    if (o2n_gpu_arena_owns(p)) {
+        o2n_gpu_arena_free(p);
+        o2n_gpu_arena_trim();
+    } else {
+        free(p);
+    }
 }
 
 static void op_lock(void *ctx, bool on)
@@ -317,7 +326,7 @@ static uint32_t load(O2nIpcRoReq *q)
     const O2nRewriteStats *st = &info.st;
     O2N_INFO_LONG("ldr:ro: %s build %s from 0x%lx (0x%lx bytes; text 0x%lx, ro 0x%lx, data "
                   "0x%lx; bss 0x%lx bytes from 0x%lx): its SHA-256 is in a registered NRR; "
-                  "ret_pac %u nop %u rcpc %u lse %u svc %u tick %u pacga %u; patch area 0x%lx bytes, %lu "
+                  "ret_pac %u nop %u rcpc %u lse %u svc %u tick %u pacga %u simd %u; patch area 0x%lx bytes, %lu "
                   "words used; %d hook(s); %d game_log/probe(s); %d profile patch(es); %u map "
                   "retr%s; %lu ms",
                   m->name, bid, (unsigned long)m->nro_src, (unsigned long)m->nro_size,
@@ -326,7 +335,7 @@ static uint32_t load(O2nIpcRoReq *q)
                   (unsigned long)m->bss_size, (unsigned long)m->bss_src,
                   st->sites[O2N_SITE_RET_PAC], st->sites[O2N_SITE_NOP],
                   st->sites[O2N_SITE_RCPC], st->sites[O2N_SITE_LSE], st->sites[O2N_SITE_SVC],
-                  st->sites[O2N_SITE_TICK], st->sites[O2N_SITE_PACGA],
+                  st->sites[O2N_SITE_TICK], st->sites[O2N_SITE_PACGA], st->sites[O2N_SITE_SIMD],
                   (unsigned long)m->patch_size,
                   (unsigned long)info.patch_used, info.hooks, info.entries, info.patches,
                   info.map_retries,

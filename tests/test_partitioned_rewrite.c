@@ -33,7 +33,7 @@ int main(void)
     char err[160];
     O2nRewriteStats st = {0};
     for (int cached = 0; cached <= 1; cached++) {
-        O2nRewriteTarget t = {text, n, m->offset, patch, cap, 0, 0};
+        O2nRewriteTarget t = {text, n, m->offset, patch, cap, 0, 0, NULL, 0};
         for (unsigned i = 0; i < 4; i++) {
             text[pos[i]] = lse;
             sites[i] = pos[i] | (O2N_SITE_LSE << O2N_SITE_SHIFT);
@@ -49,7 +49,7 @@ int main(void)
         }
     }
     /* Without preceding stubs, the return at exactly +128 MiB fails. */
-    O2nRewriteTarget bad = {text, n, m->offset, patch, cap, 0, 0};
+    O2nRewriteTarget bad = {text, n, m->offset, patch, cap, 0, 0, NULL, 0};
     text[edge] = lse;
     assert(o2n_rewrite_partitioned(&bad, NULL, &st, sites + 1, 1, err, sizeof(err)) < 0);
     assert(strstr(err, "text+0x") && strstr(err, "span 0x8000000") && strstr(err, "patch+0x0"));

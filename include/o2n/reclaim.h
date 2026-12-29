@@ -322,10 +322,31 @@ void o2n_reclaim_log_status(bool final);
    heap's free size for a moment: for failure lines only, as another
    thread's allocation can fail meanwhile. */
 void o2n_heap_text(char *buf, size_t cap, bool largest);
+/* What malloc has of it, free blocks and all: no more than a read. */
+uint64_t o2n_heap_taken(void);
+/* That less the free blocks in it, which are counted when the last count is
+   age_ns old (0: now). A count visits each of them with malloc's lock held:
+   not often, and not on a thread the picture waits for. */
+uint64_t o2n_heap_in_use(uint64_t age_ns);
 /* Whether page-aligned blocks of a and b bytes, then margin bytes more,
    can all be taken now, in that order (a size of 0 is skipped); nothing
    is kept. */
 bool o2n_heap_room(uint64_t a, uint64_t b, uint64_t margin);
+
+/* The calling thread's work for a while below the game's threads, on any
+   application core. *flag is 1 meanwhile (not entered if it is not 0): the
+   run watchdog (boot.c), which finds the supervisor without CPU there, makes
+   it 2 and gives the thread its own priority back; o2n_low_leave leaves a 2
+   as it is. The thread must hold no lock that spins. */
+typedef struct {
+    int32_t prio, ideal;
+    uint64_t mask;
+    volatile uint32_t *flag;
+    bool low, wide;
+} O2nLowPrio;
+
+void o2n_low_enter(O2nLowPrio *l, volatile uint32_t *flag);
+void o2n_low_leave(const O2nLowPrio *l);
 
 /* The reclaim's checks for a give-back in a pause (RAM compression's
    self-test uses them too). */

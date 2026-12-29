@@ -38,11 +38,12 @@ static bool ours(const char *path, O2nHbNro *h, char version[O2N_HBNRO_VERSION_M
 
 /* Puts path in home's place. The console's rename does not write over a
    file, so the one there steps aside first, and back when path cannot be
-   moved: there is always an app. */
+   moved. Aside it is an .nro too: when the power goes just then, the homebrew
+   menu still has an app to open. */
 static bool put_at(const char *home, const char *path)
 {
     char aside[PATH + 8];
-    snprintf(aside, sizeof(aside), "%s.old", home);
+    snprintf(aside, sizeof(aside), "%s.old.nro", home);
     unlink(aside);
     bool had = rename(home, aside) == 0;
     bool ok = rename(path, home) == 0;
@@ -103,6 +104,32 @@ bool o2n_one_nro(const char *home, const char *started)
         }
     }
     return replaced;
+}
+
+bool o2n_one_nro_is(const char *path, char version[O2N_HBNRO_VERSION_MAX])
+{
+    O2nHbNro h;
+    uint64_t size;
+    return ours(path, &h, version, &size);
+}
+
+bool o2n_one_nro_update(const char *home)
+{
+    O2nHbNro a, b;
+    char path[PATH + 8], vh[O2N_HBNRO_VERSION_MAX], v[O2N_HBNRO_VERSION_MAX];
+    uint64_t size;
+    snprintf(path, sizeof(path), "%s" O2N_ONE_NRO_NEW, home);
+    if (access(path, F_OK) != 0) {
+        return false;
+    }
+    if (!ours(path, &a, v, &size) ||
+        (ours(home, &b, vh, &size) && o2n_hbnro_cmp(&a, v, &b, vh) <= 0)) {
+        unlink(path);
+        return false;
+    }
+    bool ok = put_at(home, path);
+    O2N_INFO("app: update to version %s %s", v, ok ? "in place" : "cannot be put in place");
+    return ok;
 }
 
 bool o2n_one_nro_hand_over(const char *home, const char *started, bool replaced)

@@ -57,9 +57,10 @@ int o2n_hbnro_read(const char *path, O2nHbNro *out, char version[O2N_HBNRO_VERSI
                    uint64_t *file_size, char *err, size_t errsz);
 
 /* Compares two dotted versions ("0.1.6.3") number by number: below 0, 0
-   or above 0. A missing number counts as 0, and text after the numbers is
-   not compared ("0.1.7-dev" equals "0.1.7"). A version that does not start
-   with a digit (or is empty) is older than every one that does. */
+   or above 0. An initial 'v' is optional, and missing numbers count as 0.
+   For equal base versions, a numeric -rN revision is compared next, with
+   no revision counting as 0. Other trailing text is ignored ("0.1.7-dev"
+   equals "0.1.7"). Empty or nonnumeric versions are older than numeric ones. */
 int o2n_version_cmp(const char *a, const char *b);
 
 /* Which of two apps is newer, as o2n_version_cmp: by version va and vb, and

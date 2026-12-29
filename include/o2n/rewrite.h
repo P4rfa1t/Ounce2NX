@@ -17,6 +17,7 @@
  *            (Switch 2 SDKs convert ticks at 31.25 MHz; the Switch 1
  *            counter runs at 19.2 MHz)
  *   pacga    generic PAC -> QARMA5 stub, or NOP for an XZR destination
+ *   simd     UDOT, SDOT and half precision FNEG -> SIMD stubs
  *
  * HINT-space instructions (PACIASP, PACIBSP, AUTIASP, AUTIBSP, PACIAZ, ...,
  * XPACLRI, BTI) already execute as NOP on ARMv8.0 and are left untouched.
@@ -42,6 +43,7 @@ typedef enum {
     O2N_SITE_SVC,
     O2N_SITE_TICK,
     O2N_SITE_PACGA,
+    O2N_SITE_SIMD,
     O2N_SITE_KINDS,
 } O2nSiteKind;
 
@@ -68,7 +70,7 @@ typedef struct {
     uint8_t svc_seen[0x100 / 8];
 } O2nRewriteStats;
 
-typedef struct {
+typedef struct O2nRewriteTarget {
     uint32_t *text;      /* writable view of the module text */
     size_t text_words;
     uint64_t text_addr;  /* runtime address of text[0] */
@@ -76,7 +78,26 @@ typedef struct {
     size_t patch_cap;    /* words */
     size_t patch_used;   /* words; advanced by o2n_rewrite_apply */
     uint64_t patch_addr; /* runtime address of patch[0] */
+    /* A game larger than a branch reaches has more patch areas (o2n/layout.h):
+       the next one (its text fields are not used), or NULL. */
+    struct O2nRewriteTarget *next;
+    uint64_t spin_count; /* the module's counter in this area (o2n_rewrite_apply) */
 } O2nRewriteTarget;
+
+/* The patch area for a change to the word at `site`: the first of t's all of
+ * which it reaches. t itself when it is the only one or none does; the branch
+ * then says so. */
+static inline O2nRewriteTarget *o2n_rewrite_area(O2nRewriteTarget *t, uint64_t site)
+{
+    const uint64_t far = 128ull << 20;
+    for (O2nRewriteTarget *a = t->next ? t : NULL; a; a = a->next) {
+        const uint64_t end = a->patch_addr + a->patch_cap * 4;
+        if (site < a->patch_addr ? end - site <= far : site + 4 - a->patch_addr < far) {
+            return a;
+        }
+    }
+    return t;
+}
 
 /* Classifies one instruction: an O2nSiteKind, O2N_SITE_NONE or
  * O2N_SITE_UNSUPPORTED. */
@@ -87,7 +108,8 @@ size_t o2n_rewrite_stub_words(uint32_t insn, const O2nRewriteOptions *opt);
 
 /* Add one classified site to the sizing pass. */
 void o2n_rewrite_spin_budget(O2nRewriteStats *st, const O2nRewriteOptions *opt);
-void o2n_rewrite_account(O2nRewriteStats *st, uint32_t insn, int kind);
+void o2n_rewrite_account(O2nRewriteStats *st, uint32_t insn, int kind,
+                         const O2nRewriteOptions *opt);
 
 /* Optional collector for boot. Returning false stops collection, never scanning. */
 typedef bool (*O2nCollectSite)(void *ctx, size_t word, unsigned kind);

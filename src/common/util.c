@@ -6,18 +6,34 @@ void o2n_memcpy(void *dst, const void *src, size_t n)
 {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
-    /* 8 bytes a step, aligned or not: the runtime copies only normal memory
-       (cached or uncached), where the CPU takes unaligned loads and stores.
-       Byte by byte, a copy with a pointer not 8-byte aligned (a record field
-       after a 4-byte one, a game's 4-byte array) costs game threads much
-       time. Aligned pointers still copy aligned words. */
-    while (n >= 8) {
+    /* 16 bytes a step, then 8 and 4, aligned or not: the runtime copies only
+       normal memory (cached or uncached), where the CPU takes unaligned loads
+       and stores. Byte by byte, a copy with a pointer not 8-byte aligned (a
+       record field after a 4-byte one, a game's 4-byte array) costs game
+       threads much time. Aligned pointers still copy aligned words. */
+    while (n >= 16) {
+        uint64_t v[2];
+        __builtin_memcpy(v, s, 16);
+        __builtin_memcpy(d, v, 16);
+        d += 16;
+        s += 16;
+        n -= 16;
+    }
+    if (n >= 8) {
         uint64_t v;
         __builtin_memcpy(&v, s, 8);
         __builtin_memcpy(d, &v, 8);
         d += 8;
         s += 8;
         n -= 8;
+    }
+    if (n >= 4) {
+        uint32_t v;
+        __builtin_memcpy(&v, s, 4);
+        __builtin_memcpy(d, &v, 4);
+        d += 4;
+        s += 4;
+        n -= 4;
     }
     while (n--) {
         *d++ = *s++;

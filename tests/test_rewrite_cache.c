@@ -32,8 +32,8 @@ static void parity(unsigned m)
     uint32_t a[10], b[10], x[128] = {0}, y[128] = {0};
     memcpy(a, arena[m], sizeof(a));
     memcpy(b, a, sizeof(b));
-    O2nRewriteTarget full = {a, 10, 0x800000, x, 128, 1, 0x810000};
-    O2nRewriteTarget fast = {b, 10, 0x800000, y, 128, 1, 0x810000};
+    O2nRewriteTarget full = {a, 10, 0x800000, x, 128, 1, 0x810000, NULL, 0};
+    O2nRewriteTarget fast = {b, 10, 0x800000, y, 128, 1, 0x810000, NULL, 0};
     O2nRewriteStats st;
     char err[160];
     O2nRewritePlan *p = &hit.mod[m];

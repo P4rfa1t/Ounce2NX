@@ -289,7 +289,6 @@ index 79decf3..04753ad 100644
                                    uint32_t codePos,
                                    uint32_t libPos,
 diff --git a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp b/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
-index 04717c8..9b291a4 100644
 --- a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
 +++ b/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
 @@ -23,6 +23,8 @@
@@ -322,7 +321,50 @@ index 04717c8..9b291a4 100644
     switch (insn->dType) {
     case TYPE_S8:   type = 1; break;
     case TYPE_U16:  type = 2; break;
-@@ -3524,6 +3540,30 @@ CodeEmitterGM107::emitInstruction(Instruction *i)
+@@ -3315,13 +3331,20 @@ CodeEmitterGM107::emitSUREDx()
+ {
+    const TexInstruction *insn = this->insn->asTex();
+    uint8_t type = 0, subOp;
++   // Ounce2NX change: an image bound by number has its own encoding (SUATOM
++   // with bit 54 clear): the handle in bits 36-48, the type in bits 51-53
++   // (Ryujinx's decoder tables and yuzu's instruction list; Mesa's NAK
++   // encodes the register form). The register form has no immediate: with
++   // the load and store's bit 51 the atomic took its handle from a register
++   // nothing had set, and the image was never written.
++   const bool bound = insn->src(2).getFile() != FILE_GPR;
+
+    if (insn->subOp == NV50_IR_SUBOP_ATOM_CAS)
+-      emitInsn(0xeac00000);
++      emitInsn(bound ? 0xea800000 : 0xeac00000);
+    else
+-      emitInsn(0xea600000);
++      emitInsn(bound ? 0xea000000 : 0xea600000);
+
+-   if (insn->op == OP_SUREDB)
++   if (insn->op == OP_SUREDB && !bound)
+       emitField(0x34, 1, 1);
+    emitSUTarget();
+
+@@ -3345,13 +3368,16 @@ CodeEmitterGM107::emitSUREDx()
+       subOp = insn->subOp;
+    }
+
+-   emitField(0x24, 3, type);
++   emitField(bound ? 0x33 : 0x24, 3, type);
+    emitField(0x1d, 4, subOp);
+    emitGPR  (0x14, insn->src(1));
+    emitGPR  (0x08, insn->src(0));
+    emitGPR  (0x00, insn->def(0));
+
+-   emitSUHandle(2);
++   if (bound)
++      emitField(0x24, 13, insn->getSrc(2)->asImm()->reg.data.u32);
++   else
++      emitSUHandle(2);
+ }
+
+ /*******************************************************************************
+@@ -3524,6 +3550,30 @@ CodeEmitterGM107::emitInstruction(Instruction *i)
        else
           emitSHR();
        break;
@@ -353,7 +395,7 @@ index 04717c8..9b291a4 100644
     case OP_POPCNT:
        emitPOPC();
        break;
-@@ -3749,6 +3789,9 @@ private:
+@@ -3749,6 +3799,9 @@ private:
           int p[8];
           int c;
        } rd, wr;
@@ -363,7 +405,7 @@ index 04717c8..9b291a4 100644
        int base;
 
        void rebase(const int base)
-@@ -3761,6 +3804,8 @@ private:
+@@ -3761,6 +3814,8 @@ private:
           for (int i = 0; i < 256; ++i) {
              rd.r[i] += delta;
              wr.r[i] += delta;
@@ -372,7 +414,7 @@ index 04717c8..9b291a4 100644
           }
           for (int i = 0; i < 8; ++i) {
              rd.p[i] += delta;
-@@ -3773,6 +3818,7 @@ private:
+@@ -3773,6 +3828,7 @@ private:
        {
           memset(&rd, 0, sizeof(rd));
           memset(&wr, 0, sizeof(wr));
@@ -380,7 +422,7 @@ index 04717c8..9b291a4 100644
        }
        int getLatest(const ScoreData& d) const
        {
-@@ -3804,6 +3850,8 @@ private:
+@@ -3804,6 +3860,8 @@ private:
           for (int i = 0; i < 256; ++i) {
              rd.r[i] = MAX2(rd.r[i], that->rd.r[i]);
              wr.r[i] = MAX2(wr.r[i], that->wr.r[i]);
@@ -389,7 +431,7 @@ index 04717c8..9b291a4 100644
           }
           for (int i = 0; i < 8; ++i) {
              rd.p[i] = MAX2(rd.p[i], that->rd.p[i]);
-@@ -3844,8 +3892,8 @@ private:
+@@ -3844,8 +3902,8 @@ private:
     void commitInsn(const Instruction *, int);
     int calcDelay(const Instruction *, int) const;
     void setDelay(Instruction *, int, const Instruction *);
@@ -400,7 +442,7 @@ index 04717c8..9b291a4 100644
 
     inline void emitYield(Instruction *);
     inline void emitStall(Instruction *, uint8_t);
-@@ -3863,25 +3911,28 @@ private:
+@@ -3863,25 +3921,28 @@ private:
 
     inline void printSchedInfo(int, const Instruction *) const;
 
@@ -446,7 +488,7 @@ index 04717c8..9b291a4 100644
 
     bool needRdDepBar(const Instruction *) const;
     bool needWrDepBar(const Instruction *) const;
-@@ -4016,15 +4067,19 @@ SchedDataCalculatorGM107::setReuseFlag(Instruction *insn)
+@@ -4016,15 +4077,19 @@ SchedDataCalculatorGM107::setReuseFlag(Instruction *insn)
  }
 
  void
@@ -468,7 +510,7 @@ index 04717c8..9b291a4 100644
        break;
     case FILE_PREDICATE:
        // To immediately use a predicate set by any instructions, the minimum
-@@ -4040,8 +4095,11 @@ SchedDataCalculatorGM107::recordWr(const Value *v, int cycle, int ready)
+@@ -4040,8 +4105,11 @@ SchedDataCalculatorGM107::recordWr(const Value *v, int cycle, int ready)
  }
 
  void
@@ -481,7 +523,7 @@ index 04717c8..9b291a4 100644
     int a = v->reg.data.id, b;
     int ready = cycle;
 
-@@ -4049,7 +4107,7 @@ SchedDataCalculatorGM107::checkRd(const Value *v, int cycle, int &delay) const
+@@ -4049,7 +4117,7 @@ SchedDataCalculatorGM107::checkRd(const Value *v, int cycle, int &delay) const
     case FILE_GPR:
        b = a + v->reg.size / 4;
        for (int r = a; r < b; ++r)
@@ -490,7 +532,7 @@ index 04717c8..9b291a4 100644
        break;
     case FILE_PREDICATE:
        ready = MAX2(ready, score->rd.p[a]);
-@@ -4068,9 +4126,10 @@ void
+@@ -4068,9 +4136,10 @@ void
  SchedDataCalculatorGM107::commitInsn(const Instruction *insn, int cycle)
  {
     const int ready = cycle + targ->getLatency(insn);
@@ -502,7 +544,7 @@ index 04717c8..9b291a4 100644
 
  #ifdef GM107_DEBUG_SCHED_DATA
     score->print(cycle);
-@@ -4085,8 +4144,10 @@ SchedDataCalculatorGM107::calcDelay(const Instruction *insn, int cycle) const
+@@ -4085,8 +4154,10 @@ SchedDataCalculatorGM107::calcDelay(const Instruction *insn, int cycle) const
  {
     int delay = 0, ready = cycle;
 
@@ -514,7 +556,7 @@ index 04717c8..9b291a4 100644
 
     // TODO: make use of getReadLatency()!
 
-@@ -4109,7 +4170,10 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
+@@ -4109,7 +4180,10 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
         insn->op == OP_QUADPOP) {
        delay = 0xd;
     } else
@@ -526,7 +568,7 @@ index 04717c8..9b291a4 100644
        delay = 0xd;
     }
 
-@@ -4119,7 +4183,13 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
+@@ -4119,7 +4193,13 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
     if (delay <= GM107_MIN_ISSUE_DELAY && (wr & rd) != 7) {
        // Barriers take one additional clock cycle to become active on top of
        // the clock consumed by the instruction producing it.
@@ -541,7 +583,7 @@ index 04717c8..9b291a4 100644
           delay = 0x2;
        } else {
           int wt = getWtDepBar(next);
-@@ -4214,205 +4284,490 @@ SchedDataCalculatorGM107::needWrDepBar(const Instruction *insn) const
+@@ -4214,205 +4294,490 @@ SchedDataCalculatorGM107::needWrDepBar(const Instruction *insn) const
     return false;
  }
 
@@ -1194,7 +1236,7 @@ index 04717c8..9b291a4 100644
  }
 
  bool
-@@ -4420,11 +4775,16 @@ SchedDataCalculatorGM107::visit(Function *func)
+@@ -4420,11 +4785,16 @@ SchedDataCalculatorGM107::visit(Function *func)
  {
     ArrayList insns;
 
@@ -1211,7 +1253,7 @@ index 04717c8..9b291a4 100644
     return true;
  }
 
-@@ -4434,18 +4794,9 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
+@@ -4434,18 +4804,9 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
     Instruction *insn, *next = NULL;
     int cycle = 0;
 
@@ -1230,7 +1272,7 @@ index 04717c8..9b291a4 100644
     score = &scoreBoards.at(bb->getId());
 
     for (Graph::EdgeIterator ei = bb->cfg.incident(); !ei.end(); ei.next()) {
-@@ -4461,18 +4812,6 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
+@@ -4461,18 +4822,6 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
     score->print(cycle);
  #endif
 
@@ -1249,7 +1291,7 @@ index 04717c8..9b291a4 100644
     for (insn = bb->getEntry(); insn && insn->next; insn = insn->next) {
        next = insn->next;
 
-@@ -4556,6 +4895,9 @@ CodeEmitterGM107::prepareEmission(Function *func)
+@@ -4556,6 +4905,9 @@ CodeEmitterGM107::prepareEmission(Function *func)
     SchedDataCalculatorGM107 sched(targGM107);
     CodeEmitter::prepareEmission(func);
     sched.run(func, true, true);
@@ -1260,7 +1302,6 @@ index 04717c8..9b291a4 100644
 
  static inline uint32_t sizeToBundlesGM107(uint32_t size)
 diff --git a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
-index 7ac4268..9424600 100644
 --- a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 +++ b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 @@ -90,7 +90,13 @@ public:
@@ -1373,7 +1414,38 @@ index 7ac4268..9424600 100644
              ld->cache = nv50_ir::CACHE_CG;
           else
              ld->cache = tgsi.getCacheMode();
-@@ -2887,7 +2924,7 @@ Converter::handleSTORE()
+@@ -2766,14 +2803,19 @@ Converter::handleLOAD(Value *dst0[4])
+       getImageCoords(off, 1);
+       def.resize(4);
+
++      /* Ounce2NX change: the swizzle of an image given by a handle picks the
++       * handle's two words (XYXY), not channels of the result: z and w came
++       * back as x and y. */
++      bool bindless = tgsi.getSrc(0).getFile() != TGSI_FILE_IMAGE;
++      int comp[4];
+       for (c = 0; c < 4; ++c) {
+-         if (!dst0[c] || tgsi.getSrc(0).getSwizzle(c) != (TGSI_SWIZZLE_X + c))
++         comp[c] = bindless ? c : tgsi.getSrc(0).getSwizzle(c);
++         if (!dst0[c] || comp[c] != TGSI_SWIZZLE_X + c)
+             def[c] = getScratch();
+          else
+             def[c] = dst0[c];
+       }
+
+-      bool bindless = tgsi.getSrc(0).getFile() != TGSI_FILE_IMAGE;
+       if (bindless)
+          ind = fetchSrc(0, 0);
+
+@@ -2790,7 +2832,7 @@ Converter::handleLOAD(Value *dst0[4])
+
+       FOR_EACH_DST_ENABLED_CHANNEL(0, c, tgsi)
+          if (dst0[c] != def[c])
+-            mkMov(dst0[c], def[tgsi.getSrc(0).getSwizzle(c)]);
++            mkMov(dst0[c], def[comp[c]]);
+       break;
+    }
+    }
+@@ -2887,7 +2929,7 @@ Converter::handleSTORE()
 
           Symbol *sym;
           Value *off;
@@ -1382,7 +1454,7 @@ index 7ac4268..9424600 100644
              off = NULL;
              sym = makeSym(tgsi.getDst(0).getFile(), r, -1, c,
                            tgsi.getSrc(0).getValueU32(0, info) + 4 * c);
-@@ -3006,7 +3043,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
+@@ -3006,7 +3048,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
           Instruction *insn;
           Value *off = fetchSrc(1, c);
           Value *sym;
@@ -1391,7 +1463,7 @@ index 7ac4268..9424600 100644
              sym = makeSym(tgsi.getSrc(0).getFile(), r, -1, c,
                            tgsi.getSrc(1).getValueU32(c, info));
           else
-@@ -3015,7 +3052,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
+@@ -3015,7 +3057,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
              insn = mkOp3(OP_ATOM, ty, dst, sym, fetchSrc(2, c), fetchSrc(3, c));
           else
              insn = mkOp2(OP_ATOM, ty, dst, sym, fetchSrc(2, c));
@@ -1400,7 +1472,7 @@ index 7ac4268..9424600 100644
              insn->setIndirect(0, 0, off);
           if (ind)
              insn->setIndirect(0, 1, ind);
-@@ -3265,6 +3302,18 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
+@@ -3265,6 +3307,18 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
     }
 
     switch (tgsi.getOpcode()) {
@@ -4868,7 +4940,7 @@ new file mode 100644
 index 0000000..ec5fe98
 --- /dev/null
 +++ b/mesa-imported/codegen/nv50_ir_sched_gm107.cpp
-@@ -0,0 +1,1139 @@
+@@ -0,0 +0,1139 @@
 +/*
 + * Instruction scheduling for Maxwell.
 + *
@@ -6013,7 +6085,7 @@ new file mode 100644
 index 0000000..65d9e64
 --- /dev/null
 +++ b/mesa-imported/codegen/nv50_ir_sched_gm107.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +0,61 @@
 +#ifndef __NV50_IR_SCHED_GM107_H__
 +#define __NV50_IR_SCHED_GM107_H__
 +

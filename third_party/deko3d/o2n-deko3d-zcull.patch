@@ -8,7 +8,7 @@
 +
  using namespace dk::detail;
  using namespace maxwell;
-@@ -24,4 +25,51 @@
+@@ -24,4 +25,68 @@
  	out.layerSize = (out.width * out.height + zcullInfo.pixel_squares_by_aliquots - 1) / zcullInfo.pixel_squares_by_aliquots;
  	out.imageSize = out.layerSize * out.depth;
  	out.totalSize = zcullInfo.region_header_size + out.imageSize * zcullInfo.region_byte_multiplier + zcullInfo.subregion_header_size;
@@ -59,4 +59,21 @@
 +	CmdBufWriter w{obj};
 +	w.reserve(2);
 +	w << MakeIncreasingCmd(Subchannel3D, uint16_t(method), value);
++}
++
++// Ounce2NX: dkCmdBufPushConstants with the words at a GPU address in place of
++// the caller's. The command processor reads them as a part of the command
++// list when it gets there, as it reads an indirect draw's arguments
++// (dkCmdBufDrawIndirect): what the list before it waits for is in them.
++// Methods: ConstbufSelectorSize (then its address and LoadConstbufOffset),
++// PipeNop, LoadConstbufData.
++extern "C" void o2nCmdBufPushConstantsFrom(DkCmdBuf obj, DkGpuAddr uboAddr, uint32_t uboSize, uint32_t offset, DkGpuAddr data, uint32_t numWords)
++{
++	CmdBufWriter w{obj};
++	w.reserve(7);
++	w << MakeIncreasingCmd(Subchannel3D, 0x8E0, (uboSize + 0xFF) &~ 0xFF, uint32_t(uboAddr >> 32), uint32_t(uboAddr), offset);
++	w << MakeInlineCmd(Subchannel3D, 0x68B, 0);
++	w << CmdList<1>{ MakeCmdHeader(NonIncreasing, numWords, Subchannel3D, 0x8E4) };
++	w.split(CtrlCmdGpfifoEntry::NoPrefetch);
++	w.addRaw(data, numWords, CtrlCmdGpfifoEntry::AutoKick);
  }

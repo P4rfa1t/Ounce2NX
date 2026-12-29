@@ -271,15 +271,15 @@ static void check_cleanup(void)
     write_file(EXT ".bak", "");
     static O2nRemovePlan plan;
     char err[512];
-    assert(!o2n_remove_plan(ROOT, "sample", NULL, O2N_RM_BIT(O2N_RM_SETTINGS), &plan, err, sizeof(err)));
+    assert(!o2n_remove_plan(ROOT, "sample", O2N_RM_BIT(O2N_RM_SETTINGS), &plan, err, sizeof(err)));
     assert(plan.count == 4);
     assert(!make_dir(MAIN O2N_SETTINGS_PENDING_SUFFIX));
-    assert(o2n_remove_run(ROOT, "sample", NULL, &plan, NULL, NULL, err, sizeof(err)) < 0);
+    assert(o2n_remove_run(ROOT, "sample", &plan, NULL, NULL, err, sizeof(err)) < 0);
     assert(contains(MAIN, MARKER) && contains(EXT, "version = "));
-    assert(o2n_remove_plan(ROOT, "sample", NULL, O2N_RM_BIT(O2N_RM_SETTINGS), &plan, err, sizeof(err)) < 0);
+    assert(o2n_remove_plan(ROOT, "sample", O2N_RM_BIT(O2N_RM_SETTINGS), &plan, err, sizeof(err)) < 0);
     assert(!drop_dir(MAIN O2N_SETTINGS_PENDING_SUFFIX));
-    assert(!o2n_remove_plan(ROOT, "sample", NULL, O2N_RM_BIT(O2N_RM_SETTINGS), &plan, err, sizeof(err)));
-    assert(!o2n_remove_run(ROOT, "sample", NULL, &plan, NULL, NULL, err, sizeof(err)));
+    assert(!o2n_remove_plan(ROOT, "sample", O2N_RM_BIT(O2N_RM_SETTINGS), &plan, err, sizeof(err)));
+    assert(!o2n_remove_run(ROOT, "sample", &plan, NULL, NULL, err, sizeof(err)));
     gone(MAIN);
     gone(EXT);
     gone(MAIN ".bak");
@@ -298,18 +298,52 @@ static void check_category_removal(void)
         write_file(GAME "/base/overlay-manifest.ini", "overlay");
         write_file(GAME "/shaders.id", "identity");
         write_file(GAME "/shaders.id.part", "partial");
-        assert(!o2n_remove_plan(ROOT, "sample", NULL, O2N_RM_BIT(O2N_RM_ROMFS),
+        assert(!o2n_remove_plan(ROOT, "sample", O2N_RM_BIT(O2N_RM_ROMFS),
                                 &plan, err, sizeof(err)) && plan.count == 4);
-        assert(!o2n_remove_run(ROOT, "sample", NULL, &plan, NULL, NULL, err, sizeof(err)));
+        assert(!o2n_remove_run(ROOT, "sample", &plan, NULL, NULL, err, sizeof(err)));
         gone(GAME "/overlay-manifest.ini");
         gone(GAME "/base/overlay-manifest.ini");
         assert(contains(GAME "/shaders.id", "identity"));
-        assert(!o2n_remove_plan(ROOT, "sample", NULL, O2N_RM_BIT(O2N_RM_PACK),
+        assert(!o2n_remove_plan(ROOT, "sample", O2N_RM_BIT(O2N_RM_PACK),
                                 &plan, err, sizeof(err)) && plan.count == 2);
-        assert(!o2n_remove_run(ROOT, "sample", NULL, &plan, NULL, NULL, err, sizeof(err)));
+        assert(!o2n_remove_run(ROOT, "sample", &plan, NULL, NULL, err, sizeof(err)));
         gone(GAME "/shaders.id");
         gone(GAME "/shaders.id.part");
     }
+}
+
+static void check_remove_all(void)
+{
+    static O2nRemovePlan plan;
+    char err[512];
+    const char *const installers[] = {
+        ROOT "/install/Sample.nsp",
+        ROOT "/install/Update.nsp",
+        ROOT "/install/Sample.nsp.part",
+        ROOT "/install/Update.nsp.part",
+    };
+    assert(!make_dir(ROOT "/install"));
+    assert(!make_dir(GAME "/base"));
+    write_file(GAME "/base/game.ini", "runtime");
+    write_file(GAME "/settings.ini.part", "partial settings");
+    for (size_t i = 0; i < sizeof(installers) / sizeof(installers[0]); i++) {
+        write_file(installers[i], "installer");
+        assert(!o2n_remove_allowed(ROOT, "sample", installers[i]));
+        assert(o2n_remove_path(ROOT, "sample", installers[i], err, sizeof(err)) < 0);
+    }
+    assert(!o2n_remove_plan(ROOT, "sample", O2N_RM_BIT(O2N_RM_GAME),
+                            &plan, err, sizeof(err)));
+    assert(plan.count == 1 && plan.t[0].dir && !strcmp(plan.t[0].path, GAME));
+    assert(!o2n_remove_run(ROOT, "sample", &plan, NULL, NULL, err, sizeof(err)));
+    assert(!o2n_remove_plan(ROOT, "sample", O2N_RM_BIT(O2N_RM_GAME),
+                            &plan, err, sizeof(err)) && plan.count == 0);
+    gone(GAME "/base/game.ini");
+    gone(GAME "/settings.ini.part");
+    for (size_t i = 0; i < sizeof(installers) / sizeof(installers[0]); i++) {
+        assert(contains(installers[i], "installer"));
+        assert(!remove(installers[i]));
+    }
+    assert(!drop_dir(ROOT "/install"));
 }
 
 static void check_game_defaults(void)
@@ -360,18 +394,14 @@ int main(void)
     assert(!o2n_game_info_load(&gi, NULL));
     write_file(MAIN, "name = Test: Hero's Path\nname.zh-Hans = 测试 英雄之路\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN));
+    assert(!gi.lazy_alias && gi.zram_pools && !gi.gpu_cold && !gi.gpu_cold_pools);
     assert(gi.log_write_ms == 1000 && gi.log_sync_ms == 2000 && !gi.log_bad_line);
     assert(gi.memory_pack_card_layout == 1 && gi.memory_pack_card_warm);
     assert(!gi.memory_pack_card_read && !gi.memory_pack_card_readahead &&
            !gi.memory_pack_burst && !gi.resilience_bad_line);
     assert(!strcmp(gi.name, "Test: Hero's Path") && !strcmp(gi.name_zh_hans, "测试 英雄之路"));
-    char title[O2N_NAME_MAX];
-    o2n_title_file_name(gi.name, "sample", title, sizeof(title));
-    assert(!strcmp(title, "Test Heros Path"));
     write_file(MAIN, "name = Test\uA789 Hero's Path\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && !gi.name_zh_hans[0]);
-    o2n_title_file_name(gi.name, "sample", title, sizeof(title));
-    assert(!strcmp(title, "Test Heros Path"));
     write_file(MAIN, "hide_dlc_settings = on\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && gi.hide_dlc_settings);
     write_file(MAIN, "hide_dlc_settings = off\ntitle_id = 1\n");
@@ -390,6 +420,13 @@ int main(void)
     write_file(MAIN, "zram_store_mib = 65\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && gi.zram_store_mib == 32 && gi.mem_bad_line == 1);
     assert(!gi.zram_applet_mib);
+    write_file(MAIN, "title_id = 1\nlazy_alias = on\nzram_pools = on\ngpu_cold = off\n"
+                     "gpu_cold_pools = on\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.lazy_alias && gi.zram_pools &&
+           !gi.gpu_cold && gi.gpu_cold_pools && !gi.mem_bad_line);
+    write_file(MAIN, "title_id = 1\nlazy_alias = off\nzram_pools = off\ngpu_cold = on\n");
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.lazy_alias && !gi.zram_pools &&
+           gi.gpu_cold && !gi.mem_bad_line);
     write_file(MAIN, "title_id = 1\nlazy_alias = off\nmenu_memory = 0x31000 8192\n"
                      "menu_memory = 4096 0x1000\ndyn_ctl = 0x123450\n");
     assert(o2n_game_info_load(&gi, MAIN) && gi.menu_memory_n == 2 && !gi.mem_bad_line);
@@ -423,6 +460,25 @@ int main(void)
     assert(o2n_game_info_load(&gi, MAIN) && !gi.resilience_bad_line && !gi.log_bad_line);
     assert(gi.log_write_ms == 0 && gi.log_sync_ms == 1);
     assert(!remove(MAIN));
+    write_file(MAIN, "title_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.channel_entries == 32768 &&
+           gi.queue_memory_times == 8 && gi.ring_spill &&
+           gi.replay_keep == O2N_REPLAY_KEEP_ON);
+    write_file(MAIN, "title_id = 1\ngpu_channel_entries = 4096\ngpu_queue_memory = x16\n"
+                     "gpu_ring_spill = off\ngpu_replay_keep = alternate\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.channel_entries == 4096 &&
+           gi.queue_memory_times == 16 && !gi.ring_spill &&
+           gi.replay_keep == O2N_REPLAY_KEEP_ALTERNATE);
+    write_file(MAIN, "title_id = 1\ngpu_channel_entries = 2048\ngpu_queue_memory = fixed\n"
+                     "gpu_ring_spill = on\ngpu_replay_keep = off\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.channel_entries == 2048 &&
+           !gi.queue_memory_times && gi.ring_spill && gi.replay_keep == O2N_REPLAY_KEEP_OFF);
+    write_file(MAIN, "title_id = 1\ngpu_channel_entries = 1234\ngpu_queue_memory = x3\n"
+                     "gpu_ring_spill = maybe\ngpu_replay_keep = broken\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.channel_entries_bad_line == 2 &&
+           gi.queue_memory_bad_line == 3 && gi.ring_spill_bad_line == 4 &&
+           gi.replay_keep_bad_line == 5);
+    assert(!remove(MAIN));
     check_fps_high();
     check_fg_target();
     check_game_defaults();
@@ -430,7 +486,8 @@ int main(void)
     check_modes();
     check_cleanup();
     check_category_removal();
-    assert(!drop_dir(GAME) && !drop_dir(GAMES) && !drop_dir(ROOT));
+    check_remove_all();
+    assert(!drop_dir(GAMES) && !drop_dir(ROOT));
     puts("config sidecar tests passed");
     return 0;
 }

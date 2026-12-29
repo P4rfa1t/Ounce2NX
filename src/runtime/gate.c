@@ -19,10 +19,12 @@
 
 #include "gate_affinity.h"
 #include "o2n/config.h"
+#include "o2n/corenum.h"
 #include "o2n/ipc.h"
 #include "o2n/video_mem.h"
 #include "o2n/gfx.h"
 #include "o2n/log.h"
+#include "o2n/patch_file.h"
 #include "o2n/commit.h"
 #include "o2n/heapalias.h"
 #include "o2n/lend.h"
@@ -31,9 +33,11 @@
 #include "o2n/blockkeep.h"
 #include "o2n/giveback.h"
 #include "o2n/spin.h"
+#include "o2n/farcore.h"
 #include "o2n/lockspin.h"
 #include "o2n/sched.h"
 #include "o2n/util.h"
+#include "o2n/yield.h"
 
 #define RC_NOT_IMPLEMENTED 0x4201u /* kernel NotImplemented */
 #define RC_INVALID_SIZE 0xCA01u    /* kernel InvalidSize */
@@ -50,6 +54,9 @@
 #define YIELD_SLEEP_NS O2N_GATE_YIELD_SLEEP_NS
 static bool g_yield_told;
 O2nGateSleeps g_o2n_gate_sleeps;
+uint32_t g_o2n_yield_mode;
+bool g_o2n_yield_spinning;
+static O2nYielder g_yielders[O2N_YIELD_PLACES];
 
 #define STATE_CODE 0x03
 #define STATE_CODE_DATA 0x04
@@ -58,8 +65,9 @@ O2nGateSleeps g_o2n_gate_sleeps;
 #define STATE_INACCESSIBLE 0x10
 
 O2nGateConfig g_o2n_gate;
-O2nStopInfo g_o2n_stop;
-O2nGateStats g_o2n_gate_stats;
+/* Every SVC reads the first; threads count in the second. */
+O2nStopInfo g_o2n_stop __attribute__((aligned(64)));
+O2nGateStats g_o2n_gate_stats __attribute__((aligned(64)));
 uint32_t g_o2n_lock_spin_mode;
 bool g_o2n_lock_spin_on;
 uint64_t g_o2n_frame_tls;
@@ -151,44 +159,9 @@ static void flush_event(volatile uint32_t *p)
 static inline uint64_t tls_base(void);
 #endif
 
-#define O2N_GATE_SVC_SHARDS 4u
-
-typedef struct {
-    _Alignas(64) uint64_t calls;
-    uint64_t by_num[O2N_GATE_SVC_COUNT];
-} O2nSvcCountShard;
-
-static O2nSvcCountShard g_svc_counts[O2N_GATE_SVC_SHARDS];
-
-static inline void note_svc_call(uint64_t tls, uint32_t n)
-{
-    /* Fold the TLS slot within a page and the page number. Threads can
-       migrate or share a shard, so both increments are atomic. */
-    unsigned slot = ((tls >> 9) ^ (tls >> 12)) % O2N_GATE_SVC_SHARDS;
-    O2nSvcCountShard *shard = &g_svc_counts[slot];
-    __atomic_fetch_add(&shard->calls, 1, __ATOMIC_RELAXED);
-    if (n < O2N_GATE_SVC_COUNT) {
-        __atomic_fetch_add(&shard->by_num[n], 1, __ATOMIC_RELAXED);
-    }
-}
-
-static void reset_svc_counts(void)
-{
-    for (unsigned i = 0; i < O2N_GATE_SVC_SHARDS; i++) {
-        __atomic_store_n(&g_svc_counts[i].calls, 0, __ATOMIC_RELAXED);
-        for (unsigned n = 0; n < O2N_GATE_SVC_COUNT; n++) {
-            __atomic_store_n(&g_svc_counts[i].by_num[n], 0, __ATOMIC_RELAXED);
-        }
-    }
-}
-
 uint64_t o2n_gate_svc_calls_total(void)
 {
-    uint64_t total = 0;
-    for (unsigned i = 0; i < O2N_GATE_SVC_SHARDS; i++) {
-        total += __atomic_load_n(&g_svc_counts[i].calls, __ATOMIC_RELAXED);
-    }
-    return total;
+    return o2n_gate_svc_counts(NULL, 0, NULL);
 }
 
 uint64_t o2n_gate_svc_by_num_total(uint32_t n)
@@ -196,11 +169,10 @@ uint64_t o2n_gate_svc_by_num_total(uint32_t n)
     if (n >= O2N_GATE_SVC_COUNT) {
         return 0;
     }
-    uint64_t total = 0;
-    for (unsigned i = 0; i < O2N_GATE_SVC_SHARDS; i++) {
-        total += __atomic_load_n(&g_svc_counts[i].by_num[n], __ATOMIC_RELAXED);
-    }
-    return total;
+    uint8_t num = (uint8_t)n;
+    uint64_t count;
+    o2n_gate_svc_counts(&num, 1, &count);
+    return count;
 }
 
 /* A presenter can change between the read and the sleep. Never wait for
@@ -231,7 +203,7 @@ void o2n_gate_event_read(volatile uint32_t *p, uint32_t value, bool flush)
 static bool event_sleep(uint64_t *r)
 {
     uint64_t ns = r[0], owner = tls_base();
-    if (ns <= O2N_EVENT_SLEEP_STEP_NS || ns > O2N_EVENT_SLEEP_MAX_NS ||
+    if (!g_o2n_gate.gpu_event_wake || ns <= O2N_EVENT_SLEEP_STEP_NS || ns > O2N_EVENT_SLEEP_MAX_NS ||
         owner != __atomic_load_n(&g_o2n_frame_tls, __ATOMIC_RELAXED) ||
         __atomic_exchange_n(&g_event_read.busy, true, __ATOMIC_ACQUIRE)) {
         return false;
@@ -268,13 +240,20 @@ static uint32_t g_threads[O2N_GATE_MAX_THREADS];
 static uint8_t g_thread_unstarted[O2N_GATE_MAX_THREADS];
 static int32_t g_thread_own_prio[O2N_GATE_MAX_THREADS];
 static uint64_t g_thread_id[O2N_GATE_MAX_THREADS];
-static O2nGateCores g_thread_cores;
+static O2nCoreNums g_corenum;
 static uint32_t g_threads_full; /* a game thread the list could not hold */
+/* 1 + the core it folds onto, for a thread the game pins to a core from 3 on
+   (o2n/farcore.h); 0: any other. Written under g_far_lock. */
+static uint8_t g_far[O2N_GATE_MAX_THREADS];
+static void far_lock(void);
+static void far_unlock(void);
 
 static void note_thread(uint32_t handle, uint64_t tid, uint32_t core,
                         int32_t prio, bool unstarted)
 {
-    o2n_gate_core_add(&g_thread_cores, tid, core);
+    if (core >= 3 && core < 64) {
+        o2n_corenum_set(&g_corenum, tid, (int32_t)core);
+    }
     for (uint32_t i = 0; handle && i < O2N_GATE_MAX_THREADS; i++) {
         uint32_t z = 0;
         if (__atomic_compare_exchange_n(&g_threads[i], &z, handle, false, __ATOMIC_ACQ_REL,
@@ -324,6 +303,11 @@ static void forget_thread(uint32_t handle)
 {
     uint32_t i = thread_slot(handle);
     if (i < O2N_GATE_MAX_THREADS) {
+        if (__atomic_load_n(&g_far[i], __ATOMIC_RELAXED)) {
+            far_lock();
+            __atomic_store_n(&g_far[i], 0, __ATOMIC_RELAXED);
+            far_unlock();
+        }
         /* Clear metadata before a concurrent CreateThread can take the slot. */
         __atomic_store_n(&g_thread_unstarted[i], 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&g_thread_id[i], 0, __ATOMIC_RELEASE);
@@ -350,6 +334,19 @@ bool o2n_gate_thread_unstarted(uint32_t handle)
            __atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE) == handle;
 }
 
+static uint32_t thread_place(uint64_t id)
+{
+    for (uint32_t i = 0; id && i < O2N_GATE_MAX_THREADS; i++) {
+        if (__atomic_load_n(&g_thread_id[i], __ATOMIC_ACQUIRE) == id) {
+            return i;
+        }
+    }
+    return O2N_GATE_MAX_THREADS;
+}
+
+static int32_t far_prio(uint32_t at);
+static void far_apply(uint32_t at, uint32_t handle);
+
 static uint32_t priority_slot(Handle handle, uint64_t *tid)
 {
     u64 id = 0;
@@ -359,19 +356,13 @@ static uint32_t priority_slot(Handle handle, uint64_t *tid)
     if (tid) {
         *tid = id;
     }
-    for (uint32_t i = 0; id && i < O2N_GATE_MAX_THREADS; i++) {
-        if (__atomic_load_n(&g_thread_id[i], __ATOMIC_ACQUIRE) == id) {
-            return i;
-        }
-    }
-    return O2N_GATE_MAX_THREADS;
+    return thread_place(id);
 }
 
 int32_t o2n_gate_own_priority(uint64_t *tid)
 {
     uint32_t i = priority_slot(CUR_THREAD_HANDLE, tid);
-    return i < O2N_GATE_MAX_THREADS
-               ? __atomic_load_n(&g_thread_own_prio[i], __ATOMIC_ACQUIRE) : -1;
+    return i < O2N_GATE_MAX_THREADS ? far_prio(i) : -1;
 }
 
 static void set_thread_priority(uint64_t *r)
@@ -379,6 +370,10 @@ static void set_thread_priority(uint64_t *r)
     uint64_t tid;
     uint32_t i = priority_slot((Handle)r[0], &tid);
     int32_t next = (int32_t)r[1], old = -1;
+    bool far = i < O2N_GATE_MAX_THREADS && __atomic_load_n(&g_far[i], __ATOMIC_RELAXED);
+    if (far) {
+        far_lock();
+    }
     /* Publish before the SVC so a concurrent mailbox return sees the change. */
     if (i < O2N_GATE_MAX_THREADS) {
         old = __atomic_exchange_n(&g_thread_own_prio[i], next, __ATOMIC_ACQ_REL);
@@ -388,6 +383,12 @@ static void set_thread_priority(uint64_t *r)
         __atomic_load_n(&g_thread_id[i], __ATOMIC_ACQUIRE) == tid) {
         __atomic_compare_exchange_n(&g_thread_own_prio[i], &next, old, false,
                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+    if (far) {
+        if (g_far[i] && __atomic_load_n(&g_thread_id[i], __ATOMIC_ACQUIRE) == tid) {
+            far_apply(i, __atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE));
+        }
+        far_unlock();
     }
 }
 
@@ -565,13 +566,14 @@ uint32_t o2n_gate_threads(uint32_t *out, uint32_t max)
     return n;
 }
 
+static void inflight_reset(void);
+
 void o2n_gate_reset(void)
 {
     g_slow_peer = 0;
     o2n_memset(&g_o2n_gate, 0, sizeof(g_o2n_gate));
     o2n_memset(&g_o2n_stop, 0, sizeof(g_o2n_stop));
     o2n_memset(&g_o2n_gate_stats, 0, sizeof(g_o2n_gate_stats));
-    reset_svc_counts();
     o2n_memset(g_svc_logged, 0, sizeof(g_svc_logged));
     o2n_memset(g_unimpl_logged, 0, sizeof(g_unimpl_logged));
     o2n_memset(g_threads, 0, sizeof(g_threads));
@@ -580,7 +582,10 @@ void o2n_gate_reset(void)
     o2n_memset(g_thread_own_prio, 0xff, sizeof(g_thread_own_prio));
     o2n_memset(g_thread_unstarted, 0, sizeof(g_thread_unstarted));
     o2n_memset(&g_event_read, 0, sizeof(g_event_read));
-    o2n_memset(&g_thread_cores, 0, sizeof(g_thread_cores));
+    o2n_memset(g_far, 0, sizeof(g_far));
+    o2n_memset(&g_corenum, 0, sizeof(g_corenum));
+    g_threads_full = 0;
+    inflight_reset();
     __atomic_store_n(&g_stop_claimed, 0, __ATOMIC_RELEASE);
 }
 
@@ -590,6 +595,38 @@ static uint64_t phys_free(void);
 static void *audio_alloc(size_t bytes)
 {
     return o2n_gb_phys_fits(phys_free(), bytes) ? o2n_video_mem_alloc(bytes) : NULL;
+}
+
+static void lazy_args_index(void);
+
+/* The runtime's own use (its image, heap and set-up) before the game's
+   modules are loaded: UsedMemorySize and UsedNonSystemMemorySize then. With
+   lazy memory it is left out of the used and the total memory the game is
+   told (lazy_info), so the game sees what it uses itself, as on a Switch 2,
+   where there is no runtime. Total minus used, which games size their heaps
+   from, stays the same. A game that checks its used memory against a limit
+   at boot can stop otherwise. The idea and this code are WhiteCoreWebUI's,
+   from the switch1-4gb fork of Ounce2NX. Not reset with the gate. */
+static uint64_t g_own_used7, g_own_used22;
+
+void o2n_gate_note_own_use(void)
+{
+    if (!g_o2n_gate.memory_hide_runtime) {
+        return;
+    }
+    g_own_used7 = raw_info(7);
+    g_own_used22 = raw_info(22);
+    O2N_INFO("lazy memory: the runtime's own use before the game loads, %lu MiB (%lu MiB "
+             "non-system), is left out of the used and total memory the game is told",
+             (unsigned long)(g_own_used7 >> 20), (unsigned long)(g_own_used22 >> 20));
+}
+
+static uint64_t less_own(uint64_t v, uint64_t own)
+{
+    if (!g_o2n_gate.memory_hide_runtime) {
+        return v;
+    }
+    return v > own ? v - own : 0;
 }
 
 void o2n_gate_lazy_setup(uint64_t base, uint64_t b, uint64_t cap, uint64_t heap,
@@ -603,6 +640,7 @@ void o2n_gate_lazy_setup(uint64_t base, uint64_t b, uint64_t cap, uint64_t heap,
     g_o2n_gate.lazy_heap = heap;
     g_o2n_gate.lazy_used7 = raw_info(7) + HEAP_HEADROOM;
     g_o2n_gate.lazy_used22 = raw_info(22) + HEAP_HEADROOM;
+    lazy_args_index();
     __atomic_store_n(&g_o2n_gate.lazy, true, __ATOMIC_RELEASE);
 }
 
@@ -623,6 +661,11 @@ void o2n_gate_describe(uint64_t addr, char *out, unsigned outsz)
     }
     if (addr >= g_o2n_gate.cave_start && addr < g_o2n_gate.cave_end) {
         o2n_snprintf(out, outsz, "cave+0x%lx", (unsigned long)(addr - g_o2n_gate.cave_start));
+        return;
+    }
+    if (addr >= g_o2n_gate.player_start && addr < g_o2n_gate.player_end) {
+        o2n_snprintf(out, outsz, O2N_PATCH_FILE_NAME "+0x%lx",
+                     (unsigned long)(addr - g_o2n_gate.player_start));
         return;
     }
     for (uint32_t k = 0; k < g_o2n_gate.hidden_count; k++) {
@@ -943,6 +986,11 @@ static void fix_meminfo(MemoryInfo *mi, uint64_t addr)
     }
 }
 
+/* The kernel reads a core mask of 64 bits, but libnx declares this call with
+   32: a compiler may then leave anything in the register's upper half, which
+   names cores the process does not have, and the kernel refuses the call. */
+Result set_core_mask(Handle handle, s32 ideal, u64 mask) __asm__("svcSetThreadCoreMask");
+
 /* A Switch 1 application has cores 0-2 (APP_CORES). A Switch 2 game also
    names core 3 and up: those fold onto 0..2 (n % 3), which keeps a per-core
    worker pool spread evenly. A thread of the main thread's priority or
@@ -1007,11 +1055,190 @@ static int32_t fold_core(int32_t core, int32_t prio)
     return c;
 }
 
-/* Use the same lock-free logical core table for diagnostics and the
-   guest's GetCurrentProcessorNumber. ExitThread retires its slot. */
+/* Threads the game pins to its cores 3 and up (o2n/farcore.h). */
+uint32_t g_o2n_far_mode;
+static bool g_far_on;
+static uint32_t g_far_lock;
+
+static O2nFarPlace far_place(uint32_t at)
+{
+    return o2n_far_place(__atomic_load_n(&g_far_on, __ATOMIC_RELAXED),
+                         __atomic_load_n(&g_far[at], __ATOMIC_RELAXED) - 1,
+                         __atomic_load_n(&g_thread_own_prio[at], __ATOMIC_ACQUIRE),
+                         (uint32_t)own_cores(), g_o2n_gate.main_core, g_o2n_gate.main_prio);
+}
+
+/* The priority a listed thread is to run at. */
+static int32_t far_prio(uint32_t at)
+{
+    return __atomic_load_n(&g_far[at], __ATOMIC_RELAXED)
+               ? far_place(at).prio
+               : __atomic_load_n(&g_thread_own_prio[at], __ATOMIC_ACQUIRE);
+}
+
+/* Taken for a pin, a priority or a switch of all of them, which are rare. A
+   short sleep, not a yield: a yielding thread can lose its core for good. */
+static void far_lock(void)
+{
+    while (__atomic_exchange_n(&g_far_lock, 1, __ATOMIC_ACQUIRE)) {
+        svcSleepThread(YIELD_SLEEP_NS);
+    }
+}
+
+static void far_unlock(void)
+{
+    __atomic_store_n(&g_far_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* Under the lock: a listed thread's cores and priority as they are to be. */
+static void far_apply(uint32_t at, uint32_t handle)
+{
+    const O2nFarPlace p = far_place(at);
+    /* Its ideal core stays (-3): a later call of the game's can name it. One
+       without an ideal core, or with one it is to keep off, has none (-1). */
+    Result rc = set_core_mask(handle, -3, p.mask);
+    if (R_FAILED(rc)) {
+        rc = set_core_mask(handle, -1, p.mask);
+    }
+    if (R_SUCCEEDED(rc) && p.prio >= 0) {
+        rc = svcSetThreadPriority(handle, (u32)p.prio);
+    }
+    static bool told;
+    if (R_FAILED(rc) && !__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) {
+        O2N_ERR("far_cores: thread %lu keeps its cores or its priority (cores 0x%x, priority %d "
+                "refused: 0x%x)",
+                (unsigned long)g_thread_id[at], p.mask, (int)p.prio, rc);
+    }
+}
+
+/* The game has just pinned a thread to one core of the Switch 2's, or given
+   it several (core -1). The kernel has the folded one by then. */
+static void far_set(uint32_t handle, int32_t core)
+{
+    u64 tid = 0;
+    if (g_o2n_far_mode == O2N_FAR_CORES_PINNED || R_FAILED(svcGetThreadId(&tid, handle))) {
+        return;
+    }
+    const uint32_t at = thread_place(tid);
+    if (at == O2N_GATE_MAX_THREADS) {
+        return;
+    }
+    far_lock();
+    const int32_t prio = __atomic_load_n(&g_thread_own_prio[at], __ATOMIC_ACQUIRE);
+    if (core >= 3) {
+        __atomic_store_n(&g_far[at], (uint8_t)(1 + fold_core(core, prio)), __ATOMIC_RELAXED);
+        far_apply(at, handle);
+    } else if (g_far[at]) {
+        const bool lower = far_prio(at) != prio;
+        __atomic_store_n(&g_far[at], 0, __ATOMIC_RELAXED);
+        if (lower) {
+            svcSetThreadPriority(handle, (u32)prio);
+        }
+    }
+    far_unlock();
+}
+
+/* The priority the game gave a thread, for the choice of its cores: one that
+   runs a step lower (o2n_far_place) says so to the kernel. */
+static int32_t given_prio(uint32_t handle)
+{
+    int32_t prio = -1;
+    u64 tid = 0;
+    if (g_o2n_far_mode != O2N_FAR_CORES_PINNED && R_SUCCEEDED(svcGetThreadId(&tid, handle))) {
+        const uint32_t at = thread_place(tid);
+        if (at < O2N_GATE_MAX_THREADS && __atomic_load_n(&g_far[at], __ATOMIC_RELAXED)) {
+            return __atomic_load_n(&g_thread_own_prio[at], __ATOMIC_ACQUIRE);
+        }
+    }
+    svcGetThreadPriority(&prio, handle);
+    return prio;
+}
+
+/* What the game reads back of such a thread: the priority it gave it, and the
+   core it folds onto alone, as with far_cores = pinned. */
+static void far_answer(uint32_t nr, uint32_t handle, uint64_t *r)
+{
+    u64 tid = 0;
+    const uint32_t at = R_SUCCEEDED(svcGetThreadId(&tid, handle)) ? thread_place(tid)
+                                                                  : O2N_GATE_MAX_THREADS;
+    const uint8_t far = at < O2N_GATE_MAX_THREADS
+                            ? __atomic_load_n(&g_far[at], __ATOMIC_RELAXED)
+                            : 0;
+    if (!far) {
+        return;
+    }
+    if (nr == 0x0E) {
+        r[2] = 1ULL << (far - 1);
+    } else if ((int32_t)r[1] == far_prio(at)) {
+        r[1] = (uint32_t)__atomic_load_n(&g_thread_own_prio[at], __ATOMIC_ACQUIRE);
+    }
+}
+
+void o2n_gate_far_cores(uint32_t mode)
+{
+    g_o2n_far_mode = mode;
+    __atomic_store_n(&g_far_on, mode == O2N_FAR_CORES_FREE, __ATOMIC_RELAXED);
+}
+
+void o2n_gate_far_flip(void)
+{
+    far_lock();
+    __atomic_store_n(&g_far_on, !g_far_on, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+        const uint32_t h = __atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE);
+        if (h && g_far[i] && __atomic_load_n(&g_thread_id[i], __ATOMIC_ACQUIRE)) {
+            far_apply(i, h);
+        }
+    }
+    far_unlock();
+}
+
+bool o2n_gate_far_count(uint32_t *threads)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+        n += __atomic_load_n(&g_far[i], __ATOMIC_RELAXED) != 0;
+    }
+    *threads = n;
+    return __atomic_load_n(&g_far_on, __ATOMIC_RELAXED);
+}
+
+/* The core numbers the game asked for (o2n/corenum.h): what
+   GetCurrentProcessorNumber answers a thread pinned to one of the Switch 2's
+   cores 3 and up. */
+_Static_assert(O2N_CORENUM_SLOTS == O2N_GATE_MAX_THREADS, "a slot for each listed thread");
+
+static void vcore_set(uint32_t handle, uint64_t mask)
+{
+    u64 tid = 0;
+    if (R_SUCCEEDED(svcGetThreadId(&tid, (Handle)handle))) {
+        const bool one = mask && !(mask & (mask - 1));
+        o2n_corenum_set(&g_corenum, tid, one ? __builtin_ctzll(mask) : -1);
+    }
+}
+
 int32_t o2n_gate_vcore_of(uint64_t tid)
 {
-    return (int32_t)o2n_gate_core_get(&g_thread_cores, tid, UINT32_MAX);
+    return o2n_corenum_of(&g_corenum, tid);
+}
+
+void o2n_gate_corenum_status(bool final)
+{
+    static uint64_t last_given; /* supervisor only, as last_now */
+    static uint32_t last_now;
+    const O2nCoreNums *t = &g_corenum;
+    const uint64_t given = __atomic_load_n(&t->given, __ATOMIC_RELAXED);
+    const uint32_t now = __atomic_load_n(&t->now, __ATOMIC_RELAXED);
+    if (given == 0 || (!final && given == last_given && now == last_now)) {
+        return;
+    }
+    last_given = given;
+    last_now = now;
+    O2N_INFO("core numbers: %u of %u places in use, at most %u at once, %lu given so far; %u "
+             "pins found none",
+             now, O2N_CORENUM_MAX,
+             __atomic_load_n(&t->most, __ATOMIC_RELAXED), (unsigned long)given,
+             __atomic_load_n(&t->left_out, __ATOMIC_RELAXED));
 }
 
 static const char *g_own_names[O2N_GATE_OWN_MAX];
@@ -1041,10 +1268,36 @@ uint32_t o2n_gate_own_threads(const char **names, uint32_t *handles, uint32_t ma
     return n;
 }
 
+static int32_t vcore_get(void)
+{
+    if (!__atomic_load_n(&g_corenum.top, __ATOMIC_RELAXED)) {
+        return -1;
+    }
+    const uint64_t tls = tls_base();
+    uint64_t tid;
+    if (!o2n_corenum_id(&g_corenum, tls, &tid)) {
+        if (R_FAILED(svcGetThreadId(&tid, CUR_THREAD_HANDLE))) {
+            return -1;
+        }
+        o2n_corenum_keep_id(&g_corenum, tls, tid);
+    }
+    return o2n_corenum_of(&g_corenum, tid);
+}
+
+/* The calling thread ends: its core number's place is free again. */
+static void vcore_end(void)
+{
+    u64 tid = 0;
+    svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+    o2n_corenum_end(&g_corenum, tid, tls_base(), thread_place(tid));
+}
+
 static void copy_name(char *dst, size_t dstsz, uint64_t src, size_t max)
 {
     dst[0] = 0;
-    o2n_gate_commit(src, max); /* in the lazy heap: brought in first */
+    if (!g_o2n_gate.lazy) {
+        o2n_gate_commit(src, max); /* lazy SVC arguments are restored before dispatch */
+    }
     if (!o2n_gate_readable(src, 1)) {
         return;
     }
@@ -1120,10 +1373,10 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
         v = g->lazy_cap;
         break;
     case 6: /* TotalMemorySize */
-        v = g->lazy_used7 + g->lazy_heap;
+        v = less_own(g->lazy_used7 + g->lazy_heap, g_own_used7);
         break;
     case 21: /* TotalNonSystemMemorySize */
-        v = g->lazy_used22 + g->lazy_heap;
+        v = less_own(g->lazy_used22 + g->lazy_heap, g_own_used22);
         break;
     case 7:    /* UsedMemorySize */
     case 22: { /* UsedNonSystemMemorySize */
@@ -1137,6 +1390,8 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
         v = o2n_budget_query(&p->budget, id, total, v,
                              __atomic_load_n(&p->mapped, __ATOMIC_RELAXED),
                              g->memory_budget, g->memory_budget_shadow);
+        /* As for the totals above: the free memory told stays the same. */
+        v = less_own(v, id == 7 ? g_own_used7 : g_own_used22);
         break;
     }
     default:
@@ -1257,38 +1512,36 @@ typedef struct {
     int8_t addr;
     int8_t size;
     uint16_t unit;
+    bool attr;
 } LazyArg;
 
-static const LazyArg k_lazy_args[] = {
-    {0x02, 0, 1, 1},      /* SetMemoryPermission(addr, size, perm) */
-    {0x03, 0, 1, 1},      /* SetMemoryAttribute(addr, size, mask, attr) */
-    {0x04, 1, 2, 1},      /* MapMemory(dst, src, size): the source */
-    /* UnmapMemory's source is still pinned by the alias it is undoing. */
-    {0x06, 0, -1, 0x28},  /* QueryMemory(info out, -, addr) */
-    {0x15, 1, 2, 1},      /* CreateTransferMemory(-, addr, size, perm) */
-    {0x18, 1, 2, 4},      /* WaitSynchronization(-, handles, count, timeout) */
-    {0x1A, 1, -1, 4},     /* ArbitrateLock(owner, addr, tag) */
-    {0x1B, 0, -1, 4},     /* ArbitrateUnlock(addr) */
-    {0x1C, 0, -1, 4},     /* WaitProcessWideKeyAtomic(addr, key, tag, timeout) */
-    {0x1C, 1, -1, 4},
-    {0x1D, 0, -1, 4},     /* SignalProcessWideKey(key, count) */
-    {0x1F, 1, -1, 12},    /* ConnectToNamedPort(-, name) */
-    {0x26, 1, 2, 1},      /* Break(reason, buffer, size) */
-    {0x27, 0, 1, 1},      /* OutputDebugString */
-    {0x2B, 0, 1, 1},      /* FlushDataCache(addr, size) */
-    {0x33, 0, -1, 0x320}, /* GetThreadContext3(out, thread) */
-    {0x34, 0, -1, 4},     /* WaitForAddress(addr, type, value, timeout) */
-    {0x35, 0, -1, 4},     /* SignalToAddress(addr, type, value, count) */
-    {0x43, 1, 2, 4},      /* ReplyAndReceive(-, handles, count, target, timeout) */
-    {0x44, 1, 2, 1},      /* ReplyAndReceiveWithUserBuffer(-, buf, size, handles, count, ...) */
-    {0x44, 3, 4, 4},
-    {0x4B, 1, 2, 1},      /* CreateCodeMemory(-, addr, size) */
-    {0x5D, 1, 2, 1},      /* Flush/Store/InvalidateProcessDataCache(process, addr, size) */
-    {0x5E, 1, 2, 1},
-    {0x5F, 1, 2, 1},
-    {0x65, 1, 2, 8},      /* GetProcessList(-, ids, max) */
-    {0x66, 1, 2, 8},      /* GetThreadList(-, ids, max, debug) */
-    {0x76, 0, -1, 0x28}, /* QueryProcessMemory(info out, -, process, addr) */
+static const LazyArg k_lazy_args[] = { /* one SVC's rows together (lazy_args) */
+    {0x02, 0, 1, 1, 1},      /* SetMemoryPermission(addr, size, perm) */
+    {0x03, 0, 1, 1, 1},      /* SetMemoryAttribute(addr, size, mask, attr) */
+    {0x04, 1, 2, 1, 1},      /* MapMemory(dst, src, size): the source */
+    {0x06, 0, -1, 0x28, 0},  /* QueryMemory(info out, -, addr) */
+    {0x15, 1, 2, 1, 1},      /* CreateTransferMemory(-, addr, size, perm) */
+    {0x18, 1, 2, 4, 0},      /* WaitSynchronization(-, handles, count, timeout) */
+    {0x1A, 1, -1, 4, 0},     /* ArbitrateLock(owner, addr, tag) */
+    {0x1B, 0, -1, 4, 0},     /* ArbitrateUnlock(addr) */
+    {0x1C, 0, -1, 4, 0},     /* WaitProcessWideKeyAtomic(addr, key, tag, timeout) */
+    {0x1C, 1, -1, 4, 0},
+    {0x1D, 0, -1, 4, 0},     /* SignalProcessWideKey(key, count) */
+    {0x1F, 1, -1, 12, 0},    /* ConnectToNamedPort(-, name) */
+    {0x2B, 0, 1, 1, 0},      /* FlushDataCache(addr, size) */
+    {0x33, 0, -1, 0x320, 0}, /* GetThreadContext3(out, thread) */
+    {0x34, 0, -1, 4, 0},     /* WaitForAddress(addr, type, value, timeout) */
+    {0x35, 0, -1, 4, 0},     /* SignalToAddress(addr, type, value, count) */
+    {0x43, 1, 2, 4, 0},      /* ReplyAndReceive(-, handles, count, target, timeout) */
+    {0x44, 1, 2, 1, 1},      /* ReplyAndReceiveWithUserBuffer(-, buf, size, handles, count, ...) */
+    {0x44, 3, 4, 4, 0},
+    {0x4B, 1, 2, 1, 1},      /* CreateCodeMemory(-, addr, size) */
+    {0x5D, 1, 2, 1, 0},      /* Flush/Store/InvalidateProcessDataCache(process, addr, size) */
+    {0x5E, 1, 2, 1, 0},
+    {0x5F, 1, 2, 1, 0},
+    {0x65, 1, 2, 8, 0},      /* GetProcessList(-, ids, max) */
+    {0x66, 1, 2, 8, 0},      /* GetThreadList(-, ids, max, debug) */
+    {0x76, 0, -1, 0x28, 0},  /* QueryProcessMemory(info out, -, process, addr) */
 };
 
 static uint32_t g_lazy_fail_logged, g_lazy_missed_logged[0x80];
@@ -1634,17 +1887,27 @@ static void kept_ahead(uint64_t addr, uint64_t size)
     }
 }
 
+/* Each SVC's first row in k_lazy_args, plus one; 0: none. */
+static uint8_t g_lazy_row[0x80];
+
+static void lazy_args_index(void)
+{
+    for (size_t k = O2N_ARRAY_SIZE(k_lazy_args); k-- > 0;) {
+        g_lazy_row[k_lazy_args[k].svc] = (uint8_t)(k + 1);
+    }
+}
+
 static uint32_t lazy_args(uint32_t n, const uint64_t *r)
 {
-    for (size_t k = 0; k < O2N_ARRAY_SIZE(k_lazy_args); k++) {
+    size_t k = n < sizeof(g_lazy_row) ? g_lazy_row[n] : 0;
+    if (!k--) {
+        return 0;
+    }
+    for (; k < O2N_ARRAY_SIZE(k_lazy_args) && k_lazy_args[k].svc == n; k++) {
         const LazyArg *a = &k_lazy_args[k];
-        if (a->svc != n) {
-            continue;
-        }
         uint64_t count = a->size >= 0 ? r[a->size] : 1;
         if (count <= UINT64_MAX / a->unit) {
-            if (n == 0x02 || n == 0x03 || n == 0x04 || n == 0x15 || n == 0x4B ||
-                (n == 0x44 && a->addr == 1)) {
+            if (a->attr) {
                 kept_ahead(r[a->addr], count * a->unit);
             }
             bool pin = svc_needs_pin(n);
@@ -1749,16 +2012,38 @@ static uint32_t lazy_ipc(uint32_t handle, uint32_t svc, const void *msg, size_t 
    threads and leaves out the memory these name: what the kernel may still
    read or write for a thread blocked in an SVC (IPC buffers, the mutex word
    of a condition variable wait), and what the gate mapped for an SVC the
-   thread has not entered yet. */
+   thread has not entered yet. RAM compression (src/runtime/zram.c) looks at
+   them while the threads run.
+   A thread keeps its slot from its first SVC to its ExitThread, so only the
+   first one searches for a slot and writes to memory other threads write.
+   The counts of its SVCs are in its slot for the same reason: a game makes
+   thousands a frame on every core. */
+#define INFLIGHT_MSG 0x100u
+#define INFLIGHT_NUMS 0x80u
+
 typedef struct {
     uint64_t owner; /* the thread's TLS address; 0: free */
-    uint32_t ready; /* svc and r are written */
+    uint32_t ipc_active;
+    uint32_t ready; /* the thread is in the gate: svc, r and msg are written */
     uint32_t svc;
     uint64_t r[8];
-    uint32_t ipc_active; /* preparation finished and the kernel may be using the message */
-} Inflight;
+    /* SVCs made with this slot, all and by number (count): written by its
+       owner only, kept for the next owner. */
+    uint64_t calls;
+    uint32_t count[INFLIGHT_NUMS];
+    uint32_t listed; /* in g_inflight_list */
+    /* SendSyncRequest: the message as the game sent it. A request the runtime
+       answers itself may send its own requests from the same TLS meanwhile
+       (a RomFS file opened at its first read, then read into the game's
+       buffer), and the TLS then no longer names the game's buffers. */
+    uint8_t msg[INFLIGHT_MSG] __attribute__((aligned(16)));
+} __attribute__((aligned(64))) Inflight;
 
 static Inflight g_inflight[O2N_GATE_MAX_THREADS];
+/* The slots any thread has had so far (index + 1; 0: being added), for the
+   counts: most are never used. */
+static uint8_t g_inflight_list[O2N_GATE_MAX_THREADS];
+static uint32_t g_inflight_listed;
 static uint32_t g_inflight_unknown; /* threads in the gate without a slot */
 static uint32_t g_inflight_why;     /* O2N_GATE_REFUSED_*: the last false return */
 
@@ -1793,25 +2078,79 @@ void o2n_gate_wait_snapshot(char *out, size_t size)
     }
 }
 
-static Inflight *inflight_claim(uint32_t n, const uint64_t *r)
+static uint32_t inflight_first(uint64_t tls)
 {
-    uint64_t tls = (uint64_t)(uintptr_t)armGetTls();
-    uint32_t start = (uint32_t)(tls >> 9) % O2N_GATE_MAX_THREADS;
+    return (uint32_t)(tls >> 9) % O2N_GATE_MAX_THREADS;
+}
+
+/* The slot of the thread with that TLS address, which may lie behind one that
+   was freed since, else a free one, taken for it; NULL without any. */
+static __attribute__((noinline)) Inflight *inflight_slot(uint64_t tls)
+{
+    const uint32_t start = inflight_first(tls);
+    for (uint32_t k = 0; k < O2N_GATE_MAX_THREADS; k++) {
+        Inflight *e = &g_inflight[(start + k) % O2N_GATE_MAX_THREADS];
+        if (__atomic_load_n(&e->owner, __ATOMIC_RELAXED) == tls) {
+            return e;
+        }
+    }
     for (uint32_t k = 0; k < O2N_GATE_MAX_THREADS; k++) {
         Inflight *e = &g_inflight[(start + k) % O2N_GATE_MAX_THREADS];
         uint64_t zero = 0;
         if (__atomic_load_n(&e->owner, __ATOMIC_RELAXED) == 0 &&
             __atomic_compare_exchange_n(&e->owner, &zero, tls, false, __ATOMIC_ACQ_REL,
                                         __ATOMIC_RELAXED)) {
-            e->svc = n;
-            o2n_memcpy(e->r, r, sizeof(e->r));
-            __atomic_store_n(&e->ipc_active, 0, __ATOMIC_RELAXED);
-            __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
+            if (!e->listed) {
+                e->listed = 1;
+                uint32_t at = __atomic_fetch_add(&g_inflight_listed, 1, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_inflight_list[at], (uint8_t)(e - g_inflight + 1),
+                                 __ATOMIC_RELAXED);
+            }
             return e;
         }
     }
-    __atomic_fetch_add(&g_inflight_unknown, 1, __ATOMIC_ACQ_REL);
     return NULL;
+}
+
+static void inflight_reset(void)
+{
+    o2n_memset(g_inflight, 0, sizeof(g_inflight));
+    o2n_memset(g_inflight_list, 0, sizeof(g_inflight_list));
+    g_inflight_listed = 0;
+}
+
+/* Before the thread ends: the next thread with its TLS address is another. */
+static void inflight_forget(uint64_t tls)
+{
+    for (uint32_t k = 0; k < O2N_GATE_MAX_THREADS; k++) {
+        if (__atomic_load_n(&g_inflight[k].owner, __ATOMIC_RELAXED) == tls) {
+            __atomic_store_n(&g_inflight[k].owner, 0, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static Inflight *inflight_claim(uint32_t n, const uint64_t *r)
+{
+    const uint64_t tls = (uint64_t)(uintptr_t)armGetTls();
+    Inflight *e = &g_inflight[inflight_first(tls)];
+    if (__atomic_load_n(&e->owner, __ATOMIC_RELAXED) != tls) {
+        e = inflight_slot(tls);
+    }
+    /* In use: an SVC made inside another one, whose arguments must stay. */
+    if (!e || e->ready) {
+        __atomic_fetch_add(&g_inflight_unknown, 1, __ATOMIC_ACQ_REL);
+        return NULL;
+    }
+    __atomic_store_n(&e->ipc_active, 0, __ATOMIC_RELAXED);
+    e->svc = n;
+    o2n_memcpy(e->r, r, sizeof(e->r));
+    if (n == 0x21) {
+        o2n_memcpy(e->msg, (const void *)(uintptr_t)tls, sizeof(e->msg));
+    }
+    /* Before the reads of what is mapped (RAM compression marks a chunk it
+       takes, then looks here), so not a relaxed store. */
+    __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
+    return e;
 }
 
 static void inflight_release(Inflight *e)
@@ -1821,7 +2160,53 @@ static void inflight_release(Inflight *e)
         return;
     }
     __atomic_store_n(&e->ready, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->owner, 0, __ATOMIC_RELEASE);
+}
+
+/* Counts SVC n: in the thread's slot, else (no slot, a number the Switch 1
+   does not have) in the counters all threads share. */
+static void svc_count(Inflight *e, uint32_t n)
+{
+    if (e && n < INFLIGHT_NUMS) {
+        __atomic_store_n(&e->calls, e->calls + 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->count[n], e->count[n] + 1, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_fetch_add(&g_o2n_gate_stats.svc_calls, 1, __ATOMIC_RELAXED);
+    if (n < 0x100) {
+        __atomic_fetch_add(&g_o2n_gate_stats.svc_by_num[n], 1, __ATOMIC_RELAXED);
+    }
+}
+
+uint64_t o2n_gate_svc_counts(const uint8_t *nums, uint32_t k, uint64_t *out)
+{
+    uint64_t all = __atomic_load_n(&g_o2n_gate_stats.svc_calls, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < k; i++) {
+        out[i] = __atomic_load_n(&g_o2n_gate_stats.svc_by_num[nums[i]], __ATOMIC_RELAXED);
+    }
+    uint32_t top = __atomic_load_n(&g_inflight_listed, __ATOMIC_RELAXED);
+    for (uint32_t l = 0; l < top && l < O2N_GATE_MAX_THREADS; l++) {
+        uint32_t at = __atomic_load_n(&g_inflight_list[l], __ATOMIC_RELAXED);
+        if (!at) {
+            continue;
+        }
+        const Inflight *e = &g_inflight[at - 1];
+        all += __atomic_load_n(&e->calls, __ATOMIC_RELAXED);
+        for (uint32_t i = 0; i < k; i++) {
+            if (nums[i] < INFLIGHT_NUMS) {
+                out[i] += __atomic_load_n(&e->count[nums[i]], __ATOMIC_RELAXED);
+            }
+        }
+    }
+    return all;
+}
+
+uint64_t o2n_gate_svc_all(uint64_t by[0x100])
+{
+    uint8_t nums[0x100];
+    for (uint32_t n = 0; n < 0x100; n++) {
+        nums[n] = (uint8_t)n;
+    }
+    return o2n_gate_svc_counts(nums, 0x100, by);
 }
 
 typedef struct {
@@ -1864,7 +2249,7 @@ void o2n_gate_inflight_slots(uint32_t *taken, uint32_t *without)
 {
     uint32_t n = 0;
     for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
-        n += __atomic_load_n(&g_inflight[i].owner, __ATOMIC_RELAXED) != 0;
+        n += __atomic_load_n(&g_inflight[i].ready, __ATOMIC_RELAXED) != 0;
     }
     *taken = n;
     *without = __atomic_load_n(&g_inflight_unknown, __ATOMIC_RELAXED);
@@ -1874,7 +2259,10 @@ void o2n_gate_inflight_slots(uint32_t *taken, uint32_t *without)
    be read (a user buffer the kernel holds during the request). */
 static bool inflight_ipc(InflightWalk *w, const Inflight *e, uint64_t msg, uint64_t cap)
 {
-    if (!cap || cap > 0x10000 || !o2n_gate_readable(msg, cap)) {
+    if (e->svc == 0x21) {
+        msg = (uint64_t)(uintptr_t)e->msg;
+    }
+    if (!cap || cap > 0x10000 || (e->svc != 0x21 && !o2n_gate_readable(msg, cap))) {
         /* Before the gate backs the buffer, no IPC can be using its
            descriptors. The reclaim still excludes the buffer itself. */
         return !__atomic_load_n(&e->ipc_active, __ATOMIC_ACQUIRE);
@@ -2859,7 +3247,7 @@ static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, 
     c.send_ctx = &svc;
     o2n_ipc_translate(&c, msg, cap);
     uint32_t closes[O2N_IPC_MAX_HANDLES];
-    uint32_t n_close = 0;
+    uint32_t n_close = 0, temp_rc = 0;
     if (o2n_ipc_local(&c, msg, cap, closes, &n_close)) {
         for (uint32_t k = 0; k < n_close; k++) {
             if (!svcCloseHandle(closes[k])) {
@@ -2867,6 +3255,8 @@ static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, 
             }
         }
         r[0] = c.local_kernel_rc;
+    } else if (c.fs && o2n_ipc_temporary_storage(&c, msg, cap, &temp_rc)) {
+        r[0] = temp_rc;
     } else if (c.fs) {
         /* The game's clones share one fsp-srv session (ipc.c, fs_clone):
            count the requests that queue behind another one. */
@@ -2929,16 +3319,34 @@ static void frame_svc_time(O2nFrameWaits *w, uint32_t n, uint64_t ticks, uint64_
     __atomic_store_n(&w->longest, ticks, __ATOMIC_RELEASE);
 }
 
+/* A game yield (r[0] is 0, -1 or -2) with yield_sleep = spinning
+   (o2n/yield.h). */
+static void yield_spinning(uint64_t *r)
+{
+    const O2nYieldTimes t = {armNsToTicks(O2N_YIELD_WORK_NS), armNsToTicks(O2N_YIELD_AWAKE_NS),
+                             armNsToTicks(O2N_YIELD_STALE_NS)};
+    const uint64_t now = armGetSystemTick();
+    O2nYielder *y = o2n_yield_place(g_yielders, &t, tls_base(), now);
+    const bool sleeps = o2n_yield_sleeps(y, &t, now);
+    if (sleeps) {
+        r[0] = YIELD_SLEEP_NS;
+        __atomic_fetch_add(&g_o2n_gate_sleeps.slept, 1, __ATOMIC_RELAXED);
+    }
+    o2n_svc_invoke(r, 0x0B);
+    o2n_yield_done(y, armGetSystemTick(), sleeps);
+}
+
 void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
 {
     uint32_t n = (uint32_t)f->num & 0xFFFF;
     uint64_t in[8];
     o2n_memcpy(in, f->x, sizeof(in));
     /* ExitThread and ReturnFromException do not return, so their slot would
-       stay taken; they name no memory. With every slot taken, each SVC
+       stay in use; they name no memory. With every slot taken, each SVC
        counts as one without a slot and every reclaim pass is refused. */
     const bool track = g_o2n_gate.lazy && n != 0x0A && n != 0x28;
     Inflight *e = track ? inflight_claim(n, in) : NULL;
+    svc_count(e, n);
     const uint64_t me = tls_base();
     O2nFrameWaits *const tw = me == __atomic_load_n(&g_o2n_frame_tls, __ATOMIC_RELAXED)
                                   ? &g_o2n_frame_waits
@@ -2960,7 +3368,6 @@ void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
         __atomic_store_n(&w->result, 0, __ATOMIC_RELAXED);
         __atomic_add_fetch(&w->sequence, 1, __ATOMIC_RELEASE);
     }
-    note_svc_call(me, n);
     dispatch(f, game_fp, in, e);
     if (n == 0x04 && (uint32_t)f->x[0] && g_o2n_lent && in[2] &&
         o2n_heap_inside(in[1], in[2])) {
@@ -3203,6 +3610,9 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         if (r[0] == 0) {
             svcGetThreadId(&tid, (Handle)r[1]);
             note_thread((uint32_t)r[1], tid, (uint32_t)core, prio, true);
+            if (core >= 3) {
+                far_set((uint32_t)r[1], core);
+            }
             /* -2: the process's default core, which the kernel makes the
                thread's only core. The game's main thread is pinned there
                too, and the kernel never switches between threads of one
@@ -3212,7 +3622,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
                idle. It still starts on the default core, and a mask the
                game sets later replaces this one. */
             if (core == -2) {
-                how = R_SUCCEEDED(svcSetThreadCoreMask((Handle)r[1], -3, O2N_APP_CORES))
+                how = R_SUCCEEDED(set_core_mask((Handle)r[1], -3, APP_CORES))
                           ? " (any core)"
                           : " (any core refused)";
             } else if (sent != core) {
@@ -3231,9 +3641,8 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         start_thread(r);
         break;
     case 0x0A: { /* ExitThread does not return. */
-        u64 tid = 0;
-        svcGetThreadId(&tid, CUR_THREAD_HANDLE);
-        o2n_gate_core_update(&g_thread_cores, tid, 0, false, true);
+        vcore_end();
+        inflight_forget(tls_base());
         __atomic_store_n(&g_unlock_tls[(tls_base() >> 9) % O2N_GATE_MAX_THREADS], 0,
                          __ATOMIC_RELEASE);
         o2n_svc_invoke(r, 0x0A);
@@ -3247,6 +3656,11 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
            lower-priority lock holder on its core for good. A short sleep
            lets every thread on the core run. */
         if ((int64_t)r[0] <= 0) {
+            __atomic_fetch_add(&g_o2n_gate_sleeps.yields, 1, __ATOMIC_RELAXED);
+            if (__atomic_load_n(&g_o2n_yield_spinning, __ATOMIC_RELAXED)) {
+                yield_spinning(r);
+                break;
+            }
             if (__atomic_exchange_n(&g_yield_told, true, __ATOMIC_RELAXED) == false) {
                 O2N_INFO("game yields (svcSleepThread %ld) become %u us sleeps, so a spinning "
                          "thread cannot starve lower-priority threads on its core",
@@ -3254,13 +3668,20 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
             }
             r[0] = YIELD_SLEEP_NS;
             note = "(yield made a short sleep)";
-            __atomic_fetch_add(&g_o2n_gate_sleeps.yields, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_o2n_gate_sleeps.slept, 1, __ATOMIC_RELAXED);
         } else {
             __atomic_fetch_add(&g_o2n_gate_sleeps.sleeps, 1, __ATOMIC_RELAXED);
             __atomic_fetch_add(&g_o2n_gate_sleeps.sleep_ns, r[0], __ATOMIC_RELAXED);
         }
         if (!event_sleep(r)) {
             o2n_svc_invoke(r, 0x0B);
+        }
+        break;
+    case 0x0C: /* GetThreadPriority */
+    case 0x0E: /* GetThreadCoreMask */
+        o2n_svc_invoke(r, n);
+        if (g_o2n_far_mode != O2N_FAR_CORES_PINNED && (uint32_t)r[0] == 0) {
+            far_answer(n, (uint32_t)in[n == 0x0C ? 1 : 2], r);
         }
         break;
     case 0x0D: /* SetThreadPriority */
@@ -3277,8 +3698,8 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
             if (R_FAILED(svcGetThreadCoreMask(&current_core, &current_mask, (Handle)in[0]))) {
                 current_mask = 0;
             }
-        } else if (fold && R_FAILED(svcGetThreadPriority(&prio, (Handle)in[0]))) {
-            prio = -1;
+        } else if (fold) {
+            prio = given_prio((uint32_t)in[0]);
         }
         if (fold) {
             affinity.core = fold_core(affinity.core, prio);
@@ -3311,7 +3732,11 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
             svcGetThreadId(&tid, (Handle)in[0]);
             o2n_svc_invoke(r, 0x0F);
             if ((uint32_t)r[0] == 0) {
-                o2n_gate_core_update(&g_thread_cores, tid, in[2], current, false);
+                if (!current) {
+                    vcore_set((uint32_t)in[0], in[2]);
+                    far_set((uint32_t)in[0],
+                            in[2] && !(in[2] & (in[2] - 1)) ? __builtin_ctzll(in[2]) : -1);
+                }
             }
             O2N_INFO("game thread %lu: core mask 0x%lx, ideal core %d -> mask 0x%lx, ideal %d: "
                      "0x%x",
@@ -3322,10 +3747,9 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
     }
     case 0x10: { /* GetCurrentProcessorNumber */
         o2n_svc_invoke(r, 0x10);
-        u64 tid = 0;
-        svcGetThreadId(&tid, CUR_THREAD_HANDLE);
         uint32_t physical = (uint32_t)r[0];
-        r[0] = o2n_gate_core_get(&g_thread_cores, tid, physical);
+        int32_t logical = vcore_get();
+        r[0] = logical < 0 ? physical : (uint32_t)logical;
         if (r[0] != physical) {
             note = "(guest core)";
         }
@@ -3372,7 +3796,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
                 __atomic_store_n(&g_threads_full, 1, __ATOMIC_RELEASE);
             }
             o2n_ipc_forget(handle);
-            o2n_gate_core_update(&g_thread_cores, tid, 0, false, true);
+            o2n_corenum_set(&g_corenum, tid, -1);
             forget_thread(handle);
         }
         break;

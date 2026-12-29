@@ -163,6 +163,18 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
 #define O2N_IPC_CLIP_READ_MIN (16u << 20)
 bool o2n_ipc_clip_file_read(uint32_t handle, void *msg, size_t cap, O2nIpcSendFn send,
                             void *send_ctx);
+/* The game's temporary storage (nn::fs::MountTemporaryStorage). The console
+   makes it for a title whose control data gives a size; an Ounce2NX title's
+   gives none, as the dump does not have the game's. So when the game opens
+   its temporary storage (fsp-srv 51 or 53) and the console has none, the
+   runtime makes it on the game's session and sends the request again. The
+   console empties temporary storage at each start.
+   program: the title's ID; bytes: the size, 0 for the default. */
+void o2n_ipc_set_temporary_storage(uint64_t program, uint64_t bytes);
+/* Instead of the send, after o2n_ipc_local: true when the request opens
+   temporary storage. It was then sent with c->send, *rc is the kernel result
+   and msg holds the reply. False: nothing was done. */
+bool o2n_ipc_temporary_storage(const O2nIpcCall *c, void *msg, size_t cap, uint32_t *rc);
 /* CloseHandle of a game session: true if the handle was one of several game
    references to one session (a fsp-srv clone the runtime answered with the
    same handle) and only the reference was dropped; then the handle must not

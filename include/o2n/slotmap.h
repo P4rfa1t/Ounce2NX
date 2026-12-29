@@ -8,7 +8,7 @@
    Return n if no slot below n is free, including a partial last word. */
 static inline uint32_t o2n_slotmap_first(const uint64_t *map, uint32_t n)
 {
-    for (uint32_t base = 0; base < n; base += 64u) {
+    for (uint64_t base = 0; base < n; base += 64u) {
         uint64_t available = ~__atomic_load_n(&map[base / 64u], __ATOMIC_ACQUIRE);
         if (available) {
             uint32_t i = base + (uint32_t)__builtin_ctzll(available);
@@ -34,7 +34,10 @@ static inline void o2n_slotmap_note(uint32_t *first_word, uint32_t slot)
 
 static inline uint32_t o2n_slotmap_next(const uint64_t *map, uint32_t n, uint32_t *first_word)
 {
-    uint32_t word = __atomic_exchange_n(first_word, n / 64u, __ATOMIC_ACQ_REL);
+    uint32_t word = __atomic_exchange_n(first_word, n / 64u + (n % 64u != 0), __ATOMIC_ACQ_REL);
+    if (word >= n / 64u + (n % 64u != 0)) {
+        return n;
+    }
     uint32_t base = word * 64u;
     uint32_t slot = base + o2n_slotmap_first(map + word, n - base);
     /* Retry this word even if the caller fails to allocate the block. */

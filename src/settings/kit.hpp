@@ -129,6 +129,8 @@ class Row : public Lined<brls::RecyclerCell>
 
     // `changed`: it differs from its default, which the accent colour shows.
     void setValue(const std::string& value, bool changed = false);
+    // The value in the warning colour.
+    void setWarning(bool warning);
     // What the page's help line says while the row has the focus.
     void setHelp(const std::string& help);
     // What it sets has no effect now: dimmed, its help in the warning colour.
@@ -147,7 +149,7 @@ class Row : public Lined<brls::RecyclerCell>
   private:
     std::string title, help, locked;
     Kind kind;
-    bool inactive = false, changed = false;
+    bool inactive = false, changed = false, warning = false;
     brls::Label *titleLabel, *valueLabel;
     Chevron* arrow = nullptr;
     class Tick;
@@ -207,6 +209,9 @@ class Pane : public brls::Box
     void group(const std::string& heading);
     // A line of text across the page.
     void addText(const std::string& value, NVGcolor c = color::secondary());
+    // A text of any length, in lines of half a row; `item`: a point of a
+    // list.
+    void addParagraph(const std::string& value, bool item);
     // What the page has found, in large letters, and more about it or what
     // to do in a line under it.
     void addResult(const std::string& result, NVGcolor c, const std::string& more = "");
@@ -285,7 +290,7 @@ void toast(const std::string& message);
 void alert(const std::string& what, const std::string& todo = "");
 void confirm(const std::string& what, const std::string& detail, const std::string& yes,
              std::function<void()> onYes, bool destructive = false);
-// "Uninstall <name>?" on one line of a dialog, whatever the name's length.
+// "Remove all files of <name>?" on one line of a dialog, whatever the name's length.
 std::string question(const std::string& before, const std::string& name,
                      const std::string& after = "?");
 // "<before>A, B and 3 more" on a dialog's second line.

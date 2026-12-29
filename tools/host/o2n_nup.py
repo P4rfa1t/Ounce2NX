@@ -16,6 +16,10 @@ the newest version is there to pick. A DLC folder there already that was
 not written from this container is left as it is, and a DLC that cannot be
 written is named in the result; neither stops the game's.
 
+A dump packed without a base folder is the base game to a NUP, also one with
+an update in it. --as-version writes such a base game as that update; 'code'
+lists the build of its modules, which tells what it is.
+
 Every file is checked against the size and SHA-256 the container records
 before it takes its name (it is written as NAME.o2n-part first). A run that
 stopped part way goes on where it stopped when it is started again with the
@@ -55,6 +59,7 @@ import mmap
 import os
 import stat
 import tempfile
+import re
 import shutil
 import struct
 import sys
@@ -74,16 +79,19 @@ try:
 except ImportError:
     lz4_block = None
 
-CODEC_RAW = 0
-CODEC_ZSTD = 1
-CODEC_LZ4B = 2
-LZ4B_HDR = struct.Struct("<4sIII")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
+import o2n_profile  # noqa: E402
+
 SUPER = struct.Struct("<4sHHQQ32sQQII16s32s")  # 0x80
 TOC = struct.Struct("<4sIQQQQQ")  # 0x30
 PKG = struct.Struct("<QIIIIBBHIQI20x")  # 0x40
 DIR = struct.Struct("<IIIIQ")  # 0x18
 FILE = struct.Struct("<IIQQQ32sBBH12x")  # 0x50
 TLV = struct.Struct("<HHI")
+LZ4B_HDR = struct.Struct("<4sIII")
+CODEC_RAW = 0
+CODEC_ZSTD = 1
+CODEC_LZ4B = 2
 NO_DIR = 0xFFFFFFFF
 BASE, UPDATE, ADDON, ADDON_UPDATE = 0, 1, 2, 3
 KINDS = ("base", "update", "addon", "addon_update", "system")
@@ -92,6 +100,7 @@ STANDALONE = 1  # package flags bit 0: an update in a container with no base gam
 T_NPDM, T_NACP, T_ICON, T_DISPLAY, T_NAME, T_BUILD_ID = 1, 2, 3, 4, 5, 7
 NACP_SIZE = 0x4000
 ARTIFACTS = {b".listing"}  # dump-tool files (SPEC section 6.3): not game files
+CODE_RE = re.compile(rb"rtld|main|sdk|subsdk[0-9]")  # the modules in an exefs
 PART = ".o2n-part"
 MARKER = ".o2n-nup.json"
 CHUNK = 4 << 20
@@ -105,54 +114,55 @@ class Error(Exception):
 
 
 def _lz4_decompress_block(src, expected_size):
-    """Decode one raw LZ4 block, bounding every copy by the declared size."""
-    out = bytearray()
-    p, end = 0, len(src)
+    """Decode one raw LZ4 block, bounded by its recorded output size."""
+    data = bytearray()
+    pos = 0
 
-    def extended(length, cursor):
-        while cursor < end:
-            extra = src[cursor]
-            cursor += 1
-            length += extra
-            if extra != 255:
-                return length, cursor
-        raise Error("bad_nup", "truncated LZ4 length")
+    def length(value):
+        nonlocal pos
+        if value == 15:
+            while True:
+                if pos == len(src):
+                    raise Error("bad_nup", "truncated LZ4 block length")
+                extra = src[pos]
+                pos += 1
+                value += extra
+                if extra != 255:
+                    break
+        return value
 
-    while p < end:
-        token = src[p]
-        p += 1
-        literals = token >> 4
-        if literals == 15:
-            literals, p = extended(literals, p)
-        if p + literals > end or len(out) + literals > expected_size:
-            raise Error("bad_nup", "invalid LZ4 literal length")
-        if literals:
-            out.extend(src[p:p + literals])
-            p += literals
-        if p == end:
-            if len(out) != expected_size:
-                raise Error("bad_nup", "wrong LZ4 output size")
-            return bytes(out)
-        if p + 2 > end:
-            raise Error("bad_nup", "truncated LZ4 offset")
-        distance = src[p] | (src[p + 1] << 8)
-        p += 2
-        if not 1 <= distance <= len(out):
-            raise Error("bad_nup", "invalid LZ4 match offset")
-        match = (token & 15) + 4
-        if match == 19:
-            match, p = extended(match, p)
-        if len(out) + match > expected_size:
-            raise Error("bad_nup", "oversized LZ4 match")
-        start = len(out) - distance
-        if match <= distance:
-            out.extend(out[start:start + match])
-        else:
-            # Overlap repeats the preceding pattern, even at distance one.
-            copies, tail = divmod(match, distance)
-            out.extend(out[start:] * copies)
-            out.extend(out[start:start + tail])
-    raise Error("bad_nup", "missing final LZ4 literals")
+    while pos < len(src):
+        token = src[pos]
+        pos += 1
+        literals = length(token >> 4)
+        if pos + literals > len(src) or len(data) + literals > expected_size:
+            raise Error("bad_nup", "LZ4 block literal length is out of bounds")
+        data.extend(src[pos:pos + literals])
+        pos += literals
+        if pos == len(src):
+            if len(data) != expected_size:
+                raise Error("bad_nup", "LZ4 block does not match its size")
+            return bytes(data)
+
+        if pos + 2 > len(src):
+            raise Error("bad_nup", "truncated LZ4 block match offset")
+        distance = struct.unpack_from("<H", src, pos)[0]
+        pos += 2
+        if not 0 < distance <= len(data):
+            raise Error("bad_nup", "LZ4 block match offset is out of bounds")
+        match = length(token & 15) + 4
+        if len(data) + match > expected_size:
+            raise Error("bad_nup", "LZ4 block match length is out of bounds")
+        # An overlapping match repeats the bytes before the write position.
+        start = len(data) - distance
+        seed = data[start:start + min(distance, match)]
+        repeats, tail = divmod(match, len(seed))
+        data.extend(seed * repeats)
+        data.extend(seed[:tail])
+
+    raise Error("bad_nup", "LZ4 block has no final literal sequence")
+
+
 def mac_folded(name):
     """Two names are one to macOS when these are the same: it ignores case in
     every script, and whether an accent is a character of its own."""
@@ -828,8 +838,8 @@ def load_marker(out):
 def check_output_path(root, target):
     root = Path(root).absolute()
     parts = Path(target).absolute().relative_to(root).parts
-    current = root
-    for part in ('', *parts):
+    current = Path(root.anchor)
+    for part in (*root.parts[1:], *parts):
         if part == '..':
             raise Error('bad_name', 'output outside extraction folder')
         current /= part
@@ -882,12 +892,33 @@ def tree_plan(nup, d, top):
             [(top,)] + [(top,) + p for p in nup.walk_dirs(d)])
 
 
-def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=False, with_dlc=True):
+def base_code(nup):
+    """The build of the base game's code: {"modules": {exefs file: its module
+    ID in hex}, "nros": the SHA-256s its NRRs list, or None without one}."""
+    k, _ = pick(nup, 0)
+    modules, nros = {}, None
+    for name, isdir, i in nup.children(k.exefs) if k.exefs != NO_DIR else ():
+        if not isdir and CODE_RE.fullmatch(name):
+            mod = o2n_profile.module_id_of(bytes(nup.read(i)[:0x60]))
+            if mod is not None:
+                modules[name.decode()] = mod.hex()
+    for parts, i in nup.walk(k.romfs) if k.romfs != NO_DIR else ():
+        if len(parts) == 2 and parts[0] == b".nrr" and nup.files[i][1] <= o2n_profile.NRR_MAX:
+            table = o2n_profile.nrr_table(nup.read(i))
+            if table is not None:
+                nros = (nros or []) + table
+    return {"modules": modules, "nros": nros}
+
+
+def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=False, with_dlc=True, as_version=None):
     if jobs < 1:
         raise Error("usage", "--jobs must be positive")
     k, base = pick(nup, version, title_id)
+    if as_version is not None and (k.kind != BASE or as_version <= 0):
+        raise Error("usage", "--as-version takes an update's version, for the base game "
+                    "(--version 0)")
     files, dirs = plan(nup, k, base, only)
-    rel = target_of(k)
+    rel = target_of(k) if as_version is None else os.path.join("updates", str(as_version))
     folder = os.path.join(out, rel)
     ident = {"size": len(nup.mm), "toc_sha256": nup.toc_sha}
     for target in (folder, os.path.join(out, MARKER), os.path.join(out, RESUME)):
@@ -1063,7 +1094,8 @@ def extract(nup, out, version=None, title_id=None, only=None, jobs=JOBS, resume=
     say("wrote %d of %d files, %s in all" % (written, sum(len(j[2]) for j in tasks),
                                              gib(total)))
     return {"folder": folder, "exefs": os.path.join(folder, "exefs"), "kind": KINDS[k.kind],
-            "version": k.version, "files": len(files), "written": written,
+            "version": k.version if as_version is None else as_version,
+            "files": len(files), "written": written,
             "bytes": sum(nup.files[i][1] for _p, i in files), "dlc": dlc}
 
 
@@ -1094,11 +1126,16 @@ def main(argv=None):
     a.add_argument("file")
     a.add_argument("--keys")
     a.add_argument("--json", action="store_true")
+    a = sub.add_parser("code", help="the build of the base game's modules")
+    a.add_argument("file")
+    a.add_argument("--json", action="store_true")
     a = sub.add_parser("extract", help="write one package out as a dump folder")
     a.add_argument("file")
     a.add_argument("out")
     a.add_argument("--version", type=int, help="the update's version number; 0: the base game")
     a.add_argument("--title-id", help="the program's ID (16 hex digits)")
+    a.add_argument("--as-version", type=int,
+                   help="write the base game as this update, which is in it")
     a.add_argument("--only", choices=("exefs", "romfs"))
     a.add_argument("--no-dlc", action="store_true", help="write the game alone")
     a.add_argument("--json", action="store_true")
@@ -1137,7 +1174,18 @@ def main(argv=None):
                         " (no files)" if p["empty"] else " " + gib(p["bytes"]),
                         " standalone" if p["standalone"] else ""))
                 return 0
-            r = extract(nup, args.out, args.version, tid, args.only, args.jobs, args.resume, not args.no_dlc)
+            if args.cmd == "code":
+                d = base_code(nup)
+                if args.json:
+                    print(json.dumps(d), flush=True)
+                    return 0
+                for name in sorted(d["modules"]):
+                    print("  %-8s %s" % (name, d["modules"][name]))
+                for h in d["nros"] or []:
+                    print("  %-8s %s" % ("nro", h))
+                return 0
+            r = extract(nup, args.out, args.version, tid, args.only, args.jobs, args.resume, not args.no_dlc,
+                        args.as_version)
             if args.json:
                 print(json.dumps(r), flush=True)
             return 0

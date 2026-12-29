@@ -112,12 +112,16 @@ step "libvpx's install" make install
 # --- FFmpeg -------------------------------------------------------------------
 # The paths are relative: its programs carry these arguments (ffmpeg -version).
 # --pkg-config=false: the libvpx above, never the system's.
+# --disable-arm-crc and --disable-pmull: with either, a build for 64-bit ARM has
+# code from libavutil/aarch64/crc.S, which is under the GPL although configure
+# calls the build LGPL. Without both, FFmpeg uses its C code for the checksums.
 ff=(--disable-everything --disable-autodetect --disable-network --disable-debug --disable-doc
     --disable-avdevice --disable-ffplay --enable-ffmpeg --enable-ffprobe
     --enable-protocol=file --enable-demuxer=matroska --enable-muxer=webm
     --enable-decoder=vp8,vp9,opus,vorbis --enable-parser=vp8,vp9,opus,vorbis
     --enable-libvpx --enable-encoder=libvpx_vp9 --enable-bsf=vp9_superframe
     --enable-filter=scale,format,fps
+    --disable-arm-crc --disable-pmull
     --pkg-config=false --extra-cflags=-I../vpx/include --extra-ldflags=-L../vpx/lib)
 if [ "$O2N_WINDOWS" = 1 ]; then
     ff+=(--extra-ldexeflags=-static)
@@ -127,12 +131,21 @@ fi
 cd "$WORK/ffmpeg"
 step "FFmpeg's configure" ./configure "${ff[@]}"
 for want in 'config.h:FFMPEG_LICENSE "LGPL version 2.1 or later"' 'config.h:CONFIG_GPL 0' \
-        'config.h:CONFIG_VERSION3 0' 'config.h:CONFIG_NONFREE 0' \
+        'config.h:CONFIG_VERSION3 0' 'config.h:CONFIG_NONFREE 0' 'config.h:HAVE_ARM_CRC 0' \
+        'config.h:HAVE_PMULL 0' \
         'config_components.h:CONFIG_LIBVPX_VP9_ENCODER 1'; do
     grep -qF "#define ${want#*:}" "${want%%:*}" || {
         echo "ffmpeg: ${want%%:*} does not say: ${want#*:}" >&2; exit 1; }
 done
 step "FFmpeg" make -j"$JOBS" "ffmpeg$EXE" "ffprobe$EXE"
+# configure's word for the licence is not enough: no compiled file may have the
+# GPL's notice. crc.S is always compiled, to nothing with the flags above.
+while IFS= read -r f; do
+    if [ -f "${f%.*}.o" ] && [ "$f" != ./libavutil/aarch64/crc.S ]; then
+        echo "ffmpeg: $f is under the GPL and was compiled" >&2; exit 1
+    fi
+done < <(grep -rlE '^[[:space:]]*[*;#/].*GNU General Public' \
+             --include='*.c' --include='*.S' --include='*.asm' .)
 
 for p in ffmpeg ffprobe; do
     cp "$p$EXE" "$BIN/$p$EXE.tmp"

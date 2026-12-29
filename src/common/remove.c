@@ -20,39 +20,12 @@
 
 static const char *const TITLES[O2N_RM_PARTS + 1] = {
     "Game data", "Other versions", "DLC",      "Game code",   "Shader pack",
-    "Shader fix pack", "Movie pack", "Logs",   "Settings",    "Title (NSP)",
-    "Uninstall game",
+    "Shader fix pack", "Movie pack", "Logs",   "Settings",    "Remove all files",
 };
 
 const char *o2n_remove_title(unsigned part)
 {
     return part <= O2N_RM_PARTS ? TITLES[part] : "";
-}
-
-static bool title_char(char c)
-{
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-           c == ' ' || c == '.' || c == '_' || c == '(' || c == ')' || c == '-';
-}
-
-void o2n_title_file_name(const char *name, const char *folder, char *out, size_t size)
-{
-    size_t n = 0;
-    if (!size) {
-        return;
-    }
-    for (const char *p = name ? name : ""; *p && n + 1 < size; p++) {
-        if (title_char(*p) && !(*p == ' ' && n == 0)) {
-            out[n++] = *p;
-        }
-    }
-    while (n && out[n - 1] == ' ') {
-        n--;
-    }
-    out[n] = 0;
-    if (!n) {
-        snprintf(out, size, "%s", folder ? folder : "");
-    }
 }
 
 bool o2n_remove_folder_ok(const char *folder)
@@ -65,19 +38,6 @@ bool o2n_remove_folder_ok(const char *folder)
         char c = folder[k];
         if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
               c == '.' || c == '_' || c == '-')) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool title_ok(const char *title)
-{
-    if (!title || !title[0] || strcmp(title, ".") == 0 || strcmp(title, "..") == 0) {
-        return false;
-    }
-    for (const char *p = title; *p; p++) {
-        if (!title_char(*p)) {
             return false;
         }
     }
@@ -112,8 +72,7 @@ static bool clean_rel(const char *rel)
     return true;
 }
 
-bool o2n_remove_allowed(const char *root, const char *folder, const char *title,
-                        const char *path)
+bool o2n_remove_allowed(const char *root, const char *folder, const char *path)
 {
     char base[O2N_PATH_MAX];
     if (!root || !root[0] || !path || !o2n_remove_folder_ok(folder)) {
@@ -126,19 +85,7 @@ bool o2n_remove_allowed(const char *root, const char *folder, const char *title,
     if (strcmp(path, base) == 0) {
         return true;
     }
-    if (strncmp(path, base, (size_t)n) == 0 && path[n] == '/') {
-        return clean_rel(path + n + 1);
-    }
-    if (!title_ok(title)) {
-        return false;
-    }
-    char nsp[O2N_PATH_MAX];
-    n = snprintf(nsp, sizeof(nsp), "%s/install/%s.nsp", root, title);
-    if (n <= 0 || (size_t)n >= sizeof(nsp)) {
-        return false;
-    }
-    return strcmp(path, nsp) == 0 || (strncmp(path, nsp, (size_t)n) == 0 &&
-                                      strcmp(path + n, ".part") == 0);
+    return strncmp(path, base, (size_t)n) == 0 && path[n] == '/' && clean_rel(path + n + 1);
 }
 
 typedef enum {
@@ -363,15 +310,15 @@ static bool settings_pending(const char *root, const char *folder, char *err, si
     return true;
 }
 
-int o2n_remove_plan(const char *root, const char *folder, const char *title, uint32_t parts,
+int o2n_remove_plan(const char *root, const char *folder, uint32_t parts,
                     O2nRemovePlan *plan, char *err, size_t errsz)
 {
-    return o2n_remove_plan_items(root, folder, title, parts, NULL, plan, err, errsz);
+    return o2n_remove_plan_items(root, folder, parts, NULL, plan, err, errsz);
 }
 
-int o2n_remove_plan_items(const char *root, const char *folder, const char *title,
-                          uint32_t parts, const O2nRemoveItems *only, O2nRemovePlan *plan,
-                          char *err, size_t errsz)
+int o2n_remove_plan_items(const char *root, const char *folder, uint32_t parts,
+                          const O2nRemoveItems *only, O2nRemovePlan *plan, char *err,
+                          size_t errsz)
 {
     Builder b = {root, plan, err, errsz, 0};
     char game[O2N_PATH_MAX];
@@ -381,20 +328,12 @@ int o2n_remove_plan_items(const char *root, const char *folder, const char *titl
         snprintf(err, errsz, "\"%s\" is not a game folder name", folder ? folder : "");
         return -1;
     }
-    char install[O2N_PATH_MAX], nsp[O2N_NAME_MAX + 8] = "";
     int ng = snprintf(game, sizeof(game), "%s/games/%s", root, folder);
-    int ni = snprintf(install, sizeof(install), "%s/install", root);
-    if (ng < 0 || (size_t)ng >= sizeof(game) || ni < 0 || (size_t)ni >= sizeof(install)) {
+    if (ng < 0 || (size_t)ng >= sizeof(game)) {
         snprintf(err, errsz, "card path is too long");
         return -1;
     }
-    if (title_ok(title)) {
-        snprintf(nsp, sizeof(nsp), "%s.nsp", title);
-    }
     if (parts & O2N_RM_BIT(O2N_RM_GAME)) {
-        if (nsp[0]) {
-            add_file(&b, O2N_RM_GAME, install, nsp);
-        }
         add(&b, O2N_RM_GAME, "%s%s", game, "");
         return b.failed ? -1 : 0;
     }
@@ -493,9 +432,6 @@ int o2n_remove_plan_items(const char *root, const char *folder, const char *titl
         add_file(&b, O2N_RM_SETTINGS, game, O2N_SETTINGS_EXT_NAME);
         add(&b, O2N_RM_SETTINGS, "%s/%s", game, O2N_SETTINGS_NAME ".bak");
         add_file(&b, O2N_RM_SETTINGS, game, O2N_SETTINGS_NAME);
-    }
-    if ((parts & O2N_RM_BIT(O2N_RM_TITLE)) && nsp[0]) {
-        add_file(&b, O2N_RM_TITLE, install, nsp);
     }
     return b.failed ? -1 : 0;
 }
@@ -660,9 +596,8 @@ static void remove_if_empty(Runner *r, const char *path)
     }
 }
 
-int o2n_remove_run(const char *root, const char *folder, const char *title,
-                   const O2nRemovePlan *plan, O2nRemoveProgress progress, void *ctx, char *err,
-                   size_t errsz)
+int o2n_remove_run(const char *root, const char *folder, const O2nRemovePlan *plan,
+                   O2nRemoveProgress progress, void *ctx, char *err, size_t errsz)
 {
     Runner r = {progress, ctx, 0, err, errsz};
     bool versions = false, dlc = false;
@@ -671,7 +606,7 @@ int o2n_remove_run(const char *root, const char *folder, const char *title,
     err[0] = 0;
     for (uint32_t k = 0; k < plan->count; k++) {
         const O2nRemoveTarget *t = &plan->t[k];
-        if (!o2n_remove_allowed(root, folder, title, t->path)) {
+        if (!o2n_remove_allowed(root, folder, t->path)) {
             snprintf(err, errsz, "%s: not a file of this game", t->path);
             return -1;
         }
@@ -720,7 +655,7 @@ int o2n_remove_path(const char *root, const char *folder, const char *path, char
 {
     Runner r = {NULL, NULL, 0, err, errsz};
     err[0] = 0;
-    if (!o2n_remove_allowed(root, folder, NULL, path)) {
+    if (!o2n_remove_allowed(root, folder, path)) {
         snprintf(err, errsz, "%s: not a file of this game", path ? path : "");
         return -1;
     }

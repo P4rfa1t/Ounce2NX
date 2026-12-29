@@ -205,6 +205,17 @@ ambiguous texture aliases keep their original bytes.
 
 With `memory = lazy`, the following profile keys are copied to `game.ini`.
 
+- `gpu_channel_entries = 2048 | 4096 | 8192 | 16384 | 32768` sets a game
+  queue's driver command-list ring (default 32768). The runtime halves the
+  request down to 2048 if the driver refuses.
+- `gpu_queue_memory = fixed | x2 | x4 | x8 | x16` controls a game queue's
+  initial deko3d command memory after heap sizing (default x8). Fixed uses
+  2 MiB for the first queue and 256 KiB for the others. The multiplier is
+  applied to the game's request, with those floors and an 8 MiB ceiling.
+  The deko3d queue may still grow its command memory on demand.
+- `gpu_ring_spill = on | off` controls adaptive command-ring spill slices
+  (default on). When off, a busy submitted slice must retire before reuse.
+  Recording a list larger than the ring fails instead of overwriting it.
 - `gpu_queue_scratch_kib = 0 | 8..128` caps the first queue's scratch per
   warp in KiB. Zero (default) keeps the budget selected from the shader pack.
   Check the graphics and compute maxima in the NVN log before lowering the cap.
@@ -236,11 +247,10 @@ With `memory = lazy`, the following profile keys are copied to `game.ini`.
   retained textures, unknown or live descriptors, and GPU-visible windows
   are excluded. A `backing` diagnostic alone does not establish eligibility.
   The next CPU access or GPU window map restores the needed chunks.
-  Direct physical pools stay pinned unless sparse pools are enabled.
-  Check the periodic `gpu_cold:`
-  counts and maximum chunk restore time on hardware. The runtime
-  default is `off`. Fire Emblem and Persona 3 Reload set `on`
-  explicitly.
+  Eligible physical pools can also supply generation-checked cold chunks.
+  Check the periodic `gpu_cold:` counts and maximum chunk restore time on
+  hardware. The runtime default is `off`. Persona 3 Reload sets `on`
+  explicitly; Fire Emblem sets `off`.
 - `gpu_cold_pools = on | off` defaults to `off` and requires `gpu_cold = on`.
   For eligible GPU-only physical pools of at least 256 KiB with a single-level
   first texture, the runtime reserves a sparse GPU address and maps the
@@ -317,11 +327,23 @@ The generator and runtime accept only `memory_pack_card_read = blob` and
 `page` and nonzero read-ahead in old profiles before generating `game.ini`.
 These options do not change the choice between `log` and `scatter` layouts.
 
-`lazy_alias`, `zram_parallel`, `zram_pools` and `zalias_probe` are deprecated.
-Existing `game.ini` files still accept `on` and `off`. The generator checks
-these keys in old profiles and omits them from new output. The direct heap
-uses a serialized restore path. Set `gpu_cold` explicitly to enable GPU cold
-reclaim. No legacy flag enables it automatically.
+- `lazy_alias = on | off` defaults to `off`. Enable it per game for a separate
+  game-visible alias heap, including large-page first-touch mapping with
+  `lazy_block_free_mib`. The runtime falls back to the direct heap if alias
+  setup fails. Pokopia and Bananza explicitly enable aliases.
+- `zram_pools = on | off` defaults to `on`. With an active alias heap and
+  `ram_compression = on`, ordinary heap compression may reclaim CPU-side
+  chunks inside NVN pools outside GPU-held backing. Pending mappings, pins
+  and in-flight SVCs still veto reclaim.
+- `gpu_cold = on` independently enables conventional cold texture candidates
+  and fine-grained GPU backing protection, including on the direct heap.
+  `gpu_cold_pools = on` additionally enables sparse cold pool eviction only
+  when `gpu_cold = on`. Neither alias mode nor `zram_pools` enables GPU cold
+  reclaim.
+
+The generator emits explicit `lazy_alias` and `zram_pools` choices in
+`game.ini`. The direct heap uses a serialized restore path. `zram_parallel`
+and `zalias_probe` remain legacy settings.
 
 `memory_pack_card_heap = on` also allows ordinary lazy-heap copies to use the
 same file. It defaults to `off` and requires `ram_compression = on`, the log
@@ -384,11 +406,11 @@ Use only known GPU or audio buffers for the selected build. Stack mirrors
 and permission changes cannot use isolated transfer memory. Verify that
 each device mapping stays within one memory type.
 
-With `memory = lazy` and 64 KiB chunks, the runtime reserves a separate
-game-visible view automatically, regardless of the deprecated `lazy_alias`
-setting. A helper lends whole ranges while leaving at least 128 MiB for
-HOME and applets at allocation time. The kernel closes the session when
-the title exits or crashes, releasing the helper. Chunks touching a loan
+With at least one `menu_memory` range, `memory = lazy` and 64 KiB chunks,
+the runtime reserves a separate game-visible view automatically, even with
+`lazy_alias = off`. A helper lends whole ranges while leaving at least
+128 MiB for HOME and applets at allocation time. The kernel closes the
+session when the title exits or crashes, releasing the helper. Chunks touching a loan
 stay out of reclaim and compression. If no range can be lent, the game
 keeps the direct heap. Physical mappings outside the lazy heap are unchanged.
 Install a rebuilt title with the helper SVCs in its NPDM before using this

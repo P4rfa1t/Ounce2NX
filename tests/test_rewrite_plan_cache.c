@@ -4,7 +4,7 @@
 #include <assert.h>
 #include <string.h>
 
-static uint32_t words[] = {0xb8210043, 0xd65f0bff, 0xd4000421, 0xd53be020, 0xc8a07c22, 0x08e0ffe0};
+static uint32_t words[] = {0xb8210043, 0xd65f0bff, 0xd4000421, 0xd53be020, 0xc8a07c22, 0x08e0ffe0, 0x6ef8f800};
 static const uint8_t *arena = (const uint8_t *)words;
 static O2nArenaLayout layout;
 static O2nRewriteOptions opt = {.scale_ticks = true, .spin_entry = 0x12340000};
@@ -32,11 +32,16 @@ static void expect(O2nPlanResult result, const char *name)
         assert(loaded.total == sizeof(words) / sizeof(words[0]));
         assert(!memcmp(loaded.mod[0].sites, scan.mod[0].sites, sizeof(words)));
         assert(loaded.mod[0].stats.patch_words == scan.mod[0].stats.patch_words);
-        assert(loaded.mod[0].stats.patch_words == 7 + 10 + 16 + 16 + 20 + O2N_REWRITE_SPIN_WORDS);
+        size_t budget = O2N_REWRITE_SPIN_WORDS;
+        for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+            budget += o2n_rewrite_stub_words(words[i], &opt);
+        }
+        assert(loaded.mod[0].stats.patch_words == budget);
+        assert(loaded.mod[0].stats.sites[O2N_SITE_SIMD] == 1);
         assert(loaded.mod[0].stats.cas == 2);
-        uint32_t text[sizeof(words) / sizeof(words[0])], code[128];
+        uint32_t text[sizeof(words) / sizeof(words[0])], code[256];
         memcpy(text, words, sizeof(text));
-        O2nRewriteTarget target = {text, loaded.total, 0x1000, code, 128, 0, 0x2000};
+        O2nRewriteTarget target = {text, loaded.total, 0x1000, code, 256, 0, 0x2000, NULL, 0};
         O2nRewriteStats stats = loaded.mod[0].stats;
         char err[160];
         assert(!o2n_rewrite_planned(&target, &opt, &stats, loaded.mod[0].sites,
@@ -76,7 +81,7 @@ int main(int argc, char **argv)
     refresh();
     expect(O2N_PLAN_MISSING, "missing");
     /* Write a valid v2 envelope with the previous host stub ABI. */
-    static const char rules[] = "rules-1/trampoline-1/stubs-2/host-rules";
+    static const char rules[] = "rules-1/trampoline-1/stubs-3/host-rules";
     static const uint32_t abi[] = {O2N_SITE_SHIFT, O2N_SITE_KINDS, O2N_HOOK_VENEER_WORDS};
     O2nSha256 sha;
     o2n_sha256_init(&sha);

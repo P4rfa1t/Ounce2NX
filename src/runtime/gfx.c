@@ -1457,6 +1457,14 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
        (s2only.c); GetCurrentProxySetting calls it. */
     {"_ZN2nn4nifm24GetCurrentNetworkProfileEPNS0_20NetworkProfileDataV2E",
      FN(o2n_s2_nifm_current_profile)},
+    /* The Switch 1's fonts for Switch 2 games (s2only.c): loading them needs
+       pl:u command 2100, which a Switch 1 lacks. */
+    {"_ZN2nn2pl17RequestLoadNxFontEPvm", FN(o2n_s2_pl_request_load_nx_font)},
+    {"_ZN2nn2pl18GetBuiltInFontDataEPNS0_17BuiltInFontDataNxENS0_17BuiltInFontTypeNxEb",
+     FN(o2n_s2_pl_get_builtin_font_nx)},
+    {"_ZN2nn2pl21GetBuiltInFontDataSetEPiPNS0_17BuiltInFontDataNxEPKNS0_17BuiltInFontTypeNxEiNS_"
+     "8settings12LanguageCodeEb",
+     FN(o2n_s2_pl_get_builtin_font_set_nx)},
 
     /* SDK exports that a game module imports and whose SDK code reaches
        nn::gsv::GetUserSession (the Switch 2 graphics supervisor), found with a

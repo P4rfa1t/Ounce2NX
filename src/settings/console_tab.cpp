@@ -1,5 +1,5 @@
 #include "i18n.hpp"
-// System: Install a title, Transfer files, the last run, what is running (and ending it), the HOME menu's
+// System: Install a title, Transfer files, updates, the last run, what is running (and ending it), the HOME menu's
 // icons and the logs. Also About.
 #include <cstdio>
 #include <iterator>
@@ -52,6 +52,29 @@ class SystemPage : public Pane
             transfer->onPress([] { openTransfer(); });
             add(transfer);
         }
+        if (canUpdate()) {
+            update = new Row(ROW_UPDATE, Row::Kind::Action);
+            update->onPress([] { openUpdate(); });
+            add(update);
+            add(looksItselfRow());
+            showUpdate();
+            onUpdateState([this] { showUpdate(); });
+        }
+        if (canUpdateTitles()) {
+            titles = new Row(tr("o2n/update/titles"), Row::Kind::Action);
+            titles->onPress([] { updateTitles(); });
+            add(titles);
+            keys = new Row(tr("o2n/update/keys"), Row::Kind::Action);
+            keys->setHelp(tr("o2n/update/keys_help"));
+            keys->onPress([this] { chooseKeys([this] { showKeys(); }); });
+            add(keys);
+            showKeys();
+            onGamesChanged([this] {
+                updateGames();
+                showTitles();
+                showKeys(); // copied while Transfer files was open
+            });
+        }
         last = new Row(o2n::ui::tr("o2n/system/last_run"), Row::Kind::Action);
         last->onPress([this] { alert(question("", lastName, " " + lastWords), lastReason); });
         add(last);
@@ -62,17 +85,54 @@ class SystemPage : public Pane
         icons->setHelp(o2n::ui::tr("o2n/release/for_an_old_icon_or_name_after_a_reinstall"));
         icons->onPress([] { checkIcons(); });
         add(icons);
-        auto logs = new Row(o2n::ui::tr("o2n/system/delete_logs"), Row::Kind::Danger);
+        logs = new Row(o2n::ui::tr("o2n/system/delete_logs"), Row::Kind::Danger);
         logs->setHelp(o2n::ui::tr("o2n/release/logs_and_glitch_captures_of_all_games"));
         logs->onPress([this] { askDeleteLogs(); });
         add(logs);
+        showTitles();
         showLast();
         showRunning();
     }
 
+    ~SystemPage() override
+    {
+        if (titles) {
+            onGamesChanged(nullptr);
+        }
+        if (update) {
+            onUpdateState(nullptr);
+        }
+    }
+
   private:
-    Row *last, *running;
+    Row *last, *running, *logs, *update = nullptr, *titles = nullptr, *keys = nullptr;
     std::string lastName, lastWords, lastReason;
+
+    void showUpdate()
+    {
+        bool newer = false;
+        std::string state = updateState(newer);
+        update->setValue(state, newer);
+    }
+
+    void showTitles()
+    {
+        if (!titles) {
+            return;
+        }
+        size_t n = oldTitles().size();
+        titles->setValue(n ? trf("o2n/update/titles_available", n) : tr("o2n/update/current"), n != 0);
+        titles->setPress(n != 0);
+    }
+
+    void showKeys()
+    {
+        bool missing = false;
+        std::string state = keysState(missing);
+        keys->setValue(missing ? tr("o2n/update/missing")
+                       : state == "Not selected" ? tr("o2n/update/not_selected") : state);
+        keys->setWarning(missing);
+    }
 
     // Read again after Delete logs.
     void showLast()
@@ -107,9 +167,13 @@ class SystemPage : public Pane
                           : !a.pid || a.self ? o2n::ui::tr("o2n/system/nothing")
                                              : o2n::ui::tr("o2n/release/another_game"));
         running->setHelp(g >= 0             ? o2n::ui::tr("o2n/release/ends_the_game")
-                         : a.pid && !a.self ? "Title ID " + hex16(a.tid)
+                         : a.pid && !a.self ? tr("o2n/release/title_id") + " " + hex16(a.tid)
                                             : "");
         running->setPress(g >= 0);
+        logs->setLocked(g >= 0 ? tr("o2n/release/close_the_game_first") : ""); // the game's log is open
+        if (titles) {
+            titles->setLocked(g >= 0 ? tr("o2n/release/close_the_game_first") : "");
+        }
     }
 
     void endGame()
@@ -140,8 +204,7 @@ class SystemPage : public Pane
                     int left = deleteLogs();
                     showLast();
                     if (left) {
-                        alert(o2n::ui::tr("o2n/release/couldn_t_delete") + std::to_string(left) +
-                                  (left == 1 ? " file" : " files"),
+                        alert(trf("o2n/update/delete_failed", left),
                               o2n::ui::tr("o2n/release/check_the_sd_card_then_try_again"));
                     } else {
                         toast(o2n::ui::tr("o2n/system/logs_deleted"));

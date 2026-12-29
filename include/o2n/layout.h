@@ -14,6 +14,11 @@
 #include "o2n/patch.h"
 #include "o2n/rewrite.h"
 
+/* How far a B or BL reaches, forward or back. */
+#define O2N_BRANCH_REACH (128ull << 20)
+/* One place before each module and one after the last. */
+#define O2N_PATCH_AREAS_MAX (O2N_MAX_MODULES + 1)
+
 typedef struct {
     char name[12];
     O2nNsoHeader hdr;
@@ -26,6 +31,7 @@ typedef struct {
 
 typedef struct {
     uint64_t offset, size;
+    uint32_t before; /* the module it stands before (O2nArenaLayout.count: after the last) */
 } O2nPatchArea;
 
 typedef struct {
@@ -34,7 +40,11 @@ typedef struct {
     O2nPatchArea patch[O2N_MAX_MODULES];
     uint32_t patch_count;
     uint32_t cave_area; /* preferred until o2n_layout_cave selects the final area */
+    uint64_t modules_end;
     uint64_t total_size;
+    uint64_t far_bytes;   /* code out of every area's reach (0: none), */
+    uint32_t far_module;  /* the first of it: its module */
+    uint64_t far_offset;  /* and place in that */
 } O2nArenaLayout;
 
 /* Adds a module after the previous ones. */

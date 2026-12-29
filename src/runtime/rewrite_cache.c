@@ -6,7 +6,7 @@
 /* Little endian. Each module has a header, packed sites and SHA-256 of both.
  * This detects corruption, not a malicious writer with access to the SD.
  * Refuse unverified NSO hashes. Never persist addresses or generated code. */
-#define PLAN_VERSION 1u
+#define PLAN_VERSION 2u
 #define PLAN_LIMIT (2u << 20) /* 8 MiB across modules */
 typedef struct {
     char magic[4], build[40];
@@ -15,7 +15,7 @@ typedef struct {
     uint32_t count, kinds[O2N_SITE_KINDS];
 } PlanHeader;
 
-_Static_assert(sizeof(PlanHeader) == 200 && O2N_SITE_KINDS <= 16, "update plan ABI");
+_Static_assert(sizeof(PlanHeader) == 204 && O2N_SITE_KINDS == 8, "update plan ABI");
 
 void o2n_plan_free(O2nRewriteCache *c)
 {
@@ -261,7 +261,7 @@ bool o2n_plan_read(FILE *f, O2nRewriteCache *c, const O2nArenaLayout *l,
                 kind >= O2N_SITE_KINDS || o2n_rewrite_classify(text[k], opt) != kind) {
                 goto invalid;
             }
-            o2n_rewrite_account(&p->stats, text[k], kind);
+            o2n_rewrite_account(&p->stats, text[k], kind, opt);
         }
         o2n_rewrite_spin_budget(&p->stats, opt);
         if (memcmp(b.kinds, p->stats.sites, sizeof(b.kinds))) {

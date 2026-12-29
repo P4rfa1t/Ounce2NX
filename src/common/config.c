@@ -602,6 +602,12 @@ static bool parse_scene_site(const char *val, O2nSceneSite *out)
         out->half = value[6] == 'i';
         found = true;
     }
+    if (!found && n == 11 &&
+        (strcmp(value, "framegen.lo") == 0 || strcmp(value, "framegen.hi") == 0)) {
+        out->mode = O2N_SCENE_FRAMEGEN;
+        out->half = value[10] == 'i';
+        found = true;
+    }
     for (size_t i = 0; !found && i < sizeof(k_values) / sizeof(k_values[0]); i++) {
         size_t len = strlen(k_values[i].name);
         if ((n == len || (n == len + 1 && value[len] == 'f')) &&
@@ -621,7 +627,7 @@ static bool parse_scene_site(const char *val, O2nSceneSite *out)
     if (out->site.branch && out->mode != O2N_SCENE_FIXED && out->mode != O2N_SCENE_DYN) {
         return false;
     }
-    if (out->mode == O2N_SCENE_LIVE) {
+    if (out->mode == O2N_SCENE_LIVE || out->mode == O2N_SCENE_FRAMEGEN) {
         /* Half of an address: a data word, written whole. */
         return out->site.new_word == 0;
     }
@@ -1887,7 +1893,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->lazy_heap_mib = O2N_LAZY_HEAP_MIB_DEFAULT;
     gi->lazy_chunk_kib = O2N_LAZY_CHUNK_KIB_DEFAULT;
     gi->perf_profile = o2n_perf_profiles[0].id;
-    gi->lazy_alias = true;
+    gi->lazy_alias = false;
+    gi->memory_hide_runtime = true;
+    gi->gpu_event_wake = true;
+    gi->channel_entries = 32768;
+    gi->queue_memory_times = 8;
+    gi->ring_spill = true;
+    gi->replay_keep = O2N_REPLAY_KEEP_ON;
     gi->zram_pools = true;
     gi->zram_parallel = true;
     gi->map_headroom_mib = 128;
@@ -2279,6 +2291,26 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->console_mode_bad_line) {
                 gi->console_mode_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_event_wake") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->gpu_event_wake = on == 1;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_hide_runtime") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->memory_hide_runtime = on == 1;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "lazy_block_free_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 4096) {
+                gi->lazy_block_free_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
         } else if (strcmp(key, "ram_compression") == 0) {
             int on = lookup(val, k_onoff, 2);
             gi->ram_compression = on == 1;
@@ -2517,6 +2549,22 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->lock_spin = (uint32_t)i2;
             } else if (!gi->lock_spin_bad_line) {
                 gi->lock_spin_bad_line = lineno;
+            }
+        } else if (strcmp(key, "far_cores") == 0) {
+            static const char *const k_far[] = {"pinned", "free", "alternate"};
+            int i2 = lookup(val, k_far, 3);
+            if (i2 >= 0) {
+                gi->far_cores = (uint32_t)i2;
+            } else if (!gi->far_cores_bad_line) {
+                gi->far_cores_bad_line = lineno;
+            }
+        } else if (strcmp(key, "yield_sleep") == 0) {
+            static const char *const k_ys[] = {"always", "spinning", "alternate"};
+            int i2 = lookup(val, k_ys, 3);
+            if (i2 >= 0) {
+                gi->yield_sleep = (uint32_t)i2;
+            } else if (!gi->yield_sleep_bad_line) {
+                gi->yield_sleep_bad_line = lineno;
             }
         } else if (strcmp(key, "nvn_command_ask") == 0) {
             static const char *const k_na[] = {"driver", "remember", "spill", "alternate"};
@@ -2848,6 +2896,38 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->dry_fence_bad_line) {
                 gi->dry_fence_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_channel_entries") == 0) {
+            static const char *const k_ce[] = {"2048", "4096", "8192", "16384", "32768"};
+            int i2 = lookup(val, k_ce, 5);
+            if (i2 >= 0) {
+                gi->channel_entries = 2048u << i2;
+            } else if (!gi->channel_entries_bad_line) {
+                gi->channel_entries_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_queue_memory") == 0) {
+            static const char *const k_qm[] = {"fixed", "x2", "x4", "x8", "x16"};
+            int i2 = lookup(val, k_qm, 5);
+            if (i2 >= 0) {
+                gi->queue_memory_times = i2 ? 1u << i2 : 0;
+            } else if (!gi->queue_memory_bad_line) {
+                gi->queue_memory_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_ring_spill") == 0) {
+            static const char *const k_spill[] = {"off", "on"};
+            int i2 = lookup(val, k_spill, 2);
+            if (i2 >= 0) {
+                gi->ring_spill = i2 != 0;
+            } else if (!gi->ring_spill_bad_line) {
+                gi->ring_spill_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_replay_keep") == 0) {
+            static const char *const k_rk[] = {"on", "off", "alternate"};
+            int i2 = lookup(val, k_rk, 3);
+            if (i2 >= 0) {
+                gi->replay_keep = (uint32_t)i2;
+            } else if (!gi->replay_keep_bad_line) {
+                gi->replay_keep_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_replay_rare") == 0) {
             static const char *const k_rr[] = {"on", "off"};
             int i2 = lookup(val, k_rr, 2);
@@ -2998,6 +3078,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->upscale_always = true;
             } else if (!gi->option_bad_line) {
                 gi->option_bad_line = lineno;
+            }
+        } else if (strcmp(key, "temporary_storage") == 0) {
+            if (parse_u64(val, &u) && u % 0x4000 == 0 && u <= (1ull << 32)) {
+                gi->temporary_storage = u;
+            } else if (!gi->temporary_storage_bad_line) {
+                gi->temporary_storage_bad_line = lineno;
             }
         } else if (strcmp(key, "scene_fxaa") == 0 || strcmp(key, "scene_smaa") == 0 ||
                    strcmp(key, "scene_fxaa_console") == 0 || strcmp(key, "scene_smaa_fast") == 0) {
@@ -3260,6 +3346,16 @@ bool o2n_scene_live(const O2nGameInfo *gi)
     return false;
 }
 
+bool o2n_scene_framegen(const O2nGameInfo *gi)
+{
+    for (uint32_t i = 0; i < gi->scene_site_count; i++) {
+        if (gi->scene_site[i].mode == O2N_SCENE_FRAMEGEN) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool o2n_scene_interval(const O2nGameInfo *gi)
 {
     for (uint32_t i = 0; i < gi->scene_site_count; i++) {
@@ -3280,11 +3376,16 @@ bool o2n_scene_limit(const O2nGameInfo *gi)
     return false;
 }
 
-static uint64_t g_live_addr;
+static uint64_t g_live_addr, g_framegen_addr;
 
 void o2n_scene_set_live_addr(uint64_t addr)
 {
     g_live_addr = addr;
+}
+
+void o2n_scene_set_framegen_addr(uint64_t addr)
+{
+    g_framegen_addr = addr;
 }
 
 bool o2n_scene_choice(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoice *choice)
@@ -3393,9 +3494,11 @@ int o2n_scene_patches(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoic
         }
         O2nPatch p = st->site;
         p.option = 0;
-        if (st->mode == O2N_SCENE_LIVE) {
-            /* The live scene size's address, half by half. */
-            p.new_word = (uint32_t)(g_live_addr >> (st->half ? 32 : 0));
+        if (st->mode == O2N_SCENE_LIVE || st->mode == O2N_SCENE_FRAMEGEN) {
+            /* The address of the live scene size or of frame generation's
+               GPU time, half by half. */
+            const uint64_t at = st->mode == O2N_SCENE_LIVE ? g_live_addr : g_framegen_addr;
+            p.new_word = (uint32_t)(at >> (st->half ? 32 : 0));
             out[n++] = p;
             continue;
         }

@@ -68,8 +68,8 @@ int main(void)
     compare(true);
     assert(runs == 4);
     memcpy(copy, text, sizeof(text));
-    O2nRewriteTarget x = {text, WORDS, 0x10000000, a, CAP, 0, 0x17800000};
-    O2nRewriteTarget y = {copy, WORDS, x.text_addr, b, CAP, 0, x.patch_addr};
+    O2nRewriteTarget x = {text, WORDS, 0x10000000, a, CAP, 0, 0x17800000, NULL, 0};
+    O2nRewriteTarget y = {copy, WORDS, x.text_addr, b, CAP, 0, x.patch_addr, NULL, 0};
     O2nRewritePlan *p = &parallel.mod[0];
     char err[160];
     O2nRewriteStats st;

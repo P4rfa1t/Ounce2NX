@@ -11,7 +11,7 @@ static void check_site(uint32_t i)
     int kind = o2n_rewrite_classify(i, NULL);
     assert(kind == O2N_SITE_LSE);
     O2nRewriteStats st = {0};
-    o2n_rewrite_account(&st, i, kind);
+    o2n_rewrite_account(&st, i, kind, NULL);
     size_t n = o2n_rewrite_stub_words(i, NULL);
     assert(st.sites[kind] == 1 && st.patch_words == n && n > 0 && n < 32);
     for (unsigned pad = 0; pad <= 4; pad += 4) {
@@ -139,7 +139,7 @@ int main(void)
     O2nRewriteStats st = {0};
     for (unsigned k = 0; k < 187116; k++) {
         uint32_t i = k % 38 ? 0xb8210043u : 0xc8a17c43u;
-        o2n_rewrite_account(&st, i, o2n_rewrite_classify(i, NULL));
+        o2n_rewrite_account(&st, i, o2n_rewrite_classify(i, NULL), NULL);
     }
     assert(st.sites[O2N_SITE_LSE] == 187116);
     O2nArenaLayout old = l;

@@ -122,7 +122,7 @@ void tick(std::shared_ptr<CheckJob> j)
         }
         uint64_t done = j->done, total = j->total;
         if (total) {
-            j->sizes->setText(sizeText(done) + " of " + sizeText(total));
+            j->sizes->setText(trf("o2n/update/progress", sizeText(done), sizeText(total)));
             j->bar->set((float)((double)done / (double)total));
         }
         tick(j);
@@ -264,7 +264,7 @@ class ResultPage : public Pane
             addProblems(title);
         }
         if (found > listed) {
-            addText(o2n::ui::tr("o2n/release/and") + std::to_string(found - listed) + " more");
+            addText(trf("o2n/remove/remaining", found - listed));
         }
         if (!j->packed && kept) {
             addText(o2n::ui::tr("o2n/release/if_a_problem_stays_use_remove_files_on_that_part_then"));
@@ -345,7 +345,7 @@ class ResultPage : public Pane
         // being closed.
         brls::sync([ok, removed, folder = j->folder] {
             brls::Application::popActivity(brls::TransitionAnimation::FADE, [ok, removed, folder] {
-                reloadGame(folder, categoryFiles(), o2n::ui::tr("o2n/release/check_files")); // what is missing now
+                reloadGame(folder, categoryFiles(), ROW_CHECK_FILES); // what is missing now
                 if (ok) {
                     alert(o2n::ui::trf("o2n/release/files_removed", removed),
                           o2n::ui::tr("o2n/release/copy_again"));
@@ -360,7 +360,7 @@ class ResultPage : public Pane
 
 void showResult(std::shared_ptr<CheckJob> j)
 {
-    openGamePage(gameIndex(j->folder), o2n::ui::tr("o2n/release/check_files"), new ResultPage(j));
+    openGamePage(gameIndex(j->folder), ROW_CHECK_FILES, new ResultPage(j));
 }
 }
 

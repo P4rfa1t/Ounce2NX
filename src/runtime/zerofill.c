@@ -9,7 +9,7 @@ O2nZeroFill g_o2n_zero_fill;
 static void fill(void *ctx, uint64_t addr, uint64_t size)
 {
     (void)ctx;
-    o2n_memset_orig((void *)(uintptr_t)addr, 0, (size_t)size);
+    o2n_memset_fill((void *)(uintptr_t)addr, 0, (size_t)size);
 }
 
 void *o2n_zero_fill(void *dst, int c, size_t n)

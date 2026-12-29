@@ -7,6 +7,7 @@
 
 #include "o2n/arena.h"
 #include "o2n/config.h"
+#include "o2n/cpuload.h"
 #include "o2n/dumpmode.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
@@ -41,19 +42,23 @@
 #define FB_COUNT 2
 /* The NVN replay and deko3d run on this thread. It stands in for the
    system's graphics services, which run in other processes, so it runs
-   above every game thread (the game uses 28..59) and may use all three
-   cores; it blocks whenever it has no request. At the game's main thread
-   priority (44) and on core 0 only, a spinning game thread could starve it.
-   Ideal core 2: the game's main thread is on core 0. With fourth_core on or
-   service (the 4th CPU core setting, whose default the profile gives;
+   above every game thread (the game uses 28..59); it blocks whenever it has
+   no request. At the game's main thread priority (44) and on core 0 only, a
+   spinning game thread could starve it. With fourth_core on or service (the
+   4th CPU core setting, whose default the profile gives;
    g_o2n_gate.service3) its ideal core is 3, where Horizon runs its system
-   services. "on" allows migration to idle cores. "service" pins replay
-   to core 3 at the NPDM priority ceiling and blocks on the work bell. */
+   services: the game's workers then keep their cores while it replays. The
+   kernel moves it to another core that goes idle while a system service
+   holds core 3.
+   It keeps off one of the cores 0..2: the one with the most work of game
+   threads that may use no other core, at first the main thread's. Such a
+   thread cannot move away and waits as long as this one is there: a main
+   thread that a frame waited for lost up to 4.3 ms of the frame that way.
+   Every other thread the kernel moves to a free core. */
 #define SERVICE_STACK 0x20000
 #define SERVICE_PRIORITY 26
 #define SERVICE_PINNED_PRIORITY 24
-#define SERVICE_CORE 2
-#define SERVICE_CORE_MASK 0x7
+#define SERVICE_LOOK_NS 2000000000ull /* how often the tied work is measured */
 
 static Framebuffer g_boot_fb;
 static Framebuffer g_game_fb;
@@ -69,6 +74,7 @@ static bool g_display_closed;
 static Framebuffer *g_cur; /* where SHOW presents */
 static u64 g_aruid;
 static Thread g_thread;
+static int g_keep_off; /* the core of 0..2 the service thread keeps off */
 
 void __real___nx_win_init(void);
 void __real___nx_win_exit(void);
@@ -568,6 +574,61 @@ static void service_main(void *arg)
     }
 }
 
+static uint32_t service_mask(void)
+{
+    if (g_o2n_gate.service3 && !g_o2n_gate.core3) {
+        return 8;
+    }
+    return (g_o2n_gate.service3 ? 0xFu : 0x7u) & ~(1u << g_keep_off);
+}
+
+static int service_ideal(void)
+{
+    return g_o2n_gate.service3 ? 3 : g_keep_off == 2 ? 1 : 2;
+}
+
+void o2n_gfx_service_cores(void)
+{
+    static O2nCpuTable seen;
+    static u64 last;
+    const u64 now = armGetSystemTick();
+    if (service_mask() == 8 || !o2n_gfx_service_handle() ||
+        armTicksToNs(now - last) < SERVICE_LOOK_NS) {
+        return;
+    }
+    uint32_t handles[O2N_GATE_MAX_THREADS];
+    const uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
+    uint64_t work[3] = {0, 0, 0};
+    o2n_cpu_begin(&seen);
+    for (uint32_t i = 0; i < n; i++) {
+        u64 tid = 0, cpu = 0, mask = 0;
+        s32 ideal = 0;
+        if (R_FAILED(svcGetThreadId(&tid, handles[i])) ||
+            R_FAILED(svcGetInfo(&cpu, InfoType_ThreadTickCount, handles[i], UINT64_MAX)) ||
+            R_FAILED(svcGetThreadCoreMask(&ideal, &mask, handles[i]))) {
+            continue;
+        }
+        const uint64_t d = o2n_cpu_delta(&seen, tid, cpu);
+        for (int c = 0; c < 3; c++) {
+            work[c] += mask == 1u << c ? d : 0;
+        }
+    }
+    const u64 span = now - last;
+    const bool first = !last; /* the threads' whole time so far */
+    last = now;
+    const int off = first ? g_keep_off : o2n_tied_core(g_keep_off, work, span);
+    if (off == g_keep_off) {
+        return;
+    }
+    const int before = g_keep_off;
+    g_keep_off = off;
+    Result rc = svcSetThreadCoreMask(g_thread.handle, service_ideal(), service_mask());
+    O2N_INFO("gfx: service thread off core %d now, not core %d (cores 0x%x, 0x%x): threads tied to "
+             "the cores 0, 1 and 2 ran %u, %u and %u%% of the time",
+             off, before, service_mask(), rc, (unsigned)(work[0] * 100 / span),
+             (unsigned)(work[1] * 100 / span), (unsigned)(work[2] * 100 / span));
+}
+
 uint32_t o2n_gfx_service_handle(void)
 {
     return __atomic_load_n(&g_o2n_gfx.ready, __ATOMIC_ACQUIRE) ? g_thread.handle : 0;
@@ -1012,33 +1073,30 @@ bool o2n_gfx_service_start(void)
         return false;
     }
     drop_kept();
-    int core = g_o2n_gate.service3 ? 3 : SERVICE_CORE;
-    bool pinned = g_o2n_gate.service3 && !g_o2n_gate.core3;
-    int priority = pinned ? SERVICE_PINNED_PRIORITY : SERVICE_PRIORITY;
-    uint32_t mask = pinned ? 8 : g_o2n_gate.service3 ? 0xF : SERVICE_CORE_MASK;
-    rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, priority, core);
-    if (R_FAILED(rc) && pinned) {
+    g_keep_off = g_o2n_gate.main_core < 3 ? g_o2n_gate.main_core : 0;
+    int priority = service_mask() == 8 ? SERVICE_PINNED_PRIORITY : SERVICE_PRIORITY;
+    rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, priority,
+                      service_ideal());
+    if (R_FAILED(rc) && priority == SERVICE_PINNED_PRIORITY) {
         priority = SERVICE_PRIORITY;
-        rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, priority, core);
+        rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, priority,
+                          service_ideal());
     }
     if (R_FAILED(rc) && g_o2n_gate.service3) {
         /* fourth_core: the kernel did not take core 3 (the process's mask
            allows it); the thread goes where it goes without the setting. */
+        g_o2n_gate.service3 = false;
         O2N_ERR("gfx: service thread on core 3: 0x%x; it runs on core %d (fourth_core has no "
                 "effect)",
-                rc, SERVICE_CORE);
-        g_o2n_gate.service3 = false;
-        core = SERVICE_CORE;
-        mask = SERVICE_CORE_MASK;
+                rc, service_ideal());
         rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, SERVICE_PRIORITY,
-                          core);
+                          service_ideal());
     }
     if (R_SUCCEEDED(rc)) {
-        /* -3: keep the ideal core when setting affinity. */
-        Result mrc = svcSetThreadCoreMask(g_thread.handle, -3, mask);
+        Result mrc = svcSetThreadCoreMask(g_thread.handle, service_ideal(), service_mask());
         if (R_FAILED(mrc)) {
-            O2N_ERR("gfx: service thread core mask 0x%x: 0x%x; it stays on core %d", mask, mrc,
-                    core);
+            O2N_ERR("gfx: service thread core mask 0x%x: 0x%x; it stays on core %d",
+                    service_mask(), mrc, service_ideal());
         }
         rc = threadStart(&g_thread);
         if (R_FAILED(rc)) {
@@ -1050,7 +1108,9 @@ bool o2n_gfx_service_start(void)
         return false;
     }
     __atomic_store_n(&g_o2n_gfx.ready, true, __ATOMIC_RELEASE);
-    O2N_INFO("gfx: service thread up (aruid 0x%lx, priority %d, cores 0x%x, ideal core %d)",
-             (unsigned long)g_aruid, priority, mask, core);
+    O2N_INFO("gfx: aruid 0x%lx; %ux%u framebuffer x%u on the boot layer (%u bytes each), "
+             "service thread up (priority %d, cores 0x%x, ideal core %d)",
+             (unsigned long)g_aruid, FB_WIDTH, FB_HEIGHT, FB_COUNT, g_boot_fb.fb_size,
+             priority, service_mask(), service_ideal());
     return true;
 }

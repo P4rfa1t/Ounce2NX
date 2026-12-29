@@ -29,7 +29,7 @@ python3 -I scripts/pack-game.py new <dump>/updates/<version>/exefs "<Name>" <fol
 Then:
 
 1. [Build the shader pack](#shader-pack), and the [movies](#movies) if the
-   game needs them.
+  game needs them.
 2. [Build and install the title](#title).
 
 ### A dump in a NUP file
@@ -64,62 +64,62 @@ ahead of time into the game's shader pack. The time, disk space and memory
 this takes depend on the game. Keep the outputs outside the checkout.
 
 1. Games that load code at run time (such as Mario Tennis Fever) keep
-   shaders in those modules. The module dump saves them on the console:
+  shaders in those modules. The module dump saves them on the console:
 
-   ```bash
-   python3 -I scripts/pack-game.py pack games/<folder> --module-dump
-   ```
+  ```bash
+  python3 -I scripts/pack-game.py pack games/<folder> --module-dump
+  ```
 
-   Install it like a title and start it. When its screen says it is done:
+  Install it like a title and start it. When its screen says it is done:
 
-   ```bash
-   python3 -I scripts/sdftp.py pull-modules games/<folder>
-   ```
+  ```bash
+  python3 -I scripts/sdftp.py pull-modules games/<folder>
+  ```
 
-   The modules land in `modules/` next to the dump's `exefs`. Fetch them
-   again after a game update.
+  The modules land in `modules/` next to the dump's `exefs`. Fetch them
+  again after a game update.
 
 2. For Oodle-compressed Unreal archives, build the optional
-   [host decoder](../tools/shaders/ooz/README.md) first with
-   `bash scripts/build-ooz.sh`. Extract the shaders:
+  [host decoder](../tools/shaders/ooz/README.md) first with
+  `bash scripts/build-ooz.sh`. Extract the shaders:
 
-   ```bash
-   external/shader-venv/bin/python3 -I tools/shaders/o2n_shextract.py \
+  ```bash
+  external/shader-venv/bin/python3 -I tools/shaders/o2n_shextract.py \
        <dump>/updates/<version>/exefs <dump>/updates/<version>/romfs <extract dir>
-   ```
+  ```
 
-   With DLC, put `--romfs dlc<index>=<dump>/dlc/<id>/<version>/romfs`
-   before the folders for each one (`dlc2` for an ID ending in `002`), so a
-   DLC turned on later needs no new pack.
+  With DLC, put `--romfs dlc<index>=<dump>/dlc/<id>/<version>/romfs`
+  before the folders for each one (`dlc2` for an ID ending in `002`), so a
+  DLC turned on later needs no new pack.
 
 3. Translate, compile and pack them:
 
-   ```bash
-   python3 -I tools/shaders/o2n_shbuild.py --profile games/<folder> \
+  ```bash
+  python3 -I tools/shaders/o2n_shbuild.py --profile games/<folder> \
        --pack <pack dir>/shaders.pack <extract dir> <work dir>
-   ```
+  ```
 
-   A rerun continues where it stopped. Options: `-j N` processes at once
-   (default: every CPU thread but two), `--mem-gib N` memory for compiles
-   (default: the free memory minus 2 GiB, at least half of it), `--best-of-two`
-   builds each shader a second way and keeps the better one (much slower, very
-   small gain). Shaders that failed are listed in `<work dir>/failed.txt`.
+  A rerun continues where it stopped. Options: `-j N` processes at once
+  (default: every CPU thread but two), `--mem-gib N` memory for compiles
+  (default: the free memory minus 2 GiB, at least half of it), `--best-of-two`
+  builds each shader a second way and keeps the better one (much slower, very
+  small gain). Shaders that failed are listed in `<work dir>/failed.txt`.
 
-   After an update of Ounce2NX, a rerun compiles only the shaders its new
-   compiler changes, plus the ones that failed. With
-   `--fix-pack`, a rerun writes only the shaders that differ from the pack
-   already there, to `shaders.fix.pack` next to it, and leaves the pack as
-   it is. The fix pack holds every change since the pack was written. Once
-   the changes pass a quarter of the pack, the whole pack is written again
-   and the fix pack removed. Without `--fix-pack`, the whole pack is written
-   and a fix pack next to it removed.
+  After an update of Ounce2NX, a rerun compiles only the shaders its new
+  compiler changes, plus the ones that failed. With
+  `--fix-pack`, a rerun writes only the shaders that differ from the pack
+  already there, to `shaders.fix.pack` next to it, and leaves the pack as
+  it is. The fix pack holds every change since the pack was written. Once
+  the changes pass a quarter of the pack, the whole pack is written again
+  and the fix pack removed. Without `--fix-pack`, the whole pack is written
+  and a fix pack next to it removed.
 
-   Each build writes `shaders.uam.json` next to the pack. Keep the two
-   together: the desktop app reads it to tell when the pack needs building
-   again.
+  Each build writes `shaders.uam.json` next to the pack. Keep the two
+  together: the desktop app reads it to tell when the pack needs building
+  again.
 
 4. Set `shader_pack = <pack dir>/shaders.pack` in
-   `games/<folder>/local.ini`.
+  `games/<folder>/local.ini`.
 
 A shader pack holds code made from your dump. Do not share it.
 
@@ -159,7 +159,8 @@ three pictures per four refreshes, with repeating holds of 1, 1 and 2
 refreshes (22.22 ms per picture on average).
 
 Frame generation makes extra frames between a game's own when its profile
-supports it. It needs a file made from the `Lossless.dll` of your own copy of
+supports it, including Pokopia and Donkey Kong Bananza. It needs a file
+made from the `Lossless.dll` of your own copy of
 Lossless Scaling 3.2.2 or 3.3 (needs `make shader-tools`):
 
 ```bash
@@ -195,8 +196,9 @@ python3 -I scripts/o2n_nspinstall.py lan "build/games/<Name>.nsp" --console <con
 USB needs libusb and [access to the console](gui.md#usb). Other installers take
 the same NSP: [The NSP file](gui.md#the-nsp-file).
 
-When only Ounce2NX changed since the last build, a small update is enough. It
-installs over the title on the console:
+When only Ounce2NX changed since the last build, a small update is enough. The
+console can make it itself ([Updating](gui.md#updating)). Or build it here and
+install it over the title:
 
 ```bash
 python3 -I scripts/pack-game.py pack games/<folder> --update   # build/games/<Name> Update.nsp
@@ -234,6 +236,7 @@ Linux: `gio` and gvfs-mtp), or
 | `push-movies <profile>` | the movie pack only |
 | `push-ini <profile>` | the game's `game.ini` only (after a profile change) |
 | `push-settings` | the settings app |
+| `push-keys [<prod.keys>]` | the console keys that updating titles on the console needs |
 | `push-fg-pack <file>` | the frame generation file |
 | `pull-modules <profile>` | the modules the runtime saved |
 | `pull-logs [dir] [--game <profile>]` | the logs, into `private/logs/` by default |
@@ -316,10 +319,11 @@ start.
 | **Game** | the game's own options, its language, version and DLC |
 | **Performance** | console mode, clocks in handheld mode, memory |
 | **Extras** | start screen, status overlay, video recording |
-| **Files** | check the game's files, remove them |
+| **Files** | update the title, check the game's files, remove them |
 | **Advanced** | logs, tools for finding problems, reset all settings |
 
-**System** installs titles, shows the SD card on your computer over USB,
+**System** installs titles, updates Ounce2NX and your installed titles
+([Updating](gui.md#updating)), shows the SD card on your computer over USB,
 refreshes the icons on the home screen and deletes logs.
 
 Back up your save before you switch to an older version of a game: it may not
@@ -361,6 +365,8 @@ python3 -I scripts/sdftp.py pull-logs --game <profile>
 ```
 
 Each game keeps its logs in `games/<folder>/logs/` on the SD card.
-`last.log` is the latest start, `prev.log` the one before. Runtime log
-writes and SD syncs are batched. Profile overrides and defaults are
-listed in [SD writes and memory packing](engine-switches.md).
+`last.log` is the latest start, `prev.log` the one before. After a crash, the
+next start keeps that log as `crash.log`, and it stays there until the next
+crash.
+Runtime log writes and SD syncs are batched. Profile overrides and defaults
+are listed in [SD writes and memory packing](engine-switches.md).

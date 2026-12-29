@@ -8,8 +8,9 @@ calls and services, and the graphics.
 
 ### Which games work?
 
-Those with a profile in [`games/`](../games/): Pokopia, Mario Tennis
-Fever, Fast Fusion, Mewgenics and Donkey Kong Bananza (experimental).
+See the [profile list](../README.md#games) for supported and experimental
+games and the [hardware results](../README.md#switch-1-hardware-results)
+for the tested versions.
 
 ### Does it work on stock firmware?
 
@@ -18,9 +19,21 @@ signature patches.
 
 ### Why do I need my console's keys?
 
-Console keys are used to pack the title (NSP) on your PC. Encrypted
-Unreal archives use a separate [local key file](profile.md#localini).
-Never share your keyset.
+Console keys are used to pack the title (NSP) on your PC and update titles
+on the console. Reading the dump needs no keys. Encrypted Unreal archives
+use a separate [local key file](profile.md#localini). Never share your keyset.
+
+### How do I update?
+
+On the Switch, open **Ounce2NX** in the homebrew menu, then **System**. **Update
+Ounce2NX** updates the app, **Update titles** your installed games. More in
+[Updating](gui.md#updating).
+
+### What does "Rebuild recommended" mean?
+
+The new version makes the game's shader pack, movies or menu pictures
+differently. You can keep playing. To get the new ones, build the parts named
+under **Files** again in the desktop app, then the title, and install it.
 
 ### Why does building the shader pack take so long?
 
@@ -59,13 +72,13 @@ then **Refresh HOME menu icons**.
 ### How do I get frame generation?
 
 It makes extra frames between the game's own, so motion looks smoother. It
-is optional, and only Donkey Kong Bananza has it so far. You need Lossless
-Scaling 3.2.2 or 3.3:
+is optional, and only Donkey Kong Bananza and Pokopia have it so far. You need
+Lossless Scaling 3.2.2 or 3.3:
 
 1. In the desktop app, open the game and choose your `Lossless.dll` in the
-   **Frame generation** step.
+  **Frame generation** step.
 2. Build and install the title again. With the game files on the SD card, copy
-   the changes instead.
+  the changes instead.
 
 It is then on. To change it or turn it off, open the game in the **Ounce2NX**
 app on the Switch, then **Graphics**, **Frame generation**.
@@ -78,8 +91,8 @@ The **Console mode** setting selects the mode reported to the game.
 
 ### What is the Ounce2NX app in the homebrew menu for?
 
-It changes each game's settings. It does not start games: each game starts
-from the home screen as its own title.
+It installs and updates titles and changes each game's settings. It does not
+start games: each game starts from the home screen as its own title.
 
 ### Is there a version for Windows or Mac?
 
@@ -89,8 +102,9 @@ Yes, for Windows 10 and 11 and for Macs with Apple silicon. See
 ### How do I report a problem?
 
 Play until the problem shows. Then open **Console** in the desktop app and
-fetch the logs. Share `last.log`, never game files. If there is no log, set
-**Advanced**, **Log detail** to **Normal** in the game's settings.
+fetch the logs. Share `last.log`, never game files. If the game crashed and
+you have started it again since, share `crash.log` instead. If there is no
+log, set **Advanced**, **Log detail** to **Normal** in the game's settings.
 
 ### Does it support piracy?
 

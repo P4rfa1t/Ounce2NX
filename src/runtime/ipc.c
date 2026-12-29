@@ -3512,8 +3512,9 @@ static bool aud_command(O2nIpcCall *c, void *msg, size_t cap)
            whether any entry was written (as nxnative answers it).
      2100  RequestLoadNxFont: the game hands over a buffer as transfer
            memory for the Switch 1 fonts and gets a new session object back.
-           Not implemented (it needs that object's interface): answered with
-           0x1ba0a and logged, as is any other command from 2000 up.
+           Hooks answer that function and the lookups after it (s2only.c),
+           so it does not come here from them; if it does, it is answered
+           with 0x1ba0a and logged, as is any other command from 2000 up.
    The Switch 1 font calls of the Switch 2 SDK (GetSharedFontLoadState,
    GetSharedFontAddress, GetSharedFontSize) go through 2010 too. Commands
    below 2000 are Switch 1 commands and go to the service. */
@@ -3620,6 +3621,31 @@ static void pl_entry(uint8_t *e, uint32_t type, uint32_t offset, uint32_t size)
     e[0] = (uint8_t)type;
     o2n_wr32(e + 4, offset);
     o2n_wr32(e + 8, size);
+}
+
+/* hid command 220 is the Switch 2's IsOunceVibrationDeviceMounted, the call
+   behind nn::hid::IsOunceVibrationDeviceMounted (command 211 asks the same
+   for a Switch 1 controller): whether a controller with the Switch 2's
+   vibration is there. A Switch 1's hid does not know it and closes the
+   session: this command and every hid command after it fail with "session
+   closed" (kernel 0xf601), and the SDK aborts with 2011-0301. Answered here:
+   no, in the one byte the SDK reads, so the game keeps to the vibration the
+   console's controllers have. */
+#define HID_IS_OUNCE_VIBRATION_MOUNTED 220u
+
+static bool hid_ounce_mounted(O2nIpcCall *c, void *msg, size_t cap)
+{
+    static const uint8_t k_no[4];
+    if (!write_plain_reply(msg, cap, 0, k_no, sizeof(k_no), NULL, 0)) {
+        return false;
+    }
+    if (first_seen(O2N_IF_NONE, HID_IS_OUNCE_VIBRATION_MOUNTED, 9)) {
+        O2N_INFO("ipc %s command 220 (Switch 2: whether a controller with its vibration is "
+                 "there): answered no, nothing sent",
+                 c->name);
+    }
+    c->local = true;
+    return true;
 }
 
 static bool pl_command(O2nIpcCall *c, void *msg, size_t cap)
@@ -4683,6 +4709,9 @@ static bool hid_command(O2nIpcCall *c, void *msg, size_t cap)
     }
     uint32_t h0 = o2n_rd32(msg), h1 = o2n_rd32((uint8_t *)msg + 4);
     unsigned words = h1 & 1023;
+    if (!r->domain && r->cmd == HID_IS_OUNCE_VIBRATION_MOUNTED) {
+        return hid_ounce_mounted(c, msg, cap);
+    }
     if (o2n_vib_fallback(r->cmd)) {
         if (first_seen(O2N_IF_NONE, r->cmd, 11)) {
             unsigned overhead = 8 + (r->domain ? 4 + r->num_in_objects : 0);
@@ -5255,6 +5284,37 @@ static bool opus_command(O2nIpcCall *c, void *msg, size_t cap)
     return true;
 }
 
+/* Switch 2 services a Switch 1 does not have. sm lets a request for a name
+   nobody registered wait until somebody does, so the game would wait for
+   ever. It gets sm's NotRegistered at once instead, and the SDK goes its own
+   way for a service it cannot open.
+     auddmg:u  the audio device manager (nn::audio::devmgr: a virtual input
+               device list among others). */
+static const char *const k_s2_only_services[] = {"auddmg:u"};
+#define SM_RC_NOT_REGISTERED 0xE15u
+
+static bool sm_absent(O2nIpcCall *c, void *msg, size_t cap)
+{
+    bool absent = false;
+    for (unsigned k = 0; k < O2N_ARRAY_SIZE(k_s2_only_services); k++) {
+        absent |= o2n_strcmp(c->sm_name, k_s2_only_services[k]) == 0;
+    }
+    if (!absent || !c->req.tipc || cap < 12) {
+        return false;
+    }
+    /* A TIPC reply: the request's type, one data word (the result), no handles. */
+    uint8_t *b = (uint8_t *)msg;
+    o2n_memset(b, 0, 12);
+    o2n_wr32(b, c->req.type);
+    o2n_wr32(b + 4, 1);
+    o2n_wr32(b + 8, SM_RC_NOT_REGISTERED);
+    O2N_INFO("ipc sm: \"%s\" is a Switch 2 service a Switch 1 lacks; answered NotRegistered "
+             "(0x%x) at once instead of waiting in sm",
+             c->sm_name, SM_RC_NOT_REGISTERED);
+    c->local = true;
+    return true;
+}
+
 /* With a packed title, whether IFileSystemProxy command cmd opens the
    title's own data (o2n_ipc_set_title_romfs; the numbers are libnx's:
    2 OpenDataFileSystemByCurrentProcess, 200 OpenDataStorageByCurrentProcess,
@@ -5281,6 +5341,9 @@ static bool title_data_refused(const O2nIpcCall *c, uint32_t cmd)
 bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, uint32_t *n_close)
 {
     *n_close = 0;
+    if (c->sm_get && sm_absent(c, msg, cap)) {
+        return true;
+    }
     if (opus_command(c, msg, cap)) {
         return true;
     }
@@ -5513,6 +5576,107 @@ reply:
         close_out[(*n_close)++] = c->req.handles[k];
     }
     c->local = true;
+    return true;
+}
+
+/* --- fsp-srv: the game's temporary storage (o2n/ipc.h) ---------------------
+   An open request (51, 53) holds the space ID, padding to 8 bytes, then the
+   SaveDataAttribute: the program ID (0: the caller's own), the user, a
+   system save ID, and at 0x20 the type. */
+#define FS_RC_TARGET_NOT_FOUND 0x7D402u /* 2002-1002 */
+/* A result's module and description. fs numbers its failures in the bits
+   above them. */
+#define RC_VALUE(rc) ((rc) & 0x3FFFFFu)
+#define SAVE_ATTR 0x40u
+#define SAVE_TYPE_TEMPORARY 4u
+#define SAVE_SPACE_TEMPORARY 3u
+#define TEMP_STORAGE_MSG 0x100u
+/* The size when the profile names none. The console takes all of it from its
+   storage at once. */
+#define TEMP_STORAGE_BYTES (16ull << 20)
+static uint64_t g_temp_program, g_temp_bytes;
+
+void o2n_ipc_set_temporary_storage(uint64_t program, uint64_t bytes)
+{
+    g_temp_program = program;
+    g_temp_bytes = bytes;
+}
+
+/* fsp-srv 22 CreateSaveDataFileSystem on the call's session: a storage of
+   bytes with attribute attr. The kernel's or the service's result. */
+static uint32_t temp_storage_make(const O2nIpcCall *c, void *msg, size_t cap,
+                                  const uint8_t *attr, uint64_t bytes)
+{
+    uint8_t *b = (uint8_t *)msg;
+    const uint32_t dom = c->req.domain ? 16 : 0, data = 16 + SAVE_ATTR + 0x40 + 0x10;
+    o2n_memset(b, 0, TEMP_STORAGE_MSG);
+    o2n_wr32(b, 4);                         /* Request */
+    o2n_wr32(b + 4, (16 + dom + data) / 4); /* with the padding to 16 bytes */
+    if (dom) {
+        b[16] = 1; /* SendMessage */
+        b[18] = (uint8_t)data;
+        o2n_wr32(b + 20, c->req.object_id);
+    }
+    uint8_t *h = b + 16 + dom, *p = h + 16;
+    o2n_wr32(h, MAGIC_SFCI);
+    o2n_wr32(h + 8, 22);
+    o2n_memcpy(p, attr, SAVE_ATTR);
+    if (!o2n_rd64(p)) {
+        o2n_wr64(p, g_temp_program);
+    }
+    /* SaveDataCreationInfo: size, no journal, the block size, the owner, no
+       flags, the space. SaveDataMetaInfo after it stays 0: none. */
+    uint8_t *info = p + SAVE_ATTR;
+    o2n_wr64(info, bytes);
+    o2n_wr64(info + 0x10, 0x4000);
+    o2n_wr64(info + 0x18, g_temp_program);
+    info[0x24] = SAVE_SPACE_TEMPORARY;
+    uint32_t rc = c->send(c->send_ctx, c->handle, msg, cap);
+    if (rc) {
+        return rc;
+    }
+    O2nIpcMsg r;
+    if (o2n_ipc_parse(msg, cap, O2N_IPC_RESPONSE_CMIF, &r) != 0 || !r.cmif) {
+        return O2N_IPC_RC_UNKNOWN_COMMAND;
+    }
+    return r.result;
+}
+
+bool o2n_ipc_temporary_storage(const O2nIpcCall *c, void *msg, size_t cap, uint32_t *rc)
+{
+    if (!c->fs || !c->send || !g_temp_program || cap < TEMP_STORAGE_MSG || !c->req.cmif ||
+        c->req.control || (c->req.cmd != 51 && c->req.cmd != 53) ||
+        (c->req.domain && (c->req.domain_cmd != 1 || c->iface != O2N_IF_FS_PROXY))) {
+        return false;
+    }
+    O2nIpcMsg m;
+    if (o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &m) != 0 || !m.payload ||
+        m.payload_size < 8 + SAVE_ATTR ||
+        (size_t)(m.payload - (const uint8_t *)msg) + 8 + SAVE_ATTR > TEMP_STORAGE_MSG ||
+        m.payload[0] != SAVE_SPACE_TEMPORARY || m.payload[8 + 0x20] != SAVE_TYPE_TEMPORARY) {
+        return false;
+    }
+    uint8_t keep[TEMP_STORAGE_MSG];
+    const uint8_t *attr = keep + (m.payload - (const uint8_t *)msg) + 8;
+    o2n_memcpy(keep, msg, sizeof(keep));
+    *rc = c->send(c->send_ctx, c->handle, msg, cap);
+    O2nIpcMsg r;
+    if (*rc || o2n_ipc_parse(msg, cap, O2N_IPC_RESPONSE_CMIF, &r) != 0 || !r.cmif ||
+        RC_VALUE(r.result) != FS_RC_TARGET_NOT_FOUND) {
+        return true;
+    }
+    const uint64_t bytes = g_temp_bytes ? g_temp_bytes : TEMP_STORAGE_BYTES;
+    const uint32_t made = temp_storage_make(c, msg, cap, attr, bytes);
+    if (made) {
+        O2N_ERR("ipc %s: the game's temporary storage is missing and could not be made: 0x%x",
+                c->name, made);
+    } else {
+        O2N_INFO("ipc %s: made the game's temporary storage, %lu MiB, for %016lx", c->name,
+                 (unsigned long)(bytes >> 20), (unsigned long)g_temp_program);
+    }
+    /* Again, also after a failure: the game gets the service's own answer. */
+    o2n_memcpy(msg, keep, sizeof(keep));
+    *rc = c->send(c->send_ctx, c->handle, msg, cap);
     return true;
 }
 

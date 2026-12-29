@@ -1,14 +1,15 @@
 #include "o2n/hook.h"
 
-#include "o2n/log.h"
 #include "o2n/dump.h"
+#include "o2n/log.h"
 #include "o2n/util.h"
 
 #define SYM_SIZE 24
 #define STT_OBJECT 1
 #define STT_FUNC 2
 
-/* Open addressing only for the names requested before the boot scan. */
+/* The catalog (hook.h): a hash table with open addressing of the names
+   requested, each with its offset in every indexed module (0: not there). */
 #define REQUESTS 512
 typedef struct {
     const char *name;
@@ -128,6 +129,7 @@ static uint64_t find_sym(const uint8_t *img, uint64_t img_size, const O2nNsoHead
             if (s && s->name) {
                 return s->offset[m];
             }
+            O2N_DEBUG("hook: %s was not requested, so the symbol table is searched", name);
             break;
         }
     }
@@ -271,6 +273,7 @@ bool o2n_hook_install_probe_at(uint8_t *img, uint64_t text_size, uint64_t img_ad
         o2n_snprintf(err, errsz, "the instruction there (0x%08x) cannot move: %s", insn, why);
         return false;
     }
+    t = o2n_rewrite_area(t, img_addr + off);
     t->patch_used = O2N_ALIGN_UP(t->patch_used, 2);
     if (t->patch_used + O2N_PROBE_VENEER_WORDS > t->patch_cap) {
         o2n_snprintf(err, errsz, "patch area full");
@@ -321,6 +324,7 @@ bool o2n_hook_install_at(uint8_t *img, uint64_t text_size, uint64_t img_addr, O2
         o2n_snprintf(err, errsz, "+0x%lx is not in text", (unsigned long)off);
         return false;
     }
+    t = o2n_rewrite_area(t, img_addr + off);
     t->patch_used = O2N_ALIGN_UP(t->patch_used, 2);
     if (t->patch_used + O2N_HOOK_VENEER_WORDS > t->patch_cap) {
         o2n_snprintf(err, errsz, "patch area full");
@@ -358,6 +362,7 @@ bool o2n_hook_install_wrap_at(uint8_t *img, uint64_t text_size, uint64_t img_add
         o2n_snprintf(err, errsz, "the instruction there (0x%08x) cannot move: %s", insn, why);
         return false;
     }
+    t = o2n_rewrite_area(t, img_addr + off);
     uint64_t used = O2N_ALIGN_UP(t->patch_used, 2);
     if (used + O2N_HOOK_WRAP_WORDS > t->patch_cap) {
         o2n_snprintf(err, errsz, "patch area full");

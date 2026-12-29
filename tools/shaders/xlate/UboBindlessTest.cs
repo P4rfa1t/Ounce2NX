@@ -12,6 +12,17 @@ static class UboBindlessTest
 
     public static int Run()
     {
+        var bindings = new Accessor(Array.Empty<byte>(), Array.Empty<byte>(), new JsonObject(), null) { Glsl = true };
+        bindings.CreateTextureBinding(1 << 20, false);
+        bindings.CreateTextureBinding(1 << 12, false);
+        bindings.CreateImageBinding(1 << 20, false);
+        if (bindings.CreateTextureBinding(1, false).Binding != 0 ||
+            bindings.CreateImageBinding(1, false).Binding != 0)
+        {
+            Console.Error.WriteLine("ubo-bindless: pool arrays consumed static bindings");
+            return 1;
+        }
+
         bool ok = true;
         foreach (Handle handle in Enum.GetValues<Handle>())
         {

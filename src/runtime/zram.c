@@ -14,6 +14,7 @@
 #include "o2n/gfx.h"
 #include "o2n/log.h"
 #include "o2n/mem_wait.h"
+#include "o2n/misalign.h"
 #include "o2n/reclaim.h"
 #include "o2n/reclaim_sched.h"
 #include "o2n/zram.h"
@@ -38,7 +39,7 @@ uint64_t o2n_zram_lend(const O2nLendPlace *places, uint32_t count, uint32_t appl
     return lent;
 }
 
-static bool g_heap_requested, g_gpu_requested, g_attempted;
+static bool g_heap_requested, g_gpu_requested, g_pools_requested, g_attempted;
 static uint64_t g_store_base, *g_pool_tags;
 
 /* Fixed before reserving the hidden range. Only compressed pages are mapped. */
@@ -49,11 +50,12 @@ uint64_t o2n_lzram_store_size(void)
     return g_store_bytes;
 }
 
-void o2n_lzram_configure(bool heap, bool gpu, bool backoff, uint32_t store_mib)
+void o2n_lzram_configure(bool heap, bool gpu, bool pools, bool backoff, uint32_t store_mib)
 {
     g_store_bytes = (store_mib == 64 ? 64ull : 32ull) << 20;
     g_heap_requested = heap;
     g_gpu_requested = gpu;
+    g_pools_requested = pools;
     o2n_lzram_set_hot_backoff(backoff);
     g_o2n_zram.hot_backoff = backoff;
     if (heap || gpu) {
@@ -684,15 +686,16 @@ static void named_fn(void *ctx, uint64_t addr, uint64_t size)
    the game now. Still marked mapped (o2n_commit_drop clears the mark before
    it gives the memory back, then waits while the chunk is busy), named by
    no SVC in flight, outside every NVN pool's GPU memory blocks as they are
-   now and the one being made (o2n_nvn_gpu_held; outside every pool with
-   GPU cold reclamation off), and plain read-write (not a range the game protected). */
+   now and the one being made (o2n_nvn_gpu_held; whole pools when
+   fine-grained backing protection is off), and plain read-write (not a range the game protected). */
 static bool may_take(uint64_t addr, uint64_t size, uint64_t idx)
 {
     O2nCommit *c = &g_o2n_commit;
     /* Recheck after claiming BUSY: a cut or peer drain may have started
        while the supervisor was preparing this copy. */
     if (__atomic_load_n(&g_frozen, __ATOMIC_ACQUIRE) ||
-        o2n_commit_cutting(c, idx) || !o2n_commit_mapped(c, addr) || o2n_commit_has_holes(c, addr)) {
+        o2n_commit_cutting(c, idx) || o2n_commit_block_held(c, idx) ||
+        o2n_misalign_in(addr, size) || !o2n_commit_mapped(c, addr) || o2n_commit_has_holes(c, addr)) {
         return false;
     }
     Named n = {addr, addr + size, false, true, 0, 0, {0, 0, 0}};
@@ -757,8 +760,13 @@ static uint64_t commit_paused(uint64_t addr, uint32_t rec, const O2nReclaimOps *
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     bool pool;
+    /* Revalidate pool policy under BUSY. The boot self-test also uses this
+       path for a non-pool chunk when only GPU cold compression is requested. */
     if (!may_take(addr, size, idx) || o2n_nvn_gpu_held(addr, size, &pool) ||
-        pool != (target != 0) || (pool && target != o2n_nvn_gpu_cold_target(addr, size)) ||
+        ((pool || target) &&
+         !o2n_lzram_chunk_eligible(g_heap_requested, g_pools_requested && o2n_heap_alias_on(),
+                                   g_gpu_requested, pool, target)) ||
+        (target && target != o2n_nvn_gpu_cold_target(addr, size)) ||
         ops->protect(addr, size, false)) {
         __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
         store_free(rec, true);
@@ -775,7 +783,16 @@ static uint64_t commit_paused(uint64_t addr, uint32_t rec, const O2nReclaimOps *
         g_z.changed++;
         return 0;
     }
-    if (ops->unmap(addr, size)) {
+    /* Busy while it is unmapped: a fault meanwhile waits instead of mapping
+       a fresh chunk. A chunk without its mark is being given back by a thread
+       that clears the mark first and looks for a copy after the same fence
+       (o2n_commit_drop, o2n_commit_drop_range); a paused one may be past that
+       look and would leave a copy behind. A paused thread that maps the
+       chunk's whole block would map fresh pages under the copy. */
+    __atomic_store_n(&c->zrec[idx], O2N_ZREC_BUSY, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!o2n_commit_mapped(c, addr) || o2n_commit_block_held(c, idx) ||
+        ops->unmap(addr, size)) {
         __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
         ops->protect(addr, size, true);
         store_free(rec, true);
@@ -1116,12 +1133,11 @@ static uint64_t heap_scan(uint64_t left, bool urgent, bool early, bool runway, b
             continue;
         }
         uint64_t target = 0;
-        if (pool) {
-            if (review || !o2n_gpu_cold_pressure(g_gpu_requested, left) ||
-                !(target = o2n_nvn_gpu_cold_target(addr, size))) {
-                continue;
-            }
-        } else if (!g_heap_requested) {
+        if (pool && !review && o2n_gpu_cold_pressure(g_gpu_requested, left)) {
+            target = o2n_nvn_gpu_cold_target(addr, size);
+        }
+        if (!o2n_lzram_chunk_eligible(g_heap_requested, g_pools_requested && o2n_heap_alias_on(),
+                                      g_gpu_requested, pool, target)) {
             continue;
         }
         if (!read_plain_chunk(addr, size)) {

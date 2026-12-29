@@ -4,6 +4,66 @@ Integration status for `0.1.7.1-r4-dev` as of 2026-12-28. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
 
+## Resume here · 2026-12-29
+
+D14 Option 1 restores only the named-port and process-memory query
+buffers to the lazy SVC table, with transient backing and in-flight
+protection. The named-port diagnostic copy avoids the extra lazy pin.
+D35 Option B restricts Remove all and individual removal plans to the
+game's runtime folder, preserves installer NSPs and partial copies, and
+keeps both Settings translation catalogs. The AArch64 gate object,
+Settings C++ syntax, strict UCRT64 config_ext, gate_affinity, reclaim
+and reclaim_sched tests, and translation checks passed. All eight card
+publication tests passed with ordinary workspace temporary directories;
+the requested direct invocation fails on Windows temporary-directory
+permissions. MSYS2 signal-pipe permissions still block make check-public.
+No Git staging or commits were performed.
+
+D05-C and D06-C separate the GPU cold opt-in from fine-grained GPU backing
+protection. Ordinary heap compression can take unheld CPU-side pool chunks
+when the alias view is active and `zram_pools` is enabled. The lazy heap
+default is direct. Pokopia and Bananza explicitly request aliases, and
+Bananza explicitly enables `zram_pools`. The 64 KiB menu-memory loan still
+requests an alias view. GPU cold candidates and sparse eviction require
+`gpu_cold = on`. D14 and D35 are still awaiting decisions.
+
+All five targeted UCRT64 C11 tests, the GPU cold pool and wave3b memory
+tests, nine runtime wiring tests, AArch64 runtime syntax checks and the
+portable public scan passed. The full `make check-public` target remains
+blocked by MSYS2 signal-pipe permissions. Hardware verification and a
+full Switch build remain pending. No Git staging or commit was performed.
+
+The merge of upstream `78c3e25` into fork `85a7db2` has working-tree
+fixes for TLS diagnostics, replay-keep modes, portable reclaim types, the
+rewrite plan cache and GPU queue configuration. The cached site header is
+version 2 (204 bytes), and the stub ABI is `stubs-4`; CAS spin budgets now
+use each live opcode. Queue defaults remain 32768 entries, x8 initial
+command memory and adaptive spilling, with explicit profile overrides.
+The public title patch builder excludes local.ini at every profile lookup.
+It emits eight versioned patch INIs. Six legacy profiles without a known
+`game_version` are skipped until their own version names are recorded.
+The new Settings update, title and keys pages use both translation catalogs.
+
+All six requested UCRT64 C11 tests passed, as did the rewrite plan, rewrite
+cache, parallel rewrite and NVN P1/P2 tests. The Settings C++ syntax checks,
+AArch64 Clang syntax checks with the local Switch SDK headers, eight runtime
+wiring tests, translation checks, Python AST checks and diff checks passed.
+The full devkitA64 Docker build and public-tree make target are blocked by
+Docker and MSYS2 permissions. Full Python discovery still has widespread
+Windows temporary-file permission failures and the existing RomFS record
+and stale uam source-ID failures. No files have been staged or committed
+by this session; pre-existing unmerged index entries remain.
+
+The approved D01-A, D02-A and D36-C changes point Settings updates to the
+fork releases, compare numeric fork revisions after the base version,
+and use the translated update status directly. On macOS the Python
+backend reuses the legacy work directory if the new default is absent,
+with explicit work paths taking precedence. The UCRT64 C11 update test,
+Settings C++ syntax check, translation check and five focused Python
+tests passed. MSYS2 still cannot create its signal pipe for the public
+tree check. The live Settings download and macOS behavior await testing
+on their respective platforms.
+
 ## Resume here · 2026-12-28
 
 The working tree includes uncommitted changes on `main` at `93d1a9a`.

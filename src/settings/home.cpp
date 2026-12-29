@@ -15,13 +15,23 @@ namespace
 {
 constexpr float GAME_ROW_HEIGHT = 96;
 
-std::string stateName(GameState s)
+// An installed title from an older Ounce2NX says from which one, or that
+// Update title does not bring all that is new.
+bool oldTitle(int index)
 {
-    switch (s) {
+    const Game& g = games()[index];
+    return gameState(index) == GameState::Installed && (g.old || !g.rebuild.empty());
+}
+
+std::string stateText(int index)
+{
+    switch (gameState(index)) {
     case GameState::Running:
         return o2n::ui::tr("o2n/game/running");
     case GameState::Installed:
-        return o2n::ui::tr("o2n/game/installed");
+        return !oldTitle(index)                    ? tr("o2n/game/installed")
+               : !games()[index].rebuild.empty() ? tr("o2n/update/rebuild")
+                                                 : trf("o2n/update/built", games()[index].built);
     case GameState::NotInstalled:
         return o2n::ui::tr("o2n/release/not_installed");
     case GameState::FilesMissing:
@@ -32,9 +42,11 @@ std::string stateName(GameState s)
     return "";
 }
 
-NVGcolor stateColor(GameState s)
+NVGcolor stateColor(int index)
 {
-    return s == GameState::Running        ? color::good()
+    GameState s = gameState(index);
+    return oldTitle(index)                ? color::warn()
+           : s == GameState::Running      ? color::good()
            : s == GameState::FilesMissing ? color::bad()
                                           : color::secondary();
 }
@@ -124,9 +136,8 @@ void homeHeader(Screen* s)
 void gameHeader(Screen* s, int index)
 {
     const Game& g = games()[index];
-    GameState state = gameState(index);
     s->setHeader(new GameIcon(g, HEADER_ICON), g.displayName());
-    s->setState(stateName(state), stateColor(state));
+    s->setState(stateText(index), stateColor(index));
 }
 
 void openGame(const std::string& folder)
@@ -176,10 +187,9 @@ void GameRow::refresh()
         setVisibility(brls::Visibility::GONE);
         return;
     }
-    GameState s = gameState(index);
     name->setText(games()[index].displayName());
-    state->setText(stateName(s));
-    state->setTextColor(stateColor(s));
+    state->setText(stateText(index));
+    state->setTextColor(stateColor(index));
     state->setVisibility(state->getFullText().empty() ? brls::Visibility::GONE
                                                       : brls::Visibility::VISIBLE);
 }
@@ -217,6 +227,12 @@ void showHome(int at)
 
 void openFirstScreen()
 {
+    ROW_UPDATE = tr("o2n/update/app");
+    ROW_LOOKS_ITSELF = tr("o2n/update/automatic");
+    ROW_UPDATE_TITLE = tr("o2n/update/title");
+    ROW_CHECK_FILES = tr("o2n/release/check_files");
+    CATEGORY_FILES = categoryFiles();
+
     int only = titleGame();
     auto s = new Screen(only < 0 ? homeTabs() : gameTabs(only, true));
     if (only < 0) {
@@ -240,12 +256,13 @@ void openGamePage(int index, const std::string& title, Pane* page)
     brls::Application::pushActivity(new brls::Activity(s));
 }
 
-void openPage(const std::string& title, Pane* page)
+Screen* openPage(const std::string& title, Pane* page)
 {
     page->standAlone();
     auto s = new Screen(page);
     s->setHeader(appIcon(), title);
     brls::Application::pushActivity(new brls::Activity(s));
+    return s;
 }
 
 void reloadGame(const std::string& folder, const std::string& category, const std::string& row)
@@ -275,6 +292,15 @@ void reloadGame(const std::string& folder, const std::string& category, const st
         }
     });
     gameHeader(s, index);
+    if (GamesPage* list = gamesPage()) {
+        list->refresh();
+    }
+}
+
+void refreshHome()
+{
+    gamesChanged();
+    updateGames();
     if (GamesPage* list = gamesPage()) {
         list->refresh();
     }

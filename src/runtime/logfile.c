@@ -25,6 +25,7 @@
 #include "o2n/cardq.h"
 #include "o2n/config.h"
 #include "o2n/log.h"
+#include "o2n/logkeep.h"
 #include "o2n/logflush.h"
 #include "o2n/util.h"
 
@@ -261,10 +262,7 @@ static bool open_file(const char *path)
     if (file_open() || g_reopen_pending) {
         finish_locked(true);
     }
-    char prev[O2N_PATH_MAX];
-    snprintf(prev, sizeof(prev), "%s/prev.log", g_log_dir);
-    remove(prev);
-    rename(path, prev);
+    o2n_log_rotate(g_log_dir);
     /* The diagnostic dumps of an earlier run (nvn_dk.c), so a pull holds
        only this run's. */
     for (int i = 1; i <= 16; i++) {

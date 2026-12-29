@@ -28,11 +28,13 @@
  * hold spaces). No path is absolute, empty or has an empty, "." or ".."
  * name; none appears twice. Lines are sorted by path (byte order).
  *
- * Never listed, anywhere: what the console writes or rewrites, and the
- * list itself (o2n_files_listed says false for these):
+ * Never listed, anywhere: what the console writes or rewrites, what the
+ * player puts there, and the list itself (o2n_files_listed says false for
+ * these):
  *   game.ini (the settings app rewrites the top one and version folders'
  *   ones when it switches versions), settings.ini, packed.ini,
  *   shaders-warm.txt, drawdump.txt, .o2n-restart (a title's restart),
+ *   patches.ini (the player's own patches),
  *   every file under logs/ and modules/,
  *   *.part and *.o2n-part, files.sha256, files.sha256.new.
  *

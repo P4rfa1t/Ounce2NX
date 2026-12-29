@@ -69,11 +69,14 @@ void o2n_nvn_set_cold_pools(bool on)
     g_cold.want = on;
 }
 
+#endif
+
 static bool cold_enabled(void)
 {
-    return g_cold.want && g_gpu_pools_on;
+    return g_cold.want && g_gpu_cold_on;
 }
 
+#ifndef O2N_COLD_BINDLESS_TEST
 static bool cold_supported(void)
 {
     return gb_own_on() && g_o2n_gb.materialize && g_nvn_vp_mode == 1 &&
@@ -132,6 +135,8 @@ void o2n_nvn_cold_spans(void (*mark)(uint64_t, uint64_t))
     }
 }
 
+#endif
+
 /* Under the physical owner with the game paused. Never dereference
    a service-owned list here. A second pool,
    partial coverage, outstanding conversion or external pin vetoes packing.
@@ -175,7 +180,7 @@ uint64_t o2n_nvn_physical_target(uint64_t addr, uint64_t left, uint32_t serial, 
             return token;
         }
     }
-    if (!o2n_gpu_cold_pressure(true, left)) {
+    if (!o2n_gpu_cold_pressure(g_gpu_cold_on, left)) {
         return 0;
     }
     uint64_t target = o2n_nvn_gpu_cold_target(addr, O2N_GB_CHUNK);
@@ -187,6 +192,7 @@ uint64_t o2n_nvn_physical_target(uint64_t addr, uint64_t left, uint32_t serial, 
                ? target : 0;
 }
 
+#ifndef O2N_COLD_BINDLESS_TEST
 static bool cold_layout(const NvnTex *t, const DkImageLayout *l, uint64_t off, const NvnPoolHost *p,
                         O2nColdBacking backing, bool sparse)
 {

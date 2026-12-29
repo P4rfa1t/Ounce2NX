@@ -126,6 +126,10 @@ Commands:
                                     private/album by default; --last N: only the
                                     newest N (read only)
   push-settings                     upload build/Ounce2NX.nro (settings app)
+  push-keys [<prod.keys>]           upload the console keys that Update title in
+                                    the settings app needs, from O2N_KEYS or
+                                    ~/.switch/prod.keys by default: only these
+                                    lines of the file, as keys/prod.keys
   push-fg-pack <pack>               upload frame generation's network pack (made
                                     from your own Lossless.dll by
                                     third_party/limitlessnx/tools/lsfg_convert.py)
@@ -172,10 +176,10 @@ Commands:
   rm-game <profile> <part> [<part> ...] [--dry-run] [--yes]
                                     delete parts of the game on the card:
                                     romfs other dlc code pack fix movies logs
-                                    settings title, or all (uninstall: the game's
-                                    folder and its title file; the installed
-                                    title stays; other: every parked version
-                                    folder, whole). One parked version:
+                                    settings, or all (the whole folder of the
+                                    game; the installed title and the NSPs
+                                    in install/ stay; other: every parked
+                                    version folder, whole). One parked version:
                                     other:base or other:<update number>, every
                                     parked copy of it; one DLC: dlc:<DLC ID>,
                                     on and off. Lists only without --yes.
@@ -1193,7 +1197,8 @@ def cmd_ls(card, args):
 
 
 # Profile keys copied to game.ini as they are (the runtime checks them).
-MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "zram_hot_backoff",
+MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "lazy_block_free_mib",
+               "zram_hot_backoff",
                "zram_store_mib", "zram_applet_mib", "gpu_map_headroom_mib",
                "gpu_cold", "gpu_cold_pools", "gpu_late_textures", "memory_pack_early",
                "ram_compression", "reclaim_urgent_below_mib", "memory_wait_wake", "gpu_map_quick",
@@ -1271,14 +1276,14 @@ OPTION_RE = re.compile(r"((?=[A-Za-z0-9_:]{1,15} )[A-Za-z0-9_]+(?::[A-Za-z0-9_]+
 OPTION_MAX = 96  # O2N_OPTION_MAX
 # Scene sizes (include/o2n/config.h): scene_size = a patch whose new word
 # the runtime builds from the player's render settings (value: fixed, dyn,
-# fps, floor.lo/floor.hi, live.lo/live.hi, interval, limit, or handheld/docked
-# .w/.h, f for a float);
+# fps, floor.lo/floor.hi, live.lo/live.hi, framegen.lo/framegen.hi, interval,
+# limit, or handheld/docked .w/.h, f for a float);
 # size_step = the grid of the
 # render sizes. The old "size" lines are refused: sizes are settings now.
 STEP_RE = re.compile(r"([0-9]{1,3})x([0-9]{1,3})")
 SCENE_RE = re.compile(r"[A-Za-z0-9]{1,15}\+0x([0-9a-fA-F]{1,8}) 0x[0-9a-fA-F]{1,8} "
                       r"(0x[0-9a-fA-F]{1,8}|bl?:[A-Za-z0-9]{1,15}\+0x[0-9a-fA-F]{0,7}[048cC]) "
-                      r"(fixed|dyn|fpsf?|floor\.lo|floor\.hi|live\.lo|live\.hi|interval|limit|"
+                      r"(fixed|dyn|fpsf?|floor\.lo|floor\.hi|live\.lo|live\.hi|framegen\.lo|framegen\.hi|interval|limit|"
                       r"(?:handheld|docked|display)\.[wh]f?)"
                       r"(?:-([0-9]{1,2})/([0-9]{1,2}))?( [ -~]{1,63})?")
 SCENE_SITE_MAX = 128  # O2N_SCENE_SITE_MAX
@@ -1603,12 +1608,22 @@ def read_marks(path):
 CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "own")),
                ("gpu_async_submit", ("on", "off")),
                ("gpu_l2_wait", ("off", "barriers", "lists")),
+               ("lazy_alias", ("off", "on")),
+               ("zram_parallel", ("off", "on")),
+               ("zram_pools", ("off", "on")),
+               ("zalias_probe", ("off", "on")),
                ("gpu_event_release", ("native", "ordered")),
                ("gpu_mapped_buffers", ("on", "off")),
                ("gpu_list_split", ("on", "off")),
                ("gpu_kick_split", ("on", "off")),
                ("gpu_dry_fence", ("on", "off")),
                ("gpu_replay_rare", ("on", "off")),
+               ("gpu_replay_keep", ("on", "off", "alternate")),
+               ("gpu_channel_entries", ("2048", "4096", "8192", "16384", "32768")),
+               ("gpu_queue_memory", ("fixed", "x2", "x4", "x8", "x16")),
+               ("gpu_ring_spill", ("off", "on")),
+               ("far_cores", ("pinned", "free", "alternate")),
+               ("yield_sleep", ("always", "spinning", "alternate")),
                ("gpu_zcull", ("all", "main", "off")),
                ("gpu_target_barrier", ("on", "off", "alternate", "smart")),
                ("gpu_swapchain_images", ("game", "2", "3", "4")),
@@ -1680,22 +1695,25 @@ def read_spin_sleep(path):
     return v
 
 
-def read_scene_fxaa(path, opts):
-    """The profile's one 'scene_fxaa = [@<option>] on' line for game.ini (an
-    option must be declared above), or None."""
-    names = [o.split()[0] for o in opts]
-    found = read_key_lines(path, "scene_fxaa")
-    if not found:
+def read_temporary_storage(path):
+    """The profile's 'temporary_storage_size = <bytes>' (a title key, also in
+    the NACP) for game.ini's temporary_storage, or None."""
+    lines = read_key_lines(path, "temporary_storage_size")
+    if not lines:
         return None
-    at, v = found[0]
-    words = v.split()
-    if len(found) > 1 or words[-1:] != ["on"] or len(words) > 2 or \
-            (len(words) == 2 and not words[0].startswith("@")):
-        die("%s: scene_fxaa must be one '[@<option>] on' line" % (found[-1][0]))
-    if len(words) == 2 and words[0][1:] not in names:
-        die("%s: scene_fxaa names option %s, which no option line above declares"
-            % (at, words[0][1:]))
-    return v
+    at, v = lines[-1]
+    try:
+        n = int(v, 0)
+    except ValueError:
+        n = -1
+    if n < 0 or n % 0x4000 or n > 1 << 32:
+        die("%s: temporary_storage_size must be bytes, a multiple of 0x4000, at most "
+            "0x100000000" % at)
+    return n or None
+
+
+def read_scene_fxaa(path, opts):
+    return read_scene_aa(path, opts, "scene_fxaa")
 
 
 def read_size_default(path, key):
@@ -1786,7 +1804,7 @@ PROBE_MAX = 8  # O2N_PROBE_MAX
 
 CODE_RE = re.compile(r"cave\+0x([0-9a-fA-F]{1,8})((?: (?:0x[0-9a-fA-F]{1,8}|bl?:[A-Za-z0-9]{1,15}"
                      r"\+0x[0-9a-fA-F]{1,8})){1,16})")
-CODE_BRANCH_MAX = 32  # O2N_CODE_BRANCH_MAX
+CODE_BRANCH_MAX = 128  # O2N_CODE_BRANCH_MAX
 
 
 def read_code(path):
@@ -2184,8 +2202,8 @@ def read_scene(path, opts):
             branch = ok and not m.group(2).startswith("0x")
             ok = ok and (not branch or m.group(3) in ("fixed", "dyn"))
             w = int(m.group(2), 16) if ok and not branch else 0
-            if ok and m.group(3).startswith("live."):
-                # Half of the live scene size's address: a data word.
+            if ok and m.group(3).startswith(("live.", "framegen.")):
+                # Half of an address: a data word.
                 ok = w == 0
             elif ok and m.group(3).startswith("floor."):
                 # A movz or movk at shift 0 (lo) or 16 (hi); no data word.
@@ -2201,11 +2219,11 @@ def read_scene(path, opts):
                     (movk and not flt and m.group(3).startswith(("handheld", "docked", "display")))
             if not ok:
                 die("%s: scene_size must be '<module>+0x<offset> 0x<old> 0x<new> "
-                    "fixed|dyn|fps[f]|floor.lo|floor.hi|live.lo|live.hi|interval|limit|handheld.w|"
-                    "handheld.h|docked.w|docked.h|display.w|display.h[f][-<rank>/<ranks>] [note]' (4-aligned; "
+                    "fixed|dyn|fps[f]|floor.lo|floor.hi|live.lo|live.hi|framegen.lo|framegen.hi|"
+                    "interval|limit|handheld.w|handheld.h|docked.w|docked.h|display.w|display.h[f][-<rank>/<ranks>] [note]' (4-aligned; "
                     "the new word a movz shifted by 0, or by 16 with f, a movk for a size, "
                     "or 0 for a data word; for floor.lo/hi a movz or movk shifted by 0/16; "
-                    "for live.lo/hi 0 (a data word); or "
+                    "for live.lo/hi and framegen.lo/hi 0 (a data word); or "
                     "b:/bl:<module>+0x.. on "
                     "fixed and dyn; ranks only on sizes, rank 0..ranks, ranks 1..%d)"
                     % (at, SCENE_RANK_MAX))
@@ -2292,9 +2310,10 @@ ROMFS_HIDE_MAX = 16   # O2N_ROMFS_HIDE_MAX
 ROMFS_HIDE_LEN = 160  # O2N_ROMFS_HIDE_LEN, with the terminator
 
 
-def read_romfs_hide(path, prof):
+def read_romfs_hide(path, prof, dump=True):
     """The profile's 'romfs_hide = ...' lines (include/o2n/config.h), each a path
-    relative to the dump's romfs folder (next to exefs) that must exist there."""
+    relative to the dump's romfs folder (next to exefs) that must exist there
+    (dump=False: not looked for)."""
     out, romfs = [], None
     for at, line in profile_lines(path):
         k, v = line.split("=", 1)
@@ -2307,10 +2326,10 @@ def read_romfs_hide(path, prof):
             die("%s: romfs_hide must be 'dir/file' relative to the romfs folder "
                 "(no leading or trailing '/', no '.' or '..'), under %d bytes" %
                 (at, ROMFS_HIDE_LEN))
-        if romfs is None:
+        if dump and romfs is None:
             romfs = os.path.join(os.path.dirname(os.path.normpath(local_path(prof, "exefs"))),
                                  "romfs")
-        if not os.path.exists(os.path.join(romfs, v)):
+        if dump and not os.path.exists(os.path.join(romfs, v)):
             die("%s: romfs_hide %s is not in %s" % (at, v, romfs))
         out.append(v)
     if len(out) > ROMFS_HIDE_MAX:
@@ -2443,20 +2462,22 @@ def version_inis(card, profile, prof, top, text):
     return out
 
 
-def ini_text(profile, exefs=None):
+def ini_text(profile, exefs=None, dump=True):
     """The game.ini the console gets from the profile: (folder, bytes).
-    exefs: the dump to check romfs_hide against (default: local.ini's)."""
+    exefs: the dump to check romfs_hide against (default: local.ini's);
+    dump=False: without one."""
     prof = read_profile(profile)
     if exefs:
         prof["exefs"] = exefs
     options, patches = read_patches(profile)
-    hide = read_romfs_hide(profile, prof)
+    hide = read_romfs_hide(profile, prof, dump)
     info = ("# Written by scripts/sdftp.py push-game. The installed title with this\n"
             "# title_id boots this folder.\nname = %s\ntitle_id = 0x%016x\n" %
             (prof["name"], prof["title_id"]))
     if prof.get("name.zh-Hans"):
         info += "name.zh-Hans = %s\n" % prof["name.zh-Hans"]
-    for key in ("memory_pack_early", "gpu_cold", "gpu_cold_pools", "gpu_late_textures"):
+    for key in ("memory_pack_early", "gpu_cold", "gpu_cold_pools", "gpu_late_textures",
+                "gpu_event_wake", "memory_hide_runtime"):
         if key in prof and prof[key] not in ("on", "off"):
             die("%s must be on or off" % key)
     if prof.get("game_version"):
@@ -2473,10 +2494,13 @@ def ini_text(profile, exefs=None):
     applet = prof.get("zram_applet_mib", "0")
     if not re.fullmatch(r"0|[1-9][0-9]{0,2}", applet) or int(applet) > 192:
         die("zram_applet_mib must be 0 to 192")
-    # Accept old profiles without exporting switches that no longer select a path.
-    for key in ("lazy_alias", "zram_parallel", "zram_pools", "zalias_probe"):
-        if read_choice(profile, key, ("off", "on")) is not None:
-            print("game.ini: ignoring deprecated setting %s" % key)
+    if "temporary_storage" in prof:
+        try:
+            size = int(prof["temporary_storage"], 0)
+        except ValueError:
+            size = -1
+        if size < 0 or size > 1 << 32 or size % 0x4000:
+            die("temporary_storage must be a multiple of 0x4000 up to 4 GiB")
     mem = [(k, prof[k]) for k in MEMORY_KEYS if prof.get(k)]
     places = []
     for at, value in read_key_lines(profile, "menu_memory"):
@@ -2831,6 +2855,15 @@ def ini_text(profile, exefs=None):
         info += "# Whether a game thread that only waits for a spinlock sleeps between its tries.\n"
         info += "spin_sleep = %s\n" % sl
         print("game.ini: spin_sleep = %s" % sl)
+    ts = read_temporary_storage(profile)
+    if ts and "temporary_storage" in prof:
+        die("Use only one of temporary_storage and temporary_storage_size")
+    if ts:
+        info += ("# The size of the temporary storage the runtime makes for the game (the\n"
+                 "# profile's temporary_storage_size, also in the title's NACP).\n")
+        line = "%s = 0x%x" % ("temporary_storage", ts)
+        info += line + "\n"
+        print("game.ini: " + line)
     for key in ("scene_fxaa", "scene_smaa", "scene_smaa_fast", "scene_fxaa_console"):
         aa = read_scene_aa(profile, options, key)
         if aa:
@@ -3294,6 +3327,12 @@ def push_titles(card, paths, safe):
         print("  removed the old update")
 
 
+def titles_there(card, safe):
+    """The title's NSP and its update that are in install/."""
+    names = card.list(ROOT + "/install")
+    return [n for n in (safe + ".nsp", safe + UPDATE_NSP) if n in names]
+
+
 def cmd_push_nsp(card, args):
     if len(args) != 1:
         die("usage: push-nsp <profile>")
@@ -3305,6 +3344,39 @@ def cmd_push_nsp(card, args):
 def cmd_push_settings(card, args):
     if not push_settings_app(card):
         die("%s not found; run 'make'" % os.path.join(REPO, "build", "Ounce2NX.nro"))
+
+
+KEYS_NAME = "keys/prod.keys"  # src/settings/keys_page.cpp keysPath
+AREA_KEY = re.compile(r"key_area_key_application_[0-9a-f]{2}")
+
+
+def console_keys(path):
+    """The lines of a prod.keys that Update title needs (src/common/keyset.c),
+    as bytes, or None when the file lacks them. The other keys stay here."""
+    keys = {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            name, _, value = (s.strip() for s in line.partition("="))
+            digits = 64 if name == "header_key" else 32 if AREA_KEY.fullmatch(name) else 0
+            if digits and re.fullmatch("[0-9a-fA-F]{%d}" % digits, value):
+                keys[name] = value
+    if "header_key" not in keys or len(keys) < 2:
+        return None
+    return "".join("%s = %s\n" % kv for kv in keys.items()).encode("ascii")
+
+
+def cmd_push_keys(card, args):
+    if len(args) > 1:
+        die("usage: push-keys [<prod.keys>]")
+    path = args[0] if args else o2n_profile.user_path(os.environ.get("O2N_KEYS", "")) or \
+        os.path.expanduser("~/.switch/prod.keys")
+    try:
+        data = console_keys(path)
+    except OSError as e:
+        die("%s: %s" % (path, e.strerror))
+    if data is None:
+        die("%s has no header_key or application key area keys" % path)
+    card.put_bytes(data, "%s/%s" % (ROOT, KEYS_NAME))
 
 
 FG_PACK = "limitlessnx-network.pack"
@@ -3352,33 +3424,26 @@ def cmd_rm(card, args):
 
 # Remove: a game's parts on the card, or all of it. The same parts, order and
 # guard as the settings app (include/o2n/remove.h, src/common/remove.c).
-RM_PARTS = ("romfs", "other", "dlc", "code", "pack", "fix", "movies", "logs", "settings",
-            "title")
+RM_PARTS = ("romfs", "other", "dlc", "code", "pack", "fix", "movies", "logs", "settings")
 RM_TITLES = {"romfs": "Game data", "other": "Other versions", "dlc": "DLC", "code": "Game code",
              "pack": "Shader pack",
              "fix": "Shader fix pack", "movies": "Movie pack", "logs": "Logs",
-             "settings": "Settings", "title": "Title (NSP)", "all": "Uninstall game"}
+             "settings": "Settings", "all": "Remove all files"}
 WARM_NAME = "shaders-warm.txt"  # O2N_WARM_NAME
 TITLE_NOTE = "Delete the title in System Settings > Data Management."
 FOLDER_RE = r"[A-Za-z0-9._\-]{1,64}"
-TITLE_RE = r"[A-Za-z0-9 ._()\-]+"
 
 
-def rm_allowed(folder, title, path):
-    """True only for games/<folder>, a path inside it without empty, '.' or
-    '..' parts, and install/<title>.nsp(.part) (o2n_remove_allowed)."""
+def rm_allowed(folder, path):
+    """True only for games/<folder> and a path inside it without empty, '.'
+    or '..' parts (o2n_remove_allowed)."""
     if not re.fullmatch(FOLDER_RE, folder or "") or folder in (".", ".."):
         return False
     game = "%s/games/%s" % (ROOT, folder)
     if path == game:
         return True
-    if path.startswith(game + "/"):
-        rest = path[len(game) + 1:].split("/")
-        return all(p not in ("", ".", "..") for p in rest)
-    if not title or not re.fullmatch(TITLE_RE, title) or title in (".", ".."):
-        return False
-    nsp = "%s/install/%s.nsp" % (ROOT, title)
-    return path in (nsp, nsp + ".part")
+    rest = path[len(game) + 1:].split("/")
+    return path.startswith(game + "/") and all(p not in ("", ".", "..") for p in rest)
 
 
 def rm_item(p):
@@ -3424,9 +3489,9 @@ def version_folders(card, game):
             ["%s/updates/%s" % (game, n) for n in card.list(game + "/updates")])
 
 
-def rm_targets(card, folder, title, parts):
+def rm_targets(card, folder, parts):
     """[(part, path)] of the parts that are on the card, in the order they
-    go; 'all' is the title file and the whole folder. A path inside a folder
+    go; 'all' is the whole folder. A path inside a folder
     already listed is not listed again (Other versions goes first). Single
     versions and DLC (rm_item) list as their part, other and dlc."""
     game = "%s/games/%s" % (ROOT, folder)
@@ -3446,9 +3511,7 @@ def rm_targets(card, folder, title, parts):
     def with_parts(*names):
         return [x for n in names for x in (n, n + ".part")]
 
-    nsp = [title + ".nsp", title + UPDATE_NSP] if title else []
     if "all" in parts:
-        add("all", ROOT + "/install", with_parts(*nsp), card.list(ROOT + "/install"))
         add("all", ROOT + "/games", [folder], card.list(ROOT + "/games"))
         return out
     top = card.list(game)
@@ -3495,8 +3558,6 @@ def rm_targets(card, folder, title, parts):
                 die("Settings recovery pending. Open the game's settings before removing them.")
             for name in ("settings.ext.ini", "settings.ini"):
                 add(part, game, [name + ".bak", *with_parts(name)], top)
-        elif part == "title":
-            add(part, ROOT + "/install", with_parts(*nsp), card.list(ROOT + "/install"))
     return out
 
 
@@ -3516,13 +3577,13 @@ def parked_number(path):
     return int(m.group(1)) if m else None
 
 
-def remove_game(card, folder, title, parts, dry=False, done=None):
+def remove_game(card, folder, parts, dry=False, done=None):
     """Deletes the parts of a game on the card: [(part, path)] of what was
     there (with dry, only that list). Stops at the first file that does not
     go (CardError); run again, it goes on. done(path) after each file."""
-    targets = rm_targets(card, folder, title, parts)
+    targets = rm_targets(card, folder, parts)
     for _, path in targets:
-        if not rm_allowed(folder, title, path):
+        if not rm_allowed(folder, path):
             raise o2n_card.CardError("%s: not a file of this game" % path)
     if dry:
         return targets
@@ -3568,11 +3629,10 @@ def cmd_rm_game(card, args):
             "or all" % " ".join(RM_PARTS))
     prof = read_profile(args[0])
     parts = rm_parts(args[1:])
-    title = o2n_profile.title_name(prof["name"], prof["folder"])
     if not (dry or yes):
         print("  (a dry run: give --yes to delete)")
         dry = True
-    targets = remove_game(card, prof["folder"], title, parts, dry=dry)
+    targets = remove_game(card, prof["folder"], parts, dry=dry)
     for part, path in targets:
         print("  %s %s  (%s)" % ("would remove" if dry else "removed ", path, RM_TITLES[part]))
     if not targets:
@@ -3928,7 +3988,7 @@ COMMANDS = {"ls": cmd_ls, "push-game": cmd_push_game, "push-nsp": cmd_push_nsp,
             "push-movies": cmd_push_movies, "push-pictures": cmd_push_pictures,
             "push-pack": cmd_push_pack,
             "push-code": cmd_push_code,
-            "push-settings": cmd_push_settings,
+            "push-settings": cmd_push_settings, "push-keys": cmd_push_keys,
             "push-fg-pack": cmd_push_fg_pack,
             "push-exefs": cmd_push_exefs, "push-romfs": cmd_push_romfs,
             "push-dlc": cmd_push_dlc, "rm": cmd_rm,

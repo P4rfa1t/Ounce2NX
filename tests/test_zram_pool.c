@@ -996,6 +996,15 @@ static void applet_test(void)
 
 int main(void)
 {
+    /* CPU-side pool compression is ordinary heap compression. A tagged
+       copy always needs the independent GPU cold opt-in. */
+    assert(o2n_lzram_chunk_eligible(true, true, false, true, 0));
+    assert(!o2n_lzram_chunk_eligible(true, true, false, true, 1));
+    assert(!o2n_lzram_chunk_eligible(false, true, false, true, 0));
+    assert(!o2n_lzram_chunk_eligible(true, false, false, true, 0));
+    assert(o2n_lzram_chunk_eligible(true, false, false, false, 0));
+    assert(o2n_lzram_chunk_eligible(false, false, true, true, 1));
+    assert(!o2n_lzram_chunk_eligible(false, false, true, false, 1));
     heap_spill_age();
     missing_storage();
     feedback();

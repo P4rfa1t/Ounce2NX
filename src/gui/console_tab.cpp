@@ -218,12 +218,21 @@ class ConsoleTab : public brls::Box
         app = new ListRow(o2n::ui::tr("gui/console/settings_app"));
         // Not built yet: Setup builds it.
         openSetup = button(o2n::ui::tr("gui/console/open_setup"), Kind::Secondary, [] { goTo(Screen::Setup); });
-        copyApp   = button(o2n::ui::tr("gui/release/copy"), Kind::Secondary,
+        copyApp   = button(o2n::ui::tr("gui/console/copy_to_console"), Kind::Secondary,
                            [] { startTask("push-settings", { "push-settings" }); });
         app->add(openSetup);
         app->add(copyApp);
         copyApp->setMarginLeft(0);
         l->addView(app);
+        // For Update title in the settings app.
+        keys       = new ListRow(o2n::ui::tr("gui/release/console_keys"));
+        chooseKeys = button(o2n::ui::tr("gui/release/choose"), Kind::Secondary, [] { pickKeys(nullptr); });
+        copyKeys   = button(o2n::ui::tr("gui/console/copy_to_console"), Kind::Secondary,
+                            [] { startTask("push-keys", { "push-keys" }); });
+        keys->add(chooseKeys);
+        keys->add(copyKeys);
+        copyKeys->setMarginLeft(0);
+        l->addView(keys);
         logs      = new ListRow(o2n::ui::tr("gui/release/logs_and_crash_reports"));
         fetchLogs = button(o2n::ui::tr("gui/release/fetch"), Kind::Secondary,
                            [] { startTask("pull-logs", { "pull-logs" }); });
@@ -300,6 +309,9 @@ class ConsoleTab : public brls::Box
     ListRow* app;
     Button* openSetup;
     Button* copyApp;
+    ListRow* keys;
+    Button* chooseKeys;
+    Button* copyKeys;
     ListRow* logs;
     Button* fetchLogs;
     Text* nspTitle; // any NSP file into the console
@@ -433,6 +445,12 @@ class ConsoleTab : public brls::Box
         } else {
             taskNote(app, a, "", o2n::ui::tr("gui/release/copied_start_it_from_the_homebrew_menu"));
         }
+        bool chosen = doctorCheck("keys")["status"].str() == "ok";
+        showIf(keys, !noRepo && protocolMinor() >= 29);
+        showIf(chooseKeys, !chosen);
+        showIf(copyKeys, chosen);
+        enable(copyKeys, !busy && ready);
+        taskNote(keys, task("push-keys"), "", o2n::ui::tr("gui/console/keys_copied"));
         fillNsp();
     }
 

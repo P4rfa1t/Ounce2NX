@@ -19,8 +19,8 @@
  *   NAME: ITEM...   a variant; items:
  *     in=P            what it leaves out or sets counts in pass P only (1: the
  *                     pass that takes the most GPU time, 2: the second, ...);
- *                     default all; no meaning for cache, compute, alt and
- *                     registers @start
+ *                     default all; no meaning for cache, targets, compute, alt
+ *                     and registers @start
  *     drop=KIND,...   records left out: barrier, clear, vbuf, vattr, state,
  *                     or ubo, tex, each alone, with a stage (.v .f .g) or with
  *                     a stage and a slot (ubo.f.1); a binding left out in a
@@ -32,6 +32,7 @@
  *     ps=const        a pixel shader that only writes a constant
  *     scissor=1       a scissor of one pixel
  *     cache           bindings that are bound already are not sent again
+ *     targets=free    without the barriers gpu_target_barrier adds
  *     compute=KEY,... the dispatches of these compute shaders run too (see
  *                     below)
  *     alt=N           the shaders of alternate pack N (0: the pack's)
@@ -82,7 +83,7 @@ typedef struct {
     uint8_t in; /* 0: every pass */
     uint8_t alt; /* 1 + the alternate pack, 1 or 0: the pack itself */
     uint8_t nskip, nonly, ncompute, nreg;
-    bool no_draw, const_ps, scissor, cache;
+    bool no_draw, const_ps, scissor, cache, targets_free;
     uint32_t drop; /* O2N_FB_DROP_* */
     uint32_t ubo[O2N_FB_STAGES], tex[O2N_FB_STAGES]; /* slots left out */
     uint32_t upto; /* 0: every draw */

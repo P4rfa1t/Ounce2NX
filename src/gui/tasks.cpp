@@ -51,7 +51,8 @@ bool isCardTask(const std::string& k)
 {
     // An install from this computer holds the console as a copy does: the
     // installer is open on it, not the FTP or USB file transfer app.
-    return k == "card" || k == "pull-logs" || k == "push-settings" || k.rfind("push:", 0) == 0 ||
+    return k == "card" || k == "pull-logs" || k == "push-settings" || k == "push-keys" ||
+           k.rfind("push:", 0) == 0 ||
            k.rfind("pull:", 0) == 0 || k.rfind("install:", 0) == 0;
 }
 
@@ -82,6 +83,7 @@ std::vector<std::string> runningWork()
         { "build-app", o2n::ui::tr("gui/work/build_app") },
         { "pull-logs", o2n::ui::tr("gui/work/logs") },
         { "push-settings", o2n::ui::tr("gui/work/copy_settings") },
+        { "push-keys", o2n::ui::tr("gui/work/copy_keys") },
         { "card", o2n::ui::tr("gui/work/test_connection") },
         { "setup-python", o2n::ui::tr("gui/release/setting_up_the_shader_extractor") },
         { "bundled", o2n::ui::tr("gui/work/bundled") },

@@ -22,6 +22,7 @@ bool g_o2n_nvn_cmd_remember;
 uint32_t g_o2n_nvn_cmd_min = O2N_NVN_CMD_MIN_DEFAULT;
 bool g_o2n_nvn_cmd_spill;
 bool g_o2n_nvn_cmd_spill_alt;
+bool g_o2n_nvn_cmd_apart;
 void *(*g_o2n_nvn_spill_alloc)(void);
 void (*g_o2n_nvn_spill_free)(void *p);
 bool (*g_o2n_nvn_spill_owns)(const void *p);
@@ -170,6 +171,7 @@ void o2n_nvn_cmd_fini(O2nNvnCmd *c)
         return;
     }
     spill_give_back(c);
+    c->binds = 0;
     c->recording = 0;
     c->magic = O2N_NVN_CMD_DONE;
 }
@@ -225,7 +227,9 @@ static void call_cb(O2nNvnCmd *c, int event, size_t min)
        expect (EVT63: every run that reached the scene where the game turns
        it off crashed in its draw-list code soon after). */
     if (c->cb_off & (1u << (event & 1))) {
-        c->cb_skipped++;
+        if (c->cb_skipped != UINT16_MAX) {
+            c->cb_skipped++;
+        }
         __atomic_fetch_add(&g_o2n_nvn_cb_skipped, 1, __ATOMIC_RELAXED);
         return;
     }
@@ -283,6 +287,7 @@ static bool ctl_put(O2nNvnCmd *c, uint64_t e)
 
 static void close_piece(O2nNvnCmd *c, bool defer)
 {
+    c->binds = 0;
     if (!c->piece) {
         return;
     }
@@ -369,6 +374,7 @@ void o2n_nvn_cmd_begin(O2nNvnCmd *c)
     if (!c) {
         return;
     }
+    c->binds = 0;
     c->recording = 1;
     c->has_deferred = 0;
     c->handle = NULL;
@@ -451,6 +457,7 @@ void *o2n_nvn_cmd_put(O2nNvnCmd *c, uint32_t op, uint32_t payload)
     if (!c->piece) {
         c->piece = c->cur;
     }
+    c->binds = 0;
     uint32_t *h = (uint32_t *)c->cur;
     h[0] = op;
     h[1] = (uint32_t)n;
@@ -460,6 +467,41 @@ void *o2n_nvn_cmd_put(O2nNvnCmd *c, uint32_t op, uint32_t payload)
         c->cmd_used += n;
     }
     return h + 2;
+}
+
+void *o2n_nvn_cmd_put_bind(O2nNvnCmd *c, uint32_t op, uint8_t key)
+{
+    if (!c || !key || !c->recording) {
+        return o2n_nvn_cmd_put(c, op, O2N_NVN_BIND_PAYLOAD);
+    }
+    const uint32_t last = c->binds, n = O2N_NVN_BIND_PAYLOAD + 8;
+    uint8_t *cur = c->cur;
+    /* Which binds the last two records are holds with g_o2n_nvn_cmd_apart
+       too: it may change between any two binds. */
+    if ((last & 0xFF) == key && !__atomic_load_n(&g_o2n_nvn_cmd_apart, __ATOMIC_RELAXED)) {
+        return cur - O2N_NVN_BIND_PAYLOAD;
+    }
+    if (last >> 8 == key && !__atomic_load_n(&g_o2n_nvn_cmd_apart, __ATOMIC_RELAXED)) {
+        return cur - n - O2N_NVN_BIND_PAYLOAD;
+    }
+    if (last && (size_t)(c->end - cur) >= n &&
+        (uint64_t)(cur - c->piece) + n <= O2N_NVN_PIECE_MAX) {
+        /* Right behind another bind: a piece is open and nothing else waits
+           (o2n_nvn_cmd_put). */
+        ((uint32_t *)(void *)cur)[0] = op;
+        ((uint32_t *)(void *)cur)[1] = n;
+        c->cur = cur + n;
+        c->binds = (uint16_t)(key | last << 8);
+        if (!c->spill_cmd) {
+            c->cmd_used += n;
+        }
+        return cur + 8;
+    }
+    void *p = o2n_nvn_cmd_put(c, op, O2N_NVN_BIND_PAYLOAD);
+    if (p) {
+        c->binds = key;
+    }
+    return p;
 }
 
 /* A handle that could not be called or copied is counted for the frame

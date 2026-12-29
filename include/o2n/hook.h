@@ -66,6 +66,16 @@ uint64_t o2n_hook_find(const uint8_t *img, uint64_t img_size, const O2nNsoHeader
 uint64_t o2n_hook_find_object(const uint8_t *img, uint64_t img_size, const O2nNsoHeader *h,
                               const char *name);
 
+/* The catalog, for the many lookups of boot: request every name first, then
+ * index each module, which reads its symbol table once. o2n_hook_find and
+ * o2n_hook_find_object then answer for those names and modules from it, with
+ * the same result; other names and modules still have the symbol table
+ * searched. The names must stay valid until the reset, which empties it.
+ * Boot thread only. */
+void o2n_hook_catalog_reset(void);
+void o2n_hook_request(const char *name, bool object);
+void o2n_hook_index(const uint8_t *img, uint64_t size, const O2nNsoHeader *h);
+
 /* For a defined setter of the form `adrp xN, page; strb w0, [xN, #off]` (it
  * stores its bool argument in a global): the module offset of that global,
  * or 0 when the module does not define `name`, the code has another form or
