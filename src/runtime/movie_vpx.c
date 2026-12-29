@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "movie_priv.h"
+#include "movie_avc.h"
 #include "vpx_glue.h"
 #include "o2n/arena.h"
 #include "o2n/commit.h"
@@ -17,10 +18,12 @@
 #include "vpx/vpx_decoder.h"
 #include "vpx_util/vpx_thread.h"
 
+_Static_assert(MV_INCAP_H264 <= O2N_AVC_PACKET_MAX, "movie input exceeds the AVC packet limit");
+
 /*
  * The movie decoder's worker (see movie_priv.h): a libnx thread that takes
- * queued packets, decodes them with libvpx (third_party/libvpx, its decoder
- * subset) into the decoder's NV12 slots, and carries out resets.
+ * queued packets, decodes VP8/VP9 with libvpx and AVC with libavcodec
+ * into the decoder's NV12 slots, and carries out resets.
  *
  * libvpx's own threads (row-based multithreading and the loop filter) come
  * from vpx_get_worker_interface, defined here instead of libvpx's
@@ -42,6 +45,7 @@
 static Thread g_worker;
 static vpx_codec_ctx_t g_vpx[MV_MAX_DEC];
 static bool g_vpx_on[MV_MAX_DEC];
+static O2nAvc *g_avc[MV_MAX_DEC];
 
 /* --- vpx_malloc's heap: big blocks from the GPU arena -------------------------- */
 
@@ -477,41 +481,204 @@ static bool decode(O2nMovieDec *d, uint32_t k, const uint8_t *p, int32_t n, int3
     return true;
 }
 
+/* One access unit per SDK packet. A delayed frame carries the original
+   presentation timestamp, independent of the input that released it. */
+static int decode_avc(O2nMovieDec *d, uint32_t k, O2nMvPacket *pk, int s,
+                      O2nAvcPicture *pic, bool *retry)
+{
+    uint64_t t0 = now_ns();
+    O2nAvc *a = g_avc[k];
+    if (!a) {
+        a = g_avc[k] = o2n_avc_open(d->avc_config, d->avc_size);
+        if (!a) {
+            return -1;
+        }
+        O2N_INFO("movie: decoder %u: H.264 opened, %lu bytes of configuration", k,
+                 (unsigned long)d->avc_size);
+    }
+    int got = 0;
+    /* Consume pending output before switching FFmpeg to drain mode. */
+    if (pk->in != -2 && !pk->size && (pk->flags & O2N_MV_FLAG_EOS)) {
+        got = o2n_avc_receive(a, pic);
+        if (got < 0) {
+            return got;
+        }
+        *retry = got > 0;
+    }
+    if (pk->in != -2 && !*retry) {
+        if (!pk->size && !(pk->flags & O2N_MV_FLAG_EOS)) {
+            return 0;
+        }
+        const uint8_t *src = pk->size ? d->in[pk->in] + pk->off : NULL;
+        int rc = o2n_avc_send(a, src, pk->size, pk->pts);
+        if (rc == -EAGAIN) {
+            *retry = true;
+        } else if (rc < 0) {
+            return rc;
+        }
+    }
+    if (!got) {
+        got = o2n_avc_receive(a, pic);
+    }
+    if (*retry && got <= 0) {
+        *retry = false;
+        return got ? got : -EAGAIN;
+    }
+    uint64_t t1 = now_ns();
+    d->dec_n++;
+    d->dec_ns += t1 - t0;
+    if (t1 - t0 > d->dec_max) {
+        d->dec_max = t1 - t0;
+    }
+    if (got <= 0) {
+        return got;
+    }
+    o2n_spin_lock(&d->lk);
+    bool changed = d->fmt_sent && (d->w != pic->w || d->h != pic->h);
+    o2n_spin_unlock(&d->lk);
+    if (changed) {
+        /* Never reinterpret an already held client slot at a new size. */
+        return -2;
+    }
+    uint32_t need = (uint32_t)o2n_nv12_size(pic->w, pic->h);
+    if (d->frm_cap[s] < need) {
+        o2n_vpx_free(d->frm[s]);
+        d->frm[s] = o2n_avc_arena_alloc(need);
+        if (!d->frm[s]) {
+            d->frm[s] = o2n_vpx_heap_alloc(need);
+        }
+        d->frm_cap[s] = d->frm[s] ? need : 0;
+    }
+    if (!d->frm[s]) {
+        return -3;
+    }
+    o2n_avc_copy(a, d->frm[s]);
+    pk->pts = pic->pts;
+    d->cvt_ns += now_ns() - t1;
+    if (d->dec_n == 1 || d->dec_n % REPORT_PACKETS == 0) {
+        O2N_INFO("movie: decoder %u: H.264 %dx%d NV12, pts %ld us, mean decode %lu us",
+                 k, pic->w, pic->h, (long)pic->pts, (unsigned long)(d->dec_ns / d->dec_n / 1000));
+    }
+    return 1;
+}
+
 /* Takes and decodes one packet of d; false when it has none to decode. */
 static bool pump_one(O2nMovieDec *d, uint32_t k)
 {
     O2nMvPacket pk;
     int32_t s;
     o2n_spin_lock(&d->lk);
-    bool ok = d->key && !__atomic_load_n(&d->req, __ATOMIC_ACQUIRE) && d->in[0] &&
+    bool avc = d->key && d->type == MV_TYPE_H264;
+    uint32_t epoch = d->epoch;
+    bool ok = d->key && (!avc || (epoch & 1)) &&
+              !__atomic_load_n(&d->req, __ATOMIC_ACQUIRE) &&
               o2n_mv_take(&d->c, &pk, &s);
+    if (ok && avc) {
+        d->avc_in = pk.in;
+    }
     int w = d->w > 0 ? d->w : 1920, h = d->h > 0 ? d->h : 1080;
     o2n_spin_unlock(&d->lk);
     if (!ok) {
         return false;
     }
-    bool got = pk.size > 0 && decode(d, k, d->in[pk.in] + pk.off, pk.size, s, w, h);
+    O2nAvcPicture pic;
+    bool format = false, retry = false;
+    O2nMvPacket original = pk;
+    int64_t eos_pts = pk.pts;
+    int got = avc ? decode_avc(d, k, &pk, s, &pic, &retry)
+                  : pk.size > 0 && decode(d, k, d->in[pk.in] + pk.off, pk.size, s, w, h);
     o2n_spin_lock(&d->lk);
-    uint32_t ev = o2n_mv_done(&d->c, &pk, s, got);
+    if (avc) {
+        d->avc_in = -1;
+        if (epoch != d->epoch) {
+            o2n_spin_unlock(&d->lk);
+            return true; /* The pending control request will reset the queues. */
+        }
+        if (got > 0 && !d->fmt_sent) {
+            d->w = pic.w;
+            d->h = pic.h;
+            d->bt709 = pic.bt709;
+            d->full = pic.full;
+            d->fmt_sent = format = true;
+        }
+    }
+    bool report_error = got < 0 &&
+        !__atomic_exchange_n(&d->avc_error, O2N_MV_BAD_ARG, __ATOMIC_ACQ_REL);
+    /* EOS closes the input queue, so the consumed slot can be reused to
+       send NULL once (-1), then receive delayed pictures (-2) under the
+       normal output backpressure. Only the empty final output gets EOS. */
+    bool requeued = retry && o2n_movie_retry(d, epoch, &original);
+    if (requeued) {
+        /* The input stays pending. The output gets the decoded picture's PTS. */
+        pk.in = -2;
+        pk.flags &= ~O2N_MV_FLAG_EOS;
+    } else if (avc && (pk.flags & O2N_MV_FLAG_EOS) && got >= 0 && (pk.size || got)) {
+        d->c.pend[d->c.npend++] = (O2nMvPacket){
+            .in = pk.size ? -1 : -2, .flags = O2N_MV_FLAG_EOS, .pts = eos_pts};
+        pk.flags &= ~O2N_MV_FLAG_EOS;
+    }
+    uint32_t ev = o2n_mv_done(&d->c, &pk, s, got > 0);
     o2n_spin_unlock(&d->lk);
     uint64_t now = o2n_movie_now();
-    if (ev & (1u << O2N_MV_EV_INPUT)) {
-        o2n_movie_post(d, O2N_MV_EV_INPUT, now);
+    if (report_error) {
+        O2N_ERR("movie: decoder %u: H.264 error %d, packet %d bytes", k, got, pk.size);
+        o2n_movie_post(d, epoch, O2N_MV_EV_ERROR, now);
+    }
+    if (format) {
+        o2n_movie_post(d, epoch, O2N_MV_EV_FORMAT, now);
+    }
+    if (!requeued && (ev & (1u << O2N_MV_EV_INPUT))) {
+        o2n_movie_post(d, epoch, O2N_MV_EV_INPUT, now);
     }
     if (ev & (1u << O2N_MV_EV_OUTPUT)) {
-        o2n_movie_post(d, O2N_MV_EV_OUTPUT, now);
+        o2n_movie_post(d, epoch, O2N_MV_EV_OUTPUT, now);
     }
     return true;
 }
 
 static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
 {
+    if (d->type == MV_TYPE_H264) {
+        if (req == MV_REQ_FLUSH) {
+            o2n_avc_flush(g_avc[k]);
+            o2n_spin_lock(&d->lk);
+            d->fmt_sent = d->fmt_delivered;
+            if (!d->fmt_sent) {
+                for (int i = 0; i < d->c.nout; i++) {
+                    d->c.out[i].pic = 0;
+                }
+            }
+            o2n_spin_unlock(&d->lk);
+        } else {
+            o2n_avc_close(&g_avc[k]);
+            o2n_spin_lock(&d->lk);
+            uint8_t *config = d->avc_config;
+            d->avc_config = NULL;
+            d->avc_size = 0;
+            d->fmt_sent = d->fmt_delivered = false;
+            d->w = d->h = 0;
+            o2n_spin_unlock(&d->lk);
+            o2n_gpu_arena_free(config);
+        }
+        __atomic_store_n(&d->avc_error, 0, __ATOMIC_RELEASE);
+    }
     if (req == MV_REQ_FLUSH || req == MV_REQ_CLOSE) {
         o2n_spin_lock(&d->lk);
         o2n_mv_reset(&d->c, o2n_movie_now(), req == MV_REQ_CLOSE);
         o2n_spin_unlock(&d->lk);
         if (req == MV_REQ_CLOSE) {
             codec_close(k);
+            if (d->type == MV_TYPE_H264) {
+                for (int i = 0; i < d->c.nout; i++) {
+                    o2n_vpx_free(d->frm[i]);
+                    d->frm[i] = NULL;
+                    d->frm_cap[i] = 0;
+                }
+                o2n_gpu_arena_free(d->rgba);
+                d->rgba = NULL;
+                d->rgba_cap = 0;
+                o2n_gpu_arena_trim();
+            }
         }
         return;
     }
@@ -523,7 +690,7 @@ static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
         size_t slots = 0;
         for (int i = 0; i < O2N_MV_NOUT; i++) {
             slots += d->frm_cap[i];
-            o2n_gpu_arena_free(d->frm[i]);
+            o2n_vpx_free(d->frm[i]);
             d->frm[i] = NULL;
             d->frm_cap[i] = 0;
         }

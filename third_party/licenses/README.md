@@ -8,6 +8,7 @@ the fetched sources do carry, beside each build ([docs/licences.md](../../docs/l
 
 | File | From |
 |---|---|
+| `ffmpeg-lgpl.txt` | FFmpeg 7.1.3 `COPYING.LGPLv2.1` |
 | `libnx.txt` | switchbrew/libnx `v4.12.0` `LICENSE.md` |
 | `newlib.txt` | `newlib-4.6.0.20260123.tar.gz` (sourceware.org/pub/newlib, the snapshot devkitA64 r29.2, the release workflow's, and r30 build) `COPYING.NEWLIB` |
 | `newlib-libgloss.txt` | the same archive, `COPYING.LIBGLOSS` (devkitPro's libsysbase is part of libgloss) |

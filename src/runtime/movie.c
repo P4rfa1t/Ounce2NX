@@ -11,6 +11,7 @@
 #include "o2n/log.h"
 #include "o2n/util.h"
 #include "o2n/yuv.h"
+#include "video_cache.h"
 
 #include <string.h>
 
@@ -37,10 +38,12 @@ typedef void (*FnSetData)(void *buf, void *data, size_t cap);
 typedef void (*FnSetRange)(void *buf, int off, int size);
 typedef void *(*FnData)(const void *buf);
 typedef size_t (*FnCap)(const void *buf);
+typedef int32_t (*FnSize)(const void *buf);
 typedef void *(*FnSync)(const void *buf);
 typedef void (*FnSetI32)(void *md, const char *k, int v);
 typedef void (*FnSetRect)(void *md, const char *k, int l, int t, int r, int b);
 typedef bool (*FnFindI32)(const void *md, const char *k, int *v);
+typedef bool (*FnFindBuffer)(const void *md, const char *k, void **buf);
 typedef uint32_t (*FnCreate)(void *tt, void (*fn)(void *), void *arg, void *stack, size_t size,
                              int prio);
 typedef void (*FnStart)(void *tt);
@@ -168,10 +171,17 @@ static void deliver(O2nMovieDec *d, int32_t i)
     }
 }
 
-void o2n_movie_post(O2nMovieDec *d, int32_t ev, uint64_t due)
+void o2n_movie_post(O2nMovieDec *d, uint32_t epoch, int32_t ev, uint64_t due)
 {
     o2n_spin_lock(&g_dq_lk);
+    o2n_spin_lock(&d->lk);
+    if (!(epoch & 1) || epoch != d->epoch || !d->key) {
+        o2n_spin_unlock(&d->lk);
+        o2n_spin_unlock(&g_dq_lk);
+        return;
+    }
     bool ok = o2n_mv_defer_add(&g_dq, d->key, ev, due);
+    o2n_spin_unlock(&d->lk);
     g_dq_seq++;
     o2n_spin_unlock(&g_dq_lk);
     if (!ok && once(d, 1u << 12)) {
@@ -193,15 +203,23 @@ static void notifier_main(void *arg)
         if (o2n_mv_defer_next(&g_dq, now, &key, &ev, &next)) {
             uint32_t k = (key & 0xff) - 1;
             O2nMovieDec *d = k < MV_MAX_DEC ? &g_o2n_movie.dec[k] : NULL;
-            /* Stop clears started under g_dq_lk: checked here, nothing is
-               raised after it. */
-            bool go = d && d->key == key && d->c.started;
+            bool go = false;
+            if (d) {
+                o2n_spin_lock(&d->lk);
+                go = d->key == key && (d->epoch & 1);
+                o2n_spin_unlock(&d->lk);
+            }
             if (go) {
                 __atomic_store_n(&g_sig_dec, d, __ATOMIC_RELEASE);
             }
             o2n_spin_unlock(&g_dq_lk);
             if (go) {
                 deliver(d, ev);
+                if (ev == O2N_MV_EV_FORMAT) {
+                    o2n_spin_lock(&d->lk);
+                    d->fmt_delivered = true;
+                    o2n_spin_unlock(&d->lk);
+                }
                 __atomic_store_n(&g_sig_dec, NULL, __ATOMIC_RELEASE);
             }
             continue;
@@ -244,12 +262,15 @@ static bool notifier_up(void)
     return st == 2;
 }
 
-/* No event of d after this returns (Stop, destructor). */
-static void events_off(O2nMovieDec *d)
+/* Invalidate any events from work the decoder is about to discard. */
+static void events_mute(O2nMovieDec *d, bool stop)
 {
     o2n_spin_lock(&g_dq_lk);
     o2n_spin_lock(&d->lk);
-    d->c.started = false;
+    d->epoch = (d->epoch | 1u) + 1u;
+    if (stop) {
+        d->c.started = false;
+    }
     o2n_spin_unlock(&d->lk);
     o2n_mv_defer_drop(&g_dq, d->key);
     o2n_spin_unlock(&g_dq_lk);
@@ -299,11 +320,11 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
     self[1] = NULL;
     static const char *const k_type[] = {"?", "H.264", "VP8", "VP9", "AAC", "Vorbis"};
     const char *tn = type >= 0 && type <= 5 ? k_type[type] : "?";
-    bool video = type == MV_TYPE_VP8 || type == MV_TYPE_VP9;
+    bool video = type == MV_TYPE_H264 || type == MV_TYPE_VP8 || type == MV_TYPE_VP9;
     bool ok_fmt = fmt == MV_FMT_NV12 || (fmt == MV_FMT_ABGR && mode == MV_MODE_TEX);
     if (!video || !ok_fmt) {
         O2N_ERR("movie: decoder %p: type %d (%s), output format %d, mode %d is not implemented "
-                "(VP8 / VP9 to NV12, or to RGBA in texture mode, are); every method fails",
+                "(H.264 / VP8 / VP9 to NV12 or RGBA textures supported); every method fails",
                 (void *)self, type, tn, fmt, mode);
         return;
     }
@@ -321,6 +342,7 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
        the worker skip it until the constructor's inputs are in place
        (o2n_mv_init leaves started false and no packet queued). */
     O2nMovieDec *d = NULL;
+    uint32_t incap = type == MV_TYPE_H264 ? MV_INCAP_H264 : MV_INCAP;
     for (uint32_t i = 0; i < MV_MAX_DEC && !d; i++) {
         O2nMovieDec *e = &g_o2n_movie.dec[i];
         o2n_spin_lock(&e->lk);
@@ -329,7 +351,8 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
             memset((uint8_t *)e + o, 0, sizeof(*e) - o);
             e->gen = (e->gen + 1) & 0xffffff;
             e->key = (i + 1) | (e->gen << 8);
-            o2n_mv_init(&e->c, MV_INCAP, O2N_MV_NOUT);
+            e->avc_in = -1;
+            o2n_mv_init(&e->c, incap, type == MV_TYPE_H264 ? MV_OUT_H264 : O2N_MV_NOUT);
             d = e;
         }
         o2n_spin_unlock(&e->lk);
@@ -340,11 +363,11 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
         return;
     }
     for (int i = 0; i < O2N_MV_NIN; i++) {
-        uint8_t *p = o2n_gpu_arena_alloc(0x1000, MV_INCAP);
+        uint8_t *p = o2n_gpu_arena_alloc(0x1000, d->c.in_cap);
         if (!p) {
             O2N_ERR("movie: decoder %p: no memory for its %u MiB of input buffers (the GPU "
                     "arena needs lazy memory and room); every method fails",
-                    (void *)self, (O2N_MV_NIN * MV_INCAP) >> 20);
+                    (void *)self, (O2N_MV_NIN * d->c.in_cap) >> 20);
             o2n_spin_lock(&d->lk);
             for (int k = 0; k < i; k++) {
                 o2n_gpu_arena_free(d->in[k]);
@@ -356,12 +379,14 @@ static void hk_ctor(void **self, int type, int fmt, int mode, int prio)
         }
         d->in[i] = p;
     }
+    o2n_spin_lock(&d->lk);
     d->self = self;
     d->type = type;
     d->fmt = fmt;
     d->mode = mode;
     d->prio = prio;
     d->bt709 = true;
+    o2n_spin_unlock(&d->lk);
     self[1] = d;
     O2N_INFO("movie: decoder %u (%p): %s, output format %d (%s), mode %d (%s), priority %d",
              dec_index(d), (void *)self, tn, fmt, fmt == MV_FMT_NV12 ? "NV12" : "RGBA", mode,
@@ -374,11 +399,11 @@ static void hk_dtor(void **self)
     if (!d) {
         return;
     }
-    events_off(d);
+    events_mute(d, true);
     request(d, MV_REQ_FREE);
     uint64_t dn = d->dec_n ? d->dec_n : 1, tn = d->tex_n ? d->tex_n : 1;
     O2N_INFO("movie: decoder %u destroyed: %u packets in, %u pictures out, most held %d; "
-             "libvpx %lu.%02lu ms a packet (longest %lu ms), to NV12 %lu.%02lu ms; "
+             "decode %lu.%02lu ms a packet (longest %lu ms), to NV12 %lu.%02lu ms; "
              "texture frames %lu: to RGBA %lu.%02lu ms, upload %lu.%02lu ms (longest %lu ms)",
              dec_index(d), d->ncall[C_SEND], d->ncall[C_ACQ_OUT], d->c.held_max,
              (unsigned long)(d->dec_ns / dn / 1000000),
@@ -401,6 +426,68 @@ static void hk_dtor(void **self)
 
 /* --- configuration and control ------------------------------------------------------- */
 
+/* MediaData and its buffers may be destroyed immediately after Configure.
+   Some SDKs supply an AVCDecoderConfigurationRecord, others two NALs. */
+static bool avc_configure(O2nMovieDec *d, void *md)
+{
+    static const char *const keys[] = {"avcc", "avcC", "csd-0", "csd-1"};
+    FnFindBuffer find = SDK(FnFindBuffer, md_find_buffer);
+    FnSize size = SDK(FnSize, buf_size);
+    if (!md || !find || !size) {
+        return true; /* in-band SPS/PPS */
+    }
+    const uint8_t *data[2] = {0};
+    size_t len[2] = {0}, total = 0;
+    bool prefix[2] = {false};
+    for (unsigned i = 0; i < 4; i++) {
+        void *buf = NULL;
+        if (!find(md, keys[i], &buf) || !buf) {
+            continue;
+        }
+        unsigned j = i == 3;
+        size_t n = size(buf);
+        const uint8_t *p = SDK(FnData, buf_data)(buf);
+        if (!n || n > (256u << 10) || n > SDK(FnCap, buf_capacity)(buf) || !readable(p, n)) {
+            return false;
+        }
+        data[j] = p;
+        len[j] = n;
+        prefix[j] = i >= 2 && (p[0] & 31) == (j ? 8 : 7);
+        total += n + (prefix[j] ? 4 : 0);
+        if (i < 2 || p[0] == 1) {
+            break;
+        }
+    }
+    uint8_t *copy = total ? o2n_gpu_arena_alloc(0x1000, total) : NULL;
+    if (total && !copy) {
+        return false;
+    }
+    size_t pos = 0;
+    for (unsigned j = 0; j < 2; j++) {
+        if (len[j]) {
+            if (prefix[j]) {
+                memcpy(copy + pos, "\0\0\0\1", 4);
+                pos += 4;
+            }
+            memcpy(copy + pos, data[j], len[j]);
+            pos += len[j];
+        }
+    }
+    o2n_spin_lock(&d->lk);
+    bool idle = !d->c.started && !d->c.npend && !__atomic_load_n(&d->req, __ATOMIC_ACQUIRE);
+    if (idle) {
+        uint8_t *old = d->avc_config;
+        d->avc_config = copy;
+        d->avc_size = total;
+        copy = old;
+    }
+    o2n_spin_unlock(&d->lk);
+    if (copy) {
+        o2n_gpu_arena_free(copy);
+    }
+    return idle;
+}
+
 static uint32_t hk_configure(void **self, void *md)
 {
     O2nMovieDec *d = dec_of(self);
@@ -411,6 +498,10 @@ static uint32_t hk_configure(void **self, void *md)
     if (md) {
         SDK(FnFindI32, md_find_i32)(md, "width", &w);
         SDK(FnFindI32, md_find_i32)(md, "height", &h);
+    }
+    if (d->type == MV_TYPE_H264 &&
+        (w < 0 || h < 0 || w > 4096 || h > 2304 || !avc_configure(d, md))) {
+        return O2N_MV_BAD_ARG;
     }
     o2n_spin_lock(&d->lk);
     if (w > 0 && h > 0 && !d->fmt_sent) {
@@ -453,12 +544,17 @@ static uint32_t hk_start(void **self)
         return 0x2002;
     }
     o2n_spin_lock(&d->lk);
+    d->epoch |= 1u;
+    uint32_t epoch = d->epoch;
     o2n_mv_start(&d->c);
     o2n_spin_unlock(&d->lk);
     if (trace(d, C_START)) {
         O2N_INFO("movie: decoder %u: Start", dec_index(d));
     }
-    o2n_movie_post(d, O2N_MV_EV_INPUT, o2n_movie_now() + DEFER_INPUT_NS);
+    o2n_movie_post(d, epoch, O2N_MV_EV_INPUT, o2n_movie_now() + DEFER_INPUT_NS);
+    if (d->type == MV_TYPE_H264) {
+        o2n_movie_wake_worker();
+    }
     return 0;
 }
 
@@ -471,9 +567,8 @@ static uint32_t hk_stop(void **self)
     if (trace(d, C_STOP)) {
         O2N_INFO("movie: decoder %u: Stop", dec_index(d));
     }
-    events_off(d);
+    events_mute(d, true);
     request(d, MV_REQ_CLOSE);
-    events_drop(d);
     return 0;
 }
 
@@ -486,9 +581,15 @@ static uint32_t hk_reset(void **self)
     if (trace(d, C_RESET)) {
         O2N_INFO("movie: decoder %u: Reset", dec_index(d));
     }
-    events_drop(d);
+    if (d->type == MV_TYPE_H264) {
+        events_mute(d, true);
+    } else {
+        events_drop(d);
+    }
     request(d, MV_REQ_CLOSE);
-    events_drop(d);
+    if (d->type != MV_TYPE_H264) {
+        events_drop(d);
+    }
     o2n_spin_lock(&d->lk);
     d->fmt_sent = false;
     o2n_spin_unlock(&d->lk);
@@ -506,9 +607,15 @@ static uint32_t hk_flush(void **self)
     if (trace(d, C_FLUSH)) {
         O2N_INFO("movie: decoder %u: Flush", dec_index(d));
     }
-    events_drop(d);
+    if (d->type == MV_TYPE_H264) {
+        events_mute(d, false);
+    } else {
+        events_drop(d);
+    }
     request(d, MV_REQ_FLUSH);
-    events_drop(d);
+    if (d->type != MV_TYPE_H264) {
+        events_drop(d);
+    }
     return 0;
 }
 
@@ -525,10 +632,11 @@ static uint32_t hk_acquire_input(void **self, int32_t *idx, int32_t *left)
     }
     uint64_t wake;
     o2n_spin_lock(&d->lk);
+    uint32_t epoch = d->epoch;
     uint32_t r = o2n_mv_acquire_input(&d->c, o2n_movie_now(), idx, left, &wake);
     o2n_spin_unlock(&d->lk);
     if (wake) {
-        o2n_movie_post(d, O2N_MV_EV_INPUT, wake);
+        o2n_movie_post(d, epoch, O2N_MV_EV_INPUT, wake);
     }
     if (trace(d, C_ACQ_IN)) {
         O2N_INFO("movie: decoder %u: AcquireInputBufferIndex -> 0x%x, index %d, %d left",
@@ -546,8 +654,8 @@ static uint32_t hk_get_input(void **self, int32_t i, void *buf)
     if (!buf || i < 0 || i >= O2N_MV_NIN) {
         return O2N_MV_BAD_ARG;
     }
-    SDK(FnSetData, buf_set_data)(buf, d->in[i], MV_INCAP);
-    SDK(FnSetRange, buf_set_range)(buf, 0, (int)MV_INCAP);
+    SDK(FnSetData, buf_set_data)(buf, d->in[i], d->c.in_cap);
+    SDK(FnSetRange, buf_set_range)(buf, 0, (int)d->c.in_cap);
     return 0;
 }
 
@@ -561,15 +669,19 @@ static uint32_t hk_send_input(void **self, int32_t i, int32_t off, int32_t size,
     bool sized = false, first = false;
     uint32_t what = 0;
     o2n_spin_lock(&d->lk);
+    if (d->type == MV_TYPE_H264 && i == d->avc_in) {
+        o2n_spin_unlock(&d->lk);
+        return O2N_MV_BAD_ARG;
+    }
     bool in_range = i >= 0 && i < O2N_MV_NIN && off >= 0 && size > 0 &&
-                    (uint64_t)(uint32_t)off + (uint32_t)size <= MV_INCAP;
-    if (!d->w && in_range) {
+                    (uint64_t)(uint32_t)off + (uint32_t)size <= d->c.in_cap;
+    if (!d->w && in_range && d->type != MV_TYPE_H264) {
         const uint8_t *p = d->in[i] + off;
         sized = d->type == MV_TYPE_VP9 ? o2n_vp9_frame_size(p, (size_t)size, &d->w, &d->h)
                                        : o2n_vp8_frame_size(p, (size_t)size, &d->w, &d->h);
     }
     uint32_t r = o2n_mv_send(&d->c, i, off, size, pts, flags, &what);
-    if (r == 0 && (what & O2N_MV_SENT_QUEUED) && !d->fmt_sent) {
+    if (r == 0 && (what & O2N_MV_SENT_QUEUED) && !d->fmt_sent && d->type != MV_TYPE_H264) {
         /* The size is fixed from here on (the client sizes its buffers by
            it). */
         d->fmt_sent = true;
@@ -624,13 +736,14 @@ static uint32_t hk_acquire_output(void **self, int32_t *idx, int64_t *pts, uint3
     }
     bool next;
     o2n_spin_lock(&d->lk);
+    uint32_t epoch = d->epoch;
     uint32_t r = o2n_mv_acquire_output(&d->c, idx, pts, flags, left, &next);
     o2n_spin_unlock(&d->lk);
     if (r) {
         return r;
     }
     if (next) {
-        o2n_movie_post(d, O2N_MV_EV_OUTPUT, o2n_movie_now() + DEFER_INPUT_NS);
+        o2n_movie_post(d, epoch, O2N_MV_EV_OUTPUT, o2n_movie_now() + DEFER_INPUT_NS);
     }
     if (trace(d, C_ACQ_OUT)) {
         O2N_INFO("movie: decoder %u: AcquireOutputBufferIndex -> index %d time %ld us flags "
@@ -665,6 +778,9 @@ static void set_format(O2nMovieDec *d, void *md)
     SDK(FnSetRect, md_set_rect)(md, "crop", 0, 0, w - 1, h - 1);
     set(md, "stride", w);
     set(md, "slice-height", h);
+    if (d->type == MV_TYPE_H264) {
+        set(md, "color-format", d->fmt);
+    }
     set(md, "nv12-y-stride", w);
     set(md, "nv12-y-offset", 0);
     set(md, "nv12-uv-offset", w * h);
@@ -784,9 +900,14 @@ static uint32_t out_texture(O2nMovieDec *d, int32_t i, void *buf)
         if (t2 - t1 > d->up_max) {
             d->up_max = t2 - t1;
         }
-        if (rc && once(d, 1u << 4)) {
-            O2N_ERR("movie: decoder %u: writing the frame into texture %p: 0x%x", dec_index(d),
-                    (void *)p, rc);
+        if (rc) {
+            if (once(d, 1u << 4)) {
+                O2N_ERR("movie: decoder %u: writing the frame into texture %p: 0x%x", dec_index(d),
+                        (void *)p, rc);
+            }
+            if (d->type == MV_TYPE_H264) {
+                return O2N_MV_BAD_ARG;
+            }
         }
     }
     /* No picture (an end-of-stream output): the texture keeps its last
@@ -815,12 +936,8 @@ static uint32_t out_texture(O2nMovieDec *d, int32_t i, void *buf)
     return 0;
 }
 
-static uint32_t hk_get_output(void **self, int32_t i, void *buf)
+static uint32_t get_output(O2nMovieDec *d, int32_t i, void *buf)
 {
-    O2nMovieDec *d = dec_of(self);
-    if (!d) {
-        return O2N_MV_NO_IMPL;
-    }
     if (!buf || i < 0 || i >= d->c.nout) {
         return O2N_MV_BAD_ARG;
     }
@@ -848,12 +965,31 @@ static uint32_t hk_get_output(void **self, int32_t i, void *buf)
         memset(p, 16, (size_t)w * (size_t)h);
         memset(p + (size_t)w * (size_t)h, 128, need - (size_t)w * (size_t)h);
     }
+    /* The client may enqueue a GPU copy immediately, without flushing
+       a buffer it expects the video engine to have filled. */
+    o2n_video_clean(p, need);
     SDK(FnSetRange, buf_set_range)(buf, 0, (int)need);
     if (trace(d, C_GET_OUT)) {
         O2N_INFO("movie: decoder %u: GetOutputBuffer index %d -> %lu bytes%s", dec_index(d), i,
                  (unsigned long)need, pic ? "" : " (black frame)");
     }
     return 0;
+}
+
+static uint32_t hk_get_output(void **self, int32_t i, void *buf)
+{
+    O2nMovieDec *d = dec_of(self);
+    if (!d) {
+        return O2N_MV_NO_IMPL;
+    }
+    if (d->type != MV_TYPE_H264) {
+        return get_output(d, i, buf);
+    }
+    /* A close request can retire the storage that this call reads. */
+    o2n_spin_lock(&d->rq);
+    uint32_t rc = get_output(d, i, buf);
+    o2n_spin_unlock(&d->rq);
+    return rc;
 }
 
 static uint32_t hk_get_output_fmt(void **self, int32_t i, void *buf, void *md)
@@ -893,8 +1029,8 @@ static uint32_t hk_release_output(void **self, int32_t i)
 
 static uint32_t hk_last_error(void **self)
 {
-    (void)self;
-    return 0;
+    O2nMovieDec *d = dec_of(self);
+    return d ? __atomic_load_n(&d->avc_error, __ATOMIC_ACQUIRE) : 0;
 }
 
 /* --- tables ------------------------------------------------------------------------------ */
@@ -950,6 +1086,8 @@ const O2nMovieSym g_o2n_movie_syms[] = {
     SYM("_ZN5movie9MediaData8SetInt32EPKci", md_set_i32, false, false),
     SYM("_ZN5movie9MediaData7SetRectEPKciiii", md_set_rect, false, false),
     SYM("_ZNK5movie9MediaData9FindInt32EPKcPi", md_find_i32, false, false),
+    SYM("_ZNK5movie9MediaData10FindBufferEPKcPPNS_6BufferE", md_find_buffer, false, true),
+    SYM("_ZNK5movie6Buffer4SizeEv", buf_size, false, true),
 };
 
 const uint32_t g_o2n_movie_sym_count = O2N_ARRAY_SIZE(g_o2n_movie_syms);

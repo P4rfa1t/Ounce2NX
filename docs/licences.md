@@ -23,7 +23,8 @@ Texts that no fetched source carries as a file of its own are in
 ## What the builds contain
 
 - The runtime: libnx (ISC), newlib (BSD-style), deko3d (zlib), libgcc (GCC
-  Runtime Library Exception), libvpx (BSD-3-Clause), the FSR 1 shaders (MIT),
+  Runtime Library Exception), libvpx (BSD-3-Clause), FFmpeg's H.264 decoder
+  and libavutil (LGPL-2.1-or-later), the FSR 1 shaders (MIT),
   nxnative's decoder protocol (MIT), stb_truetype (MIT or public domain) and
   limitlessNX, the frame generation
   library (MIT). The network it needs is Lossless Scaling's and in no build:
@@ -48,6 +49,12 @@ Texts that no fetched source carries as a file of its own are in
 
 ## Source that goes with them
 
+- The runtime's FFmpeg source is `ffmpeg-7.1.3.tar.xz` in each release.
+  Distribute it with the matching Ounce2NX source and build scripts when
+  redistributing the runtime. To relink with a modified FFmpeg, use the
+  configure options and allocator symbol changes in `scripts/build-avc.sh`,
+  replace both archives in `external/avc/lib`, and run
+  `make -C app FRONT=game`.
 - hacBrewPack (GPL-2.0): `hacbrewpack-source-<commit>.zip` in each release
   and in each app, with the Mbed TLS archive and the build script.
 - FFmpeg (LGPL-2.1-or-later): `ffmpeg-source-<version>.zip`, and libusb

@@ -6,7 +6,7 @@
  * The SDK's movie library decodes video on the Switch 2's hardware decoder,
  * through a driver interface a Switch 1 does not have. The runtime replaces
  * every exported movie::Decoder method (found by symbol, like the graphics
- * hooks) and decodes VP8 / VP9 with libvpx on its own threads. The SDK's
+ * hooks) and decodes VP8 / VP9 with libvpx and H.264 with FFmpeg. The SDK's
  * demuxer (movie::Extractor) and buffers stay the game's: the decoder calls
  * the SDK's own movie::Buffer / movie::MediaData functions and signals the
  * client's events with nn::os::SignalEvent.
@@ -31,6 +31,7 @@ typedef struct {
     uint64_t set_thread_name;
     uint64_t buf_set_data, buf_set_range, buf_data, buf_capacity, buf_nvn_sync;
     uint64_t md_set_i32, md_set_rect, md_find_i32;
+    uint64_t md_find_buffer, buf_size;
 } O2nMovieSdk;
 
 typedef O2nHookSym O2nMovieSym; /* fields of O2nMovieSdk */

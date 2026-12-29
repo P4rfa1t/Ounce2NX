@@ -22,7 +22,7 @@ PARTS = {
     "appimage": ["Ounce2NX-x86_64.AppImage"],
     "app-windows": ["Ounce2NX-windows-x86_64.zip"],
     "app-macos": ["Ounce2NX-macos-arm64-beta.zip"],
-    "switch": ["build/Ounce2NX.nro"],  # the settings app alone
+    "switch": ["build/Ounce2NX.nro", "ffmpeg-7.1.3.tar.xz"],
 }
 
 
