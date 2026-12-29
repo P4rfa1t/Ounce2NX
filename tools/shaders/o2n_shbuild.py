@@ -155,11 +155,13 @@ import gzip
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -2036,6 +2038,130 @@ def run_in_memory(workers, total, work, fn):
         ex.shutdown(wait=True, cancel_futures=True)
 
 
+UAM_READY = b"O2N UAM BATCH 1"
+UAM_RECYCLE = 250
+UAM_LARGE = 256 << 10
+
+
+class WorkerError(RuntimeError):
+    def __init__(self, message, rc=-1):
+        super().__init__(message)
+        self.rc = rc
+
+
+class FramedWorker:
+    """One request at a time. The I/O thread allows a deadline on pipe writes
+    as well as reads, including on Windows and for a child that stops reading."""
+
+    def __init__(self, argv, ready, env=None, limit=0):
+        self.argv, self.ready, self.env, self.limit = argv, ready, env, limit
+        self.proc = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _io(self, proc, requests, replies):
+        try:
+            while True:
+                line = proc.stdout.readline(65536)
+                if not line.endswith(b"\n"):
+                    raise EOFError("worker closed its protocol pipe or sent an incomplete line")
+                replies.put(line.rstrip(b"\r\n"))
+                chunks = requests.get()
+                if chunks is None:
+                    return
+                for chunk in chunks:
+                    proc.stdin.write(chunk)
+                proc.stdin.flush()
+        except (OSError, EOFError) as e:
+            replies.put(e)
+
+    def _diagnostics(self):
+        # The child has flushed and is awaiting its next request (or exited).
+        self.stderr.seek(0)
+        err = self.stderr.read(8000).decode("utf-8", errors="replace").strip()
+        self.stderr.seek(0)
+        self.stderr.truncate()
+        return err
+
+    def _receive(self, timeout):
+        try:
+            line = self.replies.get(timeout=timeout)
+        except queue.Empty:
+            self.close(kill=True)
+            raise WorkerError("worker timeout after %g s" % timeout) from None
+        if isinstance(line, Exception):
+            try:
+                rc = self.proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                rc = self.proc.wait()
+            err = self._diagnostics()
+            self.close(kill=True)
+            raise WorkerError(err or str(line), rc if rc < 0 or rc >= 0x80000000 else -1)
+        return line, self._diagnostics()
+
+    def start(self):
+        self.stderr = tempfile.TemporaryFile(buffering=0)
+        try:
+            self.proc = subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=self.stderr, env=self.env)
+        except OSError as e:
+            self.stderr.close()
+            raise WorkerError(str(e)) from e
+        self.requests, self.replies = queue.SimpleQueue(), queue.SimpleQueue()
+        self.thread = threading.Thread(target=self._io, args=(self.proc, self.requests, self.replies),
+                                       daemon=True)
+        self.thread.start()
+        self.jobs = 0
+        if self._receive(15)[0] != self.ready:
+            self.close(kill=True)
+            raise WorkerError("unsupported worker protocol")
+
+    def close(self, *, kill=False):
+        proc = self.proc
+        if proc is None:
+            return
+        self.proc = None
+        self.requests.put(None)
+        if kill:
+            proc.kill()
+        else:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        self.thread.join()
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+        proc.stdout.close()
+        self.stderr.close()
+
+    def exchange(self, chunks, timeout, *, last=False):
+        if self.proc is None:
+            self.start()
+        self.requests.put(chunks)
+        reply = self._receive(timeout)
+        self.jobs += 1
+        if last or (self.limit and self.jobs >= self.limit):
+            self.close()
+        return reply
+
+
+def worker_supported(argv, ready, env=None):
+    with FramedWorker(argv, ready, env) as worker:
+        try:
+            worker.start()
+        except WorkerError:
+            return False
+    return True
+
+
 class Compiler:
     def __init__(self, opts):
         self.opts = opts
@@ -2047,9 +2173,50 @@ class Compiler:
         self.env = dict(os.environ)
         self.env.setdefault("UAM_RA_RETRIES", "16")
         self.prefix = ["setarch", "-R"] if shutil.which("setarch") else []
+        self.batch_argv = self.prefix + [opts.uam, "--batch"]
+        self.batch_supported = None
+        self.workers_lock = threading.Lock()
+        self.workers = {}
         self.memory = opts.mem if opts.mem else memory_budget(free_memory())
 
+    def close(self):
+        for worker in self.workers.values():
+            worker.close()
+        self.workers.clear()
+
     def run(self, st, dst, src, cap=0):
+        with self.workers_lock:
+            if self.batch_supported is None:
+                self.batch_supported = worker_supported(self.batch_argv, UAM_READY, self.env)
+            worker = None
+            if self.batch_supported:
+                tid = threading.get_ident()
+                if tid not in self.workers:
+                    self.workers[tid] = FramedWorker(self.batch_argv, UAM_READY, self.env, UAM_RECYCLE)
+                worker = self.workers[tid]
+        if worker is None:
+            return self.single_shot(st, dst, src, cap)
+
+        with open(src, "rb") as f:
+            data = f.read()
+        path = os.path.abspath(dst).encode("utf-8")
+        header = "%s %d -1 -1 -1 %d %d\n" % (UAM_STAGE[st], cap or -1, len(path), len(data))
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(dst)
+        try:
+            line, diagnostics = worker.exchange((header.encode("ascii"), path, data),
+                                                self.opts.timeout, last=len(data) > UAM_LARGE)
+            if re.fullmatch(rb"OK [0-9]+", line) and int(line[3:]) == os.path.getsize(dst) > 0:
+                return 0, diagnostics
+            error = re.fullmatch(rb"ERR 1 (.*)", line)
+            if error:
+                return 1, diagnostics or error[1].decode("utf-8", errors="replace")
+            raise WorkerError("invalid uam batch response")
+        except (WorkerError, OSError) as e:
+            worker.close(kill=True)
+            return getattr(e, "rc", -1), "error: uam batch: %s" % e
+
+    def single_shot(self, st, dst, src, cap):
         """(rc, text): crashed(rc) for a crash or a timeout. cap: the
         register limit (0: uam's own)."""
         env = self.env
@@ -2198,16 +2365,20 @@ def compile_all(opts, comp, todo):
     left = TimeLeft([compile_cost(size[j["key"]]) for j in todo_c])
     work = sorted(((compile_memory(size[j["key"]], j["stage"]), j) for j in todo_c),
                   key=lambda w: -w[0])
-    for key, rc, err, secs, note in run_in_memory(opts.j, c.memory, work,
-                                                  lambda j: c.fresh(j, sha[j["key"]])):
-        comp[key] = (rc, err, secs, note)
-        done += 1
-        left.done(compile_cost(size[key]))
-        now = time.monotonic()
-        if done == len(reps) or now - shown >= 2:
-            shown = now
-            print("o2n_shbuild: %scompiled %d of %d%s" % (lab, done, len(reps), left.text()),
-                  flush=True)
+    try:
+        for key, rc, err, secs, note in run_in_memory(opts.j, c.memory, work,
+                                                      lambda j: c.fresh(j, sha[j["key"]])):
+            comp[key] = (rc, err, secs, note)
+            done += 1
+            left.done(compile_cost(size[key]))
+            now = time.monotonic()
+            if done == len(reps) or now - shown >= 2:
+                shown = now
+                print("o2n_shbuild: %scompiled %d of %d%s" % (lab, done, len(reps), left.text()),
+                      flush=True)
+
+    finally:
+        c.close()
 
     save_learned(opts, c.changes.learned)
     if c.kept:

@@ -11,7 +11,7 @@ index 8a69c35..c07560d 100644
  	'nv50_ir_ssa.cpp',
  	'nv50_ir_target.cpp',
 diff --git a/mesa-imported/codegen/nv50_ir.cpp b/mesa-imported/codegen/nv50_ir.cpp
-index a7adec0..f7f4a33 100644
+index a7adec0..f3bd37c 100644
 --- a/mesa-imported/codegen/nv50_ir.cpp
 +++ b/mesa-imported/codegen/nv50_ir.cpp
 @@ -22,6 +22,7 @@
@@ -48,7 +48,7 @@ index a7adec0..f7f4a33 100644
  } // namespace nv50_ir
  
  extern "C" {
-@@ -1207,8 +1207,79 @@ nv50_ir_init_prog_info(struct nv50_ir_prog_info *info)
+@@ -1207,8 +1207,93 @@ nv50_ir_init_prog_info(struct nv50_ir_prog_info *info)
     info->io.backFaceColor[0] = info->io.backFaceColor[1] = 0xff;
  }
  
@@ -63,6 +63,16 @@ index a7adec0..f7f4a33 100644
 +      gprs = 4;
 +   int warps = 16384 / (((gprs + 7) & ~7) * 32);
 +   return 4 * (warps < 16 ? warps : 16);
++}
++
++void
++nv50_ir_free_binary(const struct nv50_ir_prog_info *info)
++{
++   FREE(info->bin.code);
++   FREE(info->bin.syms);
++   FREE(info->bin.relocData);
++   FREE(info->bin.fixupData);
++   FREE(info->imm.data);
 +}
 +
 +static int o2nGenerateCode(struct nv50_ir_prog_info *info);
@@ -116,8 +126,12 @@ index a7adec0..f7f4a33 100644
 +   if (best.ret < 0 || ((best.sched.spilled || over > 0) &&
 +                        best.sched.instructions <= SECOND_BUILD_MAX)) {
 +      o2nBuild(next, in, MAX2(2, MIN2(over, 16)));
-+      if (o2nBetter(next, best))
++      if (o2nBetter(next, best)) {
++         nv50_ir_free_binary(&best.info);
 +         best = next;
++      } else {
++         nv50_ir_free_binary(&next.info);
++      }
 +   }
 +   *info = best.info;
 +   return best.ret;
@@ -128,7 +142,7 @@ index a7adec0..f7f4a33 100644
  {
     int ret = 0;
  
-@@ -1272,10 +1343,17 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
+@@ -1272,10 +1357,17 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
     if (prog->dbgFlags & NV50_IR_DEBUG_BASIC)
        prog->print();
  
@@ -146,7 +160,7 @@ index a7adec0..f7f4a33 100644
     prog->getTarget()->runLegalizePass(prog, nv50_ir::CG_STAGE_POST_RA);
  
     prog->optimizePostRA(info->optLevel);
-@@ -1288,6 +1366,13 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
+@@ -1288,6 +1380,13 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
  out:
     INFO_DBG(prog->dbgFlags, VERBOSE, "nv50_ir_generate_code: ret = %i\n", ret);
  
@@ -236,7 +250,7 @@ index 337aedc..582d260 100644
     void releaseValue(Value *);
  };
 diff --git a/mesa-imported/codegen/nv50_ir_driver.h b/mesa-imported/codegen/nv50_ir_driver.h
-index 79decf3..35d4413 100644
+index 79decf3..76c1b64 100644
 --- a/mesa-imported/codegen/nv50_ir_driver.h
 +++ b/mesa-imported/codegen/nv50_ir_driver.h
 @@ -101,6 +101,14 @@ struct nv50_ir_prog_info
@@ -254,6 +268,14 @@ index 79decf3..35d4413 100644
     struct nv50_ir_varying sv[PIPE_MAX_SHADER_INPUTS];
     struct nv50_ir_varying in[PIPE_MAX_SHADER_INPUTS];
     struct nv50_ir_varying out[PIPE_MAX_SHADER_OUTPUTS];
+@@ -205,6 +213,7 @@ extern "C" {
+ #endif
+ 
+ extern int nv50_ir_generate_code(struct nv50_ir_prog_info *);
++extern void nv50_ir_free_binary(const struct nv50_ir_prog_info *info);
+ 
+ extern void nv50_ir_relocate_code(void *relocData, uint32_t *code,
+                                   uint32_t codePos,
 diff --git a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp b/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
 index 04717c8..f69f4b3 100644
 --- a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
@@ -3150,7 +3172,7 @@ index 5dcbf3c..3715423 100644
     "FACE",
     "POINT_SIZE",
 diff --git a/mesa-imported/codegen/nv50_ir_ra.cpp b/mesa-imported/codegen/nv50_ir_ra.cpp
-index 6df2664..5bd54b8 100644
+index 6df2664..1d16496 100644
 --- a/mesa-imported/codegen/nv50_ir_ra.cpp
 +++ b/mesa-imported/codegen/nv50_ir_ra.cpp
 @@ -20,8 +20,10 @@
@@ -3164,14 +3186,29 @@ index 6df2664..5bd54b8 100644
  
  #include <algorithm>
  #include <stack>
-@@ -118,12 +120,41 @@ RegisterSet::reset(DataFile f, bool resetMax)
+@@ -118,12 +120,56 @@ RegisterSet::reset(DataFile f, bool resetMax)
        fill[f] = -1;
  }
  
++// Batch-only overrides. The single-shot CLI and inherited options keep
++// their existing environment and default semantics.
++static int jobCap = -1, jobRetries = -1, jobFlat = -1, jobReuse = -1;
++
++void
++o2nRaOptions(int cap, int retries, int flat, int reuse)
++{
++   jobCap = cap;
++   jobRetries = retries;
++   jobFlat = flat;
++   jobReuse = reuse;
++}
++
 +// Ounce2NX change: the O2N_UAM_MAXREG cap, or 0 for none.
 +static int
 +o2nGprCap()
 +{
++   if (jobCap >= 0)
++      return jobCap >= 16 ? jobCap : 0;
 +   static int cap = -1;
 +   if (cap < 0) {
 +      const char *e = getenv("O2N_UAM_MAXREG");
@@ -3206,7 +3243,7 @@ index 6df2664..5bd54b8 100644
        unit[rf] = targ->getFileUnit(f);
        fill[rf] = -1;
        assert(last[rf] < MAX_REGISTER_FILE_SIZE);
-@@ -277,6 +308,9 @@ private:
+@@ -277,6 +323,9 @@ private:
        void handleScalarTexGM107(TexInstruction *);
  
        std::list<Instruction *> constrList;
@@ -3216,7 +3253,7 @@ index 6df2664..5bd54b8 100644
  
        const Target *targ;
     };
-@@ -305,6 +339,9 @@ public:
+@@ -305,6 +354,9 @@ public:
     Symbol *assignSlot(const Interval&, const unsigned int size);
     Value *offsetSlot(Value *, const LValue *);
     inline int32_t getStackSize() const { return stackSize; }
@@ -3226,7 +3263,7 @@ index 6df2664..5bd54b8 100644
  
  private:
     Function *func;
-@@ -666,9 +703,11 @@ RegAlloc::BuildIntervalsPass::visit(BasicBlock *bb)
+@@ -666,9 +718,11 @@ RegAlloc::BuildIntervalsPass::visit(BasicBlock *bb)
  
     // remaining live-outs are live until end
     if (bb->getExit()) {
@@ -3241,7 +3278,7 @@ index 6df2664..5bd54b8 100644
     }
  
     for (Instruction *i = bb->getExit(); i && i->op != OP_PHI; i = i->prev) {
-@@ -713,6 +752,10 @@ public:
+@@ -713,6 +767,10 @@ public:
  
     bool allocateRegisters(ArrayList& insns);
  
@@ -3252,7 +3289,7 @@ index 6df2664..5bd54b8 100644
     void printNodeInfo() const;
  
  private:
-@@ -723,7 +766,6 @@ private:
+@@ -723,7 +781,6 @@ private:
  
        void init(const RegisterSet&, LValue *);
  
@@ -3260,7 +3297,7 @@ index 6df2664..5bd54b8 100644
        void addRegPreference(RIG_Node *);
  
        inline LValue *getValue() const
-@@ -737,11 +779,6 @@ private:
+@@ -737,11 +794,6 @@ private:
           return ((1 << colors) - 1) << (reg & 7);
        }
  
@@ -3272,7 +3309,7 @@ index 6df2664..5bd54b8 100644
     public:
        uint32_t degree;
        uint16_t degreeLimit; // if deg < degLimit, node is trivially colourable
-@@ -770,19 +807,55 @@ private:
+@@ -770,19 +822,55 @@ private:
     void buildRIG(ArrayList&);
     bool coalesce(ArrayList&);
     bool doCoalesce(ArrayList&, unsigned int mask);
@@ -3330,7 +3367,7 @@ index 6df2664..5bd54b8 100644
  
     inline void insertOrderedTail(std::list<RIG_Node *>&, RIG_Node *);
     void checkList(std::list<RIG_Node *>&);
-@@ -801,6 +874,11 @@ private:
+@@ -801,6 +889,11 @@ private:
     Function *func;
     Program *prog;
  
@@ -3342,7 +3379,7 @@ index 6df2664..5bd54b8 100644
     struct RelDegree {
        uint8_t data[17][17];
  
-@@ -846,10 +924,8 @@ GCRA::printNodeInfo() const
+@@ -846,10 +939,8 @@ GCRA::printNodeInfo() const
             nodes[i].weight,
             nodes[i].degree, nodes[i].degreeLimit);
  
@@ -3355,7 +3392,7 @@ index 6df2664..5bd54b8 100644
        INFO("\n");
     }
  }
-@@ -1146,15 +1222,6 @@ GCRA::doCoalesce(ArrayList& insns, unsigned int mask)
+@@ -1146,15 +1237,6 @@ GCRA::doCoalesce(ArrayList& insns, unsigned int mask)
     return true;
  }
  
@@ -3371,7 +3408,7 @@ index 6df2664..5bd54b8 100644
  void
  GCRA::RIG_Node::addRegPreference(RIG_Node *node)
  {
-@@ -1163,12 +1230,56 @@ GCRA::RIG_Node::addRegPreference(RIG_Node *node)
+@@ -1163,12 +1245,56 @@ GCRA::RIG_Node::addRegPreference(RIG_Node *node)
  
  GCRA::GCRA(Function *fn, SpillCodeInserter& spill) :
     func(fn),
@@ -3428,7 +3465,7 @@ index 6df2664..5bd54b8 100644
  GCRA::~GCRA()
  {
     if (nodes)
-@@ -1209,7 +1320,9 @@ GCRA::insertOrderedTail(std::list<RIG_Node *>& list, RIG_Node *node)
+@@ -1209,7 +1335,9 @@ GCRA::insertOrderedTail(std::list<RIG_Node *>& list, RIG_Node *node)
  void
  GCRA::buildRIG(ArrayList& insns)
  {
@@ -3439,7 +3476,7 @@ index 6df2664..5bd54b8 100644
  
     for (std::deque<ValueDef>::iterator it = func->ins.begin();
          it != func->ins.end(); ++it)
-@@ -1223,29 +1336,72 @@ GCRA::buildRIG(ArrayList& insns)
+@@ -1223,29 +1351,72 @@ GCRA::buildRIG(ArrayList& insns)
     }
     checkList(values);
  
@@ -3529,7 +3566,7 @@ index 6df2664..5bd54b8 100644
     for (unsigned int i = 0; i < nodeCount; ++i) {
        RIG_Node *const n = &nodes[i];
        if (!nodes[i].colors || nodes[i].livei.isEmpty())
-@@ -1257,7 +1413,23 @@ GCRA::calculateSpillWeights()
+@@ -1257,7 +1428,23 @@ GCRA::calculateSpillWeights()
        }
        LValue *val = nodes[i].getValue();
  
@@ -3554,7 +3591,7 @@ index 6df2664..5bd54b8 100644
           int rc = 0;
           for (Value::DefIterator it = val->defs.begin();
                it != val->defs.end();
-@@ -1281,46 +1453,45 @@ GCRA::calculateSpillWeights()
+@@ -1281,46 +1468,45 @@ GCRA::calculateSpillWeights()
        printNodeInfo();
  }
  
@@ -3625,7 +3662,7 @@ index 6df2664..5bd54b8 100644
     for (;;) {
        if (!DLLIST_EMPTY(&lo[0])) {
           do {
-@@ -1333,12 +1504,12 @@ GCRA::simplify()
+@@ -1333,12 +1519,12 @@ GCRA::simplify()
        if (!DLLIST_EMPTY(&hi)) {
           RIG_Node *best = hi.next;
           unsigned bestMaxReg = best->maxReg;
@@ -3640,7 +3677,7 @@ index 6df2664..5bd54b8 100644
              if (score < bestScore || it->maxReg > bestMaxReg) {
                 best = it;
                 bestScore = score;
-@@ -1346,8 +1517,30 @@ GCRA::simplify()
+@@ -1346,8 +1532,30 @@ GCRA::simplify()
              }
           }
           if (isinf(bestScore)) {
@@ -3673,7 +3710,7 @@ index 6df2664..5bd54b8 100644
           }
           simplifyNode(best);
        } else {
-@@ -1356,19 +1549,39 @@ GCRA::simplify()
+@@ -1356,19 +1564,39 @@ GCRA::simplify()
     }
  }
  
@@ -3718,7 +3755,7 @@ index 6df2664..5bd54b8 100644
        // NOTE: this only works for >aligned< register tuples !
        for (Value::DefCIterator D = vA->defs.begin(); D != vA->defs.end(); ++D) {
        for (Value::DefCIterator d = vB->defs.begin(); d != vB->defs.end(); ++d) {
-@@ -1400,19 +1613,251 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
+@@ -1400,19 +1628,251 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
              regs.occupyMask(node->f, intf->reg & ~7, mask);
        }
        }
@@ -3975,7 +4012,7 @@ index 6df2664..5bd54b8 100644
     while (!stack.empty()) {
        RIG_Node *node = &nodes[stack.top()];
        stack.pop();
-@@ -1422,10 +1867,7 @@ GCRA::selectRegisters()
+@@ -1422,10 +1882,7 @@ GCRA::selectRegisters()
        INFO_DBG(prog->dbgFlags, REG_ALLOC, "\nNODE[%%%i, %u colors]\n",
                 node->getValue()->id, node->colors);
  
@@ -3987,7 +4024,7 @@ index 6df2664..5bd54b8 100644
  
        if (!node->prefRegs.empty()) {
           for (std::list<RIG_Node *>::const_iterator it = node->prefRegs.begin();
-@@ -1433,7 +1875,7 @@ GCRA::selectRegisters()
+@@ -1433,7 +1890,7 @@ GCRA::selectRegisters()
                ++it) {
              if ((*it)->reg >= 0 &&
                  regs.testOccupy(node->f, (*it)->reg, node->colors)) {
@@ -3996,7 +4033,7 @@ index 6df2664..5bd54b8 100644
                 break;
              }
           }
-@@ -1443,9 +1885,12 @@ GCRA::selectRegisters()
+@@ -1443,9 +1900,12 @@ GCRA::selectRegisters()
        LValue *lval = node->getValue();
        if (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC)
           regs.print(node->f);
@@ -4010,7 +4047,7 @@ index 6df2664..5bd54b8 100644
           lval->compMask = node->getCompMask();
        } else {
           INFO_DBG(prog->dbgFlags, REG_ALLOC, "must spill: %%%i (size %u)\n",
-@@ -1458,6 +1903,8 @@ GCRA::selectRegisters()
+@@ -1458,6 +1918,8 @@ GCRA::selectRegisters()
     }
     if (!mustSpill.empty())
        return false;
@@ -4019,7 +4056,7 @@ index 6df2664..5bd54b8 100644
     for (unsigned int i = 0; i < nodeCount; ++i) {
        LValue *lval = nodes[i].getValue();
        if (nodes[i].reg >= 0 && nodes[i].colors > 0)
-@@ -1479,6 +1926,9 @@ GCRA::allocateRegisters(ArrayList& insns)
+@@ -1479,6 +1941,9 @@ GCRA::allocateRegisters(ArrayList& insns)
     nodes = new RIG_Node[nodeCount];
     if (!nodes)
        return false;
@@ -4029,12 +4066,12 @@ index 6df2664..5bd54b8 100644
     for (unsigned int i = 0; i < nodeCount; ++i) {
        LValue *lval = reinterpret_cast<LValue *>(func->allLValues.get(i));
        if (lval) {
-@@ -1534,6 +1984,25 @@ GCRA::allocateRegisters(ArrayList& insns)
+@@ -1534,6 +1999,25 @@ GCRA::allocateRegisters(ArrayList& insns)
        goto out;
  
     ret = selectRegisters();
 +   if (!ret && !loopWeights && func->loopNestingBound > 0 && o2nGprCap() &&
-+       !getenv("O2N_UAM_FLAT_SPILL")) {
++       !(jobFlat < 0 ? getenv("O2N_UAM_FLAT_SPILL") != NULL : jobFlat != 0)) {
 +      // Ounce2NX change: under a register cap (O2N_UAM_MAXREG), the first
 +      // attempt that needs spills is made again, before any spill code goes
 +      // in, with spill costs weighted by loop depth (calculateSpillWeights);
@@ -4055,7 +4092,7 @@ index 6df2664..5bd54b8 100644
     if (!ret) {
        INFO_DBG(prog->dbgFlags, REG_ALLOC,
                 "selectRegisters failed, inserting spill code ...\n");
-@@ -1567,13 +2036,25 @@ GCRA::cleanup(const bool success)
+@@ -1567,13 +2051,25 @@ GCRA::cleanup(const bool success)
        if (lval->join == lval)
           continue;
  
@@ -4086,7 +4123,7 @@ index 6df2664..5bd54b8 100644
        }
     }
  
-@@ -1584,6 +2065,7 @@ GCRA::cleanup(const bool success)
+@@ -1584,6 +2080,7 @@ GCRA::cleanup(const bool success)
  
     delete[] nodes;
     nodes = NULL;
@@ -4094,7 +4131,7 @@ index 6df2664..5bd54b8 100644
     hi.next = hi.prev = &hi;
     lo[0].next = lo[0].prev = &lo[0];
     lo[1].next = lo[1].prev = &lo[1];
-@@ -1593,6 +2075,38 @@ Symbol *
+@@ -1593,6 +2090,38 @@ Symbol *
  SpillCodeInserter::assignSlot(const Interval &livei, const unsigned int size)
  {
     SpillSlot slot;
@@ -4109,7 +4146,7 @@ index 6df2664..5bd54b8 100644
 +   static int reuse = -1;
 +   if (reuse < 0)
 +      reuse = getenv("UAM_SPILL_SLOT_REUSE") != NULL;
-+   if (reuse) {
++   if (jobReuse < 0 ? reuse : jobReuse) {
 +      for (std::list<SpillSlot>::iterator it = slots.begin(); it != slots.end(); ++it) {
 +         if (it->size() == size && !it->occup.overlaps(livei)) {
 +            it->occup.insert(livei);
@@ -4133,7 +4170,7 @@ index 6df2664..5bd54b8 100644
     int32_t offsetBase = stackSize;
     int32_t offset;
     std::list<SpillSlot>::iterator pos = slots.end(), it = slots.begin();
-@@ -1757,6 +2271,17 @@ value_cmp(ValueRef *a, ValueRef *b) {
+@@ -1757,6 +2286,17 @@ value_cmp(ValueRef *a, ValueRef *b) {
  bool
  SpillCodeInserter::run(const std::list<ValuePair>& lst)
  {
@@ -4151,7 +4188,7 @@ index 6df2664..5bd54b8 100644
     for (std::list<ValuePair>::const_iterator it = lst.begin(); it != lst.end();
          ++it) {
        LValue *lval = it->first->asLValue();
-@@ -1815,8 +2340,30 @@ SpillCodeInserter::run(const std::list<ValuePair>& lst)
+@@ -1815,8 +2355,30 @@ SpillCodeInserter::run(const std::list<ValuePair>& lst)
        }
  
        for (unordered_set<Instruction *>::const_iterator it = to_del.begin();
@@ -4184,20 +4221,19 @@ index 6df2664..5bd54b8 100644
     }
  
     // TODO: We're not trying to reuse old slots in a potential next iteration.
-@@ -1854,6 +2401,12 @@ RegAlloc::execFunc()
+@@ -1854,6 +2416,11 @@ RegAlloc::execFunc()
  
     unsigned int i, retries;
     bool ret;
 +   unsigned int max_retries = 3; /* Ounce2NX change: see the retry loop */
-+   if (const char *e = getenv("UAM_RA_RETRIES")) {
-+      int n = atoi(e);
-+      if (n > 0 && n <= 64)
-+         max_retries = (unsigned int)n;
-+   }
++   const char *e = getenv("UAM_RA_RETRIES");
++   const int n = jobRetries >= 0 ? jobRetries : e ? atoi(e) : 0;
++   if (n > 0 && n <= 64)
++      max_retries = (unsigned int)n;
  
     if (!func->ins.empty()) {
        // Insert a nop at the entry so inputs only used by the first instruction
-@@ -1875,7 +2428,10 @@ RegAlloc::execFunc()
+@@ -1875,7 +2442,10 @@ RegAlloc::execFunc()
        goto out;
  
     // TODO: need to fix up spill slot usage ranges to support > 1 retry
@@ -4209,7 +4245,7 @@ index 6df2664..5bd54b8 100644
        if (retries && (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC))
           INFO("Retry: %i\n", retries);
        if (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC)
-@@ -1901,6 +2457,10 @@ RegAlloc::execFunc()
+@@ -1901,6 +2471,10 @@ RegAlloc::execFunc()
        ret = gcra.allocateRegisters(insns);
        if (ret)
           break; // success
@@ -4220,7 +4256,7 @@ index 6df2664..5bd54b8 100644
     }
     INFO_DBG(prog->dbgFlags, REG_ALLOC, "RegAlloc done: %i\n", ret);
  
-@@ -1962,6 +2522,7 @@ bool
+@@ -1962,6 +2536,7 @@ bool
  RegAlloc::InsertConstraintsPass::exec(Function *ir)
  {
     constrList.clear();
@@ -4228,7 +4264,7 @@ index 6df2664..5bd54b8 100644
  
     bool ret = run(ir, true, true);
     if (ret)
-@@ -2105,6 +2666,26 @@ RegAlloc::InsertConstraintsPass::condenseDefs(Instruction *insn,
+@@ -2105,6 +2680,26 @@ RegAlloc::InsertConstraintsPass::condenseDefs(Instruction *insn,
     constrList.push_back(split);
  }
  
@@ -4255,7 +4291,7 @@ index 6df2664..5bd54b8 100644
  void
  RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
                                                const int a, const int b)
-@@ -2116,6 +2697,39 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
+@@ -2116,6 +2711,39 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
        size += insn->getSrc(s)->reg.size;
     if (!size)
        return;
@@ -4295,7 +4331,7 @@ index 6df2664..5bd54b8 100644
     LValue *lval = new_LValue(func, FILE_GPR);
     lval->reg.size = size;
  
-@@ -2134,6 +2748,8 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
+@@ -2134,6 +2762,8 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
     insn->putExtraSources(0, save);
  
     constrList.push_back(merge);
@@ -6685,7 +6721,7 @@ index 1486cbc..f33f7be 100644
  	install: true,
  )
 diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
-index 7ce5809..ec5296a 100644
+index 7ce5809..99612ae 100644
 --- a/source/compiler_iface.cpp
 +++ b/source/compiler_iface.cpp
 @@ -202,7 +202,7 @@ nvc0_program_assign_varying_slots(struct nv50_ir_prog_info *info)
@@ -6697,7 +6733,18 @@ index 7ce5809..ec5296a 100644
  {
  	m_nvsh.version = 3;
  	m_nvsh.sass_version = 3;
-@@ -289,8 +289,87 @@ DekoCompiler::~DekoCompiler()
+@@ -283,14 +283,98 @@ DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel) :
+ 
+ DekoCompiler::~DekoCompiler()
+ {
++	// Only the combined constant buffer is ours. Otherwise Mesa owns m_data.
++	if (m_info.imm.count && m_code)
++		free(m_data);
++	nv50_ir_free_binary(&m_info);
++
+ 	if (m_glsl)
+ 		glsl_program_free(m_glsl);
+ 
  	glsl_frontend_exit();
  }
  
@@ -6785,7 +6832,7 @@ index 7ce5809..ec5296a 100644
  	m_glsl = glsl_program_create(glsl, m_stage);
  	if (!m_glsl) return false;
  
-@@ -298,6 +377,10 @@ bool DekoCompiler::CompileGlsl(const char* glsl)
+@@ -298,6 +382,10 @@ bool DekoCompiler::CompileGlsl(const char* glsl)
  	m_info.bin.source = m_tgsi;
  	m_info.bin.smemSize = glsl_program_compute_get_shared_size(m_glsl); // Total size of glsl shared variables. (translation process doesn't actually need this, but for the sake of consistency with nouveau, we keep this value here too)
  	m_info.driverPriv = m_glsl;
@@ -6796,7 +6843,7 @@ index 7ce5809..ec5296a 100644
  	int ret = nv50_ir_generate_code(&m_info);
  	if (ret < 0)
  	{
-@@ -310,7 +393,16 @@ bool DekoCompiler::CompileGlsl(const char* glsl)
+@@ -310,7 +398,16 @@ bool DekoCompiler::CompileGlsl(const char* glsl)
  	if (m_info.io.int_divmod)
  		fprintf(stderr, "warning: program uses non-constant integer division/modulo, which is unsupported by hardware; floating point emulation with resulting loss of precision has been applied\n");
  
@@ -6814,7 +6861,7 @@ index 7ce5809..ec5296a 100644
  	RetrieveAndPadCode();
  	GenerateHeaders();
  	return true;
-@@ -432,9 +524,24 @@ void DekoCompiler::GenerateHeaders()
+@@ -432,9 +529,24 @@ void DekoCompiler::GenerateHeaders()
  
  			// Generate output map (Omap)
  			//-----------------------------------------------------------------
@@ -6840,7 +6887,7 @@ index 7ce5809..ec5296a 100644
  
  			// There are no "regular" attachments, but the shader still needs to be
  			// executed. It seems like it wants to think that it has some color
-@@ -557,6 +664,21 @@ void DekoCompiler::GenerateHeaders()
+@@ -557,6 +669,21 @@ void DekoCompiler::GenerateHeaders()
  							break;
  					}
  
@@ -6862,7 +6909,7 @@ index 7ce5809..ec5296a 100644
  					m_dkph.geom.flag_47c = m_info.io.layer_viewport_relative;
  					break;
  				}
-@@ -618,6 +740,24 @@ void DekoCompiler::GenerateHeaders()
+@@ -618,11 +745,38 @@ void DekoCompiler::GenerateHeaders()
  					}
  				}
  			}
@@ -6887,8 +6934,67 @@ index 7ce5809..ec5296a 100644
  		}
  	}
  }
+ 
+ void DekoCompiler::OutputDksh(const char* dkshFile)
++{
++    if (FILE* f = fopen(dkshFile, "wb"))
++    {
++        OutputDksh(f);
++        fclose(f);
++    }
++}
++
++void DekoCompiler::OutputDksh(FILE* f)
+ {
+ 	DkshHeader hdr = {};
+ 	hdr.magic        = DKSH_MAGIC;
+@@ -632,30 +786,24 @@ void DekoCompiler::OutputDksh(const char* dkshFile)
+ 	hdr.programs_off = sizeof(DkshHeader);
+ 	hdr.num_programs = 1;
+ 
+-	FILE* f = fopen(dkshFile, "wb");
+-	if (f)
++	fwrite(&hdr, 1, sizeof(hdr), f);
++	fwrite(&m_dkph, 1, sizeof(m_dkph), f);
++	FileAlign256(f);
++
++	if (m_stage != pipeline_stage_compute)
+ 	{
+-		fwrite(&hdr, 1, sizeof(hdr), f);
+-		fwrite(&m_dkph, 1, sizeof(m_dkph), f);
+-		FileAlign256(f);
++		static const char s_padding[s_shaderStartOffset] = "lol nvidia why did you make us waste space here";
++		fwrite(s_padding, 1, sizeof(s_padding), f);
++		fwrite(&m_nvsh, 1, sizeof(m_nvsh), f);
++	}
+ 
+-		if (m_stage != pipeline_stage_compute)
+-		{
+-			static const char s_padding[s_shaderStartOffset] = "lol nvidia why did you make us waste space here";
+-			fwrite(s_padding, 1, sizeof(s_padding), f);
+-			fwrite(&m_nvsh, 1, sizeof(m_nvsh), f);
+-		}
++	fwrite(m_code, 1, m_codeSize, f);
++	FileAlign256(f);
+ 
+-		fwrite(m_code, 1, m_codeSize, f);
++	if (m_dataSize)
++	{
++		fwrite(m_data, 1, m_dataSize, f);
+ 		FileAlign256(f);
+-
+-		if (m_dataSize)
+-		{
+-			fwrite(m_data, 1, m_dataSize, f);
+-			FileAlign256(f);
+-		}
+-
+-		fclose(f);
+ 	}
+ }
+ 
 diff --git a/source/compiler_iface.h b/source/compiler_iface.h
-index 63e1042..aa1abeb 100644
+index 63e1042..918d43a 100644
 --- a/source/compiler_iface.h
 +++ b/source/compiler_iface.h
 @@ -30,6 +30,15 @@ class DekoCompiler
@@ -6907,11 +7013,27 @@ index 63e1042..aa1abeb 100644
  	void RetrieveAndPadCode();
  	void GenerateHeaders();
  
+@@ -39,6 +48,7 @@ public:
+ 
+ 	bool CompileGlsl(const char* glsl);
+ 	void OutputDksh(const char* dkshFile);
++	void OutputDksh(FILE* f);
+ 	void OutputRawCode(const char* rawFile);
+ 	void OutputTgsi(const char* tgsiFile);
+ };
 diff --git a/source/glsl_frontend.cpp b/source/glsl_frontend.cpp
-index 5e940ca..ecd260c 100644
+index 5e940ca..6224cea 100644
 --- a/source/glsl_frontend.cpp
 +++ b/source/glsl_frontend.cpp
-@@ -263,7 +263,13 @@ initialize_context(struct gl_context *ctx, gl_api api)
+@@ -16,6 +16,7 @@
+ #include "glsl/opt_add_neg_to_sub.h"
+ #include "main/mtypes.h"
+ #include "program/program.h"
++#include "program/prog_parameter.h"
+ #include "state_tracker/st_glsl_to_tgsi.h"
+ #include "tgsi/tgsi_from_mesa.h"
+ #include "glsl/ir_uniform.h"
+@@ -263,7 +264,13 @@ initialize_context(struct gl_context *ctx, gl_api api)
  		pc->LowInt.RangeMax = 30;
  		pc->LowInt.Precision = 0;
  		pc->MediumInt = pc->HighInt = pc->LowInt;
@@ -6926,7 +7048,7 @@ index 5e940ca..ecd260c 100644
  		options->EmitNoIndirectOutput = sh == PIPE_SHADER_FRAGMENT ? GL_TRUE : GL_FALSE;
  		options->MaxUnrollIterations = 16384;
  		options->LowerCombinedClipCullDistance = GL_TRUE;
-@@ -511,6 +517,20 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+@@ -511,6 +518,20 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
  				has_uniforms_in_driver_cbuf = true;
  			}
  		}
@@ -6947,13 +7069,45 @@ index 5e940ca..ecd260c 100644
  		if (has_uniforms_in_driver_cbuf)
  			goto _fail;
  	}
+@@ -580,9 +601,18 @@ void glsl_program_free(glsl_program prg)
+ {
+ 	for (unsigned i = 0; i < MESA_SHADER_STAGES; i++) {
+ 		if (prg->_LinkedShaders[i])
+-			ralloc_free(prg->_LinkedShaders[i]->Program);
++		{
++			struct gl_program* prog = prg->_LinkedShaders[i]->Program;
++			if (prog)
++			{
++				if (prog->Parameters)
++					_mesa_free_parameter_list(prog->Parameters);
++				ralloc_free(prog);
++			}
++		}
+ 	}
+ 
++	delete prg->UniformHash;
+ 	delete prg->AttributeBindings;
+ 	delete prg->FragDataBindings;
+ 	delete prg->FragDataIndexBindings;
 diff --git a/source/main.cpp b/source/main.cpp
-index 146e065..480f508 100644
+index 146e065..38de73b 100644
 --- a/source/main.cpp
 +++ b/source/main.cpp
-@@ -1,6 +1,22 @@
+@@ -1,6 +1,33 @@
  #include "compiler_iface.h"
  #include <getopt.h>
++#include <string>
++#ifdef _WIN32
++#include <fcntl.h>
++#include <io.h>
++#include <windows.h>
++#else
++#include <unistd.h>
++#endif
++
++namespace nv50_ir {
++void o2nRaOptions(int cap, int retries, int flat, int reuse);
++}
  
 +// Ounce2NX change: --o2n-id prints the source this binary was built from:
 +// scripts/build-shader-tools.sh writes source/o2n_id.h with uam's commit and
@@ -6970,19 +7124,137 @@ index 146e065..480f508 100644
 +#ifndef O2N_UAM_ID
 +#define O2N_UAM_ID ""
 +#endif
-+
  static int usage(const char* prog)
  {
  	fprintf(stderr,
-@@ -12,6 +28,7 @@ static int usage(const char* prog)
+@@ -12,12 +39,126 @@ static int usage(const char* prog)
  		"  -s, --stage=<name> Specifies the pipeline stage of the shader\n"
  		"                     (vert, tess_ctrl, tess_eval, geom, frag, comp)\n"
  		"  -v, --version      Displays version information\n"
++		"  --batch            Compile framed GLSL jobs from stdin\n"
 +		"  --o2n-id           Displays the source identity (Ounce2NX)\n"
  		, prog);
  	return EXIT_FAILURE;
  }
-@@ -28,6 +45,7 @@ int main(int argc, char* argv[])
+ 
++static bool parse_stage(const char* stageName, pipeline_stage& stage)
++{
++	if (0) ((void)0);
++#define TEST_STAGE(_str,_val) else if (strcmp(stageName,(_str))==0) stage = (_val)
++	TEST_STAGE("vert", pipeline_stage_vertex);
++	TEST_STAGE("tess_ctrl", pipeline_stage_tess_ctrl);
++	TEST_STAGE("tess_eval", pipeline_stage_tess_eval);
++	TEST_STAGE("geom", pipeline_stage_geometry);
++	TEST_STAGE("frag", pipeline_stage_fragment);
++	TEST_STAGE("comp", pipeline_stage_compute);
++#undef TEST_STAGE
++	else return false;
++	return true;
++}
++
++// The control line contains stage, maxregs, RA retries, flat-spill and
++// spill-slot-reuse overrides (-1 inherits), then UTF-8 path and GLSL byte
++// lengths. The two byte strings follow immediately, without delimiters.
++static int batch()
++{
++#ifdef _WIN32
++    if (_setmode(_fileno(stdin), _O_BINARY) < 0 ||
++        _setmode(_fileno(stdout), _O_BINARY) < 0)
++        return EXIT_FAILURE;
++#endif
++    // Keep Mesa's diagnostics off the protocol pipe, including debug prints.
++    const int fd = dup(fileno(stdout));
++    if (fd < 0)
++        return EXIT_FAILURE;
++    FILE* reply = fdopen(fd, "wb");
++    if (!reply || dup2(fileno(stderr), fileno(stdout)) < 0)
++        return EXIT_FAILURE;
++    fprintf(reply, "O2N UAM BATCH 1\n");
++    fflush(reply);
++
++    char header[256];
++    while (fgets(header, sizeof(header), stdin))
++    {
++        char name[16];
++        int cap, retries, flat, reuse, end = 0;
++        size_t path_len, source_len;
++        if (sscanf(header, "%15s %d %d %d %d %zu %zu%n", name, &cap, &retries,
++                   &flat, &reuse, &path_len, &source_len, &end) != 7 ||
++            strcmp(header + end, "\n") || !path_len || path_len > 131072 ||
++            source_len > 0x7fffffff)
++        {
++            fprintf(reply, "ERR 1 invalid request header\n");
++            break; // No reliable frame boundary.
++        }
++
++        std::string path(path_len, '\0'), source(source_len, '\0');
++        if (fread(&path[0], 1, path_len, stdin) != path_len ||
++            (source_len && fread(&source[0], 1, source_len, stdin) != source_len))
++        {
++            fprintf(reply, "ERR 1 truncated request\n");
++            break;
++        }
++
++        pipeline_stage stage;
++        const char* error = nullptr;
++        long size = -1;
++        if (!parse_stage(name, stage) || path.find('\0') != std::string::npos ||
++            source.find('\0') != std::string::npos ||
++            cap < -1 || retries < -1 || flat < -1 || flat > 1 || reuse < -1 || reuse > 1)
++            error = "invalid job options";
++        else
++        {
++            nv50_ir::o2nRaOptions(cap, retries, flat, reuse);
++            {
++                DekoCompiler compiler{stage};
++                if (compiler.CompileGlsl(source.c_str()))
++                {
++#ifdef _WIN32
++                    const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
++                                                          path.c_str(), -1, nullptr, 0);
++                    std::wstring wide(count, L'\0');
++                    FILE* out = count && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
++                                path.c_str(), -1, &wide[0], count) ? _wfopen(wide.c_str(), L"wb") : nullptr;
++#else
++                    FILE* out = fopen(path.c_str(), "wb");
++#endif
++                    if (out)
++                    {
++                        compiler.OutputDksh(out);
++                        size = ferror(out) ? -1 : ftell(out);
++                        if (fclose(out))
++                            size = -1;
++                    }
++                    if (size <= 0)
++                        error = "could not write DKSH";
++                }
++                else
++                    error = "shader compilation failed";
++            }
++            nv50_ir::o2nRaOptions(-1, -1, -1, -1);
++        }
++        fflush(stdout);
++        fflush(stderr);
++        if (error)
++            fprintf(reply, "ERR 1 %s\n", error);
++        else
++            fprintf(reply, "OK %ld\n", size);
++        if (fflush(reply))
++            break;
++    }
++
++    return fclose(reply) ? EXIT_FAILURE : EXIT_SUCCESS;
++}
++
+ int main(int argc, char* argv[])
+ {
++    if (argc == 2 && !strcmp(argv[1], "--batch"))
++        return batch();
++
+ 	const char *inFile = nullptr, *outFile = nullptr, *rawFile = nullptr, *tgsiFile = nullptr, *stageName = nullptr;
+ 
+ 	static struct option long_options[] =
+@@ -28,6 +169,7 @@ int main(int argc, char* argv[])
  		{ "stage",   required_argument, NULL, 's' },
  		{ "help",    no_argument,       NULL, '?' },
  		{ "version", no_argument,       NULL, 'v' },
@@ -6990,7 +7262,7 @@ index 146e065..480f508 100644
  		{ NULL, 0, NULL, 0 }
  	};
  
-@@ -42,6 +60,11 @@ int main(int argc, char* argv[])
+@@ -42,6 +184,11 @@ int main(int argc, char* argv[])
  			case 's': stageName = optarg; break;
  			case '?': usage(argv[0]); return EXIT_SUCCESS;
  			case 'v': printf("%s - Built on %s %s\n", PACKAGE_STRING, __DATE__, __TIME__); return EXIT_SUCCESS;
@@ -7002,3 +7274,21 @@ index 146e065..480f508 100644
  			default:  return usage(argv[0]);
  		}
  	}
+@@ -63,16 +210,7 @@ int main(int argc, char* argv[])
+ 	}
+ 
+ 	pipeline_stage stage;
+-	if (0) ((void)0);
+-#define TEST_STAGE(_str,_val) else if (strcmp(stageName,(_str))==0) stage = (_val)
+-	TEST_STAGE("vert", pipeline_stage_vertex);
+-	TEST_STAGE("tess_ctrl", pipeline_stage_tess_ctrl);
+-	TEST_STAGE("tess_eval", pipeline_stage_tess_eval);
+-	TEST_STAGE("geom", pipeline_stage_geometry);
+-	TEST_STAGE("frag", pipeline_stage_fragment);
+-	TEST_STAGE("comp", pipeline_stage_compute);
+-#undef TEST_STAGE
+-	else
++	if (!parse_stage(stageName, stage))
+ 	{
+ 		fprintf(stderr, "Unrecognized pipeline stage: `%s'\n", stageName);
+ 		return EXIT_FAILURE;

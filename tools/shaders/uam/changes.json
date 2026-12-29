@@ -135,6 +135,11 @@
       "rule": [
         {"glsl": "image\\w+\\(uvec2\\("}
       ]
+    },
+    {
+      "id": "bfe53dabb8e53040",
+      "what": "compiles successive shaders in one uam process with --batch",
+      "rule": []
     }
   ]
 }
