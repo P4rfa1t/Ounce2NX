@@ -11,7 +11,7 @@ entries share one list."""
 # makes of limitlessNX's own shaders. A uam with another one makes other
 # network modules too, so the lists have to be made again
 # (tools/pin_network.py in limitlessNX's source).
-UAM_CODE = '79421af5e16638c10975aa8bba1ab140bcef0fd2a289441884aa405139217768'
+UAM_CODE = '930217864480022b853e38c41ac43ec779647ba87f585532c39281a623c887a3'
 
 _LSFG3 = {
     'glsl': {
