@@ -73,6 +73,19 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
         {
             Instruction inst = operation.Inst;
 
+            // o2n-uam intrinsics take high then low, followed by the data
+            // (compare then replacement for CAS). Stock uam fails explicitly.
+            if (operation.StorageKind == StorageKind.GlobalMemory)
+            {
+                string Word(int i) => GetSourceExpr(context, operation.GetSource(i), AggregateType.U32);
+                string args = $"{Word(1)}, {Word(0)}";
+                for (int i = 2; i < operation.SourcesCount; i++)
+                {
+                    args += $", {Word(i)}";
+                }
+                return $"o2n{inst}({args})";
+            }
+
             InstInfo info = GetInstructionInfo(inst);
 
             // Ounce2NX: isnan(x) as x != x where the host's != is unordered (QueryHostNegatedFloatCompareIsUnordered): Mesa's GLSL

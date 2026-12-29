@@ -1053,7 +1053,7 @@ index 04717c8..f69f4b3 100644
  
  static inline uint32_t sizeToBundlesGM107(uint32_t size)
 diff --git a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
-index 7ac4268..2bf5abd 100644
+index 7ac4268..a1a63a1 100644
 --- a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 +++ b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 @@ -90,7 +90,13 @@ public:
@@ -1128,6 +1128,24 @@ index 7ac4268..2bf5abd 100644
     case TGSI_FILE_BUFFER:
     case TGSI_FILE_MEMORY:
        for (c = 0; c < 4; ++c) {
+@@ -2740,7 +2771,7 @@ Converter::handleLOAD(Value *dst0[4])
+          Symbol *sym;
+          uint32_t src0_component_offset = tgsi.getSrc(0).getSwizzle(c) * 4;
+ 
+-         if (tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE) {
++         if (r != 16 && tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE) {
+             off = NULL;
+             sym = makeSym(tgsi.getSrc(0).getFile(), r, -1, c,
+                           tgsi.getSrc(1).getValueU32(0, info) +
+@@ -2754,7 +2785,7 @@ Converter::handleLOAD(Value *dst0[4])
+ 
+          Instruction *ld = mkLoad(TYPE_U32, dst0[c], sym, off);
+          if (tgsi.getSrc(0).getFile() == TGSI_FILE_BUFFER &&
+-             code->bufferAtomics[r])
++             (r == 16 || code->bufferAtomics[r]))
+             ld->cache = nv50_ir::CACHE_CG;
+          else
+             ld->cache = tgsi.getCacheMode();
 @@ -2766,14 +2797,19 @@ Converter::handleLOAD(Value *dst0[4])
        getImageCoords(off, 1);
        def.resize(4);
@@ -1159,6 +1177,33 @@ index 7ac4268..2bf5abd 100644
        break;
     }
     }
+@@ -2887,7 +2923,7 @@ Converter::handleSTORE()
+ 
+          Symbol *sym;
+          Value *off;
+-         if (tgsi.getSrc(0).getFile() == TGSI_FILE_IMMEDIATE) {
++         if (r != 16 && tgsi.getSrc(0).getFile() == TGSI_FILE_IMMEDIATE) {
+             off = NULL;
+             sym = makeSym(tgsi.getDst(0).getFile(), r, -1, c,
+                           tgsi.getSrc(0).getValueU32(0, info) + 4 * c);
+@@ -3006,7 +3042,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
+          Instruction *insn;
+          Value *off = fetchSrc(1, c);
+          Value *sym;
+-         if (tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE)
++         if (r != 16 && tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE)
+             sym = makeSym(tgsi.getSrc(0).getFile(), r, -1, c,
+                           tgsi.getSrc(1).getValueU32(c, info));
+          else
+@@ -3015,7 +3051,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
+             insn = mkOp3(OP_ATOM, ty, dst, sym, fetchSrc(2, c), fetchSrc(3, c));
+          else
+             insn = mkOp2(OP_ATOM, ty, dst, sym, fetchSrc(2, c));
+-         if (tgsi.getSrc(1).getFile() != TGSI_FILE_IMMEDIATE)
++         if (r == 16 || tgsi.getSrc(1).getFile() != TGSI_FILE_IMMEDIATE)
+             insn->setIndirect(0, 0, off);
+          if (ind)
+             insn->setIndirect(0, 1, ind);
 diff --git a/mesa-imported/codegen/nv50_ir_graph.cpp b/mesa-imported/codegen/nv50_ir_graph.cpp
 index e9a9981..b6b3cd7 100644
 --- a/mesa-imported/codegen/nv50_ir_graph.cpp
@@ -1249,10 +1294,31 @@ index fc85e78..ba0f500 100644
  
        inline EdgeIterator outgoing(bool reverse = false) const;
 diff --git a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp b/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
-index a3ff9a6..b655e50 100644
+index a3ff9a6..121a025 100644
 --- a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
 +++ b/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
-@@ -2591,9 +2591,22 @@ NVC0LoweringPass::handleSurfaceOpGM107(TexInstruction *su)
+@@ -1695,6 +1695,8 @@ NVC0LoweringPass::handleATOM(Instruction *atom)
+       if (ptr)
+          base = bld.mkOp2v(OP_ADD, TYPE_U64, base, base, ptr);
+       assert(base->reg.size == 8);
++      if (atom->getSrc(0)->reg.fileIndex == 16)
++         atom->setIndirect(0, 1, NULL);
+       atom->setIndirect(0, 0, base);
+       atom->getSrc(0)->reg.file = FILE_MEMORY_GLOBAL;
+ 
+@@ -1812,6 +1814,11 @@ NVC0LoweringPass::loadResLength32(Value *ptr, uint32_t off, uint16_t base)
+ inline Value *
+ NVC0LoweringPass::loadBufInfo64(Value *ptr, uint32_t off)
+ {
++   // Ounce2NX: the private TGSI buffer carries a GPU VA, not a
++   // descriptor index. The usual U64 add below supplies its low word.
++   if (off == 16 * 16 && ptr)
++      return bld.mkOp2v(OP_MERGE, TYPE_U64, bld.getSSA(8),
++                        bld.loadImm(NULL, 0), ptr);
+    return loadResInfo64(ptr, off, prog->driver->io.bufInfoBase);
+ }
+ 
+@@ -2591,9 +2598,22 @@ NVC0LoweringPass::handleSurfaceOpGM107(TexInstruction *su)
  {
     processSurfaceCoordsGM107(su);
  
@@ -1277,7 +1343,7 @@ index a3ff9a6..b655e50 100644
  
     if (su->op == OP_SUREDP) {
 diff --git a/mesa-imported/codegen/nv50_ir_peephole.cpp b/mesa-imported/codegen/nv50_ir_peephole.cpp
-index f12f68f..1c0e519 100644
+index f12f68f..02eb66c 100644
 --- a/mesa-imported/codegen/nv50_ir_peephole.cpp
 +++ b/mesa-imported/codegen/nv50_ir_peephole.cpp
 @@ -22,8 +22,13 @@
@@ -1304,7 +1370,20 @@ index f12f68f..1c0e519 100644
     if (insn->op == OP_SUB) {
        insn->src(0).mod = insn->src(0).mod ^ Modifier(NV50_IR_MOD_NEG);
        insn->src(1).mod = insn->src(1).mod ^ Modifier(NV50_IR_MOD_NEG);
-@@ -396,10 +404,246 @@ ConstantFolding::foldAll(Program *prog)
+@@ -337,6 +345,12 @@ IndirectPropagation::visit(BasicBlock *bb)
+             i->setSrc(s, cloneShallow(func, i->getSrc(s)));
+             i->src(s).get()->reg.data.offset -= imm.reg.data.u32;
+          } else if (insn->op == OP_MOV) {
++            // Ounce2NX: LDG/STG/ATOM need a register pair even if a
++            // native address is constant. Folding it into the displacement
++            // would discard its upper word and remove the base register.
++            if (i->src(s).getFile() == FILE_MEMORY_GLOBAL &&
++                i->getSrc(s)->reg.fileIndex == 16)
++               continue;
+             if (!insn->src(0).getImmediate(imm) ||
+                 !targ->insnCanLoadOffset(i, s, imm.reg.data.s32))
+                continue;
+@@ -396,10 +410,246 @@ ConstantFolding::foldAll(Program *prog)
        foldCount = 0;
        if (!run(prog))
           return false;
@@ -1552,7 +1631,7 @@ index f12f68f..1c0e519 100644
  bool
  ConstantFolding::visit(BasicBlock *bb)
  {
-@@ -410,6 +654,11 @@ ConstantFolding::visit(BasicBlock *bb)
+@@ -410,6 +660,11 @@ ConstantFolding::visit(BasicBlock *bb)
        if (i->op == OP_MOV || i->op == OP_CALL)
           continue;
  
@@ -1564,7 +1643,7 @@ index f12f68f..1c0e519 100644
        ImmediateValue src0, src1, src2;
  
        if (i->srcExists(2) &&
-@@ -436,6 +685,58 @@ ConstantFolding::visit(BasicBlock *bb)
+@@ -436,6 +691,58 @@ ConstantFolding::visit(BasicBlock *bb)
     return true;
  }
  
@@ -1623,7 +1702,7 @@ index f12f68f..1c0e519 100644
  CmpInstruction *
  ConstantFolding::findOriginForTestWithZero(Value *value)
  {
-@@ -979,21 +1280,27 @@ ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *
+@@ -979,21 +1286,27 @@ ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *
     }
  
     //a * (2^shl + 1) -> a << shl + a
@@ -1654,7 +1733,7 @@ index f12f68f..1c0e519 100644
           insn->src(2).mod = Modifier(NV50_IR_MOD_NEG);
  
        if (c)
-@@ -1097,7 +1404,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1097,7 +1410,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
              i->src(0).mod = 0;
           i->setSrc(1, NULL);
        } else
@@ -1668,7 +1747,7 @@ index f12f68f..1c0e519 100644
           if (imm0.isNegative())
              i->src(t).mod = i->src(t).mod ^ Modifier(NV50_IR_MOD_NEG);
           i->op = OP_ADD;
-@@ -1131,8 +1443,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1131,8 +1449,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
           if (i->op != OP_CVT)
              i->src(0).mod = 0;
        } else
@@ -1682,7 +1761,7 @@ index f12f68f..1c0e519 100644
           if (imm0.isNegative())
              i->src(t).mod = i->src(t).mod ^ Modifier(NV50_IR_MOD_NEG);
           if (s == 0) {
-@@ -1315,9 +1631,44 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1315,9 +1637,44 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
         */
        CmpInstruction *si = findOriginForTestWithZero(i->getSrc(t));
        CondCode cc, ccZ;
@@ -1727,7 +1806,7 @@ index f12f68f..1c0e519 100644
        ccZ = (CondCode)((unsigned int)i->asCmp()->setCond & ~CC_U);
        // We do everything assuming var (cmp) 0, reverse the condition if 0 is
        // first.
-@@ -1337,8 +1688,13 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1337,8 +1694,13 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
        switch (ccZ) {
        case CC_LT: cc = CC_FL; break; // bool < 0 -- this is never true
        case CC_GE: cc = CC_TR; break; // bool >= 0 -- this is always true
@@ -1743,7 +1822,7 @@ index f12f68f..1c0e519 100644
        case CC_GT: break; // bool > 0 -- bool
        case CC_NE: break; // bool != 0 -- bool
        default:
-@@ -1374,6 +1730,22 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1374,6 +1736,22 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
              i->src(0).mod = i->src(t).mod;
           }
           i->setSrc(1, NULL);
@@ -1766,7 +1845,7 @@ index f12f68f..1c0e519 100644
        } else if (src->asCmp()) {
           CmpInstruction *cmp = src->asCmp();
           if (!cmp || cmp->op == OP_SLCT || cmp->getDef(0)->refCount() > 1)
-@@ -1761,6 +2133,9 @@ private:
+@@ -1761,6 +2139,9 @@ private:
     bool handleADD(Instruction *);
     bool tryADDToMADOrSAD(Instruction *, operation toOp);
     void handleMINMAX(Instruction *);
@@ -1776,7 +1855,7 @@ index f12f68f..1c0e519 100644
     void handleRCP(Instruction *);
     void handleSLCT(Instruction *);
     void handleLOGOP(Instruction *);
-@@ -1933,6 +2308,170 @@ AlgebraicOpt::handleMINMAX(Instruction *minmax)
+@@ -1933,6 +2314,170 @@ AlgebraicOpt::handleMINMAX(Instruction *minmax)
     }
  }
  
@@ -1947,7 +2026,7 @@ index f12f68f..1c0e519 100644
  // rcp(rcp(a)) = a
  // rcp(sqrt(a)) = rsq(a)
  void
-@@ -2337,7 +2876,9 @@ AlgebraicOpt::visit(BasicBlock *bb)
+@@ -2337,7 +2882,9 @@ AlgebraicOpt::visit(BasicBlock *bb)
           break;
        case OP_MIN:
        case OP_MAX:
@@ -1958,7 +2037,7 @@ index f12f68f..1c0e519 100644
           break;
        case OP_SLCT:
           handleSLCT(i);
-@@ -2348,6 +2889,8 @@ AlgebraicOpt::visit(BasicBlock *bb)
+@@ -2348,6 +2895,8 @@ AlgebraicOpt::visit(BasicBlock *bb)
           handleLOGOP(i);
           break;
        case OP_CVT:
@@ -1967,7 +2046,7 @@ index f12f68f..1c0e519 100644
           handleCVT_NEG(i);
           handleCVT_CVT(i);
           if (prog->getTarget()->isOpSupported(OP_EXTBF, TYPE_U32))
-@@ -2721,6 +3264,47 @@ MemoryOpt::reset()
+@@ -2721,6 +3270,47 @@ MemoryOpt::reset()
     }
  }
  
@@ -2015,7 +2094,7 @@ index f12f68f..1c0e519 100644
  bool
  MemoryOpt::combineLd(Record *rec, Instruction *ld)
  {
-@@ -2731,7 +3315,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
+@@ -2731,7 +3321,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
     int size = sizeRc + sizeLd;
     int d, j;
  
@@ -2034,7 +2113,7 @@ index f12f68f..1c0e519 100644
         isAccessSupported(ld->getSrc(0)->reg.file, typeOfSize(size)))
        return false;
     // no unaligned loads
-@@ -2741,6 +3335,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
+@@ -2741,6 +3341,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
     // for compute indirect loads are not guaranteed to be aligned
     if (prog->getType() == Program::TYPE_COMPUTE && rec->rel[0])
        return false;
@@ -2052,7 +2131,7 @@ index f12f68f..1c0e519 100644
  
     assert(sizeRc + sizeLd <= 16 && offRc != offLd);
  
-@@ -3606,7 +4211,7 @@ PostRaLoadPropagation::visit(Instruction *i)
+@@ -3606,7 +4217,7 @@ PostRaLoadPropagation::visit(Instruction *i)
  
  // =============================================================================
  
@@ -2061,7 +2140,7 @@ index f12f68f..1c0e519 100644
  class LocalCSE : public Pass
  {
  private:
-@@ -3614,7 +4219,10 @@ private:
+@@ -3614,7 +4225,10 @@ private:
  
     inline bool tryReplace(Instruction **, Instruction *);
  
@@ -2073,7 +2152,7 @@ index f12f68f..1c0e519 100644
  };
  
  class GlobalCSE : public Pass
-@@ -3623,58 +4231,223 @@ private:
+@@ -3623,56 +4237,221 @@ private:
     virtual bool visit(BasicBlock *);
  };
  
@@ -2138,7 +2217,9 @@ index f12f68f..1c0e519 100644
 +      if (i->src(s).isIndirect(0) || i->src(s).isIndirect(1))
           return false;
     }
--
++   return true;
++}
+ 
 -   if (this->subOp != that->subOp ||
 -       this->saturate != that->saturate ||
 -       this->rnd != that->rnd ||
@@ -2147,10 +2228,6 @@ index f12f68f..1c0e519 100644
 -       this->cache != that->cache ||
 -       this->mask != that->mask)
 -      return false;
--
-    return true;
- }
- 
 +void
 +PredicateCSE::search(BasicBlock *bb)
 +{
@@ -2177,19 +2254,19 @@ index f12f68f..1c0e519 100644
 +      search(BasicBlock::get(ei.getNode()));
 +   avail.resize(base);
 +}
-+
- bool
--Instruction::isResultEqual(const Instruction *that) const
+ 
++bool
 +PredicateCSE::visit(Function *fn)
- {
--   unsigned int d, s;
++{
 +   if (!fn->domTree || !fn->domTree->getRoot())
 +      return true;
 +   avail.clear();
 +   search(BasicBlock::get(fn->domTree->getRoot()));
-+   return true;
-+}
-+
+    return true;
+ }
+ 
+-bool
+-Instruction::isResultEqual(const Instruction *that) const
 +// Ounce2NX: an input that several blocks interpolate is interpolated once,
 +// in the nearest block that dominates all of them. The GLSL front end copies
 +// a read of an input into every block that uses the copy, and the TGSI
@@ -2332,12 +2409,10 @@ index f12f68f..1c0e519 100644
 +
 +bool
 +Instruction::isResultEqual(const Instruction *that) const
-+{
-+   unsigned int d, s;
+ {
+    unsigned int d, s;
  
-    // NOTE: location of discard only affects tex with liveOnly and quadops
-    if (!this->defExists(0) && this->op != OP_DISCARD)
-@@ -3780,6 +4553,38 @@ LocalCSE::tryReplace(Instruction **ptr, Instruction *i)
+@@ -3780,6 +4559,38 @@ LocalCSE::tryReplace(Instruction **ptr, Instruction *i)
     return true;
  }
  
@@ -2376,7 +2451,7 @@ index f12f68f..1c0e519 100644
  bool
  LocalCSE::visit(BasicBlock *bb)
  {
-@@ -3801,16 +4606,17 @@ LocalCSE::visit(BasicBlock *bb)
+@@ -3801,16 +4612,17 @@ LocalCSE::visit(BasicBlock *bb)
  
           next = ir->next;
  
@@ -2399,7 +2474,7 @@ index f12f68f..1c0e519 100644
           if (src) {
              for (Value::UseIterator it = src->uses.begin();
                   it != src->uses.end(); ++it) {
-@@ -3820,21 +4626,17 @@ LocalCSE::visit(BasicBlock *bb)
+@@ -3820,21 +4632,17 @@ LocalCSE::visit(BasicBlock *bb)
                       break;
              }
           } else {
@@ -2428,7 +2503,7 @@ index f12f68f..1c0e519 100644
  
     } while (replaced);
  
-@@ -3843,6 +4645,573 @@ LocalCSE::visit(BasicBlock *bb)
+@@ -3843,6 +4651,573 @@ LocalCSE::visit(BasicBlock *bb)
  
  // =============================================================================
  
@@ -3002,7 +3077,7 @@ index f12f68f..1c0e519 100644
  // Remove computations of unused values.
  class DeadCodeElim : public Pass
  {
-@@ -4007,13 +5376,77 @@ private:
+@@ -4007,13 +5382,77 @@ private:
     virtual bool visit(BasicBlock *);
  };
  
@@ -3080,7 +3155,7 @@ index f12f68f..1c0e519 100644
        it = it->prev;
     } while (it != a);
     return true;
-@@ -4028,6 +5461,11 @@ PostRADualIssue::visit(BasicBlock *bb)
+@@ -4028,6 +5467,11 @@ PostRADualIssue::visit(BasicBlock *bb)
     for (i = bb->getEntry(); i; i = next) {
        next = i->next;
  
@@ -3092,7 +3167,7 @@ index f12f68f..1c0e519 100644
        if (!next || next->fixed || next->join || next->asFlow() || target->canDualIssue(i, next))
           continue;
  
-@@ -4036,7 +5474,10 @@ PostRADualIssue::visit(BasicBlock *bb)
+@@ -4036,7 +5480,10 @@ PostRADualIssue::visit(BasicBlock *bb)
           if (!check || check->fixed || check->join || check->asFlow())
              break;
  
@@ -3104,7 +3179,7 @@ index f12f68f..1c0e519 100644
              while (check->prev != i)
                 bb->permuteAdjacent(check->prev, check);
              next = check;
-@@ -4063,18 +5504,24 @@ Program::optimizeSSA(int level)
+@@ -4063,18 +5510,24 @@ Program::optimizeSSA(int level)
  {
     RUN_PASS(1, DeadCodeElim, buryAll);
     RUN_PASS(1, CopyPropagation, run);
@@ -3129,7 +3204,7 @@ index f12f68f..1c0e519 100644
     RUN_PASS(0, DeadCodeElim, buryAll);
  
     return true;
-@@ -4085,6 +5532,7 @@ Program::optimizePostRA(int level)
+@@ -4085,6 +5538,7 @@ Program::optimizePostRA(int level)
  {
     RUN_PASS(2, FlatteningPass, run);
     RUN_PASS(2, PostRaLoadPropagation, run);
@@ -5955,6 +6030,54 @@ index d6d5da7..06e0da1 100644
  class MemoryPool
  {
  private:
+diff --git a/mesa-imported/glsl/builtin_functions.cpp b/mesa-imported/glsl/builtin_functions.cpp
+index 0f747b9..964b080 100644
+--- a/mesa-imported/glsl/builtin_functions.cpp
++++ b/mesa-imported/glsl/builtin_functions.cpp
+@@ -1372,6 +1372,43 @@ builtin_builder::create_intrinsics()
+ void
+ builtin_builder::create_builtins()
+ {
++   // Ounce2NX: raw GPU addresses are two uints, high word first. Reuse
++   // SSBO intrinsics so accesses remain ordered with ordinary buffers.
++   const struct { const char *name; ir_intrinsic_id id; int count; } raw[] = {
++      {"o2nLoad", ir_intrinsic_ssbo_load, 2},
++      {"o2nStore", ir_intrinsic_ssbo_store, 3},
++      {"o2nAtomicAdd", ir_intrinsic_ssbo_atomic_add, 3},
++      {"o2nAtomicAnd", ir_intrinsic_ssbo_atomic_and, 3},
++      {"o2nAtomicOr", ir_intrinsic_ssbo_atomic_or, 3},
++      {"o2nAtomicXor", ir_intrinsic_ssbo_atomic_xor, 3},
++      {"o2nAtomicSwap", ir_intrinsic_ssbo_atomic_exchange, 3},
++      {"o2nAtomicCompareAndSwap", ir_intrinsic_ssbo_atomic_comp_swap, 4},
++      {"o2nAtomicMinS32", ir_intrinsic_ssbo_atomic_min, 3},
++      {"o2nAtomicMaxS32", ir_intrinsic_ssbo_atomic_max, 3},
++      {"o2nAtomicMinU32", ir_intrinsic_ssbo_atomic_min, 3},
++      {"o2nAtomicMaxU32", ir_intrinsic_ssbo_atomic_max, 3},
++   };
++   for (const auto &op : raw) {
++      const glsl_type *u = glsl_type::uint_type;
++      auto *sig = new_sig(op.id == ir_intrinsic_ssbo_store ? glsl_type::void_type : u,
++                          always_available, op.count, in_var(u, "high"), in_var(u, "low"),
++                          in_var(u, "data"), in_var(u, "replacement"));
++      sig->intrinsic_id = op.id;
++      const char *name = ralloc_asprintf(mem_ctx, "__intrinsic_%s", op.name);
++      add_function(name, sig, NULL);
++      auto *wrapper = new_sig(sig->return_type, always_available, op.count,
++                              in_var(u, "high"), in_var(u, "low"),
++                              in_var(u, "data"), in_var(u, "replacement"));
++      wrapper->is_defined = true;
++      ir_factory body(&wrapper->body, mem_ctx);
++      ir_variable *result = sig->return_type == glsl_type::void_type
++                            ? NULL : body.make_temp(u, "result");
++      body.emit(call(shader->symbols->get_function(name), result, wrapper->parameters));
++      if (result)
++         body.emit(ret(result));
++      add_function(op.name, wrapper, NULL);
++   }
++
+ #define F(NAME)                                 \
+    add_function(#NAME,                          \
+                 _##NAME(glsl_type::float_type), \
 diff --git a/mesa-imported/glsl/glsl_parser_extras.cpp b/mesa-imported/glsl/glsl_parser_extras.cpp
 index 575e896..8454950 100644
 --- a/mesa-imported/glsl/glsl_parser_extras.cpp
@@ -6113,7 +6236,7 @@ index 2e90b65..b3b6a9d 100644
  }
  
 diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
-index 8ee1094..27a4455 100644
+index 8ee1094..83981ee 100644
 --- a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 +++ b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 @@ -32,6 +32,8 @@
@@ -6272,7 +6395,55 @@ index 8ee1094..27a4455 100644
     case ir_binop_interpolate_at_sample:
        emit_asm(ir, TGSI_OPCODE_INTERP_SAMPLE, result_dst, op[0], op[1]);
        break;
-@@ -5147,6 +5176,33 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -3600,12 +3629,16 @@ glsl_to_tgsi_visitor::visit_ssbo_intrinsic(ir_call *ir)
+    param = param->get_next();
+    ir_rvalue *offset = ((ir_instruction *)param)->as_rvalue();
+ 
+-   ir_constant *const_block = block->as_constant();
++   // Ounce2NX: buffer 16 is outside the 16 deko3d slots. Its
++   // indirect index carries the upper word verbatim to nv50.
++   const char *name = ir->callee->function_name();
++   bool raw = !strncmp(name, "__intrinsic_o2n", 15);
++   ir_constant *const_block = raw ? NULL : block->as_constant();
+    int buf_base = true //st_context(ctx)->has_hw_atomics //fincs-edit
+       ? 0 : ctx->Const.Program[shader->Stage].MaxAtomicBuffers;
+    st_src_reg buffer(
+          PROGRAM_BUFFER,
+-         buf_base + (const_block ? const_block->value.u[0] : 0),
++         raw ? 16 : buf_base + (const_block ? const_block->value.u[0] : 0),
+          GLSL_TYPE_UINT);
+ 
+    if (!const_block) {
+@@ -3638,10 +3671,14 @@ glsl_to_tgsi_visitor::visit_ssbo_intrinsic(ir_call *ir)
+       ir_rvalue *val = ((ir_instruction *)param)->as_rvalue();
+       val->accept(this);
+ 
+-      param = param->get_next();
+-      ir_constant *write_mask = ((ir_instruction *)param)->as_constant();
+-      assert(write_mask);
+-      dst.writemask = write_mask->value.u[0];
++      if (raw) {
++         dst.writemask = 1;
++      } else {
++         param = param->get_next();
++         ir_constant *write_mask = ((ir_instruction *)param)->as_constant();
++         assert(write_mask);
++         dst.writemask = write_mask->value.u[0];
++      }
+ 
+       dst.type = this->result.type;
+       inst = emit_asm(ir, TGSI_OPCODE_STORE, dst, off, this->result);
+@@ -3686,6 +3723,9 @@ glsl_to_tgsi_visitor::visit_ssbo_intrinsic(ir_call *ir)
+          return;
+       }
+ 
++      // get_opcode selects signed min/max from the data operand.
++      if (raw && strstr(name, "S32"))
++         data.type = GLSL_TYPE_INT;
+       inst = emit_asm(ir, opcode, dst, off, data, data2);
+    }
+ 
+@@ -5147,6 +5187,33 @@ glsl_to_tgsi_visitor::copy_propagate(void)
     int *acp_level = rzalloc_array(mem_ctx, int, this->next_temp * 4);
     int level = 0;
  
@@ -6306,7 +6477,7 @@ index 8ee1094..27a4455 100644
     foreach_in_list(glsl_to_tgsi_instruction, inst, &this->instructions) {
        assert(inst->dst[0].file != PROGRAM_TEMPORARY
               || inst->dst[0].index < this->next_temp);
-@@ -5215,7 +5271,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5215,7 +5282,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
        case TGSI_OPCODE_BGNLOOP:
        case TGSI_OPCODE_ENDLOOP:
           /* End of a basic block, clear the ACP entirely. */
@@ -6315,7 +6486,7 @@ index 8ee1094..27a4455 100644
           break;
  
        case TGSI_OPCODE_IF:
-@@ -5228,14 +5284,12 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5228,14 +5295,12 @@ glsl_to_tgsi_visitor::copy_propagate(void)
           /* Clear all channels written inside the block from the ACP, but
            * leaving those that were not touched.
            */
@@ -6335,7 +6506,7 @@ index 8ee1094..27a4455 100644
           }
           if (inst->op == TGSI_OPCODE_ENDIF)
              --level;
-@@ -5250,7 +5304,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5250,7 +5315,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
                 /* Any temporary might be written, so no copy propagation
                  * across this instruction.
                  */
@@ -6344,7 +6515,7 @@ index 8ee1094..27a4455 100644
              } else if (inst->dst[d].file == PROGRAM_OUTPUT &&
                         inst->dst[d].reladdr) {
                 /* Any output might be written, so no copy propagation
-@@ -5276,19 +5330,23 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5276,19 +5341,23 @@ glsl_to_tgsi_visitor::copy_propagate(void)
                 }
  
                 /* Clear where it's used as src. */
@@ -6378,7 +6549,7 @@ index 8ee1094..27a4455 100644
                 }
              }
           }
-@@ -5310,10 +5368,16 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5310,10 +5379,16 @@ glsl_to_tgsi_visitor::copy_propagate(void)
            !inst->src[0].reladdr2 &&
            !inst->src[0].negate &&
            !inst->src[0].abs) {
@@ -6395,7 +6566,7 @@ index 8ee1094..27a4455 100644
              }
           }
        }
-@@ -5358,6 +5422,11 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5358,6 +5433,11 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
     int *write_level = rzalloc_array(mem_ctx, int, this->next_temp * 4);
     int level = 0;
     int removed = 0;
@@ -6407,7 +6578,7 @@ index 8ee1094..27a4455 100644
  
     foreach_in_list(glsl_to_tgsi_instruction, inst, &this->instructions) {
        assert(inst->dst[0].file != PROGRAM_TEMPORARY
-@@ -5384,13 +5453,25 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5384,13 +5464,25 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
           /* Promote the recorded level of all channels written inside the
            * preceding if or else block to the level above the if/else block.
            */
@@ -6439,7 +6610,7 @@ index 8ee1094..27a4455 100644
              }
           }
           if (inst->op == TGSI_OPCODE_ENDIF)
-@@ -5400,6 +5481,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5400,6 +5492,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
        case TGSI_OPCODE_IF:
        case TGSI_OPCODE_UIF:
           ++level;
@@ -6448,7 +6619,7 @@ index 8ee1094..27a4455 100644
           /* fallthrough to default case to mark the condition as read */
        default:
           /* Continuing the block, clear any channels from the write array that
-@@ -5488,6 +5571,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5488,6 +5582,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
                    }
                    writes[4 * inst->dst[i].index + c] = inst;
                    write_level[4 * inst->dst[i].index + c] = level;
@@ -6457,7 +6628,7 @@ index 8ee1094..27a4455 100644
                 }
              }
           }
-@@ -7258,6 +7343,37 @@ get_mesa_program_tgsi(struct gl_context *ctx,
+@@ -7258,6 +7354,37 @@ get_mesa_program_tgsi(struct gl_context *ctx,
  
     v->renumber_registers();
  
@@ -6495,7 +6666,7 @@ index 8ee1094..27a4455 100644
     /* Write the END instruction. */
     v->emit_asm(NULL, TGSI_OPCODE_END);
  
-@@ -7548,11 +7664,15 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
+@@ -7548,11 +7675,15 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
        } else {
           /* Repeat it until it stops making changes. */
           bool progress;

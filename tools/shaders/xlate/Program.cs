@@ -75,8 +75,8 @@ sealed class Accessor : IGpuAccessor
     public int QueryAmpereStageBank() => _job["stage_bank"] is JsonNode b ? (int)b : -1;
     // Job "ubo_table_cbuf" (o2n_shbuild.py sbuf_retry): uniform-table loads read constant buffers, not storage bindings.
     public bool QueryComputeUniformTableAsConstant() => _job["ubo_table_cbuf"] is JsonNode n && (bool)n;
-    // Raw global memory through the runtime's window binding (nvn_dk.c raw_stage): GLSL has no pointers.
-    public bool QueryHostRawWindow() => true;
+    // Patched uam uses native GPU addresses. Hosts with relocated pools can use the mapping-table window.
+    public bool QueryHostRawWindow() => H("QueryHostRawWindow", !Glsl);
     // Texture handles whose array samples clamp the layer to the bound texture's last layer (pitch-linear textures
     // bound there): "layer_clamp": [8, ...].
     public bool QueryTextureClampLayer(int handle) => _job["layer_clamp"] is JsonArray a && a.Any(v => (int)v == handle);
@@ -290,7 +290,7 @@ static class Program
     {
         if (args.Length == 1 && args[0] == "selftest")
         {
-            return GeometryInputTest.Run() | HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run() | UboBindlessTest.Run();
+            return GeometryInputTest.Run() | HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run() | UboBindlessTest.Run() | GlobalMemoryTest.Run();
         }
 
         bool glsl = args[0] == "glsl";

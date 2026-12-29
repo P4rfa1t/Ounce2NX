@@ -135,6 +135,13 @@
       "rule": [
         {"glsl": "image\\w+\\(uvec2\\("}
       ]
+    },
+    {
+      "id": "665242d35ab63581",
+      "what": "Lower native GPU address loads, stores and atomics through private o2n-uam builtins",
+      "rule": [
+        {"glsl": "o2n(Load|Store|Atomic)"}
+      ]
     }
   ]
 }
