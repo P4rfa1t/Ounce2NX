@@ -73,7 +73,8 @@ class NvRoom(unittest.TestCase):
 
     def test_texture_blocks_are_counted_and_freed_on_the_service_thread(self):
         dk = (ROOT / 'src/runtime/nvn_dk.c').read_text(encoding='utf-8')
-        self.assertIn('range_texture_ref(h, false);', body(dk, 'static void tex_free('))
+        self.assertIn('tex_free_timed(slot, NULL);', body(dk, 'static void tex_free('))
+        self.assertIn('range_texture_ref(h, false);', body(dk, 'static void tex_free_timed('))
         ref = body(dk, 'static void range_texture_ref(')
         self.assertIn('h->serial != t->pool_serial', ref)
         self.assertIn('o2n_nvn_range_release_cached(', ref)

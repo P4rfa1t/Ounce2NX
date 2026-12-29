@@ -12,6 +12,24 @@
 #include "o2n/mem_ledger.h"
 #include "o2n/reclaim_sched.h"
 #include "o2n/mem_wait.h"
+#include "o2n/packpolicy.h"
+
+/* A fast return can be the first save of a neighbour of a hot chunk.
+   Require a longer run of matching hashes while that region is warm.
+   Keep the full auto floor during churn, even in early packing. */
+static bool own_backoff(const O2nHeat *heat, unsigned density, uint16_t age,
+                        uint32_t steady, uint64_t left, uint64_t urgent_below,
+                        O2nReclaimTier tier, bool pressure)
+{
+    if (pressure || tier >= O2N_SCHED_URGENT || left < urgent_below || left < (128ull << 20)) {
+        return false;
+    }
+    if (!density && !heat->protect) {
+        return false;
+    }
+    uint32_t floor = density ? O2N_PACK_THRASH_COLD_S : 5u;
+    return age < (steady > floor ? steady : floor);
+}
 
 /* Early emergency scans do not advance record ages. After four empty
    adaptive passes, let a pending map restore spill larger copies. */
@@ -497,7 +515,6 @@ void o2n_reclaim_read_end(bool boosted)
 #include "o2n/cardwhen.h"
 #include "o2n/rpace.h"
 #include "o2n/reclaim_burst.h"
-#include "o2n/packpolicy.h"
 #include "o2n/log.h"
 #include "o2n/boot.h"
 #include "o2n/gfx.h"
@@ -1922,7 +1939,9 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
             state = O2N_HEAT_WARM;
         }
         if (!priority && !predictive_zero && guard != O2N_HOT_BYPASS && state == O2N_HEAT_COLD && z->hot_backoff &&
-            o2n_heat_delay(heat, g_heat_safe, density, (uint16_t)(now - stamp))) {
+            (o2n_heat_delay(heat, g_heat_safe, density, age) ||
+             (!cold_gpu && own_backoff(heat, density, age, g_steady_cold, left, g_urgent_below,
+                                       g_batch_plan.tier, urgent_victim || g_age_pressure || g_pack_burst)))) {
             /* Retain the original stamp on requeue so protection expires. */
             heat->protected_samples++;
             state = O2N_HEAT_WARM;

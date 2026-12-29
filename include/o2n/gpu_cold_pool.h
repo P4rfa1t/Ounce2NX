@@ -98,6 +98,20 @@ static inline O2nGpuColdSlot *o2n_gpu_cold_find(O2nGpuColdTable *t, uintptr_t ad
     return NULL;
 }
 
+/* Cache the physical table slot only. Registration can change its target
+   or reuse it for another address, so validate its key on every hit and
+   read the target separately. Missing entries must be looked up again. */
+static inline O2nGpuColdSlot *o2n_gpu_cold_find_hint(O2nGpuColdTable *t, uintptr_t address,
+                                                     O2nGpuColdSlot **hint)
+{
+    O2nGpuColdSlot *s = *hint;
+    if (!s || address <= 1 || __atomic_load_n(&s->address, __ATOMIC_ACQUIRE) != address) {
+        s = o2n_gpu_cold_find(t, address, false);
+        *hint = s;
+    }
+    return s;
+}
+
 static inline uint64_t o2n_gpu_cold_register(O2nGpuColdTable *t, uintptr_t owner,
                                              uintptr_t address, uint64_t target)
 {

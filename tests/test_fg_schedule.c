@@ -151,6 +151,9 @@ static void check_fill45(void)
 
 int main(void)
 {
+    assert(o2n_fg_memory_delta_kib(4096, 1024) == -3);
+    assert(o2n_fg_memory_delta_kib(1024, 4096) == 3);
+    assert(o2n_fg_memory_delta_kib(4096, 4095) == 0);
     check_fixed45();
     check_pace45();
     check_base_pace45();

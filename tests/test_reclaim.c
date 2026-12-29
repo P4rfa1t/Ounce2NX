@@ -29,6 +29,25 @@ static void release_skip(uint64_t idx)
     released_skip |= 1ull << idx;
 }
 
+static void own_backoff_test(void)
+{
+    const uint64_t mib = 1ull << 20;
+    const uint64_t urgent = 384 * mib;
+    O2nHeat heat = {0};
+    assert(!own_backoff(&heat, 0, 1, 0, urgent, urgent, O2N_SCHED_WATCH, false));
+    assert(own_backoff(&heat, 1, 9, 0, urgent, urgent, O2N_SCHED_WATCH, false));
+    assert(!own_backoff(&heat, 1, 10, 0, urgent, urgent, O2N_SCHED_WATCH, false));
+    heat.protect = true;
+    assert(own_backoff(&heat, 0, 4, 0, urgent, urgent, O2N_SCHED_WATCH, false));
+    assert(!own_backoff(&heat, 0, 5, 0, urgent, urgent, O2N_SCHED_WATCH, false));
+    assert(own_backoff(&heat, 0, 9, 10, urgent, urgent, O2N_SCHED_WATCH, false));
+    assert(!own_backoff(&heat, 1, 1, 10, urgent - 1, urgent, O2N_SCHED_WATCH, false));
+    assert(!own_backoff(&heat, 1, 1, 10, 66 * mib, 0, O2N_SCHED_TIGHT, false));
+    assert(!own_backoff(&heat, 1, 1, 10, urgent, urgent, O2N_SCHED_URGENT, false));
+    assert(!own_backoff(&heat, 1, 1, 10, urgent, urgent, O2N_SCHED_OOM, false));
+    assert(!own_backoff(&heat, 1, 1, 10, urgent, urgent, O2N_SCHED_WATCH, true));
+}
+
 static void refault_tracking(void)
 {
     static RefaultTable table;
@@ -519,6 +538,7 @@ int main(void)
 {
     pause_rollback();
     sync_backing();
+    own_backoff_test();
     refault_tracking();
     refault_collisions();
     velocity_windows();

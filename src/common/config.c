@@ -892,6 +892,7 @@ static bool config_recover(ConfigPair *p)
 
 typedef struct {
     bool from_fork_writer;
+    bool diagnostics, draw_timing, video_capture;
     bool selftest_cache, docked_as_handheld, diag_hold_frame, diag_ui_dst_alpha_bypass;
 } ConfigKeys;
 
@@ -1018,6 +1019,7 @@ static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
         } else if (strcmp(key, "start_screen") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->start_screen = i == 1;
         } else if (strcmp(key, "video_capture") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
+            keys->video_capture = true;
             cfg->video_capture = i == 1;
         } else if (strcmp(key, "selftest_cache") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             keys->selftest_cache = true;
@@ -1026,6 +1028,7 @@ static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
             keys->docked_as_handheld = true;
             cfg->docked_as_handheld = i == 1;
         } else if (strcmp(key, "diagnostics") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
+            keys->diagnostics = true;
             cfg->diagnostics = i == 1;
         } else if (strcmp(key, "diag_hold_frame") == 0 && parse_u64(val, &u) && u <= UINT32_MAX) {
             keys->diag_hold_frame = true;
@@ -1034,6 +1037,7 @@ static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
             keys->diag_ui_dst_alpha_bypass = true;
             cfg->diag_ui_dst_alpha_bypass = i == 1;
         } else if (strcmp(key, "draw_timing") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
+            keys->draw_timing = true;
             cfg->draw_timing = i == 1;
         } else if (strcmp(key, "draw_dump_sticks") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->draw_dump_sticks = i == 1;
@@ -1161,6 +1165,21 @@ static bool config_load_pair(O2nConfig *cfg, const ConfigPair *p)
     O2nConfig ext;
     if (!config_read(&ext, p->path[1], &ext_keys)) {
         return false;
+    }
+    /* Explicit sidecar overrides apply only to unmarked settings. Missing
+       or invalid keys must leave the primary values and profile defaults intact. */
+    if (ext_keys.diagnostics) {
+        cfg->diagnostics = ext.diagnostics;
+    }
+    if (ext_keys.draw_timing) {
+        cfg->draw_timing = ext.draw_timing;
+    }
+    if (ext_keys.video_capture) {
+        cfg->video_capture = ext.video_capture;
+    }
+    if (ext.log_level_set) {
+        cfg->log_level = ext.log_level;
+        cfg->log_level_set = true;
     }
     if (cfg->vibration == O2N_VIB_ON && extended_vibration(ext.vibration)) {
         cfg->vibration = ext.vibration;

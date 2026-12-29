@@ -112,8 +112,84 @@ static void test_rt_guards(void)
     assert(o2n_replay_words_fit(16, 2, 4));
 }
 
+static void test_vertex_records(uint32_t op, uint32_t per)
+{
+    const uint32_t words[O2N_VSTATE_WORDS] = {32, 1, 16, 0};
+    const uint32_t count = 2;
+    const uint32_t size = 8 + count * per * sizeof(uint32_t);
+    const uint32_t id = o2n_vstate_id(words, count * per);
+    assert(id);
+    assert(o2n_replay_vstate_fit(op, size, count, 0));
+    assert(!o2n_replay_vstate_fit(op, size - 1, count, 0));
+    assert(!o2n_replay_vstate_fit(op, 8, count, 0));
+    assert(o2n_replay_vstate_fit(op, 8, 0, 0));
+    assert(o2n_replay_vstate_fit(op, 8, count, id));
+    assert(!o2n_replay_vstate_fit(op, 7, count, id));
+    assert(!o2n_replay_vstate_fit(op, 8, count + 1, id));
+    assert(!o2n_replay_vstate_fit(op, 8, 0, id));
+    assert(!o2n_replay_vstate_fit(op, 8, count, O2N_VSTATES));
+    assert(!o2n_replay_vstate_fit(op, 8, count, O2N_VSTATES - 1));
+    assert(!o2n_replay_vstate_fit(op, 8, UINT32_MAX, id));
+    const uint32_t full = o2n_vstate_id(words, O2N_VSTATE_WORDS);
+    assert(full && o2n_replay_vstate_fit(op, 8, O2N_VSTATE_WORDS / per, full));
+}
+
+static void test_span_memo(void)
+{
+    static O2nSpanSet spans;
+    O2nReplaySpan memo = {0};
+    O2nSpan span;
+    assert(o2n_replay_span_find(&spans, &memo, 0x1010, &span) == 0);
+    assert(o2n_spanset_add(&spans, 0x1000, 0x1800, 1, 7));
+    assert(o2n_spanset_add(&spans, 0x1800, 0x2000, 2, 9));
+    assert(o2n_replay_span_find(&spans, &memo, 0x1010, &span) == 1 && span.tag == 1);
+    assert(o2n_replay_span_find(&spans, &memo, 0x17ff, &span) == 1 && span.aux == 7);
+    assert(o2n_replay_span_find(&spans, &memo, 0x1800, &span) == 1 && span.tag == 2);
+    assert(o2n_replay_span_find(&spans, &memo, 0x2000, &span) == 0);
+
+    /* Reusing a GPU address must invalidate its cached owner and offset. */
+    assert(o2n_spanset_remove(&spans, 0x1800, 2));
+    assert(o2n_spanset_add(&spans, 0x1800, 0x2000, 3, 11));
+    assert(o2n_replay_span_find(&spans, &memo, 0x1800, &span) == 1 &&
+           span.tag == 3 && span.aux == 11);
+    uint32_t seq = spans.seq;
+    /* An overlap sets lost without advancing seq. Previously cached hits
+       must take the same no-answer path as the underlying span index. */
+    assert(!o2n_spanset_add(&spans, 0x1900, 0x2100, 4, 0));
+    assert(spans.seq == seq);
+    assert(o2n_replay_span_find(&spans, &memo, 0x1800, &span) == -1);
+    o2n_spanset_clear(&spans);
+    assert(o2n_replay_span_find(&spans, &memo, 0x1800, &span) == 0);
+    assert(o2n_spanset_add(&spans, 0x1800, 0x2800, 5, 13));
+    assert(o2n_replay_span_find(&spans, &memo, 0x1800, &span) == 1 && span.tag == 5);
+}
+
+static void test_binding_records(void)
+{
+    for (uint32_t op = 0; op <= OP_COUNT; op++) {
+        assert(o2n_replay_binding_record(op) ==
+               (op == OP_UBO || op == OP_SSBO || op == OP_VBUF ||
+                op == OP_VATTRIB || op == OP_VSTREAM));
+    }
+    const uint32_t words[] = {32, 0, 16, 1};
+    const uint32_t changed[] = {32, 0, 16, 2};
+    uint32_t id = o2n_vstate_id(words, 4);
+    uint32_t other = o2n_vstate_id(changed, 4);
+    assert(id && other && id != other);
+    assert(o2n_replay_vstate_same(id, id, 2, 2, words, words, 2));
+    assert(!o2n_replay_vstate_same(id, id, 2, 1, words, words, 2));
+    assert(!o2n_replay_vstate_same(id, other, 2, 2, words, changed, 2));
+    assert(o2n_replay_vstate_same(0, id, 2, 2, words, words, 2));
+    assert(!o2n_replay_vstate_same(0, 0, 2, 2, words, changed, 2));
+    assert(!o2n_replay_vstate_same(UINT32_MAX, UINT32_MAX, 2, 2, words, changed, 2));
+}
+
 int main(void)
 {
+    test_span_memo();
+    test_binding_records();
+    test_vertex_records(OP_VATTRIB, 1);
+    test_vertex_records(OP_VSTREAM, 2);
     const uint32_t edges[] = {OP_TEX_POOL, OP_SAMP_POOL, OP_DISPATCH,
                               OP_DISPATCH_INDIRECT, OP_BARRIER, OP_WAIT, OP_EVENT,
                               OP_UPDATE_UBO, OP_PUSH_CONST, OP_COPY_BUF, OP_COPY_T2T,

@@ -92,6 +92,30 @@ class PackagePublicationTests(unittest.TestCase):
         self.assertIsNotNone(record)
         self.assertEqual(Path(self.dest).read_bytes(), ("package-" + record["runtime"]).encode())
 
+    def test_runtime_only_control_has_full_build_version(self):
+        profile = {"title_id": 1, "name": "sample", "folder": "sample", "display_version": "1.0"}
+        work = self.root / "work"
+        version = "0.1.8-r2"
+
+        def run(args):
+            if args[0] == "hac":
+                entry = Path(args[args.index("--controldir") + 1]) / "ounce2nx"
+                self.assertEqual((entry / "version").read_bytes(), (version + "\n").encode())
+                self.assertEqual(list(entry.iterdir()), [entry / "version"])
+                self.assertIn("--noromfs", args)
+                (work / "nsp" / "0000000000000001.nsp").write_bytes(b"package")
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(pack, "runtime_version", return_value=version), \
+             mock.patch.object(pack, "run", side_effect=run), \
+             mock.patch.object(pack, "fix_nacp", return_value=(0, 0, 0, 0)), \
+             mock.patch.object(pack, "hbp_keyset", return_value="keys"):
+            pack._pack_in_work(profile, 1, self.new, "npdm", "nacp", "hac", "keys", self.dest, work)
+        record = pack.validated_nsp_record(self.dest)
+        self.assertEqual(record["inputs"]["runtime_version"], version)
+        self.assertEqual(record["display_version"], "1.0")
+        self.assertNotIn("packed", record)
+
     def test_failed_build_cleans_only_its_unique_work_directory(self):
         dirs = []
         profile = {"title_id": 1, "local_ini": "", "name": "sample", "folder": "sample"}

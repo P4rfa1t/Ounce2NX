@@ -18,6 +18,7 @@ typedef struct {
     uint32_t used, gen, raw_i, raw_seen;
     uint32_t pool, pool_serial;
     uint64_t gpu, image, ibytes;
+    int64_t poff;
     bool ok, buffer, native_mb;
     uint8_t raw;
 } NvnTexHost;
@@ -454,6 +455,8 @@ static void tiled_candidates(void)
         NvnTexHost *h = nvn_tex_host(i + 1);
         h->used = 1;
         h->gen = i + 1;
+        o2n_nvn_raw_texture_open(i + 1);
+        assert(raw_slot_claim(i + 1));
         raw_append(&(RawTex){.slot = i + 1, .generation = h->gen, .pool_slot = 1,
                             .off = i * 128u, .end = (i + 1) * 128u, .gob = -1}, h,
                    raw_count_locked());
@@ -461,17 +464,37 @@ static void tiled_candidates(void)
     assert(raw_count_locked() == NVN_TEX_CAPACITY && g_raw_in_pool[1] == NVN_TEX_CAPACITY);
     assert(raw_at(0)->slot == 1 && raw_at(4096)->slot == 4097 && raw_at(8577)->slot == 8578);
     assert(raw_at(NVN_TEX_CAPACITY - 1)->slot == NVN_TEX_CAPACITY);
+    /* A producer can retain its snapshot while release compacts the table.
+       Another pool should still be able to convert independently. */
+    assert(raw_try_claim(1));
+    assert(!raw_try_claim(1));
+    assert(raw_try_claim(2));
+    raw_finish(2);
+    RawTex removed = *raw_at(4096), moving = *raw_at(NVN_TEX_CAPACITY - 1);
+    g_raw_work[1].scanning = true;
+    g_raw_work[1].cursor = 5000;
     assert(raw_unlink(raw_at(4096), 4096) == NVN_TEX_CAPACITY - 1);
+    assert(g_raw_work[1].cursor == 4096);
+    g_raw_work[1].scanning = false;
+    assert(!raw_current(&removed));
+    assert(raw_current(&moving) == raw_at(4096));
+    moving.pool_serial++;
+    assert(!raw_current(&moving));
+    raw_finish(1);
+    assert(raw_try_claim(1));
+    raw_finish(1);
     assert(nvn_tex_host(4097)->raw == NVN_RAW_NO && nvn_tex_host(4097)->raw_i == 0);
     assert(nvn_tex_host(NVN_TEX_CAPACITY)->raw_i == 4096);
     assert(raw_at(4096)->slot == NVN_TEX_CAPACITY);
 
     /* Retiring a stale entry leaves the new owner untouched. */
+    RawTex stale = *raw_at(0);
     NvnTexHost *reused = nvn_tex_host(1);
     reused->gen = NVN_TEX_CAPACITY + 1;
     reused->raw = NVN_RAW_ALIAS;
     reused->raw_i = 999;
     assert(!raw_owner(raw_at(0)));
+    assert(!raw_current(&stale));
     assert(!raw_owns_slot(raw_at(0), 1, reused));
     assert(raw_unlink(raw_at(0), 0) == NVN_TEX_CAPACITY - 2);
     assert(reused->raw == NVN_RAW_ALIAS && reused->raw_i == 999);
@@ -491,6 +514,148 @@ static void tiled_candidates(void)
         free(tex_slabs[j]);
         tex_slabs[j] = NULL;
     }
+}
+
+#ifdef O2N_TEST_THREADS
+enum { RAW_RELEASE_ROUNDS = 2048 };
+
+typedef struct {
+    atomic_uint start, done;
+    NvnTexHost *host;
+} RawReleaseRace;
+
+static void *raw_release_producer(void *arg)
+{
+    RawReleaseRace *race = arg;
+    for (unsigned i = 1; i <= RAW_RELEASE_ROUNDS; i++) {
+        while (atomic_load_explicit(&race->start, memory_order_acquire) != i) {
+        }
+        o2n_spin_lock(&g_raw_lock);
+        if (raw_slot_claim(1)) {
+            /* Release cannot recycle a slot once registration claims it. */
+            assert(race->host->used && race->host->gen == i);
+            o2n_nvn_raw_texture_open(1);
+        }
+        o2n_spin_unlock(&g_raw_lock);
+        atomic_store_explicit(&race->done, i, memory_order_release);
+    }
+    return NULL;
+}
+
+static void raw_release_race(NvnTexHost *host)
+{
+    RawReleaseRace race = {.host = host};
+    pthread_t producer;
+    assert(!pthread_create(&producer, NULL, raw_release_producer, &race));
+    for (unsigned i = 1; i <= RAW_RELEASE_ROUNDS; i++) {
+        host->gen = i;
+        host->used = 1;
+        o2n_nvn_raw_texture_open(1);
+        atomic_store_explicit(&race.start, i, memory_order_release);
+        o2n_nvn_raw_texture_release(1, host);
+        while (atomic_load_explicit(&race.done, memory_order_acquire) != i) {
+        }
+        assert(!host->used && !raw_slot_claim(1));
+    }
+    assert(!pthread_join(producer, NULL));
+}
+#endif
+
+static void raw_release_slots(void)
+{
+    tex_slabs[0] = calloc(1, NVN_TEX_BLOCK * sizeof(*tex_slabs[0]) +
+                            o2n_nvn_raw_slab_bytes());
+    assert(tex_slabs[0]);
+    for (uint32_t slot = 1; slot <= 4; slot++) {
+        NvnTexHost *h = nvn_tex_host(slot);
+        h->used = 1;
+        h->gen = slot;
+        o2n_nvn_raw_texture_open(slot);
+    }
+
+    NvnTexHost *a = nvn_tex_host(1), *b = nvn_tex_host(2);
+    NvnTexHost *alias = nvn_tex_host(3), *pending = nvn_tex_host(4);
+    assert(raw_slot_claim(2));
+    raw_append(&(RawTex){.slot = 2, .generation = b->gen, .pool_slot = 1,
+                         .off = 128, .end = 256, .gob = -1}, b, raw_count_locked());
+    RawTex snapshot = *raw_at(0);
+
+    /* An unrelated producer owns the lock. Releasing an idle slot must
+       complete even if that producer cannot run. */
+    o2n_spin_lock(&g_raw_lock);
+    o2n_nvn_raw_texture_release(1, a);
+    assert(!a->used && !raw_slot_claim(1));
+    assert(raw_count_locked() == 1 && raw_current(&snapshot) == raw_at(0));
+    o2n_spin_unlock(&g_raw_lock);
+
+    /* A live candidate takes the backstop path and unlinks before reuse. */
+    o2n_nvn_raw_texture_release(2, b);
+    assert(!b->used && b->raw == NVN_RAW_NO && !raw_slot_claim(2));
+    assert(!raw_count_locked() && !g_raw_in_pool[1] && !raw_current(&snapshot));
+
+    /* On reuse, an unlocked producer's old snapshot cannot touch the
+       new generation, including during a fresh registration. */
+    b->gen++;
+    b->used = 1;
+    o2n_nvn_raw_texture_open(2);
+    assert(raw_slot_claim(2));
+    assert(!raw_current(&snapshot));
+    raw_append(&(RawTex){.slot = 2, .generation = b->gen, .pool_slot = 1,
+                         .off = 128, .end = 256, .gob = -1}, b, raw_count_locked());
+    assert(!raw_current(&snapshot) && raw_count_locked() == 1);
+
+    /* Finalizing an alias must leave the owner candidate alone. */
+    assert(raw_slot_claim(3));
+    alias->raw = NVN_RAW_ALIAS;
+    o2n_nvn_raw_texture_release(3, alias);
+    assert(!alias->used && alias->raw == NVN_RAW_NO && raw_count_locked() == 1);
+
+    /* Registration claimed its slot but yielded before publishing raw.
+       Release must close it, so the producer cannot register afterward. */
+    assert(raw_slot_claim(4));
+    assert(pending->raw == NVN_RAW_NO);
+    o2n_nvn_raw_texture_release(4, pending);
+    assert(!pending->used && !raw_slot_claim(4));
+
+    /* The normal finalize path removes the candidate first. Its later
+       service-side release bypasses the lock as well. */
+    o2n_spin_lock(&g_raw_lock);
+    raw_drop_locked(2, b, b->raw, false);
+    assert(!raw_count_locked() && !g_raw_in_pool[1] && !raw_slot_busy(2));
+    o2n_nvn_raw_texture_release(2, b);
+    assert(!b->used && !raw_slot_claim(2));
+    o2n_spin_unlock(&g_raw_lock);
+
+    /* A GPU write through an alias still removes the shared candidate.
+       Both owners must be idle before their slot storage can be recycled. */
+    b->gen++;
+    b->used = 1;
+    alias->gen++;
+    alias->used = 1;
+    alias->pool = 1;
+    alias->pool_serial = 7;
+    alias->poff = 128;
+    o2n_nvn_raw_texture_open(2);
+    o2n_nvn_raw_texture_open(3);
+    o2n_spin_lock(&g_raw_lock);
+    assert(raw_slot_claim(2));
+    raw_append(&(RawTex){.slot = 2, .generation = b->gen, .pool_slot = 1,
+                         .pool_serial = 7, .base = 128, .off = 128, .end = 256,
+                         .gob = -1}, b, raw_count_locked());
+    assert(raw_slot_claim(3));
+    alias->raw = NVN_RAW_ALIAS;
+    raw_drop_locked(3, alias, alias->raw, true);
+    assert(!raw_count_locked() && !g_raw_in_pool[1] && !raw_slot_busy(2));
+    assert(alias->raw == NVN_RAW_NO && !raw_slot_busy(3));
+    o2n_nvn_raw_texture_release(2, b);
+    o2n_nvn_raw_texture_release(3, alias);
+    assert(!b->used && !alias->used);
+    o2n_spin_unlock(&g_raw_lock);
+#ifdef O2N_TEST_THREADS
+    raw_release_race(a);
+#endif
+    free(tex_slabs[0]);
+    tex_slabs[0] = NULL;
 }
 
 static bool dispatch_mapped(uint64_t addr, uint64_t size)
@@ -776,6 +941,7 @@ int main(void)
     rasterizer();
     swaps();
     tiled_candidates();
+    raw_release_slots();
     dispatch_addresses();
     assert(o2n_nvn_cold_observe(0x21, O2N_GPU_COLD_MIN));
     assert(o2n_nvn_cold_observe(0xe2, O2N_GPU_COLD_MIN));
@@ -783,6 +949,6 @@ int main(void)
     assert(!o2n_nvn_cold_observe(0x64, O2N_GPU_COLD_MIN));
     copy_blit_batches();
     fence_prefixes();
-    puts("NVN slotmap, compute ring, rasterizer, tiled candidates, dispatch addresses, copy batches and fence prefixes passed");
+    puts("NVN slotmap, compute ring, rasterizer, tiled candidates, raw slot release, dispatch addresses, copy batches and fence prefixes passed");
     return 0;
 }

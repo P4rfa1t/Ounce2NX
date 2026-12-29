@@ -3681,23 +3681,21 @@ static bool look_shader(NvnShader *s)
 /* A search of the index of GPU blocks is costly too. An answer holds until
    the index changes, so the replay thread keeps it. */
 
-/* o2n_nvn_gpu_pool by the address's page (blocks start on pages). */
+/* The same indexed spans serve diagnostics, lifecycle tracking and compute
+   validation. Cache the interval, not the caller's interpretation of it. */
+static inline int replay_span(uint64_t gpu, O2nSpan *span)
+{
+    static O2nReplaySpan memo[1024];
+    uint32_t page = (uint32_t)(gpu >> 12);
+    uint32_t index = (page * UINT32_C(2654435769)) >> 22;
+    return o2n_replay_span_find(&g_nvn_gpu_spans, &memo[index], gpu, span);
+}
+
 static int note_pool(uint64_t gpu)
 {
-    static struct {
-        uint64_t page; /* the page + 1; 0: none yet */
-        uint32_t seq;
-        int slot;
-    } memo[1024];
-    uint32_t seq = __atomic_load_n(&g_nvn_gpu_spans.seq, __ATOMIC_ACQUIRE);
-    uint64_t page = (gpu >> 12) + 1;
-    typeof(memo[0]) *m = &memo[(page ^ page >> 10) & 1023u];
-    if (m->page != page || m->seq != seq) {
-        m->slot = o2n_nvn_gpu_pool(gpu);
-        m->page = page;
-        m->seq = seq;
-    }
-    return m->slot;
+    O2nSpan span;
+    int r = replay_span(gpu, &span);
+    return r < 0 ? -1 : r == 1 && span.tag <= nvn_pools_top() ? (int)span.tag : 0;
 }
 
 /* A descriptor of the bound texture pool: its 8 words, NULL if id is past
@@ -3730,28 +3728,34 @@ static const uint32_t *tic_words(const NvnReplayState *rs, uint32_t id)
    (NVN_POOL_GPU_UNCACHED), up to 128 lines. deko3d maps such a pool past the
    GPU's L2 cache, so every read and write of it goes to memory. tag tells
    the users apart; the rest names the user. */
-static void note_uncached(uint32_t slot, uint64_t tag, const char *fmt, ...)
-    __attribute__((format(printf, 3, 4)));
-static void note_uncached(uint32_t slot, uint64_t tag, const char *fmt, ...)
+static inline bool note_uncached_first(uint32_t slot, uint64_t tag)
 {
     static uint64_t seen[128], last[64]; /* last: users seen, by tag (most calls) */
     static uint32_t n;
     if (!slot || slot > nvn_pools_top() || n >= 128 ||
         !(g_nvn.pools[slot - 1].flags & NVN_POOL_GPU_UNCACHED)) {
-        return;
+        return false;
     }
     tag ^= (uint64_t)slot << 48;
     uint64_t *l = &last[(tag ^ tag >> 20 ^ tag >> 44) & 63u];
     if (*l == tag) {
-        return;
+        return false;
     }
     *l = tag;
     for (uint32_t i = 0; i < n; i++) {
         if (seen[i] == tag) {
-            return;
+            return false;
         }
     }
     seen[n++] = tag;
+    return true;
+}
+
+/* Enter the variadic logger only for a new uncached user. */
+static void note_uncached_log(uint32_t slot, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+static void note_uncached_log(uint32_t slot, const char *fmt, ...)
+{
     char what[96];
     va_list ap;
     va_start(ap, fmt);
@@ -3770,8 +3774,8 @@ static void note_uncached(uint32_t slot, uint64_t tag, const char *fmt, ...)
 static void note_uncached_buf(uint64_t addr, uint64_t kind, const char *what)
 {
     int ps = addr ? note_pool(addr) : 0;
-    if (ps > 0) {
-        note_uncached((uint32_t)ps, 1ull << 62 | kind, "%s buffers (first at 0x%lx)", what,
+    if (ps > 0 && note_uncached_first((uint32_t)ps, 1ull << 62 | kind)) {
+        note_uncached_log((uint32_t)ps, "%s buffers (first at 0x%lx)", what,
                       (unsigned long)addr);
     }
 }
@@ -3785,8 +3789,8 @@ static void note_pitch(NvnShader *s, uint32_t binding, uint64_t addr, uint32_t k
 {
     uint32_t bit = 1u << (binding & 31u);
     int slot = addr ? note_pool(addr) : 0;
-    if (slot > 0) {
-        note_uncached((uint32_t)slot, s->key, "a texture of shader %016lx binding %u",
+    if (slot > 0 && note_uncached_first((uint32_t)slot, s->key)) {
+        note_uncached_log((uint32_t)slot, "a texture of shader %016lx binding %u",
                       (unsigned long)s->key, binding);
     }
     if (kind != 1 && kind != 2) { /* pitch, pitch with colour key */
@@ -8657,7 +8661,6 @@ static uint32_t g_native_tex_n;
 static uint32_t g_native_tex_ver;
 static DkQueue g_texel_q;
 
-static bool range_queues_idle(void);
 static bool range_queues_idle_mode(bool wait);
 static bool queues_idle(int64_t timeout);
 static void idle_poll_reset(void);
@@ -9487,7 +9490,16 @@ static PendingImage **pending_image(uint32_t slot)
     return link;
 }
 
-static void tex_free(uint32_t slot)
+typedef struct {
+    uint64_t range_ref, disp, native, raw_release;
+} TexFiniTiming;
+
+static uint64_t tex_fini_us(uint64_t start)
+{
+    return armTicksToNs(armGetSystemTick() - start) / 1000;
+}
+
+static void tex_free_timed(uint32_t slot, TexFiniTiming *timing)
 {
     NvnTexHost *h = nvn_tex_host(slot);
     if (h && h->used) {
@@ -9530,12 +9542,17 @@ static void tex_free(uint32_t slot)
             }
             g_winrel_pending = true;
         }
+        uint64_t start = timing ? armGetSystemTick() : 0;
         if (h->range_ref) {
             if (h->fini) {
                 g_range_kept--;
             }
             range_texture_ref(h, false);
             h->range_ref = false;
+        }
+        if (timing) {
+            timing->range_ref = tex_fini_us(start);
+            start = armGetSystemTick();
         }
         if (h->disp_slim) {
             NvnPoolHost *p = h->pool && h->pool <= NVN_MAX_POOLS ? &g_nvn.pools[h->pool - 1] : NULL;
@@ -9545,7 +9562,7 @@ static void tex_free(uint32_t slot)
             }
             h->disp_range = NULL;
             disp_unlink(h);
-            if (r && !range_bound(r) && range_queues_idle()) {
+            if (r && !range_bound(r) && range_queues_idle_mode(false)) {
                 disp_range_destroy(p, r);
             } else if (r) {
                 /* Pool teardown owns the block if a queue still has it bound. */
@@ -9553,16 +9570,11 @@ static void tex_free(uint32_t slot)
                 g_range_pending = true;
             }
         }
+        if (timing) {
+            timing->disp = tex_fini_us(start);
+            start = armGetSystemTick();
+        }
         if (h->native_mb) {
-            /* Commands already submitted to any game queue may sample it. */
-            for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
-                if (g_nvn.queues[i].q) {
-                    dkQueueWaitIdle(g_nvn.queues[i].q);
-                }
-            }
-            if (g_texel_q) {
-                dkQueueWaitIdle(g_texel_q);
-            }
             dkMemBlockDestroy(h->native_mb);
             h->native_mb = NULL;
             h->native_pool = 0;
@@ -9573,23 +9585,60 @@ static void tex_free(uint32_t slot)
                 }
             }
         }
+        if (timing) {
+            timing->native += tex_fini_us(start);
+        }
         h->fini = 0;
         free(h->block_view);
         h->block_view = NULL;
+        start = timing ? armGetSystemTick() : 0;
         o2n_nvn_tex_release(slot);
+        if (timing) {
+            timing->raw_release = tex_fini_us(start);
+        }
     }
+}
+
+static void tex_free(uint32_t slot)
+{
+    /* Only shutdown and failed native initialization force a drain. */
+    NvnTexHost *h = nvn_tex_host(slot);
+    if (h && h->used && h->native_mb) {
+        for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+            if (g_nvn.queues[i].q) {
+                dkQueueWaitIdle(g_nvn.queues[i].q);
+            }
+        }
+        if (g_texel_q) {
+            dkQueueWaitIdle(g_texel_q);
+        }
+    }
+    tex_free_timed(slot, NULL);
 }
 
 /* nvnTextureFinalize, in queue order. Partial blocks get an earlier pass once
    their images have aged and the GPU is idle. */
-static void tex_fini(uint32_t slot)
+static void tex_fini(uint32_t slot, TexFiniTiming *timing)
 {
     NvnTexHost *h = nvn_tex_host(slot);
     if (!h || h->fini) {
         return;
     }
+    if (h->native_mb) {
+        /* Native images bypass the retention ring. Keep their slot until
+           submitted commands can no longer sample the block. */
+        uint64_t start = timing ? armGetSystemTick() : 0;
+        bool idle = range_queues_idle_mode(false);
+        if (timing) {
+            timing->native = tex_fini_us(start);
+        }
+        if (!idle) {
+            h->fini = 1;
+            return;
+        }
+    }
     if (h->native_mb || !h->ok) {
-        tex_free(slot);
+        tex_free_timed(slot, timing);
         return;
     }
     if (pool_lifecycle_texture(h) && g_history[h->pool - 1]) {
@@ -9602,7 +9651,7 @@ static void tex_fini(uint32_t slot)
         h->fini_tick = armGetSystemTick();
         g_range_kept++;
     }
-    tex_free(o2n_tex_keep_add(&g_tex_keep, slot));
+    tex_free_timed(o2n_tex_keep_add(&g_tex_keep, slot), timing);
 }
 
 typedef struct {
@@ -11043,6 +11092,8 @@ static void tex_cut_done(const NvnTexHost *h, NvnPoolHost *ph, uint64_t off, uin
     cut_drop(h->pool, ph, off, lead);
 }
 
+void o2n_nvn_raw_texture_open(uint32_t slot);
+
 static uint32_t tex_alloc(void)
 {
     static uint32_t gen;
@@ -11066,6 +11117,7 @@ static uint32_t tex_alloc(void)
             o2n_slotmap_take(g_tex_map, at);
             __atomic_store_n(&h->used, 1, __ATOMIC_RELEASE);
             slot = at + 1;
+            o2n_nvn_raw_texture_open(slot);
         }
     }
     if (!slot) {
@@ -11963,7 +12015,7 @@ typedef struct {
     FaultList fault_list[PROG_N];
     FaultPrograms fault_programs;
     uint32_t fault_ubo[NVN_STAGES], fault_ssbo[NVN_STAGES], fault_tex[NVN_STAGES];
-    uint64_t fault_head, fault_tail;
+    uint64_t fault_head, fault_tail, fault_from;
     uint32_t fault_oldest, fault_epoch;
     uint32_t fault_capacity;
     uint64_t fault_fence_groups, fault_fences[NVN_MAX_SYNCS / 64];
@@ -12420,7 +12472,7 @@ static void fault_begin(NvnQueueHost *q, QueueRing *r)
     }
     uint32_t k = r->seq % PROG_N;
     FaultList *l = &r->fault_list[k];
-    l->from = l->to = r->fault_head;
+    l->from = l->to = r->fault_from = r->fault_head;
     l->first_rec = q->records + 1;
     l->programs = r->fault_programs;
     l->have_rt = q->rs.have_rt;
@@ -12491,10 +12543,12 @@ static void fault_sample_ubo(FaultComputeUbo *sample, const uint64_t *b, uint32_
     if (!b[0] || !bytes || !o2n_commit_safe_reads()) {
         return;
     }
-    int slot = o2n_nvn_gpu_pool(b[0]);
-    if (slot <= 0) {
+    O2nSpan span;
+    if (replay_span(b[0], &span) != 1 ||
+        !span.tag || span.tag > nvn_pools_top()) {
         return;
     }
+    uint32_t slot = span.tag;
     const NvnPoolHost *h = &g_nvn.pools[slot - 1];
     uint64_t off;
     if (h->vp) {
@@ -12502,11 +12556,18 @@ static void fault_sample_ubo(FaultComputeUbo *sample, const uint64_t *b, uint32_
         if (!o2n_nvn_upload_virtual(b[0], bytes, &back)) {
             return;
         }
-        slot = (int)back.slot;
+        slot = back.slot;
         h = &g_nvn.pools[slot - 1];
         off = back.offset;
     } else if (h->mb && h->state == 1 && o2n_gpu_span_contains(h->gpu, h->size, b[0], bytes)) {
         off = b[0] - h->gpu;
+    } else if (span.aux != NVN_SPAN_OFF_NONE) {
+        /* Published GPU spans carry the CPU pool offset. Display-only
+           blocks are excluded from the index. */
+        if (!o2n_shader_offset(b[0], bytes, span.lo, span.hi - span.lo,
+                               (uint64_t)span.aux << 12, h->size, &off)) {
+            return;
+        }
     } else {
         const NvnRange *range = h->ranges;
         while (range && !o2n_gpu_span_contains(range->gpu, range->hi - range->lo, b[0], bytes)) {
@@ -12578,8 +12639,7 @@ static uint32_t fault_record_bytes(uint32_t op, uint32_t size, uint32_t ubos)
 
 static FaultRecord *fault_record(NvnQueueHost *q, uint32_t op, const void *pl, uint32_t size)
 {
-    uint32_t qi = (uint32_t)(q - g_nvn.queues);
-    QueueRing *r = &g_rings[qi];
+    QueueRing *r = &g_rings[q->index];
     if (!r->fault_on || r->fault_stopped) {
         return NULL;
     }
@@ -12596,9 +12656,8 @@ static FaultRecord *fault_record(NvnQueueHost *q, uint32_t op, const void *pl, u
     if (at + bytes - r->fault_tail > r->fault_capacity && !fault_make_room(q, at + bytes)) {
         return NULL;
     }
-    FaultList *l = &r->fault_list[r->seq % PROG_N];
-    if (head == l->from) {
-        l->first_rec = q->records;
+    if (head == r->fault_from) {
+        r->fault_list[r->seq % PROG_N].first_rec = q->records;
     }
     uint8_t *buf = r->fault_bytes;
     if (at != head) {
@@ -13414,7 +13473,7 @@ static uint8_t *ts_cpu(uint64_t gpu, uint64_t n)
 static const uint8_t *sc_cpu(uint64_t gpu)
 {
     O2nSpan sp;
-    const int r = o2n_spanset_find_span(&g_nvn_gpu_spans, gpu, &sp);
+    const int r = replay_span(gpu, &sp);
     if (r == 0) {
         return NULL;
     }
@@ -15987,9 +16046,9 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                 /* Storage buffers take the shader's atomics, which the GPU
                    does in its L2 cache. */
                 int ps = look ? note_pool(e.addr) : 0;
-                if (ps > 0) {
-                    note_uncached((uint32_t)ps, s->key ^ (uint64_t)s->sbuf[k].binding << 40,
-                                  "storage binding %u of shader %016lx at 0x%lx",
+                if (ps > 0 && note_uncached_first((uint32_t)ps,
+                                                  s->key ^ (uint64_t)s->sbuf[k].binding << 40)) {
+                    note_uncached_log((uint32_t)ps, "storage binding %u of shader %016lx at 0x%lx",
                                   s->sbuf[k].binding, (unsigned long)s->key,
                                   (unsigned long)e.addr);
                 }
@@ -16358,11 +16417,6 @@ static bool range_queues_idle_mode(bool wait)
     g_idle_poll.submit = g_last_submit;
     g_idle_poll.armed = true;
     return poll_armed_fences(wait ? NVN_RANGE_FENCE_NS : 0);
-}
-
-static bool range_queues_idle(void)
-{
-    return range_queues_idle_mode(true);
 }
 
 static BigQueue *big_tier(const NvnShader *cs)
@@ -17028,7 +17082,7 @@ static void vtx_check(NvnQueueHost *q)
         return;
     }
     uint32_t slot = rs->vattr[__builtin_ctz(bad)] & 31u;
-    O2N_ERR("NVN: queue %u record %lu: a draw with vertex shader %016lx reads attributes 0x%x from "
+    O2N_ERR("NVN: queue %u record %lu: a draw with vertex shader %016lx has enabled attributes 0x%x from "
             "buffer slots with no buffer (first: attribute %u, slot %u; %u attributes bound, the "
             "first %08x %08x %08x %08x)",
             (uint32_t)(q - g_nvn.queues) + 1, (unsigned long)g_rec_index, (unsigned long)key, bad,
@@ -17299,7 +17353,7 @@ typedef struct {
 static bool gpu_cpu_span(uint64_t gpu, uint64_t size, GpuCpuSpan *o)
 {
     O2nSpan sp;
-    const int r = o2n_spanset_find_span(&g_nvn_gpu_spans, gpu, &sp);
+    const int r = replay_span(gpu, &sp);
     if (r == 0 || (r == 1 && (!sp.tag || sp.tag > NVN_MAX_POOLS))) {
         return false;
     }
@@ -17626,7 +17680,7 @@ static void pool_lifecycle_write(const NvnTexHost *t)
 static void pool_lifecycle_buffer_write(uint64_t gpu)
 {
     O2nSpan sp;
-    if (g_lifecycle_live && o2n_spanset_find_span(&g_nvn_gpu_spans, gpu, &sp) == 1 &&
+    if (g_lifecycle_live && replay_span(gpu, &sp) == 1 &&
         sp.tag && sp.tag <= NVN_MAX_POOLS && g_history[sp.tag - 1]) {
         gpu_cold_cancel(sp.tag);
         g_history[sp.tag - 1]->writable = true;
@@ -17640,7 +17694,10 @@ static void pool_lifecycle_handle(uintptr_t base, uint64_t count, uint64_t handl
     if (!base || !handle || id >= count) {
         return;
     }
-    O2nGpuColdSlot *s = o2n_gpu_cold_find(&g_o2n_gpu_cold_table, base + id * 32u, false);
+    static O2nGpuColdSlot *hints[1024];
+    uintptr_t address = base + id * 32u;
+    uint32_t index = (uint32_t)(((address >> 5) * UINT64_C(11400714819323198485)) >> 54);
+    O2nGpuColdSlot *s = o2n_gpu_cold_find_hint(&g_o2n_gpu_cold_table, address, &hints[index]);
     uint64_t target = s ? __atomic_load_n(&s->target, __ATOMIC_ACQUIRE) : 0;
     uint32_t slot = (uint32_t)target;
     if (slot && slot <= NVN_MAX_POOLS) {
@@ -18024,25 +18081,11 @@ static bool compute_buffer_mapped(uint64_t gpu, uint64_t bytes)
     /* A dispatch often uses several extents from the same pool. Match the
        whole interval and recheck the span sequence and pool lifetime.
        Virtual mappings still need their per-page checks below. */
-    static struct {
-        O2nSpan span;
-        uint32_t seq;
-    } cache[64];
     uint32_t seq = __atomic_load_n(&g_nvn_gpu_spans.seq, __ATOMIC_ACQUIRE);
     if (!(seq & 1) && gpu_replay_span_ok(gpu, bytes)) {
-        uint32_t index = ((gpu >> 12) ^ (gpu >> 22)) & 63u;
-        O2nSpan span = cache[index].span;
-        if (cache[index].seq != seq || gpu < span.lo || gpu >= span.hi) {
-            if (o2n_spanset_find_span(&g_nvn_gpu_spans, gpu, &span) != 1) {
-                span = (O2nSpan){0};
-            }
-            if (span.tag && seq == __atomic_load_n(&g_nvn_gpu_spans.seq, __ATOMIC_ACQUIRE)) {
-                cache[index].span = span;
-                cache[index].seq = seq;
-            }
-        }
-        if (span.tag && span.tag <= NVN_MAX_POOLS && gpu >= span.lo && gpu < span.hi &&
-            bytes <= span.hi - gpu) {
+        O2nSpan span;
+        if (replay_span(gpu, &span) == 1 && span.tag && span.tag <= NVN_MAX_POOLS &&
+            gpu >= span.lo && gpu < span.hi && bytes <= span.hi - gpu) {
             const NvnPoolHost *p = &g_nvn.pools[span.tag - 1];
             if (__atomic_load_n(&p->used, __ATOMIC_ACQUIRE) && !p->vp &&
                 seq == __atomic_load_n(&g_nvn_gpu_spans.seq, __ATOMIC_ACQUIRE)) {
@@ -19639,8 +19682,12 @@ static size_t cap_side(char *d, size_t dsz, const RecTarget *t, const NvnCopyReg
     return len < dsz ? len : (dsz ? dsz - 1 : 0);
 }
 
-/* The words of a vertex attribute or stream state record: those of the state
-   it names, or the ones behind it. */
+static inline bool vstate_fit(uint32_t op, const RecWords *r, uint32_t size)
+{
+    return size >= sizeof(*r) && o2n_replay_vstate_fit(op, size, r->n, r->id);
+}
+
+/* The words of a validated vertex record are either interned or inline. */
 static inline const uint32_t *vstate_words(const RecWords *r)
 {
     return r->id ? o2n_vstate(r->id)->w : r->words;
@@ -19856,13 +19903,13 @@ static void cap_format(char *d, size_t dsz, uint32_t op, const void *pl, uint32_
     case OP_VATTRIB:
     case OP_VSTREAM: { /* the count, 0 and the first words */
         const RecWords *r = pl;
-        if (!r->id) {
+        if (!vstate_fit(op, r, size) || !r->id) {
             goto words;
         }
-        const O2nVstate *v = o2n_vstate(r->id);
         uint32_t w[8] = {r->n};
-        const uint32_t n = v->n < 6 ? v->n : 6;
-        memcpy(w + 2, v->w, n * sizeof(w[0]));
+        const uint32_t count = r->n * (op == OP_VSTREAM ? 2 : 1);
+        const uint32_t n = count < 6 ? count : 6;
+        memcpy(w + 2, vstate_words(r), n * sizeof(w[0]));
         cap_words(d, dsz, w, n + 2);
         break;
     }
@@ -23323,8 +23370,11 @@ static void hl_dump(const NvnQueueHost *q, uint64_t lo, uint64_t hi)
         if (op == OP_VBUF && ((const RecBuffer *)buf)->slot == 0) {
             g_cap_vb = ((const RecBuffer *)buf)->addr;
             g_cap_vb_size = ((const RecBuffer *)buf)->size;
-        } else if (op == OP_VSTREAM && ((const RecWords *)buf)->n) {
-            g_cap_vb_stride = vstate_words((const RecWords *)buf)[0];
+        } else if (op == OP_VSTREAM) {
+            const RecWords *r = (const RecWords *)buf;
+            if (vstate_fit(op, r, kept)) {
+                g_cap_vb_stride = r->n ? vstate_words(r)[0] : 0;
+            }
         }
         cap_log(q, i, op, buf, kept);
     }
@@ -24452,9 +24502,10 @@ static uint32_t rt_views(const RecRenderTargets *r, DkImageView cv[8], const DkI
         pc[i] = &cv[i];
         n = i + 1;
         const NvnTexHost *th = g_o2n_gfx.diagnostics ? nvn_tex_host(r->color[i].tex) : NULL;
-        if (th) {
-            note_uncached(th->pool, 1ull << 63 | (uint64_t)th->width << 24 | th->height << 8 | th->format,
-                          "colour target %u (%ux%u, NVN format 0x%x)", i, th->width, th->height,
+        if (th && note_uncached_first(th->pool, 1ull << 63 | (uint64_t)th->width << 24 |
+                                      th->height << 8 | th->format)) {
+            note_uncached_log(th->pool, "colour target %u (%ux%u, NVN format 0x%x)",
+                          i, th->width, th->height,
                           th->format);
         }
     }
@@ -26087,7 +26138,7 @@ static void event_op(NvnQueueHost *q, const RecEvent *r, FaultRecord *trace)
         uint32_t pool = 0, serial = 0;
         if (g_event_ordered) {
             O2nSpan span;
-            if (o2n_spanset_find_span(&g_nvn_gpu_spans, r->gpu, &span) == 1 &&
+            if (replay_span(r->gpu, &span) == 1 &&
                 span.tag && span.tag <= NVN_MAX_POOLS) {
                 pool = span.tag;
                 serial = g_nvn.pools[pool - 1].serial;
@@ -27440,7 +27491,8 @@ static void vattrib_bind(NvnReplayState *rs, DkCmdBuf cb, const uint32_t *words,
 {
     uint32_t w[DK_MAX_VERTEX_ATTRIBS];
     n = n < DK_MAX_VERTEX_ATTRIBS ? n : DK_MAX_VERTEX_ATTRIBS;
-    if (n == rs->vattr_nsent && !memcmp(words, rs->vattr_sent, n * sizeof(w[0]))) {
+    if (o2n_replay_vstate_same(id, rs->vattr_id, n, rs->vattr_nsent,
+                               words, rs->vattr_sent, 1)) {
         rs->vattr_id = id != NVN_VSTATE_NO_ID ? id : rs->vattr_id;
         g_vs_repeats++;
         return;
@@ -27674,8 +27726,8 @@ static void fb_reached(uint32_t qs, bool qok);
 /* Split at a record boundary before the ring can wrap onto this list. */
 static inline void rec_head_split(NvnQueueHost *q, uint32_t op, uint32_t size)
 {
-    QueueRing *ring = &g_rings[q - g_nvn.queues];
-    uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    uint32_t qi = q->index;
+    QueueRing *ring = &g_rings[qi];
     /* Defer optional cuts during a CE batch. ring_submit would force a
        return acquire and full barrier, then another entry on the next copy.
        Ring capacity, fault journal and service polling remain unconditional. */
@@ -27704,10 +27756,18 @@ static inline void rec_head_split(NvnQueueHost *q, uint32_t op, uint32_t size)
                      "commands)", qi + 1, ring->nslices / 2 * RING_SLICE >> 10);
         }
     }
-    if (ring->fault_on && !ring->fault_stopped) {
-        const FaultList *l = &ring->fault_list[ring->seq % PROG_N];
+    /* Most records are far from the journal's list limit. A conservative
+       upper bound avoids calculating the exact extra payload twice, in
+       particular iterating compute UBO bindings just to check this budget.
+       Near the limit retain the original exact split decision. */
+    _Static_assert(sizeof(FaultPrograms) <= 16 * sizeof(FaultComputeUbo) &&
+                   sizeof(FaultSync) <= 16 * sizeof(FaultComputeUbo),
+                   "fault record extra upper bound");
+    if (ring->fault_on && !ring->fault_stopped && ring->fault_head != ring->fault_from &&
+        ring->fault_head - ring->fault_from + sizeof(FaultRecord) + size +
+                16 * sizeof(FaultComputeUbo) > FAULT_LIST_BYTES) {
         uint32_t bytes = fault_record_bytes(op, size, __builtin_popcount(fault_compute_bindings(q, op)));
-        if (ring->fault_head != l->from && ring->fault_head + bytes - l->from > FAULT_LIST_BYTES) {
+        if (ring->fault_head + bytes - ring->fault_from > FAULT_LIST_BYTES) {
             list_split(q);
         }
     }
@@ -27929,7 +27989,7 @@ static __attribute__((noinline)) void target_checks(NvnQueueHost *q, uint32_t op
     }
 }
 
-static inline void replay_vertex(NvnQueueHost *q, uint32_t op, const void *pl, uint32_t size)
+static inline void replay_vertex(NvnQueueHost *q, uint32_t op, const void *pl)
 {
     NvnReplayState *rs = &q->rs;
     DkCmdBuf cb = q->cb;
@@ -27974,31 +28034,27 @@ static inline void replay_vertex(NvnQueueHost *q, uint32_t op, const void *pl, u
     }
     case OP_VATTRIB: {
         const RecWords *r = pl;
+        const uint32_t *w = vstate_words(r);
         rs->diag_nattr = r->n < DK_MAX_VERTEX_ATTRIBS ? r->n : DK_MAX_VERTEX_ATTRIBS;
-        memcpy(rs->diag_attr, r->words, rs->diag_nattr * sizeof(uint32_t));
+        memcpy(rs->diag_attr, w, rs->diag_nattr * sizeof(uint32_t));
         if (rs->unshown) {
-            o2n_held_vattrib(&rs->held, vstate_words(r), r->n);
+            o2n_held_vattrib(&rs->held, w, r->n);
             g_held_recs++;
             break;
         }
-        vattrib_bind(rs, cb, vstate_words(r), r->n, r->id ? r->id : NVN_VSTATE_NO_ID);
+        vattrib_bind(rs, cb, w, r->n, r->id ? r->id : NVN_VSTATE_NO_ID);
         break;
     }
     case OP_VSTREAM: {
-        if (size < 8) {
-            break;
-        }
         const RecWords *r = pl;
-        uint32_t n = r->n > 16 ? 16 : r->n;
-        if (n > (size - 8) / sizeof(DkVtxBufferState)) {
-            break;
-        }
-        rs->diag_nstream = n;
-        memset(rs->diag_stream, 0, sizeof(rs->diag_stream));
-        memcpy(rs->diag_stream, r->words, n * sizeof(DkVtxBufferState));
         const uint32_t *w = vstate_words(r);
+        uint32_t n = r->n > 16 ? 16 : r->n;
+        rs->diag_nstream = n;
+        memcpy(rs->diag_stream, w, n * sizeof(DkVtxBufferState));
+        memset(rs->diag_stream + n, 0, (16 - n) * sizeof(DkVtxBufferState));
         /* As for the attributes: deko3d writes all 16 buffer slots. */
-        if (n == rs->vstream_nsent && !memcmp(w, rs->vstream_sent, n * 8)) {
+        if (o2n_replay_vstate_same(r->id, rs->vstream_id, n, rs->vstream_nsent,
+                                   w, rs->vstream_sent, 2)) {
             rs->vstream_id = r->id ? r->id : rs->vstream_id;
             g_vs_repeats++;
             break;
@@ -28549,8 +28605,12 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_VATTRIB:
     case OP_VSTREAM:
+        if (!vstate_fit(op, pl, size)) {
+            return;
+        }
+        break;
     case OP_STATE:
-        if (!o2n_replay_words_fit(size, ((const RecWords *)pl)->n, op == OP_VSTREAM ? 8 : 4)) {
+        if (!o2n_replay_words_fit(size, ((const RecWords *)pl)->n, 4)) {
             return;
         }
         break;
@@ -28563,7 +28623,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         break;
     }
     NvnReplayState *rs = &q->rs;
-    QueueRing *ring = &g_rings[q - g_nvn.queues];
+    QueueRing *ring = &g_rings[q->index];
     FaultRecord *trace = NULL;
     q->records++;
     bool service = (q->records & 31) == 0;
@@ -28647,12 +28707,19 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
         }
     }
-    /* An ordinary uniform shadow write cannot consume pending copies,
-       change targets or join a CE run. Keep the record and journal above. */
-    if (op == OP_UBO && !rare && !q->ce_run && !g_pending_n && !rs->disp_scissors &&
-        !rs->fold_live && !rs->gs_off) {
+    /* A binding-only record cannot consume target or copy writes. The
+       full head, fault journal, capture and tail have already run, including
+       when smart target checks make rs->rare nonzero. Avoid the GPU-command
+       setup for these frequent records once the exceptional work is clear. */
+    if (o2n_replay_binding_record(op) && !rs->unshown && !g_replay_rare_off &&
+        !q->ce_run && !g_pending_n && !rs->disp_scissors && !rs->fold_live && !rs->gs_off &&
+        !g_gsf_n) {
         q->ce_ordered = false;
-        replay_buffer(rs, ring, op, pl);
+        if (op == OP_UBO || op == OP_SSBO) {
+            replay_buffer(rs, ring, op, pl);
+        } else {
+            replay_vertex(q, op, pl);
+        }
         return;
     }
     bool copy = op == OP_COPY_BUF || op == OP_COPY_B2T || op == OP_COPY_T2B ||
@@ -29256,7 +29323,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_VBUF:
     case OP_VATTRIB:
     case OP_VSTREAM:
-        replay_vertex(q, op, pl, size);
+        replay_vertex(q, op, pl);
         break;
     case OP_BLEND: {
         const RecWords *r = pl;
@@ -30605,7 +30672,7 @@ static inline void replay_defer(void *ctx, uint32_t op, const void *pl, uint32_t
     if (!w || !w->q || !w->q->cb || w->q->in_error) {
         return;
     }
-    uint32_t qi = (uint32_t)(w->q - g_nvn.queues);
+    uint32_t qi = w->q->index;
     if (replay_fence_prefix(w->q, g_rings[qi].fault_fence_groups)) {
         /* The signal is a deko3d control command. Finish and submit the
            producer prefix before replaying any later record, so the flush
@@ -30785,17 +30852,10 @@ static inline void replay_stretch(void *ctx, const uint8_t *at)
 /* State bindings share the same handlers as ordinary replay. A run stops
    before a service poll, pending RT bind, or any record needing the full
    prologue. Validate variable-length records before entering the batch. */
-static inline bool replay_run_op(uint32_t op)
-{
-    return op == OP_UBO || op == OP_SSBO || op == OP_VBUF ||
-           op == OP_VATTRIB || op == OP_VSTREAM;
-}
-
 static inline bool replay_run_size(uint32_t op, const void *pl, uint32_t size)
 {
     if (op == OP_VATTRIB || op == OP_VSTREAM) {
-        return size >= sizeof(RecWords) &&
-               o2n_replay_words_fit(size, ((const RecWords *)pl)->n, op == OP_VSTREAM ? 8 : 4);
+        return vstate_fit(op, pl, size);
     }
     return size == sizeof(RecBuffer);
 }
@@ -30809,7 +30869,7 @@ static inline O2nNvnAt replay_run(void *ctx, const uint8_t *p, const uint8_t *en
     NvnReplayState *rs = &q->rs;
     QueueRing *ring = &g_rings[q->index];
     const uint32_t op = *(const uint32_t *)(const void *)p;
-    if (!replay_run_op(op) || !g_keep_on || g_replay_rare_off ||
+    if (!o2n_replay_binding_record(op) || !g_keep_on || g_replay_rare_off ||
         walk->timed || walk->pending.record || q->in_error || rs->rare || rs->unshown ||
         rs->fold_live || rs->gs_off || rs->disp_scissors || rs->rt_bind_pending ||
         q->big_return || q->ce_run || g_cs.armed || g_pending_n || g_black_snapshots || g_gsf_n ||
@@ -30834,7 +30894,7 @@ static inline O2nNvnAt replay_run(void *ctx, const uint8_t *p, const uint8_t *en
             break;
         }
         const uint32_t *h = (const uint32_t *)(const void *)p;
-        if (!replay_run_op(h[0]) || h[1] < 8 || (h[1] & 7) ||
+        if (!o2n_replay_binding_record(h[0]) || h[1] < 8 || (h[1] & 7) ||
             h[1] > (size_t)(end - p) || !replay_run_size(h[0], h + 2, h[1] - 8)) {
             break;
         }
@@ -30848,7 +30908,7 @@ static inline O2nNvnAt replay_run(void *ctx, const uint8_t *p, const uint8_t *en
         if (h[0] == OP_UBO || h[0] == OP_SSBO) {
             replay_buffer(rs, ring, h[0], h + 2);
         } else {
-            replay_vertex(q, h[0], h + 2, h[1] - 8);
+            replay_vertex(q, h[0], h + 2);
         }
         p += h[1];
         (*records)++;
@@ -42346,9 +42406,24 @@ static bool native_tex_upload(uint32_t slot, NvnTexHost *h, bool force)
 
 static void native_tex_sweep(void)
 {
-    for (uint32_t i = 0; i < g_native_tex_n; i++) {
+    bool polled = false, idle = false;
+    for (uint32_t i = 0; i < g_native_tex_n;) {
         uint32_t slot = g_native_tex[i];
-        native_tex_upload(slot, nvn_tex_host(slot), false);
+        NvnTexHost *h = nvn_tex_host(slot);
+        if (h->fini) {
+            if (!polled) {
+                idle = range_queues_idle_mode(false);
+                polled = true;
+            }
+            if (idle) {
+                /* Removal moves the last entry here. */
+                tex_free_timed(slot, NULL);
+                continue;
+            }
+        } else {
+            native_tex_upload(slot, h, false);
+        }
+        i++;
     }
 }
 
@@ -42357,6 +42432,9 @@ static uint32_t tex_init_native(NvnCall *c)
     const NvnTex *t = c ? c->p[0] : NULL;
     if (!t || t->width <= 0 || t->height <= 0) {
         return k_fail;
+    }
+    if (g_native_tex_n >= O2N_ARRAY_SIZE(g_native_tex)) {
+        native_tex_sweep();
     }
     if (g_native_tex_n >= O2N_ARRAY_SIZE(g_native_tex)) {
         ONCE("NVN: native texture table full");
@@ -43053,14 +43131,18 @@ static uint32_t service_call(NvnCall *c)
         }
         u64 entered = time_fini ? armGetSystemTick() : 0;
         bool native = th && th->native_mb;
-        tex_fini((uint32_t)c->a[0]);
+        TexFiniTiming timing = {0};
+        tex_fini((uint32_t)c->a[0], time_fini ? &timing : NULL);
         if (time_fini) {
             u64 end = armGetSystemTick();
             if (armTicksToNs(end - fini_start) >= 2000000) {
                 O2N_INFO("NVN: slow texture finalize %u native=%u pre-handler %lu us, "
-                         "handler including eviction %lu us", (unsigned)c->a[0], (unsigned)native,
+                         "handler including eviction %lu us (raw_release %lu, range_ref %lu, "
+                         "disp %lu, native %lu us)", (unsigned)c->a[0], (unsigned)native,
                          (unsigned long)(armTicksToNs(entered - fini_start) / 1000),
-                         (unsigned long)(armTicksToNs(end - entered) / 1000));
+                         (unsigned long)(armTicksToNs(end - entered) / 1000),
+                         (unsigned long)timing.raw_release, (unsigned long)timing.range_ref,
+                         (unsigned long)timing.disp, (unsigned long)timing.native);
             }
         }
         r = th ? 0 : k_fail;

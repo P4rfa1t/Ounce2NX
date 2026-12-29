@@ -797,6 +797,7 @@ def wrapper_inputs(prof):
                                          "save_journal_size", "save_size_max", "save_journal_size_max", "gpu_mapped_buffers")}
     fields["author"] = prof.get("author") or "Ounce2NX"
     fields["display_version"] = display_version(prof)
+    fields["runtime_version"] = runtime_version()
     fields["gpu_mapped_buffers"] = prof.get("gpu_mapped_buffers") == "on"
     fields["localized_names"] = {k: v for k, v in prof.items() if k.startswith("name.")}
     if prof.get("icon_dir"):
@@ -1522,6 +1523,7 @@ def _pack_in_work(prof, tid, nso, npdmtool, nacptool, hac, keys, dest, work):
           "to 0x%x and 0x%x" % (save, journal, save_max, journal_max))
     icon = prof.get("icon")
     write_control_icons(prof, os.path.join(work, "control"))
+    stage_entry("", os.path.join(work, "control"), "")
 
     romfs = ["--noromfs"]
     fix = os.environ.get("O2N_WRAPPER_SHADER_FIX")

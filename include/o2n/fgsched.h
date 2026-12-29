@@ -39,6 +39,11 @@
 /* Minimum hold for a target: 2 for 30, otherwise 1 (60 or 45). */
 uint32_t o2n_fgs_step(uint32_t target);
 
+static inline int64_t o2n_fg_memory_delta_kib(uint64_t before, uint64_t after)
+{
+    return ((int64_t)after - (int64_t)before) / 1024;
+}
+
 /* k for a present of this interval that gets frames made at this step:
    the interval when it is 2 to O2N_FGS_K_MAX and above the step, else 0. */
 uint32_t o2n_fgs_k(int32_t interval, uint32_t step);

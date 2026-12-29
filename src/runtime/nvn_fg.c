@@ -858,8 +858,8 @@ static bool fg_init(uint32_t w, uint32_t h)
 {
     DkDevice dev = g_nvn.dev;
     uint64_t used0 = 0, used1 = 0, total = 0;
-    svcGetInfo(&used0, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
-    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    Result before = svcGetInfo(&used0, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    Result capacity = svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     uint32_t e0 = o2n_nvn_dk_errors();
     DkMemBlockMaker mm;
     dkMemBlockMakerDefaults(&mm, dev, FG_DATA_SIZE);
@@ -911,16 +911,21 @@ static bool fg_init(uint32_t w, uint32_t h)
     g_fg.refresh = 0;
     g_fg.pace.phase45 = 0;
     memset(g_fg.holds, 0, sizeof(g_fg.holds));
-    svcGetInfo(&used1, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    Result after = svcGetInfo(&used1, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     /* o2n_vsnprintf has no floating point: the flow scale as a percentage */
-    O2N_INFO("NVN: frame generation: %s network, %ux%u frames, flow %ux%u (scale %u%%, %u levels); %lu KiB "
-             "of memory with its queue (%lu of %lu MiB in use now)",
+    O2N_INFO("NVN: frame generation: %s network, %ux%u frames, flow %ux%u (scale %u%%, %u levels)",
              c.quality ? "quality" : "performance", w, h, limitless_fg_flow_width(g_fg.fg),
              limitless_fg_flow_height(g_fg.fg),
              (unsigned)(limitless_fg_flow_scale(g_fg.fg) * 100.0f + 0.5f),
-             limitless_fg_levels(g_fg.fg),
-             (unsigned long)((used1 - used0) >> 10), (unsigned long)(used1 >> 20),
-             (unsigned long)(total >> 20));
+             limitless_fg_levels(g_fg.fg));
+    if (R_SUCCEEDED(before) && R_SUCCEEDED(after)) {
+        O2N_INFO("NVN: frame generation: net process memory change %+lld KiB",
+                 (long long)o2n_fg_memory_delta_kib(used0, used1));
+    }
+    if (R_SUCCEEDED(after) && R_SUCCEEDED(capacity)) {
+        O2N_INFO("NVN: frame generation: %lu of %lu MiB in use now",
+                 (unsigned long)(used1 >> 20), (unsigned long)(total >> 20));
+    }
     return true;
 }
 

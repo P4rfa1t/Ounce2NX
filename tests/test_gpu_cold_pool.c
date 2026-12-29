@@ -76,8 +76,36 @@ static uint64_t milliseconds(void *ctx)
     return clock += 7;
 }
 
+static void test_descriptor_hint(void)
+{
+    const uintptr_t addr = 0x2000, other = 0x3000;
+    const uint64_t a = o2n_gpu_cold_target(1, 1), b = o2n_gpu_cold_target(2, 2);
+    O2nGpuColdSlot *hint = NULL;
+    o2n_gpu_cold_begin(&table, 1, 1);
+    o2n_gpu_cold_begin(&table, 2, 2);
+    assert(!o2n_gpu_cold_find_hint(&table, addr, &hint));
+    o2n_gpu_cold_register(&table, 1, addr, a);
+    O2nGpuColdSlot *found = o2n_gpu_cold_find_hint(&table, addr, &hint);
+    assert(found && found == hint && found->target == a);
+    o2n_gpu_cold_register(&table, 1, addr, b);
+    assert(o2n_gpu_cold_find_hint(&table, addr, &hint)->target == b);
+    o2n_gpu_cold_register(&table, 1, addr, 0);
+    assert(!o2n_gpu_cold_find_hint(&table, addr, &hint));
+    o2n_gpu_cold_register(&table, 2, other, a);
+    assert(o2n_gpu_cold_find_hint(&table, other, &hint)->target == a);
+    o2n_gpu_cold_register(&table, 1, addr, b);
+    assert(o2n_gpu_cold_find_hint(&table, addr, &hint)->target == b);
+    o2n_gpu_cold_finalize(&table, 1);
+    assert(!o2n_gpu_cold_find_hint(&table, addr, &hint));
+    o2n_gpu_cold_finalize(&table, 2);
+    memset(slots, 0, sizeof(slots));
+    memset(counts, 0, sizeof(counts));
+    table.revision = table.incomplete = 0;
+}
+
 int main(void)
 {
+    test_descriptor_hint();
     assert(!o2n_cold_fenced(5, 5, 9, 9)); /* armed before the last use */
     assert(!o2n_cold_fenced(5, 6, 9, 8));
     assert(o2n_cold_fenced(5, 6, 9, 9));

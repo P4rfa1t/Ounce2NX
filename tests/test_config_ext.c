@@ -158,6 +158,28 @@ static void check_fg_target(void)
     }
 }
 
+static void check_sidecar_overrides(void)
+{
+    O2nConfig cfg;
+    write_file(MAIN, "diagnostics = on\ndraw_timing = on\nlog_level = trace\nvideo_capture = on\n");
+    write_file(EXT, "diagnostics = off\ndraw_timing = off\n");
+    assert(o2n_config_load(&cfg, MAIN));
+    assert(!cfg.diagnostics && !cfg.draw_timing);
+    assert(cfg.log_level_set && cfg.log_level == O2N_LOG_TRACE && cfg.video_capture);
+
+    write_file(EXT, "diagnostics = invalid\nlog_level = info\nvideo_capture = off\n");
+    assert(o2n_config_load(&cfg, MAIN));
+    assert(cfg.diagnostics && cfg.draw_timing);
+    assert(cfg.log_level_set && cfg.log_level == O2N_LOG_INFO && !cfg.video_capture);
+
+    cfg.log_level = O2N_LOG_TRACE;
+    cfg.video_capture = true;
+    assert(o2n_config_save(&cfg, MAIN));
+    write_file(EXT, "diagnostics = off\ndraw_timing = off\nlog_level = off\nvideo_capture = off\n");
+    assert(o2n_config_load(&cfg, MAIN));
+    assert(cfg.diagnostics && cfg.draw_timing && cfg.video_capture && cfg.log_level == O2N_LOG_TRACE);
+}
+
 static void check_merge(void)
 {
     O2nConfig cfg;
@@ -251,7 +273,7 @@ static void check_cleanup(void)
     O2nConfig cfg;
     write_file(EXT, "render = 416x234\ndiagnostics = on\noption = ordinary on\n"
                     "option = aa:smaa_fast on\ntexture_size = 128\nvibration = low\nupscaling = cas\n");
-    assert(o2n_config_load(&cfg, MAIN) && !cfg.render_set && !cfg.diagnostics);
+    assert(o2n_config_load(&cfg, MAIN) && !cfg.render_set && cfg.diagnostics);
     assert(option(&cfg, "ordinary") == -1 && option(&cfg, "aa:smaa_fast") == 1);
     assert(cfg.texture_size == 128 && cfg.vibration == O2N_VIB_LOW && !strcmp(cfg.upscaling, "cas"));
     write_file(MAIN ".bak", "");
@@ -480,6 +502,7 @@ int main(void)
     check_fps_high();
     check_fg_target();
     check_game_defaults();
+    check_sidecar_overrides();
     check_merge();
     check_modes();
     check_cleanup();
