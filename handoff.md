@@ -1,10 +1,44 @@
 # Ounce2NX development handoff
 
-Integration status for `0.1.7.1-r4-dev` as of 2026-12-28. Read
+Release preparation for `0.1.8-r2` as of 2026-12-29. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
 
-## Resume here · 2026-12-29
+## Resume here · 0.1.8-r2
+
+- NVN replay validates eight-byte interned vertex attribute and stream
+  records against the state table. Atomic per-slot lifecycle state removes
+  the texture teardown lock contention, tiled raw swaps run outside the
+  raw lock, and busy native images are retired later. Replay reuses GPU
+  spans and descriptor hints, deduplicates vertex state, reduces binding
+  work and caches fault journal lookups. Frame generation reports signed
+  net memory changes.
+- Runtime-only NSPs stage `control/ounce2nx/version` in the Control NCA.
+  The Settings reader preserves legacy values for diagnostics, draw
+  timing, log level and video capture when the extended settings file
+  omits them. ZRAM gives warm regions and fast refaults more time before
+  eviction and bypasses the backoff under urgent pressure.
+- Persona 3 Reload uses `dynamic_floor = 960x540`. The profile disables
+  sparse GPU cold pools and late texture mapping. The default shadow
+  caster threshold is `scull:006`, with optional `scull:008` and
+  `shadow:512`. The optional CSM command and three culling hooks matched
+  the verified NSO segments. The 614 MHz tuning includes 11 deterministic
+  shader swaps and spill-free register caps.
+- Fire Emblem: Fortune's Weave defaults to `spcf:ultra`. Optimized
+  `spcf:perf2` and the 111-variant `spcf:noshadow` tier are optional.
+  Patched UAM `cc640003d93cd62e` verified zero scratch across the 127
+  changed pack entries. Regenerate both games' shader packs and game INIs
+  for the release build.
+
+Full Python discovery ran 492 tests with no failures and six skips.
+Translation, release-note, public-tree and diff checks passed. All 67
+cave INIs matched Clang AArch64 assembly.
+
+Rebuild the Switch runtime and Settings NRO together, retest texture
+teardown, shader output and frame pacing on Switch, then build the desktop
+patch ZIPs. The coordinator handles the release commit, tag and push.
+
+## Earlier integration notes · 2026-12-29
 
 D14 Option 1 restores only the named-port and process-memory query
 buffers to the lazy SVC table, with transient backing and in-flight

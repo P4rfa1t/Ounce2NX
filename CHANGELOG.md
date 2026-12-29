@@ -2,6 +2,38 @@
 
 What each release fixes, adds, improves or removes.
 
+## 0.1.8-r2
+
+### Fixed & improved
+
+- NVN: fixed black screens and GPU page faults caused by replaying interned
+  `OP_VATTRIB` and `OP_VSTREAM` records. Atomic per-slot lifecycle state
+  removes the spinlock contention behind observed 200–664 ms texture teardown
+  stalls in `tex_fini` and `raw_release`. Switch 2 tiled `raw_swap` runs
+  outside `g_raw_lock` and busy native images are torn down later.
+- NVN: reduced replay CPU work with fast UBO, SSBO, vertex-buffer and vertex
+  state binding, a shared GPU span cache, descriptor slot hints, interned
+  vertex state deduplication, and a cached fault journal with constant-time
+  `fault_sample_ubo`. Fixed signed net memory accounting for frame generation.
+- Packaging and Settings: runtime-only title updates stage the current version
+  in the Control NCA at `control/ounce2nx/version`. Fixed the legacy
+  `settings.ini` and `settings.ext.ini` merge for diagnostics, draw timing,
+  log level and video capture.
+- Memory reclaim: strengthened ZRAM backoff for warm regions and pages that
+  refault soon after eviction. Urgent reclaim can bypass that backoff.
+- Persona 3 Reload: tuned for 614 MHz without overclocking, with a 960x540
+  dynamic resolution floor. Disabled the unused sparse GPU cold pools and
+  late texture mapping. Added default `scull:006`, optional `scull:008`
+  and an optional 512-pixel cascaded shadow map. Added 11 deterministic
+  shader swaps and 18 spill-free register caps, including 12 in the initial
+  tuning pass, for shadow depth, G-buffer, fog, translucency and compute.
+- Fire Emblem: Fortune's Weave: tuned for 614 MHz without overclocking.
+  Ultra lighting (`spcf:ultra`) is the default and the optimized Performance 2
+  preset remains selectable. The optional No Shadows preset
+  (`spcf:noshadow`) covers 111 lighting variants and has English and
+  Simplified Chinese labels. Skinning, lighting and post-processing shader
+  swaps and register caps cover 127 pack entries with zero scratch.
+
 ## 0.1.8-r1
 
 Integrates upstream 0.1.8, including Pokopia events and frame generation,
