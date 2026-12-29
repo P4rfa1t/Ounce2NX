@@ -1,4 +1,4 @@
-"""Rebuild local fragment replacements from hash-pinned P3R translations.
+"""Rebuild local shader replacements from hash-pinned P3R translations.
 
 All ranges refer to zero-based source lines, with exclusive ends. The input
 digest pins both that layout and the translator's temporary allocation.
@@ -327,6 +327,83 @@ def tile_depth(source):
           "atomicMax(shared_memory[0], floatBitsToUint(temp_23));")
     p.keep((1165, len(source)))
     return p.finish()
+
+
+def vector_motion_tile(source):
+    """Keep each lane's four motion extrema words in one shared record."""
+    lines = source.copy()
+    lines[45] = "shared uvec4 tileExtrema[256];"
+    shared_word = re.compile(r"shared_memory\[([^\]]+)\]")
+    byte_address = re.compile(r"int\(uint\((temp_\d+)(?: \+ (\w+))?\) >> 2\)")
+
+    def record_component(match):
+        address = byte_address.fullmatch(match[1])
+        if not address:
+            raise ValueError("Unexpected motion tile address")
+        offset = int(address[2] or "0", 0)
+        peer, component = divmod(offset // 4, 4)
+        record = "farRecord" if peer else "nearRecord"
+        return f"{record}.{'xyzw'[component]}"
+
+    # Each round reads its own record and one peer before updating its
+    # own record. Both records were initialized in the preceding round.
+    rounds = ((319, 320, 329, 128), (338, 339, 348, 64), (356, 357, 366, 32),
+              (373, 375, 384, 16), (391, 393, 402, 8), (409, 411, 420, 4),
+              (427, 429, 438, 2))
+    for base, first, store, stride in rounds:
+        address = re.search(TEMP, lines[base])[0]
+        for i in range(first, store):
+            lines[i] = shared_word.sub(record_component, lines[i])
+        index = f"uint({address}) >> 4"
+        lines[first] = (f"        uvec4 nearRecord = tileExtrema[{index}];\n"
+                        f"        uvec4 farRecord = tileExtrema[({index}) + {stride}u];\n"
+                        + lines[first])
+
+    for first in (312, *(store for _, _, store, _ in rounds), 453):
+        stores = lines[first:first + 4]
+        pad = stores[0][:-len(stores[0].lstrip())]
+        if first == 453:
+            target = "uvec4 lastResult"
+        else:
+            address = re.search(TEMP, stores[0].split(" = ", 1)[0])[0]
+            target = f"tileExtrema[(uint({address}) >> 4)]"
+        values = [line.strip().split(" = ", 1)[1].removesuffix(";") for line in stores]
+        lines[first:first + 4] = [f"{pad}{target} = uvec4({', '.join(values)});", "", "", ""]
+
+    def final_pair_component(match):
+        peer, component = divmod(int(match[1]), 4)
+        record = "lastFar" if peer else "lastNear"
+        return f"{record}.{'xyzw'[component]}"
+
+    for i in range(446, 453):
+        lines[i] = shared_word.sub(final_pair_component, lines[i])
+    lines[446] = ("        uvec4 lastNear = tileExtrema[0];\n"
+                  "        uvec4 lastFar = tileExtrema[1];\n" + lines[446])
+    # Lane zero consumes the final record directly. Keep the fences and
+    # the reduction's comparison, tie and floating-point evaluation order.
+    for i in range(464, 468):
+        lines[i] = shared_word.sub(lambda match: f"lastResult.{'xyzw'[int(match[1])]}", lines[i])
+    lines[457:462] = [""] * 5
+    lines[469] = "    }\n" + lines[469]
+    return lines
+
+
+def bounded_histogram(source):
+    """Drop watchdog counters from the histogram's four fixed-trip loops."""
+    # The pinned loops start at zero and increment by one. The two pixel
+    # loops and the inner bin sum each take eight iterations, and the
+    # outer bin sum takes four. Preserve the accumulation and fences.
+    lines = source.copy()
+    for init, end in ((227, 310), (243, 306), (320, 362), (333, 356)):
+        match = re.fullmatch(r" +uint (o2n_rounds\d+) = 0u;", lines[init])
+        if not match:
+            raise ValueError("Missing histogram watchdog counter")
+        guard = f" && ++{match[1]} < 1048576u"
+        if guard not in lines[end]:
+            raise ValueError("Missing histogram watchdog condition")
+        lines[init] = ""
+        lines[end] = lines[end].replace(guard, "")
+    return lines
 
 
 def radial(source):
@@ -2230,6 +2307,11 @@ def scheduled_volume_material(source):
 # Source digests for the v262144 expansion. Destinations stay in 40-gbuffer.ini.
 GBUFFER_DELTA = {
     "ead9ea9fa89b940c": ("52142f25b9b6deff", alpha_dither),
+    # Exact unsigned modulo and discard predicate in depth and velocity materials.
+    "8f081b724f3bd510": ("c05b5180e8fb12f1", alpha_dither),
+    "e2d9beabb484f203": ("412c207cf2d46013", alpha_dither),
+    "831b7eb51caf5e7c": ("85732c0bcff09a22", alpha_dither),
+    "f66f2bb86f259921": ("5ba338a09b476fbd", alpha_dither),
     "4bfb6e7c1f3af79d": ("d7e9490f9a3421d7", fold_decal_mask),
     "a5ee0c0b75e644d7": ("9ab4fc84032d20b9", fold_decal_mask),
     "2d1f65168f7d0ab7": ("9b685ca20be6aebb", fold_decal_mask),
@@ -2552,6 +2634,40 @@ def scheduled_native_material(source):
     return out
 
 
+def translucent_fog_words(source):
+    """Load immutable fog coefficients near their sole uses."""
+    lines = source.copy()
+    offsets = {}
+    low_word = re.compile(r"    (temp_\d+) = floatBitsToInt\(fp_c16\.data\[3\]\.x\) \+ (\d+);")
+    load_word = re.compile(r"    (temp_\d+) = LoadMultiNative\((temp_\d+), (.*)\);")
+    origin = "floatBitsToUint(fp_c16.data[3].x)"
+    high_word = "floatBitsToInt(fp_c16.data[3].y)"
+    for i, line in enumerate(lines):
+        match = low_word.fullmatch(line)
+        if match:
+            offsets[match[1]] = match[2]
+            continue
+        match = load_word.fullmatch(line)
+        if not match or match[2] not in offsets:
+            continue
+        value, address, high = match.groups()
+        carry = f" + (uint({address}) < {origin} ? 1 : 0)"
+        if high not in (high_word + carry, high_word + f" + ({origin} < {origin} ? 1 : 0)" + carry):
+            continue
+        read = f"intBitsToFloat({value})"
+        uses = [j for j in range(i + 1, len(lines)) if re.search(rf"\b{value}\b", lines[j])]
+        if len(uses) != 1 or lines[uses[0]].count(read) != 1:
+            continue
+        use = uses[0]
+        if not lines[use].startswith("    out_attr0.") or re.search(rf"\b{value}\b", lines[use].replace(read, "")):
+            continue
+        word = f"materialWord(fp_c16.data[3].xy, {offsets[address]})"
+        lines[use] = lines[use].replace(read, f"uintBitsToFloat({word})")
+        lines[i] = ""
+    main = lines.index("void main()")
+    return lines[:main] + material_helper() + [""] + lines[main:]
+
+
 def velocity_skin_vs(source):
     """Accumulate bone skinning sequentially for the velocity pass and drop unused outputs."""
     main_i = source.index("void main()")
@@ -2747,6 +2863,13 @@ RULES.update({
     ("1a9b4e0c47a5b2be", "@gbuffer:fast"): ("eaba55832107c0b5", fold_decal_mask),
     ("1d0189ca6055f8c3", "@contact:off"): ("474cee8ca8c3549d", split_contact),
     ("5199e5f62b777c76", "@post:fast"): ("e282a6953481f48b", directional_filter),
+    ("4831dc58d11b7dd1", "@post:fast"): ("e996188c00d938d5", vector_motion_tile),
+    ("d2d0c782127bae23", "@post:fast"): ("4931ea62c0ecf334", bounded_histogram),
+    ("e8356af046e783c5", "@trans:fast"): ("5918464ed415bfaf", translucent_fog_words),
+    ("205be0fef357a4b1", "@trans:fast"): ("971a64854bf81476", translucent_fog_words),
+    ("b25df37e5a665e42", "@gbuffer:fast"): ("aebd4e3db5976b92", scheduled_native_material),
+    ("55ef5c4ef74af2a4", "@gbuffer:fast"): ("b6bdf90cf9c140f5", scheduled_native_material),
+    ("7a0b5249fb941780", "@gbuffer:fast"): ("e9c06a3279e08c2f", scheduled_native_material),
     ("0b0dcd934d3ee178", "@post:fast"): ("b7be2379afb9e107", material_filter),
 })
 

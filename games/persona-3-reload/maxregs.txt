@@ -1,8 +1,8 @@
 # UAM 6cb043dd33bf0018, native-load translations. All caps have zero scratch.
 # Capture and sky: 50 GPRs, 36 estimated warps. A cap of 48 spills.
 0c051d42a89f5e8d 52
-# Reflection environment: 55 GPRs, 36 estimated warps. A cap of 54 spills.
-cf1b1a6ea8c2e857 64
+# Reflection environment: 56 GPRs, 36 estimated warps on cc640003d93cd62e.
+cf1b1a6ea8c2e857 56
 # Lightmapped decals: 39 GPRs, 48 estimated warps.
 9bfef14838263319 48
 # Alpha-tested decals: 42 GPRs, 40 estimated warps. A cap of 40 spills.
@@ -10,9 +10,35 @@ cf1b1a6ea8c2e857 64
 # Shared projected depth gathers: 32 GPRs, 64 estimated warps.
 cd421f959352d9e4 32
 ba8998514707b392 32
-# Projected depth gathers with the model-5 path: 37 GPRs, 48 estimated warps.
-01d25c38c4a247c0 40
-ae4cb48a46d25728 56
-# Scheduled light volume coefficients: 69 GPRs, 28 estimated warps. A cap of 64 spills.
+# Projected depth gathers with the model-5 path: 38 GPRs, 48 estimated warps.
+01d25c38c4a247c0 39
+ae4cb48a46d25728 38
+# Scheduled light volume coefficients. Use 70 for the second variant to avoid spills.
 e84e4d4c8e2d65f0 72
-a002912294c42838 72
+a002912294c42838 70
+# 614 MHz scene, UAM cc640003d93cd62e. Zero scratch throughout.
+# Shadow depth vertices: 72 to 64 GPRs (28 to 32 estimated warps).
+a40a3bd2d9222702 64
+564b9b49a4dc182f 64
+ac5eb5f839a75268 64
+ed0797f7f12ddf85 64
+96c502615018e980 64
+04d18ca5b34ea824 65
+# G-buffer vertices and material. The 66 cap avoids a spill at 64.
+bc2bd4ade10e8d12 66
+a65f40f71c693134 63
+a4f0c94999a50ea2 71
+# Static G-buffer vertex: 48 to 40 GPRs (40 to 48 warps).
+bb0e9357d643c653 42
+# Decal material, original and guarded-mask replacement: 32 warps.
+4bfb6e7c1f3af79d 63
+3e0e8f1d32c40252 67
+# 614 MHz G-buffer capture, UAM cc640003d93cd62e.
+# G-buffer vertices and existing material replacements.
+845378df624ba9e5 40
+5d53e4ee1cebfdcc 64
+002dbedeb0f3c9e4 64
+5c3e027a2cad25fc 54
+aada170b53d7468c 52
+# Motion tile compute: no local memory beyond the fixed CRS allocation.
+3ae5bc531aa4d2b6 16

@@ -4,11 +4,24 @@
 // selection so device profile writes cannot undo the floor.
 //! base = 0x260
 //! option = scull:game off Shadow caster radius: Game
-//! option = scull:004 on Shadow caster radius: At least 0.04
+//! option = scull:004 off Shadow caster radius: At least 0.04
+//! option = scull:006 on Shadow caster radius: At least 0.06
+//! option = scull:008 off Shadow caster radius: At least 0.08
 //! note = scull:004 Cull more small or distant shadow casters. Shadows may disappear or pop in.
 //! patch = @scull:004 main+0x2b50f80 0x1e230863 b:{square} Clamp before squaring
 //! patch = @scull:004 main+0x2b51714 0xbd4ab103 b:{direct} Clamp threshold
 //! patch = @scull:004 main+0x2b9305c 0xbd400100 b:{selected} Clamp selected threshold
+//! patch = @scull:004 {minimum} 0x0 0x3d23d70a Minimum radius
+//! note = scull:006 Cull more small or distant shadow casters. Shadows may disappear or pop in.
+//! patch = @scull:006 main+0x2b50f80 0x1e230863 b:{square} Clamp before squaring
+//! patch = @scull:006 main+0x2b51714 0xbd4ab103 b:{direct} Clamp threshold
+//! patch = @scull:006 main+0x2b9305c 0xbd400100 b:{selected} Clamp selected threshold
+//! patch = @scull:006 {minimum} 0x0 0x3d75c28f Minimum radius
+//! note = scull:008 Cull more small or distant shadow casters. Shadows may disappear or pop in.
+//! patch = @scull:008 main+0x2b50f80 0x1e230863 b:{square} Clamp before squaring
+//! patch = @scull:008 main+0x2b51714 0xbd4ab103 b:{direct} Clamp threshold
+//! patch = @scull:008 main+0x2b9305c 0xbd400100 b:{selected} Clamp selected threshold
+//! patch = @scull:008 {minimum} 0x0 0x3da3d70a Minimum radius
 
 .text
 square:
@@ -32,5 +45,5 @@ selected:
     fmaxnm s0, s0, s1
     b main_2b93060
 
+// The selected option writes this word just beyond the shared code.
 minimum:
-    .float 0.04
