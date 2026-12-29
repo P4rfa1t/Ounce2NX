@@ -22,6 +22,7 @@
 #include "o2n/pagewalk.h"
 #include "o2n/reclaim.h"
 #include "o2n/util.h"
+#include "o2n/video_mem.h"
 #include "o2n/zerofill.h"
 #include "o2n/freedrop.h"
 #include "o2n/freekeep.h"
@@ -538,18 +539,27 @@ static bool start(uint64_t heap_size, uint32_t chunk_shift, bool aliased, bool d
                  "shows chunks of 0x%lx+0x%lx (alias region) once they are filled",
                  (unsigned long)base, (unsigned long)cap, (unsigned long)b, (unsigned long)cap);
     }
-    /* The side range below the heap: the runtime's own mappings there are
-       given back whole (svcUnmapPhysicalMemory) when it is done with them. */
-    uint64_t side = b - O2N_SIDE_SIZE;
-    if (side > alias && query(side, &mi) && mi.type == MemType_Unmapped &&
-        mi.addr + mi.size >= b) {
+    /* The video partition reserves addresses only. If it does not fit,
+       keep the original graphics partition. */
+    uint64_t side_size = O2N_SIDE_SIZE + O2N_VIDEO_SIDE_SIZE;
+    for (; side_size >= O2N_SIDE_SIZE; side_size -= O2N_VIDEO_SIDE_SIZE) {
+        if (b <= side_size || b - side_size <= alias) {
+            continue;
+        }
+        uint64_t side = b - side_size;
         virtmemLock();
-        VirtmemReservation *sv = virtmemAddReservation((void *)(uintptr_t)side, O2N_SIDE_SIZE);
+        bool reserved = query(side, &mi) && mi.type == MemType_Unmapped &&
+                        mi.addr + mi.size >= b &&
+                        virtmemAddReservation((void *)(uintptr_t)side, side_size);
         virtmemUnlock();
-        if (sv) {
+        if (reserved) {
             g_o2n_gate.lazy_side = side;
             O2N_INFO("lazy memory: side range 0x%lx+0x%lx kept for the runtime's own mappings",
-                     (unsigned long)side, (unsigned long)O2N_SIDE_SIZE);
+                     (unsigned long)side, (unsigned long)side_size);
+            if (side_size > O2N_SIDE_SIZE && !o2n_video_mem_init(side + O2N_SIDE_SIZE)) {
+                O2N_ERR("lazy memory: could not initialize video side range");
+            }
+            break;
         }
     }
     /* Reclaims give back pages that read zero, so a page mapped again must

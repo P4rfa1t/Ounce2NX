@@ -168,7 +168,7 @@ $(OFILES_SRC): $(HFILES_BIN)
 # entry, which saves no SIMD register around it.
 GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o dlc.o \
                     commit.o nvn_cmd.o s2only.o gamelog.o zerofill.o spinsleep.o spinlook.o \
-                    heapfree.o freedrop.o freekeep.o misalign.o corenum.o
+                    heapfree.o freedrop.o freekeep.o misalign.o corenum.o video_mem.o
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 # The NVN entry points (nvn.o, with the format table) run on game threads too,
 # but take floats, so they keep FP registers. They call no libnx or newlib

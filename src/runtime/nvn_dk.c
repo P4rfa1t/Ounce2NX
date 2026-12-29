@@ -75,6 +75,7 @@
 #include "o2n/dumpmode.h"
 #include "o2n/texkeep.h"
 #include "o2n/util.h"
+#include "o2n/vdec.h"
 #include "o2n/zalias_probe.h"
 #include "o2n/heapalias.h"
 
@@ -5605,6 +5606,13 @@ void o2n_nvn_gpu_span_drop(uint32_t slot)
 /* Textures the game finalized whose images stay for commands it recorded
    before (o2n/texkeep.h). Service thread only. */
 static O2nTexKeep g_tex_keep;
+static uint32_t g_native_tex[64];
+static uint32_t g_native_tex_n;
+static uint64_t g_native_tex_ver;
+static DkQueue g_texel_q;
+
+static void native_tex_sweep(void);
+
 
 /* The texture table's taken slots (o2n/slotmap.h): tex_init finds the lowest
    free one by whole words instead of reading the entries. Service thread
@@ -5616,6 +5624,26 @@ static void tex_free(uint32_t slot)
 {
     NvnTexHost *h = nvn_tex_host(slot);
     if (h) {
+        if (h->native_mb) {
+            /* Commands already submitted to any game queue may sample it. */
+            for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+                if (g_nvn.queues[i].q) {
+                    dkQueueWaitIdle(g_nvn.queues[i].q);
+                }
+            }
+            if (g_texel_q) {
+                dkQueueWaitIdle(g_texel_q);
+            }
+            dkMemBlockDestroy(h->native_mb);
+            h->native_mb = NULL;
+            h->native_pool = 0;
+            for (uint32_t i = 0; i < g_native_tex_n; i++) {
+                if (g_native_tex[i] == slot) {
+                    g_native_tex[i] = g_native_tex[--g_native_tex_n];
+                    break;
+                }
+            }
+        }
         h->fini = 0;
         h->ok = 0;
         __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
@@ -5638,7 +5666,7 @@ static void tex_fini(uint32_t slot)
         return;
     }
     o2n_ck_wrote(&g_ck, slot); /* the game may use its memory for anything now */
-    if (!h->ok) {
+    if (h->native_mb || !h->ok) {
         tex_free(slot);
         return;
     }
@@ -6400,12 +6428,8 @@ static void tex_cut_done(const NvnTexHost *h, NvnPoolHost *ph, uint64_t off, uin
     cut_drop(h->pool, ph, off, lead);
 }
 
-static uint32_t tex_init(NvnCall *c)
+static uint32_t tex_alloc(void)
 {
-    const NvnTex *t = c->p[0];
-    if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
-        return k_fail;
-    }
     /* A slot, in a block of the table made here on first need. */
     uint32_t slot = 0;
     const uint32_t at = o2n_slotmap_first(g_tex_map, NVN_TEX_BLOCKS * NVN_TEX_BLOCK);
@@ -6431,6 +6455,18 @@ static uint32_t tex_init(NvnCall *c)
     }
     if (!slot) {
         ONCE("NVN: texture table full");
+    }
+    return slot;
+}
+
+static uint32_t tex_init(NvnCall *c)
+{
+    const NvnTex *t = c->p[0];
+    if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
+        return k_fail;
+    }
+    uint32_t slot = tex_alloc();
+    if (!slot) {
         return k_fail;
     }
     NvnTexHost *h = nvn_tex_host(slot);
@@ -18646,7 +18682,13 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     rx_set(RX_FR, o2n_log_get_level() >= O2N_LOG_INFO);
     g_pg_unshown += q->rs.unshown;
     o2n_nvn_nocpu_sweep();
+    native_tex_sweep();
     ring_begin(q);
+    if (q->native_tex_ver != g_native_tex_ver) {
+        /* The copy queue has completed, but this queue can still cache the old pixels. */
+        dkCmdBufBarrier(q->cb, DkBarrier_None, DkInvalidateFlags_Image);
+        q->native_tex_ver = g_native_tex_ver;
+    }
     if (g_gsf_n) {
         fold_gpuw_prune();
         fold_cpu_forget(); /* pools change between submits */
@@ -21001,6 +21043,9 @@ static uint32_t device_reset(void)
     /* Every block and queue made on the device goes with it: the start-up
        self-test closes its device and the game's is a new one, so anything
        kept from the first (such as the texel read queue) is freed memory. */
+    while (g_native_tex_n) {
+        tex_free(g_native_tex[g_native_tex_n - 1]);
+    }
     texel_fini();
     stall_queue_fini();
     bk_flush(&g_bk_st.gone_low);
@@ -21069,6 +21114,7 @@ static const char *const k_nc_names[NC_OPS] = {
     [NC_SUBMIT] = "submit",           [NC_QUEUE_FENCE] = "queue fence",
     [NC_QUEUE_WAIT] = "queue wait",   [NC_QUEUE_FINISH] = "queue finish",
     [NC_SYNC_POLL] = "sync poll",     [NC_TEX_INIT] = "texture init",
+    [NC_TEX_INIT_NATIVE] = "native texture init",
     [NC_TEX_FINI] = "texture finalize", [NC_SAMPLER_DESC] = "sampler descriptor",
     [NC_WIN_INIT] = "window init",    [NC_WIN_FINI] = "window finalize",
     [NC_PRESENT] = "present",         [NC_PROG_FREE] = "program free",
@@ -27270,7 +27316,6 @@ bool o2n_nvn_serve_early(void)
 #define TEXEL_CMDMEM 0x4000u /* one copy's commands */
 static DkMemBlock g_texel_mb;
 static uint64_t g_texel_size;
-static DkQueue g_texel_q;
 static DkCmdBuf g_texel_cb;
 static DkMemBlock g_texel_cmd;
 static bool g_texel_q_tried, g_texel_q_bad;
@@ -27302,7 +27347,7 @@ static bool texel_queue(void)
         /* deko3d reports a failed queue through diagAbortWithResult. */
         NvnGuard g;
         if (GUARD_TRY(&g)) {
-            guard_log("dkQueueCreate (texel read queue)");
+            guard_log("dkQueueCreate (texel copy queue)");
             g_texel_q = NULL;
         } else {
             g_texel_q = dkQueueCreate(&qm);
@@ -27310,12 +27355,11 @@ static bool texel_queue(void)
         }
     }
     if (!g_texel_q) {
-        O2N_ERR("NVN: the texel read queue could not be made: block-linear texel reads wait for "
-                "the first game queue's work");
+        O2N_ERR("NVN: no texel copy queue: block-linear reads use the first game queue, "
+                "native image uploads fail");
         return false;
     }
-    O2N_INFO("NVN: texel read queue made (copies only, high priority): block-linear texel "
-             "reads wait for their copy only, not for the game queues' work");
+    O2N_INFO("NVN: texel copy queue made (copies only, high priority)");
     return true;
 }
 
@@ -27341,6 +27385,181 @@ static void texel_fini(void)
         g_texel_size = 0;
     }
     g_texel_q_tried = g_texel_q_bad = false;
+}
+
+static bool texel_staging_ensure(uint64_t total)
+{
+    if (!total || total > TEXEL_STAGING_MAX) {
+        return false;
+    }
+    if (total <= g_texel_size) {
+        return true;
+    }
+    if (g_texel_mb) {
+        dkMemBlockDestroy(g_texel_mb);
+        g_texel_mb = NULL;
+        g_texel_size = 0;
+    }
+    uint64_t size = (total + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)size);
+    /* Uncached on both sides: no L2 line of the block can go stale. */
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
+    g_texel_mb = memblock_create(&mm);
+    if (!g_texel_mb) {
+        ONCE("NVN: texel staging block of %lu MiB failed", (unsigned long)(size >> 20));
+        return false;
+    }
+    g_texel_size = size;
+    O2N_INFO("NVN: texel staging block: %lu MiB", (unsigned long)(size >> 20));
+    return true;
+}
+
+static bool texel_copy(uint32_t slot, bool read, const DkImageView *view, const DkImageRect *rect,
+                        const DkCopyBuf *buf)
+{
+    dkCmdBufClear(g_texel_cb);
+    if (read) {
+        dkCmdBufCopyImageToBuffer(g_texel_cb, view, rect, buf, 0);
+    } else {
+        dkCmdBufCopyBufferToImage(g_texel_cb, buf, view, rect, 0);
+        dkCmdBufBarrier(g_texel_cb, DkBarrier_Full, DkInvalidateFlags_Image);
+    }
+    dkQueueSubmitCommands(g_texel_q, dkCmdBufFinishList(g_texel_cb));
+    dkQueueWaitIdle(g_texel_q);
+    if (dkQueueIsInErrorState(g_texel_q)) {
+        g_texel_q_bad = true;
+        O2N_ERR("NVN: the texel copy queue failed (a GPU fault) on texture %u's %s",
+                slot, read ? "read" : "write");
+        return false;
+    }
+    return true;
+}
+
+static bool native_tex_upload(uint32_t slot, NvnTexHost *h, bool force)
+{
+    uint32_t cur_gen = o2n_vdec_native_gen(h->native_pool, h->native_slot, h->native_pool_gen);
+    if (!force && (!cur_gen || cur_gen == h->native_gen)) {
+        return true;
+    }
+    uint64_t total = (uint64_t)h->width * h->height * 4;
+    if (!texel_queue() || !texel_staging_ensure(total)) {
+        return false;
+    }
+    uint32_t gen;
+    uint8_t *dst = dkMemBlockGetCpuAddr(g_texel_mb);
+    bool picture = o2n_vdec_native_read_rgba(h->native_pool, h->native_slot, h->native_pool_gen,
+                                            &gen, dst, h->width, h->height, h->native_bgr);
+    if (!force && !picture) {
+        return true; /* the slot was released before the read; keep the last upload */
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    DkImageView view;
+    dkImageViewDefaults(&view, &h->img);
+    DkImageRect rect = {.width = h->width, .height = h->height, .depth = 1};
+    DkCopyBuf buf = {dkMemBlockGetGpuAddr(g_texel_mb), 0, 0};
+    NvnGuard g;
+    if (GUARD_TRY(&g)) {
+        guard_log("uploading a native image");
+        g_texel_q_bad = true;
+        return false;
+    }
+    bool copied = texel_copy(slot, false, &view, &rect, &buf);
+    GUARD_END(&g);
+    if (!copied) {
+        return false;
+    }
+    h->native_gen = picture ? gen : 0;
+    g_native_tex_ver++;
+    static bool noted;
+    if (picture && !noted) {
+        noted = true;
+        O2N_INFO("NVN: first native image uploaded to texture %u: pool %u slot %u, %ux%u",
+                 slot, h->native_pool, h->native_slot, h->width, h->height);
+    }
+    return true;
+}
+
+static void native_tex_sweep(void)
+{
+    for (uint32_t i = 0; i < g_native_tex_n; i++) {
+        uint32_t slot = g_native_tex[i];
+        native_tex_upload(slot, nvn_tex_host(slot), false);
+    }
+}
+
+static uint32_t tex_init_native(NvnCall *c)
+{
+    const NvnTex *t = c->p[0];
+    if (!t || t->width <= 0 || t->height <= 0) {
+        return k_fail;
+    }
+    if (g_native_tex_n == O2N_ARRAY_SIZE(g_native_tex)) {
+        ONCE("NVN: native texture table full");
+        return k_fail;
+    }
+    if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
+        return k_fail;
+    }
+    if ((uint64_t)t->width * t->height * 4 > TEXEL_STAGING_MAX) {
+        ONCE("NVN: native texture %dx%d exceeds texel staging capacity", t->width, t->height);
+        return k_fail;
+    }
+    DkImageLayout layout;
+    if (!o2n_nvn_layout(t, &layout)) {
+        return k_fail;
+    }
+    uint64_t size = (dkImageLayoutGetSize(&layout) + DK_MEMBLOCK_ALIGNMENT - 1) &
+                    ~(uint64_t)(DK_MEMBLOCK_ALIGNMENT - 1);
+    if (!size || size > UINT32_MAX) {
+        return k_fail;
+    }
+    uint32_t slot = tex_alloc();
+    if (!slot) {
+        return k_fail;
+    }
+    NvnTexHost *h = nvn_tex_host(slot);
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)size);
+    /* Leave the CPU access bits clear, as for swapchain images. */
+    mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    DkMemBlock mb = memblock_create(&mm);
+    if (!mb) {
+        tex_free(slot);
+        return k_fail;
+    }
+    NvnGuard g;
+    if (GUARD_TRY(&g)) {
+        guard_log("initializing a native image texture");
+        dkMemBlockDestroy(mb);
+        tex_free(slot);
+        return k_fail;
+    }
+    dkImageInitialize(&h->img, &layout, mb, 0);
+    GUARD_END(&g);
+    h->native_mb = mb;
+    h->native_pool = (uint32_t)c->a[3];
+    h->native_slot = (uint32_t)c->a[4];
+    h->native_pool_gen = (uint32_t)c->a[2];
+    h->native_bgr = c->a[5] != 0;
+    h->format = t->format;
+    h->width = (uint32_t)t->width;
+    h->height = (uint32_t)t->height;
+    h->target = NVN_TARGET_2D;
+    h->levels = h->layers = h->samples = 1;
+    h->gpu = dkMemBlockGetGpuAddr(mb);
+    h->bytes = h->ibytes = size;
+    h->ok = 1;
+    g_native_tex[g_native_tex_n++] = slot;
+    if (!native_tex_upload(slot, h, true)) {
+        tex_free(slot);
+        return k_fail;
+    }
+    g_nvn.textures++;
+    c->a[0] = slot;
+    c->a[1] = size;
+    c->a[2] = h->gpu;
+    return 0;
 }
 
 /* --- the stall probe --------------------------------------------------------- */
@@ -27491,25 +27710,8 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
              read ? "read" : "write", slot, h->format, (unsigned long)total);
         return k_fail;
     }
-    if (total > g_texel_size) {
-        if (g_texel_mb) {
-            dkMemBlockDestroy(g_texel_mb);
-            g_texel_mb = NULL;
-            g_texel_size = 0;
-        }
-        uint64_t size = (total + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
-        DkMemBlockMaker mm;
-        dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)size);
-        /* Uncached on both sides: no L2 line of the block can go stale. */
-        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
-        g_texel_mb = memblock_create(&mm);
-        if (!g_texel_mb) {
-            ONCE("NVN: texel staging block of %lu MiB failed", (unsigned long)(size >> 20));
-            return k_fail;
-        }
-        g_texel_size = size;
-        O2N_INFO("NVN: texel staging block: %lu MiB (first texel %s on a block-linear texture)",
-                 (unsigned long)(size >> 20), read ? "read" : "write");
+    if (!texel_staging_ensure(total)) {
+        return k_fail;
     }
     uint8_t *stg = dkMemBlockGetCpuAddr(g_texel_mb);
     if (!read) {
@@ -27520,15 +27722,7 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
     DkImageRect r = rect(rg);
     r.z += view_slice(&t);
     if (read && texel_queue()) {
-        dkCmdBufClear(g_texel_cb); /* back to the start of its memory */
-        dkCmdBufCopyImageToBuffer(g_texel_cb, &v, &r, &b, 0);
-        dkQueueSubmitCommands(g_texel_q, dkCmdBufFinishList(g_texel_cb));
-        dkQueueWaitIdle(g_texel_q);
-        if (dkQueueIsInErrorState(g_texel_q)) {
-            g_texel_q_bad = true;
-            O2N_ERR("NVN: the texel read queue failed (a GPU fault) copying texture %u: this "
-                    "read fails, later ones go on the first game queue",
-                    slot);
+        if (!texel_copy(slot, true, &v, &r, &b)) {
             return k_fail;
         }
         memcpy(dst, stg, total);
@@ -27754,6 +27948,9 @@ static uint32_t service_call(NvnCall *c)
     }
     case NC_TEX_INIT:
         r = tex_init(c);
+        break;
+    case NC_TEX_INIT_NATIVE:
+        r = tex_init_native(c);
         break;
     case NC_SYNC_FINI:
         /* nvn.c nvnSyncFinalize, queued after the work that names it */

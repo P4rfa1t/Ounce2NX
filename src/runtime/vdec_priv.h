@@ -19,6 +19,7 @@
 #include "o2n/spin.h"
 #include "o2n/vdec.h"
 #include "o2n/vdec_core.h"
+#include "o2n/vdec_native.h"
 
 #define VD_MAX_DEC 8
 #define VD_MAX_POOL 64
@@ -62,6 +63,8 @@ typedef struct {
     uint16_t w, h;
     uint32_t fmt, count;
     void *type; /* the client's pool type */
+    uint32_t native_gen; /* atomic, nonzero for a live pool lifetime */
+    uint32_t slot_gen[O2N_VD_POOL_MAX_SLOTS]; /* atomic, zero before the first fill */
 } VdPool;
 
 /* In the client's decoder type. */
@@ -105,6 +108,12 @@ typedef struct {
     uint32_t props_early;
 } VdDec;
 
+enum {
+    VD_WORKER_DEFERRED = 1,
+    VD_WORKER_REQUESTED,
+    VD_WORKER_TRIED,
+};
+
 typedef struct {
     O2nVdecSdk sdk;
     O2nSpin lk;
@@ -113,8 +122,11 @@ typedef struct {
     VdFrame frm[VD_MAX_FRAMES];
     void *spt[VD_MAX_SPT]; /* armed sync point events */
     uint32_t work;         /* worker wake counter (address-waited) */
+    bool trim_frames;      /* last reader requests worker-side cleanup, under lk */
     uint32_t nseq;         /* notifier wake counter (address-waited) */
+    uint32_t native_seq;   /* shared by all image pools, under lk */
     bool worker_up;
+    uint32_t worker_want; /* atomic, zero until armed */
     /* Pictures the game read out (ReadDecoderOutputImage*, game threads,
        atomic): all reads, and those with no picture to read (black). The
        first read with a picture logs what the game's memory holds after it
@@ -122,6 +134,24 @@ typedef struct {
     uint32_t reads, reads_black;
     bool read_noted;
 } VdState;
+
+/* g_vd.lk held. The busy packet is the slot immediately before qhead,
+   including after Flush; queued packets occupy the following ring slots. */
+static inline bool vd_input_in_use(const O2nVdCore *c, uint32_t slot)
+{
+    if (slot >= O2N_VD_HOLD) {
+        return true;
+    }
+    if (c->busy && slot == (c->qhead + O2N_VD_HOLD - 1) % O2N_VD_HOLD) {
+        return true;
+    }
+    for (uint32_t i = 0; i < c->qcount; i++) {
+        if (slot == (c->qhead + i) % O2N_VD_HOLD) {
+            return true;
+        }
+    }
+    return false;
+}
 
 extern VdState g_vd;
 
@@ -132,5 +162,3 @@ extern VdState g_vd;
 bool vd_apply(VdDec *d, const O2nVdFilled *f, const O2nVdDropped *drop, int ev, bool sdk);
 void vd_wake_worker(void);
 void vd_wake_notifier(void);
-/* vdec_vpx.c, launcher thread at boot. */
-bool vd_worker_start(void);
