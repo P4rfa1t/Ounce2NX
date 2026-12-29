@@ -5616,6 +5616,8 @@ static void tex_free(uint32_t slot)
 {
     NvnTexHost *h = nvn_tex_host(slot);
     if (h) {
+        free(h->block_view);
+        h->block_view = NULL;
         h->fini = 0;
         h->ok = 0;
         __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
@@ -6256,6 +6258,12 @@ static uint32_t g_vp_pairs[VP_PAIRS][4], g_vp_npairs;
 static void target_size(const RecTarget *t, uint32_t *w, uint32_t *h)
 {
     const NvnTexHost *th = nvn_tex_host(t->tex);
+    O2nBcBlockView blocks = bc_block_view(th, &t->view);
+    if (blocks.bytes) {
+        *w = blocks.width;
+        *h = blocks.height;
+        return;
+    }
     uint32_t lv = (t->view.set & NVN_VIEW_LEVELS) ? t->view.base_level : 0;
     *w = th && lv < 16 ? (th->width >> lv ? th->width >> lv : 1) : 0;
     *h = th && lv < 16 ? (th->height >> lv ? th->height >> lv : 1) : 0;
@@ -8056,6 +8064,27 @@ static uint32_t queue_fini(uint32_t slot)
 
 static void dd_kept(uint32_t slot, const NvnTexHost *h);
 
+extern bool o2n_dk_bc_block_view(DkImage *dst, const DkImage *src, unsigned levels,
+                                 unsigned width, unsigned height);
+
+static bool bc_region_fits(const RecTarget *target, const NvnCopyRegion *region)
+{
+    const NvnTexHost *h = nvn_tex_host(target->tex);
+    O2nBcBlockView blocks = bc_block_view(h, &target->view);
+    if (!blocks.bytes) {
+        return true;
+    }
+    bool fits = region->x >= 0 && region->y >= 0 && !region->z && region->depth == 1 &&
+                region->width > 0 && region->height > 0 &&
+                (uint64_t)region->x + region->width <= blocks.width &&
+                (uint64_t)region->y + region->height <= blocks.height;
+    if (!fits) {
+        ONCE("NVN: copy or clear region outside a %ux%u BC integer block view",
+             blocks.width, blocks.height);
+    }
+    return fits;
+}
+
 /* Whether view (of texture slot h) stays inside its image as a render
    target, clear or copy. deko3d's release build checks nothing of the
    view (dk_image.cpp ImageInfo::fromImageView, debug-only checks): a
@@ -8064,11 +8093,11 @@ static void dd_kept(uint32_t slot, const NvnTexHost *h);
    its end. The GPU then writes past the image, into other textures or
    unmapped space, where it faults. A layer count past the last layer is
    cut in target_view. */
-static bool view_fits(uint32_t slot, const NvnTexHost *h, const NvnView *view)
+static bool view_fits(uint32_t slot, const NvnTexHost *h, const NvnView *view, bool bc_alias)
 {
     char why[96];
     why[0] = 0;
-    if (view->set & NVN_VIEW_FORMAT) {
+    if ((view->set & NVN_VIEW_FORMAT) && !bc_alias) {
         const O2nNvnFormat *tf = o2n_nvn_format(h->format), *vf = o2n_nvn_format(view->format);
         uint32_t bw = 1, bh = 1, vbw = 1, vbh = 1;
         uint32_t b = tf && tf->image ? o2n_dk_format_block(tf->image, &bw, &bh) : 0;
@@ -8135,11 +8164,24 @@ static bool target_view(const RecTarget *t, DkImageView *v)
                  "commands (on the console a command holds the texture's address)",
                  t->tex, h->width, h->height, h->format);
     }
-    if (t->view.set && !view_fits(t->tex, h, &t->view)) {
+    O2nBcBlockView blocks = bc_block_view(h, &t->view);
+    if (t->view.set && !view_fits(t->tex, h, &t->view, blocks.bytes != 0)) {
         return false;
     }
     if (!o2n_nvn_view(t->tex, t->view.set ? &t->view : NULL, v)) {
         return false;
+    }
+    if (blocks.bytes) {
+        if (!h->block_view) {
+            h->block_view = malloc(sizeof(*h->block_view));
+        }
+        if (!h->block_view || !o2n_dk_bc_block_view(h->block_view, &h->img, h->levels,
+                                                    h->width, h->height)) {
+            ONCE("NVN: BC integer block view could not alias the tiled image");
+            return false;
+        }
+        v->pImage = h->block_view;
+        v->mipLevelCount = 1;
     }
     /* A 3D texture as a target or copy side is the whole volume, as 3D: for
        a 3D image deko3d's release build moves a target view's start by
@@ -11555,6 +11597,12 @@ static DkImageRect rect(const NvnCopyRegion *r)
 static void copy_extent(const RecTarget *t, uint32_t *w, uint32_t *h)
 {
     const NvnTexHost *x = nvn_tex_host(t->tex);
+    O2nBcBlockView blocks = bc_block_view(x, &t->view);
+    if (blocks.bytes) {
+        *w = blocks.width;
+        *h = blocks.height;
+        return;
+    }
     if (x && (t->view.set & NVN_VIEW_FORMAT)) {
         uint32_t vbw, vbh, tbw, tbh;
         o2n_nvn_block_size(t->view.format, &vbw, &vbh);
@@ -15090,7 +15138,7 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
         t.view.nlayers = (uint16_t)(r->r.depth > 0 ? r->r.depth : 1);
     }
     DkImageView v;
-    if (!target_view(&t, &v)) {
+    if (!bc_region_fits(&t, &r->r) || !target_view(&t, &v)) {
         ONCE("NVN: ClearTexture: no view of the texture; skipped");
         return;
     }
@@ -18091,7 +18139,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
             break;
         }
-        if (!target_view(&r->dst, &v)) {
+        if (!bc_region_fits(&r->dst, &r->r) || !target_view(&r->dst, &v)) {
             ONCE("NVN: a buffer-to-texture copy into a texture without an image; skipped");
             break;
         }
@@ -18128,7 +18176,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             break;
         }
         DkImageView v;
-        if (!target_view(&r->src, &v)) {
+        if (!bc_region_fits(&r->src, &r->r) || !target_view(&r->src, &v)) {
             ONCE("NVN: a texture-to-buffer copy from a texture without an image; skipped");
             break;
         }
@@ -18151,7 +18199,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecCopyT2T *r = pl;
         fp_note(q, true);
         DkImageView sv, dv;
-        if (!target_view(&r->src, &sv) || !target_view(&r->dst, &dv)) {
+        if (!bc_region_fits(&r->src, &r->sr) || !bc_region_fits(&r->dst, &r->dr) ||
+            !target_view(&r->src, &sv) || !target_view(&r->dst, &dv)) {
             ONCE("NVN: a texture copy with a texture that has no image; skipped");
             break;
         }
@@ -27475,7 +27524,7 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
     }
     DkImageView v;
     if (!h || !h->ok || !q || !rg || !(read ? dst : src) || rg->width <= 0 || rg->height <= 0 ||
-        rg->depth <= 0 || !target_view(&t, &v)) {
+        rg->depth <= 0 || !bc_region_fits(&t, rg) || !target_view(&t, &v)) {
         ONCE("NVN: texel %s on texture %u: no image, no queue or an empty region; skipped",
              read ? "read" : "write", slot);
         return k_fail;

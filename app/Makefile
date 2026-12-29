@@ -237,6 +237,17 @@ o2n_dk_zcull.o: o2n_dk_zcull.cpp
 OFILES      += o2n_dk_zcull.o
 $(OUTPUT).elf: o2n_dk_zcull.o
 -include o2n_dk_zcull.d
+# deko3d's texture image control block (maxwell/tic_generate.cpp, the
+# library's tic_generate.o) with cubemap face offsets from o2n-deko3d-tic.patch.
+o2n_dk_tic.cpp: $(DK_DIR)/source/maxwell/tic_generate.cpp $(DK_DIR)/o2n-deko3d-tic.patch
+	@echo o2n-deko3d-tic.patch
+	@patch -s --fuzz=0 --no-backup-if-mismatch -r - -o $@ $< $(DK_DIR)/o2n-deko3d-tic.patch
+o2n_dk_tic.o: o2n_dk_tic.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -I$(DK_DIR)/source/maxwell -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_tic.o
+$(OUTPUT).elf: o2n_dk_tic.o
+-include o2n_dk_tic.d
 # deko3d's 2D engine blit with an image's true width (o2n_dk_blit.cpp, our
 # wrapper of the library's dk::detail::Blit2DEngine).
 o2n_dk_blit.o: $(DK_DIR)/o2n_dk_blit.cpp

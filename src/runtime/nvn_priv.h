@@ -23,6 +23,7 @@
 #include "o2n/gsfold.h"
 #include "o2n/held.h"
 #include "o2n/nvn_abi.h"
+#include "o2n/nvn_fmt.h"
 #include "o2n/nvn_cmd.h" /* IWYU pragma: export */
 #include "o2n/pgate.h"
 #include "o2n/rangewin.h"
@@ -676,6 +677,7 @@ typedef struct {
        (o2n/texkeep.h, nvn_dk.c NC_TEX_FINI). */
     uint8_t fini;
     DkImage img;
+    DkImage *block_view; /* service-owned BC4/BC5 integer alias, allocated on first use */
     uint64_t gpu, bytes; /* the storage's GPU address and size (GPU fault reports) */
     uint64_t ibytes;     /* img's size: bytes less the levels left out (cut) */
     int64_t poff;        /* the storage's offset in its pool */
@@ -699,6 +701,54 @@ typedef struct {
     uint32_t alone_gen;
 } NvnTexHost;
 #define NVN_WQ_SEVERAL 0xFFu
+
+typedef struct {
+    uint32_t width, height, bytes;
+} O2nBcBlockView;
+
+/* A block-linear integer chain shifts the base block count. BC shifts
+   texels before rounding to blocks. Require identical footprints through
+   the requested level, including the repeated one-block tail. */
+static inline uint32_t o2n_nvn_bc_extent(uint32_t size, uint32_t level)
+{
+    uint32_t blocks = (size - 1) / 4 + 1;
+    while (level--) {
+        size = size > 1 ? size >> 1 : 1;
+        blocks = blocks > 1 ? blocks >> 1 : 1;
+        if (blocks != (size - 1) / 4 + 1) {
+            return 0;
+        }
+    }
+    return blocks;
+}
+
+static inline O2nBcBlockView bc_block_view(const NvnTexHost *h, const NvnView *view)
+{
+    uint32_t level = (view->set & NVN_VIEW_LEVELS) ? view->base_level : 0;
+    if (!h || !(view->set & NVN_VIEW_FORMAT) || h->target != NVN_TARGET_2D || h->cut ||
+        h->layers != 1 || h->samples != 1 || level >= h->levels || level >= 32 ||
+        !h->width || !h->height ||
+        ((view->set & NVN_VIEW_TARGET) && view->target != NVN_TARGET_2D) ||
+        ((view->set & NVN_VIEW_LAYERS) && (view->min_layer || view->nlayers > 1)) ||
+        !((h->format == 0x49 && view->format == 0x2c) || /* BC4_UNORM -> RGBA16_UINT */
+          (h->format == 0x4b && view->format == 0x2f))) { /* BC5_UNORM -> RGBA32_UINT */
+        return (O2nBcBlockView){0};
+    }
+    const O2nNvnFormat *src = o2n_nvn_format(h->format), *dst = o2n_nvn_format(view->format);
+    if (!src || !dst || !src->image || !dst->image) {
+        return (O2nBcBlockView){0};
+    }
+    uint32_t bw, bh, vw, vh;
+    uint32_t bytes = o2n_dk_format_block(src->image, &bw, &bh);
+    uint32_t pixel = o2n_dk_format_block(dst->image, &vw, &vh);
+    if (bytes != (h->format == 0x49 ? 8u : 16u) || bytes != pixel ||
+        bw != 4 || bh != 4 || vw != 1 || vh != 1) {
+        return (O2nBcBlockView){0};
+    }
+    uint32_t width = o2n_nvn_bc_extent(h->width, level);
+    uint32_t height = o2n_nvn_bc_extent(h->height, level);
+    return (O2nBcBlockView){width, height, width && height ? bytes : 0};
+}
 
 /* Marks a pool as mixed (above), until the game makes another pool in its
    slot. Any thread. */
