@@ -185,16 +185,12 @@ static uint8_t *read_file(const char *path, size_t *len, size_t limit)
     return buf;
 }
 
-/* The whole file into buf, which has room for cap bytes. */
-static bool read_into(const char *path, uint8_t *buf, size_t cap, size_t *len)
+static bool read_at(void *ctx, uint64_t offset, void *dst, size_t size)
 {
-    FILE *f = open_file(path, len);
-    if (!f) {
-        return false;
-    }
-    const bool ok = *len <= cap && fread(buf, 1, *len, f) == *len;
-    fclose(f);
-    return ok;
+    FILE *f = ctx;
+    off_t pos = (off_t)offset;
+    return pos >= 0 && (uint64_t)pos == offset && fseeko(f, pos, SEEK_SET) == 0 &&
+           fread(dst, 1, size, f) == size;
 }
 
 static void cleanup(void)
@@ -1727,8 +1723,8 @@ static void load_player_patches(const char *game, const O2nGameInfo *gi)
     }
 }
 
-/* Writes them, after everything of ours: into the modules, and into an area
-   behind the profile's cave in t, the patch area that reaches all of main. */
+/* Writes them after the runtime's patches, into the modules and the free
+   space in the first patch area. */
 static void place_player_patches(O2nRewriteTarget *t)
 {
     O2nPatchFile *pf = g_b.player;
@@ -2297,7 +2293,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
 
     /* 3. Module headers and layout. */
-    size_t most = 0; /* the largest module's file */
     for (uint32_t k = 0; k < g_b.dump.module_count; k++) {
         size_t len;
         snprintf(path, sizeof(path), "%s/%s", g_b.dump.exefs, g_b.dump.modules[k]);
@@ -2313,7 +2308,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             FAIL("%s: %s", g_b.dump.modules[k], perr);
         }
         o2n_layout_add(&g_b.lay, g_b.dump.modules[k], &h);
-        most = len > most ? len : most;
     }
     const O2nModuleLayout *last = &g_b.lay.mod[g_b.lay.count - 1];
     uint64_t modules_end = last->offset + last->size;
@@ -2325,9 +2319,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     log_memory("before load");
     o2n_logfile_pump();
 
-    /* 4. Load into the arena source, with room behind it to read each
-       module's file: a very large one does not fit the runtime's own heap. */
-    g_b.extra = O2N_ALIGN_UP(modules_end + most, O2N_HEAP_ALIGN);
+    /* 4. Stream segments directly into the arena source. */
+    g_b.extra = O2N_ALIGN_UP(modules_end, O2N_HEAP_ALIGN);
     rc = o2n_heap_set_extra(g_b.extra, &g_b.src);
     if (R_FAILED(rc)) {
         FAIL("heap for 0x%lx bytes of modules: 0x%x", (unsigned long)g_b.extra, rc);
@@ -2347,13 +2340,24 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         size_t len;
         u64 t0 = armGetSystemTick();
         snprintf(path, sizeof(path), "%s/%s", g_b.dump.exefs, ml->name);
-        uint8_t *file = (uint8_t *)(uintptr_t)(g_b.src + modules_end);
-        if (!read_into(path, file, most, &len)) {
-            FAIL("cannot read %s", path);
+        FILE *f = open_file(path, &len);
+        if (!f) {
+            FAIL("cannot open or stat %s", path);
+        }
+        uint8_t *scratch = malloc(O2N_NSO_INPUT_SIZE);
+        if (!scratch) {
+            fclose(f);
+            FAIL("out of memory allocating NSO input buffer for %s", path);
         }
         char perr[128];
-        int lrc = o2n_nso_load(&ml->hdr, file, len, (uint8_t *)(uintptr_t)(g_b.src + ml->offset),
-                               ml->size, perr, sizeof(perr));
+        int lrc = o2n_nso_load(&ml->hdr, read_at, f, len,
+                               (uint8_t *)(uintptr_t)(g_b.src + ml->offset), ml->size, scratch,
+                               O2N_NSO_INPUT_SIZE, perr, sizeof(perr));
+        free(scratch);
+        fclose(f);
+        if (lrc == -2) {
+            FAIL("SD I/O error reading NSO segments from %s", path);
+        }
         if (lrc != 0) {
             FAIL("%s: %s", ml->name, perr);
         }
@@ -2407,7 +2411,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     g_b.stack_size = O2N_ALIGN_UP(np->main_stack_size ? np->main_stack_size : 0x100000, 0x1000);
     g_b.stack_src = g_b.src + g_b.lay.total_size;
     uint64_t need = O2N_ALIGN_UP(g_b.lay.total_size + g_b.stack_size, O2N_HEAP_ALIGN);
-    if (need != g_b.extra) { /* the room for the files goes back here */
+    if (need != g_b.extra) {
         rc = o2n_heap_set_extra(need, NULL);
         if (R_FAILED(rc)) {
             FAIL("heap for patch area and stack (0x%lx bytes): 0x%x", (unsigned long)need, rc);
@@ -2702,31 +2706,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
         o2n_hook_catalog_reset();
         u64 patch_start = armGetSystemTick();
-        /* The profile's code cave: fresh zero words at the end of what the
-           patch area holds so far, 16-byte aligned. */
-        uint32_t *cave = NULL;
-        uint64_t cave_addr = 0;
-        if (wrc == 0 && cave_bytes) {
-            t.patch_used = O2N_ALIGN_UP(t.patch_used, 4);
-            if (t.patch_used + cave_bytes / 4 > t.patch_cap) {
-                o2n_snprintf(rerr, sizeof(rerr), "no room in the patch area for the cave (0x%x "
-                             "bytes)", cave_bytes);
-                wrc = -1;
-            } else {
-                cave = t.patch + t.patch_used;
-                cave_addr = t.patch_addr + t.patch_used * 4;
-                g_b.cave = cave_addr;
-                g_b.cave_size = cave_bytes;
-                memset(cave, 0, cave_bytes);
-                O2N_INFO("patch cave: 0x%x bytes at patch+0x%lx", cave_bytes,
-                         (unsigned long)(t.patch_used * 4));
-                if (gi->code.count) {
-                    O2N_INFO("patch cave: %u word(s) from code lines, %u branch(es)",
-                             gi->code.count, gi->code.branch_count);
-                }
-                t.patch_used += cave_bytes / 4;
-            }
-        }
         /* The log reaches the card at each step from here to the game's
            entry, so a hang in boot shows where it stopped. */
         u64 flush_start = armGetSystemTick();
@@ -2782,6 +2761,30 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             } else {
                 O2N_INFO("scene size: fixed (dynamic resolution needs dynamic = on, an fps "
                          "limit and a floor below the render size)");
+            }
+        }
+        /* The profile's code cave: fresh zero words at the end of what the
+           patch area holds so far, 16-byte aligned. */
+        uint32_t *cave = NULL;
+        uint64_t cave_addr = 0;
+        if (wrc == 0 && cave_bytes) {
+            O2nRewriteTarget *area = o2n_layout_cave(&g_b.lay, &t, cave_bytes, &gi->code,
+                                                      use, nuse, rerr, sizeof(rerr));
+            if (!area) {
+                wrc = -1;
+            } else {
+                cave = area->patch + area->patch_used;
+                cave_addr = area->patch_addr + area->patch_used * 4;
+                g_b.cave = cave_addr;
+                g_b.cave_size = cave_bytes;
+                memset(cave, 0, cave_bytes);
+                O2N_INFO("patch cave: 0x%x bytes at patch+0x%lx", cave_bytes,
+                         (unsigned long)(area->patch_used * 4));
+                if (gi->code.count) {
+                    O2N_INFO("patch cave: %u word(s) from code lines, %u branch(es)",
+                             gi->code.count, gi->code.branch_count);
+                }
+                area->patch_used += cave_bytes / 4;
             }
         }
         /* Branch words, now that every module and the cave have addresses. */

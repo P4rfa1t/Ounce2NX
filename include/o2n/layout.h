@@ -24,6 +24,8 @@
 
 #include "o2n/dump.h"
 #include "o2n/nso.h"
+#include "o2n/patch.h"
+#include "o2n/rewrite.h"
 
 /* How far a B or BL reaches, forward or back. */
 #define O2N_BRANCH_REACH (128ull << 20)
@@ -46,8 +48,7 @@ typedef struct {
 typedef struct {
     O2nModuleLayout mod[O2N_MAX_MODULES];
     uint32_t count;
-    /* In address order. The first one reaches all of main's code unless that
-       is longer than a branch reaches: the profile's code cave goes there. */
+    /* In address order, matching the rewrite target chain. */
     O2nPatchArea area[O2N_PATCH_AREAS_MAX];
     uint32_t area_count;
     uint64_t modules_end; /* the end of the last module */
@@ -65,6 +66,12 @@ void o2n_layout_add(O2nArenaLayout *l, const char *name, const O2nNsoHeader *hdr
  * and slack. The modules' offsets change when an area stands before them:
  * o2n_layout_move moves what is loaded already. */
 void o2n_layout_finish(O2nArenaLayout *l, uint64_t more_words);
+
+/* Choose one aligned cave that can encode every active branch across its
+ * boundary. On success the selected target's cursor points to the cave. */
+O2nRewriteTarget *o2n_layout_cave(const O2nArenaLayout *l, O2nRewriteTarget *targets,
+                                  uint32_t bytes, const O2nCode *code, const O2nPatch *patches,
+                                  uint32_t count, char *err, size_t errsz);
 
 /* Moves the modules, loaded at base back to back, to their final offsets,
  * and clears the patch areas. base has room for total_size bytes. */

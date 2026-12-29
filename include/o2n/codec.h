@@ -2,12 +2,21 @@
 
 /* Decompression and hashing used by the NSO loader. */
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 /* Decodes one raw LZ4 block. Returns the number of bytes written, or -1 if
  * the input is malformed or would overflow dst. */
 long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstcap);
+
+/* Read exactly size bytes at offset, or return false. */
+typedef bool (*O2nReadAt)(void *ctx, uint64_t offset, void *dst, size_t size);
+
+/* Decode one raw LZ4 block using caller-provided input scratch. Returns the
+ * bytes written, -1 for malformed data, or -2 when a read fails. */
+long o2n_lz4_stream(O2nReadAt read, void *ctx, uint64_t offset, size_t size,
+                   uint8_t *scratch, size_t scratch_size, uint8_t *dst, size_t dstcap);
 
 /* Encodes n (<= O2N_LZ4_MAX_IN) bytes as one raw LZ4 block of at most cap
    bytes; tab is scratch of 1 << O2N_LZ4_HASH_LOG entries. Returns the size,
