@@ -173,7 +173,7 @@ class ShaderSwapTests(TemporaryTreeTests):
         swap_file = patches / "shadow.ini"
         sdftp = o2n_engine.script("sdftp", "sdftp.py")
         limit = sdftp.SHADER_SWAP_MAX
-        self.assertEqual(limit, 400)
+        self.assertEqual(limit, 512)
         swaps = [f"shader_swap = {i:016x} {i + limit:016x}" for i in range(1, limit + 2)]
 
         swap_file.write_text("\n".join(swaps[:limit]) + "\n", encoding="utf-8")

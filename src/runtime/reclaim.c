@@ -60,7 +60,22 @@ static bool tight_kept(uint64_t left)
 #define PACK_FALL_SAMPLE_MS 50u
 #define PACK_FALL_SAMPLES 40u
 #define PACK_PHYS_GAP_NS 10000000ull
-#define PACK_PHYS_SLICE_NS 24000000ull
+static uint64_t physical_slice_ns(uint64_t left, bool urgent, bool falling, bool failed)
+{
+    return left >= (224ull << 20) && !urgent && !falling && !failed ? 16000000ull : 0;
+}
+
+static uint32_t packing_floor(uint32_t mode, const O2nPackPolicy *policy)
+{
+    return o2n_pack_calm_cold(mode, policy, 0);
+}
+
+/* Each piece is a separate lock acquisition and demand handoff. */
+static uint32_t shared_write_bytes(uint32_t kib)
+{
+    return (kib && kib < 128 ? kib : 128u) << 10;
+}
+
 #define PACK_PREDICT_GAP_NS 50000000ull
 #define PACK_PREDICT_HOLD_MS 250u
 
@@ -323,13 +338,6 @@ static unsigned sparse_list(const uint64_t *bits, const uint64_t *out, uint32_t 
         }
     }
     return n;
-}
-
-/* Early texture spills may use only the ordinary part of the log.
-   Existing low-memory and failed-map rules still apply beyond it. */
-static bool sparse_raw_room(const O2nZramCard *card)
-{
-    return card && card->log.taken + card->raw_pending < card->capacity * 3 / 4;
 }
 
 #define RECLAIM_SCAN_PRIORITY 0x3B
@@ -1662,11 +1670,11 @@ static int kept_batch(uint32_t *next, int64_t want, int64_t *got, u64 t0, uint64
                     uint64_t a = e.addr + off;
                     uint64_t slabs = z->slabs;
                     if (z->card) {
-                        o2n_card_raw_mode(z->card, free_bytes(), g_pass_failed, g_pass_failed);
+                        o2n_card_raw_mode(z->card, free_bytes(), g_pass_failed);
                     }
                     O2nReclaimResult saved = o2n_zram_save_kept(z, &g_o2n_gb, k, a, now, &k_ops);
                     if (z->card) {
-                        z->card->raw_pressure = z->card->raw_emergency = false;
+                        z->card->raw_emergency = false;
                     }
                     uint64_t released = saved == O2N_RECLAIM_DONE ? OWN_CHUNK : 0;
                     if (released && o2n_zram_out(z, a)) {
@@ -1791,6 +1799,7 @@ static struct {
     uint16_t stamp;
 } g_cold[COLD_MAX];
 static unsigned g_head, g_count, g_old, g_seen, g_cold_limit;
+static O2nRawSpill g_raw_spill = {.window_left = O2N_RAW_PASS_CHUNKS};
 static int64_t g_net;
 /* Physical and zero batches are serialized by g_busy. The supervisor
    owns the tick plan, including the independent writer and lazy slice. */
@@ -1799,6 +1808,7 @@ static O2nReclaimPlan g_tick_plan, g_last_plan;
 static bool g_pack_deferred;
 static bool card_raw_ready(void);
 static void card_flush_raw(void);
+static bool cold_raw_pressure(uint64_t left, bool urgent);
 
 static O2nReclaimPlan schedule(O2nReclaimSched *sched, uint64_t left, bool fall,
                                bool urgent, bool oom, unsigned ready)
@@ -1895,52 +1905,64 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
             heat->samples[O2N_HEAT_PINNED]++;
             continue;
         }
-        /* A fully unmapped, drained pool supplies the coldness evidence.
-           Keep refault protection, pins, RO hash checks and the
-           existing asynchronous raw slot limits even on its first sample. */
-        o2n_card_raw_mode(z->card, left, urgent || (priority && sparse_raw_room(z->card)),
-                          g_pass_failed);
+        o2n_card_raw_mode(z->card, left, urgent);
+        bool sample_raw = cold_raw_pressure(left, urgent) && o2n_card_raw_room(z->card);
         O2nHotDecision guard = own_guard(a, left);
         bool urgent_victim = urgent || guard == O2N_HOT_BYPASS;
-        /* Check at the matched restore deadline only for a hot emergency
-           victim. Eligibility still owns pin, audit and cooldown flags. */
+        bool pressure = urgent_victim || left < g_urgent_below || g_batch_plan.tier >= O2N_SCHED_URGENT;
+        uint32_t floor = o2n_zram_age_floor(g_steady_cold, left, pressure);
+        bool bypass = o2n_zram_age_bypass(left, pressure);
+        /* Only the existing emergency compression path may consume the
+           restore cooldown at its matched deadline. */
         uint32_t idx = (uint32_t)((a - z->base) >> O2N_GB_SHIFT);
-        uint16_t eligible_at = guard == O2N_HOT_BYPASS ? z->pages[idx].tag : now;
-        if (guard == O2N_HOT_HOLD || !o2n_zram_eligible(z, a, eligible_at) || zero_cooling(a, now) ||
-            !o2n_zram_mature_mode(z, a, now, urgent_victim || priority ||
+        if ((floor && o2n_zram_recent_restore(z, idx, now, left)) ||
+            guard == O2N_HOT_HOLD ||
+            !(guard == O2N_HOT_BYPASS ? o2n_zram_eligible(z, a, z->pages[idx].tag) :
+                                       o2n_zram_sample_eligible(z, a, now, sample_raw)) || zero_cooling(a, now) ||
+            !o2n_zram_mature_mode(z, a, now, bypass || priority ||
                 (g_pack_burst && !g_age_pressure && !(g_heat_safe && heat->protect)), g_age_pressure)) {
             heat->samples[O2N_HEAT_HOT]++;
             continue;
         }
         unsigned density = z->hot_backoff ? o2n_heat_density(heat, idx, now) : 0;
-        if (density >= 6 && !urgent_victim && !priority) {
+        if (density >= 6 && !bypass && !priority) {
             heat->samples[O2N_HEAT_HOT]++;
             continue;
+        }
+        uint16_t age = now - stamp;
+        bool raw_cold = sample_raw && guard == O2N_HOT_ALLOW && o2n_zram_raw_cold(z, a, now);
+        bool raw_probe = raw_cold && o2n_raw_spill_aged(revisit, age) && o2n_card_raw_stage_ready(z->card) &&
+                         o2n_raw_spill_budget(&g_raw_spill, refault_ms());
+        /* Preserve an existing sample without rehashing on every pause
+           while a known incompressible chunk waits for age or write budget. */
+        bool raw_wait = sample_raw && !raw_probe && o2n_zram_rejected(z, a, now);
+        if (raw_wait) {
+            if (revisit && raw_cold) {
+                g_cold[(g_head + g_count++) % COLD_MAX] = g_cold[sample];
+            }
+            if (revisit || !raw_cold) {
+                continue;
+            }
         }
         if (!plain(a, OWN_CHUNK)) {
             continue;
         }
         uint64_t current = o2n_gb_hash((void *)(uintptr_t)a, OWN_CHUNK);
         bool same = revisit && hash == current;
-        uint16_t age = now - stamp;
         bool predictive_zero = g_phys_first && g_proactive && !density &&
                                plain_all_zero((const void *)(uintptr_t)a, OWN_CHUNK);
         O2nHeatClass state = priority || predictive_zero ? O2N_HEAT_COLD :
                              o2n_heat_class(false, false, same, density, age,
-                                            urgent_victim || !z->hot_backoff);
-        uint32_t steady = o2n_pack_tight(left) ? g_steady_cold / 2 : g_steady_cold;
-        if (g_phys_first && g_proactive && steady > 1) {
-            /* A verified transition can use already stable ordinary
-               pages sooner. Keep the two hashes, heat and refault checks. */
-            steady = 1;
-        }
-        if (!priority && !predictive_zero && !urgent_victim && !g_pack_burst && age < steady &&
+                                            bypass || !z->hot_backoff);
+        /* During auto thrash even tight and predictive scans must see
+           stable bytes. Preserve zero and emergency reclaim. */
+        if (!priority && !predictive_zero && !g_pack_burst && age < floor &&
             (state == O2N_HEAT_COLD || state == O2N_HEAT_FROZEN)) {
             state = O2N_HEAT_WARM;
         }
-        if (!priority && !predictive_zero && guard != O2N_HOT_BYPASS && state == O2N_HEAT_COLD && z->hot_backoff &&
+        if (!priority && !predictive_zero && !bypass && state == O2N_HEAT_COLD && z->hot_backoff &&
             (o2n_heat_delay(heat, g_heat_safe, density, age) ||
-             (!cold_gpu && own_backoff(heat, density, age, g_steady_cold, left, g_urgent_below,
+             (!cold_gpu && own_backoff(heat, density, age, floor, left, g_urgent_below,
                                        g_batch_plan.tier, urgent_victim || g_age_pressure || g_pack_burst)))) {
             /* Retain the original stamp on requeue so protection expires. */
             heat->protected_samples++;
@@ -1948,25 +1970,22 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
         }
         heat->samples[state]++;
         bool save = state == O2N_HEAT_COLD || state == O2N_HEAT_FROZEN;
-        bool defer = save && !o2n_reclaim_sched_take(&g_batch_plan,
-                                                     cold_gpu ? O2N_SCHED_GPU : O2N_SCHED_OWN);
-        if (state == O2N_HEAT_WARM || defer) {
-            /* Recheck the epoch, target and hash next pass. Do not count
-               a budget-limited MAP pass as an exhausted search. */
-            g_pack_deferred |= defer;
-            if (revisit && !same) {
-                heat->changed++;
-                continue; /* a writer wins; rediscover on a later scan */
+        O2nRawSpill *raw = NULL;
+        if (save && raw_probe && same) {
+            O2nLedgerQuery headroom = memory_query(false);
+            left = headroom.free_bytes;
+            if (headroom.valid && cold_raw_pressure(left, urgent)) {
+                raw = &g_raw_spill;
             }
-            unsigned i = (g_head + g_count++) % COLD_MAX;
-            g_cold[i].addr = a;
-            g_cold[i].hash = current;
-            g_cold[i].serial = serial;
-            g_cold[i].gpu_target = target;
-            g_cold[i].stamp = stamp;
-        } else if (save) {
+        }
+        bool defer = save && !raw_wait && !o2n_reclaim_sched_take(&g_batch_plan,
+                                                                cold_gpu ? O2N_SCHED_GPU : O2N_SCHED_OWN);
+        g_pack_deferred |= defer;
+        bool requeue = state == O2N_HEAT_WARM || defer || raw_wait;
+        if (save && !requeue) {
             uint64_t before = z->slabs;
-            O2nReclaimResult r = o2n_zram_save_hashed(z, &g_o2n_gb, a, now, &k_ops, current);
+            o2n_card_raw_mode(z->card, left, urgent);
+            O2nReclaimResult r = o2n_zram_save_hashed(z, &g_o2n_gb, a, now, &k_ops, current, raw);
             int64_t delta = reclaim_delta(r == O2N_RECLAIM_DONE ? OWN_CHUNK : 0, before, z->slabs);
             g_net += delta;
             if (sparse) {
@@ -1990,10 +2009,24 @@ static bool zram_batch(uint64_t want, u64 t0, uint64_t budget)
             if (r == O2N_RECLAIM_DONE && z->card && !z->card->disabled && card_raw_ready()) {
                 break; /* release the owner so the writer can take this batch */
             }
+            requeue = raw_cold && r == O2N_RECLAIM_NOT_ZERO && o2n_zram_rejected(z, a, now);
+        }
+        if (requeue && g_count < COLD_MAX) {
+            /* Recheck the epoch, target and hash next pass. */
+            if (revisit && !same) {
+                heat->changed++;
+                continue; /* a writer wins; rediscover on a later scan */
+            }
+            unsigned i = (g_head + g_count++) % COLD_MAX;
+            g_cold[i].addr = a;
+            g_cold[i].hash = current;
+            g_cold[i].serial = serial;
+            g_cold[i].gpu_target = target;
+            g_cold[i].stamp = stamp;
         }
     }
     if (z->card) {
-        z->card->raw_pressure = z->card->raw_emergency = false;
+        z->card->raw_emergency = false;
     }
     return ok;
 }
@@ -2047,6 +2080,9 @@ static bool batch(uint32_t *next, int64_t want, int64_t *got, uint64_t pause_ns,
     /* Never own physical memory during the potentially blocking pause
        acquisition. Revalidate under a nonblocking owner acquisition once
        every game thread is stopped. A concurrent restore wins this turn. */
+    if (ok && expired(deadline)) {
+        ok = false;
+    }
     if (ok && needs_physical) {
         owns_physical = o2n_gb_try_reclaim(&g_o2n_phys_owner);
         ok = owns_physical;
@@ -2402,6 +2438,7 @@ static bool pack_stage(uint64_t want, bool background, bool gentle, bool loading
     unsigned rounds = gentle ? (tight ? 4u : 2u) : background ? (tight ? 8u : 4u) : 8u;
     g_old = g_count;
     g_pack_deferred = false;
+    g_raw_spill.pass_left = O2N_RAW_PASS_CHUNKS;
     g_seen = 0;
     g_net = 0;
     for (unsigned i = 0; i < rounds && pack_pending() &&
@@ -2498,6 +2535,9 @@ static bool pack_only(uint64_t want, uint64_t left, bool falling, bool early, ui
         low_enter(&lp);
     }
     g_scan_until = armGetSystemTick() + armNsToTicks(g_phys_first ? 6000000ull : RECLAIM_OWN_SCAN_NS);
+    if (deadline && deadline < g_scan_until) {
+        g_scan_until = deadline;
+    }
     own_scan();
     g_scan_until = 0;
     if (early) {
@@ -2526,7 +2566,8 @@ static void finish_reclaim(uint64_t got)
     progress();
 }
 
-static void pack_physical(u64 now, uint64_t target, bool velocity, bool proactive, bool oom)
+static void pack_physical(u64 now, uint64_t target, bool velocity, bool proactive, bool oom,
+                          bool falling)
 {
     static u64 last;
     uint64_t gap = proactive ? PACK_PREDICT_GAP_NS : PACK_PHYS_GAP_NS;
@@ -2543,10 +2584,16 @@ static void pack_physical(u64 now, uint64_t target, bool velocity, bool proactiv
         g_predict_overlap += velocity && !proactive;
         g_phys_first = true;
         g_o2n_reclaim_step = "physical pressure packing";
-        uint64_t deadline = armGetSystemTick() + armNsToTicks(PACK_PHYS_SLICE_NS);
+        bool urgent = !proactive || left < g_urgent_below || g_tick_plan.tier >= O2N_SCHED_URGENT;
+        uint64_t slice = physical_slice_ns(left, urgent, falling, oom);
+        uint64_t deadline = slice ? armGetSystemTick() + armNsToTicks(slice) : 0;
         g_pass_failed = oom;
         g_proactive = proactive;
-        pack_only(target - left, left, !proactive, proactive, deadline);
+        pack_only(target - left, left, falling || !proactive, proactive, deadline);
+        /* Give ordinary slices a real gap even after a slow suspension. */
+        if (!oom && !velocity && !falling) {
+            last = armGetSystemTick();
+        }
         g_proactive = false;
         g_pass_failed = false;
         g_phys_first = false;
@@ -2734,11 +2781,6 @@ static uint64_t pass(uint64_t want, bool bg_pauses, bool failed, uint64_t deadli
     bool paced = o2n_reclaim_paced(failed, service, falling, available);
     if (paced) {
         o2n_reclaim_pace(&pause_ns, &gap_ns);
-    }
-    uint64_t slice = o2n_reclaim_slice_ns(failed, service, available);
-    if (slice && !deadline) {
-        deadline = armGetSystemTick() + armNsToTicks(slice);
-        pause_ns = RECLAIM_BG_PAUSE_NS;
     }
     uint64_t regular_ns = deadline ? 0 : o2n_reclaim_regular_ns(paced, available);
     uint64_t zero_until = 0;
@@ -3009,6 +3051,11 @@ static struct {
     bool open, failed, audit;
 } g_card;
 
+static bool cold_raw_pressure(uint64_t left, bool urgent)
+{
+    return o2n_card_raw_pressure(left, g_card.below, urgent);
+}
+
 static Thread g_reader, g_writer;
 static bool g_reader_live, g_reader_stop;
 static bool g_writer_live, g_writer_stop;
@@ -3071,7 +3118,7 @@ static bool card_take_owner(const bool *stop)
 void o2n_reclaim_card_setup(const char *dir, uint32_t mib, uint32_t below, uint32_t piece_kib,
                            uint32_t layout, bool warm, bool heap)
 {
-    g_card_piece = piece_kib <= O2N_CARDQ_PIECE_MAX_KIB ? piece_kib << 10 : 0;
+    g_card_piece = shared_write_bytes(piece_kib);
     g_card.sd = fsdevGetDeviceFileSystem("sdmc");
     g_card.mib = mib;
     g_card.below = (uint64_t)below << 20;
@@ -3382,7 +3429,7 @@ static void pack_policy_tick(u64 now, uint64_t left, bool oom, bool fall, bool r
             .window_ns = elapsed,
         };
         o2n_pack_policy_window(&g_pack_policy, &sample);
-        g_steady_cold = o2n_pack_calm_cold(g_pack_mode, &g_pack_policy, 0);
+        g_steady_cold = packing_floor(g_pack_mode, &g_pack_policy);
         static const char *const modes[] = {"off", "on", "urgent", "auto"};
         static const char *const plans[] = {"none", "full", "band", "held", "urgent-only"};
         O2nBurstPlan plan = pack_plan(left, oom, fall, recent);
@@ -3510,7 +3557,7 @@ void o2n_reclaim_tick(void)
     /* Give verified direct mappings a bounded turn before the heap scans.
        A demand read or a restore waiter may still take the next turn. */
     if ((physical_target || predict) && !demand) {
-        pack_physical(t, predict ? left + PACK_HEADROOM : physical_target, velocity_hint, predict, oom);
+        pack_physical(t, predict ? left + PACK_HEADROOM : physical_target, velocity_hint, predict, oom, fall);
         O2nLedgerQuery refreshed = memory_query(false);
         if (refreshed.valid) {
             left = refreshed.free_bytes;
@@ -3645,7 +3692,9 @@ void o2n_reclaim_tick(void)
     O2nOomPass *adaptive_ptr = (requests & O2N_WAIT_MAP) && !(requests & O2N_WAIT_GPU) &&
                                !fall && !forecast ? &adaptive : NULL;
     /* Leave time for the next physical slice and card completion. */
-    uint64_t deadline = physical_target && !oom ? armGetSystemTick() + armNsToTicks(16000000) : 0;
+    uint64_t slice = physical_target ? physical_slice_ns(left, !background || left < g_urgent_below,
+                                                         fall, oom) : 0;
+    uint64_t deadline = slice ? armGetSystemTick() + armNsToTicks(slice) : 0;
     uint64_t cpu_got = pass(want, background, oom, deadline, NULL, false, plan, fall, proactive, &ran,
                             adaptive_ptr, heap_got);
     if (proactive) {
@@ -4668,6 +4717,7 @@ bool o2n_reclaim_own(void)
         return false;
     }
     static O2nPhysLife life;
+    life.pools = o2n_nvn_live_pool_spans;
     g_o2n_gb.life = &life;
     g_own_on = true;
     O2N_INFO("memory reclaim: own memory: passes also give back all-zero 64 KiB chunks of the "

@@ -17,6 +17,8 @@ typedef struct {
     O2nPhysRange ranges[O2N_PHYS_RANGES]; /* sorted by first, disjoint */
     uint32_t count, peak, serial, missed, grouped;
     uint64_t pages, stale, unknown;
+    /* Optional lock-free pool walk, only at index compaction. */
+    void (*pools)(void (*visit)(void *, uint64_t, uint64_t), void *ctx);
 } O2nPhysLife;
 
 /* Add only gaps proven new by the serialized pre-map query. A single map

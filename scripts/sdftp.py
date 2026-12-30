@@ -1630,6 +1630,12 @@ CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "ow
                ("gpu_copy_check", ("off", "on")),
                ("gpu_frame_wait", ("off", "count", "on")),
                ("gpu_block_reuse", ("off", "on")),
+               ("gpu_own_compression", tuple(map(str, range(129)))),
+               ("gpu_compression", ("off", "on")),
+               ("gpu_cut", ("off", "early")),
+               ("gpu_barrier_elide", ("off", "on")),
+               ("gpu_zcull_keep", ("off", "on")),
+               ("tiled_data", ("init", "use")),
                ("gpu_passthrough_test", ("off", "on")),
                ("gpu_present_wait", ("service", "game", "display", "alternate")))
 
@@ -2061,7 +2067,7 @@ def read_patches(path):
 
 
 SWAP_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16}) ([0-9a-fA-F]{16})(?: .*)?")
-SHADER_SWAP_MAX = 400  # O2N_SHADER_SWAP_MAX
+SHADER_SWAP_MAX = 512  # O2N_SHADER_SWAP_MAX
 DEPTH_OFF_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16})(?: .*)?")
 SHADER_DEPTH_OFF_MAX = 64  # O2N_SHADER_DEPTH_OFF_MAX
 
@@ -2117,6 +2123,31 @@ def read_option_extras(path, opts):
     if window:
         ons.append("window_copy")
     return upscale, notes, ons
+
+
+def shader_replay_text(path):
+    lines = []
+    replacements, covers = set(), set()
+    for key in ("gpu_2pass_blur", "gpu_unseen"):
+        for at, value in read_key_lines(path, key):
+            if value not in ("on", "off"):
+                die(f"{at}: {key} must be on or off")
+            lines.append(f"{key} = {value}")
+    for key, low, high, seen in (("shader_2pass", 3, 3, replacements),
+                                 ("shader_split", 3, 9, replacements),
+                                 ("unseen_cover_ps", 2, 2, covers)):
+        for i, (at, value) in enumerate(read_key_lines(path, key)):
+            if i >= 16:
+                die(f"{at}: at most 16 {key} entries")
+            keys = value.lower().split()
+            if not low <= len(keys) <= high or any(
+                    not re.fullmatch(r"[0-9a-f]{16}", k) or not int(k, 16) for k in keys):
+                die(f"{at}: invalid {key} shader keys")
+            if keys[0] in seen:
+                die(f"{at}: duplicate {key} source {keys[0]}")
+            seen.add(keys[0])
+            lines.append(f"{key} = {' '.join(keys)}")
+    return "".join(line + "\n" for line in lines)
 
 
 def read_shader_swaps(path, opts):
@@ -2586,6 +2617,7 @@ def ini_text(profile, exefs=None, dump=True):
                  "(include/o2n/patch.h).\n")
         info += "".join("code = %s\n" % v for v in code)
         print("game.ini: %d code line(s)" % len(code))
+    info += shader_replay_text(profile)
     swaps = available_swaps(profile, prof, read_shader_swaps(profile, options))
     if swaps:
         info += ("# Shaders loaded as replacements from the pack while their option is on\n"
@@ -2642,6 +2674,15 @@ def ini_text(profile, exefs=None, dump=True):
         info += "# The game's debug print, sent to the log (include/o2n/gamelog.h).\n"
         info += "".join("game_log = %s\n" % v for v in logs)
         print("game.ini: %d game_log line(s)" % len(logs))
+    for key in ("fast_unlock", "fast_unpack", "fast_unpack_format"):
+        entries = read_key_lines(profile, key)
+        if entries:
+            at, value = entries[0]
+            suffix = r"[0-9a-f]{8} [0-9]{1,3}" if key == "fast_unpack_format" else "d503237f"
+            site = re.fullmatch(r"main\+0x([0-9a-f]{1,8}) 0x" + suffix, value, re.I)
+            if len(entries) != 1 or not site or int(site[1], 16) % 4:
+                die("%s: invalid or duplicate %s" % (at, key))
+            info += "%s = %s\n" % (key, value)
     heap = read_heap_free(profile)
     if heap:
         info += "# What the game's heaps free is given back or not (include/o2n/heapfree.h).\n"

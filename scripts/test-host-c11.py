@@ -90,6 +90,9 @@ def main():
             exe = directory / "run"
             extra = []
             args = []
+            if name == "fastload":
+                extra += ["src/runtime/fastload.c", "src/runtime/fast_aes.c", "-fno-strict-aliasing"]
+                extra += sorted((ROOT / "third_party/libdeflate/lib").glob("*.c"))
             if name == "video_mem":
                 extra += ["-DO2N_TEST_VIDEO_RETRY", "src/runtime/video_mem.c"]
             if name == "wave3a_rewrite":

@@ -30,8 +30,8 @@ class P3RHotspotSwapTests(unittest.TestCase):
     def test_profile_hotspot_keys_match_generation_and_caps(self):
         prepare = load("p3r_prepare_swaps", "games/persona-3-reload/prepare_shaders.py")
         expected = {
-            ("b6e377d0c80a4e27", "@reflect:lite"): ("0c051d42a89f5e8d", 52),
-            ("da326343f500e654", "@reflect:lite"): ("cf1b1a6ea8c2e857", 56),
+            ("b6e377d0c80a4e27", "@reflect:lite"): ("0c051d42a89f5e8d", None),
+            ("da326343f500e654", "@reflect:lite"): ("cf1b1a6ea8c2e857", None),
             ("41eca7f508872a91", "@gbuffer:fast"): ("9bfef14838263319", 48),
             ("d8cae68d225424eb", "@gbuffer:fast"): ("2b8a1d10002e854f", 48),
         }
@@ -50,7 +50,7 @@ class P3RHotspotSwapTests(unittest.TestCase):
                 self.assertEqual(rules[pair], dest)
                 self.assertIn(dest, generated)
                 self.assertIn(dest, balanced)
-                self.assertEqual(caps[dest], cap)
+                self.assertEqual(caps.get(dest), cap)
 
 
     def test_614mhz_floor_and_depth_swaps(self):
@@ -195,10 +195,10 @@ class SwapTests(unittest.TestCase):
         self.assertTrue(set(prepare.CENTERED_DEFERRED) <= no_shadow)
         self.assertTrue({key for option, key in mappings if option == "@spcf:perf2"} <= no_shadow)
         self.assertEqual(mappings["@spcf:ultra", prepare.DEFERRED], "1e2997e8684a7d44")
-        self.assertEqual(mappings["@spcf:noshadow", prepare.DEFERRED], "0dbe791598fd3704")
+        self.assertEqual(mappings["@spcf:noshadow", prepare.DEFERRED], "d590ecb810430d29")
         caps = sb.read_maxregs(prepare.PROFILE / "maxregs.txt")
         self.assertEqual(caps["1e2997e8684a7d44"], 88)
-        self.assertEqual(caps["0dbe791598fd3704"], 88)
+        self.assertEqual(caps["d590ecb810430d29"], 88)
 
     def test_fe_compute_swaps_share_bindings_and_compile_once(self):
         profile = ROOT / "games/fire-emblem-fortune-s-weave"

@@ -26,7 +26,7 @@ static void reap(O2nZramCard *c)
                 continue;
             }
             o2n_heap_card_clear(c, O2N_HEAP_CARD_BASE + slot);
-            o2n_cardlog_free(&c->log, slot, 1);
+            o2n_card_free_record(c, slot, h->bytes[slot]);
             __atomic_sub_fetch(&c->card_bytes, h->bytes[slot], __ATOMIC_RELAXED);
             h->bytes[slot] = 0;
         }
@@ -246,7 +246,7 @@ bool o2n_heap_card_begin_mode(O2nZramCard *c, uint32_t now, bool emergency)
             if (bytes <= O2N_ZRAM_LIMIT && bytes <= c->slot_bytes &&
                 queued_bytes <= O2N_HEAP_WRITE_LIMIT - h->written &&
                 bytes <= O2N_HEAP_WRITE_LIMIT - h->written - queued_bytes &&
-                o2n_cardlog_take(&c->log, 1, &slot)) {
+                o2n_card_take_record(c, bytes, &slot)) {
                 unsigned n = c->write_count;
                 o2n_zcopy_read(&v, store, c->buffer + n * c->slot_bytes);
                 c->writes[n] = (O2nCardWrite){.slot = slot, .bytes = bytes};
@@ -321,7 +321,7 @@ uint64_t o2n_heap_card_finish(O2nZramCard *c, bool durable)
             __atomic_store_n(record, rec, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&h->writing[i], 0, __ATOMIC_RELEASE);
-        o2n_cardlog_free(&c->log, w->slot, 1);
+        o2n_card_free_record(c, w->slot, w->bytes);
     }
     return total;
 }

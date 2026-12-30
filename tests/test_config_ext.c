@@ -71,6 +71,105 @@ static void check_paths(void)
     assert(!o2n_config_ext_path("foo.ini", path, sizeof("foo.ext.ini") - 1));
 }
 
+static void check_shader_replay(void)
+{
+    static O2nGameInfo gi;
+    O2nConfig cfg;
+    const char *game_ini = GAME "/" O2N_GAME_INFO_NAME;
+    write_file(game_ini, "title_id = 1\n");
+    assert(o2n_game_info_load(&gi, game_ini));
+    o2n_config_defaults(&cfg);
+    o2n_config_game_defaults(&cfg, &gi);
+    assert(!cfg.shader_replay.gpu_2pass_blur && !cfg.shader_replay.gpu_unseen);
+    assert(!cfg.shader_replay.shader_2pass_n && !cfg.shader_replay.shader_split_n);
+
+    write_file(game_ini, "title_id = 1\n"
+                         "shader_2pass = 0000000000000001 0000000000000002 0000000000000003\n"
+                         "shader_split = 0000000000000004 0000000000000005 0000000000000006\n"
+                         "shader_split = 0000000000000007 0000000000000008 0000000000000009\n"
+                         "gpu_unseen = on\n"
+                         "unseen_cover_ps = 000000000000000a 000000000000000B\n");
+    assert(o2n_game_info_load(&gi, game_ini) && !gi.shader_replay_bad_line);
+    o2n_config_game_defaults(&cfg, &gi);
+    const O2nShaderReplay *r = &cfg.shader_replay;
+    assert(r->gpu_2pass_blur && r->gpu_unseen && r->shader_2pass_n == 1 && r->shader_split_n == 2);
+    assert(r->shader_2pass[0].original == 1 && r->shader_2pass[0].pass[0] == 2 &&
+           r->shader_2pass[0].pass[1] == 3);
+    assert(r->shader_split[1].original == 7 && r->shader_split[1].count == 2 &&
+           r->shader_split[1].pass[0] == 8 && r->shader_split[1].pass[1] == 9);
+    assert(r->unseen_cover_ps_n == 1 && r->unseen_cover_ps[0].ps == 10 &&
+           r->unseen_cover_ps[0].vs == 11);
+
+    write_file(game_ini, "title_id = 1\ngpu_2pass_blur = off\n"
+                         "shader_2pass = 0000000000000001 0000000000000002 0000000000000003\n");
+    assert(o2n_game_info_load(&gi, game_ini) && !gi.shader_replay_bad_line);
+    assert(!gi.shader_replay.gpu_2pass_blur && gi.shader_replay.shader_2pass_n == 1);
+    write_file(game_ini, "title_id = 1\n"
+                         "shader_2pass = 0000000000000001 0000000000000002 0000000000000003\n"
+                         "gpu_2pass_blur = off\ngpu_unseen = off\n");
+    assert(o2n_game_info_load(&gi, game_ini) && !gi.shader_replay_bad_line);
+    assert(!gi.shader_replay.gpu_2pass_blur && !gi.shader_replay.gpu_unseen);
+    write_file(game_ini, "title_id = 1\ngpu_2pass_blur = on\n");
+    assert(o2n_game_info_load(&gi, game_ini) && gi.shader_replay.gpu_2pass_blur);
+
+    const char *bad[] = {
+        "shader_2pass = 0000000000000001 0000000000000002",
+        "shader_2pass = 0000000000000001 000000000000000g 0000000000000003",
+        "shader_2pass = 0000000000000001 0000000000000002 0000000000000000",
+        "shader_2pass = 0000000000000001 0000000000000002 0000000000000003 extra",
+        "shader_split = 0000000000000001 0000000000000002",
+        "shader_split = 0000000000000001 0000000000000002 0000000000000003f",
+        "shader_split = 0000000000000001 0000000000000002 0000000000000003 0000000000000004 "
+        "0000000000000005 0000000000000006 0000000000000007 0000000000000008 "
+        "0000000000000009 000000000000000a",
+        "gpu_unseen = maybe",
+        "gpu_2pass_blur = maybe",
+        "unseen_cover_ps = 0000000000000001",
+        "unseen_cover_ps = 0000000000000001 0000000000000000",
+        "unseen_cover_ps = 0000000000000001 0000000000000002 extra",
+    };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        FILE *f = fopen(game_ini, "wb");
+        assert(f && fprintf(f, "title_id = 1\n%s\n", bad[i]) > 0 && !fclose(f));
+        assert(o2n_game_info_load(&gi, game_ini) && gi.shader_replay_bad_line == 2);
+        assert(!gi.shader_replay.shader_2pass_n && !gi.shader_replay.shader_split_n &&
+               !gi.shader_replay.unseen_cover_ps_n && !gi.shader_replay.gpu_2pass_blur &&
+               !gi.shader_replay.gpu_unseen);
+    }
+    for (unsigned k = 0; k < 3; k++) {
+        FILE *f = fopen(game_ini, "wb");
+        assert(f && fputs("title_id = 1\n", f) >= 0);
+        for (unsigned i = 1; i <= O2N_SHADER_REPLAY_MAX + 1; i++) {
+            if (k == 0) {
+                assert(fprintf(f, "shader_2pass = %016x 0000000000000100 0000000000000101\n", i) > 0);
+            } else if (k == 1) {
+                assert(fprintf(f, "shader_split = %016x", i) > 0);
+                for (unsigned j = 0; j < O2N_SHADER_SPLIT_PASSES; j++) {
+                    assert(fprintf(f, " %016x", 0x100u + j) > 0);
+                }
+                assert(fputc('\n', f) != EOF);
+            } else {
+                assert(fprintf(f, "unseen_cover_ps = %016x 0000000000000100\n", i) > 0);
+            }
+        }
+        assert(!fclose(f));
+        assert(o2n_game_info_load(&gi, game_ini) &&
+               gi.shader_replay_bad_line == O2N_SHADER_REPLAY_MAX + 2);
+        unsigned count = k == 0 ? gi.shader_replay.shader_2pass_n :
+                         k == 1 ? gi.shader_replay.shader_split_n : gi.shader_replay.unseen_cover_ps_n;
+        assert(count == O2N_SHADER_REPLAY_MAX);
+        if (k == 1) {
+            assert(gi.shader_replay.shader_split[0].count == O2N_SHADER_SPLIT_PASSES);
+        }
+    }
+    write_file(game_ini, "title_id = 1\n"
+                         "shader_2pass = 0000000000000001 0000000000000002 0000000000000003\n"
+                         "shader_split = 0000000000000001 0000000000000004 0000000000000005\n");
+    assert(o2n_game_info_load(&gi, game_ini) && gi.shader_replay_bad_line == 3);
+    assert(gi.shader_replay.shader_2pass_n == 1 && !gi.shader_replay.shader_split_n);
+    assert(!remove(game_ini));
+}
+
 static void check_fps_high(void)
 {
     static O2nGameInfo gi;
@@ -102,6 +201,15 @@ static void check_fps_high(void)
     char err[128];
     assert(!o2n_option_on(NULL, NULL, O2N_OPTION_FPS_HIGH, NULL));
     assert(o2n_patch_plan(&gi, NULL, &scene, plan, 3, &scene_words, err, sizeof(err)) == 2);
+    O2nPatch *hooks[] = {&gi.fast_unlock, &gi.fast_unpack, &gi.fast_unpack_format};
+    for (unsigned h = 0; h < 3; h++) {
+        *hooks[h] = gi.patch[1];
+        assert(o2n_patch_plan(&gi, NULL, &scene, plan, 3, &scene_words, err, sizeof(err)) < 0);
+        assert(strstr(err, "ordinary") && strstr(err, "main+0x4") && strstr(err, "fast_"));
+        *hooks[h] = gi.patch[2];
+        assert(o2n_patch_plan(&gi, NULL, &scene, plan, 3, &scene_words, err, sizeof(err)) == 2);
+        memset(hooks[h], 0, sizeof(*hooks[h]));
+    }
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         if (cases[i].settings) {
             write_file(MAIN, cases[i].settings);
@@ -417,11 +525,22 @@ int main(void)
     write_file(MAIN, "name = Test: Hero's Path\nname.zh-Hans = 测试 英雄之路\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN));
     assert(!gi.lazy_alias && gi.zram_pools && !gi.gpu_cold && !gi.gpu_cold_pools);
+    assert(!gi.gpu_compression && !gi.gpu_zcull_keep && !gi.tiled_data_use);
+    assert(!gi.gpu_own_compression);
+    assert(!gi.gpu_cut && !gi.gpu_barrier_elide && !gi.fast_unlock.module[0]);
     assert(gi.log_write_ms == 1000 && gi.log_sync_ms == 2000 && !gi.log_bad_line);
     assert(gi.memory_pack_card_layout == 1 && gi.memory_pack_card_warm);
     assert(!gi.memory_pack_card_read && !gi.memory_pack_card_readahead &&
            !gi.memory_pack_burst && !gi.resilience_bad_line);
     assert(!strcmp(gi.name, "Test: Hero's Path") && !strcmp(gi.name_zh_hans, "测试 英雄之路"));
+    write_file(MAIN, "title_id = 1\ngpu_cut = early\ngpu_barrier_elide = on\n"
+                     "fast_unlock = main+0x40 0xd503237f\nfast_unpack = main+0x60 0xd503237f\n"
+                     "fast_unpack_format = main+0x80 0x90000000 7\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.gpu_cut && gi.gpu_barrier_elide);
+    assert(!gi.fast_bad_line && gi.fast_unlock.offset == 64 && gi.fast_unpack.offset == 96 &&
+           gi.fast_unpack_format.offset == 128 && gi.fast_format_id == 7);
+    write_file(MAIN, "title_id = 1\nfast_unlock = main+0x41 0xd503237f\ngpu_cut = on\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.fast_bad_line == 2 && gi.resilience_bad_line == 3);
     write_file(MAIN, "name = Test\uA789 Hero's Path\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && !gi.name_zh_hans[0]);
     write_file(MAIN, "hide_dlc_settings = on\nzram_parallel = off\nzalias_probe = on\ntitle_id = 1\n");
@@ -440,6 +559,28 @@ int main(void)
     write_file(MAIN, "zram_store_mib = 65\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && gi.zram_store_mib == 32 && gi.mem_bad_line == 1);
     assert(!gi.zram_applet_mib);
+    assert(O2N_SHADER_SWAP_MAX == 512);
+    write_file(MAIN, "title_id = 1\ngpu_own_compression = 128\n");
+    FILE *swaps = fopen(MAIN, "ab");
+    assert(swaps);
+    for (unsigned i = 1; i <= 513; i++) {
+        fprintf(swaps, "shader_swap = %016x %016x\n", i, i + 1024);
+    }
+    fclose(swaps);
+    assert(o2n_game_info_load(&gi, MAIN) && gi.gpu_own_compression == 128);
+    assert(gi.shader_swap_count == 512 && gi.shader_swap_bad_line == 515);
+    write_file(MAIN, "title_id = 1\ngpu_own_compression = 129\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.resilience_bad_line == 2);
+    write_file(MAIN, "title_id = 1\ngpu_compression = on\ngpu_zcull_keep = on\ntiled_data = use\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.gpu_compression && gi.gpu_zcull_keep &&
+           gi.tiled_data_use && !gi.tiled_data_bad_line && !gi.resilience_bad_line);
+    write_file(MAIN, "title_id = 1\ngpu_compression = off\ngpu_zcull_keep = off\ntiled_data = init\n");
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.gpu_compression && !gi.gpu_zcull_keep &&
+           !gi.tiled_data_use && !gi.tiled_data_bad_line && !gi.resilience_bad_line);
+    write_file(MAIN, "title_id = 1\ntiled_data = late\ngpu_compression = maybe\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.tiled_data_bad_line == 2 && gi.resilience_bad_line == 3);
+    write_file(MAIN, "gpu_zcull_keep = auto\ntitle_id = 1\n");
+    assert(o2n_game_info_load(&gi, MAIN) && gi.resilience_bad_line == 1);
     write_file(MAIN, "title_id = 1\nlazy_alias = on\nzram_pools = on\ngpu_cold = off\n"
                      "gpu_cold_pools = on\n");
     assert(o2n_game_info_load(&gi, MAIN) && gi.lazy_alias && gi.zram_pools &&
@@ -499,6 +640,7 @@ int main(void)
            gi.queue_memory_bad_line == 3 && gi.ring_spill_bad_line == 4 &&
            gi.replay_keep_bad_line == 5);
     assert(!remove(MAIN));
+    check_shader_replay();
     check_fps_high();
     check_fg_target();
     check_game_defaults();

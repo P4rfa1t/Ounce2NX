@@ -30,6 +30,7 @@
 #include "o2n/gamelog.h"
 #include "o2n/gfx.h"
 #include "o2n/hook.h"
+#include "o2n/fastload.h"
 #include "o2n/heapfree.h"
 #include "o2n/heapalias.h"
 #include "o2n/zerofill.h"
@@ -478,6 +479,47 @@ static int install_at_entry(const char *what, const O2nPatch *g, uint32_t index,
 
 /* Hooks the function of the game's heap library at g (o2n/heapfree.h): what
    the game's heaps free is given back once lazy memory runs (commit_boot.c). */
+/* PACIBSP is a hint on A57. The wrap veneer moves it before the branch
+   back to entry + 4. The normal rewrite pass has already lowered RETAB. */
+static void install_fast(const O2nGameInfo *gi, O2nRewriteTarget *targets, bool unpack)
+{
+    const O2nPatch *g = unpack ? &gi->fast_unpack : &gi->fast_unlock;
+    if (!g->module[0]) {
+        return;
+    }
+    const char *name = unpack ? "fast_unpack" : "fast_unlock";
+    char why[128];
+    uint8_t *img;
+    const O2nModuleLayout *ml = hook_place(name, g, &img, why, sizeof(why));
+    if (!ml || (uint64_t)g->offset + 4 > ml->hdr.seg[0].size ||
+        o2n_rd32(img + g->offset) != g->old_word) {
+        O2N_INFO("%s skipped: entry mismatch", name);
+        return;
+    }
+    uint64_t base = g_b.dst + ml->offset;
+    if (unpack) {
+        const O2nPatch *f = &gi->fast_unpack_format;
+        if (!f->module[0] || (uint64_t)f->offset + 4 > ml->hdr.seg[0].size ||
+            o2n_rd32(img + f->offset) != f->old_word) {
+            O2N_INFO("fast_unpack skipped: format helper missing or changed");
+            return;
+        }
+        o2n_fast_init((O2nFormatMatch)(uintptr_t)(base + f->offset), gi->fast_format_id);
+    }
+    if (!unpack && !o2n_aes256_selftest()) {
+        O2N_INFO("fast_unlock skipped: AES self-test failed");
+        return;
+    }
+    uint64_t target = unpack ? (uintptr_t)o2n_fast_unpack : (uintptr_t)o2n_fast_unlock;
+    if (!o2n_hook_install_wrap_at(img, ml->hdr.seg[0].size, base, module_target(targets, ml),
+                                  g->offset, target, unpack ? &g_o2n_unpack_body : &g_o2n_unlock_body,
+                                  why, sizeof(why))) {
+        O2N_INFO("%s skipped: %s", name, why);
+    } else {
+        O2N_INFO("%s installed", name);
+    }
+}
+
 static int install_heap_free(const O2nPatch *g, O2nRewriteTarget *targets, char *err, size_t errsz)
 {
     uint8_t *img;
@@ -1056,8 +1098,12 @@ static void boot_wd_main(void *arg)
             o2n_gate_describe(ctx.pc.x, pc, sizeof(pc));
             o2n_gate_describe(ctx.lr, lr, sizeof(lr));
             O2N_ERR("boot: the launcher's main thread is still at \"%s\" 5 s after the "
-                    "self-tests: pc %s, lr %s, call chain:",
-                    __atomic_load_n(&g_boot_step, __ATOMIC_ACQUIRE), pc, lr);
+                    "self-tests: pc %s, lr %s, sp 0x%lx, x0 0x%lx, x1 0x%lx, "
+                    "x2 0x%lx, x3 0x%lx, call chain:",
+                    __atomic_load_n(&g_boot_step, __ATOMIC_ACQUIRE), pc, lr,
+                    (unsigned long)ctx.sp, (unsigned long)ctx.cpu_gprs[0].x,
+                    (unsigned long)ctx.cpu_gprs[1].x, (unsigned long)ctx.cpu_gprs[2].x,
+                    (unsigned long)ctx.cpu_gprs[3].x);
             o2n_gate_log_backtrace(O2N_LOG_ERROR, ctx.fp);
         }
         watchdog_resume(h);
@@ -2143,6 +2189,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "%u lines)",
              O2N_GAME_INFO_NAME, gi->game_log_bad_line, O2N_GAME_LOG_MAX);
     }
+    if (gi->fast_bad_line) {
+        FAIL("invalid fast load entry on line %u", gi->fast_bad_line);
+    }
     if (gi->heap_free_bad_line) {
         FAIL("%s line %u: heap_free must be off or '<module>+0x<offset> 0x<first word> [note]' "
              "in a module the game starts with (one line)",
@@ -2360,7 +2409,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_ERR("Other settings: memory_reserve_mib 0..256, memory_oom_wait 0..120 seconds, "
                 "gpu_pool_share_kib 0 or power of two 128..4096");
         O2N_ERR("On/off settings: audio_output_stream, movie_h264_scale_1080p, gpu_cold, "
-                "gpu_cold_pools, gpu_late_textures, "
+                "gpu_cold_pools, gpu_late_textures, gpu_compression, gpu_own_compression, gpu_zcull_keep, gpu_cut, gpu_barrier_elide, "
                 "memory_pack_early, shader_code_giveback, tex_bind_convert, push_buffer_rows, "
                 "bc5_block_views");
         FAIL("%s line %u: line too long (max 639 bytes) or invalid setting. "
@@ -2483,9 +2532,17 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_serialize must be off, lists, calls, queues, kick or own", O2N_GAME_INFO_NAME,
              gi->serialize_bad_line);
     }
+    if (gi->tiled_data_bad_line) {
+        FAIL("%s line %u: tiled_data must be init or use", O2N_GAME_INFO_NAME,
+             gi->tiled_data_bad_line);
+    }
     if (gi->zcull_bad_line) {
         FAIL("%s line %u: gpu_zcull must be all, main or off", O2N_GAME_INFO_NAME,
              gi->zcull_bad_line);
+    }
+    if (gi->shader_replay_bad_line) {
+        FAIL("%s line %u: invalid shader replay option", O2N_GAME_INFO_NAME,
+             gi->shader_replay_bad_line);
     }
     if (gi->half_rate_bad_line) {
         FAIL("%s line %u: gpu_half_rate_shader takes one nonzero 16-digit hex key (8 lines max)",
@@ -2779,7 +2836,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     char plan_path[O2N_PATH_MAX + 32];
     int plen = snprintf(plan_path, sizeof(plan_path), "%s/%s/rewrite-plan.bin", O2N_GAMES_DIR, game);
     bool valid_path = plen > 0 && (size_t)plen < sizeof(plan_path);
-    const uint8_t *arena = (const uint8_t *)(uintptr_t)g_b.src;
+    uint8_t *arena = (uint8_t *)(uintptr_t)g_b.src;
+    if (!o2n_plan_mask_patches(&g_b.lay, arena, &g_b.opt, use, (uint32_t)active, false,
+                               perr_plan, sizeof(perr_plan))) {
+        FAIL("%s", perr_plan);
+    }
     u64 plan_start = armGetSystemTick();
     O2nPlanResult result = valid_path ? o2n_plan_load(plan_path, &key, &g_plan, &g_b.lay,
                                                      arena, &g_b.opt) : O2N_PLAN_IO;
@@ -2838,6 +2899,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         hook_words += 4; /* two CBNZ filters with alignment */
     }
     hook_words += o2n_hook_reserve_words(1); /* memset (o2n/zerofill.h) */
+    hook_words += o2n_hook_wrap_reserve_words(gi->fast_unlock.module[0] != 0);
+    hook_words += o2n_hook_wrap_reserve_words(gi->fast_unpack.module[0] != 0);
     hook_words += o2n_hook_wrap_reserve_words(1); /* heap_free (o2n/heapfree.h) */
     hook_words += o2n_hook_reserve_words(1); /* StandardAllocator::Free (o2n/freedrop.h) */
     /* The profile's code cave (o2n/patch.h), for every patch of module
@@ -2948,6 +3011,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 snprintf(tmp, sizeof(tmp), "%s: %s", ml->name, rerr);
                 strcpy(rerr, tmp);
             }
+        }
+        if (!wrc && !o2n_plan_mask_patches(&g_b.lay, arena, &g_b.opt, use, (uint32_t)active,
+                                            true, rerr, sizeof(rerr))) {
+            wrc = -1;
         }
         o2n_plan_free(&g_plan);
         O2N_INFO("rewrite %lu ms", elapsed_ms(t0));
@@ -3139,6 +3206,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 O2N_INFO("game_log %s+0x%x: the game's debug print goes to the log (%s)",
                          g->module, g->offset, g->note[0] ? g->note : "no note");
             }
+        }
+        if (wrc == 0) {
+            install_fast(gi, targets, false);
+            install_fast(gi, targets, true);
         }
         if (gi->has_heap_free && wrc == 0) {
             wrc = install_heap_free(&gi->heap_free, targets, rerr, sizeof(rerr));
@@ -4015,6 +4086,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                                         "queue gets a fence but no wait"
                                       : "for the queue's own earlier work before each list");
     }
+    o2n_nvn_set_shader_replay(&cfg->shader_replay);
     o2n_nvn_set_half_rate(gi->half_rate_shader, gi->half_rate_n);
     o2n_nvn_set_target_barrier(gi->target_barrier);
     if (gi->target_barrier) {
@@ -4025,6 +4097,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                        "before goes on and off at every frame pacing summary)"
                      : "off (no barrier at a change of render targets the game put none before)");
     }
+    o2n_nvn_set_submission_options(gi->gpu_cut, gi->gpu_barrier_elide);
+    o2n_nvn_set_surface_options(gi->gpu_compression, gi->gpu_zcull_keep, gi->tiled_data_use,
+                                gi->gpu_own_compression);
     if (gi->zcull) {
         o2n_nvn_set_zcull(gi->zcull);
         O2N_INFO("%s: gpu_zcull: %s", O2N_GAME_INFO_NAME,
@@ -4363,14 +4438,23 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         boot_log_move();
     }
     boot_step("closing the launcher's applet");
+    O2N_INFO("boot: entering appletExit at uptime %lu ms, __nx_applet_exit_mode %u -> 2, "
+             "applet type %d", (unsigned long)uptime_ms(), __nx_applet_exit_mode,
+             (int)appletGetAppletType());
+    (void)o2n_logfile_flush_now();
+    const uint64_t applet_exit_start = uptime_ms();
     __nx_applet_exit_mode = 2;
     appletExit();
+    O2N_INFO("boot: appletExit returned in %lu ms", (unsigned long)(uptime_ms() - applet_exit_start));
+    (void)o2n_logfile_flush_now();
     boot_step("waiting for a free appletOE session");
     probe_applet_free();
+    (void)o2n_logfile_flush_now();
     boot_step("closing sm");
     /* The game connects to sm: itself, and the application's single session
        slot must be free for that. */
     smExit();
+    (void)o2n_logfile_flush_now();
     boot_step("the limits at game entry");
     log_limits("at game entry");
     {
@@ -4385,6 +4469,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     o2n_gate_note_thread(th);
     o2n_stall_arm();
+    (void)o2n_logfile_flush_now();
     rc = svcStartThread(th);
     Result wd_rc = boot_wd_stop(BOOT_WD_JOIN_NS);
     if (R_FAILED(wd_rc)) {

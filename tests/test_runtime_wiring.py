@@ -19,6 +19,21 @@ def read_repo(rel):
 
 
 class TestRuntimeWiring(unittest.TestCase):
+    def test_surface_options_and_counters(self):
+        self.assertEqual(sdftp.SHADER_SWAP_MAX, 512)
+        choices = dict(sdftp.CHOICE_KEYS)["gpu_own_compression"]
+        self.assertEqual(tuple(choices), tuple(map(str, range(129))))
+        self.assertIn("gi->gpu_own_compression", read_repo("src/runtime/boot.c"))
+        dk = read_repo("src/runtime/nvn_dk.c")
+        for token in ("own_image(slot", "own_drop(h)", "own_budget_skip=", "in_place=",
+                      "g_own[i].retire_submit <= g_completed_submit", "o2n_fast_stats()",
+                      "fastload: unlock=", "o2n_nvn_barrier_redundant(&previous"):
+            self.assertIn(token, dk)
+        tracker = dk.split("if (g_barrier_elide && ring->barrier_state.valid", 1)[1]
+        self.assertNotIn("ring->fault_on", tracker.split("work_since_barrier |=", 1)[0])
+        self.assertIn("!compressed && bl_cpu_read", read_repo("src/runtime/nvn.c"))
+        self.assertIn("converted on first address use", read_repo("src/runtime/nvn_selftest.c"))
+
     def test_boot_calls_fork_setup_hooks(self):
         boot = read_repo("src/runtime/boot.c")
         required = [
@@ -120,6 +135,38 @@ class TestRuntimeWiring(unittest.TestCase):
         for data in outputs.values():
             self.assertNotIn(b"Handheld clocks from local.ini", data)
 
+    def test_replay_settings(self):
+        profile = os.path.join(REPO, "games", "persona-3-reload")
+        a, b, c, d = [f"{i:016x}" for i in range(10, 14)]
+        valid = ["gpu_2pass_blur = off", "gpu_unseen = on", f"shader_2pass = {a} {b} {c}",
+                 f"shader_split = {d} " + " ".join([b, c] * 4), f"unseen_cover_ps = {a} {b}"]
+        with sdftp.o2n_profile.public_profiles():
+            base = sdftp.profile_lines(profile)
+            with patch.object(sdftp, "profile_lines", return_value=base + [("test", v) for v in valid]):
+                text = sdftp.ini_text(profile, dump=False)[1].decode()
+                for line in valid:
+                    self.assertEqual(text.count(line + "\n"), 1)
+
+    def test_replay_validation(self):
+        a, b, c = [f"{i:016x}" for i in range(10, 13)]
+
+        def render(lines):
+            with patch.object(sdftp, "profile_lines", return_value=[("test", v) for v in lines]):
+                return sdftp.shader_replay_text("test")
+
+        bad = [["gpu_unseen = yes"], ["gpu_2pass_blur = auto"],
+               [f"shader_split = {a} " + " ".join([b] * 9)],
+               [f"shader_2pass = {a} {b} {c}", f"shader_split = {a.upper()} {b} {c}"]]
+        for key in ("shader_2pass", "shader_split", "unseen_cover_ps"):
+            tail = b if key == "unseen_cover_ps" else f"{b} {c}"
+            rows = [f"{key} = {i:016x} {tail}" for i in range(1, 18)]
+            self.assertEqual(render(rows[:16]).count(key), 16)
+            bad.extend([rows, [rows[0], rows[0]], [f"{key} = {a}"],
+                        [f"{key} = {a} 0000000000000000"], [f"{key} = xyz {tail}"]])
+        for lines in bad:
+            with self.subTest(lines=lines), self.assertRaises(SystemExit):
+                render(lines)
+
     def test_sdftp_ini_text_writes_all_tracked_profiles(self):
         games_dir = pathlib.Path(REPO) / "games"
         outputs = {}
@@ -153,6 +200,24 @@ class TestRuntimeWiring(unittest.TestCase):
             self.assertNotIn("lazy_alias = on\n", outputs[folder])
         self.assertIn("gpu_event_release = ordered\n", outputs["splatoon-raiders"])
         self.assertIn("gpu_mapped_buffers = on\n", outputs["pragmata"])
+        fe = outputs["fire-emblem-fortune-s-weave"]
+        p3r = outputs["persona-3-reload"]
+        profile = games_dir / "persona-3-reload"
+        with sdftp.o2n_profile.public_profiles():
+            for version in sdftp.o2n_profile.versions(str(profile)):
+                with patch.dict(os.environ, {sdftp.o2n_profile.PIN_ENV: f"{profile.name}:{version}"}):
+                    data = sdftp.ini_text(str(profile), dump=False)[1].decode()
+                    for key in ("fast_unlock", "fast_unpack", "fast_unpack_format"):
+                        self.assertEqual(data.count(key + " = "), int(version == 262144))
+        for ini in (fe, p3r):
+            self.assertEqual(ini.count("gpu_cut = early\n"), 1)
+            self.assertEqual(ini.count("gpu_barrier_elide = on\n"), 1)
+            self.assertEqual(ini.count("gpu_compression = on\n"), 1)
+            self.assertEqual(ini.count("gpu_zcull_keep = on\n"), 1)
+        self.assertIn("gpu_block_reuse = on\n", fe)
+        self.assertNotIn("tiled_data =", fe)
+        self.assertEqual(p3r.count("tiled_data = use\n"), 1)
+        self.assertIn("dynamic_floor = 960x540\n", p3r)
 
     def test_applet_zram_boot_and_pause_rollback(self):
         boot = read_repo("src/runtime/boot.c")

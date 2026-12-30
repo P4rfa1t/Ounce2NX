@@ -1,4 +1,5 @@
 #include "o2n/rewrite_plan.h"
+#include "o2n/util.h"
 
 #include <errno.h>
 #include <string.h>
@@ -22,7 +23,7 @@ void o2n_plan_key_init(O2nPlanKey *key, const O2nArenaLayout *l,
                        const O2nRewriteOptions *opt, O2nSha256 *patch)
 {
     /* Bump for semantic changes outside the fingerprinted source files. */
-    static const char rules[] = "rules-1/trampoline-1/" O2N_PLAN_STUB_ABI "/" O2N_PLAN_RULES;
+    static const char rules[] = "rules-2/trampoline-1/" O2N_PLAN_STUB_ABI "/" O2N_PLAN_RULES;
     static const uint32_t abi[] = {O2N_SITE_SHIFT, O2N_SITE_KINDS, O2N_HOOK_VENEER_WORDS};
     O2nSha256 sha, layout;
     o2n_sha256_init(&sha);
@@ -66,6 +67,43 @@ void o2n_plan_key_hooks(O2nSha256 *sha, const O2nHookDef *hooks, uint32_t count)
     for (uint32_t i = 0; i < count; i++) {
         o2n_sha256_update(sha, hooks[i].name, strlen(hooks[i].name) + 1);
     }
+}
+
+/* Hide only stock instructions the rewriter would consume. Both planning
+   and emission (including a scan without a cache) see the same NOPs.
+   Restore before hooks so the ordinary patch pass still detects conflicts
+   and resolves branches against the final cave address. */
+bool o2n_plan_mask_patches(const O2nArenaLayout *layout, uint8_t *arena,
+                           const O2nRewriteOptions *opt, const O2nPatch *patches,
+                           uint32_t count, bool restore, char *err, size_t errsz)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        const O2nPatch *p = &patches[i];
+        for (uint32_t m = 0; m < layout->count; m++) {
+            const O2nModuleLayout *ml = &layout->mod[m];
+            if (strcmp(ml->name, p->module) || (p->offset & 3) ||
+                (uint64_t)p->offset + 4 > ml->hdr.seg[0].size) {
+                continue;
+            }
+            uint8_t *site = arena + ml->offset + p->offset;
+            uint32_t word;
+            memcpy(&word, site, sizeof(word));
+            if (o2n_rewrite_classify(p->old_word, opt) == O2N_SITE_NONE &&
+                (restore || o2n_rewrite_classify(word, opt) == O2N_SITE_NONE)) {
+                break;
+            }
+            const uint32_t nop = 0xd503201f;
+            uint32_t expected = restore ? nop : p->old_word;
+            if (word != expected) {
+                o2n_snprintf(err, errsz, "patch %s+0x%x expects 0x%08x, the code has 0x%08x",
+                             p->module, p->offset, expected, word);
+                return false;
+            }
+            memcpy(site, restore ? &p->old_word : &nop, sizeof(word));
+            break;
+        }
+    }
+    return true;
 }
 
 void o2n_plan_key_words(O2nSha256 *sha, const O2nPatch *words, uint32_t count)

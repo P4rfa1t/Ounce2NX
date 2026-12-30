@@ -40,10 +40,17 @@ b9f2dc1e535a5ba7 32
 # local memory is zero. Lower caps can introduce real spill traffic.
 # No shadows: validated spill-free register caps.
 4f70a05d7594ebc3 36
-0dbe791598fd3704 88
+d590ecb810430d29 88
 25b9b507aff2d02d 36
 7d6f494b19f2282e 96
 661289f3fe9bc796 80
 c95236e45d0fc223 96
 f17806a17409f64e 80
 8b493d395957c7b9 72
+# Unshadowed three-target lighting: 48 -> 40 GPRs, 40 -> 48 warps, zero scratch.
+602fa3076f2807ef 56
+# Audited caps with unchanged instruction counts and zero scratch.
+fb8b929984283859 48
+7a0da2c29085fedf 40
+8d5f508382d0f59a 56
+08f389f56aefd015 32

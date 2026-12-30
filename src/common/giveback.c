@@ -101,6 +101,33 @@ bool o2n_phys_covers(const O2nPhysLife *life, uint32_t epoch, uint64_t addr, uin
     return latest && latest <= epoch;
 }
 
+/* Keep a newer neighbour from raising a live pool's serial. Mark the
+   first and last intersecting intervals before moving any entries. */
+typedef struct {
+    const O2nPhysLife *life;
+    uint64_t split[O2N_PHYS_RANGES / 64];
+} PhysCuts;
+
+static void pool_cuts(void *ctx, uint64_t addr, uint64_t size)
+{
+    PhysCuts *cuts = ctx;
+    uint32_t lo, hi;
+    if (!page_bounds(addr, size, &lo, &hi)) {
+        return;
+    }
+    uint32_t first = first_overlap(cuts->life, lo);
+    uint32_t end = first_overlap(cuts->life, hi - 1);
+    if (end < cuts->life->count && cuts->life->ranges[end].first < hi) {
+        end++;
+    }
+    if (first < end) {
+        cuts->split[first / 64] |= UINT64_C(1) << (first % 64);
+        if (end < cuts->life->count) {
+            cuts->split[end / 64] |= UINT64_C(1) << (end % 64);
+        }
+    }
+}
+
 static void open_ranges(O2nPhysLife *life, uint32_t at, uint32_t n)
 {
     for (uint32_t i = life->count; i > at; i--) {
@@ -147,10 +174,15 @@ void o2n_phys_mapped(O2nPhysLife *life, uint64_t addr, uint64_t size, uint64_t a
        GPU pools. A replacement page still advances the span's maximum.
        Partial unmaps still split at the exact requested page boundaries. */
     if (gaps > O2N_PHYS_RANGES - life->count) {
+        PhysCuts cuts = {.life = life};
+        if (life->pools) {
+            life->pools(pool_cuts, &cuts);
+        }
         uint32_t out = 0;
         for (uint32_t i = 0; i < life->count; i++) {
             O2nPhysRange cur = r[i];
-            if (out && r[out - 1].end == cur.first && cur.end - r[out - 1].first <= 1024) {
+            if (out && !(cuts.split[i / 64] & (UINT64_C(1) << (i % 64))) &&
+                r[out - 1].end == cur.first && cur.end - r[out - 1].first <= 1024) {
                 O2nPhysRange *prev = &r[out - 1];
                 prev->end = cur.end;
                 prev->root = 0;

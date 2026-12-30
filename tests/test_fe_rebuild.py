@@ -30,9 +30,9 @@ def mappings():
 class RebuildTests(unittest.TestCase):
     def test_rules(self):
         rows = mappings()
-        self.assertEqual(len(rows), 400)
+        self.assertEqual(len(rows), 466)
         self.assertEqual(len({(o, k) for o, k, _ in rows}), len(rows))
-        self.assertEqual(len({v for _, _, v in rows}), 370)
+        self.assertEqual(len({v for _, _, v in rows}), 434)
         covered = set(fe.CENTERED_FORWARD) | set(fe.CENTERED_DEFERRED)
         self.assertEqual(len(covered), 55)
         for mode in ('fast', 'perf2'):
@@ -47,10 +47,12 @@ class RebuildTests(unittest.TestCase):
         self.assertEqual(options["spcf:noshadow"], "off")
         no_shadow = {k for o, k, _ in rows if o == "spcf:noshadow"}
         self.assertEqual(no_shadow, fe.NOSHADOW_KEYS)
-        self.assertEqual(len(no_shadow), 111)
+        self.assertEqual(len(no_shadow), 149)
         self.assertTrue(set(fe.CENTERED_DEFERRED) <= no_shadow)
         self.assertTrue({k for o, k, _ in rows if o == "spcf:perf2"} <= no_shadow)
-        self.assertTrue(no_shadow <= {k for o, k, _ in rows if o == "spcf:ultra"})
+        self.assertEqual(by_opt['spcf:ultra', '35d12d6f98fa05e2'], 'dcea0d498851806c')
+        self.assertEqual(by_opt['spcf:noshadow', '1eb211a364c3cb36'], '21eedc23af7513a1')
+        self.assertEqual(no_shadow, {k for o, k, _ in rows if o == "spcf:ultra"})
         for key in fe.CENTERED_DEFERRED:
             if key != fe.DEFERRED:
                 self.assertEqual(by_opt['spcf:perf2', key], by_opt['spcf:ultra', key])

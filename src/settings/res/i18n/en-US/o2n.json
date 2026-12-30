@@ -486,6 +486,7 @@
       "use_fsr_1_to_upscale_and_sharpen_the_scene": "Use FSR 1 to upscale and sharpen the scene.",
       "use_only_the_edge_adaptive_scaling_pass_of_fsr_1_without_sharpening": "Use only the edge-adaptive scaling pass of FSR 1, without sharpening.",
       "scale_and_sharpen_the_scene_in_one_pass_with_amd_cas": "Scale and sharpen the scene in one pass with AMD CAS.",
+      "scale_the_scene_with_five_catmull_rom_samples_without_extra_sharpening": "Scale the scene with five Catmull-Rom samples without extra sharpening.",
       "use_five_catmull_rom_samples_with_adaptive_sharpening_to_keep_edges_clear": "Use five Catmull-Rom samples with adaptive sharpening to keep edges clear.",
       "render_ui_and_scene_composition_at_1280x720_to_save_vram_and_boost_fps": "Render UI and scene composition at 1280x720 to save VRAM and boost FPS.",
       "keep_the_game_s_original_1920x1080_output_and_ui_resolution": "Keep the game's original 1920x1080 output and UI resolution.",

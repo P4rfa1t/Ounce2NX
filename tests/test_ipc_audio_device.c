@@ -17,6 +17,8 @@ enum {
     CLONE_EX = 7,
     UNRELATED = 8,
     EVENT = 9,
+    RENDERER = 10,
+    MANUAL_RENDERER = 11,
     SFCI = 0x49434653,
     SFCO = 0x4f434653,
     REv_AT = 0x40764552,
@@ -234,6 +236,129 @@ static bool log_contains(const char *part)
     return false;
 }
 
+typedef struct {
+    Message expected;
+    size_t revision_offset;
+    uint32_t retry_revision;
+    uint32_t reply_handle;
+    unsigned sends;
+} RendererRequest;
+
+static uint32_t renderer_send(void *ctx, uint32_t handle, void *buf, size_t cap)
+{
+    RendererRequest *r = ctx;
+    uint8_t *msg = buf;
+    assert(handle == MANAGER && cap == sizeof(Message));
+    assert(!r->sends || (r->sends == 1 && r->retry_revision));
+    if (r->sends) {
+        o2n_wr32(r->expected + r->revision_offset, r->retry_revision);
+    }
+    /* Compare the entire request, including the context and any copy handles. */
+    assert(memcmp(msg, r->expected, cap) == 0);
+    if (!r->sends++ && r->retry_revision) {
+        memset(msg, 0, cap);
+        o2n_wr32(msg + 4, 8);
+        o2n_wr32(msg + 16, SFCO);
+        o2n_wr32(msg + 24, 0xc0299);
+    } else if (r->reply_handle) {
+        handle_reply(msg, r->reply_handle, false);
+    } else {
+        memset(msg, 0, cap);
+        o2n_wr32(msg + 4, 10);
+        o2n_wr32(msg + 16, SFCO);
+        o2n_wr64(msg + 32, 0x400000);
+    }
+    return 0;
+}
+
+static void renderer_request(uint32_t cmd, uint32_t revision, uint32_t first,
+                             uint32_t retry, uint32_t reply_handle)
+{
+    Message msg;
+    O2nIpcCall call;
+    bool open = cmd == 0 || cmd == 3;
+    uint32_t args = cmd == 4 ? 16 : open ? 0x48 : 0x34;
+    request(msg, 6, cmd, args);
+    size_t payload = 32;
+    if (open) {
+        memmove(msg + 32, msg + 16, 16);
+        payload += 16;
+        o2n_wr32(msg + 4, o2n_rd32(msg + 4) | 0x80000000u);
+        o2n_wr32(msg + 8, 5); /* PID and two copy handles */
+        o2n_wr32(msg + 20, 0x1234);
+        o2n_wr32(msg + 24, 0xffff8001u);
+        o2n_wr64(msg + payload + 0x38, 0x400000);
+    }
+    size_t rev_off = payload + (cmd == 4 ? 0 : 0x30);
+    memcpy(msg + payload + args - 8, cookie, sizeof(cookie));
+    o2n_wr32(msg + rev_off, revision);
+    RendererRequest r = {.revision_offset = rev_off, .retry_revision = retry,
+                         .reply_handle = reply_handle};
+    memcpy(r.expected, msg, sizeof(msg));
+    o2n_wr32(r.expected + rev_off, first);
+    begin(&call, MANAGER, msg, sizeof(msg));
+    call.send = renderer_send;
+    call.send_ctx = &r;
+    uint32_t rc = local(&call, msg, sizeof(msg)) ? call.local_kernel_rc
+                                                 : renderer_send(&r, MANAGER, msg, sizeof(msg));
+    assert(!rc && !call.local && call.arg_changed);
+    o2n_ipc_end(&call, rc, msg, sizeof(msg), O2N_TRACE_OFF);
+    assert(!call.result && r.sends == (retry ? 2u : 1u));
+    if (cmd == 1) {
+        assert(o2n_rd64(msg + 32) == 0x400000);
+    }
+}
+
+static void check_update_revision(uint32_t handle, uint32_t cmd, uint32_t revision, uint32_t expected)
+{
+    Message msg;
+    O2nIpcCall call;
+    memset(update_in, 0, sizeof(update_in));
+    memset(update_out, 0, sizeof(update_out));
+    o2n_wr32(update_in, REV_AT); /* header already normalized by an earlier update */
+    o2n_wr32(update_in + 4, 0x10);
+    o2n_wr32(update_in + 0x3c, 0x50);
+    o2n_wr32(update_in + 0x40, revision);
+    o2n_wr32(update_out, expected);
+    o2n_wr32(update_out + 0x3c, 0x40);
+    request(msg, 4 | (1u << 20) | (1u << 24), cmd, 0);
+    memmove(msg + 32, msg + 16, 16);
+    map_descriptor(msg + 8, (uintptr_t)update_in, sizeof(update_in));
+    map_descriptor(msg + 20, (uintptr_t)update_out, sizeof(update_out));
+    begin(&call, handle, msg, sizeof(msg));
+    assert(call.arg_changed && !call.aud_refused && !local(&call, msg, sizeof(msg)));
+    assert(o2n_rd32(update_in) == expected && o2n_rd32(update_in + 0x40) == expected);
+    handle_reply(msg, 0, false);
+    o2n_ipc_end(&call, 0, msg, sizeof(msg), O2N_TRACE_OFF);
+    assert(!call.result);
+}
+
+static void check_renderer_downgrade(void)
+{
+    o2n_ipc_set_readable(audio_readable);
+    o2n_ipc_set_writable(audio_readable);
+    o2n_ipc_reset();
+    open_devices();
+    renderer_request(1, REv_AT, REV_AT, 0, 0);
+    renderer_request(0, REv_AT, REV_AT, 0, RENDERER);
+    check_update_revision(RENDERER, 4, REv_AT, REV_AT);
+
+    const uint32_t commands[] = {1, 0, 3, 4};
+    const uint32_t handles[] = {0, RENDERER, MANUAL_RENDERER, DEVICE};
+    for (unsigned i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        o2n_ipc_reset();
+        open_devices();
+        renderer_request(commands[i], REv_AT, REV_AT, REV_15, handles[i]);
+        assert(log_contains("REV@ rejected (0xc0299), clamping to REV?"));
+        for (unsigned j = 0; j < sizeof(commands) / sizeof(commands[0]); j++) {
+            renderer_request(commands[j], REV_AT, REV_15, 0, handles[j]);
+        }
+        check_acquire(DEVICE);
+        check_update_revision(RENDERER, 4, REv_AT, REV_15);
+        check_update_revision(MANUAL_RENDERER, 10, REV_AT, REV_15);
+    }
+}
+
 static void audio_update(uint32_t state, uint32_t consumed, uint32_t result, uint32_t out_size)
 {
     Message msg;
@@ -408,9 +533,13 @@ static void slice(uint8_t *field, unsigned off, unsigned len)
     o2n_wr64(field + 8, len);
 }
 
-static void check_stage(uint32_t rev, unsigned shift)
+static void check_stage(uint32_t rev, unsigned shift, bool downgrade)
 {
     o2n_ipc_reset();
+    if (downgrade) {
+        open_devices();
+        renderer_request(1, REv_AT, REV_AT, REV_15, 0);
+    }
     o2n_ipc_name_handle(UNRELATED, "audren:u:0");
     o2n_ipc_set_readable(stage_read);
     o2n_ipc_set_writable(stage_read);
@@ -433,6 +562,9 @@ static void check_stage(uint32_t rev, unsigned shift)
     o2n_wr32(update_out + 12, 16);
     o2n_wr32(update_out + 0x3c, sizeof(update_out));
     stage_send();
+    if (downgrade) {
+        assert(o2n_rd32(update_in) == REV_15 && o2n_rd32(update_in + 0x40) == REV_15);
+    }
     assert(o2n_rd64(update_in + 0x50) == (uintptr_t)compact);
     assert(o2n_rd64(update_in + 0x58) == sizeof(compact) && !direct);
     stage_reply(5, 0, 0);
@@ -1019,10 +1151,12 @@ int main(void)
     check_passthrough(OTHER_DEVICE, msg, sizeof(msg));
     request(msg, 6, 16, 8);
     check_passthrough(OTHER_DEVICE, msg, sizeof(msg));
+    check_renderer_downgrade();
     check_dsp_pool(REV_6, REV_6, 0x170);
     check_dsp_pool(REv_AT, REV_15, 0x188);
-    check_stage(REV_6, 0);
-    check_stage(REv_AT, 0x18);
+    check_stage(REV_6, 0, false);
+    check_stage(REv_AT, 0x18, false);
+    check_stage(REv_AT, 0x18, true);
     check_stage_multipool();
     check_raiders_audio(true, true);
     check_raiders_audio(false, false);

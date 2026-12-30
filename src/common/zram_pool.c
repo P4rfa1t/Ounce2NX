@@ -58,14 +58,6 @@ static unsigned payload_bytes(const O2nZramPage *p)
     return p->bytes == UINT16_MAX ? CHUNK : p->bytes;
 }
 
-/* Only override the incompressible cooldown. Other heat and ownership
-   checks still apply. The legacy scatter slots cannot hold a full chunk. */
-static bool raw_capable(const O2nZramCard *c, bool fallback)
-{
-    return c && (fallback || c->raw_pressure) && !c->disabled && c->slot_bytes == CHUNK &&
-           c->log.taken < c->log.nslots;
-}
-
 static uint32_t *raw_id(O2nZramCard *c, unsigned slot)
 {
     return slot < O2N_CARD_BATCH ? &c->raw_id[slot] :
@@ -78,15 +70,19 @@ static uint8_t *raw_data(O2nZramCard *c, unsigned slot)
            ((O2nZramCardStorage *)c)->raw[slot - O2N_CARD_BATCH];
 }
 
-static unsigned raw_slot(O2nZramCard *c, bool fallback)
+static unsigned raw_slot(O2nZramCard *c, bool fallback, unsigned bytes)
 {
-    if (raw_capable(c, fallback)) {
+    if (c && !c->disabled && c->slot_bytes == CHUNK && c->log.taken < c->log.nslots) {
         /* Keep part of the staging pool for denied slab stores.
            Incompressible pages can stay mapped until the writer drains it. */
         unsigned slots = o2n_zram_raw_slots(c);
         unsigned reserve = slots > O2N_CARD_BATCH ? O2N_CARD_RAW_RESERVE : 1;
         unsigned limit = fallback ? slots : slots - reserve;
-        if (c->raw_pending < limit && c->raw_pending < c->log.nslots - c->log.taken) {
+        /* Existing staged records may need pairs. A compressed fallback
+           can still use the final isolated half-page. */
+        unsigned need = 1u + (bytes > o2n_card_stride(c));
+        unsigned reserved = c->raw_pending * (c->packed_log ? 2u : 1u);
+        if (c->raw_pending < limit && reserved + need <= c->log.nslots - c->log.taken) {
             for (unsigned i = 0; i < slots; i++) {
                 if (!*raw_id(c, i)) {
                     return i;
@@ -263,7 +259,7 @@ bool o2n_zram_mature_mode(O2nZram *z, uint64_t a, uint16_t now, bool urgent, boo
        interval in background scans only. Urgent reclaim can still use them. */
     if (p->flags & FAST_REFAULT) {
         int16_t elapsed = (int16_t)(uint16_t)(now - p->tag);
-        unsigned density = o2n_heat_density(&z->heat_stats, (uint32_t)(p - z->pages), now);
+        unsigned density = z->hot_backoff ? o2n_heat_density(&z->heat_stats, (uint32_t)(p - z->pages), now) : 0;
         if (elapsed < (density >= 6 ? 120 : p->heat > 1 ? 90 : 60)) {
             z->age_skips += !urgent;
             return urgent;
@@ -286,7 +282,7 @@ bool o2n_zram_mature_mode(O2nZram *z, uint64_t a, uint16_t now, bool urgent, boo
 
 static O2nRecordWatch *watch_bucket(const O2nZram *z, uint64_t a);
 
-bool o2n_zram_eligible(O2nZram *z, uint64_t a, uint16_t now)
+bool o2n_zram_sample_eligible(O2nZram *z, uint64_t a, uint16_t now, bool retry_reject)
 {
     O2nZramPage *p = page(z, a);
     if (z->disabled || !p || p->bytes || (p->flags & (OWN | PIN)) != OWN) {
@@ -302,12 +298,26 @@ bool o2n_zram_eligible(O2nZram *z, uint64_t a, uint16_t now)
         }
     }
     if ((p->flags & COOL) && (int16_t)(now - p->tag) < 0 &&
-        (!(p->flags & REJECT) || raw_slot(z->card, false) == UINT_MAX)) {
+        (!(p->flags & REJECT) || !retry_reject)) {
         z->cooldown_hits += !!(p->flags & REJECT);
         return false;
     }
-    p->flags &= ~(COOL | REJECT);
     return true;
+}
+
+bool o2n_zram_eligible(O2nZram *z, uint64_t a, uint16_t now)
+{
+    if (!o2n_zram_sample_eligible(z, a, now, false)) {
+        return false;
+    }
+    page(z, a)->flags &= ~(COOL | REJECT);
+    return true;
+}
+
+bool o2n_zram_rejected(O2nZram *z, uint64_t a, uint16_t now)
+{
+    O2nZramPage *p = page(z, a);
+    return p && (p->flags & REJECT) && (int16_t)(now - p->tag) < 0;
 }
 
 static void cool(O2nZramPage *p, uint16_t now)
@@ -724,6 +734,14 @@ void o2n_zram_card_init_layout(O2nZram *z, O2nZramCard *c, O2nCardLink *links,
     c->slot_bytes = layout == O2N_CARD_LAYOUT_LOG ? O2N_CARDLOG_SLOT : O2N_ZRAM_LIMIT;
     c->capacity = (mib << 20) / c->slot_bytes;
     if (layout == O2N_CARD_LAYOUT_LOG) {
+        /* Use half pages when the file fits the existing slot index.
+           Small standalone cards without extended staging keep legacy runs. */
+        c->packed_log = c->capacity <= O2N_CARD_LOG_SLOTS / 2 &&
+                        (c->capacity == O2N_CARD_LOG_SLOTS / 2 ||
+                         o2n_zram_raw_slots(c) > O2N_CARD_BATCH);
+        if (c->packed_log) {
+            c->capacity *= 2;
+        }
         o2n_cardlog_init(&c->log, c->capacity, c->log_bits, c->log_used);
     } else {
         for (unsigned i = 0; i < c->capacity; i++) {
@@ -742,6 +760,38 @@ static uint16_t recent_age(uint32_t now, uint32_t stamp)
 {
     uint32_t age = now - stamp;
     return age < UINT16_MAX ? age : UINT16_MAX;
+}
+
+/* Unlike the hashed feedback sample, the card link survives collisions
+   and a compression rejection that replaces the page cooldown tag. */
+bool o2n_zram_recent_restore(const O2nZram *z, uint32_t index, uint16_t now, uint64_t left)
+{
+    if (!z->card || !z->card->links || index >= z->count) {
+        return false;
+    }
+    const O2nCardLink *link = &z->card->links[index];
+    return left > (192ull << 20) && link->restored &&
+           recent_age(monotonic_seconds(z, now), link->stamp) < 12;
+}
+
+bool o2n_zram_raw_cold(O2nZram *z, uint64_t a, uint16_t now)
+{
+    O2nZramCard *c = z->card;
+    O2nZramPage *p = page(z, a);
+    if (!p || !c || !c->links ||
+        (p->flags & (NEW_PAGE | FAST_REFAULT)) ||
+        ((p->flags & (COOL | REJECT)) == COOL && (int16_t)(now - p->tag) < 0)) {
+        return false;
+    }
+    uint32_t index = (uint32_t)(p - z->pages);
+    const O2nCardLink *link = &c->links[index];
+    /* A failed urgent compression attempt can replace the page's cooldown
+       tag. Use the restore timestamp, the preceding cooldown tier, and the
+       longest fast-refault extension when admitting a raw write. */
+    unsigned tier = p->heat >= 4 ? 4 : p->heat ? p->heat - 1 : 0;
+    unsigned quiet_seconds = (30u << tier) + 120u;
+    return !o2n_heat_density(&z->heat_stats, index, now) &&
+           (!link->restored || monotonic_seconds(z, now) - link->stamp >= quiet_seconds);
 }
 
 static void enqueue(O2nZramCard *c, uint32_t id, uint32_t now)
@@ -779,13 +829,13 @@ static void unlink_page(O2nZramCard *c, uint32_t id)
     link->prev = link->next = 0;
 }
 
-static void free_card_slot(O2nZramCard *c, uint32_t slot)
+static void free_card_slot(O2nZramCard *c, uint32_t slot, unsigned bytes)
 {
     if (slot >= c->capacity) {
         return;
     }
     if (c->log.nslots) {
-        o2n_cardlog_free(&c->log, slot, 1);
+        o2n_card_free_record(c, slot, bytes);
     } else {
         c->crc_or_next[slot] = c->free_slot;
         c->free_slot = slot;
@@ -987,7 +1037,7 @@ static void release(O2nZram *z, O2nZramPage *p)
             return;
         }
         if (p->slab >= SLABS) {
-            free_card_slot(c, card_slot(p));
+            free_card_slot(c, card_slot(p), payload_bytes(p));
             for (unsigned j = 0; j < O2N_CARD_STAGES; j++) {
                 if (c->staged[j] == id) {
                     c->staged[j] = 0;
@@ -1272,7 +1322,16 @@ bool o2n_zram_card_begin_mode(O2nZram *z, uint16_t now, bool urgent, unsigned li
         return false;
     }
     uint32_t first = c->free_slot;
-    if (log) {
+    if (log && c->packed_log) {
+        unsigned n = 0;
+        for (unsigned i = 0; i < count; i++) {
+            uint32_t id = c->writes[i].id, slot;
+            if (o2n_card_take_record(c, payload_bytes(&z->pages[id - 1]), &slot)) {
+                c->writes[n++] = (O2nCardWrite){.id = id, .slot = slot};
+            }
+        }
+        count = n;
+    } else if (log) {
         count = o2n_cardlog_take(&c->log, count, &first);
     } else {
         c->free_slot = c->crc_or_next[first];
@@ -1280,7 +1339,9 @@ bool o2n_zram_card_begin_mode(O2nZram *z, uint16_t now, bool urgent, unsigned li
     for (unsigned i = 0; i < count; i++) {
         O2nCardWrite *w = &c->writes[i];
         O2nZramPage *p = &z->pages[w->id - 1];
-        w->slot = first + i;
+        if (!c->packed_log) {
+            w->slot = first + i;
+        }
         w->bytes = payload_bytes(p);
         uint8_t *dst = c->buffer + i * c->slot_bytes;
         o2n_memcpy(dst, p->slab == RAW_PENDING ? raw_data(c, p->offset) : data(z, p), w->bytes);
@@ -1314,7 +1375,7 @@ uint64_t o2n_zram_card_finish(O2nZram *z, bool durable)
             !p->bytes || payload_bytes(p) != w->bytes ||
             (p->slab >= SLABS && p->slab != RAW_PENDING) ||
             w->slot >= c->capacity) {
-            free_card_slot(c, w->slot);
+            free_card_slot(c, w->slot, w->bytes);
             continue;
         }
         /* Compaction can move the original while I/O runs. Release its
@@ -1609,8 +1670,10 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
     unsigned slot = index % O2N_ZRAM_RECENT;
     uint32_t stamp = monotonic_seconds(z, now);
     bool from_card = p->slab >= SLABS && p->slab != RAW_PENDING;
-    if (z->hot_backoff && (fault || from_card)) {
+    if ((z->hot_backoff || z->card) && (fault || from_card)) {
         o2n_heat_touch(&z->heat_stats, index, now, from_card ? 4 : 2);
+    }
+    if (z->hot_backoff && (fault || from_card)) {
         if (from_card) {
             z->heat_stats.card_back++;
             p->flags |= FAST_REFAULT;
@@ -1653,19 +1716,22 @@ uint32_t o2n_zram_restore(O2nZram *z, uint64_t a, uint16_t now, bool fault)
 
 static O2nReclaimResult save_impl(O2nZram *z, O2nGiveback *g, uint64_t a,
                                   uint16_t now, const O2nReclaimOps *ops,
-                                  bool hashed, uint64_t hash)
+                                  bool hashed, uint64_t hash, O2nRawSpill *raw)
 {
+    bool cold = z && z->card && o2n_zram_raw_cold(z, a, now);
+    bool raw_cold = raw && raw->pass_left && raw->window_left && cold &&
+                    o2n_card_raw_stage_ready(z->card);
     if (!z || !z->arena || !z->map || (z->card && !z->card->links) || !g || !g->bits ||
         !ops || !ops->plain || !ops->protect || !ops->all_zero || !ops->unmap ||
         !a || (a & (CHUNK - 1)) || a - g->base >= g->size ||
-        !o2n_zram_eligible(z, a, now) || o2n_gb_is_out(g, a) || !ops->plain(a, CHUNK)) {
+        !o2n_zram_sample_eligible(z, a, now, raw_cold) || o2n_gb_is_out(g, a) || !ops->plain(a, CHUNK)) {
         return O2N_RECLAIM_BUSY;
     }
     O2nZramPage *p = page(z, a);
     if (!p) {
         return O2N_RECLAIM_BUSY;
     }
-    p->flags &= ~(NEW_PAGE | FAST_REFAULT);
+    p->flags &= ~(COOL | REJECT | NEW_PAGE | FAST_REFAULT);
     const uint8_t *src = (const uint8_t *)(uintptr_t)a;
     uint64_t before = hashed ? hash : o2n_gb_hash(src, CHUNK);
     if (ops->protect(a, CHUNK, false)) {
@@ -1682,10 +1748,11 @@ static O2nReclaimResult save_impl(O2nZram *z, O2nGiveback *g, uint64_t a,
         goto race;
     }
     uint32_t stamp = monotonic_seconds(z, now);
+    bool staged_cold_raw = false;
     if (!zero) {
         int bytes = LZ4_compress_fast_extState(&stream, (const char *)src, (char *)scratch,
                                                CHUNK, sizeof(scratch), 2);
-        bool fallback = false;
+        bool fallback = false, denied = false;
         if (bytes > 0) {
             bool valid = LZ4_decompress_safe((const char *)scratch, (char *)check, bytes, CHUNK) == CHUNK;
             verified = valid ? o2n_gb_hash(check, CHUNK) : 0;
@@ -1694,19 +1761,22 @@ static O2nReclaimResult save_impl(O2nZram *z, O2nGiveback *g, uint64_t a,
                 goto race;
             }
             p->tag = (uint16_t)before;
+            uint64_t before_denied = z->slab_denied;
             fallback = !store(z, p, bytes, stamp);
+            denied = z->slab_denied != before_denied;
         }
         /* A full or guarded slab must not prevent a pressure spill. The
            preallocated raw batch keeps a complete copy even if SD fails. */
-        unsigned slot = bytes <= 0 || fallback ? raw_slot(z->card, fallback) : UINT_MAX;
+        unsigned slot = UINT_MAX;
+        if ((bytes <= 0 && raw_cold) || fallback) {
+            slot = raw_slot(z->card, fallback, fallback ? (unsigned)bytes : CHUNK);
+        }
         bool emergency = false;
         if (fallback && slot != UINT_MAX) {
             O2nZramCard *c = z->card;
-            uint32_t used = c->log.taken + c->raw_pending;
+            uint32_t used = c->log.taken + c->raw_pending * (c->packed_log ? 2u : 1u);
             emergency = used >= c->capacity * 3 / 4;
-            if ((emergency && (!c->raw_emergency || used >= c->capacity * 7 / 8 ||
-                               o2n_card_pending(c))) ||
-                c->fallback_chunks >= (1536ull << 20) / CHUNK) {
+            if (o2n_card_pending(c) || (emergency && (!cold || (!denied && !c->raw_emergency)))) {
                 __atomic_add_fetch(&c->fallback_denied, 1, __ATOMIC_RELAXED);
                 slot = UINT_MAX;
             }
@@ -1714,8 +1784,16 @@ static O2nReclaimResult save_impl(O2nZram *z, O2nGiveback *g, uint64_t a,
         if (slot != UINT_MAX) {
             O2nZramCard *c = z->card;
             uint8_t *staged = raw_data(c, slot);
-            o2n_memcpy(staged, src, CHUNK);
-            verified = o2n_gb_hash(staged, CHUNK);
+            /* Preserve the verified LZ4 payload on packed logs. */
+            bool packed = fallback && c->packed_log;
+            if (packed) {
+                o2n_memcpy(staged, scratch, bytes);
+                verified = o2n_lz4_decompress(staged, bytes, check, CHUNK) == CHUNK
+                               ? o2n_gb_hash(check, CHUNK) : 0;
+            } else {
+                o2n_memcpy(staged, src, CHUNK);
+                verified = o2n_gb_hash(staged, CHUNK);
+            }
             if (verified != before) {
                 goto race;
             }
@@ -1723,9 +1801,10 @@ static O2nReclaimResult save_impl(O2nZram *z, O2nGiveback *g, uint64_t a,
             __atomic_add_fetch(&c->raw_pending, 1, __ATOMIC_RELAXED);
             p->slab = RAW_PENDING;
             p->offset = slot;
-            p->bytes = UINT16_MAX;
+            p->bytes = packed ? bytes : UINT16_MAX;
             p->tag = (uint16_t)before;
             z->chunks++;
+            staged_cold_raw = !fallback;
             if (fallback) {
                 __atomic_add_fetch(&c->fallback_chunks, 1, __ATOMIC_RELAXED);
                 if (emergency) {
@@ -1737,13 +1816,6 @@ static O2nReclaimResult save_impl(O2nZram *z, O2nGiveback *g, uint64_t a,
             z->failures++;
             return ops->protect(a, CHUNK, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_NOT_ZERO;
         } else if (bytes <= 0) {
-            if (raw_capable(z->card, false)) {
-                /* The raw staging batch is temporarily full while the SD
-                   writer flushes. Keep the chunk eligible for the next pass
-                   without applying incompressible reject cooldowns. */
-                return ops->protect(a, CHUNK, true) ? O2N_RECLAIM_RESTORE_FAILED
-                                                    : O2N_RECLAIM_NOT_ZERO;
-            }
             unsigned tier = (p->flags & TIER) >> 3;
             z->skips++;
             z->repeats += tier != 0;
@@ -1763,6 +1835,10 @@ static O2nReclaimResult save_impl(O2nZram *z, O2nGiveback *g, uint64_t a,
     }
     O2nReclaimResult result = o2n_gb_publish(g, a, CHUNK, ops);
     if (result == O2N_RECLAIM_DONE) {
+        if (staged_cold_raw) {
+            raw->pass_left--;
+            raw->window_left--;
+        }
         if (!zero) {
             uint32_t index = (uint32_t)(p - z->pages);
             z->heat_stats.cold_saves++;
@@ -1817,7 +1893,7 @@ race:
 O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t a,
                                uint16_t now, const O2nReclaimOps *ops)
 {
-    return save_impl(z, g, a, now, ops, false, 0);
+    return save_impl(z, g, a, now, ops, false, 0, NULL);
 }
 
 O2nReclaimResult o2n_zram_save_kept(O2nZram *z, O2nGiveback *g, const O2nGbKeep *k,
@@ -1833,9 +1909,10 @@ O2nReclaimResult o2n_zram_save_kept(O2nZram *z, O2nGiveback *g, const O2nGbKeep 
 }
 
 O2nReclaimResult o2n_zram_save_hashed(O2nZram *z, O2nGiveback *g, uint64_t a,
-                                      uint16_t now, const O2nReclaimOps *ops, uint64_t hash)
+                                     uint16_t now, const O2nReclaimOps *ops, uint64_t hash,
+                                     O2nRawSpill *raw)
 {
-    return save_impl(z, g, a, now, ops, true, hash);
+    return save_impl(z, g, a, now, ops, true, hash, raw);
 }
 
 uint32_t o2n_zram_back(O2nZram *z, O2nGiveback *g, uint64_t addr, uint64_t size,

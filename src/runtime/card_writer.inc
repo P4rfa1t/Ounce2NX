@@ -51,13 +51,14 @@ static bool card_read_slot(O2nZramCard *c, uint32_t slot, uint8_t *data,
                            uint32_t bytes, uint32_t crc)
 {
     if (!g_card.open || !c || !data || slot >= c->capacity ||
-        !o2n_card_payload_valid(bytes, c->slot_bytes)) {
+        !o2n_card_payload_valid(bytes, c->slot_bytes) ||
+        (bytes - 1) / o2n_card_stride(c) >= c->capacity - slot) {
         return false;
     }
     /* Only the reader uses input. Writer readback and speculative reads
        must not start a quiet window. */
     bool demand = data == c->input && o2n_card_pending(c);
-    s64 offset = (s64)slot * c->slot_bytes;
+    s64 offset = (s64)slot * o2n_card_stride(c);
     uint64_t queued = 0;
     if (demand) {
         queued = armGetSystemTick();
@@ -129,7 +130,7 @@ static bool card_write_pieces(const O2nZramCard *c, uint32_t slot, const uint8_t
 {
     if (!g_card.open || !c || !data || !bytes || !c->slot_bytes || slot >= c->capacity ||
         bytes > O2N_CARD_BATCH * c->slot_bytes ||
-        (bytes - 1) / c->slot_bytes >= c->capacity - slot) {
+        (bytes - 1) / o2n_card_stride(c) >= c->capacity - slot) {
         return false;
     }
     for (uint32_t done = 0; done < bytes;) {
@@ -142,7 +143,7 @@ static bool card_write_pieces(const O2nZramCard *c, uint32_t slot, const uint8_t
         uint64_t start = armGetSystemTick();
         g_card_dirty = true; /* A failed write may still have written a prefix. */
         __atomic_store_n(&g_o2n_cardq.writing, 1, __ATOMIC_RELEASE);
-        bool ok = R_SUCCEEDED(fsFileWrite(&g_card.file, (s64)slot * c->slot_bytes + done,
+        bool ok = R_SUCCEEDED(fsFileWrite(&g_card.file, (s64)slot * o2n_card_stride(c) + done,
                                           data + done, n, 0));
         card_store_end(start);
         mutexUnlock(&g_card_file_lock);
@@ -181,7 +182,7 @@ static void card_write_loop(void)
                   c->slot_bytes <= sizeof(c->buffer) / O2N_CARD_BATCH;
         for (unsigned i = 0; ok && i < count; i++) {
             O2nCardWrite *w = &c->writes[i];
-            if (w->slot >= c->capacity || (!c->heap.write_active && w->slot != slot + i) ||
+            if (w->slot >= c->capacity || (!c->packed_log && !c->heap.write_active && w->slot != slot + i) ||
                 !o2n_card_payload_valid(w->bytes, c->slot_bytes)) {
                 ok = false;
                 break;
@@ -194,7 +195,7 @@ static void card_write_loop(void)
         __atomic_store_n(&g_card_start, started, __ATOMIC_RELEASE);
         __atomic_store_n(&g_card_io, 2, __ATOMIC_RELEASE);
         uint64_t write_pause_ns = 0;
-        if (c->heap.write_active) {
+        if (c->packed_log || c->heap.write_active) {
             /* Sparse heap records share a flush. Never write slot padding or
                reset the reader yield budget between records. */
             for (unsigned i = 0; ok && i < count; i++) {

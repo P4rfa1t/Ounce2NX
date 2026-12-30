@@ -124,13 +124,6 @@ uint64_t o2n_reclaim_burst_gpu_backing(uint64_t needed_bytes, uint64_t burst_hin
                                        uint32_t frame_id, uint64_t deadline,
                                        bool final_retry, bool *busy);
 
-/* Above the low watermark an OOM wake may just mean a blocked restore.
-   Bound the supervisor sweep, not the caller's own emergency deadline. */
-static inline uint64_t o2n_reclaim_slice_ns(bool failed, bool service, uint64_t available)
-{
-    return failed && !service && available >= (128ull << 20) ? 16000000ull : 0;
-}
-
 /* Regular supervisor pauses share the budget with their setup. A single
    protect/scan/unmap operation must still finish before threads resume. */
 #define O2N_RECLAIM_BG_PAUSE_NS 2000000ull

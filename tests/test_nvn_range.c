@@ -3,11 +3,13 @@
 #include <stdint.h>
 
 #include "nvn_range.h"
+#include "o2n/blockkeep.h"
 #include "nvn_push_buffers.h"
 #include "o2n/nvn_guard.h"
 #include "o2n/nvn_vmap.h"
 #include "o2n/giveback.h"
 #include "o2n/gpumap.h"
+#include "o2n/gfx.h"
 
 #define CHUNK O2N_GB_CHUNK
 #define WINDOW (1ull << NVN_RANGE_SHIFT)
@@ -854,6 +856,13 @@ static void window_pin_race(void)
 static void pool_failure_safety(void)
 {
     const uint64_t end = 1ull << 40;
+    /* Elliot map load: reject a missing base even before failed_pool()
+       publishes its high-water mark. Preserve a real low mapping. */
+    const uint32_t tic[8] = {0, 0x525000};
+    assert(!o2n_nvn_image_address(0, tic[1], CHUNK));
+    assert(!o2n_nvn_tic_valid(o2n_nvn_tic_address(tic), o2n_nvn_tic_limit(0), low_span));
+    assert(o2n_nvn_bad_binding(1, false, 0, tic, o2n_nvn_tic_limit(2 * WINDOW), low_span));
+    assert(o2n_nvn_tic_valid(WINDOW, o2n_nvn_tic_limit(0), low_span));
     assert(!o2n_nvn_image_address(0, 0xd0000, CHUNK));
     assert(!o2n_nvn_image_address(UINT64_MAX, 0xd0000, CHUNK));
     assert(!o2n_nvn_image_address(end - CHUNK, CHUNK, CHUNK));
@@ -876,8 +885,65 @@ static void pool_failure_safety(void)
     assert(!o2n_nvn_opaque_texture_op(0xc0380000));
 }
 
+static void mip_and_inline_copies(void)
+{
+    const NvnCopyRegion whole = {.width = 128, .height = 128, .depth = 1};
+    O2nNvnCopyMip src, dst;
+    assert(o2n_nvn_copy_mip(&src, 128, 128, 0, 4, 4, 8, 2, 1u << 20, &whole));
+    assert(o2n_nvn_copy_mip(&dst, 256, 256, 1, 4, 4, 8, 3, 1u << 20, &whole));
+    assert(src.offset == 0 && dst.offset == 32768 && src.bytes == 8192);
+    assert(o2n_nvn_copy_whole_mip(&src, &dst, &whole, &whole, 4, 4));
+    assert(o2n_nvn_copy_inline_fill(BASE, 20u << 10));
+    assert(o2n_nvn_copy_inline_fill(BASE, O2N_COPY_INLINE_FILL_MAX));
+    assert(!o2n_nvn_copy_inline_fill(BASE, O2N_COPY_INLINE_FILL_MAX + 4));
+    assert(!o2n_nvn_copy_inline_fill(0, 4));
+    assert(!o2n_nvn_copy_inline_fill(BASE + 1, 4));
+    assert(!o2n_nvn_copy_inline_fill(BASE, 0));
+    assert(!o2n_nvn_copy_inline_fill(BASE, 6));
+}
+
+static void private_compression(void)
+{
+    const uint32_t flags = NVN_POOL_GPU_CACHED | NVN_POOL_CPU_NO_ACCESS | NVN_POOL_COMPRESSIBLE;
+    /* The original allocation fits exactly. Its offset and size need
+       not accommodate a compressed 64 KiB page in the pool. */
+    assert(o2n_nvn_own_candidate(HW_SIZE, flags, 4096, 61440, 65536));
+    assert(o2n_nvn_own_candidate(HW_MAPPING, flags, 0, 65536, 65536));
+    assert(!o2n_nvn_own_candidate(HW_CPU, flags, 0, 65536, 65536));
+    assert(!o2n_nvn_own_candidate(HW_STORE, flags, 0, 65536, 65536));
+    assert(!o2n_nvn_own_candidate(HW_FORMAT, flags, 0, 65536, 65536));
+    assert(!o2n_nvn_own_candidate(HW_SIZE, flags | NVN_POOL_CPU_CACHED, 0, 65536, 65536));
+    assert(!o2n_nvn_own_candidate(HW_SIZE, flags | NVN_POOL_VIRTUAL, 0, 65536, 65536));
+    assert(!o2n_nvn_own_candidate(HW_SIZE, flags, 4097, 61440, 65536));
+    assert(!o2n_nvn_own_candidate(HW_SIZE, flags, UINT64_MAX, 1, 65536));
+
+    /* A cached or uncached pointer can outlive initialization. Neither
+       an untouched range nor a later layout failure grants exclusivity. */
+    const uint32_t cpu[] = {NVN_POOL_CPU_CACHED, NVN_POOL_CPU_UNCACHED, 0};
+    for (unsigned i = 0; i < sizeof(cpu) / sizeof(cpu[0]); ++i) {
+        uint32_t pool = (flags & ~NVN_POOL_CPU_NO_ACCESS) | cpu[i];
+        assert(!o2n_nvn_own_candidate(HW_CPU, pool, 0, CHUNK, CHUNK));
+        assert(!o2n_nvn_own_candidate(HW_SIZE, pool, 0, CHUNK, CHUNK));
+        assert(!o2n_nvn_own_candidate(HW_MAPPING, pool, 0, CHUNK, CHUNK));
+    }
+    assert(!o2n_nvn_own_conflict(4096, 4096, 0, 4096));
+    assert(!o2n_nvn_own_conflict(4096, 4096, 8192, 4096));
+    assert(o2n_nvn_own_conflict(4096, 4096, 4096, 4096));
+    assert(o2n_nvn_own_conflict(4096, 4096, 0, 4097));
+    assert(o2n_nvn_own_conflict(4096, 4096, 8191, 1));
+    assert(o2n_nvn_own_conflict(4096, 4096, -1, 1));
+    assert(o2n_nvn_own_conflict(4096, 4096, 0, 0));
+
+    const uint32_t mib = 1u << 20;
+    assert(o2n_nvn_own_room(mib, 15 * mib, 16 * mib, 129 * mib));
+    assert(!o2n_nvn_own_room(mib, 15 * mib + 1, 16 * mib, 129 * mib));
+    assert(!o2n_nvn_own_room(mib, 15 * mib, 16 * mib, 129 * mib - 1));
+    assert(!o2n_nvn_own_room(mib, 0, 0, 129 * mib));
+}
+
 int main(void)
 {
+    private_compression();
     /* The CPU-pool reclaim path must still see speculative GPU pins. */
     O2nPremapPins pool_pins = {0};
     unsigned pin = o2n_nvn_pin(&pool_pins, BASE, WINDOW);
@@ -892,6 +958,25 @@ int main(void)
     virtual_extent();
     export_recovery();
     compressed_mip_copy();
+    assert(!o2n_bk_in_heap(BASE, 0, BASE, 4096));
+    assert(!o2n_bk_in_heap(BASE, 8192, BASE - 1, 4096));
+    assert(o2n_bk_in_heap(BASE, 8192, BASE + 4096, 4096));
+    assert(!o2n_bk_in_heap(BASE, 8192, BASE + 4096, 4097));
+    assert(!o2n_bk_in_heap(BASE, 8192, UINT64_MAX, 4096));
+    O2nBlockKeep cache = {0};
+    int index = o2n_bk_add(&cache, BASE, 4096, 3, &cache, BASE);
+    assert(index >= 0 && o2n_bk_find(&cache, BASE, 4096, 3) == index);
+    assert(o2n_bk_find(&cache, BASE, 4096, 2) < 0);
+    assert(o2n_bk_find(&cache, BASE + 4096, 4096, 3) < 0);
+    assert(o2n_bk_find(&cache, BASE, 8192, 3) < 0);
+    assert(!o2n_bk_room(&cache, 4096, 4096));
+    o2n_bk_remove(&cache, index);
+    assert(!cache.n && !cache.bytes);
+    uint32_t dirty = 0x80000003u;
+    assert(o2n_nvn_observe_slots(0x80000006u, &dirty, false) == 0x80000002u);
+    assert(!o2n_nvn_observe_slots(UINT32_MAX, &dirty, false));
+    assert(o2n_nvn_observe_slots(7, &dirty, true) == 7 && !dirty);
+    mip_and_inline_copies();
     failed_offsets();
     assert(o2n_nvn_batch_cap(0, 32, 32, true, true) == 0);
     assert(o2n_nvn_batch_cap(524288, 32, 32, true, true) == 1048576);

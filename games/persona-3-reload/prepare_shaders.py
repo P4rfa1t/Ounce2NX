@@ -785,11 +785,11 @@ def directional_filter(source):
     return lines
 
 
-def material_filter(source):
+def material_filter(source, index=117):
     # The integer material ID differs from 20 by at least one on a mismatch.
     lines = source.copy()
-    lines[117] = lines[117].replace("abs(float(floatBitsToUint(temp_6)) + -20.0) > 9.99999975E-06",
-                                    "floatBitsToUint(temp_6) != 20u")
+    lines[index] = lines[index].replace("abs(float(floatBitsToUint(temp_6)) + -20.0) > 9.99999975E-06",
+                                        "floatBitsToUint(temp_6) != 20u")
     return lines
 
 
@@ -1121,6 +1121,22 @@ def share_capture_quadratic(lines):
             lines[j] = re.sub(reverse, name, lines[j])
         result.append(line)
     return result
+
+
+def diffuse_only(lines, first):
+    """Keep indirect RGB and subsurface alpha before the additive specular path."""
+    alpha = temp(first + 3)
+    end = next(i for i, line in enumerate(lines) if line.startswith(f"    {alpha} = "))
+    rgb = ", ".join(temp(first + i) for i in range(3))
+    return lines[:end + 1] + [f"    out_attr0 = vec4({rgb}, intBitsToFloat({alpha}));", "}"]
+
+
+def environment_diffuse(source):
+    return diffuse_only(environment_hot(source), 388)
+
+
+def capture_diffuse(source):
+    return diffuse_only(capture_hot(source), 371)
 
 
 def environment_hot(source):
@@ -2138,7 +2154,9 @@ RULES = {
     ("da326343f500e654", "@reflect:fast"): ("93731ff1ad47f55e", environment_fast),
     ("b6e377d0c80a4e27", "@reflect:fast"): ("140eadf5fc613ac2", capture_fast),
     ("da326343f500e654", "@reflect:lite"): ("93731ff1ad47f55e", environment_hot),
+    ("da326343f500e654", "@reflect:off"): ("93731ff1ad47f55e", environment_diffuse),
     ("b6e377d0c80a4e27", "@reflect:lite"): ("140eadf5fc613ac2", capture_hot),
+    ("b6e377d0c80a4e27", "@reflect:off"): ("140eadf5fc613ac2", capture_diffuse),
     ("39b62a40972f6449", "@contact:off"): ("e0440485caa595cf", contact_off),
     ("0f4eb97fa18bd7f8", "@contact:off"): ("6a70f3e72d83e5a1", contact_variant),
     ("2a10b079b7993982", "@contact:off"): ("f908b2d206f40861", contact_variant),
@@ -2194,6 +2212,79 @@ def alpha_dither(source):
                 lines[i] = "    if (" + test
                 return lines
     raise ValueError("Missing dither predicate")
+
+
+def early_z(source):
+    """Remove only literally unreachable discard blocks from a depth-only PS.
+
+    Translator shapes with live discard, depth overrides, coverage writes,
+    storage side effects or color outputs are ineligible. In particular a
+    uniform or texture-driven alpha predicate is never considered redundant.
+    The caller must identify a fragment shader; this only accepts the narrow
+    depth-only form and retains every reachable statement.
+    """
+    lines = source.copy()
+    text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", "\n".join(lines), flags=re.S)
+    if re.search(r"\b(?:gl_FragDepth|gl_SampleMask|gl_FragColor|gl_FragData|"
+                 r"gl_FragStencilRefARB|image\w*|atomic\w*|buffer|o2nStore\w*|"
+                 r"discardARB|demote|terminateInvocation)\b|\bout\s+\w+", text):
+        raise ValueError("Early-Z requires a side-effect-free depth-only fragment shader")
+    if lines.count("void main()") != 1:
+        raise ValueError("Missing unique fragment entry point")
+    main = lines.index("void main()")
+    i = main + 2
+    removed = 0
+    while i + 3 < len(lines):
+        guard = re.fullmatch(r"    if \((?:false|!true)\)", lines[i])
+        if guard:
+            following = lines[i + 4].strip()
+            if (lines[i + 1:i + 4] == ["    {", "        discard;", "    }"]
+                    and following and not following.startswith(("else", "//", "/*", "#"))
+                    and (i == main + 2 or lines[i - 1].strip().endswith((";", "}")))):
+                del lines[i:i + 4]
+                removed += 1
+                continue
+        i += 1
+    if not removed or re.search(r"\bdiscard\b", "\n".join(lines)):
+        raise ValueError("No provably redundant discard or a live discard remains")
+    # With no kill or depth/coverage output, normal hardware early tests are
+    # legal. Let UAM select them without forcing depth/stencil side effects.
+    return lines
+
+
+def lean(source):
+    """Short-circuit zero decal masks using the original enabled predicate.
+
+    The integer selector is either zero or seven. Its only consumers must
+    be the three bit tests immediately inside the matching nonzero arm.
+    Erase the now-dead selector and its declaration. Retain the predicate,
+    sample code and any alpha-test operations verbatim.
+    """
+    lines = fold_decal_mask(source)
+    changes = [i for i, (old, new) in enumerate(zip(source, lines)) if old != new]
+    if len(changes) != 3:
+        raise ValueError("Expected three decal mask bit tests")
+    mask = re.search(r"\((temp_\d+) & 1\)", source[changes[0]])[1]
+    refs = [i for i, line in enumerate(source) if re.search(rf"\b{mask}\b", line)]
+    if len(refs) != 5 or refs[2:] != changes:
+        raise ValueError("Decal mask has additional consumers")
+    decl, assign = refs[:2]
+    if source[decl] != f"    int {mask};":
+        raise ValueError("Unexpected decal mask declaration")
+    selector = re.fullmatch(rf"( +){mask} = !(temp_\d+) \? 0 : 7;", source[assign])
+    if not selector:
+        raise ValueError("Unexpected decal mask selector")
+    pad, flag = selector.groups()
+    if source.count(f"    bool {flag};") != 1:
+        raise ValueError("Unexpected decal mask predicate type")
+    # In the intervening statements this predicate may only be tested.
+    guard = changes[0] - 2
+    if any(re.search(rf"\b{flag}\b", line) and line != f"{pad}if (!{flag})"
+           for line in source[assign + 1:guard]):
+        raise ValueError("Decal mask predicate may change before its nonzero arm")
+    del lines[assign]
+    del lines[decl]
+    return lines
 
 
 def fold_decal_mask(source):
@@ -2845,7 +2936,80 @@ def foliage_material_fast(source):
     return out
 
 
+def row_address(source):
+    """Fold the two carries for row + component into one unsigned comparison.
+
+    The pinned vertex records use 16-byte row offsets. Adding a component
+    (at most 12) cannot overflow the offset, even for the last uint row.
+    Compare the final low word against the descriptor, allowing unaligned bases.
+    """
+    carry = re.compile(
+        r"\(uint\((temp_\d+)\) < (floatBitsToUint\(vp_c16\.data\[\d+\]\.x\)) \? 1 : 0\)"
+        r" \+ \(uint\((temp_\d+)\) < uint\(\1\) \? 1 : 0\)")
+    return [carry.sub(r"(uint(\3) < \2 ? 1 : 0)", line) for line in source]
+
+
+def contact_length_off(source):
+    """Select both existing zero-length paths, including the no-hit setup."""
+    lines = source.copy()
+    for i, zero in ((2472, "0"), (3080, "0.0")):
+        lines[i] = lines[i].split(" = ")[0] + " = " + zero + ";"
+    return fold_contact_tests(lines)
+
+
+def reflection_model_gate(source):
+    """Models 0 and 7 both return black. Test before the other G-buffer reads."""
+    lines = source[:532] + [source[549]]
+    lines.extend("    " + temp(i) + " = 0;" for i in range(112, 115))
+    lines.extend(["    if (temp_23 != 0 && temp_23 != 7)", "    {"])
+    lines.extend("    " + line for line in source[532:549] + source[550:681])
+    lines.extend(line[4:] for line in source[714:1335])
+    return lines + source[1336:]
+
+
+def reflection_off(source):
+    """The specular-only variant already emits transparent black for models 0 and 7."""
+    return source[:58] + ["    out_attr0 = vec4(0.0);", "}"]
+
+
+def motion_gather(source):
+    # The two outer pairs have their own offset, velocity and color loads.
+    # Remove their declarations and producers, including four early offsets.
+    dead = {86, 87, 97, 101, *range(105, 149)}
+    lines = []
+    for i, line in enumerate(source):
+        match = re.match(r"^ +(?:precise )?(?:\w+ )?temp_(\d+)(?:;| = )", line)
+        if match and int(match[1]) in dead:
+            continue
+        if 359 <= i < 363:
+            outer = " + (temp_135" if i == 359 else " + fma(temp_122"
+            scale = ", -0.125" if i == 359 else ", 0.125"
+            line = line[:line.index(outer)] + line[line.index(scale):].replace("0.125", "0.25")
+        lines.append(line)
+    return lines
+
+
+def post_material_range(source):
+    """The two integer masks intersect at IDs 1 through 5. Keep the depth test."""
+    lines = source.copy()
+    i = next(i for i, line in enumerate(lines) if line.startswith("    temp_13 = "))
+    lines[i] = lines[i].split(" ? ")[0] + " ? (floatBitsToUint(temp_6) - 1u < 5u ? 1.0 : 0.0) : 0.0;"
+    return material_filter(lines, 121)
+
+
 RULES.update({
+    ("c0b1c975c113728f", "@gbuffer:fast"): ("97e6d4b607493a39", fold_decal_mask),
+    ("3d956b66a98d355b", "@gbuffer:fast"): ("87fab98763e05275", scheduled_native_material),
+    ("eae86558e1c629f7", "@post:fast"): ("e73a6b6b29a783df", motion_gather),
+    ("a4f0c94999a50ea2", "@gbuffer:fast"): ("03071ad165a2c58a", lean),
+    ("e4b975e7d58e7c8d", "@gbuffer:fast"): ("46025fa4a46c3919", lean),
+    ("845378df624ba9e5", "@gbuffer:fast"): ("96f5b24253d34628", row_address),
+    ("bb0e9357d643c653", "@gbuffer:fast"): ("1ad060208ee8ca0c", row_address),
+    ("732187dbbef6367d", "@gbuffer:fast"): ("d2aa281be83d8838", row_address),
+    ("871b30ec40a639db", "@reflect:lite"): ("4c3a95bd3e9149ba", reflection_model_gate),
+    ("871b30ec40a639db", "@reflect:off"): ("4c3a95bd3e9149ba", reflection_off),
+    ("48a869d61415829c", "@contact:off"): ("bffba40c991dabfd", contact_length_off),
+    ("b5e69936ea0d1a5f", "@post:fast"): ("6a052af358af7715", post_material_range),
     ("73850d6671499cea", "@sfilter:fast"): ("a1baea3eac65be96", shared_shadow_filter),
     ("c58b92d765b17873", "@sfilter:fast"): ("930943996f7bf843", shared_shadow_filter),
     ("65b5d4cd8a4ac5c1", "@sfilter:fast"): ("3e32a70c21017fd3", shared_shadow_filter),
@@ -2874,6 +3038,13 @@ RULES.update({
 })
 
 BALANCED = {
+    ("b25df37e5a665e42", "@gbuffer:fast"),
+    ("845378df624ba9e5", "@gbuffer:fast"),
+    ("bb0e9357d643c653", "@gbuffer:fast"),
+    ("732187dbbef6367d", "@gbuffer:fast"),
+    ("871b30ec40a639db", "@reflect:lite"),
+    ("48a869d61415829c", "@contact:off"),
+    ("b5e69936ea0d1a5f", "@post:fast"),
     ("df531fba14a47082", "@ao:fast"),
     ("da326343f500e654", "@reflect:lite"),
     ("b6e377d0c80a4e27", "@reflect:lite"),
@@ -2921,7 +3092,8 @@ def prepare(folder, out, delta_only=False, balanced=False):
         except FileNotFoundError:
             print(f"Skipping missing translation {path.name}")
             continue
-        if transform in (environment_lite, capture_lite, environment_hot, capture_hot) and digest(data) == NATIVE_LITE[key]:
+        if transform in (environment_lite, capture_lite, environment_hot, capture_hot,
+                         environment_diffuse, capture_diffuse) and digest(data) == NATIVE_LITE[key]:
             expected = NATIVE_LITE[key]
         if digest(data) != expected:
             # A different translator revision may coexist with a previously

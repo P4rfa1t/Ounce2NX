@@ -170,7 +170,7 @@ static void save(unsigned i)
     o2n_zram_track(&z, a, C);
     memcpy(heap[i], expected, C);
     O2nReclaimResult result = i & 1 ?
-        o2n_zram_save_hashed(&z, &g, a, now, &ops, o2n_gb_hash(heap[i], C)) :
+        o2n_zram_save_hashed(&z, &g, a, now, &ops, o2n_gb_hash(heap[i], C), NULL) :
         o2n_zram_save(&z, &g, a, now, &ops);
     assert(result == O2N_RECLAIM_DONE);
     assert(o2n_zram_out(&z, a) && pages[i].bytes <= O2N_ZRAM_LIMIT);
@@ -466,7 +466,11 @@ static void age_test(void)
     z.seconds = seconds;
     now = 65530;
     o2n_zram_track(&z, BASE, C);
-    assert(o2n_zram_mature_mode(&z, BASE, now, true, true));
+    assert(o2n_zram_age_floor(10, 128ull << 20, false) == 10);
+    assert(!o2n_zram_age_floor(10, (128ull << 20) - 1, false));
+    assert(!o2n_zram_age_floor(10, 256ull << 20, true));
+    assert(o2n_zram_mature_mode(&z, BASE, now, !o2n_zram_age_floor(10, 127ull << 20, false), false));
+    assert(o2n_zram_mature_mode(&z, BASE, now, !o2n_zram_age_floor(10, 256ull << 20, true), true));
     assert(!o2n_zram_mature_mode(&z, BASE, now + 3, false, true));
     assert(o2n_zram_mature_mode(&z, BASE, now + 4, false, true));
     assert(!o2n_zram_mature(&z, BASE, now + 4, false));
@@ -926,7 +930,7 @@ static void cold_gpu_run(void)
         assert(o2n_zram_retire_pool_pin(&z, addr));
         pattern(i, 16);
         memcpy(heap[i], expected, C);
-        assert(o2n_zram_save_hashed(&z, &g, addr, now, &ops, o2n_gb_hash(heap[i], C)) ==
+        assert(o2n_zram_save_hashed(&z, &g, addr, now, &ops, o2n_gb_hash(heap[i], C), NULL) ==
                O2N_RECLAIM_DONE);
         assert(o2n_zram_out(&z, addr) && o2n_gb_is_out(&g, addr));
     }

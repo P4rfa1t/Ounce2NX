@@ -1317,11 +1317,16 @@ def forward_global_environment(text):
         if anchor not in block or re.search(r"imageStore|atomic\w*\(|discard|out_attr", block):
             raise ValueError("Unexpected forward lighting side effect")
         zeros = lines[end + 3:end + 3 + count]
+        tail = end + 3 + count
+        if anchor == "samplerCube" and re.fullmatch(r"        temp_\d+ = undef;", lines[tail]):
+            tail += 1
         if (lines[end:end + 3] != ["    }", "    else", "    {"] or
-                lines[end + 3 + count] != "    }" or
+                lines[tail] != "    }" or
                 not all(re.fullmatch(r"        temp_\d+ = 0\.0;", line) for line in zeros)):
             raise ValueError("Expected empty forward lighting list")
-        lines[start:end + 4 + count] = [line[4:] for line in zeros]
+        # Some probe lists also initialize a translator temporary.
+        # Preserve that assignment along with the seven zero weights.
+        lines[start:tail + 1] = [line[4:] for line in lines[end + 3:tail]]
     return clean(prune_cycles("\n".join(lines)))
 
 
@@ -1613,18 +1618,22 @@ def diffuse_ibl(text, samples):
 """
 
 
-def specular_ibl(text):
-    # Keep all 128 weighted GGX samples, their LOD and the zero-roughness
-    # lookup. Replace the five mask/shift swaps with BREV and collapse
-    # the translated loop-carried copies to four accumulators.
+def specular_ibl(text, samples=128):
+    # Keep the same radical inverse and zero-roughness lookup. The azimuth
+    # step is 2*pi/N and the PDF factor is N/4 for the sampled solid angle.
+    if samples not in (32, 128):
+        raise ValueError("Unsupported GGX sample count")
     start = text.index("        temp_21 = 0;")
     direction = text[text.index("            temp_37 ="):text.index("            temp_21 = temp_36;")]
     direction = direction.replace("uint(temp_26)", "i")
     sample = re.search(r"^ +temp_67 = (.*);$", text, re.M)[1]
+    if samples == 32:
+        direction = direction.replace("0.0490873754", "0.1963495016")
+        sample = sample.replace(", 32.0,", ", 8.0,")
     end = text.index("    else\n", text.index("        temp_75 = temp_70;"))
     return text[:start] + f"""        precise float weight = 0.0;
         precise vec3 total = vec3(0.0);
-        for (uint i = 0u; i < 128u; ++i)
+        for (uint i = 0u; i < {samples}u; ++i)
         {{
             temp_35 = float(bitfieldReverse(i)) * 2.32830644E-10;
 {direction}            if ((abs(temp_60) < 1.17549435E-38 ? 0.0 : temp_60) > 0.0)
@@ -1794,12 +1803,52 @@ def projected_mask(text):
     return text
 
 
+def compact_post_mask(text):
+    # Both do-while loops enter with a nonzero bitset and repeat only
+    # while bits remain. findLSB can never return -1, so its break and
+    # the translated merge for that exit are unreachable in both loops.
+    if digest(text) != "3165e19fc33b2ee8":
+        raise ValueError("Unexpected clustered mask layout")
+    for first, last in (("temp_106 = !", "temp_110 = int"),
+                        ("temp_132 = !", "temp_145 = int")):
+        start = text.index(first)
+        text = text[:start] + text[text.index(last, start):]
+    for flag, indent in ((132, 16), (106, 8)):
+        start = text.index(f"\n{' ' * indent}if (!temp_{flag})")
+        end = text.index("\n" + " " * (indent - 4) + "}", start)
+        text = text[:start] + text[end:]
+
+    # Decode the packed normal only for occupied cells. Leave both
+    # implicit-derivative texture reads above the divergent branch.
+    start = text.index("    temp_21 = uint")
+    end = text.index("    temp_44 =")
+    body = text[start:end]
+    text = text[:start] + text[end:]
+    pos = text.index("        temp_56 = 1.0;")
+    return clean(text[:pos] + "".join("    " + line for line in body.splitlines(True)) + text[pos:])
+
+
 def tune_post_mask(text):
-    return schedule_pure_runs(clean(prune_cycles(post_mask_loop(text))))
+    base = schedule_pure_runs(clean(prune_cycles(post_mask_loop(text))))
+    return compact_post_mask(base)
+
+
+def focused_blur(text):
+    # At zero radius all 22 explicit LOD samples coincide at mip zero.
+    # Keep the clamped alpha and the complete kernel everywhere else.
+    start = text.index("    temp_4 =")
+    return text[:start] + (
+        "    if (temp_3 == 0.0)\n"
+        "    {\n"
+        "        out_attr0 = vec4(temp_2.xyz, temp_3);\n"
+        "        return;\n"
+        "    }\n"
+    ) + text[start:]
 
 
 def stock_overrides(folder, selected=None):
     for key, expected, transform in (
+        ("e722a85d4fba8e3b", "9367b3c4372088f1", focused_blur),
         ("b379732fd2d58b51", "91bb130598b42f7d", tune_post_mask),
         ("56298d779c82cf9f", "3609e598f6c3834d", post_neighbor_minimum),
         ("e8c6740ddc1bbd9e", "be7cc71045bcfa17", post_accumulator_inputs),
@@ -2184,6 +2233,7 @@ def centered_variants(folder):
 
 
 def base_variants(folder):
+    yield from observed_variants(folder)
     yield from centered_variants(folder)
     yield from extra_variants(folder)
     yield from compute_variants(folder)
@@ -2231,10 +2281,29 @@ def base_variants(folder):
             yield "spcf:ultra", key, translucent_lights(text, view, vectors)
 
 
-# Every selected source was compiled without graphics scratch. Keep this
-# table within the runtime swap capacity; all deferred and Performance 2
-# lighting keys are included.
-NOSHADOW_KEYS = frozenset("""
+# Ultra already removed the translucent local shadows. Neither compute
+# kernel samples shadow maps. Reuse their exact compiled replacements.
+SHARED_ULTRA = frozenset({
+    "35d12d6f98fa05e2", "40c4254d76fd350e", "a0c632d8b5fa925b",
+})
+OBSERVED_FORWARD = {
+    "0c336e6a777b8ed1": "64fb2c49e1094e54",
+    "0f1ec9b811fad0e7": "fbd1e9920bd3d061",
+    "314e0925c3cc02b3": "38cd6913b4474633",
+    "3e4143402a7f7b67": "591ffe7c52370644",
+    "42b4229ff5849ba5": "ff7c0ffa01d196de",
+    "4c8a48999b6c0ddf": "ce8cf408ae59c5ca",
+    "7b4fa7aed40bd440": "05779beeabeec7f0",
+    "7ee300c949d65743": "736d6ba1e87934c9",
+    "8d5ad99eaf2ef8c7": "793c521b621cf636",
+    "8fe0b75908257156": "a32dc4d6cbdc43aa",
+    "995d0ce83e0ce507": "4797a75beb77800d",
+    "a6d9e5bc40231f6d": "ff3221743892d1a2",
+    "e836fe8897353491": "ed07cc55ed0d8a73",
+    "eb03c921e6de88b4": "0bf15070a2646bc9",
+}
+FIXED_SHADOW = "8e4f802ce709c347"
+NOSHADOW_KEYS = SHARED_ULTRA | OBSERVED_FORWARD.keys() | {FIXED_SHADOW} | frozenset("""
 02b3b55f6d9e741d 0487607fe4e245fd 0596a4eec56156bf 05aee3738d12f9a6
 0a08da44b6e9c1d1 0c9e789a31b5806d 0d8d04152be13d23 0ec8a0fa5e184525
 10f9da812b46b192 121ce9f3bf808680 173d95cb07426281 1ae0f907dbcbb074
@@ -2255,13 +2324,18 @@ NOSHADOW_KEYS = frozenset("""
 8c9dac3ec6fac2e6 8ccdb928dc490123 8d5ae7dde91e8ef1 8e8b24cd2c3adc36
 8eeb9185e1ab1c3d 91cfdc8ca04ef7a6 91f03b4327cd56e9 92930bf0c7b1e435
 92be47cdff27073d 938f32241e72ff47 9910617e18de306c 996c04eebfc2b76d
-9ceda86357e4e889 a2b5a2a920de8ca2 a61f7fb79108e0f5 a659d64c3f806c82
-a84dfa51840e36a2 ad9be1ba9046ebf7 aeece719945fa076 b5e78c44aefa26bc
-bba93839bca5544e c695d8b6435d5e8f ca7d120d3d11bacc d3ed7186284839cb
-d5437dda17e458c8 d553fb5218b7ef65 d6b987ec001943e0 d9add3f9997d9133
-dabffe664b0422b2 ddc25bcb67fbe487 e11d687b5044e60a e3969752136117b4
-e4428231ce43e616 e6e1eac0e6e196fb f0b62b263d02fc24 f1e07186714124c0
-f531eeb22a10de0c f67768000f2763b2 f987d7c120c7cab5 fb29ebca76e7d905
+999561bfaa6fb7a9 9ceda86357e4e889 9d2140939b90f96c 9d2b8bfb5e508dea
+a2b5a2a920de8ca2 a308a42aefb1f89a a61f7fb79108e0f5 a659d64c3f806c82
+a84dfa51840e36a2 aa26247dcf763fa1 ad9be1ba9046ebf7 aeece719945fa076
+b09de2867532bb4c b5e78c44aefa26bc bba93839bca5544e bd87892a84b93a85
+c461c40d210cca38 c681b47869222f43 c695d8b6435d5e8f c94416280842b49d
+c953d0fdf174c780 ca7d120d3d11bacc d3ed7186284839cb d5437dda17e458c8
+d553fb5218b7ef65 d65c7ba41be4484e d6b987ec001943e0 d6d03328e7bf4099
+d9add3f9997d9133 dabffe664b0422b2 db904c5028896338 ddc25bcb67fbe487
+e11d687b5044e60a e24582bb52a83e04 e3969752136117b4 e4428231ce43e616
+e496014da6497fad e6e1eac0e6e196fb ebfea7314ef872c8 edb80487bd3ffafc
+ee8dbf76da432296 f0b62b263d02fc24 f1e07186714124c0 f531eeb22a10de0c
+f67768000f2763b2 f68b999ed97265f5 f987d7c120c7cab5 fb29ebca76e7d905
 fb8341f479d09c0a fbd426582a7325d6 fcff55dc68ca74ce
 """.split())
 
@@ -2272,14 +2346,45 @@ SHADOW_SAMPLE = re.compile(
 )
 
 
+def unshadowed_environment(text):
+    # Work on the known cleaned Ultra derivative. The cascade selection and
+    # shadow bias are dead. Drop the two scrolling projected shadow masks,
+    # retaining exposure (also used by local lights) and screen visibility.
+    if digest(text) != "0dbe791598fd3704":
+        raise ValueError("Unexpected deferred lighting layout")
+    lines = text.splitlines(True)
+
+    def at(prefix):
+        return next(i for i, line in enumerate(lines) if line.lstrip().startswith(prefix))
+
+    # Use the original global diffuse and glossy samples at full weight.
+    # With no local probes the log-space blend is just max(sample, floor).
+    # Keep the original reflection vector, roughness LOD and AO lookup.
+    probes = [lines[at(f"temp_{n} = textureLod")][4:] for n in (1618, 1619)]
+    lines[at("temp_1602 ="):at("temp_1631 =")] = [
+        "    temp_1616 = 1.0;\n", "    temp_1617 = 1.0;\n", *probes]
+    del lines[at("temp_1517 ="):at("temp_1600 =")]
+    lines[at("temp_772 =")] = "    temp_772 = min(1.0, temp_722.z);\n"
+    lines[at("if (!(0.0 != fp_c4"):at("temp_719 =")] = [lines[at("temp_711 =")]]
+    del lines[at("if (temp_82 <"):at("temp_674 =")]
+    del lines[at("int width ="):at("precise float temp_30;")]
+    text = "".join(lines)
+    for n, sample in enumerate(("1618.z", "1618.x", "1618.y", "1619.x", "1619.y", "1619.z"), 1621):
+        text = text.replace(f"exp2(temp_1627 * temp_{n})", f"max(temp_{sample}, 0.001)")
+    return clean(text)
+
+
 def unshadowed_cascades(text, key, original):
     # The Ultra variant already removes the local point and spot shadows.
     # Its main deferred shader uses one shared directional projection loop.
+    if key == FIXED_SHADOW:
+        return fixed_filter(original, True)
     if key == DEFERRED:
         begin = text.index("    temp_569 = 0.0;\n    for (int shadowPass")
         end = text.index("    temp_672 =", begin)
-        return schedule_pure_runs(clean(prune_cycles(
+        base = schedule_pure_runs(clean(prune_cycles(
             text[:begin] + "    temp_569 = 1.0;\n" + text[end:])), 1)
+        return schedule_pure_runs(unshadowed_environment(clean(base)), 3)
 
     # Restrict changes to known directional handles. The original forward
     # Poisson footprint identifies the character shadow handle, even when
@@ -2333,30 +2438,275 @@ def unshadowed_cascades(text, key, original):
     result = clean(prune_cycles("\n".join(lines)))
     if samples.intersection(name for name, _ in SHADOW_SAMPLE.findall(result)):
         raise ValueError(f"Remaining shadow samples for {key}")
+    if key == "e496014da6497fad":
+        # Drop the now unused shadow size query and cascade selector.
+        start = result.index("    int width = textureSize")
+        end = result.index("\n", result.index("    float extraBias =", start))
+        result = result[:start] + result[end + 1:]
+        start = result.index("    int cascadeIndex =")
+        result = result[:start] + result[result.index("    temp_103 =", start):]
     return result
 
 
+def half_gaussian(text, pairs):
+    # Keep odd offsets on both sides. Scale to the full kernel's gain even
+    # when the runtime weights are unnormalized. Preserve the final mask.
+    weights = [f"fp_c3.data[{10 + i // 4}].{'xyzw'[i % 4]}" for i in range(pairs)]
+    center = "fp_c3.data[1].y"
+    lines = [f"    float blur = temp_2 * {center};"]
+    for i in range(0, pairs, 2):
+        lines.append(f"    blur = fma(temp_{3 + 2*i} + temp_{4 + 2*i}, {weights[i]}, blur);")
+    lines.extend([
+        f"    float kept = {center} + 2.0 * ({' + '.join(weights[::2])});",
+        f"    float fullWeight = kept + 2.0 * ({' + '.join(weights[1::2])});",
+        "    blur = kept > 0.0 ? blur * (fullWeight / kept) : temp_2 * fullWeight;",
+    ])
+    start = text.index("    out_attr0.w =")
+    first = text.index("fma(", start)
+    end = text.index(" * fp_c3.data[1].w", first)
+    return text[:start] + "\n".join(lines) + "\n" + text[start:first] + "blur" + text[end:]
+
+
+def post_variants(folder):
+    for key, expected, left, right in (
+        ("fa399bea470896c7", "45dc6dc69ebf4e5d", 13, 19),
+        ("c3ff632815c1f73d", "80ee062af431accd", 14, 15),
+    ):
+        text = source(folder, key, expected)
+        if text is None:
+            continue
+        # Each side includes the center once. Reuse the original depth
+        # weights and let clean() discard all unreferenced fetches.
+        prefix = text[:text.index("    out_attr0.x =")]
+        # Only the horizontal pass forwards depth to the next pass.
+        vertical = key == "fa399bea470896c7"
+        green = "1.0" if vertical else "temp_4"
+        visibility = "vec4(1.0)" if vertical else "vec4(1.0, temp_4, 1.0, 1.0)"
+        yield "ao:3tap", key, prefix + (
+            f"    float ao = (fma(temp_5.x, temp_{left}, temp_3) + fma(temp_6.x, temp_{right}, temp_3))"
+            f" / ((temp_{left} + 1.0) + (temp_{right} + 1.0));\n"
+            f"    out_attr0 = vec4(ao, {green}, 1.0, 1.0);\n}}\n")
+        yield "ao:off", key, prefix + f"    out_attr0 = {visibility};\n}}\n"
+
+    for key, expected, pairs in (
+        ("08f389f56aefd015", "1eee782308a60d23", 16),
+        ("9679185ab778b1de", "9effc8b3426dcc07", 12),
+    ):
+        text = source(folder, key, expected)
+        if text is not None:
+            yield "dof:fast", key, half_gaussian(text, pairs)
+
+    key = "e8c6740ddc1bbd9e"
+    text = source(folder, key, "be7cc71045bcfa17")
+    if text is not None:
+        # Use the same RGBA as the stationary branch. For moving pixels keep
+        # the game's velocity limit, jitter, depth rejection and accepted count.
+        yield "mblur:off", key, text[:text.index("    temp_6 =")] + (
+            "    out_attr0 = temp_5;\n}\n")
+        prefix = text[:text.index("    temp_43 =")].replace(
+            "floatBitsToInt(fp_c3.data[0].x) + -1", "4")
+        yield "mblur:fast", key, prefix + """    vec4 total = temp_5;
+    float count = 1.0;
+    if (floatBitsToInt(fp_c3.data[0].x) > 1)
+    {
+        for (int i = 1; i <= 4; ++i)
+        {
+            vec2 uv = fma(vec2(temp_40, temp_41), vec2(float(i) + (temp_42 - 0.5)), in_attr0.xy);
+            if (texture(fp_t_tcb_C, uv).x < temp_10)
+            {
+                total += texture(fp_t_tcb_8, uv);
+                count += 1.0;
+            }
+        }
+    }
+    out_attr0 = total * (1.0 / count);
+}
+"""
+
+    key = "e722a85d4fba8e3b"
+    text = source(folder, key, "9367b3c4372088f1")
+    if text is not None:
+        # Keep the nonnegative circle of confusion in alpha in both modes.
+        yield "dof:off", key, text[:text.index("    temp_4 =")] + (
+            "    out_attr0 = vec4(temp_2.xyz, temp_3);\n}\n")
+        text = focused_blur(text)
+        ring = " + ".join(f"temp_{i}" for i in (8, 9, 10, 13, 15, 16, 17))
+        yield "dof:fast", key, text[:text.index("    temp_18 =")] + (
+            f"    out_attr0 = vec4((temp_2.xyz + {ring}) * 0.125, temp_3);\n}}\n")
+
+    key = "56298d779c82cf9f"
+    text = source(folder, key, "3609e598f6c3834d")
+    if text is not None:
+        # Preserve the material gate, nearest surface, depth and normal
+        # gradients and color blend. Estimate only the final coverage vote
+        # from the four axial neighbors, doubling each vote's weight.
+        text = post_neighbor_minimum(text)
+        votes = " +\n            ".join(
+            f"(temp_{i} * 255.0 > temp_300 ? 2.0 : 0.0)" for i in (292, 294, 296, 298))
+        yield "mfilter:fast", key, (text[:text.index("        temp_301 =")] +
+                                    f"        temp_315 = {votes};\n" +
+                                    text[text.index("        temp_287 = (temp_315"):])
+
+    key = "d4e84b6359bf842b"
+    text = source(folder, key, "6b5e98db8fc81aeb")
+    if text is not None:
+        # The cube direction is divided by its largest absolute component.
+        # A prior unit-length normalization cancels. Keep both HSV grades
+        # and their tie predicates, using extrema instead of arithmetic selects.
+        text = text[:text.index("    temp_17 =")] + (
+            "    temp_18 = temp_15;\n    temp_19 = temp_14;\n    temp_20 = temp_16;\n"
+        ) + text[text.index("    temp_21 ="):]
+        for dest, op, a, b in (
+            (28, "max", 24, 25), (30, "min", 24, 25), (31, "min", 23, 28), (32, "max", 23, 28),
+            (46, "max", 42, 43), (48, "min", 42, 43), (49, "min", 45, 46), (50, "max", 45, 46),
+        ):
+            text = re.sub(rf"(?m)^    temp_{dest} = .*;$",
+                          f"    temp_{dest} = {op}(temp_{a}, temp_{b});", text)
+        yield "fog:fast", key, text
+
+
+
+def clustered_masks(text):
+    # One 256-thread group per cell. Each active lane contributes two
+    # arbitrary flag words. OR is associative, so merge directly in shared
+    # memory instead of gathering 32 values per word in every active lane.
+    lights = """                uint block = gl_LocalInvocationID.x >> 5;
+                uint lane = gl_LocalInvocationID.x & 31u;
+                uint first = floatBitsToUint(temp_80);
+                uint second = floatBitsToUint(temp_81);
+                atomicOr(shared_memory[26], (first << block) | (second << (block + 8u)));
+                dmsh_tg_fence();
+                atomicOr(shared_memory[9u + block], first << lane);
+                dmsh_tg_fence();
+                atomicOr(shared_memory[17u + block], second << lane);
+"""
+    # The other two tests contribute one bit per lane. The active ballot
+    # is already their OR on Maxwell (one linear 32-thread warp).
+    volumes = """            uint block = gl_LocalInvocationID.x >> 5;
+            uint hits = unpackUint2x32(ballotARB(true)).x;
+            if (int(gl_SubGroupInvocationARB) == findMSB(hits))
+            {
+                atomicOr(shared_memory[25], 1u << block);
+                dmsh_tg_fence();
+                atomicOr(shared_memory[1u + block], hits);
+            }
+"""
+    probes = """            uint hits = unpackUint2x32(ballotARB(true)).x;
+            if (int(gl_SubGroupInvocationARB) == findMSB(hits))
+            {
+                atomicOr(shared_memory[0], hits);
+            }
+"""
+    for first, last, body in ((96, 368, lights), (371, 643, lights),
+                              (650, 787, volumes), (801, 869, probes)):
+        start = text.rindex("\n", 0, text.index(f"temp_{first} =")) + 1
+        end = text.index("\n", text.index("}", text.index(f"temp_{last} ="))) + 1
+        text = text[:start] + body + text[end:]
+    if text.count("atomicOr(") != 9 or "readInvocationARB(" in text:
+        raise ValueError("Unexpected clustered mask reduction")
+    return clean(text)
+
+
+def global_deferred_probes(text):
+    # As in unshadowed_environment, keep screen visibility and both local
+    # light scans. Remove dead cascade selection and projected shadow masks.
+    if digest(text) != "221f92dbb3e490c1":
+        raise ValueError("Unexpected unshadowed deferred layout")
+    lines = text.splitlines(True)
+
+    def at(prefix):
+        return next(i for i, line in enumerate(lines) if line.lstrip().startswith(prefix))
+
+    # Retain the original glossy and diffuse directions, LOD and AO.
+    # With unit global weight the log-space blend reduces to its floor.
+    samples = [lines[at(f"temp_{n} = textureLod")][4:] for n in (1683, 1684)]
+    lines[at("temp_1667 ="):at("temp_1693 =")] = [
+        "    temp_1681 = 1.0;\n", "    temp_1682 = 1.0;\n", *samples]
+    del lines[at("temp_1582 ="):at("temp_1665 =")]
+    lines[at("temp_817 =")] = "    temp_817 = min(1.0, temp_767.z);\n"
+    del lines[at("if (!(0.0 != fp_c4"):at("temp_760 =")]
+    del lines[at("temp_131 ="):at("temp_713 =")]
+    del lines[at("int width ="):at("precise float temp_30;")]
+    text = "".join(lines)
+    for n, sample in enumerate(("1683.z", "1683.y", "1683.x", "1684.x", "1684.y", "1684.z"), 1686):
+        text = text.replace(f"exp2(temp_1692 * temp_{n})", f"max(temp_{sample}, 0.001)")
+    return clean(text)
+
+
+def fixed_filter(text, unshadowed):
+    # Three 25-tap kernels and six 5-tap kernels, including transition bands.
+    # Keep the original visibility comparisons and normalization.
+    lines = text.splitlines()
+    taps = {}
+    for i, line in enumerate(lines):
+        match = re.fullmatch(r' *(temp_\d+) = texture\((fp_t_tcb_(?:1E|20|22|24|26)), vec2\((.*)\)\)\.x;', line)
+        if not match:
+            continue
+        name, sampler, coords = match.groups()
+        axes = arguments(coords)
+        if len(axes) != 2 or not all(axis.startswith('fma(') for axis in axes):
+            raise ValueError("Unexpected shadow coordinates")
+        x, y = (arguments(axis[4:-1])[-1] for axis in axes)
+        group = taps.setdefault((sampler, x, y), [])
+        value = group[0] if group else f"texture({sampler}, vec2({x}, {y})).x"
+        group.append(name)
+        lines[i] = line.partition(' = ')[0] + ' = ' + ('1.0' if unshadowed else value) + ';'
+    if sorted(map(len, taps.values())) != [5] * 6 + [25] * 3:
+        raise ValueError("Unexpected fixed shadow kernels")
+    result = "\n".join(lines)
+    if unshadowed:
+        names = "|".join(name for group in taps.values() for name in group)
+        result, count = re.subn(rf"\b(?:{names}) >= temp_\d+\b", "true", result)
+        if count != 105:
+            raise ValueError("Unexpected fixed shadow comparisons")
+    return clean(prune_cycles(result))
+
+
+def observed_variants(folder):
+    for key, expected in OBSERVED_FORWARD.items():
+        text = source(folder, key, expected)
+        if text is not None:
+            yield "spcf:ultra", key, slim_forward(clean(ultra_forward(forward(text))), key)
+    text = source(folder, FIXED_SHADOW, "f61a036e25a1324a")
+    if text is not None:
+        yield "spcf:ultra", FIXED_SHADOW, fixed_filter(text, False)
+
+
 def variants(folder):
+    yield from post_variants(folder)
     for option, key, text in base_variants(folder):
         if option == "spcf:ultra":
-            if key in NOSHADOW_KEYS:
+            if key in SHARED_ULTRA:
+                yield "spcf:noshadow", key, text
+            elif key in NOSHADOW_KEYS:
                 # The underlying translation was checked by base_variants.
                 with gzip.open(folder / (key + ".glsl.gz"), "rt", encoding="utf-8") as stream:
                     original = stream.read()
-                yield "spcf:noshadow", key, unshadowed_cascades(clean(text), key, original)
+                result = unshadowed_cascades(clean(text), key, original)
+                if key == "1eb211a364c3cb36":
+                    result = global_deferred_probes(clean(result))
+                yield "spcf:noshadow", key, result
             if key == DEFERRED:
                 text = schedule_pure_runs(clean(text), 2)
         yield option, key, text
 
 
 def compute_variants(folder):
+    key = "35d12d6f98fa05e2"
+    text = source(folder, key, "a950ce7b04bb6823")
+    if text is not None:
+        yield "spcf:ultra", key, clustered_masks(text)
+
     diffuse = "c683452aca957fc6"
     diffuse_text = source(folder, diffuse, "f53748e3b6d22b10")
-    for option, samples in (("ibl:full", 128), ("ibl:fast", 64)):
+    specular = "8f207704e19fce85"
+    specular_text = source(folder, specular, "70b1fa0201c88fd3")
+    for option, samples, ggx in (("ibl:full", 128, 128), ("ibl:fast", 64, 32)):
+        if specular_text is not None:
+            yield option, specular, specular_ibl(specular_text, ggx)
         if diffuse_text is not None:
             yield option, diffuse, diffuse_ibl(diffuse_text, samples)
     for key, expected, transform in (
-        ("8f207704e19fce85", "70b1fa0201c88fd3", specular_ibl),
         ("201664085efbfcce", "77e840ddf0e124c9", spherical_mask),
         ("ee2444c53652b5a0", "13f081962a6080b0", schedule_environment),
     ):
@@ -2486,14 +2836,14 @@ def main():
         for line in patch.read_text(encoding="utf-8").splitlines():
             if line.startswith("shader_swap = "):
                 rules.append(tuple(line.split()[2:5]))
-    if len(rules) > 400:  # O2N_SHADER_SWAP_MAX
+    if len(rules) > 512:  # O2N_SHADER_SWAP_MAX
         raise ValueError("Shader swap table exceeds capacity")
     perf2 = {key for option, key, _ in rules if option == "@spcf:perf2"}
     ultra = {key for option, key, _ in rules if option == "@spcf:ultra"}
     noshadow = {key for option, key, _ in rules if option == "@spcf:noshadow"}
     if perf2 - ultra:
         raise ValueError(f"Missing spcf:ultra swaps for {sorted(perf2 - ultra)}")
-    if noshadow != NOSHADOW_KEYS or perf2 - noshadow or noshadow - ultra:
+    if noshadow != NOSHADOW_KEYS or noshadow != ultra:
         raise ValueError("Incomplete No Shadows lighting swaps")
     replacements = {}
     generate = extra_variants if args.delta_only else variants

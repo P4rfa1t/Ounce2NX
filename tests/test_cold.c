@@ -27,6 +27,7 @@ static struct {
 } g_cold;
 static unsigned warms;
 static bool fail_warm;
+static NvnCold *stale_on_warm;
 
 static uint64_t armGetSystemTick(void)
 {
@@ -38,6 +39,10 @@ static bool cold_warm(NvnCold *u, bool idle)
     assert(!idle);
     warms++;
     g_cold.revision++;
+    if (u == stale_on_warm) {
+        u->stale = true;
+        return false;
+    }
     if (fail_warm) {
         return false;
     }
@@ -136,6 +141,17 @@ static void bindless_access(void)
     assert(!cold_opaque_ready(&q.rs));
     fail_warm = false;
     assert(cold_opaque_ready(&q.rs) && cooled.hot && warms == 4);
+
+    /* An already stale unit and a first-use rejection must both leave the
+       remaining live unit reachable, even on the first opaque draw. */
+    hot.stale = true;
+    cooled.hot = partial.hot = false;
+    stale_on_warm = &cooled;
+    g_cold.revision++;
+    assert(cold_opaque_ready(&q.rs) && cooled.stale && partial.hot && warms == 6);
+    assert(!cold_use(&cooled, &q) && !cold_use(&hot, &q));
+    assert(cold_opaque_ready(&q.rs) && warms == 6 && q.rs.refreshes == 6);
+    stale_on_warm = NULL;
 }
 
 static void restore_attrs(void)

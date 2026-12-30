@@ -24,7 +24,7 @@ NO_ICON     := 1
 ifeq ($(FRONT),game)
 TARGET      := o2n-game
 BUILD       := build/game
-SOURCES     := ../src/game ../src/runtime ../src/common
+SOURCES     := ../src/game ../src/runtime ../src/common ../third_party/libdeflate/lib
 # Template; scripts/pack-game.py writes each game's npdm with its title ID.
 CONFIG_JSON := ../config/game.npdm.json
 APP_TITLE   := Ounce2NX game runtime
@@ -211,7 +211,9 @@ rewrite_plan.o: private CFLAGS += -DO2N_PLAN_RULES=\"$(shell cd $(TOPDIR)/../src
 # helpers they call) must not touch SIMD/FP registers or call newlib. The RomFS
 # builder in romfs.o calls newlib, but only on the launcher thread at boot;
 # its span lookup runs on game threads.
-GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o dlc.o spinsleep.o spinlook.o \
+fast_aes.o: private CFLAGS += -march=armv8-a+crypto -fno-tree-loop-distribute-patterns
+deflate_decompress.o adler32.o utils.o zlib_decompress.o: private CFLAGS += -fno-strict-aliasing
+GAME_THREAD_OBJS := fastload.o deflate_decompress.o adler32.o zlib_decompress.o gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o dlc.o spinsleep.o spinlook.o \
                     heapfree.o freedrop.o freekeep.o mem_ledger.o reclaim_sched.o zram.o heapalias.o lend.o pinfault.o \
                     commit.o giveback.o zram_pool.o ztail.o heap_card.o zram_fault.o codec.o nvn_cmd.o s2only.o \
                     gamelog.o zerofill.o pacga.o video_mem.o misalign.o corenum.o

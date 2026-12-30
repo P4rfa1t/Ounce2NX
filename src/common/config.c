@@ -171,6 +171,7 @@ uint32_t o2n_config_framegen(const O2nConfig *cfg, bool network)
 
 void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
 {
+    cfg->shader_replay = gi->shader_replay;
     if (!cfg->log_level_set && gi->log_level_set) {
         cfg->log_level_set = true;
         cfg->log_level = gi->log_level;
@@ -390,6 +391,87 @@ static bool parse_key16(const char *v, uint64_t *key, const char **end)
     }
     *key = k;
     *end = v + i;
+    return true;
+}
+
+/* Parse a complete list before publishing any part of it. Pack keys are
+   exactly 16 hex digits, matching shader_swap and gpu_half_rate_shader. */
+static uint32_t replay_keys(const char *v, uint64_t *keys, uint32_t max)
+{
+    uint32_t n = 0;
+    while (*v) {
+        if (n == max || !parse_key16(v, &keys[n], &v) || !keys[n]) {
+            return 0;
+        }
+        n++;
+        v += strspn(v, " \t");
+    }
+    return n;
+}
+
+static bool shader_replay_parse(O2nGameInfo *gi, const char *key, const char *val)
+{
+    O2nShaderReplay *r = &gi->shader_replay;
+    if (!strcmp(key, "gpu_2pass_blur") || !strcmp(key, "gpu_unseen")) {
+        int on = lookup(val, k_onoff, 2);
+        if (on < 0) {
+            return false;
+        }
+        if (!strcmp(key, "gpu_2pass_blur")) {
+            gi->gpu_2pass_blur_set = true;
+            r->gpu_2pass_blur = on != 0;
+        } else {
+            r->gpu_unseen = on != 0;
+        }
+        return true;
+    }
+    uint64_t keys[O2N_SHADER_SPLIT_PASSES + 1];
+    uint32_t n = replay_keys(val, keys, O2N_ARRAY_SIZE(keys));
+    if (!strcmp(key, "unseen_cover_ps")) {
+        if (n != 2 || r->unseen_cover_ps_n == O2N_SHADER_REPLAY_MAX) {
+            return false;
+        }
+        for (uint32_t j = 0; j < r->unseen_cover_ps_n; j++) {
+            if (r->unseen_cover_ps[j].ps == keys[0]) {
+                return false;
+            }
+        }
+        uint32_t i = r->unseen_cover_ps_n++;
+        r->unseen_cover_ps[i].ps = keys[0];
+        r->unseen_cover_ps[i].vs = keys[1];
+        return true;
+    }
+    /* One replacement per original, even across the two mechanisms. */
+    if (!n) {
+        return false;
+    }
+    for (uint32_t i = 0; i < r->shader_2pass_n; i++) {
+        if (r->shader_2pass[i].original == keys[0]) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < r->shader_split_n; i++) {
+        if (r->shader_split[i].original == keys[0]) {
+            return false;
+        }
+    }
+    if (!strcmp(key, "shader_2pass")) {
+        if (n != 3 || r->shader_2pass_n == O2N_SHADER_REPLAY_MAX) {
+            return false;
+        }
+        r->shader_2pass[r->shader_2pass_n++] = (O2nShader2Pass){keys[0], {keys[1], keys[2]}};
+        if (!gi->gpu_2pass_blur_set) {
+            r->gpu_2pass_blur = true;
+        }
+        return true;
+    }
+    if (n < 3 || r->shader_split_n == O2N_SHADER_REPLAY_MAX) {
+        return false;
+    }
+    O2nShaderSplit *split = &r->shader_split[r->shader_split_n++];
+    split->original = keys[0];
+    split->count = n - 1;
+    memcpy(split->pass, keys + 1, split->count * sizeof(keys[0]));
     return true;
 }
 
@@ -2067,7 +2149,34 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
-        } else if (!strcmp(key, "memory_pack_early") || !strcmp(key, "gpu_cold") ||
+        } else if (!strcmp(key, "tiled_data")) {
+            static const char *const modes[] = {"init", "use"};
+            int mode = lookup(val, modes, 2);
+            if (mode >= 0) {
+                gi->tiled_data_use = mode == 1;
+            } else if (!gi->tiled_data_bad_line) {
+                gi->tiled_data_bad_line = lineno;
+            }
+        } else if (!strcmp(key, "gpu_cut") || !strcmp(key, "gpu_barrier_elide")) {
+            bool cut = !strcmp(key, "gpu_cut");
+            bool enabled = !strcmp(val, cut ? "early" : "on");
+            if (!enabled && strcmp(val, "off")) {
+                if (!gi->resilience_bad_line) {
+                    gi->resilience_bad_line = lineno;
+                }
+            } else if (cut) {
+                gi->gpu_cut = enabled;
+            } else {
+                gi->gpu_barrier_elide = enabled;
+            }
+        } else if (!strcmp(key, "gpu_own_compression")) {
+            if (parse_u64(val, &u) && u <= 128) {
+                gi->gpu_own_compression = (uint8_t)u;
+            } else if (!gi->resilience_bad_line) {
+                gi->resilience_bad_line = lineno;
+            }
+        } else if (!strcmp(key, "gpu_compression") || !strcmp(key, "gpu_zcull_keep") ||
+                   !strcmp(key, "memory_pack_early") || !strcmp(key, "gpu_cold") ||
                    !strcmp(key, "gpu_cold_pools") || !strcmp(key, "gpu_late_textures") ||
                    !strcmp(key, "shader_code_giveback")) {
             int on = lookup(val, k_onoff, 2);
@@ -2075,6 +2184,10 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 if (!gi->resilience_bad_line) {
                     gi->resilience_bad_line = lineno;
                 }
+            } else if (!strcmp(key, "gpu_compression")) {
+                gi->gpu_compression = on == 1;
+            } else if (!strcmp(key, "gpu_zcull_keep")) {
+                gi->gpu_zcull_keep = on == 1;
             } else if (!strcmp(key, "gpu_cold")) {
                 gi->gpu_cold = on == 1;
             } else if (!strcmp(key, "gpu_cold_pools")) {
@@ -2962,6 +3075,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->kick_split_bad_line) {
                 gi->kick_split_bad_line = lineno;
             }
+        } else if (!strcmp(key, "shader_2pass") || !strcmp(key, "shader_split") ||
+                   !strcmp(key, "gpu_2pass_blur") || !strcmp(key, "gpu_unseen") ||
+                   !strcmp(key, "unseen_cover_ps")) {
+            if (!shader_replay_parse(gi, key, val) && !gi->shader_replay_bad_line) {
+                gi->shader_replay_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_half_rate_shader") == 0) {
             uint64_t shader;
             const char *end;
@@ -3133,6 +3252,20 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->spin_sleep = (uint32_t)i2;
             } else if (!gi->spin_sleep_bad_line) {
                 gi->spin_sleep_bad_line = lineno;
+            }
+        } else if (!strcmp(key, "fast_unlock") || !strcmp(key, "fast_unpack") ||
+                   !strcmp(key, "fast_unpack_format")) {
+            bool format = !strcmp(key, "fast_unpack_format");
+            O2nPatch *dst = format ? &gi->fast_unpack_format :
+                            !strcmp(key, "fast_unlock") ? &gi->fast_unlock : &gi->fast_unpack;
+            O2nPatch p;
+            const char *note = p.note;
+            if (!dst->module[0] && o2n_patch_parse_entry(val, &p) && !strcmp(p.module, "main") &&
+                !(p.offset & 3) && (format ? parse_small(&note, 0, 999, &gi->fast_format_id) && !*note :
+                                   !p.note[0] && p.old_word == 0xd503237f)) {
+                *dst = p;
+            } else if (!gi->fast_bad_line) {
+                gi->fast_bad_line = lineno;
             }
         } else if (strcmp(key, "heap_free") == 0) {
             O2nPatch p;
@@ -3470,7 +3603,21 @@ int o2n_patch_plan(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoice *
     }
     n += (uint32_t)ns;
     *scene_words = (uint32_t)ns;
+    const O2nPatch *hooks[] = {&gi->fast_unlock, &gi->fast_unpack, &gi->fast_unpack_format};
+    const char *names[] = {"fast_unlock", "fast_unpack", "fast_unpack_format"};
     for (uint32_t i = 0; i < n; i++) {
+        const O2nPatch *p = &out[i];
+        for (size_t h = 0; h < O2N_ARRAY_SIZE(hooks); h++) {
+            if (hooks[h]->module[0] && hooks[h]->offset == p->offset &&
+                !strcmp(hooks[h]->module, p->module)) {
+                const char *option = !p->option ? "unconditional" :
+                    p->option - 1u == O2N_OPTION_FPS_HIGH ? "fps_high" :
+                    gi->option[p->option - 1u].name;
+                o2n_snprintf(err, errsz, "%s+0x%x: patch '%s' overlaps %s",
+                             p->module, p->offset, option, names[h]);
+                return -1;
+            }
+        }
         for (uint32_t j = i + 1; j < n; j++) {
             if (out[i].offset == out[j].offset && strcmp(out[i].module, out[j].module) == 0) {
                 o2n_snprintf(err, errsz, "%s+0x%x is patched twice (by '%s' and '%s')",

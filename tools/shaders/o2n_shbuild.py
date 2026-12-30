@@ -15,6 +15,8 @@ options:
                   must be the same) and goes into the pack under its own key,
                   whenever the replaced shader is part of the build. Missing
                   replacements trigger prepare_shaders.py after translation.
+                  Declarative recipes/*.txt can also supply swap destinations
+                  from the current translation (see read_recipes below).
                   Unconditional replacements are required. Profile shader_host
                   lines provide translator host answers (--host takes precedence),
                   and shader_image lines are read as lines of --images files are, each time
@@ -490,12 +492,16 @@ def shader_recipe(profile, swaps=None):
     if camera or least:
         lines.append([camera, sorted(kept), least])
     lines = json.dumps(lines)
+    recipes = profile_recipes(profile)
+    missing = {}
     if swaps is None:
         folder = profile if os.path.isdir(profile) else os.path.dirname(os.path.abspath(profile))
-        swaps = profile_swaps(profile, folder, missing_swaps={})
-    own = sorted(short(to.encode(), b" ".join(COMMENT.sub(b" ", custom_source(src)).split()))
-                 for to, (_frms, src) in swaps.items())
-    return " ".join([short(b"%d" % SHADERS_MADE, lines.encode())] + own)
+        swaps = profile_swaps(profile, folder, missing_swaps=missing, recipes=recipes)
+    own = [short(to.encode(), b" ".join(COMMENT.sub(b" ", custom_source(src)).split()))
+           for to, (_frms, src) in swaps.items() if to not in recipes]
+    own.extend(short(b"recipe", json.dumps(r.identity()).encode("utf-8"))
+               for r in recipes.values() if r.key in swaps or r.key in missing)
+    return " ".join([short(b"%d" % SHADERS_MADE, lines.encode())] + sorted(own))
 
 
 def record_calls(pack):
@@ -805,6 +811,160 @@ def read_maxregs(path):
     return caps
 
 
+RECIPE_HEADER = re.compile(
+    r"= ([0-9a-f]{16}) (vert|frag|geom|comp) from ([0-9a-f]{16}|-)(?: registers ([0-9]+))?")
+RECIPE_SLICE = re.compile(r"([0-9]+) ([0-9]+)")
+
+
+class ShaderRecipe:
+    """A checked, line-oriented derivation from a local translated shader."""
+
+    def __init__(self, header, location):
+        self.key, self.stage, base, cap = header.groups()
+        self.base = None if base == "-" else base
+        self.registers = int(cap) if cap else None
+        self.location = location
+        self.assembly = []
+        self.edits = []
+        if self.key == self.base:
+            raise ValueError(f"{location}: recipe destination must differ from its base")
+        if cap and not 16 <= self.registers <= 254:
+            raise ValueError(f"{location}: registers must be in 16..254")
+
+    def apply(self, data):
+        """Return UTF-8 GLSL with LF endings; anchors must match exactly once."""
+        if self.base and data is None:
+            raise ValueError(f"{self.location}: missing base translation {self.base}")
+        source = data.decode("utf-8").splitlines() if data is not None else []
+        lines = [] if self.assembly else source.copy()
+        for at, op, value in self.assembly:
+            if op == "+":
+                lines.append(value)
+            else:
+                start, count = value
+                if start + count > len(source):
+                    raise ValueError(f"{at}: slice {start} {count} out of bounds ({len(source)} lines)")
+                lines.extend(source[start:start + count])
+        for at, op, anchor, inserted in self.edits:
+            matches = [i for i, line in enumerate(lines) if line == anchor]
+            if len(matches) != 1:
+                reason = "missing" if not matches else "ambiguous"
+                raise ValueError(f"{at}: {reason} anchor in recipe {self.key}")
+            i = matches[0]
+            if op == "after":
+                i += 1
+            lines[i:i + (op == "replace")] = inserted
+        if not lines:
+            raise ValueError(f"{self.location}: empty recipe output")
+        return ("\n".join(lines).rstrip("\n") + "\n").encode("utf-8")
+
+    def identity(self):
+        return (self.key, self.stage, self.base, self.registers,
+                [(op, value) for _, op, value in self.assembly],
+                [(op, anchor, inserted) for _, op, anchor, inserted in self.edits])
+
+
+def read_recipes(path):
+    """Read one UTF-8 recipe file, with the following line format:
+
+        = <dst_key> vert|frag|geom|comp from <base_key|-> [registers N]
+        <start> <count>             # zero-based base slice, positive count
+        +<line>                    # append literal GLSL, including indentation
+        @before <exact line>       # one or more subsequent + lines
+        @after <exact line>        # one or more subsequent + lines
+        @replace <old> => <new>    # one whole line; omit new to delete
+
+    Blank lines and lines starting with # are comments (use + for GLSL
+    preprocessor directives). Slices and initial + lines assemble an output
+    in order; without them the entire base is copied. Anchor edits follow
+    assembly and run in order on its result. Anchor whitespace is literal,
+    including indentation after the directive's single separating space.
+    A base of - starts empty and permits no slices. Each destination is
+    a stable replacement key named by shader_swap, with bindings inherited
+    from the replaced shader. Recipe keys need not hash the resulting GLSL.
+    Register ceilings combine with maxregs.txt and --maxregs by taking the
+    lowest specified limit. Recipe definitions override cached replacements;
+    derived files go to the work directory's custom_shaders/recipes/.
+    """
+    recipes = {}
+    current = None
+    with open(path, encoding="utf-8") as f:
+        for n, raw in enumerate(f, 1):
+            line = raw.rstrip("\r\n")
+            at = f"{path}:{n}"
+            if not line.strip() or line.startswith("#"):
+                continue
+            if line.startswith("="):
+                header = RECIPE_HEADER.fullmatch(" ".join(line.split()))
+                if not header:
+                    raise ValueError(f"{at}: invalid recipe header")
+                current = ShaderRecipe(header, at)
+                if current.key in recipes:
+                    raise ValueError(f"{at}: duplicate recipe {current.key}")
+                recipes[current.key] = current
+                continue
+            if current is None:
+                raise ValueError(f"{at}: recipe directive before header")
+            if line.startswith("+"):
+                if current.edits:
+                    _, op, _, inserted = current.edits[-1]
+                    if op == "replace":
+                        raise ValueError(f"{at}: + after @replace")
+                    inserted.append(line[1:])
+                else:
+                    current.assembly.append((at, "+", line[1:]))
+                continue
+            span = RECIPE_SLICE.fullmatch(" ".join(line.split()))
+            if span:
+                start, count = map(int, span.groups())
+                if current.edits or not current.base or not count:
+                    raise ValueError(f"{at}: slice requires a base, positive count and precedes anchors")
+                current.assembly.append((at, "slice", (start, count)))
+                continue
+            directive, _, anchor = line.partition(" ")
+            if directive in ("@before", "@after") and anchor:
+                current.edits.append((at, directive[1:], anchor, []))
+            elif directive == "@replace":
+                old, sep, new = anchor.partition(" => ")
+                if not sep and anchor.endswith(" =>"):
+                    old, sep = anchor[:-3], " =>"
+                if not sep or not old or " => " in new:
+                    raise ValueError(f"{at}: expected @replace <old> => <new>")
+                current.edits.append((at, "replace", old, [new] if new else []))
+            else:
+                raise ValueError(f"{at}: invalid recipe directive")
+    for recipe in recipes.values():
+        if not recipe.assembly and not recipe.edits:
+            raise ValueError(f"{recipe.location}: recipe has no directives")
+        for at, op, _, inserted in recipe.edits:
+            if op != "replace" and not inserted:
+                raise ValueError(f"{at}: @{op} needs at least one + line")
+    return recipes
+
+
+def profile_recipes(profile):
+    """Version definitions override root definitions; reject duplicates within a tier."""
+    recipes = {}
+    for base in reversed(swap_dirs(profile)):
+        tier = {}
+        folder = os.path.join(base, "recipes")
+        if not os.path.isdir(folder):
+            continue
+        for name in sorted(os.listdir(folder)):
+            if not name.endswith(".txt"):
+                continue
+            path = os.path.join(folder, name)
+            for key, recipe in read_recipes(path).items():
+                if key in tier:
+                    raise ValueError(f"{recipe.location}: duplicate recipe {key}")
+                tier[key] = recipe
+        recipes.update(tier)
+    for recipe in recipes.values():
+        if recipe.base in recipes:
+            raise ValueError(f"{recipe.location}: base must be an original translation")
+    return recipes
+
+
 def uam_path(root, path=None):
     """Resolve the host compiler, including a Windows path without its .exe suffix."""
     if path is None:
@@ -910,10 +1070,19 @@ class Opts:
                 "of its pack (or --no-profile for a test build without them)")
         if self.profile and self.no_profile:
             die("--profile and --no-profile do not go together")
+        self.recipes = {}
+        self.recipe_sources = {}
         if self.profile:
             defaults = os.path.join(self.profile, "maxregs.txt")
             if os.path.isfile(defaults):
                 self.maxregs = {**read_maxregs(defaults), **self.maxregs}
+            try:
+                self.recipes = profile_recipes(self.profile)
+            except (OSError, ValueError) as e:
+                die(str(e))
+            for key, recipe in self.recipes.items():
+                if recipe.registers is not None:
+                    self.maxregs[key] = min(recipe.registers, self.maxregs.get(key, recipe.registers))
         # The GUI puts its extract and build caches under the game's work directory.
         work_dir = os.path.normpath(self.work)
         parent = os.path.dirname(work_dir)
@@ -960,7 +1129,8 @@ class Opts:
         self.from_fix_pack = []
         self.missing_swaps = {}
         self.swaps = profile_swaps(self.profile, self.swap_dir, self.from_fix_pack,
-                                   self.missing_swaps) if self.profile else {}
+                                   self.missing_swaps, self.recipes,
+                                   self.recipe_sources) if self.profile else {}
 
 
 SWAP = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16}) ([0-9a-fA-F]{16})(?: .*)?")
@@ -976,7 +1146,8 @@ def swap_dirs(path):
     return [vdir, folder] if vdir else [folder]
 
 
-def profile_swaps(path, work_dir, from_fix_pack=None, missing_swaps=None):
+def profile_swaps(path, work_dir, from_fix_pack=None, missing_swaps=None,
+                  recipes=None, recipe_sources=None):
     """Collect sources and fix keys. A missing_swaps dict defers validation."""
     dirs = swap_dirs(path)
     import o2n_profile
@@ -985,6 +1156,8 @@ def profile_swaps(path, work_dir, from_fix_pack=None, missing_swaps=None):
     except o2n_profile.ProfileError as e:
         die(str(e))
     out, missing = {}, {}
+    recipes = profile_recipes(path) if recipes is None else recipes
+    recipe_sources = {} if recipe_sources is None else recipe_sources
     for at, line in lines:
         k, v = line.split("=", 1)
         if k.strip() != "shader_swap":
@@ -1004,6 +1177,14 @@ def profile_swaps(path, work_dir, from_fix_pack=None, missing_swaps=None):
                 out[to][0].append(frm)
             continue
         name = os.path.join("custom_shaders", to + ".glsl")
+        if to in recipes:
+            # A recipe owns its output. Cached sources and fix-pack entries
+            # must not mask a changed recipe or a new base translation.
+            if to in recipe_sources:
+                out[to] = ([frm], recipe_sources[to])
+            else:
+                missing[to] = (os.path.join(work_dir, "custom_shaders", "recipes", to + ".glsl"), required)
+            continue
         for base in [*dirs, work_dir]:
             src = os.path.join(base, name)
             if os.path.isfile(src):
@@ -1019,7 +1200,7 @@ def profile_swaps(path, work_dir, from_fix_pack=None, missing_swaps=None):
             keys = set(o2n_shpack.read_pack(fix)[0])
         except (OSError, ValueError, struct.error) as e:
             die(str(e))
-        supplied = sorted(keys.intersection(missing))
+        supplied = sorted(keys.intersection(missing).difference(recipes))
         if supplied:
             for key in supplied:
                 del missing[key]
@@ -1044,10 +1225,64 @@ def check_swaps(missing, strict=False):
               "original game shaders will be used" % len(missing), file=sys.stderr, flush=True)
 
 
-def prepare_swaps(opts, glsl_dir):
+def prepare_recipes(opts, glsl_dir, jobs=None):
+    """Resolve declared swaps from current local translations into private work."""
+    recipes = opts.recipes
+    opts.recipe_sources.clear()
+    opts.load_swaps()
+    originals = getattr(opts, "rows", None)
+    if originals is None:
+        originals = {j["key"] for j in jobs} if jobs is not None else set()
+    collisions = set(originals).intersection(recipes)
+    if collisions:
+        die("shader recipe destination is an original shader key: " + min(collisions))
+    # A profile script can run in the same build for other missing swaps.
+    # Keep its output directory independent from the recipe's output.
+    out = os.path.join(opts.swap_dir, "custom_shaders", "recipes")
+    for key, (_, required) in sorted(opts.missing_swaps.items()):
+        if key not in recipes:
+            continue
+        recipe = recipes[key]
+        try:
+            data = None
+            if recipe.base:
+                meta = read_json(os.path.join(glsl_dir, recipe.base + ".json"))
+                if meta is not None and (not isinstance(meta, dict) or
+                                         UAM_STAGE.get(meta.get("stage")) != recipe.stage):
+                    raise ValueError(f"{recipe.location}: base translation stage differs from recipe")
+                src = os.path.join(glsl_dir, recipe.base + ".glsl")
+                if os.path.isfile(src + ".gz"):
+                    with gzip.open(src + ".gz", "rb") as f:
+                        data = f.read()
+                elif os.path.isfile(src):
+                    with open(src, "rb") as f:
+                        data = f.read()
+            result = recipe.apply(data)
+            os.makedirs(out, exist_ok=True)
+            target = os.path.join(out, key + ".glsl")
+            with atomic_output(target, "wb") as f:
+                f.write(result)
+            opts.recipe_sources[key] = target
+        except (OSError, ValueError, EOFError) as e:
+            msg = f"shader recipe {key}: {e}"
+            if required or opts.strict_swaps:
+                die(msg)
+            # Packing enumerates the module directory, including old builds.
+            # An invalidated recipe must not leave a stale replacement there.
+            remove_temp(os.path.join(opts.work, "dksh", key + ".dksh"))
+            remove_temp(os.path.join(glsl_dir, key + ".json"))
+            print("o2n_shbuild: warning: " + msg, file=sys.stderr, flush=True)
+    opts.load_swaps()
+
+
+def prepare_swaps(opts, glsl_dir, jobs=None):
+    if opts.recipes:
+        prepare_recipes(opts, glsl_dir, jobs)
     if not opts.missing_swaps:
+        opts.recipe = shader_recipe(opts.profile, opts.swaps) if opts.profile else ""
         return
-    for base in swap_dirs(opts.profile):
+    script_dirs = swap_dirs(opts.profile) if set(opts.missing_swaps).difference(opts.recipes) else []
+    for base in script_dirs:
         script = os.path.join(base, "prepare_shaders.py")
         if not os.path.isfile(script):
             continue
@@ -1061,8 +1296,8 @@ def prepare_swaps(opts, glsl_dir):
                 die(msg)
             print("o2n_shbuild: warning: " + msg, file=sys.stderr, flush=True)
         opts.load_swaps()
-        opts.recipe = shader_recipe(opts.profile, opts.swaps)
         break
+    opts.recipe = shader_recipe(opts.profile, opts.swaps)
     check_swaps(opts.missing_swaps, opts.strict_swaps)
 
 
@@ -1249,6 +1484,10 @@ def build_swaps(opts, jobs, comp, fails):
         if len({stage[f] for f in here}) > 1:
             die("shader_swap replacement %s replaces shaders of several stages" % to)
         job = {"key": to, "stage": stage[here[0]], "swap_of": here[0]}
+        recipe = opts.recipes.get(to)
+        if recipe and recipe.stage != UAM_STAGE[job["stage"]]:
+            die("shader recipe %s stage %s does not match shader_swap stage %s" %
+                (to, recipe.stage, job["stage"]))
         out.append(job)
         bad = [f for f in here if f in fails or comp.get(f, (1,))[0] != 0]
         if bad:
@@ -3813,7 +4052,7 @@ def build(opts):
         translate(opts, clamped, fails)
         redo.update(j["key"] for j in clamped)
         save_jobs(opts, jobs)
-    prepare_swaps(opts, gd)
+    prepare_swaps(opts, gd, jobs)
     opts.roles = position_roles(opts, rows, [j["key"] for j in jobs if j["key"] not in fails])
     comp = {}
     retried = compile_all(opts, comp, [j for j in jobs if j["key"] not in fails],

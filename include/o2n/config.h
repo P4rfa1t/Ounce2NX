@@ -112,6 +112,33 @@ typedef enum {
     O2N_STOP_RUN = 2,      /* enter the game */
 } O2nBootStop;
 
+#define O2N_SHADER_REPLAY_MAX 16u
+#define O2N_SHADER_SPLIT_PASSES 8u
+
+typedef struct {
+    uint64_t original, pass[2];
+} O2nShader2Pass;
+
+typedef struct {
+    uint64_t original, pass[O2N_SHADER_SPLIT_PASSES];
+    uint32_t count;
+} O2nShaderSplit;
+
+/* Profile-controlled replay optimizations. A cover pair certifies a
+   vertex-ID fullscreen triangle and opaque fragment output independent of
+   the previous color contents. A fragment key alone cannot certify geometry. */
+typedef struct {
+    bool gpu_2pass_blur, gpu_unseen;
+    uint32_t shader_2pass_n, shader_split_n, unseen_cover_ps_n;
+    O2nShader2Pass shader_2pass[O2N_SHADER_REPLAY_MAX];
+    O2nShaderSplit shader_split[O2N_SHADER_REPLAY_MAX];
+    struct {
+        uint64_t ps, vs;
+    } unseen_cover_ps[O2N_SHADER_REPLAY_MAX]; /* unseen_cover_ps = <ps> <vs> */
+} O2nShaderReplay;
+
+void o2n_nvn_set_shader_replay(const O2nShaderReplay *replay);
+
 typedef struct {
     int version;
     int log_level;        /* O2nLogLevel */
@@ -249,6 +276,7 @@ typedef struct {
     char option_name[O2N_OPTION_MAX][O2N_OPTION_NAME_MAX];
     bool option_on[O2N_OPTION_MAX];
     uint32_t option_count;
+    O2nShaderReplay shader_replay;
 } O2nConfig;
 
 void o2n_config_defaults(O2nConfig *cfg);
@@ -481,7 +509,7 @@ enum { O2N_TS_NS = 0, O2N_TS_RAW = 1 };
    game, with the same bindings, built into the pack (or the fix pack) under
    its own key. Which shaders and what replaces them are per game (the
    profile); the mechanism is not. */
-#define O2N_SHADER_SWAP_MAX 400
+#define O2N_SHADER_SWAP_MAX 512
 typedef struct {
     uint64_t from, to;
     uint8_t option; /* index into option + 1; 0: always */
@@ -1104,6 +1132,14 @@ typedef struct {
        A bad value sets zcull_bad_line; the boot refuses. */
     uint32_t zcull;
     uint32_t zcull_bad_line;
+    /* Opt-in surface policies. Zero keeps normal layouts, target binds
+       and initialization-time tiled conversion. */
+    bool gpu_cut, gpu_barrier_elide;
+    O2nPatch fast_unlock, fast_unpack, fast_unpack_format;
+    uint32_t fast_format_id, fast_bad_line;
+    uint8_t gpu_own_compression; /* MiB */
+    bool gpu_compression, gpu_zcull_keep, tiled_data_use;
+    uint32_t tiled_data_bad_line;
     /* gpu_target_barrier = on | off | alternate | smart (O2N_TARGET_BARRIER_*; on,
        the default, is 0): a barrier where the game drew and then binds other
        render targets with no barrier between (nvn_dk.c OP_RENDER_TARGETS).
@@ -1111,6 +1147,9 @@ typedef struct {
        target_barrier_bad_line; the boot refuses. */
     uint32_t target_barrier;
     uint32_t target_barrier_bad_line;
+    O2nShaderReplay shader_replay;
+    bool gpu_2pass_blur_set;
+    uint32_t shader_replay_bad_line;
     uint32_t half_rate_n, half_rate_bad_line;
     uint64_t half_rate_shader[O2N_HALF_RATE_MAX];
     /* gpu_l2_wait = off | barriers | lists: bit 1 SetReference before each

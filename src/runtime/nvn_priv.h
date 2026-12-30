@@ -13,6 +13,7 @@
  * and is taken and freed under g_nvn.lock except for the atomic texture bitmap.
  */
 
+#include "o2n/config.h"
 #include "nvn_range.h"
 #include "o2n/nvn_fmt.h"
 #include "o2n/nvn_guard.h"
@@ -386,6 +387,52 @@ static inline bool o2n_half_rate_skip(const uint64_t *keys, unsigned n, uint64_t
         }
     }
     return false;
+}
+
+/* Replacement plans are atomic: the caller resolves every pass before
+   emitting any of them. A zero mask bit means absent or incompatible. */
+static inline unsigned o2n_shader_split_count(unsigned count, unsigned ready)
+{
+    return count >= 2 && count <= O2N_SHADER_SPLIT_PASSES &&
+           ready == (1u << count) - 1u ? count : 0;
+}
+
+typedef struct {
+    bool single_color, full_viewport, full_scissor, opaque, depth_free;
+    bool side_effect_free, bindings_ok, shaders_ready, scratch_ready;
+} O2nBlurChecks;
+
+static inline bool o2n_shader_2pass_ready(O2nBlurChecks c)
+{
+    return c.single_color && c.full_viewport && c.full_scissor && c.opaque &&
+           c.depth_free && c.side_effect_free && c.bindings_ok && c.shaders_ready &&
+           c.scratch_ready;
+}
+
+typedef struct {
+    bool single_color, full_viewport, full_scissor, opaque, depth_free;
+    bool side_effect_free, query_free, unconditional, coverage;
+} O2nUnseenDraw;
+
+/* A cover certificate applies to a fixed, non-indexed vertex-ID triangle. */
+static inline bool o2n_unseen_fullscreen_triangle(bool triangles, unsigned first,
+                                                 unsigned count, unsigned instances,
+                                                 unsigned base_instance)
+{
+    return triangles && first == 0 && count == 3 && instances == 1 && base_instance == 0;
+}
+
+static inline bool o2n_unseen_safe(O2nUnseenDraw d)
+{
+    return d.single_color && d.full_viewport && d.full_scissor && d.opaque &&
+           d.depth_free && d.side_effect_free && d.query_free && d.unconditional;
+}
+
+static inline bool o2n_unseen_skip(O2nUnseenDraw earlier, O2nUnseenDraw later,
+                                   bool same_target, bool uninterrupted, bool no_read)
+{
+    return same_target && uninterrupted && no_read && o2n_unseen_safe(earlier) &&
+           o2n_unseen_safe(later) && later.coverage;
 }
 
 /* Only remember a completed primitives/full wait. A weaker order may still
@@ -1163,8 +1210,10 @@ typedef struct NvnTexHost {
     /* img's levels (from the cut on) and the layers a view counts in (cube
        faces for cube maps): target_view refuses a view past them. */
     uint8_t levels;
+    bool hw_compressed;
     bool pitch_linear; /* layout requested at creation, for copy diagnostics */
     uint32_t sample_flags;
+    uint32_t pending_raw_swap; /* skipped prefix + 1, zero after first use */
     uint8_t init_swap; /* 0 none, 1 swapped, 2 reused */
     uint8_t sample_writer; /* last observed upload path for this generation */
     bool raw_upload; /* eligible until used as a GPU write target */
@@ -1176,6 +1225,7 @@ typedef struct NvnTexHost {
     uint32_t pool_serial;
     O2nNvnRangeRef range_cache;
     bool range_ref; /* counted until tex_free, including time in g_tex_keep */
+    uint16_t own_index; /* one-based service-owned compression slot */
     uint32_t fini_frame;
     uint64_t fini_tick;
     DkMemBlock native_mb;
@@ -1189,7 +1239,13 @@ typedef struct NvnTexHost {
     bool alone;
     uint32_t alone_gen;
     bool cold, late;
+    /* Independent atomic observation fields survive concurrent slot reuse. */
+    uint64_t observe_key, observe_off, observe_bytes;
 } NvnTexHost;
+
+void o2n_nvn_cpu_range(const NvnPool *pool, int64_t off, size_t bytes);
+void o2n_nvn_cpu_texels(const NvnTex *t);
+extern uint64_t g_nvn_raw_bind_ticks;
 #define NVN_WQ_SEVERAL 0xFFu
 
 /* Marks a pool as mixed (above), until the game makes another pool in its
@@ -1344,6 +1400,7 @@ typedef struct NvnShader {
     uint32_t attr_in, attr_out;
     uint8_t gs_pt, gs_short;
     bool gfx_stores, cs_bindless_stores, opaque_texture;
+    bool full_color_output; /* proven RGBA0, no depth/sample output or KIL */
     uint8_t raw_windows; /* 0 for no raw bindings, otherwise 1..3 */
     /* The hardware header's system values: a pixel shader's inputs (byte
        0x17: bit 0 primitive id, 1 layer, 2 viewport index); another
@@ -1397,6 +1454,7 @@ typedef struct {
     DkIdxFormat index_type;
     uint8_t blend_valid, pool_valid;
     bool write_valid, ds_valid, index_valid, rt_valid, color_valid;
+    uint64_t rt_image[9];
     uint32_t rt_format[9];
     DkImageView rt_view[9];
     bool support_valid;
@@ -1444,6 +1502,7 @@ typedef struct {
     uint32_t descriptor_pool_slot[2], descriptor_pool_serial[2];
     DkResHandle frag_tex0;
     uint32_t pending_queries;
+    bool counter_seen; /* type other than timestamps has been requested */
     uint32_t gfx_image_stages; /* graphics stages with possible image/SSBO writes */
     uint32_t cprog;          /* bound compute program slot (its own bind point) */
     uint32_t dirty;          /* NVN_DIRTY_*: bindings to redo before the next draw/dispatch */
@@ -1671,6 +1730,8 @@ typedef struct {
     uint32_t cs_bits;
     uint64_t cs_keys[8]; /* the open stretch's distinct compute shaders (the first 8) */
     uint8_t cs_nkeys;
+    uint32_t depth_writes;
+    uint32_t tiled_ver;
     uint32_t native_tex_ver; /* last g_native_tex_ver invalidated on this queue */
     /* nvn_dk.c gpu_serialize: the list being made waits for an event (bit
        0), the last list sent did (bit 1). Another queue's later list may
@@ -1757,6 +1818,7 @@ extern DkImageDescriptor g_nvn_dummy_tex;
 extern DkSamplerDescriptor g_nvn_dummy_samp;
 extern bool g_nvn_dummy_ok;
 extern uint64_t g_nvn_descriptor_epoch;
+extern uint32_t g_nvn_graphics_counter_used;
 bool o2n_nvn_restore_tic(uint32_t slot, uint32_t serial, uint32_t id, const uint32_t *tic);
 extern uint32_t g_nvn_sampler_aniso_cap;
 /* A memory pool goes: placeholders over the descriptors of its textures
@@ -2480,6 +2542,11 @@ void o2n_up_fini(void);
 void o2n_up_window_log(uint64_t frames);
 /* Fills an image layout from a texture record; false if deko3d cannot make it.
    Pure (deko3d's image code calls nothing): game threads use it. */
+extern bool g_nvn_tiled_use;
+extern uint32_t g_nvn_tiled_ver;
+extern uint32_t g_nvn_depth_writes;
+extern bool g_nvn_zcull_keep, g_nvn_compression;
+bool o2n_nvn_layout_hw(const NvnTex *t, DkImageLayout *out);
 bool o2n_nvn_layout(const NvnTex *t, DkImageLayout *out);
 /* The image of a texture with levels left out (NvnTex cut): its chain from
    level cut on, laid out as those levels lie in the whole chain. */

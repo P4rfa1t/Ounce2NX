@@ -11,6 +11,31 @@
 #include "o2n/lend.h"
 #include "o2n/nvn_abi.h"
 
+/* Only in-place layout failures may use a separate image. The game
+   allocation must still fit the pool, even when the image would not.
+   Zero initial bytes and an empty touch history cannot exclude later
+   direct access through a retained CPU pointer. Never relocate HW_CPU. */
+enum { HW_ENABLED, HW_CPU, HW_SIZE, HW_FORMAT, HW_STORE, HW_MAPPING, HW_COUNT };
+
+static inline bool o2n_nvn_own_candidate(unsigned reason, uint32_t flags, uint64_t offset,
+                                         uint64_t bytes, uint64_t pool)
+{
+    return (reason == HW_SIZE || reason == HW_MAPPING) &&
+           (flags & ~NVN_POOL_COMPRESSIBLE) == (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_GPU_CACHED) &&
+           bytes && offset < pool && bytes <= pool - offset;
+}
+
+/* The candidate span is validated. An unknown peer span vetoes relocation,
+   including a finalized texture whose commands may still be in flight. */
+static inline bool o2n_nvn_own_conflict(uint64_t off, uint64_t bytes, int64_t peer, uint64_t size)
+{
+    if (peer < 0 || !size) {
+        return true;
+    }
+    uint64_t start = (uint64_t)peer;
+    return start < off ? off - start < size : start - off < bytes;
+}
+
 /* Only formats with an independent exact readback test may opt in. */
 static inline bool o2n_nvn_copy_format(uint32_t format)
 {
@@ -79,6 +104,20 @@ static inline bool o2n_nvn_copy_base_view(const NvnView *v, uint32_t format)
             (format == NVN_FORMAT_RGBA8 && v->format == NVN_FORMAT_RGBA8_SRGB) ||
             (format == NVN_FORMAT_RGBA8_SRGB && v->format == NVN_FORMAT_RGBA8)) &&
            (!(v->set & NVN_VIEW_TARGET) || v->target == NVN_TARGET_2D);
+}
+
+static inline uint32_t o2n_nvn_observe_slots(uint32_t active, uint32_t *dirty, bool full)
+{
+    uint32_t mask = full ? active : active & *dirty;
+    *dirty = 0;
+    return mask;
+}
+
+enum { O2N_COPY_INLINE_FILL_MAX = 24 * 1024 };
+
+static inline bool o2n_nvn_copy_inline_fill(uint64_t dst, uint64_t size)
+{
+    return dst && !(dst & 3) && size && !(size & 3) && size <= O2N_COPY_INLINE_FILL_MAX;
 }
 
 /* Check the base before adding a texture or view offset. GPU addresses

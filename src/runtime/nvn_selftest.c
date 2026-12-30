@@ -1626,6 +1626,7 @@ static bool remake_test(void *dev, void *queue, void *sync, void *pool, uint8_t 
     FN(nvnTextureBuilderSetSize2D, void, void *, int, int);
     FN(nvnTextureBuilderSetLevels, void, void *, int);
     FN(nvnTextureBuilderSetStorage, void, void *, const void *, int64_t);
+    FN(nvnTextureGetTextureAddress, uint64_t, const void *);
     FN(nvnTextureInitialize, bool, void *, const void *);
     FN(nvnTextureFinalize, void, void *);
 
@@ -1665,7 +1666,18 @@ static bool remake_test(void *dev, void *queue, void *sync, void *pool, uint8_t 
     if (!(have_ta = nvnTextureInitialize(&ta, &tb))) {
         goto out;
     }
-    *step = "converted at nvnTextureInitialize";
+    *step = g_nvn_tiled_use ? "converted on first address use" : "converted at init";
+    if (g_nvn_tiled_use) {
+        uint32_t seed = 0x7F4A7C15u;
+        for (uint32_t i = 0; i < REMAKE_BYTES; i += 4) {
+            uint32_t word = remake_word(&seed);
+            if (memcmp(m + i, &word, 4)) {
+                *step = "tiled data changed before first use";
+                goto out;
+            }
+        }
+        nvnTextureGetTextureAddress(&ta);
+    }
     x = 0x7F4A7C15u;
     bool moved = false;
     for (uint32_t i = 0; i < REMAKE_BYTES && !moved; i += 4) {
@@ -1826,6 +1838,7 @@ static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t
     FN(nvnTextureBuilderSetLevels, void, void *, int);
     FN(nvnTextureBuilderSetStorage, void, void *, const void *, int64_t);
     FN(nvnTextureBuilderGetStorageSize, size_t, const void *);
+    FN(nvnTextureGetTextureAddress, uint64_t, const void *);
     FN(nvnTextureInitialize, bool, void *, const void *);
     FN(nvnTextureFinalize, void, void *);
 
@@ -1865,10 +1878,21 @@ static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t
     if (!(have_f = nvnMemoryPoolInitialize(&pf, &pb))) {
         goto out;
     }
-    *step = "converted at nvnTextureInitialize";
+    *step = g_nvn_tiled_use ? "converted on first address use" : "converted at init";
     nvnTextureBuilderSetStorage(&tb, &pa, 0);
     if (!(have_ta = nvnTextureInitialize(&ta, &tb))) {
         goto out;
+    }
+    if (g_nvn_tiled_use) {
+        uint32_t seed = 0x2545F491u;
+        for (uint32_t i = 0; i < REMAKE_BYTES; i += 4) {
+            uint32_t word = remake_word(&seed);
+            if (memcmp(m + i, &word, 4)) {
+                *step = "tiled data changed before first use";
+                goto out;
+            }
+        }
+        nvnTextureGetTextureAddress(&ta);
     }
     x = 0x2545F491u;
     bool moved = false;
@@ -1891,6 +1915,9 @@ static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t
         memcpy(m + CUT_POOL + i, &w, 4);
     }
     nvnMemoryPoolFlushMappedRange(&pf, 0, REMAKE_BYTES);
+    if (g_nvn_tiled_use) {
+        nvnTextureGetTextureAddress(&tf);
+    }
     if (memcmp(m, m + CUT_POOL, REMAKE_BYTES)) {
         memcpy(got, m + CUT_POOL + 32, 4);
         goto out;
@@ -1900,6 +1927,9 @@ static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t
     have_tf = false;
     if (!(have_tf = nvnTextureInitialize(&tf, &tb))) {
         goto out;
+    }
+    if (g_nvn_tiled_use) {
+        nvnTextureGetTextureAddress(&tf);
     }
     if (memcmp(m, m + CUT_POOL, REMAKE_BYTES)) {
         memcpy(got, m + CUT_POOL + 32, 4);
@@ -1911,6 +1941,9 @@ static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t
     nvnTextureBuilderSetStorage(&tb, &pa, 0);
     if (!(have_ta = nvnTextureInitialize(&ta, &tb))) {
         goto out;
+    }
+    if (g_nvn_tiled_use) {
+        nvnTextureGetTextureAddress(&ta);
     }
     if (memcmp(m, m + CUT_POOL, REMAKE_BYTES)) {
         memcpy(got, m + 32, 4);
@@ -1943,6 +1976,9 @@ static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t
             goto out;
         }
         nvnTextureBuilderSetLevels(&tb, 1);
+        if (g_nvn_tiled_use) {
+            nvnTextureGetTextureAddress(&t2);
+        }
         if (memcmp(m, want, two)) {
             uint32_t i = 0;
             while (i < two && m[i] == want[i]) {
@@ -1985,6 +2021,9 @@ static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t
             nvnTextureBuilderSetStorage(&tb, &pa, base);
             if (!(have_t2 = nvnTextureInitialize(&t2, &tb))) {
                 goto out;
+            }
+            if (g_nvn_tiled_use) {
+                nvnTextureGetTextureAddress(&t2);
             }
             uint32_t v;
             memcpy(&v, f + unit + 32, 4);

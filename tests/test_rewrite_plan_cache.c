@@ -175,6 +175,44 @@ int main(int argc, char **argv)
     assert(!strcmp(o2n_plan_reason(O2N_PLAN_IO), "io_error"));
     o2n_plan_free(&scan);
     o2n_plan_free(&loaded);
+    patch = (O2nPatch){.module = "main", .old_word = 0xb8ea0129, .new_word = 0xd503201f};
+    words[0] = patch.old_word;
+    o2n_sha256(words, sizeof(words), ml->hdr.seg[0].hash);
+    refresh();
+    char err[160];
+    for (unsigned warm = 0; warm < 2; warm++) {
+        uint32_t image[7], code[256];
+        memcpy(image, words, sizeof(words));
+        uint8_t *bytes = (uint8_t *)image;
+        assert(o2n_plan_mask_patches(&layout, bytes, &opt, &patch, 1, false, err, sizeof(err)));
+        if (!warm) {
+            assert(o2n_plan_scan(&loaded, &layout, bytes, &opt));
+            assert(o2n_plan_save(path, &key, &loaded, &layout, bytes, &opt) == O2N_PLAN_HIT);
+        } else {
+            assert(o2n_plan_load(path, &key, &loaded, &layout, bytes, &opt) == O2N_PLAN_HIT);
+        }
+        assert(loaded.total == 6);
+        O2nRewriteTarget target = {image, 7, 0x1000, code, 256, 0, 0x2000, NULL, 0};
+        O2nRewritePlan *plan = &loaded.mod[0];
+        assert(!o2n_rewrite_planned(&target, &opt, &plan->stats, plan->sites,
+                                    plan->count, err, sizeof(err)));
+        assert(o2n_plan_mask_patches(&layout, bytes, &opt, &patch, 1, true, err, sizeof(err)));
+        bool done = false;
+        assert(o2n_patch_apply(bytes, sizeof(image), 0, 0, "main", &patch, 1, &done,
+                               err, sizeof(err)) == 1);
+        assert(done && image[0] == patch.new_word);
+        o2n_plan_free(&loaded);
+    }
+    patch.old_word = 0xd503201f;
+    assert(!o2n_plan_mask_patches(&layout, (uint8_t *)words, &opt, &patch, 1, false,
+                                  err, sizeof(err)));
+    assert(words[0] == 0xb8ea0129);
+    o2n_plan_key_init(&key, &layout, &opt, &sha);
+    o2n_plan_key_words(&sha, NULL, 0);
+    o2n_plan_key_hooks(&sha, &hook, 1);
+    o2n_sha256_final(&sha, key.patch);
+    expect(O2N_PLAN_PATCH, "patch_mismatch");
+    assert(!remove(path));
     puts("rewrite plan persistence passed");
     return 0;
 }

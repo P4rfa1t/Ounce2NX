@@ -17,6 +17,13 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Only the lazy heap participates in the kept-block SVC protocol.
+   Test both ends against a single snapshot, including during shrink. */
+static inline bool o2n_bk_in_heap(uint64_t base, uint64_t limit, uint64_t addr, uint64_t size)
+{
+    return addr >= base && size && size <= limit && addr - base <= limit - size;
+}
+
 /* SDL's small buffer pools (4 KiB and up) fill the slots long before the
    byte cap (nvn_dk.c BK_CAP) is reached. */
 #define O2N_BK_MAX 128u

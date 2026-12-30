@@ -1435,10 +1435,10 @@ XLATE = ROOT / "external" / "xlate" / "o2n_xlate.dll"
 
 class P3RHotspotTests(unittest.TestCase):
     HEAVY_SCENE = {
-        "73850d6671499cea": ("cd421f959352d9e4", 32, "@sfilter:fast"),
-        "c58b92d765b17873": ("ba8998514707b392", 32, "@sfilter:fast"),
-        "65b5d4cd8a4ac5c1": ("01d25c38c4a247c0", 39, "@sfilter:fast"),
-        "c7138bfac2562cb8": ("ae4cb48a46d25728", 38, "@sfilter:fast"),
+        "73850d6671499cea": ("cd421f959352d9e4", None, "@sfilter:fast"),
+        "c58b92d765b17873": ("ba8998514707b392", None, "@sfilter:fast"),
+        "65b5d4cd8a4ac5c1": ("01d25c38c4a247c0", None, "@sfilter:fast"),
+        "c7138bfac2562cb8": ("ae4cb48a46d25728", None, "@sfilter:fast"),
         "d95fb16baaed931d": ("e84e4d4c8e2d65f0", 72, "@gbuffer:fast"),
         "3dcbc93e7e5ca0d5": ("a002912294c42838", 70, "@gbuffer:fast"),
         "4ebcf1b0b0518298": ("caddc52f08db1685", None, "@contact:off"),
@@ -1495,6 +1495,20 @@ class P3RHotspotTests(unittest.TestCase):
                 self.assertIn((option, key, dest), rules)
                 self.assertIn((key, dest), pairs)
                 self.assertEqual(caps.get(dest), cap)
+
+    def test_loaded_shader_register_caps(self):
+        caps = sb.read_maxregs(self.prepare.PROFILE / "maxregs.txt")
+        for key, cap in {
+            "4e494dee5cc70b92": 80,
+            "3869c42e6d9aee77": 96,
+            "556fe7b4535ca44d": 96,
+            "9a93f7088d6df6a9": 80,
+            "04601de810c16a37": 80,
+            "359b8aa3691f3a83": 72,
+        }.items():
+            with self.subTest(key=key):
+                self.assertEqual(caps.get(key), cap)
+        self.assertFalse(any(key.startswith("976276d3") for key in caps))
 
     @unittest.skipUnless(UAM.is_file() and os.environ.get("O2N_P3R_GLSL"),
                          "set O2N_P3R_GLSL to a local translated P3R dump")

@@ -28,6 +28,37 @@ The phase continues between game presents. The player's settings can override
 the profile default. It also supports `frame_generation_delay` and
 `frame_generation_pace`.
 
+## GPU replay and block reuse
+
+- `gpu_block_reuse = on|off` lets the runtime retain pitch mappings of
+  finalized CPU-accessible ranges in the lazy heap. The address, size and
+  flags must match. A game with a zero-sized lazy heap cannot reuse blocks.
+  The “made new” count records cache misses before allocation.
+- `shader_2pass = original horizontal vertical` requests two blur passes.
+  This enables `gpu_2pass_blur` by default. An explicit `gpu_2pass_blur = off`
+  disables it regardless of line order. Set it to `on` to enable it explicitly.
+- `shader_split = original pass1 pass2 ...` runs two to eight passes in order.
+  An original can occur only once across both replacement directives.
+- `gpu_unseen = on|off` enables checks for draws completely overwritten later.
+  Each `unseen_cover_ps = pixel vertex` identifies a full-coverage shader pair.
+  List each pixel key once. The runtime still checks draw state and dependencies.
+
+Each of the three repeatable directives accepts up to 16 entries. Use nonzero
+16-digit hexadecimal keys throughout.
+
+## Declarative shader recipes
+
+Define replacements in `recipes/*.txt` with a header
+`= <destination> vert|frag|geom|comp from <base|-> [registers N]`.
+Use a translated base key or `-` for an empty source. Assemble zero-based
+`start count` slices and literal `+line` additions in order. Without either,
+the builder copies the whole base. Then use `@before line` or `@after line`
+followed by additions, or `@replace old => new` for exact whole-line edits.
+An empty replacement deletes the line. Reference the destination in
+`shader_swap`. The replacement inherits the original bindings. The lowest
+register cap wins. Recipes override cached sources and write generated GLSL
+under the work directory’s `custom_shaders/recipes/`.
+
 ## Shader replacements
 
 Use `shader_swap = @<option> <from> <to> [note]` for an optional replacement
@@ -170,7 +201,7 @@ is left out:
   Short chains and long strips can remain above the selected limit.
   See the [texture proposal](texture-optimization.md) for examples and offline checks.
   The player's `settings.ini` can override this default.
-- patches, options, scene sizes, up to 256 shader swaps and GPU switches.
+- patches, options, scene sizes, up to 512 shader swaps and GPU switches.
 
 `audio_output_stream = on` routes one event-driven 48 kHz planar float
 stream to Switch 1 stereo AudioOut. It accepts mono, stereo and six
@@ -391,12 +422,60 @@ the GPU and timing keys:
 | `gpu_target_barrier = on \| off \| alternate \| smart` | Defaults to on. Off omits extra target barriers. Alternate toggles them each pacing window. Smart tracks up to 32 written storage ranges per queue and waits on overlaps, unknown reads, transfers, compute, overflow and list completion. The pacing log reports extra barriers and savings. |
 | `gpu_half_rate_shader = <16 hex digits>` | Repeat up to eight times, one nonzero pixel shader key per line. Omit to disable. Matching offscreen draws run on even frames and are skipped on odd frames, counting from zero at startup. Use only for persistent secondary targets. Clears, copies and other draws still run and can erase the previous result. Window targets are excluded. |
 | `gpu_bind_cache = off \| on \| alternate` | Reuse unchanged graphics bindings within a submit and merge adjacent ordinary target binds within a list. The default is off. Use alternate to compare frame pacing windows. |
+| `gpu_own_compression = 0..128` | MiB for dedicated compressed targets. Default `0`. Requires `gpu_compression = on`. |
+| `gpu_compression = off \| on` | Default `off`. Allow Maxwell lossless compression for dedicated GPU-only render targets. See the restrictions below. |
+| `gpu_cut = off \| early` | Default `off`. Submit and flush at most once per frame when leaving three or more color targets for fewer than three after at least 96 draws in the current list. |
+| `gpu_barrier_elide = off \| on` | Default `off`. Reuse a game barrier across register changes in the same command list when its wait and cache flags cover the request. |
+| `gpu_zcull_keep = off \| on` | Default `off`. Reuse identical render target bindings when depth storage and views are unchanged. Does not enable ZCull on queues disabled by `gpu_zcull`. |
+| `tiled_data = init \| use` | Default `init` converts packaged and block-compressed assets during texture creation. With `use`, first descriptor registration, command recording, address export or texel access triggers conversion. |
 | `gpu_tiled_cache = off \| on \| alternate \| mrt` | Default `off` ignores game cache actions. `on` follows them and `alternate` switches each frame pacing window. Experimental `mrt` forces caching on eligible 2D passes with at least two color targets. Check the forced pass count in the frame pacing summary. |
 | `gpu_gs_fold = on \| off` | geometry shaders that only copy a triangle into several layers, such as a shadow map's, run as plain draws, which is much faster (default `on`). It uses the list `shaders.gsfold` the shader build writes next to the pack |
 | `present_pacing = on \| off` | the game starts its next frame later when it would only wait for the screen, so input shows up sooner (default `off`) |
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |
 | `nvn_command_min = 512 \| 1024 \| 2048 \| 4096 \| 8192` | the smallest piece of command memory the game asks for at a time (default `512`) |
 | `caller_priority = current` | after a wait for the graphics thread, a game thread keeps the priority it has then instead of getting back the one the game gave it. Only for a game that runs worse without this line |
+
+### GPU surface options
+
+With `gpu_compression = on`, in-place compression requires a dedicated,
+GPU-cached, CPU-inaccessible block with room for deko3d's 64 KiB pages.
+Only single-level, single-sample, block-linear 2D render or depth targets
+in the verified format table qualify. Display, storage and packaged images
+are excluded.
+
+`gpu_own_compression` allows separate GPU-only blocks for targets of at
+least 65,536 pixels when size, mapping or alignment prevents in-place
+compression. The pool must deny CPU access. The original pool stays allocated. The budget includes
+blocks waiting for queue completion. Allocation requires at least 128 MiB
+of remaining process memory and available mapping capacity. Known aliases
+and mixed pools prevent relocation. Use only for targets initialized by GPU
+work or texel writes. The game must never access the original bytes directly,
+create later aliases, register storage views or reinterpret the format beyond
+the RGBA8 linear/sRGB pair. Texel reads and writes use GPU staging.
+Check `HwCompression` for per-format enabled counts, cumulative
+`own_compressed`, `in_place` and `own_budget_skip`, and live `own_MiB`.
+`cpu_rt_candidates` counts observed CPU-pool targets. `cpu_rt_touched`
+counts targets seen by texel calls or mapped range flushes and invalidations.
+Direct pointer access can bypass these hooks. `cpu_rt_own` counts successful
+private allocations from CPU-accessible pools and should stay zero.
+
+A smaller viewport does not shrink a color clear. The game scissor still
+applies. For example, a 960x540 viewport in a 1280x720 target can leave
+border pixels visible to temporal filtering or upscaling if the runtime
+clips a full clear to that viewport.
+
+`gpu_zcull_keep = on` checks both storage and image addresses, the texture
+generation, view and pool ownership. Color changes still use the ordinary
+deko3d bind. Its GPU macro checks the depth address. The runtime adds
+invalidation for changed views, aliases and possible external writes.
+
+`tiled_data = use` moves CPU conversion to the first observable use of an
+asset. Registration counts as use because a bindless shader can sample a
+descriptor without a later bind. Registering all assets during loading
+can therefore leave the loading cost unchanged. Physical and virtual pools
+and video surfaces retain their existing paths. Check `deferred`,
+`converted_on_use` (including reused spans), `skipped_unused` and cumulative
+`raw_swap` time. The old flush and late-page paths still handle later data.
 
 ### Menu memory and dynamic scene control
 
@@ -439,6 +518,41 @@ matching controller layout and a 30 fps budget.
 - `fourth_core = service` pins the graphics service to core 3 at priority
   24 when permitted. Pending presents check again after 125 microseconds
   or when work arrives. The game stays on cores 0 to 2.
+
+### Submission diagnostics and fast loading
+
+With `diagnostics = on`, `gpu_cut` counts early flushes, `barriers_emitted`
+counts physical barriers and `barriers_elided` counts skips by the new
+coverage check. Work, descriptor changes and command list boundaries
+invalidate reuse. Copy transitions, pending compute, image-store
+writebacks, L2 operations and draw timing keep their synchronization.
+
+The `fastload:` frame pacing line reports cumulative attempts and fallbacks
+when the counters change. Bytes count successful accelerated calls only.
+Subtract successive byte counts and divide by elapsed time for throughput.
+
+Fast loading is disabled by default. Put the following entries in the
+matching update's `version.ini` alongside its `module_id`. The SD transfer
+tool includes them in that version's `game.ini`. Use only verified main
+text offsets. A changed entry word leaves the original function in place.
+
+- `fast_unlock = main+<hex_offset> 0xd503237f` replaces an in-place
+  AES-256-ECB decryptor taking a buffer, a 32-bit byte count and a
+  reference to a fixed 32-byte key. It returns void. Partial blocks
+  use the original function. Boot checks AES before installing the hook.
+- `fast_unpack = main+<hex_offset> 0xd503237f` replaces a Boolean
+  decompression dispatcher taking a 64-bit format name, destination,
+  signed 32-bit output length, source, signed 32-bit input length,
+  flags and signed window bits.
+- `fast_unpack_format = main+<hex_offset> <hex_word> <index>` identifies
+  the game's name comparison function and decimal zlib name index
+  (0–999). This entry is required to accelerate unpacking. The helper
+  compares the low name word with the indexed name at runtime.
+
+Only unnumbered zlib names with window bits 0 or 15 (zlib) or −15
+(raw DEFLATE) qualify. Sixteen decoder slots are allocated at boot. Busy
+slots, other formats, overlapping buffers, decode errors and output size
+mismatches fall back to the original dispatcher with all arguments.
 
 ## Patches
 

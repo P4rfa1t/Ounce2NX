@@ -60,6 +60,33 @@ static void interleaved(void)
     }
 }
 
+#define POOL UINT64_C(0x49cb490000)
+#define MIB (1u << 20)
+
+static void live_pool(void (*visit)(void *, uint64_t, uint64_t), void *ctx)
+{
+    visit(ctx, POOL, MIB);
+}
+
+static void pool_compaction(void)
+{
+    memset(&life, 0, sizeof(life));
+    life.pools = live_pool;
+    o2n_phys_mapped(&life, POOL, MIB, MIB);
+    uint32_t epoch = life.serial;
+    o2n_phys_mapped(&life, POOL - PAGE, PAGE, PAGE);
+    o2n_phys_mapped(&life, POOL + MIB, PAGE, PAGE);
+    for (unsigned i = 0; i < O2N_PHYS_RANGES; i++) {
+        o2n_phys_mapped(&life, BASE + i * PAGE, PAGE, PAGE);
+    }
+    assert(life.grouped && !life.missed && o2n_phys_covers(&life, epoch, POOL, MIB));
+    assert(!o2n_phys_covers(&life, epoch, POOL, MIB + PAGE));
+    o2n_phys_unmapped(&life, POOL + PAGE, PAGE);
+    assert(!o2n_phys_latest(&life, POOL, MIB));
+    o2n_phys_mapped(&life, POOL + PAGE, PAGE, PAGE);
+    assert(!o2n_phys_covers(&life, epoch, POOL, MIB));
+}
+
 static void saturation(void)
 {
     /* A map far from a live 2 MiB GPU pool forces index compaction. */
@@ -124,5 +151,6 @@ int main(void)
     memset(&life, 0, sizeof(life));
     interleaved();
     saturation();
+    pool_compaction();
     return 0;
 }

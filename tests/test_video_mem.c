@@ -197,10 +197,33 @@ static void oom_retries(void)
 }
 #endif
 
+static void arena_bounds(void)
+{
+    uint8_t *base = g_gpu_backing + PAGE;
+    assert(!o2n_slab_owns(&g_gpu, base));
+    assert(o2n_slab_start(&g_gpu, base, PAGE + 1));
+    assert(!o2n_slab_owns(&g_gpu, NULL));
+    assert(!o2n_slab_free(&g_gpu, base - 1));
+    assert(o2n_slab_owns(&g_gpu, base));
+    assert(o2n_slab_owns(&g_gpu, base + PAGE - 1));
+    assert(!o2n_slab_owns(&g_gpu, base + PAGE));
+    assert(o2n_slab_grow(&g_gpu, 2 * PAGE));
+    void *block = o2n_slab_alloc(&g_gpu, PAGE, 2 * PAGE);
+    assert(block == base);
+    assert(o2n_slab_trim(&g_gpu, PAGE) == 2 * PAGE);
+    assert(o2n_slab_owns(&g_gpu, base + 2 * PAGE - 1));
+    assert(!o2n_slab_free(&g_gpu, base + 2 * PAGE));
+    assert(o2n_slab_free(&g_gpu, block));
+    assert(o2n_slab_owns(&g_gpu, base + PAGE));
+    assert(!o2n_slab_trim(&g_gpu, PAGE));
+    assert(!o2n_slab_owns(&g_gpu, base));
+}
+
 int main(void)
 {
     g_gpu_backing = (void *)(((uintptr_t)backing + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
     g_video_backing = g_gpu_backing + 120u * MIB;
+    arena_bounds();
     assert(!o2n_video_mem_alloc(PAGE));
     assert(o2n_video_mem_init((uintptr_t)g_video_backing));
     arena_tail();

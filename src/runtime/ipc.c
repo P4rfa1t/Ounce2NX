@@ -1146,14 +1146,10 @@ void o2n_ipc_set_writable(bool (*fn)(uint64_t addr, uint64_t size))
     g_writable = fn;
 }
 
-/* Audio renderer revisions. The Switch 2 SDK's renderer revision is "REv"
-   and a digit (nn::audio::common::GetCurrentRevision: 0x3f764552, "REv?"),
-   and its own GetRevisionNumber and CheckValidRevision give "REv"+n and
-   "REV"+n the same number n (1 to 15), so both gate the same features. A
-   Switch 1's audren:u knows only "REV"+n: GetWorkBufferSize with "REv?"
-   returns 0xc0299 (audio, description 1537) and the SDK aborts on it. The
-   revision goes out in four words, each rewritten here from "REv" to "REV"
-   (only that form, the digit kept):
+/* Audio renderer revisions. The SDK uses the revision byte after "REv"
+   or "REV" to select features. Switch 1 audren:u requires "REV" and rejects
+   revisions newer than its firmware with 0xc0299 (ResultUnsupportedRevision).
+   Normalize the prefix and apply any negotiated cap at these locations:
    - IAudioRendererManager (the audren:u root) commands 0, 1 and 3
      (OpenAudioRenderer, GetWorkBufferSize, OpenAudioRendererForManual-
      Execution) start with the 0x34-byte renderer parameter, its revision at
@@ -1166,34 +1162,44 @@ void o2n_ipc_set_writable(bool (*fn)(uint64_t addr, uint64_t size))
      request, its buffers passed either way): the update the game sends,
      its one input buffer, starts with a 0x40-byte header, its revision
      first, then the behaviour section, which starts with the revision too
-     (RequestUpdateAudioRenderer,
-     BehaviorManager::UpdateInParameter). That buffer is the game's: it is
-     changed in place, and the SDK writes it anew for every update. */
+     (RequestUpdateAudioRenderer, BehaviorManager::UpdateInParameter).
+     The buffer is changed in place and the SDK writes it anew every update.
+   REV? and REV@ share the update header, BehaviorInfo layout and the
+   pool/voice records used by staging, including the 0x188 input voice
+   stride. REV@ enables a voice biquad crossfade curve in a previously
+   reserved byte. At REV? the service ignores that byte. The service writes
+   its own revision in the reply, whose pool and voice strides are shared. */
 #define AUD_REV_MASK 0x00FFFFFFu
 #define AUD_REV_S2 0x00764552u /* "REv" */
 #define AUD_REV_S1 0x00564552u /* "REV" */
+#define AUD_REV_FALLBACK '?' /* REV 15, retains the larger input voice records */
+#define AUD_REV_UNSUPPORTED 0xc0299u
 #define AUD_PARAM_REV 0x30u
 #define AUD_UPDATE_HEADER 0x40u
 
 /* 1: parameter, 2: update, 4: update not writable, 8: audio device getter */
 static uint32_t g_aud_rev_logged;
+static uint32_t g_aud_rev_cap; /* 0 until a newer revision is rejected */
 
-static bool aud_rev_fix(uint8_t *p)
+static uint32_t aud_rev_fix(uint32_t rev, uint32_t cap)
 {
-    uint32_t w = o2n_rd32(p);
-    if ((w & AUD_REV_MASK) != AUD_REV_S2) {
-        return false;
+    uint32_t magic = rev & AUD_REV_MASK, number = rev >> 24;
+    if (magic != AUD_REV_S1 && magic != AUD_REV_S2) {
+        return rev;
     }
-    o2n_wr32(p, (w & ~AUD_REV_MASK) | AUD_REV_S1);
-    return true;
+    if (cap && number > cap && number <= 'Z') {
+        number = cap;
+    }
+    return (number << 24) | AUD_REV_S1;
 }
 
-static void aud_rev_log(const O2nIpcCall *c, uint32_t bit, const char *where, uint32_t rev)
+static void aud_rev_log(const O2nIpcCall *c, uint32_t bit, const char *where,
+                        uint32_t was, uint32_t rev)
 {
-    if (!(__atomic_fetch_or(&g_aud_rev_logged, bit, __ATOMIC_RELAXED) & bit)) {
+    if ((was & AUD_REV_MASK) == AUD_REV_S2 &&
+        !(__atomic_fetch_or(&g_aud_rev_logged, bit, __ATOMIC_RELAXED) & bit)) {
         O2N_INFO("ipc %s command %u: the Switch 2 audio renderer revision \"REv%c\" in %s sent "
-                 "as \"REV%c\", the Switch 1 form of the same revision",
-                 c->name, c->req.cmd, (char)(rev >> 24), where, (char)(rev >> 24));
+                 "as \"REV%c\"", c->name, c->req.cmd, (char)(was >> 24), where, (char)(rev >> 24));
     }
 }
 
@@ -1304,6 +1310,7 @@ void o2n_ipc_set_uncommitted(uint64_t (*fn)(uint64_t addr, uint64_t size))
 
 static void aud_reset(void)
 {
+    __atomic_store_n(&g_aud_rev_cap, 0, __ATOMIC_RELAXED);
     o2n_memset(g_aud_renderers, 0, sizeof(g_aud_renderers));
     o2n_memset(g_aud_skipped, 0, sizeof(g_aud_skipped));
     g_aud_headers = 0;
@@ -1767,6 +1774,7 @@ static bool stage_field(AudStage *s, uint8_t *field, uint32_t previous, uint32_t
 static void stage_voices(uint8_t *in, uint64_t start, uint32_t total, bool ok[AUD_STAGE_POOLS])
 {
     uint32_t rev = o2n_rd32(in);
+    /* REV? and REV@ use the same voice stride and DMA field offsets. */
     uint32_t stride = (rev >> 24) >= AUD_VOICE_V2_REV ? AUD_VOICE_V2_BYTES : AUD_VOICE_BYTES;
     uint32_t shift = stride - AUD_VOICE_BYTES, bytes = o2n_rd32(in + 12);
     start += o2n_rd32(in + 16);
@@ -2304,22 +2312,24 @@ static void aud_update_buffer(void *ctx, uint64_t addr, uint64_t size)
             aud_log_header(1, "input", (const uint8_t *)(uintptr_t)addr, size);
         }
     }
+    uint8_t *p = (uint8_t *)(uintptr_t)addr;
+    uint32_t cap = __atomic_load_n(&g_aud_rev_cap, __ATOMIC_RELAXED);
     if (!g_writable || !g_writable(addr, AUD_UPDATE_HEADER + 4)) {
-        if (g_readable && g_readable(addr, 4) &&
-            (o2n_rd32((const uint8_t *)(uintptr_t)addr) & AUD_REV_MASK) == AUD_REV_S2 &&
+        if (g_readable && g_readable(addr, 4) && aud_rev_fix(o2n_rd32(p), cap) != o2n_rd32(p) &&
             !(__atomic_fetch_or(&g_aud_rev_logged, 4u, __ATOMIC_RELAXED) & 4u)) {
-            O2N_ERR("ipc %s command %u: the update at 0x%llx has the Switch 2 renderer "
-                     "revision, but its memory is not writable: sent unchanged",
+            O2N_ERR("ipc %s command %u: cannot rewrite the audio revision in read-only update 0x%llx",
                      u->c->name, u->c->req.cmd, (unsigned long long)addr);
         }
         return;
     }
-    uint8_t *p = (uint8_t *)(uintptr_t)addr;
-    uint32_t rev = o2n_rd32(p);
-    if (aud_rev_fix(p)) {
-        aud_rev_fix(p + AUD_UPDATE_HEADER);
-        u->changed = true;
-        aud_rev_log(u->c, 2, "the update header and its behaviour section", rev);
+    uint8_t *words[] = {p, p + AUD_UPDATE_HEADER};
+    for (unsigned i = 0; i < 2; i++) {
+        uint32_t was = o2n_rd32(words[i]), rev = aud_rev_fix(was, cap);
+        if (was != rev) {
+            o2n_wr32(words[i], rev);
+            u->changed = true;
+            aud_rev_log(u->c, 2, i ? "the update behaviour section" : "the update header", was, rev);
+        }
     }
 }
 
@@ -2473,6 +2483,8 @@ static bool aud_update_readable(uint64_t addr, uint64_t size, uint64_t total, ui
 
 static bool aud_valid_revision(uint32_t rev)
 {
+    /* Validate the tag independently of the negotiated input cap. The reply
+       can identify a different service revision with the same layout. */
     uint32_t magic = rev & AUD_REV_MASK;
     return (magic == AUD_REV_S1 || magic == AUD_REV_S2) && (rev >> 24) >= '1';
 }
@@ -2599,28 +2611,85 @@ static void aud_finish(const O2nIpcCall *c)
     o2n_spin_unlock(&g_aud_lock);
 }
 
+static uint8_t *aud_root_revision(const O2nIpcCall *c, void *msg, size_t cap, O2nIpcMsg *m)
+{
+    uint32_t cmd = c->req.cmd;
+    bool device = cmd == AUD_GET_DEVICE_WITH_REVISION;
+    size_t off = device ? 0 : AUD_PARAM_REV;
+    if (c->session_kind != SESS_AUD_RENDERER_MANAGER ||
+        (cmd != 0 && cmd != 1 && cmd != 3 && !device) ||
+        !c->parsed || !c->req.cmif || c->req.control || c->req.tipc || c->req.domain ||
+        (device && !plain_cmif_request(msg, cap, 12)) ||
+        o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, m) != 0 || !m->payload ||
+        m->payload_size < off + 4) {
+        return NULL;
+    }
+    return (uint8_t *)msg + (m->payload - (const uint8_t *)msg) + off;
+}
+
+/* Send potentially unsupported manager requests from the game's buffer.
+   A reply overwrites HIPC, including the copy handles on OpenAudioRenderer.
+   Keep the request for replay and let o2n_ipc_end process the final reply
+   normally, including any renderer or device handle it returns. */
+static bool aud_send_revision(O2nIpcCall *c, void *msg, size_t cap)
+{
+    O2nIpcMsg m;
+    uint8_t *p = c->send ? aud_root_revision(c, msg, cap, &m) : NULL;
+    if (!p) {
+        return false;
+    }
+    uint32_t rev = o2n_rd32(p);
+    if ((rev & AUD_REV_MASK) != AUD_REV_S1 || (rev >> 24) <= AUD_REV_FALLBACK ||
+        (rev >> 24) > 'Z') {
+        return false;
+    }
+    /* Another thread may have detected the cap after this call's translation. */
+    if (__atomic_load_n(&g_aud_rev_cap, __ATOMIC_RELAXED)) {
+        o2n_wr32(p, aud_rev_fix(rev, AUD_REV_FALLBACK));
+        c->arg_changed = true;
+        return false;
+    }
+    uint8_t saved[0x100];
+    size_t size = (size_t)(m.payload - (const uint8_t *)msg) + m.payload_size;
+    uint32_t recv_list = (o2n_rd32((const uint8_t *)msg + 4) >> 10) & 15;
+    /* The manager calls use copy handles and have no receive list. */
+    if (m.num_move || recv_list || size > sizeof(saved)) {
+        return false;
+    }
+    o2n_memcpy(saved, msg, size);
+    c->local_kernel_rc = c->send(c->send_ctx, c->handle, msg, cap);
+    if (c->local_kernel_rc || o2n_ipc_parse(msg, cap, O2N_IPC_RESPONSE_CMIF, &m) != 0 ||
+        !m.cmif || m.domain || m.result != AUD_REV_UNSUPPORTED || m.num_copy || m.num_move) {
+        return true;
+    }
+    if (!__atomic_exchange_n(&g_aud_rev_cap, AUD_REV_FALLBACK, __ATOMIC_RELAXED)) {
+        O2N_INFO("ipc %s command %u: audio renderer revision REV%c rejected (0x%x), "
+                 "clamping to REV%c", c->name, c->req.cmd, (char)(rev >> 24),
+                 AUD_REV_UNSUPPORTED, AUD_REV_FALLBACK);
+    }
+    o2n_memcpy(msg, saved, size);
+    o2n_wr32(p, aud_rev_fix(rev, AUD_REV_FALLBACK));
+    c->arg_changed = true;
+    c->local_kernel_rc = c->send(c->send_ctx, c->handle, msg, cap);
+    return true;
+}
+
 static void aud_revision(O2nIpcCall *c, void *msg, size_t cap)
 {
     if (!c->parsed || !c->req.cmif || c->req.control || c->req.tipc || c->req.domain) {
         return;
     }
-    uint32_t cmd = c->req.cmd;
-    if (c->session_kind == SESS_AUD_RENDERER_MANAGER &&
-        (cmd == 0 || cmd == 1 || cmd == 3 || cmd == AUD_GET_DEVICE_WITH_REVISION)) {
-        bool device = cmd == AUD_GET_DEVICE_WITH_REVISION;
-        size_t rev_off = device ? 0 : AUD_PARAM_REV;
-        O2nIpcMsg m;
-        if ((device && !plain_cmif_request(msg, cap, 12)) ||
-            o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &m) != 0 || !m.payload ||
-            m.payload_size < rev_off + 4) {
-            return;
-        }
-        uint8_t *rev = (uint8_t *)msg + (m.payload - (const uint8_t *)msg) + rev_off;
-        uint32_t was = o2n_rd32(rev);
-        if (aud_rev_fix(rev)) {
+    O2nIpcMsg m;
+    uint8_t *p = aud_root_revision(c, msg, cap, &m);
+    if (p) {
+        uint32_t was = o2n_rd32(p);
+        uint32_t rev = aud_rev_fix(was, __atomic_load_n(&g_aud_rev_cap, __ATOMIC_RELAXED));
+        if (was != rev) {
+            bool device = c->req.cmd == AUD_GET_DEVICE_WITH_REVISION;
+            o2n_wr32(p, rev);
             c->arg_changed = true;
             aud_rev_log(c, device ? 8 : 1,
-                        device ? "the audio device request" : "the renderer parameter", was);
+                        device ? "the audio device request" : "the renderer parameter", was, rev);
         }
     } else if (aud_renderer_update(c)) {
         AudUpdate u = {c, false};
@@ -5367,6 +5436,9 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
         return true;
     }
     uint8_t kind = c->parsed && c->req.cmif && !c->req.tipc ? c->session_kind : SESS_PLAIN;
+    if (kind == SESS_AUD_RENDERER_MANAGER && aud_send_revision(c, msg, cap)) {
+        return true;
+    }
     c->fs = kind == SESS_FS;
     if ((kind == SESS_FS || kind == SESS_BSD) && c->req.control &&
         (c->req.cmd == 2 || c->req.cmd == 4)) {

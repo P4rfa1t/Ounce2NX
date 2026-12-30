@@ -219,12 +219,13 @@ static void gpu_demand(void)
 static void sparse_discovery(void)
 {
     static O2nZramCard card;
-    assert(!sparse_raw_room(NULL));
-    card.capacity = 8192;
+    assert(!o2n_card_raw_room(NULL));
+    card.log.nslots = 8192;
+    card.slot_bytes = O2N_CARDLOG_SLOT;
     card.log.taken = 6143;
-    assert(sparse_raw_room(&card));
+    assert(o2n_card_raw_room(&card));
     card.raw_pending = 1;
-    assert(!sparse_raw_room(&card));
+    assert(!o2n_card_raw_room(&card));
     const uint64_t bits[] = {UINT64_C(1) << 63 | 1, 5, UINT64_MAX};
     const uint64_t out[] = {0, 1, 0};
     uint32_t list[8];
@@ -536,6 +537,20 @@ static void pause_rollback(void)
 
 int main(void)
 {
+    O2nPackPolicy policy = {.thrash = true};
+    assert(packing_floor(O2N_PACK_BURST_AUTO, &policy) == 10);
+    assert(!packing_floor(O2N_PACK_BURST_OFF, &policy));
+    policy.thrash = false;
+    assert(!packing_floor(O2N_PACK_BURST_AUTO, &policy));
+    assert(physical_slice_ns(224ull << 20, false, false, false) == 16000000);
+    assert(!physical_slice_ns((224ull << 20) - 1, false, false, false));
+    assert(!physical_slice_ns((192ull << 20) - 1, false, false, false));
+    assert(!physical_slice_ns(256ull << 20, true, false, false));
+    assert(!physical_slice_ns(256ull << 20, false, true, false));
+    assert(!physical_slice_ns(256ull << 20, false, false, true));
+    assert(shared_write_bytes(0) == 131072 && shared_write_bytes(128) == 131072);
+    assert(shared_write_bytes(256) == 131072);
+    assert(shared_write_bytes(4) == 4096);
     pause_rollback();
     sync_backing();
     own_backoff_test();
@@ -575,10 +590,6 @@ int main(void)
     assert(!o2n_reclaim_kept_needed(true, false, 33 * mib, target));
     assert(!o2n_reclaim_kept_needed(false, false, 0, target));
     assert(!o2n_reclaim_kept_needed(true, true, 2 * mib, target));
-    assert(o2n_reclaim_slice_ns(true, false, 128 * mib) == 16000000);
-    assert(!o2n_reclaim_slice_ns(true, false, 128 * mib - 1));
-    assert(!o2n_reclaim_slice_ns(true, true, 256 * mib));
-    assert(!o2n_reclaim_slice_ns(false, false, 256 * mib));
     assert(o2n_reclaim_paced(false, false, false, 48ull << 20));
     assert(!o2n_reclaim_paced(false, false, false, 32ull << 20));
     assert(!o2n_reclaim_paced(false, false, true, 96ull << 20));

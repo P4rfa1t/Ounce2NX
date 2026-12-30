@@ -26,6 +26,11 @@ bool o2n_slab_init(O2nSlab *s, void *base, size_t size)
     for (size_t i = 0; i < sizeof(*s); i++) {
         p[i] = 0;
     }
+    return o2n_slab_start(s, base, size);
+}
+
+bool o2n_slab_start(O2nSlab *s, void *base, size_t size)
+{
     if (((uintptr_t)base & (O2N_SLAB_PAGE - 1)) != 0) {
         return false;
     }
@@ -37,7 +42,7 @@ bool o2n_slab_init(O2nSlab *s, void *base, size_t size)
         pages = O2N_SLAB_MAX_PAGES;
     }
     s->base = base;
-    s->pages = (uint32_t)pages;
+    __atomic_store_n(&s->pages, (uint32_t)pages, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -48,7 +53,7 @@ bool o2n_slab_grow(O2nSlab *s, size_t size)
         return false;
     }
     o2n_spin_lock(&s->lock);
-    __atomic_store_n(&s->pages, (uint32_t)pages, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->pages, (uint32_t)pages, __ATOMIC_RELEASE);
     o2n_spin_unlock(&s->lock);
     return true;
 }
@@ -67,7 +72,7 @@ size_t o2n_slab_trim(O2nSlab *s, size_t step)
     }
     size_t keep = (used + sp - 1) / sp * sp;
     if (keep < s->pages) {
-        __atomic_store_n(&s->pages, (uint32_t)keep, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->pages, (uint32_t)keep, __ATOMIC_RELEASE);
     }
     size_t out = (size_t)s->pages << O2N_SLAB_PAGE_SHIFT;
     o2n_spin_unlock(&s->lock);
@@ -178,10 +183,10 @@ size_t o2n_slab_size(O2nSlab *s, const void *p)
     return 0;
 }
 
-void o2n_slab_free(O2nSlab *s, void *p)
+bool o2n_slab_free(O2nSlab *s, void *p)
 {
     if (!p || !o2n_slab_owns(s, p)) {
-        return;
+        return false;
     }
     size_t off = (size_t)((uint8_t *)p - s->base);
     uint32_t pg = (uint32_t)(off >> O2N_SLAB_PAGE_SHIFT);
@@ -205,4 +210,5 @@ void o2n_slab_free(O2nSlab *s, void *p)
         account(s, -(long)((size_t)n << O2N_SLAB_PAGE_SHIFT));
     }
     o2n_spin_unlock(&s->lock);
+    return true;
 }

@@ -486,6 +486,7 @@
       "use_fsr_1_to_upscale_and_sharpen_the_scene": "使用 FSR 1 放大并锐化场景。",
       "use_only_the_edge_adaptive_scaling_pass_of_fsr_1_without_sharpening": "仅使用 FSR 1 的边缘自适应缩放功能，不进行锐化。",
       "scale_and_sharpen_the_scene_in_one_pass_with_amd_cas": "使用 AMD CAS，一次完成场景缩放和锐化。",
+      "scale_the_scene_with_five_catmull_rom_samples_without_extra_sharpening": "使用 5 点采样的 Catmull-Rom 插值缩放画面，不额外锐化。",
       "use_five_catmull_rom_samples_with_adaptive_sharpening_to_keep_edges_clear": "使用 5 点采样的 Catmull-Rom 插值和自适应锐化，保持边缘清晰。",
       "render_ui_and_scene_composition_at_1280x720_to_save_vram_and_boost_fps": "以 1280×720 渲染界面并合成场景，节省显存并提高帧率。",
       "keep_the_game_s_original_1920x1080_output_and_ui_resolution": "保留游戏原有的 1920×1080 输出分辨率和界面分辨率。",

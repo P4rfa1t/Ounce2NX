@@ -42,6 +42,9 @@ typedef struct {
 
 /* base must be page aligned; size is rounded down to whole pages. */
 bool o2n_slab_init(O2nSlab *s, void *base, size_t size);
+/* First initialization of a zero-initialized slab. Ownership queries
+   may run concurrently, including before the first page is published. */
+bool o2n_slab_start(O2nSlab *s, void *base, size_t size);
 /* Makes the arena size bytes long (rounded down to whole pages, never
    smaller than now): for an arena whose memory grows at its end. Callers
    serialize grow with each other; allocations may run meanwhile. */
@@ -53,14 +56,18 @@ bool o2n_slab_grow(O2nSlab *s, size_t size);
 size_t o2n_slab_trim(O2nSlab *s, size_t step);
 /* NULL when out of memory or align > O2N_SLAB_PAGE. align 0 means 16. */
 void *o2n_slab_alloc(O2nSlab *s, size_t align, size_t size);
-void o2n_slab_free(O2nSlab *s, void *p);
+/* Returns arena membership, not allocation validity. */
+bool o2n_slab_free(O2nSlab *s, void *p);
 /* Usable size of a block from o2n_slab_alloc (0 if p is not one). */
 size_t o2n_slab_size(O2nSlab *s, const void *p);
 /* Base is immutable after publication. Grow and trim publish the extent
    atomically for lock-free address classification, without pinning pages. */
 static inline bool o2n_slab_owns(const O2nSlab *s, const void *p)
 {
-    uintptr_t offset = (uintptr_t)p - (uintptr_t)s->base;
-    return s->base && (offset >> O2N_SLAB_PAGE_SHIFT) <
-                          __atomic_load_n(&s->pages, __ATOMIC_RELAXED);
+    uint32_t pages = __atomic_load_n(&s->pages, __ATOMIC_ACQUIRE);
+    if (!pages) {
+        return false;
+    }
+    uintptr_t base = (uintptr_t)s->base;
+    return base && (((uintptr_t)p - base) >> O2N_SLAB_PAGE_SHIFT) < pages;
 }

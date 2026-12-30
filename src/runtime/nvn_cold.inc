@@ -352,9 +352,12 @@ static uint32_t cold_back(NvnCold *u, const NvnPoolHost *h, uint64_t off, uint64
         COLD_ADD(owner_busy, 1);
         return O2N_COMMIT_RC_LIMIT;
     }
-    bool current = !g_o2n_gb.life || o2n_phys_covers(g_o2n_gb.life, h->phys_epoch, a, size);
+    const O2nPhysLife *life = g_o2n_gb.life;
+    uint32_t latest = o2n_phys_latest(life, a, size);
     o2n_phys_released();
-    if (!current) {
+    if (life && (!latest || latest > h->phys_epoch)) {
+        O2N_INFO("NVN: cold pool %u stale backing: pool epoch %u, latest %u",
+                 u->slot, h->phys_epoch, latest);
         /* The unit belongs to this pool generation. Cooling clears the
            retry timer, but cannot make replacement pages ours again. */
         u->stale = true;
@@ -875,12 +878,14 @@ static bool cold_opaque_ready(const NvnReplayState *rs)
     }
     for (uint32_t i = 0; i < g_cold.n; i++) {
         NvnCold *u = g_cold.unit[i];
-        if (!u->stale && u->hot && !u->missing) {
+        /* Stale units retain their sparse VA until retirement. Holes read
+           zero, and explicit binds still fail in cold_use. */
+        if (u->stale || (u->hot && !u->missing)) {
             continue;
         }
         /* cold_use updates both idle clocks. Batch the queue refresh after
            all mappings, including any completed before a failed warm. */
-        if (!cold_use(u, NULL)) {
+        if (!cold_use(u, NULL) && !u->stale) {
             heal_barrier(q);
             return false;
         }

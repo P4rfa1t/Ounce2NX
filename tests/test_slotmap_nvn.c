@@ -895,6 +895,16 @@ static void copy_blit_batches(void)
     assert(!copy_blit_can_append(&batch, (CopyAccess){{100, 200}, {3000, 3100}}));
     batch.count = 0; /* after a dependency, list split or consumer */
     assert(copy_blit_can_append(&batch, (CopyAccess){{450, 451}, {800, 900}}));
+    CopyAccess fill = {{0, 0}, {400, 500}};
+    assert(copy_blit_can_append(&batch, fill));
+    batch.access[batch.count++] = fill;
+    assert(copy_blit_can_append(&batch, second));
+    assert(copy_blit_can_append(&batch, (CopyAccess){{0, 0}, {500, 501}}));
+    assert(!copy_blit_can_append(&batch, (CopyAccess){{499, 501}, {800, 900}}));
+    assert(!copy_blit_can_append(&batch, (CopyAccess){{0, 0}, {399, 401}}));
+    assert(!copy_blit_can_append(&batch, (CopyAccess){{0, 0}, {700, 700}}));
+    batch.access[batch.count++] = second;
+    assert(!copy_blit_can_append(&batch, (CopyAccess){{0, 0}, {199, 201}}));
     /* Only a pure CE run with a completed return acquire can use a
        cache-only exit barrier. A graphics write or failed acquire cannot. */
     for (unsigned i = 0; i < 8; i++) {

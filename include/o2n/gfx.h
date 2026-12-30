@@ -17,6 +17,8 @@
 #include <stdint.h>
 
 #include "o2n/hook.h"
+#include "o2n/nvn_ops.h"
+#include "o2n/passtime.h"
 #include "o2n/upscale.h"
 
 /* Operations of the service thread. */
@@ -269,6 +271,7 @@ void o2n_nvn_s2_report(void); /* runtime threads */
    kernel). No locks, no faults: it runs while the game's threads are paused.
    fn is called at most O2N_NVN_MAX_POOLS times. */
 #define O2N_NVN_MAX_POOLS 8192 /* NVN memory pools alive at once */
+void o2n_nvn_live_pool_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx);
 void o2n_nvn_pool_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx);
 /* Bracket physical unmap outside the physical bookkeeping lock. */
 uint32_t o2n_nvn_unmap_begin(uint64_t addr, uint64_t size);
@@ -549,6 +552,104 @@ void o2n_nvn_set_serialize(uint32_t mode);
 /* gpu_zcull (a diagnostic): 0 every game queue gets a zcull context, 1 the
    first only, 2 none. Boot, before the game makes its queues. */
 void o2n_nvn_set_zcull(uint32_t mode);
+void o2n_nvn_set_submission_options(bool early, bool elide);
+
+enum {
+    O2N_WORK_DRAW = 1, O2N_WORK_COMPUTE = 2, O2N_WORK_COPY = 4,
+    O2N_WORK_CLEAR = 8, O2N_WORK_STORE = 16, O2N_WORK_OTHER = 32
+};
+
+typedef struct {
+    uint32_t last_barrier_mode, last_inval_flags, work_since_barrier;
+    bool valid;
+} O2nBarrierState;
+
+/* Replay invalidates separately at actual viewport support-buffer uploads,
+   diagnostic GPU markers, command-list boundaries and service calls. */
+static inline uint32_t o2n_nvn_barrier_work(uint32_t op, bool state_sets)
+{
+    switch (op) {
+    case OP_BARRIER: case OP_PUSH_CONST: case OP_VBUF: case OP_VIEWPORTS:
+        return 0;
+    case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_INDIRECT:
+    case OP_DRAW_IDX_INDIRECT: case OP_MULTI_DRAW_COUNT:
+        return O2N_WORK_DRAW | O2N_WORK_STORE;
+    case OP_DISPATCH: case OP_DISPATCH_INDIRECT:
+        return O2N_WORK_COMPUTE | O2N_WORK_STORE;
+    case OP_COPY_BUF: case OP_COPY_B2T: case OP_COPY_T2T: case OP_COPY_T2B:
+        return O2N_WORK_COPY;
+    case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_CLEAR_BUF: case OP_CLEAR_TEX:
+        return O2N_WORK_CLEAR;
+    default:
+        return o2n_game_barrier_keeps(op, state_sets) ? 0 : O2N_WORK_OTHER;
+    }
+}
+
+/* A full completion covers ordinary graphics waits. Tile cache operations
+   and L2 flushes have effects beyond ordering. */
+static inline bool o2n_nvn_barrier_redundant(const O2nBarrierState *s, uint32_t mode,
+                                             uint32_t flags)
+{
+    return s->valid && !s->work_since_barrier && mode != O2N_BARRIER_TILES &&
+           !(flags & O2N_BARRIER_INV_L2) &&
+           (s->last_barrier_mode == mode || mode == O2N_BARRIER_NONE ||
+            (s->last_barrier_mode == O2N_BARRIER_FULL &&
+             (mode == O2N_BARRIER_PRIMITIVES || mode == O2N_BARRIER_FRAGMENTS))) &&
+           !(flags & ~s->last_inval_flags);
+}
+
+void o2n_nvn_set_surface_options(bool compression, bool keep, bool use, unsigned own_mib);
+
+/* A depth IOVA alone does not identify a view or its backing generation. */
+static inline bool o2n_nvn_zcull_reuse(bool same_view, bool exclusive, uint64_t image,
+                                       uint64_t previous, uint32_t writes, uint32_t seen)
+{
+    return same_view && exclusive && image && image == previous && writes == seen;
+}
+
+/* Special image kinds remap entire big pages. Never borrow padding from
+   the next allocation, even if the pool has spare capacity. */
+/* deko3d 0.5.0 maxwell/format_traits.inc and pickImageMemoryKind.
+   Only renderable C32/C64/C128 surfaces and explicit depth/stencil
+   kinds. C8/C16 color falls through to Generic_16BX2. */
+static inline bool o2n_nvn_compression_format(uint32_t f)
+{
+    return (f >= 0x0a && f <= 0x0c) || (f >= 0x11 && f <= 0x18) ||
+           (f >= 0x25 && f <= 0x38) || (f >= 0x3d && f <= 0x3f) ||
+           (f >= 0x6d && f <= 0x78) || (f >= 0x99 && f <= 0x9c);
+}
+
+static inline bool o2n_nvn_own_room(uint64_t bytes, uint32_t used, uint32_t budget,
+                                     uint64_t available)
+{
+    return bytes && used < budget && bytes <= budget - used &&
+           available >= bytes + (128ull << 20);
+}
+
+static inline bool o2n_nvn_compression_block(uint64_t offset, uint64_t bytes,
+                                             uint64_t lo, uint64_t hi, bool shared)
+{
+    return !shared && offset == lo && hi > lo && bytes == hi - lo;
+}
+
+static inline bool o2n_nvn_compression_fits(uint64_t offset, uint64_t allocation,
+                                            uint64_t pool, uint64_t size, uint32_t alignment)
+{
+    return alignment && !(offset % alignment) && size && size <= allocation &&
+           offset <= pool && allocation <= pool - offset;
+}
+
+/* At cursor, advance through an already converted interval or shorten
+   the next unswapped run. Order-independent for an unsorted range table. */
+static inline void o2n_nvn_swap_gap(uint64_t cursor, uint64_t lo, uint64_t hi,
+                                    uint64_t *covered, uint64_t *limit)
+{
+    if (lo <= cursor && hi > *covered) {
+        *covered = hi;
+    } else if (lo > cursor && lo < *limit) {
+        *limit = lo;
+    }
+}
 /* gpu_target_barrier (O2N_TARGET_BARRIER_*, o2n/config.h): off leaves out
    the barrier at a change of render targets after draws the game put no
    barrier behind. Alternate switches it at each pacing summary. Smart

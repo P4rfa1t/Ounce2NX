@@ -18,6 +18,9 @@ typedef enum {
     O2N_PLAN_INTEGRITY, O2N_PLAN_UNVERIFIED, O2N_PLAN_MEMORY
 } O2nPlanResult;
 
+bool o2n_plan_mask_patches(const O2nArenaLayout *layout, uint8_t *arena,
+                           const O2nRewriteOptions *opt, const O2nPatch *patches,
+                           uint32_t count, bool restore, char *err, size_t errsz);
 void o2n_plan_key_init(O2nPlanKey *key, const O2nArenaLayout *layout,
                        const O2nRewriteOptions *opt, O2nSha256 *patch);
 void o2n_plan_key_hooks(O2nSha256 *sha, const O2nHookDef *hooks, uint32_t count);

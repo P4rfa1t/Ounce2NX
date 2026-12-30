@@ -338,7 +338,7 @@ typedef struct {
     uint64_t (*read_clock)(void);
     uint64_t merged, full, prefetched, hits, rejected;
     /* Keep the original until durable publication, even at zero free RAM. */
-    bool raw_pressure, raw_emergency;
+    bool raw_emergency, packed_log;
     uint32_t raw_id[O2N_CARD_BATCH], raw_pending;
     uint64_t raw_spilled, fallback_chunks, emergency_chunks, fallback_denied;
     uint8_t raw[O2N_CARD_BATCH][O2N_CARDLOG_SLOT];
@@ -363,23 +363,101 @@ typedef struct {
     uint8_t buffer[O2N_CARD_BATCH * O2N_CARDLOG_SLOT];
 } O2nZramCard;
 
+/* Keep the 64 KiB gather stride. On disk small records use half a page.
+   Larger records own an aligned pair, never spanning a segment. */
+static inline unsigned o2n_card_stride(const O2nZramCard *c)
+{
+    return c->slot_bytes >> c->packed_log;
+}
+
+static inline bool o2n_card_take_record(O2nZramCard *c, unsigned bytes, uint32_t *slot)
+{
+    O2nCardLog *l = &c->log;
+    if (bytes <= o2n_card_stride(c)) {
+        return o2n_cardlog_take(l, 1, slot) != 0;
+    }
+    if (!c->packed_log || bytes > c->slot_bytes || l->taken + 2 > l->nslots) {
+        return false;
+    }
+    /* One bounded bitmap pass even if only isolated holes remain. */
+    unsigned words = O2N_CARDLOG_WORDS(l->nslots);
+    for (unsigned i = 0; i < words; i++) {
+        unsigned w = (l->head / 64 + i) % words;
+        uint64_t avail = ~l->bits[w];
+        unsigned tail = l->nslots - 64 * w;
+        if (tail < 64) {
+            avail &= (1ull << tail) - 1;
+        }
+        uint64_t pairs = avail & (avail >> 1) & 0x5555555555555555ull;
+        if (pairs) {
+            unsigned at = 64 * w + __builtin_ctzll(pairs);
+            l->bits[w] |= 3ull << (at % 64);
+            l->in_holes = l->seg_used[at / O2N_CARDLOG_SEG] != 0;
+            l->seg_used[at / O2N_CARDLOG_SEG] += 2;
+            l->taken += 2;
+            l->runs++;
+            l->seq += at == l->head;
+            l->wraps += at < l->head;
+            l->holes += l->in_holes ? 2 : 0;
+            l->fresh += l->in_holes ? 0 : 2;
+            l->head = at + 2;
+            *slot = at;
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline void o2n_card_free_record(O2nZramCard *c, uint32_t slot, unsigned bytes)
+{
+    o2n_cardlog_free(&c->log, slot, 1 + (bytes > o2n_card_stride(c)));
+}
+
 static inline bool o2n_card_payload_valid(uint32_t bytes, uint32_t slot_bytes)
 {
     return bytes && bytes <= slot_bytes && (bytes <= O2N_ZRAM_LIMIT || bytes == O2N_CARDLOG_SLOT);
 }
 
-static inline bool o2n_card_raw_pressure(uint64_t left, bool urgent)
+#define O2N_RAW_COLD_SECONDS 15u
+#define O2N_RAW_PASS_CHUNKS 4u
+#define O2N_RAW_WINDOW_MS 250u
+
+typedef struct {
+    uint64_t window_ms;
+    unsigned pass_left, window_left;
+} O2nRawSpill;
+
+static inline bool o2n_card_raw_pressure(uint64_t left, uint64_t below, bool urgent)
 {
-    return urgent || left < (128ull << 20);
+    return left < below || urgent || left < (128ull << 20);
 }
 
-/* Under the physical owner, scope extra log headroom to the failed pass.
-   Keep the last eighth for ordinary spill and incompressible pages. */
-static inline void o2n_card_raw_mode(O2nZramCard *c, uint64_t left, bool urgent, bool failed)
+static inline bool o2n_card_raw_room(const O2nZramCard *c)
+{
+    return c && !c->disabled && c->slot_bytes == O2N_CARDLOG_SLOT &&
+           c->log.taken + (c->raw_pending + 1) * (c->packed_log ? 2u : 1u) <=
+               (c->raw_emergency ? c->log.nslots : c->log.nslots * 3 / 4);
+}
+
+static inline bool o2n_raw_spill_aged(bool sampled, uint16_t age)
+{
+    return sampled && age >= O2N_RAW_COLD_SECONDS;
+}
+
+static inline bool o2n_raw_spill_budget(O2nRawSpill *raw, uint64_t now_ms)
+{
+    if (now_ms - raw->window_ms >= O2N_RAW_WINDOW_MS) {
+        raw->window_ms = now_ms;
+        raw->window_left = O2N_RAW_PASS_CHUNKS;
+    }
+    return raw->pass_left && raw->window_left;
+}
+
+/* Only cold samples may bypass the normal reservation under pressure. */
+static inline void o2n_card_raw_mode(O2nZramCard *c, uint64_t left, bool failed)
 {
     if (c) {
-        c->raw_pressure = o2n_card_raw_pressure(left, urgent);
-        c->raw_emergency = failed && left <= O2N_GB_FAULT_RESERVE;
+        c->raw_emergency = failed || left < (128ull << 20);
     }
 }
 
@@ -553,6 +631,21 @@ static inline bool o2n_zram_mature(O2nZram *z, uint64_t addr, uint16_t now, bool
     return o2n_zram_mature_mode(z, addr, now, urgent, false);
 }
 bool o2n_zram_eligible(O2nZram *z, uint64_t addr, uint16_t now);
+/* Pressure may resample a compression rejection while its retry timer runs. */
+bool o2n_zram_sample_eligible(O2nZram *z, uint64_t addr, uint16_t now, bool retry_reject);
+bool o2n_zram_rejected(O2nZram *z, uint64_t addr, uint16_t now);
+static inline bool o2n_zram_age_bypass(uint64_t left, bool pressure)
+{
+    return pressure || left < (128ull << 20);
+}
+
+static inline uint32_t o2n_zram_age_floor(uint32_t seconds, uint64_t left, bool pressure)
+{
+    return o2n_zram_age_bypass(left, pressure) ? 0 : seconds;
+}
+
+bool o2n_zram_recent_restore(const O2nZram *z, uint32_t index, uint16_t now, uint64_t left);
+bool o2n_zram_raw_cold(O2nZram *z, uint64_t addr, uint16_t now);
 uint32_t o2n_zram_restore(O2nZram *z, uint64_t addr, uint16_t now, bool fault);
 /* Only after successful physical restore, before releasing the stopped peers. */
 void o2n_zram_before_resume(O2nZram *z, uint64_t addr);
@@ -566,9 +659,11 @@ O2nReclaimResult o2n_zram_save(O2nZram *z, O2nGiveback *g, uint64_t addr,
    pools and in-flight SVCs. Never discard nonzero data from a finalized pool. */
 O2nReclaimResult o2n_zram_save_kept(O2nZram *z, O2nGiveback *g, const O2nGbKeep *k,
                                     uint64_t addr, uint16_t now, const O2nReclaimOps *ops);
-/* The caller must keep the source stable from hashing through this call. */
+/* Keep the source stable from hashing through this call. Pass a raw budget
+   only for an aged matching sample under current low-headroom pressure. */
 O2nReclaimResult o2n_zram_save_hashed(O2nZram *z, O2nGiveback *g, uint64_t addr,
-                                      uint16_t now, const O2nReclaimOps *ops, uint64_t hash);
+                                     uint16_t now, const O2nReclaimOps *ops, uint64_t hash,
+                                     O2nRawSpill *raw);
 
 uint32_t o2n_zram_back(O2nZram *z, O2nGiveback *g, uint64_t addr, uint64_t size,
                        uint32_t (*back)(uint64_t, bool));
@@ -597,6 +692,12 @@ static inline bool o2n_card_pending(const O2nZramCard *c)
 {
     return c && (__atomic_load_n(&c->demand_count, __ATOMIC_ACQUIRE) ||
                  o2n_heap_card_pending(c));
+}
+
+/* A cold batch must fit in the normal log area and yield to demand reads. */
+static inline bool o2n_card_raw_stage_ready(const O2nZramCard *c)
+{
+    return o2n_card_raw_room(c) && c->raw_pending < O2N_RAW_PASS_CHUNKS && !o2n_card_pending(c);
 }
 
 static inline void o2n_card_signal(const O2nZramCard *c, uint32_t *seq)

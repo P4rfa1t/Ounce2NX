@@ -21,18 +21,18 @@ class ShadowPresets(unittest.TestCase):
                  for line in file.read_text(encoding="utf-8").splitlines()
                  if line.startswith("shader_swap = ")]
         common = {
-            "8f207704e19fce85": "34c4435cbf2a21b7",
             "201664085efbfcce": "02cbd6d88b09486f",
             "ee2444c53652b5a0": "b9f2dc1e535a5ba7",
         }
-        full = {**common, "c683452aca957fc6": "475adac16f7e5c8a"}
-        fast = {**common, "c683452aca957fc6": "f7bf2f0998258d66"}
+        full = {**common, "8f207704e19fce85": "34c4435cbf2a21b7", "c683452aca957fc6": "475adac16f7e5c8a"}
+        fast = {**common, "8f207704e19fce85": "8638fb9d63868053", "c683452aca957fc6": "f7bf2f0998258d66"}
         for preset, expected in (("full", full), ("fast", fast)):
             self.assertEqual({key: dest for opt, key, dest in rules
                               if opt == "@ibl:" + preset}, expected)
         self.assertEqual([(opt, dest) for opt, key, dest in rules
                           if key == "a0c632d8b5fa925b"],
-                         [("@spcf:ultra", "d6c445dba06b432b")])
+                         [("@spcf:ultra", "d6c445dba06b432b"),
+                          ("@spcf:noshadow", "d6c445dba06b432b")])
         self.assertFalse(any(key == "ff282a018acabdf9" for _, key, _ in rules))
         caps = dict(line.split() for line in (PROFILE / "maxregs.txt").read_text().splitlines()
                     if line and not line.startswith("#"))
@@ -66,7 +66,7 @@ class ShadowPresets(unittest.TestCase):
                             "ca7d120d3d11bacc": "5d249c0252d5d691",
                             "b5e78c44aefa26bc": "81169d92a0ac7f37",
                             "88d7f48d93663021": "1e2997e8684a7d44"},
-            "@spcf:noshadow": {"88d7f48d93663021": "0dbe791598fd3704"},
+            "@spcf:noshadow": {"88d7f48d93663021": "d590ecb810430d29"},
         }
         for opt, swaps in hotspots.items():
             self.assertEqual({src: dest for mode, src, dest in rules
@@ -91,7 +91,7 @@ class ShadowPresets(unittest.TestCase):
         })
         self.assertCountEqual([(opt, dest) for opt, src, dest in rules if src == key],
                               expected.items())
-        self.assertLessEqual(len(rules), 400)
+        self.assertLessEqual(len(rules), 512)
 
         def source(folder, src, digest):
             return "input" if src == key else None
