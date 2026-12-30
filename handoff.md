@@ -1,10 +1,265 @@
 # Ounce2NX development handoff
 
-Release preparation for `0.1.8-r2` as of 2026-12-29. Read
+Release preparation for `0.1.8-r3`. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
 
-## Resume here · 0.1.8-r2
+## Resume here — 0.1.8-r3
+
+### Release candidate verification
+
+`build/o2n-game.nso` (3,128,279 bytes) matches the ELF GNU Build ID
+`a6fee368cbce270f161a99e3c73a451584d7bcc4` (prefix `a6fee368cbce270f`).
+SHA-256 `46ee15493a234921c56dcf482152835c4677549457e9428997c4d5f8bb9f8efb`.
+The devkitA64 Docker build used patched uam `6db37bcd13193f45` with
+`uam-kind = o2n`. The ELF embeds `0.1.8-r3`. The build log describes the
+uncommitted source tree relative to `v0.1.8-r2` at `6039e87`.
+
+Release notes match for `0.1.8-r3` and `v0.1.8-r3`. The release workflow
+passes the version without the tag prefix. Runtime license inventory,
+translations, 69 cave sources and 98 host C11 tests passed. Python discovery
+ran 520 tests with six skips and no failures. Hardware results remain pending.
+The previous hardware test build below predates the version bump.
+
+### Hardware test runtime and AO verification
+
+`build/o2n-game.nso` (3,128,278 bytes) matches the ELF GNU Build ID
+`c517142530781b494a73492651abcc8d0822aac7` (prefix `c517142530781b49`).
+SHA-256 `6c91a7f2bab3f52ed75566d5a471af4c57158eb600a3b547624a77ecdf56e849`.
+The devkitA64 Docker build used patched uam `6db37bcd13193f45` with
+`uam-kind = o2n`.
+
+Fire Emblem vertical AO `fa399bea470896c7` now preserves green at 1.0.
+`ao:3tap` generates `92a58aa55543005b` with three fetches and eight GPRs.
+`ao:off` generates `56b5a5b30f54fa58` with zero fetches and four GPRs.
+Both compiled with zero local memory. The horizontal pass retains depth.
+
+Runtime map licenses, translations, all 69 cave sources, public tree and
+Git whitespace checks passed. Python discovery ran 520 tests with six
+skips and no failures. Hardware verification remains pending.
+
+### Shader profile follow-up
+
+Fire Emblem now uses 466 of 512 swaps. Fast IBL uses 64 diffuse and 32
+specular samples. Both AO blur passes retain double center weight
+and preserve their original green channels. Fast vertical Gaussian filters preserve the full
+kernel gain. Persona 3 Reload uses 356 swaps with a four-tap moving
+pixel gather and two more G-buffer variants. All ten new destinations
+compiled without local memory using the profile caps. Device timing and
+visual checks remain pending. Earlier pack counts below predate these edits.
+
+### Round 2 runtime and profile verification · 2026-12-30
+
+`o2n-game.nso` (3,128,044 bytes) matches the ELF GNU Build ID
+`1cfacf34a6e38e65413e3b10dd039fe05359ae03` (prefix `1cfacf34`).
+SHA-256 `dbeed838bce0262b28e186ac8aadb4e1bad3f44409d8303d56b67259ac24d4f7`.
+The NSO postdates all modified files under `src/` and `include/`.
+
+- Elliot physical lifetime compaction preserves live pool boundaries so
+  newer neighbors cannot raise a pool's epoch. `cold_opaque_ready()` skips
+  stale units, including those detected during warmup. Explicit binds still fail.
+- PRAGMATA rolled back five of nine new GPU defaults, retaining bind caching,
+  smart target barriers, Z-cull retention and quick mapping. The CPU alias fault
+  at dispatch 457978 involved compute key `5318516d206dba46`, already configured
+  for three raw windows. Verify the installed shader and table coverage on hardware.
+- SD swap now has 16,384 slots and supports direct spill to SD under
+  memory pressure. `fast_unpack` has 16 slots and counts fallbacks by reason.
+- Submits over 50 ms report per-stage timings. `HW_CPU` telemetry tracks
+  render target touches.
+- `o2n_shaudit.py` audits shader families and register caps. Fire Emblem
+  uses 460 of 512 shader swaps. Persona 3 Reload lists 31 zero-spill
+  register caps in `maxregs.txt`.
+- Elliot's profile and settings are in sync. The Catmull-Rom translation
+  test passes. PRAGMATA retains `tex_bind_convert` with `tiled-uploads.txt`.
+- WSL passed 98/98 C11 tests, including `test_cold` and `test_phys_lifetime`.
+  Windows Python discovery ran 520 tests with 514 passes and six skips.
+  Both en-US and zh-Hans passed with 814 Settings strings and 401 lookup
+  sites, plus 760 GUI strings and 637 lookup sites.
+- Runtime license checks passed for all 11 linked archives. The devkitA64
+  container matched 69/69 cave sources. The WSL public-tree check and
+  `git diff --check` passed. Hardware validation remains open.
+
+### Three-track integration · 2026-12-30
+
+NSO build ID `1ba7f639c133094f6db33b060f38fdd43c21f0cf` (3,123,029 bytes).
+SHA-256 `0e478c0c088e5a7e6b606ea300ae00134a9c37086d81989dc10edd64b3905740`.
+
+- Fire Emblem now covers the same 134 keys in Ultra and No Shadows.
+  The rebuilt fix pack covers 430/430 rules with 397 distinct targets
+  and zero spills across 976 entries. Three audited caps yield 40, 48
+  and 36 warps respectively without instruction growth.
+- Runtime changes include fast loading, NVN shader replay, surface
+  handling and reclaim updates. Clean devkitA64 Docker build with
+  patched UAM and no warnings or errors. Runtime map licenses passed.
+- `o2n_shaudit.py` reports shader families and tests register caps.
+  WSL2 GCC 15.2 passed 98/98 strict C11 tests including fastload.
+  Windows Python passed 513 with six skips. Caves matched 69/69.
+  Translation, public-tree, diff and text-format checks passed.
+- Persona 3 Reload covers 353/353 rules with 352 spill-free targets.
+  Nine unrelated entries retain their previous local memory usage.
+  Desktop TestPatch archives for both games passed layout, CRC,
+  manifest and extracted NSO checks. Hardware validation remains open.
+
+### Fire Emblem reclaim recovery · 2026-12-30
+
+NSO build ID `c6d03bc6c26163edd28fba2df6732377de76746d` (3,121,868 bytes).
+SHA-256 `9df02dd04460e48e3932555b055651a0e48d9d40d7a3736606cfc8355ddb4ddf`.
+Clean devkitA64 Docker build in `app/build/feoom2` with patched UAM,
+zero warnings or errors and a matching map in `app/build/game`.
+
+- Fire Emblem hit 0x10801 and white placeholders in three runs on
+  `1777ac2b`. Restore 128 KiB SD writes with demand handoffs. Start SD
+  spill below 384 MiB and urgent reclaim below 192 MiB.
+- Auto thrash uses a 10 s floor and protects restores for 12 s only
+  above 192 MiB. Below 128 MiB or on falling, urgent, failed-map or OOM
+  passes, bypass both age gates. Limit background physical packing to
+  16 ms only at 224 MiB or more. Preserve caller emergency deadlines.
+- WSL2 strict C11 passed 98/98. Windows ran 510 tests with six skips
+  and no failures. Caves matched 69/69. Map licenses and i18n passed.
+  Both Desktop TestPatch ZIPs passed CRC, SHA256SUMS and extracted main
+  checks. P3R covers 353/353 swaps at a 960x540 floor and Fire Emblem
+  covers 407/407. Both retain 48 MiB GPU own compression.
+- Hardware pending. Repeat the failing scene and compare free memory,
+  age skips, SD lock time, spill throughput, reclaim passes and own
+  memory against the stable run. Check for 0x10801 and white images.
+
+### Phase 3 integration and test packages · 2026-12-30
+
+Previous NSO build ID `1777ac2b3a0dc7876cdf9bb7735bd25868c9f1e7` (3,121,853 bytes).
+SHA-256 `c9d13c521f656f95a209cdb77d54e80fdefef99b29b5b781e96cffb2120165ba`.
+The clean devkitA64 Docker build used patched UAM in `app/build/phase3clean`.
+The map matches `app/build/game/o2n-game.map`. No warnings or errors.
+
+- Both profiles enable `gpu_own_compression = 48`. Persona v262144 keeps
+  the 960x540 floor and all three fastload settings. Three new reflect:off
+  replacements bring the fix-pack to 402 entries and cover 353/353 swaps
+  with the main pack. Fire Emblem v131072 adds seven entries for 952 total
+  and covers 407/407 swaps. The shader capped at 56 registers is
+  `602fa3076f2807ef`. Both pre-phase backups remain outside the tree.
+- WSL2 strict C11 passed 98/98. Windows Python ran 510 tests with six
+  skips and no failures. Caves matched 69/69. Map licenses and i18n passed.
+- Both Desktop ZIPs ending in `1777ac2b-TestPatch.zip` passed CRC, manifest,
+  extracted NSO, GPU settings, swap and compiled shader checks.
+- Hardware pending. Check cold and warm launches, fastload fallbacks,
+  reflection modes, shadow presets and compression counters on console.
+
+### P3R rewrite and Maxwell compression · 2026-12-30
+
+Previous NSO build ID `264929ad082ce822c5b9448a6459bdd5dcb17b20` (3,119,135 bytes).
+SHA-256 `ea8621caf063cd34a08626e4450b43833a1361517fe6765e565ce30b22938483`.
+The clean devkitA64 build used patched UAM in `app/build/hwfinal`. Its map
+matches `app/build/game/o2n-game.map`. No build warnings or errors.
+
+- Stock comparison passed all 122 Persona v262144 main entries, including
+  15 read-only data words, and all 26 Fire Emblem v131072 main entries.
+  Only four Persona RHI trim LSE instructions collided with rewriting.
+  Validate those sites before cache lookup, mask them through emission
+  and restore before hooks and normal patch application. Rules v2 rejects
+  stale plans. The active patch digest covers option changes.
+- The deko3d 0.5.0 format table yields 50 mapped renderable formats with
+  special compressed kinds. Color R16F falls back to generic. Load/store
+  is a separate capability check. Keep storage images excluded because
+  later image registration is possible. A 64 KiB page has one kind per
+  IOVA mapping. Only exact dedicated deko3d image blocks qualify, including
+  private ranges with tracked users and no other texture or buffer users.
+- C11 passed 98/98, Python ran 508 with six skips and no failures, caves
+  matched 69/69, and i18n and map license checks passed. Desktop test ZIPs
+  use suffix `264929ad-TestPatch.zip`. CRC, manifests, extracted runtime,
+  INIs and all 350 Persona and 400 Fire Emblem swaps passed verification.
+- Hardware pending. Check Persona cold and warm launches with RHI trim on
+  and after toggling it. Capture per-format HwCompression lines in both
+  games and check rendering and storage-image behavior. The previous
+  aggregate counters cannot identify individual rejected allocations.
+
+### Phase 2 combined audit and test packages · 2026-12-30
+
+The previous runtime was `a14d15420386c66d` (3,117,750 bytes). SHA-256 is
+`7e069d4d5bdf27e46c5d9d134da8fb945fb7dda630f9ae1dc85b0474dd1ff28c`.
+A clean devkitA64 Docker build used patched UAM in `app/build/audit2`.
+The map copied to `app/build/game/o2n-game.map` matches byte for byte.
+
+- Both profiles enable compression, Z-cull retention, early cuts and
+  barrier elision. The early cut uses the 96-draw threshold on leaving a
+  multi-target pass. Skipped unseen draws now leave both counters unchanged.
+  Barrier reuse requires adjacent compatible waits and covered flags.
+- The two-pass, split and unseen replay paths now have matching profile
+  serialization, explicit blur opt-out and duplicate-source checks.
+  The shader builder supports declarative recipes and stock overrides.
+  Keep the companion reclaim, cold raw spill, card feedback and urgent
+  memory paths together. The low-firmware audio changes remain intact.
+- Persona 3 Reload v262144 keeps the 960x540 floor, deferred tiled data,
+  resolution and bloom caves, optional rendering and CPU patches, and
+  material, contact, reflection and post-processing replacements.
+  Active patches cannot occupy either loading hook or the format helper.
+  The AES hook uses a fixed 32-byte key. The stock zlib branch ignores
+  incoming w5 and uses w6 for window bits. Only zero flags accelerate.
+  Other requests retain the original trampoline. Keep the format helper
+  and eight boot-allocated decompression slots.
+- Fire Emblem v131072 enables GPU block reuse and adds the no-shadow
+  deferred lighting replacement plus two updated stock overrides.
+  Original fix packs were backed up before merging. Persona compiled
+  ten modules (390 to 399 entries), Fire Emblem three (944 to 945).
+  Strict swap checks passed 350/350 and 400/400 respectively.
+- Desktop test ZIPs use suffix `a14d1542-TestPatch.zip`. The 27 Persona
+  and 11 Fire Emblem members follow the prior layouts, including the
+  runtime-only NSP, Settings, cheats, overlay and network pack. Persona
+  also carries the update INI, DLC markers and update overlay. Both ZIPs
+  passed CRC, manifest hashes, INI checks and fix-pack module readback.
+  Each extracted ExeFS contains the matching NSO and a nonempty NPDM.
+- Verification passed with zero build warnings or errors, runtime map
+  license coverage, WSL GCC C11 98/98, Windows Python 508 run (502 passed,
+  six skipped), caves 69/69, i18n, Python AST, Bash syntax, diff, text
+  format and public-tree checks. The earlier session also passed translator
+  self-tests and emulated AES checks against two NIST blocks.
+- No Switch deployment or measurements yet. Test loading, graphics,
+  cut and barrier counters, frame timing and low-firmware audio on hardware.
+
+### Previous combined runtime
+
+The combined Route A/B/C + T0/T1 Base + T0/T1 P3R runtime is
+`960dbb2626bdf596` (3,087,412 bytes). Its SHA-256 is
+`4ae41f3f3c02b5fdf8fed0f9cf3e4978f2c6007e7c70d7d8d77bda94a5e7a895`.
+
+- Both profiles enable `gpu_compression` for eligible GPU-only render
+  targets and `gpu_zcull_keep` to reuse unchanged depth bindings. Only
+  Persona 3 Reload defers tiled texture conversion with `tiled_data = use`.
+  Fire Emblem retains the `init` default and `gpu_block_reuse = on`.
+  The SD transfer tool writes all three new settings when specified.
+- Persona 3 Reload v262144 enables `joy_dual` for detached Joy-Con pairs,
+  `targets_floor` for a 720p scene allocation floor at 720p output and
+  `bloom_kernel` to reuse the default FFT bloom texture. The dynamic
+  rendering floor remains 960x540. Check controller input, memory use
+  and bloom on hardware.
+
+- NVN replay tracks lifecycle changes, checks copy ranges and records GPU
+  phase timings. Fire Emblem reuses compatible GPU blocks across scene
+  transitions and drains them under pressure.
+- Fire Emblem uses `d590ecb810430d29` for the optional `spcf:noshadow`
+  deferred pass. Persona 3 Reload adds material, reflection, contact
+  shadow and post-processing shader replacements and register caps.
+- Reclaim limits raw SD writes by age and time budget, yields to demand
+  reads and adjusts work under pressure. The low-firmware audio device
+  compatibility changes and their test remain intact.
+
+The clean devkitA64 Docker build used patched UAM with zero warnings or
+errors. The runtime license map, all 96 strict C11 tests, translator
+self-tests, 69 cave checks, translations, public tree, diff and file
+format checks passed. Windows Python discovery ran 492 tests with six
+skips and no failures. Regenerate the shader packs and game INIs before
+testing both games on Switch. The earlier desktop patches below still
+refer to the boot test build.
+
+### Previous boot test and release notes
+
+The boot test build `0a1512ee0f6e7e38` skips the 2D pitch probe. Both
+pitch paths use CE. The launcher flushes the SD log before and after
+`appletExit`, after the appletOE probe and `smExit`, and before starting
+the game thread. The watchdog records SP and X0–X3 with PC and LR.
+
+The clean runtime build and six strict C11 tests passed. Python discovery
+ran 492 tests with six skips. Both desktop test patches contain the exact
+rebuilt NSO. Test both games on Switch and check the last boot checkpoint
+if either stalls.
 
 - NVN replay validates eight-byte interned vertex attribute and stream
   records against the state table. Atomic per-slot lifecycle state removes

@@ -2,6 +2,54 @@
 
 What each release fixes, adds, improves or removes.
 
+## 0.1.8-r3
+
+### Fixed & improved
+
+- NVN: preserved active memory pool boundaries when compacting physical
+  lifetimes. This fixes false stale pool errors (`0x1759`) and the black
+  screens they caused. `cold_opaque_ready()` skips permanently stale units.
+  Added a regression test for the unmapped `0x525000` TIC placeholder.
+- GPU memory: added dedicated compressed render targets with
+  `gpu_own_compression`, tightened overlap checks and added `cpu_rt_own`
+  counters. Tuned block reuse (`gpu_block_reuse`), early cuts (`gpu_cut=early`)
+  and barrier elision (`gpu_barrier_elide`) by game. `tiled_data=use` defers
+  tiled texture conversion until first use.
+- Memory reclaim: expanded SD swap to 16,384 slots. `memory_pack_card_heap`
+  allows cold heap copies to spill to SD. Under memory pressure, raw pages
+  can spill directly even when no compression slabs remain.
+- Loading and compatibility: accelerated supported loads with hardware AES
+  and 16 preallocated libdeflate decoders. Added libdeflate 1.24 and its
+  MIT license to the runtime inventory. Fixed conflicts between patches
+  and cached NSO rewrite plans. Older Switch firmware can fall back to
+  audio renderer revision 15 when it rejects a newer revision.
+- Persona 3 Reload: tuned the 64-bit UE4 build (v262144) with `targets_floor`,
+  `bloom_kernel`, `prepass_opt`, `tartarus_cull`, `no_decals` and `rhi_trim`.
+  Split out detached Joy-Con support. The CPU trim patch checks light
+  overlaps immediately and offers optional curve and animation changes.
+  The profile uses 356 of 512 deterministic shader swaps, including four-tap
+  motion blur (`eae86558`) and faster decal tests and material loads in two
+  six-target G-buffer shaders (`3d956b66`, `c0b1c975`). Added spill-free
+  register caps in `maxregs.txt`.
+- Fire Emblem: Fortune's Weave: raised `O2N_SHADER_SWAP_MAX` to 512. The
+  profile uses 466 swaps. No Shadows (`spcf:noshadow`) now covers all 149
+  Ultra lighting variants. Reduced clustered light mask work (`35d12d6f`)
+  and cut fast specular environment lighting to 32 samples (`8f207704`).
+  Both bilateral AO passes (`fa399bea`, `c3ff6328`) support three taps or
+  full visibility. Vertical Gaussian filters (`08f389f5`, `9679185a`) keep
+  half the tap pairs and preserve brightness. Added spill-free register
+  caps and lighter post-processing options. `mblur:off` and `dof:fast` are
+  the defaults. `mfilter:fast` and `fog:fast` are optional.
+- The Adventures of Elliot: added recommended `settings.ini` values for
+  stock clocks. `texpool:224`, `pakcache:16` and `gpu_own_compression=16`
+  leave 64 MiB more RAM available during map loads.
+- PRAGMATA: enabled bind caching, smart render target barriers, Z-cull
+  retention and quick GPU mapping in the RE Engine profile.
+- Shader tools: `o2n_shaudit.py` reports DKSH registers, estimated resident
+  warps, scratch memory and instruction counts. `o2n_shbuild.py` supports
+  declarative shader recipes and discards stale replacements when a recipe
+  or its input changes.
+
 ## 0.1.8-r2
 
 ### Fixed & improved
