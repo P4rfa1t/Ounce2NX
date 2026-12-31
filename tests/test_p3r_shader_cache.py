@@ -68,6 +68,38 @@ class ShaderCacheTests(unittest.TestCase):
             self.run_prepare(out, delta_only=True)
         self.assertFalse(out.exists())
 
+    def test_translation_pins_accept_lf_and_crlf(self):
+        (self.cache / (self.destination + ".glsl")).unlink()
+        source = self.folder / (self.key + ".glsl.gz")
+        lf = self.source
+        crlf = lf.replace(b"\n", b"\r\n")
+        destination = prepare.digest(lf)
+        out = self.root / "output"
+        for pinned, translated in ((lf, crlf), (crlf, lf)):
+            with self.subTest(pinned=pinned):
+                source.write_bytes(gzip.compress(translated))
+                rule = (self.key, prepare.digest(pinned), list, destination)
+                with mock.patch.object(prepare, "swaps", return_value=[rule]):
+                    self.run_prepare(out)
+                self.assertEqual((out / (destination + ".glsl")).read_bytes(), lf)
+                (out / (destination + ".glsl")).unlink()
+
+    def test_alternate_layout_pin_accepts_line_endings_but_not_other_changes(self):
+        (self.cache / (self.destination + ".glsl")).unlink()
+        source = self.folder / (self.key + ".glsl.gz")
+        native_pin = prepare.digest(self.source.replace(b"\n", b"\r\n"))
+        destination = prepare.digest(self.source)
+        rule = (self.key, "different default layout", list, destination)
+        with (mock.patch.object(prepare, "environment_lite", list),
+              mock.patch.dict(prepare.NATIVE_LITE, {self.key: native_pin}),
+              mock.patch.object(prepare, "swaps", return_value=[rule])):
+            out = self.root / "output"
+            self.run_prepare(out)
+            self.assertEqual((out / (destination + ".glsl")).read_bytes(), self.source)
+            source.write_bytes(gzip.compress(self.source.replace(b" ", b"  ")))
+            with self.assertRaisesRegex(ValueError, "Unexpected translation"):
+                self.run_prepare(self.root / "rejected")
+
 
 class AmbientOcclusionOptionTests(unittest.TestCase):
     def test_opt_in_off_keeps_fast_default_and_uses_unoccluded_output(self):
