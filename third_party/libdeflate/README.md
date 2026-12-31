@@ -5,6 +5,6 @@ allocator support from [upstream](https://github.com/ebiggers/libdeflate/tree/96
 See [the MIT license](../licenses/libdeflate.txt).
 
 Local changes disable architecture dispatch in lib_common.h and address
-signed comparison and unused parameter warnings in deflate_decompress.c.
+compiler warnings in deflate_decompress.c and decompress_template.h.
 The runtime allocates 16 decoder slots at boot. Game threads only
 borrow slots and never allocate, free or wait for one.
