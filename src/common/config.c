@@ -172,7 +172,6 @@ uint32_t o2n_config_framegen(const O2nConfig *cfg, bool network)
 
 void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
 {
-    cfg->shader_replay = gi->shader_replay;
     if (!cfg->log_level_set && gi->log_level_set) {
         cfg->log_level_set = true;
         cfg->log_level = gi->log_level;
@@ -239,17 +238,24 @@ void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
         cfg->language_set = true;
         o2n_strlcpy(cfg->language, gi->language, sizeof(cfg->language));
     }
-    if (cfg->upscaling_set) {
-        return;
+    if (!cfg->upscaling_set) {
+        cfg->upscaling_set = true;
+        for (uint32_t k = 0; gi->upscale_group[0] && k < gi->option_count; k++) {
+            const char *name = gi->option[k].name;
+            size_t g = o2n_option_group_len(name);
+            if (gi->option[k].default_on && name[g] == ':' &&
+                strlen(gi->upscale_group) == g && strncmp(name, gi->upscale_group, g) == 0) {
+                o2n_strlcpy(cfg->upscaling, name + g + 1, sizeof(cfg->upscaling));
+                break;
+            }
+        }
     }
-    cfg->upscaling_set = true;
-    for (uint32_t k = 0; gi->upscale_group[0] && k < gi->option_count; k++) {
-        const char *name = gi->option[k].name;
-        size_t g = o2n_option_group_len(name);
-        if (gi->option[k].default_on && name[g] == ':' &&
-            strlen(gi->upscale_group) == g && strncmp(name, gi->upscale_group, g) == 0) {
-            o2n_strlcpy(cfg->upscaling, name + g + 1, sizeof(cfg->upscaling));
-            return;
+    cfg->shader_replay = gi->shader_replay;
+    cfg->shader_replay.shader_skip_n = 0;
+    for (uint32_t i = 0; i < gi->shader_skip_count; i++) {
+        const O2nShaderSkip *skip = &gi->shader_skip[i];
+        if (!skip->option || o2n_option_on(gi, cfg, skip->option - 1u, NULL)) {
+            cfg->shader_replay.shader_skip[cfg->shader_replay.shader_skip_n++] = skip->key;
         }
     }
 }
@@ -537,6 +543,19 @@ static bool parse_shader_depth_off(const O2nGameInfo *gi, const char *v, O2nShad
             return false;
         }
     }
+    return true;
+}
+
+static bool parse_shader_skip(O2nGameInfo *gi, const char *v)
+{
+    const char *end;
+    O2nShaderSkip skip;
+    if (gi->shader_skip_count >= O2N_SHADER_SKIP_MAX ||
+        !parse_option_prefix(gi, &v, &skip.option) || !parse_key16(v, &skip.key, &end) ||
+        !skip.key || (*end && *end != ' ' && *end != '\t')) {
+        return false;
+    }
+    gi->shader_skip[gi->shader_skip_count++] = skip;
     return true;
 }
 
@@ -3401,6 +3420,10 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->has_heap_free = true;
             } else if (!gi->heap_free_bad_line) {
                 gi->heap_free_bad_line = lineno;
+            }
+        } else if (strcmp(key, "shader_skip") == 0) {
+            if (!parse_shader_skip(gi, val) && !gi->shader_replay_bad_line) {
+                gi->shader_replay_bad_line = lineno;
             }
         } else if (strcmp(key, "shader_swap") == 0) {
             if (gi->shader_swap_count < O2N_SHADER_SWAP_MAX &&

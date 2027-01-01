@@ -213,12 +213,13 @@ static struct {
     uint8_t pic_in[FG_SLICES]; /* a first picture's input slot + 1 (FG_O_IN); 0: none */
     bool pic_paced[FG_SLICES]; /* frame_generation_pace planned it, at pic_place */
     int32_t pic_place[FG_SLICES];
-    uint64_t pic_sent[FG_SLICES];
+    uint64_t pic_sent[FG_SLICES], pic_acquire_edge[FG_SLICES];
     /* Input slots: the next to mark, the next push's and the last push's
        (slot + 1; 0: none). */
     uint32_t in_next, in_push, in_cur;
     bool chain_break;    /* the next picture starts a new chain */
     uint64_t unfree;     /* ns of the last look that found no free image; 0: none since */
+    uint64_t acquire_edge;
     O2nFgDisplay disp;
     /* The same pictures with the GPU's end of their list for their done
        time, not the time the service thread saw their fence (disp): it
@@ -400,6 +401,9 @@ void o2n_nvn_set_frame_generation_ui_draws(const uint64_t *keys, uint32_t n)
 
 static bool fg_adaptive_cadence(void)
 {
+    /* Admission budgets the fixed 30 Hz input cadence: one native endpoint
+       per input and, at 45 Hz, one generate per two inputs. Delay and pace
+       shift the sampled endpoints and pace can change the generate count. */
     return g_fg.target_auto && (g_fg.active_tier == O2N_FGS_60 || g_fg.active_tier == O2N_FGS_45);
 }
 
@@ -528,6 +532,12 @@ static void fg_pictures(void)
             o2n_fgd_break(&g_fg.disp);
             o2n_fgd_break(&g_fg.disp_gpu);
         }
+        /* A variable hold can carry a queued picture past the earliest
+           flip inferred from its fences. Use the observed buffer release
+           when a picture had to wait for an image. */
+        uint64_t edge = g_fg.pic_acquire_edge[s];
+        g_fg.disp.flip = o2n_fgs_acquire_flip(g_fg.disp.flip, g_fg.disp.hold, edge);
+        g_fg.disp_gpu.flip = o2n_fgs_acquire_flip(g_fg.disp_gpu.flip, g_fg.disp_gpu.hold, edge);
         o2n_fgd_picture(&g_fg.disp, g_fg.pic_sent[s], now, g_fg.pic_hold[s], g_fg.pic_kind[s]);
         /* The GPU's end of the list, on the CPU clock (both count from the
            same start: the frame pacing report's GPU clock line). */
@@ -544,12 +554,15 @@ static void fg_pictures(void)
             g_fg.lag_n++;
         } else {
             g_fg.lag_bad++;
+            /* The CPU polling time belongs only in the other model. */
+            o2n_fgd_break(&g_fg.disp_gpu);
         }
+        uint64_t game = 0, start = 0;
         if (g_fg.pic_in[s]) {
             const volatile uint64_t *in =
                 (const volatile uint64_t *)fg_cpu(FG_O_IN + (g_fg.pic_in[s] - 1u) * FG_IN_SLOT);
-            const uint64_t game = in[1] ? o2n_gpu_ticks_to_ns(in[1]) : 0;
-            const uint64_t start = in[3] ? o2n_gpu_ticks_to_ns(in[3]) : 0;
+            game = in[1] ? o2n_gpu_ticks_to_ns(in[1]) : 0;
+            start = in[3] ? o2n_gpu_ticks_to_ns(in[3]) : 0;
             o2n_fgd_input(&g_fg.disp_gpu, game, start);
             if (game && start >= game) {
                 g_fg.start_max = start - game > g_fg.start_max ? start - game : g_fg.start_max;
@@ -561,11 +574,17 @@ static void fg_pictures(void)
         uint64_t repeats = g_fg.disp_gpu.repeats, late = g_fg.disp_gpu.gpu_late;
         o2n_fgd_picture(&g_fg.disp_gpu, g_fg.pic_sent[s], done, g_fg.pic_hold[s],
                         g_fg.pic_kind[s]);
+        if (!gpu_time) {
+            o2n_fgd_break(&g_fg.disp_gpu);
+        }
         if (g_fg.disp_gpu.margin_known && done < g_fg.disp_gpu.grid + FG_GRID_NS) {
             o2n_live_fg_present(&g_fg.live, g_fg.disp_gpu.repeats != repeats,
                                 g_fg.disp_gpu.gpu_late != late);
-            if (gpu_time && g_fg.disp_gpu.gpu_late != late) {
-                o2n_fgs_first_miss(&g_fg.admission, g_fg.pic_pair[s]);
+            if (g_fg.pic_pair[s] && gpu_time && g_fg.disp_gpu.gpu_late != late) {
+                const uint64_t due = done - (uint64_t)(-g_fg.disp_gpu.margin);
+                if (o2n_fgs_gpu_miss(due, g_fg.pic_sent[s], game, start, done)) {
+                    o2n_fgs_first_miss(&g_fg.admission, g_fg.pic_pair[s]);
+                }
             }
         }
         if (g_fg.pic_paced[s] && g_fg.disp_gpu.margin_known &&
@@ -584,6 +603,10 @@ void o2n_fg_sent(uint32_t hold, uint32_t kind, uint32_t slot)
     uint32_t s = g_fg.cur;
     g_fg.pic[s] = true;
     g_fg.pic_sent[s] = fg_now();
+    g_fg.pic_acquire_edge[s] = o2n_fg_fractional() && g_fg.acquire_edge &&
+                                      g_fg.pic_sent[s] - g_fg.acquire_edge < O2N_FGD_PERIOD_NS
+                                  ? g_fg.acquire_edge : 0;
+    g_fg.acquire_edge = 0;
     g_fg.pic_hold[s] = (uint8_t)hold;
     g_fg.pic_kind[s] = (uint8_t)kind;
     g_fg.pic_pair[s] = kind == O2N_FGD_FIRST ? g_fg.active_pair : 0;
@@ -637,14 +660,18 @@ void o2n_fg_look(bool free, uint64_t t0)
         g_fg.unfree = t;
         return;
     }
+    uint64_t edge = 0;
     if (t > t0 + 50000ull) {
         /* The look waited: the image came free as it ended. */
-        o2n_fgd_edge(&g_fg.disp, t);
-        o2n_fgd_edge(&g_fg.disp_gpu, t);
+        edge = t;
     } else if (g_fg.unfree && t < g_fg.unfree + 1000000ull) {
         /* None free at the last look, under a millisecond ago. */
-        o2n_fgd_edge(&g_fg.disp, g_fg.unfree + (t - g_fg.unfree) / 2u);
-        o2n_fgd_edge(&g_fg.disp_gpu, g_fg.unfree + (t - g_fg.unfree) / 2u);
+        edge = g_fg.unfree + (t - g_fg.unfree) / 2u;
+    }
+    if (edge) {
+        o2n_fgd_edge(&g_fg.disp, edge);
+        o2n_fgd_edge(&g_fg.disp_gpu, edge);
+        g_fg.acquire_edge = edge;
     }
     g_fg.unfree = 0;
 }
@@ -1155,6 +1182,10 @@ void o2n_fg_latch(O2nFgTier tier)
 {
     bool was45 = g_fg.target_auto && g_fg.active_tier == O2N_FGS_45;
     bool was_adaptive = fg_adaptive_cadence();
+    if (g_fg.active_tier != tier) {
+        g_fg.chain_break = true;
+        o2n_fgs_grace(&g_fg.admission);
+    }
     g_fg.active_tier = tier;
     g_fg.active_pair = 0;
     if (was45 && tier != O2N_FGS_45) {
@@ -1726,7 +1757,11 @@ bool o2n_fg_push(DkCmdBuf cb, DkFence *ready, const DkImageView *src, const DkIm
     }
     g_fg.planned = false;
     if (pair && timed) {
-        g_fg.active_pair = o2n_fgs_pair(&g_fg.admission);
+        O2nFgTier admitted = g_fg.admission.tier == O2N_FGS_DEFAULT
+                                 ? fg_requested_tier() : g_fg.admission.tier;
+        if (g_fg.active_tier == admitted) {
+            g_fg.active_pair = o2n_fgs_pair(&g_fg.admission);
+        }
         dkCmdBufReportCounter(cb, DkCounter_Timestamp, fg_gpu(FG_O_TS + s * FG_TS_SLOT + 80u));
     } else if (!pair) {
         g_fg.w_warm++;
@@ -1881,22 +1916,44 @@ uint32_t o2n_fg_gpu_us(void)
     return us;
 }
 
+static uint64_t fg_recovery_reserve(void)
+{
+    if (!__atomic_load_n(&g_live_on, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    uint64_t size = __atomic_load_n(&g_live_word, __ATOMIC_ACQUIRE);
+    if (size <= o2n_live_runtime_floor() && !g_fg.admission.healthy) {
+        return 0;
+    }
+    O2nFgTier target = g_fg.target_auto ? O2N_FGS_45 : fg_requested_tier();
+    return (uint64_t)o2n_fgs_cost_us(&g_fg.admission, target) + O2N_FGS_GUARD_US;
+}
+
+bool o2n_fg_bypass_recovery(void)
+{
+    return g_fg.admission.tier == O2N_FGS_BYPASS && g_o2n_gfx.live_fg_budget &&
+           o2n_fg_on() && !o2n_fg_paused() && fg_recovery_reserve();
+}
+
 uint64_t o2n_fg_reserve_us(uint64_t budget_us)
 {
-    /* Keep both estimators warm through a bypass. Charge neither while
-       admission or the displayed present is plain. */
     if (g_fg.live_frames) {
         o2n_live_fg_gpu(&g_fg.live, fg_gpu_average(g_fg.live_ticks, g_fg.live_frames));
         g_fg.live_ticks = g_fg.live_frames = 0;
     }
-    bool active = o2n_fg_on() && g_fg.fg && g_fg.last_push && !g_fg.admission_bypass;
-    return o2n_live_fg_reserve(&g_fg.live, budget_us, g_o2n_gfx.live_fg_budget,
-                               active, o2n_fg_paused());
+    O2nLiveFg live = g_fg.live;
+    bool overload_bypass = g_fg.admission_bypass || g_fg.active_tier == O2N_FGS_BYPASS;
+    live.bypassed |= overload_bypass;
+    uint64_t recovery = overload_bypass ? fg_recovery_reserve() : 0;
+    bool active = o2n_fg_on() && (recovery || (g_fg.fg && g_fg.last_push));
+    return o2n_live_fg_reserve(&live, budget_us, g_o2n_gfx.live_fg_budget,
+                               active, o2n_fg_paused(), recovery);
 }
 
 void o2n_fg_plain(void)
 {
     g_fg.live.bypassed = true;
+    g_fg.acquire_edge = 0;
     if (g_fg.fg && !g_fg.failed) {
         g_fg.stale = true;
         g_fg.refresh = 0;
@@ -2551,6 +2608,11 @@ uint64_t o2n_fg_reserve_us(uint64_t budget_us)
 {
     (void)budget_us;
     return 0;
+}
+
+bool o2n_fg_bypass_recovery(void)
+{
+    return false;
 }
 
 void o2n_fg_window_log(uint64_t frames, uint64_t stages_flushed, uint64_t stage_wait_ticks,

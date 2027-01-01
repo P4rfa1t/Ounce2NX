@@ -123,6 +123,12 @@ typedef struct {
     uint32_t count;
 } O2nShaderSplit;
 
+#define O2N_SHADER_SKIP_MAX 64
+typedef struct {
+    uint64_t key;
+    uint8_t option; /* index into option + 1; 0: always */
+} O2nShaderSkip;
+
 /* Profile-controlled replay optimizations. A cover pair certifies a
    vertex-ID fullscreen triangle and opaque fragment output independent of
    the previous color contents. A fragment key alone cannot certify geometry. */
@@ -136,6 +142,8 @@ typedef struct {
     struct {
         uint64_t ps, vs;
     } unseen_cover_ps[O2N_SHADER_REPLAY_MAX]; /* unseen_cover_ps = <ps> <vs> */
+    uint32_t shader_skip_n;
+    uint64_t shader_skip[O2N_SHADER_SKIP_MAX]; /* enabled original guest keys */
 } O2nShaderReplay;
 
 void o2n_nvn_set_shader_replay(const O2nShaderReplay *replay);
@@ -1162,6 +1170,8 @@ typedef struct {
     O2nShaderReplay shader_replay;
     bool gpu_2pass_blur_set;
     uint32_t shader_replay_bad_line;
+    O2nShaderSkip shader_skip[O2N_SHADER_SKIP_MAX]; /* shader_skip = [@<option>] <key> [note] */
+    uint32_t shader_skip_count;
     uint32_t half_rate_n, half_rate_bad_line;
     uint64_t half_rate_shader[O2N_HALF_RATE_MAX];
     /* gpu_l2_wait = off | barriers | lists: bit 1 SetReference before each

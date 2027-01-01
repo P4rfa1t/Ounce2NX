@@ -170,6 +170,56 @@ static void check_shader_replay(void)
     assert(!remove(game_ini));
 }
 
+static void check_shader_skip(void)
+{
+    static O2nGameInfo gi;
+    O2nConfig cfg;
+    write_file(MAIN, "title_id = 1\n"
+                     "option = blur:fast on Fast\noption = blur:off off Off\n"
+                     "shader_skip = @blur:off ABCDEF0123456789 velocity\n"
+                     "shader_skip = 0000000000000001 # always\n");
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.shader_replay_bad_line);
+    assert(gi.shader_skip_count == 2 && gi.shader_skip[0].option == 2);
+    o2n_config_defaults(&cfg);
+    o2n_config_game_defaults(&cfg, &gi);
+    assert(cfg.shader_replay.shader_skip_n == 1 && cfg.shader_replay.shader_skip[0] == 1);
+    assert(o2n_config_set_option(&cfg, "blur:off", true));
+    o2n_config_game_defaults(&cfg, &gi);
+    assert(cfg.shader_replay.shader_skip_n == 2);
+    assert(cfg.shader_replay.shader_skip[0] == UINT64_C(0xabcdef0123456789));
+    assert(cfg.shader_replay.shader_skip[1] == 1);
+    assert(o2n_config_set_option(&cfg, "blur:fast", true));
+    o2n_config_game_defaults(&cfg, &gi);
+    assert(cfg.shader_replay.shader_skip_n == 1 && cfg.shader_replay.shader_skip[0] == 1);
+
+    write_file(MAIN, "title_id = 1\noption = up:sharp on Sharp\nupscale = up\n"
+                     "shader_skip = @up:sharp 0000000000000002\n");
+    assert(o2n_game_info_load(&gi, MAIN) && !gi.shader_replay_bad_line);
+    o2n_config_defaults(&cfg);
+    o2n_config_game_defaults(&cfg, &gi);
+    assert(cfg.shader_replay.shader_skip_n == 1 && cfg.shader_replay.shader_skip[0] == 2);
+
+    const char *invalid[] = {
+        "@unknown 0000000000000001", "0000000000000000", "123", "00000000000000011",
+        "0000000000000001note",
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        char line[128];
+        snprintf(line, sizeof(line), "title_id = 1\nshader_skip = %s\n", invalid[i]);
+        write_file(MAIN, line);
+        assert(o2n_game_info_load(&gi, MAIN) && gi.shader_replay_bad_line == 2);
+        assert(!gi.shader_skip_count);
+    }
+    FILE *f = fopen(MAIN, "wb");
+    assert(f && fputs("title_id = 1\n", f) >= 0);
+    for (unsigned i = 1; i <= O2N_SHADER_SKIP_MAX + 1; i++) {
+        assert(fprintf(f, "shader_skip = %016x\n", i) > 0);
+    }
+    assert(!fclose(f));
+    assert(o2n_game_info_load(&gi, MAIN) && gi.shader_replay_bad_line == O2N_SHADER_SKIP_MAX + 2);
+    assert(gi.shader_skip_count == O2N_SHADER_SKIP_MAX);
+}
+
 static void check_fps_high(void)
 {
     static O2nGameInfo gi;
@@ -629,6 +679,7 @@ int main(void)
            gi.replay_keep_bad_line == 5);
     assert(!remove(MAIN));
     check_shader_replay();
+    check_shader_skip();
     check_fps_high();
     check_fg_target();
     check_game_defaults();

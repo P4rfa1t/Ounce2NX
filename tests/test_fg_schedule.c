@@ -154,56 +154,78 @@ static void check_fill45(void)
 
 static void check_admission(void)
 {
-    O2nFgAdmission a = {0};
-    o2n_fgs_cost(&a, 4000, 6000);
-    assert(o2n_fgs_cost_us(&a, O2N_FGS_60) == 10000);
-    assert(o2n_fgs_cost_us(&a, O2N_FGS_45) == 7000);
+    O2nFgAdmission a = {.tier = O2N_FGS_60};
+    o2n_fgs_cost(&a, 1200, 2400);
+    assert(o2n_fgs_cost_us(&a, O2N_FGS_60) == 3600);
+    assert(o2n_fgs_cost_us(&a, O2N_FGS_45) == 2400);
     assert(!o2n_fgs_cost_us(&a, O2N_FGS_BYPASS));
 
-    o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 20833);
-    assert(a.tier == O2N_FGS_DEFAULT); /* 60 fits, including the guard */
-    o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 20834);
+    o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 28000);
+    o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 29700);
+    assert(a.tier == O2N_FGS_60 && a.gpu_us == 28425);
+    for (unsigned i = 0; i < 16u && a.tier == O2N_FGS_60; i++) {
+        o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 29700);
+    }
     assert(a.tier == O2N_FGS_45);
     uint32_t half = a.generation;
-    o2n_fgs_sample(&a, O2N_FGS_60, true, half, 23833);
+    for (unsigned i = 0; i < 16u; i++) {
+        o2n_fgs_sample(&a, O2N_FGS_60, true, half, 29700);
+    }
     assert(a.tier == O2N_FGS_45);
-    o2n_fgs_sample(&a, O2N_FGS_60, true, half, 23834);
+    o2n_fgs_sample(&a, O2N_FGS_60, true, half, 34700);
+    assert(a.tier == O2N_FGS_45);
+    o2n_fgs_sample(&a, O2N_FGS_60, true, half, 34700);
     assert(a.tier == O2N_FGS_BYPASS);
     uint32_t bypass = a.generation;
-    for (uint32_t i = 0; i < O2N_FGS_HEALTHY_FRAMES; i++) {
+    uint32_t old_gpu = a.gpu_us;
+    for (unsigned i = 0; i < O2N_FGS_HEALTHY_FRAMES; i++) {
         o2n_fgs_sample(&a, O2N_FGS_60, true, half, 18000);
     }
-    assert(!a.healthy); /* samples submitted before bypass do not qualify */
-    for (uint32_t i = 0; i < 10; i++) {
-        o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 23000);
+    assert(!a.healthy && a.gpu_us == old_gpu);
+    for (unsigned i = 0; i < 16u && !a.healthy; i++) {
+        o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 28500);
     }
-    assert(a.healthy == 10);
+    assert(a.healthy == 1 && !a.healthy60);
     o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 0);
-    assert(!a.healthy);
-    for (uint32_t i = 1; i < O2N_FGS_HEALTHY_FRAMES; i++) {
-        o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 23000);
+    assert(!a.healthy && !a.healthy60 && !a.over_native);
+    for (unsigned i = 1; i < O2N_FGS_HEALTHY_FRAMES; i++) {
+        o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 28500);
         assert(a.tier == O2N_FGS_BYPASS);
     }
-    o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 23000);
-    assert(a.tier == O2N_FGS_45 && a.push_us == 4000 && a.generate_us == 6000);
-    half = a.generation;
-    for (uint32_t i = 1; i <= O2N_FGS_HEALTHY_FRAMES; i++) {
-        o2n_fgs_sample(&a, O2N_FGS_60, true, half, 20000);
-        assert(a.tier == (i < O2N_FGS_HEALTHY_FRAMES ? O2N_FGS_45 : O2N_FGS_60));
+    o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 28500);
+    assert(a.tier == O2N_FGS_45 && a.push_us == 1200 && a.generate_us == 2400);
+    o2n_fgs_sample(&a, O2N_FGS_60, true, a.generation, 45001);
+    assert(a.tier == O2N_FGS_BYPASS && a.gpu_us < O2N_FGS_BUDGET_US);
+    bypass = a.generation;
+    for (unsigned i = 0; i < 16u && !a.healthy60; i++) {
+        o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 25000);
     }
-    o2n_fgs_sample(&a, O2N_FGS_60, true, a.generation, 44600);
-    assert(a.tier == O2N_FGS_BYPASS);
+    assert(a.healthy60 == 1);
+    for (unsigned i = 1; i < O2N_FGS_HEALTHY_FRAMES; i++) {
+        assert(a.tier == O2N_FGS_BYPASS);
+        o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 25000);
+    }
+    assert(a.tier == O2N_FGS_60);
 
     O2nFgAdmission fixed = {0};
-    o2n_fgs_sample(&fixed, O2N_FGS_45, false, 0, O2N_FGS_BUDGET_US);
+    o2n_fgs_sample(&fixed, O2N_FGS_45, false, 0, 35000);
     assert(fixed.tier == O2N_FGS_DEFAULT);
-    o2n_fgs_sample(&fixed, O2N_FGS_45, false, 0, O2N_FGS_BUDGET_US + 1);
+    o2n_fgs_sample(&fixed, O2N_FGS_45, false, 0, 35000);
     assert(fixed.tier == O2N_FGS_BYPASS);
     bypass = fixed.generation;
-    for (uint32_t i = 0; i < O2N_FGS_HEALTHY_FRAMES; i++) {
-        o2n_fgs_sample(&fixed, O2N_FGS_45, false, bypass, 17000);
+    for (unsigned i = 0; i < 24u && fixed.tier == O2N_FGS_BYPASS; i++) {
+        o2n_fgs_sample(&fixed, O2N_FGS_45, false, bypass, 8000);
     }
     assert(fixed.tier == O2N_FGS_45);
+
+    a = (O2nFgAdmission){.tier = O2N_FGS_45, .gpu_us = 29000, .push_us = 1200,
+                        .generate_us = 2400};
+    o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 33000);
+    assert(a.tier == O2N_FGS_45);
+    for (unsigned i = 0; i < 16u && a.tier == O2N_FGS_45; i++) {
+        o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 33000);
+    }
+    assert(a.tier == O2N_FGS_BYPASS && a.gpu_us < O2N_FGS_BUDGET_US);
 }
 
 static void check_first_misses(void)
@@ -232,12 +254,68 @@ static void check_first_misses(void)
     assert(a.tier == O2N_FGS_DEFAULT);
     o2n_fgs_first_miss(&a, a.pair - 1);
     assert(a.tier == O2N_FGS_BYPASS);
+
+    a = (O2nFgAdmission){.tier = O2N_FGS_60, .push_us = 1200, .generate_us = 2400};
+    first = o2n_fgs_pair(&a);
+    o2n_fgs_first_miss(&a, first);
+    o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 29700);
+    assert(a.tier == O2N_FGS_45 && !a.miss_pair);
+    for (unsigned i = 0; i < O2N_FGS_GRACE_PAIRS; i++) {
+        assert(!o2n_fgs_pair(&a));
+        o2n_fgs_first_miss(&a, a.pair);
+    }
+    o2n_fgs_first_miss(&a, first);
+    assert(!a.miss_pair);
+    o2n_fgs_first_miss(&a, o2n_fgs_pair(&a));
+    assert(a.tier == O2N_FGS_45);
+    o2n_fgs_first_miss(&a, o2n_fgs_pair(&a));
+    assert(a.tier == O2N_FGS_BYPASS);
+}
+
+static void check_45_deadlines(void)
+{
+    const uint64_t p = O2N_FGD_PERIOD_NS, t = 1000000000ull;
+    O2nFgDisplay d = {0};
+    uint32_t phase = O2N_FGS_45_START;
+    uint8_t holds[O2N_FGS_K_MAX];
+    o2n_fgd_edge(&d, t);
+    o2n_fgd_picture(&d, t - 5000000u, t - 2000000u, 2u, O2N_FGD_OWN);
+    assert(d.flip == t && d.hold == 2u);
+
+    assert(o2n_fgs_plan45(&phase, 2u, holds) == 3u);
+    o2n_fgd_picture(&d, t + p, t + 2u * p - 1000000u, holds[0], O2N_FGD_FIRST);
+    assert(d.flip == t + 2u * p && d.hold == 1u);
+    o2n_fgd_picture(&d, t + 2u * p, t + 3u * p - 1000000u, holds[1], O2N_FGD_OWN);
+    assert(d.flip == t + 3u * p && d.hold == 2u);
+
+    /* Pair 2's first slot is covered by the previous endpoint. A release
+       at its nominal deadline shifts the next feasible flip by one. */
+    assert(o2n_fgs_plan45(&phase, 2u, holds) == 2u);
+    assert(o2n_fgs_acquire_flip(d.flip, d.hold, t + 4u * p) == d.flip);
+    o2n_fgd_edge(&d, t + 5u * p + 500000u);
+    d.flip = o2n_fgs_acquire_flip(d.flip, d.hold, d.grid);
+    o2n_fgd_picture(&d, d.grid, d.grid + 2000000u, holds[1], O2N_FGD_OWN);
+    const uint64_t due = t + 7u * p + 500000u;
+    assert(d.flip + p == due && !d.repeats && !d.gpu_late);
+    assert(d.first_margin[O2N_FGD_M_2] == 1u);
+
+    assert(o2n_fgs_plan45(&phase, 2u, holds) == 3u);
+    o2n_fgd_picture(&d, due - 1000000u, due + 1000000u, holds[0], O2N_FGD_FIRST);
+    assert(d.repeats == 1u && d.gpu_late == 1u);
+    assert(o2n_fgs_gpu_miss(due, due - 1000000u, due + 1u, due + 2u, due + 1000000u));
+    assert(o2n_fgs_gpu_miss(due, due - 2000000u, due - 3000000u,
+                            due - 3000000u, due + 1000000u));
+    assert(!o2n_fgs_gpu_miss(due, due - 9000000u, due - 10000000u,
+                             due + 1u, due + 2000000u));
+    assert(!o2n_fgs_gpu_miss(due, due + 1u, due - 1000000u, due, due + 2000000u));
+    assert(!o2n_fgs_gpu_miss(due, due - 1u, 0, 0, due + 1u));
 }
 
 int main(void)
 {
     check_admission();
     check_first_misses();
+    check_45_deadlines();
     assert(o2n_fg_memory_delta_kib(4096, 1024) == -3);
     assert(o2n_fg_memory_delta_kib(1024, 4096) == 3);
     assert(o2n_fg_memory_delta_kib(4096, 4095) == 0);

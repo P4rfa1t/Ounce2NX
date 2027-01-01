@@ -1,5 +1,6 @@
 /* Frame generation's schedule: see o2n/fgsched.h. */
 #include "o2n/fgsched.h"
+#include "o2n/fgdisplay.h"
 
 uint32_t o2n_fgs_step(uint32_t target)
 {
@@ -58,6 +59,17 @@ uint32_t o2n_fgs_plan45(uint32_t *phase, uint32_t k, uint8_t holds[O2N_FGS_K_MAX
     return slots;
 }
 
+uint64_t o2n_fgs_acquire_flip(uint64_t flip, uint32_t hold, uint64_t edge)
+{
+    const uint64_t p = O2N_FGD_PERIOD_NS;
+    if (!flip || !edge || edge < flip) {
+        return flip;
+    }
+    /* Round away the small jitter between observed refreshes. */
+    uint64_t refresh = (edge - flip + p / 2u) / p;
+    return refresh < hold ? flip : flip + (refresh + 1u - hold) * p;
+}
+
 uint32_t o2n_fgs_next(uint32_t slots, uint32_t from, uint32_t k)
 {
     for (uint32_t j = from; j < k && j < 32u; j++) {
@@ -109,11 +121,10 @@ uint32_t o2n_fgs_ahead(uint32_t slots, uint32_t k)
 static void fgs_tier(O2nFgAdmission *a, O2nFgTier tier)
 {
     a->tier = tier;
-    a->healthy = 0;
+    a->healthy = a->healthy60 = 0;
+    a->over_fg = 0;
     a->generation++;
-    if (tier == O2N_FGS_BYPASS) {
-        a->miss_pair = 0;
-    }
+    o2n_fgs_grace(a);
 }
 
 static uint32_t fgs_cost_update(uint32_t old, uint32_t sample)
@@ -143,33 +154,78 @@ uint32_t o2n_fgs_cost_us(const O2nFgAdmission *a, O2nFgTier tier)
     return total > UINT32_MAX ? UINT32_MAX : (uint32_t)total;
 }
 
-static bool fgs_fits(const O2nFgAdmission *a, O2nFgTier tier, uint32_t gpu_us)
+static uint64_t fgs_load(const O2nFgAdmission *a, O2nFgTier tier)
 {
-    return gpu_us && (uint64_t)gpu_us + o2n_fgs_cost_us(a, tier) + O2N_FGS_GUARD_US <=
-                         O2N_FGS_BUDGET_US;
+    return (uint64_t)a->gpu_us + o2n_fgs_cost_us(a, tier);
 }
 
 void o2n_fgs_sample(O2nFgAdmission *a, O2nFgTier requested, bool automatic,
                     uint32_t generation, uint32_t gpu_us)
 {
-    if (gpu_us > O2N_FGS_BUDGET_US) {
-        fgs_tier(a, O2N_FGS_BYPASS);
-        return;
-    }
     if (generation != a->generation) {
         return;
     }
-    O2nFgTier tier = a->tier == O2N_FGS_DEFAULT ? requested : a->tier;
-    if (automatic && gpu_us && tier != O2N_FGS_BYPASS && !fgs_fits(a, tier, gpu_us)) {
-        fgs_tier(a, fgs_fits(a, O2N_FGS_45, gpu_us) ? O2N_FGS_45 : O2N_FGS_BYPASS);
+    if (!gpu_us) {
+        a->healthy = a->healthy60 = a->over_native = a->over_fg = 0;
         return;
     }
-    O2nFgTier next = automatic && tier == O2N_FGS_BYPASS ? O2N_FGS_45 : requested;
-    if (tier == next || !fgs_fits(a, next, gpu_us)) {
-        a->healthy = 0;
-    } else if (++a->healthy == O2N_FGS_HEALTHY_FRAMES) {
-        fgs_tier(a, next);
+    /* Require another sample to establish sustained load at startup. Bound
+       the influence of a hitch on recovery even when it trips the fast path. */
+    uint32_t max_sample = a->gpu_us ? 45000u : O2N_FGS_BUDGET_US;
+    a->gpu_us = fgs_cost_update(a->gpu_us, gpu_us > max_sample ? max_sample : gpu_us);
+    if (gpu_us <= 34500u) {
+        a->over_native = 0;
+    } else if (a->over_native < 2u) {
+        a->over_native++;
     }
+    O2nFgTier tier = a->tier == O2N_FGS_DEFAULT ? requested : a->tier;
+    bool overload = gpu_us > 45000u || a->over_native >= 2u || a->gpu_us > O2N_FGS_BUDGET_US;
+    if (overload) {
+        if (tier != O2N_FGS_BYPASS) {
+            fgs_tier(a, O2N_FGS_BYPASS);
+        } else {
+            a->healthy = a->healthy60 = 0;
+        }
+        return;
+    }
+
+    if (automatic && tier != O2N_FGS_BYPASS) {
+        uint64_t low = fgs_load(a, O2N_FGS_45);
+        /* A persistent FG deficit can warrant bypass even when native fits. */
+        a->over_fg = low > O2N_FGS_BUDGET_US ? a->over_fg + 1u : 0;
+        if (a->over_fg >= 3u) {
+            fgs_tier(a, O2N_FGS_BYPASS);
+            return;
+        }
+        if (tier == O2N_FGS_60 && fgs_load(a, tier) > 32500u && low <= O2N_FGS_BUDGET_US) {
+            fgs_tier(a, O2N_FGS_45);
+            return;
+        }
+    }
+
+    O2nFgTier next = automatic && tier == O2N_FGS_BYPASS ? O2N_FGS_45 : requested;
+    a->healthy = tier != next && fgs_load(a, next) + O2N_FGS_GUARD_US <= O2N_FGS_BUDGET_US
+                     ? a->healthy + 1u : 0;
+    a->healthy60 = automatic && tier == O2N_FGS_BYPASS &&
+                           fgs_load(a, O2N_FGS_60) + O2N_FGS_GUARD_US <= O2N_FGS_BUDGET_US
+                       ? a->healthy60 + 1u : 0;
+    if (a->healthy60 >= O2N_FGS_HEALTHY_FRAMES) {
+        fgs_tier(a, O2N_FGS_60);
+    } else if (a->healthy >= O2N_FGS_HEALTHY_FRAMES) {
+        /* If 60 already fits, let that streak finish before choosing 45. */
+        if (!a->healthy60) {
+            fgs_tier(a, next);
+        } else {
+            a->healthy = O2N_FGS_HEALTHY_FRAMES;
+        }
+    }
+}
+
+void o2n_fgs_grace(O2nFgAdmission *a)
+{
+    a->grace = O2N_FGS_GRACE_PAIRS;
+    a->eligible_pairs = 0;
+    a->miss_pair = 0;
 }
 
 uint32_t o2n_fgs_pair(O2nFgAdmission *a)
@@ -177,13 +233,27 @@ uint32_t o2n_fgs_pair(O2nFgAdmission *a)
     if (++a->pair == 0) {
         a->pair++;
         a->miss_pair = 0;
+        a->eligible_pairs = 0;
+    }
+    if (a->grace) {
+        a->grace--;
+        return 0;
+    }
+    if (a->eligible_pairs < 4u) {
+        a->eligible_pairs++;
     }
     return a->pair;
 }
 
+bool o2n_fgs_gpu_miss(uint64_t due, uint64_t sent, uint64_t game, uint64_t start, uint64_t done)
+{
+    return game && game <= start && start <= done && sent <= due && done > due &&
+           (game > due || done - start > due - game);
+}
+
 void o2n_fgs_first_miss(O2nFgAdmission *a, uint32_t pair)
 {
-    if (!pair || a->tier == O2N_FGS_BYPASS || a->pair - pair >= 4u ||
+    if (!pair || a->tier == O2N_FGS_BYPASS || a->pair - pair >= a->eligible_pairs ||
         pair == a->miss_pair) {
         return;
     }

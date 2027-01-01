@@ -56,6 +56,16 @@ the profile default. It also supports `frame_generation_delay` and
 Each of the four repeatable directives accepts up to 16 entries. Use nonzero
 16-digit hexadecimal keys throughout.
 
+`shader_skip = [@<option>] <key> [note]` tells replay to omit a draw when its
+original vertex or pixel shader key matches, even if a `shader_swap` is active.
+Write up to 64 entries with nonzero 16-digit hexadecimal keys. `write-ini`
+preserves the option gate in `game.ini`, and the runtime resolves it against
+the player's choice or the profile default at launch. An ungated entry is
+always eligible. Use only keys whose every use is safe to omit, including any
+shader stores or other draw effects. Active queries, render conditions,
+transform feedback, diagnostic capture and UI mask capture preserve the draw.
+The periodic `shader_skip_draws` counter counts omitted NVN draw commands.
+
 ## Declarative shader recipes
 
 Define replacements in `recipes/*.txt` with a header

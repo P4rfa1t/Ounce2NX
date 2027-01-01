@@ -13773,6 +13773,9 @@ static uint64_t g_tb_saved, g_half_skipped;
 static uint64_t g_blur_intercepted, g_blur_fallbacks;
 static uint64_t g_fsplit_draws, g_fsplit_subdraws, g_fsplit_fallbacks;
 static uint64_t g_unseen_draws_skipped;
+static uint64_t g_shader_skip_draws;
+static uint64_t g_shader_skip_table[O2N_GPU_SHADER_SKIP_SLOTS];
+static bool g_shader_skip_xfb[NVN_MAX_QUEUES];
 #define UNSEEN_PAIRS 128u
 static struct {
     const void *earlier, *later;
@@ -13791,8 +13794,18 @@ void o2n_nvn_set_shader_replay(const O2nShaderReplay *replay)
     if (g_shader_replay.quad_clear_n > O2N_SHADER_REPLAY_MAX ||
         g_shader_replay.shader_2pass_n > O2N_SHADER_REPLAY_MAX ||
         g_shader_replay.shader_split_n > O2N_SHADER_REPLAY_MAX ||
-        g_shader_replay.unseen_cover_ps_n > O2N_SHADER_REPLAY_MAX) {
+        g_shader_replay.unseen_cover_ps_n > O2N_SHADER_REPLAY_MAX ||
+        g_shader_replay.shader_skip_n > O2N_SHADER_SKIP_MAX) {
         g_shader_replay = (O2nShaderReplay){0};
+    }
+    memset(g_shader_skip_table, 0, sizeof(g_shader_skip_table));
+    memset(g_shader_skip_xfb, 0, sizeof(g_shader_skip_xfb));
+    g_shader_skip_draws = 0;
+    for (uint32_t i = 0; i < g_shader_replay.shader_skip_n; i++) {
+        uint64_t key = g_shader_replay.shader_skip[i];
+        if (key) {
+            g_shader_skip_table[o2n_gpu_shader_skip_slot(g_shader_skip_table, key)] = key;
+        }
     }
     if (g_shader_replay.gpu_quad_clear && !g_shader_replay.quad_clear_n) {
         O2N_INFO("NVN: gpu_quad_clear needs a certified quad_clear_zero pixel/vertex pair");
@@ -13807,12 +13820,14 @@ static void shader_replay_log(void)
                  g_quad_clears, g_direct_presents, g_present_copies);
     }
     if (g_shader_replay.gpu_2pass_blur || g_shader_replay.shader_split_n ||
-        g_shader_replay.gpu_unseen) {
+        g_shader_replay.gpu_unseen || g_shader_replay.shader_skip_n) {
         O2N_INFO("NVN: shader replay: 2pass_intercepted=%lu 2pass_fallbacks=%lu "
-                 "fsplit_draws=%lu fsplit_subdraws=%lu fsplit_fallbacks=%lu unseen_draws_skipped=%lu",
+                 "fsplit_draws=%lu fsplit_subdraws=%lu fsplit_fallbacks=%lu unseen_draws_skipped=%lu "
+                 "shader_skip_draws=%lu",
                  (unsigned long)g_blur_intercepted, (unsigned long)g_blur_fallbacks,
                  (unsigned long)g_fsplit_draws, (unsigned long)g_fsplit_subdraws,
-                 (unsigned long)g_fsplit_fallbacks, (unsigned long)g_unseen_draws_skipped);
+                 (unsigned long)g_fsplit_fallbacks, (unsigned long)g_unseen_draws_skipped,
+                 (unsigned long)g_shader_skip_draws);
     }
 }
 
@@ -30295,6 +30310,7 @@ static bool unseen_skip_draw(NvnQueueHost *q, const void *pl)
            Require full RGBA output, no discard, no other stages or clip
            distances, and unchanged, already validated graphics bindings. */
         later.coverage = unseen_cover_pair(vs, fs) && fs->full_color_output &&
+                         !o2n_gpu_shader_skip(g_shader_skip_table, vs->key, fs->key) &&
                          !rs->gsh[DkStage_Geometry] && !rs->gsh[DkStage_TessCtrl] &&
                          !rs->gsh[DkStage_TessEval] && !replay_has_replacement(fs->key) &&
                          o2n_unseen_fullscreen_triangle(r->prim == DkPrimitive_Triangles, r->first,
@@ -30312,6 +30328,44 @@ static bool unseen_skip_draw(NvnQueueHost *q, const void *pl)
     q->draws--;
     ring->cut_draws--;
     return true;
+}
+
+static bool shader_skip_draw(NvnQueueHost *q, uint32_t rx, uint32_t op, const void *pl)
+{
+    const NvnReplayState *rs = &q->rs;
+    if (rs->pending_queries || rs->cond_mode || g_shader_skip_xfb[q->index] ||
+        (rx & (RX_FIRST | RX_DD | RX_FR)) || g_cap_on || g_black_capture || g_pass_on ||
+        g_mk.on || g_fb_run || g_hls_state == 1 || g_o2n_gfx.diag_ui_dst_alpha_bypass ||
+        o2n_fg_ui_now() || o2n_fg_ui_peek()) {
+        return false;
+    }
+    uint64_t vs = rs->gkey_vs, ps = rs->gkey_ps;
+    if (!rs->gready || rs->gready_gen != g_prog_gen) {
+        const NvnShader *v = stage_shader(rs, DkStage_Vertex);
+        const NvnShader *p = stage_shader(rs, DkStage_Fragment);
+        vs = v ? v->key : 0;
+        ps = p ? p->key : 0;
+    }
+    /* NvnShader.key is the original guest key, even when its module was swapped. */
+    if (!vs || !o2n_gpu_shader_skip(g_shader_skip_table, vs, ps)) {
+        return false;
+    }
+    /* Keep replay's existing diagnostics for missing argument buffers. */
+    switch (op) {
+    case OP_DRAW_IDX:
+        return ((const RecDrawIdx *)pl)->ib != 0;
+    case OP_DRAW_INDIRECT:
+    case OP_DRAW_IDX_INDIRECT: {
+        const RecDrawIndirect *r = pl;
+        return r->indirect && (op == OP_DRAW_INDIRECT || r->ib);
+    }
+    case OP_MULTI_DRAW_COUNT: {
+        const RecMultiDraw *r = pl;
+        return r->indirect && r->count && (r->type == ~0u || r->ib);
+    }
+    default:
+        return true;
+    }
 }
 
 static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t op,
@@ -30391,6 +30445,19 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     NvnReplayState *rs = &q->rs;
     QueueRing *ring = &g_rings[q->index];
     FaultRecord *trace = NULL;
+    if (g_shader_replay.shader_skip_n) {
+        if (!q->records) {
+            g_shader_skip_xfb[q->index] = false;
+        }
+        /* The backend records these unsupported commands. Protect draws
+           inside the guest feedback session, including while paused. */
+        if (op == OP_UNSUPPORTED) {
+            uint32_t kind = ((const RecWords *)pl)->words[0];
+            if (kind == U_XFB_BEGIN || kind == U_XFB_RESUME || kind == U_XFB_END) {
+                g_shader_skip_xfb[q->index] = kind != U_XFB_END;
+            }
+        }
+    }
     q->records++;
     bool service = (q->records & 31) == 0;
     const uint32_t rx = __atomic_load_n(&g_rx.bits, __ATOMIC_RELAXED);
@@ -30712,6 +30779,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             g_copy_op->src_view = r->src.view;
             g_copy_op->dst_view = r->dst.view;
         }
+    }
+    if (g_shader_replay.shader_skip_n && dd_is_draw(op) && shader_skip_draw(q, rx, op, pl)) {
+        g_shader_skip_draws++;
+        return;
     }
     switch (op) {
     case OP_RENDER_TARGETS: {
@@ -34736,7 +34807,7 @@ static uint32_t present_fg(NvnQueueHost *q, NvnWinHost *w, const NvnTexHost *t,
             fg_interval(w, n);
             presented = true;
             dkQueuePresentImage(o2n_fg_queue(), w->sc, img);
-            o2n_fg_sent((uint32_t)n, O2N_FGD_FIRST, 0u);
+            o2n_fg_sent((uint32_t)n, pair ? O2N_FGD_FIRST : O2N_FGD_OWN, 0u);
             shown_one();
             if (pair && ahead) {
                 /* Ahead: the later made frames in a list of their own,
@@ -34814,9 +34885,9 @@ static void present_fg_stage(NvnQueueHost *q, NvnWinHost *w, uint32_t s, uint32_
     fg_interval(w, (int32_t)hold);
     presented = true;
     dkQueuePresentImage(o2n_fg_queue(), w->sc, img);
-    /* At interval 2 a fractional plan can show only its native endpoint.
-       Its deadline is still this pair's first picture deadline. */
-    bool first_picture = first && (delay || (k == 2u && !(shown & 1u)));
+    /* shown contains only the later stages. A native endpoint stays native
+       even when a two-refresh hold covered its pair's interpolation slot. */
+    bool first_picture = first && delay;
     o2n_fg_sent(hold, first_picture ? O2N_FGD_FIRST : last ? O2N_FGD_OWN : O2N_FGD_MADE, s);
     shown_one();
     const uint32_t next = o2n_fgs_next(shown, s + 1u, n);
@@ -34905,8 +34976,11 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
         }
     }
     if (!stall_ms) {
+        o2n_fg_latch(tier);
         o2n_fg_plain(); /* the stall present shows the last picture again */
-        fg_clear_live_budget();
+        if (!o2n_fg_reserve_us(O2N_FGS_BUDGET_US)) {
+            fg_clear_live_budget();
+        }
     }
     /* nvnWindowSetPresentInterval takes effect at the next present. A
        present that ends k gated frames stays up for k refreshes, or the
@@ -41651,6 +41725,7 @@ static bool fg_native_read(const FgNativeSample *s, uint32_t *us)
 
 static void fg_native_present(uint32_t qslot, bool eligible)
 {
+    static uint64_t load_of, native_load;
     FgNativePoint now = {g_fp.frame, fp_cur()->marks, g_fg_native.missing};
     bool valid = g_fp.cpu && g_fp.q == qslot && !g_fb_run;
     uint32_t generation = o2n_fg_admission_generation();
@@ -41674,6 +41749,17 @@ static void fg_native_present(uint32_t qslot, bool eligible)
     }
     g_fg_native.queue = valid ? qslot : 0;
     g_fg_native.last = now;
+
+    /* Admission may republish the previous load before this present runs.
+       Use its charged value during recovery, retaining the native estimate
+       until sgt_note publishes a new sample. */
+    uint64_t of = __atomic_load_n(&g_sgt_of, __ATOMIC_RELAXED);
+    if (of != load_of) {
+        load_of = of;
+        native_load = g_sgt_native_ns;
+    }
+    g_sgt_native_ns = eligible && o2n_fg_bypass_recovery()
+                          ? __atomic_load_n(&g_sgt_ns, __ATOMIC_RELAXED) : native_load;
 }
 
 /* Frame generation's GPU time in the gap before a timed frame (fg_ticks),

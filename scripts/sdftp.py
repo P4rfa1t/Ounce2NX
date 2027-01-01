@@ -2071,8 +2071,9 @@ def read_patches(path):
 
 SWAP_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16}) ([0-9a-fA-F]{16})(?: .*)?")
 SHADER_SWAP_MAX = 2048  # O2N_SHADER_SWAP_MAX
-DEPTH_OFF_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16})(?: .*)?")
+SINGLE_SHADER_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16})(?: .*)?")
 SHADER_DEPTH_OFF_MAX = 64  # O2N_SHADER_DEPTH_OFF_MAX
+SHADER_SKIP_MAX = 64  # O2N_SHADER_SKIP_MAX
 
 
 OPTION_NOTE_MAX = 128  # O2N_OPTION_NOTE_MAX
@@ -2189,7 +2190,7 @@ def read_shader_depth_off(path, opts):
         if k.strip() != "shader_depth_off":
             continue
         v = " ".join(v.split(" #", 1)[0].split())
-        m = DEPTH_OFF_RE.fullmatch(v)
+        m = SINGLE_SHADER_RE.fullmatch(v)
         if not m:
             die("%s: shader_depth_off must be '[@<option>] <key> [note]' with a key of 16 "
                 "hex digits" % at)
@@ -2203,6 +2204,21 @@ def read_shader_depth_off(path, opts):
     if len(out) > SHADER_DEPTH_OFF_MAX:
         die("%s has %d shader_depth_off lines; the runtime takes at most %d" %
             (path, len(out), SHADER_DEPTH_OFF_MAX))
+    return out
+
+
+def read_shader_skips(path, opts):
+    names = {o.split()[0] for o in opts}
+    out = []
+    for at, value in read_key_lines(path, "shader_skip"):
+        m = SINGLE_SHADER_RE.fullmatch(value)
+        if not m or not int(m.group(2), 16):
+            die(f"{at}: shader_skip must be '[@<option>] <key> [note]' with a nonzero 16-digit hex key")
+        if m.group(1) and m.group(1) not in names:
+            die(f"{at}: shader_skip names undeclared option {m.group(1)}")
+        if len(out) >= SHADER_SKIP_MAX:
+            die(f"{at}: at most {SHADER_SKIP_MAX} shader_skip entries")
+        out.append(value)
     return out
 
 
@@ -2616,6 +2632,11 @@ def ini_text(profile, exefs=None, dump=True):
                  "# (include/o2n/config.h).\n")
         info += "".join("shader_swap = %s\n" % v for v in swaps)
         print("game.ini: %d shader_swap line(s)" % len(swaps))
+    shader_skip = read_shader_skips(profile, options)
+    if shader_skip:
+        info += "# Draws skipped while their profile option is on (include/o2n/config.h).\n"
+        info += "".join("shader_skip = %s\n" % v for v in shader_skip)
+        print("game.ini: %d shader_skip line(s)" % len(shader_skip))
     depth_off = read_shader_depth_off(profile, options)
     if depth_off:
         info += ("# Pixel shaders loaded without their depth output while their option is on\n"

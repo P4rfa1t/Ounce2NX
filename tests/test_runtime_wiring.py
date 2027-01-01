@@ -1,9 +1,11 @@
 """Guard against silent wiring drops during upstream merges."""
+import contextlib
 import io
 import os
 import pathlib
 import re
 import sys
+import tempfile
 import unittest
 import runpy
 from unittest.mock import patch
@@ -20,6 +22,56 @@ def read_repo(rel):
 
 
 class TestRuntimeWiring(unittest.TestCase):
+    def test_shader_skip_write_ini(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            folder = pathlib.Path(tmp)
+            (folder / "profile.ini").write_text("name = Test\nfolder = sample\ntitle_id = 1\n",
+                                               encoding="utf-8")
+            patches = folder / "patches"
+            patches.mkdir()
+            profile = patches / "43-blur.ini"
+            options = "option = blur:fast on Fast\noption = blur:off off Off\n"
+            profile.write_text(options + "shader_skip = @blur:off ABCDEF0123456789 velocity\n"
+                               "shader_skip = 0000000000000001 # optional comment\n", encoding="utf-8")
+            output = folder / "output" / "game.ini"
+            sdftp.cmd_write_ini(None, [str(folder), str(output)])
+            data = output.read_bytes()
+            self.assertLess(data.index(b"option = blur:off off Off\n"), data.index(b"shader_skip ="))
+            self.assertEqual([line for line in data.splitlines() if line.startswith(b"shader_skip =")],
+                             [b"shader_skip = @blur:off ABCDEF0123456789 velocity",
+                              b"shader_skip = 0000000000000001"])
+
+            for lines, message in (
+                ("shader_skip = @blur:unknown 0000000000000001\n", "undeclared option"),
+                ("shader_skip = 0000000000000000\n", "nonzero 16-digit hex key"),
+                ("shader_skip = 0000000000000001\n" * (sdftp.SHADER_SKIP_MAX + 1), "at most 64"),
+            ):
+                with self.subTest(message=message):
+                    profile.write_text(options + lines, encoding="utf-8")
+                    with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                        sdftp.cmd_write_ini(None, [str(folder), str(output)])
+                    self.assertIn(message, err.getvalue())
+                    self.assertEqual(output.read_bytes(), data)
+
+    def test_shader_skip_replay_wiring(self):
+        source = read_repo("src/runtime/nvn_dk.c")
+        self.assertIn("o2n_nvn_set_shader_replay(&cfg->shader_replay)", read_repo("src/runtime/boot.c"))
+        hook = source.split("static bool shader_skip_draw(", 1)[1].split("\n}", 1)[0]
+        for guard in ("rs->pending_queries", "rs->cond_mode", "g_shader_skip_xfb[q->index]",
+                      "RX_DD", "RX_FR", "g_black_capture", "o2n_fg_ui_now()", "o2n_fg_ui_peek()"):
+            self.assertIn(guard, hook)
+        self.assertIn("o2n_gpu_shader_skip(g_shader_skip_table, vs, ps)", hook)
+        self.assertIn("stage_shader(rs, DkStage_Vertex)", hook)
+        self.assertIn("stage_shader(rs, DkStage_Fragment)", hook)
+        replay = source.split("void replay_rec(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("kind == U_XFB_BEGIN || kind == U_XFB_RESUME || kind == U_XFB_END", replay)
+        before_draw = replay.index("dd_is_draw(op) && shader_skip_draw(q, rx, op, pl)")
+        for cmd in ("dkCmdBufDraw(", "dkCmdBufDrawIndexed(", "dkCmdBufDrawIndirect(",
+                    "dkCmdBufDrawIndexedIndirect(", "draw_count_gpu("):
+            self.assertLess(before_draw, replay.index(cmd))
+        self.assertIn("!o2n_gpu_shader_skip(g_shader_skip_table, vs->key, fs->key)", source)
+        self.assertIn("shader_skip_draws=%lu", source)
+
     def test_p3r_memory_hook_defaults(self):
         profile = read_repo("games/persona-3-reload/versions/262144/version.ini")
         for key in ("page_cache", "collect_calm"):

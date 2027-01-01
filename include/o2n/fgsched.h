@@ -59,6 +59,10 @@ uint32_t o2n_fgs_slots(uint32_t r0, uint32_t k, uint32_t step);
 #define O2N_FGS_45_START 1u
 uint32_t o2n_fgs_plan45(uint32_t *phase, uint32_t k, uint8_t holds[O2N_FGS_K_MAX]);
 
+/* Advance a modelled flip when the image for its successor became available
+   at an observed refresh. The successor can scan out from the next refresh. */
+uint64_t o2n_fgs_acquire_flip(uint64_t flip, uint32_t hold, uint64_t edge);
+
 /* The next hold in the 1, 1, 2 picture cycle, advancing picture phase. */
 uint8_t o2n_fgs_hold45(uint32_t *phase);
 
@@ -113,14 +117,19 @@ typedef enum {
 } O2nFgTier;
 
 #define O2N_FGS_BUDGET_US 33333u
-#define O2N_FGS_GUARD_US 2500u
-#define O2N_FGS_HEALTHY_FRAMES 24u
+#define O2N_FGS_GUARD_US 2000u
+#define O2N_FGS_HEALTHY_FRAMES 12u
+#define O2N_FGS_GRACE_PAIRS 2u
 
 typedef struct {
     O2nFgTier tier;
-    uint32_t generation, healthy;
+    uint32_t generation;
     uint32_t push_us, generate_us;
+    uint32_t gpu_us; /* native GPU time, 1/4 EWMA */
     uint32_t pair, miss_pair;
+    uint8_t healthy, healthy60;
+    uint8_t over_native, over_fg;
+    uint8_t grace, eligible_pairs;
 } O2nFgAdmission;
 
 /* Sample an actual game present once, in order. A lost or unreliable sample
@@ -129,5 +138,9 @@ void o2n_fgs_sample(O2nFgAdmission *a, O2nFgTier requested, bool automatic,
                     uint32_t generation, uint32_t gpu_us);
 void o2n_fgs_cost(O2nFgAdmission *a, uint32_t push_us, uint32_t generate_us);
 uint32_t o2n_fgs_cost_us(const O2nFgAdmission *a, O2nFgTier tier);
+void o2n_fgs_grace(O2nFgAdmission *a);
 uint32_t o2n_fgs_pair(O2nFgAdmission *a);
+/* Whether native completion or the measured FG work alone missed the due
+   refresh, with no charge for the wait between native completion and FG. */
+bool o2n_fgs_gpu_miss(uint64_t due, uint64_t sent, uint64_t game, uint64_t start, uint64_t done);
 void o2n_fgs_first_miss(O2nFgAdmission *a, uint32_t pair);

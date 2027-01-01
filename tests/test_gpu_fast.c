@@ -66,6 +66,22 @@ static void check_clear(void)
     assert(!o2n_gpu_quad_clear(&r, 1, 2, true, true, true, true, true));
 }
 
+static void check_shader_skip(void)
+{
+    uint64_t table[O2N_GPU_SHADER_SKIP_SLOTS] = {0};
+    for (unsigned i = 1; i <= O2N_SHADER_SKIP_MAX; i++) {
+        /* Collide at the final slot to exercise probing across the wrap. */
+        uint64_t key = i * O2N_GPU_SHADER_SKIP_SLOTS - 1u;
+        table[o2n_gpu_shader_skip_slot(table, key)] = key;
+    }
+    assert(o2n_gpu_shader_skip(table, O2N_GPU_SHADER_SKIP_SLOTS - 1u, 0));
+    assert(o2n_gpu_shader_skip(table, 1, O2N_SHADER_SKIP_MAX * O2N_GPU_SHADER_SKIP_SLOTS - 1u));
+    assert(!o2n_gpu_shader_skip(table, 0, 0));
+    assert(!o2n_gpu_shader_skip(table, (O2N_SHADER_SKIP_MAX + 1) * O2N_GPU_SHADER_SKIP_SLOTS - 1u, 0));
+    assert(o2n_gpu_shader_skip_slot(table, O2N_GPU_SHADER_SKIP_SLOTS - 1u) ==
+           O2N_GPU_SHADER_SKIP_SLOTS - 1u);
+}
+
 static void check_present(void)
 {
     assert(o2n_gpu_window_copy(NVN_FORMAT_RGBA8, NVN_TARGET_2D, 1, 1, 1, false));
@@ -87,6 +103,7 @@ int main(void)
 {
     check_ownership();
     check_clear();
+    check_shader_skip();
     check_present();
     puts("gpu_fast passed");
 }
