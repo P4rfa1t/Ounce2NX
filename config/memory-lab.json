@@ -1,0 +1,9 @@
+[
+  {"kind": "cache", "mib": 16, "every": 1, "hold": 45, "count": 60, "jitter": 4},
+  {"kind": "raw", "mib": 8, "every": 1, "hold": 40, "count": 60},
+  {"kind": "read", "mib": 128, "at": 34},
+  {"kind": "gpu", "mib": 384, "at": 35, "hold": 12},
+  {"kind": "cpu", "mib": 512, "at": 35, "hold": 5},
+  {"kind": "ipc", "mib": 3.5625, "at": 35, "hold": 0.5},
+  {"kind": "touch", "mib": 128, "at": 36, "every": 2, "count": 5}
+]
