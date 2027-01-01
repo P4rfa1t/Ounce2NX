@@ -54,7 +54,7 @@ static const char *modes[] = {"Full cycle / 2 min", "Endurance / 1 h",
 #ifdef O2N_LAB_GUEST
     "Dense / incompressible data / 5 min", "RomFS contention / 5 min", "Hot pages + writes / 5 min",
     "NVN rendering + pools / 10 min", "Zone A / B streaming / 10 min", "Audio DSP / 5 min",
-    "Reserve + recovery / 5 min", "Game mix / 15 min", "All systems / 2 h (4 x 30 min)",
+    "Reserve + recovery / 5 min", "Game mix / 15 min",
 #endif
 };
 _Static_assert(sizeof(modes) / sizeof(*modes) == LAB_MODE_COUNT, "mode table");
@@ -68,11 +68,7 @@ static FILE *disk;
 static char scratch[160];
 #else
 static Handle limits;
-static unsigned density, hot_checks, dirty_writes, pressure_misses, workload;
-static struct {
-    unsigned leg, draws, checks, revisits, workers, ipc, edges, samples;
-    uint64_t low, gap, begin, audio, reads[3];
-} soak;
+static unsigned density, hot_checks, dirty_writes, pressure_misses;
 static bool warnings;
 static Thread background;
 static atomic_bool stop_worker, corrupt;
@@ -156,9 +152,6 @@ static uint64_t available(void)
     total = t;
     used = u;
     if (total - used < lowest) lowest = total - used;
-#ifdef O2N_LAB_GUEST
-    if (soak.leg && total - used < soak.low) soak.low = total - used;
-#endif
     return t - u;
 }
 
@@ -254,53 +247,6 @@ static void checkpoint(void)
     }
 }
 
-#ifdef O2N_LAB_GUEST
-/* A leg is an observation window, not a reset. Track progress separately
- * for each lane so an idle subsystem cannot hide behind a busy one. */
-static void soak_report(uint64_t now, unsigned draws, bool partial)
-{
-    if (!soak.leg) return;
-    unsigned inactive = 0;
-    uint64_t bytes = o2n_lab_audio_bytes() - soak.audio;
-    if (!bytes) inactive |= 1u;
-    record("leg_audio", soak.leg, bytes, 0);
-    for (unsigned i = 0; i < 3; i++) {
-        bytes = o2n_lab_io_bytes(i) - soak.reads[i];
-        if (!bytes) inactive |= 2u << i;
-        record("leg_read", i, bytes, 0);
-    }
-    if (draws == soak.draws) inactive |= 16u;
-    if (atomic_load(&passes) == soak.workers) inactive |= 32u;
-    if (hot_checks == soak.revisits) inactive |= 64u;
-    if (probes == soak.checks) inactive |= 128u;
-    if (!soak.ipc) inactive |= 256u;
-    if (soak.samples < 90) inactive |= 512u;
-    if (workload == LAB_EDGE && pressure_misses == soak.edges) inactive |= 1024u;
-    record("leg_gpu", draws - soak.draws, now - soak.begin, 0);
-    record("leg_gap_us", soak.samples, soak.gap, 0);
-    o2n_lab_metric(partial ? "leg_partial" : "leg_end", soak.leg, soak.low, partial ? 0 : inactive);
-}
-
-static void soak_begin(unsigned leg, uint64_t now, unsigned draws)
-{
-    if (leg > soak.leg + 1) o2n_lab_metric("legs_missed", leg - soak.leg - 1, 0, 1);
-    soak.leg = leg;
-    soak.begin = now;
-    soak.low = available();
-    soak.samples = soak.ipc = 0;
-    soak.gap = 0;
-    soak.draws = draws;
-    soak.checks = probes;
-    soak.workers = atomic_load(&passes);
-    soak.revisits = hot_checks;
-    soak.edges = pressure_misses;
-    soak.audio = o2n_lab_audio_bytes();
-    for (unsigned i = 0; i < 3; i++) soak.reads[i] = o2n_lab_io_bytes(i);
-    record("leg_begin", leg, workload, 0);
-    checkpoint();
-}
-#endif
-
 static void timed(uint64_t before)
 {
     last_op = us() - before;
@@ -364,7 +310,7 @@ static bool acquire(unsigned i, bool gpu)
 #ifdef O2N_LAB_GUEST
     /* Make a fraction of blocks hard to compress. The other blocks keep
      * sparse markers, so the same run encounters both classes of data. */
-    blocks[i].density = workload >= LAB_RAW ? density : (i % 5 == 0 ? 100 : 0);
+    blocks[i].density = mode >= LAB_RAW ? density : (i % 5 == 0 ? 100 : 0);
     blocks[i].dirty = 0;
 #endif
     before = us();
@@ -465,7 +411,7 @@ static void revisit(unsigned sec)
 {
     static unsigned next;
     unsigned zone = (sec / 15) & 1;
-    unsigned span = workload == LAB_HOT ? 16u << ((sec / 10) % 5) : 256;
+    unsigned span = mode == LAB_HOT ? 16u << ((sec / 10) % 5) : 256;
     uint64_t begin = us();
     for (unsigned n = 0; n < 64; n++) {
         unsigned i = zone * 256 + (next++ * 73 % span);
@@ -515,7 +461,7 @@ static void load_step(O2nLabLoad load, bool new_second)
     }
     unsigned batch = 24;
 #ifdef O2N_LAB_GUEST
-    if (workload >= LAB_RAW) batch = 3;
+    if (mode >= LAB_RAW) batch = 3;
 #endif
     for (unsigned j = 0; j < batch && !failed && !log_error; j++) {
         uint64_t left = available();
@@ -550,21 +496,11 @@ static void display(unsigned sec, bool done)
     printf("%s\n\n", path);
 #ifdef O2N_LAB_GUEST
     printf("Payload %u%%   Revisited %u   Writes %u\n", density, hot_checks, dirty_writes);
-    if (mode == LAB_SOAK && soak.leg) {
-        const char *label = modes[workload], *end = strrchr(label, '/');
-        printf("Round %u/%u  Leg %u/%u  %.*s\n", (soak.leg - 1) / LAB_ROUND_LEGS + 1,
-               LAB_ROUNDS, (soak.leg - 1) % LAB_ROUND_LEGS + 1, LAB_ROUND_LEGS,
-               end ? (int)(end - label) : (int)strlen(label), label);
-    }
     if (warnings) printf("Coverage warning - check trace events\n");
-#endif
-    bool caution = refusals || !nv_ready;
-#ifdef O2N_LAB_GUEST
-    caution |= warnings;
 #endif
     if (done) printf("%s\n\n[+] Exit\n", log_error ? "SD log failed or too little space" :
                      failed ? "FAILED - inspect trace" : aborted ? "Stopped" :
-                     caution ? "Finished with warnings" : "Completed");
+                     refusals || !nv_ready ? "Finished with warnings" : "Completed");
     else printf("[B] Stop and save     [+] Stop and exit\n");
     consoleUpdate(NULL);
 }
@@ -659,11 +595,10 @@ int main(void)
 #endif
 #ifdef O2N_LAB_GUEST
     unsigned ipc_cycle = UINT32_MAX;
-    bool mixed = mode == LAB_GAME || mode == LAB_SOAK;
-    bool io = started && (mode == LAB_IO || mixed || mode == LAB_MAPS);
-    bool audio = started && (mode == LAB_SOUND || mixed);
-    bool gpu = started && (mode == LAB_RENDER || mixed || mode == LAB_IO);
-    bool hot = mode == LAB_HOT || mode == LAB_MAPS || mixed;
+    bool io = started && (mode == LAB_IO || mode == LAB_GAME || mode == LAB_MAPS);
+    bool audio = started && (mode == LAB_SOUND || mode == LAB_GAME);
+    bool gpu = started && (mode == LAB_RENDER || mode == LAB_GAME || mode == LAB_IO);
+    bool hot = mode == LAB_HOT || mode == LAB_MAPS || mode == LAB_GAME;
     if (io && !o2n_lab_io_start()) failed = true;
     if (!failed && audio && !o2n_lab_audio_start()) failed = true;
     if (!failed && gpu && !o2n_lab_gpu_start()) failed = true;
@@ -672,13 +607,10 @@ int main(void)
     uint64_t next_gpu = 0, previous_gpu = 0;
     unsigned gpu_steps = 0;
 #endif
-    unsigned last_sec = UINT32_MAX, last_space_check = UINT32_MAX;
+    unsigned last_sec = UINT32_MAX;
     uint64_t next_tick = 0, previous = available();
     bool awake = !log_error && !failed && R_SUCCEEDED(appletSetAutoSleepDisabled(true));
     record("sleep_guard", 0, 0, !awake);
-#ifdef O2N_LAB_GUEST
-    if (!awake && mode == LAB_SOAK) warnings = true;
-#endif
     while (!failed && !log_error) {
         if (!appletMainLoop()) {
             aborted = exit_now = true;
@@ -693,41 +625,20 @@ int main(void)
         }
         uint64_t now = us();
         if (last_frame && now - last_frame > max_gap) max_gap = now - last_frame;
-#ifdef O2N_LAB_GUEST
-        if (soak.leg && now - last_frame > soak.gap) soak.gap = now - last_frame;
-#endif
         last_frame = now;
         unsigned sec = now / 1000000;
         if (sec >= o2n_lab_seconds(mode)) break;
-#ifdef O2N_LAB_GUEST
-        unsigned leg = sec / LAB_LEG_SECONDS + 1;
-        bool transition = mode == LAB_SOAK && leg != soak.leg;
-        if (transition) soak_report(now, gpu_steps, false);
-        workload = o2n_lab_workload(mode, sec);
-        unsigned local = mode == LAB_SOAK ? sec % LAB_LEG_SECONDS : sec;
-        O2nLabLoad load = o2n_lab_load(local, workload, SEED);
-        if (transition) {
-            phase = load.name;
-            soak_begin(leg, now, gpu_steps);
-        }
-#else
-        bool transition = false;
         O2nLabLoad load = o2n_lab_load(sec, mode, SEED);
-#endif
-        if (transition || phase != load.name) {
+        if (phase != load.name) {
             phase = load.name;
             record("stage", ++stage, load.left_mib * LAB_MIB, 0);
             checkpoint();
         }
-        if (sec / 10 != last_space_check) {
-            last_space_check = sec / 10;
-            if (!room_on_sd()) log_error = true;
-        }
+        if (sec != last_sec && sec % 10 == 0 && !room_on_sd()) log_error = true;
         if (log_error) break;
 #ifdef O2N_LAB_GUEST
         if (sec != last_sec) {
-            density = o2n_lab_density(local, workload);
-            if (mode == LAB_SOAK) soak.samples++;
+            density = o2n_lab_density(sec, mode);
             record("payload_percent", density, 0, 0);
             if (io && !o2n_lab_io_step(sec)) failed = true;
             if (audio && !o2n_lab_audio_step(sec)) failed = true;
@@ -749,7 +660,7 @@ int main(void)
 #endif
         load_step(load, sec != last_sec);
 #ifdef O2N_LAB_GUEST
-        if (hot && !failed && load.left_mib) revisit(local);
+        if (hot && !failed && load.left_mib) revisit(sec);
         if (sec != last_sec && load.left_mib == 16 && available() < 24 * LAB_MIB) pressure_misses++;
 #endif
         if (load.left_mib == 16) retry_trial(sec);
@@ -757,7 +668,6 @@ int main(void)
         if (!failed && !log_error && ipc_cycle != sec / 60 && available() >= 40 * LAB_MIB) {
             ipc_cycle = sec / 60;
             ipc_trial(ipc_cycle);
-            if (mode == LAB_SOAK && !failed) soak.ipc++;
         }
         if (atomic_load(&corrupt) || !o2n_lab_video_ready()) {
             failed = true;
@@ -800,14 +710,6 @@ int main(void)
         } else svcSleepThread(1000000);
         last_sec = sec;
     }
-#ifdef O2N_LAB_GUEST
-    if (mode == LAB_SOAK) {
-        bool partial = failed || aborted || log_error;
-        soak_report(us(), gpu_steps, partial);
-        if (!partial && soak.leg < LAB_ROUNDS * LAB_ROUND_LEGS)
-            o2n_lab_metric("legs_missed", LAB_ROUNDS * LAB_ROUND_LEGS - soak.leg, 0, 1);
-    }
-#endif
     phase = "Cleanup";
     if (awake) appletSetAutoSleepDisabled(false);
     record("cleanup", 0, 0, 0);
@@ -817,7 +719,7 @@ int main(void)
     if (audio) o2n_lab_audio_stop();
     if (gpu) o2n_lab_gpu_stop();
     if (!aborted && ((gpu && !gpu_steps) || (hot && !hot_checks))) failed = true;
-    if ((mode == LAB_EDGE || mode == LAB_SOAK) && !aborted && !pressure_misses) o2n_lab_metric("edge_not_seen", 0, lowest, 1);
+    if (mode == LAB_EDGE && !pressure_misses) o2n_lab_metric("edge_not_seen", 0, lowest, 1);
     uint64_t refresh = us();
 #endif
     for (unsigned i = 0; i < MAX_BLOCKS; i++) if (blocks[i].live) {

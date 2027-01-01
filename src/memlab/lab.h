@@ -9,37 +9,18 @@
 #define LAB_VERSION "1.0.0"
 #ifdef O2N_LAB_GUEST
 #undef LAB_VERSION
-#define LAB_VERSION "3.1.0"
+#define LAB_VERSION "3.0.1"
 #endif
 
 enum { LAB_FULL, LAB_LONG, LAB_BURST, LAB_PILEUP, LAB_FRAGMENT,
 #ifdef O2N_LAB_GUEST
-       LAB_RAW, LAB_IO, LAB_HOT, LAB_RENDER, LAB_MAPS, LAB_SOUND, LAB_EDGE, LAB_GAME, LAB_SOAK,
+       LAB_RAW, LAB_IO, LAB_HOT, LAB_RENDER, LAB_MAPS, LAB_SOUND, LAB_EDGE, LAB_GAME,
 #endif
        LAB_MODE_COUNT };
-
-#ifdef O2N_LAB_GUEST
-/* Keep the readers, renderer, DSP and heap worker alive across all 60 legs.
-   Change the pressure pattern without starting a fresh process or heap. */
-#define LAB_LEG_SECONDS 120u
-#define LAB_ROUND_LEGS 15u
-#define LAB_ROUNDS 4u
-static inline unsigned o2n_lab_workload(unsigned mode, unsigned sec)
-{
-    static const uint8_t plan[] = {
-        LAB_FULL, LAB_BURST, LAB_PILEUP, LAB_FRAGMENT, LAB_RAW, LAB_IO,
-        LAB_HOT, LAB_RENDER, LAB_MAPS, LAB_SOUND, LAB_EDGE, LAB_LONG,
-        LAB_GAME, LAB_GAME, LAB_GAME,
-    };
-    _Static_assert(sizeof(plan) == LAB_ROUND_LEGS, "soak schedule");
-    return mode == LAB_SOAK ? plan[sec / LAB_LEG_SECONDS % LAB_ROUND_LEGS] : mode;
-}
-#endif
 
 static inline unsigned o2n_lab_seconds(unsigned mode)
 {
 #ifdef O2N_LAB_GUEST
-    if (mode == LAB_SOAK) return LAB_ROUNDS * LAB_ROUND_LEGS * LAB_LEG_SECONDS;
     if (mode == LAB_GAME) return 900;
     if (mode >= LAB_RAW && mode != LAB_RENDER && mode != LAB_MAPS) return 300;
 #endif

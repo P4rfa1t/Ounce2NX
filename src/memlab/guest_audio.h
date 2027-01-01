@@ -1,9 +1,6 @@
 #pragma once
 
 #include <stdbool.h>
-#include <stdint.h>
-
-uint64_t o2n_lab_audio_bytes(void);
 
 /* Call all three functions on the main thread. sec is elapsed test time.
  * Each 30-second interval selects 250, 192, 160, then 128 MiB, repeating.

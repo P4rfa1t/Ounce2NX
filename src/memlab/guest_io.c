@@ -78,11 +78,6 @@ bool o2n_lab_io_start(void)
     return true;
 }
 
-uint64_t o2n_lab_io_bytes(unsigned lane)
-{
-    return lane < 3 ? atomic_load(&readers[lane].bytes) : 0;
-}
-
 bool o2n_lab_io_step(unsigned sec)
 {
     atomic_store(&second, sec);

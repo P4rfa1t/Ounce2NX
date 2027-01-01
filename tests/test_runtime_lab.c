@@ -5,29 +5,13 @@
 
 int main(void)
 {
-    const unsigned times[] = {120, 3600, 600, 600, 600, 300, 300, 300, 600, 600, 300, 300, 900, 7200};
-    for (unsigned round = 0; round < 4; round++) {
-        unsigned seconds[LAB_SOAK] = {0};
-        for (unsigned t = 0; t < 1800; t++) {
-            unsigned sec = round * 1800 + t;
-            unsigned work = o2n_lab_workload(LAB_SOAK, sec);
-            assert(work < LAB_SOAK);
-            assert(work == o2n_lab_workload(LAB_SOAK, t - t % 120));
-            seconds[work]++;
-            assert(o2n_lab_workload(work, sec) == work);
-        }
-        for (unsigned i = 0; i < LAB_SOAK; i++) assert(seconds[i] == (i == LAB_GAME ? 360u : 120u));
-    }
+    const unsigned times[] = {120, 3600, 600, 600, 600, 300, 300, 300, 600, 600, 300, 300, 900};
     _Static_assert(sizeof(times) / sizeof(*times) == LAB_MODE_COUNT, "menu");
     for (unsigned mode = 0; mode < LAB_MODE_COUNT; mode++) {
         assert(o2n_lab_seconds(mode) == times[mode]);
         unsigned zone_a = 0, zone_b = 0, overlap = 0, edge = 0, recovery = 0;
         for (unsigned sec = 0; sec < times[mode]; sec++) {
-            unsigned workload = o2n_lab_workload(mode, sec);
-            unsigned local = mode == LAB_SOAK ? sec % LAB_LEG_SECONDS : sec;
-            O2nLabLoad s = o2n_lab_load(local, workload, 12345);
-            if (workload == LAB_RAW) assert(o2n_lab_density(local, workload) == 100);
-            if (workload == LAB_HOT) assert(o2n_lab_density(local, workload) == 35);
+            O2nLabLoad s = o2n_lab_load(sec, mode, 12345);
             assert(s.name && !strchr(s.name, ','));
             assert(!s.left_mib || (s.left_mib >= 16 && s.left_mib <= 1100));
             assert(o2n_lab_density(sec, mode) <= 100);
@@ -38,8 +22,7 @@ int main(void)
             edge += s.left_mib == 16;
             recovery += s.left_mib == 768;
         }
-        if (mode == LAB_GAME || mode == LAB_MAPS || mode == LAB_SOAK) assert(zone_a && zone_b && overlap);
-        if (mode == LAB_SOAK) assert(edge && recovery);
+        if (mode == LAB_GAME || mode == LAB_MAPS) assert(zone_a && zone_b && overlap);
         if (mode == LAB_EDGE) assert(edge == 180 && recovery == 120);
     }
     for (unsigned percent = 0; percent <= 100; percent++) {
