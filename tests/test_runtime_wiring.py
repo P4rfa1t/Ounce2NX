@@ -1,4 +1,5 @@
 """Guard against silent wiring drops during upstream merges."""
+import io
 import os
 import pathlib
 import re
@@ -19,6 +20,27 @@ def read_repo(rel):
 
 
 class TestRuntimeWiring(unittest.TestCase):
+    def test_p3r_memory_hook_defaults(self):
+        profile = read_repo("games/persona-3-reload/versions/262144/version.ini")
+        for key in ("page_cache", "collect_calm"):
+            self.assertEqual(re.findall(rf"(?m)^{key} *= *(.*)$", profile), ["off"])
+        boot = read_repo("src/runtime/boot.c")
+        self.assertNotIn("o2n_page_cache", boot)
+        self.assertNotIn("g_o2n_calm.page_body", boot)
+        self.assertIn("(uintptr_t)o2n_collect_try", boot)
+
+    def test_mixed_pool_address_recovery(self):
+        source = read_repo("src/runtime/nvn_dk.c")
+        mixed = source.split("static uint32_t mixed_pool_address(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("rc = mixed_pool_address(c, h, &failure);", source)
+        self.assertIn("failure->need = o2n_nvn_uncommitted(addr, size)", mixed)
+        self.assertIn("failure->available = pool_address_free()", mixed)
+        self.assertIn("pool_address_physical(h)", mixed)
+        self.assertLess(mixed.index("pool_retry_backing(h, failure, wait)"), mixed.index("range_get("))
+        self.assertIn("range_reclaim_until(addr, size, true, true, deadline)", mixed)
+        self.assertIn("h->serial != serial", mixed)
+        self.assertIn("range_covers(e, 0, h->size, 1) && !e->disp_only", mixed)
+
     def test_surface_options_and_counters(self):
         self.assertEqual(sdftp.SHADER_SWAP_MAX, 2048)
         choices = dict(sdftp.CHOICE_KEYS)["gpu_own_compression"]
@@ -75,6 +97,20 @@ class TestRuntimeWiring(unittest.TestCase):
         zram = read_repo("src/runtime/zram.c")
         self.assertEqual(zram.count("o2n_lzram_chunk_eligible(g_heap_requested, "
                                     "g_pools_requested && o2n_heap_alias_on()"), 2)
+
+    def test_raw_spill_rate(self):
+        boot = read_repo("src/runtime/boot.c")
+        self.assertIn("o2n_config_raw_rate(cfg, gi, &raw_adaptive)", boot)
+        self.assertIn("raw_spill_rate must be auto, 1, 2, 4 or 8", boot)
+        runtime = read_repo("src/runtime/reclaim.c")
+        self.assertIn(".sync_readers = &g_o2n_cardq.sync_readers", runtime)
+        for key in ("raw_rate_mode", "raw_target_kib_s", "raw_admitted_kib_s", "raw_actual_kib_s",
+                    "raw_kib_s", "raw_pending_limit", "raw_pending_peak", "raw_block_romfs",
+                    "raw_block_read", "raw_block_write", "raw_block_pairs"):
+            self.assertIn(key + "=", runtime)
+        self.assertIn("raw_tier_windows=%lu/%lu/%lu/%lu", runtime)
+        self.assertNotIn("window_quota / 8", read_repo("include/o2n/zram.h"))
+        self.assertNotIn("o2n_raw_pending_limit(o2n_raw_quota", read_repo("src/common/zram_pool.c"))
 
     def test_zram_boot_starts_card_before_probing(self):
         reclaim = read_repo("src/runtime/reclaim.c")
@@ -135,6 +171,23 @@ class TestRuntimeWiring(unittest.TestCase):
         for data in outputs.values():
             self.assertNotIn(b"Handheld clocks from local.ini", data)
 
+    def test_live_settings(self):
+        profile = os.path.join(REPO, "games", "pokopia")
+        with sdftp.o2n_profile.public_profiles():
+            base = sdftp.profile_lines(profile)
+            for key in ("live_model", "live_fg_budget"):
+                self.assertIn(key, sdftp.SETTINGS_KEYS)
+                for value in ("on", "off", "auto"):
+                    line = f"{key} = {value}"
+                    with self.subTest(line=line), patch.object(
+                            sdftp, "profile_lines", return_value=base + [("test", line)]):
+                        if value == "auto":
+                            with self.assertRaises(SystemExit):
+                                sdftp.ini_text(profile, dump=False)
+                        else:
+                            ini = sdftp.ini_text(profile, dump=False)[1].decode()
+                            self.assertEqual(ini.count(line + "\n"), 1)
+
     def test_replay_settings(self):
         profile = os.path.join(REPO, "games", "persona-3-reload")
         a, b, c, d = [f"{i:016x}" for i in range(10, 14)]
@@ -175,30 +228,25 @@ class TestRuntimeWiring(unittest.TestCase):
             for prof in sorted(games_dir.glob("*/profile.ini")):
                 _, data = sdftp.ini_text(str(prof.parent), dump=False)
                 outputs[prof.parent.name] = data.decode("utf-8")
-        card_768 = ("splatoon-raiders", "the-adventures-of-elliot-the-millennium-tales")
+        elliot = "the-adventures-of-elliot-the-millennium-tales"
         for folder, ini in outputs.items():
             with self.subTest(folder=folder):
-                if folder == "the-adventures-of-elliot-the-millennium-tales":
-                    self.assertIn("zram_applet_mib = 96\n", ini)
-                else:
-                    self.assertNotIn("zram_applet_mib", ini)
-                for key in ("zram_parallel", "zalias_probe", "hide_dlc_settings"):
+                for key in ("menu_memory", "zram_applet_mib", "zram_parallel", "zalias_probe",
+                            "hide_dlc_settings"):
                     self.assertNotIn(key + " =", ini)
                 for line in ini.splitlines():
                     if line.startswith("memory_pack_card_mib = "):
-                        expected = "768" if folder in card_768 else "512"
+                        expected = "768" if folder == elliot else "512"
                         self.assertIn(line.split(" = ")[1], ("0", expected))
         for folder in ("orbitals", "fire-emblem-fortune-s-weave", "persona-3-reload", "pragmata"):
             self.assertIn("memory_pack_card_mib = 512\n", outputs[folder])
-        for folder in card_768:
-            self.assertIn("memory_pack_card_mib = 768\n", outputs[folder])
+        self.assertIn("memory_pack_card_mib = 768\n", outputs[elliot])
+        self.assertIn("gpu_queue_scratch_kib = 32\n", outputs[elliot])
         for folder in ("pokopia", "bananza"):
             self.assertIn("lazy_alias = on\n", outputs[folder])
         self.assertIn("zram_pools = on\n", outputs["bananza"])
-        for folder in ("fire-emblem-fortune-s-weave", "persona-3-reload",
-                       "the-adventures-of-elliot-the-millennium-tales"):
+        for folder in ("fire-emblem-fortune-s-weave", "persona-3-reload", elliot):
             self.assertNotIn("lazy_alias = on\n", outputs[folder])
-        self.assertIn("gpu_event_release = ordered\n", outputs["splatoon-raiders"])
         self.assertIn("gpu_mapped_buffers = on\n", outputs["pragmata"])
         fe = outputs["fire-emblem-fortune-s-weave"]
         p3r = outputs["persona-3-reload"]
@@ -219,51 +267,14 @@ class TestRuntimeWiring(unittest.TestCase):
         self.assertEqual(p3r.count("tiled_data = use\n"), 1)
         self.assertIn("dynamic_floor = 960x540\n", p3r)
 
-    def test_raw_spill_rate(self):
-        boot = read_repo("src/runtime/boot.c")
-        self.assertIn("o2n_config_raw_rate(cfg, gi, &raw_adaptive)", boot)
-        self.assertIn("raw_spill_rate must be auto, 1, 2, 4 or 8", boot)
-        runtime = read_repo("src/runtime/reclaim.c")
-        self.assertIn(".sync_readers = &g_o2n_cardq.sync_readers", runtime)
-        for key in ("raw_rate_mode", "raw_target_kib_s", "raw_admitted_kib_s", "raw_actual_kib_s",
-                    "raw_kib_s", "raw_pending_limit", "raw_pending_peak", "raw_block_romfs",
-                    "raw_block_read", "raw_block_write", "raw_block_pairs"):
-            self.assertIn(key + "=", runtime)
-        self.assertIn("raw_tier_windows=%lu/%lu/%lu/%lu", runtime)
-        self.assertNotIn("window_quota / 8", read_repo("include/o2n/zram.h"))
-        self.assertNotIn("o2n_raw_pending_limit(o2n_raw_quota", read_repo("src/common/zram_pool.c"))
-
-
-    def test_mixed_pool_address_recovery(self):
-        source = read_repo("src/runtime/nvn_dk.c")
-        mixed = source.split("static uint32_t mixed_pool_address(", 1)[1].split("\n}", 1)[0]
-        self.assertIn("rc = mixed_pool_address(c, h, &failure);", source)
-        self.assertIn("failure->need = o2n_nvn_uncommitted(addr, size)", mixed)
-        self.assertIn("failure->available = pool_address_free()", mixed)
-        self.assertIn("pool_address_physical(h)", mixed)
-        self.assertLess(mixed.index("pool_retry_backing(h, failure, wait)"), mixed.index("range_get("))
-        self.assertIn("range_reclaim_until(addr, size, true, true, deadline)", mixed)
-        self.assertIn("h->serial != serial", mixed)
-        self.assertIn("range_covers(e, 0, h->size, 1) && !e->disp_only", mixed)
-
-
-    def test_live_settings(self):
-        profile = os.path.join(REPO, "games", "pokopia")
-        with sdftp.o2n_profile.public_profiles():
-            base = sdftp.profile_lines(profile)
-            for key in ("live_model", "live_fg_budget"):
-                self.assertIn(key, sdftp.SETTINGS_KEYS)
-                for value in ("on", "off", "auto"):
-                    line = f"{key} = {value}"
-                    with self.subTest(line=line), patch.object(
-                            sdftp, "profile_lines", return_value=base + [("test", line)]):
-                        if value == "auto":
-                            with self.assertRaises(SystemExit):
-                                sdftp.ini_text(profile, dump=False)
-                        else:
-                            ini = sdftp.ini_text(profile, dump=False)[1].decode()
-                            self.assertEqual(ini.count(line + "\n"), 1)
-
+    def test_removed_memory_settings_rejected(self):
+        for key, value in (("menu_memory", "0 4096"), ("zram_applet_mib", "96")):
+            lines = [("test line 1", f"{key} = {value}")]
+            with self.subTest(key=key), patch.object(sdftp, "profile_lines", return_value=lines), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit):
+                    sdftp.read_profile("test")
+                self.assertIn(f"test line 1: unknown memory setting {key}", err.getvalue())
 
     def test_pause_rollback(self):
         reclaim = read_repo("src/runtime/reclaim.c")

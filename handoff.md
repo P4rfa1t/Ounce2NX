@@ -1,12 +1,555 @@
 # Ounce2NX development handoff
 
+## 2027-01-01 · Persona 3 Reload Issue #36 clean rebuild
+
+- All 16 remaining swaps accept the public translator's native load layout
+  and the legacy SSBO layout in LF or CRLF. Both layouts reproduce the
+  existing destination digests byte-for-byte.
+- A clean run rebuilt 1,895 swaps with 1,635 distinct destinations and 557
+  original-key shaders. It reported zero mismatches and zero cache fallbacks.
+
+## 2027-01-01 · Runtime Wave 9
+
+- At a 30 Hz native cadence, FG checks completed game-submit timestamps
+  before signaling the ready fence. A sample over budget or two GPU-caused
+  first-picture misses in four pairs sends the frame through the ordinary
+  present path, with the live FG reserve cleared. The pending present
+  carries the admission decision through display. The next admitted frame
+  starts a new history with the same network and retained cost estimates.
+- At interval 2, auto uses 60 Hz, 45 Hz or native presentation. Promotion
+  takes 24 consecutive measured frames with 2.5 ms of headroom, including
+  the next tier's cost. The fixed auto cadence shows a native endpoint for
+  each input and a generated picture every other input at 45 Hz. Every
+  push updates luma and alpha history. The first generate for that pair
+  evaluates beta, saving five dispatches on the skipped input.
+- A swap write or flush taking at least 12 ms and bursts of blocking card
+  reads activate a 250 ms backoff. The writer caps subsequent pieces at
+  32 KiB and new batches at eight records under pressure.
+- A slow `nvnQueueFinish` logs the guest call site, thread, queue, submits
+  since present and duration once per site. The memory summary logs
+  protected spans in KiB by pool flags `0xe2`, `0xa1`, `0x21` and other.
+- The clean Docker runtime build used `uam-kind=o2n` and reported zero
+  compiler warnings or errors. The ELF and NSO agree on GNU Build ID
+  `7e8babaf5222432759601b346d5a0fd3d321084c`. The runtime link map
+  passed the license check for all 11 libraries. Switch hardware
+  verification is pending.
+- `build/o2n-game.nso` is 3,171,276 B, SHA-256
+  `dd628ce8701a4b26012065425d76446749a78d53dc59b6829811db021fbedd4a`.
+  `build/games/Persona 3 Reload.nsp` is 3,333,336 B, SHA-256
+  `5e11dd32ea7179f942f887debcf54407be3913f2d7cbd6ab0abc571785a6e732`.
+  The publication record matches both files.
+- The four affected host C11 suites passed with GCC and warnings as
+  errors. A host command trace compared eager and deferred guide
+  dispatches and bindings across both networks, including skipped inputs,
+  resets and subsequent generates. Windows Python discovery ran 566
+  tests with 560 passes, six skips and zero failures or errors. The i18n,
+  diff and byte checks passed. The public-content scan passed for 1,928
+  present files. `make check-public` stopped at a pre-existing tracked
+  deletion.
+- The Persona 3 Reload Wave 9 shader sweep covered 5,608 previously
+  untouched high-GPR shaders. It produced 259 new zero-spill PS wins and
+  zero VS or CS wins. `maxregs.txt` grew from 4,821 to 5,080 unique caps.
+  The raw `shaders.fix.pack` contains all 259 wins and 6,421 total entries.
+  Its SHA-256 is
+  `3c9c5fdd8d5815b4c37fa31107403a2e1d065a07af87bc5676690f991f4c7946`.
+
+## 2027-01-01 · Runtime Wave 8 memory pressure audit
+
+- Card reads, physical-owner and pause contention, changing thread lists,
+  and busy ZRAM records keep distinct retry results. The fault, SVC, GPU and
+  pool paths retain bounded retries. Actual map failures and measured reserve
+  shortfalls still request reclaim.
+- Failed or invalid free-memory samples no longer trigger pressure in physical
+  map admission, NVN backing, cold-pool tails, ZRAM slab admission or AVC
+  reclaim. NVN recalculates its shortfall after the cache flush and first-map
+  hold. Speculative pool mappings and video warm buffers use pressure flags
+  that exclude card and lock waits.
+- Audio IPC preserves the backing result. Invalid local IPC buffers and
+  vibration staging capacity have their own results. The exception entry
+  passes the current fault's result to the crash report for OOM classification.
+- P3R starts SD spill below 224 MiB and urgent reclaim below 192 MiB.
+- Windows Python discovery had 553 passes and 13 skips with workspace temp
+  handling and a fresh ZBIC decoder. The commit-range, deferred physical
+  backing, audio IPC, ZRAM pool and ZRAM card C11 tests passed with UCRT64
+  GCC. The full C11 retry in WSL was blocked by missing FFmpeg development
+  packages. The i18n, diff and byte checks passed. The public-content scan
+  passed for present files. `make check-public` stopped on an existing
+  tracked deletion.
+- The clean Docker runtime build passed with `uam-kind=o2n`.
+  `build/o2n-game.nso` is 3,165,211 bytes. Its header matches ELF GNU Build ID
+  `e2b05d0658bdde1afb0a222579ead6bfa00b1503`. The new link map passed the runtime
+  license check for all 11 libraries. Switch hardware verification is pending.
+- `build/games/Persona 3 Reload.nsp` is 3,327,192 bytes, SHA-256
+  `a91c1381783d2bd94500b2e8193f2d4fab635014e8683ce2cc41ff1dbe1d4053`.
+  The package's validated publication record matches the newly built NSO's
+  SHA-256 to the copy staged as ExeFS `main`.
+
+## 2027-01-01 · Persona 3 Reload Wave 7
+
+- Three `pshadow:off` fragment swaps cover the Command Room projection and
+  the two dual-path lights. The latter retain their 2D shadows and both
+  lighting targets. Six deferred swaps test the material and lighting channels
+  early and preserve zero RGBA through the original exposure multiply.
+  `1d0189ca` shares the projected mask (12 to 11 lookup sites).
+- Twelve deferred siblings have a composed `contact:off` swap before their
+  `post:fast` swap. Each removes 20 contact lookups. The scattering schedules
+  tied the existing 59 GPR and 10,752 code bytes at best, so `22126044`
+  keeps its eight horizon taps and existing target.
+- Strict `game_wave7.ini` generation emitted 1,895 swaps with 1,635 distinct
+  targets, all present in the fix pack. The normal build reproduced all 21
+  new fragment entries byte-for-byte with zero scratch. The 6,141 Wave 6
+  entries also match byte-for-byte. The 6,162-entry `shaders.fix.wave7.pack`
+  has SHA-256 `210d78e88c1e72ee70a387e0756ed48a84a22ac8c18a145e515c89370b2215aa`.
+- Windows discovery ran 566 tests with 13 skips and zero failures or errors
+  using workspace-local temp directories and a fresh ZBIC decoder. The i18n,
+  diff and byte checks passed. Bash and make could not start in the sandbox.
+  The fallback public-tree scan passed for 1,926 files in the checkout.
+- Switch hardware verification of the Command Room floor stripes is pending.
+
+## 2027-01-01 · Persona 3 Reload Wave 6
+
+- Shortened the point-light shadow option group to `pshadow` in
+  `45-point-shadow.ini` and the shader generator. The precedence test covers
+  `mblur:off` before `gbuffer:fast` on the skinned velocity shader and
+  `mblur:off` before `post:fast` on the motion tile shader.
+- Strict `write-ini` against the Wave 6 overlay emitted 1,880 swaps with
+  1,620 distinct targets. All targets are present. The 74 Wave 6 swaps map
+  to six targets, and the generator reproduced all six pinned GLSL outputs.
+- `shaders.fix.wave6.pack` has 6,141 entries and SHA-256
+  `bc68413f9f7b26b19415674be48a155e259733e7f1e9095160a52c66ec6a094f`.
+  All 444 Wave 6 skinning overrides and all graphics swap targets have zero
+  scratch. Seven of the 5,955 graphics modules use 512 to 1,536 bytes of
+  scratch per warp and match their base overlay entries byte-for-byte.
+- Windows discovery ran 566 tests with 559 passes, seven skips and zero
+  failures or errors using workspace-local temporary directories and a fresh
+  ZBIC decoder. One skip was due to unavailable Bash. The i18n, diff and
+  byte-level checks passed. Bash blocked `make check-public`. The public
+  content scan passed for the 1,926 files present in the checkout.
+
+## 2027-01-01 · PRAGMATA P29-stage1 · 三窗口首批补丁
+
+- P28 真机确认 `canvas-720p.ini` 锁定 1280×720、30 FPS，节省约 357 MiB。Program 180 的 VS 和 FS 均为三个窗口，正常通过。下一次绘制 Program 181 的 VS `68395819bb2af7bb` 和 FS `a3ba2e76dfe13139` 均为零窗口，纹理单元 3 读取 `0x39c8730000` 时触发 GPU 缺页。
+- 扫描 36,254 对 JSON 和 GLSL，两种判据命中相同的 28,554 项。P28 列表 819 项均已具备 0x80、0x82、0x83、0x84 绑定。新增 27,735 项，含 Program 181 两项。尚余 26,773 项可续编。
+- P28 日志命中 93 个三窗口键，原包覆盖 89 个，缓存覆盖 Program 181 两个，另编译 `2dcf2337efbe5b40` 和 `851e7183c422dfba`。合并 962 项，保留前者的推送缓冲区布局及其余 873 项原包内容。全部 93 项绑定复核通过，962 项均无未转换的原始地址辅助函数。
+- P29-stage1 `shaders.fix.pack` 共 1,835 项，349,634,104 B，SHA-256 `e9cd4bbcb1855293817fdda14dc7cfdbdf2dfef53b2ea67d2662336e4dc5c29c`。待真机复测 Program 181、主菜单及实机游玩。
+
+## 2027-01-01 · PRAGMATA P28 · `3fa9bf92`
+
+- 仅重打 PRAGMATA 基础版运行库 NSP。GNU Build ID `3fa9bf9275614f8cd5919e0104e94a3506e0f2e7`，NSO 3,163,328 B。归档 `pragmata-p28-3fa9bf92` 内的 `game.ini` 与 `shaders.fix.pack` 需随 NSP 一起部署。七个文件的 SHA-256 已复核。
+- 原始窗口列表从 817 增至 819。仅重译并编译 `a01bfd77a5cf2e39`（VS）和 `b13ce6e71c5713e0`（FS）。旧包 872 项逐项字节一致，新包 874 项。两项均有 0x80、0x82、0x83、0x84 绑定，GLSL 通过映射表和三个窗口读取，无直通地址的 `o2nLoad`。SSBO 读取在 Maxwell 上仍会生成 LDG。
+- `canvas-720p.ini` 的十处原始指令均匹配本地基础版 main。生成的配置共 11 项补丁，含原有音频补丁。仅调整显示和输出画布，保留内部渲染及 DLSS 替代路径。
+- 平铺上传按虚拟偏移累积，采样时复核映射、所有权和完整覆盖，仅消费一次。缓冲区命中仅供诊断。分行记录转换字节数、延迟拒绝及丢弃原因。真机待测 Pool 6 + 0x350000、720p 裁剪和 UI 纹理，关注 `late_records`、`late_gap` 和 `discard_write`。
+- 补丁版 UAM `6aa6fe181678562c`，译码器自检、运行库许可映射、41 个游戏线程对象的外部符号对比通过。上传及范围 C11 测试在 GCC 和 ASan/UBSan 下通过。使用系统 FFmpeg 时 Python 566 项通过检查，其中 6 项跳过。默认公共树检查受已有跟踪文件缺失影响。
+
+## 2027-01-01 · 内存回收、图形服务与 P3R 着色器 · `39c76e84`
+
+未提交工作树构建 `39c76e84` 已完成 Switch 1 真机核查。确认 `file=shared-rw rc=0`、`cores 0xe ideal core 3`、`rt_protect_rescues=0`，`submit_us > 150 ms` 从 853 次降至 1 次。GPU 频率为 614.4 MHz 时，高负载室内和 Dark Hour 场景已降至 `960x540` 分辨率下限，瓶颈完全在 GPU。
+
+- `build/o2n-game.nso` 3,159,544 B，GNU Build ID `39c76e84f6d26e6975f911dba28bdc75aba70ac0`。`build/Ounce2NX.nro` 7,143,880 B，内嵌 `title/main`、`title/main.npdm` 与独立产物逐字节一致。`uam-kind=o2n`，补丁版 UAM 标记 `6aa6fe181678562c`，0 警告、0 错误。
+- 修复 `scan_read_prio_boosts` 激增，每轮回收扫描首次读取时才提权，最多提权、恢复各一次。`reclaim_urgent_below_mib = 384` 不再单独触发 R05 热页保护旁路。仅突发时启用 2 ms 静默窗口。
+- 修复 `pool restore ... reserve=1000` 重试死循环。空回收一轮后，待恢复量 ≤ 2 MiB 时可将保留水位降至 4 MiB。一次可释放多个空 slab，连续 10 轮无进展则停止重试，日志增加 `need_kib`、`free_kib`。Swap 统一打开一个读写文件（`file=shared-rw`），消除重复打开导致的 FS TargetLocked（`0x0e02`）。
+- `gfx_service.c` 的 `fourth_core = service` 保留 Core 3 为首选核、优先级 26，动态避开绑定核，允许回退到其他核，避免 RomFS 突发读取时 `fsp-srv` 阻塞 `replay_cmd`。
+- `gpumap.h`、`nvn_dk.c` 为连续多块 GPU backing 将紧急回收余量从 4 提至 16、32 MiB，间隔 ≥ 250 ms 后重置。`nvn.c` 的 `raw_swap_gaps` 合并连续已映射页，每段最多 64 KiB。`nvn_dk.c` 对永久不符合 `gpu_cold` 条件的池逐池限制重复日志频率。
+- `third_party/ryujinx-shader` 修复 Ampere `0xf9b` 格式化 `SUST.P` 的统一寄存器句柄 `UR6`，此前失败的 31 个计算着色器通过。Maxwell `nv50_ir_ra.cpp` 将三寄存器组的对齐步长从 3 改为 4，解决另 2 个计算着色器的 `UAM -4`。
+- `config.h`、`sdftp.py` 的 `O2N_SHADER_SWAP_MAX` / `SHADER_SWAP_MAX` 从 512 提至 2,048，`boot.c`、`main.c` 改用静态临时数组。`o2n_shbuild.py --auto-maxregs` 通过 `tools/shaders/o2n_maxregs.py` 自动扫描 Maxwell 寄存器上限，仅采纳不增加 scratch 的结果。
+- P3R 前三轮外置包已验证 1,905 项，覆盖 Courtyard/Shop、Velvet Room、Train/School/Hallway、2 小时实玩、Wave 2B G-Buffer 及 83 个计算着色器优化、Wave 3A SSR 与 Deferred Reflection 循环（227/229）、Wave 3B 三重循环 Forward Glass Bosses（400/400）。
+- Wave 4 完成，46/159 项验证有效，代码减少 158 KB，已用 `1,802 / 2,048` 个替换槽。`782c0dcc` / `48a869d6` 共享区域光查表结果，分别减少 10 / 11 次纹理调用。`f2a616cb` 从 92 降至 88 GPR，代码减少 4.6 KB。25 点双边滤波从 120 降至 30 GPR，两组加权模糊分别从 80 降至 29、77 降至 27 GPR。
+- 已遍历 P3R 全库 32,253 个着色器，对 `>= 64 GPR` 的着色器完成零新增 scratch 扫描。新增 4,044 项经验证无溢出的结果（3,342 PS、635 VS、58 CS、9 GS）。外置 `shaders.fix.pack` 共验证 **5,993 项**，图形着色器新增 scratch 为 0 B。`games/persona-3-reload/maxregs.txt` 共 **4,806 项**。
+- 主机 C11 107/107，Python `unittest discover -s tests` 566/566，运行库许可映射、i18n 和 `git diff --check` 均通过。
+
+## 2026-12-31 · C1 / C2 / C3 集成构建 · `cbf5add0`
+
+- P3R v262144 为规避崩溃，`page_cache`、`collect_calm` 均保持 `off`，待真机复测。P3R 等 4 个配置缺少 `game_version`，设置应用未内嵌其更新补丁。
+- Docker 构建无编译警告，`uam-kind=o2n`。GNU Build ID `cbf5add07a0c278c336d12700efb0c89fe1d2477`。NSO SHA-256 `7ffd456a0f380a818d9837d1c329c6f76b8559aa27bc6f0096676148a18a2207`，NRO SHA-256 `cb63c460f6e5352b505c3edf089870d33b7a656a286cc10ded8d5b28144772c9`。RomFS 内嵌 NSO、NPDM 与构建文件逐字节一致。
+- WSL C11 107/107，Python 552 项中通过 546 项、跳过 6 项。68 个 cave 源文件、两端翻译及 11 个运行库的许可映射检查通过。
+
+## 2026-12-31 · M12 低内存下降保护 · `24903b60`
+
+- `3936160d` 在 Runtime Lab 3.0.1（8 MiB/s，Full cycle）L3600 可用内存从 129 降到 107 MiB 时缩减了扫描预算。[M12](docs/memory-swap-fixes.md) 现于可用内存低于 192 MiB 且 `m12_free_delta_mib < 0` 时保留原预算，持平或回升时仍可降至 1/4。待同场景复测 72 秒峰值压力下的内存低点及后续四次限流。
+- GNU Build ID `24903b6079c3d7631146ba7f31940d159ed6f691`，`uam-kind=o2n`。NSO SHA-256 `9fc96450cfd0276da09c0c41763a3902faca7bd81538884ad02d8a0d845b58f6`，NRO SHA-256 `85bc64d8e6658341288d21fe09693b2f34be7eb942b888d3351c2aa0560c9d5a`。内嵌 NSO、NPDM 逐字节一致。WSL C11 107/107，Python 536 通过、6 跳过，68 个 cave 源文件、翻译和运行库许可检查通过。
+
+## 2026-12-31 · Swap 需求读诊断与 M12 · `3936160d`
+
+- 旧日志的 `0xe02` 对应 FS 模块 2、描述 7（TargetLocked），未记录失败调用。开启诊断和信息日志后，在迁移日志前借用独立 SD 会话试开一次只读文件。实机核对 `step=fsFsOpenFile mode=Read writer=ReadWrite` 和 `rc`，会话初始化失败另记步骤。读写线程仍共用原文件，保留分片让读、刷盘和 CRC 校验。
+- [M12](docs/memory-swap-fixes.md) 在低净释放、高快速回访且内存平稳时把普通物理扫描预算降至 1/4。看 `m12=full/throttled/bypass` 和累计次数，紧急回收、快速下降与预测均保留原预算。待实机对照。
+- GNU Build ID `3936160ddc0965628a977dcb95c936dfaa17b0ba`，`uam-kind=o2n`。NSO SHA-256 `8dbbd684c435f41f214b982c2bf8619b9d147fceba70ff604e3f44d54d4effa1`，NRO SHA-256 `46e8dd074b651e3a5f1dcc280eadcc4d3c4022154ca31ad9d86a7a77f4466366`。内嵌 NSO、NPDM 逐字节一致。WSL C11 107/107，Python 536 通过、6 跳过，68 个 cave 源文件、翻译和运行库许可检查通过。
+
+## 2026-12-31 — SD swap 限速设置 — `f2cec286`
+
+- 设置应用的系统页和游戏性能页、桌面端设置页（读卡器）可选默认、自动、1、2、4 或 8 MiB/s（实验）。仅启动时继承，游戏显式值优先于全局值，再回退到游戏配置。未选择限速时保留 `raw_spill_adaptive = off`。
+- NSO Build ID `f2cec2863b96cb1e2f805b47175831687509ee22`，SHA-256 `8729375fd9d2ff84b6164580c62e5c5166a249408aa76efbdf45fb5e5d14f0c2`。NRO SHA-256 `0161745f99c5daf0fa47364156332016781559cb893beb0124eac3627b6770c4`，内嵌 NSO、NPDM 逐字节一致。运行库许可、翻译、两端桌面构建通过。WSL C11 107/107，Python 528 通过、6 跳过。尚待真机验证。
+
+## 2026-12-31 · Swap Batch 2 · `36426c25`
+
+Runtime Lab 3.0.1 的 `905b2f62` 两分钟真机基线中，写入 / 刷盘持锁峰值为 218.3 / 75.1 ms，需求读等锁峰值 97.4 ms，暂存平均 / 峰值 123.3 / 340.7 ms，每批平均 / 最大 15 / 16 条。以下改动待同场景复测，重点看读等待、暂存周转、刷盘次数及净释放。
+
+- M04 / M05 首批与续写均按压力选 16 / 8 / 4 条，唤醒阈值随批次收紧。低内存切片上限 64 KiB，极限压力或读竞争时 32 KiB。`batch_limit`、`write_piece_kib` 记录最近使用的上限。
+- M07 需求读等锁改为原子计数，片间、记录间、刷盘及校验读前共享有界让步预算。M09 分开判断 RAM 回访、读写拥堵和样本有效性。低于 48 MiB 且保护条件满足时，写占用 50%～74% 允许每窗口 8 块，冷却 15 秒。详见[参数及验收](docs/memory-swap-fixes.md)。
+- `build/o2n-game.nso` GNU Build ID `36426c25ffa05edda17ee0e5a8d99f99cb0fbc3a`，SHA-256 `662936ce6fa6eebf03442f9dffd98a3274bf3fcc6413228cde55c1d961e7b29e`，`uam-kind=o2n`。
+- `build/Ounce2NX.nro` SHA-256 `314fc31d8c94b96558b75082d16ecc3e8a25a8d26e6b2808669b54cb88d6cf77`。内嵌 NSO、NPDM 与构建文件逐字节一致。WSL C11 107/107，Python 534 项中通过 528 项、跳过 6 项，69 个 cave 源文件、许可链接表、翻译和公开树检查通过。
+
+## 2026-12-31 · Runtime Lab 3.0.1 · `905b2f62` / `afa748f0`
+
+3.0.0 两次真机启动均在进入测试游戏前失败。`romfs.o2n-img` 的清单可读，但其分块通过 SD 文件系统打开，内置路径被截成 `:/ounce2nx/...`，报 `0x2eea02`。历史 crash.log 与 2.0.0 启动失败的旧记录完全相同。3.0.1 改用 `romfs.o2n-pack/index` 和 `0`，保留同一外层运行时和 13 档负载。主机检查器新增 `src/common/romfs.c` 链接输入，拒绝旧包目录并通过新包的资源发现、索引解析、重建文件偏移、8192 页数据、着色器和加载检查。`build/runtime-lab/O2N-Runtime-Lab-3.0.1-905b2f62-afa748f0.nsp` 的 SHA256 为 `b180942aaaf3d6df41fb4472f681e20ae5325a27fd5d0173f3dd01bed65c7336`。尚未真机验证 3.0.1。
+
+## 2026-12-31 · Runtime Lab 3.0.0 · `905b2f62` / `b96a5b7f`
+
+`build/runtime-lab/O2N-Runtime-Lab-3.0.0-905b2f62-b96a5b7f.nsp` 使用原样 M13 运行时，39,821,016 字节，SHA256 `ba3abc0ed9f735be3c88e8251d1fe087e7a7d6f287509527ad3150139d0a2878`。开发机验证通过，未安装或真机运行 3.0。详见 [测试说明](docs/memory-lab.md)。第 13 档为 15 分钟综合，新增压力档包含三路 IStorage 读取、两段自制 GLSL 的 2048 个注册标识、NVN 离屏绘制和中心像素校验、audren 送流、分区回访、脏页和高密度载荷。音频源范围与 DSP 缓冲大小分开记录和解释。主机检查 32 处 SVC、入口挂钩、资源页和全部着色器键；不证明实际驱动行为、真实游戏补丁或长时间稳定性。
+
+上一版 2.0.2（`aaa831df`）真机综合、突增、碎片三轮均 finished，最低余量依次 16.08、23.92、36.08 MiB，20,680 次块校验无误。后两轮换出和读回各 157,228 块，日志无 SD 错误。最新冻结快照包含约 5 秒清理和结果画面长时间未更新，旧 crash.log 对应 2.0.0 启动失败。三轮均未覆盖 16 MiB 以下真实游戏故障。
+
+## 2026-12-31 · M13 冷页换出限速 · `905b2f62`
+
+基于 `8eaad7b2` 的未提交工作树构建。未做真机测试，8 MiB/s 是接收上限，实际写速和游戏读延迟仍须实测。
+
+| 产物 | 标识 |
+| --- | --- |
+| `build/o2n-game.nso` GNU Build ID | `905b2f62e90f628c151c8dd0cb344e8e40cc2349`（`905b2f62`，`uam-kind=o2n`） |
+| NSO SHA-256 | `b9fcf94812b5c499249df8806a7d03fc550bac88be0910da6800f23f98cd58ed` |
+| `build/Ounce2NX.nro` SHA-256 | `98f979877a635efdfa55dad010eca21881760401737ba07c5d00527c9df46532` |
+
+- `raw_spill_rate = auto | 1 | 2 | 4 | 8`。显式设置覆盖旧开关，缺省沿用 `raw_spill_adaptive`，保留 `off` 的固定基础档。自动策略保持 M01～M03。
+- 手动档每 250 ms 接收 4 / 8 / 16 / 32 块，在途上限分别为 4 / 8 / 16 / 32，按布局可用冷页槽封顶。冷却至少 15 秒，保留内容、热页、近期恢复及 GPU 保护。遇需求读取或同步 RomFS 读取暂停接收，不累积跨窗口配额。检查对齐槽对和含预约的 75% 占用上限。
+- 512 MiB Swap、16 + 32 槽暂存、12 个回退槽及 16 / 4 MiB 保护余量不变。冷页在途最多到 8 条即可唤醒写线程，每批最多 16 条，可连续处理 8 批。保留读优先让步预算、CRC、刷盘后发布和失败时的有效副本。
+- 对照 `raw_rate_mode`、`raw_target_kib_s`、`raw_admitted_kib_s` 与 `raw_actual_kib_s`（同 `raw_kib_s`）。另看 `raw_pending_limit`、`raw_pending_peak`、四档 `raw_tier_windows` 和 `raw_block_romfs`。详见[内存回收与 Swap 修复结论表](docs/memory-swap-fixes.md)。
+
+ELF 与 NSO 的 Build ID 一致。NRO RomFS 内 `title/main` 和 `title/main.npdm` 与构建产物逐字节一致。WSL C11 106/106 通过，Python 534 项中 528 通过、6 跳过。运行库映射 11 项、翻译检查、69 个洞代码源文件、公开树及差异检查通过。
+
+## 2026-12-31 · Batch 1 内存回收、GPU 重试和重写器 · `8eaad7b2`
+
+本次基于 `aaa831df` 的未提交工作树构建，保留 512 MiB Swap、16 + 32 个暂存槽、12 个回退槽和 16 / 4 MiB 恢复保护余量。保留需求读优先、写入及刷盘成功后发布、CRC 和可选回读校验、失败保留原件及退出刷盘。尚未真机复测，以下为构建和主机验证结果。
+
+| 产物 | 标识 |
+| --- | --- |
+| `build/o2n-game.nso` GNU Build ID | `8eaad7b2bd705afaf8cf971af7dd70f76390ef0b`（`8eaad7b2`，`uam-kind=o2n`） |
+| NSO SHA-256 | `3654da63aa8ecb46038f5aaff097fbb45b0f97b7a2dd5c2e498522806898d483` |
+| `build/Ounce2NX.nro` SHA-256 | `7aecad1a1246de02c21beba87786edbbeb2b259cf3662ef593614264bf5b205b` |
+
+已核对 ELF 和 NSO 的 Build ID。NRO RomFS 内 `title/main`、`title/main.npdm` 与独立 NSO、NPDM 逐字节相同。
+
+- M01、M02、M03、M10 保留读占用 ≥15% 或写占用 ≥50% 的退避，先扣除待写预约，要求 packed log 的 `free_pairs > raw_pending`。高回访时保持 15 秒冷却，预约后占用 <75%、样本有效且无持续读阻塞时，低于 48 MiB 且读写占用分别 <10% / <40% 可升至 16 块，低于 96 MiB 或 urgent 可升至 8 块。沿用低于 128 MiB 的安静 SD 追赶。暂按连续两个有效样本读占用 ≥10% 判断持续阻塞，待实测标定。
+- M06 将每 250 ms 的 4 / 8 / 16 块配额与 8 / 12 / 16 条在途上限分开。升降档均扣除窗口已用量，冷页达到在途上限可提前提交部分批次。未改写入批次上限和切片大小。
+- M11 的 `memory pressure` 保留原字段，增加 `raw_tier_windows`（基础 / 一级 / 二级，按有决策的已结束窗口最高档归类）、`raw_emergency_promotions`（每窗口每个新急救高档计一次）、`raw_block_read`、`raw_block_write`、`raw_block_pairs`、`rej_pending_limit`、`rej_stage_full`。后两者合计为 `rej_staging`，暂存已达冷页可用容量时优先计入 `rej_stage_full`。
+- M08 的 `zram card` 独立记录区间峰值 `write_lock_max_us`、`flush_lock_max_us`、`read_lock_wait_us`、`stage_residence_us`，以及 `read_lock_wait_count`、`stage_residence_mean_us`、`write_batch_records`（均值）、`write_batch_records_max`，另列对应的 `run` 全程统计，保留 `max_file_lock_us`。正常水位也采集。暂存时间只计成功发布的记录。
+- R04 将同帧普通 GPU backing 无进展超时后的短重试范围扩至低于 16 MiB，保留关键目标、换帧、回收有进展和水位恢复时的正常预算。`backing_short` 记录 `start_free_kib` 和 `need`（字节）。同步 RomFS 和着色器包读取复用原子 `sync_readers` 和整批有界让行，新增 `ext_read_yields` 累计让行数。
+- 重写器缓存键由 `stubs-5` 更新为 `stubs-6`。扩展常用 AArch64 整数运算、访存及标准 AAPCS64 返回分析。先排除所有读取，再判断完整覆盖，调用、分支、非标准返回和未知指令终止分析。真机关注 `save_free_stubs` / `total_stubs`、读锁峰值、有效换出和失败映射次数。
+- 主机 C11 106/106，Python 533 项含 6 项跳过，Cave 69 个源文件一致。运行时链接许可、国际化、公开树与差异空白检查通过。
+
 Release preparation for `0.1.8-r3`. Read
 [AGENTS.md](AGENTS.md) for development rules and [TODO.md](TODO.md) for
 the remaining checks.
 
 ## Resume here — 0.1.8-r3
 
-### Release candidate verification
+### December 31 — Runtime Lab 2.0.2, screen orientation
+
+The 2.0.1 Switch screenshot confirms the five-mode NVN menu rendered,
+vertically inverted. Reversing scanlines alone restores readable text.
+Guest `4febb1cd` reverses the upload row and scroll direction in the lab
+renderer only. Host `aaa831df` is unchanged. The host pixel test covered
+all 1280 × 720 pixels and scrolling. Confirm 2.0.2 orientation on hardware.
+The menu screenshot does not establish any pressure run results.
+
+### December 31 — Runtime Lab 2.0.1, guest startup
+
+The first actual Switch log for host `aaa831df` and guest `51c7e055`
+reached rtld and the guest's SetHeapSize. The host had configured APM.
+Guest libnx then received `0x160a` opening another APM session, followed
+by `0xe401` on handle zero and `0x3f59` from the applet initialization
+failure branch. The process used 226 of 3285 MiB. No workload ran.
+The new `56932628` guest leaves APM to the existing host, logs service
+initialization results, and keeps five modes (120 s, 1 h and three 10 min
+runs). The day-long preset is removed. The host binary is unchanged.
+Verify `O2N-LAB init`, `guest main entered`, the NVN menu and a full
+120-second cycle on Switch. Keep the `logs/` folder before restarting.
+
+### December 31 — Runtime-driven Switch memory lab 2.0
+
+The requested test title is the **Runtime Lab** in `build/runtime-lab/`,
+with the unchanged `aaa831df` game host and `51c7e055` synthetic guest.
+Keep the separate 1.0 application only as a baseline. The [guide](docs/memory-lab.md)
+covers installation, the SD log folder, expected markers and build commands.
+The guest enters through the standard packed title loader. It exports
+`nvnBootstrapLoader`, uses the O2N NVN path for its display and additional
+pools, and sends ordinary game SVCs for the worker, FSP and physical maps.
+The 160 MiB guest heap is independent of the 48 MiB host launcher heap.
+The guest reads application resource limits for workload control. Compare
+its CSVs with the host ledger before interpreting pressure or stalls.
+
+The staged ExeFS main matched the host byte for byte. The portable C
+checker loaded both NSOs, verified the branch to main, rewrote 31 SVC
+sites and installed the NVN hook. The six guest modes passed an isolated
+host exercise with simulated platform and video calls (full first cycle,
+stop paths for the other five). C11 passed 106/106. Windows Python ran
+533 tests with six skips. The package passed content hash verification.
+No console was available. Verify boot, frame output, actual compression,
+SD restore and long-play behaviour on hardware. A synthetic run alone
+cannot establish either game's long-session stability.
+
+### December 31 — Standalone Switch memory lab
+
+Use the independent NSP from `build/memlab-switch/`, build `92eb2307`.
+See [Switch instructions](docs/memory-lab.md) for the six modes and the
+SD log format. Build with `scripts/build-memory-lab.sh` under devkitA64
+and `scripts/pack-memory-lab.py` using the local packaging toolchain.
+The application owns only synthetic allocations and its SD test folder.
+It exercises physical mappings, NVMap registration and a 4 MiB probe
+through the common ZRAM, giveback and SD restore functions. It does not
+run a game's renderer or the entire reclaim supervisor. The host model
+also logs the memory ceiling at failed attempts and recognizes new IPC
+and GPU diagnostics in game logs. Keep Switch test CSVs separate from
+those game logs.
+
+Verified the ELF link inventory and NSP content IDs. WSL C11 passed
+106/106 including injected readback corruption. With stubbed Switch
+interfaces, the full cycle and stop paths in all other modes ended with
+zero owned blocks. No MTP storage was listed. Installation, real launch,
+SD behaviour and console pressure outcomes are unverified. Check the
+first 120-second cycle on hardware before long runs. Request the whole
+`switch/O2N-MemoryLab/run-.../` folder, including all trace volumes.
+
+### December 31 — Host memory lab and diagnostic logs
+
+Run [memory-lab.cmd](memory-lab.cmd) or [the CLI](scripts/memory-stress.py).
+See [the guide](docs/memory-lab.md) and [custom example](config/memory-lab.json).
+Each run writes a separate directory and ZIP under ignored `build/memory-lab/`.
+Keep generated traces private. The native test uses portable C with synthetic
+pages and mock mapping and storage. The separate 250 ms model uses selected
+C policy decisions. Logged time and headroom from six older captures matched
+all 3096 replay samples. External relief and teardown are explicit in the log.
+
+All three Windows menu modes and the log path with spaces worked. Tested a
+custom workload under WSL. All 20 scenarios ran for 180 s and 3600 s each.
+The 24 h mixed simulation (seed 12345) had 345600 samples and matched the
+standalone first hour exactly. Its 35 modeled timeouts began at 2477 s
+(request 5516). The separate five native runs verified 35283 restored chunks.
+Strict-mode and missing-custom failures also produced diagnostic ZIPs.
+WSL C11 passed 105/105 and the native probe passed ASan/UBSan. Windows
+Python ran 533 with six skips. This host work changes no console binaries.
+Long-play OOM and stall outcomes on `aaa831df` still need Switch evidence.
+
+### December 31 — Fire Emblem long-session pressure and sync IPC
+
+Two hardware runs on `5b1820db` stopped at the same SDK break with
+`0x10801` after backing a `0x374000` buffer before `SendSyncRequest`
+failed. They are separate runs, not duplicate logs. The two alignments
+span 56 and 57 chunks of 64 KiB (actual missing backing unknown).
+The earlier `c5171425` reports involved smaller buffers; do not use those
+as evidence against the newer small-IPC fix.
+
+- `crash.log` showed pressure at frame 44316. Four earlier eager maps waited
+  about five seconds each below the 16 MiB reserve. The final pressure
+  sample had 8 MiB free, 8234/16384 half-slots used and 54% weighted churn
+  in the last policy window. `last.log` reached frame 14911; fault-time
+  free memory was only 240 KiB, with 11409/16384 half-slots used in the
+  last sample and 55% churn. Neither reported SD errors or missed physical
+  ranges. Neither proves a leak. The second cannot be fixed by relaxing
+  IPC admission alone. All 24 sub-16 MiB pressure samples showed quota 4.
+- The current tree bounds temporary synchronous IPC by rounded span, up
+  to 4 MiB with 4 MiB left for faults, including compressed and zero pages.
+  Ordinary GPU and allocation reserves remain 16 MiB. Wait on the reader's
+  result sequence outside the owner. Signal physical slab releases and
+  count physical-first progress in OOM backoff. A failed repair of a
+  concurrent heap pre-map no longer leaves the range fast path satisfied.
+- Preserve aligned pairs in packed logs and bypass large blocked records.
+  Fragmentation is a host reproduction, not established in the captures.
+  Keep space for fresh samples while raw pages age, allow an 8-chunk
+  catch-up at 15 seconds only on quiet SD windows during churn, and skip
+  the extra physical pass at steady 32–64 MiB during auto thrash. Failed
+  maps, rapid drops and active forecasts retain emergency work.
+- GPU backing alone accumulated 8562 ms on frame 43654 and 4418 ms on
+  frame 12806. In the two logs, 99 and 12 retries started below 12 MiB
+  respectively; none succeeded. Across all free-memory levels, failed
+  retries alone totalled 40.0 s (200 calls) and 8.6 s (43 calls), not
+  necessarily consecutive. After a fruitless full timeout, ordinary
+  same-frame GPU backing below 12 MiB gets an 8 ms recheck for 200 ms.
+  A new frame, local reclaim progress or recovery to 12 MiB restores the
+  normal budget. Critical targets are exempt. Watch `backing_short` and
+  compare missing draws and placeholder recovery, not just wait time.
+- Retest both routes beyond the old stop frames and through repeated
+  transitions. Compare time below 16 MiB, failed map waits, frame gaps,
+  `free_pairs`, raw throughput, refaults and SD latency. Check `sync IPC
+  backing` for remaining demand, free KiB and elapsed time on failure.
+  `net_kib` includes remaps of deferred pages, not just refaults; GPU
+  spans may overlap. Verify rendering, audio and normal exit on hardware.
+
+Switch build `aaa831df138fe936600f9dcc39372cf239c703bc` (`v0.1.8-r3-dirty`,
+patched `uam-kind = o2n`) passed the runtime map license check. The NSO
+module ID matches the ELF Build ID. The 7129592-byte Settings NRO contains
+the exact 3150009-byte NSO and 1740-byte template NPDM. Check the runtime
+build prefix at launch; the display version alone cannot identify this build.
+
+Host validation: WSL C11 passed 104/104, including 6000 simulated
+release/pre-map interleavings and 20000 isolated-slot reuse iterations.
+The fragmented queue test failed before the fix. The randomized allocator
+model passed with ASan/UBSan on WSL and Windows. Windows Python ran 524
+tests with six skips and no failures; the 14 runtime wiring tests also
+passed after the GPU change. No installation or hardware retest yet.
+
+### Adaptive raw spill, memory status and OOM recovery
+
+The `v0.1.8-r3-dirty` devkitA64 Docker build used `uam-kind = o2n`.
+The ELF GNU Build ID matches the NSO module ID. The rebuilt settings NRO
+contains byte-identical copies of both the NSO and the 1,740-byte NPDM.
+
+- `build/o2n-game.nso` is 3,147,389 bytes. Build ID
+  `5b1820db8026114b8b8073f2905457068d766def` (prefix `5b1820db`).
+  SHA-256 `e831694758b17b553e28f14972e403683044784a5b38f9735860c8dba318a906`.
+- `build/Ounce2NX.nro` is 7,126,968 bytes.
+  SHA-256 `0ec91818a995e7bcf3590118e77407d7dd9c61cd33b7a6f19d1a58feda432493`.
+
+`raw_spill_adaptive` defaults to on. Off in either settings or the profile
+fixes the limit at 4 chunks per 250 ms with a 15 s cold floor. Elevated
+pressure with incompressible demand or falling free memory allows 8 chunks
+at 10 s. Urgent reclaim, less than 160 MiB free or a rapid fall with a
+backlog allows 16 at 6 s. Read contention, churn and write saturation
+restore the base limit. Pending demand blocks staging. The cap, hot-page
+checks, verified staging copy and durable SD publication remain in force.
+
+The periodic `memory pressure` line reports interval deltas for new
+incompressible chunks, durable raw writes, seven rejection reasons,
+physical giveback and remap KiB, signed net yield and free-memory change.
+`raw_tier` is the last selected MiB/s limit. `sd_qdepth` is current/peak
+raw staging depth. SD times are cumulative milliseconds in the interval.
+GPU-visible NVN spans estimate pinned MiB and may overlap. `reserve_mib`
+sums the 16 MiB remap and 4 MiB IPC thresholds, which are not allocations.
+
+- P0-1 applies the 4 MiB floor to ZRAM restores for IPC requests up to
+  2 MiB. Other non-fault restores keep the 16 MiB floor.
+- P0-2 permits a first 256 KiB slab during physical-first reclaim when
+  an active card has room and 2 MiB will remain. Subsequent slabs keep
+  the normal physical reserve in that mode.
+- P0-4 uses bounded backing recovery for eligible mixed shader/data pools,
+  allows one targeted range sweep and checks lifetime and full coverage
+  before returning a non-display-only address. Diagnostics include missing
+  backing for both lazy and physical pools.
+
+WSL C11 passed 104/104. Python ran 524 tests with 6 skips and no failures.
+All 69 cave sources matched. Runtime license mapping, translations, public
+content, diff whitespace and UTF-8/LF checks passed. Switch hardware and
+long-session P3R behavior still need validation.
+
+### P3R v262144 memory hook crash hotfix
+
+Hardware running `cf07ec4d` faulted at `main+0x3b9e26c` while reading
+an engine byte at offset `0xa4c`. The old collector wrapper copied the
+engine pointer through a 32-bit register. The v262144 ABI review found
+no incoming floating-point arguments at any of the four sites.
+
+- `main+0x3b9e1dc` takes an engine pointer and the full-purge bit in
+  `w1`. `o2n_collect_try` preserves both 64-bit registers and forwards
+  every request. A full request sets an atomic flag so the next conditional
+  check at `main+0x3b9e2b0` runs immediately. That check takes just the
+  engine pointer. Both routines return void. The five-second window now
+  starts at the last forwarded conditional check.
+- `main+0x183a3a0` takes a cache pointer and 64-bit byte count and returns
+  void. The wrapper only forwards. The game holds the outer lock and calls
+  `main+0x183a6c0` with a sub-arena, byte deficit and writable arena ID
+  pointer. The helper locks the sub-arena and returns freed bytes. The
+  game owns both counters. Proactive flushing is disabled even below 96 MiB.
+
+The `v0.1.8-r3-dirty` devkitA64 Docker build used `uam-kind = o2n`.
+The ELF GNU Build ID matches the NSO module ID. Settings embeds the
+standalone runtime and NPDM byte for byte.
+
+- `build/o2n-game.nso` is 3,141,793 bytes. Build ID
+  `52050ce1d1f3bd5dc9e9c39f5dd34248eb630b54` (prefix `52050ce1`).
+  SHA-256 `076eaa5d73a843d9434a54cb534a422d9edea14df5baaa6db90643648998cb81`.
+- `build/Ounce2NX.nro` is 7,121,384 bytes.
+  SHA-256 `add8f276d30aca60c990b112314fd16e71bfe4acf9dcadf492ec05371677b73a`.
+
+Disassembly of `app/build/game/mem_calm.o` confirms full-width forwarding,
+16-byte stack alignment and no FP/SIMD instructions. WSL passed 103/103
+C11 tests including high addresses, full-purge bypass, mock eviction and
+wrap veneers. Windows Python ran 523 tests with 517 passes and six skips.
+All 69 cave sources matched. Runtime licenses covered 11 archives. Both
+locales passed for 814 Settings keys and 401 lookup sites and 760 GUI
+keys and 637 lookup sites. Hardware retesting of this build is pending.
+
+### P0-03 and P0-04 dynamic resolution verification
+
+The preceding `v0.1.8-r3-dirty` devkitA64 Docker build used `uam-kind = o2n`.
+Settings rebuilt `config.c`. Its RomFS contains byte-identical copies of
+both the standalone runtime and the template NPDM.
+
+- `build/o2n-game.nso` is 3,141,911 bytes. Its module ID matches ELF GNU
+  Build ID `79c5c916d36dd8af3b97ab2f0ab8360ebcd0de05` (prefix `79c5c916`).
+  SHA-256 `407b3a84c0dcaacc3fc49d663359d1eec6c5e660cc6305f279d167f45fac7e91`.
+- `build/Ounce2NX.nro` is 7,121,496 bytes.
+  SHA-256 `f3eefd3996bc12dbe3d6f22b7f959eb97942816b7f00c1c353e0d287eb8120ae`.
+
+Both switches default to `on`. A profile or `settings.ini` can turn each
+one off independently. P0-03 (`live_model`) fits fixed and full-size pixel
+costs from two settled sizes. Two consecutive errors above 25% restore
+width-squared targeting until the next fit. At 112% load or higher, two
+clean frames can trigger a drop. A fixed-cost guard suppresses drops that
+would save less than 1.5% of budget per step when fixed work fills the aim.
+
+P0-04 (`live_fg_budget`) tracks completed generation work and missed
+refreshes independently of the overlay. It takes the larger of filtered
+non-GPU delay and generation headroom, capped at 25% of budget before
+normalization. Paused or inactive generation contributes zero. The periodic
+frame pacing report includes fixed and pixel costs, `fast_downs`,
+`fixed_stops`, `fg_reserve_us`, combined reserve and `fg_late`.
+
+WSL passed 103/103 C11 tests and 69/69 cave comparisons with the Docker
+assembler. Windows Python ran 523 tests with 517 passes and six skips.
+The runtime license map covered 11 archives. Translation checks passed for
+814 Settings keys and 401 lookup sites and 760 GUI keys and 637 lookup
+sites in both locales. The Switch `livesize.o` disassembly uses integer
+instructions. Device timing, image quality and FG pacing remain unverified.
+
+### Step 5 release candidate verification
+
+The combined Wave 1, Wave 2 and P3R shader build used devkitA64 Docker
+and patched `uam-kind = o2n`. The build reports `v0.1.8-r3-dirty`.
+
+- `build/o2n-game.nso` is 3,137,807 bytes. Its module ID matches ELF GNU
+  Build ID `cf07ec4d80e50cc5fe1cd9bc276b5aabd3cf2ef4` (prefix `cf07ec4d`).
+  SHA-256 `fbceea70f6f8653789055a869c4274a6ac9882a92b6c1ad5947428b5de12d481`.
+- `build/Ounce2NX.nro` is 7,117,384 bytes. Settings rebuilt `config.c` and
+  embeds byte-identical copies of the NSO and NPDM, plus the Fire Emblem
+  profile. Packaging skips P3R title patches because it lacks `game_version`.
+  SHA-256 `ad70fcbe6ab24ec13e73e9be7127747b519d909dbbdf70f5db378aee41e8e653`.
+
+Wave 1 enables `gpu_quad_clear` in both profiles. Neither supplies a
+`quad_clear_zero` shader pair, so the runtime keeps the original draws.
+P3R enables `gpu_present_direct`. Its only version, `262144`, adds
+`page_cache` at 96 MiB, `collect_calm` at 256 MiB, `mip_bias` (one word)
+and `costume_lazy` (66 words for 33 entries). Both patch options default on.
+
+Wave 2 uses `stubs-5` with bounded register liveness for LSE and tick
+stubs. The four memory hook sites stop analysis. Dynamic NRO rewriting
+keeps liveness disabled. Both profiles enable `gpu_shader_warm`. P3R also
+enables `gpu_point_fold` for eligible six-layer depth draws with mask
+`0x3f`. Both switches default off globally.
+
+P3R P0-05/P0-06/P1-07 covers shared shadow gathers, inactive post effects,
+four-tap motion blur, outline variants and depth vertex work. The selected
+options include `sfilter:fast`, `post:fast`, `mblur:fast`, `outline:game`
+and `depth:fast`. `sdftp.ini_text` on the profile root and the explicit
+`262144` pin produce the same public INI. The C parser and default patch
+planner found no errors, conflicting words or duplicate active swap sources.
+
+| Profile | Active / emitted shader swaps | Active patch words |
+|---|---:|---:|
+| P3R shared files alone | 371 / 382 | 0 |
+| P3R root or pinned `262144` | 371 / 382 | 144 |
+| Fire Emblem Fortune’s Weave | 188 / 466 | 28 |
+
+- WSL passed 102/102 C11 tests, including rewrite liveness and cache,
+  Wave 1, fastload, warming, point folding and DKSH writes. Standalone
+  pack policy and config switches passed. The separate legacy Raiders
+  ownpack check lacks `cardstore.h` and `ownpack.h` in this tree.
+- Windows Python discovery ran 522 tests with 516 passes and six skips.
+  The ThreadSanitizer and Linux pthread cases passed under WSL. One zstd
+  backport test and three private shader translation tests remain skipped.
+- Runtime license coverage passed for 11 archives. Translations, literal
+  lookups, 69/69 cave sources, public tree, Git whitespace and text format
+  checks passed. Hardware timing, image quality, shader warming, point
+  folding and costume memory savings still need device verification.
+
+### Earlier release candidate verification
 
 `build/o2n-game.nso` (3,128,279 bytes) matches the ELF GNU Build ID
 `a6fee368cbce270f161a99e3c73a451584d7bcc4` (prefix `a6fee368cbce270f`).
@@ -325,7 +868,9 @@ full Switch build remain pending. No Git staging or commit was performed.
 The merge of upstream `78c3e25` into fork `85a7db2` has working-tree
 fixes for TLS diagnostics, replay-keep modes, portable reclaim types, the
 rewrite plan cache and GPU queue configuration. The cached site header is
-version 2 (204 bytes), and the stub ABI is `stubs-4`; CAS spin budgets now
+version 2 (204 bytes). Wave 2 uses `stubs-5` for save-free LSE and tick
+stubs. Both `gpu_shader_warm` and `gpu_point_fold` default to off and
+still need hardware verification. CAS spin budgets now
 use each live opcode. Queue defaults remain 32768 entries, x8 initial
 command memory and adaptive spilling, with explicit profile overrides.
 The public title patch builder excludes local.ini at every profile lookup.
@@ -1283,8 +1828,8 @@ The native candidate uses the existing P3R/FE-style reclaim, cold pools,
 pause acquisition and logs the first fault's mapping state without reading
 the fault address. The Raiders profile offers the native Performance
 frame generator with an automatic target when the local network pack is
-present. Explicit player choices are preserved. See
-[the runtime notes](docs/raiders-runtime.md) for reference-port credit.
+present. Explicit player choices are preserved. Thanks to
+[bl3ff0 for the reference port](https://github.com/bl3ff0/Ounce2NX/tree/5bccd710f8f3e70477d7078f3411eb0eb1f37f9c).
 
 The isolated native build `00b81957a12742de` passed patched uam, ELF/NSO
 Build ID matching and runtime library checks. The native pause timeout

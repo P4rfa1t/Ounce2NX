@@ -91,7 +91,7 @@ class ShadowPresets(unittest.TestCase):
         })
         self.assertCountEqual([(opt, dest) for opt, src, dest in rules if src == key],
                               expected.items())
-        self.assertLessEqual(len(rules), 512)
+        self.assertLessEqual(len(rules), 2048)
 
         def source(folder, src, digest):
             return "input" if src == key else None

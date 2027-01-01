@@ -42,6 +42,35 @@ class ShaderCacheTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             prepare.prepare(self.folder, out, **kwargs)
 
+    def test_translation_line_endings_preserve_pins_and_output(self):
+        helper = b"uint Helper_Test(uint x)\n{\n    return x;\n}"
+        lf = b"#version 450\n" + helper + b"\n\nvoid main() {}\n"
+        crlf = lf.replace(b"\n", b"\r\n")
+        mixed = crlf.replace(helper.replace(b"\n", b"\r\n"), helper)
+        output = lf.replace(b"void main() {}", b"void main() { return; }")
+        destination = prepare.digest(output)
+
+        def transform(lines):
+            self.assertEqual(lines, lf.decode().splitlines())
+            return lines[:-1] + ["void main() { return; }"]
+
+        variants = {"LF": lf, "CRLF": crlf, "embedded LF": mixed}
+        for pin, pinned in variants.items():
+            for layout, data in variants.items():
+                rule = (self.key, prepare.digest(pinned), transform, destination)
+                with self.subTest(pin=pin, layout=layout), mock.patch.object(prepare, "swaps", return_value=[rule]):
+                    (self.folder / (self.key + ".glsl.gz")).write_bytes(gzip.compress(data))
+                    out = self.root / pin / layout
+                    self.run_prepare(out)
+                    self.assertEqual((out / (destination + ".glsl")).read_bytes(), output)
+
+    def test_changed_translation_without_cache_is_rejected(self):
+        rule = (self.key, prepare.digest(self.source + b"changed\n"), None, self.destination)
+        (self.cache / (self.destination + ".glsl")).unlink()
+        with mock.patch.object(prepare, "swaps", return_value=[rule]), \
+                self.assertRaisesRegex(ValueError, "Unexpected translation"):
+            self.run_prepare(self.root / "output")
+
     def test_cache_hit_copies_and_records(self):
         out = self.root / "output"
         self.run_prepare(out, delta_only=True)
@@ -99,6 +128,59 @@ class ShaderCacheTests(unittest.TestCase):
             source.write_bytes(gzip.compress(self.source.replace(b" ", b"  ")))
             with self.assertRaisesRegex(ValueError, "Unexpected translation"):
                 self.run_prepare(self.root / "rejected")
+
+
+    def test_native_layout_reuses_the_legacy_recipe_without_cache(self):
+        self.cache.rename(self.root / "disabled-cache")
+        native = b"""#version 450
+void main()
+{
+    int temp_4;
+    precise float temp_5;
+    int temp_6;
+    temp_4 = LoadMultiNative(0, 0);
+    temp_6 = LoadMultiNative(4, 0);
+    temp_5 = intBitsToFloat(temp_4) + intBitsToFloat(temp_6);
+}
+"""
+        result = b"""#version 450
+void main()
+{
+    precise float temp_0;
+    precise float temp_1;
+    int temp_2;
+    temp_0 = 1.0;
+    temp_2 = 0;
+    temp_1 = temp_0 + intBitsToFloat(temp_2);
+}
+"""
+        layout = prepare.NativeLayout(spans=((0, 2, 8),), temps=((4, 6, -4),), float_aliases=(4,))
+        destination = prepare.digest(result)
+
+        def recipe(lines, *, layout=None):
+            if layout is None:
+                self.assertEqual(lines, self.source.decode().splitlines())
+                return result.decode().splitlines()
+            patch = prepare.Patch(lines, layout=layout)
+            patch.add(1, "temp_0 = 1.0;", "temp_2 = 0;")
+            patch.bind(0, 1, 2)
+            patch.keep(1)
+            return patch.finish()
+
+        rule = (self.key, prepare.digest(self.source), recipe, destination)
+        with (mock.patch.object(prepare, "swaps", return_value=[rule]),
+              mock.patch.dict(prepare.NATIVE_SWAP_PINS, {(self.key, recipe): prepare.digest(native)}),
+              mock.patch.dict(prepare.NATIVE_LAYOUTS, {recipe: layout})):
+            for number, data in enumerate((self.source, native, native.replace(b"\n", b"\r\n"))):
+                with self.subTest(number=number):
+                    path = self.folder / (self.key + ".glsl.gz")
+                    path.write_bytes(gzip.compress(data))
+                    out = self.root / str(number)
+                    self.run_prepare(out)
+                    self.assertEqual((out / (destination + ".glsl")).read_bytes(), result)
+            path.write_bytes(gzip.compress(native.replace(b"4, 0", b"8, 0")))
+            with self.assertRaisesRegex(ValueError, "Unexpected translation"):
+                self.run_prepare(self.root / "changed")
 
 
 class AmbientOcclusionOptionTests(unittest.TestCase):

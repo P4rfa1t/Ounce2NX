@@ -42,8 +42,18 @@ the profile default. It also supports `frame_generation_delay` and
 - `gpu_unseen = on|off` enables checks for draws completely overwritten later.
   Each `unseen_cover_ps = pixel vertex` identifies a full-coverage shader pair.
   List each pixel key once. The runtime still checks draw state and dependencies.
+- `gpu_quad_clear = on|off` defaults to `off`. Each `quad_clear_zero = pixel vertex`
+  certifies a constant transparent-black fragment shader and a vertex-ID-only
+  four-vertex triangle strip covering the full screen. Only list verified pairs.
+  Without a pair the draw stays unchanged. The runtime requires a single RGBA8
+  target, full viewport, scissor and write mask, no blending, depth or stencil,
+  and no observable shader stores or queries. `gpu_quad_clear` counts clears.
+- `gpu_present_direct = on|off` defaults to `off`. For a full, matching RGBA8
+  image with no active postprocessing, skip self-copies (`gpu_present_direct`)
+  or copy directly into separate swapchain storage (`direct_copies`). Other
+  presents retain their ordinary filtering and synchronization.
 
-Each of the three repeatable directives accepts up to 16 entries. Use nonzero
+Each of the four repeatable directives accepts up to 16 entries. Use nonzero
 16-digit hexadecimal keys throughout.
 
 ## Declarative shader recipes
@@ -187,7 +197,7 @@ Everything else goes to the console in `game.ini` (`sdftp.py push-ini`, no
 new title needed). A key `sdftp.py` does not know stops the write, so none
 is left out:
 
-- memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`, `menu_memory`;
+- memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`;
 - `hide_dlc_settings = on | off` (default `off`) hides the DLC switches in
   Settings. Version selection remains available when multiple versions are
   switchable. This leaves installed DLC and its enabled state unchanged.
@@ -201,7 +211,7 @@ is left out:
   Short chains and long strips can remain above the selected limit.
   See the [texture proposal](texture-optimization.md) for examples and offline checks.
   The player's `settings.ini` can override this default.
-- patches, options, scene sizes, up to 512 shader swaps and GPU switches.
+- patches, options, scene sizes, up to 2048 shader swaps and GPU switches.
 
 `audio_output_stream = on` routes one event-driven 48 kHz planar float
 stream to Switch 1 stereo AudioOut. It accepts mono, stereo and six
@@ -304,8 +314,8 @@ With `memory = lazy`, the following profile keys are copied to `game.ini`.
 
 Both options need lazy memory, physical RAM compression and successful
 GPU page mapping, give-back and image mapping self-tests. Linear, display,
-video and compressible layouts use the existing paths. Splatoon Raiders
-enables both options. Verify scene transitions and memory logs on hardware.
+video and compressible layouts use the existing paths. The Adventures of
+Elliot enables both options. Verify scene transitions and memory logs on hardware.
 
 With `memory_pack_early = on`, setting `reclaim_urgent_below_mib` also
 allows recent physical pages below that free-memory threshold to enter
@@ -326,9 +336,46 @@ unpin trampoline. The log reports startup or fallback. Physical-memory
 compression keeps its independent store, compaction below 48 MiB and
 optional SD spill (`memory_pack_card_mib`, default 0, threshold
 `memory_pack_card_below`, default 128 MiB). All shipped profiles that enable
-SD spill use 512 MiB (8192 slots). Each profile keeps its own pressure
+SD spill use 512 MiB (16384 half-slots in the packed log). Each profile keeps its own pressure
 threshold. Omitted or zero capacity leaves spill disabled. Existing SD
 configurations keep their saved value until `game.ini` is updated.
+
+`raw_spill_rate = auto | 1 | 2 | 4 | 8` limits how quickly stable,
+incompressible cold pages enter staging when SD spill is enabled. Values
+are in MiB/s. Each window lasts 250 ms and each chunk is 64 KiB.
+
+| Rate | Chunks per window | Pending limit | Minimum cold age |
+| --- | --- | --- | --- |
+| `auto` (default) | 4 / 8 / 16 | 8 / 12 / 16 | 15 / 10 / 6 s |
+| `1` | 4 | 4 | 15 s |
+| `2` | 8 | 8 | 15 s |
+| `4` | 16 | 16 | 15 s |
+| `8` | 32 | 32 | 15 s |
+
+Automatic mode raises the ceiling as pressure rises. During rapid refaults
+it keeps the 15-second minimum, with higher tiers available when SD load and
+free space permit. Manual rates ignore RAM churn. Demand reads have priority,
+and synchronous RomFS reads pause manual admission. Unused quota expires at
+the window boundary. Manual spill requires an aligned pair on packed logs
+and stops at 75% occupancy including reservations. Smaller staging layouts
+cap the pending limit at their available cold slots. Writes still use at
+most 16 records per batch. Actual throughput depends on SD and game activity.
+
+An explicit rate, including `auto`, overrides `raw_spill_adaptive = on | off`.
+Settings take precedence over the game profile. An unmarked `settings.ini`
+can inherit a missing rate from `settings.ext.ini`. If all omit the rate,
+`on` or omission selects automatic mode. Legacy `off` in either the effective
+settings or the game profile fixes the quota at four chunks with eight
+pending and a 15-second minimum. Unsupported rates produce a diagnostic.
+
+The packed log fills isolated 32 KiB holes before splitting
+another aligned pair. `free_pairs` counts the remaining full 64 KiB slots
+in that layout, not the total number of free half-slots.
+
+Temporary synchronous IPC buffers spanning at most 4 MiB after 64 KiB
+alignment can restore already allocated memory down to 4 MiB free. The
+allowance does not extend to persistent mappings, GPU backing or new
+physical allocations. Those retain the 16 MiB fault reserve.
 
 Both lazy-heap store sizes allow ordinary CPU copies to share the last
 4 KiB page in 512-byte units. The length header is included. GPU-tagged
@@ -384,8 +431,8 @@ of two. GPU-tagged copies and the restore reserve stay in RAM.
 
 Ordinary heap writes stop at 75% slot occupancy. A map or GPU pressure
 request with at most 16 MiB free permits a heap batch of up to four eligible
-copies through 87.5% occupancy. At 512 MiB the two limits are 6144 and 7168
-slots. A pending read or busy writer defers the request. Memory recovery
+copies through 87.5% occupancy. At 512 MiB the two packed-log limits are
+12288 and 14336 half-slots. A pending read or busy writer defers the request. Memory recovery
 above 16 MiB cancels it. An early scan cannot increment page age. This
 preserves the 3 GiB cumulative heap write limit and leaves the final eighth
 of the log available to other spill paths. Count RAM released only after verification.
@@ -429,6 +476,8 @@ the GPU and timing keys:
 | `gpu_zcull_keep = off \| on` | Default `off`. Reuse identical render target bindings when depth storage and views are unchanged. Does not enable ZCull on queues disabled by `gpu_zcull`. |
 | `tiled_data = init \| use` | Default `init` converts packaged and block-compressed assets during texture creation. With `use`, first descriptor registration, command recording, address export or texel access triggers conversion. |
 | `gpu_tiled_cache = off \| on \| alternate \| mrt` | Default `off` ignores game cache actions. `on` follows them and `alternate` switches each frame pacing window. Experimental `mrt` forces caching on eligible 2D passes with at least two color targets. Check the forced pass count in the frame pacing summary. |
+| `gpu_shader_warm = off \| on` | Default `off` retains prefetch on registration. `on` reads the first 2,048 distinct keys in the game's `shaders-warm.txt` in first-use order. The supervisor appends new loads periodically and at shutdown. The background reader gets up to two entries and 256 KiB at device creation and per present, leaves 12 MiB of heap free and yields to demand reads. A draw can load a missing entry immediately. |
+| `gpu_point_fold = off \| on` | Default `off`. Enable six direct triangle draws for depth-only six-layer targets with a validated pass-through `shaders.gsfold` recipe, relative layers starting at zero and viewport mask `0x3f`. Works with `gpu_gs_fold = off`. When both are on, these targets use the stricter point checks. Unrecognized face transforms, unsafe shader stores and incompatible viewports keep the geometry stage. |
 | `gpu_gs_fold = on \| off` | geometry shaders that only copy a triangle into several layers, such as a shadow map's, run as plain draws, which is much faster (default `on`). It uses the list `shaders.gsfold` the shader build writes next to the pack |
 | `present_pacing = on \| off` | the game starts its next frame later when it would only wait for the screen, so input shows up sooner (default `off`) |
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |
@@ -477,23 +526,29 @@ and video surfaces retain their existing paths. Check `deferred`,
 `converted_on_use` (including reused spans), `skipped_unused` and cumulative
 `raw_swap` time. The old flush and late-page paths still handle later data.
 
-### Menu memory and dynamic scene control
+### Dynamic scene control
 
-`menu_memory = OFFSET SIZE` requests a range of the lazy heap in bytes.
-Use up to eight non-overlapping, 4 KiB-aligned ranges in priority order.
-Use only known GPU or audio buffers for the selected build. Stack mirrors
-and permission changes cannot use isolated transfer memory. Verify that
-each device mapping stays within one memory type.
+Two independent controls for dynamic resolution default to `on`. Set either
+one to `off` in a profile or in `settings.ini` to disable it on the next
+launch. Both files must allow a feature for it to run.
 
-With at least one `menu_memory` range, `memory = lazy` and 64 KiB chunks,
-the runtime reserves a separate game-visible view automatically, even with
-`lazy_alias = off`. A helper lends whole ranges while leaving at least
-128 MiB for HOME and applets at allocation time. The kernel closes the
-session when the title exits or crashes, releasing the helper. Chunks touching a loan
-stay out of reclaim and compression. If no range can be lent, the game
-keeps the direct heap. Physical mappings outside the lazy heap are unchanged.
-Install a rebuilt title with the helper SVCs in its NPDM before using this
-feature for the first time.
+- `live_model = on|off` applies to the runtime's `scene_size` live width
+  and height. After two clean frames at a new size, it estimates fixed and
+  pixel-dependent costs. Repeated errors above 25% discard the fit. Two
+  frames at 112% of budget can trigger a drop. Milder overload needs three.
+  If fixed work alone exceeds the aim and shrinking saves less than 1.5%
+  of the budget per step, the controller keeps the current size. `off`
+  restores the width-squared estimate and three-frame threshold.
+- `live_fg_budget = on|off` reserves time for active frame generation in
+  the load used by live size and `scene_gpu_time`. The reserve tracks
+  measured GPU work and recent repeated refreshes. The controller takes
+  the larger of that reserve and filtered non-GPU delay, capped at a
+  quarter of the frame budget. Paused or inactive generation reserves zero.
+
+The frame pacing report shows fixed and full-size pixel costs on the
+normalized 60 Hz scale, cumulative `fast_downs` and `fixed_stops`, average
+`fg_reserve_us` and combined headroom, and GPU-late repeats (`fg_late`)
+for the reporting window.
 
 `dyn_ctl = OFFSET` selects an eight-byte-aligned pointer slot relative to
 `main`. Zero or omission disables the controller. Pair this key with the
@@ -526,6 +581,25 @@ counts physical barriers and `barriers_elided` counts skips by the new
 coverage check. Work, descriptor changes and command list boundaries
 invalidate reuse. Copy transitions, pending compute, image-store
 writebacks, L2 operations and draw timing keep their synchronization.
+
+Version-specific memory hooks default to `off`. Use them only with verified
+function entry points and matching calling conventions in the selected `main`.
+Both thresholds are in MiB, from 1 to 999.
+
+- `page_cache = on main+<hook_off> <expected_word> <flush_off> <min_free_mib>`
+  forwards `void ensure_room(uintptr_t cache, uint64_t want)` unchanged.
+  The legacy helper offset and threshold remain accepted for compatibility.
+  The runtime leaves eviction and byte accounting to the original routine.
+  Its helper takes a sub-arena, byte count and pointer to an arena index,
+  and returns the number of bytes freed. `page_cache_flushes` stays zero.
+- `collect_calm = on main+<gc_enter_off> <old1> main+<gc_try_off> <old2> [min_free_mib]`
+  wraps `void conditional(uintptr_t engine)` and `void force(uintptr_t engine,
+  uint64_t full)`. The second wrapper always forwards the request. Bit zero
+  of `full` forces the next conditional check through. Other conditional
+  checks may be deferred for up to five seconds after the last forwarded
+  check during active presentation. A frame gap of at least 250 ms, a failed
+  memory query or free memory below the threshold (default 256 MiB) bypasses
+  deferral. `collect_calm_deferred` counts skipped checks.
 
 The `fastload:` frame pacing line reports cumulative attempts and fallbacks
 when the counters change. Bytes count successful accelerated calls only.

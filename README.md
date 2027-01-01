@@ -26,7 +26,7 @@ For DLC from your own dump, see the [desktop guide](docs/gui.md). Rebuild wrappe
 | --- | --- |
 | **Upstream profiles** | Pokopia 3.0.0, Mario Tennis Fever, Fast Fusion, Donkey Kong Bananza (experimental, needs overclocking), Mewgenics |
 | **This fork (hardware-tested)** | [Fire Emblem: Fortune's Weave](#fire-emblem-fortunes-weave-update-111) (Update 1.1.1), [Persona 3 Reload](#persona-3-reload-update-262144) (Update 262144) |
-| **This fork (early / experimental profiles)** | Orbitals, PRAGMATA, Splatoon Raiders, The Legend of Zelda: Ocarina of Time |
+| **This fork (early / experimental profiles)** | Orbitals, PRAGMATA, Resident Evil 7 biohazard Gold Edition, The Adventures of Elliot: The Millennium Tales |
 
 The desktop app shows experimental profiles by default. To hide them, choose
 **Settings > Experimental > Hidden**.
@@ -67,8 +67,8 @@ The desktop app shows experimental profiles by default. To hide them, choose
   `vibration = soft`.
 - **Frame generation (`limitlessNX` / LSFG3).** Opt-in frame generation
   is available for Pokopia, Donkey Kong Bananza, Fire Emblem: Fortune's
-  Weave, Persona 3 Reload, PRAGMATA and Splatoon Raiders. Supply your own `Lossless.dll` (Lossless Scaling
-  3.2.2 or 3.3) in the desktop app to generate
+  Weave, Persona 3 Reload, PRAGMATA and The Adventures of Elliot. Supply your
+  own `Lossless.dll` (Lossless Scaling 3.2.2 or 3.3) in the desktop app to generate
   `limitlessnx-network.pack` locally, then switch between **Quality**
   and **Performance** in Switch Settings. Choose 60, 45, 30 or Auto for
   the output FPS target.

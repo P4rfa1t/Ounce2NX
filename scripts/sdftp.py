@@ -1198,8 +1198,7 @@ def cmd_ls(card, args):
 
 # Profile keys copied to game.ini as they are (the runtime checks them).
 MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "lazy_block_free_mib",
-               "zram_hot_backoff",
-               "zram_store_mib", "zram_applet_mib", "gpu_map_headroom_mib",
+               "zram_hot_backoff", "zram_store_mib", "gpu_map_headroom_mib",
                "gpu_cold", "gpu_cold_pools", "gpu_late_textures", "memory_pack_early",
                "ram_compression", "reclaim_urgent_below_mib", "memory_wait_wake", "gpu_map_quick",
                "gpu_map_first", "gpu_map_buffer_headroom_mib", "shader_prefetch_mib",
@@ -1228,9 +1227,12 @@ GSFOLD_MAGIC = b"O2NGSFD1"  # O2N_GSFOLD_MAGIC
 
 def read_profile(path):
     prof = {}
-    for _, line in profile_lines(path):  # refuses gone keys (o2n_profile.GONE_KEYS)
+    for at, line in profile_lines(path):  # refuses gone keys (o2n_profile.GONE_KEYS)
         k, v = line.split("=", 1)
-        prof[k.strip()] = v.split(" #", 1)[0].strip()
+        k = k.strip()
+        if k.startswith(("menu_", "zram_")) and k not in MEMORY_KEYS and k not in dict(CHOICE_KEYS):
+            die("%s: unknown memory setting %s" % (at, k))
+        prof[k] = v.split(" #", 1)[0].strip()
     for k in ("name", "folder", "title_id"):
         if not prof.get(k):
             die("profile %s has no %s" % (path, k))
@@ -2522,9 +2524,6 @@ def ini_text(profile, exefs=None, dump=True):
             die("gpu_queue_scratch_kib must be 0 or 8 to 128")
     if prof.get("zram_store_mib", "32") not in ("32", "64"):
         die("zram_store_mib must be 32 or 64")
-    applet = prof.get("zram_applet_mib", "0")
-    if not re.fullmatch(r"0|[1-9][0-9]{0,2}", applet) or int(applet) > 192:
-        die("zram_applet_mib must be 0 to 192")
     if "temporary_storage" in prof:
         try:
             size = int(prof["temporary_storage"], 0)
@@ -2533,19 +2532,6 @@ def ini_text(profile, exefs=None, dump=True):
         if size < 0 or size > 1 << 32 or size % 0x4000:
             die("temporary_storage must be a multiple of 0x4000 up to 4 GiB")
     mem = [(k, prof[k]) for k in MEMORY_KEYS if prof.get(k)]
-    places = []
-    for at, value in read_key_lines(profile, "menu_memory"):
-        fields = value.split()
-        if len(fields) != 2 or not all(re.fullmatch(r"0[xX][0-9a-fA-F]+|0|[1-9][0-9]*", f)
-                                       for f in fields):
-            die("%s: menu_memory needs OFFSET SIZE" % at)
-        offset, size = (int(f, 0) for f in fields)
-        end = offset + size
-        if not size or (offset | size) & 4095 or end >= 1 << 64 or len(places) >= 8 or any(
-                offset < hi and lo < end for lo, hi in places):
-            die("%s: menu_memory allows up to eight disjoint, page-aligned ranges" % at)
-        places.append((offset, end))
-        mem.append(("menu_memory", "0x%x 0x%x" % (offset, size)))
     for at, value in read_key_lines(profile, "dyn_ctl")[-1:]:
         if not re.fullmatch(r"0[xX][0-9a-fA-F]+|0|[1-9][0-9]*", value) or (
                 int(value, 0) > 0xffffffff or int(value, 0) & 7):

@@ -1435,13 +1435,13 @@ XLATE = ROOT / "external" / "xlate" / "o2n_xlate.dll"
 
 class P3RHotspotTests(unittest.TestCase):
     HEAVY_SCENE = {
-        "73850d6671499cea": ("cd421f959352d9e4", None, "@sfilter:fast"),
-        "c58b92d765b17873": ("ba8998514707b392", None, "@sfilter:fast"),
-        "65b5d4cd8a4ac5c1": ("01d25c38c4a247c0", None, "@sfilter:fast"),
-        "c7138bfac2562cb8": ("ae4cb48a46d25728", None, "@sfilter:fast"),
+        "73850d6671499cea": ("1ad57f7069b4fdf9", None, "@sfilter:fast"),
+        "c58b92d765b17873": ("0a451fbf706abe0e", 42, "@sfilter:fast"),
+        "65b5d4cd8a4ac5c1": ("0ed9437f4fbd3053", 38, "@sfilter:fast"),
+        "c7138bfac2562cb8": ("9af81cba4395a799", 37, "@sfilter:fast"),
         "d95fb16baaed931d": ("e84e4d4c8e2d65f0", 72, "@gbuffer:fast"),
         "3dcbc93e7e5ca0d5": ("a002912294c42838", 70, "@gbuffer:fast"),
-        "4ebcf1b0b0518298": ("caddc52f08db1685", None, "@contact:off"),
+        "4ebcf1b0b0518298": ("5600b657e8f68a98", 60, "@contact:off"),
     }
 
     @classmethod

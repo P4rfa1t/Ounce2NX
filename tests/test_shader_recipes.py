@@ -258,6 +258,7 @@ class P3RSingleShaderTests(unittest.TestCase):
             [(key, dest, p3r.RULES[key, "@reflect:off"][1]) for key, dest in pairs],
             [("da326343f500e654", "4ae04b80b2713e7a", p3r.environment_diffuse),
              ("b6e377d0c80a4e27", "d0aaef75100f12d2", p3r.capture_diffuse),
+             ("51845d1bc2756cb8", "0763ca9c39d80956", p3r.capture_black),
              ("871b30ec40a639db", "4e22f13327093555", p3r.reflection_off)])
         for key, dest in pairs:
             expected, transform = p3r.RULES[key, "@reflect:off"]
