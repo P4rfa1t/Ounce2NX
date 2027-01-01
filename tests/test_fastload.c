@@ -84,5 +84,13 @@ int main(void)
     assert(s.unpack_calls == 11 && s.unpack_fallbacks == 9);
     assert(s.unpack_busy == 1 && s.unpack_format == 5 && s.unpack_size == 2 && s.unpack_err == 1);
     assert(s.unpack_in_bytes == 20 && s.unpack_out_bytes == 10);
+
+    /* A final stored block with LEN = 5 and its 16-bit complement. */
+    uint8_t stored[] = {0x01, 0x05, 0x00, 0xfa, 0xff, 'h', 'e', 'l', 'l', 'o'};
+    memset(data, 0, 5);
+    assert(o2n_fast_unpack(42, data, 5, stored, sizeof(stored), 0, -15));
+    assert(!memcmp(data, "hello", 5));
+    stored[3] ^= 1;
+    assert(!o2n_fast_unpack(42, data, 5, stored, sizeof(stored), 0, -15));
     return 0;
 }
