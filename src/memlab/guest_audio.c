@@ -170,6 +170,11 @@ fail:
     return false;
 }
 
+uint64_t o2n_lab_audio_bytes(void)
+{
+    return atomic_load(&streamed);
+}
+
 bool o2n_lab_audio_step(unsigned sec)
 {
     if (!thread_started) return false;
