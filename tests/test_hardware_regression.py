@@ -15,24 +15,25 @@ class HardwareRegressionTests(unittest.TestCase):
             path = Path(tmp)
             (path / 'last.log').write_text(
                 'I Ounce2NX x runtime (build abc123)\n'
+                'I firmware 1, game folder "the-adventures-of-elliot-the-millennium-tales"\n'
                 'I frame pacing: frames 1-10: 25.0 ms between presents on average; under 20 ms 1, 20-34 8, 34-50 1, 50-67 0, 67-100 0, 100-200 0, 200 or more 0\n'
                 'I memory: least free 50 MiB since the last status line\n'
                 'I memory zram: stored 5 chunks (10 MiB -> 3 MiB, net saved 7 MiB), faults 2, incompressible skips 0, write-race aborts 0, slabs 1 MiB, failures 0\n'
                 'I zram card: spilled_chunks=3, staged_back=2, card_bytes=40, card_io_errors=0, flushes=1, flush_errors=0\n', encoding='utf-8')
-            s = hw.snapshot(path, 'raiders', 'same')
+            s = hw.snapshot(path, 'elliot', 'same')
             self.assertEqual(s['outcome'], 'unknown')
             self.assertEqual(s['frame_p95_ms_bounds'], [34, 50])
             self.assertEqual(s['metrics']['frame_mean_ms'], 25)
             self.assertEqual(s['metrics']['zram_saved_mib'], 7)
             self.assertEqual(s['metrics']['card_bytes'], 40)
             (path / 'last-summary.txt').write_text('Game ran and stopped: out of memory at x', encoding='utf-8')
-            self.assertEqual(hw.snapshot(path, 'raiders', 'same')['outcome'], 'oom')
+            self.assertEqual(hw.snapshot(path, 'elliot', 'same')['outcome'], 'oom')
             (path / 'last-summary.txt').write_text('Game ran and stopped: break at x', encoding='utf-8')
-            self.assertEqual(hw.snapshot(path, 'raiders', 'same')['outcome'], 'crash')
+            self.assertEqual(hw.snapshot(path, 'elliot', 'same')['outcome'], 'crash')
             (path / 'last-summary.txt').write_text('Game ran and stopped: exit at x', encoding='utf-8')
-            self.assertEqual(hw.snapshot(path, 'raiders', 'same')['outcome'], 'unknown')
+            self.assertEqual(hw.snapshot(path, 'elliot', 'same')['outcome'], 'unknown')
             with self.assertRaises(ValueError):
-                hw.snapshot(path, 'raiders', 'same', 'different')
+                hw.snapshot(path, 'elliot', 'same', 'different')
 
     def test_comparison_and_missing(self):
         base = {'schema': 1, 'scene': 'fe', 'config': 'x', 'build_id': 'a', 'outcome': 'exit', 'metrics': {'frame_mean_ms': 10}}

@@ -2,6 +2,7 @@
 // Settings: where files go, how shader packs are built, which games show,
 // and the Ounce2NX source in use.
 #include <algorithm>
+#include <filesystem>
 #include <memory>
 #include <thread>
 
@@ -11,6 +12,11 @@
 #include "pick.hpp"
 #include "screens.hpp"
 #include "widgets.hpp"
+
+extern "C" {
+#include "o2n/dump.h"
+#include "o2n/settings_model.h"
+}
 
 namespace o2n::gui
 {
@@ -55,6 +61,40 @@ int number(const std::string& v, int lo, int hi)
     int n = std::stoi(v);
     return n >= lo && n <= hi ? n : -1;
 }
+
+// Edit only the selected file. A game row always shows its own override,
+// even if the card-wide choice would produce the same rate at launch.
+class SpillRow : public ListRow
+{
+  public:
+    SpillRow(const std::string& title, const std::string& folder)
+        : ListRow(title, 0)
+    {
+        const std::string path = folder + "/" O2N_SETTINGS_NAME;
+        O2nConfig cfg;
+        if (!o2n_config_load(&cfg, path.c_str())) {
+            setNote(ui::tr("gui/swap/read_failed"), color::bad());
+            return;
+        }
+        selected = o2n_raw_spill_choice(&cfg);
+        control = new Select({ui::tr("gui/swap/default"), ui::tr("gui/swap/auto"),
+                              ui::trf("gui/swap/rate", 1), ui::trf("gui/swap/rate", 2),
+                              ui::trf("gui/swap/rate", 4), ui::tr("gui/swap/experimental")},
+                             selected, [this, path](int i) {
+            if (o2n_raw_spill_save(path.c_str(), i)) {
+                selected = i;
+            } else {
+                control->setChosen(selected);
+                alert(ui::tr("gui/swap/save_failed"), path);
+            }
+        });
+        add(control);
+    }
+
+  private:
+    int selected;
+    Select* control;
+};
 
 class SettingsTab : public brls::Box
 {
@@ -130,6 +170,23 @@ class SettingsTab : public brls::Box
         speedRow->add(speedChoice);
         l->addView(speedRow);
 
+        l = group(ui::tr("gui/swap/section"));
+        card = pathField(ui::tr("gui/swap/card"), [this](auto done) {
+            pickFolder(ui::tr("gui/console/card_picker"), cardRoot, done);
+        }, [this, a = alive](const std::string& typed) {
+            if (*a) {
+                showCard(typedPath(typed));
+            }
+        });
+        cardRow = (new ListRow(ui::tr("gui/release/sd_card")))->fill(card.box);
+        l->addView(cardRow);
+        rates = new List();
+        col->addView(rates);
+        // Start with the card selected in Console, without changing the transfer method.
+        if (std::filesystem::u8path(settings().via).is_absolute()) {
+            showCard(settings().via);
+        }
+
         // Games whose profile is still being made.
         l = group(o2n::ui::tr("gui/app/games"));
         l->addView((new ListRow(o2n::ui::tr("gui/release/show_experimental_games")))
@@ -181,6 +238,36 @@ class SettingsTab : public brls::Box
     Button* start;
     Button* stop;
     Problem* problem;
+    std::string cardRoot;
+    PathField card;
+    ListRow* cardRow;
+    List* rates;
+
+    void showCard(const std::string& path)
+    {
+        namespace fs = std::filesystem;
+        clear(rates, card.field);
+        cardRoot = path;
+        card.field->setText(path);
+        cardRow->setNote("");
+        if (path.empty()) {
+            return;
+        }
+        std::error_code ec;
+        auto root = fs::u8path(path) / "switch" / "ounce2nx";
+        if (!fs::is_directory(root, ec)) {
+            cardRow->setNote(ui::tr("gui/swap/missing"), color::bad());
+            return;
+        }
+        cardRow->setNote(ui::tr("gui/swap/help"));
+        rates->addView(new SpillRow(ui::tr("gui/swap/global_rate"), root.generic_u8string()));
+        const std::string games = (root / "games").generic_u8string();
+        char names[128][O2N_NAME_MAX];
+        int count = o2n_dump_list(games.c_str(), names, 128);
+        for (int i = 0; i < count; ++i) {
+            rates->addView(new SpillRow(names[i], games + "/" + names[i]));
+        }
+    }
 
     List* group(const std::string& title)
     {

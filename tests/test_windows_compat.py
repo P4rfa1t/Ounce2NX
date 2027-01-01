@@ -173,7 +173,7 @@ class ShaderSwapTests(TemporaryTreeTests):
         swap_file = patches / "shadow.ini"
         sdftp = o2n_engine.script("sdftp", "sdftp.py")
         limit = sdftp.SHADER_SWAP_MAX
-        self.assertEqual(limit, 512)
+        self.assertEqual(limit, 2048)
         swaps = [f"shader_swap = {i:016x} {i + limit:016x}" for i in range(1, limit + 2)]
 
         swap_file.write_text("\n".join(swaps[:limit]) + "\n", encoding="utf-8")
@@ -183,9 +183,10 @@ class ShaderSwapTests(TemporaryTreeTests):
                           if line.startswith(b"shader_swap = ")], swaps[:limit])
 
         swap_file.write_text("\n".join(swaps) + "\n", encoding="utf-8")
-        with redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
-                self.assertRaises(SystemExit):
+        err = StringIO()
+        with redirect_stdout(StringIO()), redirect_stderr(err), self.assertRaises(SystemExit):
             sdftp.ini_text(str(profile))
+        self.assertIn("2049 shader_swap lines; the runtime takes at most 2048", err.getvalue())
 
 
 class SceneAntiAliasingTests(TemporaryTreeTests):

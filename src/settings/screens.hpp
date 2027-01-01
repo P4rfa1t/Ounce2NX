@@ -42,6 +42,7 @@ void addAppTabs(Tabs* tabs);
 // A game's categories (game_tab.cpp); `first`: with System and About, as the
 // first screen.
 Tabs* gameTabs(int index, bool first);
+std::vector<std::string> rawSpillChoices(); // System and per-game Performance
 brls::View* makeSystemPage(); // console_tab.cpp
 brls::View* makeAboutPage();
 

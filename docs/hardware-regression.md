@@ -14,7 +14,6 @@ log. Time each action from the first controllable frame of its segment.
 
 | Scene | Repeatable sequence | Inspect during each run |
 | --- | --- | --- |
-| `raiders` | Wait 30 s at camp, enter the same large island, replay a fixed 60 s ink and swimming route, return to camp for 30 s, reload the island and repeat the 60 s route. | Reflections, ink seams, area and score, failed 64 KiB maps, pool restores, occupied slots and actual heap release. |
 | `elliot` | Wait 30 s before the known map boundary. Cross, stay for 60 s, return for 30 s and cross again for 60 s. | Missing characters or terrain, texture setting, first GPU fault and first incomplete dispatch, pool remaps. |
 | `fe` | Load the same battle, hold the initial view for 30 s, pan between the same two units for 60 s, replay the same combat animation, then leave the map view still for 60 s. | Lighting and audio, long gaps, supervisor progress, CPU and pause deltas. Keep audio pool presets separate. |
 | `p3r` | Play the same three clips without skipping. Load the same save, hold the view for 30 s, walk the same 60 s path and retrace it for 60 s. | Audio sync, white textures, scene size changes, GPU time and long frames. |
@@ -37,8 +36,8 @@ reads local files only and refuses to overwrite a snapshot. On Windows use
 `py -3 -I -B -X utf8` in place of `python3 -I -B`.
 
 ```sh
-python3 -I -B scripts/hardware_regression.py import /path/to/run --scene raiders --config camp-v1-saveA-512 --out /path/to/baseline.json
-python3 -I -B scripts/hardware_regression.py import /path/to/new-run --scene raiders --config camp-v1-saveA-512 --out /path/to/current.json
+python3 -I -B scripts/hardware_regression.py import /path/to/run --scene elliot --config boundary-v1-saveA-768 --out /path/to/baseline.json
+python3 -I -B scripts/hardware_regression.py import /path/to/new-run --scene elliot --config boundary-v1-saveA-768 --out /path/to/current.json
 python3 -I -B scripts/hardware_regression.py compare /path/to/baseline.json /path/to/current.json --allow-build-change
 ```
 
@@ -87,12 +86,12 @@ for overflow. A watchdog gap measures elapsed time between samples. Inspect
 CPU and supervisor round deltas before attributing it to a reclaim pause.
 A checkpoint identifies unfinished work and cannot by itself prove causality.
 
-For Raiders, check `heap_pressure_requests` and `heap_pressure_deferred`
+For heap pressure, check `heap_pressure_requests` and `heap_pressure_deferred`
 against `heap_emergency_scans`, `heap_emergency_queued` and
 `heap_emergency_published`. `full`, `budget` and `empty` distinguish the
 slot limit, write limit and a scan ending without work. Compare verified
-`heap_released_kib` and the original failed map. Passing 6144 slots alone
-does not prove the 64 KiB allocation recovered.
+`heap_released_kib` and the original failed map. Slot occupancy alone cannot
+confirm that a failed 64 KiB allocation recovered.
 
 For the ordinary heap, compare `tail_live` copies with `tail_mapped` shared
 4 KiB pages and `tail_units` occupied 512-byte units. `tail_opened` and

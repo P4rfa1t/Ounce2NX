@@ -132,6 +132,22 @@ add_custom_command(OUTPUT "${O2N_FETCH}"
     COMMENT "Copying the download helper")
 add_custom_target(o2n_gui_resources DEPENDS "${O2N_RES_STAMP}" "${O2N_FETCH}")
 
+# The mounted SD card editor uses the same INI pair and choices as Settings.
+add_library(o2n_settings_model STATIC
+    ${O2N_ROOT}/src/common/config.c
+    ${O2N_ROOT}/src/common/dump.c
+    ${O2N_ROOT}/src/common/settings_model.c
+    ${O2N_ROOT}/src/common/pgate.c
+    ${O2N_ROOT}/src/common/upscale.c
+    ${O2N_ROOT}/src/common/util.c
+    ${O2N_ROOT}/src/common/log.c
+    ${O2N_ROOT}/src/common/patch.c
+    ${O2N_ROOT}/src/common/peek.c
+    ${O2N_ROOT}/src/common/bisect.c)
+target_include_directories(o2n_settings_model PUBLIC ${O2N_ROOT}/include)
+target_compile_features(o2n_settings_model PRIVATE c_std_11)
+target_compile_definitions(o2n_settings_model PRIVATE _GNU_SOURCE _FILE_OFFSET_BITS=64)
+
 # --- the app ----------------------------------------------------------------
 add_executable(ounce2nx-gui
     main.cpp
@@ -165,7 +181,7 @@ if(MSVC)
 else()
     target_compile_options(ounce2nx-gui PRIVATE -Wall -Wno-unused-parameter)
 endif()
-target_link_libraries(ounce2nx-gui PRIVATE borealis)
+target_link_libraries(ounce2nx-gui PRIVATE borealis o2n_settings_model)
 if(WIN32)
     target_link_libraries(ounce2nx-gui PRIVATE ole32 shell32 uuid setupapi cfgmgr32)
     # A Windows program: no console window behind it (SDL's WinMain calls

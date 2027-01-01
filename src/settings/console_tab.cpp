@@ -73,6 +73,7 @@ class SystemPage : public Pane
                 updateGames();
                 showTitles();
                 showKeys(); // copied while Transfer files was open
+                showSpill();
             });
         }
         last = new Row(o2n::ui::tr("o2n/system/last_run"), Row::Kind::Action);
@@ -89,6 +90,23 @@ class SystemPage : public Pane
         logs->setHelp(o2n::ui::tr("o2n/release/logs_and_glitch_captures_of_all_games"));
         logs->onPress([this] { askDeleteLogs(); });
         add(logs);
+        group(tr("o2n/swap/section"));
+        spill = new Row(tr("o2n/swap/global_rate"), Row::Kind::Setting);
+        spill->setHelp(tr("o2n/swap/help"));
+        spill->onPress([this] {
+            openList(tr("o2n/swap/global_rate"), rawSpillChoices(), spillChoice,
+                     [this](int i) { spillFailed = !o2n_raw_spill_save(spillPath.c_str(), i); },
+                     [this](int) {
+                         showSpill();
+                         if (spillFailed) {
+                             spillFailed = false;
+                             alert(tr("o2n/release/couldn_t_save_the_settings"),
+                                   tr("o2n/release/check_the_free_space_on_the_sd_card"));
+                         }
+                     });
+        });
+        add(spill);
+        showSpill();
         showTitles();
         showLast();
         showRunning();
@@ -107,6 +125,20 @@ class SystemPage : public Pane
   private:
     Row *last, *running, *logs, *update = nullptr, *titles = nullptr, *keys = nullptr;
     std::string lastName, lastWords, lastReason;
+
+    Row* spill;
+    const std::string spillPath = root() + "/" O2N_SETTINGS_NAME;
+    int spillChoice = 0;
+    bool spillFailed = false;
+
+    void showSpill()
+    {
+        O2nConfig cfg;
+        bool ok = o2n_config_load(&cfg, spillPath.c_str());
+        spillChoice = (int)o2n_raw_spill_choice(&cfg);
+        spill->setValue(ok ? rawSpillChoices()[spillChoice] : "", spillChoice != 0);
+        spill->setLocked(ok ? "" : tr("o2n/release/settings_read_failed"));
+    }
 
     void showUpdate()
     {

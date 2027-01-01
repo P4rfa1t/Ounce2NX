@@ -1,4 +1,14 @@
 {
+  "swap": {
+    "section": "内存 / SD 卡交换",
+    "raw_spill_rate": "原始页换出限速",
+    "global_rate": "全局原始页换出限速",
+    "default": "默认",
+    "auto": "自动 (1–4 MiB/s)",
+    "rate": "{0} MiB/s",
+    "experimental": "8 MiB/s (实验)",
+    "help": "限制不可压缩页面换出到 SD 卡的速率。按需读取和 RomFS 读取优先，手动档仅换出已冷却至少 15 秒的页面。"
+  },
   "common": {
     "title": "Ounce2NX 设置",
     "auto": "自动",

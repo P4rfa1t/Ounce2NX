@@ -1,6 +1,7 @@
 import contextlib
 import io
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -40,6 +41,30 @@ class Deployment(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 sdftp.available_swaps('.', prof, [optional, optional.split(' ', 1)[1]])
             self.assertEqual(sdftp.available_swaps('.', {}, [optional]), [optional])
+
+    def test_all_optional_swaps_missing_from_pack(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict('os.environ', O2N_STRICT_SWAPS='0'), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            folder = Path(tmp)
+            (folder / 'profile.ini').write_text('name = Test\nfolder = sample\ntitle_id = 1\n')
+            pack = folder / 'shaders.pack'
+            pack.write_bytes(struct.pack('<8sI4xQII', sdftp.PACK_MAGIC, 1, 1, 32, 4) + b'data')
+            (folder / 'local.ini').write_text(f'shader_pack = {pack}\n', encoding='utf-8')
+            (folder / 'patches').mkdir()
+            patch_file = folder / 'patches' / '37-ambient-occlusion.ini'
+            lines = ('option = ao:fast on Fast\noption = ao:off off Off\n'
+                     'shader_swap = @ao:fast 0000000000000001 0000000000000002\n'
+                     'shader_swap = @ao:off 0000000000000001 0000000000000003\n')
+            patch_file.write_text(lines)
+            _, data = sdftp.ini_text(tmp)
+            self.assertIn('skipping missing optional shader_swap targets', err.getvalue())
+            self.assertNotIn(b'shader_swap =', data)
+            self.assertIn(b'option = ao:fast on Fast', data)
+
+            patch_file.write_text(lines + 'unhandled_key = on\n')
+            with self.assertRaises(SystemExit):
+                sdftp.ini_text(tmp)
+            self.assertIn('would leave out unhandled_key', err.getvalue())
 
     def test_fourth_core_ini(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):

@@ -1,4 +1,14 @@
 {
+  "swap": {
+    "section": "Memory / SD swap",
+    "raw_spill_rate": "Raw spill rate",
+    "global_rate": "Global raw spill rate",
+    "default": "Default",
+    "auto": "Auto (1–4 MiB/s)",
+    "rate": "{0} MiB/s",
+    "experimental": "8 MiB/s (Experimental)",
+    "help": "Caps SD swap writes for incompressible pages. Demand and RomFS reads take priority. Fixed rates require 15 seconds of inactivity."
+  },
   "common": {
     "title": "Ounce2NX settings",
     "auto": "Auto",

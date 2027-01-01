@@ -8,8 +8,9 @@ import sys
 from pathlib import Path
 
 SCENES = {
-    'raiders': 'splatoon-raiders', 'fe': 'fire-emblem-fortune-s-weave',
-    'p3r': 'persona-3-reload', 'elliot': 'the-adventures-of-elliot-the-millennium-tales',
+    'fe': 'fire-emblem-fortune-s-weave',
+    'p3r': 'persona-3-reload',
+    'elliot': 'the-adventures-of-elliot-the-millennium-tales',
 }
 SETTINGS = ('render', 'upscaling', 'dynamic', 'dynamic_floor', 'texture_size', 'fps_limit',
             'video_capture', 'frame_generation', 'frame_generation_target', 'performance_profile',

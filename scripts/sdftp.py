@@ -1203,6 +1203,7 @@ MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "lazy_block_free_mib
                "gpu_cold", "gpu_cold_pools", "gpu_late_textures", "memory_pack_early",
                "ram_compression", "reclaim_urgent_below_mib", "memory_wait_wake", "gpu_map_quick",
                "gpu_map_first", "gpu_map_buffer_headroom_mib", "shader_prefetch_mib",
+               "gpu_shader_warm", "gpu_point_fold",
                "shader_memory_compact", "gpu_queue_scratch_kib") + o2n_profile.RUNTIME_KEYS
 PACK_NAME = "shaders.pack"  # O2N_PACK_NAME in include/o2n/nvn_pack.h
 PACK_PART_FMT = "shaders.%d.pack"  # O2N_PACK_PART_FMT
@@ -2067,12 +2068,12 @@ def read_patches(path):
 
 
 SWAP_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16}) ([0-9a-fA-F]{16})(?: .*)?")
-SHADER_SWAP_MAX = 512  # O2N_SHADER_SWAP_MAX
+SHADER_SWAP_MAX = 2048  # O2N_SHADER_SWAP_MAX
 DEPTH_OFF_RE = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16})(?: .*)?")
 SHADER_DEPTH_OFF_MAX = 64  # O2N_SHADER_DEPTH_OFF_MAX
 
 
-OPTION_NOTE_MAX = 96  # O2N_OPTION_NOTE_MAX
+OPTION_NOTE_MAX = 128  # O2N_OPTION_NOTE_MAX
 
 
 def read_option_extras(path, opts):
@@ -2128,13 +2129,14 @@ def read_option_extras(path, opts):
 def shader_replay_text(path):
     lines = []
     replacements, covers = set(), set()
-    for key in ("gpu_2pass_blur", "gpu_unseen"):
+    for key in ("gpu_2pass_blur", "gpu_unseen", "gpu_quad_clear", "gpu_present_direct"):
         for at, value in read_key_lines(path, key):
             if value not in ("on", "off"):
                 die(f"{at}: {key} must be on or off")
             lines.append(f"{key} = {value}")
     for key, low, high, seen in (("shader_2pass", 3, 3, replacements),
                                  ("shader_split", 3, 9, replacements),
+                                 ("quad_clear_zero", 2, 2, set()),
                                  ("unseen_cover_ps", 2, 2, covers)):
         for i, (at, value) in enumerate(read_key_lines(path, key)):
             if i >= 16:
@@ -2506,7 +2508,7 @@ def ini_text(profile, exefs=None, dump=True):
     if prof.get("name.zh-Hans"):
         info += "name.zh-Hans = %s\n" % prof["name.zh-Hans"]
     for key in ("memory_pack_early", "gpu_cold", "gpu_cold_pools", "gpu_late_textures",
-                "gpu_event_wake", "memory_hide_runtime"):
+                "gpu_event_wake", "memory_hide_runtime", "gpu_shader_warm", "gpu_point_fold"):
         if key in prof and prof[key] not in ("on", "off"):
             die("%s must be on or off" % key)
     if prof.get("game_version"):
@@ -2618,7 +2620,11 @@ def ini_text(profile, exefs=None, dump=True):
         info += "".join("code = %s\n" % v for v in code)
         print("game.ini: %d code line(s)" % len(code))
     info += shader_replay_text(profile)
-    swaps = available_swaps(profile, prof, read_shader_swaps(profile, options))
+    skipped_keys = set()
+    declared_swaps = read_shader_swaps(profile, options)
+    swaps = available_swaps(profile, prof, declared_swaps)
+    if declared_swaps and not swaps:
+        skipped_keys.add("shader_swap")  # All optional targets were unavailable.
     if swaps:
         info += ("# Shaders loaded as replacements from the pack while their option is on\n"
                  "# (include/o2n/config.h).\n")
@@ -2674,6 +2680,21 @@ def ini_text(profile, exefs=None, dump=True):
         info += "# The game's debug print, sent to the log (include/o2n/gamelog.h).\n"
         info += "".join("game_log = %s\n" % v for v in logs)
         print("game.ini: %d game_log line(s)" % len(logs))
+    for key in ("page_cache", "collect_calm"):
+        entries = read_key_lines(profile, key)
+        if not entries:
+            continue
+        at, value = entries[0]
+        site = r"main\+0x([0-9a-fA-F]{1,8}) 0x([0-9a-fA-F]{8})"
+        tail = (r"0x([0-9a-fA-F]{1,8}) [1-9][0-9]{0,2}" if key == "page_cache"
+                else site + r"(?: [1-9][0-9]{0,2})?")
+        m = re.fullmatch("on " + site + " " + tail, value)
+        if len(entries) != 1 or (value != "off" and (
+                not m or int(m[1], 16) % 4 or int(m[3], 16) % 4 or not int(m[2], 16)
+                or int(m[1], 16) == int(m[3], 16)
+                or not int(m[3 if key == "page_cache" else 4], 16))):
+            die(f"{at}: invalid or duplicate {key}")
+        info += f"{key} = {value}\n"
     for key in ("fast_unlock", "fast_unpack", "fast_unpack_format"):
         entries = read_key_lines(profile, key)
         if entries:
@@ -2863,6 +2884,13 @@ def ini_text(profile, exefs=None, dump=True):
         info += "# The Dynamic resolution setting's default (docs/profile.md).\n"
         info += "dynamic = %s\n" % dyn
         print("game.ini: dynamic = %s" % dyn)
+    rate = read_choice(profile, "raw_spill_rate", RAW_SPILL_RATES)
+    if rate:
+        info += "raw_spill_rate = %s\n" % rate
+    for key in ("live_model", "live_fg_budget", "raw_spill_adaptive"):
+        value = read_choice(profile, key, ("on", "off"))
+        if value:
+            info += "%s = %s\n" % (key, value)
     vib = read_choice(profile, "vibration", ("on", "half", "low", "soft", "off"))
     if vib:
         info += "# The Vibration setting's default (docs/profile.md).\n"
@@ -3007,7 +3035,7 @@ def ini_text(profile, exefs=None, dump=True):
                 die("%s: expected one %s value (%s)" %
                     (at, key, "uint32" if key == "diag_hold_frame" else "on or off"))
             info += "%s = %s\n" % (key, value)
-    check_all_written(profile, info)
+    check_all_written(profile, info, skipped_keys)
     return prof["folder"], info.encode()
 
 
@@ -3018,16 +3046,15 @@ BUILD_ONLY_KEYS = frozenset(o2n_profile.TITLE_KEYS + o2n_profile.LOCAL_KEYS +
                             o2n_profile.SHADER_BUILD_KEYS)
 
 
-def check_all_written(profile, info):
-    """Stops when a key of the profile has no line in the game.ini: each key
-    needs its own reader here, and one without would be left out without a
-    word."""
+def check_all_written(profile, info, skipped_keys=()):
+    """Require a game.ini line unless the reader explicitly filtered every row
+    for a key or the key is used only at build time."""
     written = {line.split("=", 1)[0].strip() for line in info.splitlines()
                if line and not line.startswith("#") and "=" in line}
     lost = {}
     for at, line in profile_lines(profile):
         k = line.split("=", 1)[0].strip()
-        if k not in written and k not in BUILD_ONLY_KEYS:
+        if k not in written and k not in skipped_keys and k not in BUILD_ONLY_KEYS:
             lost.setdefault(k, at)
     if lost:
         die("game.ini would leave out %s: scripts/sdftp.py does not write %s; add %s to "
@@ -3796,8 +3823,10 @@ def cmd_pull_modules(card, args):
 
 # The keys o2n_config_load reads (src/common/config.c); options are
 # "option = <name> on|off" lines.
+RAW_SPILL_RATES = ("auto", "1", "2", "4", "8")
 SETTINGS_KEYS = ("log_level", "svc_trace", "ipc_trace", "boot_stop", "retry_stop", "overlay",
                  "start_screen", "video_capture", "render", "upscaling", "dynamic", "dynamic_floor",
+                 "live_model", "live_fg_budget", "raw_spill_adaptive", "raw_spill_rate",
                  "texture_size", "ram_compression", "fourth_core", "frame_generation",
                  "frame_generation_target", "console_mode",
                  "performance_profile", "language", "docked_output", "fps_limit", "diagnostics",
@@ -3823,6 +3852,8 @@ def cmd_set(card, args):
                 if group and value == "on" and other != name and other.startswith(group):
                     edits.append(("option", other, "off"))
             edits.append(("option", name, value))
+        elif key == "raw_spill_rate" and value not in RAW_SPILL_RATES:
+            die("raw_spill_rate must be " + " or ".join(RAW_SPILL_RATES))
         elif key in SETTINGS_KEYS:
             edits.append((key, None, value))
         else:

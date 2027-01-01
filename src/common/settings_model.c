@@ -6,6 +6,48 @@
 #include "o2n/upscale.h"
 #include "o2n/util.h"
 
+static const uint8_t raw_spill_rates[] = {0, 1, 2, 4, 8};
+
+uint32_t o2n_raw_spill_choice(const O2nConfig *cfg)
+{
+    if (cfg->raw_spill_rate_set) {
+        for (uint32_t i = 0; i < O2N_ARRAY_SIZE(raw_spill_rates); i++) {
+            if (cfg->raw_spill_rate == raw_spill_rates[i]) {
+                return i + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+void o2n_raw_spill_set(O2nConfig *cfg, uint32_t choice)
+{
+    if (choice > O2N_ARRAY_SIZE(raw_spill_rates)) {
+        return;
+    }
+    /* An explicit choice replaces the old switch on disk. Keep the in-memory
+       state consistent with a reload if Default is chosen next. */
+    if (choice || cfg->raw_spill_rate_set) {
+        cfg->raw_spill_adaptive = true;
+    }
+    cfg->raw_spill_rate_set = choice != 0;
+    cfg->raw_spill_rate = choice ? raw_spill_rates[choice - 1] : 0;
+}
+
+bool o2n_raw_spill_save(const char *path, uint32_t choice)
+{
+    O2nConfig cfg, def;
+    if (choice > O2N_ARRAY_SIZE(raw_spill_rates) || !o2n_config_load(&cfg, path)) {
+        return false;
+    }
+    if (o2n_raw_spill_choice(&cfg) == choice) {
+        return true;
+    }
+    o2n_raw_spill_set(&cfg, choice);
+    o2n_config_defaults(&def);
+    return o2n_config_save_changed(&cfg, &def, path);
+}
+
 /* Whether option k changes anything itself: a patch, a shader swap, a
    shader_depth_off line, a gpu_max_anisotropy line or a scene AA line of
    its own. */

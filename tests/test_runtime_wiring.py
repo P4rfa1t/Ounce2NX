@@ -20,7 +20,7 @@ def read_repo(rel):
 
 class TestRuntimeWiring(unittest.TestCase):
     def test_surface_options_and_counters(self):
-        self.assertEqual(sdftp.SHADER_SWAP_MAX, 512)
+        self.assertEqual(sdftp.SHADER_SWAP_MAX, 2048)
         choices = dict(sdftp.CHOICE_KEYS)["gpu_own_compression"]
         self.assertEqual(tuple(choices), tuple(map(str, range(129))))
         self.assertIn("gi->gpu_own_compression", read_repo("src/runtime/boot.c"))
@@ -245,6 +245,24 @@ class TestRuntimeWiring(unittest.TestCase):
         self.assertIn("range_reclaim_until(addr, size, true, true, deadline)", mixed)
         self.assertIn("h->serial != serial", mixed)
         self.assertIn("range_covers(e, 0, h->size, 1) && !e->disp_only", mixed)
+
+
+    def test_live_settings(self):
+        profile = os.path.join(REPO, "games", "pokopia")
+        with sdftp.o2n_profile.public_profiles():
+            base = sdftp.profile_lines(profile)
+            for key in ("live_model", "live_fg_budget"):
+                self.assertIn(key, sdftp.SETTINGS_KEYS)
+                for value in ("on", "off", "auto"):
+                    line = f"{key} = {value}"
+                    with self.subTest(line=line), patch.object(
+                            sdftp, "profile_lines", return_value=base + [("test", line)]):
+                        if value == "auto":
+                            with self.assertRaises(SystemExit):
+                                sdftp.ini_text(profile, dump=False)
+                        else:
+                            ini = sdftp.ini_text(profile, dump=False)[1].decode()
+                            self.assertEqual(ini.count(line + "\n"), 1)
 
 
     def test_pause_rollback(self):

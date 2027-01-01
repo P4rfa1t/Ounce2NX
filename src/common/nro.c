@@ -563,7 +563,11 @@ uint32_t o2n_ro_map(O2nRo *ro, const O2nRoOps *ops, uint64_t nro_addr, uint64_t 
         .patch_addr = start,
     };
     char rerr[120] = "";
-    if (o2n_rewrite_apply(&t, &ro->opt, &info->st, rerr, sizeof(rerr)) != 0) {
+    /* This loader patches and hooks text after emission on a guest thread.
+       Keep it allocation-free and independent of later instruction changes. */
+    O2nRewriteOptions options = ro->opt;
+    options.disable_liveness = true;
+    if (o2n_rewrite_apply(&t, &options, &info->st, rerr, sizeof(rerr)) != 0) {
         ops->lock(ops->ctx, false);
         o2n_snprintf(err, errsz, "rewrite: %s (the image is partly rewritten)", rerr);
         rc = O2N_RO_RC_INVALID_NRO;

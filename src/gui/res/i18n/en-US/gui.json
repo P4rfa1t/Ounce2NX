@@ -1,4 +1,18 @@
 {
+  "swap": {
+    "section": "Memory / SD swap",
+    "raw_spill_rate": "Raw spill rate",
+    "global_rate": "Global raw spill rate",
+    "default": "Default",
+    "auto": "Auto (1–4 MiB/s)",
+    "rate": "{0} MiB/s",
+    "experimental": "8 MiB/s (Experimental)",
+    "help": "Caps SD swap writes for incompressible pages. Demand and RomFS reads take priority. Fixed rates require 15 seconds of inactivity.",
+    "card": "Choose the root of a mounted SD card.",
+    "missing": "Could not find the switch/ounce2nx folder.",
+    "read_failed": "Could not read settings.",
+    "save_failed": "Could not save the spill rate"
+  },
   "common": {
     "brand": "Ounce2NX",
     "close_title": "Close Ounce2NX?",

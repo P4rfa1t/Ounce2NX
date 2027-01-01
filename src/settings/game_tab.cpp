@@ -25,6 +25,12 @@ extern "C" {
 
 namespace o2n::ui
 {
+std::vector<std::string> rawSpillChoices()
+{
+    return {tr("o2n/swap/default"), tr("o2n/swap/auto"), trf("o2n/swap/rate", 1),
+            trf("o2n/swap/rate", 2), trf("o2n/swap/rate", 4), tr("o2n/swap/experimental")};
+}
+
 namespace
 {
 using Choices = std::vector<std::string>;
@@ -615,14 +621,6 @@ class PerformancePage : public SettingsPage
                        m->cfg.perf_profile = o2n_perf_profiles[i].id;
                        m->cfg.perf_profile_set = true;
                    }});
-        addToggle(o2n::ui::tr("o2n/release/ram_compression"),
-                  {{},
-                   [](const O2nConfig& c) { return (int)c.ram_compression; },
-                   [this](int on) {
-                       m->cfg.ram_compression = on != 0;
-                       m->cfg.ram_compression_set = true;
-                   },
-                   [] { return o2n::ui::tr("o2n/release/more_free_memory_short_pauses"); }});
         addChoice(o2n::ui::tr("o2n/release/4th_cpu_core"),
                   {[] { return Choices{o2n::ui::tr("o2n/opt/label/off"), o2n::ui::tr("o2n/release/runtime"), o2n::ui::tr("o2n/release/runtime_game")}; },
                    [](const O2nConfig& c) {
@@ -637,6 +635,20 @@ class PerformancePage : public SettingsPage
                        m->cfg.fourth_core = FOURTH_CORE_VALUE[i];
                        m->cfg.fourth_core_set = true;
                    }});
+        group(tr("o2n/swap/section"));
+        addToggle(o2n::ui::tr("o2n/release/ram_compression"),
+                  {{},
+                   [](const O2nConfig& c) { return (int)c.ram_compression; },
+                   [this](int on) {
+                       m->cfg.ram_compression = on != 0;
+                       m->cfg.ram_compression_set = true;
+                   },
+                   [] { return o2n::ui::tr("o2n/release/more_free_memory_short_pauses"); }});
+        addChoice(tr("o2n/swap/raw_spill_rate"),
+                  {rawSpillChoices,
+                   [](const O2nConfig& c) { return (int)o2n_raw_spill_choice(&c); },
+                   [this](int i) { o2n_raw_spill_set(&m->cfg, i); },
+                   [] { return tr("o2n/swap/help"); }});
         refresh();
     }
 };

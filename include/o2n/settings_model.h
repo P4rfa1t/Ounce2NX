@@ -6,6 +6,12 @@
 
 #include "o2n/config.h"
 
+/* Raw SD spill: 0 inherits, 1 explicitly selects auto, then 1/2/4/8 MiB/s. */
+uint32_t o2n_raw_spill_choice(const O2nConfig *cfg);
+void o2n_raw_spill_set(O2nConfig *cfg, uint32_t choice);
+/* For editors that change only this row. Reload before saving unrelated keys. */
+bool o2n_raw_spill_save(const char *path, uint32_t choice);
+
 /*
  * What the settings app shows for a game's options (game.ini), without the
  * drawing: one row per option, or per group of options ("<group>:<value>",
