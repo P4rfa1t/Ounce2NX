@@ -3092,15 +3092,23 @@ def prepare(folder, out, delta_only=False, balanced=False):
         except FileNotFoundError:
             print(f"Skipping missing translation {path.name}")
             continue
+        actual = digest(data)
+        accepted = (expected,)
         if transform in (environment_lite, capture_lite, environment_hot, capture_hot,
-                         environment_diffuse, capture_diffuse) and digest(data) == NATIVE_LITE[key]:
-            expected = NATIVE_LITE[key]
-        if digest(data) != expected:
+                         environment_diffuse, capture_diffuse):
+            accepted += (NATIVE_LITE[key],)
+        matches = actual in accepted
+        if not matches:
+            # The translator writes host line endings, but transforms use splitlines().
+            alternate = (data.replace(b"\r\n", b"\n") if b"\r\n" in data
+                         else data.replace(b"\n", b"\r\n"))
+            matches = digest(alternate) in accepted
+        if not matches:
             # A different translator revision may coexist with a previously
             # generated replacement. Reuse only the exact pinned output.
             cached = PROFILE / "custom_shaders" / (destination + ".glsl")
             if not cached.is_file():
-                raise ValueError(f"Unexpected translation for {key}, expected {expected}, got {digest(data)}")
+                raise ValueError(f"Unexpected translation for {key}, expected {expected}, got {actual}")
             result = cached.read_bytes()
             if digest(result) != destination:
                 raise ValueError(f"Corrupt local replacement {destination} for {key}")
