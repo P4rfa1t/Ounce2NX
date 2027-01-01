@@ -116,6 +116,10 @@ static void load_settings(O2nConfig *cfg, const O2nGameInfo *gi, const char *fol
     char path[O2N_PATH_MAX];
     snprintf(path, sizeof(path), "%s/%s/%s", O2N_GAMES_DIR, folder, O2N_SETTINGS_NAME);
     o2n_config_load(cfg, path);
+    O2nConfig global;
+    if (!cfg->raw_spill_rate_set && o2n_config_load(&global, O2N_SD_ROOT "/" O2N_SETTINGS_NAME)) {
+        o2n_config_inherit_raw_spill(cfg, &global);
+    }
     o2n_config_game_defaults(cfg, gi);
     o2n_log_set_level(cfg->log_level);
 }
@@ -263,7 +267,7 @@ static bool title_start(const char *folder, const O2nGameInfo *gi, const O2nConf
     return true;
 }
 
-static void run_packed(uint64_t pid)
+static void run_packed(uint64_t pid, O2nGameInfo *gi)
 {
     static O2nPacked pk;
     char err[256], text[O2N_PATH_MAX + 256];
@@ -281,10 +285,9 @@ static void run_packed(uint64_t pid)
         return;
     }
     o2n_log_set_dir(pk.folder);
-    static O2nGameInfo gi;
     char path[O2N_PATH_MAX];
     snprintf(path, sizeof(path), "%s/%s/%s", O2N_GAMES_DIR, pk.folder, O2N_GAME_INFO_NAME);
-    if (!o2n_game_info_load(&gi, path) || gi.title_id != pid) {
+    if (!o2n_game_info_load(gi, path) || gi->title_id != pid) {
         snprintf(text, sizeof(text),
                  "%s is missing or is not this title's (program ID %016lx).\n"
                  "Install the title again.",
@@ -293,14 +296,14 @@ static void run_packed(uint64_t pid)
         return;
     }
     O2nConfig cfg;
-    load_settings(&cfg, &gi, pk.folder);
+    load_settings(&cfg, gi, pk.folder);
     O2N_INFO("packed title: %s, stamp %s, packed by %s", pk.folder, pk.stamp,
              pk.runtime[0] ? pk.runtime : "(unknown)");
-    if (!title_start(pk.folder, &gi, &cfg)) {
+    if (!title_start(pk.folder, gi, &cfg)) {
         return;
     }
     o2n_boot_set_files(O2N_PACKED_GAME_DIR);
-    run_game(&cfg, &gi, pk.folder);
+    run_game(&cfg, gi, pk.folder);
 }
 
 /* A title without the game's files, installed over a packed one of the
@@ -340,13 +343,13 @@ int main(int argc, char **argv)
 
     u64 pid = 0;
     svcGetInfo(&pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+    /* Both launch paths share one profile. Its tables are too large for this stack. */
+    static O2nGameInfo gi;
     if (title_is_packed()) {
-        run_packed(pid);
+        run_packed(pid, &gi);
         return 0;
     }
     char folder[O2N_NAME_MAX];
-    /* Static: with its patch and log tables it is too large for this stack. */
-    static O2nGameInfo gi;
     if (!find_game(pid, folder, sizeof(folder), &gi)) {
         char text[400];
         snprintf(text, sizeof(text),

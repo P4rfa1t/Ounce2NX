@@ -12,8 +12,8 @@ copy of Lossless Scaling (Steam) and bakes into limitlessNX's own shaders.
 The pack (limitlessnx-network.pack) goes on the SD card; where depends on
 what uses it (docs/integration.md). The DLL is only read, never run."""
 import argparse
-import hashlib
 import os
+import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -22,10 +22,16 @@ from lsfg_convert import abi, convert, known, pack  # noqa: E402
 
 
 def good(source, mods):
-    """Whether mods are exactly the modules this converter makes for source."""
+    """Check the same module names and DKSH headers as --dll. Compilers vary."""
     ref = known.KNOWN.get(source.hex())
-    return bool(ref) and set(mods) == set(ref['dksh']) and all(
-        hashlib.sha256(b).hexdigest() == ref['dksh'][n] for n, b in mods.items())
+    if ref is None or mods.keys() != ref['glsl'].keys():
+        return False
+    try:
+        for name, data in mods.items():
+            convert.check_dksh(name, data)
+    except convert.ConvertError:
+        return False
+    return True
 
 
 def info(version, source, mods):
@@ -51,7 +57,11 @@ def main():
     try:
         if a.info:
             with open(a.info, 'rb') as f:
-                version, source, mods = pack.read(f.read())
+                data = f.read()
+            version, source, mods = pack.read(data)
+            # pack.read returns a dict, so repeated names would hide extra entries.
+            if len(mods) != struct.unpack_from('<I', data, 20)[0]:
+                raise pack.PackError('duplicate module name')
             print(a.info + ': ' + info(version, source, mods))
             return 0 if version == abi.abi() and good(source, mods) else 1
         if not a.dll:

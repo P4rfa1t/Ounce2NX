@@ -15,6 +15,9 @@ static void check_fixed45(void)
             uint32_t mask = o2n_fgs_plan45(&phase, k, holds);
             assert(mask && !(mask >> k));
             assert(phase == (O2N_FGS_45_START + (i + 1u) * k) % 4u);
+            if (k == 2u) {
+                assert(mask == (i % 2u ? 2u : 3u)); /* real every input, one generated per pair of inputs */
+            }
             if (k == 4u) {
                 assert(mask & (1u << (k - 1u)));
             }
@@ -149,8 +152,92 @@ static void check_fill45(void)
     assert(f.base == 1u);
 }
 
+static void check_admission(void)
+{
+    O2nFgAdmission a = {0};
+    o2n_fgs_cost(&a, 4000, 6000);
+    assert(o2n_fgs_cost_us(&a, O2N_FGS_60) == 10000);
+    assert(o2n_fgs_cost_us(&a, O2N_FGS_45) == 7000);
+    assert(!o2n_fgs_cost_us(&a, O2N_FGS_BYPASS));
+
+    o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 20833);
+    assert(a.tier == O2N_FGS_DEFAULT); /* 60 fits, including the guard */
+    o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 20834);
+    assert(a.tier == O2N_FGS_45);
+    uint32_t half = a.generation;
+    o2n_fgs_sample(&a, O2N_FGS_60, true, half, 23833);
+    assert(a.tier == O2N_FGS_45);
+    o2n_fgs_sample(&a, O2N_FGS_60, true, half, 23834);
+    assert(a.tier == O2N_FGS_BYPASS);
+    uint32_t bypass = a.generation;
+    for (uint32_t i = 0; i < O2N_FGS_HEALTHY_FRAMES; i++) {
+        o2n_fgs_sample(&a, O2N_FGS_60, true, half, 18000);
+    }
+    assert(!a.healthy); /* samples submitted before bypass do not qualify */
+    for (uint32_t i = 0; i < 10; i++) {
+        o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 23000);
+    }
+    assert(a.healthy == 10);
+    o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 0);
+    assert(!a.healthy);
+    for (uint32_t i = 1; i < O2N_FGS_HEALTHY_FRAMES; i++) {
+        o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 23000);
+        assert(a.tier == O2N_FGS_BYPASS);
+    }
+    o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 23000);
+    assert(a.tier == O2N_FGS_45 && a.push_us == 4000 && a.generate_us == 6000);
+    half = a.generation;
+    for (uint32_t i = 1; i <= O2N_FGS_HEALTHY_FRAMES; i++) {
+        o2n_fgs_sample(&a, O2N_FGS_60, true, half, 20000);
+        assert(a.tier == (i < O2N_FGS_HEALTHY_FRAMES ? O2N_FGS_45 : O2N_FGS_60));
+    }
+    o2n_fgs_sample(&a, O2N_FGS_60, true, a.generation, 44600);
+    assert(a.tier == O2N_FGS_BYPASS);
+
+    O2nFgAdmission fixed = {0};
+    o2n_fgs_sample(&fixed, O2N_FGS_45, false, 0, O2N_FGS_BUDGET_US);
+    assert(fixed.tier == O2N_FGS_DEFAULT);
+    o2n_fgs_sample(&fixed, O2N_FGS_45, false, 0, O2N_FGS_BUDGET_US + 1);
+    assert(fixed.tier == O2N_FGS_BYPASS);
+    bypass = fixed.generation;
+    for (uint32_t i = 0; i < O2N_FGS_HEALTHY_FRAMES; i++) {
+        o2n_fgs_sample(&fixed, O2N_FGS_45, false, bypass, 17000);
+    }
+    assert(fixed.tier == O2N_FGS_45);
+}
+
+static void check_first_misses(void)
+{
+    O2nFgAdmission a = {0};
+    uint32_t first = o2n_fgs_pair(&a);
+    o2n_fgs_first_miss(&a, first);
+    o2n_fgs_first_miss(&a, first);
+    assert(a.tier == O2N_FGS_DEFAULT);
+    for (unsigned i = 0; i < 2; i++) {
+        (void)o2n_fgs_pair(&a);
+    }
+    o2n_fgs_first_miss(&a, o2n_fgs_pair(&a)); /* first and fourth */
+    assert(a.tier == O2N_FGS_BYPASS);
+
+    a = (O2nFgAdmission){0};
+    first = o2n_fgs_pair(&a);
+    o2n_fgs_first_miss(&a, first);
+    for (unsigned i = 0; i < 3; i++) {
+        (void)o2n_fgs_pair(&a);
+    }
+    o2n_fgs_first_miss(&a, o2n_fgs_pair(&a)); /* first and fifth */
+    o2n_fgs_first_miss(&a, first);          /* stale completion */
+    assert(a.tier == O2N_FGS_DEFAULT);
+    o2n_fgs_first_miss(&a, 0);              /* a picture outside a pair */
+    assert(a.tier == O2N_FGS_DEFAULT);
+    o2n_fgs_first_miss(&a, a.pair - 1);
+    assert(a.tier == O2N_FGS_BYPASS);
+}
+
 int main(void)
 {
+    check_admission();
+    check_first_misses();
     assert(o2n_fg_memory_delta_kib(4096, 1024) == -3);
     assert(o2n_fg_memory_delta_kib(1024, 4096) == 3);
     assert(o2n_fg_memory_delta_kib(4096, 4095) == 0);

@@ -47,6 +47,7 @@
 #include "o2n/nvn_state.h"
 #include "o2n/nvn_vmap.h"
 #include "o2n/gate.h"
+#include "o2n/nvn_diag.h"
 #include "o2n/zram.h"
 #include "o2n/mem_wait.h"
 #include "o2n/livesize.h"
@@ -2683,17 +2684,27 @@ static bool raw_swap_gaps(uint8_t *s, uint64_t from, uint64_t n, const NvnPool *
         } else {
             /* A lazy hole represents zeros. Neither exchange nor cache
                maintenance should fault the discarded pages back in. */
+            uint64_t run = at;
             while (at < limit) {
                 uint64_t next = (at | 4095ull) + 1;
                 if (next > limit) {
                     next = limit;
                 }
-                uint8_t *page = (uint8_t *)(uintptr_t)at;
-                if (page_mapped(page)) {
-                    changed |= raw_swap(page, next - at);
-                    dcache_flush(page, next - at);
+                if (page_mapped((uint8_t *)(uintptr_t)at)) {
+                    at = next;
+                    /* Append another page only if it fits in 64 KiB and
+                       starts on a complete 128-byte exchange unit. */
+                    if (at < limit && at - run <= (64u << 10) - 4096 && !((at - run) & 127)) {
+                        continue;
+                    }
+                }
+                if (at > run) {
+                    uint8_t *start = (uint8_t *)(uintptr_t)run;
+                    changed |= raw_swap(start, at - run);
+                    dcache_flush(start, at - run);
                 }
                 at = next;
+                run = at;
             }
         }
     }
@@ -4407,6 +4418,8 @@ static void ft_ev(uint32_t kind, uint32_t a, uint32_t b);
 static void ft_count(uint32_t kind);
 static void ft_gate(bool show, bool steps);
 
+static uint64_t g_submits_since_present;
+
 static void nvnQueueSubmitCommands(NvnQueue *q, int n, const uint64_t *h)
 {
     FIRST("nvnQueueSubmitCommands");
@@ -4414,6 +4427,7 @@ static void nvnQueueSubmitCommands(NvnQueue *q, int n, const uint64_t *h)
         return;
     }
     q->submits++;
+    __atomic_add_fetch(&g_submits_since_present, 1u, __ATOMIC_RELAXED);
     /* A handle whose first control word is neither a piece nor a link at
        submit time (the replay drops it as "list broken"): its caller, the
        first 4. */
@@ -4457,6 +4471,8 @@ static void nvnQueueFlush(NvnQueue *q)
     (void)q; /* every submit is flushed */
 }
 
+static uint64_t g_finish_sites[O2N_NVN_FINISH_SITES];
+
 static void nvnQueueFinish(NvnQueue *q)
 {
     FIRST("nvnQueueFinish");
@@ -4464,13 +4480,27 @@ static void nvnQueueFinish(NvnQueue *q)
         return;
     }
     ft_ev(FT_FINISH, 0, 0);
+    uint64_t start = armGetSystemTick();
+    uint64_t submits = __atomic_load_n(&g_submits_since_present, __ATOMIC_RELAXED);
     /* Fenced once, then waited for in slices: the mailbox is free for other
        threads between them. */
     for (uint64_t again = 0;; again = 1) {
         NvnCall c = {.op = NC_QUEUE_FINISH, .a = {q->slot, again}};
         if (rpc(&c) != 1) {
-            return;
+            break;
         }
+    }
+    uint64_t ns = armTicksToNs(armGetSystemTick() - start);
+    uint64_t pc = (uintptr_t)__builtin_return_address(0) - 4u;
+    if (o2n_nvn_finish_site(g_finish_sites, pc, ns)) {
+        char caller[64];
+        uint64_t tid = 0;
+        svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+        o2n_gate_describe(pc, caller, sizeof(caller));
+        O2N_INFO("NVN: nvnQueueFinish caller=%s tid=%lu queue=%u submits_since_present=%lu "
+                 "wait_ms=%lu.%02lu",
+                 caller, (unsigned long)tid, q->slot, (unsigned long)submits,
+                 (unsigned long)(ns / 1000000u), (unsigned long)(ns / 10000u % 100u));
     }
 }
 
@@ -5125,13 +5155,13 @@ void o2n_nvn_unmap_end(void)
     __atomic_sub_fetch(&g_nvn_pins.unmapping, 1, __ATOMIC_SEQ_CST);
 }
 
-static void pool_restore_wait(uint32_t rc)
+static void pool_restore_wait(uint32_t rc, uint64_t shortfall)
 {
-    /* LIMIT also covers the reserve guard and kernel map limits. The
-       physical owner and pause lock have both been released here. */
-    /* The failing owner posted the specific reason. A pending SD read
-       or a changed thread list must not be promoted to an OOM here. */
-    (void)rc;
+    /* Only a reserve failure has a shortfall. Card, pause and thread waits
+       already posted their own reason before releasing the owner. */
+    if (rc == O2N_COMMIT_RC_LIMIT && shortfall) {
+        o2n_pool_reclaim_request(shortfall);
+    }
     svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
 }
 
@@ -5150,6 +5180,14 @@ static bool pool_initialize(NvnPool *p, const NvnPoolBuilder *b)
         uint32_t limit = o2n_commit_tries(&g_o2n_commit, tls_self());
         uint32_t rc = o2n_zram_prepare_pool(addr, b->size, limit, pool_restore_wait, &retries, &stats);
         if (rc || retries) {
+            /* Owner or card waits may have failed before sampling memory. */
+            if (rc && stats.cause != O2N_POOL_RESERVE) {
+                u64 used, total;
+                if (!svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0) &&
+                    !svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) {
+                    stats.free_bytes = total > used ? total - used : 0;
+                }
+            }
             if (rc && g_o2n_gfx.diagnostics) {
                 uint64_t tid = 0;
                 o2n_gate_own_priority(&tid);
@@ -5158,8 +5196,10 @@ static bool pool_initialize(NvnPool *p, const NvnPoolBuilder *b)
                          (unsigned long)addr, (unsigned long)b->size, rc);
             }
             O2N_INFO("NVN: pool restore at 0x%lx size 0x%lx flags 0x%x: %u retries, rc 0x%x "
-                     "owner=%u info=%u reserve=%u card=%u pause=%u threads=%u restore=%u",
+                     "need_kib=%lu free_kib=%lu owner=%u info=%u reserve=%u card=%u "
+                     "pause=%u threads=%u restore=%u",
                      (unsigned long)addr, (unsigned long)b->size, b->flags, retries, rc,
+                     (unsigned long)(stats.need_bytes >> 10), (unsigned long)(stats.free_bytes >> 10),
                      stats.failures[O2N_POOL_OWNER], stats.failures[O2N_POOL_INFO],
                      stats.failures[O2N_POOL_RESERVE], stats.failures[O2N_POOL_CARD],
                      stats.failures[O2N_POOL_PAUSE], stats.failures[O2N_POOL_THREADS],
@@ -5330,7 +5370,8 @@ static bool cold_cpu_begin(NvnPoolHost *h, uint64_t addr, uint64_t size)
                                             pool_restore_wait, &retries, NULL);
         if (rc) {
             __atomic_sub_fetch(&h->cold_readers, 1, __ATOMIC_SEQ_CST);
-            o2n_gate_stop_what(O2N_STOP_MEMORY, rc, addr, size, "cold texture CPU restore");
+            o2n_gate_stop_what(o2n_commit_rc_waits(rc) ? O2N_STOP_MEMORY : O2N_STOP_CRASH,
+                               rc, addr, size, "cold texture CPU restore");
             return false;
         }
     }
@@ -9089,6 +9130,20 @@ uint64_t g_live_word __attribute__((aligned(8)));
 uint32_t g_live_on; /* dynamic: the controller moves the size (boot) */
 uint64_t g_live_moves[2]; /* steps down and up so far */
 static O2nLiveSize g_live;
+/* Publish individual stats without sharing mutable controller state. */
+static uint64_t g_fixed_ns, g_pixel_ns, g_fast_downs, g_fixed_stops;
+
+void o2n_nvn_live_window_log(void)
+{
+    uint64_t fixed = __atomic_load_n(&g_fixed_ns, __ATOMIC_RELAXED);
+    uint64_t pixel = __atomic_load_n(&g_pixel_ns, __ATOMIC_RELAXED);
+    O2N_INFO("frame pacing: live model: fixed %lu.%lu ms, pixel %lu.%lu ms at full size "
+             "(60 Hz scale), fast_downs %lu, fixed_stops %lu so far",
+             (unsigned long)(fixed / 1000000), (unsigned long)(fixed / 100000 % 10),
+             (unsigned long)(pixel / 1000000), (unsigned long)(pixel / 100000 % 10),
+             (unsigned long)__atomic_load_n(&g_fast_downs, __ATOMIC_RELAXED),
+             (unsigned long)__atomic_load_n(&g_fixed_stops, __ATOMIC_RELAXED));
+}
 
 uint64_t o2n_nvn_live_addr(void)
 {
@@ -9096,9 +9151,10 @@ uint64_t o2n_nvn_live_addr(void)
 }
 
 void o2n_nvn_live_setup(uint32_t rw, uint32_t rh, uint32_t fw, uint32_t fh, uint32_t sw,
-                        uint32_t sh, bool dynamic)
+                        uint32_t sh, bool dynamic, bool model)
 {
     o2n_live_init(&g_live, rw, rh, dynamic ? fw : rw, dynamic ? fh : rh, sw, sh);
+    g_live.model = model;
     __atomic_store_n(&g_live_word, o2n_live_size(&g_live), __ATOMIC_RELEASE);
     __atomic_store_n(&g_live_on, g_live.steps ? 1u : 0u, __ATOMIC_RELEASE);
 }
@@ -9122,7 +9178,14 @@ static void live_step(void)
     uint64_t ns = __atomic_load_n(&g_sgt_ns, __ATOMIC_ACQUIRE);
     uint64_t now = __atomic_load_n(&g_sgt_now, __ATOMIC_ACQUIRE);
     uint32_t at = g_live.at;
-    if (!o2n_live_note(&g_live, ns, SGT_REFRESH_NS, of, now + NVN_POST_PRESENTS_AHEAD + 2u)) {
+    bool moved = o2n_live_note(&g_live, ns, SGT_REFRESH_NS, of, now + NVN_POST_PRESENTS_AHEAD + 2u);
+    if (g_live.model) {
+        __atomic_store_n(&g_fixed_ns, g_live.fixed_ns, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pixel_ns, g_live.pixel_full_ns, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_fast_downs, g_live.fast_downs, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_fixed_stops, g_live.fixed_stops, __ATOMIC_RELAXED);
+    }
+    if (!moved) {
         return;
     }
     uint64_t sz = o2n_live_size(&g_live);
@@ -9660,6 +9723,7 @@ static void nvnQueuePresentTexture(NvnQueue *q, NvnWin *w, int idx)
         ft_present();
     }
     w->presents++;
+    __atomic_store_n(&g_submits_since_present, 0, __ATOMIC_RELAXED);
     /* Which thread presents, for the freeze samples (stall.c); checked
        again every 256 presents in case another thread takes over. */
     if ((w->presents & 255) == 1) {

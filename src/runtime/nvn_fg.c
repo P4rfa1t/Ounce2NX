@@ -47,6 +47,7 @@
 #include "o2n/fgpace.h"
 #include "o2n/fgsched.h"
 #include "o2n/gfx.h"
+#include "o2n/livesize.h"
 #include "o2n/log.h"
 #include "o2n/nvn_fmt.h"
 #include "o2n/passtime.h"
@@ -67,7 +68,7 @@
 #define FG_SLICES 8u
 #define FG_CMD_SIZE 0x20000u
 #define FG_O_TS (FG_SLICES * FG_CMD_SIZE)
-#define FG_TS_SLOT 0x50u
+#define FG_TS_SLOT 0x60u
 /* Then FG_INS input slots, one a present with frame generation, each two
    timestamps: the GPU's end of the game's frame, written by the game's
    queue before the fence the push waits for (o2n_fg_input_mark), and the
@@ -170,6 +171,7 @@ static struct {
     uint8_t calls[FG_SLICES];
     uint8_t ts_kind[FG_SLICES];
     uint8_t ts_ahead[FG_SLICES]; /* frames generated ahead the slice times */
+    bool ts_admission[FG_SLICES];
     bool marked[FG_SLICES];
     uint32_t next, cur;
     LimitlessFg *fg;
@@ -195,6 +197,10 @@ static struct {
     /* The phase of the next present (step 2, auto or target 45); o2n_fg_plan's
        decision for the next push (planned): its restart and its pair. */
     uint32_t refresh;
+    O2nFgAdmission admission;
+    O2nFgTier active_tier; /* The present running now, through its last stage. */
+    uint32_t active_pair;
+    bool admission_bypass;
     bool planned, plan_pair;
     uint8_t plan_restart;
     uint32_t measured, marking, cmd_max; /* lists measured, slices marked */
@@ -203,6 +209,7 @@ static struct {
        a new chain; fed in order once its fence is seen done. */
     bool pic[FG_SLICES], pic_break[FG_SLICES];
     uint8_t pic_hold[FG_SLICES], pic_kind[FG_SLICES];
+    uint32_t pic_pair[FG_SLICES];
     uint8_t pic_in[FG_SLICES]; /* a first picture's input slot + 1 (FG_O_IN); 0: none */
     bool pic_paced[FG_SLICES]; /* frame_generation_pace planned it, at pic_place */
     int32_t pic_place[FG_SLICES];
@@ -236,11 +243,13 @@ static struct {
     uint32_t w_ahead_timed; /* frames generated ahead, timed */
     uint64_t w_cpu_ticks; /* the service thread's time recording */
     uint64_t w_at60, w_at30; /* auto: presents with a pair at each target */
-    uint64_t w_switch;       /* auto: presents with a pair at another target than the one before */
-    uint32_t auto_step;      /* auto: the step of the last present with a pair (0: none since a start) */
+    uint64_t w_at45, w_at_bypass, w_overload;
     /* GPU ticks and game frames since the status strip last read them
        (o2n_fg_gpu_us). */
     uint64_t o_ticks, o_frames;
+    /* Separate reader for resolution control, including overlay-off runs. */
+    uint64_t live_ticks, live_frames;
+    O2nLiveFg live;
 } g_fg;
 
 /* frame_generation_ui. Service thread. */
@@ -296,6 +305,8 @@ static struct {
     uint32_t w_copy_timed, w_cmp_timed;
 } g_ui = {.hreader = {-1, -1}};
 _Static_assert(UI_HS == 2u, "g_ui.hreader's initializer");
+
+static uint32_t fg_gpu_average(uint64_t ticks, uint64_t frames);
 
 static uint8_t *fg_cpu(uint32_t off)
 {
@@ -387,14 +398,19 @@ void o2n_nvn_set_frame_generation_ui_draws(const uint64_t *keys, uint32_t n)
     }
 }
 
+static bool fg_adaptive_cadence(void)
+{
+    return g_fg.target_auto && (g_fg.active_tier == O2N_FGS_60 || g_fg.active_tier == O2N_FGS_45);
+}
+
 bool o2n_fg_delay(void)
 {
-    return g_fg.delay && o2n_fg_on();
+    return g_fg.delay && o2n_fg_on() && !fg_adaptive_cadence();
 }
 
 bool o2n_fg_pace(void)
 {
-    return g_fg.pace_on && o2n_fg_on();
+    return g_fg.pace_on && o2n_fg_on() && !fg_adaptive_cadence();
 }
 
 bool o2n_fg_pace_alternate(void)
@@ -415,6 +431,9 @@ void o2n_fg_pace_latch(void)
         return;
     }
     g_fg.pace_on = on;
+    if (fg_adaptive_cadence()) {
+        return;
+    }
     /* Either schedule goes on from the game's frame before, at slot 0. */
     if (g_fg.target == 45u) {
         uint32_t phase = on ? g_fg.refresh % 4u : g_fg.pace.phase45;
@@ -429,12 +448,12 @@ void o2n_fg_pace_latch(void)
 
 uint32_t o2n_fg_slots(uint32_t k)
 {
-    return g_fg.pace_on ? O2N_FGP_SLOTS : k;
+    return o2n_fg_pace() ? O2N_FGP_SLOTS : k;
 }
 
 float o2n_fg_at(uint32_t s, uint32_t k, bool delay)
 {
-    if (g_fg.pace_on && s < O2N_FGP_SLOTS) {
+    if (o2n_fg_pace() && s < O2N_FGP_SLOTS) {
         return (float)g_fg.place[s] / (float)O2N_FGP_ONE;
     }
     return (float)(delay ? s : s + 1u) / (float)k;
@@ -516,7 +535,8 @@ static void fg_pictures(void)
         const uint64_t g = ts[7] ? o2n_gpu_ticks_to_ns(ts[7]) : 0;
         const int64_t lag = (int64_t)now - (int64_t)g;
         uint64_t done = now;
-        if (g && lag >= 0 && lag <= FG_LAG_BAD_NS) {
+        const bool gpu_time = g && lag >= 0 && lag <= FG_LAG_BAD_NS;
+        if (gpu_time) {
             done = g;
             g_fg.lag_min = g_fg.lag_n && g_fg.lag_min < lag ? g_fg.lag_min : lag;
             g_fg.lag_max = g_fg.lag_n && g_fg.lag_max > (uint64_t)lag ? g_fg.lag_max : (uint64_t)lag;
@@ -538,8 +558,16 @@ static void fg_pictures(void)
             }
             g_fg.pic_in[s] = 0;
         }
+        uint64_t repeats = g_fg.disp_gpu.repeats, late = g_fg.disp_gpu.gpu_late;
         o2n_fgd_picture(&g_fg.disp_gpu, g_fg.pic_sent[s], done, g_fg.pic_hold[s],
                         g_fg.pic_kind[s]);
+        if (g_fg.disp_gpu.margin_known && done < g_fg.disp_gpu.grid + FG_GRID_NS) {
+            o2n_live_fg_present(&g_fg.live, g_fg.disp_gpu.repeats != repeats,
+                                g_fg.disp_gpu.gpu_late != late);
+            if (gpu_time && g_fg.disp_gpu.gpu_late != late) {
+                o2n_fgs_first_miss(&g_fg.admission, g_fg.pic_pair[s]);
+            }
+        }
         if (g_fg.pic_paced[s] && g_fg.disp_gpu.margin_known &&
             done < g_fg.disp_gpu.grid + FG_GRID_NS) {
             o2n_fgp_margin(&g_fg.pace, g_fg.disp_gpu.margin, g_fg.pic_place[s]);
@@ -558,9 +586,10 @@ void o2n_fg_sent(uint32_t hold, uint32_t kind, uint32_t slot)
     g_fg.pic_sent[s] = fg_now();
     g_fg.pic_hold[s] = (uint8_t)hold;
     g_fg.pic_kind[s] = (uint8_t)kind;
+    g_fg.pic_pair[s] = kind == O2N_FGD_FIRST ? g_fg.active_pair : 0;
     g_fg.pic_in[s] = kind == O2N_FGD_FIRST ? (uint8_t)g_fg.in_cur : 0u;
     /* A made frame's: slot 0 is the game's own, or a start's alone. */
-    g_fg.pic_paced[s] = g_fg.pace_on && kind == O2N_FGD_FIRST && slot && slot < O2N_FGP_SLOTS;
+    g_fg.pic_paced[s] = o2n_fg_pace() && kind == O2N_FGD_FIRST && slot && slot < O2N_FGP_SLOTS;
     g_fg.pic_place[s] = g_fg.pic_paced[s] ? g_fg.place[slot] : 0;
     g_fg.pic_break[s] = g_fg.chain_break;
     g_fg.chain_break = false;
@@ -630,14 +659,25 @@ static void fg_slice_done(uint32_t s)
     const volatile uint64_t *ts = (const volatile uint64_t *)fg_cpu(FG_O_TS + s * FG_TS_SLOT);
     uint64_t a = ts[1], e = ts[3], x = ts[5];
     uint32_t kind = g_fg.ts_kind[s], ahead = g_fg.ts_ahead[s];
+    if (g_fg.ts_admission[s]) {
+        uint64_t start = ts[9], pushed = ts[11], end = ts[7];
+        uint32_t push_us = start && pushed > start ? fg_gpu_average(pushed - start, 1) : 0;
+        uint32_t gen_us = 0;
+        if (kind == FG_TS_FIRST && pushed && end > pushed) {
+            gen_us = fg_gpu_average(end - pushed, 1);
+        } else if ((kind == FG_TS_LATER || kind == FG_TS_AHEAD) && start && end > start) {
+            gen_us = fg_gpu_average(end - start, 1);
+        }
+        o2n_fgs_cost(&g_fg.admission, push_us, gen_us);
+    }
     if (ts[9] && ts[7] > ts[9]) {
         g_fg.work[g_fg.work_next].a = ts[9];
         g_fg.work[g_fg.work_next].b = ts[7];
         g_fg.work_next = (g_fg.work_next + 1u) % FG_WORK_N;
     }
     if (kind != FG_TS_NONE && a && e > a) {
-        g_fg.o_ticks += e - a;
-        g_fg.o_frames += kind == FG_TS_FIRST || kind == FG_TS_ALONE; /* the slices with a push */
+        uint64_t ticks = e - a;
+        bool push = kind == FG_TS_FIRST || kind == FG_TS_ALONE;
         if (kind == FG_TS_FIRST) {
             g_fg.w_first_ticks += e - a;
             g_fg.w_first_timed++;
@@ -646,7 +686,7 @@ static void fg_slice_done(uint32_t s)
             g_fg.w_alone_timed++;
             /* The frames generated ahead after the push, in its list. */
             if (ahead && x > e) {
-                g_fg.o_ticks += x - e;
+                ticks += x - e;
                 g_fg.w_ahead_ticks += x - e;
                 g_fg.w_ahead_timed += ahead;
             }
@@ -658,6 +698,12 @@ static void fg_slice_done(uint32_t s)
         } else {
             g_fg.w_later_ticks += e - a;
             g_fg.w_later_timed++;
+        }
+        g_fg.o_ticks += ticks;
+        g_fg.o_frames += push;
+        if (g_sgt_fps && g_o2n_gfx.live_fg_budget) {
+            g_fg.live_ticks += ticks;
+            g_fg.live_frames += push;
         }
     }
     g_fg.ts_kind[s] = FG_TS_NONE;
@@ -692,6 +738,22 @@ static bool fg_slice_wait(uint32_t s)
     return true;
 }
 
+void o2n_fg_admission_poll(void)
+{
+    if (!g_fg.fg || g_fg.failed) {
+        return;
+    }
+    for (uint32_t j = 0; j < FG_SLICES; j++) {
+        uint32_t s = (g_fg.next + j) % FG_SLICES;
+        if (g_fg.armed[s]) {
+            if (dkFenceWait(&g_fg.fence[s], 0) != DkResult_Success) {
+                break;
+            }
+            fg_slice_done(s);
+        }
+    }
+}
+
 DkCmdBuf o2n_fg_begin(uint32_t calls)
 {
     uint64_t t0 = armGetSystemTick();
@@ -718,6 +780,7 @@ DkCmdBuf o2n_fg_begin(uint32_t calls)
     g_fg.next = (s + 1) % FG_SLICES;
     g_fg.cur = s;
     g_fg.calls[s] = (uint8_t)calls;
+    g_fg.ts_admission[s] = g_fg.active_tier == O2N_FGS_60 || g_fg.active_tier == O2N_FGS_45;
     if (g_fg.measured + g_fg.marking < FG_MEASURE) {
         uint32_t *w = (uint32_t *)fg_cpu(s * FG_CMD_SIZE);
         for (uint32_t i = 0; i < FG_CMD_SIZE / 4u; i++) {
@@ -732,6 +795,7 @@ DkCmdBuf o2n_fg_begin(uint32_t calls)
     ts[5] = 0;
     ts[7] = 0;
     ts[9] = 0;
+    ts[11] = 0;
     dkCmdBufClear(g_fg.cb);
     dkCmdBufAddMemory(g_fg.cb, g_fg.data, s * FG_CMD_SIZE, FG_CMD_SIZE);
     dkCmdBufReportCounter(g_fg.cb, DkCounter_Timestamp, fg_gpu(FG_O_TS + s * FG_TS_SLOT + 64u));
@@ -845,6 +909,8 @@ static bool fg_free(void)
     g_fg.stale = false;
     g_fg.real = NULL;
     g_fg.last_push = 0;
+    g_fg.live = (O2nLiveFg){0};
+    g_fg.live_ticks = g_fg.live_frames = 0;
     g_fg.held = false;
     g_fg.refresh = 0;
     g_fg.pace.phase45 = 0;
@@ -968,7 +1034,7 @@ static uint32_t fg_restart(uint64_t now)
 
 bool o2n_fg_fractional(void)
 {
-    return g_fg.target == 45u;
+    return g_fg.target == 45u || (g_fg.target_auto && g_fg.active_tier == O2N_FGS_45);
 }
 
 uint32_t o2n_fg_hold(uint32_t k, uint32_t slot)
@@ -1054,6 +1120,54 @@ bool o2n_fg_auto(void)
     return g_fg.target_auto;
 }
 
+static O2nFgTier fg_requested_tier(void)
+{
+    return g_fg.target == 45u ? O2N_FGS_45 : O2N_FGS_60;
+}
+
+uint32_t o2n_fg_admission_generation(void)
+{
+    return g_fg.admission.generation;
+}
+
+void o2n_fg_native_sample(uint32_t generation, uint32_t gpu_us)
+{
+    o2n_fgs_sample(&g_fg.admission, fg_requested_tier(), g_fg.target_auto, generation, gpu_us);
+}
+
+O2nFgTier o2n_fg_admit(bool eligible)
+{
+    O2nFgTier tier = O2N_FGS_DEFAULT;
+    if (eligible) {
+        tier = g_fg.admission.tier == O2N_FGS_DEFAULT ? fg_requested_tier() : g_fg.admission.tier;
+        g_fg.w_overload += tier == O2N_FGS_BYPASS;
+        if (g_fg.target_auto) {
+            g_fg.w_at60 += tier == O2N_FGS_60;
+            g_fg.w_at45 += tier == O2N_FGS_45;
+            g_fg.w_at_bypass += tier == O2N_FGS_BYPASS;
+        }
+    }
+    g_fg.admission_bypass = tier == O2N_FGS_BYPASS;
+    return tier;
+}
+
+void o2n_fg_latch(O2nFgTier tier)
+{
+    bool was45 = g_fg.target_auto && g_fg.active_tier == O2N_FGS_45;
+    bool was_adaptive = fg_adaptive_cadence();
+    g_fg.active_tier = tier;
+    g_fg.active_pair = 0;
+    if (was45 && tier != O2N_FGS_45) {
+        /* Phase 3 is already covered by the preceding two-refresh hold. */
+        g_fg.refresh = g_fg.refresh != 3u;
+    } else if (!was45 && g_fg.target_auto && tier == O2N_FGS_45) {
+        g_fg.refresh = g_fg.refresh ? O2N_FGS_45_START : 3u;
+    }
+    if (g_fg.pace_on && was_adaptive != fg_adaptive_cadence()) {
+        o2n_fgp_start(&g_fg.pace, armTicksToNs(armGetSystemTick()));
+    }
+}
+
 /* auto: a present planned at its target (pair: with made frames). */
 static void plan_auto_count(uint32_t k, bool pair)
 {
@@ -1063,10 +1177,6 @@ static void plan_auto_count(uint32_t k, bool pair)
     } else if (pair) {
         g_fg.w_at60++;
     }
-    if (pair && g_fg.auto_step && g_fg.auto_step != st) {
-        g_fg.w_switch++;
-    }
-    g_fg.auto_step = pair ? st : 0u;
 }
 
 uint32_t o2n_fg_plan(uint32_t k)
@@ -1077,7 +1187,7 @@ uint32_t o2n_fg_plan(uint32_t k)
     g_fg.planned = true;
     g_fg.plan_restart = (uint8_t)restart;
     g_fg.plan_pair = pair;
-    if (g_fg.pace_on) {
+    if (o2n_fg_pace()) {
         uint32_t slots = 1u;
         if (pair) {
             slots = o2n_fg_fractional()
@@ -1115,7 +1225,9 @@ uint32_t o2n_fg_plan(uint32_t k)
         /* The count says whether slot 0 is free, at either step; a start
            (its frame alone, at interval k) leaves it free. */
         g_fg.refresh = pair ? o2n_fgs_after_auto(r0, k) : 1u;
-        plan_auto_count(k, pair);
+        if (!fg_adaptive_cadence()) {
+            plan_auto_count(k, pair);
+        }
         g_fg.w_cpu_ticks += armGetSystemTick() - t0;
         return pair ? o2n_fgs_slots_auto(r0, k) : 1u;
     }
@@ -1545,7 +1657,7 @@ void o2n_fg_ui_flip(void)
 }
 
 bool o2n_fg_push(DkCmdBuf cb, DkFence *ready, const DkImageView *src, const DkImageRect *sr,
-                 DkFence *copied, uint32_t ui, const NvnTexHost *win)
+                 DkFence *copied, uint32_t ui, const NvnTexHost *win, uint32_t k)
 {
     uint64_t t0 = armGetSystemTick();
     uint64_t now = t0;
@@ -1559,6 +1671,7 @@ bool o2n_fg_push(DkCmdBuf cb, DkFence *ready, const DkImageView *src, const DkIm
         g_fg.w_restart++;
         g_fg.chain_break = true;
     }
+    g_fg.live.bypassed = false;
     g_fg.last_push = now;
     fg_ahead_clear(); /* every stage of the present before was sent (o2n/fgsched.h) */
     dkCmdBufWaitFence(cb, ready);
@@ -1589,8 +1702,12 @@ bool o2n_fg_push(DkCmdBuf cb, DkFence *ready, const DkImageView *src, const DkIm
     const bool masked = ui_mask(cb, ui, win, sr, in);
     g_fg.real = in;
     dkCmdBufReportCounter(cb, DkCounter_Timestamp, fg_gpu(FG_O_TS + g_fg.cur * FG_TS_SLOT));
-    bool pair = g_ui.set ? limitless_fg_push_ui(g_fg.fg, cb, masked)
-                         : limitless_fg_push(g_fg.fg, cb);
+    const uint32_t s = g_fg.cur;
+    const bool timed = g_fg.ts_admission[s];
+    bool pair = k == 2u && o2n_fg_fractional()
+                    ? limitless_fg_push_deferred(g_fg.fg, cb, masked)
+                    : g_ui.set ? limitless_fg_push_ui(g_fg.fg, cb, masked)
+                               : limitless_fg_push(g_fg.fg, cb);
     g_fg.held = true;
     /* o2n_fg_plan expects a pair after any push but the first after a
        start, as limitlessNX's fg.h says. Another answer is not ours to
@@ -1608,7 +1725,10 @@ bool o2n_fg_push(DkCmdBuf cb, DkFence *ready, const DkImageView *src, const DkIm
         pair = false;
     }
     g_fg.planned = false;
-    if (!pair) {
+    if (pair && timed) {
+        g_fg.active_pair = o2n_fgs_pair(&g_fg.admission);
+        dkCmdBufReportCounter(cb, DkCounter_Timestamp, fg_gpu(FG_O_TS + s * FG_TS_SLOT + 80u));
+    } else if (!pair) {
         g_fg.w_warm++;
     }
     g_fg.w_cpu_ticks += armGetSystemTick() - t0;
@@ -1747,15 +1867,36 @@ const char *o2n_fg_name(void)
     return g_fg.mode == O2N_FG_QUALITY ? "quality" : "performance";
 }
 
+/* 384 GPU ticks per 625 ns. Divide before scaling to avoid overflow. */
+static uint32_t fg_gpu_average(uint64_t ticks, uint64_t frames)
+{
+    uint64_t us = frames ? (ticks / 3072u * 5u + ticks % 3072u * 5u / 3072u) / frames : 0;
+    return us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+}
+
 uint32_t o2n_fg_gpu_us(void)
 {
-    uint64_t us = g_fg.o_frames ? g_fg.o_ticks * 625u / 384u / 1000u / g_fg.o_frames : 0;
+    uint32_t us = fg_gpu_average(g_fg.o_ticks, g_fg.o_frames);
     g_fg.o_ticks = g_fg.o_frames = 0;
-    return us > 0xffffffffull ? 0xffffffffu : (uint32_t)us;
+    return us;
+}
+
+uint64_t o2n_fg_reserve_us(uint64_t budget_us)
+{
+    /* Keep both estimators warm through a bypass. Charge neither while
+       admission or the displayed present is plain. */
+    if (g_fg.live_frames) {
+        o2n_live_fg_gpu(&g_fg.live, fg_gpu_average(g_fg.live_ticks, g_fg.live_frames));
+        g_fg.live_ticks = g_fg.live_frames = 0;
+    }
+    bool active = o2n_fg_on() && g_fg.fg && g_fg.last_push && !g_fg.admission_bypass;
+    return o2n_live_fg_reserve(&g_fg.live, budget_us, g_o2n_gfx.live_fg_budget,
+                               active, o2n_fg_paused());
 }
 
 void o2n_fg_plain(void)
 {
+    g_fg.live.bypassed = true;
     if (g_fg.fg && !g_fg.failed) {
         g_fg.stale = true;
         g_fg.refresh = 0;
@@ -1919,9 +2060,9 @@ void o2n_fg_window_log(uint64_t frames, uint64_t stages_flushed, uint64_t stage_
     char target[128] = "";
     if (g_fg.target_auto) {
         o2n_snprintf(target, sizeof(target),
-                     " auto (%lu presents at 60 fps, %lu at 30, %lu switches)",
-                     (unsigned long)g_fg.w_at60, (unsigned long)g_fg.w_at30,
-                     (unsigned long)g_fg.w_switch);
+                     " auto (60=%lu 45=%lu bypass=%lu 30=%lu)",
+                     (unsigned long)g_fg.w_at60, (unsigned long)g_fg.w_at45,
+                     (unsigned long)g_fg.w_at_bypass, (unsigned long)g_fg.w_at30);
     } else if (o2n_fg_fractional()) {
         o2n_strlcpy(target, " at 45 fps (1, 1, 2 refresh holds)", sizeof(target));
     } else if (g_fg.step > 1u) {
@@ -1929,14 +2070,14 @@ void o2n_fg_window_log(uint64_t frames, uint64_t stages_flushed, uint64_t stage_
     }
     O2N_INFO_LONG("frame pacing: frame generation%s%s: %lu of %lu presents with generated frames; "
              "shown %lu generated at 1/k, %lu later ones, %lu of the game's own; warm-up %lu, "
-             "restarts %lu, %lu game presents shown without it; later presents waited %lu.%02lu ms for an image (%lu, %lu of them "
+             "restarts %lu, %lu game presents shown without it, overload_bypass=%lu; later presents waited %lu.%02lu ms for an image (%lu, %lu of them "
              "run by a flush); GPU time push + first generate %lu.%02lu ms (%u measured)%s, "
              "later generate %lu.%02lu ms (%u)%s; service thread %lu.%02lu ms a game frame",
              target, g_fg.failed ? " (off after an error)" : "",
              (unsigned long)paired,
              (unsigned long)frames, (unsigned long)g_fg.w_first, (unsigned long)g_fg.w_later,
              (unsigned long)g_fg.w_real, (unsigned long)g_fg.w_warm,
-             (unsigned long)g_fg.w_restart, (unsigned long)g_fg.w_plain,
+             (unsigned long)g_fg.w_restart, (unsigned long)g_fg.w_plain, (unsigned long)g_fg.w_overload,
              (unsigned long)(wait_us / 1000),
              (unsigned long)(wait_us % 1000 / 10), (unsigned long)stages,
              (unsigned long)stages_flushed, (unsigned long)(f_us / 1000),
@@ -1965,7 +2106,7 @@ void o2n_fg_window_log(uint64_t frames, uint64_t stages_flushed, uint64_t stage_
     O2N_INFO_LONG("frame pacing:   display by the GPU's end of each picture's list: the service "
              "thread saw them done %lu.%lu ms later on average (%lu.%lu to %lu.%lu ms, %lu "
              "pictures; %lu without a usable GPU time); %lu refreshes showed the picture before "
-             "again: sent late %lu, sent in time but not done on the GPU %lu; late were a "
+             "again: sent late %lu, sent in time but not done on the GPU (fg_late) %lu; late were a "
              "present's first picture %lu, a later made frame %lu, the game's own %lu; first "
              "pictures by the time from their work done to their due refresh: late %lu, under "
              "2 ms %lu, 2-4 ms %lu, 4-8 ms %lu, 8 ms to a refresh %lu, a refresh or more %lu",
@@ -2005,7 +2146,8 @@ void o2n_fg_window_log(uint64_t frames, uint64_t stages_flushed, uint64_t stage_
     g_fg.lag_n = g_fg.lag_sum = g_fg.lag_max = g_fg.lag_bad = 0;
     g_fg.lag_min = 0;
     g_fg.w_first = g_fg.w_later = g_fg.w_real = g_fg.w_warm = g_fg.w_restart = g_fg.w_plain = 0;
-    g_fg.w_alone = g_fg.w_at60 = g_fg.w_at30 = g_fg.w_switch = 0;
+    g_fg.w_alone = g_fg.w_at60 = g_fg.w_at30 = 0;
+    g_fg.w_at45 = g_fg.w_at_bypass = g_fg.w_overload = 0;
     g_fg.w_first_ticks = g_fg.w_later_ticks = g_fg.w_alone_ticks = g_fg.w_ahead_ticks = 0;
     g_fg.w_first_timed = g_fg.w_later_timed = g_fg.w_alone_timed = g_fg.w_ahead_timed = 0;
     g_fg.w_cpu_ticks = 0;
@@ -2176,6 +2318,32 @@ bool o2n_fg_auto(void)
     return false;
 }
 
+O2nFgTier o2n_fg_admit(bool eligible)
+{
+    (void)eligible;
+    return O2N_FGS_DEFAULT;
+}
+
+void o2n_fg_admission_poll(void)
+{
+}
+
+uint32_t o2n_fg_admission_generation(void)
+{
+    return 0;
+}
+
+void o2n_fg_native_sample(uint32_t generation, uint32_t gpu_us)
+{
+    (void)generation;
+    (void)gpu_us;
+}
+
+void o2n_fg_latch(O2nFgTier tier)
+{
+    (void)tier;
+}
+
 uint32_t o2n_fg_plan(uint32_t k)
 {
     (void)k;
@@ -2188,7 +2356,7 @@ void o2n_fg_push_alone(DkCmdBuf cb)
 }
 
 bool o2n_fg_push(DkCmdBuf cb, DkFence *ready, const DkImageView *src, const DkImageRect *sr,
-                 DkFence *copied, uint32_t ui, const NvnTexHost *win)
+                 DkFence *copied, uint32_t ui, const NvnTexHost *win, uint32_t k)
 {
     (void)cb;
     (void)ready;
@@ -2197,6 +2365,7 @@ bool o2n_fg_push(DkCmdBuf cb, DkFence *ready, const DkImageView *src, const DkIm
     (void)copied;
     (void)ui;
     (void)win;
+    (void)k;
     return false;
 }
 
@@ -2375,6 +2544,12 @@ const char *o2n_fg_name(void)
 
 uint32_t o2n_fg_gpu_us(void)
 {
+    return 0;
+}
+
+uint64_t o2n_fg_reserve_us(uint64_t budget_us)
+{
+    (void)budget_us;
     return 0;
 }
 

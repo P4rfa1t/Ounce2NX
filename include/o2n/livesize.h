@@ -12,8 +12,9 @@
  * frame, its GPU time plus the part of a frame the GPU does not run, on a
  * 60 Hz refresh at the rate aimed for, so a frame that fills its budget
  * reads as one refresh). A few frames in a row over the budget step down
- * at once as far as the load says (the GPU time taken to follow the scene's
- * pixels). Sustained spare time restores one step at a time.
+ * to the first size predicted to fit. Two settled sizes separate fixed work
+ * from work proportional to pixel count. Sustained spare time restores one
+ * step at a time.
  * After a step, the figures of frames presented before the next one are of
  * the old size and wait out. With dynamic resolution off the size stays the
  * render size.
@@ -45,7 +46,7 @@ typedef struct {
 static inline uint64_t o2n_live_rest(O2nLiveRest *r, uint64_t budget, uint64_t gpu,
                                      uint64_t work)
 {
-    bool late = work > budget + budget / 16;
+    bool late = work > budget && work - budget > budget / 16;
     if (late && r->late) {
         uint64_t sample = work > gpu ? work - gpu : 0;
         if (sample > budget / 8) {
@@ -63,8 +64,27 @@ static inline uint64_t o2n_live_rest(O2nLiveRest *r, uint64_t budget, uint64_t g
    the estimate of non-GPU work. A full budget always maps to one refresh. */
 static inline uint64_t o2n_live_normalize(uint64_t load_us, uint32_t fps, uint32_t aim)
 {
-    return aim ? load_us * 1000u * fps / 60u * 100u / aim : 0;
+    if (!aim) {
+        return 0;
+    }
+    /* Preserve both rounding points even on extreme input. */
+    __uint128_t ns = (__uint128_t)load_us * 1000u * fps / 60u * 100u / aim;
+    return ns > UINT64_MAX ? UINT64_MAX : (uint64_t)ns;
 }
+
+/* Owned by the graphics service thread. One GPU sample per game frame,
+   one deadline sample per timed picture. No dependency on overlay reads. */
+typedef struct {
+    uint32_t gpu_us;
+    uint32_t late_q10; /* recent fraction of missed deadlines, 1024 = all */
+    bool bypassed;     /* charge suspended while the game presents on its own */
+} O2nLiveFg;
+
+void o2n_live_fg_gpu(O2nLiveFg *f, uint32_t us);
+void o2n_live_fg_present(O2nLiveFg *f, bool repeated, bool gpu_late);
+uint64_t o2n_live_fg_reserve(const O2nLiveFg *f, uint64_t budget_us, bool enabled,
+                             bool active, bool paused);
+uint64_t o2n_live_reserve(uint64_t budget_us, uint64_t rest_us, uint64_t fg_us);
 
 typedef struct {
     uint32_t rw, rh;    /* the render size: the largest */
@@ -77,6 +97,14 @@ typedef struct {
     uint64_t downs, ups;
     uint64_t last_up;    /* detect a quick reversal, ignoring stale samples */
     bool retry_up;       /* require one longer light streak after a reversal */
+    bool model;          /* false keeps the original pixel-only controller */
+    bool severe;         /* previous clean frame reached 112% */
+    uint32_t clean;      /* current size: 0, 1, or settled (2) */
+    uint32_t prev_at;
+    uint64_t settled_ns, prev_ns;
+    uint64_t fixed_ns, pixel_full_ns;
+    uint32_t confidence; /* 2 after fitting, 0 after two consecutive misses */
+    uint64_t fast_downs, fixed_stops;
 } O2nLiveSize;
 
 /* Render size rw x rh, floor fw x fh (the render size or larger: fixed),

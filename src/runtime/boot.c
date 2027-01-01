@@ -2467,7 +2467,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_ERR("On/off settings: audio_output_stream, movie_h264_scale_1080p, gpu_cold, "
                 "gpu_cold_pools, gpu_late_textures, gpu_compression, gpu_own_compression, gpu_zcull_keep, gpu_cut, gpu_barrier_elide, "
                 "memory_pack_early, shader_code_giveback, tex_bind_convert, push_buffer_rows, "
-                "bc5_block_views");
+                "bc5_block_views, gpu_shader_warm, gpu_point_fold, live_model, live_fg_budget");
         FAIL("%s line %u: line too long (max 639 bytes) or invalid setting. "
              "SD reads support memory_pack_card_read = blob and memory_pack_card_readahead = 0 only",
              O2N_GAME_INFO_NAME, gi->resilience_bad_line);
@@ -3667,7 +3667,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
            time figure moves it (no hook: the controller is the runtime's). */
         O2nSceneChoice lc;
         bool dyn = o2n_scene_choice(gi, cfg, &lc) && lc.dyn;
-        o2n_nvn_live_setup(lc.rw, lc.rh, lc.fw, lc.fh, gi->scene_step_w, gi->scene_step_h, dyn);
+        o2n_nvn_live_setup(lc.rw, lc.rh, lc.fw, lc.fh, gi->scene_step_w, gi->scene_step_h, dyn,
+                           cfg->live_model && gi->live_model);
         if (dyn && !gi->has_scene_gpu_time) {
             uint32_t fps = lc.fps;
             if (gi->has_present_gate) {
@@ -3737,7 +3738,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->bind_cache == O2N_BIND_CACHE_ON ? "" : ", in turns (alternate)",
                  gi->bind_cache == O2N_BIND_CACHE_ON ? "on" : "alternate");
     }
-    o2n_nvn_set_gs_fold(gi->gs_fold);
+    o2n_nvn_set_gs_fold(gi->gs_fold, gi->gpu_point_fold);
     if (gi->gs_fold != O2N_GS_FOLD_OFF) {
         O2N_INFO("%s: draws through pass-through geometry shaders with a recipe go out once "
                  "per viewport with no geometry stage%s, once the GPU test shows the layer "
@@ -3891,7 +3892,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("memory: a GPU map that waits for memory holds the game's own maps back until it "
                  "is made, at most half the time (gpu_map_first)");
     }
-    o2n_nvn_set_shader_prefetch(gi->shader_prefetch_mib, gi->shader_memory_compact);
+    o2n_nvn_set_shader_prefetch(gi->shader_prefetch_mib, gi->shader_memory_compact,
+                                gi->gpu_shader_warm);
     if (gi->shader_prefetch_mib) {
         O2N_INFO("NVN: the shader prefetch keeps up to %u MiB read ahead (shader_prefetch_mib)",
                  gi->shader_prefetch_mib);
@@ -3920,7 +3922,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_nvn_set_dither(gi->dither);
     o2n_nvn_set_timestamps(gi->timestamps);
     {
-        uint64_t from[O2N_SHADER_SWAP_MAX], to[O2N_SHADER_SWAP_MAX];
+        /* Boot runs once before device creation. Keep both tables off the launcher stack. */
+        static uint64_t from[O2N_SHADER_SWAP_MAX], to[O2N_SHADER_SWAP_MAX];
         uint32_t n = 0;
         for (uint32_t i = 0; i < gi->shader_swap_count; i++) {
             const O2nShaderSwap *sw = &gi->shader_swap[i];
@@ -4477,6 +4480,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     /* Graphics: needs the applet (resource user ID) and sm, so before both
        close. After the boot console is gone, because it shares the window. */
+    g_o2n_gfx.live_fg_budget = cfg->live_fg_budget && gi->live_fg_budget;
     g_o2n_gfx.overlay = cfg->overlay;
     g_o2n_gfx.fps_limit = cfg->fps_limit;
     g_o2n_gfx.docked_output = cfg->docked_output;

@@ -3,6 +3,31 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define O2N_NVN_FINISH_WAIT_NS 5000000u
+#define O2N_NVN_FINISH_SITES 32u
+
+/* No eviction: a noisy call site is logged at most once per run. */
+static inline bool o2n_nvn_finish_site(uint64_t sites[O2N_NVN_FINISH_SITES],
+                                       uint64_t pc, uint64_t wait_ns)
+{
+    if (!pc || wait_ns <= O2N_NVN_FINISH_WAIT_NS) {
+        return false;
+    }
+    unsigned start = (pc >> 2) % O2N_NVN_FINISH_SITES;
+    for (unsigned i = 0; i < O2N_NVN_FINISH_SITES; i++) {
+        unsigned slot = (start + i) % O2N_NVN_FINISH_SITES;
+        uint64_t seen = __atomic_load_n(&sites[slot], __ATOMIC_RELAXED);
+        if (!seen && __atomic_compare_exchange_n(&sites[slot], &seen, pc, false,
+                                                 __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return true;
+        }
+        if (seen == pc) {
+            return false;
+        }
+    }
+    return false;
+}
+
 enum {
     O2N_NV_PIN_E2, O2N_NV_PIN_A1, O2N_NV_PIN_21, O2N_NV_PIN_OTHER, O2N_NV_PIN_CLASSES
 };

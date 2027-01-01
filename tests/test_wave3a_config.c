@@ -39,5 +39,14 @@ int main(int argc, char **argv)
     assert(o2n_config_load(&cfg, argv[1]) && cfg.vibration == 0);
     assert(o2n_game_info_load(&game, argv[1]));
     assert(game.disable_selftest_cache && game.docked_as_handheld);
+    assert(!game.gpu_point_fold && !game.gpu_shader_warm);
+    f = fopen(argv[1], "wb");
+    assert(f && fputs("title_id = 1\ngpu_point_fold = on\ngpu_shader_warm = on\n", f) >= 0);
+    assert(!fclose(f) && o2n_game_info_load(&game, argv[1]));
+    assert(game.gpu_point_fold && game.gpu_shader_warm && !game.resilience_bad_line);
+    f = fopen(argv[1], "wb");
+    assert(f && fputs("title_id = 1\ngpu_point_fold = auto\ngpu_shader_warm = off\n", f) >= 0);
+    assert(!fclose(f) && o2n_game_info_load(&game, argv[1]));
+    assert(game.resilience_bad_line == 2 && !game.gpu_shader_warm);
     puts("Wave 3A config tests passed");
 }

@@ -188,6 +188,18 @@ int o2n_gsfold_copies(uint32_t mask, uint32_t layer, bool relative, uint32_t usa
     return n;
 }
 
+bool o2n_point_fold(const O2nGsFold *recipe, uint32_t mask, uint32_t layer,
+                    uint32_t usable, uint32_t layers, bool depth_only, bool triangles,
+                    bool stores, uint8_t vp[16], uint16_t layer_of[16])
+{
+    const unsigned required = O2N_GSFOLD_MASK | O2N_GSFOLD_RELATIVE;
+    if (!recipe || (recipe->flags & required) != required || !depth_only || !triangles ||
+        stores || layers != 6 || layer || mask != 0x3fu || (usable & mask) != mask) {
+        return false;
+    }
+    return o2n_gsfold_copies(mask, layer, true, usable, layers, vp, layer_of) == 6;
+}
+
 bool o2n_gsfold_io_ok(uint8_t before_sv, uint8_t before_clip, uint8_t gs_sv, uint8_t gs_clip,
                       bool has_ps, uint8_t ps_sv, bool points)
 {

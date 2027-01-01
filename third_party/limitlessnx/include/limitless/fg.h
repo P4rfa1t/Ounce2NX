@@ -370,6 +370,11 @@ uint32_t limitless_fg_ui_width(const LimitlessFg *fg);
 uint32_t limitless_fg_ui_height(const LimitlessFg *fg);
 bool limitless_fg_push_ui(LimitlessFg *fg, DkCmdBuf cmd, bool ui);
 
+/* Like push_ui, with guide evaluation on the first generate for this pair.
+ * A new push supersedes the pair and its deferred guide. The guide debug
+ * image reflects the last evaluated guide until generate is called. */
+bool limitless_fg_push_deferred(LimitlessFg *fg, DkCmdBuf cmd, bool ui);
+
 #ifdef __cplusplus
 }
 #endif

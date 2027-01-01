@@ -105,3 +105,91 @@ uint32_t o2n_fgs_ahead(uint32_t slots, uint32_t k)
     uint32_t below = k - 1u >= 32u ? UINT32_MAX : (1u << (k - 1u)) - 1u;
     return slots & below & ~1u;
 }
+
+static void fgs_tier(O2nFgAdmission *a, O2nFgTier tier)
+{
+    a->tier = tier;
+    a->healthy = 0;
+    a->generation++;
+    if (tier == O2N_FGS_BYPASS) {
+        a->miss_pair = 0;
+    }
+}
+
+static uint32_t fgs_cost_update(uint32_t old, uint32_t sample)
+{
+    return old ? (uint32_t)((3ull * old + sample + 2u) / 4u) : sample;
+}
+
+void o2n_fgs_cost(O2nFgAdmission *a, uint32_t push_us, uint32_t generate_us)
+{
+    if (push_us) {
+        a->push_us = fgs_cost_update(a->push_us, push_us);
+    }
+    if (generate_us) {
+        a->generate_us = fgs_cost_update(a->generate_us, generate_us);
+    }
+}
+
+uint32_t o2n_fgs_cost_us(const O2nFgAdmission *a, O2nFgTier tier)
+{
+    if (tier != O2N_FGS_60 && tier != O2N_FGS_45) {
+        return 0;
+    }
+    /* Conservative starting estimates until the running network has samples. */
+    uint64_t push = a->push_us ? a->push_us : 6000u;
+    uint64_t generate = a->generate_us ? a->generate_us : 8000u;
+    uint64_t total = push + (tier == O2N_FGS_45 ? (generate + 1u) / 2u : generate);
+    return total > UINT32_MAX ? UINT32_MAX : (uint32_t)total;
+}
+
+static bool fgs_fits(const O2nFgAdmission *a, O2nFgTier tier, uint32_t gpu_us)
+{
+    return gpu_us && (uint64_t)gpu_us + o2n_fgs_cost_us(a, tier) + O2N_FGS_GUARD_US <=
+                         O2N_FGS_BUDGET_US;
+}
+
+void o2n_fgs_sample(O2nFgAdmission *a, O2nFgTier requested, bool automatic,
+                    uint32_t generation, uint32_t gpu_us)
+{
+    if (gpu_us > O2N_FGS_BUDGET_US) {
+        fgs_tier(a, O2N_FGS_BYPASS);
+        return;
+    }
+    if (generation != a->generation) {
+        return;
+    }
+    O2nFgTier tier = a->tier == O2N_FGS_DEFAULT ? requested : a->tier;
+    if (automatic && gpu_us && tier != O2N_FGS_BYPASS && !fgs_fits(a, tier, gpu_us)) {
+        fgs_tier(a, fgs_fits(a, O2N_FGS_45, gpu_us) ? O2N_FGS_45 : O2N_FGS_BYPASS);
+        return;
+    }
+    O2nFgTier next = automatic && tier == O2N_FGS_BYPASS ? O2N_FGS_45 : requested;
+    if (tier == next || !fgs_fits(a, next, gpu_us)) {
+        a->healthy = 0;
+    } else if (++a->healthy == O2N_FGS_HEALTHY_FRAMES) {
+        fgs_tier(a, next);
+    }
+}
+
+uint32_t o2n_fgs_pair(O2nFgAdmission *a)
+{
+    if (++a->pair == 0) {
+        a->pair++;
+        a->miss_pair = 0;
+    }
+    return a->pair;
+}
+
+void o2n_fgs_first_miss(O2nFgAdmission *a, uint32_t pair)
+{
+    if (!pair || a->tier == O2N_FGS_BYPASS || a->pair - pair >= 4u ||
+        pair == a->miss_pair) {
+        return;
+    }
+    if (a->miss_pair && a->pair - a->miss_pair < 4u) {
+        fgs_tier(a, O2N_FGS_BYPASS);
+    } else {
+        a->miss_pair = pair;
+    }
+}

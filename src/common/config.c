@@ -101,7 +101,7 @@ void o2n_config_defaults(O2nConfig *cfg)
     cfg->render_w = O2N_OUTPUT_WIDTH;
     cfg->render_h = O2N_OUTPUT_HEIGHT;
     cfg->dynamic = true;
-    cfg->cfg->raw_spill_adaptive = true;
+    cfg->live_model = cfg->live_fg_budget = cfg->raw_spill_adaptive = true;
     cfg->floor_w = 640;
     cfg->floor_h = 360;
     cfg->fps_limit = 30;
@@ -394,7 +394,8 @@ static uint32_t replay_keys(const char *v, uint64_t *keys, uint32_t max)
 static bool shader_replay_parse(O2nGameInfo *gi, const char *key, const char *val)
 {
     O2nShaderReplay *r = &gi->shader_replay;
-    if (!strcmp(key, "gpu_2pass_blur") || !strcmp(key, "gpu_unseen")) {
+    if (!strcmp(key, "gpu_2pass_blur") || !strcmp(key, "gpu_unseen") ||
+        !strcmp(key, "gpu_quad_clear") || !strcmp(key, "gpu_present_direct")) {
         int on = lookup(val, k_onoff, 2);
         if (on < 0) {
             return false;
@@ -402,6 +403,10 @@ static bool shader_replay_parse(O2nGameInfo *gi, const char *key, const char *va
         if (!strcmp(key, "gpu_2pass_blur")) {
             gi->gpu_2pass_blur_set = true;
             r->gpu_2pass_blur = on != 0;
+        } else if (!strcmp(key, "gpu_quad_clear")) {
+            r->gpu_quad_clear = on != 0;
+        } else if (!strcmp(key, "gpu_present_direct")) {
+            r->gpu_present_direct = on != 0;
         } else {
             r->gpu_unseen = on != 0;
         }
@@ -409,6 +414,20 @@ static bool shader_replay_parse(O2nGameInfo *gi, const char *key, const char *va
     }
     uint64_t keys[O2N_SHADER_SPLIT_PASSES + 1];
     uint32_t n = replay_keys(val, keys, O2N_ARRAY_SIZE(keys));
+    if (!strcmp(key, "quad_clear_zero")) {
+        if (n != 2 || r->quad_clear_n == O2N_SHADER_REPLAY_MAX) {
+            return false;
+        }
+        for (uint32_t i = 0; i < r->quad_clear_n; i++) {
+            if (r->quad_clear_zero[i].ps == keys[0]) {
+                return false;
+            }
+        }
+        uint32_t i = r->quad_clear_n++;
+        r->quad_clear_zero[i].ps = keys[0];
+        r->quad_clear_zero[i].vs = keys[1];
+        return true;
+    }
     if (!strcmp(key, "unseen_cover_ps")) {
         if (n != 2 || r->unseen_cover_ps_n == O2N_SHADER_REPLAY_MAX) {
             return false;
@@ -997,7 +1016,7 @@ static bool config_recover(ConfigPair *p)
 
 typedef struct {
     bool from_fork_writer;
-    bool raw_spill_adaptive;
+    bool live_model, live_fg_budget, raw_spill_adaptive;
     bool diagnostics, draw_timing, video_capture;
     bool selftest_cache, docked_as_handheld, diag_hold_frame, diag_ui_dst_alpha_bypass;
 } ConfigKeys;
@@ -1073,6 +1092,12 @@ static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
         } else if (strcmp(key, "dynamic") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->dynamic = i == 1;
             cfg->dynamic_set = true;
+        } else if (!strcmp(key, "live_model") && (i = lookup(val, k_onoff, 2)) >= 0) {
+            keys->live_model = true;
+            cfg->live_model = i == 1;
+        } else if (!strcmp(key, "live_fg_budget") && (i = lookup(val, k_onoff, 2)) >= 0) {
+            keys->live_fg_budget = true;
+            cfg->live_fg_budget = i == 1;
         } else if (!strcmp(key, "raw_spill_adaptive") && (i = lookup(val, k_onoff, 2)) >= 0) {
             keys->raw_spill_adaptive = true;
             cfg->raw_rate_conflict = cfg->raw_spill_rate_set;
@@ -1341,6 +1366,12 @@ static bool config_load_pair(O2nConfig *cfg, const ConfigPair *p)
     if (!main_keys.raw_spill_adaptive && ext_keys.raw_spill_adaptive) {
         cfg->raw_spill_adaptive = ext.raw_spill_adaptive;
     }
+    if (!main_keys.live_model && ext_keys.live_model) {
+        cfg->live_model = ext.live_model;
+    }
+    if (!main_keys.live_fg_budget && ext_keys.live_fg_budget) {
+        cfg->live_fg_budget = ext.live_fg_budget;
+    }
     if (!main_keys.selftest_cache && ext_keys.selftest_cache) {
         cfg->selftest_cache = ext.selftest_cache;
     }
@@ -1364,6 +1395,8 @@ static bool write_fork_scalars(FILE *f, const O2nConfig *cfg)
     } else {
         ok &= fprintf(f, "raw_spill_adaptive = %s\n", k_onoff[cfg->raw_spill_adaptive]) >= 0;
     }
+    ok &= fprintf(f, "live_model = %s\n", k_onoff[cfg->live_model]) >= 0;
+    ok &= fprintf(f, "live_fg_budget = %s\n", k_onoff[cfg->live_fg_budget]) >= 0;
     ok &= fprintf(f, "selftest_cache = %s\n", k_onoff[cfg->selftest_cache]) >= 0;
     ok &= fprintf(f, "docked_as_handheld = %s\n", k_onoff[cfg->docked_as_handheld]) >= 0;
     ok &= fprintf(f, "diag_hold_frame = %u\n", (unsigned)cfg->diag_hold_frame) >= 0;
@@ -1662,6 +1695,8 @@ static void config_lines(const O2nConfig *cfg, Lines *l)
     put(l, true, "vibration", "%s", k_vibration[cfg->vibration < O2N_ARRAY_SIZE(k_vibration) ? cfg->vibration : 0]);
     put(l, cfg->raw_spill_rate_set, "raw_spill_rate", "%s", raw_rate_text(cfg->raw_spill_rate));
     put(l, !cfg->raw_spill_rate_set, "raw_spill_adaptive", "%s", k_onoff[cfg->raw_spill_adaptive]);
+    put(l, true, "live_model", "%s", k_onoff[cfg->live_model]);
+    put(l, true, "live_fg_budget", "%s", k_onoff[cfg->live_fg_budget]);
     put(l, true, "selftest_cache", "%s", k_onoff[cfg->selftest_cache]);
     put(l, true, "docked_as_handheld", "%s", k_onoff[cfg->docked_as_handheld]);
     put(l, true, "diag_hold_frame", "%u", (unsigned)cfg->diag_hold_frame);
@@ -2053,7 +2088,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         return false;
     }
     memset(gi, 0, sizeof(*gi));
-    gi->gi->raw_spill_adaptive = true;
+    gi->live_model = gi->live_fg_budget = gi->raw_spill_adaptive = true;
     gi->memory_pack_card_piece_kib = O2N_CARDQ_PIECE_KIB;
     gi->log_write_ms = O2N_LOG_WRITE_MS;
     gi->log_sync_ms = O2N_LOG_SYNC_MS;
@@ -2259,6 +2294,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                    !strcmp(key, "memory_pack_early") || !strcmp(key, "gpu_cold") ||
                    !strcmp(key, "gpu_cold_pools") || !strcmp(key, "gpu_late_textures") ||
                    !strcmp(key, "raw_spill_adaptive") ||
+                   !strcmp(key, "live_model") || !strcmp(key, "live_fg_budget") ||
+                   !strcmp(key, "gpu_shader_warm") || !strcmp(key, "gpu_point_fold") ||
                    !strcmp(key, "shader_code_giveback")) {
             int on = lookup(val, k_onoff, 2);
             if (on < 0) {
@@ -2269,9 +2306,17 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->gpu_compression = on == 1;
             } else if (!strcmp(key, "gpu_zcull_keep")) {
                 gi->gpu_zcull_keep = on == 1;
+            } else if (!strcmp(key, "live_model")) {
+                gi->live_model = on == 1;
+            } else if (!strcmp(key, "live_fg_budget")) {
+                gi->live_fg_budget = on == 1;
             } else if (!strcmp(key, "raw_spill_adaptive")) {
                 gi->raw_spill_adaptive_set = true;
                 gi->raw_spill_adaptive = on == 1;
+            } else if (!strcmp(key, "gpu_shader_warm")) {
+                gi->gpu_shader_warm = on == 1;
+            } else if (!strcmp(key, "gpu_point_fold")) {
+                gi->gpu_point_fold = on == 1;
             } else if (!strcmp(key, "gpu_cold")) {
                 gi->gpu_cold = on == 1;
             } else if (!strcmp(key, "gpu_cold_pools")) {
@@ -3151,7 +3196,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             }
         } else if (!strcmp(key, "shader_2pass") || !strcmp(key, "shader_split") ||
                    !strcmp(key, "gpu_2pass_blur") || !strcmp(key, "gpu_unseen") ||
-                   !strcmp(key, "unseen_cover_ps")) {
+                   !strcmp(key, "gpu_quad_clear") || !strcmp(key, "gpu_present_direct") ||
+                   !strcmp(key, "quad_clear_zero") || !strcmp(key, "unseen_cover_ps")) {
             if (!shader_replay_parse(gi, key, val) && !gi->shader_replay_bad_line) {
                 gi->shader_replay_bad_line = lineno;
             }

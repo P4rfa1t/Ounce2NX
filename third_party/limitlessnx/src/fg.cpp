@@ -57,6 +57,7 @@
 #define limitless_fg_ui_width limitless_ref_fg_ui_width
 #define limitless_fg_ui_height limitless_ref_fg_ui_height
 #define limitless_fg_push_ui limitless_ref_fg_push_ui
+#define limitless_fg_push_deferred limitless_ref_fg_push_deferred
 #define limitless_fg_set_profile limitless_ref_fg_set_profile
 #define limitless_fg_profile_reports limitless_ref_fg_profile_reports
 #define limitless_fg_profile_info limitless_ref_fg_profile_info
@@ -582,6 +583,7 @@ struct LimitlessFg {
     uint32_t realCount_ = 0;       /* real frames processed since create/reset */
     uint32_t ringIdx_ = 0;         /* newest feature ring slot */
     uint32_t ringValidMask_ = 0;   /* bit per feature ring slot valid since reset */
+    bool betaPending_ = false;   /* the current pushed pair still needs its guide */
     uint32_t outIdx_ = 0;          /* last generated image slot */
     uint32_t lastBatchFirst_ = 0;
     uint32_t lastBatchCount_ = 0;
@@ -623,7 +625,7 @@ struct LimitlessFg {
                     uint32_t offX, uint32_t offY, const float* timestamps, uint32_t count);
     /* Split API (frame pacing): one real frame, or one generated frame. */
     bool pushCall(DkCmdBuf cmd, bool copyMode, const DkImageView* srcView,
-                  uint32_t offX, uint32_t offY, bool ui = false);
+                  uint32_t offX, uint32_t offY, bool ui = false, bool deferBeta = false);
     const DkImage* generateCall(DkCmdBuf cmd, float t);
 
     uint32_t halfW(uint32_t l) const { return ((flowW_ >> l) + 1u) / 2u; }
@@ -1894,6 +1896,7 @@ bool LimitlessFg::recordCall(DkCmdBuf cmd, bool copyMode, const DkImageView* src
     const uint32_t curSlot = nextSlot_;
     /* record() frames come without a UI mask, and so its pairs */
     uiValid_[0] = uiValid_[1] = false;
+    betaPending_ = false;
 
     beginCall(cmd);
     auto fail = [&]() -> bool { passQueueCount_ = 0u; return false; };
@@ -1961,11 +1964,11 @@ bool LimitlessFg::recordExternalCopy(DkCmdBuf cmd, uint32_t slot, const DkImageV
     return recordCopyPass(cmd, slot, extDescIndex, offX, offY);
 }
 
-/* Push one real frame: the same prepass (+ beta once a pair exists) that
- * recordCall() records before its chains. The pair is then (previous, this)
- * until the next push. */
+/* Always advance the real and three-frame alpha rings. Beta only reads
+ * those rings and writes the guide for this pair, which expires at the
+ * next push. */
 bool LimitlessFg::pushCall(DkCmdBuf cmd, bool copyMode, const DkImageView* srcView,
-                           uint32_t offX, uint32_t offY, bool ui) {
+                           uint32_t offX, uint32_t offY, bool ui, bool deferBeta) {
     if (copyMode && srcView == nullptr) return false;
     const bool warmup = (realCount_ == 0u);
     const uint32_t curSlot = nextSlot_;
@@ -1980,8 +1983,9 @@ bool LimitlessFg::pushCall(DkCmdBuf cmd, bool copyMode, const DkImageView* srcVi
     if (uiMask_ && (uiValid_[curSlot] || prevUi) && !recordUiBlocks(cmd, curSlot, prevUi))
         return fail();
     if (!recordPrepassSlot(cmd, curSlot)) return fail();
-    if (!warmup && !recordBeta(cmd)) return fail();
+    if (!warmup && !deferBeta && !recordBeta(cmd)) return fail();
     flushPasses(cmd);
+    betaPending_ = guideEnabled_ && !warmup && deferBeta;
     nextSlot_ = curSlot ^ 1u;
     realCount_ = warmup ? 1u : realCount_ + 1u;
     return !warmup;
@@ -1997,11 +2001,13 @@ const DkImage* LimitlessFg::generateCall(DkCmdBuf cmd, float t) {
     const uint32_t slot = (outIdx_ + 1u) % genImageCount_;
 
     beginCall(cmd);
-    if (!recordGenerateChain(cmd, prevSlot, curSlot, clampPhase(t), slot)) {
+    if ((betaPending_ && !recordBeta(cmd)) ||
+        !recordGenerateChain(cmd, prevSlot, curSlot, clampPhase(t), slot)) {
         passQueueCount_ = 0u;
         return nullptr;
     }
     flushPasses(cmd);
+    betaPending_ = false;
     outIdx_ = slot;
     lastBatchFirst_ = slot;
     lastBatchCount_ = 1u;
@@ -2216,6 +2222,7 @@ void limitless_fg_reset(LimitlessFg* fg) {
     fg->realCount_ = 0u;
     fg->ringIdx_ = 0u;
     fg->ringValidMask_ = 0u;
+    fg->betaPending_ = false;
     fg->outIdx_ = fg->genImageCount_ - 1u;
     fg->lastBatchFirst_ = 0u;
     fg->lastBatchCount_ = 0u;
@@ -2282,6 +2289,11 @@ uint32_t limitless_fg_ui_height(const LimitlessFg* fg) {
 bool limitless_fg_push_ui(LimitlessFg* fg, DkCmdBuf cmd, bool ui) {
     if (fg == nullptr || cmd == nullptr) return false;
     return fg->pushCall(cmd, false, nullptr, 0u, 0u, ui);
+}
+
+bool limitless_fg_push_deferred(LimitlessFg* fg, DkCmdBuf cmd, bool ui) {
+    if (fg == nullptr || cmd == nullptr) return false;
+    return fg->pushCall(cmd, false, nullptr, 0u, 0u, ui, true);
 }
 
 } // extern "C"

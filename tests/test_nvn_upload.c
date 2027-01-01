@@ -6,8 +6,78 @@
 #include "../src/runtime/nvn_range.h"
 #include "../src/runtime/nvn_upload.h"
 
+static O2nUploadStatus check_mapping(const O2nUploadPending *p, void *ctx)
+{
+    const uint64_t *base = ctx;
+    return p->gpu == *base + p->view.offset ? O2N_UPLOAD_COMPLETE : O2N_UPLOAD_REMAP;
+}
+
+static void test_pending(void)
+{
+    static O2nUploadSet set;
+    uint64_t base = 0x500000000;
+    uint32_t n;
+    O2nUploadSpan image = {7, 8, 0, 1024};
+    O2nUploadPending a = {{1, 3, 4096, 512}, {7, 8, 0, 512}, base};
+    O2nUploadPending b = {{1, 3, 0, 512}, {7, 8, 512, 512}, base + 512};
+    assert(!o2n_upload_insert(&set, a, false)); /* buffer-only */
+    assert(!set.count);
+    /* Separate dispatches arrive in physical order. */
+    assert(o2n_upload_insert(&set, b, true));
+    assert(!o2n_upload_conflict(&set, a));
+    assert(o2n_upload_insert(&set, a, true));
+    assert(set.items[0].gpu == base);
+    O2nUploadSpan other = {7, 8, 1024, 512};
+    assert(o2n_upload_take(&set, other, check_mapping, &base, &n) == O2N_UPLOAD_NONE);
+    assert(!n && set.count == 2);
+    assert(o2n_upload_take(&set, image, check_mapping, &base, &n) == O2N_UPLOAD_COMPLETE);
+    assert(n == 2 && !set.count);
+    assert(o2n_upload_take(&set, image, check_mapping, &base, &n) == O2N_UPLOAD_NONE);
+
+    assert(o2n_upload_insert(&set, a, true));
+    assert(o2n_upload_take(&set, image, check_mapping, &base, &n) == O2N_UPLOAD_GAP);
+    assert(!set.count);
+    assert(o2n_upload_insert(&set, b, true));
+    assert(o2n_upload_take(&set, image, check_mapping, &base, &n) == O2N_UPLOAD_GAP);
+    assert(!set.count);
+    assert(o2n_upload_insert(&set, a, true));
+    image.serial++;
+    assert(o2n_upload_take(&set, image, check_mapping, &base, &n) == O2N_UPLOAD_STALE);
+    assert(!set.count);
+    image.serial--;
+    assert(o2n_upload_insert(&set, a, true));
+    assert(o2n_upload_insert(&set, b, true));
+    base += 4096;
+    assert(o2n_upload_take(&set, image, check_mapping, &base, &n) == O2N_UPLOAD_REMAP);
+    assert(!set.count);
+    assert(o2n_upload_insert(&set, a, true));
+    O2nUploadPending alias = b;
+    alias.back = a.back;
+    assert(o2n_upload_conflict(&set, alias));
+    alias = b;
+    alias.view.offset -= 128;
+    assert(o2n_upload_conflict(&set, alias));
+    alias = b;
+    alias.back.serial++;
+    assert(o2n_upload_conflict(&set, alias));
+    o2n_upload_reset(&set);
+    assert(!set.count);
+    for (unsigned i = 0; i < O2N_UPLOAD_CAPACITY; i++) {
+        assert(o2n_upload_insert(&set, a, true));
+        a.view.offset += 512;
+        a.back.offset += 512;
+        a.gpu += 512;
+    }
+    assert(!o2n_upload_insert(&set, a, true));
+    assert(!set.count && set.exhausted);
+    assert(!o2n_upload_insert(&set, b, true));
+    o2n_upload_reset(&set);
+    assert(o2n_upload_insert(&set, b, true));
+}
+
 int main(void)
 {
+    test_pending();
     O2nUploadRecord upload = {0x500000000, 0x600000000, 256, 3, 0};
     assert(o2n_upload_bytes(&upload) == 4096);
     assert(!o2n_upload_tiled_copy(&upload, 4096)); /* fill */

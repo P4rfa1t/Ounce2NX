@@ -234,6 +234,19 @@ class TestRuntimeWiring(unittest.TestCase):
         self.assertNotIn("o2n_raw_pending_limit(o2n_raw_quota", read_repo("src/common/zram_pool.c"))
 
 
+    def test_mixed_pool_address_recovery(self):
+        source = read_repo("src/runtime/nvn_dk.c")
+        mixed = source.split("static uint32_t mixed_pool_address(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("rc = mixed_pool_address(c, h, &failure);", source)
+        self.assertIn("failure->need = o2n_nvn_uncommitted(addr, size)", mixed)
+        self.assertIn("failure->available = pool_address_free()", mixed)
+        self.assertIn("pool_address_physical(h)", mixed)
+        self.assertLess(mixed.index("pool_retry_backing(h, failure, wait)"), mixed.index("range_get("))
+        self.assertIn("range_reclaim_until(addr, size, true, true, deadline)", mixed)
+        self.assertIn("h->serial != serial", mixed)
+        self.assertIn("range_covers(e, 0, h->size, 1) && !e->disp_only", mixed)
+
+
     def test_pause_rollback(self):
         reclaim = read_repo("src/runtime/reclaim.c")
         # 85a7db2 replaced the asynchronous pause worker with a scoped,

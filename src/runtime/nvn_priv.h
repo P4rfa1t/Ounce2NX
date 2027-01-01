@@ -1,5 +1,7 @@
 #pragma once
 
+#include "o2n/fgsched.h"
+
 /*
  * The NVN layer's shared state: nvn.c (entry points, on game threads) and
  * nvn_dk.c (deko3d, on the graphics service thread).
@@ -14,6 +16,7 @@
  */
 
 #include "o2n/config.h"
+#include "o2n/shader_warm.h"
 #include "nvn_range.h"
 #include "o2n/nvn_fmt.h"
 #include "o2n/nvn_guard.h"
@@ -1904,6 +1907,7 @@ extern uint32_t g_sgt_aim; /* scene_aim, 50..100 (nvn.c) */
 extern uint64_t g_framegen_ns; /* scene_size framegen.lo/hi (nvn.c) */
 extern uint64_t g_live_word, g_live_moves[2]; /* the live scene size (nvn.c) */
 extern uint32_t g_live_on;
+void o2n_nvn_live_window_log(void);
 bool nvn_pgate_on(void);
 uint32_t nvn_pgate_group(void);
 /* NC_PRESENT a[3]: bits 0..7 the refreshes the present is held for at least
@@ -2420,9 +2424,14 @@ int32_t o2n_fg_fill(int32_t interval);
 bool o2n_fg_makes(int32_t interval);
 void o2n_fg_made(int32_t interval, bool made);
 bool o2n_fg_auto(void);
+O2nFgTier o2n_fg_admit(bool eligible);
+void o2n_fg_admission_poll(void);
+uint32_t o2n_fg_admission_generation(void);
+void o2n_fg_native_sample(uint32_t generation, uint32_t gpu_us);
+void o2n_fg_latch(O2nFgTier tier);
 uint32_t o2n_fg_plan(uint32_t k);
 bool o2n_fg_push(DkCmdBuf cb, DkFence *ready, const DkImageView *src, const DkImageRect *sr,
-                 DkFence *copied, uint32_t ui, const NvnTexHost *win);
+                 DkFence *copied, uint32_t ui, const NvnTexHost *win, uint32_t k);
 void o2n_fg_push_alone(DkCmdBuf cb);
 const DkImage *o2n_fg_generate(DkCmdBuf cb, float t, bool first);
 bool o2n_fg_ahead_on(void);
@@ -2464,6 +2473,8 @@ void o2n_fg_input(uint32_t in);
 void o2n_fg_look(bool free, uint64_t t0);
 const char *o2n_fg_name(void);
 uint32_t o2n_fg_gpu_us(void);
+/* Service thread only. Independent of the status strip's timing window. */
+uint64_t o2n_fg_reserve_us(uint64_t budget_us);
 void o2n_fg_window_log(uint64_t frames, uint64_t stages_flushed, uint64_t stage_wait_ticks,
                        uint64_t stages);
 bool o2n_fg_drain(void);

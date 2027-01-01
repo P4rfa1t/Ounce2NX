@@ -51,6 +51,26 @@ static inline uint64_t o2n_gpu_map_admission(uint64_t used, uint64_t total, uint
            total - used - need < keep ? floor : keep;
 }
 
+/* Consecutive urgent passes on the graphics service thread can cover
+   several blocks of a load. Leave the usual cushion after an idle gap. */
+typedef struct {
+    uint64_t last_ns;
+    unsigned passes;
+} O2nGpuMapBurst;
+
+static inline uint64_t o2n_gpu_map_pass_more(O2nGpuMapBurst *burst, uint64_t now_ns,
+                                             uint64_t first)
+{
+    if (now_ns - burst->last_ns >= 250000000ull) {
+        burst->passes = 0;
+    }
+    burst->last_ns = now_ns;
+    if (burst->passes < 3) {
+        burst->passes++;
+    }
+    return burst->passes == 1 ? first : burst->passes == 2 ? 16ull << 20 : 32ull << 20;
+}
+
 /* gpu_map_first: a GPU map that must wait for memory holds the game's own
    maps of lazy memory back until it is made: until the tick in
    g_o2n_gpu_first, a fault's map in the exception entry, and a compressed

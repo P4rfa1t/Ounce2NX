@@ -48,6 +48,7 @@ typedef struct {
     void *window;    /* NWindow of the game's layer, once open */
     uint32_t frames; /* frames presented so far (service thread) */
     uint32_t game_frames; /* guest NVN frames presented (service thread) */
+    bool live_fg_budget; /* reserve FG work in the scene GPU time */
     bool overlay;        /* overlay setting: status strip over the game's picture */
     uint32_t fps_limit;  /* fps_limit setting: presents a second at most, 0 = off */
     uint32_t docked_output; /* docked_output setting: 1080 or 720 */
@@ -375,7 +376,7 @@ void o2n_nvn_scene_gpu_time(uint64_t *reg);
    it the word holds 0x0. */
 uint64_t o2n_nvn_live_addr(void);
 void o2n_nvn_live_setup(uint32_t rw, uint32_t rh, uint32_t fw, uint32_t fh, uint32_t sw,
-                        uint32_t sh, bool dynamic);
+                        uint32_t sh, bool dynamic, bool model);
 
 /* Frame generation's GPU time outside the game's frames (scene_size
    framegen.lo/framegen.hi): the address of a 64-bit word with the
@@ -396,7 +397,7 @@ void o2n_nvn_set_barrier_l2(uint32_t mode);
 void o2n_nvn_set_bind_cache(uint32_t mode);
 
 /* gpu_gs_fold (o2n/config.h, O2N_GS_FOLD_*). Boot, before the game. */
-void o2n_nvn_set_gs_fold(uint32_t mode);
+void o2n_nvn_set_gs_fold(uint32_t mode, bool point);
 /* gpu_subtiling (o2n/config.h): the value for every pixel shader loaded from
    here on, 0: each module's own. Boot, before the game. */
 void o2n_nvn_set_subtiling(uint32_t value);
@@ -442,7 +443,7 @@ uint32_t o2n_nvn_map_first_forced(void);
    in all, ms), and those refused for want of room. */
 void o2n_nvn_map_waits(uint32_t *slow, uint64_t *slow_ms, uint32_t *refused);
 /* shader_prefetch_mib (o2n/config.h): 0 keeps 512 entries and 8 MiB. */
-void o2n_nvn_set_shader_prefetch(uint32_t mib, bool compact);
+void o2n_nvn_set_shader_prefetch(uint32_t mib, bool compact, bool warm);
 
 /* gpu_ordered_dither (o2n/config.h, O2N_DITHER_*). Boot, before the game. */
 void o2n_nvn_set_dither(uint32_t mode);

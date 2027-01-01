@@ -90,6 +90,8 @@ def main():
             exe = directory / "run"
             extra = []
             args = []
+            if name == "wave1":
+                extra += ["src/runtime/mem_calm.c"]
             if name == "fastload":
                 extra += ["src/runtime/fastload.c", "src/runtime/fast_aes.c", "-fno-strict-aliasing"]
                 extra += sorted((ROOT / "third_party/libdeflate/lib").glob("*.c"))

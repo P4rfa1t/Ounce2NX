@@ -350,7 +350,7 @@ static uint32_t cold_back(NvnCold *u, const NvnPoolHost *h, uint64_t off, uint64
     if (!o2n_gb_try_reclaim(&g_o2n_phys_owner)) {
         u->busy = true;
         COLD_ADD(owner_busy, 1);
-        return O2N_COMMIT_RC_LIMIT;
+        return O2N_COMMIT_RC_LOCK;
     }
     const O2nPhysLife *life = g_o2n_gb.life;
     uint32_t latest = o2n_phys_latest(life, a, size);
@@ -384,7 +384,7 @@ static void cold_refused(const NvnCold *u, const NvnPoolHost *h, uint64_t lo, ui
                          uint32_t rc, bool backing)
 {
     static uint32_t told;
-    if (o2n_commit_rc_waits(rc) || u->retry.error == rc || told >= 24) {
+    if (o2n_commit_rc_retry(rc) || u->retry.error == rc || told >= 24) {
         return;
     }
     told++;
@@ -509,7 +509,10 @@ static uint32_t cold_fill(NvnCold *u, NvnPoolHost *h, uint32_t tries)
         u64 used, total;
         if (svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0) ||
             svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0) ||
-            used >= total || !o2n_gb_phys_fits(total - used, O2N_COLD_PAGE)) {
+            !total || used > total) {
+            return O2N_COMMIT_RC_RESTORE;
+        }
+        if (!o2n_gb_phys_fits(total - used, O2N_COLD_PAGE)) {
             return O2N_COMMIT_RC_LIMIT;
         }
         rc = o2n_commit_svc_map(addr, O2N_COLD_PAGE);
@@ -581,7 +584,7 @@ static bool cold_warm(NvnCold *u, bool idle)
     for (unsigned attempt = 0;; attempt++) {
         unsigned pin = o2n_nvn_pin(&g_nvn_pins, (uintptr_t)h->cpu, h->size);
         u->busy = pin == O2N_NVN_PREMAP_COUNT;
-        rc = O2N_COMMIT_RC_LIMIT;
+        rc = O2N_COMMIT_RC_LOCK;
         if (u->busy) {
             COLD_ADD(pin_busy, 1);
         } else {
@@ -591,7 +594,7 @@ static bool cold_warm(NvnCold *u, bool idle)
                 COLD_ADD(recovered, 1);
             }
         }
-        if (!rc || !o2n_cold_retry_now(idle, u->stale, rc == O2N_COMMIT_RC_LIMIT,
+        if (!rc || !o2n_cold_retry_now(idle, u->stale, o2n_commit_rc_retry(rc),
                                        attempt, armTicksToNs(armGetSystemTick() - t0))) {
             if (rc && u->late && !u->busy) {
                 COLD_ADD(late_failed, 1);
@@ -610,7 +613,7 @@ static bool cold_warm(NvnCold *u, bool idle)
        Coalesce duplicate binds briefly without throttling unrelated pools. */
     bool pressure = !u->busy && o2n_commit_rc_waits(rc);
     uint64_t interval = u->busy ? 1000000ull : O2N_COLD_RETRY_NS;
-    o2n_cold_retry_result(&u->retry, t1, armNsToTicks(interval), rc, pressure || u->busy, idle);
+    o2n_cold_retry_result(&u->retry, t1, armNsToTicks(interval), rc, o2n_commit_rc_retry(rc), idle);
     if (rc) {
         if (!u->tail_map && !o2n_cold_bytes(&u->r, true)) {
             u->hot = false;

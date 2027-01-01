@@ -159,8 +159,34 @@ static void whole_pool_retry(void)
     assert(!o2n_rt_pool_retry(&gb, life.serial, addr, size + 16 * MIB, room, 0));
 }
 
+static void backing_storm(void)
+{
+    O2nGbAttempt a = {.need = O2N_GB_CHUNK, .available = 9 * MIB};
+    uint64_t stamp = o2n_rt_stall_stamp(41, UINT32_MAX - 99);
+    assert(!o2n_rt_short_retry(0, 41, 0, a, true, false));
+    assert(o2n_rt_short_retry(stamp, 41, 99, a, true, false));
+    assert(!o2n_rt_short_retry(stamp, 41, 100, a, true, false));
+    assert(!o2n_rt_short_retry(stamp, 42, 1, a, true, false));
+    assert(!o2n_rt_short_retry(stamp, 41, 1, a, false, false));
+    assert(!o2n_rt_short_retry(stamp, 41, 1, a, true, true));
+    a.available = 12 * MIB + 92 * 1024;
+    assert(o2n_rt_short_retry(stamp, 41, 1, a, true, false));
+    a.available = 12 * MIB + 420 * 1024;
+    assert(o2n_rt_short_retry(stamp, 41, 1, a, true, false));
+    a.available = 16 * MIB - 1;
+    assert(o2n_rt_short_retry(stamp, 41, 1, a, true, false));
+    assert(!o2n_rt_short_retry(stamp, 41, 1, a, false, false));
+    assert(!o2n_rt_short_retry(stamp, 41, 1, a, true, true));
+    assert(!o2n_rt_short_retry(stamp, 42, 1, a, true, false));
+    a.available++;
+    assert(!o2n_rt_short_retry(stamp, 41, 1, a, true, false));
+    a.available = a.need = 0;
+    assert(!o2n_rt_short_retry(stamp, 41, 1, a, true, false));
+}
+
 int main(void)
 {
+    backing_storm();
     whole_pool_retry();
     priority(0x1f0000);
     priority(16 * MIB + 7 * MIB / 8);

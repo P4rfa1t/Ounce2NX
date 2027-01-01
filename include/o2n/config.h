@@ -35,7 +35,7 @@
 #define O2N_OPTION_MAX 96
 #define O2N_OPTION_NAME_MAX 16
 #define O2N_OPTION_LABEL_MAX 64
-#define O2N_OPTION_NOTE_MAX 96
+#define O2N_OPTION_NOTE_MAX 128
 /* Built-in patch condition index (stored as index + 1 in O2nPatch.option). */
 #define O2N_OPTION_FPS_HIGH (UINT8_MAX - 1u)
 #define O2N_ROMFS_HIDE_LEN 160
@@ -127,7 +127,9 @@ typedef struct {
    vertex-ID fullscreen triangle and opaque fragment output independent of
    the previous color contents. A fragment key alone cannot certify geometry. */
 typedef struct {
-    bool gpu_2pass_blur, gpu_unseen;
+    bool gpu_2pass_blur, gpu_unseen, gpu_quad_clear, gpu_present_direct;
+    uint32_t quad_clear_n;
+    struct { uint64_t ps, vs; } quad_clear_zero[O2N_SHADER_REPLAY_MAX];
     uint32_t shader_2pass_n, shader_split_n, unseen_cover_ps_n;
     O2nShader2Pass shader_2pass[O2N_SHADER_REPLAY_MAX];
     O2nShaderSplit shader_split[O2N_SHADER_REPLAY_MAX];
@@ -184,6 +186,7 @@ typedef struct {
     bool raw_spill_rate_set;
     uint8_t raw_spill_rate; /* zero means auto */
     bool raw_rate_invalid, raw_rate_conflict, ext_raw_rate_invalid, ext_raw_rate_conflict;
+    bool live_model, live_fg_budget; /* default on, off in either file disables */
     uint16_t floor_w, floor_h;
     bool floor_set;
     /* texture_size = full|2048|1024|512|256: the largest texture side drawn
@@ -512,7 +515,7 @@ enum { O2N_TS_NS = 0, O2N_TS_RAW = 1 };
    game, with the same bindings, built into the pack (or the fix pack) under
    its own key. Which shaders and what replaces them are per game (the
    profile); the mechanism is not. */
-#define O2N_SHADER_SWAP_MAX 512
+#define O2N_SHADER_SWAP_MAX 2048
 typedef struct {
     uint64_t from, to;
     uint8_t option; /* index into option + 1; 0: always */
@@ -659,6 +662,8 @@ typedef struct {
        keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
        entries. */
     uint32_t shader_prefetch_mib;
+    bool gpu_shader_warm; /* proactive reads from the game's warm list */
+    bool gpu_point_fold;  /* six-face depth-only pass-through draws */
     bool shader_memory_compact;
     /* reclaim_urgent_below_mib (0..1024, default 0): under this free, a
        reclaim pass no thread waits for runs in the urgent form; 0: only a
@@ -945,6 +950,7 @@ typedef struct {
        game (on without the line). An invalid line sets dynamic_bad_line;
        the boot refuses. */
     bool dynamic_off;
+    bool live_model, live_fg_budget; /* live size predictor and FG headroom */
     uint32_t dynamic_bad_line;
     /* gpu_ordered_dither = keep | flat: whether ordered-dither tables in the
        shaders' own constants (o2n/dither.h) stay, or are flattened so that

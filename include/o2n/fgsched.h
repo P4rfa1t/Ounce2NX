@@ -20,8 +20,8 @@
  * stays up 3 refreshes once). A present of
  * interval k <= step gets no frames made (o2n_fgs_k): it is shown as it
  * is. With frame_generation_target = auto each present has the step of its
- * interval (o2n_fgs_step_auto): 60 for a game at 30, 30 for one at 20 or
- * 15.
+ * interval (o2n_fgs_step_auto): the interval-2 admission policy below,
+ * and 30 for a game at 20 or 15.
  *
  * Target 45 selects three of every four refreshes, with holds cycling
  * 1, 1, 2. Its phase is carried across presents, even at interval 4.
@@ -104,3 +104,30 @@ uint32_t o2n_fgs_ahead(uint32_t slots, uint32_t k);
    the images still to be copied are at most those generated ahead for one
    present (o2n_fgs_ahead): two at k = 4. */
 #define O2N_FGS_IMAGES 2u
+
+typedef enum {
+    O2N_FGS_DEFAULT,
+    O2N_FGS_60,
+    O2N_FGS_45,
+    O2N_FGS_BYPASS,
+} O2nFgTier;
+
+#define O2N_FGS_BUDGET_US 33333u
+#define O2N_FGS_GUARD_US 2500u
+#define O2N_FGS_HEALTHY_FRAMES 24u
+
+typedef struct {
+    O2nFgTier tier;
+    uint32_t generation, healthy;
+    uint32_t push_us, generate_us;
+    uint32_t pair, miss_pair;
+} O2nFgAdmission;
+
+/* Sample an actual game present once, in order. A lost or unreliable sample
+   is zero. The generation was captured when the present reached admission. */
+void o2n_fgs_sample(O2nFgAdmission *a, O2nFgTier requested, bool automatic,
+                    uint32_t generation, uint32_t gpu_us);
+void o2n_fgs_cost(O2nFgAdmission *a, uint32_t push_us, uint32_t generate_us);
+uint32_t o2n_fgs_cost_us(const O2nFgAdmission *a, O2nFgTier tier);
+uint32_t o2n_fgs_pair(O2nFgAdmission *a);
+void o2n_fgs_first_miss(O2nFgAdmission *a, uint32_t pair);

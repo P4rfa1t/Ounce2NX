@@ -82,6 +82,12 @@ bool o2n_gsfold_valid(const O2nGsFold *e);
 /* The entry for key in a table sorted by key, or NULL. */
 const O2nGsFold *o2n_gsfold_find(const O2nGsFold *t, uint32_t n, uint64_t key);
 
+/* Only a pass-through recipe can express this layout. A shader that
+   transforms positions separately for each face must keep its GS. */
+bool o2n_point_fold(const O2nGsFold *recipe, uint32_t mask, uint32_t layer,
+                    uint32_t usable, uint32_t layers, bool depth_only, bool triangles,
+                    bool stores, uint8_t vp[16], uint16_t layer_of[16]);
+
 /* Why a draw keeps its geometry stage (o2n_gsfold_copies). */
 #define O2N_GSF_KEEP_SHARED (-1)   /* copies to several viewports would share a layer */
 #define O2N_GSF_KEEP_VIEWPORT (-2) /* a copy's viewport is not one of the usable ones */

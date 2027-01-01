@@ -555,7 +555,7 @@ int main(void)
     assert(o2n_game_info_load(&gi, MAIN) && gi.zram_store_mib == 64 && !gi.mem_bad_line);
     write_file(MAIN, "zram_store_mib = 65\ntitle_id = 1\n");
     assert(o2n_game_info_load(&gi, MAIN) && gi.zram_store_mib == 32 && gi.mem_bad_line == 1);
-    assert(O2N_SHADER_SWAP_MAX == 512);
+    assert(O2N_SHADER_SWAP_MAX == 2048);
     write_file(MAIN, "title_id = 1\ngpu_own_compression = 128\n");
     FILE *swaps = fopen(MAIN, "ab");
     assert(swaps);

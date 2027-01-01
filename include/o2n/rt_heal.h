@@ -119,6 +119,27 @@ static inline bool o2n_rt_pool_retry(const O2nGiveback *g, uint32_t epoch, uint6
            o2n_phys_covers(g->life, epoch, addr, size);
 }
 
+/* Share only evidence of a fruitless wait, never a mapping result. The
+   frame and the low 32 bits of monotonic milliseconds fit one atomic word.
+   Short attempts cannot extend this window. */
+#define O2N_RT_RECHECK_MS 8u
+static inline uint64_t o2n_rt_stall_stamp(uint32_t frame, uint32_t ms)
+{
+    return ((uint64_t)frame << 32) | ms;
+}
+
+static inline bool o2n_rt_deep_deficit(O2nGbAttempt a)
+{
+    return a.need && a.available < O2N_GB_FAULT_RESERVE;
+}
+
+static inline bool o2n_rt_short_retry(uint64_t stamp, uint32_t frame, uint32_t ms,
+                                       O2nGbAttempt a, bool ordinary, bool progress)
+{
+    return stamp && ordinary && !progress && frame == (uint32_t)(stamp >> 32) &&
+           ms - (uint32_t)stamp < 200u && o2n_rt_deep_deficit(a);
+}
+
 #define O2N_RT_BACKING_MS 320u
 #define O2N_RT_PRESSURE_MS 1500u
 

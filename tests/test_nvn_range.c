@@ -1029,6 +1029,13 @@ int main(void)
     assert(o2n_gpu_map_admission(0, 16 * mib, CHUNK, 32 * mib, 4 * mib, false) == 32 * mib);
     assert(o2n_gpu_map_admission(0, 40 * mib, CHUNK, 32 * mib, 4 * mib, true) == 32 * mib);
     assert(o2n_gpu_map_admission(1, 0, CHUNK, 32 * mib, 4 * mib, true) == 32 * mib);
+    O2nGpuMapBurst burst = {0};
+    assert(o2n_gpu_map_pass_more(&burst, 0, 4 * mib) == 4 * mib);
+    assert(o2n_gpu_map_pass_more(&burst, 249999999, 4 * mib) == 16 * mib);
+    assert(o2n_gpu_map_pass_more(&burst, 400000000, 4 * mib) == 32 * mib);
+    assert(o2n_gpu_map_pass_more(&burst, 400000000, 4 * mib) == 32 * mib);
+    assert(o2n_gpu_map_pass_more(&burst, 650000000, 4 * mib) == 4 * mib);
+    assert(o2n_gpu_map_pass_more(&burst, 650000001, 4 * mib) == 16 * mib);
     assert(o2n_gpu_map_keep(128 * mib, 0, true) == 16 * mib);
     assert(o2n_gpu_map_keep(8 * mib, 0, true) == 8 * mib);
     assert(o2n_gpu_map_keep(128 * mib, 4 * mib, true) == 12 * mib);

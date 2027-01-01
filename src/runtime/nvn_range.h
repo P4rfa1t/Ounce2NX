@@ -8,7 +8,6 @@
 #endif
 
 #include "o2n/gpu_cold_pool.h"
-#include "o2n/lend.h"
 #include "o2n/nvn_abi.h"
 
 /* Only in-place layout failures may use a separate image. The game
@@ -625,18 +624,6 @@ static inline bool o2n_nvn_range_overlaps(O2nNvnRangeBounds a, O2nNvnRangeBounds
 static inline bool o2n_nvn_range_contains(O2nNvnRangeBounds outer, O2nNvnRangeBounds inner)
 {
     return outer.lo <= inner.lo && inner.hi <= outer.hi;
-}
-
-/* Drop optional window padding at a loan boundary. Keep the entire
-   page-aligned request together, including its pool-relative alignment. */
-static inline O2nNvnRangeBounds o2n_nvn_lend_window(uint64_t base, O2nNvnRangeBounds window,
-                                                    O2nNvnRangeBounds seed)
-{
-    if (g_o2n_lent && o2n_nvn_range_contains(window, seed) &&
-        o2n_lend_edge(base + window.lo, base + window.hi)) {
-        return seed;
-    }
-    return window;
 }
 
 static inline bool o2n_nvn_range_covers(O2nNvnRangeBounds block, O2nNvnRangeBounds need,
