@@ -57,7 +57,6 @@
    Every other thread the kernel moves to a free core. */
 #define SERVICE_STACK 0x20000
 #define SERVICE_PRIORITY 26
-#define SERVICE_PINNED_PRIORITY 24
 #define SERVICE_LOOK_NS 2000000000ull /* how often the tied work is measured */
 
 static Framebuffer g_boot_fb;
@@ -526,7 +525,6 @@ static bool wait_bell(uint32_t bell, uint64_t ns)
 static void service_main(void *arg)
 {
     (void)arg;
-    const bool pinned = g_o2n_gate.service3 && !g_o2n_gate.core3;
     for (;;) {
         bool overlay = __atomic_load_n(&g_o2n_gfx.nvn_window, __ATOMIC_RELAXED) &&
                        g_o2n_gfx.overlay;
@@ -552,7 +550,7 @@ static void service_main(void *arg)
         } else if (o2n_nvn_presents_pending() || o2n_fg_watch()) {
             /* A present waits for an image, or a picture of frame
                generation for its GPU work: look again soon. */
-            (void)wait_bell(bell, pinned ? NVN_PP_SLICE_NS / 2 : NVN_PP_SLICE_NS);
+            (void)wait_bell(bell, NVN_PP_SLICE_NS);
             continue;
         } else {
             bool ranges = o2n_nvn_range_reclaim_tick();
@@ -576,9 +574,6 @@ static void service_main(void *arg)
 
 static uint32_t service_mask(void)
 {
-    if (g_o2n_gate.service3 && !g_o2n_gate.core3) {
-        return 8;
-    }
     return (g_o2n_gate.service3 ? 0xFu : 0x7u) & ~(1u << g_keep_off);
 }
 
@@ -592,8 +587,7 @@ void o2n_gfx_service_cores(void)
     static O2nCpuTable seen;
     static u64 last;
     const u64 now = armGetSystemTick();
-    if (service_mask() == 8 || !o2n_gfx_service_handle() ||
-        armTicksToNs(now - last) < SERVICE_LOOK_NS) {
+    if (!o2n_gfx_service_handle() || armTicksToNs(now - last) < SERVICE_LOOK_NS) {
         return;
     }
     uint32_t handles[O2N_GATE_MAX_THREADS];
@@ -1074,14 +1068,8 @@ bool o2n_gfx_service_start(void)
     }
     drop_kept();
     g_keep_off = g_o2n_gate.main_core < 3 ? g_o2n_gate.main_core : 0;
-    int priority = service_mask() == 8 ? SERVICE_PINNED_PRIORITY : SERVICE_PRIORITY;
-    rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, priority,
+    rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, SERVICE_PRIORITY,
                       service_ideal());
-    if (R_FAILED(rc) && priority == SERVICE_PINNED_PRIORITY) {
-        priority = SERVICE_PRIORITY;
-        rc = threadCreate(&g_thread, service_main, NULL, NULL, SERVICE_STACK, priority,
-                          service_ideal());
-    }
     if (R_FAILED(rc) && g_o2n_gate.service3) {
         /* fourth_core: the kernel did not take core 3 (the process's mask
            allows it); the thread goes where it goes without the setting. */
@@ -1111,6 +1099,6 @@ bool o2n_gfx_service_start(void)
     O2N_INFO("gfx: aruid 0x%lx; %ux%u framebuffer x%u on the boot layer (%u bytes each), "
              "service thread up (priority %d, cores 0x%x, ideal core %d)",
              (unsigned long)g_aruid, FB_WIDTH, FB_HEIGHT, FB_COUNT, g_boot_fb.fb_size,
-             priority, service_mask(), service_ideal());
+             SERVICE_PRIORITY, service_mask(), service_ideal());
     return true;
 }

@@ -9,6 +9,7 @@
 #endif
 
 #include "o2n/config.h"
+#include "o2n/commit.h"
 #include "o2n/dlc.h"
 #include "o2n/iface.h"
 #include "o2n/log.h"
@@ -17,6 +18,11 @@
 
 #define MAGIC_SFCI 0x49434653u
 #define MAGIC_SFCO 0x4F434653u
+#define IPC_RC_INVALID_SIZE 0xca01u
+#define IPC_RC_INVALID_ADDRESS 0xcc01u
+#define IPC_RC_INVALID_MEMORY_STATE 0xd401u
+#define IPC_RC_RESOURCE_EXHAUSTED 0xce01u
+#define IPC_RC_INVALID_USER_BUFFER 0xe601u
 
 typedef enum { BUFFERS_ALL, BUFFERS_IN, BUFFERS_OUT } BufferDirection;
 
@@ -1994,6 +2000,7 @@ static bool stage_prepare_one(AudStage *s, O2nIpcCall *c, uint8_t *pools,
         if (!s->full && !s->detaching) {
             uint32_t rc = g_commit(s->base, s->size);
             if (rc) {
+                c->aud_refused = rc;
                 return stage_failed(s, "direct-restore", s->size, rc);
             }
             s->restores++;
@@ -2124,7 +2131,9 @@ static void stage_begin(O2nIpcCall *c)
     }
     if (!o2n_spin_trylock(&g_stage_lock)) {
         uint32_t current = __atomic_load_n(&g_stage_owner, __ATOMIC_ACQUIRE);
-        c->aud_refused = !current || current == c->handle;
+        if (!current || current == c->handle) {
+            c->aud_refused = O2N_COMMIT_RC_LOCK;
+        }
         return;
     }
     if (__atomic_load_n(&g_stage_closed, __ATOMIC_ACQUIRE)) {
@@ -2132,8 +2141,10 @@ static void stage_begin(O2nIpcCall *c)
     }
     owner = __atomic_load_n(&g_stage_owner, __ATOMIC_ACQUIRE);
     if (!owner || owner == c->handle) {
-        c->aud_refused = !stage_prepare(c);
-        if (c->aud_refused) {
+        if (!stage_prepare(c)) {
+            if (!c->aud_refused) {
+                c->aud_refused = IPC_RC_INVALID_MEMORY_STATE;
+            }
             for (uint32_t k = 0; k < AUD_STAGE_POOLS; k++) {
                 if (g_stages[k].handle && !g_stages[k].refusals++) {
                     stage_report(&g_stages[k], "refused");
@@ -2278,7 +2289,7 @@ static void aud_pools(const AudUpdate *u, uint64_t addr, uint64_t size)
                  (unsigned long long)backed, (unsigned long long)before, (unsigned long long)after, rc);
         aud_track_backing(u->c->handle, index, base, len, backed);
         if (rc) {
-            u->c->aud_refused = true;
+            u->c->aud_refused = rc;
             return;
         }
     }
@@ -4672,7 +4683,7 @@ static void vib_pointer(uint8_t *x, const void *data)
     o2n_wr32(x + 4, (uint32_t)a);
 }
 
-static bool vib_prepare(O2nIpcCall *c, uint8_t *msg, unsigned cmd)
+static uint32_t vib_prepare(O2nIpcCall *c, uint8_t *msg, unsigned cmd)
 {
     /* begin clears req.payload. Both checked layouts align SFCI at 32
        (20 bytes with PID, 24 with two X descriptors), plus a domain header. */
@@ -4692,9 +4703,11 @@ static bool vib_prepare(O2nIpcCall *c, uint8_t *msg, unsigned cmd)
             } else {
                 values = (const void *)(uintptr_t)a;
             }
-            if (!count || count > O2N_VIB_MAX || size != count * (i ? 16 : 4) ||
-                !g_readable || !g_readable(a, size)) {
-                return false;
+            if (!count || count > O2N_VIB_MAX || size != count * (i ? 16 : 4)) {
+                return IPC_RC_INVALID_SIZE;
+            }
+            if (!g_readable || !g_readable(a, size)) {
+                return IPC_RC_INVALID_ADDRESS;
             }
         }
     }
@@ -4710,7 +4723,7 @@ static bool vib_prepare(O2nIpcCall *c, uint8_t *msg, unsigned cmd)
     }
     o2n_spin_unlock(&g_vib_lock);
     if (!s) {
-        return false;
+        return IPC_RC_RESOURCE_EXHAUSTED;
     }
     s->object = c->req.object_id;
     s->aruid = o2n_rd64(p + (cmd == O2N_VIB_SINGLE ? 24 : 0));
@@ -4752,7 +4765,7 @@ static bool vib_prepare(O2nIpcCall *c, uint8_t *msg, unsigned cmd)
         vib_pointer(msg + 16, s->values);
     }
     c->arg_changed = changed;
-    return true;
+    return 0;
 }
 
 static void vib_close(uint32_t handle)
@@ -4791,31 +4804,28 @@ static bool hid_command(O2nIpcCall *c, void *msg, size_t cap)
         bool ok = r->domain ? write_reply(msg, cap, 0, NULL, 0, NULL, 0)
                             : write_plain_reply(msg, cap, 0, NULL, 0, NULL, 0);
         c->local = true;
-        c->local_kernel_rc = ok ? 0 : 0xd001;
+        c->local_kernel_rc = ok ? 0 : IPC_RC_INVALID_USER_BUFFER;
         return true;
     }
     unsigned cmd = o2n_vib_command(r->cmd, words, h0 >> 16, r->send_pid, r->domain);
     if (cmd && !r->num_copy && !r->num_move && !r->num_in_objects &&
         (h1 >> 31) == r->send_pid && r->payload_size >= (cmd == O2N_VIB_SINGLE ? 32u : 8u)) {
         /* Vibration off: answer the Nx commands (200, 201, 206) locally
-           with 0 instead of decoding the input pointers, so a batch the
-           readability probe cannot see never becomes a local 0xd001 the
-           game latches and reports with svcBreak. The filter would zero
-           the values anyway, so this keeps vibration off genuinely silent
-           across all games and preserves the hid cmd 220 guard below. */
+           without decoding input pointers whose data would be discarded. */
         if (g_vib_mode == O2N_VIB_OFF) {
             bool ok = r->domain ? write_reply(msg, cap, 0, NULL, 0, NULL, 0)
                                 : write_plain_reply(msg, cap, 0, NULL, 0, NULL, 0);
             c->local = true;
-            c->local_kernel_rc = ok ? 0 : 0xd001;
+            c->local_kernel_rc = ok ? 0 : IPC_RC_INVALID_USER_BUFFER;
             return true;
         }
-        if (vib_prepare(c, msg, cmd)) {
+        uint32_t rc = vib_prepare(c, msg, cmd);
+        if (!rc) {
             return false;
         }
         vib_cleanup(c->handle, 0, VIB_ERROR);
         c->local = true;
-        c->local_kernel_rc = 0xd001;
+        c->local_kernel_rc = rc;
         return true;
     }
     /* Switch 1 hid closes the session on command 220. */
@@ -4842,7 +4852,7 @@ static bool chat_command(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_o
     uint8_t *b = msg;
     uint32_t h = 0, obj = 0, rc = O2N_IPC_RC_UNKNOWN_COMMAND;
     c->local = true;
-    c->local_kernel_rc = 0xd001; /* invalid message */
+    c->local_kernel_rc = IPC_RC_INVALID_USER_BUFFER;
     if (!c->parsed) {
         return true;
     }
@@ -5268,7 +5278,7 @@ static bool opus_command(O2nIpcCall *c, void *msg, size_t cap)
         return false;
     }
     c->local = true;
-    c->local_kernel_rc = 0xd001;
+    c->local_kernel_rc = IPC_RC_INVALID_USER_BUFFER;
     if (cap < 64) {
         return true;
     }
@@ -5426,7 +5436,7 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
             O2N_ERR("audio stage: cannot resolve update safely for h%x, refusing IPC", c->handle);
         }
         c->local = true;
-        c->local_kernel_rc = 0xd001; /* never forward an unresolved guest DMA address */
+        c->local_kernel_rc = c->aud_refused;
         return true;
     }
     /* Leave a shared FSP or BSD session open for the other game references. */

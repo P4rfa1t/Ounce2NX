@@ -166,6 +166,23 @@ static inline bool o2n_gb_ipc_fits(uint64_t free, uint64_t need)
            need <= free - O2N_GB_IPC_RESERVE;
 }
 
+/* A transient synchronous IPC buffer is protected by the in-flight list.
+   Bound the entire rounded span, not each 64 KiB restore independently.
+   Never extend this allowance to GPU maps, pinned pointers or async IPC. */
+#define O2N_GB_IPC_SYNC_MAX (4ull << 20)
+static inline bool o2n_gb_sync_span(uint32_t svc, bool pin, uint64_t addr, uint64_t size)
+{
+    return (svc == 0x21 || svc == 0x22) && !pin && size && size <= UINT64_MAX - addr &&
+           size <= O2N_GB_IPC_SYNC_MAX - (addr & (O2N_GB_CHUNK - 1));
+}
+
+static inline bool o2n_gb_sync_fits(uint64_t free, uint64_t need)
+{
+    return o2n_gb_ipc_fits(free, need) ||
+           (need <= O2N_GB_IPC_SYNC_MAX && free >= O2N_GB_IPC_RESERVE &&
+            need <= free - O2N_GB_IPC_RESERVE);
+}
+
 typedef struct {
     uint64_t lo, hi; /* whole-chunk interior */
     uint64_t head, tail; /* boundary bytes to map now */
@@ -202,9 +219,20 @@ uint64_t o2n_gb_drop(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
    where data was. Atomics only. */
 uint64_t o2n_gb_drop_check(const O2nGiveback *g, uint64_t addr, uint64_t size);
 
+/* A successful remap near the low watermark also merits reclaim. A
+   transient restore can leave the entire span outstanding without any
+   allocation having been attempted. */
+static inline bool o2n_gb_back_pressure(uint32_t rc, uint64_t need, uint64_t free)
+{
+    return o2n_commit_rc_waits(rc) ||
+           (!rc && need && (free < need || free - need < O2N_GB_RECLAIM_BELOW));
+}
+
 /* Maps the given-back chunks that [addr, addr + size) touches again, each
    run with one map; their bits are cleared as they are mapped. Returns 0, or
-   the first failed map's result (the chunks of that run stay given back). */
+   the first failed map or materialize result (the outstanding chunks stay
+    given back). CARD/LOCK/THREADS/RESTORE results require a retry without
+    requesting memory pressure. */
 uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOps *ops);
 
 /* Gives back [addr, addr + size), whole chunks of the covered range none of

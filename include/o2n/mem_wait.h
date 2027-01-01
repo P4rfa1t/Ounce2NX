@@ -185,8 +185,11 @@ static inline bool o2n_wait_stuck(O2nOwnerWatch *w, uint64_t owner, uint64_t seq
 
 void o2n_mem_wait_brief(char *buf, size_t size);
 void o2n_mem_request(uint32_t flags);
+/* Count a backing retry that was deliberately excluded from GPU pressure. */
+void o2n_gpu_retry_skipped(void);
 void o2n_phys_released(void);
 void o2n_gpu_forecast(uint64_t bytes);
+void o2n_pool_reclaim_request(uint64_t shortfall);
 
 /* Two comparable pools of lookahead, capped at 64 MiB. A hint never
    authorizes a mapping or changes the physical fault reserve. */

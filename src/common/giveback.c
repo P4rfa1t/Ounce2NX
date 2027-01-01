@@ -823,6 +823,7 @@ uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
        Never issue a zero-fill map over a compressed payload. */
     if (g->materialize) {
         uint32_t rc = g->materialize(addr, size);
+        /* Preserve the restore's retry reason all the way to the gate. */
         if (rc) {
             return rc;
         }

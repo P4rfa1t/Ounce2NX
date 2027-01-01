@@ -19,6 +19,7 @@ typedef struct {
     uint8_t *seg_used; /* taken slots of each segment */
     uint32_t head;     /* end of the last allocation, or zero on a fresh file */
     uint32_t taken;    /* slots taken */
+    uint32_t free_pairs; /* completely free even/odd pairs for packed records */
     /* For the log: runs handed out and those that began where the one before
        ended; slots handed out in segments that were empty when the head came
        to them, and in segments that were not (their holes); times the head
@@ -54,6 +55,7 @@ static inline void o2n_cardlog_init(O2nCardLog *l, uint32_t nslots, uint64_t *bi
     }
     l->head = 0;
     l->taken = 0;
+    l->free_pairs = nslots / 2;
     l->runs = l->seq = l->fresh = l->holes = l->wraps = 0;
     l->in_holes = false;
 }
@@ -126,6 +128,8 @@ static inline uint32_t o2n_cardlog_take(O2nCardLog *l, uint32_t want, uint32_t *
     }
     uint32_t n = 0;
     while (n < want && h + n < end && !o2n_cardlog_is_taken(l, h + n)) {
+        uint32_t mate = (h + n) ^ 1u;
+        l->free_pairs -= mate < l->nslots && !o2n_cardlog_is_taken(l, mate);
         l->bits[(h + n) / 64] |= 1ull << ((h + n) % 64);
         n++;
     }
@@ -152,6 +156,8 @@ static inline void o2n_cardlog_free(O2nCardLog *l, uint32_t first, uint32_t n)
     uint32_t end = first + (n < left ? n : left);
     for (uint32_t i = first; i < end; i++) {
         if (o2n_cardlog_is_taken(l, i)) {
+            uint32_t mate = i ^ 1u;
+            l->free_pairs += mate < l->nslots && !o2n_cardlog_is_taken(l, mate);
             l->bits[i / 64] &= ~(1ull << (i % 64));
             l->seg_used[i / O2N_CARDLOG_SEG]--;
             l->taken--;

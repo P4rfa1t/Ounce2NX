@@ -31,6 +31,7 @@ static uint32_t g_crash_count;
    were parked there. */
 uint64_t g_o2n_crash_owner;
 uint64_t g_o2n_crash_parked;
+uint32_t g_o2n_crash_map_rc; /* terminal result captured for the reporting thread */
 
 bool o2n_gate_readable(uint64_t addr, uint64_t size);
 
@@ -274,18 +275,18 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
     if (!n && (ec == 0x24 || ec == 0x25) && !(ctx->esr & 0x400)) { /* valid FAR */
         fault_memory(ctx);
     }
-    /* A fault in the lazy heap that the exception entry passed on. */
-    bool out_of_memory = false;
+    /* The first failed map can belong to a different access, even in the
+       same chunk. Classify this fault using the exception entry's result. */
+    uint32_t map_rc = g_o2n_crash_map_rc;
+    bool out_of_memory = ec == 0x24 && o2n_commit_rc_waits(map_rc);
     if (ec == 0x24 && g_o2n_commit.restore_gave_up &&
         ctx->far.x == g_o2n_commit.restore_fail_far) {
         O2N_ERR("memory restore: exhausted retries for reclaimed memory at 0x%lx "
                 "while waiting for remap or SD swap", (unsigned long)ctx->far.x);
     } else if (ec == 0x24 && (ctx->esr & 0x3c) == 0x04 && o2n_commit_inside(&g_o2n_commit, ctx->far.x)) {
-        if (g_o2n_commit.fail_count) {
-            out_of_memory = true;
-            O2N_ERR("lazy memory: no memory for the chunk at 0x%lx (map result 0x%x) with %lu "
-                    "MiB mapped: the game ran out of memory here",
-                    (unsigned long)g_o2n_commit.fail_addr, g_o2n_commit.fail_rc,
+        if (map_rc && map_rc != UINT32_MAX) {
+            O2N_ERR("lazy memory: backing fault at 0x%lx failed (map result 0x%x) with %lu MiB mapped",
+                    (unsigned long)ctx->far.x, map_rc,
                     (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20));
         } else if (g_o2n_commit.gave_up) {
             O2N_ERR("lazy memory: the chunk is marked mapped but the access kept faulting");
@@ -293,7 +294,6 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
     }
     if (ec == 0x24 && (ctx->esr & 0x3c) == 0x04 && g_o2n_gb.fail_rc &&
         (ctx->far.x & ~(O2N_GB_CHUNK - 1)) == g_o2n_gb.fail_addr) {
-        out_of_memory |= o2n_commit_rc_waits(g_o2n_gb.fail_rc);
         O2N_ERR("game memory: fault backing physical chunk 0x%lx failed with 0x%x",
                 (unsigned long)g_o2n_gb.fail_addr, g_o2n_gb.fail_rc);
     }

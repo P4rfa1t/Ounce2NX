@@ -12,6 +12,7 @@
 #include "vpx_glue.h"
 #include "o2n/arena.h"
 #include "o2n/log.h"
+#include "o2n/mem_wait.h"
 #include "o2n/reclaim.h"
 #include "o2n/video_mem.h"
 #include "o2n/yuv.h"
@@ -66,20 +67,23 @@ static O2nAvcOutput g_output[MV_MAX_DEC];
 static bool g_avc_first_packet[MV_MAX_DEC];
 static uint64_t g_video_urgent_seen;
 
-static uint64_t video_free_bytes(void)
+static bool video_free_bytes(uint64_t *left)
 {
     uint64_t used = 0, total = 0;
     if (svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0) ||
-        svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) {
-        return 0;
+        svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0) ||
+        !total || used > total) {
+        return false;
     }
-    return total > used ? total - used : 0;
+    *left = total - used;
+    return true;
 }
 
 static bool video_pressure(void)
 {
-    return video_free_bytes() < VIDEO_PRESSURE_BYTES ||
-           __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE);
+    uint64_t left;
+    return (__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) & O2N_WAIT_PRESSURE) ||
+           (video_free_bytes(&left) && left < VIDEO_PRESSURE_BYTES);
 }
 
 static void warm_maintenance(void)
@@ -94,11 +98,10 @@ static void warm_maintenance(void)
 
 static void avc_reclaim(void)
 {
-    uint64_t left = video_free_bytes();
-    if (left < VIDEO_PRESSURE_BYTES) {
+    uint64_t left;
+    if (video_free_bytes(&left) && left < VIDEO_PRESSURE_BYTES) {
         o2n_video_mem_warm_sweep(0, true);
-        left = video_free_bytes();
-        if (left < VIDEO_PRESSURE_BYTES) {
+        if (video_free_bytes(&left) && left < VIDEO_PRESSURE_BYTES) {
             bool busy;
             o2n_reclaim_emergency(VIDEO_PRESSURE_BYTES - left,
                                   armGetSystemTick() + armNsToTicks(23000000), &busy);

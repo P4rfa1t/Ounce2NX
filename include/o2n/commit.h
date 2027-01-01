@@ -10,6 +10,13 @@
 #define O2N_COMMIT_ASIDE_PROBE 2
 #define O2N_COMMIT_ASIDE 0xfffe /* retry outside the kernel exception slot */
 
+/* Internal retry results, distinct from kernel memory failures. The fault
+   assembly also accepts this range when restoring physical backing. */
+#define O2N_COMMIT_RC_CARD 0x3f0
+#define O2N_COMMIT_RC_LOCK 0x3f1
+#define O2N_COMMIT_RC_THREADS 0x3f2
+#define O2N_COMMIT_RC_RESTORE 0x3f3
+
 #ifndef __ASSEMBLER__
 
 /*
@@ -299,6 +306,17 @@ uint32_t o2n_commit_map_owned(O2nCommit *c, uint64_t addr, uint64_t size, O2nCom
 static inline bool o2n_commit_rc_waits(uint32_t rc)
 {
     return rc == O2N_COMMIT_RC_LIMIT || rc == O2N_COMMIT_RC_NOMEM;
+}
+
+static inline bool o2n_commit_rc_transient(uint32_t rc)
+{
+    return (rc >= O2N_COMMIT_RC_CARD && rc <= O2N_COMMIT_RC_RESTORE) ||
+           rc == O2N_COMMIT_RC_AGAIN;
+}
+
+static inline bool o2n_commit_rc_retry(uint32_t rc)
+{
+    return o2n_commit_rc_waits(rc) || o2n_commit_rc_transient(rc);
 }
 
 /* Runtime only (commit_boot.c). One wait for memory after a map failed for

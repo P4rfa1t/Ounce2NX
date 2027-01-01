@@ -105,7 +105,7 @@ def main():
                 extra += ["-D_DEFAULT_SOURCE"]
             if name in ("lzram_restore", "oom_reserve", "zram_card"):
                 extra += ["-DO2N_TEST_THREADS"]
-            if name in "membudget oom_reserve rewrite_plan_cache wave3a_config wave3b_mem wave4_nvn zram_card".split():
+            if name in "membudget oom_reserve raw_spill_adaptive rewrite_plan_cache wave3a_config wave3b_mem wave4_nvn zram_card".split():
                 args = [directory / "trial.ini"]
             if name in ("upscale", "texture_size"):
                 args = [directory / "trial.ini", directory / "cfg.ini"]

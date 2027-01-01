@@ -247,7 +247,7 @@ static inline unsigned o2n_gpu_cold_blockers(O2nColdSample s)
     return mask;
 }
 
-void o2n_reclaim_pack_setup(bool early, uint32_t burst_mode);
+void o2n_reclaim_pack_setup(bool early, uint32_t burst_mode, bool raw_spill_adaptive, unsigned raw_rate);
 
 /* Opt-in loading bursts may consume the slab reserve before a new page
    reaches normal age. Still require two stable samples and all pin checks. */
@@ -347,10 +347,6 @@ void o2n_low_leave(const O2nLowPrio *l);
 /* The reclaim's checks for a give-back in a pause (RAM compression's
    self-test uses them too). */
 const O2nReclaimOps *o2n_reclaim_ops(void);
-
-/* Supervisor only. Pair around a single mapping check or chunk read. */
-bool o2n_reclaim_read_begin(void);
-void o2n_reclaim_read_end(bool boosted);
 
 /* Owner releases from C signal waiters. Assembly releases are detected on
    the short fallback poll. Call only after leaving the exception slot. */

@@ -3,6 +3,8 @@
 #include "o2n/spinsleep.h"
 #include "o2n/util.h"
 
+#include <stdlib.h>
+
 /* --- encodings ----------------------------------------------------------- */
 
 #define A64_NOP 0xD503201Fu
@@ -318,7 +320,8 @@ typedef struct {
     size_t cap;
     size_t n;
     uint64_t base; /* runtime address of out[0] */
-    bool overflow;
+    bool overflow, save_free;
+    uint32_t dead;
 } Asm;
 
 static void put(Asm *a, uint32_t w)
@@ -398,10 +401,144 @@ static void put_cbnz_w(Asm *a, unsigned rt, uint64_t target)
     put_cbnz(a, false, rt, target);
 }
 
-/* Scratch registers: caller-saved ones that are not the instruction's
- * operands. Every scratch is saved and restored by the stub. */
-static int pick_scratch(unsigned *out, int count, uint32_t avoid)
+/* Reject reserved logical immediates (DecodeBitMasks, immediate form). */
+static bool valid_logical_imm(uint32_t w)
 {
+    unsigned n = (w >> 22) & 1, imms = (w >> 10) & 63;
+    unsigned pattern = (n << 6) | (~imms & 63);
+    if (pattern < 2 || (n && !(w >> 31))) {
+        return false;
+    }
+    unsigned levels = (1u << (31 - __builtin_clz(pattern))) - 1;
+    return (imms & levels) != levels;
+}
+
+/* Follow only fall-through. Read both possible operands of a select, the
+   old destination of partial writes and every memory address before any
+   kill. SP/ZR and the platform register are outside the candidate mask. */
+uint32_t o2n_rewrite_dead_regs(const uint32_t *next, size_t words)
+{
+    uint32_t available = (1u << 18) - 1, dead = 0;
+    for (size_t k = 0; next && k < words && k < 32 && available; k++) {
+        uint32_t w = next[k], dst = 1u << (w & 31), src = 0;
+        uint32_t rn = 1u << ((w >> 5) & 31), rm = 1u << ((w >> 16) & 31);
+        unsigned sf = w >> 31, opc = (w >> 29) & 3;
+        if (w == 0xd65f03c0u || w == 0xd65f0bffu || w == 0xd65f0fffu) {
+            /* AAPCS64 RET through LR, RETAA or RETAB. Only x9-x17 are
+               scratch here. Calls and nonstandard returns remain barriers. */
+            dead |= available & 0x3fe00u;
+            break;
+        } else if ((w & 0x1f800000u) == 0x12800000u) { /* MOVN / MOVZ / MOVK */
+            if (opc == 1 || (!sf && (w & (1u << 22)))) {
+                break;
+            }
+            src = opc == 3 ? dst : 0;
+        } else if ((w & 0x1f800000u) == 0x11000000u) { /* ADD/SUB immediate */
+            src = rn;
+        } else if ((w & 0x1f800000u) == 0x12000000u) { /* logical immediate */
+            if (!valid_logical_imm(w)) {
+                break;
+            }
+            src = rn;
+        } else if ((w & 0x1f800000u) == 0x13000000u) { /* SBFM / BFM / UBFM */
+            if (opc == 3 || ((w >> 22) & 1) != sf || (!sf && (w & 0x00208000u))) {
+                break;
+            }
+            src = rn | (opc == 1 ? dst : 0);
+        } else if ((w & 0x1f000000u) == 0x0a000000u || /* logical shifted */
+                   ((w & 0x1f200000u) == 0x0b000000u && ((w >> 22) & 3) != 3)) {
+            if (!sf && (w & (1u << 15))) {
+                break;
+            }
+            src = rn | rm;
+        } else if ((w & 0x1fe00000u) == 0x0b200000u && ((w >> 10) & 7) <= 4) {
+            src = rn | rm; /* ADD/SUB extended register */
+        } else if ((w & 0x3fe00800u) == 0x1a800000u) {
+            src = rn | rm; /* CSEL / CSINC / CSINV / CSNEG */
+        } else if ((w & 0x3f800000u) == 0x39000000u ||
+                   (w & 0x3fa00000u) == 0x38000000u) {
+            /* Integer STR/LDR, unsigned offset or imm9 unscaled/pre/post. */
+            unsigned mode = (w >> 10) & 3;
+            bool indexed = !(w & (1u << 24));
+            if (indexed && (mode == 2 || ((mode & 1) && dst == rn && (w & 31) != 31))) {
+                break;
+            }
+            src = rn;
+            if (!(w & (1u << 22))) {
+                src |= dst;
+                dst = 0;
+            }
+        } else if ((w & 0x7e000000u) == 0x28000000u) {
+            /* Integer STP/LDP (32/64-bit). Exclude non-temporal and
+               constrained-unpredictable writeback or duplicate loads. */
+            uint32_t rt2 = 1u << ((w >> 10) & 31);
+            unsigned mode = (w >> 23) & 3;
+            bool load = w & (1u << 22);
+            if (!mode || (load && dst == rt2) ||
+                ((mode & 1) && (rn & (dst | rt2)) && ((w >> 5) & 31) != 31)) {
+                break;
+            }
+            src = rn;
+            dst |= rt2;
+            if (!load) {
+                src |= dst;
+                dst = 0;
+            }
+        } else if ((w & 0x1f000000u) != 0x10000000u) { /* ADR / ADRP */
+            break;
+        }
+        available &= ~src;
+        dead |= available & dst;
+        available &= ~dst;
+    }
+    return dead;
+}
+
+/* One temporary bit per text word. Mark direct edges before the first
+   rewrite changes the text. Indirect transfers and landing hints stop the
+   decoder. An incoming edge alone cannot change the fall-through path. */
+static uint8_t *block_entries(const O2nRewriteTarget *t, const O2nRewriteOptions *opt)
+{
+    uint8_t *bits = calloc((t->text_words + 7) / 8, 1);
+    if (!bits) {
+        return NULL;
+    }
+    for (size_t k = 0; k < t->text_words; k++) {
+        uint32_t w = t->text[k];
+        int32_t d;
+        if ((w & 0x7c000000u) == 0x14000000u) { /* B / BL */
+            d = (int32_t)(w << 6) >> 6;
+        } else if ((w & 0xff000000u) == 0x54000000u || (w & 0x7e000000u) == 0x34000000u) {
+            d = (int32_t)(w << 8) >> 13; /* B.cond / CBZ / CBNZ */
+        } else if ((w & 0x7e000000u) == 0x36000000u) {
+            d = (int32_t)(w << 13) >> 18; /* TBZ / TBNZ */
+        } else {
+            continue;
+        }
+        size_t target = k + d;
+        if (target < t->text_words) {
+            bits[target / 8] |= 1u << (target % 8);
+        }
+    }
+    for (size_t n = 0; n < opt->boundary_count; n++) {
+        size_t k = opt->boundaries[n];
+        if (k < t->text_words) {
+            bits[k / 8] |= 1u << (k % 8);
+        }
+    }
+    return bits;
+}
+
+static int pick_scratch(Asm *a, unsigned *out, int count, uint32_t avoid)
+{
+    uint32_t free_regs = a->dead & ~avoid;
+    if (count <= 2 && free_regs && (count == 1 || (free_regs & (free_regs - 1)))) {
+        for (int i = 0; i < count; i++, free_regs &= free_regs - 1) {
+            out[i] = (unsigned)__builtin_ctz(free_regs);
+        }
+        a->save_free = true;
+        return 0;
+    }
     static const unsigned pool[] = {9, 10, 11, 12, 13, 14, 15, 16, 17, 8, 7, 6};
     int n = 0;
     for (size_t k = 0; k < O2N_ARRAY_SIZE(pool) && n < count; k++) {
@@ -421,6 +558,9 @@ static int pick_scratch(unsigned *out, int count, uint32_t avoid)
  * qemu and LLVM accept it. */
 static int save_scratch(Asm *a, const unsigned *regs, int count)
 {
+    if (a->save_free) {
+        return 0;
+    }
     int pairs = (count + 1) / 2;
     int frame = pairs * 16;
     for (int p = 0; p < pairs; p++) {
@@ -432,6 +572,9 @@ static int save_scratch(Asm *a, const unsigned *regs, int count)
 
 static void restore_scratch(Asm *a, const unsigned *regs, int count, int frame)
 {
+    if (a->save_free) {
+        return;
+    }
     int pairs = (count + 1) / 2;
     for (int p = pairs - 1; p >= 0; p--) {
         bool single = p * 2 + 1 >= count;
@@ -464,7 +607,7 @@ static bool emit_lse_amo(Asm *a, uint32_t i, uint64_t ret)
     unsigned r[8];
     int count = 1 + save_old + separate_new + (rn == REG_SP) + minmax +
                 (minmax && narrow ? 2 : 0);
-    if (pick_scratch(r, count, (1u << rs) | (1u << rt) | (1u << rn)) != 0) {
+    if (pick_scratch(a, r, count, (1u << rs) | (1u << rt) | (1u << rn)) != 0) {
         return false;
     }
     int k = 0;
@@ -589,7 +732,7 @@ uint64_t o2n_rewrite_spin_count(uint64_t addr, const O2nRewriteOptions *opt, uin
         *used = 0;
         return 0;
     }
-    Asm a = {out, cap, 0, addr, false};
+    Asm a = {out, cap, 0, addr, false, false, 0};
     if (pc(&a) & 7) {
         put(&a, A64_UDF);
     }
@@ -661,7 +804,7 @@ static bool emit_cas(Asm *a, uint32_t i, uint64_t ret, uint64_t spin)
 
     unsigned r[3];
     int count = 2 + (rn == REG_SP);
-    if (pick_scratch(r, count, (1u << rs) | (1u << rt) | (1u << rn)) != 0) {
+    if (pick_scratch(a, r, count, (1u << rs) | (1u << rt) | (1u << rn)) != 0) {
         return false;
     }
     unsigned t_old = r[0], t_st = r[1];
@@ -731,7 +874,7 @@ static bool emit_casp(Asm *a, uint32_t i, uint64_t ret)
     bool sf = (i >> 30) & 1;
     unsigned r[7];
     int count = 6 + (rn == REG_SP);
-    if (pick_scratch(r, count, (3u << rs) | (3u << rt) | (1u << rn)) != 0) {
+    if (pick_scratch(a, r, count, (3u << rs) | (3u << rt) | (1u << rn)) != 0) {
         return false;
     }
     unsigned lo = r[0], hi = r[1], new_lo = r[2], new_hi = r[3], status = r[4], flags = r[5];
@@ -786,11 +929,11 @@ static bool emit_tick(Asm *a, uint32_t i, uint64_t ret)
 {
     unsigned rd = i & 31;
     unsigned r[2];
-    if (pick_scratch(r, 2, 1u << rd) != 0) {
+    if (pick_scratch(a, r, 2, 1u << rd) != 0) {
         return false;
     }
     put(a, i); /* the original counter read */
-    put(a, e_stp_pre(r[0], r[1], -16));
+    int frame = save_scratch(a, r, 2);
     /* As in gate.c, form q*625 + floor(r*625/384), where r < 384.
        For r < 384, 106667/65536 = 625/384 + 1/196608.
        The error r/196608 is less than 1/384, the smallest nonzero
@@ -806,7 +949,7 @@ static bool emit_tick(Asm *a, uint32_t i, uint64_t ret)
     put(a, e_lsr(rd, rd, 16));
     put(a, e_movz(true, r[0], 625));
     put(a, e_madd(rd, r[1], r[0], rd, false));
-    put(a, e_ldp_post(r[0], r[1], 16));
+    restore_scratch(a, r, 2, frame);
     return put_b(a, ret);
 }
 
@@ -958,8 +1101,9 @@ void o2n_rewrite_account(O2nRewriteStats *st, uint32_t i, int kind,
     }
 }
 
-long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
-                      const O2nRewriteOptions *opt, uint32_t *out, size_t cap, size_t *used)
+static long emit_stub(uint32_t dead, O2nRewriteStats *stats, uint32_t insn,
+                      uint64_t site_addr, uint64_t stub_addr, const O2nRewriteOptions *opt,
+                      uint32_t *out, size_t cap, size_t *used)
 {
     if (!used) {
         return -1;
@@ -968,7 +1112,7 @@ long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
         *used = 0;
         return -1;
     }
-    Asm a = {out, cap, 0, stub_addr, false};
+    Asm a = {out, cap, 0, stub_addr, false, false, dead};
     uint64_t ret = site_addr + 4;
     long entry = 0;
     bool ok;
@@ -1008,7 +1152,17 @@ long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
     if (!ok || a.overflow) {
         return -1;
     }
+    if (stats) {
+        stats->total_stubs++;
+        stats->save_free_stubs += a.save_free;
+    }
     return entry;
+}
+
+long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
+                      const O2nRewriteOptions *opt, uint32_t *out, size_t cap, size_t *used)
+{
+    return emit_stub(0, NULL, insn, site_addr, stub_addr, opt, out, cap, used);
 }
 
 void o2n_rewrite_scan(const uint32_t *text, size_t words, const O2nRewriteOptions *opt,
@@ -1083,7 +1237,8 @@ int o2n_rewrite_apply(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewr
     return o2n_rewrite_planned(t, opt, st, NULL, t->text_words, err, errsz);
 }
 
-static int emit_group(O2nRewriteTarget *t, const O2nRewriteOptions *opt, bool lse,
+static int emit_group(const uint8_t *bits, O2nRewriteStats *st, O2nRewriteTarget *t,
+                      const O2nRewriteOptions *opt, bool lse,
                       const uint32_t *sites, size_t first, size_t count, char *err, size_t errsz)
 {
     for (size_t n = first; n < count; n++) {
@@ -1106,8 +1261,17 @@ static int emit_group(O2nRewriteTarget *t, const O2nRewriteOptions *opt, bool ls
         uint64_t site = t->text_addr + off;
         uint64_t stub = t->patch_addr + t->patch_used * 4;
         size_t used = 0;
-        long entry = o2n_rewrite_emit(i, site, stub, opt, t->patch + t->patch_used,
-                                      t->patch_cap - t->patch_used, &used);
+        uint32_t dead = 0;
+        if (bits && !(bits[k / 8] & (1u << (k % 8))) &&
+            (kind == O2N_SITE_TICK || (lse && !(is_cas(i) && opt->spin_count)))) {
+            size_t end = k + 1;
+            while (end < t->text_words && end - k <= 32 && !(bits[end / 8] & (1u << (end % 8)))) {
+                end++;
+            }
+            dead = o2n_rewrite_dead_regs(t->text + k + 1, end - k - 1);
+        }
+        long entry = emit_stub(dead, st, i, site, stub, opt, t->patch + t->patch_used,
+                               t->patch_cap - t->patch_used, &used);
         if (entry < 0) {
             o2n_snprintf(err, errsz, "cannot emit stub for %08x at text+0x%llx (%s)", i, off,
                          t->patch_used + used > t->patch_cap ? "patch area full"
@@ -1144,8 +1308,16 @@ int o2n_rewrite_planned(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRe
     }
     with.spin_count = t->spin_count;
     opt = &with;
-    if ((st->sites[O2N_SITE_LSE] && emit_group(t, opt, true, sites, 0, count, err, errsz)) ||
-        emit_group(t, opt, false, sites, 0, count, err, errsz)) {
+    st->total_stubs = st->save_free_stubs = 0;
+    bool analyze = !opt->disable_liveness && (st->sites[O2N_SITE_LSE] || st->sites[O2N_SITE_TICK]);
+    uint8_t *bits = analyze ? block_entries(t, opt) : NULL;
+    bool failed = (st->sites[O2N_SITE_LSE] &&
+                   emit_group(bits, st, t, opt, true, sites, 0, count, err, errsz)) ||
+                  emit_group(bits, st, t, opt, false, sites, 0, count, err, errsz);
+    if (bits) {
+        free(bits);
+    }
+    if (failed) {
         return -1;
     }
     st->patch_words = t->patch_used - start_used;
@@ -1161,6 +1333,8 @@ int o2n_rewrite_partitioned(O2nRewriteTarget *t, const O2nRewriteOptions *opt,
                             char *err, size_t errsz)
 {
     const uint64_t reach = 1ull << 27;
+    /* Shortening a private prefix may put a later return out of reach. */
+    st->total_stubs = st->save_free_stubs = 0;
     size_t start = t->patch_used;
     O2nRewriteOptions with;
     if (opt) {
@@ -1216,8 +1390,8 @@ int o2n_rewrite_partitioned(O2nRewriteTarget *t, const O2nRewriteOptions *opt,
         }
         O2nRewriteTarget run = *t;
         run.patch_cap = run.patch_used + words;
-        if ((lse && emit_group(&run, opt, true, sites, first, end, err, errsz)) ||
-            emit_group(&run, opt, false, sites, first, end, err, errsz)) {
+        if ((lse && emit_group(NULL, st, &run, opt, true, sites, first, end, err, errsz)) ||
+            emit_group(NULL, st, &run, opt, false, sites, first, end, err, errsz)) {
             return -1;
         }
         t->patch_used = run.patch_used;

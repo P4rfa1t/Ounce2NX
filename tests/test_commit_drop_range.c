@@ -79,7 +79,8 @@ static void partial_pages(void)
     assert(!holes && !missing);
     c.cutting = 1;
     uint64_t failed = 0;
-    assert(o2n_commit_try_range(&c, BASE, page, &failed) == O2N_COMMIT_RC_LIMIT);
+    assert(o2n_commit_try_range(&c, BASE, page, &failed) == O2N_COMMIT_RC_LOCK);
+    assert(o2n_commit_rc_retry(O2N_COMMIT_RC_LOCK) && !o2n_commit_rc_waits(O2N_COMMIT_RC_LOCK));
     assert(failed == BASE && o2n_commit_drop_pages(&c, BASE, page, discard));
     c.cutting = 0;
     c.filling = 1;
@@ -103,9 +104,79 @@ static void partial_pages(void)
     }
 }
 
+/* Interleave a pre-map with a whole-chunk release. The kernel skips the
+   still-present mapping, then the repair after unmap runs out of RAM. */
+static O2nCommit race;
+static bool resident, starved;
+static uint32_t race_map(uint64_t addr, uint64_t size)
+{
+    assert(addr == BASE && size == CHUNK);
+    if (!resident && starved) {
+        return O2N_COMMIT_RC_LIMIT;
+    }
+    resident = true;
+    return 0;
+}
+
+static uint32_t race_unmap(uint64_t addr, uint64_t size)
+{
+    assert(resident && !o2n_commit_mapped(&race, addr));
+    assert(!o2n_commit_range(&race, addr, size));
+    resident = refused != 0;
+    return refused;
+}
+
+static bool plain(uint64_t addr, uint64_t size) { return addr == BASE && size == CHUNK; }
+static uint32_t protect(uint64_t addr, uint64_t size, bool rw)
+{
+    (void)rw;
+    return !plain(addr, size);
+}
+static int zero(const void *p, size_t n) { return plain((uintptr_t)p, n); }
+
+static void remap_race(void)
+{
+    const O2nReclaimOps ops = {plain, protect, race_unmap, zero};
+    for (unsigned mode = 0; mode < 6; mode++) {
+        uint64_t marks = 0, holes = 0;
+        assert(o2n_commit_init(&race, BASE, CHUNK, 16, &marks, race_map));
+        race.limit = race.cap;
+        if (mode >= 3) {
+            o2n_commit_set_holes(&race, &holes);
+        }
+        resident = true;
+        assert(o2n_commit_mark(&race, 0));
+        for (unsigned i = 0; i < 1000; i++) {
+            starved = true;
+            refused = i % 3 == 2 ? 7 : 0;
+            if (mode % 3 == 0) {
+                assert(o2n_commit_drop(&race, BASE, race_unmap) == refused);
+            } else if (mode % 3 == 1) {
+                O2nCommitDrops out;
+                o2n_commit_drop_range(&race, BASE, CHUNK, race_unmap, NULL, NULL, &out);
+                assert(out.refused == !!refused && out.dropped == !refused);
+            } else {
+                assert(o2n_commit_reclaim(&race, BASE, CHUNK, &ops) ==
+                       (refused ? O2N_RECLAIM_FAILED : O2N_RECLAIM_DONE));
+            }
+            uint64_t failed = 0;
+            if (!refused) {
+                assert(o2n_commit_unmapped(&race, BASE, CHUNK) == CHUNK);
+                assert(o2n_commit_try_range(&race, BASE, CHUNK, &failed) == O2N_COMMIT_RC_LIMIT);
+                assert(failed == BASE && !resident);
+            }
+            starved = false;
+            assert(!o2n_commit_range(&race, BASE, CHUNK) && resident);
+            assert(race.chunks == 1 && marks == 1 && !holes && !race.dropping);
+        }
+    }
+    refused = 0;
+}
+
 int main(void)
 {
     partial_pages();
+    remap_race();
     O2nCommit c = {0};
     uint64_t bits[2] = {0}, holes[2] = {0, 1};
     uint32_t records[68] = {0};

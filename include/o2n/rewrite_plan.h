@@ -5,7 +5,7 @@
 #include "o2n/patch.h"
 
 /* Stub sizing and emission are part of the rewriter key, independent of the file format. */
-#define O2N_PLAN_STUB_ABI "stubs-4"
+#define O2N_PLAN_STUB_ABI "stubs-6"
 
 /* Boot-only envelope around the verified, address-free module records. */
 typedef struct {

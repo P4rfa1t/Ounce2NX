@@ -9,7 +9,6 @@
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/heapalias.h"
-#include "o2n/lend.h"
 #include "o2n/loader.h"
 #include "o2n/log.h"
 
@@ -184,7 +183,7 @@ static uint32_t show_pieces(uint64_t g, uint64_t size)
     return 0;
 }
 
-static uint32_t map_piece(uint64_t g, uint64_t size)
+uint32_t o2n_heap_map(uint64_t g, uint64_t size)
 {
     if (!o2n_heap_inside(g, size)) {
         return o2n_commit_svc_map(g, size);
@@ -204,28 +203,6 @@ static uint32_t map_piece(uint64_t g, uint64_t size)
         __atomic_add_fetch(&g_o2n_heap_stat.pieced, 1, __ATOMIC_RELAXED);
     }
     return rc;
-}
-
-/* A transfer may start or end partway through a chunk. Fill only
-   the ordinary pages on either side, without allocating backing twice. */
-uint32_t o2n_heap_map(uint64_t g, uint64_t size)
-{
-    if (!g_o2n_lent) {
-        return map_piece(g, size);
-    }
-    const uint64_t end = g + size;
-    while (g < end) {
-        bool lent;
-        uint64_t next = o2n_lend_span(g, end, &lent);
-        if (!lent) {
-            uint32_t rc = map_piece(g, next - g);
-            if (rc) {
-                return rc;
-            }
-        }
-        g = next;
-    }
-    return 0;
 }
 
 /* Takes back every shown part of [g, g + size). */
@@ -269,9 +246,6 @@ static uint32_t unshow(uint64_t g, uint64_t size)
 
 uint32_t o2n_heap_unmap(uint64_t g, uint64_t size)
 {
-    if (o2n_lend_pinned(g, size)) {
-        return O2N_HEAP_RC_REFUSED;
-    }
     if (!o2n_heap_inside(g, size)) {
         return o2n_commit_svc_unmap(g, size);
     }
@@ -291,9 +265,6 @@ uint32_t o2n_heap_unmap(uint64_t g, uint64_t size)
 
 uint32_t o2n_heap_show(uint64_t g, uint64_t size)
 {
-    if (o2n_lend_pinned(g, size)) {
-        return O2N_HEAP_RC_REFUSED;
-    }
     if (!o2n_heap_inside(g, size)) {
         return 0;
     }
@@ -308,10 +279,6 @@ uint32_t o2n_heap_show(uint64_t g, uint64_t size)
 
 uint64_t o2n_heap_lend(uint64_t g, uint64_t size, uint32_t *rc)
 {
-    if (o2n_lend_pinned(g, size)) {
-        *rc = O2N_HEAP_RC_REFUSED;
-        return 0;
-    }
     if (!o2n_heap_inside(g, size)) {
         *rc = 0;
         return g;
@@ -322,10 +289,6 @@ uint64_t o2n_heap_lend(uint64_t g, uint64_t size, uint32_t *rc)
 
 uint64_t o2n_heap_take(uint64_t g, uint64_t size, uint32_t *rc)
 {
-    if (o2n_lend_pinned(g, size)) {
-        *rc = O2N_HEAP_RC_REFUSED;
-        return 0;
-    }
     if (!o2n_heap_inside(g, size)) {
         *rc = O2N_HEAP_RC_REFUSED;
         return 0;
@@ -351,9 +314,6 @@ uint64_t o2n_heap_take(uint64_t g, uint64_t size, uint32_t *rc)
 
 uint32_t o2n_heap_reshow(uint64_t g, uint64_t size)
 {
-    if (o2n_lend_pinned(g, size)) {
-        return O2N_HEAP_RC_REFUSED;
-    }
     if (!o2n_heap_inside(g, size)) {
         return 0;
     }

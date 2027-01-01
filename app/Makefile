@@ -213,8 +213,8 @@ rewrite_plan.o: private CFLAGS += -DO2N_PLAN_RULES=\"$(shell cd $(TOPDIR)/../src
 # its span lookup runs on game threads.
 fast_aes.o: private CFLAGS += -march=armv8-a+crypto -fno-tree-loop-distribute-patterns
 deflate_decompress.o adler32.o utils.o zlib_decompress.o: private CFLAGS += -fno-strict-aliasing
-GAME_THREAD_OBJS := fastload.o deflate_decompress.o adler32.o zlib_decompress.o gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o dlc.o spinsleep.o spinlook.o \
-                    heapfree.o freedrop.o freekeep.o mem_ledger.o reclaim_sched.o zram.o heapalias.o lend.o pinfault.o \
+GAME_THREAD_OBJS := livesize.o mem_calm.o fastload.o deflate_decompress.o adler32.o zlib_decompress.o gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o dlc.o spinsleep.o spinlook.o \
+                    heapfree.o freedrop.o freekeep.o mem_ledger.o reclaim_sched.o zram.o heapalias.o pinfault.o \
                     commit.o giveback.o zram_pool.o ztail.o heap_card.o zram_fault.o codec.o nvn_cmd.o s2only.o \
                     gamelog.o zerofill.o pacga.o video_mem.o misalign.o corenum.o
 # Rebuild existing checkouts where the raw decoder previously allowed SIMD.

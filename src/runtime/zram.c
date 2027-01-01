@@ -18,26 +18,11 @@
 #include "o2n/reclaim.h"
 #include "o2n/reclaim_sched.h"
 #include "o2n/zram.h"
-#include "o2n/zram_pool.h"
 #include "lzram_store.h"
 #include "o2n/zheat.h"
 #include "o2n/heapalias.h"
-#include "o2n/lend.h"
 
 #define PAGE 0x1000u
-_Static_assert((O2N_LEND_ZRAM_MAX_MIB << 20) == O2N_ZRAM_CAP, "physical ZRAM arena size");
-
-/* The physical arena is independent of the game's heap view. Share the
-   helper and its budget with any heap transfers after the boot probes. */
-uint64_t o2n_zram_lend(const O2nLendPlace *places, uint32_t count, uint32_t applet_mib)
-{
-    O2nZram *z = &g_o2n_zram;
-    uint64_t base, bytes;
-    uint64_t lent = o2n_lend_start(places, count, z->map && z->arena ? applet_mib : 0,
-                                   &base, &bytes);
-    o2n_zram_applet_setup(z, base, bytes);
-    return lent;
-}
 
 static bool g_heap_requested, g_gpu_requested, g_pools_requested, g_attempted;
 static uint64_t g_store_base, *g_pool_tags;
@@ -435,11 +420,11 @@ uint32_t o2n_lzram_fault(uint64_t idx)
     touched_check();
     uint32_t r = __atomic_load_n(&c->zrec[idx], __ATOMIC_ACQUIRE);
     if (!r || r == O2N_ZREC_BUSY) {
-        return r ? 1 : 0;
+        return r ? O2N_COMMIT_RC_LOCK : 0;
     }
     if (!__atomic_compare_exchange_n(&c->zrec[idx], &r, O2N_ZREC_BUSY, false, __ATOMIC_ACQ_REL,
                                      __ATOMIC_ACQUIRE)) {
-        return r ? 1 : 0;
+        return r ? O2N_COMMIT_RC_LOCK : 0;
     }
     u64 t0 = armGetSystemTick();
     uint64_t size = 1ull << c->shift, chunk = c->base + (idx << c->shift);
@@ -465,9 +450,8 @@ uint32_t o2n_lzram_fault(uint64_t idx)
         b = o2n_heap_card_fetch(card, r);
         if (!b) {
             __atomic_store_n(&c->zrec[idx], r, __ATOMIC_RELEASE);
-            /* The pinned helper retries 1. The unpinned caller translates
-               it to the bounded wait result, just as for a BUSY record. */
-            return 1;
+            /* A staged read may have been consumed since the first check. */
+            return O2N_COMMIT_RC_CARD;
         }
         uint32_t bytes = 2u + b[0] + ((uint32_t)b[1] << 8);
         if (bytes != card->heap.bytes[r - O2N_HEAP_CARD_BASE]) {
@@ -541,7 +525,7 @@ static uint32_t zin(uint64_t addr)
             (void)*(volatile uint8_t *)(uintptr_t)addr;
         }
     }
-    return O2N_COMMIT_RC_LIMIT;
+    return O2N_COMMIT_RC_LOCK;
 }
 
 /* o2n_commit_drop and release: the chunk's content is not needed. */
@@ -603,8 +587,7 @@ bool o2n_lzram_hot_backoff(void)
 
 bool o2n_lzram_candidate(uint64_t idx)
 {
-    return !o2n_lend_pinned(g_o2n_commit.base + (idx << g_o2n_commit.shift), 1) &&
-           !__atomic_load_n(&g_o2n_commit.zrec[idx], __ATOMIC_ACQUIRE) &&
+    return !__atomic_load_n(&g_o2n_commit.zrec[idx], __ATOMIC_ACQUIRE) &&
            !((__atomic_load_n(&g_z.skip[idx / 64], __ATOMIC_RELAXED) >> (idx % 64)) & 1);
 }
 
@@ -612,11 +595,9 @@ static uint32_t pack(uint64_t idx, bool share);
 
 static bool read_plain_chunk(uint64_t addr, uint64_t size)
 {
-    bool boosted = o2n_reclaim_read_begin();
-    bool ok = o2n_reclaim_ops()->plain(addr, size) &&
-              !o2n_safe_copy(g_z.buf, (const void *)(uintptr_t)addr, size);
-    o2n_reclaim_read_end(boosted);
-    return ok;
+    /* Lazy compression runs outside the lowered zero prescan. */
+    return o2n_reclaim_ops()->plain(addr, size) &&
+           !o2n_safe_copy(g_z.buf, (const void *)(uintptr_t)addr, size);
 }
 
 uint32_t o2n_lzram_prepare(uint64_t addr)
@@ -687,8 +668,7 @@ static bool chunk_available(const O2nCommit *c, uint64_t addr, uint64_t size, ui
     return !__atomic_load_n(&g_frozen, __ATOMIC_ACQUIRE) &&
            o2n_commit_mapped(c, addr) && o2n_commit_inside(c, addr + size - 1) &&
            !o2n_commit_cutting(c, idx) && !o2n_commit_has_holes(c, addr) &&
-           !o2n_commit_block_held(c, idx) && !o2n_lend_pinned(addr, size) &&
-           !o2n_misalign_in(addr, size);
+           !o2n_commit_block_held(c, idx) && !o2n_misalign_in(addr, size);
 }
 
 static bool pool_eligible(uint64_t addr, uint64_t size, bool pool, uint64_t target)
@@ -809,7 +789,8 @@ static void reexpose_alias(uint64_t addr, uint64_t size, const O2nReclaimOps *op
         o2n_lzram_freeze();
         O2N_ERR("RAM compression: re-exposing alias 0x%lx+0x%lx failed: 0x%x",
                 (unsigned long)addr, (unsigned long)size, rc);
-        o2n_gate_stop_what(O2N_STOP_MEMORY, rc, addr, 0, "ZRAM alias rollback failed");
+        o2n_gate_stop_what(o2n_commit_rc_waits(rc) ? O2N_STOP_MEMORY : O2N_STOP_CRASH,
+                           rc, addr, 0, "ZRAM alias rollback failed");
     }
 }
 

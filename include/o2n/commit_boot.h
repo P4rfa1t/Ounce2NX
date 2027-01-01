@@ -18,9 +18,6 @@
    then gets the real heap. */
 bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased, bool diagnostics);
 
-/* Boot only, after failed lending with an empty heap. */
-void o2n_commit_direct(void);
-
 /* Exercise the wait trampoline before enabling it on game threads. */
 bool o2n_commit_wait_boot(uint32_t seconds);
 

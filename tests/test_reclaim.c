@@ -7,7 +7,8 @@
 #include "o2n/rt_heal.h"
 
 static uint32_t priority, changes;
-static bool fail_priority;
+static bool fail_priority, promote_during_restore;
+extern volatile uint32_t g_o2n_reclaim_low;
 
 static bool scan_set_priority(uint32_t value)
 {
@@ -15,11 +16,13 @@ static bool scan_set_priority(uint32_t value)
     if (fail_priority) {
         return false;
     }
+    if (promote_during_restore && value == 0x3B) {
+        g_o2n_reclaim_low = 2;
+    }
     priority = value;
     return true;
 }
 
-#include "../src/runtime/lend.c"
 #define O2N_RECLAIM_BUDGET_TEST
 #include "../src/runtime/reclaim.c"
 
@@ -53,6 +56,19 @@ static void refault_tracking(void)
     static RefaultTable table;
     table.release_skip = release_skip;
     const uint64_t normal = 320ull << 20;
+    const uint64_t left = 200ull << 20, urgent_below = 384ull << 20;
+    O2nReclaimTier tier = o2n_reclaim_sched_tier(left, false, left < urgent_below, false);
+    assert(tier == O2N_SCHED_URGENT);
+    assert(!own_hot_emergency(left, false, tier));
+    assert(!o2n_pack_skip_age(1, left, own_hot_emergency(left, false, tier), true));
+    assert(own_hot_emergency(left, true, tier));
+    assert(own_hot_emergency(left, false, O2N_SCHED_OOM));
+    assert(own_hot_emergency(63ull << 20, false, tier));
+    assert(!own_hot_emergency(normal, false, O2N_SCHED_URGENT)); /* forecast */
+    assert(own_hot_emergency(normal, true, O2N_SCHED_WATCH));
+    assert(own_hot_emergency(normal, false, O2N_SCHED_OOM));
+    assert(own_hot_emergency(O2N_SCHED_CRITICAL - 1, false, O2N_SCHED_TIGHT));
+    assert(!own_hot_emergency(O2N_SCHED_CRITICAL, false, O2N_SCHED_TIGHT));
     refault_saved(&table, 0, UINT32_MAX - 4999, true);
     RefaultEntry *e = refault_slot(&table, 0, 0, false);
     assert(e && refault_resident(&table, e, 0, normal, false, false) == O2N_HOT_HOLD);
@@ -216,6 +232,78 @@ static void gpu_demand(void)
     assert(o2n_gpu_demand_margin(&d, 497 * ms) == 96 * mib);
 }
 
+static void raw_windows(void)
+{
+    assert(!o2n_raw_io_fresh(0, 250) && !o2n_raw_io_fresh(1, 502));
+    assert(o2n_raw_io_fresh(1, 501));
+    O2nRawSpill raw = {0};
+    O2nRawWindows counts = {0};
+    O2nRawPlan base = o2n_raw_plan(4, 15, false);
+    O2nRawPlan t1 = o2n_raw_plan(8, 15, true), t2 = o2n_raw_plan(16, 15, true);
+    o2n_raw_window_plan(&raw, &counts, base, 1000);
+    for (unsigned i = 0; i < 3; ++i) {
+        o2n_raw_spill_spend(&raw);
+    }
+    o2n_raw_window_plan(&raw, &counts, t1, 1040);
+    assert(raw.window_left == 5 && raw.pass_left == 5);
+    o2n_raw_window_plan(&raw, &counts, t2, 1080);
+    for (unsigned i = 0; i < 3; ++i) {
+        o2n_raw_spill_spend(&raw);
+    }
+    o2n_raw_window_plan(&raw, &counts, base, 1150);
+    assert(!raw.window_left && !raw.pass_left);
+    o2n_raw_window_plan(&raw, &counts, t2, 1249);
+    assert(raw.window_left == 10 && counts.emergency_promotions == 2);
+    o2n_raw_window_plan(&raw, &counts, base, 1250);
+    assert(raw.window_left == 4 && !raw.pass_left && counts.tier_windows[2] == 1);
+    o2n_raw_window_plan(&raw, &counts, t1, 1500);
+    o2n_raw_window_plan(&raw, &counts, t1, 2000);
+    assert(counts.tier_windows[0] == 1 && counts.tier_windows[1] == 1);
+    assert(counts.emergency_promotions == 4);
+
+    static O2nZramCard card;
+    card.slot_bytes = O2N_CARDLOG_SLOT;
+    card.packed_log = true;
+    card.log.nslots = 128;
+    card.log.free_pairs = 64;
+    O2nRawPressure p = {.manual_rate = 8, .thrash = true, .churn_pct = 90};
+    O2nRawPlan manual = o2n_card_raw_plan(&card, p);
+    assert(manual.quota == 32 && manual.cold_sec == 15 && manual.pending_limit == 15);
+    uint64_t rejected[O2N_RAW_REJECTIONS] = {0};
+    uint32_t sync = 1;
+    raw = (O2nRawSpill){.sync_readers = &sync};
+    o2n_raw_window_plan(&raw, &counts, manual, 3000);
+    card.demand_count = 1;
+    o2n_raw_reject(rejected, o2n_card_raw_admission(&card, &raw));
+    assert(rejected[O2N_RAW_BLOCK_READ] == 1 && rejected[O2N_RAW_READ_PRIO] == 1);
+    card.demand_count = 0;
+    o2n_raw_window_plan(&raw, &counts, manual, 3250);
+    o2n_raw_reject(rejected, o2n_card_raw_admission(&card, &raw));
+    assert(rejected[O2N_RAW_BLOCK_ROMFS] == 1);
+    sync = 0;
+    o2n_raw_window_plan(&raw, &counts, manual, 4250);
+    assert(counts.tier_windows[3] == 2 && counts.emergency_promotions == 4);
+    assert(raw.window_left == 32 && raw.pass_left == 32 && !raw.admitted);
+    assert(o2n_card_raw_admission(&card, &raw) == O2N_RAW_REJECTIONS);
+    o2n_raw_spill_spend(&raw);
+    sync = 1;
+    o2n_raw_window_plan(&raw, &counts, manual, 4300);
+    assert(o2n_card_raw_admission(&card, &raw) == O2N_RAW_BLOCK_ROMFS);
+    sync = 0;
+    o2n_raw_window_plan(&raw, &counts, manual, 4400);
+    assert(raw.window_left == 31 && raw.admitted == 1);
+    card.raw_pending = 2;
+    card.log.free_pairs = 2;
+    o2n_raw_reject(rejected, o2n_card_raw_admission(&card, &raw));
+    assert(rejected[O2N_RAW_BLOCK_PAIRS] == 1);
+    card.log.free_pairs = 3;
+    card.log.taken = 92;
+    o2n_card_raw_mode(&card, 0, true);
+    assert(o2n_card_raw_room(&card) && o2n_card_raw_admission(&card, &raw) == O2N_RAW_CARD);
+    card.log.taken = 90;
+    assert(o2n_card_raw_admission(&card, &raw) == O2N_RAW_REJECTIONS);
+}
+
 static void sparse_discovery(void)
 {
     static O2nZramCard card;
@@ -239,6 +327,103 @@ static void sparse_discovery(void)
     assert(!sparse_list(bits, NULL, 0, 0, list, 8));
 }
 
+static void net_scan_policy(void)
+{
+    const uint64_t mib = 1ull << 20, page = 64ull << 10;
+    O2nNetScan scan = {0};
+    O2nNetSample now = {.ms = 100, .free_bytes = 480 * mib};
+    o2n_net_sample(&scan, now);
+    assert(!scan.stalled);
+    now.ms += 500;
+    now.reclaimed += 10 * page;
+    now.restored += 32 * page;
+    now.saves += 80;
+    now.fast += 32;
+    now.free_bytes -= 4 * mib;
+    o2n_net_sample(&scan, now);
+    assert(scan.stalled && scan.net_kib == -1408 && scan.fast == 32 && scan.free_delta_mib == -4);
+    uint32_t chunks = 512;
+    uint64_t queries = UINT64_MAX;
+    assert(net_scan_budget(&scan, now.ms, now.free_bytes, 256 * mib, false, false, false, false,
+                           now.reclaimed, now.restored, &chunks, &queries) == NET_THROTTLED);
+    assert(chunks == 128 && queries == 32);
+
+    /* Even a slow decline needs the full budget below 192 MiB. */
+    static const struct {
+        unsigned before, after;
+        NetDecision decision;
+    } cases[] = {
+        {129, 107, NET_BYPASS},
+        {150, 128, NET_BYPASS},
+        {192, 191, NET_BYPASS},
+        {128, 128, NET_THROTTLED},
+        {66, 128, NET_THROTTLED},
+        {193, 192, NET_THROTTLED},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        O2nNetScan active = {.prev = {.ms = 100, .free_bytes = cases[i].before * mib}};
+        O2nNetSample sample = now;
+        sample.free_bytes = cases[i].after * mib;
+        o2n_net_sample(&active, sample);
+        assert(active.stalled && active.free_delta_mib == (int64_t)cases[i].after - cases[i].before);
+        chunks = 512;
+        queries = UINT64_MAX;
+        assert(net_scan_budget(&active, sample.ms, sample.free_bytes, 0, false, false, false, false,
+                               sample.reclaimed, sample.restored, &chunks, &queries) == cases[i].decision);
+        bool bypass = cases[i].decision == NET_BYPASS;
+        assert(chunks == (bypass ? 512 : 128) && queries == (bypass ? UINT64_MAX : 32));
+    }
+
+    /* Each guard alone preserves both limits even with a fresh stalled sample. */
+    for (unsigned i = 0; i < 8; ++i) {
+        O2nNetScan active = scan;
+        uint64_t left = i == 4 ? O2N_SCHED_CRITICAL : i == 5 ? 300 * mib :
+                        i == 6 ? now.free_bytes - 16 * mib : i == 7 ? UINT64_MAX : now.free_bytes;
+        active.prev.free_bytes = i == 6 ? now.free_bytes : left;
+        chunks = i == 0 ? 16384 : 1024;
+        queries = i == 0 ? UINT64_MAX : 256;
+        assert(net_scan_budget(&active, now.ms + 1, left, i == 5 ? 384 * mib : 0,
+                               i == 0, i == 1, i == 2, i == 3, now.reclaimed, now.restored,
+                               &chunks, &queries) == NET_BYPASS);
+        assert(chunks == (i == 0 ? 16384 : 1024) && queries == (i == 0 ? UINT64_MAX : 256));
+    }
+    O2nNetScan saved = scan;
+    assert(net_scan_budget(&scan, now.ms + 10, now.free_bytes, 0, false, false, false, false,
+                           now.reclaimed + 2 * page, now.restored, &chunks, &queries) == NET_FULL);
+    assert(!scan.stalled && chunks == 1024 && queries == 256);
+    assert(net_scan_budget(&saved, now.ms + 501, now.free_bytes, 0, false, false, false, false,
+                           now.reclaimed, now.restored, &chunks, &queries) == NET_FULL);
+
+    for (unsigned i = 0; i < 3; ++i) {
+        now.ms += 500;
+        now.reclaimed += (32 + i) * page;
+        now.restored += 32 * page;
+        now.fast += 32;
+        o2n_net_sample(&scan, now);
+        assert(scan.stalled == (i <= 1) && scan.net_kib == (int64_t)i * 64);
+    }
+    now.ms += 500;
+    now.fast += 25; /* Below 40% of the 64-chunk denominator floor. */
+    now.restored += 25 * page;
+    o2n_net_sample(&scan, now);
+    assert(!scan.stalled);
+    now.ms += 500;
+    now.fast += 32;
+    now.restored += 32 * page;
+    now.free_bytes -= 32 * mib; /* 64 MiB/s */
+    o2n_net_sample(&scan, now);
+    assert(!scan.stalled && scan.free_delta_mib == -32);
+    now.ms += 500;
+    now.fast += 32;
+    now.restored += 32 * page;
+    o2n_net_sample(&scan, now);
+    assert(scan.stalled);
+    now.ms += 500;
+    now.fast = 0;
+    o2n_net_sample(&scan, now);
+    assert(!scan.stalled && !scan.fast && !scan.net_kib);
+}
+
 static void own_scan_limits(void)
 {
     O2nZeroFeedback f = {0};
@@ -249,34 +434,12 @@ static void own_scan_limits(void)
     assert(reclaim_skipped(&bits, 1, 64));
     assert(reclaim_skipped(&bits, 1, 63));
     assert(!reclaim_skipped(&bits, 1, 62));
-    /* Transfer locations come in priority order, not address order. */
-    uint64_t base = 0x100000;
+    const uint64_t base = 0x100000;
+    assert(heap_skipped(&bits, 1, base, 16, base - 1));
     assert(!heap_skipped(&bits, 1, base, 16, base));
-    g_lent[0].lo = base + 0x50000;
-    g_lent[0].hi = base + 0x60000;
-    g_lent[1].lo = base + 0x19000;
-    g_lent[1].hi = base + 0x39000;
-    g_lent_n = 2;
-    assert(o2n_lend_has(base + 0x19000, 0x20000));
-    assert(!o2n_lend_has(base + 0x19000, 0x20001));
-    assert(!o2n_lend_has(UINT64_MAX - 1, 4));
-    assert(!o2n_lend_has(base + 0x50000, 0));
-    assert(o2n_lend_edge(base, base + 0x70000) == base + 0x19000);
-    assert(!o2n_lend_edge(base + 0x19000, base + 0x39000));
-    assert(o2n_lend_edge(base + 0x19000, base + 0x60000) == base + 0x39000);
-    assert(o2n_lend_pinned(base, 0x10001));
-    assert(!o2n_lend_pinned(base, 0x10000));
-    /* A stack page can share a pinned chunk without using transfer memory. */
-    bool lent;
-    assert(o2n_lend_span(base + 0x18000, base + 0x19000, &lent) == base + 0x19000 && !lent);
-    assert(o2n_lend_span(base + 0x18000, base + 0x38000, &lent) == base + 0x19000 && !lent);
-    assert(o2n_lend_span(base + 0x19000, base + 0x59000, &lent) == base + 0x39000 && lent);
-    assert(o2n_lend_span(base + 0x39000, base + 0x40000, &lent) == base + 0x40000 && !lent);
-    for (unsigned k = 0; k < 7; k++) {
-        bool pinned = (k >= 1 && k <= 3) || k == 5;
-        assert(heap_skipped(&bits, 1, base, 16, base + (k << 16)) == pinned);
-    }
-    g_lent_n = 0;
+    assert(!heap_skipped(&bits, 1, base, 16, base + (63u << 16) - 1));
+    assert(heap_skipped(&bits, 1, base, 16, base + (63u << 16)));
+    assert(heap_skipped(&bits, 1, base, 16, base + (64u << 16)));
     assert(!own_scan_budget(NULL, false, false, false, &queries));
     assert(!own_scan_budget(&f, false, false, false, NULL));
     assert(own_scan_budget(&f, false, false, false, &queries) == 16384);
@@ -418,7 +581,59 @@ static void scan_priority(void)
     g_o2n_reclaim_low = 2;
     o2n_reclaim_read_end(outer);
     o2n_reclaim_read_end(o2n_reclaim_read_begin());
+    scan_restore_priority(&g_o2n_reclaim_low, 0x3B); /* Pass exit after permanent promotion. */
     assert(outer && priority == 24 && changes == 4);
+    O2nCommit c = {0};
+    scan_read_end(&c, scan_read_begin(&c));
+    assert(!g_scan_reads.bursts && changes == 4);
+    g_o2n_reclaim_low = 1;
+    priority = 0x3B;
+    ScanRead read = scan_read_begin(&c);
+    c.oom_waits++;
+    promote_during_restore = true;
+    scan_read_end(&c, read);
+    assert(priority == 24 && changes == 7 && g_o2n_reclaim_low == 2);
+    assert(g_scan_reads.bursts == 1 && g_scan_reads.boosted == 1);
+    assert(g_scan_reads.overlap == 1 && !g_scan_reads.low_overlap);
+    promote_during_restore = false;
+    g_o2n_reclaim_low = 1;
+    priority = 0x3B;
+    fail_priority = true;
+    c.oom_want = O2N_WAIT_RESTORE;
+    read = scan_read_begin(&c);
+    c.oom_want = 0;
+    scan_read_end(&c, read);
+    assert(priority == 0x3B && g_scan_reads.low_overlap == 1);
+    fail_priority = false;
+    c.oom_want = O2N_WAIT_GPU;
+    scan_read_end(&c, scan_read_begin(&c));
+    assert(g_scan_reads.bursts == 3 && g_scan_reads.boosted == 2 && g_scan_reads.overlap == 2);
+    unsigned before = changes;
+    scan_read_finish(&c); /* Empty pass. */
+    assert(changes == before);
+    for (unsigned chunk = 0; chunk < 256; ++chunk) {
+        for (unsigned page = 0; page < 16; ++page) {
+            scan_read_first(&c, &g_pass_read);
+        }
+    }
+    for (unsigned chunk = 0; chunk < 128; ++chunk) {
+        scan_read_first(&c, &g_pass_read); /* Physical cursor in the same pass. */
+    }
+    assert(changes == before + 1 && priority == 24);
+    c.oom_want = O2N_WAIT_MAP;
+    c.oom_waits += 2; /* Pending plus multiple arrivals count as one overlapping burst. */
+    scan_read_finish(&c);
+    assert(!g_pass_read.started && g_scan_reads.bursts == 4);
+    assert(changes == before + 2 && priority == 0x3B);
+    assert(g_scan_reads.overlap == 3 && g_scan_reads.boosted == 3);
+    fail_priority = true;
+    for (unsigned chunk = 0; chunk < 256; ++chunk) {
+        scan_read_first(&c, &g_pass_read);
+    }
+    scan_read_finish(&c);
+    assert(!g_pass_read.started && g_scan_reads.bursts == 5 && g_scan_reads.boosted == 3);
+    assert(changes == before + 3 && g_scan_reads.low_overlap == 2);
+    fail_priority = false;
     g_o2n_reclaim_low = 0;
 }
 
@@ -535,8 +750,40 @@ static void pause_rollback(void)
     assert(resume_game(&game) && !resumed);
 }
 
+#include "o2n/cardq.h"
+
+static void writer_limits(void)
+{
+    const uint64_t mib = 1ull << 20;
+    assert(o2n_card_write_batch_limit(96 * mib, false, false, 0, 10, false) == 16);
+    assert(o2n_card_write_batch_limit(96 * mib - 1, false, false, 0, 10, false) == 8);
+    assert(o2n_card_write_batch_limit(32 * mib, false, false, 0, 10, true) == 8);
+    assert(o2n_card_write_batch_limit(32 * mib - 1, false, false, 0, 10, true) == 4);
+    assert(o2n_card_write_batch_limit(0, false, false, 0, 10, false) == 8);
+    assert(o2n_card_write_batch_limit(128 * mib, true, false, 0, 0, false) == 8);
+    assert(o2n_card_write_batch_limit(128 * mib, false, true, 0, 0, true) == 4);
+    assert(o2n_card_write_batch_limit(128 * mib, false, true, 0, 0, false) == 8);
+    assert(o2n_card_write_batch_limit(128 * mib, false, false, 4, 1, false) == 8);
+    assert(o2n_card_write_batch_limit(128 * mib, false, false, 4, 0, false) == 16);
+    assert(o2n_cardq_recent_wait(1, O2N_CARDQ_TICK_HZ / 2));
+    assert(!o2n_cardq_recent_wait(1, 1 + O2N_CARDQ_TICK_HZ / 2));
+    for (unsigned kib = 64; kib <= 256; kib *= 2) {
+        assert(o2n_card_piece_bytes(kib, 96 * mib, false, false, false) == kib * 1024);
+        assert(o2n_card_piece_bytes(kib, 96 * mib - 1, false, false, false) == 65536);
+        assert(o2n_card_piece_bytes(kib, 48 * mib, false, false, false) == 65536);
+        assert(o2n_card_piece_bytes(kib, 48 * mib - 1, false, false, false) == 32768);
+        assert(o2n_card_piece_bytes(kib, 128 * mib, true, false, false) == 65536);
+        assert(o2n_card_piece_bytes(kib, 128 * mib, false, true, false) == 32768);
+        assert(o2n_card_piece_bytes(kib, 128 * mib, false, false, true) == 32768);
+    }
+    assert(o2n_card_piece_bytes(16, 0, true, true, true) == 16384);
+    assert(o2n_card_piece_bytes(67, 128 * mib, false, false, false) == 65536);
+}
+
 int main(void)
 {
+    writer_limits();
+    net_scan_policy();
     O2nPackPolicy policy = {.thrash = true};
     assert(packing_floor(O2N_PACK_BURST_AUTO, &policy) == 10);
     assert(!packing_floor(O2N_PACK_BURST_OFF, &policy));
@@ -558,6 +805,18 @@ int main(void)
     refault_collisions();
     velocity_windows();
     early_physical_pressure();
+    raw_windows();
+    const unsigned mode = O2N_PACK_BURST_AUTO;
+    assert(hold_extra_pack(mode, true, 32ull << 20, false, false, 0));
+    assert(!hold_extra_pack(mode, true, (32ull << 20) - 1, false, false, 0));
+    assert(!hold_extra_pack(mode, true, 64ull << 20, false, false, 0));
+    assert(!hold_extra_pack(mode, true, 48ull << 20, false, true, 0));
+    assert(!hold_extra_pack(mode, true, 48ull << 20, true, false, 0));
+    assert(!hold_extra_pack(mode, true, 48ull << 20, false, false, 65536));
+    assert(!hold_extra_pack(mode, false, 48ull << 20, false, false, 0));
+    assert(!hold_extra_pack(O2N_PACK_BURST_ON, true, 48ull << 20, false, false, 0));
+    assert(raw_sample_room(383, 512) && !raw_sample_room(384, 512));
+    assert(raw_sample_room(191, 256) && !raw_sample_room(192, 256));
     heap_restore_rescue();
     scan_priority();
     oom_adaptive();

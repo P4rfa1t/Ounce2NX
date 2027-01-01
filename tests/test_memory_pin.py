@@ -9,7 +9,8 @@ import unittest
 class MemoryPin(unittest.TestCase):
     @unittest.skipUnless(shutil.which('gcc'), 'needs host gcc')
     def test_persistent_memory_svc(self):
-        gate = (Path(__file__).resolve().parents[1] / 'src/runtime/gate.c').read_text(encoding='utf-8')
+        root = Path(__file__).resolve().parents[1]
+        gate = (root / 'src/runtime/gate.c').read_text(encoding='utf-8')
 
         def section(start, end):
             return gate[gate.index(start):gate.index(end, gate.index(start))]
@@ -19,8 +20,8 @@ class MemoryPin(unittest.TestCase):
 #include <stdbool.h>
 #include <stddef.h>
 #include <assert.h>
+#include "o2n/commit.h"
 #define O2N_ARRAY_SIZE(x) (sizeof(x) / sizeof(x[0]))
-#define O2N_COMMIT_RC_LIMIT 3
 static struct { bool lazy; } g_o2n_gate = {true};
 typedef struct { uint64_t base, arena; } O2nZram;
 static O2nZram g_o2n_zram = {0x10000, 0x50000};
@@ -63,7 +64,7 @@ int main(void)
         pins = calls = 0;
         refuse = 1;
         invoke_memory_svc(a->svc, args, r);
-        assert(!pins && !held && !calls && r[0] == 3);
+        assert(!pins && !held && !calls && r[0] == O2N_COMMIT_RC_LOCK);
         refuse = 0;
         rc = 7;
         invoke_memory_svc(a->svc, args, r);
@@ -80,6 +81,6 @@ int main(void)
 '''
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'memory-pin.exe'
-            subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-',
-                            '-o', exe], input=code.encode(), check=True)
+            subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', root / 'include',
+                            '-x', 'c', '-', '-o', exe], input=code.encode(), check=True)
             subprocess.run([exe], check=True)

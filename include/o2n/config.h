@@ -14,7 +14,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "o2n/lend.h"
 #include "o2n/patch.h"
 #include "o2n/peek.h"
 #include "o2n/pgate.h"
@@ -181,6 +180,10 @@ typedef struct {
        dynamic_off). */
     bool dynamic;
     bool dynamic_set;
+    bool raw_spill_adaptive; /* legacy switch when no layer specifies a rate */
+    bool raw_spill_rate_set;
+    uint8_t raw_spill_rate; /* zero means auto */
+    bool raw_rate_invalid, raw_rate_conflict, ext_raw_rate_invalid, ext_raw_rate_conflict;
     uint16_t floor_w, floor_h;
     bool floor_set;
     /* texture_size = full|2048|1024|512|256: the largest texture side drawn
@@ -608,12 +611,10 @@ typedef struct {
     bool movie_h264_scale_1080p; /* Restore fixed movie texture sizes for 1280-wide encodes. */
     uint32_t resilience_bad_line;
     /* lazy_alias = on | off (default off): use a separate game-visible
-       alias heap. 64 KiB menu_memory loans also require this view. */
+       alias heap. */
     bool lazy_alias;
     bool gpu_event_wake; /* Poll the presenting thread's event during a short sleep. */
     bool memory_hide_runtime; /* Hide runtime memory in lazy GetInfo totals and usage. */
-    O2nLendPlace menu_memory[O2N_LEND_MAX]; /* page ranges relative to the lazy heap */
-    uint32_t menu_memory_n;
     uint64_t dyn_ctl; /* main-relative controller pointer slot, zero disables */
     /* lazy_block_free_mib (0..4096, default 0): the first touch in 2 MiB of
        the heap with nothing mapped maps all of it, in one large page, while
@@ -650,8 +651,10 @@ typedef struct {
        chunk (o2n/zheat.h), instead of letting every hot chunk go again
        together each ZRAM_HOT_LAPS laps. A bad value sets mem_bad_line. */
     bool zram_hot_backoff;
+    bool raw_spill_adaptive, raw_spill_adaptive_set, raw_spill_rate_set;
+    uint8_t raw_spill_rate;
+    uint32_t raw_rate_bad_line;
     uint32_t zram_store_mib; /* lazy heap compressed store: 32 (default) or 64 */
-    uint32_t zram_applet_mib; /* physical ZRAM transfer ceiling, zero disables */
     /* shader_prefetch_mib (0..64, default 0): how much the shader prefetch
        keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
        entries. */
@@ -1137,6 +1140,9 @@ typedef struct {
     bool gpu_cut, gpu_barrier_elide;
     O2nPatch fast_unlock, fast_unpack, fast_unpack_format;
     uint32_t fast_format_id, fast_bad_line;
+    O2nPatch page_cache, page_flush, gc_enter, gc_try;
+    uint32_t page_min_mib, gc_min_mib, mem_calm_bad_line;
+    bool page_cache_set, collect_calm_set;
     uint8_t gpu_own_compression; /* MiB */
     bool gpu_compression, gpu_zcull_keep, tiled_data_use;
     uint32_t tiled_data_bad_line;
@@ -1362,6 +1368,27 @@ typedef struct {
     uint64_t temporary_storage;
     uint32_t temporary_storage_bad_line;
 } O2nGameInfo;
+
+/* Boot only: resolve the card-wide default into the launch copy, never
+   into an editor's per-game settings. No other settings are global. */
+static inline void o2n_config_inherit_raw_spill(O2nConfig *launch, const O2nConfig *global)
+{
+    if (!launch->raw_spill_rate_set) {
+        launch->raw_spill_rate_set = global->raw_spill_rate_set;
+        launch->raw_spill_rate = global->raw_spill_rate;
+        launch->raw_spill_adaptive &= global->raw_spill_adaptive;
+    }
+}
+
+/* Explicit settings precede profile defaults. Only an explicit rate can
+   override a legacy off in any layer. */
+static inline unsigned o2n_config_raw_rate(const O2nConfig *cfg, const O2nGameInfo *gi, bool *adaptive)
+{
+    unsigned rate = cfg->raw_spill_rate_set ? cfg->raw_spill_rate : gi->raw_spill_rate;
+    *adaptive = !rate && (cfg->raw_spill_rate_set || gi->raw_spill_rate_set ||
+                          (cfg->raw_spill_adaptive && gi->raw_spill_adaptive));
+    return rate;
+}
 
 /* False if the file is missing or has no valid title_id. */
 bool o2n_game_info_load(O2nGameInfo *gi, const char *path);

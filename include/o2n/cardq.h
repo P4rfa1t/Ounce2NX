@@ -29,6 +29,9 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#ifdef __SWITCH__
+#include <switch/arm/counter.h>
+#endif
 
 enum { O2N_CARDQ_PACK, O2N_CARDQ_SHADER, O2N_CARDQ_ROMFS, O2N_CARDQ_KINDS };
 
@@ -54,7 +57,8 @@ enum { O2N_CARDQ_PACK, O2N_CARDQ_SHADER, O2N_CARDQ_ROMFS, O2N_CARDQ_KINDS };
 /* The system counter's rate on the console (armGetSystemTick), and the
    "after" window: 1 s. */
 #define O2N_CARDQ_TICK_HZ 19200000ull
-#define O2N_CARDQ_QUIET_TICKS (O2N_CARDQ_TICK_HZ / 500u) /* 2 ms */
+#define O2N_CARDQ_BURST_TICKS (O2N_CARDQ_TICK_HZ * 10 / 1000)
+#define O2N_CARDQ_QUIET_TICKS (O2N_CARDQ_TICK_HZ * 2 / 1000)
 #define O2N_CARDQ_AFTER_TICKS O2N_CARDQ_TICK_HZ
 /* The classes the reads are counted in, the first that applies. */
 enum {
@@ -83,11 +87,14 @@ typedef struct {
     /* When the last store piece and the last file write ended (ticks, 0: none
        yet). */
     uint64_t store_end, file_end;
+    uint64_t slow_demand_tick; /* Last lock wait >= 32 ms, independent of interval stats. */
+    uint64_t slow_write_tick; /* Last swap write or flush that held the file for >= 12 ms. */
     uint64_t demand_end; /* Last swap demand completion in ticks, 0 until the first. */
     /* Reads of every kind by class (O2N_CARDQ_NEAR_*): count, ticks, and the
        longest since the SD status line last took it. */
     uint64_t near_reads[O2N_CARDQ_NEARS], near_ticks[O2N_CARDQ_NEARS];
     uint64_t near_max[O2N_CARDQ_NEARS];
+    uint64_t read_end, burst_end; /* Demand and blocking file I/O completions. */
 } O2nCardQ;
 
 /* The run's counters (src/runtime/reclaim.c). */
@@ -98,11 +105,6 @@ extern O2nCardQ g_o2n_cardq;
 static inline void o2n_cardq_sync_begin(O2nCardQ *q)
 {
     __atomic_add_fetch(&q->sync_readers, 1u, __ATOMIC_ACQ_REL);
-}
-
-static inline void o2n_cardq_sync_end(O2nCardQ *q)
-{
-    __atomic_sub_fetch(&q->sync_readers, 1u, __ATOMIC_ACQ_REL);
 }
 
 /* A read begins at tick now: O2N_CARDQ_IN_STORE and the other bits above. */
@@ -134,6 +136,37 @@ static inline void o2n_cardq_max(uint64_t *m, uint64_t v)
     while (v > was &&
            !__atomic_compare_exchange_n(m, &was, v, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
     }
+}
+
+/* Publish before dropping the active-reader count. Concurrent completions
+   can arrive in reverse timestamp order, so keep both clocks monotonic. */
+static inline void o2n_cardq_read_completed(O2nCardQ *q, uint64_t now)
+{
+    uint64_t last = __atomic_load_n(&q->read_end, __ATOMIC_RELAXED);
+    while (last < now && !__atomic_compare_exchange_n(&q->read_end, &last, now, true,
+                                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+    uint64_t end = last > now ? last : now;
+    if (last && (end - (last > now ? now : last)) <= O2N_CARDQ_BURST_TICKS) {
+        o2n_cardq_max(&q->burst_end, end);
+    }
+}
+
+static inline void o2n_cardq_sync_end_at(O2nCardQ *q, uint64_t now)
+{
+    if (now) {
+        o2n_cardq_read_completed(q, now);
+    }
+    __atomic_sub_fetch(&q->sync_readers, 1u, __ATOMIC_ACQ_REL);
+}
+
+static inline void o2n_cardq_sync_end(O2nCardQ *q)
+{
+#ifdef __SWITCH__
+    o2n_cardq_sync_end_at(q, armGetSystemTick());
+#else
+    o2n_cardq_sync_end_at(q, 0);
+#endif
 }
 
 /* The read of kind that began with behind (o2n_cardq_begin) ended, ticks after. */
@@ -168,6 +201,60 @@ static inline void o2n_cardq_file_end(O2nCardQ *q, uint64_t now)
 {
     o2n_cardq_max(&q->file_end, now);
     __atomic_sub_fetch(&q->file_writing, 1u, __ATOMIC_ACQ_REL);
+}
+
+/* Two short raw windows. Never use the run maximum for live policy. */
+#define O2N_CARDQ_WAIT_TICKS (O2N_CARDQ_TICK_HZ * 32 / 1000)
+#define O2N_CARDQ_SLOW_WRITE_TICKS (O2N_CARDQ_TICK_HZ * 12 / 1000)
+#define O2N_CARDQ_WRITE_BACKOFF_TICKS (O2N_CARDQ_TICK_HZ / 4)
+static inline bool o2n_cardq_recent_wait(uint64_t slow_tick, uint64_t now)
+{
+    return slow_tick && now >= slow_tick && now - slow_tick < O2N_CARDQ_TICK_HZ / 2;
+}
+
+static inline void o2n_cardq_store_latency(O2nCardQ *q, uint64_t start, uint64_t end)
+{
+    if (end - start >= O2N_CARDQ_SLOW_WRITE_TICKS) {
+        o2n_cardq_max(&q->slow_write_tick, end);
+    }
+}
+
+static inline bool o2n_cardq_write_pressure(const O2nCardQ *q, uint64_t now)
+{
+    /* The acquired reader count also orders its completion timestamp. */
+    if (__atomic_load_n(&q->sync_readers, __ATOMIC_ACQUIRE)) {
+        return true;
+    }
+    uint64_t slow = __atomic_load_n(&q->slow_write_tick, __ATOMIC_RELAXED);
+    uint64_t burst = __atomic_load_n(&q->burst_end, __ATOMIC_RELAXED);
+    uint64_t last = slow > burst ? slow : burst;
+    return last && (last > now || now - last < O2N_CARDQ_WRITE_BACKOFF_TICKS);
+}
+
+static inline unsigned o2n_card_write_batch_limit(uint64_t free_bytes, bool urgent, bool oom,
+                                                   unsigned manual_rate, unsigned pending_raw,
+                                                   bool read_pressure)
+{
+    if ((oom || free_bytes < (32ull << 20)) && read_pressure) {
+        return 4;
+    }
+    return read_pressure || oom || urgent || free_bytes < (96ull << 20) ||
+               (manual_rate >= 4 && pending_raw)
+               ? 8 : 16;
+}
+
+/* Configuration keeps its 64 KiB minimum. Only internal slicing can go
+   below it. Round down the cap, never pad a record's final fragment. */
+static inline uint32_t o2n_card_piece_bytes(unsigned configured_piece_kib, uint64_t free_bytes,
+                                            bool urgent, bool oom, bool read_pressure)
+{
+    unsigned kib = configured_piece_kib ? configured_piece_kib : O2N_CARDQ_PIECE_KIB;
+    unsigned cap = oom || read_pressure || free_bytes < (48ull << 20) ? 32 :
+                   urgent || free_bytes < (96ull << 20) ? 64 : O2N_CARDQ_PIECE_MAX_KIB;
+    if (kib > cap) {
+        kib = cap;
+    }
+    return (kib >= 4 ? kib & ~3u : kib) << 10;
 }
 
 /* The next piece of a write with left bytes to go: piece bytes (0: all of it). */
@@ -216,4 +303,20 @@ static inline uint64_t o2n_cardq_demand_pause(bool urgent, uint64_t run_ns)
     }
     uint64_t left = limit - run_ns;
     return left < O2N_CARDQ_STEP_NS ? left : O2N_CARDQ_STEP_NS;
+}
+
+/* Only a burst earns a quiet tail. Recheck backlog every step and share
+   the transaction budget with the separate wait for active readers. */
+static inline uint64_t o2n_card_quiet_wait_ns(bool read_waiting, uint64_t end, uint64_t now,
+                                              uint64_t run_ns, bool urgent, bool oom,
+                                              unsigned raw_pending, bool half_batch)
+{
+    if (read_waiting || urgent || oom || raw_pending >= 4 || half_batch ||
+        !o2n_cardq_demand_busy(false, end, now)) {
+        return 0;
+    }
+    uint64_t remaining = O2N_CARDQ_QUIET_TICKS - (now - end);
+    uint64_t ns = remaining * 1000000000ull / O2N_CARDQ_TICK_HZ;
+    uint64_t step = o2n_cardq_demand_pause(false, run_ns);
+    return ns < step ? ns : step;
 }

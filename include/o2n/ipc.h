@@ -117,7 +117,8 @@ typedef struct {
     /* Library applet log: a storage access's offset and its first buffer. */
     uint64_t buf_off, buf_addr, buf_size;
     /* IAudioRenderer update buffers, read again after a successful reply. */
-    bool aud_stage, aud_refused;
+    bool aud_stage;
+    uint32_t aud_refused; /* local result if update backing or validation failed */
     uint64_t aud_in, aud_in_size, aud_out, aud_out_size;
     /* Scratch memory the request names in place of a game buffer (an album
        picture made smaller), freed by o2n_ipc_end. */

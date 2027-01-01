@@ -512,8 +512,7 @@ __wrap___libnx_exception_entry:
     cbz     w6, 37f
     cmp     w6, #2
     b.eq    .Lwait
-    reclaim_unavailable .Lprobe_fault
-    b       90f
+    b       .Lprobe_fault
 37:
     load_state x4
 
@@ -698,7 +697,7 @@ __wrap___libnx_exception_entry:
     mov     w8, w0
     ldp     x16, x17, [sp, #0x10]
     ldp     x0, x1, [sp], #0x70
-    reclaim_unavailable .Lprobe_fault
+    b       .Lprobe_fault
 
     /* Not lazy memory's. A fault in the range the give-back covers
        (o2n/giveback.h): a translation fault in a chunk given back maps it
@@ -802,6 +801,9 @@ __wrap___libnx_exception_entry:
     stlr    xzr, [x5]
     str     xzr, [sp, #0x78]        /* 44 must not unlock a subsequent owner */
 98: reclaim_unavailable 100f
+    sub     w6, w0, #O2N_COMMIT_RC_CARD
+    cmp     w6, #(O2N_COMMIT_RC_RESTORE - O2N_COMMIT_RC_CARD)
+    b.ls    94f
     mov     w6, #0x0801
     movk    w6, #0x1, lsl #16       /* RC_LIMIT */
     cmp     w0, w6
@@ -816,9 +818,14 @@ __wrap___libnx_exception_entry:
     add     x6, x6, #1
     str     x6, [sp, #0x68]
     load_state x4
-    /* o2n_zram_fault already posted the exact reason. */
+    /* o2n_zram_fault already posted the exact reason. Count memory waits
+       only for real kernel failures, while preserving the bounded retry. */
+    sub     w6, w0, #O2N_COMMIT_RC_CARD
+    cmp     w6, #(O2N_COMMIT_RC_RESTORE - O2N_COMMIT_RC_CARD)
+    b.ls    .Lgb_wait_retry
     add     x5, x4, #C_OOM_WAITS
     atomic_inc x5
+.Lgb_wait_retry:
     oom_wait
     b       93b
 95: adrp    x4, g_o2n_gb
@@ -891,6 +898,7 @@ __wrap___libnx_exception_entry:
     ldr     x2, [sp, #0x60]
     str     x2, [x4, #GB_FAIL_ADDR]
     str     w0, [x4, #GB_FAIL_RC]
+    mov     w8, w0
     ldp     x9, x10, [sp, #0x10]
     ldp     x11, x12, [sp, #0x20]
     ldp     x13, x14, [sp, #0x30]
@@ -985,6 +993,7 @@ __wrap___libnx_exception_entry:
     stp     x15, x16, [sp, #0x40]
     stp     x17, x18, [sp, #0x50]
     str     x30, [sp, #0x60]
+    str     w8, [sp, #0x68]        /* retain the result for this fault */
     ldr     x0, [x1, #F_PC]
     ldr     w3, [x1, #F_ESR]
     ldr     x2, [x1, #F_FAR]
@@ -992,16 +1001,17 @@ __wrap___libnx_exception_entry:
     mrs     x0, tpidrro_el0
     mov     w4, w8
     bl      o2n_reclaim_probe_fixup
-    mov     w8, w0
+    mov     w7, w0
     ldp     x9, x10, [sp, #0x10]
     ldp     x11, x12, [sp, #0x20]
     ldp     x13, x14, [sp, #0x30]
     ldp     x15, x16, [sp, #0x40]
     ldp     x17, x18, [sp, #0x50]
     ldr     x30, [sp, #0x60]
+    ldr     w8, [sp, #0x68]
     ldp     x0, x1, [sp], #0x70
-    cbz     w8, .Lcrash
-    str     x8, [x1]                /* the probe function's return value */
+    cbz     w7, .Lcrash
+    str     x7, [x1]                /* the probe function's return value */
     adr     x2, .Lprobe_return
     str     x2, [x1, #F_PC]
     b       7b
@@ -1051,6 +1061,8 @@ __wrap___libnx_exception_entry:
     brk     #0
 97: stxr    w5, x3, [x2]
     cbnz    w5, 98b
+    adrp    x2, g_o2n_crash_map_rc
+    str     w8, [x2, :lo12:g_o2n_crash_map_rc]
 
     /* The reporting thread. libnx's entry and the crash report make SVCs,
        and none is allowed with the disable counter set on a thread the
@@ -1456,71 +1468,3 @@ o2n_commit_test_regs:
 o2n_misalign_stack:
     .space  MISALIGN_STACK
     .popsection
-
-/* o2n-local. The helper process of o2n/lend.h: position-independent, no
-   writable memory of its own but its heap and its thread's local region.
-   Never run in the runtime's process: copied into the new one. */
-    .section .rodata.o2n_lend_stub, "a"
-    .balign 16
-    .global o2n_lend_stub
-    .global o2n_lend_params
-    .global o2n_lend_stub_end
-o2n_lend_stub:
-    adr     x19, o2n_lend_params
-    mrs     x21, tpidrro_el0
-    mov     x23, #0             /* piece */
-    mov     w25, #0             /* its handle */
-    ldr     x1, [x19]
-    svc     #0x01               /* SetHeapSize: w0 result, x1 the heap */
-    mov     w22, w0
-    mov     x20, x1
-    adr     x1, 9f
-    svc     #0x1F               /* ConnectToNamedPort: w1 the session */
-    cbnz    w0, 5f
-    mov     w24, w1
-1:  mov     w25, #0
-    ldr     w10, [x19, #8]
-    cmp     w23, w10
-    b.hs    2f                  /* after the last piece: a request the
-                                   runtime never answers */
-    cbnz    w22, 2f
-    mov     x1, x20
-    add     x9, x19, #16
-    ldr     x26, [x9, x23, lsl #3]
-    mov     x2, x26
-    mov     w3, #0
-    svc     #0x15               /* CreateTransferMemory: w1 the handle */
-    mov     w22, w0
-    cbnz    w0, 2f
-    mov     w25, w1
-    add     x20, x20, x26
-2:  mov     w9, #4              /* a request, four data words, one handle */
-    str     w9, [x21]
-    mov     w9, #4
-    orr     w9, w9, #0x80000000
-    str     w9, [x21, #4]
-    mov     w9, #2
-    str     w9, [x21, #8]
-    str     w25, [x21, #12]
-    str     w23, [x21, #16]
-    str     w22, [x21, #20]
-    str     wzr, [x21, #24]
-    str     wzr, [x21, #28]
-    mov     w0, w24
-    svc     #0x21               /* SendSyncRequest: fails once the runtime is
-                                   gone, however it ended */
-    cbnz    w0, 5f
-    cbz     w25, 3f
-    mov     w0, w25
-    svc     #0x16               /* CloseHandle */
-3:  add     x23, x23, #1
-    b       1b
-5:  svc     #0x07               /* ExitProcess: its memory goes back */
-    b       5b
-9:  .asciz  "o2nlend"
-    .balign 16
-o2n_lend_params:
-    .quad   0                   /* heap bytes */
-    .quad   0                   /* pieces */
-    .fill   8, 8, 0             /* their sizes */
-o2n_lend_stub_end:

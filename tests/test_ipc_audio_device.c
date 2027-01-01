@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "o2n/commit.h"
 #include "o2n/config.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
@@ -193,6 +194,7 @@ static uint8_t update_in[0x40 + 0x10 + 0x20 + 2 * 0x70 + 2 * 0x188];
 static uint8_t update_out[0x40 + 0x10 + 2 * 0x10 + 0xb0];
 static const uint64_t audio_base = 0x4000000000ull, audio_size = 0xfa00000;
 static uint64_t missing, remaining;
+static uint32_t audio_commit_rc;
 
 static bool audio_readable(uint64_t addr, uint64_t size)
 {
@@ -207,7 +209,7 @@ static uint32_t audio_commit(uint64_t addr, uint64_t size)
 {
     assert(addr == audio_base && size == audio_size);
     missing = remaining;
-    return remaining ? 0x1234 : 0;
+    return audio_commit_rc;
 }
 
 static uint64_t audio_uncommitted(uint64_t addr, uint64_t size)
@@ -370,9 +372,9 @@ static void audio_update(uint32_t state, uint32_t consumed, uint32_t result, uin
     uint32_t revision = o2n_rd32(update_in);
     begin(&call, UNRELATED, msg, sizeof(msg));
     assert(call.aud_in == (uintptr_t)update_in);
-    assert(call.aud_refused == (remaining != 0));
+    assert(call.aud_refused == audio_commit_rc);
     if (call.aud_refused) {
-        assert(local(&call, msg, sizeof(msg)) && call.local_kernel_rc == 0xd001);
+        assert(local(&call, msg, sizeof(msg)) && call.local_kernel_rc == audio_commit_rc);
     }
     assert(call.aud_out == (out_size ? (uintptr_t)update_out : 0));
     assert(o2n_rd32(update_in) == (revision == REv_AT ? REV_AT : revision));
@@ -426,8 +428,12 @@ static void check_dsp_pool(uint32_t revision, uint32_t output_revision, uint32_t
     o2n_wr64(waves + 0x38, audio_base + audio_size - 1);
     o2n_wr64(waves + 0x38 + 8, 2); /* out-of-pool wave */
 
-    audio_update(5, 0, 0x1234, sizeof(update_out));
+    audio_commit_rc = O2N_COMMIT_RC_CARD;
+    audio_update(5, 0, audio_commit_rc, sizeof(update_out));
     assert(missing == remaining && log_contains("newly backed 0x1000000 (unbacked 0xf000000 -> 0xe000000)"));
+    audio_commit_rc = O2N_COMMIT_RC_NOMEM;
+    audio_update(5, 0, audio_commit_rc, sizeof(update_out));
+    audio_commit_rc = 0;
     remaining = 0;
     audio_update(5, 1, 0, sizeof(update_out));
     assert(!missing && log_contains("newly backed 0xe000000 (unbacked 0xe000000 -> 0x0)"));

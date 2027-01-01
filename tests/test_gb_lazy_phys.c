@@ -103,6 +103,46 @@ static void reset(void)
     query_split = fail_query_at = 0;
 }
 
+static uint32_t restore_rc;
+
+static uint32_t materialize_retry(uint64_t addr, uint64_t size)
+{
+    assert(addr >= BASE && size);
+    return restore_rc;
+}
+
+static void backing_retry_pressure(void)
+{
+    const uint64_t free = 1536ull << 20;
+    const uint32_t retries[] = {O2N_COMMIT_RC_CARD, O2N_COMMIT_RC_LOCK,
+                                O2N_COMMIT_RC_THREADS, O2N_COMMIT_RC_RESTORE,
+                                O2N_COMMIT_RC_AGAIN};
+    gb.materialize = materialize_retry;
+    assert(o2n_gb_defer(&gb, &(O2nGbLazyMap){BASE, BASE + CHUNK, 0, 0}) == CHUNK);
+    for (unsigned i = 0; i < sizeof(retries) / sizeof(retries[0]); ++i) {
+        restore_rc = retries[i];
+        uint32_t rc = o2n_gb_back(&gb, BASE, CHUNK, &ops);
+        assert(rc == restore_rc && o2n_commit_rc_retry(rc));
+        assert(!o2n_commit_rc_waits(rc) && !o2n_gb_back_pressure(rc, CHUNK, free));
+        assert(!o2n_gb_back_pressure(rc, CHUNK, 0));
+        assert(gb.out == CHUNK && !maps);
+        O2nGbUnmapResult edge = phys_unmap(BASE + PAGE, PAGE);
+        assert(edge.rc == rc && !edge.removed && gb.out == CHUNK && !unmaps);
+    }
+    restore_rc = O2N_COMMIT_RC_NOMEM;
+    assert(o2n_gb_back(&gb, BASE, CHUNK, &ops) == restore_rc && !maps);
+    assert(o2n_gb_back_pressure(restore_rc, CHUNK, free));
+    restore_rc = 0;
+    fail_map_at = 1;
+    uint32_t rc = o2n_gb_back(&gb, BASE, CHUNK, &ops);
+    assert(rc == O2N_COMMIT_RC_LIMIT && o2n_gb_back_pressure(rc, CHUNK, free));
+    assert(gb.out == CHUNK);
+    assert(!o2n_gb_back(&gb, BASE, CHUNK, &ops) && !gb.out);
+    assert(!o2n_gb_back_pressure(0, CHUNK, free));
+    assert(o2n_gb_back_pressure(0, CHUNK, O2N_GB_RECLAIM_BELOW));
+    assert(!o2n_gb_back_pressure(UINT32_MAX, CHUNK, 0));
+}
+
 static void scene_spike(void)
 {
     const uint64_t start = BASE + 15 * PAGE, small = 17288ull << 10, large = 230976ull << 10;
@@ -831,6 +871,8 @@ int main(void)
     plan_ranges();
     reset();
     deferral();
+    reset();
+    backing_retry_pressure();
     reset();
     scene_spike();
     reset();

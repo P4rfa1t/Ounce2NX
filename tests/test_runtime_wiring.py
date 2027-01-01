@@ -61,8 +61,8 @@ class TestRuntimeWiring(unittest.TestCase):
     def test_independent_gpu_cold_policy(self):
         boot = read_repo("src/runtime/boot.c")
         self.assertIn("o2n_nvn_gpu_cold_on(gi->gpu_cold);", boot)
-        self.assertRegex(boot, r"o2n_commit_direct\(\);[\s\S]*?"
-                              r"bool alias_on = lazy && o2n_heap_alias_on\(\);")
+        self.assertRegex(boot, r"o2n_commit_start\([^,]+, shift,\s*gi->lazy_alias, cfg->diagnostics\);")
+        self.assertIn("bool alias_on = lazy && o2n_heap_alias_on();", boot)
         self.assertIn("o2n_nvn_gpu_pools_on(gi->gpu_cold || (gi->zram_pools && alias_on));", boot)
         nvn = read_repo("src/runtime/nvn_dk.c")
         self.assertIn("if (!g_gpu_cold_on || !o2n_gpu_span_valid", nvn)
@@ -219,12 +219,22 @@ class TestRuntimeWiring(unittest.TestCase):
         self.assertEqual(p3r.count("tiled_data = use\n"), 1)
         self.assertIn("dynamic_floor = 960x540\n", p3r)
 
-    def test_applet_zram_boot_and_pause_rollback(self):
+    def test_raw_spill_rate(self):
         boot = read_repo("src/runtime/boot.c")
-        self.assertIn("gi->menu_memory_n || gi->zram_applet_mib", boot)
-        self.assertIn("o2n_zram_lend(gi->menu_memory, gi->menu_memory_n, gi->zram_applet_mib)", boot)
-        zram = read_repo("src/runtime/zram.c")
-        self.assertIn("o2n_zram_applet_setup(z, base, bytes)", zram)
+        self.assertIn("o2n_config_raw_rate(cfg, gi, &raw_adaptive)", boot)
+        self.assertIn("raw_spill_rate must be auto, 1, 2, 4 or 8", boot)
+        runtime = read_repo("src/runtime/reclaim.c")
+        self.assertIn(".sync_readers = &g_o2n_cardq.sync_readers", runtime)
+        for key in ("raw_rate_mode", "raw_target_kib_s", "raw_admitted_kib_s", "raw_actual_kib_s",
+                    "raw_kib_s", "raw_pending_limit", "raw_pending_peak", "raw_block_romfs",
+                    "raw_block_read", "raw_block_write", "raw_block_pairs"):
+            self.assertIn(key + "=", runtime)
+        self.assertIn("raw_tier_windows=%lu/%lu/%lu/%lu", runtime)
+        self.assertNotIn("window_quota / 8", read_repo("include/o2n/zram.h"))
+        self.assertNotIn("o2n_raw_pending_limit(o2n_raw_quota", read_repo("src/common/zram_pool.c"))
+
+
+    def test_pause_rollback(self):
         reclaim = read_repo("src/runtime/reclaim.c")
         # 85a7db2 replaced the asynchronous pause worker with a scoped,
         # synchronous pause. Preserve rollback of the exact captured prefix.

@@ -50,6 +50,9 @@ static void parity(unsigned m)
     assert(!o2n_rewrite_apply(&full, &opt, &st, err, sizeof(err)));
     assert(!o2n_rewrite_planned(&fast, &opt, &p->stats, p->sites, n, err, sizeof(err)));
     assert(!memcmp(a, b, sizeof(a)) && !memcmp(x, y, sizeof(x)));
+    if (!m) {
+        assert(st.save_free_stubs == 1 && st.total_stubs == 1);
+    }
     assert(full.patch_used == fast.patch_used && !memcmp(&st, &p->stats, sizeof(st)));
 }
 
@@ -66,7 +69,11 @@ int main(void)
         ml->hdr.module_id[31] = m;
         ml->hdr.seg[0].size = sizeof(sample);
         ml->hdr.seg[0].hashed = ml->hdr.seg[1].hashed = true;
-        if (m) {
+        if (!m) {
+            arena[m][0] = 0xf8200022;
+            arena[m][1] = 0xd2800009;
+            arena[m][2] = 0xd280000a;
+        } else {
             memcpy(arena[m], sample, sizeof(sample));
             if (m == 2) {
                 arena[m][4] = 0xc8a07c22u;
@@ -75,7 +82,7 @@ int main(void)
         o2n_sha256(arena[m], sizeof(sample), ml->hdr.seg[0].hash);
     }
     assert(o2n_plan_scan(&scan, &layout, (const uint8_t *)arena, &opt));
-    assert(scan.total == 27);
+    assert(scan.total == 28);
     assert(scan.mod[2].stats.cas == 1);
     assert(scan.mod[2].stats.patch_words >= O2N_REWRITE_SPIN_WORDS +
            o2n_rewrite_stub_words(arena[2][4], &opt));

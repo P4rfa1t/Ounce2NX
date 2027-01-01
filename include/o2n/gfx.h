@@ -1,5 +1,7 @@
 #pragma once
 
+#include "o2n/nvn_diag.h"
+
 /*
  * Graphics: the game's SDK graphics API, implemented on the Switch 1 stack.
  *
@@ -284,13 +286,13 @@ void o2n_nvn_unmap_end(void);
    block is being made over (o2n_nvn_gpu_held). Without
    o2n_nvn_gpu_pools_on: o2n_nvn_pool_spans. Supervisor; no locks, no
    faults. */
-void o2n_nvn_gpu_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx);
+void o2n_nvn_gpu_pinned(O2nNvnPinned *pinned);
 /* Generation-checked cold candidates and per-pool accounting. */
 uint64_t o2n_nvn_gpu_cold_target(uint64_t addr, uint64_t size);
 void o2n_nvn_gpu_cold_saved(uint64_t target, uint64_t bytes, uint64_t packed);
 void o2n_nvn_gpu_cold_back(uint64_t target, uint64_t bytes, uint64_t packed, uint64_t ns);
 
-/* Whether [addr, addr + size) overlaps what o2n_nvn_gpu_spans reports or
+/* Whether [addr, addr + size) overlaps what o2n_nvn_gpu_pinned counts or
    a speculative GPU pin; *pool is set if it overlaps an NVN pool's memory at all. The service thread
    publishes the range of a block it makes before it maps that memory
    (gpu_commit) and keeps it published until the next one, after the

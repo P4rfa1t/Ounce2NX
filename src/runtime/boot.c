@@ -26,11 +26,11 @@
 #include "o2n/dump.h"
 #include "o2n/gate.h"
 #include "o2n/zram.h"
-#include "o2n/zram_pool.h"
 #include "o2n/gamelog.h"
 #include "o2n/gfx.h"
 #include "o2n/hook.h"
 #include "o2n/fastload.h"
+#include "o2n/mem_calm.h"
 #include "o2n/heapfree.h"
 #include "o2n/heapalias.h"
 #include "o2n/zerofill.h"
@@ -520,6 +520,52 @@ static void install_fast(const O2nGameInfo *gi, O2nRewriteTarget *targets, bool 
     }
 }
 
+static void o2n_install_calm(const O2nGameInfo *gi, O2nRewriteTarget *targets)
+{
+    /* Legacy profiles can request this hook. A forwarder cannot preserve
+       all allocator argument registers and provides no eviction benefit. */
+    if (gi->page_cache.module[0]) {
+        O2N_INFO("page_cache skipped: forward-only disabled");
+    }
+    const O2nPatch *a = &gi->gc_enter, *b = &gi->gc_try;
+    const char *name = "collect_calm";
+    if (!a->module[0]) {
+        return;
+    }
+    char why[128];
+    uint8_t *img;
+    const O2nModuleLayout *ml = hook_place(name, a, &img, why, sizeof(why));
+    if (!ml || (uint64_t)a->offset + 4 > ml->hdr.seg[0].size ||
+        (uint64_t)b->offset + 4 > ml->hdr.seg[0].size ||
+        o2n_rd32(img + a->offset) != a->old_word ||
+        o2n_rd32(img + b->offset) != b->old_word) {
+        O2N_INFO("%s skipped: entry mismatch", name);
+        return;
+    }
+    uint64_t base = g_b.dst + ml->offset;
+    O2nRewriteTarget *t = module_target(targets, ml);
+    /* B to the wrap veneer uses only IP0/IP1 (x16/x17). BR keeps LR,
+       SP and the arguments intact. The body replays the displaced word
+       and branches directly to entry + 4. */
+    uint64_t handler = (uintptr_t)o2n_collect_enter;
+    if (!o2n_hook_install_wrap_at(img, ml->hdr.seg[0].size, base, t, a->offset, handler,
+                                  &g_o2n_calm.enter_body,
+                                  why, sizeof(why))) {
+        O2N_INFO("%s skipped: %s", name, why);
+        return;
+    }
+    if (!o2n_hook_install_wrap_at(img, ml->hdr.seg[0].size, base, t, b->offset,
+                                  (uintptr_t)o2n_collect_try, &g_o2n_calm.try_body,
+                                  why, sizeof(why))) {
+        o2n_wr32(img + a->offset, a->old_word);
+        g_o2n_calm.enter_body = 0;
+        O2N_INFO("%s skipped: %s", name, why);
+        return;
+    }
+    g_o2n_calm.gc_min_mib = gi->gc_min_mib;
+    O2N_INFO("%s installed", name);
+}
+
 static int install_heap_free(const O2nPatch *g, O2nRewriteTarget *targets, char *err, size_t errsz)
 {
     uint8_t *img;
@@ -899,27 +945,31 @@ static Result boot_wd_stop(u64 timeout_ns);
 /* Open before smExit. Swap and RomFS keep their existing sessions. */
 static void boot_log_move(void)
 {
+    const char *step = "smGetService";
     Result rc = smGetService(&g_log_proxy, "fsp-srv");
     if (R_SUCCEEDED(rc)) {
+        step = "serviceConvertToDomain";
         rc = serviceConvertToDomain(&g_log_proxy);
         if (R_SUCCEEDED(rc)) {
+            step = "SetCurrentProcess";
             const u64 pid = 0;
             rc = serviceDispatchIn(&g_log_proxy, 1, pid, .in_send_pid = true);
         }
         if (R_SUCCEEDED(rc)) {
+            step = "OpenSdCardFileSystem";
             rc = serviceDispatch(&g_log_proxy, 18, .out_num_objects = 1,
                                  .out_objects = &g_log_sd.s);
-            if (R_SUCCEEDED(rc) && o2n_logfile_move(&g_log_sd)) {
-                return;
-            }
             if (R_SUCCEEDED(rc)) {
+                if (o2n_logfile_move(&g_log_sd)) {
+                    return;
+                }
                 fsFsClose(&g_log_sd);
             }
         }
         serviceClose(&g_log_proxy);
     }
     if (R_FAILED(rc)) {
-        O2N_ERR("log file: cannot open an independent SD write session (0x%x)", rc);
+        O2N_ERR("log file: independent fsp-srv step=%s rc=0x%x", step, rc);
     }
 }
 
@@ -2189,6 +2239,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "%u lines)",
              O2N_GAME_INFO_NAME, gi->game_log_bad_line, O2N_GAME_LOG_MAX);
     }
+    if (gi->mem_calm_bad_line) {
+        FAIL("invalid memory hook on line %u", gi->mem_calm_bad_line);
+    }
     if (gi->fast_bad_line) {
         FAIL("invalid fast load entry on line %u", gi->fast_bad_line);
     }
@@ -2402,10 +2455,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
     }
+    if (gi->raw_rate_bad_line) {
+        FAIL("%s line %u: raw_spill_rate must be auto, 1, 2, 4 or 8", O2N_GAME_INFO_NAME, gi->raw_rate_bad_line);
+    }
     if (gi->resilience_bad_line) {
         O2N_ERR("SD policy: memory_pack_card_mib 0..1024, memory_pack_card_below 0..512, "
                 "memory_pack_card_layout scatter/log, memory_pack_card_warm on/off, memory_pack_card_heap on/off, "
-                "memory_pack_burst off/on/urgent/auto");
+                "memory_pack_burst off/on/urgent/auto, raw_spill_adaptive on/off");
         O2N_ERR("Other settings: memory_reserve_mib 0..256, memory_oom_wait 0..120 seconds, "
                 "gpu_pool_share_kib 0 or power of two 128..4096");
         O2N_ERR("On/off settings: audio_output_stream, movie_h264_scale_1080p, gpu_cold, "
@@ -2629,7 +2685,24 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_nvn_set_push_buffer_rows(gi->push_buffer_rows);
     o2n_nvn_set_bc5_block_views(gi->bc5_block_views);
     o2n_reclaim_set_reserve_mib(gi->memory_reserve_mib);
-    o2n_reclaim_pack_setup(gi->memory_pack_early, gi->memory_pack_burst);
+    if (cfg->raw_rate_invalid) {
+        O2N_ERR("settings.ini: ignoring invalid raw_spill_rate (expected auto, 1, 2, 4 or 8)");
+    }
+    if (cfg->ext_raw_rate_invalid) {
+        O2N_ERR("settings.ext.ini: ignoring invalid raw_spill_rate (expected auto, 1, 2, 4 or 8)");
+    }
+    if (cfg->raw_rate_conflict) {
+        O2N_INFO("settings.ini: raw_spill_rate overrides raw_spill_adaptive");
+    }
+    if (cfg->ext_raw_rate_conflict) {
+        O2N_INFO("settings.ext.ini: raw_spill_rate overrides raw_spill_adaptive");
+    }
+    if (gi->raw_spill_rate_set && gi->raw_spill_adaptive_set) {
+        O2N_INFO("game.ini: raw_spill_rate overrides raw_spill_adaptive");
+    }
+    bool raw_adaptive;
+    unsigned raw_rate = o2n_config_raw_rate(cfg, gi, &raw_adaptive);
+    o2n_reclaim_pack_setup(gi->memory_pack_early, gi->memory_pack_burst, raw_adaptive, raw_rate);
     o2n_reclaim_card_setup(path, gi->memory_pack_card_mib, gi->memory_pack_card_below,
                            gi->memory_pack_card_piece_kib, gi->memory_pack_card_layout,
                            gi->memory_pack_card_warm, gi->memory_pack_card_heap);
@@ -2899,6 +2972,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         hook_words += 4; /* two CBNZ filters with alignment */
     }
     hook_words += o2n_hook_reserve_words(1); /* memset (o2n/zerofill.h) */
+    hook_words += o2n_hook_wrap_reserve_words(gi->page_min_mib ? 1 : 0);
+    hook_words += o2n_hook_wrap_reserve_words(gi->gc_min_mib ? 2 : 0);
     hook_words += o2n_hook_wrap_reserve_words(gi->fast_unlock.module[0] != 0);
     hook_words += o2n_hook_wrap_reserve_words(gi->fast_unpack.module[0] != 0);
     hook_words += o2n_hook_wrap_reserve_words(1); /* heap_free (o2n/heapfree.h) */
@@ -2984,6 +3059,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
            game's code fits the CPU's first TLB; in 4 KiB pages 192 KiB do. */
         g_b.dst = o2n_loader_find_for(g_b.src, g_b.lay.total_size, CODE_GUARD);
         int wrc = g_b.dst ? 0 : -1;
+        uint32_t save_free = 0, total_stubs = 0;
         O2nRewriteTarget targets[O2N_MAX_MODULES] = {0};
         for (uint32_t i = 0; i < g_b.lay.patch_count; i++) {
             const O2nPatchArea *area = &g_b.lay.patch[i];
@@ -3004,8 +3080,42 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 wrc = o2n_rewrite_partitioned(t, &g_b.opt, &p->stats, sites, count,
                                               rerr, sizeof(rerr));
             } else {
-                wrc = o2n_rewrite_planned(t, &g_b.opt, &p->stats, sites, count, rerr, sizeof(rerr));
+                /* Profile and player words are installed after stub generation.
+                   A later replacement must never invalidate a dead write. */
+                static uint32_t boundaries[O2N_PATCH_USE_MAX + O2N_PATCH_MAX + O2N_GAME_LOG_MAX +
+                                           O2N_PROBE_SLOTS + O2N_SCENE_SITE_MAX + 7];
+                const struct {
+                    const O2nPatch *words;
+                    uint32_t count;
+                } sets[] = {
+                    {use, (uint32_t)active},
+                    {g_b.player ? g_b.player->patch : NULL, g_b.player ? g_b.player->patch_count : 0},
+                    {gi->game_log, gi->game_log_count}, {g_probes, g_probe_n},
+                    {&gi->heap_free, gi->has_heap_free}, {&free_at, 1},
+                    {&gi->fast_unlock, 1}, {&gi->fast_unpack, 1}, {&gi->fast_unpack_format, 1},
+                    {&gi->gc_enter, 1}, {&gi->gc_try, 1},
+                };
+                O2nRewriteOptions options = g_b.opt;
+                options.boundaries = boundaries;
+                options.boundary_count = 0;
+                for (size_t j = 0; j < O2N_ARRAY_SIZE(sets); j++) {
+                    for (uint32_t i = 0; i < sets[j].count; i++) {
+                        const O2nPatch *word = &sets[j].words[i];
+                        if (!strcmp(word->module, ml->name)) {
+                            boundaries[options.boundary_count++] = word->offset / 4;
+                        }
+                    }
+                }
+                for (uint32_t i = 0; i < gi->scene_site_count; i++) {
+                    const O2nPatch *word = &gi->scene_site[i].site;
+                    if (!strcmp(word->module, ml->name)) {
+                        boundaries[options.boundary_count++] = word->offset / 4;
+                    }
+                }
+                wrc = o2n_rewrite_planned(t, &options, &p->stats, sites, count, rerr, sizeof(rerr));
             }
+            save_free += p->stats.save_free_stubs;
+            total_stubs += p->stats.total_stubs;
             if (wrc != 0) {
                 char tmp[160];
                 snprintf(tmp, sizeof(tmp), "%s: %s", ml->name, rerr);
@@ -3210,6 +3320,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         if (wrc == 0) {
             install_fast(gi, targets, false);
             install_fast(gi, targets, true);
+            g_o2n_calm = (O2nMemCalm){0};
+            o2n_install_calm(gi, targets);
         }
         if (gi->has_heap_free && wrc == 0) {
             wrc = install_heap_free(&gi->heap_free, targets, rerr, sizeof(rerr));
@@ -3399,6 +3511,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             }
         }
         if (wrc == 0) {
+            O2N_INFO("rewrite: save_free_stubs / total_stubs = %u / %u", save_free, total_stubs);
             place_player_patches(&targets[g_b.lay.cave_area]);
             u64 end = armGetSystemTick();
             O2N_INFO("rewrite %lu ms, symbols %lu ms, hook installation %lu ms, patches %lu ms, "
@@ -4311,8 +4424,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_nvn_set_cold_pools(gi->gpu_cold_pools);
         o2n_nvn_set_late(gi->gpu_late_textures);
         bool lazy = o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift,
-                                     gi->lazy_alias || (gi->menu_memory_n && shift == 16),
-                                     cfg->diagnostics);
+                                     gi->lazy_alias, cfg->diagnostics);
         if (!o2n_reclaim_boot_ok()) {
             FAIL("%s", o2n_reclaim_boot_status());
         }
@@ -4325,12 +4437,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             FAIL("%s", o2n_reclaim_boot_status());
         } else if (!o2n_commit_wait_boot(gi->memory_oom_wait_s)) {
             FAIL("memory_oom_wait: could not release the probe mapping");
-        } else if (gi->menu_memory_n || gi->zram_applet_mib) {
-            /* All probes that release the entire heap have finished. */
-            uint64_t lent = o2n_zram_lend(gi->menu_memory, gi->menu_memory_n, gi->zram_applet_mib);
-            if (gi->menu_memory_n && !lent) {
-                o2n_commit_direct();
-            }
         }
         bool alias_on = lazy && o2n_heap_alias_on();
         o2n_nvn_gpu_pools_on(gi->gpu_cold || (gi->zram_pools && alias_on));
@@ -4339,10 +4445,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
     } else {
         O2N_INFO("memory = real: the game gets the real heap");
-    }
-    if (gi->zram_applet_mib) {
-        O2N_INFO("memory zram: Applet-backed slabs %lu MiB of %u MiB requested",
-                 (unsigned long)(o2n_zram_applet_bytes(&g_o2n_zram) >> 20), gi->zram_applet_mib);
     }
     o2n_logfile_pump();
 

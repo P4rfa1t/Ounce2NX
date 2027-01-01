@@ -26,8 +26,6 @@
 #include "o2n/log.h"
 #include "o2n/patch_file.h"
 #include "o2n/commit.h"
-#include "o2n/heapalias.h"
-#include "o2n/lend.h"
 #include "o2n/commit_boot.h"
 #include "o2n/reclaim.h"
 #include "o2n/blockkeep.h"
@@ -588,6 +586,7 @@ void o2n_gate_reset(void)
 
 static uint64_t raw_info(uint32_t id);
 static uint64_t phys_free(void);
+static bool phys_free_sample(uint64_t *free);
 
 static void *audio_alloc(size_t bytes)
 {
@@ -892,8 +891,6 @@ static bool fix_meminfo_lazy(MemoryInfo *mi, uint64_t addr)
             mi->attr = 0;
             mi->ipc_refcount = 0;
             mi->device_refcount = 0;
-        } else if (mi->type == MemType_TransferMemIsolated && o2n_lend_has(addr, 1)) {
-            mi->type = MemType_Heap;
         } else if (mi->type == MemType_ModuleCodeMutable || mi->type == MemType_ModuleCodeStatic) {
             /* the heap as code-memory aliases (o2n/heapalias.h): heap to the
                game; a chunk being shown (0x08, no access for a moment) reads
@@ -1378,8 +1375,6 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
     case 7:    /* UsedMemorySize */
     case 22: { /* UsedNonSystemMemorySize */
         uint64_t raw = raw_info(id), mapped = o2n_commit_bytes(&g_o2n_commit);
-        /* Transfer pages are in the bitmap but charged to the helper. */
-        mapped = mapped > g_o2n_lent ? mapped - g_o2n_lent : 0;
         v = (raw > mapped ? raw - mapped : 0) + HEAP_HEADROOM +
             __atomic_load_n(&g_o2n_commit.limit, __ATOMIC_ACQUIRE);
         O2nGatePhys *p = &g_o2n_gate_phys;
@@ -1600,12 +1595,12 @@ static uint32_t drain_zram(void)
         for (;;) {
             uint64_t elapsed = armTicksToNs(armGetSystemTick() - start);
             if (elapsed >= 500000000ull || !phys_lock(500000000ull - elapsed)) {
-                return O2N_COMMIT_RC_LIMIT;
+                return O2N_COMMIT_RC_LOCK;
             }
             z->disabled = true;
             uint32_t rc = o2n_zram_materialize(z->base, z->arena - z->base);
             phys_unlock();
-            if (!o2n_commit_rc_waits(rc)) {
+            if (!o2n_commit_rc_retry(rc)) {
                 return rc;
             }
             /* Let the reader acquire the physical owner and publish data. */
@@ -1636,16 +1631,18 @@ uint32_t o2n_zram_before_stats(uint64_t addr, uint64_t size, O2nPoolStats *stats
         if (stats) {
             stats->failures[O2N_POOL_OWNER]++;
         }
-        return O2N_COMMIT_RC_LIMIT;
+        return O2N_COMMIT_RC_LOCK;
     }
-    uint32_t rc = o2n_zram_materialize(addr, size);
+    uint32_t rc = pool && stats ? o2n_zram_materialize_pool(addr, size, stats)
+                                : o2n_zram_materialize(addr, size);
     if (!rc && pool) {
         o2n_zram_pin_pool(z, addr, size);
     } else if (!rc) {
         o2n_zram_pin(z, addr, size);
     }
     if (rc && stats) {
-        stats->failures[z->last_failure]++;
+        stats->cause = z->last_failure;
+        stats->failures[stats->cause]++;
     }
     phys_unlock();
     return rc;
@@ -1662,7 +1659,7 @@ static uint32_t zram_materialize_only(uint64_t addr, uint64_t size)
         return 0;
     }
     if (!phys_lock(5000000)) {
-        return O2N_COMMIT_RC_LIMIT;
+        return O2N_COMMIT_RC_LOCK;
     }
     uint32_t rc = o2n_zram_materialize(addr, size);
     phys_unlock();
@@ -1670,24 +1667,29 @@ static uint32_t zram_materialize_only(uint64_t addr, uint64_t size)
 }
 
 static uint32_t gb_back_locked(uint64_t addr, uint64_t size, O2nGbAttempt *snapshot,
-                               bool allow_small_ipc)
+                               bool allow_small_ipc, bool sync_ipc)
 {
     uint64_t lo = addr & ~(O2N_GB_CHUNK - 1);
     uint64_t last = (addr + size - 1) | (O2N_GB_CHUNK - 1);
     uint64_t need = o2n_gb_out(&g_o2n_gb, lo, last == UINT64_MAX ? last - lo : last + 1 - lo);
-    uint64_t free = need ? phys_free() : 0;
+    uint64_t free = 0;
+    bool measured = !need || phys_free_sample(&free);
     if (snapshot) {
         snapshot->need = need;
         snapshot->available = free;
     }
     uint32_t rc = O2N_COMMIT_RC_LIMIT;
-    bool fits = (!snapshot && allow_small_ipc) ? o2n_gb_ipc_fits(free, need)
-                                               : o2n_gb_phys_fits(free, need);
-    if (fits) {
+    bool fits = snapshot || !allow_small_ipc ? o2n_gb_phys_fits(free, need) :
+                sync_ipc ? o2n_gb_sync_fits(free, need) : o2n_gb_ipc_fits(free, need);
+    if (!measured) {
+        rc = O2N_COMMIT_RC_RESTORE;
+    } else if (fits) {
         rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gate_gb_ops);
     }
-    if (need && (o2n_commit_rc_waits(rc) || free < need || free - need < O2N_GB_RECLAIM_BELOW)) {
+    if (o2n_gb_back_pressure(rc, need, free)) {
         o2n_mem_request(snapshot ? O2N_WAIT_GPU : O2N_WAIT_MAP);
+    } else if (snapshot && o2n_commit_rc_transient(rc)) {
+        o2n_gpu_retry_skipped();
     }
     return rc;
 }
@@ -1710,7 +1712,10 @@ static uint32_t gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snap
     }
     if (!deadline) {
         if (!phys_lock(5000000)) {
-            return O2N_COMMIT_RC_LIMIT;
+            if (snapshot) {
+                o2n_gpu_retry_skipped();
+            }
+            return O2N_COMMIT_RC_LOCK;
         }
     } else {
         uint64_t owner = tls_base(), none = 0;
@@ -1724,19 +1729,21 @@ static uint32_t gate_gb_attempt(uint64_t addr, uint64_t size, O2nGbAttempt *snap
                 if (snapshot) {
                     snapshot->need = o2n_gb_out(&g_o2n_gb, first, end - first);
                     snapshot->available = phys_free();
+                    o2n_gpu_retry_skipped();
                 }
-                return O2N_COMMIT_RC_LIMIT;
+                return O2N_COMMIT_RC_LOCK;
             }
             none = 0;
             uint64_t left = armTicksToNs(deadline - now);
             o2n_phys_wait(owner, left < 100000 ? left : 100000);
         }
     }
-    uint32_t rc = gb_back_locked(addr, size, snapshot, allow_small_ipc);
+    uint32_t rc = gb_back_locked(addr, size, snapshot, allow_small_ipc, false);
     phys_unlock();
     /* NVN retries locally without entering the CPU wait. Wake the
        supervisor for the GPU pressure posted above. */
-    if (snapshot && !o2n_gb_phys_fits(snapshot->available, snapshot->need) && o2n_commit_oom_wake()) {
+    if (snapshot && o2n_gb_back_pressure(rc, snapshot->need, snapshot->available) &&
+        o2n_commit_oom_wake()) {
         svcSignalToAddress(&g_o2n_commit.oom_want, SignalType_Signal, 0, 1);
     }
     return rc;
@@ -1777,6 +1784,7 @@ static uint32_t gb_ahead_ex(uint64_t addr, uint64_t size, uint32_t svc, bool pin
         return 0;
     }
     O2nZram *z = &g_o2n_zram;
+    bool sync_ipc = allow_small_ipc && o2n_gb_sync_span(svc, pin, addr, size);
     bool overlap = z->arena && addr < z->arena && addr + size > z->base;
     if (!overlap && !__atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED)) {
         return 0;
@@ -1786,6 +1794,8 @@ static uint32_t gb_ahead_ex(uint64_t addr, uint64_t size, uint32_t svc, bool pin
     uint64_t budget = limit * O2N_COMMIT_OOM_WAIT_NS;
     uint32_t rc = O2N_COMMIT_RC_LIMIT;
     bool busy = false;
+    uint64_t need = 0, free = 0;
+    uint32_t retries = 0;
     for (uint32_t t = 0;; t++) {
         /* One bounded acquisition covers both restore and zero backing.
            A fresh 5 ms watch per retry never sees a 250 ms stale owner. */
@@ -1796,31 +1806,53 @@ static uint32_t gb_ahead_ex(uint64_t addr, uint64_t size, uint32_t svc, bool pin
         uint64_t left = elapsed < budget ? budget - elapsed : 0;
         if (!phys_lock(left < 500000000 ? left : 500000000)) {
             busy = true;
-            rc = O2N_COMMIT_RC_LIMIT;
+            rc = O2N_COMMIT_RC_LOCK;
             break;
         }
         rc = 0;
+        O2nZramCard *card = overlap ? z->card : NULL;
+        uint32_t seq = card ? __atomic_load_n(&card->result_seq, __ATOMIC_ACQUIRE) : 0;
         if (overlap) {
-            rc = o2n_zram_materialize(addr, size);
+            bool ipc_small = allow_small_ipc && svc >= 0x21 && svc <= 0x23 &&
+                             size <= O2N_GB_IPC_SMALL_MAX;
+            rc = o2n_zram_materialize_ex(addr, size, ipc_small || sync_ipc);
             if (!rc && pin) {
                 o2n_zram_pin(z, addr, size);
             }
         }
         bool restoring = rc != 0;
         if (!restoring && __atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED)) {
-            rc = gb_back_locked(addr, size, NULL, allow_small_ipc);
+            rc = gb_back_locked(addr, size, NULL, allow_small_ipc, sync_ipc);
+        }
+        bool reading = card && rc == O2N_COMMIT_RC_CARD;
+        if (rc && sync_ipc) {
+            uint64_t lo = addr & ~(O2N_GB_CHUNK - 1);
+            uint64_t span = (addr - lo + size + O2N_GB_CHUNK - 1) & ~(O2N_GB_CHUNK - 1);
+            need = o2n_gb_out(&g_o2n_gb, lo, span);
+            free = phys_free();
         }
         phys_unlock();
-        if (!o2n_commit_rc_waits(rc) || t >= limit) {
+        if (!o2n_commit_rc_retry(rc) || t >= limit) {
             break;
         }
-        if (restoring) {
+        retries++;
+        if (reading) {
+            /* Sample before requesting the read. Publication between unlock
+               and wait then yields immediately rather than costing 5 ms. */
+            svcWaitForAddress(&card->result_seq, ArbitrationType_WaitIfEqual, (s32)seq,
+                              O2N_COMMIT_OOM_WAIT_NS);
+        } else if (restoring || o2n_commit_rc_transient(rc)) {
             svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
         } else {
             (void)map_wait();
         }
     }
     if (rc && take_log_slot(&g_gb_fail_logged, 1)) {
+        if (sync_ipc) {
+            O2N_ERR("sync IPC backing: need_KiB=%lu free_KiB=%lu retries=%u elapsed_ms=%lu",
+                    (unsigned long)(need >> 10), (unsigned long)(free >> 10), retries,
+                    (unsigned long)(armTicksToNs(armGetSystemTick() - start) / 1000000));
+        }
         O2N_ERR("game memory: backing physical memory in [0x%lx, +0x%lx) before "
                 "svc 0x%x failed: 0x%x%s",
                 (unsigned long)addr, (unsigned long)size, svc, rc, busy ? " (physical owner busy)" : "");
@@ -1846,8 +1878,12 @@ static uint32_t lazy_map_ex(uint64_t addr, uint64_t size, uint32_t svc, bool pin
        the exception entry does (o2n/commit.h). This thread holds its
        in-flight slot, so the pass leaves its arguments alone. */
     uint32_t limit = o2n_commit_tries(&g_o2n_commit, tls_base());
-    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < limit;) {
-        (void)map_wait();
+    for (uint32_t t = 0; o2n_commit_rc_retry(rc) && t < limit;) {
+        if (o2n_commit_rc_waits(rc)) {
+            (void)map_wait();
+        } else {
+            svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
+        }
         t++;
         rc = o2n_commit_try_range(&g_o2n_commit, addr, size, &chunk);
     }
@@ -2499,7 +2535,7 @@ uint32_t o2n_gate_phys_query(uint64_t addr, uint64_t *end, bool *resident)
 uint32_t o2n_gate_gb_probe(uint64_t addr, uint64_t size, bool map)
 {
     if (!phys_lock(500000000)) {
-        return O2N_COMMIT_RC_LIMIT;
+        return O2N_COMMIT_RC_LOCK;
     }
     uint32_t rc;
     if (map) {
@@ -2571,7 +2607,7 @@ static void invoke_memory_svc(uint32_t n, const uint64_t *args, uint64_t *r)
                 break;
             }
             if (!phys_lock(5000000)) {
-                r[0] = O2N_COMMIT_RC_LIMIT;
+                r[0] = O2N_COMMIT_RC_LOCK;
                 return;
             }
             o2n_svc_invoke(r, n);
@@ -2596,7 +2632,8 @@ static void limited_call(uint32_t n, const uint64_t *args, uint64_t *r)
     const uint64_t vain = __atomic_load_n(vain_at, __ATOMIC_RELAXED);
     const bool wait = !vain || armTicksToNs(t0 - vain) >= LIMIT_VAIN_NS;
     uint64_t ns = 0;
-    while (wait && ns < LIMIT_WAIT_NS && (uint32_t)r[0] == O2N_COMMIT_RC_LIMIT) {
+    while (wait && ns < LIMIT_WAIT_NS &&
+           ((uint32_t)r[0] == O2N_COMMIT_RC_LIMIT || (uint32_t)r[0] == O2N_COMMIT_RC_LOCK)) {
         svcSleepThread((s64)LIMIT_STEP_NS);
         for (int i = 0; i < 8; i++) {
             r[i] = args[i];
@@ -2605,6 +2642,9 @@ static void limited_call(uint32_t n, const uint64_t *args, uint64_t *r)
         ns = armTicksToNs(armGetSystemTick() - t0);
     }
     const bool refused = (uint32_t)r[0] == O2N_COMMIT_RC_LIMIT;
+    if ((uint32_t)r[0] && !refused) {
+        return;
+    }
     __atomic_add_fetch(refused ? &g_o2n_gate_limits.refused : &g_o2n_gate_limits.waited, 1,
                        __ATOMIC_RELAXED);
     if (refused) {
@@ -2621,13 +2661,23 @@ static void limited_call(uint32_t n, const uint64_t *args, uint64_t *r)
     }
 }
 
+static bool phys_free_sample(uint64_t *free)
+{
+    uint64_t total, used;
+    if (svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0) ||
+        svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0) ||
+        !total || used > total) {
+        return false;
+    }
+    *free = total - used;
+    return true;
+}
+
 static uint64_t phys_free(void)
 {
-    uint64_t total = raw_info(6), used = 0;
-    if (R_FAILED(svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0))) {
-        return 0;
-    }
-    return total > used ? total - used : 0;
+    uint64_t free = 0;
+    phys_free_sample(&free);
+    return free;
 }
 
 typedef struct {
@@ -2684,33 +2734,40 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
     }
 
     PhysView v = phys_view(addr, size);
-    uint64_t free = phys_free();
+    if (!v.known) {
+        return O2N_COMMIT_RC_RESTORE;
+    }
     uint64_t side = g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side : g_o2n_gate.lazy_b;
     O2nGbLazyMap plan;
     uint64_t need;
     uint32_t rc;
-    if (have_alias && v.known && !v.resident && v.out == size) {
+    if (have_alias && !v.resident && v.out == size) {
         return 0; /* Every requested page is already logically mapped. */
+    }
+    uint64_t free;
+    if (!phys_free_sample(&free)) {
+        return O2N_COMMIT_RC_RESTORE;
     }
     /* A short head or tail can be the only admission cost of a large
        request. Defer fresh pages too when paying it would eat the reserve.
        Never reinterpret compressed or already resident pages as zeros. */
-    if (have_alias && v.known && !v.resident && !v.out && end <= side &&
+    if (have_alias && !v.resident && !v.out && end <= side &&
         o2n_gb_defer_fresh(&g_o2n_gb, addr, size, free)) {
         change->sparse = true;
         change->admission_free = free;
         change->deferred = size;
         need = 0;
         rc = 0;
-    } else if (have_alias && v.known && !v.resident && end <= side &&
+    } else if (have_alias && !v.resident && end <= side &&
         o2n_gb_lazy_plan(&g_o2n_gb, addr, size,
                          size >= O2N_GB_LAZY_MIN ? UINT64_MAX : free, &plan)) {
         /* Plan large maps independently of current headroom. If only the
            edges are short, report those instead of an eager full-map need. */
         change->lazy_edges = true;
         change->admission_need = plan.head + plan.tail;
-        if (o2n_zram_trim_for_map(&g_o2n_zram, free, change->admission_need)) {
-            free = phys_free();
+        if (o2n_zram_trim_for_map(&g_o2n_zram, free, change->admission_need) &&
+            !phys_free_sample(&free)) {
+            return O2N_COMMIT_RC_RESTORE;
         }
         change->admission_free = free;
         if (!o2n_gb_phys_fits(free, change->admission_need)) {
@@ -2725,9 +2782,9 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
         uint64_t lo = o2n_gb_full_out(&g_o2n_gb, addr) ? addr & ~mask : addr;
         uint64_t hi = (end & mask) && o2n_gb_full_out(&g_o2n_gb, end - 1)
                           ? (end | mask) + 1 : end;
-        need = v.known ? hi - lo - v.resident : hi - lo;
-        if (o2n_zram_trim_for_map(&g_o2n_zram, free, need)) {
-            free = phys_free();
+        need = hi - lo - v.resident;
+        if (o2n_zram_trim_for_map(&g_o2n_zram, free, need) && !phys_free_sample(&free)) {
+            return O2N_COMMIT_RC_RESTORE;
         }
         change->admission_free = free;
         change->admission_need = need;
@@ -2735,7 +2792,7 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
             return O2N_COMMIT_RC_LIMIT;
         }
         rc = o2n_zram_materialize(lo, hi - lo);
-        change->retry_restore = o2n_commit_rc_waits(rc);
+        change->retry_restore = o2n_commit_rc_retry(rc);
         if (!rc) {
             rc = o2n_commit_svc_map(lo, hi - lo);
         }
@@ -2745,7 +2802,7 @@ static uint32_t phys_attempt(uint32_t n, const uint64_t *in, PhysChange *change)
         }
     }
     if (!rc) {
-        change->changed = v.known ? size - v.resident - v.out : 0;
+        change->changed = size - v.resident - v.out;
         if (free < need || free - need < O2N_GB_RECLAIM_BELOW ||
             !o2n_gb_phys_fits(free, change->changed)) {
             o2n_mem_request(O2N_WAIT_MAP);
@@ -2766,7 +2823,7 @@ static uint32_t phys_try(uint32_t n, const uint64_t *in, PhysChange *change, uin
     *change = (PhysChange){0};
     if (!phys_lock(5000000)) {
         change->retry_restore = true;
-        return O2N_COMMIT_RC_LIMIT;
+        return O2N_COMMIT_RC_LOCK;
     }
     uint32_t rc = phys_attempt(n, in, change);
     if (!rc && n == 0x2C) {
@@ -2864,10 +2921,10 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
         o2n_gpu_forecast(in[1]);
     }
     uint32_t rc = phys_try(n, in, &change, &now);
-    uint64_t wait_start = o2n_commit_rc_waits(rc) ? armGetSystemTick() : 0;
+    uint64_t wait_start = o2n_commit_rc_retry(rc) ? armGetSystemTick() : 0;
     const uint64_t tls = tls_base();
     bool reserve = false;
-    while (!change.undo_rc && o2n_commit_rc_waits(rc)) {
+    while (!change.undo_rc && o2n_commit_rc_retry(rc)) {
         /* Keep one deadline even if a later attempt encounters a busy
            physical owner or loses the newly freed memory to another map. */
         reserve |= n == 0x2C && rc == O2N_COMMIT_RC_LIMIT &&
@@ -2877,7 +2934,7 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
                                    armTicksToNs(armGetSystemTick() - wait_start), tries, empty)) {
             break;
         }
-        if (change.retry_restore) {
+        if (change.retry_restore || o2n_commit_rc_transient(rc)) {
             svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
         } else {
             /* Posts urgent MAP pressure and signals the supervisor after
@@ -3344,20 +3401,6 @@ void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
         __atomic_add_fetch(&w->sequence, 1, __ATOMIC_RELEASE);
     }
     dispatch(f, game_fp, in, e);
-    if (n == 0x04 && (uint32_t)f->x[0] && g_o2n_lent && in[2] &&
-        o2n_heap_inside(in[1], in[2])) {
-        /* A stack mirror cannot use even one transfer page. Report the
-           exact source, including failures before the kernel call. */
-        static uint32_t logged[2];
-        bool lent;
-        uint64_t end = in[1] + in[2];
-        unsigned overlap = o2n_lend_span(in[1], end, &lent) < end || lent;
-        if (take_log_slot(&logged[overlap], 1)) {
-            O2N_ERR("MapMemory: source 0x%lx+0x%lx, heap offset 0x%lx, menu memory overlap %u, "
-                    "result 0x%x", (unsigned long)in[1], (unsigned long)in[2],
-                    (unsigned long)(in[1] - g_o2n_commit.base), overlap, (uint32_t)f->x[0]);
-        }
-    }
     if (w) {
         __atomic_add_fetch(&w->sequence, 1, __ATOMIC_ACQ_REL);
         uint64_t elapsed = armGetSystemTick() - __atomic_load_n(&w->start, __ATOMIC_RELAXED);
@@ -3477,11 +3520,10 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
         MemoryInfo mi;
         if (start + size != target_end || start > base ||
             (want && !heap_usable(game, want, &mi))) {
-            O2N_ERR("heap: cannot give the game [0x%lx, 0x%lx): kernel heap [0x%lx, 0x%lx); "
-                    "returning OutOfMemory",
+            O2N_ERR("heap: cannot use game range [0x%lx, 0x%lx) in kernel heap [0x%lx, 0x%lx)",
                     (unsigned long)game, (unsigned long)target_end, (unsigned long)start,
                     (unsigned long)(start + size));
-            r[0] = RC_OUT_OF_MEMORY;
+            r[0] = RC_INVALID_CURRENT_MEMORY;
             r[1] = 0;
             break;
         }
@@ -3499,7 +3541,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in, Infl
                 break;
             }
             if (!phys_lock(500000000)) {
-                r[0] = O2N_COMMIT_RC_LIMIT;
+                r[0] = O2N_COMMIT_RC_LOCK;
                 break;
             }
         }

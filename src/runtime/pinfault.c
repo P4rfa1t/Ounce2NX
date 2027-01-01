@@ -14,8 +14,7 @@ uint32_t o2n_lzram_resume(uint64_t idx)
 {
     O2nCommit *c = &g_o2n_commit;
     if (idx >= (__atomic_load_n(&c->limit, __ATOMIC_ACQUIRE) >> c->shift)) {
-        return O2N_COMMIT_RC_LIMIT;
+        return O2N_COMMIT_RC_RESTORE;
     }
-    uint32_t rc = o2n_lzram_fault(idx);
-    return rc == 1 ? O2N_COMMIT_RC_LIMIT : rc;
+    return o2n_lzram_fault(idx);
 }

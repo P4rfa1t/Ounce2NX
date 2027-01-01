@@ -1,5 +1,5 @@
 /* gcc -std=c11 -Wall -Wextra -Werror -Iinclude tests/test_zram_pool.c \
-   src/common/{zram_pool,giveback,codec,util,heap_card,ztail}.c -llz4 -o /tmp/test_zram */
+   src/common/{zram_pool,giveback,codec,util,heap_card,ztail,commit}.c -llz4 -o /tmp/test_zram */
 #include "o2n/zram_pool.h"
 #include <assert.h>
 #include <stdio.h>
@@ -277,12 +277,21 @@ static void ranges(void)
 }
 
 static uint32_t injected, waits;
-static bool owner;
+static bool owner, pressure;
 
-static uint32_t pool_back(uint64_t a, bool fault)
+static uint32_t pool_back(uint64_t a, O2nPoolStats *stats)
 {
-    assert(owner && !fault);
-    return a == BASE + C && injected ? injected : back(a, fault);
+    assert(owner);
+    if (pressure) {
+        stats->free_bytes = available;
+        if (!o2n_zram_pool_fits(stats)) {
+            stats->cause = O2N_POOL_RESERVE;
+            stats->failures[stats->cause]++;
+            return O2N_COMMIT_RC_LIMIT;
+        }
+        available -= C;
+    }
+    return a == BASE + C && injected ? injected : back(a, false);
 }
 
 uint32_t o2n_zram_before_stats(uint64_t a, uint64_t n, O2nPoolStats *stats, bool pool)
@@ -290,7 +299,7 @@ uint32_t o2n_zram_before_stats(uint64_t a, uint64_t n, O2nPoolStats *stats, bool
     assert(stats && pool);
     assert(!owner);
     owner = true;
-    uint32_t rc = o2n_zram_back(&z, &g, a, n, pool_back);
+    uint32_t rc = o2n_zram_back_pool(&z, &g, a, n, pool_back, stats);
     if (!rc) {
         o2n_zram_pin_pool(&z, a, n);
     }
@@ -298,12 +307,13 @@ uint32_t o2n_zram_before_stats(uint64_t a, uint64_t n, O2nPoolStats *stats, bool
     return rc;
 }
 
-static void pool_wait(uint32_t rc)
+static void pool_wait(uint32_t rc, uint64_t shortfall)
 {
+    assert(!shortfall);
     assert(!owner && rc == injected && g.out == C && z.chunks == 1);
     uint32_t want = 0;
     o2n_zram_pool_request(rc, &want);
-    assert(want == 1);
+    assert(want == (uint32_t)o2n_commit_rc_waits(rc));
     waits++;
     if (injected == O2N_COMMIT_RC_LIMIT && waits > O2N_COMMIT_OOM_TRIES) {
         injected = 0;
@@ -329,6 +339,13 @@ static void pool_retry(void)
     injected = UINT32_MAX;
     assert(o2n_zram_prepare_pool(BASE, 2 * C, limit, pool_wait, &retries, &stats) == injected);
     assert(!waits && !retries && restores == before + 1);
+    injected = O2N_COMMIT_RC_CARD;
+    assert(o2n_zram_prepare_pool(BASE, 2 * C, 3, pool_wait, &retries, &stats) == injected);
+    assert(waits == 3 && retries == 3);
+    injected = O2N_COMMIT_RC_LOCK;
+    assert(o2n_zram_prepare_pool(BASE, 2 * C, 3, pool_wait, &retries, &stats) == injected);
+    assert(waits == 6 && retries == 3);
+    waits = 0;
     injected = O2N_COMMIT_RC_NOMEM;
     assert(o2n_zram_prepare_pool(BASE, 2 * C, limit, pool_wait, &retries, &stats) == injected);
     assert(waits == limit && retries == waits);
@@ -343,6 +360,74 @@ static void pool_retry(void)
     assert(!o2n_zram_eligible(&z, BASE + C, now + 1000));
     discard(BASE, 2 * C);
     empty();
+}
+
+static void pending_wait(uint32_t rc, uint64_t shortfall)
+{
+    assert(!owner && rc == O2N_COMMIT_RC_LIMIT);
+    assert(shortfall == O2N_GB_FAULT_RESERVE + z.chunks * C - available);
+    ++waits;
+}
+
+static void reserve_wait(uint32_t rc, uint64_t shortfall)
+{
+    pending_wait(rc, shortfall);
+    ++g_o2n_commit.oom_empty;
+}
+
+static void pool_reserve(void)
+{
+    const uint64_t mib = 1ull << 20, span = 181 * C;
+    O2nPoolStats stats = {0};
+    uint32_t retries;
+    pressure = true;
+    waits = 0;
+    pattern(17, 0);
+    /* An unaligned 11.3 MiB pool with just 2 MiB compressed, including
+       both edge chunks. A compressed neighbour is outside the range. */
+    for (unsigned i = 0; i < 31; ++i) {
+        save(i);
+    }
+    save(180);
+    save(181);
+    available = 7 * mib;
+    assert(o2n_zram_prepare_pool(BASE + 1, span - 2, 0, reserve_wait, &retries, &stats) ==
+           O2N_COMMIT_RC_LIMIT);
+    assert(!waits && stats.need_bytes == 2 * mib && stats.free_bytes == available);
+    assert(!stats.emergency && stats.failures[O2N_POOL_RESERVE] == 1);
+    assert(o2n_zram_prepare_pool(BASE, span + 1, 1000, reserve_wait, &retries, &stats) ==
+           O2N_COMMIT_RC_LIMIT);
+    assert(retries == 10 && waits == retries && stats.need_bytes == 2 * mib + C);
+    assert(!o2n_zram_pinned(&z, BASE) && z.chunks == 33);
+    fault_in(BASE + span);
+    available = 6 * mib - 1;
+    assert(o2n_zram_prepare_pool(BASE, span, 1000, reserve_wait, &retries, &stats) ==
+           O2N_COMMIT_RC_LIMIT);
+    assert(retries == 10 && z.chunks == 32 && stats.need_bytes == 2 * mib);
+    available = 7 * mib;
+    assert(!o2n_zram_prepare_pool(BASE + 1, span - 2, 1000, reserve_wait, &retries, &stats));
+    assert(retries == 1 && available == 5 * mib && !stats.need_bytes && !z.chunks);
+    assert(o2n_zram_pinned(&z, BASE) && o2n_zram_pinned(&z, BASE + 180 * C));
+    discard(BASE, span + C);
+    empty();
+    save(0);
+    save(1);
+    available = O2N_GB_FAULT_RESERVE + C;
+    assert(o2n_zram_prepare_pool(BASE, 2 * C, 0, reserve_wait, &retries, &stats) ==
+           O2N_COMMIT_RC_LIMIT);
+    assert(!stats.emergency && stats.need_bytes == C && available == O2N_GB_FAULT_RESERVE);
+    /* No completed pass. Retry at half the budget, then stop if stuck. */
+    available = 4 * mib + C - 1;
+    assert(o2n_zram_prepare_pool(BASE, 2 * C, 1000, pending_wait, &retries, NULL) ==
+           O2N_COMMIT_RC_LIMIT);
+    assert(retries == 500 && z.chunks == 1);
+    available = 4 * mib + C;
+    assert(!o2n_zram_prepare_pool(BASE, 2 * C, 10, pending_wait, &retries, NULL));
+    assert(retries == 5 && available == 4 * mib);
+    discard(BASE, 2 * C);
+    empty();
+    pressure = false;
+    available = 0;
 }
 
 static bool timeout(uint64_t end)
@@ -361,6 +446,7 @@ static void compact_test(void)
     O2nZramStats s = o2n_zram_stats(&z);
     assert(s.used_slots == count && s.sparse25 == 1 && s.sparse50 == 1);
     assert(z.spares == 2 && mapped == 4);
+    assert(pages[0].slab == 0 && z.mapped[0] && z.slabs == mapped * O2N_ZRAM_SLAB);
     assert(s.holes == z.spares * O2N_ZRAM_SLAB + (O2N_ZRAM_UNITS - 8) * O2N_ZRAM_UNIT);
     assert(s.align_waste == count * O2N_ZRAM_UNIT - z.payload);
     assert(!o2n_zram_compact(&z, 1, timeout, 0)); /* first slab full */
@@ -503,10 +589,73 @@ static void age_test(void)
     assert(!o2n_zram_mature(&z, BASE, now + 30, false));
     assert(o2n_zram_mature(&z, BASE, now + 30, true));
     assert(!o2n_zram_mature_mode(&z, BASE, now + 89, false, true));
-    assert(!o2n_zram_mature(&z, BASE, now + 89, false));
-    assert(o2n_zram_mature(&z, BASE, now + 90, false));
+    assert(!o2n_zram_mature(&z, BASE, now + 119, false));
+    assert(o2n_zram_mature(&z, BASE, now + 120, false));
+    /* Same mapping, now past the first hold. A second 30 s return
+       extends the hold to 105 s. Further returns cap it at 120 s. */
+    uint64_t reject5 = z.hot_rejects_5s, reject30 = z.hot_rejects_30s;
+    now += 120;
+    for (unsigned i = 0; i < 3; ++i) {
+        save(0);
+        now += i == 1 ? 5 : 30;
+        fault_in(BASE);
+        assert(pages[0].fast_streak == (i ? 3 : 2));
+        unsigned cooldown = 60u << i;
+        unsigned hold = i ? 120u : 105u;
+        assert(!o2n_zram_eligible(&z, BASE, now + cooldown - 1));
+        assert(o2n_zram_eligible(&z, BASE, now + cooldown));
+        now += cooldown + hold;
+        assert(!o2n_zram_mature_mode(&z, BASE, now - 1, false, true));
+        assert(o2n_zram_mature(&z, BASE, now - 1, true));
+        assert(o2n_zram_mature(&z, BASE, now, false));
+    }
+    assert(z.hot_rejects_5s == reject5 + 1 && z.hot_rejects_30s == reject30 + 2);
+    assert(!o2n_pack_skip_age(3, 128ull << 20, false, true));
+    assert(o2n_pack_skip_age(0, 128ull << 20, false, true));
+    assert(!o2n_pack_skip_age(3, 127ull << 20, false, false));
+    assert(o2n_pack_skip_age(3, 512ull << 20, true, false));
+    save(0);
+    now += 31;
+    fault_in(BASE);
+    assert(!pages[0].fast_streak);
+    now += 480;
+    save(0);
+    now++;
+    fault_in(BASE);
+    assert(pages[0].fast_streak == 1);
     discard(BASE, C);
+    assert(!pages[0].fast_streak);
     z.hot_backoff = false;
+    z.seconds = NULL;
+    empty();
+}
+
+static void hot_release_test(void)
+{
+    uint64_t fast = z.hot_rejects_5s, warm = z.hot_rejects_30s;
+    z.seconds = seconds;
+    now = 65530;
+    pattern(23, 0);
+    for (unsigned i = 0; i < 6; i++) {
+        save(0);
+        now += i & 1 ? 30 : 5;
+        fault_in(BASE);
+        /* Includes clock wrap and both the 240 s and 480 s cooldowns. */
+        assert(!o2n_zram_hot_ready(&z, BASE, now + 1, true));
+        assert(!o2n_zram_eligible(&z, BASE, now + 1));
+        now += 2;
+        assert(!o2n_zram_hot_ready(&z, BASE, now, false));
+        assert(o2n_zram_hot_ready(&z, BASE, now, true));
+        assert(o2n_zram_eligible(&z, BASE, now));
+        /* A bypassed sample may be deferred. Its normal hold must survive. */
+        assert(!o2n_zram_hot_ready(&z, BASE, now, false));
+    }
+    assert(z.hot_rejects_5s == fast + 6 && z.hot_rejects_30s == warm + 6);
+    assert(o2n_pack_refault_hold(1, 5, 1, 0) == 90);
+    assert(o2n_pack_refault_hold(1, 6, 1, 0) == 60);
+    assert(o2n_pack_refault_hold(2, 5, 2, 0) == 120);
+    assert(o2n_pack_refault_hold(2, 30, 2, 0) == 105);
+    discard(BASE, C);
     z.seconds = NULL;
     empty();
 }
@@ -828,6 +977,16 @@ static void prime_test(void)
     assert(z.spares == 7 && z.chunks == 1 && available == (66ull << 20) - O2N_ZRAM_SLAB);
     assert(o2n_zram_prime_mode(&z, available, true));
     assert(z.spares == 8 && !o2n_zram_prime_mode(&z, available, true));
+    available = O2N_GB_FAULT_RESERVE + C - O2N_ZRAM_SLAB - 1;
+    slab_unmap_fail = true;
+    assert(!o2n_zram_trim_pool(&z, available, C) && z.spares == 8);
+    slab_unmap_fail = false;
+    assert(o2n_zram_trim_pool(&z, available, C) == 2 * O2N_ZRAM_SLAB);
+    assert(!o2n_zram_trim_pool(&z, available, C) && z.spares == 6);
+    available = 7ull << 20;
+    assert(o2n_zram_trim_pool(&z, available, C) == 4 * O2N_ZRAM_SLAB);
+    assert(z.spares == O2N_ZRAM_SPARES && mapped == 3 && z.chunks == 1);
+    assert(!o2n_zram_trim_pool(&z, available, C));
     fault_in(BASE);
     discard(BASE, C);
     empty();
@@ -950,54 +1109,6 @@ static void cold_gpu_run(void)
     empty();
 }
 
-static void applet_test(void)
-{
-    static _Alignas(4096) unsigned char applet[O2N_ZRAM_SLAB];
-    memset(storage, 0xA5, O2N_ZRAM_SLAB);
-    o2n_zram_applet_setup(&z, (uintptr_t)applet, sizeof(applet));
-    assert(o2n_zram_applet_bytes(&z) == O2N_ZRAM_SLAB);
-    assert(!o2n_zram_prime(&z, 256ull << 20));
-    slab_fail = true;
-    pattern(112, 32000);
-    for (unsigned i = 0; i < 7; i++) {
-        save(i);
-        assert(!pages[i].slab && !mapped && !z.slabs && !z.spares);
-    }
-    slab_fail = false;
-    save(7);
-    assert(pages[7].slab == 1 && mapped == 1 && z.slabs == O2N_ZRAM_SLAB);
-    assert(!o2n_zram_trim_for_map(&z, 0, C));
-    fault_in(BASE);
-    assert(!memcmp(heap[0], expected, C));
-    discard(BASE, C);
-    save(8);
-    assert(!pages[8].slab && mapped == 1);
-    for (unsigned i = 1; i <= 8; i++) {
-        fault_in(BASE + i * C);
-        assert(!memcmp(heap[i], expected, C));
-        discard(BASE + i * C, C);
-    }
-    empty();
-    /* Fill the transfer and three physical slabs. Leave two physical spares
-       and one victim that fits in the newly freed transfer slot. */
-    for (unsigned i = 0; i < 22; i++) {
-        save(i);
-    }
-    discard(BASE + 8 * C, 14 * C);
-    discard(BASE, C);
-    assert(z.spares == 2 && mapped == 3);
-    assert(o2n_zram_compact(&z, 1, timeout, 0) == O2N_ZRAM_SLAB);
-    assert(!pages[7].slab && mapped == 2);
-    fault_in(BASE + 7 * C);
-    assert(!memcmp(heap[7], expected, C));
-    discard(BASE + C, 7 * C);
-    empty();
-    for (unsigned i = 0; i < O2N_ZRAM_SLAB; i++) {
-        assert(storage[i] == 0xA5);
-    }
-    o2n_zram_applet_setup(&z, 0, 0);
-}
-
 int main(void)
 {
     /* CPU-side pool compression is ordinary heap compression. A tagged
@@ -1023,9 +1134,9 @@ int main(void)
     restore_checks();
     ranges();
     pool_retry();
+    pool_reserve();
     reject_test();
     compact_test();
-    applet_test();
     pressure_test();
     O2nHeat heat = {0};
     for (unsigned i = 0; i < 64; i++) {
@@ -1057,6 +1168,7 @@ int main(void)
     assert(o2n_heat_class(false, false, true, 3, 4, false) == O2N_HEAT_COLD);
     assert(o2n_heat_class(false, false, true, 0, 15, false) == O2N_HEAT_FROZEN);
     age_test();
+    hot_release_test();
     now = 65520;
     for (unsigned j = 0; j < 5; j++) {
         save(0);

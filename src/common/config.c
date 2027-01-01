@@ -101,6 +101,7 @@ void o2n_config_defaults(O2nConfig *cfg)
     cfg->render_w = O2N_OUTPUT_WIDTH;
     cfg->render_h = O2N_OUTPUT_HEIGHT;
     cfg->dynamic = true;
+    cfg->cfg->raw_spill_adaptive = true;
     cfg->floor_w = 640;
     cfg->floor_h = 360;
     cfg->fps_limit = 30;
@@ -265,25 +266,6 @@ static bool parse_u64(const char *v, uint64_t *out)
         return false;
     }
     *out = x;
-    return true;
-}
-
-static bool add_menu_memory(O2nGameInfo *gi, const char *v)
-{
-    char *end;
-    uint64_t at = strtoull(v, &end, 0), size;
-    if (*v == '-' || end == v || (*end != ' ' && *end != '\t') ||
-        !parse_u64(end + strspn(end, " \t"), &size) || !size || ((at | size) & 4095) ||
-        size > UINT64_MAX - at || gi->menu_memory_n >= O2N_LEND_MAX) {
-        return false;
-    }
-    for (uint32_t i = 0; i < gi->menu_memory_n; i++) {
-        const O2nLendPlace *r = &gi->menu_memory[i];
-        if (at < r->at + r->size && r->at < at + size) {
-            return false;
-        }
-    }
-    gi->menu_memory[gi->menu_memory_n++] = (O2nLendPlace){at, size};
     return true;
 }
 
@@ -583,6 +565,47 @@ static bool parse_small(const char **s, uint32_t lo, uint32_t hi, uint32_t *out)
     }
     *out = v;
     *s = p;
+    return true;
+}
+
+static bool o2n_parse_mem_calm(O2nGameInfo *gi, bool page, const char *val)
+{
+    bool *seen = page ? &gi->page_cache_set : &gi->collect_calm_set;
+    if (*seen) {
+        return false;
+    }
+    *seen = true;
+    if (!strcmp(val, "off")) {
+        return true;
+    }
+    if (strncmp(val, "on ", 3) || strlen(val) >= O2N_PATCH_NOTE_MAX) {
+        return false;
+    }
+    O2nPatch a, b;
+    uint32_t mib = 256;
+    if (page) {
+        if (!o2n_patch_parse(val + 3, &a) || a.branch || !a.new_word || (a.new_word & 3)) {
+            return false;
+        }
+        b = (O2nPatch){.module = "main", .offset = a.new_word};
+    } else if (!o2n_patch_parse_entry(val + 3, &a) || !o2n_patch_parse_entry(a.note, &b) ||
+               strcmp(b.module, "main") || !b.old_word) {
+        return false;
+    }
+    const char *s = page ? a.note : b.note;
+    if (strcmp(a.module, "main") || !a.old_word || a.offset == b.offset ||
+        ((page || *s) && (!parse_small(&s, 1, 999, &mib) || *s))) {
+        return false;
+    }
+    if (page) {
+        gi->page_cache = a;
+        gi->page_flush = b;
+        gi->page_min_mib = mib;
+    } else {
+        gi->gc_enter = a;
+        gi->gc_try = b;
+        gi->gc_min_mib = mib;
+    }
     return true;
 }
 
@@ -974,9 +997,32 @@ static bool config_recover(ConfigPair *p)
 
 typedef struct {
     bool from_fork_writer;
+    bool raw_spill_adaptive;
     bool diagnostics, draw_timing, video_capture;
     bool selftest_cache, docked_as_handheld, diag_hold_frame, diag_ui_dst_alpha_bypass;
 } ConfigKeys;
+
+static const char *const raw_rates[] = {"auto", "1", "2", "4", "8"};
+
+static bool parse_raw_rate(const char *val, uint8_t *rate)
+{
+    int i = lookup(val, raw_rates, O2N_ARRAY_SIZE(raw_rates));
+    if (i < 0) {
+        return false;
+    }
+    *rate = i ? 1u << (i - 1) : 0;
+    return true;
+}
+
+static const char *raw_rate_text(uint8_t rate)
+{
+    for (unsigned i = 1; i < O2N_ARRAY_SIZE(raw_rates); ++i) {
+        if (rate == 1u << (i - 1)) {
+            return raw_rates[i];
+        }
+    }
+    return raw_rates[0];
+}
 
 static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
 {
@@ -1027,6 +1073,17 @@ static bool config_read(O2nConfig *cfg, const char *path, ConfigKeys *keys)
         } else if (strcmp(key, "dynamic") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->dynamic = i == 1;
             cfg->dynamic_set = true;
+        } else if (!strcmp(key, "raw_spill_adaptive") && (i = lookup(val, k_onoff, 2)) >= 0) {
+            keys->raw_spill_adaptive = true;
+            cfg->raw_rate_conflict = cfg->raw_spill_rate_set;
+            cfg->raw_spill_adaptive = i == 1;
+        } else if (!strcmp(key, "raw_spill_rate")) {
+            if (parse_raw_rate(val, &cfg->raw_spill_rate)) {
+                cfg->raw_spill_rate_set = true;
+                cfg->raw_rate_conflict = keys->raw_spill_adaptive;
+            } else {
+                cfg->raw_rate_invalid = true;
+            }
         } else if (strcmp(key, "texture_size") == 0 && parse_texture_size(val, &u32)) {
             cfg->texture_size = u32;
             cfg->texture_size_set = true;
@@ -1275,6 +1332,15 @@ static bool config_load_pair(O2nConfig *cfg, const ConfigPair *p)
         memcpy(cfg->upscaling, ext.upscaling, sizeof(cfg->upscaling));
         cfg->upscaling_set = true;
     }
+    cfg->ext_raw_rate_invalid = ext.raw_rate_invalid;
+    cfg->ext_raw_rate_conflict = ext.raw_rate_conflict;
+    if (!cfg->raw_spill_rate_set && ext.raw_spill_rate_set) {
+        cfg->raw_spill_rate = ext.raw_spill_rate;
+        cfg->raw_spill_rate_set = true;
+    }
+    if (!main_keys.raw_spill_adaptive && ext_keys.raw_spill_adaptive) {
+        cfg->raw_spill_adaptive = ext.raw_spill_adaptive;
+    }
     if (!main_keys.selftest_cache && ext_keys.selftest_cache) {
         cfg->selftest_cache = ext.selftest_cache;
     }
@@ -1293,6 +1359,11 @@ static bool config_load_pair(O2nConfig *cfg, const ConfigPair *p)
 static bool write_fork_scalars(FILE *f, const O2nConfig *cfg)
 {
     bool ok = true;
+    if (cfg->raw_spill_rate_set) {
+        ok &= fprintf(f, "raw_spill_rate = %s\n", raw_rate_text(cfg->raw_spill_rate)) >= 0;
+    } else {
+        ok &= fprintf(f, "raw_spill_adaptive = %s\n", k_onoff[cfg->raw_spill_adaptive]) >= 0;
+    }
     ok &= fprintf(f, "selftest_cache = %s\n", k_onoff[cfg->selftest_cache]) >= 0;
     ok &= fprintf(f, "docked_as_handheld = %s\n", k_onoff[cfg->docked_as_handheld]) >= 0;
     ok &= fprintf(f, "diag_hold_frame = %u\n", (unsigned)cfg->diag_hold_frame) >= 0;
@@ -1589,6 +1660,8 @@ static void config_lines(const O2nConfig *cfg, Lines *l)
         put(l, true, "fps_limit", "off");
     }
     put(l, true, "vibration", "%s", k_vibration[cfg->vibration < O2N_ARRAY_SIZE(k_vibration) ? cfg->vibration : 0]);
+    put(l, cfg->raw_spill_rate_set, "raw_spill_rate", "%s", raw_rate_text(cfg->raw_spill_rate));
+    put(l, !cfg->raw_spill_rate_set, "raw_spill_adaptive", "%s", k_onoff[cfg->raw_spill_adaptive]);
     put(l, true, "selftest_cache", "%s", k_onoff[cfg->selftest_cache]);
     put(l, true, "docked_as_handheld", "%s", k_onoff[cfg->docked_as_handheld]);
     put(l, true, "diag_hold_frame", "%u", (unsigned)cfg->diag_hold_frame);
@@ -1980,6 +2053,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         return false;
     }
     memset(gi, 0, sizeof(*gi));
+    gi->gi->raw_spill_adaptive = true;
     gi->memory_pack_card_piece_kib = O2N_CARDQ_PIECE_KIB;
     gi->log_write_ms = O2N_LOG_WRITE_MS;
     gi->log_sync_ms = O2N_LOG_SYNC_MS;
@@ -2175,9 +2249,16 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->resilience_bad_line) {
                 gi->resilience_bad_line = lineno;
             }
+        } else if (!strcmp(key, "raw_spill_rate")) {
+            if (parse_raw_rate(val, &gi->raw_spill_rate)) {
+                gi->raw_spill_rate_set = true;
+            } else if (!gi->raw_rate_bad_line) {
+                gi->raw_rate_bad_line = lineno;
+            }
         } else if (!strcmp(key, "gpu_compression") || !strcmp(key, "gpu_zcull_keep") ||
                    !strcmp(key, "memory_pack_early") || !strcmp(key, "gpu_cold") ||
                    !strcmp(key, "gpu_cold_pools") || !strcmp(key, "gpu_late_textures") ||
+                   !strcmp(key, "raw_spill_adaptive") ||
                    !strcmp(key, "shader_code_giveback")) {
             int on = lookup(val, k_onoff, 2);
             if (on < 0) {
@@ -2188,6 +2269,9 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->gpu_compression = on == 1;
             } else if (!strcmp(key, "gpu_zcull_keep")) {
                 gi->gpu_zcull_keep = on == 1;
+            } else if (!strcmp(key, "raw_spill_adaptive")) {
+                gi->raw_spill_adaptive_set = true;
+                gi->raw_spill_adaptive = on == 1;
             } else if (!strcmp(key, "gpu_cold")) {
                 gi->gpu_cold = on == 1;
             } else if (!strcmp(key, "gpu_cold_pools")) {
@@ -2317,10 +2401,6 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 }
             } else if (!gi->memory_budget_bad_line) {
                 gi->memory_budget_bad_line = lineno;
-            }
-        } else if (strcmp(key, "menu_memory") == 0) {
-            if (!add_menu_memory(gi, val) && !gi->mem_bad_line) {
-                gi->mem_bad_line = lineno;
             }
         } else if (strcmp(key, "dyn_ctl") == 0) {
             if (parse_u64(val, &u) && !(u & 7) && u <= UINT32_MAX) {
@@ -2467,12 +2547,6 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         } else if (strcmp(key, "shader_prefetch_mib") == 0) {
             if (parse_u64(val, &u) && u <= 64) {
                 gi->shader_prefetch_mib = (uint32_t)u;
-            } else if (!gi->mem_bad_line) {
-                gi->mem_bad_line = lineno;
-            }
-        } else if (strcmp(key, "zram_applet_mib") == 0) {
-            if (parse_u64(val, &u) && u <= O2N_LEND_ZRAM_MAX_MIB) {
-                gi->zram_applet_mib = (uint32_t)u;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
@@ -3253,6 +3327,10 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->spin_sleep_bad_line) {
                 gi->spin_sleep_bad_line = lineno;
             }
+        } else if (!strcmp(key, "page_cache") || !strcmp(key, "collect_calm")) {
+            if (!o2n_parse_mem_calm(gi, !strcmp(key, "page_cache"), val) && !gi->mem_calm_bad_line) {
+                gi->mem_calm_bad_line = lineno;
+            }
         } else if (!strcmp(key, "fast_unlock") || !strcmp(key, "fast_unpack") ||
                    !strcmp(key, "fast_unpack_format")) {
             bool format = !strcmp(key, "fast_unpack_format");
@@ -3603,8 +3681,10 @@ int o2n_patch_plan(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoice *
     }
     n += (uint32_t)ns;
     *scene_words = (uint32_t)ns;
-    const O2nPatch *hooks[] = {&gi->fast_unlock, &gi->fast_unpack, &gi->fast_unpack_format};
-    const char *names[] = {"fast_unlock", "fast_unpack", "fast_unpack_format"};
+    const O2nPatch *hooks[] = {&gi->fast_unlock, &gi->fast_unpack, &gi->fast_unpack_format,
+                               &gi->page_cache, &gi->page_flush, &gi->gc_enter, &gi->gc_try};
+    const char *names[] = {"fast_unlock", "fast_unpack", "fast_unpack_format",
+                           "page_cache", "page_flush", "gc_enter", "gc_try"};
     for (uint32_t i = 0; i < n; i++) {
         const O2nPatch *p = &out[i];
         for (size_t h = 0; h < O2N_ARRAY_SIZE(hooks); h++) {

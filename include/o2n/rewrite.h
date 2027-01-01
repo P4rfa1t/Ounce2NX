@@ -24,7 +24,7 @@
  *
  * In-place rewrites keep the instruction size. Stubs live in a patch area
  * within B range (+-128 MiB) of every site: the site becomes `b stub`, and
- * the stub ends with `b site+4`. Stubs preserve every register and the
+ * the stub ends with `b site+4`. Stubs preserve every live register and the
  * condition flags except the instruction's architectural outputs.
  *
  * Any other ARMv8.1+ encoding the rewriter recognises but cannot translate is
@@ -58,6 +58,10 @@ typedef struct {
                             the tries that fail the same way; 0: they do not */
     uint64_t spin_count; /* for o2n_rewrite_emit: where o2n_rewrite_spin_count
                             put the counter. o2n_rewrite_apply makes its own */
+    /* Late text changes invalidate proofs across those word indices. */
+    const uint32_t *boundaries;
+    size_t boundary_count;
+    bool disable_liveness;
 } O2nRewriteOptions;
 
 typedef struct {
@@ -67,6 +71,7 @@ typedef struct {
     uint32_t first_unsupported_off; /* byte offset into text */
     uint32_t first_unsupported_insn;
     uint64_t patch_words; /* pass 1: upper bound; pass 2: used */
+    uint32_t save_free_stubs, total_stubs; /* emission only */
     uint8_t svc_seen[0x100 / 8];
 } O2nRewriteStats;
 
@@ -98,6 +103,9 @@ static inline O2nRewriteTarget *o2n_rewrite_area(O2nRewriteTarget *t, uint64_t s
     }
     return t;
 }
+
+/* First access is a full write (W or X), within a straight-line suffix. */
+uint32_t o2n_rewrite_dead_regs(const uint32_t *next, size_t words);
 
 /* Classifies one instruction: an O2nSiteKind, O2N_SITE_NONE or
  * O2N_SITE_UNSUPPORTED. */

@@ -45011,7 +45011,7 @@ void o2n_nvn_pool_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), voi
     o2n_nvn_kept_spans(fn, ctx); /* gpu_block_reuse: still mapped for the GPU */
 }
 
-/* --- pool memory for RAM compression (o2n_nvn_gpu_spans) ---------------
+/* --- pool memory for RAM compression (o2n_nvn_gpu_pinned) --------------
    The GPU reads a pool's memory only through its memory blocks. With
    fine-grained protection only the parts the GPU may read (gpu_pool_parts)
    are kept out of RAM compression; otherwise all pool memory is. GPU blocks
@@ -45118,35 +45118,51 @@ static bool gpu_pool_parts(const NvnPoolHost *h, uint64_t lo, uint64_t hi,
 }
 
 typedef struct {
-    void (*fn)(void *ctx, uint64_t addr, uint64_t size);
-    void *ctx;
-} GpuSpanFwd;
+    O2nNvnPinned *pinned;
+    uint32_t flags;
+} GpuPinnedPart;
 
-static bool gpu_span_fwd(void *ctx, uint64_t addr, uint64_t size)
+static void gpu_span_other(void *ctx, uint64_t addr, uint64_t size)
 {
-    const GpuSpanFwd *f = ctx;
-    f->fn(f->ctx, addr, size);
+    (void)addr;
+    o2n_nvn_pinned_add(ctx, 0, size);
+}
+
+static bool gpu_span_pinned(void *ctx, uint64_t addr, uint64_t size)
+{
+    (void)addr;
+    const GpuPinnedPart *f = ctx;
+    o2n_nvn_pinned_add(f->pinned, f->flags, size);
     return false;
 }
 
-void o2n_nvn_gpu_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx)
+void o2n_nvn_gpu_pinned(O2nNvnPinned *pinned)
 {
     if (!g_gpu_pools_on) {
-        o2n_nvn_pool_spans(fn, ctx);
-        return;
+        share_spans(gpu_span_other, pinned);
     }
     uint64_t plo, phi;
-    if (gpu_pend_get(&plo, &phi)) {
-        fn(ctx, plo, phi - plo);
+    if (g_gpu_pools_on && gpu_pend_get(&plo, &phi)) {
+        o2n_nvn_pinned_add(pinned, 0, phi - plo);
     }
-    GpuSpanFwd f = {fn, ctx};
     for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
         const NvnPoolHost *h = &g_nvn.pools[s - 1];
-        if (h->used && h->cpu && h->size) {
-            (void)gpu_pool_parts(h, 0, UINT64_MAX, gpu_span_fwd, &f);
+        if (!__atomic_load_n(&h->used, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        uintptr_t addr = (uintptr_t)__atomic_load_n(&h->cpu, __ATOMIC_RELAXED);
+        uint64_t size = __atomic_load_n(&h->size, __ATOMIC_RELAXED);
+        if (addr && size && size <= UINT64_MAX - addr) {
+            uint32_t flags = __atomic_load_n(&h->flags, __ATOMIC_RELAXED);
+            if (g_gpu_pools_on) {
+                GpuPinnedPart f = {pinned, flags};
+                (void)gpu_pool_parts(h, 0, UINT64_MAX, gpu_span_pinned, &f);
+            } else {
+                o2n_nvn_pinned_add(pinned, flags, size);
+            }
         }
     }
-    o2n_nvn_kept_spans(fn, ctx);
+    o2n_nvn_kept_spans(gpu_span_other, pinned);
 }
 
 static bool gpu_hit(void *ctx, uint64_t addr, uint64_t size)

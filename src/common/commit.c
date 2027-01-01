@@ -214,7 +214,7 @@ static uint32_t range_chunk(O2nCommit *c, uint64_t idx)
 {
     uint64_t chunk = c->base + (idx << c->shift);
     if (o2n_commit_cutting(c, idx)) {
-        return O2N_COMMIT_RC_LIMIT;
+        return O2N_COMMIT_RC_LOCK;
     }
     if (bit_set(c, idx)) {
         if (o2n_commit_zrec(c, idx)) {
@@ -235,7 +235,7 @@ static uint32_t range_chunk(O2nCommit *c, uint64_t idx)
         __atomic_add_fetch(&c->filling, 1, __ATOMIC_SEQ_CST);
         if (o2n_commit_cutting(c, idx)) {
             __atomic_sub_fetch(&c->filling, 1, __ATOMIC_RELEASE);
-            return O2N_COMMIT_RC_LIMIT;
+            return O2N_COMMIT_RC_LOCK;
         }
         __atomic_fetch_and(&c->holes[idx / 64], ~bit, __ATOMIC_ACQ_REL);
         uint32_t rc = c->map(chunk, 1ULL << c->shift);
@@ -356,6 +356,33 @@ uint64_t o2n_commit_unmapped(const O2nCommit *c, uint64_t addr, uint64_t size)
     return n << c->shift;
 }
 
+/* A concurrent pre-map may have succeeded against the old backing. If the
+   repair fails, the next range must go through map again, not the resident
+   fast path. Prefer a hole: a concurrent fill can only make it conservative. */
+static void repair_remark(O2nCommit *c, uint64_t idx)
+{
+    if (!bit_set(c, idx) || !c->map(c->base + (idx << c->shift), 1ULL << c->shift)) {
+        return;
+    }
+    if (c->holes) {
+        mark_hole(c, idx);
+    } else {
+        uint64_t bit = 1ULL << (idx % 64);
+        if (__atomic_fetch_and(&c->bitmap[idx / 64], ~bit, __ATOMIC_ACQ_REL) & bit) {
+            __atomic_fetch_sub(&c->chunks, 1, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+static void restore_mark(O2nCommit *c, uint64_t idx)
+{
+    uint64_t bit = 1ULL << (idx % 64);
+    if (__atomic_fetch_or(&c->bitmap[idx / 64], bit, __ATOMIC_ACQ_REL) & bit) {
+        /* A racing pre-map counted the same chunk while its bit was clear. */
+        __atomic_fetch_sub(&c->chunks, 1, __ATOMIC_RELAXED);
+    }
+}
+
 static uint32_t drop_one(O2nCommit *c, uint64_t idx, O2nCommitMapFn unmap)
 {
     if (o2n_commit_block_held(c, idx)) {
@@ -379,7 +406,7 @@ static uint32_t drop_one(O2nCommit *c, uint64_t idx, O2nCommitMapFn unmap)
     uint64_t chunk = c->base + (idx << c->shift);
     uint32_t rc = unmap(chunk, 1ULL << c->shift);
     if (rc) {
-        __atomic_fetch_or(&c->bitmap[idx / 64], bit, __ATOMIC_ACQ_REL);
+        restore_mark(c, idx);
         return rc;
     }
     __atomic_fetch_sub(&c->chunks, 1, __ATOMIC_RELAXED);
@@ -388,9 +415,7 @@ static uint32_t drop_one(O2nCommit *c, uint64_t idx, O2nCommitMapFn unmap)
        the chunk was still mapped: its map then succeeded without mapping
        anything (the kernel skips mapped pages) and it marked the chunk.
        Map it again, so a marked chunk is a mapped one. */
-    if (__atomic_load_n(&c->bitmap[idx / 64], __ATOMIC_ACQUIRE) & bit) {
-        c->map(chunk, 1ULL << c->shift);
-    }
+    repair_remark(c, idx);
     return 0;
 }
 
@@ -491,8 +516,8 @@ static void drop_word(O2nCommit *c, uint64_t w, uint64_t bits, O2nCommitMapFn un
         const uint64_t bit = left & -left, idx = w * 64 + (uint64_t)__builtin_ctzll(left);
         /* As in o2n_commit_drop: marked again meanwhile means mapped. One
            whose memory was gone already was really mapped then. */
-        if ((there & bit) && (__atomic_load_n(marks, __ATOMIC_ACQUIRE) & bit)) {
-            c->map(c->base + (idx << c->shift), size);
+        if (there & bit) {
+            repair_remark(c, idx);
         }
         less++;
         out->dropped++;
@@ -663,14 +688,12 @@ static O2nReclaimResult reclaim(O2nCommit *c, uint64_t addr, uint64_t size,
         uint64_t bit = 1ULL << (idx % 64);
         __atomic_fetch_and(&c->bitmap[idx / 64], ~bit, __ATOMIC_ACQ_REL);
         if (ops->unmap(addr, size)) {
-            __atomic_fetch_or(&c->bitmap[idx / 64], bit, __ATOMIC_ACQ_REL);
+            restore_mark(c, idx);
             return ops->protect(addr, size, true) ? O2N_RECLAIM_RESTORE_FAILED : O2N_RECLAIM_FAILED;
         }
         __atomic_fetch_sub(&c->chunks, 1, __ATOMIC_RELAXED);
         /* As in o2n_commit_drop: marked again meanwhile means mapped. */
-        if (bit_set(c, idx)) {
-            c->map(addr, size);
-        }
+        repair_remark(c, idx);
     } else {
         mark_hole(c, idx);
         if (ops->unmap(addr, size)) {

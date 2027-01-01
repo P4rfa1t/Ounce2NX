@@ -423,8 +423,6 @@ static bool kmap_window(uint64_t *lo, uint64_t *hi)
     return true;
 }
 
-static VirtmemReservation *g_view;
-
 static VirtmemReservation *reserve_view(uint64_t backing, uint64_t cap, uint64_t *base)
 {
     uint64_t lo, hi;
@@ -482,13 +480,12 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased, bo
                 (unsigned long)mi.size, mi.type);
         return false;
     }
-    /* Transfer memory cannot be placed in the physical alias region.
-       Keep all physical reservations relative to backing, even when the
+    /* Keep all physical reservations relative to backing, even when the
        game's contiguous heap has a separate virtual address. */
     uint64_t backing = base;
     VirtmemReservation *view = aliased ? reserve_view(backing, cap, &base) : NULL;
     if (aliased && !view) {
-        O2N_INFO("menu memory: no safe game view, keeping the direct heap");
+        O2N_INFO("lazy memory: no safe game view, keeping the direct heap");
     }
     size_t words = o2n_commit_bitmap_words(cap, chunk_shift);
     uint64_t *bitmap = (uint64_t *)calloc(words, sizeof(uint64_t));
@@ -517,7 +514,6 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased, bo
     }
     o2n_gate_lazy_setup(base, backing, cap, heap_size, alias);
     if (view) {
-        g_view = view;
         g_o2n_gate.hidden[g_o2n_gate.hidden_count++] =
             (O2nGateModule){"heap back", backing, backing + cap};
     }
@@ -644,31 +640,6 @@ failed:
         return o2n_commit_start(heap_size, chunk_shift, false, diagnostics);
     }
     return false;
-}
-
-/* All probes have released their chunks and no transfer succeeded.
-   The backing reservation and the physical side ranges remain in place. */
-void o2n_commit_direct(void)
-{
-    O2nCommit *c = &g_o2n_commit;
-    O2nGateConfig *gate = &g_o2n_gate;
-    if (!g_view || c->limit || c->chunks) {
-        return;
-    }
-    for (uint32_t i = 0; i < gate->hidden_count; i++) {
-        if (gate->hidden[i].start == gate->lazy_b && gate->hidden[i].end == gate->lazy_b + c->cap) {
-            gate->hidden[i] = gate->hidden[--gate->hidden_count];
-            break;
-        }
-    }
-    o2n_heap_alias_off();
-    c->base = gate->lazy_base = gate->lazy_b;
-    c->map = svc_map_owned;
-    virtmemLock();
-    virtmemRemoveReservation(g_view);
-    virtmemUnlock();
-    g_view = NULL;
-    O2N_INFO("menu memory: no transfers, using the direct heap");
 }
 
 /* Memory states, by svcQueryMemory type (low byte). */

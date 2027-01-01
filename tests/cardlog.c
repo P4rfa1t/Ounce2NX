@@ -35,6 +35,11 @@ static int consistent(const O2nCardLog *l)
         taken += n;
     }
     CHECK(taken == l->taken);
+    uint32_t pairs = 0;
+    for (uint32_t i = 0; i + 1 < l->nslots; i += 2) {
+        pairs += !g_mine[i] && !g_mine[i + 1];
+    }
+    CHECK(pairs == l->free_pairs);
     return 0;
 }
 
